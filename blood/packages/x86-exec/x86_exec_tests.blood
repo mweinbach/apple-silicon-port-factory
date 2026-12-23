@@ -600,6 +600,8 @@ test "decode cache hit miss and invalidate range after code patch" {
         wr_bytes(code, prog)?
 
         let engine = ExecEngine.new()
+        // Exercise per-instruction `DecodeCache` hit/miss stats directly (bypassing `FastBlockCache`).
+        engine.enable_fast_interp(false)
         defer { let _ = try engine.close() }
         let cpu = x86_cpu.Cpu.new()
         cpu.write_gpr(.RSP, stack + stack_len - 0x40u64)
@@ -1802,29 +1804,6 @@ test "raw byte invalid 0x06 legacy x87 alias invalid vex and cross page vex deco
             }
         assert cpu.rip == p_06
 
-        // Legacy undocumented x87 aliases (`DC D0` = `Fcom2`, `DF D0` = `Fstp8`):
-        // `x86_decode_ext.decode_ir` returns `UnsupportedMnemonic`, mapped honestly to `DecodeError`.
-        let p_fcom2 = code + 0x10u64
-        wr_bytes(p_fcom2, [0xDCu8, 0xD0u8])?
-        cpu.write_gpr(.RSP, top)
-        assert engine.call_guest(mut cpu, p_fcom2, GuestArgs.empty(), 8u64) { _c, mut _cpu => .Exit { code: 1u32 } }?
-            == .DecodeError {
-                rip: p_fcom2
-                err: .UnsupportedOpcode { rip: p_fcom2, prefix: 0u8, opcode: 0xDCu8, opcode2: 0xD0u8, has_0f: false }
-                steps: 0u64
-            }
-        assert (try engine.cache.decode_guest(p_fcom2)) is .Err(.Decode(.UnsupportedOpcode { opcode: 0xDCu8, opcode2: 0xD0u8, .. }))
-
-        let p_fstp8 = code + 0x20u64
-        wr_bytes(p_fstp8, [0xDFu8, 0xD0u8])?
-        cpu.write_gpr(.RSP, top)
-        assert engine.call_guest(mut cpu, p_fstp8, GuestArgs.empty(), 8u64) { _c, mut _cpu => .Exit { code: 1u32 } }?
-            == .DecodeError {
-                rip: p_fstp8
-                err: .UnsupportedOpcode { rip: p_fstp8, prefix: 0u8, opcode: 0xDFu8, opcode2: 0xD0u8, has_0f: false }
-                steps: 0u64
-            }
-
         // Invalid VEX (`REX` before `VEX`, invalid `mmmmm = 0`) and `0x62` (EVEX).
         let p_rex_vex = code + 0x30u64
         wr_bytes(p_rex_vex, [0x48u8, 0xC5u8, 0xF8u8, 0x77u8])?
@@ -1838,6 +1817,30 @@ test "raw byte invalid 0x06 legacy x87 alias invalid vex and cross page vex deco
 
         // None of the failing decodes polluted `DecodeCache`.
         assert engine.cache.is_empty()
+
+        // Legacy undocumented x87 aliases (`DC D0` = `Fcom2`, `DF D0` = `Fstp8`):
+        // `x86_decode_ext.decode_ir` now maps them cleanly to canonical `Fcom`/`Fstp`.
+        let p_fcom2 = code + 0x10u64
+        wr_bytes(p_fcom2, [0xDCu8, 0xD0u8, 0xC3u8])?
+        let fcom_ins = engine.cache.decode_guest(p_fcom2)?
+        assert fcom_ins.mnemonic == .Fcom && fcom_ins.len == 2u8 && fcom_ins.op_count == 1u8
+        assert fcom_ins.op(0u8).kind == .Reg && fcom_ins.op(0u8).reg == .ST0
+        match x86_decode_ext.decode_ir([0xDCu8, 0xD0u8], p_fcom2) {
+            .Ok(ir) => assert ir.mnemonic == .Fcom && ir.len == 2u8
+            .Err(_) => assert false
+        }
+
+        let p_fstp8 = code + 0x20u64
+        wr_bytes(p_fstp8, [0xDFu8, 0xD0u8, 0xC3u8])?
+        let fstp_ins = engine.cache.decode_guest(p_fstp8)?
+        assert fstp_ins.mnemonic == .Fstp && fstp_ins.len == 2u8 && fstp_ins.op_count == 1u8
+        assert fstp_ins.op(0u8).kind == .Reg && fstp_ins.op(0u8).reg == .ST0
+        match x86_decode_ext.decode_ir([0xDFu8, 0xD0u8], p_fstp8) {
+            .Ok(ir) => assert ir.mnemonic == .Fstp && ir.len == 2u8
+            .Err(_) => assert false
+        }
+        assert engine.cache.len() == 2u64
+        engine.cache.clear()
 
         // Cross-page VEX instruction (`vfmadd213sd xmm0, xmm1, xmm2`, 5 bytes split 2+3 across page boundary).
         let p_span = code + ps - 2u64
@@ -2130,5 +2133,1245 @@ test "lazy x87 and avx512 attachment avoids eager call slot copies" {
             is .Returned { rax: 0x1234u64, steps: 3u64, .. }
         assert cpu.jx.avx512_state == 0u64
         assert engine.avx512_state().k[1u64] == 0x1234u64
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 14. Phase 4B: `FastOp` 32B IR, `FastBlockCache`, fusion, chaining & diff fuzz
+// ---------------------------------------------------------------------------
+
+priv fn lower_bytes(bytes: [u8], rip: u64) -> FastOp {
+    match x86_decode_ext.decode_ir(bytes, rip) {
+        .Ok(ins) => lower_fast_op(ins, 0u32, FAST_SLOT_NONE)
+        .Err(_) => {
+            assert false
+            FastOp.empty()
+        }
+    }
+}
+
+priv fn push_all(mut dst: Vec<u8>, src: [u8]) {
+    for b in src {
+        dst.push(b)
+    }
+}
+
+priv fn push_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut dst: Vec<u8>, v: u64) {
+    push_u32_le(mut dst, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut dst, (v >> 32u64).to_u32())
+}
+
+priv fn rex_byte(w: bool, r: u8, x: u8, b: u8) -> u8 {
+    let v: u8 = 0x40u8
+    if w { v |= 0x08u8 }
+    if (r & 8u8) != 0u8 { v |= 0x04u8 }
+    if (x & 8u8) != 0u8 { v |= 0x02u8 }
+    if (b & 8u8) != 0u8 { v |= 0x01u8 }
+    v
+}
+
+priv fn maybe_push_rex(mut out: Vec<u8>, w: bool, r: u8, x: u8, b: u8, force: bool) {
+    let rx = rex_byte(w, r, x, b)
+    if force || rx != 0x40u8 {
+        out.push(rx)
+    }
+}
+
+priv fn modrm_rr(reg: u8, rm: u8) -> u8 {
+    0xC0u8 | ((reg & 7u8) << 3u8) | (rm & 7u8)
+}
+
+priv fn modrm_disp8(reg: u8, rm: u8) -> u8 {
+    0x40u8 | ((reg & 7u8) << 3u8) | (rm & 7u8)
+}
+
+priv fn needs_rex_for_low8(r: u8) -> bool {
+    r >= 4u8 && r <= 7u8
+}
+
+@overflow(wrap)
+priv fn rng_next(mut s: u64) -> u64 {
+    let x = s
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    s = x
+    x
+}
+
+priv fn pick_gpr(mut s: u64) -> u8 {
+    // Exclude RSP (4), R14 (14, GS scratch), R15 (15, data scratch).
+    let pool: [u8; 13] = [0u8, 1u8, 2u8, 3u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8]
+    let k = (rng_next(mut s) % 13u64)
+    pool[k]
+}
+
+priv fn pick_fp32_bits(mut s: u64) -> u32 {
+    let tbl: [u32; 16] = [
+        0x0000_0000u32, // +0.0
+        0x8000_0000u32, // -0.0
+        0x3F80_0000u32, // 1.0
+        0xBFC0_0000u32, // -1.5
+        0x4040_0000u32, // 3.0
+        0x3EAA_AAABu32, // ~1/3
+        0x4120_0000u32, // 10.0
+        0xC2C8_0000u32, // -100.0
+        0x0000_0001u32, // min subnormal
+        0x0080_0000u32, // min normal
+        0x7F7F_FFFFu32, // max finite
+        0x7F80_0000u32, // +inf
+        0xFF80_0000u32, // -inf
+        0x7FC0_0001u32, // qNaN
+        0x7FA0_1234u32, // sNaN
+        0xFFC0_0000u32, // neg indef qNaN
+    ]
+    tbl[rng_next(mut s) & 15u64]
+}
+
+priv fn pick_fp64_bits(mut s: u64) -> u64 {
+    let tbl: [u64; 16] = [
+        0x0000_0000_0000_0000u64,
+        0x8000_0000_0000_0000u64,
+        0x3FF0_0000_0000_0000u64,
+        0xBFF8_0000_0000_0000u64,
+        0x4008_0000_0000_0000u64,
+        0x3FD5_5555_5555_5555u64,
+        0x4024_0000_0000_0000u64,
+        0xC059_0000_0000_0000u64,
+        0x0000_0000_0000_0001u64,
+        0x0010_0000_0000_0000u64,
+        0x7FEF_FFFF_FFFF_FFFFu64,
+        0x7FF0_0000_0000_0000u64,
+        0xFFF0_0000_0000_0000u64,
+        0x7FF8_0000_0000_0001u64,
+        0x7FF4_1234_5678_9ABCu64,
+        0xFFF8_0000_0000_0000u64,
+    ]
+    tbl[rng_next(mut s) & 15u64]
+}
+
+priv fn clone_cpu_for_diff(c: x86_cpu.Cpu) -> x86_cpu.Cpu {
+    let out = x86_cpu.Cpu.new()
+    for i in 0u64..16u64 {
+        out.gpr[i] = c.gpr[i]
+        out.last_bits[i] = c.last_bits[i]
+    }
+    for i in 0u64..32u64 {
+        out.xmm[i] = c.xmm[i]
+        out.ymm_hi[i] = c.ymm_hi[i]
+    }
+    out.rip = c.rip
+    out.cf = c.cf
+    out.zf = c.zf
+    out.sf = c.sf
+    out.of = c.of
+    out.pfv = c.pfv
+    out.df = c.df
+    out.jx.mxcsr = c.jx.mxcsr
+    out.jx.teb = c.jx.teb
+    out
+}
+
+priv fn assert_cpu_identical(a: x86_cpu.Cpu, b: x86_cpu.Cpu) {
+    assert a.rip == b.rip
+    assert a.cf == b.cf
+    assert a.zf == b.zf
+    assert a.sf == b.sf
+    assert a.of == b.of
+    assert a.pfv == b.pfv
+    assert a.df == b.df
+    assert a.rflags() == b.rflags()
+    assert a.jx.mxcsr == b.jx.mxcsr
+    assert a.jx.teb == b.jx.teb
+    for i in 0u64..16u64 {
+        assert a.gpr[i] == b.gpr[i]
+        assert a.last_bits[i] == b.last_bits[i]
+    }
+    for i in 0u64..32u64 {
+        assert a.xmm[i] == b.xmm[i]
+        assert a.ymm_hi[i] == b.ymm_hi[i]
+    }
+}
+
+priv fn run_ref_interp(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    budget: u64,
+    page_sz: u64,
+) -> FastBurstOutcome needs { port_guest_mem.GuestMemSys } {
+    let steps: u64 = 0u64
+    let sentinel = ctx.return_sentinel
+    loop {
+        let rip = cpu.rip
+        if rip == sentinel {
+            return .Stopped { stop: .Returned, call_rip: 0u64, steps }
+        }
+        if steps >= budget {
+            return .Stopped { stop: .StepLimit, call_rip: 0u64, steps }
+        }
+        if rip == 0u64 {
+            return .NullRip { steps }
+        }
+        let ins = match move (try fetch_and_decode_guest(rip, page_sz)) {
+            .Ok(i) => i
+            .Err(.NullRip) => return .NullRip { steps }
+            .Err(.Decode(e)) => {
+                cpu.rip = rip
+                return .DecodeErr { rip, err: e, steps }
+            }
+        }
+        match (try x86_interp.step_detail_with(mut cpu, ins, ctx) { _ => false }) {
+            .Err(err) => {
+                cpu.rip = rip
+                return .MemFault { rip, err, steps }
+            }
+            .Ok(s) => {
+                steps += 1u64
+                if s != .Step {
+                    return .Stopped { stop: s, call_rip: if s == .Returned { 0u64 } else { rip }, steps }
+                }
+            }
+        }
+    }
+}
+
+priv fn assert_outcome_eq(a: FastBurstOutcome, b: FastBurstOutcome) {
+    assert a == b
+}
+
+priv fn emit_alu_rr(mut out: Vec<u8>, op8: u8, w: u8, dst: u8, src: u8) {
+    if w == 1u8 { out.push(0x66u8) }
+    let is_b = w == 0u8
+    let force = is_b && (needs_rex_for_low8(dst) || needs_rex_for_low8(src))
+    maybe_push_rex(mut out, w == 3u8, src, 0u8, dst, force)
+    out.push(if is_b { op8 } else { op8 + 1u8 })
+    out.push(modrm_rr(src, dst))
+}
+
+priv fn emit_alu_ri8(mut out: Vec<u8>, grp: u8, w: u8, dst: u8, imm8: u8) {
+    if w == 1u8 { out.push(0x66u8) }
+    let is_b = w == 0u8
+    let force = is_b && needs_rex_for_low8(dst)
+    maybe_push_rex(mut out, w == 3u8, 0u8, 0u8, dst, force)
+    out.push(if is_b { 0x80u8 } else { 0x83u8 })
+    out.push(modrm_rr(grp, dst))
+    out.push(imm8)
+}
+
+priv fn emit_alu_rm_r15(mut out: Vec<u8>, op8_rm: u8, w: u8, dst: u8, disp: u8) {
+    if w == 1u8 { out.push(0x66u8) }
+    let is_b = w == 0u8
+    maybe_push_rex(mut out, w == 3u8, dst, 0u8, 15u8, true)
+    out.push(if is_b { op8_rm } else { op8_rm + 1u8 })
+    out.push(modrm_disp8(dst, 15u8))
+    out.push(disp)
+}
+
+priv fn emit_alu_mr_r15(mut out: Vec<u8>, op8_mr: u8, w: u8, src: u8, disp: u8) {
+    if w == 1u8 { out.push(0x66u8) }
+    let is_b = w == 0u8
+    maybe_push_rex(mut out, w == 3u8, src, 0u8, 15u8, true)
+    out.push(if is_b { op8_mr } else { op8_mr + 1u8 })
+    out.push(modrm_disp8(src, 15u8))
+    out.push(disp)
+}
+
+@overflow(wrap)
+priv fn gen_fuzz_program(mut s: u64, code_base: u64, data_base: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    let n_ops = 8u64 + (rng_next(mut s) % 18u64)
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n_ops {
+        let pick = rng_next(mut s) % 42u64
+        let w = (rng_next(mut s) & 3u64).to_u8()
+        let d = pick_gpr(mut s)
+        let r = pick_gpr(mut s)
+        let disp = (rng_next(mut s) & 0x70u64).to_u8()
+        let imm8 = (rng_next(mut s) & 0xFFu64).to_u8()
+        match pick {
+            0u64 => out.push(0x90u8) // nop
+            1u64 => push_all(mut out, [0x0Fu8, 0x1Fu8, 0x40u8, 0x00u8]) // 4-byte nop
+            2u64 => push_all(mut out, [0xF3u8, 0x90u8]) // pause
+            3u64 => emit_alu_rr(mut out, 0x88u8, w, d, r) // mov r, r
+            4u64 => {
+                // mov r, imm (8/16/32/64)
+                if w == 0u8 {
+                    maybe_push_rex(mut out, false, 0u8, 0u8, d, needs_rex_for_low8(d))
+                    out.push(0xB0u8 | (d & 7u8))
+                    out.push(imm8)
+                } else if w == 1u8 {
+                    out.push(0x66u8)
+                    maybe_push_rex(mut out, false, 0u8, 0u8, d, false)
+                    out.push(0xB8u8 | (d & 7u8))
+                    push_u16_le(mut out, (rng_next(mut s) & 0xFFFFu64).to_u16())
+                } else if w == 2u8 {
+                    maybe_push_rex(mut out, false, 0u8, 0u8, d, false)
+                    out.push(0xB8u8 | (d & 7u8))
+                    push_u32_le(mut out, (rng_next(mut s) & 0xFFFF_FFFFu64).to_u32())
+                } else {
+                    out.push(rex_byte(true, 0u8, 0u8, d))
+                    out.push(0xB8u8 | (d & 7u8))
+                    push_u64_le(mut out, rng_next(mut s))
+                }
+            }
+            5u64 => emit_alu_rm_r15(mut out, 0x8Au8, w, d, disp) // mov r, [r15+disp]
+            6u64 => emit_alu_mr_r15(mut out, 0x88u8, w, r, disp) // mov [r15+disp], r
+            7u64 => {
+                // mov [r15+disp], imm (8/16/32/64-signext)
+                if w == 1u8 { out.push(0x66u8) }
+                out.push(rex_byte(w == 3u8, 0u8, 0u8, 15u8))
+                out.push(if w == 0u8 { 0xC6u8 } else { 0xC7u8 })
+                out.push(modrm_disp8(0u8, 15u8))
+                out.push(disp)
+                if w == 0u8 {
+                    out.push(imm8)
+                } else if w == 1u8 {
+                    push_u16_le(mut out, (rng_next(mut s) & 0xFFFFu64).to_u16())
+                } else {
+                    push_u32_le(mut out, (rng_next(mut s) & 0xFFFF_FFFFu64).to_u32())
+                }
+            }
+            8u64 => {
+                // movzx/movsx (8 or 16 -> 16/32/64), reg or [r15+disp]
+                let is_sx = (rng_next(mut s) & 1u64) != 0u64
+                let is_16 = (rng_next(mut s) & 1u64) != 0u64
+                let is_mem = (rng_next(mut s) & 1u64) != 0u64
+                let dw = 1u8 + (rng_next(mut s) % 3u64).to_u8()
+                if dw == 1u8 { out.push(0x66u8) }
+                let op2: u8 = if is_sx {
+                    if is_16 { 0xBFu8 } else { 0xBEu8 }
+                } else if is_16 { 0xB7u8 } else { 0xB6u8 }
+                if is_mem {
+                    out.push(rex_byte(dw == 3u8, d, 0u8, 15u8))
+                    out.push(0x0Fu8)
+                    out.push(op2)
+                    out.push(modrm_disp8(d, 15u8))
+                    out.push(disp)
+                } else {
+                    let force = !is_16 && needs_rex_for_low8(r)
+                    maybe_push_rex(mut out, dw == 3u8, d, 0u8, r, force)
+                    out.push(0x0Fu8)
+                    out.push(op2)
+                    out.push(modrm_rr(d, r))
+                }
+            }
+            9u64 => {
+                // movsxd r64/r32, r32
+                maybe_push_rex(mut out, (rng_next(mut s) & 1u64) != 0u64, d, 0u8, r, false)
+                out.push(0x63u8)
+                out.push(modrm_rr(d, r))
+            }
+            10u64 => {
+                // lea d, [r + idx*scale + disp8] (optionally 0x67 or 0x65 GS: ignored)
+                let ix = pick_gpr(mut s)
+                let sc = (rng_next(mut s) & 3u64).to_u8()
+                if (rng_next(mut s) & 3u64) == 0u64 { out.push(0x67u8) }
+                if (rng_next(mut s) & 3u64) == 0u64 { out.push(0x65u8) }
+                if w == 1u8 { out.push(0x66u8) }
+                maybe_push_rex(mut out, w != 1u8 && w != 2u8, d, ix, r, false)
+                out.push(0x8Du8)
+                out.push(modrm_disp8(d, 4u8))
+                out.push((sc << 6u8) | ((ix & 7u8) << 3u8) | (r & 7u8))
+                out.push(imm8)
+            }
+            11u64 => {
+                // push r64 or push imm8
+                if pushed < 12u64 {
+                    if (rng_next(mut s) & 1u64) == 0u64 {
+                        maybe_push_rex(mut out, false, 0u8, 0u8, r, false)
+                        out.push(0x50u8 | (r & 7u8))
+                    } else {
+                        out.push(0x6Au8)
+                        out.push(imm8)
+                    }
+                    pushed += 1u64
+                }
+            }
+            12u64 => {
+                if pushed > 0u64 {
+                    maybe_push_rex(mut out, false, 0u8, 0u8, d, false)
+                    out.push(0x58u8 | (d & 7u8))
+                    pushed -= 1u64
+                }
+            }
+            13u64 => emit_alu_rr(mut out, 0x00u8, w, d, r) // add rr
+            14u64 => emit_alu_ri8(mut out, 0u8, w, d, imm8) // add ri
+            15u64 => emit_alu_rm_r15(mut out, 0x02u8, w, d, disp) // add rm
+            16u64 => emit_alu_mr_r15(mut out, 0x00u8, w, r, disp) // add mr
+            17u64 => emit_alu_rr(mut out, 0x28u8, w, d, r) // sub rr
+            18u64 => emit_alu_ri8(mut out, 5u8, w, d, imm8) // sub ri
+            19u64 => emit_alu_rm_r15(mut out, 0x2Au8, w, d, disp) // sub rm
+            20u64 => emit_alu_mr_r15(mut out, 0x28u8, w, r, disp) // sub mr
+            21u64 => {
+                // adc/sbb rr or ri
+                let is_sbb = (rng_next(mut s) & 1u64) != 0u64
+                if (rng_next(mut s) & 1u64) == 0u64 {
+                    emit_alu_rr(mut out, if is_sbb { 0x18u8 } else { 0x10u8 }, w, d, r)
+                } else {
+                    emit_alu_ri8(mut out, if is_sbb { 3u8 } else { 2u8 }, w, d, imm8)
+                }
+            }
+            22u64 => {
+                // and/or/xor rr or ri
+                let kind = rng_next(mut s) % 3u64
+                if (rng_next(mut s) & 1u64) == 0u64 {
+                    let op8 = if kind == 0u64 { 0x20u8 } else if kind == 1u64 { 0x08u8 } else { 0x30u8 }
+                    emit_alu_rr(mut out, op8, w, d, r)
+                } else {
+                    let grp = if kind == 0u64 { 4u8 } else if kind == 1u64 { 1u8 } else { 6u8 }
+                    emit_alu_ri8(mut out, grp, w, d, imm8)
+                }
+            }
+            23u64 => {
+                // test rr or ri
+                if (rng_next(mut s) & 1u64) == 0u64 {
+                    emit_alu_rr(mut out, 0x84u8, w, d, r)
+                } else {
+                    if w == 1u8 { out.push(0x66u8) }
+                    let is_b = w == 0u8
+                    maybe_push_rex(mut out, w == 3u8, 0u8, 0u8, d, is_b && needs_rex_for_low8(d))
+                    out.push(if is_b { 0xF6u8 } else { 0xF7u8 })
+                    out.push(modrm_rr(0u8, d))
+                    if is_b {
+                        out.push(imm8)
+                    } else if w == 1u8 {
+                        push_u16_le(mut out, (rng_next(mut s) & 0xFFFFu64).to_u16())
+                    } else {
+                        push_u32_le(mut out, (rng_next(mut s) & 0xFFFF_FFFFu64).to_u32())
+                    }
+                }
+            }
+            24u64 => {
+                // inc/dec/neg/not r
+                let which = rng_next(mut s) & 3u64
+                if w == 1u8 { out.push(0x66u8) }
+                let is_b = w == 0u8
+                maybe_push_rex(mut out, w == 3u8, 0u8, 0u8, d, is_b && needs_rex_for_low8(d))
+                if which < 2u64 {
+                    out.push(if is_b { 0xFEu8 } else { 0xFFu8 })
+                    out.push(modrm_rr(which.to_u8(), d))
+                } else {
+                    out.push(if is_b { 0xF6u8 } else { 0xF7u8 })
+                    out.push(modrm_rr(which.to_u8(), d))
+                }
+            }
+            25u64 => {
+                // shl/shr/sar ri or cl (bias toward 0, 1, 7, 8, 15, 16, 31, 32, 63, 64)
+                let cnts: [u8; 10] = [0u8, 1u8, 7u8, 8u8, 15u8, 16u8, 31u8, 32u8, 63u8, 64u8]
+                let sm = rng_next(mut s) % 3u64
+                let grp = if sm == 0u64 { 4u8 } else if sm == 1u64 { 5u8 } else { 7u8 }
+                let by_cl = (rng_next(mut s) & 1u64) != 0u64
+                if by_cl && (rng_next(mut s) & 1u64) == 0u64 {
+                    // mov cl, edge_cnt
+                    let c = cnts[rng_next(mut s) % 10u64]
+                    out.push(0xB1u8)
+                    out.push(c)
+                }
+                if w == 1u8 { out.push(0x66u8) }
+                let is_b = w == 0u8
+                maybe_push_rex(mut out, w == 3u8, 0u8, 0u8, d, is_b && needs_rex_for_low8(d))
+                if by_cl {
+                    out.push(if is_b { 0xD2u8 } else { 0xD3u8 })
+                    out.push(modrm_rr(grp, d))
+                } else {
+                    out.push(if is_b { 0xC0u8 } else { 0xC1u8 })
+                    out.push(modrm_rr(grp, d))
+                    out.push(cnts[rng_next(mut s) % 10u64])
+                }
+            }
+            26u64 => {
+                // imul rr or rri (16/32/64)
+                let dw = 1u8 + (rng_next(mut s) % 3u64).to_u8()
+                if dw == 1u8 { out.push(0x66u8) }
+                maybe_push_rex(mut out, dw == 3u8, d, 0u8, r, false)
+                if (rng_next(mut s) & 1u64) == 0u64 {
+                    out.push(0x0Fu8)
+                    out.push(0xAFu8)
+                    out.push(modrm_rr(d, r))
+                } else {
+                    out.push(0x6Bu8)
+                    out.push(modrm_rr(d, r))
+                    out.push(imm8)
+                }
+            }
+            27u64 => {
+                // cmovcc rr or rm (16/32/64)
+                let dw = 1u8 + (rng_next(mut s) % 3u64).to_u8()
+                let cc = (rng_next(mut s) & 0x0Fu64).to_u8()
+                if dw == 1u8 { out.push(0x66u8) }
+                if (rng_next(mut s) & 1u64) == 0u64 {
+                    maybe_push_rex(mut out, dw == 3u8, d, 0u8, r, false)
+                    out.push(0x0Fu8)
+                    out.push(0x40u8 | cc)
+                    out.push(modrm_rr(d, r))
+                } else {
+                    out.push(rex_byte(dw == 3u8, d, 0u8, 15u8))
+                    out.push(0x0Fu8)
+                    out.push(0x40u8 | cc)
+                    out.push(modrm_disp8(d, 15u8))
+                    out.push(disp)
+                }
+            }
+            28u64 => {
+                // setcc r8
+                let cc = (rng_next(mut s) & 0x0Fu64).to_u8()
+                maybe_push_rex(mut out, false, 0u8, 0u8, d, needs_rex_for_low8(d))
+                out.push(0x0Fu8)
+                out.push(0x90u8 | cc)
+                out.push(modrm_rr(0u8, d))
+            }
+            29u64 => {
+                // Fused cmp/test + forward jcc rel8 skipping `add r, 7` (4 bytes)
+                let form = rng_next(mut s) % 5u64
+                if form == 0u64 {
+                    emit_alu_rr(mut out, 0x38u8, w, d, r)
+                } else if form == 1u64 {
+                    emit_alu_ri8(mut out, 7u8, w, d, imm8)
+                } else if form == 2u64 {
+                    emit_alu_rm_r15(mut out, 0x3Au8, w, d, disp)
+                } else if form == 3u64 {
+                    emit_alu_rr(mut out, 0x84u8, w, d, r)
+                } else {
+                    if w == 1u8 { out.push(0x66u8) }
+                    let is_b = w == 0u8
+                    maybe_push_rex(mut out, w == 3u8, 0u8, 0u8, d, is_b && needs_rex_for_low8(d))
+                    out.push(if is_b { 0xF6u8 } else { 0xF7u8 })
+                    out.push(modrm_rr(0u8, d))
+                    if is_b { out.push(imm8) }
+                    else if w == 1u8 { push_u16_le(mut out, imm8.to_u16() | 0x5500u16) }
+                    else { push_u32_le(mut out, imm8.to_u32() | 0x1234_0000u32) }
+                }
+                let cc = (rng_next(mut s) & 0x0Fu64).to_u8()
+                out.push(0x70u8 | cc)
+                out.push(4u8)
+                // 4-byte skipped body: `add r8, 7` (49 83 C0 07)
+                push_all(mut out, [0x49u8, 0x83u8, 0xC0u8, 0x07u8])
+            }
+            30u64 => {
+                // Bounded short self-loop: `mov r10d, 3; L: add rax, r10; dec r10d; cmp r10d, 0; jnz L`
+                let trips = 1u8 + (rng_next(mut s) % 5u64).to_u8()
+                push_all(mut out, [0x41u8, 0xBAu8, trips, 0u8, 0u8, 0u8])
+                let loop_start = out.len()
+                push_all(mut out, [0x4Cu8, 0x01u8, 0xD0u8])       // add rax, r10
+                push_all(mut out, [0x41u8, 0xFFu8, 0xCAu8])       // dec r10d
+                push_all(mut out, [0x41u8, 0x83u8, 0xFAu8, 0x00u8]) // cmp r10d, 0
+                let rel = (loop_start - (out.len() + 2u64)).to_u8()
+                out.push(0x75u8)
+                out.push(rel)
+            }
+            31u64 => {
+                // Unfused jmp rel8 skipping `add rax, 1` (48 83 C0 01)
+                push_all(mut out, [0xEBu8, 0x04u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8])
+            }
+            32u64 => {
+                // call rel32 to tiny inline leaf `add eax, 3; ret` (skipped by jmp rel8)
+                if pushed < 10u64 {
+                    push_all(mut out, [0xE8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]) // call +2
+                    push_all(mut out, [0xEBu8, 0x04u8])                         // jmp +4
+                    push_all(mut out, [0x83u8, 0xC0u8, 0x03u8, 0xC3u8])         // add eax, 3; ret
+                }
+            }
+            33u64 => {
+                // call r11 (indirect) to inline leaf `push 1; call; ret 8`
+                if pushed < 10u64 {
+                    push_all(mut out, [0x6Au8, 0x55u8]) // push 0x55 (cleaned by ret 8)
+                    let target = code_base + out.len() + 10u64 + 2u64 + 2u64
+                    push_all(mut out, [0x49u8, 0xBBu8])
+                    push_u64_le(mut out, target)
+                    push_all(mut out, [0x41u8, 0xFFu8, 0xD3u8]) // wait: 3 bytes!
+                    // Patch target to account for 3-byte `call r11` + 2-byte `jmp +5`
+                    let fix = code_base + out.len() + 2u64
+                    let base_off = out.len() - 11u64
+                    out[base_off + 0u64] = (fix & 0xFFu64).to_u8()
+                    out[base_off + 1u64] = ((fix >> 8u64) & 0xFFu64).to_u8()
+                    out[base_off + 2u64] = ((fix >> 16u64) & 0xFFu64).to_u8()
+                    out[base_off + 3u64] = ((fix >> 24u64) & 0xFFu64).to_u8()
+                    out[base_off + 4u64] = ((fix >> 32u64) & 0xFFu64).to_u8()
+                    out[base_off + 5u64] = ((fix >> 40u64) & 0xFFu64).to_u8()
+                    out[base_off + 6u64] = ((fix >> 48u64) & 0xFFu64).to_u8()
+                    out[base_off + 7u64] = ((fix >> 56u64) & 0xFFu64).to_u8()
+                    push_all(mut out, [0xEBu8, 0x05u8])
+                    push_all(mut out, [0x90u8, 0x90u8, 0xC2u8, 0x08u8, 0x00u8]) // nop; nop; ret 8
+                }
+            }
+            34u64 => {
+                // Indirect jmp [r15+0x78] pointing just past the jmp + skipped nop
+                let tgt = code_base + out.len() + 10u64 + 4u64 + 4u64 + 4u64
+                push_all(mut out, [0x49u8, 0xBBu8]) // mov r11, tgt (10B)
+                push_u64_le(mut out, tgt)
+                push_all(mut out, [0x4Du8, 0x89u8, 0x5Fu8, 0x78u8]) // mov [r15+0x78], r11 (4B)
+                push_all(mut out, [0x41u8, 0xFFu8, 0x67u8, 0x78u8]) // jmp [r15+0x78] (4B)
+                push_all(mut out, [0x48u8, 0x83u8, 0xC0u8, 0x09u8]) // skipped add rax, 9 (4B)
+            }
+            35u64 => {
+                // movss / movsd (rr, rm, mr)
+                let xd = (rng_next(mut s) & 7u64).to_u8()
+                let xs = (rng_next(mut s) & 7u64).to_u8()
+                let pfx: u8 = if (rng_next(mut s) & 1u64) == 0u64 { 0xF3u8 } else { 0xF2u8 }
+                let form = rng_next(mut s) % 3u64
+                out.push(pfx)
+                if form == 0u64 {
+                    out.push(0x0Fu8)
+                    out.push(0x10u8)
+                    out.push(modrm_rr(xd, xs))
+                } else if form == 1u64 {
+                    out.push(0x41u8)
+                    out.push(0x0Fu8)
+                    out.push(0x10u8)
+                    out.push(modrm_disp8(xd, 15u8))
+                    out.push(disp)
+                } else {
+                    out.push(0x41u8)
+                    out.push(0x0Fu8)
+                    out.push(0x11u8)
+                    out.push(modrm_disp8(xs, 15u8))
+                    out.push(disp)
+                }
+            }
+            36u64 | 37u64 => {
+                // add/sub/mul/div ss/sd (rr or rm)
+                let xd = (rng_next(mut s) & 7u64).to_u8()
+                let xs = (rng_next(mut s) & 7u64).to_u8()
+                let pfx: u8 = if (rng_next(mut s) & 1u64) == 0u64 { 0xF3u8 } else { 0xF2u8 }
+                let aops: [u8; 4] = [0x58u8, 0x5Cu8, 0x59u8, 0x5Eu8]
+                let op2 = aops[rng_next(mut s) & 3u64]
+                out.push(pfx)
+                if (rng_next(mut s) & 1u64) == 0u64 {
+                    out.push(0x0Fu8)
+                    out.push(op2)
+                    out.push(modrm_rr(xd, xs))
+                } else {
+                    out.push(0x41u8)
+                    out.push(0x0Fu8)
+                    out.push(op2)
+                    out.push(modrm_disp8(xd, 15u8))
+                    out.push(disp)
+                }
+            }
+            38u64 => {
+                // ucomiss / ucomisd (rr or rm)
+                let xd = (rng_next(mut s) & 7u64).to_u8()
+                let xs = (rng_next(mut s) & 7u64).to_u8()
+                let is_sd = (rng_next(mut s) & 1u64) != 0u64
+                if is_sd { out.push(0x66u8) }
+                if (rng_next(mut s) & 1u64) == 0u64 {
+                    out.push(0x0Fu8)
+                    out.push(0x2Eu8)
+                    out.push(modrm_rr(xd, xs))
+                } else {
+                    out.push(0x41u8)
+                    out.push(0x0Fu8)
+                    out.push(0x2Eu8)
+                    out.push(modrm_disp8(xd, 15u8))
+                    out.push(disp)
+                }
+            }
+            39u64 => {
+                // movaps (aligned disp) / movups / movdqu (possibly unaligned disp + 1)
+                let xd = (rng_next(mut s) & 7u64).to_u8()
+                let xs = (rng_next(mut s) & 7u64).to_u8()
+                let kind = rng_next(mut s) % 3u64
+                let form = rng_next(mut s) % 3u64
+                let op_ld: u8 = if kind == 0u64 { 0x28u8 } else if kind == 1u64 { 0x10u8 } else { 0x6Fu8 }
+                let op_st: u8 = if kind == 0u64 { 0x29u8 } else if kind == 1u64 { 0x11u8 } else { 0x7Fu8 }
+                if kind == 2u64 { out.push(0xF3u8) }
+                let mdisp = if kind == 0u64 { disp & 0x60u8 } else { (disp & 0x60u8) + 1u8 }
+                if form == 0u64 {
+                    out.push(0x0Fu8)
+                    out.push(op_ld)
+                    out.push(modrm_rr(xd, xs))
+                } else if form == 1u64 {
+                    out.push(0x41u8)
+                    out.push(0x0Fu8)
+                    out.push(op_ld)
+                    out.push(modrm_disp8(xd, 15u8))
+                    out.push(mdisp)
+                } else {
+                    out.push(0x41u8)
+                    out.push(0x0Fu8)
+                    out.push(op_st)
+                    out.push(modrm_disp8(xs, 15u8))
+                    out.push(mdisp)
+                }
+            }
+            40u64 => {
+                // GS: load/store via gs:[disp8] or RIP-relative/absolute mem via r15
+                let gdisp = (rng_next(mut s) & 0x38u64).to_u8()
+                out.push(0x65u8)
+                out.push(rex_byte(true, d, 0u8, 0u8))
+                out.push(if (rng_next(mut s) & 1u64) == 0u64 { 0x8Bu8 } else { 0x89u8 })
+                out.push(((d & 7u8) << 3u8) | 4u8)
+                out.push(0x25u8)
+                push_u32_le(mut out, gdisp.to_u32())
+            }
+            _ => {
+                // K_GENERIC mix: bswap, cdqe, cdq, xchg rax, rbx, add ah, bh, lock add [r15], 1
+                let gk = rng_next(mut s) % 6u64
+                if gk == 0u64 {
+                    push_all(mut out, [0x48u8, 0x0Fu8, 0xC8u8]) // bswap rax
+                } else if gk == 1u64 {
+                    push_all(mut out, [0x48u8, 0x98u8]) // cdqe
+                } else if gk == 2u64 {
+                    out.push(0x99u8) // cdq
+                } else if gk == 3u64 {
+                    push_all(mut out, [0x48u8, 0x87u8, 0xD8u8]) // xchg rax, rbx
+                } else if gk == 4u64 {
+                    push_all(mut out, [0x00u8, 0xFCu8]) // add ah, bh
+                } else {
+                    push_all(mut out, [0xF0u8, 0x49u8, 0x83u8, 0x07u8, 0x01u8]) // lock add qword [r15], 1
+                }
+            }
+        }
+        i += 1u64
+    }
+    while pushed > 0u64 {
+        out.push(0x58u8) // pop rax
+        pushed -= 1u64
+    }
+    let _ = data_base
+    if (rng_next(mut s) & 3u64) == 0u64 {
+        push_all(mut out, [0xF3u8, 0xC3u8]) // rep ret
+    } else {
+        out.push(0xC3u8) // ret
+    }
+    out
+}
+
+test "fast op layout lowering cache epochs fusion and edge semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let before_cg = code_gen()
+        let before_vg = va_gen()
+        let ps = port_guest_mem.page_size()
+        let code = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        let (data, data_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, ps * 2u64)
+            let _ = try port_guest_mem.vm_free(data, data_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, before_cg)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_VA_GEN, before_vg)
+            assert_tls_eq(before)
+        }
+        let top = stack + stack_len - 0x40u64
+
+        // 1. Exact ABI sizes (32 B FastOp = 2 per 64 B cache line, 48 B BlkEntry).
+        assert std.mem.size_of<FastOp>() == 32u64
+        assert std.mem.size_of<FastOp>() == FAST_OP_SIZE_BYTES
+        assert std.mem.size_of<BlkEntry>() == 48u64
+        assert std.mem.size_of<BlkEntry>() == FAST_BLK_ENTRY_SIZE_BYTES
+        assert FAST_OP_KIND_COUNT == 81u8
+
+        // 2. Key lowering checks & K_GENERIC bailouts.
+        assert lower_bytes([0xF3u8, 0xC3u8], code).kind == K_RET           // rep ret
+        assert lower_bytes([0xC2u8, 0x10u8, 0x00u8], code).kind == K_RET_IMM
+        assert lower_bytes([0xF0u8, 0x48u8, 0x01u8, 0x01u8], code).kind == K_GENERIC // lock add
+        assert lower_bytes([0x64u8, 0x48u8, 0x8Bu8, 0x01u8], code).kind == K_GENERIC // fs:
+        assert lower_bytes([0x65u8, 0x48u8, 0x8Bu8, 0x01u8], code).kind == K_MOV_RM  // gs:
+        assert lower_bytes([0x00u8, 0xFCu8], code).kind == K_GENERIC       // add ah, bh
+        assert lower_bytes([0x66u8, 0x50u8], code).kind == K_GENERIC       // push ax (16-bit)
+        assert lower_bytes([0xA5u8], code).kind == K_GENERIC               // string movsd
+        assert lower_bytes([0xF2u8, 0x0Fu8, 0x10u8, 0xC1u8], code).kind == K_MOVSD   // SSE movsd
+        assert lower_bytes([0xC5u8, 0xF8u8, 0x77u8], code).kind == K_GENERIC         // vzeroupper
+        assert lower_bytes([0x48u8, 0x63u8, 0xC1u8], code).kind == K_MOVSXD_RR
+        assert lower_bytes([0x48u8, 0x63u8, 0x01u8], code).kind == K_MOVSX_RM
+        assert lower_bytes([0x0Fu8, 0x28u8, 0xC1u8], code).kind == K_MOVAPS
+        assert lower_bytes([0x0Fu8, 0x10u8, 0xC1u8], code).kind == K_MOVUPS
+        assert lower_bytes([0xF3u8, 0x0Fu8, 0x6Fu8, 0xC1u8], code).kind == K_MOVDQU
+
+        // 3. Lazy allocation & epoch/range invalidation.
+        let bc = FastBlockCache.new()
+        assert bc.ops.is_empty() && bc.blocks.is_empty() && bc.is_empty()
+        assert bc.ops_capacity() == 65536u64 && bc.blocks_capacity() == 16384u64
+        let dc = DecodeCache.new()
+        let hooks = HookRegistry.new()
+        wr_bytes(code + 0x00u64, [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        wr_bytes(code + 0x40u64, [0xB8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        let b0 = bc.fill(code + 0x00u64, hooks, mut dc)?
+        let b1 = bc.fill(code + 0x40u64, hooks, mut dc)?
+        assert b0.count == 2u8 && b0.len_bytes == 6u16 && b1.count == 2u8
+        assert bc.len() == 2u64
+        assert bc.ops.len() == 4u64 // lazy incremental growth, not 65536
+        assert bc.invalidate_range(code + 0x10u64, 0u64) == 0u64
+        assert bc.invalidate_range(code + 0x10u64, 4u64) == 0u64
+        // Targeted tiny invalidation evicts only b0, keeping b1 alive.
+        assert bc.invalidate_range(code + 0x02u64, 1u64) == 1u64
+        assert bc.len() == 1u64 && bc.peek_block(code).is_none() && bc.peek_block(code + 0x40u64).is_some()
+        // Large range (> 1024) clears in O(1).
+        let _ = bc.fill(code + 0x00u64, hooks, mut dc)?
+        assert bc.invalidate_range(code, 2048u64) == 2u64 && bc.is_empty()
+        // `(0, 0)` clears in O(1).
+        let _ = bc.fill(code + 0x00u64, hooks, mut dc)?
+        assert bc.invalidate_range(0u64, 0u64) == 1u64 && bc.is_empty()
+        // `code_gen`, `va_gen`, and `HookRegistry` mutations flush via `sync_epochs`.
+        let _ = bc.fill(code + 0x00u64, hooks, mut dc)?
+        let _ = bump_code_gen()
+        bc.sync_epochs(hooks.generation())
+        assert bc.is_empty()
+        let _ = bc.fill(code + 0x00u64, hooks, mut dc)?
+        let _ = bump_va_gen()
+        bc.sync_epochs(hooks.generation())
+        assert bc.is_empty()
+        let _ = bc.fill(code + 0x00u64, hooks, mut dc)?
+        let _ = hooks.register(0x7FFF_1234_0000u64, "m", "f", HOOK_FLAG_NONE)?
+        bc.sync_epochs(hooks.generation())
+        assert bc.is_empty()
+
+        // 4. Arena reset with small `ops_cap = 32`.
+        let tiny = FastBlockCache.with_capacity(32u64, 8u64)
+        let _ = tiny.fill(code + 0x00u64, hooks, mut dc)?
+        assert tiny.stats().arena_resets == 0u64
+        let _ = tiny.fill(code + 0x40u64, hooks, mut dc)?
+        assert tiny.stats().arena_resets == 1u64
+
+        // 5. Fused `cmp`/`test` + `jcc` + exact `budget == 1` mid-pair cut + hook split + fault.
+        // `cmp eax, ecx; je +4; mov eax, 11; ret` (here `je +2; nop; nop; ret`)
+        let p_fuse = code + 0x100u64
+        wr_bytes(p_fuse, [0x39u8, 0xC8u8, 0x74u8, 0x02u8, 0x90u8, 0x90u8, 0xC3u8])?
+        let bf = bc.fill(p_fuse, hooks, mut dc)?
+        assert bf.count == 2u8
+        let op0 = bc.op_at(bf.start.to_u64()) ?? FastOp.empty()
+        assert op0.kind == K_CMPJ_RR && (op0.flags & FAST_FLAG_FUSED) != 0u16
+        assert bc.stats().fused_pairs >= 1u64
+
+        let ictx = x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RAX, 5u64)
+        cpu.write_gpr(.RCX, 5u64)
+        cpu.write_gpr(.RSP, top)
+        wr_u64(top, DEFAULT_RETURN_SENTINEL)?
+        cpu.rip = p_fuse
+        // budget == 1 stops right at `je` with ZF=1 set by `cmp`.
+        assert bc.run_burst(mut cpu, ictx, 1u64, hooks, mut dc)
+            == .Stopped { stop: .StepLimit, call_rip: 0u64, steps: 1u64 }
+        assert cpu.rip == p_fuse + 2u64 && cpu.zf
+        // Resume budget == 1 takes `je` to `ret` (`p_fuse + 6`).
+        assert bc.run_burst(mut cpu, ictx, 1u64, hooks, mut dc)
+            == .Stopped { stop: .StepLimit, call_rip: 0u64, steps: 1u64 }
+        assert cpu.rip == p_fuse + 6u64
+
+        // Hook sitting at `jcc_rip` splits the block and prevents fusion.
+        let hooks2 = HookRegistry.new()
+        let _ = hooks2.register(p_fuse + 2u64, "m", "mid", HOOK_FLAG_NONE)?
+        let bsplit = bc.fill(p_fuse, hooks2, mut dc)?
+        assert bsplit.count == 1u8
+        assert (bc.op_at(bsplit.start.to_u64()) ?? FastOp.empty()).kind == K_CMP_RR
+
+        // Fused `cmp eax, [rcx]; je +2` faulting on `rcx == 0` leaves flags untouched, steps == 0.
+        let p_fcm = code + 0x120u64
+        wr_bytes(p_fcm, [0x3Bu8, 0x01u8, 0x74u8, 0x02u8, 0x90u8, 0x90u8, 0xC3u8])?
+        cpu.reset()
+        cpu.cf = true
+        cpu.zf = true
+        cpu.of = true
+        cpu.write_gpr(.RAX, 7u64)
+        cpu.write_gpr(.RCX, 0u64)
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_fcm
+        assert bc.run_burst(mut cpu, ictx, 4u64, hooks, mut dc)
+            == .MemFault { rip: p_fcm, err: .NullAddress, steps: 0u64 }
+        assert cpu.cf && cpu.zf && cpu.of
+
+        // Fused taken `jcc` to host hook reports `call_rip == jcc_rip`, and with `RSP == 0`
+        // reports `MemFault` at `jcc_rip` with `steps == 1` (the `cmp` completed).
+        let hook_tgt = p_fcm + 6u64
+        let hooks3 = HookRegistry.new()
+        let _ = hooks3.register(hook_tgt, "m", "tail", HOOK_FLAG_NONE)?
+        wr_u64(data, 7u64)?
+        cpu.reset()
+        cpu.write_gpr(.RAX, 7u64)
+        cpu.write_gpr(.RCX, data)
+        cpu.write_gpr(.RSP, 0u64)
+        cpu.rip = p_fcm
+        assert bc.run_burst(mut cpu, ictx, 4u64, hooks3, mut dc)
+            == .MemFault { rip: p_fcm + 2u64, err: .NullAddress, steps: 1u64 }
+        assert cpu.zf
+        cpu.write_gpr(.RSP, top)
+        wr_u64(top, DEFAULT_RETURN_SENTINEL)?
+        cpu.rip = p_fcm
+        assert bc.run_burst(mut cpu, ictx, 4u64, hooks3, mut dc)
+            == .Stopped { stop: .HostCall { target_va: hook_tgt, return_rip: DEFAULT_RETURN_SENTINEL }, call_rip: p_fcm + 2u64, steps: 2u64 }
+
+        // 6. Edge semantics: 0-count shift, untaken cmov32 zero-ext, untaken cmov [0] fault,
+        //    add/sub [0] write-before-flags, movaps #GP vs null, push/pop rsp, GS + addr32.
+        let p_edge = code + 0x180u64
+        // `shl eax, 0; ret`
+        wr_bytes(p_edge, [0xC1u8, 0xE0u8, 0x00u8, 0xC3u8])?
+        cpu.reset()
+        cpu.write_gpr(.RAX, 0x1234_5678_0000_0001u64)
+        cpu.last_bits[0u64] = 8u8
+        cpu.cf = true
+        cpu.of = true
+        cpu.zf = true
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_edge
+        assert bc.run_burst(mut cpu, ictx, 8u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 2u64 }
+        assert cpu.gpr[0u64] == 1u64 && cpu.last_bits[0u64] == 64u8 && cpu.cf && cpu.of && cpu.zf
+
+        // `cmove eax, ecx; ret` untaken -> zeroes upper 32 bits of RAX.
+        let p_cmov = code + 0x190u64
+        wr_bytes(p_cmov, [0x0Fu8, 0x44u8, 0xC1u8, 0xC3u8])?
+        cpu.reset()
+        cpu.write_gpr(.RAX, 0xDEAD_BEEF_0000_0042u64)
+        cpu.write_gpr(.RCX, 0x9999u64)
+        cpu.zf = false
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_cmov
+        assert bc.run_burst(mut cpu, ictx, 8u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 2u64 }
+        assert cpu.gpr[0u64] == 0x42u64 && cpu.last_bits[0u64] == 64u8
+
+        // `cmove rax, [rcx]; ret` untaken with `rcx == 0` STILL faults (unconditional read).
+        let p_cmovm = code + 0x1A0u64
+        wr_bytes(p_cmovm, [0x48u8, 0x0Fu8, 0x44u8, 0x01u8, 0xC3u8])?
+        cpu.reset()
+        cpu.zf = false
+        cpu.write_gpr(.RCX, 0u64)
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_cmovm
+        assert bc.run_burst(mut cpu, ictx, 8u64, hooks, mut dc)
+            == .MemFault { rip: p_cmovm, err: .NullAddress, steps: 0u64 }
+
+        // `add [rcx], rax` / `sub [rcx], rax` with `rcx == 0` preserve flags.
+        let p_addm = code + 0x1B0u64
+        wr_bytes(p_addm, [0x48u8, 0x01u8, 0x01u8, 0xC3u8])?
+        cpu.reset()
+        cpu.cf = true
+        cpu.sf = true
+        cpu.write_gpr(.RCX, 0u64)
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_addm
+        assert bc.run_burst(mut cpu, ictx, 8u64, hooks, mut dc)
+            == .MemFault { rip: p_addm, err: .NullAddress, steps: 0u64 }
+        assert cpu.cf && cpu.sf
+
+        // `movaps xmm0, [rcx]` -> #GP on unaligned (steps=1), NullAddress on 0 (steps=0).
+        let p_aps = code + 0x1C0u64
+        wr_bytes(p_aps, [0x0Fu8, 0x28u8, 0x01u8, 0xC3u8])?
+        cpu.reset()
+        cpu.write_gpr(.RCX, data + 1u64)
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_aps
+        assert bc.run_burst(mut cpu, ictx, 8u64, hooks, mut dc)
+            == .Stopped { stop: .GeneralProtection { rip: p_aps }, call_rip: p_aps, steps: 1u64 }
+        cpu.write_gpr(.RCX, 0u64)
+        cpu.rip = p_aps
+        assert bc.run_burst(mut cpu, ictx, 8u64, hooks, mut dc)
+            == .MemFault { rip: p_aps, err: .NullAddress, steps: 0u64 }
+
+        // `push rsp; pop rax; mov rcx, rsp; push rcx; pop rsp; ret`
+        let p_prsp = code + 0x1D0u64
+        wr_bytes(p_prsp, [0x54u8, 0x58u8, 0x48u8, 0x89u8, 0xE1u8, 0x51u8, 0x5Cu8, 0xC3u8])?
+        cpu.reset()
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_prsp
+        assert bc.run_burst(mut cpu, ictx, 16u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 6u64 }
+        assert cpu.gpr[0u64] == top && cpu.gpr[x86_cpu.GPR_RSP] == top + 8u64
+
+        // `GS:` via `cpu.jx.teb` with `0x67` addr32 wrap before adding TEB base.
+        wr_u64(data + 0x00u64, 0xCAFE_BABE_1234_5678u64)?
+        let p_gs = code + 0x1E0u64
+        // `gs mov rax, [ecx + 1]; ret` with `ecx = 0xFFFF_FFFF` -> `(0xFFFF_FFFF + 1) & 0xFFFF_FFFF = 0` -> `teb + 0`.
+        wr_bytes(p_gs, [0x65u8, 0x67u8, 0x48u8, 0x8Bu8, 0x41u8, 0x01u8, 0xC3u8])?
+        cpu.reset()
+        cpu.jx.teb = data
+        cpu.write_gpr(.RCX, 0x0000_0001_FFFF_FFFFu64)
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_gs
+        assert bc.run_burst(mut cpu, ictx, 8u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 2u64 }
+        assert cpu.gpr[0u64] == 0xCAFE_BABE_1234_5678u64
+
+        // Non-default MXCSR (`RC = RP`) on `divsd` falls back to `x86_interp` cleanly.
+        let p_fp = code + 0x1F0u64
+        wr_bytes(p_fp, [0xF2u8, 0x0Fu8, 0x5Eu8, 0xC1u8, 0xC3u8])? // divsd xmm0, xmm1; ret
+        let ctx_rp = x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        let c_fast = x86_cpu.Cpu.new()
+        c_fast.set_mxcsr(x86_cpu.MXCSR_DEFAULT | (x86_cpu.MXCSR_RC_RP.to_u32() << x86_cpu.MXCSR_RC_SHIFT))
+        c_fast.xmm_set(0u8, std.f64.to_bits(1.0f64), 0u64)
+        c_fast.xmm_set(1u8, std.f64.to_bits(3.0f64), 0u64)
+        c_fast.write_gpr(.RSP, top)
+        c_fast.rip = p_fp
+        let c_ref = clone_cpu_for_diff(c_fast)
+        assert bc.run_burst(mut c_fast, ctx_rp, 8u64, hooks, mut dc)
+            == run_ref_interp(mut c_ref, ctx_rp, 8u64, ps)
+        assert_cpu_identical(c_fast, c_ref)
+
+        // 7. `run_burst_with_ext` with x87 + AVX-512 in-place (zero raw state pointers).
+        let p_ext = code + 0x200u64
+        // `mov eax, 10; fld1; fld1; faddp; kmovw k2, eax; kmovw ecx, k2; ret`
+        wr_bytes(p_ext, [
+            0xB8u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8,
+            0xD9u8, 0xE8u8,
+            0xD9u8, 0xE8u8,
+            0xDEu8, 0xC1u8,
+            0xC5u8, 0xF8u8, 0x92u8, 0xD0u8,
+            0xC5u8, 0xF8u8, 0x93u8, 0xCAu8,
+            0xC3u8,
+        ])?
+        let x87 = x86_cpu.X87State.new()
+        let avx = x86_avx512.Avx512State.new()
+        cpu.reset()
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_ext
+        assert bc.run_burst_with_ext(mut cpu, mut x87, mut avx, ictx, 16u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 7u64 }
+        assert cpu.gpr[x86_cpu.GPR_RCX] == 10u64 && avx.k[2u64] == 10u64 && x87.valid_mask != 0u8
+
+        // 8. `run_burst_with` with `hooks_gen = 0` dispatches direct entry onto a hooked VA,
+        //    and `with_capacity(0, 0)` uncached fallback runs cleanly.
+        let p_ret = code + 0x220u64
+        wr_u8(p_ret, 0xC3u8)?
+        let uncached = FastBlockCache.with_capacity(0u64, 0u64)
+        cpu.reset()
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_ret
+        assert uncached.run_burst_with(mut cpu, ictx, 4u64, 0u64, mut dc) { va => va == p_ret }
+            == .Stopped { stop: .HostCall { target_va: p_ret, return_rip: DEFAULT_RETURN_SENTINEL }, call_rip: 0u64, steps: 1u64 }
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_ret
+        assert uncached.run_burst(mut cpu, ictx, 4u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 1u64 }
+
+        // 9. Guard-page safety: `mov rax, [0]` (n=0) followed by `0x0F` at last byte of page 0
+        //    (would span into PROT_NONE page 1 if speculatively fetched).
+        port_guest_mem.vm_protect(code + ps, ps, port_guest_mem.PROT_NONE)?
+        let p_guard = code + ps - 4u64
+        wr_bytes(p_guard, [0x48u8, 0x8Bu8, 0x00u8, 0x0Fu8])? // mov rax, [rax] (3B) + 0x0F (1B)
+        cpu.reset()
+        cpu.write_gpr(.RAX, 0u64)
+        cpu.write_gpr(.RSP, top)
+        cpu.rip = p_guard
+        assert bc.run_burst(mut cpu, ictx, 4u64, hooks, mut dc)
+            == .MemFault { rip: p_guard, err: .NullAddress, steps: 0u64 }
+
+        // 10. `ExecEngine` budget > `DEFAULT_FAST_BURST_BUDGET` (`8192`) + `with_cache_capacity(0)`.
+        let eng_nc = ExecEngine.with_cache_capacity(0u64)
+        assert !eng_nc.is_fast_interp_enabled()
+        let eng = ExecEngine.new()
+        assert eng.is_fast_interp_enabled()
+        defer { let _ = try eng.close() }
+        let p_inf = code + 0x240u64
+        wr_bytes(p_inf, [0xEBu8, 0xFEu8])?
+        cpu.reset()
+        cpu.write_gpr(.RSP, top)
+        assert eng.call_guest_no_hooks(mut cpu, p_inf, GuestArgs.empty(), 20000u64)?
+            == .StepLimit { rip: p_inf, steps: 20000u64 }
+        assert eng.fast_cache_stats().self_loops > 10000u64
+    }
+}
+
+test "fast op interp burst differential parity fuzz 260 sequences" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (data_f, data_f_len) = alloc_rw_page()?
+        let (data_r, data_r_len) = alloc_rw_page()?
+        let (gs_f, gs_f_len) = alloc_rw_page()?
+        let (gs_r, gs_r_len) = alloc_rw_page()?
+        let (stk_f, stk_f_len) = alloc_rw_page()?
+        let (stk_r, stk_r_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(data_f, data_f_len)
+            let _ = try port_guest_mem.vm_free(data_r, data_r_len)
+            let _ = try port_guest_mem.vm_free(gs_f, gs_f_len)
+            let _ = try port_guest_mem.vm_free(gs_r, gs_r_len)
+            let _ = try port_guest_mem.vm_free(stk_f, stk_f_len)
+            let _ = try port_guest_mem.vm_free(stk_r, stk_r_len)
+            assert_tls_eq(before)
+        }
+        let ps = port_guest_mem.page_size()
+        let bc = FastBlockCache.new()
+        let dc = DecodeCache.new()
+        let hooks = HookRegistry.new()
+        let seed: u64 = 0x9E37_79B9_7F4A_7C15u64
+        let mxcsr_pool: [u32; 7] = [
+            x86_cpu.MXCSR_DEFAULT,
+            x86_cpu.MXCSR_DEFAULT,
+            x86_cpu.MXCSR_DEFAULT,
+            x86_cpu.MXCSR_DEFAULT | (x86_cpu.MXCSR_RC_RM.to_u32() << x86_cpu.MXCSR_RC_SHIFT),
+            x86_cpu.MXCSR_DEFAULT | (x86_cpu.MXCSR_RC_RP.to_u32() << x86_cpu.MXCSR_RC_SHIFT),
+            x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_DAZ_BIT,
+            x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT,
+        ]
+        let stk_off = stk_f_len - 0x100u64
+
+        for trial in 0u64..260u64 {
+            let prog = gen_fuzz_program(mut seed, code, data_f)
+            assert prog.len() <= code_len
+            bc.clear()
+            dc.clear()
+            wr_bytes(code, prog.view_of())?
+
+            let init_data: [u8; 256] = [0u8; 256]
+            for j in 0u64..256u64 {
+                init_data[j] = (rng_next(mut seed) & 0xFFu64).to_u8()
+            }
+            let init_gs: [u8; 128] = [0u8; 128]
+            for j in 0u64..128u64 {
+                init_gs[j] = (rng_next(mut seed) & 0xFFu64).to_u8()
+            }
+            let base_cpu = x86_cpu.Cpu.new()
+            for j in 0u64..16u64 {
+                base_cpu.gpr[j] = rng_next(mut seed)
+                let lb = rng_next(mut seed) % 3u64
+                base_cpu.last_bits[j] = if lb == 0u64 { 8u8 } else if lb == 1u64 { 16u8 } else { 64u8 }
+            }
+            for j in 0u64..8u64 {
+                if (rng_next(mut seed) & 1u64) == 0u64 {
+                    let lo32 = pick_fp32_bits(mut seed).to_u64()
+                    let hi32 = pick_fp32_bits(mut seed).to_u64()
+                    base_cpu.xmm_set(j.to_u8(), lo32 | (hi32 << 32u64), rng_next(mut seed))
+                } else {
+                    base_cpu.xmm_set(j.to_u8(), pick_fp64_bits(mut seed), rng_next(mut seed))
+                }
+            }
+            base_cpu.cf = (rng_next(mut seed) & 1u64) != 0u64
+            base_cpu.zf = (rng_next(mut seed) & 1u64) != 0u64
+            base_cpu.sf = (rng_next(mut seed) & 1u64) != 0u64
+            base_cpu.of = (rng_next(mut seed) & 1u64) != 0u64
+            base_cpu.pfv = (rng_next(mut seed) & 0xFFu64).to_u8()
+            base_cpu.df = (rng_next(mut seed) & 1u64) != 0u64
+            base_cpu.set_mxcsr(mxcsr_pool[rng_next(mut seed) % 7u64])
+            let use_tso = (trial & 1u64) == 0u64
+
+            // Full-run parity (cold + warm hit for chaining).
+            wr_bytes(data_f, init_data)?
+            wr_bytes(data_r, init_data)?
+            wr_bytes(gs_f, init_gs)?
+            wr_bytes(gs_r, init_gs)?
+            port_guest_mem.fill(stk_f + stk_off - 0x100u64, 0xCCu8, 0x180u64)?
+            port_guest_mem.fill(stk_r + stk_off - 0x100u64, 0xCCu8, 0x180u64)?
+            wr_u64(stk_f + stk_off, DEFAULT_RETURN_SENTINEL)?
+            wr_u64(stk_r + stk_off, DEFAULT_RETURN_SENTINEL)?
+
+            let cf = clone_cpu_for_diff(base_cpu)
+            cf.gpr[x86_cpu.GPR_RSP] = stk_f + stk_off
+            cf.gpr[x86_cpu.GPR_R14] = gs_f
+            cf.gpr[x86_cpu.GPR_R15] = data_f
+            cf.rip = code
+            let ctx_f = x86_interp.InterpCtx.with_segments(gs_f, 0u64).with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+            ctx_f.tso = use_tso
+
+            let cr = clone_cpu_for_diff(base_cpu)
+            cr.gpr[x86_cpu.GPR_RSP] = stk_r + stk_off
+            cr.gpr[x86_cpu.GPR_R14] = gs_r
+            cr.gpr[x86_cpu.GPR_R15] = data_r
+            cr.rip = code
+            let ctx_r = x86_interp.InterpCtx.with_segments(gs_r, 0u64).with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+            ctx_r.tso = use_tso
+
+            let out_f = bc.run_burst(mut cf, ctx_f, 256u64, hooks, mut dc)
+            let out_r = run_ref_interp(mut cr, ctx_r, 256u64, ps)
+            assert out_r is .Stopped { stop: .Returned, .. }
+            assert_outcome_eq(out_f, out_r)
+            // Normalize pointer-carrying GPRs/stack-relative offset before exact Cpu compare.
+            assert (cf.gpr[x86_cpu.GPR_RSP] - stk_f) == (cr.gpr[x86_cpu.GPR_RSP] - stk_r)
+            assert cf.gpr[x86_cpu.GPR_R14] == gs_f && cr.gpr[x86_cpu.GPR_R14] == gs_r
+            assert cf.gpr[x86_cpu.GPR_R15] == data_f && cr.gpr[x86_cpu.GPR_R15] == data_r
+            cf.gpr[x86_cpu.GPR_RSP] = 0u64
+            cr.gpr[x86_cpu.GPR_RSP] = 0u64
+            cf.gpr[x86_cpu.GPR_R14] = 0u64
+            cr.gpr[x86_cpu.GPR_R14] = 0u64
+            cf.gpr[x86_cpu.GPR_R15] = 0u64
+            cr.gpr[x86_cpu.GPR_R15] = 0u64
+            assert_cpu_identical(cf, cr)
+
+            let got_df: [u8; 256] = [0u8; 256]
+            let got_dr: [u8; 256] = [0u8; 256]
+            rd_bytes_into(data_f, mut got_df)?
+            rd_bytes_into(data_r, mut got_dr)?
+            for j in 0u64..256u64 { assert got_df[j] == got_dr[j] }
+
+            let got_gf: [u8; 128] = [0u8; 128]
+            let got_gr: [u8; 128] = [0u8; 128]
+            rd_bytes_into(gs_f, mut got_gf)?
+            rd_bytes_into(gs_r, mut got_gr)?
+            for j in 0u64..128u64 { assert got_gf[j] == got_gr[j] }
+
+            let got_sf: [u8; 0x180] = [0u8; 0x180]
+            let got_sr: [u8; 0x180] = [0u8; 0x180]
+            rd_bytes_into(stk_f + stk_off - 0x100u64, mut got_sf)?
+            rd_bytes_into(stk_r + stk_off - 0x100u64, mut got_sr)?
+            for j in 0u64..0x180u64 { assert got_sf[j] == got_sr[j] }
+
+            // Warm step-budget sweep `b = 1..=total` on the first 64 trials (hits every
+            // mid-pair fused `cmp`/`test` + `jcc` `budget == 1` cut and chained edges!).
+            let total = match out_r {
+                .Stopped { steps, .. } => steps
+                .NullRip { steps } => steps
+                .DecodeErr { steps, .. } => steps
+                .MemFault { steps, .. } => steps
+            }
+            if trial < 64u64 && total > 0u64 {
+                let lim = if total > 40u64 { 40u64 } else { total }
+                for b in 1u64..=lim {
+                    wr_bytes(data_f, init_data)?
+                    wr_bytes(data_r, init_data)?
+                    wr_bytes(gs_f, init_gs)?
+                    wr_bytes(gs_r, init_gs)?
+                    wr_u64(stk_f + stk_off, DEFAULT_RETURN_SENTINEL)?
+                    wr_u64(stk_r + stk_off, DEFAULT_RETURN_SENTINEL)?
+                    let bf = clone_cpu_for_diff(base_cpu)
+                    bf.gpr[x86_cpu.GPR_RSP] = stk_f + stk_off
+                    bf.gpr[x86_cpu.GPR_R14] = gs_f
+                    bf.gpr[x86_cpu.GPR_R15] = data_f
+                    bf.rip = code
+                    let br = clone_cpu_for_diff(base_cpu)
+                    br.gpr[x86_cpu.GPR_RSP] = stk_r + stk_off
+                    br.gpr[x86_cpu.GPR_R14] = gs_r
+                    br.gpr[x86_cpu.GPR_R15] = data_r
+                    br.rip = code
+                    assert_outcome_eq(
+                        bc.run_burst(mut bf, ctx_f, b, hooks, mut dc),
+                        run_ref_interp(mut br, ctx_r, b, ps),
+                    )
+                    assert (bf.gpr[x86_cpu.GPR_RSP] - stk_f) == (br.gpr[x86_cpu.GPR_RSP] - stk_r)
+                    bf.gpr[x86_cpu.GPR_RSP] = 0u64
+                    br.gpr[x86_cpu.GPR_RSP] = 0u64
+                    bf.gpr[x86_cpu.GPR_R14] = 0u64
+                    br.gpr[x86_cpu.GPR_R14] = 0u64
+                    bf.gpr[x86_cpu.GPR_R15] = 0u64
+                    br.gpr[x86_cpu.GPR_R15] = 0u64
+                    assert_cpu_identical(bf, br)
+                }
+            } else {
+                // Warm rerun on remaining trials to verify chained cache hits.
+                wr_bytes(data_f, init_data)?
+                wr_bytes(gs_f, init_gs)?
+                wr_u64(stk_f + stk_off, DEFAULT_RETURN_SENTINEL)?
+                let wf = clone_cpu_for_diff(base_cpu)
+                wf.gpr[x86_cpu.GPR_RSP] = stk_f + stk_off
+                wf.gpr[x86_cpu.GPR_R14] = gs_f
+                wf.gpr[x86_cpu.GPR_R15] = data_f
+                wf.rip = code
+                assert_outcome_eq(bc.run_burst(mut wf, ctx_f, 256u64, hooks, mut dc), out_r)
+            }
+        }
+
+        let st = bc.stats()
+        assert st.fast_steps > 5000u64
+        assert st.generic_steps > 100u64
+        assert st.fused_pairs > 50u64
+        assert st.chain_hits > 100u64
+        assert st.self_loops > 100u64
     }
 }

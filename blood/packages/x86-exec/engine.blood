@@ -37,8 +37,12 @@ pub struct ExecEngine {
     priv x87: x86_cpu.X87State
     priv avx512: x86_avx512.Avx512State
     priv last_jit_stats: JitBurstStats
+    priv fast_interp_enabled: bool
+    priv last_cache_gen: u64
+    priv last_cache_inv: u64
     pub hooks: HookRegistry
     pub cache: DecodeCache
+    pub fast_cache: FastBlockCache
     pub jit: JitArena
     priv call_arena_base: u64
     priv call_arena_bytes: u64
@@ -61,8 +65,12 @@ pub fn ExecEngine.with_cache_capacity(cache_cap: u64) -> ExecEngine {
         x87: x86_cpu.X87State.new()
         avx512: x86_avx512.Avx512State.new()
         last_jit_stats: JitBurstStats.zero()
+        fast_interp_enabled: cache_cap > 0u64
+        last_cache_gen: 1u64
+        last_cache_inv: 0u64
         hooks: HookRegistry.new()
         cache: DecodeCache.with_capacity(cache_cap)
+        fast_cache: FastBlockCache.new()
         jit: JitArena.empty()
         call_arena_base: 0u64
         call_arena_bytes: 0u64
@@ -195,6 +203,22 @@ pub fn ExecEngine.set_avx512_state(mut engine: ExecEngine, move st: x86_avx512.A
     engine.avx512 = move st
 }
 
+/// Enable or disable the pre-decoded 32-byte `FastOp` basic-block interpreter in
+/// `ExecMode.InterpOnly` (defaults to `true` when `cache_cap > 0`, `false` when `0`).
+pub fn ExecEngine.enable_fast_interp(mut engine: ExecEngine, enabled: bool) {
+    engine.fast_interp_enabled = enabled
+}
+
+/// Return `true` iff the pre-decoded `FastOp` basic-block interpreter is enabled.
+pub fn ExecEngine.is_fast_interp_enabled(engine: ExecEngine) -> bool {
+    engine.fast_interp_enabled
+}
+
+/// Return a snapshot of `engine.fast_cache` counters and occupancy.
+pub fn ExecEngine.fast_cache_stats(engine: ExecEngine) -> FastBlockStats {
+    engine.fast_cache.stats()
+}
+
 /// Return cumulative `JitBurstStats` collected during the most recent `call_guest*` call.
 pub fn ExecEngine.last_jit_stats(engine: ExecEngine) -> JitBurstStats {
     engine.last_jit_stats
@@ -207,8 +231,13 @@ pub fn ExecEngine.invalidate_code_range(
     start: u64,
     len: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let before_cg = code_gen()
     let removed = engine.cache.invalidate_range(start, len)
-    let _ = bump_code_gen()
+    let _ = engine.fast_cache.invalidate_range(start, len)
+    let after_cg = bump_code_gen()
+    note_local_code_gen(mut engine.fast_cache, before_cg, after_cg)
+    engine.last_cache_gen = engine.cache.generation
+    engine.last_cache_inv = engine.cache.invalidations
     removed
 }
 
@@ -220,8 +249,13 @@ pub fn ExecEngine.invalidate_code_range_jit(
     start: u64,
     len: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    let before_cg = code_gen()
     let removed = engine.cache.invalidate_range(start, len)
-    let _ = bump_code_gen()
+    let _ = engine.fast_cache.invalidate_range(start, len)
+    let after_cg = bump_code_gen()
+    note_local_code_gen(mut engine.fast_cache, before_cg, after_cg)
+    engine.last_cache_gen = engine.cache.generation
+    engine.last_cache_inv = engine.cache.invalidations
     let jit_removed = JitRunner.invalidate_range(start, len)?
     removed + jit_removed
 }
@@ -708,6 +742,49 @@ priv fn exec_loop_body(
                     add_jit_stats(mut engine.last_jit_stats, stats)
                     steps += stats.steps
                     call_rip = cr
+                    s
+                }
+            }
+        } else if engine.fast_interp_enabled {
+            if engine.cache.generation != engine.last_cache_gen || engine.cache.invalidations != engine.last_cache_inv {
+                engine.fast_cache.clear()
+                engine.last_cache_gen = engine.cache.generation
+                engine.last_cache_inv = engine.cache.invalidations
+            }
+            let remaining = max_steps - steps
+            let budget = if remaining > DEFAULT_FAST_BURST_BUDGET { DEFAULT_FAST_BURST_BUDGET } else { remaining }
+            match engine.fast_cache.run_burst(mut cpu, ictx, budget, engine.hooks, mut engine.cache) {
+                .NullRip { steps: s } => {
+                    steps += s
+                    cpu.rip = 0u64
+                    return .Fault {
+                        status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                        addr: 0u64
+                        rip: 0u64
+                        steps
+                    }
+                }
+                .DecodeErr { rip, err, steps: s } => {
+                    steps += s
+                    cpu.rip = rip
+                    return .DecodeError { rip, err, steps }
+                }
+                .MemFault { rip, steps: s, .. } => {
+                    steps += s
+                    cpu.rip = rip
+                    return .Fault {
+                        status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                        addr: 0u64
+                        rip
+                        steps
+                    }
+                }
+                .Stopped { stop: s, call_rip: cr, steps: st } => {
+                    steps += st
+                    call_rip = cr
+                    if s == .StepLimit && steps < max_steps {
+                        continue
+                    }
                     s
                 }
             }

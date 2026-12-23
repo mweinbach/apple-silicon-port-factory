@@ -1,0 +1,666 @@
+/// Flat basic-block arena (`FastBlockCache`) storing contiguous 32-byte `FastOp`
+/// sequences indexed by a power-of-two direct-mapped Fibonacci-hashed table of
+/// `BlkEntry` records.
+///
+/// Features:
+/// - Lazy allocation: `FastBlockCache.new()` performs zero heap allocations until the
+///   first block fill; `ops` grows incrementally via `push` up to `ops_cap` (default
+///   `65,536` ops = 2 MiB, configurable up to `1 Mi` ops).
+/// - O(1) generation-bump `clear()`, targeted scan/probe `invalidate_range(base, len)`
+///   for tiny ranges (`<= 1024` bytes), and O(1) generation bump for `(0, 0)` or
+///   `len > 1024`.
+/// - Automatic epoch synchronization against `GLOBAL_SLOT_CODE_GEN`,
+///   `GLOBAL_SLOT_VA_GEN`, and `HookRegistry.generation()`.
+/// - `cmp`/`test` + `jcc` macro-op fusion inside `fill_fast_block` (never fusing across
+///   a registered host hook at the `jcc` address).
+/// - Direct `(taken_slot, fall_slot)` block chaining slots (validated against `(gen, rip)`
+///   before every chained transfer).
+namespace x86_exec
+
+/// Default maximum `FastOp` entries in a `FastBlockCache` arena (`65,536 * 32 B = 2 MiB`).
+pub const DEFAULT_FAST_OPS_CAP: u64 = 65536u64
+
+/// Maximum permitted `FastOp` arena capacity (`1 Mi` ops = 32 MiB).
+pub const MAX_FAST_OPS_CAP: u64 = 1u64 << 20
+
+/// Default direct-mapped basic-block index capacity (`16,384` entries).
+pub const DEFAULT_FAST_BLOCKS_CAP: u64 = 16384u64
+
+/// Maximum permitted direct-mapped basic-block index capacity (`256 Ki` entries).
+pub const MAX_FAST_BLOCKS_CAP: u64 = 1u64 << 18
+
+/// Maximum number of x86-64 instructions lowered into a single basic block.
+pub const FAST_BLK_MAX_INSNS: u8 = 32u8
+
+/// Default step budget per `interp_burst` invocation.
+pub const DEFAULT_FAST_BURST_BUDGET: u64 = 8192u64
+
+/// Exact C-ABI size of `BlkEntry` in bytes (`<= 64 B`, `@derive(Copy)`).
+pub const FAST_BLK_ENTRY_SIZE_BYTES: u64 = 48u64
+
+priv const FAST_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const FAST_INV_SCAN_MAX_LEN: u64 = 1024u64
+
+/// Cached basic-block descriptor stored in `FastBlockCache.blocks` (48 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct BlkEntry {
+    pub rip: u64
+    pub taken_rip: u64
+    pub fall_rip: u64
+    pub start: u32
+    pub gen: u32
+    pub taken_slot: u32
+    pub fall_slot: u32
+    pub len_bytes: u16
+    pub count: u8
+    pub has_generic: bool
+    pub has_host_target: bool
+}
+
+/// Construct an empty/invalid `BlkEntry` (`gen = 0`, unlinked chaining slots).
+pub fn BlkEntry.empty() -> BlkEntry {
+    BlkEntry {
+        rip: 0u64
+        taken_rip: 0u64
+        fall_rip: 0u64
+        start: 0u32
+        gen: 0u32
+        taken_slot: FAST_SLOT_NONE
+        fall_slot: FAST_SLOT_NONE
+        len_bytes: 0u16
+        count: 0u8
+        has_generic: false
+        has_host_target: false
+    }
+}
+
+/// Cumulative counters and occupancy snapshot for a `FastBlockCache` (120 bytes;
+/// non-`Copy` so callers borrow by default without copying implicitly).
+@derive(Default, Eq, Hash, Show)
+pub struct FastBlockStats {
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub fills: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub invalidations: u64 = 0u64
+    pub arena_resets: u64 = 0u64
+    pub fused_pairs: u64 = 0u64
+    pub chain_hits: u64 = 0u64
+    pub self_loops: u64 = 0u64
+    pub fast_steps: u64 = 0u64
+    pub generic_steps: u64 = 0u64
+    pub blocks: u64 = 0u64
+    pub ops_used: u64 = 0u64
+    pub ops_capacity: u64 = 0u64
+    pub blocks_capacity: u64 = 0u64
+}
+
+/// Per-thread / per-engine flat basic-block arena and direct-mapped index.
+pub struct FastBlockCache {
+    priv ops: Vec<FastOp>
+    priv blocks: Vec<BlkEntry>
+    priv ops_cap: u32
+    priv blocks_cap: u32
+    priv shift: u32
+    priv cursor: u32
+    priv gen: u32
+    priv entries: u64
+    priv max_blk_len: u16
+    priv synced: bool
+    priv last_code_gen: u64
+    priv last_va_gen: u64
+    priv last_hook_gen: u64
+    priv last_hook_sig: u64
+    priv hits: u64
+    priv misses: u64
+    priv fills: u64
+    priv evictions: u64
+    priv invalidations: u64
+    priv arena_resets: u64
+    priv fused_pairs: u64
+    priv chain_hits: u64
+    priv self_loops: u64
+    priv fast_steps: u64
+    priv generic_steps: u64
+}
+
+priv fn round_up_pow2_blocks(requested: u64) -> (u32, u32) {
+    if requested == 0u64 {
+        return (0u32, 0u32)
+    }
+    let clamped = if requested > MAX_FAST_BLOCKS_CAP { MAX_FAST_BLOCKS_CAP } else { requested }
+    let bits: u32 = 0u32
+    let p: u64 = 1u64
+    while p < clamped && bits < 18u32 {
+        p <<= 1u64
+        bits += 1u32
+    }
+    let shift = if bits == 0u32 { 64u32 } else { 64u32 - bits }
+    (p.to_u32(), shift)
+}
+
+/// Create a `FastBlockCache` with default capacities (`65,536` ops, `16,384` blocks),
+/// lazily allocated on the first block fill.
+pub fn FastBlockCache.new() -> FastBlockCache {
+    FastBlockCache.with_capacity(DEFAULT_FAST_OPS_CAP, DEFAULT_FAST_BLOCKS_CAP)
+}
+
+/// Create a `FastBlockCache` with explicit `(ops_cap, blocks_cap)`.
+/// `blocks_cap` is rounded up to a power of two (capped at `MAX_FAST_BLOCKS_CAP`), and
+/// `ops_cap` is clamped to `[FAST_BLK_MAX_INSNS, MAX_FAST_OPS_CAP]`. Passing `0` for
+/// either disables caching while still permitting `run_burst` via uncached fallback.
+pub fn FastBlockCache.with_capacity(ops_cap: u64, blocks_cap: u64) -> FastBlockCache {
+    let disabled = ops_cap == 0u64 || blocks_cap == 0u64
+    let eff_ops: u32 = if disabled {
+        0u32
+    } else if ops_cap < FAST_BLK_MAX_INSNS.to_u64() {
+        FAST_BLK_MAX_INSNS.to_u32()
+    } else if ops_cap > MAX_FAST_OPS_CAP {
+        MAX_FAST_OPS_CAP.to_u32()
+    } else {
+        ops_cap.to_u32()
+    }
+    let (eff_blks, shift) = if disabled { (0u32, 0u32) } else { round_up_pow2_blocks(blocks_cap) }
+    FastBlockCache {
+        ops: []
+        blocks: []
+        ops_cap: eff_ops
+        blocks_cap: eff_blks
+        shift
+        cursor: 0u32
+        gen: 1u32
+        entries: 0u64
+        max_blk_len: 0u16
+        synced: false
+        last_code_gen: 0u64
+        last_va_gen: 0u64
+        last_hook_gen: 0u64
+        last_hook_sig: 0u64
+        hits: 0u64
+        misses: 0u64
+        fills: 0u64
+        evictions: 0u64
+        invalidations: 0u64
+        arena_resets: 0u64
+        fused_pairs: 0u64
+        chain_hits: 0u64
+        self_loops: 0u64
+        fast_steps: 0u64
+        generic_steps: 0u64
+    }
+}
+
+priv fn ensure_fast_blocks(mut bc: FastBlockCache) {
+    let cap = bc.blocks_cap.to_u64()
+    if cap == 0u64 || bc.blocks.len() == cap {
+        return
+    }
+    let tbl: Vec<BlkEntry> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        tbl.push(BlkEntry.empty())
+    }
+    bc.blocks = move tbl
+}
+
+@overflow(wrap)
+priv fn fast_block_slot(bc: FastBlockCache, rip: u64) -> u64 {
+    let cap = bc.blocks_cap.to_u64()
+    if cap <= 1u64 {
+        return 0u64
+    }
+    let mask = cap - 1u64
+    (std.u64.wrapping_mul(rip, FAST_HASH_MUL) >> bc.shift.to_u64()) & mask
+}
+
+priv fn bump_block_gen(mut bc: FastBlockCache) {
+    let next = std.u32.wrapping_add(bc.gen, 1u32)
+    if next == 0u32 {
+        let n = bc.blocks.len()
+        let i: u64 = 0u64
+        while i < n {
+            bc.blocks[i].gen = 0u32
+            i += 1u64
+        }
+        bc.gen = 1u32
+    } else {
+        bc.gen = next
+    }
+}
+
+/// Discard all cached blocks and reset the `FastOp` arena cursor in O(1) via a
+/// generation bump (sweeping slots only on 32-bit generation wrap).
+pub fn FastBlockCache.clear(mut bc: FastBlockCache) {
+    bc.invalidations += bc.entries
+    bc.entries = 0u64
+    bc.cursor = 0u32
+    bc.max_blk_len = 0u16
+    bump_block_gen(mut bc)
+}
+
+/// Evict every cached block overlapping `[base, base + len)`. Returns the count removed.
+///
+/// - `(0, 0)` performs a full O(1) generation-bump `clear()`.
+/// - Any other `len == 0` removes nothing.
+/// - `len > 1024` performs an O(1) generation-bump `clear()`.
+/// - `1..=1024` probes/scans candidate blocks and clears `gen = 0` (which also breaks
+///   any inbound `(taken_slot, fall_slot)` links because chained transitions validate
+///   `gen == bc.gen`).
+pub fn FastBlockCache.invalidate_range(mut bc: FastBlockCache, base: u64, len: u64) -> u64 {
+    if len == 0u64 {
+        if base == 0u64 && bc.entries > 0u64 {
+            let prev = bc.entries
+            bc.clear()
+            return prev
+        }
+        return 0u64
+    }
+    if bc.entries == 0u64 || bc.blocks.is_empty() {
+        return 0u64
+    }
+    if len > FAST_INV_SCAN_MAX_LEN {
+        let prev = bc.entries
+        bc.clear()
+        return prev
+    }
+    let probe_back: u64 = if bc.max_blk_len > 1u16 {
+        (bc.max_blk_len - 1u16).to_u64()
+    } else {
+        0u64
+    }
+    let probe_count = len + probe_back
+    let n = bc.blocks.len()
+    let gen = bc.gen
+    let removed: u64 = 0u64
+    if probe_count <= n {
+        let probe_start = std.u64.wrapping_sub(base, probe_back)
+        let k: u64 = 0u64
+        while k < probe_count {
+            let cand = std.u64.wrapping_add(probe_start, k)
+            let idx = fast_block_slot(bc, cand)
+            if bc.blocks[idx].gen == gen && bc.blocks[idx].rip == cand {
+                let blen = bc.blocks[idx].len_bytes.to_u64()
+                if ranges_overlap(cand, blen, base, len) {
+                    bc.blocks[idx].gen = 0u32
+                    removed += 1u64
+                }
+            }
+            k += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < n {
+            if bc.blocks[i].gen == gen {
+                let blen = bc.blocks[i].len_bytes.to_u64()
+                if ranges_overlap(bc.blocks[i].rip, blen, base, len) {
+                    bc.blocks[i].gen = 0u32
+                    removed += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+    bc.entries -= removed
+    bc.invalidations += removed
+    removed
+}
+
+@overflow(wrap)
+priv fn hook_registry_sig(hooks: HookRegistry) -> u64 {
+    let h = hooks.len() ^ (hooks.low_min * FAST_HASH_MUL)
+    h ^= (hooks.low_max * 0xBF58_476D_1CE4_E5B9u64)
+    h ^= (hooks.high_min * 0x94D0_49BB_1331_11EBu64)
+    h ^= (hooks.high_max.rotate_left(17u64))
+    h ^ hooks.low_page_bloom[0u64]
+}
+
+priv fn sync_epochs_inner(
+    mut bc: FastBlockCache,
+    hooks_gen: u64,
+    hooks_sig: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let cg = code_gen()
+    let vg = va_gen()
+    if !bc.synced {
+        bc.synced = true
+        bc.last_code_gen = cg
+        bc.last_va_gen = vg
+        bc.last_hook_gen = hooks_gen
+        bc.last_hook_sig = hooks_sig
+        return
+    }
+    if cg != bc.last_code_gen || vg != bc.last_va_gen || hooks_gen != bc.last_hook_gen || hooks_sig != bc.last_hook_sig {
+        bc.clear()
+        bc.last_code_gen = cg
+        bc.last_va_gen = vg
+        bc.last_hook_gen = hooks_gen
+        bc.last_hook_sig = hooks_sig
+    }
+}
+
+/// Synchronize `bc` against `GLOBAL_SLOT_CODE_GEN`, `GLOBAL_SLOT_VA_GEN`, and
+/// `hooks_gen`, performing an O(1) `clear()` if any changed since the last sync.
+/// Note: callers reusing one `FastBlockCache` across distinct `HookRegistry` instances
+/// should call `clear()` (or `run_burst` which also checks registry bounds).
+pub fn FastBlockCache.sync_epochs(
+    mut bc: FastBlockCache,
+    hooks_gen: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    sync_epochs_inner(mut bc, hooks_gen, bc.last_hook_sig)
+}
+
+/// Record a `GLOBAL_SLOT_CODE_GEN` advance caused by our own targeted `invalidate_range`
+/// (avoiding a redundant full clear when no external writer bumped `code_gen`).
+priv fn note_local_code_gen(mut bc: FastBlockCache, before_cg: u64, after_cg: u64) {
+    if bc.synced && bc.last_code_gen == before_cg {
+        bc.last_code_gen = after_cg
+    }
+}
+
+/// Look up the live `BlkEntry` starting at `rip` without modifying stats.
+pub fn FastBlockCache.peek_block(bc: FastBlockCache, rip: u64) -> Option<BlkEntry> {
+    if bc.blocks_cap == 0u32 || bc.blocks.is_empty() {
+        return .None
+    }
+    let idx = fast_block_slot(bc, rip)
+    let e = bc.blocks[idx]
+    if e.gen == bc.gen && e.rip == rip {
+        .Some(e)
+    } else {
+        .None
+    }
+}
+
+/// Read the `FastOp` stored at arena index `index`, or `.None` if out of bounds.
+pub fn FastBlockCache.op_at(bc: FastBlockCache, index: u64) -> Option<FastOp> {
+    if index >= bc.ops.len() {
+        .None
+    } else {
+        .Some(bc.ops[index])
+    }
+}
+
+/// Reset all performance counters without evicting cached blocks.
+pub fn FastBlockCache.reset_stats(mut bc: FastBlockCache) {
+    bc.hits = 0u64
+    bc.misses = 0u64
+    bc.fills = 0u64
+    bc.evictions = 0u64
+    bc.invalidations = 0u64
+    bc.arena_resets = 0u64
+    bc.fused_pairs = 0u64
+    bc.chain_hits = 0u64
+    bc.self_loops = 0u64
+    bc.fast_steps = 0u64
+    bc.generic_steps = 0u64
+}
+
+/// Return a snapshot of current counters and occupancy.
+pub fn FastBlockCache.stats(bc: FastBlockCache) -> FastBlockStats {
+    FastBlockStats {
+        hits: bc.hits
+        misses: bc.misses
+        fills: bc.fills
+        evictions: bc.evictions
+        invalidations: bc.invalidations
+        arena_resets: bc.arena_resets
+        fused_pairs: bc.fused_pairs
+        chain_hits: bc.chain_hits
+        self_loops: bc.self_loops
+        fast_steps: bc.fast_steps
+        generic_steps: bc.generic_steps
+        blocks: bc.entries
+        ops_used: bc.cursor.to_u64()
+        ops_capacity: bc.ops_cap.to_u64()
+        blocks_capacity: bc.blocks_cap.to_u64()
+    }
+}
+
+pub fn FastBlockCache.len(bc: FastBlockCache) -> u64 {
+    bc.entries
+}
+
+pub fn FastBlockCache.is_empty(bc: FastBlockCache) -> bool {
+    bc.entries == 0u64
+}
+
+pub fn FastBlockCache.ops_capacity(bc: FastBlockCache) -> u64 {
+    bc.ops_cap.to_u64()
+}
+
+pub fn FastBlockCache.blocks_capacity(bc: FastBlockCache) -> u64 {
+    bc.blocks_cap.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Basic-block fill + `cmp`/`test`+`jcc` fusion
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum FillResult {
+    Filled(u64)
+    NullRip
+    DecodeErr(x86_decode_mini.DecodeError)
+}
+
+priv fn store_arena_op(mut bc: FastBlockCache, pos: u64, op: FastOp) {
+    if pos < bc.ops.len() {
+        bc.ops[pos] = op
+    } else {
+        bc.ops.push(op)
+    }
+}
+
+priv fn stops_speculative_block(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Div | .Idiv | .Int | .Int1 | .Int3 | .Into | .Ud2 | .Syscall | .Hlt | .Xend => true
+        _ => false
+    }
+}
+
+priv fn direct_branch_target(op: FastOp) -> Option<u64> {
+    match op.kind {
+        K_JCC | K_JMP_REL | K_CALL_REL | K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM
+        | K_TESTJ_RR | K_TESTJ_RI => .Some(op.aux)
+        _ => .None
+    }
+}
+
+/// Decode and lower up to `FAST_BLK_MAX_INSNS` straight-line instructions starting at
+/// `start_rip` into `bc`, fusing eligible `cmp`/`test` + `jcc` pairs with no intervening
+/// host hook.
+///
+/// Never crosses into a new host page after instruction `0` so a trapping instruction
+/// near a page end cannot trigger a speculative fault on an adjacent `PROT_NONE` page.
+priv fn fill_fast_block(
+    mut bc: FastBlockCache,
+    start_rip: u64,
+    page_sz: u64,
+    mut decode_cache: DecodeCache,
+    is_host_target: u64 -> bool,
+) -> FillResult needs { port_guest_mem.GuestMemSys } {
+    if start_rip == 0u64 {
+        return .NullRip
+    }
+    ensure_fast_blocks(mut bc)
+    if bc.cursor.to_u64() + FAST_BLK_MAX_INSNS.to_u64() > bc.ops_cap.to_u64() {
+        bc.arena_resets += 1u64
+        bc.clear()
+    }
+    let start = bc.cursor.to_u64()
+    let ps = if page_sz >= 4096u64 { page_sz } else { 4096u64 }
+    let start_page = start_rip & (std.u64.MAX ^ (ps - 1u64))
+
+    let cur = start_rip
+    let n: u64 = 0u64
+    let total_len: u64 = 0u64
+    let has_generic = false
+    let has_host_target = false
+    let last_flow: x86_ir.FlowControl = .Next
+    let last_op = FastOp.empty()
+
+    while n < FAST_BLK_MAX_INSNS.to_u64() {
+        if n > 0u64 {
+            // Stop at page boundaries (including the final 14 bytes of the page) and
+            // registered host hooks so a speculative `n >= 1` fetch can never cross into
+            // an adjacent `PROT_NONE` guard page or fuse across an interior hook.
+            let page_off = cur & (ps - 1u64)
+            if (cur & (std.u64.MAX ^ (ps - 1u64))) != start_page || (ps - page_off) < x86_decode_ext.MAX_INSN_LEN {
+                break
+            }
+            if is_host_target(cur) {
+                break
+            }
+        }
+        let fop: FastOp = FastOp.empty()
+        let flow: x86_ir.FlowControl = .Next
+        let ilen: u64 = 0u64
+        let next_ip: u64 = 0u64
+        let stop_here = false
+        if n == 0u64 {
+            let prep = prepare_cached_insn(mut decode_cache, cur, ps)
+            match prep {
+                .Slot(dc_idx) => {
+                    let dslot = if dc_idx < FAST_SLOT_NONE.to_u64() { dc_idx.to_u32() } else { FAST_SLOT_NONE }
+                    fop = lower_fast_op(decode_cache.slots[dc_idx].insn, total_len.to_u32(), dslot)
+                    flow = decode_cache.slots[dc_idx].insn.flow
+                    ilen = decode_cache.slots[dc_idx].insn.len.to_u64()
+                    next_ip = decode_cache.slots[dc_idx].insn.next_ip()
+                    stop_here = stops_speculative_block(decode_cache.slots[dc_idx].insn.mnemonic)
+                }
+                .Uncached(ins) => {
+                    fop = lower_fast_op(ins, total_len.to_u32(), FAST_SLOT_NONE)
+                    flow = ins.flow
+                    ilen = ins.len.to_u64()
+                    next_ip = ins.next_ip()
+                    stop_here = stops_speculative_block(ins.mnemonic)
+                }
+                .NullRip => return .NullRip
+                .DecodeErr(err) => return .DecodeErr(err)
+            }
+        } else if decode_cache.peek(cur) is .Some(cached_ins) {
+            let dc_idx = slot_index(decode_cache, cur)
+            let dslot = if dc_idx < FAST_SLOT_NONE.to_u64() { dc_idx.to_u32() } else { FAST_SLOT_NONE }
+            fop = lower_fast_op(cached_ins, total_len.to_u32(), dslot)
+            flow = cached_ins.flow
+            ilen = cached_ins.len.to_u64()
+            next_ip = cached_ins.next_ip()
+            stop_here = stops_speculative_block(cached_ins.mnemonic)
+        } else {
+            // Decode speculative tail instructions (`n >= 1`) without inserting them into
+            // `DecodeCache`, so bytes following an early-trapping instruction (e.g. `idiv`
+            // or `mov rax, [0]`) cannot pollute `DecodeCache` before they are written/run.
+            match move (try fetch_and_decode_guest(cur, ps)) {
+                .Ok(ins) => {
+                    fop = lower_fast_op(ins, total_len.to_u32(), FAST_SLOT_NONE)
+                    flow = ins.flow
+                    ilen = ins.len.to_u64()
+                    next_ip = ins.next_ip()
+                    stop_here = stops_speculative_block(ins.mnemonic)
+                }
+                .Err(_) => break
+            }
+        }
+        if fop.kind == K_GENERIC {
+            has_generic = true
+        }
+        store_arena_op(mut bc, start + n, fop)
+        n += 1u64
+        total_len += ilen
+        last_flow = flow
+        last_op = fop
+        if flow != .Next || stop_here || ilen == 0u64 || next_ip <= cur {
+            break
+        }
+        cur = next_ip
+    }
+
+    if n == 0u64 {
+        return .NullRip
+    }
+
+    // Fuse `cmp`/`test` + `jcc` pairs within the block (interior hooks already split
+    // blocks above, so no hook can sit between `ops[start + i]` and `ops[start + i + 1]`).
+    if n >= 2u64 {
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let first = bc.ops[start + i]
+            let second = bc.ops[start + i + 1u64]
+            if try_fuse_cmp_jcc(first, second) is .Some(fused) {
+                bc.ops[start + i] = fused
+                bc.fused_pairs += 1u64
+                if i + 1u64 == n - 1u64 {
+                    last_op = fused
+                }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+    }
+
+    let taken_rip: u64 = 0u64
+    if direct_branch_target(last_op) is .Some(t) {
+        taken_rip = t
+        if is_host_target(t) {
+            has_host_target = true
+        }
+    }
+    let fall_rip: u64 = if last_flow == .Next || last_flow == .ConditionalBranch {
+        std.u64.wrapping_add(start_rip, total_len)
+    } else {
+        0u64
+    }
+
+    bc.cursor = (start + n).to_u32()
+    bc.fills += 1u64
+    let blen_u16 = total_len.to_u16()
+    if blen_u16 > bc.max_blk_len {
+        bc.max_blk_len = blen_u16
+    }
+
+    let slot = fast_block_slot(bc, start_rip)
+    let prev = bc.blocks[slot]
+    if prev.gen == bc.gen {
+        if prev.rip != start_rip {
+            bc.evictions += 1u64
+        }
+    } else {
+        bc.entries += 1u64
+    }
+    bc.blocks[slot] = BlkEntry {
+        rip: start_rip
+        taken_rip
+        fall_rip
+        start: start.to_u32()
+        gen: bc.gen
+        taken_slot: FAST_SLOT_NONE
+        fall_slot: FAST_SLOT_NONE
+        len_bytes: blen_u16
+        count: n.to_u8()
+        has_generic
+        has_host_target
+    }
+    .Filled(slot)
+}
+
+/// Explicitly decode/fill and return the cached `BlkEntry` starting at `start_rip`
+/// (synchronizing epochs first). Fails with `ExecError` if decoding at `start_rip` fails.
+pub fn FastBlockCache.fill(
+    mut bc: FastBlockCache,
+    start_rip: u64,
+    hooks: HookRegistry,
+    mut decode_cache: DecodeCache,
+) -> BlkEntry needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if bc.ops_cap == 0u32 || bc.blocks_cap == 0u32 {
+        fail .InvalidArgument
+    }
+    sync_epochs_inner(mut bc, hooks.generation(), hook_registry_sig(hooks))
+    let ps = cached_page_size(mut decode_cache)
+    let res = fill_fast_block(mut bc, start_rip, ps, mut decode_cache) { va => hooks.is_host_target(va) }
+    match res {
+        .Filled(slot) => bc.blocks[slot]
+        .NullRip => fail .NullAddress
+        .DecodeErr(err) => fail .Decode(err)
+    }
+}

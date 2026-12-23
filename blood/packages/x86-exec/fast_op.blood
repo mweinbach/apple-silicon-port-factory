@@ -1,0 +1,777 @@
+/// Compact 32-byte pre-decoded `FastOp` IR and `x86_ir.DecodedInsn` lowering
+/// for the `x86_exec` basic-block interpreter (`FastBlockCache`).
+///
+/// Every `FastOp` is `@repr(C)` and exactly 32 bytes (2 ops per 64-byte cache
+/// line, `@derive(Copy)`). Unsupported mnemonics, `LOCK`, `FS:`, `VEX`/`EVEX`/
+/// `XOP`, legacy high-byte GPRs (`AH..BH`), 16-bit `PUSH`/`POP`, and other cold
+/// or privileged encodings lower to `K_GENERIC` (`0`) so `interp_burst` delegates
+/// them verbatim to `x86_interp.step_detail_with` / `step_detail_with_ext`.
+namespace x86_exec
+
+/// Exact C-ABI size of `FastOp` in bytes (fits two per 64-byte cache line).
+pub const FAST_OP_SIZE_BYTES: u64 = 32u64
+
+/// Sentinel meaning "no register operand / no base / no index".
+pub const FAST_REG_NONE: u8 = 0xFFu8
+
+/// Sentinel meaning "no linked block slot / no cached `DecodeCache` slot".
+pub const FAST_SLOT_NONE: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// `FastOp.kind` opcode tags (`0` = generic fallback; `1..=80` = fast scalar/SSE2)
+// ---------------------------------------------------------------------------
+
+pub const K_GENERIC: u8 = 0u8
+pub const K_NOP: u8 = 1u8
+pub const K_MOV_RR: u8 = 2u8
+pub const K_MOV_RI: u8 = 3u8
+pub const K_MOV_RM: u8 = 4u8
+pub const K_MOV_MR: u8 = 5u8
+pub const K_MOV_MI: u8 = 6u8
+pub const K_MOVZX_RR: u8 = 7u8
+pub const K_MOVZX_RM: u8 = 8u8
+pub const K_MOVSX_RR: u8 = 9u8
+pub const K_MOVSX_RM: u8 = 10u8
+pub const K_MOVSXD_RR: u8 = 11u8
+pub const K_LEA: u8 = 12u8
+pub const K_PUSH_R: u8 = 13u8
+pub const K_POP_R: u8 = 14u8
+pub const K_PUSH_I: u8 = 15u8
+pub const K_ADD_RR: u8 = 16u8
+pub const K_ADD_RI: u8 = 17u8
+pub const K_ADD_RM: u8 = 18u8
+pub const K_ADD_MR: u8 = 19u8
+pub const K_SUB_RR: u8 = 20u8
+pub const K_SUB_RI: u8 = 21u8
+pub const K_SUB_RM: u8 = 22u8
+pub const K_SUB_MR: u8 = 23u8
+pub const K_ADC_RR: u8 = 24u8
+pub const K_ADC_RI: u8 = 25u8
+pub const K_SBB_RR: u8 = 26u8
+pub const K_SBB_RI: u8 = 27u8
+pub const K_AND_RR: u8 = 28u8
+pub const K_AND_RI: u8 = 29u8
+pub const K_OR_RR: u8 = 30u8
+pub const K_OR_RI: u8 = 31u8
+pub const K_XOR_RR: u8 = 32u8
+pub const K_XOR_RI: u8 = 33u8
+pub const K_CMP_RR: u8 = 34u8
+pub const K_CMP_RI: u8 = 35u8
+pub const K_CMP_RM: u8 = 36u8
+pub const K_TEST_RR: u8 = 37u8
+pub const K_TEST_RI: u8 = 38u8
+pub const K_INC_R: u8 = 39u8
+pub const K_DEC_R: u8 = 40u8
+pub const K_NEG_R: u8 = 41u8
+pub const K_NOT_R: u8 = 42u8
+pub const K_SHL_RI: u8 = 43u8
+pub const K_SHL_RC: u8 = 44u8
+pub const K_SHR_RI: u8 = 45u8
+pub const K_SHR_RC: u8 = 46u8
+pub const K_SAR_RI: u8 = 47u8
+pub const K_SAR_RC: u8 = 48u8
+pub const K_IMUL_RR: u8 = 49u8
+pub const K_IMUL_RRI: u8 = 50u8
+pub const K_CMOV_RR: u8 = 51u8
+pub const K_CMOV_RM: u8 = 52u8
+pub const K_SETCC_R: u8 = 53u8
+pub const K_JCC: u8 = 54u8
+pub const K_CMPJ_RR: u8 = 55u8
+pub const K_CMPJ_RI: u8 = 56u8
+pub const K_CMPJ_RM: u8 = 57u8
+pub const K_TESTJ_RR: u8 = 58u8
+pub const K_TESTJ_RI: u8 = 59u8
+pub const K_JMP_REL: u8 = 60u8
+pub const K_JMP_IND: u8 = 61u8
+pub const K_CALL_REL: u8 = 62u8
+pub const K_CALL_IND: u8 = 63u8
+pub const K_RET: u8 = 64u8
+pub const K_RET_IMM: u8 = 65u8
+pub const K_MOVSS: u8 = 66u8
+pub const K_MOVSD: u8 = 67u8
+pub const K_ADDSS: u8 = 68u8
+pub const K_ADDSD: u8 = 69u8
+pub const K_SUBSS: u8 = 70u8
+pub const K_SUBSD: u8 = 71u8
+pub const K_MULSS: u8 = 72u8
+pub const K_MULSD: u8 = 73u8
+pub const K_DIVSS: u8 = 74u8
+pub const K_DIVSD: u8 = 75u8
+pub const K_UCOMISS: u8 = 76u8
+pub const K_UCOMISD: u8 = 77u8
+pub const K_MOVAPS: u8 = 78u8
+pub const K_MOVUPS: u8 = 79u8
+pub const K_MOVDQU: u8 = 80u8
+
+/// Total number of `K_*` discriminators (including `K_GENERIC = 0`).
+pub const FAST_OP_KIND_COUNT: u8 = 81u8
+
+// ---------------------------------------------------------------------------
+// `FastOp.sub` width codes & SSE operand-form codes
+// ---------------------------------------------------------------------------
+
+pub const FAST_W8: u8 = 0u8
+pub const FAST_W16: u8 = 1u8
+pub const FAST_W32: u8 = 2u8
+pub const FAST_W64: u8 = 3u8
+
+pub const FAST_SSE_RR: u8 = 0u8
+pub const FAST_SSE_RM: u8 = 1u8
+pub const FAST_SSE_MR: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// `FastOp.flags` bit definitions
+// ---------------------------------------------------------------------------
+
+pub const FAST_FLAG_NONE: u16 = 0u16
+/// Non-zero displacement or pre-folded `RIP`/`EIP`-relative address in `disp_or_imm`.
+pub const FAST_FLAG_HAS_DISP: u16 = 1u16 << 0
+/// Original memory operand used `RIP` or `EIP` base (already folded into `disp_or_imm`).
+pub const FAST_FLAG_RIP_REL: u16 = 1u16 << 1
+/// Memory operand uses `GS:` segment base (`ctx.gs_base` else `cpu.jx.teb`).
+pub const FAST_FLAG_GS_SEG: u16 = 1u16 << 2
+/// Destination is a 32-bit GPR (write zero-extends to 64 bits and sets `last_bits = 64`).
+pub const FAST_FLAG_ZERO_EXT32: u16 = 1u16 << 3
+/// 32-bit address-size override (`0x67`, `.EIP`, or 32-bit base/index): mask EA to 32 bits
+/// prior to adding the `GS:` segment base.
+pub const FAST_FLAG_ADDR32: u16 = 1u16 << 4
+/// Set on `K_CMPJ_*` / `K_TESTJ_*` paired with the immediately following `K_JCC` slot.
+pub const FAST_FLAG_FUSED: u16 = 1u16 << 5
+/// SIB index scale shift (`0..=3` for scales `1/2/4/8`) stored in bits `6..7`.
+pub const FAST_FLAG_SCALE_SHIFT: u16 = 6u16
+pub const FAST_FLAG_SCALE_MASK: u16 = 3u16 << 6
+/// 4-bit x86 condition nibble (`0x0..=0xF`) stored in bits `8..11` (for `Jcc`, `Cmov`,
+/// `Setcc`, and fused `Cmpj*`/`Testj*`).
+pub const FAST_FLAG_CC_SHIFT: u16 = 8u16
+pub const FAST_FLAG_CC_MASK: u16 = 0x0Fu16 << 8
+
+/// Compact 32-byte pre-decoded x86-64 operation (2 per 64-byte cache line).
+///
+/// Field conventions:
+/// - Register/memory forms uniformly encode memory addressing in `(src = base,
+///   idx = index, disp_or_imm = disp, flags = mem/scale bits)` and the non-address
+///   register (load dest, store source, or SSE operand) in `dst`.
+/// - `K_MOV_MI` places the pre-extended immediate in `aux`.
+/// - `K_JCC`, `K_JMP_REL`, `K_CALL_REL` place the resolved 64-bit target RIP in `aux`.
+/// - `K_JMP_IND` / `K_CALL_IND` store a GPR index in `dst` for register-indirect, or
+///   `FAST_REG_NONE` for memory-indirect.
+/// - Fused `K_CMPJ_*` / `K_TESTJ_*` retain the compare/test operands, `sub`, `len`, and
+///   `rip_off`, store `FAST_FLAG_FUSED | (jcc_cc << 8)` in `flags`, the `jcc` target RIP
+///   in `aux`, and the `jcc` byte length in `imm2`. Slot `i + 1` stays a plain `K_JCC`.
+/// - `K_GENERIC` stores the full instruction RIP in `aux` and an optional `DecodeCache`
+///   slot hint in `imm2` (`FAST_SLOT_NONE` if uncached).
+@repr(C)
+@derive(Copy, Eq)
+pub struct FastOp {
+    pub kind: u8
+    pub sub: u8
+    pub dst: u8
+    pub src: u8
+    pub idx: u8
+    pub len: u8
+    pub flags: u16
+    pub disp_or_imm: u64
+    pub aux: u64
+    pub rip_off: u32
+    pub imm2: u32
+}
+
+/// Construct a `K_GENERIC` fallback op for `rip` with byte length `len`.
+pub fn FastOp.generic(rip: u64, len: u8, rip_off: u32, decode_slot: u32) -> FastOp {
+    FastOp {
+        kind: K_GENERIC
+        sub: 0u8
+        dst: FAST_REG_NONE
+        src: FAST_REG_NONE
+        idx: FAST_REG_NONE
+        len
+        flags: FAST_FLAG_NONE
+        disp_or_imm: 0u64
+        aux: rip
+        rip_off
+        imm2: decode_slot
+    }
+}
+
+/// Construct an empty `K_GENERIC` placeholder op.
+pub fn FastOp.empty() -> FastOp {
+    FastOp.generic(0u64, 0u8, 0u32, FAST_SLOT_NONE)
+}
+
+/// Return the condition-code nibble (`0x0..=0xF`) packed into `op.flags`.
+pub fn FastOp.cc(op: FastOp) -> u8 {
+    ((op.flags & FAST_FLAG_CC_MASK) >> FAST_FLAG_CC_SHIFT).to_u8()
+}
+
+/// Return the operand bit width (`8`, `16`, `32`, or `64`) for width code `wc & 3`.
+pub fn fast_width_bits(wc: u8) -> u32 {
+    8u32 << (wc & 3u8).to_u32()
+}
+
+priv fn width_code(bits: u32) -> Option<u8> {
+    match bits {
+        8u32 => .Some(FAST_W8)
+        16u32 => .Some(FAST_W16)
+        32u32 => .Some(FAST_W32)
+        64u32 => .Some(FAST_W64)
+        _ => .None
+    }
+}
+
+priv fn zext_flag(wc: u8) -> u16 {
+    if wc == FAST_W32 { FAST_FLAG_ZERO_EXT32 } else { 0u16 }
+}
+
+priv fn low_gpr_info(r: x86_ir.Reg) -> Option<(u8, u8)> {
+    if !r.is_gpr() || r.is_high8() {
+        return .None
+    }
+    let idx = r.index()
+    if idx >= 16u8 {
+        return .None
+    }
+    let .Some(wc) = width_code(r.bit_width().to_u32()) else { return .None }
+    .Some((idx, wc))
+}
+
+priv fn low_xmm_index(r: x86_ir.Reg) -> Option<u8> {
+    if !r.is_xmm() {
+        return .None
+    }
+    let idx = r.index()
+    if idx >= 16u8 {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn imm_extended(op: x86_ir.Operand, dst_bits: u32) -> Option<u64> {
+    if op.kind != .Imm && op.kind != .NearBranch {
+        return .None
+    }
+    let w = op.width_bits.to_u32()
+    let raw = if w != 0u32 && w < dst_bits {
+        x86_interp.sign_extend(op.imm, w)
+    } else {
+        op.imm
+    }
+    .Some(raw & x86_interp.width_mask(dst_bits))
+}
+
+@derive(Copy)
+priv struct EncodedMem {
+    base: u8
+    idx: u8
+    disp: u64
+    flags: u16
+}
+
+@overflow(wrap)
+priv fn encode_mem(
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    ignore_seg: bool,
+) -> Option<EncodedMem> {
+    if addr_size_bits != 64u8 && addr_size_bits != 32u8 {
+        return .None
+    }
+    let flags: u16 = if addr_size_bits == 32u8 { FAST_FLAG_ADDR32 } else { 0u16 }
+    if !ignore_seg {
+        match mem.seg {
+            .None | .DS | .SS | .ES | .CS => {}
+            .GS => flags |= FAST_FLAG_GS_SEG
+            _ => return .None
+        }
+    }
+    let disp = mem.disp.cast_unsigned()
+    let base = FAST_REG_NONE
+    if !mem.base.is_none() {
+        if mem.base == .RIP {
+            disp += next_ip
+            flags |= FAST_FLAG_RIP_REL | FAST_FLAG_HAS_DISP
+        } else if mem.base == .EIP {
+            disp += next_ip
+            flags |= FAST_FLAG_RIP_REL | FAST_FLAG_ADDR32 | FAST_FLAG_HAS_DISP
+        } else if mem.base.is_gpr() && !mem.base.is_high8() {
+            let bw = mem.base.bit_width()
+            if bw == 32u16 {
+                flags |= FAST_FLAG_ADDR32
+            } else if bw != 64u16 {
+                return .None
+            }
+            let bi = mem.base.index()
+            if bi >= 16u8 {
+                return .None
+            }
+            base = bi
+        } else {
+            return .None
+        }
+    }
+    let idx = FAST_REG_NONE
+    if !mem.index.is_none() {
+        if !mem.index.is_gpr() || mem.index.is_high8() {
+            return .None
+        }
+        let iw = mem.index.bit_width()
+        if iw == 32u16 {
+            flags |= FAST_FLAG_ADDR32
+        } else if iw != 64u16 {
+            return .None
+        }
+        let ii = mem.index.index()
+        if ii >= 16u8 {
+            return .None
+        }
+        idx = ii
+        let sc: u16 = match mem.scale {
+            0u8 | 1u8 => 0u16
+            2u8 => 1u16
+            4u8 => 2u16
+            8u8 => 3u16
+            _ => return .None
+        }
+        flags |= sc << FAST_FLAG_SCALE_SHIFT
+    }
+    if disp != 0u64 {
+        flags |= FAST_FLAG_HAS_DISP
+    }
+    .Some(EncodedMem { base, idx, disp, flags })
+}
+
+priv fn make_op(
+    kind: u8,
+    sub: u8,
+    dst: u8,
+    src: u8,
+    idx: u8,
+    len: u8,
+    flags: u16,
+    disp_or_imm: u64,
+    aux: u64,
+    rip_off: u32,
+) -> FastOp {
+    FastOp { kind, sub, dst, src, idx, len, flags, disp_or_imm, aux, rip_off, imm2: 0u32 }
+}
+
+priv fn lower_alu_rr_ri_rm_mr(
+    ins: x86_ir.DecodedInsn,
+    k_rr: u8,
+    k_ri: u8,
+    k_rm: u8,
+    k_mr: u8,
+    writes_dst: bool,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    if ins.op_count != 2u8 {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind == .Reg {
+        let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+        let bits = fast_width_bits(wc)
+        let zf = if writes_dst { zext_flag(wc) } else { 0u16 }
+        match op1.kind {
+            .Reg => {
+                if k_rr == 0u8 { return .None }
+                let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+                if swc != wc { return .None }
+                .Some(make_op(k_rr, wc, d, s, FAST_REG_NONE, ins.len, zf, 0u64, 0u64, rip_off))
+            }
+            .Imm => {
+                if k_ri == 0u8 { return .None }
+                let .Some(imm) = imm_extended(op1, bits) else { return .None }
+                .Some(make_op(k_ri, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zf, imm, 0u64, rip_off))
+            }
+            .Mem => {
+                if k_rm == 0u8 { return .None }
+                let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                .Some(make_op(k_rm, wc, d, m.base, m.idx, ins.len, m.flags | zf, m.disp, 0u64, rip_off))
+            }
+            _ => .None
+        }
+    } else if op0.kind == .Mem && op1.kind == .Reg && k_mr != 0u8 {
+        let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+        let bits = x86_interp.op_bits(ins, 0u8)
+        let .Some(wc) = width_code(bits) else { return .None }
+        if swc != wc { return .None }
+        let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        .Some(make_op(k_mr, wc, s, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
+    } else {
+        .None
+    }
+}
+
+priv fn lower_shift(
+    ins: x86_ir.DecodedInsn,
+    k_ri: u8,
+    k_rc: u8,
+    rip_off: u32,
+) -> Option<FastOp> {
+    if ins.op_count != 2u8 {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg {
+        return .None
+    }
+    let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+    let zf = zext_flag(wc)
+    if op1.kind == .Imm {
+        let mask: u64 = if wc == FAST_W64 { 63u64 } else { 31u64 }
+        let cnt = op1.imm & mask
+        return .Some(make_op(k_ri, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zf, cnt, 0u64, rip_off))
+    }
+    if op1.kind == .Reg && op1.reg == .CL {
+        return .Some(make_op(k_rc, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zf, 0u64, 0u64, rip_off))
+    }
+    .None
+}
+
+priv fn lower_sse_bin(
+    ins: x86_ir.DecodedInsn,
+    kind: u8,
+    allow_store: bool,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    if ins.op_count != 2u8 {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind == .Reg {
+        let .Some(d) = low_xmm_index(op0.reg) else { return .None }
+        if op1.kind == .Reg {
+            let .Some(s) = low_xmm_index(op1.reg) else { return .None }
+            return .Some(make_op(kind, FAST_SSE_RR, d, s, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+        }
+        if op1.kind == .Mem {
+            let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+            return .Some(make_op(kind, FAST_SSE_RM, d, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
+        }
+        return .None
+    }
+    if allow_store && op0.kind == .Mem && op1.kind == .Reg {
+        let .Some(s) = low_xmm_index(op1.reg) else { return .None }
+        let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op(kind, FAST_SSE_MR, s, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
+    }
+    .None
+}
+
+priv fn lower_try(
+    ins: x86_ir.DecodedInsn,
+    rip_off: u32,
+) -> Option<FastOp> {
+    if !ins.is_valid() || ins.len == 0u8 {
+        return .None
+    }
+    let mn = ins.mnemonic
+    // Reject LOCK, VEX, EVEX, XOP, REPNE, and all prefix/mask flags except REX
+    // (and benign `rep ret`, which `x86_interp` executes identically to `ret`).
+    let allowed = x86_ir.InsnFlags.REX | (if mn == .Ret { x86_ir.InsnFlags.REP } else { 0u32 })
+    if (ins.flags & (std.u32.MAX ^ allowed)) != 0u32 {
+        return .None
+    }
+    let next_ip = ins.next_ip()
+    match mn {
+        .Nop | .Reservednop | .Pause | .Endbr64 | .Endbr32 => {
+            if ins.flow != .Next { return .None }
+            .Some(make_op(K_NOP, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+        }
+        .Mov | .Movnti => {
+            if ins.op_count != 2u8 { return .None }
+            let op0 = ins.op(0u8)
+            let op1 = ins.op(1u8)
+            if op0.kind == .Mem && op1.kind == .Imm {
+                let bits = x86_interp.op_bits(ins, 0u8)
+                let .Some(wc) = width_code(bits) else { return .None }
+                let .Some(imm) = imm_extended(op1, bits) else { return .None }
+                let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op(K_MOV_MI, wc, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags, m.disp, imm, rip_off))
+            }
+            lower_alu_rr_ri_rm_mr(ins, K_MOV_RR, K_MOV_RI, K_MOV_RM, K_MOV_MR, true, rip_off, next_ip)
+        }
+        .Movzx => {
+            if ins.op_count != 2u8 { return .None }
+            let op0 = ins.op(0u8)
+            let op1 = ins.op(1u8)
+            if op0.kind != .Reg { return .None }
+            let .Some((d, dwc)) = low_gpr_info(op0.reg) else { return .None }
+            let .Some(swc) = width_code(x86_interp.op_bits(ins, 1u8)) else { return .None }
+            let sub = dwc | (swc << 2u8)
+            if op1.kind == .Reg {
+                let .Some((s, _)) = low_gpr_info(op1.reg) else { return .None }
+                return .Some(make_op(K_MOVZX_RR, sub, d, s, FAST_REG_NONE, ins.len, zext_flag(dwc), 0u64, 0u64, rip_off))
+            }
+            if op1.kind == .Mem {
+                let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op(K_MOVZX_RM, sub, d, m.base, m.idx, ins.len, m.flags | zext_flag(dwc), m.disp, 0u64, rip_off))
+            }
+            .None
+        }
+        .Movsx | .Movsxd => {
+            if ins.op_count != 2u8 { return .None }
+            let op0 = ins.op(0u8)
+            let op1 = ins.op(1u8)
+            if op0.kind != .Reg { return .None }
+            let .Some((d, dwc)) = low_gpr_info(op0.reg) else { return .None }
+            let .Some(swc) = width_code(x86_interp.op_bits(ins, 1u8)) else { return .None }
+            let sub = dwc | (swc << 2u8)
+            if op1.kind == .Reg {
+                let .Some((s, _)) = low_gpr_info(op1.reg) else { return .None }
+                let k = if mn == .Movsxd { K_MOVSXD_RR } else { K_MOVSX_RR }
+                return .Some(make_op(k, sub, d, s, FAST_REG_NONE, ins.len, zext_flag(dwc), 0u64, 0u64, rip_off))
+            }
+            if op1.kind == .Mem {
+                let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op(K_MOVSX_RM, sub, d, m.base, m.idx, ins.len, m.flags | zext_flag(dwc), m.disp, 0u64, rip_off))
+            }
+            .None
+        }
+        .Lea => {
+            if ins.op_count != 2u8 { return .None }
+            let op0 = ins.op(0u8)
+            let op1 = ins.op(1u8)
+            if op0.kind != .Reg || op1.kind != .Mem { return .None }
+            let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+            // `LEA` uses segment-less `eff_offset` (`x86_interp/int_ops.blood`).
+            let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, true) else { return .None }
+            .Some(make_op(K_LEA, wc, d, m.base, m.idx, ins.len, m.flags | zext_flag(wc), m.disp, 0u64, rip_off))
+        }
+        .Push => {
+            if ins.op_count != 1u8 || ins.op_size_bits == 16u16 || x86_interp.op_bits(ins, 0u8) == 16u32 {
+                return .None
+            }
+            let op0 = ins.op(0u8)
+            if op0.kind == .Reg {
+                let .Some((s, wc)) = low_gpr_info(op0.reg) else { return .None }
+                if wc != FAST_W64 { return .None }
+                return .Some(make_op(K_PUSH_R, FAST_W64, s, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+            }
+            if op0.kind == .Imm {
+                let .Some(imm) = imm_extended(op0, 64u32) else { return .None }
+                return .Some(make_op(K_PUSH_I, FAST_W64, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, imm, 0u64, rip_off))
+            }
+            .None
+        }
+        .Pop => {
+            if ins.op_count != 1u8 || x86_interp.op_bits(ins, 0u8) != 64u32 {
+                return .None
+            }
+            let op0 = ins.op(0u8)
+            if op0.kind != .Reg { return .None }
+            let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+            if wc != FAST_W64 { return .None }
+            .Some(make_op(K_POP_R, FAST_W64, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+        }
+        .Add => lower_alu_rr_ri_rm_mr(ins, K_ADD_RR, K_ADD_RI, K_ADD_RM, K_ADD_MR, true, rip_off, next_ip)
+        .Sub => lower_alu_rr_ri_rm_mr(ins, K_SUB_RR, K_SUB_RI, K_SUB_RM, K_SUB_MR, true, rip_off, next_ip)
+        .Adc => lower_alu_rr_ri_rm_mr(ins, K_ADC_RR, K_ADC_RI, 0u8, 0u8, true, rip_off, next_ip)
+        .Sbb => lower_alu_rr_ri_rm_mr(ins, K_SBB_RR, K_SBB_RI, 0u8, 0u8, true, rip_off, next_ip)
+        .And => lower_alu_rr_ri_rm_mr(ins, K_AND_RR, K_AND_RI, 0u8, 0u8, true, rip_off, next_ip)
+        .Or => lower_alu_rr_ri_rm_mr(ins, K_OR_RR, K_OR_RI, 0u8, 0u8, true, rip_off, next_ip)
+        .Xor => lower_alu_rr_ri_rm_mr(ins, K_XOR_RR, K_XOR_RI, 0u8, 0u8, true, rip_off, next_ip)
+        .Cmp => lower_alu_rr_ri_rm_mr(ins, K_CMP_RR, K_CMP_RI, K_CMP_RM, 0u8, false, rip_off, next_ip)
+        .Test => lower_alu_rr_ri_rm_mr(ins, K_TEST_RR, K_TEST_RI, 0u8, 0u8, false, rip_off, next_ip)
+        .Inc => {
+            if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, wc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+            .Some(make_op(K_INC_R, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zext_flag(wc), 0u64, 0u64, rip_off))
+        }
+        .Dec => {
+            if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, wc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+            .Some(make_op(K_DEC_R, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zext_flag(wc), 0u64, 0u64, rip_off))
+        }
+        .Neg => {
+            if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, wc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+            .Some(make_op(K_NEG_R, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zext_flag(wc), 0u64, 0u64, rip_off))
+        }
+        .Not => {
+            if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, wc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+            .Some(make_op(K_NOT_R, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zext_flag(wc), 0u64, 0u64, rip_off))
+        }
+        .Shl | .Sal => lower_shift(ins, K_SHL_RI, K_SHL_RC, rip_off)
+        .Shr => lower_shift(ins, K_SHR_RI, K_SHR_RC, rip_off)
+        .Sar => lower_shift(ins, K_SAR_RI, K_SAR_RC, rip_off)
+        .Imul => {
+            if ins.op_count == 2u8 {
+                let op0 = ins.op(0u8)
+                let op1 = ins.op(1u8)
+                if op0.kind != .Reg || op1.kind != .Reg { return .None }
+                let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+                let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+                if wc == FAST_W8 || swc != wc { return .None }
+                return .Some(make_op(K_IMUL_RR, wc, d, s, FAST_REG_NONE, ins.len, zext_flag(wc), 0u64, 0u64, rip_off))
+            }
+            if ins.op_count == 3u8 {
+                let op0 = ins.op(0u8)
+                let op1 = ins.op(1u8)
+                let op2 = ins.op(2u8)
+                if op0.kind != .Reg || op1.kind != .Reg || op2.kind != .Imm { return .None }
+                let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+                let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+                if wc == FAST_W8 || swc != wc { return .None }
+                let .Some(imm) = imm_extended(op2, fast_width_bits(wc)) else { return .None }
+                return .Some(make_op(K_IMUL_RRI, wc, d, s, FAST_REG_NONE, ins.len, zext_flag(wc), imm, 0u64, rip_off))
+            }
+            .None
+        }
+        .Jmp => {
+            if ins.op_count != 1u8 { return .None }
+            let op0 = ins.op(0u8)
+            if (op0.kind == .NearBranch || op0.kind == .Imm) && ins.flow == .UnconditionalBranch {
+                return .Some(make_op(K_JMP_REL, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, op0.imm, rip_off))
+            }
+            if ins.flow != .IndirectBranch { return .None }
+            if op0.kind == .Reg {
+                let .Some((r, wc)) = low_gpr_info(op0.reg) else { return .None }
+                if wc != FAST_W64 { return .None }
+                return .Some(make_op(K_JMP_IND, FAST_W64, r, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+            }
+            if op0.kind == .Mem {
+                let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op(K_JMP_IND, FAST_W64, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
+            }
+            .None
+        }
+        .Call => {
+            if ins.op_count != 1u8 { return .None }
+            let op0 = ins.op(0u8)
+            if (op0.kind == .NearBranch || op0.kind == .Imm) && ins.flow == .Call {
+                return .Some(make_op(K_CALL_REL, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, op0.imm, rip_off))
+            }
+            if ins.flow != .IndirectCall { return .None }
+            if op0.kind == .Reg {
+                let .Some((r, wc)) = low_gpr_info(op0.reg) else { return .None }
+                if wc != FAST_W64 { return .None }
+                return .Some(make_op(K_CALL_IND, FAST_W64, r, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+            }
+            if op0.kind == .Mem {
+                let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op(K_CALL_IND, FAST_W64, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
+            }
+            .None
+        }
+        .Ret => {
+            if ins.flow != .Return { return .None }
+            if ins.op_count == 0u8 {
+                return .Some(make_op(K_RET, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+            }
+            if ins.op_count == 1u8 && ins.op(0u8).kind == .Imm {
+                let imm = ins.op(0u8).imm & 0xFFFFu64
+                return .Some(make_op(K_RET_IMM, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, imm, 0u64, rip_off))
+            }
+            .None
+        }
+        .Movss => lower_sse_bin(ins, K_MOVSS, true, rip_off, next_ip)
+        // Note: string `MOVSD` (`0xA5`) has 0/non-XMM operands and returns `.None` -> `K_GENERIC`.
+        .Movsd => lower_sse_bin(ins, K_MOVSD, true, rip_off, next_ip)
+        .Addss => lower_sse_bin(ins, K_ADDSS, false, rip_off, next_ip)
+        .Addsd => lower_sse_bin(ins, K_ADDSD, false, rip_off, next_ip)
+        .Subss => lower_sse_bin(ins, K_SUBSS, false, rip_off, next_ip)
+        .Subsd => lower_sse_bin(ins, K_SUBSD, false, rip_off, next_ip)
+        .Mulss => lower_sse_bin(ins, K_MULSS, false, rip_off, next_ip)
+        .Mulsd => lower_sse_bin(ins, K_MULSD, false, rip_off, next_ip)
+        .Divss => lower_sse_bin(ins, K_DIVSS, false, rip_off, next_ip)
+        .Divsd => lower_sse_bin(ins, K_DIVSD, false, rip_off, next_ip)
+        .Ucomiss | .Comiss => lower_sse_bin(ins, K_UCOMISS, false, rip_off, next_ip)
+        .Ucomisd | .Comisd => lower_sse_bin(ins, K_UCOMISD, false, rip_off, next_ip)
+        .Movaps | .Movapd | .Movdqa => lower_sse_bin(ins, K_MOVAPS, true, rip_off, next_ip)
+        .Movups | .Movupd => lower_sse_bin(ins, K_MOVUPS, true, rip_off, next_ip)
+        .Movdqu => lower_sse_bin(ins, K_MOVDQU, true, rip_off, next_ip)
+        _ => {
+            let jcc = x86_interp.jcc_cond(mn)
+            if jcc.to_x86_nibble() is .Some(cc) {
+                if ins.op_count != 1u8 || ins.flow != .ConditionalBranch { return .None }
+                let op0 = ins.op(0u8)
+                if op0.kind != .NearBranch && op0.kind != .Imm { return .None }
+                let fl = (cc.to_u16() << FAST_FLAG_CC_SHIFT)
+                return .Some(make_op(K_JCC, cc, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, fl, 0u64, op0.imm, rip_off))
+            }
+            let cmov = x86_interp.cmov_cond(mn)
+            if cmov.to_x86_nibble() is .Some(cc) {
+                if ins.op_count != 2u8 { return .None }
+                let op0 = ins.op(0u8)
+                let op1 = ins.op(1u8)
+                if op0.kind != .Reg { return .None }
+                let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+                if wc == FAST_W8 { return .None }
+                let fl = zext_flag(wc) | (cc.to_u16() << FAST_FLAG_CC_SHIFT)
+                if op1.kind == .Reg {
+                    let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+                    if swc != wc { return .None }
+                    return .Some(make_op(K_CMOV_RR, wc, d, s, FAST_REG_NONE, ins.len, fl, 0u64, 0u64, rip_off))
+                }
+                if op1.kind == .Mem {
+                    let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                    return .Some(make_op(K_CMOV_RM, wc, d, m.base, m.idx, ins.len, m.flags | fl, m.disp, 0u64, rip_off))
+                }
+                return .None
+            }
+            let setcc = x86_interp.setcc_cond(mn)
+            if setcc.to_x86_nibble() is .Some(cc) {
+                if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg { return .None }
+                let .Some((d, wc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+                if wc != FAST_W8 { return .None }
+                let fl = (cc.to_u16() << FAST_FLAG_CC_SHIFT)
+                return .Some(make_op(K_SETCC_R, cc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, fl, 0u64, 0u64, rip_off))
+            }
+            .None
+        }
+    }
+}
+
+/// Lower `ins` (at byte offset `rip_off` from its enclosing block's entry RIP) into a
+/// compact 32-byte `FastOp`. Unsupported encodings return `FastOp.generic(...)`.
+pub fn lower_fast_op(
+    ins: x86_ir.DecodedInsn,
+    rip_off: u32,
+    decode_slot: u32,
+) -> FastOp {
+    if lower_try(ins, rip_off) is .Some(fop) {
+        return fop
+    }
+    FastOp.generic(ins.ip, ins.len, rip_off, decode_slot)
+}
+
+/// Fuse a `(cmp|test, jcc)` pair when `first` is one of `K_CMP_{RR,RI,RM}` /
+/// `K_TEST_{RR,RI}` and `second` is `K_JCC`. Returns the fused op replacing `first`
+/// (while the caller retains `second` at `i + 1` for mid-pair inspection), or `.None`
+/// if the pair cannot be fused.
+pub fn try_fuse_cmp_jcc(first: FastOp, second: FastOp) -> Option<FastOp> {
+    if second.kind != K_JCC {
+        return .None
+    }
+    let fused_kind: u8 = match first.kind {
+        K_CMP_RR => K_CMPJ_RR
+        K_CMP_RI => K_CMPJ_RI
+        K_CMP_RM => K_CMPJ_RM
+        K_TEST_RR => K_TESTJ_RR
+        K_TEST_RI => K_TESTJ_RI
+        _ => return .None
+    }
+    let cc = second.cc().to_u16()
+    let fl = (first.flags & (std.u16.MAX ^ FAST_FLAG_CC_MASK)) | FAST_FLAG_FUSED | (cc << FAST_FLAG_CC_SHIFT)
+    .Some(FastOp {
+        kind: fused_kind
+        sub: first.sub
+        dst: first.dst
+        src: first.src
+        idx: first.idx
+        len: first.len
+        flags: fl
+        disp_or_imm: first.disp_or_imm
+        aux: second.aux
+        rip_off: first.rip_off
+        imm2: second.len.to_u32()
+    })
+}

@@ -1,0 +1,1670 @@
+/// Pre-decoded basic-block executor (`interp_burst`) over `FastBlockCache` with
+/// straight-line `cpu.rip` store elision, direct `(taken_slot, fall_slot)` block
+/// chaining, zero-hash self-loops, exact mid-pair `budget == 1` cuts for fused
+/// `cmp`/`test` + `jcc`, TSO-aware guest memory helpers (`rd_acq_u*` / `wr_rel_u*`),
+/// and seamless `K_GENERIC` fallback to `x86_interp`.
+namespace x86_exec
+
+/// Terminal outcome returned by `FastBlockCache.run_burst*`.
+@derive(Copy, Eq, Show)
+pub enum FastBurstOutcome {
+    /// Normal termination (`Returned`, `StepLimit`), `HostCall`, `Syscall`, trap,
+    /// `GeneralProtection`, divide fault, or `Unimplemented`.
+    /// `steps` includes the stopping instruction (except `StepLimit` and sentinel-entry
+    /// `Returned`). On `HostCall` / `Syscall`, `call_rip` is the transfer instruction's
+    /// guest VA (`0` when a `HostCall` triggered directly on block entry).
+    Stopped { stop: x86_interp.StepStop, call_rip: u64, steps: u64 }
+    /// Execution reached `RIP == 0` (`steps` excludes the unfetched instruction).
+    NullRip { steps: u64 }
+    /// Instruction fetch/decode failed at `rip` (`cpu.rip == rip`).
+    DecodeErr { rip: u64, err: x86_decode_mini.DecodeError, steps: u64 }
+    /// Guest memory error (e.g. `NullAddress`) at `rip` (`cpu.rip == rip`, `steps`
+    /// excludes the faulting instruction).
+    MemFault { rip: u64, err: port_guest_mem.MemError, steps: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Register, condition-code, EA, shift, multiply, and TSO memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn fast_rget(cpu: x86_cpu.Cpu, reg: u8, wc: u8) -> u64 {
+    let v = cpu.gpr[reg.to_u64()]
+    match wc {
+        FAST_W8 => v & 0xFFu64
+        FAST_W16 => v & 0xFFFFu64
+        FAST_W32 => v & 0xFFFF_FFFFu64
+        _ => v
+    }
+}
+
+/// Write low-8/16/32/64-bit GPR `reg` (`0..15`), matching `Cpu.write_gpr` including
+/// 32-bit zero-extension and `last_bits` tracking.
+priv fn fast_rset(mut cpu: x86_cpu.Cpu, reg: u8, wc: u8, val: u64) {
+    let i = reg.to_u64()
+    match wc {
+        FAST_W8 => {
+            cpu.last_bits[i] = 8u8
+            cpu.gpr[i] = (cpu.gpr[i] & (std.u64.MAX ^ 0xFFu64)) | (val & 0xFFu64)
+        }
+        FAST_W16 => {
+            cpu.last_bits[i] = 16u8
+            cpu.gpr[i] = (cpu.gpr[i] & (std.u64.MAX ^ 0xFFFFu64)) | (val & 0xFFFFu64)
+        }
+        FAST_W32 => {
+            cpu.last_bits[i] = 64u8
+            cpu.gpr[i] = val & 0xFFFF_FFFFu64
+        }
+        _ => {
+            cpu.last_bits[i] = 64u8
+            cpu.gpr[i] = val
+        }
+    }
+}
+
+priv fn eval_cc_nibble(cpu: x86_cpu.Cpu, cc: u8) -> bool {
+    match cc & 0x0Fu8 {
+        0u8 => cpu.of
+        1u8 => !cpu.of
+        2u8 => cpu.cf
+        3u8 => !cpu.cf
+        4u8 => cpu.zf
+        5u8 => !cpu.zf
+        6u8 => cpu.cf || cpu.zf
+        7u8 => !cpu.cf && !cpu.zf
+        8u8 => cpu.sf
+        9u8 => !cpu.sf
+        10u8 => cpu.pf()
+        11u8 => !cpu.pf()
+        12u8 => cpu.sf != cpu.of
+        13u8 => cpu.sf == cpu.of
+        14u8 => cpu.zf || (cpu.sf != cpu.of)
+        _ => !cpu.zf && (cpu.sf == cpu.of)
+    }
+}
+
+@overflow(wrap)
+priv fn fast_ea(cpu: x86_cpu.Cpu, op: FastOp, gs_base: u64) -> u64 {
+    let addr = op.disp_or_imm
+    if op.src != FAST_REG_NONE {
+        addr += cpu.gpr[op.src.to_u64()]
+    }
+    if op.idx != FAST_REG_NONE {
+        let sc = ((op.flags & FAST_FLAG_SCALE_MASK) >> FAST_FLAG_SCALE_SHIFT).to_u64()
+        addr += cpu.gpr[op.idx.to_u64()] << sc
+    }
+    if (op.flags & FAST_FLAG_ADDR32) != 0u16 {
+        addr &= 0xFFFF_FFFFu64
+    }
+    if (op.flags & FAST_FLAG_GS_SEG) != 0u16 {
+        addr += gs_base
+    }
+    addr
+}
+
+priv fn fast_rd(
+    addr: u64,
+    wc: u8,
+    tso: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if !tso {
+        return match wc {
+            FAST_W8 => port_guest_mem.rd_u8(addr)?.to_u64()
+            FAST_W16 => port_guest_mem.rd_u16(addr)?.to_u64()
+            FAST_W32 => port_guest_mem.rd_u32(addr)?.to_u64()
+            _ => port_guest_mem.rd_u64(addr)?
+        }
+    }
+    match wc {
+        FAST_W8 => port_guest_mem.atomic_load_u8(addr, .Acquire)?.to_u64()
+        FAST_W16 => if (addr & 1u64) == 0u64 {
+            port_guest_mem.rd_acq_u16(addr)?.to_u64()
+        } else {
+            let v = port_guest_mem.rd_u16(addr)?.to_u64()
+            port_guest_mem.fence(.Acquire)
+            v
+        }
+        FAST_W32 => if (addr & 3u64) == 0u64 {
+            port_guest_mem.rd_acq_u32(addr)?.to_u64()
+        } else {
+            let v = port_guest_mem.rd_u32(addr)?.to_u64()
+            port_guest_mem.fence(.Acquire)
+            v
+        }
+        _ => if (addr & 7u64) == 0u64 {
+            port_guest_mem.rd_acq_u64(addr)?
+        } else {
+            let v = port_guest_mem.rd_u64(addr)?
+            port_guest_mem.fence(.Acquire)
+            v
+        }
+    }
+}
+
+priv fn fast_wr(
+    addr: u64,
+    wc: u8,
+    val: u64,
+    tso: bool,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if !tso {
+        match wc {
+            FAST_W8 => port_guest_mem.wr_u8(addr, val.to_u8())?
+            FAST_W16 => port_guest_mem.wr_u16(addr, val.to_u16())?
+            FAST_W32 => port_guest_mem.wr_u32(addr, val.to_u32())?
+            _ => port_guest_mem.wr_u64(addr, val)?
+        }
+        return
+    }
+    match wc {
+        FAST_W8 => port_guest_mem.atomic_store_u8(addr, val.to_u8(), .Release)?
+        FAST_W16 => if (addr & 1u64) == 0u64 {
+            port_guest_mem.wr_rel_u16(addr, val.to_u16())?
+        } else {
+            port_guest_mem.fence(.Release)
+            port_guest_mem.wr_u16(addr, val.to_u16())?
+        }
+        FAST_W32 => if (addr & 3u64) == 0u64 {
+            port_guest_mem.wr_rel_u32(addr, val.to_u32())?
+        } else {
+            port_guest_mem.fence(.Release)
+            port_guest_mem.wr_u32(addr, val.to_u32())?
+        }
+        _ => if (addr & 7u64) == 0u64 {
+            port_guest_mem.wr_rel_u64(addr, val)?
+        } else {
+            port_guest_mem.fence(.Release)
+            port_guest_mem.wr_u64(addr, val)?
+        }
+    }
+}
+
+priv fn fast_rd128(
+    addr: u64,
+    tso: bool,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let w = port_guest_mem.rd_u128(addr)?
+    if tso {
+        port_guest_mem.fence(.Acquire)
+    }
+    (w.lo, w.hi)
+}
+
+priv fn fast_wr128(
+    addr: u64,
+    lo: u64,
+    hi: u64,
+    tso: bool,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if tso {
+        port_guest_mem.fence(.Release)
+    }
+    port_guest_mem.wr_u128(addr, port_guest_mem.U128.new(lo, hi))?
+}
+
+/// Shift helper (`mode`: `0 = SHL`, `1 = SHR`, `2 = SAR`), matching
+/// `x86_interp/int_ops.blood::exec_shift` (including 0-count flags preservation and
+/// unconditional 32-bit GPR zero-extension).
+@overflow(wrap)
+priv fn fast_shift_r(mut cpu: x86_cpu.Cpu, reg: u8, wc: u8, mode: u8, raw_cnt: u32) {
+    let bits = fast_width_bits(wc)
+    let cnt_mask = if wc == FAST_W64 { 63u32 } else { 31u32 }
+    let cnt = raw_cnt & cnt_mask
+    let a = fast_rget(cpu, reg, wc)
+    if cnt == 0u32 {
+        if wc == FAST_W32 {
+            fast_rset(mut cpu, reg, FAST_W32, a)
+        }
+        return
+    }
+    let vm = x86_interp.width_mask(bits)
+    let msb = x86_interp.width_sign_bit(bits)
+    let ua = a & vm
+    let res: u64 = 0u64
+    let cf = false
+    let of = false
+    if mode == 0u8 {
+        res = if cnt >= bits { 0u64 } else { (ua << cnt.to_u64()) & vm }
+        cf = cnt <= bits && ((ua >> (bits - cnt).to_u64()) & 1u64) != 0u64
+        of = ((res & msb) != 0u64) != cf
+    } else if mode == 1u8 {
+        res = if cnt >= bits { 0u64 } else { ua >> cnt.to_u64() }
+        cf = cnt <= bits && ((ua >> (cnt - 1u32).to_u64()) & 1u64) != 0u64
+        of = (ua & msb) != 0u64
+    } else {
+        let sa = x86_interp.sign_extend(ua, bits).cast_signed()
+        let sc = cnt.to_i64()
+        res = (sa >> sc).cast_unsigned() & vm
+        cf = ((sa >> (sc - 1i64)) & 1i64) != 0i64
+        of = false
+    }
+    fast_rset(mut cpu, reg, wc, res)
+    cpu.cf = cf
+    cpu.of = of
+    cpu.zf = res == 0u64
+    cpu.sf = (res & msb) != 0u64
+    cpu.pfv = (res & 0xFFu64).to_u8()
+}
+
+@overflow(wrap)
+priv fn fast_imul_narrow(a: u64, b: u64, wc: u8) -> (u64, bool) {
+    match wc {
+        FAST_W16 => {
+            let prod = a.to_i16().to_i32() * b.to_i16().to_i32()
+            (prod.cast_unsigned().to_u64() & 0xFFFFu64, prod != prod.to_i16().to_i32())
+        }
+        FAST_W32 => {
+            let prod = a.to_i32().to_i64() * b.to_i32().to_i64()
+            (prod.cast_unsigned() & 0xFFFF_FFFFu64, prod != prod.to_i32().to_i64())
+        }
+        _ => {
+            let sa = a.cast_signed()
+            let sb = b.cast_signed()
+            let w = std.u64.mul_wide(a, b)
+            let hi = w.hi
+            if sa < 0i64 {
+                hi -= b
+            }
+            if sb < 0i64 {
+                hi -= a
+            }
+            let sign_ext = if (w.lo & (1u64 << 63)) != 0u64 { std.u64.MAX } else { 0u64 }
+            (w.lo, hi != sign_ext)
+        }
+    }
+}
+
+priv fn fast_set_comi_flags(mut cpu: x86_cpu.Cpu, fa: f64, fb: f64) {
+    cpu.of = false
+    cpu.sf = false
+    if fa.is_nan() || fb.is_nan() {
+        cpu.zf = true
+        cpu.cf = true
+        cpu.set_pf(true)
+    } else if fa < fb {
+        cpu.zf = false
+        cpu.cf = true
+        cpu.set_pf(false)
+    } else if fa > fb {
+        cpu.zf = false
+        cpu.cf = false
+        cpu.set_pf(false)
+    } else {
+        cpu.zf = true
+        cpu.cf = false
+        cpu.set_pf(false)
+    }
+}
+
+priv fn step_generic_at(
+    mut decode_cache: DecodeCache,
+    op_rip: u64,
+    slot_hint: u32,
+    page_sz: u64,
+    mut cpu: x86_cpu.Cpu,
+    is_host_target: u64 -> bool,
+    step_fn: (mut x86_cpu.Cpu, x86_ir.DecodedInsn, u64 -> bool) -> Result<x86_interp.StepStop, port_guest_mem.MemError>,
+) -> (CachedStep, u32) needs { port_guest_mem.GuestMemSys } {
+    cpu.rip = op_rip
+    if slot_hint != FAST_SLOT_NONE {
+        let s = slot_hint.to_u64()
+        if s < decode_cache.slots.len()
+            && decode_cache.slots[s].generation == decode_cache.generation
+            && decode_cache.slots[s].rip == op_rip
+        {
+            return match step_fn(mut cpu, decode_cache.slots[s].insn, is_host_target) {
+                .Ok(stop) => (.Stopped(stop), slot_hint)
+                .Err(err) => (.MemFault(err), slot_hint)
+            }
+        }
+    }
+    let prep = prepare_cached_insn(mut decode_cache, op_rip, page_sz)
+    match prep {
+        .Slot(idx) => {
+            let new_hint = if idx < FAST_SLOT_NONE.to_u64() { idx.to_u32() } else { FAST_SLOT_NONE }
+            match step_fn(mut cpu, decode_cache.slots[idx].insn, is_host_target) {
+                .Ok(stop) => (.Stopped(stop), new_hint)
+                .Err(err) => (.MemFault(err), new_hint)
+            }
+        }
+        .Uncached(ins) => {
+            match step_fn(mut cpu, ins, is_host_target) {
+                .Ok(stop) => (.Stopped(stop), FAST_SLOT_NONE)
+                .Err(err) => (.MemFault(err), FAST_SLOT_NONE)
+            }
+        }
+        .NullRip => (.NullRip, FAST_SLOT_NONE)
+        .DecodeErr(err) => (.DecodeErr(err), FAST_SLOT_NONE)
+    }
+}
+
+/// Core `interp_burst` execution loop shared by `run_burst`, `run_burst_with`, and
+/// `run_burst_with_ext`.
+@overflow(wrap)
+priv fn interp_burst_core(
+    mut bc: FastBlockCache,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    budget: u64,
+    hooks_gen: u64,
+    hooks_sig: u64,
+    mut decode_cache: DecodeCache,
+    is_host_target: u64 -> bool,
+    step_fn: (mut x86_cpu.Cpu, x86_ir.DecodedInsn, u64 -> bool) -> Result<x86_interp.StepStop, port_guest_mem.MemError>,
+) -> FastBurstOutcome needs { port_guest_mem.GuestMemSys } {
+    let sentinel = ctx.return_sentinel
+    let tso = ctx.tso
+    let gs_base = if ctx.gs_base != 0u64 { ctx.gs_base } else { cpu.jx.teb }
+    let steps: u64 = 0u64
+    let page_sz = cached_page_size(mut decode_cache)
+
+    // Uncached fallback when the caller explicitly configured `ops_cap == 0` or `blocks_cap == 0`.
+    if bc.ops_cap == 0u32 || bc.blocks_cap == 0u32 {
+        loop {
+            let cur_rip = cpu.rip
+            if cur_rip == sentinel {
+                return .Stopped { stop: .Returned, call_rip: 0u64, steps }
+            }
+            if steps >= budget {
+                return .Stopped { stop: .StepLimit, call_rip: 0u64, steps }
+            }
+            if cur_rip == 0u64 {
+                return .NullRip { steps }
+            }
+            if is_host_target(cur_rip) {
+                let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                    .Ok(v) => v
+                    .Err(err) => {
+                        cpu.rip = cur_rip
+                        return .MemFault { rip: cur_rip, err, steps }
+                    }
+                }
+                cpu.write_gpr(.RSP, rsp + 8u64)
+                cpu.rip = ret_addr
+                steps += 1u64
+                return .Stopped { stop: .HostCall { target_va: cur_rip, return_rip: ret_addr }, call_rip: 0u64, steps }
+            }
+            let (stepped, _) = step_generic_at(mut decode_cache, cur_rip, FAST_SLOT_NONE, page_sz, mut cpu, is_host_target, step_fn)
+            match stepped {
+                .NullRip => {
+                    cpu.rip = 0u64
+                    return .NullRip { steps }
+                }
+                .DecodeErr(err) => {
+                    cpu.rip = cur_rip
+                    return .DecodeErr { rip: cur_rip, err, steps }
+                }
+                .MemFault(err) => {
+                    cpu.rip = cur_rip
+                    return .MemFault { rip: cur_rip, err, steps }
+                }
+                .Stopped(s) => {
+                    steps += 1u64
+                    bc.generic_steps += 1u64
+                    if s != .Step {
+                        return .Stopped { stop: s, call_rip: if s == .Returned { 0u64 } else { cur_rip }, steps }
+                    }
+                }
+            }
+        }
+    }
+
+    let trust_hooks = hooks_gen != 0u64
+    sync_epochs_inner(
+        mut bc,
+        if trust_hooks { hooks_gen } else { bc.last_hook_gen },
+        if trust_hooks { hooks_sig } else { bc.last_hook_sig },
+    )
+    let blocks_cap = bc.blocks_cap.to_u64()
+
+    let cur_rip = cpu.rip
+    let hint_slot = FAST_SLOT_NONE.to_u64()
+    let prev_slot = FAST_SLOT_NONE.to_u64()
+    let prev_rip: u64 = 0u64
+    let prev_was_taken = false
+
+    loop {
+        if cur_rip == sentinel {
+            cpu.rip = cur_rip
+            return .Stopped { stop: .Returned, call_rip: 0u64, steps }
+        }
+        if steps >= budget {
+            cpu.rip = cur_rip
+            return .Stopped { stop: .StepLimit, call_rip: 0u64, steps }
+        }
+        if cur_rip == 0u64 {
+            cpu.rip = 0u64
+            return .NullRip { steps }
+        }
+
+        let slot: u64 = 0u64
+        let gen = bc.gen
+        let have_blocks = !bc.blocks.is_empty()
+        if have_blocks && hint_slot < blocks_cap && bc.blocks[hint_slot].gen == gen && bc.blocks[hint_slot].rip == cur_rip {
+            slot = hint_slot
+            bc.hits += 1u64
+            bc.chain_hits += 1u64
+            if !trust_hooks && is_host_target(cur_rip) {
+                let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                    .Ok(v) => v
+                    .Err(err) => {
+                        cpu.rip = cur_rip
+                        return .MemFault { rip: cur_rip, err, steps }
+                    }
+                }
+                cpu.write_gpr(.RSP, rsp + 8u64)
+                cpu.rip = ret_addr
+                steps += 1u64
+                return .Stopped { stop: .HostCall { target_va: cur_rip, return_rip: ret_addr }, call_rip: 0u64, steps }
+            }
+        } else {
+            let probe = fast_block_slot(bc, cur_rip)
+            if have_blocks && bc.blocks[probe].gen == gen && bc.blocks[probe].rip == cur_rip {
+                slot = probe
+                bc.hits += 1u64
+                if !trust_hooks && is_host_target(cur_rip) {
+                    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                    let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                        .Ok(v) => v
+                        .Err(err) => {
+                            cpu.rip = cur_rip
+                            return .MemFault { rip: cur_rip, err, steps }
+                        }
+                    }
+                    cpu.write_gpr(.RSP, rsp + 8u64)
+                    cpu.rip = ret_addr
+                    steps += 1u64
+                    return .Stopped { stop: .HostCall { target_va: cur_rip, return_rip: ret_addr }, call_rip: 0u64, steps }
+                }
+            } else {
+                // Check host hooks before decoding/entering a cached block so a direct
+                // entry or fallthrough onto a hooked VA dispatches immediately.
+                if is_host_target(cur_rip) {
+                    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                    let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                        .Ok(v) => v
+                        .Err(err) => {
+                            cpu.rip = cur_rip
+                            return .MemFault { rip: cur_rip, err, steps }
+                        }
+                    }
+                    cpu.write_gpr(.RSP, rsp + 8u64)
+                    cpu.rip = ret_addr
+                    steps += 1u64
+                    return .Stopped { stop: .HostCall { target_va: cur_rip, return_rip: ret_addr }, call_rip: 0u64, steps }
+                }
+                bc.misses += 1u64
+                match fill_fast_block(mut bc, cur_rip, page_sz, mut decode_cache, is_host_target) {
+                    .Filled(s) => {
+                        slot = s
+                        gen = bc.gen
+                    }
+                    .NullRip => {
+                        cpu.rip = 0u64
+                        return .NullRip { steps }
+                    }
+                    .DecodeErr(err) => {
+                        cpu.rip = cur_rip
+                        return .DecodeErr { rip: cur_rip, err, steps }
+                    }
+                }
+            }
+            if prev_slot < blocks_cap && bc.blocks[prev_slot].gen == gen && bc.blocks[prev_slot].rip == prev_rip {
+                if prev_was_taken {
+                    if bc.blocks[prev_slot].taken_rip == cur_rip {
+                        bc.blocks[prev_slot].taken_slot = slot.to_u32()
+                    }
+                } else if bc.blocks[prev_slot].fall_rip == cur_rip {
+                    bc.blocks[prev_slot].fall_slot = slot.to_u32()
+                }
+            }
+        }
+
+        let blk = bc.blocks[slot]
+        let blk_rip = blk.rip
+        let blk_start = blk.start.to_u64()
+        let blk_count = blk.count.to_u64()
+        let blk_has_hook = blk.has_host_target || !trust_hooks
+        let i: u64 = 0u64
+
+        loop {
+            if i >= blk_count {
+                cur_rip = blk_rip + blk.len_bytes.to_u64()
+                hint_slot = blk.fall_slot.to_u64()
+                prev_slot = slot
+                prev_rip = blk_rip
+                prev_was_taken = false
+                break
+            }
+            let op_pos = blk_start + i
+            let op = bc.ops[op_pos]
+            let op_rip = blk_rip + op.rip_off.to_u64()
+            if steps >= budget {
+                cpu.rip = op_rip
+                return .Stopped { stop: .StepLimit, call_rip: 0u64, steps }
+            }
+            let run_generic = false
+            let gen_hint = FAST_SLOT_NONE
+            let wc = op.sub
+            let kind = op.kind
+
+            match kind {
+                K_NOP => {
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOV_RR => {
+                    let v = fast_rget(cpu, op.src, wc)
+                    fast_rset(mut cpu, op.dst, wc, v)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOV_RI => {
+                    fast_rset(mut cpu, op.dst, wc, op.disp_or_imm)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOV_RM => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    match (try fast_rd(ea, wc, tso)) {
+                        .Ok(v) => fast_rset(mut cpu, op.dst, wc, v)
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOV_MR => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    let v = fast_rget(cpu, op.dst, wc)
+                    if (try fast_wr(ea, wc, v, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOV_MI => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    if (try fast_wr(ea, wc, op.aux, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOVZX_RR => {
+                    let dwc = wc & 3u8
+                    let swc = (wc >> 2u8) & 3u8
+                    let v = fast_rget(cpu, op.src, swc)
+                    fast_rset(mut cpu, op.dst, dwc, v)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOVZX_RM => {
+                    let dwc = wc & 3u8
+                    let swc = (wc >> 2u8) & 3u8
+                    let ea = fast_ea(cpu, op, gs_base)
+                    match (try fast_rd(ea, swc, tso)) {
+                        .Ok(v) => fast_rset(mut cpu, op.dst, dwc, v)
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOVSX_RR | K_MOVSXD_RR => {
+                    let dwc = wc & 3u8
+                    let swc = (wc >> 2u8) & 3u8
+                    let raw = fast_rget(cpu, op.src, swc)
+                    let v = x86_interp.sign_extend(raw, fast_width_bits(swc))
+                    fast_rset(mut cpu, op.dst, dwc, v)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOVSX_RM => {
+                    let dwc = wc & 3u8
+                    let swc = (wc >> 2u8) & 3u8
+                    let ea = fast_ea(cpu, op, gs_base)
+                    match (try fast_rd(ea, swc, tso)) {
+                        .Ok(raw) => {
+                            let v = x86_interp.sign_extend(raw, fast_width_bits(swc))
+                            fast_rset(mut cpu, op.dst, dwc, v)
+                        }
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_LEA => {
+                    let ea = fast_ea(cpu, op, 0u64)
+                    fast_rset(mut cpu, op.dst, wc, ea)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_PUSH_R => {
+                    let v = cpu.gpr[op.dst.to_u64()]
+                    let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
+                    if (try fast_wr(new_rsp, FAST_W64, v, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, new_rsp)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_PUSH_I => {
+                    let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
+                    if (try fast_wr(new_rsp, FAST_W64, op.disp_or_imm, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, new_rsp)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_POP_R => {
+                    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                    let v = match (try fast_rd(rsp, FAST_W64, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    // Increment `RSP` before writing `dst` so `pop rsp` stores the popped value.
+                    fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, rsp + 8u64)
+                    fast_rset(mut cpu, op.dst, FAST_W64, v)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_ADD_RR => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let b = fast_rget(cpu, op.src, wc)
+                    let r = cpu.update_flags_add(a, b, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_ADD_RI => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = cpu.update_flags_add(a, op.disp_or_imm, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_ADD_RM => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    let b = match (try fast_rd(ea, wc, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = cpu.update_flags_add(a, b, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_ADD_MR => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    let b = fast_rget(cpu, op.dst, wc)
+                    let old = match (try fast_rd(ea, wc, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    if (try fast_wr(ea, wc, old + b, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    // Write-before-flags: commit flags strictly after the store succeeds.
+                    let _ = cpu.update_flags_add(old, b, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SUB_RR => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let b = fast_rget(cpu, op.src, wc)
+                    let r = cpu.update_flags_sub(a, b, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SUB_RI => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = cpu.update_flags_sub(a, op.disp_or_imm, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SUB_RM => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    let b = match (try fast_rd(ea, wc, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = cpu.update_flags_sub(a, b, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SUB_MR => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    let b = fast_rget(cpu, op.dst, wc)
+                    let old = match (try fast_rd(ea, wc, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    if (try fast_wr(ea, wc, old - b, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    let _ = cpu.update_flags_sub(old, b, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_ADC_RR => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let b = fast_rget(cpu, op.src, wc)
+                    let r = x86_interp.update_flags_adc(mut cpu, a, b, cpu.cf, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_ADC_RI => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = x86_interp.update_flags_adc(mut cpu, a, op.disp_or_imm, cpu.cf, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SBB_RR => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let b = fast_rget(cpu, op.src, wc)
+                    let r = x86_interp.update_flags_sbb(mut cpu, a, b, cpu.cf, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SBB_RI => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = x86_interp.update_flags_sbb(mut cpu, a, op.disp_or_imm, cpu.cf, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_AND_RR => {
+                    let r = fast_rget(cpu, op.dst, wc) & fast_rget(cpu, op.src, wc)
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_AND_RI => {
+                    let r = fast_rget(cpu, op.dst, wc) & op.disp_or_imm
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_OR_RR => {
+                    let r = fast_rget(cpu, op.dst, wc) | fast_rget(cpu, op.src, wc)
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_OR_RI => {
+                    let r = fast_rget(cpu, op.dst, wc) | op.disp_or_imm
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_XOR_RR => {
+                    let r = fast_rget(cpu, op.dst, wc) ^ fast_rget(cpu, op.src, wc)
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_XOR_RI => {
+                    let r = fast_rget(cpu, op.dst, wc) ^ op.disp_or_imm
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_CMP_RR => {
+                    let _ = cpu.update_flags_sub(fast_rget(cpu, op.dst, wc), fast_rget(cpu, op.src, wc), fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_CMP_RI => {
+                    let _ = cpu.update_flags_sub(fast_rget(cpu, op.dst, wc), op.disp_or_imm, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_CMP_RM => {
+                    let ea = fast_ea(cpu, op, gs_base)
+                    let b = match (try fast_rd(ea, wc, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    let _ = cpu.update_flags_sub(fast_rget(cpu, op.dst, wc), b, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_TEST_RR => {
+                    let r = fast_rget(cpu, op.dst, wc) & fast_rget(cpu, op.src, wc)
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_TEST_RI => {
+                    let r = fast_rget(cpu, op.dst, wc) & op.disp_or_imm
+                    cpu.update_flags_logic(r, fast_width_bits(wc))
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_INC_R => {
+                    let saved_cf = cpu.cf
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = cpu.update_flags_add(a, 1u64, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.cf = saved_cf
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_DEC_R => {
+                    let saved_cf = cpu.cf
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = cpu.update_flags_sub(a, 1u64, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.cf = saved_cf
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_NEG_R => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let r = cpu.update_flags_sub(0u64, a, fast_width_bits(wc))
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_NOT_R => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    fast_rset(mut cpu, op.dst, wc, std.u64.MAX ^ a)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SHL_RI => {
+                    fast_shift_r(mut cpu, op.dst, wc, 0u8, op.disp_or_imm.to_u32())
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SHL_RC => {
+                    fast_shift_r(mut cpu, op.dst, wc, 0u8, cpu.gpr[x86_cpu.GPR_RCX].to_u32())
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SHR_RI => {
+                    fast_shift_r(mut cpu, op.dst, wc, 1u8, op.disp_or_imm.to_u32())
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SHR_RC => {
+                    fast_shift_r(mut cpu, op.dst, wc, 1u8, cpu.gpr[x86_cpu.GPR_RCX].to_u32())
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SAR_RI => {
+                    fast_shift_r(mut cpu, op.dst, wc, 2u8, op.disp_or_imm.to_u32())
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SAR_RC => {
+                    fast_shift_r(mut cpu, op.dst, wc, 2u8, cpu.gpr[x86_cpu.GPR_RCX].to_u32())
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_IMUL_RR => {
+                    let a = fast_rget(cpu, op.dst, wc)
+                    let b = fast_rget(cpu, op.src, wc)
+                    let (r, ov) = fast_imul_narrow(a, b, wc)
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.cf = ov
+                    cpu.of = ov
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_IMUL_RRI => {
+                    let a = fast_rget(cpu, op.src, wc)
+                    let (r, ov) = fast_imul_narrow(a, op.disp_or_imm, wc)
+                    fast_rset(mut cpu, op.dst, wc, r)
+                    cpu.cf = ov
+                    cpu.of = ov
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_CMOV_RR => {
+                    let sv = fast_rget(cpu, op.src, wc)
+                    if eval_cc_nibble(cpu, op.cc()) {
+                        fast_rset(mut cpu, op.dst, wc, sv)
+                    } else if wc == FAST_W32 {
+                        let cur = fast_rget(cpu, op.dst, FAST_W32)
+                        fast_rset(mut cpu, op.dst, FAST_W32, cur)
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_CMOV_RM => {
+                    // Intel SDM: memory source is loaded unconditionally before testing `cc`.
+                    let ea = fast_ea(cpu, op, gs_base)
+                    let sv = match (try fast_rd(ea, wc, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    if eval_cc_nibble(cpu, op.cc()) {
+                        fast_rset(mut cpu, op.dst, wc, sv)
+                    } else if wc == FAST_W32 {
+                        let cur = fast_rget(cpu, op.dst, FAST_W32)
+                        fast_rset(mut cpu, op.dst, FAST_W32, cur)
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_SETCC_R => {
+                    let v = if eval_cc_nibble(cpu, op.cc()) { 1u64 } else { 0u64 }
+                    fast_rset(mut cpu, op.dst, FAST_W8, v)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_JCC => {
+                    if eval_cc_nibble(cpu, op.cc()) {
+                        let target = op.aux
+                        if blk_has_hook && is_host_target(target) {
+                            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                            let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                                .Ok(x) => x
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                            fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, rsp + 8u64)
+                            cpu.rip = ret_addr
+                            steps += 1u64
+                            bc.fast_steps += 1u64
+                            return .Stopped { stop: .HostCall { target_va: target, return_rip: ret_addr }, call_rip: op_rip, steps }
+                        }
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
+                            i = 0u64
+                            bc.self_loops += 1u64
+                        } else {
+                            cur_rip = target
+                            hint_slot = blk.taken_slot.to_u64()
+                            prev_slot = slot
+                            prev_rip = blk_rip
+                            prev_was_taken = true
+                            break
+                        }
+                    } else {
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        if i + 1u64 < blk_count {
+                            i += 1u64
+                        } else {
+                            cur_rip = op_rip + op.len.to_u64()
+                            hint_slot = blk.fall_slot.to_u64()
+                            prev_slot = slot
+                            prev_rip = blk_rip
+                            prev_was_taken = false
+                            break
+                        }
+                    }
+                }
+                K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM | K_TESTJ_RR | K_TESTJ_RI => {
+                    let bits = fast_width_bits(wc)
+                    match kind {
+                        K_CMPJ_RR => {
+                            let _ = cpu.update_flags_sub(fast_rget(cpu, op.dst, wc), fast_rget(cpu, op.src, wc), bits)
+                        }
+                        K_CMPJ_RI => {
+                            let _ = cpu.update_flags_sub(fast_rget(cpu, op.dst, wc), op.disp_or_imm, bits)
+                        }
+                        K_CMPJ_RM => {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            let b = match (try fast_rd(ea, wc, tso)) {
+                                .Ok(x) => x
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                            let _ = cpu.update_flags_sub(fast_rget(cpu, op.dst, wc), b, bits)
+                        }
+                        K_TESTJ_RR => {
+                            cpu.update_flags_logic(fast_rget(cpu, op.dst, wc) & fast_rget(cpu, op.src, wc), bits)
+                        }
+                        _ => {
+                            cpu.update_flags_logic(fast_rget(cpu, op.dst, wc) & op.disp_or_imm, bits)
+                        }
+                    }
+                    let jcc_rip = op_rip + op.len.to_u64()
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    // Respect mid-pair `budget == 1`: stop at `jcc_rip` with new flags set.
+                    if steps >= budget {
+                        cpu.rip = jcc_rip
+                        return .Stopped { stop: .StepLimit, call_rip: 0u64, steps }
+                    }
+                    if eval_cc_nibble(cpu, op.cc()) {
+                        let target = op.aux
+                        if blk_has_hook && is_host_target(target) {
+                            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                            let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                                .Ok(x) => x
+                                .Err(err) => {
+                                    cpu.rip = jcc_rip
+                                    return .MemFault { rip: jcc_rip, err, steps }
+                                }
+                            }
+                            fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, rsp + 8u64)
+                            cpu.rip = ret_addr
+                            steps += 1u64
+                            bc.fast_steps += 1u64
+                            return .Stopped { stop: .HostCall { target_va: target, return_rip: ret_addr }, call_rip: jcc_rip, steps }
+                        }
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
+                            i = 0u64
+                            bc.self_loops += 1u64
+                        } else {
+                            cur_rip = target
+                            hint_slot = blk.taken_slot.to_u64()
+                            prev_slot = slot
+                            prev_rip = blk_rip
+                            prev_was_taken = true
+                            break
+                        }
+                    } else {
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        if i + 2u64 < blk_count {
+                            i += 2u64
+                        } else {
+                            cur_rip = jcc_rip + op.imm2.to_u64()
+                            hint_slot = blk.fall_slot.to_u64()
+                            prev_slot = slot
+                            prev_rip = blk_rip
+                            prev_was_taken = false
+                            break
+                        }
+                    }
+                }
+                K_JMP_REL => {
+                    let target = op.aux
+                    if blk_has_hook && is_host_target(target) {
+                        let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                        let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                            .Ok(x) => x
+                            .Err(err) => {
+                                cpu.rip = op_rip
+                                return .MemFault { rip: op_rip, err, steps }
+                            }
+                        }
+                        fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, rsp + 8u64)
+                        cpu.rip = ret_addr
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        return .Stopped { stop: .HostCall { target_va: target, return_rip: ret_addr }, call_rip: op_rip, steps }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
+                        i = 0u64
+                        bc.self_loops += 1u64
+                    } else {
+                        cur_rip = target
+                        hint_slot = blk.taken_slot.to_u64()
+                        prev_slot = slot
+                        prev_rip = blk_rip
+                        prev_was_taken = true
+                        break
+                    }
+                }
+                K_JMP_IND => {
+                    let target = if op.dst != FAST_REG_NONE {
+                        cpu.gpr[op.dst.to_u64()]
+                    } else {
+                        let ea = fast_ea(cpu, op, gs_base)
+                        match (try fast_rd(ea, FAST_W64, tso)) {
+                            .Ok(x) => x
+                            .Err(err) => {
+                                cpu.rip = op_rip
+                                return .MemFault { rip: op_rip, err, steps }
+                            }
+                        }
+                    }
+                    if is_host_target(target) {
+                        let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                        let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                            .Ok(x) => x
+                            .Err(err) => {
+                                cpu.rip = op_rip
+                                return .MemFault { rip: op_rip, err, steps }
+                            }
+                        }
+                        fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, rsp + 8u64)
+                        cpu.rip = ret_addr
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        return .Stopped { stop: .HostCall { target_va: target, return_rip: ret_addr }, call_rip: op_rip, steps }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    cur_rip = target
+                    hint_slot = FAST_SLOT_NONE.to_u64()
+                    prev_slot = FAST_SLOT_NONE.to_u64()
+                    break
+                }
+                K_CALL_REL => {
+                    let target = op.aux
+                    let next_ip = op_rip + op.len.to_u64()
+                    if blk_has_hook && is_host_target(target) {
+                        cpu.rip = next_ip
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        return .Stopped { stop: .HostCall { target_va: target, return_rip: next_ip }, call_rip: op_rip, steps }
+                    }
+                    let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
+                    if (try fast_wr(new_rsp, FAST_W64, next_ip, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, new_rsp)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    cur_rip = target
+                    hint_slot = blk.taken_slot.to_u64()
+                    prev_slot = slot
+                    prev_rip = blk_rip
+                    prev_was_taken = true
+                    break
+                }
+                K_CALL_IND => {
+                    let target = if op.dst != FAST_REG_NONE {
+                        cpu.gpr[op.dst.to_u64()]
+                    } else {
+                        let ea = fast_ea(cpu, op, gs_base)
+                        match (try fast_rd(ea, FAST_W64, tso)) {
+                            .Ok(x) => x
+                            .Err(err) => {
+                                cpu.rip = op_rip
+                                return .MemFault { rip: op_rip, err, steps }
+                            }
+                        }
+                    }
+                    let next_ip = op_rip + op.len.to_u64()
+                    if is_host_target(target) {
+                        cpu.rip = next_ip
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        return .Stopped { stop: .HostCall { target_va: target, return_rip: next_ip }, call_rip: op_rip, steps }
+                    }
+                    let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
+                    if (try fast_wr(new_rsp, FAST_W64, next_ip, tso)) is .Err(err) {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, new_rsp)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    cur_rip = target
+                    hint_slot = FAST_SLOT_NONE.to_u64()
+                    prev_slot = FAST_SLOT_NONE.to_u64()
+                    break
+                }
+                K_RET | K_RET_IMM => {
+                    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                    let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                        .Ok(x) => x
+                        .Err(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
+                    let imm = if kind == K_RET_IMM { op.disp_or_imm } else { 0u64 }
+                    fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, rsp + 8u64 + imm)
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    if ret_addr == sentinel {
+                        cpu.rip = ret_addr
+                        return .Stopped { stop: .Returned, call_rip: 0u64, steps }
+                    }
+                    cur_rip = ret_addr
+                    hint_slot = FAST_SLOT_NONE.to_u64()
+                    prev_slot = FAST_SLOT_NONE.to_u64()
+                    break
+                }
+                K_MOVSS => {
+                    match wc {
+                        FAST_SSE_RR => {
+                            let (d_lo, d_hi) = cpu.xmm_get(op.dst)
+                            let (s_lo, _) = cpu.xmm_get(op.src)
+                            cpu.xmm_set(op.dst, (d_lo & 0xFFFF_FFFF_0000_0000u64) | (s_lo & 0xFFFF_FFFFu64), d_hi)
+                        }
+                        FAST_SSE_RM => {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            match (try fast_rd(ea, FAST_W32, tso)) {
+                                .Ok(v) => cpu.xmm_set(op.dst, v, 0u64)
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                        }
+                        _ => {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            let (s_lo, _) = cpu.xmm_get(op.dst)
+                            if (try fast_wr(ea, FAST_W32, s_lo, tso)) is .Err(err) {
+                                cpu.rip = op_rip
+                                return .MemFault { rip: op_rip, err, steps }
+                            }
+                        }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_MOVSD => {
+                    match wc {
+                        FAST_SSE_RR => {
+                            let (_, d_hi) = cpu.xmm_get(op.dst)
+                            let (s_lo, _) = cpu.xmm_get(op.src)
+                            cpu.xmm_set(op.dst, s_lo, d_hi)
+                        }
+                        FAST_SSE_RM => {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            match (try fast_rd(ea, FAST_W64, tso)) {
+                                .Ok(v) => cpu.xmm_set(op.dst, v, 0u64)
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                        }
+                        _ => {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            let (s_lo, _) = cpu.xmm_get(op.dst)
+                            if (try fast_wr(ea, FAST_W64, s_lo, tso)) is .Err(err) {
+                                cpu.rip = op_rip
+                                return .MemFault { rip: op_rip, err, steps }
+                            }
+                        }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                K_ADDSS | K_SUBSS | K_MULSS | K_DIVSS => {
+                    if (cpu.jx.mxcsr & x86_cpu.MXCSR_CTRL_MASK) != 0u32 {
+                        run_generic = true
+                    } else {
+                        let b_bits: u32 = if wc == FAST_SSE_RR {
+                            let (s_lo, _) = cpu.xmm_get(op.src)
+                            s_lo.to_u32()
+                        } else {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            match (try fast_rd(ea, FAST_W32, tso)) {
+                                .Ok(v) => v.to_u32()
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                        }
+                        let (d_lo, d_hi) = cpu.xmm_get(op.dst)
+                        let aop: u8 = match kind {
+                            K_ADDSS => 0u8
+                            K_SUBSS => 1u8
+                            K_MULSS => 2u8
+                            _ => 3u8
+                        }
+                        let r = x86_cpu.sse_arith32(aop, std.f32.from_bits(d_lo.to_u32()), std.f32.from_bits(b_bits))
+                        let r_bits = std.f32.to_bits(r).to_u64()
+                        cpu.xmm_set(op.dst, (d_lo & 0xFFFF_FFFF_0000_0000u64) | r_bits, d_hi)
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        i += 1u64
+                    }
+                }
+                K_ADDSD | K_SUBSD | K_MULSD | K_DIVSD => {
+                    if (cpu.jx.mxcsr & x86_cpu.MXCSR_CTRL_MASK) != 0u32 {
+                        run_generic = true
+                    } else {
+                        let b_bits: u64 = if wc == FAST_SSE_RR {
+                            let (s_lo, _) = cpu.xmm_get(op.src)
+                            s_lo
+                        } else {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            match (try fast_rd(ea, FAST_W64, tso)) {
+                                .Ok(v) => v
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                        }
+                        let (d_lo, d_hi) = cpu.xmm_get(op.dst)
+                        let aop: u8 = match kind {
+                            K_ADDSD => 0u8
+                            K_SUBSD => 1u8
+                            K_MULSD => 2u8
+                            _ => 3u8
+                        }
+                        let r = x86_cpu.sse_arith64(aop, std.f64.from_bits(d_lo), std.f64.from_bits(b_bits))
+                        cpu.xmm_set(op.dst, std.f64.to_bits(r), d_hi)
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        i += 1u64
+                    }
+                }
+                K_UCOMISS => {
+                    if (cpu.jx.mxcsr & x86_cpu.MXCSR_DAZ_BIT) != 0u32 {
+                        run_generic = true
+                    } else {
+                        let b_bits: u32 = if wc == FAST_SSE_RR {
+                            let (s_lo, _) = cpu.xmm_get(op.src)
+                            s_lo.to_u32()
+                        } else {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            match (try fast_rd(ea, FAST_W32, tso)) {
+                                .Ok(v) => v.to_u32()
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                        }
+                        let (d_lo, _) = cpu.xmm_get(op.dst)
+                        fast_set_comi_flags(mut cpu, std.f32.from_bits(d_lo.to_u32()).to_f64(), std.f32.from_bits(b_bits).to_f64())
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        i += 1u64
+                    }
+                }
+                K_UCOMISD => {
+                    if (cpu.jx.mxcsr & x86_cpu.MXCSR_DAZ_BIT) != 0u32 {
+                        run_generic = true
+                    } else {
+                        let b_bits: u64 = if wc == FAST_SSE_RR {
+                            let (s_lo, _) = cpu.xmm_get(op.src)
+                            s_lo
+                        } else {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            match (try fast_rd(ea, FAST_W64, tso)) {
+                                .Ok(v) => v
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                        }
+                        let (d_lo, _) = cpu.xmm_get(op.dst)
+                        fast_set_comi_flags(mut cpu, std.f64.from_bits(d_lo), std.f64.from_bits(b_bits))
+                        steps += 1u64
+                        bc.fast_steps += 1u64
+                        i += 1u64
+                    }
+                }
+                K_MOVAPS | K_MOVUPS | K_MOVDQU => {
+                    let req_align = kind == K_MOVAPS
+                    match wc {
+                        FAST_SSE_RR => {
+                            let (s_lo, s_hi) = cpu.xmm_get(op.src)
+                            cpu.xmm_set(op.dst, s_lo, s_hi)
+                        }
+                        FAST_SSE_RM => {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            if req_align && (ea & 15u64) != 0u64 {
+                                cpu.rip = op_rip
+                                steps += 1u64
+                                bc.fast_steps += 1u64
+                                return .Stopped { stop: .GeneralProtection { rip: op_rip }, call_rip: op_rip, steps }
+                            }
+                            match (try fast_rd128(ea, tso)) {
+                                .Ok((lo, hi)) => cpu.xmm_set(op.dst, lo, hi)
+                                .Err(err) => {
+                                    cpu.rip = op_rip
+                                    return .MemFault { rip: op_rip, err, steps }
+                                }
+                            }
+                        }
+                        _ => {
+                            let ea = fast_ea(cpu, op, gs_base)
+                            if req_align && (ea & 15u64) != 0u64 {
+                                cpu.rip = op_rip
+                                steps += 1u64
+                                bc.fast_steps += 1u64
+                                return .Stopped { stop: .GeneralProtection { rip: op_rip }, call_rip: op_rip, steps }
+                            }
+                            let (s_lo, s_hi) = cpu.xmm_get(op.dst)
+                            if (try fast_wr128(ea, s_lo, s_hi, tso)) is .Err(err) {
+                                cpu.rip = op_rip
+                                return .MemFault { rip: op_rip, err, steps }
+                            }
+                        }
+                    }
+                    steps += 1u64
+                    bc.fast_steps += 1u64
+                    i += 1u64
+                }
+                _ => {
+                    run_generic = true
+                    gen_hint = op.imm2
+                }
+            }
+
+            if run_generic {
+                let (stepped, new_hint) = step_generic_at(mut decode_cache, op_rip, gen_hint, page_sz, mut cpu, is_host_target, step_fn)
+                if kind == K_GENERIC && new_hint != gen_hint {
+                    bc.ops[op_pos].imm2 = new_hint
+                }
+                // `step_fn` (or a `wrgsbase`-like op) may leave `gs_base` unchanged; keep in sync.
+                match stepped {
+                    .NullRip => {
+                        cpu.rip = 0u64
+                        return .NullRip { steps }
+                    }
+                    .DecodeErr(err) => {
+                        cpu.rip = op_rip
+                        return .DecodeErr { rip: op_rip, err, steps }
+                    }
+                    .MemFault(err) => {
+                        cpu.rip = op_rip
+                        return .MemFault { rip: op_rip, err, steps }
+                    }
+                    .Stopped(s) => {
+                        steps += 1u64
+                        bc.generic_steps += 1u64
+                        if s != .Step {
+                            return .Stopped { stop: s, call_rip: if s == .Returned { 0u64 } else { op_rip }, steps }
+                        }
+                        let seq_rip = op_rip + op.len.to_u64()
+                        if cpu.rip == seq_rip && i + 1u64 < blk_count {
+                            i += 1u64
+                        } else {
+                            cur_rip = cpu.rip
+                            hint_slot = FAST_SLOT_NONE.to_u64()
+                            prev_slot = FAST_SLOT_NONE.to_u64()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Execute up to `budget` guest instructions starting at `cpu.rip` using pre-decoded
+/// `FastOp` basic blocks and direct block chaining, delegating `K_GENERIC` ops to
+/// `x86_interp.step_detail_with` (honoring `cpu.jx.x87_state` / `cpu.jx.avx512_state`).
+pub fn FastBlockCache.run_burst(
+    mut bc: FastBlockCache,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    budget: u64,
+    hooks: HookRegistry,
+    mut decode_cache: DecodeCache,
+) -> FastBurstOutcome needs { port_guest_mem.GuestMemSys } {
+    interp_burst_core(
+        mut bc,
+        mut cpu,
+        ctx,
+        budget,
+        hooks.generation(),
+        hook_registry_sig(hooks),
+        mut decode_cache,
+        { va => hooks.is_host_target(va) },
+        { mut c, ins, pred =>
+            try x86_interp.step_detail_with(mut c, ins, ctx, pred)
+        },
+    )
+}
+
+/// Like `FastBlockCache.run_burst`, accepting a custom `is_host_target` predicate and
+/// caller-supplied `hooks_gen` (`0` disables hook-target memoization across hits).
+pub fn FastBlockCache.run_burst_with(
+    mut bc: FastBlockCache,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    budget: u64,
+    hooks_gen: u64,
+    mut decode_cache: DecodeCache,
+    is_host_target: u64 -> bool,
+) -> FastBurstOutcome needs { port_guest_mem.GuestMemSys } {
+    interp_burst_core(
+        mut bc,
+        mut cpu,
+        ctx,
+        budget,
+        hooks_gen,
+        0u64,
+        mut decode_cache,
+        is_host_target,
+        { mut c, ins, pred =>
+            try x86_interp.step_detail_with(mut c, ins, ctx, pred)
+        },
+    )
+}
+
+/// Like `FastBlockCache.run_burst`, delegating `K_GENERIC` ops in-place to
+/// `x86_interp.step_detail_with_ext` against caller-owned `x87` and `avx512` state
+/// (zero raw coprocessor serialization).
+pub fn FastBlockCache.run_burst_with_ext(
+    mut bc: FastBlockCache,
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    mut avx512: x86_avx512.Avx512State,
+    ctx: x86_interp.InterpCtx,
+    budget: u64,
+    hooks: HookRegistry,
+    mut decode_cache: DecodeCache,
+) -> FastBurstOutcome needs { port_guest_mem.GuestMemSys } {
+    interp_burst_core(
+        mut bc,
+        mut cpu,
+        ctx,
+        budget,
+        hooks.generation(),
+        hook_registry_sig(hooks),
+        mut decode_cache,
+        { va => hooks.is_host_target(va) },
+        { mut c, ins, pred =>
+            try x86_interp.step_detail_with_ext(mut c, mut x87, mut avx512, ins, ctx, pred)
+        },
+    )
+}
