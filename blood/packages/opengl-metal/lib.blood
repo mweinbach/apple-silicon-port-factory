@@ -1,0 +1,1417 @@
+/// Synchronous Metal 4 execution backend for desktop OpenGL's CPU-backed
+/// default framebuffer (`crates/opengl-metal`).
+///
+/// The guest owns object names and mutability. Each submission snapshots its
+/// inputs, uploads them into device-resident Metal 4 storage, executes via
+/// `metal_core` / `port_metal4`, and publishes pixel or SSBO results only after
+/// GPU completion.
+///
+/// ### Global slot reservation
+/// Uses one `port_guest_mem` process-global atomic slot (`GLOBAL_SLOT_POOL = 36`,
+/// outside `x86_exec` `8..11`, `port_signals` `12..13`, `metal_core` `16..31`,
+/// and `port_guest_mem` test slots `60..62`) for the lazy process-wide
+/// `ResourcePool` used by `Program.draw` and `Program.dispatch`. Callers using
+/// an isolated `metal_core.device.Device.open_default()` should pass an explicit
+/// `ResourcePool` via `draw_with_pool`, `draw_on_queue`, or `dispatch_with_pool`.
+namespace opengl_metal
+
+// ---------------------------------------------------------------------------
+// ABI constants (OpenGL enumerants & Metal vertex/buffer slot values)
+// ---------------------------------------------------------------------------
+
+/// `MTLVertexFormatFloat` (`MTLVertexDescriptor.h`).
+pub const VERTEX_FORMAT_FLOAT: u32 = 28
+/// `MTLVertexFormatFloat2` (`MTLVertexDescriptor.h`).
+pub const VERTEX_FORMAT_FLOAT2: u32 = 29
+/// `MTLVertexFormatFloat3` (`MTLVertexDescriptor.h`).
+pub const VERTEX_FORMAT_FLOAT3: u32 = 30
+/// `MTLVertexFormatFloat4` (`MTLVertexDescriptor.h`).
+pub const VERTEX_FORMAT_FLOAT4: u32 = 31
+
+/// Metal vertex buffer index holding packed interleaved `float4` attributes.
+pub const VERTEX_BUFFER_SLOT: u8 = shader_types.OPENGL_VERTEX_BUFFER
+/// Metal buffer index holding the Naga runtime-array byte-length table.
+pub const SIZES_BUFFER_SLOT: u8 = shader_types.OPENGL_SIZES_BUFFER
+
+/// `GL_NEAREST`.
+pub const GL_NEAREST: u32 = 0x2600
+/// `GL_LINEAR`.
+pub const GL_LINEAR: u32 = 0x2601
+/// `GL_REPEAT`.
+pub const GL_REPEAT: u32 = 0x2901
+/// `GL_CLAMP_TO_EDGE`.
+pub const GL_CLAMP_TO_EDGE: u32 = 0x812F
+/// `GL_MIRRORED_REPEAT`.
+pub const GL_MIRRORED_REPEAT: u32 = 0x8370
+
+/// Maximum supported 2D texture width or height (texels).
+pub const MAX_TEXTURE_DIM: u32 = 16384
+/// Maximum supported compute dispatch group count per axis (OpenGL 4.3 floor).
+pub const MAX_COMPUTE_GROUPS: u32 = 65535
+/// Maximum cached `MTLSamplerState` handles retained in a `ResourcePool`.
+pub const MAX_CACHED_SAMPLERS: u64 = 128
+/// Maximum idle `MTLTexture` handles retained in a `ResourcePool`.
+pub const MAX_CACHED_TEXTURES: u64 = 16
+
+/// Process-global `port_guest_mem` atomic slot for the singleton `ResourcePool`.
+pub const GLOBAL_SLOT_POOL: u32 = 36
+
+/// ABI version recorded with `metal_core.recipes.register_opengl_hooks`.
+pub const PSO_HOOK_ABI_VERSION: u32 = 1
+/// Replay tag (`"OPENGLV2"`) recorded with `metal_core.recipes.register_opengl_hooks`.
+pub const PSO_HOOK_REPLAY_TAG: u64 = 0x4F50_454E_474C_5632u64
+
+const MAX_BUFFER_BINDS: u32 = 31
+const MAX_TEXTURE_BINDS: u32 = 8
+const MAX_SAMPLER_BINDS: u32 = 8
+
+// ---------------------------------------------------------------------------
+// Typed error
+// ---------------------------------------------------------------------------
+
+/// Error returned by `opengl_metal` linking, validation, and execution calls.
+@derive(Eq, Show)
+pub enum OpenGlError {
+    InvalidInput { message: str }
+    Unsupported { message: str }
+    Unavailable { message: str }
+    ArchiveMiss { message: str }
+    Timeout { message: str }
+    Metal { message: str }
+    Failed { message: str }
+}
+
+pub fn OpenGlError.message(e: OpenGlError) -> str {
+    match e {
+        .InvalidInput { message } => message.clone()
+        .Unsupported { message } => message.clone()
+        .Unavailable { message } => message.clone()
+        .ArchiveMiss { message } => message.clone()
+        .Timeout { message } => message.clone()
+        .Metal { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+pub fn err_from_metal(e: port_metal4.MetalError) -> OpenGlError {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidInput { message: message.clone() }
+        .OutOfBounds => .InvalidInput { message: "Metal buffer or texture access out of bounds" }
+        .Failed { message } => .Metal { message: message.clone() }
+    }
+}
+
+pub fn err_from_core(e: metal_core.CoreError) -> OpenGlError {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidInput { message: message.clone() }
+        .OutOfBounds => .InvalidInput { message: "buffer or range out of bounds" }
+        .ArchiveMiss { message } => .ArchiveMiss { message: message.clone() }
+        .Metal { message } => .Metal { message: message.clone() }
+        .Io { message } => .Failed { message: message.clone() }
+        .Manifest { message } => .InvalidInput { message: message.clone() }
+        .Shader { message } => .InvalidInput { message: message.clone() }
+        .Mem { message } => .Failed { message: message.clone() }
+        .NotRegistered { message } => .Unavailable { message: message.clone() }
+        .AlreadyExists { message } => .InvalidInput { message: message.clone() }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+pub fn err_from_shader(e: shader_types.ShaderError) -> OpenGlError {
+    match e {
+        .Unsupported { .. } => .Unsupported { message: e.message() }
+        .Metal { .. } => .Metal { message: e.message() }
+        _ => .InvalidInput { message: e.message() }
+    }
+}
+
+pub fn err_from_manifest(e: pso_manifest.ManifestError) -> OpenGlError {
+    match e {
+        .UnsupportedVersion { message } => .Unsupported { message: message.clone() }
+        _ => .InvalidInput { message: e.message() }
+    }
+}
+
+pub fn err_to_core(e: OpenGlError) -> metal_core.CoreError {
+    match e {
+        .InvalidInput { message } => .InvalidArgument { message: message.clone() }
+        .Unsupported { message } => .InvalidArgument { message: message.clone() }
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .ArchiveMiss { message } => .ArchiveMiss { message: message.clone() }
+        .Timeout { message } => .Failed { message: message.clone() }
+        .Metal { message } => .Metal { message: message.clone() }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public value types
+// ---------------------------------------------------------------------------
+
+/// Face-culling mode for `Draw`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Cull {
+    None
+    Front
+    Back
+}
+
+/// Raster state and vertex/element range for one synchronous OpenGL draw call.
+///
+/// The color attachment pixel slice (tightly packed GL bottom-up RGBA8, also
+/// providing initial load contents), packed vertex array, and optional index
+/// slice are passed alongside `Draw` to `Program.draw*`.
+///
+/// Intentionally non-`Copy` (> 64 bytes).
+pub struct Draw {
+    pub width: u32
+    pub height: u32
+    /// GL `[x, y, width, height]` viewport within `[0, width] x [0, height]`.
+    pub viewport: [i32; 4]
+    /// GL `[near, far]` depth range (`0.0 <= near <= far <= 1.0`).
+    pub depth_range: [f64; 2]
+    /// Optional GL `[x, y, width, height]` scissor rectangle, clipped to the attachment.
+    pub scissor: Option<[i32; 4]> = .None
+    pub clockwise: bool = false
+    pub cull: Cull = .None
+    pub strip: bool = false
+    pub first: u32 = 0
+    pub count: u32 = 0
+}
+
+/// Validated viewport and attachment-clipped scissor rectangle (64 bytes).
+@derive(Copy)
+pub struct ValidatedDraw {
+    pub viewport: port_metal4.Viewport
+    pub scissor: port_metal4.ScissorRect
+}
+
+/// Readback payload for one writable GL shader storage block binding.
+@derive(Eq, Show)
+pub struct BlockOutput {
+    pub binding: u32
+    pub bytes: Vec<u8>
+}
+
+/// Explicit Metal 4 queue/event submission parameters for `Program.draw_on_queue`.
+///
+/// All handles are borrowed from the caller; the caller retains ownership and
+/// must ensure `queue` has `pool`'s device residency attached (in addition to
+/// the per-command-buffer `use_residency` recorded during submission).
+/// Intentionally non-`Copy` (> 64 bytes).
+pub struct QueueSubmit {
+    pub queue: port_metal4.CommandQueue
+    pub allocator: port_metal4.CommandAllocator
+    pub command_buffer: port_metal4.CommandBuffer
+    pub event: metal_core.sync.SharedEvent
+    pub signal_value: u64
+    pub timeout_ms: u64
+}
+
+/// Map a vertex attribute lane count (`1..=4`) to its `MTLVertexFormatFloat*` raw value.
+pub fn vertex_format_for_lanes(lanes: u8) -> u32 fails { OpenGlError } {
+    match lanes {
+        1u8 => VERTEX_FORMAT_FLOAT
+        2u8 => VERTEX_FORMAT_FLOAT2
+        3u8 => VERTEX_FORMAT_FLOAT3
+        4u8 => VERTEX_FORMAT_FLOAT4
+        _ => fail .InvalidInput { message: "invalid OpenGL vertex attribute lane count $lanes (expected 1..=4)" }
+    }
+}
+
+priv fn clip_coord(v: i64, limit: u32) -> u32 {
+    if v <= 0 { return 0u32 }
+    let lim = limit.to_i64()
+    if v >= lim { return limit }
+    v.to_u32()
+}
+
+/// Validate draw bounds, vertex/index coverage, viewport, depth range, and scissor.
+/// Returns `.None` for valid no-op draws (`count == 0`, zero viewport, or empty clipped scissor).
+pub fn Draw.validate(
+    d: Draw,
+    attrs: u64,
+    vertex_count: u64,
+    indices: Option<[u32]>,
+) -> Option<ValidatedDraw> fails { OpenGlError } {
+    let (res, _) = d.validate_internal(attrs, vertex_count, indices)?
+    res
+}
+
+priv fn Draw.validate_internal(
+    d: Draw,
+    attrs: u64,
+    vertex_count: u64,
+    indices: Option<[u32]>,
+) -> (Option<ValidatedDraw>, u64) fails { OpenGlError } {
+    if d.count == 0u32 {
+        return (.None, 0u64)
+    }
+    let last: u32 = match indices {
+        .Some(ix) => {
+            if d.first != 0u32 || ix.len() != d.count.to_u64() {
+                fail .InvalidInput { message: "invalid element window" }
+            }
+            let max_ix = ix[0]
+            for i in 1u64..ix.len() {
+                if ix[i] > max_ix {
+                    max_ix = ix[i]
+                }
+            }
+            max_ix
+        }
+        .None => {
+            try { port_bytes.checked_add_u32(d.first, d.count - 1u32)? } catch {
+                _ => fail .InvalidInput { message: "vertex range overflow" }
+            }
+        }
+    }
+    if last > std.i32.MAX.to_u32() {
+        fail .InvalidInput { message: "vertex fetch exceeds packed stream" }
+    }
+    let required = try { port_bytes.checked_mul_u64(last.to_u64() + 1u64, attrs)? } catch {
+        _ => fail .InvalidInput { message: "vertex stream length overflow" }
+    }
+    if vertex_count < required {
+        fail .InvalidInput { message: "vertex fetch exceeds packed stream" }
+    }
+
+    let x = d.viewport[0]
+    let y = d.viewport[1]
+    let w = d.viewport[2]
+    let h = d.viewport[3]
+    let near = d.depth_range[0]
+    let far = d.depth_range[1]
+    if x < 0 || y < 0 || w < 0 || h < 0 {
+        fail .InvalidInput { message: "unsupported viewport or depth range" }
+    }
+    let x_end = x.to_u64() + w.to_u64()
+    let y_end = y.to_u64() + h.to_u64()
+    if x_end > d.width.to_u64() || y_end > d.height.to_u64() {
+        fail .Unsupported { message: "unsupported viewport or depth range" }
+    }
+    if std.f64.is_nan(near) || std.f64.is_nan(far) || near < 0.0 || far > 1.0 || far < near {
+        fail .Unsupported { message: "unsupported viewport or depth range" }
+    }
+    let viewport = port_metal4.Viewport {
+        x: x.to_f64()
+        y: y.to_f64()
+        w: w.to_f64()
+        h: h.to_f64()
+        znear: near
+        zfar: far
+    }
+
+    let sc = d.scissor ?? d.viewport
+    let sl = sc[0]
+    let sb = sc[1]
+    let sw = sc[2]
+    let sh = sc[3]
+    if sw < 0 || sh < 0 {
+        fail .InvalidInput { message: "negative scissor size" }
+    }
+    // Clip in i64 so `sl + sw` near `i32::MAX` never saturates prematurely.
+    let left = clip_coord(sl.to_i64(), d.width)
+    let bottom = clip_coord(sb.to_i64(), d.height)
+    let right = clip_coord(sl.to_i64() + sw.to_i64(), d.width)
+    let top = clip_coord(sb.to_i64() + sh.to_i64(), d.height)
+    let cw = right - left
+    let ch = top - bottom
+    if w == 0 || h == 0 || cw == 0u32 || ch == 0u32 {
+        return (.None, required)
+    }
+    (.Some(ValidatedDraw {
+        viewport: viewport
+        scissor: port_metal4.ScissorRect { x: left, y: bottom, w: cw, h: ch }
+    }), required)
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline key, policy, hooks, and raw GLSL / MSL artifact helpers
+// ---------------------------------------------------------------------------
+
+/// Deterministic Tier-2 Metal 4 pipeline key matching `crates/opengl-metal` and
+/// `pso_manifest.opengl_pipeline_key` (`"opengl-rgba8-triangles-packed-float4/v2"`).
+pub fn pipeline_key(stages: [shader_types.CompiledShader]) -> shader_types.Hash128 {
+    pso_manifest.opengl_pipeline_key(stages)
+}
+
+/// Register `opengl_metal` metadata with `metal_core.recipes` so callers can
+/// observe OpenGL replay registration alongside the scoped `RecipeHooks` layer.
+pub fn register_pso_hooks() needs { port_guest_mem.GuestMemSys } {
+    metal_core.recipes.register_opengl_hooks(metal_core.recipes.OpenGlHooks {
+        abi_version: PSO_HOOK_ABI_VERSION
+        replay_tag: PSO_HOOK_REPLAY_TAG
+    })
+}
+
+/// Scoped `metal_core.recipes.OpenGlRecipeHooks` layer wiring `pipeline_key`
+/// and `Program.link_prepared` into unified prewarming and archive verification.
+pub layer RecipeHooks: metal_core.recipes.OpenGlRecipeHooks needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    fn pipeline_key(stages: [shader_types.CompiledShader]) -> shader_types.Hash128 fails { metal_core.CoreError } {
+        pipeline_key(stages)
+    }
+    fn replay(
+        cache: metal_core.pipeline.PipelineCache,
+        recipe: pso_manifest.OpenGlRecipe,
+        stages: [shader_types.CompiledShader],
+    ) fails { metal_core.CoreError } {
+        let prog = try { Program.link_prepared(cache, recipe, stages)? } catch {
+            e => fail err_to_core(e)
+        }
+        prog.close()
+    }
+}
+
+/// Scoped `OpenGlRecipeHooks` layer targeting an explicit `metal_core.device.Device`.
+pub layer RecipeHooksOn(dev: metal_core.device.Device): metal_core.recipes.OpenGlRecipeHooks needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    fn pipeline_key(stages: [shader_types.CompiledShader]) -> shader_types.Hash128 fails { metal_core.CoreError } {
+        pipeline_key(stages)
+    }
+    fn replay(
+        cache: metal_core.pipeline.PipelineCache,
+        recipe: pso_manifest.OpenGlRecipe,
+        stages: [shader_types.CompiledShader],
+    ) fails { metal_core.CoreError } {
+        let prog = try { Program.link_prepared_on(dev, cache, recipe, stages)? } catch {
+            e => fail err_to_core(e)
+        }
+        prog.close()
+    }
+}
+
+/// True when runtime shader/PSO compilation is disabled by environment policy
+/// (`shader_types.ENV_SHADER_BACKEND` / `shader_types.ENV_SHADER_BACKEND_LEGACY`)
+/// or an enclosing `run_archive_only` scope.
+pub fn source_compilation_disabled() -> bool needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    let env_backend = shader_types.BackendKind.from_env_values(
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND),
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND_LEGACY),
+    )
+    let state = shader_types.CompilePolicyState {
+        is_ios: false
+        cache_only_scope: false
+        archive_only_scope: metal_core.pipeline.is_archive_only_mode()
+        env_backend: env_backend
+        sealed: false
+        initialized_backend: .None
+    }
+    shader_types.source_compilation_disabled(state)
+}
+
+/// Honest stub for raw GLSL-to-MSL compilation: no Naga frontend is linked in
+/// the pure-Blood workspace, so raw GLSL strings always return `.Unsupported`.
+/// Supply precompiled `shader_types.CompiledShader` AIR (`MTLB`) artifacts via
+/// `Program.link*` or pre-translated MSL (`ShaderProducer.Msl`) artifacts via
+/// `Program.link_msl*`.
+pub fn compile_glsl(
+    _source: str,
+    stage: shader_types.ShaderStage,
+    _optimize: bool,
+) -> shader_types.CompiledShader fails { OpenGlError } {
+    fail .Unsupported {
+        message: "runtime GLSL-to-MSL compilation is unavailable for ${stage.as_str()} (no Naga frontend); supply a precompiled OpenGL CompiledShader or MSL artifact"
+    }
+}
+
+/// Validate an OpenGL `CompiledShader` carrying UTF-8 MSL source in `metallib`
+/// (`producer == .Msl`, `native_bindings == .Some(.OpenGl(..))`).
+/// If `meta.build` is present, its namespace, request key, and `library_hash`
+/// are also verified strictly against `s`.
+pub fn validate_msl_artifact(
+    s: shader_types.CompiledShader,
+) -> (shader_types.OpenGlStageMetadata, str) fails { OpenGlError } {
+    let meta = match s.native_bindings {
+        .Some(.OpenGl(boxed)) => boxed.get()
+        _ => fail .InvalidInput { message: "OpenGL MSL: missing OpenGL stage metadata" }
+    }
+    if s.producer != .Msl
+        || s.stage != s.reflection.stage
+        || s.function_name.is_empty()
+        || s.function_name != s.reflection.function_name
+    {
+        fail .InvalidInput { message: "OpenGL MSL: incompatible OpenGL MSL stage artifact" }
+    }
+    try { meta.validate(s.stage)? } catch {
+        e => fail err_from_shader(e)
+    }
+    if s.metallib.is_empty() {
+        fail .InvalidInput { message: "OpenGL MSL: empty MSL source payload" }
+    }
+    if meta.build is .Some(b) {
+        let .Some(policy) = shader_types.CompilerPolicy.from_namespace(b.ns) else {
+            fail .InvalidInput { message: "OpenGL MSL: unknown OpenGL namespace" }
+        }
+        let ns_mismatch = policy == .Native
+            && b.ns != shader_types.recorded_native_namespace(b.compiler, b.tools_hash)
+        if ns_mismatch
+            || s.key != shader_types.opengl_request_key(b.ns, meta.original_hash, s.stage, meta.optimize)
+            || shader_types.hash128(s.metallib) != b.library_hash
+        {
+            fail .InvalidInput { message: "OpenGL MSL: inconsistent library, build identity or request key" }
+        }
+    }
+    let src = try { std.text.from_utf8_slice(s.metallib)? } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "OpenGL MSL: source payload is not valid UTF-8" }
+    }
+    (meta, src)
+}
+
+priv fn default_device() -> metal_core.device.Device needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    match metal_core.device() {
+        .Some(d) => d
+        .None => fail .Unavailable { message: "programmable OpenGL requires a Metal 4 device" }
+    }
+}
+
+priv fn exact_library_on(
+    dev: port_metal4.Device,
+    shader: shader_types.CompiledShader,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    try { metal_core.pipeline.exact_library_on(dev, shader, "OpenGL")? } catch {
+        e => fail err_from_core(e)
+    }
+}
+
+priv fn msl_library_on(
+    dev: port_metal4.Device,
+    msl: str,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    try {
+        port_metal4.Library.from_source(
+            dev,
+            msl,
+            port_metal4.LANG_VERSION_DEFAULT,
+            port_metal4.MATH_MODE_SAFE,
+            false,
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+priv fn validate_and_link_air(
+    stages: [shader_types.CompiledShader],
+) -> shader_types.OpenGlProgramLayout fails { OpenGlError } {
+    let interfaces: Vec<shader_types.OpenGlStageInput> = Vec.with_capacity(stages.len())
+    for i in 0u64..stages.len() {
+        let meta = try { stages[i].validate_opengl_artifact()? } catch {
+            e => fail err_from_shader(e)
+        }
+        interfaces.push(shader_types.OpenGlStageInput { stage: stages[i].stage, metadata: meta })
+    }
+    try { shader_types.opengl_link_metadata(interfaces)? } catch {
+        e => fail err_from_shader(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Program`
+// ---------------------------------------------------------------------------
+
+priv enum Executable {
+    Graphics {
+        pso: port_metal4.RenderPipeline
+        vertex: shader_types.OpenGlStageMetadata
+        fragment: shader_types.OpenGlStageMetadata
+    }
+    Compute {
+        pso: port_metal4.ComputePipeline
+        stage: shader_types.OpenGlStageMetadata
+        local_size: [u32; 3]
+    }
+}
+
+/// Immutable, fully linked OpenGL program backed by a retained Metal 4 PSO.
+///
+/// The same executable can survive a failed relink or deletion of the shader
+/// objects that supplied it. Because Blood `0.0.19` has no `Drop` trait, call
+/// `Program.close(move p)` once finished to release the retained PSO handle.
+pub struct Program {
+    priv layout: shader_types.OpenGlProgramLayout
+    priv executable: Executable
+}
+
+/// Release the retained Metal 4 pipeline handle owned by `p`.
+pub fn Program.close(move p: Program) needs { port_metal4.Metal4Ffi } {
+    match p.executable {
+        .Graphics { pso, .. } => port_metal4.release(pso.handle())
+        .Compute { pso, .. } => port_metal4.release(pso.handle())
+    }
+}
+
+/// Clone `p` while incrementing the retain count of its underlying Metal 4 PSO.
+/// The returned `Program` must be released independently with `Program.close`.
+pub fn Program.retain(p: Program) -> Program needs { port_metal4.Metal4Ffi } {
+    let exe: Executable = match p.executable {
+        .Graphics { pso, vertex, fragment } => .Graphics {
+            pso: pso.retain()
+            vertex: vertex.clone()
+            fragment: fragment.clone()
+        }
+        .Compute { pso, stage, local_size } => .Compute {
+            pso: pso.retain()
+            stage: stage.clone()
+            local_size: local_size
+        }
+    }
+    Program { layout: p.layout.clone(), executable: exe }
+}
+
+/// Validate and link precompiled OpenGL AIR (`MTLB`) `CompiledShader` stages
+/// against the process-wide `Device` and `PipelineCache`.
+///
+/// Stage provenance and interface errors are reported before opening a device,
+/// even when source compilation is disabled. Sealed/cache-only builds require
+/// a prewarmed `MTL4Archive` hit and fail with `.ArchiveMiss` on miss.
+pub fn Program.link(
+    stages: [shader_types.CompiledShader],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { OpenGlError } {
+    register_pso_hooks()
+    let layout = validate_and_link_air(stages)?
+    let dev = default_device()?
+    let cache = try { metal_core.pipeline.pso_cache()? } catch {
+        e => fail err_from_core(e)
+    }
+    if source_compilation_disabled() {
+        let res = try metal_core.pipeline.run_archive_only() {
+            link_air_validated(dev, cache, stages, layout.clone())?
+        }
+        match res {
+            .Ok(prog) => prog
+            .Err(e) => {
+                let msg = "OpenGL archive-only link failed. Prewarm this program on the destination device. ${e.message()}"
+                if e is .ArchiveMiss { .. } {
+                    fail .ArchiveMiss { message: msg }
+                }
+                fail .Failed { message: msg }
+            }
+        }
+    } else {
+        link_air_validated(dev, cache, stages, layout)?
+    }
+}
+
+/// Validate each precompiled stage against its original GLSL source digest,
+/// link via `Program.link`, and record the portable recipe in `global_writer()`
+/// when source compilation is enabled.
+pub fn Program.link_guest(
+    stages: [shader_types.CompiledShader],
+    sources: [str],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { OpenGlError } {
+    if stages.len() != sources.len() {
+        fail .InvalidInput { message: "OpenGL guest stages and sources length mismatch" }
+    }
+    for i in 0u64..stages.len() {
+        let meta = try { stages[i].opengl_metadata()? } catch {
+            e => fail err_from_shader(e)
+        }
+        let raw: [u8] = sources[i]
+        if raw.len() > shader_types.OPENGL_MAX_SOURCE_BYTES {
+            fail .InvalidInput { message: "OpenGL guest source exceeds maximum length" }
+        }
+        if meta.original_hash != shader_types.hash128(raw) {
+            fail .InvalidInput { message: "OpenGL guest source differs from the compiled stage" }
+        }
+    }
+    let program = Program.link(stages)?
+    if !source_compilation_disabled() {
+        if metal_core.recipes.global_writer() is .Some(writer) {
+            if (try writer.record_opengl(stages, sources)) is .Err(e) {
+                // Best-effort manifest recording (matches Rust `log::warn!`).
+                let _ = e.message()
+            }
+        }
+    }
+    program
+}
+
+/// Explicit device preparation from exact `MTLB` libraries supplied by the
+/// caller against `cache` and the default Metal 4 device. An enclosing
+/// `metal_core.pipeline.run_archive_only` scope forbids cold PSO compilation.
+pub fn Program.link_prepared(
+    cache: metal_core.pipeline.PipelineCache,
+    state: pso_manifest.OpenGlRecipe,
+    stages: [shader_types.CompiledShader],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    register_pso_hooks()
+    let layout = try { state.validate_prepared(stages)? } catch {
+        e => fail err_from_manifest(e)
+    }
+    let dev = default_device()?
+    link_air_validated(dev, cache, stages, layout)?
+}
+
+/// Like `Program.link_prepared`, targeting an explicit `metal_core.device.Device`.
+pub fn Program.link_prepared_on(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    state: pso_manifest.OpenGlRecipe,
+    stages: [shader_types.CompiledShader],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    register_pso_hooks()
+    let layout = try { state.validate_prepared(stages)? } catch {
+        e => fail err_from_manifest(e)
+    }
+    link_air_validated(dev, cache, stages, layout)?
+}
+
+/// Validate and link precompiled OpenGL AIR (`MTLB`) stages on an explicit
+/// `Device` and `PipelineCache` (without consulting the process-wide singletons).
+pub fn Program.link_on(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stages: [shader_types.CompiledShader],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let layout = validate_and_link_air(stages)?
+    link_air_validated(dev, cache, stages, layout)?
+}
+
+priv fn validate_and_link_msl(
+    stages: [shader_types.CompiledShader],
+) -> (Vec<shader_types.OpenGlStageInput>, Vec<Option<str>>, shader_types.OpenGlProgramLayout) fails { OpenGlError } {
+    let interfaces: Vec<shader_types.OpenGlStageInput> = Vec.with_capacity(stages.len())
+    let msl_texts: Vec<Option<str>> = Vec.with_capacity(stages.len())
+    for i in 0u64..stages.len() {
+        let s = stages[i]
+        if s.producer == .Msl {
+            let (meta, src) = validate_msl_artifact(s)?
+            interfaces.push(shader_types.OpenGlStageInput { stage: s.stage, metadata: meta })
+            msl_texts.push(.Some(src))
+        } else if s.producer == .Naga {
+            let meta = try { s.validate_opengl_artifact()? } catch {
+                e => fail err_from_shader(e)
+            }
+            interfaces.push(shader_types.OpenGlStageInput { stage: s.stage, metadata: meta })
+            msl_texts.push(.None)
+        } else {
+            fail .InvalidInput { message: "OpenGL: expected Naga AIR or Msl compiled stage artifact" }
+        }
+    }
+    let layout = try { shader_types.opengl_link_metadata(interfaces)? } catch {
+        e => fail err_from_shader(e)
+    }
+    (interfaces, msl_texts, layout)
+}
+
+priv fn link_msl_validated(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stages: [shader_types.CompiledShader],
+    interfaces: [shader_types.OpenGlStageInput],
+    msl_texts: [Option<str>],
+    layout: shader_types.OpenGlProgramLayout,
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let libs: Vec<port_metal4.Library> = Vec.with_capacity(stages.len())
+    defer release_libraries(libs)
+    for i in 0u64..stages.len() {
+        let lib = match msl_texts[i] {
+            .Some(src) => msl_library_on(dev.dev, src)?
+            .None => exact_library_on(dev.dev, stages[i])?
+        }
+        libs.push(lib)
+    }
+    let key = pipeline_key(stages)
+    link_with_libraries(dev, cache, key, stages, interfaces, libs, layout)?
+}
+
+/// Validate and link OpenGL stages backed by pre-translated MSL source
+/// (`ShaderProducer.Msl`) or precompiled AIR (`ShaderProducer.Naga`) on an
+/// explicit `Device` and `PipelineCache`.
+///
+/// MSL libraries are compiled with `port_metal4.Library.from_source` using
+/// `MATH_MODE_SAFE`, and the resulting pipelines are cached in `cache` under
+/// `pipeline_key(stages)` (honoring any enclosing `run_archive_only` scope).
+pub fn Program.link_msl_on(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stages: [shader_types.CompiledShader],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let (interfaces, msl_texts, layout) = validate_and_link_msl(stages)?
+    link_msl_validated(dev, cache, stages, interfaces, msl_texts, layout)?
+}
+
+/// Like `Program.link_msl_on`, using the process-wide `Device` and `PipelineCache`.
+/// Stage validation runs before opening a device.
+pub fn Program.link_msl(
+    stages: [shader_types.CompiledShader],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { OpenGlError } {
+    register_pso_hooks()
+    let (interfaces, msl_texts, layout) = validate_and_link_msl(stages)?
+    let dev = default_device()?
+    let cache = try { metal_core.pipeline.pso_cache()? } catch {
+        e => fail err_from_core(e)
+    }
+    link_msl_validated(dev, cache, stages, interfaces, msl_texts, layout)?
+}
+
+priv fn release_libraries(libs: Vec<port_metal4.Library>) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..libs.len() {
+        port_metal4.release(libs[i].handle())
+    }
+}
+
+priv fn link_air_validated(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stages: [shader_types.CompiledShader],
+    layout: shader_types.OpenGlProgramLayout,
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let interfaces: Vec<shader_types.OpenGlStageInput> = Vec.with_capacity(stages.len())
+    for i in 0u64..stages.len() {
+        let meta = try { stages[i].opengl_metadata()? } catch {
+            e => fail err_from_shader(e)
+        }
+        interfaces.push(shader_types.OpenGlStageInput { stage: stages[i].stage, metadata: meta })
+    }
+    let libs: Vec<port_metal4.Library> = Vec.with_capacity(stages.len())
+    defer release_libraries(libs)
+    for i in 0u64..stages.len() {
+        libs.push(exact_library_on(dev.dev, stages[i])?)
+    }
+    let key = pipeline_key(stages)
+    link_with_libraries(dev, cache, key, stages, interfaces, libs, layout)?
+}
+
+priv fn link_compute_with_library(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    key: shader_types.Hash128,
+    cs: shader_types.CompiledShader,
+    meta: shader_types.OpenGlStageMetadata,
+    lib: port_metal4.Library,
+) -> Executable needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let .Some(tg) = cs.reflection.threadgroup_size() else {
+        fail .InvalidInput { message: "missing OpenGL local size" }
+    }
+    let tx = tg[0]
+    let ty = tg[1]
+    let tz = tg[2]
+    let total_xy = try { port_bytes.checked_mul_u64(tx.to_u64(), ty.to_u64())? } catch {
+        _ => fail .InvalidInput { message: "invalid OpenGL local size" }
+    }
+    let total = try { port_bytes.checked_mul_u64(total_xy, tz.to_u64())? } catch {
+        _ => fail .InvalidInput { message: "invalid OpenGL local size" }
+    }
+    if total == 0u64 {
+        fail .InvalidInput { message: "invalid OpenGL local size" }
+    }
+    let limit = dev.dev.max_threads_per_threadgroup()
+    if tx > limit.x || ty > limit.y || tz > limit.z {
+        fail .Unsupported { message: "OpenGL local size exceeds the device dimensions" }
+    }
+    let desc = metal_core.pipeline.ComputePipelineDesc {
+        compute: metal_core.pipeline.function_descriptor(lib, cs.function_name)
+        label: "opengl-compute"
+    }
+    let pso = try { cache.compute_pipeline(.Some(key), desc)? } catch {
+        e => fail err_from_core(e)
+    }
+    errdefer port_metal4.release(pso.handle())
+
+    let dynamic: u64 = 0u64
+    for i in 0u64..meta.threadgroup.len() {
+        dynamic = try { port_bytes.checked_add_u64(dynamic, meta.threadgroup[i].length.to_u64())? } catch {
+            _ => fail .InvalidInput { message: "OpenGL shared memory size overflow" }
+        }
+    }
+    let total_tg_mem = try { port_bytes.checked_add_u64(dynamic, pso.static_threadgroup_memory_length())? } catch {
+        _ => fail .Unsupported { message: "OpenGL shared memory exceeds u64" }
+    }
+    if total > pso.max_threads_per_threadgroup()
+        || total_tg_mem > dev.dev.max_threadgroup_memory_length()
+    {
+        fail .Unsupported { message: "OpenGL local size or shared memory exceeds the compute pipeline limits" }
+    }
+    .Compute { pso: pso, stage: meta.clone(), local_size: [tx, ty, tz] }
+}
+
+priv fn link_graphics_with_libraries(
+    cache: metal_core.pipeline.PipelineCache,
+    key: shader_types.Hash128,
+    vs: shader_types.CompiledShader,
+    fs: shader_types.CompiledShader,
+    vertex: shader_types.OpenGlStageMetadata,
+    fragment: shader_types.OpenGlStageMetadata,
+    vs_lib: port_metal4.Library,
+    fs_lib: port_metal4.Library,
+    layout: shader_types.OpenGlProgramLayout,
+) -> Executable needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let attrs: Vec<port_metal4.VertexAttrDesc> = Vec.with_capacity(layout.attributes.len())
+    let layouts: Vec<port_metal4.VertexLayoutDesc> = []
+    if !layout.attributes.is_empty() {
+        if layout.attributes.len() > shader_types.OPENGL_MAX_ATTRIBUTES.to_u64() {
+            fail .InvalidInput { message: "OpenGL attribute count exceeds maximum" }
+        }
+        let slot = VERTEX_BUFFER_SLOT.to_u32()
+        let stride = (layout.attributes.len() * 16u64).to_u32()
+        layouts.push(port_metal4.VertexLayoutDesc { buffer_index: slot, stride: stride })
+        for i in 0u64..layout.attributes.len() {
+            let v = layout.attributes[i]
+            let fmt = vertex_format_for_lanes(v.lanes)?
+            attrs.push(port_metal4.VertexAttrDesc {
+                index: v.location
+                format: fmt
+                offset: (i * 16u64).to_u32()
+                buffer_index: slot
+            })
+        }
+    }
+    let desc = metal_core.pipeline.RenderPipelineDesc {
+        vs: metal_core.pipeline.function_descriptor(vs_lib, vs.function_name)
+        fs: .Some(metal_core.pipeline.function_descriptor(fs_lib, fs.function_name))
+        attrs: attrs
+        layouts: layouts
+        colors: [port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)]
+        depth_format: port_metal4.PIXEL_FORMAT_INVALID
+        topology_class: port_metal4.TOPOLOGY_TRIANGLE
+        sample_count: 1u32
+        label: "opengl-render"
+    }
+    let pso = try { cache.render_pipeline(.Some(key), desc)? } catch {
+        e => fail err_from_core(e)
+    }
+    .Graphics { pso: pso, vertex: vertex.clone(), fragment: fragment.clone() }
+}
+
+priv fn link_with_libraries(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    key: shader_types.Hash128,
+    stages: [shader_types.CompiledShader],
+    interfaces: [shader_types.OpenGlStageInput],
+    libs: [port_metal4.Library],
+    layout: shader_types.OpenGlProgramLayout,
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let exe: Executable = if stages.len() == 1 && stages[0].stage == .Compute {
+        link_compute_with_library(dev, cache, key, stages[0], interfaces[0].metadata, libs[0])?
+    } else if stages.len() == 2 && stages[0].stage == .Vertex && stages[1].stage == .Fragment {
+        link_graphics_with_libraries(
+            cache, key,
+            stages[0], stages[1],
+            interfaces[0].metadata, interfaces[1].metadata,
+            libs[0], libs[1],
+            layout,
+        )?
+    } else {
+        fail .InvalidInput { message: "invalid OpenGL stage group" }
+    }
+    Program { layout: layout.clone(), executable: exe }
+}
+
+/// Linked OpenGL program interface (attributes and sorted uniform entries).
+pub fn Program.layout(p: Program) -> shader_types.OpenGlProgramLayout {
+    p.layout.clone()
+}
+
+/// Stage metadata snapshots in canonical order (`[vertex, fragment]` or `[compute]`).
+pub fn Program.stages(p: Program) -> Vec<shader_types.OpenGlStageMetadata> {
+    match p.executable {
+        .Graphics { vertex, fragment, .. } => [vertex.clone(), fragment.clone()]
+        .Compute { stage, .. } => [stage.clone()]
+    }
+}
+
+/// Declared compute local size `[x, y, z]`, or `.None` for graphics programs.
+pub fn Program.local_size(p: Program) -> Option<[u32; 3]> {
+    match p.executable {
+        .Compute { local_size, .. } => .Some(local_size)
+        .Graphics { .. } => .None
+    }
+}
+
+/// True iff `p` is a compute program.
+pub fn Program.is_compute(p: Program) -> bool {
+    p.executable is .Compute { .. }
+}
+
+/// Borrow the underlying `MTLRenderPipelineState` (valid until `Program.close`).
+pub fn Program.render_pipeline(p: Program) -> Option<port_metal4.RenderPipeline> {
+    match p.executable {
+        .Graphics { pso, .. } => .Some(pso)
+        .Compute { .. } => .None
+    }
+}
+
+/// Borrow the underlying `MTLComputePipelineState` (valid until `Program.close`).
+pub fn Program.compute_pipeline(p: Program) -> Option<port_metal4.ComputePipeline> {
+    match p.executable {
+        .Compute { pso, .. } => .Some(pso)
+        .Graphics { .. } => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch & draw execution
+// ---------------------------------------------------------------------------
+
+priv fn end_render_encoder(enc: port_metal4.RenderEncoder) needs { port_metal4.Metal4Ffi } {
+    enc.end()
+    port_metal4.release(enc.handle())
+}
+
+priv fn end_compute_encoder(enc: port_metal4.ComputeEncoder) needs { port_metal4.Metal4Ffi } {
+    enc.end()
+    port_metal4.release(enc.handle())
+}
+
+priv fn encode_compute_dispatch(
+    cb: port_metal4.CommandBuffer,
+    pso: port_metal4.ComputePipeline,
+    stage: shader_types.OpenGlStageMetadata,
+    table: port_metal4.ArgumentTable,
+    groups: [u32; 3],
+    local_size: [u32; 3],
+) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let enc = try { cb.compute_encoder()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    defer end_compute_encoder(enc)
+    enc.set_pso(pso)
+    enc.set_arg_table(table)
+    for i in 0u64..stage.threadgroup.len() {
+        let tg = stage.threadgroup[i]
+        enc.set_threadgroup_memory(tg.length, tg.index.to_u32())
+    }
+    enc.dispatch_threadgroups(
+        groups[0], groups[1], groups[2],
+        local_size[0], local_size[1], local_size[2],
+    )
+}
+
+priv fn dispatch_in_pool(
+    p: Program,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    groups: [u32; 3],
+    resources: Resources,
+) -> Vec<BlockOutput> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let (pso, stage, local_size): (port_metal4.ComputePipeline, shader_types.OpenGlStageMetadata, [u32; 3]) = match p.executable {
+        .Compute { pso, stage, local_size } => (pso, stage.clone(), local_size)
+        .Graphics { .. } => fail .InvalidInput { message: "dispatch needs a compute program" }
+    }
+    if groups[0] > MAX_COMPUTE_GROUPS
+        || groups[1] > MAX_COMPUTE_GROUPS
+        || groups[2] > MAX_COMPUTE_GROUPS
+    {
+        fail .InvalidInput { message: "compute group count exceeds 65535" }
+    }
+    if groups[0] == 0u32 || groups[1] == 0u32 || groups[2] == 0u32 {
+        return []
+    }
+    let ap = port_metal4.pool_push()
+    defer port_metal4.pool_pop(ap)
+
+    let session = UploadSession.begin(dev, mut pool)?
+    let res = try {
+        let table = session.bind_table(dev, mut pool, 0u64, stage, resources)?
+        try {
+            dev.run_sync_resident("OpenGL") { cb =>
+                encode_compute_dispatch(cb, pso, stage, table, groups, local_size)?
+            }?
+        } catch {
+            ce => fail err_from_core(ce)
+        }
+        session.read_outputs()?
+    }
+    session.finish(dev, mut pool, false)
+    res?
+}
+
+/// Dispatch a compute program synchronously using the default Metal 4 device
+/// and singleton `ResourcePool`. Returns writable SSBO snapshots indexed by GL
+/// shader storage binding; lengths are unchanged.
+pub fn Program.dispatch(
+    p: Program,
+    groups: [u32; 3],
+    resources: Resources,
+) -> Vec<BlockOutput> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if !(p.executable is .Compute { .. }) {
+        fail .InvalidInput { message: "dispatch needs a compute program" }
+    }
+    if groups[0] > MAX_COMPUTE_GROUPS
+        || groups[1] > MAX_COMPUTE_GROUPS
+        || groups[2] > MAX_COMPUTE_GROUPS
+    {
+        fail .InvalidInput { message: "compute group count exceeds 65535" }
+    }
+    if groups[0] == 0u32 || groups[1] == 0u32 || groups[2] == 0u32 {
+        return []
+    }
+    let dev = default_device()?
+    let g = global_pool(dev)?
+    defer Shared.release_mutex(move g)
+    let res: Result<Vec<BlockOutput>, OpenGlError> = Shared.with_mutex(g) { mut pool =>
+        try { dispatch_in_pool(p, dev, mut pool, groups, resources)? }
+    }
+    res?
+}
+
+/// Dispatch a compute program synchronously using an explicit `ResourcePool`
+/// (and its associated `metal_core.device.Device`).
+pub fn Program.dispatch_with_pool(
+    p: Program,
+    mut pool: ResourcePool,
+    groups: [u32; 3],
+    resources: Resources,
+) -> Vec<BlockOutput> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if pool.closed {
+        fail .Unavailable { message: "ResourcePool is closed" }
+    }
+    dispatch_in_pool(p, pool.dev, mut pool.state, groups, resources)?
+}
+
+priv fn encode_graphics_draw(
+    cb: port_metal4.CommandBuffer,
+    pso: port_metal4.RenderPipeline,
+    rt: port_metal4.Texture,
+    vertex_tbl: port_metal4.ArgumentTable,
+    fragment_tbl: port_metal4.ArgumentTable,
+    validated: ValidatedDraw,
+    draw: Draw,
+    index_addr: Option<u64>,
+) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let color = port_metal4.RenderPassColorDesc {
+        texture: rt
+        load_action: port_metal4.LOAD_ACTION_LOAD
+        store_action: port_metal4.STORE_ACTION_STORE
+        level: 0u32
+        slice: 0u32
+        clear_r: 0.0
+        clear_g: 0.0
+        clear_b: 0.0
+        clear_a: 0.0
+    }
+    let enc = try { cb.render_encoder([color])? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    defer end_render_encoder(enc)
+    enc.set_pso(pso)
+    enc.set_viewport(
+        validated.viewport.x,
+        validated.viewport.y,
+        validated.viewport.w,
+        validated.viewport.h,
+        validated.viewport.znear,
+        validated.viewport.zfar,
+    )
+    enc.set_scissor(
+        validated.scissor.x,
+        validated.scissor.y,
+        validated.scissor.w,
+        validated.scissor.h,
+    )
+    // The vertex adapter reverses clip Y to map GL row 0 to Metal row 0.
+    let winding = if draw.clockwise {
+        port_metal4.WINDING_COUNTER_CLOCKWISE
+    } else {
+        port_metal4.WINDING_CLOCKWISE
+    }
+    let cull_mode = match draw.cull {
+        .None => port_metal4.CULL_NONE
+        .Front => port_metal4.CULL_FRONT
+        .Back => port_metal4.CULL_BACK
+    }
+    enc.set_cull_winding(cull_mode, winding)
+    enc.set_arg_table(vertex_tbl, port_metal4.RENDER_STAGE_VERTEX)
+    enc.set_arg_table(fragment_tbl, port_metal4.RENDER_STAGE_FRAGMENT)
+    let mode = if draw.strip {
+        port_metal4.PRIMITIVE_TRIANGLE_STRIP
+    } else {
+        port_metal4.PRIMITIVE_TRIANGLE
+    }
+    match index_addr {
+        .Some(addr) => {
+            enc.draw_indexed(
+                mode,
+                draw.count,
+                port_metal4.INDEX_TYPE_UINT32,
+                addr,
+                draw.count.to_u64() * 4u64,
+            )
+        }
+        .None => {
+            enc.draw(mode, draw.first, draw.count)
+        }
+    }
+}
+
+priv fn pack_float4s(verts: [[f32; 4]], count: u64) -> Vec<u8> fails { OpenGlError } {
+    let byte_len = try { port_bytes.checked_mul_u64(count, 16u64)? } catch {
+        _ => fail .InvalidInput { message: "vertex buffer byte length overflow" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..count {
+        let v = verts[i]
+        port_bytes.append_f32_le(mut buf, v[0])
+        port_bytes.append_f32_le(mut buf, v[1])
+        port_bytes.append_f32_le(mut buf, v[2])
+        port_bytes.append_f32_le(mut buf, v[3])
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn pack_u32s(words: [u32]) -> Vec<u8> fails { OpenGlError } {
+    let byte_len = try { port_bytes.checked_mul_u64(words.len(), 4u64)? } catch {
+        _ => fail .InvalidInput { message: "word buffer byte length overflow" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..words.len() {
+        port_bytes.append_u32_le(mut buf, words[i])
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn prepare_draw_session(
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    mut session: UploadSession,
+    vs: shader_types.OpenGlStageMetadata,
+    fs: shader_types.OpenGlStageMetadata,
+    draw: Draw,
+    pixels: [u8],
+    vertices: [[f32; 4]],
+    required_verts: u64,
+    indices: Option<[u32]>,
+    resources: Resources,
+) -> (port_metal4.Texture, port_metal4.ArgumentTable, port_metal4.ArgumentTable, Option<u64>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let rt = session.upload_image(
+        dev,
+        mut pool,
+        draw.width,
+        draw.height,
+        pixels,
+        port_metal4.TEXTURE_USAGE_RENDER_TARGET,
+    )?
+    let vertex_tbl = session.bind_table(dev, mut pool, 0u64, vs, resources)?
+    let fragment_tbl = session.bind_table(dev, mut pool, 1u64, fs, resources)?
+    if required_verts > 0u64 {
+        let vbytes = pack_float4s(vertices, required_verts)?
+        let vaddr = session.upload_buffer_addr(dev, mut pool, vbytes)?
+        vertex_tbl.set_address(vaddr, VERTEX_BUFFER_SLOT.to_u32())
+    }
+    let index_addr: Option<u64> = match indices {
+        .Some(ix) => {
+            let ibytes = pack_u32s(ix)?
+            .Some(session.upload_buffer_addr(dev, mut pool, ibytes)?)
+        }
+        .None => .None
+    }
+    (rt, vertex_tbl, fragment_tbl, index_addr)
+}
+
+priv fn draw_in_pool(
+    p: Program,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    draw: Draw,
+    mut pixels: [u8],
+    vertices: [[f32; 4]],
+    indices: Option<[u32]>,
+    resources: Resources,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let (pso, vs, fs): (port_metal4.RenderPipeline, shader_types.OpenGlStageMetadata, shader_types.OpenGlStageMetadata) = match p.executable {
+        .Graphics { pso, vertex, fragment } => (pso, vertex.clone(), fragment.clone())
+        .Compute { .. } => fail .InvalidInput { message: "draw needs a graphics program" }
+    }
+    let (val_opt, required_verts) = draw.validate_internal(p.layout.attributes.len(), vertices.len(), indices)?
+    let .Some(validated) = val_opt else { return }
+
+    let ap = port_metal4.pool_push()
+    defer port_metal4.pool_pop(ap)
+
+    let session = UploadSession.begin(dev, mut pool)?
+    let res: Result<(), OpenGlError> = try {
+        let (rt, vertex_tbl, fragment_tbl, index_addr) = prepare_draw_session(
+            dev, mut pool, mut session, vs, fs, draw, pixels, vertices, required_verts, indices, resources,
+        )?
+        try {
+            dev.run_sync_resident("OpenGL") { cb =>
+                encode_graphics_draw(cb, pso, rt, vertex_tbl, fragment_tbl, validated, draw, index_addr)?
+            }?
+        } catch {
+            ce => fail err_from_core(ce)
+        }
+        // Only publish pixels after the GPU has successfully finished execution.
+        let bpr = draw.width.to_u64() * 4u64
+        try { rt.get_bytes(mut pixels, bpr, 0u64, 0u32, 0u32, 0u32, draw.width, draw.height, 1u32, 0u32, 0u32)? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    session.finish(dev, mut pool, false)
+    res?
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Execute a synchronous graphics draw into `pixels` (tightly packed GL
+/// bottom-up RGBA8) using the default Metal 4 device, singleton `ResourcePool`,
+/// and `Device.run_sync_resident`. `pixels` is untouched on validation or GPU failure.
+pub fn Program.draw(
+    p: Program,
+    draw: Draw,
+    mut pixels: [u8],
+    vertices: [[f32; 4]],
+    indices: Option<[u32]>,
+    resources: Resources,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let attrs = match p.executable {
+        .Graphics { .. } => p.layout.attributes.len()
+        .Compute { .. } => fail .InvalidInput { message: "draw needs a graphics program" }
+    }
+    if draw.validate(attrs, vertices.len(), indices)?.is_none() {
+        return
+    }
+    let _ = validate_rgba8_image_len(draw.width, draw.height, pixels.len())?
+    let dev = default_device()?
+    let g = global_pool(dev)?
+    defer Shared.release_mutex(move g)
+    let res: Result<Vec<u8>, OpenGlError> = Shared.with_mutex(g) { mut pool =>
+        try {
+            let staging = copy_bytes(pixels)
+            draw_in_pool(p, dev, mut pool, draw, mut staging, vertices, indices, resources)?
+            staging
+        }
+    }
+    let rendered = res?
+    try { port_bytes.write_bytes(mut pixels, 0u64, rendered)? } catch {
+        _ => fail .InvalidInput { message: "rendered pixel buffer length mismatch" }
+    }
+}
+
+/// Execute a synchronous graphics draw using an explicit `ResourcePool`
+/// (and its associated `metal_core.device.Device`).
+pub fn Program.draw_with_pool(
+    p: Program,
+    mut pool: ResourcePool,
+    draw: Draw,
+    mut pixels: [u8],
+    vertices: [[f32; 4]],
+    indices: Option<[u32]>,
+    resources: Resources,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if pool.closed {
+        fail .Unavailable { message: "ResourcePool is closed" }
+    }
+    draw_in_pool(p, pool.dev, mut pool.state, draw, mut pixels, vertices, indices, resources)?
+}
+
+priv fn end_cb(cb: port_metal4.CommandBuffer) needs { port_metal4.Metal4Ffi } {
+    cb.end()
+}
+
+priv fn record_draw_cb(
+    cb: port_metal4.CommandBuffer,
+    residency: port_metal4.ResidencySet,
+    pso: port_metal4.RenderPipeline,
+    rt: port_metal4.Texture,
+    vertex_tbl: port_metal4.ArgumentTable,
+    fragment_tbl: port_metal4.ArgumentTable,
+    validated: ValidatedDraw,
+    draw: Draw,
+    index_addr: Option<u64>,
+) needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    defer end_cb(cb)
+    cb.use_residency(residency)
+    try {
+        encode_graphics_draw(cb, pso, rt, vertex_tbl, fragment_tbl, validated, draw, index_addr)?
+    } catch {
+        ce => fail err_from_core(ce)
+    }
+}
+
+/// Execute a graphics draw using an explicit `ResourcePool`, submitting the
+/// command buffer with `port_metal4.CommandQueue.commit`, signaling
+/// `submit.event` on the GPU, waiting via `SharedEvent.wait_cpu`, and reading
+/// back the `Shared` `RGBA8Unorm` attachment with `Texture.get_bytes`.
+///
+/// If the event wait times out, `pixels` is left untouched, active upload
+/// chunks and transient resources are pinned in `pool` (not reused or freed
+/// while the GPU may still access them), and `.Timeout` is returned.
+pub fn Program.draw_on_queue(
+    p: Program,
+    mut pool: ResourcePool,
+    submit: QueueSubmit,
+    draw: Draw,
+    mut pixels: [u8],
+    vertices: [[f32; 4]],
+    indices: Option<[u32]>,
+    resources: Resources,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if pool.closed {
+        fail .Unavailable { message: "ResourcePool is closed" }
+    }
+    if submit.queue.is_null()
+        || submit.allocator.is_null()
+        || submit.command_buffer.is_null()
+        || submit.event.ev.is_null()
+    {
+        fail .InvalidInput { message: "draw_on_queue requires non-null queue, allocator, command buffer, and event" }
+    }
+    let (pso, vs, fs): (port_metal4.RenderPipeline, shader_types.OpenGlStageMetadata, shader_types.OpenGlStageMetadata) = match p.executable {
+        .Graphics { pso, vertex, fragment } => (pso, vertex.clone(), fragment.clone())
+        .Compute { .. } => fail .InvalidInput { message: "draw needs a graphics program" }
+    }
+    let (val_opt, required_verts) = draw.validate_internal(p.layout.attributes.len(), vertices.len(), indices)?
+    let .Some(validated) = val_opt else { return }
+
+    let ap = port_metal4.pool_push()
+    defer port_metal4.pool_pop(ap)
+
+    let dev = pool.dev
+    let session = UploadSession.begin(dev, mut pool.state)?
+    let timed_out = false
+    let res: Result<(), OpenGlError> = try {
+        let (rt, vertex_tbl, fragment_tbl, index_addr) = prepare_draw_session(
+            dev, mut pool.state, mut session, vs, fs, draw, pixels, vertices, required_verts, indices, resources,
+        )?
+        submit.allocator.reset()
+        submit.command_buffer.begin(submit.allocator)
+        record_draw_cb(
+            submit.command_buffer,
+            dev.residency,
+            pso,
+            rt,
+            vertex_tbl,
+            fragment_tbl,
+            validated,
+            draw,
+            index_addr,
+        )?
+        let cbs: [port_metal4.CommandBuffer; 1] = [submit.command_buffer]
+        let commit_res: Result<(), port_metal4.MetalError> = dev.with_committed_residency() {
+            let r = try submit.queue.commit(cbs, port_metal4.AtomicSlot.null(), port_metal4.Semaphore.null())
+            if r is .Ok(()) {
+                submit.event.signal_gpu(submit.queue, submit.signal_value)
+            }
+            r
+        }
+        if commit_res is .Err(me) {
+            fail err_from_metal(me)
+        }
+        if !submit.event.wait_cpu(submit.signal_value, submit.timeout_ms) {
+            timed_out = true
+            fail .Timeout { message: "OpenGL SharedEvent wait timed out for value ${submit.signal_value}" }
+        }
+        let bpr = draw.width.to_u64() * 4u64
+        try { rt.get_bytes(mut pixels, bpr, 0u64, 0u32, 0u32, 0u32, draw.width, draw.height, 1u32, 0u32, 0u32)? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    session.finish(dev, mut pool.state, timed_out)
+    res?
+}

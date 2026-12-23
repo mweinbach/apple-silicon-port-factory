@@ -1,0 +1,824 @@
+/// Resource snapshots, GL sampler translation, pooled argument tables /
+/// samplers / 2D textures, and per-submission upload tracking for `opengl_metal`.
+namespace opengl_metal
+
+priv const LOCAL_CHUNK_MIN_BYTES: u64 = 256 * 1024
+priv const UPLOAD_ALIGN: u64 = 16
+
+// ---------------------------------------------------------------------------
+// Public snapshot types
+// ---------------------------------------------------------------------------
+
+/// A complete single-level `GL_TEXTURE_2D`. Sampler fields are GL enumerants
+/// (`GL_REPEAT`, `GL_CLAMP_TO_EDGE`, `GL_MIRRORED_REPEAT`, `GL_NEAREST`, `GL_LINEAR`).
+@derive(Eq)
+pub struct Texture {
+    pub width: u32
+    pub height: u32
+    /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
+    pub pixels: Vec<u8>
+    /// `[GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T]`.
+    pub wrap: [u32; 2]
+    /// `GL_TEXTURE_MIN_FILTER` (`GL_NEAREST` or `GL_LINEAR`).
+    pub min_filter: u32
+    /// `GL_TEXTURE_MAG_FILTER` (`GL_NEAREST` or `GL_LINEAR`).
+    pub mag_filter: u32
+}
+
+/// Construct a `Texture` with `GL_CLAMP_TO_EDGE` and `GL_NEAREST` filtering.
+pub fn Texture.nearest_clamp(width: u32, height: u32, pixels: [u8]) -> Texture {
+    let copy: Vec<u8> = Vec.with_capacity(pixels.len())
+    for i in 0u64..pixels.len() {
+        copy.push(pixels[i])
+    }
+    Texture {
+        width: width
+        height: height
+        pixels: copy
+        wrap: [GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE]
+        min_filter: GL_NEAREST
+        mag_filter: GL_NEAREST
+    }
+}
+
+/// Key identifying a GL uniform buffer (`storage == false`) or shader storage
+/// buffer (`storage == true`) binding point.
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockKey {
+    pub storage: bool
+    pub binding: u32
+}
+
+/// Caller snapshots bound for one draw or compute dispatch.
+///
+/// A writable storage block must not alias another binding. Each stage receives
+/// its own `MTL4ArgumentTable` because equal slot numbers are independent.
+pub struct Resources {
+    pub uniforms: Map<str, [u32; 16]>
+    pub textures: Map<u32, Texture>
+    pub blocks: Map<BlockKey, Vec<u8>>
+}
+
+pub fn Resources.empty() -> Resources {
+    Resources {
+        uniforms: Map.new()
+        textures: Map.new()
+        blocks: Map.new()
+    }
+}
+
+pub fn Resources.set_uniform(mut r: Resources, name: str, words: [u32; 16]) {
+    r.uniforms.insert(name.clone(), words)
+}
+
+pub fn Resources.set_uniform_u32(mut r: Resources, name: str, value: u32) {
+    let words: [u32; 16] = [0u32; 16]
+    words[0] = value
+    r.uniforms.insert(name.clone(), words)
+}
+
+pub fn Resources.set_uniform_f32(mut r: Resources, name: str, value: f32) {
+    let words: [u32; 16] = [0u32; 16]
+    words[0] = std.f32.to_bits(value)
+    r.uniforms.insert(name.clone(), words)
+}
+
+pub fn Resources.set_uniform_vec4(mut r: Resources, name: str, value: [f32; 4]) {
+    let words: [u32; 16] = [0u32; 16]
+    words[0] = std.f32.to_bits(value[0])
+    words[1] = std.f32.to_bits(value[1])
+    words[2] = std.f32.to_bits(value[2])
+    words[3] = std.f32.to_bits(value[3])
+    r.uniforms.insert(name.clone(), words)
+}
+
+pub fn Resources.set_texture(mut r: Resources, unit: u32, tex: Texture) {
+    r.textures.insert(unit, tex.clone())
+}
+
+pub fn Resources.set_block(mut r: Resources, storage: bool, binding: u32, data: [u8]) {
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        copy.push(data[i])
+    }
+    r.blocks.insert(BlockKey { storage: storage, binding: binding }, copy)
+}
+
+pub fn Resources.set_ubo(mut r: Resources, binding: u32, data: [u8]) {
+    r.set_block(false, binding, data)
+}
+
+pub fn Resources.set_ssbo(mut r: Resources, binding: u32, data: [u8]) {
+    r.set_block(true, binding, data)
+}
+
+/// Snapshot of cached object counts inside a `ResourcePool`.
+@derive(Copy, Eq, Show, Default)
+pub struct PoolStats {
+    pub has_tables: bool = false
+    pub cached_samplers: u64 = 0
+    pub cached_textures: u64 = 0
+    pub local_chunks: u64 = 0
+    pub pinned_handles: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// GL sampler enumerant translation
+// ---------------------------------------------------------------------------
+
+/// Translate a GL texture wrap enumerant to `port_metal4.SAMPLER_ADDR_*`.
+pub fn map_gl_wrap(v: u32) -> u32 fails { OpenGlError } {
+    match v {
+        0x2901u32 => port_metal4.SAMPLER_ADDR_REPEAT
+        0x812Fu32 => port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+        0x8370u32 => port_metal4.SAMPLER_ADDR_MIRROR_REPEAT
+        _ => fail .Unsupported { message: "unsupported GL texture wrap $v" }
+    }
+}
+
+/// Translate a GL min/mag filter enumerant to `port_metal4.SAMPLER_FILTER_*`.
+pub fn map_gl_filter(v: u32) -> u32 fails { OpenGlError } {
+    match v {
+        0x2600u32 => port_metal4.SAMPLER_FILTER_NEAREST
+        0x2601u32 => port_metal4.SAMPLER_FILTER_LINEAR
+        _ => fail .Unsupported { message: "unsupported GL filter $v, select GL_NEAREST or GL_LINEAR without mipmaps" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal pool & upload state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct SamplerKey {
+    wrap_s: u32
+    wrap_t: u32
+    min_filter: u32
+    mag_filter: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TexKey {
+    width: u32
+    height: u32
+    usage: u32
+}
+
+@derive(Copy, Eq)
+priv struct CachedTex {
+    key: TexKey
+    tex: port_metal4.Texture
+}
+
+@derive(Copy, Eq)
+priv struct LocalChunk {
+    buf: port_metal4.Buffer
+    cap: u64
+}
+
+/// Device-local bump upload ring used by isolated `ResourcePool` instances so
+/// chunks are registered strictly in `pool.dev.residency` and never mixed with
+/// `metal_core.upload`'s process-global chunk pool across distinct `Device`s.
+priv struct LocalUploadRing {
+    cur: Option<LocalChunk>
+    pos: u64
+    used: Vec<LocalChunk>
+}
+
+priv fn LocalUploadRing.empty() -> LocalUploadRing {
+    LocalUploadRing { cur: .None, pos: 0u64, used: [] }
+}
+
+priv fn LocalUploadRing.alloc_bytes(
+    mut r: LocalUploadRing,
+    dev: metal_core.device.Device,
+    bytes: [u8],
+) -> metal_core.upload.UploadSlice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let need = std.num.max(bytes.len(), 4u64)
+    let fits = match r.cur {
+        .Some(c) => {
+            match (try port_bytes.align_up_u64(r.pos, UPLOAD_ALIGN)) {
+                .Ok(off) => {
+                    match (try port_bytes.checked_add_u64(off, need)) {
+                        .Ok(end) => end <= c.cap
+                        .Err(_) => false
+                    }
+                }
+                .Err(_) => false
+            }
+        }
+        .None => false
+    }
+    if !fits {
+        if r.cur is .Some(old) {
+            r.used.push(old)
+            r.cur = .None
+            r.pos = 0u64
+        }
+        let want = std.num.max(need, LOCAL_CHUNK_MIN_BYTES)
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let buf = try { port_metal4.Buffer.new(dev.dev, want, opts, "opengl-upload-chunk")? } catch {
+            e => fail err_from_metal(e)
+        }
+        let cap = buf.length()
+        dev.add_resident(buf.handle())
+        r.cur = .Some(LocalChunk { buf: buf, cap: cap })
+        r.pos = 0u64
+    }
+    let .Some(chunk) = r.cur else {
+        fail .Failed { message: "local upload ring missing active chunk" }
+    }
+    let off = try { port_bytes.align_up_u64(r.pos, UPLOAD_ALIGN)? } catch {
+        _ => fail .InvalidInput { message: "upload alignment overflow" }
+    }
+    let end = try { port_bytes.checked_add_u64(off, need)? } catch {
+        _ => fail .InvalidInput { message: "upload buffer length overflow" }
+    }
+    r.pos = end
+    if !bytes.is_empty() {
+        try { chunk.buf.write(off, bytes)? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    if bytes.len() < need {
+        let zeros: [u8; 4] = [0u8; 4]
+        try { chunk.buf.write(off + bytes.len(), zeros[0..need - bytes.len()])? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    metal_core.upload.UploadSlice {
+        buf: chunk.buf
+        offset: off
+        gpu_address: metal_core.wrapping_add_u64(chunk.buf.gpu_address(), off)
+    }
+}
+
+priv fn LocalUploadRing.reset_sync(
+    mut r: LocalUploadRing,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..r.used.len() {
+        let h = r.used[i].buf.handle()
+        dev.remove_resident(h)
+        port_metal4.release(h)
+    }
+    let empty: Vec<LocalChunk> = []
+    r.used = empty
+    r.pos = 0u64
+}
+
+priv fn LocalUploadRing.release_all(
+    mut r: LocalUploadRing,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    r.reset_sync(dev)
+    if r.cur is .Some(c) {
+        let h = c.buf.handle()
+        dev.remove_resident(h)
+        port_metal4.release(h)
+        r.cur = .None
+    }
+}
+
+priv fn LocalUploadRing.detach_to(mut r: LocalUploadRing, mut out: Vec<port_metal4.MtlHandle>) {
+    if r.cur is .Some(c) {
+        out.push(c.buf.handle())
+        r.cur = .None
+    }
+    for i in 0u64..r.used.len() {
+        out.push(r.used[i].buf.handle())
+    }
+    let empty: Vec<LocalChunk> = []
+    r.used = empty
+    r.pos = 0u64
+}
+
+priv fn LocalUploadRing.chunk_count(r: LocalUploadRing) -> u64 {
+    let cur_n: u64 = if r.cur.is_some() { 1u64 } else { 0u64 }
+    cur_n + r.used.len()
+}
+
+/// Shared pool body (held either inside the singleton `Mutex` or an owned `ResourcePool`).
+struct PoolState {
+    use_shared_ring: bool
+    shared_ring: metal_core.upload.PooledUploadRing
+    local_ring: LocalUploadRing
+    tables: Option<[port_metal4.ArgumentTable; 2]>
+    samplers: Map<SamplerKey, port_metal4.SamplerState>
+    free_textures: Vec<CachedTex>
+    // Handles pinned after a timed-out `draw_on_queue` wait so live GPU work is
+    // never overwritten or freed early; released on `PoolState.release_all`.
+    pinned_resident: Vec<port_metal4.MtlHandle>
+    pinned_handles: Vec<port_metal4.MtlHandle>
+    pinned_rings: Vec<metal_core.upload.PooledUploadRing>
+}
+
+priv fn PoolState.new(use_shared_ring: bool) -> PoolState {
+    PoolState {
+        use_shared_ring: use_shared_ring
+        shared_ring: metal_core.upload.PooledUploadRing.empty()
+        local_ring: LocalUploadRing.empty()
+        tables: .None
+        samplers: Map.new()
+        free_textures: []
+        pinned_resident: []
+        pinned_handles: []
+        pinned_rings: []
+    }
+}
+
+priv fn make_arg_table(dev: port_metal4.Device) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    try {
+        port_metal4.ArgumentTable.new(dev, MAX_BUFFER_BINDS, MAX_TEXTURE_BINDS, MAX_SAMPLER_BINDS, true)?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+priv fn PoolState.ensure_tables(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    if p.tables.is_some() { return }
+    let t0 = make_arg_table(dev.dev)?
+    errdefer port_metal4.release(t0.handle())
+    let t1 = make_arg_table(dev.dev)?
+    p.tables = .Some([t0, t1])
+}
+
+priv fn PoolState.alloc_bytes(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+    bytes: [u8],
+) -> metal_core.upload.UploadSlice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if bytes.is_empty() || bytes.len() > dev.dev.max_buffer_length() {
+        fail .InvalidInput { message: "invalid Metal buffer length" }
+    }
+    if p.use_shared_ring {
+        try { p.shared_ring.alloc_bytes(dev, bytes, UPLOAD_ALIGN)? } catch {
+            e => fail err_from_core(e)
+        }
+    } else {
+        p.local_ring.alloc_bytes(dev, bytes)?
+    }
+}
+
+priv fn PoolState.reset_ring(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if p.use_shared_ring {
+        p.shared_ring.reset_sync()
+    } else {
+        p.local_ring.reset_sync(dev)
+    }
+}
+
+priv fn PoolState.trim(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..p.free_textures.len() {
+        let h = p.free_textures[i].tex.handle()
+        dev.remove_resident(h)
+        port_metal4.release(h)
+    }
+    let empty_tex: Vec<CachedTex> = []
+    p.free_textures = empty_tex
+
+    let sk = p.samplers.keys_view()
+    for i in 0u64..sk.len() {
+        if p.samplers.lookup(sk[i]) is .Some(smp) {
+            port_metal4.release(smp.handle())
+        }
+    }
+    let empty_smp: Map<SamplerKey, port_metal4.SamplerState> = Map.new()
+    p.samplers = empty_smp
+
+    if p.use_shared_ring {
+        p.shared_ring.recycle()
+    } else {
+        p.local_ring.release_all(dev)
+    }
+}
+
+priv fn PoolState.release_all(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    p.trim(dev)
+    if p.tables is .Some(ts) {
+        port_metal4.release(ts[0].handle())
+        port_metal4.release(ts[1].handle())
+        p.tables = .None
+    }
+    for i in 0u64..p.pinned_resident.len() {
+        let h = p.pinned_resident[i]
+        dev.remove_resident(h)
+        port_metal4.release(h)
+    }
+    let empty_pr: Vec<port_metal4.MtlHandle> = []
+    p.pinned_resident = empty_pr
+
+    for i in 0u64..p.pinned_handles.len() {
+        port_metal4.release(p.pinned_handles[i])
+    }
+    let empty_ph: Vec<port_metal4.MtlHandle> = []
+    p.pinned_handles = empty_ph
+
+    while (try p.pinned_rings.pop()) is .Ok(r) {
+        r.close()
+    }
+}
+
+priv fn PoolState.stats(p: PoolState) -> PoolStats {
+    PoolStats {
+        has_tables: p.tables.is_some()
+        cached_samplers: p.samplers.len()
+        cached_textures: p.free_textures.len()
+        local_chunks: p.local_ring.chunk_count()
+        pinned_handles: p.pinned_resident.len() + p.pinned_handles.len() + p.pinned_rings.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit owned `ResourcePool`
+// ---------------------------------------------------------------------------
+
+/// Owned cache of Metal 4 argument tables, samplers, idle 2D textures, and
+/// device-local upload buffers bound to a single `metal_core.device.Device`.
+///
+/// Close via `ResourcePool.close(move pool)` **before** closing an isolated
+/// `Device` opened with `Device.open_default()`, and only after any timed-out
+/// GPU work submitted through `Program.draw_on_queue` has completed.
+pub struct ResourcePool {
+    dev: metal_core.device.Device
+    state: PoolState
+    closed: bool
+}
+
+/// Create an empty `ResourcePool` bound to `dev`.
+pub fn ResourcePool.new(dev: metal_core.device.Device) -> ResourcePool {
+    ResourcePool {
+        dev: dev.clone()
+        state: PoolState.new(false)
+        closed: false
+    }
+}
+
+/// Snapshot cached object counts held by `pool`.
+pub fn ResourcePool.stats(pool: ResourcePool) -> PoolStats {
+    pool.state.stats()
+}
+
+/// Release all cached idle textures, samplers, and upload buffers while keeping
+/// the two `MTL4ArgumentTable`s ready for reuse.
+pub fn ResourcePool.trim(mut pool: ResourcePool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pool.closed { return }
+    pool.state.trim(pool.dev)
+}
+
+/// Release every Metal handle owned by `pool` (removing resident buffers and
+/// textures from `pool`'s device residency set).
+pub fn ResourcePool.close(move pool: ResourcePool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pool.closed { return }
+    pool.closed = true
+    pool.state.release_all(pool.dev)
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide singleton pool (`GLOBAL_SLOT_POOL = 36`)
+// ---------------------------------------------------------------------------
+
+fn global_pool(
+    _dev: metal_core.device.Device,
+) -> Shared<Mutex<PoolState>> needs { port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let opt = metal_core.get_or_init_shared_slot<Mutex<PoolState>>(
+        GLOBAL_SLOT_POOL,
+        { => Shared.new_mutex(PoolState.new(true)) },
+        { move s => Shared.release_mutex(move s) },
+    )
+    match opt {
+        .Some(s) => s
+        .None => fail .Failed { message: "failed to allocate OpenGL global resource pool slot" }
+    }
+}
+
+/// Snapshot cached object counts in the process-wide pool (without initializing it).
+pub fn global_pool_stats() -> PoolStats needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_POOL)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<PoolState>>(raw) else {
+        return PoolStats {}
+    }
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut p => p.stats() }
+}
+
+/// Evict cached idle textures, samplers, and upload chunks from the
+/// process-wide pool without initializing it.
+pub fn trim_global_pool() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_POOL)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<PoolState>>(raw) else { return }
+    defer Shared.release_mutex(move g)
+    let .Some(dev) = metal_core.device() else { return }
+    Shared.with_mutex(g) { mut p => p.trim(dev) }
+}
+
+/// Release every Metal handle currently stored in the process-wide pool
+/// (including its two `MTL4ArgumentTable`s), leaving the slot empty for reuse.
+pub fn shutdown_global_pool() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_POOL)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<PoolState>>(raw) else { return }
+    defer Shared.release_mutex(move g)
+    let .Some(dev) = metal_core.device() else { return }
+    Shared.with_mutex(g) { mut p => p.release_all(dev) }
+}
+
+// ---------------------------------------------------------------------------
+// Per-submission `UploadSession`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct Writeback {
+    binding: u32
+    /// Independently retained handle to the backing `MTLBuffer`.
+    buf: port_metal4.Buffer
+    offset: u64
+    len: u64
+}
+
+struct UploadSession {
+    in_use_textures: Vec<CachedTex>
+    /// Transient samplers created when `pool.samplers.len() >= MAX_CACHED_SAMPLERS`.
+    /// Kept retained until `finish()` so their `MTLResourceID` cannot dangle on GPU.
+    in_use_samplers: Vec<port_metal4.SamplerState>
+    writes: Vec<Writeback>
+}
+
+fn UploadSession.begin(
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+) -> UploadSession needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    pool.ensure_tables(dev)?
+    pool.reset_ring(dev)
+    UploadSession {
+        in_use_textures: []
+        in_use_samplers: []
+        writes: []
+    }
+}
+
+fn UploadSession.upload_buffer_addr(
+    mut _s: UploadSession,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    bytes: [u8],
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let slice = pool.alloc_bytes(dev, bytes)?
+    slice.gpu_address
+}
+
+fn validate_rgba8_image_len(width: u32, height: u32, bytes_len: u64) -> u64 fails { OpenGlError } {
+    if width < 1u32 || width > MAX_TEXTURE_DIM || height < 1u32 || height > MAX_TEXTURE_DIM {
+        fail .InvalidInput { message: "invalid ${width}x${height} RGBA8 image" }
+    }
+    let row_bytes = width.to_u64() * 4u64
+    let expected = row_bytes * height.to_u64()
+    if bytes_len != expected {
+        fail .InvalidInput { message: "invalid ${width}x${height} RGBA8 image" }
+    }
+    row_bytes
+}
+
+fn UploadSession.upload_image(
+    mut s: UploadSession,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    width: u32,
+    height: u32,
+    bytes: [u8],
+    usage: u32,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let row_bytes = validate_rgba8_image_len(width, height, bytes.len())?
+    let key = TexKey { width: width, height: height, usage: usage }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..pool.free_textures.len() {
+        if pool.free_textures[i].key == key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let tex = match found_idx {
+        .Some(idx) => {
+            try { pool.free_textures.swap_remove(idx)?.tex } catch {
+                _ => fail .Failed { message: "texture pool index out of range" }
+            }
+        }
+        .None => {
+            let desc = port_metal4.TextureDesc.shared_2d(
+                port_metal4.PIXEL_FORMAT_RGBA8_UNORM,
+                width,
+                height,
+                usage,
+            )
+            let created = try { port_metal4.Texture.new(dev.dev, desc, "opengl-tex-2d")? } catch {
+                e => fail err_from_metal(e)
+            }
+            dev.add_resident(created.handle())
+            created
+        }
+    }
+    // Track before `replace_region` so `finish()` always returns or releases `tex`.
+    s.in_use_textures.push(CachedTex { key: key, tex: tex })
+    try {
+        tex.replace_region(0u32, 0u32, 0u32, width, height, 1u32, 0u32, 0u32, bytes, row_bytes, 0u64)?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    tex
+}
+
+priv fn UploadSession.get_sampler(
+    mut s: UploadSession,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    t: Texture,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    let key = SamplerKey {
+        wrap_s: t.wrap[0]
+        wrap_t: t.wrap[1]
+        min_filter: t.min_filter
+        mag_filter: t.mag_filter
+    }
+    if pool.samplers.lookup(key) is .Some(cached) {
+        return cached.gpu_resource_id()
+    }
+    let desc = port_metal4.SamplerDesc {
+        min_filter: map_gl_filter(t.min_filter)?
+        mag_filter: map_gl_filter(t.mag_filter)?
+        mip_filter: port_metal4.SAMPLER_MIP_NOT_MIPMAPPED
+        s_addr: map_gl_wrap(t.wrap[0])?
+        t_addr: map_gl_wrap(t.wrap[1])?
+        r_addr: port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+        support_arg_buffers: 1
+    }
+    let smp = try { port_metal4.SamplerState.new(dev.dev, desc)? } catch {
+        e => fail err_from_metal(e)
+    }
+    let id = smp.gpu_resource_id()
+    if pool.samplers.len() < MAX_CACHED_SAMPLERS {
+        pool.samplers.insert(key, smp)
+    } else {
+        // Keep transient sampler retained until after GPU completion.
+        s.in_use_samplers.push(smp)
+    }
+    id
+}
+
+fn UploadSession.bind_table(
+    mut s: UploadSession,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    slot_idx: u64,
+    stage: shader_types.OpenGlStageMetadata,
+    r: Resources,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let .Some(tables) = pool.tables else {
+        fail .Failed { message: "argument tables not initialized" }
+    }
+    let tbl = tables[slot_idx]
+    for i in 0u64..stage.uniforms.len() {
+        let u = stage.uniforms[i]
+        let name = u.uniform.name
+        let .Some(value) = r.uniforms.lookup(name) else {
+            fail .InvalidInput { message: "missing uniform $name" }
+        }
+        match u.sampler {
+            .Some(smp_slot) => {
+                let unit = value[0]
+                let .Some(t) = r.textures.lookup(unit) else {
+                    fail .InvalidInput { message: "missing texture unit $unit for $name" }
+                }
+                let tex = s.upload_image(dev, mut pool, t.width, t.height, t.pixels, port_metal4.TEXTURE_USAGE_SHADER_READ)?
+                let smp_id = s.get_sampler(dev, mut pool, t)?
+                tbl.set_texture(tex.gpu_resource_id(), u.slot.to_u32())
+                tbl.set_sampler(smp_id, smp_slot.to_u32())
+            }
+            .None => {
+                let wbytes = pack_u32s(value)?
+                let addr = s.upload_buffer_addr(dev, mut pool, wbytes)?
+                tbl.set_address(addr, u.slot.to_u32())
+            }
+        }
+    }
+    let sizes: Vec<u32> = Vec.with_capacity(stage.sizes_words.to_u64())
+    for _ in 0u64..stage.sizes_words.to_u64() {
+        sizes.push(0u32)
+    }
+    for i in 0u64..stage.blocks.len() {
+        let b = stage.blocks[i]
+        let bk = BlockKey { storage: b.storage, binding: b.binding }
+        let .Some(bytes) = r.blocks.lookup(bk) else {
+            fail .InvalidInput { message: "missing block ${b.name} at binding ${b.binding}" }
+        }
+        if bytes.len() > std.u32.MAX.to_u64() {
+            fail .InvalidInput { message: "block exceeds 32-bit size table" }
+        }
+        let len = bytes.len().to_u32()
+        if len < b.min_bytes || (len % 4u32) != 0u32 {
+            fail .InvalidInput { message: "block ${b.name} needs at least ${b.min_bytes} bytes and whole words, got $len" }
+        }
+        if b.size_index is .Some(si) {
+            if si.to_u64() >= sizes.len() {
+                fail .InvalidInput { message: "block ${b.name} size index $si out of range" }
+            }
+            sizes[si.to_u64()] = len
+        }
+        if b.writable {
+            let slice = pool.alloc_bytes(dev, bytes)?
+            tbl.set_address(slice.gpu_address, b.slot.to_u32())
+            // `UploadSlice.buf` is borrowed; retain explicitly until `finish()`.
+            s.writes.push(Writeback {
+                binding: b.binding
+                buf: slice.buf.retain()
+                offset: slice.offset
+                len: bytes.len()
+            })
+        } else {
+            let va = s.upload_buffer_addr(dev, mut pool, bytes)?
+            tbl.set_address(va, b.slot.to_u32())
+        }
+    }
+    if !sizes.is_empty() {
+        let sbytes = pack_u32s(sizes)?
+        let addr = s.upload_buffer_addr(dev, mut pool, sbytes)?
+        tbl.set_address(addr, SIZES_BUFFER_SLOT.to_u32())
+    }
+    tbl
+}
+
+fn UploadSession.read_outputs(
+    s: UploadSession,
+) -> Vec<BlockOutput> needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    let out: Vec<BlockOutput> = Vec.with_capacity(s.writes.len())
+    for i in 0u64..s.writes.len() {
+        let w = s.writes[i]
+        let dst: Vec<u8> = Vec.with_capacity(w.len)
+        for _ in 0u64..w.len {
+            dst.push(0u8)
+        }
+        try { w.buf.read(w.offset, mut dst)? } catch {
+            e => fail err_from_metal(e)
+        }
+        out.push(BlockOutput { binding: w.binding, bytes: dst })
+    }
+    out
+}
+
+fn UploadSession.finish(
+    move s: UploadSession,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    pin_in_flight: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pin_in_flight {
+        for i in 0u64..s.writes.len() {
+            pool.pinned_handles.push(s.writes[i].buf.handle())
+        }
+        for i in 0u64..s.in_use_textures.len() {
+            pool.pinned_resident.push(s.in_use_textures[i].tex.handle())
+        }
+        for i in 0u64..s.in_use_samplers.len() {
+            pool.pinned_handles.push(s.in_use_samplers[i].handle())
+        }
+        if pool.tables is .Some(ts) {
+            pool.pinned_handles.push(ts[0].handle())
+            pool.pinned_handles.push(ts[1].handle())
+            pool.tables = .None
+        }
+        if pool.use_shared_ring {
+            let detached = pool.shared_ring.take_chunks()
+            pool.pinned_rings.push(detached)
+        } else {
+            pool.local_ring.detach_to(mut pool.pinned_resident)
+        }
+        return
+    }
+    for i in 0u64..s.writes.len() {
+        port_metal4.release(s.writes[i].buf.handle())
+    }
+    pool.reset_ring(dev)
+    for i in 0u64..s.in_use_textures.len() {
+        let item = s.in_use_textures[i]
+        if pool.free_textures.len() < MAX_CACHED_TEXTURES {
+            pool.free_textures.push(item)
+        } else {
+            let h = item.tex.handle()
+            dev.remove_resident(h)
+            port_metal4.release(h)
+        }
+    }
+    for i in 0u64..s.in_use_samplers.len() {
+        port_metal4.release(s.in_use_samplers[i].handle())
+    }
+}

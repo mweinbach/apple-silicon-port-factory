@@ -1,0 +1,1010 @@
+/// Unit and live Metal 4 GPU tests for `opengl_metal`.
+///
+/// Covers validation, spec-first bounds/overflow checks, honest `.Unsupported`
+/// for raw GLSL strings, `shader_types.validate_opengl_artifact` negative cases,
+/// `pipeline_key` / `OpenGlRecipeHooks`, `source_compilation_disabled`, live-GPU
+/// rendering via `CommandQueue.commit` + `SharedEvent` + `Texture.get_bytes`
+/// (solid-color & vertex-colored triangles), full `Program.draw` paths (uniform,
+/// clip Z, scissor, sub-viewport, culling/winding, indexed/strip, `Sampler2D`),
+/// live compute dispatch with `threadgroup` memory + runtime-array `sizes` table
+/// + SSBO readback (matching `crates/d3d12-metal/tests/opengl.rs`), `PipelineCache`
+/// memory hit + archive reload + archive-only miss, and `ResourcePool` reuse/trim.
+namespace opengl_metal
+
+priv fn require_device() -> metal_core.device.Device needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    match metal_core.device() {
+        .Some(d) => d
+        .None => fail .Unavailable { message: "no Metal 4 GPU device available on host" }
+    }
+}
+
+/// Build a minimal valid 24+ byte `MTLB` header matching `shader_types.MetalTarget.check_deployment`.
+priv fn make_test_mtlb(platform: shader_types.ApplePlatform, major: u16, minor: u16, payload: [u8]) -> Vec<u8> {
+    let total = 24u64 + payload.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(b"MTLB")
+    out.push_bytes([0u8, 0u8, 4u8, 0u8, 0u8, 0u8])
+    out.push_byte(0u8)
+    out.push_byte(platform.mtlb_tag())
+    port_bytes.append_u16_le(mut out, major)
+    port_bytes.append_u16_le(mut out, minor)
+    port_bytes.append_u64_le(mut out, total)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_empty_meta(orig_src: str, optimize: bool) -> shader_types.OpenGlStageMetadata {
+    let raw: [u8] = orig_src
+    shader_types.OpenGlStageMetadata {
+        build: .None
+        original_hash: shader_types.hash128(raw)
+        optimize: optimize
+        inputs: []
+        outputs: []
+        uniforms: []
+        blocks: []
+        sizes_words: 0u32
+        threadgroup: []
+    }
+}
+
+priv fn make_valid_air_stage(
+    stage: shader_types.ShaderStage,
+    fn_name: str,
+    orig_src: str,
+    optimize: bool,
+    meta: shader_types.OpenGlStageMetadata,
+    info: shader_types.StageInfo,
+    mtlb: Vec<u8>,
+) -> shader_types.CompiledShader {
+    let tools_h = shader_types.Hash128.from_u64(0x1234u64)
+    let ns = shader_types.recorded_native_namespace("naga-test-1", tools_h)
+    let raw: [u8] = orig_src
+    let orig_h = shader_types.hash128(raw)
+    let m = meta.clone()
+    m.original_hash = orig_h
+    m.optimize = optimize
+    m.build = .Some(shader_types.OpenGlBuild {
+        ns: ns.clone()
+        compiler: "naga-test-1"
+        tools_hash: tools_h
+        target: "macos-26.0"
+        library_hash: shader_types.hash128(mtlb)
+    })
+    shader_types.CompiledShader {
+        producer: .Naga
+        native_bindings: .Some(.OpenGl(Box.new(move m)))
+        metallib: mtlb.clone()
+        function_name: fn_name.clone()
+        stage: stage
+        reflection: shader_types.ShaderReflection {
+            stage: stage
+            function_name: fn_name.clone()
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: info.clone()
+            json: "{}"
+        }
+        key: shader_types.opengl_request_key(ns, orig_h, stage, optimize)
+    }
+}
+
+priv fn make_msl_stage(
+    stage: shader_types.ShaderStage,
+    fn_name: str,
+    msl: str,
+    meta: shader_types.OpenGlStageMetadata,
+    info: shader_types.StageInfo,
+) -> shader_types.CompiledShader {
+    let raw: [u8] = msl
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        bytes.push(raw[i])
+    }
+    let key = shader_types.hash128(raw)
+    shader_types.CompiledShader {
+        producer: .Msl
+        native_bindings: .Some(.OpenGl(Box.new(meta.clone())))
+        metallib: bytes
+        function_name: fn_name.clone()
+        stage: stage
+        reflection: shader_types.ShaderReflection {
+            stage: stage
+            function_name: fn_name.clone()
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: info.clone()
+            json: "{}"
+        }
+        key: key
+    }
+}
+
+priv fn frag_rgba_output() -> shader_types.OpenGlVariable {
+    shader_types.OpenGlVariable {
+        name: "rgba"
+        location: 0u32
+        explicit: true
+        lanes: 4u8
+        noperspective: false
+    }
+}
+
+priv fn make_filled_bytes(len: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(fill)
+    }
+    out
+}
+
+priv fn base_draw(w: u32, h: u32, count: u32) -> Draw {
+    Draw {
+        width: w
+        height: h
+        viewport: [0, 0, w.to_i32(), h.to_i32()]
+        depth_range: [0.0, 1.0]
+        count: count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure unit tests (no GPU required)
+// ---------------------------------------------------------------------------
+
+test "constants vertex formats sampler mapping and struct sizes" {
+    assert VERTEX_BUFFER_SLOT == 30u8
+    assert SIZES_BUFFER_SLOT == 29u8
+    assert GLOBAL_SLOT_POOL == 36u32
+    assert GLOBAL_SLOT_POOL < port_guest_mem.GLOBAL_SLOTS
+    assert GLOBAL_SLOT_POOL > metal_core.SLOT_RECIPES
+
+    assert vertex_format_for_lanes(1u8)? == 28u32
+    assert vertex_format_for_lanes(2u8)? == 29u32
+    assert vertex_format_for_lanes(3u8)? == 30u32
+    assert vertex_format_for_lanes(4u8)? == 31u32
+    assert (try vertex_format_for_lanes(0u8)) is .Err(.InvalidInput { .. })
+    assert (try vertex_format_for_lanes(5u8)) is .Err(.InvalidInput { .. })
+
+    assert map_gl_wrap(GL_REPEAT)? == port_metal4.SAMPLER_ADDR_REPEAT
+    assert map_gl_wrap(GL_CLAMP_TO_EDGE)? == port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+    assert map_gl_wrap(GL_MIRRORED_REPEAT)? == port_metal4.SAMPLER_ADDR_MIRROR_REPEAT
+    assert (try map_gl_wrap(0x812Du32)) is .Err(.Unsupported { .. })
+
+    assert map_gl_filter(GL_NEAREST)? == port_metal4.SAMPLER_FILTER_NEAREST
+    assert map_gl_filter(GL_LINEAR)? == port_metal4.SAMPLER_FILTER_LINEAR
+    assert (try map_gl_filter(0x2703u32)) is .Err(.Unsupported { .. })
+
+    // Copy structs stay <= 64 bytes (no `large_copy_struct`).
+    assert std.mem.size_of<Cull>() <= 64
+    assert std.mem.size_of<BlockKey>() <= 64
+    assert std.mem.size_of<ValidatedDraw>() == 64
+    assert std.mem.size_of<PoolStats>() <= 64
+}
+
+test "compile glsl reports honest unsupported" {
+    let glsl = "#version 450 core\nvoid main() {}\n"
+    assert (try compile_glsl(glsl, .Vertex, false)) is .Err(.Unsupported { .. })
+    assert (try compile_glsl(glsl, .Fragment, true)) is .Err(.Unsupported { .. })
+    assert (try compile_glsl(glsl, .Compute, false)) is .Err(.Unsupported { .. })
+}
+
+test "draw validate checks ranges viewport depth and clips scissor in i64" {
+    // count == 0 is a no-op.
+    assert base_draw(8u32, 8u32, 0u32).validate(2u64, 0u64, .None)?.is_none()
+
+    // Valid non-indexed draw with no attributes.
+    let .Some(v0) = base_draw(8u32, 8u32, 3u32).validate(0u64, 0u64, .None)? else {
+        assert false
+        return
+    }
+    assert v0.viewport.x == 0.0 && v0.viewport.y == 0.0 && v0.viewport.w == 8.0 && v0.viewport.h == 8.0
+    assert v0.scissor.x == 0u32 && v0.scissor.y == 0u32 && v0.scissor.w == 8u32 && v0.scissor.h == 8u32
+
+    // Scissor clipping including negative origin and i32::MAX overflow edge.
+    let d_sc = base_draw(10u32, 10u32, 3u32)
+    d_sc.scissor = .Some([-4, -2, 8, 5])
+    let .Some(v_sc) = d_sc.validate(0u64, 0u64, .None)? else {
+        assert false
+        return
+    }
+    assert v_sc.scissor.x == 0u32 && v_sc.scissor.y == 0u32 && v_sc.scissor.w == 4u32 && v_sc.scissor.h == 3u32
+
+    let d_big = base_draw(10u32, 10u32, 3u32)
+    d_big.scissor = .Some([std.i32.MAX, 0, 10, 4])
+    assert d_big.validate(0u64, 0u64, .None)?.is_none()
+
+    let d_neg_all = base_draw(10u32, 10u32, 3u32)
+    d_neg_all.scissor = .Some([-10, 0, 5, 5])
+    assert d_neg_all.validate(0u64, 0u64, .None)?.is_none()
+
+    // Zero-sized viewport is a valid no-op.
+    let d_zw = base_draw(8u32, 8u32, 3u32)
+    d_zw.viewport = [2, 2, 0, 4]
+    assert d_zw.validate(0u64, 0u64, .None)?.is_none()
+
+    // Negative scissor size rejected.
+    let d_bad_sc = base_draw(8u32, 8u32, 3u32)
+    d_bad_sc.scissor = .Some([0, 0, -1, 4])
+    assert (try d_bad_sc.validate(0u64, 0u64, .None)) is .Err(.InvalidInput { .. })
+
+    // Vertex range & overflow checks.
+    let d_ov = base_draw(8u32, 8u32, 2u32)
+    d_ov.first = std.u32.MAX
+    assert (try d_ov.validate(0u64, 0u64, .None)) is .Err(.InvalidInput { .. })
+
+    let d_i32 = base_draw(8u32, 8u32, 2u32)
+    d_i32.first = std.i32.MAX.to_u32()
+    assert (try d_i32.validate(0u64, 0u64, .None)) is .Err(.InvalidInput { .. })
+
+    // Packed stream length check: 3 verts * 2 attrs = 6 float4s required.
+    assert base_draw(8u32, 8u32, 3u32).validate(2u64, 6u64, .None)?.is_some()
+    assert (try base_draw(8u32, 8u32, 3u32).validate(2u64, 5u64, .None)) is .Err(.InvalidInput { .. })
+
+    // Indexed draw checks.
+    let ix: [u32; 3] = [0u32, 4u32, 2u32]
+    assert base_draw(8u32, 8u32, 3u32).validate(2u64, 10u64, .Some(ix))?.is_some()
+    assert (try base_draw(8u32, 8u32, 3u32).validate(2u64, 9u64, .Some(ix))) is .Err(.InvalidInput { .. })
+    assert (try base_draw(8u32, 8u32, 2u32).validate(2u64, 10u64, .Some(ix))) is .Err(.InvalidInput { .. })
+    let d_first = base_draw(8u32, 8u32, 3u32)
+    d_first.first = 1u32
+    assert (try d_first.validate(2u64, 10u64, .Some(ix))) is .Err(.InvalidInput { .. })
+
+    // Viewport & depth range validation.
+    let d_vp_neg = base_draw(8u32, 8u32, 3u32)
+    d_vp_neg.viewport = [-1, 0, 8, 8]
+    assert (try d_vp_neg.validate(0u64, 0u64, .None)) is .Err(.InvalidInput { .. })
+
+    let d_vp_oob = base_draw(8u32, 8u32, 3u32)
+    d_vp_oob.viewport = [4, 0, 5, 8]
+    assert (try d_vp_oob.validate(0u64, 0u64, .None)) is .Err(.Unsupported { .. })
+
+    let d_dr_rev = base_draw(8u32, 8u32, 3u32)
+    d_dr_rev.depth_range = [0.8, 0.2]
+    assert (try d_dr_rev.validate(0u64, 0u64, .None)) is .Err(.Unsupported { .. })
+
+    let d_dr_nan = base_draw(8u32, 8u32, 3u32)
+    d_dr_nan.depth_range = [std.f64.NAN, 1.0]
+    assert (try d_dr_nan.validate(0u64, 0u64, .None)) is .Err(.Unsupported { .. })
+
+    let d_dr_hi = base_draw(8u32, 8u32, 3u32)
+    d_dr_hi.depth_range = [0.0, 1.5]
+    assert (try d_dr_hi.validate(0u64, 0u64, .None)) is .Err(.Unsupported { .. })
+}
+
+test "pipeline key matches pso manifest and reacts to edits" {
+    let vs_m = make_empty_meta("vs", true)
+    let fs_m = make_empty_meta("fs", true)
+    fs_m.outputs.push(frag_rgba_output())
+    let vs = make_valid_air_stage(.Vertex, "vs_main", "vs", true, vs_m, .None, make_test_mtlb(.MacOS, 26u16, 0u16, [1u8, 2u8, 3u8, 4u8]))
+    let fs = make_valid_air_stage(.Fragment, "fs_main", "fs", true, fs_m, .None, make_test_mtlb(.MacOS, 26u16, 0u16, [5u8, 6u8, 7u8, 8u8]))
+
+    let k1 = pipeline_key([vs.clone(), fs.clone()])
+    assert k1 == pso_manifest.opengl_pipeline_key([vs.clone(), fs.clone()])
+
+    let damaged = fs.clone()
+    damaged.metallib[0] = damaged.metallib[0] ^ 1u8
+    assert pipeline_key([vs.clone(), damaged]) != k1
+
+    let renamed = fs.clone()
+    renamed.function_name = "fs_other"
+    assert pipeline_key([vs.clone(), renamed]) != k1
+
+    assert pipeline_key([fs, vs]) != k1
+}
+
+test "validate opengl artifact negative cases reject before device access" {
+    provide { std.sys.Env.Test, std.sys.MemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let vs_meta = make_empty_meta("void main(){}", true)
+        let fs_meta = make_empty_meta("void main(){}", true)
+        fs_meta.outputs.push(frag_rgba_output())
+        let cs_meta = make_empty_meta("void main(){}", false)
+
+        let vs = make_valid_air_stage(.Vertex, "vs0", "void main(){}", true, vs_meta, .None, make_test_mtlb(.MacOS, 26u16, 0u16, [1u8, 2u8, 3u8, 4u8]))
+        let fs = make_valid_air_stage(.Fragment, "fs0", "void main(){}", true, fs_meta, .None, make_test_mtlb(.MacOS, 26u16, 0u16, [5u8, 6u8, 7u8, 8u8]))
+        let cs = make_valid_air_stage(.Compute, "cs0", "void main(){}", false, cs_meta, .Compute { threadgroup_size: [1u32, 1u32, 1u32] }, make_test_mtlb(.MacOS, 26u16, 0u16, [9u8, 10u8, 11u8, 12u8]))
+
+        // Positive validation via `shader_types.validate_opengl_artifact`.
+        let _ = vs.validate_opengl_artifact()?
+        let _ = fs.validate_opengl_artifact()?
+        let _ = cs.validate_opengl_artifact()?
+
+        // Missing native bindings.
+        let no_bind = cs.clone()
+        no_bind.native_bindings = .None
+        assert (try Program.link([no_bind])) is .Err(.InvalidInput { .. })
+
+        // Wrong producer (`.Msl` rejected by strict `Program.link` contract).
+        let wrong_prod = cs.clone()
+        wrong_prod.producer = .Msl
+        assert (try Program.link([wrong_prod])) is .Err(.InvalidInput { .. })
+
+        // Stage mismatch vs reflection.
+        let bad_stage = cs.clone()
+        bad_stage.reflection.stage = .Vertex
+        assert (try Program.link([bad_stage])) is .Err(.InvalidInput { .. })
+
+        // Function name mismatch.
+        let bad_fn = cs.clone()
+        bad_fn.function_name = "other"
+        assert (try Program.link([bad_fn])) is .Err(.InvalidInput { .. })
+
+        // Tampered metallib byte (digest + MTLB header check).
+        let tampered = fs.clone()
+        tampered.metallib[0] = tampered.metallib[0] ^ 1u8
+        assert (try Program.link([vs.clone(), tampered])) is .Err(.InvalidInput { .. })
+
+        // Bad request key.
+        let bad_key = cs.clone()
+        bad_key.key = shader_types.Hash128.from_u64(0xDEADu64)
+        assert (try Program.link([bad_key])) is .Err(.InvalidInput { .. })
+
+        // Missing build identity.
+        let no_build_meta = make_empty_meta("void main(){}", false)
+        let no_build = cs.clone()
+        no_build.native_bindings = .Some(.OpenGl(Box.new(no_build_meta)))
+        assert (try Program.link([no_build])) is .Err(.InvalidInput { .. })
+
+        // Wrong deployment platform tag (iOS MTLB with macos-26.0 target).
+        let ios_mtlb = make_test_mtlb(.Ios, 26u16, 0u16, [1u8, 2u8, 3u8, 4u8])
+        let bad_plat = make_valid_air_stage(.Compute, "cs0", "void main(){}", false, make_empty_meta("void main(){}", false), .Compute { threadgroup_size: [1u32, 1u32, 1u32] }, ios_mtlb)
+        assert (try Program.link([bad_plat])) is .Err(.InvalidInput { .. })
+
+        // Invalid stage groups: empty, reversed, singleton vertex, compute+fragment.
+        assert (try Program.link([])).is_err()
+        assert (try Program.link([fs.clone(), vs.clone()])).is_err()
+        assert (try Program.link([vs.clone()])).is_err()
+        assert (try Program.link([cs.clone(), fs.clone()])).is_err()
+
+        // Fragment shader missing location 0 vec4 output.
+        let empty_fs_meta = make_empty_meta("void main(){}", true)
+        let bad_fs = make_valid_air_stage(.Fragment, "fs0", "void main(){}", true, empty_fs_meta, .None, make_test_mtlb(.MacOS, 26u16, 0u16, [1u8]))
+        assert (try Program.link([vs.clone(), bad_fs])).is_err()
+
+        // Unmatched fragment input varying.
+        let unm_fs_meta = make_empty_meta("void main(){}", true)
+        unm_fs_meta.inputs.push(shader_types.OpenGlVariable {
+            name: "v_uv", location: 0u32, explicit: true, lanes: 2u8, noperspective: false,
+        })
+        unm_fs_meta.outputs.push(frag_rgba_output())
+        let unm_fs = make_valid_air_stage(.Fragment, "fs0", "void main(){}", true, unm_fs_meta, .None, make_test_mtlb(.MacOS, 26u16, 0u16, [2u8]))
+        assert (try Program.link([vs.clone(), unm_fs])) is .Err(.InvalidInput { .. })
+
+        // `link_guest` rejects mismatched source length and mismatched source hash.
+        assert (try Program.link_guest([vs.clone(), fs.clone()], ["only-one"])) is .Err(.InvalidInput { .. })
+        assert (try Program.link_guest([vs.clone(), fs.clone()], ["different-src", "void main(){}"])) is .Err(.InvalidInput { .. })
+
+        // `OpenGlRecipe.validate_prepared` rejects wrong optimization or reversed stages.
+        let recipe = pso_manifest.OpenGlRecipe.from_metadata([
+            shader_types.OpenGlStageInput { stage: .Vertex, metadata: vs.opengl_metadata()? }
+            shader_types.OpenGlStageInput { stage: .Fragment, metadata: fs.opengl_metadata()? }
+        ])?.recipe
+        assert (try recipe.validate_prepared([fs.clone(), vs.clone()])).is_err()
+        let unopt_fs_meta = make_empty_meta("void main(){}", false)
+        unopt_fs_meta.outputs.push(frag_rgba_output())
+        let unopt_fs = make_valid_air_stage(.Fragment, "fs0", "void main(){}", false, unopt_fs_meta, .None, make_test_mtlb(.MacOS, 26u16, 0u16, [3u8]))
+        assert (try recipe.validate_prepared([vs, unopt_fs])).is_err()
+    }
+}
+
+test "validate msl artifact rejects bad producer empty payload and tampered build" {
+    let m = make_empty_meta("orig", false)
+    let ok = make_msl_stage(.Compute, "k", "kernel void k(){}", m, .Compute { threadgroup_size: [1u32, 1u32, 1u32] })
+    let (_, src) = validate_msl_artifact(ok)?
+    assert src == "kernel void k(){}"
+
+    let bad_prod = ok.clone()
+    bad_prod.producer = .Naga
+    assert (try validate_msl_artifact(bad_prod)) is .Err(.InvalidInput { .. })
+
+    let empty = ok.clone()
+    empty.metallib = []
+    assert (try validate_msl_artifact(empty)) is .Err(.InvalidInput { .. })
+
+    let bad_utf8 = ok.clone()
+    bad_utf8.metallib = [0xFFu8, 0xFEu8]
+    assert (try validate_msl_artifact(bad_utf8)) is .Err(.InvalidInput { .. })
+
+    // Invalid UTF-8 / missing metadata rejected.
+    let no_nb = ok.clone()
+    no_nb.native_bindings = .None
+    assert (try validate_msl_artifact(no_nb)) is .Err(.InvalidInput { .. })
+
+    // With build identity present, tampered source hash fails.
+    let tools_h = shader_types.Hash128.from_u64(5u64)
+    let ns = shader_types.recorded_native_namespace("c1", tools_h)
+    let orig_h = shader_types.hash128(b"orig")
+    let bm = make_empty_meta("orig", false)
+    bm.build = .Some(shader_types.OpenGlBuild {
+        ns: ns.clone()
+        compiler: "c1"
+        tools_hash: tools_h
+        target: "macos-26.0"
+        library_hash: shader_types.hash128(ok.metallib)
+    })
+    let signed = ok.clone()
+    signed.native_bindings = .Some(.OpenGl(Box.new(bm)))
+    signed.key = shader_types.opengl_request_key(ns, orig_h, .Compute, false)
+    let _ = validate_msl_artifact(signed)?
+    signed.metallib[0] = 'X'
+    assert (try validate_msl_artifact(signed)) is .Err(.InvalidInput { .. })
+}
+
+test "source compilation disabled follows env and archive only scope" {
+    provide { std.sys.Env.Test, port_guest_mem.GuestMemSys } {
+        assert !source_compilation_disabled()
+        let inside = metal_core.pipeline.run_archive_only() {
+            source_compilation_disabled()
+        }
+        assert inside
+
+        std.sys.Env.Test.set(shader_types.ENV_SHADER_BACKEND, "cache-only")
+        assert source_compilation_disabled()
+        std.sys.Env.Test.unset(shader_types.ENV_SHADER_BACKEND)
+
+        std.sys.Env.Test.set(shader_types.ENV_SHADER_BACKEND_LEGACY, "precompiled")
+        assert source_compilation_disabled()
+        std.sys.Env.Test.set(shader_types.ENV_SHADER_BACKEND, "inprocess")
+        assert !source_compilation_disabled()
+    }
+}
+
+test "register pso hooks and recipe hooks layer" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        register_pso_hooks()
+        let h = metal_core.recipes.opengl_hooks()?
+        assert h.abi_version == PSO_HOOK_ABI_VERSION
+        assert h.replay_tag == PSO_HOOK_REPLAY_TAG
+
+        let cs = make_msl_stage(.Compute, "k", "kernel void k(){}", make_empty_meta("k", false), .Compute { threadgroup_size: [1u32, 1u32, 1u32] })
+        provide { RecipeHooks } {
+            let k = metal_core.recipes.OpenGlRecipeHooks.pipeline_key([cs.clone()])?
+            assert k == pipeline_key([cs.clone()])
+            let recipe = pso_manifest.OpenGlRecipe.Compute {
+                compute: pso_manifest.OpenGlStage {
+                    source_hash: shader_types.hash128(b"k")
+                    optimize: false
+                }
+            }
+            // Replay validates via `validate_prepared` and rejects `.Msl` artifact cleanly.
+            let fake_cache = metal_core.pipeline.PipelineCache.open(
+                require_device()?.dev,
+                pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false },
+            )?
+            defer fake_cache.close()
+            assert (try metal_core.recipes.OpenGlRecipeHooks.replay(fake_cache, recipe, [cs])).is_err()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live Metal 4 GPU tests (exact pixel & compute readback)
+// ---------------------------------------------------------------------------
+
+test "live gpu draw solid and vertex colored triangle via CommandQueue commit and SharedEvent" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let dev = metal_core.device.Device.open_default()?
+        defer dev.close()
+
+        let cache = metal_core.pipeline.PipelineCache.open(
+            dev.dev,
+            pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false },
+        )?
+        defer cache.close()
+
+        let pool = ResourcePool.new(dev)
+        defer pool.close()
+
+        let queue = port_metal4.CommandQueue.new(dev.dev)?
+        defer port_metal4.release(queue.handle())
+        dev.attach_residency(queue)
+
+        let allocator = port_metal4.CommandAllocator.new(dev.dev)?
+        defer port_metal4.release(allocator.handle())
+
+        let cb = port_metal4.CommandBuffer.new(dev.dev)?
+        defer port_metal4.release(cb.handle())
+
+        let ev = metal_core.sync.SharedEvent.new_on(dev.dev, 0u64, port_metal4.AtomicSlot.null())?
+        defer ev.close()
+
+        // 2a. Solid-color fullscreen triangle (RGBA = 64, 192, 128, 255).
+        let solid_vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_solid(uint vid [[vertex_id]]) {\n    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n    return float4(p[vid].x, -p[vid].y, 0.5, 1.0);\n}\n"
+        let solid_fs_msl = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 fs_solid() {\n    return float4(64.0/255.0, 192.0/255.0, 128.0/255.0, 1.0);\n}\n"
+        let solid_fs_meta = make_empty_meta("solid_fs", false)
+        solid_fs_meta.outputs.push(frag_rgba_output())
+        let solid_vs = make_msl_stage(.Vertex, "vs_solid", solid_vs_msl, make_empty_meta("solid_vs", false), .None)
+        let solid_fs = make_msl_stage(.Fragment, "fs_solid", solid_fs_msl, solid_fs_meta, .None)
+        let solid_prog = Program.link_msl_on(dev, cache, [solid_vs, solid_fs])?
+        defer solid_prog.close()
+        assert !solid_prog.is_compute()
+        assert solid_prog.local_size().is_none()
+        assert solid_prog.render_pipeline().is_some()
+        assert solid_prog.compute_pipeline().is_none()
+
+        let pixels = make_filled_bytes(8u64 * 8u64 * 4u64, 17u8)
+        let submit1 = QueueSubmit {
+            queue: queue
+            allocator: allocator
+            command_buffer: cb
+            event: ev
+            signal_value: 1u64
+            timeout_ms: 5000u64
+        }
+        solid_prog.draw_on_queue(mut pool, submit1, base_draw(8u32, 8u32, 3u32), mut pixels, [], .None, Resources.empty())?
+        assert ev.completed() >= 1u64
+        for i in 0u64..64u64 {
+            let off = i * 4u64
+            assert pixels[off] == 64u8 && pixels[off + 1] == 192u8 && pixels[off + 2] == 128u8 && pixels[off + 3] == 255u8
+        }
+
+        // 2b. Vertex-colored half-screen triangle using packed float4 attributes (buffer 30, stride 32):
+        //     location 0 = float2 pos, location 1 = float4 color (flat RGB per-vertex constant).
+        //     Triangle covers lower-left (GL row 0..7, col + row < 8); upper-right stays sentinel 0x2A.
+        let vc_vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct In { float2 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\nstruct Out { float4 pos [[position]]; float4 col; };\nvertex Out vs_vc(In in [[stage_in]]) {\n    Out o;\n    o.pos = float4(in.pos.x, -in.pos.y, 0.5, 1.0);\n    o.col = in.col;\n    return o;\n}\n"
+        let vc_fs_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct In { float4 col; };\nfragment float4 fs_vc(In in [[stage_in]]) { return in.col; }\n"
+        let vc_vs_meta = make_empty_meta("vc_vs", false)
+        vc_vs_meta.inputs.push(shader_types.OpenGlVariable { name: "a_pos", location: 0u32, explicit: true, lanes: 2u8, noperspective: false })
+        vc_vs_meta.inputs.push(shader_types.OpenGlVariable { name: "a_col", location: 1u32, explicit: true, lanes: 4u8, noperspective: false })
+        vc_vs_meta.outputs.push(shader_types.OpenGlVariable { name: "v_col", location: 0u32, explicit: true, lanes: 4u8, noperspective: false })
+        let vc_fs_meta = make_empty_meta("vc_fs", false)
+        vc_fs_meta.inputs.push(shader_types.OpenGlVariable { name: "v_col", location: 0u32, explicit: true, lanes: 4u8, noperspective: false })
+        vc_fs_meta.outputs.push(frag_rgba_output())
+        let vc_vs = make_msl_stage(.Vertex, "vs_vc", vc_vs_msl, vc_vs_meta, .None)
+        let vc_fs = make_msl_stage(.Fragment, "fs_vc", vc_fs_msl, vc_fs_meta, .None)
+        let vc_prog = Program.link_msl_on(dev, cache, [vc_vs, vc_fs])?
+        defer vc_prog.close()
+        assert vc_prog.layout().attributes.len() == 2u64
+        assert vc_prog.stages().len() == 2u64
+
+        // Triangle vertices in GL NDC: (-1,-1), (1,-1), (-1,1) with constant color (255, 0, 128, 255).
+        let verts: [[f32; 4]; 6] = [
+            [-1.0f32, -1.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 128.0f32 / 255.0f32, 1.0f32],
+            [1.0f32, -1.0f32, 0.0f32, 0.0f32],  [1.0f32, 0.0f32, 128.0f32 / 255.0f32, 1.0f32],
+            [-1.0f32, 1.0f32, 0.0f32, 0.0f32],  [1.0f32, 0.0f32, 128.0f32 / 255.0f32, 1.0f32],
+        ]
+        let vc_px = make_filled_bytes(8u64 * 8u64 * 4u64, 0x2Au8)
+        let submit2 = QueueSubmit {
+            queue: queue
+            allocator: allocator
+            command_buffer: cb
+            event: ev
+            signal_value: 2u64
+            timeout_ms: 5000u64
+        }
+        vc_prog.draw_on_queue(mut pool, submit2, base_draw(8u32, 8u32, 3u32), mut vc_px, verts, .None, Resources.empty())?
+        assert ev.completed() >= 2u64
+        // Pixel (1, 1) is strictly inside the lower-left triangle (GL y=0 -> Metal row 0).
+        let in_off = (1u64 * 8u64 + 1u64) * 4u64
+        assert vc_px[in_off] == 255u8 && vc_px[in_off + 1] == 0u8 && vc_px[in_off + 2] == 128u8 && vc_px[in_off + 3] == 255u8
+        // Pixel (6, 6) is strictly outside -> preserves sentinel 0x2A.
+        let out_off = (6u64 * 8u64 + 6u64) * 4u64
+        assert vc_px[out_off] == 0x2Au8 && vc_px[out_off + 1] == 0x2Au8 && vc_px[out_off + 2] == 0x2Au8 && vc_px[out_off + 3] == 0x2Au8
+
+        // Same-size 8x8 RT was reused across both draws (only 1 cached texture).
+        let st = pool.stats()
+        assert st.has_tables && st.cached_textures == 1u64 && st.pinned_handles == 0u64
+
+        // 2c. Per-vertex RGB gradient triangle: (-1,-1)=R, (1,-1)=G, (-1,1)=B on 8x8.
+        //     At pixel (0, 0), center u = v = 1/16, so r = 14/16 (~223), g = 1/16 (16), b = 1/16 (16).
+        let rgb_verts: [[f32; 4]; 6] = [
+            [-1.0f32, -1.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32, 1.0f32],
+            [1.0f32, -1.0f32, 0.0f32, 0.0f32],  [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+            [-1.0f32, 1.0f32, 0.0f32, 0.0f32],  [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+        ]
+        let rgb_px = make_filled_bytes(8u64 * 8u64 * 4u64, 0x11u8)
+        let submit3 = QueueSubmit {
+            queue: queue
+            allocator: allocator
+            command_buffer: cb
+            event: ev
+            signal_value: 3u64
+            timeout_ms: 5000u64
+        }
+        vc_prog.draw_on_queue(mut pool, submit3, base_draw(8u32, 8u32, 3u32), mut rgb_px, rgb_verts, .None, Resources.empty())?
+        assert ev.completed() >= 3u64
+        // (0,0) = red corner: r=223, g=16, b=16, a=255
+        assert rgb_px[0] == 223u8 && rgb_px[1] == 16u8 && rgb_px[2] == 16u8 && rgb_px[3] == 255u8
+        // (6,0) = near green corner: u=13/16, v=1/16, r=2/16 (32), g=13/16 (207), b=1/16 (16), a=255
+        let g_off = 6u64 * 4u64
+        assert rgb_px[g_off] == 32u8 && rgb_px[g_off + 1] == 207u8 && rgb_px[g_off + 2] == 16u8 && rgb_px[g_off + 3] == 255u8
+        // (0,6) = near blue corner: u=1/16, v=13/16, r=2/16 (32), g=1/16 (16), b=13/16 (207), a=255
+        let b_off = (6u64 * 8u64) * 4u64
+        assert rgb_px[b_off] == 32u8 && rgb_px[b_off + 1] == 16u8 && rgb_px[b_off + 2] == 207u8 && rgb_px[b_off + 3] == 255u8
+        // (7,7) = outside triangle -> untouched sentinel 0x11.
+        let o_off = 63u64 * 4u64
+        assert rgb_px[o_off] == 0x11u8 && rgb_px[o_off + 3] == 0x11u8
+
+        // Null queue / allocator / cb rejected cleanly without mutating pixels.
+        let bad_submit = QueueSubmit {
+            queue: port_metal4.CommandQueue.null()
+            allocator: allocator
+            command_buffer: cb
+            event: ev
+            signal_value: 4u64
+            timeout_ms: 5000u64
+        }
+        assert (try vc_prog.draw_on_queue(mut pool, bad_submit, base_draw(8u32, 8u32, 3u32), mut rgb_px, rgb_verts, .None, Resources.empty())) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "live gpu draw uniform clip scissor culling winding indexed strip and sampler" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let dev = require_device()?
+        let cache = try {
+            metal_core.pipeline.PipelineCache.open(
+                dev.dev,
+                pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false },
+            )?
+        } catch {
+            e => fail err_from_core(e)
+        }
+        defer cache.close()
+        defer shutdown_global_pool()
+
+        // Uniform `z` at VS buffer 0; GL Y-flip adapter (`-p.y`) + depth remap `0.5*z + 0.5`.
+        let vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct Out { float4 pos [[position]]; float2 uv [[user(locn0)]]; };\nvertex Out vs_u(uint vid [[vertex_id]], constant float &z [[buffer(0)]]) {\n    float2 p = float2(-1.0, -1.0);\n    if (vid == 1u) p.x = 3.0;\n    if (vid == 2u) p.y = 3.0;\n    Out o;\n    o.uv = 0.5 * p + 0.5;\n    o.pos = float4(p.x, -p.y, 0.5 * z + 0.5, 1.0);\n    return o;\n}\n"
+        let fs_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct In { float2 uv [[user(locn0)]]; };\nfragment float4 fs_u(In in [[stage_in]], float4 fc [[position]], bool ff [[front_facing]]) {\n    return float4(in.uv.y, fc.y / 8.0, fc.z, ff ? 1.0 : 0.0);\n}\n"
+        let vs_m = make_empty_meta("vs_u", true)
+        vs_m.uniforms.push(shader_types.OpenGlUniformBinding {
+            uniform: shader_types.OpenGlUniform { name: "z", ty: .Float, location: .None, unit: 0u32 }
+            slot: 0u8
+            sampler: .None
+        })
+        vs_m.outputs.push(shader_types.OpenGlVariable { name: "uv", location: 0u32, explicit: true, lanes: 2u8, noperspective: false })
+        let fs_m = make_empty_meta("fs_u", true)
+        fs_m.inputs.push(shader_types.OpenGlVariable { name: "uv", location: 0u32, explicit: true, lanes: 2u8, noperspective: false })
+        fs_m.outputs.push(frag_rgba_output())
+        let prog = Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Vertex, "vs_u", vs_msl, vs_m, .None)
+            make_msl_stage(.Fragment, "fs_u", fs_msl, fs_m, .None)
+        ])?
+        defer prog.close()
+
+        // z = -0.5 -> Metal z = 0.25 -> round(0.25 * 255) = 64. CCW front-facing -> alpha = 255.
+        let r = Resources.empty()
+        r.set_uniform_f32("z", -0.5f32)
+        let px = make_filled_bytes(8u64 * 8u64 * 4u64, 17u8)
+        prog.draw(base_draw(8u32, 8u32, 3u32), mut px, [], .None, r)?
+        for y in 0u64..8u64 {
+            let expected = ((y * 2u64 + 1u64) * 255u64 + 8u64) / 16u64
+            let off = y * 32u64
+            assert px[off].to_u64() == expected
+            assert px[off + 1].to_u64() == expected
+            assert px[off + 2] == 64u8
+            assert px[off + 3] == 255u8
+        }
+
+        // Near / far clip leaves sentinel 17 untouched.
+        let r_near = Resources.empty()
+        r_near.set_uniform_f32("z", -1.25f32)
+        let px_near = make_filled_bytes(8u64 * 8u64 * 4u64, 17u8)
+        prog.draw(base_draw(8u32, 8u32, 3u32), mut px_near, [], .None, r_near)?
+        for i in 0u64..px_near.len() { assert px_near[i] == 17u8 }
+
+        // Cull.Front removes the front-facing CCW triangle; Cull.Back keeps it.
+        let d_cf = base_draw(8u32, 8u32, 3u32)
+        d_cf.cull = .Front
+        let px_cf = make_filled_bytes(8u64 * 8u64 * 4u64, 99u8)
+        prog.draw(d_cf, mut px_cf, [], .None, r)?
+        assert px_cf[0] == 99u8 && px_cf[3] == 99u8
+
+        // Setting clockwise = true flips front-facing to false (alpha = 0).
+        let d_cw = base_draw(8u32, 8u32, 3u32)
+        d_cw.clockwise = true
+        let px_cw = make_filled_bytes(8u64 * 8u64 * 4u64, 99u8)
+        prog.draw(d_cw, mut px_cw, [], .None, r)?
+        assert px_cw[3] == 0u8
+
+        // Scissor [2, 3, 2, 2] modifies only pixels inside [2..4) x [3..5).
+        let d_sc = base_draw(8u32, 8u32, 3u32)
+        d_sc.scissor = .Some([2, 3, 2, 2])
+        let px_sc = make_filled_bytes(8u64 * 8u64 * 4u64, 55u8)
+        prog.draw(d_sc, mut px_sc, [], .None, r)?
+        assert px_sc[0] == 55u8
+        assert px_sc[(3u64 * 8u64 + 2u64) * 4u64 + 2u64] == 64u8
+        assert px_sc[(5u64 * 8u64 + 2u64) * 4u64] == 55u8
+
+        // Missing uniform fails honestly without modifying `pixels`.
+        let px_err = make_filled_bytes(8u64 * 8u64 * 4u64, 77u8)
+        assert (try prog.draw(base_draw(8u32, 8u32, 3u32), mut px_err, [], .None, Resources.empty())) is .Err(.InvalidInput { .. })
+        assert px_err[0] == 77u8
+
+        // Dispatch on graphics program fails.
+        assert (try prog.dispatch([1u32, 1u32, 1u32], Resources.empty())) is .Err(.InvalidInput { .. })
+
+        // Indexed triangle strip quad + Sampler2D texture sampling (2x2 distinct texels).
+        let tex_vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct In { float2 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };\nstruct Out { float4 pos [[position]]; float2 uv [[user(locn0)]]; };\nvertex Out vs_tex(In in [[stage_in]]) {\n    Out o; o.pos = float4(in.pos.x, -in.pos.y, 0.0, 1.0); o.uv = in.uv; return o;\n}\n"
+        let tex_fs_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct In { float2 uv [[user(locn0)]]; };\nfragment float4 fs_tex(In in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n    return tex.sample(smp, in.uv);\n}\n"
+        let t_vs_m = make_empty_meta("t_vs", false)
+        t_vs_m.inputs.push(shader_types.OpenGlVariable { name: "a_pos", location: 0u32, explicit: true, lanes: 2u8, noperspective: false })
+        t_vs_m.inputs.push(shader_types.OpenGlVariable { name: "a_uv", location: 1u32, explicit: true, lanes: 2u8, noperspective: false })
+        t_vs_m.outputs.push(shader_types.OpenGlVariable { name: "v_uv", location: 0u32, explicit: true, lanes: 2u8, noperspective: false })
+        let t_fs_m = make_empty_meta("t_fs", false)
+        t_fs_m.inputs.push(shader_types.OpenGlVariable { name: "v_uv", location: 0u32, explicit: true, lanes: 2u8, noperspective: false })
+        t_fs_m.outputs.push(frag_rgba_output())
+        t_fs_m.uniforms.push(shader_types.OpenGlUniformBinding {
+            uniform: shader_types.OpenGlUniform { name: "u_tex", ty: .Sampler2D, location: .Some(0u32), unit: 2u32 }
+            slot: 0u8
+            sampler: .Some(0u8)
+        })
+        let t_prog = Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Vertex, "vs_tex", tex_vs_msl, t_vs_m, .None)
+            make_msl_stage(.Fragment, "fs_tex", tex_fs_msl, t_fs_m, .None)
+        ])?
+        defer t_prog.close()
+
+        let src_texels: [u8; 16] = [
+            255u8, 0u8, 0u8, 255u8,   0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8,   255u8, 255u8, 0u8, 255u8,
+        ]
+        let tr = Resources.empty()
+        tr.set_uniform_u32("u_tex", 2u32)
+        tr.set_texture(2u32, Texture.nearest_clamp(2u32, 2u32, src_texels))
+        let qverts: [[f32; 4]; 8] = [
+            [-1.0f32, -1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [1.0f32, -1.0f32, 0.0f32, 0.0f32],  [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [-1.0f32, 1.0f32, 0.0f32, 0.0f32],  [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [1.0f32, 1.0f32, 0.0f32, 0.0f32],   [1.0f32, 1.0f32, 0.0f32, 0.0f32],
+        ]
+        let qidx: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+        let td = base_draw(2u32, 2u32, 4u32)
+        td.strip = true
+        let t_out = make_filled_bytes(16u64, 0u8)
+        t_prog.draw(td, mut t_out, qverts, .Some(qidx), tr)?
+        for i in 0u64..16u64 {
+            assert t_out[i] == src_texels[i]
+        }
+
+        assert global_pool_stats().cached_samplers == 1u64
+        trim_global_pool()
+        assert global_pool_stats().cached_samplers == 0u64
+        assert global_pool_stats().cached_textures == 0u64
+        let _ = metal_core.upload.trim_pool(dev)
+        dev.commit_residency()
+    }
+}
+
+test "live gpu compute dispatch shared memory sizes buffer and ssbo readback" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let dev = require_device()?
+        let cache = try {
+            metal_core.pipeline.PipelineCache.open(
+                dev.dev,
+                pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false },
+            )?
+        } catch {
+            e => fail err_from_core(e)
+        }
+        defer cache.close()
+
+        let pool = ResourcePool.new(dev)
+        defer pool.close()
+
+        // Mirrors `crates/d3d12-metal/tests/opengl.rs` compute test:
+        // local_size = (4,1,1), threadgroup(0) = 16 B, SSBO binding 4 at buffer(0),
+        // runtime-array byte length table at buffer(29) index 0.
+        let cs_msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void cs_rev(\n    device uint *values [[buffer(0)]],\n    constant uint *sizes [[buffer(29)]],\n    threadgroup uint *scratch [[threadgroup(0)]],\n    uint i [[thread_index_in_threadgroup]],\n    uint3 gid [[thread_position_in_grid]],\n    uint3 wgid [[threadgroup_position_in_grid]]\n) {\n    scratch[i] = gid.x + 10u;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    uint j = gid.x;\n    if (j < (sizes[0] / 4u)) {\n        values[j] = scratch[3u - i] + wgid.x;\n    }\n}\n"
+        let cs_m = make_empty_meta("cs_rev", false)
+        cs_m.blocks.push(shader_types.OpenGlBlock {
+            name: "Data"
+            layout_hash: shader_types.Hash128.from_u64(1u64)
+            storage: true
+            binding: 4u32
+            slot: 0u8
+            min_bytes: 4u32
+            writable: true
+            size_index: .Some(0u32)
+        })
+        cs_m.sizes_words = 1u32
+        cs_m.threadgroup.push(shader_types.ThreadgroupBinding { index: 0u8, length: 16u32 })
+
+        let cs_prog = Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Compute, "cs_rev", cs_msl, cs_m, .Compute { threadgroup_size: [4u32, 1u32, 1u32] })
+        ])?
+        defer cs_prog.close()
+        assert cs_prog.is_compute()
+        assert cs_prog.local_size() == .Some([4u32, 1u32, 1u32])
+        assert cs_prog.compute_pipeline().is_some()
+        assert cs_prog.render_pipeline().is_none()
+
+        // Missing, too-small, and unaligned SSBOs fail.
+        assert (try cs_prog.dispatch_with_pool(mut pool, [2u32, 1u32, 1u32], Resources.empty())) is .Err(.InvalidInput { .. })
+        let r_small = Resources.empty()
+        r_small.set_ssbo(4u32, [0u8, 0u8])
+        assert (try cs_prog.dispatch_with_pool(mut pool, [2u32, 1u32, 1u32], r_small)) is .Err(.InvalidInput { .. })
+        let r_odd = Resources.empty()
+        r_odd.set_ssbo(4u32, [0u8, 0u8, 0u8, 0u8, 0u8])
+        assert (try cs_prog.dispatch_with_pool(mut pool, [2u32, 1u32, 1u32], r_odd)) is .Err(.InvalidInput { .. })
+
+        // Zero group count is a no-op; > 65535 fails.
+        assert cs_prog.dispatch_with_pool(mut pool, [0u32, 1u32, 1u32], Resources.empty())?.is_empty()
+        assert (try cs_prog.dispatch_with_pool(mut pool, [65536u32, 1u32, 1u32], Resources.empty())) is .Err(.InvalidInput { .. })
+
+        // Draw on compute program fails.
+        let dummy = make_filled_bytes(16u64, 0u8)
+        assert (try cs_prog.draw_with_pool(mut pool, base_draw(2u32, 2u32, 3u32), mut dummy, [], .None, Resources.empty())) is .Err(.InvalidInput { .. })
+
+        // 28 bytes = 7 u32s -> [13, 12, 11, 10, 18, 17, 16].
+        let r_ok = Resources.empty()
+        r_ok.set_ssbo(4u32, make_filled_bytes(28u64, 0u8))
+        let outputs = cs_prog.dispatch_with_pool(mut pool, [2u32, 1u32, 1u32], r_ok)?
+        assert outputs.len() == 1u64
+        assert outputs[0].binding == 4u32
+        assert outputs[0].bytes.len() == 28u64
+        let want: [u32; 7] = [13u32, 12u32, 11u32, 10u32, 18u32, 17u32, 16u32]
+        for i in 0u64..7u64 {
+            assert std.bytes.load_u32_le(outputs[0].bytes, i * 4u64) == want[i]
+        }
+
+        // Invalid / oversized local sizes rejected cleanly without leaking PSO.
+        let noop_msl = "#include <metal_stdlib>\nkernel void noop() {}\n"
+        assert (try Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Compute, "noop", noop_msl, make_empty_meta("n0", false), .None)
+        ])) is .Err(.InvalidInput { .. })
+        assert (try Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Compute, "noop", noop_msl, make_empty_meta("n1", false), .Compute { threadgroup_size: [0u32, 1u32, 1u32] })
+        ])) is .Err(.InvalidInput { .. })
+        assert (try Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Compute, "noop", noop_msl, make_empty_meta("n2", false), .Compute { threadgroup_size: [2048u32, 1u32, 1u32] })
+        ])) is .Err(.Unsupported { .. })
+        let limit = dev.dev.max_threads_per_threadgroup()
+        assert (try Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Compute, "noop", noop_msl, make_empty_meta("n3", false), .Compute { threadgroup_size: [limit.x, limit.y, 1u32] })
+        ])) is .Err(.Unsupported { .. })
+    }
+}
+
+test "live gpu pipeline cache reuse retain archive reload and archive miss" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("opengl_metal_pso_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = require_device()?
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(tmp.path())
+            max_archives: 4u64
+            flush_on_drop: false
+        }
+        let cache = try { metal_core.pipeline.PipelineCache.open(dev.dev, cfg)? } catch {
+            e => fail err_from_core(e)
+        }
+
+        let vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_c(uint vid [[vertex_id]]) {\n    float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n    return float4(p[vid], 0.0, 1.0);\n}\n"
+        let fs_msl = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 fs_c() { return float4(10.0/255.0, 20.0/255.0, 30.0/255.0, 1.0); }\n"
+        let fm = make_empty_meta("fs_c", false)
+        fm.outputs.push(frag_rgba_output())
+        let vs = make_msl_stage(.Vertex, "vs_c", vs_msl, make_empty_meta("vs_c", false), .None)
+        let fs = make_msl_stage(.Fragment, "fs_c", fs_msl, fm, .None)
+
+        // Archive-only miss on cold cache does not increment failures.
+        let miss = metal_core.pipeline.run_archive_only() {
+            try Program.link_msl_on(dev, cache, [vs.clone(), fs.clone()])
+        }
+        assert miss is .Err(.ArchiveMiss { .. })
+        assert cache.stats().failures == 0u64
+
+        // Cold compile -> memory hit -> retained independent handle survives closing first.
+        let p1 = Program.link_msl_on(dev, cache, [vs.clone(), fs.clone()])?
+        assert cache.stats().compiles == 1u64
+        assert cache.stats().memory_hits == 0u64
+
+        let p2 = Program.link_msl_on(dev, cache, [vs.clone(), fs.clone()])?
+        assert cache.stats().compiles == 1u64
+        assert cache.stats().memory_hits == 1u64
+        assert p1.render_pipeline() == p2.render_pipeline()
+
+        let p3 = p2.retain()
+        p1.close()
+        p2.close()
+
+        let pool = ResourcePool.new(dev)
+        defer pool.close()
+        let px = make_filled_bytes(16u64, 0u8)
+        p3.draw_with_pool(mut pool, base_draw(2u32, 2u32, 3u32), mut px, [], .None, Resources.empty())?
+        assert px[0] == 10u8 && px[1] == 20u8 && px[2] == 30u8 && px[3] == 255u8
+        p3.close()
+
+        let flushed = try { cache.flush()? } catch { e => fail err_from_core(e) }
+        assert flushed.is_some()
+        cache.close()
+
+        // Reopen cache from disk and link inside `run_archive_only` -> archive hit.
+        let cfg2 = pso_manifest.PipelineCacheConfig {
+            dir: .Some(tmp.path())
+            max_archives: 4u64
+            flush_on_drop: false
+        }
+        let cache2 = try { metal_core.pipeline.PipelineCache.open(dev.dev, cfg2)? } catch {
+            e => fail err_from_core(e)
+        }
+        defer cache2.close()
+        let p4 = metal_core.pipeline.run_archive_only() {
+            Program.link_msl_on(dev, cache2, [vs.clone(), fs.clone()])?
+        }?
+        assert cache2.stats().archive_hits == 1u64
+        assert cache2.stats().compiles == 0u64
+        p4.close()
+    }
+}
+
+test "live gpu link prepared air with fake payload fails honestly in Library from data" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let dev = require_device()?
+        let cache = try {
+            metal_core.pipeline.PipelineCache.open(
+                dev.dev,
+                pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false },
+            )?
+        } catch {
+            e => fail err_from_core(e)
+        }
+        defer cache.close()
+
+        let cs = make_valid_air_stage(
+            .Compute,
+            "cs0",
+            "void main(){}",
+            false,
+            make_empty_meta("void main(){}", false),
+            .Compute { threadgroup_size: [1u32, 1u32, 1u32] },
+            make_test_mtlb(.MacOS, 26u16, 0u16, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]),
+        )
+        let recipe = pso_manifest.OpenGlRecipe.Compute {
+            compute: pso_manifest.OpenGlStage {
+                source_hash: shader_types.hash128(b"void main(){}")
+                optimize: false
+            }
+        }
+        // Header + provenance pass `validate_opengl_artifact`; Metal rejects dummy AIR bytes.
+        let _ = cs.validate_opengl_artifact()?
+        let res = try Program.link_prepared_on(dev, cache, recipe, [cs])
+        assert res is .Err(.Metal { .. })
+        let _ = metal_core.pipeline.trim_library_cache()
+    }
+}
+
+test "live gpu resource pool caps cached textures and trims cleanly" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let dev = require_device()?
+        let cache = metal_core.pipeline.PipelineCache.open(
+            dev.dev,
+            pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false },
+        )?
+        defer cache.close()
+
+        let vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_p(uint vid [[vertex_id]]) {\n    float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n    return float4(p[vid], 0.0, 1.0);\n}\n"
+        let fs_msl = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 fs_p() { return float4(1.0, 0.0, 0.0, 1.0); }\n"
+        let fm = make_empty_meta("fs_p", false)
+        fm.outputs.push(frag_rgba_output())
+        let prog = Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Vertex, "vs_p", vs_msl, make_empty_meta("vs_p", false), .None)
+            make_msl_stage(.Fragment, "fs_p", fs_msl, fm, .None)
+        ])?
+        defer prog.close()
+
+        let pool = ResourcePool.new(dev)
+        // Draw into 20 distinct widths -> pool must cap idle textures at MAX_CACHED_TEXTURES (16).
+        for w in 1u32..21u32 {
+            let px = make_filled_bytes(w.to_u64() * 4u64, 0u8)
+            prog.draw_with_pool(mut pool, base_draw(w, 1u32, 3u32), mut px, [], .None, Resources.empty())?
+            assert px[0] == 255u8 && px[1] == 0u8 && px[2] == 0u8 && px[3] == 255u8
+        }
+        let st = pool.stats()
+        assert st.cached_textures == MAX_CACHED_TEXTURES
+        assert st.has_tables
+
+        // Wrong pixel buffer length rejected honestly before GPU submission.
+        let bad_px = make_filled_bytes(5u64, 0x33u8)
+        assert (try prog.draw(base_draw(2u32, 2u32, 3u32), mut bad_px, [], .None, Resources.empty())) is .Err(.InvalidInput { .. })
+        assert bad_px[0] == 0x33u8
+
+        pool.trim()
+        assert pool.stats().cached_textures == 0u64
+        assert pool.stats().local_chunks == 0u64
+        pool.close()
+        dev.commit_residency()
+    }
+}
