@@ -127,6 +127,8 @@ priv struct AudioComState {
     sessions: Vec<AudioSession>
     mgr_notifs: Vec<u64>
     duck_notifs: Vec<u64>
+    trace_calls: u32
+    trace_activates: u32
     destroyed: bool
 }
 
@@ -144,6 +146,8 @@ priv fn new_audio_com_state() -> AudioComState {
         sessions: []
         mgr_notifs: []
         duck_notifs: []
+        trace_calls: 0u32
+        trace_activates: 0u32
         destroyed: false
     }
 }
@@ -918,7 +922,10 @@ priv fn dispatch_mm_device(
                 let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
                 let _ = (try port_guest_mem.wr_u64(s4, va)).is_ok()
                 if meta_trace_gpu(h) {
-                    emit_stderr_line("[audio] activate IAudioSessionManager2 -> ${win32_abi_core.format_hex_u64(va)}")
+                    let act_n = take_audio_trace_activate(h)
+                    if act_n <= 12u32 {
+                        emit_stderr_line("[audio] activate #$act_n IAudioSessionManager2 -> ${win32_abi_core.format_hex_u64(va)}")
+                    }
                 }
                 return hr_ret(win32_abi_core.S_OK)
             }
@@ -963,7 +970,10 @@ priv fn dispatch_mm_device(
             }
             let _ = (try port_guest_mem.wr_u64(s4, va)).is_ok()
             if meta_trace_gpu(h) {
-                emit_stderr_line("[audio] activate IAudioClient -> ${win32_abi_core.format_hex_u64(va)}")
+                let act_n = take_audio_trace_activate(h)
+                if act_n <= 12u32 {
+                    emit_stderr_line("[audio] activate #$act_n IAudioClient -> ${win32_abi_core.format_hex_u64(va)}")
+                }
             }
             hr_ret(win32_abi_core.S_OK)
         }
@@ -1359,15 +1369,18 @@ priv fn dispatch_audio_client(
         }
         // IAudioClient2::IsOffloadCapable(Category, pbOffloadCapable)
         15u64 => {
-            if r8 == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
+            if r8 == 0u64 { return hr_ret(win32_abi_core.E_INVALIDARG) }
             let _ = (try port_guest_mem.wr_u32(r8, 0u32)).is_ok()
             hr_ret(win32_abi_core.S_OK)
         }
         // IAudioClient2::SetClientProperties(pProperties)
+        // `AudioClientProperties` is 12 bytes (Win8) or 16 bytes (Win8.1+, with `Options`).
         16u64 => {
             if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
             let .Ok(cb) = (try port_guest_mem.rd_u32(rdx)) else { return hr_ret(win32_abi_core.E_INVALIDARG) }
-            if cb < 16u32 { return hr_ret(win32_abi_core.E_INVALIDARG) }
+            if cb != 12u32 && cb != 16u32 { return hr_ret(win32_abi_core.E_INVALIDARG) }
+            let .Ok(offload) = (try port_guest_mem.rd_u32(rdx + 4u64)) else { return hr_ret(win32_abi_core.E_INVALIDARG) }
+            if offload != 0u32 { return hr_ret(win32_audio.AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE) }
             hr_ret(win32_abi_core.S_OK)
         }
         // IAudioClient2::GetBufferSizeLimits(pFormat, bEventDriven, phnsMin, phnsMax)
@@ -1445,7 +1458,14 @@ priv fn dispatch_audio_client(
             let hr = ast.client_initialize_guest(
                 ch, win32_audio.AUDCLNT_SHAREMODE_SHARED, u32_lo(rdx), buf_hns, 0i64, r9, s4,
             )
+            let live = match ast.get_client(ch) {
+                .Some(c) => !c.is_headless()
+                .None => false
+            }
             put_lazy(h.ext.audio, move ast)
+            if meta_trace_gpu(h) {
+                emit_stderr_line("[audio] init-shared hr=${win32_abi_core.format_hex_u64(hr.cast_unsigned().to_u64())} rate=${fmt.rate} ch=${fmt.channels} frames=$frames flags=${win32_abi_core.format_hex_u64(u32_lo(rdx).to_u64())} live=$live")
+            }
             hr_ret(hr)
         }
         _ => hr_ret(win32_abi_core.E_NOTIMPL)
@@ -1473,7 +1493,7 @@ priv fn dispatch_audio_com(
         2u64 => return audio_com_release(h, rcx)
         _ => {}
     }
-    match kind {
+    let act: DispatchAction = match kind {
         .Enumerator => dispatch_mm_enumerator(h, slot, rdx, r8, r9)
         .Collection => dispatch_mm_collection(h, slot, rcx, rdx, r8)
         .Device => dispatch_mm_device(h, slot, rcx, rdx, r8, r9, s4)
@@ -1592,6 +1612,39 @@ priv fn dispatch_audio_com(
             }
         }
     }
+    if meta_trace_gpu(h) {
+        if act is .Continue { rax } {
+            let hr32 = rax & 0xFFFF_FFFFu64
+            let n = take_audio_trace_call(h)
+            if n <= 48u32 {
+                emit_stderr_line("[audio-call] #$n ${audio_com_va_label(va)} -> ${win32_abi_core.format_hex_u64(hr32)}")
+            }
+            if hr32 >= 0x8000_0000u64 && !(kind == .Device && slot == 3u64 && hr32 == win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64()) {
+                log_gpu_err_once(h, "audio:${audio_com_va_label(va)}", hr32, 0u64, "")
+            }
+        }
+    }
+    act
+}
+
+priv fn take_audio_trace_activate(h: RunnerHandle) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cst) = take_or_init_audio_com(h) else { return 999u32 }
+    if cst.trace_activates < 999u32 {
+        cst.trace_activates += 1u32
+    }
+    let n = cst.trace_activates
+    put_lazy(h.ext.audio_com, move cst)
+    n
+}
+
+priv fn take_audio_trace_call(h: RunnerHandle) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cst) = take_or_init_audio_com(h) else { return 999u32 }
+    if cst.trace_calls < 999u32 {
+        cst.trace_calls += 1u32
+    }
+    let n = cst.trace_calls
+    put_lazy(h.ext.audio_com, move cst)
+    n
 }
 
 // Standard Windows SDK `audiopolicy.h` IIDs.

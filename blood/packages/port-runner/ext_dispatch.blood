@@ -207,6 +207,10 @@ priv struct FenceWaitQueue {
     pso_archives: Vec<port_metal4.Archive>
     pso_compiles: u64
     pso_archive_hits: u64
+    pso_lower_ns: u64
+    pso_lib_ns: u64
+    pso_build_ns: u64
+    pso_max_ms: u64
 }
 
 priv fn new_fence_wait_queue() -> FenceWaitQueue {
@@ -222,6 +226,10 @@ priv fn new_fence_wait_queue() -> FenceWaitQueue {
         pso_archives: []
         pso_compiles: 0u64
         pso_archive_hits: 0u64
+        pso_lower_ns: 0u64
+        pso_lib_ns: 0u64
+        pso_build_ns: 0u64
+        pso_max_ms: 0u64
     }
 }
 
@@ -690,6 +698,11 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                         has_bstats = true
                         std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
                             if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
+                            q.pso_lower_ns += bs.lower_ns
+                            q.pso_lib_ns += bs.lib_ns
+                            q.pso_build_ns += bs.pso_ns
+                            let tot = (bs.lower_ns + bs.lib_ns + bs.pso_ns) / 1_000_000u64
+                            if tot > q.pso_max_ms { q.pso_max_ms = tot }
                         }
                         let .Some(st2) = take_or_init_d3d12_com(h) else {
                             pso.close()
@@ -738,6 +751,11 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                         has_bstats = true
                         std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
                             if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
+                            q.pso_lower_ns += bs.lower_ns
+                            q.pso_lib_ns += bs.lib_ns
+                            q.pso_build_ns += bs.pso_ns
+                            let tot = (bs.lower_ns + bs.lib_ns + bs.pso_ns) / 1_000_000u64
+                            if tot > q.pso_max_ms { q.pso_max_ms = tot }
                         }
                         let .Some(st2) = take_or_init_d3d12_com(h) else {
                             pso.close()
@@ -1129,8 +1147,10 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
         }
     }
     let (st_hits, st_misses) = std.sync.Shared.with_mutex(h.ext.stage_cache) { mut sc => (sc.hits, sc.misses) }
-    let arc_hits = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.pso_archive_hits }
-    emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err stage=${st_hits}/${st_misses} arc_hits=$arc_hits audio_init=$audio_init $d3d_line")
+    let (arc_hits, lo_ms, lib_ms, pso_ms, max_ms) = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+        (q.pso_archive_hits, q.pso_lower_ns / 1_000_000u64, q.pso_lib_ns / 1_000_000u64, q.pso_build_ns / 1_000_000u64, q.pso_max_ms)
+    }
+    emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err stage=${st_hits}/${st_misses} arc_hits=$arc_hits pso_t=${lo_ms}/${lib_ms}/${pso_ms}ms(max=$max_ms) audio_init=$audio_init $d3d_line")
     if trace {
         let com_logs: Vec<str> = std.sync.Shared.with_mutex(h.meta) { mut m =>
             let out: Vec<str> = []
