@@ -1,13 +1,17 @@
-/// `x86_jit_exec`: companion adapter wiring `x86_jit` into `x86_exec.JitRunner`
-/// without creating a dependency cycle (`x86_jit` depends on `x86_exec`).
+/// `x86_jit_exec`: companion adapter wiring `x86_jit` and `x86_jit_ext` into
+/// `x86_exec.JitRunner` without creating a dependency cycle (`x86_jit` depends on
+/// `x86_exec`, and `x86_jit_ext` depends on `x86_jit`).
 ///
-/// Declares `caps: []`, zero C/ObjC sources, and zero external C symbols so it
-/// stays `--emit staticlib`-safe while matching `x86_jit`'s transitive FFI rules.
+/// Declares `caps: []`, `test_caps: [.Env]` (for `X86_JIT_EXT_REQUIRE_JIT` /
+/// `X86_VERIFY_REQUIRE_JIT`), zero C/ObjC sources, and zero external C symbols
+/// so it stays `--emit staticlib`-safe while matching `x86_jit`'s transitive FFI
+/// rules.
 Package {
     name: "x86_jit_exec"
     version: "0.1.0"
     src: "."
     caps: []
+    test_caps: [.Env]
     deps: [
         Dep { name: "x86_ir" }
         Dep { name: "x86_cpu" }
@@ -18,8 +22,12 @@ Package {
         Dep { name: "x86_interp", allow_ffi: true }
         Dep { name: "x86_exec", allow_ffi: true }
         Dep { name: "x86_jit", allow_ffi: true }
+        Dep { name: "x86_jit_ext", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "port_signals", allow_ffi: true }
     ]
     // Zero C/ObjC sources, libs, or frameworks (staticlib-safe); admits only internal
-    // `@c_fn` callback symbols used by anchored-unwind tests (mirrors `x86_exec`).
+    // `@c_fn` callback symbols used by anchored-unwind and fault-trap tests.
     ffi: Ffi { symbols: ["aspf_jit_exec_*"] }
 }

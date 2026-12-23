@@ -1,15 +1,46 @@
-/// `x86_jit_exec`: companion adapter wiring `x86_jit`'s baseline ARM64 block JIT
-/// and direct-branch-chaining `JitCache` into `x86_exec.JitRunner` without creating
-/// a package dependency cycle (`x86_jit` depends on `x86_exec`).
+/// `x86_jit_exec`: companion adapter wiring `x86_jit`'s baseline ARM64 block JIT,
+/// `x86_jit_ext`'s NEON SSE/SSE2, bit-manip, branchless `cmovcc`, atomic, and
+/// strictly W^X `PROT_RW` polymorphic inline-cache (`IcTable`) emitters, and
+/// direct-branch-chaining `JitCache` into `x86_exec.JitRunner` without creating a
+/// package dependency cycle (`x86_jit` depends on `x86_exec`; `x86_jit_ext`
+/// depends on `x86_jit`).
 ///
-/// Each `JitExecState` owns one `x86_jit.JitCache` (synchronized via `Shared<Mutex>`)
-/// and should be paired with a single `x86_exec.ExecEngine` / `JitArena`. The mutex
-/// is released before returning from `run_burst` so `HostCall` callbacks may safely
+/// Each `JitExecState` owns one `x86_jit.JitCache` and a lazily allocated
+/// `PROT_RW` `x86_jit_ext.IcTable` (synchronized via `Shared<Mutex>`) and should
+/// be paired with a single `x86_exec.ExecEngine` / `JitArena`. The mutex is
+/// released before returning from `run_burst` so `HostCall` callbacks may safely
 /// invoke re-entrant guest calls or `invalidate_code_range_jit` without deadlocking.
 ///
+/// # Correctness & Security Invariants
+///
+/// - **Strict W^X:** `IcTable` entries live strictly in `PROT_RW` memory; runtime
+///   indirect-branch updates never write to executable `MAP_JIT` pages. `IcTable`
+///   is invalidated/destroyed on `clear()` / `clear_cache()` / `destroy_jit()` /
+///   `code_gen` or `hooks_gen` change / `invalidate_range`, and unmapped when the
+///   last `JitRunnerLive` layer sharing the state exits.
+/// - **Indirect `call` `HostCall` safety (`W6-H3`):** when `hooks` is non-empty,
+///   direct calls to a registered host target are never compiled or cached, and
+///   indirect `call r/m64` uses probe-before-push `IcTable` dispatch (or steps
+///   via `x86_interp` when chaining/ext is disabled or `IcTable` is full). Host
+///   targets are never inserted into `IcTable`, so `[RSP - 8 .. RSP)` is never
+///   written before confirming a target is a non-host compiled guest block.
+/// - **7 legacy SSE bitwise ops (`xorps`/`xorpd`/`pxor`/`andps`/`andpd`/`orps`/
+///   `orpd`):** `x86_interp` currently permits unaligned memory operands on these
+///   7 ops (see `x86_interp/sse_ops.blood`). Their memory-operand forms remain on
+///   baseline `x86_jit` to match `x86_interp` with zero divergence and zero
+///   spurious bailouts, while register-register forms and all other SSE/SSE2 ops
+///   (including `movaps`/`movapd`/`movdqa`, `andnps`/`andnpd`/`pand`/`pandn`/
+///   `por`, and packed int/FP) compile through `x86_jit_ext` with strict 16-byte
+///   `#GP` alignment and `MXCSR` guards.
+///
 /// Call `engine.close_jit()` / `engine.destroy_jit()` before dropping the engine so
-/// cached block metadata is cleared prior to unmapping `JitArena`'s `MAP_JIT` slabs.
+/// cached block metadata and `IcTable` pages are cleared prior to unmapping
+/// `JitArena`'s `MAP_JIT` slabs.
 namespace x86_jit_exec
+
+/// Default number of polymorphic inline-cache sites allocated lazily in `PROT_RW`
+/// memory (`1024 * 4 * 16 B = 64 KiB`).
+pub const DEFAULT_IC_CAPACITY: u32 = 1024u32
 
 /// Direct-branch chaining policy for `JitExecState`.
 @repr(u8)
@@ -19,38 +50,130 @@ pub enum ChainingMode {
     Disabled
 }
 
+/// Extended `x86_jit_ext` emitter and W^X `IcTable` policy for `JitExecState`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtMode {
+    Enabled
+    Disabled
+}
+
+/// Cumulative `x86_jit_ext` block and W^X `IcTable` counters (64 bytes, `Copy`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct JitExtStats {
+    pub ext_blocks_compiled: u64 = 0u64
+    pub ext_block_hits: u64 = 0u64
+    pub ext_cached_blocks: u64 = 0u64
+    pub ic_sites_allocated: u64 = 0u64
+    pub ic_sites_live: u64 = 0u64
+    pub ic_updates: u64 = 0u64
+    pub ic_misses: u64 = 0u64
+    pub ic_invalidations: u64 = 0u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct IcSiteRecord {
+    site_id: u32
+    kind: x86_jit_ext.IcSiteKind
+    entry_rip: u64
+    insn_rip: u64
+}
+
 priv struct JitExecInner {
     cache: x86_jit.JitCache
     cfg: x86_jit.JitRunConfig
     totals: x86_exec.JitBurstStats
+    enable_ext: bool
+    ic_capacity: u32
+    // 0 or 1 lazily allocated `PROT_RW` inline-cache table (in-place mutable slot).
+    ic_table: Vec<x86_jit_ext.IcTable>
+    ic_dirty: bool
+    ic_table_reset_needed: bool
+    active_runners: u64
+    ext_block_rips: Map<u64, bool>
+    ext_block_list: Vec<u64>
+    guarded_ic_call_rips: Map<u64, bool>
+    guarded_ic_call_list: Vec<u64>
+    ic_site_by_id: Map<u32, IcSiteRecord>
+    ic_site_list: Vec<u32>
+    free_ic_sites: Vec<u32>
+    ext_blocks_compiled: u64
+    ext_block_hits: u64
+    ic_sites_allocated: u64
+    ic_updates: u64
+    ic_misses: u64
+    ic_invalidations: u64
     last_code_gen: u64
     last_hooks_gen: u64
+    last_hooks_len: u64
     hooks_gen_seen: bool
     code_gen_seen: bool
 }
 
-/// Inspectable linear handle holding the `x86_jit.JitCache` and cumulative counters
-/// shared with a `JitRunnerLive` layer. Call `destroy(move state)` (or move it into
+/// Inspectable linear handle holding the `x86_jit.JitCache`, lazily allocated
+/// `PROT_RW` `x86_jit_ext.IcTable`, and cumulative counters shared with a
+/// `JitRunnerLive` layer. Call `destroy(move state)` (or move it into
 /// `JitRunnerLive(move state)`) when finished.
 pub linear struct JitExecState {
     priv inner: std.sync.Shared<std.sync.Mutex<JitExecInner>>
 }
 
-/// Construct a `JitExecState` with default `JitRunConfig` and chaining enabled.
+/// Construct a `JitExecState` with default `JitRunConfig`, chaining enabled, and
+/// `x86_jit_ext` enabled.
 pub fn JitExecState.new() -> JitExecState {
     JitExecState.with_config(x86_jit.JitRunConfig.default(), .Enabled)
 }
 
-/// Construct a `JitExecState` with explicit `cfg` and direct-branch chaining policy.
+/// Construct a `JitExecState` with explicit `cfg` and direct-branch chaining policy
+/// (`x86_jit_ext` enabled by default).
 pub fn JitExecState.with_config(cfg: x86_jit.JitRunConfig, chaining: ChainingMode) -> JitExecState {
+    JitExecState.with_ext(cfg, chaining, .Enabled)
+}
+
+/// Construct a `JitExecState` with explicit `cfg`, chaining policy, and
+/// `x86_jit_ext` emitter / W^X inline-cache policy.
+pub fn JitExecState.with_ext(
+    cfg: x86_jit.JitRunConfig,
+    chaining: ChainingMode,
+    ext: ExtMode,
+) -> JitExecState {
+    state_with_ic_capacity(cfg, chaining, ext, DEFAULT_IC_CAPACITY)
+}
+
+priv fn state_with_ic_capacity(
+    cfg: x86_jit.JitRunConfig,
+    chaining: ChainingMode,
+    ext: ExtMode,
+    ic_capacity: u32,
+) -> JitExecState {
     let enable_chain = chaining == .Enabled
     JitExecState {
         inner: std.sync.Shared.new_mutex(JitExecInner {
             cache: x86_jit.JitCache.with_chaining(enable_chain)
             cfg
             totals: x86_exec.JitBurstStats.zero()
+            enable_ext: ext == .Enabled
+            ic_capacity
+            ic_table: []
+            ic_dirty: false
+            ic_table_reset_needed: false
+            active_runners: 0u64
+            ext_block_rips: Map.new()
+            ext_block_list: []
+            guarded_ic_call_rips: Map.new()
+            guarded_ic_call_list: []
+            ic_site_by_id: Map.new()
+            ic_site_list: []
+            free_ic_sites: []
+            ext_blocks_compiled: 0u64
+            ext_block_hits: 0u64
+            ic_sites_allocated: 0u64
+            ic_updates: 0u64
+            ic_misses: 0u64
+            ic_invalidations: 0u64
             last_code_gen: 0u64
             last_hooks_gen: 0u64
+            last_hooks_len: 0u64
             hooks_gen_seen: false
             code_gen_seen: false
         })
@@ -67,6 +190,22 @@ pub fn JitExecState.share(state: JitExecState) -> JitExecState {
 pub fn JitExecState.cache_stats(state: JitExecState) -> x86_jit.JitCacheStats {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.cache.stats()
+    }
+}
+
+/// Return a snapshot of cumulative `x86_jit_ext` and W^X `IcTable` counters.
+pub fn JitExecState.ext_stats(state: JitExecState) -> JitExtStats {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        JitExtStats {
+            ext_blocks_compiled: slot.ext_blocks_compiled
+            ext_block_hits: slot.ext_block_hits
+            ext_cached_blocks: slot.ext_block_list.len()
+            ic_sites_allocated: slot.ic_sites_allocated
+            ic_sites_live: slot.ic_site_list.len()
+            ic_updates: slot.ic_updates
+            ic_misses: slot.ic_misses
+            ic_invalidations: slot.ic_invalidations
+        }
     }
 }
 
@@ -91,10 +230,17 @@ pub fn JitExecState.contains_block(state: JitExecState, entry_rip: u64) -> bool 
     }
 }
 
-/// Discard all cached compiled-block metadata without touching `MAP_JIT` slabs.
+/// Discard all cached compiled-block metadata and mark any `PROT_RW` `IcTable`
+/// entries stale without touching `MAP_JIT` slabs (the backing `IcTable` is
+/// invalidated and released on the next `GuestMemSys` operation or via
+/// `JitRunner.clear_cache()`).
 pub fn JitExecState.clear(state: JitExecState) {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.cache.clear()
+        clear_meta_only(mut slot)
+        if !slot.ic_table.is_empty() {
+            slot.ic_dirty = true
+        }
     }
 }
 
@@ -105,13 +251,211 @@ pub fn JitExecState.destroy(move state: JitExecState) {
     std.sync.Shared.release_mutex(move inner)
 }
 
-priv fn destroy_state_step(move state: JitExecState) {
+priv fn runner_acquire(move state: JitExecState) -> JitExecState {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.active_runners += 1u64
+    }
+    state
+}
+
+priv fn destroy_ic_table_locked(mut slot: JitExecInner) needs { port_guest_mem.GuestMemSys } {
+    if slot.ic_table.is_empty() {
+        return
+    }
+    let keep_dirty = match (try slot.ic_table[0u64].invalidate_all()) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    match (try slot.ic_table[0u64].destroy()) {
+        .Ok(_) => {
+            slot.ic_table.clear()
+            slot.ic_dirty = keep_dirty && !slot.ic_table.is_empty()
+        }
+        .Err(_) => {
+            // `IcTable.destroy` marks the handle destroyed and clears its base
+            // before returning any `vm_free` error; drop it so no stale table
+            // pointer can ever be exposed.
+            slot.ic_table.clear()
+            slot.ic_dirty = false
+        }
+    }
+}
+
+priv fn runner_release_and_destroy(move state: JitExecState) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.active_runners > 0u64 {
+            slot.active_runners -= 1u64
+        }
+        if slot.active_runners == 0u64 && !slot.ic_table.is_empty() {
+            let had_live = !slot.ic_site_list.is_empty() || slot.ic_dirty
+            destroy_ic_table_locked(mut slot)
+            if had_live {
+                slot.ic_invalidations += 1u64
+            }
+            if !slot.cache.is_empty() && (had_live || !slot.guarded_ic_call_list.is_empty()) {
+                slot.ic_table_reset_needed = true
+            }
+            slot.ic_site_by_id = Map.new()
+            slot.ic_site_list.clear()
+            slot.free_ic_sites.clear()
+            slot.ic_dirty = false
+        }
+    }
     state.destroy()
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers & burst execution adapter
+// Internal helpers, `IcTable` lifecycle, and block compilation dispatch
 // ---------------------------------------------------------------------------
+
+priv fn clear_meta_only(mut slot: JitExecInner) {
+    slot.ext_block_rips = Map.new()
+    slot.ext_block_list.clear()
+    slot.guarded_ic_call_rips = Map.new()
+    slot.guarded_ic_call_list.clear()
+    slot.ic_site_by_id = Map.new()
+    slot.ic_site_list.clear()
+    slot.free_ic_sites.clear()
+}
+
+priv fn clear_locked_with_mem(
+    mut slot: JitExecInner,
+    count_ic_invalidation: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let had_ic = !slot.ic_table.is_empty() || !slot.ic_site_list.is_empty() || slot.ic_dirty
+    slot.cache.clear()
+    clear_meta_only(mut slot)
+    destroy_ic_table_locked(mut slot)
+    if count_ic_invalidation && had_ic {
+        slot.ic_invalidations += 1u64
+    }
+    slot.ic_dirty = false
+    slot.ic_table_reset_needed = false
+}
+
+priv fn clear_state_with_mem(state: JitExecState) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        clear_locked_with_mem(mut slot, true)
+    }
+}
+
+priv fn prune_evicted_metadata(mut slot: JitExecInner) needs { port_guest_mem.GuestMemSys } {
+    let new_ext_map: Map<u64, bool> = Map.new()
+    let new_ext_list: Vec<u64> = []
+    for erip in slot.ext_block_list {
+        if slot.cache.contains(erip) {
+            new_ext_map.insert(erip, true)
+            new_ext_list.push(erip)
+        }
+    }
+    slot.ext_block_rips = move new_ext_map
+    slot.ext_block_list = move new_ext_list
+
+    let new_guard_map: Map<u64, bool> = Map.new()
+    let new_guard_list: Vec<u64> = []
+    for erip in slot.guarded_ic_call_list {
+        if slot.cache.contains(erip) {
+            new_guard_map.insert(erip, true)
+            new_guard_list.push(erip)
+        }
+    }
+    slot.guarded_ic_call_rips = move new_guard_map
+    slot.guarded_ic_call_list = move new_guard_list
+
+    let new_ic_map: Map<u32, IcSiteRecord> = Map.new()
+    let new_ic_list: Vec<u32> = []
+    for sid in slot.ic_site_list {
+        if (try slot.ic_site_by_id.get(sid)) is .Ok(rec) {
+            if slot.cache.contains(rec.entry_rip) {
+                new_ic_map.insert(sid, rec)
+                new_ic_list.push(sid)
+            } else {
+                slot.free_ic_sites.push(sid)
+            }
+        }
+    }
+    slot.ic_site_by_id = move new_ic_map
+    slot.ic_site_list = move new_ic_list
+
+    if !slot.ic_table.is_empty() {
+        match (try slot.ic_table[0u64].invalidate_all()) {
+            .Ok(_) => {
+                slot.ic_invalidations += 1u64
+                slot.ic_dirty = false
+            }
+            .Err(_) => {
+                slot.ic_dirty = true
+            }
+        }
+    }
+}
+
+priv fn ic_base_addr(slot: JitExecInner) -> u64 {
+    if slot.ic_table.is_empty() || slot.ic_dirty {
+        0u64
+    } else {
+        slot.ic_table[0u64].base_addr()
+    }
+}
+
+priv fn has_ic_capacity(slot: JitExecInner) -> bool {
+    if slot.ic_capacity == 0u32 {
+        return false
+    }
+    if !slot.free_ic_sites.is_empty() {
+        return true
+    }
+    if slot.ic_table.is_empty() {
+        return true
+    }
+    !slot.ic_table[0u64].is_destroyed()
+        && slot.ic_table[0u64].allocated_sites() < slot.ic_table[0u64].capacity()
+}
+
+priv fn acquire_ic_site(
+    mut slot: JitExecInner,
+) -> Option<x86_jit_ext.IcSite> needs { port_guest_mem.GuestMemSys } {
+    if slot.ic_capacity == 0u32 {
+        return .None
+    }
+    if slot.ic_table.is_empty() {
+        let tbl = match move (try x86_jit_ext.IcTable.with_default_ways(slot.ic_capacity)) {
+            .Ok(t) => t
+            .Err(_) => return .None
+        }
+        slot.ic_table.push(move tbl)
+        slot.ic_dirty = false
+    }
+    if slot.ic_table[0u64].is_destroyed() {
+        return .None
+    }
+    if (try slot.free_ic_sites.pop()) is .Ok(id) {
+        let ways = slot.ic_table[0u64].ways()
+        let stride = ways.to_u64() * x86_jit_ext.IC_ENTRY_BYTES
+        return .Some(x86_jit_ext.IcSite {
+            id
+            byte_offset: id.to_u64() * stride
+            ways
+        })
+    }
+    match (try slot.ic_table[0u64].allocate_site()) {
+        .Ok(site) => .Some(site)
+        .Err(_) => .None
+    }
+}
+
+priv fn release_unused_ic_site(mut slot: JitExecInner, site: Option<x86_jit_ext.IcSite>) {
+    if site is .Some(s) {
+        slot.free_ic_sites.push(s.id)
+    }
+}
+
+priv fn lookup_ic_insn_rip(slot: JitExecInner, site_id: u32) -> u64 {
+    match (try slot.ic_site_by_id.get(site_id)) {
+        .Ok(rec) => rec.insn_rip
+        .Err(_) => 0u64
+    }
+}
 
 priv fn map_jit_err(err: x86_jit.JitError) -> x86_exec.ExecError {
     match err {
@@ -122,6 +466,252 @@ priv fn map_jit_err(err: x86_jit.JitError) -> x86_exec.ExecError {
         .EmptyBlock => .EmptyCode
         .InvalidOptions | .InvalidLinkIndex => .InvalidArgument
         .BlockNotEmitted | .BranchOutOfRange | .Bailout { .. } => .JitUnavailable
+    }
+}
+
+priv fn is_indirect_call(ins: x86_ir.DecodedInsn) -> bool {
+    if ins.mnemonic != .Call {
+        return false
+    }
+    if ins.op_count != 1u8 {
+        return true
+    }
+    let k = ins.op(0u8).kind
+    k != .NearBranch && k != .Imm
+}
+
+priv fn is_direct_host_call(ins: x86_ir.DecodedInsn, hooks: x86_exec.HookRegistry) -> bool {
+    if ins.mnemonic != .Call || ins.op_count != 1u8 {
+        return false
+    }
+    let op0 = ins.op(0u8)
+    (op0.kind == .NearBranch || op0.kind == .Imm) && op0.imm != 0u64 && hooks.is_host_target(op0.imm)
+}
+
+priv fn is_ic_cf(ins: x86_ir.DecodedInsn) -> bool {
+    match ins.mnemonic {
+        .Jmp | .Call => {
+            if ins.op_count != 1u8 {
+                return false
+            }
+            let k = ins.op(0u8).kind
+            k == .Reg || k == .Mem
+        }
+        .Ret => true
+        _ => false
+    }
+}
+
+/// The 7 legacy SSE bitwise ops whose memory-operand forms remain unaligned-tolerant
+/// in `x86_interp/sse_ops.blood` and `x86_jit/lower_sse.blood`.
+priv fn is_legacy_unaligned_bitwise_mem(ins: x86_ir.DecodedInsn) -> bool {
+    if ins.is_lock() || ins.op_count < 2u8 || ins.op(1u8).kind != .Mem {
+        return false
+    }
+    match ins.mnemonic {
+        .Xorps | .Xorpd | .Pxor | .Andps | .Andpd | .Orps | .Orpd => true
+        _ => false
+    }
+}
+
+priv fn is_ext_eligible(ins: x86_ir.DecodedInsn) -> bool {
+    x86_jit_ext.is_ext_mnemonic(ins) && !is_legacy_unaligned_bitwise_mem(ins)
+}
+
+/// Return `true` iff `ins` is either exclusively supported by `x86_jit_ext` or
+/// lowered with a strictly stronger implementation (`cmovcc` branchless `csel`).
+priv fn is_preferred_ext_insn(ins: x86_ir.DecodedInsn) -> bool {
+    if !is_ext_eligible(ins) {
+        return false
+    }
+    if ins.is_lock() {
+        return true
+    }
+    if !x86_interp.cmov_cond(ins.mnemonic).is_none() {
+        return true
+    }
+    match ins.mnemonic {
+        .Mov | .Bswap | .Movaps | .Movups
+        | .Xorps | .Xorpd | .Pxor | .Andps | .Andpd | .Orps | .Orpd
+        | .Jmp | .Call | .Ret => false
+        _ => true
+    }
+}
+
+/// Compute the prefix length of `slice` to pass to baseline `x86_jit`, stopping
+/// before branchless `cmovcc`, any indirect `call` while `has_hooks` is active,
+/// and any indirect `jmp`/`call`/`ret` when `use_ic` is enabled so `x86_jit_ext`
+/// owns those instructions.
+priv fn compute_baseline_limit(
+    slice: [x86_ir.DecodedInsn],
+    use_ic: bool,
+    has_hooks: bool,
+) -> u64 {
+    let m = slice.len()
+    let k: u64 = 0u64
+    while k < m {
+        let ins = slice[k]
+        if k > 0u64 {
+            if !ins.is_lock() && !x86_interp.cmov_cond(ins.mnemonic).is_none() {
+                break
+            }
+            if has_hooks && is_indirect_call(ins) {
+                break
+            }
+            if use_ic && is_ic_cf(ins) {
+                break
+            }
+        }
+        k += 1u64
+    }
+    k
+}
+
+priv enum SliceCompileResult {
+    Compiled {
+        block: x86_jit.CompiledBlock
+        is_ext: bool
+        ic_desc: Option<x86_jit_ext.IcSiteDesc>
+        is_guarded_call: bool
+    }
+    /// Step directly in `x86_interp` without incrementing `bailouts` (e.g.
+    /// indirect `call` while `hooks` is active and no `IcSite` is available).
+    StepInterp
+    Bailout
+    Error(x86_exec.ExecError)
+}
+
+priv fn emit_and_wrap_baseline(
+    move outcome: x86_jit.CompileOutcome,
+    mut arena: x86_exec.JitArena,
+) -> SliceCompileResult needs { port_guest_mem.GuestMemSys } {
+    match move outcome {
+        .Bailout { .. } => .Bailout
+        .Compiled(block) => {
+            if (try x86_jit.emit_block_to_arena(mut block, mut arena)) is .Err(e) {
+                return .Error(map_jit_err(e))
+            }
+            .Compiled {
+                block: move block
+                is_ext: false
+                ic_desc: .None
+                is_guarded_call: false
+            }
+        }
+    }
+}
+
+priv fn compile_slice_for_slot(
+    mut slot: JitExecInner,
+    slice: [x86_ir.DecodedInsn],
+    use_ic: bool,
+    has_hooks: bool,
+    eff_opts: x86_jit.JitOptions,
+    mut arena: x86_exec.JitArena,
+) -> SliceCompileResult needs { port_guest_mem.GuestMemSys } {
+    let m = slice.len()
+    if m == 0u64 {
+        return .Bailout
+    }
+    if !slot.enable_ext {
+        if has_hooks && is_indirect_call(slice[0u64]) {
+            return .StepInterp
+        }
+        let base_n = compute_baseline_limit(slice, false, has_hooks)
+        return match move (try x86_jit.compile_block_outcome(slice[0u64..base_n], eff_opts)) {
+            .Err(e) => .Error(map_jit_err(e))
+            .Ok(co) => emit_and_wrap_baseline(move co, mut arena)
+        }
+    }
+
+    let ext_prefix: u64 = 0u64
+    let has_preferred = false
+    while ext_prefix < m && is_ext_eligible(slice[ext_prefix]) {
+        if is_preferred_ext_insn(slice[ext_prefix]) {
+            has_preferred = true
+        }
+        ext_prefix += 1u64
+    }
+    let all_ext = ext_prefix == m
+    let try_ext_first = ext_prefix > 0u64
+        && (all_ext || has_preferred || (use_ic && is_ic_cf(slice[0u64])) || (has_hooks && is_indirect_call(slice[0u64])))
+
+    if try_ext_first {
+        let use_len = ext_prefix
+        let last_ext = slice[use_len - 1u64]
+        let wants_ic = use_ic && is_ic_cf(last_ext)
+        let alloc_site: Option<x86_jit_ext.IcSite> = if wants_ic {
+            acquire_ic_site(mut slot)
+        } else {
+            .None
+        }
+        let last_is_guarded_call = has_hooks && is_indirect_call(last_ext)
+        if last_is_guarded_call && alloc_site.is_none() {
+            if use_len == 1u64 {
+                return .StepInterp
+            }
+            use_len -= 1u64
+        }
+        let guard_call = has_hooks && is_indirect_call(slice[use_len - 1u64])
+        let ic_opts = x86_jit_ext.IcCompileOptions {
+            guard_indirect_call: guard_call
+            record_miss_site: alloc_site.is_some()
+        }
+        let ext_res = try x86_jit_ext.compile_ext_block_with_ic_guarded(
+            slice[0u64..use_len],
+            eff_opts,
+            alloc_site,
+            ic_opts,
+        )
+        match move ext_res {
+            .Err(e) => {
+                release_unused_ic_site(mut slot, alloc_site)
+                return .Error(map_jit_err(e))
+            }
+            .Ok(.Compiled(ext)) => {
+                let ic_desc: Option<x86_jit_ext.IcSiteDesc> = if ext.ic_sites.is_empty() {
+                    release_unused_ic_site(mut slot, alloc_site)
+                    .None
+                } else {
+                    .Some(ext.ic_sites[0u64])
+                }
+                let is_guarded = if ic_desc is .Some(d) {
+                    guard_call && d.kind == .IndirectCall
+                } else {
+                    false
+                }
+                let blk = move ext.block
+                if (try x86_jit.emit_block_to_arena(mut blk, mut arena)) is .Err(e) {
+                    if ic_desc is .Some(d) {
+                        slot.free_ic_sites.push(d.site_id)
+                    }
+                    return .Error(map_jit_err(e))
+                }
+                return .Compiled {
+                    block: move blk
+                    is_ext: true
+                    ic_desc
+                    is_guarded_call: is_guarded
+                }
+            }
+            .Ok(.Bailout { .. }) => {
+                release_unused_ic_site(mut slot, alloc_site)
+                // Never fall through to baseline `x86_jit` for an indirect `call`
+                // while host hooks are active (baseline pushes `return_rip` first).
+                if has_hooks && is_indirect_call(slice[0u64]) {
+                    return .StepInterp
+                }
+            }
+        }
+    }
+
+    if has_hooks && is_indirect_call(slice[0u64]) {
+        return .StepInterp
+    }
+    let base_n = compute_baseline_limit(slice, use_ic && has_ic_capacity(slot), has_hooks)
+    match move (try x86_jit.compile_block_outcome(slice[0u64..base_n], eff_opts)) {
+        .Err(e) => .Error(map_jit_err(e))
+        .Ok(co) => emit_and_wrap_baseline(move co, mut arena)
     }
 }
 
@@ -197,23 +787,30 @@ priv fn sync_generations(
     arena: x86_exec.JitArena,
     hooks: x86_exec.HookRegistry,
 ) needs { port_guest_mem.GuestMemSys } {
-    // Discard metadata if the engine's arena was closed or reset to zero slabs.
-    if (arena.is_closed() || arena.capacity_bytes() == 0u64) && !slot.cache.is_empty() {
-        slot.cache.clear()
+    if slot.ic_dirty || slot.ic_table_reset_needed {
+        clear_locked_with_mem(mut slot, true)
     }
-    // Discard stale metadata if legacy `invalidate_code_range` bumped `GLOBAL_SLOT_CODE_GEN`.
+    // Discard metadata and `IcTable` if the engine's arena was closed or reset to zero slabs.
+    if (arena.is_closed() || arena.capacity_bytes() == 0u64)
+        && (!slot.cache.is_empty() || !slot.ic_table.is_empty())
+    {
+        clear_locked_with_mem(mut slot, true)
+    }
+    // Discard stale metadata and `IcTable` if legacy `invalidate_code_range` bumped `GLOBAL_SLOT_CODE_GEN`.
     let cgen = x86_exec.code_gen()
     if slot.code_gen_seen && cgen != slot.last_code_gen {
-        slot.cache.clear()
+        clear_locked_with_mem(mut slot, true)
     }
     slot.last_code_gen = cgen
     slot.code_gen_seen = true
-    // Discard stale chained blocks if hooks were added or removed.
+    // Discard stale chained blocks and `IcTable` entries if hooks were added or removed.
     let hgen = hooks.generation()
-    if slot.hooks_gen_seen && hgen != slot.last_hooks_gen {
-        slot.cache.clear()
+    let hlen = hooks.len()
+    if slot.hooks_gen_seen && (hgen != slot.last_hooks_gen || hlen != slot.last_hooks_len) {
+        clear_locked_with_mem(mut slot, true)
     }
     slot.last_hooks_gen = hgen
+    slot.last_hooks_len = hlen
     slot.hooks_gen_seen = true
 }
 
@@ -224,6 +821,34 @@ priv fn outcome_stats(o: x86_exec.JitBurstOutcome) -> x86_exec.JitBurstStats {
         .DecodeErr { stats, .. } => stats
         .MemFault { stats, .. } => stats
         .Error { stats, .. } => stats
+    }
+}
+
+priv fn try_install_pending_ic(
+    mut slot: JitExecInner,
+    site_id: u32,
+    guest_rip: u64,
+    chain_addr: u64,
+    return_sentinel: u64,
+    hooks: x86_exec.HookRegistry,
+) needs { port_guest_mem.GuestMemSys } {
+    if guest_rip == 0u64
+        || guest_rip == return_sentinel
+        || guest_rip == x86_jit_ext.IC_EMPTY_GUEST_RIP
+        || chain_addr == 0u64
+        || (chain_addr & 3u64) != 0u64
+        || hooks.is_host_target(guest_rip)
+    {
+        return
+    }
+    if slot.ic_table.is_empty() || slot.ic_table[0u64].is_destroyed() {
+        return
+    }
+    if !slot.ic_site_by_id.contains(site_id) {
+        return
+    }
+    if (try slot.ic_table[0u64].update_site(site_id, guest_rip, chain_addr)) is .Ok(_) {
+        slot.ic_updates += 1u64
     }
 }
 
@@ -248,9 +873,13 @@ priv fn run_burst_locked(
     }
     let eff_opts = slot.cfg.opts
     eff_opts.tso = ctx.tso
+    eff_opts.emit_chain_slots = eff_opts.emit_chain_slots && slot.cache.enable_chaining
     if eff_opts.max_insns > slot.cfg.max_block_insns {
         eff_opts.max_insns = slot.cfg.max_block_insns
     }
+    let has_hooks = !hooks.is_empty()
+    let use_ic = slot.enable_ext && slot.cache.enable_chaining && slot.ic_capacity > 0u32
+    let pending_ic_site: Option<u32> = .None
 
     loop {
         if cpu.rip == ctx.return_sentinel {
@@ -266,27 +895,35 @@ priv fn run_burst_locked(
         let remaining = max_steps - stats.steps
 
         let host_addr: u64 = 0u64
+        let chain_addr: u64 = 0u64
         let blk_insns: u32 = 0u32
         let blk_static_host_call = false
+        let blk_unguarded_ind_call = false
         let found = false
         if slot.cache.lookup(rip) is .Some(blk) {
             host_addr = blk.host_addr
+            chain_addr = blk.chain_entry_addr()
             blk_insns = blk.insn_count
             blk_static_host_call = blk.exit_reason == .Call
                 && blk.branch_target != 0u64
                 && hooks.is_host_target(blk.branch_target)
+            blk_unguarded_ind_call = has_hooks
+                && blk.exit_reason == .Call
+                && blk.branch_target == 0u64
+                && !slot.guarded_ic_call_rips.contains(rip)
+            if slot.ext_block_rips.contains(rip) {
+                slot.ext_block_hits += 1u64
+            }
             found = true
         }
         if !found {
-            let compiled = try x86_jit.compile_from_guest_with_opts(
+            let insns = match move (try x86_jit.decode_guest_block(
                 rip,
-                slot.cfg.max_block_insns,
+                eff_opts.max_insns,
                 slot.cfg.max_block_bytes,
-                eff_opts,
                 mut decode_cache,
-                mut arena,
-            )
-            match move compiled {
+            )) {
+                .Ok(v) => v
                 .Err(.Decode(de)) => {
                     cpu.rip = rip
                     return .DecodeErr { rip, err: de, stats }
@@ -295,37 +932,134 @@ priv fn run_burst_locked(
                     cpu.rip = 0u64
                     return .NullRip { stats }
                 }
-                .Err(.Bailout { .. }) | .Ok(.Bailout { .. }) => {
+                .Err(e) => return .Error { err: map_jit_err(e), stats }
+            }
+            let n = insns.len()
+            if n == 0u64 {
+                pending_ic_site = .None
+                stats.bailouts += 1u64
+                if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    return done
+                }
+                continue
+            }
+            let compile_n = n
+            if has_hooks && is_direct_host_call(insns[compile_n - 1u64], hooks) {
+                if compile_n == 1u64 {
+                    pending_ic_site = .None
+                    if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                compile_n -= 1u64
+            }
+            let can_use_ic = use_ic && has_ic_capacity(slot)
+            if has_hooks && is_indirect_call(insns[compile_n - 1u64]) && !can_use_ic {
+                if compile_n == 1u64 {
+                    pending_ic_site = .None
+                    if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                compile_n -= 1u64
+            }
+            let compiled = compile_slice_for_slot(
+                mut slot,
+                insns.view_of()[0u64..compile_n],
+                use_ic,
+                has_hooks,
+                eff_opts,
+                mut arena,
+            )
+            match move compiled {
+                .Error(e) => return .Error { err: e, stats }
+                .StepInterp => {
+                    pending_ic_site = .None
+                    if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                .Bailout => {
+                    pending_ic_site = .None
                     stats.bailouts += 1u64
                     if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
                 }
-                .Err(e) => return .Error { err: map_jit_err(e), stats }
-                .Ok(.Compiled(blk)) => {
-                    host_addr = blk.host_addr
-                    blk_insns = blk.insn_count
-                    blk_static_host_call = blk.exit_reason == .Call
-                        && blk.branch_target != 0u64
-                        && hooks.is_host_target(blk.branch_target)
-                    if (try slot.cache.insert(move blk)) is .Err(e) {
+                .Compiled { block, is_ext, ic_desc, is_guarded_call } => {
+                    host_addr = block.host_addr
+                    chain_addr = block.chain_entry_addr()
+                    blk_insns = block.insn_count
+                    blk_static_host_call = block.exit_reason == .Call
+                        && block.branch_target != 0u64
+                        && hooks.is_host_target(block.branch_target)
+                    blk_unguarded_ind_call = has_hooks
+                        && block.exit_reason == .Call
+                        && block.branch_target == 0u64
+                        && !is_guarded_call
+                    if (try slot.cache.insert(move block)) is .Err(e) {
+                        if ic_desc is .Some(d) {
+                            slot.free_ic_sites.push(d.site_id)
+                        }
                         return .Error { err: map_jit_err(e), stats }
+                    }
+                    if is_ext {
+                        slot.ext_block_rips.insert(rip, true)
+                        slot.ext_block_list.push(rip)
+                        slot.ext_blocks_compiled += 1u64
+                    }
+                    if is_guarded_call {
+                        slot.guarded_ic_call_rips.insert(rip, true)
+                        slot.guarded_ic_call_list.push(rip)
+                    }
+                    if ic_desc is .Some(d) {
+                        slot.ic_site_by_id.insert(d.site_id, IcSiteRecord {
+                            site_id: d.site_id
+                            kind: d.kind
+                            entry_rip: rip
+                            insn_rip: d.insn_rip
+                        })
+                        slot.ic_site_list.push(d.site_id)
+                        slot.ic_sites_allocated += 1u64
                     }
                 }
             }
         }
 
+        if pending_ic_site is .Some(sid) {
+            pending_ic_site = .None
+            if use_ic && !blk_static_host_call && !blk_unguarded_ind_call {
+                try_install_pending_ic(mut slot, sid, rip, chain_addr, ctx.return_sentinel, hooks)
+            }
+        }
+
         // Fall back to `x86_interp.step_detail_with` for trailing steps shorter than
-        // the block and for direct calls targeting a host hook (preserving `[RSP - 8]`).
-        if host_addr == 0u64 || blk_insns == 0u32 || remaining < blk_insns.to_u64() || blk_static_host_call {
+        // the block and for any unguarded host-eligible `call` (preserving `[RSP - 8]`).
+        if host_addr == 0u64
+            || blk_insns == 0u32
+            || remaining < blk_insns.to_u64()
+            || blk_static_host_call
+            || blk_unguarded_ind_call
+        {
             if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 return done
             }
             continue
         }
 
-        let res = match (try x86_jit.exec_block_with_buf(host_addr, cpu_buf_addr, mut cpu, remaining)) {
+        let saved_ic = cpu.jx.ic_table
+        let saved_ctx_entry = cpu.jx.ctx_entry
+        cpu.jx.ic_table = if use_ic { ic_base_addr(slot) } else { 0u64 }
+        cpu.jx.ctx_entry = 0u64
+        let exec_res = try x86_jit.exec_block_with_buf(host_addr, cpu_buf_addr, mut cpu, remaining)
+        let missed_ic = cpu.jx.ctx_entry
+        cpu.jx.ic_table = saved_ic
+        cpu.jx.ctx_entry = saved_ctx_entry
+        let res = match exec_res {
             .Ok(r) => r
             .Err(e) => return .Error { err: map_jit_err(e), stats }
         }
@@ -334,7 +1068,12 @@ priv fn run_burst_locked(
         stats.jit_insns += res.insns_executed
 
         if res.reason == .Bailout || res.insns_executed == 0u64 {
-            stats.bailouts += 1u64
+            let is_guarded_call_miss = res.reason == .Bailout && missed_ic != 0u64
+            if is_guarded_call_miss {
+                slot.ic_misses += 1u64
+            } else {
+                stats.bailouts += 1u64
+            }
             if cpu.rip == ctx.return_sentinel {
                 return .Stopped { stop: .Returned, call_rip: 0u64, stats }
             }
@@ -343,6 +1082,9 @@ priv fn run_burst_locked(
             }
             if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 return done
+            }
+            if is_guarded_call_miss {
+                pending_ic_site = .Some((missed_ic - 1u64).to_u32())
             }
             continue
         }
@@ -354,6 +1096,9 @@ priv fn run_burst_locked(
             || res.reason == .IndirectBranch
             || res.reason == .CondBranch
         if is_xfer && hooks.is_host_target(cpu.rip) {
+            if missed_ic != 0u64 {
+                slot.ic_misses += 1u64
+            }
             let target = cpu.rip
             let rsp = cpu.gpr[x86_cpu.GPR_RSP]
             let ret_addr = match (try x86_interp.read_mem(rsp, 64u32, ctx.tso)) {
@@ -365,7 +1110,9 @@ priv fn run_burst_locked(
             }
             cpu.write_gpr(.RSP, rsp + 8u64)
             cpu.rip = ret_addr
-            let crip = if res.insns_executed == blk_insns.to_u64() {
+            let crip = if missed_ic != 0u64 {
+                lookup_ic_insn_rip(slot, (missed_ic - 1u64).to_u32())
+            } else if res.insns_executed == blk_insns.to_u64() {
                 recover_call_rip(decode_cache, rip, blk_insns)
             } else {
                 0u64
@@ -375,6 +1122,13 @@ priv fn run_burst_locked(
                 call_rip: crip
                 stats
             }
+        }
+
+        if missed_ic != 0u64
+            && (res.reason == .IndirectBranch || res.reason == .Call || res.reason == .Ret)
+        {
+            slot.ic_misses += 1u64
+            pending_ic_site = .Some((missed_ic - 1u64).to_u32())
         }
     }
 }
@@ -413,11 +1167,19 @@ priv fn invalidate_state_range(
     let res: (u64, Option<x86_exec.ExecError>) = std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.last_code_gen = x86_exec.code_gen()
         slot.code_gen_seen = true
+        if slot.ic_dirty || slot.ic_table_reset_needed {
+            clear_locked_with_mem(mut slot, true)
+        }
         if len == 0u64 || slot.cache.is_empty() {
             return (0u64, .None)
         }
         match (try slot.cache.invalidate_range(start, len)) {
-            .Ok(n) => (n, .None)
+            .Ok(n) => {
+                if n > 0u64 {
+                    prune_evicted_metadata(mut slot)
+                }
+                (n, .None)
+            }
             .Err(e) => (0u64, .Some(map_jit_err(e)))
         }
     }
@@ -427,6 +1189,53 @@ priv fn invalidate_state_range(
     res.0
 }
 
+// Private white-box inspection helpers used solely by `x86_jit_exec_tests.blood`.
+priv fn state_block_host_addr(state: JitExecState, entry_rip: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.cache.peek(entry_rip) is .Some(blk) {
+            .Some(blk.host_addr)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn state_is_ext_block(state: JitExecState, entry_rip: u64) -> bool {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.ext_block_rips.contains(entry_rip)
+    }
+}
+
+priv fn state_ic_table_allocated(state: JitExecState) -> bool {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        !slot.ic_table.is_empty() && !slot.ic_table[0u64].is_destroyed()
+    }
+}
+
+priv fn state_ic_contains_guest(
+    state: JitExecState,
+    guest_rip: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.ic_table.is_empty() || slot.ic_table[0u64].is_destroyed() || slot.ic_dirty {
+            return false
+        }
+        let ways = slot.ic_table[0u64].ways()
+        for sid in slot.ic_site_list {
+            let w: u32 = 0u32
+            while w < ways {
+                if (try slot.ic_table[0u64].read_slot(sid, w)) is .Ok(e) {
+                    if e.guest_rip == guest_rip && e.host_entry != x86_jit_ext.IC_EMPTY_HOST_ENTRY {
+                        return true
+                    }
+                }
+                w += 1u32
+            }
+        }
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public `x86_exec.JitRunner` layers
 // ---------------------------------------------------------------------------
@@ -434,7 +1243,8 @@ priv fn invalidate_state_range(
 /// Live `x86_exec.JitRunner` layer backed by a caller-supplied `JitExecState`
 /// handle (pass a `.share()` copy if inspecting counters while provided).
 pub layer JitRunnerLive(move state: JitExecState): x86_exec.JitRunner needs { port_guest_mem.GuestMemSys } {
-    defer destroy_state_step(move state)
+    let live: JitExecState = runner_acquire(move state)
+    defer runner_release_and_destroy(move live)
 
     fn is_enabled() -> bool {
         true
@@ -449,23 +1259,23 @@ pub layer JitRunnerLive(move state: JitExecState): x86_exec.JitRunner needs { po
         mut arena: x86_exec.JitArena,
         hooks: x86_exec.HookRegistry,
     ) -> x86_exec.JitBurstOutcome {
-        run_state_burst(state, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
+        run_state_burst(live, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
     }
 
     fn invalidate_range(start: u64, len: u64) -> u64 fails { x86_exec.ExecError } {
-        invalidate_state_range(state, start, len)?
+        invalidate_state_range(live, start, len)?
     }
 
     fn clear_cache() {
-        state.clear()
+        clear_state_with_mem(live)
     }
 }
 
 /// Convenience `x86_exec.JitRunner` layer owning a fresh default `JitExecState`
 /// for the duration of the enclosing `provide` scope.
 pub layer JitRunnerLive.Default: x86_exec.JitRunner needs { port_guest_mem.GuestMemSys } {
-    let state: JitExecState = JitExecState.new()
-    defer destroy_state_step(move state)
+    let live: JitExecState = runner_acquire(JitExecState.new())
+    defer runner_release_and_destroy(move live)
 
     fn is_enabled() -> bool {
         true
@@ -480,14 +1290,14 @@ pub layer JitRunnerLive.Default: x86_exec.JitRunner needs { port_guest_mem.Guest
         mut arena: x86_exec.JitArena,
         hooks: x86_exec.HookRegistry,
     ) -> x86_exec.JitBurstOutcome {
-        run_state_burst(state, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
+        run_state_burst(live, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
     }
 
     fn invalidate_range(start: u64, len: u64) -> u64 fails { x86_exec.ExecError } {
-        invalidate_state_range(state, start, len)?
+        invalidate_state_range(live, start, len)?
     }
 
     fn clear_cache() {
-        state.clear()
+        clear_state_with_mem(live)
     }
 }

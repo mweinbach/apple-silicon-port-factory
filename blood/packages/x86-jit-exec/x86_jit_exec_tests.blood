@@ -130,6 +130,27 @@ priv fn test_anchored_cb(pkt: u64) needs { port_guest_mem.GuestMemSys } {
 
 priv shareable extern service TestJitExecSyms {
     @c_symbol("aspf_jit_exec_test_cb") fn anchored_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_jit_exec_test_run_blk") fn run_blk() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+// Lock-free `@c_fn` trampoline invoking `(host_addr, cpu_buf_addr)` inside `port_signals.with_fault_trap`.
+@c_fn("aspf_jit_exec_test_run_blk")
+priv fn test_run_blk_tramp(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    let host_addr = port_guest_mem.GuestMemSys.rd_u64(pkt)
+    let cpu_buf = port_guest_mem.GuestMemSys.rd_u64(pkt + 8u64)
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0u64] = cpu_buf
+    let _ = try port_guest_mem.call_fenced(host_addr, mut frame)
+}
+
+priv fn ensure_jit_or_skip() -> bool needs { port_guest_mem.GuestMemSys, std.sys.Env, std.r#test.Asserts } {
+    let avail = x86_exec.jit_available()
+    let req_ext = std.sys.Env.var_non_empty("X86_JIT_EXT_REQUIRE_JIT") is .Some(v) && v != "0"
+    let req_ver = std.sys.Env.var_non_empty("X86_VERIFY_REQUIRE_JIT") is .Some(v) && v != "0"
+    if (req_ext || req_ver) && !avail {
+        std.r#test.fail_msg("JIT required by env gate, but x86_exec.jit_available() returned false")
+    }
+    avail
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +585,11 @@ test "parity mxcsr bailout x87 sse41 bailout and fault codes" {
             let (ew_lo, ew_hi) = pack_f32x4(11.0f32, 22.0f32, 33.0f32, 44.0f32)
             assert cj.xmm_get(0u8) == (ew_lo, ew_hi)
             assert cj.xmm_get(2u8) == (std.f64.to_bits(4.0f64), std.f64.to_bits(25.0f64))
-            assert eng_j.last_jit_stats().jit_insns > 0u64 && eng_j.last_jit_stats().bailouts == 2u64
+            // With `x86_jit_ext` wired in, `movaps`, `addps`, `movups`, `mulpd`, and `ret`
+            // all execute in JIT with zero bailouts!
+            assert eng_j.last_jit_stats().jit_insns == 5u64
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+            assert eng_j.last_jit_stats().bailouts == 0u64
 
             // Unaligned `addps xmm0, [rcx+1]` -> `EXCEPTION_ACCESS_VIOLATION` in both modes.
             let p_gp = code_pg + 0x60u64
@@ -789,5 +814,889 @@ test "parity self modifying code invalidation and destroy teardown" {
                 is .Returned { rax: 99u64, .. }
             assert obs_nc.cache_stats().links_patched == 0u64
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `x86_jit_ext`: bit-manip, branchless `cmovcc`, and `ExtMode.Disabled`
+// ---------------------------------------------------------------------------
+
+test "parity ext bitmanip and branchless cmovcc jit hits and ext mode toggle" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            // `bswap` (32/64)
+            let p_bswap = code_pg
+            port_guest_mem.write_from(p_bswap, [0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x0Fu8, 0xC8u8, 0xC3u8])? // mov rax, rcx; bswap rax; ret
+            let p_bswap32 = code_pg + 0x10u64
+            port_guest_mem.write_from(p_bswap32, [0x89u8, 0xC8u8, 0x0Fu8, 0xC8u8, 0xC3u8])? // mov eax, ecx; bswap eax; ret
+            // `popcnt`, `lzcnt`, `tzcnt` (32/64)
+            let p_pop = code_pg + 0x20u64
+            port_guest_mem.write_from(p_pop, [0xF3u8, 0x48u8, 0x0Fu8, 0xB8u8, 0xC1u8, 0xC3u8])?
+            let p_lz = code_pg + 0x30u64
+            port_guest_mem.write_from(p_lz, [0xF3u8, 0x48u8, 0x0Fu8, 0xBDu8, 0xC1u8, 0xC3u8])?
+            let p_tz = code_pg + 0x40u64
+            port_guest_mem.write_from(p_tz, [0xF3u8, 0x0Fu8, 0xBCu8, 0xC1u8, 0xC3u8])?
+            // `bsf` / `bsr` (non-zero and zero preserving dst)
+            let p_bsf = code_pg + 0x50u64
+            port_guest_mem.write_from(p_bsf, [0x0Fu8, 0xBCu8, 0xC1u8, 0xC3u8])?
+            let p_bsr = code_pg + 0x60u64
+            port_guest_mem.write_from(p_bsr, [0x0Fu8, 0xBDu8, 0xC1u8, 0xC3u8])?
+            // `bt`, `bts [rdx], 3`, `btr [rdx], 3`, `btc rcx, 0`
+            let p_bt = code_pg + 0x70u64
+            port_guest_mem.write_from(p_bt, [
+                0x48u8, 0x0Fu8, 0xBAu8, 0xE1u8, 0x05u8, // bt rcx, 5
+                0x48u8, 0x0Fu8, 0xBAu8, 0x2Au8, 0x03u8, // bts qword [rdx], 3
+                0x48u8, 0x0Fu8, 0xBAu8, 0xF9u8, 0x00u8, // btc rcx, 0
+                0x48u8, 0x89u8, 0xC8u8,                 // mov rax, rcx
+                0xC3u8,
+            ])?
+            // `rol`, `ror`, `shld`, `shrd`
+            let p_rot = code_pg + 0x90u64
+            port_guest_mem.write_from(p_rot, [
+                0x48u8, 0x89u8, 0xC8u8,             // mov rax, rcx
+                0xC1u8, 0xC0u8, 0x05u8,             // rol eax, 5
+                0x48u8, 0xC1u8, 0xC8u8, 0x0Du8,     // ror rax, 13
+                0x0Fu8, 0xA4u8, 0xD0u8, 0x04u8,     // shld eax, edx, 4
+                0x48u8, 0x0Fu8, 0xACu8, 0xD0u8, 0x07u8, // shrd rax, rdx, 7
+                0xC3u8,
+            ])?
+            // `cmove eax, edx` (taken and untaken 32-bit zero-extension!)
+            let p_cmov32 = code_pg + 0xB0u64
+            port_guest_mem.write_from(p_cmov32, [
+                0x48u8, 0x85u8, 0xC9u8, // test rcx, rcx
+                0x0Fu8, 0x44u8, 0xC2u8, // cmove eax, edx
+                0xC3u8,
+            ])?
+            // Mixed baseline + ext block: `add eax, 3; popcnt eax, eax; imul eax, eax, 5; cmovne eax, edx; ret`
+            let p_mix = code_pg + 0xD0u64
+            port_guest_mem.write_from(p_mix, [
+                0x83u8, 0xC0u8, 0x03u8,
+                0xF3u8, 0x0Fu8, 0xB8u8, 0xC0u8,
+                0x6Bu8, 0xC0u8, 0x05u8,
+                0x0Fu8, 0x45u8, 0xC2u8,
+                0xC3u8,
+            ])?
+
+            let progs: [u64; 11] = [p_bswap, p_bswap32, p_pop, p_lz, p_tz, p_bsf, p_bsr, p_bt, p_rot, p_cmov32, p_mix]
+            let inputs: [u64; 3] = [0u64, 0x0000_0000_0010_0020u64, 0x0123_4567_89AB_CDEFu64]
+            for prog in progs {
+                for v in inputs {
+                    let ci = x86_cpu.Cpu.new()
+                    let cj = x86_cpu.Cpu.new()
+                    ci.write_gpr(.RSP, rsp_top)
+                    cj.write_gpr(.RSP, rsp_top)
+                    ci.write_gpr(.RAX, 0xDEAD_BEEF_1234_5678u64)
+                    cj.write_gpr(.RAX, 0xDEAD_BEEF_1234_5678u64)
+                    let arg1 = if prog == p_bt { data_pg } else { 0xCAFE_BABE_9999_8888u64 }
+                    port_guest_mem.wr_u64(data_pg, 0x1010_2020u64)?
+                    let ri = eng_i.call_guest_no_hooks(mut ci, prog, x86_exec.GuestArgs.regs(v, arg1, 0u64, 0u64), 64u64)?
+                    let mi = port_guest_mem.rd_u64(data_pg)?
+                    port_guest_mem.wr_u64(data_pg, 0x1010_2020u64)?
+                    let rj = eng_j.call_guest_jit_no_hooks(mut cj, prog, x86_exec.GuestArgs.regs(v, arg1, 0u64, 0u64), 64u64)?
+                    let mj = port_guest_mem.rd_u64(data_pg)?
+                    assert ri == rj
+                    assert mi == mj
+                    assert_cpu_arch_eq(ci, cj)
+                    assert eng_j.last_jit_stats().jit_insns > 0u64
+                    assert eng_j.last_jit_stats().interp_insns == 0u64
+                    assert eng_j.last_jit_stats().bailouts == 0u64
+                }
+            }
+            // Explicit check: untaken `cmove eax, edx` zero-extended upper 32 bits of `RAX`.
+            let cz = x86_cpu.Cpu.new()
+            cz.write_gpr(.RSP, rsp_top)
+            cz.write_gpr(.RAX, 0xDEAD_BEEF_1234_5678u64)
+            let rz = eng_j.call_guest_jit_no_hooks(mut cz, p_cmov32, x86_exec.GuestArgs.regs(1u64, 0x7777u64, 0u64, 0u64), 32u64)?
+            assert rz is .Returned { rax: 0x0000_0000_1234_5678u64, .. }
+            assert state_is_ext_block(obs, p_cmov32 + 3u64)
+            assert state_is_ext_block(obs, p_pop)
+            assert state_is_ext_block(obs, p_mix + 3u64)
+
+            let es = obs.ext_stats()
+            assert es.ext_blocks_compiled >= 10u64
+            assert es.ext_block_hits >= 10u64
+            assert es.ext_cached_blocks >= 10u64
+        }
+
+        // `ExtMode.Disabled` compiles zero ext blocks and falls back cleanly on `popcnt`.
+        let st_off = JitExecState.with_ext(x86_jit.JitRunConfig.default(), .Enabled, .Disabled)
+        let obs_off = st_off.share()
+        defer { obs_off.destroy() }
+        provide { JitRunnerLive(move st_off) } {
+            let eng_off = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_off.destroy_jit() }
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, rsp_top)
+            let r = eng_off.call_guest_jit_no_hooks(mut cpu, code_pg + 0x20u64, x86_exec.GuestArgs.regs(0xF0F0u64, 0u64, 0u64, 0u64), 16u64)?
+            assert r is .Returned { rax: 8u64, .. }
+            assert eng_off.last_jit_stats().bailouts == 1u64
+            assert obs_off.ext_stats().ext_blocks_compiled == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fault-accurate untaken `cmovcc` memory load via `port_signals`
+// ---------------------------------------------------------------------------
+
+test "cmovcc with faulting memory operand faults even when condition is false" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv, port_signals.SignalSyms, TestJitExecSyms } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let ps = port_guest_mem.page_size()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (ok_pg, ok_len) = alloc_rw_page()?
+        let (scratch_pg, scratch_len) = alloc_rw_page()?
+        let none_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_NONE, false)?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(ok_pg, ok_len)
+            let _ = try port_guest_mem.vm_free(scratch_pg, scratch_len)
+            let _ = try port_guest_mem.vm_free(none_pg, ps)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+        port_guest_mem.wr_u64(ok_pg + 0x10u64, 0x9999_8888_7777_6666u64)?
+
+        // `cmove rax, [rcx]; ret` (4B + 1B)
+        let p_cmov = code_pg
+        port_guest_mem.write_from(p_cmov, [0x48u8, 0x0Fu8, 0x44u8, 0x01u8, 0xC3u8])?
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            // Warm-compile through `ExecEngine` / `JitExecState` with valid pointer (`ZF = 0`).
+            let cw = x86_cpu.Cpu.new()
+            cw.write_gpr(.RSP, rsp_top)
+            cw.write_gpr(.RAX, 0x1122_3344_5566_7788u64)
+            cw.zf = false
+            let rw = eng_j.call_guest_jit_no_hooks(mut cw, p_cmov, x86_exec.GuestArgs.regs(ok_pg + 0x10u64, 0u64, 0u64, 0u64), 16u64)?
+            assert rw is .Returned { rax: 0x1122_3344_5566_7788u64, .. }
+            assert state_is_ext_block(obs, p_cmov)
+            let .Some(host_addr) = state_block_host_addr(obs, p_cmov) else {
+                assert false
+                return
+            }
+
+            // Invoke the exact compiled block under `port_signals.with_fault_trap` with
+            // `ZF = false` (condition FALSE) and `RCX` pointing at `PROT_NONE`.
+            let was = port_signals.is_installed()
+            let _ = (try port_signals.install_altstack(0u64)).is_ok()
+            if !was {
+                port_signals.install()?
+            }
+            defer {
+                if !was {
+                    let _ = (try port_signals.restore()).is_ok()
+                }
+            }
+
+            let trap_addr = scratch_pg
+            let pkt_addr = scratch_pg + 0x400u64
+            let cpu_addr = scratch_pg + 0x800u64
+            let sentinel: u64 = 0xDEAD_0000_0000_1234u64
+            port_guest_mem.wr_u64(rsp_top, sentinel)?
+            let cf = x86_cpu.Cpu.new()
+            cf.rip = p_cmov
+            cf.zf = false
+            cf.write_gpr(.RSP, rsp_top)
+            cf.write_gpr(.RAX, 0x1122_3344_5566_7788u64)
+            cf.write_gpr(.RCX, none_pg + 0x10u64)
+            cf.jx.budget = 8i64
+            x86_exec.write_cpu_raw(cpu_addr, cf)?
+            port_guest_mem.wr_u64(pkt_addr, host_addr)?
+            port_guest_mem.wr_u64(pkt_addr + 8u64, cpu_addr)?
+
+            let guard = port_signals.with_fault_trap(
+                trap_addr,
+                port_signals.SIG_MASK_MEMORY,
+                TestJitExecSyms.run_blk(),
+                pkt_addr,
+            )?
+            assert guard is .Faulted(info)
+                && (info.sig == port_signals.SIGSEGV || info.sig == port_signals.SIGBUS)
+            let after = x86_exec.read_cpu_raw(cpu_addr)?
+            assert after.gpr[x86_cpu.GPR_RAX] == 0x1122_3344_5566_7788u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `x86_jit_ext`: NEON SSE/SSE2 packed int/FP, NaN/±0.0, MXCSR, alignment
+// ---------------------------------------------------------------------------
+
+test "parity ext neon sse2 packed int fp nan minmax mxcsr bailout and alignment" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        // Fill `data_pg` with deterministic pattern for aligned/unaligned loads.
+        for i in 0u64..16u64 {
+            let pat = 0x0102_0304_0506_0708u64 ^ std.u64.wrapping_mul(i, 0x1111_2222_3333_4444u64)
+            port_guest_mem.wr_u64(data_pg + i * 8u64, pat)?
+        }
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            // Packed int & SSE2 vector ops (all compiled by `x86_jit_ext` with 0 bailouts).
+            let p_int = code_pg
+            let cint: Vec<u8> = []
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0x6Fu8, 0x01u8])             // movdqa xmm0, [rcx]
+            push_bytes(mut cint, [0xF3u8, 0x0Fu8, 0x6Fu8, 0x49u8, 0x03u8])     // movdqu xmm1, [rcx+3]
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0xFEu8, 0xC1u8])             // paddd xmm0, xmm1
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0xFAu8, 0xC1u8])             // psubd xmm0, xmm1
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0xFCu8, 0xC1u8])             // paddb xmm0, xmm1
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0x70u8, 0xD0u8, 0x1Bu8])     // pshufd xmm2, xmm0, 0x1B
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0x76u8, 0xD1u8])             // pcmpeqd xmm2, xmm1
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0xDBu8, 0xC1u8])             // pand xmm0, xmm1
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0xDFu8, 0xC2u8])             // pandn xmm0, xmm2
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0xEBu8, 0xC1u8])             // por xmm0, xmm1
+            push_bytes(mut cint, [0x66u8, 0x0Fu8, 0xD7u8, 0xC0u8])             // pmovmskb eax, xmm0
+            push_bytes(mut cint, [0xC3u8])
+            port_guest_mem.write_from(p_int, cint.view_of())?
+
+            let ci = x86_cpu.Cpu.new()
+            let cj = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let ri = eng_i.call_guest_no_hooks(mut ci, p_int, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 64u64)?
+            let rj = eng_j.call_guest_jit_no_hooks(mut cj, p_int, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 64u64)?
+            assert ri == rj
+            assert_cpu_arch_eq(ci, cj)
+            assert eng_j.last_jit_stats().jit_insns == 12u64 && eng_j.last_jit_stats().bailouts == 0u64
+            assert state_is_ext_block(obs, p_int)
+
+            // `minps` / `maxps` / `minpd` / `maxpd` with `NaN` and `±0.0` (second-operand-wins).
+            let p_fp = code_pg + 0x80u64
+            port_guest_mem.write_from(p_fp, [
+                0x0Fu8, 0x5Du8, 0xC1u8, // minps xmm0, xmm1
+                0x0Fu8, 0x5Fu8, 0xD3u8, // maxps xmm2, xmm3
+                0xC3u8,
+            ])?
+            let pos0: u64 = 0x0000_0000u64
+            let neg0: u64 = 0x8000_0000u64
+            let snan: u64 = 0x7F80_0123u64
+            let one: u64 = 0x3F80_0000u64
+            let a_lo = pos0 | (neg0 << 32)
+            let a_hi = one | (snan << 32)
+            let b_lo = neg0 | (pos0 << 32)
+            let b_hi = snan | (one << 32)
+            let fargs = x86_exec.GuestArgs.empty()
+                .with_xmm(0u8, a_lo, a_hi)
+                .with_xmm(1u8, b_lo, b_hi)
+                .with_xmm(2u8, a_lo, a_hi)
+                .with_xmm(3u8, b_lo, b_hi)
+            ci.reset()
+            cj.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let fi = eng_i.call_guest_no_hooks(mut ci, p_fp, clone_args(fargs), 32u64)?
+            let fj = eng_j.call_guest_jit_no_hooks(mut cj, p_fp, fargs, 32u64)?
+            assert fi == fj
+            assert_cpu_arch_eq(ci, cj)
+            // Lane 0: min(+0,-0)=-0, lane 1: min(-0,+0)=+0, lane 2: min(1,sNaN)=sNaN, lane 3: min(sNaN,1)=1.
+            assert cj.xmm_get(0u8) == (b_lo, b_hi)
+            assert cj.xmm_get(2u8) == (b_lo, b_hi)
+            assert eng_j.last_jit_stats().jit_insns == 3u64 && eng_j.last_jit_stats().bailouts == 0u64
+
+            // Non-default `MXCSR` bailout on packed FP `addps`.
+            let p_mx = code_pg + 0xA0u64
+            port_guest_mem.write_from(p_mx, [0x0Fu8, 0x58u8, 0xC1u8, 0xC3u8])? // addps xmm0, xmm1; ret
+            let mx = x86_cpu.MXCSR_DEFAULT | (2u32 << 13) // round toward +inf
+            ci.reset()
+            cj.reset()
+            ci.set_mxcsr(mx)
+            cj.set_mxcsr(mx)
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let (m0l, m0h) = pack_f32x4(1.0f32, -1.0f32, 0.5f32, 2.0f32)
+            let (m1l, m1h) = pack_f32x4(1.0e-10f32, 1.0e-10f32, 1.0e-10f32, 1.0e-10f32)
+            let margs = x86_exec.GuestArgs.empty().with_xmm(0u8, m0l, m0h).with_xmm(1u8, m1l, m1h)
+            let mxi = eng_i.call_guest_no_hooks(mut ci, p_mx, clone_args(margs), 16u64)?
+            let mxj = eng_j.call_guest_jit_no_hooks(mut cj, p_mx, margs, 16u64)?
+            assert mxi == mxj
+            assert_cpu_arch_eq(ci, cj)
+            assert eng_j.last_jit_stats().bailouts >= 1u64
+            assert eng_j.last_jit_stats().interp_insns >= 1u64
+
+            // Unaligned `movaps xmm0, [rcx+1]` and `movdqa [rcx+8], xmm0` -> `#GP` (`EXCEPTION_ACCESS_VIOLATION`).
+            let p_un_movaps = code_pg + 0xB0u64
+            port_guest_mem.write_from(p_un_movaps, [0x0Fu8, 0x28u8, 0x41u8, 0x01u8, 0xC3u8])?
+            let p_un_movdqa = code_pg + 0xC0u64
+            port_guest_mem.write_from(p_un_movdqa, [0x66u8, 0x0Fu8, 0x7Fu8, 0x41u8, 0x08u8, 0xC3u8])?
+            for pu in [p_un_movaps, p_un_movdqa] {
+                ci.reset()
+                cj.reset()
+                ci.write_gpr(.RSP, rsp_top)
+                cj.write_gpr(.RSP, rsp_top)
+                let ui = eng_i.call_guest_no_hooks(mut ci, pu, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 16u64)?
+                let uj = eng_j.call_guest_jit_no_hooks(mut cj, pu, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 16u64)?
+                assert ui == uj
+                assert uj == .Fault { status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION, addr: 0u64, rip: pu, steps: 1u64 }
+                assert eng_j.last_jit_stats().bailouts >= 1u64
+            }
+
+            // 7 legacy SSE bitwise ops with unaligned memory operand stay on baseline `x86_jit`
+            // matching `x86_interp` with zero divergence and zero spurious bailouts.
+            let p_bw = code_pg + 0xD0u64
+            port_guest_mem.write_from(p_bw, [
+                0x0Fu8, 0x57u8, 0x41u8, 0x01u8,       // xorps xmm0, [rcx+1]
+                0x66u8, 0x0Fu8, 0x54u8, 0x41u8, 0x03u8, // andpd xmm0, [rcx+3]
+                0x0Fu8, 0x56u8, 0x41u8, 0x05u8,       // orps xmm0, [rcx+5]
+                0x66u8, 0x0Fu8, 0xEFu8, 0x41u8, 0x07u8, // pxor xmm0, [rcx+7]
+                0xC3u8,
+            ])?
+            ci.reset()
+            cj.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let bargs = x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64)
+                .with_xmm(0u8, 0xAAAA_5555_FFFF_0000u64, 0x1234_5678_9ABC_DEF0u64)
+            let bwi = eng_i.call_guest_no_hooks(mut ci, p_bw, clone_args(bargs), 32u64)?
+            let bwj = eng_j.call_guest_jit_no_hooks(mut cj, p_bw, bargs, 32u64)?
+            assert bwi == bwj
+            assert_cpu_arch_eq(ci, cj)
+            assert eng_j.last_jit_stats().bailouts == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `x86_jit_ext`: atomics (`xchg`, `lock *`, `cmpxchg16b` aligned/unaligned)
+// ---------------------------------------------------------------------------
+
+test "parity ext atomics xchg lock cmpxchg xadd alu and cmpxchg16b" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            // `xchg [rcx], rax`
+            let p_xchg = code_pg
+            port_guest_mem.write_from(p_xchg, [0x48u8, 0x87u8, 0x01u8, 0xC3u8])?
+            // `lock cmpxchg [rcx], rdx`
+            let p_cas = code_pg + 0x10u64
+            port_guest_mem.write_from(p_cas, [0xF0u8, 0x48u8, 0x0Fu8, 0xB1u8, 0x11u8, 0xC3u8])?
+            // `lock xadd [rcx], rdx`
+            let p_xadd = code_pg + 0x20u64
+            port_guest_mem.write_from(p_xadd, [0xF0u8, 0x48u8, 0x0Fu8, 0xC1u8, 0x11u8, 0xC3u8])?
+            // `lock add`/`sub`/`or`/`xor`/`and`/`inc`/`dec`/`bts`
+            let p_alu = code_pg + 0x30u64
+            port_guest_mem.write_from(p_alu, [
+                0xF0u8, 0x48u8, 0x83u8, 0x01u8, 0x07u8,
+                0xF0u8, 0x48u8, 0x83u8, 0x29u8, 0x03u8,
+                0xF0u8, 0x48u8, 0x83u8, 0x09u8, 0x40u8,
+                0xF0u8, 0x48u8, 0x83u8, 0x31u8, 0x05u8,
+                0xF0u8, 0x48u8, 0x83u8, 0x21u8, 0x3Fu8,
+                0xF0u8, 0x48u8, 0xFFu8, 0x01u8,
+                0xF0u8, 0x48u8, 0xFFu8, 0x09u8,
+                0xF0u8, 0x48u8, 0x0Fu8, 0xBAu8, 0x29u8, 0x05u8,
+                0xC3u8,
+            ])?
+
+            for prog in [p_xchg, p_cas, p_xadd, p_alu] {
+                for expected_rax in [0x100u64, 0x999u64] {
+                    let ci = x86_cpu.Cpu.new()
+                    let cj = x86_cpu.Cpu.new()
+                    ci.write_gpr(.RSP, rsp_top)
+                    cj.write_gpr(.RSP, rsp_top)
+                    ci.write_gpr(.RAX, expected_rax)
+                    cj.write_gpr(.RAX, expected_rax)
+                    port_guest_mem.wr_u64(data_pg, 0x100u64)?
+                    let ri = eng_i.call_guest_no_hooks(mut ci, prog, x86_exec.GuestArgs.regs(data_pg, 0x42u64, 0u64, 0u64), 32u64)?
+                    let mi = port_guest_mem.rd_u64(data_pg)?
+                    port_guest_mem.wr_u64(data_pg, 0x100u64)?
+                    let rj = eng_j.call_guest_jit_no_hooks(mut cj, prog, x86_exec.GuestArgs.regs(data_pg, 0x42u64, 0u64, 0u64), 32u64)?
+                    let mj = port_guest_mem.rd_u64(data_pg)?
+                    assert ri == rj
+                    assert mi == mj
+                    assert_cpu_arch_eq(ci, cj)
+                    assert eng_j.last_jit_stats().jit_insns > 0u64
+                    assert eng_j.last_jit_stats().bailouts == 0u64
+                    assert state_is_ext_block(obs, prog)
+                }
+            }
+
+            // `lock cmpxchg16b [rdi]` aligned (hit + miss).
+            let p_cx16 = code_pg + 0x70u64
+            port_guest_mem.write_from(p_cx16, [0xF0u8, 0x48u8, 0x0Fu8, 0xC7u8, 0x0Fu8, 0xC3u8])?
+            for exp_lo in [0x1111_2222_3333_4444u64, 0xBADu64] {
+                let ci = x86_cpu.Cpu.new()
+                let cj = x86_cpu.Cpu.new()
+                ci.write_gpr(.RSP, rsp_top)
+                cj.write_gpr(.RSP, rsp_top)
+                ci.write_gpr(.RDI, data_pg)
+                cj.write_gpr(.RDI, data_pg)
+                ci.write_gpr(.RAX, exp_lo)
+                cj.write_gpr(.RAX, exp_lo)
+                ci.write_gpr(.RBX, 0xAAAA_0000_0000_0001u64)
+                cj.write_gpr(.RBX, 0xAAAA_0000_0000_0001u64)
+                let cargs = x86_exec.GuestArgs.regs(0xBBBB_0000_0000_0002u64, 0x5555_6666_7777_8888u64, 0u64, 0u64)
+                port_guest_mem.wr_u64(data_pg, 0x1111_2222_3333_4444u64)?
+                port_guest_mem.wr_u64(data_pg + 8u64, 0x5555_6666_7777_8888u64)?
+                let ri = eng_i.call_guest_no_hooks(mut ci, p_cx16, clone_args(cargs), 16u64)?
+                let mi_lo = port_guest_mem.rd_u64(data_pg)?
+                let mi_hi = port_guest_mem.rd_u64(data_pg + 8u64)?
+                port_guest_mem.wr_u64(data_pg, 0x1111_2222_3333_4444u64)?
+                port_guest_mem.wr_u64(data_pg + 8u64, 0x5555_6666_7777_8888u64)?
+                let rj = eng_j.call_guest_jit_no_hooks(mut cj, p_cx16, cargs, 16u64)?
+                let mj_lo = port_guest_mem.rd_u64(data_pg)?
+                let mj_hi = port_guest_mem.rd_u64(data_pg + 8u64)?
+                assert ri == rj
+                assert mi_lo == mj_lo && mi_hi == mj_hi
+                assert_cpu_arch_eq(ci, cj)
+                assert eng_j.last_jit_stats().bailouts == 0u64
+                assert state_is_ext_block(obs, p_cx16)
+            }
+
+            // `lock cmpxchg16b [rdi]` unaligned (+8): `x86_jit_ext`'s 16-byte `#GP` alignment guard
+            // bails out cleanly (`bailouts >= 1`) to `x86_interp` (which currently completes via
+            // striped-mutex fallback, keeping 0 divergences). Also verify `ExtBailKind.AlignmentGp`
+            // is recorded by `x86_jit_ext` for the decoded instruction.
+            let ci = x86_cpu.Cpu.new()
+            let cj = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            ci.write_gpr(.RDI, data_pg + 8u64)
+            cj.write_gpr(.RDI, data_pg + 8u64)
+            ci.write_gpr(.RAX, 0x11u64)
+            cj.write_gpr(.RAX, 0x11u64)
+            ci.write_gpr(.RBX, 0x33u64)
+            cj.write_gpr(.RBX, 0x33u64)
+            let uargs = x86_exec.GuestArgs.regs(0x44u64, 0x22u64, 0u64, 0u64)
+            port_guest_mem.wr_u64(data_pg + 8u64, 0x11u64)?
+            port_guest_mem.wr_u64(data_pg + 16u64, 0x22u64)?
+            let ui = eng_i.call_guest_no_hooks(mut ci, p_cx16, clone_args(uargs), 16u64)?
+            port_guest_mem.wr_u64(data_pg + 8u64, 0x11u64)?
+            port_guest_mem.wr_u64(data_pg + 16u64, 0x22u64)?
+            let uj = eng_j.call_guest_jit_no_hooks(mut cj, p_cx16, uargs, 16u64)?
+            assert ui == uj
+            assert_cpu_arch_eq(ci, cj)
+            assert eng_j.last_jit_stats().bailouts >= 1u64
+            assert eng_j.last_jit_stats().interp_insns >= 1u64
+
+            let .Some(cx_ins) = eng_j.cache.peek(p_cx16) else {
+                assert false
+                return
+            }
+            let cx_copy = x86_exec.clone_decoded_insn(cx_ins)
+            assert x86_jit_ext.compile_ext_block_with_ic_site([move cx_copy], x86_jit.JitOptions.default(), .None)?
+                is .Compiled(cx_blk)
+                && cx_blk.bail_kinds.len() == 1u64
+                && cx_blk.bail_kinds[0u64] == .AlignmentGp
+
+            // Misaligned `lock add qword [rcx+3], 1` bails out cleanly to `x86_interp`.
+            let p_uadd = code_pg + 0x90u64
+            port_guest_mem.write_from(p_uadd, [0xF0u8, 0x48u8, 0x83u8, 0x41u8, 0x03u8, 0x01u8, 0xC3u8])?
+            ci.reset()
+            cj.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            port_guest_mem.wr_u64(data_pg + 3u64, 50u64)?
+            let uai = eng_i.call_guest_no_hooks(mut ci, p_uadd, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 16u64)?
+            port_guest_mem.wr_u64(data_pg + 3u64, 50u64)?
+            let uaj = eng_j.call_guest_jit_no_hooks(mut cj, p_uadd, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 16u64)?
+            assert uai == uaj
+            assert_cpu_arch_eq(ci, cj)
+            assert port_guest_mem.rd_u64(data_pg + 3u64)? == 51u64
+            assert eng_j.last_jit_stats().bailouts >= 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. W^X `IcTable` indirect call/ret, `HostCall` `[RSP - 8]` canary, IC full
+// ---------------------------------------------------------------------------
+
+test "indirect call hostcall preserves rsp minus 8 after warming guest ic and stays wx" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+        let hook_va: u64 = 0x7FFE_0020_0000u64
+        let canary: u64 = 0x5A5A_5A5A_5A5A_5A5Au64
+
+        // Caller: `sub rsp, 0x20 (4); mov rax, rcx (3); call rax (2); add rsp, 0x20 (4); ret (1)`
+        let caller = code_pg
+        let call_rip_va = caller + 7u64
+        port_guest_mem.write_from(caller, [
+            0x48u8, 0x83u8, 0xECu8, 0x20u8,
+            0x48u8, 0x89u8, 0xC8u8,
+            0xFFu8, 0xD0u8,
+            0x48u8, 0x83u8, 0xC4u8, 0x20u8,
+            0xC3u8,
+        ])?
+        let g1 = code_pg + 0x40u64
+        port_guest_mem.write_from(g1, [0xB8u8, 101u8, 0u8, 0u8, 0u8, 0xC3u8])? // mov eax, 101; ret
+        let g2 = code_pg + 0x60u64
+        port_guest_mem.write_from(g2, [0xB8u8, 202u8, 0u8, 0u8, 0u8, 0xC3u8])? // mov eax, 202; ret
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+        let _ = eng_i.hooks.register(hook_va, "t.dll", "host_fn", x86_exec.HOOK_FLAG_NONE)?
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+            let _ = eng_j.hooks.register(hook_va, "t.dll", "host_fn", x86_exec.HOOK_FLAG_NONE)?
+
+            // Warm up `call rax` -> `g1` twice (cold fills IC, warm hits IC in JIT with 0 interp!).
+            let cj = x86_cpu.Cpu.new()
+            cj.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit(mut cj, caller, x86_exec.GuestArgs.regs(g1, 0u64, 0u64, 0u64), 64u64) { _c, mut _cpu => .Return { rax: 0u64 } }?
+                is .Returned { rax: 101u64, .. }
+            assert state_ic_table_allocated(obs)
+            assert state_ic_contains_guest(obs, g1)
+
+            // Snapshot the compiled caller's guarded-call block words to prove W^X (zero RX writes).
+            // Baseline compiled `[sub rsp, 0x20; mov rax, rcx]` at `caller`, and `x86_jit_ext`
+            // compiled `[call rax]` at `call_rip_va` (`caller + 7`).
+            assert state_is_ext_block(obs, call_rip_va)
+            let .Some(call_blk_host) = state_block_host_addr(obs, call_rip_va) else {
+                assert false
+                return
+            }
+            let snap_words: [u32; 8] = [0u32; 8]
+            for wi in 0u64..8u64 {
+                snap_words[wi] = port_guest_mem.rd_u32(call_blk_host + wi * 4u64)?
+            }
+
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit(mut cj, caller, x86_exec.GuestArgs.regs(g1, 0u64, 0u64, 0u64), 64u64) { _c, mut _cpu => .Return { rax: 0u64 } }?
+                is .Returned { rax: 101u64, .. }
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+
+            // Warm up 2nd polymorphic target `g2` even though `sub rsp -> mov rax; call rax` is chained!
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit(mut cj, caller, x86_exec.GuestArgs.regs(g2, 0u64, 0u64, 0u64), 64u64) { _c, mut _cpu => .Return { rax: 0u64 } }?
+                is .Returned { rax: 202u64, .. }
+            assert state_ic_contains_guest(obs, g2)
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit(mut cj, caller, x86_exec.GuestArgs.regs(g2, 0u64, 0u64, 0u64), 64u64) { _c, mut _cpu => .Return { rax: 0u64 } }?
+                is .Returned { rax: 202u64, .. }
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+
+            // Confirm zero RX words changed on the guarded-call block when adding `g2` to `IcTable`.
+            for wi in 0u64..8u64 {
+                assert port_guest_mem.rd_u32(call_blk_host + wi * 4u64)? == snap_words[wi]
+            }
+
+            // Now call `hook_va` through the SAME warmed-up `call rax` site!
+            // `[RSP - 8]` MUST remain `0x5A5A_5A5A_5A5A_5A5A` and `hook_va` MUST NOT enter `IcTable`.
+            let canary_addr = rsp_top - 0x48u64 - 8u64
+            port_guest_mem.wr_u64(canary_addr, canary)?
+            let ci = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            let ri = eng_i.call_guest(mut ci, caller, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 64u64) { call, mut _cpu =>
+                assert call.target_va == hook_va
+                .Return { rax: 777u64 }
+            }?
+            assert port_guest_mem.rd_u64(canary_addr)? == canary
+
+            let saw_host = false
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let rj = eng_j.call_guest_jit(mut cj, caller, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 64u64) { call, mut cpu =>
+                assert call.target_va == hook_va
+                assert call.call_rip == call_rip_va
+                let below = (try port_guest_mem.rd_u64(cpu.read_gpr(.RSP) - 8u64)).unwrap_or(0u64)
+                assert below == canary
+                saw_host = true
+                .Return { rax: 777u64 }
+            }?
+            assert saw_host
+            assert ri == rj
+            assert_cpu_arch_eq(ci, cj)
+            assert port_guest_mem.rd_u64(canary_addr)? == canary
+            assert !state_ic_contains_guest(obs, hook_va)
+            assert cj.jx.ic_table == 0u64
+
+            // Registering a hook over previously-cached `g1` invalidates `IcTable` and preserves `[RSP - 8]`.
+            let _ = eng_j.hooks.register(g1, "t.dll", "hijack_g1", x86_exec.HOOK_FLAG_NONE)?
+            let inv_before = obs.ext_stats().ic_invalidations
+            port_guest_mem.wr_u64(canary_addr, canary)?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let rh = eng_j.call_guest_jit(mut cj, caller, x86_exec.GuestArgs.regs(g1, 0u64, 0u64, 0u64), 64u64) { call, mut cpu =>
+                assert call.target_va == g1
+                let below = (try port_guest_mem.rd_u64(cpu.read_gpr(.RSP) - 8u64)).unwrap_or(0u64)
+                assert below == canary
+                .Return { rax: 888u64 }
+            }?
+            assert rh is .Returned { rax: 888u64, .. }
+            assert obs.ext_stats().ic_invalidations > inv_before
+            assert port_guest_mem.rd_u64(canary_addr)? == canary
+            assert !state_ic_contains_guest(obs, g1)
+        }
+
+        // With `ic_capacity = 0` (no IC available) and hooks active, indirect `call` falls back
+        // to `x86_interp` and still leaves `[RSP - 8]` untouched.
+        let st_noic = state_with_ic_capacity(x86_jit.JitRunConfig.default(), .Enabled, .Enabled, 0u32)
+        provide { JitRunnerLive(move st_noic) } {
+            let eng_noic = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_noic.destroy_jit() }
+            let _ = eng_noic.hooks.register(hook_va, "t.dll", "host_fn", x86_exec.HOOK_FLAG_NONE)?
+            let canary_addr = rsp_top - 0x48u64 - 8u64
+            port_guest_mem.wr_u64(canary_addr, canary)?
+            let c0 = x86_cpu.Cpu.new()
+            c0.write_gpr(.RSP, rsp_top)
+            let r0 = eng_noic.call_guest_jit(mut c0, caller, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 64u64) { call, mut _cpu =>
+                assert call.target_va == hook_va
+                .Return { rax: 999u64 }
+            }?
+            assert r0 is .Returned { rax: 999u64, .. }
+            assert port_guest_mem.rd_u64(canary_addr)? == canary
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Mid-block `step_limit` and `code_gen` / `hooks_gen` / `clear` / `destroy`
+// ---------------------------------------------------------------------------
+
+test "ext midblock step limit and invalidation clear destroy drop ic cleanly" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        // 5-insn pure-ext block: `popcnt eax, ecx; addps xmm0, xmm1; paddd xmm2, xmm3; bswap eax; ret`.
+        let p_ext = code_pg
+        port_guest_mem.write_from(p_ext, [
+            0xF3u8, 0x0Fu8, 0xB8u8, 0xC1u8,
+            0x0Fu8, 0x58u8, 0xC1u8,
+            0x66u8, 0x0Fu8, 0xFEu8, 0xD3u8,
+            0x0Fu8, 0xC8u8,
+            0xC3u8,
+        ])?
+        // 4-insn mixed block: `add eax, 1; popcnt eax, eax; add eax, 2; ret`.
+        let p_mix = code_pg + 0x20u64
+        port_guest_mem.write_from(p_mix, [
+            0x83u8, 0xC0u8, 0x01u8,
+            0xF3u8, 0x0Fu8, 0xB8u8, 0xC0u8,
+            0x83u8, 0xC0u8, 0x02u8,
+            0xC3u8,
+        ])?
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+
+            let (f0l, f0h) = pack_f32x4(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+            let (f1l, f1h) = pack_f32x4(5.0f32, 6.0f32, 7.0f32, 8.0f32)
+            let args = x86_exec.GuestArgs.regs(0x0F0F_F0F0u64, 0u64, 0u64, 0u64)
+                .with_xmm(0u8, f0l, f0h)
+                .with_xmm(1u8, f1l, f1h)
+                .with_xmm(2u8, 0x10u64, 0x20u64)
+                .with_xmm(3u8, 0x01u64, 0x02u64)
+
+            // Warm both blocks first, then check every single mid-block `step_limit` `1..=5`.
+            for prog in [p_ext, p_mix] {
+                let cw = x86_cpu.Cpu.new()
+                cw.write_gpr(.RSP, rsp_top)
+                let _ = eng_j.call_guest_jit_no_hooks(mut cw, prog, clone_args(args), 32u64)?
+                for lim in [1u64, 2u64, 3u64, 4u64, 5u64] {
+                    let ci = x86_cpu.Cpu.new()
+                    let cj = x86_cpu.Cpu.new()
+                    ci.write_gpr(.RSP, rsp_top)
+                    cj.write_gpr(.RSP, rsp_top)
+                    ci.write_gpr(.RAX, 7u64)
+                    cj.write_gpr(.RAX, 7u64)
+                    let ri = eng_i.call_guest_no_hooks(mut ci, prog, clone_args(args), lim)?
+                    let rj = eng_j.call_guest_jit_no_hooks(mut cj, prog, clone_args(args), lim)?
+                    assert ri == rj
+                    assert_cpu_arch_eq(ci, cj)
+                    assert rj.steps() <= lim
+                }
+            }
+
+            // Invalidation of ext block + `IcTable` via range invalidation, `clear()`, and legacy `code_gen`.
+            let caller = code_pg + 0x40u64
+            let target = code_pg + 0x60u64
+            port_guest_mem.write_from(caller, [0x48u8, 0x89u8, 0xC8u8, 0xFFu8, 0xD0u8, 0xC3u8])?
+            port_guest_mem.write_from(target, [0xB8u8, 11u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit_no_hooks(mut c, caller, x86_exec.GuestArgs.regs(target, 0u64, 0u64, 0u64), 32u64)?
+                is .Returned { rax: 11u64, .. }
+            assert state_ic_contains_guest(obs, target)
+
+            // 1) `invalidate_code_range_jit` drops `target` and clears `IcTable`.
+            let inv0 = obs.ext_stats().ic_invalidations
+            port_guest_mem.wr_u8(target + 1u64, 22u8)?
+            let _ = eng_j.invalidate_code_range_jit(target, 5u64)?
+            assert !obs.contains_block(target)
+            assert !state_ic_contains_guest(obs, target)
+            assert obs.ext_stats().ic_invalidations > inv0
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit_no_hooks(mut c, caller, x86_exec.GuestArgs.regs(target, 0u64, 0u64, 0u64), 32u64)?
+                is .Returned { rax: 22u64, .. }
+            assert state_ic_contains_guest(obs, target)
+
+            // 2) `JitExecState.clear()` drops all cached ext blocks and marks `IcTable` stale
+            //    (evict only `DecodeCache` without calling `invalidate_code_range_jit` or bumping
+            //    `code_gen` so `obs.clear()` alone is responsible for dropping JIT + IC state).
+            obs.clear()
+            assert obs.cached_blocks() == 0u64
+            assert obs.ext_stats().ext_cached_blocks == 0u64
+            assert obs.ext_stats().ic_sites_live == 0u64
+            assert !state_ic_contains_guest(obs, target)
+            port_guest_mem.wr_u8(target + 1u64, 33u8)?
+            let _ = eng_j.cache.invalidate_range(target, 5u64)
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit_no_hooks(mut c, caller, x86_exec.GuestArgs.regs(target, 0u64, 0u64, 0u64), 32u64)?
+                is .Returned { rax: 33u64, .. }
+            assert state_ic_contains_guest(obs, target)
+
+            // 3) Legacy `invalidate_code_range` (`GLOBAL_SLOT_CODE_GEN`) drops cached blocks and `IcTable`.
+            let inv1 = obs.ext_stats().ic_invalidations
+            port_guest_mem.wr_u8(target + 1u64, 44u8)?
+            let _ = eng_j.invalidate_code_range(target, 5u64)
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit_no_hooks(mut c, caller, x86_exec.GuestArgs.regs(target, 0u64, 0u64, 0u64), 32u64)?
+                is .Returned { rax: 44u64, .. }
+            assert obs.ext_stats().ic_invalidations > inv1
+
+            // 4) `destroy_jit()` releases `IcTable` `PROT_RW` mapping immediately.
+            eng_j.destroy_jit()?
+            assert obs.cached_blocks() == 0u64
+            assert obs.ext_stats().ext_cached_blocks == 0u64
+            assert obs.ext_stats().ic_sites_live == 0u64
+            assert !state_ic_table_allocated(obs)
+        }
+
+        // 5) Exiting `JitRunnerLive` without calling `destroy_jit()` still unmaps `IcTable`
+        //    (zero `vm_alloc` leak), and re-providing the shared state runs cleanly.
+        let st2 = JitExecState.new()
+        let obs2 = st2.share()
+        defer { obs2.destroy() }
+        let target = code_pg + 0x60u64
+        provide { JitRunnerLive(move st2) } {
+            let eng2 = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng2.close() }
+            let c2 = x86_cpu.Cpu.new()
+            c2.write_gpr(.RSP, rsp_top)
+            assert eng2.call_guest_jit_no_hooks(mut c2, target, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 44u64, .. }
+            assert state_ic_table_allocated(obs2)
+        }
+        assert !state_ic_table_allocated(obs2)
+        provide { JitRunnerLive(obs2.share()) } {
+            let eng3 = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng3.destroy_jit() }
+            let c3 = x86_cpu.Cpu.new()
+            c3.write_gpr(.RSP, rsp_top)
+            assert eng3.call_guest_jit_no_hooks(mut c3, target, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 44u64, .. }
+        }
+        assert !state_ic_table_allocated(obs2)
     }
 }

@@ -73,6 +73,7 @@ priv const O_OF: u32 = x86_cpu.OFF_OF.to_u32()
 priv const O_PFV: u32 = x86_cpu.OFF_PFV.to_u32()
 priv const O_BUDGET: u32 = x86_cpu.OFF_BUDGET.to_u32()
 priv const O_TARGET: u32 = x86_cpu.OFF_TARGET.to_u32()
+priv const O_CTX_ENTRY: u32 = x86_cpu.OFF_CTX_ENTRY.to_u32()
 priv const O_MXCSR: u32 = x86_cpu.OFF_MXCSR.to_u32()
 priv const O_IC_TABLE: u32 = x86_cpu.OFF_IC_TABLE.to_u32()
 
@@ -205,7 +206,7 @@ pub fn ExtEmitter.try_emit_insn(
     ins: x86_ir.DecodedInsn,
     done_count: u32,
 ) -> ExtLowerStep {
-    lower_one_ext_insn(mut em, ins, done_count, ins.ip, false, .None)
+    lower_one_ext_insn(mut em, ins, done_count, ins.ip, false, .None, false, false)
 }
 
 /// Attempt to emit a single decoded instruction into `em`, wiring an indirect
@@ -216,7 +217,7 @@ pub fn ExtEmitter.try_emit_insn_with_ic(
     done_count: u32,
     ic_site: Option<IcSite>,
 ) -> ExtLowerStep {
-    lower_one_ext_insn(mut em, ins, done_count, ins.ip, false, ic_site)
+    lower_one_ext_insn(mut em, ins, done_count, ins.ip, false, ic_site, false, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -241,6 +242,19 @@ pub fn is_ext_mnemonic(ins: x86_ir.DecodedInsn) -> bool {
     is_ic_cf_mnemonic(ins)
 }
 
+/// Options controlling indirect-branch inline-cache emission for
+/// `compile_ext_block_with_ic_guarded` (2 bytes, `Copy`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct IcCompileOptions {
+    /// Probe `ic_site` *before* pushing `return_rip` below `RSP` on indirect
+    /// `call r/m64`, exiting cleanly with `BlockExitReason.Bailout` at the `call`
+    /// instruction RIP on miss so host-hook targets never touch `[RSP - 8 .. RSP)`.
+    pub guard_indirect_call: bool = false
+    /// On an inline-cache miss, store `site.id + 1` into `cpu.jx.ctx_entry` so the
+    /// caller can identify the missing site even after multi-block chaining.
+    pub record_miss_site: bool = false
+}
+
 /// Compile the longest supported prefix of `insns` using `x86_jit`'s ABI and
 /// return full `CompileExtOutcome` metadata (optionally wiring a trailing
 /// indirect `jmp`/`call`/`ret` terminator to `ic_site`).
@@ -248,6 +262,17 @@ pub fn compile_ext_block_with_ic_site(
     insns: [x86_ir.DecodedInsn],
     opts: x86_jit.JitOptions,
     ic_site: Option<IcSite>,
+) -> CompileExtOutcome fails { x86_jit.JitError } {
+    compile_ext_block_with_ic_guarded(insns, opts, ic_site, IcCompileOptions.default())?
+}
+
+/// Like `compile_ext_block_with_ic_site`, parameterized by `IcCompileOptions`
+/// (e.g. probe-before-push indirect `call` guard and miss-site recording).
+pub fn compile_ext_block_with_ic_guarded(
+    insns: [x86_ir.DecodedInsn],
+    opts: x86_jit.JitOptions,
+    ic_site: Option<IcSite>,
+    ic_opts: IcCompileOptions,
 ) -> CompileExtOutcome fails { x86_jit.JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
@@ -277,7 +302,16 @@ pub fn compile_ext_block_with_ic_site(
     let i: u64 = 0u64
     while i < n && count < opts.max_insns {
         let ins = insns[i]
-        let step = lower_one_ext_insn(mut em, ins, count, expected_rip, count > 0u32, ic_site)
+        let step = lower_one_ext_insn(
+            mut em,
+            ins,
+            count,
+            expected_rip,
+            count > 0u32,
+            ic_site,
+            ic_opts.guard_indirect_call,
+            ic_opts.record_miss_site,
+        )
         match step {
             .Continue => {
                 let ilen = ins.len.to_u32()
@@ -428,6 +462,8 @@ priv fn lower_one_ext_insn(
     expected_rip: u64,
     check_contiguous: bool,
     ic_site: Option<IcSite>,
+    guard_indirect_call: bool,
+    record_miss_site: bool,
 ) -> ExtLowerStep {
     if check_contiguous && ins.ip != expected_rip {
         return .Bailout(.NonContiguousInsn { expected: expected_rip, actual: ins.ip })
@@ -447,7 +483,7 @@ priv fn lower_one_ext_insn(
     if try_lower_neon_sse(mut em, ins, done_count) is .Some(step) {
         return step
     }
-    if try_lower_ic_cf(mut em, ins, done_count, ic_site) is .Some(step) {
+    if try_lower_ic_cf(mut em, ins, done_count, ic_site, guard_indirect_call, record_miss_site) is .Some(step) {
         return step
     }
     .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })

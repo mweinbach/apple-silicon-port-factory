@@ -392,8 +392,13 @@ pub fn IcTable.destroy(
 /// straight through to the instruction immediately following this probe.
 /// Clobbers `x1..x4` (and `x17` via `add_imm` if `site.byte_offset >= 16 MiB`).
 pub fn emit_ic_probe(mut asm: a64_encode.Asm, site: IcSite) {
+    let _ = emit_ic_probe_impl(mut asm, site, true)
+}
+
+priv fn emit_ic_probe_impl(mut asm: a64_encode.Asm, site: IcSite, br_inline: bool) -> Vec<u64> {
+    let hits: Vec<u64> = []
     if site.ways < IC_MIN_WAYS || site.ways > IC_MAX_WAYS {
-        return
+        return hits
     }
     asm.ldr(64u32, R_T1, R_CPU, O_IC_TABLE)
     let null_table = asm.cbz(true, R_T1)
@@ -415,13 +420,19 @@ pub fn emit_ic_probe(mut asm: a64_encode.Asm, site: IcSite) {
         asm.ldar(64u32, R_T4, R_T1)
         asm.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T4, R_T0, 0u32)
         let torn_rip = asm.bcond(a64_encode.NE)
-        asm.br(R_T3)
+        if br_inline {
+            asm.br(R_T3)
+        } else {
+            let hit = asm.b()
+            hits.push(hit)
+        }
         asm.bind(ne_rip)
         asm.bind(empty_host)
         asm.bind(torn_rip)
         w += 1u32
     }
     asm.bind(null_table)
+    hits
 }
 
 // ---------------------------------------------------------------------------
@@ -466,15 +477,24 @@ priv fn emit_push_return_rip(mut em: ExtEmitter, ret_rip: u64) {
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
 }
 
+priv fn emit_record_ic_miss(mut em: ExtEmitter, site: IcSite) {
+    em.asm.mov_imm(true, R_TMP, site.id.to_u64() + 1u64)
+    em.asm.str(64u32, R_TMP, R_CPU, O_CTX_ENTRY)
+}
+
 priv fn emit_optional_ic_dispatch(
     mut em: ExtEmitter,
     kind: IcSiteKind,
     insn_rip: u64,
     ic_site: Option<IcSite>,
+    record_miss_site: bool,
 ) {
     if ic_site is .Some(site) {
         let word_off = em.asm.pos()
         emit_ic_probe(mut em.asm, site)
+        if record_miss_site {
+            emit_record_ic_miss(mut em, site)
+        }
         if !em.asm.overflow() && word_off <= std.u32.MAX.to_u64() {
             em.ic_sites.push(IcSiteDesc {
                 site_id: site.id
@@ -492,6 +512,8 @@ priv fn try_lower_ic_cf(
     ins: x86_ir.DecodedInsn,
     done_count: u32,
     ic_site: Option<IcSite>,
+    guard_indirect_call: bool,
+    record_miss_site: bool,
 ) -> Option<ExtLowerStep> {
     match ins.mnemonic {
         .Jmp => {
@@ -507,7 +529,7 @@ priv fn try_lower_ic_cf(
             }
             emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
             emit_sub_budget(mut em, done_count + 1u32)
-            emit_optional_ic_dispatch(mut em, .IndirectJmp, ins.ip, ic_site)
+            emit_optional_ic_dispatch(mut em, .IndirectJmp, ins.ip, ic_site, record_miss_site)
             emit_dynamic_exit(mut em, .IndirectBranch)
             .Some(.Terminated { exit_reason: .IndirectBranch, next_rip: 0u64, branch_target: 0u64 })
         }
@@ -523,11 +545,54 @@ priv fn try_lower_ic_cf(
                 return .Some(.Bailout(r))
             }
             let ret_rip = ins.next_ip()
+            if guard_indirect_call {
+                let .Some(site) = ic_site else {
+                    return .Some(.Bailout(.UnsupportedBranchTarget))
+                }
+                // Resolve target before probing or touching `RSP` (`call [rsp+disp]`).
+                emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
+                let word_off = em.asm.pos()
+                let hit_jumps = emit_ic_probe_impl(mut em.asm, site, false)
+                if !em.asm.overflow() && word_off <= std.u32.MAX.to_u64() {
+                    em.ic_sites.push(IcSiteDesc {
+                        site_id: site.id
+                        kind: .IndirectCall
+                        insn_rip: ins.ip
+                        word_offset: word_off.to_u32()
+                        ways: site.ways
+                    })
+                }
+                // Miss (or `cpu.jx.ic_table == 0`): exit cleanly at `ins.ip` charging
+                // only `done_count` without writing `[RSP - 8 .. RSP)` or updating `RSP`.
+                if record_miss_site {
+                    emit_record_ic_miss(mut em, site)
+                }
+                emit_sub_budget(mut em, done_count)
+                em.asm.mov_imm(true, R_TMP, ins.ip)
+                em.asm.str(64u32, R_TMP, R_CPU, O_RIP)
+                em.asm.str(64u32, R_BUDGET, R_CPU, O_BUDGET)
+                em.asm.movz(false, R_T1, x86_jit.BlockExitReason.Bailout.to_u64().to_u32(), 0u32)
+                em.asm.str(64u32, R_T1, R_CPU, O_TARGET)
+                em.asm.movn(true, R_T0, 0u32, 0u32) // EXIT_BAILOUT
+                em.asm.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
+                em.asm.ret()
+
+                // Hit: `R_T3` holds a verified non-host target block's `chain_entry_addr()`.
+                // `emit_push_return_rip` and `emit_sub_budget` both preserve `R_T3`.
+                let hit_pos = em.asm.pos()
+                for hj in hit_jumps {
+                    em.asm.patch(hj, hit_pos)
+                }
+                emit_push_return_rip(mut em, ret_rip)
+                emit_sub_budget(mut em, done_count + 1u32)
+                em.asm.br(R_T3)
+                return .Some(.Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 })
+            }
             // Resolve target before pushing return RIP (`call [rsp+disp]`).
             emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
             emit_push_return_rip(mut em, ret_rip)
             emit_sub_budget(mut em, done_count + 1u32)
-            emit_optional_ic_dispatch(mut em, .IndirectCall, ins.ip, ic_site)
+            emit_optional_ic_dispatch(mut em, .IndirectCall, ins.ip, ic_site, record_miss_site)
             emit_dynamic_exit(mut em, .Call)
             .Some(.Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 })
         }
@@ -547,7 +612,7 @@ priv fn try_lower_ic_cf(
             em.asm.add_imm(true, R_T1, R_ADDR, 8i64 + imm.to_i64())
             emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
             emit_sub_budget(mut em, done_count + 1u32)
-            emit_optional_ic_dispatch(mut em, .Ret, ins.ip, ic_site)
+            emit_optional_ic_dispatch(mut em, .Ret, ins.ip, ic_site, record_miss_site)
             emit_dynamic_exit(mut em, .Ret)
             .Some(.Terminated { exit_reason: .Ret, next_rip: 0u64, branch_target: 0u64 })
         }
