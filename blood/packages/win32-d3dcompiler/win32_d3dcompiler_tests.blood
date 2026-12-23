@@ -1,0 +1,1066 @@
+/// Unit, ABI layout, unaligned-access, COM lifecycle, and fixture tests for `win32_d3dcompiler`.
+namespace win32_d3dcompiler
+
+priv const POISON_U64: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+priv const GUARD_BYTE: u8 = 0xCCu8
+
+// ---------------------------------------------------------------------------
+// Test helpers (scratch guest page, unaligned writers/readers, DXBC builders)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let raw_ps = port_guest_mem.page_size()
+    let ps = if raw_ps == 0 { 4096u64 } else { raw_ps }
+    let len = ps * pages
+    let va = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (va, len)
+}
+
+priv fn free_scratch(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+}
+
+priv fn write_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(va, raw, 16)
+}
+
+priv fn write_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = text
+    if raw.len() > 0 {
+        port_guest_mem.GuestMemSys.write_from(va, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(va, 4096)?
+}
+
+priv fn read_bytes(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out = Vec.zeroed_u8(len)
+    if len > 0 {
+        port_guest_mem.GuestMemSys.read_into(va, mut out.view_of_mut(), len)
+    }
+    out
+}
+
+priv fn call_vtable(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(this_va)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8)
+    dispatch_com_va(mut state, fn_va, Win64Args.from_host_call(this_va, a1, a2, a3, 0)) ?? POISON_U64
+}
+
+priv fn assert_guard_intact(base_va: u64, struct_size: u64, guard_len: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..guard_len {
+        assert port_guest_mem.GuestMemSys.rd_u8(base_va + struct_size + i) == GUARD_BYTE
+    }
+}
+
+priv fn build_sig_chunk(name: str, sem_idx: u32, sys_val: u32, comp_ty: u32, reg: u32, mask: u8, rw: u8) -> Vec<u8> {
+    let raw_name: [u8] = name
+    // 8-byte header + 1 * 24-byte entry = 32-byte prefix, then NUL-terminated name.
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(8u32)
+    buf.push_u32_le(32u32)
+    buf.push_u32_le(sem_idx)
+    buf.push_u32_le(sys_val)
+    buf.push_u32_le(comp_ty)
+    buf.push_u32_le(reg)
+    buf.push_byte(mask)
+    buf.push_byte(rw)
+    buf.push_u16_le(0u16)
+    buf.push_bytes(raw_name)
+    buf.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn build_synthetic_rdef() -> Vec<u8> fails { port_bytes.BytesError } {
+    let out = Vec.zeroed_u8(240)
+    // Header: 1 cbuffer @ 60, 1 resource binding @ 84, ps_5_0, flags=0x11, creator @ 180.
+    port_bytes.write_u32_le(mut out, 0, 1u32)?
+    port_bytes.write_u32_le(mut out, 4, 60u32)?
+    port_bytes.write_u32_le(mut out, 8, 1u32)?
+    port_bytes.write_u32_le(mut out, 12, 84u32)?
+    port_bytes.write_u32_le(mut out, 16, 0xFFFF_0500u32)?
+    port_bytes.write_u32_le(mut out, 20, 0x0000_0011u32)?
+    port_bytes.write_u32_le(mut out, 24, 180u32)?
+    out.copy_from_slice(28, b"RD11", 0, 4)
+    port_bytes.write_u32_le(mut out, 32, 60u32)?
+    port_bytes.write_u32_le(mut out, 36, 24u32)?
+    port_bytes.write_u32_le(mut out, 40, 40u32)?
+    port_bytes.write_u32_le(mut out, 44, 24u32)?
+    port_bytes.write_u32_le(mut out, 48, 16u32)?
+    port_bytes.write_u32_le(mut out, 52, 12u32)?
+    port_bytes.write_u32_le(mut out, 56, 40u32)?
+
+    // CBuffer: "FrameCB", 1 var @ 124, size=64, flags=1, cb_type=0.
+    port_bytes.write_u32_le(mut out, 60, 196u32)?
+    port_bytes.write_u32_le(mut out, 64, 1u32)?
+    port_bytes.write_u32_le(mut out, 68, 124u32)?
+    port_bytes.write_u32_le(mut out, 72, 64u32)?
+    port_bytes.write_u32_le(mut out, 76, 1u32)?
+    port_bytes.write_u32_le(mut out, 80, 0u32)?
+
+    // Resource binding: "g_albedo", type=2 (TEXTURE), ret=5 (FLOAT), dim=4 (TEX2D), samples=2, bp=3, bc=1, flags=0x4, space=2, id=9.
+    port_bytes.write_u32_le(mut out, 84, 208u32)?
+    port_bytes.write_u32_le(mut out, 88, 2u32)?
+    port_bytes.write_u32_le(mut out, 92, 5u32)?
+    port_bytes.write_u32_le(mut out, 96, 4u32)?
+    port_bytes.write_u32_le(mut out, 100, 2u32)?
+    port_bytes.write_u32_le(mut out, 104, 3u32)?
+    port_bytes.write_u32_le(mut out, 108, 1u32)?
+    port_bytes.write_u32_le(mut out, 112, 4u32)?
+    port_bytes.write_u32_le(mut out, 116, 2u32)?
+    port_bytes.write_u32_le(mut out, 120, 9u32)?
+
+    // Variable: "u_tint", start=16, size=16, flags=2, type @ 148.
+    port_bytes.write_u32_le(mut out, 124, 220u32)?
+    port_bytes.write_u32_le(mut out, 128, 16u32)?
+    port_bytes.write_u32_le(mut out, 132, 16u32)?
+    port_bytes.write_u32_le(mut out, 136, 2u32)?
+    port_bytes.write_u32_le(mut out, 140, 148u32)?
+    port_bytes.write_u32_le(mut out, 144, 0u32)?
+
+    // Type: float4.
+    port_bytes.write_u16_le(mut out, 148, 1u16)?
+    port_bytes.write_u16_le(mut out, 150, 3u16)?
+    port_bytes.write_u16_le(mut out, 152, 1u16)?
+    port_bytes.write_u16_le(mut out, 154, 4u16)?
+
+    out.copy_from_slice(180, b"clean-fxc\0", 0, 10)
+    out.copy_from_slice(196, b"FrameCB\0", 0, 8)
+    out.copy_from_slice(208, b"g_albedo\0", 0, 9)
+    out.copy_from_slice(220, b"u_tint\0", 0, 7)
+    out
+}
+
+priv fn build_sample_ps5(with_rdef: bool) -> Vec<u8> fails { dxbc_core.DxbcError, port_bytes.BytesError } {
+    // Minimal ps_5_0 program: type=0, major=5, minor=0 -> 0x0000_0050, 3 dwords, ret.
+    let code = std.bytes.Bytes.new()
+    code.push_u32_le(0x0000_0050u32)
+    code.push_u32_le(3u32)
+    code.push_u32_le(0x0100_003Eu32)
+
+    let stat = Vec.zeroed_u8(148)
+    port_bytes.write_u32_le(mut stat, 0, 19u32)? // instruction_count
+    port_bytes.write_u32_le(mut stat, 4, 6u32)? // temp_register_count
+    port_bytes.write_u32_le(mut stat, 16, 11u32)? // float_instruction_count
+    port_bytes.write_u32_le(mut stat, 136, 2u32)? // barrier_instructions
+    port_bytes.write_u32_le(mut stat, 140, 1u32)? // interlocked_instructions
+    port_bytes.write_u32_le(mut stat, 144, 3u32)? // texture_store_instructions
+
+    let isgn = build_sig_chunk("TEXCOORD", 1u32, 0u32, 3u32, 2u32, 0x03u8, 0x03u8)
+    let osgn = build_sig_chunk("SV_Target", 0u32, 64u32, 3u32, 0u32, 0x0Fu8, 0x00u8)
+    let sfi0 = std.bytes.Bytes.new()
+    // Bit 0 (doubles) + bit 33 (upper 32-bit half test for UINT64 GetRequiresFlags).
+    sfi0.push_u64_le(0x0000_0002_0000_0001u64)
+
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_SHEX, code.view_of())?
+    b.push(dxbc_core.FOURCC_STAT, stat.view_of())?
+    b.push(dxbc_core.FOURCC_ISGN, isgn.view_of())?
+    b.push(dxbc_core.FOURCC_OSGN, osgn.view_of())?
+    b.push(dxbc_core.FOURCC_SFI0, sfi0.view_of())?
+    if with_rdef {
+        let rdef = build_synthetic_rdef()?
+        b.push(dxbc_core.FOURCC_RDEF, rdef.view_of())?
+    }
+    b.finish()?
+}
+
+priv fn build_sample_cs5(x: u32, y: u32, z: u32) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    // Minimal cs_5_0 program: version 0x0005_0050, 7 dwords, dcl_thread_group (op 0x9B, len 4), ret.
+    let code = std.bytes.Bytes.new()
+    code.push_u32_le(0x0005_0050u32)
+    code.push_u32_le(7u32)
+    code.push_u32_le((4u32 << 24) | 0x9Bu32)
+    code.push_u32_le(x)
+    code.push_u32_le(y)
+    code.push_u32_le(z)
+    code.push_u32_le(0x0100_003Eu32)
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_SHEX, code.view_of())?
+    b.finish()?
+}
+
+priv fn build_raw_dx9_ps() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0xFFFF_0300u32)
+    b.push_u32_le(0x0000_FFFFu32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Vtable layout, ABI constants, and ID3DBlob lifecycle
+// ---------------------------------------------------------------------------
+
+test "vtable page exposes exact slot counts and seals read-only" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert ABI_VERSION == 1u32
+        assert DISPATCH_BASE == 0xFFFF_4433_4300_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert BLOB_VTABLE_SLOTS == 5
+        assert REFLECTION_VTABLE_SLOTS == 22
+        assert CBUFFER_VTABLE_SLOTS == 3
+        assert VARIABLE_VTABLE_SLOTS == 4
+        assert D3D11_SHADER_DESC_SIZE == 160
+        assert D3D11_SIGNATURE_PARAMETER_DESC_SIZE == 40
+        assert D3D11_SHADER_INPUT_BIND_DESC_SIZE == 40
+        assert D3D11_SHADER_BUFFER_DESC_SIZE == 24
+        assert D3D11_SHADER_VARIABLE_DESC_SIZE == 48
+
+        assert (try D3DCompilerState.with_dispatch_base(0, 16)) is .Err(.NullDispatchBase)
+        assert (try D3DCompilerState.with_dispatch_base(DISPATCH_BASE, 0)) is .Err(.ZeroDispatchStride)
+        assert (try D3DCompilerState.with_dispatch_base(std.u64.MAX - 16, 16)) is .Err(.DispatchOverflow)
+
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        assert state.is_vtable_sealed()
+
+        let ifaces: [ComInterface; 4] = [.Blob, .ShaderReflection, .ConstantBuffer, .Variable]
+        for iface in ifaces {
+            let vtbl = state.vtable_va(iface)
+            assert vtbl != 0
+            for slot in 0u64..iface.slot_count() {
+                let entry = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8)
+                let .Some(expected) = com_method_token(DISPATCH_BASE, DISPATCH_STRIDE, iface, slot) else {
+                    std.r#test.fail_msg("missing method token")
+                    return
+                }
+                assert entry == expected
+                assert decode_com_method_va(DISPATCH_BASE, DISPATCH_STRIDE, entry) == .Some((iface, slot))
+                assert decode_com_method_va(DISPATCH_BASE, DISPATCH_STRIDE, entry + 1).is_none()
+            }
+            // One slot past the end must not decode.
+            assert com_method_token(DISPATCH_BASE, DISPATCH_STRIDE, iface, iface.slot_count()).is_none()
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(state.invalid_cbuffer_va()) == state.vtable_va(.ConstantBuffer)
+        assert port_guest_mem.GuestMemSys.rd_u64(state.invalid_variable_va()) == state.vtable_va(.Variable)
+    }
+}
+
+test "d3dcreateblob lifecycle qi refcount zero-init and stale rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(1)?
+        defer free_scratch(scratch, scratch_len)
+
+        let pp_blob = scratch + 0x00
+        let pp_qi = scratch + 0x08
+        let iid_buf = scratch + 0x20
+
+        // Null / overflow / absurd size validation.
+        assert d3d_create_blob(mut state, 16, 0) == E_INVALIDARG
+        assert d3d_create_blob(mut state, 16, std.u64.MAX - 2) == E_INVALIDARG
+        port_guest_mem.GuestMemSys.wr_u64(pp_blob, POISON_U64)
+        assert d3d_create_blob(mut state, MAX_BLOB_BYTES + 1, pp_blob) == E_OUTOFMEMORY
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_blob) == 0u64
+
+        // Allocate 64-byte blob and confirm zero-initialized via vtable calls.
+        assert d3d_create_blob(mut state, 64, pp_blob) == S_OK
+        let blob_va = port_guest_mem.GuestMemSys.rd_u64(pp_blob)
+        assert blob_va != 0
+        assert state.live_blob_count() == 1
+        let .Some(h0) = state.blob_handle(blob_va) else {
+            std.r#test.fail_msg("expected live blob handle")
+            return
+        }
+        assert state.is_blob_handle_live(h0)
+        assert port_guest_mem.GuestMemSys.rd_u64(blob_va) == state.vtable_va(.Blob)
+
+        let buf_ptr = call_vtable(mut state, blob_va, BLOB_SLOT_GET_BUFFER_POINTER, 0, 0, 0)
+        let buf_sz = call_vtable(mut state, blob_va, BLOB_SLOT_GET_BUFFER_SIZE, 0, 0, 0)
+        assert buf_ptr != 0
+        assert buf_sz == 64
+        for i in 0u64..64u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(buf_ptr + i) == 0u8
+        }
+
+        // Write and read back through the guest payload VA.
+        port_guest_mem.GuestMemSys.fill(buf_ptr, 0xA5u8, 64)
+        assert port_guest_mem.GuestMemSys.rd_u8(buf_ptr + 63) == 0xA5u8
+
+        // QueryInterface: IID_IUnknown, IID_ID3DBlob, unknown IID, null args.
+        write_guid(iid_buf, IID_IUnknown)
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_QUERY_INTERFACE, iid_buf, pp_qi, 0) == hresult_to_rax(S_OK)
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_qi) == blob_va
+
+        write_guid(iid_buf, IID_ID3DBlob)
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_QUERY_INTERFACE, iid_buf, pp_qi, 0) == hresult_to_rax(S_OK)
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_qi) == blob_va
+
+        write_guid(iid_buf, IID_ID3D11ShaderReflection)
+        port_guest_mem.GuestMemSys.wr_u64(pp_qi, POISON_U64)
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_QUERY_INTERFACE, iid_buf, pp_qi, 0) == hresult_to_rax(E_NOINTERFACE)
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_qi) == 0u64
+
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_QUERY_INTERFACE, iid_buf, 0, 0) == hresult_to_rax(E_POINTER)
+        port_guest_mem.GuestMemSys.wr_u64(pp_qi, POISON_U64)
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_QUERY_INTERFACE, 0, pp_qi, 0) == hresult_to_rax(E_POINTER)
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_qi) == 0u64
+
+        // Refcount is currently 3 (create + 2 QI); AddRef -> 4, Release 3 -> 2 -> 1 -> 0.
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_ADD_REF, 0, 0, 0) == 4
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_RELEASE, 0, 0, 0) == 3
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_RELEASE, 0, 0, 0) == 2
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_RELEASE, 0, 0, 0) == 1
+        assert state.live_blob_count() == 1
+        assert call_vtable(mut state, blob_va, BLOB_SLOT_RELEASE, 0, 0, 0) == 0
+        assert state.live_blob_count() == 0
+        assert state.heap_stats().live_blocks == 0
+        assert !state.is_blob_handle_live(h0)
+        assert state.blob_handle(blob_va).is_none()
+
+        // Stale blob VA is rejected cleanly across all methods.
+        assert blob_get_buffer_pointer(state, blob_va) == 0
+        assert blob_get_buffer_size(state, blob_va) == 0
+        assert blob_add_ref(mut state, blob_va) == 0u32
+        assert blob_release(mut state, blob_va) == 0u32
+        port_guest_mem.GuestMemSys.wr_u64(pp_qi, POISON_U64)
+        write_guid(iid_buf, IID_IUnknown)
+        assert blob_query_interface(mut state, blob_va, iid_buf, pp_qi) == E_INVALIDARG
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_qi) == 0u64
+
+        // Re-allocating reuses the slot with incremented generation AND fresh zeroed payload.
+        assert d3d_create_blob(mut state, 64, pp_blob) == S_OK
+        let blob2_va = port_guest_mem.GuestMemSys.rd_u64(pp_blob)
+        let .Some(h1) = state.blob_handle(blob2_va) else {
+            std.r#test.fail_msg("expected second blob handle")
+            return
+        }
+        assert h1.index == h0.index
+        assert h1.generation == h0.generation + 1u32
+        assert !state.is_blob_handle_live(h0)
+        let buf2_ptr = blob_get_buffer_pointer(state, blob2_va)
+        for i in 0u64..64u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(buf2_ptr + i) == 0u8
+        }
+        assert blob_release(mut state, blob2_va) == 0u32
+
+        // Zero-length blob succeeds with size 0 and frees cleanly.
+        assert d3d_create_blob(mut state, 0, pp_blob) == S_OK
+        let zero_va = port_guest_mem.GuestMemSys.rd_u64(pp_blob)
+        assert blob_get_buffer_size(state, zero_va) == 0
+        assert blob_get_buffer_pointer(state, zero_va) != 0
+        assert blob_release(mut state, zero_va) == 0u32
+        assert state.heap_stats().live_blocks == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Blob part set/get/strip & unaligned +1 guest memory via dispatch_va
+// ---------------------------------------------------------------------------
+
+test "blob parts set get strip and signature helpers round trip on unaligned addresses" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(2)?
+        defer free_scratch(scratch, scratch_len)
+
+        let base_dxbc = build_sample_ps5(false)?
+        // Deliberately use odd (+1) guest VAs for buffers, out pointers, and stack frame.
+        let src_va = scratch + 0x001
+        port_guest_mem.GuestMemSys.write_from(src_va, base_dxbc.view_of(), base_dxbc.len())
+        let priv_va = scratch + 0x803
+        let priv_tag: [u8; 10] = b"tag-alpha!"
+        port_guest_mem.GuestMemSys.write_from(priv_va, priv_tag, 10)
+        let pp_out = scratch + 0x901
+        let rsp = scratch + 0xA05
+
+        // D3DSetBlobPart via dispatch_va: 7 args -> data_va @ [rsp+0x20], data_size @ [rsp+0x28], pp_new @ [rsp+0x30].
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, priv_va)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 10)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, pp_out)
+        let .Some(set_tok) = export_token(EXP_D3D_SET_BLOB_PART) else {
+            std.r#test.fail_msg("missing set token")
+            return
+        }
+        let set_args = Win64Args.from_host_call(
+            src_va,
+            base_dxbc.len(),
+            shader_tools.D3DBlobPart.PrivateData.to_raw().to_u64(),
+            0,
+            rsp,
+        )
+        assert dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, set_tok, set_args) == .Some(hresult_to_rax(S_OK))
+        let with_priv_blob = port_guest_mem.GuestMemSys.rd_u64(pp_out)
+        let with_priv_ptr = blob_get_buffer_pointer(state, with_priv_blob)
+        let with_priv_sz = blob_get_buffer_size(state, with_priv_blob)
+        let with_priv_bytes = read_bytes(with_priv_ptr, with_priv_sz)
+        assert dxbc_core.verify_checksum(with_priv_bytes.view_of())
+
+        // D3DGetBlobPart via dispatch_va: 5 args -> pp_part @ [rsp+0x20].
+        let pp_got = scratch + 0x909
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, pp_got)
+        let .Some(get_tok) = export_token(EXP_D3D_GET_BLOB_PART) else {
+            std.r#test.fail_msg("missing get token")
+            return
+        }
+        let get_args = Win64Args.from_host_call(
+            with_priv_ptr,
+            with_priv_sz,
+            shader_tools.D3DBlobPart.PrivateData.to_raw().to_u64(),
+            0,
+            rsp,
+        )
+        assert dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, get_tok, get_args) == .Some(hresult_to_rax(S_OK))
+        let got_blob = port_guest_mem.GuestMemSys.rd_u64(pp_got)
+        assert blob_get_buffer_size(state, got_blob) == 10
+        assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, got_blob), 10).view_of(), priv_tag)
+        assert blob_release(mut state, got_blob) == 0u32
+
+        // Overwrite existing private data with D3DSetBlobPart, plus debug info.
+        let dbg_va = scratch + 0x821
+        port_guest_mem.GuestMemSys.write_from(dbg_va, b"DBG!", 4)
+        let pp_dbg_shader = scratch + 0x911
+        assert d3d_set_blob_part(
+            mut state,
+            with_priv_ptr,
+            with_priv_sz,
+            shader_tools.D3DBlobPart.PrivateData.to_raw(),
+            0u32,
+            priv_va,
+            3,
+            pp_dbg_shader,
+        ) == S_OK
+        let replaced_blob = port_guest_mem.GuestMemSys.rd_u64(pp_dbg_shader)
+        assert blob_release(mut state, with_priv_blob) == 0u32
+        assert d3d_set_blob_part(
+            mut state,
+            blob_get_buffer_pointer(state, replaced_blob),
+            blob_get_buffer_size(state, replaced_blob),
+            shader_tools.D3DBlobPart.DebugInfo.to_raw(),
+            0u32,
+            dbg_va,
+            4,
+            pp_dbg_shader,
+        ) == S_OK
+        let full_blob = port_guest_mem.GuestMemSys.rd_u64(pp_dbg_shader)
+        assert blob_release(mut state, replaced_blob) == 0u32
+        let full_ptr = blob_get_buffer_pointer(state, full_blob)
+        let full_sz = blob_get_buffer_size(state, full_blob)
+
+        // Convenience helpers: debug info and input/output/both signatures.
+        assert d3d_get_debug_info(mut state, full_ptr, full_sz, pp_got) == S_OK
+        let dbg_blob = port_guest_mem.GuestMemSys.rd_u64(pp_got)
+        assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, dbg_blob), 4).view_of(), b"DBG!")
+        assert blob_release(mut state, dbg_blob) == 0u32
+
+        assert d3d_get_input_signature_blob(mut state, full_ptr, full_sz, pp_got) == S_OK
+        let isgn_blob = port_guest_mem.GuestMemSys.rd_u64(pp_got)
+        assert dxbc_core.verify_checksum(read_bytes(blob_get_buffer_pointer(state, isgn_blob), blob_get_buffer_size(state, isgn_blob)).view_of())
+        assert blob_release(mut state, isgn_blob) == 0u32
+
+        assert d3d_get_output_signature_blob(mut state, full_ptr, full_sz, pp_got) == S_OK
+        let osgn_blob = port_guest_mem.GuestMemSys.rd_u64(pp_got)
+        assert dxbc_core.verify_checksum(read_bytes(blob_get_buffer_pointer(state, osgn_blob), blob_get_buffer_size(state, osgn_blob)).view_of())
+        assert blob_release(mut state, osgn_blob) == 0u32
+
+        assert d3d_get_input_and_output_signature_blob(mut state, full_ptr, full_sz, pp_got) == S_OK
+        let iosgn_blob = port_guest_mem.GuestMemSys.rd_u64(pp_got)
+        let iosgn_bytes = read_bytes(blob_get_buffer_pointer(state, iosgn_blob), blob_get_buffer_size(state, iosgn_blob))
+        assert dxbc_core.Container.parse(iosgn_bytes.view_of())?.part_count() == 2
+        assert blob_release(mut state, iosgn_blob) == 0u32
+
+        // Non-zero flags and unknown part rejected with zeroed out ptr.
+        port_guest_mem.GuestMemSys.wr_u64(pp_got, POISON_U64)
+        assert d3d_get_blob_part(mut state, full_ptr, full_sz, 10u32, 1u32, pp_got) == E_INVALIDARG
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_got) == 0u64
+        port_guest_mem.GuestMemSys.wr_u64(pp_got, POISON_U64)
+        assert d3d_set_blob_part(mut state, full_ptr, full_sz, 10u32, 1u32, dbg_va, 4, pp_got) == E_INVALIDARG
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_got) == 0u64
+        assert d3d_get_blob_part(mut state, full_ptr, full_sz, 999u32, 0u32, pp_got) == E_INVALIDARG
+        // Missing stack frame on dispatch_va returns E_INVALIDARG.
+        assert dispatch_va(
+            mut state, DISPATCH_BASE, DISPATCH_STRIDE, get_tok,
+            Win64Args.from_host_call(full_ptr, full_sz, 10, 0, 0),
+        ) == .Some(hresult_to_rax(E_INVALIDARG))
+
+        // D3DStripShader strips private + debug info and re-signs cleanly.
+        let pp_stripped = scratch + 0x919
+        let strip_mask = shader_tools.STRIP_PRIVATE_DATA | shader_tools.STRIP_DEBUG_INFO
+        assert d3d_strip_shader(mut state, full_ptr, full_sz, strip_mask, pp_stripped) == S_OK
+        let stripped_blob = port_guest_mem.GuestMemSys.rd_u64(pp_stripped)
+        let stripped_ptr = blob_get_buffer_pointer(state, stripped_blob)
+        let stripped_sz = blob_get_buffer_size(state, stripped_blob)
+        assert dxbc_core.verify_checksum(read_bytes(stripped_ptr, stripped_sz).view_of())
+        port_guest_mem.GuestMemSys.wr_u64(pp_got, POISON_U64)
+        assert d3d_get_debug_info(mut state, stripped_ptr, stripped_sz, pp_got) == E_FAIL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_got) == 0u64
+        assert d3d_strip_shader(mut state, full_ptr, full_sz, 0x80u32, pp_got) == E_INVALIDARG
+
+        assert blob_release(mut state, stripped_blob) == 0u32
+        assert blob_release(mut state, full_blob) == 0u32
+        assert state.live_blob_count() == 0
+        assert state.heap_stats().live_blocks == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. D3DCompressShaders / D3DDecompressShaders (range, pIndices, pTotalShaders)
+// ---------------------------------------------------------------------------
+
+test "compress and decompress shaders cover range indices total query and errors" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(2)?
+        defer free_scratch(scratch, scratch_len)
+
+        let sh0 = build_sample_ps5(true)?
+        let sh1 = build_raw_dx9_ps()
+        let sh0_va = scratch + 0x001
+        let sh1_va = scratch + 0x803
+        port_guest_mem.GuestMemSys.write_from(sh0_va, sh0.view_of(), sh0.len())
+        port_guest_mem.GuestMemSys.write_from(sh1_va, sh1.view_of(), sh1.len())
+
+        // Unaligned D3D_SHADER_DATA[2] table (16 B each).
+        let tbl_va = scratch + 0x901
+        port_guest_mem.GuestMemSys.wr_u64(tbl_va + 0, sh0_va)
+        port_guest_mem.GuestMemSys.wr_u64(tbl_va + 8, sh0.len())
+        port_guest_mem.GuestMemSys.wr_u64(tbl_va + 16, sh1_va)
+        port_guest_mem.GuestMemSys.wr_u64(tbl_va + 24, sh1.len())
+        let pp_comp = scratch + 0x941
+
+        assert d3d_compress_shaders(
+            mut state, 2u32, tbl_va, shader_tools.D3D_COMPRESS_SHADER_KEEP_ALL_PARTS, pp_comp,
+        ) == S_OK
+        let comp_blob = port_guest_mem.GuestMemSys.rd_u64(pp_comp)
+        let comp_ptr = blob_get_buffer_pointer(state, comp_blob)
+        let comp_sz = blob_get_buffer_size(state, comp_blob)
+        assert comp_sz > 32
+
+        // Query pTotalShaders with num_shaders == 0 and ppShaders == 0.
+        let p_total = scratch + 0x951
+        assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 0u32, 0u32, 0, 0u32, 0, p_total) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(p_total) == 2u32
+
+        // Contiguous range [1, 2) via dispatch_va (8 args).
+        let pp_arr = scratch + 0x961
+        port_guest_mem.GuestMemSys.wr_u64(pp_arr, POISON_U64)
+        let rsp = scratch + 0xA03
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0) // pIndices = NULL
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0) // uFlags = 0
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, pp_arr)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38, p_total)
+        let .Some(dec_tok) = export_token(EXP_D3D_DECOMPRESS_SHADERS) else {
+            std.r#test.fail_msg("missing decompress token")
+            return
+        }
+        assert dispatch_va(
+            mut state, DISPATCH_BASE, DISPATCH_STRIDE, dec_tok,
+            Win64Args.from_host_call(comp_ptr, comp_sz, 1, 1, rsp),
+        ) == .Some(hresult_to_rax(S_OK))
+        assert port_guest_mem.GuestMemSys.rd_u32(p_total) == 2u32
+        let r1 = port_guest_mem.GuestMemSys.rd_u64(pp_arr)
+        assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, r1), blob_get_buffer_size(state, r1)).view_of(), sh1.view_of())
+        assert blob_release(mut state, r1) == 0u32
+
+        // Explicit pIndices = [1, 0, 0, 7] (duplicate and out-of-range yield 0 slots).
+        let idx_va = scratch + 0xB01
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 0, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 4, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 8, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 12, 7u32)
+        for i in 0u64..4u64 {
+            port_guest_mem.GuestMemSys.wr_u64(pp_arr + i * 8, POISON_U64)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(p_total, 0u32)
+        assert d3d_decompress_shaders(
+            mut state, comp_ptr, comp_sz, 4u32, 0u32, idx_va, 0u32, pp_arr, p_total,
+        ) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(p_total) == 2u32
+        let b0 = port_guest_mem.GuestMemSys.rd_u64(pp_arr + 0)
+        let b1 = port_guest_mem.GuestMemSys.rd_u64(pp_arr + 8)
+        let b2 = port_guest_mem.GuestMemSys.rd_u64(pp_arr + 16)
+        let b3 = port_guest_mem.GuestMemSys.rd_u64(pp_arr + 24)
+        assert b0 != 0 && b1 != 0 && b2 == 0 && b3 == 0
+        assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, b0), blob_get_buffer_size(state, b0)).view_of(), sh1.view_of())
+        assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, b1), blob_get_buffer_size(state, b1)).view_of(), sh0.view_of())
+        assert blob_release(mut state, b0) == 0u32
+        assert blob_release(mut state, b1) == 0u32
+
+        // Validation: null pointers, u32 range overflow, bad flags, bad count.
+        assert d3d_compress_shaders(mut state, 1u32, 0, 0u32, pp_comp) == E_INVALIDARG
+        assert d3d_compress_shaders(mut state, 1u32, tbl_va, 2u32, pp_comp) == E_INVALIDARG
+        assert d3d_compress_shaders(mut state, 1u32, tbl_va, 0u32, 0) == E_INVALIDARG
+        assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 1u32, 0u32, 0, 0u32, 0, p_total) == E_INVALIDARG
+        port_guest_mem.GuestMemSys.wr_u64(pp_arr, POISON_U64)
+        assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 2u32, std.u32.MAX, 0, 0u32, pp_arr, p_total) == E_INVALIDARG
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_arr) == 0u64
+        assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 1u32, 0u32, 0, 1u32, pp_arr, p_total) == E_INVALIDARG
+        assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, (MAX_BSCD_SHADERS + 1).to_u32(), 0u32, 0, 0u32, pp_arr, 0) == E_INVALIDARG
+        assert d3d_decompress_shaders(mut state, 0, comp_sz, 1u32, 0u32, 0, 0u32, pp_arr, 0) == E_INVALIDARG
+
+        assert blob_release(mut state, comp_blob) == 0u32
+        assert state.live_blob_count() == 0
+        assert state.heap_stats().live_blocks == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. D3DReflect on synthetic DXBC (exact struct offsets, sentinels, cleanup)
+// ---------------------------------------------------------------------------
+
+test "d3dreflect synthetic ps5 and cs5 verify exact offsets threadgroup and release" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(2)?
+        defer free_scratch(scratch, scratch_len)
+
+        let ps_bytes = build_sample_ps5(true)?
+        let ps_va = scratch + 0x001
+        port_guest_mem.GuestMemSys.write_from(ps_va, ps_bytes.view_of(), ps_bytes.len())
+        let iid_va = scratch + 0x801
+        let pp_refl = scratch + 0x821
+        let desc_va = scratch + 0x901
+        let name_va = scratch + 0xB01
+
+        // Unknown IID rejected with E_NOINTERFACE and zeroed output.
+        write_guid(iid_va, IID_ID3DBlob)
+        port_guest_mem.GuestMemSys.wr_u64(pp_refl, POISON_U64)
+        assert d3d_reflect(mut state, ps_va, ps_bytes.len(), iid_va, pp_refl) == E_NOINTERFACE
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_refl) == 0u64
+
+        // IID_ID3D11ShaderReflection succeeds.
+        write_guid(iid_va, IID_ID3D11ShaderReflection)
+        assert d3d_reflect(mut state, ps_va, ps_bytes.len(), iid_va, pp_refl) == S_OK
+        let refl_va = port_guest_mem.GuestMemSys.rd_u64(pp_refl)
+        assert refl_va != 0
+        assert state.live_reflection_count() == 1
+        let .Some(rh) = state.reflection_handle(refl_va) else {
+            std.r#test.fail_msg("expected reflection handle")
+            return
+        }
+        assert state.is_reflection_handle_live(rh)
+
+        // GetDesc (160 bytes) with trailing guard bytes.
+        port_guest_mem.GuestMemSys.fill(desc_va, GUARD_BYTE, 176)
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_DESC, desc_va, 0, 0) == hresult_to_rax(S_OK)
+        assert_guard_intact(desc_va, D3D11_SHADER_DESC_SIZE, 16)
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 0) == 0x0000_0050u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 4) == 0u32
+        let creator_ptr = port_guest_mem.GuestMemSys.rd_u64(desc_va + 8)
+        assert read_cstr(creator_ptr)? == "clean-fxc"
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 16) == 0x11u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 20) == 1u32 // ConstantBuffers
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 24) == 1u32 // BoundResources
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 28) == 1u32 // InputParameters
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 32) == 1u32 // OutputParameters
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 36) == 19u32 // InstructionCount
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 40) == 6u32 // TempRegisterCount
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 76) == 11u32 // FloatInstructionCount
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 124) == 0u32 // PatchConstantParameters
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 148) == 2u32 // cBarrierInstructions
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 152) == 1u32 // cInterlockedInstructions
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 156) == 3u32 // cTextureStoreInstructions
+
+        // GetInputParameterDesc / GetOutputParameterDesc (40 bytes).
+        port_guest_mem.GuestMemSys.fill(desc_va, GUARD_BYTE, 56)
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_INPUT_PARAMETER_DESC, 0, desc_va, 0) == hresult_to_rax(S_OK)
+        assert_guard_intact(desc_va, D3D11_SIGNATURE_PARAMETER_DESC_SIZE, 16)
+        assert read_cstr(port_guest_mem.GuestMemSys.rd_u64(desc_va + 0))? == "TEXCOORD"
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 8) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 12) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 16) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 20) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u8(desc_va + 24) == 0x03u8
+        assert port_guest_mem.GuestMemSys.rd_u8(desc_va + 25) == 0x03u8
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 28) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 32) == 0u32
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_INPUT_PARAMETER_DESC, 1, desc_va, 0) == hresult_to_rax(E_INVALIDARG)
+
+        port_guest_mem.GuestMemSys.fill(desc_va, GUARD_BYTE, 56)
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_OUTPUT_PARAMETER_DESC, 0, desc_va, 0) == hresult_to_rax(S_OK)
+        assert_guard_intact(desc_va, D3D11_SIGNATURE_PARAMETER_DESC_SIZE, 16)
+        assert read_cstr(port_guest_mem.GuestMemSys.rd_u64(desc_va + 0))? == "SV_Target"
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 16) == 64u32
+        assert port_guest_mem.GuestMemSys.rd_u8(desc_va + 24) == 0x0Fu8
+
+        // GetResourceBindingDesc & GetResourceBindingDescByName (40 bytes — verify D3D11 size, not 48!).
+        port_guest_mem.GuestMemSys.fill(desc_va, GUARD_BYTE, 64)
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_RESOURCE_BINDING_DESC, 0, desc_va, 0) == hresult_to_rax(S_OK)
+        assert_guard_intact(desc_va, D3D11_SHADER_INPUT_BIND_DESC_SIZE, 24)
+        assert read_cstr(port_guest_mem.GuestMemSys.rd_u64(desc_va + 0))? == "g_albedo"
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 8) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 12) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 16) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 20) == 4u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 24) == 5u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 28) == 4u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 32) == 2u32
+
+        write_cstr(name_va, "g_albedo")
+        port_guest_mem.GuestMemSys.fill(desc_va, 0u8, 40)
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_RESOURCE_BINDING_DESC_BY_NAME, name_va, desc_va, 0) == hresult_to_rax(S_OK)
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 12) == 3u32
+        write_cstr(name_va, "missing")
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_RESOURCE_BINDING_DESC_BY_NAME, name_va, desc_va, 0) == hresult_to_rax(E_INVALIDARG)
+
+        // Constant buffer (24 bytes) & variable (48 bytes) — no IUnknown!
+        let cb_va = call_vtable(mut state, refl_va, REFL_SLOT_GET_CONSTANT_BUFFER_BY_INDEX, 0, 0, 0)
+        assert cb_va != 0 && cb_va != state.invalid_cbuffer_va()
+        write_cstr(name_va, "FrameCB")
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_CONSTANT_BUFFER_BY_NAME, name_va, 0, 0) == cb_va
+
+        port_guest_mem.GuestMemSys.fill(desc_va, GUARD_BYTE, 40)
+        assert call_vtable(mut state, cb_va, CB_SLOT_GET_DESC, desc_va, 0, 0) == hresult_to_rax(S_OK)
+        assert_guard_intact(desc_va, D3D11_SHADER_BUFFER_DESC_SIZE, 16)
+        assert read_cstr(port_guest_mem.GuestMemSys.rd_u64(desc_va + 0))? == "FrameCB"
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 8) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 12) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 16) == 64u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 20) == 1u32
+
+        let var_va = call_vtable(mut state, cb_va, CB_SLOT_GET_VARIABLE_BY_INDEX, 0, 0, 0)
+        assert var_va != 0 && var_va != state.invalid_variable_va()
+        write_cstr(name_va, "u_tint")
+        assert call_vtable(mut state, cb_va, CB_SLOT_GET_VARIABLE_BY_NAME, name_va, 0, 0) == var_va
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_VARIABLE_BY_NAME, name_va, 0, 0) == var_va
+
+        port_guest_mem.GuestMemSys.fill(desc_va, GUARD_BYTE, 64)
+        assert call_vtable(mut state, var_va, VAR_SLOT_GET_DESC, desc_va, 0, 0) == hresult_to_rax(S_OK)
+        assert_guard_intact(desc_va, D3D11_SHADER_VARIABLE_DESC_SIZE, 16)
+        assert read_cstr(port_guest_mem.GuestMemSys.rd_u64(desc_va + 0))? == "u_tint"
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 8) == 16u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 12) == 16u32
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 16) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u64(desc_va + 24) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 32) == D3D_INVALID_SLOT
+        assert port_guest_mem.GuestMemSys.rd_u32(desc_va + 40) == D3D_INVALID_SLOT
+        assert call_vtable(mut state, var_va, VAR_SLOT_GET_TYPE, 0, 0, 0) == 0u64
+        assert call_vtable(mut state, var_va, VAR_SLOT_GET_BUFFER, 0, 0, 0) == cb_va
+        assert call_vtable(mut state, var_va, VAR_SLOT_GET_INTERFACE_SLOT, 0, 0, 0) == D3D_INVALID_SLOT.to_u64()
+
+        // Invalid sentinel behavior for out-of-range / missing lookups.
+        let bad_cb = call_vtable(mut state, refl_va, REFL_SLOT_GET_CONSTANT_BUFFER_BY_INDEX, 99, 0, 0)
+        assert bad_cb == state.invalid_cbuffer_va()
+        assert call_vtable(mut state, bad_cb, CB_SLOT_GET_DESC, desc_va, 0, 0) == hresult_to_rax(E_FAIL)
+        let bad_var = call_vtable(mut state, bad_cb, CB_SLOT_GET_VARIABLE_BY_INDEX, 0, 0, 0)
+        assert bad_var == state.invalid_variable_va()
+        assert call_vtable(mut state, bad_var, VAR_SLOT_GET_DESC, desc_va, 0, 0) == hresult_to_rax(E_FAIL)
+        write_cstr(name_va, "nope")
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_VARIABLE_BY_NAME, name_va, 0, 0) == bad_var
+
+        // Feature level, 64-bit requires flags, scalar counters, and PS threadgroup size (0).
+        let lvl_va = scratch + 0xB81
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_MIN_FEATURE_LEVEL, lvl_va, 0, 0) == hresult_to_rax(S_OK)
+        assert port_guest_mem.GuestMemSys.rd_u32(lvl_va) == D3D_FEATURE_LEVEL_11_0
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_REQUIRES_FLAGS, 0, 0, 0) == 0x0000_0002_0000_0001u64
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_MOV_INSTRUCTION_COUNT, 0, 0, 0) == 0
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_MOVC_INSTRUCTION_COUNT, 0, 0, 0) == 0
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_CONVERSION_INSTRUCTION_COUNT, 0, 0, 0) == 0
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_BITWISE_INSTRUCTION_COUNT, 0, 0, 0) == 0
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_GS_INPUT_PRIMITIVE, 0, 0, 0) == D3D_PRIMITIVE_UNDEFINED.to_u64()
+        assert call_vtable(mut state, refl_va, REFL_SLOT_IS_SAMPLE_FREQUENCY_SHADER, 0, 0, 0) == 0
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_NUM_INTERFACE_SLOTS, 0, 0, 0) == 0
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_PATCH_CONSTANT_PARAMETER_DESC, 0, desc_va, 0) == hresult_to_rax(E_INVALIDARG)
+        let ps_x = scratch + 0xC01
+        let ps_y = scratch + 0xC05
+        let ps_z = scratch + 0xC09
+        port_guest_mem.GuestMemSys.wr_u32(ps_x, 99u32)
+        port_guest_mem.GuestMemSys.wr_u32(ps_y, 99u32)
+        port_guest_mem.GuestMemSys.wr_u32(ps_z, 99u32)
+        assert call_vtable(mut state, refl_va, REFL_SLOT_GET_THREAD_GROUP_SIZE, ps_x, ps_y, ps_z) == 0
+        assert port_guest_mem.GuestMemSys.rd_u32(ps_x) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(ps_y) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(ps_z) == 0u32
+        // Cross-interface type confusion (passing reflection VA to blob method and vice versa).
+        assert blob_get_buffer_size(state, refl_va) == 0
+        assert cb_get_desc(mut state, refl_va, desc_va) == E_INVALIDARG
+        assert refl_get_desc(mut state, cb_va, desc_va) == E_INVALIDARG
+
+        // QI + AddRef + Release frees header, child headers, and entire interned string pool!
+        let blocks_while_live = state.heap_stats().live_blocks
+        assert blocks_while_live > 3
+        let pp_qi = scratch + 0xB91
+        assert call_vtable(mut state, refl_va, REFL_SLOT_QUERY_INTERFACE, iid_va, pp_qi, 0) == hresult_to_rax(S_OK)
+        assert call_vtable(mut state, refl_va, REFL_SLOT_ADD_REF, 0, 0, 0) == 3
+        assert call_vtable(mut state, refl_va, REFL_SLOT_RELEASE, 0, 0, 0) == 2
+        assert call_vtable(mut state, refl_va, REFL_SLOT_RELEASE, 0, 0, 0) == 1
+        assert call_vtable(mut state, refl_va, REFL_SLOT_RELEASE, 0, 0, 0) == 0
+        assert state.live_reflection_count() == 0
+        assert state.live_object_count() == 0
+        assert state.heap_stats().live_blocks == 0
+        assert !state.is_reflection_handle_live(rh)
+        // Stale child views and parent are rejected cleanly.
+        assert cb_get_desc(mut state, cb_va, desc_va) == E_INVALIDARG
+        assert var_get_desc(mut state, var_va, desc_va) == E_INVALIDARG
+        assert refl_get_desc(mut state, refl_va, desc_va) == E_INVALIDARG
+
+        // Synthetic cs_5_0 with dcl_thread_group 8, 4, 2 via IID_IUnknown.
+        let cs_bytes = build_sample_cs5(8u32, 4u32, 2u32)?
+        port_guest_mem.GuestMemSys.write_from(ps_va, cs_bytes.view_of(), cs_bytes.len())
+        write_guid(iid_va, IID_IUnknown)
+        assert d3d_reflect(mut state, ps_va, cs_bytes.len(), iid_va, pp_refl) == S_OK
+        let cs_refl = port_guest_mem.GuestMemSys.rd_u64(pp_refl)
+        let px = scratch + 0xC01
+        let py = scratch + 0xC05
+        let pz = scratch + 0xC09
+        assert call_vtable(mut state, cs_refl, REFL_SLOT_GET_THREAD_GROUP_SIZE, px, py, pz) == 64
+        assert port_guest_mem.GuestMemSys.rd_u32(px) == 8u32
+        assert port_guest_mem.GuestMemSys.rd_u32(py) == 4u32
+        assert port_guest_mem.GuestMemSys.rd_u32(pz) == 2u32
+        // Optional null pointers are skipped safely.
+        assert call_vtable(mut state, cs_refl, REFL_SLOT_GET_THREAD_GROUP_SIZE, 0, py, 0) == 64
+        assert call_vtable(mut state, cs_refl, REFL_SLOT_RELEASE, 0, 0, 0) == 0
+        assert state.heap_stats().live_blocks == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Real DXIL fixtures (reflection + PSV0 resource bindings)
+// ---------------------------------------------------------------------------
+
+test "d3dreflect inspects real dxil fixtures and frees string pool on release" {
+    provide { std.sys.SystemFs, port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(2)?
+        defer free_scratch(scratch, scratch_len)
+
+        let iid_va = scratch + 0x000
+        let pp_refl = scratch + 0x010
+        let desc_va = scratch + 0x040
+        let lvl_va = scratch + 0x100
+        let src_va = scratch + 0x200
+        write_guid(iid_va, IID_ID3D11ShaderReflection)
+
+        let vs_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")?
+        port_guest_mem.GuestMemSys.write_from(src_va, vs_bytes.view_of(), vs_bytes.len())
+        assert d3d_reflect(mut state, src_va, vs_bytes.len(), iid_va, pp_refl) == S_OK
+        let vs_refl = port_guest_mem.GuestMemSys.rd_u64(pp_refl)
+        assert refl_get_desc(mut state, vs_refl, desc_va) == S_OK
+        let vs_ver = port_guest_mem.GuestMemSys.rd_u32(desc_va + 0)
+        assert (vs_ver >> 16) == 1u32 // Vertex
+        assert ((vs_ver >> 4) & 0xFu32) >= 6u32
+        let in_cnt = port_guest_mem.GuestMemSys.rd_u32(desc_va + 28)
+        let out_cnt = port_guest_mem.GuestMemSys.rd_u32(desc_va + 32)
+        assert in_cnt > 0u32 && out_cnt > 0u32
+        assert refl_get_input_parameter_desc(mut state, vs_refl, 0u32, desc_va) == S_OK
+        assert !read_cstr(port_guest_mem.GuestMemSys.rd_u64(desc_va + 0))?.is_empty()
+        assert refl_get_output_parameter_desc(mut state, vs_refl, 0u32, desc_va) == S_OK
+        assert !read_cstr(port_guest_mem.GuestMemSys.rd_u64(desc_va + 0))?.is_empty()
+        assert refl_get_min_feature_level(mut state, vs_refl, lvl_va) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(lvl_va) == D3D_FEATURE_LEVEL_12_0
+        assert refl_release(mut state, vs_refl) == 0u32
+        assert state.heap_stats().live_blocks == 0
+
+        let cs_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/static_samplers.cs.dxil")?
+        port_guest_mem.GuestMemSys.write_from(src_va, cs_bytes.view_of(), cs_bytes.len())
+        assert d3d_reflect(mut state, src_va, cs_bytes.len(), iid_va, pp_refl) == S_OK
+        let cs_refl = port_guest_mem.GuestMemSys.rd_u64(pp_refl)
+        assert refl_get_desc(mut state, cs_refl, desc_va) == S_OK
+        assert (port_guest_mem.GuestMemSys.rd_u32(desc_va + 0) >> 16) == 5u32 // Compute
+        let br_cnt = port_guest_mem.GuestMemSys.rd_u32(desc_va + 24)
+        for i in 0u64..br_cnt.to_u64() {
+            assert refl_get_resource_binding_desc(mut state, cs_refl, i.to_u32(), desc_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(desc_va + 0) != 0u64
+        }
+        assert refl_release(mut state, cs_refl) == 0u32
+        assert state.heap_stats().live_blocks == 0
+
+        // Also round-trip dispatch_axis.cs.dxil through compress and decompress.
+        let da_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        port_guest_mem.GuestMemSys.write_from(src_va, da_bytes.view_of(), da_bytes.len())
+        let tbl_va = scratch + 0x180
+        let pp_arc = scratch + 0x190
+        let pp_dec = scratch + 0x198
+        let p_tot = scratch + 0x1A0
+        port_guest_mem.GuestMemSys.wr_u64(tbl_va, src_va)
+        port_guest_mem.GuestMemSys.wr_u64(tbl_va + 8, da_bytes.len())
+        assert d3d_compress_shaders(mut state, 1u32, tbl_va, shader_tools.D3D_COMPRESS_SHADER_KEEP_ALL_PARTS, pp_arc) == S_OK
+        let arc_blob = port_guest_mem.GuestMemSys.rd_u64(pp_arc)
+        let arc_sz = blob_get_buffer_size(state, arc_blob)
+        assert arc_sz < da_bytes.len()
+        assert d3d_decompress_shaders(
+            mut state, blob_get_buffer_pointer(state, arc_blob), arc_sz, 1u32, 0u32, 0, 0u32, pp_dec, p_tot,
+        ) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(p_tot) == 1u32
+        let dec_blob = port_guest_mem.GuestMemSys.rd_u64(pp_dec)
+        let dec_bytes = read_bytes(blob_get_buffer_pointer(state, dec_blob), blob_get_buffer_size(state, dec_blob))
+        assert dxbc_core.verify_checksum(dec_bytes.view_of())
+        assert dxbc_core.Container.parse(dec_bytes.view_of())?.part_count() == dxbc_core.Container.parse(da_bytes.view_of())?.part_count()
+        assert blob_release(mut state, dec_blob) == 0u32
+        assert blob_release(mut state, arc_blob) == 0u32
+        assert state.heap_stats().live_blocks == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Honest E_NOTIMPL exports, DllRegistry registration, and destroy()
+// ---------------------------------------------------------------------------
+
+test "unimplemented exports return E_NOTIMPL and zero all output pointers" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(1)?
+        defer free_scratch(scratch, scratch_len)
+
+        let out0 = scratch + 0x001
+        let out1 = scratch + 0x009
+        let rsp = scratch + 0x101
+        let want: Option<u64> = .Some(hresult_to_rax(E_NOTIMPL))
+
+        // D3DReflectLibrary (arg 3 = ppReflector)
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        assert dispatch_export(mut state, "D3DReflectLibrary", Win64Args.from_host_call(0, 0, 0, out0, 0)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+
+        // D3DCompile (args 9, 10 -> [rsp+0x48], [rsp+0x50])
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 5 * 8, out0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 6 * 8, out1)
+        assert dispatch_export(mut state, "D3DCompile", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+        // Safe even when rsp == 0.
+        assert dispatch_export(mut state, "D3DCompile", Win64Args.from_host_call(0, 0, 0, 0, 0)) == want
+
+        // D3DCompile2 (args 12, 13 -> [rsp+0x60], [rsp+0x68])
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 8 * 8, out0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 9 * 8, out1)
+        assert dispatch_export(mut state, "D3DCompile2", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+
+        // D3DCompileFromFile (args 7, 8)
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 3 * 8, out0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 4 * 8, out1)
+        assert dispatch_export(mut state, "D3DCompileFromFile", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+
+        // D3DPreprocess (args 5, 6)
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 1 * 8, out0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 2 * 8, out1)
+        assert dispatch_export(mut state, "D3DPreprocess", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+
+        // D3DDisassemble (arg 4)
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, out0)
+        assert dispatch_export(mut state, "D3DDisassemble", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+
+        // D3DDisassembleRegion (args 6, 7)
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 2 * 8, out0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 3 * 8, out1)
+        assert dispatch_export(mut state, "D3DDisassembleRegion", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+
+        // D3DReadFileToBlob (arg 1), D3DWriteBlobToFile, D3DLoadModule (arg 2), D3DCreateLinker (arg 0)
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        assert dispatch_export(mut state, "D3DReadFileToBlob", Win64Args.from_host_call(0, out0, 0, 0, 0)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert dispatch_export(mut state, "D3DWriteBlobToFile", Win64Args.from_host_call(0, 0, 0, 0, 0)) == want
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        assert dispatch_export(mut state, "D3DLoadModule", Win64Args.from_host_call(0, 0, out0, 0, 0)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
+        assert dispatch_export(mut state, "D3DCreateLinker", Win64Args.from_host_call(out0, 0, 0, 0, 0)) == want
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+
+        assert dispatch_export(mut state, "NoSuchExport", Win64Args.from_host_call(0, 0, 0, 0, 0)).is_none()
+        assert dispatch_token(mut state, DISPATCH_BASE + 1, Win64Args.from_host_call(0, 0, 0, 0, 0)).is_none()
+    }
+}
+
+test "registry binds d3dcompiler_47 and resolves versioned forwards" {
+    provide { std.sys.SystemFs } {
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0, 16)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+        assert reg.builtin_count() == 0
+
+        register_exports(mut reg)
+        assert reg.builtin_count() == D3DCOMPILER_EXPORT_COUNT
+        for i in 0u64..D3DCOMPILER_EXPORT_COUNT {
+            let name = D3DCOMPILER_EXPORT_NAMES[i]
+            let expected = DISPATCH_BASE + i * DISPATCH_STRIDE
+            assert reg.resolve_name(D3DCOMPILER_DLL, name)? == .FnPtr(expected)
+            assert export_id_by_name(name) == .Some(i.to_u32())
+            assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, expected) == .Some(i.to_u32())
+        }
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, EXPORT_DISPATCH_END).is_none()
+
+        let _ = win32_rt_base.load_versioned_forwards_file(mut reg, "data/versioned_forwards.tsv")?
+        assert reg.resolve_name("d3dcompiler_33.dll", "D3DCompileFromMemory")?
+            == .FnPtr(DISPATCH_BASE + EXP_D3D_COMPILE.to_u64() * DISPATCH_STRIDE)
+        assert reg.resolve_name("d3dcompiler_43.dll", "D3DCreateBlob")?
+            == .FnPtr(DISPATCH_BASE + EXP_D3D_CREATE_BLOB.to_u64() * DISPATCH_STRIDE)
+        assert reg.resolve_name("d3dcompiler_46.dll", "D3DSetBlobPart")?
+            == .FnPtr(DISPATCH_BASE + EXP_D3D_SET_BLOB_PART.to_u64() * DISPATCH_STRIDE)
+        assert reg.resolve_name("d3dcompiler_46.dll", "D3DCompressShaders")?
+            == .FnPtr(DISPATCH_BASE + EXP_D3D_COMPRESS_SHADERS.to_u64() * DISPATCH_STRIDE)
+    }
+}
+
+test "state destroy is idempotent and releases all leaked guest objects" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3DCompilerState.new()?
+        let (scratch, scratch_len) = alloc_scratch(1)?
+        defer free_scratch(scratch, scratch_len)
+
+        let pp = scratch + 0x000
+        let iid_va = scratch + 0x010
+        let src_va = scratch + 0x040
+        write_guid(iid_va, IID_ID3D11ShaderReflection)
+
+        assert d3d_create_blob(mut state, 128, pp) == S_OK
+        let leaked_blob = port_guest_mem.GuestMemSys.rd_u64(pp)
+        let ps = build_sample_ps5(true)?
+        port_guest_mem.GuestMemSys.write_from(src_va, ps.view_of(), ps.len())
+        assert d3d_reflect(mut state, src_va, ps.len(), iid_va, pp) == S_OK
+        let leaked_refl = port_guest_mem.GuestMemSys.rd_u64(pp)
+        assert refl_get_desc(mut state, leaked_refl, scratch + 0x800) == S_OK
+        assert state.live_blob_count() == 1
+        assert state.live_reflection_count() == 1
+        assert state.heap_stats().mapped_bytes > 0
+
+        state.destroy()
+        state.destroy() // idempotent
+        assert state.is_destroyed()
+        assert state.live_blob_count() == 0
+        assert state.live_reflection_count() == 0
+        assert state.live_object_count() == 0
+        assert state.vtable_va(.Blob) == 0
+        assert !state.is_vtable_sealed()
+        assert state.heap_stats().mapped_bytes == 0
+
+        // Subsequent operations fail cleanly without touching unmapped pages.
+        port_guest_mem.GuestMemSys.wr_u64(pp, POISON_U64)
+        assert d3d_create_blob(mut state, 16, pp) == E_FAIL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp) == 0u64
+        port_guest_mem.GuestMemSys.wr_u64(pp, POISON_U64)
+        assert d3d_reflect(mut state, src_va, ps.len(), iid_va, pp) == E_FAIL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp) == 0u64
+        assert blob_release(mut state, leaked_blob) == 0u32
+        assert refl_release(mut state, leaked_refl) == 0u32
+    }
+}

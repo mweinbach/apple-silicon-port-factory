@@ -1,0 +1,389 @@
+/// `DllRegistry` registration on `d3dcompiler_47.dll` and unaligned-safe Win64
+/// ABI dispatch for both exported functions and COM vtable method tokens.
+///
+/// # Win64 `x86_interp.InterpStop.HostCall` stack-argument convention
+/// Arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, and `r9`. On `HostCall`,
+/// `rsp` points directly at the 32-byte Win64 shadow space (no return address
+/// remains at `[rsp]`), so 5th+ arguments (`4 + k`, `k >= 0`) reside at
+/// `[rsp + 0x20 + k * 8]`. All stack reads use overflow-checked arithmetic and
+/// `port_guest_mem` `align 1` helpers.
+namespace win32_d3dcompiler
+
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// Number of `d3dcompiler_47.dll` exports registered by this package.
+pub const D3DCOMPILER_EXPORT_COUNT: u64 = 22
+
+/// Exclusive upper bound of the default DLL export token range (`DISPATCH_BASE + 22 * 16`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + D3DCOMPILER_EXPORT_COUNT * DISPATCH_STRIDE
+
+/// Dense zero-based export IDs (`0..22`).
+pub const EXP_D3D_CREATE_BLOB: u32 = 0
+pub const EXP_D3D_GET_BLOB_PART: u32 = 1
+pub const EXP_D3D_SET_BLOB_PART: u32 = 2
+pub const EXP_D3D_STRIP_SHADER: u32 = 3
+pub const EXP_D3D_GET_DEBUG_INFO: u32 = 4
+pub const EXP_D3D_GET_INPUT_SIGNATURE_BLOB: u32 = 5
+pub const EXP_D3D_GET_OUTPUT_SIGNATURE_BLOB: u32 = 6
+pub const EXP_D3D_GET_INPUT_AND_OUTPUT_SIGNATURE_BLOB: u32 = 7
+pub const EXP_D3D_COMPRESS_SHADERS: u32 = 8
+pub const EXP_D3D_DECOMPRESS_SHADERS: u32 = 9
+pub const EXP_D3D_REFLECT: u32 = 10
+pub const EXP_D3D_REFLECT_LIBRARY: u32 = 11
+pub const EXP_D3D_COMPILE: u32 = 12
+pub const EXP_D3D_COMPILE2: u32 = 13
+pub const EXP_D3D_COMPILE_FROM_FILE: u32 = 14
+pub const EXP_D3D_PREPROCESS: u32 = 15
+pub const EXP_D3D_DISASSEMBLE: u32 = 16
+pub const EXP_D3D_DISASSEMBLE_REGION: u32 = 17
+pub const EXP_D3D_READ_FILE_TO_BLOB: u32 = 18
+pub const EXP_D3D_WRITE_BLOB_TO_FILE: u32 = 19
+pub const EXP_D3D_LOAD_MODULE: u32 = 20
+pub const EXP_D3D_CREATE_LINKER: u32 = 21
+
+/// Exact Win32 PE32+ export names registered on `d3dcompiler_47.dll`, in dense ID order.
+/// Versioned `d3dcompiler_33.dll`..`d3dcompiler_46.dll` forward here via `versioned_forwards.tsv`.
+pub const D3DCOMPILER_EXPORT_NAMES: [str; 22] = [
+    "D3DCreateBlob"
+    "D3DGetBlobPart"
+    "D3DSetBlobPart"
+    "D3DStripShader"
+    "D3DGetDebugInfo"
+    "D3DGetInputSignatureBlob"
+    "D3DGetOutputSignatureBlob"
+    "D3DGetInputAndOutputSignatureBlob"
+    "D3DCompressShaders"
+    "D3DDecompressShaders"
+    "D3DReflect"
+    "D3DReflectLibrary"
+    "D3DCompile"
+    "D3DCompile2"
+    "D3DCompileFromFile"
+    "D3DPreprocess"
+    "D3DDisassemble"
+    "D3DDisassembleRegion"
+    "D3DReadFileToBlob"
+    "D3DWriteBlobToFile"
+    "D3DLoadModule"
+    "D3DCreateLinker"
+]
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall` or COM vtable call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20 + 0 * 8]`).
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `x86_interp.InterpStop.HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the 64-bit Win64 argument at 0-based `index`, returning `.None` if a
+/// stack slot (`index >= 4`) has `rsp == 0` or overflows `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(a.rcx)
+        1 => .Some(a.rdx)
+        2 => .Some(a.r8)
+        3 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0 {
+                return .None
+            }
+            let .Some(slot_off) = checked_mul64(index - 4, 8) else { return .None }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return .None }
+            let .Some(va) = checked_add64(base, slot_off) else { return .None }
+            guest_rd_u64(va)
+        }
+    }
+}
+
+/// Look up the dense export ID (`0..22`) for an exact `d3dcompiler_47.dll` symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..D3DCOMPILER_EXPORT_COUNT {
+        if D3DCOMPILER_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Decode a DLL export VA relative to `(base, stride)` back into its dense ID (`0..22`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0 || stride == 0 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= D3DCOMPILER_EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// Return the default synthetic `FnPtr` token assigned to export `id` (`DISPATCH_BASE + id * 16`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= D3DCOMPILER_EXPORT_COUNT {
+        return .None
+    }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Register all 22 `d3dcompiler_47.dll` exports on `reg` at `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..D3DCOMPILER_EXPORT_COUNT {
+        let name = D3DCOMPILER_EXPORT_NAMES[i].clone()
+        reg.register_export(D3DCOMPILER_DLL, .Name(move name), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+}
+
+/// Register all 22 `d3dcompiler_47.dll` exports on `reg` at `base + id * stride`.
+/// Validates the full `[base, base + 21 * stride]` range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let .Some(span) = checked_mul64(D3DCOMPILER_EXPORT_COUNT - 1, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..D3DCOMPILER_EXPORT_COUNT {
+        let name = D3DCOMPILER_EXPORT_NAMES[i].clone()
+        reg.register_export(D3DCOMPILER_DLL, .Name(move name), .FnPtr(base + i * stride))
+    }
+}
+
+/// Dispatch a `d3dcompiler_47.dll` export by dense ID (`0..22`).
+pub fn dispatch_by_id(
+    mut state: D3DCompilerState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    let bad = hresult_to_rax(E_INVALIDARG)
+    match id {
+        EXP_D3D_CREATE_BLOB => .Some(hresult_to_rax(d3d_create_blob(mut state, a.rcx, a.rdx)))
+        EXP_D3D_GET_BLOB_PART => {
+            let .Some(pp_part) = a.try_arg(4) else { return .Some(bad) }
+            .Some(hresult_to_rax(d3d_get_blob_part(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), pp_part,
+            )))
+        }
+        EXP_D3D_SET_BLOB_PART => {
+            let .Some(data_va) = a.try_arg(4) else { return .Some(bad) }
+            let .Some(data_size) = a.try_arg(5) else { return .Some(bad) }
+            let .Some(pp_new) = a.try_arg(6) else { return .Some(bad) }
+            .Some(hresult_to_rax(d3d_set_blob_part(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), data_va, data_size, pp_new,
+            )))
+        }
+        EXP_D3D_STRIP_SHADER => .Some(hresult_to_rax(d3d_strip_shader(
+            mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9,
+        )))
+        EXP_D3D_GET_DEBUG_INFO => .Some(hresult_to_rax(d3d_get_debug_info(
+            mut state, a.rcx, a.rdx, a.r8,
+        )))
+        EXP_D3D_GET_INPUT_SIGNATURE_BLOB => .Some(hresult_to_rax(d3d_get_input_signature_blob(
+            mut state, a.rcx, a.rdx, a.r8,
+        )))
+        EXP_D3D_GET_OUTPUT_SIGNATURE_BLOB => .Some(hresult_to_rax(d3d_get_output_signature_blob(
+            mut state, a.rcx, a.rdx, a.r8,
+        )))
+        EXP_D3D_GET_INPUT_AND_OUTPUT_SIGNATURE_BLOB => .Some(hresult_to_rax(
+            d3d_get_input_and_output_signature_blob(mut state, a.rcx, a.rdx, a.r8),
+        ))
+        EXP_D3D_COMPRESS_SHADERS => .Some(hresult_to_rax(d3d_compress_shaders(
+            mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9,
+        )))
+        EXP_D3D_DECOMPRESS_SHADERS => {
+            let .Some(indices_va) = a.try_arg(4) else { return .Some(bad) }
+            let .Some(flags) = a.try_arg(5) else { return .Some(bad) }
+            let .Some(pp_shaders) = a.try_arg(6) else { return .Some(bad) }
+            let .Some(p_total) = a.try_arg(7) else { return .Some(bad) }
+            .Some(hresult_to_rax(d3d_decompress_shaders(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9),
+                indices_va, low_u32(flags), pp_shaders, p_total,
+            )))
+        }
+        EXP_D3D_REFLECT => .Some(hresult_to_rax(d3d_reflect(
+            mut state, a.rcx, a.rdx, a.r8, a.r9,
+        )))
+        EXP_D3D_REFLECT_LIBRARY => .Some(hresult_to_rax(d3d_reflect_library(
+            a.rcx, a.rdx, a.r8, a.r9,
+        )))
+        EXP_D3D_COMPILE => .Some(hresult_to_rax(d3d_compile(
+            a.try_arg(9) ?? 0, a.try_arg(10) ?? 0,
+        )))
+        EXP_D3D_COMPILE2 => .Some(hresult_to_rax(d3d_compile2(
+            a.try_arg(12) ?? 0, a.try_arg(13) ?? 0,
+        )))
+        EXP_D3D_COMPILE_FROM_FILE => .Some(hresult_to_rax(d3d_compile_from_file(
+            a.try_arg(7) ?? 0, a.try_arg(8) ?? 0,
+        )))
+        EXP_D3D_PREPROCESS => .Some(hresult_to_rax(d3d_preprocess(
+            a.try_arg(5) ?? 0, a.try_arg(6) ?? 0,
+        )))
+        EXP_D3D_DISASSEMBLE => .Some(hresult_to_rax(d3d_disassemble(a.try_arg(4) ?? 0)))
+        EXP_D3D_DISASSEMBLE_REGION => .Some(hresult_to_rax(d3d_disassemble_region(
+            a.try_arg(6) ?? 0, a.try_arg(7) ?? 0,
+        )))
+        EXP_D3D_READ_FILE_TO_BLOB => .Some(hresult_to_rax(d3d_read_file_to_blob(a.rdx)))
+        EXP_D3D_WRITE_BLOB_TO_FILE => .Some(hresult_to_rax(d3d_write_blob_to_file()))
+        EXP_D3D_LOAD_MODULE => .Some(hresult_to_rax(d3d_load_module(a.r8)))
+        EXP_D3D_CREATE_LINKER => .Some(hresult_to_rax(d3d_create_linker(a.rcx)))
+        _ => .None
+    }
+}
+
+/// Dispatch a `d3dcompiler_47.dll` export by exact PE32+ symbol name.
+pub fn dispatch_export(
+    mut state: D3DCompilerState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}
+
+/// Dispatch a COM vtable method call by decoded `(ComInterface, slot)` and `Win64Args`.
+/// Does not require `port_zlib.Zlib`.
+pub fn dispatch_com_method(
+    mut state: D3DCompilerState,
+    iface: ComInterface,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match iface {
+        .Blob => match slot {
+            BLOB_SLOT_QUERY_INTERFACE => .Some(hresult_to_rax(blob_query_interface(mut state, a.rcx, a.rdx, a.r8)))
+            BLOB_SLOT_ADD_REF => .Some(blob_add_ref(mut state, a.rcx).to_u64())
+            BLOB_SLOT_RELEASE => .Some(blob_release(mut state, a.rcx).to_u64())
+            BLOB_SLOT_GET_BUFFER_POINTER => .Some(blob_get_buffer_pointer(state, a.rcx))
+            BLOB_SLOT_GET_BUFFER_SIZE => .Some(blob_get_buffer_size(state, a.rcx))
+            _ => .None
+        }
+        .ShaderReflection => match slot {
+            REFL_SLOT_QUERY_INTERFACE => .Some(hresult_to_rax(refl_query_interface(mut state, a.rcx, a.rdx, a.r8)))
+            REFL_SLOT_ADD_REF => .Some(refl_add_ref(mut state, a.rcx).to_u64())
+            REFL_SLOT_RELEASE => .Some(refl_release(mut state, a.rcx).to_u64())
+            REFL_SLOT_GET_DESC => .Some(hresult_to_rax(refl_get_desc(mut state, a.rcx, a.rdx)))
+            REFL_SLOT_GET_CONSTANT_BUFFER_BY_INDEX => .Some(refl_get_constant_buffer_by_index(
+                mut state, a.rcx, low_u32(a.rdx),
+            ))
+            REFL_SLOT_GET_CONSTANT_BUFFER_BY_NAME => .Some(refl_get_constant_buffer_by_name(
+                mut state, a.rcx, a.rdx,
+            ))
+            REFL_SLOT_GET_RESOURCE_BINDING_DESC => .Some(hresult_to_rax(refl_get_resource_binding_desc(
+                mut state, a.rcx, low_u32(a.rdx), a.r8,
+            )))
+            REFL_SLOT_GET_INPUT_PARAMETER_DESC => .Some(hresult_to_rax(refl_get_input_parameter_desc(
+                mut state, a.rcx, low_u32(a.rdx), a.r8,
+            )))
+            REFL_SLOT_GET_OUTPUT_PARAMETER_DESC => .Some(hresult_to_rax(refl_get_output_parameter_desc(
+                mut state, a.rcx, low_u32(a.rdx), a.r8,
+            )))
+            REFL_SLOT_GET_PATCH_CONSTANT_PARAMETER_DESC => .Some(hresult_to_rax(
+                refl_get_patch_constant_parameter_desc(mut state, a.rcx, low_u32(a.rdx), a.r8),
+            ))
+            REFL_SLOT_GET_VARIABLE_BY_NAME => .Some(refl_get_variable_by_name(mut state, a.rcx, a.rdx))
+            REFL_SLOT_GET_RESOURCE_BINDING_DESC_BY_NAME => .Some(hresult_to_rax(
+                refl_get_resource_binding_desc_by_name(mut state, a.rcx, a.rdx, a.r8),
+            ))
+            REFL_SLOT_GET_MOV_INSTRUCTION_COUNT => .Some(refl_get_mov_instruction_count(state, a.rcx).to_u64())
+            REFL_SLOT_GET_MOVC_INSTRUCTION_COUNT => .Some(refl_get_movc_instruction_count(state, a.rcx).to_u64())
+            REFL_SLOT_GET_CONVERSION_INSTRUCTION_COUNT => .Some(refl_get_conversion_instruction_count(state, a.rcx).to_u64())
+            REFL_SLOT_GET_BITWISE_INSTRUCTION_COUNT => .Some(refl_get_bitwise_instruction_count(state, a.rcx).to_u64())
+            REFL_SLOT_GET_GS_INPUT_PRIMITIVE => .Some(refl_get_gs_input_primitive(state, a.rcx).to_u64())
+            REFL_SLOT_IS_SAMPLE_FREQUENCY_SHADER => .Some(hresult_to_rax(refl_is_sample_frequency_shader(state, a.rcx)))
+            REFL_SLOT_GET_NUM_INTERFACE_SLOTS => .Some(refl_get_num_interface_slots(state, a.rcx).to_u64())
+            REFL_SLOT_GET_MIN_FEATURE_LEVEL => .Some(hresult_to_rax(refl_get_min_feature_level(mut state, a.rcx, a.rdx)))
+            REFL_SLOT_GET_THREAD_GROUP_SIZE => .Some(refl_get_thread_group_size(
+                mut state, a.rcx, a.rdx, a.r8, a.r9,
+            ).to_u64())
+            REFL_SLOT_GET_REQUIRES_FLAGS => .Some(refl_get_requires_flags(mut state, a.rcx))
+            _ => .None
+        }
+        .ConstantBuffer => match slot {
+            CB_SLOT_GET_DESC => .Some(hresult_to_rax(cb_get_desc(mut state, a.rcx, a.rdx)))
+            CB_SLOT_GET_VARIABLE_BY_INDEX => .Some(cb_get_variable_by_index(mut state, a.rcx, low_u32(a.rdx)))
+            CB_SLOT_GET_VARIABLE_BY_NAME => .Some(cb_get_variable_by_name(mut state, a.rcx, a.rdx))
+            _ => .None
+        }
+        .Variable => match slot {
+            VAR_SLOT_GET_DESC => .Some(hresult_to_rax(var_get_desc(mut state, a.rcx, a.rdx)))
+            VAR_SLOT_GET_TYPE => .Some(var_get_type(state, a.rcx))
+            VAR_SLOT_GET_BUFFER => .Some(var_get_buffer(mut state, a.rcx))
+            VAR_SLOT_GET_INTERFACE_SLOT => .Some(var_get_interface_slot(state, a.rcx, low_u32(a.rdx)).to_u64())
+            _ => .None
+        }
+    }
+}
+
+/// Dispatch a COM vtable method token loaded from one of `state`'s vtables.
+pub fn dispatch_com_va(
+    mut state: D3DCompilerState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some((iface, slot)) = decode_com_method_va(state.dispatch_base, state.dispatch_stride, va) else {
+        return .None
+    }
+    dispatch_com_method(mut state, iface, slot, a)
+}
+
+/// Dispatch either a registered DLL export or a COM vtable method token at `va`
+/// relative to `(base, stride)`. Also matches `state`'s configured COM vtable
+/// tokens when `base`/`stride` differ from `state.dispatch_base`/`stride`.
+pub fn dispatch_va(
+    mut state: D3DCompilerState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id(mut state, id, a)
+    }
+    if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
+        return dispatch_com_method(mut state, iface, slot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        return dispatch_com_va(mut state, va, a)
+    }
+    .None
+}
+
+/// Dispatch an export or COM vtable method using the default `DISPATCH_BASE` / `DISPATCH_STRIDE`.
+pub fn dispatch_token(
+    mut state: D3DCompilerState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
