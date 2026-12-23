@@ -91,6 +91,7 @@ test "registry registers all five dlls with unique tokens and byte reverse data"
             assert export_count_for_dll(MSVCP140_2_DLL) == 2
             assert export_count_for_dll(MSVCP140_ATOMIC_WAIT_DLL) == 24
             assert export_count_for_dll(CONCRT140_DLL) == 59
+            assert export_count_for_dll(MSVCP140_CODECVT_IDS_DLL) == 4
 
             // Verify raw-string streambuf symbol and debug DLL alias resolution.
             let sb = r#"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"#
@@ -110,6 +111,18 @@ test "registry registers all five dlls with unique tokens and byte reverse data"
             assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0x80) == 0x01u8
             assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0xB4) == 0x2Du8
             assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0xFF) == 0xFFu8
+
+            // Verify writable zero-initialized `std::locale::id` slots in `msvcp140_codecvt_ids.dll`.
+            let cvt_res = try reg.resolve_name(
+                "msvcp140_codecvt_ids.dll",
+                r#"?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A"#,
+            )
+            let .Ok(win32_abi_core.ExportTarget.DataPtr(cvt_va)) = cvt_res else {
+                assert false
+                return
+            }
+            assert cvt_va == tbl + CODECVT_ID_OFFSET + CODECVT_ID_STRIDE
+            assert port_guest_mem.GuestMemSys.rd_u64(cvt_va) == 0u64
 
             // Token round-trip and misaligned/out-of-range rejection.
             assert export_id_from_token(DISPATCH_BASE) == .Some(0)

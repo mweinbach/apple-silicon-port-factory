@@ -232,7 +232,7 @@ pub const EXP_CONCRT_WAIT: u32 = 170
 /// Number of function exports registered by `win32_msvcp`.
 pub const MSVCP_FN_EXPORT_COUNT: u64 = 171
 /// Number of data exports registered by `win32_msvcp` (`_Byte_reverse_table`).
-pub const MSVCP_DATA_EXPORT_COUNT: u64 = 1
+pub const MSVCP_DATA_EXPORT_COUNT: u64 = 1 + CODECVT_ID_COUNT
 /// Total number of exports registered by `win32_msvcp` (`171 + 1 = 172`).
 pub const MSVCP_TOTAL_EXPORT_COUNT: u64 = MSVCP_FN_EXPORT_COUNT + MSVCP_DATA_EXPORT_COUNT
 /// Exclusive upper bound of the default function dispatch token range.
@@ -481,7 +481,9 @@ pub fn export_count_for_dll(dll: str) -> u64 {
         }
     }
     if dll == CONCRT140_DLL {
-        n += MSVCP_DATA_EXPORT_COUNT
+        n += 1
+    } else if dll == MSVCP140_CODECVT_IDS_DLL {
+        n += CODECVT_ID_COUNT
     }
     n
 }
@@ -507,6 +509,14 @@ priv fn register_with_base(
             .DataPtr(byte_reverse_table_va),
         )
         count += 1
+        for ci in 0u64..CODECVT_ID_COUNT {
+            reg.register_export(
+                MSVCP140_CODECVT_IDS_DLL,
+                .Name(CODECVT_ID_SYMBOLS[ci].clone()),
+                .DataPtr(byte_reverse_table_va + CODECVT_ID_OFFSET + (ci * CODECVT_ID_STRIDE)),
+            )
+            count += 1
+        }
     }
     count
 }
