@@ -471,6 +471,17 @@ pub fn clone_decoded_insn(ins: x86_ir.DecodedInsn) -> x86_ir.DecodedInsn {
 
 /// Serialize `cpu` byte-for-byte into raw memory at `addr` matching `x86_cpu.OFF_*`
 /// (`CPU_SIZE_BYTES = 0x390` bytes, unaligned-safe single bulk copy).
+///
+/// Relies on `x86_cpu.Cpu`'s invariant that `cpu.jx.ymm_dirty == 0` implies all
+/// `cpu.ymm_hi[0..32]` lanes are zero (maintained by `Cpu.ymm_hi_set` and the VEX
+/// emitter) to skip packing the 256-byte `ymm_hi` window on the common clean path;
+/// the zero-initialized staging buffer still zeroes `[addr + 0x180 .. addr + 0x280)`.
+///
+/// Note: in Blood `0.0.20`, `@ptr` is restricted to `extern service` slice parameters
+/// (`[T]`) and `port_guest_mem.GuestMemSys.{write_from,read_into}` accept only `[u8]`.
+/// A local `extern service` taking flat `@repr(C)` `Cpu` (`const Cpu *` / `Cpu *`)
+/// type-checks, but cannot be `provide`d inside a helper without adding it to `needs`
+/// (Wave 2 can wire a `CpuRawMemSys` service at root `main`/`test` entries).
 pub fn write_cpu_raw(
     addr: u64,
     cpu: x86_cpu.Cpu,
@@ -482,7 +493,11 @@ pub fn write_cpu_raw(
     }
     for i in 0u64..32u64 {
         std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_XMM + i * 8u64, cpu.xmm[i])
-        std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_YMM_HI + i * 8u64, cpu.ymm_hi[i])
+    }
+    if cpu.jx.ymm_dirty != 0u16 {
+        for i in 0u64..32u64 {
+            std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_YMM_HI + i * 8u64, cpu.ymm_hi[i])
+        }
     }
     std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_RIP, cpu.rip)
     buf[x86_cpu.OFF_CF] = bool_to_u8(cpu.cf)
@@ -530,62 +545,82 @@ pub fn write_cpu_raw(
     port_guest_mem.GuestMemSys.write_from(addr, buf, x86_cpu.CPU_SIZE_BYTES)
 }
 
-/// Deserialize a raw `x86_cpu.Cpu` (`CPU_SIZE_BYTES = 0x390` bytes, unaligned-safe).
-pub fn read_cpu_raw(addr: u64) -> x86_cpu.Cpu needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+/// Deserialize a raw `x86_cpu.Cpu` (`CPU_SIZE_BYTES = 0x390` bytes, unaligned-safe)
+/// directly into `cpu` without constructing a second `Cpu.new()`.
+///
+/// Skips unpacking `ymm_hi[0..32]` when the incoming `ymm_dirty` mask is `0`
+/// (clearing `cpu.ymm_hi` only if `cpu.jx.ymm_dirty` was previously non-zero, so
+/// transitions such as `vzeroupper` never leave stale upper lanes behind).
+pub fn read_cpu_raw_into(
+    addr: u64,
+    mut cpu: x86_cpu.Cpu,
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     check_guest_range(addr, x86_cpu.CPU_SIZE_BYTES)?
     let buf: [u8; 0x390] = [0u8; 0x390]
     port_guest_mem.GuestMemSys.read_into(addr, mut buf, x86_cpu.CPU_SIZE_BYTES)
-    let out = x86_cpu.Cpu.new()
+    let new_ymm_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_YMM_DIRTY)
     for i in 0u64..16u64 {
-        out.gpr[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_GPR + i * 8u64)
+        cpu.gpr[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_GPR + i * 8u64)
     }
     for i in 0u64..32u64 {
-        out.xmm[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_XMM + i * 8u64)
-        out.ymm_hi[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_YMM_HI + i * 8u64)
+        cpu.xmm[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_XMM + i * 8u64)
     }
-    out.rip = std.bytes.load_u64_le(buf, x86_cpu.OFF_RIP)
-    out.cf = buf[x86_cpu.OFF_CF] != 0u8
-    out.zf = buf[x86_cpu.OFF_ZF] != 0u8
-    out.sf = buf[x86_cpu.OFF_SF] != 0u8
-    out.of = buf[x86_cpu.OFF_OF] != 0u8
-    out.pfv = buf[x86_cpu.OFF_PFV]
-    out.df = buf[x86_cpu.OFF_DF] != 0u8
+    if new_ymm_dirty != 0u16 {
+        for i in 0u64..32u64 {
+            cpu.ymm_hi[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_YMM_HI + i * 8u64)
+        }
+    } else if cpu.jx.ymm_dirty != 0u16 {
+        cpu.ymm_hi = [0u64; 32]
+    }
+    cpu.rip = std.bytes.load_u64_le(buf, x86_cpu.OFF_RIP)
+    cpu.cf = buf[x86_cpu.OFF_CF] != 0u8
+    cpu.zf = buf[x86_cpu.OFF_ZF] != 0u8
+    cpu.sf = buf[x86_cpu.OFF_SF] != 0u8
+    cpu.of = buf[x86_cpu.OFF_OF] != 0u8
+    cpu.pfv = buf[x86_cpu.OFF_PFV]
+    cpu.df = buf[x86_cpu.OFF_DF] != 0u8
     for i in 0u64..16u64 {
-        out.last_bits[i] = buf[x86_cpu.OFF_LAST_BITS + i]
+        cpu.last_bits[i] = buf[x86_cpu.OFF_LAST_BITS + i]
     }
-    out.jx.budget = std.bytes.load_u64_le(buf, x86_cpu.OFF_BUDGET).cast_signed()
-    out.jx.target = std.bytes.load_u64_le(buf, x86_cpu.OFF_TARGET)
-    out.jx.table = std.bytes.load_u64_le(buf, x86_cpu.OFF_TABLE)
-    out.jx.mul = std.bytes.load_u64_le(buf, x86_cpu.OFF_MUL)
-    out.jx.codegen = std.bytes.load_u64_le(buf, x86_cpu.OFF_CODEGEN)
-    out.jx.atomic_locks = std.bytes.load_u64_le(buf, x86_cpu.OFF_ATOMIC_LOCKS)
-    out.jx.x87_state = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_STATE)
-    out.jx.teb = std.bytes.load_u64_le(buf, x86_cpu.OFF_TEB)
-    out.jx.ctx_sp = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_SP)
-    out.jx.ctx_blocks = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_BLOCKS)
-    out.jx.ctx_prof = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_PROF)
-    out.jx.ctx_entry = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_ENTRY)
-    out.jx.ctx_vagen = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_VAGEN)
-    out.jx.ras = std.bytes.load_u64_le(buf, x86_cpu.OFF_RAS)
-    out.jx.ctx_ras_cell = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_RAS_CELL)
-    out.jx.aot_dir = std.bytes.load_u64_le(buf, x86_cpu.OFF_AOT_DIR)
-    out.jx.aot_probe_hits = std.bytes.load_u64_le(buf, x86_cpu.OFF_AOT_PROBE_HITS)
-    out.jx.tsc_mode = buf[x86_cpu.OFF_TSC_MODE]
-    out.jx.lb_on = buf[x86_cpu.OFF_LB_ON]
-    out.jx.pad_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_JX + x86_cpu.OFF_JX_PAD_DIRTY)
-    out.jx.mxcsr = std.bytes.load_u32_le(buf, x86_cpu.OFF_MXCSR)
-    out.jx.host_fpcr = std.bytes.load_u64_le(buf, x86_cpu.OFF_HOST_FPCR)
-    out.jx.x87_helpers = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_HELPERS)
-    out.jx.avx512_state = std.bytes.load_u64_le(buf, x86_cpu.OFF_AVX512_STATE)
-    out.jx.avx512_helper = std.bytes.load_u64_le(buf, x86_cpu.OFF_AVX512_HELPER)
-    out.jx.entropy_fn = std.bytes.load_u64_le(buf, x86_cpu.OFF_ENTROPY_FN)
-    out.jx.sys_helpers = std.bytes.load_u64_le(buf, x86_cpu.OFF_SYS_HELPERS)
-    out.jx.x87_cw = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_CW)
-    out.jx.ic_table = std.bytes.load_u64_le(buf, x86_cpu.OFF_IC_TABLE)
-    out.jx.switch_yield_ctr = std.bytes.load_u32_le(buf, x86_cpu.OFF_SWITCH_YIELD_CTR)
-    out.jx.plain_call_hits = std.bytes.load_u64_le(buf, x86_cpu.OFF_PLAIN_CALL_HITS)
-    out.jx.ymm_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_YMM_DIRTY)
-    out.jx.zmm_hi_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_ZMM_HI_DIRTY)
+    cpu.jx.budget = std.bytes.load_u64_le(buf, x86_cpu.OFF_BUDGET).cast_signed()
+    cpu.jx.target = std.bytes.load_u64_le(buf, x86_cpu.OFF_TARGET)
+    cpu.jx.table = std.bytes.load_u64_le(buf, x86_cpu.OFF_TABLE)
+    cpu.jx.mul = std.bytes.load_u64_le(buf, x86_cpu.OFF_MUL)
+    cpu.jx.codegen = std.bytes.load_u64_le(buf, x86_cpu.OFF_CODEGEN)
+    cpu.jx.atomic_locks = std.bytes.load_u64_le(buf, x86_cpu.OFF_ATOMIC_LOCKS)
+    cpu.jx.x87_state = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_STATE)
+    cpu.jx.teb = std.bytes.load_u64_le(buf, x86_cpu.OFF_TEB)
+    cpu.jx.ctx_sp = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_SP)
+    cpu.jx.ctx_blocks = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_BLOCKS)
+    cpu.jx.ctx_prof = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_PROF)
+    cpu.jx.ctx_entry = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_ENTRY)
+    cpu.jx.ctx_vagen = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_VAGEN)
+    cpu.jx.ras = std.bytes.load_u64_le(buf, x86_cpu.OFF_RAS)
+    cpu.jx.ctx_ras_cell = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_RAS_CELL)
+    cpu.jx.aot_dir = std.bytes.load_u64_le(buf, x86_cpu.OFF_AOT_DIR)
+    cpu.jx.aot_probe_hits = std.bytes.load_u64_le(buf, x86_cpu.OFF_AOT_PROBE_HITS)
+    cpu.jx.tsc_mode = buf[x86_cpu.OFF_TSC_MODE]
+    cpu.jx.lb_on = buf[x86_cpu.OFF_LB_ON]
+    cpu.jx.pad_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_JX + x86_cpu.OFF_JX_PAD_DIRTY)
+    cpu.jx.mxcsr = std.bytes.load_u32_le(buf, x86_cpu.OFF_MXCSR)
+    cpu.jx.host_fpcr = std.bytes.load_u64_le(buf, x86_cpu.OFF_HOST_FPCR)
+    cpu.jx.x87_helpers = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_HELPERS)
+    cpu.jx.avx512_state = std.bytes.load_u64_le(buf, x86_cpu.OFF_AVX512_STATE)
+    cpu.jx.avx512_helper = std.bytes.load_u64_le(buf, x86_cpu.OFF_AVX512_HELPER)
+    cpu.jx.entropy_fn = std.bytes.load_u64_le(buf, x86_cpu.OFF_ENTROPY_FN)
+    cpu.jx.sys_helpers = std.bytes.load_u64_le(buf, x86_cpu.OFF_SYS_HELPERS)
+    cpu.jx.x87_cw = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_CW)
+    cpu.jx.ic_table = std.bytes.load_u64_le(buf, x86_cpu.OFF_IC_TABLE)
+    cpu.jx.switch_yield_ctr = std.bytes.load_u32_le(buf, x86_cpu.OFF_SWITCH_YIELD_CTR)
+    cpu.jx.plain_call_hits = std.bytes.load_u64_le(buf, x86_cpu.OFF_PLAIN_CALL_HITS)
+    cpu.jx.ymm_dirty = new_ymm_dirty
+    cpu.jx.zmm_hi_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_ZMM_HI_DIRTY)
+}
+
+/// Deserialize a raw `x86_cpu.Cpu` (`CPU_SIZE_BYTES = 0x390` bytes, unaligned-safe).
+pub fn read_cpu_raw(addr: u64) -> x86_cpu.Cpu needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let out = x86_cpu.Cpu.new()
+    read_cpu_raw_into(addr, mut out)?
     out
 }
 

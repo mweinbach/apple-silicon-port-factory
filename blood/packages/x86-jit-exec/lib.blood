@@ -42,6 +42,9 @@ namespace x86_jit_exec
 /// memory (`1024 * 4 * 16 B = 64 KiB`).
 pub const DEFAULT_IC_CAPACITY: u32 = 1024u32
 
+/// Default cold-block execution threshold before JIT-compiling (`0` = eager).
+pub const DEFAULT_HOT_THRESHOLD: u32 = 0u32
+
 /// Direct-branch chaining policy for `JitExecState`.
 @repr(u8)
 @derive(Copy, Eq, Hash, Show)
@@ -56,6 +59,45 @@ pub enum ChainingMode {
 pub enum ExtMode {
     Enabled
     Disabled
+}
+
+/// Configuration bundle for constructing a `JitExecState` via
+/// `JitExecState.with_exec_config`.
+@derive(Copy, Eq, Hash, Show)
+pub struct JitExecConfig {
+    pub run: x86_jit.JitRunConfig = x86_jit.JitRunConfig {
+        max_block_insns: x86_jit.DEFAULT_MAX_BLOCK_INSNS
+        max_block_bytes: x86_jit.DEFAULT_MAX_BLOCK_BYTES
+        opts: x86_jit.JitOptions {
+            max_insns: x86_jit.DEFAULT_MAX_BLOCK_INSNS
+            max_words: x86_jit.DEFAULT_MAX_BLOCK_WORDS
+            tso: true
+            track_last_bits: true
+            exact_nan: true
+            emit_chain_slots: true
+            hw_fpcr: false
+            gs_teb: false
+        }
+    }
+    pub chaining: ChainingMode = .Enabled
+    pub ext: ExtMode = .Enabled
+    pub ic_capacity: u32 = DEFAULT_IC_CAPACITY
+    pub hot_threshold: u32 = DEFAULT_HOT_THRESHOLD
+    /// Enable ARMv8.7 `FEAT_AFP` (`FPCR.AH`/`FIZ`) encoding in `mxcsr_to_fpcr`.
+    pub has_afp: bool = false
+}
+
+/// Construct a default `JitExecConfig` (eager compilation, chaining + ext enabled,
+/// `DEFAULT_IC_CAPACITY`, `has_afp = false`).
+pub fn JitExecConfig.default() -> JitExecConfig {
+    JitExecConfig {
+        run: x86_jit.JitRunConfig.default()
+        chaining: .Enabled
+        ext: .Enabled
+        ic_capacity: DEFAULT_IC_CAPACITY
+        hot_threshold: DEFAULT_HOT_THRESHOLD
+        has_afp: false
+    }
 }
 
 /// Cumulative `x86_jit_ext` block and W^X `IcTable` counters (64 bytes, `Copy`).
@@ -94,11 +136,18 @@ priv const FAST_FLAG_AOT: u8 = 16u8
 /// One precompiled read-only AOT block entry stored in a shared `AotCodeTable`.
 /// Backing ARM64 executable pages stay owned by the caller (`LoadedAot` or signed
 /// static `libaot_*.dylib`) and must remain RX until `AotCodeTable.clear()` runs.
+///
+/// `guest_bytes` records the block's exact x86-64 guest byte length when known
+/// (`0` falls back to the conservative upper bound `insn_count * 15` during
+/// `AotCodeTable.invalidate_range`).
 @derive(Copy, Eq, Hash, Show)
 pub struct AotBlockEntry {
     pub host_addr: u64
     pub chain_addr: u64
     pub insn_count: u32
+    pub guest_bytes: u32 = 0u32
+    pub static_host_call: bool = false
+    pub unguarded_ind_call: bool = false
 }
 
 priv struct AotTableInner {
@@ -110,10 +159,52 @@ priv struct AotTableInner {
 /// attached to one or more `JitExecState` instances. Blocks registered here must have
 /// been compiled with the same `JitOptions` (`hw_fpcr`, `gs_teb`, `tso`, `max_insns`)
 /// as the consuming `JitExecState`.
+///
+/// `gen` and `count` are mirrored in lock-free atomics so `run_burst_locked` checks
+/// invalidation generations without acquiring the backing map mutex.
 /// Call `destroy(move table)` when done; call `clear()` before unmapping any backing
 /// `LoadedAot` executable arena.
 pub linear struct AotCodeTable {
     priv inner: std.sync.Shared<std.sync.Mutex<AotTableInner>>
+    priv gen: std.sync.Shared<std.sync.Atomic<u64>>
+    priv count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn aot_bump_gen_locked(mut st: AotTableInner) -> u64 {
+    st.gen = std.u64.wrapping_add(st.gen, 1u64)
+    if st.gen == 0u64 {
+        st.gen = 1u64
+    }
+    st.gen
+}
+
+priv fn aot_publish_meta(table: AotCodeTable, count_val: u64, gen_val: u64) {
+    // Store `count` before `gen` (both Release) so readers loading `gen` Acquire
+    // before `count` Acquire observe the updated entry count for that generation.
+    std.sync.Shared.with(table.count) { c => c.store(count_val, .Release) }
+    std.sync.Shared.with(table.gen) { g => g.store(gen_val, .Release) }
+}
+
+priv fn aot_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 {
+        return false
+    }
+    let a_last_off = a_len - 1u64
+    let b_last_off = b_len - 1u64
+    let a_wraps = a_start > std.u64.MAX - a_last_off
+    let b_wraps = b_start > std.u64.MAX - b_last_off
+    if !a_wraps && !b_wraps {
+        return a_start <= b_start + b_last_off && b_start <= a_start + a_last_off
+    }
+    if a_wraps && b_wraps {
+        return true
+    }
+    if a_wraps {
+        let a_hi_rem = std.u64.wrapping_add(a_start, a_last_off)
+        return b_start + b_last_off >= a_start || b_start <= a_hi_rem
+    }
+    let b_hi_rem = std.u64.wrapping_add(b_start, b_last_off)
+    a_start + a_last_off >= b_start || a_start <= b_hi_rem
 }
 
 /// Construct an empty `AotCodeTable`.
@@ -123,12 +214,18 @@ pub fn AotCodeTable.new() -> AotCodeTable {
             entries: Map.new()
             gen: 0u64
         })
+        gen: std.sync.Shared.new_atomic(0u64)
+        count: std.sync.Shared.new_atomic(0u64)
     }
 }
 
 /// Share a reference to the same underlying `AotCodeTable`.
 pub fn AotCodeTable.share(table: AotCodeTable) -> AotCodeTable {
-    AotCodeTable { inner: std.sync.Shared.share(table.inner) }
+    AotCodeTable {
+        inner: std.sync.Shared.share(table.inner)
+        gen: std.sync.Shared.share(table.gen)
+        count: std.sync.Shared.share(table.count)
+    }
 }
 
 /// Insert a batch of `(guest_rip, entry)` records (skipping zero `host_addr`,
@@ -152,19 +249,74 @@ pub fn AotCodeTable.insert_batch(table: AotCodeTable, items: [(u64, AotBlockEntr
             }
         }
         if added > 0u64 {
-            st.gen = std.u64.wrapping_add(st.gen, 1u64)
-            if st.gen == 0u64 {
-                st.gen = 1u64
-            }
+            let new_gen = aot_bump_gen_locked(mut st)
+            aot_publish_meta(table, st.entries.len(), new_gen)
         }
         added
     }
 }
 
-/// Return the number of registered AOT blocks.
+/// Return the table's monotonic generation counter (`0` until first mutation,
+/// skipping `0` on wrap) via a lock-free atomic acquire load.
+pub fn AotCodeTable.generation(table: AotCodeTable) -> u64 {
+    std.sync.Shared.with(table.gen) { g => g.load(.Acquire) }
+}
+
+/// Return the number of registered AOT blocks via a lock-free atomic acquire load.
 pub fn AotCodeTable.len(table: AotCodeTable) -> u64 {
+    std.sync.Shared.with(table.count) { c => c.load(.Acquire) }
+}
+
+/// Remove every AOT entry whose guest byte span overlaps `[base, base + len)`,
+/// bumping `generation` whenever at least one entry is removed.
+///
+/// Passing `base == 0 && len == 0` clears all entries and unconditionally bumps
+/// `generation` (so attached threads flush their `fast_map` on their next sync).
+/// Any other call with `len == 0` is a no-op returning `0`.
+/// Returns the number of removed entries.
+pub fn AotCodeTable.invalidate_range(table: AotCodeTable, base: u64, len: u64) -> u64 {
+    let full_clear = base == 0u64 && len == 0u64
+    if len == 0u64 && !full_clear {
+        return 0u64
+    }
+    if !full_clear && table.len() == 0u64 {
+        return 0u64
+    }
     std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.entries.len()
+        if full_clear {
+            let removed = st.entries.len()
+            if removed > 0u64 {
+                st.entries = Map.new()
+            }
+            let new_gen = aot_bump_gen_locked(mut st)
+            aot_publish_meta(table, 0u64, new_gen)
+            return removed
+        }
+        if st.entries.is_empty() {
+            return 0u64
+        }
+        let to_remove: Vec<u64> = []
+        for rip in st.entries.keys_view() {
+            if st.entries.get_view(rip) is .Some(ent) {
+                let span = if ent.guest_bytes > 0u32 {
+                    ent.guest_bytes.to_u64()
+                } else {
+                    ent.insn_count.to_u64() * 15u64
+                }
+                if aot_ranges_overlap(rip, span, base, len) {
+                    to_remove.push(rip)
+                }
+            }
+        }
+        let removed = to_remove.len()
+        if removed > 0u64 {
+            for rip in to_remove {
+                let _ = st.entries.remove(rip)
+            }
+            let new_gen = aot_bump_gen_locked(mut st)
+            aot_publish_meta(table, st.entries.len(), new_gen)
+        }
+        removed
     }
 }
 
@@ -173,24 +325,18 @@ pub fn AotCodeTable.clear(table: AotCodeTable) {
     std.sync.Shared.with_mutex(table.inner) { mut st =>
         if !st.entries.is_empty() {
             st.entries = Map.new()
-            st.gen = std.u64.wrapping_add(st.gen, 1u64)
-            if st.gen == 0u64 {
-                st.gen = 1u64
-            }
+            let new_gen = aot_bump_gen_locked(mut st)
+            aot_publish_meta(table, 0u64, new_gen)
         }
     }
 }
 
 /// Release this handle to the shared `AotCodeTable`.
 pub fn AotCodeTable.destroy(move table: AotCodeTable) {
-    let AotCodeTable { inner } = table
+    let AotCodeTable { inner, gen, count } = table
     std.sync.Shared.release_mutex(move inner)
-}
-
-priv fn aot_table_meta(table: AotCodeTable) -> (u64, u64) {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        (st.gen, st.entries.len())
-    }
+    std.sync.Shared.release_atomic(move gen)
+    std.sync.Shared.release_atomic(move count)
 }
 
 priv fn aot_table_lookup(table: AotCodeTable, rip: u64) -> Option<AotBlockEntry> {
@@ -259,6 +405,11 @@ priv struct JitExecInner {
     aot_only: bool
     aot_hits: u64
     last_aot_gen: u64
+    last_aot_len: u64
+    has_afp: bool
+    last_fpcr: u64
+    last_fpcr_valid: bool
+    fpcr_writes: u64
 }
 
 /// Inspectable linear handle holding the `x86_jit.JitCache`, lazily allocated
@@ -306,7 +457,7 @@ priv fn state_with_ic_capacity(
             totals: x86_exec.JitBurstStats.zero()
             enable_ext: ext == .Enabled
             ic_capacity
-            hot_threshold: 0u32
+            hot_threshold: DEFAULT_HOT_THRESHOLD
             hot_counts: Vec.new()
             hot_tags: Vec.new()
             fast_map: Vec.new()
@@ -338,6 +489,11 @@ priv fn state_with_ic_capacity(
             aot_only: false
             aot_hits: 0u64
             last_aot_gen: 0u64
+            last_aot_len: 0u64
+            has_afp: false
+            last_fpcr: 0u64
+            last_fpcr_valid: false
+            fpcr_writes: 0u64
         })
         aot: AotCodeTable.new()
     }
@@ -373,6 +529,7 @@ pub fn JitExecState.set_aot_table(mut state: JitExecState, move table: AotCodeTa
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.has_aot = true
         slot.last_aot_gen = 0u64
+        slot.last_aot_len = 0u64
         ensure_fast_map_locked(mut slot)
         slot.bailout_rips = Map.new()
         bump_fast_gen(mut slot)
@@ -413,17 +570,44 @@ pub fn JitExecState.set_hot_threshold(state: JitExecState, threshold: u32) {
             slot.hot_counts = move v
             slot.hot_tags = move t
         }
-        if threshold > 0u32 && slot.fast_map.is_empty() {
-            let fm: Vec<FastBlockSlot> = Vec.with_capacity(FAST_MAP_SLOTS)
-            for _ in 0u64..FAST_MAP_SLOTS {
-                fm.push(empty_fast_slot())
-            }
-            slot.fast_map = move fm
-            if slot.fast_gen == 0u32 {
-                slot.fast_gen = 1u32
-            }
+        if threshold > 0u32 {
+            ensure_fast_map_locked(mut slot)
         }
     }
+}
+
+/// Return the currently configured cold-block `hot_threshold`.
+pub fn JitExecState.hot_threshold(state: JitExecState) -> u32 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.hot_threshold
+    }
+}
+
+/// Enable or disable ARMv8.7 `FEAT_AFP` (`FPCR.AH`/`FIZ`) encoding in
+/// `mxcsr_to_fpcr` when `hw_fpcr` is active.
+pub fn JitExecState.set_has_afp(state: JitExecState, enabled: bool) {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.has_afp = enabled
+    }
+}
+
+/// Return whether `FEAT_AFP` `FPCR` encoding is enabled on `state`.
+pub fn JitExecState.has_afp(state: JitExecState) -> bool {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.has_afp
+    }
+}
+
+/// Construct a `JitExecState` from a `JitExecConfig`.
+pub fn JitExecState.with_exec_config(cfg: JitExecConfig) -> JitExecState {
+    let st = state_with_ic_capacity(cfg.run, cfg.chaining, cfg.ext, cfg.ic_capacity)
+    if cfg.hot_threshold > 0u32 {
+        st.set_hot_threshold(cfg.hot_threshold)
+    }
+    if cfg.has_afp {
+        st.set_has_afp(true)
+    }
+    st
 }
 
 /// Construct a `JitExecState` with explicit inline-cache site capacity.
@@ -1068,8 +1252,11 @@ priv fn step_interp_detail(
     mut stats: x86_exec.JitBurstStats,
 ) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys } {
     let cur_rip = cpu.rip
-    let ins = match move (try decode_cache.decode_guest(cur_rip)) {
-        .Ok(i) => i
+    let view_res = try decode_cache.decode_guest_view(cur_rip)
+    let step_res: Result<x86_interp.StepStop, port_guest_mem.MemError> = match view_res {
+        .Ok(.Some(ins_view)) => {
+            try x86_interp.step_detail_with(mut cpu, ins_view, ctx) { va => hooks.is_host_target(va) }
+        }
         .Err(.NullAddress) => {
             cpu.rip = 0u64
             return .Some(.NullRip { stats })
@@ -1079,8 +1266,24 @@ priv fn step_interp_detail(
             return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
         }
         .Err(e) => return .Some(.Error { err: e, stats })
+        .Ok(.None) => {
+            // Uncached (`capacity() == 0`) or invalid instruction: fall back to owned decode.
+            let ins = match move (try decode_cache.decode_guest(cur_rip)) {
+                .Ok(i) => i
+                .Err(.NullAddress) => {
+                    cpu.rip = 0u64
+                    return .Some(.NullRip { stats })
+                }
+                .Err(.Decode(de)) => {
+                    cpu.rip = cur_rip
+                    return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+                }
+                .Err(e) => return .Some(.Error { err: e, stats })
+            }
+            try x86_interp.step_detail_with(mut cpu, ins, ctx) { va => hooks.is_host_target(va) }
+        }
     }
-    match (try x86_interp.step_detail_with(mut cpu, ins, ctx) { va => hooks.is_host_target(va) }) {
+    match step_res {
         .Err(me) => {
             cpu.rip = cur_rip
             .Some(.MemFault { rip: cur_rip, err: me, stats })
@@ -1098,10 +1301,25 @@ priv fn step_interp_detail(
     }
 }
 
+priv fn invalidate_ic_entries_locked(mut slot: JitExecInner) needs { port_guest_mem.GuestMemSys } {
+    if !slot.ic_table.is_empty() {
+        match (try slot.ic_table[0u64].invalidate_all()) {
+            .Ok(_) => {
+                slot.ic_invalidations += 1u64
+                slot.ic_dirty = false
+            }
+            .Err(_) => {
+                slot.ic_dirty = true
+            }
+        }
+    }
+}
+
 priv fn sync_generations(
     mut slot: JitExecInner,
     arena: x86_exec.JitArena,
     hooks: x86_exec.HookRegistry,
+    aot: AotCodeTable,
 ) needs { port_guest_mem.GuestMemSys } {
     if slot.ic_dirty || slot.ic_table_reset_needed {
         clear_locked_with_mem(mut slot, true)
@@ -1128,6 +1346,17 @@ priv fn sync_generations(
     slot.last_hooks_gen = hgen
     slot.last_hooks_len = hlen
     slot.hooks_gen_seen = true
+    // Synchronize attached `AotCodeTable` via a single lock-free generation load.
+    if slot.has_aot {
+        let agen = aot.generation()
+        if agen != slot.last_aot_gen {
+            slot.bailout_rips = Map.new()
+            bump_fast_gen(mut slot)
+            invalidate_ic_entries_locked(mut slot)
+            slot.last_aot_gen = agen
+            slot.last_aot_len = aot.len()
+        }
+    }
 }
 
 priv fn outcome_stats(o: x86_exec.JitBurstOutcome) -> x86_exec.JitBurstStats {
@@ -1178,23 +1407,33 @@ priv fn flush_cpu_from_buf(
     if !cpu_in_buf {
         return
     }
-    let loaded = x86_exec.read_cpu_raw(cpu_buf_addr)?
+    x86_exec.read_cpu_raw_into(cpu_buf_addr, mut cpu)?
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_IC_TABLE, saved_ic)
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, saved_ctx)
-    loaded.jx.ic_table = saved_ic
-    loaded.jx.ctx_entry = saved_ctx
-    cpu = loaded
+    cpu.jx.ic_table = saved_ic
+    cpu.jx.ctx_entry = saved_ctx
     cpu_in_buf = false
 }
 
+priv fn set_fpcr_cached(mut slot: JitExecInner, want: u64) needs { port_guest_mem.GuestMemSys } {
+    if slot.last_fpcr_valid && slot.last_fpcr == want {
+        return
+    }
+    port_guest_mem.write_fpcr(want)
+    slot.last_fpcr = want
+    slot.last_fpcr_valid = true
+    slot.fpcr_writes += 1u64
+}
+
 priv fn step_interp_synced(
+    mut slot: JitExecInner,
     cpu_buf_addr: u64,
     mut cpu: x86_cpu.Cpu,
     mut cpu_in_buf: bool,
     saved_ic: u64,
     saved_ctx: u64,
     host_fpcr: u64,
-    mut cur_fpcr: u64,
+    host_fpcr_loaded: bool,
     ctx: x86_interp.InterpCtx,
     mut decode_cache: x86_exec.DecodeCache,
     hooks: x86_exec.HookRegistry,
@@ -1205,9 +1444,8 @@ priv fn step_interp_synced(
             return .Some(.Error { err: e, stats })
         }
     }
-    if cur_fpcr != host_fpcr {
-        port_guest_mem.write_fpcr(host_fpcr)
-        cur_fpcr = host_fpcr
+    if host_fpcr_loaded {
+        set_fpcr_cached(mut slot, host_fpcr)
     }
     step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats)
 }
@@ -1222,21 +1460,13 @@ priv fn run_burst_locked(
     mut decode_cache: x86_exec.DecodeCache,
     mut arena: x86_exec.JitArena,
     hooks: x86_exec.HookRegistry,
-    host_fpcr: u64,
+    mut host_fpcr: u64,
+    mut host_fpcr_loaded: bool,
     aot: AotCodeTable,
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys } {
     let stats = x86_exec.JitBurstStats.zero()
-    sync_generations(mut slot, arena, hooks)
-    let aot_active = false
-    if slot.has_aot {
-        let (agen, alen) = aot_table_meta(aot)
-        if agen != slot.last_aot_gen {
-            slot.bailout_rips = Map.new()
-            bump_fast_gen(mut slot)
-            slot.last_aot_gen = agen
-        }
-        aot_active = alen > 0u64
-    }
+    sync_generations(mut slot, arena, hooks, aot)
+    let aot_active = slot.has_aot && slot.last_aot_len > 0u64
     if arena.is_closed() {
         return .Error { err: .ArenaClosed, stats }
     }
@@ -1250,14 +1480,13 @@ priv fn run_burst_locked(
     if eff_opts.max_insns > slot.cfg.max_block_insns {
         eff_opts.max_insns = slot.cfg.max_block_insns
     }
-    if eff_opts.gs_teb != slot.cfg.opts.gs_teb {
+    if eff_opts.gs_teb != slot.cfg.opts.gs_teb || eff_opts.tso != slot.cfg.opts.tso {
         aot_active = false
     }
     let has_hooks = !hooks.is_empty()
     let use_ic = !slot.aot_only && slot.enable_ext && slot.cache.enable_chaining && slot.ic_capacity > 0u32
     let pending_ic_site: Option<u32> = .None
     let cpu_in_buf = false
-    let cur_fpcr = host_fpcr
     let saved_ic = cpu.jx.ic_table
     let saved_ctx = cpu.jx.ctx_entry
     let call_frame = port_guest_mem.CallFrame.zero()
@@ -1327,7 +1556,7 @@ priv fn run_burst_locked(
             if fe.gen == slot.fast_gen && fe.rip == rip {
                 if (fe.flags & FAST_FLAG_BAILOUT) != 0u8 {
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1340,7 +1569,9 @@ priv fn run_burst_locked(
                     blk_static_host_call = (fe.flags & FAST_FLAG_STATIC_HOST) != 0u8
                     blk_unguarded_ind_call = (fe.flags & FAST_FLAG_UNGUARDED_IC) != 0u8
                     if is_aot_fast {
-                        slot.aot_hits += 1u64
+                        if !blk_static_host_call && !blk_unguarded_ind_call {
+                            slot.aot_hits += 1u64
+                        }
                     } else if (fe.flags & FAST_FLAG_EXT) != 0u8 {
                         slot.ext_block_hits += 1u64
                     }
@@ -1353,15 +1584,24 @@ priv fn run_burst_locked(
                 host_addr = aent.host_addr
                 chain_addr = aent.chain_addr
                 blk_insns = aent.insn_count
-                slot.aot_hits += 1u64
-                fast_map_store(mut slot, rip, host_addr, chain_addr, blk_insns, FAST_FLAG_AOT)
+                blk_static_host_call = aent.static_host_call
+                blk_unguarded_ind_call = aent.unguarded_ind_call
+                let aflags: u8 = FAST_FLAG_AOT
+                    | (if blk_static_host_call { FAST_FLAG_STATIC_HOST } else { 0u8 })
+                    | (if blk_unguarded_ind_call { FAST_FLAG_UNGUARDED_IC } else { 0u8 })
+                fast_map_store(mut slot, rip, host_addr, chain_addr, blk_insns, aflags)
+                if !blk_static_host_call && !blk_unguarded_ind_call {
+                    slot.aot_hits += 1u64
+                }
                 found = true
             }
         }
         if !found && slot.aot_only {
-            fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
+            if aot_active {
+                fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
+            }
             pending_ic_site = .None
-            if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+            if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 return done
             }
             continue
@@ -1392,7 +1632,7 @@ priv fn run_burst_locked(
             if slot.bailout_rips.contains(rip) {
                 fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
                 pending_ic_site = .None
-                if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                     return done
                 }
                 continue
@@ -1404,7 +1644,7 @@ priv fn run_burst_locked(
                     slot.hot_tags[hidx] = rip
                     slot.hot_counts[hidx] = hc + 1u32
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1442,7 +1682,7 @@ priv fn run_burst_locked(
             if n == 0u64 {
                 pending_ic_site = .None
                 stats.bailouts += 1u64
-                if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                     return done
                 }
                 continue
@@ -1458,7 +1698,7 @@ priv fn run_burst_locked(
             if has_hooks && is_direct_host_call(insns[compile_n - 1u64], hooks) {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1469,7 +1709,7 @@ priv fn run_burst_locked(
             if has_hooks && is_indirect_call(insns[compile_n - 1u64]) && !can_use_ic {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1495,7 +1735,7 @@ priv fn run_burst_locked(
                     pending_ic_site = .None
                     slot.bailout_rips.insert(rip, true)
                     fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1505,7 +1745,7 @@ priv fn run_burst_locked(
                     slot.bailout_rips.insert(rip, true)
                     fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
                     stats.bailouts += 1u64
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1585,7 +1825,7 @@ priv fn run_burst_locked(
             || blk_static_host_call
             || blk_unguarded_ind_call
         {
-            if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+            if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 return done
             }
             continue
@@ -1593,12 +1833,15 @@ priv fn run_burst_locked(
 
         if !cpu_in_buf {
             if eff_opts.hw_fpcr {
-                let want = (host_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
-                    | x86_cpu.mxcsr_to_fpcr(cpu.jx.mxcsr, false)
-                if want != cur_fpcr {
-                    port_guest_mem.write_fpcr(want)
-                    cur_fpcr = want
+                if !host_fpcr_loaded {
+                    host_fpcr = port_guest_mem.read_fpcr()
+                    host_fpcr_loaded = true
+                    slot.last_fpcr = host_fpcr
+                    slot.last_fpcr_valid = true
                 }
+                let want = (host_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
+                    | x86_cpu.mxcsr_to_fpcr(cpu.jx.mxcsr, slot.has_afp)
+                set_fpcr_cached(mut slot, want)
             }
             saved_ic = cpu.jx.ic_table
             saved_ctx = cpu.jx.ctx_entry
@@ -1647,7 +1890,7 @@ priv fn run_burst_locked(
                 }
                 return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
             }
-            if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+            if step_interp_synced(mut slot, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 return done
             }
             if is_guarded_call_miss {
@@ -1714,8 +1957,8 @@ priv fn run_state_burst(
     hooks: x86_exec.HookRegistry,
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys } {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
-        let track_fpcr = slot.cfg.opts.hw_fpcr
-        let saved_fpcr = if track_fpcr { port_guest_mem.read_fpcr() } else { 0u64 }
+        let saved_fpcr: u64 = 0u64
+        let host_fpcr_loaded = false
         let out = run_burst_locked(
             mut slot,
             mut cpu,
@@ -1725,11 +1968,12 @@ priv fn run_state_burst(
             mut decode_cache,
             mut arena,
             hooks,
-            saved_fpcr,
+            mut saved_fpcr,
+            mut host_fpcr_loaded,
             state.aot,
         )
-        if track_fpcr && port_guest_mem.read_fpcr() != saved_fpcr {
-            port_guest_mem.write_fpcr(saved_fpcr)
+        if host_fpcr_loaded {
+            set_fpcr_cached(mut slot, saved_fpcr)
         }
         add_totals(mut slot.totals, outcome_stats(out))
         out
@@ -1747,21 +1991,59 @@ priv fn invalidate_state_range(
         if slot.ic_dirty || slot.ic_table_reset_needed {
             clear_locked_with_mem(mut slot, true)
         }
-        if len > 0u64 && !slot.bailout_rips.is_empty() {
-            slot.bailout_rips = Map.new()
-            bump_fast_gen(mut slot)
+        if start == 0u64 && len == 0u64 {
+            let aot_removed = if slot.has_aot {
+                state.aot.invalidate_range(0u64, 0u64)
+            } else {
+                0u64
+            }
+            let jit_removed = slot.cache.len()
+            clear_locked_with_mem(mut slot, true)
+            if slot.has_aot {
+                slot.last_aot_gen = state.aot.generation()
+                slot.last_aot_len = state.aot.len()
+            }
+            return (jit_removed + aot_removed, .None)
         }
-        if len == 0u64 || slot.cache.is_empty() {
+        // Always bump `fast_gen` even when `bailout_rips` and `slot.cache` are empty
+        // so direct-mapped `fast_map` entries (including AOT hits) never stay stale.
+        bump_fast_gen(mut slot)
+        if len == 0u64 {
             return (0u64, .None)
+        }
+        if !slot.bailout_rips.is_empty() {
+            slot.bailout_rips = Map.new()
+        }
+        let aot_removed = if slot.has_aot {
+            state.aot.invalidate_range(start, len)
+        } else {
+            0u64
+        }
+        if aot_removed > 0u64 {
+            slot.last_aot_gen = state.aot.generation()
+            slot.last_aot_len = state.aot.len()
+        }
+        if slot.cache.is_empty() {
+            if aot_removed > 0u64 {
+                invalidate_ic_entries_locked(mut slot)
+            }
+            return (aot_removed, .None)
         }
         match (try slot.cache.invalidate_range(start, len)) {
             .Ok(n) => {
                 if n > 0u64 {
                     prune_evicted_metadata(mut slot)
+                } else if aot_removed > 0u64 {
+                    invalidate_ic_entries_locked(mut slot)
                 }
-                (n, .None)
+                (n + aot_removed, .None)
             }
-            .Err(e) => (0u64, .Some(map_jit_err(e)))
+            .Err(e) => {
+                if aot_removed > 0u64 {
+                    invalidate_ic_entries_locked(mut slot)
+                }
+                (0u64, .Some(map_jit_err(e)))
+            }
         }
     }
     if res.1 is .Some(err) {
@@ -1771,6 +2053,17 @@ priv fn invalidate_state_range(
 }
 
 // Private white-box inspection helpers used solely by `x86_jit_exec_tests.blood`.
+priv fn state_fast_gen(state: JitExecState) -> u32 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.fast_gen
+    }
+}
+
+priv fn state_fpcr_state(state: JitExecState) -> (u64, bool, u64) {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        (slot.last_fpcr, slot.last_fpcr_valid, slot.fpcr_writes)
+    }
+}
 priv fn state_block_host_addr(state: JitExecState, entry_rip: u64) -> Option<u64> {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         if slot.cache.peek(entry_rip) is .Some(blk) {

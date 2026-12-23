@@ -1853,3 +1853,282 @@ test "raw byte invalid 0x06 legacy x87 alias invalid vex and cross page vex deco
         assert engine.cache.len() == 2u64
     }
 }
+
+test "decode cache 16k default cached page size view and o1 invalidate range" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, code_len) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(code, code_len) }
+
+        // `mov eax, 1` (5 B at +0), `ret` (1 B at +5), `mov eax, 2` (5 B at +0x100).
+        wr_bytes(code + 0u64, [0xB8u8, 1u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        wr_bytes(code + 0x100u64, [0xB8u8, 2u8, 0u8, 0u8, 0u8])?
+
+        assert DEFAULT_DECODE_CACHE_CAP == 16384u64
+        let dc = DecodeCache.new()
+        assert dc.capacity() == 16384u64
+        assert dc.page_sz == 0u64
+        assert dc.slots.is_empty()
+
+        // First `decode_guest_view` caches `page_sz` and records a miss.
+        let v1_mn: x86_ir.Mnemonic = match dc.decode_guest_view(code)? {
+            .Some(ins) => ins.mnemonic
+            .None => .Invalid
+        }
+        assert v1_mn == .Mov
+        assert dc.page_sz == host_page_size()
+        assert dc.stats().misses == 1u64 && dc.stats().hits == 0u64
+
+        // Second `decode_guest_view` is a zero-clone hit.
+        let v1_hit = match dc.decode_guest_view(code)? {
+            .Some(ins) => (ins.ip, ins.len)
+            .None => (0u64, 0u8)
+        }
+        assert v1_hit == (code, 5u8)
+        assert dc.stats().misses == 1u64 && dc.stats().hits == 1u64
+
+        // `cap == 0` returns `.None` without mutating stats.
+        let uncached = DecodeCache.with_capacity(0u64)
+        assert uncached.decode_guest_view(code)?.is_none()
+        assert uncached.stats().misses == 0u64
+
+        let _ = dc.decode_guest(code + 5u64)?
+        let _ = dc.decode_guest(code + 0x100u64)?
+        assert dc.len() == 3u64
+        let gen0 = dc.generation
+
+        // Small mid-instruction invalidation probes candidate RIPs directly without bumping `generation`.
+        assert dc.invalidate_range(code, 0u64) == 0u64
+        assert dc.invalidate_range(code + 2u64, 1u64) == 1u64
+        assert dc.generation == gen0
+        assert dc.len() == 2u64
+        assert dc.peek(code).is_none()
+        assert dc.peek(code + 5u64).is_some()
+        assert dc.peek(code + 0x100u64).is_some()
+
+        // Wrap-safe small invalidation touching `u64.MAX`.
+        let hi_rip = std.u64.MAX - 1u64
+        dc.insert(x86_ir.DecodedInsn {
+            ip: hi_rip, len: 2u8, mnemonic: .Nop, op_count: 0u8,
+            ops: [x86_ir.Operand.none(); 5], flow: .Next, cond: .None, flags: 0u32,
+            op_size_bits: 0u16, addr_size_bits: 64u8,
+            gpr_read_mask: 0u16, gpr_write_mask: 0u16, flag_read_mask: 0u8, flag_write_mask: 0u8, rounding_control: 0u8,
+        })
+        assert dc.invalidate_range(std.u64.MAX, 2u64) == 1u64
+        assert dc.peek(hi_rip).is_none()
+        assert dc.peek(code + 5u64).is_some()
+
+        // Large range (`> 1024`, e.g. 4 KiB page) performs an O(1) generation-bump `clear()`.
+        assert dc.invalidate_range(code, 4096u64) == 2u64
+        assert dc.generation != gen0
+        assert dc.is_empty()
+        assert dc.peek(code + 0x100u64).is_none()
+
+        // Full flush `(0, 0)` also clears via O(1) generation bump.
+        let _ = dc.decode_guest(code)?
+        let _ = dc.decode_guest(code + 5u64)?
+        let gen1 = dc.generation
+        assert dc.invalidate_range(0u64, 0u64) == 2u64
+        assert dc.generation != gen1
+        assert dc.is_empty()
+    }
+}
+
+test "write_cpu_raw and read_cpu_raw_into exact round trip and clean ymm_hi" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_len) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(mem, mem_len) }
+
+        // Deliberately unaligned base (`+3`).
+        let raw = mem + 3u64
+        port_guest_mem.fill(raw, 0xAAu8, x86_cpu.CPU_SIZE_BYTES)?
+
+        let cpu = x86_cpu.Cpu.new()
+        for i in 0u64..16u64 {
+            cpu.gpr[i] = 0x1000_0000_0000_0000u64 + i * 0x1111_2222u64
+            cpu.last_bits[i] = if (i & 1u64) == 0u64 { 8u8 } else { 64u8 }
+        }
+        for i in 0u64..32u64 {
+            cpu.xmm[i] = 0x2000_0000_0000_0000u64 + i * 0x3333u64
+        }
+        cpu.ymm_hi_set(0u8, 0x1111u64, 0x2222u64)
+        cpu.ymm_hi_set(15u8, 0xAAAA_BBBBu64, 0xCCCC_DDDDu64)
+        cpu.rip = 0x1400_1234_5678u64
+        cpu.cf = true
+        cpu.zf = false
+        cpu.sf = true
+        cpu.of = true
+        cpu.pfv = 0x06u8
+        cpu.df = true
+        cpu.jx.budget = -77i64
+        cpu.jx.target = 0x11u64
+        cpu.jx.table = 0x22u64
+        cpu.jx.mul = 0x33u64
+        cpu.jx.codegen = 0x44u64
+        cpu.jx.atomic_locks = 0x55u64
+        cpu.jx.x87_state = 0x66u64
+        cpu.jx.teb = 0x77u64
+        cpu.jx.ctx_sp = 0x88u64
+        cpu.jx.ctx_blocks = 0x99u64
+        cpu.jx.ctx_prof = 0xAAu64
+        cpu.jx.ctx_entry = 0xBBu64
+        cpu.jx.ctx_vagen = 0xCCu64
+        cpu.jx.ras = 0xDDu64
+        cpu.jx.ctx_ras_cell = 0xEEu64
+        cpu.jx.aot_dir = 0xFFu64
+        cpu.jx.aot_probe_hits = 0x101u64
+        cpu.jx.tsc_mode = 6u8
+        cpu.jx.lb_on = 0u8
+        cpu.jx.pad_dirty = 0x1234u16
+        cpu.jx.mxcsr = 0x9FC0u32
+        cpu.jx.host_fpcr = 0x202u64
+        cpu.jx.x87_helpers = 0x303u64
+        cpu.jx.avx512_state = 0x404u64
+        cpu.jx.avx512_helper = 0x505u64
+        cpu.jx.entropy_fn = 0x606u64
+        cpu.jx.sys_helpers = 0x707u64
+        cpu.jx.x87_cw = 0x808u64
+        cpu.jx.ic_table = 0x909u64
+        cpu.jx.switch_yield_ctr = 0xABCDu32
+        cpu.jx.plain_call_hits = 0xA0Au64
+        cpu.jx.zmm_hi_dirty = 0x5A5Au16
+
+        write_cpu_raw(raw, cpu)?
+        // Spot-check exact ABI offsets and zeroed padding holes.
+        assert rd_u64(raw + x86_cpu.OFF_RIP)? == cpu.rip
+        assert rd_u8(raw + x86_cpu.OFF_CF)? == 1u8
+        assert rd_u8(raw + x86_cpu.OFF_ZF)? == 0u8
+        assert rd_u8(raw + x86_cpu.OFF_DF)? == 1u8
+        assert rd_u16(raw + 0x29Eu64)? == 0u16
+        assert rd_u32(raw + x86_cpu.OFF_MXCSR)? == 0x9FC0u32
+        assert rd_u32(raw + 0x374u64)? == 0u32
+        assert rd_u16(raw + x86_cpu.OFF_YMM_DIRTY)? == 0x8001u16
+        assert rd_u16(raw + x86_cpu.OFF_ZMM_HI_DIRTY)? == 0x5A5Au16
+        assert rd_u64(raw + 0x388u64)? == 0u64
+
+        assert read_cpu_raw(raw)? == cpu
+
+        let dst = x86_cpu.Cpu.new()
+        dst.ymm_hi_set(5u8, 0x9999u64, 0x8888u64)
+        read_cpu_raw_into(raw, mut dst)?
+        assert dst == cpu
+
+        // Clean `ymm_hi` (`ymm_dirty == 0`): raw buffer upper lanes are zeroed on write,
+        // and `read_cpu_raw_into` clears previously dirty `dst.ymm_hi` (e.g. after `vzeroupper`).
+        cpu.ymm_hi_clear_all()
+        assert cpu.jx.ymm_dirty == 0u16
+        write_cpu_raw(raw, cpu)?
+        assert rd_u64(raw + x86_cpu.OFF_YMM_HI)? == 0u64
+        assert rd_u64(raw + x86_cpu.OFF_YMM_HI + 30u64 * 8u64)? == 0u64
+        read_cpu_raw_into(raw, mut dst)?
+        assert dst.jx.ymm_dirty == 0u16
+        assert dst.ymm_hi == [0u64; 32]
+        assert dst == cpu
+
+        // Non-0/1 raw flag byte normalizes to `true`.
+        wr_u8(raw + x86_cpu.OFF_ZF, 0xFEu8)?
+        read_cpu_raw_into(raw, mut dst)?
+        assert dst.zf
+    }
+}
+
+test "hook registry split band and low band bloom fast reject" {
+    let reg = HookRegistry.new()
+    assert !hook_passes_fast_filter(reg, 0x1_4000_1000u64)
+    assert !hook_passes_fast_filter(reg, 0xFFFF_5700_0000_0000u64)
+
+    // High-band Win32 hook must leave low-band bounds empty so guest code skips `Map.contains`.
+    let hi_va: u64 = 0xFFFF_5700_0000_0000u64
+    let _ = reg.register(hi_va, "kernel32.dll", "ExitProcess", HOOK_FLAG_NORETURN)?
+    assert reg.low_min == std.u64.MAX && reg.low_max == 0u64
+    assert !hook_passes_fast_filter(reg, 0x1_4000_1000u64)
+    assert !hook_passes_fast_filter(reg, 0xFFFF_5600_0000_0000u64)
+    assert hook_passes_fast_filter(reg, hi_va)
+    assert reg.is_host_target(hi_va)
+
+    // Two bracketing low-band hooks still reject unrelated guest code pages via the Bloom filter.
+    let lo_a: u64 = 0x1_0000_1000u64
+    let lo_b: u64 = 0x7FFF_0000_1000u64
+    let _ = reg.register(lo_a, "thunk", "a", HOOK_FLAG_NONE)?
+    let _ = reg.register(lo_b, "thunk", "b", HOOK_FLAG_NONE)?
+    assert reg.is_host_target(lo_a) && reg.is_host_target(lo_b)
+    let rejected: u64 = 0u64
+    for i in 0u64..16u64 {
+        let probe = 0x1_4000_0000u64 + i * 0x1000u64
+        assert !reg.is_host_target(probe)
+        if !hook_passes_fast_filter(reg, probe) {
+            rejected += 1u64
+        }
+    }
+    assert rejected >= 12u64
+
+    // Unregistering low-band hooks clears bounds & Bloom bits while preserving high-band hook.
+    assert reg.unregister(lo_a)
+    assert reg.unregister(lo_b)
+    assert reg.low_min == std.u64.MAX && reg.low_max == 0u64
+    assert reg.is_host_target(hi_va)
+    reg.clear()
+    assert !hook_passes_fast_filter(reg, hi_va)
+}
+
+test "lazy x87 and avx512 attachment avoids eager call slot copies" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (data, data_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(data, data_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            assert_tls_eq(before)
+        }
+        let top = stack + stack_len - 0x40u64
+
+        // Plain integer function: `mov eax, 42; ret`
+        let p_int = code + 0x00u64
+        wr_bytes(p_int, [0xB8u8, 42u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        // x87 push: `fld1; ret`
+        let p_fld1 = code + 0x10u64
+        wr_bytes(p_fld1, [0xD9u8, 0xE8u8, 0xC3u8])?
+        // x87 pop: `fstp qword [rcx]; ret`
+        let p_fstp = code + 0x20u64
+        wr_bytes(p_fstp, [0xDDu8, 0x19u8, 0xC3u8])?
+        // AVX-512 kmask: `kmovw k1, ecx; kmovw eax, k1; ret`
+        let p_kmask = code + 0x30u64
+        wr_bytes(p_kmask, [0xC5u8, 0xF8u8, 0x92u8, 0xC9u8, 0xC5u8, 0xF8u8, 0x93u8, 0xC1u8, 0xC3u8])?
+
+        let engine = ExecEngine.new()
+        defer { let _ = try engine.close() }
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_int, GuestArgs.empty(), 16u64)?
+            is .Returned { rax: 42u64, steps: 2u64, .. }
+        let slot0 = engine.call_arena_base
+        assert slot0 != 0u64
+
+        // Stamp sentinels into `X87State` and `Avx512State` sub-slots and run plain int call.
+        port_guest_mem.fill(slot0 + CALL_SLOT_OFF_X87, 0x5Au8, x86_cpu.X87_SIZE_BYTES)?
+        port_guest_mem.fill(slot0 + CALL_SLOT_OFF_AVX512, 0xA5u8, x86_avx512.AVX512_SIZE_BYTES)?
+        assert engine.call_guest_no_hooks(mut cpu, p_int, GuestArgs.empty(), 16u64)?
+            is .Returned { rax: 42u64, steps: 2u64, .. }
+        assert rd_u64(slot0 + CALL_SLOT_OFF_X87)? == 0x5A5A_5A5A_5A5A_5A5Au64
+        assert rd_u64(slot0 + CALL_SLOT_OFF_AVX512)? == 0xA5A5_A5A5_A5A5_A5A5u64
+
+        // x87 persists across calls via lazy attach/readback while AVX-512 stays untouched.
+        assert engine.call_guest_no_hooks(mut cpu, p_fld1, GuestArgs.empty(), 16u64)?
+            is .Returned { steps: 2u64, .. }
+        assert cpu.jx.x87_state == 0u64 && engine.x87_state().valid_mask != 0u8
+        assert rd_u64(slot0 + CALL_SLOT_OFF_AVX512)? == 0xA5A5_A5A5_A5A5_A5A5u64
+        assert engine.call_guest_no_hooks(mut cpu, p_fstp, GuestArgs.regs(data, 0u64, 0u64, 0u64), 16u64)?
+            is .Returned { steps: 2u64, .. }
+        assert rd_u64(data)? == std.f64.to_bits(1.0f64)
+        assert engine.x87_state().valid_mask == 0u8
+        assert rd_u64(slot0 + CALL_SLOT_OFF_AVX512)? == 0xA5A5_A5A5_A5A5_A5A5u64
+
+        // AVX-512 kmask lazily attaches and syncs back into `engine.avx512_state()`.
+        assert engine.call_guest_no_hooks(mut cpu, p_kmask, GuestArgs.regs(0x1234u64, 0u64, 0u64, 0u64), 16u64)?
+            is .Returned { rax: 0x1234u64, steps: 3u64, .. }
+        assert cpu.jx.avx512_state == 0u64
+        assert engine.avx512_state().k[1u64] == 0x1234u64
+    }
+}

@@ -2100,3 +2100,263 @@ test "aot_table with aot_only runs precompiled block and falls back without MAP_
         }
     }
 }
+
+test "aot invalidate range cross state fast_gen tso mismatch and block flags" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let aot_arena = x86_exec.JitArena.with_default_size()?
+        defer {
+            let _ = (try aot_arena.destroy()).is_ok()
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            assert_tls_eq(before)
+        }
+        let rsp_top = (stack_pg + stack_len - 64u64) & (std.u64.MAX ^ 15u64)
+
+        let p_a = code_pg + 0x00u64
+        let p_b = code_pg + 0x40u64
+        let p_c = code_pg + 0x80u64
+        let p_s = code_pg + 0xC0u64
+        let p_u = code_pg + 0x100u64
+        port_guest_mem.write_from(p_a, [0xB8u8, 0x11u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        port_guest_mem.write_from(p_b, [0xB8u8, 0x22u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        port_guest_mem.write_from(p_c, [0xB8u8, 0x33u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        port_guest_mem.write_from(p_s, [0xB8u8, 0x44u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        port_guest_mem.write_from(p_u, [0xB8u8, 0x55u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+
+        let opts = x86_jit.JitOptions.default()
+        opts.hw_fpcr = true
+        opts.gs_teb = true
+        let dc = x86_exec.DecodeCache.with_capacity(64u64)
+        let ins_a = x86_jit.decode_guest_block(p_a, opts.max_insns, 64u32, mut dc)?
+        let .Compiled(blk_a) = x86_jit.compile_block_outcome(ins_a.view_of(), opts)? else {
+            assert false
+            return
+        }
+        x86_jit.emit_block_to_arena(mut blk_a, mut aot_arena)?
+        let ins_b = x86_jit.decode_guest_block(p_b, opts.max_insns, 64u32, mut dc)?
+        let .Compiled(blk_b) = x86_jit.compile_block_outcome(ins_b.view_of(), opts)? else {
+            assert false
+            return
+        }
+        x86_jit.emit_block_to_arena(mut blk_b, mut aot_arena)?
+
+        let tbl = AotCodeTable.new()
+        assert tbl.generation() == 0u64 && tbl.len() == 0u64
+        let bogus_host: u64 = 0xDEAD_BEEF_0000u64
+        let added = tbl.insert_batch([
+            (p_a, AotBlockEntry { host_addr: blk_a.host_addr, chain_addr: blk_a.chain_entry_addr(), insn_count: blk_a.insn_count, guest_bytes: 6u32 }),
+            (p_b, AotBlockEntry { host_addr: blk_b.host_addr, chain_addr: blk_b.chain_entry_addr(), insn_count: blk_b.insn_count, guest_bytes: 6u32 }),
+            (p_c, AotBlockEntry { host_addr: bogus_host, chain_addr: bogus_host, insn_count: 2u32 }),
+            (p_s, AotBlockEntry { host_addr: bogus_host, chain_addr: bogus_host, insn_count: 2u32, static_host_call: true }),
+            (p_u, AotBlockEntry { host_addr: bogus_host, chain_addr: bogus_host, insn_count: 2u32, unguarded_ind_call: true }),
+        ])
+        assert added == 5u64 && tbl.len() == 5u64
+        let g1 = tbl.generation()
+        assert g1 != 0u64
+
+        // Non-zero empty and disjoint ranges are no-ops.
+        assert tbl.invalidate_range(p_a, 0u64) == 0u64 && tbl.generation() == g1
+        assert tbl.invalidate_range(p_a + 16u64, 4u64) == 0u64 && tbl.generation() == g1
+
+        // Mid-block hit with exact `guest_bytes` removes `p_a` only; conservative span removes `p_c`.
+        assert tbl.invalidate_range(p_a + 2u64, 1u64) == 1u64 && tbl.len() == 4u64
+        let g2 = tbl.generation()
+        assert g2 != g1
+        assert tbl.invalidate_range(p_c + 10u64, 1u64) == 1u64 && tbl.len() == 3u64
+        let g3 = tbl.generation()
+        assert g3 != g2
+
+        // Two states sharing `tbl`: `st1` has empty `cache` / `bailout_rips`; `st2` executes `p_b`.
+        let st1 = JitExecState.new_tuned(0u32, 0u32)
+        st1.set_aot_only(true)
+        st1.set_aot_table(tbl.share())
+        let obs1 = st1.share()
+        let st2 = JitExecState.new_tuned(0u32, 0u32)
+        st2.set_aot_only(true)
+        st2.set_aot_table(tbl.share())
+        let obs2 = st2.share()
+        defer {
+            st1.destroy()
+            obs1.destroy()
+            obs2.destroy()
+            tbl.clear()
+            tbl.destroy()
+        }
+
+        let fg1_0 = state_fast_gen(obs1)
+        provide { JitRunnerLive(move st2) } {
+            let eng2 = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng2.destroy_jit()).is_ok() }
+
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, rsp_top)
+
+            // 1. `tso` mismatch disables `aot_active` without poisoning `fast_map`.
+            eng2.set_tso(false)
+            assert eng2.call_guest_jit_no_hooks(mut cpu, p_b, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 0x22u64, .. }
+            assert obs2.aot_hits() == 0u64 && eng2.last_jit_stats().interp_insns == 2u64
+
+            // Matching `tso` hits AOT and populates `fast_map`.
+            eng2.set_tso(true)
+            assert eng2.call_guest_jit_no_hooks(mut cpu, p_b, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 0x22u64, .. }
+            assert obs2.aot_hits() == 1u64 && eng2.last_jit_stats().jit_insns == 2u64
+
+            // Switching back to mismatched `tso` skips the `fast_map`-cached AOT entry.
+            eng2.set_tso(false)
+            assert eng2.call_guest_jit_no_hooks(mut cpu, p_b, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 0x22u64, .. }
+            assert obs2.aot_hits() == 1u64 && eng2.last_jit_stats().interp_insns == 2u64
+            eng2.set_tso(true)
+
+            // 2. `static_host_call` / `unguarded_ind_call` fall back to interp on both first
+            //    AOT lookup and subsequent `fast_map` hit (never jumping to `bogus_host`).
+            for _ in 0u64..2u64 {
+                assert eng2.call_guest_jit_no_hooks(mut cpu, p_s, x86_exec.GuestArgs.empty(), 16u64)?
+                    is .Returned { rax: 0x44u64, .. }
+                assert eng2.last_jit_stats().blocks_entered == 0u64 && eng2.last_jit_stats().interp_insns == 2u64
+                assert eng2.call_guest_jit_no_hooks(mut cpu, p_u, x86_exec.GuestArgs.empty(), 16u64)?
+                    is .Returned { rax: 0x55u64, .. }
+                assert eng2.last_jit_stats().blocks_entered == 0u64 && eng2.last_jit_stats().interp_insns == 2u64
+            }
+            assert obs2.aot_hits() == 1u64
+
+            // 3. Invalidating `p_b` via `st1` bumps `st1.fast_gen` even with empty `cache`/`bailout_rips`,
+            //    evicts `p_b` from `tbl`, and causes `st2`'s next burst to sync and bump `st2.fast_gen`.
+            let fg2_before = state_fast_gen(obs2)
+            port_guest_mem.wr_u8(p_b + 1u64, 0x99u8)?
+            let inv_n = invalidate_state_range(obs1, p_b, 6u64)?
+            assert inv_n == 1u64 && tbl.len() == 2u64
+            let fg1_1 = state_fast_gen(obs1)
+            assert fg1_1 != fg1_0
+
+            // Empty-cache, empty-bailout, non-matching range still bumps `st1.fast_gen`.
+            let inv_miss = invalidate_state_range(obs1, code_pg + 0x500u64, 16u64)?
+            assert inv_miss == 0u64 && state_fast_gen(obs1) != fg1_1
+
+            let _ = eng2.cache.invalidate_range(p_b, 6u64)
+            assert eng2.call_guest_jit_no_hooks(mut cpu, p_b, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 0x99u64, .. }
+            assert state_fast_gen(obs2) != fg2_before
+            assert obs2.aot_hits() == 1u64 && eng2.last_jit_stats().interp_insns == 2u64
+        }
+        // 4. Full clear `(0, 0)` via `invalidate_state_range` and `AotCodeTable.invalidate_range`
+        //    empties `tbl` and unconditionally bumps `generation` even when empty.
+        let fg1_2 = state_fast_gen(obs1)
+        let g4 = tbl.generation()
+        assert invalidate_state_range(obs1, 0u64, 0u64)? == 2u64 && tbl.len() == 0u64
+        assert state_fast_gen(obs1) != fg1_2
+        let g5 = tbl.generation()
+        assert g5 != g4
+        assert tbl.invalidate_range(0u64, 0u64) == 0u64 && tbl.generation() != g5
+    }
+}
+
+test "fpcr cache skips redundant writes and supports has_afp and exec config" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let before = snap_tls()
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            assert port_guest_mem.read_fpcr() == orig_fpcr
+            assert_tls_eq(before)
+        }
+        let rsp_top = (stack_pg + stack_len - 64u64) & (std.u64.MAX ^ 15u64)
+
+        // Default `JitExecConfig` and custom `with_exec_config`.
+        let def_cfg = JitExecConfig.default()
+        assert def_cfg.hot_threshold == DEFAULT_HOT_THRESHOLD && !def_cfg.has_afp
+        let cfg_st = JitExecState.with_exec_config(JitExecConfig {
+            run: x86_jit.JitRunConfig.default()
+            hot_threshold: 4u32
+            has_afp: true
+        })
+        assert cfg_st.hot_threshold() == 4u32 && cfg_st.has_afp()
+        cfg_st.set_has_afp(false)
+        assert !cfg_st.has_afp()
+        cfg_st.destroy()
+
+        // Block A (`+0x00`): `dec rcx; jnz +0x00; ret` (single-block loop).
+        let p_loop = code_pg
+        port_guest_mem.write_from(p_loop, [0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xFBu8, 0xC3u8])?
+        // FP block (`+0x20`): `addsd xmm0, xmm1; ret`.
+        let p_fp = code_pg + 0x20u64
+        port_guest_mem.write_from(p_fp, [0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8, 0xC3u8])?
+
+        // Pure-interpreter burst (high `hot_threshold`) never even reads/writes FPCR.
+        let cold = JitExecState.new_tuned(100u32, 0u32)
+        let cold_obs = cold.share()
+        defer { cold_obs.destroy() }
+        provide { JitRunnerLive(move cold) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit_no_hooks(mut cpu, p_loop, x86_exec.GuestArgs.regs(2u64, 0u64, 0u64, 0u64), 32u64)?
+            let (_, valid, writes) = state_fpcr_state(cold_obs)
+            assert !valid && writes == 0u64
+        }
+
+        // Unchained tuned JIT with `hw_fpcr = true`: default MXCSR writes 0 times if equal to host FPCR;
+        // `RZ` rounding mode writes exactly 2 times across a 10-iteration loop (enter + restore).
+        let run_cfg = x86_jit.JitRunConfig.default()
+        run_cfg.opts.hw_fpcr = true
+        let tuned = JitExecState.with_config(run_cfg, .Disabled)
+        let obs = tuned.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move tuned) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, rsp_top)
+
+            let want_def = (orig_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
+                | x86_cpu.mxcsr_to_fpcr(x86_cpu.MXCSR_DEFAULT, false)
+            let _ = eng.call_guest_jit_no_hooks(mut cpu, p_loop, x86_exec.GuestArgs.regs(10u64, 0u64, 0u64, 0u64), 64u64)?
+            let (lf1, v1, w1) = state_fpcr_state(obs)
+            assert v1 && lf1 == orig_fpcr
+            if want_def == orig_fpcr {
+                assert w1 == 0u64
+            } else {
+                assert w1 == 2u64
+            }
+
+            // Pick a rounding mode whose FPCR differs from `orig_fpcr`.
+            let rc_alt = if (x86_cpu.fpcr_to_mxcsr(orig_fpcr) & x86_cpu.MXCSR_RC_MASK) == (3u32 << 13) { 1u32 } else { 3u32 }
+            cpu.set_mxcsr(x86_cpu.MXCSR_DEFAULT | (rc_alt << 13))
+            let _ = eng.call_guest_jit_no_hooks(mut cpu, p_loop, x86_exec.GuestArgs.regs(10u64, 0u64, 0u64, 0u64), 64u64)?
+            let (lf2, v2, w2) = state_fpcr_state(obs)
+            assert v2 && lf2 == orig_fpcr
+            assert w2 == w1 + 2u64
+            assert port_guest_mem.read_fpcr() == orig_fpcr
+
+            // `has_afp = true` passes mixed `FTZ != DAZ` to `mxcsr_to_fpcr` and restores host FPCR.
+            obs.set_has_afp(true)
+            let mx_mix = x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT
+            let want_afp = (orig_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
+                | x86_cpu.mxcsr_to_fpcr(mx_mix, true)
+            assert want_afp != want_def
+            cpu.set_mxcsr(mx_mix)
+            let _ = eng.call_guest_jit_no_hooks(mut cpu, p_fp, x86_exec.GuestArgs.empty(), 16u64)?
+            assert port_guest_mem.read_fpcr() == orig_fpcr
+            let (lf3, v3, w3) = state_fpcr_state(obs)
+            assert v3 && lf3 == orig_fpcr
+            if want_afp != orig_fpcr {
+                assert w3 >= w2 + 2u64
+            }
+        }
+    }
+}

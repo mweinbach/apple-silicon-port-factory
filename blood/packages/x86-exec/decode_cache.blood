@@ -4,10 +4,14 @@
 namespace x86_exec
 
 /// Default number of instruction slots in `DecodeCache.new()` (power of two).
-pub const DEFAULT_DECODE_CACHE_CAP: u64 = 1024u64
+pub const DEFAULT_DECODE_CACHE_CAP: u64 = 16384u64
 
 /// Maximum number of slots permitted in a single `DecodeCache` (`1 Mi` entries).
 pub const MAX_DECODE_CACHE_CAP: u64 = 1u64 << 20
+
+/// Maximum invalidation length probed per candidate RIP before `invalidate_range`
+/// performs an O(1) generation-bump `clear()` instead of scanning slots.
+priv const INVALIDATE_PROBE_MAX_LEN: u64 = 1024u64
 
 priv const CACHE_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
 
@@ -50,6 +54,8 @@ pub struct DecodeCache {
     priv misses: u64
     priv evictions: u64
     priv invalidations: u64
+    priv page_sz: u64
+    priv max_insn_len: u8
 }
 
 priv fn round_up_pow2_cap(requested: u64) -> (u64, u32) {
@@ -86,7 +92,16 @@ pub fn DecodeCache.with_capacity(capacity: u64) -> DecodeCache {
         misses: 0u64
         evictions: 0u64
         invalidations: 0u64
+        page_sz: 0u64
+        max_insn_len: 0u8
     }
+}
+
+priv fn cached_page_size(mut cache: DecodeCache) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cache.page_sz == 0u64 {
+        cache.page_sz = host_page_size()
+    }
+    cache.page_sz
 }
 
 priv fn ensure_cache_slots(mut cache: DecodeCache) {
@@ -153,6 +168,10 @@ pub fn DecodeCache.insert(mut cache: DecodeCache, move insn: x86_ir.DecodedInsn)
     } else {
         cache.entries += 1u64
     }
+    let ilen = insn.len
+    if ilen > cache.max_insn_len {
+        cache.max_insn_len = ilen
+    }
     cache.slots[idx] = CacheSlot {
         generation: cache.generation
         rip
@@ -191,29 +210,70 @@ priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bo
 /// Remove every cached entry whose decoded byte span `[rip, rip + insn.len)`
 /// overlaps `[start, start + len)`. Returns the number of entries removed.
 ///
-/// An empty range (`len == 0`) removes nothing. Overlap checks are wrap-safe at
-/// `u64.MAX` and catch mid-instruction self-modifying-code patches.
+/// - `(0, 0)` performs a full O(1) generation-bump `clear()`.
+/// - Any other empty range (`len == 0`) removes nothing.
+/// - Small ranges (`len <= 1024`) probe the direct-mapped candidate start RIPs
+///   `[start - (max_insn_len - 1), start + len)` directly (wrap-safe at `u64.MAX`,
+///   catching mid-instruction SMC patches without touching unrelated slots).
+/// - Larger ranges (`len > 1024`, including full pages) discard all entries in
+///   O(1) via `clear()` (zero false retention, never scanning large backing arrays).
 pub fn DecodeCache.invalidate_range(mut cache: DecodeCache, start: u64, len: u64) -> u64 {
-    if len == 0u64 || cache.entries == 0u64 || cache.slots.is_empty() {
+    if len == 0u64 {
+        if start == 0u64 && cache.entries > 0u64 {
+            let prev = cache.entries
+            cache.clear()
+            return prev
+        }
         return 0u64
     }
-    let removed: u64 = 0u64
-    let gen = cache.generation
-    let n = cache.slots.len()
-    let i: u64 = 0u64
-    while i < n {
-        if cache.slots[i].generation == gen {
-            let ilen = cache.slots[i].insn.len.to_u64()
-            if ranges_overlap(cache.slots[i].rip, ilen, start, len) {
-                cache.slots[i].generation = 0u64
-                removed += 1u64
+    if cache.entries == 0u64 || cache.slots.is_empty() {
+        return 0u64
+    }
+    if len <= INVALIDATE_PROBE_MAX_LEN {
+        let probe_back = if cache.max_insn_len > 1u8 {
+            (cache.max_insn_len - 1u8).to_u64()
+        } else {
+            0u64
+        }
+        let probe_count = len + probe_back
+        let n = cache.slots.len()
+        let gen = cache.generation
+        let removed: u64 = 0u64
+        if probe_count <= n {
+            let probe_start = std.u64.wrapping_sub(start, probe_back)
+            let k: u64 = 0u64
+            while k < probe_count {
+                let cand = std.u64.wrapping_add(probe_start, k)
+                let idx = slot_index(cache, cand)
+                if cache.slots[idx].generation == gen && cache.slots[idx].rip == cand {
+                    let ilen = cache.slots[idx].insn.len.to_u64()
+                    if ranges_overlap(cand, ilen, start, len) {
+                        cache.slots[idx].generation = 0u64
+                        removed += 1u64
+                    }
+                }
+                k += 1u64
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < n {
+                if cache.slots[i].generation == gen {
+                    let ilen = cache.slots[i].insn.len.to_u64()
+                    if ranges_overlap(cache.slots[i].rip, ilen, start, len) {
+                        cache.slots[i].generation = 0u64
+                        removed += 1u64
+                    }
+                }
+                i += 1u64
             }
         }
-        i += 1u64
+        cache.entries -= removed
+        cache.invalidations += removed
+        return removed
     }
-    cache.entries -= removed
-    cache.invalidations += removed
-    removed
+    let prev = cache.entries
+    cache.clear()
+    prev
 }
 
 /// Discard all cached entries in O(1) via a generation bump (falling back to a
@@ -221,6 +281,7 @@ pub fn DecodeCache.invalidate_range(mut cache: DecodeCache, start: u64, len: u64
 pub fn DecodeCache.clear(mut cache: DecodeCache) {
     cache.invalidations += cache.entries
     cache.entries = 0u64
+    cache.max_insn_len = 0u8
     let next_gen = std.u64.wrapping_add(cache.generation, 1u64)
     if next_gen == 0u64 {
         let n = cache.slots.len()
@@ -422,7 +483,7 @@ pub fn DecodeCache.decode_guest(
     if cache.lookup(rip) is .Some(hit) {
         return hit
     }
-    let ps = host_page_size()
+    let ps = cached_page_size(mut cache)
     let ins = try {
         fetch_and_decode_guest(rip, ps)?
     } catch {
@@ -431,6 +492,42 @@ pub fn DecodeCache.decode_guest(
     }
     cache.insert(clone_decoded_insn(ins))
     ins
+}
+
+/// Fetch and decode the guest instruction at `rip`, returning a zero-clone
+/// borrowed view into the cached slot on both hit and cacheable miss.
+///
+/// Returns `.None` (without updating counters) when caching is disabled
+/// (`capacity() == 0`) or the decoded instruction is invalid; callers fall back
+/// to `decode_guest(rip)` in that case.
+pub fn DecodeCache.decode_guest_view(
+    mut cache: DecodeCache,
+    rip: u64,
+) -> Option<view x86_ir.DecodedInsn> from { cache } needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if cache.cap == 0u64 {
+        return .None
+    }
+    let idx = slot_index(cache, rip)
+    if !cache.slots.is_empty()
+        && cache.slots[idx].generation == cache.generation
+        && cache.slots[idx].rip == rip
+    {
+        cache.hits += 1u64
+        return .Some(cache.slots[idx].insn)
+    }
+    let ps = cached_page_size(mut cache)
+    cache.misses += 1u64
+    let ins = try {
+        fetch_and_decode_guest(rip, ps)?
+    } catch {
+        FetchDecodeErr.NullRip => fail .NullAddress
+        FetchDecodeErr.Decode(e) => fail .Decode(e)
+    }
+    if !ins.is_valid() {
+        return .None
+    }
+    cache.insert(move ins)
+    .Some(cache.slots[idx].insn)
 }
 
 /// Decode a straight-line basic block starting at `start_rip` (up to `max_insns`

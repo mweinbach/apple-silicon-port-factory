@@ -450,6 +450,69 @@ priv fn make_returned_stop(
     .Returned { rax, xmm0_lo, xmm0_hi, steps }
 }
 
+@derive(Copy)
+priv enum HostDispatch {
+    Closure
+    Registered
+    Anchored { callback: std.ffi.CFn<fn(u64) -> ()>, user_ctx: u64 }
+}
+
+/// Mirror `x86_interp/sse_ops.blood`'s `is_x87_mnemonic` (private there) so
+/// `exec_loop_body` can lazily attach `X87State` only on the first x87 instruction.
+priv fn is_x87_mnemonic_exec(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Fnop | .Fninit | .Finit | .Fnclex | .Fclex
+        | .Fldcw | .Fnstcw | .Fstcw | .Fnstsw | .Fstsw
+        | .Fincstp | .Fdecstp | .Ffree | .Ffreep
+        | .Fldz | .Fld1 | .Fldpi | .Fldl2t | .Fldl2e | .Fldlg2 | .Fldln2
+        | .Fld | .Fild | .Fst | .Fstp | .Fist | .Fistp | .Fisttp | .Fxch
+        | .Fcmovb | .Fcmove | .Fcmovbe | .Fcmovu
+        | .Fcmovnb | .Fcmovne | .Fcmovnbe | .Fcmovnu
+        | .Fadd | .Faddp | .Fiadd | .Fsub | .Fsubp | .Fisub | .Fsubr | .Fsubrp | .Fisubr
+        | .Fmul | .Fmulp | .Fimul | .Fdiv | .Fdivp | .Fidiv | .Fdivr | .Fdivrp | .Fidivr
+        | .Fchs | .Fabs | .Fsqrt | .Frndint | .Fscale | .Fxtract | .Fprem | .Fprem1
+        | .Fsin | .Fcos | .Fsincos | .Fptan | .Fpatan | .F2xm1 | .Fyl2x | .Fyl2xp1
+        | .Ftst | .Fxam
+        | .Fcom | .Fcomp | .Fcompp | .Fucom | .Fucomp | .Fucompp | .Ficom | .Ficomp
+        | .Fcomi | .Fcomip | .Fucomi | .Fucomip => true
+        _ => false
+    }
+}
+
+priv fn is_avx512_at(
+    cache: DecodeCache,
+    rip: u64,
+    mnemonic: x86_ir.Mnemonic,
+    page_sz: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if x86_avx512.is_kmask_mnemonic(mnemonic) {
+        return true
+    }
+    if cache.peek(rip) is .Some(ins) {
+        return x86_avx512.is_avx512_or_xop(ins)
+    }
+    if cache.capacity() == 0u64 && rip != 0u64 {
+        if (try fetch_and_decode_guest(rip, page_sz)) is .Ok(ins) {
+            return x86_avx512.is_avx512_or_xop(ins)
+        }
+    }
+    false
+}
+
+priv fn undo_unimpl_step(mut engine: ExecEngine, mut steps: u64) {
+    if steps > 0u64 {
+        steps -= 1u64
+    }
+    if engine.exec_mode == .JitWithFallback {
+        if engine.last_jit_stats.steps > 0u64 {
+            engine.last_jit_stats.steps -= 1u64
+        }
+        if engine.last_jit_stats.interp_insns > 0u64 {
+            engine.last_jit_stats.interp_insns -= 1u64
+        }
+    }
+}
+
 priv fn run_anchored_callback(
     slot: u64,
     call: HostCall,
@@ -457,6 +520,7 @@ priv fn run_anchored_callback(
     user_ctx: u64,
     mut cpu: x86_cpu.Cpu,
     steps: u64,
+    write_steps: bool,
 ) -> (Option<HostCallOutcome>, Option<ExecStop>) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     if callback.is_null() {
         fail .InvalidArgument
@@ -467,7 +531,9 @@ priv fn run_anchored_callback(
     let cpu_addr = slot + CALL_SLOT_OFF_CPU
 
     write_cpu_raw(cpu_addr, cpu)?
-    port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
+    if write_steps {
+        port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
+    }
     init_host_call_packet(pkt_addr, call, cpu_addr, ctx_addr, user_ctx, anchor_addr)?
 
     let landed = try {
@@ -477,7 +543,7 @@ priv fn run_anchored_callback(
     }
 
     // Sync any register mutations written by the callback before returning or unwinding.
-    cpu = read_cpu_raw(cpu_addr)?
+    read_cpu_raw_into(cpu_addr, mut cpu)?
     if landed != 0u64 {
         return (.None, .Some(.Unwound { code: landed, steps }))
     }
@@ -501,6 +567,7 @@ priv fn apply_outcome(
     orig_rsp: u64,
     steps: u64,
     allow_anchored: bool,
+    write_steps: bool,
 ) -> ApplyResult needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     match outcome {
         .Return { rax } => {
@@ -549,12 +616,12 @@ priv fn apply_outcome(
             if !allow_anchored {
                 fail .NestedAnchoredCall
             }
-            let (opt_out, opt_stop) = run_anchored_callback(slot, call, callback, user_ctx, mut cpu, steps)?
+            let (opt_out, opt_stop) = run_anchored_callback(slot, call, callback, user_ctx, mut cpu, steps, write_steps)?
             if opt_stop is .Some(stop) {
                 return .Stop(stop)
             }
             if opt_out is .Some(inner) {
-                return apply_outcome(inner, call, slot, mut cpu, sentinel, orig_rsp, steps, false)?
+                return apply_outcome(inner, call, slot, mut cpu, sentinel, orig_rsp, steps, false, false)?
             }
             fail .InvalidHostOutcome { tag: OUTCOME_TAG_UNSET }
         }
@@ -578,7 +645,9 @@ priv fn exec_loop_body(
     max_steps: u64,
     page_sz: u64,
     ictx: x86_interp.InterpCtx,
-    use_registered: bool,
+    dispatch: HostDispatch,
+    mut attached_x87: bool,
+    mut attached_avx: bool,
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
     let steps: u64 = 0u64
@@ -708,7 +777,38 @@ priv fn exec_loop_body(
                 next_rip
                 steps
             }
-            .Unimplemented { rip, mnemonic } => return .Unimplemented { rip, mnemonic, steps }
+            .Unimplemented { rip, mnemonic } => {
+                // Lazily attach `engine.x87` / `engine.avx512` on the first x87 or
+                // AVX-512/XOP instruction so integer/SSE/AVX calls copy 0 bytes of
+                // unused coprocessor state.
+                if !attached_x87 && cpu.jx.x87_state == 0u64 && is_x87_mnemonic_exec(mnemonic) {
+                    let x87_addr = slot + CALL_SLOT_OFF_X87
+                    try {
+                        x86_interp.write_x87_raw(x87_addr, engine.x87)?
+                    } catch {
+                        e => fail map_mem_err(e)
+                    }
+                    cpu.jx.x87_state = x87_addr
+                    attached_x87 = true
+                    port_guest_mem.GuestMemSys.wr_u64(cpu_addr + x86_cpu.OFF_X87_STATE, x87_addr)
+                    undo_unimpl_step(mut engine, mut steps)
+                    continue
+                }
+                if !attached_avx && cpu.jx.avx512_state == 0u64 && is_avx512_at(engine.cache, rip, mnemonic, page_sz) {
+                    let avx_addr = slot + CALL_SLOT_OFF_AVX512
+                    try {
+                        x86_avx512.write_avx512_raw(avx_addr, engine.avx512)?
+                    } catch {
+                        e => fail map_mem_err(e)
+                    }
+                    cpu.jx.avx512_state = avx_addr
+                    attached_avx = true
+                    port_guest_mem.GuestMemSys.wr_u64(cpu_addr + x86_cpu.OFF_AVX512_STATE, avx_addr)
+                    undo_unimpl_step(mut engine, mut steps)
+                    continue
+                }
+                return .Unimplemented { rip, mnemonic, steps }
+            }
             .HostCall { target_va, return_rip } => {
                 let cur_target = target_va
                 loop {
@@ -719,18 +819,28 @@ priv fn exec_loop_body(
                         call_rip
                         hook_id
                     }
-                    // Publish live `Cpu` snapshot and step count for `x86_eh` / inspection.
-                    write_cpu_raw(cpu_addr, cpu)?
-                    port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
-                    let outcome = if use_registered {
-                        let .Some((cb, user_ctx)) = engine.hooks.lookup_callback(cur_target) else {
-                            fail .NoCallbackRegistered { va: cur_target }
+                    // Skip the eager `write_cpu_raw` for `Registered` / `Anchored`
+                    // dispatch because `run_anchored_callback` writes `Cpu` and
+                    // `steps` immediately before `anchor_enter_chained`. For
+                    // `Closure` dispatch, publish the snapshot before invoking
+                    // `handler` (and re-write `Cpu` only if it returns `CallAnchored`).
+                    let (outcome, write_steps) = match dispatch {
+                        .Registered => {
+                            let .Some((cb, user_ctx)) = engine.hooks.lookup_callback(cur_target) else {
+                                fail .NoCallbackRegistered { va: cur_target }
+                            }
+                            (HostCallOutcome.CallAnchored { callback: cb, user_ctx }, true)
                         }
-                        HostCallOutcome.CallAnchored { callback: cb, user_ctx }
-                    } else {
-                        handler(call, mut cpu)
+                        .Anchored { callback, user_ctx } => {
+                            (HostCallOutcome.CallAnchored { callback, user_ctx }, true)
+                        }
+                        .Closure => {
+                            write_cpu_raw(cpu_addr, cpu)?
+                            port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
+                            (handler(call, mut cpu), false)
+                        }
                     }
-                    match apply_outcome(outcome, call, slot, mut cpu, sentinel, orig_rsp, steps, true)? {
+                    match apply_outcome(outcome, call, slot, mut cpu, sentinel, orig_rsp, steps, true, write_steps)? {
                         .Stop(term) => return term
                         .Continue => break
                         .Redirected { new_rip } => {
@@ -756,7 +866,7 @@ priv fn exec_loop_core(
     entry_rip: u64,
     args: GuestArgs,
     max_steps: u64,
-    use_registered: bool,
+    dispatch: HostDispatch,
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
     if !mode_supported_jit(engine.exec_mode) {
@@ -764,7 +874,7 @@ priv fn exec_loop_core(
     }
     engine.last_jit_stats = JitBurstStats.zero()
     let sentinel = engine.sentinel
-    let page_sz = host_page_size()
+    let page_sz = cached_page_size(mut engine.cache)
     let saved = SavedTls.capture()
     let (slot, arena_base, arena_cap) = acquire_call_slot(mut engine, saved.depth, page_sz)?
     let orig_rip = cpu.rip
@@ -781,32 +891,23 @@ priv fn exec_loop_core(
     let cpu_addr = slot + CALL_SLOT_OFF_CPU
     let x87_addr = slot + CALL_SLOT_OFF_X87
     let avx_addr = slot + CALL_SLOT_OFF_AVX512
-    let attached_x87 = cpu.jx.x87_state == 0u64
-    let attached_avx = cpu.jx.avx512_state == 0u64
-    if attached_x87 {
-        try {
-            x86_interp.write_x87_raw(x87_addr, engine.x87)?
-        } catch {
-            e => {
-                cpu.write_gpr(.RSP, orig_rsp)
-                cpu.rip = orig_rip
-                fail map_mem_err(e)
-            }
-        }
-        cpu.jx.x87_state = x87_addr
-    }
-    if attached_avx {
+    // Defer copying `engine.x87` (160 B) and `engine.avx512` (1600 B) until an
+    // instruction actually needs them, except when `zmm_hi_dirty != 0` so VEX
+    // writes clear upper `zmm_hi` halves in `engine.avx512`.
+    let attached_x87 = false
+    let attached_avx = false
+    if cpu.jx.avx512_state == 0u64 && cpu.jx.zmm_hi_dirty != 0u16 {
         try {
             x86_avx512.write_avx512_raw(avx_addr, engine.avx512)?
         } catch {
             e => {
-                if attached_x87 { cpu.jx.x87_state = 0u64 }
                 cpu.write_gpr(.RSP, orig_rsp)
                 cpu.rip = orig_rip
                 fail map_mem_err(e)
             }
         }
         cpu.jx.avx512_state = avx_addr
+        attached_avx = true
     }
     try {
         write_cpu_raw(cpu_addr, cpu)?
@@ -845,7 +946,9 @@ priv fn exec_loop_core(
         max_steps,
         page_sz,
         ictx,
-        use_registered,
+        dispatch,
+        mut attached_x87,
+        mut attached_avx,
         handler,
     )
     if attached_x87 && cpu.jx.x87_state == x87_addr {
@@ -869,11 +972,11 @@ priv fn exec_loop(
     entry_rip: u64,
     args: GuestArgs,
     max_steps: u64,
-    use_registered: bool,
+    dispatch: HostDispatch,
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     provide { JitRunner.Disabled } {
-        exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, use_registered, handler)?
+        exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, dispatch, handler)?
     }
 }
 
@@ -895,7 +998,7 @@ pub fn ExecEngine.call_guest(
     max_steps: u64,
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
-    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, .Closure, handler)?
 }
 
 /// Invoke guest x86-64 code at `entry_rip`, running `handler(pkt_addr)` inside a
@@ -918,8 +1021,8 @@ pub fn ExecEngine.call_guest_anchored(
     if handler.is_null() {
         fail .InvalidArgument
     }
-    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false) { _call, mut _cpu =>
-        .CallAnchored { callback: handler, user_ctx }
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, .Anchored { callback: handler, user_ctx }) { _call, mut _cpu =>
+        .Return { rax: 0u64 }
     }?
 }
 
@@ -934,7 +1037,7 @@ pub fn ExecEngine.call_guest_registered(
     args: GuestArgs,
     max_steps: u64,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
-    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, true) { _call, mut _cpu =>
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, .Registered) { _call, mut _cpu =>
         .Return { rax: 0u64 }
     }?
 }
@@ -948,7 +1051,7 @@ pub fn ExecEngine.call_guest_no_hooks(
     args: GuestArgs,
     max_steps: u64,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
-    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false) { call, mut _cpu =>
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, .Closure) { call, mut _cpu =>
         .Fault { status: EXCEPTION_ILLEGAL_INSTRUCTION, addr: call.target_va }
     }?
 }
@@ -966,7 +1069,7 @@ pub fn ExecEngine.call_dll_main(
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     let args = GuestArgs.regs(hmodule, reason.to_u64(), reserved, 0u64)
-    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, .Closure, handler)?
 }
 
 /// Convenience wrapper invoking a Win64 `DllMain(hmodule, reason, reserved)` entry
@@ -1000,7 +1103,7 @@ pub fn ExecEngine.call_guest_jit(
     max_steps: u64,
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
-    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, .Closure, handler)?
 }
 
 /// Like `call_guest_anchored`, dispatching through the provided `JitRunner` service
@@ -1017,8 +1120,8 @@ pub fn ExecEngine.call_guest_jit_anchored(
     if handler.is_null() {
         fail .InvalidArgument
     }
-    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false) { _call, mut _cpu =>
-        .CallAnchored { callback: handler, user_ctx }
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, .Anchored { callback: handler, user_ctx }) { _call, mut _cpu =>
+        .Return { rax: 0u64 }
     }?
 }
 
@@ -1031,7 +1134,7 @@ pub fn ExecEngine.call_guest_jit_registered(
     args: GuestArgs,
     max_steps: u64,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
-    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, true) { _call, mut _cpu =>
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, .Registered) { _call, mut _cpu =>
         .Return { rax: 0u64 }
     }?
 }
@@ -1045,7 +1148,7 @@ pub fn ExecEngine.call_guest_jit_no_hooks(
     args: GuestArgs,
     max_steps: u64,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
-    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false) { call, mut _cpu =>
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, .Closure) { call, mut _cpu =>
         .Fault { status: EXCEPTION_ILLEGAL_INSTRUCTION, addr: call.target_va }
     }?
 }
@@ -1063,5 +1166,5 @@ pub fn ExecEngine.call_dll_main_jit(
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
 ) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
     let args = GuestArgs.regs(hmodule, reason.to_u64(), reserved, 0u64)
-    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, .Closure, handler)?
 }
