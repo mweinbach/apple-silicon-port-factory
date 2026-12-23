@@ -634,7 +634,7 @@ test "register exports and dispatch round trip with host call stack args" {
         let stride: u64 = 16
         let n = register_exports_table(mut reg, base_thunk, stride)
         assert n == NTDLL_EXPORT_COUNT.to_u64()
-        assert n == 99
+        assert n == 101
 
         // Every export resolves to its exact thunk VA and round-trips through `export_id_by_name`.
         for i in 0u64..n {
@@ -1693,5 +1693,285 @@ test "KiUserExceptionDispatcher, standard_win10_ssns, critsec owner, WNF, and tr
         assert ssns.get_view_str("NtCreateFile") == .Some(0x0055u32)
         assert ssns.get_view_str("NtWaitForMultipleObjects") == .Some(0x005Bu32)
         assert ssns.get_view_str("NtSetTimer") == .Some(0x0062u32)
+    }
+}
+
+test "vm handle_access_fault page_guard oneshot write_watch sibling emulate and subpage alias" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let tls = save_tls()
+        let saved_cg = code_gen()
+        let state = NtdllState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0u64
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, saved_cg)
+            restore_tls(tls)
+        }
+
+        let base_va = scratch + 0u64
+        let size_va = scratch + 8u64
+        let old_va = scratch + 16u64
+        let mbi_va = scratch + 64u64
+        let ret_va = scratch + 128u64
+        let addrs_va = scratch + 256u64
+        let count_va = scratch + 512u64
+        let gran_va = scratch + 520u64
+        let hp = state.vm.host_page_size()
+        assert state.vm.write_watch_granularity() == hp
+
+        // Unmapped / null address -> AccessViolation.
+        assert handle_access_fault(mut state.vm, 0u64, false) == .AccessViolation
+        assert handle_access_fault(mut state.vm, 0x0000_0000_0000_1000u64, true) == .AccessViolation
+
+        // MEM_LARGE_PAGES without privilege -> STATUS_PRIVILEGE_NOT_HELD.
+        let _ = guest_write_u64(base_va, 0u64)
+        let _ = guest_write_u64(size_va, 2u64 * 1024u64 * 1024u64)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va,
+            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE,
+        ) == STATUS_PRIVILEGE_NOT_HELD
+
+        // MEM_WRITE_WATCH without MEM_RESERVE -> STATUS_INVALID_PARAMETER.
+        let _ = guest_write_u64(base_va, 0u64)
+        let _ = guest_write_u64(size_va, hp)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va,
+            MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE,
+        ) == STATUS_INVALID_PARAMETER
+
+        // 1. One-shot PAGE_GUARD + sibling subpage emulation + true NOACCESS + uncommitted reserve.
+        let _ = guest_write_u64(base_va, 0u64)
+        let _ = guest_write_u64(size_va, 0x1_0000u64)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESERVE, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let gp = guest_read_u64(base_va) ?? 0u64
+        assert gp != 0u64 && !state.vm.is_write_watch_at(gp)
+        assert handle_access_fault(mut state.vm, gp + 0x10u64, false) == .AccessViolation
+
+        // Commit first host page as RW and seed data.
+        let _ = guest_write_u64(base_va, gp)
+        let _ = guest_write_u64(size_va, hp)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let _ = guest_write_u32(gp + 0x40u64, 0x1122_3344u32)
+
+        // Arm PAGE_GUARD on subpage 0 only -> clears one-shot and restores PROT_RW.
+        let _ = guest_write_u64(base_va, gp)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE | PAGE_GUARD, old_va,
+        ) == STATUS_SUCCESS
+        assert state.vm.host_prot_at(gp) == .Some(port_guest_mem.PROT_NONE)
+        assert state.handle_access_fault(gp + 0x40u64, true) == .GuardPage
+        assert state.vm.host_prot_at(gp) == .Some(port_guest_mem.PROT_RW)
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, gp, MEMORY_BASIC_INFORMATION_CLASS, mbi_va, 48, ret_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u32(mbi_va + 36u64) ?? 0u32) == PAGE_READWRITE
+        assert (guest_read_u32(gp + 0x40u64) ?? 0u32) == 0x1122_3344u32
+
+        if hp >= 4u64 * GUEST_PAGE_SIZE {
+            // Guard subpages 0 and 1, NOACCESS on subpage 2, READONLY on subpage 3.
+            let _ = guest_write_u64(base_va, gp)
+            let _ = guest_write_u64(size_va, 2u64 * GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE | PAGE_GUARD, old_va,
+            ) == STATUS_SUCCESS
+            let _ = guest_write_u64(base_va, gp + 2u64 * GUEST_PAGE_SIZE)
+            let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_NOACCESS, old_va,
+            ) == STATUS_SUCCESS
+            let _ = guest_write_u64(base_va, gp + 3u64 * GUEST_PAGE_SIZE)
+            let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READONLY, old_va,
+            ) == STATUS_SUCCESS
+
+            // Faulting subpage 0 clears only subpage 0's PAGE_GUARD; host stays PROT_NONE due to siblings 1 & 2.
+            assert handle_access_fault(mut state.vm, gp + 0x40u64, true) == .GuardPage
+            assert state.vm.host_prot_at(gp) == .Some(port_guest_mem.PROT_NONE)
+            // Subsequent access to subpage 0 requests SubpageEmulate (does NOT re-fire GuardPage).
+            assert handle_access_fault(mut state.vm, gp + 0x44u64, true)
+                == .SubpageEmulate { win_prot: PAGE_READWRITE }
+            // True NOACCESS subpage 2 -> AccessViolation.
+            assert handle_access_fault(mut state.vm, gp + 2u64 * GUEST_PAGE_SIZE + 8u64, false)
+                == .AccessViolation
+            // READONLY subpage 3 -> read emulates, write is AccessViolation.
+            assert handle_access_fault(mut state.vm, gp + 3u64 * GUEST_PAGE_SIZE + 8u64, false)
+                == .SubpageEmulate { win_prot: PAGE_READONLY }
+            assert handle_access_fault(mut state.vm, gp + 3u64 * GUEST_PAGE_SIZE + 8u64, true)
+                == .AccessViolation
+            // Sibling subpage 1 still fires GuardPage once.
+            assert handle_access_fault(mut state.vm, gp + GUEST_PAGE_SIZE + 4u64, false) == .GuardPage
+
+            // Shared mach_vm_remap alias accesses PROT_NONE page without weakening guest VA.
+            assert vm_remap_page_alias(gp, hp, port_guest_mem.PROT_EXEC).is_none()
+            let .Some(alias) = state.vm.map_subpage_alias(gp + 0x40u64, true) else { assert false; return }
+            let .Some(ava) = alias.translate(gp + 0x40u64) else { assert false; return }
+            assert (guest_read_u32(ava) ?? 0u32) == 0x1122_3344u32
+            assert guest_write_u32(ava, 0x1357_2468u32)
+            assert alias.translate(gp + hp).is_none()
+            unmap_subpage_alias(alias)
+            assert state.vm.host_prot_at(gp) == .Some(port_guest_mem.PROT_NONE)
+
+            // Restore entire host page to RW and confirm aliased write landed.
+            let _ = guest_write_u64(base_va, gp)
+            let _ = guest_write_u64(size_va, hp)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE, old_va,
+            ) == STATUS_SUCCESS
+            assert (guest_read_u32(gp + 0x40u64) ?? 0u32) == 0x1357_2468u32
+        }
+
+        // MEM_RESET_UNDO preserves live committed data.
+        let _ = guest_write_u64(base_va, gp)
+        let _ = guest_write_u64(size_va, hp)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESET, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESET_UNDO, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u32(gp + 0x40u64) ?? 0u32) != 0u32
+
+        // 2. MEM_WRITE_WATCH: starts at PROT_READ, fault marks dirty & lifts to PROT_RW, reset re-arms.
+        let ww_size = hp * 4u64
+        let _ = guest_write_u64(base_va, 0u64)
+        let _ = guest_write_u64(size_va, ww_size)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let ww = guest_read_u64(base_va) ?? 0u64
+        assert ww != 0u64 && state.vm.is_write_watch_at(ww)
+        assert state.vm.host_prot_at(ww) == .Some(port_guest_mem.PROT_READ)
+
+        let _ = guest_write_u64(count_va, 8u64)
+        assert get_write_watch(mut state.vm, 0u32, ww, ww_size, addrs_va, count_va, gran_va) == STATUS_SUCCESS
+        assert (guest_read_u64(count_va) ?? 99u64) == 0u64
+        assert (guest_read_u32(gran_va) ?? 0u32).to_u64() == hp
+
+        // Dirty page 3 then page 1 -> get_write_watch returns them sorted ascending.
+        assert handle_access_fault(mut state.vm, ww + hp * 3u64 + 16u64, true) == .Resume
+        assert handle_access_fault(mut state.vm, ww + hp * 1u64 + 8u64, true) == .Resume
+        assert state.vm.host_prot_at(ww + hp * 1u64) == .Some(port_guest_mem.PROT_RW)
+        assert state.vm.host_prot_at(ww + hp * 2u64) == .Some(port_guest_mem.PROT_READ)
+        assert guest_write_u32(ww + hp * 1u64 + 8u64, 0xAA55_AA55u32)
+
+        // Output buffers inside a SEPARATE clean MEM_WRITE_WATCH allocation succeed without SIGBUS.
+        let _ = guest_write_u64(base_va, 0u64)
+        let _ = guest_write_u64(size_va, hp)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let ww_out = guest_read_u64(base_va) ?? 0u64
+        assert ww_out != 0u64
+        assert handle_access_fault(mut state.vm, ww_out + 256u64, true) == .Resume
+        assert guest_write_u64(ww_out + 256u64, 8u64)
+        assert reset_write_watch(mut state.vm, ww_out, hp) == STATUS_SUCCESS
+        assert state.vm.host_prot_at(ww_out) == .Some(port_guest_mem.PROT_READ)
+        assert get_write_watch(
+            mut state.vm, 0u32, ww, ww_size, ww_out, ww_out + 256u64, ww_out + 264u64,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(ww_out + 256u64) ?? 0u64) == 2u64
+        assert (guest_read_u64(ww_out) ?? 0u64) == ww + hp * 1u64
+        assert (guest_read_u64(ww_out + 8u64) ?? 0u64) == ww + hp * 3u64
+        assert (guest_read_u32(ww_out + 264u64) ?? 0u32).to_u64() == hp
+
+        // WRITE_WATCH_FLAG_RESET with cap = 1 clears only page 1 and re-arms it to PROT_READ.
+        let _ = guest_write_u64(count_va, 1u64)
+        assert get_write_watch(
+            mut state.vm, WRITE_WATCH_FLAG_RESET, ww, ww_size, addrs_va, count_va, gran_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(count_va) ?? 0u64) == 1u64
+        assert (guest_read_u64(addrs_va) ?? 0u64) == ww + hp * 1u64
+        assert state.vm.host_prot_at(ww + hp * 1u64) == .Some(port_guest_mem.PROT_READ)
+        assert state.vm.host_prot_at(ww + hp * 3u64) == .Some(port_guest_mem.PROT_RW)
+
+        // Dispatch NtResetWriteWatch & NtGetWriteWatch via ntdll dispatcher (and reject bad handle).
+        assert nt_reset_write_watch(mut state, 0x1234u64, ww, ww_size) == STATUS_INVALID_HANDLE
+        assert nt_get_write_watch(mut state, 0x1234u64, 0u32, ww, ww_size, addrs_va, count_va, gran_va)
+            == STATUS_INVALID_HANDLE
+        assert dispatch_ntdll(
+            mut state, "NtResetWriteWatch", Win64Args.from_regs(CURRENT_PROCESS_HANDLE, ww, ww_size, 0, 0),
+        ) == .Return(0u32)
+        assert state.vm.host_prot_at(ww + hp * 3u64) == .Some(port_guest_mem.PROT_READ)
+        let stack_va = scratch + 1024u64
+        let _ = guest_write_u64(count_va, 4u64)
+        let _ = guest_write_u64(stack_va + 0u64, addrs_va)
+        let _ = guest_write_u64(stack_va + 8u64, count_va)
+        let _ = guest_write_u64(stack_va + 16u64, gran_va)
+        assert dispatch_ntdll(
+            mut state, "NtGetWriteWatch", Win64Args.from_regs(CURRENT_PROCESS_HANDLE, 0u64, ww, ww_size, stack_va),
+        ) == .Return(0u32)
+        assert (guest_read_u64(count_va) ?? 99u64) == 0u64
+
+        // Write-watch + PAGE_GUARD sibling: marks dirty while keeping host PROT_NONE (SubpageEmulate).
+        if hp >= 2u64 * GUEST_PAGE_SIZE {
+            let _ = guest_write_u64(base_va, ww + GUEST_PAGE_SIZE)
+            let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE | PAGE_GUARD, old_va,
+            ) == STATUS_SUCCESS
+            assert handle_access_fault(mut state.vm, ww + 0x20u64, true)
+                == .SubpageEmulate { win_prot: PAGE_READWRITE }
+            assert state.vm.host_prot_at(ww) == .Some(port_guest_mem.PROT_NONE)
+            let _ = guest_write_u64(count_va, 4u64)
+            assert get_write_watch(mut state.vm, 0u32, ww, ww_size, addrs_va, count_va, gran_va) == STATUS_SUCCESS
+            assert (guest_read_u64(count_va) ?? 0u64) == 1u64
+            assert (guest_read_u64(addrs_va) ?? 0u64) == ww
+            assert handle_access_fault(mut state.vm, ww + GUEST_PAGE_SIZE + 0x20u64, true) == .GuardPage
+            assert state.vm.host_prot_at(ww) == .Some(port_guest_mem.PROT_RW)
+
+            // Write-watch + PAGE_READONLY sibling: reset keeps host PROT_READ and subsequent writes trap again.
+            assert reset_write_watch(mut state.vm, ww, ww_size) == STATUS_SUCCESS
+            let _ = guest_write_u64(base_va, ww + hp)
+            let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READONLY, old_va,
+            ) == STATUS_SUCCESS
+            assert handle_access_fault(mut state.vm, ww + hp + GUEST_PAGE_SIZE + 0x20u64, true)
+                == .SubpageEmulate { win_prot: PAGE_READWRITE }
+            assert handle_access_fault(mut state.vm, ww + hp + 0x20u64, true) == .AccessViolation
+            let _ = guest_write_u64(count_va, 4u64)
+            assert get_write_watch(
+                mut state.vm, WRITE_WATCH_FLAG_RESET, ww, ww_size, addrs_va, count_va, gran_va,
+            ) == STATUS_SUCCESS
+            assert (guest_read_u64(count_va) ?? 0u64) == 1u64
+            assert (guest_read_u64(addrs_va) ?? 0u64) == ww + hp
+            assert state.vm.host_prot_at(ww + hp) == .Some(port_guest_mem.PROT_READ)
+            assert handle_access_fault(mut state.vm, ww + hp + GUEST_PAGE_SIZE + 0x24u64, true)
+                == .SubpageEmulate { win_prot: PAGE_READWRITE }
+            let _ = guest_write_u64(count_va, 4u64)
+            assert get_write_watch(mut state.vm, 0u32, ww, ww_size, addrs_va, count_va, gran_va) == STATUS_SUCCESS
+            assert (guest_read_u64(count_va) ?? 0u64) == 1u64
+            assert (guest_read_u64(addrs_va) ?? 0u64) == ww + hp
+        }
+
+        // Non-write-watch region, invalid flags, zero cap, and out-of-range fail honestly.
+        let _ = guest_write_u64(count_va, 4u64)
+        assert get_write_watch(mut state.vm, 0u32, gp, hp, addrs_va, count_va, gran_va) == STATUS_INVALID_PARAMETER
+        assert reset_write_watch(mut state.vm, gp, hp) == STATUS_INVALID_PARAMETER
+        assert get_write_watch(mut state.vm, 2u32, ww, ww_size, addrs_va, count_va, gran_va) == STATUS_INVALID_PARAMETER
+        assert get_write_watch(mut state.vm, 0u32, ww, ww_size + hp, addrs_va, count_va, gran_va)
+            == STATUS_INVALID_PARAMETER
+        let _ = guest_write_u64(count_va, 0u64)
+        assert get_write_watch(mut state.vm, 0u32, ww, ww_size, addrs_va, count_va, gran_va) == STATUS_INVALID_PARAMETER
+
+        restore_tls(tls)
     }
 }

@@ -10,8 +10,8 @@
 namespace win32_user_gdi_advapi
 
 pub const BOOT_EXPORT_BASE: u32 = 28
-pub const BOOT_EXPORT_COUNT: u64 = 133
-pub const BOOT_USER32_COUNT: u64 = 104
+pub const BOOT_EXPORT_COUNT: u64 = 137
+pub const BOOT_USER32_COUNT: u64 = 108
 pub const BOOT_GDI32_COUNT: u64 = 7
 pub const BOOT_ADVAPI32_COUNT: u64 = 22
 
@@ -35,6 +35,10 @@ pub const EXPORT_GET_MESSAGE_A: u32 = 91
 pub const EXPORT_POST_MESSAGE_A: u32 = 92
 pub const EXPORT_SEND_MESSAGE_W: u32 = 141
 pub const EXPORT_MESSAGE_BOX_A: u32 = 145
+pub const EXPORT_WSPRINTF_A: u32 = 161
+pub const EXPORT_WSPRINTF_W: u32 = 162
+pub const EXPORT_WVSPRINTF_A: u32 = 163
+pub const EXPORT_WVSPRINTF_W: u32 = 164
 
 priv const SW_HIDE: u32 = 0u32
 priv const SW_SHOWMINIMIZED: u32 = 2u32
@@ -200,6 +204,11 @@ priv fn boot_export_spec(idx: u64) -> Option<(str, str)> {
         130u64 => .Some((DLL_ADVAPI32, "RegDeleteTreeW"))
         131u64 => .Some((DLL_ADVAPI32, "RegFlushKey"))
         132u64 => .Some((DLL_ADVAPI32, "RegNotifyChangeKeyValue"))
+        // Additional user32.dll formatting exports (133..137 -> IDs 161..165)
+        133u64 => .Some((DLL_USER32, "wsprintfA"))
+        134u64 => .Some((DLL_USER32, "wsprintfW"))
+        135u64 => .Some((DLL_USER32, "wvsprintfA"))
+        136u64 => .Some((DLL_USER32, "wvsprintfW"))
         _ => .None
     }
 }
@@ -1107,6 +1116,10 @@ priv fn dispatch_boot_export(
         "RegDeleteTreeW" | "RegFlushKey" | "RegNotifyChangeKeyValue" => {
             .Some(ERROR_CALL_NOT_IMPLEMENTED_U32.to_u64())
         }
+        "wsprintfA" => .Some(i32_to_rax(wsprintf_a(args)))
+        "wsprintfW" => .Some(i32_to_rax(wsprintf_w(args)))
+        "wvsprintfA" => .Some(i32_to_rax(wvsprintf_a(args.rcx, args.rdx, args.r8)))
+        "wvsprintfW" => .Some(i32_to_rax(wvsprintf_w(args.rcx, args.rdx, args.r8)))
         _ => .None
     }
 }

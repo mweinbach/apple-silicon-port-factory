@@ -1,5 +1,5 @@
-/// `DllRegistry` export registration and Win64 ABI dispatch across all 7 DLLs
-/// (82 exports total) plus `IPropertyStore` (8 vtable slots) and `IMoniker`
+/// `DllRegistry` export registration and Win64 ABI dispatch across all 9 DLLs
+/// (88 exports total) plus `IPropertyStore` (8 vtable slots) and `IMoniker`
 /// (23 vtable slots) COM method thunks:
 /// - `netapi32.dll`:  11 exports (`0..11`)
 /// - `mpr.dll`:       13 exports (`11..24`)
@@ -8,6 +8,8 @@
 /// - `comdlg32.dll`:  17 exports (`37..54`)
 /// - `propsys.dll`:   13 exports (`54..67`)
 /// - `urlmon.dll`:    15 exports (`67..82`)
+/// - `wer.dll`:        5 exports (`82..87`)
+/// - `dxcore.dll`:     1 export  (`87..88`)
 ///
 /// Note: `port_manifest.dll_map.canonical_dll` maps `"winspool.drv"` to
 /// `"winspool_drv.dll"`, `"samcli.dll"` / `"logoncli.dll"` to `"netapi32.dll"`,
@@ -26,6 +28,8 @@ pub const MSIMG32_DLL: str = "msimg32.dll"
 pub const COMDLG32_DLL: str = "comdlg32.dll"
 pub const PROPSYS_DLL: str = "propsys.dll"
 pub const URLMON_DLL: str = "urlmon.dll"
+pub const WER_DLL: str = "wer.dll"
+pub const DXCORE_DLL: str = "dxcore.dll"
 
 pub const NETAPI32_EXPORT_COUNT: u64 = 11
 pub const MPR_EXPORT_COUNT: u64 = 13
@@ -34,14 +38,16 @@ pub const MSIMG32_EXPORT_COUNT: u64 = 4
 pub const COMDLG32_EXPORT_COUNT: u64 = 17
 pub const PROPSYS_EXPORT_COUNT: u64 = 13
 pub const URLMON_EXPORT_COUNT: u64 = 15
+pub const WER_EXPORT_COUNT: u64 = 5
+pub const DXCORE_EXPORT_COUNT: u64 = 1
 
-/// Exclusive upper bound of the 82 DLL export dispatch slots.
+/// Exclusive upper bound of the 88 DLL export dispatch slots.
 pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 
 /// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
 pub const WIN64_STACK_ARG_BASE: u64 = 0x20
 
-pub const EXPORT_NAMES: [str; 82] = [
+pub const EXPORT_NAMES: [str; 88] = [
     // netapi32.dll (0..11)
     "NetApiBufferAllocate",
     "NetApiBufferReallocate",
@@ -131,6 +137,14 @@ pub const EXPORT_NAMES: [str; 82] = [
     "URLOpenBlockingStreamW",
     "CoInternetCreateSecurityManager",
     "ObtainUserAgentString",
+    // wer.dll (82..87)
+    "WerReportCreate",
+    "WerReportSetParameter",
+    "WerReportAddDump",
+    "WerReportSubmit",
+    "WerReportCloseHandle",
+    // dxcore.dll (87..88)
+    "DXCoreCreateAdapterFactory",
 ]
 
 /// Return the owning DLL name for zero-based export index `i` (`0..EXPORT_COUNT`).
@@ -142,6 +156,8 @@ pub fn dll_name_for_index(i: u64) -> Option<str> {
     if i < 54 { return .Some(COMDLG32_DLL) }
     if i < 67 { return .Some(PROPSYS_DLL) }
     if i < 82 { return .Some(URLMON_DLL) }
+    if i < 87 { return .Some(WER_DLL) }
+    if i < 88 { return .Some(DXCORE_DLL) }
     .None
 }
 
@@ -410,6 +426,17 @@ priv fn dispatch_export_index(
         ))
         80 => hr_to_rax(co_internet_create_security_manager(args.rcx, args.rdx, low_u32(args.r8)))
         81 => hr_to_rax(obtain_user_agent_string(low_u32(args.rcx), args.rdx, args.r8))
+        // wer.dll (82..87)
+        82 => hr_to_rax(wer_report_create(args.rcx, low_u32(args.rdx), args.r8, args.r9))
+        83 => hr_to_rax(wer_report_set_parameter(args.rcx, low_u32(args.rdx), args.r8, args.r9))
+        84 => hr_to_rax(wer_report_add_dump(
+            args.rcx, args.rdx, args.r8, low_u32(args.r9),
+            args.arg(4), args.arg(5), args.u32(6),
+        ))
+        85 => hr_to_rax(wer_report_submit(args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9))
+        86 => hr_to_rax(wer_report_close_handle(args.rcx))
+        // dxcore.dll (87..88)
+        87 => hr_to_rax(dxcore_create_adapter_factory(args.rcx, args.rdx))
         _ => hr_to_rax(E_NOTIMPL)
     }
 }

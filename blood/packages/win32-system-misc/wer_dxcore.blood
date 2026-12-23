@@ -1,0 +1,77 @@
+/// Clean-room MIT/Apache-2.0 honest unimplemented exports for `wer.dll`
+/// (Windows Error Reporting) and `dxcore.dll` (`DXCoreCreateAdapterFactory`).
+///
+/// Introduces zero new handle tags, zero process globals, and zero TLS slots.
+/// All guest out-pointer writes use unaligned-safe (`align 1`) `port_guest_mem`.
+namespace win32_system_misc
+
+/// `wer.dll!WerReportCreate(pwzEventType, repType, pReportInformation, phReportHandle)`.
+/// Zeroes `*phReportHandle` when non-null and returns `E_NOTIMPL` honestly.
+pub fn wer_report_create(
+    _event_type_va: u64,
+    _rep_type: u32,
+    _report_info_va: u64,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_handle_va != 0u64 {
+        let _ = guest_write_u64(out_handle_va, 0u64)
+    }
+    E_NOTIMPL
+}
+
+/// `wer.dll!WerReportSetParameter(hReportHandle, dwParamID, pwzName, pwzValue)`.
+pub fn wer_report_set_parameter(
+    _handle: u64,
+    _param_id: u32,
+    _name_va: u64,
+    _value_va: u64,
+) -> i32 {
+    E_NOTIMPL
+}
+
+/// `wer.dll!WerReportAddDump(hReportHandle, hProcess, hThread, dumpType, pExceptionParam, pDumpCustomOptions, dwFlags)`.
+pub fn wer_report_add_dump(
+    _handle: u64,
+    _process: u64,
+    _thread: u64,
+    _dump_type: u32,
+    _exception_param_va: u64,
+    _custom_options_va: u64,
+    _flags: u32,
+) -> i32 {
+    E_NOTIMPL
+}
+
+/// `wer.dll!WerReportSubmit(hReportHandle, consent, dwFlags, pSubmitResult)`.
+/// Zeroes `*pSubmitResult` when non-null and returns `E_NOTIMPL` honestly.
+pub fn wer_report_submit(
+    _handle: u64,
+    _consent: u32,
+    _flags: u32,
+    out_result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_result_va != 0u64 {
+        let _ = guest_write_u32(out_result_va, 0u32)
+    }
+    E_NOTIMPL
+}
+
+/// `wer.dll!WerReportCloseHandle(hReportHandle)`.
+/// Returns `S_OK` for a null handle and `E_NOTIMPL` otherwise (no WER handles are issued).
+pub fn wer_report_close_handle(handle: u64) -> i32 {
+    if handle == 0u64 { S_OK } else { E_NOTIMPL }
+}
+
+/// `dxcore.dll!DXCoreCreateAdapterFactory(riid, ppvFactory)`.
+/// Returns `E_POINTER` when `ppvFactory` is null; otherwise zeroes `*ppvFactory`
+/// and returns `E_NOINTERFACE` honestly.
+pub fn dxcore_create_adapter_factory(
+    _riid_va: u64,
+    ppv_factory_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_factory_va == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv_factory_va, 0u64)
+    E_NOINTERFACE
+}

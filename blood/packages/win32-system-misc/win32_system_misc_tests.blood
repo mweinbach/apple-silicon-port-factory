@@ -138,10 +138,11 @@ test "abi constants and hresult bit patterns match specs" {
     assert ABI_VERSION == 1u32
     assert DISPATCH_BASE == 0xFFFF_5359_4D00_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 82u64
+    assert EXPORT_COUNT == 88u64
+    assert EXPORT_DISPATCH_END <= VTBL_IPROPERTYSTORE_BASE
     assert NETAPI32_EXPORT_COUNT + MPR_EXPORT_COUNT + WINSPOOL_EXPORT_COUNT
         + MSIMG32_EXPORT_COUNT + COMDLG32_EXPORT_COUNT + PROPSYS_EXPORT_COUNT
-        + URLMON_EXPORT_COUNT == EXPORT_COUNT
+        + URLMON_EXPORT_COUNT + WER_EXPORT_COUNT + DXCORE_EXPORT_COUNT == EXPORT_COUNT
     assert DISP_E_TYPEMISMATCH.cast_unsigned() == 0x8002_0005u32
     assert DISP_E_BADVARTYPE.cast_unsigned() == 0x8002_0008u32
     assert DISP_E_OVERFLOW.cast_unsigned() == 0x8002_000Au32
@@ -746,7 +747,7 @@ test "dll registry routing stack args and destroy idempotence" {
     let reg = win32_abi_core.DllRegistry.new()
     register_exports(mut reg)
     assert reg.builtin_count() == EXPORT_COUNT
-    assert reg.dll_count() == 7u64
+    assert reg.dll_count() == 9u64
     for i in 0u64..EXPORT_COUNT {
         let .Some(dll) = dll_name_for_index(i) else { assert false; return }
         let name = EXPORT_NAMES[i]
@@ -952,5 +953,61 @@ test "edge cases propvariant coercions moniker and multi-arg dispatch" {
             assert net_api_buffer_size(st, live, out_read) == NERR_SUCCESS && rd_u32(out_read) == 16u32
             assert net_api_buffer_free(mut st, live) == NERR_SUCCESS
         }
+    }
+}
+
+test "wer and dxcore honest unimplemented exports" {
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    for sym in [
+        "WerReportCreate",
+        "WerReportSetParameter",
+        "WerReportAddDump",
+        "WerReportSubmit",
+        "WerReportCloseHandle",
+    ] {
+        assert (try reg.resolve_name("wer.dll", sym)) is .Ok(.FnPtr(_))
+    }
+    assert (try reg.resolve_name("ext-ms-win-wer-reporting-l1-1-0.dll", "WerReportCreate")) is .Ok(.FnPtr(_))
+    assert (try reg.resolve_name("dxcore.dll", "DXCoreCreateAdapterFactory")) is .Ok(.FnPtr(_))
+    assert (try reg.resolve_name("ext-ms-win-dxcore-l1-1-0.dll", "DXCoreCreateAdapterFactory")) is .Ok(.FnPtr(_))
+
+    provide { port_guest_mem.GuestMemSys, SurfaceBlitHook.Unavailable } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+        let st = SystemMiscState.new()
+        let out_h = base + 0x101u64
+        let out_res = base + 0x121u64
+        let out_ppv = base + 0x141u64
+        let e_notimpl = E_NOTIMPL.cast_unsigned().to_u64()
+        let e_noiface = E_NOINTERFACE.cast_unsigned().to_u64()
+        let e_ptr = E_POINTER.cast_unsigned().to_u64()
+
+        assert guest_write_u64(out_h, 0xDEAD_BEEFu64)
+        assert dispatch_system_misc_name(mut st, "WerReportCreate", Win64Args.from_regs(1, 2, 0, out_h, 0))
+            == .Some(e_notimpl)
+        assert rd_u64(out_h) == 0u64
+
+        assert dispatch_system_misc_name(mut st, "WerReportSetParameter", Win64Args.from_regs(1, 0, 0, 0, 0))
+            == .Some(e_notimpl)
+        assert dispatch_system_misc_name(mut st, "WerReportAddDump", Win64Args.from_regs(1, 2, 3, 4, base + 0x200u64))
+            == .Some(e_notimpl)
+
+        assert guest_write_u32(out_res, 99u32)
+        assert dispatch_system_misc_name(mut st, "WerReportSubmit", Win64Args.from_regs(1, 2, 0, out_res, 0))
+            == .Some(e_notimpl)
+        assert rd_u32(out_res) == 0u32
+
+        assert dispatch_system_misc_name(mut st, "WerReportCloseHandle", Win64Args.from_regs(0, 0, 0, 0, 0))
+            == .Some(S_OK.cast_unsigned().to_u64())
+        assert dispatch_system_misc_name(mut st, "WerReportCloseHandle", Win64Args.from_regs(0x1000, 0, 0, 0, 0))
+            == .Some(e_notimpl)
+
+        assert guest_write_u64(out_ppv, 0xCAFE_BABEu64)
+        assert dispatch_system_misc_name(mut st, "DXCoreCreateAdapterFactory", Win64Args.from_regs(base, out_ppv, 0, 0, 0))
+            == .Some(e_noiface)
+        assert rd_u64(out_ppv) == 0u64
+        assert dispatch_system_misc_name(mut st, "DXCoreCreateAdapterFactory", Win64Args.from_regs(base, 0, 0, 0, 0))
+            == .Some(e_ptr)
     }
 }

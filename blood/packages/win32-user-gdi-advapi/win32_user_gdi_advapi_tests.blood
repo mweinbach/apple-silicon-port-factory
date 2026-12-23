@@ -975,7 +975,7 @@ test "extended user32, gdi32, and advapi32 exports" {
         let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
         defer { let _ = (try port_guest_mem.vm_free(page, TEST_PAGE_SIZE)).is_ok() }
 
-        assert EXPORT_COUNT == 161u64
+        assert EXPORT_COUNT == 165u64
         assert USER32_EXPORT_COUNT + GDI32_EXPORT_COUNT + ADVAPI32_EXPORT_COUNT == EXPORT_COUNT
         assert export_entry(EXPORT_SEND_MESSAGE_W) is .Some(e_sm) && e_sm.symbol == "SendMessageW"
         assert export_entry(EXPORT_MESSAGE_BOX_A) is .Some(e_mb) && e_mb.symbol == "MessageBoxA"
@@ -1154,6 +1154,216 @@ test "extended user32, gdi32, and advapi32 exports" {
             assert dispatch_export(mut st, "advapi32.dll", "RegFlushKey", Win64Args.default()) == .Some(120u64)
             assert dispatch_export(mut st, "advapi32.dll", "RegNotifyChangeKeyValue", Win64Args.default()) == .Some(120u64)
         }
+        set_last_error(saved_err)
+    }
+}
+
+priv fn test_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    assert guest_write_exact(va, b.view_of())
+}
+
+priv fn test_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    assert guest_write_exact(va, enc.view_of())
+}
+
+priv fn test_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_u8(va, 2048u64)).ok() ?? ""
+}
+
+priv fn test_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16(va, 2048u64)).ok() ?? ""
+}
+
+test "wsprintf and wvsprintf format specifiers embedded nul many args and truncation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 0x1_0000u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, 0x1_0000u64)).is_ok()
+            set_last_error(saved_err)
+        }
+
+        // Export registration & ID checks.
+        assert export_entry(EXPORT_WSPRINTF_A) is .Some(ea) && ea.symbol == "wsprintfA" && ea.dll == DLL_USER32
+        assert export_entry(EXPORT_WSPRINTF_W) is .Some(ew) && ew.symbol == "wsprintfW" && ew.dll == DLL_USER32
+        assert export_entry(EXPORT_WVSPRINTF_A) is .Some(eva) && eva.symbol == "wvsprintfA" && eva.dll == DLL_USER32
+        assert export_entry(EXPORT_WVSPRINTF_W) is .Some(evw) && evw.symbol == "wvsprintfW" && evw.dll == DLL_USER32
+        let reg = win32_abi_core.DllRegistry.new()
+        assert register_exports(mut reg) == EXPORT_COUNT
+        assert (try reg.resolve_name("user32.dll", "wsprintfA")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("user32.dll", "wsprintfW")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("user32.dll", "wvsprintfA")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("user32.dll", "wvsprintfW")) is .Ok(.FnPtr(_))
+
+        // Null pointer validation & null va_list with literal format.
+        let out_a = page + 0x101u64 // unaligned +1
+        let fmt_a = page + 0x901u64
+        test_wr_cstr(fmt_a, "plain")
+        assert wvsprintf_a(0u64, fmt_a, 0u64) == 0i32
+        assert wvsprintf_a(out_a, 0u64, 0u64) == 0i32
+        assert wvsprintf_w(0u64, fmt_a, 0u64) == 0i32
+        assert wvsprintf_a(out_a, fmt_a, 0u64) == 5i32
+        assert test_rd_cstr(out_a) == "plain"
+
+        // Basic integers, %c/%C embedded NUL (counted, does not terminate early), and precision ignored on %c/%C.
+        test_wr_cstr(fmt_a, "a%cb")
+        let sentinel_a: [u8; 8] = [0x7Fu8; 8]
+        assert guest_write_exact(out_a, sentinel_a)
+        assert wsprintf_a(Win64Args.from_regs(out_a, fmt_a, 0u64, 0u64, 0u64)) == 3i32
+        let got_a: [u8; 5] = [0u8; 5]
+        assert guest_read_exact(out_a, mut got_a)
+        assert got_a[0] == 0x61u8 && got_a[1] == 0u8 && got_a[2] == 0x62u8 && got_a[3] == 0u8 && got_a[4] == 0x7Fu8
+
+        test_wr_cstr(fmt_a, "a%Cb")
+        assert guest_write_exact(out_a, sentinel_a)
+        assert wsprintf_a(Win64Args.from_regs(out_a, fmt_a, 0u64, 0u64, 0u64)) == 3i32
+        assert guest_read_exact(out_a, mut got_a)
+        assert got_a[0] == 0x61u8 && got_a[1] == 0u8 && got_a[2] == 0x62u8 && got_a[3] == 0u8 && got_a[4] == 0x7Fu8
+
+        let out_w = page + 0x1001u64 // unaligned +1 for UTF-16LE
+        let fmt_w = page + 0x2001u64
+        test_wr_wstr(fmt_w, "a%cb")
+        let sentinel_w: [u8; 12] = [0x7Fu8; 12]
+        assert guest_write_exact(out_w, sentinel_w)
+        assert wsprintf_w(Win64Args.from_regs(out_w, fmt_w, 0u64, 0u64, 0u64)) == 3i32
+        let got_w: [u8; 9] = [0u8; 9]
+        assert guest_read_exact(out_w, mut got_w)
+        assert std.bytes.load_u16_le(got_w, 0) == 0x61u16
+        assert std.bytes.load_u16_le(got_w, 2) == 0u16
+        assert std.bytes.load_u16_le(got_w, 4) == 0x62u16
+        assert std.bytes.load_u16_le(got_w, 6) == 0u16
+        assert got_w[8] == 0x7Fu8
+
+        let rsp = page + 0x3000u64
+        test_wr_cstr(fmt_a, "%.0c|%.0C|%4.0c|%-4.0C")
+        assert write_win64_stack_arg(rsp, 0u64, 0x5Au64) // 'Z'
+        assert write_win64_stack_arg(rsp, 1u64, 0x57u64) // 'W'
+        assert wsprintf_a(Win64Args.from_regs(out_a, fmt_a, 0x58u64, 0x59u64, rsp)) == 13i32
+        assert test_rd_cstr(out_a) == "X|Y|   Z|W   "
+
+        test_wr_wstr(fmt_w, "%.0c|%.0C|%4.0c|%-4.0C")
+        assert wsprintf_w(Win64Args.from_regs(out_w, fmt_w, 0x58u64, 0x59u64, rsp)) == 13i32
+        assert test_rd_wstr(out_w) == "X|Y|   Z|W   "
+
+        // All numeric specifiers, flags (- + 0 #), width, precision, lengths (h, l, I32, I64), %p, %%, and unsupported %f.
+        let va = page + 0x3401u64 // unaligned va_list
+        let vals: [u64; 18] = [
+            42u64,
+            0xFFFF_FFFF_FFFF_FFF9u64, // -7 (i32)
+            7u64,
+            7u64,
+            0u64,
+            0xABu64,
+            0xABu64,
+            8u64,
+            0u64,
+            0x1234_ABCDu64,
+            0xFFFFu64, // %hd = -1
+            0xFFFFu64, // %hu = 65535
+            0xDEAD_BEEF_0000_0005u64, // %ld = 5 (32-bit LLP64)
+            0xDEAD_BEEF_FFFF_FFFFu64, // %lu = 4294967295
+            0x8000_0000_0000_0000u64, // %I64d = i64.MIN
+            0xFFFF_FFFF_FFFF_FFFFu64, // %I64u = u64.MAX
+            0x0123_4567_89AB_CDEFu64, // %I64x
+            0xFEED_FACE_0000_0001u64, // %I32d = 1
+        ]
+        for k in 0u64..18u64 {
+            assert guest_write_u64(va + k * 8u64, vals[k])
+        }
+        test_wr_cstr(
+            fmt_a,
+            "%+d %05i %05.3d %-4d %.0d %#x %#06X %#o %#.0o %p %hd %hu %ld %lu %I64d %I64u %I64x %I32d %% %f",
+        )
+        let n_num = wvsprintf_a(out_a, fmt_a, va)
+        let exp_num = "+42 -0007   007 7     0xab 0X00AB 010 0 000000001234ABCD -1 65535 5 4294967295 -9223372036854775808 18446744073709551615 123456789abcdef 1 % f"
+        assert n_num == exp_num.len().to_i32()
+        assert test_rd_cstr(out_a) == exp_num
+
+        // String narrowing/widening: %s, %S, %hs, %hS, %ls, %lS, NULL -> "(null)", precision on %s.
+        let s_narrow = page + 0x3801u64
+        let s_wide = page + 0x3901u64
+        let s_bmp = page + 0x3A01u64
+        test_wr_cstr(s_narrow, "nar")
+        test_wr_wstr(s_wide, "wid")
+        let bmp_raw: [u8; 4] = [0x20u8, 0x26u8, 0u8, 0u8] // U+2620 + NUL
+        assert guest_write_exact(s_bmp, bmp_raw)
+        let s_args: [u64; 9] = [s_narrow, s_wide, s_narrow, s_narrow, s_wide, s_wide, 0u64, 0u64, s_bmp]
+        for k in 0u64..9u64 {
+            assert guest_write_u64(va + k * 8u64, s_args[k])
+        }
+        test_wr_cstr(fmt_a, "%s|%S|%hs|%hS|%ls|%lS|%s|%.3s|%S")
+        let exp_sa = "nar|wid|nar|nar|wid|wid|(null)|(nu|?"
+        assert wvsprintf_a(out_a, fmt_a, va) == exp_sa.len().to_i32()
+        assert test_rd_cstr(out_a) == exp_sa
+
+        test_wr_wstr(fmt_w, "%s|%S|%hs|%hS|%ls|%lS|%.2S")
+        let sw_args: [u64; 7] = [s_wide, s_narrow, s_narrow, s_narrow, s_wide, s_wide, s_narrow]
+        for k in 0u64..7u64 {
+            assert guest_write_u64(va + k * 8u64, sw_args[k])
+        }
+        assert wvsprintf_w(out_w, fmt_w, va) == 26i32
+        assert test_rd_wstr(out_w) == "wid|nar|nar|nar|wid|wid|na"
+
+        // >12 Win64 args (15 formatting args = 17 total slots) matching guest_user32_wsprintf_backlog.
+        let s11 = page + 0x3B00u64
+        let s13 = page + 0x3B20u64
+        let s15 = page + 0x3B40u64
+        test_wr_cstr(s11, "eleven")
+        test_wr_cstr(s13, "thirteen")
+        test_wr_cstr(s15, "fifteen")
+        let stack_vals: [u64; 13] = [3, 4, 5, 6, 7, 8, 9, 10, s11, 12, s13, 14, s15]
+        for k in 0u64..13u64 {
+            assert write_win64_stack_arg(rsp, k, stack_vals[k])
+        }
+        test_wr_cstr(fmt_a, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%d,%s,%d,%s")
+        let st = UserGdiAdvapiState.new()
+        provide { GuestWndProc.Zero } {
+            let n_many = dispatch_user32(
+                mut st.user32, st.display, "wsprintfA", Win64Args.from_regs(out_a, fmt_a, 1u64, 2u64, rsp),
+            )
+            let exp_many = "1,2,3,4,5,6,7,8,9,10,eleven,12,thirteen,14,fifteen"
+            assert n_many == .Some(exp_many.len())
+            assert test_rd_cstr(out_a) == exp_many
+            assert dispatch_by_id(mut st, EXPORT_WVSPRINTF_W, Win64Args.from_regs(out_w, fmt_w, va, 0u64, 0u64))
+                == .Some(26u64)
+        }
+
+        // 1024-char cap (max 1023 formatted code units + NUL; byte/unit 1024 untouched).
+        let long_a = page + 0x4000u64
+        let long_w = page + 0x5000u64
+        let lb = std.bytes.Bytes.with_capacity(1201u64)
+        let lw = std.bytes.Bytes.with_capacity(2402u64)
+        for _k in 0u64..1200u64 {
+            lb.push_byte(0x58u8) // 'X'
+            lw.push_u16_le(0x59u16) // 'Y'
+        }
+        lb.push_byte(0u8)
+        lw.push_u16_le(0u16)
+        assert guest_write_exact(long_a, lb.view_of())
+        assert guest_write_exact(long_w, lw.view_of())
+
+        let cap_out_a = page + 0x6000u64
+        let guard_b: [u8; 2] = [0xAAu8, 0xBBu8]
+        assert guest_write_exact(cap_out_a + 1023u64, guard_b)
+        test_wr_cstr(fmt_a, "%s")
+        assert wsprintf_a(Win64Args.from_regs(cap_out_a, fmt_a, long_a, 0u64, 0u64)) == 1023i32
+        let tail_a: [u8; 2] = [0u8; 2]
+        assert guest_read_exact(cap_out_a + 1023u64, mut tail_a)
+        assert tail_a[0] == 0u8 && tail_a[1] == 0xBBu8
+
+        let cap_out_w = page + 0x7000u64
+        let guard_w: [u8; 4] = [0xAAu8, 0xAAu8, 0xCCu8, 0xDDu8]
+        assert guest_write_exact(cap_out_w + 2046u64, guard_w)
+        test_wr_wstr(fmt_w, "%s")
+        assert wsprintf_w(Win64Args.from_regs(cap_out_w, fmt_w, long_w, 0u64, 0u64)) == 1023i32
+        let tail_w: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(cap_out_w + 2046u64, mut tail_w)
+        assert std.bytes.load_u16_le(tail_w, 0) == 0u16 && tail_w[2] == 0xCCu8 && tail_w[3] == 0xDDu8
+
         set_last_error(saved_err)
     }
 }

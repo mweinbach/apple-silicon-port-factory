@@ -1,0 +1,540 @@
+/// Clean-room MIT/Apache-2.0 implementation of Win32 `user32.dll` string
+/// formatting exports: `wsprintfA`, `wsprintfW`, `wvsprintfA`, and `wvsprintfW`.
+///
+/// Follows the documented Microsoft Learn contract:
+/// - Maximum output buffer is 1,024 characters including the terminating NUL
+///   (`WSPRINTF_MAX_CHARS = 1023` formatted `CHAR` / `WCHAR` code units).
+/// - Floating-point format specifiers (`%f`, `%e`, `%g`, `%a`) and `%n` are
+///   NOT supported; unrecognized specifiers emit their type character literally
+///   (dropping `%`) without consuming a variadic argument.
+/// - Embedded NUL characters emitted via `%c` / `%C` are preserved verbatim in
+///   the output buffer and counted in the returned character length.
+/// - Precision is ignored for `%c` / `%C` (matching Windows `wsprintf`).
+/// - All guest memory accesses go through unaligned-safe (`align 1`)
+///   `port_guest_mem` helpers with overflow-checked address arithmetic.
+/// - Variadic `wsprintfA`/`W` read arguments `0..=1` (`lpOut`, `lpFmt`) from
+///   `rcx`/`rdx`, `2..=3` from `r8`/`r9`, and `4+` directly from guest stack
+///   slots `[rsp + 0x28 + (k - 4) * 8]` via `Win64Args` with no fixed arg cap.
+///   `wvsprintfA`/`W` read contiguous 8-byte little-endian slots from `va_list`.
+namespace win32_user_gdi_advapi
+
+/// Maximum formatted characters written by `wsprintf*` / `wvsprintf*`,
+/// excluding the mandatory trailing NUL (`1023 + 1 = 1024`).
+pub const WSPRINTF_MAX_CHARS: u64 = 1023
+
+priv const MAX_FMT_SCAN_UNITS: u64 = 65_536
+priv const MAX_WIDTH_CAP: u64 = 4096
+priv const MAX_PREC_CAP: u64 = 65_536
+
+@derive(Copy, Eq)
+priv enum LenMod {
+    Default
+    Short
+    Long
+    Wide
+    Int64
+}
+
+@derive(Copy, Eq)
+priv struct VaCursor {
+    r8: u64
+    r9: u64
+    tail_va: u64
+    index: u64
+    from_va_list: bool
+}
+
+priv fn VaCursor.from_win64(args: Win64Args) -> VaCursor {
+    VaCursor {
+        r8: args.r8
+        r9: args.r9
+        tail_va: args.rsp
+        index: 0u64
+        from_va_list: false
+    }
+}
+
+priv fn VaCursor.from_list(va_list_va: u64) -> VaCursor {
+    VaCursor {
+        r8: 0u64
+        r9: 0u64
+        tail_va: va_list_va
+        index: 0u64
+        from_va_list: true
+    }
+}
+
+priv fn VaCursor.next(mut c: VaCursor) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let idx = c.index
+    c.index += 1u64
+    if !c.from_va_list {
+        if idx == 0u64 { return c.r8 }
+        if idx == 1u64 { return c.r9 }
+        return read_win64_stack_arg(c.tail_va, idx - 2u64) ?? 0u64
+    }
+    if c.tail_va == 0u64 {
+        return 0u64
+    }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(idx, 8u64)) else { return 0u64 }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(c.tail_va, off)) else { return 0u64 }
+    guest_read_u64(addr) ?? 0u64
+}
+
+priv fn read_guest_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return .None
+    }
+    let buf: [u8; 1] = [0u8; 1]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(buf[0])
+}
+
+priv fn read_guest_u16_le(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2u64) {
+        return .None
+    }
+    let buf: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, 0))
+}
+
+priv fn read_fmt_units(fmt_va: u64, is_wide: bool) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = Vec.new()
+    let step: u64 = if is_wide { 2u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < MAX_FMT_SCAN_UNITS {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, step)) else { break }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(fmt_va, off)) else { break }
+        let ch: u16 = if is_wide {
+            let .Some(u) = read_guest_u16_le(addr) else { break }
+            u
+        } else {
+            let .Some(b) = read_guest_u8(addr) else { break }
+            b.to_u16()
+        }
+        if ch == 0u16 {
+            break
+        }
+        units.push(ch)
+        i += 1u64
+    }
+    units
+}
+
+priv fn read_guest_str_units(
+    str_va: u64,
+    arg_wide: bool,
+    out_wide: bool,
+    max_units: u64,
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    if str_va == 0u64 {
+        let null_lit: [u16; 6] = [0x28u16, 0x6Eu16, 0x75u16, 0x6Cu16, 0x6Cu16, 0x29u16] // "(null)"
+        let take = std.num.min(6u64, max_units)
+        for i in 0u64..take {
+            out.push(null_lit[i])
+        }
+        return out
+    }
+    let step: u64 = if arg_wide { 2u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, step)) else { break }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(str_va, off)) else { break }
+        let ch: u16 = if arg_wide {
+            let .Some(u) = read_guest_u16_le(addr) else { break }
+            if u == 0u16 { break }
+            if !out_wide && u > 0x00FFu16 { 0x3Fu16 } else { u }
+        } else {
+            let .Some(b) = read_guest_u8(addr) else { break }
+            if b == 0u8 { break }
+            b.to_u16()
+        }
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_unit(mut out: Vec<u16>, ch: u16) {
+    if out.len() < WSPRINTF_MAX_CHARS {
+        out.push(ch)
+    }
+}
+
+priv fn push_repeat(mut out: Vec<u16>, ch: u16, count: u64) {
+    let n = count
+    while n > 0u64 && out.len() < WSPRINTF_MAX_CHARS {
+        out.push(ch)
+        n -= 1u64
+    }
+}
+
+priv fn is_ascii_digit(ch: u16) -> bool {
+    ch >= 0x30u16 && ch <= 0x39u16
+}
+
+priv fn parse_decimal_cap(fmt: [u16], start: u64, cap: u64) -> (u64, u64) {
+    let val: u64 = 0u64
+    let i = start
+    while i < fmt.len() && is_ascii_digit(fmt[i]) {
+        let d = (fmt[i] - 0x30u16).to_u64()
+        let next = val * 10u64 + d
+        val = if next > cap { cap } else { next }
+        i += 1u64
+    }
+    (val, i)
+}
+
+priv fn single_zero_digit() -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(1u64)
+    v.push(0x30u16)
+    v
+}
+
+priv fn encode_uint_digits(mag_in: u64, radix: u64, upper: bool) -> Vec<u16> {
+    let rev: Vec<u16> = Vec.with_capacity(24u64)
+    let v = mag_in
+    while v > 0u64 {
+        let d = (v % radix).to_u16()
+        let ch: u16 = if d < 10u16 {
+            0x30u16 + d
+        } else if upper {
+            0x41u16 + (d - 10u16)
+        } else {
+            0x61u16 + (d - 10u16)
+        }
+        rev.push(ch)
+        v /= radix
+    }
+    let out: Vec<u16> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+priv fn emit_padded_number(
+    mut out: Vec<u16>,
+    prefix: [u16],
+    digits: [u16],
+    zero_pad: u64,
+    width: u64,
+    flag_left: bool,
+    flag_zero: bool,
+) {
+    let content_len = prefix.len() + zero_pad + digits.len()
+    let pad = if width > content_len { width - content_len } else { 0u64 }
+    if flag_left {
+        for p in prefix { push_unit(mut out, p) }
+        push_repeat(mut out, 0x30u16, zero_pad)
+        for d in digits { push_unit(mut out, d) }
+        push_repeat(mut out, 0x20u16, pad)
+    } else if flag_zero {
+        for p in prefix { push_unit(mut out, p) }
+        push_repeat(mut out, 0x30u16, pad + zero_pad)
+        for d in digits { push_unit(mut out, d) }
+    } else {
+        push_repeat(mut out, 0x20u16, pad)
+        for p in prefix { push_unit(mut out, p) }
+        push_repeat(mut out, 0x30u16, zero_pad)
+        for d in digits { push_unit(mut out, d) }
+    }
+}
+
+priv fn format_wsprintf_core(
+    out_va: u64,
+    fmt_va: u64,
+    mut va: VaCursor,
+    is_wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || fmt_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let fmt_vec = read_fmt_units(fmt_va, is_wide)
+    let fmt = fmt_vec.view_of()
+    let out: Vec<u16> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    let n = fmt.len()
+    while i < n && out.len() < WSPRINTF_MAX_CHARS {
+        let ch = fmt[i]
+        i += 1u64
+        if ch != 0x25u16 { // '%'
+            push_unit(mut out, ch)
+            continue
+        }
+        if i >= n {
+            break
+        }
+        if fmt[i] == 0x25u16 { // "%%"
+            push_unit(mut out, 0x25u16)
+            i += 1u64
+            continue
+        }
+
+        // Flags: '-', '+', ' ', '#', '0'.
+        let flag_left = false
+        let flag_plus = false
+        let flag_space = false
+        let flag_alt = false
+        let flag_zero = false
+        while i < n {
+            match fmt[i] {
+                0x2Du16 => flag_left = true // '-'
+                0x2Bu16 => flag_plus = true // '+'
+                0x20u16 => flag_space = true // ' '
+                0x23u16 => flag_alt = true // '#'
+                0x30u16 => flag_zero = true // '0'
+                _ => break
+            }
+            i += 1u64
+        }
+
+        // Optional width.
+        let (width, after_w) = parse_decimal_cap(fmt, i, MAX_WIDTH_CAP)
+        i = after_w
+
+        // Optional .precision.
+        let has_prec = false
+        let prec: u64 = 0u64
+        if i < n && fmt[i] == 0x2Eu16 { // '.'
+            has_prec = true
+            i += 1u64
+            let (pv, after_p) = parse_decimal_cap(fmt, i, MAX_PREC_CAP)
+            prec = pv
+            i = after_p
+        }
+
+        // Optional length prefix: 'h', 'l', 'll', 'w', 'I', 'I32', 'I64'.
+        let len_mod = LenMod.Default
+        if i < n {
+            let lm = fmt[i]
+            if lm == 0x68u16 { // 'h'
+                len_mod = .Short
+                i += 1u64
+            } else if lm == 0x6Cu16 { // 'l'
+                i += 1u64
+                if i < n && fmt[i] == 0x6Cu16 { // "ll"
+                    len_mod = .Int64
+                    i += 1u64
+                } else {
+                    len_mod = .Long
+                }
+            } else if lm == 0x77u16 { // 'w'
+                len_mod = .Wide
+                i += 1u64
+            } else if lm == 0x49u16 { // 'I'
+                i += 1u64
+                if i + 1u64 < n && fmt[i] == 0x36u16 && fmt[i + 1u64] == 0x34u16 { // "I64"
+                    len_mod = .Int64
+                    i += 2u64
+                } else if i + 1u64 < n && fmt[i] == 0x33u16 && fmt[i + 1u64] == 0x32u16 { // "I32"
+                    len_mod = .Long
+                    i += 2u64
+                } else {
+                    len_mod = .Int64
+                }
+            }
+        }
+
+        if i >= n {
+            break
+        }
+        let spec = fmt[i]
+        i += 1u64
+
+        match spec {
+            0x25u16 => { // '%'
+                push_unit(mut out, 0x25u16)
+            }
+            0x63u16 | 0x43u16 => { // 'c' | 'C' (precision ignored per Windows wsprintf)
+                let raw = va.next()
+                let is_upper = spec == 0x43u16
+                let arg_wide = match len_mod {
+                    .Short => false
+                    .Long | .Wide => true
+                    _ => if is_upper { !is_wide } else { is_wide }
+                }
+                let code: u16 = if arg_wide {
+                    let u = low_u16(raw)
+                    if !is_wide && u > 0x00FFu16 { 0x3Fu16 } else { u }
+                } else {
+                    (raw & 0xFFu64).to_u16()
+                }
+                let pad = if width > 1u64 { width - 1u64 } else { 0u64 }
+                if flag_left {
+                    push_unit(mut out, code)
+                    push_repeat(mut out, 0x20u16, pad)
+                } else {
+                    push_repeat(mut out, 0x20u16, pad)
+                    push_unit(mut out, code)
+                }
+            }
+            0x73u16 | 0x53u16 => { // 's' | 'S'
+                let raw = va.next()
+                let is_upper = spec == 0x53u16
+                let arg_wide = match len_mod {
+                    .Short => false
+                    .Long | .Wide => true
+                    _ => if is_upper { !is_wide } else { is_wide }
+                }
+                let limit = if has_prec {
+                    std.num.min(prec, WSPRINTF_MAX_CHARS)
+                } else {
+                    WSPRINTF_MAX_CHARS
+                }
+                let s_units = read_guest_str_units(raw, arg_wide, is_wide, limit)
+                let pad = if width > s_units.len() { width - s_units.len() } else { 0u64 }
+                if flag_left {
+                    for u in s_units { push_unit(mut out, u) }
+                    push_repeat(mut out, 0x20u16, pad)
+                } else {
+                    push_repeat(mut out, 0x20u16, pad)
+                    for u in s_units { push_unit(mut out, u) }
+                }
+            }
+            0x64u16 | 0x69u16 => { // 'd' | 'i'
+                let raw = va.next()
+                let sval: i64 = match len_mod {
+                    .Short => {
+                        let v16 = low_u16(raw).to_i64()
+                        if v16 >= 0x8000i64 { v16 - 0x1_0000i64 } else { v16 }
+                    }
+                    .Int64 => raw.cast_signed()
+                    _ => low_u32(raw).cast_signed().to_i64()
+                }
+                let neg = sval < 0i64
+                let mag: u64 = if neg {
+                    std.u64.wrapping_sub(0u64, sval.cast_unsigned())
+                } else {
+                    sval.cast_unsigned()
+                }
+                let prefix: Vec<u16> = Vec.with_capacity(1u64)
+                if neg {
+                    prefix.push(0x2Du16) // '-'
+                } else if flag_plus {
+                    prefix.push(0x2Bu16) // '+'
+                } else if flag_space {
+                    prefix.push(0x20u16) // ' '
+                }
+                let digits: Vec<u16> = if mag == 0u64 {
+                    if has_prec && prec == 0u64 { Vec.new() } else { single_zero_digit() }
+                } else {
+                    encode_uint_digits(mag, 10u64, false)
+                }
+                let zero_pad = if has_prec && prec > digits.len() { prec - digits.len() } else { 0u64 }
+                emit_padded_number(mut out, prefix.view_of(), digits.view_of(), zero_pad, width, flag_left, flag_zero && !has_prec)
+            }
+            0x75u16 | 0x78u16 | 0x58u16 | 0x6Fu16 => { // 'u' | 'x' | 'X' | 'o'
+                let raw = va.next()
+                let mag: u64 = match len_mod {
+                    .Short => raw & 0xFFFFu64
+                    .Int64 => raw
+                    _ => raw & 0xFFFF_FFFFu64
+                }
+                let (radix, upper): (u64, bool) = match spec {
+                    0x75u16 => (10u64, false)
+                    0x78u16 => (16u64, false)
+                    0x58u16 => (16u64, true)
+                    _ => (8u64, false)
+                }
+                let digits: Vec<u16> = if mag == 0u64 {
+                    if has_prec && prec == 0u64 { Vec.new() } else { single_zero_digit() }
+                } else {
+                    encode_uint_digits(mag, radix, upper)
+                }
+                let zero_pad = if has_prec && prec > digits.len() { prec - digits.len() } else { 0u64 }
+                let prefix: Vec<u16> = Vec.with_capacity(2u64)
+                if flag_alt {
+                    if spec == 0x78u16 && mag != 0u64 {
+                        prefix.push(0x30u16)
+                        prefix.push(0x78u16) // "0x"
+                    } else if spec == 0x58u16 && mag != 0u64 {
+                        prefix.push(0x30u16)
+                        prefix.push(0x58u16) // "0X"
+                    } else if spec == 0x6Fu16 && zero_pad == 0u64 && (digits.is_empty() || digits[0] != 0x30u16) {
+                        prefix.push(0x30u16) // "0"
+                    }
+                }
+                emit_padded_number(mut out, prefix.view_of(), digits.view_of(), zero_pad, width, flag_left, flag_zero && !has_prec)
+            }
+            0x70u16 => { // 'p' (Win64 16 uppercase hex digits, no "0x" prefix)
+                let raw = va.next()
+                let digits: Vec<u16> = if raw == 0u64 { single_zero_digit() } else { encode_uint_digits(raw, 16u64, true) }
+                let min_digits = if has_prec && prec > 16u64 { prec } else { 16u64 }
+                let zero_pad = if min_digits > digits.len() { min_digits - digits.len() } else { 0u64 }
+                let empty_prefix: Vec<u16> = Vec.new()
+                emit_padded_number(mut out, empty_prefix.view_of(), digits.view_of(), zero_pad, width, flag_left, flag_zero && !has_prec)
+            }
+            _ => {
+                // Unsupported specifiers (including floating-point %f/%e/%g/%a and %n):
+                // emit the specifier character literally without consuming a variadic slot.
+                push_unit(mut out, spec)
+            }
+        }
+    }
+
+    let count = out.len()
+    let unit_bytes: u64 = if is_wide { 2u64 } else { 1u64 }
+    let total_bytes = (count + 1u64) * unit_bytes
+    if !checked_va_span(out_va, total_bytes) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let wire = std.bytes.Bytes.with_capacity(total_bytes)
+    if is_wide {
+        for u in out {
+            wire.push_u16_le(u)
+        }
+        wire.push_u16_le(0u16)
+    } else {
+        for u in out {
+            wire.push_byte((u & 0xFFu16).to_u8())
+        }
+        wire.push_byte(0u8)
+    }
+    if !guest_write_exact(out_va, wire.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    (count & 0x7FFF_FFFFu64).to_i32()
+}
+
+/// Win32 `wsprintfA(lpOut, lpFmt, ...)` (variadic, max 1023 chars + NUL).
+pub fn wsprintf_a(args: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let va = VaCursor.from_win64(args)
+    format_wsprintf_core(args.rcx, args.rdx, mut va, false)
+}
+
+/// Win32 `wsprintfW(lpOut, lpFmt, ...)` (variadic, max 1023 WCHARs + NUL).
+pub fn wsprintf_w(args: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let va = VaCursor.from_win64(args)
+    format_wsprintf_core(args.rcx, args.rdx, mut va, true)
+}
+
+/// Win32 `wvsprintfA(lpOut, lpFmt, arglist)` (max 1023 chars + NUL).
+pub fn wvsprintf_a(
+    out_va: u64,
+    fmt_va: u64,
+    va_list_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let va = VaCursor.from_list(va_list_va)
+    format_wsprintf_core(out_va, fmt_va, mut va, false)
+}
+
+/// Win32 `wvsprintfW(lpOut, lpFmt, arglist)` (max 1023 WCHARs + NUL).
+pub fn wvsprintf_w(
+    out_va: u64,
+    fmt_va: u64,
+    va_list_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let va = VaCursor.from_list(va_list_va)
+    format_wsprintf_core(out_va, fmt_va, mut va, true)
+}
