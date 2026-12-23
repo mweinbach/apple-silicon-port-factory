@@ -40,6 +40,14 @@ priv const SIMPLE_VOL_SLOTS: u64 = 7u64
 priv const VTBL_AUDIO_CF_BASE: u64 = AUDIO_COM_BASE + 0x0A00u64
 priv const AUDIO_CF_SLOTS: u64 = 5u64
 
+priv const VTBL_SESS_MGR_BASE: u64 = AUDIO_COM_BASE + 0x0B00u64
+priv const SESS_MGR_SLOTS: u64 = 10u64
+
+priv const VTBL_SESS_CTRL_BASE: u64 = AUDIO_COM_BASE + 0x0C00u64
+priv const SESS_CTRL_SLOTS: u64 = 17u64
+
+priv const AUDIO_SESSION_STATE_ACTIVE: u32 = 1u32
+
 priv const AUDIO_COM_OBJ_STRIDE: u64 = 16u64
 priv const AUDIO_COM_PAGE_FALLBACK: u64 = 4096u64
 priv const AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ: u32 = 0x0000_0001u32
@@ -61,6 +69,8 @@ priv const VT_OFF_RENDER: u64 = 0x380u64
 priv const VT_OFF_CLOCK: u64 = 0x400u64
 priv const VT_OFF_VOL: u64 = 0x480u64
 priv const VT_OFF_CF: u64 = 0x500u64
+priv const VT_OFF_SESS_MGR: u64 = 0x580u64
+priv const VT_OFF_SESS_CTRL: u64 = 0x600u64
 
 @derive(Copy, Eq)
 priv enum AudioComKind {
@@ -74,12 +84,26 @@ priv enum AudioComKind {
     AudioClock
     SimpleVolume
     ClassFactory
+    SessionManager
+    SessionControl
+}
+
+priv struct AudioSession {
+    device_id: str
+    guid: port_bytes.Guid
+    volume: f32
+    muted: bool
+    display_name: str
+    icon_path: str
+    grouping: port_bytes.Guid
+    notifs: Vec<u64>
 }
 
 priv struct AudioComObj {
     kind: AudioComKind
     refcount: u32
     client_handle: u64
+    session_id: u64 = 0u64
     device: Option<win32_audio.AudioDevice>
     devices: Vec<win32_audio.AudioDevice>
 }
@@ -100,6 +124,9 @@ priv struct AudioComState {
     objects: Map<u64, AudioComObj>
     client_refs: Map<u64, u32>
     notify_callbacks: Vec<u64>
+    sessions: Vec<AudioSession>
+    mgr_notifs: Vec<u64>
+    duck_notifs: Vec<u64>
     destroyed: bool
 }
 
@@ -114,6 +141,9 @@ priv fn new_audio_com_state() -> AudioComState {
         objects: Map.new()
         client_refs: Map.new()
         notify_callbacks: []
+        sessions: []
+        mgr_notifs: []
+        duck_notifs: []
         destroyed: false
     }
 }
@@ -127,6 +157,9 @@ priv fn destroy_audio_com(mut st: AudioComState) needs { port_guest_mem.GuestMem
     st.client_refs.clear()
     st.free_vas.clear()
     st.notify_callbacks.clear()
+    st.sessions.clear()
+    st.mgr_notifs.clear()
+    st.duck_notifs.clear()
     if st.vtbl_page != 0u64 && st.vtbl_len != 0u64 {
         let _ = port_guest_mem.GuestMemSys.vm_free(st.vtbl_page, st.vtbl_len)
         st.vtbl_page = 0u64
@@ -175,6 +208,12 @@ priv fn decode_audio_com_va(va: u64) -> Option<(AudioComKind, u64)> {
     if in_aligned_range(va, VTBL_AUDIO_CF_BASE, VTBL_AUDIO_CF_BASE + AUDIO_CF_SLOTS * s, s) {
         return .Some((.ClassFactory, (va - VTBL_AUDIO_CF_BASE) / s))
     }
+    if in_aligned_range(va, VTBL_SESS_MGR_BASE, VTBL_SESS_MGR_BASE + SESS_MGR_SLOTS * s, s) {
+        return .Some((.SessionManager, (va - VTBL_SESS_MGR_BASE) / s))
+    }
+    if in_aligned_range(va, VTBL_SESS_CTRL_BASE, VTBL_SESS_CTRL_BASE + SESS_CTRL_SLOTS * s, s) {
+        return .Some((.SessionControl, (va - VTBL_SESS_CTRL_BASE) / s))
+    }
     .None
 }
 
@@ -197,6 +236,8 @@ priv fn audio_com_va_label(va: u64) -> str {
         .AudioClock => "IAudioClock"
         .SimpleVolume => "ISimpleAudioVolume"
         .ClassFactory => "mmdevapi.IClassFactory"
+        .SessionManager => "IAudioSessionManager2"
+        .SessionControl => "IAudioSessionControl2"
     }
     "$iface#$slot"
 }
@@ -213,6 +254,8 @@ priv fn push_audio_com_vas(mut out: Vec<u64>) {
     push_band_slots(mut out, VTBL_AUDIO_CLOCK_BASE, AUDIO_CLOCK_SLOTS, s)
     push_band_slots(mut out, VTBL_SIMPLE_VOL_BASE, SIMPLE_VOL_SLOTS, s)
     push_band_slots(mut out, VTBL_AUDIO_CF_BASE, AUDIO_CF_SLOTS, s)
+    push_band_slots(mut out, VTBL_SESS_MGR_BASE, SESS_MGR_SLOTS, s)
+    push_band_slots(mut out, VTBL_SESS_CTRL_BASE, SESS_CTRL_SLOTS, s)
 }
 
 priv fn audio_com_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -251,6 +294,8 @@ priv fn ensure_audio_vtbl_page(mut st: AudioComState) -> bool needs { port_guest
         && write_audio_vtbl(va + VT_OFF_CLOCK, VTBL_AUDIO_CLOCK_BASE, AUDIO_CLOCK_SLOTS)
         && write_audio_vtbl(va + VT_OFF_VOL, VTBL_SIMPLE_VOL_BASE, SIMPLE_VOL_SLOTS)
         && write_audio_vtbl(va + VT_OFF_CF, VTBL_AUDIO_CF_BASE, AUDIO_CF_SLOTS)
+        && write_audio_vtbl(va + VT_OFF_SESS_MGR, VTBL_SESS_MGR_BASE, SESS_MGR_SLOTS)
+        && write_audio_vtbl(va + VT_OFF_SESS_CTRL, VTBL_SESS_CTRL_BASE, SESS_CTRL_SLOTS)
     if !ok {
         let _ = port_guest_mem.GuestMemSys.vm_free(va, ps)
         return false
@@ -272,6 +317,8 @@ priv fn vtbl_va_for_kind(st: AudioComState, kind: AudioComKind) -> u64 {
         .AudioClock => VT_OFF_CLOCK
         .SimpleVolume => VT_OFF_VOL
         .ClassFactory => VT_OFF_CF
+        .SessionManager => VT_OFF_SESS_MGR
+        .SessionControl => VT_OFF_SESS_CTRL
     }
     st.vtbl_page + off
 }
@@ -613,6 +660,12 @@ priv fn audio_com_query_interface(
                 || iid == win32_audio.IID_IAudioClock2
             .SimpleVolume => iid == win32_audio.IID_IUnknown || iid == win32_audio.IID_ISimpleAudioVolume
             .ClassFactory => iid == win32_audio.IID_IUnknown || iid == win32_audio.IID_IClassFactory
+            .SessionManager => iid == win32_audio.IID_IUnknown
+                || iid == iid_audio_session_mgr()
+                || iid == iid_audio_session_mgr2()
+            .SessionControl => iid == win32_audio.IID_IUnknown
+                || iid == iid_audio_session_ctrl()
+                || iid == iid_audio_session_ctrl2()
         }
         if same {
             if obj.refcount < std.u32.MAX {
@@ -648,7 +701,7 @@ priv fn audio_com_query_interface(
         } else {
             cst.objects.insert(this_va, move obj)
             if meta_trace_gpu(h) {
-                log_gpu_err_once(h, "audio-qi:${iid.to_string()}", 0u64, win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64(), "")
+                log_gpu_err_once(h, "audio-qi:${iid.to_string()}", win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64(), 0u64, "")
             }
         }
     } else {
@@ -852,9 +905,26 @@ priv fn dispatch_mm_device(
             let .Ok(iid) = (try win32_audio.read_guid_guest(rdx)) else {
                 return hr_ret(win32_abi_core.E_INVALIDARG)
             }
+            if iid == iid_audio_session_mgr() || iid == iid_audio_session_mgr2() {
+                let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let va_opt = alloc_audio_com_obj(mut cst, AudioComObj {
+                    kind: .SessionManager
+                    refcount: 1u32
+                    client_handle: 0u64
+                    device: .Some(dev.dup())
+                    devices: []
+                })
+                put_lazy(h.ext.audio_com, move cst)
+                let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+                let _ = (try port_guest_mem.wr_u64(s4, va)).is_ok()
+                if meta_trace_gpu(h) {
+                    emit_stderr_line("[audio] activate IAudioSessionManager2 -> ${win32_abi_core.format_hex_u64(va)}")
+                }
+                return hr_ret(win32_abi_core.S_OK)
+            }
             if !win32_audio.AudioClient.supports_interface(iid) {
                 if meta_trace_gpu(h) {
-                    log_gpu_err_once(h, "audio-activate:${iid.to_string()}", 0u64, win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64(), "")
+                    log_gpu_err_once(h, "audio-activate:${iid.to_string()}", win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64(), 0u64, "")
                 }
                 return hr_ret(win32_abi_core.E_NOINTERFACE)
             }
@@ -892,6 +962,9 @@ priv fn dispatch_mm_device(
                 return hr_ret(win32_abi_core.E_OUTOFMEMORY)
             }
             let _ = (try port_guest_mem.wr_u64(s4, va)).is_ok()
+            if meta_trace_gpu(h) {
+                emit_stderr_line("[audio] activate IAudioClient -> ${win32_abi_core.format_hex_u64(va)}")
+            }
             hr_ret(win32_abi_core.S_OK)
         }
         // OpenPropertyStore(stgmAccess, ppProperties)
@@ -1210,6 +1283,36 @@ priv fn dispatch_audio_client(
             let .Ok(iid) = (try win32_audio.read_guid_guest(rdx)) else {
                 return hr_ret(win32_abi_core.E_INVALIDARG)
             }
+            if iid == iid_audio_session_ctrl() || iid == iid_audio_session_ctrl2() {
+                let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let sguid: Option<port_bytes.Guid> = match ast.get_client(ch) {
+                    .Some(c) => .Some(c.session_guid())
+                    .None => .None
+                }
+                put_lazy(h.ext.audio, move ast)
+                let .Some(guid) = sguid else { return hr_ret(win32_abi_core.E_HANDLE) }
+                let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let dev_id = match cst.objects.get_view(this_va) {
+                    .Some(obj) => match obj.device {
+                        .Some(d) => d.id.clone()
+                        .None => "default"
+                    }
+                    .None => "default"
+                }
+                let sid = get_or_create_audio_session(mut cst, dev_id, guid)
+                let va_opt = alloc_audio_com_obj(mut cst, AudioComObj {
+                    kind: .SessionControl
+                    refcount: 1u32
+                    client_handle: 0u64
+                    session_id: sid
+                    device: .None
+                    devices: []
+                })
+                put_lazy(h.ext.audio_com, move cst)
+                let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+                let _ = (try port_guest_mem.wr_u64(r8, va)).is_ok()
+                return hr_ret(win32_abi_core.S_OK)
+            }
             let svc_kind: Option<AudioComKind> = if iid == win32_audio.IID_IAudioRenderClient {
                 .Some(.RenderClient)
             } else if iid == win32_audio.IID_IAudioClock || iid == win32_audio.IID_IAudioClock2 {
@@ -1221,7 +1324,7 @@ priv fn dispatch_audio_client(
             }
             let .Some(kind) = svc_kind else {
                 if meta_trace_gpu(h) {
-                    log_gpu_err_once(h, "audio-svc:${iid.to_string()}", 0u64, win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64(), "")
+                    log_gpu_err_once(h, "audio-svc:${iid.to_string()}", win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64(), 0u64, "")
                 }
                 return hr_ret(win32_abi_core.E_NOINTERFACE)
             }
@@ -1457,65 +1560,9 @@ priv fn dispatch_audio_com(
                 _ => hr_ret(win32_abi_core.E_NOTIMPL)
             }
         }
-        .SimpleVolume => {
-            let .Some(ch) = read_audio_obj_client(h, rcx, .SimpleVolume) else {
-                return hr_ret(win32_abi_core.E_INVALIDARG)
-            }
-            match slot {
-                // SetMasterVolume(fLevel [xmm1], EventContext [r8])
-                3u64 => {
-                    let ctx = if r8 == 0u64 {
-                        port_bytes.Guid.nil()
-                    } else {
-                        match (try win32_audio.read_guid_guest(r8)) {
-                            .Ok(g) => g
-                            .Err(_) => return hr_ret(win32_abi_core.E_INVALIDARG)
-                        }
-                    }
-                    let level = std.f32.from_bits(x1_bits)
-                    let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
-                    let hr = ast.client_set_master_volume(ch, level, ctx)
-                    put_lazy(h.ext.audio, move ast)
-                    hr_ret(hr)
-                }
-                // GetMasterVolume(pfLevel)
-                4u64 => {
-                    let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
-                    let hr = match ast.get_client(ch) {
-                        .Some(c) => win32_audio.SimpleAudioVolume.get_master_volume_guest(c, rdx)
-                        .None => win32_abi_core.E_HANDLE
-                    }
-                    put_lazy(h.ext.audio, move ast)
-                    hr_ret(hr)
-                }
-                // SetMute(bMute, EventContext)
-                5u64 => {
-                    let ctx = if r8 == 0u64 {
-                        port_bytes.Guid.nil()
-                    } else {
-                        match (try win32_audio.read_guid_guest(r8)) {
-                            .Ok(g) => g
-                            .Err(_) => return hr_ret(win32_abi_core.E_INVALIDARG)
-                        }
-                    }
-                    let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
-                    let hr = ast.client_set_mute(ch, u32_lo(rdx) != 0u32, ctx)
-                    put_lazy(h.ext.audio, move ast)
-                    hr_ret(hr)
-                }
-                // GetMute(pbMute)
-                6u64 => {
-                    let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
-                    let hr = match ast.get_client(ch) {
-                        .Some(c) => win32_audio.SimpleAudioVolume.get_mute_guest(c, rdx)
-                        .None => win32_abi_core.E_HANDLE
-                    }
-                    put_lazy(h.ext.audio, move ast)
-                    hr_ret(hr)
-                }
-                _ => hr_ret(win32_abi_core.E_NOTIMPL)
-            }
-        }
+        .SimpleVolume => dispatch_simple_volume(h, slot, rcx, rdx, r8, x1_bits)
+        .SessionManager => dispatch_session_manager(h, slot, rcx, rdx, r8, r9)
+        .SessionControl => dispatch_session_control(h, slot, rcx, rdx)
         .ClassFactory => {
             match slot {
                 // CreateInstance(pUnkOuter, riid, ppvObject)
@@ -1545,4 +1592,369 @@ priv fn dispatch_audio_com(
             }
         }
     }
+}
+
+// Standard Windows SDK `audiopolicy.h` IIDs.
+priv fn iid_audio_session_ctrl() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xF4B1_A599, data2: 0x7266, data3: 0x4319
+        data4: [0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD]
+    }
+}
+
+priv fn iid_audio_session_ctrl2() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xBFB7_FF88, data2: 0x7239, data3: 0x4FC9
+        data4: [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D]
+    }
+}
+
+priv fn iid_audio_session_mgr() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xBFA9_71F1, data2: 0x4D5E, data3: 0x40BB
+        data4: [0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4]
+    }
+}
+
+priv fn iid_audio_session_mgr2() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x77AA_99A0, data2: 0x1BD6, data3: 0x484F
+        data4: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F]
+    }
+}
+
+priv fn get_or_create_audio_session(
+    mut cst: AudioComState,
+    device_id: str,
+    guid: port_bytes.Guid,
+) -> u64 {
+    for i in 0u64..cst.sessions.len() {
+        let s = cst.sessions[i]
+        if s.device_id == device_id && s.guid == guid {
+            return i + 1u64
+        }
+    }
+    let sid = cst.sessions.len() + 1u64
+    cst.sessions.push(AudioSession {
+        device_id: device_id.clone()
+        guid
+        volume: 1.0f32
+        muted: false
+        display_name: ""
+        icon_path: ""
+        grouping: port_bytes.Guid.nil()
+        notifs: []
+    })
+    sid
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, val: u64) {
+    for i in 0u64..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val)
+}
+
+priv fn remove_u64(mut xs: Vec<u64>, val: u64) -> bool {
+    let found = false
+    let keep: Vec<u64> = []
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            found = true
+        } else {
+            keep.push(xs[i])
+        }
+    }
+    xs = move keep
+    found
+}
+
+priv fn dispatch_simple_volume(
+    h: RunnerHandle,
+    slot: u64,
+    this_va: u64,
+    rdx: u64,
+    r8: u64,
+    x1_bits: u32,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+    let ref_info: Option<(u64, u64)> = match cst.objects.get_view(this_va) {
+        .Some(obj) if obj.kind == .SimpleVolume => .Some((obj.client_handle, obj.session_id))
+        _ => .None
+    }
+    put_lazy(h.ext.audio_com, move cst)
+    let .Some((ch, sid)) = ref_info else { return hr_ret(win32_abi_core.E_INVALIDARG) }
+    if ch != 0u64 {
+        match slot {
+            3u64 => {
+                let ctx = if r8 == 0u64 {
+                    port_bytes.Guid.nil()
+                } else {
+                    match (try win32_audio.read_guid_guest(r8)) {
+                        .Ok(g) => g
+                        .Err(_) => return hr_ret(win32_abi_core.E_INVALIDARG)
+                    }
+                }
+                let level = std.f32.from_bits(x1_bits)
+                let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let hr = ast.client_set_master_volume(ch, level, ctx)
+                put_lazy(h.ext.audio, move ast)
+                return hr_ret(hr)
+            }
+            4u64 => {
+                let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let hr = match ast.get_client(ch) {
+                    .Some(c) => win32_audio.SimpleAudioVolume.get_master_volume_guest(c, rdx)
+                    .None => win32_abi_core.E_HANDLE
+                }
+                put_lazy(h.ext.audio, move ast)
+                return hr_ret(hr)
+            }
+            5u64 => {
+                let ctx = if r8 == 0u64 {
+                    port_bytes.Guid.nil()
+                } else {
+                    match (try win32_audio.read_guid_guest(r8)) {
+                        .Ok(g) => g
+                        .Err(_) => return hr_ret(win32_abi_core.E_INVALIDARG)
+                    }
+                }
+                let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let hr = ast.client_set_mute(ch, u32_lo(rdx) != 0u32, ctx)
+                put_lazy(h.ext.audio, move ast)
+                return hr_ret(hr)
+            }
+            6u64 => {
+                let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let hr = match ast.get_client(ch) {
+                    .Some(c) => win32_audio.SimpleAudioVolume.get_mute_guest(c, rdx)
+                    .None => win32_abi_core.E_HANDLE
+                }
+                put_lazy(h.ext.audio, move ast)
+                return hr_ret(hr)
+            }
+            _ => return hr_ret(win32_abi_core.E_NOTIMPL)
+        }
+    }
+    if sid == 0u64 { return hr_ret(win32_abi_core.E_INVALIDARG) }
+    let idx = sid - 1u64
+    let .Some(cst2) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+    if idx >= cst2.sessions.len() {
+        put_lazy(h.ext.audio_com, move cst2)
+        return hr_ret(win32_abi_core.E_INVALIDARG)
+    }
+    let hr = match slot {
+        3u64 => {
+            let level = std.f32.from_bits(x1_bits)
+            if !std.f32.is_finite(level) || level < 0.0f32 || level > 1.0f32 {
+                win32_abi_core.E_INVALIDARG
+            } else {
+                cst2.sessions[idx].volume = level
+                win32_abi_core.S_OK
+            }
+        }
+        4u64 => {
+            if rdx == 0u64 {
+                win32_abi_core.E_POINTER
+            } else {
+                let _ = (try port_guest_mem.wr_f32(rdx, cst2.sessions[idx].volume)).is_ok()
+                win32_abi_core.S_OK
+            }
+        }
+        5u64 => {
+            cst2.sessions[idx].muted = u32_lo(rdx) != 0u32
+            win32_abi_core.S_OK
+        }
+        6u64 => {
+            if rdx == 0u64 {
+                win32_abi_core.E_POINTER
+            } else {
+                let raw: u32 = if cst2.sessions[idx].muted { 1u32 } else { 0u32 }
+                let _ = (try port_guest_mem.wr_u32(rdx, raw)).is_ok()
+                win32_abi_core.S_OK
+            }
+        }
+        _ => win32_abi_core.E_NOTIMPL
+    }
+    put_lazy(h.ext.audio_com, move cst2)
+    hr_ret(hr)
+}
+
+priv fn dispatch_session_manager(
+    h: RunnerHandle,
+    slot: u64,
+    this_va: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev) = read_audio_obj_device(h, this_va) else { return hr_ret(win32_abi_core.E_INVALIDARG) }
+    match slot {
+        // GetAudioSessionControl / GetSimpleAudioVolume(AudioSessionGuid, StreamFlags, Out)
+        3u64 | 4u64 => {
+            let _ = r8
+            if r9 == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
+            if (try port_guest_mem.wr_u64(r9, 0u64)) is .Err(_) { return hr_ret(win32_abi_core.E_POINTER) }
+            let guid = if rdx == 0u64 {
+                port_bytes.Guid.nil()
+            } else {
+                match (try win32_audio.read_guid_guest(rdx)) {
+                    .Ok(g) => g
+                    .Err(_) => return hr_ret(win32_abi_core.E_INVALIDARG)
+                }
+            }
+            let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+            let sid = get_or_create_audio_session(mut cst, dev.id, guid)
+            let kind: AudioComKind = if slot == 3u64 { .SessionControl } else { .SimpleVolume }
+            let va_opt = alloc_audio_com_obj(mut cst, AudioComObj {
+                kind
+                refcount: 1u32
+                client_handle: 0u64
+                session_id: sid
+                device: .None
+                devices: []
+            })
+            put_lazy(h.ext.audio_com, move cst)
+            let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+            let _ = (try port_guest_mem.wr_u64(r9, va)).is_ok()
+            hr_ret(win32_abi_core.S_OK)
+        }
+        // GetSessionEnumerator
+        5u64 => {
+            if rdx != 0u64 { let _ = (try port_guest_mem.wr_u64(rdx, 0u64)).is_ok() }
+            hr_ret(win32_abi_core.E_NOTIMPL)
+        }
+        // RegisterSessionNotification / UnregisterSessionNotification
+        6u64 => {
+            if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
+            let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+            push_unique_u64(mut cst.mgr_notifs, rdx)
+            put_lazy(h.ext.audio_com, move cst)
+            hr_ret(win32_abi_core.S_OK)
+        }
+        7u64 => {
+            if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
+            let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+            let _ = remove_u64(mut cst.mgr_notifs, rdx)
+            put_lazy(h.ext.audio_com, move cst)
+            hr_ret(win32_abi_core.S_OK)
+        }
+        // RegisterDuckNotification(sessionID, duckNotification)
+        8u64 => {
+            if r8 == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
+            let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+            push_unique_u64(mut cst.duck_notifs, r8)
+            put_lazy(h.ext.audio_com, move cst)
+            hr_ret(win32_abi_core.S_OK)
+        }
+        // UnregisterDuckNotification(duckNotification)
+        9u64 => {
+            if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
+            let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+            let _ = remove_u64(mut cst.duck_notifs, rdx)
+            put_lazy(h.ext.audio_com, move cst)
+            hr_ret(win32_abi_core.S_OK)
+        }
+        _ => hr_ret(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_session_control(
+    h: RunnerHandle,
+    slot: u64,
+    this_va: u64,
+    rdx: u64,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys } {
+    let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+    let sid: u64 = match cst.objects.get_view(this_va) {
+        .Some(obj) if obj.kind == .SessionControl => obj.session_id
+        _ => 0u64
+    }
+    if sid == 0u64 || sid - 1u64 >= cst.sessions.len() {
+        put_lazy(h.ext.audio_com, move cst)
+        return hr_ret(win32_abi_core.E_INVALIDARG)
+    }
+    let idx = sid - 1u64
+    // Read strings before dropping lock so `alloc_cotask_wstr` never nests inside `audio_com`.
+    if slot == 4u64 || slot == 6u64 || slot == 12u64 || slot == 13u64 {
+        let s = cst.sessions[idx]
+        let text: str = match slot {
+            4u64 => s.display_name.clone()
+            6u64 => s.icon_path.clone()
+            12u64 => "${s.device_id}|session"
+            _ => "${s.device_id}|session|1"
+        }
+        put_lazy(h.ext.audio_com, move cst)
+        if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
+        let ptr = alloc_cotask_wstr(h, text)
+        if ptr == 0u64 { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+        let _ = (try port_guest_mem.wr_u64(rdx, ptr)).is_ok()
+        return hr_ret(win32_abi_core.S_OK)
+    }
+    let hr = match slot {
+        // GetState
+        3u64 => {
+            if rdx == 0u64 { win32_abi_core.E_POINTER } else {
+                let _ = (try port_guest_mem.wr_u32(rdx, AUDIO_SESSION_STATE_ACTIVE)).is_ok()
+                win32_abi_core.S_OK
+            }
+        }
+        // SetDisplayName / SetIconPath
+        5u64 | 7u64 => {
+            let val = if rdx == 0u64 {
+                ""
+            } else {
+                (try win32_rt_base.read_wstr_u16_lossy(rdx, 512u64)).ok() ?? ""
+            }
+            if slot == 5u64 {
+                cst.sessions[idx].display_name = move val
+            } else {
+                cst.sessions[idx].icon_path = move val
+            }
+            win32_abi_core.S_OK
+        }
+        // GetGroupingParam
+        8u64 => {
+            if rdx == 0u64 { win32_abi_core.E_POINTER } else {
+                let _ = (try win32_audio.write_guid_guest(rdx, cst.sessions[idx].grouping)).is_ok()
+                win32_abi_core.S_OK
+            }
+        }
+        // SetGroupingParam
+        9u64 => {
+            if rdx != 0u64 {
+                if (try win32_audio.read_guid_guest(rdx)) is .Ok(g) {
+                    cst.sessions[idx].grouping = g
+                }
+            }
+            win32_abi_core.S_OK
+        }
+        // RegisterAudioSessionNotification / UnregisterAudioSessionNotification
+        10u64 => {
+            if rdx == 0u64 { win32_abi_core.E_POINTER } else {
+                push_unique_u64(mut cst.sessions[idx].notifs, rdx)
+                win32_abi_core.S_OK
+            }
+        }
+        11u64 => {
+            if rdx == 0u64 { win32_abi_core.E_POINTER } else {
+                let _ = remove_u64(mut cst.sessions[idx].notifs, rdx)
+                win32_abi_core.S_OK
+            }
+        }
+        // GetProcessId
+        14u64 => {
+            if rdx == 0u64 { win32_abi_core.E_POINTER } else {
+                let _ = (try port_guest_mem.wr_u32(rdx, 1000u32)).is_ok()
+                win32_abi_core.S_OK
+            }
+        }
+        // IsSystemSoundsSession -> S_FALSE
+        15u64 => win32_abi_core.S_FALSE
+        // SetDuckingPreference
+        16u64 => win32_abi_core.S_OK
+        _ => win32_abi_core.E_NOTIMPL
+    }
+    put_lazy(h.ext.audio_com, move cst)
+    hr_ret(hr)
 }
