@@ -1699,7 +1699,7 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
     assert effective_bundle_aot_max_blocks(.Some(0u64)) == 0u64
     assert effective_bundle_aot_max_blocks(.Some(1234u64)) == 1234u64
 
-    let def_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .None, .None)
+    let def_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .None, .None, x86_aot_cache.RunnerAotFlags {})
     assert def_args.contains("--prewarm-aot")
     assert !def_args.contains("--aot-threads")
     assert !def_args.contains("--static-exe-base")
@@ -1707,7 +1707,7 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
     assert def_args[def_args.len() - 2] == "--aot-max-blocks"
     assert def_args[def_args.len() - 1] == "0"
 
-    let static_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", true, .Some(512u64), .Some(4u32), .Some(factory_bundle.HIGH_MACOS_EXE_BASE))
+    let static_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", true, .Some(512u64), .Some(4u32), .Some(factory_bundle.HIGH_MACOS_EXE_BASE), x86_aot_cache.RunnerAotFlags {})
     assert static_args.contains("--emit-static-o")
     assert static_args.contains("--static-exe-base")
     assert static_args.contains("0x8140000000")
@@ -1971,7 +1971,7 @@ test "bundle-app static-exe-base flag and preferred_macos_exe_base_for_pe wiring
         assert resolve_bundle_static_exe_base(true, .None, "/pe/missing.exe").is_none()
 
         // Non-static args never emit --static-exe-base even if passed to helper.
-        let disk_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .Some(1u32), .Some("0x8140000000"))
+        let disk_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .Some(1u32), .Some("0x8140000000"), x86_aot_cache.RunnerAotFlags {})
         assert !disk_args.contains("--static-exe-base")
         assert disk_args.contains("--aot-threads") && disk_args[disk_args.len() - 1] == "1"
     }
@@ -2086,5 +2086,121 @@ test "aot-sweep evicts expired and over-cap files while preserving active temps"
         assert run_args(["aot-sweep", "--max-gb", "1", "--max-gb", "2"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["aot-sweep", "--max-days", "1", "--max-days", "2"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["aot-sweep", "--max-gb", "18446744073709551615"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+test "resolve_static_aot_codegen_hash_hi covers all RunnerAotFlags and default opt_region combos" {
+    let f00 = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: false }
+    let f10 = x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: false }
+    let f01 = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
+    let f11 = x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true }
+    let def_jit = x86_aot_cache.PrewarmOptions.default().jit
+    let def_opt_jit = def_jit
+    def_opt_jit.opt_region = true
+
+    let hashes: [[u64; 2]; 6] = [
+        x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts_with_flags(f00), 0u64),
+        x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts_with_flags(f10), 0u64),
+        x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts_with_flags(f01), 0u64),
+        x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts_with_flags(f11), 0u64),
+        x86_aot_cache.compute_codegen_hash_128(def_jit, 0u64),
+        x86_aot_cache.compute_codegen_hash_128(def_opt_jit, 0u64),
+    ]
+    for i in 0u64..hashes.len() {
+        assert hashes[i][1u64] != 0u64
+        assert resolve_static_aot_codegen_hash_hi(hashes[i][0u64]) == hashes[i][1u64]
+        for j in (i + 1u64)..hashes.len() {
+            assert hashes[i][0u64] != hashes[j][0u64]
+        }
+    }
+    assert resolve_static_aot_codegen_hash_hi(0xDEAD_BEEF_CAFE_BABEu64) == 0u64
+}
+
+test "aot-opt and aot-lse2 CLI parsing env defaults help and forwarding" {
+    // aot-prewarm parsing across all four combinations (defaults stay false).
+    let ap_def = parse_args(["aot-prewarm", "/bin/a.exe", "--dry-run"])?
+    assert ap_def.command is .AotPrewarm { args: a0 } && !a0.aot_opt && !a0.aot_lse2
+    let ap_opt = parse_args(["aot-prewarm", "/bin/a.exe", "--aot-opt", "--dry-run"])?
+    assert ap_opt.command is .AotPrewarm { args: a1 } && a1.aot_opt && !a1.aot_lse2
+    let ap_lse = parse_args(["prewarm-aot", "/bin/a.exe", "--aot-lse2", "--dry-run"])?
+    assert ap_lse.command is .AotPrewarm { args: a2 } && !a2.aot_opt && a2.aot_lse2
+    let ap_both = parse_args(["aot-prewarm", "/bin/a.exe", "--aot-opt", "--aot-lse2", "--aot-opt", "--dry-run"])?
+    assert ap_both.command is .AotPrewarm { args: a3 } && a3.aot_opt && a3.aot_lse2
+
+    // bundle-app and steam-convert parsing across all four combinations (defaults stay false).
+    let ba_def = parse_args(["bundle-app", "/src", "--out", "/out/App.app"])?
+    assert ba_def.command is .BundleApp { args: b0 } && !b0.aot_opt && !b0.aot_lse2
+    let ba_opt = parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--aot-opt"])?
+    assert ba_opt.command is .BundleApp { args: b1 } && b1.aot_opt && !b1.aot_lse2
+    let ba_lse = parse_args(["steam-convert", "/src", "--format", "app", "--out", "/out/App.app", "--aot-lse2"])?
+    assert ba_lse.command is .BundleApp { args: b2 } && !b2.aot_opt && b2.aot_lse2
+    let ba_both = parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--aot-opt", "--aot-lse2"])?
+    assert ba_both.command is .BundleApp { args: b3 } && b3.aot_opt && b3.aot_lse2
+
+    // Help documents both flags and their environment variables.
+    let help_ap = format_help(.Some("aot-prewarm"))
+    assert help_ap.contains("--aot-opt") && help_ap.contains("PORT_AOT_OPT=1")
+    assert help_ap.contains("--aot-lse2") && help_ap.contains("PORT_AOT_LSE2=1")
+    let help_ba = format_help(.Some("bundle-app"))
+    assert help_ba.contains("--aot-opt") && help_ba.contains("PORT_AOT_OPT=1")
+    assert help_ba.contains("--aot-lse2") && help_ba.contains("PORT_AOT_LSE2=1")
+
+    // bundle-app subprocess argument forwarding emits only opted-in flags.
+    let args_off = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .None, .None, x86_aot_cache.RunnerAotFlags {})
+    assert !args_off.contains("--aot-opt") && !args_off.contains("--aot-lse2")
+    let args_opt = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .None, .None, x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true })
+    assert args_opt.contains("--aot-opt") && !args_opt.contains("--aot-lse2")
+    let args_lse = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .None, .None, x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: false })
+    assert !args_lse.contains("--aot-opt") && args_lse.contains("--aot-lse2")
+    let args_both = build_bundle_prewarm_args("/m.toml", "/g", "/s", true, .None, .None, .None, x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true })
+    assert args_both.contains("--aot-opt") && args_both.contains("--aot-lse2")
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        let none = x86_aot_cache.RunnerAotFlags {}
+        assert resolve_runner_aot_flags(none) == none
+        std.sys.Env.Test.set("PORT_AOT_OPT", "1")
+        assert resolve_runner_aot_flags(none) == x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "1")
+        assert resolve_runner_aot_flags(none) == x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true }
+        std.sys.Env.Test.set("PORT_AOT_OPT", "0")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "0")
+        assert resolve_runner_aot_flags(none) == none
+        // Explicit CLI flag wins when env var is explicitly 0.
+        assert resolve_runner_aot_flags(x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true })
+            == x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
+        std.sys.Env.Test.set("PORT_AOT_OPT", "")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "")
+
+        // End-to-end aot-prewarm -> aot-static-obj with --aot-opt --aot-lse2 and env vars.
+        let pe = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", b"")?
+        let pe_copy = pe.clone()
+        write_bin("/bin/flags.exe", move pe)?
+        let no_roots: [u64; 0] = []
+        let both_flags = x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true }
+        let exp_opts = x86_aot_cache.PrewarmOptions.default()
+        exp_opts.jit = x86_aot_cache.runner_aot_jit_opts_with_flags(both_flags)
+        let exp_both = x86_aot_cache.prewarm_pe_bytes("flags.exe", pe_copy.view_of(), .File, .None, no_roots, exp_opts)?
+        let exp_cg = x86_aot_cache.compute_codegen_hash_128(exp_opts.jit, 0u64)
+
+        let r_cli = run_args(["aot-prewarm", "/bin/flags.exe", "--aot-opt", "--aot-lse2", "--out", "/out/both.aot", "--json"])
+        std.r#test.assert_msg(r_cli.exit_code == 0, "aot-prewarm flags failed: ${r_cli.stdout}\n${r_cli.stderr}")
+        let e_cli = factory_json.parse_envelope(r_cli.stdout)?
+        assert e_cli.data.get("aot_opt") is .Some(v) && v.as_bool() == .Some(true)
+        assert e_cli.data.get("aot_lse2") is .Some(v) && v.as_bool() == .Some(true)
+        assert e_cli.data.get("key_id") is .Some(v) && v.as_str() == .Some(x86_aot_cache.key_id_hex(exp_both.key))
+
+        std.sys.Env.Test.set("PORT_AOT_OPT", "1")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "1")
+        let r_env = run_args(["aot-prewarm", "/bin/flags.exe", "--dry-run", "--json"])
+        assert r_env.exit_code == 0
+        let e_env = factory_json.parse_envelope(r_env.stdout)?
+        assert e_env.data.get("key_id") is .Some(v) && v.as_str() == .Some(x86_aot_cache.key_id_hex(exp_both.key))
+        std.sys.Env.Test.set("PORT_AOT_OPT", "")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "")
+
+        let r_so = run_args(["aot-static-obj", "/out/both.aot", "--out", "/out/both.aot.o", "--platform", "macos", "--json"])
+        std.r#test.assert_msg(r_so.exit_code == 0, "aot-static-obj both failed: ${r_so.stdout}\n${r_so.stderr}")
+        let e_so = factory_json.parse_envelope(r_so.stdout)?
+        assert e_so.data.get("codegen_hash_hi") is .Some(v) && v.as_str() == .Some(factory_json.fmt_hex_prefixed(exp_cg[1u64], 16))
     }
 }

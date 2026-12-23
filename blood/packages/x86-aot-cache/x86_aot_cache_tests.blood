@@ -3576,16 +3576,19 @@ test "opt_region knob bit, runner_aot_jit_opts_with_flags, and key separation" {
     assert !base.lse2_tso
     assert base.pin_regs
 
+    let def_flags = RunnerAotFlags.default()
+    assert def_flags == RunnerAotFlags {}
+    assert runner_aot_jit_opts_with_flags(def_flags) == base
     let lse2_only = runner_aot_jit_opts_with_lse2(true)
     assert lse2_only.lse2_tso
     assert !lse2_only.opt_region
 
-    let opt_only = runner_aot_jit_opts_with_flags(false, true)
+    let opt_only = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
     assert !opt_only.lse2_tso
     assert opt_only.opt_region
     assert opt_only.pin_regs
 
-    let both = runner_aot_jit_opts_with_flags(true, true)
+    let both = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: true, opt_region: true })
     assert both.lse2_tso
     assert both.opt_region
 
@@ -3685,16 +3688,16 @@ test "opt_region pack_image trims trailing B and pinned adjacent fallthrough tai
     po_off.jit = runner_aot_jit_opts()
     po_off.jit.max_insns = 1u32
     let po_on = PrewarmOptions.default()
-    po_on.jit = runner_aot_jit_opts_with_flags(false, true)
+    po_on.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
     po_on.jit.max_insns = 1u32
     // Mark all non-entry block VAs excluded in one run so nothing can merge or trim across a hook VA.
     let po_skip = PrewarmOptions.default()
-    po_skip.jit = runner_aot_jit_opts_with_flags(false, true)
+    po_skip.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
     po_skip.jit.max_insns = 1u32
     po_skip.skip_hook_vas = [base + 4u64, base + 8u64, base + 12u64, base + 16u64, base + 20u64]
     // Also mark only `base + 16` (`b4`) excluded to verify `b4`'s incoming edge is never trimmed.
     let po_skip_b4 = PrewarmOptions.default()
-    po_skip_b4.jit = runner_aot_jit_opts_with_flags(false, true)
+    po_skip_b4.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
     po_skip_b4.jit.max_insns = 1u32
     po_skip_b4.skip_hook_vas = [base + 16u64]
 
@@ -3753,7 +3756,7 @@ test "opt_region pack_image trims trailing B and pinned adjacent fallthrough tai
             adj_img.links = [
                 aot_format.LinkEnt { site_off: stub_sz + 4u32, fallback_off: stub_sz + 8u32, cond_off: aot_format.NO_COND_OFF, target: base + 4u64 },
             ]
-            let opt_key = module_key_for_code(b"\x90", base, runner_aot_jit_opts_with_flags(false, true), 5u64)
+            let opt_key = module_key_for_code(b"\x90", base, runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true }), 5u64)
             let la = load_image("adj_nop", opt_key, 9u32, adj_img, StubBindings.empty(), LoaderOptions.default())?
             defer { let _ = try la.destroy() }
             assert port_guest_mem.rd_u32(la.region_base() + aot_format.AOT_STUBS_BYTES + 4u64)? == aot_format.ARM64_NOP
@@ -3788,15 +3791,15 @@ test "opt_region prewarm_code_parallel is byte-for-byte deterministic across 1 4
         }
     }
     let o1 = PrewarmOptions.default()
-    o1.jit = runner_aot_jit_opts_with_flags(false, true)
+    o1.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
     o1.threads = 1u32
     o1.skip_hook_vas = [base + 16u64 * stride + 17u64, base + 4u64 * stride + 10u64] // unsorted on purpose
     let o4 = PrewarmOptions.default()
-    o4.jit = runner_aot_jit_opts_with_flags(false, true)
+    o4.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
     o4.threads = 4u32
     o4.skip_hook_vas = [base + 4u64 * stride + 10u64, base + 16u64 * stride + 17u64]
     let o8 = PrewarmOptions.default()
-    o8.jit = runner_aot_jit_opts_with_flags(false, true)
+    o8.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
     o8.threads = 8u32
     o8.skip_hook_vas = [base + 16u64 * stride + 17u64, base + 4u64 * stride + 10u64]
 
@@ -3838,9 +3841,9 @@ test "opt_region prewarm respects skip_hook_vas and executes diamond, ccmp, and 
         let roots: [u64; 1] = [code_pg]
 
         let po_on = PrewarmOptions.default()
-        po_on.jit = runner_aot_jit_opts_with_flags(false, true)
+        po_on.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
         let po_hook = PrewarmOptions.default()
-        po_hook.jit = runner_aot_jit_opts_with_flags(false, true)
+        po_hook.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
         po_hook.skip_hook_vas = [code_pg + 17u64] // hook on leaf callee blocks inlining
 
         let r_on = prewarm_code("leaf_on", prog, code_pg, roots, po_on)?

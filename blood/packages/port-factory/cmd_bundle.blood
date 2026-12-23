@@ -209,8 +209,9 @@ priv fn default_aot_obj_out(input: str) -> str {
 /// Resolve the high 64 bits of the 128-bit `codegen_hash` corresponding to a `.aot` v5-v9
 /// header's 64-bit `codegen_hash` (`lo`). Because `.aot` v5-v9 stores only the low lane,
 /// only returns `cg128[1]` when `cg128[0]` matches a known current `x86_aot_cache`
-/// configuration (`runner_aot_jit_opts()`, `runner_aot_jit_opts_with_lse2(true)`, or
-/// `PrewarmOptions.default().jit`, all with `version_salt = 0`); returns `0` otherwise so
+/// configuration (`runner_aot_jit_opts_with_flags` across all `RunnerAotFlags`
+/// `(lse2_tso, opt_region)` combinations, or `PrewarmOptions.default().jit` with
+/// `opt_region` false or true, all with `version_salt = 0`); returns `0` otherwise so
 /// the v7 descriptor never pairs an unrelated high lane with a stale or synthetic low lane.
 priv fn resolve_static_aot_codegen_hash_hi(codegen_hash_lo: u64) -> u64 {
     let runner_cg = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts(), 0u64)
@@ -221,9 +222,30 @@ priv fn resolve_static_aot_codegen_hash_hi(codegen_hash_lo: u64) -> u64 {
     if lse2_cg[0u64] == codegen_hash_lo {
         return lse2_cg[1u64]
     }
-    let def_cg = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.PrewarmOptions.default().jit, 0u64)
+    let opt_cg = x86_aot_cache.compute_codegen_hash_128(
+        x86_aot_cache.runner_aot_jit_opts_with_flags(x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }),
+        0u64,
+    )
+    if opt_cg[0u64] == codegen_hash_lo {
+        return opt_cg[1u64]
+    }
+    let opt_lse2_cg = x86_aot_cache.compute_codegen_hash_128(
+        x86_aot_cache.runner_aot_jit_opts_with_flags(x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true }),
+        0u64,
+    )
+    if opt_lse2_cg[0u64] == codegen_hash_lo {
+        return opt_lse2_cg[1u64]
+    }
+    let def_jit = x86_aot_cache.PrewarmOptions.default().jit
+    let def_cg = x86_aot_cache.compute_codegen_hash_128(def_jit, 0u64)
     if def_cg[0u64] == codegen_hash_lo {
         return def_cg[1u64]
+    }
+    let def_opt_jit = def_jit
+    def_opt_jit.opt_region = true
+    let def_opt_cg = x86_aot_cache.compute_codegen_hash_128(def_opt_jit, 0u64)
+    if def_opt_cg[0u64] == codegen_hash_lo {
+        return def_opt_cg[1u64]
     }
     0u64
 }

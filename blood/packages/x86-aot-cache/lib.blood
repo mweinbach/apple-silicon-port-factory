@@ -333,19 +333,26 @@ pub fn runner_aot_jit_opts() -> x86_jit.JitOptions {
     x86_jit.JitOptions.new_pinned()
 }
 
+/// Opt-in codegen flags layered on top of `runner_aot_jit_opts()`.
+@derive(Copy, Default, Eq, Show)
+pub struct RunnerAotFlags {
+    pub lse2_tso: bool = false
+    pub opt_region: bool = false
+}
+
 /// Like `runner_aot_jit_opts()`, optionally enabling `lse2_tso` (callers must only pass
 /// `true` when the host reports `CPU_FEAT_LSE2 | CPU_FEAT_LRCPC2` and the async-signal-safe
 /// `SIGBUS` `DFSC == 0x21` alignment-fixup handler is installed). Leaves `opt_region = false`.
 pub fn runner_aot_jit_opts_with_lse2(lse2: bool) -> x86_jit.JitOptions {
-    runner_aot_jit_opts_with_flags(lse2, false)
+    runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: lse2, opt_region: false })
 }
 
 /// Like `runner_aot_jit_opts()`, independently controlling `lse2_tso` and opt-in Phase 3
 /// `opt_region` (bounded forward-region optimization + 2x counted-loop unrolling).
-pub fn runner_aot_jit_opts_with_flags(lse2_tso: bool, opt_region: bool) -> x86_jit.JitOptions {
+pub fn runner_aot_jit_opts_with_flags(flags: RunnerAotFlags) -> x86_jit.JitOptions {
     let opts = x86_jit.JitOptions.new_pinned()
-    opts.lse2_tso = lse2_tso
-    opts.opt_region = opt_region
+    opts.lse2_tso = flags.lse2_tso
+    opts.opt_region = flags.opt_region
     opts
 }
 

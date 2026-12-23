@@ -27,6 +27,8 @@ priv struct BundleAppArgs {
     static_aot: bool
     aot_max_blocks: Option<u64>
     aot_threads: Option<u32>
+    aot_opt: bool
+    aot_lse2: bool
     static_exe_base: Option<str>
     symlink_game: bool
     verify: bool
@@ -311,6 +313,7 @@ priv fn resolve_bundle_static_exe_base(
 }
 
 /// Build the `port-runner` CLI arguments for offline bundle AOT prewarm / static-o emission.
+/// Forwards `--aot-opt` and `--aot-lse2` only when opted in so default portable bundles stay unchanged.
 priv fn build_bundle_prewarm_args(
     manifest_dst: str,
     game_dst: str,
@@ -319,6 +322,7 @@ priv fn build_bundle_prewarm_args(
     aot_max_blocks: Option<u64>,
     aot_threads: Option<u32>,
     static_exe_base: Option<str>,
+    aot_flags: x86_aot_cache.RunnerAotFlags,
 ) -> Vec<str> {
     let rargs: Vec<str> = [
         "--manifest", manifest_dst.clone(),
@@ -344,6 +348,12 @@ priv fn build_bundle_prewarm_args(
     if aot_threads is .Some(n) {
         rargs.push("--aot-threads")
         rargs.push("$n")
+    }
+    if aot_flags.opt_region {
+        rargs.push("--aot-opt")
+    }
+    if aot_flags.lse2_tso {
+        rargs.push("--aot-lse2")
     }
     rargs
 }
@@ -570,11 +580,16 @@ priv fn cmd_bundle_app(
     let aot_files_count: u64 = 0u64
     let static_dylib_count: u64 = 0u64
     let resolved_aot_threads: Option<u32> = .None
+    let resolved_aot_flags = x86_aot_cache.RunnerAotFlags {}
     let resolved_static_exe_base: Option<str> = .None
     let sign_id = a.sign_identity.clone() ?? "-"
     if a.prewarm_aot {
         let env_threads = resolve_env_aot_threads()?
         resolved_aot_threads = effective_bundle_aot_threads(a.aot_threads, env_threads)
+        resolved_aot_flags = resolve_runner_aot_flags(x86_aot_cache.RunnerAotFlags {
+            lse2_tso: a.aot_lse2
+            opt_region: a.aot_opt
+        })
         let primary_exe_path = if src_is_dir {
             std.path.join(src_canon, exe_rel.replace("\\", "/"))
         } else {
@@ -602,6 +617,7 @@ priv fn cmd_bundle_app(
             a.aot_max_blocks,
             resolved_aot_threads,
             resolved_static_exe_base,
+            resolved_aot_flags,
         )
         let _ = run_tool_checked(runner_dst, rargs.view_of(), "offline AOT prewarm")?
 
@@ -721,7 +737,7 @@ priv fn cmd_bundle_app(
     }
 
     if opts.json {
-        let d = factory_json.JsonObj.with_capacity(16)
+        let d = factory_json.JsonObj.with_capacity(18)
         d.str("app_path", out_norm)
         d.str("display_name", display_name)
         d.str("executable", exec_ident)
@@ -733,6 +749,8 @@ priv fn cmd_bundle_app(
             .Some(n) => d.u64("aot_threads", n.to_u64())
             .None => d.null("aot_threads")
         }
+        d.bool("aot_opt", resolved_aot_flags.opt_region)
+        d.bool("aot_lse2", resolved_aot_flags.lse2_tso)
         d.bool("allow_jit_entitlement", !a.static_aot)
         d.u64("aot_files", aot_files_count)
         d.u64("static_aot_dylibs", static_dylib_count)

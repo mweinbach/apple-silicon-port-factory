@@ -7,10 +7,29 @@ priv const DEFAULT_VERIFY_SEED: u64 = 0x5EED_CAFE_0000_0001u64
 priv const DEFAULT_VERIFY_PE_MAX_BLOCKS: u64 = 4096u64
 priv const MAX_VERIFY_PE_JSON_BLOCKS: u64 = 256u64
 priv const ENV_AOT_THREADS: str = "PORT_AOT_THREADS"
+priv const ENV_AOT_OPT: str = "PORT_AOT_OPT"
+priv const ENV_AOT_LSE2: str = "PORT_AOT_LSE2"
 priv const BYTES_PER_GIB: u64 = 1u64 << 30
 priv const SECS_PER_DAY: u64 = 24u64 * 3600u64
 priv const DEFAULT_AOT_SWEEP_MAX_GB: u64 = 4u64
 priv const DEFAULT_AOT_SWEEP_MAX_DAYS: u64 = 30u64
+
+priv fn resolve_env_aot_flag(name: str) -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty(name) else {
+        return false
+    }
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "1" | "true" | "yes" | "on" => true
+        _ => false
+    }
+}
+
+priv fn resolve_runner_aot_flags(explicit: x86_aot_cache.RunnerAotFlags) -> x86_aot_cache.RunnerAotFlags needs { std.sys.Env } {
+    x86_aot_cache.RunnerAotFlags {
+        lse2_tso: explicit.lse2_tso || resolve_env_aot_flag(ENV_AOT_LSE2)
+        opt_region: explicit.opt_region || resolve_env_aot_flag(ENV_AOT_OPT)
+    }
+}
 
 priv fn resolve_env_aot_threads() -> Option<u32> needs { std.sys.Env } fails { CmdError } {
     let .Some(raw) = std.sys.Env.var_non_empty(ENV_AOT_THREADS) else {
@@ -90,8 +109,8 @@ priv fn write_output_file_nofollow(dest: str, bytes: [u8]) needs { std.sys.Fs } 
 // ---------------------------------------------------------------------------
 // aot-prewarm <PE_FILE> [--out FILE.aot | --aot-dir DIR | --dry-run]
 //             [--max-blocks N] [--max-depth N] [--name NAME]
-//             [--mapped-base HEX] [--aot-threads N] [--profile PATH.tsv]
-//             [--no-schedule] [--json]
+//             [--mapped-base HEX] [--aot-threads N] [--aot-opt] [--aot-lse2]
+//             [--profile PATH.tsv] [--no-schedule] [--json]
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -105,6 +124,8 @@ priv struct AotPrewarmArgs {
     module_name: Option<str>
     mapped_base: Option<u64>
     aot_threads: Option<u32>
+    aot_opt: bool
+    aot_lse2: bool
     profile_path: Option<str>
     no_schedule: bool
 }
@@ -115,6 +136,10 @@ priv fn cmd_aot_prewarm(
 ) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CmdError } {
     let env_threads = resolve_env_aot_threads()?
     let threads = resolve_prewarm_aot_threads(a.aot_threads, env_threads)
+    let aot_flags = resolve_runner_aot_flags(x86_aot_cache.RunnerAotFlags {
+        lse2_tso: a.aot_lse2
+        opt_region: a.aot_opt
+    })
 
     let resolved_pe = resolve_cli_read_path(a.pe_path)
     match factory_doctor.lstat_kind(resolved_pe) {
@@ -132,7 +157,7 @@ priv fn cmd_aot_prewarm(
     let raw_name = a.module_name.clone() ?? base_file_name(a.pe_path)
     let mod_name = x86_aot_cache.normalize_module_name(raw_name)
     let pre_opts = x86_aot_cache.PrewarmOptions.default()
-    pre_opts.jit = x86_aot_cache.runner_aot_jit_opts()
+    pre_opts.jit = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
     pre_opts.max_host_code_bytes = std.num.min(
         x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES,
         aot_format.MAX_CODE,
@@ -214,12 +239,14 @@ priv fn cmd_aot_prewarm(
     let key_id = x86_aot_cache.key_id_hex(res.key)
     let base_hex = factory_json.fmt_hex_prefixed(res.key.image_base, 16)
     if opts.json {
-        let o = factory_json.JsonObj.with_capacity(33)
+        let o = factory_json.JsonObj.with_capacity(35)
         o.str("pe_path", a.pe_path)
         o.str("module_name", res.name)
         o.str("key_id", key_id)
         o.str("image_base", base_hex)
         o.u64("threads", threads.to_u64())
+        o.bool("aot_opt", aot_flags.opt_region)
+        o.bool("aot_lse2", aot_flags.lse2_tso)
         o.opt_str("profile_path", a.profile_path)
         o.u64("profile_entries", profile_entries)
         o.u64("format_version", x86_aot_cache.EMITTED_VERSION.to_u64())
@@ -252,7 +279,7 @@ priv fn cmd_aot_prewarm(
     }
 
     let b = std.text.Builder.with_capacity(512)
-    b.push_line("=== AOT Prewarm: ${res.name} (key=$key_id, base=$base_hex, v${x86_aot_cache.EMITTED_VERSION}, threads=$threads) ===")
+    b.push_line("=== AOT Prewarm: ${res.name} (key=$key_id, base=$base_hex, v${x86_aot_cache.EMITTED_VERSION}, threads=$threads, opt=${aot_flags.opt_region}, lse2=${aot_flags.lse2_tso}) ===")
     match output_path {
         .Some(p) => b.push_line("  Output              : $p (${res.bytes.len()} bytes)")
         .None => b.push_line("  Output              : (dry-run; ${res.bytes.len()} bytes encoded, not written)")
