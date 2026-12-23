@@ -1,0 +1,574 @@
+/// Clean-room MIT/Apache-2.0 WASAPI (`mmdevapi.dll`) and MMCSS (`avrt.dll`)
+/// runtime package for `aspf-blood`.
+///
+/// Provides:
+/// - `AudioState`: owned, global-free container holding the `AudioDeviceEnumerator`,
+///   a generational table of `AudioClient` instances (backed by dense storage for
+///   zero-copy effectful access), and `AvrtState`, with explicit idempotent `.destroy()`.
+/// - `register_exports` / `register_exports_at` and Win64 argument dispatchers for
+///   `mmdevapi.dll` and `avrt.dll` against `win32_abi_core.DllRegistry`.
+/// - `format.blood`: unaligned `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` guest codecs
+///   and PCM/IEEE-float → `f32` converters.
+/// - `wasapi.blood`: `AudioDeviceEnumerator`, `AudioClient` state machine,
+///   `AudioClock`, `SimpleAudioVolume`, `AUDCLNT_E_*` `HRESULT`s, and COM GUIDs.
+/// - `avrt.blood`: generational `AvSetMmThreadCharacteristicsW/A`,
+///   `AvRevertMmThreadCharacteristics`, `AvSetMmThreadPriority`, and
+///   `AvQuerySystemResponsiveness`.
+/// - `ffi.blood`: flat C11 `CoreAudioSys` service backed by a lock-free SPSC
+///   CoreAudio shim (`native/ca_bridge.{h,c}`).
+namespace win32_audio
+
+/// Package ABI version (also roots `--emit staticlib` / `--emit cdylib` builds).
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION`.
+@export("aspf_ca_abi_version")
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Canonical DLL module names registered by `register_exports`.
+pub const MMDEVAPI_DLL: str = "mmdevapi.dll"
+pub const AVRT_DLL: str = "avrt.dll"
+
+/// Ordinal export number of `mmdevapi!ActivateAudioInterfaceAsync`.
+pub const MMDEVAPI_ORD_ACTIVATE_ASYNC: u16 = 17
+
+/// Total number of named exports registered across `mmdevapi.dll` and `avrt.dll`.
+pub const AUDIO_EXPORT_COUNT: u64 = 8
+
+/// Default tagged `FnPtr` base used by `register_exports` (high non-user address
+/// tagged with ASCII `"AUD"` so it never aliases valid user-space pointers).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4155_4400_0000
+
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (AUDIO_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Synthetic class-factory token returned by `DllGetClassObject` for `CLSID_MMDeviceEnumerator`.
+pub const MMDEVAPI_FACTORY_TOKEN: u64 = 0xFFFF_4155_4400_F000
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+/// Typed identifier for each named Win32 export provided by `win32_audio`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    DllGetClassObject
+    DllCanUnloadNow
+    ActivateAudioInterfaceAsync
+    AvSetMmThreadCharacteristicsW
+    AvSetMmThreadCharacteristicsA
+    AvRevertMmThreadCharacteristics
+    AvSetMmThreadPriority
+    AvQuerySystemResponsiveness
+}
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Zero-based index (`0..AUDIO_EXPORT_COUNT`) of `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .DllGetClassObject => 0
+        .DllCanUnloadNow => 1
+        .ActivateAudioInterfaceAsync => 2
+        .AvSetMmThreadCharacteristicsW => 3
+        .AvSetMmThreadCharacteristicsA => 4
+        .AvRevertMmThreadCharacteristics => 5
+        .AvSetMmThreadPriority => 6
+        .AvQuerySystemResponsiveness => 7
+    }
+}
+
+/// Resolve a zero-based index (`0..AUDIO_EXPORT_COUNT`) back to an `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.DllGetClassObject)
+        1 => .Some(.DllCanUnloadNow)
+        2 => .Some(.ActivateAudioInterfaceAsync)
+        3 => .Some(.AvSetMmThreadCharacteristicsW)
+        4 => .Some(.AvSetMmThreadCharacteristicsA)
+        5 => .Some(.AvRevertMmThreadCharacteristics)
+        6 => .Some(.AvSetMmThreadPriority)
+        7 => .Some(.AvQuerySystemResponsiveness)
+        _ => .None
+    }
+}
+
+/// Canonical owning DLL name of `export` (`"mmdevapi.dll"` or `"avrt.dll"`).
+pub fn Export.dll(export: Export) -> str {
+    match export {
+        .DllGetClassObject => MMDEVAPI_DLL
+        .DllCanUnloadNow => MMDEVAPI_DLL
+        .ActivateAudioInterfaceAsync => MMDEVAPI_DLL
+        _ => AVRT_DLL
+    }
+}
+
+/// Exact, case-sensitive Win32 export name of `export`.
+pub fn Export.name(export: Export) -> str {
+    match export {
+        .DllGetClassObject => "DllGetClassObject"
+        .DllCanUnloadNow => "DllCanUnloadNow"
+        .ActivateAudioInterfaceAsync => "ActivateAudioInterfaceAsync"
+        .AvSetMmThreadCharacteristicsW => "AvSetMmThreadCharacteristicsW"
+        .AvSetMmThreadCharacteristicsA => "AvSetMmThreadCharacteristicsA"
+        .AvRevertMmThreadCharacteristics => "AvRevertMmThreadCharacteristics"
+        .AvSetMmThreadPriority => "AvSetMmThreadPriority"
+        .AvQuerySystemResponsiveness => "AvQuerySystemResponsiveness"
+    }
+}
+
+/// Look up an `Export` by owning DLL (ASCII case-insensitive) and exact export name.
+pub fn Export.from_dll_name(dll: str, name: str) -> Option<Export> {
+    if std.text.eq_ignore_ascii_case(dll, MMDEVAPI_DLL) {
+        return match name {
+            "DllGetClassObject" => .Some(.DllGetClassObject)
+            "DllCanUnloadNow" => .Some(.DllCanUnloadNow)
+            "ActivateAudioInterfaceAsync" => .Some(.ActivateAudioInterfaceAsync)
+            _ => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, AVRT_DLL) {
+        return match name {
+            "AvSetMmThreadCharacteristicsW" => .Some(.AvSetMmThreadCharacteristicsW)
+            "AvSetMmThreadCharacteristicsA" => .Some(.AvSetMmThreadCharacteristicsA)
+            "AvRevertMmThreadCharacteristics" => .Some(.AvRevertMmThreadCharacteristics)
+            "AvSetMmThreadPriority" => .Some(.AvSetMmThreadPriority)
+            "AvQuerySystemResponsiveness" => .Some(.AvQuerySystemResponsiveness)
+            _ => .None
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic `FnPtr` token assigned to `export` by `register_exports`.
+pub fn Export.id(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its `Export`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let offset = id - DISPATCH_BASE
+    if (offset % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(offset / DISPATCH_STRIDE)
+}
+
+priv fn register_all_at(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    for i in 0..AUDIO_EXPORT_COUNT {
+        let .Some(exp) = Export.from_index(i) else { continue }
+        let target = base + (i * stride)
+        reg.register_export(exp.dll(), .Name(exp.name().clone()), .FnPtr(target))
+        if exp is .ActivateAudioInterfaceAsync {
+            reg.register_export(MMDEVAPI_DLL, .Ordinal(MMDEVAPI_ORD_ACTIVATE_ASYNC), .FnPtr(target))
+        }
+    }
+}
+
+/// Register all `mmdevapi.dll` (including ordinal `#17` for
+/// `ActivateAudioInterfaceAsync`) and `avrt.dll` exports in `reg` using their
+/// default tagged `FnPtr` tokens (`Export.id`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_all_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register all `mmdevapi.dll` and `avrt.dll` exports in `reg` pointing at
+/// `base + i * stride` for `i` in `0..AUDIO_EXPORT_COUNT`. Validates the full
+/// range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let span = try {
+        std.u64.checked_mul(AUDIO_EXPORT_COUNT - 1, stride)?
+    } catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = try {
+        std.u64.checked_add(base, span)?
+    } catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    register_all_at(mut reg, base, stride)
+}
+
+// ---------------------------------------------------------------------------
+// AudioState (owned, global-free runtime aggregate)
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state combining `AudioDeviceEnumerator`, a generational table
+/// of active `AudioClient` instances, and `AvrtState`.
+///
+/// Call `AudioState.destroy` explicitly when tearing down a runtime instance
+/// (idempotent; closes all open clients, unmaps staging buffers, and reverts
+/// any remaining `avrt.dll` registrations).
+pub struct AudioState {
+    pub enumerator: AudioDeviceEnumerator
+    pub avrt: AvrtState
+    priv client_handles: win32_rt_base.HandleTable<u64>
+    priv clients: Vec<AudioClient>
+    priv slot_to_handle: Vec<u64>
+    priv server_locks: u32
+    priv headless: bool
+    priv destroyed: bool
+}
+
+/// Create an `AudioState` initialized from the host's default output device.
+pub fn AudioState.new_from_host(headless: bool) -> AudioState needs { CoreAudioSys } {
+    AudioState {
+        enumerator: AudioDeviceEnumerator.new_from_host()
+        avrt: AvrtState.new()
+        client_handles: win32_rt_base.HandleTable.new()
+        clients: Vec.new()
+        slot_to_handle: Vec.new()
+        server_locks: 0
+        headless
+        destroyed: false
+    }
+}
+
+/// Create an `AudioState` configured for deterministic headless testing
+/// (48 kHz stereo default endpoint, zero audio hardware touched).
+pub fn AudioState.new_headless() -> AudioState {
+    AudioState.new_headless_with_rt(DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS, true)
+}
+
+/// Create a headless `AudioState` with custom default format and optional RT toggle.
+pub fn AudioState.new_headless_with_rt(
+    sample_rate: u32,
+    channels: u32,
+    rt_enabled: bool,
+) -> AudioState {
+    AudioState {
+        enumerator: AudioDeviceEnumerator.new_headless(sample_rate, channels, DEFAULT_DEVICE_NAME)
+        avrt: AvrtState.with_realtime(rt_enabled)
+        client_handles: win32_rt_base.HandleTable.new()
+        clients: Vec.new()
+        slot_to_handle: Vec.new()
+        server_locks: 0
+        headless: true
+        destroyed: false
+    }
+}
+
+/// Return `true` iff `destroy` has been called on `state`.
+pub fn AudioState.is_destroyed(state: AudioState) -> bool {
+    state.destroyed
+}
+
+/// Number of currently open `AudioClient` handles owned by `state`.
+pub fn AudioState.client_count(state: AudioState) -> u64 {
+    state.clients.len()
+}
+
+/// Increment or decrement the `mmdevapi.dll` `IClassFactory::LockServer` counter.
+pub fn AudioState.lock_server(mut state: AudioState, lock: bool) -> i32 {
+    if lock {
+        if state.server_locks < std.u32.MAX {
+            state.server_locks += 1
+        }
+    } else if state.server_locks > 0 {
+        state.server_locks -= 1
+    }
+    win32_abi_core.S_OK
+}
+
+/// Allocate a new uninitialized `AudioClient` for `device` and return its
+/// generational handle (fails with an `HRESULT` if destroyed or table is full).
+pub fn AudioState.create_client(
+    mut state: AudioState,
+    device: AudioDevice,
+) -> u64 fails { win32_abi_core.HResult } {
+    if state.destroyed {
+        fail hr_err(AUDCLNT_E_DEVICE_INVALIDATED)
+    }
+    let idx = state.clients.len()
+    let handle = try {
+        state.client_handles.insert(.Other, idx)?
+    } catch {
+        _ => fail hr_err(win32_abi_core.E_OUTOFMEMORY)
+    }
+    state.clients.push(AudioClient.new(device, state.headless))
+    state.slot_to_handle.push(handle)
+    handle
+}
+
+/// Convenience helper: resolve the default render endpoint and create an `AudioClient`.
+pub fn AudioState.create_default_render_client(mut state: AudioState) -> u64 fails { win32_abi_core.HResult } {
+    let dev = state.enumerator.get_default_audio_endpoint(DATA_FLOW_RENDER, ROLE_CONSOLE)?
+    state.create_client(dev)?
+}
+
+/// True iff `handle` names a currently open `AudioClient` inside `state`.
+pub fn AudioState.is_client_live(state: AudioState, handle: u64) -> bool {
+    state.client_handles.is_live(handle)
+}
+
+priv fn resolve_client_idx(state: AudioState, handle: u64) -> Option<u64> {
+    if state.destroyed { return .None }
+    match state.client_handles.get(handle) {
+        .Some(v) => {
+            let idx: u64 = v.to_owned()
+            if idx < state.clients.len() { .Some(idx) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Borrow an open `AudioClient` by generational handle, or `.None` if invalid/stale.
+pub fn AudioState.get_client(state: AudioState, handle: u64) -> Option<view AudioClient> from { state } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return .None }
+    state.clients.get_view(idx)
+}
+
+/// Initialize a managed `AudioClient` by generational handle.
+pub fn AudioState.client_initialize(
+    mut state: AudioState,
+    handle: u64,
+    share_mode: u32,
+    stream_flags: u32,
+    buffer_duration_hns: i64,
+    periodicity_hns: i64,
+    fmt: WaveFormat,
+    session_guid: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].initialize(share_mode, stream_flags, buffer_duration_hns, periodicity_hns, fmt, session_guid)
+}
+
+/// Start a managed `AudioClient` by generational handle.
+pub fn AudioState.client_start(mut state: AudioState, handle: u64) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].start()
+}
+
+/// Stop a managed `AudioClient` by generational handle.
+pub fn AudioState.client_stop(mut state: AudioState, handle: u64) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].stop()
+}
+
+/// Reset a managed `AudioClient` by generational handle.
+pub fn AudioState.client_reset(mut state: AudioState, handle: u64) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].reset()
+}
+
+/// Close and remove a managed `AudioClient` by generational handle.
+/// Returns `true` if the handle was live and closed, or `false` if invalid/stale.
+pub fn AudioState.close_client(
+    mut state: AudioState,
+    handle: u64,
+) -> bool needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let closed = try {
+        state.client_handles.close(handle)?
+    } catch {
+        win32_rt_base.HandleError.InvalidHandle => return false
+        win32_rt_base.HandleError.ProtectedFromClose => return false
+        win32_rt_base.HandleError.TableFull => return false
+        win32_rt_base.HandleError.RefCountOverflow => return false
+    }
+    let idx = match closed {
+        .Destroyed { value, .. } => value
+        .Released { .. } => return true
+    }
+    if idx >= state.clients.len() {
+        return false
+    }
+    state.clients[idx].close()
+    try {
+        let _ = state.clients.swap_remove(idx)?
+        let _ = state.slot_to_handle.swap_remove(idx)?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    if idx < state.slot_to_handle.len() {
+        let moved_handle = state.slot_to_handle[idx]
+        let _ = state.client_handles.get_mut(moved_handle, |mut slot| {
+            slot = idx
+        })
+    }
+    true
+}
+
+/// `mmdevapi!DllGetClassObject(rclsid, riid, ppv)`.
+/// Writes `MMDEVAPI_FACTORY_TOKEN` into `*out_va` when `CLSID_MMDeviceEnumerator`
+/// and `IID_IUnknown` / `IID_IClassFactory` match; validates all pointers unaligned.
+pub fn AudioState.dll_get_class_object(
+    state: AudioState,
+    clsid_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0)
+    if clsid_va == 0 || iid_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if state.destroyed {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    let clsid = try {
+        read_guid_guest(clsid_va)?
+    } catch {
+        FormatError.NullPointer => return win32_abi_core.E_INVALIDARG
+        FormatError.Overflow => return win32_abi_core.E_INVALIDARG
+        err => return err.to_hresult()
+    }
+    let iid = try {
+        read_guid_guest(iid_va)?
+    } catch {
+        FormatError.NullPointer => return win32_abi_core.E_INVALIDARG
+        FormatError.Overflow => return win32_abi_core.E_INVALIDARG
+        err => return err.to_hresult()
+    }
+    if iid != IID_IUnknown && iid != IID_IClassFactory {
+        return win32_abi_core.E_NOINTERFACE
+    }
+    if clsid != CLSID_MMDeviceEnumerator {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, MMDEVAPI_FACTORY_TOKEN)
+    win32_abi_core.S_OK
+}
+
+/// `mmdevapi!DllCanUnloadNow()`.
+pub fn AudioState.dll_can_unload_now(state: AudioState) -> i32 {
+    if state.server_locks == 0 && state.clients.is_empty() {
+        win32_abi_core.S_OK
+    } else {
+        win32_abi_core.S_FALSE
+    }
+}
+
+/// `mmdevapi!ActivateAudioInterfaceAsync` — honestly reports `E_NOTIMPL`
+/// (zeroing `*op_va` when non-null, returning `E_POINTER` when `op_va == 0`).
+pub fn AudioState.activate_audio_interface_async(
+    _state: AudioState,
+    _device_path_va: u64,
+    _riid_va: u64,
+    _params_va: u64,
+    _handler_va: u64,
+    op_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if op_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(op_va, 0)
+    win32_abi_core.E_NOTIMPL
+}
+
+/// Destroy all open `AudioClient`s (closing CoreAudio streams and unmapping
+/// staging buffers) and all remaining `avrt.dll` registrations. Idempotent.
+pub fn AudioState.destroy(
+    mut state: AudioState,
+) needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    while !state.slot_to_handle.is_empty() {
+        let h = state.slot_to_handle[0]
+        let _ = state.close_client(h)
+    }
+    state.avrt.destroy()
+    state.server_locks = 0
+    state.destroyed = true
+}
+
+// ---------------------------------------------------------------------------
+// Win64 positional-argument and CallFrame dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn arg_u64(args: [u64], idx: u64) -> u64 {
+    if idx < args.len() { args[idx] } else { 0 }
+}
+
+priv fn low_i32(val: u64) -> i32 {
+    (val & LOW_U32_MASK).to_u32().cast_signed()
+}
+
+priv fn hr_to_ret(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+/// Dispatch a resolved `Export` with positional Win64 arguments `[rcx, rdx, ...]`.
+pub fn dispatch_export(
+    mut state: AudioState,
+    export: Export,
+    args: [u64],
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    match export {
+        .DllGetClassObject => hr_to_ret(state.dll_get_class_object(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        .DllCanUnloadNow => hr_to_ret(state.dll_can_unload_now())
+        .ActivateAudioInterfaceAsync => hr_to_ret(state.activate_audio_interface_async(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u64(args, 3),
+            arg_u64(args, 4),
+        ))
+        .AvSetMmThreadCharacteristicsW => state.avrt.set_thread_characteristics_w(arg_u64(args, 0), arg_u64(args, 1))
+        .AvSetMmThreadCharacteristicsA => state.avrt.set_thread_characteristics_a(arg_u64(args, 0), arg_u64(args, 1))
+        .AvRevertMmThreadCharacteristics => hr_to_ret(state.avrt.revert_thread_characteristics(arg_u64(args, 0)))
+        .AvSetMmThreadPriority => hr_to_ret(state.avrt.set_thread_priority(arg_u64(args, 0), low_i32(arg_u64(args, 1))))
+        .AvQuerySystemResponsiveness => hr_to_ret(state.avrt.query_system_responsiveness(arg_u64(args, 0), arg_u64(args, 1)))
+    }
+}
+
+/// Dispatch an export by its default `register_exports` `FnPtr` token.
+pub fn dispatch_by_id(
+    mut state: AudioState,
+    id: u64,
+    args: [u64],
+) -> Option<u64> needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(exp) = Export.from_id(id) else { return .None }
+    .Some(dispatch_export(mut state, exp, args))
+}
+
+/// Dispatch an `mmdevapi.dll` export by exact name.
+pub fn dispatch_mmdevapi(
+    mut state: AudioState,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(exp) = Export.from_dll_name(MMDEVAPI_DLL, name) else { return .None }
+    .Some(dispatch_export(mut state, exp, args))
+}
+
+/// Dispatch an `avrt.dll` export by exact name.
+pub fn dispatch_avrt(
+    mut state: AudioState,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(exp) = Export.from_dll_name(AVRT_DLL, name) else { return .None }
+    .Some(dispatch_export(mut state, exp, args))
+}
+
+/// Dispatch an export against a `port_guest_mem.CallFrame`, reading `[rcx, rdx, r8, r9, stack0]`
+/// and storing the return value into `frame.gpr[0]`.
+pub fn dispatch_frame(
+    mut state: AudioState,
+    dll: str,
+    name: str,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(exp) = Export.from_dll_name(dll, name) else { return false }
+    let args: [u64; 5] = [frame.gpr[0], frame.gpr[1], frame.gpr[2], frame.gpr[3], frame.stack_args[0]]
+    frame.gpr[0] = dispatch_export(mut state, exp, args)
+    true
+}

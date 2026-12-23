@@ -1,0 +1,1282 @@
+/// Clean-room MIT/Apache-2.0 WASAPI layer (`IMMDeviceEnumerator`, `IMMDevice`,
+/// `IAudioClient` / `IAudioClient3`, `IAudioRenderClient`, `IAudioClock`, and
+/// `ISimpleAudioVolume`) implemented over the lock-free C11 CoreAudio shim and
+/// `port_guest_mem` `PROT_RW` staging memory.
+///
+/// Constants match the Windows SDK (`mmdeviceapi.h`, `audioclient.h`,
+/// `audiopolicy.h`, `Unknwn.h`). Shared mode (`AUDCLNT_SHAREMODE_SHARED`) is
+/// implemented; exclusive mode (`AUDCLNT_SHAREMODE_EXCLUSIVE`) is honestly
+/// rejected with `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`.
+namespace win32_audio
+
+// ---------------------------------------------------------------------------
+// COM CLSID / IID identifiers (Windows mixed-endian GUIDs)
+// ---------------------------------------------------------------------------
+
+/// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub const IID_IUnknown: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000, data2: 0x0000, data3: 0x0000
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// `IID_IClassFactory` (`{00000001-0000-0000-C000-000000000046}`).
+pub const IID_IClassFactory: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0001, data2: 0x0000, data3: 0x0000
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// `CLSID_MMDeviceEnumerator` (`{BCDE0395-E52F-467C-8E3D-C4579291692E}`).
+pub const CLSID_MMDeviceEnumerator: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBCDE_0395, data2: 0xE52F, data3: 0x467C
+    data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]
+}
+
+/// `IID_IMMDeviceEnumerator` (`{A95664D2-9614-4F35-A746-DE8DB63617E6}`).
+pub const IID_IMMDeviceEnumerator: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA956_64D2, data2: 0x9614, data3: 0x4F35
+    data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6]
+}
+
+/// `IID_IMMDeviceCollection` (`{0BD7A1BE-7A1A-44DB-8397-CC5392387B5E}`).
+pub const IID_IMMDeviceCollection: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0BD7_A1BE, data2: 0x7A1A, data3: 0x44DB
+    data4: [0x83, 0x97, 0xCC, 0x53, 0x92, 0x38, 0x7B, 0x5E]
+}
+
+/// `IID_IMMDevice` (`{D666063F-1587-4E43-81F1-B948E807363F}`).
+pub const IID_IMMDevice: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD666_063F, data2: 0x1587, data3: 0x4E43
+    data4: [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F]
+}
+
+/// `IID_IMMEndpoint` (`{1BE09788-6894-4089-8586-9A2A6C265AC5}`).
+pub const IID_IMMEndpoint: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1BE0_9788, data2: 0x6894, data3: 0x4089
+    data4: [0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5]
+}
+
+/// `IID_IPropertyStore` (`{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}`).
+pub const IID_IPropertyStore: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x886D_8EEB, data2: 0x8CF2, data3: 0x4446
+    data4: [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99]
+}
+
+/// `IID_IAudioClient` (`{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}`).
+pub const IID_IAudioClient: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1CB9_AD4C, data2: 0xDBFA, data3: 0x4C32
+    data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2]
+}
+
+/// `IID_IAudioClient2` (`{726778CD-F60A-4EDA-82DE-E47610CD78AA}`).
+pub const IID_IAudioClient2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7267_78CD, data2: 0xF60A, data3: 0x4EDA
+    data4: [0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA]
+}
+
+/// `IID_IAudioClient3` (`{7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42}`).
+pub const IID_IAudioClient3: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7ED4_EE07, data2: 0x8E67, data3: 0x4CD4
+    data4: [0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42]
+}
+
+/// `IID_IAudioRenderClient` (`{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}`).
+pub const IID_IAudioRenderClient: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF294_ACFC, data2: 0x3146, data3: 0x4483
+    data4: [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2]
+}
+
+/// `IID_IAudioCaptureClient` (`{C8ADBD64-E71E-48A0-A4DE-185C395CD317}`).
+pub const IID_IAudioCaptureClient: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC8AD_BD64, data2: 0xE71E, data3: 0x48A0
+    data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17]
+}
+
+/// `IID_IAudioClock` (`{CD63314F-3FBA-4A1B-812C-EF96358728E7}`).
+pub const IID_IAudioClock: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCD63_314F, data2: 0x3FBA, data3: 0x4A1B
+    data4: [0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7]
+}
+
+/// `IID_IAudioClock2` (`{6F49FF73-6727-49AC-A008-D98CF5E70048}`).
+pub const IID_IAudioClock2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6F49_FF73, data2: 0x6727, data3: 0x49AC
+    data4: [0xA0, 0x08, 0xD9, 0x8C, 0xF5, 0xE7, 0x00, 0x48]
+}
+
+/// `IID_ISimpleAudioVolume` (`{87CE5498-68D6-44E5-9215-6DA47EF883D8}`).
+pub const IID_ISimpleAudioVolume: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x87CE_5498, data2: 0x68D6, data3: 0x44E5
+    data4: [0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8]
+}
+
+// ---------------------------------------------------------------------------
+// WASAPI & COM HRESULT constants (FACILITY_AUDCLNT = 0x889)
+// ---------------------------------------------------------------------------
+
+pub const E_NOTFOUND: i32 = -0x7FF8_FB70 // 0x8007_0490
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB // 0x8003_0005
+
+/// Wrap a raw `HRESULT` `i32` into `win32_abi_core.HResult` for `fails { HResult }`.
+pub fn hr_err(raw: i32) -> win32_abi_core.HResult {
+    win32_abi_core.HResult { raw }
+}
+
+pub const AUDCLNT_E_NOT_INITIALIZED: i32 = -0x7776_FFFF // 0x8889_0001
+pub const AUDCLNT_E_ALREADY_INITIALIZED: i32 = -0x7776_FFFE // 0x8889_0002
+pub const AUDCLNT_E_WRONG_ENDPOINT_TYPE: i32 = -0x7776_FFFD // 0x8889_0003
+pub const AUDCLNT_E_DEVICE_INVALIDATED: i32 = -0x7776_FFFC // 0x8889_0004
+pub const AUDCLNT_E_NOT_STOPPED: i32 = -0x7776_FFFB // 0x8889_0005
+pub const AUDCLNT_E_BUFFER_TOO_LARGE: i32 = -0x7776_FFFA // 0x8889_0006
+pub const AUDCLNT_E_OUT_OF_ORDER: i32 = -0x7776_FFF9 // 0x8889_0007
+pub const AUDCLNT_E_UNSUPPORTED_FORMAT: i32 = -0x7776_FFF8 // 0x8889_0008
+pub const AUDCLNT_E_INVALID_SIZE: i32 = -0x7776_FFF7 // 0x8889_0009
+pub const AUDCLNT_E_DEVICE_IN_USE: i32 = -0x7776_FFF6 // 0x8889_000A
+pub const AUDCLNT_E_BUFFER_OPERATION_PENDING: i32 = -0x7776_FFF5 // 0x8889_000B
+pub const AUDCLNT_E_THREAD_NOT_REGISTERED: i32 = -0x7776_FFF4 // 0x8889_000C
+pub const AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: i32 = -0x7776_FFF2 // 0x8889_000E
+pub const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = -0x7776_FFF1 // 0x8889_000F
+pub const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = -0x7776_FFF0 // 0x8889_0010
+pub const AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED: i32 = -0x7776_FFEF // 0x8889_0011
+pub const AUDCLNT_E_EXCLUSIVE_MODE_ONLY: i32 = -0x7776_FFEE // 0x8889_0012
+pub const AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL: i32 = -0x7776_FFED // 0x8889_0013
+pub const AUDCLNT_E_EVENTHANDLE_NOT_SET: i32 = -0x7776_FFEC // 0x8889_0014
+pub const AUDCLNT_E_INCORRECT_BUFFER_SIZE: i32 = -0x7776_FFEB // 0x8889_0015
+pub const AUDCLNT_E_BUFFER_SIZE_ERROR: i32 = -0x7776_FFEA // 0x8889_0016
+pub const AUDCLNT_E_CPUUSAGE_EXCEEDED: i32 = -0x7776_FFE9 // 0x8889_0017
+pub const AUDCLNT_E_INVALID_DEVICE_PERIOD: i32 = -0x7776_FFE0 // 0x8889_0020
+pub const AUDCLNT_E_INVALID_STREAM_FLAG: i32 = -0x7776_FFDF // 0x8889_0021
+pub const AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE: i32 = -0x7776_FFDE // 0x8889_0022
+
+pub const AUDCLNT_S_BUFFER_EMPTY: i32 = 0x0889_0001
+pub const AUDCLNT_S_THREAD_ALREADY_REGISTERED: i32 = 0x0889_0002
+pub const AUDCLNT_S_POSITION_STALLED: i32 = 0x0889_0003
+
+// ---------------------------------------------------------------------------
+// Share modes, stream/buffer flags, data flow, roles, device states
+// ---------------------------------------------------------------------------
+
+pub const AUDCLNT_SHAREMODE_SHARED: u32 = 0
+pub const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1
+
+pub const AUDCLNT_STREAMFLAGS_CROSSPROCESS: u32 = 0x0001_0000
+pub const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000
+pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000
+pub const AUDCLNT_STREAMFLAGS_NOPERSIST: u32 = 0x0008_0000
+pub const AUDCLNT_STREAMFLAGS_RATEADJUST: u32 = 0x0010_0000
+pub const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000
+pub const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000
+pub const AUDCLNT_SESSIONFLAGS_MASK: u32 = 0x7000_0000
+
+priv const KNOWN_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_CROSSPROCESS
+    | AUDCLNT_STREAMFLAGS_LOOPBACK
+    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+    | AUDCLNT_STREAMFLAGS_NOPERSIST
+    | AUDCLNT_STREAMFLAGS_RATEADJUST
+    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+    | AUDCLNT_SESSIONFLAGS_MASK
+
+pub const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x1
+pub const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2
+pub const AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR: u32 = 0x4
+
+pub const DATA_FLOW_RENDER: u32 = 0
+pub const DATA_FLOW_CAPTURE: u32 = 1
+pub const DATA_FLOW_ALL: u32 = 2
+
+pub const ROLE_CONSOLE: u32 = 0
+pub const ROLE_MULTIMEDIA: u32 = 1
+pub const ROLE_COMMUNICATIONS: u32 = 2
+
+pub const DEVICE_STATE_ACTIVE: u32 = 0x1
+pub const DEVICE_STATE_DISABLED: u32 = 0x2
+pub const DEVICE_STATE_NOTPRESENT: u32 = 0x4
+pub const DEVICE_STATE_UNPLUGGED: u32 = 0x8
+pub const DEVICE_STATEMASK_ALL: u32 = 0xF
+
+/// Standard shared-mode WASAPI timing constants in 100-nanosecond `REFERENCE_TIME` units.
+pub const HNS_PER_SECOND: i64 = 10_000_000
+pub const DEFAULT_DEVICE_PERIOD_HNS: i64 = 100_000 // 10 ms
+pub const MIN_DEVICE_PERIOD_HNS: i64 = 30_000 // 3 ms
+pub const MAX_BUFFER_DURATION_HNS: i64 = 20_000_000 // 2 s
+
+priv const MAX_ENDPOINT_ID_UNITS: u64 = 512
+
+// Clean-room deterministic namespace seeds for stable Windows endpoint GUIDs.
+priv const ENDPOINT_SEED_A: u64 = 0x4153_5046_4155_4449 // "ASPFAUDI"
+priv const ENDPOINT_SEED_B: u64 = 0x4F45_4E44_504F_494E // "OENDPOIN"
+
+priv fn derive_endpoint_guid(key: str) -> port_bytes.Guid {
+    let raw = std.bytes.of_str(key)
+    let a = std.hash.fnv1a_from(ENDPOINT_SEED_A, raw.view_of())
+    let b = std.hash.fnv1a_from(ENDPOINT_SEED_B, raw.view_of())
+    let d1 = (a & 0xFFFF_FFFFu64).to_u32()
+    let d2 = ((a >> 32) & 0xFFFFu64).to_u16()
+    let d3 = (((a >> 48) & 0x0FFFu64).to_u16()) | 0x5000u16 // RFC 4122 version 5 shape
+    let d4: [u8; 8] = [
+        (((b & 0xFFu64).to_u8()) & 0x3Fu8) | 0x80u8, // RFC 4122 variant
+        ((b >> 8) & 0xFFu64).to_u8(),
+        ((b >> 16) & 0xFFu64).to_u8(),
+        ((b >> 24) & 0xFFu64).to_u8(),
+        ((b >> 32) & 0xFFu64).to_u8(),
+        ((b >> 40) & 0xFFu64).to_u8(),
+        ((b >> 48) & 0xFFu64).to_u8(),
+        ((b >> 56) & 0xFFu64).to_u8(),
+    ]
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+priv fn format_endpoint_id(flow: u32, guid: port_bytes.Guid) -> str {
+    let prefix = if flow == DATA_FLOW_CAPTURE { "{0.0.1.00000000}.{" } else { "{0.0.0.00000000}.{" }
+    let s: str = ""
+    s.push(prefix)
+    s.push(guid.to_string())
+    s.push("}")
+    s
+}
+
+/// Snapshot metadata for a single WASAPI audio endpoint (`IMMDevice`).
+@derive(Eq, Show)
+pub struct AudioDevice {
+    pub id: str
+    pub guid: port_bytes.Guid
+    pub name: str
+    pub flow: u32
+    pub state: u32
+    pub sample_rate: u32
+    pub channels: u32
+    pub mix_format: WaveFormat
+}
+
+/// Build an `AudioDevice` descriptor from host `DeviceInfo`.
+pub fn AudioDevice.from_info(info: DeviceInfo, flow: u32, uid_key: str) -> AudioDevice {
+    let guid = derive_endpoint_guid(uid_key)
+    let id = format_endpoint_id(flow, guid)
+    let safe_ch = if info.channels < MIN_CHANNELS || info.channels > MAX_CHANNELS {
+        DEFAULT_CHANNELS
+    } else {
+        info.channels
+    }
+    let safe_sr = if info.sample_rate < MIN_SAMPLE_RATE || info.sample_rate > MAX_SAMPLE_RATE {
+        DEFAULT_SAMPLE_RATE
+    } else {
+        info.sample_rate
+    }
+    let mix = WaveFormat.float_mix(safe_sr, safe_ch.to_u16(), default_channel_mask(safe_ch.to_u16()))
+    AudioDevice {
+        id
+        guid
+        name: info.name.clone()
+        flow
+        state: DEVICE_STATE_ACTIVE
+        sample_rate: safe_sr
+        channels: safe_ch
+        mix_format: mix
+    }
+}
+
+/// Clone an `AudioDevice`.
+pub fn AudioDevice.dup(d: AudioDevice) -> AudioDevice {
+    AudioDevice {
+        id: d.id.clone()
+        guid: d.guid
+        name: d.name.clone()
+        flow: d.flow
+        state: d.state
+        sample_rate: d.sample_rate
+        channels: d.channels
+        mix_format: d.mix_format
+    }
+}
+
+/// `IMMDevice::GetId` helper writing a NUL-terminated UTF-16LE endpoint ID into guest memory.
+pub fn AudioDevice.write_id_guest(
+    d: AudioDevice,
+    dst_va: u64,
+    cap_units: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0 { return win32_abi_core.E_POINTER }
+    try {
+        let _ = win32_rt_base.write_wstr_u16(dst_va, cap_units, d.id)?
+        win32_abi_core.S_OK
+    } catch {
+        win32_rt_base.StringError.InsufficientBuffer { .. } => win32_abi_core.E_INVALIDARG
+        err => win32_abi_core.hresult_from_win32(err.win32_code())
+    }
+}
+
+/// `IMMDevice` interface query check.
+pub fn AudioDevice.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_IMMDevice || iid == IID_IMMEndpoint
+}
+
+// ---------------------------------------------------------------------------
+// AudioDeviceEnumerator (`IMMDeviceEnumerator`)
+// ---------------------------------------------------------------------------
+
+/// Owned endpoint enumerator wrapping the default output endpoint descriptor.
+pub struct AudioDeviceEnumerator {
+    priv default_render: AudioDevice
+}
+
+/// Construct an enumerator populated from the live host default output device
+/// (falling back to 48 kHz stereo `"Default Output"` when unavailable).
+pub fn AudioDeviceEnumerator.new_from_host() -> AudioDeviceEnumerator needs { CoreAudioSys } {
+    let info = default_device_info()
+    AudioDeviceEnumerator {
+        default_render: AudioDevice.from_info(info, DATA_FLOW_RENDER, "default-render-output")
+    }
+}
+
+/// Construct a deterministic enumerator with the standard 48 kHz stereo default device.
+pub fn AudioDeviceEnumerator.new_default() -> AudioDeviceEnumerator {
+    AudioDeviceEnumerator.new_headless(DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS, DEFAULT_DEVICE_NAME)
+}
+
+/// Construct a deterministic enumerator for headless tests without touching CoreAudio.
+pub fn AudioDeviceEnumerator.new_headless(
+    sample_rate: u32,
+    channels: u32,
+    name: str,
+) -> AudioDeviceEnumerator {
+    let info = DeviceInfo { sample_rate, channels, name: name.clone() }
+    AudioDeviceEnumerator {
+        default_render: AudioDevice.from_info(info, DATA_FLOW_RENDER, "default-render-output")
+    }
+}
+
+/// Refresh the cached default render endpoint from CoreAudio.
+pub fn AudioDeviceEnumerator.refresh(mut e: AudioDeviceEnumerator) needs { CoreAudioSys } {
+    let info = default_device_info()
+    e.default_render = AudioDevice.from_info(info, DATA_FLOW_RENDER, "default-render-output")
+}
+
+/// `IMMDeviceEnumerator` interface query check.
+pub fn AudioDeviceEnumerator.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_IMMDeviceEnumerator
+}
+
+/// `IMMDeviceEnumerator::GetDefaultAudioEndpoint(dataFlow, role)`.
+/// Capture endpoints return `E_NOTFOUND` honestly (no microphone stream is opened).
+pub fn AudioDeviceEnumerator.get_default_audio_endpoint(
+    e: AudioDeviceEnumerator,
+    data_flow: u32,
+    role: u32,
+) -> AudioDevice fails { win32_abi_core.HResult } {
+    if data_flow != DATA_FLOW_RENDER && data_flow != DATA_FLOW_CAPTURE {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    if role > ROLE_COMMUNICATIONS {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    if data_flow == DATA_FLOW_CAPTURE {
+        fail hr_err(E_NOTFOUND)
+    }
+    if e.default_render.state != DEVICE_STATE_ACTIVE {
+        fail hr_err(E_NOTFOUND)
+    }
+    e.default_render.dup()
+}
+
+/// `IMMDeviceEnumerator::EnumAudioEndpoints(dataFlow, dwStateMask)`.
+pub fn AudioDeviceEnumerator.enum_audio_endpoints(
+    e: AudioDeviceEnumerator,
+    data_flow: u32,
+    state_mask: u32,
+) -> Vec<AudioDevice> fails { win32_abi_core.HResult } {
+    if data_flow > DATA_FLOW_ALL {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    if (state_mask & (std.u32.MAX ^ DEVICE_STATEMASK_ALL)) != 0 {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    let out: Vec<AudioDevice> = Vec.new()
+    if data_flow != DATA_FLOW_CAPTURE && (state_mask & e.default_render.state) != 0 {
+        out.push(e.default_render.dup())
+    }
+    out
+}
+
+/// `IMMDeviceEnumerator::GetDevice(pwstrId)` (case-insensitive ASCII lookup).
+pub fn AudioDeviceEnumerator.get_device(
+    e: AudioDeviceEnumerator,
+    id: str,
+) -> AudioDevice fails { win32_abi_core.HResult } {
+    if std.text.eq_ignore_ascii_case(id, e.default_render.id) {
+        return e.default_render.dup()
+    }
+    fail hr_err(E_NOTFOUND)
+}
+
+/// `IMMDeviceEnumerator::GetDevice` reading a NUL-terminated UTF-16LE ID from guest VA.
+pub fn AudioDeviceEnumerator.get_device_guest(
+    e: AudioDeviceEnumerator,
+    id_va: u64,
+) -> AudioDevice needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    if id_va == 0 {
+        fail hr_err(win32_abi_core.E_POINTER)
+    }
+    let id = try {
+        win32_rt_base.read_wstr_u16(id_va, MAX_ENDPOINT_ID_UNITS)?
+    } catch {
+        _ => fail hr_err(E_NOTFOUND)
+    }
+    e.get_device(id)?
+}
+
+// ---------------------------------------------------------------------------
+// Format-support query result and AudioClient state machine
+// ---------------------------------------------------------------------------
+
+/// Typed outcome of `AudioClient.is_format_supported`.
+@derive(Copy, Eq, Show)
+pub enum FormatSupport {
+    /// Requested format is directly supported (`S_OK`).
+    Exact
+    /// Requested format is not directly supported; `closest` is suggested (`S_FALSE`).
+    Closest(WaveFormat)
+    /// Requested format or share mode is unsupported (holds the exact `HRESULT`).
+    Unsupported(i32)
+}
+
+/// Convert `FormatSupport` to its raw WASAPI `HRESULT`.
+pub fn FormatSupport.to_hresult(fs: FormatSupport) -> i32 {
+    match fs {
+        .Exact => win32_abi_core.S_OK
+        .Closest(_) => win32_abi_core.S_FALSE
+        .Unsupported(hr) => hr
+    }
+}
+
+/// Lifecycle state of an `AudioClient`.
+@derive(Copy, Eq, Show)
+pub enum ClientState {
+    Uninitialized
+    Initialized
+    Running
+    Stopped
+    Closed
+}
+
+/// Snapshot returned by `AudioClock.get_position`.
+@derive(Copy, Eq, Show)
+pub struct ClockPosition {
+    /// Device position in shared-mode clock units (`frames_played * block_align`),
+    /// matching `AudioClock.get_frequency` (`rate * block_align`).
+    pub position: u64
+    /// Monotonic host timestamp in 100-nanosecond ticks (`pu64QPCPosition`).
+    pub qpc_position_hns: u64
+    /// Total rendered frames elapsed since stream start or last `Reset`.
+    pub frames_played: u64
+    /// Total zero-filled underrun frames since stream start or last `Reset`.
+    pub underruns: u64
+}
+
+/// Stateless service-view helpers for `IAudioClock`.
+@derive(Copy, Eq, Show)
+pub struct AudioClock {
+    priv _unit: u8 = 0
+}
+
+/// Stateless service-view helpers for `ISimpleAudioVolume`.
+@derive(Copy, Eq, Show)
+pub struct SimpleAudioVolume {
+    priv _unit: u8 = 0
+}
+
+/// Owned WASAPI `IAudioClient` / `IAudioRenderClient` state machine.
+///
+/// Always dispose an initialized client with `AudioClient.close` (idempotent) to
+/// unmap its `port_guest_mem` `PROT_RW` staging buffer and release the CoreAudio
+/// stream handle.
+pub struct AudioClient {
+    priv state: ClientState
+    priv flow: u32
+    priv headless: bool
+    priv invalidated: bool
+    priv mix_format: WaveFormat
+    priv client_format: WaveFormat
+    priv share_mode: u32
+    priv stream_flags: u32
+    priv buffer_frames: u32
+    priv default_period_hns: i64
+    priv min_period_hns: i64
+    priv latency_hns: i64
+    priv event_slot_va: u64
+    priv event_handle_set: bool
+    priv stream: CaStream
+    priv staging_va: u64
+    priv staging_bytes: u64
+    priv pending_frames: u32
+    priv pending_active: bool
+    priv volume: f32
+    priv muted: bool
+    priv session_guid: port_bytes.Guid
+    priv scratch_bytes: Vec<u8>
+    priv scratch_f32: Vec<f32>
+}
+
+priv fn empty_stream(headless: bool) -> CaStream {
+    // Re-create via sentinel helper; `raw == 0` is enforced by `CaStream`.
+    let _ = headless
+    // Placeholder constructed via `AudioClient.stream` being initialized in `initialize`.
+    CaStream.empty_placeholder()
+}
+
+/// Create a new uninitialized `AudioClient` bound to `device`.
+pub fn AudioClient.new(device: AudioDevice, headless: bool) -> AudioClient {
+    let mix = device.mix_format
+    AudioClient {
+        state: .Uninitialized
+        flow: device.flow
+        headless
+        invalidated: false
+        mix_format: mix
+        client_format: mix
+        share_mode: AUDCLNT_SHAREMODE_SHARED
+        stream_flags: 0
+        buffer_frames: 0
+        default_period_hns: DEFAULT_DEVICE_PERIOD_HNS
+        min_period_hns: MIN_DEVICE_PERIOD_HNS
+        latency_hns: DEFAULT_DEVICE_PERIOD_HNS
+        event_slot_va: 0
+        event_handle_set: false
+        stream: empty_stream(headless)
+        staging_va: 0
+        staging_bytes: 0
+        pending_frames: 0
+        pending_active: false
+        volume: 1.0
+        muted: false
+        session_guid: port_bytes.Guid.nil()
+        scratch_bytes: Vec.new()
+        scratch_f32: Vec.new()
+    }
+}
+
+/// Convenience constructor for a headless render `AudioClient` at `(sample_rate, channels)`.
+pub fn AudioClient.new_render_headless(sample_rate: u32, channels: u32) -> AudioClient {
+    let info = DeviceInfo { sample_rate, channels, name: DEFAULT_DEVICE_NAME.clone() }
+    let dev = AudioDevice.from_info(info, DATA_FLOW_RENDER, "default-render-output")
+    AudioClient.new(dev, true)
+}
+
+/// Return the current lifecycle `ClientState`.
+pub fn AudioClient.state(c: AudioClient) -> ClientState {
+    c.state
+}
+
+/// Return `true` iff this client runs in deterministic headless mode.
+pub fn AudioClient.is_headless(c: AudioClient) -> bool {
+    c.headless
+}
+
+/// Return the active client `WaveFormat` (equals `mix_format` before `initialize`).
+pub fn AudioClient.client_format(c: AudioClient) -> WaveFormat {
+    c.client_format
+}
+
+/// Return the configured `event_slot_va` (`0` if unset).
+pub fn AudioClient.event_slot_va(c: AudioClient) -> u64 {
+    c.event_slot_va
+}
+
+/// Return the mapped `port_guest_mem` staging VA (`0` when uninitialized or closed).
+pub fn AudioClient.staging_va(c: AudioClient) -> u64 {
+    c.staging_va
+}
+
+/// Return the underlying generational C11 stream handle (`0` when uninitialized or closed).
+pub fn AudioClient.stream_handle(c: AudioClient) -> u64 {
+    c.stream.raw_handle()
+}
+
+/// Return the session GUID supplied to `initialize`.
+pub fn AudioClient.session_guid(c: AudioClient) -> port_bytes.Guid {
+    c.session_guid
+}
+
+/// Mark the endpoint as invalidated (subsequent operations return `AUDCLNT_E_DEVICE_INVALIDATED`).
+pub fn AudioClient.invalidate(mut c: AudioClient) {
+    c.invalidated = true
+    c.pending_active = false
+    c.pending_frames = 0
+}
+
+/// `IAudioClient` / `IAudioClient2` / `IAudioClient3` interface query check.
+pub fn AudioClient.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown
+        || iid == IID_IAudioClient
+        || iid == IID_IAudioClient2
+        || iid == IID_IAudioClient3
+}
+
+/// `IAudioClient::GetService` supported interface check.
+pub fn AudioClient.supports_service(iid: port_bytes.Guid) -> bool {
+    iid == IID_IAudioRenderClient
+        || iid == IID_IAudioClock
+        || iid == IID_IAudioClock2
+        || iid == IID_ISimpleAudioVolume
+}
+
+priv fn is_convertible_shared_sample(s: SampleType) -> bool {
+    match s {
+        .F32 => true
+        .I16 => true
+        .I24 => true
+        .I32 => true
+        .U8 => true
+        .F64 => true
+    }
+}
+
+priv fn sample_directly_accepted(c: AudioClient, fmt: WaveFormat) -> bool {
+    fmt.rate == c.mix_format.rate
+        && fmt.channels == c.mix_format.channels
+        && is_convertible_shared_sample(fmt.sample)
+}
+
+/// `IAudioClient::IsFormatSupported(ShareMode, pFormat, ppClosestMatch)`.
+///
+/// - `EXCLUSIVE` is rejected honestly with `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`.
+/// - In `SHARED` mode, any valid PCM/IEEE-float format matching the mix format's
+///   `(rate, channels)` is accepted (`Exact`); `F32` exact matches `S_OK`, and
+///   differing sample rates or channel counts return `Closest(mix_format)` (`S_FALSE`).
+pub fn AudioClient.is_format_supported(
+    c: AudioClient,
+    share_mode: u32,
+    fmt: WaveFormat,
+) -> FormatSupport {
+    if (c.state is .Closed) || c.invalidated {
+        return .Unsupported(AUDCLNT_E_DEVICE_INVALIDATED)
+    }
+    if share_mode == AUDCLNT_SHAREMODE_EXCLUSIVE {
+        return .Unsupported(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)
+    }
+    if share_mode != AUDCLNT_SHAREMODE_SHARED {
+        return .Unsupported(win32_abi_core.E_INVALIDARG)
+    }
+    if (try fmt.validate()) is .Err(_) {
+        return .Unsupported(AUDCLNT_E_UNSUPPORTED_FORMAT)
+    }
+    if fmt.rate == c.mix_format.rate && fmt.channels == c.mix_format.channels && (fmt.sample is .F32) {
+        return .Exact
+    }
+    if sample_directly_accepted(c, fmt) {
+        return .Exact
+    }
+    .Closest(c.mix_format)
+}
+
+/// Guest-VA variant of `IAudioClient::IsFormatSupported`.
+/// In shared mode `closest_va` must be non-null (per WASAPI spec, `E_POINTER`);
+/// on `S_FALSE` writes the closest-match `WAVEFORMATEXTENSIBLE` unaligned to `closest_va`.
+pub fn AudioClient.is_format_supported_guest(
+    c: AudioClient,
+    share_mode: u32,
+    fmt_va: u64,
+    closest_va: u64,
+    closest_cap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if fmt_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    if share_mode == AUDCLNT_SHAREMODE_SHARED && closest_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    let fmt = try {
+        WaveFormat.read_guest(fmt_va)?
+    } catch {
+        e => return e.to_hresult()
+    }
+    match c.is_format_supported(share_mode, fmt) {
+        .Exact => win32_abi_core.S_OK
+        .Closest(best) => {
+            if share_mode == AUDCLNT_SHAREMODE_SHARED {
+                if closest_cap < best.encoded_size() {
+                    return win32_abi_core.E_INVALIDARG
+                }
+                if (try best.write_guest(closest_va, closest_cap)) is .Err(e) {
+                    return e.to_hresult()
+                }
+            }
+            win32_abi_core.S_FALSE
+        }
+        .Unsupported(hr) => hr
+    }
+}
+
+/// `IAudioClient::GetMixFormat` (callable prior to `initialize`).
+pub fn AudioClient.get_mix_format(c: AudioClient) -> WaveFormat {
+    c.mix_format
+}
+
+/// Guest-VA variant of `IAudioClient::GetMixFormat` (writes 40-byte `WAVEFORMATEXTENSIBLE`).
+pub fn AudioClient.get_mix_format_guest(
+    c: AudioClient,
+    dst_va: u64,
+    max_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    if dst_va == 0 { fail hr_err(win32_abi_core.E_POINTER) }
+    try {
+        c.mix_format.write_guest(dst_va, max_bytes)?
+    } catch {
+        e => fail hr_err(e.to_hresult())
+    }
+}
+
+/// `IAudioClient::GetDevicePeriod` returning `(default_period_hns, min_period_hns)`.
+pub fn AudioClient.get_device_period(c: AudioClient) -> (i64, i64) {
+    (c.default_period_hns, c.min_period_hns)
+}
+
+/// `IAudioClient3::GetSharedModeEnginePeriod` returning `(default, fundamental, min, max)` frames.
+pub fn AudioClient.get_shared_mode_engine_period(
+    c: AudioClient,
+    fmt: WaveFormat,
+) -> (u32, u32, u32, u32) fails { win32_abi_core.HResult } {
+    if (try fmt.validate()) is .Err(_) {
+        fail hr_err(AUDCLNT_E_UNSUPPORTED_FORMAT)
+    }
+    let def_f = try { frames_for_hns(c.default_period_hns, fmt.rate)? } catch { _ => fail hr_err(AUDCLNT_E_BUFFER_SIZE_ERROR) }
+    let min_f = try { frames_for_hns(c.min_period_hns, fmt.rate)? } catch { _ => fail hr_err(AUDCLNT_E_BUFFER_SIZE_ERROR) }
+    (def_f, 1u32, min_f, def_f)
+}
+
+priv fn check_initialized_ready(c: AudioClient) fails { win32_abi_core.HResult } {
+    match c.state {
+        .Uninitialized => fail hr_err(AUDCLNT_E_NOT_INITIALIZED)
+        .Closed => fail hr_err(AUDCLNT_E_DEVICE_INVALIDATED)
+        _ => {
+            if c.invalidated || !c.stream.is_open() {
+                fail hr_err(AUDCLNT_E_DEVICE_INVALIDATED)
+            }
+        }
+    }
+}
+
+priv fn align_up_page(raw_bytes: u64, page_sz: u64) -> u64 fails { win32_abi_core.HResult } {
+    let eff_page = if page_sz == 0 { 4096u64 } else { page_sz }
+    let size = if raw_bytes == 0 { eff_page } else { raw_bytes }
+    try {
+        port_bytes.align_up_u64(size, eff_page)?
+    } catch {
+        _ => fail hr_err(AUDCLNT_E_BUFFER_SIZE_ERROR)
+    }
+}
+
+/// `IAudioClient::Initialize(ShareMode, StreamFlags, hnsBufferDuration, hnsPeriodicity, pFormat, AudioSessionGuid)`.
+pub fn AudioClient.initialize(
+    mut c: AudioClient,
+    share_mode: u32,
+    stream_flags: u32,
+    buffer_duration_hns: i64,
+    periodicity_hns: i64,
+    fmt: WaveFormat,
+    session_guid: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if (c.state is .Closed) || c.invalidated {
+        return AUDCLNT_E_DEVICE_INVALIDATED
+    }
+    if !(c.state is .Uninitialized) {
+        return AUDCLNT_E_ALREADY_INITIALIZED
+    }
+    if share_mode == AUDCLNT_SHAREMODE_EXCLUSIVE {
+        return AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
+    }
+    if share_mode != AUDCLNT_SHAREMODE_SHARED {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if (stream_flags & (std.u32.MAX ^ KNOWN_STREAM_FLAGS)) != 0 {
+        return AUDCLNT_E_INVALID_STREAM_FLAG
+    }
+    if (stream_flags & AUDCLNT_STREAMFLAGS_LOOPBACK) != 0 {
+        return win32_abi_core.E_NOTIMPL
+    }
+    if c.flow != DATA_FLOW_RENDER {
+        return AUDCLNT_E_WRONG_ENDPOINT_TYPE
+    }
+    if buffer_duration_hns < 0 || periodicity_hns < 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if periodicity_hns != 0 {
+        return AUDCLNT_E_INVALID_DEVICE_PERIOD
+    }
+    if buffer_duration_hns > MAX_BUFFER_DURATION_HNS {
+        return AUDCLNT_E_BUFFER_SIZE_ERROR
+    }
+    if (try fmt.validate()) is .Err(_) {
+        return AUDCLNT_E_UNSUPPORTED_FORMAT
+    }
+    if !sample_directly_accepted(c, fmt) {
+        return AUDCLNT_E_UNSUPPORTED_FORMAT
+    }
+
+    let eff_hns = if buffer_duration_hns == 0 {
+        c.default_period_hns
+    } else if buffer_duration_hns < c.min_period_hns {
+        c.min_period_hns
+    } else {
+        buffer_duration_hns
+    }
+    let req_frames = try {
+        frames_for_hns(eff_hns, fmt.rate)?
+    } catch {
+        e => return e.to_hresult()
+    }
+    if req_frames == 0 {
+        return AUDCLNT_E_BUFFER_SIZE_ERROR
+    }
+
+    let stream = try {
+        CaStream.create(fmt.rate, fmt.channels.to_u32(), req_frames, c.headless)?
+    } catch {
+        e => return e.to_hresult()
+    }
+    let actual_frames = stream.capacity_frames
+    let raw_staging = try {
+        std.u64.checked_mul(actual_frames.to_u64(), fmt.block_align.to_u64())?
+    } catch {
+        std.Overflow { .. } => {
+            stream.destroy()
+            return AUDCLNT_E_BUFFER_SIZE_ERROR
+        }
+    }
+    let staging_bytes = try {
+        align_up_page(raw_staging, port_guest_mem.page_size())?
+    } catch {
+        hr => {
+            stream.destroy()
+            return hr.raw
+        }
+    }
+    let staging_va = port_guest_mem.GuestMemSys.vm_alloc(0, staging_bytes, port_guest_mem.PROT_RW, 0)
+    if staging_va == 0 {
+        stream.destroy()
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+
+    if (try stream.set_volume(c.volume, c.muted)) is .Err(e) {
+        let _ = port_guest_mem.GuestMemSys.vm_free(staging_va, staging_bytes)
+        stream.destroy()
+        return e.to_hresult()
+    }
+
+    c.stream = stream
+    c.staging_va = staging_va
+    c.staging_bytes = staging_bytes
+    c.client_format = fmt
+    c.share_mode = share_mode
+    c.stream_flags = stream_flags
+    c.buffer_frames = actual_frames
+    c.latency_hns = c.default_period_hns
+    c.session_guid = session_guid
+    c.pending_active = false
+    c.pending_frames = 0
+    c.event_slot_va = 0
+    c.event_handle_set = false
+    c.state = .Initialized
+    win32_abi_core.S_OK
+}
+
+/// Guest-VA variant of `IAudioClient::Initialize`.
+pub fn AudioClient.initialize_guest(
+    mut c: AudioClient,
+    share_mode: u32,
+    stream_flags: u32,
+    buffer_duration_hns: i64,
+    periodicity_hns: i64,
+    fmt_va: u64,
+    session_guid_va: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if fmt_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    let fmt = try {
+        WaveFormat.read_guest(fmt_va)?
+    } catch {
+        e => return e.to_hresult()
+    }
+    let guid = if session_guid_va == 0 {
+        port_bytes.Guid.nil()
+    } else {
+        try {
+            read_guid_guest(session_guid_va)?
+        } catch {
+            e => return e.to_hresult()
+        }
+    }
+    c.initialize(share_mode, stream_flags, buffer_duration_hns, periodicity_hns, fmt, guid)
+}
+
+/// `IAudioClient::GetBufferSize` (returns the power-of-two ring frame capacity).
+pub fn AudioClient.get_buffer_size(c: AudioClient) -> u32 fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    c.buffer_frames
+}
+
+/// `IAudioClient::GetStreamLatency` (in 100-nanosecond units).
+pub fn AudioClient.get_stream_latency(c: AudioClient) -> i64 fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    c.latency_hns
+}
+
+/// `IAudioClient::GetCurrentPadding` (queued unconsumed frames in the SPSC ring).
+pub fn AudioClient.get_current_padding(c: AudioClient) -> u32 needs { CoreAudioSys } fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    let pad = try { c.stream.padding()? } catch { e => fail hr_err(e.to_hresult()) }
+    if pad > c.buffer_frames { c.buffer_frames } else { pad }
+}
+
+/// `IAudioClient::SetEventHandle(event_slot_va)`.
+/// `event_slot_va` must be a non-zero, 4-byte-aligned atomic `u32` slot matching
+/// `win32_rt_base.Event`, kept mapped until `close` returns.
+pub fn AudioClient.set_event_handle(
+    mut c: AudioClient,
+    event_slot_va: u64,
+) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        return hr.raw
+    }
+    if c.state is .Running {
+        return AUDCLNT_E_NOT_STOPPED
+    }
+    if (c.stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) == 0 {
+        return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED
+    }
+    if event_slot_va == 0 || (event_slot_va & 3) != 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if (try c.stream.set_event_slot(event_slot_va)) is .Err(e) {
+        return e.to_hresult()
+    }
+    c.event_slot_va = event_slot_va
+    c.event_handle_set = true
+    win32_abi_core.S_OK
+}
+
+/// `IAudioClient::Start`.
+pub fn AudioClient.start(mut c: AudioClient) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        return hr.raw
+    }
+    if c.state is .Running {
+        return AUDCLNT_E_NOT_STOPPED
+    }
+    if (c.stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0 && !c.event_handle_set {
+        return AUDCLNT_E_EVENTHANDLE_NOT_SET
+    }
+    if (try c.stream.start()) is .Err(e) {
+        return e.to_hresult()
+    }
+    c.state = .Running
+    win32_abi_core.S_OK
+}
+
+/// `IAudioClient::Stop` (returns `S_FALSE` when already stopped, matching WASAPI).
+pub fn AudioClient.stop(mut c: AudioClient) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        return hr.raw
+    }
+    if !(c.state is .Running) {
+        return win32_abi_core.S_FALSE
+    }
+    if (try c.stream.stop()) is .Err(e) {
+        return e.to_hresult()
+    }
+    c.state = .Stopped
+    win32_abi_core.S_OK
+}
+
+/// `IAudioClient::Reset` (clears buffered frames and counters while stopped).
+pub fn AudioClient.reset(mut c: AudioClient) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        return hr.raw
+    }
+    if c.state is .Running {
+        return AUDCLNT_E_NOT_STOPPED
+    }
+    if c.pending_active {
+        return AUDCLNT_E_BUFFER_OPERATION_PENDING
+    }
+    if (try c.stream.reset()) is .Err(e) {
+        return e.to_hresult()
+    }
+    c.pending_frames = 0
+    win32_abi_core.S_OK
+}
+
+/// `IAudioRenderClient::GetBuffer(NumFramesRequested)`.
+/// Returns a writable `port_guest_mem` `PROT_RW` staging VA (`0` when `num_frames == 0`).
+pub fn AudioClient.get_buffer(
+    mut c: AudioClient,
+    num_frames: u32,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    if c.flow != DATA_FLOW_RENDER {
+        fail hr_err(AUDCLNT_E_WRONG_ENDPOINT_TYPE)
+    }
+    if c.pending_active {
+        fail hr_err(AUDCLNT_E_BUFFER_OPERATION_PENDING)
+    }
+    let pad = c.get_current_padding()?
+    let avail = if pad >= c.buffer_frames { 0u32 } else { c.buffer_frames - pad }
+    if num_frames > avail {
+        fail hr_err(AUDCLNT_E_BUFFER_TOO_LARGE)
+    }
+    if num_frames == 0 {
+        c.pending_active = true
+        c.pending_frames = 0
+        return 0
+    }
+    let byte_len = try {
+        std.u64.checked_mul(num_frames.to_u64(), c.client_format.block_align.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail hr_err(AUDCLNT_E_BUFFER_TOO_LARGE)
+    }
+    if byte_len > c.staging_bytes || c.staging_va == 0 {
+        fail hr_err(AUDCLNT_E_BUFFER_TOO_LARGE)
+    }
+    // Zero staging slice so prior audio samples never leak across GetBuffer calls.
+    if (try port_guest_mem.zero(c.staging_va, byte_len)) is .Err(_) {
+        fail hr_err(win32_abi_core.E_FAIL)
+    }
+    c.pending_active = true
+    c.pending_frames = num_frames
+    c.staging_va
+}
+
+/// `IAudioRenderClient::ReleaseBuffer(NumFramesWritten, dwFlags)`.
+/// Converts staged guest samples into interleaved `f32` (or writes silence when
+/// `AUDCLNT_BUFFERFLAGS_SILENT` is set) and pushes them to the SPSC ring.
+pub fn AudioClient.release_buffer(
+    mut c: AudioClient,
+    num_frames_written: u32,
+    flags: u32,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        c.pending_active = false
+        c.pending_frames = 0
+        return hr.raw
+    }
+    if c.flow != DATA_FLOW_RENDER {
+        return AUDCLNT_E_WRONG_ENDPOINT_TYPE
+    }
+    if !c.pending_active {
+        return AUDCLNT_E_OUT_OF_ORDER
+    }
+    if num_frames_written > c.pending_frames {
+        return AUDCLNT_E_INVALID_SIZE
+    }
+    if (flags & (std.u32.MAX ^ AUDCLNT_BUFFERFLAGS_SILENT)) != 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+
+    c.pending_active = false
+    c.pending_frames = 0
+    if num_frames_written == 0 {
+        return win32_abi_core.S_OK
+    }
+    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 {
+        return match (try c.stream.write_silence(num_frames_written)) {
+            .Ok(()) => win32_abi_core.S_OK
+            .Err(e) => e.to_hresult()
+        }
+    }
+    if (try read_frames_to_f32(
+        c.client_format,
+        c.staging_va,
+        num_frames_written.to_u64(),
+        mut c.scratch_bytes,
+        mut c.scratch_f32,
+    )) is .Err(e) {
+        return e.to_hresult()
+    }
+    match (try c.stream.write_f32(c.scratch_f32.view_of(), num_frames_written)) {
+        .Ok(_) => win32_abi_core.S_OK
+        .Err(e) => e.to_hresult()
+    }
+}
+
+/// Deterministically pull `frames` interleaved `f32` frames from a started headless client.
+/// Returns the number of frames pulled from the ring (before zero-filling underruns).
+pub fn AudioClient.pull_headless_f32(
+    c: AudioClient,
+    mut out_interleaved: [f32],
+    frames: u32,
+) -> u32 needs { CoreAudioSys } fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    try {
+        c.stream.pull_headless_f32(mut out_interleaved, frames)?
+    } catch {
+        e => fail hr_err(e.to_hresult())
+    }
+}
+
+/// Stop, destroy the underlying CoreAudio stream, and unmap staging memory (idempotent).
+pub fn AudioClient.close(mut c: AudioClient) needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if c.stream.is_open() {
+        let _ = CoreAudioSys.stream_set_event_slot(c.stream.raw_handle(), 0)
+        c.stream.destroy()
+    }
+    if c.staging_va != 0 && c.staging_bytes != 0 {
+        let va = c.staging_va
+        let len = c.staging_bytes
+        c.staging_va = 0
+        c.staging_bytes = 0
+        let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+    }
+    c.event_slot_va = 0
+    c.event_handle_set = false
+    c.pending_active = false
+    c.pending_frames = 0
+    c.buffer_frames = 0
+    c.state = .Closed
+}
+
+// ---------------------------------------------------------------------------
+// AudioClock (`IAudioClock`)
+// ---------------------------------------------------------------------------
+
+priv fn monotonic_hns() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0 { return 0 }
+    let ticks = port_guest_mem.cntvct_ordered()
+    let wide = std.u64.mul_wide(ticks, 10_000_000u64)
+    try {
+        let (q, _) = std.u64.div_rem_wide(wide, freq)?
+        q
+    } catch {
+        std.DivByZero { .. } => 0
+        std.Overflow { .. } => std.u64.MAX
+    }
+}
+
+/// `IAudioClock::GetFrequency` in shared-mode byte-rate units (`rate * block_align`),
+/// matching `AudioClock.get_position` so `position / frequency == seconds`.
+pub fn AudioClock.get_frequency(c: AudioClient) -> u64 fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    c.client_format.rate.to_u64() * c.client_format.block_align.to_u64()
+}
+
+/// `IAudioClock::GetPosition` returning device byte position, QPC timestamp (100 ns),
+/// frames played, and underrun frame count.
+pub fn AudioClock.get_position(
+    c: AudioClient,
+) -> ClockPosition needs { CoreAudioSys, port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    let snap = try { c.stream.position()? } catch { e => fail hr_err(e.to_hresult()) }
+    let block = c.client_format.block_align.to_u64()
+    let byte_pos = match (try std.u64.checked_mul(snap.frames_played, block)) {
+        .Ok(v) => v
+        .Err(_) => std.u64.MAX
+    }
+    ClockPosition {
+        position: byte_pos
+        qpc_position_hns: monotonic_hns()
+        frames_played: snap.frames_played
+        underruns: snap.underruns
+    }
+}
+
+/// Guest-VA variant of `IAudioClock::GetPosition` (`qpc_va` is optional; `pos_va` is required).
+pub fn AudioClock.get_position_guest(
+    c: AudioClient,
+    pos_va: u64,
+    qpc_va: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if pos_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    let cp = try { AudioClock.get_position(c)? } catch { hr => return hr.raw }
+    if (try port_guest_mem.wr_u64(pos_va, cp.position)) is .Err(_) {
+        return win32_abi_core.E_POINTER
+    }
+    if qpc_va != 0 {
+        if (try port_guest_mem.wr_u64(qpc_va, cp.qpc_position_hns)) is .Err(_) {
+            return win32_abi_core.E_POINTER
+        }
+    }
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// SimpleAudioVolume (`ISimpleAudioVolume`)
+// ---------------------------------------------------------------------------
+
+/// `ISimpleAudioVolume::SetMasterVolume(fLevel, EventContext)`.
+/// Rejects `NaN`, `+-Inf`, `< 0.0`, and `> 1.0` with `E_INVALIDARG` without
+/// altering the prior volume (per WASAPI spec).
+pub fn SimpleAudioVolume.set_master_volume(
+    mut c: AudioClient,
+    level: f32,
+    _event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        return hr.raw
+    }
+    if !std.f32.is_finite(level) || level < 0.0 || level > 1.0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let clean = if level == 0.0 { 0.0f32 } else { level }
+    if (try c.stream.set_volume(clean, c.muted)) is .Err(e) {
+        return e.to_hresult()
+    }
+    c.volume = clean
+    win32_abi_core.S_OK
+}
+
+/// `ISimpleAudioVolume::GetMasterVolume`.
+pub fn SimpleAudioVolume.get_master_volume(c: AudioClient) -> f32 fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    c.volume
+}
+
+/// Guest-VA variant of `ISimpleAudioVolume::GetMasterVolume`.
+pub fn SimpleAudioVolume.get_master_volume_guest(
+    c: AudioClient,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return win32_abi_core.E_POINTER }
+    let v = try { SimpleAudioVolume.get_master_volume(c)? } catch { hr => return hr.raw }
+    match (try port_guest_mem.wr_f32(out_va, v)) {
+        .Ok(()) => win32_abi_core.S_OK
+        .Err(_) => win32_abi_core.E_POINTER
+    }
+}
+
+/// `ISimpleAudioVolume::SetMute(bMute, EventContext)`.
+pub fn SimpleAudioVolume.set_mute(
+    mut c: AudioClient,
+    mute: bool,
+    _event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        return hr.raw
+    }
+    if (try c.stream.set_volume(c.volume, mute)) is .Err(e) {
+        return e.to_hresult()
+    }
+    c.muted = mute
+    win32_abi_core.S_OK
+}
+
+/// `ISimpleAudioVolume::GetMute`.
+pub fn SimpleAudioVolume.get_mute(c: AudioClient) -> bool fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    c.muted
+}
+
+/// Guest-VA variant of `ISimpleAudioVolume::GetMute` (writes `TRUE` / `FALSE` as `u32`).
+pub fn SimpleAudioVolume.get_mute_guest(
+    c: AudioClient,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return win32_abi_core.E_POINTER }
+    let m = try { SimpleAudioVolume.get_mute(c)? } catch { hr => return hr.raw }
+    let raw: u32 = if m { win32_abi_core.TRUE.cast_unsigned() } else { 0u32 }
+    match (try port_guest_mem.wr_u32(out_va, raw)) {
+        .Ok(()) => win32_abi_core.S_OK
+        .Err(_) => win32_abi_core.E_POINTER
+    }
+}

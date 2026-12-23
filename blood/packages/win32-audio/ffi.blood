@@ -1,0 +1,426 @@
+/// Low-level Blood FFI declarations and bounds-checked wrappers for the C11
+/// CoreAudio and Mach real-time shim (`native/ca_bridge.{h,c}`).
+///
+/// Consumers with `Dep { name: "win32_audio", allow_ffi: true }` must wire
+/// `win32_audio.CoreAudioSys` explicitly via `provide { win32_audio.CoreAudioSys }`.
+/// No callbacks ever re-enter Blood; `AURenderCallback` reads only from the
+/// lock-free power-of-two SPSC float32 ring buffer and updates atomics in C11.
+namespace win32_audio
+
+/// Raw `aspf_ca_*` return codes (matching `native/ca_bridge.h`).
+pub const CA_OK: i32 = 0
+pub const CA_ERR_UNSUPPORTED: i32 = -1
+pub const CA_ERR_INVALID_ARG: i32 = -2
+pub const CA_ERR_INVALID_HANDLE: i32 = -3
+pub const CA_ERR_INVALID_STATE: i32 = -4
+pub const CA_ERR_NOT_STOPPED: i32 = -5
+pub const CA_ERR_NOT_STARTED: i32 = -6
+pub const CA_ERR_OVERFLOW: i32 = -7
+pub const CA_ERR_OOM: i32 = -8
+pub const CA_ERR_NOT_HEADLESS: i32 = -9
+pub const CA_ERR_TABLE_FULL: i32 = -10
+pub const CA_ERR_MUTEX_INIT: i32 = -11
+pub const CA_ERR_AUDIO_UNIT: i32 = -12
+
+/// Validated stream parameter bounds shared with `native/ca_bridge.h`.
+pub const MIN_SAMPLE_RATE: u32 = 1000
+pub const MAX_SAMPLE_RATE: u32 = 768_000
+pub const MIN_CHANNELS: u32 = 1
+pub const MAX_CHANNELS: u32 = 32
+pub const MAX_RING_FRAMES: u32 = 1u32 << 24
+
+/// Default fallback host output format used when no hardware output is active.
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000
+pub const DEFAULT_CHANNELS: u32 = 2
+pub const DEFAULT_DEVICE_NAME: str = "Default Output"
+
+priv const DEVICE_NAME_BUF_CAP: u64 = 256
+
+/// Typed error returned by the CoreAudio C11 shim wrappers.
+@derive(Copy, Eq, Show)
+pub enum CaError {
+    Unsupported
+    InvalidArgument
+    InvalidHandle
+    InvalidState
+    NotStopped
+    NotStarted
+    Overflow
+    OutOfMemory
+    NotHeadless
+    TableFull
+    MutexInitFailed
+    AudioUnitFailed
+    BufferTooSmall
+    StreamClosed
+}
+
+/// Convert a `CaError` into its matching Windows/WASAPI `HRESULT`.
+pub fn CaError.to_hresult(e: CaError) -> i32 {
+    match e {
+        .Unsupported => win32_abi_core.E_NOTIMPL
+        .InvalidArgument => win32_abi_core.E_INVALIDARG
+        .InvalidHandle => AUDCLNT_E_DEVICE_INVALIDATED
+        .InvalidState => AUDCLNT_E_OUT_OF_ORDER
+        .NotStopped => AUDCLNT_E_NOT_STOPPED
+        .NotStarted => AUDCLNT_E_OUT_OF_ORDER
+        .Overflow => AUDCLNT_E_BUFFER_SIZE_ERROR
+        .OutOfMemory => win32_abi_core.E_OUTOFMEMORY
+        .NotHeadless => win32_abi_core.E_NOTIMPL
+        .TableFull => win32_abi_core.E_OUTOFMEMORY
+        .MutexInitFailed => win32_abi_core.E_OUTOFMEMORY
+        .AudioUnitFailed => AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        .BufferTooSmall => win32_abi_core.E_INVALIDARG
+        .StreamClosed => AUDCLNT_E_DEVICE_INVALIDATED
+    }
+}
+
+/// Translate a raw C11 `aspf_ca_*` error code into a typed `CaError`.
+pub fn map_ca_error(code: i32) -> CaError {
+    match code {
+        CA_ERR_UNSUPPORTED => .Unsupported
+        CA_ERR_INVALID_ARG => .InvalidArgument
+        CA_ERR_INVALID_HANDLE => .InvalidHandle
+        CA_ERR_INVALID_STATE => .InvalidState
+        CA_ERR_NOT_STOPPED => .NotStopped
+        CA_ERR_NOT_STARTED => .NotStarted
+        CA_ERR_OVERFLOW => .Overflow
+        CA_ERR_OOM => .OutOfMemory
+        CA_ERR_NOT_HEADLESS => .NotHeadless
+        CA_ERR_TABLE_FULL => .TableFull
+        CA_ERR_MUTEX_INIT => .MutexInitFailed
+        CA_ERR_AUDIO_UNIT => .AudioUnitFailed
+        _ => .Unsupported
+    }
+}
+
+priv fn check_ca_rc(rc: i32) fails { CaError } {
+    if rc == CA_OK {
+        return
+    }
+    fail map_ca_error(rc)
+}
+
+/// Metadata returned by `default_device_info`.
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub sample_rate: u32
+    pub channels: u32
+    pub name: str
+}
+
+/// Atomic stream position snapshot from the C11 CoreAudio shim.
+@derive(Copy, Eq, Show)
+pub struct StreamPosition {
+    /// Total rendered output frames (advances on both normal playback and underrun silence).
+    pub frames_played: u64
+    /// Total frames zero-filled due to ring underruns.
+    pub underruns: u64
+}
+
+/// Atomic gain and mute snapshot from the C11 CoreAudio shim.
+@derive(Copy, Show)
+pub struct StreamVolume {
+    /// Linear gain clamped to `[0.0, 1.0]`.
+    pub volume: f32
+    /// `true` when output is muted to silence.
+    pub muted: bool
+}
+
+/// Raw C-ABI service backing `win32_audio` (`native/ca_bridge.c`).
+/// Free of `@indirect` so consumers do not need to nest `provide { std.Unsafe }`.
+pub shareable extern service CoreAudioSys {
+    fn default_device_info(
+        mut out_sample_rate: u32,
+        mut out_channels: u32,
+        @ptr mut name_buf: [u8],
+        name_cap: u32,
+    ) -> i32 = "aspf_ca_default_device_info"
+
+    fn stream_create(
+        sample_rate: u32,
+        channels: u32,
+        capacity_frames: u32,
+        headless: u32,
+        mut out_err: i32,
+    ) -> u64 = "aspf_ca_stream_create"
+
+    fn stream_set_event_slot(handle: u64, slot_va: u64) -> i32 = "aspf_ca_stream_set_event_slot"
+    fn stream_start(handle: u64) -> i32 = "aspf_ca_stream_start"
+    fn stream_stop(handle: u64) -> i32 = "aspf_ca_stream_stop"
+    fn stream_reset(handle: u64) -> i32 = "aspf_ca_stream_reset"
+
+    fn stream_get_capacity(handle: u64, mut out_capacity: u32) -> i32 = "aspf_ca_stream_get_capacity"
+    fn stream_get_padding(handle: u64, mut out_padding: u32) -> i32 = "aspf_ca_stream_get_padding"
+    fn stream_get_position(
+        handle: u64,
+        mut out_frames_played: u64,
+        mut out_underruns: u64,
+    ) -> i32 = "aspf_ca_stream_get_position"
+
+    fn stream_write_f32(
+        handle: u64,
+        @ptr interleaved: [f32],
+        frames: u32,
+        mut out_written: u32,
+    ) -> i32 = "aspf_ca_stream_write_f32"
+
+    fn stream_write_silence(handle: u64, frames: u32) -> i32 = "aspf_ca_stream_write_silence"
+
+    fn stream_pull_headless_f32(
+        handle: u64,
+        @ptr mut out_interleaved: [f32],
+        frames: u32,
+        mut out_read: u32,
+    ) -> i32 = "aspf_ca_stream_pull_headless_f32"
+
+    fn stream_set_volume(handle: u64, vol: f32, muted: u32) -> i32 = "aspf_ca_stream_set_volume"
+    fn stream_get_volume(handle: u64, mut out_vol: f32, mut out_muted: u32) -> i32 = "aspf_ca_stream_get_volume"
+
+    fn stream_destroy(handle: u64) = "aspf_ca_stream_destroy"
+
+    fn set_thread_realtime(
+        period_ns: u64,
+        computation_ns: u64,
+        constraint_ns: u64,
+    ) -> i32 = "aspf_ca_set_thread_realtime"
+
+    fn revert_thread_standard() -> i32 = "aspf_ca_revert_thread_standard"
+}
+
+/// Query the host default output device (falling back to `48000` Hz, `2` ch,
+/// `"Default Output"` when running headless or on a non-Apple platform).
+pub fn default_device_info() -> DeviceInfo needs { CoreAudioSys } {
+    let sr: u32 = DEFAULT_SAMPLE_RATE
+    let ch: u32 = DEFAULT_CHANNELS
+    let buf: Vec<u8> = Vec.filled(DEVICE_NAME_BUF_CAP, 0u8)
+    let rc = CoreAudioSys.default_device_info(mut sr, mut ch, mut buf.view_of_mut(), DEVICE_NAME_BUF_CAP.to_u32())
+    if rc != CA_OK {
+        return DeviceInfo {
+            sample_rate: DEFAULT_SAMPLE_RATE
+            channels: DEFAULT_CHANNELS
+            name: DEFAULT_DEVICE_NAME.clone()
+        }
+    }
+    let nul_pos: u64 = 0
+    while nul_pos < DEVICE_NAME_BUF_CAP && buf[nul_pos] != 0u8 {
+        nul_pos += 1
+    }
+    let name = if nul_pos == 0 {
+        DEFAULT_DEVICE_NAME.clone()
+    } else {
+        std.text.from_utf8_lossy(buf.view_of()[0..nul_pos])
+    }
+    let safe_sr = if sr < MIN_SAMPLE_RATE || sr > MAX_SAMPLE_RATE { DEFAULT_SAMPLE_RATE } else { sr }
+    let safe_ch = if ch < MIN_CHANNELS || ch > MAX_CHANNELS { DEFAULT_CHANNELS } else { ch }
+    DeviceInfo { sample_rate: safe_sr, channels: safe_ch, name }
+}
+
+/// Request Mach `THREAD_TIME_CONSTRAINT_POLICY` on the calling thread.
+/// Returns `0` on success, or a negative error / `-kern_return` on failure.
+pub fn set_thread_realtime(
+    period_ns: u64,
+    computation_ns: u64,
+    constraint_ns: u64,
+) -> i32 needs { CoreAudioSys } {
+    CoreAudioSys.set_thread_realtime(period_ns, computation_ns, constraint_ns)
+}
+
+/// Restore Mach `THREAD_STANDARD_POLICY` on the calling thread.
+/// Returns `0` on success, or a negative error / `-kern_return` on failure.
+pub fn revert_thread_standard() -> i32 needs { CoreAudioSys } {
+    CoreAudioSys.revert_thread_standard()
+}
+
+/// Handle wrapper around a generational C11 CoreAudio stream handle.
+///
+/// The owning caller must dispose it explicitly with `CaStream.destroy` (which
+/// is idempotent even across copies because the C11 handle table is generational).
+@derive(Copy, Eq, Show)
+pub struct CaStream {
+    priv raw: u64
+    pub sample_rate: u32
+    pub channels: u32
+    pub capacity_frames: u32
+    pub headless: bool
+}
+
+/// Package-internal empty (closed) `CaStream` placeholder (`raw == 0`).
+pub fn CaStream.empty_placeholder() -> CaStream {
+    CaStream {
+        raw: 0
+        sample_rate: 0
+        channels: 0
+        capacity_frames: 0
+        headless: true
+    }
+}
+
+/// Open a new CoreAudio output stream (or deterministic `headless` stream).
+/// `capacity_frames` is rounded up to a power of two by the C11 shim.
+pub fn CaStream.create(
+    sample_rate: u32,
+    channels: u32,
+    capacity_frames: u32,
+    headless: bool,
+) -> CaStream needs { CoreAudioSys } fails { CaError } {
+    if sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE
+        || channels < MIN_CHANNELS || channels > MAX_CHANNELS
+        || capacity_frames == 0
+    {
+        fail .InvalidArgument
+    }
+    let err: i32 = CA_OK
+    let raw = CoreAudioSys.stream_create(
+        sample_rate,
+        channels,
+        capacity_frames,
+        if headless { 1u32 } else { 0u32 },
+        mut err,
+    )
+    if raw == 0 {
+        fail map_ca_error(err)
+    }
+    let cap: u32 = 0
+    let cap_rc = CoreAudioSys.stream_get_capacity(raw, mut cap)
+    if cap_rc != CA_OK || cap == 0 {
+        CoreAudioSys.stream_destroy(raw)
+        fail map_ca_error(cap_rc)
+    }
+    CaStream { raw, sample_rate, channels, capacity_frames: cap, headless }
+}
+
+/// Return the underlying opaque generational handle (`0` after `destroy`).
+pub fn CaStream.raw_handle(s: CaStream) -> u64 {
+    s.raw
+}
+
+/// Return `true` iff this stream wrapper has not yet been destroyed.
+pub fn CaStream.is_open(s: CaStream) -> bool {
+    s.raw != 0
+}
+
+/// Bind (or clear with `0`) a 4-byte-aligned atomic `u32` event slot matching
+/// `win32_rt_base.Event`. Caller must keep the slot mapped until cleared or
+/// the stream is destroyed.
+pub fn CaStream.set_event_slot(s: CaStream, slot_va: u64) needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    if slot_va != 0 && (slot_va & 3) != 0 { fail .InvalidArgument }
+    check_ca_rc(CoreAudioSys.stream_set_event_slot(s.raw, slot_va))?
+}
+
+/// Start playback on the stream.
+pub fn CaStream.start(s: CaStream) needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    check_ca_rc(CoreAudioSys.stream_start(s.raw))?
+}
+
+/// Stop playback on the stream (idempotent while stopped).
+pub fn CaStream.stop(s: CaStream) needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    check_ca_rc(CoreAudioSys.stream_stop(s.raw))?
+}
+
+/// Reset the ring buffer and `frames_played`/`underruns` counters while stopped.
+/// Fails with `CaError.NotStopped` while the stream is running.
+pub fn CaStream.reset(s: CaStream) needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    check_ca_rc(CoreAudioSys.stream_reset(s.raw))?
+}
+
+/// Number of queued frames currently buffered and not yet consumed.
+pub fn CaStream.padding(s: CaStream) -> u32 needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    let pad: u32 = 0
+    check_ca_rc(CoreAudioSys.stream_get_padding(s.raw, mut pad))?
+    pad
+}
+
+/// Number of free frames currently writable without blocking.
+pub fn CaStream.available(s: CaStream) -> u32 needs { CoreAudioSys } fails { CaError } {
+    let pad = s.padding()?
+    if pad >= s.capacity_frames { 0 } else { s.capacity_frames - pad }
+}
+
+/// Snapshot `frames_played` and `underruns`.
+pub fn CaStream.position(s: CaStream) -> StreamPosition needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    let played: u64 = 0
+    let underruns: u64 = 0
+    check_ca_rc(CoreAudioSys.stream_get_position(s.raw, mut played, mut underruns))?
+    StreamPosition { frames_played: played, underruns }
+}
+
+priv fn checked_sample_count(frames: u32, channels: u32) -> u64 fails { CaError } {
+    try {
+        std.u64.checked_mul(frames.to_u64(), channels.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail .Overflow
+    }
+}
+
+/// Push up to `frames` interleaved `f32` frames into the SPSC ring buffer.
+/// Returns the exact number of frames written.
+pub fn CaStream.write_f32(
+    s: CaStream,
+    interleaved: [f32],
+    frames: u32,
+) -> u32 needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    if frames == 0 { return 0 }
+    let needed = checked_sample_count(frames, s.channels)?
+    if interleaved.len() < needed { fail .BufferTooSmall }
+    let written: u32 = 0
+    check_ca_rc(CoreAudioSys.stream_write_f32(s.raw, interleaved, frames, mut written))?
+    written
+}
+
+/// Push up to `frames` frames of silence (`+0.0f32`) into the SPSC ring buffer.
+pub fn CaStream.write_silence(s: CaStream, frames: u32) needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    if frames == 0 { return }
+    check_ca_rc(CoreAudioSys.stream_write_silence(s.raw, frames))?
+}
+
+/// Deterministically pull `frames` interleaved `f32` frames from a started
+/// `headless` stream, applying volume/mute/underrun zero-fill, incrementing
+/// `frames_played`, and signaling `event_slot_va` if configured.
+/// Returns the number of frames pulled from the ring (before zero-filling underruns).
+pub fn CaStream.pull_headless_f32(
+    s: CaStream,
+    mut out_interleaved: [f32],
+    frames: u32,
+) -> u32 needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    if frames == 0 { return 0 }
+    let needed = checked_sample_count(frames, s.channels)?
+    if out_interleaved.len() < needed { fail .BufferTooSmall }
+    let got: u32 = 0
+    check_ca_rc(CoreAudioSys.stream_pull_headless_f32(s.raw, mut out_interleaved, frames, mut got))?
+    got
+}
+
+/// Set linear volume (clamped to `[0.0, 1.0]`) and mute flag on the stream.
+/// Rejects `NaN` with `CaError.InvalidArgument` without altering prior gain/mute.
+pub fn CaStream.set_volume(s: CaStream, vol: f32, muted: bool) needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    check_ca_rc(CoreAudioSys.stream_set_volume(s.raw, vol, if muted { 1u32 } else { 0u32 }))?
+}
+
+/// Read the current linear volume and mute flag from the stream.
+pub fn CaStream.get_volume(s: CaStream) -> StreamVolume needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    let vol: f32 = 0.0
+    let muted: u32 = 0
+    check_ca_rc(CoreAudioSys.stream_get_volume(s.raw, mut vol, mut muted))?
+    StreamVolume { volume: vol, muted: muted != 0 }
+}
+
+/// Stop, dispose, and free the underlying CoreAudio stream (idempotent).
+pub fn CaStream.destroy(mut s: CaStream) needs { CoreAudioSys } {
+    if s.raw != 0 {
+        let h = s.raw
+        s.raw = 0
+        CoreAudioSys.stream_destroy(h)
+    }
+}

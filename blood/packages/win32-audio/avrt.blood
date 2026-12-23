@@ -1,0 +1,423 @@
+/// Clean-room MIT/Apache-2.0 MMCSS (`avrt.dll`) implementation backed by a
+/// generational `win32_rt_base.HandleTable` and best-effort Mach
+/// `THREAD_TIME_CONSTRAINT_POLICY` (`aspf_ca_set_thread_realtime`).
+///
+/// Avoids legacy Mach precedence policies (which permanently disable Darwin
+/// pthread QoS with `EPERM`), and allocates zero new TLS or global slots
+/// (Win32 `LastError` routes through `win32_rt_base.tls_set_last_error`).
+namespace win32_audio
+
+/// Win32 MMCSS error codes (`winerror.h`).
+pub const ERROR_INVALID_TASK_NAME: u32 = 1550
+pub const ERROR_INVALID_TASK_INDEX: u32 = 1551
+
+/// `AVRT_PRIORITY` enumeration values (`avrt.h`).
+pub const AVRT_PRIORITY_VERYLOW: i32 = -2
+pub const AVRT_PRIORITY_LOW: i32 = -1
+pub const AVRT_PRIORITY_NORMAL: i32 = 0
+pub const AVRT_PRIORITY_HIGH: i32 = 1
+pub const AVRT_PRIORITY_CRITICAL: i32 = 2
+
+/// Default Windows `SystemResponsiveness` percentage (20% reserved for non-MMCSS).
+pub const AVRT_DEFAULT_SYSTEM_RESPONSIVENESS: u32 = 20
+
+/// Default 10 ms period / 7.5 ms computation / 10 ms constraint for audio RT tasks.
+pub const AVRT_RT_PERIOD_NS: u64 = 10_000_000
+pub const AVRT_RT_COMPUTATION_NS: u64 = 7_500_000
+pub const AVRT_RT_CONSTRAINT_NS: u64 = 10_000_000
+
+priv const AVRT_MAX_TASK_NAME_LEN: u64 = 256
+
+/// Scheduling class mapped from a registered Windows MMCSS task name.
+@derive(Copy, Eq, Show)
+pub enum AvrtClass {
+    /// Mach real-time time-constraint thread (`Audio`, `Pro Audio`).
+    Realtime
+    /// Elevated scheduling priority offset (non-RT stock tasks).
+    Boost(i32)
+}
+
+/// Classify a stock Windows MMCSS task name (trimmed, ASCII case-insensitive).
+/// Returns `.None` for unknown task names (`ERROR_INVALID_TASK_NAME`).
+pub fn classify_avrt_task(name: str) -> Option<AvrtClass> {
+    let trimmed = std.text.trim(name)
+    if std.text.eq_ignore_ascii_case(trimmed, "audio")
+        || std.text.eq_ignore_ascii_case(trimmed, "pro audio")
+    {
+        return .Some(.Realtime)
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "capture")
+        || std.text.eq_ignore_ascii_case(trimmed, "distribution")
+        || std.text.eq_ignore_ascii_case(trimmed, "games")
+        || std.text.eq_ignore_ascii_case(trimmed, "playback")
+    {
+        return .Some(.Boost(2))
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "window manager") {
+        return .Some(.Boost(1))
+    }
+    .None
+}
+
+/// Active registration record stored inside `AvrtState`'s generational table.
+@derive(Copy, Eq, Show)
+pub struct AvrtTask {
+    pub owner_tid: u64
+    pub class: AvrtClass
+    pub priority: i32
+    pub task_index: u32
+    pub rt_applied: bool
+}
+
+/// Owned, global-free state for `avrt.dll`.
+pub struct AvrtState {
+    priv tasks: win32_rt_base.HandleTable<AvrtTask>
+    priv live_handles: Vec<u64>
+    priv next_task_index: u32
+    priv rt_enabled: bool
+}
+
+/// Create a fresh `AvrtState` with best-effort Mach RT scheduling enabled.
+pub fn AvrtState.new() -> AvrtState {
+    AvrtState.with_realtime(true)
+}
+
+/// Create a fresh `AvrtState`, optionally disabling Mach RT calls (useful in tests
+/// that wish to avoid mutating the runner thread's kernel scheduling policy).
+pub fn AvrtState.with_realtime(rt_enabled: bool) -> AvrtState {
+    AvrtState {
+        tasks: win32_rt_base.HandleTable.new()
+        live_handles: Vec.new()
+        next_task_index: 1
+        rt_enabled
+    }
+}
+
+/// Number of currently live `avrt.dll` registration handles.
+pub fn AvrtState.active_count(state: AvrtState) -> u64 {
+    state.tasks.handle_count()
+}
+
+/// Inspect a live registration by handle, returning `.None` for invalid/stale handles.
+pub fn AvrtState.get_task(state: AvrtState, handle: u64) -> Option<AvrtTask> {
+    match state.tasks.get(handle) {
+        .Some(v) => .Some(AvrtTask {
+            owner_tid: v.owner_tid
+            class: v.class
+            priority: v.priority
+            task_index: v.task_index
+            rt_applied: v.rt_applied
+        })
+        .None => .None
+    }
+}
+
+priv fn current_thread_id() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0 { 1 } else { tid }
+}
+
+priv fn count_rt_tasks_for_thread(state: AvrtState, tid: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..state.live_handles.len() {
+        let h = state.live_handles[i]
+        if state.tasks.get(h) is .Some(t) {
+            if t.owner_tid == tid && t.rt_applied {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn remove_live_handle(mut handles: Vec<u64>, target: u64) {
+    let i: u64 = 0
+    while i < handles.len() {
+        if handles[i] == target {
+            try {
+                let _ = handles.swap_remove(i)?
+                return
+            } catch {
+                std.NotFound { .. } => return
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn register_task_inner(
+    mut state: AvrtState,
+    task_name: str,
+    requested_index: u32,
+) -> Option<(u64, u32)> needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(class) = classify_avrt_task(task_name) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return .None
+    }
+    if requested_index >= state.next_task_index {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_INDEX)
+        return .None
+    }
+    let assigned_index = if requested_index == 0 {
+        if state.next_task_index == std.u32.MAX {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+            return .None
+        }
+        state.next_task_index
+    } else {
+        requested_index
+    }
+
+    let tid = current_thread_id()
+    let rt_applied = false
+    if (class is .Realtime) && state.rt_enabled {
+        let rc = set_thread_realtime(AVRT_RT_PERIOD_NS, AVRT_RT_COMPUTATION_NS, AVRT_RT_CONSTRAINT_NS)
+        rt_applied = rc == 0
+    }
+
+    let rec = AvrtTask {
+        owner_tid: tid
+        class
+        priority: AVRT_PRIORITY_NORMAL
+        task_index: assigned_index
+        rt_applied
+    }
+    let handle = try {
+        state.tasks.insert(.Other, rec)?
+    } catch {
+        err => {
+            if rt_applied && count_rt_tasks_for_thread(state, tid) == 0 {
+                let _ = revert_thread_standard()
+            }
+            win32_rt_base.tls_set_last_error(err.win32_code())
+            return .None
+        }
+    }
+    if requested_index == 0 {
+        state.next_task_index += 1
+    }
+    state.live_handles.push(handle)
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    .Some((handle, assigned_index))
+}
+
+/// Direct Blood entry point mirroring `AvSetMmThreadCharacteristics`.
+/// Returns a non-zero generational handle on success (updating `task_index` when `0`),
+/// or `0` on failure after setting `LastError`.
+pub fn AvrtState.set_thread_characteristics(
+    mut state: AvrtState,
+    task_name: str,
+    mut task_index: u32,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some((handle, assigned)) = register_task_inner(mut state, task_name, task_index) else {
+        return 0
+    }
+    task_index = assigned
+    handle
+}
+
+/// `avrt!AvSetMmThreadCharacteristicsW(LPCWSTR TaskName, LPDWORD TaskIndex) -> HANDLE`.
+pub fn AvrtState.set_thread_characteristics_w(
+    mut state: AvrtState,
+    task_name_va: u64,
+    task_index_va: u64,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if task_name_va == 0 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    let name = try {
+        win32_rt_base.read_wstr_u16(task_name_va, AVRT_MAX_TASK_NAME_LEN)?
+    } catch {
+        win32_rt_base.StringError.NullPointer => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.Unterminated => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.InvalidUtf8 => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.InvalidUtf16 => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.InsufficientBuffer { .. } => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.Overflow => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.Memory { .. } => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+    }
+    if task_index_va == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let requested = port_guest_mem.GuestMemSys.rd_u32(task_index_va)
+    let .Some((handle, assigned)) = register_task_inner(mut state, name, requested) else {
+        return 0
+    }
+    if requested == 0 {
+        port_guest_mem.GuestMemSys.wr_u32(task_index_va, assigned)
+    }
+    handle
+}
+
+/// `avrt!AvSetMmThreadCharacteristicsA(LPCSTR TaskName, LPDWORD TaskIndex) -> HANDLE`.
+pub fn AvrtState.set_thread_characteristics_a(
+    mut state: AvrtState,
+    task_name_va: u64,
+    task_index_va: u64,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if task_name_va == 0 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    let name = try {
+        win32_rt_base.read_cstr_u8(task_name_va, AVRT_MAX_TASK_NAME_LEN)?
+    } catch {
+        win32_rt_base.StringError.NullPointer => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.Unterminated => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.InvalidUtf8 => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.InvalidUtf16 => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.InsufficientBuffer { .. } => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.Overflow => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+        win32_rt_base.StringError.Memory { .. } => {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+            return 0
+        }
+    }
+    if task_index_va == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let requested = port_guest_mem.GuestMemSys.rd_u32(task_index_va)
+    let .Some((handle, assigned)) = register_task_inner(mut state, name, requested) else {
+        return 0
+    }
+    if requested == 0 {
+        port_guest_mem.GuestMemSys.wr_u32(task_index_va, assigned)
+    }
+    handle
+}
+
+/// `avrt!AvRevertMmThreadCharacteristics(HANDLE AvrtHandle) -> BOOL`.
+/// Only the owning thread may revert a registration; stale/forged handles fail
+/// with `ERROR_INVALID_HANDLE`.
+pub fn AvrtState.revert_thread_characteristics(
+    mut state: AvrtState,
+    handle: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let tid = current_thread_id()
+    let .Some(existing) = state.get_task(handle) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if existing.owner_tid != tid {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let closed = try {
+        state.tasks.close(handle)?
+    } catch {
+        err => {
+            win32_rt_base.tls_set_last_error(err.win32_code())
+            return win32_abi_core.FALSE
+        }
+    }
+    remove_live_handle(mut state.live_handles, handle)
+    match closed {
+        .Destroyed { value, .. } => {
+            if value.rt_applied && count_rt_tasks_for_thread(state, tid) == 0 {
+                let _ = revert_thread_standard()
+            }
+        }
+        .Released { .. } => {}
+    }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
+}
+
+/// `avrt!AvSetMmThreadPriority(HANDLE AvrtHandle, AVRT_PRIORITY Priority) -> BOOL`.
+pub fn AvrtState.set_thread_priority(
+    mut state: AvrtState,
+    handle: u64,
+    priority: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if priority < AVRT_PRIORITY_VERYLOW || priority > AVRT_PRIORITY_CRITICAL {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let updated = state.tasks.get_mut(handle, |mut task| {
+        task.priority = priority
+    })
+    if updated.is_none() {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
+}
+
+/// `avrt!AvQuerySystemResponsiveness(HANDLE AvrtHandle, PULONG SystemResponsivenessValue) -> BOOL`.
+pub fn AvrtState.query_system_responsiveness(
+    state: AvrtState,
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    if !state.tasks.is_live(handle) {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, AVRT_DEFAULT_SYSTEM_RESPONSIVENESS)
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
+}
+
+/// Close all remaining `avrt.dll` registrations and restore standard scheduling
+/// on the calling thread if it still held any active RT registration.
+pub fn AvrtState.destroy(mut state: AvrtState) needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let tid = current_thread_id()
+    let revert_self = false
+    while state.live_handles.try_pop() is .Some(h) {
+        if (try state.tasks.close(h)) is .Ok(.Destroyed { value, .. }) {
+            if value.owner_tid == tid && value.rt_applied {
+                revert_self = true
+            }
+        }
+    }
+    if revert_self {
+        let _ = revert_thread_standard()
+    }
+}

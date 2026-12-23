@@ -1,0 +1,941 @@
+namespace win32_audio
+
+// Strictly headless deterministic unit tests for `win32_audio`.
+// No hardware audio output device is ever opened or started here.
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys, std.test.Asserts } {
+    let sz = port_guest_mem.page_size()
+    assert sz >= 4096
+    let va = match (try port_guest_mem.vm_alloc(0, sz, port_guest_mem.PROT_RW, false)) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+    assert va != 0
+    (va, sz)
+}
+
+priv fn free_page(va: u64, sz: u64) needs { port_guest_mem.GuestMemSys, std.test.Asserts } {
+    assert (try port_guest_mem.vm_free(va, sz)) is .Ok(())
+}
+
+priv fn must_ok_u64(res: Result<u64, win32_abi_core.HResult>) -> u64 needs { std.test.Asserts } {
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn must_ok_u32(res: Result<u32, win32_abi_core.HResult>) -> u32 needs { std.test.Asserts } {
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn must_err_hr<T>(res: Result<T, win32_abi_core.HResult>, expected: i32) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(hr) => assert hr.raw == expected
+    }
+}
+
+priv fn must_err_fmt<T>(res: Result<T, FormatError>) needs { std.test.Asserts } {
+    assert res is .Err(_)
+}
+
+priv fn make_wfx_fmt(sample: SampleType, rate: u32, ch: u16, ext: bool) -> WaveFormat needs { std.test.Asserts } {
+    match (try WaveFormat.new(sample, rate, ch, ext)) {
+        .Ok(f) => f
+        .Err(_) => {
+            assert false
+            WaveFormat.default_mix()
+        }
+    }
+}
+
+test "abi version and audclnt hresult hex values match windows sdk" {
+    assert abi_version() == ABI_VERSION
+    assert ABI_VERSION == 1
+    assert E_NOTFOUND.cast_unsigned() == 0x8007_0490u32
+    assert STG_E_ACCESSDENIED.cast_unsigned() == 0x8003_0005u32
+    assert AUDCLNT_E_NOT_INITIALIZED.cast_unsigned() == 0x8889_0001u32
+    assert AUDCLNT_E_ALREADY_INITIALIZED.cast_unsigned() == 0x8889_0002u32
+    assert AUDCLNT_E_WRONG_ENDPOINT_TYPE.cast_unsigned() == 0x8889_0003u32
+    assert AUDCLNT_E_DEVICE_INVALIDATED.cast_unsigned() == 0x8889_0004u32
+    assert AUDCLNT_E_NOT_STOPPED.cast_unsigned() == 0x8889_0005u32
+    assert AUDCLNT_E_BUFFER_TOO_LARGE.cast_unsigned() == 0x8889_0006u32
+    assert AUDCLNT_E_OUT_OF_ORDER.cast_unsigned() == 0x8889_0007u32
+    assert AUDCLNT_E_UNSUPPORTED_FORMAT.cast_unsigned() == 0x8889_0008u32
+    assert AUDCLNT_E_INVALID_SIZE.cast_unsigned() == 0x8889_0009u32
+    assert AUDCLNT_E_DEVICE_IN_USE.cast_unsigned() == 0x8889_000Au32
+    assert AUDCLNT_E_BUFFER_OPERATION_PENDING.cast_unsigned() == 0x8889_000Bu32
+    assert AUDCLNT_E_THREAD_NOT_REGISTERED.cast_unsigned() == 0x8889_000Cu32
+    assert AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED.cast_unsigned() == 0x8889_000Eu32
+    assert AUDCLNT_E_ENDPOINT_CREATE_FAILED.cast_unsigned() == 0x8889_000Fu32
+    assert AUDCLNT_E_SERVICE_NOT_RUNNING.cast_unsigned() == 0x8889_0010u32
+    assert AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED.cast_unsigned() == 0x8889_0011u32
+    assert AUDCLNT_E_EXCLUSIVE_MODE_ONLY.cast_unsigned() == 0x8889_0012u32
+    assert AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL.cast_unsigned() == 0x8889_0013u32
+    assert AUDCLNT_E_EVENTHANDLE_NOT_SET.cast_unsigned() == 0x8889_0014u32
+    assert AUDCLNT_E_INCORRECT_BUFFER_SIZE.cast_unsigned() == 0x8889_0015u32
+    assert AUDCLNT_E_BUFFER_SIZE_ERROR.cast_unsigned() == 0x8889_0016u32
+    assert AUDCLNT_E_CPUUSAGE_EXCEEDED.cast_unsigned() == 0x8889_0017u32
+    assert AUDCLNT_E_INVALID_DEVICE_PERIOD.cast_unsigned() == 0x8889_0020u32
+    assert AUDCLNT_E_INVALID_STREAM_FLAG.cast_unsigned() == 0x8889_0021u32
+    assert AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE.cast_unsigned() == 0x8889_0022u32
+    assert AUDCLNT_S_BUFFER_EMPTY == 0x0889_0001
+    assert AUDCLNT_S_POSITION_STALLED == 0x0889_0003
+
+    let cb = CLSID_MMDeviceEnumerator.to_le_bytes()
+    assert cb[0] == 0x95u8 && cb[1] == 0x03u8 && cb[2] == 0xDEu8 && cb[3] == 0xBCu8
+    assert cb[4] == 0x2Fu8 && cb[5] == 0xE5u8 && cb[6] == 0x7Cu8 && cb[7] == 0x46u8
+    assert cb[8] == 0x8Eu8 && cb[15] == 0x2Eu8
+    assert AudioDeviceEnumerator.supports_interface(IID_IUnknown)
+    assert AudioDeviceEnumerator.supports_interface(IID_IMMDeviceEnumerator)
+    assert !AudioDeviceEnumerator.supports_interface(IID_IAudioClient)
+    assert AudioDevice.supports_interface(IID_IMMDevice)
+    assert AudioClient.supports_interface(IID_IAudioClient)
+    assert AudioClient.supports_interface(IID_IAudioClient3)
+    assert AudioClient.supports_service(IID_IAudioRenderClient)
+    assert AudioClient.supports_service(IID_IAudioClock)
+    assert AudioClient.supports_service(IID_ISimpleAudioVolume)
+    assert !AudioClient.supports_service(IID_IMMDeviceEnumerator)
+}
+
+test "waveformat and waveformatextensible unaligned guest roundtrip and validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, sz) = alloc_page()
+        assert (try port_guest_mem.fill(page, 0xA5u8, 128)) is .Ok(())
+        let unaligned = page + 1
+
+        // 40-byte WAVEFORMATEXTENSIBLE float 5.1 round-trip
+        let mix6 = WaveFormat.float_mix(48_000, 6, KSAUDIO_SPEAKER_5POINT1)
+        let written = match (try mix6.write_guest(unaligned, 64)) {
+            .Ok(n) => n
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        assert written == WAVEFORMATEXTENSIBLE_SIZE
+        assert (try port_guest_mem.rd_u8(page)) == .Ok(0xA5u8)
+        assert (try port_guest_mem.rd_u8(unaligned + 40)) == .Ok(0xA5u8)
+
+        let decoded = match (try WaveFormat.read_guest(unaligned)) {
+            .Ok(f) => f
+            .Err(_) => {
+                assert false
+                WaveFormat.default_mix()
+            }
+        }
+        assert decoded == mix6
+        assert decoded.extensible
+        assert decoded.block_align == 24
+        assert decoded.avg_bytes_per_sec == 48_000 * 24
+        assert decoded.channel_mask == KSAUDIO_SPEAKER_5POINT1
+
+        // valid_bits == 0 inside WAVEFORMATEXTENSIBLE defaults to wBitsPerSample
+        assert (try port_guest_mem.wr_u16(unaligned + WFXE_OFF_VALID_BITS, 0)) is .Ok(())
+        let dec_vb = match (try WaveFormat.read_guest(unaligned)) {
+            .Ok(f) => f
+            .Err(_) => {
+                assert false
+                WaveFormat.default_mix()
+            }
+        }
+        assert dec_vb.valid_bits == 32
+
+        // 18-byte WAVEFORMATEX PCM16 round-trip
+        let pcm16 = make_wfx_fmt(.I16, 44_100, 2, false)
+        assert (try pcm16.write_guest(unaligned + 64, 32)) == .Ok(WAVEFORMATEX_SIZE)
+        assert (try WaveFormat.read_guest(unaligned + 64)) == .Ok(pcm16)
+
+        // Legacy 16-byte PCMWAVEFORMAT write
+        assert (try pcm16.write_guest(unaligned + 64, 16)) == .Ok(PCMWAVEFORMAT_SIZE)
+
+        // Buffer too small / null / address overflow
+        must_err_fmt(try mix6.write_guest(unaligned, 39))
+        must_err_fmt(try mix6.write_guest(0, 40))
+        must_err_fmt(try WaveFormat.read_guest(0))
+        must_err_fmt(try WaveFormat.read_guest(std.u64.MAX - 4))
+
+        // Invalid extensible cbSize < 22
+        assert (try mix6.write_extensible_guest(unaligned)) is .Ok(())
+        assert (try port_guest_mem.wr_u16(unaligned + WFX_OFF_CB_SIZE, 20)) is .Ok(())
+        must_err_fmt(try WaveFormat.read_guest(unaligned))
+
+        // Unknown subformat GUID
+        assert (try mix6.write_extensible_guest(unaligned)) is .Ok(())
+        assert (try write_guid_guest(unaligned + WFXE_OFF_SUBFORMAT, IID_IUnknown)) is .Ok(())
+        must_err_fmt(try WaveFormat.read_guest(unaligned))
+
+        // Bad blockAlign
+        assert (try mix6.write_extensible_guest(unaligned)) is .Ok(())
+        assert (try port_guest_mem.wr_u16(unaligned + WFX_OFF_BLOCK_ALIGN, 12)) is .Ok(())
+        must_err_fmt(try WaveFormat.read_guest(unaligned))
+
+        // valid_bits > container bits
+        assert (try mix6.write_extensible_guest(unaligned)) is .Ok(())
+        assert (try port_guest_mem.wr_u16(unaligned + WFXE_OFF_VALID_BITS, 40)) is .Ok(())
+        must_err_fmt(try WaveFormat.read_guest(unaligned))
+
+        // Out-of-range channels / sample rate
+        must_err_fmt(try WaveFormat.new(.F32, 48_000, 0, true))
+        must_err_fmt(try WaveFormat.new(.F32, 48_000, 33, true))
+        must_err_fmt(try WaveFormat.new(.F32, 999, 2, true))
+        must_err_fmt(try WaveFormat.new(.F32, 768_001, 2, true))
+
+        // Mismatched non-zero nAvgBytesPerSec
+        assert (try mix6.write_extensible_guest(unaligned)) is .Ok(())
+        assert (try port_guest_mem.wr_u32(unaligned + WFX_OFF_AVG_BYTES_PER_SEC, 1234)) is .Ok(())
+        must_err_fmt(try WaveFormat.read_guest(unaligned))
+
+        // Zero nAvgBytesPerSec accepted and normalized
+        assert (try port_guest_mem.wr_u32(unaligned + WFX_OFF_AVG_BYTES_PER_SEC, 0)) is .Ok(())
+        assert (try WaveFormat.read_guest(unaligned)) == .Ok(mix6)
+
+        free_page(page, sz)
+    }
+}
+
+test "pcm and ieee float conversions handle extremes masking and non-finite inputs" {
+    // PCM16
+    let raw16: [u8; 8] = [
+        0x00, 0x00, // 0
+        0x00, 0x40, // +16384 -> +0.5
+        0x00, 0x80, // -32768 -> -1.0
+        0xFF, 0x7F, // +32767 -> ~+1.0
+    ]
+    let out: Vec<f32> = Vec.new()
+    assert convert_pcm16_to_f32(raw16, mut out) == 4
+    assert out.len() == 4
+    assert approx_eq(out[0], 0.0, 1e-6)
+    assert approx_eq(out[1], 0.5, 1e-6)
+    assert approx_eq(out[2], -1.0, 1e-6)
+    assert approx_eq(out[3], 32767.0 / 32768.0, 1e-6)
+
+    // PCM24 packed signed LE
+    let raw24: [u8; 9] = [
+        0x00, 0x00, 0x00, // 0
+        0x00, 0x00, 0x40, // +0.5
+        0x00, 0x00, 0x80, // -1.0
+    ]
+    assert convert_pcm24_to_f32(raw24, mut out) == 3
+    assert approx_eq(out[0], 0.0, 1e-6)
+    assert approx_eq(out[1], 0.5, 1e-6)
+    assert approx_eq(out[2], -1.0, 1e-6)
+
+    // PCM32 with 24-in-32 LSB noise masking
+    let raw32: [u8; 8] = [
+        0xFF, 0x00, 0x00, 0x00, // low 8 bits must be masked off for valid_bits = 24
+        0x00, 0x00, 0x00, 0xC0, // -0.5
+    ]
+    assert convert_pcm32_to_f32(raw32, 24, mut out) == 2
+    assert approx_eq(out[0], 0.0, 1e-9)
+    assert approx_eq(out[1], -0.5, 1e-6)
+
+    // U8 & F32 non-finite sanitization
+    let raw_u8: [u8; 3] = [0, 128, 192]
+    assert (try convert_samples_to_f32(.U8, 8, raw_u8, 3, mut out)) is .Ok(())
+    assert approx_eq(out[0], -1.0, 1e-6)
+    assert approx_eq(out[1], 0.0, 1e-6)
+    assert approx_eq(out[2], 0.5, 1e-6)
+
+    let raw_f32: [u8; 12] = [0; 12]
+    std.bytes.store_u32_le_slice(mut raw_f32, 0, std.f32.to_bits(0.25))
+    std.bytes.store_u32_le_slice(mut raw_f32, 4, std.f32.to_bits(std.f32.NAN))
+    std.bytes.store_u32_le_slice(mut raw_f32, 8, std.f32.to_bits(std.f32.INFINITY))
+    assert (try convert_samples_to_f32(.F32, 32, raw_f32, 3, mut out)) is .Ok(())
+    assert approx_eq(out[0], 0.25, 1e-6)
+    assert out[1] == 0.0
+    assert out[2] == 0.0
+
+    assert f32_to_pcm_i16(std.f32.NAN) == 0
+    assert f32_to_pcm_i16(2.0) == 32767
+    assert f32_to_pcm_i16(-2.0) == -32768
+    assert f32_to_pcm_i16(0.5) == 16384
+
+    // Ceiling division for frames_for_hns
+    assert (try frames_for_hns(0, 48_000)) == .Ok(0)
+    assert (try frames_for_hns(-100, 48_000)) == .Ok(0)
+    assert (try frames_for_hns(100_000, 48_000)) == .Ok(480)
+    assert (try frames_for_hns(1, 48_000)) == .Ok(1)
+}
+
+test "spsc ring wrap-around padding underrun and event slot atomic wakeup" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        // Invalid creation bounds / overflow
+        assert (try CaStream.create(48_000, 2, 0, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create(48_000, 0, 16, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create(500, 2, 16, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create(48_000, 2, MAX_RING_FRAMES + 1, true)) is .Err(.Overflow)
+
+        // Requested 5 frames rounds up to 8 (power of two)
+        let s = match (try CaStream.create(48_000, 2, 5, true)) {
+            .Ok(st) => st
+            .Err(_) => {
+                assert false
+                CaStream.empty_placeholder()
+            }
+        }
+        assert s.capacity_frames == 8
+        assert (try s.padding()) == .Ok(0)
+        assert (try s.available()) == .Ok(8)
+
+        // Event slot alignment & win32_rt_base.Event integration
+        let (page, sz) = alloc_page()
+        assert (try s.set_event_slot(page + 1)) is .Err(.InvalidArgument)
+        assert (try s.set_event_slot(page + 2)) is .Err(.InvalidArgument)
+        assert (try s.set_event_slot(page + 3)) is .Err(.InvalidArgument)
+        let ev = match (try win32_rt_base.Event.init_at(page, .Auto, false)) {
+            .Ok(e) => e
+            .Err(_) => {
+                assert false
+                win32_rt_base.Event { addr: 0, reset_mode: .Auto }
+            }
+        }
+        assert (try s.set_event_slot(page)) is .Ok(())
+        assert (try ev.is_signaled()) == .Ok(false)
+
+        // Write 6 stereo frames while stopped
+        let chunk1: [f32; 12] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+        assert (try s.write_f32(chunk1, 6)) == .Ok(6)
+        assert (try s.padding()) == .Ok(6)
+        assert (try s.available()) == .Ok(2)
+
+        // Pull while stopped rejected
+        let out: [f32; 20] = [99.0; 20]
+        assert (try s.pull_headless_f32(mut out, 4)) is .Err(.NotStarted)
+
+        // Start & pull 4 frames (leaves 2 queued at indices 4..6)
+        assert (try s.start()) is .Ok(())
+        assert (try s.pull_headless_f32(mut out, 4)) == .Ok(4)
+        assert approx_eq(out[0], 1.0, 1e-6)
+        assert approx_eq(out[7], 8.0, 1e-6)
+        assert (try s.padding()) == .Ok(2)
+        // Event signaled atomically by pull
+        assert (try ev.is_signaled()) == .Ok(true)
+        assert (try ev.try_wait()) == .Ok(true)
+        assert (try ev.is_signaled()) == .Ok(false)
+
+        // Reset while running rejected
+        assert (try s.reset()) is .Err(.NotStopped)
+
+        // Write 6 frames wrapping across boundary (indices 6,7,0,1,2,3); asking for 8 clamps to 6
+        let chunk2: [f32; 16] = [
+            13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0,
+            21.0, 22.0, 23.0, 24.0, 99.0, 99.0, 99.0, 99.0,
+        ]
+        assert (try s.write_f32(chunk2, 8)) == .Ok(6)
+        assert (try s.padding()) == .Ok(8)
+        assert (try s.available()) == .Ok(0)
+
+        // Pull 10 frames: 8 valid + 2 underrun silence frames
+        for i in 0u64..20u64 { out[i] = -7.0 }
+        assert (try s.pull_headless_f32(mut out, 10)) == .Ok(8)
+        assert approx_eq(out[0], 9.0, 1e-6)
+        assert approx_eq(out[15], 24.0, 1e-6)
+        assert out[16] == 0.0 && out[17] == 0.0 && out[18] == 0.0 && out[19] == 0.0
+        assert (try ev.try_wait()) == .Ok(true)
+
+        let pos = match (try s.position()) {
+            .Ok(p) => p
+            .Err(_) => {
+                assert false
+                StreamPosition { frames_played: 0, underruns: 0 }
+            }
+        }
+        assert pos.frames_played == 14
+        assert pos.underruns == 2
+
+        // Stop and reset clears ring and counters
+        assert (try s.write_silence(3)) is .Ok(())
+        assert (try s.padding()) == .Ok(3)
+        assert (try s.stop()) is .Ok(())
+        assert (try s.reset()) is .Ok(())
+        assert (try s.padding()) == .Ok(0)
+        assert (try s.position()) == .Ok(StreamPosition { frames_played: 0, underruns: 0 })
+
+        // Short slice guard
+        let tiny: [f32; 2] = [0.0; 2]
+        assert (try s.write_f32(tiny, 2)) is .Err(.BufferTooSmall)
+
+        assert (try s.set_event_slot(0)) is .Ok(())
+        s.destroy()
+        s.destroy() // idempotent
+        free_page(page, sz)
+    }
+}
+
+test "audio client state machine and all audclnt error paths" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let (page, sz) = alloc_page()
+        let mix = WaveFormat.default_mix()
+        let client = AudioClient.new_render_headless(48_000, 2)
+        assert client.state() == .Uninitialized
+
+        // Pre-init queries that succeed vs AUDCLNT_E_NOT_INITIALIZED
+        assert client.get_mix_format() == mix
+        assert client.get_device_period() == (DEFAULT_DEVICE_PERIOD_HNS, MIN_DEVICE_PERIOD_HNS)
+        must_err_hr(try client.get_buffer_size(), AUDCLNT_E_NOT_INITIALIZED)
+        must_err_hr(try client.get_stream_latency(), AUDCLNT_E_NOT_INITIALIZED)
+        must_err_hr(try client.get_current_padding(), AUDCLNT_E_NOT_INITIALIZED)
+        assert client.set_event_handle(page) == AUDCLNT_E_NOT_INITIALIZED
+        assert client.start() == AUDCLNT_E_NOT_INITIALIZED
+        assert client.stop() == AUDCLNT_E_NOT_INITIALIZED
+        assert client.reset() == AUDCLNT_E_NOT_INITIALIZED
+        must_err_hr(try client.get_buffer(16), AUDCLNT_E_NOT_INITIALIZED)
+        assert client.release_buffer(0, 0) == AUDCLNT_E_NOT_INITIALIZED
+        must_err_hr(try AudioClock.get_frequency(client), AUDCLNT_E_NOT_INITIALIZED)
+        must_err_hr(try AudioClock.get_position(client), AUDCLNT_E_NOT_INITIALIZED)
+        assert SimpleAudioVolume.set_master_volume(mut client, 0.5, port_bytes.Guid.nil()) == AUDCLNT_E_NOT_INITIALIZED
+
+        // IsFormatSupported (exact, closest match at unaligned VA, exclusive rejected, null)
+        let bad_rate = make_wfx_fmt(.F32, 44_100, 2, true)
+        assert client.is_format_supported(AUDCLNT_SHAREMODE_SHARED, mix) == .Exact
+        assert client.is_format_supported(AUDCLNT_SHAREMODE_SHARED, bad_rate) == .Closest(mix)
+        assert client.is_format_supported(AUDCLNT_SHAREMODE_EXCLUSIVE, mix)
+            == .Unsupported(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)
+        let fmt_va = page + 1
+        let closest_va = page + 65
+        assert (try bad_rate.write_extensible_guest(fmt_va)) is .Ok(())
+        assert client.is_format_supported_guest(AUDCLNT_SHAREMODE_SHARED, fmt_va, 0, 40) == win32_abi_core.E_POINTER
+        assert client.is_format_supported_guest(AUDCLNT_SHAREMODE_SHARED, 0, closest_va, 40) == win32_abi_core.E_POINTER
+        assert client.is_format_supported_guest(AUDCLNT_SHAREMODE_SHARED, fmt_va, closest_va, 40) == win32_abi_core.S_FALSE
+        assert (try WaveFormat.read_guest(closest_va)) == .Ok(mix)
+
+        // Initialize negative checks
+        let nil = port_bytes.Guid.nil()
+        assert client.initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 100_000, 0, mix, nil)
+            == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
+        assert client.initialize(99, 0, 100_000, 0, mix, nil) == win32_abi_core.E_INVALIDARG
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, 0x1, 100_000, 0, mix, nil)
+            == AUDCLNT_E_INVALID_STREAM_FLAG
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 100_000, 0, mix, nil)
+            == win32_abi_core.E_NOTIMPL
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, -1, 0, mix, nil) == win32_abi_core.E_INVALIDARG
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 100_000, mix, nil)
+            == AUDCLNT_E_INVALID_DEVICE_PERIOD
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, MAX_BUFFER_DURATION_HNS + 1, 0, mix, nil)
+            == AUDCLNT_E_BUFFER_SIZE_ERROR
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, bad_rate, nil)
+            == AUDCLNT_E_UNSUPPORTED_FORMAT
+
+        // Capture endpoint rejected with AUDCLNT_E_WRONG_ENDPOINT_TYPE
+        let cap_dev = AudioDevice.from_info(
+            DeviceInfo { sample_rate: 48_000, channels: 2, name: "Mic" },
+            DATA_FLOW_CAPTURE,
+            "cap-0",
+        )
+        let cap_client = AudioClient.new(cap_dev, true)
+        assert cap_client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, mix, nil)
+            == AUDCLNT_E_WRONG_ENDPOINT_TYPE
+        cap_client.close()
+
+        // Initialize non-event client rejects SetEventHandle
+        let no_ev = AudioClient.new_render_headless(48_000, 2)
+        assert no_ev.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, mix, nil) == win32_abi_core.S_OK
+        assert no_ev.set_event_handle(page) == AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED
+        no_ev.close()
+
+        // Initialize event-driven shared client
+        assert client.initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            100_000,
+            0,
+            mix,
+            IID_IAudioClient,
+        ) == win32_abi_core.S_OK
+        assert client.state() == .Initialized
+        assert client.session_guid() == IID_IAudioClient
+        let buf_sz = must_ok_u32(try client.get_buffer_size())
+        assert buf_sz == 512 // ceil(10ms * 48kHz) = 480 -> next pow2 = 512
+        assert (try client.get_stream_latency()) == .Ok(DEFAULT_DEVICE_PERIOD_HNS)
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, mix, nil)
+            == AUDCLNT_E_ALREADY_INITIALIZED
+
+        // Start before SetEventHandle -> AUDCLNT_E_EVENTHANDLE_NOT_SET
+        assert client.start() == AUDCLNT_E_EVENTHANDLE_NOT_SET
+        assert client.set_event_handle(0) == win32_abi_core.E_INVALIDARG
+        assert client.set_event_handle(page + 2) == win32_abi_core.E_INVALIDARG
+        let ev_slot = page + 256
+        let _ = try win32_rt_base.Event.init_at(ev_slot, .Auto, false)
+        assert client.set_event_handle(ev_slot) == win32_abi_core.S_OK
+        assert client.event_slot_va() == ev_slot
+        assert client.stop() == win32_abi_core.S_FALSE
+
+        // GetBuffer / ReleaseBuffer error matrix
+        assert client.release_buffer(0, 0) == AUDCLNT_E_OUT_OF_ORDER
+        must_err_hr(try client.get_buffer(buf_sz + 1), AUDCLNT_E_BUFFER_TOO_LARGE)
+        assert must_ok_u64(try client.get_buffer(0)) == 0
+        must_err_hr(try client.get_buffer(1), AUDCLNT_E_BUFFER_OPERATION_PENDING)
+        assert client.release_buffer(0, 0) == win32_abi_core.S_OK
+
+        let staging = must_ok_u64(try client.get_buffer(4))
+        assert staging != 0
+        must_err_hr(try client.get_buffer(1), AUDCLNT_E_BUFFER_OPERATION_PENDING)
+        assert client.reset() == AUDCLNT_E_BUFFER_OPERATION_PENDING
+        assert client.release_buffer(5, 0) == AUDCLNT_E_INVALID_SIZE
+        assert client.release_buffer(4, 0x10) == win32_abi_core.E_INVALIDARG
+
+        // Write non-zero floats into staging, then release with SILENT flag
+        for i in 0u64..8u64 {
+            assert (try port_guest_mem.wr_f32(staging + i * 4, 0.75)) is .Ok(())
+        }
+        assert client.release_buffer(4, AUDCLNT_BUFFERFLAGS_SILENT) == win32_abi_core.S_OK
+        assert must_ok_u32(try client.get_current_padding()) == 4
+
+        // Start, double-start, reset-while-running, set_event-while-running
+        assert client.start() == win32_abi_core.S_OK
+        assert client.state() == .Running
+        assert client.start() == AUDCLNT_E_NOT_STOPPED
+        assert client.reset() == AUDCLNT_E_NOT_STOPPED
+        assert client.set_event_handle(ev_slot) == AUDCLNT_E_NOT_STOPPED
+
+        let pulled: [f32; 8] = [1.0; 8]
+        assert must_ok_u32(try client.pull_headless_f32(mut pulled, 4)) == 4
+        for i in 0u64..8u64 {
+            assert pulled[i] == 0.0
+        }
+
+        // Stop -> Reset -> Invalidate -> Close
+        assert client.stop() == win32_abi_core.S_OK
+        assert client.state() == .Stopped
+        assert client.reset() == win32_abi_core.S_OK
+        client.invalidate()
+        assert client.start() == AUDCLNT_E_DEVICE_INVALIDATED
+        client.close()
+        assert client.state() == .Closed
+        client.close()
+        free_page(page, sz)
+    }
+}
+
+test "pcm16 render clock position and simple audio volume with mute and nan" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let (page, sz) = alloc_page()
+        let pcm16 = make_wfx_fmt(.I16, 48_000, 2, false)
+        let client = AudioClient.new_render_headless(48_000, 2)
+        assert client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, pcm16, port_bytes.Guid.nil())
+            == win32_abi_core.S_OK
+        assert client.start() == win32_abi_core.S_OK
+
+        // Submit 2 stereo PCM16 frames: (+0.5, -1.0), (+1.0~32767, +0.25)
+        let va = must_ok_u64(try client.get_buffer(2))
+        assert (try port_guest_mem.wr_u16(va + 0, 16384u16)) is .Ok(())
+        assert (try port_guest_mem.wr_u16(va + 2, 0x8000u16)) is .Ok(())
+        assert (try port_guest_mem.wr_u16(va + 4, 32767u16)) is .Ok(())
+        assert (try port_guest_mem.wr_u16(va + 6, 8192u16)) is .Ok(())
+        assert client.release_buffer(2, 0) == win32_abi_core.S_OK
+
+        // SimpleAudioVolume: reject NaN, Inf, < 0, > 1; accept 0.5
+        let nil = port_bytes.Guid.nil()
+        assert SimpleAudioVolume.set_master_volume(mut client, 0.5, nil) == win32_abi_core.S_OK
+        assert SimpleAudioVolume.set_master_volume(mut client, std.f32.NAN, nil) == win32_abi_core.E_INVALIDARG
+        assert SimpleAudioVolume.set_master_volume(mut client, std.f32.INFINITY, nil) == win32_abi_core.E_INVALIDARG
+        assert SimpleAudioVolume.set_master_volume(mut client, -0.01, nil) == win32_abi_core.E_INVALIDARG
+        assert SimpleAudioVolume.set_master_volume(mut client, 1.01, nil) == win32_abi_core.E_INVALIDARG
+        assert SimpleAudioVolume.get_master_volume_guest(client, 0) == win32_abi_core.E_POINTER
+        assert SimpleAudioVolume.get_master_volume_guest(client, page + 1) == win32_abi_core.S_OK
+        assert approx_eq(match (try port_guest_mem.rd_f32(page + 1)) { .Ok(v) => v, .Err(_) => -1.0 }, 0.5, 1e-6)
+
+        // Pull 1 frame scaled by 0.5
+        let out: [f32; 4] = [0.0; 4]
+        assert must_ok_u32(try client.pull_headless_f32(mut out, 1)) == 1
+        assert approx_eq(out[0], 0.25, 1e-5)
+        assert approx_eq(out[1], -0.5, 1e-5)
+
+        // Mute and pull 2nd frame -> exact silence
+        assert SimpleAudioVolume.set_mute(mut client, true, nil) == win32_abi_core.S_OK
+        assert (try SimpleAudioVolume.get_mute(client)) == .Ok(true)
+        assert SimpleAudioVolume.get_mute_guest(client, 0) == win32_abi_core.E_POINTER
+        assert SimpleAudioVolume.get_mute_guest(client, page + 17) == win32_abi_core.S_OK
+        assert (try port_guest_mem.rd_u32(page + 17)) == .Ok(1u32)
+        assert must_ok_u32(try client.pull_headless_f32(mut out, 1)) == 1
+        assert out[0] == 0.0 && out[1] == 0.0
+
+        // AudioClock frequency and position (bytes/sec and bytes)
+        let freq = must_ok_u64(try AudioClock.get_frequency(client))
+        assert freq == 48_000u64 * 4u64
+        let cp = match (try AudioClock.get_position(client)) {
+            .Ok(p) => p
+            .Err(_) => {
+                assert false
+                ClockPosition { position: 0, qpc_position_hns: 0, frames_played: 0, underruns: 0 }
+            }
+        }
+        assert cp.frames_played == 2
+        assert cp.position == 8
+        assert cp.underruns == 0
+        assert AudioClock.get_position_guest(client, 0, page) == win32_abi_core.E_POINTER
+        assert AudioClock.get_position_guest(client, page + 33, page + 49) == win32_abi_core.S_OK
+        assert (try port_guest_mem.rd_u64(page + 33)) == .Ok(8u64)
+
+        // C11 CaStream.set_volume clamping and NaN rejection
+        let raw_s = match (try CaStream.create(48_000, 1, 16, true)) {
+            .Ok(st) => st
+            .Err(_) => {
+                assert false
+                CaStream.empty_placeholder()
+            }
+        }
+        assert (try raw_s.set_volume(-2.5, false)) is .Ok(())
+        let v0 = match (try raw_s.get_volume()) { .Ok(v) => v, .Err(_) => StreamVolume { volume: -1.0, muted: true } }
+        assert v0.volume == 0.0 && !v0.muted
+        assert (try raw_s.set_volume(3.5, true)) is .Ok(())
+        let v1 = match (try raw_s.get_volume()) { .Ok(v) => v, .Err(_) => StreamVolume { volume: -1.0, muted: false } }
+        assert v1.volume == 1.0 && v1.muted
+        assert (try raw_s.set_volume(std.f32.NAN, false)) is .Err(.InvalidArgument)
+        let v2 = match (try raw_s.get_volume()) { .Ok(v) => v, .Err(_) => StreamVolume { volume: -1.0, muted: false } }
+        assert v2.volume == 1.0 && v2.muted
+        raw_s.destroy()
+
+        client.close()
+        free_page(page, sz)
+    }
+}
+
+test "device enumerator and default device info query" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let info = default_device_info()
+        assert info.sample_rate >= MIN_SAMPLE_RATE && info.sample_rate <= MAX_SAMPLE_RATE
+        assert info.channels >= MIN_CHANNELS && info.channels <= MAX_CHANNELS
+        assert !info.name.is_empty()
+
+        let en = AudioDeviceEnumerator.new_headless(48_000, 2, "Default Output")
+        let dev = match (try en.get_default_audio_endpoint(DATA_FLOW_RENDER, ROLE_CONSOLE)) {
+            .Ok(d) => d
+            .Err(_) => {
+                assert false
+                AudioDevice.from_info(info, DATA_FLOW_RENDER, "x")
+            }
+        }
+        assert dev.sample_rate == 48_000
+        assert dev.channels == 2
+        assert dev.id.starts_with("{0.0.0.00000000}.{")
+        must_err_hr(try en.get_default_audio_endpoint(DATA_FLOW_CAPTURE, ROLE_CONSOLE), E_NOTFOUND)
+        must_err_hr(try en.get_default_audio_endpoint(DATA_FLOW_ALL, ROLE_CONSOLE), win32_abi_core.E_INVALIDARG)
+        must_err_hr(try en.get_default_audio_endpoint(DATA_FLOW_RENDER, 9), win32_abi_core.E_INVALIDARG)
+
+        assert (try en.enum_audio_endpoints(DATA_FLOW_RENDER, DEVICE_STATE_ACTIVE)).is_ok()
+        let list_all = match (try en.enum_audio_endpoints(DATA_FLOW_ALL, DEVICE_STATEMASK_ALL)) {
+            .Ok(v) => v
+            .Err(_) => Vec.new()
+        }
+        assert list_all.len() == 1
+        let list_cap = match (try en.enum_audio_endpoints(DATA_FLOW_CAPTURE, DEVICE_STATEMASK_ALL)) {
+            .Ok(v) => v
+            .Err(_) => Vec.new()
+        }
+        assert list_cap.is_empty()
+        must_err_hr(try en.enum_audio_endpoints(9, DEVICE_STATEMASK_ALL), win32_abi_core.E_INVALIDARG)
+        must_err_hr(try en.enum_audio_endpoints(DATA_FLOW_ALL, 0x100), win32_abi_core.E_INVALIDARG)
+
+        // Lookup by ID (direct and unaligned guest UTF-16LE)
+        assert (try en.get_device(dev.id)) == .Ok(dev.dup())
+        must_err_hr(try en.get_device("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}"), E_NOTFOUND)
+        let (page, sz) = alloc_page()
+        assert dev.write_id_guest(0, 64) == win32_abi_core.E_POINTER
+        assert dev.write_id_guest(page + 2, 128) == win32_abi_core.S_OK
+        assert (try en.get_device_guest(page + 2)) == .Ok(dev.dup())
+        must_err_hr(try en.get_device_guest(0), win32_abi_core.E_POINTER)
+        free_page(page, sz)
+    }
+}
+
+test "avrt task registration priority revert and forged handles" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let (page, sz) = alloc_page()
+        let av = AvrtState.with_realtime(false)
+
+        let wide_va = page + 1
+        let ansi_va = page + 129
+        let idx_va = page + 257
+        let resp_va = page + 273
+        let _ = try win32_rt_base.write_wstr_u16(wide_va, 64, "Pro Audio")
+        let _ = try win32_rt_base.write_cstr_u8(ansi_va, 64, "Games")
+        assert (try port_guest_mem.wr_u32(idx_va, 0)) is .Ok(())
+
+        // Register W
+        let h1 = av.set_thread_characteristics_w(wide_va, idx_va)
+        assert h1 != 0
+        assert av.active_count() == 1
+        let issued = match (try port_guest_mem.rd_u32(idx_va)) { .Ok(v) => v, .Err(_) => 0u32 }
+        assert issued == 1
+
+        // Priority bounds
+        assert av.set_thread_priority(h1, AVRT_PRIORITY_CRITICAL) == win32_abi_core.TRUE
+        assert av.set_thread_priority(h1, AVRT_PRIORITY_VERYLOW) == win32_abi_core.TRUE
+        assert av.set_thread_priority(h1, 3) == win32_abi_core.FALSE
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INVALID_PARAMETER
+        assert av.set_thread_priority(h1, -3) == win32_abi_core.FALSE
+
+        // System responsiveness
+        assert av.query_system_responsiveness(h1, 0) == win32_abi_core.FALSE
+        assert av.query_system_responsiveness(h1, resp_va) == win32_abi_core.TRUE
+        assert (try port_guest_mem.rd_u32(resp_va)) == .Ok(20u32)
+
+        // Reuse issued index via A variant
+        let h2 = av.set_thread_characteristics_a(ansi_va, idx_va)
+        assert h2 != 0 && h2 != h1
+        assert av.active_count() == 2
+
+        // Invalid task name, null task index, unissued task index
+        let bad_va = page + 300
+        let _ = try win32_rt_base.write_cstr_u8(bad_va, 32, "UnknownTask")
+        assert av.set_thread_characteristics_a(bad_va, idx_va) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_TASK_NAME
+        assert av.set_thread_characteristics_w(0, idx_va) == 0
+        assert av.set_thread_characteristics_a(ansi_va, 0) == 0
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INVALID_HANDLE
+        assert (try port_guest_mem.wr_u32(idx_va, 99)) is .Ok(())
+        assert av.set_thread_characteristics_a(ansi_va, idx_va) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_TASK_INDEX
+
+        // Revert + stale/forged handle rejection
+        assert av.revert_thread_characteristics(0) == win32_abi_core.FALSE
+        assert av.revert_thread_characteristics(0xDEAD_BEEFu64) == win32_abi_core.FALSE
+        assert av.revert_thread_characteristics(h1) == win32_abi_core.TRUE
+        assert av.revert_thread_characteristics(h1) == win32_abi_core.FALSE
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INVALID_HANDLE
+
+        // Re-allocating slot gets bumped generation so h1 remains stale
+        let idx: u32 = 0
+        let h3 = av.set_thread_characteristics("Audio", mut idx)
+        assert h3 != 0 && h3 != h1
+        assert av.revert_thread_characteristics(h1) == win32_abi_core.FALSE
+
+        // Invalid realtime args rejected honestly without mutating thread policy
+        assert set_thread_realtime(0, 1000, 1000) == CA_ERR_INVALID_ARG
+        assert set_thread_realtime(1000, 2000, 1000) == CA_ERR_INVALID_ARG
+
+        av.destroy()
+        assert av.active_count() == 0
+        free_page(page, sz)
+    }
+}
+
+test "forged and stale coreaudio stream handles are rejected safely" {
+    provide { CoreAudioSys } {
+        let pad: u32 = 0
+        assert CoreAudioSys.stream_get_padding(0, mut pad) == CA_ERR_INVALID_HANDLE
+        assert CoreAudioSys.stream_get_padding(0x0000_0000_DEAD_BEEFu64, mut pad) == CA_ERR_INVALID_HANDLE
+        assert CoreAudioSys.stream_get_padding((1u64 << 32) | 9999u64, mut pad) == CA_ERR_INVALID_HANDLE
+        CoreAudioSys.stream_destroy(0)
+        CoreAudioSys.stream_destroy(0x1234_5678_9ABC_DEF0u64)
+
+        let s1 = match (try CaStream.create(48_000, 2, 16, true)) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert false
+                CaStream.empty_placeholder()
+            }
+        }
+        let h1 = s1.raw_handle()
+        assert h1 != 0
+        s1.destroy()
+        assert CoreAudioSys.stream_start(h1) == CA_ERR_INVALID_HANDLE
+        assert CoreAudioSys.stream_get_padding(h1, mut pad) == CA_ERR_INVALID_HANDLE
+        assert CoreAudioSys.stream_set_volume(h1, 0.5, 0) == CA_ERR_INVALID_HANDLE
+        CoreAudioSys.stream_destroy(h1)
+
+        // Reuse the same slot: new generation must differ from h1
+        let s2 = match (try CaStream.create(48_000, 2, 16, true)) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert false
+                CaStream.empty_placeholder()
+            }
+        }
+        let h2 = s2.raw_handle()
+        assert h2 != h1
+        assert CoreAudioSys.stream_start(h1) == CA_ERR_INVALID_HANDLE
+        assert (try s2.start()) is .Ok(())
+        s2.destroy()
+    }
+}
+
+test "audio state registry exports dispatch and destroy cleanup" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0, 16)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, 0x1000, 0)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+
+        register_exports(mut reg)
+        assert (try reg.resolve_name("MMDEVAPI.DLL", "DllGetClassObject")).is_ok()
+        assert (try reg.resolve_name("mmdevapi.dll", "DllCanUnloadNow")).is_ok()
+        assert (try reg.resolve_ordinal("mmdevapi.dll", MMDEVAPI_ORD_ACTIVATE_ASYNC)).is_ok()
+        assert (try reg.resolve_name("avrt.dll", "AvSetMmThreadCharacteristicsW")).is_ok()
+        assert (try reg.resolve_name("avrt.dll", "AvSetMmThreadCharacteristicsA")).is_ok()
+        assert (try reg.resolve_name("avrt.dll", "AvRevertMmThreadCharacteristics")).is_ok()
+        assert (try reg.resolve_name("avrt.dll", "AvSetMmThreadPriority")).is_ok()
+
+        let st = AudioState.new_headless_with_rt(48_000, 2, false)
+        assert dispatch_mmdevapi(mut st, "DllCanUnloadNow", []) == .Some(0)
+
+        let (page, sz) = alloc_page()
+        let clsid_va = page + 1
+        let iid_va = page + 19
+        let out_va = page + 37
+        assert (try write_guid_guest(clsid_va, CLSID_MMDeviceEnumerator)) is .Ok(())
+        assert (try write_guid_guest(iid_va, IID_IClassFactory)) is .Ok(())
+        assert dispatch_mmdevapi(mut st, "DllGetClassObject", [clsid_va, iid_va, out_va]) == .Some(0)
+        assert (try port_guest_mem.rd_u64(out_va)) == .Ok(MMDEVAPI_FACTORY_TOKEN)
+
+        assert dispatch_mmdevapi(mut st, "DllGetClassObject", [clsid_va, iid_va, 0])
+            == .Some(win32_abi_core.E_INVALIDARG.cast_unsigned().to_u64())
+        assert (try write_guid_guest(clsid_va, IID_IUnknown)) is .Ok(())
+        assert dispatch_mmdevapi(mut st, "DllGetClassObject", [clsid_va, iid_va, out_va])
+            == .Some(win32_abi_core.CLASS_E_CLASSNOTAVAILABLE.cast_unsigned().to_u64())
+        assert (try write_guid_guest(clsid_va, CLSID_MMDeviceEnumerator)) is .Ok(())
+        assert (try write_guid_guest(iid_va, IID_IMMDeviceEnumerator)) is .Ok(())
+        assert dispatch_mmdevapi(mut st, "DllGetClassObject", [clsid_va, iid_va, out_va])
+            == .Some(win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64())
+
+        // ActivateAudioInterfaceAsync returns E_NOTIMPL and zeroes *op
+        assert (try port_guest_mem.wr_u64(out_va, 0xCAFEu64)) is .Ok(())
+        assert dispatch_by_id(mut st, Export.ActivateAudioInterfaceAsync.id(), [0, 0, 0, 0, out_va])
+            == .Some(win32_abi_core.E_NOTIMPL.cast_unsigned().to_u64())
+        assert (try port_guest_mem.rd_u64(out_va)) == .Ok(0u64)
+
+        // Dispatch avrt via CallFrame
+        let name_va = page + 100
+        let idx_va = page + 140
+        let _ = try win32_rt_base.write_cstr_u8(name_va, 32, "Audio")
+        assert (try port_guest_mem.wr_u32(idx_va, 0)) is .Ok(())
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.gpr[0] = name_va
+        frame.gpr[1] = idx_va
+        assert dispatch_frame(mut st, "avrt.dll", "AvSetMmThreadCharacteristicsA", mut frame)
+        let av_h = frame.gpr[0]
+        assert av_h != 0
+        assert dispatch_avrt(mut st, "AvRevertMmThreadCharacteristics", [av_h]) == .Some(1)
+
+        // Manage 3 clients, close middle (tests swap-remove handle re-indexing), then destroy
+        let c1 = must_ok_u64(try st.create_default_render_client())
+        let c2 = must_ok_u64(try st.create_default_render_client())
+        let c3 = must_ok_u64(try st.create_default_render_client())
+        assert st.client_count() == 3
+        assert st.dll_can_unload_now() == win32_abi_core.S_FALSE
+        let mix = WaveFormat.default_mix()
+        assert st.client_initialize(c1, AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, mix, port_bytes.Guid.nil())
+            == win32_abi_core.S_OK
+        assert st.client_initialize(c3, AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, mix, port_bytes.Guid.nil())
+            == win32_abi_core.S_OK
+        assert st.close_client(c2)
+        assert !st.is_client_live(c2)
+        assert !st.close_client(c2)
+        assert st.client_start(c2) == win32_abi_core.E_HANDLE
+        assert st.client_start(c3) == win32_abi_core.S_OK
+        assert st.client_count() == 2
+
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.client_count() == 0
+        assert !st.is_client_live(c1)
+        assert !st.is_client_live(c3)
+        st.destroy() // idempotent
+        assert st.dll_can_unload_now() == win32_abi_core.S_OK
+        must_err_hr(try st.create_default_render_client(), AUDCLNT_E_DEVICE_INVALIDATED)
+        free_page(page, sz)
+    }
+}
+
+test "guest initialize pcm24 pcm32 full buffer and best-effort rt avrt" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let (page, sz) = alloc_page()
+        let nil = port_bytes.Guid.nil()
+
+        // initialize_guest with unaligned PCM24 WAVEFORMATEX + null pointer check
+        let pcm24 = make_wfx_fmt(.I24, 48_000, 2, false)
+        let fmt_va = page + 3
+        let guid_va = page + 41
+        let mix_va = page + 77
+        assert (try pcm24.write_wfx_guest(fmt_va)) is .Ok(())
+        assert (try write_guid_guest(guid_va, IID_IAudioClient3)) is .Ok(())
+
+        let c24 = AudioClient.new_render_headless(48_000, 2)
+        must_err_hr(try c24.get_mix_format_guest(0, 40), win32_abi_core.E_POINTER)
+        assert must_ok_u64(try c24.get_mix_format_guest(mix_va, 40)) == WAVEFORMATEXTENSIBLE_SIZE
+        assert (try WaveFormat.read_guest(mix_va)) == .Ok(WaveFormat.default_mix())
+        assert c24.initialize_guest(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, 0, 0) == win32_abi_core.E_POINTER
+        assert c24.initialize_guest(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, fmt_va, guid_va)
+            == win32_abi_core.S_OK
+        assert c24.session_guid() == IID_IAudioClient3
+        assert (try c24.get_shared_mode_engine_period(pcm24)) == .Ok((480u32, 1u32, 144u32, 480u32))
+
+        // Fill 1 stereo PCM24 frame: (+0.5, -1.0)
+        assert c24.start() == win32_abi_core.S_OK
+        let va24 = must_ok_u64(try c24.get_buffer(1))
+        let bytes24: [u8; 6] = [0x00, 0x00, 0x40, 0x00, 0x00, 0x80]
+        assert (try port_guest_mem.write_from(va24, bytes24)) is .Ok(())
+        assert c24.release_buffer(1, 0) == win32_abi_core.S_OK
+        let out24: [f32; 2] = [0.0; 2]
+        assert must_ok_u32(try c24.pull_headless_f32(mut out24, 1)) == 1
+        assert approx_eq(out24[0], 0.5, 1e-6)
+        assert approx_eq(out24[1], -1.0, 1e-6)
+
+        // Fill entire buffer and verify GetBuffer(1) -> AUDCLNT_E_BUFFER_TOO_LARGE
+        let cap = must_ok_u32(try c24.get_buffer_size())
+        let _ = must_ok_u64(try c24.get_buffer(cap))
+        assert c24.release_buffer(cap, AUDCLNT_BUFFERFLAGS_SILENT) == win32_abi_core.S_OK
+        must_err_hr(try c24.get_buffer(1), AUDCLNT_E_BUFFER_TOO_LARGE)
+        c24.close()
+
+        // PCM32 (24-in-32) via WAVEFORMATEXTENSIBLE
+        let pcm32 = WaveFormat {
+            rate: 48_000
+            channels: 1
+            bits: 32
+            valid_bits: 24
+            block_align: 4
+            avg_bytes_per_sec: 48_000 * 4
+            channel_mask: KSAUDIO_SPEAKER_MONO
+            sample: .I32
+            extensible: true
+        }
+        let c32 = AudioClient.new_render_headless(48_000, 1)
+        assert c32.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 100_000, 0, pcm32, nil) == win32_abi_core.S_OK
+        assert c32.start() == win32_abi_core.S_OK
+        let va32 = must_ok_u64(try c32.get_buffer(1))
+        assert (try port_guest_mem.wr_u32(va32, 0x4000_00ABu32)) is .Ok(()) // +0.5 with noisy low byte
+        assert c32.release_buffer(1, 0) == win32_abi_core.S_OK
+        let out32: [f32; 1] = [0.0; 1]
+        assert must_ok_u32(try c32.pull_headless_f32(mut out32, 1)) == 1
+        assert approx_eq(out32[0], 0.5, 1e-7)
+        c32.close()
+
+        // Best-effort Mach RT nested registration & revert (never leaves runner thread in RT)
+        let st = AudioState.new_headless()
+        assert st.lock_server(true) == win32_abi_core.S_OK
+        assert st.dll_can_unload_now() == win32_abi_core.S_FALSE
+        assert st.lock_server(false) == win32_abi_core.S_OK
+        assert st.dll_can_unload_now() == win32_abi_core.S_OK
+        let idx: u32 = 0
+        let h1 = st.avrt.set_thread_characteristics("Pro Audio", mut idx)
+        assert h1 != 0
+        let h2 = st.avrt.set_thread_characteristics("Audio", mut idx)
+        assert h2 != 0 && h2 != h1
+        assert st.avrt.revert_thread_characteristics(h1) == win32_abi_core.TRUE
+        assert st.avrt.revert_thread_characteristics(h2) == win32_abi_core.TRUE
+        let _ = revert_thread_standard()
+        st.destroy()
+
+        free_page(page, sz)
+    }
+}

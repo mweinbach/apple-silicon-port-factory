@@ -1,0 +1,30 @@
+/// `win32_audio`: clean-room MIT/Apache-2.0 WASAPI (`mmdevapi.dll`), MMCSS
+/// (`avrt.dll`), `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` unaligned codecs and
+/// PCM/IEEE-float conversion, backed by a thin C11 lock-free CoreAudio shim.
+///
+/// Reuses `port_guest_mem` TLS slot `3` via `win32_rt_base.tls_set_last_error`
+/// and `win32_rt_base.Event`'s 4-byte atomic slot convention without claiming
+/// any new TLS or global slots.
+Package {
+    name: "win32_audio"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["aspf_ca_*"]
+        common: Link {
+            include_dirs: ["native"]
+            c_sources: ["native/ca_bridge.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra", "-Wstrict-prototypes", "-Wno-unused-parameter"]
+        }
+        macos: Link {
+            frameworks: ["CoreAudio", "AudioToolbox", "CoreFoundation"]
+        }
+    }
+}

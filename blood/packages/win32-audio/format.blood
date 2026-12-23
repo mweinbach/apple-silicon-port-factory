@@ -1,0 +1,745 @@
+/// Clean-room MIT/Apache-2.0 `WAVEFORMATEX` (18 B) and `WAVEFORMATEXTENSIBLE`
+/// (40 B) unaligned guest-memory readers/writers, speaker-mask helpers, and
+/// PCM/IEEE-float sample conversion routines.
+///
+/// All raw guest-VA accesses route through `port_guest_mem` (never naturally
+/// aligned raw-pointer dereferences) so arbitrarily aligned Win64 structures are free of UB.
+namespace win32_audio
+
+/// `WAVEFORMATEX.wFormatTag` constants (`mmreg.h`).
+pub const WAVE_FORMAT_PCM: u16 = 0x0001
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE
+
+/// Serialized byte sizes of Windows wave format headers.
+pub const PCMWAVEFORMAT_SIZE: u64 = 16
+pub const WAVEFORMATEX_SIZE: u64 = 18
+pub const WAVEFORMATEXTENSIBLE_SIZE: u64 = 40
+pub const WAVEFORMATEXTENSIBLE_CB_SIZE: u16 = 22
+pub const GUID_SIZE: u64 = 16
+
+/// Byte offsets within `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` (`pack(1)` / `pack(2)`).
+pub const WFX_OFF_FORMAT_TAG: u64 = 0
+pub const WFX_OFF_CHANNELS: u64 = 2
+pub const WFX_OFF_SAMPLES_PER_SEC: u64 = 4
+pub const WFX_OFF_AVG_BYTES_PER_SEC: u64 = 8
+pub const WFX_OFF_BLOCK_ALIGN: u64 = 12
+pub const WFX_OFF_BITS_PER_SAMPLE: u64 = 14
+pub const WFX_OFF_CB_SIZE: u64 = 16
+pub const WFXE_OFF_VALID_BITS: u64 = 18
+pub const WFXE_OFF_CHANNEL_MASK: u64 = 20
+pub const WFXE_OFF_SUBFORMAT: u64 = 24
+
+/// Speaker position bits (`ksmedia.h`, matching CoreAudio `AudioChannelBitmap`).
+pub const SPEAKER_FRONT_LEFT: u32 = 0x0000_0001
+pub const SPEAKER_FRONT_RIGHT: u32 = 0x0000_0002
+pub const SPEAKER_FRONT_CENTER: u32 = 0x0000_0004
+pub const SPEAKER_LOW_FREQUENCY: u32 = 0x0000_0008
+pub const SPEAKER_BACK_LEFT: u32 = 0x0000_0010
+pub const SPEAKER_BACK_RIGHT: u32 = 0x0000_0020
+pub const SPEAKER_FRONT_LEFT_OF_CENTER: u32 = 0x0000_0040
+pub const SPEAKER_FRONT_RIGHT_OF_CENTER: u32 = 0x0000_0080
+pub const SPEAKER_BACK_CENTER: u32 = 0x0000_0100
+pub const SPEAKER_SIDE_LEFT: u32 = 0x0000_0200
+pub const SPEAKER_SIDE_RIGHT: u32 = 0x0000_0400
+pub const SPEAKER_TOP_CENTER: u32 = 0x0000_0800
+pub const SPEAKER_TOP_FRONT_LEFT: u32 = 0x0000_1000
+pub const SPEAKER_TOP_FRONT_CENTER: u32 = 0x0000_2000
+pub const SPEAKER_TOP_FRONT_RIGHT: u32 = 0x0000_4000
+pub const SPEAKER_TOP_BACK_LEFT: u32 = 0x0000_8000
+pub const SPEAKER_TOP_BACK_CENTER: u32 = 0x0001_0000
+pub const SPEAKER_TOP_BACK_RIGHT: u32 = 0x0002_0000
+
+/// Common `KSAUDIO_SPEAKER_*` channel masks.
+pub const KSAUDIO_SPEAKER_MONO: u32 = SPEAKER_FRONT_CENTER
+pub const KSAUDIO_SPEAKER_STEREO: u32 = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+pub const KSAUDIO_SPEAKER_QUAD: u32 = 0x0000_0033
+pub const KSAUDIO_SPEAKER_5POINT1: u32 = 0x0000_003F
+pub const KSAUDIO_SPEAKER_5POINT1_SURROUND: u32 = 0x0000_060F
+pub const KSAUDIO_SPEAKER_7POINT1_SURROUND: u32 = 0x0000_063F
+
+/// `KSDATAFORMAT_SUBTYPE_PCM` (`{00000001-0000-0010-8000-00AA00389B71}`).
+pub const KSDATAFORMAT_SUBTYPE_PCM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0001
+    data2: 0x0000
+    data3: 0x0010
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+}
+
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`{00000003-0000-0010-8000-00AA00389B71}`).
+pub const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0003
+    data2: 0x0000
+    data3: 0x0010
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+}
+
+/// Default Windows `dwChannelMask` for `channels` interleaved channels.
+pub fn default_channel_mask(channels: u16) -> u32 {
+    match channels {
+        1 => KSAUDIO_SPEAKER_MONO
+        2 => KSAUDIO_SPEAKER_STEREO
+        3 => 0x0000_0007
+        4 => KSAUDIO_SPEAKER_QUAD
+        5 => 0x0000_0037
+        6 => KSAUDIO_SPEAKER_5POINT1
+        7 => 0x0000_013F
+        8 => KSAUDIO_SPEAKER_7POINT1_SURROUND
+        12 => 0x0002_D63F
+        _ => {
+            if channels > 0 && channels < 32 {
+                (1u32 << channels.to_u32()) - 1u32
+            } else {
+                0u32
+            }
+        }
+    }
+}
+
+/// Supported uncompressed PCM and IEEE-754 floating-point sample encodings.
+@derive(Copy, Eq, Hash, Show)
+pub enum SampleType {
+    /// Unsigned 8-bit PCM centered at 128.
+    U8
+    /// Signed 16-bit little-endian PCM.
+    I16
+    /// Signed 24-bit packed (3-byte) little-endian PCM.
+    I24
+    /// Signed 32-bit little-endian PCM (24-in-32 is left-justified per WASAPI).
+    I32
+    /// IEEE-754 binary32 little-endian float.
+    F32
+    /// IEEE-754 binary64 little-endian float.
+    F64
+}
+
+/// Container width in bytes of a single `SampleType` sample.
+pub fn SampleType.bytes_per_sample(s: SampleType) -> u16 {
+    match s {
+        .U8 => 1
+        .I16 => 2
+        .I24 => 3
+        .I32 => 4
+        .F32 => 4
+        .F64 => 8
+    }
+}
+
+/// Container width in bits of a single `SampleType` sample.
+pub fn SampleType.bits_per_sample(s: SampleType) -> u16 {
+    s.bytes_per_sample() * 8
+}
+
+/// `true` iff `s` is an IEEE floating-point sample encoding.
+pub fn SampleType.is_float(s: SampleType) -> bool {
+    match s {
+        .F32 => true
+        .F64 => true
+        _ => false
+    }
+}
+
+/// Return the matching `KSDATAFORMAT_SUBTYPE_*` GUID for `s`.
+pub fn SampleType.subformat_guid(s: SampleType) -> port_bytes.Guid {
+    if s.is_float() { KSDATAFORMAT_SUBTYPE_IEEE_FLOAT } else { KSDATAFORMAT_SUBTYPE_PCM }
+}
+
+/// Return the base `WAVE_FORMAT_*` tag for `s`.
+pub fn SampleType.format_tag(s: SampleType) -> u16 {
+    if s.is_float() { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM }
+}
+
+/// Errors produced when parsing, validating, serializing, or converting wave formats.
+@derive(Copy, Eq, Show)
+pub enum FormatError {
+    NullPointer
+    BufferTooSmall
+    InvalidCbSize
+    UnsupportedFormatTag { pub tag: u16, pub bits: u16 }
+    UnsupportedSubFormat
+    InvalidChannels { pub channels: u16 }
+    InvalidSampleRate { pub rate: u32 }
+    InvalidBlockAlign { pub got: u16, pub expected: u16 }
+    InvalidValidBits { pub valid: u16, pub container: u16 }
+    InvalidAvgBytesPerSec { pub got: u32, pub expected: u32 }
+    Overflow
+    Memory { pub cause: port_guest_mem.MemError }
+}
+
+/// Convert a `FormatError` to its matching WASAPI/COM `HRESULT`.
+pub fn FormatError.to_hresult(e: FormatError) -> i32 {
+    match e {
+        .NullPointer => win32_abi_core.E_POINTER
+        .BufferTooSmall => win32_abi_core.E_INVALIDARG
+        .Overflow => AUDCLNT_E_BUFFER_SIZE_ERROR
+        .Memory { .. } => win32_abi_core.E_POINTER
+        _ => AUDCLNT_E_UNSUPPORTED_FORMAT
+    }
+}
+
+/// Validated, uncompressed Windows PCM / IEEE-float audio stream format.
+@derive(Copy, Eq, Show)
+pub struct WaveFormat {
+    pub rate: u32
+    pub channels: u16
+    pub bits: u16
+    pub valid_bits: u16
+    pub block_align: u16
+    pub avg_bytes_per_sec: u32
+    pub channel_mask: u32
+    pub sample: SampleType
+    pub extensible: bool
+}
+
+/// Build a canonical validated `WaveFormat` for `(sample, rate, channels)`.
+pub fn WaveFormat.new(
+    sample: SampleType,
+    rate: u32,
+    channels: u16,
+    extensible: bool,
+) -> WaveFormat fails { FormatError } {
+    if channels.to_u32() < MIN_CHANNELS || channels.to_u32() > MAX_CHANNELS {
+        fail .InvalidChannels { channels }
+    }
+    if rate < MIN_SAMPLE_RATE || rate > MAX_SAMPLE_RATE {
+        fail .InvalidSampleRate { rate }
+    }
+    let bits = sample.bits_per_sample()
+    let block_align = channels * sample.bytes_per_sample()
+    let avg = rate * block_align.to_u32()
+    WaveFormat {
+        rate
+        channels
+        bits
+        valid_bits: bits
+        block_align
+        avg_bytes_per_sec: avg
+        channel_mask: default_channel_mask(channels)
+        sample
+        extensible
+    }
+}
+
+/// Construct a canonical `WAVEFORMATEXTENSIBLE` 32-bit IEEE float mix format.
+/// Clamps invalid `rate`/`channels` inputs to the safe validated defaults.
+pub fn WaveFormat.float_mix(rate: u32, channels: u16, channel_mask: u32) -> WaveFormat {
+    let safe_rate = if rate < MIN_SAMPLE_RATE || rate > MAX_SAMPLE_RATE { DEFAULT_SAMPLE_RATE } else { rate }
+    let safe_ch = if channels.to_u32() < MIN_CHANNELS || channels.to_u32() > MAX_CHANNELS {
+        DEFAULT_CHANNELS.to_u16()
+    } else {
+        channels
+    }
+    let block_align = safe_ch * 4
+    let mask = if channel_mask == 0 { default_channel_mask(safe_ch) } else { channel_mask }
+    WaveFormat {
+        rate: safe_rate
+        channels: safe_ch
+        bits: 32
+        valid_bits: 32
+        block_align
+        avg_bytes_per_sec: safe_rate * block_align.to_u32()
+        channel_mask: mask
+        sample: .F32
+        extensible: true
+    }
+}
+
+/// Return the default 48 kHz, stereo, 32-bit IEEE float `WAVEFORMATEXTENSIBLE`.
+pub fn WaveFormat.default_mix() -> WaveFormat {
+    WaveFormat.float_mix(DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS.to_u16(), KSAUDIO_SPEAKER_STEREO)
+}
+
+/// Validate that all fields of `fmt` are mutually consistent and within bounds.
+pub fn WaveFormat.validate(fmt: WaveFormat) fails { FormatError } {
+    if fmt.channels.to_u32() < MIN_CHANNELS || fmt.channels.to_u32() > MAX_CHANNELS {
+        fail .InvalidChannels { channels: fmt.channels }
+    }
+    if fmt.rate < MIN_SAMPLE_RATE || fmt.rate > MAX_SAMPLE_RATE {
+        fail .InvalidSampleRate { rate: fmt.rate }
+    }
+    let expected_bits = fmt.sample.bits_per_sample()
+    if fmt.bits != expected_bits {
+        fail .UnsupportedFormatTag { tag: fmt.sample.format_tag(), bits: fmt.bits }
+    }
+    if fmt.valid_bits == 0 || fmt.valid_bits > fmt.bits {
+        fail .InvalidValidBits { valid: fmt.valid_bits, container: fmt.bits }
+    }
+    let expected_align = fmt.channels * fmt.sample.bytes_per_sample()
+    if fmt.block_align != expected_align {
+        fail .InvalidBlockAlign { got: fmt.block_align, expected: expected_align }
+    }
+    let expected_avg = fmt.rate * expected_align.to_u32()
+    if fmt.avg_bytes_per_sec != 0 && fmt.avg_bytes_per_sec != expected_avg {
+        fail .InvalidAvgBytesPerSec { got: fmt.avg_bytes_per_sec, expected: expected_avg }
+    }
+}
+
+/// Encoded byte size (`40` if `extensible`, otherwise `18`).
+pub fn WaveFormat.encoded_size(fmt: WaveFormat) -> u64 {
+    if fmt.extensible { WAVEFORMATEXTENSIBLE_SIZE } else { WAVEFORMATEX_SIZE }
+}
+
+/// Encode the 18-byte `WAVEFORMATEX` header for `fmt`.
+pub fn WaveFormat.encode_wfx_bytes(fmt: WaveFormat) -> [u8; 18] {
+    let out: [u8; 18] = [0; 18]
+    let tag = if fmt.extensible { WAVE_FORMAT_EXTENSIBLE } else { fmt.sample.format_tag() }
+    let cb: u16 = if fmt.extensible { WAVEFORMATEXTENSIBLE_CB_SIZE } else { 0 }
+    let avg = fmt.rate * fmt.block_align.to_u32()
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_FORMAT_TAG, tag)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_CHANNELS, fmt.channels)
+    std.bytes.store_u32_le_slice(mut out, WFX_OFF_SAMPLES_PER_SEC, fmt.rate)
+    std.bytes.store_u32_le_slice(mut out, WFX_OFF_AVG_BYTES_PER_SEC, avg)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_BLOCK_ALIGN, fmt.block_align)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_BITS_PER_SAMPLE, fmt.bits)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_CB_SIZE, cb)
+    out
+}
+
+/// Encode the 40-byte `WAVEFORMATEXTENSIBLE` structure for `fmt`.
+pub fn WaveFormat.encode_extensible_bytes(fmt: WaveFormat) -> [u8; 40] {
+    let out: [u8; 40] = [0; 40]
+    let avg = fmt.rate * fmt.block_align.to_u32()
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_FORMAT_TAG, WAVE_FORMAT_EXTENSIBLE)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_CHANNELS, fmt.channels)
+    std.bytes.store_u32_le_slice(mut out, WFX_OFF_SAMPLES_PER_SEC, fmt.rate)
+    std.bytes.store_u32_le_slice(mut out, WFX_OFF_AVG_BYTES_PER_SEC, avg)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_BLOCK_ALIGN, fmt.block_align)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_BITS_PER_SAMPLE, fmt.bits)
+    std.bytes.store_u16_le_slice(mut out, WFX_OFF_CB_SIZE, WAVEFORMATEXTENSIBLE_CB_SIZE)
+    std.bytes.store_u16_le_slice(mut out, WFXE_OFF_VALID_BITS, fmt.valid_bits)
+    std.bytes.store_u32_le_slice(mut out, WFXE_OFF_CHANNEL_MASK, fmt.channel_mask)
+    let sub = fmt.sample.subformat_guid().to_le_bytes()
+    for i in 0u64..16u64 {
+        out[WFXE_OFF_SUBFORMAT + i] = sub[i]
+    }
+    out
+}
+
+priv fn resolve_sample_type(tag: u16, bits: u16) -> SampleType fails { FormatError } {
+    if tag == WAVE_FORMAT_IEEE_FLOAT {
+        match bits {
+            32 => return .F32
+            64 => return .F64
+            _ => fail .UnsupportedFormatTag { tag, bits }
+        }
+    }
+    if tag == WAVE_FORMAT_PCM {
+        match bits {
+            8 => return .U8
+            16 => return .I16
+            24 => return .I24
+            32 => return .I32
+            _ => fail .UnsupportedFormatTag { tag, bits }
+        }
+    }
+    fail .UnsupportedFormatTag { tag, bits }
+}
+
+priv fn parse_from_raw(raw: [u8]) -> WaveFormat fails { FormatError } {
+    if raw.len() < WAVEFORMATEX_SIZE {
+        fail .BufferTooSmall
+    }
+    let raw_tag = std.bytes.load_u16_le(raw, WFX_OFF_FORMAT_TAG)
+    let channels = std.bytes.load_u16_le(raw, WFX_OFF_CHANNELS)
+    let rate = std.bytes.load_u32_le(raw, WFX_OFF_SAMPLES_PER_SEC)
+    let avg = std.bytes.load_u32_le(raw, WFX_OFF_AVG_BYTES_PER_SEC)
+    let block_align = std.bytes.load_u16_le(raw, WFX_OFF_BLOCK_ALIGN)
+    let bits = std.bytes.load_u16_le(raw, WFX_OFF_BITS_PER_SAMPLE)
+    let cb_size = std.bytes.load_u16_le(raw, WFX_OFF_CB_SIZE)
+
+    let extensible = raw_tag == WAVE_FORMAT_EXTENSIBLE
+    let eff_tag: u16 = raw_tag
+    let valid_bits: u16 = bits
+    let channel_mask: u32 = default_channel_mask(channels)
+
+    if extensible {
+        if cb_size < WAVEFORMATEXTENSIBLE_CB_SIZE {
+            fail .InvalidCbSize
+        }
+        if raw.len() < WAVEFORMATEXTENSIBLE_SIZE {
+            fail .BufferTooSmall
+        }
+        let vb = std.bytes.load_u16_le(raw, WFXE_OFF_VALID_BITS)
+        valid_bits = if vb == 0 { bits } else { vb }
+        channel_mask = std.bytes.load_u32_le(raw, WFXE_OFF_CHANNEL_MASK)
+        let sub_bytes: [u8; 16] = [0; 16]
+        for i in 0u64..16u64 {
+            sub_bytes[i] = raw[WFXE_OFF_SUBFORMAT + i]
+        }
+        let sub = port_bytes.Guid.from_le_bytes(sub_bytes)
+        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            eff_tag = WAVE_FORMAT_IEEE_FLOAT
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+            eff_tag = WAVE_FORMAT_PCM
+        } else {
+            fail .UnsupportedSubFormat
+        }
+    }
+
+    if channels.to_u32() < MIN_CHANNELS || channels.to_u32() > MAX_CHANNELS {
+        fail .InvalidChannels { channels }
+    }
+    if rate < MIN_SAMPLE_RATE || rate > MAX_SAMPLE_RATE {
+        fail .InvalidSampleRate { rate }
+    }
+    let sample = resolve_sample_type(eff_tag, bits)?
+    let expected_align = channels * sample.bytes_per_sample()
+    if block_align != expected_align {
+        fail .InvalidBlockAlign { got: block_align, expected: expected_align }
+    }
+    if valid_bits == 0 || valid_bits > bits {
+        fail .InvalidValidBits { valid: valid_bits, container: bits }
+    }
+    let expected_avg = rate * expected_align.to_u32()
+    if avg != 0 && avg != expected_avg {
+        fail .InvalidAvgBytesPerSec { got: avg, expected: expected_avg }
+    }
+    WaveFormat {
+        rate
+        channels
+        bits
+        valid_bits
+        block_align
+        avg_bytes_per_sec: if avg == 0 { expected_avg } else { avg }
+        channel_mask
+        sample
+        extensible
+    }
+}
+
+/// Decode a `WAVEFORMATEX` or `WAVEFORMATEXTENSIBLE` from a byte slice.
+pub fn WaveFormat.decode_bytes(raw: [u8]) -> WaveFormat fails { FormatError } {
+    parse_from_raw(raw)?
+}
+
+priv fn checked_guest_end(addr: u64, len: u64) -> u64 fails { FormatError } {
+    if addr == 0 { fail .NullPointer }
+    try {
+        std.u64.checked_add(addr, len)?
+    } catch {
+        std.Overflow { .. } => fail .Overflow
+    }
+}
+
+/// Read a 16-byte Windows mixed-endian `GUID` from an unaligned guest address.
+pub fn read_guid_guest(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } fails { FormatError } {
+    let _ = checked_guest_end(addr, GUID_SIZE)?
+    let buf: [u8; 16] = [0; 16]
+    try {
+        port_guest_mem.read_into(addr, mut buf)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    port_bytes.Guid.from_le_bytes(buf)
+}
+
+/// Write a 16-byte Windows mixed-endian `GUID` to an unaligned guest address.
+pub fn write_guid_guest(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } fails { FormatError } {
+    let _ = checked_guest_end(addr, GUID_SIZE)?
+    let buf = g.to_le_bytes()
+    try {
+        port_guest_mem.write_from(addr, buf)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+/// Read and validate a `WAVEFORMATEX` (18 B) or `WAVEFORMATEXTENSIBLE` (40 B)
+/// from an unaligned guest virtual address via `port_guest_mem`.
+/// Reads the 22-byte extension strictly when `wFormatTag == WAVE_FORMAT_EXTENSIBLE`.
+pub fn WaveFormat.read_guest(addr: u64) -> WaveFormat needs { port_guest_mem.GuestMemSys } fails { FormatError } {
+    let _ = checked_guest_end(addr, WAVEFORMATEX_SIZE)?
+    let hdr: [u8; 18] = [0; 18]
+    try {
+        port_guest_mem.read_into(addr, mut hdr)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    let tag = std.bytes.load_u16_le(hdr, WFX_OFF_FORMAT_TAG)
+    if tag != WAVE_FORMAT_EXTENSIBLE {
+        return parse_from_raw(hdr)?
+    }
+    let cb_size = std.bytes.load_u16_le(hdr, WFX_OFF_CB_SIZE)
+    if cb_size < WAVEFORMATEXTENSIBLE_CB_SIZE {
+        fail .InvalidCbSize
+    }
+    let _ = checked_guest_end(addr, WAVEFORMATEXTENSIBLE_SIZE)?
+    let full: [u8; 40] = [0; 40]
+    for i in 0u64..18u64 {
+        full[i] = hdr[i]
+    }
+    let ext: [u8; 22] = [0; 22]
+    try {
+        port_guest_mem.read_into(addr + WAVEFORMATEX_SIZE, mut ext)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    for i in 0u64..22u64 {
+        full[WAVEFORMATEX_SIZE + i] = ext[i]
+    }
+    parse_from_raw(full)?
+}
+
+/// Write `fmt` as a 40-byte `WAVEFORMATEXTENSIBLE` to an unaligned guest VA.
+pub fn WaveFormat.write_extensible_guest(
+    fmt: WaveFormat,
+    addr: u64,
+) needs { port_guest_mem.GuestMemSys } fails { FormatError } {
+    let _ = checked_guest_end(addr, WAVEFORMATEXTENSIBLE_SIZE)?
+    let raw = fmt.encode_extensible_bytes()
+    try {
+        port_guest_mem.write_from(addr, raw)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+/// Write `fmt` as an 18-byte `WAVEFORMATEX` to an unaligned guest VA.
+pub fn WaveFormat.write_wfx_guest(
+    fmt: WaveFormat,
+    addr: u64,
+) needs { port_guest_mem.GuestMemSys } fails { FormatError } {
+    let _ = checked_guest_end(addr, WAVEFORMATEX_SIZE)?
+    let raw = fmt.encode_wfx_bytes()
+    try {
+        port_guest_mem.write_from(addr, raw)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+/// Write `fmt` (40 B `WAVEFORMATEXTENSIBLE`, 18 B `WAVEFORMATEX`, or legacy 16 B
+/// `PCMWAVEFORMAT` when non-extensible integer PCM and `max_bytes == 16`) to an
+/// unaligned guest VA. Returns the exact byte count written.
+pub fn WaveFormat.write_guest(
+    fmt: WaveFormat,
+    addr: u64,
+    max_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { FormatError } {
+    if addr == 0 { fail .NullPointer }
+    if fmt.extensible {
+        if max_bytes < WAVEFORMATEXTENSIBLE_SIZE { fail .BufferTooSmall }
+        fmt.write_extensible_guest(addr)?
+        return WAVEFORMATEXTENSIBLE_SIZE
+    }
+    if !fmt.sample.is_float() && max_bytes == PCMWAVEFORMAT_SIZE {
+        let _ = checked_guest_end(addr, PCMWAVEFORMAT_SIZE)?
+        let wfx = fmt.encode_wfx_bytes()
+        try {
+            port_guest_mem.write_from(addr, wfx[0..16])?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        return PCMWAVEFORMAT_SIZE
+    }
+    if max_bytes < WAVEFORMATEX_SIZE { fail .BufferTooSmall }
+    fmt.write_wfx_guest(addr)?
+    WAVEFORMATEX_SIZE
+}
+
+// ---------------------------------------------------------------------------
+// PCM / IEEE-float sample conversions (normalized [-1.0, 1.0] f32)
+// ---------------------------------------------------------------------------
+
+priv const INV_I8: f32 = 1.0 / 128.0
+priv const INV_I16: f32 = 1.0 / 32768.0
+priv const INV_I24: f32 = 1.0 / 8_388_608.0
+priv const INV_I32: f32 = 1.0 / 2_147_483_648.0
+
+/// Convert an unsigned 8-bit PCM sample (midpoint 128) to normalized `f32`.
+pub fn pcm_u8_to_f32(b: u8) -> f32 {
+    (b.to_f32() - 128.0) * INV_I8
+}
+
+/// Convert a signed 16-bit PCM sample to normalized `f32`.
+pub fn pcm_i16_to_f32(s: i16) -> f32 {
+    s.to_f32() * INV_I16
+}
+
+/// Convert a signed 24-bit packed little-endian PCM sample at `src[at..at+3]`
+/// to normalized `f32`.
+@overflow(wrap)
+pub fn pcm_i24_le_to_f32(src: [u8], at: u64) -> f32 {
+    let b0 = src[at].to_u32()
+    let b1 = src[at + 1].to_u32()
+    let b2 = src[at + 2].to_u32()
+    let packed = (b0 | (b1 << 8) | (b2 << 16)) << 8
+    let signed_24 = packed.cast_signed() >> 8
+    signed_24.to_f32() * INV_I24
+}
+
+/// Convert a signed 32-bit PCM sample (left-justified, masking unused LSBs when
+/// `valid_bits < 32`) to normalized `f32`.
+@overflow(wrap)
+pub fn pcm_i32_to_f32(s: i32, valid_bits: u16) -> f32 {
+    let masked = if valid_bits >= 1 && valid_bits < 32 {
+        let shift = (32 - valid_bits).to_u32()
+        let mask = std.u32.MAX << shift
+        (s.cast_unsigned() & mask).cast_signed()
+    } else {
+        s
+    }
+    masked.to_f32() * INV_I32
+}
+
+/// Clamp a normalized `f32` to `[-1.0, 1.0]` and encode to signed 16-bit PCM.
+/// Non-finite inputs map to `0`.
+pub fn f32_to_pcm_i16(v: f32) -> i16 {
+    if !std.f32.is_finite(v) { return 0 }
+    let clamped = std.f32.clamp(v, -1.0, 1.0)
+    if clamped >= 1.0 { return 32767 }
+    if clamped <= -1.0 { return -32768 }
+    let scaled = clamped * 32768.0
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i32().to_i16()
+    } else {
+        (scaled - 0.5).to_i32().to_i16()
+    }
+}
+
+/// Replace `NaN` / `+-Inf` with `+0.0f32` so non-finite guest audio cannot poison CoreAudio.
+pub fn sanitize_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+/// Convert all complete little-endian PCM16 samples in `src` into `out` (cleared first).
+/// Returns the number of samples written.
+pub fn convert_pcm16_to_f32(src: [u8], mut out: Vec<f32>) -> u64 {
+    let count = src.len() / 2
+    out.clear()
+    for i in 0..count {
+        let s = std.bytes.load_i16_le(src, i * 2)
+        out.push(pcm_i16_to_f32(s))
+    }
+    count
+}
+
+/// Convert all complete little-endian packed PCM24 samples in `src` into `out` (cleared first).
+/// Returns the number of samples written.
+pub fn convert_pcm24_to_f32(src: [u8], mut out: Vec<f32>) -> u64 {
+    let count = src.len() / 3
+    out.clear()
+    for i in 0..count {
+        out.push(pcm_i24_le_to_f32(src, i * 3))
+    }
+    count
+}
+
+/// Convert all complete little-endian PCM32 samples in `src` into `out` (cleared first).
+/// Returns the number of samples written.
+pub fn convert_pcm32_to_f32(src: [u8], valid_bits: u16, mut out: Vec<f32>) -> u64 {
+    let count = src.len() / 4
+    out.clear()
+    for i in 0..count {
+        let s = std.bytes.load_i32_le(src, i * 4)
+        out.push(pcm_i32_to_f32(s, valid_bits))
+    }
+    count
+}
+
+/// Convert `sample_count` little-endian samples of `sample` from `src` into `out`
+/// (cleared first). Non-finite floating-point samples are sanitized to `+0.0`.
+pub fn convert_samples_to_f32(
+    sample: SampleType,
+    valid_bits: u16,
+    src: [u8],
+    sample_count: u64,
+    mut out: Vec<f32>,
+) fails { FormatError } {
+    let bps = sample.bytes_per_sample().to_u64()
+    let needed = try { std.u64.checked_mul(sample_count, bps)? } catch { std.Overflow { .. } => fail .Overflow }
+    if src.len() < needed { fail .BufferTooSmall }
+    out.clear()
+    match sample {
+        .U8 => {
+            for i in 0..sample_count {
+                out.push(pcm_u8_to_f32(src[i]))
+            }
+        }
+        .I16 => {
+            for i in 0..sample_count {
+                out.push(pcm_i16_to_f32(std.bytes.load_i16_le(src, i * 2)))
+            }
+        }
+        .I24 => {
+            for i in 0..sample_count {
+                out.push(pcm_i24_le_to_f32(src, i * 3))
+            }
+        }
+        .I32 => {
+            for i in 0..sample_count {
+                out.push(pcm_i32_to_f32(std.bytes.load_i32_le(src, i * 4), valid_bits))
+            }
+        }
+        .F32 => {
+            for i in 0..sample_count {
+                let bits = std.bytes.load_u32_le(src, i * 4)
+                out.push(sanitize_f32(std.f32.from_bits(bits)))
+            }
+        }
+        .F64 => {
+            for i in 0..sample_count {
+                let bits = std.bytes.load_u64_le(src, i * 8)
+                let v = std.f64.from_bits(bits)
+                out.push(if std.f64.is_finite(v) { sanitize_f32(v.to_f32()) } else { 0.0 })
+            }
+        }
+    }
+}
+
+/// Read `frames` interleaved frames encoded in `fmt` from unaligned `guest_va`
+/// and convert them into normalized interleaved `f32` samples inside `out`.
+pub fn read_frames_to_f32(
+    fmt: WaveFormat,
+    guest_va: u64,
+    frames: u64,
+    mut scratch: Vec<u8>,
+    mut out: Vec<f32>,
+) needs { port_guest_mem.GuestMemSys } fails { FormatError } {
+    if frames == 0 {
+        out.clear()
+        return
+    }
+    let samples = try {
+        std.u64.checked_mul(frames, fmt.channels.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail .Overflow
+    }
+    let total_bytes = try {
+        std.u64.checked_mul(frames, fmt.block_align.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail .Overflow
+    }
+    let _ = checked_guest_end(guest_va, total_bytes)?
+    scratch.clear()
+    scratch.resize_u8(total_bytes, 0u8)
+    try {
+        port_guest_mem.read_into(guest_va, mut scratch.view_of_mut())?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    convert_samples_to_f32(fmt.sample, fmt.valid_bits, scratch.view_of(), samples, mut out)?
+}
+
+/// Convert a 100-nanosecond `REFERENCE_TIME` duration into frames at `sample_rate`
+/// using overflow-safe 128-bit ceiling division. Negative or zero values return `0`.
+pub fn frames_for_hns(hns: i64, sample_rate: u32) -> u32 fails { FormatError } {
+    if hns <= 0 || sample_rate == 0 {
+        return 0
+    }
+    let wide = std.u64.mul_wide(hns.cast_unsigned(), sample_rate.to_u64())
+    let (quot, rem) = try {
+        std.u64.div_rem_wide(wide, 10_000_000u64)?
+    } catch {
+        _ => fail .Overflow
+    }
+    let rounded = if rem > 0 {
+        try { std.u64.checked_add(quot, 1)? } catch { std.Overflow { .. } => fail .Overflow }
+    } else {
+        quot
+    }
+    if rounded > std.u32.MAX.to_u64() {
+        fail .Overflow
+    }
+    rounded.to_u32()
+}
