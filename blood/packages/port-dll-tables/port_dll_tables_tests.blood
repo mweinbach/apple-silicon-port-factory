@@ -1,0 +1,317 @@
+namespace port_dll_tables
+
+priv fn valid_module_name(name: str) -> bool {
+    if !name.ends_with(".dll") || name.len() <= 4 || name.contains("..") {
+        return false
+    }
+    let stem_len = name.len() - 4
+    for i in 0..stem_len {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_symbol_name(name: str) -> bool {
+    if name.is_empty() || name == "-" || name == "=" || name == "@" {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x21 || b > 0x7E || b == '\\' || b == '"' || b == '#' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_ordinal_strict(s: str) -> Option<u16> {
+    if s.is_empty() || s.starts_with("0") {
+        return .None
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return .None
+        }
+    }
+    let parsed: Option<u16> = try {
+        .Some(std.num.parse_u16(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if parsed is .Some(v) && v > 0 { .Some(v) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_accessor_lens_zero_alloc() -> (u64, u64) {
+    let vf = versioned_forwards_tsv()
+    let w12 = wine12_exports_tsv()
+    (vf.len(), w12.len())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_and_bytes_zero_alloc_vf() -> (u64, u64) {
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    for_each_versioned_forward_line { line =>
+        rows += 1
+        bytes += line.len()
+    }
+    (rows, bytes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_and_bytes_zero_alloc_w12() -> (u64, u64) {
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    for_each_wine12_export_line { line =>
+        rows += 1
+        bytes += line.len()
+    }
+    (rows, bytes)
+}
+
+priv fn read_first_existing(a: str, b: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(a)? {
+        return .Some(std.sys.Fs.read_text(a)?)
+    }
+    if std.sys.Fs.exists(b)? {
+        return .Some(std.sys.Fs.read_text(b)?)
+    }
+    .None
+}
+
+test "versioned forwards embedded table matches counts format and boundaries" {
+    assert VERSIONED_FORWARDS_ROW_COUNT == 7916
+    assert VERSIONED_FORWARDS_DLL_COUNT == 59
+    assert VERSIONED_FORWARDS_BYTES == 691542
+    assert VERSIONED_FORWARDS_HEADER == "dll\tsymbol\tordinal\ttarget_dll\ttarget_key"
+
+    let raw = versioned_forwards_tsv()
+    assert raw.len() == VERSIONED_FORWARDS_BYTES
+    assert std.hash.fnv1a(raw) == VERSIONED_FORWARDS_FNV1A
+    assert raw.starts_with("${VERSIONED_FORWARDS_HEADER}\n")
+    assert raw.ends_with("\n")
+    assert !raw.contains("\r")
+    assert !raw.contains("\n\n")
+
+    let rows: u64 = 0
+    let ordinal_rows: u64 = 0
+    let has_dollar = false
+    let first = ""
+    let last = ""
+    let dlls: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    let rebuilt = std.bytes.Bytes.with_capacity(VERSIONED_FORWARDS_BYTES)
+    rebuilt.push_str(VERSIONED_FORWARDS_HEADER)
+    rebuilt.push_byte('\n')
+
+    for_each_versioned_forward_line { line =>
+        assert !line.is_empty()
+        rebuilt.push_str(line)
+        rebuilt.push_byte('\n')
+
+        let n = line.len()
+        let t1 = std.text.find_byte_in(line, 0, n, '\t')
+        assert t1 < n
+        let t2 = std.text.find_byte_in(line, t1 + 1, n, '\t')
+        assert t2 < n
+        let t3 = std.text.find_byte_in(line, t2 + 1, n, '\t')
+        assert t3 < n
+        let t4 = std.text.find_byte_in(line, t3 + 1, n, '\t')
+        assert t4 < n
+        assert std.text.find_byte_in(line, t4 + 1, n, '\t') == n
+
+        let dll: view str = line[0..t1]
+        let sym: view str = line[t1 + 1..t2]
+        let slot: view str = line[t2 + 1..t3]
+        let target_dll: view str = line[t3 + 1..t4]
+        let target_key: view str = line[t4 + 1..n]
+
+        assert valid_module_name(dll)
+        assert valid_module_name(target_dll)
+        assert !sym.is_empty() && sym != "-"
+        assert !target_key.is_empty()
+        if sym.starts_with("#") {
+            assert slot != "-"
+            assert sym[1..sym.len()] == slot
+        }
+        assert target_key != "#0"
+        if slot != "-" {
+            assert parse_ordinal_strict(slot).is_some()
+            ordinal_rows += 1
+        }
+        if sym.contains("$") {
+            has_dollar = true
+        }
+        let _ = dlls.insert(dll.to_owned())
+        assert keys.insert("${dll}\t${sym}")
+
+        if rows == 0 {
+            first = line.to_owned()
+        }
+        last = line.to_owned()
+        rows += 1
+    }
+
+    assert rows == VERSIONED_FORWARDS_ROW_COUNT
+    assert dlls.len() == VERSIONED_FORWARDS_DLL_COUNT
+    assert ordinal_rows == 42
+    assert has_dollar
+    assert first == "d3dcompiler_33.dll\tD3DCompileFromMemory\t-\td3dcompiler_47.dll\tD3DCompile"
+    assert last == "xinputuap.dll\tXInputSetState\t8\txinput1_4.dll\t="
+    assert std.bytes.Bytes.into_str(move rebuilt)? == raw
+
+    let (z_rows, z_bytes) = count_and_bytes_zero_alloc_vf()
+    assert z_rows == VERSIONED_FORWARDS_ROW_COUNT
+    assert z_bytes + VERSIONED_FORWARDS_HEADER.len() + 1 + VERSIONED_FORWARDS_ROW_COUNT == VERSIONED_FORWARDS_BYTES
+}
+
+test "wine12 exports embedded table matches counts routes and boundaries" {
+    assert WINE12_EXPORTS_ROW_COUNT == 4585
+    assert WINE12_EXPORTS_DLL_COUNT == 96
+    assert WINE12_EXPORTS_BYTES == 310126
+    assert WINE12_EXPORTS_HEADER == "module\tsymbol\tordinal\troute\ttarget"
+
+    let raw = wine12_exports_tsv()
+    assert raw.len() == WINE12_EXPORTS_BYTES
+    assert std.hash.fnv1a(raw) == WINE12_EXPORTS_FNV1A
+    assert raw.starts_with("${WINE12_EXPORTS_HEADER}\n")
+    assert raw.ends_with("\n")
+    assert !raw.contains("\r")
+    assert !raw.contains("\n\n")
+
+    let rows: u64 = 0
+    let stub_rows: u64 = 0
+    let syscall_rows: u64 = 0
+    let forward_rows: u64 = 0
+    let ordinal_rows: u64 = 0
+    let has_dollar = false
+    let first = ""
+    let last = ""
+    let dlls: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    let slots: Set<str> = Set.new()
+    let rebuilt = std.bytes.Bytes.with_capacity(WINE12_EXPORTS_BYTES)
+    rebuilt.push_str(WINE12_EXPORTS_HEADER)
+    rebuilt.push_byte('\n')
+
+    for_each_wine12_export_line { line =>
+        assert !line.is_empty()
+        rebuilt.push_str(line)
+        rebuilt.push_byte('\n')
+
+        let n = line.len()
+        let t1 = std.text.find_byte_in(line, 0, n, '\t')
+        assert t1 < n
+        let t2 = std.text.find_byte_in(line, t1 + 1, n, '\t')
+        assert t2 < n
+        let t3 = std.text.find_byte_in(line, t2 + 1, n, '\t')
+        assert t3 < n
+        let t4 = std.text.find_byte_in(line, t3 + 1, n, '\t')
+        assert t4 < n
+        assert std.text.find_byte_in(line, t4 + 1, n, '\t') == n
+
+        let module: view str = line[0..t1]
+        let sym: view str = line[t1 + 1..t2]
+        let slot: view str = line[t2 + 1..t3]
+        let route: view str = line[t3 + 1..t4]
+        let target: view str = line[t4 + 1..n]
+
+        assert valid_module_name(module)
+        let has_ord = slot != "-"
+        if has_ord {
+            let .Some(ord) = parse_ordinal_strict(slot) else {
+                assert false
+                return
+            }
+            assert slots.insert("${module}\t$ord")
+            ordinal_rows += 1
+        }
+
+        let hidden = sym.starts_with("#")
+        if hidden {
+            assert has_ord
+            assert sym[1..sym.len()] == slot
+        } else {
+            assert valid_symbol_name(sym)
+        }
+        if sym.contains("$") {
+            has_dollar = true
+        }
+
+        if route == "stub" || route == "syscall" {
+            if route == "syscall" {
+                assert !hidden
+                assert module == "ntdll.dll" || module == "win32u.dll"
+                syscall_rows += 1
+            } else {
+                stub_rows += 1
+            }
+            if !hidden {
+                assert target == "="
+            } else {
+                assert target == "-" || valid_symbol_name(target)
+            }
+        } else {
+            assert valid_module_name(route)
+            assert route != module
+            if target == "=" {
+                assert valid_symbol_name(sym)
+            } else {
+                assert valid_symbol_name(target)
+            }
+            forward_rows += 1
+        }
+
+        let _ = dlls.insert(module.to_owned())
+        assert keys.insert("${module}\t${sym}")
+
+        if rows == 0 {
+            first = line.to_owned()
+        }
+        last = line.to_owned()
+        rows += 1
+    }
+
+    assert rows == WINE12_EXPORTS_ROW_COUNT
+    assert dlls.len() == WINE12_EXPORTS_DLL_COUNT
+    assert stub_rows == 693
+    assert syscall_rows == 272
+    assert stub_rows + syscall_rows == 965
+    assert forward_rows == 3620
+    assert ordinal_rows == 149
+    assert has_dollar
+    assert first == "advapi32.dll\tCredProfileLoaded\t-\tstub\t="
+    assert last == "wkscli.dll\tNetWkstaUserSetInfo\t-\tnetapi32.dll\t="
+    assert std.bytes.Bytes.into_str(move rebuilt)? == raw
+
+    let (z_rows, z_bytes) = count_and_bytes_zero_alloc_w12()
+    assert z_rows == WINE12_EXPORTS_ROW_COUNT
+    assert z_bytes + WINE12_EXPORTS_HEADER.len() + 1 + WINE12_EXPORTS_ROW_COUNT == WINE12_EXPORTS_BYTES
+}
+
+test "embedded tables match checked in source TSV files byte for byte" {
+    provide { std.sys.SystemFs } {
+        let .Some(disk_vf) = read_first_existing(
+            "data/versioned_forwards.tsv",
+            "blood/data/versioned_forwards.tsv",
+        )? else {
+            assert false
+            return
+        }
+        let .Some(disk_w12) = read_first_existing(
+            "../db/wine12_exports.tsv",
+            "db/wine12_exports.tsv",
+        )? else {
+            assert false
+            return
+        }
+        assert versioned_forwards_tsv() == disk_vf
+        assert wine12_exports_tsv() == disk_w12
+        let (vf_len, w12_len) = raw_accessor_lens_zero_alloc()
+        assert vf_len == VERSIONED_FORWARDS_BYTES && w12_len == WINE12_EXPORTS_BYTES
+    }
+}
