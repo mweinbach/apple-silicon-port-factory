@@ -41,9 +41,12 @@ pub fn Fence.new(
     if (flags & (std.u32.MAX ^ FENCE_FLAG_KNOWN_MASK)) != 0 {
         fail .InvalidArg { message: "unknown D3D12_FENCE_FLAGS bits in $flags" }
     }
-    if (flags & (FENCE_FLAG_SHARED | FENCE_FLAG_SHARED_CROSS_ADAPTER)) != 0 {
-        fail .Unsupported { message: "shared or cross-adapter fences are not supported" }
+    if (flags & FENCE_FLAG_SHARED_CROSS_ADAPTER) != 0 {
+        fail .Unsupported { message: "cross-adapter fences are not supported" }
     }
+    // `FENCE_FLAG_SHARED` is backed by a real `MTLSharedEvent` (shareable across
+    // queues/devices); cross-process NT handle export (`CreateSharedHandle`) stays
+    // rejected at the COM layer.
     let inner = try {
         metal_core.sync.SharedEvent.new_on(dev, initial_value, port_metal4.AtomicSlot.null())?
     } catch {
