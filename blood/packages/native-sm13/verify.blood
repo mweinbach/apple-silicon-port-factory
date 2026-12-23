@@ -1,0 +1,525 @@
+namespace native_sm13
+
+// Check every instruction before optimization. A malformed dead write must
+// still fail. Branch merges intersect the definitely initialized components.
+
+@derive(Copy, Eq)
+priv enum BlockKind {
+    If
+    Repeat
+}
+
+priv struct Block {
+    kind: BlockKind
+    before: std.BTreeMap<Register, u8>
+    yes: Option<std.BTreeMap<Register, u8>>
+}
+
+priv struct BranchJoin {
+    after: std.BTreeMap<Register, u8>
+    other: Option<std.BTreeMap<Register, u8>>
+}
+
+@derive(Copy, Eq)
+priv struct CopySource {
+    reg: Register
+    mask: u8
+}
+
+@derive(Copy, Eq)
+priv struct StaticFlow {
+    outer: bool
+    value: Option<bool>
+}
+
+priv fn stack_has_kind(stack: [Block], kind: BlockKind) -> bool {
+    for b in stack {
+        if b.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn verify_validate(p: Program) -> std.BTreeMap<Register, u8> fails { Sm13Error } {
+    let defined: std.BTreeMap<Register, u8> = std.BTreeMap.new()
+    let outputs: std.BTreeMap<Register, u8> = std.BTreeMap.new()
+    let stack: Vec<Block> = []
+    let before_write: Option<(Register, u8)> = .None
+    for ins in p.code {
+        let at = ins.at
+        let op = ins.op
+        for n in 0..ins.src.len() {
+            let s = ins.src[n]
+            let valid = match op {
+                .If => s.reg is .Bool(_)
+                .Rep => s.reg is .Int(_)
+                .Sample(_) if n == 1 => s.reg is .Sampler(_)
+                .IfCompare(_) if s.reg == .VFace => true
+                _ => s.reg is .Temp(_) | .Input(_) | .Float(_) | .Texture(_) | .Coord(_) | .VPos
+            }
+            if !valid {
+                fail err_invalid(at, "illegal source ${register_debug(s.reg)} for ${op_debug(op)}")
+            }
+        }
+        let reads = ins_reads(ins, p)
+        for pair in reads {
+            let reg = pair.0
+            let mask = pair.1
+            let available: u8 = if program_is_input(p, reg) {
+                match p.declarations.get_cloned(reg) {
+                    .Some(d) => d.mask
+                    .None => if p.version.major == 1 {
+                        15
+                    } else {
+                        fail err_invalid(at, "missing input DCL for ${register_debug(reg)}")
+                    }
+                }
+            } else if reg is .Float(_) | .Int(_) | .Bool(_) | .Sampler(_) {
+                15
+            } else {
+                match before_write {
+                    .Some(bw) => if ins.coissued && bw.0 == reg { bw.1 } else { masks_get(defined, reg) }
+                    .None => masks_get(defined, reg)
+                }
+            }
+            let missing = mask & (~available)
+            if missing != 0 {
+                fail err_invalid(
+                    at,
+                    "read of undefined ${register_debug(reg)} components ${fmt_hex(missing.to_u64())}",
+                )
+            }
+        }
+        match op {
+            .Phase => {
+                defined = masks_phase_clear_temp_alpha(defined)
+            }
+            .If | .IfCompare(_) => {
+                stack.push(Block { kind: .If, before: defined.clone(), yes: .None })
+            }
+            .Else => {
+                let .Some(top) = stack.try_pop() else {
+                    fail err_invalid(at, "ELSE without IF")
+                }
+                if top.kind != .If {
+                    fail err_invalid(at, "ELSE without IF")
+                }
+                if top.yes.is_some() {
+                    fail err_invalid(at, "duplicate ELSE")
+                }
+                let prev = std.mem.replace(mut defined, top.before.clone())
+                stack.push(Block { kind: .If, before: top.before, yes: .Some(prev) })
+            }
+            .EndIf => {
+                let .Some(top) = stack.try_pop() else {
+                    fail err_invalid(at, "ENDIF without IF")
+                }
+                if top.kind != .If {
+                    fail err_invalid(at, "ENDIF without IF")
+                }
+                match top.yes {
+                    .Some(yes_masks) => { defined = masks_intersect(defined, yes_masks) }
+                    .None => { defined = masks_intersect(defined, top.before) }
+                }
+            }
+            .Rep => {
+                // Bound the amount of work even for arbitrary uploaded counts.
+                if stack_has_kind(stack, .Repeat) {
+                    fail err_unsupported(at, "nested REP")
+                }
+                stack.push(Block { kind: .Repeat, before: defined.clone(), yes: .None })
+            }
+            .EndRep => {
+                let .Some(top) = stack.try_pop() else {
+                    fail err_invalid(at, "ENDREP without REP")
+                }
+                if top.kind != .Repeat {
+                    fail err_invalid(at, "ENDREP without REP")
+                }
+                defined = top.before // zero iterations are possible
+            }
+            _ => {
+                if op_uses_derivatives(op) && stack_has_kind(stack, .If) {
+                    fail err_unsupported(at, "derivative or implicit texture LOD inside conditional flow")
+                }
+            }
+        }
+        if stack.len() > 24 {
+            fail err_unsupported(at, "control nesting exceeds 24")
+        }
+        if ins.dst is .Some(d) {
+            before_write = .Some((d.reg, masks_get(defined, d.reg)))
+            if program_is_output(p, d.reg) {
+                if (d.reg is .Output(_)) && p.version.major == 3 {
+                    let decl_ok = match p.declarations.get_cloned(d.reg) {
+                        .Some(decl) => (decl.mask & d.mask) == d.mask
+                        .None => false
+                    }
+                    if !decl_ok {
+                        fail err_invalid(at, "missing or incomplete output DCL for ${register_debug(d.reg)}")
+                    }
+                }
+                masks_or(mut outputs, d.reg, d.mask)
+            } else if !((d.reg is .Temp(_) | .Address) || (version_early_pixel(p.version) && (d.reg is .Texture(_)))) {
+                fail err_invalid(at, "illegal destination ${register_debug(d.reg)}")
+            }
+            // SM2 SINCOS invalidates unwritten xyz. SM1.4 TEXCRD leaves
+            // alpha (and z on divide) undefined even if rN was written before.
+            let cur = masks_get(defined, d.reg)
+            let next: u8 = if op == .SinCos && p.version.major == 2 {
+                cur & 8
+            } else if op == .TexCoord && !version_early_pixel(p.version) {
+                0
+            } else {
+                cur
+            }
+            defined.insert(d.reg, next | d.mask)
+        }
+    }
+    if !stack.is_empty() {
+        fail err_invalid(p.end, "unterminated IF or REP")
+    }
+    let first_err: Option<Sm13Error> = .None
+    let has_pos = false
+    outputs.for_each { r, mask =>
+        if first_err.is_none() {
+            if (masks_get(defined, r) & mask) != mask {
+                first_err = .Some(err_unsupported(p.end, "output ${register_debug(r)} is not defined on every path"))
+            } else if !version_is_vertex(p.version) && r != .Depth && mask != 15 {
+                first_err = .Some(err_unsupported(
+                    p.end,
+                    "partial color result ${register_debug(r)} mask ${fmt_hex(mask.to_u64())}",
+                ))
+            }
+        }
+        if version_is_vertex(p.version) && mask == 15 && program_io(p, r, mask).semantic == .Some(Semantic.position()) {
+            has_pos = true
+        }
+    }
+    if first_err is .Some(err) {
+        fail err.clone()
+    }
+    if version_is_vertex(p.version) {
+        if !has_pos {
+            fail err_invalid(p.end, "vertex shader must write a complete POSITION0")
+        }
+    } else {
+        let color0: Register = if p.version.major == 1 { .Temp(0) } else { .Target(0) }
+        if !outputs.contains(color0) {
+            fail err_unsupported(p.end, "pixel shader needs a color result in r0 (SM1) or oC0")
+        }
+    }
+    outputs
+}
+
+// Fold only exact, shader-local control values. Do this *after* validation
+// so malformed instructions cannot hide behind a constant condition.
+priv fn prune_static_flow(mut p: Program, mut removed: Vec<u64>) {
+    let stack: Vec<StaticFlow> = []
+    let active = true
+    let old_code = std.mem.replace(mut p.code, [])
+    let kept: Vec<Instruction> = Vec.with_capacity(old_code.len())
+    for ins in move old_code {
+        let keep = match ins.op {
+            .If | .IfCompare(_) | .Rep => {
+                let source = ins.src[0]
+                let value: Option<bool> = match p.definitions.get_cloned(source.reg) {
+                    .Some(v) => match ins.op {
+                        .If => .Some((v[0] != 0) != (source.modifier == 13))
+                        .Rep => if v[0].to_i32() <= 0 { .Some(false) } else { .None }
+                        _ => .None
+                    }
+                    .None => .None
+                }
+                stack.push(StaticFlow { outer: active, value })
+                let k = active && value.is_none()
+                active = active && (value ?? true)
+                k
+            }
+            .Else => {
+                let top = stack[stack.len() - 1]
+                active = top.outer && top.value != .Some(true)
+                top.outer && top.value.is_none()
+            }
+            .EndIf | .EndRep => {
+                let last = stack.len() - 1
+                let top = stack[last]
+                stack.truncate(last)
+                active = top.outer
+                top.outer && top.value.is_none()
+            }
+            _ => active
+        }
+        if keep {
+            kept.push(move ins)
+        } else {
+            removed.push(ins.at)
+        }
+    }
+    p.code = kept
+}
+
+// FXC copies constants to temporaries to meet register read-port limits.
+// Within a basic block, redirect uses of an unchanged copy to its immutable
+// source. Preserve consumer modifiers and swizzles. The liveness pass below
+// removes the MOV only if every remaining use was covered by the copied lanes.
+priv fn propagate_copies(mut p: Program) {
+    if p.version.major == 1 {
+        return // mutable tN, co-issue and legacy range rules
+    }
+    let copies: [Option<CopySource>; 32] = [.None; 32] // SM2/3 temporary register file
+    for i in 0..p.code.len() {
+        if op_is_flow(p.code[i].op) {
+            for k in 0u64..32 {
+                copies[k] = .None
+            }
+            continue
+        }
+        let reads = ins_reads(p.code[i], p)
+        let src_len = p.code[i].src.len()
+        for si in 0..src_len {
+            let sreg = p.code[i].src[si].reg
+            if sreg is .Temp(n) {
+                if copies[n.to_u64()] is .Some(cs) {
+                    let covered = for pair in reads {
+                        if pair.0 == sreg && (pair.1 & cs.mask) != pair.1 {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if covered {
+                        p.code[i].src[si].reg = cs.reg
+                    }
+                }
+            }
+        }
+        if p.code[i].dst is .Some(d) {
+            if d.reg is .Temp(n) {
+                let is_copy = p.code[i].op == .Mov && !d.saturate && d.shift == 0
+                let entry: Option<CopySource> = if is_copy && p.code[i].src.len() > 0 {
+                    let s = p.code[i].src[0]
+                    if (s.reg is .Float(_) | .Input(_) | .Texture(_))
+                        && s.swizzle == 0xe4
+                        && s.modifier == 0
+                        && s.relative.is_none()
+                    {
+                        .Some(CopySource { reg: s.reg, mask: d.mask })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                copies[n.to_u64()] = entry
+            }
+        }
+    }
+}
+
+// FXC frequently ends a pixel shader with "op rN, ...; mov oC0, rN".
+// Forward only the final whole-register store. The temporary has no later
+// users, the producer still reads its old sources, and no math is reordered.
+priv fn forward_final_store(mut p: Program, mut removed: Vec<u64>) {
+    if p.code.len() < 2 {
+        return
+    }
+    let last_idx = p.code.len() - 1
+    let prod_idx = last_idx - 1
+    if p.version.major == 1 || p.code[last_idx].op != .Mov {
+        return
+    }
+    let .Some(from) = p.code[prod_idx].dst else { return }
+    let .Some(to) = p.code[last_idx].dst else { return }
+    let src = p.code[last_idx].src[0]
+    if !(from.reg is .Temp(_))
+        || !program_is_output(p, to.reg)
+        || from.reg != src.reg
+        || from.mask != 15
+        || to.mask != 15
+        || to.saturate
+        || src.swizzle != 0xe4
+        || src.modifier != 0
+    {
+        return
+    }
+    let store_at = p.code[last_idx].at
+    removed.push(store_at)
+    let pos = removed.len() - 1
+    while pos > 0 && removed[pos - 1] > store_at {
+        removed[pos] = removed[pos - 1]
+        pos -= 1
+    }
+    removed[pos] = store_at
+    p.code.truncate(last_idx)
+    p.code[prod_idx].dst = .Some(Dest {
+        reg: to.reg
+        mask: from.mask
+        saturate: from.saturate
+        shift: from.shift
+    })
+}
+
+priv fn verify_eliminate(mut p: Program, move initial_live: std.BTreeMap<Register, u8>) -> Vec<u64> {
+    let removed: Vec<u64> = []
+    prune_static_flow(mut p, mut removed)
+    propagate_copies(mut p)
+
+    // Walk each arm backwards from the same join. At the condition take
+    // the union, including the bypass path of an IF without ELSE.
+    let live = initial_live
+    let branches: Vec<BranchJoin> = []
+    let repeating = false
+    let index = p.code.len()
+    while index > 0 {
+        index -= 1
+        if index + 1 < p.code.len() && p.code[index + 1].coissued {
+            continue // already processed with the second half
+        }
+        if p.code[index].coissued {
+            let .Some(d0) = p.code[index - 1].dst else { continue }
+            let .Some(d1) = p.code[index].dst else { continue }
+            if (masks_get(live, d0.reg) & d0.mask) == 0 && (masks_get(live, d1.reg) & d1.mask) == 0 {
+                removed.push(p.code[index - 1].at)
+                removed.push(p.code[index].at)
+                continue
+            }
+            masks_clear(mut live, d0.reg, d0.mask)
+            masks_clear(mut live, d1.reg, d1.mask)
+            for pair in ins_reads(p.code[index - 1], p) {
+                masks_or(mut live, pair.0, pair.1)
+            }
+            for pair in ins_reads(p.code[index], p) {
+                masks_or(mut live, pair.0, pair.1)
+            }
+            continue
+        }
+        match p.code[index].op {
+            .EndIf => {
+                branches.push(BranchJoin { after: live.clone(), other: .None })
+            }
+            .Else => {
+                let .Some(top) = branches.try_pop() else { continue }
+                let prev = std.mem.replace(mut live, top.after.clone())
+                branches.push(BranchJoin { after: top.after, other: .Some(prev) })
+            }
+            .If | .IfCompare(_) => {
+                let .Some(top) = branches.try_pop() else { continue }
+                match top.other {
+                    .Some(other_masks) => {
+                        other_masks.for_each { r, mask => masks_or(mut live, r, mask) }
+                    }
+                    .None => {
+                        top.after.for_each { r, mask => masks_or(mut live, r, mask) }
+                    }
+                }
+            }
+            // A dynamic REP can run zero times or carry any read into the
+            // next iteration. Keep its body and propagate every read out.
+            .EndRep => { repeating = true }
+            .Rep => { repeating = false }
+            _ => {}
+        }
+        if !repeating {
+            if p.code[index].dst is .Some(d) {
+                if (masks_get(live, d.reg) & d.mask) == 0 {
+                    removed.push(p.code[index].at)
+                    continue
+                }
+                masks_clear(mut live, d.reg, d.mask)
+            }
+        }
+        // Discard is observable even when the following writes overwrite r0.
+        for pair in ins_reads(p.code[index], p) {
+            masks_or(mut live, pair.0, pair.1)
+        }
+    }
+    removed.sort_u64()
+    let old_code = std.mem.replace(mut p.code, [])
+    let kept: Vec<Instruction> = Vec.with_capacity(old_code.len())
+    for ins in move old_code {
+        if (try removed.binary_search(ins.at)).is_err() {
+            kept.push(move ins)
+        }
+    }
+    p.code = kept
+    forward_final_store(mut p, mut removed)
+    removed
+}
+
+priv fn verify_analyze(mut p: Program, optimize: bool) -> Translation fails { Sm13Error } {
+    let outputs = verify_validate(p)?
+    let instructions = p.code.len()
+    let eliminated: Vec<u64> = if optimize {
+        verify_eliminate(mut p, outputs.clone())
+    } else {
+        []
+    }
+    let reads: std.BTreeMap<Register, u8> = std.BTreeMap.new()
+    let bindings = Bindings.new()
+    for ins in p.code {
+        for s in ins.src {
+            if s.relative.is_some() {
+                bindings.relative_floats = true
+            }
+        }
+        for pair in ins_reads(ins, p) {
+            masks_or(mut reads, pair.0, pair.1)
+        }
+    }
+    let inputs: Vec<Io> = []
+    let bad_pixel_pos = false
+    reads.for_each { reg, mask =>
+        if program_is_input(p, reg) {
+            let io = program_io(p, reg, mask)
+            if !version_is_vertex(p.version) && io.semantic == .Some(Semantic.position()) {
+                bad_pixel_pos = true
+            } else {
+                inputs.push(io)
+            }
+        } else if !p.definitions.contains(reg) {
+            match reg {
+                .Float(n) => { bindings.floats.push(n) }
+                .Int(n) => { bindings.ints.push(n) }
+                .Bool(n) => { bindings.bools.push(n) }
+                .Sampler(register) => {
+                    bindings.samplers.push(SamplerBinding {
+                        register
+                        dimension: program_sampler_dim(p, register)
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+    if bad_pixel_pos {
+        fail err_unsupported(p.end, "pixel POSITION0 varying (use vPos for window position)")
+    }
+    let out_ios: Vec<Io> = []
+    outputs.for_each { r, m =>
+        out_ios.push(program_io(p, r, m))
+    }
+    let discards = false
+    let uses_derivatives = false
+    for ins in p.code {
+        if ins.op == .Kill {
+            discards = true
+        }
+        if op_uses_derivatives(ins.op) {
+            uses_derivatives = true
+        }
+    }
+    Translation {
+        version: p.version
+        entry_point: version_entry_point(p.version)
+        msl: ""
+        inputs
+        outputs: out_ios
+        bindings
+        discards
+        uses_derivatives
+        instructions
+        eliminated
+    }
+}

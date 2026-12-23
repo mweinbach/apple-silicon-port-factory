@@ -1,0 +1,813 @@
+namespace native_sm13
+
+// DWORD framing is deliberately independent of lowering. COM GetFunction
+// also needs to round-trip comments and instructions the compiler declines.
+
+priv const MAX_WORDS: u64 = 65536
+priv const END_TOKEN: u32 = 0xffff
+priv const COMMENT_OPCODE: u16 = 0xfffe
+
+// Exact IEEE-754 bit patterns of D3DSINCOSCONST1 and D3DSINCOSCONST2:
+//   [-1.5500992e-6, -2.170139e-5, 0.0026041667, 0.00026041668]
+//   [-0.020833334,  -0.125,       1.0,          0.5]
+priv const SINCOS_CONST1: [u32; 4] = [0xb5d00d01, 0xb7b60b61, 0x3b2aaaab, 0x39888889]
+priv const SINCOS_CONST2: [u32; 4] = [0xbcaaaaab, 0xbe000000, 0x3f800000, 0x3f000000]
+
+priv fn decode_operands(v: Version, token: u32, at: u64) -> u64 fails { Sm13Error } {
+    let op = token.to_u16()
+    if (token & 0x8000_0000) != 0 {
+        fail err_invalid(at, "expected instruction, found parameter token")
+    }
+    if op == COMMENT_OPCODE {
+        return (token >> 16).to_u64()
+    }
+    if op == END_TOKEN.to_u16() {
+        fail err_invalid(at, "malformed END token")
+    }
+    if v.major >= 2 {
+        return ((token >> 24) & 15).to_u64()
+    }
+    // SM1 lacks a length field. Include legacy texture operations even where
+    // lowering will reject them, so that an opaque shader can be retrieved.
+    if op == 0 || op == 0xfffd {
+        0
+    } else if op == 65 || op == 87 {
+        1
+    } else if (op == 64 || op == 66) && version_early_pixel(v) {
+        1
+    } else if op == 1
+        || op == 6
+        || op == 7
+        || (op >= 14 && op <= 16)
+        || op == 19
+        || op == 31
+        || op == 64
+        || (op >= 66 && op <= 75)
+        || (op >= 77 && op <= 79)
+        || (op >= 82 && op <= 86)
+    {
+        2
+    } else if op == 2
+        || op == 3
+        || op == 5
+        || (op >= 8 && op <= 13)
+        || op == 17
+        || (op >= 20 && op <= 24)
+        || op == 76
+        || op == 89
+    {
+        3
+    } else if op == 4 || op == 18 || op == 80 || op == 88 {
+        4
+    } else if op == 81 {
+        5
+    } else {
+        fail err_unsupported(
+            at,
+            "unknown SM1 opcode ${fmt_hex_padded(op.to_u64(), 4)}, cannot determine instruction length",
+        )
+    }
+}
+
+/// Read one lengthless D3D function. The callback receives a word offset and
+/// must return `None` on an unreadable word. Never probes past an instruction END.
+pub fn collect_tokens(read: u64 -> Option<u32>) -> Vec<u32> fails { Sm13Error } {
+    let .Some(header) = read(0) else {
+        fail err_invalid(0, "truncated or unreadable shader (expected END or instruction data)")
+    }
+    let v = version_parse(header)?
+    let words: Vec<u32> = [header]
+    while true {
+        let at = words.len()
+        if at >= MAX_WORDS {
+            fail err_invalid(at, "shader exceeds 65536 words or is missing END")
+        }
+        let .Some(token) = read(at) else {
+            fail err_invalid(at, "truncated or unreadable shader (expected END or instruction data)")
+        }
+        words.push(token)
+        if token == END_TOKEN {
+            return words
+        }
+        let count = decode_operands(v, token, at)?
+        for _ in 0..count {
+            let idx = words.len()
+            if idx >= MAX_WORDS {
+                fail err_invalid(idx, "shader exceeds 65536 words or is missing END")
+            }
+            let .Some(arg) = read(idx) else {
+                fail err_invalid(idx, "truncated or unreadable shader (expected END or instruction data)")
+            }
+            words.push(arg)
+        }
+    }
+    words
+}
+
+priv fn decode_program(words: [u32]) -> Program fails { Sm13Error } {
+    if words.len() > MAX_WORDS {
+        fail err_invalid(MAX_WORDS, "shader exceeds 65536 words")
+    }
+    if words.len() == 0 {
+        fail err_invalid(0, "missing version")
+    }
+    let version = version_parse(words[0])?
+    let p = Program {
+        version
+        declarations: std.BTreeMap.new()
+        samplers: std.BTreeMap.new()
+        definitions: std.BTreeMap.new()
+        code: []
+        end: 0
+    }
+    let at: u64 = 1
+    let phase = false
+    let previous: Option<u64> = .None
+    while at < words.len() {
+        let token = words[at]
+        if token == END_TOKEN {
+            if at + 1 != words.len() {
+                fail err_invalid(at + 1, "trailing words after END")
+            }
+            p.end = at
+            return p
+        }
+        let n = decode_operands(version, token, at)?
+        let end = at + 1 + n
+        if end > words.len() {
+            fail err_invalid(
+                at,
+                "truncated opcode ${fmt_hex_padded(token.to_u16().to_u64(), 4)}, expected $n operand words",
+            )
+        }
+        let op = token.to_u16()
+        if op != COMMENT_OPCODE {
+            if (token & 0x1000_0000) != 0 {
+                fail err_unsupported(at, "predicated instruction")
+            }
+            let coissued = (token & 0x4000_0000) != 0
+            if coissued && !version_early_pixel(version) {
+                fail err_unsupported(at, "co-issue outside ps_1_0 through ps_1_3")
+            }
+            if (token & 0x2000_0000) != 0 || (version.major == 1 && (token & 0x0f00_0000) != 0) {
+                fail err_invalid(at, "reserved instruction bits set")
+            }
+            let used: u64 = 0
+            let index = p.code.len()
+            let args = words[at + 1..end]
+            decode_instruction(
+                version,
+                at,
+                args,
+                mut used,
+                mut p,
+                op,
+                (token >> 16).to_u8(),
+                mut phase,
+            )?
+            if coissued {
+                let follows_prev = match previous {
+                    .Some(prev_idx) => prev_idx + 1 == index
+                    .None => false
+                }
+                if !follows_prev
+                    || index == 0
+                    || index == p.code.len()
+                    || !ins_can_pair(p.code[index - 1], p.code[index])
+                {
+                    fail err_unsupported(at, "expected a co-issued RGB and alpha arithmetic pair")
+                }
+                p.code[index].coissued = true
+            }
+            previous = if p.code.len() > index { .Some(index) } else { .None }
+            if used != n {
+                fail err_invalid(
+                    at,
+                    "wrong instruction length for opcode ${fmt_hex_padded(op.to_u64(), 4)}: consumed $used of $n operands",
+                )
+            }
+            if p.code.len() > 4096 {
+                fail err_unsupported(at, "more than 4096 executable instructions")
+            }
+        }
+        at = end
+    }
+    fail err_invalid(at, "missing END")
+}
+
+priv fn next_word(at: u64, args: [u32], mut used: u64) -> u32 fails { Sm13Error } {
+    if used >= args.len() {
+        fail err_invalid(at, "instruction too short for its operands")
+    }
+    let w = args[used]
+    used += 1
+    w
+}
+
+priv fn decode_register(v: Version, ins_at: u64, used: u64, w: u32) -> Register fails { Sm13Error } {
+    let at = ins_at + used
+    if (w & 0x8000_c000) != 0x8000_0000 {
+        fail err_invalid(at, "invalid parameter token ${fmt_hex_padded(w.to_u64(), 8)}")
+    }
+    let n = (w & 0x7ff).to_u16()
+    let kind = ((w >> 28) & 7) | ((w >> 8) & 24)
+    let vs = version_is_vertex(v)
+    let m = v.major
+    let temps: u16 = if vs && m == 1 {
+        12
+    } else if vs && m == 2 && v.minor == 0 {
+        12
+    } else if !vs && version_early_pixel(v) {
+        2
+    } else if !vs && m == 1 {
+        6
+    } else {
+        32
+    }
+    let inputs: u16 = if vs {
+        16
+    } else if m == 3 {
+        10
+    } else {
+        2
+    }
+    let coords: u16 = if version_early_pixel(v) {
+        4
+    } else if m == 1 {
+        6
+    } else {
+        8
+    }
+    let out_limit: u16 = if m == 3 { 12 } else { 8 }
+    if kind == 0 && n < temps {
+        .Temp(n)
+    } else if kind == 1 && n < inputs {
+        .Input(n)
+    } else if kind == 2 && n < version_floats(v) {
+        .Float(n)
+    } else if kind == 3 && vs && n == 0 {
+        .Address
+    } else if kind == 3 && !vs && m < 3 && n < coords {
+        .Texture(n)
+    } else if kind == 4 && vs && m < 3 && n == 0 {
+        .Position
+    } else if kind == 4 && vs && m < 3 && n <= 2 {
+        fail err_unsupported(at, "fog and point-size raster outputs")
+    } else if kind == 5 && vs && m < 3 && n < 2 {
+        .Color(n)
+    } else if kind == 6 && vs && n < out_limit {
+        .Output(n)
+    } else if kind == 7 && m >= 2 && n < 16 {
+        .Int(n)
+    } else if kind == 8 && !vs && m >= 2 && n < 4 {
+        .Target(n)
+    } else if kind == 9 && !vs && m >= 2 && n == 0 {
+        .Depth
+    } else if kind == 10 && m >= 2 && ((!vs && n < 16) || (vs && m == 3 && n < 4)) {
+        .Sampler(n)
+    } else if kind == 14 && m >= 2 && n < 16 {
+        .Bool(n)
+    } else if kind == 17 && !vs && m == 3 && n == 0 {
+        .VPos
+    } else if kind == 17 && !vs && m == 3 && n == 1 {
+        .VFace
+    } else if (kind >= 11 && kind <= 13) || kind == 15 || kind == 16 || kind == 18 || kind == 19 {
+        fail err_unsupported(at, "register file $kind, index $n")
+    } else {
+        fail err_invalid(at, "register file $kind, index $n is out of range for ${v.to_string()}")
+    }
+}
+
+priv fn decode_dest(
+    v: Version,
+    ins_at: u64,
+    args: [u32],
+    mut used: u64,
+    declaration: bool,
+) -> Dest fails { Sm13Error } {
+    let w = next_word(ins_at, args, mut used)?
+    let reg = decode_register(v, ins_at, used, w)?
+    let mask = ((w >> 16) & 15).to_u8()
+    let mods = (w >> 20) & 15
+    let shift = ((w << 4).to_i32() >> 28).to_i8()
+    let at = ins_at + used
+    if (w & 0x2000) != 0 {
+        fail err_unsupported(at, "relative destination")
+    }
+    if mask == 0 {
+        fail err_invalid(at, "empty write mask")
+    }
+    // Partial precision permits full precision. Centroid needs a different
+    // interpolation qualifier and must never be silently dropped.
+    if (mods & (~3u32)) != 0 || (declaration && (mods & 1) != 0) || ((mods & 2) != 0 && version_is_vertex(v)) {
+        fail err_unsupported(at, "destination modifiers ${fmt_hex(mods.to_u64())} (including centroid)")
+    }
+    let in_scale = if version_early_pixel(v) {
+        shift >= -1 && shift <= 2
+    } else {
+        shift >= -3 && shift <= 3
+    }
+    if shift != 0 && (declaration || version_is_vertex(v) || v.major != 1 || !in_scale) {
+        fail err_invalid(at, "invalid destination scale")
+    }
+    if reg == .Depth && mask != 1 && mask != 15 {
+        fail err_invalid(at, "oDepth is scalar")
+    }
+    Dest {
+        reg
+        mask: if reg == .Depth { 1 } else { mask }
+        saturate: (mods & 1) != 0
+        shift
+    }
+}
+
+priv fn decode_source(
+    v: Version,
+    ins_at: u64,
+    args: [u32],
+    mut used: u64,
+) -> Source fails { Sm13Error } {
+    let w = next_word(ins_at, args, mut used)?
+    let reg = decode_register(v, ins_at, used, w)?
+    let at = ins_at + used
+    let modifier = ((w >> 24) & 15).to_u8()
+    let swizzle = (w >> 16).to_u8()
+    let is_non_float_file = reg is .Sampler(_) | .Int(_) | .Bool(_)
+    let mod_ok = if modifier == 0 {
+        true
+    } else if modifier == 1 {
+        !is_non_float_file
+    } else if modifier >= 2 && modifier <= 8 {
+        !version_is_vertex(v) && v.major == 1
+    } else if modifier == 9 || modifier == 10 {
+        !version_is_vertex(v) && v.major == 1 && v.minor == 4
+    } else if modifier == 11 || modifier == 12 {
+        v.major >= 2 && !is_non_float_file
+    } else if modifier == 13 {
+        reg is .Bool(_)
+    } else {
+        false
+    }
+    if !mod_ok {
+        fail err_unsupported(at, "source modifier $modifier on ${register_debug(reg)} for ${v.to_string()}")
+    }
+    let relative: Option<u8> = if (w & 0x2000) == 0 {
+        .None
+    } else {
+        if !version_is_vertex(v) || !(reg is .Float(_)) {
+            fail err_unsupported(at, "only vertex c[a0.component + n] relative access is supported")
+        }
+        if v.major == 1 {
+            .Some(0)
+        } else {
+            let index = next_word(ins_at, args, mut used)?
+            let lane = ((index >> 16) & 3).to_u8()
+            if decode_register(v, ins_at, used, index)? != .Address
+                || (index & 0x0fff_2000) != lane.to_u32() * 0x0055_0000
+            {
+                fail err_unsupported(at + 1, "expected an unmodified, replicated a0 component")
+            }
+            .Some(lane)
+        }
+    }
+    Source {
+        reg
+        swizzle
+        modifier
+        relative
+    }
+}
+
+priv fn decode_declaration(
+    v: Version,
+    ins_at: u64,
+    args: [u32],
+    mut used: u64,
+    mut p: Program,
+) fails { Sm13Error } {
+    let usage = next_word(ins_at, args, mut used)?
+    let d = decode_dest(v, ins_at, args, mut used, true)?
+    if d.reg is .Sampler(slot) {
+        if (usage & (~0x7800_0000u32)) != 0x8000_0000 || d.mask != 15 {
+            fail err_invalid(ins_at, "malformed sampler DCL")
+        }
+        let ty = (usage >> 27) & 15
+        let dimension: Dimension = match ty {
+            2 => .D2
+            3 => .Cube
+            4 => .Volume
+            _ => fail err_unsupported(ins_at, "sampler dimension $ty")
+        }
+        if p.samplers.replace(slot, dimension) is .Some(_) {
+            fail err_invalid(ins_at, "duplicate sampler declaration")
+        }
+        return
+    }
+    if (usage & (~0x000f_000fu32)) != 0x8000_0000 || (usage & 15) > 13 {
+        fail err_invalid(ins_at, "invalid DCL usage token")
+    }
+    let raw_sem = Semantic {
+        usage: (usage & 15).to_u8()
+        index: ((usage >> 16) & 15).to_u8()
+    }
+    let semantic: Option<Semantic> = match d.reg {
+        .Input(_) if version_is_vertex(v) || v.major == 3 => .Some(raw_sem)
+        .Output(_) if v.major == 3 => {
+            if raw_sem.usage == 4
+                || raw_sem.usage == 9
+                || raw_sem.usage == 11
+                || raw_sem.usage == 12
+                || raw_sem.usage == 13
+            {
+                fail err_unsupported(ins_at, "special vertex output ${semantic_debug(raw_sem)}")
+            }
+            .Some(raw_sem)
+        }
+        .Input(_) | .Texture(_) if v.major == 2 && !version_is_vertex(v) => program_io(p, d.reg, d.mask).semantic
+        .VPos if (d.mask & (~3u8)) == 0 => .None
+        .VFace => .None
+        _ => fail err_invalid(ins_at, "illegal declaration of ${register_debug(d.reg)}")
+    }
+    let io = Io {
+        register: d.reg
+        semantic
+        mask: d.mask
+    }
+    if semantic is .Some(_) {
+        let d_is_out = program_is_output(p, d.reg)
+        let dup_sem = false
+        p.declarations.for_each { _, existing =>
+            if existing.semantic == semantic && program_is_output(p, existing.register) == d_is_out {
+                dup_sem = true
+            }
+        }
+        if dup_sem {
+            fail err_unsupported(ins_at, "duplicate or split semantic ${semantic_debug(raw_sem)}")
+        }
+    }
+    if p.declarations.replace(d.reg, io) is .Some(_) {
+        fail err_unsupported(ins_at, "duplicate or packed DCL for ${register_debug(d.reg)}")
+    }
+}
+
+priv fn decode_definition(
+    v: Version,
+    ins_at: u64,
+    args: [u32],
+    mut used: u64,
+    mut p: Program,
+    opcode: u16,
+) fails { Sm13Error } {
+    let d = decode_dest(v, ins_at, args, mut used, true)?
+    let valid_dst = (opcode == 81 && (d.reg is .Float(_)))
+        || (opcode == 47 && (d.reg is .Bool(_)))
+        || (opcode == 48 && (d.reg is .Int(_)))
+    if d.mask != 15 || !valid_dst {
+        fail err_invalid(ins_at, "DEF, DEFB or DEFI has the wrong destination")
+    }
+    let value: [u32; 4] = [0; 4]
+    let count: u64 = if opcode == 47 { 1 } else { 4 }
+    for i in 0..count {
+        value[i] = next_word(ins_at, args, mut used)?
+    }
+    if p.definitions.replace(d.reg, value) is .Some(_) {
+        fail err_invalid(ins_at, "duplicate definition of ${register_debug(d.reg)}")
+    }
+}
+
+priv fn u32x4_eq(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn decode_opcode(v: Version, ins_at: u64, op: u16, ctrl: u8) -> (Op, u64) fails { Sm13Error } {
+    let vs = version_is_vertex(v)
+    let m = v.major
+    match op {
+        1 => (.Mov, 1)
+        2 => (.Add, 2)
+        3 => (.Sub, 2)
+        4 => (.Mad, 3)
+        5 => (.Mul, 2)
+        6 if vs || m >= 2 => (.Rcp, 1)
+        7 if vs || m >= 2 => (.Rsq, 1)
+        8 => (.Dp3, 2)
+        9 if vs || m >= 2 || v.minor >= 2 => (.Dp4, 2)
+        10 if vs || m >= 2 => (.Min, 2)
+        11 if vs || m >= 2 => (.Max, 2)
+        12 if vs => (.Slt, 2)
+        13 if vs => (.Sge, 2)
+        14 if vs || m >= 2 => (.Exp, 1)
+        15 if vs || m >= 2 => (.Log, 1)
+        16 if vs => (.Lit, 1)
+        17 if vs => (.Dst, 2)
+        18 if !vs || m >= 2 => (.Lrp, 3)
+        19 if vs || m >= 2 => (.Frc, 1)
+        20 if vs || m >= 2 => (.Matrix { width: 4, rows: 4 }, 2)
+        21 if vs || m >= 2 => (.Matrix { width: 4, rows: 3 }, 2)
+        22 if vs || m >= 2 => (.Matrix { width: 3, rows: 4 }, 2)
+        23 if vs || m >= 2 => (.Matrix { width: 3, rows: 3 }, 2)
+        24 if vs || m >= 2 => (.Matrix { width: 3, rows: 2 }, 2)
+        32 if m >= 2 => (.Pow, 2)
+        33 if m >= 2 => (.Crs, 2)
+        35 if m >= 2 => (.Abs, 1)
+        36 if m >= 2 => (.Nrm, 1)
+        37 if m >= 2 => (.SinCos, if m == 2 { 3 } else { 1 })
+        38 if m >= 2 => (.Rep, 1)
+        39 if m >= 2 => (.EndRep, 0)
+        40 if m >= 2 => (.If, 1)
+        41 if m >= 2 && ctrl >= 1 && ctrl <= 6 => (.IfCompare(ctrl), 2)
+        42 if m >= 2 => (.Else, 0)
+        43 if m >= 2 => (.EndIf, 0)
+        46 if vs && m >= 2 => (.Mov, 1)
+        78 if vs => (if m == 1 { .ExpParts } else { .Exp }, 1)
+        79 if vs && m >= 2 => (.Log, 1)
+        80 if !vs && m == 1 => (.Cnd, 3)
+        88 if !vs && (m >= 2 || v.minor >= 2) => (.Cmp, 3)
+        90 if !vs && m >= 2 => (.Dp2Add, 3)
+        91 if !vs && m >= 2 => (.Dsx, 1)
+        92 if !vs && m >= 2 => (.Dsy, 1)
+        _ => fail err_unsupported(
+            ins_at,
+            "opcode ${fmt_hex_padded(op.to_u64(), 4)} or control $ctrl for ${v.to_string()}",
+        )
+    }
+}
+
+priv fn decode_instruction(
+    v: Version,
+    at: u64,
+    args: [u32],
+    mut used: u64,
+    mut p: Program,
+    op: u16,
+    ctrl: u8,
+    mut phase: bool,
+) fails { Sm13Error } {
+    let vs = version_is_vertex(v)
+    let m = v.major
+    if ctrl != 0 && op != 41 && op != 66 {
+        fail err_unsupported(
+            at,
+            "control bits ${fmt_hex(ctrl.to_u64())} on opcode ${fmt_hex_padded(op.to_u64(), 4)}",
+        )
+    }
+    if (op == 31 || op == 47 || op == 48 || op == 81) && !p.code.is_empty() {
+        fail err_invalid(at, "declarations and definitions must precede code")
+    }
+    if op == 0 {
+        return
+    }
+    if op == 31 {
+        decode_declaration(v, at, args, mut used, mut p)?
+        return
+    }
+    if op == 47 || op == 48 || op == 81 {
+        decode_definition(v, at, args, mut used, mut p, op)?
+        return
+    }
+    if op == 0xfffd && !vs && m == 1 && v.minor == 4 && !phase {
+        phase = true
+        p.code.push(ins_new(at, .Phase, .None, []))
+        return
+    }
+    if op == 64 || op == 65 || op == 66 || op == 93 || op == 95 {
+        decode_texture(v, at, args, mut used, mut p, op, ctrl, phase)?
+        return
+    }
+    if (op == 69 || op == 70 || op == 85) && version_early_pixel(v) && (op == 69 || v.minor >= 2) {
+        decode_dependent(v, at, args, mut used, mut p, op)?
+        return
+    }
+
+    let (kind, n) = decode_opcode(v, at, op, ctrl)?
+    let dst: Option<Dest> = if op_is_flow(kind) {
+        .None
+    } else {
+        let d = decode_dest(v, at, args, mut used, false)?
+        if (op == 46) != (d.reg == .Address && m >= 2)
+            || (d.reg == .Address && ((op != 1 && op != 46) || d.saturate || (m == 1 && d.mask != 1)))
+        {
+            fail err_invalid(at, "invalid address register write")
+        }
+        if (kind == .Crs && (d.mask & 8) != 0) || (kind == .SinCos && (d.mask & (~3u8)) != 0) {
+            fail err_invalid(at, "undefined result components for ${op_debug(kind)}")
+        }
+        .Some(d)
+    }
+
+    let src: Vec<Source> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let s = decode_source(v, at, args, mut used)?
+        src.push(s)
+    }
+    for s in src {
+        if s.modifier == 9 || s.modifier == 10 {
+            fail err_invalid(at, "projective divide requires ps_1_4 TEXLD or TEXCRD")
+        }
+    }
+
+    if kind == .SinCos {
+        let dst_reg: Register = match dst {
+            .Some(d) => d.reg
+            .None => .Address
+        }
+        if !(dst_reg is .Temp(_)) {
+            fail err_invalid(at, "SINCOS requires a temporary destination")
+        }
+        if m == 2 {
+            // D3DSINCOSCONST1/2 are fixed by the SM2 contract. A native
+            // sin/cos replaces the approximation only for verified values.
+            for idx in 0u64..2 {
+                let s = src[idx + 1]
+                let expected = if idx == 0 { SINCOS_CONST1 } else { SINCOS_CONST2 }
+                let matches_def = match p.definitions.get_cloned(s.reg) {
+                    .Some(bits) => u32x4_eq(bits, expected)
+                    .None => false
+                }
+                if !(s.reg is .Float(_))
+                    || s.relative.is_some()
+                    || s.modifier != 0
+                    || s.swizzle != 0xe4
+                    || !matches_def
+                {
+                    fail err_unsupported(at, "SM2 SINCOS needs local D3DSINCOSCONST1/2 definitions")
+                }
+            }
+            src.truncate(1)
+        }
+    }
+
+    if kind == .Cnd && version_early_pixel(v) && (src[0].reg != .Temp(0) || src[0].swizzle != 255) {
+        fail err_invalid(at, "ps_1_1\u{2013}1_3 CND requires r0.a")
+    }
+
+    if kind is .Matrix { rows, .. } {
+        let .Float(base) = src[1].reg else {
+            fail err_unsupported(at, "matrix rows must come from consecutive float constants")
+        }
+        let d_mask: u8 = match dst {
+            .Some(d) => d.mask
+            .None => 0
+        }
+        let valid_mask: u8 = (1u8 << rows) - 1
+        if (d_mask & (~valid_mask)) != 0 || base + rows.to_u16() > version_floats(v) {
+            fail err_invalid(at, "matrix result mask or row range is out of bounds")
+        }
+        let tmpl = src[1]
+        for row in 1u8..rows {
+            src.push(Source {
+                reg: .Float(base + row.to_u16())
+                swizzle: tmpl.swizzle
+                modifier: tmpl.modifier
+                relative: tmpl.relative
+            })
+        }
+    }
+
+    p.code.push(ins_new(at, kind, dst, move src))
+}
+
+priv fn decode_dependent(
+    v: Version,
+    at: u64,
+    args: [u32],
+    mut used: u64,
+    mut p: Program,
+    op: u16,
+) fails { Sm13Error } {
+    let d = decode_dest(v, at, args, mut used, false)?
+    let s = decode_source(v, at, args, mut used)?
+    let .Texture(stage) = d.reg else {
+        fail err_invalid(at, "dependent texture operation expects tM, tN")
+    }
+    let .Texture(input) = s.reg else {
+        fail err_invalid(at, "dependent texture operation expects tM, tN")
+    }
+    if input >= stage || d.mask != 15 || d.shift != 0 || d.saturate || s.swizzle != 0xe4 {
+        fail err_invalid(at, "expected tM, tN with M > N and no masks or swizzles")
+    }
+    if op == 85 && (s.modifier == 0 || s.modifier == 4) {
+        p.code.push(ins_new(at, .Dp3, .Some(d), [source_plain(.Coord(stage)), s]))
+    } else if (op == 69 || op == 70) && s.modifier == 0 {
+        // TEXREG2AR selects (w,x), TEXREG2GB selects (y,z).
+        let swizzled = Source {
+            reg: s.reg
+            swizzle: if op == 69 { 0x03 } else { 0x09 }
+            modifier: s.modifier
+            relative: s.relative
+        }
+        p.samplers.insert(stage, .D2)
+        p.code.push(ins_new(at, .Sample(.Implicit), .Some(d), [swizzled, source_plain(.Sampler(stage))]))
+    } else {
+        fail err_unsupported(at, "dependent texture source modifier")
+    }
+}
+
+priv fn decode_texture(
+    v: Version,
+    at: u64,
+    args: [u32],
+    mut used: u64,
+    mut p: Program,
+    op: u16,
+    ctrl: u8,
+    phase: bool,
+) fails { Sm13Error } {
+    let m = v.major
+    if (version_is_vertex(v) && op != 95)
+        || (op == 95 && m < 3)
+        || (op == 93 && m < 2)
+        || (op == 64 && m != 1)
+    {
+        fail err_unsupported(at, "texture opcode $op for ${v.to_string()}")
+    }
+    let d = decode_dest(v, at, args, mut used, false)?
+    if op == 65 {
+        let reg: Register = match d.reg {
+            .Texture(n) if version_early_pixel(v) => .Coord(n)
+            .Texture(_) | .Temp(_) | .Input(_) if !version_early_pixel(v) => d.reg
+            _ => fail err_invalid(at, "bad TEXKILL operand")
+        }
+        if d.shift != 0 || d.saturate || d.mask != 15 {
+            fail err_invalid(at, "modified TEXKILL operand")
+        }
+        p.code.push(ins_new(at, .Kill, .None, [source_plain(reg)]))
+        return
+    }
+    let coord = if version_early_pixel(v) {
+        let .Texture(n) = d.reg else {
+            fail err_invalid(at, "expected tN destination")
+        }
+        source_plain(.Coord(n))
+    } else {
+        if !(d.reg is .Temp(_)) {
+            fail err_invalid(at, "texture instruction requires rN destination")
+        }
+        decode_source(v, at, args, mut used)?
+    }
+    if m == 1 && !version_early_pixel(v) {
+        if !(coord.reg is .Texture(_) | .Temp(_)) || (coord.modifier != 0 && coord.modifier != 9 && coord.modifier != 10) {
+            fail err_invalid(at, "expected ps_1_4 texture coordinate")
+        }
+        if (coord.reg is .Temp(_)) && !phase {
+            fail err_invalid(at, "ps_1_4 dependent read requires PHASE")
+        }
+        if op == 64 {
+            if !(coord.reg is .Texture(_)) {
+                fail err_invalid(at, "TEXCRD requires tN")
+            }
+            // Alpha, and z after a projective divide, are undefined.
+            let keep_mask: u8 = if coord.modifier == 0 { 7 } else { 3 }
+            d.mask &= keep_mask
+            if d.mask == 0 {
+                fail err_invalid(at, "empty TEXCRD result")
+            }
+        }
+    }
+    if op == 64 {
+        p.code.push(ins_new(at, .TexCoord, .Some(d), [coord]))
+        return
+    }
+    let mode: Sampling = if op == 66 && ctrl == 0 {
+        .Implicit
+    } else if op == 66 && ctrl == 1 && m >= 2 {
+        .Project
+    } else if op == 66 && ctrl == 2 && m >= 2 {
+        .Bias
+    } else if op == 93 && ctrl == 0 {
+        .Grad
+    } else if op == 95 && ctrl == 0 {
+        .Level
+    } else {
+        fail err_unsupported(at, "texture control $ctrl")
+    }
+    let sampler = if m == 1 {
+        let slot: u16 = match d.reg {
+            .Temp(n) => n
+            .Texture(n) => n
+            _ => 0
+        }
+        p.samplers.insert(slot, .D2)
+        source_plain(.Sampler(slot))
+    } else {
+        decode_source(v, at, args, mut used)?
+    }
+    let .Sampler(slot) = sampler.reg else {
+        fail err_invalid(at, "expected sampler operand")
+    }
+    let .Some(dimension) = p.samplers.get_cloned(slot) else {
+        fail err_invalid(at, "missing DCL for s$slot")
+    }
+    if dimension != .D2 && (mode is .Grad | .Project) {
+        fail err_unsupported(at, "gradient or projected non-2D sample")
+    }
+    if coord.reg is .Sampler(_) {
+        fail err_invalid(at, "sampler used as coordinates")
+    }
+    let src: Vec<Source> = [coord, sampler]
+    if mode == .Grad {
+        src.push(decode_source(v, at, args, mut used)?)
+        src.push(decode_source(v, at, args, mut used)?)
+    }
+    p.code.push(ins_new(at, .Sample(mode), .Some(d), move src))
+}

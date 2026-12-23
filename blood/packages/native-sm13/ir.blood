@@ -1,0 +1,340 @@
+namespace native_sm13
+
+// Register IR. Keep original offsets through validation, liveness and MSL.
+
+priv struct Program {
+    version: Version
+    declarations: std.BTreeMap<Register, Io>
+    samplers: std.BTreeMap<u16, Dimension>
+    definitions: std.BTreeMap<Register, [u32; 4]>
+    code: Vec<Instruction>
+    end: u64
+}
+
+@derive(Copy, Eq)
+priv enum Sampling {
+    Implicit
+    Project
+    Bias
+    Level
+    Grad
+}
+
+@derive(Copy, Eq)
+priv enum Op {
+    Mov
+    Add
+    Sub
+    Mad
+    Mul
+    Rcp
+    Rsq
+    Dp3
+    Dp4
+    Min
+    Max
+    Slt
+    Sge
+    Exp
+    ExpParts
+    Log
+    Lit
+    Dst
+    Lrp
+    Frc
+    Matrix { width: u8, rows: u8 }
+    Pow
+    Crs
+    Abs
+    Nrm
+    SinCos
+    Cnd
+    Cmp
+    Dp2Add
+    Dsx
+    Dsy
+    TexCoord
+    Sample(Sampling)
+    Kill
+    Phase
+    If
+    IfCompare(u8)
+    Else
+    EndIf
+    Rep
+    EndRep
+}
+
+priv fn op_is_flow(op: Op) -> bool {
+    op is .Phase | .If | .IfCompare(_) | .Else | .EndIf | .Rep | .EndRep
+}
+
+priv fn op_uses_derivatives(op: Op) -> bool {
+    match op {
+        .Dsx => true
+        .Dsy => true
+        .Sample(mode) => mode is .Implicit | .Project | .Bias
+        _ => false
+    }
+}
+
+priv fn sampling_debug(mode: Sampling) -> str {
+    match mode {
+        .Implicit => "Implicit"
+        .Project => "Project"
+        .Bias => "Bias"
+        .Level => "Level"
+        .Grad => "Grad"
+    }
+}
+
+priv fn op_debug(op: Op) -> str {
+    match op {
+        .Mov => "Mov"
+        .Add => "Add"
+        .Sub => "Sub"
+        .Mad => "Mad"
+        .Mul => "Mul"
+        .Rcp => "Rcp"
+        .Rsq => "Rsq"
+        .Dp3 => "Dp3"
+        .Dp4 => "Dp4"
+        .Min => "Min"
+        .Max => "Max"
+        .Slt => "Slt"
+        .Sge => "Sge"
+        .Exp => "Exp"
+        .ExpParts => "ExpParts"
+        .Log => "Log"
+        .Lit => "Lit"
+        .Dst => "Dst"
+        .Lrp => "Lrp"
+        .Frc => "Frc"
+        .Matrix { width, rows } => "Matrix { width: $width, rows: $rows }"
+        .Pow => "Pow"
+        .Crs => "Crs"
+        .Abs => "Abs"
+        .Nrm => "Nrm"
+        .SinCos => "SinCos"
+        .Cnd => "Cnd"
+        .Cmp => "Cmp"
+        .Dp2Add => "Dp2Add"
+        .Dsx => "Dsx"
+        .Dsy => "Dsy"
+        .TexCoord => "TexCoord"
+        .Sample(mode) => "Sample(${sampling_debug(mode)})"
+        .Kill => "Kill"
+        .Phase => "Phase"
+        .If => "If"
+        .IfCompare(c) => "IfCompare($c)"
+        .Else => "Else"
+        .EndIf => "EndIf"
+        .Rep => "Rep"
+        .EndRep => "EndRep"
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Dest {
+    reg: Register
+    mask: u8
+    saturate: bool
+    shift: i8
+}
+
+@derive(Copy, Eq)
+priv struct Source {
+    reg: Register
+    swizzle: u8
+    modifier: u8
+    /// a0 component for a relative constant access.
+    relative: Option<u8>
+}
+
+priv fn source_plain(reg: Register) -> Source {
+    Source {
+        reg
+        swizzle: 0xe4
+        modifier: 0
+        relative: .None
+    }
+}
+
+priv fn source_component(s: Source, lane: u8) -> u8 {
+    (s.swizzle >> (2 * lane)) & 3
+}
+
+priv fn source_read_mask(s: Source, lanes: u8) -> u8 {
+    let mask: u8 = 0
+    for i in 0u8..4 {
+        if (lanes & (1u8 << i)) != 0 {
+            mask |= 1u8 << source_component(s, i)
+        }
+    }
+    // ps_1_4 projective division uses the original z or w before selection.
+    let extra: u8 = match s.modifier {
+        9 => 4
+        10 => 8
+        _ => 0
+    }
+    mask | extra
+}
+
+priv struct Instruction {
+    at: u64
+    op: Op
+    dst: Option<Dest>
+    src: Vec<Source>
+    /// Second half of an SM1 RGB/alpha pair. Both read the pre-pair registers.
+    coissued: bool
+}
+
+priv fn ins_new(at: u64, op: Op, dst: Option<Dest>, move src: Vec<Source>) -> Instruction {
+    Instruction {
+        at
+        op
+        dst
+        src
+        coissued: false
+    }
+}
+
+priv fn ins_pair_lane(ins: Instruction) -> Option<bool> {
+    let .Some(d) = ins.dst else { return .None }
+    if !(d.reg is .Temp(_)) {
+        return .None
+    }
+    let is_alu = ins.op is .Mov | .Add | .Sub | .Mad | .Mul | .Lrp | .Cmp
+    if (is_alu || ins.op == .Dp3) && d.mask == 7 {
+        .Some(false)
+    } else if is_alu && d.mask == 8 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+priv fn ins_can_pair(first: Instruction, second: Instruction) -> bool {
+    if first.coissued {
+        return false
+    }
+    let .Some(a) = ins_pair_lane(first) else { return false }
+    let .Some(b) = ins_pair_lane(second) else { return false }
+    a != b
+}
+
+priv fn program_sampler_dim(p: Program, slot: u16) -> Dimension {
+    p.samplers.get_cloned(slot) ?? .D2
+}
+
+/// Components consumed before the source swizzle. Used for both definite
+/// assignment and link requirements (e.g. a 2D TEX does not read t0.zw).
+priv fn ins_reads(ins: Instruction, p: Program) -> Vec<(Register, u8)> {
+    let mask: u8 = match ins.dst {
+        .Some(d) => d.mask
+        .None => 15
+    }
+    let reads: Vec<(Register, u8)> = []
+    for n in 0..ins.src.len() {
+        let s = ins.src[n]
+        let lanes: u8 = match ins.op {
+            .Rcp | .Rsq | .Exp | .ExpParts | .Log | .Pow | .SinCos | .If | .IfCompare(_) | .Rep => 1
+            .Dp3 | .Crs => 7
+            .Dp4 => 15
+            .Nrm => 7 | (mask & 8)
+            .Lit => 11
+            .Dst => if n == 0 { 6 } else { 10 }
+            .Dp2Add => if n == 2 { 1 } else { 3 }
+            .Kill => if p.version.major == 1 { 7 } else { 15 }
+            .TexCoord => if version_early_pixel(p.version) { 7 } else { mask }
+            .Matrix { width, .. } => (1u8 << width) - 1
+            .Sample(mode) => {
+                let slot: u16 = match ins.src[1].reg {
+                    .Sampler(k) => k
+                    _ => 0
+                }
+                let coords: u8 = if program_sampler_dim(p, slot) == .D2 { 3 } else { 7 }
+                if n == 1 {
+                    15
+                } else if n == 0 && (mode is .Project | .Bias | .Level) {
+                    coords | 8
+                } else {
+                    coords
+                }
+            }
+            _ => mask
+        }
+        if s.relative is .Some(lane) {
+            reads.push((.Address, 1u8 << lane))
+        }
+        reads.push((s.reg, source_read_mask(s, lanes)))
+    }
+    reads
+}
+
+priv fn program_is_output(p: Program, r: Register) -> bool {
+    (r is .Position | .Color(_) | .Output(_) | .Target(_) | .Depth)
+        || (!version_is_vertex(p.version) && p.version.major == 1 && r == .Temp(0))
+}
+
+priv fn program_is_input(p: Program, r: Register) -> bool {
+    (r is .Input(_) | .Coord(_) | .VPos | .VFace)
+        || ((r is .Texture(_)) && !version_early_pixel(p.version))
+}
+
+priv fn program_io(p: Program, register: Register, mask: u8) -> Io {
+    let semantic: Option<Semantic> = match register {
+        .Position => .Some(Semantic.position())
+        .Color(n) | .Target(n) => .Some(Semantic.color(n.to_u8()))
+        .Temp(n) if n == 0 => .Some(Semantic.color(0))
+        .Depth => .Some(Semantic { usage: 12, index: 0 })
+        .Input(n) if !version_is_vertex(p.version) && p.version.major < 3 => .Some(Semantic.color(n.to_u8()))
+        .Coord(n) | .Texture(n) => .Some(Semantic.texcoord(n.to_u8()))
+        .Output(n) if p.version.major < 3 => .Some(Semantic.texcoord(n.to_u8()))
+        _ => match p.declarations.get_cloned(register) {
+            .Some(d) => d.semantic
+            .None => .None
+        }
+    }
+    Io { register, semantic, mask }
+}
+
+priv fn masks_get(m: std.BTreeMap<Register, u8>, r: Register) -> u8 {
+    m.get_cloned(r) ?? 0
+}
+
+priv fn masks_or(mut m: std.BTreeMap<Register, u8>, r: Register, bits: u8) {
+    let cur = masks_get(m, r)
+    m.insert(r, cur | bits)
+}
+
+priv fn masks_clear(mut m: std.BTreeMap<Register, u8>, r: Register, bits: u8) {
+    let cur = masks_get(m, r)
+    m.insert(r, cur & (~bits))
+}
+
+priv fn masks_intersect(
+    a: std.BTreeMap<Register, u8>,
+    b: std.BTreeMap<Register, u8>,
+) -> std.BTreeMap<Register, u8> {
+    let out: std.BTreeMap<Register, u8> = std.BTreeMap.new()
+    a.for_each { r, ma =>
+        let kept = ma & masks_get(b, r)
+        if kept != 0 {
+            out.insert(r, kept)
+        }
+    }
+    out
+}
+
+priv fn masks_phase_clear_temp_alpha(a: std.BTreeMap<Register, u8>) -> std.BTreeMap<Register, u8> {
+    let out: std.BTreeMap<Register, u8> = std.BTreeMap.new()
+    a.for_each { r, ma =>
+        if r is .Temp(_) {
+            out.insert(r, ma & 7)
+        } else {
+            out.insert(r, ma)
+        }
+    }
+    out
+}

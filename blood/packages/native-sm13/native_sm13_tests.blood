@@ -1,0 +1,708 @@
+namespace native_sm13
+
+// Unit tests ported from `crates/dxil-metal/src/native_sm13/tests.rs`.
+// Deferred tests (requiring `artifact*` / `shader_types` / `wire` or `xcrun metal`):
+//   - `portable_metadata_keeps_each_register_file_without_source`
+//   - `portable_metadata_rejects_impossible_stage_interfaces`
+//   - `portable_key_separates_requests_even_when_the_msl_matches`
+//   - `metal_compiles_both_lowerings` (`#[ignore = "requires Xcode Metal Toolchain"]`)
+
+priv const FIXTURE_END: u32 = 0xffff
+
+priv fn fixture_vs1() -> Vec<u32> {
+    [
+        0xfffe0101u32, 20, 0xc00f0000, 0x90e40000, 0xa0e40004, // m4x4 oPos, v0, c4
+        1, 0xe0030000, 0x90e40007, // mov oT0.xy, v7
+        FIXTURE_END,
+    ]
+}
+
+priv fn fixture_ps1() -> Vec<u32> {
+    [
+        0xffff0101u32, 66, 0xb00f0000, // tex t0
+        5, 0x811f0000, 0xb0e40000, 0xa0e40002, // mul_x2_sat r0, t0, c2
+        FIXTURE_END,
+    ]
+}
+
+priv fn fixture_paired() -> Vec<u32> {
+    [
+        0xffff0103u32, 66, 0xb00f0000, // tex t0
+        69, 0xb00f0001, 0xb0e40000, // texreg2ar t1, t0
+        1, 0x800f0000, 0xb0e40001, // mov r0, t1
+        5, 0x80070000, 0x80e40000, 0xa0e40000, // mul r0.rgb, r0, c0
+        0x40000001, 0x80080000, 0x80aa0000, // +mov r0.a, r0.b
+        FIXTURE_END,
+    ]
+}
+
+priv fn fixture_sincos() -> Vec<u32> {
+    [
+        0xfffe0200u32, 0x0200001f, 0x80000000, 0x900f0000, 0x05000051, 0xa00f0001, 0xb5d00d01, 0xb7b60b61,
+        0x3b2aaaab, 0x39888889, 0x05000051, 0xa00f0002, 0xbcaaaaab, 0xbe000000, 0x3f800000, 0x3f000000,
+        0x04000025, 0x80030000, 0x90000000, 0xa0e40001, 0xa0e40002, 0x02000001, 0xc0030000, 0x80e40000,
+        0x02000001, 0xc00c0000, 0x90e40000, FIXTURE_END,
+    ]
+}
+
+priv fn fixture_vs2() -> Vec<u32> {
+    [
+        0xfffe0200u32, 0x0200001f, 0x80000000, 0x900f0002, // dcl_position v2
+        0x0200001f, 0x80000005, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40002, 0x02000001, 0xe0030000,
+        0x90e40000, FIXTURE_END,
+    ]
+}
+
+priv fn fixture_ps2() -> Vec<u32> {
+    [
+        0xffff0200u32, 0x0200001f, 0x80000000, 0xb0030000, // dcl t0.xy
+        0x0200001f, 0x90000000, 0xa00f0803, // dcl_2d s3
+        0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40803, 0x02000001, 0x800f0800,
+        0x80c60000, // mov oC0, r0.zyxw
+        FIXTURE_END,
+    ]
+}
+
+priv fn fixture_vs3() -> Vec<u32> {
+    [
+        0xfffe0300u32, 0x0200001f, 0x80000000, 0x900f0001, 0x0200001f, 0x80000000,
+        0xe00f0005, // position o5
+        0x0200001f, 0x80020005, 0xe0030000, // texcoord2 o0.xy
+        0x02000001, 0xe00f0005, 0x90e40001, 0x02000001, 0xe0030000, 0xa0e40003, FIXTURE_END,
+    ]
+}
+
+priv fn fixture_ps3() -> Vec<u32> {
+    [
+        0xffff0300u32, 0x0200001f, 0x80020005, 0x90030004, // texcoord2 v4.xy
+        0x05000051, 0xa00f0004, 0x3f800000, 0, FIXTURE_END, 0x80000000, // def c4
+        0x01000028, 0xe0e40801, // if b1
+        0x02000001, 0x800f0000, 0x90500004, // v4.xxyy
+        42, 0x02000001, 0x800f0000, 0xa0e40004, 43, 0x01000026, 0xf0e40002, // rep i2
+        0x03000002, 0x800f0000, 0x80e40000, 0xa0e40001, 39, 0x02000001, 0x800f0800, 0x80e40000, FIXTURE_END,
+    ]
+}
+
+priv fn words_to_bytes(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for w in words {
+        port_bytes.append_u32_le(mut out, w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn vec_insert_slice(mut v: Vec<u32>, at: u64, items: [u32]) {
+    let out: Vec<u32> = Vec.with_capacity(v.len() + items.len())
+    for i in 0..at {
+        out.push(v[i])
+    }
+    for x in items {
+        out.push(x)
+    }
+    for i in at..v.len() {
+        out.push(v[i])
+    }
+    v = out
+}
+
+priv fn vec_drain_range(mut v: Vec<u32>, from: u64, to: u64) {
+    let out: Vec<u32> = Vec.with_capacity(v.len() - (to - from))
+    for i in 0..from {
+        out.push(v[i])
+    }
+    for i in to..v.len() {
+        out.push(v[i])
+    }
+    v = out
+}
+
+priv fn expect_err<T>(res: Result<T, Sm13Error>) -> Sm13Error needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => {
+            assert false
+            err_invalid(0, "unreachable")
+        }
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn assert_u16_eq(actual: [u16], expected: [u16]) needs { std.test.Asserts } {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_u64_eq(actual: [u64], expected: [u64]) needs { std.test.Asserts } {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_u32_eq(actual: [u32], expected: [u32]) needs { std.test.Asserts } {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+test "frame only at instruction boundaries" {
+    let fixtures: Vec<Vec<u32>> = [
+        fixture_vs1(),
+        fixture_ps1(),
+        fixture_paired(),
+        fixture_sincos(),
+        fixture_vs2(),
+        fixture_ps2(),
+        fixture_vs3(),
+        fixture_ps3(),
+    ]
+    for fixture in fixtures {
+        let w: Vec<u32> = [fixture[0], 0x0003fffe, 0x42415443, FIXTURE_END, 0xffffffff]
+        for i in 1..fixture.len() {
+            w.push(fixture[i])
+        }
+        let collected = collect_tokens { n => .Some(w[n]) }?
+        assert_u32_eq(collected, w)
+        let raw = words_to_bytes(w)
+        let t = translate(raw)?
+        assert detect(raw) == .Some(t.version)
+        for end in 0..w.len() {
+            assert (try translate_words(w.view_of()[0..end])).is_err()
+            assert (try collect_tokens { n => if n < end { .Some(w[n]) } else { .None } }).is_err()
+        }
+        w.push(FIXTURE_END)
+        let e = expect_err(try translate_words(w))
+        assert e.message.contains("trailing")
+    }
+    assert (try translate([0u8, 1, 254, 255, 0])).is_err()
+    assert detect(b"DXBC").is_none()
+    let too_long = expect_err(try collect_tokens { i => .Some(if i == 0 { 0xfffe0300u32 } else { 0u32 }) })
+    assert too_long.word == 65536
+}
+
+test "coissue reads pre pair values and dependent texture uses its own stage" {
+    let paired = fixture_paired()
+    let t = translate_words(paired)?
+    assert t.msl.contains("tex1.sample(s1, t0.wxxx.xy)")
+    assert t.inputs.len() == 1
+    assert t.bindings.samplers.len() == 2
+    let p_alpha = t.msl.find("r0.w = r0.zzzz.w")?
+    let p_rgb = t.msl.find("r0.xyz = pair9.xyz")?
+    assert p_alpha < p_rgb
+    assert t.eliminated.is_empty()
+
+    let bad = paired.clone()
+    bad[7] = 0x80080000 // the paired RGB write cannot initialize its sibling's source
+    bad[11] = 0xb0e40001
+    let e = expect_err(try translate_words(bad))
+    assert e.message.contains("undefined Temp")
+    bad[13] = 1 // in sequence the same read is valid
+    assert (try translate_words(bad)).is_ok()
+
+    let overwritten = paired.clone()
+    vec_insert_slice(mut overwritten, 16, [1u32, 0x800f0000, 0xa0e40001])
+    let t2 = translate_words(overwritten)?
+    assert_u64_eq(t2.eliminated, [1u64, 3, 6, 9, 13])
+    assert t2.bindings.samplers.is_empty()
+}
+
+test "legacy math requires the right model and coefficients" {
+    let vs_exp = translate_words([0xfffe0101u32, 78, 0xc00f0000, 0x90000000, FIXTURE_END])?
+    assert vs_exp.msl.contains("exp2(floor(")
+    let sincos = fixture_sincos()
+    let vs_sc = translate_words(sincos)?
+    assert vs_sc.msl.contains("cos(") && vs_sc.msl.contains("sin(")
+    assert vs_sc.bindings.constant_bytes() == 0
+    let modified = sincos.clone()
+    modified[6] ^= 1
+    let e = expect_err(try translate_words(modified))
+    assert e.message.contains("SINCOS")
+
+    let paired = fixture_paired()
+    let dot: Vec<u32> = []
+    for i in 0u64..6 {
+        dot.push(paired[i])
+    }
+    dot[3] = 85 // texdp3 t1, t0
+    dot.push(1)
+    dot.push(0x800f0000)
+    dot.push(0xb0e40001)
+    dot.push(FIXTURE_END)
+    let t = translate_words(dot)?
+    assert t.msl.contains("dot(coord1.xyz, t0.xyz)")
+    assert t.bindings.samplers.len() == 1
+    assert t.inputs[1].mask == 7
+}
+
+test "stages link by semantics and read masks" {
+    let vs = translate_words(fixture_vs1())?
+    let ps = translate_words(fixture_ps1())?
+    assert vs.inputs[1] == Io { register: .Input(7), semantic: .None, mask: 3 }
+    assert_u16_eq(vs.bindings.floats, [4u16, 5, 6, 7])
+    assert vs.msl.contains("dot(v0, k.c[7])")
+    assert ps.inputs[0] == Io { register: .Coord(0), semantic: .Some(Semantic.texcoord(0)), mask: 3 }
+    assert ps.msl.contains("saturate(") && ps.msl.contains("* 2.0f")
+    assert ps.uses_derivatives
+    validate_link(vs, ps)?
+
+    let vs2 = translate_words(fixture_vs2())?
+    assert vs2.inputs[1].semantic == .Some(Semantic.position())
+    let ps2 = translate_words(fixture_ps2())?
+    assert ps2.bindings.samplers.len() == 1
+    assert ps2.bindings.samplers[0] == SamplerBinding { register: 3, dimension: .D2 }
+    assert ps2.msl.contains("oC0 = r0.zyxw")
+    validate_link(vs2, ps2)?
+
+    vs2.outputs[1].mask = 1
+    let e_mask = expect_err(try validate_link(vs2, ps2))
+    assert e_mask.message.contains("mask")
+
+    let vs3 = translate_words(fixture_vs3())?
+    let ps3 = translate_words(fixture_ps3())?
+    validate_link(vs3, ps3)?
+    assert (try validate_link(vs3, ps2)).is_err()
+    assert (try validate_link(ps, vs)).is_err()
+}
+
+test "constants keep bits and pack only external banks" {
+    let t = translate_words(fixture_ps3())?
+    assert t.msl.contains("as_type<float>(0x0000ffffu)")
+    assert t.msl.contains("as_type<float>(0x80000000u)")
+    assert t.msl.contains("if ((k.b[1] != 0))")
+    assert_u16_eq(t.bindings.floats, [1u16])
+    assert_u16_eq(t.bindings.ints, [2u16])
+    assert_u16_eq(t.bindings.bools, [1u16])
+    assert t.bindings.constant_bytes() == 96
+    let empty_f: Vec<[f32; 4]> = []
+    let empty_i: Vec<[i32; 4]> = []
+    let empty_b: Vec<i32> = []
+    assert (try t.bindings.pack_constants(empty_f, empty_i, empty_b)).is_err()
+    let floats: [[f32; 4]; 2] = [[2.0f32; 4]; 2]
+    let ints: [[i32; 4]; 3] = [[-7i32; 4]; 3]
+    let bools: [i32; 2] = [0i32, 1i32]
+    let b = t.bindings.pack_constants(floats, ints, bools)?
+    assert port_bytes.read_u32_le(b, 16)? == std.f32.to_bits(2.0f32)
+    assert port_bytes.read_i32_le(b, 64)? == -7i32
+    assert port_bytes.read_i32_le(b, 84)? == 1i32
+    for idx in 88u64..96 {
+        assert b[idx] == 0
+    }
+}
+
+test "dead write removal tracks masks and preserves discard" {
+    let w: Vec<u32> = [
+        0xffff0300u32, 0x02000001, 0x800f0000, 0xa0e40009, // overwritten in full
+        0x02000001, 0x80030000, 0xa0e40001, 0x02000001, 0x800c0000, 0xa0e40002, 0x01000041,
+        0x800f0000, 0x02000001, 0x800f0800, 0xa0e40000, FIXTURE_END,
+    ]
+    let raw = words_to_bytes(w)
+    let t = translate_words(w)?
+    let original = translate_with_options(raw, false)?
+    assert_u16_eq(original.bindings.floats, [0u16, 1, 2, 9])
+    assert_u64_eq(t.eliminated, [1u64])
+    assert_u16_eq(t.bindings.floats, [0u16, 1, 2])
+    assert t.discards && t.msl.contains("discard_fragment()")
+    assert t == translate_words(w)?
+    assert t.stage_key(raw) != original.stage_key(raw)
+
+    let commented = w.clone()
+    vec_insert_slice(mut commented, 1, [0x0001fffe, 42])
+    let with_comment = translate_words(commented)?
+    commented[2] = 43
+    let other = translate_words(commented)?
+    assert with_comment.msl == other.msl
+    let key = other.stage_key(words_to_bytes(commented))
+    commented[2] = 42
+    assert key != with_comment.stage_key(words_to_bytes(commented))
+
+    let bad = w.clone()
+    bad[3] = 0x80e40009 // even dead instructions are checked
+    assert expect_err(try translate_words(bad)).word == 1
+}
+
+test "local control folds before reflection and runtime control keeps both arms" {
+    let w = fixture_ps3()
+    vec_insert_slice(
+        mut w,
+        10,
+        [
+            0x0200002fu32, 0xe00f0801, 0, // defb b1, false
+            0x05000030, 0xf00f0002, 0, 0, 0, 0, // defi i2, 0,0,0,0
+        ],
+    )
+    let t = translate_words(w)?
+    assert t.inputs.is_empty()
+    assert t.bindings == Bindings.new()
+    assert !t.msl.contains("if (") && !t.msl.contains("for (")
+    assert t.instructions - t.eliminated.len() == 1
+    let reference = translate_with_options(words_to_bytes(w), false)?
+    assert reference.inputs.len() == 1
+    assert_u16_eq(reference.bindings.floats, [1u16])
+    w[12] = 1
+    assert translate_words(w)?.inputs.len() == 1
+    // Invalid even when DEFB makes the bad arm unreachable.
+    w[12] = 0
+    w[23] = 0x80e40003
+    assert (try translate_words(w)).is_err()
+
+    let dynamic = fixture_ps3()
+    vec_insert_slice(mut dynamic, 10, [0x02000001u32, 0x800f0000, 0xa0e40009])
+    let td = translate_words(dynamic)?
+    assert_u64_eq(td.eliminated, [10u64]) // both arms overwrite the earlier r0
+    assert_u16_eq(td.bindings.floats, [1u16])
+    vec_drain_range(mut dynamic, 18, 22) // no ELSE, bypass needs c9
+    let td2 = translate_words(dynamic)?
+    assert td2.eliminated.is_empty()
+    assert_u16_eq(td2.bindings.floats, [1u16, 9])
+}
+
+test "copy propagation respects partial writes swizzles and control flow" {
+    let w: Vec<u32> = [
+        0xffff0200u32, 0x02000001, 0x80090001, 0xa0e40002, // mov r1.xw, c2
+        0x03000005, 0x800f0000, 0x81ff0001, 0xa0e40003, // mul r0, -r1.w, c3
+        0x03000002, 0x800f0000, 0x80000001, 0x80e40000, // add r0, r1.x, r0
+        0x02000001, 0x800f0800, 0x80e40000, FIXTURE_END,
+    ]
+    let t = translate_words(w)?
+    assert_u64_eq(t.eliminated, [1u64, 12])
+    assert t.msl.contains("(-k.c[2].wwww) * k.c[3]")
+    assert t.msl.contains("oC0 = (k.c[2].xxxx + r0)")
+    assert !t.msl.contains("float4 r1")
+
+    // Reading through an overlapping write or branch must observe the
+    // current r1. Saturation also prevents forwarding the original c2.
+    let changed = w.clone()
+    vec_insert_slice(mut changed, 4, [0x02000001u32, 0x80010001, 0xa0e40004])
+    let tc = translate_words(changed)?
+    assert tc.msl.contains("r1.wwww")
+    assert_u16_eq(tc.bindings.floats, [2u16, 3, 4])
+
+    let branch = w.clone()
+    branch[0] = 0xffff0300
+    vec_insert_slice(
+        mut branch,
+        4,
+        [0x01000028u32, 0xe0e40800, 0x02000001, 0x80090001, 0xa0e40004, 43],
+    )
+    let tb = translate_words(branch)?
+    assert tb.msl.contains("r1.wwww")
+    assert_u16_eq(tb.bindings.floats, [2u16, 3, 4])
+
+    let saturated = w.clone()
+    saturated[2] |= 1u32 << 20
+    assert translate_words(saturated)?.msl.contains("saturate(k.c[2])")
+}
+
+test "final store preserves producer saturation and declines modified copies" {
+    let w: Vec<u32> = [
+        0xffff0200u32, 0x03000005, 0x801f0000, 0xa0e40001, 0xa0e40002, 0x02000001, 0x800f0800,
+        0x80e40000, FIXTURE_END,
+    ]
+    let t = translate_words(w)?
+    let original = translate_with_options(words_to_bytes(w), false)?
+    assert_u64_eq(t.eliminated, [5u64])
+    assert t.outputs == original.outputs
+    assert t.bindings == original.bindings
+    assert t.msl.contains("oC0 = saturate((k.c[1] * k.c[2]))")
+    assert !t.msl.contains("float4 r0")
+    w[7] = 0x80c60000
+    assert translate_words(w)?.eliminated.is_empty()
+    w[7] = 0x80e40000
+    w[6] |= 1u32 << 20
+    assert translate_words(w)?.eliminated.is_empty()
+}
+
+test "sm14 uses destination sampler and loses alpha at phase" {
+    let w: Vec<u32> = [
+        0xffff0104u32, 66, 0x800f0003, 0xb0e40001, 0xfffd, 66, 0x800f0000, 0x89e40003, FIXTURE_END,
+    ]
+    let t = translate_words(w)?
+    assert t.msl.contains("tex3.sample(s3, t1.xy)")
+    assert t.msl.contains("tex0.sample(s0, (r3 / r3.z).xy)")
+    let bad = w.clone()
+    bad[7] = 0x8ae40003
+    assert expect_err(try translate_words(bad)).message.contains("undefined")
+}
+
+test "relative constants check address and honor local definitions" {
+    let w: Vec<u32> = [
+        0xfffe0101u32, 81, 0xa00f0001, 0, 0, 0, 0, 1, 0xb0010000, 0x90000001, 1, 0xc00f0000,
+        0xa0e42000, FIXTURE_END,
+    ]
+    let t = translate_words(w)?
+    assert t.bindings.relative_floats
+    assert t.bindings.constant_bytes() == 4096
+    assert t.msl.contains("if (index == 1) return c1")
+    assert t.msl.contains("uint(index) < 256u")
+    let bad = w.clone()
+    bad[8] = 0x80010000
+    assert expect_err(try translate_words(bad)).message.contains("undefined Address")
+}
+
+priv fn assert_err_case(words: [u32], word: u64, kind: ErrorKind) needs { std.test.Asserts } {
+    let e = expect_err(try translate_words(words))
+    assert e.word == word
+    assert e.kind == kind
+    assert e.to_string().contains("byte ")
+}
+
+test "errors have locations and do not accept guessed semantics" {
+    assert_err_case([0xfffe0400u32, FIXTURE_END], 0, .Unsupported)
+    assert_err_case([0xffff0300u32, 0x01000001, 0x800f0800, FIXTURE_END], 1, .Invalid)
+    assert_err_case([0xffff0300u32, 0x03000001, 0x800f0800, 0xa0e40000, 0, FIXTURE_END], 1, .Invalid)
+    assert_err_case([0xffff0101u32, 0x40000001, 0x800f0000, 0x90e40000, FIXTURE_END], 1, .Unsupported)
+    assert_err_case([0xffff0300u32, 0x10000001, FIXTURE_END], 1, .Unsupported)
+    assert_err_case([0xffff0300u32, 0x00001234, FIXTURE_END], 1, .Unsupported)
+    assert_err_case([0xfffe0101u32, 1, 0xc00f0000, 0x10e40000, FIXTURE_END], 3, .Invalid)
+    assert_err_case([0xfffe0101u32, 1, 0xc00f0000, 0x90e40010, FIXTURE_END], 3, .Invalid)
+    assert_err_case([0xffff0200u32, 0x02000001, 0x800f0800, 0x90e40000, FIXTURE_END], 1, .Invalid)
+    assert_err_case([0xffff0200u32, 0x03000042, 0x800f0000, 0xa0e40000, 0xa0e40800, FIXTURE_END], 1, .Invalid)
+    assert_err_case([0xffff0300u32, 42, FIXTURE_END], 1, .Invalid)
+    assert_err_case([0xfffe0101u32, FIXTURE_END], 1, .Invalid)
+
+    let missing_else = fixture_ps3()
+    vec_drain_range(mut missing_else, 15, 19) // ELSE and the write to r0, leaving ENDIF intact
+    assert expect_err(try translate_words(missing_else)).message.contains("undefined Temp")
+}
+
+test "float literals and stage key match rust reference" {
+    assert emit_f32_bits(0x00000000) == "0.0f"
+    assert emit_f32_bits(0x3f800000) == "1.0f"
+    assert emit_f32_bits(0x40000000) == "2.0f"
+    assert emit_f32_bits(0x3f000000) == "0.5f"
+    assert emit_f32_bits(0x3e000000) == "0.125f"
+    assert emit_f32_bits(0x3e800000) == "0.25f"
+    assert emit_f32_bits(0x3dcccccd) == "0.1f"
+    assert emit_f32_bits(0x42c80000) == "100.0f"
+    assert emit_f32_bits(0x38d1b717) == "0.0001f"
+    assert emit_f32_bits(0x38bcbe62) == "9e-5f"
+    assert emit_f32_bits(0x3727c5ac) == "1e-5f"
+    assert emit_f32_bits(0x34210fb0) == "1.5e-7f"
+    assert emit_f32_bits(0xb5d00d01) == "-1.5500992e-6f"
+    assert emit_f32_bits(0x58635fa9) == "1000000000000000.0f"
+    assert emit_f32_bits(0x5a0e1bca) == "1e16f"
+    assert emit_f32_bits(0x5bb1a2bc) == "1e17f"
+    assert emit_f32_bits(0x02081cea) == "1e-37f"
+    assert emit_f32_bits(0x7f7fffff) == "3.4028235e38f"
+    assert emit_f32_bits(0x00800000) == "1.1754944e-38f"
+    assert emit_f32_bits(0x47f12000) == "123456.0f"
+    assert emit_f32_bits(0x4996b438) == "1234567.0f"
+    assert emit_f32_bits(0x80000000) == "as_type<float>(0x80000000u)"
+    assert emit_f32_bits(0x00000001) == "as_type<float>(0x00000001u)"
+    assert emit_f32_bits(0x7f800000) == "as_type<float>(0x7f800000u)"
+    assert emit_f32_bits(0xff800000) == "as_type<float>(0xff800000u)"
+    assert emit_f32_bits(0x7fc01234) == "as_type<float>(0x7fc01234u)"
+
+    // Verify SINCOS constant bit patterns match `std.f32.to_bits` of Rust's literals.
+    assert std.f32.to_bits(-1.5500992e-6f32) == SINCOS_CONST1[0]
+    assert std.f32.to_bits(-2.170139e-5f32) == SINCOS_CONST1[1]
+    assert std.f32.to_bits(0.0026041667f32) == SINCOS_CONST1[2]
+    assert std.f32.to_bits(0.00026041668f32) == SINCOS_CONST1[3]
+    assert std.f32.to_bits(-0.020833334f32) == SINCOS_CONST2[0]
+    assert std.f32.to_bits(-0.125f32) == SINCOS_CONST2[1]
+    assert std.f32.to_bits(1.0f32) == SINCOS_CONST2[2]
+    assert std.f32.to_bits(0.5f32) == SINCOS_CONST2[3]
+
+    // Verify XXH64 reference vectors from `crates/dxil-metal/src/hash.rs`.
+    assert std.hash.xxh64(b"", 0) == 0xEF46_DB37_51D8_E999u64
+    assert std.hash.xxh64(b"a", 0) == 0xD24E_C4F1_A98C_6E5Bu64
+    assert std.hash.xxh64(b"abc", 0) == 0x44BC_2CF5_AD77_0999u64
+    assert std.hash.xxh64(b"Nobody inspects the spammish repetition", 0) == 0xFBCE_A83C_8A37_8BF1u64
+
+    // Verify streaming `stage_key` matches one-shot `xxh64` over the length-prefixed payload.
+    let raw = words_to_bytes(fixture_vs1())
+    let t = translate(raw)?
+    let key = t.stage_key(raw)
+    let buf = std.bytes.Bytes.new()
+    let domain = "native-sm13-msl4-safe-precise"
+    port_bytes.append_u64_le(mut buf, domain.len())
+    buf.push_str(domain)
+    port_bytes.append_u32_le(mut buf, ABI_VERSION)
+    port_bytes.append_u64_le(mut buf, raw.len())
+    buf.push_bytes(raw)
+    port_bytes.append_u64_le(mut buf, t.msl.len())
+    buf.push_str(t.msl)
+    assert key.hi == std.hash.xxh64(buf, HASH128_SEED_HI)
+    assert key.lo == std.hash.xxh64(buf, HASH128_SEED_LO)
+    assert key.to_hex().len() == 32
+    assert std.text.show(key) == key.to_hex()
+}
+
+priv fn assert_stage_key(words: [u32], optimize: bool, expected_hex: str) needs { std.test.Asserts } fails { Sm13Error } {
+    let raw = words_to_bytes(words)
+    let t = translate_with_options(raw, optimize)?
+    assert t.stage_key(raw).to_hex() == expected_hex
+}
+
+test "msl and stage keys match rust byte for byte" {
+    assert_stage_key(fixture_vs1(), false, "19d9708492880c6046cd27dcf4caa683")?
+    assert_stage_key(fixture_vs1(), true, "19d9708492880c6046cd27dcf4caa683")?
+    assert_stage_key(fixture_ps1(), false, "f485102782f05c45c1a179e2fc8a546b")?
+    assert_stage_key(fixture_ps1(), true, "f485102782f05c45c1a179e2fc8a546b")?
+    assert_stage_key(fixture_paired(), false, "2b9b10d84613b33607cde5c9e3f19f53")?
+    assert_stage_key(fixture_paired(), true, "2b9b10d84613b33607cde5c9e3f19f53")?
+    assert_stage_key(fixture_sincos(), false, "f95d746935e5b5c758a3ad0830e4a6f6")?
+    assert_stage_key(fixture_sincos(), true, "f95d746935e5b5c758a3ad0830e4a6f6")?
+    assert_stage_key(fixture_vs2(), false, "0cd3bf25bd37ee46bc93d1c1df036c2b")?
+    assert_stage_key(fixture_vs2(), true, "0cd3bf25bd37ee46bc93d1c1df036c2b")?
+    assert_stage_key(fixture_ps2(), false, "bdd7c537bb1d26b6e16fe28782470ad3")?
+    assert_stage_key(fixture_ps2(), true, "bdd7c537bb1d26b6e16fe28782470ad3")?
+    assert_stage_key(fixture_vs3(), false, "a684e5c12f76a43f68f002280feaaf5e")?
+    assert_stage_key(fixture_vs3(), true, "a684e5c12f76a43f68f002280feaaf5e")?
+    assert_stage_key(fixture_ps3(), false, "d19e7f805eb358b85fd6a1a2c934c832")?
+    assert_stage_key(fixture_ps3(), true, "d19e7f805eb358b85fd6a1a2c934c832")?
+    assert_stage_key([0xfffe0101u32, 78, 0xc00f0000, 0x90000000, FIXTURE_END], false, "4ed360b330f0cb44724e0f6f8267a2a4")?
+    assert_stage_key([0xfffe0101u32, 78, 0xc00f0000, 0x90000000, FIXTURE_END], true, "4ed360b330f0cb44724e0f6f8267a2a4")?
+    assert_stage_key([0xffff0104u32, 66, 0x800f0003, 0xb0e40001, 0xfffd, 66, 0x800f0000, 0x89e40003, FIXTURE_END], false, "2c6f87878f5ab777c7dec250137335d6")?
+    assert_stage_key([0xffff0104u32, 66, 0x800f0003, 0xb0e40001, 0xfffd, 66, 0x800f0000, 0x89e40003, FIXTURE_END], true, "2c6f87878f5ab777c7dec250137335d6")?
+    assert_stage_key([0xfffe0101u32, 81, 0xa00f0001, 0, 0, 0, 0, 1, 0xb0010000, 0x90000001, 1, 0xc00f0000, 0xa0e42000, FIXTURE_END], false, "dffced6501ba6894b8f2611903ee29f5")?
+    assert_stage_key([0xfffe0101u32, 81, 0xa00f0001, 0, 0, 0, 0, 1, 0xb0010000, 0x90000001, 1, 0xc00f0000, 0xa0e42000, FIXTURE_END], true, "dffced6501ba6894b8f2611903ee29f5")?
+    let dead: Vec<u32> = [
+        0xffff0300u32, 0x02000001, 0x800f0000, 0xa0e40009,
+        0x02000001, 0x80030000, 0xa0e40001, 0x02000001, 0x800c0000, 0xa0e40002, 0x01000041,
+        0x800f0000, 0x02000001, 0x800f0800, 0xa0e40000, FIXTURE_END,
+    ]
+    assert_stage_key(dead, false, "30f73454b2a8350825abd78b1593e7b7")?
+    assert_stage_key(dead, true, "e410c08a9e17a6967de8aa86f0cefdef")?
+    let copy: Vec<u32> = [
+        0xffff0200u32, 0x02000001, 0x80090001, 0xa0e40002,
+        0x03000005, 0x800f0000, 0x81ff0001, 0xa0e40003,
+        0x03000002, 0x800f0000, 0x80000001, 0x80e40000,
+        0x02000001, 0x800f0800, 0x80e40000, FIXTURE_END,
+    ]
+    assert_stage_key(copy, false, "98ed5ca4eb693ebe3429a60421a9e9b9")?
+    assert_stage_key(copy, true, "ee1e55439465e03f0d0d8dabb964d0ed")?
+}
+
+priv fn enc_reg(kind: u32, n: u32) -> u32 {
+    0x8000_0000u32 | ((kind & 7) << 28) | (((kind >> 3) & 3) << 11) | (n & 0x7ff)
+}
+
+priv fn enc_dst(kind: u32, n: u32, mask: u32, mods: u32, shift: i32) -> u32 {
+    enc_reg(kind, n) | ((mask & 15) << 16) | ((mods & 15) << 20) | ((shift.to_u32() & 15) << 24)
+}
+
+priv fn enc_src(kind: u32, n: u32, swiz: u32, modif: u32) -> u32 {
+    enc_reg(kind, n) | ((swiz & 255) << 16) | ((modif & 15) << 24)
+}
+
+priv fn enc_ins(op: u32, ctrl: u32, len: u32) -> u32 {
+    op | (ctrl << 16) | (len << 24)
+}
+
+test "extended opcodes modifiers and error precedence match rust" {
+    let ps14: Vec<u32> = [
+        0xffff_0104,
+        64, enc_dst(0, 0, 0x3, 0, 0), enc_src(3, 0, 0xe4, 10),
+        1, enc_dst(0, 1, 0xf, 0, -3), enc_src(2, 0, 0xe4, 2),
+        1, enc_dst(0, 2, 0xf, 0, -2), enc_src(2, 0, 0xe4, 3),
+        1, enc_dst(0, 3, 0xf, 0, -1), enc_src(2, 0, 0xe4, 4),
+        1, enc_dst(0, 4, 0xf, 0, 2), enc_src(2, 0, 0xe4, 5),
+        1, enc_dst(0, 5, 0xf, 0, 3), enc_src(2, 0, 0xe4, 6),
+        4, enc_dst(0, 1, 0xf, 0, 0), enc_src(0, 1, 0xe4, 7), enc_src(0, 2, 0xe4, 8), enc_src(0, 3, 0xe4, 1),
+        80, enc_dst(0, 2, 0xf, 0, 0), enc_src(0, 0, 0x00, 0), enc_src(0, 1, 0xe4, 0), enc_src(0, 4, 0xe4, 0),
+        88, enc_dst(0, 0, 0xf, 0, 0), enc_src(0, 2, 0xe4, 0), enc_src(0, 5, 0xe4, 0), enc_src(0, 1, 0xe4, 0),
+        FIXTURE_END,
+    ]
+    assert_stage_key(ps14, false, "c39a09f31353b3394734fa51b8b6138b")?
+    assert_stage_key(ps14, true, "c39a09f31353b3394734fa51b8b6138b")?
+
+    let ps13: Vec<u32> = [
+        0xffff_0103,
+        64, enc_dst(3, 0, 0xf, 0, 0),
+        70, enc_dst(3, 1, 0xf, 0, 0), enc_src(3, 0, 0xe4, 0),
+        1, enc_dst(0, 0, 0xf, 0, 0), enc_src(3, 1, 0xe4, 0),
+        80, enc_dst(0, 0, 0xf, 0, 0), enc_src(0, 0, 0xff, 0), enc_src(3, 0, 0xe4, 0), enc_src(3, 1, 0xe4, 0),
+        FIXTURE_END,
+    ]
+    assert_stage_key(ps13, false, "582787da58efbc861d0f59620bee5d8c")?
+    assert_stage_key(ps13, true, "582787da58efbc861d0f59620bee5d8c")?
+
+    let ps3: Vec<u32> = [
+        0xffff_0300,
+        enc_ins(31, 0, 2), 0x8000_0000, enc_dst(17, 0, 0x3, 0, 0),
+        enc_ins(31, 0, 2), 0x8000_0000, enc_dst(17, 1, 0x1, 0, 0),
+        enc_ins(31, 0, 2), 0x9000_0000, enc_dst(10, 0, 0xf, 0, 0),
+        enc_ins(31, 0, 2), 0x9800_0000, enc_dst(10, 1, 0xf, 0, 0),
+        enc_ins(31, 0, 2), 0xa000_0000, enc_dst(10, 2, 0xf, 0, 0),
+        enc_ins(48, 0, 5), enc_dst(7, 0, 0xf, 0, 0), 3, (-5i32).to_u32(), 0, 1,
+        enc_ins(47, 0, 2), enc_dst(14, 0, 0xf, 0, 0), 1,
+        enc_ins(66, 1, 3), enc_dst(0, 0, 0xf, 0, 0), enc_src(2, 0, 0xe4, 0), enc_src(10, 0, 0xe4, 0),
+        enc_ins(66, 2, 3), enc_dst(0, 1, 0xf, 0, 0), enc_src(2, 0, 0xe4, 0), enc_src(10, 1, 0xe4, 0),
+        enc_ins(93, 0, 5), enc_dst(0, 2, 0xf, 0, 0), enc_src(2, 0, 0xe4, 0), enc_src(10, 0, 0xe4, 0), enc_src(2, 1, 0xe4, 0), enc_src(2, 2, 0xe4, 0),
+        enc_ins(95, 0, 3), enc_dst(0, 3, 0xf, 0, 0), enc_src(2, 0, 0xe4, 0), enc_src(10, 2, 0xe4, 0),
+        enc_ins(90, 0, 4), enc_dst(0, 4, 0xf, 0, 0), enc_src(0, 0, 0xe4, 11), enc_src(0, 1, 0xe4, 12), enc_src(0, 2, 0xe4, 0),
+        enc_ins(91, 0, 2), enc_dst(0, 5, 0xf, 0, 0), enc_src(0, 4, 0xe4, 0),
+        enc_ins(92, 0, 2), enc_dst(0, 6, 0xf, 0, 0), enc_src(0, 5, 0xe4, 0),
+        enc_ins(33, 0, 3), enc_dst(0, 7, 0x7, 0, 0), enc_src(0, 0, 0xe4, 0), enc_src(0, 3, 0xe4, 0),
+        enc_ins(36, 0, 2), enc_dst(0, 7, 0x7, 0, 0), enc_src(0, 7, 0xe4, 0),
+        enc_ins(32, 0, 3), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 6, 0xe4, 0), enc_src(0, 3, 0xe4, 0),
+        enc_ins(35, 0, 2), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0),
+        enc_ins(19, 0, 2), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0),
+        enc_ins(6, 0, 2), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0),
+        enc_ins(7, 0, 2), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0),
+        enc_ins(14, 0, 2), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0),
+        enc_ins(15, 0, 2), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0),
+        enc_ins(10, 0, 3), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0), enc_src(0, 1, 0xe4, 0),
+        enc_ins(11, 0, 3), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0), enc_src(0, 2, 0xe4, 0),
+        enc_ins(18, 0, 4), enc_dst(0, 8, 0xf, 0, 0), enc_src(0, 8, 0xe4, 0), enc_src(0, 0, 0xe4, 0), enc_src(0, 3, 0xe4, 0),
+        enc_ins(38, 0, 1), enc_src(7, 0, 0xe4, 0),
+        enc_ins(2, 0, 3), enc_dst(0, 8, 0x7, 0, 0), enc_src(0, 8, 0xe4, 0), enc_src(0, 7, 0xe4, 0),
+        enc_ins(39, 0, 0),
+        enc_ins(40, 0, 1), enc_src(14, 0, 0xe4, 13),
+        enc_ins(1, 0, 2), enc_dst(0, 8, 0xf, 0, 0), enc_src(2, 9, 0xe4, 0),
+        enc_ins(43, 0, 0),
+    ]
+    for c in 1u32..=6 {
+        ps3.push(enc_ins(41, c, 2))
+        ps3.push(enc_src(17, 1, 0x00, 0))
+        ps3.push(enc_src(2, 0, 0x00, 0))
+        ps3.push(enc_ins(2, 0, 3))
+        ps3.push(enc_dst(0, 8, 0x1, 0, 0))
+        ps3.push(enc_src(0, 8, 0xe4, 0))
+        ps3.push(enc_src(17, 0, 0xe4, 0))
+        ps3.push(enc_ins(43, 0, 0))
+    }
+    ps3.push(enc_ins(1, 0, 2))
+    ps3.push(enc_dst(9, 0, 0xf, 0, 0))
+    ps3.push(enc_src(0, 8, 0x00, 0))
+    ps3.push(enc_ins(1, 0, 2))
+    ps3.push(enc_dst(8, 0, 0xf, 0, 0))
+    ps3.push(enc_src(0, 8, 0xe4, 0))
+    ps3.push(FIXTURE_END)
+    assert_stage_key(ps3, false, "d066aab6f8ce3ab245f5d801e2c7275b")?
+    assert_stage_key(ps3, true, "b26ee1dffab0086a3946727f713b809f")?
+
+    let vs2: Vec<u32> = [
+        0xfffe_0200,
+        enc_ins(31, 0, 2), 0x8000_0000, enc_dst(1, 0, 0xf, 0, 0),
+        enc_ins(46, 0, 2), enc_dst(3, 0, 0x2, 0, 0), enc_src(1, 0, 0xe4, 0),
+        enc_ins(1, 0, 3), enc_dst(0, 0, 0xf, 0, 0), enc_src(2, 2, 0xe4, 0) | 0x2000, enc_src(3, 0, 0x55, 0),
+        enc_ins(21, 0, 3), enc_dst(0, 1, 0x7, 0, 0), enc_src(0, 0, 0xe4, 0), enc_src(2, 0, 0xe4, 0),
+        enc_ins(22, 0, 3), enc_dst(0, 2, 0xf, 0, 0), enc_src(0, 1, 0xe4, 0), enc_src(2, 0, 0xe4, 0),
+        enc_ins(23, 0, 3), enc_dst(0, 1, 0x7, 0, 0), enc_src(0, 2, 0xe4, 0), enc_src(2, 0, 0xe4, 0),
+        enc_ins(24, 0, 3), enc_dst(0, 3, 0x3, 0, 0), enc_src(0, 1, 0xe4, 0), enc_src(2, 0, 0xe4, 0),
+        enc_ins(12, 0, 3), enc_dst(0, 4, 0x3, 0, 0), enc_src(0, 2, 0xe4, 0), enc_src(0, 3, 0xe4, 0),
+        enc_ins(13, 0, 3), enc_dst(0, 4, 0xf, 0, 0), enc_src(0, 2, 0xe4, 0), enc_src(0, 0, 0xe4, 0),
+        enc_ins(16, 0, 2), enc_dst(0, 5, 0xf, 0, 0), enc_src(0, 4, 0xe4, 0),
+        enc_ins(17, 0, 3), enc_dst(0, 6, 0xf, 0, 0), enc_src(0, 5, 0xe4, 0), enc_src(0, 2, 0xe4, 0),
+        enc_ins(1, 0, 2), enc_dst(5, 0, 0xf, 0, 0), enc_src(0, 6, 0xe4, 0),
+        enc_ins(1, 0, 2), enc_dst(4, 0, 0xf, 0, 0), enc_src(0, 2, 0xe4, 0),
+        FIXTURE_END,
+    ]
+    assert_stage_key(vs2, false, "552de250a91af82f93c0c43c1ab32ffd")?
+    assert_stage_key(vs2, true, "fd92361b66d82433b171e6b0608f6c48")?
+
+    let prec: Vec<u32> = [
+        0xffff_0300,
+        enc_ins(40, 0, 1), enc_src(14, 0, 0xe4, 0),
+        enc_ins(1, 0, 2), enc_dst(8, 1, 0xf, 0, 0), enc_src(2, 0, 0xe4, 0),
+        enc_ins(43, 0, 0),
+        enc_ins(1, 0, 2), enc_dst(8, 0, 0x7, 0, 0), enc_src(2, 0, 0xe4, 0),
+        FIXTURE_END,
+    ]
+    let e = expect_err(try translate_words(prec))
+    assert e.to_string() == "SM1\u{2013}3 Unsupported at word 10 (byte 40): partial color result Target(0) mask 0x7"
+}

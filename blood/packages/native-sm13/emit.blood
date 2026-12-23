@@ -1,0 +1,467 @@
+namespace native_sm13
+
+// Emit independent stage libraries. Register locals make masked writes and
+// aliasing explicit. The host uses the same binding counts as this emitter.
+
+priv fn emit_name(r: Register) -> str {
+    match r {
+        .Temp(n) => "r$n"
+        .Input(n) => "v$n"
+        .Float(n) => "c$n"
+        .Address => "a0"
+        .Texture(n) => "t$n"
+        .Coord(n) => "coord$n"
+        .Position => "oPos"
+        .Color(n) => "oD$n"
+        .Output(n) => "o$n"
+        .Int(n) => "i$n"
+        .Target(n) => "oC$n"
+        .Depth => "oDepth"
+        .Sampler(n) => "s$n"
+        .Bool(n) => "b$n"
+        .VPos => "vPos"
+        .VFace => "vFace"
+    }
+}
+
+priv fn emit_varying(io: Io) -> str {
+    let sem = io.semantic ?? Semantic.position()
+    "user(d3d_${sem.usage}_${sem.index})"
+}
+
+priv fn emit_lane_str(i: u8) -> str {
+    match i {
+        0 => "x"
+        1 => "y"
+        2 => "z"
+        _ => "w"
+    }
+}
+
+priv fn emit_mask(m: u8) -> str {
+    if m == 15 {
+        return ""
+    }
+    let s: str = "."
+    for i in 0u8..4 {
+        if (m & (1u8 << i)) != 0 {
+            s.push(emit_lane_str(i))
+        }
+    }
+    s
+}
+
+priv fn emit_swizzle(src: Source) -> str {
+    if src.swizzle == 0xe4 {
+        return ""
+    }
+    let s: str = "."
+    for i in 0u8..4 {
+        s.push(emit_lane_str(source_component(src, i)))
+    }
+    s
+}
+
+priv fn emit_f32_bits(bits: u32) -> str {
+    // Preserve negative zero, subnormals and nonfinite payloads exactly.
+    let exp = (bits >> 23) & 0xff
+    if (exp != 0 && exp != 0xff) || bits == 0 {
+        let s: str = ""
+        std.text.push_f32_shortest(mut s, std.f32.from_bits(bits))
+        let normalized = s.replace("e+", "e")
+        normalized.push("f")
+        normalized
+    } else {
+        let s: str = "as_type<float>(0x"
+        std.text.push_hex_u64(mut s, bits.to_u64(), 8)
+        s.push("u)")
+        s
+    }
+}
+
+priv fn emit_literal(v: [u32; 4]) -> str {
+    let s: str = "float4("
+    for i in 0u64..4 {
+        if i > 0 {
+            s.push(", ")
+        }
+        s.push(emit_f32_bits(v[i]))
+    }
+    s.push(")")
+    s
+}
+
+priv fn emit_source(p: Program, src: Source) -> str {
+    let value: str = match src.reg {
+        .Float(n) => match src.relative {
+            .Some(a) => "sm13_fetch(k, a0.${emit_lane_str(a)} + $n)"
+            .None => if p.definitions.contains(src.reg) { emit_name(src.reg) } else { "k.c[$n]" }
+        }
+        r if p.definitions.contains(r) => emit_name(r)
+        .Int(n) => "k.i[$n]"
+        .Bool(n) => "(k.b[$n] != 0)"
+        r => emit_name(r)
+    }
+    if src.reg is .Bool(_) | .Int(_) | .Sampler(_) {
+        return if src.modifier == 13 { "!$value" } else { value }
+    }
+    if !version_is_vertex(p.version) && p.version.major == 1 && (src.reg is .Float(_)) {
+        // SM1 pixel cN has a signed unit range. Keep the API state and DEF
+        // bits intact, applying the range before source modifiers.
+        value = "clamp($value, float4(-1.0f), float4(1.0f))"
+    }
+    if src.modifier == 9 || src.modifier == 10 {
+        let divisor = if src.modifier == 9 { "z" } else { "w" }
+        value = "($value / $value.$divisor)"
+    }
+    value.push(emit_swizzle(src))
+    match src.modifier {
+        0 | 9 | 10 => value
+        1 => "(-$value)"
+        2 => "($value - 0.5f)"
+        3 => "(0.5f - $value)"
+        4 => "(2.0f * $value - 1.0f)"
+        5 => "(1.0f - 2.0f * $value)"
+        6 => "(1.0f - $value)"
+        7 => "(2.0f * $value)"
+        8 => "(-2.0f * $value)"
+        11 => "abs($value)"
+        12 => "(-abs($value))"
+        _ => value
+    }
+}
+
+priv fn emit_shift_factor(shift: i8) -> str {
+    match shift {
+        -3 => "0.125f"
+        -2 => "0.25f"
+        -1 => "0.5f"
+        1 => "2.0f"
+        2 => "4.0f"
+        3 => "8.0f"
+        _ => "1.0f"
+    }
+}
+
+priv fn emit_arg(args: [str], n: u64) -> str {
+    if n < args.len() { args[n].clone() } else { "" }
+}
+
+priv fn emit_expression(p: Program, ins: Instruction, args: [str]) -> str {
+    let a = emit_arg(args, 0)
+    let b = emit_arg(args, 1)
+    let c = emit_arg(args, 2)
+    match ins.op {
+        .Mov => a
+        .Add => "($a + $b)"
+        .Sub => "($a - $b)"
+        .Mad => "($a * $b + $c)"
+        .Mul => "($a * $b)"
+        .Rcp => "float4($a.x == 0.0f ? 0x1.fffffep127f : 1.0f / $a.x)"
+        .Rsq => "float4($a.x == 0.0f ? 0x1.fffffep127f : rsqrt(abs($a.x)))"
+        .Dp3 => "float4(dot($a.xyz, $b.xyz))"
+        .Dp4 => "float4(dot($a, $b))"
+        .Min => "min($a, $b)"
+        .Max => "max($a, $b)"
+        .Slt => "select(float4(0), float4(1), $a < $b)"
+        .Sge => "select(float4(0), float4(1), $a >= $b)"
+        .Exp => "float4(exp2($a.x))"
+        .ExpParts => "float4(exp2(floor($a.x)), $a.x - floor($a.x), exp2($a.x), 1.0f)"
+        .Log => "float4($a.x == 0.0f ? -0x1.fffffep127f : log2(abs($a.x)))"
+        .Lit => {
+            let power = "pow(max($a.y, 0.0f), clamp($a.w, -128.0f, 128.0f))"
+            "float4(1.0f, max($a.x, 0.0f), $a.x > 0.0f ? $power : 0.0f, 1.0f)"
+        }
+        .Dst => "float4(1.0f, $a.y * $b.y, $a.z, $b.w)"
+        .Lrp => "($a * $b + (1.0f - $a) * $c)"
+        .Frc => "($a - floor($a))"
+        .Matrix { width, .. } => {
+            let suffix = if width == 3 { ".xyz" } else { "" }
+            let out: str = "float4("
+            for r in 0u64..4 {
+                if r > 0 {
+                    out.push(", ")
+                }
+                if r + 1 < args.len() {
+                    let row = args[r + 1].clone()
+                    out.push("dot($a$suffix, $row$suffix)")
+                } else {
+                    out.push("0.0f")
+                }
+            }
+            out.push(")")
+            out
+        }
+        .Pow => "float4(pow(abs($a.x), $b.x))"
+        .Crs => "float4(cross($a.xyz, $b.xyz), 0.0f)"
+        .Abs => "abs($a)"
+        .Nrm => {
+            let len2 = "dot($a.xyz, $a.xyz)"
+            "($a * ($len2 == 0.0f ? 0x1.fffffep127f : rsqrt($len2)))"
+        }
+        .SinCos => "float4(cos($a.x), sin($a.x), 0.0f, 0.0f)"
+        .Cnd => "select($c, $b, $a > 0.5f)"
+        .Cmp => "select($c, $b, $a >= 0.0f)"
+        .Dp2Add => "float4(dot($a.xy, $b.xy) + $c.x)"
+        .Dsx => "dfdx($a)"
+        .Dsy => "dfdy($a)"
+        .TexCoord if version_early_pixel(p.version) => "float4(saturate($a.xyz), 1.0f)"
+        .TexCoord => a
+        .Sample(mode) => {
+            let n: u16 = match ins.src[1].reg {
+                .Sampler(slot) => slot
+                _ => 0
+            }
+            let dim = if program_sampler_dim(p, n) == .D2 { "xy" } else { "xyz" }
+            let coord = if mode == .Project {
+                "$a.xy / $a.w"
+            } else {
+                "$a.$dim"
+            }
+            let extra: str = match mode {
+                .Implicit | .Project => ""
+                .Bias => ", bias($a.w)"
+                .Level => ", level($a.w)"
+                .Grad => ", gradient2d($c.xy, ${emit_arg(args, 3)}.xy)"
+            }
+            "tex$n.sample(s$n, $coord$extra)${emit_swizzle(ins.src[1])}"
+        }
+        _ => ""
+    }
+}
+
+priv fn emit_compare_op(c: u8) -> str {
+    match c {
+        1 => ">"
+        2 => "=="
+        3 => ">="
+        4 => "<"
+        5 => "!="
+        6 => "<="
+        _ => ""
+    }
+}
+
+priv fn emit_body(mut s: str, p: Program) {
+    let depth: u64 = 1
+    for index in 0..p.code.len() {
+        let op = p.code[index].op
+        if op is .Else | .EndIf | .EndRep {
+            depth -= 1
+        }
+        let pad = std.text.repeat("    ", depth)
+        let args: Vec<str> = Vec.with_capacity(p.code[index].src.len())
+        for v in p.code[index].src {
+            args.push(emit_source(p, v))
+        }
+        let ins_at = p.code[index].at
+        s.push("$pad// word $ins_at: ${op_debug(op)}\n")
+        if op == .Phase {
+            continue
+        }
+        let line: str = match op {
+            .If => "if (${emit_arg(args, 0)}) {"
+            .IfCompare(c) => "if (${emit_arg(args, 0)}.x ${emit_compare_op(c)} ${emit_arg(args, 1)}.x) {"
+            .Else => "} else {"
+            .EndIf | .EndRep => "}"
+            .Rep => "for (int rep = 0; rep < clamp(${emit_arg(args, 0)}.x, 0, 255); ++rep) {"
+            .Kill => {
+                let sw = if p.version.major == 1 { ".xyz" } else { "" }
+                "if (any(${emit_arg(args, 0)}$sw < 0.0f)) discard_fragment();"
+            }
+            _ => {
+                let .Some(d) = p.code[index].dst else { continue }
+                let value = emit_expression(p, p.code[index], args)
+                if d.shift != 0 {
+                    value = "($value * ${emit_shift_factor(d.shift)})"
+                }
+                if d.saturate {
+                    value = "saturate($value)"
+                }
+                if d.reg == .Address {
+                    // Clamping outside all reachable indices avoids integer overflow.
+                    value = "int4(clamp(rint($value), -65536.0f, 65536.0f))"
+                }
+                let lanes = emit_mask(d.mask)
+                if index + 1 < p.code.len() && p.code[index + 1].coissued {
+                    // Delay the first write until both expressions have read
+                    // the old register values, including cross-lane swizzles.
+                    "const float4 pair$ins_at = $value;"
+                } else {
+                    "${emit_name(d.reg)}$lanes = $value$lanes;"
+                }
+            }
+        }
+        s.push("$pad$line\n")
+        if p.code[index].coissued {
+            if p.code[index - 1].dst is .Some(d) {
+                let lanes = emit_mask(d.mask)
+                let first_at = p.code[index - 1].at
+                s.push("$pad${emit_name(d.reg)}$lanes = pair$first_at$lanes;\n")
+            }
+        }
+        if op is .If | .IfCompare(_) | .Else | .Rep {
+            depth += 1
+        }
+    }
+}
+
+priv fn emit_constants(mut s: str, p: Program, t: Translation) {
+    let (f, i, nb) = bindings_counts(t.bindings)
+    if t.bindings.constant_bytes() > 0 {
+        s.push("struct SM13Constants {\n")
+        if f != 0 {
+            s.push("    float4 c[$f];\n")
+        }
+        if i != 0 {
+            s.push("    int4 i[$i];\n")
+        }
+        if nb != 0 {
+            s.push("    int b[$nb];\n")
+        }
+        s.push("};\n")
+    }
+    let used: std.BTreeSet<Register> = std.BTreeSet.new()
+    for ins in p.code {
+        for src in ins.src {
+            let _ = used.insert(src.reg)
+        }
+    }
+    p.definitions.for_each { r, v =>
+        if used.contains(r) || ((r is .Float(_)) && t.bindings.relative_floats) {
+            match r {
+                .Float(_) => {
+                    s.push("constant float4 ${emit_name(r)} = ${emit_literal(v)};\n")
+                }
+                .Int(_) => {
+                    let i0 = v[0].to_i32()
+                    let i1 = v[1].to_i32()
+                    let i2 = v[2].to_i32()
+                    let i3 = v[3].to_i32()
+                    s.push("constant int4 ${emit_name(r)} = int4($i0, $i1, $i2, $i3);\n")
+                }
+                .Bool(_) => {
+                    let bv = if v[0] != 0 { "true" } else { "false" }
+                    s.push("constant bool ${emit_name(r)} = $bv;\n")
+                }
+                _ => {}
+            }
+        }
+    }
+    if t.bindings.relative_floats {
+        s.push("inline float4 sm13_fetch(constant SM13Constants& k, int index) {\n")
+        p.definitions.for_each { r, _ =>
+            if r is .Float(n) {
+                s.push("    if (index == $n) return c$n;\n")
+            }
+        }
+        s.push("    return uint(index) < ${f}u ? k.c[index] : float4(0);\n}\n")
+    }
+}
+
+priv fn emit_msl(p: Program, t: Translation) -> str {
+    let vs = version_is_vertex(p.version)
+    let s: str = "// ${p.version.to_string()} | SM1-3 ABI $ABI_VERSION\n#include <metal_stdlib>\nusing namespace metal;\n\n"
+    emit_constants(mut s, p, t)
+    let fields: Vec<str> = []
+    let args: Vec<str> = []
+    let init: str = ""
+    for io in t.inputs {
+        let r = io.register
+        let id = emit_name(r)
+        let value: str = match r {
+            .VPos => {
+                args.push("float4 windowPos [[position]]")
+                "float4(windowPos.xy - 0.5f, 0.0f, 0.0f)"
+            }
+            .VFace => {
+                args.push("bool front [[front_facing]]")
+                "float4(front ? 1.0f : -1.0f)"
+            }
+            _ => {
+                let attr: str = if vs {
+                    let n: u16 = match r {
+                        .Input(k) => k
+                        _ => 0
+                    }
+                    "attribute($n)"
+                } else {
+                    emit_varying(io)
+                }
+                fields.push("    float4 $id [[$attr]];")
+                "in.$id"
+            }
+        }
+        init.push("    const float4 $id = $value;\n")
+    }
+    if !fields.is_empty() {
+        s.push("struct SM13In {\n")
+        s.push(std.text.join(fields, "\n"))
+        s.push("\n};\n")
+        args.push("SM13In in [[stage_in]]")
+    }
+    if t.bindings.constant_bytes() > 0 {
+        args.push("constant SM13Constants& k [[buffer($CONSTANT_BUFFER)]]")
+    }
+    for b in t.bindings.samplers {
+        let n = b.register
+        let ty = match b.dimension {
+            .D2 => "texture2d"
+            .Cube => "texturecube"
+            .Volume => "texture3d"
+        }
+        args.push("$ty<float> tex$n [[texture($n)]]")
+        args.push("sampler s$n [[sampler($n)]]")
+    }
+    s.push("struct SM13Out {\n")
+    let finish: str = ""
+    for io in t.outputs {
+        let id = emit_name(io.register)
+        let value = id.clone()
+        let is_pos = vs && io.semantic == .Some(Semantic.position())
+        let ty: str = "float4"
+        let attr: str = if vs {
+            if is_pos {
+                "position"
+            } else {
+                if p.version.major < 3 && (io.register is .Color(_)) {
+                    value = "saturate($id)"
+                }
+                emit_varying(io)
+            }
+        } else if io.register == .Depth {
+            value.push(".x")
+            ty = "float"
+            "depth(any)"
+        } else {
+            let sem = io.semantic ?? Semantic.position()
+            "color(${sem.index})"
+        }
+        s.push("    $ty $id [[$attr]];\n")
+        if is_pos {
+            finish.push(
+                "    { uint4 pf_pos = as_type<uint4>($id); result.$id = as_type<float4>(select(pf_pos, uint4(0x7fc00000u), (pf_pos & 0x7fffffffu) == 0x7f800000u)); }\n",
+            )
+        } else {
+            finish.push("    result.$id = $value;\n")
+        }
+    }
+    let stage = if vs { "vertex" } else { "fragment" }
+    s.push("};\n\n$stage SM13Out ${t.entry_point}(")
+    s.push(std.text.join(args, ",\n    "))
+    s.push(") {\n")
+    s.push(init)
+    let locals: std.BTreeSet<Register> = std.BTreeSet.new()
+    for ins in p.code {
+        if ins.dst is .Some(d) {
+            let _ = locals.insert(d.reg)
+        }
+    }
+    locals.for_each { r =>
+        let ty = if r == .Address { "int4" } else { "float4" }
+        s.push("    $ty ${emit_name(r)} = $ty(0);\n")
+    }
+    emit_body(mut s, p)
+    s.push("    SM13Out result;\n$finish    return result;\n}\n")
+    s
+}

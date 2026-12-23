@@ -1,0 +1,524 @@
+namespace native_sm13
+
+// Original Direct3D 8/9 shader tokens (SM1-3), independent of DXBC, MSC and Metal.
+//
+// `translate` accepts one complete little-endian function, including END. For
+// the lengthless COM API use `collect_tokens` with a checked guest reader.
+// Pair stages with `validate_link` before building a render pipeline. The
+// caller supplies vertex fetch, texture views, sampler state and a +0.5 pixel
+// viewport offset in both axes for the D3D8/9 integer pixel center convention.
+// Compile the returned MSL with safe math. See `docs/SM13.md` for limitations.
+//
+// Offline artifact persistence (`artifact.rs`, `artifact/reflection.rs`, and
+// `artifact/wire.rs`) is intentionally omitted until `shader_types` and
+// `pso_manifest` land in a follow-up slice.
+
+/// Increment when the MSL/encoder contract changes. No MSC reflection is synthesized.
+pub const ABI_VERSION: u32 = 1
+/// Metal buffer slot for the stage-local constant buffer.
+pub const CONSTANT_BUFFER: u64 = 0
+/// Metal vertex descriptors bind stream N at this base + N. Attribute numbers are vN.
+pub const FIRST_VERTEX_BUFFER: u64 = 1
+
+priv const HASH128_SEED_HI: u64 = 0x4157_3253_4841_4452
+priv const HASH128_SEED_LO: u64 = 0x6177_3273_6861_6472
+
+/// Minimal shader stage enum matching `crates/dxil-metal/src/reflection.rs` (`ShaderStage`).
+/// Ready to swap to `shader_types.ShaderStage` once W1-F (`shader-types`) lands.
+@derive(Copy, Eq, Show)
+pub enum ShaderStage {
+    Invalid
+    Vertex
+    Fragment
+    Hull
+    Domain
+    Mesh
+    Amplification
+    Geometry
+    Compute
+    ClosestHit
+    Intersection
+    AnyHit
+    Miss
+    RayGeneration
+    Callable
+    StreamOut
+    StageIn
+}
+
+/// Classification of an SM1-3 decoding, validation, linking, or packing failure.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Invalid
+    Unsupported
+}
+
+priv fn error_kind_str(kind: ErrorKind) -> str {
+    match kind {
+        .Invalid => "Invalid"
+        .Unsupported => "Unsupported"
+    }
+}
+
+impl std.Show for ErrorKind {
+    fn show(x: ErrorKind, mut s: str) {
+        s.push(error_kind_str(x))
+    }
+}
+
+/// Typed SM1-3 error. Word offsets include the version token at zero
+/// (cross-stage link and constant-packing errors report `word: 0`).
+@derive(Eq)
+pub struct Sm13Error {
+    pub kind: ErrorKind
+    pub word: u64
+    pub message: str
+}
+
+/// Format an `Sm13Error` matching the Rust `Display` representation.
+pub fn Sm13Error.to_string(e: Sm13Error) -> str {
+    let byte_off = e.word.wrapping_mul(4)
+    "SM1\u{2013}3 ${error_kind_str(e.kind)} at word ${e.word} (byte $byte_off): ${e.message}"
+}
+
+impl std.Show for Sm13Error {
+    fn show(x: Sm13Error, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+priv fn err_invalid(word: u64, move message: str) -> Sm13Error {
+    Sm13Error { kind: .Invalid, word, message }
+}
+
+priv fn err_unsupported(word: u64, move message: str) -> Sm13Error {
+    Sm13Error { kind: .Unsupported, word, message }
+}
+
+priv fn fmt_hex_padded(value: u64, width: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, value, width)
+    s
+}
+
+priv fn fmt_hex(value: u64) -> str {
+    if value == 0 {
+        return "0x0"
+    }
+    let full: str = ""
+    std.text.push_hex_u64(mut full, value, 16)
+    let raw: [u8] = full
+    let start: u64 = 0
+    while start < 15 && raw[start] == '0' {
+        start += 1
+    }
+    let s: str = "0x"
+    s.push(full[start..16])
+    s
+}
+
+/// Parsed SM1-3 shader version token (stage, major, minor).
+@derive(Copy, Eq)
+pub struct Version {
+    pub stage: ShaderStage
+    pub major: u8
+    pub minor: u8
+}
+
+/// Format a version as `vs_M_m` or `ps_M_m`.
+pub fn Version.to_string(v: Version) -> str {
+    let prefix = if version_is_vertex(v) { "vs" } else { "ps" }
+    "${prefix}_${v.major}_${v.minor}"
+}
+
+impl std.Show for Version {
+    fn show(x: Version, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+priv fn version_is_vertex(v: Version) -> bool {
+    v.stage == .Vertex
+}
+
+priv fn version_entry_point(v: Version) -> str {
+    if version_is_vertex(v) {
+        "sm13_vertex"
+    } else {
+        "sm13_pixel"
+    }
+}
+
+priv fn version_early_pixel(v: Version) -> bool {
+    !version_is_vertex(v) && v.major == 1 && v.minor < 4
+}
+
+priv fn version_floats(v: Version) -> u16 {
+    if version_is_vertex(v) {
+        256
+    } else {
+        match v.major {
+            1 => 8
+            2 => 32
+            _ => 224
+        }
+    }
+}
+
+priv fn version_parse(token: u32) -> Version fails { Sm13Error } {
+    let stage: ShaderStage = match token >> 16 {
+        0xfffe => .Vertex
+        0xffff => .Fragment
+        _ => fail err_invalid(0, "expected a VS/PS version token, got ${fmt_hex_padded(token.to_u64(), 8)}")
+    }
+    let v = Version {
+        stage
+        major: (token >> 8).to_u8()
+        minor: token.to_u8()
+    }
+    let supported = (v.major == 1 && v.minor <= 1)
+        || (v.major == 2 && v.minor <= 1)
+        || (v.major == 3 && v.minor == 0)
+        || (!version_is_vertex(v) && v.major == 1 && v.minor >= 2 && v.minor <= 4)
+    if !supported {
+        fail err_unsupported(0, "shader profile ${v.to_string()}")
+    }
+    v
+}
+
+/// Header recognition only. Use `translate` to validate instruction support.
+pub fn detect(bytes: [u8]) -> Option<Version> {
+    let word = (try port_bytes.read_u32_le(bytes, 0)).ok()?
+    (try version_parse(word)).ok()
+}
+
+/// Numeric D3DDECLUSAGE and UsageIndex. Old implicit outputs and PS inputs are
+/// normalized to the same semantics as SM3 DCLs.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Semantic {
+    pub usage: u8
+    pub index: u8
+}
+
+/// `POSITION0` (`usage: 0, index: 0`).
+pub fn Semantic.position() -> Semantic {
+    Semantic { usage: 0, index: 0 }
+}
+
+/// `TEXCOORD<index>` (`usage: 5`).
+pub fn Semantic.texcoord(index: u8) -> Semantic {
+    Semantic { usage: 5, index }
+}
+
+/// `COLOR<index>` (`usage: 10`).
+pub fn Semantic.color(index: u8) -> Semantic {
+    Semantic { usage: 10, index }
+}
+
+priv fn semantic_debug(sem: Semantic) -> str {
+    "Semantic { usage: ${sem.usage}, index: ${sem.index} }"
+}
+
+impl std.Show for Semantic {
+    fn show(x: Semantic, mut s: str) {
+        s.push(semantic_debug(x))
+    }
+}
+
+/// SM1-3 logical register identifier.
+/// Variant declaration order matches Rust for deterministic `Ord` / `BTreeMap` output.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Register {
+    Temp(u16)
+    Input(u16)
+    Float(u16)
+    Address
+    Texture(u16)
+    /// Original interpolator before a ps_1_1-1_3 texture operation overwrites tN.
+    Coord(u16)
+    Position
+    Color(u16)
+    Output(u16)
+    Int(u16)
+    Target(u16)
+    Depth
+    Sampler(u16)
+    Bool(u16)
+    VPos
+    VFace
+}
+
+priv fn register_debug(r: Register) -> str {
+    match r {
+        .Temp(n) => "Temp($n)"
+        .Input(n) => "Input($n)"
+        .Float(n) => "Float($n)"
+        .Address => "Address"
+        .Texture(n) => "Texture($n)"
+        .Coord(n) => "Coord($n)"
+        .Position => "Position"
+        .Color(n) => "Color($n)"
+        .Output(n) => "Output($n)"
+        .Int(n) => "Int($n)"
+        .Target(n) => "Target($n)"
+        .Depth => "Depth"
+        .Sampler(n) => "Sampler($n)"
+        .Bool(n) => "Bool($n)"
+        .VPos => "VPos"
+        .VFace => "VFace"
+    }
+}
+
+impl std.Show for Register {
+    fn show(x: Register, mut s: str) {
+        s.push(register_debug(x))
+    }
+}
+
+/// Stage input or output register with its normalized semantic and active mask.
+@derive(Copy, Eq, Show)
+pub struct Io {
+    pub register: Register
+    /// `None` for positional VS1 inputs or built-in pixel inputs.
+    pub semantic: Option<Semantic>
+    /// Components actually read or written, x = bit 0.
+    pub mask: u8
+}
+
+/// Texture dimension bound to a sampler register.
+@derive(Copy, Eq, Show)
+pub enum Dimension {
+    D2
+    Cube
+    Volume
+}
+
+/// sN uses Metal texture(N) and sampler(N) in the corresponding stage. SM1
+/// has no dimension token. Its current specialization requires a 2D texture.
+@derive(Copy, Eq, Show)
+pub struct SamplerBinding {
+    pub register: u16
+    pub dimension: Dimension
+}
+
+/// External resource bindings required by a translated shader stage.
+@derive(Eq, Show)
+pub struct Bindings {
+    /// External registers only. DEF, DEFI and DEFB values are embedded in MSL.
+    pub floats: Vec<u16>
+    pub ints: Vec<u16>
+    pub bools: Vec<u16>
+    /// Relative access requires the whole float register bank (including holes).
+    pub relative_floats: bool
+    pub samplers: Vec<SamplerBinding>
+}
+
+/// Return an empty `Bindings` record (no external constants or samplers).
+pub fn Bindings.new() -> Bindings {
+    Bindings {
+        floats: []
+        ints: []
+        bools: []
+        relative_floats: false
+        samplers: []
+    }
+}
+
+priv fn max_reg_count(regs: [u16]) -> u64 {
+    if regs.len() == 0 {
+        return 0
+    }
+    let hi: u64 = 0
+    for r in regs {
+        let v = r.to_u64()
+        if v > hi {
+            hi = v
+        }
+    }
+    hi + 1
+}
+
+priv fn bindings_counts(b: Bindings) -> (u64, u64, u64) {
+    let f = if b.relative_floats { 256 } else { max_reg_count(b.floats) }
+    (f, max_reg_count(b.ints), max_reg_count(b.bools))
+}
+
+/// Stage-local buffer(0) contains float4, int4 and 32-bit BOOL arrays in
+/// that order, each through its highest used register. Empty arrays vanish.
+pub fn Bindings.constant_bytes(b: Bindings) -> u64 {
+    let (f, i, nb) = bindings_counts(b)
+    let raw = 16 * (f + i) + 4 * nb
+    (raw + 15) & (std.u64.MAX ^ 15)
+}
+
+/// Pack state set via Set*ShaderConstant*. An empty image needs no binding.
+/// Supply the full 256 float registers for relative access (zero-extend a
+/// shorter device bank after checking its directly referenced registers).
+pub fn Bindings.pack_constants(
+    b: Bindings,
+    floats: [[f32; 4]],
+    ints: [[i32; 4]],
+    bools: [i32],
+) -> Vec<u8> fails { Sm13Error } {
+    let (f, i, nb) = bindings_counts(b)
+    if floats.len() < f || ints.len() < i || bools.len() < nb {
+        fail err_invalid(0, "need $f float4, $i int4 and $nb BOOL shader constants")
+    }
+    let total = b.constant_bytes()
+    let out = std.bytes.Bytes.with_capacity(total)
+    for idx in 0..f {
+        for lane in 0u64..4 {
+            port_bytes.append_f32_le(mut out, floats[idx][lane])
+        }
+    }
+    for idx in 0..i {
+        for lane in 0u64..4 {
+            port_bytes.append_u32_le(mut out, ints[idx][lane].to_u32())
+        }
+    }
+    for idx in 0..nb {
+        port_bytes.append_u32_le(mut out, bools[idx].to_u32())
+    }
+    while out.len() < total {
+        port_bytes.append_u8(mut out, 0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 128-bit stage identity key matching Rust `dxil_metal::hash::hash128`
+/// (`(hi as u128) << 64 | (lo as u128)`), since Blood `0.0.19` has no `u128` primitive.
+@derive(Copy, Eq, Ord, Hash)
+pub struct StageKey {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Format a `StageKey` as 32 lowercase hexadecimal digits (`hi` then `lo`).
+pub fn StageKey.to_hex(k: StageKey) -> str {
+    let s: str = ""
+    std.text.push_hex_u64(mut s, k.hi, 16)
+    std.text.push_hex_u64(mut s, k.lo, 16)
+    s
+}
+
+impl std.Show for StageKey {
+    fn show(x: StageKey, mut s: str) {
+        s.push(x.to_hex())
+    }
+}
+
+priv fn key_hasher_push(mut hi: std.hash.Xxh64, mut lo: std.hash.Xxh64, data: [u8]) {
+    hi.update(data)
+    lo.update(data)
+}
+
+priv fn key_hasher_bytes(mut hi: std.hash.Xxh64, mut lo: std.hash.Xxh64, data: [u8]) {
+    let len_buf: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut len_buf, 0, data.len())
+    key_hasher_push(mut hi, mut lo, len_buf)
+    key_hasher_push(mut hi, mut lo, data)
+}
+
+priv fn key_hasher_u32(mut hi: std.hash.Xxh64, mut lo: std.hash.Xxh64, value: u32) {
+    let buf: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value)
+    key_hasher_push(mut hi, mut lo, buf)
+}
+
+/// Translated SM1-3 shader stage, emitted MSL, interface reflection, and stats.
+@derive(Eq, Show)
+pub struct Translation {
+    pub version: Version
+    pub entry_point: str
+    /// Empty when loaded as portable stage metadata. Sealed players do not need source.
+    pub msl: str
+    pub inputs: Vec<Io>
+    pub outputs: Vec<Io>
+    pub bindings: Bindings
+    pub discards: bool
+    pub uses_derivatives: bool
+    /// Executable instructions before optimization, excluding declarations and comments.
+    pub instructions: u64
+    /// Original word offsets removed by the optimization passes, in source order.
+    pub eliminated: Vec<u64>
+}
+
+/// Shared stage identity for Metal 4 with safe math and precise functions.
+/// Pass the exact function bytes supplied to `translate_with_options`.
+/// Different lowering options share a key only if the MSL is identical.
+/// An offline artifact cache must also key its target and toolchain. A PSO
+/// cache must include the paired stage, vertex layout and pipeline state.
+pub fn Translation.stage_key(t: Translation, original_bytes: [u8]) -> StageKey {
+    let hi = std.hash.Xxh64.new(HASH128_SEED_HI)
+    let lo = std.hash.Xxh64.new(HASH128_SEED_LO)
+    key_hasher_bytes(mut hi, mut lo, "native-sm13-msl4-safe-precise")
+    key_hasher_u32(mut hi, mut lo, ABI_VERSION)
+    key_hasher_bytes(mut hi, mut lo, original_bytes)
+    key_hasher_bytes(mut hi, mut lo, t.msl)
+    StageKey { hi: hi.finish(), lo: lo.finish() }
+}
+
+/// Translate one complete little-endian SM1-3 shader byte stream with optimization enabled.
+pub fn translate(bytes: [u8]) -> Translation fails { Sm13Error } {
+    translate_with_options(bytes, true)?
+}
+
+/// Pass `false` to obtain the checked reference lowering without optimization.
+pub fn translate_with_options(bytes: [u8], optimize: bool) -> Translation fails { Sm13Error } {
+    if !port_bytes.is_aligned_u64(bytes.len(), 4) || bytes.len() / 4 > MAX_WORDS {
+        fail err_invalid(bytes.len() / 4, "expected at most 65536 complete little-endian DWORDs")
+    }
+    let count = bytes.len() / 4
+    let words: Vec<u32> = Vec.with_capacity(count)
+    let reader = port_bytes.Reader.new(bytes)
+    for _ in 0..count {
+        let .Some(w) = (try reader.u32_le()).ok() else {
+            fail err_invalid(words.len(), "expected at most 65536 complete little-endian DWORDs")
+        }
+        words.push(w)
+    }
+    compile_words(words, optimize)?
+}
+
+/// Translate one complete SM1-3 shader word slice with optimization enabled.
+pub fn translate_words(words: [u32]) -> Translation fails { Sm13Error } {
+    compile_words(words, true)?
+}
+
+priv fn compile_words(words: [u32], optimize: bool) -> Translation fails { Sm13Error } {
+    let program = decode_program(words)?
+    let output = verify_analyze(mut program, optimize)?
+    output.msl = emit_msl(program, output)
+    output
+}
+
+/// Check semantic linkage, including component masks, before asking Metal to
+/// link two independently emitted libraries. Render state is checked separately.
+pub fn validate_link(vs: Translation, ps: Translation) fails { Sm13Error } {
+    if !version_is_vertex(vs.version) || ps.version.stage != .Fragment {
+        fail err_invalid(0, "expected a vertex shader followed by a pixel shader")
+    }
+    if (vs.version.major == 3) != (ps.version.major == 3) {
+        fail err_invalid(
+            0,
+            "cannot mix SM3 and earlier stages (${vs.version.to_string()} + ${ps.version.to_string()})",
+        )
+    }
+    for input in ps.inputs {
+        if input.semantic is .Some(semantic) {
+            let matched = for out in vs.outputs {
+                if out.semantic == .Some(semantic) && (out.mask & input.mask) == input.mask {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                fail err_invalid(
+                    0,
+                    "${ps.version.to_string()} needs ${semantic_debug(semantic)} mask ${fmt_hex(input.mask.to_u64())} for ${register_debug(input.register)}, missing from ${vs.version.to_string()}",
+                )
+            }
+        }
+    }
+}
