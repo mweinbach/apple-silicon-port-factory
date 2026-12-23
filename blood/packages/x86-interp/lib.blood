@@ -1,10 +1,14 @@
-/// `x86_interp`: core scalar integer and scalar SSE2 x86-64 interpreter over
-/// `x86_ir`, `x86_cpu`, `win32_abi_core`, and `port_guest_mem`.
+/// `x86_interp`: x86-64 interpreter covering scalar integer, atomics, strings,
+/// scalar SSE2, and (via `x86_x87_sse`) architectural x87 FPU and packed 128-bit
+/// SSE/SSE2/SSE3/SSSE3/SSE4.1 over `x86_ir`, `x86_cpu`, `win32_abi_core`, and
+/// `port_guest_mem`.
 ///
 /// All guest memory reads, writes, fences, and atomics go through `port_guest_mem`'s
 /// `align 1` `memcpy` and atomic helpers (zero `Ptr.read` / `MutPtr.write`).
-/// Deferred ISA families (x87, packed/full SSE vectors, AVX/AVX-512, MMX) return
-/// `InterpStop.Unimplemented { rip, mnemonic }` cleanly.
+/// Deferred ISA families (AVX/AVX2/AVX-512, MMX, SSE4.2) return `Unimplemented` cleanly.
+/// x87 instructions run via `step_with_x87` / `step_detail_with_x87`, or via
+/// `cpu.jx.x87_state` when non-zero; when `cpu.jx.x87_state == 0`, `step` / `step_with`
+/// report `Unimplemented` rather than silently discarding x87 register updates.
 namespace x86_interp
 
 /// Outcome returned by `step`, `step_with`, `run_burst`, and `run_burst_with`.
@@ -48,6 +52,85 @@ pub fn InterpStop.exception_status(stop: InterpStop) -> Option<i32> {
 /// Return `true` iff `stop` is a trapping/faulting outcome carrying a Win64 exception status.
 pub fn InterpStop.is_fault(stop: InterpStop) -> bool {
     stop.exception_status().is_some()
+}
+
+/// Like `InterpStop.exception_status`, refining `InterpStop.DivideError` into
+/// `STATUS_INTEGER_DIVIDE_BY_ZERO` (`0xC000_0094`) vs `STATUS_INTEGER_OVERFLOW`
+/// (`0xC000_0095`) by inspecting `insn`'s divisor operand (matching Windows x64
+/// `KiDivideErrorFault`). For zero-TOCTOU precision, prefer `step_detail` / `StepStop`.
+pub fn exception_status_for_insn(
+    stop: InterpStop,
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if stop is .DivideError { .. } {
+        return divide_exception_status(cpu, insn, ctx)?
+    }
+    stop.exception_status()
+}
+
+/// High-precision outcome returned by `step_detail`, `step_detail_with`, and
+/// `step_detail_with_x87`.
+///
+/// Preserves the exact 9-variant `InterpStop` enum for downstream callers that
+/// match `InterpStop` exhaustively, while distinguishing `DIV`/`IDIV` zero divisor
+/// (`STATUS_INTEGER_DIVIDE_BY_ZERO`, `0xC000_0094`) from quotient overflow
+/// (`STATUS_INTEGER_OVERFLOW`, `0xC000_0095`) and reporting legacy aligned 128-bit
+/// SSE `#GP(0)` alignment faults (`STATUS_ACCESS_VIOLATION`, `0xC000_0005`).
+@derive(Copy, Eq, Hash, Show)
+pub enum StepStop {
+    Step
+    Returned
+    HostCall { target_va: u64, return_rip: u64 }
+    Syscall { next_rip: u64 }
+    Breakpoint { rip: u64 }
+    Ud2 { rip: u64 }
+    /// `div` or `idiv` with zero divisor (`STATUS_INTEGER_DIVIDE_BY_ZERO`, `0xC000_0094`).
+    DivideByZero { rip: u64 }
+    /// `div` or `idiv` quotient overflow (`STATUS_INTEGER_OVERFLOW`, `0xC000_0095`).
+    DivideOverflow { rip: u64 }
+    /// Legacy aligned 128-bit SSE memory operand not 16-byte aligned (`#GP(0)` ->
+    /// `STATUS_ACCESS_VIOLATION`, `0xC000_0005` on Windows x64).
+    GeneralProtection { rip: u64 }
+    StepLimit
+    Unimplemented { rip: u64, mnemonic: x86_ir.Mnemonic }
+}
+
+/// Map a faulting/trapping `StepStop` to its canonical Win64 `NTSTATUS` exception code,
+/// or `.None` for normal control-flow stops.
+pub fn StepStop.exception_status(stop: StepStop) -> Option<i32> {
+    match stop {
+        .Breakpoint { .. } => .Some(win32_abi_core.STATUS_BREAKPOINT)
+        .Ud2 { .. } => .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+        .DivideByZero { .. } => .Some(win32_abi_core.STATUS_INTEGER_DIVIDE_BY_ZERO)
+        .DivideOverflow { .. } => .Some(win32_abi_core.STATUS_INTEGER_OVERFLOW)
+        .GeneralProtection { .. } => .Some(win32_abi_core.STATUS_ACCESS_VIOLATION)
+        .Unimplemented { .. } => .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+        _ => .None
+    }
+}
+
+/// Return `true` iff `stop` is a trapping/faulting outcome carrying a Win64 exception status.
+pub fn StepStop.is_fault(stop: StepStop) -> bool {
+    stop.exception_status().is_some()
+}
+
+/// Convert `stop` into the legacy 9-variant `InterpStop` (folding `DivideByZero`
+/// and `DivideOverflow` into `DivideError`, and returning `.None` for `GeneralProtection`).
+pub fn StepStop.to_interp_stop(stop: StepStop) -> Option<InterpStop> {
+    match stop {
+        .Step => .Some(.Step)
+        .Returned => .Some(.Returned)
+        .HostCall { target_va, return_rip } => .Some(.HostCall { target_va, return_rip })
+        .Syscall { next_rip } => .Some(.Syscall { next_rip })
+        .Breakpoint { rip } => .Some(.Breakpoint { rip })
+        .Ud2 { rip } => .Some(.Ud2 { rip })
+        .DivideByZero { rip } | .DivideOverflow { rip } => .Some(.DivideError { rip })
+        .GeneralProtection { .. } => .None
+        .StepLimit => .Some(.StepLimit)
+        .Unimplemented { rip, mnemonic } => .Some(.Unimplemented { rip, mnemonic })
+    }
 }
 
 /// Execution environment configuration supplied to `step` and `run_burst`.
@@ -126,12 +209,12 @@ pub struct BurstResult {
 }
 
 @overflow(wrap)
-priv fn handle_tail_target(
+priv fn handle_tail_target_detail(
     mut cpu: x86_cpu.Cpu,
     target: u64,
     ctx: InterpCtx,
     is_host_target: u64 -> bool,
-) -> InterpStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     if is_host_target(target) {
         let rsp = cpu.gpr[x86_cpu.GPR_RSP]
         let ret_addr = read_mem(rsp, 64u32, ctx.tso)?
@@ -141,6 +224,208 @@ priv fn handle_tail_target(
     }
     cpu.rip = target
     .Step
+}
+
+priv fn step_stop_to_legacy(stop: StepStop) -> InterpStop fails { port_guest_mem.MemError } {
+    match stop.to_interp_stop() {
+        .Some(s) => s
+        .None => fail .Fault
+    }
+}
+
+/// Execute the non-x87 portion of a single decoded instruction, returning `.Some(stop)`
+/// when handled (or faulted/invalid) and `.None` when `insn` should be offered to x87.
+@overflow(wrap)
+priv fn step_core_detail(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let cur_ip = insn.ip
+    let mn = insn.mnemonic
+    if !mn.is_valid() {
+        cpu.rip = cur_ip
+        return .Some(.Unimplemented { rip: cur_ip, mnemonic: mn })
+    }
+    let next_ip = insn.next_ip()
+    // Keep `cpu.rip` pointing at the faulting instruction if a `MemError` or a host
+    // `SIGSEGV` caught via `anchor_jump` aborts execution before completion.
+    // RIP-relative addressing always uses `next_ip = insn.ip + insn.len`.
+    cpu.rip = cur_ip
+
+    match mn {
+        .Int3 => {
+            cpu.rip = cur_ip
+            return .Some(.Breakpoint { rip: cur_ip })
+        }
+        .Int => {
+            let vec = read_op(cpu, insn, 0, 8u32, next_ip, ctx)?.to_u8()
+            if vec == 3u8 {
+                cpu.rip = cur_ip
+                return .Some(.Breakpoint { rip: cur_ip })
+            }
+            cpu.rip = cur_ip
+            return .Some(.Unimplemented { rip: cur_ip, mnemonic: mn })
+        }
+        .Ud2 => {
+            cpu.rip = cur_ip
+            return .Some(.Ud2 { rip: cur_ip })
+        }
+        .Syscall => {
+            cpu.write_gpr(.RCX, next_ip)
+            cpu.write_gpr(.R11, cpu.rflags().to_u64())
+            cpu.rip = next_ip
+            return .Some(.Syscall { next_rip: next_ip })
+        }
+        .Call => {
+            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
+            if is_host_target(target) {
+                cpu.rip = next_ip
+                return .Some(.HostCall { target_va: target, return_rip: next_ip })
+            }
+            let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
+            write_mem(new_rsp, 64u32, next_ip, ctx.tso)?
+            cpu.write_gpr(.RSP, new_rsp)
+            cpu.rip = target
+            return .Some(.Step)
+        }
+        .Jmp => {
+            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
+            return .Some(handle_tail_target_detail(mut cpu, target, ctx, is_host_target)?)
+        }
+        .Ret => {
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            let ret_addr = read_mem(rsp, 64u32, ctx.tso)?
+            let imm = if insn.op_count > 0u8 && insn.op(0).kind == .Imm {
+                insn.op(0).imm & 0xFFFFu64
+            } else {
+                0u64
+            }
+            cpu.write_gpr(.RSP, rsp + 8u64 + imm)
+            cpu.rip = ret_addr
+            if ret_addr == ctx.return_sentinel {
+                return .Some(.Returned)
+            }
+            return .Some(.Step)
+        }
+        _ => {}
+    }
+
+    let jcc = jcc_cond(mn)
+    if !jcc.is_none() {
+        if cpu.eval_cond(jcc) {
+            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
+            return .Some(handle_tail_target_detail(mut cpu, target, ctx, is_host_target)?)
+        }
+        cpu.rip = next_ip
+        return .Some(.Step)
+    }
+
+    if exec_int_detail(mut cpu, insn, cur_ip, next_ip, ctx)? is .Some(stop) {
+        return .Some(stop)
+    }
+    if exec_string(mut cpu, insn, ctx)? {
+        cpu.rip = next_ip
+        return .Some(.Step)
+    }
+    match exec_sse_detail(mut cpu, insn, next_ip, ctx)? {
+        .Handled => {
+            cpu.rip = next_ip
+            return .Some(.Step)
+        }
+        .AlignmentFault => {
+            cpu.rip = cur_ip
+            return .Some(.GeneralProtection { rip: cur_ip })
+        }
+        .Unhandled => {}
+    }
+    .None
+}
+
+/// Execute a single decoded instruction with full fault precision (`DivideByZero` vs
+/// `DivideOverflow` and `GeneralProtection`), without host-target interception.
+/// x87 instructions operate on `cpu.jx.x87_state` when non-zero.
+pub fn step_detail(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    step_detail_with(mut cpu, insn, ctx) { _ => false }?
+}
+
+/// Execute a single decoded instruction with full fault precision and host-target
+/// interception. x87 instructions operate on `cpu.jx.x87_state` when non-zero (and
+/// return `Unimplemented` when `cpu.jx.x87_state == 0`).
+pub fn step_detail_with(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if step_core_detail(mut cpu, insn, ctx, is_host_target)? is .Some(stop) {
+        return stop
+    }
+    let cur_ip = insn.ip
+    let x87_addr = cpu.jx.x87_state
+    if x87_addr != 0u64 && !insn.is_vex() && !insn.is_evex() && is_x87_mnemonic(insn.mnemonic) {
+        let x87 = read_x87_raw(x87_addr)?
+        match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
+            .Handled => {
+                write_x87_raw(x87_addr, x87)?
+                cpu.rip = insn.next_ip()
+                return .Step
+            }
+            .AlignmentFault => {
+                cpu.rip = cur_ip
+                return .GeneralProtection { rip: cur_ip }
+            }
+            .Unhandled => {}
+        }
+    }
+    cpu.rip = cur_ip
+    .Unimplemented { rip: cur_ip, mnemonic: insn.mnemonic }
+}
+
+/// Execute a single decoded instruction against an explicit caller-owned `x87`
+/// register file (ignoring `cpu.jx.x87_state`) with full fault precision.
+pub fn step_detail_with_x87(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if step_core_detail(mut cpu, insn, ctx, is_host_target)? is .Some(stop) {
+        return stop
+    }
+    let cur_ip = insn.ip
+    match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
+        .Handled => {
+            cpu.rip = insn.next_ip()
+            return .Step
+        }
+        .AlignmentFault => {
+            cpu.rip = cur_ip
+            return .GeneralProtection { rip: cur_ip }
+        }
+        .Unhandled => {}
+    }
+    cpu.rip = cur_ip
+    .Unimplemented { rip: cur_ip, mnemonic: insn.mnemonic }
+}
+
+/// Execute a single decoded instruction against an explicit caller-owned `x87`
+/// register file, returning the legacy `InterpStop` (failing `MemError.Fault` on
+/// a 16-byte SSE alignment `#GP`).
+pub fn step_with_x87(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> InterpStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    step_stop_to_legacy(step_detail_with_x87(mut cpu, mut x87, insn, ctx, is_host_target)?)?
 }
 
 /// Execute a single decoded instruction on `cpu` without host-target interception.
@@ -155,107 +440,13 @@ pub fn step(
 /// Execute a single decoded instruction on `cpu`, invoking `is_host_target` on `call`,
 /// `jmp`, and taken `jcc` targets so calls into host/import VAs stop with `InterpStop.HostCall`
 /// without jumping into unmapped memory.
-@overflow(wrap)
 pub fn step_with(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
     ctx: InterpCtx,
     is_host_target: u64 -> bool,
 ) -> InterpStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let cur_ip = insn.ip
-    let mn = insn.mnemonic
-    if !mn.is_valid() {
-        cpu.rip = cur_ip
-        return .Unimplemented { rip: cur_ip, mnemonic: mn }
-    }
-    let next_ip = insn.next_ip()
-    // Keep `cpu.rip` pointing at the faulting instruction if a `MemError` or a host
-    // `SIGSEGV` caught via `anchor_jump` aborts execution before completion.
-    // RIP-relative addressing always uses `next_ip = insn.ip + insn.len`.
-    cpu.rip = cur_ip
-
-    match mn {
-        .Int3 => {
-            cpu.rip = cur_ip
-            return .Breakpoint { rip: cur_ip }
-        }
-        .Int => {
-            let vec = read_op(cpu, insn, 0, 8u32, next_ip, ctx)?.to_u8()
-            if vec == 3u8 {
-                cpu.rip = cur_ip
-                return .Breakpoint { rip: cur_ip }
-            }
-            cpu.rip = cur_ip
-            return .Unimplemented { rip: cur_ip, mnemonic: mn }
-        }
-        .Ud2 => {
-            cpu.rip = cur_ip
-            return .Ud2 { rip: cur_ip }
-        }
-        .Syscall => {
-            cpu.write_gpr(.RCX, next_ip)
-            cpu.write_gpr(.R11, cpu.rflags().to_u64())
-            cpu.rip = next_ip
-            return .Syscall { next_rip: next_ip }
-        }
-        .Call => {
-            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
-            if is_host_target(target) {
-                cpu.rip = next_ip
-                return .HostCall { target_va: target, return_rip: next_ip }
-            }
-            let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
-            write_mem(new_rsp, 64u32, next_ip, ctx.tso)?
-            cpu.write_gpr(.RSP, new_rsp)
-            cpu.rip = target
-            return .Step
-        }
-        .Jmp => {
-            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
-            return handle_tail_target(mut cpu, target, ctx, is_host_target)?
-        }
-        .Ret => {
-            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
-            let ret_addr = read_mem(rsp, 64u32, ctx.tso)?
-            let imm = if insn.op_count > 0u8 && insn.op(0).kind == .Imm {
-                insn.op(0).imm & 0xFFFFu64
-            } else {
-                0u64
-            }
-            cpu.write_gpr(.RSP, rsp + 8u64 + imm)
-            cpu.rip = ret_addr
-            if ret_addr == ctx.return_sentinel {
-                return .Returned
-            }
-            return .Step
-        }
-        _ => {}
-    }
-
-    let jcc = jcc_cond(mn)
-    if !jcc.is_none() {
-        if cpu.eval_cond(jcc) {
-            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
-            return handle_tail_target(mut cpu, target, ctx, is_host_target)?
-        }
-        cpu.rip = next_ip
-        return .Step
-    }
-
-    if exec_int(mut cpu, insn, cur_ip, next_ip, ctx)? is .Some(stop) {
-        return stop
-    }
-    if exec_string(mut cpu, insn, ctx)? {
-        cpu.rip = next_ip
-        return .Step
-    }
-    if exec_sse(mut cpu, insn, next_ip, ctx)? {
-        cpu.rip = next_ip
-        return .Step
-    }
-
-    cpu.rip = cur_ip
-    .Unimplemented { rip: cur_ip, mnemonic: mn }
+    step_stop_to_legacy(step_detail_with(mut cpu, insn, ctx, is_host_target)?)?
 }
 
 /// Execute up to `step_limit` instructions starting at `cpu.rip`, fetching each instruction

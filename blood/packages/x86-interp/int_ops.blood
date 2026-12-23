@@ -60,12 +60,27 @@ priv fn imul_narrow(a: u64, b: u64, bits: u32) -> (u64, bool) {
     }
 }
 
-/// Exact 128-by-64 signed truncating division returning `.Some((quotient, remainder))`
-/// or `.None` on divide-by-zero or signed 64-bit quotient overflow.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum DivResult {
+    Ok
+    ByZero
+    Overflow
+}
+
+@derive(Copy, Eq)
+priv enum IdivWideResult {
+    Ok { q: u64, r: u64 }
+    ByZero
+    Overflow
+}
+
+/// Exact 128-by-64 signed truncating division returning `.Ok { q, r }`,
+/// `.ByZero` on zero divisor, or `.Overflow` on signed 64-bit quotient overflow.
 @overflow(wrap)
-priv fn idiv_wide_64(hi: u64, lo: u64, d_raw: u64) -> Option<(u64, u64)> {
+priv fn idiv_wide_64(hi: u64, lo: u64, d_raw: u64) -> IdivWideResult {
     if d_raw == 0u64 {
-        return .None
+        return .ByZero
     }
     let neg_n = (hi & I64_SIGN_BIT) != 0u64
     let abs_lo = lo
@@ -80,23 +95,23 @@ priv fn idiv_wide_64(hi: u64, lo: u64, d_raw: u64) -> Option<(u64, u64)> {
     let neg_d = (d_raw & I64_SIGN_BIT) != 0u64
     let abs_d = if neg_d { 0u64 - d_raw } else { d_raw }
     if abs_hi >= abs_d {
-        return .None
+        return .Overflow
     }
     let (q_abs, r_abs) = std.u64.div_rem_wide(std.u64.Wide { hi: abs_hi, lo: abs_lo }, abs_d) catch {
-        std.DivByZero {} => return .None
-        std.Overflow {} => return .None
+        std.DivByZero {} => return .ByZero
+        std.Overflow {} => return .Overflow
     }
     let neg_q = neg_n != neg_d
     if neg_q {
         if q_abs > I64_SIGN_BIT {
-            return .None
+            return .Overflow
         }
     } else if q_abs > I64_MAX_U64 {
-        return .None
+        return .Overflow
     }
     let q = if neg_q { 0u64 - q_abs } else { q_abs }
     let r = if neg_n { 0u64 - r_abs } else { r_abs }
-    .Some((q, r))
+    .Ok { q, r }
 }
 
 @overflow(wrap)
@@ -216,13 +231,14 @@ priv fn exec_imul(
     }
 }
 
-/// Execute `DIV`, returning `true` on success or `false` on `#DE` (leaving `RAX`/`RDX` untouched).
+/// Execute `DIV`, distinguishing zero divisor (`.ByZero`) from quotient overflow
+/// (`.Overflow`) and leaving `RAX`/`RDX` untouched on `#DE`.
 priv fn exec_div(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
     next_ip: u64,
     ctx: InterpCtx,
-) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+) -> DivResult needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let bits = op_bits(insn, 0)
     let d = read_op(cpu, insn, 0, bits, next_ip, ctx)?
     let rax = cpu.gpr[x86_cpu.GPR_RAX]
@@ -231,70 +247,74 @@ priv fn exec_div(
         8u32 => {
             let d8 = d & 0xFFu64
             if d8 == 0u64 {
-                return false
+                return .ByZero
             }
             let n = rax & 0xFFFFu64
             let q = n / d8
             if q > 0xFFu64 {
-                return false
+                return .Overflow
             }
             let r = n % d8
             cpu.write_gpr(.AL, q)
             cpu.write_gpr(.AH, r)
-            true
+            .Ok
         }
         16u32 => {
             let d16 = d & 0xFFFFu64
             if d16 == 0u64 {
-                return false
+                return .ByZero
             }
             let n = ((rdx & 0xFFFFu64) << 16) | (rax & 0xFFFFu64)
             let q = n / d16
             if q > 0xFFFFu64 {
-                return false
+                return .Overflow
             }
             let r = n % d16
             cpu.write_gpr(.AX, q)
             cpu.write_gpr(.DX, r)
-            true
+            .Ok
         }
         32u32 => {
             let d32 = d & 0xFFFF_FFFFu64
             if d32 == 0u64 {
-                return false
+                return .ByZero
             }
             let n = ((rdx & 0xFFFF_FFFFu64) << 32) | (rax & 0xFFFF_FFFFu64)
             let q = n / d32
             if q > 0xFFFF_FFFFu64 {
-                return false
+                return .Overflow
             }
             let r = n % d32
             cpu.write_gpr(.EAX, q)
             cpu.write_gpr(.EDX, r)
-            true
+            .Ok
         }
         _ => {
-            if d == 0u64 || rdx >= d {
-                return false
+            if d == 0u64 {
+                return .ByZero
+            }
+            if rdx >= d {
+                return .Overflow
             }
             let (q, r) = std.u64.div_rem_wide(std.u64.Wide { hi: rdx, lo: rax }, d) catch {
-                std.DivByZero {} => return false
-                std.Overflow {} => return false
+                std.DivByZero {} => return .ByZero
+                std.Overflow {} => return .Overflow
             }
             cpu.write_gpr(.RAX, q)
             cpu.write_gpr(.RDX, r)
-            true
+            .Ok
         }
     }
 }
 
-/// Execute `IDIV`, returning `true` on success or `false` on `#DE` (leaving `RAX`/`RDX` untouched).
+/// Execute `IDIV`, distinguishing zero divisor (`.ByZero`) from signed quotient overflow
+/// (`.Overflow`) and leaving `RAX`/`RDX` untouched on `#DE`.
 priv fn exec_idiv(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
     next_ip: u64,
     ctx: InterpCtx,
-) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+) -> DivResult needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let bits = op_bits(insn, 0)
     let d = read_op(cpu, insn, 0, bits, next_ip, ctx)?
     let rax = cpu.gpr[x86_cpu.GPR_RAX]
@@ -303,57 +323,86 @@ priv fn exec_idiv(
         8u32 => {
             let d8 = d.to_i8().to_i64()
             if d8 == 0i64 {
-                return false
+                return .ByZero
             }
             let n = rax.to_i16().to_i64()
             let q = n / d8
             if q < -128i64 || q > 127i64 {
-                return false
+                return .Overflow
             }
             let r = n % d8
             cpu.write_gpr(.AL, q.cast_unsigned())
             cpu.write_gpr(.AH, r.cast_unsigned())
-            true
+            .Ok
         }
         16u32 => {
             let d16 = d.to_i16().to_i64()
             if d16 == 0i64 {
-                return false
+                return .ByZero
             }
             let n = (((rdx & 0xFFFFu64) << 16) | (rax & 0xFFFFu64)).to_i32().to_i64()
             let q = n / d16
             if q < -32768i64 || q > 32767i64 {
-                return false
+                return .Overflow
             }
             let r = n % d16
             cpu.write_gpr(.AX, q.cast_unsigned())
             cpu.write_gpr(.DX, r.cast_unsigned())
-            true
+            .Ok
         }
         32u32 => {
             let d32 = d.to_i32().to_i64()
             if d32 == 0i64 {
-                return false
+                return .ByZero
             }
             let n = (((rdx & 0xFFFF_FFFFu64) << 32) | (rax & 0xFFFF_FFFFu64)).cast_signed()
             if n == std.i64.MIN && d32 == -1i64 {
-                return false
+                return .Overflow
             }
             let q = n / d32
             if q < -2147483648i64 || q > 2147483647i64 {
-                return false
+                return .Overflow
             }
             let r = n % d32
             cpu.write_gpr(.EAX, q.cast_unsigned())
             cpu.write_gpr(.EDX, r.cast_unsigned())
-            true
+            .Ok
         }
         _ => {
-            let .Some((q, r)) = idiv_wide_64(rdx, rax, d) else { return false }
-            cpu.write_gpr(.RAX, q)
-            cpu.write_gpr(.RDX, r)
-            true
+            match idiv_wide_64(rdx, rax, d) {
+                .Ok { q, r } => {
+                    cpu.write_gpr(.RAX, q)
+                    cpu.write_gpr(.RDX, r)
+                    .Ok
+                }
+                .ByZero => .ByZero
+                .Overflow => .Overflow
+            }
         }
+    }
+}
+
+/// Classify a faulting `#DE` `DIV`/`IDIV` instruction using Windows x64
+/// `KiDivideErrorFault` semantics: returns `STATUS_INTEGER_DIVIDE_BY_ZERO`
+/// (`0xC000_0094`) when the divisor operand is zero, `STATUS_INTEGER_OVERFLOW`
+/// (`0xC000_0095`) when non-zero (quotient overflow), or `.None` for other mnemonics.
+///
+/// For zero-TOCTOU classification without re-reading memory operands, prefer
+/// `step_detail` / `step_detail_with` and `StepStop.exception_status`.
+pub fn divide_exception_status(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if insn.mnemonic != .Div && insn.mnemonic != .Idiv {
+        return .None
+    }
+    let bits = op_bits(insn, 0)
+    let d = read_op(cpu, insn, 0, bits, insn.next_ip(), ctx)? & width_mask(bits)
+    if d == 0u64 {
+        .Some(win32_abi_core.STATUS_INTEGER_DIVIDE_BY_ZERO)
+    } else {
+        .Some(win32_abi_core.STATUS_INTEGER_OVERFLOW)
     }
 }
 
@@ -635,7 +684,6 @@ priv fn exec_bit_test(
 /// Dispatch core integer, atomic, flag, and miscellaneous instructions.
 /// Returns `.Some(stop)` if handled (including `.DivideError` with `cpu.rip` kept at `cur_ip`),
 /// or `.None` if `insn` should be tried by another group or reported `.Unimplemented`.
-@overflow(wrap)
 pub fn exec_int(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
@@ -643,6 +691,22 @@ pub fn exec_int(
     next_ip: u64,
     ctx: InterpCtx,
 ) -> Option<InterpStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let .Some(stop) = exec_int_detail(mut cpu, insn, cur_ip, next_ip, ctx)? else {
+        return .None
+    }
+    stop.to_interp_stop()
+}
+
+/// Internal integer dispatcher returning `StepStop` so `DIV`/`IDIV` distinguish
+/// `DivideByZero` (`0xC000_0094`) from `DivideOverflow` (`0xC000_0095`) without TOCTOU.
+@overflow(wrap)
+priv fn exec_int_detail(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let mn = insn.mnemonic
     let branched = false
     match mn {
@@ -1018,15 +1082,29 @@ pub fn exec_int(
             }
         }
         .Div => {
-            if !exec_div(mut cpu, insn, next_ip, ctx)? {
-                cpu.rip = cur_ip
-                return .Some(.DivideError { rip: cur_ip })
+            match exec_div(mut cpu, insn, next_ip, ctx)? {
+                .Ok => {}
+                .ByZero => {
+                    cpu.rip = cur_ip
+                    return .Some(.DivideByZero { rip: cur_ip })
+                }
+                .Overflow => {
+                    cpu.rip = cur_ip
+                    return .Some(.DivideOverflow { rip: cur_ip })
+                }
             }
         }
         .Idiv => {
-            if !exec_idiv(mut cpu, insn, next_ip, ctx)? {
-                cpu.rip = cur_ip
-                return .Some(.DivideError { rip: cur_ip })
+            match exec_idiv(mut cpu, insn, next_ip, ctx)? {
+                .Ok => {}
+                .ByZero => {
+                    cpu.rip = cur_ip
+                    return .Some(.DivideByZero { rip: cur_ip })
+                }
+                .Overflow => {
+                    cpu.rip = cur_ip
+                    return .Some(.DivideOverflow { rip: cur_ip })
+                }
             }
         }
         .Shl | .Sal => exec_shift(mut cpu, insn, 0u8, next_ip, ctx)?

@@ -364,3 +364,62 @@ pub fn branch_target(
         _ => read_op(cpu, insn, index, 64u32, next_ip, ctx)?
     }
 }
+
+/// Deserialize a raw `x86_cpu.X87State` (`X87_SIZE_BYTES = 0xA0`, matching
+/// `x86_cpu.X87_OFF_*`) from `addr` using unaligned-safe `port_guest_mem` reads.
+pub fn read_x87_raw(
+    addr: u64,
+) -> x86_cpu.X87State needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    if addr > std.u64.MAX - (x86_cpu.X87_SIZE_BYTES - 1u64) {
+        fail .Fault
+    }
+    let buf: [u8; 0xA0] = [0u8; 0xA0]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, x86_cpu.X87_SIZE_BYTES)
+    let st = x86_cpu.X87State.new()
+    for p in 0u64..8u64 {
+        let base = x86_cpu.X87_OFF_REGS + p * 16u64
+        for j in 0u64..16u64 {
+            st.regs[p][j] = buf[base + j]
+        }
+    }
+    st.cw = std.bytes.load_u16_le(buf, x86_cpu.X87_OFF_CW)
+    st.sw = std.bytes.load_u16_le(buf, x86_cpu.X87_OFF_SW)
+    st.fop = std.bytes.load_u16_le(buf, x86_cpu.X87_OFF_FOP)
+    st.top = buf[x86_cpu.X87_OFF_TOP]
+    st.valid_mask = buf[x86_cpu.X87_OFF_VALID_MASK]
+    st.fip = std.bytes.load_u64_le(buf, x86_cpu.X87_OFF_FIP)
+    st.fdp = std.bytes.load_u64_le(buf, x86_cpu.X87_OFF_FDP)
+    st
+}
+
+/// Serialize `st` byte-for-byte into raw memory at `addr` (`X87_SIZE_BYTES = 0xA0`,
+/// matching `x86_cpu.X87_OFF_*`) using unaligned-safe `port_guest_mem` writes.
+pub fn write_x87_raw(
+    addr: u64,
+    st: x86_cpu.X87State,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    if addr > std.u64.MAX - (x86_cpu.X87_SIZE_BYTES - 1u64) {
+        fail .Fault
+    }
+    let buf: [u8; 0xA0] = [0u8; 0xA0]
+    for p in 0u64..8u64 {
+        let base = x86_cpu.X87_OFF_REGS + p * 16u64
+        for j in 0u64..16u64 {
+            buf[base + j] = st.regs[p][j]
+        }
+    }
+    std.bytes.store_u16_le_slice(mut buf, x86_cpu.X87_OFF_CW, st.cw)
+    std.bytes.store_u16_le_slice(mut buf, x86_cpu.X87_OFF_SW, st.sw)
+    std.bytes.store_u16_le_slice(mut buf, x86_cpu.X87_OFF_FOP, st.fop)
+    buf[x86_cpu.X87_OFF_TOP] = st.top
+    buf[x86_cpu.X87_OFF_VALID_MASK] = st.valid_mask
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.X87_OFF_FIP, st.fip)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.X87_OFF_FDP, st.fdp)
+    port_guest_mem.GuestMemSys.write_from(addr, buf, x86_cpu.X87_SIZE_BYTES)
+}

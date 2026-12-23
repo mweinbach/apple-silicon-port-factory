@@ -22,16 +22,20 @@ namespace x86_exec
 pub const DEFAULT_MAX_CALL_DEPTH: u64 = DEFAULT_CALL_ARENA_SLOTS
 
 /// Interpreter-first x86-64 execution engine owning a `HookRegistry`, `DecodeCache`,
-/// lazy `JitArena`, and lazy reusable `CallSlot` scratch arena.
+/// lazy `JitArena`, lazy reusable `CallSlot` scratch arena, and default `X87State`
+/// (bound automatically during execution whenever `cpu.jx.x87_state == 0`).
 ///
-/// Call `close()` (or `destroy()`) before dropping `ExecEngine` to release both the
-/// internal `CallSlot` VM arena and any `JitArena` `MAP_JIT` slabs.
+/// Call `close()` / `destroy()` (or `close_jit()` / `destroy_jit()` when using a live
+/// `JitRunner` layer) before dropping `ExecEngine` to release compiled-block metadata,
+/// the internal `CallSlot` VM arena, and any `JitArena` `MAP_JIT` slabs.
 pub struct ExecEngine {
     priv exec_mode: ExecMode
     priv sentinel: u64
     priv guest_teb: u64
     priv max_depth: u64
     priv interp: x86_interp.InterpCtx
+    priv x87: x86_cpu.X87State
+    priv last_jit_stats: JitBurstStats
     pub hooks: HookRegistry
     pub cache: DecodeCache
     pub jit: JitArena
@@ -53,6 +57,8 @@ pub fn ExecEngine.with_cache_capacity(cache_cap: u64) -> ExecEngine {
         guest_teb: 0u64
         max_depth: DEFAULT_MAX_CALL_DEPTH
         interp: x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        x87: x86_cpu.X87State.new()
+        last_jit_stats: JitBurstStats.zero()
         hooks: HookRegistry.new()
         cache: DecodeCache.with_capacity(cache_cap)
         jit: JitArena.empty()
@@ -62,9 +68,9 @@ pub fn ExecEngine.with_cache_capacity(cache_cap: u64) -> ExecEngine {
     }
 }
 
-/// Construct an `ExecEngine` in `mode`.
-/// Fails honestly with `ExecError.UnsupportedMode` for `JitWithFallback` / `AotOnly`
-/// until a JIT/AOT compiler is registered.
+/// Construct an `ExecEngine` in `mode` (without a `JitRunner` service).
+/// Fails honestly with `ExecError.UnsupportedMode` for `JitWithFallback` / `AotOnly`;
+/// use `ExecEngine.with_mode_jit` inside a `provide`d live `JitRunner` layer for JIT mode.
 pub fn ExecEngine.with_mode(mode: ExecMode) -> ExecEngine fails { ExecError } {
     if !mode.is_supported() {
         fail .UnsupportedMode { mode }
@@ -72,13 +78,42 @@ pub fn ExecEngine.with_mode(mode: ExecMode) -> ExecEngine fails { ExecError } {
     ExecEngine.new()
 }
 
+/// Return `true` iff `mode` is supported under the currently provided `JitRunner` layer.
+pub fn mode_supported_jit(mode: ExecMode) -> bool needs { JitRunner } {
+    match mode {
+        .InterpOnly => true
+        .JitWithFallback => JitRunner.is_enabled()
+        .AotOnly => false
+    }
+}
+
+/// Construct an `ExecEngine` in `mode`, accepting `ExecMode.JitWithFallback` when
+/// the provided `JitRunner` reports `is_enabled() == true`.
+pub fn ExecEngine.with_mode_jit(mode: ExecMode) -> ExecEngine needs { JitRunner } fails { ExecError } {
+    if !mode_supported_jit(mode) {
+        fail .UnsupportedMode { mode }
+    }
+    let eng = ExecEngine.new()
+    eng.exec_mode = mode
+    eng
+}
+
 pub fn ExecEngine.mode(engine: ExecEngine) -> ExecMode {
     engine.exec_mode
 }
 
-/// Switch `engine`'s execution mode (fails with `UnsupportedMode` if unsupported in M1).
+/// Switch `engine`'s execution mode (fails with `UnsupportedMode` outside `InterpOnly`;
+/// use `set_mode_jit` when a live `JitRunner` layer is provided).
 pub fn ExecEngine.set_mode(mut engine: ExecEngine, mode: ExecMode) fails { ExecError } {
     if !mode.is_supported() {
+        fail .UnsupportedMode { mode }
+    }
+    engine.exec_mode = mode
+}
+
+/// Switch `engine`'s execution mode under the currently provided `JitRunner` layer.
+pub fn ExecEngine.set_mode_jit(mut engine: ExecEngine, mode: ExecMode) needs { JitRunner } fails { ExecError } {
+    if !mode_supported_jit(mode) {
         fail .UnsupportedMode { mode }
     }
     engine.exec_mode = mode
@@ -138,6 +173,21 @@ pub fn ExecEngine.set_frozen_tsc(mut engine: ExecEngine, tsc_value: u64) {
     engine.interp.tsc_value = tsc_value
 }
 
+/// Borrow `engine`'s default `X87State` (used whenever `cpu.jx.x87_state == 0`).
+pub fn ExecEngine.x87_state(engine: ExecEngine) -> view x86_cpu.X87State from { engine } {
+    engine.x87
+}
+
+/// Replace `engine`'s default `X87State`.
+pub fn ExecEngine.set_x87_state(mut engine: ExecEngine, move st: x86_cpu.X87State) {
+    engine.x87 = move st
+}
+
+/// Return cumulative `JitBurstStats` collected during the most recent `call_guest*` call.
+pub fn ExecEngine.last_jit_stats(engine: ExecEngine) -> JitBurstStats {
+    engine.last_jit_stats
+}
+
 /// Invalidate all cached decoded instructions overlapping `[start, start + len)`
 /// and bump the process-wide `GLOBAL_SLOT_CODE_GEN` generation counter.
 pub fn ExecEngine.invalidate_code_range(
@@ -148,6 +198,20 @@ pub fn ExecEngine.invalidate_code_range(
     let removed = engine.cache.invalidate_range(start, len)
     let _ = bump_code_gen()
     removed
+}
+
+/// Like `invalidate_code_range`, additionally invoking `JitRunner.invalidate_range`
+/// so compiled blocks overlapping `[start, start + len)` are evicted and any chained
+/// edges targeting them are unpatched immediately. Returns `decode_removed + jit_removed`.
+pub fn ExecEngine.invalidate_code_range_jit(
+    mut engine: ExecEngine,
+    start: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    let removed = engine.cache.invalidate_range(start, len)
+    let _ = bump_code_gen()
+    let jit_removed = JitRunner.invalidate_range(start, len)?
+    removed + jit_removed
 }
 
 /// Release `engine`'s `JitArena` `MAP_JIT` slabs and internal `CallSlot` VM arena
@@ -194,6 +258,22 @@ pub fn ExecEngine.close(mut engine: ExecEngine) needs { port_guest_mem.GuestMemS
 /// Alias for `ExecEngine.close`.
 pub fn ExecEngine.destroy(mut engine: ExecEngine) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     engine.close()?
+}
+
+/// Clear the provided `JitRunner`'s compiled-block cache and then call `engine.close()`
+/// so no cached block metadata or unpatch write can ever touch unmapped `MAP_JIT` slabs.
+pub fn ExecEngine.close_jit(
+    mut engine: ExecEngine,
+) needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    JitRunner.clear_cache()
+    engine.close()?
+}
+
+/// Alias for `ExecEngine.close_jit`.
+pub fn ExecEngine.destroy_jit(
+    mut engine: ExecEngine,
+) needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    engine.close_jit()?
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +555,190 @@ priv fn apply_outcome(
     }
 }
 
-priv fn exec_loop(
+priv fn exec_loop_body(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    slot: u64,
+    ctx_addr: u64,
+    cpu_addr: u64,
+    sentinel: u64,
+    orig_rsp: u64,
+    max_steps: u64,
+    page_sz: u64,
+    ictx: x86_interp.InterpCtx,
+    use_registered: bool,
+    handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
+) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    let steps: u64 = 0u64
+    loop {
+        let cur_rip = cpu.rip
+        if cur_rip == sentinel {
+            return make_returned_stop(mut cpu, orig_rsp, steps)
+        }
+        if steps >= max_steps {
+            return .StepLimit { rip: cur_rip, steps }
+        }
+        let call_rip: u64 = cur_rip
+        let stop: x86_interp.StepStop = if engine.exec_mode == .JitWithFallback {
+            let remaining = max_steps - steps
+            let burst = JitRunner.run_burst(
+                mut cpu,
+                ictx,
+                remaining,
+                cpu_addr,
+                mut engine.cache,
+                mut engine.jit,
+                engine.hooks,
+            )
+            match burst {
+                .NullRip { stats } => {
+                    add_jit_stats(mut engine.last_jit_stats, stats)
+                    steps += stats.steps
+                    cpu.rip = 0u64
+                    return .Fault {
+                        status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                        addr: 0u64
+                        rip: 0u64
+                        steps
+                    }
+                }
+                .DecodeErr { rip, err, stats } => {
+                    add_jit_stats(mut engine.last_jit_stats, stats)
+                    steps += stats.steps
+                    cpu.rip = rip
+                    return .DecodeError { rip, err, steps }
+                }
+                .MemFault { rip, stats, .. } => {
+                    add_jit_stats(mut engine.last_jit_stats, stats)
+                    steps += stats.steps
+                    cpu.rip = rip
+                    return .Fault {
+                        status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                        addr: 0u64
+                        rip
+                        steps
+                    }
+                }
+                .Error { err, stats } => {
+                    add_jit_stats(mut engine.last_jit_stats, stats)
+                    fail err
+                }
+                .Stopped { stop: s, call_rip: cr, stats } => {
+                    add_jit_stats(mut engine.last_jit_stats, stats)
+                    steps += stats.steps
+                    call_rip = cr
+                    s
+                }
+            }
+        } else {
+            let prepared = prepare_cached_insn(mut engine.cache, cur_rip, page_sz)
+            let stepped = step_prepared_insn(engine.cache, prepared, mut cpu, ictx) { target =>
+                engine.hooks.is_host_target(target)
+            }
+            match stepped {
+                .NullRip => {
+                    cpu.rip = 0u64
+                    return .Fault {
+                        status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                        addr: 0u64
+                        rip: cur_rip
+                        steps
+                    }
+                }
+                .DecodeErr(err) => {
+                    cpu.rip = cur_rip
+                    return .DecodeError { rip: cur_rip, err, steps }
+                }
+                .MemFault(_) => {
+                    // Restore precise faulting instruction pointer.
+                    cpu.rip = cur_rip
+                    return .Fault {
+                        status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                        addr: 0u64
+                        rip: cur_rip
+                        steps
+                    }
+                }
+                .Stopped(s) => {
+                    steps += 1u64
+                    s
+                }
+            }
+        }
+
+        match stop {
+            .Step => {}
+            .Returned => return make_returned_stop(mut cpu, orig_rsp, steps)
+            .StepLimit => return .StepLimit { rip: cpu.rip, steps }
+            .Breakpoint { rip } => return .Breakpoint { rip, steps }
+            .Ud2 { rip } => return .Ud2 { rip, steps }
+            .DivideByZero { rip } => return .Fault {
+                status: EXCEPTION_INT_DIVIDE_BY_ZERO
+                addr: rip
+                rip
+                steps
+            }
+            .DivideOverflow { rip } => return .Fault {
+                status: EXCEPTION_INT_OVERFLOW
+                addr: rip
+                rip
+                steps
+            }
+            .GeneralProtection { rip } => return .Fault {
+                status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                addr: 0u64
+                rip
+                steps
+            }
+            .Syscall { next_rip } => return .Syscall {
+                num: cpu.gpr[x86_cpu.GPR_RAX]
+                rip: if call_rip != 0u64 { call_rip } else { cur_rip }
+                next_rip
+                steps
+            }
+            .Unimplemented { rip, mnemonic } => return .Unimplemented { rip, mnemonic, steps }
+            .HostCall { target_va, return_rip } => {
+                let cur_target = target_va
+                loop {
+                    let hook_id = engine.hooks.lookup_id(cur_target) ?? HookId.none()
+                    let call = HostCall {
+                        target_va: cur_target
+                        return_rip
+                        call_rip
+                        hook_id
+                    }
+                    // Publish live `Cpu` snapshot and step count for `x86_eh` / inspection.
+                    write_cpu_raw(cpu_addr, cpu)?
+                    port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
+                    let outcome = if use_registered {
+                        let .Some((cb, user_ctx)) = engine.hooks.lookup_callback(cur_target) else {
+                            fail .NoCallbackRegistered { va: cur_target }
+                        }
+                        HostCallOutcome.CallAnchored { callback: cb, user_ctx }
+                    } else {
+                        handler(call, mut cpu)
+                    }
+                    match apply_outcome(outcome, call, slot, mut cpu, sentinel, orig_rsp, steps, true)? {
+                        .Stop(term) => return term
+                        .Continue => break
+                        .Redirected { new_rip } => {
+                            if !engine.hooks.is_host_target(new_rip) {
+                                break
+                            }
+                            if steps >= max_steps {
+                                return .StepLimit { rip: new_rip, steps }
+                            }
+                            steps += 1u64
+                            cur_target = new_rip
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn exec_loop_core(
     mut engine: ExecEngine,
     mut cpu: x86_cpu.Cpu,
     entry_rip: u64,
@@ -483,10 +746,11 @@ priv fn exec_loop(
     max_steps: u64,
     use_registered: bool,
     handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
-) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
-    if !engine.exec_mode.is_supported() {
+) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    if !mode_supported_jit(engine.exec_mode) {
         fail .UnsupportedMode { mode: engine.exec_mode }
     }
+    engine.last_jit_stats = JitBurstStats.zero()
     let sentinel = engine.sentinel
     let page_sz = host_page_size()
     let saved = SavedTls.capture()
@@ -503,12 +767,29 @@ priv fn exec_loop(
     }
     let ctx_addr = slot
     let cpu_addr = slot + CALL_SLOT_OFF_CPU
+    let x87_addr = slot + CALL_SLOT_OFF_X87
+    let attached_x87 = cpu.jx.x87_state == 0u64
+    if attached_x87 {
+        try {
+            x86_interp.write_x87_raw(x87_addr, engine.x87)?
+        } catch {
+            e => {
+                cpu.write_gpr(.RSP, orig_rsp)
+                cpu.rip = orig_rip
+                fail map_mem_err(e)
+            }
+        }
+        cpu.jx.x87_state = x87_addr
+    }
     try {
         write_cpu_raw(cpu_addr, cpu)?
         let call_ctx = CallCtx.new(teb, sentinel, max_steps, entry_rip)
         let _ = call_ctx.enter_tls(ctx_addr, cpu_addr)?
     } catch {
         e => {
+            if attached_x87 {
+                cpu.jx.x87_state = 0u64
+            }
             cpu.write_gpr(.RSP, orig_rsp)
             cpu.rip = orig_rip
             fail e
@@ -523,104 +804,40 @@ priv fn exec_loop(
     }
 
     let ictx = build_interp_ctx(engine, cpu, teb)
-    let steps: u64 = 0u64
-    loop {
-        let cur_rip = cpu.rip
-        if cur_rip == sentinel {
-            return make_returned_stop(mut cpu, orig_rsp, steps)
+    let res = try exec_loop_body(
+        mut engine,
+        mut cpu,
+        slot,
+        ctx_addr,
+        cpu_addr,
+        sentinel,
+        orig_rsp,
+        max_steps,
+        page_sz,
+        ictx,
+        use_registered,
+        handler,
+    )
+    if attached_x87 && cpu.jx.x87_state == x87_addr {
+        if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
+            engine.x87 = st
         }
-        if steps >= max_steps {
-            return .StepLimit { rip: cur_rip, steps }
-        }
-        let prepared = prepare_cached_insn(mut engine.cache, cur_rip, page_sz)
-        let stepped = step_prepared_insn(engine.cache, prepared, mut cpu, ictx) { target =>
-            engine.hooks.is_host_target(target)
-        }
-        match stepped {
-            .NullRip => {
-                cpu.rip = 0u64
-                return .Fault {
-                    status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
-                    addr: 0u64
-                    rip: cur_rip
-                    steps
-                }
-            }
-            .DecodeErr(err) => {
-                cpu.rip = cur_rip
-                return .DecodeError { rip: cur_rip, err, steps }
-            }
-            .MemFault(_) => {
-                // Restore precise faulting instruction pointer (`step_with` advances `rip` early).
-                cpu.rip = cur_rip
-                return .Fault {
-                    status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
-                    addr: 0u64
-                    rip: cur_rip
-                    steps
-                }
-            }
-            .Stopped(stop) => {
-                steps += 1u64
-                match stop {
-                    .Step => {}
-                    .Returned => return make_returned_stop(mut cpu, orig_rsp, steps)
-                    .StepLimit => return .StepLimit { rip: cpu.rip, steps }
-                    .Breakpoint { rip } => return .Breakpoint { rip, steps }
-                    .Ud2 { rip } => return .Ud2 { rip, steps }
-                    .DivideError { rip } => return .Fault {
-                        status: EXCEPTION_INT_DIVIDE_BY_ZERO
-                        addr: rip
-                        rip
-                        steps
-                    }
-                    .Syscall { next_rip } => return .Syscall {
-                        num: cpu.gpr[x86_cpu.GPR_RAX]
-                        rip: cur_rip
-                        next_rip
-                        steps
-                    }
-                    .Unimplemented { rip, mnemonic } => return .Unimplemented { rip, mnemonic, steps }
-                    .HostCall { target_va, return_rip } => {
-                        let cur_target = target_va
-                        loop {
-                            let hook_id = engine.hooks.lookup_id(cur_target) ?? HookId.none()
-                            let call = HostCall {
-                                target_va: cur_target
-                                return_rip
-                                call_rip: cur_rip
-                                hook_id
-                            }
-                            // Publish live `Cpu` snapshot and step count for `x86_eh` / inspection.
-                            write_cpu_raw(cpu_addr, cpu)?
-                            port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
-                            let outcome = if use_registered {
-                                let .Some((cb, user_ctx)) = engine.hooks.lookup_callback(cur_target) else {
-                                    fail .NoCallbackRegistered { va: cur_target }
-                                }
-                                HostCallOutcome.CallAnchored { callback: cb, user_ctx }
-                            } else {
-                                handler(call, mut cpu)
-                            }
-                            match apply_outcome(outcome, call, slot, mut cpu, sentinel, orig_rsp, steps, true)? {
-                                .Stop(term) => return term
-                                .Continue => break
-                                .Redirected { new_rip } => {
-                                    if !engine.hooks.is_host_target(new_rip) {
-                                        break
-                                    }
-                                    if steps >= max_steps {
-                                        return .StepLimit { rip: new_rip, steps }
-                                    }
-                                    steps += 1u64
-                                    cur_target = new_rip
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        cpu.jx.x87_state = 0u64
+    }
+    res?
+}
+
+priv fn exec_loop(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+    use_registered: bool,
+    handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    provide { JitRunner.Disabled } {
+        exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, use_registered, handler)?
     }
 }
 
@@ -731,4 +948,84 @@ pub fn ExecEngine.call_dll_main_anchored(
 ) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     let args = GuestArgs.regs(hmodule, reason.to_u64(), reserved, 0u64)
     engine.call_guest_anchored(mut cpu, entry_rip, args, max_steps, handler, user_ctx)?
+}
+
+// ---------------------------------------------------------------------------
+// `JitRunner`-aware entrypoints (supporting `ExecMode.JitWithFallback`)
+// ---------------------------------------------------------------------------
+
+/// Like `call_guest`, dispatching through the provided `JitRunner` service when
+/// `engine.mode() == ExecMode.JitWithFallback` (or `x86_interp` in `InterpOnly`).
+pub fn ExecEngine.call_guest_jit(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+    handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
+) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
+}
+
+/// Like `call_guest_anchored`, dispatching through the provided `JitRunner` service
+/// when `engine.mode() == ExecMode.JitWithFallback`.
+pub fn ExecEngine.call_guest_jit_anchored(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+    handler: std.ffi.CFn<fn(u64) -> ()>,
+    user_ctx: u64,
+) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    if handler.is_null() {
+        fail .InvalidArgument
+    }
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false) { _call, mut _cpu =>
+        .CallAnchored { callback: handler, user_ctx }
+    }?
+}
+
+/// Like `call_guest_registered`, dispatching through the provided `JitRunner` service
+/// when `engine.mode() == ExecMode.JitWithFallback`.
+pub fn ExecEngine.call_guest_jit_registered(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, true) { _call, mut _cpu =>
+        .Return { rax: 0u64 }
+    }?
+}
+
+/// Like `call_guest_no_hooks`, dispatching through the provided `JitRunner` service
+/// when `engine.mode() == ExecMode.JitWithFallback`.
+pub fn ExecEngine.call_guest_jit_no_hooks(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false) { call, mut _cpu =>
+        .Fault { status: EXCEPTION_ILLEGAL_INSTRUCTION, addr: call.target_va }
+    }?
+}
+
+/// Like `call_dll_main`, dispatching through the provided `JitRunner` service
+/// when `engine.mode() == ExecMode.JitWithFallback`.
+pub fn ExecEngine.call_dll_main_jit(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    hmodule: u64,
+    reason: u32,
+    reserved: u64,
+    max_steps: u64,
+    handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
+) -> ExecStop needs { port_guest_mem.GuestMemSys, JitRunner } fails { ExecError } {
+    let args = GuestArgs.regs(hmodule, reason.to_u64(), reserved, 0u64)
+    exec_loop_core(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
 }

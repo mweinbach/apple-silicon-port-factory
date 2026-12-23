@@ -1,0 +1,493 @@
+/// `x86_jit_exec`: companion adapter wiring `x86_jit`'s baseline ARM64 block JIT
+/// and direct-branch-chaining `JitCache` into `x86_exec.JitRunner` without creating
+/// a package dependency cycle (`x86_jit` depends on `x86_exec`).
+///
+/// Each `JitExecState` owns one `x86_jit.JitCache` (synchronized via `Shared<Mutex>`)
+/// and should be paired with a single `x86_exec.ExecEngine` / `JitArena`. The mutex
+/// is released before returning from `run_burst` so `HostCall` callbacks may safely
+/// invoke re-entrant guest calls or `invalidate_code_range_jit` without deadlocking.
+///
+/// Call `engine.close_jit()` / `engine.destroy_jit()` before dropping the engine so
+/// cached block metadata is cleared prior to unmapping `JitArena`'s `MAP_JIT` slabs.
+namespace x86_jit_exec
+
+/// Direct-branch chaining policy for `JitExecState`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum ChainingMode {
+    Enabled
+    Disabled
+}
+
+priv struct JitExecInner {
+    cache: x86_jit.JitCache
+    cfg: x86_jit.JitRunConfig
+    totals: x86_exec.JitBurstStats
+    last_code_gen: u64
+    last_hooks_gen: u64
+    hooks_gen_seen: bool
+    code_gen_seen: bool
+}
+
+/// Inspectable linear handle holding the `x86_jit.JitCache` and cumulative counters
+/// shared with a `JitRunnerLive` layer. Call `destroy(move state)` (or move it into
+/// `JitRunnerLive(move state)`) when finished.
+pub linear struct JitExecState {
+    priv inner: std.sync.Shared<std.sync.Mutex<JitExecInner>>
+}
+
+/// Construct a `JitExecState` with default `JitRunConfig` and chaining enabled.
+pub fn JitExecState.new() -> JitExecState {
+    JitExecState.with_config(x86_jit.JitRunConfig.default(), .Enabled)
+}
+
+/// Construct a `JitExecState` with explicit `cfg` and direct-branch chaining policy.
+pub fn JitExecState.with_config(cfg: x86_jit.JitRunConfig, chaining: ChainingMode) -> JitExecState {
+    let enable_chain = chaining == .Enabled
+    JitExecState {
+        inner: std.sync.Shared.new_mutex(JitExecInner {
+            cache: x86_jit.JitCache.with_chaining(enable_chain)
+            cfg
+            totals: x86_exec.JitBurstStats.zero()
+            last_code_gen: 0u64
+            last_hooks_gen: 0u64
+            hooks_gen_seen: false
+            code_gen_seen: false
+        })
+    }
+}
+
+/// Clone a shared reference to the same underlying `JitExecState` (for inspecting
+/// counters outside the `JitRunnerLive` layer).
+pub fn JitExecState.share(state: JitExecState) -> JitExecState {
+    JitExecState { inner: std.sync.Shared.share(state.inner) }
+}
+
+/// Return a snapshot of the underlying `x86_jit.JitCacheStats`.
+pub fn JitExecState.cache_stats(state: JitExecState) -> x86_jit.JitCacheStats {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.cache.stats()
+    }
+}
+
+/// Return cumulative `x86_exec.JitBurstStats` across all bursts run through `state`.
+pub fn JitExecState.totals(state: JitExecState) -> x86_exec.JitBurstStats {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.totals
+    }
+}
+
+/// Return the number of currently cached compiled blocks.
+pub fn JitExecState.cached_blocks(state: JitExecState) -> u64 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.cache.len()
+    }
+}
+
+/// Return `true` iff `state` currently caches a compiled block starting at `entry_rip`.
+pub fn JitExecState.contains_block(state: JitExecState, entry_rip: u64) -> bool {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.cache.contains(entry_rip)
+    }
+}
+
+/// Discard all cached compiled-block metadata without touching `MAP_JIT` slabs.
+pub fn JitExecState.clear(state: JitExecState) {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.cache.clear()
+    }
+}
+
+/// Release this handle (freeing the underlying `JitCache` metadata when the last
+/// handle is destroyed; does not touch `MAP_JIT` pages).
+pub fn JitExecState.destroy(move state: JitExecState) {
+    let JitExecState { inner } = state
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn destroy_state_step(move state: JitExecState) {
+    state.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers & burst execution adapter
+// ---------------------------------------------------------------------------
+
+priv fn map_jit_err(err: x86_jit.JitError) -> x86_exec.ExecError {
+    match err {
+        .Exec(e) => e
+        .Mem(e) => .Mem(e)
+        .Decode(e) => .Decode(e)
+        .AssemblerOverflow => .AssemblerOverflow
+        .EmptyBlock => .EmptyCode
+        .InvalidOptions | .InvalidLinkIndex => .InvalidArgument
+        .BlockNotEmitted | .BranchOutOfRange | .Bailout { .. } => .JitUnavailable
+    }
+}
+
+priv fn recover_call_rip(
+    decode_cache: x86_exec.DecodeCache,
+    entry_rip: u64,
+    blk_insns: u32,
+) -> u64 {
+    if blk_insns == 0u32 {
+        return 0u64
+    }
+    if blk_insns == 1u32 {
+        return entry_rip
+    }
+    let cur = entry_rip
+    let i: u32 = 1u32
+    while i < blk_insns {
+        let .Some(ins) = decode_cache.peek(cur) else { return 0u64 }
+        cur = ins.next_ip()
+        i += 1u32
+    }
+    cur
+}
+
+priv fn add_totals(mut dst: x86_exec.JitBurstStats, src: x86_exec.JitBurstStats) {
+    dst.steps += src.steps
+    dst.blocks_entered += src.blocks_entered
+    dst.jit_insns += src.jit_insns
+    dst.interp_insns += src.interp_insns
+    dst.bailouts += src.bailouts
+}
+
+priv fn step_interp_detail(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    mut decode_cache: x86_exec.DecodeCache,
+    hooks: x86_exec.HookRegistry,
+    mut stats: x86_exec.JitBurstStats,
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys } {
+    let cur_rip = cpu.rip
+    let ins = match move (try decode_cache.decode_guest(cur_rip)) {
+        .Ok(i) => i
+        .Err(.NullAddress) => {
+            cpu.rip = 0u64
+            return .Some(.NullRip { stats })
+        }
+        .Err(.Decode(de)) => {
+            cpu.rip = cur_rip
+            return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+        }
+        .Err(e) => return .Some(.Error { err: e, stats })
+    }
+    match (try x86_interp.step_detail_with(mut cpu, ins, ctx) { va => hooks.is_host_target(va) }) {
+        .Err(me) => {
+            cpu.rip = cur_rip
+            .Some(.MemFault { rip: cur_rip, err: me, stats })
+        }
+        .Ok(stop) => {
+            stats.steps += 1u64
+            stats.interp_insns += 1u64
+            if stop == .Step {
+                .None
+            } else {
+                let crip = if stop is .HostCall { .. } || stop is .Syscall { .. } { cur_rip } else { 0u64 }
+                .Some(.Stopped { stop, call_rip: crip, stats })
+            }
+        }
+    }
+}
+
+priv fn sync_generations(
+    mut slot: JitExecInner,
+    arena: x86_exec.JitArena,
+    hooks: x86_exec.HookRegistry,
+) needs { port_guest_mem.GuestMemSys } {
+    // Discard metadata if the engine's arena was closed or reset to zero slabs.
+    if (arena.is_closed() || arena.capacity_bytes() == 0u64) && !slot.cache.is_empty() {
+        slot.cache.clear()
+    }
+    // Discard stale metadata if legacy `invalidate_code_range` bumped `GLOBAL_SLOT_CODE_GEN`.
+    let cgen = x86_exec.code_gen()
+    if slot.code_gen_seen && cgen != slot.last_code_gen {
+        slot.cache.clear()
+    }
+    slot.last_code_gen = cgen
+    slot.code_gen_seen = true
+    // Discard stale chained blocks if hooks were added or removed.
+    let hgen = hooks.generation()
+    if slot.hooks_gen_seen && hgen != slot.last_hooks_gen {
+        slot.cache.clear()
+    }
+    slot.last_hooks_gen = hgen
+    slot.hooks_gen_seen = true
+}
+
+priv fn outcome_stats(o: x86_exec.JitBurstOutcome) -> x86_exec.JitBurstStats {
+    match o {
+        .Stopped { stats, .. } => stats
+        .NullRip { stats } => stats
+        .DecodeErr { stats, .. } => stats
+        .MemFault { stats, .. } => stats
+        .Error { stats, .. } => stats
+    }
+}
+
+@overflow(wrap)
+priv fn run_burst_locked(
+    mut slot: JitExecInner,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    max_steps: u64,
+    cpu_buf_addr: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+    hooks: x86_exec.HookRegistry,
+) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys } {
+    let stats = x86_exec.JitBurstStats.zero()
+    sync_generations(mut slot, arena, hooks)
+    if arena.is_closed() {
+        return .Error { err: .ArenaClosed, stats }
+    }
+    if slot.cfg.max_block_insns == 0u32 || slot.cfg.max_block_bytes == 0u32 {
+        return .Error { err: .InvalidArgument, stats }
+    }
+    let eff_opts = slot.cfg.opts
+    eff_opts.tso = ctx.tso
+    if eff_opts.max_insns > slot.cfg.max_block_insns {
+        eff_opts.max_insns = slot.cfg.max_block_insns
+    }
+
+    loop {
+        if cpu.rip == ctx.return_sentinel {
+            return .Stopped { stop: .Returned, call_rip: 0u64, stats }
+        }
+        if stats.steps >= max_steps {
+            return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
+        }
+        let rip = cpu.rip
+        if rip == 0u64 {
+            return .NullRip { stats }
+        }
+        let remaining = max_steps - stats.steps
+
+        let host_addr: u64 = 0u64
+        let blk_insns: u32 = 0u32
+        let blk_static_host_call = false
+        let found = false
+        if slot.cache.lookup(rip) is .Some(blk) {
+            host_addr = blk.host_addr
+            blk_insns = blk.insn_count
+            blk_static_host_call = blk.exit_reason == .Call
+                && blk.branch_target != 0u64
+                && hooks.is_host_target(blk.branch_target)
+            found = true
+        }
+        if !found {
+            let compiled = try x86_jit.compile_from_guest_with_opts(
+                rip,
+                slot.cfg.max_block_insns,
+                slot.cfg.max_block_bytes,
+                eff_opts,
+                mut decode_cache,
+                mut arena,
+            )
+            match move compiled {
+                .Err(.Decode(de)) => {
+                    cpu.rip = rip
+                    return .DecodeErr { rip, err: de, stats }
+                }
+                .Err(.Exec(.NullAddress)) => {
+                    cpu.rip = 0u64
+                    return .NullRip { stats }
+                }
+                .Err(.Bailout { .. }) | .Ok(.Bailout { .. }) => {
+                    stats.bailouts += 1u64
+                    if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                .Err(e) => return .Error { err: map_jit_err(e), stats }
+                .Ok(.Compiled(blk)) => {
+                    host_addr = blk.host_addr
+                    blk_insns = blk.insn_count
+                    blk_static_host_call = blk.exit_reason == .Call
+                        && blk.branch_target != 0u64
+                        && hooks.is_host_target(blk.branch_target)
+                    if (try slot.cache.insert(move blk)) is .Err(e) {
+                        return .Error { err: map_jit_err(e), stats }
+                    }
+                }
+            }
+        }
+
+        // Fall back to `x86_interp.step_detail_with` for trailing steps shorter than
+        // the block and for direct calls targeting a host hook (preserving `[RSP - 8]`).
+        if host_addr == 0u64 || blk_insns == 0u32 || remaining < blk_insns.to_u64() || blk_static_host_call {
+            if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                return done
+            }
+            continue
+        }
+
+        let res = match (try x86_jit.exec_block_with_buf(host_addr, cpu_buf_addr, mut cpu, remaining)) {
+            .Ok(r) => r
+            .Err(e) => return .Error { err: map_jit_err(e), stats }
+        }
+        stats.blocks_entered += 1u64
+        stats.steps += res.insns_executed
+        stats.jit_insns += res.insns_executed
+
+        if res.reason == .Bailout || res.insns_executed == 0u64 {
+            stats.bailouts += 1u64
+            if cpu.rip == ctx.return_sentinel {
+                return .Stopped { stop: .Returned, call_rip: 0u64, stats }
+            }
+            if stats.steps >= max_steps {
+                return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
+            }
+            if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                return done
+            }
+            continue
+        }
+
+        // Intercept `call`, `jmp`, or taken `jcc` transfers targeting a host hook.
+        // (`jcc` untaken reports `Fallthrough` and is excluded.)
+        let is_xfer = res.reason == .Call
+            || res.reason == .DirectBranch
+            || res.reason == .IndirectBranch
+            || res.reason == .CondBranch
+        if is_xfer && hooks.is_host_target(cpu.rip) {
+            let target = cpu.rip
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            let ret_addr = match (try x86_interp.read_mem(rsp, 64u32, ctx.tso)) {
+                .Ok(v) => v
+                .Err(me) => {
+                    cpu.rip = rip
+                    return .MemFault { rip, err: me, stats }
+                }
+            }
+            cpu.write_gpr(.RSP, rsp + 8u64)
+            cpu.rip = ret_addr
+            let crip = if res.insns_executed == blk_insns.to_u64() {
+                recover_call_rip(decode_cache, rip, blk_insns)
+            } else {
+                0u64
+            }
+            return .Stopped {
+                stop: .HostCall { target_va: target, return_rip: ret_addr }
+                call_rip: crip
+                stats
+            }
+        }
+    }
+}
+
+priv fn run_state_burst(
+    state: JitExecState,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    max_steps: u64,
+    cpu_buf_addr: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+    hooks: x86_exec.HookRegistry,
+) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        let out = run_burst_locked(
+            mut slot,
+            mut cpu,
+            ctx,
+            max_steps,
+            cpu_buf_addr,
+            mut decode_cache,
+            mut arena,
+            hooks,
+        )
+        add_totals(mut slot.totals, outcome_stats(out))
+        out
+    }
+}
+
+priv fn invalidate_state_range(
+    state: JitExecState,
+    start: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { x86_exec.ExecError } {
+    let res: (u64, Option<x86_exec.ExecError>) = std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.last_code_gen = x86_exec.code_gen()
+        slot.code_gen_seen = true
+        if len == 0u64 || slot.cache.is_empty() {
+            return (0u64, .None)
+        }
+        match (try slot.cache.invalidate_range(start, len)) {
+            .Ok(n) => (n, .None)
+            .Err(e) => (0u64, .Some(map_jit_err(e)))
+        }
+    }
+    if res.1 is .Some(err) {
+        fail err
+    }
+    res.0
+}
+
+// ---------------------------------------------------------------------------
+// Public `x86_exec.JitRunner` layers
+// ---------------------------------------------------------------------------
+
+/// Live `x86_exec.JitRunner` layer backed by a caller-supplied `JitExecState`
+/// handle (pass a `.share()` copy if inspecting counters while provided).
+pub layer JitRunnerLive(move state: JitExecState): x86_exec.JitRunner needs { port_guest_mem.GuestMemSys } {
+    defer destroy_state_step(move state)
+
+    fn is_enabled() -> bool {
+        true
+    }
+
+    fn run_burst(
+        mut cpu: x86_cpu.Cpu,
+        ctx: x86_interp.InterpCtx,
+        max_steps: u64,
+        cpu_buf_addr: u64,
+        mut decode_cache: x86_exec.DecodeCache,
+        mut arena: x86_exec.JitArena,
+        hooks: x86_exec.HookRegistry,
+    ) -> x86_exec.JitBurstOutcome {
+        run_state_burst(state, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
+    }
+
+    fn invalidate_range(start: u64, len: u64) -> u64 fails { x86_exec.ExecError } {
+        invalidate_state_range(state, start, len)?
+    }
+
+    fn clear_cache() {
+        state.clear()
+    }
+}
+
+/// Convenience `x86_exec.JitRunner` layer owning a fresh default `JitExecState`
+/// for the duration of the enclosing `provide` scope.
+pub layer JitRunnerLive.Default: x86_exec.JitRunner needs { port_guest_mem.GuestMemSys } {
+    let state: JitExecState = JitExecState.new()
+    defer destroy_state_step(move state)
+
+    fn is_enabled() -> bool {
+        true
+    }
+
+    fn run_burst(
+        mut cpu: x86_cpu.Cpu,
+        ctx: x86_interp.InterpCtx,
+        max_steps: u64,
+        cpu_buf_addr: u64,
+        mut decode_cache: x86_exec.DecodeCache,
+        mut arena: x86_exec.JitArena,
+        hooks: x86_exec.HookRegistry,
+    ) -> x86_exec.JitBurstOutcome {
+        run_state_burst(state, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
+    }
+
+    fn invalidate_range(start: u64, len: u64) -> u64 fails { x86_exec.ExecError } {
+        invalidate_state_range(state, start, len)?
+    }
+
+    fn clear_cache() {
+        state.clear()
+    }
+}

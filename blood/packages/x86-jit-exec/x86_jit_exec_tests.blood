@@ -1,0 +1,793 @@
+/// End-to-end `ExecMode.JitWithFallback` vs `ExecMode.InterpOnly` parity tests
+/// exercising `x86_jit` wired into `x86_exec.ExecEngine` via `JitRunnerLive`.
+///
+/// Covers: loops (with direct-branch chaining), branches, indirect calls/jumps,
+/// `HostCall` exits (direct/indirect `call`, tail `jmp`, taken/untaken `jcc`,
+/// `Redirect`, `ReturnXmm`, `Exit`, `Fault`, `Unwind`, anchored `anchor_jump_current`,
+/// registered callbacks, and hook-registration cache invalidation), non-default
+/// `MXCSR` bailout, x87 and SSE2/SSSE3/SSE4.1 bailout-to-interpreter (including
+/// aligned `movaps` vs unaligned `movups` and unaligned `addps` `#GP`), `DIV`/`IDIV`
+/// `0xC000_0094` vs `0xC000_0095`, `DecodeError` / `NullRip` / `StepLimit` parity,
+/// self-modifying-code invalidation (`invalidate_code_range_jit` + legacy
+/// `invalidate_code_range`), and idempotent `destroy_jit()` teardown.
+namespace x86_jit_exec
+
+@derive(Eq)
+priv struct TlsSnap {
+    slots: [u64; 12]
+}
+
+priv fn snap_tls() -> TlsSnap needs { port_guest_mem.GuestMemSys } {
+    let s: [u64; 12] = [0u64; 12]
+    let i: u32 = 0u32
+    while i < 12u32 {
+        s[i.to_u64()] = port_guest_mem.GuestMemSys.tls_get(i)
+        i += 1u32
+    }
+    TlsSnap { slots: s }
+}
+
+priv fn assert_tls_eq(before: TlsSnap) needs { port_guest_mem.GuestMemSys } {
+    let after = snap_tls()
+    for i in 0u64..12u64 {
+        assert after.slots[i] == before.slots[i]
+    }
+}
+
+priv fn alloc_rw_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let base = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    (base, ps)
+}
+
+priv fn push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for b in src {
+        out.push(b)
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut out, (v >> 32).to_u32())
+}
+
+priv fn pack_f32x4(a: f32, b: f32, c: f32, d: f32) -> (u64, u64) {
+    let l0 = std.f32.to_bits(a).to_u64()
+    let l1 = std.f32.to_bits(b).to_u64()
+    let l2 = std.f32.to_bits(c).to_u64()
+    let l3 = std.f32.to_bits(d).to_u64()
+    (l0 | (l1 << 32), l2 | (l3 << 32))
+}
+
+priv fn clone_args(a: x86_exec.GuestArgs) -> x86_exec.GuestArgs {
+    let extra: Vec<u64> = Vec.with_capacity(a.stack_args.len())
+    for v in a.stack_args {
+        extra.push(v)
+    }
+    x86_exec.GuestArgs {
+        rcx: a.rcx, rdx: a.rdx, r8: a.r8, r9: a.r9,
+        xmm: a.xmm, xmm_mask: a.xmm_mask, stack_args: move extra,
+    }
+}
+
+/// Assert architectural parity (`gpr`, `xmm`, `ymm_hi`, `rip`, flags, `last_bits`, `mxcsr`)
+/// ignoring `JitScratch` counters (`budget`, `target`).
+priv fn assert_cpu_arch_eq(a: x86_cpu.Cpu, b: x86_cpu.Cpu) {
+    assert a.gpr == b.gpr
+    assert a.xmm == b.xmm
+    assert a.ymm_hi == b.ymm_hi
+    assert a.rip == b.rip
+    assert a.cf == b.cf && a.zf == b.zf && a.sf == b.sf && a.of == b.of
+    assert a.pf() == b.pf()
+    assert a.df == b.df
+    assert a.last_bits == b.last_bits
+    assert a.jx.mxcsr == b.jx.mxcsr
+}
+
+priv fn mk_insn(
+    ip: u64,
+    len: u8,
+    mnemonic: x86_ir.Mnemonic,
+    op_count: u8,
+    o0: x86_ir.Operand,
+    o1: x86_ir.Operand,
+    o2: x86_ir.Operand,
+) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip, len, mnemonic, op_count,
+        ops: [o0, o1, o2, x86_ir.Operand.none(), x86_ir.Operand.none()],
+        flow: .Next, cond: .None, flags: 0u32,
+        op_size_bits: 0u16, addr_size_bits: 64u8,
+        gpr_read_mask: 0u16, gpr_write_mask: 0u16,
+        flag_read_mask: 0u8, flag_write_mask: 0u8,
+        rounding_control: 0u8,
+    }
+}
+
+priv fn mem_base_disp(base: x86_ir.Reg, disp: i64, size_bytes: u8) -> x86_ir.Operand {
+    x86_ir.Operand.mem(x86_ir.MemOp { disp, base, index: .None, scale: 0u8, seg: .None, size_bytes })
+}
+
+// Anchored `@c_fn` test callback: `user_ctx == 0` -> return `arg0 + arg1`; else `anchor_jump_current`.
+@c_fn("aspf_jit_exec_test_cb")
+priv fn test_anchored_cb(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    let code = x86_exec.pkt_user_ctx(pkt)
+    if code != 0u64 {
+        let _ = try x86_eh.anchor_jump_current(code)
+    }
+    let cpu_addr = x86_exec.pkt_cpu_addr(pkt)
+    let a0 = (try x86_exec.read_win64_arg_raw(cpu_addr, 0u64)).unwrap_or(0u64)
+    let a1 = (try x86_exec.read_win64_arg_raw(cpu_addr, 1u64)).unwrap_or(0u64)
+    x86_exec.pkt_return_rax(pkt, std.u64.wrapping_add(a0, a1))
+}
+
+priv shareable extern service TestJitExecSyms {
+    @c_symbol("aspf_jit_exec_test_cb") fn anchored_cb() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+// ---------------------------------------------------------------------------
+// 1. Loops, branches, indirect calls/jumps, and Win64 frames
+// ---------------------------------------------------------------------------
+
+test "parity loops chaining branches indirect calls and win64 frames" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        // Factorial(n = rcx):
+        //   0: mov eax, 1 (5)
+        //   5: cmp rcx, 1 (4)
+        //   9: jle +9 (2) -> 20
+        //  11: imul rax, rcx (4)
+        //  15: dec rcx (3)
+        //  18: jmp -15 (2) -> 5
+        //  20: ret (1)
+        let fact_code: [u8; 21] = [
+            0xB8u8, 1u8, 0u8, 0u8, 0u8,
+            0x48u8, 0x83u8, 0xF9u8, 0x01u8,
+            0x7Eu8, 0x09u8,
+            0x48u8, 0x0Fu8, 0xAFu8, 0xC1u8,
+            0x48u8, 0xFFu8, 0xC9u8,
+            0xEBu8, 0xF1u8,
+            0xC3u8,
+        ]
+        port_guest_mem.write_from(code_pg, fact_code)?
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            for n in [0u64, 1u64, 7u64, 10u64] {
+                let ci = x86_cpu.Cpu.new()
+                let cj = x86_cpu.Cpu.new()
+                ci.write_gpr(.RSP, rsp_top)
+                cj.write_gpr(.RSP, rsp_top)
+                let args = x86_exec.GuestArgs.regs(n, 0u64, 0u64, 0u64)
+                let ri = eng_i.call_guest_no_hooks(mut ci, code_pg, clone_args(args), 500u64)?
+                let rj = eng_j.call_guest_jit_no_hooks(mut cj, code_pg, args, 500u64)?
+                assert ri == rj
+                assert_cpu_arch_eq(ci, cj)
+                assert eng_j.last_jit_stats().jit_insns == rj.steps()
+                assert eng_j.last_jit_stats().bailouts == 0u64
+            }
+            assert obs.cache_stats().links_patched >= 2u64
+
+            // Second call to `fact(10)` after warm-up chains end-to-end in 1 block entry!
+            let cj_warm = x86_cpu.Cpu.new()
+            cj_warm.write_gpr(.RSP, rsp_top)
+            let rw = eng_j.call_guest_jit_no_hooks(mut cj_warm, code_pg, x86_exec.GuestArgs.regs(10u64, 0u64, 0u64, 0u64), 500u64)?
+            assert rw is .Returned { rax: 3_628_800u64, .. }
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+
+            // Indirect `call r10` -> 6-arg Win64 callee -> `jmp [r11]` tail -> `ret 0x10`.
+            let ind_rip = code_pg + 0x100u64
+            let ind: Vec<u8> = []
+            push_bytes(mut ind, [0x4Cu8, 0x8Du8, 0x15u8]) // lea r10, [rip + callee]
+            let p_c = ind.len()
+            push_u32_le(mut ind, 0u32)
+            let n_c = ind.len()
+            push_bytes(mut ind, [0x48u8, 0x83u8, 0xECu8, 0x20u8]) // sub rsp, 0x20
+            push_bytes(mut ind, [0x41u8, 0xFFu8, 0xD2u8])         // call r10
+            push_bytes(mut ind, [0x48u8, 0x83u8, 0xC4u8, 0x20u8]) // add rsp, 0x20
+            push_bytes(mut ind, [0x4Cu8, 0x8Du8, 0x1Du8])         // lea r11, [rip + tail]
+            let p_t = ind.len()
+            push_u32_le(mut ind, 0u32)
+            let n_t = ind.len()
+            push_bytes(mut ind, [0x4Cu8, 0x89u8, 0x5Au8, 0x00u8]) // mov [rdx], r11
+            push_bytes(mut ind, [0xFFu8, 0x22u8])                 // jmp qword [rdx]
+            let off_callee = ind.len()
+            push_bytes(mut ind, [0x48u8, 0x89u8, 0xC8u8])         // mov rax, rcx
+            push_bytes(mut ind, [0x4Cu8, 0x01u8, 0xC0u8])         // add rax, r8
+            push_bytes(mut ind, [0x4Cu8, 0x01u8, 0xC8u8])         // add rax, r9
+            push_bytes(mut ind, [0xC3u8])                         // ret
+            let off_tail = ind.len()
+            push_bytes(mut ind, [0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x28u8]) // add rax, [rsp+0x28] (arg5)
+            push_bytes(mut ind, [0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x30u8]) // add rax, [rsp+0x30] (arg6)
+            push_bytes(mut ind, [0xC3u8])                                 // ret
+            ind[p_c] = (off_callee - n_c).to_u8()
+            ind[p_t] = (off_tail - n_t).to_u8()
+            port_guest_mem.write_from(ind_rip, ind.view_of())?
+
+            let ci = x86_cpu.Cpu.new()
+            let cj = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let wargs = x86_exec.GuestArgs.with_stack(10u64, data_pg, 30u64, 40u64, [50u64, 60u64])
+            let ri = eng_i.call_guest_no_hooks(mut ci, ind_rip, clone_args(wargs), 100u64)?
+            let rj = eng_j.call_guest_jit_no_hooks(mut cj, ind_rip, wargs, 100u64)?
+            assert ri == rj
+            assert rj is .Returned { rax: 190u64, .. }
+            assert_cpu_arch_eq(ci, cj)
+
+            // Exact `StepLimit` on chained self-loop `eb fe`.
+            let loop_rip = code_pg + 0x200u64
+            port_guest_mem.write_from(loop_rip, [0xEBu8, 0xFEu8])?
+            ci.reset()
+            cj.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let li = eng_i.call_guest_no_hooks(mut ci, loop_rip, x86_exec.GuestArgs.empty(), 17u64)?
+            let lj = eng_j.call_guest_jit_no_hooks(mut cj, loop_rip, x86_exec.GuestArgs.empty(), 17u64)?
+            assert li == lj && lj == .StepLimit { rip: loop_rip, steps: 17u64 }
+            assert_cpu_arch_eq(ci, cj)
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `HostCall` exits, `Redirect`, anchored unwind, and hook-gen invalidation
+// ---------------------------------------------------------------------------
+
+test "parity hostcall exits direct indirect tail jcc anchored unwind and hook invalidation" {
+    provide { port_guest_mem.GuestMemSys, TestJitExecSyms } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+        let hook_add: u64 = 0x7FFE_0010_0000u64
+        let hook_fwd: u64 = 0x7FFE_0010_1000u64
+        let hook_xmm: u64 = 0x7FFE_0010_2000u64
+        let hook_exit: u64 = 0x7FFE_0010_3000u64
+        let hook_near: u64 = code_pg + 0x400u64
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+        let _ = eng_i.hooks.register(hook_add, "t.dll", "add", x86_exec.HOOK_FLAG_NONE)?
+        let _ = eng_i.hooks.register(hook_fwd, "t.dll", "fwd", x86_exec.HOOK_FLAG_NONE)?
+        let _ = eng_i.hooks.register(hook_xmm, "t.dll", "xmm", x86_exec.HOOK_FLAG_FLOAT_RET)?
+        let _ = eng_i.hooks.register(hook_exit, "t.dll", "exit", x86_exec.HOOK_FLAG_NORETURN)?
+        let _ = eng_i.hooks.register(hook_near, "t.dll", "near", x86_exec.HOOK_FLAG_NONE)?
+
+        provide { JitRunnerLive.Default } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+            let _ = eng_j.hooks.register(hook_add, "t.dll", "add", x86_exec.HOOK_FLAG_NONE)?
+            let _ = eng_j.hooks.register(hook_fwd, "t.dll", "fwd", x86_exec.HOOK_FLAG_NONE)?
+            let _ = eng_j.hooks.register(hook_xmm, "t.dll", "xmm", x86_exec.HOOK_FLAG_FLOAT_RET)?
+            let _ = eng_j.hooks.register(hook_exit, "t.dll", "exit", x86_exec.HOOK_FLAG_NORETURN)?
+            let _ = eng_j.hooks.register(hook_near, "t.dll", "near", x86_exec.HOOK_FLAG_NONE)?
+
+            // Indirect `call rax` (hook_fwd -> Redirect hook_add), then tail `jmp r10` (hook_xmm).
+            let p1 = code_pg
+            let c1: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0xB8u8]
+            push_u64_le(mut c1, hook_fwd)
+            push_bytes(mut c1, [0xFFu8, 0xD0u8]) // call rax
+            push_bytes(mut c1, [0x48u8, 0x89u8, 0xC1u8]) // mov rcx, rax
+            push_bytes(mut c1, [0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0x49u8, 0xBAu8])
+            push_u64_le(mut c1, hook_xmm)
+            push_bytes(mut c1, [0x41u8, 0xFFu8, 0xE2u8]) // jmp r10 (tail)
+            port_guest_mem.write_from(p1, c1.view_of())?
+
+            let ci = x86_cpu.Cpu.new()
+            let cj = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let args1 = x86_exec.GuestArgs.regs(19u64, 23u64, 0u64, 0u64)
+            let ri = eng_i.call_guest(mut ci, p1, clone_args(args1), 100u64) { call, mut cpu =>
+                if call.target_va == hook_fwd {
+                    .Redirect { new_rip: hook_add }
+                } else if call.target_va == hook_add {
+                    .Return { rax: cpu.read_gpr(.RCX) + cpu.read_gpr(.RDX) }
+                } else if call.target_va == hook_xmm {
+                    .ReturnXmm { rax: cpu.read_gpr(.RCX) * 2u64, xmm0_lo: 0xAAu64, xmm0_hi: 0xBBu64 }
+                } else {
+                    .Exit { code: 99u32 }
+                }
+            }?
+            let rj = eng_j.call_guest_jit(mut cj, p1, args1, 100u64) { call, mut cpu =>
+                if call.target_va == hook_fwd {
+                    .Redirect { new_rip: hook_add }
+                } else if call.target_va == hook_add {
+                    .Return { rax: cpu.read_gpr(.RCX) + cpu.read_gpr(.RDX) }
+                } else if call.target_va == hook_xmm {
+                    .ReturnXmm { rax: cpu.read_gpr(.RCX) * 2u64, xmm0_lo: 0xAAu64, xmm0_hi: 0xBBu64 }
+                } else {
+                    .Exit { code: 99u32 }
+                }
+            }?
+            assert ri == rj
+            assert rj is .Returned { rax: 84u64, xmm0_lo: 0xAAu64, xmm0_hi: 0xBBu64, .. }
+            assert_cpu_arch_eq(ci, cj)
+            assert eng_j.last_jit_stats().jit_insns > 0u64
+
+            // Direct `call hook_near` leaves canary at `[entry_rsp - 8]` untouched!
+            let p2 = code_pg + 0x100u64
+            let c2: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x20u8, 0xE8u8] // sub rsp, 0x20; call rel32
+            let rel_near = (hook_near - (p2 + 9u64)).to_u32()
+            push_u32_le(mut c2, rel_near)
+            push_bytes(mut c2, [0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0xC3u8])
+            port_guest_mem.write_from(p2, c2.view_of())?
+            let canary_addr = rsp_top - 0x48u64 - 8u64
+            port_guest_mem.wr_u64(canary_addr, 0xFEED_1234_5678_BEEFu64)?
+            let observed_call_rip: u64 = 0u64
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let r_near = eng_j.call_guest_jit(mut cj, p2, x86_exec.GuestArgs.empty(), 100u64) { call, mut _cpu =>
+                assert call.target_va == hook_near
+                assert call.call_rip == p2 + 4u64
+                assert call.return_rip == p2 + 9u64
+                observed_call_rip = call.call_rip
+                .Return { rax: 55u64 }
+            }?
+            assert r_near is .Returned { rax: 55u64, .. }
+            assert observed_call_rip == p2 + 4u64
+            assert port_guest_mem.rd_u64(canary_addr)? == 0xFEED_1234_5678_BEEFu64
+
+            // `call_guest_jit_anchored`: normal return and non-local `anchor_jump_current(0x999)`.
+            let p3 = code_pg + 0x140u64
+            let c3: Vec<u8> = [0x48u8, 0xB8u8]
+            push_u64_le(mut c3, hook_add)
+            push_bytes(mut c3, [0xFFu8, 0xD0u8, 0xC3u8])
+            port_guest_mem.write_from(p3, c3.view_of())?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let r_anc = eng_j.call_guest_jit_anchored(
+                mut cj, p3, x86_exec.GuestArgs.regs(100u64, 23u64, 0u64, 0u64), 100u64,
+                TestJitExecSyms.anchored_cb(), 0u64,
+            )?
+            assert r_anc is .Returned { rax: 123u64, .. }
+
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let r_unw = eng_j.call_guest_jit_anchored(
+                mut cj, p3, x86_exec.GuestArgs.empty(), 100u64,
+                TestJitExecSyms.anchored_cb(), 0x999u64,
+            )?
+            assert r_unw is .Unwound { code: 0x999u64, .. }
+
+            // `call_guest_jit_registered` with `register_callback`.
+            let hook_reg: u64 = 0x7FFE_0010_4000u64
+            let _ = eng_j.hooks.register_callback(
+                hook_reg, "t.dll", "reg_add", x86_exec.HOOK_FLAG_NONE,
+                TestJitExecSyms.anchored_cb(), 0u64,
+            )?
+            let p4 = code_pg + 0x160u64
+            let c4: Vec<u8> = [0x48u8, 0xB8u8]
+            push_u64_le(mut c4, hook_reg)
+            push_bytes(mut c4, [0xFFu8, 0xD0u8, 0xC3u8])
+            port_guest_mem.write_from(p4, c4.view_of())?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let r_reg = eng_j.call_guest_jit_registered(
+                mut cj, p4, x86_exec.GuestArgs.regs(7u64, 8u64, 0u64, 0u64), 100u64,
+            )?
+            assert r_reg is .Returned { rax: 15u64, .. }
+
+            // `Exit` and `Unwind` outcomes.
+            let p5 = code_pg + 0x180u64
+            let c5: Vec<u8> = [0x48u8, 0xB8u8]
+            push_u64_le(mut c5, hook_exit)
+            push_bytes(mut c5, [0xFFu8, 0xD0u8, 0xC3u8])
+            port_guest_mem.write_from(p5, c5.view_of())?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit(mut cj, p5, x86_exec.GuestArgs.empty(), 100u64) { _c, mut _cpu => .Exit { code: 7u32 } }?
+                is .Exited { code: 7u32, .. }
+
+            // Taken `je` to `hook_jcc` reports tail-call `HostCall`; untaken `je` falls through cleanly.
+            let p_jcc = code_pg + 0x1A0u64
+            let hook_jcc = p_jcc + 0x20u64
+            let _ = eng_i.hooks.register(hook_jcc, "t.dll", "jcc", x86_exec.HOOK_FLAG_NONE)?
+            let _ = eng_j.hooks.register(hook_jcc, "t.dll", "jcc", x86_exec.HOOK_FLAG_NONE)?
+            // `test rcx, rcx; je +27 (p_jcc + 0x20); mov eax, 9; ret`
+            port_guest_mem.write_from(p_jcc, [0x48u8, 0x85u8, 0xC9u8, 0x74u8, 0x1Bu8, 0xB8u8, 9u8, 0u8, 0u8, 0u8, 0xC3u8])?
+            for arg_v in [0u64, 1u64] {
+                ci.reset()
+                cj.reset()
+                ci.write_gpr(.RSP, rsp_top)
+                cj.write_gpr(.RSP, rsp_top)
+                let ji = eng_i.call_guest(mut ci, p_jcc, x86_exec.GuestArgs.regs(arg_v, 0u64, 0u64, 0u64), 20u64) { call, mut _c =>
+                    assert call.target_va == hook_jcc
+                    .Return { rax: 404u64 }
+                }?
+                let jj = eng_j.call_guest_jit(mut cj, p_jcc, x86_exec.GuestArgs.regs(arg_v, 0u64, 0u64, 0u64), 20u64) { call, mut _c =>
+                    assert call.target_va == hook_jcc
+                    .Return { rax: 404u64 }
+                }?
+                assert ji == jj
+                assert_cpu_arch_eq(ci, cj)
+            }
+
+            // `call_dll_main_jit` passes `(hmodule, reason, reserved, 0)` cleanly.
+            let p_dll = code_pg + 0x1D0u64
+            // `mov rax, rdx; ret`
+            port_guest_mem.write_from(p_dll, [0x48u8, 0x89u8, 0xD0u8, 0xC3u8])?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_dll_main_jit(
+                mut cj, p_dll, 0x1000_0000u64, x86_exec.DLL_PROCESS_ATTACH, 0u64, 10u64,
+            ) { _c, mut _cpu => .Return { rax: 0u64 } }? is .Returned { rax: 1u64, .. }
+
+            // Registering a hook over a previously-chained block target clears stale chains!
+            let pa = code_pg + 0x200u64
+            let pb = code_pg + 0x220u64
+            port_guest_mem.write_from(pa, [0xEBu8, 0x1Eu8])? // jmp pb
+            port_guest_mem.write_from(pb, [0xB8u8, 1u8, 0u8, 0u8, 0u8, 0xC3u8])? // mov eax, 1; ret
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            assert eng_j.call_guest_jit_no_hooks(mut cj, pa, x86_exec.GuestArgs.empty(), 20u64)?
+                is .Returned { rax: 1u64, .. }
+            let _ = eng_j.hooks.register(pb, "t.dll", "hijack", x86_exec.HOOK_FLAG_NONE)?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let r_hijack = eng_j.call_guest_jit(mut cj, pa, x86_exec.GuestArgs.empty(), 20u64) { call, mut _cpu =>
+                assert call.target_va == pb
+                .Return { rax: 777u64 }
+            }?
+            assert r_hijack is .Returned { rax: 777u64, .. }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `MXCSR` bailout, x87 / SSE2 / SSSE3 / SSE4.1 bailout, and fault parity
+// ---------------------------------------------------------------------------
+
+test "parity mxcsr bailout x87 sse41 bailout and fault codes" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+
+        provide { JitRunnerLive.Default } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            // (a) Non-default `MXCSR` runtime bailout (`DAZ`, `FTZ`, `RM`, `RP`, `RZ`).
+            // `add rax, 1; addsd xmm0, xmm1; ret`
+            let p_mx = code_pg
+            port_guest_mem.write_from(p_mx, [
+                0x48u8, 0x83u8, 0xC0u8, 0x01u8, // add rax, 1
+                0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8, // addsd xmm0, xmm1
+                0xC3u8,
+            ])?
+            for mx in [
+                x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_DAZ_BIT,
+                x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT,
+                x86_cpu.MXCSR_DEFAULT | (1u32 << 13),
+                x86_cpu.MXCSR_DEFAULT | (2u32 << 13),
+                x86_cpu.MXCSR_DEFAULT | (3u32 << 13),
+            ] {
+                let ci = x86_cpu.Cpu.new()
+                let cj = x86_cpu.Cpu.new()
+                ci.set_mxcsr(mx)
+                cj.set_mxcsr(mx)
+                ci.write_gpr(.RSP, rsp_top)
+                cj.write_gpr(.RSP, rsp_top)
+                ci.write_gpr(.RAX, 10u64)
+                cj.write_gpr(.RAX, 10u64)
+                let a = x86_exec.GuestArgs.empty()
+                    .with_xmm(0u8, std.f64.to_bits(1.0f64), 0u64)
+                    .with_xmm(1u8, 0x3C30_0000_0000_0000u64, 0u64) // 2^-60
+                let ri = eng_i.call_guest_no_hooks(mut ci, p_mx, clone_args(a), 32u64)?
+                let rj = eng_j.call_guest_jit_no_hooks(mut cj, p_mx, a, 32u64)?
+                assert ri == rj
+                assert_cpu_arch_eq(ci, cj)
+                assert eng_j.last_jit_stats().bailouts >= 1u64
+                assert eng_j.last_jit_stats().interp_insns >= 1u64
+                assert eng_j.last_jit_stats().jit_insns >= 1u64
+            }
+
+            // (b) Raw-byte packed SSE/SSE2 (`addps`, `mulpd`) + unaligned `movups` + aligned `movaps` + `addps` `#GP`.
+            let (v0_lo, v0_hi) = pack_f32x4(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+            let (v1_lo, v1_hi) = pack_f32x4(10.0f32, 20.0f32, 30.0f32, 40.0f32)
+            port_guest_mem.wr_u64(data_pg + 0x10u64, v1_lo)?
+            port_guest_mem.wr_u64(data_pg + 0x18u64, v1_hi)?
+            port_guest_mem.wr_u64(data_pg + 0x23u64, std.f64.to_bits(2.0f64))?
+            port_guest_mem.wr_u64(data_pg + 0x2Bu64, std.f64.to_bits(5.0f64))?
+            let p_sse = code_pg + 0x40u64
+            // `movaps xmm1, [rcx+0x10]; addps xmm0, xmm1; movups xmm2, [rcx+0x23]; mulpd xmm2, xmm2; ret`
+            port_guest_mem.write_from(p_sse, [
+                0x0Fu8, 0x28u8, 0x49u8, 0x10u8,
+                0x0Fu8, 0x58u8, 0xC1u8,
+                0x0Fu8, 0x10u8, 0x51u8, 0x23u8,
+                0x66u8, 0x0Fu8, 0x59u8, 0xD2u8,
+                0xC3u8,
+            ])?
+            let ci = x86_cpu.Cpu.new()
+            let cj = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let sargs = x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64).with_xmm(0u8, v0_lo, v0_hi)
+            let ri = eng_i.call_guest_no_hooks(mut ci, p_sse, clone_args(sargs), 32u64)?
+            let rj = eng_j.call_guest_jit_no_hooks(mut cj, p_sse, sargs, 32u64)?
+            assert ri == rj
+            assert_cpu_arch_eq(ci, cj)
+            let (ew_lo, ew_hi) = pack_f32x4(11.0f32, 22.0f32, 33.0f32, 44.0f32)
+            assert cj.xmm_get(0u8) == (ew_lo, ew_hi)
+            assert cj.xmm_get(2u8) == (std.f64.to_bits(4.0f64), std.f64.to_bits(25.0f64))
+            assert eng_j.last_jit_stats().jit_insns > 0u64 && eng_j.last_jit_stats().bailouts == 2u64
+
+            // Unaligned `addps xmm0, [rcx+1]` -> `EXCEPTION_ACCESS_VIOLATION` in both modes.
+            let p_gp = code_pg + 0x60u64
+            port_guest_mem.write_from(p_gp, [0x0Fu8, 0x58u8, 0x41u8, 0x01u8, 0xC3u8])?
+            ci.reset()
+            cj.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let gpi = eng_i.call_guest_no_hooks(mut ci, p_gp, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 16u64)?
+            let gpj = eng_j.call_guest_jit_no_hooks(mut cj, p_gp, x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64), 16u64)?
+            assert gpi == gpj
+            assert gpj == .Fault { status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION, addr: 0u64, rip: p_gp, steps: 1u64 }
+
+            // (c) x87 + SSSE3/SSE4.1 bailout-to-interpreter parity (mixed with JIT `mov`/`ret`).
+            let p_ext = code_pg + 0x200u64
+            port_guest_mem.wr_u64(data_pg + 0x40u64, std.f64.to_bits(6.0f64))?
+            port_guest_mem.wr_u64(data_pg + 0x48u64, std.f64.to_bits(7.0f64))?
+            // +0: `mov eax, 5` (5 bytes, JIT)
+            // +5: `fld qword [rcx+0x40]` (1B synthetic cached, x87 bailout)
+            // +6: `fld qword [rcx+0x48]` (1B synthetic cached, x87 bailout)
+            // +7: `fmulp` (1B synthetic cached, x87 bailout)
+            // +8: `fstp qword [rcx+0x50]` (1B synthetic cached, x87 bailout)
+            // +9: `pshufb xmm1, xmm2` (1B synthetic cached, SSSE3 bailout)
+            // +10: `pextrd edx, xmm1, 0` (1B synthetic cached, SSE4.1 bailout)
+            // +11: `add eax, edx` (2 bytes, JIT)
+            // +13: `ret` (1 byte, JIT)
+            port_guest_mem.write_from(p_ext, [0xB8u8, 5u8, 0u8, 0u8, 0u8])?
+            port_guest_mem.write_from(p_ext + 11u64, [0x01u8, 0xD0u8, 0xC3u8])?
+            let ins_fld1 = mk_insn(p_ext + 5u64, 1u8, .Fld, 1u8, mem_base_disp(.RCX, 0x40i64, 8u8), x86_ir.Operand.none(), x86_ir.Operand.none())
+            let ins_fld2 = mk_insn(p_ext + 6u64, 1u8, .Fld, 1u8, mem_base_disp(.RCX, 0x48i64, 8u8), x86_ir.Operand.none(), x86_ir.Operand.none())
+            let ins_fmulp = mk_insn(p_ext + 7u64, 1u8, .Fmulp, 0u8, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none())
+            let ins_fstp = mk_insn(p_ext + 8u64, 1u8, .Fstp, 1u8, mem_base_disp(.RCX, 0x50i64, 8u8), x86_ir.Operand.none(), x86_ir.Operand.none())
+            let ins_pshufb = mk_insn(p_ext + 9u64, 1u8, .Pshufb, 2u8, x86_ir.Operand.reg(.XMM1), x86_ir.Operand.reg(.XMM2), x86_ir.Operand.none())
+            let ins_pextrd = mk_insn(p_ext + 10u64, 1u8, .Pextrd, 3u8, x86_ir.Operand.reg(.EDX), x86_ir.Operand.reg(.XMM1), x86_ir.Operand.imm(0u64, 8u16))
+            eng_i.cache.insert(x86_exec.clone_decoded_insn(ins_fld1))
+            eng_i.cache.insert(x86_exec.clone_decoded_insn(ins_fld2))
+            eng_i.cache.insert(x86_exec.clone_decoded_insn(ins_fmulp))
+            eng_i.cache.insert(x86_exec.clone_decoded_insn(ins_fstp))
+            eng_i.cache.insert(x86_exec.clone_decoded_insn(ins_pshufb))
+            eng_i.cache.insert(x86_exec.clone_decoded_insn(ins_pextrd))
+            eng_j.cache.insert(move ins_fld1)
+            eng_j.cache.insert(move ins_fld2)
+            eng_j.cache.insert(move ins_fmulp)
+            eng_j.cache.insert(move ins_fstp)
+            eng_j.cache.insert(move ins_pshufb)
+            eng_j.cache.insert(move ins_pextrd)
+
+            let eargs = x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64)
+                .with_xmm(1u8, 0x0403_0201u64, 0u64)
+                .with_xmm(2u8, 0x0001_0203u64, 0u64) // reverse low 4 bytes -> 0x0102_0304
+            ci.reset()
+            cj.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            port_guest_mem.wr_u64(data_pg + 0x50u64, 0u64)?
+            let ei = eng_i.call_guest_no_hooks(mut ci, p_ext, clone_args(eargs), 32u64)?
+            let out_i = port_guest_mem.rd_u64(data_pg + 0x50u64)?
+            port_guest_mem.wr_u64(data_pg + 0x50u64, 0u64)?
+            let ej = eng_j.call_guest_jit_no_hooks(mut cj, p_ext, eargs, 32u64)?
+            let out_j = port_guest_mem.rd_u64(data_pg + 0x50u64)?
+            assert ei == ej
+            assert ej is .Returned { rax: 0x0102_0309u64, steps: 9u64, .. }
+            assert out_i == std.f64.to_bits(42.0f64) && out_j == out_i
+            assert_cpu_arch_eq(ci, cj)
+            assert ci.jx.x87_state == 0u64 && cj.jx.x87_state == 0u64
+            assert eng_j.last_jit_stats().jit_insns == 3u64
+            assert eng_j.last_jit_stats().interp_insns == 6u64
+            assert eng_j.last_jit_stats().bailouts == 6u64
+
+            // `faddp` / `fcomip` + `blendvps` / `roundss` parity across JIT-to-interp bailouts.
+            let p_ext2 = code_pg + 0x240u64
+            port_guest_mem.write_from(p_ext2 + 7u64, [0x0Fu8, 0x92u8, 0xC0u8, 0xC3u8])? // setb al; ret
+            let e2_insns: [x86_ir.DecodedInsn; 7] = [
+                mk_insn(p_ext2 + 0u64, 1u8, .Fld1, 0u8, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()),
+                mk_insn(p_ext2 + 1u64, 1u8, .Fld1, 0u8, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()),
+                mk_insn(p_ext2 + 2u64, 1u8, .Faddp, 0u8, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()),
+                mk_insn(p_ext2 + 3u64, 1u8, .Fld1, 0u8, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()),
+                mk_insn(p_ext2 + 4u64, 1u8, .Fcomip, 2u8, x86_ir.Operand.reg(.ST0), x86_ir.Operand.reg(.ST1), x86_ir.Operand.none()),
+                mk_insn(p_ext2 + 5u64, 1u8, .Blendvps, 2u8, x86_ir.Operand.reg(.XMM1), x86_ir.Operand.reg(.XMM2), x86_ir.Operand.none()),
+                mk_insn(p_ext2 + 6u64, 1u8, .Roundss, 3u8, x86_ir.Operand.reg(.XMM3), x86_ir.Operand.reg(.XMM3), x86_ir.Operand.imm(0x09u64, 8u16)),
+            ]
+            for ins in e2_insns {
+                eng_i.cache.insert(x86_exec.clone_decoded_insn(ins))
+                eng_j.cache.insert(x86_exec.clone_decoded_insn(ins))
+            }
+            let e2args = x86_exec.GuestArgs.empty()
+                .with_xmm(0u8, 0x8000_0000_0000_0000u64, 0u64)
+                .with_xmm(1u8, 0x0000_0002_0000_0001u64, 0u64)
+                .with_xmm(2u8, 0x0000_0020_0000_0010u64, 0u64)
+                .with_xmm(3u8, std.f32.to_bits(-1.25f32).to_u64(), 0u64)
+            ci.reset()
+            cj.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let e2i = eng_i.call_guest_no_hooks(mut ci, p_ext2, clone_args(e2args), 32u64)?
+            let e2j = eng_j.call_guest_jit_no_hooks(mut cj, p_ext2, e2args, 32u64)?
+            assert e2i == e2j
+            assert cj.read_gpr(.RAX) == 1u64 // 1.0 < 2.0 -> CF=1 -> setb al = 1
+            assert cj.xmm_get(1u8).0 == 0x0000_0020_0000_0001u64
+            assert cj.xmm_get(3u8).0.to_u32() == std.f32.to_bits(-2.0f32)
+            assert_cpu_arch_eq(ci, cj)
+
+            // (d) `DIV`/`IDIV` `0xC000_0094` vs `0xC000_0095`, `DecodeError`, `Syscall`, `NullRip` parity.
+            let p_div0 = code_pg + 0x300u64
+            port_guest_mem.write_from(p_div0, [0x31u8, 0xD2u8, 0xB8u8, 9u8, 0u8, 0u8, 0u8, 0x31u8, 0xC9u8, 0xF7u8, 0xF1u8])?
+            let p_divov = code_pg + 0x320u64
+            port_guest_mem.write_from(p_divov, [0xB8u8, 0u8, 0u8, 0u8, 0x80u8, 0x99u8, 0xB9u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xF7u8, 0xF9u8])?
+            let p_bad = code_pg + 0x340u64
+            port_guest_mem.write_from(p_bad, [0x90u8, 0x62u8, 0x00u8])? // nop; EVEX (unsupported opcode)
+            let p_sys = code_pg + 0x360u64
+            port_guest_mem.write_from(p_sys, [0xB8u8, 7u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x05u8])? // mov eax, 7; syscall
+            let p_null = code_pg + 0x380u64
+            port_guest_mem.write_from(p_null, [0x31u8, 0xC0u8, 0xFFu8, 0xE0u8])? // xor eax, eax; jmp rax
+
+            for target in [p_div0, p_divov, p_bad, p_sys, p_null] {
+                ci.reset()
+                cj.reset()
+                ci.write_gpr(.RSP, rsp_top)
+                cj.write_gpr(.RSP, rsp_top)
+                let fi = eng_i.call_guest_no_hooks(mut ci, target, x86_exec.GuestArgs.empty(), 16u64)?
+                let fj = eng_j.call_guest_jit_no_hooks(mut cj, target, x86_exec.GuestArgs.empty(), 16u64)?
+                assert fi == fj
+                assert_cpu_arch_eq(ci, cj)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Self-modifying code invalidation and `destroy_jit()` teardown
+// ---------------------------------------------------------------------------
+
+test "parity self modifying code invalidation and destroy teardown" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        // Block A -> jmp Block B (`mov eax, 11; ret`).
+        let blk_a = code_pg
+        let blk_b = code_pg + 0x20u64
+        port_guest_mem.write_from(blk_a, [0x48u8, 0x83u8, 0xC1u8, 0x01u8, 0xEBu8, 0x1Au8])?
+        port_guest_mem.write_from(blk_b, [0xB8u8, 11u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            let cpu = x86_cpu.Cpu.new()
+
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cpu, blk_a, x86_exec.GuestArgs.empty(), 32u64)?
+                is .Returned { rax: 11u64, .. }
+            assert obs.cache_stats().links_patched == 1u64
+
+            // Chained warm call.
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cpu, blk_a, x86_exec.GuestArgs.empty(), 32u64)?
+                is .Returned { rax: 11u64, .. }
+            assert eng.last_jit_stats().blocks_entered == 1u64
+
+            // Patch `11 -> 42` and invalidate `[blk_b + 1, +2)` via `invalidate_code_range_jit`.
+            port_guest_mem.wr_u8(blk_b + 1u64, 42u8)?
+            let removed = eng.invalidate_code_range_jit(blk_b + 1u64, 1u64)?
+            assert removed >= 2u64
+            assert obs.contains_block(blk_a) && !obs.contains_block(blk_b)
+            assert obs.cache_stats().links_unpatched == 1u64
+
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cpu, blk_a, x86_exec.GuestArgs.empty(), 32u64)?
+                is .Returned { rax: 42u64, .. }
+            assert obs.cache_stats().links_patched == 2u64
+
+            // Patch `42 -> 99` and call legacy `invalidate_code_range` (bumps `GLOBAL_SLOT_CODE_GEN`).
+            port_guest_mem.wr_u8(blk_b + 1u64, 99u8)?
+            let _ = eng.invalidate_code_range(blk_b + 1u64, 1u64)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cpu, blk_a, x86_exec.GuestArgs.empty(), 32u64)?
+                is .Returned { rax: 99u64, .. }
+            assert obs.totals().jit_insns > 0u64
+
+            // `destroy_jit()` clears cached metadata before closing `MAP_JIT` slabs (and is idempotent).
+            eng.destroy_jit()?
+            assert eng.jit.is_closed()
+            assert obs.cached_blocks() == 0u64
+            // Post-destroy invalidation touches zero unmapped `MAP_JIT` slabs (evicts only `DecodeCache`).
+            let jit_inv_before = obs.cache_stats().invalidations
+            assert eng.invalidate_code_range_jit(blk_a, 16u64)? == 2u64
+            assert obs.cache_stats().invalidations == jit_inv_before
+            assert eng.invalidate_code_range_jit(blk_a, 16u64)? == 0u64
+            // Post-destroy execution fails cleanly with `ArenaClosed`.
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert (try eng.call_guest_jit_no_hooks(mut cpu, blk_a, x86_exec.GuestArgs.empty(), 16u64))
+                is .Err(.ArenaClosed)
+            eng.destroy_jit()? // idempotent
+        }
+
+        // `ChainingMode.Disabled` executes cleanly without patching any chain links.
+        let st_nc = JitExecState.with_config(x86_jit.JitRunConfig.default(), .Disabled)
+        let obs_nc = st_nc.share()
+        defer { obs_nc.destroy() }
+        provide { JitRunnerLive(move st_nc) } {
+            let eng_nc = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_nc.destroy_jit() }
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng_nc.call_guest_jit_no_hooks(mut cpu, blk_a, x86_exec.GuestArgs.empty(), 32u64)?
+                is .Returned { rax: 99u64, .. }
+            assert obs_nc.cache_stats().links_patched == 0u64
+        }
+    }
+}

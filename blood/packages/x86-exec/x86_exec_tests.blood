@@ -1173,3 +1173,234 @@ test "outer anchor jump across call_guest restores tls and close clears stale ar
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. `EXCEPTION_INT_OVERFLOW`, aligned SSE `#GP`, `x87` auto-binding, & `JitRunner`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MockJitCounters {
+    runs: u64
+    invalidates: u64
+    last_inv_start: u64
+    last_inv_len: u64
+    clears: u64
+}
+
+priv linear struct MockJitHandle {
+    inner: std.sync.Shared<std.sync.Mutex<MockJitCounters>>
+}
+
+priv fn MockJitHandle.new() -> MockJitHandle {
+    MockJitHandle {
+        inner: std.sync.Shared.new_mutex(MockJitCounters {
+            runs: 0u64
+            invalidates: 0u64
+            last_inv_start: 0u64
+            last_inv_len: 0u64
+            clears: 0u64
+        })
+    }
+}
+
+priv fn MockJitHandle.share(h: MockJitHandle) -> MockJitHandle {
+    MockJitHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn MockJitHandle.destroy(move h: MockJitHandle) {
+    let MockJitHandle { inner } = h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn drop_mock_jit(move h: MockJitHandle) {
+    h.destroy()
+}
+
+priv layer MockJitRunner(move h: MockJitHandle): JitRunner {
+    defer drop_mock_jit(move h)
+
+    fn is_enabled() -> bool {
+        true
+    }
+
+    fn run_burst(
+        mut cpu: x86_cpu.Cpu,
+        ctx: x86_interp.InterpCtx,
+        _max_steps: u64,
+        _cpu_buf_addr: u64,
+        mut _decode_cache: DecodeCache,
+        mut _arena: JitArena,
+        _hooks: HookRegistry,
+    ) -> JitBurstOutcome {
+        std.sync.Shared.with_mutex(h.inner) { mut c => c.runs += 1u64 }
+        cpu.write_gpr(.RAX, 0x1337u64)
+        cpu.rip = ctx.return_sentinel
+        .Stopped {
+            stop: .Returned
+            call_rip: 0u64
+            stats: JitBurstStats {
+                steps: 3u64
+                blocks_entered: 1u64
+                jit_insns: 3u64
+                interp_insns: 0u64
+                bailouts: 0u64
+            }
+        }
+    }
+
+    fn invalidate_range(start: u64, len: u64) -> u64 fails { ExecError } {
+        std.sync.Shared.with_mutex(h.inner) { mut c =>
+            c.invalidates += 1u64
+            c.last_inv_start = start
+            c.last_inv_len = len
+        }
+        2u64
+    }
+
+    fn clear_cache() {
+        std.sync.Shared.with_mutex(h.inner) { mut c => c.clears += 1u64 }
+    }
+}
+
+test "div overflow 0xC0000095 aligned sse gp and x87 auto binding" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        let (data, data_len) = alloc_rw_page()?
+        let engine = ExecEngine.new()
+        defer {
+            let _ = try engine.close()
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            let _ = try port_guest_mem.vm_free(data, data_len)
+            assert_tls_eq(before)
+        }
+        let top = stack + stack_len - 0x40u64
+
+        // `mov eax, 0x80000000; cdq; mov ecx, -1; idiv ecx` -> `EXCEPTION_INT_OVERFLOW` (`0xC000_0095`).
+        let p_ov = code
+        wr_bytes(p_ov, [
+            0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, // mov eax, 0x80000000
+            0x99u8,                                 // cdq
+            0xB9u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, // mov ecx, -1
+            0xF7u8, 0xF9u8,                         // idiv ecx
+        ])?
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_ov, GuestArgs.empty(), 10u64)?
+            == .Fault { status: EXCEPTION_INT_OVERFLOW, addr: p_ov + 11u64, rip: p_ov + 11u64, steps: 4u64 }
+        assert EXCEPTION_INT_OVERFLOW == 0xC000_0095u32
+
+        // `movaps xmm0, [rcx+1]` -> `EXCEPTION_ACCESS_VIOLATION` (`#GP`); `movups` at `+1` succeeds.
+        let p_aps = code + 0x20u64
+        wr_bytes(p_aps, [0x0Fu8, 0x28u8, 0x41u8, 0x01u8, 0xC3u8])? // movaps xmm0, [rcx+1]; ret
+        cpu.reset()
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_aps, GuestArgs.regs(data, 0u64, 0u64, 0u64), 10u64)?
+            == .Fault { status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION, addr: 0u64, rip: p_aps, steps: 1u64 }
+
+        let p_ups = code + 0x30u64
+        wr_u64(data + 1u64, 0x1122_3344_5566_7788u64)?
+        wr_u64(data + 9u64, 0x8877_6655_4433_2211u64)?
+        wr_bytes(p_ups, [0x0Fu8, 0x10u8, 0x41u8, 0x01u8, 0xC3u8])? // movups xmm0, [rcx+1]; ret
+        cpu.reset()
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_ups, GuestArgs.regs(data, 0u64, 0u64, 0u64), 10u64)?
+            == .Returned { rax: 0u64, xmm0_lo: 0x1122_3344_5566_7788u64, xmm0_hi: 0x8877_6655_4433_2211u64, steps: 2u64 }
+
+        // Automatic `X87State` binding via pre-cached `fld1; fld1; faddp; fstp qword [rcx]; ret`.
+        let p_x87 = code + 0x100u64
+        wr_bytes(p_x87 + 4u64, [0xC3u8])?
+        engine.cache.insert(x86_ir.DecodedInsn {
+            ip: p_x87, len: 1u8, mnemonic: .Fld1, op_count: 0u8,
+            ops: [x86_ir.Operand.none(); 5], flow: .Next, cond: .None, flags: 0u32,
+            op_size_bits: 0u16, addr_size_bits: 64u8,
+            gpr_read_mask: 0u16, gpr_write_mask: 0u16, flag_read_mask: 0u8, flag_write_mask: 0u8, rounding_control: 0u8,
+        })
+        engine.cache.insert(x86_ir.DecodedInsn {
+            ip: p_x87 + 1u64, len: 1u8, mnemonic: .Fld1, op_count: 0u8,
+            ops: [x86_ir.Operand.none(); 5], flow: .Next, cond: .None, flags: 0u32,
+            op_size_bits: 0u16, addr_size_bits: 64u8,
+            gpr_read_mask: 0u16, gpr_write_mask: 0u16, flag_read_mask: 0u8, flag_write_mask: 0u8, rounding_control: 0u8,
+        })
+        engine.cache.insert(x86_ir.DecodedInsn {
+            ip: p_x87 + 2u64, len: 1u8, mnemonic: .Faddp, op_count: 0u8,
+            ops: [x86_ir.Operand.none(); 5], flow: .Next, cond: .None, flags: 0u32,
+            op_size_bits: 0u16, addr_size_bits: 64u8,
+            gpr_read_mask: 0u16, gpr_write_mask: 0u16, flag_read_mask: 0u8, flag_write_mask: 0u8, rounding_control: 0u8,
+        })
+        let fstp_mem = x86_ir.Operand.mem(x86_ir.MemOp {
+            disp: 0i64, base: .RCX, index: .None, scale: 0u8, seg: .None, size_bytes: 8u8,
+        })
+        engine.cache.insert(x86_ir.DecodedInsn {
+            ip: p_x87 + 3u64, len: 1u8, mnemonic: .Fstp, op_count: 1u8,
+            ops: [fstp_mem, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()],
+            flow: .Next, cond: .None, flags: 0u32,
+            op_size_bits: 64u16, addr_size_bits: 64u8,
+            gpr_read_mask: 0u16, gpr_write_mask: 0u16, flag_read_mask: 0u8, flag_write_mask: 0u8, rounding_control: 0u8,
+        })
+        cpu.reset()
+        cpu.write_gpr(.RSP, top)
+        assert cpu.jx.x87_state == 0u64
+        let rx87 = engine.call_guest_no_hooks(mut cpu, p_x87, GuestArgs.regs(data + 0x20u64, 0u64, 0u64, 0u64), 10u64)?
+        assert rx87 is .Returned { steps: 5u64, .. }
+        assert rd_u64(data + 0x20u64)? == std.f64.to_bits(2.0f64)
+        // Caller's `cpu.jx.x87_state` is reset to 0 after return (no dangling CallSlot pointer).
+        assert cpu.jx.x87_state == 0u64
+        assert engine.x87_state().valid_mask == 0u8
+    }
+}
+
+test "jit runner service hook disabled default and mock lifecycle" {
+    provide { port_guest_mem.GuestMemSys, JitRunner.Disabled } {
+        assert mode_supported_jit(.InterpOnly)
+        assert !mode_supported_jit(.JitWithFallback)
+        assert !mode_supported_jit(.AotOnly)
+        assert_exec_err(try ExecEngine.with_mode_jit(.JitWithFallback), .UnsupportedMode { mode: .JitWithFallback })
+        assert_exec_err(try ExecEngine.with_mode_jit(.AotOnly), .UnsupportedMode { mode: .AotOnly })
+        let d = ExecEngine.new()
+        assert_exec_err(try d.set_mode_jit(.JitWithFallback), .UnsupportedMode { mode: .JitWithFallback })
+        d.destroy_jit()?
+    }
+
+    let handle = MockJitHandle.new()
+    let obs = handle.share()
+    defer { obs.destroy() }
+    provide { port_guest_mem.GuestMemSys, MockJitRunner(move handle) } {
+        let before = snap_tls()
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            assert_tls_eq(before)
+        }
+        assert mode_supported_jit(.JitWithFallback)
+        assert !mode_supported_jit(.AotOnly)
+        let eng = ExecEngine.with_mode_jit(.JitWithFallback)?
+        assert eng.mode() == .JitWithFallback
+
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RSP, stack + stack_len - 0x40u64)
+        // Legacy `call_guest` (which wraps `JitRunner.Disabled`) honestly rejects a `JitWithFallback` engine.
+        assert_exec_err(
+            try eng.call_guest(mut cpu, 0x1000u64, GuestArgs.empty(), 10u64) { _c, mut _cpu => .Return { rax: 0u64 } },
+            .UnsupportedMode { mode: .JitWithFallback },
+        )
+
+        let r = eng.call_guest_jit_no_hooks(mut cpu, 0x1000u64, GuestArgs.empty(), 10u64)?
+        assert r == .Returned { rax: 0x1337u64, xmm0_lo: 0u64, xmm0_hi: 0u64, steps: 3u64 }
+        assert eng.last_jit_stats() == JitBurstStats {
+            steps: 3u64, blocks_entered: 1u64, jit_insns: 3u64, interp_insns: 0u64, bailouts: 0u64,
+        }
+
+        let inv_n = eng.invalidate_code_range_jit(0x1000u64, 16u64)?
+        assert inv_n == 2u64
+        eng.destroy_jit()?
+        assert eng.jit.is_closed()
+        eng.destroy_jit()? // idempotent
+    }
+    let (runs, invs, inv_start, inv_len, clears) = std.sync.Shared.with_mutex(obs.inner) { mut c =>
+        (c.runs, c.invalidates, c.last_inv_start, c.last_inv_len, c.clears)
+    }
+    assert runs == 1u64 && invs == 1u64 && inv_start == 0x1000u64 && inv_len == 16u64 && clears == 2u64
+}

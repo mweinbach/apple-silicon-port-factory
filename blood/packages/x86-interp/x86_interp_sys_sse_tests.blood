@@ -294,11 +294,17 @@ test "sse2 moves scalar arith min max nan signed zero and ucomi" {
         assert step(mut cpu, mk2(.Movsd, op_r(.XMM2), op_mbd(.RDI, 11i64, 8u8)), ctx)? == .Step
         assert cpu.xmm_get(2u8) == (std.f64.to_bits(3.5f64), 0u64)
 
-        // MOVDQU / MOVAPS / MOVD / MOVQ at odd offset
+        // MOVDQU / MOVUPS succeed at odd offset; MOVAPS requires 16-byte alignment (`#GP`)
         cpu.xmm_set(4u8, 0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64)
         assert step(mut cpu, mk2(.Movdqu, op_mbd(.RDI, 21i64, 16u8), op_r(.XMM4)), ctx)? == .Step
-        assert step(mut cpu, mk2(.Movaps, op_r(.XMM5), op_mbd(.RDI, 21i64, 16u8)), ctx)? == .Step
+        assert step_detail(mut cpu, mk2(.Movaps, op_r(.XMM5), op_mbd(.RDI, 21i64, 16u8)), ctx)?
+            == .GeneralProtection { rip: TEST_BASE_IP }
+        assert (try step(mut cpu, mk2(.Movaps, op_r(.XMM5), op_mbd(.RDI, 21i64, 16u8)), ctx)) == .Err(.Fault)
+        assert step(mut cpu, mk2(.Movups, op_r(.XMM5), op_mbd(.RDI, 21i64, 16u8)), ctx)? == .Step
         assert cpu.xmm_get(5u8) == (0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64)
+        assert step(mut cpu, mk2(.Movaps, op_mbd(.RDI, 32i64, 16u8), op_r(.XMM4)), ctx)? == .Step
+        assert step(mut cpu, mk2(.Movaps, op_r(.XMM6), op_mbd(.RDI, 32i64, 16u8)), ctx)? == .Step
+        assert cpu.xmm_get(6u8) == (0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64)
         assert step(mut cpu, mk2(.Movd, op_r(.EAX), op_r(.XMM5)), ctx)? == .Step
         assert cpu.read_gpr(.RAX) == 0x0506_0708u64
         assert step(mut cpu, mk2(.Movq, op_r(.RBX), op_r(.XMM5)), ctx)? == .Step

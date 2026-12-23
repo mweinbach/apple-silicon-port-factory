@@ -389,10 +389,10 @@ pub fn DecodeCache.decode_block(
     out
 }
 
-/// Outcome of a single cached fetch + decode + `x86_interp.step_with` cycle.
+/// Outcome of a single cached fetch + decode + `x86_interp.step_detail_with` cycle.
 @derive(Copy)
 priv enum CachedStep {
-    Stopped(x86_interp.InterpStop)
+    Stopped(x86_interp.StepStop)
     NullRip
     DecodeErr(x86_decode_mini.DecodeError)
     MemFault(port_guest_mem.MemError)
@@ -453,14 +453,14 @@ priv fn step_prepared_insn(
 ) -> CachedStep needs { port_guest_mem.GuestMemSys } {
     match prepared {
         .Slot(idx) => {
-            let res = try x86_interp.step_with(mut cpu, cache.slots[idx].insn, ctx, is_host_target)
+            let res = try x86_interp.step_detail_with(mut cpu, cache.slots[idx].insn, ctx, is_host_target)
             match res {
                 .Ok(stop) => .Stopped(stop)
                 .Err(e) => .MemFault(e)
             }
         }
         .Uncached(ins) => {
-            let res = try x86_interp.step_with(mut cpu, ins, ctx, is_host_target)
+            let res = try x86_interp.step_detail_with(mut cpu, ins, ctx, is_host_target)
             match res {
                 .Ok(stop) => .Stopped(stop)
                 .Err(e) => .MemFault(e)

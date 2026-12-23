@@ -1,0 +1,120 @@
+/// Acyclic JIT execution-backend service hook (`JitRunner`) decoupling `x86_exec`
+/// from `x86_jit` (`x86_jit` already depends on `x86_exec`, so `x86_exec` cannot
+/// import `x86_jit` directly).
+///
+/// The default layer (`JitRunner.Disabled`) reports `is_enabled() == false` and
+/// fails honestly with `ExecError.UnsupportedMode` rather than silently running
+/// via the interpreter. Companion adapter `x86_jit_exec` implements a live layer
+/// over `x86_jit` without introducing a dependency cycle.
+namespace x86_exec
+
+/// Cumulative execution counters reported by `JitRunner.run_burst` and retained on
+/// `ExecEngine.last_jit_stats()`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct JitBurstStats {
+    pub steps: u64 = 0u64
+    pub blocks_entered: u64 = 0u64
+    pub jit_insns: u64 = 0u64
+    pub interp_insns: u64 = 0u64
+    pub bailouts: u64 = 0u64
+}
+
+/// Return a zeroed `JitBurstStats`.
+pub fn JitBurstStats.zero() -> JitBurstStats {
+    JitBurstStats {
+        steps: 0u64
+        blocks_entered: 0u64
+        jit_insns: 0u64
+        interp_insns: 0u64
+        bailouts: 0u64
+    }
+}
+
+priv fn add_jit_stats(mut dst: JitBurstStats, src: JitBurstStats) {
+    dst.steps += src.steps
+    dst.blocks_entered += src.blocks_entered
+    dst.jit_insns += src.jit_insns
+    dst.interp_insns += src.interp_insns
+    dst.bailouts += src.bailouts
+}
+
+/// Outcome returned by `JitRunner.run_burst`.
+@derive(Copy, Eq, Show)
+pub enum JitBurstOutcome {
+    /// Normal termination, `HostCall`, or architectural fault mapped by `ExecEngine`.
+    /// On `StepStop.HostCall`, `call_rip` carries the guest VA of the transfer
+    /// instruction when known (`0` if the transfer exited after chaining across
+    /// multiple compiled blocks where only `target_va` and `return_rip` remained).
+    Stopped { stop: x86_interp.StepStop, call_rip: u64, stats: JitBurstStats }
+    /// Instruction fetch reached `RIP == 0`.
+    NullRip { stats: JitBurstStats }
+    /// Instruction decode failed at `rip` (`cpu.rip` is set to `rip`).
+    DecodeErr { rip: u64, err: x86_decode_mini.DecodeError, stats: JitBurstStats }
+    /// Guest memory error (e.g. `NullAddress`) occurred while executing at `rip`.
+    MemFault { rip: u64, err: port_guest_mem.MemError, stats: JitBurstStats }
+    /// Backend/runtime failure (e.g. `UnsupportedMode`, `JitUnavailable`, `ArenaClosed`).
+    Error { err: ExecError, stats: JitBurstStats }
+}
+
+/// Scoped Blood service decoupling `ExecEngine` from a concrete baseline ARM64 JIT.
+///
+/// Existing `ExecEngine` methods keep their exact `needs { port_guest_mem.GuestMemSys }`
+/// signatures and run with `JitRunner.Disabled` in `ExecMode.InterpOnly`. Callers that
+/// `provide` a live `JitRunner` layer invoke the `*_jit` `ExecEngine` methods
+/// (`with_mode_jit`, `set_mode_jit`, `call_guest_jit*`, `invalidate_code_range_jit`,
+/// `close_jit` / `destroy_jit`).
+pub service JitRunner default JitRunner.Disabled {
+    /// Return `true` iff this backend supports `ExecMode.JitWithFallback`.
+    fn is_enabled() -> bool
+
+    /// Execute up to `max_steps` guest instructions starting at `cpu.rip` using
+    /// `cpu_buf_addr` (16-byte-aligned raw `Cpu` scratch slot `>= CPU_SIZE_BYTES`),
+    /// `decode_cache`, `arena`, and `hooks`.
+    ///
+    /// On `StepStop.HostCall`, `RSP` must point at the base of the 32-byte Win64
+    /// shadow space and `cpu.rip` must equal `return_rip` (matching `x86_interp`).
+    fn run_burst(
+        mut cpu: x86_cpu.Cpu,
+        ctx: x86_interp.InterpCtx,
+        max_steps: u64,
+        cpu_buf_addr: u64,
+        mut decode_cache: DecodeCache,
+        mut arena: JitArena,
+        hooks: HookRegistry,
+    ) -> JitBurstOutcome
+
+    /// Evict compiled blocks overlapping `[start, start + len)` and unpatch any
+    /// remaining chained edges targeting them. Must not write to unmapped slabs.
+    fn invalidate_range(start: u64, len: u64) -> u64 fails { ExecError }
+
+    /// Discard all cached compiled-block metadata (invoked prior to `JitArena.close`).
+    fn clear_cache()
+}
+
+/// Default disabled `JitRunner` layer: rejects `ExecMode.JitWithFallback` honestly.
+pub layer JitRunner.Disabled: JitRunner {
+    fn is_enabled() -> bool {
+        false
+    }
+
+    fn run_burst(
+        mut _cpu: x86_cpu.Cpu,
+        _ctx: x86_interp.InterpCtx,
+        _max_steps: u64,
+        _cpu_buf_addr: u64,
+        mut _decode_cache: DecodeCache,
+        mut _arena: JitArena,
+        _hooks: HookRegistry,
+    ) -> JitBurstOutcome {
+        .Error {
+            err: .UnsupportedMode { mode: .JitWithFallback }
+            stats: JitBurstStats.zero()
+        }
+    }
+
+    fn invalidate_range(_start: u64, _len: u64) -> u64 fails { ExecError } {
+        0u64
+    }
+
+    fn clear_cache() {}
+}
