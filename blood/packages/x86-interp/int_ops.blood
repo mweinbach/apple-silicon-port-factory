@@ -1352,10 +1352,16 @@ priv fn exec_int_detail(
             if op0.kind != .Reg || !op0.reg.is_gpr() {
                 return .None
             }
-            // No CSPRNG op is currently exposed by `port_guest_mem`; report honest
-            // retry-exhausted (`dst = 0, CF = 0, OF/SF/ZF/PF = 0`) per Intel SDM.
-            cpu.write_gpr(op0.reg, 0u64)
-            cpu.cf = false
+            let bits = op0.reg.bit_width()
+            if bits != 16u16 && bits != 32u16 && bits != 64u16 {
+                return .None
+            }
+            // Backed by the OS CSPRNG (`arc4random_buf` on Darwin/BSD). `write_gpr`
+            // preserves the upper 48 bits on 16-bit writes and zero-extends 32-bit writes
+            // to 64 bits. Per Intel SDM, `CF = 1` and `OF/SF/ZF/PF = 0` (`AF` unmodeled).
+            let val = port_guest_mem.random_u64() & width_mask(bits.to_u32())
+            cpu.write_gpr(op0.reg, val)
+            cpu.cf = true
             cpu.of = false
             cpu.sf = false
             cpu.zf = false

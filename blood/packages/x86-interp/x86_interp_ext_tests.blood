@@ -784,24 +784,24 @@ test "phase 4a fast tso mem and phase 4b adcx adox enter xlatb rdrand traps" {
         assert step_detail(mut cpu, mk1(.Rdsspq, op_r(.R10)), ctx)? == .Step
         assert cpu.read_gpr(.R10) == 0xCAFE_BABEu64
 
-        // RDRAND / RDSEED honest retry-exhausted (`dst = 0, CF = 0, OF/SF/ZF/PF = 0`).
-        cpu.cf = true
+        // RDRAND / RDSEED backed by OS CSPRNG (`CF = 1, OF/SF/ZF/PF = 0`).
+        cpu.cf = false
         cpu.of = true
         cpu.sf = true
         cpu.zf = true
         cpu.set_pf(true)
         cpu.write_gpr(.RAX, 0x1111_2222_3333_4444u64)
         assert step_detail(mut cpu, mk1(.Rdrand, op_r(.AX)), ctx)? == .Step
-        assert cpu.read_gpr(.RAX) == 0x1111_2222_3333_0000u64
-        assert !cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
-        cpu.cf = true
+        assert (cpu.read_gpr(.RAX) >> 16) == 0x1111_2222_3333u64
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+        cpu.cf = false
         cpu.write_gpr(.RAX, 0x1111_2222_3333_4444u64)
         assert step_detail(mut cpu, mk1(.Rdseed, op_r(.EAX)), ctx)? == .Step
-        assert cpu.read_gpr(.RAX) == 0u64 && !cpu.cf
-        cpu.cf = true
+        assert (cpu.read_gpr(.RAX) >> 32) == 0u64 && cpu.cf
+        cpu.cf = false
         cpu.write_gpr(.RAX, std.u64.MAX)
         assert step_detail(mut cpu, mk1(.Rdrand, op_r(.RAX)), ctx)? == .Step
-        assert cpu.read_gpr(.RAX) == 0u64 && !cpu.cf
+        assert cpu.cf
     }
 }
 
@@ -944,5 +944,104 @@ test "fxsave fxrstor xsave xrstor xsavec xsaves xrstors and vex gfni" {
         assert step_detail(mut cpu, vaff, ctx)? == .Step
         let (alo, _) = cpu.xmm_get(0u8)
         assert (alo & 0xFFu64) == (0x53u64 ^ 0xAAu64)
+    }
+}
+
+test "rdrand and rdseed os csprng flags widths and distinct draws" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctx = InterpCtx.default()
+        let cpu = x86_cpu.Cpu.new()
+
+        // 16-bit RDRAND preserves upper 48 bits and DF; sets CF=1, clears OF/SF/ZF/AF/PF.
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.df = true
+        cpu.set_pf(true)
+        cpu.write_gpr(.RAX, 0xDEAD_BEEF_CAFE_0000u64)
+        assert step_detail(mut cpu, mk1(.Rdrand, op_r(.AX)), ctx)? == .Step
+        assert (cpu.read_gpr(.RAX) >> 16) == 0xDEAD_BEEF_CAFEu64
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf() && cpu.df
+        assert (cpu.rflags() & 0x08D5u32) == 0x0001u32
+
+        // 16-bit RDSEED on an extended register preserves upper 48 bits.
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.df = false
+        cpu.set_pf(true)
+        cpu.write_gpr(.R9, 0x1111_2222_3333_4444u64)
+        assert step_detail(mut cpu, mk1(.Rdseed, op_r(.R9W)), ctx)? == .Step
+        assert (cpu.read_gpr(.R9) >> 16) == 0x1111_2222_3333u64
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf() && !cpu.df
+
+        // 32-bit RDRAND and RDSEED zero-extend to 64 bits and update flags.
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.set_pf(true)
+        cpu.write_gpr(.RBX, std.u64.MAX)
+        assert step_detail(mut cpu, mk1(.Rdrand, op_r(.EBX)), ctx)? == .Step
+        assert (cpu.read_gpr(.RBX) >> 32) == 0u64
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.set_pf(true)
+        cpu.write_gpr(.RCX, 0xAAAA_BBBB_CCCC_DDDDu64)
+        assert step_detail(mut cpu, mk1(.Rdseed, op_r(.ECX)), ctx)? == .Step
+        assert (cpu.read_gpr(.RCX) >> 32) == 0u64
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+
+        // 64-bit RDRAND and RDSEED return distinct consecutive draws (2^-64 collision chance).
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.set_pf(true)
+        assert step_detail(mut cpu, mk1(.Rdrand, op_r(.R8)), ctx)? == .Step
+        let r0 = cpu.read_gpr(.R8)
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.set_pf(true)
+        assert step_detail(mut cpu, mk1(.Rdrand, op_r(.R8)), ctx)? == .Step
+        let r1 = cpu.read_gpr(.R8)
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+        assert r0 != r1
+
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.set_pf(true)
+        assert step_detail(mut cpu, mk1(.Rdseed, op_r(.R10)), ctx)? == .Step
+        let s0 = cpu.read_gpr(.R10)
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+
+        cpu.cf = false
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.set_pf(true)
+        assert step_detail(mut cpu, mk1(.Rdseed, op_r(.R10)), ctx)? == .Step
+        let s1 = cpu.read_gpr(.R10)
+        assert cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+        assert s0 != s1
+
+        // 8-bit GPR and non-GPR operands are rejected without modifying state or flags.
+        cpu.cf = false
+        cpu.write_gpr(.RAX, 0x55u64)
+        assert step_detail(mut cpu, mk1(.Rdrand, op_r(.AL)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Rdrand }
+        assert cpu.read_gpr(.RAX) == 0x55u64 && !cpu.cf
+        assert step_detail(mut cpu, mk1(.Rdseed, op_r(.XMM0)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Rdseed }
     }
 }
