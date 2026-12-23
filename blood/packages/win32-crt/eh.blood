@@ -1,0 +1,471 @@
+/// Clean-room Win64 `_JUMP_BUFFER` (`setjmp` / `_setjmp` / `_setjmpex` /
+/// `longjmp`), C-SEH (`__C_specific_handler`), and MSVC C++ EH
+/// (`__CxxFrameHandler4`, `__CxxFrameHandler3`, `_CxxThrowException`) routines
+/// delegating metadata decoding and dispatch to `x86_eh` and `port_guest_mem`.
+namespace win32_crt
+
+/// Exact byte size of a Win64 x86-64 `_JUMP_BUFFER` (`<setjmp.h>`, 256 bytes).
+pub const JUMP_BUFFER_SIZE: u64 = 0x100
+
+/// Field offsets inside Win64 x86-64 `_JUMP_BUFFER`.
+pub const JB_OFF_FRAME: u64 = 0x00
+pub const JB_OFF_RBX: u64 = 0x08
+pub const JB_OFF_RSP: u64 = 0x10
+pub const JB_OFF_RBP: u64 = 0x18
+pub const JB_OFF_RSI: u64 = 0x20
+pub const JB_OFF_RDI: u64 = 0x28
+pub const JB_OFF_R12: u64 = 0x30
+pub const JB_OFF_R13: u64 = 0x38
+pub const JB_OFF_R14: u64 = 0x40
+pub const JB_OFF_R15: u64 = 0x48
+pub const JB_OFF_RIP: u64 = 0x50
+pub const JB_OFF_MXCSR: u64 = 0x58
+pub const JB_OFF_FPCSR: u64 = 0x5C
+pub const JB_OFF_SPARE: u64 = 0x5E
+pub const JB_OFF_XMM6: u64 = 0x60
+
+/// Default Win64 x87 FPU control word (`0x027F`).
+pub const DEFAULT_FPCSR: u16 = 0x027F
+
+/// Win64 x86-64 `_JUMP_BUFFER` value layout (256 bytes, non-volatile registers
+/// `rbx`, `rsp`, `rbp`, `rsi`, `rdi`, `r12..r15`, `rip`, `mx_csr`, `fp_csr`,
+/// and `xmm6..xmm15`).
+@derive(Eq)
+pub struct JumpBuffer {
+    pub frame: u64
+    pub rbx: u64
+    pub rsp: u64
+    pub rbp: u64
+    pub rsi: u64
+    pub rdi: u64
+    pub r12: u64
+    pub r13: u64
+    pub r14: u64
+    pub r15: u64
+    pub rip: u64
+    pub mx_csr: u32
+    pub fp_csr: u16
+    pub spare: u16
+    /// `xmm6..xmm15` (`xmm[i]` corresponds to `XMM{6 + i}`).
+    pub xmm: [win32_abi_core.M128A; 10]
+}
+
+/// Return a zeroed `JumpBuffer` initialized with default `MXCSR` / `FPCSR`.
+pub fn JumpBuffer.zeroed() -> JumpBuffer {
+    JumpBuffer {
+        frame: 0
+        rbx: 0
+        rsp: 0
+        rbp: 0
+        rsi: 0
+        rdi: 0
+        r12: 0
+        r13: 0
+        r14: 0
+        r15: 0
+        rip: 0
+        mx_csr: win32_abi_core.DEFAULT_MXCSR
+        fp_csr: DEFAULT_FPCSR
+        spare: 0u16
+        xmm: [win32_abi_core.M128A.zero(); 10]
+    }
+}
+
+/// Capture non-volatile Win64 registers from `ctx` and `frame`.
+pub fn JumpBuffer.from_context(frame: u64, ctx: win32_abi_core.Context) -> JumpBuffer {
+    let jb = JumpBuffer.zeroed()
+    jb.frame = frame
+    jb.rbx = ctx.gpr[win32_abi_core.RBX]
+    jb.rsp = ctx.gpr[win32_abi_core.RSP]
+    jb.rbp = ctx.gpr[win32_abi_core.RBP]
+    jb.rsi = ctx.gpr[win32_abi_core.RSI]
+    jb.rdi = ctx.gpr[win32_abi_core.RDI]
+    jb.r12 = ctx.gpr[win32_abi_core.R12]
+    jb.r13 = ctx.gpr[win32_abi_core.R13]
+    jb.r14 = ctx.gpr[win32_abi_core.R14]
+    jb.r15 = ctx.gpr[win32_abi_core.R15]
+    jb.rip = ctx.rip
+    jb.mx_csr = ctx.mx_csr
+    jb.fp_csr = std.bytes.load_u16_le(ctx.flt_save, 0)
+    if jb.fp_csr == 0u16 {
+        jb.fp_csr = DEFAULT_FPCSR
+    }
+    for i in 0u64..10 {
+        jb.xmm[i] = ctx.xmm(6 + i)
+    }
+    jb
+}
+
+/// Restore non-volatile Win64 registers from `jb` into `ctx` and set `CONTEXT_LONGJMP`.
+pub fn JumpBuffer.apply_to_context(jb: JumpBuffer, mut ctx: win32_abi_core.Context) {
+    ctx.gpr[win32_abi_core.RBX] = jb.rbx
+    ctx.gpr[win32_abi_core.RSP] = jb.rsp
+    ctx.gpr[win32_abi_core.RBP] = jb.rbp
+    ctx.gpr[win32_abi_core.RSI] = jb.rsi
+    ctx.gpr[win32_abi_core.RDI] = jb.rdi
+    ctx.gpr[win32_abi_core.R12] = jb.r12
+    ctx.gpr[win32_abi_core.R13] = jb.r13
+    ctx.gpr[win32_abi_core.R14] = jb.r14
+    ctx.gpr[win32_abi_core.R15] = jb.r15
+    ctx.rip = jb.rip
+    ctx.mx_csr = jb.mx_csr
+    std.bytes.store_u16_le_slice(mut ctx.flt_save, 0, jb.fp_csr)
+    std.bytes.store_u32_le_slice(mut ctx.flt_save, x86_eh.FLT_MXCSR, jb.mx_csr)
+    for i in 0u64..10 {
+        ctx.set_xmm(6 + i, jb.xmm[i])
+    }
+    ctx.context_flags |= win32_abi_core.CONTEXT_LONGJMP
+}
+
+/// Deserialize a 256-byte Win64 `_JUMP_BUFFER` from `data[offset..]` (unaligned-safe).
+pub fn JumpBuffer.read_le(data: [u8], offset: u64) -> JumpBuffer fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, JUMP_BUFFER_SIZE, data.len())?
+    let jb = JumpBuffer.zeroed()
+    jb.frame = port_bytes.read_u64_le(data, offset + JB_OFF_FRAME)?
+    jb.rbx = port_bytes.read_u64_le(data, offset + JB_OFF_RBX)?
+    jb.rsp = port_bytes.read_u64_le(data, offset + JB_OFF_RSP)?
+    jb.rbp = port_bytes.read_u64_le(data, offset + JB_OFF_RBP)?
+    jb.rsi = port_bytes.read_u64_le(data, offset + JB_OFF_RSI)?
+    jb.rdi = port_bytes.read_u64_le(data, offset + JB_OFF_RDI)?
+    jb.r12 = port_bytes.read_u64_le(data, offset + JB_OFF_R12)?
+    jb.r13 = port_bytes.read_u64_le(data, offset + JB_OFF_R13)?
+    jb.r14 = port_bytes.read_u64_le(data, offset + JB_OFF_R14)?
+    jb.r15 = port_bytes.read_u64_le(data, offset + JB_OFF_R15)?
+    jb.rip = port_bytes.read_u64_le(data, offset + JB_OFF_RIP)?
+    jb.mx_csr = port_bytes.read_u32_le(data, offset + JB_OFF_MXCSR)?
+    jb.fp_csr = port_bytes.read_u16_le(data, offset + JB_OFF_FPCSR)?
+    jb.spare = port_bytes.read_u16_le(data, offset + JB_OFF_SPARE)?
+    for i in 0u64..10 {
+        jb.xmm[i] = win32_abi_core.M128A.read_le(data, offset + JB_OFF_XMM6 + i * 16)?
+    }
+    jb
+}
+
+/// Serialize `jb` into `dst[offset..]` (unaligned-safe).
+pub fn JumpBuffer.write_le(jb: JumpBuffer, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, JUMP_BUFFER_SIZE, dst.len())?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_FRAME, jb.frame)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_RBX, jb.rbx)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_RSP, jb.rsp)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_RBP, jb.rbp)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_RSI, jb.rsi)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_RDI, jb.rdi)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_R12, jb.r12)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_R13, jb.r13)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_R14, jb.r14)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_R15, jb.r15)?
+    port_bytes.write_u64_le(mut dst, offset + JB_OFF_RIP, jb.rip)?
+    port_bytes.write_u32_le(mut dst, offset + JB_OFF_MXCSR, jb.mx_csr)?
+    port_bytes.write_u16_le(mut dst, offset + JB_OFF_FPCSR, jb.fp_csr)?
+    port_bytes.write_u16_le(mut dst, offset + JB_OFF_SPARE, jb.spare)?
+    for i in 0u64..10 {
+        jb.xmm[i].write_le(mut dst, offset + JB_OFF_XMM6 + i * 16)?
+    }
+}
+
+/// Read a 256-byte Win64 `_JUMP_BUFFER` from raw guest memory (unaligned-safe).
+pub fn JumpBuffer.read_raw(addr: u64) -> Option<JumpBuffer> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, JUMP_BUFFER_SIZE).is_none() { return .None }
+    let buf: [u8; 0x100] = [0u8; 0x100]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, JUMP_BUFFER_SIZE)
+    (try JumpBuffer.read_le(buf, 0)).ok()
+}
+
+/// Write a 256-byte Win64 `_JUMP_BUFFER` to raw guest memory (unaligned-safe).
+pub fn JumpBuffer.write_raw(jb: JumpBuffer, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, JUMP_BUFFER_SIZE).is_none() { return false }
+    let buf: [u8; 0x100] = [0u8; 0x100]
+    if (try jb.write_le(mut buf, 0)).is_err() { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, buf, JUMP_BUFFER_SIZE)
+    true
+}
+
+/// Load the full 256-byte Win64 `_JUMP_BUFFER` referenced by `t.buf_va`.
+pub fn LongJmpTarget.read_buffer(t: LongJmpTarget) -> Option<JumpBuffer> needs { port_guest_mem.GuestMemSys } {
+    JumpBuffer.read_raw(t.buf_va)
+}
+
+/// Save an explicit guest `Context` into the 256-byte Win64 `_JUMP_BUFFER` at `buf_va`.
+pub fn crt_setjmp_with_context(
+    buf_va: u64,
+    frame: u64,
+    ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let jb = JumpBuffer.from_context(frame, ctx)
+    jb.write_raw(buf_va)
+}
+
+/// Win64 `_setjmp(buf, frame)` / `setjmp(buf, frame)` / `_setjmpex(buf, frame)`.
+/// Captures the active guest callout context via `x86_eh.ChainHooks` and
+/// `win32_rt_base.tls_get_cur_cpu()` when present, or writes a baseline record
+/// seeded with `frame` and default FP control words. Returns `0` on capture.
+pub fn crt_setjmp(
+    buf_va: u64,
+    frame: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.ChainHooks } {
+    if buf_va == 0 || checked_add64(buf_va, JUMP_BUFFER_SIZE).is_none() {
+        return -1
+    }
+    let cpu_va = win32_rt_base.tls_get_cur_cpu()
+    let jb = if cpu_va != 0 {
+        match x86_eh.ChainHooks.read_cpu_callout(cpu_va) {
+            .Some(ctx) => JumpBuffer.from_context(frame, ctx)
+            .None => {
+                let base = JumpBuffer.zeroed()
+                base.frame = frame
+                base
+            }
+        }
+    } else {
+        let base = JumpBuffer.zeroed()
+        base.frame = frame
+        base
+    }
+    if jb.write_raw(buf_va) { 0 } else { -1 }
+}
+
+/// C11 / Win64 `longjmp(buf, val)`.
+/// Never corrupts the host stack: decodes the 256-byte Win64 `_JUMP_BUFFER`,
+/// normalizes `val == 0` to `1` per C11 7.13.2.1, and returns
+/// `CrtCallOutcome.LongJmp(...)` (or `.Unimplemented` if `buf_va` is invalid
+/// or carries a zero target `rip`).
+pub fn crt_longjmp(
+    buf_va: u64,
+    val: i32,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    let .Some(jb) = JumpBuffer.read_raw(buf_va) else {
+        return .Unimplemented
+    }
+    if jb.rip == 0 {
+        return .Unimplemented
+    }
+    let ret = if val == 0 { 1 } else { val }
+    .LongJmp(LongJmpTarget {
+        frame: jb.frame
+        rip: jb.rip
+        rsp: jb.rsp
+        return_value: ret
+        buf_va
+    })
+}
+
+/// Perform a host-side non-local jump to an active `port_guest_mem.Anchor` via
+/// `x86_eh.anchor_jump`, normalizing `val == 0` to `1`.
+pub fn crt_longjmp_anchor(
+    anchor_addr: u64,
+    val: i32,
+) needs { port_guest_mem.GuestMemSys } fails { x86_eh.EhError } {
+    let ret = if val == 0 { 1u64 } else { val.to_i64().cast_unsigned() }
+    x86_eh.anchor_jump(anchor_addr, ret)?
+}
+
+// ---------------------------------------------------------------------------
+// `__C_specific_handler`, `__CxxFrameHandler4`, `__CxxFrameHandler3`, `_CxxThrowException`
+// ---------------------------------------------------------------------------
+
+priv fn add_disp_i32(base: u64, disp: i32) -> u64 {
+    std.u64.wrapping_add(base, disp.to_i64().cast_unsigned())
+}
+
+priv fn continue_search() -> CrtCallOutcome {
+    .Return(win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP)
+}
+
+/// Win64 C-SEH `__C_specific_handler(ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext)`.
+/// Delegates `SCOPE_TABLE` parsing, filter evaluation, and `__finally` unwind
+/// scanning to `x86_eh`. When an `__except` handler accepts the exception,
+/// returns `CrtCallOutcome.UnwindToHandler(...)` so the runner drives `RtlUnwindEx`.
+pub fn crt_c_specific_handler(
+    state: CrtState,
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if state.destroyed || exc_rec_va == 0 || disp_ctx_va == 0 {
+        return continue_search()
+    }
+    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return continue_search() }
+    let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else { return continue_search() }
+    if dc.handler_data == 0 { return continue_search() }
+    let .Ok(table) = try x86_eh.parse_scope_table_raw(dc.handler_data) else { return continue_search() }
+    let .Ok(rel_pc) = try x86_eh.rel_pc_for_frame(dc.control_pc, dc.image_base, false) else {
+        return continue_search()
+    }
+
+    if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32 {
+        let target_rva: Option<u32> = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32
+            && dc.target_ip >= dc.image_base
+        {
+            (try x86_eh.rel_pc_for_frame(dc.target_ip, dc.image_base, false)).ok()
+        } else {
+            .None
+        }
+        let .Ok(steps) = try x86_eh.c_specific_collect_finally(
+            table,
+            dc.image_base,
+            rel_pc,
+            target_rva,
+            dc.scope_index,
+        ) else {
+            return continue_search()
+        }
+        for step in steps {
+            let _ = guest_write_u32(disp_ctx_va + 0x48, std.u32.wrapping_add(step.scope_index, 1u32))
+            if (try x86_eh.GuestDispatch.call_guest4(step.handler_va, 1, establisher_frame, 0, 0)).is_err() {
+                break
+            }
+        }
+        return continue_search()
+    }
+
+    let exc_ptrs_va = state.exc_ptrs_va
+    if exc_ptrs_va == 0 { return continue_search() }
+    let _ = guest_write_u64(exc_ptrs_va, exc_rec_va)
+    let _ = guest_write_u64(exc_ptrs_va + 8, ctx_va)
+    let .Ok(action) = try x86_eh.c_specific_search_dispatch(
+        table,
+        dc.image_base,
+        rel_pc,
+        dc.scope_index,
+        exc_ptrs_va,
+        establisher_frame,
+    ) else {
+        return continue_search()
+    }
+    match action {
+        .ContinueSearch => continue_search()
+        .ContinueExecution => .Return(win32_abi_core.EXCEPTION_CONTINUE_EXECUTION_DISP)
+        .ExecuteHandler { scope_index: _, target_va, jump_target_rva: _ } => {
+            .UnwindToHandler(HandlerTarget {
+                target_frame: establisher_frame
+                target_ip: target_va
+                exception_record_va: exc_rec_va
+                return_value: exc.code.to_u64()
+                context_va: ctx_va
+            })
+        }
+    }
+}
+
+/// MSVC C++ Frame Handler 4 (`__CxxFrameHandler4`, `vcruntime140_1.dll`).
+/// Decodes `FuncInfo4`, `IPtoStateMap4`, `UWMap4`, `TryBlockMap4`, and
+/// `HandlerMap4` via `x86_eh`, runs destructors during unwind, terminates on
+/// escaping exceptions from `noexcept` functions, and matches catch-all
+/// (`catch (...)`) handlers during the search pass.
+pub fn crt_cxx_frame_handler4(
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if exc_rec_va == 0 || disp_ctx_va == 0 { return continue_search() }
+    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return continue_search() }
+    let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else { return continue_search() }
+    if dc.handler_data == 0 || dc.function_entry == 0 { return continue_search() }
+    let .Ok(rf) = try x86_eh.read_runtime_function_raw(dc.function_entry) else { return continue_search() }
+    let .Some(fi_rva) = guest_read_u32(dc.handler_data) else { return continue_search() }
+    if fi_rva == 0u32 { return continue_search() }
+    let fi_addr = add_disp_i32(dc.image_base, fi_rva.cast_signed())
+    let .Ok(fi) = try x86_eh.decode_func_info4_with(fi_addr, dc.image_base, rf.begin_rva) { a, mut dst =>
+        guest_read_bytes(a, mut dst)
+    } else {
+        return continue_search()
+    }
+    let .Ok(primary) = try x86_eh.fh4_primary_frame(establisher_frame, fi) else { return continue_search() }
+    let .Ok(ip_state) = try x86_eh.fh4_state_from_ip_with(fi, dc.image_base, rf.begin_rva, dc.control_pc) { a, mut dst =>
+        guest_read_bytes(a, mut dst)
+    } else {
+        return continue_search()
+    }
+    let override_state = x86_eh.fh4_peek_state_override()
+    let cur_state = x86_eh.fh4_select_current_state(dc.scope_index, override_state, ip_state)
+
+    if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32 {
+        if fi.has_unwind_map() && fi.disp_unwind_map != 0 && cur_state >= 0 {
+            let target_state: i32 = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32
+                && exc.code == STATUS_UNWIND_CONSOLIDATE_U32
+                && exc.number_parameters >= 4u32
+            {
+                (exc.information[3] & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            } else {
+                x86_eh.FH4_STATE_EMPTY
+            }
+            let uw_addr = add_disp_i32(dc.image_base, fi.disp_unwind_map)
+            if (try x86_eh.decode_unwind_map4_prefix_with(uw_addr, cur_state) { a, mut dst =>
+                guest_read_bytes(a, mut dst)
+            }) is .Ok(entries) {
+                let scope_idx = dc.scope_index
+                let _ = (try x86_eh.fh4_unwind_to_state_dispatch(
+                    entries.view_of(),
+                    dc.image_base,
+                    primary,
+                    cur_state,
+                    target_state,
+                    mut scope_idx,
+                )).is_ok()
+                let _ = guest_write_u32(disp_ctx_va + 0x48, scope_idx)
+            }
+        }
+        return continue_search()
+    }
+
+    if exc.code == win32_abi_core.CXX_EXCEPTION
+        && fi.has_try_block_map()
+        && fi.disp_try_block_map != 0
+        && cur_state >= 0
+    {
+        let tb_addr = add_disp_i32(dc.image_base, fi.disp_try_block_map)
+        if (try x86_eh.decode_try_block_map4_with(tb_addr) { a, mut dst =>
+            guest_read_bytes(a, mut dst)
+        }) is .Ok(try_blocks) {
+            for tb in try_blocks {
+                if cur_state < tb.try_low || cur_state > tb.try_high || tb.disp_handler_array == 0 {
+                    continue
+                }
+                let h_addr = add_disp_i32(dc.image_base, tb.disp_handler_array)
+                if (try x86_eh.decode_handler_map4_with(h_addr, rf.begin_rva) { a, mut dst =>
+                    guest_read_bytes(a, mut dst)
+                }) is .Ok(handlers) {
+                    for h in handlers {
+                        if h.is_catch_all() {
+                            let handler_va = add_disp_i32(dc.image_base, h.disp_of_handler)
+                            return .UnwindToHandler(HandlerTarget {
+                                target_frame: primary
+                                target_ip: handler_va
+                                exception_record_va: exc_rec_va
+                                return_value: exc.information[1]
+                                context_va: ctx_va
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if fi.is_noexcept() && exc.code == win32_abi_core.CXX_EXCEPTION {
+        return .ExitProcess(CRT_ABORT_EXIT_CODE)
+    }
+    continue_search()
+}
+
+/// MSVC C++ Frame Handler 3 (`__CxxFrameHandler3`).
+/// Honest M1 stub: FH3 metadata decoding is deferred until an FH3 parser lands in `x86_eh`.
+pub fn crt_cxx_frame_handler3() -> CrtCallOutcome {
+    .Unimplemented
+}
+
+/// MSVC `_CxxThrowException(exception_object, throw_info)`.
+/// Emits `CrtCallOutcome.RaiseException` with `CXX_EXCEPTION` (`0xE06D7363`),
+/// `EXCEPTION_NONCONTINUABLE`, and the 4 Win64 parameters `[0x19930520, obj, info, 0]`.
+pub fn crt_cxx_throw_exception(exc_obj_va: u64, throw_info_va: u64) -> CrtCallOutcome {
+    .RaiseException(RaiseTarget {
+        code: win32_abi_core.CXX_EXCEPTION
+        flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+        param_count: 4u32
+        param0: CXX_THROW_MAGIC
+        param1: exc_obj_va
+        param2: throw_info_va
+        param3: 0
+    })
+}

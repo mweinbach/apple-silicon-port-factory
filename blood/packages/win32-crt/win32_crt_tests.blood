@@ -1,0 +1,975 @@
+/// Clean-room unit tests for `win32_crt`.
+namespace win32_crt
+
+priv fn alloc_scratch(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0, rounded, port_guest_mem.PROT_RW, 0)
+    if base != 0 {
+        port_guest_mem.GuestMemSys.zero(base, rounded)
+    }
+    base
+}
+
+priv fn free_scratch(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return }
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, rounded)
+}
+
+priv fn put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if raw.len() > 0 {
+        assert guest_write_bytes(va, raw.view_of())
+    }
+    assert guest_write_u8(va + raw.len(), 0u8)
+}
+
+priv fn get_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = try win32_rt_base.read_cstr_u8_lossy(va, 4096) else { return "" }
+    s
+}
+
+priv fn put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    assert guest_write_bytes(va, raw.view_of())
+}
+
+priv fn get_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = try win32_rt_base.read_wstr_u16_lossy(va, 4096) else { return "" }
+    s
+}
+
+priv fn ch_i32(b: u8) -> i32 { b.to_i32() }
+
+priv fn ch_u16(b: u8) -> u16 { b.to_u16() }
+
+priv fn read_errno(mut state: CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cell = crt_errno(mut state)
+    assert cell != 0
+    (guest_read_u32(cell) ?? 0u32).cast_signed()
+}
+
+// Recording `CrtCallbackRunner` backed by a scratch page (`log_va`):
+//   +0x00: count (u64)
+//   +0x08: fail_target_va (u64) — returns `fail_code` when `fn_va == fail_target_va`
+//   +0x10: fail_code (u64, low 32 bits as i32)
+//   +0x18: cmp_mode (0 = i32 ascending, 1 = i32 descending)
+//   +0x20 + i*8: recorded `fn_va`
+priv layer RecordingCallbacks(log_va: u64): CrtCallbackRunner needs { port_guest_mem.GuestMemSys } {
+    fn call_void(fn_va: u64) fails { CrtCallbackError } {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 0x20 + count * 8, fn_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1)
+    }
+
+    fn call_ret_i32(fn_va: u64) -> i32 fails { CrtCallbackError } {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 0x20 + count * 8, fn_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1)
+        let target = port_guest_mem.GuestMemSys.rd_u64(log_va + 0x08)
+        if target != 0 && fn_va == target {
+            return (port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        }
+        0
+    }
+
+    fn call_cmp_i32(_fn_va: u64, a: u64, b: u64) -> i32 fails { CrtCallbackError } {
+        let va = port_guest_mem.GuestMemSys.rd_u32(a).cast_signed()
+        let vb = port_guest_mem.GuestMemSys.rd_u32(b).cast_signed()
+        let mode = port_guest_mem.GuestMemSys.rd_u64(log_va + 0x18)
+        let ord = if va < vb { -1 } else if va > vb { 1 } else { 0 }
+        if mode == 1 { 0 - ord } else { ord }
+    }
+}
+
+// Recording `x86_eh.GuestDispatch` backed by `log_va`:
+//   +0x00: count (u64)
+//   +0x08: return_value (u64)
+//   +0x10 + i*24: [target_va, rcx, rdx]
+priv layer RecordingGuestDispatch(log_va: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, _r8: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        let slot = log_va + 0x10 + count * 24
+        port_guest_mem.GuestMemSys.wr_u64(slot, target_va)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 8, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 16, rdx)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1)
+        port_guest_mem.GuestMemSys.rd_u64(log_va + 0x08)
+    }
+
+    fn is_executable_guest(addr: u64) -> bool { addr != 0 }
+}
+
+priv layer FixedChainHooks(ctx_va: u64): x86_eh.ChainHooks needs { port_guest_mem.GuestMemSys } {
+    fn lifted_info(_rec_addr: u64) -> Option<win32_abi_core.LiftedInfo> { .None }
+    fn read_cpu_callout(_cpu_addr: u64) -> Option<win32_abi_core.Context> {
+        if ctx_va == 0 { return .None }
+        (try x86_eh.read_context_raw(ctx_va)).ok()
+    }
+    fn insn_end(va: u64) -> u64 { std.u64.wrapping_add(va, 1) }
+    fn frame_ok(_frame: u64) -> bool { false }
+    fn describe_lifted(_rec_addr: u64) -> str { "test" }
+}
+
+test "heap malloc calloc overflow realloc aligned and operator new delete" {
+    provide { port_guest_mem.GuestMemSys } {
+        let heap = CrtHeap.new()?
+        let heap_ref = heap.share()
+        defer heap.destroy()
+        provide { CrtAllocator.SharedHeap(move heap_ref) } {
+            let state = CrtState.default_state()?
+            defer state.destroy()
+
+            let p = crt_malloc(mut state, 64)
+            assert p != 0
+            assert (p & 15) == 0
+            assert crt_msize(mut state, p) == 64
+            let _ = crt_memset(p, 0x5A, 64)
+
+            // Realloc grows and preserves payload.
+            let p2 = crt_realloc(mut state, p, 256)
+            assert p2 != 0
+            assert crt_msize(mut state, p2) == 256
+            assert (guest_read_u8(p2) ?? 0u8) == 0x5Au8
+            assert (guest_read_u8(p2 + 63) ?? 0u8) == 0x5Au8
+
+            // Realloc with null behaves like malloc; realloc with size 0 frees and returns NULL.
+            let p3 = crt_realloc(mut state, 0, 32)
+            assert p3 != 0
+            assert crt_realloc(mut state, p3, 0) == 0
+            crt_free(p2)
+            crt_free(0)
+
+            // Calloc zero-fills recycled memory.
+            let c = crt_calloc(mut state, 8, 8)
+            assert c != 0
+            for i in 0u64..64 {
+                assert (guest_read_u8(c + i) ?? 1u8) == 0u8
+            }
+            // Recalloc overflow fails without clobbering block; valid recalloc zeroes tail.
+            let _ = crt_memset(c, 0x33, 16)
+            assert crt_recalloc(mut state, c, std.u64.MAX, 2) == 0
+            assert read_errno(mut state) == ENOMEM
+            let c2 = crt_recalloc(mut state, c, 128, 1)
+            assert c2 != 0
+            assert (guest_read_u8(c2 + 15) ?? 0u8) == 0x33u8
+            assert (guest_read_u8(c2 + 64) ?? 1u8) == 0u8
+            crt_free(c2)
+
+            // Calloc overflow returns NULL and sets ENOMEM.
+            let _ = crt_set_errno(mut state, 0)
+            assert crt_calloc(mut state, std.u64.MAX, 2) == 0
+            assert read_errno(mut state) == ENOMEM
+            assert crt_calloc(mut state, 0x1_0000_0001u64, 0x1_0000_0000u64) == 0
+            assert read_errno(mut state) == ENOMEM
+
+            // `_msize(NULL)` returns u64.MAX with EINVAL.
+            assert crt_msize(mut state, 0) == std.u64.MAX
+            assert read_errno(mut state) == EINVAL
+
+            // `_aligned_malloc` / `_aligned_realloc` / `_aligned_free`.
+            assert crt_aligned_malloc(mut state, 32, 0) == 0
+            assert read_errno(mut state) == EINVAL
+            assert crt_aligned_malloc(mut state, 32, 48) == 0
+            assert read_errno(mut state) == EINVAL
+            let ap = crt_aligned_malloc(mut state, 20, 256)
+            assert ap != 0
+            assert (ap % 256) == 0
+            put_cstr(ap, "aligned-ok")
+            let ap2 = crt_aligned_realloc(mut state, ap, 128, 512)
+            assert ap2 != 0
+            assert (ap2 % 512) == 0
+            assert get_cstr(ap2) == "aligned-ok"
+            crt_aligned_free(mut state, ap2)
+            crt_aligned_free(mut state, 0)
+
+            // C++ operator new / delete.
+            let np = crt_operator_new(mut state, 40)
+            assert np != 0
+            assert crt_msize(mut state, np) == 40
+            crt_operator_delete(np)
+        }
+        assert heap.stats().live_blocks == 0
+    }
+}
+
+test "memory overlap memmove narrow and wide strings unaligned" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = CrtState.default_state()?
+        let scratch = alloc_scratch(8192)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 8192)
+            state.destroy()
+        }
+
+        // Overlapping `memmove` forward (dst > src) and backward (dst < src).
+        let buf = scratch + 1
+        put_cstr(buf, "abcdefghij")
+        assert crt_memmove(buf + 2, buf, 6) == buf + 2
+        assert get_cstr(buf) == "ababcdefij"
+        put_cstr(buf, "abcdefghij")
+        assert crt_memmove(buf, buf + 3, 5) == buf
+        assert get_cstr(buf) == "defghfghij"
+
+        // `memcpy`, `memcpy_s`, `memcmp`, `memchr`, `memset`.
+        let dst = scratch + 128
+        let _ = crt_memset(dst, 0x77, 16)
+        assert crt_memcpy_s(mut state, dst, 4, 0, 1) == EINVAL
+        assert read_errno(mut state) == EINVAL
+        assert (guest_read_u8(dst) ?? 1u8) == 0u8
+        assert (guest_read_u8(dst + 3) ?? 1u8) == 0u8
+        assert (guest_read_u8(dst + 4) ?? 0u8) == 0x77u8
+        assert crt_memcpy_s(mut state, dst, 2, buf, 5) == ERANGE
+        assert crt_memcpy_s(mut state, dst, 16, buf, 5) == 0
+        assert crt_memcmp(dst, buf, 5) == 0
+        assert crt_memchr(dst, ch_i32('g'), 5) == dst + 3
+        assert crt_memchr(dst, ch_i32('z'), 5) == 0
+
+        // Narrow string routines.
+        let s1 = scratch + 256
+        let s2 = scratch + 320
+        let s3 = scratch + 384
+        put_cstr(s1, "Hello")
+        put_cstr(s2, " World")
+        assert crt_strlen(s1) == 5
+        assert crt_strnlen(s1, 3) == 3
+        let _ = crt_strcpy(s3, s1)
+        let _ = crt_strcat(s3, s2)
+        assert get_cstr(s3) == "Hello World"
+        assert crt_strcmp(s1, s1) == 0
+        assert crt_strncmp(s3, s1, 5) == 0
+        put_cstr(s2, "hello world")
+        assert crt_stricmp(s3, s2) == 0
+        assert crt_strnicmp(s3, s2, 5) == 0
+        assert crt_strchr(s3, ch_i32('l')) == s3 + 2
+        assert crt_strrchr(s3, ch_i32('l')) == s3 + 9
+        assert crt_strchr(s3, 0) == s3 + 11
+        put_cstr(s2, "Wor")
+        assert crt_strstr(s3, s2) == s3 + 6
+        let _ = crt_memset(s2, 0xCC, 10)
+        let _ = crt_strncpy(s2, s1, 8)
+        assert get_cstr(s2) == "Hello"
+        assert (guest_read_u8(s2 + 5) ?? 1u8) == 0u8
+        assert (guest_read_u8(s2 + 7) ?? 1u8) == 0u8
+        assert (guest_read_u8(s2 + 8) ?? 0u8) == 0xCCu8
+
+        // Wide string routines at intentionally odd (unaligned) guest addresses.
+        let w1 = scratch + 513
+        let w2 = scratch + 641
+        let w3 = scratch + 769
+        put_wstr(w1, "Alpha")
+        put_wstr(w2, "_Beta")
+        assert crt_wcslen(w1) == 5
+        assert crt_wcsnlen(w1, 2) == 2
+        let _ = crt_wcscpy(w3, w1)
+        let _ = crt_wcscat(w3, w2)
+        assert get_wstr(w3) == "Alpha_Beta"
+        put_wstr(w2, "ALPHA_BETA")
+        assert crt_wcsicmp(w3, w2) == 0
+        assert crt_wcscmp(w3, w2) > 0
+        assert crt_wcsncmp(w3, w2, 1) == 0
+        assert crt_wcschr(w3, ch_u16('a')) == w3 + 4 * 2
+        assert crt_wcsrchr(w3, ch_u16('a')) == w3 + 9 * 2
+        assert crt_wcschr(w3, 0u16) == w3 + 10 * 2
+        put_wstr(w2, "Beta")
+        assert crt_wcsstr(w3, w2) == w3 + 6 * 2
+        let _ = crt_memset(w2, 0xEE, 16)
+        let _ = crt_wcsncpy(w2, w1, 6)
+        assert get_wstr(w2) == "Alpha"
+        assert (guest_read_u16(w2 + 10) ?? 1u16) == 0u16
+    }
+}
+
+test "strtol family overflow ERANGE qsort heapsort and bsearch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = CrtState.default_state()?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+        }
+        let s = scratch + 64
+        let end_va = scratch + 128
+
+        put_cstr(s, "  -42xyz")
+        assert crt_atoi(s) == -42
+        assert crt_strtol(mut state, s, end_va, 10) == -42
+        assert (guest_read_u64(end_va) ?? 0) == s + 5
+
+        put_cstr(s, "0x1f")
+        assert crt_strtol(mut state, s, end_va, 0) == 31
+        put_cstr(s, "0xZ")
+        assert crt_strtol(mut state, s, end_va, 0) == 0
+        assert (guest_read_u64(end_va) ?? 0) == s + 1
+        put_cstr(s, "077")
+        assert crt_strtol(mut state, s, 0, 0) == 63
+
+        // Win64 32-bit `long` overflow -> ERANGE.
+        let _ = crt_set_errno(mut state, 0)
+        put_cstr(s, "2147483648tail")
+        assert crt_strtol(mut state, s, end_va, 10) == std.i32.MAX
+        assert read_errno(mut state) == ERANGE
+        assert (guest_read_u64(end_va) ?? 0) == s + 10
+
+        let _ = crt_set_errno(mut state, 0)
+        put_cstr(s, "-2147483649")
+        assert crt_strtol(mut state, s, 0, 10) == std.i32.MIN
+        assert read_errno(mut state) == ERANGE
+
+        let _ = crt_set_errno(mut state, 0)
+        put_cstr(s, "-1")
+        assert crt_strtoul(mut state, s, 0, 10) == std.u32.MAX
+        assert read_errno(mut state) == 0
+        put_cstr(s, "4294967296")
+        assert crt_strtoul(mut state, s, 0, 10) == std.u32.MAX
+        assert read_errno(mut state) == ERANGE
+
+        // 64-bit `strtoll` / `strtoull` overflow.
+        let _ = crt_set_errno(mut state, 0)
+        put_cstr(s, "-9223372036854775808")
+        assert crt_strtoll(mut state, s, 0, 10) == std.i64.MIN
+        assert read_errno(mut state) == 0
+        put_cstr(s, "99999999999999999999999")
+        assert crt_strtoull(mut state, s, 0, 10) == std.u64.MAX
+        assert read_errno(mut state) == ERANGE
+
+        // `strtol` invalid base -> EINVAL; no digits -> endptr == s without setting errno.
+        let _ = crt_set_errno(mut state, 0)
+        put_cstr(s, "   abc")
+        assert crt_strtol(mut state, s, end_va, 10) == 0
+        assert (guest_read_u64(end_va) ?? 0) == s
+        assert read_errno(mut state) == 0
+        assert crt_strtol(mut state, s, end_va, 1) == 0
+        assert read_errno(mut state) == EINVAL
+
+        // `qsort` and `bsearch` with custom `CrtCallbackRunner`.
+        let arr = scratch + 256
+        let vals: [i32; 6] = [42, -5, 17, 0, 99, 17]
+        for i in 0u64..6 {
+            assert guest_write_u32(arr + i * 4, vals[i].cast_unsigned())
+        }
+        let log_va = scratch + 1024
+        provide { RecordingCallbacks(log_va) } {
+            crt_qsort(mut state, arr, 6, 4, 0x1000)
+            let expected: [i32; 6] = [-5, 0, 17, 17, 42, 99]
+            for i in 0u64..6 {
+                assert (guest_read_u32(arr + i * 4) ?? 0u32).cast_signed() == expected[i]
+            }
+            let key_va = scratch + 320
+            assert guest_write_u32(key_va, 42u32)
+            assert crt_bsearch(mut state, key_va, arr, 6, 4, 0x1000) == arr + 4 * 4
+            assert guest_write_u32(key_va, 123u32)
+            assert crt_bsearch(mut state, key_va, arr, 6, 4, 0x1000) == 0
+        }
+        // Without a callback runner, `qsort` sets ENOSYS honestly.
+        provide { CrtCallbackRunner.Unavailable } {
+            let _ = crt_set_errno(mut state, 0)
+            crt_qsort(mut state, arr, 6, 4, 0x1000)
+            assert read_errno(mut state) == ENOSYS
+        }
+    }
+}
+
+test "stdio printf snprintf ucrt common formatting truncation and percent-n rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let stdio = CrtStdioBuffer.new()
+        let stdio_ref = stdio.share()
+        defer stdio.close()
+        provide { CrtStdio.Memory(move stdio_ref) } {
+            let state = CrtState.default_state()?
+            let scratch = alloc_scratch(8192)
+            assert scratch != 0
+            defer {
+                free_scratch(scratch, 8192)
+                state.destroy()
+            }
+
+            let stdin_p = crt_acrt_iob_func(mut state, 0)
+            let stdout_p = crt_acrt_iob_func(mut state, 1)
+            let stderr_p = crt_acrt_iob_func(mut state, 2)
+            assert stdin_p != 0
+            assert stdout_p == stdin_p + CRT_IOB_ENTRY_SIZE
+            assert stderr_p == stdout_p + CRT_IOB_ENTRY_SIZE
+            assert crt_iob_func(state) == stdin_p
+            assert crt_acrt_iob_func(mut state, 3) == 0
+            assert read_errno(mut state) == EINVAL
+
+            let fmt_va = scratch + 64
+            let out_va = scratch + 512
+            let va_list = scratch + 1024
+            let str_va = scratch + 1536
+
+            // Matches `process_crt.c` `%.2f:%I64x:%04d` via `__stdio_common_vsprintf`.
+            put_cstr(fmt_va, "%.2f:%I64x:%04d")
+            assert guest_write_u64(va_list, std.f64.to_bits(1.25))
+            assert guest_write_u64(va_list + 8, 0x1122_3344_5566u64)
+            assert guest_write_u64(va_list + 16, 17u64)
+            let n = crt_stdio_common_vsprintf(
+                mut state,
+                CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                out_va,
+                64,
+                fmt_va,
+                0,
+                va_list,
+            )
+            assert n == 22
+            assert get_cstr(out_va) == "1.25:112233445566:0017"
+
+            // Truncation returns full untruncated count under `STANDARD_SNPRINTF_BEHAVIOR`.
+            put_cstr(fmt_va, "%s")
+            put_cstr(str_va, "abcdef")
+            assert guest_write_u64(va_list, str_va)
+            assert crt_stdio_common_vsprintf(
+                mut state,
+                CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                out_va,
+                4,
+                fmt_va,
+                0,
+                va_list,
+            ) == 6
+            assert get_cstr(out_va) == "abc"
+            // Size query with `buf == NULL, count == 0`.
+            assert crt_stdio_common_vsprintf(
+                mut state,
+                CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                0,
+                0,
+                fmt_va,
+                0,
+                va_list,
+            ) == 6
+
+            // `_vsnprintf` legacy returns -1 on overflow and `__stdio_common_vsprintf_s` sets ERANGE.
+            let cur_leg = PrintfArgs.from_va_list(va_list)
+            assert crt_vsnprintf(mut state, out_va, 4, fmt_va, mut cur_leg, true) == -1
+            assert crt_stdio_common_vsprintf_s(mut state, 0, out_va, 4, fmt_va, 0, va_list) == -1
+            assert read_errno(mut state) == ERANGE
+            assert (guest_read_u8(out_va) ?? 1u8) == 0u8
+            assert crt_stdio_common_vsnprintf_s(mut state, 0, out_va, 4, CRT_TRUNCATE, fmt_va, 0, va_list) == -1
+            assert get_cstr(out_va) == "abc"
+
+            // `%.*s` on a non-NUL-terminated slice and flags `-`, `+`, ` `, `0`, `#`, `%o`, `%p`, `%e`, `%g`.
+            let raw_no_nul: [u8; 5] = ['H', 'e', 'l', 'l', 'o']
+            assert guest_write_bytes(str_va, raw_no_nul)
+            put_cstr(fmt_va, "[%-4s][%+d][% d][%#x][%#o][%.*s][%p]")
+            let hi_va = scratch + 1600
+            put_cstr(hi_va, "hi")
+            assert guest_write_u64(va_list, hi_va)
+            assert guest_write_u64(va_list + 8, 5u64)
+            assert guest_write_u64(va_list + 16, 7u64)
+            assert guest_write_u64(va_list + 24, 0xABu64)
+            assert guest_write_u64(va_list + 32, 0x10u64)
+            assert guest_write_u64(va_list + 40, 3u64)
+            assert guest_write_u64(va_list + 48, str_va)
+            assert guest_write_u64(va_list + 56, 0x0000_0001_0000_1234u64)
+            let cur_flags = PrintfArgs.from_va_list(va_list)
+            let _ = crt_vsprintf(mut state, out_va, fmt_va, mut cur_flags)
+            assert get_cstr(out_va) == "[hi  ][+5][ 7][0xab][020][Hel][0000000100001234]"
+
+            // `%e`, `%g`, `%g` small/large, `-0.0`, `inf`, `nan`.
+            put_cstr(fmt_va, "%.2e|%g|%g|%.1f|%f|%F")
+            assert guest_write_u64(va_list, std.f64.to_bits(1234.5))
+            assert guest_write_u64(va_list + 8, std.f64.to_bits(0.0005))
+            assert guest_write_u64(va_list + 16, std.f64.to_bits(12.5))
+            assert guest_write_u64(va_list + 24, std.f64.to_bits(-0.0))
+            assert guest_write_u64(va_list + 32, std.f64.to_bits(std.f64.INFINITY))
+            assert guest_write_u64(va_list + 40, std.f64.to_bits(std.f64.NAN))
+            let cur_flt = PrintfArgs.from_va_list(va_list)
+            let _ = crt_vsprintf(mut state, out_va, fmt_va, mut cur_flt)
+            assert get_cstr(out_va) == "1.23e+03|0.0005|12.5|-0.0|inf|NAN"
+
+            // `%n` is strictly rejected without mutating guest memory.
+            let sentinel_va = scratch + 1700
+            assert guest_write_u64(sentinel_va, 0xCAFE_BABE_1234_5678u64)
+            put_cstr(fmt_va, "abc%ndef")
+            assert guest_write_u64(va_list, sentinel_va)
+            let _ = crt_set_errno(mut state, 0)
+            let cur_n = PrintfArgs.from_va_list(va_list)
+            assert crt_vsnprintf(mut state, out_va, 64, fmt_va, mut cur_n, false) == -1
+            assert read_errno(mut state) == EINVAL
+            assert (guest_read_u64(sentinel_va) ?? 0) == 0xCAFE_BABE_1234_5678u64
+
+            // `printf`, `fprintf`, `__stdio_common_vfprintf`, `puts`, `fwrite`, `putchar`, `fflush`.
+            put_cstr(fmt_va, "out=%d")
+            assert crt_printf(mut state, Win64Args.from_regs(fmt_va, 9, 0, 0, 0)) == 5
+            assert crt_putchar(ch_i32('!')) == ch_i32('!')
+            put_cstr(fmt_va, "err=%I64u")
+            assert crt_fprintf(mut state, Win64Args.from_regs(stderr_p, fmt_va, 123456789012u64, 0, 0)) == 16
+            assert guest_write_u64(va_list, hi_va)
+            put_cstr(fmt_va, ":%s")
+            assert crt_stdio_common_vfprintf(mut state, 0, stdout_p, fmt_va, 0, va_list) == 3
+            assert crt_puts(mut state, hi_va) == 0
+            assert crt_fwrite(mut state, hi_va, 1, 2, stderr_p) == 2
+            assert crt_fflush(mut state, 0) == 0
+        }
+        assert stdio.stdout_str() == "out=9!:hihi\n"
+        assert stdio.stderr_str() == "err=123456789012hi"
+        assert stdio.stdout_flushes() == 1
+        assert stdio.stderr_flushes() == 1
+    }
+}
+
+test "startup initterm atexit onexit table argv env errno exit and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let stdio = CrtStdioBuffer.new()
+        let stdio_ref = stdio.share()
+        defer stdio.close()
+        let scratch = alloc_scratch(8192)
+        assert scratch != 0
+        defer free_scratch(scratch, 8192)
+        let log_va = scratch + 4096
+
+        provide { CrtStdio.Memory(move stdio_ref), RecordingCallbacks(log_va) } {
+            let args: Vec<str> = Vec.new()
+            args.push("tool.exe")
+            args.push("--mode")
+            let env: Vec<str> = Vec.new()
+            env.push("FOO=bar")
+            env.push("NUM=42")
+            let state = CrtState.new(CrtConfig.new(move args, move env))?
+            defer state.destroy()
+
+            assert state.arena_mapped_bytes() > 0
+            assert (guest_read_u32(crt_p_argc(state)) ?? 0u32) == 2u32
+            let argv = guest_read_u64(crt_p_argv(state)) ?? 0
+            assert get_cstr(guest_read_u64(argv) ?? 0) == "tool.exe"
+            assert get_cstr(guest_read_u64(argv + 8) ?? 0) == "--mode"
+            assert (guest_read_u64(argv + 16) ?? 1) == 0
+            let wargv = guest_read_u64(crt_p_wargv(state)) ?? 0
+            assert get_wstr(guest_read_u64(wargv + 8) ?? 0) == "--mode"
+            let envp = crt_get_initial_narrow_environment(state)
+            assert get_cstr(guest_read_u64(envp) ?? 0) == "FOO=bar"
+            let wenvp = crt_get_initial_wide_environment(state)
+            assert get_wstr(guest_read_u64(wenvp + 8) ?? 0) == "NUM=42"
+
+            // `__getmainargs` and `_configure_narrow_argv(0)` / `(1)`.
+            assert crt_configure_narrow_argv(mut state, CRT_ARGV_NO_ARGUMENTS) == 0
+            assert (guest_read_u32(crt_p_argc(state)) ?? 9u32) == 0u32
+            assert crt_configure_narrow_argv(mut state, CRT_ARGV_UNEXPANDED_ARGUMENTS) == 0
+            assert (guest_read_u32(crt_p_argc(state)) ?? 0u32) == 2u32
+            assert crt_getmainargs(state, scratch + 16, scratch + 24, scratch + 32, 0, 0) == 0
+            assert (guest_read_u32(scratch + 16) ?? 0u32) == 2u32
+            assert (guest_read_u64(scratch + 24) ?? 0) == argv
+            assert (guest_read_u64(scratch + 32) ?? 0) == envp
+
+            // `_fmode`, `_commode`, `_configthreadlocale`.
+            assert (guest_read_u32(crt_p_commode(state)) ?? 9u32) == 0u32
+            assert (guest_read_u32(crt_p_fmode(state)) ?? 0u32) == CRT_O_TEXT.cast_unsigned()
+            assert crt_set_fmode(mut state, CRT_O_BINARY) == 0
+            assert crt_get_fmode(mut state, scratch + 40) == 0
+            assert (guest_read_u32(scratch + 40) ?? 0u32) == CRT_O_BINARY.cast_unsigned()
+            assert crt_configthreadlocale(mut state, 0) == CRT_DISABLE_PER_THREAD_LOCALE
+            assert crt_configthreadlocale(mut state, CRT_ENABLE_PER_THREAD_LOCALE) == CRT_DISABLE_PER_THREAD_LOCALE
+            assert crt_configthreadlocale(mut state, 0) == CRT_ENABLE_PER_THREAD_LOCALE
+
+            // Per-thread `_errno` and `__doserrno`.
+            assert crt_set_errno(mut state, ENOENT) == 0
+            assert crt_get_errno(mut state, scratch + 48) == 0
+            assert (guest_read_u32(scratch + 48) ?? 0u32) == ENOENT.cast_unsigned()
+            assert crt_errno_for_tid(mut state, 1001) != crt_errno_for_tid(mut state, 1002)
+            assert crt_set_doserrno(mut state, 87u32) == 0
+            assert (guest_read_u32(crt_doserrno(mut state)) ?? 0u32) == 87u32
+
+            // `_initterm` skips nulls and invokes in order.
+            let tbl = scratch + 128
+            assert guest_write_u64(tbl, 0x1001)
+            assert guest_write_u64(tbl + 8, 0)
+            assert guest_write_u64(tbl + 16, 0x1002)
+            crt_initterm(tbl, tbl + 24)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 2
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20) == 0x1001
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x28) == 0x1002
+
+            // `_initterm_e` stops on non-zero.
+            assert guest_write_u64(log_va, 0)
+            assert guest_write_u64(log_va + 0x08, 0x2002)
+            assert guest_write_u64(log_va + 0x10, 77)
+            assert guest_write_u64(tbl, 0x2001)
+            assert guest_write_u64(tbl + 8, 0x2002)
+            assert guest_write_u64(tbl + 16, 0x2003)
+            assert crt_initterm_e(tbl, tbl + 24) == 77
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 2
+
+            // `_onexit_table_t` grows past initial cap (8) and runs LIFO.
+            let onexit_va = scratch + 256
+            assert guest_write_u64(log_va, 0)
+            assert guest_write_u64(log_va + 0x08, 0)
+            assert crt_initialize_onexit_table(mut state, onexit_va) == 0
+            for i in 0u64..10 {
+                assert crt_register_onexit_function(mut state, onexit_va, 0x3000 + i) == 0
+            }
+            assert crt_execute_onexit_table(mut state, onexit_va) == 0
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 10
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20) == 0x3009
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20 + 9 * 8) == 0x3000
+            // Re-registering after execution fails.
+            assert crt_register_onexit_function(mut state, onexit_va, 0x3999) == -1
+
+            // `atexit` + `_onexit` run LIFO on `exit(42)` and return `ExitProcess(42)`.
+            assert guest_write_u64(log_va, 0)
+            assert crt_atexit(mut state, 0x4001) == 0
+            assert crt_onexit(mut state, 0x4002) == 0x4002
+            assert crt_exit_immediate(mut state, 9) == .ExitProcess(9)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 0
+            assert crt_exit(mut state, 42) == .ExitProcess(42)
+            assert state.exit_code == .Some(42u32)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 2
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20) == 0x4002
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x28) == 0x4001
+            assert crt_abort(mut state) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+
+            // Clean idempotent `.destroy()`.
+            state.destroy()
+            assert state.is_destroyed()
+            assert state.arena_mapped_bytes() == 0
+            state.destroy()
+        }
+        assert stdio.stdout_flushes() == 1
+        assert stdio.stderr_flushes() == 1
+    }
+}
+
+test "setjmp longjmp and SEH FH4 exception handlers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_cpu = win32_rt_base.tls_get_cur_cpu()
+        let state = CrtState.default_state()?
+        let scratch = alloc_scratch(8192)
+        assert scratch != 0
+        defer {
+            win32_rt_base.tls_set_cur_cpu(saved_cpu)
+            free_scratch(scratch, 8192)
+            state.destroy()
+        }
+
+        // `setjmp` captures Win64 `_JUMP_BUFFER` from active `ChainHooks` context.
+        let ctx_va = scratch + 0x100
+        let jb_va = scratch + 0x700
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.context_flags = win32_abi_core.CONTEXT_FULL
+        ctx.gpr[win32_abi_core.RBX] = 0x1111_2222_3333_4444u64
+        ctx.gpr[win32_abi_core.RSP] = 0x0000_0000_0010_0F00u64
+        ctx.gpr[win32_abi_core.RBP] = 0x0000_0000_0010_0F80u64
+        ctx.gpr[win32_abi_core.R15] = 0xAAAA_BBBB_CCCC_DDDDu64
+        ctx.rip = 0x0000_0001_4000_1234u64
+        ctx.mx_csr = 0x1F80u32
+        ctx.set_xmm(6, win32_abi_core.M128A.from_parts(0x10, 0x20))
+        ctx.set_xmm(15, win32_abi_core.M128A.from_parts(0x30, 0x40))
+        assert (try x86_eh.write_context_raw(ctx_va, ctx)).is_ok()
+        win32_rt_base.tls_set_cur_cpu(0x9000)
+
+        provide { FixedChainHooks(ctx_va) } {
+            assert crt_setjmp(jb_va, 0x0000_0000_0010_0F80u64) == 0
+        }
+        assert crt_longjmp(0, 5) == .Unimplemented
+        let zero_res = crt_longjmp(jb_va, 0)
+        assert zero_res == .LongJmp(LongJmpTarget {
+            frame: 0x0000_0000_0010_0F80u64
+            rip: 0x0000_0001_4000_1234u64
+            rsp: 0x0000_0000_0010_0F00u64
+            return_value: 1
+            buf_va: jb_va
+        })
+        let .LongJmp(tgt) = crt_longjmp(jb_va, -7) else { assert false; return }
+        assert tgt.return_value == -7
+        let .Some(jb) = tgt.read_buffer() else { assert false; return }
+        assert jb.rbx == 0x1111_2222_3333_4444u64
+        assert jb.r15 == 0xAAAA_BBBB_CCCC_DDDDu64
+        assert jb.xmm[0] == win32_abi_core.M128A.from_parts(0x10, 0x20)
+        assert jb.xmm[9] == win32_abi_core.M128A.from_parts(0x30, 0x40)
+        let restored = win32_abi_core.Context.zeroed()
+        jb.apply_to_context(mut restored)
+        assert (restored.context_flags & win32_abi_core.CONTEXT_LONGJMP) != 0u32
+        assert restored.rip == 0x0000_0001_4000_1234u64
+        assert restored.xmm(15) == win32_abi_core.M128A.from_parts(0x30, 0x40)
+
+        // `__C_specific_handler` search (inline filter `1`) and unwind (`__finally`).
+        let log_va = scratch + 0x900
+        let exc_va = scratch + 0xA00
+        let dc_va = scratch + 0xB00
+        let scope_va = scratch + 0xC00
+        let img = 0x0000_0001_8000_0000u64
+        // 2 scope entries: [0x10, 0x40) __finally at 0x200; [0x10, 0x40) __except(1) -> 0x300.
+        assert guest_write_u32(scope_va, 2u32)
+        assert guest_write_u32(scope_va + 4, 0x10u32)
+        assert guest_write_u32(scope_va + 8, 0x40u32)
+        assert guest_write_u32(scope_va + 12, 0x200u32)
+        assert guest_write_u32(scope_va + 16, 0u32)
+        assert guest_write_u32(scope_va + 20, 0x10u32)
+        assert guest_write_u32(scope_va + 24, 0x40u32)
+        assert guest_write_u32(scope_va + 28, 1u32)
+        assert guest_write_u32(scope_va + 32, 0x300u32)
+
+        let exc = win32_abi_core.ExceptionRecord.for_guest(0xC000_0094u32, img + 0x20, [])
+        assert (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+        let dc = win32_abi_core.DispatcherContext {
+            control_pc: img + 0x20
+            image_base: img
+            establisher_frame: 0x5000
+            context_record: ctx_va
+            handler_data: scope_va
+            scope_index: 0u32
+        }
+        assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+
+        provide { RecordingGuestDispatch(log_va) } {
+            let search_out = crt_c_specific_handler(state, exc_va, 0x5000, ctx_va, dc_va)
+            assert search_out == .UnwindToHandler(HandlerTarget {
+                target_frame: 0x5000
+                target_ip: img + 0x300
+                exception_record_va: exc_va
+                return_value: 0xC000_0094u64
+                context_va: ctx_va
+            })
+            // Unwind pass invokes `__finally` at `img + 0x200`.
+            exc.flags = win32_abi_core.EXCEPTION_UNWINDING
+            assert (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+            assert crt_c_specific_handler(state, exc_va, 0x5000, ctx_va, dc_va) == .Return(
+                win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP,
+            )
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == img + 0x200
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x18) == 1
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20) == 0x5000
+        }
+
+        // `__CxxFrameHandler4` `noexcept` terminates on C++ exception.
+        let fh4_img = scratch + 0x1000
+        let rf_va = scratch + 0xD00
+        let hd_va = scratch + 0xD20
+        assert guest_write_u32(rf_va, 0x100u32)
+        assert guest_write_u32(rf_va + 4, 0x200u32)
+        assert guest_write_u32(rf_va + 8, 0u32)
+        assert guest_write_u32(hd_va, 0x40u32)
+        // `FuncInfo4` at RVA 0x40: header = FH4_IS_NOEXCEPT (0x40), disp_ip_to_state_map = 0.
+        assert guest_write_u8(fh4_img + 0x40, x86_eh.FH4_IS_NOEXCEPT)
+        assert guest_write_u32(fh4_img + 0x41, 0u32)
+        let cxx_exc = win32_abi_core.ExceptionRecord.for_guest(win32_abi_core.CXX_EXCEPTION, fh4_img + 0x120, [])
+        assert (try x86_eh.write_exception_record_raw(exc_va, cxx_exc)).is_ok()
+        let dc4 = win32_abi_core.DispatcherContext {
+            control_pc: fh4_img + 0x120
+            image_base: fh4_img
+            function_entry: rf_va
+            establisher_frame: 0x6000
+            context_record: ctx_va
+            handler_data: hd_va
+            scope_index: 0u32
+        }
+        assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc4)).is_ok()
+        provide { RecordingGuestDispatch(log_va) } {
+            assert crt_cxx_frame_handler4(exc_va, 0x6000, ctx_va, dc_va) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+        }
+
+        // `__CxxFrameHandler4` catch-all search match and `UWMap4` unwind destructor.
+        // `FuncInfo4` at RVA 0x80: HAS_UNWIND_MAP (0x08) | HAS_TRY_BLOCK_MAP (0x10) = 0x18.
+        let fi2 = fh4_img + 0x80
+        assert guest_write_u8(fi2, x86_eh.FH4_HAS_UNWIND_MAP | x86_eh.FH4_HAS_TRY_BLOCK_MAP)
+        assert guest_write_u32(fi2 + 1, 0xA0u32) // disp_unwind_map
+        assert guest_write_u32(fi2 + 5, 0xC0u32) // disp_try_block_map
+        assert guest_write_u32(fi2 + 9, 0xE0u32) // disp_ip_to_state_map
+        // `IPtoStateMap4` at 0xE0: count=1 (0x02), delta=0x10 (0x20), state=0 -> encoded 1 (0x02).
+        let ipm = fh4_img + 0xE0
+        assert guest_write_u8(ipm, 0x02u8)
+        assert guest_write_u8(ipm + 1, 0x20u8)
+        assert guest_write_u8(ipm + 2, 0x02u8)
+        // `UWMap4` at 0xA0: count=1 (0x02), entry 0 at byte_offset 1: next_offset=1, kind=1 (DTOR_WITH_OBJ) -> (1<<2)|1=5 -> varint 10 (0x0A), action=0x300, object=0x10 (0x20).
+        let uwm = fh4_img + 0xA0
+        assert guest_write_u8(uwm, 0x02u8)
+        assert guest_write_u8(uwm + 1, 0x0Au8)
+        assert guest_write_u32(uwm + 2, 0x300u32)
+        assert guest_write_u8(uwm + 6, 0x20u8)
+        // `TryBlockMap4` at 0xC0: count=1 (0x02), try_low=0 (0x00), try_high=0 (0x00), catch_high=1 (0x02), disp_handler_array=0xD0.
+        let tbm = fh4_img + 0xC0
+        assert guest_write_u8(tbm, 0x02u8)
+        assert guest_write_u8(tbm + 1, 0x00u8)
+        assert guest_write_u8(tbm + 2, 0x00u8)
+        assert guest_write_u8(tbm + 3, 0x02u8)
+        assert guest_write_u32(tbm + 4, 0xD0u32)
+        // `HandlerMap4` at 0xD0: count=1 (0x02), header=0x00 (catch-all), disp_of_handler=0x400.
+        let hm = fh4_img + 0xD0
+        assert guest_write_u8(hm, 0x02u8)
+        assert guest_write_u8(hm + 1, 0x00u8)
+        assert guest_write_u32(hm + 2, 0x400u32)
+        assert guest_write_u32(hd_va, 0x80u32)
+        let cxx_exc2 = win32_abi_core.ExceptionRecord.for_guest(
+            win32_abi_core.CXX_EXCEPTION,
+            fh4_img + 0x120,
+            [CXX_THROW_MAGIC, 0xCAFEu64, 0u64, fh4_img],
+        )
+        assert (try x86_eh.write_exception_record_raw(exc_va, cxx_exc2)).is_ok()
+        assert guest_write_u64(log_va, 0)
+        provide { RecordingGuestDispatch(log_va) } {
+            assert crt_cxx_frame_handler4(exc_va, 0x6000, ctx_va, dc_va) == .UnwindToHandler(HandlerTarget {
+                target_frame: 0x6000
+                target_ip: fh4_img + 0x400
+                exception_record_va: exc_va
+                return_value: 0xCAFEu64
+                context_va: ctx_va
+            })
+            cxx_exc2.flags = win32_abi_core.EXCEPTION_UNWINDING
+            assert (try x86_eh.write_exception_record_raw(exc_va, cxx_exc2)).is_ok()
+            assert crt_cxx_frame_handler4(exc_va, 0x6000, ctx_va, dc_va) == .Return(
+                win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP,
+            )
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == fh4_img + 0x300
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x18) == 0x6010
+        }
+
+        // `__CxxFrameHandler3` is honest `.Unimplemented`; `_CxxThrowException` emits `.RaiseException`.
+        assert crt_cxx_frame_handler3() == .Unimplemented
+        assert crt_cxx_throw_exception(0x7000, 0x8000) == .RaiseException(RaiseTarget {
+            code: win32_abi_core.CXX_EXCEPTION
+            flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+            param_count: 4u32
+            param0: CXX_THROW_MAGIC
+            param1: 0x7000
+            param2: 0x8000
+            param3: 0
+        })
+    }
+}
+
+test "register_exports across CRT DLLs and dispatch_crt HostCall stack args" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { CrtAllocator.GuestHeap, CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable, x86_eh.ChainHooks.Default } {
+            let stdio = CrtStdioBuffer.new()
+            let stdio_ref = stdio.share()
+            defer stdio.close()
+            provide { CrtStdio.Memory(move stdio_ref) } {
+                let reg = win32_abi_core.DllRegistry.new()
+                let base = 0x7000_0000u64
+                let stride = 16u64
+                let total = register_exports_table(mut reg, base, stride)
+                assert total == reg.builtin_count()
+                assert total == export_count_for_dll_mask(DLL_MASK_UCRTBASE)
+                    + export_count_for_dll_mask(DLL_MASK_MSVCRT)
+                    + export_count_for_dll_mask(DLL_MASK_VCRUNTIME140)
+                    + export_count_for_dll_mask(DLL_MASK_VCRUNTIME140_1)
+                assert reg.dll_count() == 4
+
+                // `api-ms-win-crt-*` canonicalizes to `ucrtbase.dll`.
+                assert reg.resolve_name("ucrtbase.dll", "malloc")? == .FnPtr(base + EXP_MALLOC.to_u64() * stride)
+                assert reg.resolve_name("api-ms-win-crt-heap-l1-1-0.dll", "malloc")? == .FnPtr(base + EXP_MALLOC.to_u64() * stride)
+                assert reg.resolve_name("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vfprintf")? == .FnPtr(
+                    base + EXP_STDIO_COMMON_VFPRINTF.to_u64() * stride,
+                )
+                assert reg.resolve_name("api-ms-win-crt-private-l1-1-0.dll", "__C_specific_handler")? == .FnPtr(
+                    base + EXP_C_SPECIFIC_HANDLER.to_u64() * stride,
+                )
+                // `msvcrt.dll` direct + `crt_forwards` compat forwarding to `ucrtbase.dll`.
+                assert reg.resolve_name("msvcrt.dll", "__iob_func")? == .FnPtr(base + EXP_IOB_FUNC.to_u64() * stride)
+                assert reg.resolve_name("msvcrt.dll", "__acrt_iob_func")? == .FnPtr(base + EXP_ACRT_IOB_FUNC.to_u64() * stride)
+                assert reg.resolve_name("msvcrt.dll", "__stdio_common_vfprintf")? == .FnPtr(
+                    base + EXP_STDIO_COMMON_VFPRINTF.to_u64() * stride,
+                )
+                // `vcruntime140.dll` & `vcruntime140_1.dll`.
+                assert reg.resolve_name("vcruntime140.dll", "??2@YAPEAX_K@Z")? == .FnPtr(base + EXP_OP_NEW.to_u64() * stride)
+                assert reg.resolve_name("vcruntime140.dll", "__C_specific_handler")? == .FnPtr(
+                    base + EXP_C_SPECIFIC_HANDLER.to_u64() * stride,
+                )
+                assert reg.resolve_name("vcruntime140_1.dll", "__CxxFrameHandler4")? == .FnPtr(
+                    base + EXP_CXX_FRAME_HANDLER4.to_u64() * stride,
+                )
+                // Verify zero duplicate export names and bijective ID lookup.
+                for i in 0u64..CRT_SYMBOL_COUNT.to_u64() {
+                    let id = i.to_u32()
+                    let .Some(nm) = export_name_by_id(id) else { assert false; return }
+                    assert export_id_by_name(nm) == .Some(id)
+                }
+
+                // `dispatch_crt_host_call` reads 5th/6th args from `[rsp + 0x20]` / `[rsp + 0x28]`.
+                let state = CrtState.default_state()?
+                let scratch = alloc_scratch(4096)
+                assert scratch != 0
+                defer {
+                    free_scratch(scratch, 4096)
+                    state.destroy()
+                }
+                let fmt_va = scratch + 64
+                let out_va = scratch + 128
+                let va_va = scratch + 256
+                let rsp = scratch + 512
+                put_cstr(fmt_va, "k=%I64x")
+                assert guest_write_u64(va_va, 0xBEEFu64)
+                assert guest_write_u64(rsp + 0x20, 0) // locale (5th arg)
+                assert guest_write_u64(rsp + 0x28, va_va) // va_list (6th arg)
+                let res = dispatch_crt_host_call(
+                    mut state,
+                    "__stdio_common_vsprintf",
+                    CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                    out_va,
+                    32,
+                    fmt_va,
+                    rsp,
+                )
+                assert res == .Return(6u32)
+                assert get_cstr(out_va) == "k=beef"
+
+                // `__stdio_common_vfprintf` via `HostCall` (5th arg = va_list at `[rsp + 0x20]`).
+                let .Return64(stdout_p) = dispatch_crt(mut state, "__acrt_iob_func", Win64Args.from_regs(1, 0, 0, 0, 0)) else {
+                    assert false
+                    return
+                }
+                assert guest_write_u64(rsp + 0x20, va_va)
+                assert dispatch_crt_host_call(mut state, "__stdio_common_vfprintf", 0, stdout_p, fmt_va, 0, rsp) == .Return(6u32)
+                // Triple-underscore alias & 7-arg `__stdio_common_vsnprintf_s` (`[rsp + 0x20..0x38)`).
+                assert guest_write_u64(rsp + 0x20, 0)
+                assert guest_write_u64(rsp + 0x28, va_va)
+                assert dispatch_crt_host_call(
+                    mut state,
+                    "___stdio_common_vsprintf",
+                    CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                    out_va,
+                    32,
+                    fmt_va,
+                    rsp,
+                ) == .Return(6u32)
+                assert guest_write_u64(rsp + 0x20, fmt_va) // 5th: fmt
+                assert guest_write_u64(rsp + 0x28, 0) // 6th: locale
+                assert guest_write_u64(rsp + 0x30, va_va) // 7th: va_list
+                assert dispatch_crt_host_call(
+                    mut state,
+                    "__stdio_common_vsnprintf_s",
+                    0,
+                    out_va,
+                    32,
+                    CRT_TRUNCATE,
+                    rsp,
+                ) == .Return(6u32)
+                assert get_cstr(out_va) == "k=beef"
+                assert dispatch_crt(mut state, "exit", Win64Args.from_regs(42, 0, 0, 0, 0)) == .ExitProcess(42)
+                assert dispatch_crt(mut state, "nonexistent_crt_sym", Win64Args {}) == .Unimplemented
+                assert dispatch_crt(mut state, "_beginthreadex", Win64Args.from_regs(0, 0, 0x1000, 0, 0)) == .Return64(0)
+                assert read_errno(mut state) == ENOSYS
+            }
+            assert stdio.stdout_str() == "k=beef"
+        }
+        // Verify default fail-closed allocator, default buffered stdio, and FromGuestDispatch adapter.
+        provide { CrtAllocator.Unavailable, CrtStdio.Buffered } {
+            let st = CrtState.default_state()?
+            defer st.destroy()
+            assert crt_malloc(mut st, 16) == 0
+            assert read_errno(mut st) == ENOMEM
+            assert crt_putchar(ch_i32('x')) == ch_i32('x')
+        }
+        let log_va = alloc_scratch(4096)
+        assert log_va != 0
+        defer free_scratch(log_va, 4096)
+        assert guest_write_u64(log_va + 0x08, 123u64)
+        provide { RecordingGuestDispatch(log_va) } {
+            provide { CrtCallbackRunner.FromGuestDispatch } {
+                assert CrtCallbackRunner.call_ret_i32(0x5555)? == 123
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == 0x5555
+            }
+        }
+    }
+}

@@ -1,0 +1,682 @@
+/// Clean-room MIT/Apache-2.0 UCRT, MSVCRT, and VCRuntime140 core subset.
+///
+/// All runtime state lives inside `CrtState` (zero new `port_guest_mem` TLS or
+/// global slots; per-thread `_errno` and `__doserrno` cells are indexed by the
+/// calling thread ID inside `CrtState`'s guest arena and released by
+/// `CrtState.destroy()`). External host integration is decoupled through the
+/// `CrtAllocator`, `CrtStdio`, and `CrtCallbackRunner` services so `win32_crt`
+/// never depends on `win32-kernel32` or `x86-exec`.
+namespace win32_crt
+
+/// Package ABI contract version for `win32_crt`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical CRT DLL basenames registered in `win32_abi_core.DllRegistry`.
+/// `api-ms-win-crt-*.dll` contracts canonicalize automatically to `ucrtbase.dll`
+/// via `port_manifest.dll_map.canonical_dll`.
+pub const UCRTBASE_DLL_NAME: str = "ucrtbase.dll"
+pub const MSVCRT_DLL_NAME: str = "msvcrt.dll"
+pub const VCRUNTIME140_DLL_NAME: str = "vcruntime140.dll"
+pub const VCRUNTIME140_1_DLL_NAME: str = "vcruntime140_1.dll"
+
+// ---------------------------------------------------------------------------
+// MSVC / UCRT `<errno.h>` and `<stdio.h>` constants
+// ---------------------------------------------------------------------------
+
+pub const EPERM: i32 = 1
+pub const ENOENT: i32 = 2
+pub const ESRCH: i32 = 3
+pub const EINTR: i32 = 4
+pub const EIO: i32 = 5
+pub const EBADF: i32 = 9
+pub const EAGAIN: i32 = 11
+pub const ENOMEM: i32 = 12
+pub const EACCES: i32 = 13
+pub const EFAULT: i32 = 14
+pub const EEXIST: i32 = 17
+pub const EINVAL: i32 = 22
+pub const ERANGE: i32 = 34
+pub const ENOSYS: i32 = 40
+pub const EILSEQ: i32 = 42
+pub const STRUNCATE: i32 = 80
+
+/// Standard C `EOF` return sentinel.
+pub const EOF: i32 = -1
+
+/// Standard C stream indices accepted by `CrtStdio` and `__acrt_iob_func`.
+pub const STREAM_STDIN: u32 = 0
+pub const STREAM_STDOUT: u32 = 1
+pub const STREAM_STDERR: u32 = 2
+pub const CRT_IOB_COUNT: u64 = 3
+/// Win64 `_iobuf` stride (48 bytes) shared by contiguous `__iob_func()` entries.
+pub const CRT_IOB_ENTRY_SIZE: u64 = 48
+
+/// MSVC default `abort()` / `terminate()` process exit status.
+pub const CRT_ABORT_EXIT_CODE: u32 = 3
+
+/// MSVC default `_fmode` text-mode flag (`_O_TEXT`).
+pub const CRT_O_TEXT: i32 = 0x4000
+/// MSVC `_fmode` binary-mode flag (`_O_BINARY`).
+pub const CRT_O_BINARY: i32 = 0x8000
+
+/// MSVC `_set_app_type` application kind constants.
+pub const CRT_UNKNOWN_APP: u32 = 0
+pub const CRT_CONSOLE_APP: u32 = 1
+pub const CRT_GUI_APP: u32 = 2
+
+/// MSVC `_configthreadlocale` mode selectors.
+pub const CRT_ENABLE_PER_THREAD_LOCALE: i32 = 1
+pub const CRT_DISABLE_PER_THREAD_LOCALE: i32 = 2
+
+/// MSVC `EH_MAGIC_NUMBER1` passed as `ExceptionInformation[0]` by `_CxxThrowException`.
+pub const CXX_THROW_MAGIC: u64 = 0x1993_0520
+
+/// MSVC `_TRUNCATE` sentinel for `*_s` bounded formatting functions.
+pub const CRT_TRUNCATE: u64 = std.u64.MAX
+
+/// MSVC `STATUS_LONGJMP` as an unsigned 32-bit exception code.
+pub const STATUS_LONGJMP_U32: u32 = 0x8000_0026
+
+/// MSVC `STATUS_UNWIND_CONSOLIDATE` as an unsigned 32-bit exception code.
+pub const STATUS_UNWIND_CONSOLIDATE_U32: u32 = 0x8000_0029
+
+/// Safety upper bound for unbounded C/wide string scans (64 MiB / 64M units).
+pub const MAX_STR_SCAN: u64 = 64 * 1024 * 1024
+
+/// Maximum single-specifier field width or precision honored by `format_printf`.
+pub const MAX_FMT_WIDTH: u64 = 1_048_576
+
+/// Logical Win64 guest page size (4 KiB).
+priv const GUEST_PAGE_SIZE: u64 = 0x1000
+/// Default slab size for `GuestArena` (16 KiB, matching Apple Silicon page size).
+priv const ARENA_SLAB_BYTES: u64 = 16 * 1024
+
+// ---------------------------------------------------------------------------
+// Errors and call outcomes
+// ---------------------------------------------------------------------------
+
+/// Errors returned while constructing a `CrtState`.
+@derive(Copy, Eq, Show)
+pub enum CrtError {
+    OutOfMemory
+    InvalidConfig
+}
+
+/// Errors returned by `CrtCallbackRunner` when invoking guest callbacks.
+@derive(Copy, Eq, Show)
+pub enum CrtCallbackError {
+    Unavailable
+    NullTarget
+    Fault { pub code: u64 }
+}
+
+/// Compact non-local jump target produced by `longjmp`.
+/// Call `LongJmpTarget.read_buffer()` to load the full 256-byte Win64 `_JUMP_BUFFER`
+/// (including `rbx`, `rbp`, `rsi`, `rdi`, `r12..r15`, `mx_csr`, `fp_csr`, and `xmm6..xmm15`).
+@derive(Copy, Default, Eq, Show)
+pub struct LongJmpTarget {
+    pub frame: u64 = 0
+    pub rip: u64 = 0
+    pub rsp: u64 = 0
+    /// Normalized C11 return value (`0` supplied to `longjmp` becomes `1`).
+    pub return_value: i32 = 1
+    /// Guest VA of the source 256-byte Win64 `_JUMP_BUFFER`.
+    pub buf_va: u64 = 0
+}
+
+/// Handler transfer descriptor produced by `__C_specific_handler` or `__CxxFrameHandler4`
+/// when a matching handler is selected (caller drives `RtlUnwindEx` against `target_frame`).
+@derive(Copy, Default, Eq, Show)
+pub struct HandlerTarget {
+    pub target_frame: u64 = 0
+    pub target_ip: u64 = 0
+    pub exception_record_va: u64 = 0
+    pub return_value: u64 = 0
+    pub context_va: u64 = 0
+}
+
+/// Exception raise descriptor produced by `_CxxThrowException`.
+@derive(Copy, Default, Eq, Show)
+pub struct RaiseTarget {
+    pub code: u32 = 0
+    pub flags: u32 = 0
+    pub param_count: u32 = 0
+    pub param0: u64 = 0
+    pub param1: u64 = 0
+    pub param2: u64 = 0
+    pub param3: u64 = 0
+}
+
+/// Outcome returned by `dispatch_crt` / `dispatch_crt_by_id` and non-local CRT
+/// routines (never terminates or unwinds the host process).
+@derive(Copy, Eq, Show)
+pub enum CrtCallOutcome {
+    /// Return a 32-bit integer result in `RAX` (zero-extended from `EAX`).
+    Return(u32)
+    /// Return a full 64-bit integer, size, or pointer result in `RAX`.
+    Return64(u64)
+    /// Terminate the guest process with `exit_code`.
+    ExitProcess(u32)
+    /// Transfer guest control flow via `longjmp` to the target `_JUMP_BUFFER`.
+    LongJmp(LongJmpTarget)
+    /// Transfer guest control flow to a matched SEH/FH4 handler via `RtlUnwindEx`.
+    UnwindToHandler(HandlerTarget)
+    /// Raise a guest exception (e.g. `_CxxThrowException`).
+    RaiseException(RaiseTarget)
+    /// Requested export is not implemented by `win32_crt`.
+    Unimplemented
+}
+
+/// Extract the `RAX` return value from a normal `Return` or `Return64` outcome.
+pub fn CrtCallOutcome.to_rax(outcome: CrtCallOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled `CrtAllocator` service and `GuestHeap`-backed layers
+// ---------------------------------------------------------------------------
+
+/// Decoupled CRT heap service so callers can back `malloc`/`calloc`/`realloc`/`free`
+/// with either the built-in `win32_rt_base.GuestHeap` layer or a host/kernel32 heap.
+pub service CrtAllocator default CrtAllocator.Unavailable {
+    /// Allocate `size` bytes (16-byte aligned; `0` on failure). Zero-fills when `zero == true`.
+    fn alloc(size: u64, zero: bool) -> u64
+    /// Resize a live allocation (`ptr != 0`, `new_size > 0`). Returns `0` on failure, leaving `ptr` intact.
+    fn realloc(ptr: u64, new_size: u64) -> u64
+    /// Free a live allocation (`ptr == 0` is a no-op returning `true`).
+    fn free(ptr: u64) -> bool
+    /// Return the requested byte size of a live allocation, or `.None` if unknown/invalid.
+    fn size(ptr: u64) -> Option<u64>
+}
+
+/// Fail-closed default `CrtAllocator` when no heap layer is wired.
+pub layer CrtAllocator.Unavailable: CrtAllocator {
+    fn alloc(_size: u64, _zero: bool) -> u64 { 0 }
+    fn realloc(_ptr: u64, _new_size: u64) -> u64 { 0 }
+    fn free(ptr: u64) -> bool { ptr == 0 }
+    fn size(_ptr: u64) -> Option<u64> { .None }
+}
+
+priv struct SharedHeapSlot {
+    heap: Option<win32_rt_base.GuestHeap>
+}
+
+/// Thread-safe, reference-counted handle wrapping a `win32_rt_base.GuestHeap`
+/// for use with `CrtAllocator.SharedHeap` (or standalone inspection/teardown).
+pub linear struct CrtHeap {
+    priv inner: std.sync.Shared<std.sync.Mutex<SharedHeapSlot>>
+}
+
+/// Create a growable, 16-byte-aligned `CrtHeap` backed by `win32_rt_base.GuestHeap`.
+pub fn CrtHeap.new() -> CrtHeap needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.HeapError } {
+    let heap = win32_rt_base.GuestHeap.create(0, 0, 0)?
+    CrtHeap {
+        inner: std.sync.Shared.new_mutex(SharedHeapSlot { heap: .Some(move heap) })
+    }
+}
+
+/// Clone a shared reference to the same underlying `GuestHeap`.
+pub fn CrtHeap.share(h: CrtHeap) -> CrtHeap {
+    CrtHeap { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Allocate `size` bytes from `h` (returns `0` on failure).
+pub fn CrtHeap.alloc(h: CrtHeap, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        let .Some(heap) = std.mem.take(mut slot.heap) else { return 0 }
+        let out = try { heap.alloc(flags, size)? } catch {
+            win32_rt_base.HeapError.ExecuteDisallowed
+            | win32_rt_base.HeapError.Destroyed
+            | win32_rt_base.HeapError.InvalidPointer
+            | win32_rt_base.HeapError.SizeOverflow
+            | win32_rt_base.HeapError.OutOfMemory
+            | win32_rt_base.HeapError.CannotReallocInPlace
+            | win32_rt_base.HeapError.InvalidLimits
+            | win32_rt_base.HeapError.Memory { .. } => 0
+        }
+        slot.heap = .Some(move heap)
+        out
+    }
+}
+
+/// Resize a live allocation inside `h` (returns `0` on failure, leaving `ptr` intact).
+pub fn CrtHeap.realloc(h: CrtHeap, ptr: u64, new_size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        let .Some(heap) = std.mem.take(mut slot.heap) else { return 0 }
+        let out = try { heap.realloc(0, ptr, new_size)? } catch {
+            win32_rt_base.HeapError.ExecuteDisallowed
+            | win32_rt_base.HeapError.Destroyed
+            | win32_rt_base.HeapError.InvalidPointer
+            | win32_rt_base.HeapError.SizeOverflow
+            | win32_rt_base.HeapError.OutOfMemory
+            | win32_rt_base.HeapError.CannotReallocInPlace
+            | win32_rt_base.HeapError.InvalidLimits
+            | win32_rt_base.HeapError.Memory { .. } => 0
+        }
+        slot.heap = .Some(move heap)
+        out
+    }
+}
+
+/// Free a live allocation inside `h` (`ptr == 0` is a no-op returning `true`).
+pub fn CrtHeap.free(h: CrtHeap, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0 { return true }
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        let .Some(heap) = std.mem.take(mut slot.heap) else { return false }
+        let ok = (try heap.free(ptr)).is_ok()
+        slot.heap = .Some(move heap)
+        ok
+    }
+}
+
+/// Query the requested byte size of `ptr` inside `h`.
+pub fn CrtHeap.size(h: CrtHeap, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        let .Some(heap) = std.mem.take(mut slot.heap) else { return .None }
+        let out = (try heap.size(ptr)).ok()
+        slot.heap = .Some(move heap)
+        out
+    }
+}
+
+/// Return current accounting counters for `h`.
+pub fn CrtHeap.stats(h: CrtHeap) -> win32_rt_base.HeapStats {
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        let .Some(heap) = std.mem.take(mut slot.heap) else {
+            return win32_rt_base.HeapStats {}
+        }
+        let s = heap.stats()
+        slot.heap = .Some(move heap)
+        s
+    }
+}
+
+/// Release this handle, unmapping the underlying `GuestHeap` when the last reference drops.
+pub fn CrtHeap.destroy(move h: CrtHeap) needs { port_guest_mem.GuestMemSys } {
+    let CrtHeap { inner } = h
+    match std.sync.Shared.try_unwrap_mutex(move inner) {
+        .Ok(slot) => {
+            if slot.heap is .Some(heap) {
+                let _ = (try heap.destroy()).is_ok()
+            }
+        }
+        .Err(still_shared) => std.sync.Shared.release_mutex(move still_shared)
+    }
+}
+
+priv fn destroy_crt_heap_step(move h: CrtHeap) needs { port_guest_mem.GuestMemSys } {
+    h.destroy()
+}
+
+/// `CrtAllocator` layer backed by a caller-owned `CrtHeap` handle.
+pub layer CrtAllocator.SharedHeap(move heap: CrtHeap): CrtAllocator needs { port_guest_mem.GuestMemSys } {
+    defer destroy_crt_heap_step(move heap)
+
+    fn alloc(size: u64, zero: bool) -> u64 { heap.alloc(size, zero) }
+    fn realloc(ptr: u64, new_size: u64) -> u64 { heap.realloc(ptr, new_size) }
+    fn free(ptr: u64) -> bool { heap.free(ptr) }
+    fn size(ptr: u64) -> Option<u64> { heap.size(ptr) }
+}
+
+/// Default `CrtAllocator` layer creating a scoped `win32_rt_base.GuestHeap`
+/// and releasing all mappings automatically when the `provide` scope exits.
+pub layer CrtAllocator.GuestHeap: CrtAllocator needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.HeapError } {
+    let heap: CrtHeap = CrtHeap.new()?
+    defer destroy_crt_heap_step(move heap)
+
+    fn alloc(size: u64, zero: bool) -> u64 { heap.alloc(size, zero) }
+    fn realloc(ptr: u64, new_size: u64) -> u64 { heap.realloc(ptr, new_size) }
+    fn free(ptr: u64) -> bool { heap.free(ptr) }
+    fn size(ptr: u64) -> Option<u64> { heap.size(ptr) }
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled `CrtStdio` service and buffering layers
+// ---------------------------------------------------------------------------
+
+/// Decoupled stdio sink for `STREAM_STDOUT` (`1`) and `STREAM_STDERR` (`2`).
+pub service CrtStdio default CrtStdio.Buffered {
+    /// Write `bytes` to `stream_id`, returning the number of bytes written.
+    fn write(stream_id: u32, bytes: [u8]) -> u64
+    /// Flush `stream_id`, returning `0` on success or `EOF` (`-1`) on failure.
+    fn flush(stream_id: u32) -> i32
+}
+
+priv struct StdioBufferInner {
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+    stdout_flushes: u64
+    stderr_flushes: u64
+}
+
+/// Inspectable, thread-safe in-memory buffer for stdout and stderr output.
+pub linear struct CrtStdioBuffer {
+    priv inner: std.sync.Shared<std.sync.Mutex<StdioBufferInner>>
+}
+
+/// Create an empty `CrtStdioBuffer`.
+pub fn CrtStdioBuffer.new() -> CrtStdioBuffer {
+    CrtStdioBuffer {
+        inner: std.sync.Shared.new_mutex(StdioBufferInner {
+            stdout: Vec.new()
+            stderr: Vec.new()
+            stdout_flushes: 0
+            stderr_flushes: 0
+        })
+    }
+}
+
+/// Clone a shared reference to the same underlying stdio buffer.
+pub fn CrtStdioBuffer.share(b: CrtStdioBuffer) -> CrtStdioBuffer {
+    CrtStdioBuffer { inner: std.sync.Shared.share(b.inner) }
+}
+
+/// Append `bytes` to `stream_id` (`STREAM_STDOUT` or `STREAM_STDERR`).
+pub fn CrtStdioBuffer.write(b: CrtStdioBuffer, stream_id: u32, bytes: [u8]) -> u64 {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        if stream_id == STREAM_STDOUT {
+            for byte in bytes { st.stdout.push(byte) }
+            return bytes.len()
+        }
+        if stream_id == STREAM_STDERR {
+            for byte in bytes { st.stderr.push(byte) }
+            return bytes.len()
+        }
+        0
+    }
+}
+
+/// Record a flush on `stream_id`.
+pub fn CrtStdioBuffer.flush(b: CrtStdioBuffer, stream_id: u32) -> i32 {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        if stream_id == STREAM_STDOUT {
+            st.stdout_flushes += 1
+            return 0
+        }
+        if stream_id == STREAM_STDERR {
+            st.stderr_flushes += 1
+            return 0
+        }
+        EOF
+    }
+}
+
+/// Copy buffered stdout bytes.
+pub fn CrtStdioBuffer.stdout_bytes(b: CrtStdioBuffer) -> Vec<u8> {
+    std.sync.Shared.with_mutex(b.inner) { mut st => st.stdout.clone() }
+}
+
+/// Copy buffered stderr bytes.
+pub fn CrtStdioBuffer.stderr_bytes(b: CrtStdioBuffer) -> Vec<u8> {
+    std.sync.Shared.with_mutex(b.inner) { mut st => st.stderr.clone() }
+}
+
+/// Decode buffered stdout as lossy UTF-8.
+pub fn CrtStdioBuffer.stdout_str(b: CrtStdioBuffer) -> str {
+    let raw = b.stdout_bytes()
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Decode buffered stderr as lossy UTF-8.
+pub fn CrtStdioBuffer.stderr_str(b: CrtStdioBuffer) -> str {
+    let raw = b.stderr_bytes()
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Return the number of times stdout has been flushed.
+pub fn CrtStdioBuffer.stdout_flushes(b: CrtStdioBuffer) -> u64 {
+    std.sync.Shared.with_mutex(b.inner) { mut st => st.stdout_flushes }
+}
+
+/// Return the number of times stderr has been flushed.
+pub fn CrtStdioBuffer.stderr_flushes(b: CrtStdioBuffer) -> u64 {
+    std.sync.Shared.with_mutex(b.inner) { mut st => st.stderr_flushes }
+}
+
+/// Release this handle (freeing the buffer when the last reference drops).
+pub fn CrtStdioBuffer.close(move b: CrtStdioBuffer) {
+    let CrtStdioBuffer { inner } = b
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn close_stdio_buffer_step(move b: CrtStdioBuffer) {
+    b.close()
+}
+
+/// `CrtStdio` layer capturing stdout and stderr into a caller-supplied `CrtStdioBuffer`.
+pub layer CrtStdio.Memory(move buf: CrtStdioBuffer): CrtStdio {
+    defer close_stdio_buffer_step(move buf)
+
+    fn write(stream_id: u32, bytes: [u8]) -> u64 { buf.write(stream_id, bytes) }
+    fn flush(stream_id: u32) -> i32 { buf.flush(stream_id) }
+}
+
+/// Default `CrtStdio` layer buffering stdout and stderr inside the `provide` scope.
+pub layer CrtStdio.Buffered: CrtStdio {
+    let buf: CrtStdioBuffer = CrtStdioBuffer.new()
+    defer close_stdio_buffer_step(move buf)
+
+    fn write(stream_id: u32, bytes: [u8]) -> u64 { buf.write(stream_id, bytes) }
+    fn flush(stream_id: u32) -> i32 { buf.flush(stream_id) }
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled `CrtCallbackRunner` service
+// ---------------------------------------------------------------------------
+
+/// Decoupled guest-callback runner for `_initterm`, `_initterm_e`, `atexit`,
+/// `_onexit`, `qsort`, and `bsearch` (implemented by `port-runner` or bridged
+/// from `x86_eh.GuestDispatch` without depending on `x86-exec`).
+pub service CrtCallbackRunner default CrtCallbackRunner.Unavailable {
+    /// Invoke a 0-argument `void (*)(void)` guest callback at `fn_va`.
+    fn call_void(fn_va: u64) fails { CrtCallbackError }
+    /// Invoke a 0-argument `int (*)(void)` guest callback at `fn_va`.
+    fn call_ret_i32(fn_va: u64) -> i32 fails { CrtCallbackError }
+    /// Invoke a 2-argument `int (*)(const void*, const void*)` guest comparator at `fn_va`.
+    fn call_cmp_i32(fn_va: u64, a: u64, b: u64) -> i32 fails { CrtCallbackError }
+}
+
+/// Fail-closed default `CrtCallbackRunner` when no guest execution engine is wired.
+pub layer CrtCallbackRunner.Unavailable: CrtCallbackRunner {
+    fn call_void(_fn_va: u64) fails { CrtCallbackError } { fail .Unavailable }
+    fn call_ret_i32(_fn_va: u64) -> i32 fails { CrtCallbackError } { fail .Unavailable }
+    fn call_cmp_i32(_fn_va: u64, _a: u64, _b: u64) -> i32 fails { CrtCallbackError } { fail .Unavailable }
+}
+
+/// Adapter layer routing `CrtCallbackRunner` through `x86_eh.GuestDispatch`.
+pub layer CrtCallbackRunner.FromGuestDispatch: CrtCallbackRunner needs { x86_eh.GuestDispatch } {
+    fn call_void(fn_va: u64) fails { CrtCallbackError } {
+        if fn_va == 0 { fail .NullTarget }
+        let _ = map_guest_call(try x86_eh.GuestDispatch.call_guest4(fn_va, 0, 0, 0, 0))?
+    }
+
+    fn call_ret_i32(fn_va: u64) -> i32 fails { CrtCallbackError } {
+        if fn_va == 0 { fail .NullTarget }
+        let raw = map_guest_call(try x86_eh.GuestDispatch.call_guest4(fn_va, 0, 0, 0, 0))?
+        (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }
+
+    fn call_cmp_i32(fn_va: u64, a: u64, b: u64) -> i32 fails { CrtCallbackError } {
+        if fn_va == 0 { fail .NullTarget }
+        let raw = map_guest_call(try x86_eh.GuestDispatch.call_guest4(fn_va, a, b, 0, 0))?
+        (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }
+}
+
+priv fn map_guest_call(res: Result<u64, x86_eh.EhError>) -> u64 fails { CrtCallbackError } {
+    match res {
+        .Ok(v) => v
+        .Err(x86_eh.EhError.GuestDispatchUnavailable) => fail .Unavailable
+        .Err(x86_eh.EhError.NullAddress) => fail .NullTarget
+        .Err(x86_eh.EhError.GuestDispatchFailed { code }) => fail .Fault { code }
+        .Err(_) => fail .Fault { code: 1 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument reader (`x86_interp.InterpStop.HostCall` convention)
+// ---------------------------------------------------------------------------
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return address at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28
+
+/// Win64 integer/pointer/variadic argument reader for a single inbound call.
+/// Per the Microsoft x64 ABI, variadic floating-point arguments are mirrored
+/// into `RCX`/`RDX`/`R8`/`R9` (for indices `0..4`) and contiguous 8-byte stack
+/// slots starting at `[RSP + 0x20]` (for indices `>= 4`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of the 5th argument (`index == 4`, i.e. `[RSP + 0x20]` at `HostCall`).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state
+/// (`5th arg = [rsp + 0x20]`).
+@overflow(wrap)
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET }
+    }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+@overflow(wrap)
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET }
+    }
+}
+
+/// Construct `Win64Args` with an explicit pointer to the 5th+ stack argument slots.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` on null/overflow stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 { return 0 }
+            let .Some(off) = checked_mul64(index - 4, 8) else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_read_u64(va) ?? 0
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory and checked arithmetic helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+priv fn guest_read_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_read_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_read_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_read_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_write_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
+}
+
+priv fn guest_write_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    true
+}
+
+priv fn guest_write_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_write_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0 { return true }
+    if addr == 0 || checked_add64(addr, n).is_none() { return false }
+    port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    true
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0 { return true }
+    if addr == 0 || checked_add64(addr, n).is_none() { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+/// Normalize the calling thread's OS ID to a non-zero value distinct from `u64.MAX`.
+priv fn current_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0 || tid == std.u64.MAX { 1 } else { tid }
+}

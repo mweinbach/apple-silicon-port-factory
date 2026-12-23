@@ -1,0 +1,879 @@
+/// Clean-room unaligned-safe CRT memory, narrow/wide string, integer parsing,
+/// iterative heapsort `qsort`, and `bsearch` routines.
+///
+/// Every guest memory access flows through `port_guest_mem.GuestMemSys` (zero
+/// naturally aligned `Ptr.read` / `MutPtr.write`). Under the Win64 LLP64 ABI,
+/// `strtol` / `strtoul` clamp to 32-bit `long` (`i32` / `u32`), while
+/// `strtoll` / `strtoull` (`_strtoi64` / `_strtoui64`) clamp to 64-bit.
+namespace win32_crt
+
+priv const COPY_CHUNK_BYTES: u64 = 256
+
+priv fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower_u16(u: u16) -> u16 {
+    if u >= 0x41u16 && u <= 0x5Au16 { u + 32u16 } else { u }
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn digit_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u32() + 10u32) }
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u32() + 10u32) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Raw memory routines
+// ---------------------------------------------------------------------------
+
+/// C11 `memcpy(dst, src, n)`. Returns `dst`.
+pub fn crt_memcpy(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if n == 0 || dst == 0 || src == 0 || dst == src { return dst }
+    if checked_add64(dst, n).is_none() || checked_add64(src, n).is_none() { return dst }
+    port_guest_mem.GuestMemSys.copy(dst, src, n)
+    dst
+}
+
+/// C11 Annex K / MSVC `memcpy_s(dst, dst_sz, src, count)`.
+pub fn crt_memcpy_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_sz: u64,
+    src: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0 { return 0 }
+    if dst == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if src == 0 || dst_sz < count || checked_add64(dst, dst_sz).is_none() || checked_add64(src, count).is_none() {
+        if dst_sz > 0 && checked_add64(dst, dst_sz).is_some() {
+            port_guest_mem.GuestMemSys.zero(dst, dst_sz)
+        }
+        let code = if src == 0 { EINVAL } else { ERANGE }
+        let _ = crt_set_errno(mut state, code)
+        return code
+    }
+    port_guest_mem.GuestMemSys.copy(dst, src, count)
+    0
+}
+
+/// C11 `memmove(dst, src, n)` (overlap-safe). Returns `dst`.
+pub fn crt_memmove(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if n == 0 || dst == 0 || src == 0 || dst == src { return dst }
+    if checked_add64(dst, n).is_none() || checked_add64(src, n).is_none() { return dst }
+    port_guest_mem.GuestMemSys.move_bytes(dst, src, n)
+    dst
+}
+
+/// C11 Annex K / MSVC `memmove_s(dst, dst_sz, src, count)`.
+pub fn crt_memmove_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_sz: u64,
+    src: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0 { return 0 }
+    if dst == 0 || src == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if dst_sz < count || checked_add64(dst, count).is_none() || checked_add64(src, count).is_none() {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    port_guest_mem.GuestMemSys.move_bytes(dst, src, count)
+    0
+}
+
+/// C11 `memset(dst, ch, n)`. Returns `dst`.
+pub fn crt_memset(dst: u64, ch: i32, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if n == 0 || dst == 0 || checked_add64(dst, n).is_none() { return dst }
+    port_guest_mem.GuestMemSys.fill(dst, (ch.cast_unsigned() & 0xFFu32).to_u8(), n)
+    dst
+}
+
+/// C11 `memcmp(a, b, n)`.
+pub fn crt_memcmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if n == 0 || a == 0 || b == 0 || a == b { return 0 }
+    if checked_add64(a, n).is_none() || checked_add64(b, n).is_none() { return 0 }
+    port_guest_mem.GuestMemSys.cmp(a, b, n)
+}
+
+/// C11 `memchr(ptr, ch, n)`.
+pub fn crt_memchr(ptr: u64, ch: i32, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0 || n == 0 { return 0 }
+    let target = (ch.cast_unsigned() & 0xFFu32).to_u8()
+    let buf: [u8; 256] = [0u8; 256]
+    let off: u64 = 0
+    while off < n {
+        let chunk = std.num.min(COPY_CHUNK_BYTES, n - off)
+        let .Some(cur) = checked_add64(ptr, off) else { return 0 }
+        if !guest_read_bytes(cur, mut buf[0..chunk]) { return 0 }
+        for i in 0..chunk {
+            if buf[i] == target {
+                return cur + i
+            }
+        }
+        off += chunk
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Narrow C string routines (`u8`, unsigned byte ordering)
+// ---------------------------------------------------------------------------
+
+/// C11 `strnlen(s, max_len)`.
+pub fn crt_strnlen(s: u64, max_len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 || max_len == 0 { return 0 }
+    let limit = std.num.min(max_len, MAX_STR_SCAN)
+    let i: u64 = 0
+    while i < limit {
+        let .Some(cur) = checked_add64(s, i) else { return i }
+        if port_guest_mem.GuestMemSys.rd_u8(cur) == 0u8 {
+            return i
+        }
+        i += 1
+    }
+    limit
+}
+
+/// C11 `strlen(s)`.
+pub fn crt_strlen(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    crt_strnlen(s, MAX_STR_SCAN)
+}
+
+/// C11 `strcpy(dst, src)`. Returns `dst`.
+pub fn crt_strcpy(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || dst == src { return dst }
+    let len = crt_strlen(src)
+    let _ = crt_memmove(dst, src, len)
+    if checked_add64(dst, len) is .Some(end) {
+        let _ = guest_write_u8(end, 0u8)
+    }
+    dst
+}
+
+/// C11 `strncpy(dst, src, n)` (copies up to `n` bytes and NUL-pads the remainder).
+pub fn crt_strncpy(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || n == 0 { return dst }
+    let copied = crt_strnlen(src, n)
+    if copied > 0 {
+        let _ = crt_memmove(dst, src, copied)
+    }
+    if copied < n {
+        if checked_add64(dst, copied) is .Some(pad) {
+            let _ = crt_memset(pad, 0, n - copied)
+        }
+    }
+    dst
+}
+
+/// C11 `strcat(dst, src)`. Returns `dst`.
+pub fn crt_strcat(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 { return dst }
+    let dlen = crt_strlen(dst)
+    let .Some(out) = checked_add64(dst, dlen) else { return dst }
+    let _ = crt_strcpy(out, src)
+    dst
+}
+
+/// C11 `strncat(dst, src, n)`. Returns `dst`.
+pub fn crt_strncat(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || n == 0 { return dst }
+    let dlen = crt_strlen(dst)
+    let .Some(out) = checked_add64(dst, dlen) else { return dst }
+    let slen = crt_strnlen(src, n)
+    if slen > 0 {
+        let _ = crt_memmove(out, src, slen)
+    }
+    if checked_add64(out, slen) is .Some(end) {
+        let _ = guest_write_u8(end, 0u8)
+    }
+    dst
+}
+
+priv fn cmp_cstr_impl(a: u64, b: u64, max_len: u64, fold_ascii: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if max_len == 0 || a == b { return 0 }
+    if a == 0 { return -1 }
+    if b == 0 { return 1 }
+    let limit = std.num.min(max_len, MAX_STR_SCAN)
+    let i: u64 = 0
+    while i < limit {
+        let .Some(pa) = checked_add64(a, i) else { return 0 }
+        let .Some(pb) = checked_add64(b, i) else { return 0 }
+        let raw_a = port_guest_mem.GuestMemSys.rd_u8(pa)
+        let raw_b = port_guest_mem.GuestMemSys.rd_u8(pb)
+        let ca = if fold_ascii { ascii_lower_u8(raw_a) } else { raw_a }
+        let cb = if fold_ascii { ascii_lower_u8(raw_b) } else { raw_b }
+        if ca != cb {
+            return ca.to_i32() - cb.to_i32()
+        }
+        if raw_a == 0u8 {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+/// C11 `strcmp(a, b)`.
+pub fn crt_strcmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_cstr_impl(a, b, MAX_STR_SCAN, false)
+}
+
+/// C11 `strncmp(a, b, n)`.
+pub fn crt_strncmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_cstr_impl(a, b, n, false)
+}
+
+/// MSVC `_stricmp(a, b)` (ASCII case-insensitive).
+pub fn crt_stricmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_cstr_impl(a, b, MAX_STR_SCAN, true)
+}
+
+/// MSVC `_strnicmp(a, b, n)` (ASCII case-insensitive).
+pub fn crt_strnicmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_cstr_impl(a, b, n, true)
+}
+
+/// C11 `strchr(s, ch)` (matches the terminating NUL when `ch == 0`).
+pub fn crt_strchr(s: u64, ch: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 { return 0 }
+    let target = (ch.cast_unsigned() & 0xFFu32).to_u8()
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = checked_add64(s, i) else { return 0 }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == target { return cur }
+        if b == 0u8 { return 0 }
+        i += 1
+    }
+    0
+}
+
+/// C11 `strrchr(s, ch)` (matches the terminating NUL when `ch == 0`).
+pub fn crt_strrchr(s: u64, ch: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 { return 0 }
+    let target = (ch.cast_unsigned() & 0xFFu32).to_u8()
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = checked_add64(s, i) else { return last }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == target { last = cur }
+        if b == 0u8 { return last }
+        i += 1
+    }
+    last
+}
+
+/// C11 `strstr(haystack, needle)` (empty `needle` returns `haystack`).
+pub fn crt_strstr(haystack: u64, needle: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if haystack == 0 || needle == 0 { return 0 }
+    let nlen = crt_strlen(needle)
+    if nlen == 0 { return haystack }
+    let hlen = crt_strlen(haystack)
+    if nlen > hlen { return 0 }
+    let first = port_guest_mem.GuestMemSys.rd_u8(needle)
+    let limit = hlen - nlen
+    let i: u64 = 0
+    while i <= limit {
+        let .Some(cur) = checked_add64(haystack, i) else { return 0 }
+        if port_guest_mem.GuestMemSys.rd_u8(cur) == first {
+            if nlen == 1 || port_guest_mem.GuestMemSys.cmp(cur + 1, needle + 1, nlen - 1) == 0 {
+                return cur
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Wide string routines (UTF-16LE `u16` code units, unaligned-safe)
+// ---------------------------------------------------------------------------
+
+priv fn waddr(base: u64, unit_idx: u64) -> Option<u64> {
+    let .Some(off) = checked_mul64(unit_idx, 2) else { return .None }
+    checked_add64(base, off)
+}
+
+/// C11 / UCRT `wcsnlen(s, max_units)`.
+pub fn crt_wcsnlen(s: u64, max_units: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 || max_units == 0 { return 0 }
+    let limit = std.num.min(max_units, MAX_STR_SCAN)
+    let i: u64 = 0
+    while i < limit {
+        let .Some(cur) = waddr(s, i) else { return i }
+        let .Some(u) = guest_read_u16(cur) else { return i }
+        if u == 0u16 { return i }
+        i += 1
+    }
+    limit
+}
+
+/// C11 `wcslen(s)`.
+pub fn crt_wcslen(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    crt_wcsnlen(s, MAX_STR_SCAN)
+}
+
+/// C11 `wcscpy(dst, src)`. Returns `dst`.
+pub fn crt_wcscpy(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || dst == src { return dst }
+    let units = crt_wcslen(src)
+    let .Some(bytes) = checked_mul64(units, 2) else { return dst }
+    let _ = crt_memmove(dst, src, bytes)
+    if checked_add64(dst, bytes) is .Some(end) {
+        let _ = guest_write_u16(end, 0u16)
+    }
+    dst
+}
+
+/// C11 `wcsncpy(dst, src, n)` (copies up to `n` `u16` units and NUL-pads the remainder).
+pub fn crt_wcsncpy(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || n == 0 { return dst }
+    let copied = crt_wcsnlen(src, n)
+    let .Some(copy_bytes) = checked_mul64(copied, 2) else { return dst }
+    if copy_bytes > 0 {
+        let _ = crt_memmove(dst, src, copy_bytes)
+    }
+    if copied < n {
+        if checked_add64(dst, copy_bytes) is .Some(pad) {
+            if checked_mul64(n - copied, 2) is .Some(pad_bytes) {
+                let _ = crt_memset(pad, 0, pad_bytes)
+            }
+        }
+    }
+    dst
+}
+
+/// C11 `wcscat(dst, src)`. Returns `dst`.
+pub fn crt_wcscat(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 { return dst }
+    let dlen = crt_wcslen(dst)
+    let .Some(out) = waddr(dst, dlen) else { return dst }
+    let _ = crt_wcscpy(out, src)
+    dst
+}
+
+/// C11 `wcsncat(dst, src, n)`. Returns `dst`.
+pub fn crt_wcsncat(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || n == 0 { return dst }
+    let dlen = crt_wcslen(dst)
+    let .Some(out) = waddr(dst, dlen) else { return dst }
+    let slen = crt_wcsnlen(src, n)
+    let .Some(bytes) = checked_mul64(slen, 2) else { return dst }
+    if bytes > 0 {
+        let _ = crt_memmove(out, src, bytes)
+    }
+    if checked_add64(out, bytes) is .Some(end) {
+        let _ = guest_write_u16(end, 0u16)
+    }
+    dst
+}
+
+priv fn cmp_wstr_impl(a: u64, b: u64, max_units: u64, fold_ascii: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if max_units == 0 || a == b { return 0 }
+    if a == 0 { return -1 }
+    if b == 0 { return 1 }
+    let limit = std.num.min(max_units, MAX_STR_SCAN)
+    let i: u64 = 0
+    while i < limit {
+        let .Some(pa) = waddr(a, i) else { return 0 }
+        let .Some(pb) = waddr(b, i) else { return 0 }
+        let .Some(raw_a) = guest_read_u16(pa) else { return 0 }
+        let .Some(raw_b) = guest_read_u16(pb) else { return 0 }
+        let ca = if fold_ascii { ascii_lower_u16(raw_a) } else { raw_a }
+        let cb = if fold_ascii { ascii_lower_u16(raw_b) } else { raw_b }
+        if ca != cb {
+            return ca.to_i32() - cb.to_i32()
+        }
+        if raw_a == 0u16 {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+/// C11 `wcscmp(a, b)`.
+pub fn crt_wcscmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_wstr_impl(a, b, MAX_STR_SCAN, false)
+}
+
+/// C11 `wcsncmp(a, b, n)`.
+pub fn crt_wcsncmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_wstr_impl(a, b, n, false)
+}
+
+/// MSVC `_wcsicmp(a, b)` (ASCII case-insensitive).
+pub fn crt_wcsicmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_wstr_impl(a, b, MAX_STR_SCAN, true)
+}
+
+/// MSVC `_wcsnicmp(a, b, n)` (ASCII case-insensitive).
+pub fn crt_wcsnicmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_wstr_impl(a, b, n, true)
+}
+
+/// C11 `wcschr(s, ch)` (matches terminating NUL when `ch == 0`).
+pub fn crt_wcschr(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 { return 0 }
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = waddr(s, i) else { return 0 }
+        let .Some(u) = guest_read_u16(cur) else { return 0 }
+        if u == ch { return cur }
+        if u == 0u16 { return 0 }
+        i += 1
+    }
+    0
+}
+
+/// C11 `wcsrchr(s, ch)` (matches terminating NUL when `ch == 0`).
+pub fn crt_wcsrchr(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 { return 0 }
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = waddr(s, i) else { return last }
+        let .Some(u) = guest_read_u16(cur) else { return last }
+        if u == ch { last = cur }
+        if u == 0u16 { return last }
+        i += 1
+    }
+    last
+}
+
+/// C11 `wcsstr(haystack, needle)` (empty `needle` returns `haystack`).
+pub fn crt_wcsstr(haystack: u64, needle: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if haystack == 0 || needle == 0 { return 0 }
+    let nlen = crt_wcslen(needle)
+    if nlen == 0 { return haystack }
+    let hlen = crt_wcslen(haystack)
+    if nlen > hlen { return 0 }
+    let .Some(first) = guest_read_u16(needle) else { return 0 }
+    let .Some(rest_bytes) = checked_mul64(nlen - 1, 2) else { return 0 }
+    let limit = hlen - nlen
+    let i: u64 = 0
+    while i <= limit {
+        let .Some(cur) = waddr(haystack, i) else { return 0 }
+        let .Some(u) = guest_read_u16(cur) else { return 0 }
+        if u == first {
+            if nlen == 1 || port_guest_mem.GuestMemSys.cmp(cur + 2, needle + 2, rest_bytes) == 0 {
+                return cur
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Overflow-safe integer parsing (`atoi`, `strtol`, `strtoul`, `strtoll`, `strtoull`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct ParsedInt {
+    negative: bool
+    value: u64
+    overflow: bool
+    any_digit: bool
+    end_va: u64
+    invalid_base: bool
+}
+
+priv fn parse_cstr_int(
+    s: u64,
+    base_in: i32,
+    pos_limit: u64,
+    neg_limit: u64,
+) -> ParsedInt needs { port_guest_mem.GuestMemSys } {
+    let empty = ParsedInt {
+        negative: false
+        value: 0
+        overflow: false
+        any_digit: false
+        end_va: s
+        invalid_base: false
+    }
+    if s == 0 {
+        return empty
+    }
+    if base_in != 0 && (base_in < 2 || base_in > 36) {
+        let bad = empty
+        bad.invalid_base = true
+        return bad
+    }
+    let p = s
+    let scanned: u64 = 0
+    while scanned < MAX_STR_SCAN {
+        let b = port_guest_mem.GuestMemSys.rd_u8(p)
+        if !is_ascii_space(b) { break }
+        let .Some(next) = checked_add64(p, 1) else { return empty }
+        p = next
+        scanned += 1
+    }
+    let negative = false
+    let sign_b = port_guest_mem.GuestMemSys.rd_u8(p)
+    if sign_b == '-' {
+        negative = true
+        let .Some(next) = checked_add64(p, 1) else { return empty }
+        p = next
+    } else if sign_b == '+' {
+        let .Some(next) = checked_add64(p, 1) else { return empty }
+        p = next
+    }
+
+    let base: u64 = base_in.cast_unsigned().to_u64()
+    let b0 = port_guest_mem.GuestMemSys.rd_u8(p)
+    if base == 0 || base == 16 {
+        if b0 == '0' {
+            if checked_add64(p, 1) is .Some(p1) {
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(p1)
+                if b1 == 'x' || b1 == 'X' {
+                    if checked_add64(p, 2) is .Some(p2) {
+                        let b2 = port_guest_mem.GuestMemSys.rd_u8(p2)
+                        if digit_value(b2) is .Some(d2) && d2 < 16u32 {
+                            base = 16
+                            p = p2
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if base == 0 {
+        base = if port_guest_mem.GuestMemSys.rd_u8(p) == '0' { 8 } else { 10 }
+    }
+
+    let limit = if negative { neg_limit } else { pos_limit }
+    let cutoff = limit / base
+    let cutlim = limit % base
+    let acc: u64 = 0
+    let overflow = false
+    let any_digit = false
+
+    while scanned < MAX_STR_SCAN {
+        let b = port_guest_mem.GuestMemSys.rd_u8(p)
+        let .Some(d32) = digit_value(b) else { break }
+        let d = d32.to_u64()
+        if d >= base { break }
+        any_digit = true
+        if !overflow {
+            if acc > cutoff || (acc == cutoff && d > cutlim) {
+                overflow = true
+            } else {
+                acc = acc * base + d
+            }
+        }
+        let .Some(next) = checked_add64(p, 1) else { break }
+        p = next
+        scanned += 1
+    }
+
+    ParsedInt {
+        negative
+        value: acc
+        overflow
+        any_digit
+        end_va: if any_digit { p } else { s }
+        invalid_base: false
+    }
+}
+
+priv fn write_endptr(endptr_va: u64, end_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if endptr_va != 0 {
+        let _ = guest_write_u64(endptr_va, end_va)
+    }
+}
+
+/// C11 `strtol(s, endptr, base)` (Win64 32-bit `long`). Sets `errno = ERANGE` on overflow.
+pub fn crt_strtol(
+    mut state: CrtState,
+    s: u64,
+    endptr_va: u64,
+    base: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let parsed = parse_cstr_int(s, base, 0x7FFF_FFFFu64, 0x8000_0000u64)
+    write_endptr(endptr_va, parsed.end_va)
+    if parsed.invalid_base {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    if !parsed.any_digit { return 0 }
+    if parsed.overflow {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return if parsed.negative { std.i32.MIN } else { std.i32.MAX }
+    }
+    if parsed.negative {
+        std.u32.wrapping_sub(0u32, parsed.value.to_u32()).cast_signed()
+    } else {
+        parsed.value.to_u32().cast_signed()
+    }
+}
+
+/// C11 `strtoul(s, endptr, base)` (Win64 32-bit `unsigned long`).
+pub fn crt_strtoul(
+    mut state: CrtState,
+    s: u64,
+    endptr_va: u64,
+    base: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let parsed = parse_cstr_int(s, base, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64)
+    write_endptr(endptr_va, parsed.end_va)
+    if parsed.invalid_base {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0u32
+    }
+    if !parsed.any_digit { return 0u32 }
+    if parsed.overflow {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return std.u32.MAX
+    }
+    if parsed.negative {
+        std.u32.wrapping_sub(0u32, parsed.value.to_u32())
+    } else {
+        parsed.value.to_u32()
+    }
+}
+
+/// C11 `strtoll(s, endptr, base)` and MSVC `_strtoi64` (64-bit signed).
+pub fn crt_strtoll(
+    mut state: CrtState,
+    s: u64,
+    endptr_va: u64,
+    base: i32,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let parsed = parse_cstr_int(s, base, 0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64)
+    write_endptr(endptr_va, parsed.end_va)
+    if parsed.invalid_base {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    if !parsed.any_digit { return 0 }
+    if parsed.overflow {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return if parsed.negative { std.i64.MIN } else { std.i64.MAX }
+    }
+    if parsed.negative {
+        std.u64.wrapping_sub(0u64, parsed.value).cast_signed()
+    } else {
+        parsed.value.cast_signed()
+    }
+}
+
+/// C11 `strtoull(s, endptr, base)` and MSVC `_strtoui64` (64-bit unsigned).
+pub fn crt_strtoull(
+    mut state: CrtState,
+    s: u64,
+    endptr_va: u64,
+    base: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let parsed = parse_cstr_int(s, base, std.u64.MAX, std.u64.MAX)
+    write_endptr(endptr_va, parsed.end_va)
+    if parsed.invalid_base {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    if !parsed.any_digit { return 0 }
+    if parsed.overflow {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return std.u64.MAX
+    }
+    if parsed.negative {
+        std.u64.wrapping_sub(0u64, parsed.value)
+    } else {
+        parsed.value
+    }
+}
+
+/// C11 `atoi(s)` and `atol(s)` (Win64 32-bit `int`/`long`).
+pub fn crt_atoi(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let parsed = parse_cstr_int(s, 10, 0x7FFF_FFFFu64, 0x8000_0000u64)
+    if !parsed.any_digit { return 0 }
+    if parsed.overflow {
+        return if parsed.negative { std.i32.MIN } else { std.i32.MAX }
+    }
+    if parsed.negative {
+        std.u32.wrapping_sub(0u32, parsed.value.to_u32()).cast_signed()
+    } else {
+        parsed.value.to_u32().cast_signed()
+    }
+}
+
+/// C11 `atoll(s)` and MSVC `_atoi64(s)`.
+pub fn crt_atoll(s: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let parsed = parse_cstr_int(s, 10, 0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64)
+    if !parsed.any_digit { return 0 }
+    if parsed.overflow {
+        return if parsed.negative { std.i64.MIN } else { std.i64.MAX }
+    }
+    if parsed.negative {
+        std.u64.wrapping_sub(0u64, parsed.value).cast_signed()
+    } else {
+        parsed.value.cast_signed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iterative heapsort `qsort` and binary search `bsearch`
+// ---------------------------------------------------------------------------
+
+priv fn swap_guest_elems(a: u64, b: u64, size: u64) needs { port_guest_mem.GuestMemSys } {
+    if a == b || size == 0 { return }
+    let tmp_a: [u8; 256] = [0u8; 256]
+    let tmp_b: [u8; 256] = [0u8; 256]
+    let off: u64 = 0
+    while off < size {
+        let chunk = std.num.min(COPY_CHUNK_BYTES, size - off)
+        port_guest_mem.GuestMemSys.read_into(a + off, mut tmp_a, chunk)
+        port_guest_mem.GuestMemSys.read_into(b + off, mut tmp_b, chunk)
+        port_guest_mem.GuestMemSys.write_from(a + off, tmp_b, chunk)
+        port_guest_mem.GuestMemSys.write_from(b + off, tmp_a, chunk)
+        off += chunk
+    }
+}
+
+priv fn sift_down(
+    base: u64,
+    size: u64,
+    start: u64,
+    end: u64,
+    cmp_fn: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    let root = start
+    while root * 2 + 1 <= end {
+        let left = root * 2 + 1
+        let swap_idx = root
+        let .Ok(c_left) = try CrtCallbackRunner.call_cmp_i32(
+            cmp_fn,
+            base + swap_idx * size,
+            base + left * size,
+        ) else {
+            return false
+        }
+        if c_left < 0 {
+            swap_idx = left
+        }
+        let right = left + 1
+        if right <= end {
+            let .Ok(c_right) = try CrtCallbackRunner.call_cmp_i32(
+                cmp_fn,
+                base + swap_idx * size,
+                base + right * size,
+            ) else {
+                return false
+            }
+            if c_right < 0 {
+                swap_idx = right
+            }
+        }
+        if swap_idx == root {
+            return true
+        }
+        swap_guest_elems(base + root * size, base + swap_idx * size, size)
+        root = swap_idx
+    }
+    true
+}
+
+/// C11 `qsort(base, num, size, cmp)` implemented as an O(n log n) in-place
+/// iterative heapsort (zero recursion, zero heap allocation).
+/// Sets `errno = ENOSYS` and stops cleanly if `CrtCallbackRunner` is unavailable.
+pub fn crt_qsort(
+    mut state: CrtState,
+    base: u64,
+    num: u64,
+    size: u64,
+    cmp_fn: u64,
+) needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    if num == 0 { return }
+    if base == 0 || size == 0 || cmp_fn == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    let .Some(total) = checked_mul64(num, size) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    if checked_add64(base, total).is_none() {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    if num <= 1 { return }
+
+    // Heapify bottom-up.
+    let start = num / 2
+    while start > 0 {
+        start -= 1
+        if !sift_down(base, size, start, num - 1, cmp_fn) {
+            let _ = crt_set_errno(mut state, ENOSYS)
+            return
+        }
+    }
+    // Extract maximum repeatedly.
+    let end = num - 1
+    while end > 0 {
+        swap_guest_elems(base, base + end * size, size)
+        end -= 1
+        if !sift_down(base, size, 0, end, cmp_fn) {
+            let _ = crt_set_errno(mut state, ENOSYS)
+            return
+        }
+    }
+}
+
+/// C11 `bsearch(key, base, num, size, cmp)`.
+/// Passes `key` as the first comparator argument and the candidate element as
+/// the second. Returns `0` (`NULL`) if not found or if `CrtCallbackRunner` fails.
+pub fn crt_bsearch(
+    mut state: CrtState,
+    key: u64,
+    base: u64,
+    num: u64,
+    size: u64,
+    cmp_fn: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    if num == 0 { return 0 }
+    if key == 0 || base == 0 || size == 0 || cmp_fn == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    let .Some(total) = checked_mul64(num, size) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    if checked_add64(base, total).is_none() {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    let lo: u64 = 0
+    let hi = num
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let elem = base + mid * size
+        let .Ok(ord) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, key, elem) else {
+            let _ = crt_set_errno(mut state, ENOSYS)
+            return 0
+        }
+        if ord < 0 {
+            hi = mid
+        } else if ord > 0 {
+            lo = mid + 1
+        } else {
+            return elem
+        }
+    }
+    0
+}

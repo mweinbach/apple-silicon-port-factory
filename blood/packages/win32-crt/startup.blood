@@ -1,0 +1,888 @@
+/// Clean-room CRT process state (`CrtState`), startup/initialization tables
+/// (`_initterm`, `_initterm_e`), `atexit` / `_onexit` / `_onexit_table_t`,
+/// `argv` / `wargv` / `envp` / `wenvp` / `commode` / `fmode`, per-thread
+/// `_errno` / `__doserrno` cells (zero new TLS slots), invalid-parameter
+/// handler storage, and process-exit routines returning `CrtCallOutcome`.
+namespace win32_crt
+
+/// Win64 `_onexit_table_t` layout: `{ _PVFV* _first; _PVFV* _last; _PVFV* _end; }`.
+priv const ONEXIT_TABLE_SIZE: u64 = 24
+priv const ONEXIT_EXECUTED_SENTINEL: u64 = std.u64.MAX
+priv const ONEXIT_INITIAL_CAP: u64 = 8
+priv const ONEXIT_MAX_CAP: u64 = 65_536
+
+/// Bump allocator backed by `port_guest_mem.GuestMemSys.vm_alloc` `PROT_RW` slabs.
+/// All slabs are released deterministically by `GuestArena.destroy()`.
+priv struct GuestArena {
+    slabs: Vec<(u64, u64)>
+    cursor: u64
+    mapped_bytes: u64
+}
+
+priv fn GuestArena.new() -> GuestArena {
+    GuestArena {
+        slabs: Vec.new()
+        cursor: 0
+        mapped_bytes: 0
+    }
+}
+
+priv fn GuestArena.alloc(
+    mut a: GuestArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8 { 8 } else { align }
+    let need = if bytes == 0 { 1 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0 {
+        let slab = a.slabs[n - 1]
+        if align_up64(a.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let .Some(len) = align_up64(want, eff_ps) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0, len, port_guest_mem.PROT_RW, 0)
+    if base == 0 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+priv fn GuestArena.alloc_cstr(
+    mut a: GuestArena,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let .Some(need) = checked_add64(raw.len(), 1) else { return .None }
+    let .Some(va) = a.alloc(need, 1) else { return .None }
+    if raw.len() > 0 && !guest_write_bytes(va, raw.view_of()) {
+        return .None
+    }
+    let _ = guest_write_u8(va + raw.len(), 0u8)
+    .Some(va)
+}
+
+priv fn GuestArena.alloc_wstr(
+    mut a: GuestArena,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let .Some(va) = a.alloc(raw.len(), 2) else { return .None }
+    if !guest_write_bytes(va, raw.view_of()) {
+        return .None
+    }
+    .Some(va)
+}
+
+priv fn GuestArena.destroy(mut a: GuestArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0 && slab.1 != 0 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    a.slabs.clear()
+    a.cursor = 0
+    a.mapped_bytes = 0
+}
+
+/// MSVC `_crt_argv_mode` values.
+pub const CRT_ARGV_NO_ARGUMENTS: u32 = 0
+pub const CRT_ARGV_UNEXPANDED_ARGUMENTS: u32 = 1
+pub const CRT_ARGV_EXPANDED_ARGUMENTS: u32 = 2
+
+/// Initial process configuration supplied when constructing a `CrtState`.
+@derive(Eq, Show)
+pub struct CrtConfig {
+    /// Narrow/wide command-line argument vector (e.g. `["program.exe", "--flag"]`).
+    pub args: Vec<str>
+    /// Environment entries formatted as `"KEY=VALUE"`.
+    pub env: Vec<str>
+    /// Initial application kind (`CRT_CONSOLE_APP` by default).
+    pub app_type: u32
+    /// Initial `_commode` value (`0` by default).
+    pub commode: i32
+    /// Initial `_fmode` value (`CRT_O_TEXT` by default).
+    pub fmode: i32
+}
+
+/// Construct a `CrtConfig` with explicit `args` and `env` vectors.
+pub fn CrtConfig.new(move args: Vec<str>, move env: Vec<str>) -> CrtConfig {
+    CrtConfig {
+        args: move args
+        env: move env
+        app_type: CRT_CONSOLE_APP
+        commode: 0
+        fmode: CRT_O_TEXT
+    }
+}
+
+/// Construct a minimal default `CrtConfig` with `args = ["program.exe"]` and empty `env`.
+pub fn CrtConfig.default_config() -> CrtConfig {
+    let args: Vec<str> = Vec.with_capacity(1)
+    args.push("program.exe")
+    CrtConfig.new(move args, Vec.new())
+}
+
+/// Owned per-process CRT state (zero new `port_guest_mem` TLS or global slots).
+/// Callers must call `CrtState.destroy()` to unmap the backing guest arena.
+pub struct CrtState {
+    pub app_type: u32
+    pub exit_code: Option<u32>
+    pub user_matherr: u64
+    pub thread_local_exe_atexit_cb: u64
+    pub invalid_param_handler: u64
+    pub iob_base: u64
+    priv arena: GuestArena
+    priv configured_argc: i32
+    priv argc_va: u64
+    priv argv_array_va: u64
+    priv wargv_array_va: u64
+    priv empty_ptr_array_va: u64
+    priv argv_ptr_va: u64
+    priv wargv_ptr_va: u64
+    priv envp_array_va: u64
+    priv wenvp_array_va: u64
+    priv environ_ptr_va: u64
+    priv wenviron_ptr_va: u64
+    priv commode_va: u64
+    priv fmode_va: u64
+    priv exc_ptrs_va: u64
+    priv errno_slots: Map<u64, u64>
+    priv doserrno_slots: Map<u64, u64>
+    priv tls_invalid_param_handlers: Map<u64, u64>
+    priv atexit_stack: Vec<u64>
+    priv active_onexit_tables: Set<u64>
+    priv thread_locale_mode: i32
+    priv c_terminated: bool
+    priv aligned_blocks: Map<u64, AlignedBlock>
+    priv destroyed: bool
+}
+
+priv fn alloc_narrow_str_array(
+    mut arena: GuestArena,
+    items: [str],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = items.len()
+    let .Some(slots) = checked_add64(n, 1) else { return .None }
+    let .Some(bytes) = checked_mul64(slots, 8) else { return .None }
+    let .Some(arr_va) = arena.alloc(bytes, 8) else { return .None }
+    for i in 0..n {
+        let .Some(s_va) = arena.alloc_cstr(items[i]) else { return .None }
+        let _ = guest_write_u64(arr_va + i * 8, s_va)
+    }
+    let _ = guest_write_u64(arr_va + n * 8, 0)
+    .Some(arr_va)
+}
+
+priv fn alloc_wide_str_array(
+    mut arena: GuestArena,
+    items: [str],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = items.len()
+    let .Some(slots) = checked_add64(n, 1) else { return .None }
+    let .Some(bytes) = checked_mul64(slots, 8) else { return .None }
+    let .Some(arr_va) = arena.alloc(bytes, 8) else { return .None }
+    for i in 0..n {
+        let .Some(s_va) = arena.alloc_wstr(items[i]) else { return .None }
+        let _ = guest_write_u64(arr_va + i * 8, s_va)
+    }
+    let _ = guest_write_u64(arr_va + n * 8, 0)
+    .Some(arr_va)
+}
+
+priv fn arena_alloc_or_oom(
+    mut arena: GuestArena,
+    bytes: u64,
+    align: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { CrtError } {
+    let .Some(va) = arena.alloc(bytes, align) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    va
+}
+
+/// Allocate and initialize a fresh `CrtState` including the 3-entry sentinel
+/// `_iobuf` slab, `argc`/`argv`/`wargv`/`envp`/`wenvp`, `commode`, `fmode`,
+/// and EH scratch `EXCEPTION_POINTERS` slot.
+pub fn CrtState.new(
+    move config: CrtConfig,
+) -> CrtState needs { port_guest_mem.GuestMemSys } fails { CrtError } {
+    if config.args.len() > std.i32.MAX.to_u64() {
+        fail .InvalidConfig
+    }
+    let arena = GuestArena.new()
+    let iob_base = arena_alloc_or_oom(mut arena, CRT_IOB_COUNT * CRT_IOB_ENTRY_SIZE, 16)?
+    for idx in 0..CRT_IOB_COUNT {
+        let entry = iob_base + idx * CRT_IOB_ENTRY_SIZE
+        let flag: u32 = if idx == 0 { 0x0001u32 } else { 0x0002u32 }
+        let _ = guest_write_u32(entry + IOB_OFF_FLAG, flag)
+        let _ = guest_write_u32(entry + IOB_OFF_FILE, idx.to_u32())
+    }
+    let argc_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let argv_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let wargv_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let environ_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let wenviron_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let commode_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let fmode_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let exc_ptrs_va = arena_alloc_or_oom(mut arena, win32_abi_core.EXCEPTION_POINTERS_SIZE, 16)?
+    let empty_ptr_array_va = arena_alloc_or_oom(mut arena, 8, 8)?
+
+    let .Some(argv_array_va) = alloc_narrow_str_array(mut arena, config.args.view_of()) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    let .Some(wargv_array_va) = alloc_wide_str_array(mut arena, config.args.view_of()) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    let .Some(envp_array_va) = alloc_narrow_str_array(mut arena, config.env.view_of()) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    let .Some(wenvp_array_va) = alloc_wide_str_array(mut arena, config.env.view_of()) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+
+    let configured_argc = config.args.len().to_i32()
+    let _ = guest_write_u32(argc_va, configured_argc.cast_unsigned())
+    let _ = guest_write_u64(argv_ptr_va, argv_array_va)
+    let _ = guest_write_u64(wargv_ptr_va, wargv_array_va)
+    let _ = guest_write_u64(environ_ptr_va, envp_array_va)
+    let _ = guest_write_u64(wenviron_ptr_va, wenvp_array_va)
+    let _ = guest_write_u32(commode_va, config.commode.cast_unsigned())
+    let _ = guest_write_u32(fmode_va, config.fmode.cast_unsigned())
+
+    CrtState {
+        app_type: config.app_type
+        exit_code: .None
+        user_matherr: 0
+        thread_local_exe_atexit_cb: 0
+        invalid_param_handler: 0
+        iob_base
+        arena: move arena
+        configured_argc
+        argc_va
+        argv_array_va
+        wargv_array_va
+        empty_ptr_array_va
+        argv_ptr_va
+        wargv_ptr_va
+        envp_array_va
+        wenvp_array_va
+        environ_ptr_va
+        wenviron_ptr_va
+        commode_va
+        fmode_va
+        exc_ptrs_va
+        errno_slots: Map.new()
+        doserrno_slots: Map.new()
+        tls_invalid_param_handlers: Map.new()
+        atexit_stack: Vec.new()
+        active_onexit_tables: Set.new()
+        thread_locale_mode: CRT_DISABLE_PER_THREAD_LOCALE
+        c_terminated: false
+        aligned_blocks: Map.new()
+        destroyed: false
+    }
+}
+
+/// Convenience constructor using `CrtConfig.default_config()`.
+pub fn CrtState.default_state() -> CrtState needs { port_guest_mem.GuestMemSys } fails { CrtError } {
+    CrtState.new(CrtConfig.default_config())?
+}
+
+/// Return `true` after `CrtState.destroy()` has completed.
+pub fn CrtState.is_destroyed(s: CrtState) -> bool {
+    s.destroyed
+}
+
+/// Total guest-arena bytes currently mapped by `s` (`0` after `destroy()`).
+pub fn CrtState.arena_mapped_bytes(s: CrtState) -> u64 {
+    s.arena.mapped_bytes
+}
+
+/// Guest VA of the 4-byte `_fmode` variable (for `ExportTarget.DataPtr` registration).
+pub fn CrtState.fmode_va(s: CrtState) -> u64 {
+    s.fmode_va
+}
+
+/// Guest VA of the 4-byte `_commode` variable.
+pub fn CrtState.commode_va(s: CrtState) -> u64 {
+    s.commode_va
+}
+
+/// Guest VA of the 4-byte `argc` variable.
+pub fn CrtState.argc_va(s: CrtState) -> u64 {
+    s.argc_va
+}
+
+/// Unmap all guest arena slabs (`iob`, `argv`, `wargv`, `envp`, `wenvp`,
+/// `argc`, `commode`, `fmode`, per-thread `errno`/`doserrno`, and EH scratch).
+/// Safe to call more than once.
+pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    s.errno_slots.clear()
+    s.doserrno_slots.clear()
+    s.tls_invalid_param_handlers.clear()
+    s.atexit_stack.clear()
+    s.active_onexit_tables.clear()
+    s.aligned_blocks.clear()
+    s.arena.destroy()
+    s.iob_base = 0
+    s.argc_va = 0
+    s.argv_array_va = 0
+    s.wargv_array_va = 0
+    s.empty_ptr_array_va = 0
+    s.argv_ptr_va = 0
+    s.wargv_ptr_va = 0
+    s.envp_array_va = 0
+    s.wenvp_array_va = 0
+    s.environ_ptr_va = 0
+    s.wenviron_ptr_va = 0
+    s.commode_va = 0
+    s.fmode_va = 0
+    s.exc_ptrs_va = 0
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread `_errno` and `__doserrno` (indexed by TID inside `CrtState`)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_tid_u32_cell(
+    mut state: CrtState,
+    is_dos: bool,
+    tid: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if is_dos {
+        if state.doserrno_slots.get_cloned(tid) is .Some(va) { return va }
+        let .Some(va) = state.arena.alloc(4, 4) else { return 0 }
+        let _ = guest_write_u32(va, 0u32)
+        state.doserrno_slots.insert(tid, va)
+        return va
+    }
+    if state.errno_slots.get_cloned(tid) is .Some(va) { return va }
+    let .Some(va) = state.arena.alloc(4, 4) else { return 0 }
+    let _ = guest_write_u32(va, 0u32)
+    state.errno_slots.insert(tid, va)
+    va
+}
+
+/// MSVC / UCRT `_errno()` returning the calling thread's guest `int*` VA.
+pub fn crt_errno(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_tid_u32_cell(mut state, false, current_tid_u64())
+}
+
+/// Return the `int*` `_errno` cell VA for an explicit thread ID (useful in tests).
+pub fn crt_errno_for_tid(mut state: CrtState, tid: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_tid_u32_cell(mut state, false, tid)
+}
+
+/// MSVC / UCRT `_set_errno(value)`. Returns `0` on success.
+pub fn crt_set_errno(mut state: CrtState, val: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cell = crt_errno(mut state)
+    if cell == 0 { return ENOMEM }
+    let _ = guest_write_u32(cell, val.cast_unsigned())
+    0
+}
+
+/// MSVC / UCRT `_get_errno(out_ptr)`. Returns `0` on success or `EINVAL` if null.
+pub fn crt_get_errno(mut state: CrtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let cell = crt_errno(mut state)
+    let val = if cell != 0 { guest_read_u32(cell) ?? 0u32 } else { 0u32 }
+    if !guest_write_u32(out_va, val) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    0
+}
+
+/// MSVC / UCRT `__doserrno()` returning the calling thread's guest `unsigned long*` VA.
+pub fn crt_doserrno(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_tid_u32_cell(mut state, true, current_tid_u64())
+}
+
+/// MSVC / UCRT `_set_doserrno(value)`. Returns `0` on success.
+pub fn crt_set_doserrno(mut state: CrtState, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cell = crt_doserrno(mut state)
+    if cell == 0 { return ENOMEM }
+    let _ = guest_write_u32(cell, val)
+    0
+}
+
+/// MSVC / UCRT `_get_doserrno(out_ptr)`. Returns `0` on success or `EINVAL` if null.
+pub fn crt_get_doserrno(mut state: CrtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let cell = crt_doserrno(mut state)
+    let val = if cell != 0 { guest_read_u32(cell) ?? 0u32 } else { 0u32 }
+    if !guest_write_u32(out_va, val) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// `_initterm`, `_initterm_e`, `atexit`, `_onexit`, and `_onexit_table_t`
+// ---------------------------------------------------------------------------
+
+/// MSVC / UCRT `_initterm(first, last)`: walks 8-byte pointers in `[first, last)`
+/// and invokes each non-null entry via `CrtCallbackRunner.call_void`.
+pub fn crt_initterm(
+    first: u64,
+    last: u64,
+) needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    if first == 0 || last == 0 || first >= last { return }
+    let p = first
+    while p < last {
+        let .Some(next) = checked_add64(p, 8) else { return }
+        if next > last { return }
+        let fn_va = port_guest_mem.GuestMemSys.rd_u64(p)
+        if fn_va != 0 {
+            let _ = (try CrtCallbackRunner.call_void(fn_va)).is_ok()
+        }
+        p = next
+    }
+}
+
+/// MSVC / UCRT `_initterm_e(first, last)`: walks 8-byte pointers in `[first, last)`,
+/// stopping immediately and returning the first non-zero `i32` status (or `-1` if
+/// `CrtCallbackRunner` fails).
+pub fn crt_initterm_e(
+    first: u64,
+    last: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    if first == 0 || last == 0 || first >= last { return 0 }
+    let p = first
+    while p < last {
+        let .Some(next) = checked_add64(p, 8) else { return 0 }
+        if next > last { return 0 }
+        let fn_va = port_guest_mem.GuestMemSys.rd_u64(p)
+        if fn_va != 0 {
+            let .Ok(rc) = try CrtCallbackRunner.call_ret_i32(fn_va) else { return -1 }
+            if rc != 0 { return rc }
+        }
+        p = next
+    }
+    0
+}
+
+/// C11 `atexit(fn)` and UCRT `_crt_atexit(fn)`. Returns `0` on success, `-1` on error.
+pub fn crt_atexit(mut state: CrtState, fn_va: u64) -> i32 {
+    if state.destroyed || fn_va == 0 { return -1 }
+    state.atexit_stack.push(fn_va)
+    0
+}
+
+/// MSVC `_onexit(fn)`. Returns `fn_va` on success, `0` on error.
+pub fn crt_onexit(mut state: CrtState, fn_va: u64) -> u64 {
+    if state.destroyed || fn_va == 0 { return 0 }
+    state.atexit_stack.push(fn_va)
+    fn_va
+}
+
+/// UCRT `_initialize_onexit_table(table)`. Returns `0` on success, `-1` if null.
+pub fn crt_initialize_onexit_table(
+    mut state: CrtState,
+    table_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || table_va == 0 || checked_add64(table_va, ONEXIT_TABLE_SIZE).is_none() {
+        return -1
+    }
+    if state.active_onexit_tables.contains(table_va) {
+        return 0
+    }
+    let _ = guest_write_u64(table_va, 0)
+    let _ = guest_write_u64(table_va + 8, 0)
+    let _ = guest_write_u64(table_va + 16, 0)
+    let _ = state.active_onexit_tables.insert(table_va)
+    0
+}
+
+/// UCRT `_register_onexit_function(table, fn)`. Returns `0` on success, `-1` on error.
+pub fn crt_register_onexit_function(
+    mut state: CrtState,
+    table_va: u64,
+    fn_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || table_va == 0 || checked_add64(table_va, ONEXIT_TABLE_SIZE).is_none() {
+        return -1
+    }
+    if fn_va == 0 { return 0 }
+    let first = port_guest_mem.GuestMemSys.rd_u64(table_va)
+    let last = port_guest_mem.GuestMemSys.rd_u64(table_va + 8)
+    let end = port_guest_mem.GuestMemSys.rd_u64(table_va + 16)
+    if first == ONEXIT_EXECUTED_SENTINEL {
+        return -1
+    }
+    if first == 0 || last >= end {
+        let cur_count: u64 = if first != 0 && last > first { (last - first) / 8 } else { 0 }
+        let cur_cap: u64 = if first != 0 && end > first { (end - first) / 8 } else { 0 }
+        let new_cap = if cur_cap == 0 { ONEXIT_INITIAL_CAP } else { cur_cap * 2 }
+        if new_cap > ONEXIT_MAX_CAP { return -1 }
+        let .Some(new_bytes) = checked_mul64(new_cap, 8) else { return -1 }
+        let .Some(new_first) = state.arena.alloc(new_bytes, 8) else { return -1 }
+        if cur_count > 0 {
+            port_guest_mem.GuestMemSys.copy(new_first, first, cur_count * 8)
+        }
+        let new_last = new_first + cur_count * 8
+        let new_end = new_first + new_bytes
+        let _ = guest_write_u64(new_last, fn_va)
+        let _ = guest_write_u64(table_va, new_first)
+        let _ = guest_write_u64(table_va + 8, new_last + 8)
+        let _ = guest_write_u64(table_va + 16, new_end)
+        let _ = state.active_onexit_tables.insert(table_va)
+        return 0
+    }
+    let _ = guest_write_u64(last, fn_va)
+    let _ = guest_write_u64(table_va + 8, last + 8)
+    0
+}
+
+/// UCRT `_execute_onexit_table(table)`: invokes registered callbacks in LIFO order.
+pub fn crt_execute_onexit_table(
+    mut state: CrtState,
+    table_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    if state.destroyed || table_va == 0 || checked_add64(table_va, ONEXIT_TABLE_SIZE).is_none() {
+        return -1
+    }
+    let first = port_guest_mem.GuestMemSys.rd_u64(table_va)
+    let last = port_guest_mem.GuestMemSys.rd_u64(table_va + 8)
+    let _ = state.active_onexit_tables.remove(table_va)
+    let _ = guest_write_u64(table_va, ONEXIT_EXECUTED_SENTINEL)
+    let _ = guest_write_u64(table_va + 8, ONEXIT_EXECUTED_SENTINEL)
+    let _ = guest_write_u64(table_va + 16, ONEXIT_EXECUTED_SENTINEL)
+    if first == 0 || first == ONEXIT_EXECUTED_SENTINEL || last <= first {
+        return 0
+    }
+    let count = std.num.min((last - first) / 8, ONEXIT_MAX_CAP)
+    let snapshot: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        snapshot.push(port_guest_mem.GuestMemSys.rd_u64(first + i * 8))
+    }
+    let idx = snapshot.len()
+    while idx > 0 {
+        idx -= 1
+        let fn_va = snapshot[idx]
+        if fn_va != 0 {
+            let _ = (try CrtCallbackRunner.call_ret_i32(fn_va)).is_ok()
+        }
+    }
+    0
+}
+
+/// UCRT `_register_thread_local_exe_atexit_callback(callback)`.
+pub fn crt_register_thread_local_exe_atexit_callback(mut state: CrtState, fn_va: u64) {
+    state.thread_local_exe_atexit_cb = fn_va
+}
+
+/// Number of callbacks currently queued on `state`'s global `atexit` stack.
+pub fn CrtState.atexit_count(s: CrtState) -> u64 {
+    s.atexit_stack.len()
+}
+
+// ---------------------------------------------------------------------------
+// `argv`, `wargv`, `envp`, `wenvp`, `commode`, `fmode`, locale, and handlers
+// ---------------------------------------------------------------------------
+
+/// UCRT `_configure_narrow_argv(mode)`. Returns `0` on success, `-1` on invalid mode.
+pub fn crt_configure_narrow_argv(
+    mut state: CrtState,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mode > CRT_ARGV_EXPANDED_ARGUMENTS {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1
+    }
+    if mode == CRT_ARGV_NO_ARGUMENTS {
+        let _ = guest_write_u32(state.argc_va, 0u32)
+        let _ = guest_write_u64(state.argv_ptr_va, state.empty_ptr_array_va)
+        return 0
+    }
+    let _ = guest_write_u32(state.argc_va, state.configured_argc.cast_unsigned())
+    let _ = guest_write_u64(state.argv_ptr_va, state.argv_array_va)
+    0
+}
+
+/// UCRT `_configure_wide_argv(mode)`. Returns `0` on success, `-1` on invalid mode.
+pub fn crt_configure_wide_argv(
+    mut state: CrtState,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mode > CRT_ARGV_EXPANDED_ARGUMENTS {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1
+    }
+    if mode == CRT_ARGV_NO_ARGUMENTS {
+        let _ = guest_write_u32(state.argc_va, 0u32)
+        let _ = guest_write_u64(state.wargv_ptr_va, state.empty_ptr_array_va)
+        return 0
+    }
+    let _ = guest_write_u32(state.argc_va, state.configured_argc.cast_unsigned())
+    let _ = guest_write_u64(state.wargv_ptr_va, state.wargv_array_va)
+    0
+}
+
+/// UCRT `_initialize_narrow_environment()`. Returns `0` on success.
+pub fn crt_initialize_narrow_environment(state: CrtState) -> i32 {
+    if state.destroyed { -1 } else { 0 }
+}
+
+/// UCRT `_initialize_wide_environment()`. Returns `0` on success.
+pub fn crt_initialize_wide_environment(state: CrtState) -> i32 {
+    if state.destroyed { -1 } else { 0 }
+}
+
+/// UCRT `_get_initial_narrow_environment()` (`char**`).
+pub fn crt_get_initial_narrow_environment(state: CrtState) -> u64 {
+    state.envp_array_va
+}
+
+/// UCRT `_get_initial_wide_environment()` (`wchar_t**`).
+pub fn crt_get_initial_wide_environment(state: CrtState) -> u64 {
+    state.wenvp_array_va
+}
+
+/// UCRT / MSVCRT `__p___argc()` (`int*`).
+pub fn crt_p_argc(state: CrtState) -> u64 { state.argc_va }
+
+/// UCRT / MSVCRT `__p___argv()` (`char***`).
+pub fn crt_p_argv(state: CrtState) -> u64 { state.argv_ptr_va }
+
+/// UCRT / MSVCRT `__p___wargv()` (`wchar_t***`).
+pub fn crt_p_wargv(state: CrtState) -> u64 { state.wargv_ptr_va }
+
+/// UCRT / MSVCRT `__p__environ()` (`char***`).
+pub fn crt_p_environ(state: CrtState) -> u64 { state.environ_ptr_va }
+
+/// UCRT / MSVCRT `__p__wenviron()` (`wchar_t***`).
+pub fn crt_p_wenviron(state: CrtState) -> u64 { state.wenviron_ptr_va }
+
+/// UCRT / MSVCRT `__p__commode()` (`int*`).
+pub fn crt_p_commode(state: CrtState) -> u64 { state.commode_va }
+
+/// UCRT / MSVCRT `__p__fmode()` (`int*`).
+pub fn crt_p_fmode(state: CrtState) -> u64 { state.fmode_va }
+
+/// MSVC `_set_fmode(mode)`. Returns `0` on success or `EINVAL` on invalid mode.
+pub fn crt_set_fmode(mut state: CrtState, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || (mode != CRT_O_TEXT && mode != CRT_O_BINARY) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let _ = guest_write_u32(state.fmode_va, mode.cast_unsigned())
+    0
+}
+
+/// MSVC `_get_fmode(out_ptr)`. Returns `0` on success or `EINVAL` if null.
+pub fn crt_get_fmode(mut state: CrtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || out_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let val = guest_read_u32(state.fmode_va) ?? CRT_O_TEXT.cast_unsigned()
+    let _ = guest_write_u32(out_va, val)
+    0
+}
+
+/// MSVC `__setusermatherr(handler)`.
+pub fn crt_setusermatherr(mut state: CrtState, handler: u64) {
+    state.user_matherr = handler
+}
+
+/// UCRT `_set_app_type(app_type)` and MSVCRT `__set_app_type(app_type)`.
+pub fn crt_set_app_type(mut state: CrtState, app_type: u32) {
+    state.app_type = app_type
+}
+
+/// MSVCRT `__getmainargs(argc, argv, env, do_wildcard, start_info)`.
+pub fn crt_getmainargs(
+    state: CrtState,
+    argc_out: u64,
+    argv_out: u64,
+    env_out: u64,
+    _do_wildcard: i32,
+    _start_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || argc_out == 0 || argv_out == 0 || env_out == 0 {
+        return -1
+    }
+    let argc = guest_read_u32(state.argc_va) ?? 0u32
+    let argv = guest_read_u64(state.argv_ptr_va) ?? state.argv_array_va
+    let envp = guest_read_u64(state.environ_ptr_va) ?? state.envp_array_va
+    if !guest_write_u32(argc_out, argc) { return -1 }
+    if !guest_write_u64(argv_out, argv) { return -1 }
+    if !guest_write_u64(env_out, envp) { return -1 }
+    0
+}
+
+/// MSVCRT `__wgetmainargs(argc, wargv, wenv, do_wildcard, start_info)`.
+pub fn crt_wgetmainargs(
+    state: CrtState,
+    argc_out: u64,
+    wargv_out: u64,
+    wenv_out: u64,
+    _do_wildcard: i32,
+    _start_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || argc_out == 0 || wargv_out == 0 || wenv_out == 0 {
+        return -1
+    }
+    let argc = guest_read_u32(state.argc_va) ?? 0u32
+    let wargv = guest_read_u64(state.wargv_ptr_va) ?? state.wargv_array_va
+    let wenvp = guest_read_u64(state.wenviron_ptr_va) ?? state.wenvp_array_va
+    if !guest_write_u32(argc_out, argc) { return -1 }
+    if !guest_write_u64(wargv_out, wargv) { return -1 }
+    if !guest_write_u64(wenv_out, wenvp) { return -1 }
+    0
+}
+
+/// MSVC `_configthreadlocale(per_thread_locale_type)`.
+/// `0` queries the current mode; `1` or `2` updates it and returns the previous mode.
+pub fn crt_configthreadlocale(
+    mut state: CrtState,
+    flag: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let prev = state.thread_locale_mode
+    if flag == 0 { return prev }
+    if flag == CRT_ENABLE_PER_THREAD_LOCALE || flag == CRT_DISABLE_PER_THREAD_LOCALE {
+        state.thread_locale_mode = flag
+        return prev
+    }
+    let _ = crt_set_errno(mut state, EINVAL)
+    -1
+}
+
+/// UCRT `_set_invalid_parameter_handler(handler)`. Returns the previous handler VA.
+pub fn crt_set_invalid_parameter_handler(mut state: CrtState, handler: u64) -> u64 {
+    let prev = state.invalid_param_handler
+    state.invalid_param_handler = handler
+    prev
+}
+
+/// UCRT `_get_invalid_parameter_handler()`.
+pub fn crt_get_invalid_parameter_handler(state: CrtState) -> u64 {
+    state.invalid_param_handler
+}
+
+/// UCRT `_set_thread_local_invalid_parameter_handler(handler)`. Returns the previous handler VA.
+pub fn crt_set_thread_local_invalid_parameter_handler(
+    mut state: CrtState,
+    handler: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    let prev = state.tls_invalid_param_handlers.get_cloned(tid) ?? 0
+    if handler == 0 {
+        let _ = state.tls_invalid_param_handlers.remove(tid)
+    } else {
+        state.tls_invalid_param_handlers.insert(tid, handler)
+    }
+    prev
+}
+
+/// UCRT `_get_thread_local_invalid_parameter_handler()`.
+pub fn crt_get_thread_local_invalid_parameter_handler(
+    state: CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    state.tls_invalid_param_handlers.get_cloned(current_tid_u64()) ?? 0
+}
+
+// ---------------------------------------------------------------------------
+// Process termination (`_cexit`, `_c_exit`, `exit`, `_exit`, `_Exit`, `abort`, `terminate`)
+// ---------------------------------------------------------------------------
+
+/// Drain `atexit` callbacks in LIFO order (once) and flush stdout/stderr.
+pub fn crt_cexit(
+    mut state: CrtState,
+) needs { CrtStdio, CrtCallbackRunner } {
+    if state.c_terminated { return }
+    state.c_terminated = true
+    while !state.atexit_stack.is_empty() {
+        let fn_va = state.atexit_stack.try_pop() ?? 0
+        if fn_va != 0 {
+            let _ = (try CrtCallbackRunner.call_void(fn_va)).is_ok()
+        }
+    }
+    let _ = CrtStdio.flush(STREAM_STDOUT)
+    let _ = CrtStdio.flush(STREAM_STDERR)
+}
+
+/// Quick CRT cleanup (`_c_exit`) without running `atexit` callbacks.
+pub fn crt_c_exit(mut state: CrtState) {
+    state.c_terminated = true
+    state.atexit_stack.clear()
+}
+
+/// C11 `exit(code)`: runs `_cexit()`, records `exit_code`, and returns
+/// `CrtCallOutcome.ExitProcess(code)` (never kills the host process).
+pub fn crt_exit(
+    mut state: CrtState,
+    code: i32,
+) -> CrtCallOutcome needs { CrtStdio, CrtCallbackRunner } {
+    crt_cexit(mut state)
+    let u = code.cast_unsigned()
+    state.exit_code = .Some(u)
+    .ExitProcess(u)
+}
+
+/// C11 `_Exit(code)` and POSIX/MSVC `_exit(code)`: bypasses `atexit` callbacks
+/// and returns `CrtCallOutcome.ExitProcess(code)` (never kills the host process).
+pub fn crt_exit_immediate(mut state: CrtState, code: i32) -> CrtCallOutcome {
+    let u = code.cast_unsigned()
+    state.exit_code = .Some(u)
+    .ExitProcess(u)
+}
+
+/// C11 `abort()` (returns `CrtCallOutcome.ExitProcess(CRT_ABORT_EXIT_CODE)`).
+pub fn crt_abort(mut state: CrtState) -> CrtCallOutcome {
+    state.exit_code = .Some(CRT_ABORT_EXIT_CODE)
+    .ExitProcess(CRT_ABORT_EXIT_CODE)
+}
+
+/// C++ `terminate()` / `?terminate@@YAXXZ`.
+pub fn crt_terminate(mut state: CrtState) -> CrtCallOutcome {
+    crt_abort(mut state)
+}
+
+/// MSVC `_beginthreadex(security, stack_size, start_addr, arglist, initflag, thrdaddr)`.
+/// `win32_crt` is decoupled from `win32-kernel32` and `x86-exec`, so thread
+/// creation fails honestly with `0` and `errno = ENOSYS` unless overridden by
+/// `port-runner` via `DllRegistry.register_override`.
+pub fn crt_beginthreadex(
+    mut state: CrtState,
+    _security: u64,
+    _stack_size: u32,
+    start_addr: u64,
+    _arglist: u64,
+    _initflag: u32,
+    thrdaddr_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if thrdaddr_out != 0 {
+        let _ = guest_write_u32(thrdaddr_out, 0u32)
+    }
+    let code = if start_addr == 0 { EINVAL } else { ENOSYS }
+    let _ = crt_set_errno(mut state, code)
+    0
+}

@@ -1,0 +1,659 @@
+/// Multi-DLL CRT export registration (`ucrtbase.dll`, `msvcrt.dll`,
+/// `vcruntime140.dll`, `vcruntime140_1.dll`, plus automatic `api-ms-win-crt-*`
+/// redirection to `ucrtbase.dll` via `win32_abi_core.DllRegistry.canonical_dll`)
+/// and Win64 ABI dispatch matching `x86_interp.InterpStop.HostCall`
+/// (`[rsp + 0x20 + (k - 4) * 8]` for stack argument `k >= 4`).
+namespace win32_crt
+
+/// Bitmask flags selecting which canonical CRT DLLs expose an export ID.
+pub const DLL_MASK_UCRTBASE: u8 = 0x01
+pub const DLL_MASK_MSVCRT: u8 = 0x02
+pub const DLL_MASK_VCRUNTIME140: u8 = 0x04
+pub const DLL_MASK_VCRUNTIME140_1: u8 = 0x08
+
+priv const DLL_UCRT_MSVCRT: u8 = DLL_MASK_UCRTBASE | DLL_MASK_MSVCRT
+priv const DLL_MSVCRT_VCRT: u8 = DLL_MASK_MSVCRT | DLL_MASK_VCRUNTIME140
+priv const DLL_ALL_CORE: u8 = DLL_MASK_UCRTBASE | DLL_MASK_MSVCRT | DLL_MASK_VCRUNTIME140
+
+/// Catalog entry pairing a unique export symbol name with its target DLL bitmask.
+@derive(Eq, Show)
+pub struct CrtExportSpec {
+    pub name: str
+    pub dll_mask: u8
+}
+
+// ---------------------------------------------------------------------------
+// Export IDs (`0..CRT_SYMBOL_COUNT`)
+// ---------------------------------------------------------------------------
+
+// Heap (0..15)
+pub const EXP_MALLOC: u32 = 0
+pub const EXP_CALLOC: u32 = 1
+pub const EXP_REALLOC: u32 = 2
+pub const EXP_RECALLOC: u32 = 3
+pub const EXP_FREE: u32 = 4
+pub const EXP_MSIZE: u32 = 5
+pub const EXP_ALIGNED_MALLOC: u32 = 6
+pub const EXP_ALIGNED_FREE: u32 = 7
+pub const EXP_ALIGNED_REALLOC: u32 = 8
+pub const EXP_OP_NEW: u32 = 9
+pub const EXP_OP_NEW_ARR: u32 = 10
+pub const EXP_OP_DELETE: u32 = 11
+pub const EXP_OP_DELETE_SIZED: u32 = 12
+pub const EXP_OP_DELETE_ARR: u32 = 13
+pub const EXP_OP_DELETE_ARR_SIZED: u32 = 14
+
+// Memory & strings (15..61)
+pub const EXP_MEMCPY: u32 = 15
+pub const EXP_MEMCPY_S: u32 = 16
+pub const EXP_MEMMOVE: u32 = 17
+pub const EXP_MEMMOVE_S: u32 = 18
+pub const EXP_MEMSET: u32 = 19
+pub const EXP_MEMCMP: u32 = 20
+pub const EXP_MEMCHR: u32 = 21
+pub const EXP_STRLEN: u32 = 22
+pub const EXP_STRNLEN: u32 = 23
+pub const EXP_STRCPY: u32 = 24
+pub const EXP_STRNCPY: u32 = 25
+pub const EXP_STRCAT: u32 = 26
+pub const EXP_STRNCAT: u32 = 27
+pub const EXP_STRCMP: u32 = 28
+pub const EXP_STRNCMP: u32 = 29
+pub const EXP_STRICMP: u32 = 30
+pub const EXP_STRNICMP: u32 = 31
+pub const EXP_STRCHR: u32 = 32
+pub const EXP_STRRCHR: u32 = 33
+pub const EXP_STRSTR: u32 = 34
+pub const EXP_WCSLEN: u32 = 35
+pub const EXP_WCSNLEN: u32 = 36
+pub const EXP_WCSCPY: u32 = 37
+pub const EXP_WCSNCPY: u32 = 38
+pub const EXP_WCSCAT: u32 = 39
+pub const EXP_WCSNCAT: u32 = 40
+pub const EXP_WCSCMP: u32 = 41
+pub const EXP_WCSNCMP: u32 = 42
+pub const EXP_WCSICMP: u32 = 43
+pub const EXP_WCSNICMP: u32 = 44
+pub const EXP_WCSCHR: u32 = 45
+pub const EXP_WCSRCHR: u32 = 46
+pub const EXP_WCSSTR: u32 = 47
+pub const EXP_ATOI: u32 = 48
+pub const EXP_ATOL: u32 = 49
+pub const EXP_ATOLL: u32 = 50
+pub const EXP_ATOI64: u32 = 51
+pub const EXP_STRTOL: u32 = 52
+pub const EXP_STRTOUL: u32 = 53
+pub const EXP_STRTOLL: u32 = 54
+pub const EXP_STRTOULL: u32 = 55
+pub const EXP_STRTOI64: u32 = 56
+pub const EXP_STRTOUI64: u32 = 57
+pub const EXP_QSORT: u32 = 58
+pub const EXP_BSEARCH: u32 = 59
+
+// Stdio & printf (60..87)
+pub const EXP_ACRT_IOB_FUNC: u32 = 60
+pub const EXP_IOB_FUNC: u32 = 61
+pub const EXP_PUTS: u32 = 62
+pub const EXP_FPUTS: u32 = 63
+pub const EXP_FPUTC: u32 = 64
+pub const EXP_PUTC: u32 = 65
+pub const EXP_PUTCHAR: u32 = 66
+pub const EXP_FWRITE: u32 = 67
+pub const EXP_FFLUSH: u32 = 68
+pub const EXP_PRINTF: u32 = 69
+pub const EXP_VPRINTF: u32 = 70
+pub const EXP_FPRINTF: u32 = 71
+pub const EXP_VFPRINTF: u32 = 72
+pub const EXP_SPRINTF: u32 = 73
+pub const EXP_VSPRINTF: u32 = 74
+pub const EXP_SNPRINTF: u32 = 75
+pub const EXP_U_SNPRINTF: u32 = 76
+pub const EXP_VSNPRINTF: u32 = 77
+pub const EXP_U_VSNPRINTF: u32 = 78
+pub const EXP_STDIO_COMMON_VFPRINTF: u32 = 79
+pub const EXP_STDIO_COMMON_VFPRINTF_3: u32 = 80
+pub const EXP_STDIO_COMMON_VFPRINTF_S: u32 = 81
+pub const EXP_STDIO_COMMON_VSPRINTF: u32 = 82
+pub const EXP_STDIO_COMMON_VSPRINTF_3: u32 = 83
+pub const EXP_STDIO_COMMON_VSPRINTF_S: u32 = 84
+pub const EXP_STDIO_COMMON_VSPRINTF_S_3: u32 = 85
+pub const EXP_STDIO_COMMON_VSNPRINTF_S: u32 = 86
+
+// Startup, env, exit, errno, invalid-parameter, threads (87..134)
+pub const EXP_INITTERM: u32 = 87
+pub const EXP_INITTERM_E: u32 = 88
+pub const EXP_ATEXIT: u32 = 89
+pub const EXP_ONEXIT: u32 = 90
+pub const EXP_CRT_ATEXIT: u32 = 91
+pub const EXP_INIT_ONEXIT_TABLE: u32 = 92
+pub const EXP_REG_ONEXIT_FN: u32 = 93
+pub const EXP_EXEC_ONEXIT_TABLE: u32 = 94
+pub const EXP_REG_TLS_EXE_ATEXIT: u32 = 95
+pub const EXP_CFG_NARROW_ARGV: u32 = 96
+pub const EXP_CFG_WIDE_ARGV: u32 = 97
+pub const EXP_INIT_NARROW_ENV: u32 = 98
+pub const EXP_INIT_WIDE_ENV: u32 = 99
+pub const EXP_GET_INIT_NARROW_ENV: u32 = 100
+pub const EXP_GET_INIT_WIDE_ENV: u32 = 101
+pub const EXP_P_ARGC: u32 = 102
+pub const EXP_P_ARGV: u32 = 103
+pub const EXP_P_WARGV: u32 = 104
+pub const EXP_P_ENVIRON: u32 = 105
+pub const EXP_P_WENVIRON: u32 = 106
+pub const EXP_P_COMMODE: u32 = 107
+pub const EXP_P_FMODE: u32 = 108
+pub const EXP_FMODE: u32 = 109
+pub const EXP_SET_FMODE: u32 = 110
+pub const EXP_GET_FMODE: u32 = 111
+pub const EXP_SETUSERMATHERR: u32 = 112
+pub const EXP_SET_APP_TYPE: u32 = 113
+pub const EXP_U2_SET_APP_TYPE: u32 = 114
+pub const EXP_GETMAINARGS: u32 = 115
+pub const EXP_WGETMAINARGS: u32 = 116
+pub const EXP_CONFIGTHREADLOCALE: u32 = 117
+pub const EXP_SET_INVPARAM: u32 = 118
+pub const EXP_GET_INVPARAM: u32 = 119
+pub const EXP_SET_TLS_INVPARAM: u32 = 120
+pub const EXP_GET_TLS_INVPARAM: u32 = 121
+pub const EXP_CEXIT: u32 = 122
+pub const EXP_C_EXIT: u32 = 123
+pub const EXP_EXIT: u32 = 124
+pub const EXP_U_EXIT: u32 = 125
+pub const EXP_CAP_EXIT: u32 = 126
+pub const EXP_ABORT: u32 = 127
+pub const EXP_TERMINATE: u32 = 128
+pub const EXP_MANGLED_TERMINATE: u32 = 129
+pub const EXP_ERRNO: u32 = 130
+pub const EXP_SET_ERRNO: u32 = 131
+pub const EXP_GET_ERRNO: u32 = 132
+pub const EXP_DOSERRNO: u32 = 133
+pub const EXP_SET_DOSERRNO: u32 = 134
+pub const EXP_GET_DOSERRNO: u32 = 135
+pub const EXP_BEGINTHREADEX: u32 = 136
+
+// EH & setjmp/longjmp (137..145)
+pub const EXP_SETJMP: u32 = 137
+pub const EXP_U_SETJMP: u32 = 138
+pub const EXP_SETJMPEX: u32 = 139
+pub const EXP_LONGJMP: u32 = 140
+pub const EXP_C_SPECIFIC_HANDLER: u32 = 141
+pub const EXP_CXX_FRAME_HANDLER3: u32 = 142
+pub const EXP_CXX_FRAME_HANDLER4: u32 = 143
+pub const EXP_CXX_THROW_EXCEPTION: u32 = 144
+
+/// Number of unique canonical CRT export symbols (`0..CRT_SYMBOL_COUNT`).
+pub const CRT_SYMBOL_COUNT: u32 = 145
+
+/// Ordered catalog of unique CRT exports indexed by export ID.
+pub const CRT_EXPORTS: [CrtExportSpec; 145] = [
+    // Heap
+    CrtExportSpec { name: "malloc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "calloc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "realloc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_recalloc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "free", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_msize", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_aligned_malloc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_aligned_free", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_aligned_realloc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "??2@YAPEAX_K@Z", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "??_U@YAPEAX_K@Z", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "??3@YAXPEAX@Z", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "??3@YAXPEAX_K@Z", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "??_V@YAXPEAX@Z", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "??_V@YAXPEAX_K@Z", dll_mask: DLL_MSVCRT_VCRT },
+    // Memory & strings
+    CrtExportSpec { name: "memcpy", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "memcpy_s", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "memmove", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "memmove_s", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "memset", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "memcmp", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "memchr", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "strlen", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strnlen", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strcpy", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strncpy", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strcat", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strncat", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strcmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strncmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_stricmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_strnicmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strchr", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "strrchr", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "strstr", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "wcslen", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcsnlen", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcscpy", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcsncpy", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcscat", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcsncat", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcscmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcsncmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_wcsicmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_wcsnicmp", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcschr", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "wcsrchr", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "wcsstr", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "atoi", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "atol", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "atoll", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_atoi64", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strtol", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strtoul", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strtoll", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "strtoull", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_strtoi64", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_strtoui64", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "qsort", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "bsearch", dll_mask: DLL_UCRT_MSVCRT },
+    // Stdio & printf (`msvcrt.dll` forwards `__acrt_iob_func` & `__stdio_common_*` via `crt_forwards`)
+    CrtExportSpec { name: "__acrt_iob_func", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "__iob_func", dll_mask: DLL_MASK_MSVCRT },
+    CrtExportSpec { name: "puts", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "fputs", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "fputc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "putc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "putchar", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "fwrite", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "fflush", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "printf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "vprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "fprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "vfprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "sprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "vsprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "snprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_snprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "vsnprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_vsnprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__stdio_common_vfprintf", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "___stdio_common_vfprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__stdio_common_vfprintf_s", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "__stdio_common_vsprintf", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "___stdio_common_vsprintf", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__stdio_common_vsprintf_s", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "___stdio_common_vsprintf_s", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__stdio_common_vsnprintf_s", dll_mask: DLL_MASK_UCRTBASE },
+    // Startup, env, exit, errno, invalid-parameter, threads
+    CrtExportSpec { name: "_initterm", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_initterm_e", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "atexit", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_onexit", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_crt_atexit", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_initialize_onexit_table", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_register_onexit_function", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_execute_onexit_table", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_register_thread_local_exe_atexit_callback", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_configure_narrow_argv", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_configure_wide_argv", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_initialize_narrow_environment", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_initialize_wide_environment", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_get_initial_narrow_environment", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "_get_initial_wide_environment", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "__p___argc", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__p___argv", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__p___wargv", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__p__environ", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__p__wenviron", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__p__commode", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__p__fmode", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_fmode", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_set_fmode", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_get_fmode", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__setusermatherr", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_set_app_type", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "__set_app_type", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__getmainargs", dll_mask: DLL_MASK_MSVCRT },
+    CrtExportSpec { name: "__wgetmainargs", dll_mask: DLL_MASK_MSVCRT },
+    CrtExportSpec { name: "_configthreadlocale", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_set_invalid_parameter_handler", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_get_invalid_parameter_handler", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_set_thread_local_invalid_parameter_handler", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_get_thread_local_invalid_parameter_handler", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_cexit", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_c_exit", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "exit", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_exit", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_Exit", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "abort", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "terminate", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "?terminate@@YAXXZ", dll_mask: DLL_MSVCRT_VCRT },
+    CrtExportSpec { name: "_errno", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_set_errno", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_get_errno", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "__doserrno", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_set_doserrno", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_get_doserrno", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_beginthreadex", dll_mask: DLL_UCRT_MSVCRT },
+    // EH & setjmp/longjmp (`ucrtbase` also serves `api-ms-win-crt-private-l1-1-0.dll`)
+    CrtExportSpec { name: "setjmp", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "_setjmp", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "_setjmpex", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "longjmp", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__C_specific_handler", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__CxxFrameHandler3", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__CxxFrameHandler4", dll_mask: DLL_MASK_VCRUNTIME140_1 },
+    CrtExportSpec { name: "_CxxThrowException", dll_mask: DLL_ALL_CORE },
+]
+
+/// Look up the numeric export ID for a CRT symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..CRT_SYMBOL_COUNT.to_u64() {
+        if CRT_EXPORTS[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up the symbol name for a numeric CRT export ID.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if id >= CRT_SYMBOL_COUNT { return .None }
+    .Some(CRT_EXPORTS[id.to_u64()].name.clone())
+}
+
+/// Count how many `(dll, symbol)` entries `register_exports` inserts for a given `dll_mask` bit.
+pub fn export_count_for_dll_mask(bit: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..CRT_SYMBOL_COUNT.to_u64() {
+        if (CRT_EXPORTS[i].dll_mask & bit) != 0u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Register every CRT export across `ucrtbase.dll`, `msvcrt.dll`,
+/// `vcruntime140.dll`, and `vcruntime140_1.dll` using `stub_va_for(id)`.
+/// Returns the total number of `(dll, symbol)` builtin entries registered.
+/// (`api-ms-win-crt-*` imports resolve to `ucrtbase.dll` automatically through
+/// `DllRegistry.canonical_dll` without inserting duplicate slots.)
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    stub_va_for: u32 -> u64,
+) -> u64 {
+    let registered: u64 = 0
+    for i in 0u64..CRT_SYMBOL_COUNT.to_u64() {
+        let id = i.to_u32()
+        let name = CRT_EXPORTS[i].name.clone()
+        let mask = CRT_EXPORTS[i].dll_mask
+        let va = stub_va_for(id)
+        if (mask & DLL_MASK_UCRTBASE) != 0u8 {
+            reg.register_export(UCRTBASE_DLL_NAME, .Name(name.clone()), .FnPtr(va))
+            registered += 1
+        }
+        if (mask & DLL_MASK_MSVCRT) != 0u8 {
+            reg.register_export(MSVCRT_DLL_NAME, .Name(name.clone()), .FnPtr(va))
+            registered += 1
+        }
+        if (mask & DLL_MASK_VCRUNTIME140) != 0u8 {
+            reg.register_export(VCRUNTIME140_DLL_NAME, .Name(name.clone()), .FnPtr(va))
+            registered += 1
+        }
+        if (mask & DLL_MASK_VCRUNTIME140_1) != 0u8 {
+            reg.register_export(VCRUNTIME140_1_DLL_NAME, .Name(name.clone()), .FnPtr(va))
+            registered += 1
+        }
+    }
+    registered
+}
+
+/// Register every CRT export at consecutive thunk VAs `base_va + id * stride`.
+pub fn register_exports_table(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> u64 {
+    register_exports(mut reg) { id => base_va + id.to_u64() * stride }
+}
+
+priv fn ret_i32(v: i32) -> CrtCallOutcome {
+    .Return(v.cast_unsigned())
+}
+
+/// Dispatch a CRT export by numeric ID (`0..CRT_SYMBOL_COUNT`).
+pub fn dispatch_crt_by_id(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+) -> CrtCallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    CrtAllocator,
+    CrtStdio,
+    CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+} {
+    match id {
+        // Heap
+        EXP_MALLOC | EXP_OP_NEW | EXP_OP_NEW_ARR => .Return64(crt_malloc(mut state, args.rcx))
+        EXP_CALLOC => .Return64(crt_calloc(mut state, args.rcx, args.rdx))
+        EXP_REALLOC => .Return64(crt_realloc(mut state, args.rcx, args.rdx))
+        EXP_RECALLOC => .Return64(crt_recalloc(mut state, args.rcx, args.rdx, args.r8))
+        EXP_FREE | EXP_OP_DELETE | EXP_OP_DELETE_SIZED | EXP_OP_DELETE_ARR | EXP_OP_DELETE_ARR_SIZED => {
+            crt_free(args.rcx)
+            .Return(0)
+        }
+        EXP_MSIZE => .Return64(crt_msize(mut state, args.rcx))
+        EXP_ALIGNED_MALLOC => .Return64(crt_aligned_malloc(mut state, args.rcx, args.rdx))
+        EXP_ALIGNED_FREE => {
+            crt_aligned_free(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_ALIGNED_REALLOC => .Return64(crt_aligned_realloc(mut state, args.rcx, args.rdx, args.r8))
+        // Memory & strings
+        EXP_MEMCPY => .Return64(crt_memcpy(args.rcx, args.rdx, args.r8))
+        EXP_MEMCPY_S => ret_i32(crt_memcpy_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
+        EXP_MEMMOVE => .Return64(crt_memmove(args.rcx, args.rdx, args.r8))
+        EXP_MEMMOVE_S => ret_i32(crt_memmove_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
+        EXP_MEMSET => .Return64(crt_memset(args.rcx, args.i32(1), args.r8))
+        EXP_MEMCMP => ret_i32(crt_memcmp(args.rcx, args.rdx, args.r8))
+        EXP_MEMCHR => .Return64(crt_memchr(args.rcx, args.i32(1), args.r8))
+        EXP_STRLEN => .Return64(crt_strlen(args.rcx))
+        EXP_STRNLEN => .Return64(crt_strnlen(args.rcx, args.rdx))
+        EXP_STRCPY => .Return64(crt_strcpy(args.rcx, args.rdx))
+        EXP_STRNCPY => .Return64(crt_strncpy(args.rcx, args.rdx, args.r8))
+        EXP_STRCAT => .Return64(crt_strcat(args.rcx, args.rdx))
+        EXP_STRNCAT => .Return64(crt_strncat(args.rcx, args.rdx, args.r8))
+        EXP_STRCMP => ret_i32(crt_strcmp(args.rcx, args.rdx))
+        EXP_STRNCMP => ret_i32(crt_strncmp(args.rcx, args.rdx, args.r8))
+        EXP_STRICMP => ret_i32(crt_stricmp(args.rcx, args.rdx))
+        EXP_STRNICMP => ret_i32(crt_strnicmp(args.rcx, args.rdx, args.r8))
+        EXP_STRCHR => .Return64(crt_strchr(args.rcx, args.i32(1)))
+        EXP_STRRCHR => .Return64(crt_strrchr(args.rcx, args.i32(1)))
+        EXP_STRSTR => .Return64(crt_strstr(args.rcx, args.rdx))
+        EXP_WCSLEN => .Return64(crt_wcslen(args.rcx))
+        EXP_WCSNLEN => .Return64(crt_wcsnlen(args.rcx, args.rdx))
+        EXP_WCSCPY => .Return64(crt_wcscpy(args.rcx, args.rdx))
+        EXP_WCSNCPY => .Return64(crt_wcsncpy(args.rcx, args.rdx, args.r8))
+        EXP_WCSCAT => .Return64(crt_wcscat(args.rcx, args.rdx))
+        EXP_WCSNCAT => .Return64(crt_wcsncat(args.rcx, args.rdx, args.r8))
+        EXP_WCSCMP => ret_i32(crt_wcscmp(args.rcx, args.rdx))
+        EXP_WCSNCMP => ret_i32(crt_wcsncmp(args.rcx, args.rdx, args.r8))
+        EXP_WCSICMP => ret_i32(crt_wcsicmp(args.rcx, args.rdx))
+        EXP_WCSNICMP => ret_i32(crt_wcsnicmp(args.rcx, args.rdx, args.r8))
+        EXP_WCSCHR => .Return64(crt_wcschr(args.rcx, args.u16(1)))
+        EXP_WCSRCHR => .Return64(crt_wcsrchr(args.rcx, args.u16(1)))
+        EXP_WCSSTR => .Return64(crt_wcsstr(args.rcx, args.rdx))
+        EXP_ATOI | EXP_ATOL => ret_i32(crt_atoi(args.rcx))
+        EXP_ATOLL | EXP_ATOI64 => .Return64(crt_atoll(args.rcx).cast_unsigned())
+        EXP_STRTOL => ret_i32(crt_strtol(mut state, args.rcx, args.rdx, args.i32(2)))
+        EXP_STRTOUL => .Return(crt_strtoul(mut state, args.rcx, args.rdx, args.i32(2)))
+        EXP_STRTOLL | EXP_STRTOI64 => .Return64(crt_strtoll(mut state, args.rcx, args.rdx, args.i32(2)).cast_unsigned())
+        EXP_STRTOULL | EXP_STRTOUI64 => .Return64(crt_strtoull(mut state, args.rcx, args.rdx, args.i32(2)))
+        EXP_QSORT => {
+            crt_qsort(mut state, args.rcx, args.rdx, args.r8, args.r9)
+            .Return(0)
+        }
+        EXP_BSEARCH => .Return64(crt_bsearch(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4)))
+        // Stdio & printf
+        EXP_ACRT_IOB_FUNC => .Return64(crt_acrt_iob_func(mut state, args.u32(0)))
+        EXP_IOB_FUNC => .Return64(crt_iob_func(state))
+        EXP_PUTS => ret_i32(crt_puts(mut state, args.rcx))
+        EXP_FPUTS => ret_i32(crt_fputs(mut state, args.rcx, args.rdx))
+        EXP_FPUTC | EXP_PUTC => ret_i32(crt_fputc(mut state, args.i32(0), args.rdx))
+        EXP_PUTCHAR => ret_i32(crt_putchar(args.i32(0)))
+        EXP_FWRITE => .Return64(crt_fwrite(mut state, args.rcx, args.rdx, args.r8, args.r9))
+        EXP_FFLUSH => ret_i32(crt_fflush(mut state, args.rcx))
+        EXP_PRINTF => ret_i32(crt_printf(mut state, args))
+        EXP_VPRINTF => {
+            let cur = PrintfArgs.from_va_list(args.rdx)
+            ret_i32(crt_vprintf(mut state, args.rcx, mut cur))
+        }
+        EXP_FPRINTF => ret_i32(crt_fprintf(mut state, args))
+        EXP_VFPRINTF => {
+            let cur = PrintfArgs.from_va_list(args.r8)
+            ret_i32(crt_vfprintf(mut state, args.rcx, args.rdx, mut cur))
+        }
+        EXP_SPRINTF => ret_i32(crt_sprintf(mut state, args))
+        EXP_VSPRINTF => {
+            let cur = PrintfArgs.from_va_list(args.r8)
+            ret_i32(crt_vsprintf(mut state, args.rcx, args.rdx, mut cur))
+        }
+        EXP_SNPRINTF => ret_i32(crt_snprintf(mut state, args, false))
+        EXP_U_SNPRINTF => ret_i32(crt_snprintf(mut state, args, true))
+        EXP_VSNPRINTF => {
+            let cur = PrintfArgs.from_va_list(args.r9)
+            ret_i32(crt_vsnprintf(mut state, args.rcx, args.rdx, args.r8, mut cur, false))
+        }
+        EXP_U_VSNPRINTF => {
+            let cur = PrintfArgs.from_va_list(args.r9)
+            ret_i32(crt_vsnprintf(mut state, args.rcx, args.rdx, args.r8, mut cur, true))
+        }
+        EXP_STDIO_COMMON_VFPRINTF | EXP_STDIO_COMMON_VFPRINTF_3 => ret_i32(crt_stdio_common_vfprintf(
+            mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4),
+        ))
+        EXP_STDIO_COMMON_VFPRINTF_S => ret_i32(crt_stdio_common_vfprintf_s(
+            mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4),
+        ))
+        EXP_STDIO_COMMON_VSPRINTF | EXP_STDIO_COMMON_VSPRINTF_3 => ret_i32(crt_stdio_common_vsprintf(
+            mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), args.arg(5),
+        ))
+        EXP_STDIO_COMMON_VSPRINTF_S | EXP_STDIO_COMMON_VSPRINTF_S_3 => ret_i32(crt_stdio_common_vsprintf_s(
+            mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), args.arg(5),
+        ))
+        EXP_STDIO_COMMON_VSNPRINTF_S => ret_i32(crt_stdio_common_vsnprintf_s(
+            mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), args.arg(5), args.arg(6),
+        ))
+        // Startup, env, exit, errno
+        EXP_INITTERM => {
+            crt_initterm(args.rcx, args.rdx)
+            .Return(0)
+        }
+        EXP_INITTERM_E => ret_i32(crt_initterm_e(args.rcx, args.rdx))
+        EXP_ATEXIT | EXP_CRT_ATEXIT => ret_i32(crt_atexit(mut state, args.rcx))
+        EXP_ONEXIT => .Return64(crt_onexit(mut state, args.rcx))
+        EXP_INIT_ONEXIT_TABLE => ret_i32(crt_initialize_onexit_table(mut state, args.rcx))
+        EXP_REG_ONEXIT_FN => ret_i32(crt_register_onexit_function(mut state, args.rcx, args.rdx))
+        EXP_EXEC_ONEXIT_TABLE => ret_i32(crt_execute_onexit_table(mut state, args.rcx))
+        EXP_REG_TLS_EXE_ATEXIT => {
+            crt_register_thread_local_exe_atexit_callback(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CFG_NARROW_ARGV => ret_i32(crt_configure_narrow_argv(mut state, args.u32(0)))
+        EXP_CFG_WIDE_ARGV => ret_i32(crt_configure_wide_argv(mut state, args.u32(0)))
+        EXP_INIT_NARROW_ENV => ret_i32(crt_initialize_narrow_environment(state))
+        EXP_INIT_WIDE_ENV => ret_i32(crt_initialize_wide_environment(state))
+        EXP_GET_INIT_NARROW_ENV => .Return64(crt_get_initial_narrow_environment(state))
+        EXP_GET_INIT_WIDE_ENV => .Return64(crt_get_initial_wide_environment(state))
+        EXP_P_ARGC => .Return64(crt_p_argc(state))
+        EXP_P_ARGV => .Return64(crt_p_argv(state))
+        EXP_P_WARGV => .Return64(crt_p_wargv(state))
+        EXP_P_ENVIRON => .Return64(crt_p_environ(state))
+        EXP_P_WENVIRON => .Return64(crt_p_wenviron(state))
+        EXP_P_COMMODE => .Return64(crt_p_commode(state))
+        EXP_P_FMODE | EXP_FMODE => .Return64(crt_p_fmode(state))
+        EXP_SET_FMODE => ret_i32(crt_set_fmode(mut state, args.i32(0)))
+        EXP_GET_FMODE => ret_i32(crt_get_fmode(mut state, args.rcx))
+        EXP_SETUSERMATHERR => {
+            crt_setusermatherr(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_SET_APP_TYPE | EXP_U2_SET_APP_TYPE => {
+            crt_set_app_type(mut state, args.u32(0))
+            .Return(0)
+        }
+        EXP_GETMAINARGS => ret_i32(crt_getmainargs(
+            state, args.rcx, args.rdx, args.r8, args.i32(3), args.arg(4),
+        ))
+        EXP_WGETMAINARGS => ret_i32(crt_wgetmainargs(
+            state, args.rcx, args.rdx, args.r8, args.i32(3), args.arg(4),
+        ))
+        EXP_CONFIGTHREADLOCALE => ret_i32(crt_configthreadlocale(mut state, args.i32(0)))
+        EXP_SET_INVPARAM => .Return64(crt_set_invalid_parameter_handler(mut state, args.rcx))
+        EXP_GET_INVPARAM => .Return64(crt_get_invalid_parameter_handler(state))
+        EXP_SET_TLS_INVPARAM => .Return64(crt_set_thread_local_invalid_parameter_handler(mut state, args.rcx))
+        EXP_GET_TLS_INVPARAM => .Return64(crt_get_thread_local_invalid_parameter_handler(state))
+        EXP_CEXIT => {
+            crt_cexit(mut state)
+            .Return(0)
+        }
+        EXP_C_EXIT => {
+            crt_c_exit(mut state)
+            .Return(0)
+        }
+        EXP_EXIT => crt_exit(mut state, args.i32(0))
+        EXP_U_EXIT | EXP_CAP_EXIT => crt_exit_immediate(mut state, args.i32(0))
+        EXP_ABORT => crt_abort(mut state)
+        EXP_TERMINATE | EXP_MANGLED_TERMINATE => crt_terminate(mut state)
+        EXP_ERRNO => .Return64(crt_errno(mut state))
+        EXP_SET_ERRNO => ret_i32(crt_set_errno(mut state, args.i32(0)))
+        EXP_GET_ERRNO => ret_i32(crt_get_errno(mut state, args.rcx))
+        EXP_DOSERRNO => .Return64(crt_doserrno(mut state))
+        EXP_SET_DOSERRNO => ret_i32(crt_set_doserrno(mut state, args.u32(0)))
+        EXP_GET_DOSERRNO => ret_i32(crt_get_doserrno(mut state, args.rcx))
+        EXP_BEGINTHREADEX => .Return64(crt_beginthreadex(
+            mut state, args.rcx, args.u32(1), args.r8, args.r9, args.u32(4), args.arg(5),
+        ))
+        // EH & setjmp/longjmp
+        EXP_SETJMP | EXP_U_SETJMP | EXP_SETJMPEX => ret_i32(crt_setjmp(args.rcx, args.rdx))
+        EXP_LONGJMP => crt_longjmp(args.rcx, args.i32(1))
+        EXP_C_SPECIFIC_HANDLER => crt_c_specific_handler(
+            state, args.rcx, args.rdx, args.r8, args.r9,
+        )
+        EXP_CXX_FRAME_HANDLER3 => crt_cxx_frame_handler3()
+        EXP_CXX_FRAME_HANDLER4 => crt_cxx_frame_handler4(args.rcx, args.rdx, args.r8, args.r9)
+        EXP_CXX_THROW_EXCEPTION => crt_cxx_throw_exception(args.rcx, args.rdx)
+        _ => .Unimplemented
+    }
+}
+
+/// Dispatch a CRT export by symbol name.
+pub fn dispatch_crt(
+    mut state: CrtState,
+    name: str,
+    args: Win64Args,
+) -> CrtCallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    CrtAllocator,
+    CrtStdio,
+    CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+} {
+    let .Some(id) = export_id_by_name(name) else { return .Unimplemented }
+    dispatch_crt_by_id(mut state, id, args)
+}
+
+/// Convenience dispatcher taking raw `x86_interp.InterpStop.HostCall` registers
+/// (`5th arg = [rsp + 0x20]`).
+pub fn dispatch_crt_host_call(
+    mut state: CrtState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> CrtCallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    CrtAllocator,
+    CrtStdio,
+    CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+} {
+    dispatch_crt(mut state, name, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

@@ -1,0 +1,229 @@
+/// Clean-room CRT heap routines (`malloc`, `calloc`, `realloc`, `_recalloc`,
+/// `free`, `_msize`, `_aligned_malloc`, `_aligned_free`, `_aligned_realloc`,
+/// and MSVC C++ `operator new` / `delete` / `new[]` / `delete[]`) delegating
+/// to the decoupled `CrtAllocator` service.
+namespace win32_crt
+
+/// Minimum alignment enforced for `_aligned_malloc` (Win64 ABI 16-byte baseline).
+priv const MIN_ALIGNED_ALLOC: u64 = 16
+/// Upper cap on `_aligned_malloc` alignment (1 GiB).
+priv const MAX_ALIGNED_ALLOC: u64 = 1 << 30
+
+/// Tracking record for a live `_aligned_malloc` allocation (prevents reading
+/// header bytes from untrusted/forged guest pointers during `_aligned_free`).
+@derive(Copy, Eq, Show)
+priv struct AlignedBlock {
+    raw_ptr: u64
+    requested_size: u64
+    alignment: u64
+}
+
+priv fn is_power_of_two(v: u64) -> bool {
+    v != 0 && (v & (v - 1)) == 0
+}
+
+/// C11 / UCRT `malloc(size)`.
+/// Returns a valid non-null 16-byte-aligned pointer for `size == 0` when the
+/// allocator supports it; returns `0` and sets `errno = ENOMEM` on failure.
+pub fn crt_malloc(
+    mut state: CrtState,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let ptr = CrtAllocator.alloc(size, false)
+    if ptr == 0 {
+        let _ = crt_set_errno(mut state, ENOMEM)
+    }
+    ptr
+}
+
+/// C11 / UCRT `calloc(num, size)` with overflow-checked `num * size` and zero-fill.
+pub fn crt_calloc(
+    mut state: CrtState,
+    num: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let .Some(total) = checked_mul64(num, size) else {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    let ptr = CrtAllocator.alloc(total, true)
+    if ptr == 0 {
+        let _ = crt_set_errno(mut state, ENOMEM)
+    }
+    ptr
+}
+
+/// C11 / UCRT `realloc(ptr, new_size)`.
+/// - `ptr == 0` behaves as `malloc(new_size)`.
+/// - `new_size == 0` frees `ptr` and returns `0` (matching MSVC UCRT semantics).
+/// - On failure returns `0`, sets `errno = ENOMEM`, and leaves `ptr` intact.
+pub fn crt_realloc(
+    mut state: CrtState,
+    ptr: u64,
+    new_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if ptr == 0 {
+        return crt_malloc(mut state, new_size)
+    }
+    if new_size == 0 {
+        let _ = CrtAllocator.free(ptr)
+        return 0
+    }
+    let out = CrtAllocator.realloc(ptr, new_size)
+    if out == 0 {
+        let _ = crt_set_errno(mut state, ENOMEM)
+    }
+    out
+}
+
+/// MSVC `_recalloc(ptr, num, size)`: overflow-checked `realloc` zero-filling grown bytes.
+pub fn crt_recalloc(
+    mut state: CrtState,
+    ptr: u64,
+    num: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let .Some(total) = checked_mul64(num, size) else {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    if ptr == 0 {
+        return crt_calloc(mut state, num, size)
+    }
+    if total == 0 {
+        let _ = CrtAllocator.free(ptr)
+        return 0
+    }
+    let old_size = CrtAllocator.size(ptr) ?? 0
+    let out = CrtAllocator.realloc(ptr, total)
+    if out == 0 {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    if total > old_size {
+        if checked_add64(out, old_size) is .Some(tail) {
+            port_guest_mem.GuestMemSys.zero(tail, total - old_size)
+        }
+    }
+    out
+}
+
+/// C11 / UCRT `free(ptr)` (`ptr == 0` is a no-op).
+pub fn crt_free(ptr: u64) needs { CrtAllocator } {
+    if ptr == 0 { return }
+    let _ = CrtAllocator.free(ptr)
+}
+
+/// MSVC `_msize(ptr)`. Returns `u64.MAX` (`(size_t)-1`) and sets `errno = EINVAL`
+/// if `ptr` is null or not a live allocation.
+pub fn crt_msize(
+    mut state: CrtState,
+    ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if ptr == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return std.u64.MAX
+    }
+    match CrtAllocator.size(ptr) {
+        .Some(sz) => sz
+        .None => {
+            let _ = crt_set_errno(mut state, EINVAL)
+            std.u64.MAX
+        }
+    }
+}
+
+/// MSVC `_aligned_malloc(size, alignment)`.
+/// Rejects zero, non-power-of-two, or oversized alignments with `errno = EINVAL`.
+pub fn crt_aligned_malloc(
+    mut state: CrtState,
+    size: u64,
+    alignment: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if !is_power_of_two(alignment) || alignment > MAX_ALIGNED_ALLOC {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    let eff_align = std.num.max(alignment, MIN_ALIGNED_ALLOC)
+    let payload = if size == 0 { 1 } else { size }
+    let .Some(total) = checked_add64(payload, eff_align - 1) else {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    let raw = CrtAllocator.alloc(total, false)
+    if raw == 0 {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    let .Some(aligned) = align_up64(raw, eff_align) else {
+        let _ = CrtAllocator.free(raw)
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    state.aligned_blocks.insert(aligned, AlignedBlock {
+        raw_ptr: raw
+        requested_size: size
+        alignment: eff_align
+    })
+    aligned
+}
+
+/// MSVC `_aligned_free(ptr)` (`ptr == 0` is a no-op).
+pub fn crt_aligned_free(
+    mut state: CrtState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if ptr == 0 { return }
+    let .Some(blk) = state.aligned_blocks.remove(ptr) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    let _ = CrtAllocator.free(blk.raw_ptr)
+}
+
+/// MSVC `_aligned_realloc(ptr, size, alignment)`.
+pub fn crt_aligned_realloc(
+    mut state: CrtState,
+    ptr: u64,
+    size: u64,
+    alignment: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if !is_power_of_two(alignment) || alignment > MAX_ALIGNED_ALLOC {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    if ptr == 0 {
+        return crt_aligned_malloc(mut state, size, alignment)
+    }
+    if size == 0 {
+        crt_aligned_free(mut state, ptr)
+        return 0
+    }
+    let .Some(old_blk) = state.aligned_blocks.get_cloned(ptr) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    let new_ptr = crt_aligned_malloc(mut state, size, alignment)
+    if new_ptr == 0 {
+        return 0
+    }
+    let copy_len = std.num.min(old_blk.requested_size, size)
+    if copy_len > 0 {
+        port_guest_mem.GuestMemSys.copy(new_ptr, ptr, copy_len)
+    }
+    crt_aligned_free(mut state, ptr)
+    new_ptr
+}
+
+/// MSVC `operator new` (`??2@YAPEAX_K@Z`) and `operator new[]` (`??_U@YAPEAX_K@Z`).
+pub fn crt_operator_new(
+    mut state: CrtState,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    crt_malloc(mut state, size)
+}
+
+/// MSVC `operator delete` (`??3@YAXPEAX@Z`, `??3@YAXPEAX_K@Z`) and `delete[]`.
+pub fn crt_operator_delete(ptr: u64) needs { CrtAllocator } {
+    crt_free(ptr)
+}
