@@ -209,12 +209,16 @@ pub struct JitOptions {
     pub ro_base: u64 = 0u64
     /// Exclusive upper bound of the optional read-only guest address range.
     pub ro_end: u64 = 0u64
+    /// Route indirect `jmp`/`call`/`ret` and direct `call` RAS push through a
+    /// shared per-bank `StubBank` when compiled via `compile_block_outcome_with_stubs`
+    /// (standalone `compile_block_outcome` without a `StubBank` keeps self-contained exits).
+    pub use_stubs: bool = false
 }
 
 /// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `stack_tso` enabled,
 /// `last_bits` tracked, exact x86 NaN propagation enabled, patchable chaining
-/// slots enabled, empty read-only range, and `hw_fpcr`/`gs_teb` disabled
-/// (standalone callers keep default bailout contracts).
+/// slots enabled, empty read-only range, and `hw_fpcr`/`gs_teb`/`use_stubs`
+/// disabled (standalone callers keep default bailout contracts).
 pub fn JitOptions.default() -> JitOptions {
     JitOptions {
         max_insns: DEFAULT_MAX_BLOCK_INSNS
@@ -228,12 +232,13 @@ pub fn JitOptions.default() -> JitOptions {
         stack_tso: true
         ro_base: 0u64
         ro_end: 0u64
+        use_stubs: false
     }
 }
 
 /// Performance-tuned `JitOptions` for runtime/AOT execution: preserves general
-/// `tso`, `emit_chain_slots`, `hw_fpcr = true`, and `gs_teb = true`, while
-/// disabling `track_last_bits`, `exact_nan`, and `stack_tso`.
+/// `tso`, `emit_chain_slots`, `hw_fpcr = true`, `gs_teb = true`, and
+/// `use_stubs = true`, while disabling `track_last_bits`, `exact_nan`, and `stack_tso`.
 pub fn JitOptions.new_tuned() -> JitOptions {
     JitOptions {
         max_insns: DEFAULT_MAX_BLOCK_INSNS
@@ -247,6 +252,7 @@ pub fn JitOptions.new_tuned() -> JitOptions {
         stack_tso: false
         ro_base: 0u64
         ro_end: 0u64
+        use_stubs: true
     }
 }
 
@@ -353,6 +359,21 @@ pub struct CompiledBlockWithMeta {
 /// Outcome of `compile_block_outcome_with_meta`.
 pub enum CompileMetaOutcome {
     Compiled(CompiledBlockWithMeta)
+    Bailout { at_rip: u64, reason: BailoutReason }
+}
+
+/// Compiled block accompanied by patchable shared-stub branch sites and metadata.
+@derive(Eq)
+pub struct CompiledStubBlock {
+    pub block: CompiledBlock
+    pub stub_sites: Vec<StubPatchSite>
+    pub is_guarded_indirect_call: bool
+    pub bail_kinds: Vec<RuntimeBailKind>
+}
+
+/// Outcome of `compile_block_outcome_with_stubs`.
+pub enum CompileStubOutcome {
+    Compiled(CompiledStubBlock)
     Bailout { at_rip: u64, reason: BailoutReason }
 }
 
@@ -580,6 +601,34 @@ pub fn compile_block_outcome_with_meta(
     opts: JitOptions,
     exit_live_flags: u8,
 ) -> CompileMetaOutcome fails { JitError } {
+    match move compile_block_outcome_impl(insns, opts, exit_live_flags, StubCompileOptions.default())? {
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+        .Compiled(sb) => .Compiled(CompiledBlockWithMeta {
+            block: move sb.block
+            bail_kinds: move sb.bail_kinds
+        })
+    }
+}
+
+/// Like `compile_block_outcome_with_meta`, additionally emitting compact shared-stub
+/// control transfers and shadow RAS hooks according to `stub_opts` when
+/// `opts.use_stubs` is `true` (otherwise falls back to `StubEmitMode.None`).
+pub fn compile_block_outcome_with_stubs(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+) -> CompileStubOutcome fails { JitError } {
+    let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
+    compile_block_outcome_impl(insns, opts, exit_live_flags, eff_stub)?
+}
+
+priv fn compile_block_outcome_impl(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+) -> CompileStubOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
@@ -594,6 +643,7 @@ pub fn compile_block_outcome_with_meta(
         let entry_rip = cur_slice[0u64].ip
         let live = compute_block_liveness(cur_slice, opts, exit_mask)
         let em = emitter_new(entry_rip, opts)
+        em.stub_opts = stub_opts
         emit_prologue(mut em)
 
         let count: u32 = 0u32
@@ -707,8 +757,15 @@ pub fn compile_block_outcome_with_meta(
         }
 
         emit_epilogue_and_patch(mut em, count)
+        let stub_sites = std.mem.replace(mut em.stub_sites, [])
+        let is_guarded = em.has_guarded_ind_call
         let meta = em.finish_block(guest_bytes, count, exit_reason, next_rip, branch_target)?
-        return .Compiled(move meta)
+        return .Compiled(CompiledStubBlock {
+            block: move meta.block
+            stub_sites: move stub_sites
+            is_guarded_indirect_call: is_guarded
+            bail_kinds: move meta.bail_kinds
+        })
     }
 }
 
@@ -749,6 +806,72 @@ pub fn emit_block_to_arena(
     } catch {
         x86_exec.ExecError.AssemblerOverflow => fail .AssemblerOverflow
         e => fail .Exec(e)
+    }
+    block.host_addr = addr
+    block.host_bytes = (n * 4u64).to_u32()
+    addr
+}
+
+/// Emit `block` into `arena` under strict W^X, resolving every `StubPatchSite`
+/// as a single direct ARM64 `B` targeting `bank` against the exact placement VA
+/// (leaving `block.aot_words` untouched).
+///
+/// Fails with `JitError.BranchOutOfRange` (without advancing `arena`'s cursor or
+/// writing executable memory) if any stub site exceeds `±128 MiB` of `bank` or
+/// `bank` is empty; callers should emit a fresh `StubBank` into the new slab or
+/// recompile with `StubEmitMode.Indirect`.
+pub fn emit_block_with_stubs(
+    mut block: CompiledBlock,
+    stub_sites: [StubPatchSite],
+    bank: StubBank,
+    mut arena: x86_exec.JitArena,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if stub_sites.is_empty() {
+        return emit_block_to_arena(mut block, mut arena)?
+    }
+    let n = block.aot_words.len()
+    if n == 0u64 {
+        fail .EmptyBlock
+    }
+    if n > (std.u32.MAX / 4u32).to_u64() {
+        fail .AssemblerOverflow
+    }
+    if !bank.is_valid() {
+        fail .BranchOutOfRange
+    }
+    let patch_err: Option<JitError> = .None
+    let addr = try {
+        arena.build_a64(n) { mut asm =>
+            let base = asm.vbase()
+            let patched: Vec<u32> = Vec.with_capacity(n)
+            for w in block.aot_words {
+                patched.push(w)
+            }
+            for site in stub_sites {
+                let off = site.word_offset.to_u64()
+                if off >= n {
+                    patch_err = .Some(.InvalidLinkIndex)
+                    return
+                }
+                let target = bank.addr_for(site.kind)
+                let .Some(bword) = encode_chain_branch(base + off * 4u64, target) else {
+                    patch_err = .Some(.BranchOutOfRange)
+                    return
+                }
+                patched[off] = bword
+            }
+            for w in patched {
+                asm.emit(w)
+            }
+        }?
+    } catch {
+        x86_exec.ExecError.AssemblerOverflow => fail .AssemblerOverflow
+        e => {
+            if patch_err is .Some(je) {
+                fail je
+            }
+            fail .Exec(e)
+        }
     }
     block.host_addr = addr
     block.host_bytes = (n * 4u64).to_u32()

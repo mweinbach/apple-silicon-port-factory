@@ -934,7 +934,11 @@ test "parity ext bitmanip and branchless cmovcc jit hits and ext mode toggle" {
             assert rz is .Returned { rax: 0x0000_0000_1234_5678u64, .. }
             assert state_is_ext_block(obs, p_cmov32 + 3u64)
             assert state_is_ext_block(obs, p_pop)
-            assert state_is_ext_block(obs, p_mix + 3u64)
+            // Unified `x86_jit` compiles `popcnt` inline without splitting `p_mix` at `+3`
+            // (splitting only before `cmovne` at `+10`).
+            assert obs.contains_block(p_mix)
+            assert !obs.contains_block(p_mix + 3u64)
+            assert state_is_ext_block(obs, p_mix + 10u64)
 
             let es = obs.ext_stats()
             assert es.ext_blocks_compiled >= 10u64
@@ -942,7 +946,8 @@ test "parity ext bitmanip and branchless cmovcc jit hits and ext mode toggle" {
             assert es.ext_cached_blocks >= 10u64
         }
 
-        // `ExtMode.Disabled` compiles zero ext blocks and falls back cleanly on `popcnt`.
+        // `ExtMode.Disabled` compiles zero ext blocks; unified `x86_jit` now compiles
+        // `popcnt` natively with zero bailouts and zero interpreter instructions.
         let st_off = JitExecState.with_ext(x86_jit.JitRunConfig.default(), .Enabled, .Disabled)
         let obs_off = st_off.share()
         defer { obs_off.destroy() }
@@ -953,7 +958,9 @@ test "parity ext bitmanip and branchless cmovcc jit hits and ext mode toggle" {
             cpu.write_gpr(.RSP, rsp_top)
             let r = eng_off.call_guest_jit_no_hooks(mut cpu, code_pg + 0x20u64, x86_exec.GuestArgs.regs(0xF0F0u64, 0u64, 0u64, 0u64), 16u64)?
             assert r is .Returned { rax: 8u64, .. }
-            assert eng_off.last_jit_stats().bailouts == 1u64
+            assert eng_off.last_jit_stats().bailouts == 0u64
+            assert eng_off.last_jit_stats().interp_insns == 0u64
+            assert eng_off.last_jit_stats().jit_insns == 2u64
             assert obs_off.ext_stats().ext_blocks_compiled == 0u64
         }
     }
@@ -2704,5 +2711,508 @@ test "probe_tab invalidate retirement atomic slot and defer_publish" {
         assert tbl2.probe_tab_ptr() == 0u64
         assert tbl2.retired_count() == 0u64
         tbl2.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Phase 1B: shared per-bank stubs, 64 KiB RAS/IC, W6-H3, and `AOT_PROBE`
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn emit_rel32_call(mut out: Vec<u8>, cur_va: u64, target_va: u64) {
+    out.push(0xE8u8)
+    let rel = std.u64.wrapping_sub(target_va, cur_va + 5u64).to_u32()
+    push_u32_le(mut out, rel)
+}
+
+test "phase 1b stubs deep recursion 10 caller helper and indirect jmp switch" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let stack_len: u64 = 128u64 * 1024u64
+        let stack_pg = port_guest_mem.vm_alloc(0u64, stack_len, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = (stack_pg + stack_len - 0x80u64) & (std.u64.MAX ^ 15u64)
+
+        // 1. Recursive counter `rec(rcx) -> rcx`:
+        //    `test rcx, rcx (3); je +11 (2); dec rcx (3); call -13 (5); inc eax (2); ret (1); xor eax, eax (2); ret (1)`
+        let p_rec = code_pg + 0x00u64
+        let rec_bytes: Vec<u8> = [
+            0x48u8, 0x85u8, 0xC9u8,
+            0x74u8, 0x0Bu8,
+            0x48u8, 0xFFu8, 0xC9u8,
+            0xE8u8, 0xF3u8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0xFFu8, 0xC0u8,
+            0xC3u8,
+            0x31u8, 0xC0u8,
+            0xC3u8,
+        ]
+        port_guest_mem.write_from(p_rec, rec_bytes.view_of())?
+
+        // 2. 10-caller helper (previously thrashed 4-way IC!):
+        //    `helper`: `add eax, 7 (3); ret (1)`
+        //    `callers`: `xor eax, eax (2); 10x call helper (50); dec rcx (3); jnz -53 (2); ret (1)`
+        let p_helper = code_pg + 0x40u64
+        port_guest_mem.write_from(p_helper, [0x83u8, 0xC0u8, 0x07u8, 0xC3u8])?
+        let p_callers = code_pg + 0x100u64
+        let cb: Vec<u8> = [0x31u8, 0xC0u8]
+        for _ in 0u64..10u64 {
+            let cur = p_callers + cb.len()
+            emit_rel32_call(mut cb, cur, p_helper)
+        }
+        cb.push(0x48u8)
+        cb.push(0xFFu8)
+        cb.push(0xC9u8)
+        cb.push(0x75u8)
+        cb.push(0xC9u8) // -55 -> back to first `call helper` (`p_callers + 2`)
+        cb.push(0xC3u8)
+        port_guest_mem.write_from(p_callers, cb.view_of())?
+
+        // 3. 8-target indirect `jmp [rdx + rax*8]` switch inside a loop (`rcx` iterations):
+        //    `xor eax, eax (2); xor r8d, r8d (3);`
+        //    loop (`+5`): `mov r9, rax (3); and r9d, 7 (4); jmp [rdx + r9*8] (4)`
+        //    each arm `k` (`0..8`): `add r8d, k+1 (4); jmp done`
+        //    `done`: `inc rax (3); dec rcx (3); jnz loop; mov rax, r8 (3); ret (1)`
+        let p_sw = code_pg + 0x200u64
+        let p_sw_done = code_pg + 0x280u64
+        let sw_head: Vec<u8> = [
+            0x31u8, 0xC0u8,
+            0x45u8, 0x31u8, 0xC0u8,
+            0x49u8, 0x89u8, 0xC1u8,
+            0x41u8, 0x83u8, 0xE1u8, 0x07u8,
+            0x42u8, 0xFFu8, 0x24u8, 0xCAu8, // jmp qword [rdx + r9*8]
+        ]
+        port_guest_mem.write_from(p_sw, sw_head.view_of())?
+        for k in 0u64..8u64 {
+            let arm = code_pg + 0x300u64 + k * 0x10u64
+            port_guest_mem.wr_u64(data_pg + k * 8u64, arm)?
+            let ab: Vec<u8> = [0x41u8, 0x83u8, 0xC0u8, (k + 1u64).to_u8(), 0xE9u8]
+            let rel = std.u64.wrapping_sub(p_sw_done, arm + 9u64).to_u32()
+            push_u32_le(mut ab, rel)
+            port_guest_mem.write_from(arm, ab.view_of())?
+        }
+        let sw_done: Vec<u8> = [0x48u8, 0xFFu8, 0xC0u8, 0x48u8, 0xFFu8, 0xC9u8, 0x0Fu8, 0x85u8]
+        let loop_rel = std.u64.wrapping_sub(p_sw + 5u64, p_sw_done + 12u64).to_u32()
+        push_u32_le(mut sw_done, loop_rel)
+        sw_done.push(0x4Cu8)
+        sw_done.push(0x89u8)
+        sw_done.push(0xC0u8)
+        sw_done.push(0xC3u8)
+        port_guest_mem.write_from(p_sw_done, sw_done.view_of())?
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+        let st = JitExecState.new_tuned(0u32, 2048u32)
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            // Recursion depth 200 (parity + warm `blocks_entered == 1`).
+            let ci = x86_cpu.Cpu.new()
+            let cj = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            cj.write_gpr(.RSP, rsp_top)
+            let ri = eng_i.call_guest_no_hooks(mut ci, p_rec, x86_exec.GuestArgs.regs(200u64, 0u64, 0u64, 0u64), 10_000u64)?
+            let _ = eng_j.call_guest_jit_no_hooks(mut cj, p_rec, x86_exec.GuestArgs.regs(200u64, 0u64, 0u64, 0u64), 10_000u64)?
+            assert !state_ic_table_allocated(obs)
+            let (rt_alloc, bank_cnt, _) = state_stub_info_for_test(obs)
+            assert rt_alloc && bank_cnt >= 1u64
+            assert cj.jx.table == 0u64
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let rj = eng_j.call_guest_jit_no_hooks(mut cj, p_rec, x86_exec.GuestArgs.regs(200u64, 0u64, 0u64, 0u64), 10_000u64)?
+            assert ri == rj
+            assert rj is .Returned { rax: 200u64, .. }
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+            assert eng_j.last_jit_stats().bailouts == 0u64
+
+            // Deep recursion depth 4200 (wraps the 4096-entry RAS ring without leaking ARM64 `sp`!).
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let rd = eng_j.call_guest_jit_no_hooks(mut cj, p_rec, x86_exec.GuestArgs.regs(4200u64, 0u64, 0u64, 0u64), 100_000u64)?
+            assert rd is .Returned { rax: 4200u64, .. }
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+            assert cj.read_gpr(.RSP) == rsp_top
+            assert cj.jx.table == 0u64
+
+            // 10-caller helper (5 iterations = 50 calls): zero thrash, `blocks_entered == 1`.
+            ci.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            let rci = eng_i.call_guest_no_hooks(mut ci, p_callers, x86_exec.GuestArgs.regs(5u64, 0u64, 0u64, 0u64), 10_000u64)?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let _ = eng_j.call_guest_jit_no_hooks(mut cj, p_callers, x86_exec.GuestArgs.regs(5u64, 0u64, 0u64, 0u64), 10_000u64)?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let rcj = eng_j.call_guest_jit_no_hooks(mut cj, p_callers, x86_exec.GuestArgs.regs(5u64, 0u64, 0u64, 0u64), 10_000u64)?
+            assert rci == rcj && rcj is .Returned { rax: 350u64, .. }
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+
+            // 8-target indirect `jmp` switch (24 iterations = 3 full cycles; sum 1..=8 = 36 -> 108).
+            ci.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            let rwi = eng_i.call_guest_no_hooks(mut ci, p_sw, x86_exec.GuestArgs.regs(24u64, data_pg, 0u64, 0u64), 10_000u64)?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let _ = eng_j.call_guest_jit_no_hooks(mut cj, p_sw, x86_exec.GuestArgs.regs(24u64, data_pg, 0u64, 0u64), 10_000u64)?
+            cj.reset()
+            cj.write_gpr(.RSP, rsp_top)
+            let rwj = eng_j.call_guest_jit_no_hooks(mut cj, p_sw, x86_exec.GuestArgs.regs(24u64, data_pg, 0u64, 0u64), 10_000u64)?
+            assert rwi == rwj && rwj is .Returned { rax: 108u64, .. }
+            assert eng_j.last_jit_stats().blocks_entered == 1u64
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+
+            eng_j.destroy_jit()?
+            assert !state_stub_info_for_test(obs).0
+            assert state_stub_info_for_test(obs).1 == 0u64
+        }
+    }
+}
+
+test "phase 1b stubs indirect call w6 h3 hostcall and invalidation" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+        let hook_va: u64 = 0x7FFE_0030_0000u64
+        let canary: u64 = 0xA5A5_5A5A_C3C3_3C3Cu64
+
+        // `caller`: `sub rsp, 0x20 (4); mov rax, rcx (3); call rax (2); add eax, 10 (3); add rsp, 0x20 (4); ret (1)`
+        let caller = code_pg
+        let call_rip_va = caller + 7u64
+        let after_call = caller + 9u64
+        port_guest_mem.write_from(caller, [
+            0x48u8, 0x83u8, 0xECu8, 0x20u8,
+            0x48u8, 0x89u8, 0xC8u8,
+            0xFFu8, 0xD0u8,
+            0x83u8, 0xC0u8, 0x0Au8,
+            0x48u8, 0x83u8, 0xC4u8, 0x20u8,
+            0xC3u8,
+        ])?
+        let g1 = code_pg + 0x40u64
+        let g2 = code_pg + 0x60u64
+        let g3 = code_pg + 0x80u64
+        port_guest_mem.write_from(g1, [0xB8u8, 11u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        port_guest_mem.write_from(g2, [0xB8u8, 22u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        port_guest_mem.write_from(g3, [0xB8u8, 33u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+        let st = JitExecState.new_tuned(0u32, 2048u32)
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            let _ = eng.hooks.register(hook_va, "t.dll", "h", x86_exec.HOOK_FLAG_NONE)?
+
+            // Warm 3 polymorphic targets (overflows 2-way IC, served from 2-way `jit_table`!).
+            for pair in [(g1, 21u64), (g2, 32u64), (g3, 43u64)] {
+                let c = x86_cpu.Cpu.new()
+                c.write_gpr(.RSP, rsp_top)
+                let _ = eng.call_guest_jit(mut c, caller, x86_exec.GuestArgs.regs(pair.0, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+            }
+            for pair in [(g1, 21u64), (g2, 32u64), (g3, 43u64)] {
+                let c = x86_cpu.Cpu.new()
+                c.write_gpr(.RSP, rsp_top)
+                let r = eng.call_guest_jit(mut c, caller, x86_exec.GuestArgs.regs(pair.0, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+                assert r is .Returned { rax, .. } && rax == pair.1
+                assert eng.last_jit_stats().blocks_entered == 1u64
+                assert eng.last_jit_stats().interp_insns == 0u64
+                assert c.jx.table == 0u64
+            }
+
+            // Call `hook_va` through the same warmed `call rax`: `[RSP - 8]` canary untouched!
+            let canary_addr = rsp_top - 0x48u64 - 8u64
+            port_guest_mem.wr_u64(canary_addr, canary)?
+            let ch = x86_cpu.Cpu.new()
+            ch.write_gpr(.RSP, rsp_top)
+            let saw = false
+            let rh = eng.call_guest_jit(mut ch, caller, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 64u64) { call, mut cpu =>
+                assert call.target_va == hook_va
+                assert call.call_rip == call_rip_va
+                let below = (try port_guest_mem.rd_u64(cpu.read_gpr(.RSP) - 8u64)).unwrap_or(0u64)
+                assert below == canary
+                saw = true
+                .Return { rax: 500u64 }
+            }?
+            assert saw && rh is .Returned { rax: 510u64, .. }
+            assert port_guest_mem.rd_u64(canary_addr)? == canary
+
+            // `invalidate_code_range_jit` evicts `g1` and `after_call` from RAS/`jit_table`/`ic_table`.
+            port_guest_mem.wr_u8(g1 + 1u64, 70u8)?
+            port_guest_mem.wr_u8(after_call + 2u64, 5u8)?
+            let _ = eng.invalidate_code_range_jit(g1, 6u64)?
+            let _ = eng.invalidate_code_range_jit(after_call, 3u64)?
+            let ci = x86_cpu.Cpu.new()
+            ci.write_gpr(.RSP, rsp_top)
+            let ri = eng.call_guest_jit(mut ci, caller, x86_exec.GuestArgs.regs(g1, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+            assert ri is .Returned { rax: 75u64, .. }
+
+            // `g2` still works and stays inside JIT after `jit_table` repopulation on first hit.
+            ci.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit(mut ci, caller, x86_exec.GuestArgs.regs(g2, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+            ci.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            let r2 = eng.call_guest_jit(mut ci, caller, x86_exec.GuestArgs.regs(g2, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+            assert r2 is .Returned { rax: 27u64, .. }
+            assert eng.last_jit_stats().blocks_entered == 1u64
+
+            // Registering a hook on `g2` wipes `stub_rt` + cache and preserves `[RSP - 8]`.
+            let _ = eng.hooks.register(g2, "t.dll", "h2", x86_exec.HOOK_FLAG_NONE)?
+            port_guest_mem.wr_u64(canary_addr, canary)?
+            ci.reset()
+            ci.write_gpr(.RSP, rsp_top)
+            let r2h = eng.call_guest_jit(mut ci, caller, x86_exec.GuestArgs.regs(g2, 0u64, 0u64, 0u64), 64u64) { call, mut cpu =>
+                assert call.target_va == g2
+                let below = (try port_guest_mem.rd_u64(cpu.read_gpr(.RSP) - 8u64)).unwrap_or(0u64)
+                assert below == canary
+                .Return { rax: 900u64 }
+            }?
+            assert r2h is .Returned { rax: 905u64, .. }
+
+            // Exit `JitRunnerLive` via `close()` (without `destroy_jit()`) -> `stub_rt` must still be freed!
+            eng.close()?
+        }
+        assert !state_stub_info_for_test(obs).0
+
+        // `ic_capacity == 0` under `new_tuned` still uses guarded `stub_probe_only` + `jit_table` + RAS safely.
+        let st0 = JitExecState.new_tuned(0u32, 0u32)
+        let obs0 = st0.share()
+        defer { obs0.destroy() }
+        provide { JitRunnerLive(move st0) } {
+            let eng0 = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng0.destroy_jit() }
+            let _ = eng0.hooks.register(hook_va, "t.dll", "h", x86_exec.HOOK_FLAG_NONE)?
+            let c0 = x86_cpu.Cpu.new()
+            c0.write_gpr(.RSP, rsp_top)
+            let _ = eng0.call_guest_jit(mut c0, caller, x86_exec.GuestArgs.regs(g3, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+            c0.reset()
+            c0.write_gpr(.RSP, rsp_top)
+            let r3 = eng0.call_guest_jit(mut c0, caller, x86_exec.GuestArgs.regs(g3, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+            assert r3 is .Returned { rax: 38u64, .. } && eng0.last_jit_stats().blocks_entered == 1u64
+            let canary_addr = rsp_top - 0x48u64 - 8u64
+            port_guest_mem.wr_u64(canary_addr, canary)?
+            c0.reset()
+            c0.write_gpr(.RSP, rsp_top)
+            let rh0 = eng0.call_guest_jit(mut c0, caller, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 64u64) { call, mut _cpu =>
+                assert call.target_va == hook_va
+                .Return { rax: 400u64 }
+            }?
+            assert rh0 is .Returned { rax: 405u64, .. } && port_guest_mem.rd_u64(canary_addr)? == canary
+        }
+    }
+}
+
+test "phase 1b stubs aot probe cross jit aot chaining and aot only toggle" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let aot_arena = x86_exec.JitArena.with_default_size()?
+        defer {
+            let _ = try aot_arena.destroy()
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = (stack_pg + stack_len - 0x80u64) & (std.u64.MAX ^ 15u64)
+
+        let caller_ind = code_pg + 0x00u64
+        // `mov rax, rcx (3); call rax (2); add eax, 100 (3); ret (1)`
+        port_guest_mem.write_from(caller_ind, [0x48u8, 0x89u8, 0xC8u8, 0xFFu8, 0xD0u8, 0x83u8, 0xC0u8, 0x64u8, 0xC3u8])?
+        let aot_fn = code_pg + 0x40u64
+        port_guest_mem.write_from(aot_fn, [0xB8u8, 42u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        let aot_unsafe = code_pg + 0x60u64
+        port_guest_mem.write_from(aot_unsafe, [0xB8u8, 77u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        let aot_static = code_pg + 0x80u64
+        port_guest_mem.write_from(aot_static, [0xB8u8, 55u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        let caller_dir = code_pg + 0xA0u64
+        let cd: Vec<u8> = []
+        emit_rel32_call(mut cd, caller_dir, aot_fn)
+        cd.push(0x83u8)
+        cd.push(0xC0u8)
+        cd.push(0x64u8)
+        cd.push(0xC3u8)
+        port_guest_mem.write_from(caller_dir, cd.view_of())?
+
+        // Compile `aot_fn` in `StubEmitMode.Indirect` into separate `aot_arena` so its `ret`
+        // uses the calling thread's `StubCtx` regardless of distance to `eng.jit`.
+        let opts = x86_jit.JitOptions.new_tuned()
+        let dc = x86_exec.DecodeCache.with_capacity(32u64)
+        let aot_ins = x86_jit.decode_guest_block(aot_fn, opts.max_insns, 64u32, mut dc)?
+        let ind_stub = x86_jit.StubCompileOptions { mode: .Indirect, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+        let .Compiled(aot_sb) = x86_jit.compile_block_outcome_with_stubs(aot_ins.view_of(), opts, x86_jit.FLAG_ALL, ind_stub)? else {
+            assert false
+            return
+        }
+        let aot_host = x86_jit.emit_block_to_arena(mut aot_sb.block, mut aot_arena)?
+        let aot_chain = aot_sb.block.chain_entry_addr()
+
+        let tbl = AotCodeTable.new()
+        let bogus: u64 = 0xDEAD_BEEF_0000u64
+        assert tbl.insert_batch([
+            (aot_fn, AotBlockEntry { host_addr: aot_host, chain_addr: aot_chain, insn_count: aot_sb.block.insn_count, guest_bytes: 6u32 }),
+            (aot_unsafe, AotBlockEntry { host_addr: bogus, chain_addr: bogus, insn_count: 2u32, guest_bytes: 6u32, unguarded_ind_call: true }),
+            (aot_static, AotBlockEntry { host_addr: bogus, chain_addr: bogus, insn_count: 2u32, guest_bytes: 6u32, static_host_call: true }),
+        ]) == 3u64
+        let tbl_hold = tbl.share()
+        defer { tbl_hold.release() }
+
+        let st = JitExecState.new_tuned(0u32, 2048u32)
+        st.set_aot_table(move tbl)
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+
+            // Cold run compiles `caller_ind` & `after_call` and hits `AOT_PROBE` for `aot_fn`.
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            let r1 = eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn, 0u64, 0u64, 0u64), 64u64)?
+            assert r1 is .Returned { rax: 142u64, .. }
+            assert state_aot_probe_hits_for_test(obs) >= 1u64
+            assert aot_table_reader_count_for_test(tbl_hold) == 0u64
+
+            // Wipe `stub_rt` (`ic_table`/`jit_table`/`ras`) while keeping `caller_ind` + `after_call`
+            // compiled & `ret_pad` patched -> next run MUST hit `AOT_PROBE` and stay in 1 `call_jit`!
+            state_invalidate_stub_rt_for_test(obs)
+            let hits_before = state_aot_probe_hits_for_test(obs)
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let r2 = eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn, 0u64, 0u64, 0u64), 64u64)?
+            assert r2 is .Returned { rax: 142u64, .. }
+            assert eng.last_jit_stats().blocks_entered == 1u64
+            assert eng.last_jit_stats().interp_insns == 0u64
+            assert state_aot_probe_hits_for_test(obs) == hits_before + 1u64
+            assert !obs.contains_block(aot_fn) // executed directly from `aot_arena`, never JIT-recompiled!
+            assert aot_table_reader_count_for_test(tbl_hold) == 0u64
+
+            // Direct cross-JIT/AOT call (`caller_dir -> aot_fn -> ret -> caller_dir+5`).
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit_no_hooks(mut c, caller_dir, x86_exec.GuestArgs.empty(), 64u64)?
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let rd = eng.call_guest_jit_no_hooks(mut c, caller_dir, x86_exec.GuestArgs.empty(), 64u64)?
+            assert rd is .Returned { rax: 142u64, .. }
+            if state_block_host_addr(obs, caller_dir) is .Some(dir_host) {
+                if x86_jit.encode_chain_branch(dir_host, aot_chain).is_some() {
+                    assert eng.last_jit_stats().blocks_entered == 1u64
+                }
+            }
+
+            // `unguarded_ind_call` and `static_host_call` (`host_code == 0` in `ProbeTab`) never jump to `bogus`.
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_unsafe, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 177u64, .. }
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_static, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 155u64, .. }
+            assert aot_table_reader_count_for_test(tbl_hold) == 0u64
+
+            // Guarded indirect call with a registered hook hits `AOT_PROBE` for `aot_fn`
+            // and preserves `[RSP - 8]` when targeting `hook_va`.
+            let hook_va: u64 = 0x7FFE_0040_0000u64
+            let canary: u64 = 0xC0FE_BABE_1122_3344u64
+            let st_h = JitExecState.new_tuned(0u32, 2048u32)
+            st_h.set_aot_table(tbl_hold.share())
+            let obs_h = st_h.share()
+            defer { obs_h.destroy() }
+            provide { JitRunnerLive(move st_h) } {
+                let eng_h = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+                defer { let _ = try eng_h.destroy_jit() }
+                let _ = eng_h.hooks.register(hook_va, "t.dll", "h", x86_exec.HOOK_FLAG_NONE)?
+                let ch = x86_cpu.Cpu.new()
+                ch.write_gpr(.RSP, rsp_top)
+                let _ = eng_h.call_guest_jit(mut ch, caller_ind, x86_exec.GuestArgs.regs(aot_fn, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+                state_invalidate_stub_rt_for_test(obs_h)
+                let hb = state_aot_probe_hits_for_test(obs_h)
+                ch.reset()
+                ch.write_gpr(.RSP, rsp_top)
+                let rha = eng_h.call_guest_jit(mut ch, caller_ind, x86_exec.GuestArgs.regs(aot_fn, 0u64, 0u64, 0u64), 64u64) { _k, mut _cpu => .Return { rax: 0u64 } }?
+                assert rha is .Returned { rax: 142u64, .. }
+                assert eng_h.last_jit_stats().blocks_entered == 1u64
+                assert state_aot_probe_hits_for_test(obs_h) == hb + 1u64
+                let canary_addr = rsp_top - 0x28u64 - 8u64
+                port_guest_mem.wr_u64(canary_addr, canary)?
+                ch.reset()
+                ch.write_gpr(.RSP, rsp_top)
+                let rhh = eng_h.call_guest_jit(mut ch, caller_ind, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 64u64) { call, mut cpu =>
+                    assert call.target_va == hook_va
+                    let below = (try port_guest_mem.rd_u64(cpu.read_gpr(.RSP) - 8u64)).unwrap_or(0u64)
+                    assert below == canary
+                    .Return { rax: 300u64 }
+                }?
+                assert rhh is .Returned { rax: 400u64, .. }
+                assert port_guest_mem.rd_u64(canary_addr)? == canary
+            }
+
+            // `set_aot_only(true)` disables stubs and marks `stub_rt` dirty (cleared on next burst).
+            obs.set_aot_only(true)
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, aot_fn, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 42u64, .. }
+            assert state_stub_info_for_test(obs).2
+            obs.set_aot_only(false)
+
+            // Invalidating `aot_fn` bumps `AotCodeTable` gen, clears `stub_rt`, and unpatches `caller_dir`'s AOT link.
+            port_guest_mem.wr_u8(aot_fn + 1u64, 99u8)?
+            let _ = eng.invalidate_code_range_jit(aot_fn, 6u64)?
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 199u64, .. }
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_dir, x86_exec.GuestArgs.empty(), 64u64)?
+                is .Returned { rax: 199u64, .. }
+        }
+        assert !state_stub_info_for_test(obs).0
+
+        // Fresh `set_aot_only(true)` allocates zero `MAP_JIT` and zero `StubRuntime`.
+        let st_ao = JitExecState.new_tuned(0u32, 0u32)
+        st_ao.set_aot_only(true)
+        let obs_ao = st_ao.share()
+        defer { obs_ao.destroy() }
+        provide { JitRunnerLive(move st_ao) } {
+            let eng_ao = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_ao.destroy_jit() }
+            let ca = x86_cpu.Cpu.new()
+            ca.write_gpr(.RSP, rsp_top)
+            assert eng_ao.call_guest_jit_no_hooks(mut ca, aot_fn, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 99u64, .. }
+            assert eng_ao.jit.capacity_bytes() == 0u64
+            let (ao_rt, ao_banks, _) = state_stub_info_for_test(obs_ao)
+            assert !ao_rt && ao_banks == 0u64
+        }
     }
 }

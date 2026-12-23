@@ -322,8 +322,8 @@ test "curated corpus passes tier 2 single block interp vs jit" {
         assert rep.total() == 207u64
         if rep.skipped_no_jit == 0u64 {
             assert_zero_divergences(rep)
-            assert rep.passed == 194u64
-            assert rep.skipped_unsupported == 13u64
+            assert rep.passed == 195u64
+            assert rep.skipped_unsupported == 12u64
             assert rep.diverged == 0u64
             assert rep.errors == 0u64
         }
@@ -537,6 +537,16 @@ priv fn run_jit_exec_case_in(
     case: VerifyCase,
     chaining: x86_jit_exec.ChainingMode,
 ) -> (CaseVerdict, u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    run_jit_exec_case_opts_in(sb, mut arena, case, chaining, false)
+}
+
+priv fn run_jit_exec_case_opts_in(
+    sb: JitExecTestSb,
+    mut arena: x86_exec.JitArena,
+    case: VerifyCase,
+    chaining: x86_jit_exec.ChainingMode,
+    use_stubs: bool,
+) -> (CaseVerdict, u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
     if case.code.is_empty() || case.code.len() > sb.pg_sz || case.scratch.len() > DEFAULT_SCRATCH_BYTES {
         return (.Error { msg: "case size out of test sandbox range" }, 0u64, 0u64, 0u64, 0u64)
     }
@@ -586,6 +596,7 @@ priv fn run_jit_exec_case_in(
     let cfg = x86_jit.JitRunConfig.default()
     cfg.opts.tso = case.tso
     cfg.opts.exact_nan = case.exact_nan
+    cfg.opts.use_stubs = use_stubs
     let st = x86_jit_exec.JitExecState.with_config(cfg, chaining)
     let obs = st.share()
     defer { obs.destroy() }
@@ -705,6 +716,23 @@ test "x86 jit exec with x86 jit ext has zero divergences across curated corpus a
             assert total_ext > 0u64
             assert total_jit > 0u64
         }
+        // Also verify all 207 curated + 15 ext cases with Phase 1B shared stubs (`use_stubs = true`).
+        let rep_stub = SuiteReport.new(.Tier3JitLoop)
+        let total_stub_jit: u64 = 0u64
+        for i in 0u64..corpus.len() {
+            let (v, steps, ji, ii, _ec) = run_jit_exec_case_opts_in(sb, mut arena, corpus[i], .Enabled, true)
+            total_stub_jit += ji
+            rep_stub.record(corpus[i].name, move v, steps, ji, ii)
+        }
+        for i in 0u64..ext_cases.len() {
+            let (v, steps, ji, ii, _ec) = run_jit_exec_case_opts_in(sb, mut arena, ext_cases[i], .Enabled, true)
+            total_stub_jit += ji
+            rep_stub.record(ext_cases[i].name, move v, steps, ji, ii)
+        }
+        assert_zero_divergences(rep_stub)
+        assert rep_stub.passed == corpus.len() + ext_cases.len()
+        assert rep_stub.skipped_unsupported == 0u64
+        assert total_stub_jit > 0u64
         assert_tls_unchanged(tls)
     }
 }

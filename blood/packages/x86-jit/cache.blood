@@ -794,6 +794,71 @@ pub fn JitCache.invalidate_range(
     removed
 }
 
+/// Patch `link_idx` of cached block `entry_rip` to an external executable target
+/// (such as a verified `AotCodeTable` block's `chain_addr`) under strict W^X when
+/// within `±128 MiB`. Returns `true` if newly patched, or `false` if missing,
+/// already patched to `dst_chain_addr`, or out of `±128 MiB` range.
+pub fn JitCache.patch_link_external(
+    mut cache: JitCache,
+    entry_rip: u64,
+    link_idx: u64,
+    dst_chain_addr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if !cache.enable_chaining || dst_chain_addr == 0u64 {
+        return false
+    }
+    let .Ok(slot_idx) = try cache.index.get(entry_rip) else {
+        return false
+    }
+    if slot_idx >= cache.slots.len() || !cache.slots[slot_idx].live || !cache.slots[slot_idx].block.is_emitted() {
+        return false
+    }
+    if link_idx >= cache.slots[slot_idx].block.links.len() {
+        return false
+    }
+    let link = cache.slots[slot_idx].block.links[link_idx]
+    if link.patched_host_addr == dst_chain_addr {
+        return false
+    }
+    let patch_addr = cache.slots[slot_idx].block.host_addr + link.word_offset.to_u64() * 4u64
+    let .Some(word) = encode_chain_branch(patch_addr, dst_chain_addr) else {
+        return false
+    }
+    write_patch_word(patch_addr, word)?
+    cache.slots[slot_idx].block.links[link_idx].patched_host_addr = dst_chain_addr
+    cache.links_patched += 1u64
+    true
+}
+
+/// Restore every patched direct-branch link targeting a `target_rip` not currently
+/// resident in `cache` (e.g. external `AotCodeTable` targets) back to `A64_NOP`
+/// under a single batched W^X toggle. Returns the number of unpatched links.
+pub fn JitCache.unpatch_external_links(
+    mut cache: JitCache,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if cache.live_count == 0u64 {
+        return 0u64
+    }
+    let pending: Vec<PendingSlotPatch> = []
+    let n = cache.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.slots[i].live && cache.slots[i].block.is_emitted() {
+            let nl = cache.slots[i].block.links.len()
+            let j: u64 = 0u64
+            while j < nl {
+                let link = cache.slots[i].block.links[j]
+                if link.patched_host_addr != 0u64 && !cache.index.contains(link.target_rip) {
+                    queue_unpatch_slot_link(cache, i, j, mut pending)?
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    apply_slot_patches(mut cache, pending.view_of())?
+}
+
 /// Discard all cached blocks (callers must not execute previously borrowed block
 /// pointers across `clear`).
 pub fn JitCache.clear(mut cache: JitCache) {

@@ -200,9 +200,16 @@ priv fn lower_jmp(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> 
         return .Bailout(r)
     }
     emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
-    flush_flags(mut em, live_out)
-    emit_sub_budget(mut em, total)
-    emit_dynamic_exit(mut em, .IndirectBranch)
+    if em.stub_opts.mode != .None {
+        flush_and_clobber_nzcv(mut em, live_out)
+        emit_sub_budget(mut em, total)
+        emit_load_ic_site_off(mut em, ins.ip)
+        emit_stub_exit(mut em, .LookupRip, .IndirectBranch)
+    } else {
+        flush_flags(mut em, live_out)
+        emit_sub_budget(mut em, total)
+        emit_dynamic_exit(mut em, .IndirectBranch)
+    }
     .Terminated { exit_reason: .IndirectBranch, next_rip: 0u64, branch_target: 0u64 }
 }
 
@@ -216,7 +223,13 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
     let live_out = em.cur_live_out
     if op0.kind == .NearBranch || op0.kind == .Imm {
         let target = op0.imm
-        emit_push_return_rip(mut em, ret_rip)
+        if em.stub_opts.mode != .None && em.stub_opts.enable_ras {
+            emit_push_return_rip_reg(mut em, ret_rip, R_T2)
+            emit_stub_ret_pad_adr(mut em, R_T3, ret_rip)
+            emit_stub_call_returning(mut em, .RasPush)
+        } else {
+            emit_push_return_rip(mut em, ret_rip)
+        }
         flush_flags(mut em, live_out)
         emit_sub_budget(mut em, total)
         emit_static_exit(mut em, target, .Call, .Call)
@@ -227,6 +240,45 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
     }
     // Resolve indirect target before decrementing `RSP` (`call [rsp+disp]`).
     emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
+    if em.stub_opts.mode != .None {
+        if em.stub_opts.guard_indirect_call {
+            // `W6-H3`: probe before touching `[RSP - 8 .. RSP)` or `RSP`; bail out
+            // cleanly at `ins.ip` on miss (possible Win32 host hook or cold target).
+            flush_and_clobber_nzcv(mut em, live_out)
+            emit_load_ic_site_off(mut em, ins.ip)
+            emit_stub_call_returning(mut em, .ProbeOnly)
+            let cbz_pos = em.a.cbz(true, R_T3)
+            em.guarded_call_bails.push(GuardedCallBail {
+                cbz_pos
+                at_rip: ins.ip
+                done_count
+                site_tag: stub_ic_site_tag(ins.ip, em.stub_opts.enable_ic)
+            })
+            em.a.mov_rr(true, R_T4, R_T3)
+            if em.stub_opts.enable_ras {
+                emit_push_return_rip_reg(mut em, ret_rip, R_T2)
+                emit_stub_ret_pad_adr(mut em, R_T3, ret_rip)
+                emit_stub_call_returning(mut em, .RasPush)
+            } else {
+                emit_push_return_rip(mut em, ret_rip)
+            }
+            emit_sub_budget(mut em, total)
+            em.a.br(R_T4)
+            em.has_guarded_ind_call = true
+            return .Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 }
+        }
+        emit_push_return_rip_reg(mut em, ret_rip, R_T2)
+        flush_and_clobber_nzcv(mut em, live_out)
+        emit_sub_budget(mut em, total)
+        emit_load_ic_site_off(mut em, ins.ip)
+        if em.stub_opts.enable_ras {
+            emit_stub_ret_pad_adr(mut em, R_T3, ret_rip)
+        } else {
+            em.a.movz(true, R_T3, 0u32, 0u32)
+        }
+        emit_stub_exit(mut em, .LookupCall, .Call)
+        return .Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 }
+    }
     emit_push_return_rip(mut em, ret_rip)
     flush_flags(mut em, live_out)
     emit_sub_budget(mut em, total)
@@ -234,13 +286,20 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
     .Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 }
 }
 
-/// Push `ret_rip` onto the guest stack (`RSP -= 8; [RSP] = ret_rip`). Preserves `R_T0`, `R_T3`, and `NZCV`.
-priv fn emit_push_return_rip(mut em: Emitter, ret_rip: u64) {
+/// Push `ret_rip` onto the guest stack (`RSP -= 8; [RSP] = ret_rip`), leaving
+/// `ret_rip` in `val_reg` (must not alias `R_ADDR`, `R_TMP`, `R_TMP2`, or `R_TMP3`).
+/// Preserves `R_T0`, `R_T3`, `R_T4` (unless chosen as `val_reg`), and `NZCV`.
+priv fn emit_push_return_rip_reg(mut em: Emitter, ret_rip: u64, val_reg: u32) {
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
     em.a.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, 8u32, .Lsl0)
-    em.a.mov_imm(true, R_T1, ret_rip)
-    emit_store_mem_tso(mut em, R_ADDR, 64u32, R_T1, em.opts.tso && em.opts.stack_tso)
+    em.a.mov_imm(true, val_reg, ret_rip)
+    emit_store_mem_tso(mut em, R_ADDR, 64u32, val_reg, em.opts.tso && em.opts.stack_tso)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+}
+
+/// Push `ret_rip` onto the guest stack (`RSP -= 8; [RSP] = ret_rip`). Preserves `R_T0`, `R_T3`, `R_T4`, and `NZCV`.
+priv fn emit_push_return_rip(mut em: Emitter, ret_rip: u64) {
+    emit_push_return_rip_reg(mut em, ret_rip, R_T1)
 }
 
 /// Pop a 64-bit return address from `[RSP]` into `R_T0` and advance `RSP` by `8 + imm`. Preserves `NZCV`.
@@ -265,9 +324,17 @@ priv fn lower_ret(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> 
     }
     let total = done_count + 1u32
     emit_ret_pop(mut em, imm)
-    flush_flags(mut em, em.cur_live_out)
-    emit_sub_budget(mut em, total)
-    emit_dynamic_exit(mut em, .Ret)
+    if em.stub_opts.mode != .None {
+        flush_and_clobber_nzcv(mut em, em.cur_live_out)
+        emit_sub_budget(mut em, total)
+        emit_load_ic_site_off(mut em, ins.ip)
+        let kind: StubKind = if em.stub_opts.enable_ras { .RetRas } else { .LookupRet }
+        emit_stub_exit(mut em, kind, .Ret)
+    } else {
+        flush_flags(mut em, em.cur_live_out)
+        emit_sub_budget(mut em, total)
+        emit_dynamic_exit(mut em, .Ret)
+    }
     .Terminated { exit_reason: .Ret, next_rip: 0u64, branch_target: 0u64 }
 }
 

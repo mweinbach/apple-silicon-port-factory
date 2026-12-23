@@ -2999,3 +2999,392 @@ test "phase 1c bailout preserves prior live nzcv flags and exec block in place" 
         assert rfa1.reason == .CondBranch && rfa1.next_rip == 0x9314u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 1B: shared per-bank `StubBank`, `StubRuntime`, RAS, IC, `AOT_PROBE`
+// ---------------------------------------------------------------------------
+
+test "phase 1b stub bank pure image layout aot stub indices and word counts" {
+    assert a64_encode.enc_logic_imm(STUB_RAS_MASK, true).is_some()
+    assert a64_encode.enc_logic_imm(0xFFE0u64, true).is_some()
+    assert !JitOptions.default().use_stubs
+    assert JitOptions.new_tuned().use_stubs
+
+    let img = emit_stub_bank_words(0x1000_0000u64)?
+    assert img.words.len() == img.offs.total_words.to_u64()
+    assert img.words.len() * 4u64 <= STUB_BANK_MAX_BYTES
+    assert img.words.len() > 80u64 && img.words.len() < 260u64
+
+    let bank = StubBank.from_offsets(0x1000_0000u64, img.offs)
+    assert bank.is_valid()
+    assert bank.is_in_range(0x1000_1000u64)
+    assert !bank.is_in_range(0x2000_0000u64) // +256 MiB > ±128 MiB
+    let addrs = bank.to_aot_stub_addrs()
+    assert addrs[AOT_STUB_LOOKUP_RIP] == bank.lookup_rip
+    assert addrs[AOT_STUB_LOOKUP_JMP] == bank.lookup_rip
+    assert addrs[AOT_STUB_LOOKUP_CALL] == bank.lookup_call
+    assert addrs[AOT_STUB_RAS_MISS] == bank.ret_ras
+    assert addrs[AOT_STUB_LOOKUP_RIP_IC] == bank.lookup_rip
+    assert addrs[AOT_STUB_LOOKUP_JMP_IC] == bank.lookup_rip
+    assert addrs[AOT_STUB_LOOKUP_CALL_IC] == bank.lookup_call
+    assert addrs[AOT_STUB_RAS_MISS_IC] == bank.ret_ras
+    assert addrs[0u64] == 0u64 && addrs[1u64] == 0u64 && addrs[5u64] == 0u64
+
+    // Compare `ret`, `jmp rax`, and `call rax` word counts under `StubEmitMode.Direct` vs standalone.
+    let tuned = JitOptions.new_tuned()
+    let s_direct = StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+    let s_guard = StubCompileOptions { mode: .Direct, guard_indirect_call: true, enable_ic: true, enable_ras: true }
+
+    let ret_ins = x86_decode_mini.decode_all([0xC3u8], 0x4000u64)?
+    let .Compiled(ret_std) = compile_block_outcome(ret_ins.view_of(), tuned)? else {
+        assert false
+        return
+    }
+    let .Compiled(ret_dir) = compile_block_outcome_with_stubs(ret_ins.view_of(), tuned, FLAG_ALL, s_direct)? else {
+        assert false
+        return
+    }
+    assert ret_dir.stub_sites.len() == 1u64 && ret_dir.stub_sites[0u64].kind == .RetRas
+    assert ret_dir.block.aot_words.len() == ret_std.aot_words.len()
+
+    let jmp_ins = x86_decode_mini.decode_all([0xFFu8, 0xE0u8], 0x4010u64)?
+    let .Compiled(jmp_dir) = compile_block_outcome_with_stubs(jmp_ins.view_of(), tuned, FLAG_ALL, s_direct)? else {
+        assert false
+        return
+    }
+    assert jmp_dir.stub_sites.len() == 1u64 && jmp_dir.stub_sites[0u64].kind == .LookupRip
+    assert jmp_dir.block.aot_words.len() <= 24u64
+
+    let call_ins = x86_decode_mini.decode_all([0xFFu8, 0xD0u8], 0x4020u64)?
+    let .Compiled(call_dir) = compile_block_outcome_with_stubs(call_ins.view_of(), tuned, FLAG_ALL, s_direct)? else {
+        assert false
+        return
+    }
+    assert !call_dir.is_guarded_indirect_call
+    assert call_dir.stub_sites.len() == 2u64 // `LookupCall` + `ret_pad` `LookupRet`
+    assert call_dir.block.links.len() == 1u64 && call_dir.block.links[0u64].target_rip == 0x4022u64
+
+    let .Compiled(call_g) = compile_block_outcome_with_stubs(call_ins.view_of(), tuned, FLAG_ALL, s_guard)? else {
+        assert false
+        return
+    }
+    assert call_g.is_guarded_indirect_call
+    assert call_g.stub_sites.len() == 3u64 // `ProbeOnly` + `RasPush` + `ret_pad` `LookupRet`
+    assert call_g.block.links.len() == 1u64 && call_g.block.links[0u64].target_rip == 0x4022u64
+
+    // When `opts.use_stubs == false`, `compile_block_outcome_with_stubs` stays standalone.
+    let .Compiled(ret_off) = compile_block_outcome_with_stubs(ret_ins.view_of(), JitOptions.default(), FLAG_ALL, s_direct)? else {
+        assert false
+        return
+    }
+    assert ret_off.stub_sites.is_empty()
+}
+
+priv fn emit_stub_probe_harness(
+    mut arena: x86_exec.JitArena,
+    bank: StubBank,
+    ic_off: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    try {
+        arena.build_a64(32u64) { mut a =>
+            a.stp_pre(R_BUDGET, R_CPU, R_SP, -16i32)
+            a.mov_rr(true, R_CPU, 0u32)
+            a.ldr(64u32, 0u32, R_CPU, 0u32) // x0 = cpu.gpr[RAX] (target_rip)
+            a.mov_imm(false, 1u32, ic_off.to_u64()) // w1 = ic_site_off
+            let adr_p = a.adr(16u32)
+            a.b_to(bank.probe_only)
+            a.patch_adr(adr_p, a.pos())
+            a.str(64u32, 3u32, R_CPU, 0u32) // cpu.gpr[RAX] = result x3
+            a.str(64u32, 0u32, R_CPU, 8u32) // cpu.gpr[RCX] = preserved x0
+            a.mov_rr(true, 0u32, 3u32)
+            a.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
+            a.ret()
+        }?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+}
+
+priv fn emit_ras_push_harness(
+    mut arena: x86_exec.JitArena,
+    bank: StubBank,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    try {
+        arena.build_a64(32u64) { mut a =>
+            a.stp_pre(R_BUDGET, R_CPU, R_SP, -16i32)
+            a.mov_rr(true, R_CPU, 0u32)
+            a.ldr(64u32, 2u32, R_CPU, 0u32) // x2 = ret_guest_rip
+            a.ldr(64u32, 3u32, R_CPU, 8u32) // x3 = ret_host_code
+            a.movz(true, 4u32, 0x1234u32, 0u32) // sentinel x4 (must survive)
+            let adr_p = a.adr(16u32)
+            a.b_to(bank.ras_push)
+            a.patch_adr(adr_p, a.pos())
+            a.mov_rr(true, 0u32, 4u32)
+            a.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
+            a.ret()
+        }?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+}
+
+priv fn emit_stub_ret_harness(
+    mut arena: x86_exec.JitArena,
+    bank: StubBank,
+    ic_off: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    try {
+        arena.build_a64(32u64) { mut a =>
+            a.stp_pre(R_BUDGET, R_CPU, R_SP, -16i32)
+            a.mov_rr(true, R_CPU, 0u32)
+            a.ldr(64u32, R_BUDGET, R_CPU, O_BUDGET)
+            a.ldr(64u32, 0u32, R_CPU, 0u32) // x0 = popped ret_rip
+            a.mov_imm(false, 1u32, ic_off.to_u64())
+            a.b_to(bank.ret_ras)
+        }?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+}
+
+priv fn emit_tag_exit_stub(
+    mut arena: x86_exec.JitArena,
+    tag: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    try {
+        arena.build_a64(16u64) { mut a =>
+            a.mov_imm(true, 0u32, tag)
+            a.str(64u32, 0u32, R_CPU, O_RIP)
+            a.str(64u32, R_BUDGET, R_CPU, O_BUDGET)
+            a.movz(false, 1u32, BlockExitReason.Ret.to_u64().to_u32(), 0u32)
+            a.str(64u32, 1u32, R_CPU, O_TARGET)
+            a.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
+            a.ret()
+        }?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+}
+
+test "phase 1b stubs probe ic jit aot probetab ras depth 3 wrap and indirect fallback" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (pt_pg, pt_len) = alloc_rw_page()?
+        let (cell_pg, cell_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        let rt = StubRuntime.new(StubRuntimeConfig { enable_ic: true, enable_ras: true, jit_sets: 64u64 })?
+        defer {
+            rt.destroy()
+            rt.destroy() // idempotent
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(pt_pg, pt_len)
+            let _ = try port_guest_mem.vm_free(cell_pg, cell_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+        }
+        let bank = emit_stub_bank(mut arena)?
+        rt.bind_bank(bank)
+        let (nv_before, _) = port_guest_mem.capture_nv()
+
+        // 1. Build a 32-slot `ProbeTab` (`shift = 59`, `mask = 31`) and publish via `cell_pg`.
+        let cap: u64 = 32u64
+        let shift: u64 = 59u64
+        let mask: u64 = cap - 1u64
+        port_guest_mem.wr_u64(pt_pg + 0x00u64, shift)?
+        port_guest_mem.wr_u64(pt_pg + 0x08u64, mask)?
+        let aot_rip: u64 = 0x1_4000_1234u64
+        let aot_host: u64 = 0x2_0000_4000u64
+        let aot_idx = (std.u64.wrapping_mul(aot_rip, STUB_FIB_MULT) >> 59u32) & mask
+        port_guest_mem.wr_u64(pt_pg + 0x20u64 + aot_idx * 16u64, aot_rip)?
+        port_guest_mem.wr_u64(pt_pg + 0x20u64 + aot_idx * 16u64 + 8u64, aot_host)?
+        port_guest_mem.wr_u64(pt_pg + 0x20u64 + cap * 16u64 + aot_idx * 8u64, 16u64 << 32)? // chain_delta = 16
+        // Unsafe entry (`host_code == 0`) must return miss.
+        let unsafe_rip: u64 = 0x1_4000_9999u64
+        let u_idx = (std.u64.wrapping_mul(unsafe_rip, STUB_FIB_MULT) >> 59u32) & mask
+        if u_idx == aot_idx {
+            u_idx = (u_idx + 1u64) & mask
+        }
+        port_guest_mem.wr_u64(pt_pg + 0x20u64 + u_idx * 16u64, unsafe_rip)?
+        port_guest_mem.wr_u64(pt_pg + 0x20u64 + u_idx * 16u64 + 8u64, 0u64)?
+        port_guest_mem.wr_u64(cell_pg, pt_pg)?
+        rt.set_probe_cell(cell_pg)
+
+        let ic_off: u32 = 64u32 // site 2
+        let probe_fn = emit_stub_probe_harness(mut arena, bank, ic_off)?
+        let probe_noic = emit_stub_probe_harness(mut arena, bank, STUB_NO_IC_SITE)?
+        let c = x86_cpu.Cpu.new()
+        c.jx.table = rt.ctx_addr()
+
+        // Cold `aot_rip` hits `ProbeTab`, adds `chain_delta = 16`, bumps `aot_probe_hits`, populates IC + `jit_table`.
+        c.gpr[0u64] = aot_rip
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_fn, cpu_pg)? == aot_host + 16u64
+        assert port_guest_mem.rd_u64(cpu_pg + 8u64)? == aot_rip
+        assert rt.aot_probe_hits() == 1u64
+        assert port_guest_mem.rd_u64(rt.ic_base + ic_off.to_u64())? == aot_rip
+        // Verify the harness also preserved `aot_rip` in `x0` and wrote `ic_table` way 0.
+        assert port_guest_mem.rd_u64(rt.ic_base + ic_off.to_u64() + 8u64)? == aot_host + 16u64
+
+        // Second probe hits `ic_table` way 0 directly (`aot_probe_hits` stays 1).
+        // Restore `cpu.gpr[0] = aot_rip` (the harness overwrites `gpr[0]` with `x3`).
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_fn, cpu_pg)? == aot_host + 16u64
+        assert rt.aot_probe_hits() == 1u64
+
+        // Insert `jit_rip` via `insert_jit`; probe fills IC way 0 and rotates `aot_rip` to way 1.
+        let jit_rip: u64 = 0x1_5000_0000u64
+        let jit_code: u64 = 0x3_0000_1010u64
+        rt.insert_jit(jit_rip, jit_code)
+        rt.insert_jit(jit_rip, jit_code + 4u64) // update in place without duplicate
+        c.gpr[0u64] = jit_rip
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_fn, cpu_pg)? == jit_code + 4u64
+        assert port_guest_mem.rd_u64(rt.ic_base + ic_off.to_u64())? == jit_rip
+        assert port_guest_mem.rd_u64(rt.ic_base + ic_off.to_u64() + 16u64)? == aot_rip
+
+        // Probe `aot_rip` again -> IC way-1 hit swaps `aot_rip` back to way 0.
+        c.gpr[0u64] = aot_rip
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_fn, cpu_pg)? == aot_host + 16u64
+        assert port_guest_mem.rd_u64(rt.ic_base + ic_off.to_u64())? == aot_rip
+        assert port_guest_mem.rd_u64(rt.ic_base + ic_off.to_u64() + 16u64)? == jit_rip
+
+        // `NO_IC` skips IC cleanly; `unsafe_rip` (`host_code == 0`) and `0` both return 0.
+        c.gpr[0u64] = jit_rip
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_noic, cpu_pg)? == jit_code + 4u64
+        c.gpr[0u64] = unsafe_rip
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_fn, cpu_pg)? == 0u64
+        c.gpr[0u64] = 0u64
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_fn, cpu_pg)? == 0u64
+        assert rt.aot_probe_hits() == 1u64
+
+        // Probe distance >= `STUB_AOT_PROBE_MAX_STEPS` (16) terminates cleanly with miss (`0`).
+        let miss_rip: u64 = 0x1_6000_0000u64
+        let m_idx = (std.u64.wrapping_mul(miss_rip, STUB_FIB_MULT) >> 59u32) & mask
+        for k in 0u64..20u64 {
+            let s = (m_idx + k) & mask
+            port_guest_mem.wr_u64(pt_pg + 0x20u64 + s * 16u64, 0x9000_0000u64 + k)?
+            port_guest_mem.wr_u64(pt_pg + 0x20u64 + s * 16u64 + 8u64, 0x4_0000_0010u64)?
+        }
+        let far_s = (m_idx + 17u64) & mask
+        port_guest_mem.wr_u64(pt_pg + 0x20u64 + far_s * 16u64, miss_rip)?
+        c.gpr[0u64] = miss_rip
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(probe_fn, cpu_pg)? == 0u64
+
+        // 2. `stub_ras_push` ring wrap + `stub_ret_ras` depth 1..3 hit + depth 4 miss + budget <= 0.
+        assert rt.invalidate_all()
+        rt.set_probe_cell(0u64)
+        let push_fn = emit_ras_push_harness(mut arena, bank)?
+        let ret_fn = emit_stub_ret_harness(mut arena, bank, STUB_NO_IC_SITE)?
+        let t1 = emit_tag_exit_stub(mut arena, 0xAA01u64)?
+        let t2 = emit_tag_exit_stub(mut arena, 0xAA02u64)?
+        let t3 = emit_tag_exit_stub(mut arena, 0xAA03u64)?
+        let t4 = emit_tag_exit_stub(mut arena, 0xAA04u64)?
+        let t_jit = emit_tag_exit_stub(mut arena, 0xBB99u64)?
+
+        // Push 4100 entries (> 4096) so `ras_idx` wraps around 4096.
+        for i in 0u64..4096u64 {
+            c.gpr[0u64] = 0x10_0000u64 + i
+            c.gpr[1u64] = t1
+            x86_exec.write_cpu_raw(cpu_pg, c)?
+            assert port_guest_mem.call_jit(push_fn, cpu_pg)? == 0x1234u64
+        }
+        // Push 4 distinct tagged entries on top (`t4` deepest of the 4, `t1` at top).
+        for pair in [(0x7004u64, t4), (0x7003u64, t3), (0x7002u64, t2), (0x7001u64, t1)] {
+            c.gpr[0u64] = pair.0
+            c.gpr[1u64] = pair.1
+            x86_exec.write_cpu_raw(cpu_pg, c)?
+            assert port_guest_mem.call_jit(push_fn, cpu_pg)? == 0x1234u64
+        }
+        let idx_top = port_guest_mem.rd_u64(rt.ctx_addr() + STUB_CTX_OFF_RAS_IDX)?
+        // `budget == 0` exits immediately without popping RAS.
+        c.gpr[0u64] = 0x7001u64
+        c.jx.budget = 0i64
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(ret_fn, cpu_pg)? == 0x7001u64
+        assert port_guest_mem.rd_u64(cpu_pg + x86_cpu.OFF_TARGET)? == BlockExitReason.Ret.to_u64()
+        assert port_guest_mem.rd_u64(rt.ctx_addr() + STUB_CTX_OFF_RAS_IDX)? == idx_top
+        // Depth 1 hit (`0x7001` -> `t1`).
+        c.jx.budget = 10i64
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(ret_fn, cpu_pg)? == 0xAA01u64
+        // Push back two dummy frames and test depth 3 hit (`0x7002` is 3 deep under `0x9001`, `0x9002`).
+        for d in [0x9001u64, 0x9002u64] {
+            c.gpr[0u64] = d
+            c.gpr[1u64] = t1
+            x86_exec.write_cpu_raw(cpu_pg, c)?
+            let _ = port_guest_mem.call_jit(push_fn, cpu_pg)?
+        }
+        c.gpr[0u64] = 0x7002u64
+        c.jx.budget = 10i64
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(ret_fn, cpu_pg)? == 0xAA02u64
+        // Depth 2 hit (`0x7004` is 2 deep under `0x7003`).
+        c.gpr[0u64] = 0x7004u64
+        c.jx.budget = 10i64
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(ret_fn, cpu_pg)? == 0xAA04u64
+        // RAS miss falls straight into `stub_lookup_rip` and hits `jit_table` without moving `ras_idx`.
+        let idx_before_miss = port_guest_mem.rd_u64(rt.ctx_addr() + STUB_CTX_OFF_RAS_IDX)?
+        rt.insert_jit(0x8888u64, t_jit)
+        c.gpr[0u64] = 0x8888u64
+        c.jx.budget = 10i64
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        assert port_guest_mem.call_jit(ret_fn, cpu_pg)? == 0xBB99u64
+        assert port_guest_mem.rd_u64(rt.ctx_addr() + STUB_CTX_OFF_RAS_IDX)? == idx_before_miss
+
+        // 3. `emit_block_with_stubs` out-of-range check (`BranchOutOfRange`, no cursor advance)
+        //    and `StubEmitMode.Indirect` (both with `StubCtx` bound and with `StubCtx == 0`).
+        let tuned = JitOptions.new_tuned()
+        let ret_ins = x86_decode_mini.decode_all([0xC3u8], 0x5000u64)?
+        let .Compiled(ret_d) = compile_block_outcome_with_stubs(
+            ret_ins.view_of(),
+            tuned,
+            FLAG_ALL,
+            StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: true },
+        )? else {
+        assert false
+        return
+    }
+        let far_bank = StubBank.from_offsets(0x7000_0000_0000u64, emit_stub_bank_words(0x7000_0000_0000u64)?.offs)
+        let used_before = arena.used_bytes()
+        assert (try emit_block_with_stubs(mut ret_d.block, ret_d.stub_sites.view_of(), far_bank, mut arena))
+            is .Err(.BranchOutOfRange)
+        assert arena.used_bytes() == used_before
+
+        let .Compiled(ret_i) = compile_block_outcome_with_stubs(
+            ret_ins.view_of(),
+            tuned,
+            FLAG_ALL,
+            StubCompileOptions { mode: .Indirect, guard_indirect_call: false, enable_ic: true, enable_ras: true },
+        )? else {
+        assert false
+        return
+    }
+        assert ret_i.stub_sites.is_empty()
+        let ret_i_host = emit_block_to_arena(mut ret_i.block, mut arena)?
+        let rsp_top = stack_pg + stack_len - 0x40u64
+        port_guest_mem.wr_u64(rsp_top, 0x8888u64)?
+        let ci = x86_cpu.Cpu.new()
+        ci.write_gpr(.RSP, rsp_top)
+        ci.jx.table = rt.ctx_addr()
+        let ri_hit = exec_block_with_buf(ret_i_host, cpu_pg, mut ci, 10u64)?
+        assert ri_hit.raw_x0 == 0xBB99u64
+        // With `StubCtx == 0`, `.Indirect` falls back cleanly to normal `.Ret` exit.
+        ci.write_gpr(.RSP, rsp_top)
+        ci.jx.table = 0u64
+        let ri_null = exec_block_with_buf(ret_i_host, cpu_pg, mut ci, 10u64)?
+        assert ri_null.reason == .Ret && ri_null.next_rip == 0x8888u64 && ri_null.insns_executed == 1u64
+
+        let (nv_after, _) = port_guest_mem.capture_nv()
+        assert nv_before.regs == nv_after.regs
+    }
+}
