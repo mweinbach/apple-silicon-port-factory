@@ -633,10 +633,72 @@ test "excluded stages and features fail honestly with Unsupported" {
     rq.shader_flags = SHADER_FLAG_RAYTRACING_TIER_1_1
     assert (try plan_shader(rq, .None, opts)) is .Err(.Unsupported(m)) && m.contains("ray_query")
 
-    // wave flag rejected.
-    let wv = make_cs(6u8, [32u32, 1u32, 1u32])
-    wv.shader_flags = SHADER_FLAG_WAVE_OPS
-    assert (try plan_shader(wv, .None, opts)) is .Err(.Unsupported(m)) && m.contains("wave")
+    // Supported compute wave flag + WaveSize(32) accepted; unsupported wave
+    // contexts/opcodes rejected honestly with Unsupported (and malformed with Invalid).
+    let wv_ok = make_cs(6u8, [32u32, 1u32, 1u32])
+    wv_ok.shader_flags = SHADER_FLAG_WAVE_OPS
+    wv_ok.wave.declared = true
+    wv_ok.wave.size = .Some((32u32, 32u32))
+    assert (try plan_shader(wv_ok, .None, opts)).is_ok()
+
+    let wv_wide = make_cs(6u8, [32u32, 1u32, 1u32])
+    wv_wide.shader_flags = SHADER_FLAG_WAVE_OPS
+    wv_wide.wave.declared = true
+    wv_wide.wave.size = .Some((64u32, 64u32))
+    assert (try plan_shader(wv_wide, .None, opts)) is .Err(.Unsupported(_))
+
+    let wv_narrow = make_cs(6u8, [32u32, 1u32, 1u32])
+    wv_narrow.shader_flags = SHADER_FLAG_WAVE_OPS
+    wv_narrow.wave.declared = true
+    wv_narrow.wave.size = .Some((16u32, 16u32))
+    assert (try plan_shader(wv_narrow, .None, opts)) is .Err(.Unsupported(_))
+
+    let wv_bad = make_cs(6u8, [32u32, 1u32, 1u32])
+    wv_bad.wave.size = .Some((64u32, 32u32))
+    assert (try plan_shader(wv_bad, .None, opts)) is .Err(.Invalid(_))
+
+    let wv_vs = dxil_parse.Shader.new()
+    wv_vs.entry = "vs_main"
+    wv_vs.wave = dxil_parse.WaveContext {
+        profile: .Some(make_profile(.Vertex, 6u8, 6u8))
+        size: .None
+        declared: true
+    }
+    wv_vs.shader_flags = SHADER_FLAG_WAVE_OPS
+    wv_vs.graphics = .Some(dxil_parse.GraphicsInterface { vertex: true, early_depth: false, inputs: [], outputs: [] })
+    wv_vs.blocks.push(dxil_parse.Block.empty())
+    assert (try plan_shader(wv_vs, .None, opts)) is .Err(.Unsupported(m)) && m.contains("wave")
+
+    let wv_ps_sz = dxil_parse.Shader.new()
+    wv_ps_sz.entry = "ps_main"
+    wv_ps_sz.wave = dxil_parse.WaveContext {
+        profile: .Some(make_profile(.Pixel, 6u8, 6u8))
+        size: .Some((32u32, 32u32))
+        declared: true
+    }
+    wv_ps_sz.shader_flags = SHADER_FLAG_WAVE_OPS
+    wv_ps_sz.graphics = .Some(dxil_parse.GraphicsInterface { vertex: false, early_depth: false, inputs: [], outputs: [] })
+    wv_ps_sz.blocks.push(dxil_parse.Block.empty())
+    assert (try plan_shader(wv_ps_sz, .None, opts)) is .Err(.Unsupported(_))
+
+    let bad_wave_ops: [u32; 5] = [165u32, 166u32, 167u32, 221u32, 222u32]
+    for bop in bad_wave_ops {
+        let wv_op = make_cs(6u8, [32u32, 1u32, 1u32])
+        wv_op.shader_flags = SHADER_FLAG_WAVE_OPS
+        wv_op.wave.declared = true
+        let f_id = push_val(mut wv_op, .Other, .Function("dx.op.wave"))
+        let r_id = push_val(mut wv_op, dxil_parse.UINT, .Result)
+        wv_op.blocks[0] = dxil_parse.Block {
+            code: [dxil_parse.Inst {
+                loc: dxil_parse.Location { block: 0u64, instruction: 0u64 }
+                result: .Some(r_id)
+                op: .Dx { opcode: bop, callee: f_id }
+                args: []
+            }]
+            exit: .Return
+        }
+        assert (try check_excluded_features(wv_op)) is .Err(.Unsupported(m)) && m.contains("wave")
+    }
 
     // raster_order flag rejected.
     let rov = make_cs(6u8, [1u32, 1u32, 1u32])

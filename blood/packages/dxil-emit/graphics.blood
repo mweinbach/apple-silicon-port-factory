@@ -235,8 +235,13 @@ priv fn emit_compute_stage(
     args.push("uint3 tid [[thread_position_in_grid]]")
     args.push("uint3 local_id [[thread_position_in_threadgroup]]")
     args.push("uint local_index [[thread_index_in_threadgroup]]")
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let _ = emit_common_body(mut body_buf, shader, plan, hints, cfg, mut st, "return;", lut_scope)?
+    for wp in dxil_wave.stage_input_parameters(st.wave_flags) {
+        args.push(wp.clone())
+    }
     out.push_str("kernel void pf_compute_impl(${join_comma(args)}) {\n")
-    let _ = emit_common_body(mut out, shader, plan, hints, cfg, mut st, "return;", lut_scope)?
+    out.push_bytes(body_buf.view_of())
     out.push_str("}\n")
 }
 
@@ -394,18 +399,17 @@ priv fn emit_graphics_stage(
         out.push_str("[[early_fragment_tests]]\n")
     }
     out.push_str("[[host_name(\"$entry_name\")]]\n")
-    out.push_str("$stage_kw $result_ty pf_${stage_kw}_main(${join_comma(args)}) {\n")
-
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
     let exit_stmt: str = if !has_outputs {
         "return;"
     } else {
         if uses_discard {
-            out.push_str("  PFOutput pf_out = {};\n")
+            body_buf.push_str("  PFOutput pf_out = {};\n")
         } else {
-            out.push_str("  PFOutput pf_out;\n")
+            body_buf.push_str("  PFOutput pf_out;\n")
         }
         if synthetic_cov && static_mask is .Some(sm) {
-            out.push_str("  pf_out.pf_static_sample_mask = ${sm}u;\n")
+            body_buf.push_str("  pf_out.pf_static_sample_mask = ${sm}u;\n")
         }
         if pp_opt is .Some(pp) {
             for f in g.outputs {
@@ -418,12 +422,12 @@ priv fn emit_graphics_stage(
                     let .Some(target) = linked.colors[slot] else { continue }
                     for col in 0u32..width {
                         if (target.mask & (1u8 << col.to_u8())) == 0u8 {
-                            out.push_str("  pf_out.${sig_lane(f, col, width)} = 0; // padding\n")
+                            body_buf.push_str("  pf_out.${sig_lane(f, col, width)} = 0; // padding\n")
                         }
                     }
                     if (linked.unspecified_alpha & (1u8 << f.index.to_u8())) != 0u8 && width == 4u32 {
                         let zero_a = if pp.exports_float_bits(f) { "0u" } else { "0.0f" }
-                        out.push_str("  pf_out.${dxil_bind.field_member_name(f)}.w = $zero_a; // unspecified alpha\n")
+                        body_buf.push_str("  pf_out.${dxil_bind.field_member_name(f)}.w = $zero_a; // unspecified alpha\n")
                     }
                     linked.possibly_unwritten[slot]
                 } else if pp.standalone is .Some(so) {
@@ -433,7 +437,7 @@ priv fn emit_graphics_stage(
                 }
                 for col in 0u32..width {
                     if (missing & (1u8 << col.to_u8())) != 0u8 {
-                        out.push_str("  pf_out.${sig_lane(f, col, width)} = 0; // possibly unwritten\n")
+                        body_buf.push_str("  pf_out.${sig_lane(f, col, width)} = 0; // possibly unwritten\n")
                     }
                 }
             }
@@ -459,7 +463,14 @@ priv fn emit_graphics_stage(
         }
     }
 
-    let _ = emit_common_body(mut out, shader, plan, hints, cfg, mut st, exit_stmt, lut_scope)?
+    let _ = emit_common_body(mut body_buf, shader, plan, hints, cfg, mut st, exit_stmt, lut_scope)?
+    if !g.vertex {
+        for wp in dxil_wave.stage_input_parameters(st.wave_flags) {
+            args.push(wp.clone())
+        }
+    }
+    out.push_str("$stage_kw $result_ty pf_${stage_kw}_main(${join_comma(args)}) {\n")
+    out.push_bytes(body_buf.view_of())
     out.push_str("}\n")
 }
 

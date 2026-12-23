@@ -4,6 +4,75 @@ namespace native_dxil
 // Pure unit tests require no filesystem access; fixture tests sweep all 392
 // tracked `.dxil` containers under `../crates/dxil-metal/` read-only.
 
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn find_metal_compiler() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            let path = out.stdout.trim()
+            if path.is_empty() { .None } else { .Some(path) }
+        }
+        _ => .None
+    }
+}
+
+priv fn compile_msl_on_metal(
+    metal_bin: str,
+    src_path: str,
+    source: str,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write(src_path, str_to_bytes(source))?
+    let cmd = std.sys.command(metal_bin)
+    std.sys.arg(mut cmd, "-std=metal4.0")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, src_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } if code == 0u8 => (true, "")
+        _ => (false, out.stderr.trim())
+    }
+}
+
+priv fn is_guard_unobs_fixture(path: str) -> bool {
+    path.ends_with("/guard.dxil")
+        || path.ends_with("/guard_carry.dxil")
+        || path.ends_with("/guard_pick.dxil")
+        || path.ends_with("/guard_publish.dxil")
+        || path.ends_with("/guard_tint.dxil")
+        || path.ends_with("/guard_masked.ps.dxil")
+}
+
+priv fn is_unlocked_wave_fixture(path: str) -> bool {
+    path.ends_with("/after_loop.dxil")
+        || path.ends_with("/collective_iteration.dxil")
+        || path.ends_with("/compute_root_rows.dxil")
+        || path.ends_with("/counted_exit.dxil")
+        || path.ends_with("/fallthrough.dxil")
+        || path.ends_with("/indexed_mixed.dxil")
+        || path.ends_with("/indexed_nested.dxil")
+        || path.ends_with("/indexed_texture.dxil")
+        || path.ends_with("/indexed_wave.dxil")
+        || path.ends_with("/prefix_loop.dxil")
+        || path.ends_with("/typed_compact.dxil")
+        || path.ends_with("/wave_predicates.dxil")
+        || path.ends_with("/waves.dxil")
+        || path.ends_with("/weighted_append.dxil")
+}
+
 priv fn collect_dxil_files(
     dir: str,
     mut out: Vec<str>,
@@ -295,6 +364,18 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         let masked_info = inspect(masked)?
         assert masked_info.supported
         assert masked_info.undef_phi_count >= 1u64
+
+        // SM 6.6 `WaveSize(32)` compute wave fixture translates cleanly via `dxil_wave`.
+        let waves = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/waves.dxil")?
+        let waves_t = translate_strict(waves)?
+        assert waves_t.stage == .Compute
+        assert waves_t.msl.contains("uint pf_lane_idx [[thread_index_in_simdgroup]]")
+        assert waves_t.msl.contains("uint pf_lane_cnt [[threads_per_simdgroup]]")
+        assert waves_t.msl.contains("pf_wave_ballot_u32")
+        assert waves_t.msl.contains("pf_wave_all_equal")
+        assert waves_t.msl.contains("as_type<uint>(simd_min(as_type<int>(")
+        let waves_info = inspect(waves)?
+        assert waves_info.supported
     }
 }
 
@@ -306,7 +387,12 @@ test "unsupported stages and features return Error.Unsupported" {
             "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil"
             "../crates/dxil-metal/tests/fixtures/ray_paq.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/waves.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/match.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/partitions.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/vertex_wave.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/wide.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/include_helpers.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/equal.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/barrier68.dxil"
             "../crates/dxil-metal/tests/fixtures/standalone_ordered.ps.dxil"
         ]
@@ -433,13 +519,7 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                         refined_shaders += 1u64
                         refined_edges += t.refined_phi_count
                     }
-                    let is_guard_unobs = path.ends_with("/guard.dxil")
-                        || path.ends_with("/guard_carry.dxil")
-                        || path.ends_with("/guard_pick.dxil")
-                        || path.ends_with("/guard_publish.dxil")
-                        || path.ends_with("/guard_tint.dxil")
-                        || path.ends_with("/guard_masked.ps.dxil")
-                    if is_guard_unobs {
+                    if is_guard_unobs_fixture(path) {
                         assert t.refined_phi_count == 0u64
                         assert t.msl.contains("(verified undef)")
                         assert info.supported
@@ -455,13 +535,16 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                     } else if msg.contains("excluded feature: wave")
                         || msg.contains("WaveOpsIncludeHelperLanes")
                         || msg.contains("WaveSize ")
+                        || msg.contains("floating wave equality")
                     {
                         unsup_wave += 1u64
                     } else if msg.contains("group synchronization in potentially nonuniform control flow") {
                         unsup_conv_sync += 1u64
                     } else if msg.contains("implicit derivative in potentially nonuniform control flow") {
                         unsup_conv_deriv += 1u64
-                    } else if msg.contains("unrefined undef PHI") {
+                    } else if msg.contains("unrefined undef PHI")
+                        || msg.contains("undef phi may affect operation")
+                    {
                         unsup_unobs_phi += 1u64
                     } else if msg == "raster vertex entry needs SV_Position" {
                         unsup_no_pos_vs += 1u64
@@ -528,17 +611,17 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                 }
             }
         }
-        assert ok_strict == 299u64
-        assert unsup_strict == 93u64
+        assert ok_strict == 313u64
+        assert unsup_strict == 79u64
         assert inv_strict == 0u64
-        assert ok_unopt == 299u64
-        assert unsup_unopt == 93u64
+        assert ok_unopt == 313u64
+        assert unsup_unopt == 79u64
         assert inv_unopt == 0u64
-        assert ok_compat == 299u64
-        assert unsup_compat == 93u64
+        assert ok_compat == 313u64
+        assert unsup_compat == 79u64
         assert inv_compat == 0u64
-        assert inspect_supported == 299u64
-        assert inspect_unsup == 93u64
+        assert inspect_supported == 313u64
+        assert inspect_unsup == 79u64
         assert guard_unobs_ok == 6u64
 
         // All 6 `dxil_opt`-refined undef-PHI shaders (9 edges total) emit cleanly,
@@ -546,14 +629,14 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         assert refined_shaders == 6u64
         assert refined_edges == 9u64
         assert stats_sum.refined_phis == 9u64
-        assert stats_sum.rounds == 403u64
+        assert stats_sum.rounds == 422u64
 
-        // Exact `Unsupported` breakdown (all 6 proved-unobserved `undef` PHIs now emit cleanly).
+        // Exact `Unsupported` breakdown (all 79 classified).
         assert unsup_stage == 34u64
-        assert unsup_wave == 31u64
-        assert unsup_conv_sync == 4u64
+        assert unsup_wave == 11u64
+        assert unsup_conv_sync == 8u64
         assert unsup_conv_deriv == 4u64
-        assert unsup_unobs_phi == 0u64
+        assert unsup_unobs_phi == 2u64
         assert unsup_no_pos_vs == 7u64
         assert unsup_sm68_bar == 4u64
         assert unsup_sm_gt_66 == 1u64
@@ -563,5 +646,240 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         assert unsup_cmp_gather == 1u64
         assert unsup_parse_other == 4u64
         assert unsup_unclassified == 0u64
+    }
+}
+
+priv fn run_metal_strict_shard(
+    shard: u64,
+    shards: u64,
+) -> bool needs { std.r#test.Asserts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v)
+        && v != "0"
+    let .Some(metal_bin) = find_metal_compiler() else {
+        if require_metal {
+            std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+            return false
+        }
+        return true
+    }
+    let files: Vec<str> = []
+    collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
+    collect_dxil_files("../crates/dxil-metal/src", mut files)?
+    files.sort()
+    assert files.len() == 392u64
+
+    let compiled: u64 = 0u64
+    let failed: u64 = 0u64
+    let ok_idx: u64 = 0u64
+    std.r#test.with_temp_dir("native-dxil-metal-s$shard-") { dir =>
+        let src_path = std.path.join(dir, "shader.metal")
+        for path in files {
+            let data = std.sys.Fs.read(path)?
+            let .Ok(t) = (try translate_strict(data)) else { continue }
+            let slot = ok_idx % shards
+            ok_idx += 1u64
+            if slot != shard {
+                continue
+            }
+            let (ok_s, err_s) = compile_msl_on_metal(metal_bin, src_path, t.msl)?
+            if !ok_s {
+                failed += 1u64
+                std.r#test.fail_msg("metal4.0 strict compile failed for $path: $err_s")
+            }
+            compiled += 1u64
+        }
+    }?
+    assert ok_idx == 313u64
+    assert compiled > 0u64
+    failed == 0u64
+}
+
+priv fn run_metal_guard_wave_matrix() -> bool needs {
+    std.r#test.Asserts,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+} fails { std.sys.IoError, Error, dxil_bind.BindError, dxil_emit.EmitError } {
+    let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v)
+        && v != "0"
+    let .Some(metal_bin) = find_metal_compiler() else {
+        if require_metal {
+            std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+            return false
+        }
+        return true
+    }
+    let files: Vec<str> = []
+    collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
+    collect_dxil_files("../crates/dxil-metal/src", mut files)?
+    files.sort()
+
+    let compat_opts = shader_types.CompileOptions.default()
+    let tgt = default_target()
+    let guard_compiled: u64 = 0u64
+    let wave_compiled: u64 = 0u64
+    let failed: u64 = 0u64
+
+    std.r#test.with_temp_dir("native-dxil-metal-gw-") { dir =>
+        let src_path = std.path.join(dir, "shader.metal")
+        for path in files {
+            let is_guard = is_guard_unobs_fixture(path)
+            let is_wave = is_unlocked_wave_fixture(path)
+            if !is_guard && !is_wave {
+                continue
+            }
+            let data = std.sys.Fs.read(path)?
+            let ts = translate_strict(data)?
+            let (ok_s, err_s) = compile_msl_on_metal(metal_bin, src_path, ts.msl)?
+            if !ok_s {
+                failed += 1u64
+                std.r#test.fail_msg("metal4.0 strict compile failed for $path: $err_s")
+            }
+            let tc = translate_with_profile(data, .Compat, tgt, compat_opts)?
+            let (ok_c, err_c) = compile_msl_on_metal(metal_bin, src_path, tc.msl)?
+            if !ok_c {
+                failed += 1u64
+                std.r#test.fail_msg("metal4.0 compat compile failed for $path: $err_c")
+            }
+            let tu = translate_unoptimized(data)?
+            let (ok_u, err_u) = compile_msl_on_metal(metal_bin, src_path, tu.msl)?
+            if !ok_u {
+                failed += 1u64
+                std.r#test.fail_msg("metal4.0 unopt compile failed for $path: $err_u")
+            }
+            if is_guard { guard_compiled += 1u64 }
+            if is_wave { wave_compiled += 1u64 }
+        }
+        // Verify the 4 SM 6.5/6.6 wave-sync shaders accepted by `dxil_emit.translate_unoptimized`
+        // (and rejected by `dxil_opt` convergence) also compile cleanly on Metal 4.
+        let emit_cfg = dxil_emit.default_config()
+        let emit_only_wave = [
+            "../crates/dxil-metal/src/native_dxil/fixtures/rendezvous.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/single_sync.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/width_sync.dxil"
+        ]
+        for rel in emit_only_wave {
+            let data = std.sys.Fs.read(rel)?
+            let em = dxil_emit.translate_unoptimized(data, emit_cfg)?
+            let (ok_e, err_e) = compile_msl_on_metal(metal_bin, src_path, em.msl)?
+            if !ok_e {
+                failed += 1u64
+                std.r#test.fail_msg("metal4.0 dxil_emit compile failed for $rel: $err_e")
+            }
+        }
+        // Verify a synthetic SM 6.6 fragment shader with guarded collective wave ops
+        // (signed min -> `as_type<uint>`, ballot `.Mask`, f32 `allEqual`) and unguarded
+        // quad ops compiles cleanly on Metal 4 in both safe and fast-math modes.
+        let ps_empty = dxil_parse.Shader.new()
+        ps_empty.entry = "ps_wave"
+        ps_empty.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+        ps_empty.wave = dxil_parse.WaveContext {
+            profile: .Some(dxbc_core.ProgramInfo {
+                kind: .Pixel
+                major: 6u8
+                minor: 6u8
+                dxil_version: 0x106u32
+            })
+            size: .None
+            declared: true
+        }
+        ps_empty.graphics = .Some(dxil_parse.GraphicsInterface {
+            vertex: false
+            early_depth: false
+            inputs: []
+            outputs: []
+        })
+        ps_empty.blocks = [dxil_parse.Block.empty()]
+        let ps_plan = dxil_bind.plan_shader(ps_empty, .None, compat_opts)?
+        let ps = ps_empty.clone()
+        ps.values = [
+            dxil_parse.Value { ty: .Other, data: .Function("dx.op.wave") },
+            dxil_parse.Value { ty: dxil_parse.BYTE, data: .Bits(0u64) },
+            dxil_parse.Value { ty: dxil_parse.BYTE, data: .Bits(2u64) },
+            dxil_parse.Value { ty: dxil_parse.BOOL, data: .Bits(1u64) },
+            dxil_parse.Value { ty: dxil_parse.FLOAT, data: .Bits(0x3f800000u64) },
+            dxil_parse.Value { ty: dxil_parse.UINT, data: .Result },
+            dxil_parse.Value { ty: dxil_parse.UINT, data: .Result },
+            dxil_parse.Value { ty: dxil_parse.UINT, data: .Result },
+            dxil_parse.Value { ty: .Mask, data: .Result },
+            dxil_parse.Value { ty: dxil_parse.UINT, data: .Result },
+            dxil_parse.Value { ty: dxil_parse.BOOL, data: .Result },
+        ]
+        ps.blocks = [dxil_parse.Block {
+            code: [
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 0u64 }, result: .Some(5u64), op: .Dx { opcode: 111u32, callee: 0u64 }, args: [] },
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 1u64 }, result: .Some(6u64), op: .Dx { opcode: 119u32, callee: 0u64 }, args: [5u64, 2u64, 1u64] },
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 2u64 }, result: .Some(7u64), op: .Dx { opcode: 123u32, callee: 0u64 }, args: [5u64, 1u64] },
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 3u64 }, result: .Some(8u64), op: .Dx { opcode: 116u32, callee: 0u64 }, args: [3u64] },
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 4u64 }, result: .Some(9u64), op: .Extract(0u32), args: [8u64] },
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 5u64 }, result: .Some(10u64), op: .Dx { opcode: 115u32, callee: 0u64 }, args: [4u64] },
+            ]
+            exit: .Return
+        }]
+        for fast in [false, true] {
+            let pcfg = ps_plan.config.clone()
+            pcfg.fast_math = fast
+            let pem = dxil_emit.emit_shader(ps, ps_plan, dxil_bind.OptHints.empty(), pcfg)?
+            assert pem.msl.contains("if (!simd_is_helper_thread())")
+            assert pem.msl.contains("pf_wave_all_equal(float(")
+            let (ok_p, err_p) = compile_msl_on_metal(metal_bin, src_path, pem.msl)?
+            if !ok_p {
+                failed += 1u64
+                std.r#test.fail_msg("metal4.0 fragment wave (fast=$fast) compile failed: $err_p")
+            }
+        }
+        // Negative control ensuring the Metal 4 compiler rejects invalid MSL.
+        let (bad_ok, _) = compile_msl_on_metal(
+            metal_bin,
+            src_path,
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() { __not_a_symbol__(); }\n",
+        )?
+        assert !bad_ok
+    }?
+    assert guard_compiled == 6u64
+    assert wave_compiled == 14u64
+    failed == 0u64
+}
+
+test "compiles guard6 and unlocked wave matrix on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert run_metal_guard_wave_matrix()?
+    }
+}
+
+test "compiles strict Ok fixtures shard 0 of 6 on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert run_metal_strict_shard(0u64, 6u64)?
+    }
+}
+
+test "compiles strict Ok fixtures shard 1 of 6 on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert run_metal_strict_shard(1u64, 6u64)?
+    }
+}
+
+test "compiles strict Ok fixtures shard 2 of 6 on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert run_metal_strict_shard(2u64, 6u64)?
+    }
+}
+
+test "compiles strict Ok fixtures shard 3 of 6 on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert run_metal_strict_shard(3u64, 6u64)?
+    }
+}
+
+test "compiles strict Ok fixtures shard 4 of 6 on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert run_metal_strict_shard(4u64, 6u64)?
+    }
+}
+
+test "compiles strict Ok fixtures shard 5 of 6 on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert run_metal_strict_shard(5u64, 6u64)?
     }
 }

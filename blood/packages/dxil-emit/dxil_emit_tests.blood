@@ -850,11 +850,28 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
     let p67 = make_manual_plan(.Compute, sh67, [], Map.new())
     assert (try emit_shader(sh67, p67, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
 
-    // Wave flag
-    let sh_wave = make_cs(6u8, [32u32, 1u32, 1u32])
-    sh_wave.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
-    let pw = make_manual_plan(.Compute, sh_wave, [], Map.new())
-    assert (try emit_shader(sh_wave, pw, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+    // WaveSize > 32 and vertex wave ops rejected; supported compute wave flag accepted.
+    let sh_wave_ok = make_cs(6u8, [32u32, 1u32, 1u32])
+    sh_wave_ok.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    sh_wave_ok.wave.declared = true
+    let pw_ok = make_manual_plan(.Compute, sh_wave_ok, [], Map.new())
+    assert (try emit_shader(sh_wave_ok, pw_ok, dxil_bind.OptHints.empty(), default_config())).is_ok()
+
+    let sh_wave64 = make_cs(6u8, [64u32, 1u32, 1u32])
+    sh_wave64.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    sh_wave64.wave.declared = true
+    sh_wave64.wave.size = .Some((64u32, 64u32))
+    let pw64 = make_manual_plan(.Compute, sh_wave64, [], Map.new())
+    assert (try emit_shader(sh_wave64, pw64, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    let sh_wave_vs = dxil_parse.Shader.new()
+    sh_wave_vs.entry = "vs_wave"
+    sh_wave_vs.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Vertex, 6u8, 6u8)), size: .None, declared: true }
+    sh_wave_vs.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    sh_wave_vs.graphics = .Some(dxil_parse.GraphicsInterface { vertex: true, early_depth: false, inputs: [], outputs: [] })
+    sh_wave_vs.blocks.push(dxil_parse.Block.empty())
+    let pw_vs = make_manual_plan(.Vertex, sh_wave_vs, [], Map.new())
+    assert (try emit_shader(sh_wave_vs, pw_vs, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
 
     // Raytracing
     let sh_ray = make_cs(6u8, [1u32, 1u32, 1u32])
@@ -1047,4 +1064,132 @@ test "emits pixel calculateLOD, cbufferLoad, fptoi64, fcmp nsz vs nnan, and type
     chm.insert(ch_s, 1u64)
     let cplan = make_manual_plan(.Compute, cs_lod, [table_access(.Srv, .Texture2d { component: 9u32 }, 0u32), table_access(.Sampler, .Sampler, 0u32)], move chm)
     assert (try emit_shader(cs_lod, cplan, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+}
+
+test "lowers compute and fragment wave and quad ops via dxil_wave with helper guards" {
+    // Compute: all 16 opcodes (110..=123, 135, 136), signed I32 bitcast back to uint,
+    // ballot `.Mask` extraction, and on-demand `pf_lane_idx` / `pf_lane_cnt` params.
+    let cs = make_cs(6u8, [32u32, 1u32, 1u32])
+    cs.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    cs.wave.declared = true
+    cs.wave.size = .Some((32u32, 32u32))
+    let f = push_val(mut cs, .Other, .Function("dx.op.wave"))
+    let b_true = push_val(mut cs, dxil_parse.BOOL, .Bits(1u64))
+    let u_val = push_val(mut cs, dxil_parse.UINT, .Bits(7u64))
+    let u_lane = push_val(mut cs, dxil_parse.UINT, .Bits(2u64))
+    let k0 = push_val(mut cs, dxil_parse.BYTE, .Bits(0u64))
+    let k1 = push_val(mut cs, dxil_parse.BYTE, .Bits(1u64))
+    let k2 = push_val(mut cs, dxil_parse.BYTE, .Bits(2u64))
+    let r110 = push_val(mut cs, dxil_parse.BOOL, .Result)
+    let r111 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r112 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r113 = push_val(mut cs, dxil_parse.BOOL, .Result)
+    let r114 = push_val(mut cs, dxil_parse.BOOL, .Result)
+    let r115 = push_val(mut cs, dxil_parse.BOOL, .Result)
+    let r116 = push_val(mut cs, .Mask, .Result)
+    let r116_x = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r117 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r118 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r119_smin = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r119_umin = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r120 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r121 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r122 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r123 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r135 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r136 = push_val(mut cs, dxil_parse.UINT, .Result)
+    cs.blocks[0] = dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(r110), .Dx { opcode: 110u32, callee: f }, []),
+            inst_of(0, 1, .Some(r111), .Dx { opcode: 111u32, callee: f }, []),
+            inst_of(0, 2, .Some(r112), .Dx { opcode: 112u32, callee: f }, []),
+            inst_of(0, 3, .Some(r113), .Dx { opcode: 113u32, callee: f }, [b_true]),
+            inst_of(0, 4, .Some(r114), .Dx { opcode: 114u32, callee: f }, [b_true]),
+            inst_of(0, 5, .Some(r115), .Dx { opcode: 115u32, callee: f }, [u_val]),
+            inst_of(0, 6, .Some(r116), .Dx { opcode: 116u32, callee: f }, [b_true]),
+            inst_of(0, 7, .Some(r116_x), .Extract(0u32), [r116]),
+            inst_of(0, 8, .Some(r117), .Dx { opcode: 117u32, callee: f }, [u_val, u_lane]),
+            inst_of(0, 9, .Some(r118), .Dx { opcode: 118u32, callee: f }, [u_val]),
+            inst_of(0, 10, .Some(r119_smin), .Dx { opcode: 119u32, callee: f }, [u_val, k2, k0]),
+            inst_of(0, 11, .Some(r119_umin), .Dx { opcode: 119u32, callee: f }, [u_val, k2, k1]),
+            inst_of(0, 12, .Some(r120), .Dx { opcode: 120u32, callee: f }, [u_val, k2]),
+            inst_of(0, 13, .Some(r121), .Dx { opcode: 121u32, callee: f }, [u_val, k0, k1]),
+            inst_of(0, 14, .Some(r122), .Dx { opcode: 122u32, callee: f }, [u_val, u_lane]),
+            inst_of(0, 15, .Some(r123), .Dx { opcode: 123u32, callee: f }, [u_val, k1]),
+            inst_of(0, 16, .Some(r135), .Dx { opcode: 135u32, callee: f }, [b_true]),
+            inst_of(0, 17, .Some(r136), .Dx { opcode: 136u32, callee: f }, [b_true]),
+        ]
+        exit: .Return
+    }
+    let cplan = make_manual_plan(.Compute, cs, [], Map.new())
+    let cem = emit_shader(cs, cplan, dxil_bind.OptHints.empty(), default_config())?
+    assert cem.msl.contains("uint pf_lane_idx [[thread_index_in_simdgroup]]")
+    assert cem.msl.contains("uint pf_lane_cnt [[threads_per_simdgroup]]")
+    assert cem.msl.contains("pf_wave_ballot_u32")
+    assert cem.msl.contains("pf_wave_all_equal(as_type<uint>(7u))")
+    assert cem.msl.contains("v$r116_x = v$r116[0];")
+    assert cem.msl.contains("v$r119_smin = as_type<uint>(simd_min(as_type<int>(7u)));")
+    assert cem.msl.contains("v$r119_umin = simd_min(as_type<uint>(7u));")
+    assert cem.msl.contains("simd_xor(as_type<uint>(7u))")
+    assert cem.msl.contains("simd_prefix_exclusive_sum(as_type<uint>(7u))")
+    assert cem.msl.contains("quad_shuffle(as_type<uint>(7u), ushort(2u))")
+    assert cem.msl.contains("quad_shuffle_xor(as_type<uint>(7u), ushort(2u))")
+    assert !cem.msl.contains("simd_is_helper_thread()")
+
+    // Fragment: collective wave ops guarded by `!simd_is_helper_thread()`, while
+    // lane queries and quad ops remain unguarded, and signed `I32` uses `0u` + `as_type<uint>`.
+    let ps = dxil_parse.Shader.new()
+    ps.entry = "ps_wave"
+    ps.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 6u8)), size: .None, declared: true }
+    ps.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    ps.graphics = .Some(dxil_parse.GraphicsInterface { vertex: false, early_depth: false, inputs: [], outputs: [] })
+    let pf = push_val(mut ps, .Other, .Function("dx.op.wave"))
+    let pu = push_val(mut ps, dxil_parse.UINT, .Bits(3u64))
+    let pk0 = push_val(mut ps, dxil_parse.BYTE, .Bits(0u64))
+    let pk2 = push_val(mut ps, dxil_parse.BYTE, .Bits(2u64))
+    let p_idx = push_val(mut ps, dxil_parse.UINT, .Result)
+    let p_smin = push_val(mut ps, dxil_parse.UINT, .Result)
+    let p_quad = push_val(mut ps, dxil_parse.UINT, .Result)
+    ps.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(p_idx), .Dx { opcode: 111u32, callee: pf }, []),
+            inst_of(0, 1, .Some(p_smin), .Dx { opcode: 119u32, callee: pf }, [pu, pk2, pk0]),
+            inst_of(0, 2, .Some(p_quad), .Dx { opcode: 123u32, callee: pf }, [pu, pk0]),
+        ]
+        exit: .Return
+    }]
+    let pplan = make_manual_plan(.Fragment, ps, [], Map.new())
+    let pem = emit_shader(ps, pplan, dxil_bind.OptHints.empty(), default_config())?
+    assert pem.msl.contains("uint pf_lane_idx [[thread_index_in_simdgroup]]")
+    assert !pem.msl.contains("pf_lane_cnt")
+    assert pem.msl.contains("v$p_idx = pf_lane_idx;")
+    assert pem.msl.contains("v$p_smin = 0u; if (!simd_is_helper_thread()) { v$p_smin = as_type<uint>(simd_min(as_type<int>(3u))); }")
+    assert pem.msl.contains("v$p_quad = quad_shuffle_xor(as_type<uint>(3u), ushort(1u));")
+
+    // Irreducible CFG forcing `BlockSelector` must reject wave ops honestly.
+    let irr = make_cs(6u8, [32u32, 1u32, 1u32])
+    irr.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    irr.wave.declared = true
+    let ic = push_val(mut irr, dxil_parse.BOOL, .Bits(1u64))
+    let ifn = push_val(mut irr, .Other, .Function("dx.op.wave"))
+    let il = push_val(mut irr, dxil_parse.UINT, .Result)
+    irr.blocks = [
+        dxil_parse.Block { code: [], exit: .Branch { cond: ic, yes: 1u64, no: 2u64 } },
+        dxil_parse.Block {
+            code: [inst_of(1, 0, .Some(il), .Dx { opcode: 111u32, callee: ifn }, [])]
+            exit: .Branch { cond: ic, yes: 2u64, no: 3u64 }
+        },
+        dxil_parse.Block { code: [], exit: .Branch { cond: ic, yes: 1u64, no: 3u64 } },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let iplan = make_manual_plan(.Compute, irr, [], Map.new())
+    assert (try emit_shader(irr, iplan, dxil_bind.OptHints.empty(), default_config()))
+        is .Err(.Unsupported(m)) && m.contains("structured control flow")
+
+    // Unused wave helpers are omitted on non-wave shaders.
+    let plain = make_cs(6u8, [1u32, 1u32, 1u32])
+    let plain_plan = make_manual_plan(.Compute, plain, [], Map.new())
+    let plain_em = emit_shader(plain, plain_plan, dxil_bind.OptHints.empty(), default_config())?
+    assert !plain_em.msl.contains("pf_lane_idx")
+    assert !plain_em.msl.contains("pf_wave_")
 }

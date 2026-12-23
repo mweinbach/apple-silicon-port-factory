@@ -339,7 +339,8 @@ priv fn emit_preamble(
     mut out: std.bytes.Bytes,
     cfg: dxil_bind.StageEmitConfig,
     flags: HelperFlags,
-) {
+    wave_flags: dxil_wave.StageInputFlags,
+) fails { EmitError } {
     out.push_str("#include <metal_stdlib>\nusing namespace metal;\n")
     if !cfg.fast_math {
         out.push_str("#pragma clang fp contract(off)\n")
@@ -416,5 +417,13 @@ priv fn emit_preamble(
     }
     if cfg.fast_math {
         out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
+    }
+    let wave_pre = try {
+        dxil_wave.emit_preamble(wave_flags, cfg.fast_math)?
+    } catch {
+        e => fail emit_err_from_wave(e)
+    }
+    if !wave_pre.is_empty() {
+        out.push_str(wave_pre)
     }
 }

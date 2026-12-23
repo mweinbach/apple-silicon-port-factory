@@ -5,9 +5,11 @@ namespace dxil_bind
 //
 // Scope: minimal SM 6.0-6.6 Compute, Vertex, and Pixel (Fragment) stages.
 // Excluded stages (Hull, Domain, Geometry, Mesh, Amplification, Library, Node,
-// raytracing stages) and excluded features (raytracing/ray_query, wave/quad,
-// raster_order, 64-bit UAV/shared atomics, indexed/packed_filter metadata) are
-// rejected honestly with `BindError.Unsupported`.
+// raytracing stages) and excluded features (raytracing/ray_query, unsupported
+// wave/quad ops such as WaveMatch/WaveMultiPrefix*/IsHelperLane/QuadVote or
+// vertex/incompatible-WaveSize wave ops, raster_order, 64-bit UAV/shared
+// atomics, indexed/packed_filter metadata) are rejected honestly with
+// `BindError.Unsupported`.
 //
 // Pure `caps: []`, zero FFI, 100% game-agnostic.
 
@@ -587,13 +589,24 @@ pub fn validate_compile_options(
     }
 }
 
-priv fn is_wave_opcode(op: u32) -> bool {
-    (op >= 110u32 && op <= 123u32)
-        || op == 135u32
-        || op == 136u32
-        || (op >= 165u32 && op <= 167u32)
-        || op == 221u32
-        || op == 222u32
+priv fn bind_err_from_wave(e: dxil_wave.WaveError) -> BindError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+priv fn wave_stage_for_check(shader: dxil_parse.Shader) -> shader_types.ShaderStage fails { BindError } {
+    if shader.geometry.is_some() {
+        fail .Unsupported("excluded stage: geometry shader")
+    }
+    if shader.wave.profile is .Some(prof) {
+        check_program_kind(prof.kind)?
+    } else if shader.graphics is .Some(g) {
+        if g.vertex { .Vertex } else { .Fragment }
+    } else {
+        .Compute
+    }
 }
 
 priv fn is_ray_query_opcode(op: u32) -> bool {
@@ -639,8 +652,9 @@ priv fn property_basic_word(shader: dxil_parse.Shader, id: u64) -> Option<u32> {
     }
 }
 
-/// Reject deferred DXIL features (`raytracing`/`ray_query`, `wave`, `raster_order`,
-/// 64-bit UAV/shared atomics, mesh/node intrinsics) honestly with `.Unsupported`.
+/// Reject deferred DXIL features (`raytracing`/`ray_query`, unsupported wave/quad
+/// ops or contexts, `raster_order`, 64-bit UAV/shared atomics, mesh/node
+/// intrinsics) honestly with `.Unsupported`.
 pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
     let flags = shader.shader_flags
     if (flags & SHADER_FLAG_RAYTRACING_TIER_1_1) != 0u64 {
@@ -649,9 +663,10 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
     if (flags & SHADER_FLAG_RASTER_ORDER) != 0u64 {
         fail .Unsupported("excluded feature: raster_order (ROV)")
     }
-    if (flags & SHADER_FLAG_WAVE_OPS) != 0u64 || shader.wave.declared || shader.wave.size.is_some() {
-        fail .Unsupported("excluded feature: wave operations")
-    }
+    let has_wave_meta = (flags & SHADER_FLAG_WAVE_OPS) != 0u64
+        || shader.wave.declared
+        || shader.wave.size.is_some()
+    let has_wave_op = false
     let atomic64_mask = SHADER_FLAG_ATOMIC_INT64_TYPED
         | SHADER_FLAG_ATOMIC_INT64_SHARED
         | SHADER_FLAG_ATOMIC_INT64_HEAP
@@ -684,8 +699,11 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
             if is_ray_query_opcode(opcode) || is_raytracing_opcode(opcode) {
                 fail .Unsupported("excluded feature: raytracing / ray_query")
             }
-            if is_wave_opcode(opcode) {
-                fail .Unsupported("excluded feature: wave operations")
+            if dxil_wave.is_wave_opcode(opcode) {
+                has_wave_op = true
+                if !dxil_wave.is_lowered_wave_opcode(opcode) {
+                    fail .Unsupported("excluded feature: wave opcode $opcode")
+                }
             }
             if is_mesh_opcode(opcode) {
                 fail .Unsupported("excluded stage: mesh/amplification instruction")
@@ -712,6 +730,24 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
                     fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
                 }
             }
+        }
+    }
+    if has_wave_meta || has_wave_op {
+        let wave_stage = wave_stage_for_check(shader)?
+        if wave_stage != .Compute && wave_stage != .Fragment {
+            fail .Unsupported("excluded feature: wave operations in ${wave_stage.as_str()} shader")
+        }
+        if shader.wave.size.is_some() && wave_stage != .Compute {
+            fail .Unsupported("WaveSize is only supported in compute shaders")
+        }
+        let wcfg = dxil_wave.WaveConfig.for_stage(wave_stage)
+        try {
+            dxil_wave.validate_wave_context(shader.wave, wcfg)?
+        } catch {
+            e => fail bind_err_from_wave(e)
+        }
+        if shader.wave.profile is .Some(prof) && (prof.major != 6u8 || prof.minor > 6u8) {
+            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.6)")
         }
     }
 }
