@@ -1,0 +1,197 @@
+/// Public API root for `win32_d3d9`: contract version, `D3d9PresentHook`
+/// decoupling service, adapter display-mode defaults, and `D3d9State`.
+///
+/// Zero process-global or TLS slots are claimed from `port_guest_mem`.
+namespace win32_d3d9
+
+/// Package contract version for `win32_d3d9`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default non-null synthetic `HMONITOR` returned for adapter `0`.
+pub const PRIMARY_MONITOR_HANDLE: u64 = 1
+
+/// Default reported available texture memory (1 GiB, rounded to the nearest MB).
+pub const DEFAULT_AVAILABLE_TEX_MEM: u32 = 1024u32 * 1024u32 * 1024u32
+
+// ---------------------------------------------------------------------------
+// Decoupling presentation hook (default headless)
+// ---------------------------------------------------------------------------
+
+/// Optional host presentation hook receiving tightly-packed BGRA back-buffer
+/// bytes on `IDirect3DDevice9::Present` / `PresentEx`.
+pub service D3d9PresentHook default D3d9PresentHook.Headless {
+    /// Present `w x h` tightly-packed BGRA pixels for `hwnd`.
+    /// Returns `true` iff the host accepted and displayed the frame.
+    fn present(hwnd: u64, bgra_pixels: [u8], w: u32, h: u32) -> bool
+}
+
+/// Default headless presentation hook (no visible host surface; returns `false`).
+pub layer D3d9PresentHook.Headless: D3d9PresentHook {
+    fn present(_hwnd: u64, _bgra_pixels: [u8], _w: u32, _h: u32) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Errors returned when constructing `D3d9State`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Memory { pub cause: port_guest_mem.MemError }
+    Heap { pub cause: win32_rt_base.HeapError }
+}
+
+// ---------------------------------------------------------------------------
+// D3d9State
+// ---------------------------------------------------------------------------
+
+/// Instance-owned Direct3D 9 / 9Ex runtime container holding strict W^X COM
+/// vtables, generational COM slots with retired-VA quarantine, a `GuestHeap`
+/// backing locked VB/IB/surface bytes, per-device `sm13_metal.Context` handles,
+/// and `D3DPERF_*` profiler state. Call `.destroy()` when done.
+pub struct D3d9State {
+    pub dispatch_base: u64
+    pub vtables: VtableAddresses
+    pub vtbl_sealed: bool
+    pub allow_gpu: bool
+    pub adapter_id: D3dAdapterIdentifier9
+    pub adapter_luid: u64
+    pub display_modes: Vec<D3dDisplayMode>
+    pub perf_depth: i32
+    pub perf_options: u32
+    pub live_objects: u64
+    pub retired_va_count: u64
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub vtbl_page: Option<ArenaChunk>
+    pub object_arenas: Vec<ArenaChunk>
+    pub slots: Vec<ComSlot>
+    pub free_slots: Vec<u32>
+    pub va_to_slot: Map<u64, u32>
+}
+
+priv fn default_display_modes() -> Vec<D3dDisplayMode> {
+    [
+        D3dDisplayMode { width: 640, height: 480, refresh_rate: 60, format: D3DFMT_X8R8G8B8 }
+        D3dDisplayMode { width: 800, height: 600, refresh_rate: 60, format: D3DFMT_X8R8G8B8 }
+        D3dDisplayMode { width: 1024, height: 768, refresh_rate: 60, format: D3DFMT_X8R8G8B8 }
+        D3dDisplayMode { width: 1280, height: 720, refresh_rate: 60, format: D3DFMT_X8R8G8B8 }
+        D3dDisplayMode { width: 1920, height: 1080, refresh_rate: 60, format: D3DFMT_X8R8G8B8 }
+        D3dDisplayMode { width: 2560, height: 1440, refresh_rate: 60, format: D3DFMT_X8R8G8B8 }
+        D3dDisplayMode { width: 1280, height: 720, refresh_rate: 60, format: D3DFMT_A8R8G8B8 }
+        D3dDisplayMode { width: 1920, height: 1080, refresh_rate: 60, format: D3DFMT_A8R8G8B8 }
+        D3dDisplayMode { width: 1920, height: 1080, refresh_rate: 60, format: D3DFMT_A2R10G10B10 }
+        D3dDisplayMode { width: 1280, height: 720, refresh_rate: 60, format: D3DFMT_R5G6B5 }
+    ]
+}
+
+/// Create a `D3d9State` using the default `DISPATCH_BASE`.
+pub fn D3d9State.new() -> D3d9State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    D3d9State.new_at(DISPATCH_BASE)?
+}
+
+/// Create a `D3d9State` using a caller-supplied `dispatch_base`.
+pub fn D3d9State.new_at(dispatch_base: u64) -> D3d9State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0 {
+        fail .Memory { cause: .NullAddress }
+    }
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    let _ = try { port_bytes.checked_add_u64(dispatch_base, span)? } catch {
+        _ => fail .Memory { cause: .InvalidArgument }
+    }
+    let (vtbl_chunk, vtables, vtbl_sealed) = try { alloc_vtable_page(dispatch_base)? } catch {
+        e => fail .Memory { cause: e }
+    }
+    let heap = match (try win32_rt_base.GuestHeap.create(0, 0, 0)) {
+        .Ok(h) => move h
+        .Err(e) => {
+            free_arena_chunk(vtbl_chunk)
+            fail .Heap { cause: e }
+        }
+    }
+    D3d9State {
+        dispatch_base
+        vtables: move vtables
+        vtbl_sealed
+        allow_gpu: true
+        adapter_id: D3dAdapterIdentifier9.default_primary()
+        adapter_luid: 1
+        display_modes: default_display_modes()
+        perf_depth: 0
+        perf_options: 0
+        live_objects: 0
+        retired_va_count: 0
+        destroyed: false
+        heap: move heap
+        vtbl_page: .Some(vtbl_chunk)
+        object_arenas: []
+        slots: []
+        free_slots: []
+        va_to_slot: Map.new()
+    }
+}
+
+/// Return the current COM reference count of `this_va` (`0` if null/stale).
+pub fn D3d9State.ref_count(st: D3d9State, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0 }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => e.ref_count
+        .None => 0
+    }
+}
+
+priv fn free_arena_chunk(chunk: ArenaChunk) needs { port_guest_mem.GuestMemSys } {
+    if chunk.base != 0 && chunk.len != 0 {
+        let _ = (try port_guest_mem.vm_free(chunk.base, chunk.len)).is_ok()
+    }
+}
+
+/// Close all remaining `sm13_metal.Shader` and `sm13_metal.Context` handles,
+/// destroy the backing `GuestHeap`, and unmap all COM header arenas and the
+/// shared vtable page. Idempotent.
+pub fn D3d9State.destroy(mut st: D3d9State) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    // First close all compiled shaders and contexts (deterministic GPU cleanup).
+    let taken_slots = std.mem.replace(mut st.slots, [])
+    let pending_contexts: Vec<sm13_metal.Context> = []
+    for slot in move taken_slots {
+        if slot.entry is .Some(entry) {
+            match move entry.payload {
+                .Shader9(sh) => {
+                    if sh.compiled is .Some(s) {
+                        sm13_metal.Shader.close(move s)
+                    }
+                }
+                .Device9(dev) => {
+                    if dev.ctx is .Some(ctx) {
+                        pending_contexts.push(move ctx)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for ctx in move pending_contexts {
+        sm13_metal.Context.close(move ctx)
+    }
+
+    let empty_free: Vec<u32> = []
+    st.free_slots = move empty_free
+    let empty_va: Map<u64, u32> = Map.new()
+    st.va_to_slot = move empty_va
+    st.live_objects = 0
+
+    let _ = (try st.heap.destroy()).is_ok()
+
+    let arenas = std.mem.replace(mut st.object_arenas, [])
+    for i in 0u64..arenas.len() {
+        free_arena_chunk(arenas[i])
+    }
+    if std.mem.replace(mut st.vtbl_page, .None) is .Some(vp) {
+        free_arena_chunk(vp)
+    }
+    st.vtables = VtableAddresses {}
+    st.vtbl_sealed = false
+}

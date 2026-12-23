@@ -1,0 +1,448 @@
+/// `d3d9.dll` export registration (`win32_abi_core.DllRegistry`) and Win64 ABI
+/// dispatch for all 9 DLL exports and every COM vtable slot in
+/// `[dispatch_base, dispatch_end)`.
+///
+/// Under the `x86_interp.InterpStop.HostCall` convention, arguments `0..=3`
+/// arrive in `rcx`, `rdx`, `r8`, and `r9`, and the `(5 + k)`-th argument
+/// (`index = 4 + k`, `k >= 0`) sits at `[rsp + 0x20 + k * 8]` (past the 32-byte
+/// Win64 shadow area). All stack loads use overflow-checked `port_guest_mem`
+/// (`align 1`) reads.
+namespace win32_d3d9
+
+/// Canonical lowercase DLL module name registered in `win32_abi_core.DllRegistry`.
+pub const D3D9_DLL: str = "d3d9.dll"
+
+/// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Exact `d3d9.dll` export names in canonical dispatch order (`0..D3D9_EXPORT_COUNT`).
+pub const D3D9_EXPORT_NAMES: [str; 9] = [
+    "Direct3DCreate9"
+    "Direct3DCreate9Ex"
+    "D3DPERF_BeginEvent"
+    "D3DPERF_EndEvent"
+    "D3DPERF_SetMarker"
+    "D3DPERF_SetRegion"
+    "D3DPERF_QueryRepeatFrame"
+    "D3DPERF_SetOptions"
+    "D3DPERF_GetStatus"
+]
+
+/// Errors returned when registering `d3d9.dll` exports at an invalid target base.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument frame (`rcx`, `rdx`, `r8`, `r9`, plus `rsp`
+/// pointing to the 32-byte shadow space so 5th+ args sit at `[rsp + 0x20 + k*8]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.rsp == 0 { return 0 }
+            let k = index - 4
+            let k_off = match (try port_bytes.checked_mul_u64(k, 8)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            let disp = match (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, k_off)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            let va = match (try port_bytes.checked_add_u64(a.rsp, disp)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            read_guest_u64(va) ?? 0
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Export registration & thunk VA predicates
+// ---------------------------------------------------------------------------
+
+pub fn export_va(index: u64) -> u64 {
+    DISPATCH_BASE + (METHOD_EXPORT_BASE + index) * DISPATCH_STRIDE
+}
+
+pub fn com_slot_va(kind: ComKind, slot: u64) -> u64 {
+    DISPATCH_BASE + (kind.method_base() + slot) * DISPATCH_STRIDE
+}
+
+pub fn is_d3d9_va(va: u64) -> bool {
+    is_d3d9_va_at(va, DISPATCH_BASE)
+}
+
+pub fn D3d9State.is_d3d9_va(st: D3d9State, va: u64) -> bool {
+    is_d3d9_va_at(va, st.dispatch_base)
+}
+
+priv fn is_d3d9_va_at(va: u64, base: u64) -> bool {
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    let end = match (try port_bytes.checked_add_u64(base, span)) {
+        .Ok(e) => e
+        .Err(_) => return false
+    }
+    if va < base || va >= end { return false }
+    ((va - base) & (DISPATCH_STRIDE - 1)) == 0
+}
+
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..D3D9_EXPORT_COUNT {
+        let name = D3D9_EXPORT_NAMES[i]
+        reg.register_export(D3D9_DLL, .Name(name.clone()), .FnPtr(export_va(i)))
+    }
+}
+
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let span = try { port_bytes.checked_mul_u64(D3D9_EXPORT_COUNT - 1, stride)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
+        _ => fail .AddressOverflow
+    }
+    for i in 0u64..D3D9_EXPORT_COUNT {
+        let name = D3D9_EXPORT_NAMES[i]
+        reg.register_export(D3D9_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-interface dispatchers (exact Windows SDK `d3d9.h` vtable indices)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_iunknown(
+    mut st: D3d9State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        0 => com_query_interface(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        1 => com_add_ref(mut st, args.rcx).to_u64()
+        2 => com_release(mut st, args.rcx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_d3d9(
+    mut st: D3d9State,
+    is_ex: bool,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => d3d9_register_software_device(st, args.rcx).to_u64()
+        4 => d3d9_get_adapter_count(st, args.rcx).to_u64()
+        5 => d3d9_get_adapter_identifier(st, args.rcx, args.u32(1), args.r9).to_u64()
+        6 => d3d9_get_adapter_mode_count(st, args.rcx, args.u32(1), args.u32(2)).to_u64()
+        7 => d3d9_enum_adapter_modes(st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.arg(4)).to_u64()
+        8 => d3d9_get_adapter_display_mode(st, args.rcx, args.u32(1), args.r8).to_u64()
+        9 => d3d9_check_device_type(st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5)).to_u64()
+        10 => d3d9_check_device_format(st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6)).to_u64()
+        11 => d3d9_check_device_multisample_type(st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(5), args.arg(6)).to_u64()
+        12 => d3d9_check_depth_stencil_match(st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5)).to_u64()
+        13 => d3d9_check_device_format_conversion(st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4)).to_u64()
+        14 => d3d9_get_device_caps(st, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
+        15 => d3d9_get_adapter_monitor(st, args.rcx, args.u32(1))
+        16 => d3d9_create_device_common(mut st, args.rcx, false, args.u32(1), args.u32(2), args.r9, args.u32(4), args.arg(5), args.arg(6)).to_u64()
+        17 if is_ex => d3d9ex_get_adapter_mode_count_ex(st, args.rcx, args.u32(1), args.r8).to_u64()
+        18 if is_ex => d3d9ex_enum_adapter_modes_ex(st, args.rcx, args.u32(1), args.r8, args.u32(3), args.arg(4)).to_u64()
+        19 if is_ex => d3d9ex_get_adapter_display_mode_ex(st, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
+        20 if is_ex => d3d9_create_device_common(mut st, args.rcx, true, args.u32(1), args.u32(2), args.r9, args.u32(4), args.arg(5), args.arg(7)).to_u64()
+        21 if is_ex => d3d9ex_get_adapter_luid(st, args.rcx, args.u32(1), args.r8).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_device(
+    mut st: D3d9State,
+    is_ex: bool,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore, D3d9PresentHook } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => dev_test_cooperative_level(st, args.rcx).to_u64()
+        4 => dev_get_available_texture_mem(st, args.rcx).to_u64()
+        5 => E_NOTIMPL.to_u64() // EvictManagedResources
+        6 => dev_get_direct3d(mut st, args.rcx, args.rdx).to_u64()
+        7 => dev_get_device_caps(st, args.rcx, args.rdx).to_u64()
+        8 => dev_get_display_mode(st, args.rcx, args.u32(1), args.r8).to_u64()
+        9 => dev_get_creation_parameters(st, args.rcx, args.rdx).to_u64()
+        11 => 0 // SetCursorPosition (void)
+        12 => 0 // ShowCursor (BOOL)
+        15 => if resolve_device(st, args.rcx).is_some() { 1 } else { 0 } // GetNumberOfSwapChains
+        16 => dev_reset(mut st, args.rcx, args.rdx).to_u64()
+        17 => dev_present(mut st, args.rcx, args.r9).to_u64()
+        18 => dev_get_back_buffer(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.arg(4)).to_u64()
+        21 | 22 => 0 // SetGammaRamp / GetGammaRamp (void)
+        23 => dev_create_texture(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6), args.arg(7), args.arg(8)).to_u64()
+        26 => dev_create_vertex_buffer(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.arg(6)).to_u64()
+        27 => dev_create_index_buffer(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.arg(6)).to_u64()
+        28 => dev_create_render_target(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6), args.arg(7), args.arg(8)).to_u64()
+        29 => dev_create_depth_stencil_surface(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.arg(7), args.arg(8)).to_u64()
+        30 => dev_update_surface(st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4)).to_u64()
+        32 => dev_get_render_target_data(st, args.rcx, args.rdx, args.r8).to_u64()
+        36 => dev_create_offscreen_plain_surface(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.arg(6)).to_u64()
+        37 => dev_set_render_target(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        38 => dev_get_render_target(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        39 => dev_set_depth_stencil_surface(mut st, args.rcx, args.rdx).to_u64()
+        40 => dev_get_depth_stencil_surface(mut st, args.rcx, args.rdx).to_u64()
+        41 => dev_begin_scene(mut st, args.rcx).to_u64()
+        42 => dev_end_scene(mut st, args.rcx).to_u64()
+        43 => dev_clear(st, args.rcx, args.u32(1), args.r8, args.u32(3), args.u32(4), args.u32(5), args.u32(6)).to_u64()
+        47 => dev_set_viewport(mut st, args.rcx, args.rdx).to_u64()
+        48 => dev_get_viewport(st, args.rcx, args.rdx).to_u64()
+        57 => dev_set_render_state(mut st, args.rcx, args.u32(1), args.u32(2)).to_u64()
+        58 => dev_get_render_state(st, args.rcx, args.u32(1), args.r8).to_u64()
+        64 => dev_get_texture(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        65 => dev_set_texture(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        68 => dev_get_sampler_state(st, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
+        69 => dev_set_sampler_state(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3)).to_u64()
+        70 => dev_validate_device(st, args.rcx, args.rdx).to_u64()
+        75 => dev_set_scissor_rect(mut st, args.rcx, args.rdx).to_u64()
+        76 => dev_get_scissor_rect(st, args.rcx, args.rdx).to_u64()
+        78 => 0 // GetSoftwareVertexProcessing (BOOL)
+        80 => 0 // GetNPatchMode (FLOAT 0.0)
+        81 => dev_draw_primitive(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3)).to_u64()
+        82 => dev_draw_indexed_primitive(mut st, args.rcx, args.u32(1), args.i32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6)).to_u64()
+        83 => dev_draw_primitive_up(mut st, args.rcx, args.u32(1), args.u32(2), args.r9, args.u32(4)).to_u64()
+        84 => dev_draw_indexed_primitive_up(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.u32(6), args.arg(7), args.u32(8)).to_u64()
+        86 => dev_create_vertex_declaration(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        87 => dev_set_vertex_declaration(mut st, args.rcx, args.rdx).to_u64()
+        88 => dev_get_vertex_declaration(mut st, args.rcx, args.rdx).to_u64()
+        89 => dev_set_fvf(mut st, args.rcx, args.u32(1)).to_u64()
+        90 => dev_get_fvf(st, args.rcx, args.rdx).to_u64()
+        91 => dev_create_shader(mut st, args.rcx, false, args.rdx, args.r8).to_u64()
+        92 => dev_set_shader(mut st, args.rcx, false, args.rdx).to_u64()
+        93 => dev_get_shader(mut st, args.rcx, false, args.rdx).to_u64()
+        94 => dev_set_const_f(mut st, args.rcx, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        95 => dev_get_const_f(st, args.rcx, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        96 => dev_set_const_i(mut st, args.rcx, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        97 => dev_get_const_i(st, args.rcx, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        98 => dev_set_const_b(mut st, args.rcx, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        99 => dev_get_const_b(st, args.rcx, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        100 => dev_set_stream_source(mut st, args.rcx, args.u32(1), args.r8, args.u32(3), args.u32(4)).to_u64()
+        101 => dev_get_stream_source(mut st, args.rcx, args.u32(1), args.r8, args.r9, args.arg(4)).to_u64()
+        102 => dev_set_stream_source_freq(mut st, args.rcx, args.u32(1), args.u32(2)).to_u64()
+        103 => dev_get_stream_source_freq(st, args.rcx, args.u32(1), args.r8).to_u64()
+        104 => dev_set_indices(mut st, args.rcx, args.rdx).to_u64()
+        105 => dev_get_indices(mut st, args.rcx, args.rdx).to_u64()
+        106 => dev_create_shader(mut st, args.rcx, true, args.rdx, args.r8).to_u64()
+        107 => dev_set_shader(mut st, args.rcx, true, args.rdx).to_u64()
+        108 => dev_get_shader(mut st, args.rcx, true, args.rdx).to_u64()
+        109 => dev_set_const_f(mut st, args.rcx, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        110 => dev_get_const_f(st, args.rcx, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        111 => dev_set_const_i(mut st, args.rcx, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        112 => dev_get_const_i(st, args.rcx, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        113 => dev_set_const_b(mut st, args.rcx, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        114 => dev_get_const_b(st, args.rcx, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        121 if is_ex => dev_present(mut st, args.rcx, args.r9).to_u64()
+        122 if is_ex => devex_get_gpu_thread_priority(st, args.rcx, args.rdx).to_u64()
+        123 if is_ex => devex_set_gpu_thread_priority(mut st, args.rcx, args.i32(1)).to_u64()
+        124 if is_ex => if resolve_device(st, args.rcx).is_some() { S_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
+        126 if is_ex => devex_set_max_frame_latency(mut st, args.rcx, args.u32(1)).to_u64()
+        127 if is_ex => devex_get_max_frame_latency(st, args.rcx, args.rdx).to_u64()
+        128 if is_ex => dev_test_cooperative_level(st, args.rcx).to_u64()
+        129 if is_ex => dev_create_render_target(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6), args.arg(7), args.arg(8)).to_u64()
+        130 if is_ex => dev_create_offscreen_plain_surface(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.arg(6)).to_u64()
+        131 if is_ex => dev_create_depth_stencil_surface(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.arg(7), args.arg(8)).to_u64()
+        132 if is_ex => dev_reset(mut st, args.rcx, args.rdx).to_u64()
+        133 if is_ex => dev_get_display_mode_ex(st, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
+        _ => D3DERR_NOTAVAILABLE.to_u64()
+    }
+}
+
+priv fn dispatch_resource(
+    mut st: D3d9State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => child_get_device(mut st, args.rcx, args.rdx).to_u64()
+        4 => resource_set_private_data(mut st, args.rcx, args.rdx, args.r8, args.u32(3), args.u32(4)).to_u64()
+        5 => resource_get_private_data(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        6 => resource_free_private_data(mut st, args.rcx, args.rdx).to_u64()
+        7 => resource_set_priority(mut st, args.rcx, args.u32(1)).to_u64()
+        8 => resource_get_priority(st, args.rcx).to_u64()
+        9 => 0 // PreLoad (void)
+        10 => resource_get_type(st, args.rcx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_texture(
+    mut st: D3d9State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot < RESOURCE9_VTABLE_LEN { return dispatch_resource(mut st, slot, args) }
+    match slot {
+        11 => tex_set_lod(mut st, args.rcx, args.u32(1)).to_u64()
+        12 => tex_get_lod(st, args.rcx).to_u64()
+        13 => tex_get_level_count(st, args.rcx).to_u64()
+        14 => tex_set_autogen_filter_type(mut st, args.rcx, args.u32(1)).to_u64()
+        15 => tex_get_autogen_filter_type(st, args.rcx).to_u64()
+        16 => 0 // GenerateMipSubLevels (void)
+        17 => tex_get_level_desc(st, args.rcx, args.u32(1), args.r8).to_u64()
+        18 => tex_get_surface_level(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        19 => tex_lock_rect(mut st, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
+        20 => tex_unlock_rect(mut st, args.rcx, args.u32(1)).to_u64()
+        21 => tex_add_dirty_rect(st, args.rcx, args.rdx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_surface(
+    mut st: D3d9State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot < RESOURCE9_VTABLE_LEN { return dispatch_resource(mut st, slot, args) }
+    match slot {
+        11 => surf_get_container(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        12 => surf_get_desc(st, args.rcx, args.rdx).to_u64()
+        13 => surf_lock_rect(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        14 => surf_unlock_rect(mut st, args.rcx).to_u64()
+        15 | 16 => E_NOTIMPL.to_u64() // GetDC / ReleaseDC
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_buffer(
+    mut st: D3d9State,
+    is_index: bool,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot < RESOURCE9_VTABLE_LEN { return dispatch_resource(mut st, slot, args) }
+    match slot {
+        11 => buf_lock(mut st, args.rcx, is_index, args.u32(1), args.u32(2), args.r9).to_u64()
+        12 => buf_unlock(mut st, args.rcx, is_index).to_u64()
+        13 => if is_index { ib_get_desc(st, args.rcx, args.rdx).to_u64() } else { vb_get_desc(st, args.rcx, args.rdx).to_u64() }
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+/// Dispatch a synthetic `d3d9.dll` export or COM vtable thunk `va` using `args`.
+/// Returns `.None` when `va` does not lie on an aligned slot in `st`'s dispatch band.
+pub fn dispatch_va(
+    mut st: D3d9State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore, D3d9PresentHook } {
+    if !st.is_d3d9_va(va) { return .None }
+    let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if mid < METHOD_D3D9_BASE {
+        let ret: u64 = match mid {
+            0 => direct3d_create9(mut st, args.u32(0))
+            1 => direct3d_create9_ex(mut st, args.u32(0), args.rdx).to_u64()
+            2 => d3dperf_begin_event(mut st).cast_unsigned().to_u64()
+            3 => d3dperf_end_event(mut st).cast_unsigned().to_u64()
+            4 => { d3dperf_set_marker(); 0 }
+            5 => { d3dperf_set_region(); 0 }
+            6 => d3dperf_query_repeat_frame().to_u64()
+            7 => { d3dperf_set_options(mut st, args.u32(0)); 0 }
+            8 => d3dperf_get_status().to_u64()
+            _ => E_NOTIMPL.to_u64()
+        }
+        return .Some(ret)
+    }
+    if mid < METHOD_D3D9EX_BASE {
+        return .Some(dispatch_d3d9(mut st, false, mid - METHOD_D3D9_BASE, args))
+    }
+    if mid < METHOD_DEVICE9_BASE {
+        return .Some(dispatch_d3d9(mut st, true, mid - METHOD_D3D9EX_BASE, args))
+    }
+    if mid < METHOD_DEVICE9EX_BASE {
+        return .Some(dispatch_device(mut st, false, mid - METHOD_DEVICE9_BASE, args))
+    }
+    if mid < METHOD_TEXTURE9_BASE {
+        return .Some(dispatch_device(mut st, true, mid - METHOD_DEVICE9EX_BASE, args))
+    }
+    if mid < METHOD_SURFACE9_BASE {
+        return .Some(dispatch_texture(mut st, mid - METHOD_TEXTURE9_BASE, args))
+    }
+    if mid < METHOD_VB9_BASE {
+        return .Some(dispatch_surface(mut st, mid - METHOD_SURFACE9_BASE, args))
+    }
+    if mid < METHOD_IB9_BASE {
+        return .Some(dispatch_buffer(mut st, false, mid - METHOD_VB9_BASE, args))
+    }
+    if mid < METHOD_VDECL9_BASE {
+        return .Some(dispatch_buffer(mut st, true, mid - METHOD_IB9_BASE, args))
+    }
+    if mid < METHOD_VS9_BASE {
+        let slot = mid - METHOD_VDECL9_BASE
+        let ret: u64 = if slot < 3 {
+            dispatch_iunknown(mut st, slot, args)
+        } else if slot == 3 {
+            child_get_device(mut st, args.rcx, args.rdx).to_u64()
+        } else if slot == 4 {
+            vdecl_get_declaration(st, args.rcx, args.rdx, args.r8).to_u64()
+        } else {
+            E_NOTIMPL.to_u64()
+        }
+        return .Some(ret)
+    }
+    if mid < METHOD_PS9_BASE {
+        let slot = mid - METHOD_VS9_BASE
+        let ret: u64 = if slot < 3 {
+            dispatch_iunknown(mut st, slot, args)
+        } else if slot == 3 {
+            child_get_device(mut st, args.rcx, args.rdx).to_u64()
+        } else if slot == 4 {
+            shader_get_function(st, args.rcx, false, args.rdx, args.r8).to_u64()
+        } else {
+            E_NOTIMPL.to_u64()
+        }
+        return .Some(ret)
+    }
+    let slot = mid - METHOD_PS9_BASE
+    let ret: u64 = if slot < 3 {
+        dispatch_iunknown(mut st, slot, args)
+    } else if slot == 3 {
+        child_get_device(mut st, args.rcx, args.rdx).to_u64()
+    } else if slot == 4 {
+        shader_get_function(st, args.rcx, true, args.rdx, args.r8).to_u64()
+    } else {
+        E_NOTIMPL.to_u64()
+    }
+    .Some(ret)
+}

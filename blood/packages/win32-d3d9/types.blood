@@ -1,0 +1,1224 @@
+/// Clean-room MIT/Apache-2.0 Direct3D 9 / 9Ex constants, HRESULTs, IIDs, and
+/// unaligned Win64 (MSVC x64) guest-memory struct readers/writers, verified
+/// against Windows SDK `d3d9.h`, `d3d9types.h`, and `d3d9caps.h`.
+///
+/// Note on Win64 packing: in `d3d9types.h`, `pshpack4.h` applies only on 32-bit
+/// x86; on Win64 (`_WIN64`) all D3D9 structs use natural C alignment:
+/// - `D3DPRESENT_PARAMETERS`: 64 bytes (`0x40`; 4-byte pad at `0x1C` before `HWND`)
+/// - `D3DCAPS9`: 304 bytes (`0x130`; 76 contiguous 32-bit fields)
+/// - `D3DADAPTER_IDENTIFIER9`: 1104 bytes (`0x450`; 4-byte tail pad after `WHQLLevel`)
+/// - `D3DDISPLAYMODE`: 16 bytes (`0x10`)
+/// - `D3DDISPLAYMODEEX`: 24 bytes (`0x18`)
+/// - `D3DDISPLAYMODEFILTER`: 12 bytes (`0x0C`)
+/// - `D3DDEVICE_CREATION_PARAMETERS`: 24 bytes (`0x18`; 4-byte tail pad)
+/// - `D3DVIEWPORT9`: 24 bytes (`0x18`)
+/// - `D3DVERTEXELEMENT9`: 8 bytes (`0x08`)
+/// - `D3DLOCKED_RECT`: 16 bytes (`0x10`; 4-byte pad at `0x04` before `pBits`)
+/// - `D3DSURFACE_DESC`: 32 bytes (`0x20`)
+/// - `D3DVERTEXBUFFER_DESC`: 24 bytes (`0x18`; 6 32-bit fields per `d3d9types.h`)
+/// - `D3DINDEXBUFFER_DESC`: 20 bytes (`0x14`; 5 32-bit fields per `d3d9types.h`)
+/// - `D3DRECT` / `RECT`: 16 bytes (`0x10`), `POINT`: 8 bytes (`0x08`)
+namespace win32_d3d9
+
+// ---------------------------------------------------------------------------
+// SDK version, adapters, limits & HRESULTs (`d3d9.h`)
+// ---------------------------------------------------------------------------
+
+pub const D3D_SDK_VERSION: u32 = 32
+/// Bit 31 set by `d3d9.h` when compiled with `D3D_DEBUG_INFO`.
+pub const D3D_SDK_VERSION_DEBUG_BIT: u32 = 0x8000_0000
+pub const D3D9B_SDK_VERSION: u32 = 31
+
+pub const D3DADAPTER_DEFAULT: u32 = 0
+pub const D3D_MAX_SIMULTANEOUS_RENDERTARGETS: u64 = 4
+pub const D3D_MAX_STREAMS: u64 = 16
+pub const D3D_MAX_PS_SAMPLERS: u64 = 16
+pub const D3D_MAX_VS_SAMPLERS: u64 = 4
+pub const D3D_MAX_FLOAT_CONSTANTS: u64 = 256
+pub const D3D_MAX_INT_CONSTANTS: u64 = 16
+pub const D3D_MAX_BOOL_CONSTANTS: u64 = 16
+pub const D3DDMAPSAMPLER: u32 = 256
+pub const D3DVERTEXTEXTURESAMPLER0: u32 = 257
+pub const D3DVERTEXTEXTURESAMPLER1: u32 = 258
+pub const D3DVERTEXTEXTURESAMPLER2: u32 = 259
+pub const D3DVERTEXTEXTURESAMPLER3: u32 = 260
+pub const MAX_DEVICE_IDENTIFIER_STRING: u64 = 512
+pub const ADAPTER_DEVICE_NAME_BYTES: u64 = 32
+pub const MAX_VERTEX_DECL_ELEMENTS: u64 = 65
+pub const MAX_SHADER_WORDS: u64 = 65536
+pub const MAX_RESOURCE_BYTES: u64 = 64u64 << 20
+pub const MAX_PRIVATE_DATA_SIZE: u64 = 16u64 << 20
+
+pub const D3D_OK: u32 = 0x0000_0000
+pub const S_OK: u32 = 0x0000_0000
+pub const S_FALSE: u32 = 0x0000_0001
+pub const D3DOK_NOAUTOGEN: u32 = 0x0876_086F
+pub const S_PRESENT_OCCLUDED: u32 = 0x0876_0878
+
+pub const E_NOTIMPL: u32 = 0x8000_4001
+pub const E_NOINTERFACE: u32 = 0x8000_4002
+pub const E_POINTER: u32 = 0x8000_4003
+pub const E_FAIL: u32 = 0x8000_4005
+pub const E_OUTOFMEMORY: u32 = 0x8007_000E
+pub const E_INVALIDARG: u32 = 0x8007_0057
+
+/// `MAKE_D3DHRESULT(code) = (1 << 31) | (0x876 << 16) | code`.
+pub const D3DERR_OUTOFVIDEOMEMORY: u32 = 0x8876_017C // 380
+pub const D3DERR_WASSTILLDRAWING: u32 = 0x8876_021C  // 540
+pub const D3DERR_WRONGTEXTUREFORMAT: u32 = 0x8876_0818 // 2072
+pub const D3DERR_DRIVERINTERNALERROR: u32 = 0x8876_0827 // 2087
+pub const D3DERR_NOTFOUND: u32 = 0x8876_0866         // 2150
+pub const D3DERR_MOREDATA: u32 = 0x8876_0867         // 2151
+pub const D3DERR_DEVICELOST: u32 = 0x8876_0868       // 2152
+pub const D3DERR_DEVICENOTRESET: u32 = 0x8876_0869   // 2153
+pub const D3DERR_NOTAVAILABLE: u32 = 0x8876_086A     // 2154
+pub const D3DERR_INVALIDDEVICE: u32 = 0x8876_086B    // 2155
+pub const D3DERR_INVALIDCALL: u32 = 0x8876_086C      // 2156
+pub const D3DERR_DRIVERINVALIDCALL: u32 = 0x8876_086D // 2157
+
+// ---------------------------------------------------------------------------
+// D3DFORMAT, D3DPOOL, D3DUSAGE, D3DRTYPE, D3DPT, D3DCLEAR, D3DLOCK
+// ---------------------------------------------------------------------------
+
+pub const D3DFMT_UNKNOWN: u32 = 0
+pub const D3DFMT_R8G8B8: u32 = 20
+pub const D3DFMT_A8R8G8B8: u32 = 21
+pub const D3DFMT_X8R8G8B8: u32 = 22
+pub const D3DFMT_R5G6B5: u32 = 23
+pub const D3DFMT_X1R5G5B5: u32 = 24
+pub const D3DFMT_A1R5G5B5: u32 = 25
+pub const D3DFMT_A4R4G4B4: u32 = 26
+pub const D3DFMT_A8: u32 = 28
+pub const D3DFMT_A2B10G10R10: u32 = 31
+pub const D3DFMT_A8B8G8R8: u32 = 32
+pub const D3DFMT_X8B8G8R8: u32 = 33
+pub const D3DFMT_G16R16: u32 = 34
+pub const D3DFMT_A2R10G10B10: u32 = 35
+pub const D3DFMT_L8: u32 = 50
+pub const D3DFMT_A8L8: u32 = 51
+pub const D3DFMT_D16_LOCKABLE: u32 = 70
+pub const D3DFMT_D32: u32 = 71
+pub const D3DFMT_D24S8: u32 = 75
+pub const D3DFMT_D24X8: u32 = 77
+pub const D3DFMT_D16: u32 = 80
+pub const D3DFMT_D32F_LOCKABLE: u32 = 82
+pub const D3DFMT_VERTEXDATA: u32 = 100
+pub const D3DFMT_INDEX16: u32 = 101
+pub const D3DFMT_INDEX32: u32 = 102
+pub const D3DFMT_A16B16G16R16F: u32 = 113
+pub const D3DFMT_R32F: u32 = 114
+pub const D3DFMT_G32R32F: u32 = 115
+pub const D3DFMT_A32B32G32R32F: u32 = 116
+pub const D3DFMT_DXT1: u32 = 0x3154_5844
+pub const D3DFMT_DXT3: u32 = 0x3354_5844
+pub const D3DFMT_DXT5: u32 = 0x3554_5844
+
+pub const D3DPOOL_DEFAULT: u32 = 0
+pub const D3DPOOL_MANAGED: u32 = 1
+pub const D3DPOOL_SYSTEMMEM: u32 = 2
+pub const D3DPOOL_SCRATCH: u32 = 3
+
+pub const D3DUSAGE_RENDERTARGET: u32 = 0x0000_0001
+pub const D3DUSAGE_DEPTHSTENCIL: u32 = 0x0000_0002
+pub const D3DUSAGE_WRITEONLY: u32 = 0x0000_0008
+pub const D3DUSAGE_SOFTWAREPROCESSING: u32 = 0x0000_0010
+pub const D3DUSAGE_DONOTCLIP: u32 = 0x0000_0020
+pub const D3DUSAGE_POINTS: u32 = 0x0000_0040
+pub const D3DUSAGE_RTPATCHES: u32 = 0x0000_0080
+pub const D3DUSAGE_NPATCHES: u32 = 0x0000_0100
+pub const D3DUSAGE_DYNAMIC: u32 = 0x0000_0200
+pub const D3DUSAGE_AUTOGENMIPMAP: u32 = 0x0000_0400
+pub const D3DUSAGE_DMAP: u32 = 0x0000_4000
+pub const D3DUSAGE_QUERY_LEGACYBUMPMAP: u32 = 0x0000_8000
+pub const D3DUSAGE_QUERY_SRGBREAD: u32 = 0x0001_0000
+pub const D3DUSAGE_QUERY_FILTER: u32 = 0x0002_0000
+pub const D3DUSAGE_QUERY_SRGBWRITE: u32 = 0x0004_0000
+pub const D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING: u32 = 0x0008_0000
+pub const D3DUSAGE_QUERY_VERTEXTEXTURE: u32 = 0x0010_0000
+pub const D3DUSAGE_QUERY_WRAPANDMIP: u32 = 0x0020_0000
+
+pub const D3DRTYPE_SURFACE: u32 = 1
+pub const D3DRTYPE_VOLUME: u32 = 2
+pub const D3DRTYPE_TEXTURE: u32 = 3
+pub const D3DRTYPE_VOLUMETEXTURE: u32 = 4
+pub const D3DRTYPE_CUBETEXTURE: u32 = 5
+pub const D3DRTYPE_VERTEXBUFFER: u32 = 6
+pub const D3DRTYPE_INDEXBUFFER: u32 = 7
+
+pub const D3DPT_POINTLIST: u32 = 1
+pub const D3DPT_LINELIST: u32 = 2
+pub const D3DPT_LINESTRIP: u32 = 3
+pub const D3DPT_TRIANGLELIST: u32 = 4
+pub const D3DPT_TRIANGLESTRIP: u32 = 5
+pub const D3DPT_TRIANGLEFAN: u32 = 6
+
+pub const D3DCLEAR_TARGET: u32 = 0x0000_0001
+pub const D3DCLEAR_ZBUFFER: u32 = 0x0000_0002
+pub const D3DCLEAR_STENCIL: u32 = 0x0000_0004
+
+pub const D3DLOCK_READONLY: u32 = 0x0000_0010
+pub const D3DLOCK_NOSYSLOCK: u32 = 0x0000_0800
+pub const D3DLOCK_NOOVERWRITE: u32 = 0x0000_1000
+pub const D3DLOCK_DISCARD: u32 = 0x0000_2000
+pub const D3DLOCK_DONOTWAIT: u32 = 0x0000_4000
+pub const D3DLOCK_NO_DIRTY_UPDATE: u32 = 0x0000_8000
+
+pub const D3DDEVTYPE_HAL: u32 = 1
+pub const D3DDEVTYPE_REF: u32 = 2
+pub const D3DDEVTYPE_SW: u32 = 3
+pub const D3DDEVTYPE_NULLREF: u32 = 4
+
+pub const D3DCREATE_FPU_PRESERVE: u32 = 0x0000_0002
+pub const D3DCREATE_MULTITHREADED: u32 = 0x0000_0004
+pub const D3DCREATE_PUREDEVICE: u32 = 0x0000_0010
+pub const D3DCREATE_SOFTWARE_VERTEXPROCESSING: u32 = 0x0000_0020
+pub const D3DCREATE_HARDWARE_VERTEXPROCESSING: u32 = 0x0000_0040
+pub const D3DCREATE_MIXED_VERTEXPROCESSING: u32 = 0x0000_0080
+pub const D3DCREATE_DISABLE_DRIVER_MANAGEMENT: u32 = 0x0000_0100
+pub const D3DCREATE_ADAPTERGROUP_DEVICE: u32 = 0x0000_0200
+pub const D3DCREATE_DISABLE_DRIVER_MANAGEMENT_EX: u32 = 0x0000_0400
+pub const D3DCREATE_NOWINDOWCHANGES: u32 = 0x0000_0800
+
+pub const D3DSWAPEFFECT_DISCARD: u32 = 1
+pub const D3DSWAPEFFECT_FLIP: u32 = 2
+pub const D3DSWAPEFFECT_COPY: u32 = 3
+pub const D3DSWAPEFFECT_OVERLAY: u32 = 4
+pub const D3DSWAPEFFECT_FLIPEX: u32 = 5
+
+pub const D3DBACKBUFFER_TYPE_MONO: u32 = 0
+pub const D3DSCANLINEORDERING_PROGRESSIVE: u32 = 1
+pub const D3DDISPLAYROTATION_IDENTITY: u32 = 1
+pub const D3DSPD_IUNKNOWN: u32 = 0x0000_0001
+
+// ---------------------------------------------------------------------------
+// D3DRENDERSTATETYPE, D3DSAMPLERSTATETYPE, D3DDECL*, D3DFVF*
+// ---------------------------------------------------------------------------
+
+pub const D3DRS_ZENABLE: u32 = 7
+pub const D3DRS_FILLMODE: u32 = 8
+pub const D3DRS_SHADEMODE: u32 = 9
+pub const D3DRS_ZWRITEENABLE: u32 = 14
+pub const D3DRS_ALPHATESTENABLE: u32 = 15
+pub const D3DRS_SRCBLEND: u32 = 19
+pub const D3DRS_DESTBLEND: u32 = 20
+pub const D3DRS_CULLMODE: u32 = 22
+pub const D3DRS_ZFUNC: u32 = 23
+pub const D3DRS_ALPHAREF: u32 = 24
+pub const D3DRS_ALPHAFUNC: u32 = 25
+pub const D3DRS_DITHERENABLE: u32 = 26
+pub const D3DRS_ALPHABLENDENABLE: u32 = 27
+pub const D3DRS_FOGENABLE: u32 = 28
+pub const D3DRS_SPECULARENABLE: u32 = 29
+pub const D3DRS_FOGCOLOR: u32 = 34
+pub const D3DRS_RANGEFOGENABLE: u32 = 48
+pub const D3DRS_STENCILENABLE: u32 = 52
+pub const D3DRS_STENCILFAIL: u32 = 53
+pub const D3DRS_STENCILZFAIL: u32 = 54
+pub const D3DRS_STENCILPASS: u32 = 55
+pub const D3DRS_STENCILFUNC: u32 = 56
+pub const D3DRS_STENCILREF: u32 = 57
+pub const D3DRS_STENCILMASK: u32 = 58
+pub const D3DRS_STENCILWRITEMASK: u32 = 59
+pub const D3DRS_CLIPPING: u32 = 136
+pub const D3DRS_LIGHTING: u32 = 137
+pub const D3DRS_AMBIENT: u32 = 139
+pub const D3DRS_COLORVERTEX: u32 = 141
+pub const D3DRS_CLIPPLANEENABLE: u32 = 152
+pub const D3DRS_MULTISAMPLEANTIALIAS: u32 = 161
+pub const D3DRS_COLORWRITEENABLE: u32 = 168
+pub const D3DRS_BLENDOP: u32 = 171
+pub const D3DRS_SCISSORTESTENABLE: u32 = 174
+pub const D3DRS_SLOPESCALEDEPTHBIAS: u32 = 175
+pub const D3DRS_TWOSIDEDSTENCILMODE: u32 = 185
+pub const D3DRS_CCW_STENCILFAIL: u32 = 186
+pub const D3DRS_CCW_STENCILZFAIL: u32 = 187
+pub const D3DRS_CCW_STENCILPASS: u32 = 188
+pub const D3DRS_CCW_STENCILFUNC: u32 = 189
+pub const D3DRS_COLORWRITEENABLE1: u32 = 190
+pub const D3DRS_COLORWRITEENABLE2: u32 = 191
+pub const D3DRS_COLORWRITEENABLE3: u32 = 192
+pub const D3DRS_BLENDFACTOR: u32 = 193
+pub const D3DRS_SRGBWRITEENABLE: u32 = 194
+pub const D3DRS_DEPTHBIAS: u32 = 195
+pub const D3DRS_SEPARATEALPHABLENDENABLE: u32 = 206
+pub const D3DRS_SRCBLENDALPHA: u32 = 207
+pub const D3DRS_DESTBLENDALPHA: u32 = 208
+pub const D3DRS_BLENDOPALPHA: u32 = 209
+
+pub const D3DSAMP_ADDRESSU: u32 = 1
+pub const D3DSAMP_ADDRESSV: u32 = 2
+pub const D3DSAMP_ADDRESSW: u32 = 3
+pub const D3DSAMP_BORDERCOLOR: u32 = 4
+pub const D3DSAMP_MAGFILTER: u32 = 5
+pub const D3DSAMP_MINFILTER: u32 = 6
+pub const D3DSAMP_MIPFILTER: u32 = 7
+pub const D3DSAMP_MIPMAPLODBIAS: u32 = 8
+pub const D3DSAMP_MAXMIPLEVEL: u32 = 9
+pub const D3DSAMP_MAXANISOTROPY: u32 = 10
+pub const D3DSAMP_SRGBTEXTURE: u32 = 11
+pub const D3DSAMP_ELEMENTINDEX: u32 = 12
+pub const D3DSAMP_DMAPOFFSET: u32 = 13
+
+pub const D3DDECLTYPE_FLOAT1: u8 = 0
+pub const D3DDECLTYPE_FLOAT2: u8 = 1
+pub const D3DDECLTYPE_FLOAT3: u8 = 2
+pub const D3DDECLTYPE_FLOAT4: u8 = 3
+pub const D3DDECLTYPE_D3DCOLOR: u8 = 4
+pub const D3DDECLTYPE_UBYTE4: u8 = 5
+pub const D3DDECLTYPE_SHORT2: u8 = 6
+pub const D3DDECLTYPE_SHORT4: u8 = 7
+pub const D3DDECLTYPE_UBYTE4N: u8 = 8
+pub const D3DDECLTYPE_SHORT2N: u8 = 9
+pub const D3DDECLTYPE_SHORT4N: u8 = 10
+pub const D3DDECLTYPE_USHORT2N: u8 = 11
+pub const D3DDECLTYPE_USHORT4N: u8 = 12
+pub const D3DDECLTYPE_UDEC3: u8 = 13
+pub const D3DDECLTYPE_DEC3N: u8 = 14
+pub const D3DDECLTYPE_FLOAT16_2: u8 = 15
+pub const D3DDECLTYPE_FLOAT16_4: u8 = 16
+pub const D3DDECLTYPE_UNUSED: u8 = 17
+
+pub const D3DDECLMETHOD_DEFAULT: u8 = 0
+
+pub const D3DDECLUSAGE_POSITION: u8 = 0
+pub const D3DDECLUSAGE_BLENDWEIGHT: u8 = 1
+pub const D3DDECLUSAGE_BLENDINDICES: u8 = 2
+pub const D3DDECLUSAGE_NORMAL: u8 = 3
+pub const D3DDECLUSAGE_PSIZE: u8 = 4
+pub const D3DDECLUSAGE_TEXCOORD: u8 = 5
+pub const D3DDECLUSAGE_TANGENT: u8 = 6
+pub const D3DDECLUSAGE_BINORMAL: u8 = 7
+pub const D3DDECLUSAGE_TESSFACTOR: u8 = 8
+pub const D3DDECLUSAGE_POSITIONT: u8 = 9
+pub const D3DDECLUSAGE_COLOR: u8 = 10
+pub const D3DDECLUSAGE_FOG: u8 = 11
+pub const D3DDECLUSAGE_DEPTH: u8 = 12
+pub const D3DDECLUSAGE_SAMPLE: u8 = 13
+
+pub const D3DFVF_POSITION_MASK: u32 = 0x400E
+pub const D3DFVF_XYZ: u32 = 0x0002
+pub const D3DFVF_XYZW: u32 = 0x4002
+pub const D3DFVF_NORMAL: u32 = 0x0010
+pub const D3DFVF_PSIZE: u32 = 0x0020
+pub const D3DFVF_DIFFUSE: u32 = 0x0040
+pub const D3DFVF_SPECULAR: u32 = 0x0080
+pub const D3DFVF_TEXCOUNT_MASK: u32 = 0x0F00
+pub const D3DFVF_TEX0: u32 = 0x0000
+pub const D3DFVF_TEX1: u32 = 0x0100
+pub const D3DFVF_TEX2: u32 = 0x0200
+pub const D3DFVF_TEX3: u32 = 0x0300
+pub const D3DFVF_TEX4: u32 = 0x0400
+
+pub const D3DVS_VERSION_3_0: u32 = 0xFFFE_0300
+pub const D3DPS_VERSION_3_0: u32 = 0xFFFF_0300
+
+// ---------------------------------------------------------------------------
+// Exact Win64 guest struct byte sizes
+// ---------------------------------------------------------------------------
+
+pub const GUID_SIZE: u64 = 16
+pub const D3DPRESENT_PARAMETERS_SIZE: u64 = 64
+pub const D3DCAPS9_SIZE: u64 = 304
+pub const D3DADAPTER_IDENTIFIER9_SIZE: u64 = 1104
+pub const D3DDISPLAYMODE_SIZE: u64 = 16
+pub const D3DDISPLAYMODEEX_SIZE: u64 = 24
+pub const D3DDISPLAYMODEFILTER_SIZE: u64 = 12
+pub const D3DDEVICE_CREATION_PARAMETERS_SIZE: u64 = 24
+pub const D3DVIEWPORT9_SIZE: u64 = 24
+pub const D3DVERTEXELEMENT9_SIZE: u64 = 8
+pub const D3DLOCKED_RECT_SIZE: u64 = 16
+pub const D3DSURFACE_DESC_SIZE: u64 = 32
+pub const D3DVERTEXBUFFER_DESC_SIZE: u64 = 24
+pub const D3DINDEXBUFFER_DESC_SIZE: u64 = 20
+pub const D3DRECT_SIZE: u64 = 16
+pub const D3DPOINT_SIZE: u64 = 8
+
+// ---------------------------------------------------------------------------
+// Unaligned guest memory helpers (strictly via `port_guest_mem` align-1 ops)
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `[addr, addr + len)` is non-null (when `len > 0`) and does
+/// not overflow `u64`.
+pub fn guest_range_ok(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(addr, len)).is_ok()
+}
+
+pub fn read_guest_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 2) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn read_guest_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn read_guest_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn read_guest_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 4) { return .None }
+    .Some(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr)))
+}
+
+pub fn write_guest_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn write_guest_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn write_guest_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    write_guest_u32(addr, std.f32.to_bits(v))
+}
+
+priv fn zero_guest_range(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+priv fn write_fixed_cstr(addr: u64, cap: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !zero_guest_range(addr, cap) { return false }
+    (try win32_rt_base.write_cstr_u8_trunc(addr, cap, text)).is_ok()
+}
+
+/// Checked pixel/block layout `(row_pitch_bytes, total_bytes, elem_or_block_bytes, is_block_4x4)`.
+@derive(Copy, Eq, Show)
+pub struct SurfaceLayout {
+    pub row_pitch: u32
+    pub total_bytes: u64
+    pub block_bytes: u32
+    pub is_block: bool
+}
+
+/// Compute tightly-packed Win64 D3D9 surface layout for `(width, height, format)`.
+pub fn surface_layout(width: u32, height: u32, format: u32) -> Option<SurfaceLayout> {
+    if width == 0 || height == 0 || width > sm13_metal.MAX_TEXTURE_DIM || height > sm13_metal.MAX_TEXTURE_DIM {
+        return .None
+    }
+    if format == D3DFMT_DXT1 || format == D3DFMT_DXT3 || format == D3DFMT_DXT5 {
+        let block_bytes: u32 = if format == D3DFMT_DXT1 { 8 } else { 16 }
+        let bw = (width.to_u64() + 3) / 4
+        let bh = (height.to_u64() + 3) / 4
+        let pitch64 = (try port_bytes.checked_mul_u64(bw, block_bytes.to_u64())).ok()?
+        if pitch64 > std.i32.MAX.to_u64() { return .None }
+        let total = (try port_bytes.checked_mul_u64(pitch64, bh)).ok()?
+        if total > MAX_RESOURCE_BYTES { return .None }
+        return .Some(SurfaceLayout { row_pitch: pitch64.to_u32(), total_bytes: total, block_bytes, is_block: true })
+    }
+    let bpp: u32 = match format {
+        28 | 50 => 1
+        23 | 24 | 25 | 26 | 51 | 70 | 80 => 2
+        20 => 3
+        21 | 22 | 31 | 32 | 33 | 34 | 35 | 71 | 75 | 77 | 82 | 114 => 4
+        113 | 115 => 8
+        116 => 16
+        _ => return .None
+    }
+    let pitch64 = (try port_bytes.checked_mul_u64(width.to_u64(), bpp.to_u64())).ok()?
+    if pitch64 > std.i32.MAX.to_u64() { return .None }
+    let total = (try port_bytes.checked_mul_u64(pitch64, height.to_u64())).ok()?
+    if total > MAX_RESOURCE_BYTES { return .None }
+    .Some(SurfaceLayout { row_pitch: pitch64.to_u32(), total_bytes: total, block_bytes: bpp, is_block: false })
+}
+
+/// Return `true` iff `format` is a recognized D3D9 depth/stencil format.
+pub fn is_depth_format(format: u32) -> bool {
+    format == D3DFMT_D16_LOCKABLE
+        || format == D3DFMT_D32
+        || format == D3DFMT_D24S8
+        || format == D3DFMT_D24X8
+        || format == D3DFMT_D16
+        || format == D3DFMT_D32F_LOCKABLE
+}
+
+/// Return `true` iff `format` is a supported 32-bit color render-target / display format.
+pub fn is_color_rt_format(format: u32) -> bool {
+    format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8B8G8R8 || format == D3DFMT_X8B8G8R8
+}
+
+/// Return `true` iff `format` is a recognized D3D9 display-adapter format.
+pub fn is_adapter_format(format: u32) -> bool {
+    format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8R8G8B8 || format == D3DFMT_R5G6B5 || format == D3DFMT_X1R5G5B5 || format == D3DFMT_A2R10G10B10
+}
+
+/// Compute the maximum mipmap chain count (`1 + floor(log2(max(w, h)))`) for `w, h >= 1`.
+pub fn max_mip_levels(width: u32, height: u32) -> u32 {
+    let m = if width >= height { width } else { height }
+    1u32 + sm13_metal.ilog2_u32(m)
+}
+
+// ---------------------------------------------------------------------------
+// 16-byte Microsoft mixed-endian GUID & D3D9 IIDs (`d3d9.h`)
+// ---------------------------------------------------------------------------
+
+/// 128-bit Microsoft mixed-endian `GUID` (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash)
+pub struct Guid {
+    pub data1: u32 = 0
+    pub data2: u16 = 0
+    pub data3: u16 = 0
+    pub data4: [u8; 8] = [0; 8]
+}
+
+pub fn Guid.from_parts(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+    Guid { data1, data2, data3, data4 }
+}
+
+pub fn Guid.eq(a: Guid, b: Guid) -> bool {
+    a.data1 == b.data1
+        && a.data2 == b.data2
+        && a.data3 == b.data3
+        && a.data4[0] == b.data4[0]
+        && a.data4[1] == b.data4[1]
+        && a.data4[2] == b.data4[2]
+        && a.data4[3] == b.data4[3]
+        && a.data4[4] == b.data4[4]
+        && a.data4[5] == b.data4[5]
+        && a.data4[6] == b.data4[6]
+        && a.data4[7] == b.data4[7]
+}
+
+pub fn Guid.to_port_bytes(g: Guid) -> port_bytes.Guid {
+    port_bytes.Guid { data1: g.data1, data2: g.data2, data3: g.data3, data4: g.data4 }
+}
+
+pub fn Guid.to_string(g: Guid) -> str {
+    g.to_port_bytes().to_string()
+}
+
+impl std.Show for Guid {
+    fn show(x: Guid, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+pub fn Guid.read_guest(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, GUID_SIZE) { return .None }
+    let d1 = port_guest_mem.GuestMemSys.rd_u32(addr)
+    let d2 = port_guest_mem.GuestMemSys.rd_u16(addr + 4)
+    let d3 = port_guest_mem.GuestMemSys.rd_u16(addr + 6)
+    let d4: [u8; 8] = [
+        port_guest_mem.GuestMemSys.rd_u8(addr + 8),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 9),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 10),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 11),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 12),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 13),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 14),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 15),
+    ]
+    .Some(Guid { data1: d1, data2: d2, data3: d3, data4: d4 })
+}
+
+pub fn Guid.write_guest(g: Guid, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, GUID_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, g.data1)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 4, g.data2)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 6, g.data3)
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u8(addr + 8 + i, g.data4[i])
+    }
+    true
+}
+
+/// `IUnknown` (`00000000-0000-0000-c000-000000000046`).
+pub fn iid_iunknown() -> Guid {
+    Guid.from_parts(0x0000_0000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46])
+}
+/// `IDirect3D9` (`81bdcbca-64d4-426d-ae8d-ad0147f4275c`).
+pub fn iid_idirect3d9() -> Guid {
+    Guid.from_parts(0x81BD_CBCA, 0x64D4, 0x426D, [0xAE, 0x8D, 0xAD, 0x01, 0x47, 0xF4, 0x27, 0x5C])
+}
+/// `IDirect3D9Ex` (`02177241-69fc-400c-8ff1-93a44df6861d`).
+pub fn iid_idirect3d9ex() -> Guid {
+    Guid.from_parts(0x0217_7241, 0x69FC, 0x400C, [0x8F, 0xF1, 0x93, 0xA4, 0x4D, 0xF6, 0x86, 0x1D])
+}
+/// `IDirect3DDevice9` (`d0223b96-bf7a-43fd-92bd-a43b0d82b9eb`).
+pub fn iid_idirect3ddevice9() -> Guid {
+    Guid.from_parts(0xD022_3B96, 0xBF7A, 0x43FD, [0x92, 0xBD, 0xA4, 0x3B, 0x0D, 0x82, 0xB9, 0xEB])
+}
+/// `IDirect3DDevice9Ex` (`b18b10ce-2649-405a-870f-95f777d4313a`).
+pub fn iid_idirect3ddevice9ex() -> Guid {
+    Guid.from_parts(0xB18B_10CE, 0x2649, 0x405A, [0x87, 0x0F, 0x95, 0xF7, 0x77, 0xD4, 0x31, 0x3A])
+}
+/// `IDirect3DResource9` (`05eec05d-8f7d-4362-b999-d1baf357c704`).
+pub fn iid_idirect3dresource9() -> Guid {
+    Guid.from_parts(0x05EE_C05D, 0x8F7D, 0x4362, [0xB9, 0x99, 0xD1, 0xBA, 0xF3, 0x57, 0xC7, 0x04])
+}
+/// `IDirect3DBaseTexture9` (`580ca87e-1d3c-4d54-991d-b7d3e3c298ce`).
+pub fn iid_idirect3dbasetexture9() -> Guid {
+    Guid.from_parts(0x580C_A87E, 0x1D3C, 0x4D54, [0x99, 0x1D, 0xB7, 0xD3, 0xE3, 0xC2, 0x98, 0xCE])
+}
+/// `IDirect3DTexture9` (`85c31227-3de5-4f00-9b3a-f11ac38c18b5`).
+pub fn iid_idirect3dtexture9() -> Guid {
+    Guid.from_parts(0x85C3_1227, 0x3DE5, 0x4F00, [0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5])
+}
+/// `IDirect3DSurface9` (`0cfbaf3a-9ff6-429a-99b3-a2796af8b89b`).
+pub fn iid_idirect3dsurface9() -> Guid {
+    Guid.from_parts(0x0CFB_AF3A, 0x9FF6, 0x429A, [0x99, 0xB3, 0xA2, 0x79, 0x6A, 0xF8, 0xB8, 0x9B])
+}
+/// `IDirect3DVertexBuffer9` (`b64bb1b5-fd70-4df6-bf91-19d0a12455e3`).
+pub fn iid_idirect3dvertexbuffer9() -> Guid {
+    Guid.from_parts(0xB64B_B1B5, 0xFD70, 0x4DF6, [0xBF, 0x91, 0x19, 0xD0, 0xA1, 0x24, 0x55, 0xE3])
+}
+/// `IDirect3DIndexBuffer9` (`7c9dd65e-d3f7-4529-acee-785830acde35`).
+pub fn iid_idirect3dindexbuffer9() -> Guid {
+    Guid.from_parts(0x7C9D_D65E, 0xD3F7, 0x4529, [0xAC, 0xEE, 0x78, 0x58, 0x30, 0xAC, 0xDE, 0x35])
+}
+/// `IDirect3DVertexDeclaration9` (`dd13c59c-36fa-4098-a8fb-c7ed39dc8546`).
+pub fn iid_idirect3dvertexdeclaration9() -> Guid {
+    Guid.from_parts(0xDD13_C59C, 0x36FA, 0x4098, [0xA8, 0xFB, 0xC7, 0xED, 0x39, 0xDC, 0x85, 0x46])
+}
+/// `IDirect3DVertexShader9` (`efc5557e-6265-4613-8a94-43857889eb36`).
+pub fn iid_idirect3dvertexshader9() -> Guid {
+    Guid.from_parts(0xEFC5_557E, 0x6265, 0x4613, [0x8A, 0x94, 0x43, 0x85, 0x78, 0x89, 0xEB, 0x36])
+}
+/// `IDirect3DPixelShader9` (`6d3bdbdc-5b02-4415-b852-ce5e8bccb289`).
+pub fn iid_idirect3dpixelshader9() -> Guid {
+    Guid.from_parts(0x6D3B_DBDC, 0x5B02, 0x4415, [0xB8, 0x52, 0xCE, 0x5E, 0x8B, 0xCC, 0xB2, 0x89])
+}
+
+// ---------------------------------------------------------------------------
+// Value records (all structs > 64 bytes omit `Copy`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct D3dRect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn D3dRect.read_guest(addr: u64) -> Option<D3dRect> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DRECT_SIZE) { return .None }
+    .Some(D3dRect {
+        left: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        top: port_guest_mem.GuestMemSys.rd_u32(addr + 4).cast_signed()
+        right: port_guest_mem.GuestMemSys.rd_u32(addr + 8).cast_signed()
+        bottom: port_guest_mem.GuestMemSys.rd_u32(addr + 12).cast_signed()
+    })
+}
+
+pub fn D3dRect.write_guest(r: D3dRect, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DRECT_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, r.left.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, r.top.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8, r.right.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12, r.bottom.cast_unsigned())
+    true
+}
+
+pub fn D3dRect.intersect(a: D3dRect, b: D3dRect) -> Option<D3dRect> {
+    let l = if a.left > b.left { a.left } else { b.left }
+    let t = if a.top > b.top { a.top } else { b.top }
+    let r = if a.right < b.right { a.right } else { b.right }
+    let bot = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    if l < r && t < bot {
+        .Some(D3dRect { left: l, top: t, right: r, bottom: bot })
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D3dPoint {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+pub fn D3dPoint.read_guest(addr: u64) -> Option<D3dPoint> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DPOINT_SIZE) { return .None }
+    .Some(D3dPoint {
+        x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        y: port_guest_mem.GuestMemSys.rd_u32(addr + 4).cast_signed()
+    })
+}
+
+/// `D3DDISPLAYMODE` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dDisplayMode {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub refresh_rate: u32 = 0
+    pub format: u32 = 0
+}
+
+pub fn D3dDisplayMode.read_guest(addr: u64) -> Option<D3dDisplayMode> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DDISPLAYMODE_SIZE) { return .None }
+    .Some(D3dDisplayMode {
+        width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+        refresh_rate: port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 12)
+    })
+}
+
+pub fn D3dDisplayMode.write_guest(m: D3dDisplayMode, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DDISPLAYMODE_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, m.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, m.height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8, m.refresh_rate)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12, m.format)
+    true
+}
+
+/// `D3DDISPLAYMODEEX` (24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dDisplayModeEx {
+    pub size: u32 = 24
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub refresh_rate: u32 = 0
+    pub format: u32 = 0
+    pub scanline_ordering: u32 = D3DSCANLINEORDERING_PROGRESSIVE
+}
+
+pub fn D3dDisplayModeEx.write_guest(m: D3dDisplayModeEx, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DDISPLAYMODEEX_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, m.size)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, m.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8, m.height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12, m.refresh_rate)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16, m.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20, m.scanline_ordering)
+    true
+}
+
+/// `D3DPRESENT_PARAMETERS` (64 bytes on Win64).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dPresentParameters {
+    pub back_buffer_width: u32 = 0
+    pub back_buffer_height: u32 = 0
+    pub back_buffer_format: u32 = D3DFMT_UNKNOWN
+    pub back_buffer_count: u32 = 1
+    pub multi_sample_type: u32 = 0
+    pub multi_sample_quality: u32 = 0
+    pub swap_effect: u32 = D3DSWAPEFFECT_DISCARD
+    pub device_window: u64 = 0
+    pub windowed: u32 = 1
+    pub enable_auto_depth_stencil: u32 = 0
+    pub auto_depth_stencil_format: u32 = D3DFMT_UNKNOWN
+    pub flags: u32 = 0
+    pub full_screen_refresh_rate_in_hz: u32 = 0
+    pub presentation_interval: u32 = 0
+}
+
+pub fn D3dPresentParameters.read_guest(addr: u64) -> Option<D3dPresentParameters> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DPRESENT_PARAMETERS_SIZE) { return .None }
+    .Some(D3dPresentParameters {
+        back_buffer_width: port_guest_mem.GuestMemSys.rd_u32(addr + 0x00)
+        back_buffer_height: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04)
+        back_buffer_format: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08)
+        back_buffer_count: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0C)
+        multi_sample_type: port_guest_mem.GuestMemSys.rd_u32(addr + 0x10)
+        multi_sample_quality: port_guest_mem.GuestMemSys.rd_u32(addr + 0x14)
+        swap_effect: port_guest_mem.GuestMemSys.rd_u32(addr + 0x18)
+        device_window: port_guest_mem.GuestMemSys.rd_u64(addr + 0x20)
+        windowed: port_guest_mem.GuestMemSys.rd_u32(addr + 0x28)
+        enable_auto_depth_stencil: port_guest_mem.GuestMemSys.rd_u32(addr + 0x2C)
+        auto_depth_stencil_format: port_guest_mem.GuestMemSys.rd_u32(addr + 0x30)
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x34)
+        full_screen_refresh_rate_in_hz: port_guest_mem.GuestMemSys.rd_u32(addr + 0x38)
+        presentation_interval: port_guest_mem.GuestMemSys.rd_u32(addr + 0x3C)
+    })
+}
+
+pub fn D3dPresentParameters.write_guest(pp: D3dPresentParameters, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DPRESENT_PARAMETERS_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x00, pp.back_buffer_width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04, pp.back_buffer_height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08, pp.back_buffer_format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0C, pp.back_buffer_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10, pp.multi_sample_type)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x14, pp.multi_sample_quality)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x18, pp.swap_effect)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x1C, 0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x20, pp.device_window)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x28, pp.windowed)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x2C, pp.enable_auto_depth_stencil)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x30, pp.auto_depth_stencil_format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x34, pp.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x38, pp.full_screen_refresh_rate_in_hz)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x3C, pp.presentation_interval)
+    true
+}
+
+/// `D3DDEVICE_CREATION_PARAMETERS` (24 bytes on Win64).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dDeviceCreationParameters {
+    pub adapter_ordinal: u32 = 0
+    pub device_type: u32 = D3DDEVTYPE_HAL
+    pub focus_window: u64 = 0
+    pub behavior_flags: u32 = 0
+}
+
+pub fn D3dDeviceCreationParameters.write_guest(p: D3dDeviceCreationParameters, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DDEVICE_CREATION_PARAMETERS_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x00, p.adapter_ordinal)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04, p.device_type)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x08, p.focus_window)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10, p.behavior_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x14, 0)
+    true
+}
+
+/// `D3DVIEWPORT9` (24 bytes).
+@derive(Copy, Default, Show)
+pub struct D3dViewport9 {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub min_z: f32 = 0.0f32
+    pub max_z: f32 = 1.0f32
+}
+
+pub fn D3dViewport9.read_guest(addr: u64) -> Option<D3dViewport9> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DVIEWPORT9_SIZE) { return .None }
+    .Some(D3dViewport9 {
+        x: port_guest_mem.GuestMemSys.rd_u32(addr + 0x00)
+        y: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04)
+        width: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0C)
+        min_z: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 0x10))
+        max_z: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 0x14))
+    })
+}
+
+pub fn D3dViewport9.write_guest(vp: D3dViewport9, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DVIEWPORT9_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x00, vp.x)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04, vp.y)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08, vp.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0C, vp.height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10, std.f32.to_bits(vp.min_z))
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x14, std.f32.to_bits(vp.max_z))
+    true
+}
+
+/// `D3DVERTEXELEMENT9` (8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dVertexElement9 {
+    pub stream: u16 = 0
+    pub offset: u16 = 0
+    pub elem_type: u8 = 0
+    pub method: u8 = 0
+    pub usage: u8 = 0
+    pub usage_index: u8 = 0
+}
+
+pub fn D3dVertexElement9.end() -> D3dVertexElement9 {
+    D3dVertexElement9 { stream: 0x00FF, offset: 0, elem_type: D3DDECLTYPE_UNUSED, method: 0, usage: 0, usage_index: 0 }
+}
+
+pub fn D3dVertexElement9.is_end(e: D3dVertexElement9) -> bool {
+    e.stream == 0x00FF && e.elem_type == D3DDECLTYPE_UNUSED
+}
+
+pub fn D3dVertexElement9.read_guest(addr: u64) -> Option<D3dVertexElement9> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DVERTEXELEMENT9_SIZE) { return .None }
+    .Some(D3dVertexElement9 {
+        stream: port_guest_mem.GuestMemSys.rd_u16(addr + 0)
+        offset: port_guest_mem.GuestMemSys.rd_u16(addr + 2)
+        elem_type: port_guest_mem.GuestMemSys.rd_u8(addr + 4)
+        method: port_guest_mem.GuestMemSys.rd_u8(addr + 5)
+        usage: port_guest_mem.GuestMemSys.rd_u8(addr + 6)
+        usage_index: port_guest_mem.GuestMemSys.rd_u8(addr + 7)
+    })
+}
+
+pub fn D3dVertexElement9.write_guest(e: D3dVertexElement9, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DVERTEXELEMENT9_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr + 0, e.stream)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 2, e.offset)
+    port_guest_mem.GuestMemSys.wr_u8(addr + 4, e.elem_type)
+    port_guest_mem.GuestMemSys.wr_u8(addr + 5, e.method)
+    port_guest_mem.GuestMemSys.wr_u8(addr + 6, e.usage)
+    port_guest_mem.GuestMemSys.wr_u8(addr + 7, e.usage_index)
+    true
+}
+
+/// `D3DLOCKED_RECT` (16 bytes on Win64).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dLockedRect {
+    pub pitch: i32 = 0
+    pub bits: u64 = 0
+}
+
+pub fn D3dLockedRect.read_guest(addr: u64) -> Option<D3dLockedRect> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DLOCKED_RECT_SIZE) { return .None }
+    .Some(D3dLockedRect {
+        pitch: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        bits: port_guest_mem.GuestMemSys.rd_u64(addr + 8)
+    })
+}
+
+pub fn D3dLockedRect.write_guest(lr: D3dLockedRect, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DLOCKED_RECT_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, lr.pitch.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, 0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8, lr.bits)
+    true
+}
+
+/// `D3DSURFACE_DESC` (32 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dSurfaceDesc {
+    pub format: u32 = 0
+    pub res_type: u32 = D3DRTYPE_SURFACE
+    pub usage: u32 = 0
+    pub pool: u32 = D3DPOOL_DEFAULT
+    pub multi_sample_type: u32 = 0
+    pub multi_sample_quality: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+pub fn D3dSurfaceDesc.read_guest(addr: u64) -> Option<D3dSurfaceDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DSURFACE_DESC_SIZE) { return .None }
+    .Some(D3dSurfaceDesc {
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 0x00)
+        res_type: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08)
+        pool: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0C)
+        multi_sample_type: port_guest_mem.GuestMemSys.rd_u32(addr + 0x10)
+        multi_sample_quality: port_guest_mem.GuestMemSys.rd_u32(addr + 0x14)
+        width: port_guest_mem.GuestMemSys.rd_u32(addr + 0x18)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 0x1C)
+    })
+}
+
+pub fn D3dSurfaceDesc.write_guest(d: D3dSurfaceDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DSURFACE_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x00, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04, d.res_type)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08, d.usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0C, d.pool)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10, d.multi_sample_type)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x14, d.multi_sample_quality)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x18, d.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x1C, d.height)
+    true
+}
+
+/// `D3DVERTEXBUFFER_DESC` (24 bytes per `d3d9types.h`).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dVertexBufferDesc {
+    pub format: u32 = D3DFMT_VERTEXDATA
+    pub res_type: u32 = D3DRTYPE_VERTEXBUFFER
+    pub usage: u32 = 0
+    pub pool: u32 = D3DPOOL_DEFAULT
+    pub size: u32 = 0
+    pub fvf: u32 = 0
+}
+
+pub fn D3dVertexBufferDesc.read_guest(addr: u64) -> Option<D3dVertexBufferDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DVERTEXBUFFER_DESC_SIZE) { return .None }
+    .Some(D3dVertexBufferDesc {
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 0x00)
+        res_type: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08)
+        pool: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0C)
+        size: port_guest_mem.GuestMemSys.rd_u32(addr + 0x10)
+        fvf: port_guest_mem.GuestMemSys.rd_u32(addr + 0x14)
+    })
+}
+
+pub fn D3dVertexBufferDesc.write_guest(d: D3dVertexBufferDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DVERTEXBUFFER_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x00, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04, d.res_type)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08, d.usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0C, d.pool)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10, d.size)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x14, d.fvf)
+    true
+}
+
+/// `D3DINDEXBUFFER_DESC` (20 bytes per `d3d9types.h`).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dIndexBufferDesc {
+    pub format: u32 = D3DFMT_INDEX16
+    pub res_type: u32 = D3DRTYPE_INDEXBUFFER
+    pub usage: u32 = 0
+    pub pool: u32 = D3DPOOL_DEFAULT
+    pub size: u32 = 0
+}
+
+pub fn D3dIndexBufferDesc.read_guest(addr: u64) -> Option<D3dIndexBufferDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DINDEXBUFFER_DESC_SIZE) { return .None }
+    .Some(D3dIndexBufferDesc {
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 0x00)
+        res_type: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08)
+        pool: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0C)
+        size: port_guest_mem.GuestMemSys.rd_u32(addr + 0x10)
+    })
+}
+
+pub fn D3dIndexBufferDesc.write_guest(d: D3dIndexBufferDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DINDEXBUFFER_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x00, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04, d.res_type)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08, d.usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0C, d.pool)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10, d.size)
+    true
+}
+
+/// `D3DVSHADERCAPS2_0` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dVShaderCaps20 {
+    pub caps: u32 = 0
+    pub dynamic_flow_control_depth: i32 = 24
+    pub num_temps: i32 = 32
+    pub static_flow_control_depth: i32 = 4
+}
+
+/// `D3DPSHADERCAPS2_0` (20 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct D3dPShaderCaps20 {
+    pub caps: u32 = 0
+    pub dynamic_flow_control_depth: i32 = 24
+    pub num_temps: i32 = 32
+    pub static_flow_control_depth: i32 = 4
+    pub num_instruction_slots: i32 = 512
+}
+
+/// `D3DCAPS9` (304 bytes = 76 32-bit fields; omits `Copy` because `> 64` B).
+pub struct D3dCaps9 {
+    pub words: Vec<u32>
+}
+
+pub fn D3dCaps9.default_sm30(adapter: u32, device_type: u32) -> D3dCaps9 {
+    let w: Vec<u32> = Vec.with_capacity(76)
+    for _ in 0u64..76u64 { w.push(0u32) }
+    w[0] = device_type                 // +0x000 DeviceType
+    w[1] = adapter                     // +0x004 AdapterOrdinal
+    w[2] = 0                           // +0x008 Caps
+    w[3] = 0x2000_0000                 // +0x00C Caps2: DYNAMICTEXTURES
+    w[4] = 0x0000_0320                 // +0x010 Caps3: ALPHA_FULLSCREEN_FLIP_OR_DISCARD | COPY_TO_VIDMEM | COPY_TO_SYSTEMMEM
+    w[5] = 0x8000_0001                 // +0x014 PresentationIntervals: IMMEDIATE | ONE
+    w[6] = 0                           // +0x018 CursorCaps
+    w[7] = 0x0019_A700                 // +0x01C DevCaps: PUREDEVICE | HWRASTERIZATION | HWTL | DRAWPRIMITIVES2EX/2 | TEXTURE*
+    w[8] = 0x0002_08F2                 // +0x020 PrimitiveMiscCaps: CULLNONE/CW/CCW | COLORWRITEENABLE | BLENDOP | SEPARATEALPHABLEND | MASKZ
+    w[9] = 0x0100_0010                 // +0x024 RasterCaps: SCISSORTEST | ZTEST
+    w[10] = 0x0000_00FF                // +0x028 ZCmpCaps: all 8 D3DCMPFUNC
+    w[11] = 0x0000_07FF                // +0x02C SrcBlendCaps: D3DBLEND_ZERO..SRCALPHASAT
+    w[12] = 0x0000_07FF                // +0x030 DestBlendCaps: D3DBLEND_ZERO..SRCALPHASAT
+    w[13] = 0x0000_0000                // +0x034 AlphaCmpCaps (alpha test not enabled on sync path)
+    w[14] = 0x0000_4008                // +0x038 ShadeCaps: COLORGOURAUDRGB | ALPHAGOURAUDBLEND
+    w[15] = 0x0000_4005                // +0x03C TextureCaps: PERSPECTIVE | ALPHA | MIPMAP
+    w[16] = 0x0303_0300                // +0x040 TextureFilterCaps: MIN/MIP/MAG POINT|LINEAR
+    w[17] = 0x0000_0000                // +0x044 CubeTextureFilterCaps
+    w[18] = 0x0000_0000                // +0x048 VolumeTextureFilterCaps
+    w[19] = 0x0000_0017                // +0x04C TextureAddressCaps: WRAP | MIRROR | CLAMP | INDEPENDENTUV
+    w[20] = 0x0000_0000                // +0x050 VolumeTextureAddressCaps
+    w[21] = 0x0000_0000                // +0x054 LineCaps
+    w[22] = sm13_metal.MAX_TEXTURE_DIM // +0x058 MaxTextureWidth (16384)
+    w[23] = sm13_metal.MAX_TEXTURE_DIM // +0x05C MaxTextureHeight (16384)
+    w[24] = 2048                       // +0x060 MaxVolumeExtent
+    w[25] = sm13_metal.MAX_TEXTURE_DIM // +0x064 MaxTextureRepeat
+    w[26] = sm13_metal.MAX_TEXTURE_DIM // +0x068 MaxTextureAspectRatio
+    w[27] = 1                          // +0x06C MaxAnisotropy
+    w[28] = std.f32.to_bits(1.0e10f32) // +0x070 MaxVertexW
+    w[29] = std.f32.to_bits(-32768.0f32) // +0x074 GuardBandLeft
+    w[30] = std.f32.to_bits(-32768.0f32) // +0x078 GuardBandTop
+    w[31] = std.f32.to_bits(32768.0f32)  // +0x07C GuardBandRight
+    w[32] = std.f32.to_bits(32768.0f32)  // +0x080 GuardBandBottom
+    w[33] = std.f32.to_bits(0.0f32)    // +0x084 ExtentsAdjust
+    w[34] = 0                          // +0x088 StencilCaps
+    w[35] = 0x0000_0008                // +0x08C FVFCaps (8 texcoord sets)
+    w[36] = 0x0000_0001                // +0x090 TextureOpCaps
+    w[37] = 8                          // +0x094 MaxTextureBlendStages
+    w[38] = 8                          // +0x098 MaxSimultaneousTextures
+    w[39] = 0x0000_0000                // +0x09C VertexProcessingCaps
+    w[40] = 8                          // +0x0A0 MaxActiveLights
+    w[41] = 0                          // +0x0A4 MaxUserClipPlanes
+    w[42] = 0                          // +0x0A8 MaxVertexBlendMatrices
+    w[43] = 0                          // +0x0AC MaxVertexBlendMatrixIndex
+    w[44] = std.f32.to_bits(1.0f32)    // +0x0B0 MaxPointSize
+    w[45] = 0x00FF_FFFF                // +0x0B4 MaxPrimitiveCount
+    w[46] = 0x00FF_FFFF                // +0x0B8 MaxVertexIndex
+    w[47] = 16                         // +0x0BC MaxStreams
+    w[48] = 2048                       // +0x0C0 MaxStreamStride
+    w[49] = D3DVS_VERSION_3_0          // +0x0C4 VertexShaderVersion (0xFFFE_0300)
+    w[50] = 256                        // +0x0C8 MaxVertexShaderConst
+    w[51] = D3DPS_VERSION_3_0          // +0x0CC PixelShaderVersion (0xFFFF_0300)
+    w[52] = std.f32.to_bits(65504.0f32) // +0x0D0 PixelShader1xMaxValue
+    w[53] = 0x0000_0041                // +0x0D4 DevCaps2: STREAMOFFSET | VERTEXELEMENTSCANSHARESTREAMOFFSET
+    w[54] = std.f32.to_bits(0.0f32)    // +0x0D8 MaxNpatchTessellationLevel
+    w[55] = 0                          // +0x0DC Reserved5
+    w[56] = 0                          // +0x0E0 MasterAdapterOrdinal
+    w[57] = 0                          // +0x0E4 AdapterOrdinalInGroup
+    w[58] = 1                          // +0x0E8 NumberOfAdaptersInGroup
+    w[59] = 0x0000_033F                // +0x0EC DeclTypes: UBYTE4..USHORT4N | FLOAT16_2 | FLOAT16_4 (no UDEC3/DEC3N)
+    w[60] = 1                          // +0x0F0 NumSimultaneousRTs (honest: 1 RT on sync SM1-3 path)
+    w[61] = 0x0000_0000                // +0x0F4 StretchRectFilterCaps
+    // +0x0F8 VS20Caps (4 DWORDs)
+    w[62] = 0                          // Caps (predication unsupported)
+    w[63] = 24                         // DynamicFlowControlDepth
+    w[64] = 32                         // NumTemps
+    w[65] = 4                          // StaticFlowControlDepth
+    // +0x108 PS20Caps (5 DWORDs)
+    w[66] = 0x0000_001B                // Caps: ARBITRARYSWIZZLE | GRADIENTINSTRUCTIONS | NODEPENDENTREADLIMIT | NOTEXINSTRUCTIONLIMIT
+    w[67] = 24                         // DynamicFlowControlDepth
+    w[68] = 32                         // NumTemps
+    w[69] = 4                          // StaticFlowControlDepth
+    w[70] = 512                        // NumInstructionSlots
+    // +0x11C tail (5 DWORDs)
+    w[71] = 0x0303_0300                // +0x11C VertexTextureFilterCaps
+    w[72] = 65535                      // +0x120 MaxVShaderInstructionsExecuted
+    w[73] = 65535                      // +0x124 MaxPShaderInstructionsExecuted
+    w[74] = 4096                       // +0x128 MaxVertexShader30InstructionSlots
+    w[75] = 4096                       // +0x12C MaxPixelShader30InstructionSlots
+    D3dCaps9 { words: move w }
+}
+
+pub fn D3dCaps9.write_guest(c: D3dCaps9, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DCAPS9_SIZE) { return false }
+    let n = if c.words.len() < 76 { c.words.len() } else { 76 }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(addr + i * 4, c.words[i])
+    }
+    for i in n..76u64 {
+        port_guest_mem.GuestMemSys.wr_u32(addr + i * 4, 0)
+    }
+    true
+}
+
+pub fn D3dCaps9.read_guest(addr: u64) -> Option<D3dCaps9> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DCAPS9_SIZE) { return .None }
+    let w: Vec<u32> = Vec.with_capacity(76)
+    for i in 0u64..76u64 {
+        w.push(port_guest_mem.GuestMemSys.rd_u32(addr + i * 4))
+    }
+    .Some(D3dCaps9 { words: move w })
+}
+
+/// `D3DADAPTER_IDENTIFIER9` (1104 bytes on Win64; omits `Copy` because `> 64` B).
+pub struct D3dAdapterIdentifier9 {
+    pub driver: str
+    pub description: str
+    pub device_name: str
+    pub driver_version: i64
+    pub vendor_id: u32
+    pub device_id: u32
+    pub sub_sys_id: u32
+    pub revision: u32
+    pub device_identifier: Guid
+    pub whql_level: u32
+}
+
+pub fn D3dAdapterIdentifier9.default_primary() -> D3dAdapterIdentifier9 {
+    D3dAdapterIdentifier9 {
+        driver: "d3d9.dll"
+        description: "Apple Silicon Display Adapter"
+        device_name: r"\\.\DISPLAY1"
+        driver_version: ((32i64 << 48) | (15i64 << 16) | 4000i64)
+        vendor_id: 0x106B
+        device_id: 0x0001
+        sub_sys_id: 0x106B_0001
+        revision: 1
+        device_identifier: Guid.from_parts(0x4153_5046, 0x4433, 0x4439, [0x80, 0x00, 0x10, 0x6B, 0x00, 0x00, 0x00, 0x01])
+        whql_level: 1
+    }
+}
+
+pub fn D3dAdapterIdentifier9.write_guest(id: D3dAdapterIdentifier9, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3DADAPTER_IDENTIFIER9_SIZE) { return false }
+    if !write_fixed_cstr(addr + 0x000, MAX_DEVICE_IDENTIFIER_STRING, id.driver) { return false }
+    if !write_fixed_cstr(addr + 0x200, MAX_DEVICE_IDENTIFIER_STRING, id.description) { return false }
+    if !write_fixed_cstr(addr + 0x400, ADAPTER_DEVICE_NAME_BYTES, id.device_name) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x420, id.driver_version.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x428, id.vendor_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x42C, id.device_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x430, id.sub_sys_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x434, id.revision)
+    if !id.device_identifier.write_guest(addr + 0x438) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x448, id.whql_level)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x44C, 0)
+    true
+}
+
+/// Default `D3DRENDERSTATETYPE` value per Microsoft Learn Direct3D 9 docs.
+pub fn default_render_state(state: u32, auto_depth: bool) -> u32 {
+    match state {
+        7 => if auto_depth { 1 } else { 0 } // D3DRS_ZENABLE
+        8 => 3                              // D3DRS_FILLMODE = D3DFILL_SOLID
+        9 => 2                              // D3DRS_SHADEMODE = D3DSHADE_GOURAUD
+        14 => 1                             // D3DRS_ZWRITEENABLE
+        19 => 2                             // D3DRS_SRCBLEND = D3DBLEND_ONE
+        20 => 1                             // D3DRS_DESTBLEND = D3DBLEND_ZERO
+        22 => 3                             // D3DRS_CULLMODE = D3DCULL_CCW
+        23 => 4                             // D3DRS_ZFUNC = D3DCMP_LESSEQUAL
+        25 => 8                             // D3DRS_ALPHAFUNC = D3DCMP_ALWAYS
+        53 | 54 | 55 => 1                   // D3DSTENCILOP_KEEP
+        56 => 8                             // D3DCMP_ALWAYS
+        58 | 59 => 0xFFFF_FFFF              // stencil masks
+        136 => 1                            // D3DRS_CLIPPING
+        137 => 1                            // D3DRS_LIGHTING
+        141 => 1                            // D3DRS_COLORVERTEX
+        161 => 1                            // D3DRS_MULTISAMPLEANTIALIAS
+        168 | 190 | 191 | 192 => 0xF        // D3DRS_COLORWRITEENABLE*
+        171 => 1                            // D3DRS_BLENDOP = D3DBLENDOP_ADD
+        186 | 187 | 188 => 1                // CCW stencil ops = KEEP
+        189 => 8                            // CCW stencil func = ALWAYS
+        193 => 0xFFFF_FFFF                  // D3DRS_BLENDFACTOR
+        207 => 2                            // D3DRS_SRCBLENDALPHA = D3DBLEND_ONE
+        208 => 1                            // D3DRS_DESTBLENDALPHA = D3DBLEND_ZERO
+        209 => 1                            // D3DRS_BLENDOPALPHA = D3DBLENDOP_ADD
+        _ => 0
+    }
+}
+
+/// Default `D3DSAMPLERSTATETYPE` value per Microsoft Learn Direct3D 9 docs.
+pub fn default_sampler_state(stype: u32) -> u32 {
+    match stype {
+        1 | 2 | 3 => 1 // ADDRESSU/V/W = D3DTADDRESS_WRAP
+        5 | 6 => 1     // MAG/MINFILTER = D3DTEXF_POINT
+        7 => 0         // MIPFILTER = D3DTEXF_NONE
+        10 => 1        // MAXANISOTROPY = 1
+        _ => 0
+    }
+}
+
+/// Pack `(sampler_slot, state_type)` into a collision-free `u64` map key.
+pub fn sampler_state_key(sampler: u32, stype: u32) -> u64 {
+    (sampler.to_u64() << 32) | stype.to_u64()
+}
+
+/// Return `true` iff `sampler` is a valid D3D9 pixel (`0..15`), DMAP (`256`), or vertex (`257..260`) sampler index.
+pub fn is_valid_sampler_slot(sampler: u32) -> bool {
+    sampler < 16 || (sampler >= D3DVERTEXTEXTURESAMPLER0 && sampler <= D3DVERTEXTEXTURESAMPLER3) || sampler == D3DDMAPSAMPLER
+}
+
+/// Convert a D3D9 texture/sampler stage index to `0..20` (`0..15` PS, `16..19` VS).
+pub fn texture_slot_index(stage: u32) -> Option<u64> {
+    if stage < 16 {
+        .Some(stage.to_u64())
+    } else if stage >= D3DVERTEXTEXTURESAMPLER0 && stage <= D3DVERTEXTEXTURESAMPLER3 {
+        .Some(16u64 + (stage - D3DVERTEXTEXTURESAMPLER0).to_u64())
+    } else {
+        .None
+    }
+}
