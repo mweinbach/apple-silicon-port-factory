@@ -1,0 +1,842 @@
+namespace dxil_opt
+
+// Core DXIL SSA optimization facade, bounded 4-round fixed-point driver, typed
+// errors, pass selection (strictly the 6 default-enabled passes), statistics,
+// and shared IR/arithmetic helpers.
+//
+// Zero FFI, zero host capabilities in library code (`caps: []`), zero wave/quad
+// logic, and strictly game-agnostic. Every IR-modifying pass re-verifies the
+// shader via `dxil_parse.verify_ordinary`, rebuilds `dxil_bind.BindingPlan` via
+// `dxil_bind.plan_shader_with_profile`, rechecks live-`undef` PHI guards, and
+// re-verifies convergence so `OptResult.{shader, plan, hints}` stay consistent.
+
+/// Maximum fixed-point optimization rounds executed per `optimize_shader` call.
+pub const MAX_OPT_ROUNDS: u64 = 4u64
+
+/// Typed, recoverable error returned by `dxil_opt`, preserving the `Invalid` vs
+/// `Unsupported` distinction of `dxil_parse.DxilParseError` and `dxil_bind.BindError`.
+/// Only `.Unsupported` denotes a genuinely declined shader construct.
+@derive(Eq)
+pub enum OptError {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `OptError.Invalid`.
+pub fn OptError.is_invalid(e: OptError) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return `true` iff `e` is `OptError.Unsupported`.
+pub fn OptError.is_unsupported(e: OptError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return the inner diagnostic message of `e`.
+pub fn OptError.message(e: OptError) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Prefix `e`'s diagnostic message with `where_label`, preserving its variant.
+pub fn OptError.at(e: OptError, where_label: str) -> OptError {
+    match e {
+        .Invalid(s) => .Invalid("$where_label: $s")
+        .Unsupported(s) => .Unsupported("$where_label: $s")
+    }
+}
+
+/// Format `e` for human-readable diagnostics.
+pub fn OptError.to_string(e: OptError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL optimization: $s"
+        .Unsupported(s) => "unsupported DXIL optimization: $s"
+    }
+}
+
+impl std.Show for OptError {
+    fn show(x: OptError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Lift a `dxil_parse.DxilParseError` into `OptError`, preserving its variant.
+pub fn OptError.from_parse(e: dxil_parse.DxilParseError) -> OptError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxil_bind.BindError` into `OptError`, preserving its variant.
+pub fn OptError.from_bind(e: dxil_bind.BindError) -> OptError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Enabled-pass selection containing strictly the 6 default-enabled DXIL passes.
+@derive(Copy, Eq, Hash, Show)
+pub struct Passes {
+    pub simplify: bool
+    pub prune_control_flow: bool
+    pub common_expressions: bool
+    pub dead_values: bool
+    pub narrow_reads: bool
+    pub terminal_texture_writes: bool
+}
+
+/// Pass mask with all 6 optimization passes disabled (mandatory soundness
+/// checks still execute).
+pub const Passes.NONE: Passes = Passes {
+    simplify: false
+    prune_control_flow: false
+    common_expressions: false
+    dead_values: false
+    narrow_reads: false
+    terminal_texture_writes: false
+}
+
+/// Pass mask with all 6 default optimization passes enabled.
+pub const Passes.DEFAULT: Passes = Passes {
+    simplify: true
+    prune_control_flow: true
+    common_expressions: true
+    dead_values: true
+    narrow_reads: true
+    terminal_texture_writes: true
+}
+
+/// Return `Passes.NONE`.
+pub fn Passes.none() -> Passes {
+    Passes.NONE
+}
+
+/// Return `Passes.DEFAULT`.
+pub fn Passes.default() -> Passes {
+    Passes.DEFAULT
+}
+
+/// Return `true` iff every pass flag in `p` is disabled.
+pub fn Passes.is_none(p: Passes) -> bool {
+    !p.simplify
+        && !p.prune_control_flow
+        && !p.common_expressions
+        && !p.dead_values
+        && !p.narrow_reads
+        && !p.terminal_texture_writes
+}
+
+priv fn passes_has_rewrite(p: Passes) -> bool {
+    p.simplify || p.prune_control_flow || p.common_expressions || p.dead_values
+}
+
+/// Per-pass change counts and summary counters returned by `optimize_shader`.
+/// Non-`Copy` (exceeds 64 bytes).
+@derive(Eq, Hash, Show)
+pub struct OptStats {
+    pub rounds: u64
+    pub simplify: u64
+    pub prune_control_flow: u64
+    pub common_expressions: u64
+    pub dead_values: u64
+    pub narrow_reads: u64
+    pub terminal_texture_writes: u64
+    pub eliminated_values: u64
+    pub eliminated_blocks: u64
+    pub refined_phis: u64
+    pub discarded_atomics: u64
+}
+
+/// Construct an `OptStats` with all counters set to zero.
+pub fn OptStats.zero() -> OptStats {
+    OptStats {
+        rounds: 0u64
+        simplify: 0u64
+        prune_control_flow: 0u64
+        common_expressions: 0u64
+        dead_values: 0u64
+        narrow_reads: 0u64
+        terminal_texture_writes: 0u64
+        eliminated_values: 0u64
+        eliminated_blocks: 0u64
+        refined_phis: 0u64
+        discarded_atomics: 0u64
+    }
+}
+
+/// Return the total number of per-pass changes recorded across all 6 passes.
+pub fn OptStats.total_changes(s: OptStats) -> u64 {
+    s.simplify
+        + s.prune_control_flow
+        + s.common_expressions
+        + s.dead_values
+        + s.narrow_reads
+        + s.terminal_texture_writes
+}
+
+/// Accumulate `other`'s counters into `s`.
+pub fn OptStats.add(mut s: OptStats, other: OptStats) {
+    s.rounds += other.rounds
+    s.simplify += other.simplify
+    s.prune_control_flow += other.prune_control_flow
+    s.common_expressions += other.common_expressions
+    s.dead_values += other.dead_values
+    s.narrow_reads += other.narrow_reads
+    s.terminal_texture_writes += other.terminal_texture_writes
+    s.eliminated_values += other.eliminated_values
+    s.eliminated_blocks += other.eliminated_blocks
+    s.refined_phis += other.refined_phis
+    s.discarded_atomics += other.discarded_atomics
+}
+
+/// Output bundle of `optimize_shader` with mutually consistent `shader`, `plan`,
+/// and `hints` (`plan.hints == hints`).
+pub struct OptResult {
+    pub shader: dxil_parse.Shader
+    pub plan: dxil_bind.BindingPlan
+    pub hints: dxil_bind.OptHints
+    pub stats: OptStats
+}
+
+// --- Shared checked / wrapping arithmetic helpers ---
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_u32(a: u32, b: u32) -> u32 {
+    a * b
+}
+
+priv fn wrap_sdiv_u32(a: u32, b: u32) -> u32 {
+    (a.to_i32() / b.to_i32()).to_u32()
+}
+
+priv fn wrap_srem_u32(a: u32, b: u32) -> u32 {
+    (a.to_i32() % b.to_i32()).to_u32()
+}
+
+@overflow(wrap)
+priv fn wrap_ashr_u32(a: u32, shift: u32) -> u32 {
+    (a.to_i32() >> (shift & 31u32).to_i32()).to_u32()
+}
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn checked_add_u32_opt(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+priv fn checked_mul_u32_opt(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_mul_u32(a, b)).ok()
+}
+
+priv fn checked_add_u64_opt(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_sub_u64_opt(a: u64, b: u64) -> Option<u64> {
+    if a < b { .None } else { .Some(a - b) }
+}
+
+priv fn checked_mul_u64_opt(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+// --- Shared IR predicates ---
+
+/// Return `true` iff `shader` is a compute entry point with valid non-zero
+/// threadgroup dimensions and no graphics/geometry interface.
+pub fn is_compute_shader(shader: dxil_parse.Shader) -> bool {
+    shader.graphics.is_none()
+        && shader.geometry.is_none()
+        && shader.threads[0] != 0u32
+        && shader.threads[1] != 0u32
+        && shader.threads[2] != 0u32
+}
+
+/// Return `true` iff `shader` is a pixel (fragment) entry point.
+pub fn is_pixel_shader(shader: dxil_parse.Shader) -> bool {
+    if shader.geometry.is_some() {
+        return false
+    }
+    if shader.graphics is .Some(g) {
+        !g.vertex
+    } else {
+        false
+    }
+}
+
+/// Return `true` iff DXIL `opcode` computes implicit screen-space derivatives
+/// (`Sample` 60, `SampleBias` 61, `SampleCmp` 64, `derivCoarseX/Y` 83/84,
+/// `derivFineX/Y` 85/86). Explicit-LOD `SampleLevel` (62), `SampleGrad` (63),
+/// and `SampleCmpLevelZero` (65) return `false`.
+pub fn is_implicit_derivative(opcode: u32) -> bool {
+    opcode == 60u32
+        || opcode == 61u32
+        || opcode == 64u32
+        || (opcode >= 83u32 && opcode <= 86u32)
+}
+
+/// Return `true` iff `inst` is strictly side-effect-free (may be eliminated when
+/// its result is unused and crossed when scanning backwards for terminal writes).
+/// Unknown opcodes, memory accesses, resource loads/stores, atomics, barriers,
+/// derivatives, discards, and stage I/O conservatively return `false`.
+pub fn is_pure_inst(inst: dxil_parse.Inst) -> bool {
+    match inst.op {
+        .Dx { opcode, callee: _ } => {
+            (opcode >= 93u32 && opcode <= 96u32)
+                || opcode == 101u32
+                || opcode == 102u32
+                || dxil_parse.math_signature(opcode).is_some()
+        }
+        .Binary { .. }
+        | .Cast(_)
+        | .Compare { .. }
+        | .Select
+        | .Phi(_)
+        | .Extract(_) => true
+        .Vector(_) | .Memory(_) => false
+    }
+}
+
+/// Extract raw 32-bit constant bits (`Zero` -> `0`, `Bits(x)` fitting in `u32`).
+priv fn const_bits_u32(values: [dxil_parse.Value], id: u64) -> Option<u32> {
+    if id >= values.len() {
+        return .None
+    }
+    match values[id].data {
+        .Zero => .Some(0u32)
+        .Bits(x) if x <= std.u32.MAX.to_u64() => .Some(x.to_u32())
+        _ => .None
+    }
+}
+
+/// Extract raw 64-bit constant bits (`Zero` -> `0`, `Bits(x)` -> `x`).
+priv fn const_bits_u64(values: [dxil_parse.Value], id: u64) -> Option<u64> {
+    if id >= values.len() {
+        return .None
+    }
+    match values[id].data {
+        .Zero => .Some(0u64)
+        .Bits(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// Resolve an SSA alias chain with path halving.
+priv fn canonical_id(mut aliases: Vec<u64>, start: u64) -> u64 {
+    let id = start
+    while id < aliases.len() && aliases[id] != id {
+        let next = aliases[id]
+        if next < aliases.len() {
+            aliases[id] = aliases[next]
+        }
+        id = next
+    }
+    id
+}
+
+/// Rewrite every instruction operand and terminator operand in `shader` through
+/// `aliases`.
+priv fn apply_aliases(mut shader: dxil_parse.Shader, mut aliases: Vec<u64>) {
+    for b in 0u64..shader.blocks.len() {
+        for i in 0u64..shader.blocks[b].code.len() {
+            let n_args = shader.blocks[b].code[i].args.len()
+            for k in 0u64..n_args {
+                let old = shader.blocks[b].code[i].args[k]
+                let rep = canonical_id(mut aliases, old)
+                if rep != old {
+                    shader.blocks[b].code[i].args[k] = rep
+                }
+            }
+        }
+        match shader.blocks[b].exit {
+            .Branch { cond, yes, no } => {
+                let rep = canonical_id(mut aliases, cond)
+                if rep != cond {
+                    shader.blocks[b].exit = .Branch { cond: rep, yes, no }
+                }
+            }
+            .Switch { selector, default_target, cases } => {
+                let rep = canonical_id(mut aliases, selector)
+                if rep != selector {
+                    shader.blocks[b].exit = .Switch {
+                        selector: rep
+                        default_target
+                        cases: cases.clone()
+                    }
+                }
+            }
+            .Return | .Jump(_) => {}
+        }
+    }
+}
+
+priv fn make_bool_vec(n: u64, fill: bool) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(fill)
+    }
+    v
+}
+
+priv fn make_u64_vec(n: u64, fill: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(fill)
+    }
+    v
+}
+
+priv fn make_opt_u64_vec(n: u64) -> Vec<Option<u64>> {
+    let v: Vec<Option<u64>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(.None)
+    }
+    v
+}
+
+priv fn make_opt_bool_vec(n: u64) -> Vec<Option<bool>> {
+    let v: Vec<Option<bool>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(.None)
+    }
+    v
+}
+
+priv fn make_u32_vec(n: u64, fill: u32) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(fill)
+    }
+    v
+}
+
+priv fn effective_root_flags(
+    root_sig: Option<dxbc_core.RootSignatureDesc>,
+    cfg: dxil_bind.StageEmitConfig,
+) -> Option<u32> {
+    if root_sig is .Some(rs) {
+        .Some(rs.flags)
+    } else {
+        cfg.root_flags
+    }
+}
+
+priv fn compile_options_from_config(
+    plan: dxil_bind.BindingPlan,
+    cfg: dxil_bind.StageEmitConfig,
+) -> shader_types.CompileOptions {
+    let opts = shader_types.CompileOptions.default()
+    opts.compatibility_flags = cfg.compatibility_flags
+    opts.int_rt_mask = cfg.int_rt_mask
+    opts.sample_mask = cfg.sample_mask
+    opts.metal_function_name = .Some(cfg.function_name.clone())
+    if plan.pixel_outputs is .Some(pp) {
+        if pp.linked is .Some(linked) {
+            let proj = shader_types.FragmentProjection {
+                colors: linked.colors
+                blend_alpha_only: 0u8
+                r32_uint: linked.float_bits_to_uint
+            }
+            opts.native_fragment = .Some(proj)
+        }
+    }
+    opts
+}
+
+/// Rebuild `dxil_bind.BindingPlan` for `shader`, preserving linked pixel-output
+/// metadata and any atomic storage flags recorded on `prev_plan`.
+priv fn replan_shader(
+    shader: dxil_parse.Shader,
+    prev_plan: dxil_bind.BindingPlan,
+    root_sig: Option<dxbc_core.RootSignatureDesc>,
+    cfg: dxil_bind.StageEmitConfig,
+) -> dxil_bind.BindingPlan fails { OptError } {
+    let opts = compile_options_from_config(prev_plan, cfg)
+    let next = match (try dxil_bind.plan_shader_with_profile(
+        shader,
+        root_sig,
+        opts,
+        cfg.profile,
+        cfg.target,
+        cfg.rtz_half_pack,
+    )) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_bind(e)
+    }
+    // Retain any atomic storage bases proven on `prev_plan`.
+    for base in prev_plan.memory.atomics.items_view() {
+        let _ = next.memory.atomics.insert(base)
+    }
+    // Preserve exact linked fragment output flags (e.g. `unspecified_alpha` from
+    // `blend_alpha_only`) and recompute `possibly_unwritten` on the new IR.
+    if prev_plan.pixel_outputs is .Some(old_pp) {
+        if old_pp.linked is .Some(old_linked) {
+            if shader.graphics is .Some(g) && next.pixel_outputs is .Some(new_pp) {
+                let updated = old_linked
+                updated.possibly_unwritten = [0u8; 8]
+                let writes = match (try dxil_bind.check_graphics_writes(
+                    g,
+                    shader,
+                    .Some(new_pp.clone()),
+                    [15u8; 8],
+                )) {
+                    .Ok(w) => w
+                    .Err(e) => fail OptError.from_bind(e)
+                }
+                match (try writes.project(mut updated)) {
+                    .Ok(_) => {}
+                    .Err(e) => fail OptError.from_bind(e)
+                }
+                new_pp.linked = .Some(updated)
+                new_pp.writes = writes
+                let info = match (try dxil_bind.graphics_stage_info(
+                    g,
+                    shader,
+                    .Some(new_pp.clone()),
+                    compile_options_from_config(prev_plan, cfg),
+                )) {
+                    .Ok(si) => move si
+                    .Err(e) => fail OptError.from_bind(e)
+                }
+                next.pixel_outputs = .Some(new_pp)
+                next.reflection.info = move info
+            }
+        }
+    }
+    next
+}
+
+/// Synchronize `hints.refined` and `hints.refined_edges` from `refined_map`
+/// against surviving PHI instructions in `shader` so block/predecessor indices
+/// remain exact after CFG pruning and dead-value elimination.
+priv fn sync_refined_hints(
+    shader: dxil_parse.Shader,
+    refined_map: Map<u64, dxil_bind.PhiRefinement>,
+    mut hints: dxil_bind.OptHints,
+) {
+    if refined_map.is_empty() && hints.refined.is_empty() && hints.refined_edges.is_empty() {
+        return
+    }
+    hints.refined = Map.new()
+    hints.refined_edges = []
+    for b in 0u64..shader.blocks.len() {
+        for inst in shader.blocks[b].code {
+            let .Phi(from) = inst.op else { break }
+            let .Some(phi_id) = inst.result else { continue }
+            for k in 0u64..from.len() {
+                if k >= inst.args.len() {
+                    break
+                }
+                let v = inst.args[k]
+                if refined_map.get_view(v) is .Some(base) && base.phi == phi_id {
+                    let rec = dxil_bind.PhiRefinement {
+                        entry: base.entry.clone()
+                        block: b
+                        instruction: base.instruction
+                        phi: phi_id
+                        predecessor: from[k]
+                        scalar: base.scalar
+                        bits: base.bits
+                        reason: base.reason.clone()
+                    }
+                    hints.record_refinement(move rec)
+                }
+            }
+        }
+    }
+}
+
+/// Post-pass verification gate: re-verify IR, rebuild `BindingPlan`, recheck
+/// live-`undef` PHI guards, and recheck convergence. Any failure after a
+/// rewrite is promoted to `OptError.Invalid` (compiler postcondition violation).
+priv fn verify_after_pass(
+    pass_name: str,
+    shader: dxil_parse.Shader,
+    prev_plan: dxil_bind.BindingPlan,
+    root_sig: Option<dxbc_core.RootSignatureDesc>,
+    cfg: dxil_bind.StageEmitConfig,
+    refined_map: Map<u64, dxil_bind.PhiRefinement>,
+    mut hints: dxil_bind.OptHints,
+) -> dxil_bind.BindingPlan fails { OptError } {
+    let rflags = effective_root_flags(root_sig, cfg)
+    let vp = match (try dxil_parse.verify_ordinary(shader, rflags)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
+    }
+    if vp.undef_phi_edges.is_empty() {
+        match (try dxil_parse.verify_check(shader, rflags)) {
+            .Ok(_) => {}
+            .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
+        }
+    }
+    let next_plan = match (try replan_shader(shader, prev_plan, root_sig, cfg)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
+    }
+    sync_refined_hints(shader, refined_map, mut hints)
+    match (try guards_recheck(shader, next_plan, refined_map)) {
+        .Ok(_) => {}
+        .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
+    }
+    match (try check_convergence_impl(shader, next_plan)) {
+        .Ok(_) => {}
+        .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
+    }
+    next_plan
+}
+
+/// Optimize `shader` using up to 4 fixed-point rounds of the enabled passes in
+/// `passes`, returning a mutually consistent `OptResult { shader, plan, hints, stats }`.
+///
+/// When `shader.disable_optimizations` is `true`, all rewriting and optional
+/// hint passes are skipped while mandatory soundness checks (IR verification,
+/// live-`undef` PHI guard/refinement & safety, inline root-constant bounds and
+/// root-buffer lane scalarization, and compute/fragment convergence) still run.
+pub fn optimize_shader(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    root_sig: Option<dxbc_core.RootSignatureDesc>,
+    cfg: dxil_bind.StageEmitConfig,
+    passes: Passes,
+) -> OptResult fails { OptError } {
+    let cur_shader = shader.clone()
+    let cur_plan = plan.clone()
+    let hints = dxil_bind.OptHints.empty()
+    let stats = OptStats.zero()
+    let rflags = effective_root_flags(root_sig, cfg)
+
+    // 1. Validate baseline IR (catches non-PHI live undefs and CFG/SSA issues).
+    match (try dxil_parse.verify_ordinary(cur_shader, rflags)) {
+        .Ok(_) => {}
+        .Err(e) => fail OptError.from_parse(e)
+    }
+
+    // 2. Mandatory live-undef PHI analysis, safety checks, and edge refinement.
+    let refined_map: Map<u64, dxil_bind.PhiRefinement> = Map.new()
+    let refined_count = guards_refine(mut cur_shader, cur_plan, mut refined_map, mut hints)?
+    if refined_count > 0u64 {
+        stats.refined_phis = refined_count
+        cur_plan = replan_shader(cur_shader, cur_plan, root_sig, cfg)?
+        sync_refined_hints(cur_shader, refined_map, mut hints)
+    }
+
+    // 3. Mandatory inline root-constant bounds validation and convergence checks.
+    let scratch_hints = dxil_bind.OptHints.empty()
+    let scratch_stats = OptStats.zero()
+    run_select_lanes(cur_shader, cur_plan, false, mut scratch_hints, mut scratch_stats)?
+    check_convergence_impl(cur_shader, cur_plan)?
+
+    // 4. Bounded 4-round fixed-point rewrite loop (skipped if disabled).
+    let run_opt = !cur_shader.disable_optimizations
+    let allow_fast_math = run_opt && cfg.fast_math && !cur_shader.disable_math_refactoring
+    let last_live: Option<Vec<bool>> = .None
+
+    if run_opt && passes_has_rewrite(passes) {
+        let original: Vec<u64> = Vec.with_capacity(cur_shader.blocks.len())
+        for b in 0u64..cur_shader.blocks.len() {
+            original.push(b)
+        }
+        for _round in 0u64..MAX_OPT_ROUNDS {
+            let round_changed = false
+            if passes.simplify {
+                let changed = run_simplify(
+                    mut cur_shader,
+                    allow_fast_math,
+                    mut hints,
+                    mut stats,
+                )?
+                if changed {
+                    round_changed = true
+                    cur_plan = verify_after_pass(
+                        "simplify",
+                        cur_shader,
+                        cur_plan,
+                        root_sig,
+                        cfg,
+                        refined_map,
+                        mut hints,
+                    )?
+                }
+            }
+            if passes.prune_control_flow {
+                let changed = run_prune_control_flow(
+                    mut cur_shader,
+                    mut original,
+                    mut hints,
+                    mut stats,
+                )?
+                if changed {
+                    round_changed = true
+                    cur_plan = verify_after_pass(
+                        "prune_control_flow",
+                        cur_shader,
+                        cur_plan,
+                        root_sig,
+                        cfg,
+                        refined_map,
+                        mut hints,
+                    )?
+                }
+            }
+            if passes.common_expressions {
+                let changed = run_common_expressions(
+                    mut cur_shader,
+                    allow_fast_math,
+                    mut hints,
+                    mut stats,
+                )?
+                if changed {
+                    round_changed = true
+                    cur_plan = verify_after_pass(
+                        "common_expressions",
+                        cur_shader,
+                        cur_plan,
+                        root_sig,
+                        cfg,
+                        refined_map,
+                        mut hints,
+                    )?
+                }
+            }
+            if passes.dead_values {
+                let (changed, live_vec) = run_dead_values(
+                    mut cur_shader,
+                    mut hints,
+                    mut stats,
+                )
+                last_live = .Some(move live_vec)
+                if changed {
+                    round_changed = true
+                    cur_plan = verify_after_pass(
+                        "dead_values",
+                        cur_shader,
+                        cur_plan,
+                        root_sig,
+                        cfg,
+                        refined_map,
+                        mut hints,
+                    )?
+                }
+            }
+            stats.rounds += 1u64
+            if !round_changed {
+                break
+            }
+        }
+    }
+
+    // 5. Post-loop analysis and emission-hint passes.
+    if run_opt && passes.dead_values {
+        if last_live is .Some(live_vec) {
+            record_discarded_atomics(cur_shader, live_vec, mut hints, mut stats)
+        }
+    }
+    let want_narrow = run_opt && passes.narrow_reads
+    run_select_lanes(cur_shader, cur_plan, want_narrow, mut hints, mut stats)?
+    if run_opt && passes.terminal_texture_writes && is_compute_shader(cur_shader) {
+        run_terminal_texture_writes(
+            cur_shader,
+            cur_plan,
+            cfg.is_compat(),
+            mut hints,
+            mut stats,
+        )?
+    }
+
+    cur_plan.hints = hints.clone()
+    OptResult {
+        shader: move cur_shader
+        plan: move cur_plan
+        hints: move hints
+        stats: move stats
+    }
+}
+
+/// Optimize `shader` with all 6 default-enabled passes (`Passes.DEFAULT`).
+pub fn optimize_default(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    root_sig: Option<dxbc_core.RootSignatureDesc>,
+    cfg: dxil_bind.StageEmitConfig,
+) -> OptResult fails { OptError } {
+    optimize_shader(shader, plan, root_sig, cfg, Passes.DEFAULT)?
+}
+
+/// Run mandatory soundness checks on `shader` with all 6 optimization passes
+/// disabled (`Passes.NONE`).
+pub fn optimize_none(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    root_sig: Option<dxbc_core.RootSignatureDesc>,
+    cfg: dxil_bind.StageEmitConfig,
+) -> OptResult fails { OptError } {
+    optimize_shader(shader, plan, root_sig, cfg, Passes.NONE)?
+}
+
+/// Compute `dxil_bind.OptHints` (live-`undef` PHI refinements, narrowed load
+/// lanes, terminal texture writes, and discarded atomics) without rewriting the
+/// input shader's instructions or CFG. Still runs mandatory guard, safety,
+/// inline root-constant, and convergence checks.
+pub fn analyze_hints(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    cfg: dxil_bind.StageEmitConfig,
+    passes: Passes,
+) -> dxil_bind.OptHints fails { OptError } {
+    match (try dxil_parse.verify_ordinary(shader, cfg.root_flags)) {
+        .Ok(_) => {}
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let hints = dxil_bind.OptHints.empty()
+    let stats = OptStats.zero()
+    let empty_refined: Map<u64, dxil_bind.PhiRefinement> = Map.new()
+    let choices = analyze_undef_phis_impl(shader, empty_refined)?
+    if !choices.is_empty() {
+        let roots: Vec<u64> = Vec.with_capacity(choices.len())
+        for c in choices {
+            roots.push(c.choice.phi)
+        }
+        check_undef_phi_safety(shader, plan, roots)?
+        for c in choices {
+            hints.record_refinement(c.choice.clone())
+        }
+    }
+    check_convergence_impl(shader, plan)?
+    let run_opt = !shader.disable_optimizations
+    if run_opt && passes.dead_values {
+        let live = compute_liveness(shader)
+        record_discarded_atomics(shader, live, mut hints, mut stats)
+    }
+    run_select_lanes(shader, plan, run_opt && passes.narrow_reads, mut hints, mut stats)?
+    if run_opt && passes.terminal_texture_writes && is_compute_shader(shader) {
+        run_terminal_texture_writes(shader, plan, cfg.is_compat(), mut hints, mut stats)?
+    }
+    hints
+}

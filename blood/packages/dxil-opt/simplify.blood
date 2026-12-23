@@ -1,0 +1,816 @@
+namespace dxil_opt
+
+// Algebraic simplification, exact constant folding, and dominator-tree-scoped
+// pure common-subexpression elimination (CSE / GVN).
+//
+// IEEE-754 safety: `f32` / `MinFloat` identities (`x + 0`, `x - 0`, `x * 1`,
+// `x * 0`) are strictly gated on `allow_fast_math && !shader.precise.contains(loc)`
+// so NaN payloads, `Inf * 0 = NaN`, and signed zeros (`-0.0`) are preserved in
+// strict/precise mode. Integer wrapping uses explicit `@overflow(wrap)` helpers,
+// while division-by-zero, `INT_MIN / -1`, and oversized shifts are never folded.
+
+priv const F32_POS_ONE_BITS: u32 = 0x3F80_0000u32
+priv const F32_MAGNITUDE_MASK: u32 = 0x7FFF_FFFFu32
+priv const I32_MIN_BITS: u32 = 0x8000_0000u32
+
+priv fn fold_binary_u32(code: u32, x: u32, y: u32) -> Option<u32> {
+    match code {
+        0 => .Some(wrap_add_u32(x, y))
+        1 => .Some(wrap_sub_u32(x, y))
+        2 => .Some(wrap_mul_u32(x, y))
+        3 => if y == 0u32 { .None } else { .Some(x / y) }
+        4 => {
+            if y == 0u32 || (x == I32_MIN_BITS && y == std.u32.MAX) {
+                .None
+            } else {
+                .Some(wrap_sdiv_u32(x, y))
+            }
+        }
+        5 => if y == 0u32 { .None } else { .Some(x % y) }
+        6 => {
+            if y == 0u32 || (x == I32_MIN_BITS && y == std.u32.MAX) {
+                .None
+            } else {
+                .Some(wrap_srem_u32(x, y))
+            }
+        }
+        7 => if y >= 32u32 { .None } else { .Some(x << y) }
+        8 => if y >= 32u32 { .None } else { .Some(x >> y) }
+        9 => if y >= 32u32 { .None } else { .Some(wrap_ashr_u32(x, y)) }
+        10 => .Some(x & y)
+        11 => .Some(x | y)
+        12 => .Some(x ^ y)
+        _ => .None
+    }
+}
+
+priv fn fold_binary_u64(code: u32, x: u64, y: u64) -> Option<u64> {
+    match code {
+        0 => .Some(wrap_add_u64(x, y))
+        1 => .Some(wrap_sub_u64(x, y))
+        2 => .Some(wrap_mul_u64(x, y))
+        3 => if y == 0u64 { .None } else { .Some(x / y) }
+        5 => if y == 0u64 { .None } else { .Some(x % y) }
+        7 => if y >= 64u64 { .None } else { .Some(x << y) }
+        8 => if y >= 64u64 { .None } else { .Some(x >> y) }
+        10 => .Some(x & y)
+        11 => .Some(x | y)
+        12 => .Some(x ^ y)
+        _ => .None
+    }
+}
+
+priv fn fold_icmp_u32(pred: u32, x: u32, y: u32) -> Option<u64> {
+    let sx = x.to_i32()
+    let sy = y.to_i32()
+    let res: bool = match pred {
+        32 => x == y
+        33 => x != y
+        34 => x > y
+        35 => x >= y
+        36 => x < y
+        37 => x <= y
+        38 => sx > sy
+        39 => sx >= sy
+        40 => sx < sy
+        41 => sx <= sy
+        _ => return .None
+    }
+    .Some(if res { 1u64 } else { 0u64 })
+}
+
+priv fn fold_icmp_u64(pred: u32, x: u64, y: u64) -> Option<u64> {
+    let res: bool = match pred {
+        32 => x == y
+        33 => x != y
+        34 => x > y
+        35 => x >= y
+        36 => x < y
+        37 => x <= y
+        _ => return .None
+    }
+    .Some(if res { 1u64 } else { 0u64 })
+}
+
+priv fn is_f32_zero(bits: u32) -> bool {
+    (bits & F32_MAGNITUDE_MASK) == 0u32
+}
+
+/// Fold `inst` to an exact constant bit pattern when sound, without relying on
+/// host FP rounding or swallowing poison-flagged integer overflows.
+priv fn fold_constant(
+    shader: dxil_parse.Shader,
+    id: u64,
+    inst: dxil_parse.Inst,
+    allow_fast_math: bool,
+) -> Option<u64> {
+    let values = shader.values
+    let dst_ty = values[id].ty
+    let a = inst.args
+    if a.is_empty() {
+        return .None
+    }
+
+    // Constant PHI: every incoming value is the exact same integer/bool literal.
+    if inst.op is .Phi(_) {
+        if dst_ty == dxil_parse.BOOL || dst_ty == dxil_parse.UINT {
+            let first = const_bits_u32(values, a[0])?
+            let norm = if dst_ty == dxil_parse.BOOL { first & 1u32 } else { first }
+            for k in 1u64..a.len() {
+                let b = const_bits_u32(values, a[k])?
+                let nb = if dst_ty == dxil_parse.BOOL { b & 1u32 } else { b }
+                if nb != norm {
+                    return .None
+                }
+            }
+            return .Some(norm.to_u64())
+        } else if dst_ty == dxil_parse.ULONG {
+            let first = const_bits_u64(values, a[0])?
+            for k in 1u64..a.len() {
+                if const_bits_u64(values, a[k]) != .Some(first) {
+                    return .None
+                }
+            }
+            return .Some(first)
+        }
+        return .None
+    }
+
+    match inst.op {
+        .Binary { code, flags } if a.len() == 2u64 => {
+            if dst_ty == dxil_parse.UINT && flags == 0u32 {
+                let lx = const_bits_u32(values, a[0])
+                let ry = const_bits_u32(values, a[1])
+                if lx is .Some(x) && ry is .Some(y) {
+                    if fold_binary_u32(code, x, y) is .Some(r) {
+                        return .Some(r.to_u64())
+                    }
+                    return .None
+                }
+                // Absorbing elements and self-cancellation for `i32`.
+                if (code == 2u32 || code == 10u32) && (lx == .Some(0u32) || ry == .Some(0u32)) {
+                    return .Some(0u64)
+                }
+                if code == 11u32 && (lx == .Some(std.u32.MAX) || ry == .Some(std.u32.MAX)) {
+                    return .Some(std.u32.MAX.to_u64())
+                }
+                if (code == 1u32 || code == 12u32) && a[0] == a[1] {
+                    return .Some(0u64)
+                }
+                .None
+            } else if dst_ty == dxil_parse.UINT && (flags & (~3u32)) == 0u32 && code == 2u32 {
+                // `x * 0` and `0 * x` can never overflow unsigned or signed.
+                let lx = const_bits_u32(values, a[0])
+                let ry = const_bits_u32(values, a[1])
+                if lx == .Some(0u32) || ry == .Some(0u32) {
+                    .Some(0u64)
+                } else {
+                    .None
+                }
+            } else if dst_ty == dxil_parse.BOOL && flags == 0u32 {
+                let lx = const_bits_u32(values, a[0])
+                let ry = const_bits_u32(values, a[1])
+                let lb: Option<u32> = match lx { .Some(v) => .Some(v & 1u32), .None => .None }
+                let rb: Option<u32> = match ry { .Some(v) => .Some(v & 1u32), .None => .None }
+                if lb is .Some(x) && rb is .Some(y) {
+                    if fold_binary_u32(code, x, y) is .Some(r) {
+                        return .Some((r & 1u32).to_u64())
+                    }
+                    return .None
+                }
+                if code == 10u32 && (lb == .Some(0u32) || rb == .Some(0u32)) {
+                    return .Some(0u64)
+                }
+                if code == 11u32 && (lb == .Some(1u32) || rb == .Some(1u32)) {
+                    return .Some(1u64)
+                }
+                if code == 12u32 && a[0] == a[1] {
+                    return .Some(0u64)
+                }
+                .None
+            } else if dst_ty == dxil_parse.ULONG && flags == 0u32 {
+                let lx = const_bits_u64(values, a[0])
+                let ry = const_bits_u64(values, a[1])
+                if lx is .Some(x) && ry is .Some(y) {
+                    return fold_binary_u64(code, x, y)
+                }
+                if (code == 2u32 || code == 10u32) && (lx == .Some(0u64) || ry == .Some(0u64)) {
+                    return .Some(0u64)
+                }
+                if code == 11u32 && (lx == .Some(std.u64.MAX) || ry == .Some(std.u64.MAX)) {
+                    return .Some(std.u64.MAX)
+                }
+                if (code == 1u32 || code == 12u32) && a[0] == a[1] {
+                    return .Some(0u64)
+                }
+                .None
+            } else if dst_ty == dxil_parse.ULONG && (flags & (~3u32)) == 0u32 && code == 2u32 {
+                if const_bits_u64(values, a[0]) == .Some(0u64)
+                    || const_bits_u64(values, a[1]) == .Some(0u64)
+                {
+                    .Some(0u64)
+                } else {
+                    .None
+                }
+            } else if allow_fast_math
+                && (dst_ty == dxil_parse.FLOAT || dst_ty == dxil_parse.MIN_FLOAT)
+                && code == 2u32
+                && !shader.precise.contains(inst.loc)
+            {
+                // Under fast-math (`nnan ninf nsz`) and non-precise metadata, `x * 0.0 -> +0.0`.
+                let l_zero = match const_bits_u32(values, a[0]) { .Some(v) => is_f32_zero(v), .None => false }
+                let r_zero = match const_bits_u32(values, a[1]) { .Some(v) => is_f32_zero(v), .None => false }
+                if l_zero || r_zero { .Some(0u64) } else { .None }
+            } else {
+                .None
+            }
+        }
+        .Cast(code) => {
+            let src_ty = values[a[0]].ty
+            if src_ty == dxil_parse.ULONG {
+                let x = const_bits_u64(values, a[0])?
+                if code == 0u32 && dst_ty == dxil_parse.UINT {
+                    .Some(x & 0xFFFF_FFFFu64)
+                } else if code == 0u32 && dst_ty == dxil_parse.BOOL {
+                    .Some(x & 1u64)
+                } else {
+                    .None
+                }
+            } else {
+                let x = const_bits_u32(values, a[0])?
+                if code == 0u32 && dst_ty == dxil_parse.BOOL && src_ty == dxil_parse.UINT {
+                    .Some((x & 1u32).to_u64())
+                } else if code == 1u32 && src_ty == dxil_parse.BOOL
+                    && (dst_ty == dxil_parse.UINT || dst_ty == dxil_parse.ULONG)
+                {
+                    .Some((x & 1u32).to_u64())
+                } else if code == 1u32 && src_ty == dxil_parse.UINT && dst_ty == dxil_parse.ULONG {
+                    .Some(x.to_u64())
+                } else if code == 2u32 && src_ty == dxil_parse.BOOL && dst_ty == dxil_parse.UINT {
+                    .Some(if (x & 1u32) != 0u32 { std.u32.MAX.to_u64() } else { 0u64 })
+                } else if code == 11u32
+                    && ((dst_ty == dxil_parse.FLOAT && src_ty == dxil_parse.UINT)
+                        || (dst_ty == dxil_parse.UINT && src_ty == dxil_parse.FLOAT))
+                {
+                    .Some(x.to_u64())
+                } else {
+                    .None
+                }
+            }
+        }
+        .Compare { predicate, flags: 0 } if a.len() == 2u64 => {
+            let op_ty = values[a[0]].ty
+            if op_ty == dxil_parse.UINT && predicate >= 32u32 && predicate <= 41u32 {
+                if const_bits_u32(values, a[0]) is .Some(x)
+                    && const_bits_u32(values, a[1]) is .Some(y)
+                {
+                    return fold_icmp_u32(predicate, x, y)
+                }
+                if a[0] == a[1] {
+                    return fold_icmp_u32(predicate, 0u32, 0u32)
+                }
+                .None
+            } else if op_ty == dxil_parse.BOOL && (predicate == 32u32 || predicate == 33u32) {
+                if const_bits_u32(values, a[0]) is .Some(x)
+                    && const_bits_u32(values, a[1]) is .Some(y)
+                {
+                    return fold_icmp_u32(predicate, x & 1u32, y & 1u32)
+                }
+                if a[0] == a[1] {
+                    return .Some(if predicate == 32u32 { 1u64 } else { 0u64 })
+                }
+                .None
+            } else if op_ty == dxil_parse.ULONG && predicate >= 32u32 && predicate <= 37u32 {
+                if const_bits_u64(values, a[0]) is .Some(x)
+                    && const_bits_u64(values, a[1]) is .Some(y)
+                {
+                    return fold_icmp_u64(predicate, x, y)
+                }
+                if a[0] == a[1] {
+                    return fold_icmp_u64(predicate, 0u64, 0u64)
+                }
+                .None
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Information recorded for a defining cast instruction to simplify trivial
+/// round-trips such as `bitcast(bitcast(x))` and `trunc(zext/sext(x))`.
+@derive(Copy, Eq)
+priv struct CastDef {
+    pub code: u32
+    pub src: u64
+}
+
+/// Simplify `inst` to an existing dominating SSA operand when algebraically
+/// equivalent (e.g. `x + 0 -> x`, `x * 1 -> x`, `select(c, x, x) -> x`,
+/// single-valued non-`undef` `phi`, and trivial `bitcast`/`trunc(zext|sext)`).
+priv fn identity_alias(
+    shader: dxil_parse.Shader,
+    cast_defs: [Option<CastDef>],
+    id: u64,
+    inst: dxil_parse.Inst,
+    allow_fast_math: bool,
+) -> Option<u64> {
+    let values = shader.values
+    let dst_ty = values[id].ty
+    let a = inst.args
+    match inst.op {
+        .Select if a.len() == 3u64 => {
+            if a[1] == a[2] {
+                return .Some(a[1])
+            }
+            if const_bits_u32(values, a[0]) is .Some(c) {
+                return .Some(if (c & 1u32) != 0u32 { a[1] } else { a[2] })
+            }
+            .None
+        }
+        .Phi(_) if !a.is_empty() => {
+            // Braun-style trivial PHI: ignore self-references on back edges,
+            // reject `undef` operands so guarded/refined edges stay intact.
+            let unique: Option<u64> = .None
+            for v in a {
+                if v == id {
+                    continue
+                }
+                if shader.undef(v) {
+                    return .None
+                }
+                if unique is .Some(u) {
+                    if u != v {
+                        return .None
+                    }
+                } else {
+                    unique = .Some(v)
+                }
+            }
+            unique
+        }
+        .Cast(code) if a.len() == 1u64 => {
+            let src = a[0]
+            let src_ty = values[src].ty
+            if code == 11u32 && src_ty == dst_ty {
+                return .Some(src)
+            }
+            if src < cast_defs.len() {
+                if cast_defs[src] is .Some(inner) {
+                    let inner_src_ty = values[inner.src].ty
+                    if code == 11u32 && inner.code == 11u32 && inner_src_ty == dst_ty {
+                        return .Some(inner.src)
+                    }
+                    if code == 0u32
+                        && (inner.code == 1u32 || inner.code == 2u32)
+                        && inner_src_ty == dst_ty
+                    {
+                        return .Some(inner.src)
+                    }
+                }
+            }
+            .None
+        }
+        .Binary { code, flags } if a.len() == 2u64 => {
+            if dst_ty == dxil_parse.UINT {
+                let lx = const_bits_u32(values, a[0])
+                let ry = const_bits_u32(values, a[1])
+                let wrap_flags = (flags & (~3u32)) == 0u32
+                let exact_flags = (flags & (~1u32)) == 0u32
+                if ry == .Some(0u32)
+                    && (((code == 0u32 || code == 1u32 || code == 7u32) && wrap_flags)
+                        || ((code == 8u32 || code == 9u32) && exact_flags)
+                        || ((code == 11u32 || code == 12u32) && flags == 0u32))
+                {
+                    return .Some(a[0])
+                }
+                if ry == .Some(1u32)
+                    && ((code == 2u32 && wrap_flags)
+                        || ((code == 3u32 || code == 4u32) && exact_flags))
+                {
+                    return .Some(a[0])
+                }
+                if code == 10u32 && flags == 0u32 && ry == .Some(std.u32.MAX) {
+                    return .Some(a[0])
+                }
+                if lx == .Some(0u32)
+                    && ((code == 0u32 && wrap_flags)
+                        || ((code == 11u32 || code == 12u32) && flags == 0u32))
+                {
+                    return .Some(a[1])
+                }
+                if code == 2u32 && wrap_flags && lx == .Some(1u32) {
+                    return .Some(a[1])
+                }
+                if code == 10u32 && flags == 0u32 && lx == .Some(std.u32.MAX) {
+                    return .Some(a[1])
+                }
+                if (code == 10u32 || code == 11u32) && flags == 0u32 && a[0] == a[1] {
+                    return .Some(a[0])
+                }
+                .None
+            } else if dst_ty == dxil_parse.ULONG {
+                let lx = const_bits_u64(values, a[0])
+                let ry = const_bits_u64(values, a[1])
+                let wrap_flags = (flags & (~3u32)) == 0u32
+                let exact_flags = (flags & (~1u32)) == 0u32
+                if ry == .Some(0u64)
+                    && (((code == 0u32 || code == 1u32 || code == 7u32) && wrap_flags)
+                        || (code == 8u32 && exact_flags)
+                        || ((code == 11u32 || code == 12u32) && flags == 0u32))
+                {
+                    return .Some(a[0])
+                }
+                if ry == .Some(1u64)
+                    && ((code == 2u32 && wrap_flags) || (code == 3u32 && exact_flags))
+                {
+                    return .Some(a[0])
+                }
+                if code == 10u32 && flags == 0u32 && ry == .Some(std.u64.MAX) {
+                    return .Some(a[0])
+                }
+                if lx == .Some(0u64)
+                    && ((code == 0u32 && wrap_flags)
+                        || ((code == 11u32 || code == 12u32) && flags == 0u32))
+                {
+                    return .Some(a[1])
+                }
+                if code == 2u32 && wrap_flags && lx == .Some(1u64) {
+                    return .Some(a[1])
+                }
+                if code == 10u32 && flags == 0u32 && lx == .Some(std.u64.MAX) {
+                    return .Some(a[1])
+                }
+                if (code == 10u32 || code == 11u32) && flags == 0u32 && a[0] == a[1] {
+                    return .Some(a[0])
+                }
+                .None
+            } else if dst_ty == dxil_parse.BOOL && flags == 0u32 {
+                let lx = const_bits_u32(values, a[0])
+                let ry = const_bits_u32(values, a[1])
+                let lb: Option<u32> = match lx { .Some(v) => .Some(v & 1u32), .None => .None }
+                let rb: Option<u32> = match ry { .Some(v) => .Some(v & 1u32), .None => .None }
+                if code == 10u32 {
+                    if rb == .Some(1u32) || a[0] == a[1] { return .Some(a[0]) }
+                    if lb == .Some(1u32) { return .Some(a[1]) }
+                } else if code == 11u32 {
+                    if rb == .Some(0u32) || a[0] == a[1] { return .Some(a[0]) }
+                    if lb == .Some(0u32) { return .Some(a[1]) }
+                } else if code == 12u32 {
+                    if rb == .Some(0u32) { return .Some(a[0]) }
+                    if lb == .Some(0u32) { return .Some(a[1]) }
+                }
+                .None
+            } else if allow_fast_math
+                && (dst_ty == dxil_parse.FLOAT || dst_ty == dxil_parse.MIN_FLOAT)
+                && !shader.precise.contains(inst.loc)
+            {
+                // IEEE-754 float identities are strictly gated on fast-math + non-precise.
+                let lx = const_bits_u32(values, a[0])
+                let ry = const_bits_u32(values, a[1])
+                if (code == 0u32 || code == 1u32) && ry is .Some(rv) && is_f32_zero(rv) {
+                    return .Some(a[0])
+                }
+                if code == 0u32 && lx is .Some(lv) && is_f32_zero(lv) {
+                    return .Some(a[1])
+                }
+                if code == 2u32 && ry == .Some(F32_POS_ONE_BITS) {
+                    return .Some(a[0])
+                }
+                if code == 2u32 && lx == .Some(F32_POS_ONE_BITS) {
+                    return .Some(a[1])
+                }
+                .None
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Run one RPO pass of constant folding and algebraic simplification.
+/// Returns `true` iff any instruction was folded or aliased away.
+priv fn run_simplify(
+    mut shader: dxil_parse.Shader,
+    allow_fast_math: bool,
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) -> bool fails { OptError } {
+    if shader.blocks.is_empty() {
+        return false
+    }
+    let order = match (try dxil_parse.cfg_order(shader.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let n_vals = shader.values.len()
+    let aliases: Vec<u64> = Vec.with_capacity(n_vals)
+    let cast_defs: Vec<Option<CastDef>> = Vec.with_capacity(n_vals)
+    for id in 0u64..n_vals {
+        aliases.push(id)
+        cast_defs.push(.None)
+    }
+    let changed = false
+    let replaced = false
+    for b in order {
+        let old_len = shader.blocks[b].code.len()
+        let next_code: Vec<dxil_parse.Inst> = Vec.with_capacity(old_len)
+        for i in 0u64..old_len {
+            let inst = shader.blocks[b].code[i].clone()
+            for arg in mut inst.args {
+                arg = canonical_id(mut aliases, arg)
+            }
+            if !is_pure_inst(inst) {
+                next_code.push(move inst)
+                continue
+            }
+            let .Some(id) = inst.result else {
+                next_code.push(move inst)
+                continue
+            }
+            if fold_constant(shader, id, inst, allow_fast_math) is .Some(bits) {
+                shader.values[id].data = .Bits(bits)
+                stats.simplify += 1u64
+                stats.eliminated_values += 1u64
+                changed = true
+                continue
+            }
+            if identity_alias(shader, cast_defs, id, inst, allow_fast_math) is .Some(raw_other) {
+                let other = canonical_id(mut aliases, raw_other)
+                if other != id {
+                    aliases[id] = other
+                    let _ = hints.omitted_values.insert(id)
+                    stats.simplify += 1u64
+                    stats.eliminated_values += 1u64
+                    changed = true
+                    replaced = true
+                    continue
+                }
+            }
+            // Collapse `zext(zext(b: i1, i32), i64)` directly to `zext(b: i1, i64)`.
+            if inst.op is .Cast(1) && inst.args.len() == 1u64 {
+                let src = inst.args[0]
+                if src < cast_defs.len() {
+                    if cast_defs[src] is .Some(inner) && inner.code == 1u32 {
+                        let inner_src = canonical_id(mut aliases, inner.src)
+                        if shader.values[inner_src].ty == dxil_parse.BOOL
+                            && shader.values[id].ty == dxil_parse.ULONG
+                        {
+                            inst.args[0] = inner_src
+                            stats.simplify += 1u64
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if inst.op is .Cast(code) && inst.args.len() == 1u64 {
+                cast_defs[id] = .Some(CastDef { code, src: inst.args[0] })
+            }
+            next_code.push(move inst)
+        }
+        shader.blocks[b].code = move next_code
+    }
+    if replaced {
+        apply_aliases(mut shader, mut aliases)
+    }
+    changed
+}
+
+// --- Dominator-tree-scoped pure CSE / GVN ---
+
+/// Fixed-size structural key for pure, deterministic SSA expressions (up to 3
+/// operands). Memory loads/stores, atomics, barriers, PHIs, and derivatives
+/// are never keyed.
+@derive(Copy, Eq, Hash)
+priv struct ExprKey {
+    pub kind: u8
+    pub op: u32
+    pub flags: u32
+    pub ty_tag: u8
+    pub arity: u8
+    pub a0: u64
+    pub a1: u64
+    pub a2: u64
+}
+
+priv fn ty_tag_of(t: dxil_parse.Ty) -> u8 {
+    match t {
+        .Scalar(.Bool) => 1u8
+        .Scalar(.U8) => 2u8
+        .Scalar(.U32) => 3u8
+        .Scalar(.U64) => 4u8
+        .Scalar(.F32) => 5u8
+        .Scalar(.F64) => 6u8
+        .Scalar(.MinFloat) => 7u8
+        .SplitDouble => 8u8
+        .Pointer { space: 0, .. } => 9u8
+        .Pointer { space: 3, .. } => 10u8
+        _ => 0u8
+    }
+}
+
+priv fn is_commutative_int_binop(code: u32) -> bool {
+    code == 0u32 || code == 2u32 || code == 10u32 || code == 11u32 || code == 12u32
+}
+
+priv fn make_expr_key(
+    shader: dxil_parse.Shader,
+    id: u64,
+    inst: dxil_parse.Inst,
+    allow_fast_math: bool,
+) -> Option<ExprKey> {
+    let values = shader.values
+    let dst_ty = values[id].ty
+    let ttag = ty_tag_of(dst_ty)
+    if ttag == 0u8 {
+        return .None
+    }
+    let a = inst.args
+    match inst.op {
+        .Binary { code, flags } if a.len() == 2u64 => {
+            let is_int = dst_ty == dxil_parse.UINT
+                || dst_ty == dxil_parse.ULONG
+                || dst_ty == dxil_parse.BOOL
+            let is_fm_float = allow_fast_math
+                && (dst_ty == dxil_parse.FLOAT || dst_ty == dxil_parse.MIN_FLOAT)
+                && !shader.precise.contains(inst.loc)
+            if !is_int && !is_fm_float {
+                return .None
+            }
+            let x = a[0]
+            let y = a[1]
+            let comm = (is_int && is_commutative_int_binop(code))
+                || (is_fm_float && (code == 0u32 || code == 2u32))
+            if comm && y < x {
+                let tmp = x
+                x = y
+                y = tmp
+            }
+            .Some(ExprKey { kind: 1u8, op: code, flags, ty_tag: ttag, arity: 2u8, a0: x, a1: y, a2: 0u64 })
+        }
+        .Compare { predicate, flags } if a.len() == 2u64 => {
+            let op_ty = values[a[0]].ty
+            let is_int = op_ty == dxil_parse.UINT
+                || op_ty == dxil_parse.ULONG
+                || op_ty == dxil_parse.BOOL
+            let is_fm_float = allow_fast_math
+                && (op_ty == dxil_parse.FLOAT || op_ty == dxil_parse.MIN_FLOAT)
+                && !shader.precise.contains(inst.loc)
+            if !is_int && !is_fm_float {
+                return .None
+            }
+            let x = a[0]
+            let y = a[1]
+            let p = predicate
+            if is_int && (p == 32u32 || p == 33u32) && y < x {
+                let tmp = x
+                x = y
+                y = tmp
+            }
+            .Some(ExprKey { kind: 2u8, op: p, flags, ty_tag: ttag, arity: 2u8, a0: x, a1: y, a2: 0u64 })
+        }
+        .Cast(code) if a.len() == 1u64 => {
+            // Restrict to exact bit-preserving integer/bitcast conversions (and
+            // int/float conversions only when `allow_fast_math` and non-precise).
+            let exact = code == 0u32 || code == 1u32 || code == 2u32 || code == 11u32
+            if !exact && !(allow_fast_math && !shader.precise.contains(inst.loc)) {
+                return .None
+            }
+            .Some(ExprKey { kind: 3u8, op: code, flags: 0u32, ty_tag: ttag, arity: 1u8, a0: a[0], a1: 0u64, a2: 0u64 })
+        }
+        .Select if a.len() == 3u64 => {
+            .Some(ExprKey { kind: 4u8, op: 0u32, flags: 0u32, ty_tag: ttag, arity: 3u8, a0: a[0], a1: a[1], a2: a[2] })
+        }
+        .Extract(lane) if a.len() == 1u64 => {
+            .Some(ExprKey { kind: 5u8, op: lane, flags: 0u32, ty_tag: ttag, arity: 1u8, a0: a[0], a1: 0u64, a2: 0u64 })
+        }
+        .Dx { opcode, callee: _ } if opcode >= 93u32 && opcode <= 96u32 && a.len() <= 1u64 => {
+            let arg0 = if a.is_empty() { 0u64 } else { a[0] }
+            .Some(ExprKey {
+                kind: 6u8
+                op: opcode
+                flags: 0u32
+                ty_tag: ttag
+                arity: a.len().to_u8()
+                a0: arg0
+                a1: 0u64
+                a2: 0u64
+            })
+        }
+        .Dx { opcode: 101, callee: _ } if a.len() == 2u64 => {
+            .Some(ExprKey { kind: 7u8, op: 101u32, flags: 0u32, ty_tag: ttag, arity: 2u8, a0: a[0], a1: a[1], a2: 0u64 })
+        }
+        .Dx { opcode: 102, callee: _ } if a.len() == 1u64 => {
+            .Some(ExprKey { kind: 7u8, op: 102u32, flags: 0u32, ty_tag: ttag, arity: 1u8, a0: a[0], a1: 0u64, a2: 0u64 })
+        }
+        _ => .None
+    }
+}
+
+/// Run dominator-tree-scoped pure CSE / GVN using an explicit DFS stack (safe
+/// for deep CFGs up to 4096 blocks). Because only strictly side-effect-free,
+/// deterministic SSA expressions are keyed, intervening stores/barriers never
+/// invalidate a dominating entry, and no instruction is ever hoisted or
+/// speculated across a branch.
+priv fn run_common_expressions(
+    mut shader: dxil_parse.Shader,
+    allow_fast_math: bool,
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) -> bool fails { OptError } {
+    if shader.blocks.is_empty() {
+        return false
+    }
+    let order = match (try dxil_parse.cfg_order(shader.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(shader.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, pred)
+    let n_blocks = shader.blocks.len()
+    let children: Vec<Vec<u64>> = Vec.with_capacity(n_blocks)
+    for _ in 0u64..n_blocks {
+        children.push([])
+    }
+    for b in order {
+        if b != 0u64 {
+            if dom[b] is .Some(p) {
+                children[p].push(b)
+            }
+        }
+    }
+
+    let n_vals = shader.values.len()
+    let aliases: Vec<u64> = Vec.with_capacity(n_vals)
+    for id in 0u64..n_vals {
+        aliases.push(id)
+    }
+    let table: Map<ExprKey, u64> = Map.new()
+    let undo: Vec<Vec<ExprKey>> = []
+    let stack: Vec<(u64, bool)> = [(0u64, false)]
+    let replaced = false
+
+    while !stack.is_empty() {
+        let .Ok((b, leaving)) = try stack.pop() else { break }
+        if leaving {
+            if (try undo.pop()) is .Ok(frame) {
+                for key in frame {
+                    let _ = table.remove(key)
+                }
+            }
+            continue
+        }
+        let frame: Vec<ExprKey> = []
+        let old_len = shader.blocks[b].code.len()
+        let next_code: Vec<dxil_parse.Inst> = Vec.with_capacity(old_len)
+        for i in 0u64..old_len {
+            let inst = shader.blocks[b].code[i].clone()
+            for arg in mut inst.args {
+                arg = canonical_id(mut aliases, arg)
+            }
+            if !is_pure_inst(inst) {
+                next_code.push(move inst)
+                continue
+            }
+            let .Some(id) = inst.result else {
+                next_code.push(move inst)
+                continue
+            }
+            if make_expr_key(shader, id, inst, allow_fast_math) is .Some(key) {
+                if table.get_cloned(key) is .Some(existing) {
+                    let canon = canonical_id(mut aliases, existing)
+                    if canon != id {
+                        aliases[id] = canon
+                        let _ = hints.omitted_values.insert(id)
+                        stats.common_expressions += 1u64
+                        stats.eliminated_values += 1u64
+                        replaced = true
+                        continue
+                    }
+                } else {
+                    table.insert(key, id)
+                    frame.push(key)
+                }
+            }
+            next_code.push(move inst)
+        }
+        shader.blocks[b].code = move next_code
+        undo.push(move frame)
+        stack.push((b, true))
+        let k = children[b].len()
+        while k > 0u64 {
+            k -= 1u64
+            stack.push((children[b][k], false))
+        }
+    }
+
+    if replaced {
+        apply_aliases(mut shader, mut aliases)
+    }
+    replaced
+}

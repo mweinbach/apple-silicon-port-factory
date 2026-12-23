@@ -1,0 +1,373 @@
+namespace dxil_opt
+
+// Load-lane narrowing (`narrow_reads`) and terminal UAV texture-write detection
+// (`terminal_texture_writes`). Both passes populate `dxil_bind.OptHints`
+// without mutating instructions or removing observable side effects.
+
+/// Compute the 4-bit component read mask (`0..=15`) observed on each SSA value.
+/// Direct `Extract(lane)` instructions for `lane in 0..=3` set bit `lane`; any
+/// other use (including residency `Extract(4)` or forwarding) conservatively
+/// marks all four lanes live (`15`).
+pub fn used_load_lanes(shader: dxil_parse.Shader) -> Vec<u32> {
+    let used = make_u32_vec(shader.values.len(), 0u32)
+    for blk in shader.blocks {
+        for inst in blk.code {
+            if inst.op is .Extract(lane) && lane <= 3u32 && inst.args.len() == 1u64 {
+                let src = inst.args[0]
+                if src < used.len() {
+                    used[src] |= 1u32 << lane
+                }
+            } else {
+                for arg in inst.args {
+                    if arg < used.len() {
+                        used[arg] = 15u32
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Validate inline root-constant row bounds, record mandatory lane narrowing
+/// for address-only `Binding.Root` legacy loads (`59` / `68`), and—when
+/// `optional` is `true`—record narrowed masks for CBV / non-UAV raw & structured
+/// buffer loads (`59`, `68`, `139`) whose `extractvalue` consumers read only a
+/// subset of lanes. Ordinary UAV loads keep their explicit mask under optional
+/// narrowing.
+priv fn run_select_lanes(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    optional: bool,
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) fails { OptError } {
+    let used = used_load_lanes(shader)
+    for blk in shader.blocks {
+        for inst in blk.code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode != 59u32 && opcode != 68u32 && opcode != 139u32 {
+                continue
+            }
+            if inst.args.len() < 2u64 {
+                continue
+            }
+            let .Some(row_idx) = plan.handles.get_cloned(inst.args[0]) else { continue }
+            if row_idx >= plan.access.len() {
+                fail OptError.Invalid("handle index $row_idx out of bounds").at(inst.loc.to_string())
+            }
+            let r = plan.access[row_idx]
+            let is_buf_or_cbv = match r.kind {
+                .ConstantBuffer { .. } | .Raw | .Structured { .. } => true
+                _ => false
+            }
+            if !is_buf_or_cbv {
+                continue
+            }
+            let .Some(id) = inst.result else { continue }
+            if id >= used.len() {
+                continue
+            }
+            let mask_used = used[id]
+            if r.binding is .Constants { offset: _, words } && mask_used != 0u32 {
+                let row = match (try shader.uint(inst.args[1])) {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        fail OptError.Unsupported("dynamic row in inline root constants")
+                            .at(inst.loc.to_string())
+                    }
+                }
+                let highest = 32u32 - std.u32.leading_zeros(mask_used)
+                let .Some(row_words) = checked_mul_u64_opt(row.to_u64(), 4u64) else {
+                    fail OptError.Invalid("inline CBV row overflow").at(inst.loc.to_string())
+                }
+                let .Some(end) = checked_add_u64_opt(row_words, highest.to_u64()) else {
+                    fail OptError.Invalid("inline CBV word overflow").at(inst.loc.to_string())
+                }
+                if end > words.to_u64() {
+                    fail OptError.Invalid("inline CBV needs $end words, root supplies $words")
+                        .at(inst.loc.to_string())
+                }
+            }
+            let required = opcode != 139u32 && r.binding is .Root { .. }
+            if !required && (!optional || r.class == .Uav) {
+                continue
+            }
+            let .Some(base_mask) = plan.load_lanes.get_cloned(id) else { continue }
+            let next = base_mask & mask_used
+            let cur_eff = hints.effective_load_lanes(plan, id)
+            if next != base_mask && next < cur_eff {
+                hints.narrow_load_lanes(id, next)
+                if optional {
+                    stats.narrow_reads += 1u64
+                }
+            }
+        }
+    }
+}
+
+// --- Terminal UAV texture-write detection ---
+
+/// Backward observation lattice used in `compat` mode: tracks which singleton
+/// non-coherent `(space, register)` UAV textures/typed buffers may be observed
+/// on a path leaving the current program point, or `all = true` when a barrier
+/// or dynamic/coherent UAV read may observe every UAV.
+priv struct TexObs {
+    pub all: bool
+    pub regs: Set<(u32, u32)>
+}
+
+priv fn tex_obs_empty() -> TexObs {
+    TexObs { all: false, regs: Set.new() }
+}
+
+priv fn tex_obs_merge(mut dst: TexObs, src: TexObs) -> bool {
+    if dst.all {
+        return false
+    }
+    if src.all {
+        dst.all = true
+        dst.regs = Set.new()
+        return true
+    }
+    let changed = false
+    for k in src.regs.items_view() {
+        if dst.regs.insert(k) {
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn tex_obs_record(mut obs: TexObs, inst: dxil_parse.Inst, plan: dxil_bind.BindingPlan) {
+    if obs.all {
+        return
+    }
+    let .Dx { opcode, callee: _ } = inst.op else { return }
+    let is_read_or_atomic = (opcode >= 60u32 && opcode <= 66u32)
+        || opcode == 68u32
+        || opcode == 73u32
+        || opcode == 74u32
+        || opcode == 78u32
+        || opcode == 79u32
+        || opcode == 223u32
+        || opcode == 224u32
+    if is_read_or_atomic {
+        if !inst.args.is_empty() {
+            if plan.handles.get_cloned(inst.args[0]) is .Some(row_idx)
+                && row_idx < plan.access.len()
+            {
+                let r = plan.access[row_idx]
+                let is_tex_or_tb = r.kind.texture_component().is_some()
+                    || r.kind is .TypedBuffer { .. }
+                if r.class == .Uav && is_tex_or_tb {
+                    if r.is_singleton() {
+                        let _ = obs.regs.insert((r.space, r.register))
+                    } else {
+                        obs.all = true
+                        obs.regs = Set.new()
+                    }
+                }
+            }
+        }
+        return
+    }
+    let is_barrier = opcode == 80u32
+        || opcode == 157u32
+        || opcode == 159u32
+        || (opcode >= 244u32 && opcode <= 246u32)
+    if is_barrier {
+        obs.all = true
+        obs.regs = Set.new()
+    }
+}
+
+priv fn tex_obs_observes(obs: TexObs, r: dxil_bind.ResourceAccess) -> bool {
+    if obs.all {
+        return true
+    }
+    if r.count == .Some(1u32) && r.index_value.is_none() {
+        obs.regs.contains((r.space, r.register))
+    } else {
+        !obs.regs.is_empty()
+    }
+}
+
+/// Detect compute UAV texture (and, in `compat` mode, typed-buffer) writes that
+/// cannot be observed by any subsequent conflicting read, atomic, or barrier on
+/// any path (including loop back edges), and record their unique `Location`s in
+/// `hints.terminal_writes`.
+priv fn run_terminal_texture_writes(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    compat: bool,
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) fails { OptError } {
+    let any_writer = for r in plan.access {
+        let ok_kind = r.kind.texture_component().is_some()
+            || (compat && r.kind is .TypedBuffer { .. })
+        if r.write && ok_kind {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_writer || shader.blocks.is_empty() {
+        return
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(shader.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+
+    // Scalarized instructions can share a source `Location`; only annotate a
+    // location identifying exactly one store instruction in the verified body.
+    let store_counts: Map<dxil_parse.Location, u64> = Map.new()
+    for blk in shader.blocks {
+        for inst in blk.code {
+            let is_store = match inst.op {
+                .Dx { opcode: 67, callee: _ } => true
+                .Dx { opcode: 69, callee: _ } if compat && !inst.args.is_empty() => {
+                    match plan.handles.get_cloned(inst.args[0]) {
+                        .Some(k) if k < plan.access.len() => {
+                            plan.access[k].kind is .TypedBuffer { .. }
+                        }
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+            if is_store {
+                let c = store_counts.get_cloned(inst.loc) ?? 0u64
+                store_counts.insert(inst.loc, c + 1u64)
+            }
+        }
+    }
+
+    let n = shader.blocks.len()
+    if compat {
+        let live_in: Vec<TexObs> = Vec.with_capacity(n)
+        let live_out: Vec<TexObs> = Vec.with_capacity(n)
+        let work: Vec<u64> = Vec.with_capacity(n)
+        let in_work = make_bool_vec(n, true)
+        for b in 0u64..n {
+            let obs = tex_obs_empty()
+            for inst in shader.blocks[b].code {
+                tex_obs_record(mut obs, inst, plan)
+            }
+            live_in.push(move obs)
+            live_out.push(tex_obs_empty())
+            work.push(b)
+        }
+        while !work.is_empty() {
+            let .Ok(b) = try work.pop() else { break }
+            in_work[b] = false
+            if !live_in[b].all && live_in[b].regs.is_empty() {
+                continue
+            }
+            let cur = live_in[b].clone()
+            for p in pred[b] {
+                let c_out = tex_obs_merge(mut live_out[p], cur)
+                let c_in = tex_obs_merge(mut live_in[p], cur)
+                if (c_out || c_in) && !in_work[p] {
+                    in_work[p] = true
+                    work.push(p)
+                }
+            }
+        }
+        for b in 0u64..n {
+            let seen = live_out[b].clone()
+            let code = shader.blocks[b].code
+            let i = code.len()
+            while i > 0u64 {
+                i -= 1u64
+                let inst = code[i]
+                let is_tracked = inst.op is .Dx { opcode: 67, .. }
+                    || inst.op is .Dx { opcode: 69, .. }
+                if is_tracked && store_counts.get_cloned(inst.loc) == .Some(1u64)
+                    && !inst.args.is_empty()
+                {
+                    if plan.handles.get_cloned(inst.args[0]) is .Some(row_idx)
+                        && row_idx < plan.access.len()
+                    {
+                        let r = plan.access[row_idx]
+                        let kind_ok = if inst.op is .Dx { opcode: 67, .. } {
+                            r.kind.texture_component().is_some()
+                        } else {
+                            r.kind is .TypedBuffer { .. }
+                        }
+                        if kind_ok {
+                            if !tex_obs_observes(seen, r)
+                                && !r.atomic
+                                && !r.globally_coherent
+                                && r.needs_texture_read_write_for(plan.access, true)
+                                && !hints.is_terminal_write(inst.loc)
+                            {
+                                hints.mark_terminal_write(inst.loc)
+                                stats.terminal_texture_writes += 1u64
+                            }
+                            continue
+                        }
+                    }
+                }
+                tex_obs_record(mut seen, inst, plan)
+            }
+        }
+        return
+    }
+
+    // Strict mode: no subsequent non-pure instruction may follow on any path
+    // (including a loop back edge to the same block).
+    let last = make_opt_u64_vec(n)
+    let work: Vec<u64> = []
+    for b in 0u64..n {
+        let code = shader.blocks[b].code
+        let i = code.len()
+        while i > 0u64 {
+            i -= 1u64
+            if !is_pure_inst(code[i]) {
+                last[b] = .Some(i)
+                work.push(b)
+                break
+            }
+        }
+    }
+    let later = make_bool_vec(n, false)
+    while !work.is_empty() {
+        let .Ok(b) = try work.pop() else { break }
+        for p in pred[b] {
+            if !later[p] {
+                later[p] = true
+                work.push(p)
+            }
+        }
+    }
+    for b in 0u64..n {
+        let .Some(idx) = last[b] else { continue }
+        if later[b] {
+            continue
+        }
+        let inst = shader.blocks[b].code[idx]
+        if !(inst.op is .Dx { opcode: 67, .. })
+            || store_counts.get_cloned(inst.loc) != .Some(1u64)
+            || inst.args.is_empty()
+        {
+            continue
+        }
+        let .Some(row_idx) = plan.handles.get_cloned(inst.args[0]) else { continue }
+        if row_idx >= plan.access.len() {
+            continue
+        }
+        let r = plan.access[row_idx]
+        if !r.atomic
+            && !r.globally_coherent
+            && r.kind.texture_component().is_some()
+            && r.needs_texture_read_write(plan.access)
+            && !hints.is_terminal_write(inst.loc)
+        {
+            hints.mark_terminal_write(inst.loc)
+            stats.terminal_texture_writes += 1u64
+        }
+    }
+}

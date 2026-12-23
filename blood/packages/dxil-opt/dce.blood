@@ -1,0 +1,413 @@
+namespace dxil_opt
+
+// Control-flow pruning (`prune_control_flow`) and backwards-worklist dead-value
+// elimination (`dead_values`).
+//
+// `prune_control_flow`:
+// 1. Folds constant `Branch` (including identical `yes == no` targets) and
+//    constant `Switch` terminators into unconditional `Jump`s.
+// 2. Drops unreachable blocks, remaps terminator targets, and trims successor
+//    PHI incoming lists to match the new predecessor multiset (preserving
+//    multiplicity for repeated switch edges).
+// 3. Merges single-predecessor pass-through blocks (`A -> B` where `A` ends in
+//    `Jump(B)`, `pred[B] == [A]`, `B != 0`, `B != A`, and `B` has no `undef`
+//    PHI edge) cleanly into `A` without violating SSA dominance, updating
+//    successor PHI predecessor indices and aliasing trivial 1-edge PHIs.
+
+priv fn block_has_undef_or_alloca(shader: dxil_parse.Shader, b: u64) -> bool {
+    for inst in shader.blocks[b].code {
+        if inst.op is .Memory(.Alloca { .. }) {
+            return true
+        }
+        if inst.op is .Phi(_) {
+            if inst.result.is_none() || inst.args.len() != 1u64 {
+                return true
+            }
+            if shader.undef(inst.args[0]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Compact `shader.blocks` to the subset where `keep[b]` is `true`, remapping
+/// terminator targets, `original` block IDs, and successor PHI incoming lists
+/// to match the new predecessor multiset.
+priv fn compact_blocks(
+    mut shader: dxil_parse.Shader,
+    mut original: Vec<u64>,
+    keep: [bool],
+    count_dropped: bool,
+    mut stats: OptStats,
+) fails { OptError } {
+    let n = shader.blocks.len()
+    let remap = make_opt_u64_vec(n)
+    let new_orig: Vec<u64> = []
+    for old in 0u64..n {
+        if keep[old] {
+            remap[old] = .Some(new_orig.len())
+            new_orig.push(if old < original.len() { original[old] } else { old })
+        } else if count_dropped {
+            stats.prune_control_flow += 1u64
+            stats.eliminated_blocks += 1u64
+        }
+    }
+    let new_blocks: Vec<dxil_parse.Block> = Vec.with_capacity(new_orig.len())
+    for old in 0u64..n {
+        if remap[old].is_none() {
+            continue
+        }
+        let blk = shader.blocks[old].clone()
+        blk.exit = match blk.exit {
+            .Return => .Return
+            .Jump(to) => {
+                let .Some(nt) = remap[to] else { fail .Invalid("pruned jump target $to") }
+                .Jump(nt)
+            }
+            .Branch { cond, yes, no } => {
+                let .Some(ny) = remap[yes] else { fail .Invalid("pruned branch target $yes") }
+                let .Some(nn) = remap[no] else { fail .Invalid("pruned branch target $no") }
+                .Branch { cond, yes: ny, no: nn }
+            }
+            .Switch { selector, default_target, cases } => {
+                let .Some(nd) = remap[default_target] else {
+                    fail .Invalid("pruned switch default target $default_target")
+                }
+                let ncases: Vec<dxil_parse.SwitchCase> = Vec.with_capacity(cases.len())
+                for c in cases {
+                    let .Some(nt) = remap[c.target] else {
+                        fail .Invalid("pruned switch case target ${c.target}")
+                    }
+                    ncases.push(dxil_parse.SwitchCase { value: c.value, target: nt })
+                }
+                .Switch { selector, default_target: nd, cases: move ncases }
+            }
+        }
+        new_blocks.push(move blk)
+    }
+    shader.blocks = move new_blocks
+    original = move new_orig
+
+    let pred = match (try dxil_parse.cfg_predecessors(shader.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    for b in 0u64..shader.blocks.len() {
+        let counts: Map<u64, u64> = Map.new()
+        for p in pred[b] {
+            let cur = counts.get_cloned(p) ?? 0u64
+            counts.insert(p, cur + 1u64)
+        }
+        for i in 0u64..shader.blocks[b].code.len() {
+            let .Phi(old_from) = shader.blocks[b].code[i].op else { break }
+            let from_copy = old_from.clone()
+            let args_copy = shader.blocks[b].code[i].args.clone()
+            let remaining = counts.clone()
+            let next_from: Vec<u64> = Vec.with_capacity(from_copy.len())
+            let next_args: Vec<u64> = Vec.with_capacity(args_copy.len())
+            for k in 0u64..from_copy.len() {
+                if k >= args_copy.len() {
+                    break
+                }
+                let old_p = from_copy[k]
+                if old_p >= remap.len() {
+                    continue
+                }
+                let .Some(new_p) = remap[old_p] else { continue }
+                let rem = remaining.get_cloned(new_p) ?? 0u64
+                if rem > 0u64 {
+                    remaining.insert(new_p, rem - 1u64)
+                    next_from.push(new_p)
+                    next_args.push(args_copy[k])
+                }
+            }
+            if next_from.len() != from_copy.len() {
+                stats.prune_control_flow += 1u64
+            }
+            shader.blocks[b].code[i].op = .Phi(move next_from)
+            shader.blocks[b].code[i].args = move next_args
+        }
+    }
+}
+
+/// Merge single-predecessor pass-through blocks (`A -> B` with `A.exit == Jump(B)`
+/// and `pred[B].len() == 1`) into `A` in one RPO sweep, preserving SSA dominance.
+priv fn merge_passthrough_blocks(
+    mut shader: dxil_parse.Shader,
+    mut original: Vec<u64>,
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) -> bool fails { OptError } {
+    let n = shader.blocks.len()
+    if n <= 1u64 {
+        return false
+    }
+    let order = match (try dxil_parse.cfg_order(shader.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(shader.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let alive = make_bool_vec(n, true)
+    let pred_remap: Vec<u64> = Vec.with_capacity(n)
+    for b in 0u64..n {
+        pred_remap.push(b)
+    }
+    let n_vals = shader.values.len()
+    let aliases: Vec<u64> = Vec.with_capacity(n_vals)
+    for id in 0u64..n_vals {
+        aliases.push(id)
+    }
+    let merged_any = false
+    let aliased_any = false
+
+    for a in order {
+        if !alive[a] {
+            continue
+        }
+        loop {
+            let .Jump(b) = shader.blocks[a].exit else { break }
+            if b == 0u64 || b == a || !alive[b] || pred[b].len() != 1u64 {
+                break
+            }
+            if block_has_undef_or_alloca(shader, b) {
+                break
+            }
+            let b_len = shader.blocks[b].code.len()
+            for i in 0u64..b_len {
+                let inst = shader.blocks[b].code[i].clone()
+                if inst.op is .Phi(_) {
+                    let .Some(pid) = inst.result else { break }
+                    let src = canonical_id(mut aliases, inst.args[0])
+                    if src != pid {
+                        aliases[pid] = src
+                        let _ = hints.omitted_values.insert(pid)
+                        stats.eliminated_values += 1u64
+                        aliased_any = true
+                    }
+                } else {
+                    shader.blocks[a].code.push(move inst)
+                }
+            }
+            shader.blocks[a].exit = shader.blocks[b].exit.clone()
+            shader.blocks[b].code = []
+            shader.blocks[b].exit = .Return
+            alive[b] = false
+            pred_remap[b] = a
+            stats.prune_control_flow += 1u64
+            stats.eliminated_blocks += 1u64
+            merged_any = true
+        }
+    }
+
+    if !merged_any {
+        return false
+    }
+
+    // Rewrite PHI incoming predecessor labels in surviving blocks so any edge
+    // formerly leaving a merged block `b` now names its absorbing block `a`.
+    for b in 0u64..n {
+        if !alive[b] {
+            continue
+        }
+        for i in 0u64..shader.blocks[b].code.len() {
+            let .Phi(old_from) = shader.blocks[b].code[i].op else { break }
+            let next_from = old_from.clone()
+            let updated = false
+            for k in 0u64..next_from.len() {
+                let cur = next_from[k]
+                let dst = canonical_id(mut pred_remap, cur)
+                if dst != cur {
+                    next_from[k] = dst
+                    updated = true
+                }
+            }
+            if updated {
+                shader.blocks[b].code[i].op = .Phi(move next_from)
+            }
+        }
+    }
+
+    if aliased_any {
+        apply_aliases(mut shader, mut aliases)
+    }
+
+    compact_blocks(mut shader, mut original, alive, false, mut stats)?
+    true
+}
+
+/// Run constant terminator folding, unreachable-block elimination, and
+/// single-predecessor pass-through block merging.
+priv fn run_prune_control_flow(
+    mut shader: dxil_parse.Shader,
+    mut original: Vec<u64>,
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) -> bool fails { OptError } {
+    if shader.blocks.is_empty() {
+        return false
+    }
+    let changed = false
+    let edges_folded = false
+    for b in 0u64..shader.blocks.len() {
+        let folded: Option<u64> = match shader.blocks[b].exit {
+            .Branch { cond, yes, no } => {
+                if yes == no {
+                    .Some(yes)
+                } else if const_bits_u32(shader.values, cond) is .Some(c) {
+                    .Some(if (c & 1u32) != 0u32 { yes } else { no })
+                } else {
+                    .None
+                }
+            }
+            .Switch { selector, default_target, cases } => {
+                if const_bits_u32(shader.values, selector) is .Some(x) {
+                    let target = default_target
+                    for c in cases {
+                        if c.value == x {
+                            target = c.target
+                            break
+                        }
+                    }
+                    .Some(target)
+                } else {
+                    .None
+                }
+            }
+            .Return | .Jump(_) => .None
+        }
+        if folded is .Some(to) {
+            shader.blocks[b].exit = .Jump(to)
+            edges_folded = true
+            changed = true
+            stats.prune_control_flow += 1u64
+        }
+    }
+
+    let order = match (try dxil_parse.cfg_order(shader.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    if edges_folded || order.len() != shader.blocks.len() {
+        let keep = make_bool_vec(shader.blocks.len(), false)
+        for b in order {
+            keep[b] = true
+        }
+        compact_blocks(mut shader, mut original, keep, true, mut stats)?
+        changed = true
+    }
+
+    if merge_passthrough_blocks(mut shader, mut original, mut hints, mut stats)? {
+        changed = true
+    }
+    changed
+}
+
+// --- Backwards-worklist dead-value elimination ---
+
+/// Compute per-SSA-value liveness backwards from side-effecting instructions
+/// and terminator operands. Dead cycles of pure PHIs remain marked `false`.
+priv fn compute_liveness(shader: dxil_parse.Shader) -> Vec<bool> {
+    let n_vals = shader.values.len()
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(n_vals)
+    for _ in 0u64..n_vals {
+        defs.push(.None)
+    }
+    let work: Vec<u64> = []
+    for b in 0u64..shader.blocks.len() {
+        if shader.blocks[b].exit.operand() is .Some(op_id) {
+            work.push(op_id)
+        }
+        let code = shader.blocks[b].code
+        for i in 0u64..code.len() {
+            if is_pure_inst(code[i]) {
+                if code[i].result is .Some(rid) && rid < n_vals {
+                    defs[rid] = .Some((b, i))
+                    continue
+                }
+            }
+            for arg in code[i].args {
+                work.push(arg)
+            }
+        }
+    }
+    let live = make_bool_vec(n_vals, false)
+    while !work.is_empty() {
+        let .Ok(id) = try work.pop() else { break }
+        if id >= n_vals || live[id] {
+            continue
+        }
+        live[id] = true
+        if defs[id] is .Some((b, i)) {
+            for arg in shader.blocks[b].code[i].args {
+                work.push(arg)
+            }
+        }
+    }
+    live
+}
+
+/// Remove every pure instruction whose result is never reached from an effect
+/// or terminator. Preserves stores, atomics, barriers, discards, loads, calls
+/// with side effects, and terminator operands.
+priv fn run_dead_values(
+    mut shader: dxil_parse.Shader,
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) -> (bool, Vec<bool>) {
+    let live = compute_liveness(shader)
+    let changed = false
+    for blk in mut shader.blocks {
+        let old_len = blk.code.len()
+        let next_code: Vec<dxil_parse.Inst> = Vec.with_capacity(old_len)
+        for i in 0u64..old_len {
+            let inst = blk.code[i].clone()
+            let dead = is_pure_inst(inst)
+                && match inst.result {
+                    .Some(id) if id < live.len() => !live[id]
+                    _ => false
+                }
+            if dead {
+                if inst.result is .Some(id) {
+                    let _ = hints.omitted_values.insert(id)
+                }
+                stats.dead_values += 1u64
+                stats.eliminated_values += 1u64
+                changed = true
+            } else {
+                next_code.push(move inst)
+            }
+        }
+        blk.code = move next_code
+    }
+    (changed, live)
+}
+
+/// Record atomic / UAV-counter result IDs whose returned old value has no live
+/// consumer (the atomic instruction itself stays in the IR for its side effect).
+priv fn record_discarded_atomics(
+    shader: dxil_parse.Shader,
+    live: [bool],
+    mut hints: dxil_bind.OptHints,
+    mut stats: OptStats,
+) {
+    for blk in shader.blocks {
+        for inst in blk.code {
+            let is_atomic = match inst.op {
+                .Memory(.Atomic(_)) => true
+                .Dx { opcode, callee: _ } => opcode == 70u32 || opcode == 78u32 || opcode == 79u32
+                _ => false
+            }
+            if is_atomic {
+                if inst.result is .Some(id) && id < live.len() && !live[id] {
+                    if hints.discarded_atomics.insert(id) {
+                        stats.discarded_atomics += 1u64
+                    }
+                }
+            }
+        }
+    }
+}

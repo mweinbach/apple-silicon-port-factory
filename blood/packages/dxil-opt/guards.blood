@@ -1,0 +1,1135 @@
+namespace dxil_opt
+
+// Live-`undef` PHI analysis, per-edge non-observation proofs, and permitted
+// scalar PHI edge refinement (port of `guards.rs` and `guards/edge.rs`).
+//
+// Each unproved `undef` incoming edge on a PHI node is traced from its actual
+// predecessor along feasible paths within the PHI's dominated region. At any
+// subsequent PHI (including a self-copy on a back edge), a fresh proof starts
+// so facts from one loop iteration never leak into another. Edges that cannot
+// be proved unobserved are verified against `check_undef_phi_safety` (in
+// `guards_safety.blood`) and—only when safe and scalar—refined via a fresh
+// `Data.Undef` SSA value recorded in `dxil_bind.OptHints.record_refinement`
+// without mutating any shared `undef` constant or feeding chosen bits back
+// into algebraic simplifications.
+
+priv const GUARDS_WORK_BUDGET: u64 = 16_000_000u64
+
+/// Guard condition for a single-writer published shared-memory word.
+@derive(Copy, Eq, Hash)
+priv struct SharedGuard {
+    pub flag: u64
+    pub nonzero: bool
+}
+
+/// Candidate `PhiRefinement` paired with its exact index in `shader.blocks[b].code`
+/// (never assuming `loc.instruction` equals the vector index after rewrites).
+priv struct RefinementCandidate {
+    pub block: u64
+    pub inst_idx: u64
+    pub choice: dxil_bind.PhiRefinement
+}
+
+/// Return `true` iff `inst` is total for every bit pattern in emitted Metal
+/// code and may carry an unobserved value without triggering UB or cross-lane
+/// reads. Excludes division, remainder, variable shifts, pointer arithmetic,
+/// memory, derivatives, and unknown calls.
+priv fn guards_transports(inst: dxil_parse.Inst) -> bool {
+    match inst.op {
+        .Binary { code, flags: _ } => {
+            code <= 2u32 || (code >= 10u32 && code <= 12u32)
+        }
+        .Compare { .. } | .Select => true
+        .Cast(c) => c <= 2u32 || c == 5u32 || c == 6u32 || c == 11u32
+        .Dx { opcode, callee: _ } => {
+            opcode == 6u32
+                || opcode == 7u32
+                || (opcode >= 35u32 && opcode <= 40u32)
+                || opcode == 46u32
+                || opcode == 48u32
+                || opcode == 49u32
+                || (opcode >= 54u32 && opcode <= 56u32)
+        }
+        _ => false
+    }
+}
+
+/// Map `ty` to `dxil_parse.Scalar` if it is a permitted scalar PHI type.
+priv fn phi_refinement_scalar(ty: dxil_parse.Ty) -> Option<dxil_parse.Scalar> {
+    match ty {
+        .Scalar(.Bool) => .Some(.Bool)
+        .Scalar(.U32) => .Some(.U32)
+        .Scalar(.U64) => .Some(.U64)
+        .Scalar(.F32) => .Some(.F32)
+        .Scalar(.F64) => .Some(.F64)
+        .Scalar(.MinFloat) => .Some(.MinFloat)
+        _ => .None
+    }
+}
+
+/// Integer zero/nonzero comparison transfer (predicates 32..=37).
+/// `Some(false)` means `== 0`; `Some(true)` means `!= 0`; `None` means unknown.
+priv fn compare_nonzero(pred: u32, x: Option<bool>, y: Option<bool>) -> Option<bool> {
+    if pred == 32u32 {
+        if x == .Some(false) {
+            return match y { .Some(v) => .Some(!v), .None => .None }
+        }
+        if y == .Some(false) {
+            return match x { .Some(v) => .Some(!v), .None => .None }
+        }
+        .None
+    } else if pred == 33u32 {
+        if x == .Some(false) { return y }
+        if y == .Some(false) { return x }
+        .None
+    } else if pred == 34u32 {
+        if x == .Some(false) { return .Some(false) }
+        if y == .Some(false) { return x }
+        .None
+    } else if pred == 35u32 {
+        if y == .Some(false) { return .Some(true) }
+        if x == .Some(false) {
+            return match y { .Some(v) => .Some(!v), .None => .None }
+        }
+        .None
+    } else if pred == 36u32 {
+        if y == .Some(false) { return .Some(false) }
+        if x == .Some(false) { return y }
+        .None
+    } else if pred == 37u32 {
+        if x == .Some(false) { return .Some(true) }
+        if y == .Some(false) {
+            return match x { .Some(v) => .Some(!v), .None => .None }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+/// Decode an integer equality/inequality comparison into canonical `(lo, hi, is_eq)`.
+priv fn icmp_equality(inst: dxil_parse.Inst) -> Option<(u64, u64, bool)> {
+    let .Compare { predicate, flags: _ } = inst.op else { return .None }
+    if (predicate != 32u32 && predicate != 33u32) || inst.args.len() != 2u64 {
+        return .None
+    }
+    let x = inst.args[0]
+    let y = inst.args[1]
+    if x <= y {
+        .Some((x, y, predicate == 32u32))
+    } else {
+        .Some((y, x, predicate == 32u32))
+    }
+}
+
+priv fn u32_literal(ir: dxil_parse.Shader, v: u64) -> Option<u32> {
+    if v >= ir.values.len() || ir.values[v].ty != dxil_parse.UINT {
+        return .None
+    }
+    const_bits_u32(ir.values, v)
+}
+
+priv fn masked_word(ir: dxil_parse.Shader, inst: dxil_parse.Inst) -> Option<(u64, u32)> {
+    let .Binary { code: 10, flags: _ } = inst.op else { return .None }
+    if inst.args.len() != 2u64 {
+        return .None
+    }
+    let a = inst.args[0]
+    let b = inst.args[1]
+    if u32_literal(ir, b) is .Some(m) {
+        return .Some((a, m))
+    }
+    if u32_literal(ir, a) is .Some(m) {
+        return .Some((b, m))
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv struct BitFact {
+    pub set_bits: u32
+    pub clear_bits: u32
+    pub any_set: Option<u32>
+}
+
+priv fn bit_fact_empty() -> BitFact {
+    BitFact { set_bits: 0u32, clear_bits: 0u32, any_set: .None }
+}
+
+priv fn bit_fact_require_nonzero(mut bf: BitFact, mask: u32) {
+    if mask == 0u32 {
+        return
+    }
+    let tighter = match bf.any_set {
+        .None => true
+        .Some(old) => (mask & (~old)) == 0u32
+    }
+    if tighter {
+        bf.any_set = .Some(mask)
+    }
+}
+
+priv fn bit_fact_nonzero(bf: BitFact, mask: u32) -> Option<bool> {
+    if (bf.set_bits & mask) != 0u32 {
+        return .Some(true)
+    }
+    if bf.any_set is .Some(m) && (m & (~mask)) == 0u32 {
+        return .Some(true)
+    }
+    if (bf.clear_bits & mask) == mask {
+        return .Some(false)
+    }
+    .None
+}
+
+priv struct Decisions {
+    pub equal: Map<(u64, u64), bool>
+    pub bits: Map<u64, BitFact>
+}
+
+priv fn decisions_empty() -> Decisions {
+    Decisions { equal: Map.new(), bits: Map.new() }
+}
+
+/// Negative 64-bit bloom filter for per-block PHI use scans. Collisions only
+/// trigger extra scans; soundness never depends on a collision.
+@derive(Copy, Eq)
+priv struct PhiUses {
+    pub ordinary: u64
+    pub copies: u64
+}
+
+priv fn phi_use_bit(id: u64) -> u64 {
+    1u64 << (id % 64u64)
+}
+
+priv fn collect_phi_uses(ir: dxil_parse.Shader, order: [u64]) -> Vec<PhiUses> {
+    let uses: Vec<PhiUses> = Vec.with_capacity(ir.blocks.len())
+    for _ in 0u64..ir.blocks.len() {
+        uses.push(PhiUses { ordinary: 0u64, copies: 0u64 })
+    }
+    let sources = make_u64_vec(ir.values.len(), 0u64)
+    for b in order {
+        let code = ir.blocks[b].code
+        for inst in code {
+            if inst.op is .Phi(_) {
+                if inst.result is .Some(id) && id < sources.len() {
+                    sources[id] = phi_use_bit(id)
+                }
+            } else {
+                let mask: u64 = 0u64
+                for v in inst.args {
+                    if v < sources.len() {
+                        mask |= sources[v]
+                    }
+                }
+                uses[b].ordinary |= mask
+                if mask != 0u64 && guards_transports(inst) {
+                    if inst.result is .Some(id) && id < sources.len() {
+                        sources[id] = mask
+                    }
+                }
+            }
+        }
+        if ir.blocks[b].exit.operand() is .Some(id) && id < sources.len() {
+            uses[b].ordinary |= sources[id]
+        }
+    }
+    for b in order {
+        for inst in ir.blocks[b].code {
+            if !(inst.op is .Phi(_)) {
+                break
+            }
+            for v in inst.args {
+                if v < sources.len() {
+                    uses[b].copies |= sources[v]
+                }
+            }
+        }
+    }
+    uses
+}
+
+priv struct GuardPredicates {
+    pub constants: Vec<Option<bool>>
+    /// Instruction indices inside each block feeding branches, selects, or guarded stores.
+    pub blocks: Vec<Vec<u64>>
+}
+
+priv fn build_guard_predicates(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    stores: Map<u64, SharedGuard>,
+) -> GuardPredicates {
+    let pending: Vec<u64> = []
+    for key in stores.keys_view() {
+        if stores.get_cloned(key) is .Some(g) {
+            pending.push(g.flag)
+        }
+    }
+    for blk in ir.blocks {
+        if blk.exit is .Branch { cond, yes: _, no: _ } {
+            pending.push(cond)
+        }
+        for inst in blk.code {
+            if inst.op is .Select && !inst.args.is_empty() {
+                pending.push(inst.args[0])
+            }
+        }
+    }
+    let n_vals = defs.len()
+    let visited = make_bool_vec(n_vals, false)
+    let needed = make_bool_vec(n_vals, false)
+    while !pending.is_empty() {
+        let .Ok(v) = try pending.pop() else { break }
+        if v >= n_vals || visited[v] {
+            continue
+        }
+        visited[v] = true
+        let .Some((db, di)) = defs[v] else { continue }
+        let inst = ir.blocks[db].code[di]
+        let tracks = match inst.op {
+            .Phi(_) | .Select => true
+            .Cast(c) => c == 1u32 || c == 2u32
+            .Compare { predicate, flags: _ } => predicate >= 32u32 && predicate <= 37u32
+            .Binary { code, flags: _ } => code >= 10u32 && code <= 12u32
+            _ => false
+        }
+        if tracks {
+            needed[v] = true
+            for arg in inst.args {
+                pending.push(arg)
+            }
+        }
+    }
+    let blocks: Vec<Vec<u64>> = Vec.with_capacity(ir.blocks.len())
+    for b in 0u64..ir.blocks.len() {
+        let list: Vec<u64> = []
+        let code = ir.blocks[b].code
+        for i in 0u64..code.len() {
+            if code[i].result is .Some(v) && v < n_vals && needed[v] {
+                list.push(i)
+            }
+        }
+        blocks.push(move list)
+    }
+    let constants = make_opt_bool_vec(ir.values.len())
+    for id in 0u64..ir.values.len() {
+        let t = ir.values[id].ty
+        if t == dxil_parse.BOOL || t == dxil_parse.UINT || t == dxil_parse.ULONG {
+            match ir.values[id].data {
+                .Zero => constants[id] = .Some(false)
+                .Bits(x) => constants[id] = .Some(x != 0u64)
+                _ => {}
+            }
+        }
+    }
+    GuardPredicates { constants, blocks }
+}
+
+priv struct GuardGraph {
+    pub defs: Vec<Option<(u64, u64)>>
+    pub order: Vec<u64>
+    pub position: Vec<u64>
+    pub children: Vec<Vec<u64>>
+    pub pred: Vec<Vec<u64>>
+    pub bounds: Vec<dxil_bind.IndexBounds>
+    pub stores: Map<u64, SharedGuard>
+    pub predicates: GuardPredicates
+    pub uses: Vec<PhiUses>
+}
+
+priv fn build_guard_graph(ir: dxil_parse.Shader) -> GuardGraph fails { OptError } {
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(ir.values.len())
+    for _ in 0u64..ir.values.len() {
+        defs.push(.None)
+    }
+    for b in 0u64..ir.blocks.len() {
+        let code = ir.blocks[b].code
+        for i in 0u64..code.len() {
+            if code[i].result is .Some(id) && id < defs.len() {
+                defs[id] = .Some((b, i))
+            }
+        }
+    }
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(ir.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let parents = dxil_parse.cfg_dominators(order, pred)
+    let stores = shared_guards(ir, defs, pred)
+    let predicates = build_guard_predicates(ir, defs, stores)
+    let uses = collect_phi_uses(ir, order)
+    let n_blocks = ir.blocks.len()
+    let position = make_u64_vec(n_blocks, std.u64.MAX)
+    let children: Vec<Vec<u64>> = Vec.with_capacity(n_blocks)
+    for _ in 0u64..n_blocks {
+        children.push([])
+    }
+    for idx in 0u64..order.len() {
+        let b = order[idx]
+        position[b] = idx
+        if b != 0u64 {
+            if parents[b] is .Some(p) {
+                children[p].push(b)
+            }
+        }
+    }
+    GuardGraph {
+        defs
+        order
+        position
+        children
+        pred
+        bounds: dxil_bind.analyze_index_bounds(ir)
+        stores
+        predicates
+        uses
+    }
+}
+
+priv fn val_is_stable(defs: [Option<(u64, u64)>], stale: [bool], v: u64) -> bool {
+    if v >= defs.len() {
+        return true
+    }
+    match defs[v] {
+        .Some((b, _)) => !stale[b]
+        .None => true
+    }
+}
+
+priv fn edge_decisions(
+    ir: dxil_parse.Shader,
+    g: GuardGraph,
+    start_from: u64,
+    start_to: u64,
+    inside: [bool],
+    mut known: Vec<Option<bool>>,
+) -> Decisions {
+    let facts = decisions_empty()
+    let stale: Vec<bool> = Vec.with_capacity(inside.len())
+    for x in inside {
+        stale.push(x)
+    }
+    let visited = make_bool_vec(known.len(), false)
+    let stack: Vec<(u64, bool)> = []
+    let from = start_from
+    let to = start_to
+    loop {
+        if ir.blocks[from].exit is .Branch { cond, yes, no } && yes != no {
+            stack.push((cond, yes == to))
+        }
+        while !stack.is_empty() {
+            let .Ok((v, nonzero)) = try stack.pop() else { break }
+            if v >= visited.len() || visited[v] {
+                continue
+            }
+            visited[v] = true
+            if val_is_stable(g.defs, stale, v) {
+                known[v] = .Some(nonzero)
+            }
+            let .Some((db, di)) = g.defs[v] else { continue }
+            let inst = ir.blocks[db].code[di]
+            if nonzero {
+                if masked_word(ir, inst) is .Some((word, mask))
+                    && val_is_stable(g.defs, stale, word)
+                {
+                    let bf = facts.bits.get_cloned(word) ?? bit_fact_empty()
+                    bit_fact_require_nonzero(mut bf, mask)
+                    facts.bits.insert(word, bf)
+                }
+            }
+            if icmp_equality(inst) is .Some((x, y, eq)) {
+                let same = nonzero == eq
+                if val_is_stable(g.defs, stale, x) && val_is_stable(g.defs, stale, y) {
+                    facts.equal.insert((x, y), same)
+                }
+                let pairs: [(u64, u64); 2] = [(x, y), (y, x)]
+                for pair in pairs {
+                    let constant = pair.0
+                    let other = pair.1
+                    let is_zero = constant < ir.values.len()
+                        && match ir.values[constant].data {
+                            .Zero => true
+                            .Bits(0) => true
+                            _ => false
+                        }
+                    if is_zero {
+                        stack.push((other, !same))
+                    }
+                    if same {
+                        let .Some(value) = u32_literal(ir, constant) else { continue }
+                        if other < g.defs.len() {
+                            let .Some((ob, oi)) = g.defs[other] else { continue }
+                            if masked_word(ir, ir.blocks[ob].code[oi]) is .Some((word, mask))
+                                && val_is_stable(g.defs, stale, word)
+                            {
+                                let bf = facts.bits.get_cloned(word) ?? bit_fact_empty()
+                                bf.set_bits |= value & mask
+                                bf.clear_bits |= (~value) & mask
+                                facts.bits.insert(word, bf)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let push_args = match inst.op {
+                    .Cast(c) => c == 1u32 || c == 2u32
+                    .Binary { code: 10, flags: _ } => nonzero
+                    .Binary { code: 11, flags: _ } => !nonzero
+                    _ => false
+                }
+                if push_args {
+                    for arg in inst.args {
+                        stack.push((arg, nonzero))
+                    }
+                }
+            }
+        }
+        if g.pred[from].len() != 1u64 {
+            break
+        }
+        let p = g.pred[from][0]
+        stale[from] = true
+        to = from
+        from = p
+    }
+    facts
+}
+
+priv fn eval_fact(
+    ir: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    known: [Option<bool>],
+    facts: Decisions,
+) -> Option<bool> {
+    let a = inst.args
+    match inst.op {
+        .Cast(c) if (c == 1u32 || c == 2u32) && a.len() == 1u64 => known[a[0]]
+        .Compare { predicate, flags: _ } if a.len() == 2u64 => {
+            if icmp_equality(inst) is .Some((x, y, eq)) {
+                if facts.equal.get_cloned((x, y)) is .Some(same) {
+                    return .Some(eq == same)
+                }
+            }
+            compare_nonzero(predicate, known[a[0]], known[a[1]])
+        }
+        .Binary { code, flags: _ } if a.len() == 2u64 => {
+            let kx = known[a[0]]
+            let ky = known[a[1]]
+            if code == 10u32 {
+                if kx == .Some(false) || ky == .Some(false) {
+                    return .Some(false)
+                }
+                if ir.values[a[0]].ty == dxil_parse.BOOL {
+                    if kx is .Some(x) && ky is .Some(y) {
+                        return .Some(x && y)
+                    }
+                }
+                if masked_word(ir, inst) is .Some((word, mask)) {
+                    if facts.bits.get_cloned(word) is .Some(bf) {
+                        return bit_fact_nonzero(bf, mask)
+                    }
+                }
+                .None
+            } else if code == 11u32 {
+                if kx == .Some(true) || ky == .Some(true) {
+                    return .Some(true)
+                }
+                if kx == .Some(false) && ky == .Some(false) {
+                    return .Some(false)
+                }
+                .None
+            } else if code == 12u32 && ir.values[a[0]].ty == dxil_parse.BOOL {
+                if kx is .Some(x) && ky is .Some(y) {
+                    .Some(x != y)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        .Select if a.len() == 3u64 => {
+            match known[a[0]] {
+                .Some(true) => known[a[1]]
+                .Some(false) => known[a[2]]
+                .None => if known[a[1]] == known[a[2]] { known[a[1]] } else { .None }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn flow_targets(
+    ir: dxil_parse.Shader,
+    g: GuardGraph,
+    b: u64,
+    known: [Option<bool>],
+) -> Vec<u64> {
+    match ir.blocks[b].exit {
+        .Branch { cond, yes, no } => {
+            match known[cond] {
+                .Some(true) => [yes]
+                .Some(false) => [no]
+                .None => [yes, no]
+            }
+        }
+        .Switch { selector, default_target, cases } => {
+            let bnd = if selector < g.bounds.len() {
+                g.bounds[selector]
+            } else {
+                dxil_bind.INDEX_BOUNDS_ANY
+            }
+            let next: Vec<u64> = []
+            for c in cases {
+                if c.value >= bnd.lo && c.value <= bnd.hi {
+                    next.push(c.target)
+                }
+            }
+            let covers_all = bnd.lo <= bnd.hi
+                && next.len() == (bnd.hi.to_u64() - bnd.lo.to_u64() + 1u64)
+            if !covers_all {
+                next.push(default_target)
+            }
+            next
+        }
+        .Return => []
+        .Jump(to) => [to]
+    }
+}
+
+priv struct EdgeFlow {
+    pub known: Vec<Option<bool>>
+    pub live: Vec<bool>
+    pub outgoing: Vec<Set<u64>>
+}
+
+priv fn build_edge_flow(ir: dxil_parse.Shader, g: GuardGraph, from: u64, to: u64) -> EdgeFlow {
+    let n_blocks = ir.blocks.len()
+    let known = g.predicates.constants.clone()
+    let live = make_bool_vec(n_blocks, false)
+    let outgoing: Vec<Set<u64>> = Vec.with_capacity(n_blocks)
+    for _ in 0u64..n_blocks {
+        outgoing.push(Set.new())
+    }
+    let from_tgts = flow_targets(ir, g, from, known)
+    let has_to = for t in from_tgts {
+        if t == to { break true }
+    } else {
+        false
+    }
+    if !has_to {
+        return EdgeFlow { known, live, outgoing }
+    }
+    let inside = make_bool_vec(n_blocks, false)
+    let stack: Vec<u64> = [to]
+    while !stack.is_empty() {
+        let .Ok(b) = try stack.pop() else { break }
+        inside[b] = true
+        for ch in g.children[b] {
+            stack.push(ch)
+        }
+    }
+    let facts = edge_decisions(ir, g, from, to, inside, mut known)
+    for b in g.order {
+        if !inside[b] {
+            for idx in g.predicates.blocks[b] {
+                let inst = ir.blocks[b].code[idx]
+                let .Some(v) = inst.result else { continue }
+                if known[v].is_none() {
+                    known[v] = eval_fact(ir, inst, known, facts)
+                }
+            }
+        }
+    }
+    let incoming: Vec<Set<u64>> = Vec.with_capacity(n_blocks)
+    for _ in 0u64..n_blocks {
+        incoming.push(Set.new())
+    }
+    for b in g.order {
+        if inside[b] {
+            for n in ir.blocks[b].exit.targets() {
+                if g.position[n] <= g.position[b] {
+                    let _ = incoming[n].insert(b)
+                }
+            }
+        }
+    }
+    for b in g.order {
+        if !inside[b] || (b != to && incoming[b].is_empty()) {
+            continue
+        }
+        for idx in g.predicates.blocks[b] {
+            let inst = ir.blocks[b].code[idx]
+            let .Some(v) = inst.result else { continue }
+            if inst.op is .Phi(preds) {
+                let has_first = false
+                let first: Option<bool> = .None
+                let all_same = for k in 0u64..preds.len() {
+                    let p = preds[k]
+                    let feasible = if b == to { p == from } else { incoming[b].contains(p) }
+                    if !feasible {
+                        continue
+                    }
+                    let src = inst.args[k]
+                    let val: Option<bool> = if (b == to && !val_is_stable(g.defs, inside, src))
+                        || (src < g.defs.len() && match g.defs[src] { .Some((d, _)) => d == b, .None => false })
+                    {
+                        .None
+                    } else {
+                        known[src]
+                    }
+                    if !has_first {
+                        has_first = true
+                        first = val
+                    } else if val != first {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                known[v] = if has_first && all_same { first } else { .None }
+            } else {
+                known[v] = eval_fact(ir, inst, known, facts)
+            }
+        }
+        for n in flow_targets(ir, g, b, known) {
+            let _ = incoming[n].insert(b)
+        }
+    }
+    stack.push(to)
+    while !stack.is_empty() {
+        let .Ok(b) = try stack.pop() else { break }
+        if !inside[b] || live[b] {
+            continue
+        }
+        live[b] = true
+        for n in flow_targets(ir, g, b, known) {
+            let _ = outgoing[b].insert(n)
+            stack.push(n)
+        }
+    }
+    EdgeFlow { known, live, outgoing }
+}
+
+priv enum FollowOutcome {
+    Clean(bool)
+    Observed(str)
+}
+
+priv fn flow_follow(
+    ir: dxil_parse.Shader,
+    g: GuardGraph,
+    flow: EdgeFlow,
+    id: u64,
+    mut pending: Vec<(u64, u64, u64)>,
+) -> FollowOutcome {
+    let missing = make_bool_vec(ir.values.len(), false)
+    missing[id] = true
+    let bit = phi_use_bit(id)
+    let read = false
+    for b in g.order {
+        if !flow.live[b] || (g.uses[b].ordinary & bit) == 0u64 {
+            continue
+        }
+        let code = ir.blocks[b].code
+        for inst in code {
+            if inst.op is .Phi(_) {
+                continue
+            }
+            let touches = for v in inst.args {
+                if v < missing.len() && missing[v] { break true }
+            } else {
+                false
+            }
+            if !touches {
+                continue
+            }
+            if inst.op is .Memory(.Store) && !inst.args.is_empty() {
+                if g.stores.get_cloned(inst.args[0]) is .Some(guard) {
+                    if guard.flag < flow.known.len()
+                        && flow.known[guard.flag] == .Some(!guard.nonzero)
+                    {
+                        continue
+                    }
+                }
+            }
+            if inst.op is .Select && inst.args.len() == 3u64 {
+                if missing[inst.args[0]] {
+                    return .Observed("select condition at ${inst.loc.to_string()}")
+                }
+                if flow.known[inst.args[0]] is .Some(taken) {
+                    let chosen = if taken { inst.args[1] } else { inst.args[2] }
+                    if !missing[chosen] {
+                        continue
+                    }
+                }
+            }
+            if !guards_transports(inst) {
+                let op_label: str = match inst.op {
+                    .Dx { opcode, callee } => {
+                        if callee < ir.values.len() {
+                            match ir.values[callee].data {
+                                .Function(name) => name.clone()
+                                _ => "DXIL opcode $opcode"
+                            }
+                        } else {
+                            "DXIL opcode $opcode"
+                        }
+                    }
+                    .Memory(.Store) => "store"
+                    _ => "instruction"
+                }
+                return .Observed("$op_label at ${inst.loc.to_string()}")
+            }
+            let .Some(res_id) = inst.result else {
+                return .Observed("void instruction at ${inst.loc.to_string()}")
+            }
+            read = true
+            missing[res_id] = true
+        }
+        if ir.blocks[b].exit.operand() is .Some(v) && v < missing.len() && missing[v] {
+            return .Observed("terminator of block $b")
+        }
+    }
+    for b in g.order {
+        if (g.uses[b].copies & bit) == 0u64 {
+            continue
+        }
+        for inst in ir.blocks[b].code {
+            let .Phi(preds) = inst.op else { break }
+            let .Some(phi_id) = inst.result else { continue }
+            for k in 0u64..preds.len() {
+                if k >= inst.args.len() {
+                    break
+                }
+                let p = preds[k]
+                let v = inst.args[k]
+                if v < missing.len() && missing[v] && flow.outgoing[p].contains(b) {
+                    read = true
+                    pending.push((p, b, phi_id))
+                }
+            }
+        }
+    }
+    .Clean(read)
+}
+
+@derive(Copy, Eq)
+priv struct UndefRoot {
+    pub pred: u64
+    pub block: u64
+    pub inst_idx: u64
+    pub phi_id: u64
+}
+
+priv struct CachedFlow {
+    pub from: u64
+    pub to: u64
+    pub flow: EdgeFlow
+}
+
+priv struct Observation {
+    pub edge: (u64, u64)
+    pub why: str
+}
+
+/// Analyze all unrefined `undef` PHI incoming edges in `ir`, returning the
+/// subset whose non-observation could not be proved.
+priv fn analyze_undef_phis_impl(
+    ir: dxil_parse.Shader,
+    refined_map: Map<u64, dxil_bind.PhiRefinement>,
+) -> Vec<RefinementCandidate> fails { OptError } {
+    let roots: Vec<UndefRoot> = []
+    let unique: Set<(u64, u64)> = Set.new()
+    for b in 0u64..ir.blocks.len() {
+        let code = ir.blocks[b].code
+        for i in 0u64..code.len() {
+            let .Phi(preds) = code[i].op else { break }
+            for k in 0u64..preds.len() {
+                if k >= code[i].args.len() {
+                    break
+                }
+                let p = preds[k]
+                let v = code[i].args[k]
+                if !ir.undef(v) {
+                    continue
+                }
+                let .Some(id) = code[i].result else {
+                    fail OptError.Invalid("void phi").at(code[i].loc.to_string())
+                }
+                if refined_map.get_view(v) is .Some(choice) {
+                    let v_ty = match (try ir.ty(v)) {
+                        .Ok(t) => t
+                        .Err(e) => fail OptError.from_parse(e)
+                    }
+                    let id_ty = match (try ir.ty(id)) {
+                        .Ok(t) => t
+                        .Err(e) => fail OptError.from_parse(e)
+                    }
+                    if choice.phi != id || v_ty != id_ty {
+                        fail OptError.Invalid("misplaced phi refinement").at(code[i].loc.to_string())
+                    }
+                } else if unique.insert((p, id)) {
+                    roots.push(UndefRoot { pred: p, block: b, inst_idx: i, phi_id: id })
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        return []
+    }
+    let work: u64 = ir.values.len() + ir.blocks.len()
+    for blk in ir.blocks {
+        work = std.u64.saturating_add(work, blk.exit.targets().len())
+        for inst in blk.code {
+            work = std.u64.saturating_add(work, inst.args.len() + 1u64)
+        }
+    }
+    if work == 0u64 {
+        work = 1u64
+    }
+    let remaining: u64 = GUARDS_WORK_BUDGET / work
+    if roots.len() > remaining {
+        fail .Unsupported("guarded phi analysis budget")
+    }
+    let graph = build_guard_graph(ir)?
+    let pending: Vec<(u64, u64, u64)> = []
+    for r in roots {
+        if graph.position[r.pred] == std.u64.MAX {
+            continue
+        }
+        pending.push((r.pred, r.block, r.phi_id))
+    }
+    let checked: Set<(u64, u64)> = Set.new()
+    let parents: Map<(u64, u64), Vec<(u64, u64)>> = Map.new()
+    let observations: Vec<Observation> = []
+    let cache: Vec<CachedFlow> = []
+
+    while !pending.is_empty() {
+        let .Ok((from, to, value)) = try pending.pop() else { break }
+        let edge = (from, value)
+        if !checked.insert(edge) {
+            continue
+        }
+        let .Some(next_rem) = checked_sub_u64_opt(remaining, 1u64) else {
+            fail .Unsupported("guarded phi analysis budget")
+        }
+        remaining = next_rem
+        let first = pending.len()
+        let hit: Option<u64> = for ci in 0u64..cache.len() {
+            if cache[ci].from == from && cache[ci].to == to {
+                break .Some(ci)
+            }
+        } else {
+            .None
+        }
+        let cache_idx: u64 = if hit is .Some(ci) {
+            ci
+        } else {
+            let built = build_edge_flow(ir, graph, from, to)
+            if cache.len() >= 4u64 {
+                let next_cache: Vec<CachedFlow> = Vec.with_capacity(4u64)
+                for ci in 1u64..cache.len() {
+                    next_cache.push(cache[ci].clone())
+                }
+                next_cache.push(CachedFlow { from, to, flow: move built })
+                cache = move next_cache
+            } else {
+                cache.push(CachedFlow { from, to, flow: move built })
+            }
+            cache.len() - 1u64
+        }
+        match flow_follow(ir, graph, cache[cache_idx].flow, value, mut pending) {
+            .Clean(_) => {}
+            .Observed(why) => observations.push(Observation { edge, why })
+        }
+        for idx in first..pending.len() {
+            let (cp, _, cid) = pending[idx]
+            let child = (cp, cid)
+            let plist = parents.remove(child) ?? []
+            plist.push(edge)
+            parents.insert(child, move plist)
+        }
+    }
+
+    let reaches: Map<(u64, u64), u64> = Map.new()
+    for idx in 0u64..observations.len() {
+        let stack: Vec<(u64, u64)> = [observations[idx].edge]
+        while !stack.is_empty() {
+            let .Ok(e) = try stack.pop() else { break }
+            if !reaches.contains(e) {
+                reaches.insert(e, idx)
+                if parents.remove(e) is .Some(ps) {
+                    for pe in ps {
+                        stack.push(pe)
+                    }
+                }
+            }
+        }
+    }
+
+    let choices: Vec<RefinementCandidate> = []
+    for r in roots {
+        let .Some(obs_idx) = reaches.get_cloned((r.pred, r.phi_id)) else { continue }
+        let inst = ir.blocks[r.block].code[r.inst_idx]
+        let (obs_from, obs_val) = observations[obs_idx].edge
+        let why = observations[obs_idx].why
+        let via: str = if obs_from == r.pred && obs_val == r.phi_id {
+            ""
+        } else {
+            " via phi %$obs_val from block $obs_from"
+        }
+        let ty = match (try ir.ty(r.phi_id)) {
+            .Ok(t) => t
+            .Err(e) => fail OptError.from_parse(e)
+        }
+        let .Some(scalar) = phi_refinement_scalar(ty) else {
+            fail OptError.Unsupported("non-scalar undef phi input").at(inst.loc.to_string())
+        }
+        let reason = "${inst.loc.to_string()}: possibly live undef for phi %${r.phi_id} from block ${r.pred} (may reach $why$via)"
+        choices.push(RefinementCandidate {
+            block: r.block
+            inst_idx: r.inst_idx
+            choice: dxil_bind.PhiRefinement {
+                entry: ir.entry.clone()
+                block: r.block
+                instruction: inst.loc.instruction
+                phi: r.phi_id
+                predecessor: r.pred
+                scalar
+                bits: 0u64
+                reason
+            }
+        })
+    }
+    choices
+}
+
+/// Strictly verify that every `undef` PHI incoming operand in `shader` is
+/// proved unobserved (rejecting even safely refinable edges with `.Unsupported`).
+pub fn verify_guards(shader: dxil_parse.Shader) fails { OptError } {
+    let empty: Map<u64, dxil_bind.PhiRefinement> = Map.new()
+    let choices = analyze_undef_phis_impl(shader, empty)?
+    if !choices.is_empty() {
+        fail .Unsupported(choices[0].choice.reason.clone())
+    }
+}
+
+/// Return the list of `dxil_bind.PhiRefinement`s needed for `undef` PHI edges
+/// in `shader` whose non-observation could not be proved (without modifying
+/// `shader` or running `check_undef_phi_safety`).
+pub fn analyze_undef_phis(
+    shader: dxil_parse.Shader,
+) -> Vec<dxil_bind.PhiRefinement> fails { OptError } {
+    let empty: Map<u64, dxil_bind.PhiRefinement> = Map.new()
+    let cands = analyze_undef_phis_impl(shader, empty)?
+    let out: Vec<dxil_bind.PhiRefinement> = Vec.with_capacity(cands.len())
+    for c in cands {
+        out.push(c.choice.clone())
+    }
+    out
+}
+
+/// Recheck `undef` PHI proofs and refined-value safety after a rewrite pass.
+priv fn guards_recheck(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    refined_map: Map<u64, dxil_bind.PhiRefinement>,
+) fails { OptError } {
+    let choices = analyze_undef_phis_impl(shader, refined_map)?
+    if !choices.is_empty() {
+        fail .Unsupported(choices[0].choice.reason.clone())
+    }
+    if shader.refined_control_points {
+        fail .Unsupported("refined control points require tessellation (deferred)")
+    }
+    if !refined_map.is_empty() {
+        let roots: Vec<u64> = []
+        for blk in shader.blocks {
+            for inst in blk.code {
+                if !(inst.op is .Phi(_)) {
+                    break
+                }
+                let has_ref = for v in inst.args {
+                    if refined_map.contains(v) { break true }
+                } else {
+                    false
+                }
+                if has_ref {
+                    if inst.result is .Some(rid) {
+                        roots.push(rid)
+                    }
+                }
+            }
+        }
+        check_undef_phi_safety(shader, plan, roots)?
+    }
+}
+
+/// Analyze `undef` PHI edges on `shader`, verify every possibly-observed edge
+/// with `check_undef_phi_safety`, allocate a fresh `Data.Undef` SSA value per
+/// refined edge, record each choice in `refined_map` and `hints`, and return
+/// the number of refined edges.
+priv fn guards_refine(
+    mut shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    mut refined_map: Map<u64, dxil_bind.PhiRefinement>,
+    mut hints: dxil_bind.OptHints,
+) -> u64 fails { OptError } {
+    let cands = analyze_undef_phis_impl(shader, refined_map)?
+    if cands.is_empty() {
+        if shader.refined_control_points {
+            fail .Unsupported("refined control points require tessellation (deferred)")
+        }
+        return 0u64
+    }
+    let roots: Vec<u64> = Vec.with_capacity(cands.len())
+    for c in cands {
+        roots.push(c.choice.phi)
+    }
+    check_undef_phi_safety(shader, plan, roots)?
+    let count: u64 = 0u64
+    for c in cands {
+        let ty = match (try shader.ty(c.choice.phi)) {
+            .Ok(t) => t
+            .Err(e) => fail OptError.from_parse(e)
+        }
+        if c.block >= shader.blocks.len() || c.inst_idx >= shader.blocks[c.block].code.len() {
+            fail .Invalid("missing instruction for refinement")
+        }
+        let .Phi(preds) = shader.blocks[c.block].code[c.inst_idx].op else {
+            fail .Invalid("missing phi for refinement")
+        }
+        let fresh = shader.values.len()
+        let found = false
+        for k in 0u64..preds.len() {
+            if preds[k] == c.choice.predecessor {
+                let old_v = shader.blocks[c.block].code[c.inst_idx].args[k]
+                let bad = shader.blocks[c.block].code[c.inst_idx].result != .Some(c.choice.phi)
+                    || old_v >= shader.values.len()
+                    || shader.values[old_v].ty != ty
+                    || !(shader.values[old_v].data is .Undef)
+                if bad {
+                    fail OptError.Invalid("expected explicit typed undef phi operand")
+                        .at(shader.blocks[c.block].code[c.inst_idx].loc.to_string())
+                }
+                shader.blocks[c.block].code[c.inst_idx].args[k] = fresh
+                found = true
+            }
+        }
+        if !found {
+            fail .Invalid("missing predecessor for refinement")
+        }
+        shader.values.push(dxil_parse.Value { ty, data: .Undef })
+        refined_map.insert(fresh, c.choice.clone())
+        hints.record_refinement(c.choice.clone())
+        count += 1u64
+    }
+    count
+}

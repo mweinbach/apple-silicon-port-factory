@@ -1,0 +1,780 @@
+namespace dxil_opt
+
+// Shared-memory store-guard recognition (`guards/shared.rs`), conservative
+// influence / safety audit for refined `undef` PHIs (`guards/safety.rs`), and
+// bounded private-alloca initialization verification (`guards/initialized.rs`).
+
+priv const SAFETY_WORK_BUDGET: u64 = 16_000_000u64
+
+// --- Shared-memory published flag store guards (`guards/shared.rs`) ---
+
+priv fn branch_on_zero(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    b: u64,
+) -> Option<(u64, u64, u64)> {
+    let .Branch { cond, yes, no } = ir.blocks[b].exit else { return .None }
+    if cond >= defs.len() || yes == no {
+        return .None
+    }
+    let .Some((db, di)) = defs[cond] else { return .None }
+    let .Some((a, rhs, eq)) = icmp_equality(ir.blocks[db].code[di]) else { return .None }
+    let word: u64 = if (try ir.uint(a)) == .Ok(0u32) {
+        rhs
+    } else if (try ir.uint(rhs)) == .Ok(0u32) {
+        a
+    } else {
+        return .None
+    }
+    if word >= ir.values.len() || ir.values[word].ty != dxil_parse.UINT {
+        return .None
+    }
+    if eq { .Some((word, yes, no)) } else { .Some((word, no, yes)) }
+}
+
+priv struct DirectWord {
+    pub has_store: bool
+    pub store_block: u64
+    pub store_val: u64
+    pub loads: Vec<u64>
+}
+
+priv fn collect_direct_shared_words(ir: dxil_parse.Shader) -> Map<u64, DirectWord> {
+    let words: Map<u64, DirectWord> = Map.new()
+    for id in ir.globals.keys_view() {
+        let .Some(g) = ir.globals.get_view(id) else { continue }
+        if g.words == 1u32 && g.initial.is_none() && id < ir.values.len() {
+            if ir.values[id].ty is .Pointer { space: 3, .. } {
+                words.insert(id, DirectWord {
+                    has_store: false
+                    store_block: 0u64
+                    store_val: 0u64
+                    loads: []
+                })
+            }
+        }
+    }
+    for id in 0u64..ir.values.len() {
+        if ir.values[id].data is .Address { base, bytes: _ } && id != base {
+            let _ = words.remove(base)
+        }
+    }
+    for b in 0u64..ir.blocks.len() {
+        for inst in ir.blocks[b].code {
+            for a in inst.args {
+                if !words.contains(a) {
+                    continue
+                }
+                let .Some(w) = words.remove(a) else { continue }
+                if inst.op is .Memory(.Store)
+                    && inst.args.len() >= 2u64
+                    && inst.args[0] == a
+                    && !w.has_store
+                {
+                    w.has_store = true
+                    w.store_block = b
+                    w.store_val = inst.args[1]
+                    words.insert(a, move w)
+                } else if inst.op is .Memory(.Load) {
+                    w.loads.push(b)
+                    words.insert(a, move w)
+                }
+            }
+        }
+    }
+    words
+}
+
+priv fn is_group_shared_sync(ir: dxil_parse.Shader, inst: dxil_parse.Inst) -> bool {
+    let .Dx { opcode, callee: _ } = inst.op else { return false }
+    if opcode != 80u32 && opcode != 244u32 && opcode != 245u32 {
+        return false
+    }
+    match (try dxil_bind.decode_barrier(ir, inst, opcode)) {
+        .Ok(info) => info.sync && info.shared
+        .Err(_) => false
+    }
+}
+
+/// Detect single-writer compute TGSM (AS3) field stores gated by a published
+/// flag word across a threadgroup shared-memory rendezvous.
+priv fn shared_guards(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    pred: [Vec<u64>],
+) -> Map<u64, SharedGuard> {
+    let empty: Map<u64, SharedGuard> = Map.new()
+    if ir.globals.is_empty() || !is_compute_shader(ir) || ir.blocks.is_empty() {
+        return empty
+    }
+    let .Some((lane, _, join)) = branch_on_zero(ir, defs, 0u64) else { return empty }
+    if lane >= defs.len() {
+        return empty
+    }
+    let .Some((lb, li)) = defs[lane] else { return empty }
+    let lane_inst = ir.blocks[lb].code[li]
+    let unique_lane = match lane_inst.op {
+        .Dx { opcode: 96, callee: _ } => true
+        .Dx { opcode: 95, callee: _ } if !lane_inst.args.is_empty() => {
+            match (try ir.uint(lane_inst.args[0])) {
+                .Ok(dim) if dim < 3u32 => {
+                    for axis in 0u32..3u32 {
+                        if axis != dim && ir.threads[axis.to_u64()] != 1u32 {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+    if !unique_lane {
+        return empty
+    }
+    if pred[join].len() != 2u64 || pred[join][0] != 0u64 || pred[join][1] == 0u64 {
+        return empty
+    }
+    let writer = pred[join][1]
+    if !(ir.blocks[writer].exit is .Jump(t) && t == join) {
+        return empty
+    }
+    let n_blocks = ir.blocks.len()
+    let seen = make_bool_vec(n_blocks, false)
+    let stack: Vec<u64> = [0u64]
+    while !stack.is_empty() {
+        let .Ok(b) = try stack.pop() else { break }
+        if b == join || seen[b] {
+            continue
+        }
+        seen[b] = true
+        if ir.blocks[b].exit is .Return {
+            return empty
+        }
+        for tgt in ir.blocks[b].exit.targets() {
+            stack.push(tgt)
+        }
+    }
+    let .Some((read_id, zero_tgt, nonzero_tgt)) = branch_on_zero(ir, defs, join) else {
+        return empty
+    }
+    if read_id >= defs.len() {
+        return empty
+    }
+    let .Some((rb, ri)) = defs[read_id] else { return empty }
+    let load_inst = ir.blocks[rb].code[ri]
+    if rb != join || !(load_inst.op is .Memory(.Load)) || load_inst.args.is_empty() {
+        return empty
+    }
+    let has_sync = for idx in 0u64..ri {
+        if is_group_shared_sync(ir, ir.blocks[join].code[idx]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_sync {
+        return empty
+    }
+    let words = collect_direct_shared_words(ir)
+    let .Some(flag_word) = words.get_view(load_inst.args[0]) else { return empty }
+    if !flag_word.has_store
+        || flag_word.store_block != writer
+        || flag_word.loads.len() != 1u64
+        || flag_word.loads[0] != join
+    {
+        return empty
+    }
+    let flag = flag_word.store_val
+    if flag >= defs.len() {
+        return empty
+    }
+    let .Some((fb, fi)) = defs[flag] else { return empty }
+    let phi_inst = ir.blocks[fb].code[fi]
+    if fb != writer || !(phi_inst.op is .Phi(_)) {
+        return empty
+    }
+    for v in phi_inst.args {
+        if (try ir.uint(v)).is_err() {
+            return empty
+        }
+    }
+
+    let result: Map<u64, SharedGuard> = Map.new()
+    let cases: [(bool, u64); 2] = [(true, zero_tgt), (false, nonzero_tgt)]
+    for pair in cases {
+        let taken = pair.0
+        let other = pair.1
+        let after = make_bool_vec(n_blocks, false)
+        let walk: Vec<u64> = [other]
+        while !walk.is_empty() {
+            let .Ok(b) = try walk.pop() else { break }
+            if b == writer || b == join {
+                return Map.new()
+            }
+            if !after[b] {
+                after[b] = true
+                for tgt in ir.blocks[b].exit.targets() {
+                    walk.push(tgt)
+                }
+            }
+        }
+        for addr in words.keys_view() {
+            let .Some(w) = words.get_view(addr) else { continue }
+            if !w.has_store || w.store_block != writer || w.loads.is_empty() {
+                continue
+            }
+            let all_guarded = for lb_idx in w.loads {
+                if lb_idx == join || seen[lb_idx] || after[lb_idx] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_guarded {
+                result.insert(addr, SharedGuard { flag, nonzero: taken })
+            }
+        }
+    }
+    result
+}
+
+// --- Refined-PHI influence & safety check (`guards/safety.rs`) ---
+
+priv struct Influence {
+    pub users: Vec<Vec<u64>>
+    pub blocks: u64
+    pub local: u64
+    pub device: u64
+    pub helpers: u64
+}
+
+priv fn influence_add_operands(mut g: Influence, inst: dxil_parse.Inst, dst: u64) {
+    for v in inst.args {
+        if v < g.users.len() {
+            g.users[v].push(dst)
+        }
+    }
+}
+
+priv fn influence_add_inputs(mut g: Influence, b: u64, inst: dxil_parse.Inst, dst: u64) {
+    g.users[g.blocks + b].push(dst)
+    influence_add_operands(mut g, inst, dst)
+}
+
+priv fn build_influence(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+) -> Influence fails { OptError } {
+    let n_vals = ir.values.len()
+    let blocks = n_vals
+    let local = blocks + ir.blocks.len()
+    let device = local + n_vals
+    let helpers = device + 1u64
+    let total = helpers + 1u64
+    let users: Vec<Vec<u64>> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        users.push([])
+    }
+    let g = Influence { users, blocks, local, device, helpers }
+    for b in 0u64..ir.blocks.len() {
+        for inst in ir.blocks[b].code {
+            if inst.result is .Some(id) && id < n_vals {
+                let invariant = match inst.op {
+                    .Binary { .. }
+                    | .Cast(_)
+                    | .Compare { .. }
+                    | .Extract(_)
+                    | .Select
+                    | .Memory(.Offset { .. } | .Bitcast) => true
+                    .Dx { opcode, callee: _ } => {
+                        opcode == 57u32
+                            || opcode == 59u32
+                            || opcode == 101u32
+                            || opcode == 102u32
+                            || (opcode >= 216u32 && opcode <= 218u32)
+                            || dxil_parse.math_signature(opcode).is_some()
+                    }
+                    _ => false
+                }
+                if !invariant {
+                    g.users[g.blocks + b].push(id)
+                }
+                influence_add_operands(mut g, inst, id)
+            }
+            match inst.op {
+                .Memory(.Load | .Store | .Atomic(_)) if !inst.args.is_empty() => {
+                    let .Some(base) = plan.memory.origin_of(inst.args[0]) else {
+                        fail OptError.Invalid("missing pointer origin for %${inst.args[0]}")
+                            .at(inst.loc.to_string())
+                    }
+                    if base >= n_vals {
+                        fail OptError.Invalid("pointer origin %$base out of bounds")
+                            .at(inst.loc.to_string())
+                    }
+                    let storage = g.local + base
+                    if inst.result is .Some(id) && id < n_vals {
+                        g.users[storage].push(id)
+                    }
+                    if !(inst.op is .Memory(.Load)) {
+                        influence_add_inputs(mut g, b, inst, storage)
+                    }
+                }
+                .Dx { opcode, callee: _ } => {
+                    let writes_dev = opcode == 67u32
+                        || opcode == 69u32
+                        || opcode == 70u32
+                        || opcode == 78u32
+                        || opcode == 79u32
+                        || opcode == 140u32
+                    if writes_dev {
+                        influence_add_inputs(mut g, b, inst, g.device)
+                        g.users[g.helpers].push(g.device)
+                    }
+                    if inst.result is .Some(id) && id < n_vals {
+                        let reads_dev = (opcode >= 60u32 && opcode <= 66u32)
+                            || opcode == 68u32
+                            || opcode == 70u32
+                            || opcode == 73u32
+                            || opcode == 78u32
+                            || opcode == 79u32
+                            || opcode == 139u32
+                        if reads_dev {
+                            g.users[g.device].push(id)
+                        }
+                    }
+                    if opcode == 82u32 {
+                        influence_add_inputs(mut g, b, inst, g.helpers)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    g
+}
+
+priv fn trace_influence(
+    mut g: Influence,
+    ir: dxil_parse.Shader,
+    roots: [u64],
+) -> Vec<bool> fails { OptError } {
+    let pred = match (try dxil_parse.cfg_predecessors(ir.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let joins = dxil_parse.cfg_joins(ir.blocks, pred)
+    let loops = dxil_parse.cfg_natural_loops(ir.blocks, order, pred)
+    let n_vals = ir.values.len()
+    let branches: Vec<Vec<u64>> = Vec.with_capacity(n_vals)
+    for _ in 0u64..n_vals {
+        branches.push([])
+    }
+    for b in 0u64..ir.blocks.len() {
+        if ir.blocks[b].exit.operand() is .Some(v) && v < n_vals {
+            branches[v].push(b)
+        }
+    }
+    let seen = make_bool_vec(g.users.len(), false)
+    let visited = make_opt_u64_vec(ir.blocks.len())
+    let work: Vec<u64> = Vec.with_capacity(roots.len())
+    for r in roots {
+        work.push(r)
+    }
+    let budget: u64 = SAFETY_WORK_BUDGET
+    while !work.is_empty() {
+        let .Ok(v) = try work.pop() else { break }
+        if v >= seen.len() || seen[v] {
+            continue
+        }
+        seen[v] = true
+        for u in g.users[v] {
+            work.push(u)
+        }
+        g.users[v] = []
+        if v >= branches.len() {
+            continue
+        }
+        for b in branches[v] {
+            let stop: Option<u64> = if loops.is_some() { joins[b] } else { .None }
+            let next = ir.blocks[b].exit.targets()
+            while !next.is_empty() {
+                let .Ok(n) = try next.pop() else { break }
+                let .Some(nb) = checked_sub_u64_opt(budget, 1u64) else {
+                    fail .Unsupported("undef phi control proof budget")
+                }
+                budget = nb
+                if stop == .Some(n) {
+                    if n < ir.blocks.len() {
+                        for inst in ir.blocks[n].code {
+                            if !(inst.op is .Phi(_)) {
+                                break
+                            }
+                            if inst.result is .Some(pid) {
+                                work.push(pid)
+                            }
+                        }
+                    }
+                    continue
+                }
+                if n >= visited.len() || visited[n] == .Some(b) {
+                    continue
+                }
+                visited[n] = .Some(b)
+                if stop is .Some(join_blk) {
+                    if loops is .Some(lmap) {
+                        if lmap.get_view(n) is .Some(members) && members.contains(join_blk) {
+                            next.push(join_blk)
+                            loop {
+                                let .Some(j) = stop else { break }
+                                if !members.contains(j) || j >= joins.len() {
+                                    break
+                                }
+                                let .Some(nb2) = checked_sub_u64_opt(budget, 1u64) else {
+                                    fail .Unsupported("undef phi control proof budget")
+                                }
+                                budget = nb2
+                                let next_j = joins[j]
+                                if next_j == stop {
+                                    stop = .None
+                                    break
+                                }
+                                stop = next_j
+                            }
+                        }
+                    }
+                }
+                work.push(g.blocks + n)
+                for tgt in ir.blocks[n].exit.targets() {
+                    next.push(tgt)
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Verify that choosing deterministic bits (`0`) for the `undef` PHI SSA values
+/// in `roots` cannot influence any unchecked Metal access, clipped descriptor
+/// selection, partial integer division/remainder/shift, uninitialized private
+/// storage read, or AS3 TGSM / non-private storage read/write.
+pub fn check_undef_phi_safety(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    roots: [u64],
+) fails { OptError } {
+    if shader.refined_control_points {
+        fail .Unsupported("refined control points require tessellation (deferred)")
+    }
+    if roots.is_empty() {
+        return
+    }
+    let g = build_influence(shader, plan)?
+    let block_base = g.blocks
+    let affected = trace_influence(mut g, shader, roots)?
+    let bounds = dxil_bind.analyze_index_bounds(shader)
+    let bases: Set<u64> = Set.new()
+
+    for b in 0u64..shader.blocks.len() {
+        let control = affected[block_base + b]
+        for inst in shader.blocks[b].code {
+            let a = inst.args
+            let any = for v in a {
+                if v < affected.len() && affected[v] { break true }
+            } else {
+                false
+            }
+            if !control && !any {
+                continue
+            }
+            if control {
+                for v in a {
+                    let .Some(row_idx) = plan.handles.get_cloned(v) else { continue }
+                    if row_idx >= plan.access.len() {
+                        continue
+                    }
+                    let r = plan.access[row_idx]
+                    if r.binding is .Table { .. } {
+                        if r.index_value is .Some(idx_v) {
+                            let iv = idx_v.to_u64()
+                            if iv < bounds.len() {
+                                let bnd = bounds[iv]
+                                let clipped = bnd.lo < r.register
+                                    || bnd.hi < r.register
+                                    || match r.count {
+                                        .Some(cnt) => (bnd.hi - r.register) >= cnt
+                                        .None => false
+                                    }
+                                if clipped {
+                                    fail OptError.Unsupported(
+                                        "undef phi may expose a clipped descriptor selection",
+                                    ).at(inst.loc.to_string())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let reason: Option<str> = match inst.op {
+                .Binary { code, flags: _ } if code >= 3u32 && code <= 9u32 && a.len() == 2u64 => {
+                    let op_ty = match (try shader.ty(a[0])) {
+                        .Ok(t) => t
+                        .Err(e) => fail OptError.from_parse(e)
+                    }
+                    if op_ty == dxil_parse.UINT || op_ty == dxil_parse.ULONG {
+                        let wide = op_ty == dxil_parse.ULONG
+                        let lo: u64 = 0u64
+                        let hi: u64 = std.u64.MAX
+                        if wide {
+                            if (try shader.bits(a[1])) is .Ok(v) {
+                                lo = v
+                                hi = v
+                            }
+                        } else if a[1] < bounds.len() {
+                            lo = bounds[a[1]].lo.to_u64()
+                            hi = bounds[a[1]].hi.to_u64()
+                        }
+                        if code >= 7u32 {
+                            let limit: u64 = if wide { 64u64 } else { 32u64 }
+                            if hi < limit { .None } else { .Some("unbounded shift count") }
+                        } else {
+                            let signed = code == 4u32 || code == 6u32
+                            if lo > 0u64 && (!signed || hi < std.u32.MAX.to_u64()) {
+                                .None
+                            } else {
+                                .Some("unsafe integer division or remainder")
+                            }
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                .Binary { .. }
+                | .Compare { .. }
+                | .Cast(_)
+                | .Extract(_)
+                | .Select
+                | .Phi(_)
+                | .Memory(.Offset { .. } | .Bitcast) => .None
+                .Memory(.Store | .Load) if !a.is_empty() => {
+                    let .Some(base) = plan.memory.origin_of(a[0]) else {
+                        fail OptError.Invalid("missing pointer origin for %${a[0]}")
+                            .at(inst.loc.to_string())
+                    }
+                    let _ = bases.insert(base)
+                    .None
+                }
+                .Memory(.Lifetime) if a.len() >= 2u64 => {
+                    let .Some(base) = plan.memory.origin_of(a[1]) else {
+                        fail OptError.Invalid("missing pointer origin for %${a[1]}")
+                            .at(inst.loc.to_string())
+                    }
+                    let _ = bases.insert(base)
+                    .None
+                }
+                .Memory(_) => .Some("storage address or conditional access")
+                .Dx { opcode, callee: _ } => {
+                    if dxil_parse.math_signature(opcode).is_some()
+                        || opcode == 101u32
+                        || opcode == 102u32
+                    {
+                        .None
+                    } else if (opcode == 57u32 || opcode == 217u32 || opcode == 218u32) && any {
+                        .Some("descriptor selection")
+                    } else if opcode == 57u32 || (opcode >= 216u32 && opcode <= 218u32) {
+                        .None
+                    } else if (opcode == 68u32 || opcode == 69u32 || opcode == 139u32 || opcode == 140u32)
+                        && a.len() >= 3u64
+                    {
+                        let .Some(row_idx) = plan.handles.get_cloned(a[0]) else {
+                            fail OptError.Invalid("missing handle for %${a[0]}")
+                                .at(inst.loc.to_string())
+                        }
+                        if row_idx < plan.access.len() && plan.access[row_idx].binding is .Root { .. } {
+                            let arg1 = a[1] < affected.len() && affected[a[1]]
+                            let arg2 = a[2] < affected.len() && affected[a[2]]
+                            if control || arg1 || arg2 {
+                                .Some("unchecked root buffer address")
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                    } else if opcode == 4u32 && any {
+                        .Some("stage input address")
+                    } else if opcode == 4u32
+                        || opcode == 5u32
+                        || (opcode >= 59u32 && opcode <= 67u32)
+                        || opcode == 72u32
+                        || opcode == 73u32
+                        || (opcode >= 82u32 && opcode <= 86u32)
+                        || (opcode >= 90u32 && opcode <= 96u32)
+                        || (opcode >= 105u32 && opcode <= 108u32)
+                        || opcode == 256u32
+                        || opcode == 257u32
+                    {
+                        .None
+                    } else {
+                        .Some("operation without a safe refinement rule")
+                    }
+                }
+                .Vector(_) => .Some("unexpanded vector")
+            }
+            if reason is .Some(why) {
+                fail OptError.Unsupported("undef phi may affect $why").at(inst.loc.to_string())
+            }
+        }
+    }
+
+    let base_list: Vec<u64> = []
+    for base in bases.items_view() {
+        base_list.push(base)
+    }
+    base_list.sort()
+    check_private_initialized(shader, plan, base_list)?
+}
+
+// --- Private-storage initialization check (`guards/initialized.rs`) ---
+
+priv fn compute_static_offsets(ir: dxil_parse.Shader) -> Vec<Option<u32>> fails { OptError } {
+    let known: Vec<Option<u32>> = Vec.with_capacity(ir.values.len())
+    for _ in 0u64..ir.values.len() {
+        known.push(.None)
+    }
+    if ir.blocks.is_empty() {
+        return known
+    }
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    for b in order {
+        for inst in ir.blocks[b].code {
+            let .Some(id) = inst.result else { continue }
+            if id >= known.len() {
+                continue
+            }
+            known[id] = match inst.op {
+                .Memory(.Alloca { .. }) => .Some(0u32)
+                .Memory(.Bitcast) if !inst.args.is_empty() => known[inst.args[0]]
+                .Memory(.Offset { bytes, strides }) if !inst.args.is_empty() => {
+                    match known[inst.args[0]] {
+                        .None => .None
+                        .Some(base_off) => {
+                            let acc = checked_add_u32_opt(base_off, bytes)
+                            let n_steps = std.num.min(strides.len(), inst.args.len() - 1u64)
+                            for k in 0u64..n_steps {
+                                let .Some(cur) = acc else { break }
+                                let .Ok(idx) = (try ir.uint(inst.args[k + 1u64])) else {
+                                    acc = .None
+                                    break
+                                }
+                                let .Some(delta) = checked_mul_u32_opt(strides[k], idx) else {
+                                    acc = .None
+                                    break
+                                }
+                                acc = checked_add_u32_opt(cur, delta)
+                            }
+                            acc
+                        }
+                    }
+                }
+                _ => .None
+            }
+        }
+    }
+    known
+}
+
+/// Prove that every storage allocation in `bases` is either an immutable AS0
+/// global or a private alloca whose words are completely initialized via static
+/// word-aligned stores before any reachable load (bounded worklist).
+/// Rejects AS3 TGSM / non-private allocations and partially initialized reads.
+pub fn check_private_initialized(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    bases: [u64],
+) fails { OptError } {
+    if bases.is_empty() || shader.blocks.is_empty() {
+        return
+    }
+    let fixed = compute_static_offsets(shader)?
+    let n_blocks = shader.blocks.len()
+    let budget: u64 = SAFETY_WORK_BUDGET
+
+    for base in bases {
+        if shader.globals.get_view(base) is .Some(g) && g.initial.is_some() {
+            continue
+        }
+        if base >= fixed.len() || fixed[base] != .Some(0u32) {
+            fail .Unsupported("undef phi may affect non-private storage")
+        }
+        let words = match (try plan.memory.words_of(shader, base)) {
+            .Ok(w) => w
+            .Err(e) => fail OptError.from_bind(e)
+        }
+        let seen = make_bool_vec(n_blocks * 2u64, false)
+        let work: Vec<(u64, bool)> = [(0u64, false)]
+        while !work.is_empty() {
+            let .Ok((b, full_in)) = try work.pop() else { break }
+            let slot = b * 2u64 + (if full_in { 1u64 } else { 0u64 })
+            if seen[slot] {
+                continue
+            }
+            seen[slot] = true
+            let full = full_in
+            let code = shader.blocks[b].code
+            let targets = shader.blocks[b].exit.targets()
+            let cost = code.len() + targets.len() + 1u64
+            let .Some(nb) = checked_sub_u64_opt(budget, cost) else {
+                fail .Unsupported("undef phi storage proof budget")
+            }
+            budget = nb
+            let written: Set<u32> = Set.new()
+            for inst in code {
+                match inst.op {
+                    .Memory(.Lifetime) if inst.args.len() >= 2u64
+                        && plan.memory.origin_of(inst.args[1]) == .Some(base) =>
+                    {
+                        full = false
+                        written = Set.new()
+                    }
+                    .Memory(.Store) if !full && !inst.args.is_empty()
+                        && plan.memory.origin_of(inst.args[0]) == .Some(base) =>
+                    {
+                        let ptr = inst.args[0]
+                        if ptr < fixed.len() {
+                            if fixed[ptr] is .Some(off)
+                                && (off % 4u32) == 0u32
+                                && (off / 4u32) < words
+                            {
+                                let _ = written.insert(off / 4u32)
+                                if written.len() == words.to_u64() {
+                                    full = true
+                                }
+                            }
+                        }
+                    }
+                    .Memory(.Load) if !full && !inst.args.is_empty()
+                        && plan.memory.origin_of(inst.args[0]) == .Some(base) =>
+                    {
+                        fail OptError.Unsupported(
+                            "undef phi may expose uninitialized private storage",
+                        ).at(inst.loc.to_string())
+                    }
+                    _ => {}
+                }
+            }
+            for tgt in targets {
+                work.push((tgt, full))
+            }
+        }
+    }
+}

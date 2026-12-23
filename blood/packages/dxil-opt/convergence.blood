@@ -1,0 +1,882 @@
+namespace dxil_opt
+
+// Uniformity and convergence analysis (port of `convergence.rs` and
+// `convergence/facts.rs`, plus single-writer / dominating-atomic published
+// TGSM word helpers from `memory/barrier.rs` and `memory/barrier/broadcast.rs`).
+//
+// Wave and quad logic are intentionally omitted. Non-uniform execution of:
+// - compute synchronizing barriers (`dx.op.barrier` 80 with `sync == true`,
+//   and extended barriers 244/245 if present), and
+// - fragment implicit derivatives (`Sample` 60, `SampleBias` 61, `SampleCmp` 64,
+//   `derivCoarseX/Y` 83/84, `derivFineX/Y` 85/86 — NOT explicit-LOD
+//   `SampleLevel` 62, `SampleGrad` 63, `SampleCmpLevelZero` 65)
+// is rejected honestly with `OptError.Unsupported`.
+
+priv const MAX_UNIFORM_SPLITS: u64 = 8u64
+priv const FACT_GRAPH_ROUNDS: u64 = 4u64
+
+/// Per-block and per-SSA-value variation flags computed by uniformity analysis.
+/// `blocks[b] == true` means control reaching block `b` may be non-uniform;
+/// `values[v] == true` means SSA value `%v` may differ across participating lanes.
+@derive(Eq, Show)
+pub struct Variation {
+    pub blocks: Vec<bool>
+    pub values: Vec<bool>
+}
+
+// --- Fact-projected CFG for group-uniform proofs (`convergence/facts.rs`) ---
+
+priv struct FactGraph {
+    pub blocks: Vec<dxil_parse.Block>
+    pub reachable: Vec<bool>
+    pub known: Vec<Option<u32>>
+}
+
+priv fn fact_edge(g: FactGraph, from: u64, to: u64) -> bool {
+    if from >= g.reachable.len() || !g.reachable[from] {
+        return false
+    }
+    match g.blocks[from].exit {
+        .Jump(other) => other == to
+        _ => true
+    }
+}
+
+priv fn fact_constant(
+    g: FactGraph,
+    ir: dxil_parse.Shader,
+    b: u64,
+    inst: dxil_parse.Inst,
+) -> Option<u32> {
+    let a = inst.args
+    match inst.op {
+        .Compare { predicate, flags: _ }
+            if (predicate == 32u32 || predicate == 33u32) && a.len() == 2u64 =>
+        {
+            let x = g.known[a[0]]?
+            let y = g.known[a[1]]?
+            let res = (x == y) == (predicate == 32u32)
+            .Some(if res { 1u32 } else { 0u32 })
+        }
+        .Binary { code, flags: _ } if a.len() == 2u64 => {
+            let rid = inst.result?
+            if ir.values[rid].ty != dxil_parse.BOOL {
+                return .None
+            }
+            let x = g.known[a[0]]
+            let y = g.known[a[1]]
+            let xb: Option<u32> = match x { .Some(v) => .Some(v & 1u32), .None => .None }
+            let yb: Option<u32> = match y { .Some(v) => .Some(v & 1u32), .None => .None }
+            if code == 10u32 {
+                if xb == .Some(0u32) || yb == .Some(0u32) {
+                    return .Some(0u32)
+                }
+                .Some(xb? & yb?)
+            } else if code == 11u32 {
+                if xb == .Some(1u32) || yb == .Some(1u32) {
+                    return .Some(1u32)
+                }
+                .Some(xb? | yb?)
+            } else if code == 12u32 {
+                .Some(xb? ^ yb?)
+            } else {
+                .None
+            }
+        }
+        .Select if a.len() == 3u64 => {
+            match g.known[a[0]] {
+                .Some(0) => g.known[a[2]]
+                .Some(_) => g.known[a[1]]
+                .None => if g.known[a[1]] == g.known[a[2]] { g.known[a[1]] } else { .None }
+            }
+        }
+        .Phi(preds) => {
+            let has_first = false
+            let first: u32 = 0u32
+            for k in 0u64..preds.len() {
+                if k >= a.len() {
+                    break
+                }
+                if !fact_edge(g, preds[k], b) {
+                    continue
+                }
+                let v = g.known[a[k]]?
+                if !has_first {
+                    has_first = true
+                    first = v
+                } else if v != first {
+                    return .None
+                }
+            }
+            if has_first { .Some(first) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn build_fact_graph(
+    ir: dxil_parse.Shader,
+    assume: Option<(u64, bool)>,
+) -> FactGraph fails { OptError } {
+    let n_blocks = ir.blocks.len()
+    let blocks: Vec<dxil_parse.Block> = Vec.with_capacity(n_blocks)
+    for b in 0u64..n_blocks {
+        blocks.push(dxil_parse.Block { code: [], exit: ir.blocks[b].exit.clone() })
+    }
+    let known: Vec<Option<u32>> = Vec.with_capacity(ir.values.len())
+    for v in ir.values {
+        if v.ty == dxil_parse.BOOL {
+            match v.data {
+                .Zero => known.push(.Some(0u32))
+                .Bits(x) if x <= std.u32.MAX.to_u64() => known.push(.Some(x.to_u32() & 1u32))
+                _ => known.push(.None)
+            }
+        } else if v.ty == dxil_parse.UINT {
+            match v.data {
+                .Zero => known.push(.Some(0u32))
+                .Bits(x) if x <= std.u32.MAX.to_u64() => known.push(.Some(x.to_u32()))
+                _ => known.push(.None)
+            }
+        } else {
+            known.push(.None)
+        }
+    }
+    if assume is .Some((id, bit)) && id < known.len() {
+        known[id] = .Some(if bit { 1u32 } else { 0u32 })
+    }
+    let g = FactGraph {
+        blocks
+        reachable: make_bool_vec(n_blocks, true)
+        known
+    }
+    if n_blocks == 0u64 {
+        return g
+    }
+    for _ in 0u64..FACT_GRAPH_ROUNDS {
+        let order = match (try dxil_parse.cfg_order(g.blocks)) {
+            .Ok(o) => move o
+            .Err(e) => fail OptError.from_parse(e)
+        }
+        g.reachable = make_bool_vec(n_blocks, false)
+        for b in order {
+            g.reachable[b] = true
+        }
+        let changed = false
+        for b in order {
+            for inst in ir.blocks[b].code {
+                let .Some(id) = inst.result else { continue }
+                if id >= g.known.len() || g.known[id].is_some() {
+                    continue
+                }
+                let t = ir.values[id].ty
+                if t == dxil_parse.BOOL || t == dxil_parse.UINT {
+                    if fact_constant(g, ir, b, inst) is .Some(v) {
+                        g.known[id] = .Some(if t == dxil_parse.BOOL { v & 1u32 } else { v })
+                        changed = true
+                    }
+                }
+            }
+            match g.blocks[b].exit {
+                .Branch { cond, yes, no } if cond < g.known.len() => {
+                    if g.known[cond] is .Some(bit) {
+                        g.blocks[b].exit = .Jump(if (bit & 1u32) == 0u32 { no } else { yes })
+                        changed = true
+                    }
+                }
+                .Switch { selector, default_target, cases } if selector < g.known.len() => {
+                    if g.known[selector] is .Some(x) {
+                        let target = default_target
+                        for c in cases {
+                            if c.value == x {
+                                target = c.target
+                                break
+                            }
+                        }
+                        g.blocks[b].exit = .Jump(target)
+                        changed = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    g.reachable = make_bool_vec(n_blocks, false)
+    let final_order = match (try dxil_parse.cfg_order(g.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    for b in final_order {
+        g.reachable[b] = true
+    }
+    g
+}
+
+// --- Uniformity analysis (`convergence.rs`) ---
+
+@derive(Copy, Eq)
+priv enum SourceKind {
+    Independent
+    Operands
+    Varying
+}
+
+priv struct ConvAnalysis {
+    pub loops: Map<u64, Set<u64>>
+    pub sources: Vec<SourceKind>
+}
+
+priv fn is_flat_pixel_input(ir: dxil_parse.Shader, inst: dxil_parse.Inst) -> bool {
+    if !is_pixel_shader(ir) || inst.args.len() != 4u64 {
+        return false
+    }
+    let .Some(g) = ir.graphics else { return false }
+    let .Ok(sig_id) = (try ir.uint(inst.args[0])) else { return false }
+    let row_arg = inst.args[1]
+    if row_arg >= ir.values.len() || ir.values[row_arg].data is .Result {
+        return false
+    }
+    let .Ok(row) = (try ir.uint(row_arg)) else { return false }
+    for f in g.inputs {
+        if f.id == sig_id && f.row == row {
+            return f.semantic == .Varying && f.interpolation == .Flat
+        }
+    }
+    false
+}
+
+priv fn build_conv_analysis(
+    ir: dxil_parse.Shader,
+    plan_opt: Option<dxil_bind.BindingPlan>,
+    published: Set<u64>,
+) -> ConvAnalysis fails { OptError } {
+    if ir.blocks.is_empty() {
+        return ConvAnalysis { loops: Map.new(), sources: [] }
+    }
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(ir.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let .Some(loops) = dxil_parse.cfg_natural_loops(ir.blocks, order, pred) else {
+        fail .Unsupported("convergence requires reducible, bounded loop nesting")
+    }
+    let has_readonly_buffers = false
+    if plan_opt is .Some(p) {
+        let any_writable = for r in p.access {
+            let is_buf = match r.kind {
+                .Raw | .Structured { .. } | .TypedBuffer { .. } => true
+                _ => false
+            }
+            if (r.write || r.atomic) && is_buf {
+                break true
+            }
+        } else {
+            false
+        }
+        has_readonly_buffers = !any_writable
+    }
+    let sources: Vec<SourceKind> = Vec.with_capacity(ir.values.len())
+    for _ in 0u64..ir.values.len() {
+        sources.push(.Varying)
+    }
+    for b in order {
+        for inst in ir.blocks[b].code {
+            let .Some(id) = inst.result else { continue }
+            if id >= sources.len() {
+                continue
+            }
+            if published.contains(id) {
+                sources[id] = .Independent
+                continue
+            }
+            let by_operands = match inst.op {
+                .Binary { .. }
+                | .Compare { .. }
+                | .Cast(_)
+                | .Extract(_)
+                | .Select
+                | .Phi(_) => true
+                .Dx { opcode, callee: _ } => {
+                    if opcode == 4u32 {
+                        is_flat_pixel_input(ir, inst)
+                    } else if opcode == 57u32
+                        || opcode == 59u32
+                        || opcode == 94u32
+                        || opcode == 101u32
+                        || opcode == 102u32
+                        || (opcode >= 216u32 && opcode <= 218u32)
+                    {
+                        true
+                    } else if (opcode == 68u32 || opcode == 139u32)
+                        && has_readonly_buffers
+                        && !inst.args.is_empty()
+                    {
+                        match plan_opt {
+                            .Some(p) => {
+                                match p.handles.get_cloned(inst.args[0]) {
+                                    .Some(idx) if idx < p.access.len() => {
+                                        let r = p.access[idx]
+                                        r.class == .Srv
+                                            && (r.kind == .Raw || r.kind is .Structured { .. })
+                                    }
+                                    _ => false
+                                }
+                            }
+                            .None => false
+                        }
+                    } else if (opcode == 93u32 || opcode == 95u32) && !inst.args.is_empty() {
+                        match (try ir.uint(inst.args[0])) {
+                            .Ok(axis) if axis < 3u32 => ir.threads[axis.to_u64()] == 1u32
+                            _ => false
+                        }
+                    } else {
+                        dxil_parse.math_signature(opcode).is_some()
+                    }
+                }
+                _ => false
+            }
+            if by_operands {
+                sources[id] = .Operands
+            }
+        }
+    }
+    ConvAnalysis { loops, sources }
+}
+
+priv fn compute_variation(
+    ir: dxil_parse.Shader,
+    analysis: ConvAnalysis,
+    g: FactGraph,
+) -> Variation fails { OptError } {
+    let n_blocks = ir.blocks.len()
+    let n_vals = ir.values.len()
+    if n_blocks == 0u64 {
+        return Variation { blocks: [], values: [] }
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(g.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let join = dxil_parse.cfg_joins(g.blocks, pred)
+    let users: Vec<Vec<u64>> = Vec.with_capacity(n_vals)
+    let branches: Vec<Vec<u64>> = Vec.with_capacity(n_vals)
+    for _ in 0u64..n_vals {
+        users.push([])
+        branches.push([])
+    }
+    let work: Vec<u64> = []
+    for b in 0u64..n_blocks {
+        if !g.reachable[b] {
+            continue
+        }
+        if join[b].is_none() {
+            fail .Unsupported("cannot prove convergence without an exit path")
+        }
+        if g.blocks[b].exit.operand() is .Some(id) && id < n_vals {
+            branches[id].push(b)
+        }
+        for inst in ir.blocks[b].code {
+            let .Some(id) = inst.result else { continue }
+            if id >= n_vals || g.known[id].is_some() || analysis.sources[id] == .Independent {
+                continue
+            }
+            if analysis.sources[id] == .Operands {
+                for k in 0u64..inst.args.len() {
+                    let arg = inst.args[k]
+                    if inst.op is .Phi(preds) {
+                        if k >= preds.len() || !fact_edge(g, preds[k], b) {
+                            continue
+                        }
+                        if ir.undef(arg) {
+                            work.push(id)
+                        }
+                    }
+                    if arg < n_vals {
+                        users[arg].push(id)
+                    }
+                }
+            } else {
+                work.push(id)
+            }
+        }
+    }
+    let values = make_bool_vec(n_vals, false)
+    let blocks = make_bool_vec(n_blocks, false)
+    let visited = make_opt_u64_vec(n_blocks)
+    while !work.is_empty() {
+        let .Ok(id) = try work.pop() else { break }
+        if id >= n_vals || g.known[id].is_some() || values[id] {
+            continue
+        }
+        values[id] = true
+        for u in users[id] {
+            work.push(u)
+        }
+        for branch in branches[id] {
+            let .Some(stop) = join[branch] else {
+                fail .Unsupported("cannot prove convergence without an exit path")
+            }
+            let stack = g.blocks[branch].exit.targets()
+            while !stack.is_empty() {
+                let .Ok(b) = try stack.pop() else { break }
+                if b == stop {
+                    if b < n_blocks {
+                        for inst in ir.blocks[b].code {
+                            if !(inst.op is .Phi(_)) {
+                                break
+                            }
+                            if inst.result is .Some(pid) {
+                                work.push(pid)
+                            }
+                        }
+                    }
+                    continue
+                }
+                if b >= n_blocks || visited[b] == .Some(branch) {
+                    continue
+                }
+                visited[b] = .Some(branch)
+                if analysis.loops.get_view(b) is .Some(members) && members.contains(stop) {
+                    stack.push(stop)
+                    while members.contains(stop) {
+                        if stop >= join.len() {
+                            fail .Unsupported("cannot prove convergence without an exit path")
+                        }
+                        let .Some(next_stop) = join[stop] else {
+                            fail .Unsupported("cannot prove convergence without an exit path")
+                        }
+                        if next_stop == stop {
+                            fail .Unsupported("cannot prove convergence without an exit path")
+                        }
+                        stop = next_stop
+                    }
+                }
+                if !blocks[b] {
+                    blocks[b] = true
+                    for inst in ir.blocks[b].code {
+                        if inst.result is .Some(rid) {
+                            work.push(rid)
+                        }
+                    }
+                }
+                for tgt in g.blocks[b].exit.targets() {
+                    stack.push(tgt)
+                }
+            }
+        }
+    }
+    Variation { blocks, values }
+}
+
+/// Compute unconditional block and value variation for `shader`.
+pub fn analyze_variation(
+    shader: dxil_parse.Shader,
+    plan: Option<dxil_bind.BindingPlan>,
+) -> Variation fails { OptError } {
+    let analysis = build_conv_analysis(shader, plan, Set.new())?
+    let graph = build_fact_graph(shader, .None)?
+    compute_variation(shader, analysis, graph)?
+}
+
+// --- Published single-word TGSM helpers (`memory/barrier.rs`, `broadcast.rs`) ---
+
+priv fn elects_single_lane(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    a: u64,
+    b: u64,
+) -> bool {
+    if a >= defs.len() {
+        return false
+    }
+    let .Some((db, di)) = defs[a] else { return false }
+    let .Ok(lane) = (try ir.uint(b)) else { return false }
+    let inst = ir.blocks[db].code[di]
+    let width: Option<u32> = match inst.op {
+        .Dx { opcode: 96, callee: _ } => {
+            match checked_mul_u32_opt(ir.threads[0], ir.threads[1]) {
+                .Some(xy) => checked_mul_u32_opt(xy, ir.threads[2])
+                .None => .None
+            }
+        }
+        .Dx { opcode: 95, callee: _ } if !inst.args.is_empty() => {
+            match (try ir.uint(inst.args[0])) {
+                .Ok(axis) if axis < 3u32 => {
+                    let other_one = for k in 0u32..3u32 {
+                        if k != axis && ir.threads[k.to_u64()] != 1u32 {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if other_one { .Some(ir.threads[axis.to_u64()]) } else { .None }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+    match width {
+        .Some(n) => lane < n
+        .None => false
+    }
+}
+
+priv fn collect_single_writers(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    pred: [Vec<u64>],
+) -> Set<(u64, u64)> {
+    let proven: Set<(u64, u64)> = Set.new()
+    if !is_compute_shader(ir) {
+        return proven
+    }
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(ir.values.len())
+    for _ in 0u64..ir.values.len() {
+        defs.push(.None)
+    }
+    let stores: Map<u64, Option<u64>> = Map.new()
+    for b in 0u64..ir.blocks.len() {
+        let code = ir.blocks[b].code
+        for i in 0u64..code.len() {
+            let inst = code[i]
+            if inst.result is .Some(id) && id < defs.len() {
+                defs[id] = .Some((b, i))
+            }
+            if !(inst.op is .Memory(.Store | .Atomic(_))) || inst.args.is_empty() {
+                continue
+            }
+            let ptr = inst.args[0]
+            let .Some(base) = plan.memory.origin_of(ptr) else { continue }
+            let direct = ptr == base
+                && inst.op is .Memory(.Store)
+                && inst.args.len() >= 2u64
+                && inst.args[1] < ir.values.len()
+                && ir.values[inst.args[1]].ty == dxil_parse.UINT
+            if stores.contains(base) {
+                stores.insert(base, .None)
+            } else {
+                stores.insert(base, if direct { .Some(b) } else { .None })
+            }
+        }
+    }
+    for base in stores.keys_view() {
+        let .Some(entry) = stores.get_cloned(base) else { continue }
+        let .Some(writer) = entry else { continue }
+        let .Jump(join) = ir.blocks[writer].exit else { continue }
+        if pred[writer].len() != 1u64 || pred[join].len() != 2u64 {
+            continue
+        }
+        let guard = pred[writer][0]
+        let .Branch { cond, yes, no } = ir.blocks[guard].exit else { continue }
+        if cond >= defs.len() {
+            continue
+        }
+        let .Some((cb, ci)) = defs[cond] else { continue }
+        let cmp = ir.blocks[cb].code[ci]
+        let .Some((eq_arm, ne_arm)) = (match cmp.op {
+            .Compare { predicate: 32, flags: _ } => .Some((yes, no))
+            .Compare { predicate: 33, flags: _ } => .Some((no, yes))
+            _ => .None
+        }) else {
+            continue
+        }
+        if eq_arm != writer || ne_arm != join || cmp.args.len() != 2u64 {
+            continue
+        }
+        let lhs = cmp.args[0]
+        let rhs = cmp.args[1]
+        if elects_single_lane(ir, defs, lhs, rhs) || elects_single_lane(ir, defs, rhs, lhs) {
+            let _ = proven.insert((join, base))
+        }
+    }
+    proven
+}
+
+priv fn inst_writes_base(inst: dxil_parse.Inst, plan: dxil_bind.BindingPlan, base: u64) -> bool {
+    inst.op is .Memory(.Store | .Atomic(_))
+        && !inst.args.is_empty()
+        && plan.memory.origin_of(inst.args[0]) == .Some(base)
+}
+
+priv fn inst_initializes_base(inst: dxil_parse.Inst, base: u64) -> bool {
+    if inst.args.is_empty() || inst.args[0] != base {
+        return false
+    }
+    match inst.op {
+        .Memory(.Store) => true
+        .Memory(.Atomic(sa)) => sa.op == .Exchange
+        _ => false
+    }
+}
+
+priv fn is_published_word(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    dom: [Option<u64>],
+    b: u64,
+    fence: u64,
+    base: u64,
+    single_writer: bool,
+) -> bool {
+    if !single_writer {
+        if !plan.memory.is_atomic(base) {
+            return false
+        }
+        let cur = b
+        loop {
+            let code = ir.blocks[cur].code
+            let limit = if cur == b { fence } else { code.len() }
+            let found = for i in 0u64..limit {
+                if inst_initializes_base(code[i], base) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if found {
+                break
+            }
+            let .Some(parent) = dom[cur] else { return false }
+            if parent == cur {
+                return false
+            }
+            cur = parent
+        }
+    }
+    let code = ir.blocks[b].code
+    for i in (fence + 1u64)..code.len() {
+        if inst_writes_base(code[i], plan, base) {
+            return false
+        }
+    }
+    let seen = make_bool_vec(ir.blocks.len(), false)
+    let todo = ir.blocks[b].exit.targets()
+    while !todo.is_empty() {
+        let .Ok(n) = try todo.pop() else { break }
+        if n >= seen.len() || seen[n] {
+            continue
+        }
+        seen[n] = true
+        for inst in ir.blocks[n].code {
+            if inst_writes_base(inst, plan, base) {
+                return false
+            }
+        }
+        for tgt in ir.blocks[n].exit.targets() {
+            todo.push(tgt)
+        }
+    }
+    true
+}
+
+priv fn collect_published_loads(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    candidates: Map<(u64, u64, u64), Vec<u64>>,
+) -> Set<u64> fails { OptError } {
+    let published: Set<u64> = Set.new()
+    if candidates.is_empty() {
+        return published
+    }
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(ir.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, pred)
+    let single = collect_single_writers(ir, plan, pred)
+    for key in candidates.keys_view() {
+        let (b, fence, base) = key
+        if is_published_word(ir, plan, dom, b, fence, base, single.contains((b, base))) {
+            if candidates.get_cloned(key) is .Some(vals) {
+                for v in vals {
+                    let _ = published.insert(v)
+                }
+            }
+        }
+    }
+    published
+}
+
+priv fn check_group_barriers(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    published: Set<u64>,
+    sync: [(u64, dxil_parse.Location)],
+) fails { OptError } {
+    let analysis = build_conv_analysis(ir, .Some(plan.clone()), published)?
+    let graph = build_fact_graph(ir, .None)?
+    let base = compute_variation(ir, analysis, graph)?
+    let all_uniform = for site in sync {
+        if base.blocks[site.0] { break false }
+    } else {
+        true
+    }
+    if all_uniform {
+        return
+    }
+    // Split on up to 8 loop-invariant group-uniform booleans dominating a
+    // potentially divergent barrier site (without rewriting the IR).
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(ir.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, pred)
+    let in_loop = make_bool_vec(ir.blocks.len(), false)
+    for h in analysis.loops.keys_view() {
+        if analysis.loops.get_view(h) is .Some(members) {
+            for m in members.items_view() {
+                if m < in_loop.len() {
+                    in_loop[m] = true
+                }
+            }
+        }
+    }
+    let stable: Set<u64> = Set.new()
+    for b in order {
+        if graph.reachable[b] && !base.blocks[b] && !in_loop[b] {
+            for inst in ir.blocks[b].code {
+                if inst.result is .Some(id)
+                    && id < ir.values.len()
+                    && ir.values[id].ty == dxil_parse.BOOL
+                    && graph.known[id].is_none()
+                    && !base.values[id]
+                {
+                    let _ = stable.insert(id)
+                }
+            }
+        }
+    }
+    let checked: Set<u64> = Set.new()
+    let pending = base.blocks.clone()
+    for site_info in sync {
+        let site = site_info.0
+        let loc = site_info.1
+        let b = site
+        while pending[site] && b != 0u64 && checked.len() < MAX_UNIFORM_SPLITS {
+            let .Some(up) = dom[b] else { break }
+            if up == b {
+                break
+            }
+            b = up
+            let .Branch { cond, yes: _, no: _ } = ir.blocks[b].exit else { continue }
+            if !stable.contains(cond) || !checked.insert(cond) {
+                continue
+            }
+            let yes_g = build_fact_graph(ir, .Some((cond, true)))?
+            let no_g = build_fact_graph(ir, .Some((cond, false)))?
+            let yes_v = compute_variation(ir, analysis, yes_g)?
+            let no_v = compute_variation(ir, analysis, no_g)?
+            for other_info in sync {
+                let other = other_info.0
+                if pending[other] && !yes_v.blocks[other] && !no_v.blocks[other] {
+                    pending[other] = false
+                }
+            }
+        }
+        if pending[site] {
+            fail OptError.Unsupported(
+                "group synchronization in potentially nonuniform control flow",
+            ).at(loc.to_string())
+        }
+    }
+}
+
+/// Verify compute barrier and fragment implicit-derivative convergence.
+priv fn check_convergence_impl(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+) fails { OptError } {
+    if ir.blocks.is_empty() {
+        return
+    }
+    let sync: Vec<(u64, dxil_parse.Location)> = []
+    let candidates: Map<(u64, u64, u64), Vec<u64>> = Map.new()
+    let derivs: Vec<(u64, dxil_parse.Location)> = []
+    let pixel = is_pixel_shader(ir)
+
+    for b in 0u64..ir.blocks.len() {
+        let shared_fence: Option<u64> = .None
+        let code = ir.blocks[b].code
+        for n in 0u64..code.len() {
+            let inst = code[n]
+            match inst.op {
+                .Dx { opcode, callee: _ }
+                    if opcode == 80u32 || opcode == 244u32 || opcode == 245u32 =>
+                {
+                    let info = match (try dxil_bind.decode_barrier(ir, inst, opcode)) {
+                        .Ok(bi) => bi
+                        .Err(e) => fail OptError.from_bind(e).at(inst.loc.to_string())
+                    }
+                    if info.sync {
+                        sync.push((b, inst.loc))
+                        if info.shared {
+                            shared_fence = .Some(n)
+                        }
+                    }
+                }
+                .Memory(.Load) => {
+                    if shared_fence is .Some(fence) && !inst.args.is_empty() {
+                        let base = inst.args[0]
+                        if ir.globals.get_view(base) is .Some(g)
+                            && g.initial.is_none()
+                            && g.words == 1u32
+                        {
+                            if inst.result is .Some(rid) {
+                                let key = (b, fence, base)
+                                let list = candidates.remove(key) ?? []
+                                list.push(rid)
+                                candidates.insert(key, move list)
+                            }
+                        }
+                    }
+                }
+                .Dx { opcode, callee: _ } if pixel && is_implicit_derivative(opcode) => {
+                    derivs.push((b, inst.loc))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !sync.is_empty() {
+        let published = collect_published_loads(ir, plan, candidates)?
+        check_group_barriers(ir, plan, published, sync)?
+    }
+
+    if !derivs.is_empty() {
+        let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new())?
+        let graph = build_fact_graph(ir, .None)?
+        let variation = compute_variation(ir, analysis, graph)?
+        for d in derivs {
+            if graph.reachable[d.0] && variation.blocks[d.0] {
+                fail OptError.Unsupported(
+                    "implicit derivative in potentially nonuniform control flow",
+                ).at(d.1.to_string())
+            }
+        }
+    }
+}
+
+/// Public convergence check rejecting non-uniform compute synchronizing
+/// barriers and non-uniform fragment implicit derivatives with `.Unsupported`.
+pub fn check_convergence(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+) fails { OptError } {
+    check_convergence_impl(shader, plan)?
+}

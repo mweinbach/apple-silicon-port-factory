@@ -1,0 +1,1365 @@
+namespace dxil_opt
+
+// Pure unit tests for `dxil_opt` (zero filesystem access, 100% cacheable):
+// covers all 6 passes, IEEE-754 float safety, 4-round fixed-point bound,
+// `disable_optimizations`, `OptError` formatting/lifting, live-`undef` PHI
+// guard proofs, refinement & safety (incl. private init & AS3 TGSM), and
+// compute barrier / fragment implicit-derivative convergence.
+
+priv fn loc0(i: u64) -> dxil_parse.Location {
+    dxil_parse.Location { block: 0u64, instruction: i }
+}
+
+priv fn loc_at(b: u64, i: u64) -> dxil_parse.Location {
+    dxil_parse.Location { block: b, instruction: i }
+}
+
+priv fn mk_inst(b: u64, i: u64, result: Option<u64>, move op: dxil_parse.Op, move args: Vec<u64>) -> dxil_parse.Inst {
+    dxil_parse.Inst { loc: loc_at(b, i), result, op: move op, args: move args }
+}
+
+priv fn add_val(mut sh: dxil_parse.Shader, ty: dxil_parse.Ty, move data: dxil_parse.Data) -> u64 {
+    let id = sh.values.len()
+    sh.values.push(dxil_parse.Value { ty, data: move data })
+    id
+}
+
+priv fn add_fn(mut sh: dxil_parse.Shader, name: str) -> u64 {
+    add_val(mut sh, .Other, .Function(name.clone()))
+}
+
+priv fn add_u32(mut sh: dxil_parse.Shader, v: u32) -> u64 {
+    add_val(mut sh, dxil_parse.UINT, .Bits(v.to_u64()))
+}
+
+priv fn add_u64(mut sh: dxil_parse.Shader, v: u64) -> u64 {
+    add_val(mut sh, dxil_parse.ULONG, .Bits(v))
+}
+
+priv fn add_u8(mut sh: dxil_parse.Shader, v: u8) -> u64 {
+    add_val(mut sh, dxil_parse.BYTE, .Bits(v.to_u64()))
+}
+
+priv fn add_bool(mut sh: dxil_parse.Shader, v: bool) -> u64 {
+    add_val(mut sh, dxil_parse.BOOL, .Bits(if v { 1u64 } else { 0u64 }))
+}
+
+priv fn add_f32_bits(mut sh: dxil_parse.Shader, bits: u32) -> u64 {
+    add_val(mut sh, dxil_parse.FLOAT, .Bits(bits.to_u64()))
+}
+
+priv fn add_res(mut sh: dxil_parse.Shader, ty: dxil_parse.Ty) -> u64 {
+    add_val(mut sh, ty, .Result)
+}
+
+priv fn base_compute(tx: u32, ty: u32, tz: u32) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "main"
+    sh.threads = [tx, ty, tz]
+    sh
+}
+
+priv fn add_raw_uav(mut sh: dxil_parse.Shader, id: u32, reg: u32) {
+    sh.resources.push(dxil_parse.Resource {
+        class: .Uav
+        id
+        space: 0u32
+        register: reg
+        upper: .Some(reg)
+        kind: .Raw
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "u$reg"
+    })
+}
+
+priv fn add_raw_srv(mut sh: dxil_parse.Shader, id: u32, reg: u32) {
+    sh.resources.push(dxil_parse.Resource {
+        class: .Srv
+        id
+        space: 0u32
+        register: reg
+        upper: .Some(reg)
+        kind: .Raw
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "t$reg"
+    })
+}
+
+priv fn add_cbv(mut sh: dxil_parse.Shader, id: u32, reg: u32, bytes: u32) {
+    sh.resources.push(dxil_parse.Resource {
+        class: .Cbv
+        id
+        space: 0u32
+        register: reg
+        upper: .Some(reg)
+        kind: .ConstantBuffer { bytes }
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "b$reg"
+    })
+}
+
+priv fn add_tex2d(mut sh: dxil_parse.Shader, class: dxbc_core.DescriptorRangeType, id: u32, reg: u32) {
+    sh.resources.push(dxil_parse.Resource {
+        class
+        id
+        space: 0u32
+        register: reg
+        upper: .Some(reg)
+        kind: .Texture2d { component: 9u32 }
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "tex$reg"
+    })
+}
+
+priv fn add_sampler(mut sh: dxil_parse.Shader, id: u32, reg: u32, cmp: bool) {
+    sh.resources.push(dxil_parse.Resource {
+        class: .Sampler
+        id
+        space: 0u32
+        register: reg
+        upper: .Some(reg)
+        kind: .Sampler
+        comparison_sampler: cmp
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "s$reg"
+    })
+}
+
+priv fn plan_strict(sh: dxil_parse.Shader) -> (dxil_bind.BindingPlan, Option<dxbc_core.RootSignatureDesc>, dxil_bind.StageEmitConfig) fails { dxil_bind.BindError } {
+    let rs = dxil_bind.covering_root_signature(sh, 0u32)?
+    let opts = shader_types.CompileOptions.default()
+    let plan = dxil_bind.plan_shader(sh, .Some(rs.clone()), opts)?
+    let cfg = plan.config.clone()
+    (plan, .Some(rs), cfg)
+}
+
+priv fn plan_compat(sh: dxil_parse.Shader) -> (dxil_bind.BindingPlan, Option<dxbc_core.RootSignatureDesc>, dxil_bind.StageEmitConfig) fails { dxil_bind.BindError } {
+    let rs = dxil_bind.covering_root_signature(sh, 0u32)?
+    let opts = shader_types.CompileOptions.default()
+    let plan = dxil_bind.plan_shader_with_profile(
+        sh,
+        .Some(rs.clone()),
+        opts,
+        .Compat,
+        shader_types.MetalTarget.macos(27u16, 0u16),
+        false,
+    )?
+    let cfg = plan.config.clone()
+    (plan, .Some(rs), cfg)
+}
+
+priv fn emit_create_handle(
+    mut sh: dxil_parse.Shader,
+    mut code: Vec<dxil_parse.Inst>,
+    b: u64,
+    fn_ch: u64,
+    class_code: u8,
+    range_id: u32,
+    reg: u32,
+) -> u64 {
+    let c_cls = add_u8(mut sh, class_code)
+    let c_id = add_u32(mut sh, range_id)
+    let c_reg = add_u32(mut sh, reg)
+    let c_nu = add_bool(mut sh, false)
+    let h = add_res(mut sh, .Handle)
+    let ord = code.len()
+    code.push(mk_inst(b, ord, .Some(h), .Dx { opcode: 57u32, callee: fn_ch }, [c_cls, c_id, c_reg, c_nu]))
+    h
+}
+
+priv fn emit_store_raw_u32(
+    mut sh: dxil_parse.Shader,
+    mut code: Vec<dxil_parse.Inst>,
+    b: u64,
+    fn_store: u64,
+    h: u64,
+    byte_off: u64,
+    val: u64,
+) {
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let mask = add_u8(mut sh, 1u8)
+    let align = add_u32(mut sh, 4u32)
+    let ord = code.len()
+    code.push(mk_inst(
+        b,
+        ord,
+        .None,
+        .Dx { opcode: 140u32, callee: fn_store },
+        [h, byte_off, undef_u32, val, undef_u32, undef_u32, undef_u32, mask, align],
+    ))
+}
+
+priv fn emit_store_raw_f32(
+    mut sh: dxil_parse.Shader,
+    mut code: Vec<dxil_parse.Inst>,
+    b: u64,
+    fn_store: u64,
+    h: u64,
+    byte_off: u64,
+    val: u64,
+) {
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let undef_f32 = add_val(mut sh, dxil_parse.FLOAT, .Undef)
+    let mask = add_u8(mut sh, 1u8)
+    let align = add_u32(mut sh, 4u32)
+    let ord = code.len()
+    code.push(mk_inst(
+        b,
+        ord,
+        .None,
+        .Dx { opcode: 140u32, callee: fn_store },
+        [h, byte_off, undef_u32, val, undef_f32, undef_f32, undef_f32, mask, align],
+    ))
+}
+
+priv fn count_insts(sh: dxil_parse.Shader) -> u64 {
+    let total: u64 = 0u64
+    for blk in sh.blocks {
+        total += blk.code.len()
+    }
+    total
+}
+
+priv fn has_binop(sh: dxil_parse.Shader, want_code: u32) -> bool {
+    for blk in sh.blocks {
+        for inst in blk.code {
+            if inst.op is .Binary { code, flags: _ } && code == want_code {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn base_pixel(interp: dxil_parse.InterpolationMode) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "ps_main"
+    sh.graphics = .Some(dxil_parse.GraphicsInterface {
+        vertex: false
+        early_depth: false
+        inputs: [
+            dxil_parse.SignatureField {
+                id: 0u32
+                row: 0u32
+                name: "TEXCOORD"
+                index: 0u32
+                semantic: .Varying
+                component: .Float
+                width: 4u32
+                interpolation: interp
+                register: 0u32
+                mask: 15u32
+            }
+        ]
+        outputs: [
+            dxil_parse.SignatureField {
+                id: 0u32
+                row: 0u32
+                name: "SV_Target"
+                index: 0u32
+                semantic: .Target
+                component: .Float
+                width: 4u32
+                interpolation: .Undefined
+                register: 0u32
+                mask: 15u32
+            }
+        ]
+    })
+    sh
+}
+
+test "opt error formatting and lifting preserve variants" {
+    let p_inv = OptError.from_parse(.Invalid("bad"))
+    let p_uns = OptError.from_parse(.Unsupported("no"))
+    let b_inv = OptError.from_bind(.Invalid("bbad"))
+    let b_uns = OptError.from_bind(.Unsupported("bno"))
+    assert p_inv.is_invalid() && !p_inv.is_unsupported()
+    assert p_uns.is_unsupported() && !p_uns.is_invalid()
+    assert b_inv.is_invalid() && b_uns.is_unsupported()
+    let prefixed = p_uns.at("pass")
+    assert prefixed.is_unsupported()
+    assert prefixed.message() == "pass: no"
+    assert std.text.show(prefixed).contains("unsupported DXIL optimization")
+    assert std.text.show(p_inv).contains("invalid DXIL optimization")
+    assert Passes.NONE.is_none()
+    assert !Passes.DEFAULT.is_none()
+}
+
+test "simplify folds wrapping integers and skips partial exceptions" {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c2 = add_u32(mut sh, 2u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c8 = add_u32(mut sh, 8u32)
+    let c12 = add_u32(mut sh, 12u32)
+    let c16 = add_u32(mut sh, 16u32)
+    let c32 = add_u32(mut sh, 32u32)
+    let cmax = add_u32(mut sh, std.u32.MAX)
+    let cmin = add_u32(mut sh, 0x8000_0000u32)
+    let r_wrap = add_res(mut sh, dxil_parse.UINT)
+    let r_div0 = add_res(mut sh, dxil_parse.UINT)
+    let r_ovf = add_res(mut sh, dxil_parse.UINT)
+    let r_sh32 = add_res(mut sh, dxil_parse.UINT)
+    let r_ashr = add_res(mut sh, dxil_parse.UINT)
+
+    let code: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 1u64, .Some(r_wrap), .Binary { code: 0u32, flags: 0u32 }, [cmax, c2]))
+    code.push(mk_inst(0u64, 2u64, .Some(r_div0), .Binary { code: 3u32, flags: 0u32 }, [c4, c0]))
+    code.push(mk_inst(0u64, 3u64, .Some(r_ovf), .Binary { code: 4u32, flags: 0u32 }, [cmin, cmax]))
+    code.push(mk_inst(0u64, 4u64, .Some(r_sh32), .Binary { code: 7u32, flags: 0u32 }, [c2, c32]))
+    code.push(mk_inst(0u64, 5u64, .Some(r_ashr), .Binary { code: 9u32, flags: 0u32 }, [cmin, c2]))
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c0, r_wrap)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c4, r_div0)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c8, r_ovf)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c12, r_sh32)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c16, r_ashr)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let p = Passes.NONE
+    p.simplify = true
+    let res = optimize_shader(sh, plan, rs, cfg, p)?
+    assert res.shader.values[r_wrap].data == .Bits(1u64)
+    assert res.shader.values[r_ashr].data == .Bits(0xE000_0000u64)
+    // Partial exceptions must remain unfolded.
+    assert res.shader.values[r_div0].data is .Result
+    assert res.shader.values[r_ovf].data is .Result
+    assert res.shader.values[r_sh32].data is .Result
+    assert res.stats.simplify == 2u64
+}
+
+test "simplify folds i64 wrapping arithmetic and cast round trips" {
+    let sh = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c8 = add_u32(mut sh, 8u32)
+    let c12 = add_u32(mut sh, 12u32)
+    let u64_max = add_u64(mut sh, std.u64.MAX)
+    let u64_3 = add_u64(mut sh, 3u64)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let w_add = add_res(mut sh, dxil_parse.ULONG)
+    let w_lo = add_res(mut sh, dxil_parse.UINT)
+    let b_cmp = add_res(mut sh, dxil_parse.BOOL)
+    let z_i32 = add_res(mut sh, dxil_parse.UINT)
+    let t_b = add_res(mut sh, dxil_parse.BOOL)
+    let sel = add_res(mut sh, dxil_parse.UINT)
+    let bc1 = add_res(mut sh, dxil_parse.FLOAT)
+    let bc2 = add_res(mut sh, dxil_parse.UINT)
+    let mul0 = add_res(mut sh, dxil_parse.UINT)
+
+    let code: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 1u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    code.push(mk_inst(0u64, 2u64, .Some(w_add), .Binary { code: 0u32, flags: 0u32 }, [u64_max, u64_3]))
+    code.push(mk_inst(0u64, 3u64, .Some(w_lo), .Cast(0u32), [w_add]))
+    code.push(mk_inst(0u64, 4u64, .Some(b_cmp), .Compare { predicate: 32u32, flags: 0u32 }, [tid, tid]))
+    code.push(mk_inst(0u64, 5u64, .Some(z_i32), .Cast(1u32), [b_cmp]))
+    code.push(mk_inst(0u64, 6u64, .Some(t_b), .Cast(0u32), [z_i32]))
+    code.push(mk_inst(0u64, 7u64, .Some(sel), .Select, [t_b, tid, tid]))
+    code.push(mk_inst(0u64, 8u64, .Some(bc1), .Cast(11u32), [tid]))
+    code.push(mk_inst(0u64, 9u64, .Some(bc2), .Cast(11u32), [bc1]))
+    code.push(mk_inst(0u64, 10u64, .Some(mul0), .Binary { code: 2u32, flags: 0u32 }, [tid, c0]))
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c0, w_lo)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c4, sel)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c8, bc2)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c12, mul0)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let res = optimize_default(sh, plan, rs, cfg)?
+    assert res.shader.values[w_add].data == .Bits(2u64)
+    assert res.shader.values[w_lo].data == .Bits(2u64)
+    assert res.shader.values[b_cmp].data == .Bits(1u64)
+    assert res.shader.values[mul0].data == .Bits(0u64)
+    assert res.hints.omitted_values.contains(sel)
+    assert res.hints.omitted_values.contains(bc2)
+    assert res.hints.omitted_values.contains(bc1)
+    assert !has_binop(res.shader, 2u32)
+}
+
+test "simplify preserves ieee754 float mul zero unless fast math and not precise" {
+    let sh = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    add_raw_srv(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_ld = add_fn(mut sh, "dx.op.rawBufferLoad.f32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.f32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c8 = add_u32(mut sh, 8u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let mask = add_u8(mut sh, 1u8)
+    let f0 = add_f32_bits(mut sh, 0u32)
+    let f1 = add_f32_bits(mut sh, 0x3F80_0000u32)
+    let ld = add_res(mut sh, .Resource(.F32))
+    let x = add_res(mut sh, dxil_parse.FLOAT)
+    let m0 = add_res(mut sh, dxil_parse.FLOAT)
+    let a0 = add_res(mut sh, dxil_parse.FLOAT)
+    let m1 = add_res(mut sh, dxil_parse.FLOAT)
+
+    let code: Vec<dxil_parse.Inst> = []
+    let hs = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 0u8, 0u32, 0u32)
+    let hu = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 2u64, .Some(ld), .Dx { opcode: 139u32, callee: fn_ld }, [hs, c0, undef_u32, mask, c4]))
+    code.push(mk_inst(0u64, 3u64, .Some(x), .Extract(0u32), [ld]))
+    code.push(mk_inst(0u64, 4u64, .Some(m0), .Binary { code: 2u32, flags: 0u32 }, [x, f0]))
+    code.push(mk_inst(0u64, 5u64, .Some(a0), .Binary { code: 0u32, flags: 0u32 }, [x, f0]))
+    code.push(mk_inst(0u64, 6u64, .Some(m1), .Binary { code: 2u32, flags: 0u32 }, [x, f1]))
+    emit_store_raw_f32(mut sh, mut code, 0u64, fn_st, hu, c0, m0)
+    emit_store_raw_f32(mut sh, mut code, 0u64, fn_st, hu, c4, a0)
+    emit_store_raw_f32(mut sh, mut code, 0u64, fn_st, hu, c8, m1)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    // Strict (`!fast_math`): all three float ops preserved.
+    let (sp, srs, scfg) = plan_strict(sh)?
+    assert !scfg.fast_math
+    let sres = optimize_default(sh, sp, srs, scfg)?
+    assert sres.shader.values[m0].data is .Result
+    assert has_binop(sres.shader, 2u32)
+    assert has_binop(sres.shader, 0u32)
+
+    // Compat (`fast_math`): `x * 0.0 -> 0.0`, `x + 0.0 -> x`, `x * 1.0 -> x`.
+    let (cp, crs, ccfg) = plan_compat(sh)?
+    assert ccfg.fast_math
+    let cres = optimize_default(sh, cp, crs, ccfg)?
+    assert cres.shader.values[m0].data == .Bits(0u64)
+    assert !has_binop(cres.shader, 2u32)
+    assert !has_binop(cres.shader, 0u32)
+
+    // Compat with `!dx.precise` on `m0`: `m0` stays unfolded.
+    let psh = sh.clone()
+    let _ = psh.precise.insert(loc0(4u64))
+    let (pp, prs, pcfg) = plan_compat(psh)?
+    let pres = optimize_default(psh, pp, prs, pcfg)?
+    assert pres.shader.values[m0].data is .Result
+    assert has_binop(pres.shader, 2u32)
+}
+
+test "prune control flow folds branches switches and merges passthrough blocks" {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c10 = add_u32(mut sh, 10u32)
+    let c20 = add_u32(mut sh, 20u32)
+    let ctrue = add_bool(mut sh, true)
+    let phi_v = add_res(mut sh, dxil_parse.UINT)
+
+    // Block 0: br true -> 1, else 2 (unreachable)
+    let b0: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    sh.blocks.push(dxil_parse.Block {
+        code: move b0
+        exit: .Branch { cond: ctrue, yes: 1u64, no: 2u64 }
+    })
+    // Block 1: jump -> 3 (pass-through)
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(3u64) })
+    // Block 2: unreachable -> 3
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(3u64) })
+    // Block 3: phi [1: 10, 2: 20], switch 10 (case 10 -> 4, default -> 5)
+    let b3: Vec<dxil_parse.Inst> = [
+        mk_inst(3u64, 0u64, .Some(phi_v), .Phi([1u64, 2u64]), [c10, c20])
+    ]
+    sh.blocks.push(dxil_parse.Block {
+        code: move b3
+        exit: .Switch {
+            selector: c10
+            default_target: 5u64
+            cases: [dxil_parse.SwitchCase { value: 10u32, target: 4u64 }]
+        }
+    })
+    // Block 4: store phi_v, return
+    let b4: Vec<dxil_parse.Inst> = []
+    emit_store_raw_u32(mut sh, mut b4, 4u64, fn_st, h, c0, phi_v)
+    sh.blocks.push(dxil_parse.Block { code: move b4, exit: .Return })
+    // Block 5: unreachable return
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let p = Passes.NONE
+    p.prune_control_flow = true
+    let res = optimize_shader(sh, plan, rs, cfg, p)?
+    // Blocks 0 -> 1 -> 3 -> 4 all collapse into a single block!
+    assert res.shader.blocks.len() == 1u64
+    assert res.stats.eliminated_blocks == 5u64
+    assert (try dxil_parse.verify_check(res.shader, cfg.root_flags)).is_ok()
+}
+
+test "cse deduplicates dominated pure expressions and skips sibling blocks and loads" {
+    let sh = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    add_raw_srv(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_ld = add_fn(mut sh, "dx.op.rawBufferLoad.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c7 = add_u32(mut sh, 7u32)
+    let c8 = add_u32(mut sh, 8u32)
+    let c12 = add_u32(mut sh, 12u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let mask = add_u8(mut sh, 1u8)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let sum_dom = add_res(mut sh, dxil_parse.UINT)
+    let ld1 = add_res(mut sh, .Resource(.U32))
+    let ld2 = add_res(mut sh, .Resource(.U32))
+    let x1 = add_res(mut sh, dxil_parse.UINT)
+    let x2 = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    let sum_then = add_res(mut sh, dxil_parse.UINT)
+    let sib_a = add_res(mut sh, dxil_parse.UINT)
+    let sib_b = add_res(mut sh, dxil_parse.UINT)
+
+    // Block 0: dom sum (tid + 7), two identical rawBufferLoads (must NOT CSE), branch
+    let b0: Vec<dxil_parse.Inst> = []
+    let hs = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 0u8, 0u32, 0u32)
+    let hu = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    b0.push(mk_inst(0u64, 2u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    b0.push(mk_inst(0u64, 3u64, .Some(sum_dom), .Binary { code: 0u32, flags: 0u32 }, [tid, c7]))
+    b0.push(mk_inst(0u64, 4u64, .Some(ld1), .Dx { opcode: 139u32, callee: fn_ld }, [hs, c0, undef_u32, mask, c4]))
+    b0.push(mk_inst(0u64, 5u64, .Some(ld2), .Dx { opcode: 139u32, callee: fn_ld }, [hs, c0, undef_u32, mask, c4]))
+    b0.push(mk_inst(0u64, 6u64, .Some(x1), .Extract(0u32), [ld1]))
+    b0.push(mk_inst(0u64, 7u64, .Some(x2), .Extract(0u32), [ld2]))
+    emit_store_raw_u32(mut sh, mut b0, 0u64, fn_st, hu, c0, x1)
+    emit_store_raw_u32(mut sh, mut b0, 0u64, fn_st, hu, c4, x2)
+    b0.push(mk_inst(0u64, 10u64, .Some(cond), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c0]))
+    sh.blocks.push(dxil_parse.Block {
+        code: move b0
+        exit: .Branch { cond, yes: 1u64, no: 2u64 }
+    })
+    // Block 1 (dominated by 0): commutative `7 + tid` -> CSE'd to sum_dom; `tid ^ 4` -> stays
+    let b1: Vec<dxil_parse.Inst> = [
+        mk_inst(1u64, 0u64, .Some(sum_then), .Binary { code: 0u32, flags: 0u32 }, [c7, tid])
+        mk_inst(1u64, 1u64, .Some(sib_a), .Binary { code: 12u32, flags: 0u32 }, [tid, c4])
+    ]
+    emit_store_raw_u32(mut sh, mut b1, 1u64, fn_st, hu, c8, sum_then)
+    emit_store_raw_u32(mut sh, mut b1, 1u64, fn_st, hu, c12, sib_a)
+    sh.blocks.push(dxil_parse.Block { code: move b1, exit: .Return })
+    // Block 2 (sibling of 1): `tid ^ 4` must NOT be CSE'd to `sib_a`!
+    let b2: Vec<dxil_parse.Inst> = [
+        mk_inst(2u64, 0u64, .Some(sib_b), .Binary { code: 12u32, flags: 0u32 }, [tid, c4])
+    ]
+    emit_store_raw_u32(mut sh, mut b2, 2u64, fn_st, hu, c12, sib_b)
+    sh.blocks.push(dxil_parse.Block { code: move b2, exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let p = Passes.NONE
+    p.common_expressions = true
+    let res = optimize_shader(sh, plan, rs, cfg, p)?
+    assert res.stats.common_expressions == 1u64
+    assert res.hints.omitted_values.contains(sum_then)
+    assert !res.hints.omitted_values.contains(ld2)
+    assert !res.hints.omitted_values.contains(sib_b)
+    assert (try dxil_parse.verify_check(res.shader, cfg.root_flags)).is_ok()
+}
+
+test "dce removes unused pure ops and preserves stores atomics and barriers" {
+    let sh = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_atm = add_fn(mut sh, "dx.op.atomicBinOp.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let dead_add = add_res(mut sh, dxil_parse.UINT)
+    let atm_old = add_res(mut sh, dxil_parse.UINT)
+
+    let code: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 1u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    code.push(mk_inst(0u64, 2u64, .Some(dead_add), .Binary { code: 0u32, flags: 0u32 }, [tid, c1]))
+    code.push(mk_inst(0u64, 3u64, .Some(atm_old), .Dx { opcode: 78u32, callee: fn_atm }, [h, c0, c0, undef_u32, undef_u32, c1]))
+    code.push(mk_inst(0u64, 4u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9]))
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let p = Passes.NONE
+    p.dead_values = true
+    let res = optimize_shader(sh, plan, rs, cfg, p)?
+    // `dead_add` and `tid` are removed; handle, atomic, and barrier stay!
+    assert res.stats.dead_values == 2u64
+    assert res.hints.omitted_values.contains(dead_add)
+    assert res.hints.omitted_values.contains(tid)
+    assert res.hints.discarded_atomics.contains(atm_old)
+    assert res.stats.discarded_atomics == 1u64
+    assert count_insts(res.shader) == 3u64
+}
+
+test "narrow reads records dead lane mask for cbv and srv and skips uav" {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_cbv(mut sh, 0u32, 0u32, 16u32)
+    add_raw_srv(mut sh, 0u32, 0u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_cb = add_fn(mut sh, "dx.op.cbufferLoadLegacy.i32")
+    let fn_ld = add_fn(mut sh, "dx.op.rawBufferLoad.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c8 = add_u32(mut sh, 8u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let mask15 = add_u8(mut sh, 15u8)
+    let cb_res = add_res(mut sh, .CBuffer(.U32))
+    let cb_x = add_res(mut sh, dxil_parse.UINT)
+    let cb_z = add_res(mut sh, dxil_parse.UINT)
+    let srv_res = add_res(mut sh, .Resource(.U32))
+    let srv_y = add_res(mut sh, dxil_parse.UINT)
+    let uav_res = add_res(mut sh, .Resource(.U32))
+    let uav_x = add_res(mut sh, dxil_parse.UINT)
+    let sum = add_res(mut sh, dxil_parse.UINT)
+
+    let code: Vec<dxil_parse.Inst> = []
+    let hcb = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 2u8, 0u32, 0u32)
+    let hs = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 0u8, 0u32, 0u32)
+    let hu = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 3u64, .Some(cb_res), .Dx { opcode: 59u32, callee: fn_cb }, [hcb, c0]))
+    code.push(mk_inst(0u64, 4u64, .Some(cb_x), .Extract(0u32), [cb_res]))
+    code.push(mk_inst(0u64, 5u64, .Some(cb_z), .Extract(2u32), [cb_res]))
+    code.push(mk_inst(0u64, 6u64, .Some(srv_res), .Dx { opcode: 139u32, callee: fn_ld }, [hs, c0, undef_u32, mask15, c4]))
+    code.push(mk_inst(0u64, 7u64, .Some(srv_y), .Extract(1u32), [srv_res]))
+    code.push(mk_inst(0u64, 8u64, .Some(uav_res), .Dx { opcode: 139u32, callee: fn_ld }, [hu, c0, undef_u32, mask15, c4]))
+    code.push(mk_inst(0u64, 9u64, .Some(uav_x), .Extract(0u32), [uav_res]))
+    code.push(mk_inst(0u64, 10u64, .Some(sum), .Binary { code: 0u32, flags: 0u32 }, [cb_x, cb_z]))
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, hu, c0, sum)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, hu, c4, srv_y)
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, hu, c8, uav_x)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let p = Passes.NONE
+    p.narrow_reads = true
+    let res = optimize_shader(sh, plan, rs, cfg, p)?
+    assert res.hints.load_lanes.get_cloned(cb_res) == .Some(5u32)
+    assert res.hints.load_lanes.get_cloned(srv_res) == .Some(2u32)
+    assert res.hints.load_lanes.get_cloned(uav_res).is_none()
+    assert res.hints.effective_load_lanes(res.plan, cb_res) == 5u32
+    assert res.stats.narrow_reads == 2u64
+}
+
+test "terminal texture writes marks trailing write and rejects barrier after write" {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_tex2d(mut sh, .Uav, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tl = add_fn(mut sh, "dx.op.textureLoad.f32")
+    let fn_ts = add_fn(mut sh, "dx.op.textureStore.f32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let mask15 = add_u8(mut sh, 15u8)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let loaded = add_res(mut sh, .Resource(.F32))
+    let r0 = add_res(mut sh, dxil_parse.FLOAT)
+
+    let code: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    // textureLoad(h, mip/undef, c0, c1, undef, off0..off2)
+    code.push(mk_inst(
+        0u64,
+        1u64,
+        .Some(loaded),
+        .Dx { opcode: 66u32, callee: fn_tl },
+        [h, undef_u32, c0, c0, undef_u32, undef_u32, undef_u32, undef_u32],
+    ))
+    code.push(mk_inst(0u64, 2u64, .Some(r0), .Extract(0u32), [loaded]))
+    code.push(mk_inst(
+        0u64,
+        3u64,
+        .None,
+        .Dx { opcode: 67u32, callee: fn_ts },
+        [h, c0, c0, undef_u32, r0, r0, r0, r0, mask15],
+    ))
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let p = Passes.NONE
+    p.terminal_texture_writes = true
+    let res = optimize_shader(sh, plan, rs, cfg, p)?
+    assert res.hints.is_terminal_write(loc0(3u64))
+    assert res.stats.terminal_texture_writes == 1u64
+
+    // Append a barrier after the store: must no longer be marked terminal.
+    let sh2 = sh.clone()
+    sh2.blocks[0].code.push(mk_inst(0u64, 4u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9]))
+    let (plan2, rs2, cfg2) = plan_strict(sh2)?
+    let res2 = optimize_shader(sh2, plan2, rs2, cfg2, p)?
+    assert !res2.hints.is_terminal_write(loc0(3u64))
+    assert res2.stats.terminal_texture_writes == 0u64
+}
+
+test "disable optimizations skips rewrites while enforcing convergence" {
+    let sh = base_compute(64u32, 1u32, 1u32)
+    sh.disable_optimizations = true
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let dead = add_res(mut sh, dxil_parse.UINT)
+    let code: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 1u64, .Some(dead), .Binary { code: 0u32, flags: 0u32 }, [c1, c1]))
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c0, c1)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let res = optimize_default(sh, plan, rs, cfg)?
+    assert res.stats.rounds == 0u64
+    assert res.stats.total_changes() == 0u64
+    assert res.shader.values[dead].data is .Result
+
+    // Divergent barrier with `disable_optimizations = true` must still be rejected.
+    let bad = base_compute(64u32, 1u32, 1u32)
+    bad.disable_optimizations = true
+    let b_tid_fn = add_fn(mut bad, "dx.op.threadId.i32")
+    let b_bar_fn = add_fn(mut bad, "dx.op.barrier")
+    let bc0 = add_u32(mut bad, 0u32)
+    let bc9 = add_u32(mut bad, 9u32)
+    let tid = add_res(mut bad, dxil_parse.UINT)
+    let cond = add_res(mut bad, dxil_parse.BOOL)
+    bad.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 93u32, callee: b_tid_fn }, [bc0])
+            mk_inst(0u64, 1u64, .Some(cond), .Compare { predicate: 32u32, flags: 0u32 }, [tid, bc0])
+        ]
+        exit: .Branch { cond, yes: 1u64, no: 2u64 }
+    })
+    bad.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: b_bar_fn }, [bc9])]
+        exit: .Jump(2u64)
+    })
+    bad.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    let (bplan, brs, bcfg) = plan_strict(bad)?
+    assert (try optimize_default(bad, bplan, brs, bcfg)) is .Err(.Unsupported(_))
+}
+
+test "fixed point driver honors four round bound" {
+    // Chain 6 diamonds where each round folds one `icmp eq` after the prior
+    // `prune_control_flow` drops the dead arm and merges the pass-through join,
+    // strictly exhausting `MAX_OPT_ROUNDS == 4` with remaining blocks intact.
+    let sh = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let ctrue = add_bool(mut sh, true)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let b0_code: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut b0_code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    b0_code.push(mk_inst(0u64, 1u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    sh.blocks.push(dxil_parse.Block {
+        code: move b0_code
+        exit: .Branch { cond: ctrue, yes: 1u64, no: 2u64 }
+    })
+    let cur_val = c0
+    for stage in 0u64..6u64 {
+        let live_arm = 1u64 + stage * 3u64
+        let dead_arm = live_arm + 1u64
+        let join = live_arm + 2u64
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(join) })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(join) })
+        let phi_v = add_res(mut sh, dxil_parse.UINT)
+        cur_val = phi_v
+        if stage < 5u64 {
+            let cmp_v = add_res(mut sh, dxil_parse.BOOL)
+            sh.blocks.push(dxil_parse.Block {
+                code: [
+                    mk_inst(join, 0u64, .Some(phi_v), .Phi([live_arm, dead_arm]), [c0, tid])
+                    mk_inst(join, 1u64, .Some(cmp_v), .Compare { predicate: 32u32, flags: 0u32 }, [phi_v, c0])
+                ]
+                exit: .Branch { cond: cmp_v, yes: join + 1u64, no: join + 2u64 }
+            })
+        } else {
+            let end_code: Vec<dxil_parse.Inst> = [
+                mk_inst(join, 0u64, .Some(phi_v), .Phi([live_arm, dead_arm]), [c0, tid])
+            ]
+            emit_store_raw_u32(mut sh, mut end_code, join, fn_st, h, c0, cur_val)
+            sh.blocks.push(dxil_parse.Block { code: move end_code, exit: .Return })
+        }
+    }
+    let (plan, rs, cfg) = plan_strict(sh)?
+    let p = Passes.NONE
+    p.simplify = true
+    p.prune_control_flow = true
+    let res = optimize_shader(sh, plan, rs, cfg, p)?
+    assert res.stats.rounds == MAX_OPT_ROUNDS
+    assert res.stats.eliminated_blocks > 0u64
+    assert res.shader.blocks.len() > 1u64
+}
+
+test "guards accepts unobserved undef phi and refines safe observable undef phi" {
+    // 1. Observed scalar undef PHI flowing to table-bound UAV store -> refined with bits = 0.
+    let sh = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c42 = add_u32(mut sh, 42u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    let phi_v = add_res(mut sh, dxil_parse.UINT)
+
+    let b0: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    b0.push(mk_inst(0u64, 1u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    b0.push(mk_inst(0u64, 2u64, .Some(cond), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c0]))
+    sh.blocks.push(dxil_parse.Block { code: move b0, exit: .Branch { cond, yes: 1u64, no: 2u64 } })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(2u64) })
+    let b2: Vec<dxil_parse.Inst> = [
+        mk_inst(2u64, 0u64, .Some(phi_v), .Phi([0u64, 1u64]), [undef_u32, c42])
+    ]
+    emit_store_raw_u32(mut sh, mut b2, 2u64, fn_st, h, c0, phi_v)
+    sh.blocks.push(dxil_parse.Block { code: move b2, exit: .Return })
+
+    // Strict `verify_guards` rejects the unproved edge.
+    assert (try verify_guards(sh)) is .Err(.Unsupported(_))
+
+    // Table-bound root signature makes `store` safe to refine.
+    let rs = dxil_bind.covering_root_signature(sh, 0u32)?
+    let plan = dxil_bind.plan_shader(sh, .Some(rs.clone()), shader_types.CompileOptions.default())?
+    let cfg = plan.config.clone()
+    let res = optimize_default(sh, plan, .Some(rs), cfg)?
+    assert res.stats.refined_phis == 1u64
+    assert res.hints.refined_edges.len() == 1u64
+    assert res.hints.refined_edges[0].phi == phi_v
+    assert res.hints.refined_edges[0].bits == 0u64
+    assert res.hints.refined_edges[0].scalar == .U32
+    // Shared `undef_u32` remains untouched as `.Undef`.
+    assert res.shader.values[undef_u32].data is .Undef
+
+    // 2. Same CFG, but `phi_v` is only observed via `select(cond, phi_v, 0)` -> proved unobserved!
+    let sh_safe = sh.clone()
+    let sel_v = add_res(mut sh_safe, dxil_parse.UINT)
+    let b2s: Vec<dxil_parse.Inst> = [
+        mk_inst(2u64, 0u64, .Some(phi_v), .Phi([0u64, 1u64]), [undef_u32, c42])
+        mk_inst(2u64, 1u64, .Some(sel_v), .Select, [cond, phi_v, c0])
+    ]
+    emit_store_raw_u32(mut sh_safe, mut b2s, 2u64, fn_st, h, c0, sel_v)
+    sh_safe.blocks[2] = dxil_parse.Block { code: move b2s, exit: .Return }
+    assert (try verify_guards(sh_safe)).is_ok()
+    let (ps, rss, cfgs) = plan_strict(sh_safe)?
+    let res_s = optimize_default(sh_safe, ps, rss, cfgs)?
+    assert res_s.stats.refined_phis == 0u64
+    assert res_s.hints.refined_edges.is_empty()
+}
+
+test "guards rejects unsafe undef phi reaching division shift and uninit storage" {
+    // 1. Undef PHI used as `udiv` divisor -> rejected.
+    let sh = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c10 = add_u32(mut sh, 10u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    let phi_v = add_res(mut sh, dxil_parse.UINT)
+    let q = add_res(mut sh, dxil_parse.UINT)
+    let b0: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    b0.push(mk_inst(0u64, 1u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    b0.push(mk_inst(0u64, 2u64, .Some(cond), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c0]))
+    sh.blocks.push(dxil_parse.Block { code: move b0, exit: .Branch { cond, yes: 1u64, no: 2u64 } })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(2u64) })
+    let b2: Vec<dxil_parse.Inst> = [
+        mk_inst(2u64, 0u64, .Some(phi_v), .Phi([0u64, 1u64]), [undef_u32, c10])
+        mk_inst(2u64, 1u64, .Some(q), .Binary { code: 3u32, flags: 0u32 }, [c10, phi_v])
+    ]
+    emit_store_raw_u32(mut sh, mut b2, 2u64, fn_st, h, c0, q)
+    sh.blocks.push(dxil_parse.Block { code: move b2, exit: .Return })
+    let (p1, rs1, cfg1) = plan_strict(sh)?
+    let err1 = try optimize_default(sh, p1, rs1, cfg1)
+    assert err1 is .Err(.Unsupported(_))
+
+    // 2. Undef PHI used as unbounded `shl` count -> rejected.
+    let sh_shl = sh.clone()
+    sh_shl.blocks[2].code[1].op = .Binary { code: 7u32, flags: 0u32 }
+    let (p2, rs2, cfg2) = plan_strict(sh_shl)?
+    assert (try optimize_default(sh_shl, p2, rs2, cfg2)) is .Err(.Unsupported(_))
+
+    // 3. Undef PHI affecting uninitialized private `alloca` load -> rejected.
+    let sh_mem = base_compute(64u32, 1u32, 1u32)
+    add_raw_uav(mut sh_mem, 0u32, 0u32)
+    let m_ch = add_fn(mut sh_mem, "dx.op.createHandle")
+    let m_tid = add_fn(mut sh_mem, "dx.op.threadId.i32")
+    let m_st = add_fn(mut sh_mem, "dx.op.rawBufferStore.i32")
+    let mc0 = add_u32(mut sh_mem, 0u32)
+    let mc1 = add_u32(mut sh_mem, 1u32)
+    let mu = add_val(mut sh_mem, dxil_parse.UINT, .Undef)
+    let slot = add_res(mut sh_mem, .Pointer { space: 0u32, scalar: .Some(.U32) })
+    let mtid = add_res(mut sh_mem, dxil_parse.UINT)
+    let mcond = add_res(mut sh_mem, dxil_parse.BOOL)
+    let mphi = add_res(mut sh_mem, dxil_parse.UINT)
+    let mld = add_res(mut sh_mem, dxil_parse.UINT)
+    let mb0: Vec<dxil_parse.Inst> = []
+    let mh = emit_create_handle(mut sh_mem, mut mb0, 0u64, m_ch, 1u8, 0u32, 0u32)
+    mb0.push(mk_inst(0u64, 1u64, .Some(slot), .Memory(.Alloca { words: 1u32 }), []))
+    mb0.push(mk_inst(0u64, 2u64, .Some(mtid), .Dx { opcode: 93u32, callee: m_tid }, [mc0]))
+    mb0.push(mk_inst(0u64, 3u64, .Some(mcond), .Compare { predicate: 32u32, flags: 0u32 }, [mtid, mc0]))
+    sh_mem.blocks.push(dxil_parse.Block { code: move mb0, exit: .Branch { cond: mcond, yes: 1u64, no: 2u64 } })
+    sh_mem.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .None, .Memory(.Store), [slot, mc1])]
+        exit: .Jump(2u64)
+    })
+    let mb2: Vec<dxil_parse.Inst> = [
+        mk_inst(2u64, 0u64, .Some(mphi), .Phi([0u64, 1u64]), [mu, mc1])
+        mk_inst(2u64, 1u64, .None, .Memory(.Store), [slot, mphi])
+    ]
+    let mcond2 = add_res(mut sh_mem, dxil_parse.BOOL)
+    mb2.push(mk_inst(2u64, 2u64, .Some(mcond2), .Compare { predicate: 32u32, flags: 0u32 }, [mphi, mc0]))
+    sh_mem.blocks.push(dxil_parse.Block { code: move mb2, exit: .Branch { cond: mcond2, yes: 3u64, no: 4u64 } })
+    // Load happens in block 3 without block 0 storing to a 2-word? Use `slot` with 2 words!
+    sh_mem.blocks[0].code[1].op = .Memory(.Alloca { words: 2u32 })
+    let mb3: Vec<dxil_parse.Inst> = [
+        mk_inst(3u64, 0u64, .Some(mld), .Memory(.Load), [slot])
+    ]
+    emit_store_raw_u32(mut sh_mem, mut mb3, 3u64, m_st, mh, mc0, mld)
+    sh_mem.blocks.push(dxil_parse.Block { code: move mb3, exit: .Return })
+    sh_mem.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    let (p3, rs3, cfg3) = plan_strict(sh_mem)?
+    assert (try optimize_default(sh_mem, p3, rs3, cfg3)) is .Err(.Unsupported(_))
+
+    // 4. Shrink `alloca` to 1 word (fully initialized before load in block 3) -> succeeds!
+    let sh_ok = sh_mem.clone()
+    sh_ok.blocks[0].code[1].op = .Memory(.Alloca { words: 1u32 })
+    let (p4, rs4, cfg4) = plan_strict(sh_ok)?
+    assert (try optimize_default(sh_ok, p4, rs4, cfg4)).is_ok()
+}
+
+test "convergence allows uniform compute barrier and rejects divergent barrier" {
+    // 1. Uniform branch on `groupId.x == 0` -> barrier accepted.
+    let sh_ok = base_compute(64u32, 1u32, 1u32)
+    let fn_gid = add_fn(mut sh_ok, "dx.op.groupId.i32")
+    let fn_bar = add_fn(mut sh_ok, "dx.op.barrier")
+    let c0 = add_u32(mut sh_ok, 0u32)
+    let c9 = add_u32(mut sh_ok, 9u32)
+    let gid = add_res(mut sh_ok, dxil_parse.UINT)
+    let cond = add_res(mut sh_ok, dxil_parse.BOOL)
+    sh_ok.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(gid), .Dx { opcode: 94u32, callee: fn_gid }, [c0])
+            mk_inst(0u64, 1u64, .Some(cond), .Compare { predicate: 32u32, flags: 0u32 }, [gid, c0])
+        ]
+        exit: .Branch { cond, yes: 1u64, no: 2u64 }
+    })
+    sh_ok.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])]
+        exit: .Jump(2u64)
+    })
+    sh_ok.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    let (p1, rs1, cfg1) = plan_strict(sh_ok)?
+    assert (try optimize_default(sh_ok, p1, rs1, cfg1)).is_ok()
+
+    // 2. Divergent branch on `threadIdInGroup.x == 0` with `threads.x = 64` -> rejected.
+    let sh_bad = base_compute(64u32, 1u32, 1u32)
+    let b_tid = add_fn(mut sh_bad, "dx.op.threadIdInGroup.i32")
+    let b_bar = add_fn(mut sh_bad, "dx.op.barrier")
+    let bc0 = add_u32(mut sh_bad, 0u32)
+    let bc9 = add_u32(mut sh_bad, 9u32)
+    let tid = add_res(mut sh_bad, dxil_parse.UINT)
+    let bcond = add_res(mut sh_bad, dxil_parse.BOOL)
+    sh_bad.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 95u32, callee: b_tid }, [bc0])
+            mk_inst(0u64, 1u64, .Some(bcond), .Compare { predicate: 32u32, flags: 0u32 }, [tid, bc0])
+        ]
+        exit: .Branch { cond: bcond, yes: 1u64, no: 2u64 }
+    })
+    sh_bad.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: b_bar }, [bc9])]
+        exit: .Jump(2u64)
+    })
+    sh_bad.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    let (p2, rs2, cfg2) = plan_strict(sh_bad)?
+    assert (try optimize_default(sh_bad, p2, rs2, cfg2)) is .Err(.Unsupported(_))
+
+    // 3. Same shader with `threads = [1, 64, 1]`: axis 0 is singleton -> uniform -> accepted!
+    let sh_sing = sh_bad.clone()
+    sh_sing.threads = [1u32, 64u32, 1u32]
+    let (p3, rs3, cfg3) = plan_strict(sh_sing)?
+    assert (try optimize_default(sh_sing, p3, rs3, cfg3)).is_ok()
+}
+
+test "convergence rejects divergent fragment implicit derivative and allows sampleLevel" {
+    assert is_implicit_derivative(60u32)
+    assert is_implicit_derivative(61u32)
+    assert is_implicit_derivative(64u32)
+    assert is_implicit_derivative(83u32)
+    assert is_implicit_derivative(86u32)
+    assert !is_implicit_derivative(62u32)
+    assert !is_implicit_derivative(63u32)
+    assert !is_implicit_derivative(65u32)
+
+    // Build pixel shader branching on varying input `TEXCOORD0.x > 0.0`.
+    let sh = base_pixel(.CenterPerspective)
+    let fn_li = add_fn(mut sh, "dx.op.loadInput.f32")
+    let fn_ddx = add_fn(mut sh, "dx.op.unary.f32")
+    let fn_so = add_fn(mut sh, "dx.op.storeOutput.f32")
+    let c0 = add_u32(mut sh, 0u32)
+    let b0_u8 = add_u8(mut sh, 0u8)
+    let b1_u8 = add_u8(mut sh, 1u8)
+    let b2_u8 = add_u8(mut sh, 2u8)
+    let b3_u8 = add_u8(mut sh, 3u8)
+    let f0 = add_f32_bits(mut sh, 0u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let inp = add_res(mut sh, dxil_parse.FLOAT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    let ddx = add_res(mut sh, dxil_parse.FLOAT)
+    let phi_v = add_res(mut sh, dxil_parse.FLOAT)
+
+    let blk0: Vec<dxil_parse.Inst> = [
+        mk_inst(0u64, 0u64, .Some(inp), .Dx { opcode: 4u32, callee: fn_li }, [c0, c0, b0_u8, undef_u32])
+        mk_inst(0u64, 1u64, .Some(cond), .Compare { predicate: 2u32, flags: 0u32 }, [inp, f0])
+    ]
+    sh.blocks.push(dxil_parse.Block { code: move blk0, exit: .Branch { cond, yes: 1u64, no: 2u64 } })
+    sh.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .Some(ddx), .Dx { opcode: 83u32, callee: fn_ddx }, [inp])]
+        exit: .Jump(2u64)
+    })
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(2u64, 0u64, .Some(phi_v), .Phi([0u64, 1u64]), [f0, ddx])
+            mk_inst(2u64, 1u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b0_u8, phi_v])
+            mk_inst(2u64, 2u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b1_u8, phi_v])
+            mk_inst(2u64, 3u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b2_u8, phi_v])
+            mk_inst(2u64, 4u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b3_u8, phi_v])
+        ]
+        exit: .Return
+    })
+
+    // Smooth varying branch -> `derivCoarseX` rejected with `.Unsupported`.
+    let (p1, rs1, cfg1) = plan_strict(sh)?
+    assert (try optimize_default(sh, p1, rs1, cfg1)) is .Err(.Unsupported(_))
+
+    // Flat varying branch -> quad-uniform -> `derivCoarseX` accepted!
+    let sh_flat = sh.clone()
+    if sh_flat.graphics is .Some(g) {
+        let g2 = g.clone()
+        g2.inputs[0].interpolation = .Flat
+        sh_flat.graphics = .Some(move g2)
+    }
+    let (p2, rs2, cfg2) = plan_strict(sh_flat)?
+    assert (try optimize_default(sh_flat, p2, rs2, cfg2)).is_ok()
+
+    // Explicit-LOD `SampleLevel` (62) inside smooth divergent branch -> accepted!
+    let sh_lvl = base_pixel(.CenterPerspective)
+    add_tex2d(mut sh_lvl, .Srv, 0u32, 0u32)
+    add_sampler(mut sh_lvl, 0u32, 0u32, false)
+    let l_ch = add_fn(mut sh_lvl, "dx.op.createHandle")
+    let l_li = add_fn(mut sh_lvl, "dx.op.loadInput.f32")
+    let l_sl = add_fn(mut sh_lvl, "dx.op.sampleLevel.f32")
+    let l_so = add_fn(mut sh_lvl, "dx.op.storeOutput.f32")
+    let lc0 = add_u32(mut sh_lvl, 0u32)
+    let lb0 = add_u8(mut sh_lvl, 0u8)
+    let lb1 = add_u8(mut sh_lvl, 1u8)
+    let lb2 = add_u8(mut sh_lvl, 2u8)
+    let lb3 = add_u8(mut sh_lvl, 3u8)
+    let lf0 = add_f32_bits(mut sh_lvl, 0u32)
+    let lu = add_val(mut sh_lvl, dxil_parse.UINT, .Undef)
+    let lfu = add_val(mut sh_lvl, dxil_parse.FLOAT, .Undef)
+    let linp = add_res(mut sh_lvl, dxil_parse.FLOAT)
+    let lcond = add_res(mut sh_lvl, dxil_parse.BOOL)
+    let sres = add_res(mut sh_lvl, .Resource(.F32))
+    let sr0 = add_res(mut sh_lvl, dxil_parse.FLOAT)
+    let lphi = add_res(mut sh_lvl, dxil_parse.FLOAT)
+    let lb_code: Vec<dxil_parse.Inst> = []
+    let ht = emit_create_handle(mut sh_lvl, mut lb_code, 0u64, l_ch, 0u8, 0u32, 0u32)
+    let hs = emit_create_handle(mut sh_lvl, mut lb_code, 0u64, l_ch, 3u8, 0u32, 0u32)
+    lb_code.push(mk_inst(0u64, 2u64, .Some(linp), .Dx { opcode: 4u32, callee: l_li }, [lc0, lc0, lb0, lu]))
+    lb_code.push(mk_inst(0u64, 3u64, .Some(lcond), .Compare { predicate: 2u32, flags: 0u32 }, [linp, lf0]))
+    sh_lvl.blocks.push(dxil_parse.Block { code: move lb_code, exit: .Branch { cond: lcond, yes: 1u64, no: 2u64 } })
+    sh_lvl.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(1u64, 0u64, .Some(sres), .Dx { opcode: 62u32, callee: l_sl }, [ht, hs, linp, lf0, lfu, lfu, lu, lu, lu, lf0])
+            mk_inst(1u64, 1u64, .Some(sr0), .Extract(0u32), [sres])
+        ]
+        exit: .Jump(2u64)
+    })
+    sh_lvl.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(2u64, 0u64, .Some(lphi), .Phi([0u64, 1u64]), [lf0, sr0])
+            mk_inst(2u64, 1u64, .None, .Dx { opcode: 5u32, callee: l_so }, [lc0, lc0, lb0, lphi])
+            mk_inst(2u64, 2u64, .None, .Dx { opcode: 5u32, callee: l_so }, [lc0, lc0, lb1, lphi])
+            mk_inst(2u64, 3u64, .None, .Dx { opcode: 5u32, callee: l_so }, [lc0, lc0, lb2, lphi])
+            mk_inst(2u64, 4u64, .None, .Dx { opcode: 5u32, callee: l_so }, [lc0, lc0, lb3, lphi])
+        ]
+        exit: .Return
+    })
+    let (p3, rs3, cfg3) = plan_strict(sh_lvl)?
+    assert (try optimize_default(sh_lvl, p3, rs3, cfg3)).is_ok()
+
+    // Implicit `Sample` (60) inside the same smooth divergent branch -> rejected!
+    let sh_samp = sh_lvl.clone()
+    let l_sp = add_fn(mut sh_samp, "dx.op.sample.f32")
+    let l_clamp = add_val(mut sh_samp, dxil_parse.FLOAT, .Undef)
+    sh_samp.blocks[1].code[0] = mk_inst(
+        1u64,
+        0u64,
+        .Some(sres),
+        .Dx { opcode: 60u32, callee: l_sp },
+        [ht, hs, linp, lf0, lfu, lfu, lu, lu, lu, l_clamp],
+    )
+    let (p4, rs4, cfg4) = plan_strict(sh_samp)?
+    assert (try optimize_default(sh_samp, p4, rs4, cfg4)) is .Err(.Unsupported(_))
+}
+
+test "analyze hints computes narrow reads without rewriting shader" {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_cbv(mut sh, 0u32, 0u32, 16u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_cb = add_fn(mut sh, "dx.op.cbufferLoadLegacy.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let cb = add_res(mut sh, .CBuffer(.U32))
+    let w0 = add_res(mut sh, dxil_parse.UINT)
+    let code: Vec<dxil_parse.Inst> = []
+    let hcb = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 2u8, 0u32, 0u32)
+    let hu = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 2u64, .Some(cb), .Dx { opcode: 59u32, callee: fn_cb }, [hcb, c0]))
+    code.push(mk_inst(0u64, 3u64, .Some(w0), .Extract(0u32), [cb]))
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, hu, c0, w0)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let (plan, _, cfg) = plan_strict(sh)?
+    let hints = analyze_hints(sh, plan, cfg, Passes.DEFAULT)?
+    assert hints.load_lanes.get_cloned(cb) == .Some(1u32)
+}
+
+test "guards rejects non-phi live undef and as3 shared memory and lifetime reset" {
+    // 1. Non-PHI live undef in `Binary` -> rejected by baseline verification.
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let u = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let sum = add_res(mut sh, dxil_parse.UINT)
+    let code: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 1u64, .Some(sum), .Binary { code: 0u32, flags: 0u32 }, [c0, c0]))
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, h, c0, sum)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+    let (plan, rs, cfg) = plan_strict(sh)?
+    sh.blocks[0].code[1].args[1] = u
+    assert (try optimize_default(sh, plan, rs, cfg)) is .Err(.Unsupported(_))
+
+    // 2. Refined undef PHI stored into AS3 TGSM shared global -> rejected as non-private.
+    let sg = base_compute(64u32, 1u32, 1u32)
+    let g_id = add_val(mut sg, .Pointer { space: 3u32, scalar: .Some(.U32) }, .Address { base: 0u64, bytes: 0u32 })
+    sg.globals.insert(g_id, dxil_parse.Global { name: "tgsm", words: 1u32, initial: .None })
+    let g_tid = add_fn(mut sg, "dx.op.threadId.i32")
+    let gc0 = add_u32(mut sg, 0u32)
+    let gc1 = add_u32(mut sg, 1u32)
+    let gu = add_val(mut sg, dxil_parse.UINT, .Undef)
+    let tid = add_res(mut sg, dxil_parse.UINT)
+    let cond = add_res(mut sg, dxil_parse.BOOL)
+    let phi_v = add_res(mut sg, dxil_parse.UINT)
+    sg.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 93u32, callee: g_tid }, [gc0])
+            mk_inst(0u64, 1u64, .Some(cond), .Compare { predicate: 32u32, flags: 0u32 }, [tid, gc0])
+        ]
+        exit: .Branch { cond, yes: 1u64, no: 2u64 }
+    })
+    sg.blocks.push(dxil_parse.Block { code: [], exit: .Jump(2u64) })
+    sg.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(2u64, 0u64, .Some(phi_v), .Phi([0u64, 1u64]), [gu, gc1])
+            mk_inst(2u64, 1u64, .None, .Memory(.Store), [g_id, phi_v])
+        ]
+        exit: .Return
+    })
+    let (gp, grs, gcfg) = plan_strict(sg)?
+    let gerr = try optimize_default(sg, gp, grs, gcfg)
+    assert gerr is .Err(.Unsupported(_))
+
+    // 3. `Lifetime` boundary invalidates an earlier private `alloca` store.
+    let sl = base_compute(1u32, 1u32, 1u32)
+    let slot = add_res(mut sl, .Pointer { space: 0u32, scalar: .Some(.U32) })
+    let slot_u8 = add_res(mut sl, .Pointer { space: 0u32, scalar: .Some(.U8) })
+    let lc0 = add_u32(mut sl, 0u32)
+    let lc4_64 = add_u64(mut sl, 4u64)
+    let loaded = add_res(mut sl, dxil_parse.UINT)
+    sl.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(slot), .Memory(.Alloca { words: 1u32 }), [])
+            mk_inst(0u64, 1u64, .Some(slot_u8), .Memory(.Bitcast), [slot])
+            mk_inst(0u64, 2u64, .None, .Memory(.Store), [slot, lc0])
+            mk_inst(0u64, 3u64, .None, .Memory(.Lifetime), [lc4_64, slot_u8])
+            mk_inst(0u64, 4u64, .Some(loaded), .Memory(.Load), [slot])
+        ]
+        exit: .Return
+    })
+    let (lp, _, _) = plan_strict(sl)?
+    assert (try check_private_initialized(sl, lp, [slot])) is .Err(.Unsupported(_))
+    let _ = loaded
+}
+
+test "narrow reads checks inline root constant bounds and compat terminal writes" {
+    // 1. Inline root constants: 2 words supplied, extracting lane `.z` (word 3) -> Invalid.
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_cbv(mut sh, 0u32, 0u32, 16u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_cb = add_fn(mut sh, "dx.op.cbufferLoadLegacy.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let cb = add_res(mut sh, .CBuffer(.U32))
+    let wz = add_res(mut sh, dxil_parse.UINT)
+    let code: Vec<dxil_parse.Inst> = []
+    let hcb = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 2u8, 0u32, 0u32)
+    let hu = emit_create_handle(mut sh, mut code, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    code.push(mk_inst(0u64, 2u64, .Some(cb), .Dx { opcode: 59u32, callee: fn_cb }, [hcb, c0]))
+    code.push(mk_inst(0u64, 3u64, .Some(wz), .Extract(2u32), [cb]))
+    emit_store_raw_u32(mut sh, mut code, 0u64, fn_st, hu, c0, wz)
+    sh.blocks.push(dxil_parse.Block { code: move code, exit: .Return })
+
+    let rs_small = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        parameters: [
+            dxbc_core.RootParameter {
+                kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 2u32 }
+                visibility: 0u32
+            }
+            dxbc_core.RootParameter {
+                kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                visibility: 0u32
+            }
+        ]
+        static_samplers: []
+        flags: 0u32
+    }
+    let opts = shader_types.CompileOptions.default()
+    let p_small = dxil_bind.plan_shader(sh, .Some(rs_small.clone()), opts)?
+    assert (try optimize_default(sh, p_small, .Some(rs_small), p_small.config)) is .Err(.Invalid(_))
+
+    // 2. `Binding.Root` legacy CBV load is narrowed even under `optimize_none` (mandatory soundness).
+    let rs_root = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        parameters: [
+            dxbc_core.RootParameter {
+                kind: .Descriptor(.Cbv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                visibility: 0u32
+            }
+            dxbc_core.RootParameter {
+                kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                visibility: 0u32
+            }
+        ]
+        static_samplers: []
+        flags: 0u32
+    }
+    let p_root = dxil_bind.plan_shader(sh, .Some(rs_root.clone()), opts)?
+    let r_none = optimize_none(sh, p_root, .Some(rs_root), p_root.config)?
+    assert r_none.hints.load_lanes.get_cloned(cb) == .Some(4u32)
+    assert r_none.stats.narrow_reads == 0u64
+
+    // 3. Compat terminal texture writes: read u0, write u0, read disjoint u1 -> u0 write IS terminal!
+    let ts = base_compute(1u32, 1u32, 1u32)
+    add_tex2d(mut ts, .Uav, 0u32, 0u32)
+    add_tex2d(mut ts, .Uav, 1u32, 1u32)
+    add_raw_uav(mut ts, 2u32, 2u32)
+    let t_ch = add_fn(mut ts, "dx.op.createHandle")
+    let t_tl = add_fn(mut ts, "dx.op.textureLoad.f32")
+    let t_ts = add_fn(mut ts, "dx.op.textureStore.f32")
+    let t_st = add_fn(mut ts, "dx.op.rawBufferStore.f32")
+    let tc0 = add_u32(mut ts, 0u32)
+    let tm15 = add_u8(mut ts, 15u8)
+    let tu = add_val(mut ts, dxil_parse.UINT, .Undef)
+    let ld0 = add_res(mut ts, .Resource(.F32))
+    let x0 = add_res(mut ts, dxil_parse.FLOAT)
+    let ld1 = add_res(mut ts, .Resource(.F32))
+    let x1 = add_res(mut ts, dxil_parse.FLOAT)
+    let tcode: Vec<dxil_parse.Inst> = []
+    let hu0 = emit_create_handle(mut ts, mut tcode, 0u64, t_ch, 1u8, 0u32, 0u32)
+    let hu1 = emit_create_handle(mut ts, mut tcode, 0u64, t_ch, 1u8, 1u32, 1u32)
+    let hu2 = emit_create_handle(mut ts, mut tcode, 0u64, t_ch, 1u8, 2u32, 2u32)
+    tcode.push(mk_inst(0u64, 3u64, .Some(ld0), .Dx { opcode: 66u32, callee: t_tl }, [hu0, tu, tc0, tc0, tu, tu, tu, tu]))
+    tcode.push(mk_inst(0u64, 4u64, .Some(x0), .Extract(0u32), [ld0]))
+    tcode.push(mk_inst(0u64, 5u64, .None, .Dx { opcode: 67u32, callee: t_ts }, [hu0, tc0, tc0, tu, x0, x0, x0, x0, tm15]))
+    tcode.push(mk_inst(0u64, 6u64, .Some(ld1), .Dx { opcode: 66u32, callee: t_tl }, [hu1, tu, tc0, tc0, tu, tu, tu, tu]))
+    tcode.push(mk_inst(0u64, 7u64, .Some(x1), .Extract(0u32), [ld1]))
+    emit_store_raw_f32(mut ts, mut tcode, 0u64, t_st, hu2, tc0, x1)
+    ts.blocks.push(dxil_parse.Block { code: move tcode, exit: .Return })
+
+    // Strict mode: conservative (u1 read follows u0 store) -> NOT marked terminal.
+    let (sp, srs, scfg) = plan_strict(ts)?
+    let sres = optimize_default(ts, sp, srs, scfg)?
+    assert !sres.hints.is_terminal_write(loc0(5u64))
+
+    // Compat mode: disjoint singleton (0, 0) vs (0, 1) -> u0 write IS marked terminal!
+    let (cp, crs, ccfg) = plan_compat(ts)?
+    let cres = optimize_default(ts, cp, crs, ccfg)?
+    assert cres.hints.is_terminal_write(loc0(5u64))
+}
+
+test "convergence allows nonsync fence and rejects infinite loop barrier" {
+    // 1. Non-sync device UAV fence (`barrier(2)`) inside divergent branch -> accepted!
+    let sh = base_compute(64u32, 1u32, 1u32)
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c2 = add_u32(mut sh, 2u32)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0])
+            mk_inst(0u64, 1u64, .Some(cond), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c0])
+        ]
+        exit: .Branch { cond, yes: 1u64, no: 2u64 }
+    })
+    sh.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c2])]
+        exit: .Jump(2u64)
+    })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    let (p1, rs1, cfg1) = plan_strict(sh)?
+    assert (try optimize_default(sh, p1, rs1, cfg1)).is_ok()
+
+    // 2. Sync barrier inside infinite loop (no exit path) -> rejected with `.Unsupported`.
+    let inf = base_compute(64u32, 1u32, 1u32)
+    let i_bar = add_fn(mut inf, "dx.op.barrier")
+    let ic9 = add_u32(mut inf, 9u32)
+    inf.blocks.push(dxil_parse.Block { code: [], exit: .Jump(1u64) })
+    inf.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: i_bar }, [ic9])]
+        exit: .Jump(1u64)
+    })
+    let (p2, rs2, cfg2) = plan_strict(inf)?
+    assert (try optimize_default(inf, p2, rs2, cfg2)) is .Err(.Unsupported(_))
+}
