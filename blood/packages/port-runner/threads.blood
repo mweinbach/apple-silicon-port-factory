@@ -1806,8 +1806,8 @@ priv fn run_worker_task(
         let _ = (try port_guest_mem.vm_free(stack_region, total_stack)).is_ok()
     }
 
-    let (jit_enabled, aot_only, aot_enabled, verbose, trace_gpu) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.jit_enabled, m.aot_only, m.aot_enabled, m.verbose, m.trace_gpu)
+    let (jit_enabled, use_lse2, aot_only, aot_enabled, verbose, trace_gpu) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        (m.jit_enabled, m.jit_lse2, m.aot_only, m.aot_enabled, m.verbose, m.trace_gpu)
     }
     provide {
         RunnerRuntimeClock,
@@ -1825,19 +1825,25 @@ priv fn run_worker_task(
                 .Thread { .. } => (2048u32, 32768u64)
                 _ => (1024u32, 4096u64)
             }
-            let w_jit = make_runner_jit_state(aot_only, ic_cap)
+            let w_jit = make_runner_jit_state(aot_only, ic_cap, use_lse2)
             if aot_only {
                 w_jit.set_aot_only(true)
             }
             if aot_enabled {
                 w_jit.set_aot_table(h.aot_table.share())
             }
+            let (ft_enabled, ft_synced) = if !aot_only {
+                configure_runner_jit_fast_thunks(h, w_jit)
+            } else {
+                (false, 0u64)
+            }
             let w_obs = w_jit.share()
-            defer w_obs.destroy()
-            let fallback_interp = provide { x86_jit_exec.JitRunnerLive(move w_jit) } {
+            defer w_obs.release()
+            let w_obs_arg = w_obs.share()
+            let fallback_interp = provide { x86_jit_exec.JitRunnerLiveTrapped(move w_jit), RunnerJitObsLive(move w_obs_arg) } {
                 match (try make_runner_jit_engine(h, teb_va, decode_cap)) {
                     .Ok(eng) => {
-                        put_jit_engine(h, move eng)
+                        put_jit_engine(h, move eng, ft_enabled, ft_synced)
                         defer destroy_jit_engine(h)
                         run_worker_body(h, msg, stack_base, teb_va)
                         if verbose || trace_gpu {
@@ -1855,12 +1861,12 @@ priv fn run_worker_task(
                 }
             }
             if fallback_interp {
-                provide { x86_exec.JitRunner.Disabled } {
+                provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
                     run_worker_body(h, msg, stack_base, teb_va)
                 }
             }
         } else {
-            provide { x86_exec.JitRunner.Disabled } {
+            provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
                 run_worker_body(h, msg, stack_base, teb_va)
             }
         }

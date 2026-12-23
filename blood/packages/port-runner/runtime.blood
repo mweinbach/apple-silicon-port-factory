@@ -102,6 +102,7 @@ pub shareable extern service RunnerSyms {
 pub bundle RunnerHostServices = {
     port_guest_mem.GuestMemSys,
     port_signals.SignalSyms,
+    x86_jit_exec.JitExecSyms,
     x86_eh.EhCallbackSyms,
     RunnerSyms,
     std.sys.Fs,
@@ -118,6 +119,42 @@ pub bundle RunnerHostServices = {
     win32_window.WindowAppkitFfi,
 }
 
+/// Per-thread observer/control service wrapping the active thread's shared
+/// `x86_jit_exec.JitExecState` handle so `run_guest_call_jit` can retrieve
+/// `JitHwFault` records and sync fast-thunk registrations / TLS masks without
+/// touching `h.meta` or `h.jit_engines` or using global state.
+priv service RunnerJitObs default RunnerJitObsNone {
+    fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault>
+    fn set_fast_thunk_tls_mask(mask: u64)
+    fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind)
+}
+
+priv layer RunnerJitObsNone: RunnerJitObs {
+    fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
+    fn set_fast_thunk_tls_mask(_mask: u64) {}
+    fn register_fast_thunk(_guest_va: u64, _kind: x86_jit.FastThunkKind) {}
+}
+
+priv fn destroy_jit_obs(move st: x86_jit_exec.JitExecState) {
+    st.destroy()
+}
+
+priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState): RunnerJitObs {
+    defer destroy_jit_obs(move st)
+
+    fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> {
+        x86_jit_exec.take_last_hw_fault(st)
+    }
+
+    fn set_fast_thunk_tls_mask(mask: u64) {
+        st.set_fast_thunk_tls_mask(mask)
+    }
+
+    fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind) {
+        st.register_fast_thunk(guest_va, kind)
+    }
+}
+
 /// Non-recursive Win32 and execution service layers provided once per guest run.
 priv bundle RunnerBaseLayers = {
     win32_abi_core.RuntimeClock,
@@ -130,6 +167,7 @@ priv bundle RunnerBaseLayers = {
     win32_com_shell.ComRegistry,
     x86_eh.ChainHooks,
     x86_exec.JitRunner,
+    RunnerJitObs,
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +747,10 @@ priv struct SharedMeta {
     verbose: bool
     fail_on_unimpl_op: bool
     jit_enabled: bool
+    jit_lse2: bool
+    fast_thunks_enabled: bool
+    guest_pid: u32
+    fast_thunk_entries: Vec<(u64, x86_jit.FastThunkKind)>
     aot_enabled: bool
     aot_only: bool
     aot_mode: u8
@@ -801,6 +843,9 @@ priv struct RunnerJitSlot {
     d3d12_synced: u64
     last_decode_code_gen: u64
     teb_tls_registered: u64
+    fast_thunks_enabled: bool
+    fast_thunk_synced: u64
+    fast_thunk_tls_mask_synced: u64
 }
 
 priv linear struct RunnerHandle {
@@ -1479,6 +1524,9 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
             if !meta.thunk_map.contains(pair.0) {
                 meta.hook_vas.push(pair.0)
                 meta.hook_dirty = true
+                if fast_thunk_kind_for_target(pair.1) is .Some(ftk) {
+                    meta.fast_thunk_entries.push((pair.0, ftk))
+                }
                 if band_slot(pair.1, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
                     let kid32 = kid.to_u32()
                     if is_fast_leaf_k32_id(kid32) {
@@ -4427,6 +4475,19 @@ priv fn intern_wine_stub_cstr(
     }
 }
 
+priv fn strip_ascii_dll_suffix(name: str) -> str {
+    let n = name.len()
+    if n >= 4u64
+        && name.byte(n - 4u64) == '.'
+        && (name.byte(n - 3u64) | 0x20u8) == 'd'
+        && (name.byte(n - 2u64) | 0x20u8) == 'l'
+        && (name.byte(n - 1u64) | 0x20u8) == 'l'
+    {
+        return name[0u64..n - 4u64].clone()
+    }
+    name.clone()
+}
+
 priv fn dispatch_wine_stub_exception(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -4450,7 +4511,8 @@ priv fn dispatch_wine_stub_exception(
     let exc_addr: u64 = 0u64
     match move info_opt {
         .Some(info) => {
-            args[0] = intern_wine_stub_cstr(h, info.module)
+            let mod_label = if info.syscall { strip_ascii_dll_suffix(info.module) } else { info.module.clone() }
+            args[0] = intern_wine_stub_cstr(h, mod_label)
             args[1] = match info.key {
                 .Name(n) => intern_wine_stub_cstr(h, n)
                 .Ordinal(ord) => ord.to_u64()
@@ -4877,7 +4939,12 @@ priv fn put_jit_slot(h: RunnerHandle, move slot: RunnerJitSlot) needs { port_gue
     let _ = std.sync.Mutex.into_inner(move staged)
 }
 
-priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { port_guest_mem.GuestMemSys } {
+priv fn put_jit_engine(
+    h: RunnerHandle,
+    move eng: x86_exec.ExecEngine,
+    fast_thunks_enabled: bool,
+    fast_thunk_synced: u64,
+) needs { port_guest_mem.GuestMemSys } {
     put_jit_slot(h, RunnerJitSlot {
         eng: move eng
         leaf_k32: Map.new()
@@ -4888,16 +4955,172 @@ priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { p
         d3d12_synced: 0u64
         last_decode_code_gen: win32_ntdll.code_gen()
         teb_tls_registered: 0u64
+        fast_thunks_enabled
+        fast_thunk_synced
+        fast_thunk_tls_mask_synced: 0u64
     })
+}
+
+priv fn host_has_lse2_tso() -> bool needs { port_guest_mem.GuestMemSys } {
+    let feats = port_guest_mem.cpu_features()
+    (feats & port_guest_mem.CPU_FEAT_LSE2) != 0u32
+        && (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
+}
+
+/// Resolve whether offline `--prewarm-aot` emits `FEAT_LRCPC2`/`LSE2` 1-instruction
+/// `ldapur`/`stlur` TSO accesses. Stays opt-in (`PORT_JIT_LSE2=1`, default `false`)
+/// until `port-guest-mem` (`aspf_sig_emulate_lse2_align`) adds `MAP_JIT` in-place
+/// LSE2 self-patching (matching `crates/port-loader/src/signals.rs`) to avoid
+/// repeated `SIGBUS` `DFSC == 0x21` trap storms on hot unaligned cross-16B loads.
+priv fn resolve_prewarm_lse2(env_override: Option<bool>) -> bool needs { port_guest_mem.GuestMemSys } {
+    match env_override {
+        .Some(true) => host_has_lse2_tso()
+        _ => false
+    }
+}
+
+/// Resolve whether runtime JIT/AOT enables `lse2_tso`. Stays opt-in
+/// (`PORT_JIT_LSE2=1`, default `false`) until `port-guest-mem` adds `MAP_JIT`
+/// in-place LSE2 self-patching, and always requires `LSE2 + LRCPC2` plus an
+/// installed `port_signals` handler.
+priv fn resolve_runner_lse2(env_override: Option<bool>) -> bool needs { port_guest_mem.GuestMemSys } {
+    match env_override {
+        .Some(true) => host_has_lse2_tso() && port_signals.is_installed()
+        _ => false
+    }
+}
+
+priv fn fast_thunk_kind_for_k32(id: u32) -> Option<x86_jit.FastThunkKind> {
+    match id {
+        win32_kernel32.EXP_GET_CURRENT_THREAD_ID => .Some(.GetCurrentThreadId)
+        win32_kernel32.EXP_GET_CURRENT_PROCESS_ID => .Some(.GetCurrentProcessId)
+        win32_kernel32.EXP_GET_LAST_ERROR => .Some(.GetLastError)
+        win32_kernel32.EXP_SET_LAST_ERROR => .Some(.SetLastError)
+        win32_kernel32.EXP_TLS_GET_VALUE => .Some(.TlsGetValue)
+        win32_kernel32.EXP_TLS_SET_VALUE => .Some(.TlsSetValue)
+        win32_kernel32.EXP_QUERY_PERF_COUNTER => .Some(.QueryPerformanceCounter)
+        win32_kernel32.EXP_QUERY_PERF_FREQUENCY => .Some(.QueryPerformanceFrequency)
+        win32_kernel32.EXP_GET_TICK_COUNT64 => .Some(.GetTickCount64)
+        win32_kernel32.EXP_ENTER_CRITSEC => .Some(.EnterCriticalSection)
+        win32_kernel32.EXP_LEAVE_CRITSEC => .Some(.LeaveCriticalSection)
+        win32_kernel32.EXP_TRY_ENTER_CRITSEC => .Some(.TryEnterCriticalSection)
+        win32_kernel32.EXP_ACQUIRE_SRW_EXCL => .Some(.AcquireSRWLockExclusive)
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL => .Some(.TryAcquireSRWLockExclusive)
+        win32_kernel32.EXP_RELEASE_SRW_EXCL => .Some(.ReleaseSRWLockExclusive)
+        win32_kernel32.EXP_ACQUIRE_SRW_SHARED => .Some(.AcquireSRWLockShared)
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED => .Some(.TryAcquireSRWLockShared)
+        win32_kernel32.EXP_RELEASE_SRW_SHARED => .Some(.ReleaseSRWLockShared)
+        win32_kernel32.EXP_SWITCH_TO_THREAD => .Some(.SwitchToThread)
+        _ => .None
+    }
+}
+
+/// Only map `ntdll` exports whose return-value ABI matches `x86_jit.FastThunkKind`
+/// exactly (`RtlEnterCriticalSection`, `RtlLeaveCriticalSection`, and
+/// `NtYieldExecution` return `NTSTATUS`, whereas the `void`/`BOOL` fast thunks
+/// leave `RAX` untouched or return `1`).
+priv fn fast_thunk_kind_for_ntdll(id: u32) -> Option<x86_jit.FastThunkKind> {
+    match id {
+        win32_ntdll.EXP_RTL_TRY_ENTER_CRITSEC => .Some(.TryEnterCriticalSection)
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_EXCL => .Some(.AcquireSRWLockExclusive)
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL => .Some(.TryAcquireSRWLockExclusive)
+        win32_ntdll.EXP_RTL_RELEASE_SRW_EXCL => .Some(.ReleaseSRWLockExclusive)
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_SHARED => .Some(.AcquireSRWLockShared)
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_SHARED => .Some(.TryAcquireSRWLockShared)
+        win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED => .Some(.ReleaseSRWLockShared)
+        _ => .None
+    }
+}
+
+priv fn fast_thunk_kind_for_target(target_va: u64) -> Option<x86_jit.FastThunkKind> {
+    if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+        return fast_thunk_kind_for_k32(kid.to_u32())
+    }
+    if band_slot(target_va, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()) is .Some(nid) {
+        return fast_thunk_kind_for_ntdll(nid.to_u32())
+    }
+    .None
+}
+
+priv fn configure_runner_jit_fast_thunks(
+    h: RunnerHandle,
+    st: x86_jit_exec.JitExecState,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let (enabled, pid, entries) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !m.fast_thunks_enabled {
+            return (false, 0u32, Vec<(u64, x86_jit.FastThunkKind)>.new())
+        }
+        (true, m.guest_pid, m.fast_thunk_entries.clone())
+    }
+    if !enabled {
+        return (false, 0u64)
+    }
+    st.set_fast_thunk_pid(pid)
+    let raw_freq = port_guest_mem.cntfrq()
+    st.set_fast_thunk_qpc_freq(if raw_freq == 0u64 { 1u64 } else { raw_freq })
+    // Keep TLS mask at 0 until the thread's TEB is registered with `win32_kernel32`
+    // (`teb_tls_registered == teb`) so `TlsFree`/`TlsAlloc` reuse clears its slots.
+    st.set_fast_thunk_tls_mask(0u64)
+    let k32_ids: [u32; 19] = [
+        win32_kernel32.EXP_GET_CURRENT_THREAD_ID,
+        win32_kernel32.EXP_GET_CURRENT_PROCESS_ID,
+        win32_kernel32.EXP_GET_LAST_ERROR,
+        win32_kernel32.EXP_SET_LAST_ERROR,
+        win32_kernel32.EXP_TLS_GET_VALUE,
+        win32_kernel32.EXP_TLS_SET_VALUE,
+        win32_kernel32.EXP_QUERY_PERF_COUNTER,
+        win32_kernel32.EXP_QUERY_PERF_FREQUENCY,
+        win32_kernel32.EXP_GET_TICK_COUNT64,
+        win32_kernel32.EXP_ENTER_CRITSEC,
+        win32_kernel32.EXP_LEAVE_CRITSEC,
+        win32_kernel32.EXP_TRY_ENTER_CRITSEC,
+        win32_kernel32.EXP_ACQUIRE_SRW_EXCL,
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL,
+        win32_kernel32.EXP_RELEASE_SRW_EXCL,
+        win32_kernel32.EXP_ACQUIRE_SRW_SHARED,
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED,
+        win32_kernel32.EXP_RELEASE_SRW_SHARED,
+        win32_kernel32.EXP_SWITCH_TO_THREAD,
+    ]
+    for id in k32_ids {
+        if fast_thunk_kind_for_k32(id) is .Some(kind) {
+            st.register_fast_thunk(BAND_KERNEL32_BASE + id.to_u64() * BAND_STRIDE, kind)
+        }
+    }
+    let nt_ids: [u32; 7] = [
+        win32_ntdll.EXP_RTL_TRY_ENTER_CRITSEC,
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_EXCL,
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL,
+        win32_ntdll.EXP_RTL_RELEASE_SRW_EXCL,
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_SHARED,
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_SHARED,
+        win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED,
+    ]
+    for id in nt_ids {
+        if fast_thunk_kind_for_ntdll(id) is .Some(kind) {
+            st.register_fast_thunk(BAND_NTDLL_BASE + id.to_u64() * BAND_STRIDE, kind)
+        }
+    }
+    let n = entries.len()
+    for pair in entries {
+        st.register_fast_thunk(pair.0, pair.1)
+    }
+    (true, n)
 }
 
 priv fn make_runner_jit_state(
     aot_only: bool,
     ic_cap: u32,
+    use_lse2: bool,
 ) -> x86_jit_exec.JitExecState needs { port_guest_mem.GuestMemSys } {
+    let feats = port_guest_mem.cpu_features()
+    let eff_lse2 = use_lse2
+        && (feats & port_guest_mem.CPU_FEAT_LSE2) != 0u32
+        && (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
     let run_cfg = x86_jit.JitRunConfig.default()
-    run_cfg.opts = x86_aot_cache.runner_aot_jit_opts()
-    let has_afp = (port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_AFP) != 0u32
+    run_cfg.opts = x86_aot_cache.runner_aot_jit_opts_with_lse2(eff_lse2)
+    run_cfg.opts.cpu_feats = feats
+    let has_afp = (feats & port_guest_mem.CPU_FEAT_AFP) != 0u32
     let cfg = x86_jit_exec.JitExecConfig {
         run: run_cfg
         chaining: .Enabled
@@ -4908,6 +5131,11 @@ priv fn make_runner_jit_state(
     }
     let st = x86_jit_exec.JitExecState.with_exec_config(cfg)
     st.set_has_afp(has_afp)
+    st.set_cpu_feats(feats)
+    st.set_lse2_tso(eff_lse2)
+    // Default `fast_thunk_tls_mask` in `x86-jit-exec` is `u64::MAX`; start at 0
+    // so unallocated or unregistered-TEB slots always bail to the host.
+    st.set_fast_thunk_tls_mask(0u64)
     st
 }
 
@@ -5030,16 +5258,17 @@ priv fn handle_host_call_result(
 }
 
 /// Execute `entry_rip` under `ExecEngine` in `ExecMode.JitWithFallback` using
-/// the scoped `x86_exec.JitRunner` (`x86_jit_exec.JitRunnerLive`).
+/// the scoped `x86_exec.JitRunner` (`x86_jit_exec.JitRunnerLiveTrapped`).
 ///
 /// The initial entry runs via `ExecEngine.call_guest_jit` (after a fault-trapped
 /// `PROT_NONE` frame probe); subsequent bursts after a `HostCall` or `StepLimit`
 /// resume via `x86_exec.JitRunner.run_burst` so `h.jit_engines` is unlocked across
 /// nested guest callbacks without pushing duplicate Win64 call frames.
-/// Note: because `JitRunnerLive` uses heap-backed `Map` caches, bursts are not
-/// `siglongjmp`-wrapped under `port_signals.with_fault_trap` (explicit
-/// `--no-jit` / `--interp` / `PORT_JIT=0` selects the `with_fault_trap` interpreter
-/// path with fault-accurate `Cpu` flushing and hardware signal SEH dispatch).
+/// Synchronous hardware faults inside JIT/AOT bursts or the trapped cold-path
+/// interpreter are caught by `JitRunnerLiveTrapped` (flushing pinned GPRs,
+/// `XMM0..15`, live `NZCV`, and exact `guest_rip`) and routed via
+/// `handle_guest_hw_fault` (matching the interpreter loop's `PAGE_GUARD`,
+/// `MEM_WRITE_WATCH`, subpage emulation, and SEH/VEH dispatch).
 /// Host CPUID feature bits honestly supported end-to-end by `x86-decode-ext`
 /// and `x86-avx` (`CRC32` -> SSE 4.2 leaf 1 ECX bit 20). `SHA1`/`SHA256` and
 /// 256-bit VEX `VAES`/`VPCLMULQDQ` remain unadvertised until implemented.
@@ -5756,9 +5985,13 @@ priv fn run_guest_call_jit(
     let entered = false
     let init_args_opt: Option<x86_exec.GuestArgs> = .Some(move args)
     let avx_addr = x87_addr + (BP_OFF_AVX512 - BP_OFF_X87)
+    let subpage_tmp = x87_addr + (BP_OFF_SUBPAGE_TMP - BP_OFF_X87)
+    let ps = host_page_bytes()
     let verbose_mode = meta_is_verbose(h)
     let pending_steps: u64 = 0u64
     let pending_calls: u64 = 0u64
+    let last_fault_rip: u64 = 0u64
+    let consec_faults: u32 = 0u32
     let held_slot: Option<RunnerJitSlot> = .None
     defer {
         if pending_steps > 0u64 || pending_calls > 0u64 {
@@ -5794,7 +6027,7 @@ priv fn run_guest_call_jit(
         }
         let now_ns = std.sys.Clock.now()
         let cur_rsp = cpu.gpr[x86_cpu.GPR_RSP]
-        let (burst_cap, tripped, hook_delta, k32_total, crt_total, d3d_total, kuser_refresh) = {
+        let (burst_cap, tripped, hook_delta, k32_total, crt_total, d3d_total, ft_total, kuser_refresh) = {
             let os_tid = port_guest_mem.thr_self_id()
             let jtid = if os_tid == 0u64 { 1u64 } else { os_tid }
             std.sync.Shared.with_mutex(h.meta) { mut m =>
@@ -5828,7 +6061,7 @@ priv fn run_guest_call_jit(
                 } else {
                     .None
                 }
-                (cap, tr, delta, m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), kr)
+                (cap, tr, delta, m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), m.fast_thunk_entries.len(), kr)
             }
         }
         if kuser_refresh is .Some((kva, bns)) {
@@ -5917,6 +6150,33 @@ priv fn run_guest_call_jit(
                 jslot.d3d12_synced += 1u64
             }
         }
+        if jslot.fast_thunks_enabled {
+            if jslot.fast_thunk_synced < ft_total {
+                let need_ft = jslot.fast_thunk_synced
+                let ft_delta: Vec<(u64, x86_jit.FastThunkKind)> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    let out: Vec<(u64, x86_jit.FastThunkKind)> = Vec.with_capacity(m.fast_thunk_entries.len() - need_ft)
+                    let i = need_ft
+                    while i < m.fast_thunk_entries.len() {
+                        out.push(m.fast_thunk_entries[i])
+                        i += 1u64
+                    }
+                    out
+                }
+                for pair in ft_delta {
+                    RunnerJitObs.register_fast_thunk(pair.0, pair.1)
+                    jslot.fast_thunk_synced += 1u64
+                }
+            }
+            let want_tls_mask: u64 = if jslot.teb_tls_registered == teb {
+                std.sync.Shared.with(h.tls_alloc_mask_lo) { a => a.load(.Acquire) }
+            } else {
+                0u64
+            }
+            if want_tls_mask != jslot.fast_thunk_tls_mask_synced {
+                RunnerJitObs.set_fast_thunk_tls_mask(want_tls_mask)
+                jslot.fast_thunk_tls_mask_synced = want_tls_mask
+            }
+        }
 
         if !entered {
             entered = true
@@ -5940,10 +6200,12 @@ priv fn run_guest_call_jit(
                 }
                 .Ok(.StepLimit { steps, .. }) => {
                     record_runner_steps(h, steps)
+                    if steps > 0u64 { consec_faults = 0u32 }
                     continue
                 }
                 .Ok(.Exited { code, steps }) => {
                     record_runner_steps(h, steps)
+                    if steps > 0u64 { consec_faults = 0u32 }
                     if code == JIT_HOST_CALL_STOP_CODE && hc_opt is .Some(hc) {
                         if std.mem.take(mut held_slot) is .Some(s) {
                             put_jit_slot(h, move s)
@@ -5992,18 +6254,61 @@ priv fn run_guest_call_jit(
                 }
                 .Ok(.Breakpoint { rip, steps }) => {
                     record_runner_steps(h, steps)
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    let ea: [u64; 15] = [0u64; 15]
+                    match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_BREAKPOINT, 0u32, 1u32, ea, orig_rsp, sentinel, false) {
+                        .Resumed => continue
+                        .Done(r) => return r
+                        .Unhandled => {}
+                    }
                     let sym = symbolize_addr(h, rip)
                     emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
                 }
                 .Ok(.Ud2 { rip, steps }) => {
                     record_runner_steps(h, steps)
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    let ea: [u64; 15] = [0u64; 15]
+                    match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                        .Resumed => continue
+                        .Done(r) => return r
+                        .Unhandled => {}
+                    }
                     let sym = symbolize_addr(h, rip)
                     emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
                 }
                 .Ok(.Fault { status, addr, rip, steps }) => {
                     record_runner_steps(h, steps)
+                    if RunnerJitObs.take_hw_fault() is .Some(hw) {
+                        cpu.rip = hw.guest_rip
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let extra_steps: u64 = 0u64
+                        let out_opt = handle_guest_hw_fault(
+                            h, mut cpu, hw.to_fault_info(), hw.is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, runner_cpu_count(h), steps, mut last_fault_rip, mut consec_faults, mut extra_steps,
+                        )
+                        if extra_steps > 0u64 {
+                            record_runner_steps(h, extra_steps)
+                        }
+                        if out_opt is .Some(done) {
+                            return done
+                        }
+                        continue
+                    }
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    let ea: [u64; 15] = [0u64; 15]
+                    let nargs: u32 = if status == port_signals.EXCEPTION_ACCESS_VIOLATION {
+                        ea[0] = if rip == 0u64 && addr == 0u64 { 8u64 } else { 0u64 }
+                        ea[1] = addr
+                        2u32
+                    } else {
+                        0u32
+                    }
+                    match try_dispatch_runtime_exception(h, mut cpu, status, 0u32, nargs, ea, orig_rsp, sentinel, false) {
+                        .Resumed => continue
+                        .Done(r) => return r
+                        .Unhandled => {}
+                    }
                     let sym = symbolize_addr(h, rip)
                     let st_hex = win32_abi_core.format_hex_u64(status.to_u64())
                     let addr_hex = win32_abi_core.format_hex_u64(addr)
@@ -6123,6 +6428,7 @@ priv fn run_guest_call_jit(
                 }
             }
             if pending_steps > 0u64 || pending_calls > 0u64 {
+                if pending_steps > 0u64 { consec_faults = 0u32 }
                 std.sync.Shared.with_mutex(h.meta) { mut m =>
                     if pending_steps > 0u64 { record_runner_steps_locked(h, mut m, pending_steps) }
                     m.host_calls += pending_calls
@@ -6155,6 +6461,21 @@ priv fn run_guest_call_jit(
             }
             .MemFault { rip, err, stats } => {
                 record_runner_steps(h, stats.steps)
+                if RunnerJitObs.take_hw_fault() is .Some(hw) {
+                    cpu.rip = hw.guest_rip
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    let extra_steps: u64 = 0u64
+                    let out_opt = handle_guest_hw_fault(
+                        h, mut cpu, hw.to_fault_info(), hw.is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, jit_cpu_count, stats.steps, mut last_fault_rip, mut consec_faults, mut extra_steps,
+                    )
+                    if extra_steps > 0u64 {
+                        record_runner_steps(h, extra_steps)
+                    }
+                    if out_opt is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
                 let sym = symbolize_addr(h, rip)
                 let rax_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RAX])
                 let rcx_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RCX])
@@ -6171,6 +6492,7 @@ priv fn run_guest_call_jit(
             }
             .Stopped { stop, call_rip, stats } => {
                 record_runner_steps(h, stats.steps)
+                if stats.steps > 0u64 { consec_faults = 0u32 }
                 match stop {
                     .Step | .StepLimit => continue
                     .Returned => {
@@ -6558,6 +6880,97 @@ priv fn try_emulate_subpage_fault(
     .Resumed
 }
 
+/// Route a caught synchronous hardware fault through `win32_ntdll.handle_access_fault`
+/// (`MEM_WRITE_WATCH` resume, `PAGE_GUARD`, subpage alias emulation) and Win64
+/// SEH/VEH dispatch. Returns `.None` when execution should resume at `cpu.rip`,
+/// or `.Some(res)` when the guest call terminates.
+priv fn handle_guest_hw_fault(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    teb: u64,
+    sentinel: u64,
+    orig_rsp: u64,
+    ps: u64,
+    subpage_tmp: u64,
+    burst_cpu_count: u32,
+    ran_steps: u64,
+    mut last_fault_rip: u64,
+    mut consec_faults: u32,
+    mut extra_steps: u64,
+) -> Option<GuestCallResult> needs { RunnerHostServices, RunnerBaseLayers } {
+    if ran_steps > 0u64 || cpu.rip != last_fault_rip {
+        last_fault_rip = cpu.rip
+        consec_faults = 0u32
+    } else {
+        consec_faults += 1u32
+    }
+    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+    if (fault.sig == port_signals.SIGSEGV || fault.sig == port_signals.SIGBUS) && fault.fault_addr != 0u64 {
+        let vm_res: win32_ntdll.FaultResolution = if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
+            let r = win32_ntdll.handle_access_fault(mut nt.vm, fault.fault_addr, is_write)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            r
+        } else {
+            .AccessViolation
+        }
+        match vm_res {
+            .Resume => {
+                if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
+                    return .None
+                }
+            }
+            .GuardPage => {
+                let gp_info: [u64; 15] = [0u64; 15]
+                gp_info[0] = fault.access_kind.to_raw()
+                gp_info[1] = fault.fault_addr
+                let gp_code = win32_abi_core.STATUS_GUARD_PAGE_VIOLATION.cast_unsigned()
+                match try_dispatch_runtime_exception(h, mut cpu, gp_code, 0u32, 2u32, gp_info, orig_rsp, sentinel, false) {
+                    .Resumed => {
+                        consec_faults = 0u32
+                        return .None
+                    }
+                    .Done(r) => return .Some(r)
+                    .Unhandled => {
+                        let sym = symbolize_addr(h, cpu.rip)
+                        let code_hex = win32_abi_core.format_hex_u64(gp_code.to_u64())
+                        emit_stderr_line("FAULT $code_hex guest_rip=$sym (PAGE_GUARD)")
+                        return .Some(.Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" }))
+                    }
+                }
+            }
+            .SubpageEmulate { .. } => {
+                match try_emulate_subpage_fault(
+                    h, mut cpu, fault, is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, burst_cpu_count,
+                ) {
+                    .Resumed => {
+                        extra_steps += 1u64
+                        consec_faults = 0u32
+                        return .None
+                    }
+                    .Done(r) => return .Some(r)
+                    .Unhandled => {}
+                }
+            }
+            .AccessViolation => {}
+        }
+    }
+    let rec = eh_fault_record_from_signal(fault, cpu.rip)
+    if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
+        match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp, sentinel, false) {
+            .Resumed => return .None
+            .Done(r) => return .Some(r)
+            .Unhandled => {}
+        }
+    }
+    let desc = port_signals.format_fault(fault)
+    let sym = symbolize_addr(h, cpu.rip)
+    let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
+    emit_stderr_line("FAULT $code_hex guest_rip=$sym host=[$desc]")
+    .Some(.Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" }))
+}
+
 priv fn run_guest_call(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -6807,76 +7220,12 @@ priv fn run_guest_call(
                 let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
                 let ran_steps = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS)
                 pending_steps += ran_steps
-                if ran_steps > 0u64 || cpu.rip != last_fault_rip {
-                    last_fault_rip = cpu.rip
-                    consec_faults = 0u32
-                } else {
-                    consec_faults += 1u32
+                if handle_guest_hw_fault(
+                    h, mut cpu, fault, fault.access_kind == .Write, teb, sentinel, orig_rsp, ps, page.0 + BP_OFF_SUBPAGE_TMP, burst_cpu_count, ran_steps, mut last_fault_rip, mut consec_faults, mut pending_steps,
+                ) is .Some(done) {
+                    return done
                 }
-                set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
-                if (fault.sig == port_signals.SIGSEGV || fault.sig == port_signals.SIGBUS) && fault.fault_addr != 0u64 {
-                    let is_write = fault.access_kind == .Write
-                    let vm_res: win32_ntdll.FaultResolution = if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
-                        let r = win32_ntdll.handle_access_fault(mut nt.vm, fault.fault_addr, is_write)
-                        put_slot_mt(h, SLOT_NT, h.nt, move nt)
-                        r
-                    } else {
-                        .AccessViolation
-                    }
-                    match vm_res {
-                        .Resume => {
-                            if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
-                                continue
-                            }
-                        }
-                        .GuardPage => {
-                            let gp_info: [u64; 15] = [0u64; 15]
-                            gp_info[0] = fault.access_kind.to_raw()
-                            gp_info[1] = fault.fault_addr
-                            let gp_code = win32_abi_core.STATUS_GUARD_PAGE_VIOLATION.cast_unsigned()
-                            match try_dispatch_runtime_exception(h, mut cpu, gp_code, 0u32, 2u32, gp_info, orig_rsp, sentinel, false) {
-                                .Resumed => {
-                                    consec_faults = 0u32
-                                    continue
-                                }
-                                .Done(r) => return r
-                                .Unhandled => {
-                                    let sym = symbolize_addr(h, cpu.rip)
-                                    let code_hex = win32_abi_core.format_hex_u64(gp_code.to_u64())
-                                    emit_stderr_line("FAULT $code_hex guest_rip=$sym (PAGE_GUARD)")
-                                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" })
-                                }
-                            }
-                        }
-                        .SubpageEmulate { .. } => {
-                            match try_emulate_subpage_fault(
-                                h, mut cpu, fault, is_write, teb, sentinel, orig_rsp, ps, page.0 + BP_OFF_SUBPAGE_TMP, burst_cpu_count,
-                            ) {
-                                .Resumed => {
-                                    pending_steps += 1u64
-                                    consec_faults = 0u32
-                                    continue
-                                }
-                                .Done(r) => return r
-                                .Unhandled => {}
-                            }
-                        }
-                        .AccessViolation => {}
-                    }
-                }
-                let rec = eh_fault_record_from_signal(fault, cpu.rip)
-                if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
-                    match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp, sentinel, false) {
-                        .Resumed => continue
-                        .Done(r) => return r
-                        .Unhandled => {}
-                    }
-                }
-                let desc = port_signals.format_fault(fault)
-                let sym = symbolize_addr(h, cpu.rip)
-                let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
-                emit_stderr_line("FAULT $code_hex guest_rip=$sym host=[$desc]")
-                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" })
+                continue
             }
             .Ok(.Ok(_)) => {}
         }
@@ -7038,6 +7387,10 @@ priv fn make_empty_meta(
         verbose
         fail_on_unimpl_op
         jit_enabled
+        jit_lse2: false
+        fast_thunks_enabled: false
+        guest_pid: 0u32
+        fast_thunk_entries: []
         aot_enabled: false
         aot_only: false
         aot_mode: 0u8
@@ -7142,19 +7495,29 @@ priv fn run_main_guest_body(
         RunnerChainHooks(handle.share()),
     } {
         if jit_enabled || aot_only {
-            let jit_state = make_runner_jit_state(aot_only, 2048u32)
+            let use_lse2 = std.sync.Shared.with_mutex(handle.meta) { mut m => m.jit_lse2 }
+            let jit_state = make_runner_jit_state(aot_only, 2048u32, use_lse2)
             if aot_only {
                 jit_state.set_aot_only(true)
             }
             if aot_enabled {
                 jit_state.set_aot_table(handle.aot_table.share())
             }
+            let (ft_enabled, ft_synced) = if !aot_only {
+                configure_runner_jit_fast_thunks(handle, jit_state)
+            } else {
+                (false, 0u64)
+            }
             let jit_obs = jit_state.share()
-            defer jit_obs.destroy()
-            provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
+            defer jit_obs.release()
+            let jit_obs_arg = jit_obs.share()
+            provide {
+                x86_jit_exec.JitRunnerLiveTrapped(move jit_state),
+                RunnerJitObsLive(move jit_obs_arg),
+            } {
                 match (try make_runner_jit_engine(handle, teb_va, 65536u64)) {
                     .Ok(eng) => {
-                        put_jit_engine(handle, move eng)
+                        put_jit_engine(handle, move eng, ft_enabled, ft_synced)
                         defer destroy_jit_engine(handle)
                         let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
                         if verbose || meta_trace_gpu(handle) {
@@ -7174,7 +7537,7 @@ priv fn run_main_guest_body(
                 }
             }
         } else {
-            provide { x86_exec.JitRunner.Disabled } {
+            provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
                 execute_mapped_guest(handle, teb_va, stack_base, entry_va)
             }
         }
@@ -7272,6 +7635,7 @@ priv fn maybe_reexec_preferred_base(
 
 priv fn resolve_effective_cpu_count(
     host_logical: u32,
+    host_pcores: u32,
     env: RunnerEnv,
     cpu_cfg: Option<port_manifest.manifest.CpuManifestConfig>,
 ) -> u32 {
@@ -7295,8 +7659,7 @@ priv fn resolve_effective_cpu_count(
     }
     let selected = match mode_opt {
         .Some(.All) | .None => base
-        // `port-guest-mem` does not yet expose `hw.perflevel0.logicalcpu`; fall back to `host_logical`.
-        .Some(.PCores) => base
+        .Some(.PCores) => if host_pcores > 0u32 { std.num.clamp(host_pcores, 1u32, 64u32) } else { base }
         .Some(.Cap) => match max_cores_opt {
             .Some(cap) => std.num.min(base, std.num.clamp(cap, 1u32, 64u32))
             .None => base
@@ -7503,7 +7866,8 @@ pub fn run_config(
         .Some(t) => .Some(t.manifest.cpu)
         .None => .None
     }
-    let eff_cpus = resolve_effective_cpu_count(host_logical, env, manifest_cpu)
+    let host_pcores = port_guest_mem.perf_core_count()
+    let eff_cpus = resolve_effective_cpu_count(host_logical, host_pcores, env, manifest_cpu)
 
     let win_dir: str = match target_opt {
         .Some(t) => match t.manifest.win_dir {
@@ -7744,18 +8108,24 @@ pub fn run_config(
             aot_mode,
             skip_stems,
             aot_pcmap,
+            resolve_prewarm_lse2(env.jit_lse2),
             verbose,
         )
         let _ = (try mapper.unload_all()).is_ok()
         return RunOutput.with_code(code, reason)
     }
     if cfg.emit_static_o is .Some(out_obj_dir) {
+        let emit_use_lse2 = match env.jit_lse2 {
+            .Some(true) => static_platform == .MacOs && host_has_lse2_tso()
+            _ => false
+        }
         let (code, reason) = emit_static_o_mapped_modules(
             mapper,
             out_obj_dir,
             static_platform,
             cfg.aot_max_blocks,
             aot_threads,
+            emit_use_lse2,
             verbose,
         )
         let _ = (try mapper.unload_all()).is_ok()
@@ -7812,6 +8182,7 @@ pub fn run_config(
     }
 
     let k32_cfg = win32_kernel32.Kernel32Config.new(cmdline)
+    let guest_pid = k32_cfg.pid
     k32_cfg.image_base = exe_base
     k32_cfg.exe_path = exe_win_path.clone()
     let k32_state = win32_kernel32.Kernel32State.new(move k32_cfg)
@@ -7868,6 +8239,11 @@ pub fn run_config(
     meta.aot_enabled = aot_enabled
     meta.aot_only = aot_only
     meta.aot_mode = aot_mode
+    meta.fast_thunks_enabled = match env.fast_thunks {
+        .Some(b) => b
+        .None => !verbose
+    }
+    meta.guest_pid = guest_pid
     meta.steam_app_id = match target_opt {
         .Some(t) => match t.manifest.steam_app_id {
             .Some(raw) => {
@@ -7923,6 +8299,7 @@ pub fn run_config(
         strict_mode,
         env.aot_no_link,
         env.aot_verify,
+        false,
         session_active,
         move skip_stems,
         eff_aot_dir,
@@ -8007,6 +8384,10 @@ pub fn run_config(
             let _ = (try port_signals.restore()).is_ok()
         }
     }
+
+    let use_lse2 = resolve_runner_lse2(env.jit_lse2)
+    std.sync.Shared.with_mutex(handle.meta) { mut m => m.jit_lse2 = use_lse2 }
+    std.sync.Shared.with_mutex(handle.aot_rt) { mut rt => rt.use_lse2 = use_lse2 }
 
     if aot_enabled {
         load_aot_for_runner_modules(handle, 0u64, verbose || (env.trace_gpu ?? false), true)
