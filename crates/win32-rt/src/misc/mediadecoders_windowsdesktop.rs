@@ -700,15 +700,15 @@ mod tests {
             std::process::id(),
             id
         ));
-        let status = Command::new(bin)
+        let output = Command::new(bin)
             .arg("-y")
             .arg("-loglevel")
             .arg("error")
             .args(args)
             .arg(&path)
-            .status()
+            .output()
             .ok()?;
-        let bytes = if status.success() {
+        let bytes = if output.status.success() {
             std::fs::read(&path).ok()
         } else {
             None
