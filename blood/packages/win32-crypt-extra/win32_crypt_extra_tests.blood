@@ -1,0 +1,1024 @@
+/// Unit and integration tests for `win32_crypt_extra` (`cryptsp.dll`,
+/// `dpapi.dll`, `msasn1.dll`, `schannel.dll`, `cryptnet.dll`, `credui.dll`).
+///
+/// The embedded `SAMPLE_X509_DER` certificate is a synthetic self-signed P-256
+/// RFC 2606 `.invalid` test fixture (`CN=test.example.invalid`, valid
+/// `2020-01-01`..`2049-12-31`, matching `win32_crypt32`'s test fixture); its
+/// ephemeral key was discarded upon generation and no private key or personal
+/// data appears anywhere in this repository.
+namespace win32_crypt_extra
+
+priv const SCRATCH_SIZE: u64 = 65_536
+
+priv const SAMPLE_X509_DER: [u8; 483] = [
+    0x30, 0x82, 0x01, 0xDF, 0x30, 0x82, 0x01, 0x84, 0xA0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x04, 0x01,
+    0x02, 0x03, 0x04, 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x30,
+    0x3A, 0x31, 0x1D, 0x30, 0x1B, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x14, 0x74, 0x65, 0x73, 0x74,
+    0x2E, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64,
+    0x31, 0x19, 0x30, 0x17, 0x06, 0x03, 0x55, 0x04, 0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70,
+    0x6C, 0x65, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x4F, 0x72, 0x67, 0x30, 0x1E, 0x17, 0x0D, 0x32,
+    0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5A, 0x17, 0x0D, 0x34, 0x39,
+    0x31, 0x32, 0x33, 0x31, 0x32, 0x33, 0x35, 0x39, 0x35, 0x39, 0x5A, 0x30, 0x3A, 0x31, 0x1D, 0x30,
+    0x1B, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x14, 0x74, 0x65, 0x73, 0x74, 0x2E, 0x65, 0x78, 0x61,
+    0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x31, 0x19, 0x30, 0x17,
+    0x06, 0x03, 0x55, 0x04, 0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x20, 0x54,
+    0x65, 0x73, 0x74, 0x20, 0x4F, 0x72, 0x67, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48,
+    0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42,
+    0x00, 0x04, 0x26, 0x0A, 0x5E, 0xEA, 0x56, 0x38, 0xAC, 0x71, 0x5D, 0x22, 0x13, 0x3D, 0x6A, 0x83,
+    0xDA, 0xD0, 0x75, 0xB1, 0x85, 0x76, 0x4F, 0x35, 0xFB, 0x06, 0x63, 0x0D, 0xF8, 0xDA, 0xF9, 0xEA,
+    0xD5, 0x5E, 0x21, 0xCE, 0x18, 0xA1, 0x69, 0x8F, 0xFD, 0x15, 0xC5, 0xE7, 0x93, 0xEF, 0x4C, 0x35,
+    0x3C, 0x2E, 0xEB, 0x4F, 0x5A, 0x33, 0x94, 0x7B, 0x45, 0x7D, 0x0F, 0x8D, 0x0F, 0x56, 0x84, 0x2D,
+    0x51, 0x73, 0xA3, 0x78, 0x30, 0x76, 0x30, 0x0F, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF,
+    0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xFF, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F, 0x01, 0x01,
+    0xFF, 0x04, 0x04, 0x03, 0x02, 0x02, 0x84, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1D, 0x25, 0x04, 0x0C,
+    0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x1F, 0x06, 0x03,
+    0x55, 0x1D, 0x11, 0x04, 0x18, 0x30, 0x16, 0x82, 0x14, 0x74, 0x65, 0x73, 0x74, 0x2E, 0x65, 0x78,
+    0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x30, 0x1D, 0x06,
+    0x03, 0x55, 0x1D, 0x0E, 0x04, 0x16, 0x04, 0x14, 0x6E, 0x13, 0xCA, 0xF7, 0x6B, 0x2B, 0x5B, 0x49,
+    0x2E, 0xF7, 0x08, 0x3F, 0xF7, 0xF5, 0x21, 0x09, 0x81, 0xAC, 0x63, 0x35, 0x30, 0x0A, 0x06, 0x08,
+    0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x03, 0x49, 0x00, 0x30, 0x46, 0x02, 0x21, 0x00,
+    0xA4, 0xB0, 0x88, 0x4B, 0x68, 0xDE, 0x3C, 0x1F, 0xB0, 0x83, 0x86, 0x1C, 0x20, 0xC9, 0xC5, 0x55,
+    0x30, 0x99, 0x4C, 0xC9, 0x32, 0x98, 0x14, 0x24, 0xEF, 0x83, 0x30, 0xA1, 0x75, 0x3C, 0xFA, 0xBC,
+    0x02, 0x21, 0x00, 0xB3, 0xAA, 0x84, 0xF8, 0xC7, 0x57, 0xE1, 0x82, 0x86, 0xF6, 0x2F, 0x5F, 0x85,
+    0x9E, 0x1B, 0xBA, 0x70, 0x8E, 0x82, 0x8F, 0xD7, 0x16, 0x3F, 0x8E, 0x70, 0xFA, 0x25, 0x16, 0x87,
+    0xA0, 0xFA, 0x16,
+]
+
+priv fn alloc_scratch() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0, SCRATCH_SIZE, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    let _ = (try port_guest_mem.zero(va, SCRATCH_SIZE)).is_ok()
+    va
+}
+
+priv fn free_scratch(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, SCRATCH_SIZE)).is_ok()
+    }
+}
+
+priv fn write_ascii(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    assert guest_write_exact(va, raw.view_of())
+    assert guest_write_u8(va + raw.len(), 0u8)
+}
+
+priv fn write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    assert guest_write_exact(va, raw.view_of())
+}
+
+priv fn read_hex(va: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(len * 2)
+    for i in 0u64..len {
+        let b = guest_read_u8(va + i) ?? 0u8
+        out.push_byte(digits[((b >> 4) & 0xFu8).to_u64()])
+        out.push_byte(digits[(b & 0xFu8).to_u64()])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn bytes_contain_subseq(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0u64..limit {
+        let all = true
+        for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] {
+                all = false
+                break
+            }
+        }
+        if all { return true }
+    }
+    false
+}
+
+priv fn write_stack_args(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for k in 0u64..vals.len() {
+        assert guest_write_u64(rsp + WIN64_STACK_ARG_OFFSET + (k * 8u64), vals[k])
+    }
+}
+
+priv layer FixedKeyHook(seed: u8): DpapiKeyHook {
+    fn get_master_key(local_machine: bool) -> DpapiKeyResult {
+        let k: [u8; 32] = [0u8; 32]
+        let tag: u8 = if local_machine { 0xA5u8 } else { 0x5Au8 }
+        for i in 0u64..32u64 {
+            k[i] = seed ^ tag ^ i.to_u8()
+        }
+        .Provided(k)
+    }
+}
+
+priv layer DenyingKeyHook: DpapiKeyHook {
+    fn get_master_key(_local_machine: bool) -> DpapiKeyResult {
+        .Denied
+    }
+}
+
+test "cryptsp context lifecycle verifycontext rejections and rng entropy" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let page = alloc_scratch()
+        let st = CryptExtraState.new()
+        let h_prov_va = page + 1 // intentionally +1 unaligned
+        let cont_va = page + 64
+        write_wide(cont_va, "MyContainer")
+
+        // Reject CRYPT_VERIFYCONTEXT with non-null container or keyset mutation flags.
+        assert crypt_acquire_context_w(mut st, h_prov_va, cont_va, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert crypt_acquire_context_w(mut st, h_prov_va, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_FLAGS
+        assert crypt_acquire_context_w(mut st, h_prov_va, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT | CRYPT_DELETEKEYSET) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_FLAGS
+        // Reject partial upper nibble flag bypass & unknown provider type.
+        assert crypt_acquire_context_a(mut st, h_prov_va, 0, 0, PROV_RSA_AES, 0x1000_0000u32) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_FLAGS
+        assert crypt_acquire_context_a(mut st, h_prov_va, 0, 0, 99u32, CRYPT_VERIFYCONTEXT) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_PROV_TYPE
+
+        // Acquire CRYPT_VERIFYCONTEXT cleanly.
+        assert crypt_acquire_context_w(mut st, h_prov_va, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) == WIN32_TRUE
+        let h_prov = guest_read_u64(h_prov_va) ?? 0u64
+        assert (h_prov & HANDLE_TAG_MASK) == HCRYPTPROV_TAG
+        assert st.live_prov_count() == 1
+
+        // VerifyContext forbids asymmetric keypair generation and user key access.
+        let h_key_va = page + 128
+        assert crypt_gen_key(mut st, h_prov, AT_KEYEXCHANGE, 0, h_key_va) == WIN32_FALSE
+        assert get_last_error() == NTE_PERM
+        assert crypt_get_user_key(st, h_prov, AT_SIGNATURE, h_key_va) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_KEYSET
+
+        // CryptGenRandom: distinct outputs, nonzero, null/zero checks, +1 unaligned.
+        let r1 = page + 257
+        let r2 = page + 321
+        assert crypt_gen_random(st, h_prov, 0u32, 0u64) == WIN32_TRUE
+        assert crypt_gen_random(st, h_prov, 16u32, 0u64) == WIN32_FALSE
+        assert crypt_gen_random(st, h_prov, 32u32, r1) == WIN32_TRUE
+        assert crypt_gen_random(st, h_prov, 32u32, r2) == WIN32_TRUE
+        let b1 = Vec.zeroed_u8(32)
+        let b2 = Vec.zeroed_u8(32)
+        assert guest_read_exact(r1, mut b1.view_of_mut())
+        assert guest_read_exact(r2, mut b2.view_of_mut())
+        let any_nz = false
+        let any_diff = false
+        for i in 0u64..32u64 {
+            if b1[i] != 0u8 { any_nz = true }
+            if b1[i] != b2[i] { any_diff = true }
+        }
+        assert any_nz
+        assert any_diff
+
+        // Refcounting via CryptContextAddRef / CryptReleaseContext & stale handle check.
+        assert crypt_context_add_ref(mut st, h_prov, page, 0) == WIN32_FALSE // non-null reserved
+        assert crypt_context_add_ref(mut st, h_prov, 0, 0) == WIN32_TRUE
+        assert crypt_release_context(mut st, h_prov, 0) == WIN32_TRUE
+        assert st.live_prov_count() == 1
+        assert crypt_gen_random(st, h_prov, 8u32, r1) == WIN32_TRUE
+        assert crypt_release_context(mut st, h_prov, 0) == WIN32_TRUE
+        assert st.live_prov_count() == 0
+        // Stale handle rejected even after slot reuse.
+        assert crypt_gen_random(st, h_prov, 8u32, r1) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert crypt_release_context(mut st, h_prov, 0) == WIN32_FALSE
+        assert crypt_acquire_context_w(mut st, h_prov_va, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) == WIN32_TRUE
+        let h_prov2 = guest_read_u64(h_prov_va) ?? 0u64
+        assert h_prov2 != h_prov
+        assert crypt_gen_random(st, h_prov, 8u32, r1) == WIN32_FALSE
+
+        // Provider enumeration & default provider (two-call byte sizing).
+        let pt_va = page + 400
+        let len_va = page + 409 // unaligned
+        let name_va = page + 513 // unaligned
+        assert guest_write_u32(len_va, 0u32)
+        assert crypt_get_default_provider_w(PROV_RSA_AES, 0, CRYPT_MACHINE_DEFAULT, 0, len_va) == WIN32_TRUE
+        let need_bytes = guest_read_u32(len_va) ?? 0u32
+        assert need_bytes == ((win32_rt_base.utf16_code_unit_len(MS_ENH_RSA_AES_PROV) + 1) * 2).to_u32()
+        assert guest_write_u32(len_va, 4u32)
+        assert crypt_get_default_provider_w(PROV_RSA_AES, 0, CRYPT_MACHINE_DEFAULT, name_va, len_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_MORE_DATA
+        assert crypt_get_default_provider_w(PROV_RSA_AES, 0, CRYPT_MACHINE_DEFAULT, name_va, len_va) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(name_va, 256)).ok() == .Some(MS_ENH_RSA_AES_PROV)
+        assert crypt_enum_providers_a(2u32, 0, 0, pt_va, 0, len_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_MORE_ITEMS
+        assert crypt_enum_provider_types_w(0u32, 0, 0, pt_va, 0, len_va) == WIN32_TRUE
+        assert guest_read_u32(pt_va) == .Some(PROV_RSA_FULL)
+
+        st.destroy()
+        free_scratch(page)
+    }
+}
+
+test "cryptsp hashes nist sha256 duplicate and derive encrypt decrypt" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let page = alloc_scratch()
+        let st = CryptExtraState.new()
+        let hp_va = page + 16
+        assert crypt_acquire_context_a(mut st, hp_va, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) == WIN32_TRUE
+        let h_prov = guest_read_u64(hp_va) ?? 0u64
+
+        // SHA-256("abc") NIST FIPS 180-4 vector (via two incremental chunks + duplicate).
+        let hh_va = page + 33 // unaligned
+        assert crypt_create_hash(mut st, h_prov, CALG_SHA_256, 0, 0, hh_va) == WIN32_TRUE
+        let h_hash = guest_read_u64(hh_va) ?? 0u64
+        assert (h_hash & HANDLE_TAG_MASK) == HCRYPTHASH_TAG
+        let msg_va = page + 65
+        write_ascii(msg_va, "ab")
+        assert crypt_hash_data(st, h_hash, msg_va, 2u32, 0) == WIN32_TRUE
+
+        let hdup_va = page + 49
+        assert crypt_duplicate_hash(mut st, h_hash, 0, 0, hdup_va) == WIN32_TRUE
+        let h_dup = guest_read_u64(hdup_va) ?? 0u64
+        assert h_dup != h_hash
+
+        assert guest_write_u8(msg_va + 8, 99u8) // 'c'
+        assert crypt_hash_data(st, h_hash, msg_va + 8, 1u32, 0) == WIN32_TRUE
+        assert guest_write_u8(msg_va + 9, 100u8) // 'd'
+        assert crypt_hash_data(st, h_dup, msg_va + 9, 1u32, 0) == WIN32_TRUE
+
+        // Two-call sizing for HP_HASHVAL and HP_HASHSIZE.
+        let len_va = page + 97
+        let out_va = page + 129
+        assert crypt_get_hash_param(mut st, h_hash, HP_HASHSIZE, 0, len_va, 0) == WIN32_TRUE
+        assert guest_read_u32(len_va) == .Some(4u32)
+        assert crypt_get_hash_param(mut st, h_hash, HP_HASHSIZE, out_va, len_va, 0) == WIN32_TRUE
+        assert guest_read_u32(out_va) == .Some(32u32)
+        assert crypt_get_hash_param(mut st, h_hash, HP_HASHVAL, 0, len_va, 0) == WIN32_TRUE
+        assert guest_read_u32(len_va) == .Some(32u32)
+        assert guest_write_u32(len_va, 16u32)
+        assert crypt_get_hash_param(mut st, h_hash, HP_HASHVAL, out_va, len_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_MORE_DATA
+        assert crypt_get_hash_param(mut st, h_hash, HP_HASHVAL, out_va, len_va, 0) == WIN32_TRUE
+        assert read_hex(out_va, 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        // Hashing after finalize fails with NTE_BAD_HASH_STATE; repeated get returns cached digest.
+        assert crypt_hash_data(st, h_hash, msg_va, 1u32, 0) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_HASH_STATE
+        assert crypt_get_hash_param(mut st, h_hash, HP_HASHVAL, out_va + 64, len_va, 0) == WIN32_TRUE
+        assert read_hex(out_va + 64, 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // Duplicate ("abd") has distinct digest.
+        assert crypt_get_hash_param(mut st, h_dup, HP_HASHVAL, out_va + 128, len_va, 0) == WIN32_TRUE
+        assert read_hex(out_va + 128, 32) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // CryptDeriveKey (SHA-256 -> AES-256 exportable) + SHA-1 -> AES-256 two-pad expansion.
+        let hk_va = page + 300
+        assert crypt_derive_key(mut st, h_prov, CALG_AES_256, h_hash, CRYPT_EXPORTABLE, hk_va) == WIN32_TRUE
+        let h_key = guest_read_u64(hk_va) ?? 0u64
+        assert (h_key & HANDLE_TAG_MASK) == HCRYPTKEY_TAG
+
+        let hsha1_va = page + 320
+        assert crypt_create_hash(mut st, h_prov, CALG_SHA1, 0, 0, hsha1_va) == WIN32_TRUE
+        let h_sha1 = guest_read_u64(hsha1_va) ?? 0u64
+        let hk2_va = page + 336
+        assert crypt_derive_key(mut st, h_prov, CALG_AES_256, h_sha1, 0u32, hk2_va) == WIN32_TRUE
+        let h_nonexp = guest_read_u64(hk2_va) ?? 0u64
+
+        // Non-exportable key rejects CryptExportKey.
+        assert crypt_export_key(st, h_nonexp, 0, PLAINTEXTKEYBLOB, 0, 0, len_va) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_KEY_STATE
+
+        // Export & re-import PLAINTEXTKEYBLOB (two-call sizing).
+        let blob_va = page + 401
+        assert crypt_export_key(st, h_key, 0, PLAINTEXTKEYBLOB, 0, 0, len_va) == WIN32_TRUE
+        assert guest_read_u32(len_va) == .Some(44u32)
+        assert crypt_export_key(st, h_key, 0, PLAINTEXTKEYBLOB, 0, blob_va, len_va) == WIN32_TRUE
+        let hk_imp_va = page + 352
+        assert crypt_import_key(mut st, h_prov, blob_va, 44u32, 0, 0, hk_imp_va) == WIN32_TRUE
+        let h_imp = guest_read_u64(hk_imp_va) ?? 0u64
+
+        // Set KP_IV and verify CryptEncrypt / CryptDecrypt round-trip (two-call + unaligned).
+        let iv_va = page + 513
+        let iv: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        assert guest_write_exact(iv_va, iv)
+        assert crypt_set_key_param(mut st, h_key, KP_IV, iv_va, 0) == WIN32_TRUE
+        assert crypt_set_key_param(mut st, h_imp, KP_IV, iv_va, 0) == WIN32_TRUE
+
+        let data_va = page + 601
+        let plain = std.bytes.of_str("Secret CryptoAPI message!!") // 26 bytes -> 32 padded
+        assert guest_write_exact(data_va, plain.view_of())
+        let dlen_va = page + 705
+        assert guest_write_u32(dlen_va, plain.len().to_u32())
+        assert crypt_encrypt(mut st, h_key, 0, 1, 0, 0, dlen_va, 0) == WIN32_TRUE
+        assert guest_read_u32(dlen_va) == .Some(32u32)
+        assert guest_write_u32(dlen_va, plain.len().to_u32())
+        assert crypt_encrypt(mut st, h_key, 0, 1, 0, data_va, dlen_va, 16u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_MORE_DATA
+        assert guest_write_u32(dlen_va, plain.len().to_u32())
+        assert crypt_encrypt(mut st, h_key, 0, 1, 0, data_va, dlen_va, 64u32) == WIN32_TRUE
+        assert guest_read_u32(dlen_va) == .Some(32u32)
+        let ct = Vec.zeroed_u8(32)
+        assert guest_read_exact(data_va, mut ct.view_of_mut())
+        assert !bytes_contain_subseq(ct.view_of(), plain.view_of())
+
+        // Decrypt with imported key.
+        assert crypt_decrypt(mut st, h_imp, 0, 1, 0, data_va, dlen_va) == WIN32_TRUE
+        assert guest_read_u32(dlen_va) == .Some(plain.len().to_u32())
+        let pt_out = Vec.zeroed_u8(plain.len())
+        assert guest_read_exact(data_va, mut pt_out.view_of_mut())
+        assert pt_out == plain
+
+        // CryptVerifySignature always returns FALSE + NTE_NOT_SUPPORTED (never spoofed).
+        assert crypt_verify_signature_impl(st, h_hash, iv_va, 16u32, h_key, 0, 0) == WIN32_FALSE
+        assert get_last_error() == NTE_NOT_SUPPORTED
+
+        // Cross-tag handle misuse rejected.
+        assert crypt_destroy_hash(mut st, h_key) == WIN32_FALSE
+        assert crypt_destroy_key(mut st, h_hash) == WIN32_FALSE
+
+        // Clean destroy wipes everything & is idempotent.
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.live_prov_count() == 0
+        assert st.live_hash_count() == 0
+        assert st.live_key_count() == 0
+        st.destroy()
+        free_scratch(page)
+    }
+}
+
+test "dpapi roundtrip no plaintext leak tamper wrong entropy and key hook" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let page = alloc_scratch()
+            let st = CryptExtraState.new()
+            let st_other = CryptExtraState.new()
+
+            let secret = std.bytes.of_str("TOP-SECRET-TOKEN-9942-ALPHA")
+            let entropy = std.bytes.of_str("pepper-entropy-v1")
+            let wrong_entropy = std.bytes.of_str("pepper-entropy-v2")
+            let descr = "MySensitiveDescr"
+
+            let sec_va = page + 65
+            let ent_va = page + 129
+            let went_va = page + 193
+            let descr_va = page + 257
+            assert guest_write_exact(sec_va, secret.view_of())
+            assert guest_write_exact(ent_va, entropy.view_of())
+            assert guest_write_exact(went_va, wrong_entropy.view_of())
+            write_wide(descr_va, descr)
+
+            // DATA_BLOB structs at +1 unaligned addresses.
+            let in_blob = page + 401
+            let ent_blob = page + 433
+            let went_blob = page + 465
+            let out_blob1 = page + 497
+            let out_blob2 = page + 529
+            let pt_blob = page + 561
+            let out_descr_ptr = page + 593
+
+            assert guest_write_u32(in_blob, secret.len().to_u32()) && guest_write_u64(in_blob + 8, sec_va)
+            assert guest_write_u32(ent_blob, entropy.len().to_u32()) && guest_write_u64(ent_blob + 8, ent_va)
+            assert guest_write_u32(went_blob, wrong_entropy.len().to_u32()) && guest_write_u64(went_blob + 8, went_va)
+
+            assert crypt_protect_data(mut st, in_blob, descr_va, ent_blob, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, out_blob1) == WIN32_TRUE
+            assert crypt_protect_data(mut st, in_blob, descr_va, ent_blob, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, out_blob2) == WIN32_TRUE
+
+            let cb1 = (guest_read_u32(out_blob1) ?? 0u32).to_u64()
+            let pb1 = guest_read_u64(out_blob1 + 8) ?? 0u64
+            let cb2 = (guest_read_u32(out_blob2) ?? 0u32).to_u64()
+            let pb2 = guest_read_u64(out_blob2 + 8) ?? 0u64
+            assert cb1 == cb2 && cb1 >= 76
+            let c1 = Vec.zeroed_u8(cb1)
+            let c2 = Vec.zeroed_u8(cb2)
+            assert guest_read_exact(pb1, mut c1.view_of_mut())
+            assert guest_read_exact(pb2, mut c2.view_of_mut())
+
+            // Explicit version header `ASPFDP01`.
+            for i in 0u64..8u64 { assert c1[i] == DPAPI_MAGIC[i] }
+            // Fresh random IV produces distinct ciphertexts.
+            assert c1 != c2
+            // Zero plaintext or description leakage in ciphertext!
+            assert !bytes_contain_subseq(c1.view_of(), secret.view_of())
+            let descr_utf16 = std.bytes.Bytes.new()
+            port_bytes.encode_utf16_le_into(descr, mut descr_utf16)
+            assert !bytes_contain_subseq(c1.view_of(), descr_utf16.view_of())
+            assert !bytes_contain_subseq(c1.view_of(), std.bytes.of_str(descr).view_of())
+
+            // Valid unprotect round-trip recovers both payload and description.
+            assert crypt_unprotect_data(mut st, out_blob1, out_descr_ptr, ent_blob, 0, 0, 0, pt_blob) == WIN32_TRUE
+            let pt_len = (guest_read_u32(pt_blob) ?? 0u32).to_u64()
+            let pt_va = guest_read_u64(pt_blob + 8) ?? 0u64
+            assert pt_len == secret.len()
+            let recovered = Vec.zeroed_u8(pt_len)
+            assert guest_read_exact(pt_va, mut recovered.view_of_mut())
+            assert recovered == secret
+            let rec_descr_va = guest_read_u64(out_descr_ptr) ?? 0u64
+            assert (try win32_rt_base.read_wstr_u16(rec_descr_va, 256)).ok() == .Some(descr)
+            assert dpapi_local_free(mut st, pt_va)
+            assert dpapi_local_free(mut st, rec_descr_va)
+            assert !dpapi_local_free(mut st, pt_va) // double-free rejected
+
+            // Wrong entropy & missing entropy fail.
+            assert crypt_unprotect_data(mut st, out_blob1, 0, went_blob, 0, 0, 0, pt_blob) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_DATA
+            assert crypt_unprotect_data(mut st, out_blob1, 0, 0, 0, 0, 0, pt_blob) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_DATA
+
+            // Different CryptExtraState (distinct ephemeral key) rejects blob.
+            assert crypt_unprotect_data(mut st_other, out_blob1, 0, ent_blob, 0, 0, 0, pt_blob) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_DATA
+
+            // Tamper detection: flip magic, scope, IV, ciphertext, tag, and truncate.
+            let positions: [u64; 5] = [0, 8, 12, 30, cb1 - 1]
+            let tamp_va = page + 1024
+            let tamp_blob = page + 640
+            for pos in positions {
+                let bad = c1.clone()
+                bad[pos] = bad[pos] ^ 0x01u8
+                assert guest_write_exact(tamp_va, bad.view_of())
+                assert guest_write_u32(tamp_blob, cb1.to_u32()) && guest_write_u64(tamp_blob + 8, tamp_va)
+                assert crypt_unprotect_data(mut st, tamp_blob, 0, ent_blob, 0, 0, 0, pt_blob) == WIN32_FALSE
+                assert get_last_error() == ERROR_INVALID_DATA
+            }
+            assert guest_write_u32(tamp_blob, (cb1 - 1).to_u32())
+            assert crypt_unprotect_data(mut st, tamp_blob, 0, ent_blob, 0, 0, 0, pt_blob) == WIN32_FALSE
+
+            // CryptProtectMemory / CryptUnprotectMemory.
+            let mem_va = page + 2049
+            let block: [u8; 32] = [0x42u8; 32]
+            assert guest_write_exact(mem_va, block)
+            assert crypt_protect_memory(mut st, mem_va, 15u32, CRYPTPROTECTMEMORY_SAME_PROCESS) == WIN32_FALSE
+            assert crypt_protect_memory(mut st, mem_va, 32u32, CRYPTPROTECTMEMORY_SAME_PROCESS) == WIN32_TRUE
+            let enc_blk = Vec.zeroed_u8(32)
+            assert guest_read_exact(mem_va, mut enc_blk.view_of_mut())
+            assert enc_blk[0] != 0x42u8 || enc_blk[1] != 0x42u8
+            assert crypt_unprotect_memory(mut st, mem_va, 32u32, CRYPTPROTECTMEMORY_SAME_PROCESS) == WIN32_TRUE
+            assert guest_read_exact(mem_va, mut enc_blk.view_of_mut())
+            for i in 0u64..32u64 { assert enc_blk[i] == 0x42u8 }
+
+            // CryptUpdateProtectedState honest unsupported.
+            assert crypt_update_protected_state() == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+
+            assert dpapi_local_free(mut st, pb1)
+            assert dpapi_local_free(mut st, pb2)
+            assert st.live_alloc_count() == 0
+            st.destroy()
+            st_other.destroy()
+            free_scratch(page)
+        }
+    }
+}
+
+test "dpapi custom key hook cross-state roundtrip and denial" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let page = alloc_scratch()
+        let s1 = CryptExtraState.new()
+        let s2 = CryptExtraState.new()
+        let msg = std.bytes.of_str("persisted-via-hook")
+        let msg_va = page + 32
+        let in_b = page + 64
+        let out_b = page + 96
+        let pt_b = page + 128
+        assert guest_write_exact(msg_va, msg.view_of())
+        assert guest_write_u32(in_b, msg.len().to_u32()) && guest_write_u64(in_b + 8, msg_va)
+
+        provide { FixedKeyHook(0x3Cu8) } {
+            assert crypt_protect_data(mut s1, in_b, 0, 0, 0, 0, 0, out_b) == WIN32_TRUE
+            assert crypt_unprotect_data(mut s2, out_b, 0, 0, 0, 0, 0, pt_b) == WIN32_TRUE
+            let pva = guest_read_u64(pt_b + 8) ?? 0u64
+            let plen = (guest_read_u32(pt_b) ?? 0u32).to_u64()
+            let got = Vec.zeroed_u8(plen)
+            assert guest_read_exact(pva, mut got.view_of_mut())
+            assert got == msg
+        }
+        provide { DenyingKeyHook } {
+            assert crypt_unprotect_data(mut s2, out_b, 0, 0, 0, 0, 0, pt_b) == WIN32_FALSE
+            assert get_last_error() == ERROR_ACCESS_DENIED
+        }
+        s1.destroy()
+        s2.destroy()
+        free_scratch(page)
+    }
+}
+
+test "msasn1 ber der primitives explicit tag patching set-of sort and truncation" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let page = alloc_scratch()
+        let st = CryptExtraState.new()
+
+        // Reject PER rules honestly.
+        assert asn1_create_module(mut st, 1, ASN1_PER_RULE_ALIGNED, 0, 1, 0, 0, 0, 0, 0x1234) == 0u64
+        let mod_h = asn1_create_module(mut st, 1, ASN1_BER_RULE_DER, 0, 2, 0, 0, 0, 0, 0x1234)
+        assert (mod_h & HANDLE_TAG_MASK) == HASN1_TAG
+
+        let enc_va = page + 17
+        assert asn1_create_encoder(mut st, mod_h, enc_va, 0, 0, 0) == ASN1_SUCCESS
+        let enc_h = guest_read_u64(enc_va) ?? 0u64
+        assert (enc_h & HANDLE_TAG_MASK) == HASN1_TAG
+
+        // Honest ASN1_Encode / ASN1_Decode return ASN1_ERR_NYI for valid PDU, BADPDU for invalid.
+        assert asn1_encode(mut st, enc_h, page + 64, 0u32, 0, 0, 0) == ASN1_ERR_BADPDU
+        assert asn1_encode(mut st, enc_h, page + 64, 1u32, 0, 0, 0) == ASN1_ERR_NYI
+        assert asn1_get_encoder_error(st, enc_h) == ASN1_ERR_NYI
+
+        // Encode SEQUENCE containing Bool, U32(0x80), U32(u32::MAX), S32(-129), OctetString(140 bytes -> >128 length patch!), OID(1.2.840.113549.1.1.11).
+        let seq_off_va = page + 33
+        assert asn1_ber_enc_explicit_tag(mut st, enc_h, ASN1_TAG_SEQUENCE, seq_off_va) == 1
+        assert asn1_ber_enc_bool(mut st, enc_h, ASN1_TAG_BOOL, 1u8) == 1
+        assert asn1_ber_enc_u32(mut st, enc_h, ASN1_TAG_INTEGER, 0x80u32) == 1
+        assert asn1_ber_enc_u32(mut st, enc_h, ASN1_TAG_INTEGER, 0xFFFF_FFFFu32) == 1
+        assert asn1_ber_enc_s32(mut st, enc_h, ASN1_TAG_INTEGER, -129) == 1
+        let big_va = page + 512
+        let big = Vec.zeroed_u8(140)
+        for i in 0u64..140u64 { big[i] = i.to_u8() }
+        assert guest_write_exact(big_va, big.view_of())
+        assert asn1_enc_byte_string(mut st, enc_h, ASN1_TAG_OCTETSTRING, 140u32, big_va, false) == 1
+
+        // Build OID 1.2.840.113549.1.1.11 linked list in guest memory.
+        let arcs: [u32; 7] = [1, 2, 840, 113549, 1, 1, 11]
+        let oid_base = page + 1024
+        for i in 0u64..7u64 {
+            let next_va: u64 = if i + 1 < 7 { oid_base + ((i + 1) * 16) } else { 0u64 }
+            assert guest_write_u64(oid_base + i * 16, next_va)
+            assert guest_write_u32(oid_base + i * 16 + 8, arcs[i])
+        }
+        let oid_head_ptr = page + 1200
+        assert guest_write_u64(oid_head_ptr, oid_base)
+        assert asn1_ber_enc_oid(mut st, enc_h, ASN1_TAG_OID, oid_head_ptr) == 1
+
+        // DER SET-OF block sorting: insert INTEGER(5), INTEGER(1), INTEGER(3) -> 1, 3, 5.
+        let blk_ptr = page + 1216
+        assert asn1_der_enc_begin_blk(mut st, enc_h, ASN1_DER_SET_OF_BLOCK, blk_ptr) == 1
+        let blk_h = guest_read_u64(blk_ptr) ?? 0u64
+        let vals: [u32; 3] = [5, 1, 3]
+        for v in vals {
+            let sub_ptr = page + 1232
+            assert asn1_cer_enc_new_blk_element(mut st, blk_h, sub_ptr) == 1
+            let sub_h = guest_read_u64(sub_ptr) ?? 0u64
+            assert asn1_ber_enc_u32(mut st, sub_h, ASN1_TAG_INTEGER, v) == 1
+            assert asn1_der_enc_flush_blk_element(mut st, sub_h) == 1
+        }
+        assert asn1_der_enc_end_blk(mut st, blk_h) == 1
+
+        let seq_off = guest_read_u32(seq_off_va) ?? 0u32
+        assert asn1_ber_enc_end_of_contents(mut st, enc_h, seq_off) == 1
+        let .Some(der) = asn1_encoder_bytes(st, enc_h) else { assert false; return }
+        assert der[0] == 0x30u8
+        assert der[1] == 0x81u8 // long-form 1-byte length (>= 128)
+
+        // Decode back and verify every field.
+        let der_va = page + 2049
+        assert guest_write_exact(der_va, der.view_of())
+        let dec_va = page + 1280
+        assert asn1_create_decoder(mut st, mod_h, dec_va, der_va, der.len().to_u32(), 0) == ASN1_SUCCESS
+        let dec_h = guest_read_u64(dec_va) ?? 0u64
+        let peek_va = page + 1297
+        assert asn1_ber_dec_peek_tag(mut st, dec_h, peek_va) == 1
+        assert guest_read_u32(peek_va) == .Some(ASN1_TAG_SEQUENCE | ASN1_TAG_CONSTRUCTED)
+
+        let sub_dec_va = page + 1312
+        assert asn1_ber_dec_explicit_tag(mut st, dec_h, ASN1_TAG_SEQUENCE, sub_dec_va, 0) == 1
+        let sd = guest_read_u64(sub_dec_va) ?? 0u64
+        let out_va = page + 1401
+        assert asn1_ber_dec_bool(mut st, sd, ASN1_TAG_BOOL, out_va) == 1
+        assert guest_read_u8(out_va) == .Some(1u8)
+        assert asn1_ber_dec_u32_val(mut st, sd, ASN1_TAG_INTEGER, out_va) == 1
+        assert guest_read_u32(out_va) == .Some(0x80u32)
+        assert asn1_ber_dec_u32_val(mut st, sd, ASN1_TAG_INTEGER, out_va) == 1
+        assert guest_read_u32(out_va) == .Some(0xFFFF_FFFFu32)
+        assert asn1_ber_dec_s32_val(mut st, sd, ASN1_TAG_INTEGER, out_va) == 1
+        assert (guest_read_u32(out_va) ?? 0u32).cast_signed() == -129
+
+        let oct_va = page + 1425
+        assert asn1_dec_byte_string(mut st, sd, ASN1_TAG_OCTETSTRING, oct_va, false) == 1
+        assert guest_read_u32(oct_va) == .Some(140u32)
+        let oct_ptr = guest_read_u64(oct_va + 8) ?? 0u64
+        let oct_got = Vec.zeroed_u8(140)
+        assert guest_read_exact(oct_ptr, mut oct_got.view_of_mut())
+        assert oct_got == big
+        asn1_len_ptr_free(mut st, oct_va)
+
+        let oid_out = page + 1457
+        assert asn1_ber_dec_oid(mut st, sd, ASN1_TAG_OID, oid_out) == 1
+        let cur = guest_read_u64(oid_out) ?? 0u64
+        for expected in arcs {
+            assert cur != 0u64
+            assert guest_read_u32(cur + 8) == .Some(expected)
+            cur = guest_read_u64(cur) ?? 0u64
+        }
+        assert cur == 0u64
+        asn1_objectidentifier_free(mut st, oid_out)
+
+        // Sorted SET-OF integers: 1, 3, 5.
+        let sorted: [u32; 3] = [1, 3, 5]
+        for exp_v in sorted {
+            assert asn1_ber_dec_u32_val(mut st, sd, ASN1_TAG_INTEGER, out_va) == 1
+            assert guest_read_u32(out_va) == .Some(exp_v)
+        }
+        assert asn1_ber_dec_end_of_contents(mut st, dec_h, sd, 0) == 1
+        assert asn1_decoder_remaining(st, dec_h) == 0
+
+        // Truncation, non-minimal DER length, and indefinite length under DER must all fail.
+        let trunc_va = page + 4096
+        let trunc: [u8; 4] = [0x04u8, 0x05u8, 0xAAu8, 0xBBu8]
+        assert guest_write_exact(trunc_va, trunc)
+        assert asn1_create_decoder(mut st, mod_h, dec_va, trunc_va, 4u32, 0) == ASN1_SUCCESS
+        let td = guest_read_u64(dec_va) ?? 0u64
+        assert asn1_dec_byte_string(mut st, td, ASN1_TAG_OCTETSTRING, oct_va, false) == 0
+        assert asn1_get_decoder_error(st, td) == ASN1_ERR_EOD
+
+        let bad_len: [u8; 3] = [0x02u8, 0x81u8, 0x01u8] // non-minimal DER length
+        assert guest_write_exact(trunc_va, bad_len)
+        assert asn1_create_decoder(mut st, mod_h, dec_va, trunc_va, 3u32, 0) == ASN1_SUCCESS
+        let bd = guest_read_u64(dec_va) ?? 0u64
+        assert asn1_ber_dec_u32_val(mut st, bd, ASN1_TAG_INTEGER, out_va) == 0
+        assert asn1_get_decoder_error(st, bd) == ASN1_ERR_CORRUPT
+
+        let indef_len: [u8; 4] = [0x30u8, 0x80u8, 0x00u8, 0x00u8]
+        assert guest_write_exact(trunc_va, indef_len)
+        assert asn1_create_decoder(mut st, mod_h, dec_va, trunc_va, 4u32, 0) == ASN1_SUCCESS
+        let id = guest_read_u64(dec_va) ?? 0u64
+        assert asn1_ber_dec_explicit_tag(mut st, id, ASN1_TAG_SEQUENCE, 0, 0) == 0
+
+        // Non-minimal OID 0x80 rejected.
+        let bad_oid: [u8; 4] = [0x06u8, 0x02u8, 0x2Au8, 0x80u8]
+        assert guest_write_exact(trunc_va, bad_oid)
+        assert asn1_create_decoder(mut st, mod_h, dec_va, trunc_va, 4u32, 0) == ASN1_SUCCESS
+        let od = guest_read_u64(dec_va) ?? 0u64
+        assert asn1_ber_dec_oid(mut st, od, ASN1_TAG_OID, oid_out) == 0
+
+        // Non-canonical DER BOOL (0x01) rejected.
+        let bad_bool: [u8; 3] = [0x01u8, 0x01u8, 0x01u8]
+        assert guest_write_exact(trunc_va, bad_bool)
+        assert asn1_create_decoder(mut st, mod_h, dec_va, trunc_va, 3u32, 0) == ASN1_SUCCESS
+        let bld = guest_read_u64(dec_va) ?? 0u64
+        assert asn1_ber_dec_bool(mut st, bld, ASN1_TAG_BOOL, out_va) == 0
+
+        // Cross-kind handle rejection & stale after close.
+        assert asn1_ber_enc_null(mut st, mod_h, ASN1_TAG_NULL) == 0
+        asn1_close_encoder(mut st, enc_h)
+        assert asn1_ber_enc_null(mut st, enc_h, ASN1_TAG_NULL) == 0
+
+        st.destroy()
+        assert st.live_asn1_count() == 0
+        assert st.live_alloc_count() == 0
+        free_scratch(page)
+    }
+}
+
+test "schannel cryptnet credui honest errors cert cracking and dispatch" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let page = alloc_scratch()
+            let st = CryptExtraState.new()
+
+            // Registry registration & DISPATCH_BASE / stride verification.
+            assert DISPATCH_BASE == 0xFFFF_4352_5800_0000u64
+            let reg = win32_abi_core.DllRegistry.new()
+            assert (try register_exports_at(mut reg, 0, 16)).is_err()
+            assert (try register_exports_at(mut reg, DISPATCH_BASE, 0)).is_err()
+            register_exports(mut reg)
+            register_advapi32_crypt_forwards(mut reg)
+            assert (try reg.resolve_name("cryptsp.dll", "CryptAcquireContextA")) is .Ok(.FnPtr(DISPATCH_BASE))
+            assert (try reg.resolve_name("advapi32.dll", "CryptGenRandom")) is .Ok(.FnPtr(_))
+            assert (try reg.resolve_name("api-ms-win-security-dpapi-l1-1-0.dll", "CryptProtectData")) is .Ok(.FnPtr(_))
+            assert (try reg.resolve_name("ext-ms-win-security-credui-l1-1-0.dll", "CredUIParseUserNameW")) is .Ok(.FnPtr(_))
+
+            // Out-of-range & unaligned dispatch VAs return None.
+            assert dispatch_va(mut st, DISPATCH_BASE - 16, Win64Args {}).is_none()
+            assert dispatch_va(mut st, DISPATCH_BASE + 1, Win64Args {}).is_none()
+            assert dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none()
+            // Reserved SSPI slot 4 returns None.
+            assert dispatch_va(mut st, SSPI_TABLE_A_BASE + (4 * 16), Win64Args {}).is_none()
+
+            // Schannel: InitSecurityInterfaceW returns PROT_RW SecurityFunctionTableW.
+            let .Some(tbl_w) = dispatch_name(mut st, "schannel.dll", "InitSecurityInterfaceW", Win64Args {}) else {
+                assert false; return
+            }
+            assert tbl_w != 0u64
+            assert guest_read_u32(tbl_w) == .Some(SSPI_INTERFACE_VERSION)
+            assert guest_read_u64(tbl_w + 8 + 4 * 8) == .Some(0u64) // Reserved2 is NULL
+            let enum_fn = guest_read_u64(tbl_w + 8) ?? 0u64
+            let init_ctx_fn = guest_read_u64(tbl_w + 8 + 5 * 8) ?? 0u64
+            let enc_msg_fn = guest_read_u64(tbl_w + 8 + 24 * 8) ?? 0u64
+            let acq_fn = guest_read_u64(tbl_w + 8 + 2 * 8) ?? 0u64
+            let cnt_va = page + 17
+            let pkg_va = page + 33
+            assert dispatch_va(mut st, enum_fn, Win64Args.from_regs(cnt_va, pkg_va, 0, 0, 0)) == .Some(0u64)
+            assert guest_read_u32(cnt_va) == .Some(0u32)
+            assert guest_read_u64(pkg_va) == .Some(0u64)
+            assert dispatch_va(mut st, init_ctx_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_va(mut st, enc_msg_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_va(mut st, acq_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+            assert dispatch_name(mut st, "schannel.dll", "SslEmptyCacheW", Win64Args {}) == .Some(1u64)
+
+            // SslCrackCertificate delegates to Apple Security.framework.
+            let cert_der_va = page + 257
+            assert guest_write_exact(cert_der_va, SAMPLE_X509_DER)
+            let pp_cert = page + 801
+            assert dispatch_name(mut st, "schannel.dll", "SslCrackCertificate", Win64Args.from_regs(cert_der_va, 483, 0, pp_cert, 0)) == .Some(1u64)
+            let cracked = guest_read_u64(pp_cert) ?? 0u64
+            assert cracked != 0u64
+            assert guest_read_u32(cracked) == .Some(3u32) // X.509v3
+            assert guest_read_u8(cracked + 4) == .Some(0x01u8)
+            let subj_va = guest_read_u64(cracked + 0x30) ?? 0u64
+            assert (try win32_rt_base.read_cstr_u8(subj_va, 256)).ok() == .Some("test.example.invalid")
+            assert ssl_free_certificate(mut st, cracked) == WIN32_TRUE
+            assert ssl_free_certificate(mut st, cracked) == WIN32_FALSE // double-free rejected
+            // Garbage DER rejected; CF_CERT_FROM_FILE rejected.
+            assert guest_write_u32(page + 900, 0xDEADBEEFu32)
+            assert ssl_crack_certificate(mut st, page + 900, 4u32, 0, pp_cert) == WIN32_FALSE
+            assert ssl_crack_certificate(mut st, cert_der_va, 483u32, CF_CERT_FROM_FILE, pp_cert) == WIN32_FALSE
+
+            // Cryptnet: strictly offline, zero network fetches.
+            let url_va = page + 1025
+            write_wide(url_va, "https://example.invalid:8443/crl/root.crl")
+            let obj_va = page + 1201
+            let rsp_va = page + 1409 // unaligned rsp!
+            write_stack_args(rsp_va, [obj_va])
+            assert dispatch_name(mut st, "cryptnet.dll", "CryptRetrieveObjectByUrlW", Win64Args.from_regs(url_va, 1, 0, 1000, rsp_va)) == .Some(0u64)
+            assert get_last_error() == ERROR_INTERNET_CANNOT_CONNECT
+            assert dispatch_name(mut st, "cryptnet.dll", "CryptRetrieveObjectByUrlW", Win64Args.from_regs(url_va, 1, CRYPT_CACHE_ONLY_RETRIEVAL.to_u64(), 0, rsp_va)) == .Some(0u64)
+            assert get_last_error() == CRYPT_E_NOT_FOUND
+            assert dispatch_name(mut st, "cryptnet.dll", "I_CryptNetGetConnectivity", Win64Args {}) == .Some(0u64)
+            assert dispatch_name(mut st, "cryptnet.dll", "I_CryptNetIsConnected", Win64Args {}) == .Some(0u64)
+            assert dispatch_name(mut st, "cryptnet.dll", "CryptFlushTimeValidObject", Win64Args {}) == .Some(1u64)
+            assert crypt_install_cancel_retrieval(mut st, 0x1234, 0, 0, 0) == WIN32_TRUE
+            assert crypt_uninstall_cancel_retrieval(mut st, 0, 0) == WIN32_TRUE
+            assert crypt_uninstall_cancel_retrieval(mut st, 0, 0) == WIN32_FALSE
+            let host_va = page + 1601
+            assert i_cryptnet_get_host_name_from_url(url_va, 64u32, host_va) == WIN32_TRUE
+            assert (try win32_rt_base.read_wstr_u16(host_va, 64)).ok() == .Some("example.invalid")
+            assert dispatch_name(mut st, "cryptnet.dll", "CryptVerifyRevocation", Win64Args {}) == .Some(0u64)
+            assert get_last_error() == CRYPT_E_NO_REVOCATION_CHECK
+
+            // Credui: headless prompts return ERROR_CANCELLED (1223).
+            assert dispatch_name(mut st, "credui.dll", "CredUIPromptForCredentialsW", Win64Args {}) == .Some(1223u64)
+            assert dispatch_name(mut st, "credui.dll", "CredUIPromptForWindowsCredentialsA", Win64Args {}) == .Some(1223u64)
+            assert dispatch_name(mut st, "credui.dll", "CredUICmdLinePromptForCredentialsW", Win64Args {}) == .Some(1223u64)
+            assert dispatch_name(mut st, "credui.dll", "CredUIConfirmCredentialsW", Win64Args.from_regs(url_va, 1, 0, 0, 0)) == .Some(0u64)
+
+            // CredUIParseUserName{A,W} for DOMAIN\user and user@upn.
+            let in_u = page + 2049
+            let out_u = page + 2201
+            let out_d = page + 2401
+            write_wide(in_u, "CONTOSO\\alice")
+            write_stack_args(rsp_va, [64u64])
+            assert dispatch_name(mut st, "credui.dll", "CredUIParseUserNameW", Win64Args.from_regs(in_u, out_u, 64, out_d, rsp_va)) == .Some(0u64)
+            assert (try win32_rt_base.read_wstr_u16(out_u, 64)).ok() == .Some("alice")
+            assert (try win32_rt_base.read_wstr_u16(out_d, 64)).ok() == .Some("CONTOSO")
+
+            write_ascii(in_u, "bob@example.invalid")
+            assert credui_parse_user_name_a(in_u, out_u, 64u32, out_d, 64u32) == NO_ERROR
+            assert (try win32_rt_base.read_cstr_u8(out_u, 64)).ok() == .Some("bob@example.invalid")
+            assert (try win32_rt_base.read_cstr_u8(out_d, 64)).ok() == .Some("")
+            write_ascii(in_u, "badonly")
+            assert credui_parse_user_name_a(in_u, out_u, 64u32, out_d, 64u32) == ERROR_INVALID_ACCOUNT_NAME
+            write_ascii(in_u, "DOM\\")
+            assert credui_parse_user_name_a(in_u, out_u, 64u32, out_d, 64u32) == ERROR_INVALID_ACCOUNT_NAME
+            write_ascii(in_u, "DOM\\alice")
+            assert credui_parse_user_name_a(in_u, out_u, 3u32, out_d, 64u32) == ERROR_INSUFFICIENT_BUFFER
+
+            // CredPackAuthenticationBufferW / CredUnPackAuthenticationBufferW (generic + protected via 9-arg dispatch!).
+            let pwd_va = page + 2601
+            let packed_va = page + 3001
+            let pcb_va = page + 2801
+            write_wide(in_u, "CORP\\alice")
+            write_wide(pwd_va, "correct-horse-99")
+            let flags = CRED_PACK_GENERIC_CREDENTIALS | CRED_PACK_PROTECTED_CREDENTIALS
+            write_stack_args(rsp_va, [pcb_va])
+            assert dispatch_name(mut st, "credui.dll", "CredPackAuthenticationBufferW", Win64Args.from_regs(flags.to_u64(), in_u, pwd_va, 0, rsp_va)) == .Some(0u64)
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            let cb_packed = guest_read_u32(pcb_va) ?? 0u32
+            assert cb_packed > 32u32
+            assert dispatch_name(mut st, "credui.dll", "CredPackAuthenticationBufferW", Win64Args.from_regs(flags.to_u64(), in_u, pwd_va, packed_va, rsp_va)) == .Some(1u64)
+
+            // Protected packed buffer must not contain plaintext password!
+            let pbytes = Vec.zeroed_u8(cb_packed.to_u64())
+            assert guest_read_exact(packed_va, mut pbytes.view_of_mut())
+            let pwd_u16 = std.bytes.Bytes.new()
+            port_bytes.encode_utf16_le_into("correct-horse-99", mut pwd_u16)
+            assert !bytes_contain_subseq(pbytes.view_of(), pwd_u16.view_of())
+
+            let cch_u = page + 3501
+            let cch_d = page + 3517
+            let cch_p = page + 3533
+            let out_p = page + 3601
+            assert guest_write_u32(cch_u, 64u32) && guest_write_u32(cch_d, 64u32) && guest_write_u32(cch_p, 64u32)
+            write_stack_args(rsp_va, [cch_u, out_d, cch_d, out_p, cch_p])
+            // Without CRED_PACK_PROTECTED_CREDENTIALS fails honestly.
+            assert dispatch_name(mut st, "credui.dll", "CredUnPackAuthenticationBufferW", Win64Args.from_regs(0, packed_va, cb_packed.to_u64(), out_u, rsp_va)) == .Some(0u64)
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            assert dispatch_name(mut st, "credui.dll", "CredUnPackAuthenticationBufferW", Win64Args.from_regs(CRED_PACK_PROTECTED_CREDENTIALS.to_u64(), packed_va, cb_packed.to_u64(), out_u, rsp_va)) == .Some(1u64)
+            assert (try win32_rt_base.read_wstr_u16(out_u, 64)).ok() == .Some("alice")
+            assert (try win32_rt_base.read_wstr_u16(out_d, 64)).ok() == .Some("CORP")
+            assert (try win32_rt_base.read_wstr_u16(out_p, 64)).ok() == .Some("correct-horse-99")
+
+            // CredIsMarshaledCredential{A,W}.
+            write_ascii(in_u, "@@B123456")
+            assert cred_is_marshaled_credential_a(in_u) == WIN32_TRUE
+            write_wide(in_u, "@@")
+            assert cred_is_marshaled_credential_w(in_u) == WIN32_FALSE
+            write_ascii(in_u, "alice")
+            assert cred_is_marshaled_credential_a(in_u) == WIN32_FALSE
+
+            st.destroy()
+            assert st.live_alloc_count() == 0
+            free_scratch(page)
+        }
+    }
+}
+
+test "extended cryptsp hmac streaming dpapi empty and msasn1 options bitstring utf8" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let page = alloc_scratch()
+            let st = CryptExtraState.new()
+
+            // Named keyset create / duplicate reject / reopen / delete.
+            let hp_va = page + 16
+            let cont_va = page + 64
+            write_ascii(cont_va, "TestKeyset1")
+            assert crypt_acquire_context_a(mut st, hp_va, cont_va, 0, PROV_RSA_AES, 0) == WIN32_FALSE
+            assert get_last_error() == NTE_BAD_KEYSET
+            assert crypt_acquire_context_a(mut st, hp_va, cont_va, 0, PROV_RSA_AES, CRYPT_NEWKEYSET) == WIN32_TRUE
+            let hp = guest_read_u64(hp_va) ?? 0u64
+            assert crypt_acquire_context_a(mut st, hp_va, cont_va, 0, PROV_RSA_AES, CRYPT_NEWKEYSET) == WIN32_FALSE
+            assert get_last_error() == NTE_EXISTS
+
+            // CryptGetProvParam two-call sizing.
+            let len_va = page + 128
+            let out_va = page + 160
+            assert crypt_get_prov_param(mut st, hp, PP_NAME, 0, len_va, 0) == WIN32_TRUE
+            assert crypt_get_prov_param(mut st, hp, PP_NAME, out_va, len_va, 0) == WIN32_TRUE
+            assert (try win32_rt_base.read_cstr_u8(out_va, 256)).ok() == .Some(MS_ENH_RSA_AES_PROV)
+            assert crypt_get_prov_param(mut st, hp, PP_PROVTYPE, out_va, len_va, 0) == WIN32_TRUE
+            assert guest_read_u32(out_va) == .Some(PROV_RSA_AES)
+            assert crypt_set_prov_param(st, hp, 1u32, 0, 0) == WIN32_FALSE
+            assert get_last_error() == NTE_NOT_SUPPORTED
+
+            // Multi-alg digest lengths (MD5, SHA-1, SHA-384, SHA-512) and unsupported alg.
+            let hh_va = page + 256
+            assert crypt_create_hash(mut st, hp, 0x0000_8099u32, 0, 0, hh_va) == WIN32_FALSE
+            assert get_last_error() == NTE_BAD_ALGID
+            let algs: [(u32, u32); 4] = [(CALG_MD5, 16u32), (CALG_SHA1, 20u32), (CALG_SHA_384, 48u32), (CALG_SHA_512, 64u32)]
+            for pair in algs {
+                let (alg, dlen) = pair
+                assert crypt_create_hash(mut st, hp, alg, 0, 0, hh_va) == WIN32_TRUE
+                let hh = guest_read_u64(hh_va) ?? 0u64
+                assert crypt_get_hash_param(mut st, hh, HP_HASHVAL, 0, len_va, 0) == WIN32_TRUE
+                assert guest_read_u32(len_va) == .Some(dlen)
+                assert crypt_destroy_hash(mut st, hh) == WIN32_TRUE
+            }
+
+            // CryptGenKey + CryptDuplicateKey + CALG_HMAC + HP_HMAC_INFO.
+            let hk_va = page + 272
+            let hkd_va = page + 280
+            assert crypt_gen_key(mut st, hp, CALG_AES_128, CRYPT_EXPORTABLE, hk_va) == WIN32_TRUE
+            let hk = guest_read_u64(hk_va) ?? 0u64
+            assert crypt_duplicate_key(mut st, hk, 0, 0, hkd_va) == WIN32_TRUE
+            let hkd = guest_read_u64(hkd_va) ?? 0u64
+            assert hkd != hk
+            assert crypt_create_hash(mut st, hp, CALG_HMAC, hk, 0, hh_va) == WIN32_TRUE
+            let hmac_h = guest_read_u64(hh_va) ?? 0u64
+            let hmac_info = page + 320
+            assert guest_write_u32(hmac_info, CALG_SHA_256)
+            assert crypt_set_hash_param(mut st, hmac_h, HP_HMAC_INFO, hmac_info, 0) == WIN32_TRUE
+            write_ascii(page + 400, "hello")
+            assert crypt_hash_data(st, hmac_h, page + 400, 5u32, 0) == WIN32_TRUE
+            assert guest_write_u32(len_va, 64u32)
+            assert crypt_get_hash_param(mut st, hmac_h, HP_HASHVAL, out_va, len_va, 0) == WIN32_TRUE
+            assert guest_read_u32(len_va) == .Some(32u32)
+
+            // Multi-chunk CBC streaming (Final=0 then Final=1) + simultaneous hHash.
+            let enc_hash_va = page + 288
+            let dec_hash_va = page + 296
+            assert crypt_create_hash(mut st, hp, CALG_SHA_256, 0, 0, enc_hash_va) == WIN32_TRUE
+            assert crypt_create_hash(mut st, hp, CALG_SHA_256, 0, 0, dec_hash_va) == WIN32_TRUE
+            let eh = guest_read_u64(enc_hash_va) ?? 0u64
+            let dh = guest_read_u64(dec_hash_va) ?? 0u64
+            let blk1: [u8; 16] = [0x11u8; 16]
+            let blk2: [u8; 5] = [0x22u8; 5]
+            let b1_va = page + 512
+            let b2_va = page + 576
+            assert guest_write_exact(b1_va, blk1)
+            assert guest_write_exact(b2_va, blk2)
+            assert guest_write_u32(len_va, 16u32)
+            assert crypt_encrypt(mut st, hk, eh, 0, 0, b1_va, len_va, 32u32) == WIN32_TRUE
+            assert guest_write_u32(len_va, 5u32)
+            assert crypt_encrypt(mut st, hk, eh, 1, 0, b2_va, len_va, 32u32) == WIN32_TRUE
+            assert guest_read_u32(len_va) == .Some(16u32)
+            assert guest_write_u32(len_va, 16u32)
+            assert crypt_decrypt(mut st, hkd, dh, 0, 0, b1_va, len_va) == WIN32_TRUE
+            assert guest_write_u32(len_va, 16u32)
+            assert crypt_decrypt(mut st, hkd, dh, 1, 0, b2_va, len_va) == WIN32_TRUE
+            assert guest_read_u32(len_va) == .Some(5u32)
+            assert guest_write_u32(len_va, 32u32)
+            assert crypt_get_hash_param(mut st, eh, HP_HASHVAL, page + 640, len_va, 0) == WIN32_TRUE
+            assert crypt_get_hash_param(mut st, dh, HP_HASHVAL, page + 704, len_va, 0) == WIN32_TRUE
+            assert read_hex(page + 640, 32) == read_hex(page + 704, 32)
+
+            // Delete named keyset cleanly.
+            assert crypt_release_context(mut st, hp, 0) == WIN32_TRUE
+            assert crypt_acquire_context_a(mut st, hp_va, cont_va, 0, PROV_RSA_AES, CRYPT_DELETEKEYSET) == WIN32_TRUE
+            assert crypt_acquire_context_a(mut st, hp_va, cont_va, 0, PROV_RSA_AES, 0) == WIN32_FALSE
+
+            // DPAPI: empty payload + NULL descr vs empty descr + LOCAL_MACHINE + NoUI + 7-arg dispatch.
+            let in_b = page + 800
+            let out_b = page + 832
+            let pt_b = page + 864
+            let descr_ptr = page + 896
+            let rsp = page + 960
+            assert guest_write_u32(in_b, 0u32) && guest_write_u64(in_b + 8, 0u64)
+            write_stack_args(rsp, [0u64, CRYPTPROTECT_LOCAL_MACHINE.to_u64(), out_b])
+            assert dispatch_name(mut st, "dpapi.dll", "CryptProtectDataNoUI", Win64Args.from_regs(in_b, 0, 0, 0, rsp)) == .Some(1u64)
+            write_stack_args(rsp, [0u64, 0u64, pt_b])
+            assert dispatch_name(mut st, "dpapi.dll", "CryptUnprotectDataNoUI", Win64Args.from_regs(out_b, descr_ptr, 0, 0, rsp)) == .Some(1u64)
+            assert guest_read_u32(pt_b) == .Some(0u32)
+            assert guest_read_u64(descr_ptr) == .Some(0u64) // NULL descr round-trips as NULL
+            let empty_d = page + 912
+            write_wide(empty_d, "")
+            assert crypt_protect_data(mut st, in_b, empty_d, 0, 0, 0, 0, out_b) == WIN32_TRUE
+            assert crypt_unprotect_data(mut st, out_b, descr_ptr, 0, 0, 0, 0, pt_b) == WIN32_TRUE
+            let ed_va = guest_read_u64(descr_ptr) ?? 0u64
+            assert ed_va != 0u64
+            assert (try win32_rt_base.read_wstr_u16(ed_va, 8)).ok() == .Some("")
+
+            // msasn1: options, high-tag-number (>=31), BER indefinite length, BitString, UTF8String, caller pbBuf, DecAlloc/Realloc/Free.
+            let mod_h = asn1_create_module(mut st, 1, ASN1_BER_RULE_DER, 0, 1, 0, 0, 0, 0, 0)
+            let enc_va = page + 1024
+            let cbuf_va = page + 1100
+            assert asn1_create_encoder(mut st, mod_h, enc_va, cbuf_va, 64u32, 0) == ASN1_SUCCESS
+            let enc_h = guest_read_u64(enc_va) ?? 0u64
+            let opt_va = page + 1040
+            assert guest_write_u32(opt_va, ASN1OPT_GET_RULE)
+            assert asn1_get_encoder_option(st, enc_h, opt_va) == ASN1_SUCCESS
+            assert guest_read_u32(opt_va + 8) == .Some(ASN1_BER_RULE_DER)
+            assert guest_write_u32(opt_va, ASN1OPT_CHANGE_RULE) && guest_write_u32(opt_va + 8, ASN1_BER_RULE_BER)
+            assert asn1_set_encoder_option(mut st, enc_h, opt_va) == ASN1_SUCCESS
+
+            // High-tag-number [42] context-specific -> 0x9F 0x2A.
+            assert asn1_ber_enc_tag(mut st, enc_h, ASN1_TAG_CONTEXT | 42u32) == 1
+            assert guest_read_u8(cbuf_va) == .Some(0x9Fu8)
+            assert guest_read_u8(cbuf_va + 1) == .Some(0x2Au8)
+            // BitString (11 bits) + valid/invalid UTF8String.
+            let bs_va = page + 1200
+            assert guest_write_u8(bs_va, 0xAAu8) && guest_write_u8(bs_va + 1, 0xE0u8)
+            assert asn1_ber_enc_bit_string(mut st, enc_h, ASN1_TAG_BITSTRING, 11u32, bs_va) == 1
+            let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+            assert guest_write_exact(page + 1216, bad_utf8)
+            assert asn1_enc_byte_string(mut st, enc_h, ASN1_TAG_UTF8STRING, 2u32, page + 1216, true) == 0
+            assert asn1_get_encoder_error(st, enc_h) == ASN1_ERR_UTF8
+            let ok_utf8 = std.bytes.of_str("ok")
+            assert guest_write_exact(page + 1224, ok_utf8.view_of())
+            assert asn1_enc_byte_string(mut st, enc_h, ASN1_TAG_UTF8STRING, 2u32, page + 1224, true) == 1
+            let .Some(enc_bytes) = asn1_encoder_bytes(st, enc_h) else { assert false; return }
+
+            let dec_va = page + 1056
+            assert asn1_create_decoder(mut st, mod_h, dec_va, cbuf_va, enc_bytes.len().to_u32(), 0) == ASN1_SUCCESS
+            let dec_h = guest_read_u64(dec_va) ?? 0u64
+            let cons_va = page + 1240
+            assert asn1_ber_dec_tag(mut st, dec_h, ASN1_TAG_CONTEXT | 42u32, cons_va) == 1
+            assert guest_read_u32(cons_va) == .Some(0u32)
+            let bs_out = page + 1256
+            assert asn1_ber_dec_bit_string(mut st, dec_h, ASN1_TAG_BITSTRING, bs_out) == 1
+            assert guest_read_u32(bs_out) == .Some(11u32)
+            asn1_len_ptr_free(mut st, bs_out)
+            assert asn1_dec_byte_string(mut st, dec_h, ASN1_TAG_UTF8STRING, bs_out, true) == 1
+            asn1_len_ptr_free(mut st, bs_out)
+
+            // BER indefinite length accepted when decoder rule is changed to BER.
+            let indef_va = page + 1300
+            let indef: [u8; 6] = [0x30u8, 0x80u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8]
+            assert guest_write_exact(indef_va, indef)
+            assert asn1_create_decoder(mut st, mod_h, dec_va, indef_va, 6u32, 0) == ASN1_SUCCESS
+            let id_h = guest_read_u64(dec_va) ?? 0u64
+            assert guest_write_u32(opt_va, ASN1OPT_CHANGE_RULE) && guest_write_u32(opt_va + 8, ASN1_BER_RULE_BER)
+            assert asn1_set_decoder_option(mut st, id_h, opt_va) == ASN1_SUCCESS
+            let sub_va = page + 1320
+            assert asn1_ber_dec_explicit_tag(mut st, id_h, ASN1_TAG_SEQUENCE, sub_va, 0) == 1
+            let sub_h = guest_read_u64(sub_va) ?? 0u64
+            assert asn1_ber_dec_not_end_of_contents(st, sub_h, 0) == 1
+            assert asn1_ber_dec_null(mut st, sub_h, ASN1_TAG_NULL) == 1
+            assert asn1_ber_dec_not_end_of_contents(st, sub_h, 0) == 0
+            assert asn1_ber_dec_end_of_contents(mut st, id_h, sub_h, 0) == 1
+            assert asn1_decoder_remaining(st, id_h) == 0
+
+            // ASN1DecAlloc / Realloc / Free + custom register_exports_at.
+            let mem = asn1_dec_alloc(mut st, id_h, 16u32)
+            assert mem != 0u64
+            let mem2 = asn1_dec_realloc(mut st, id_h, mem, 64u32)
+            assert mem2 != 0u64
+            asn1_free(mut st, mem2)
+
+            let reg = win32_abi_core.DllRegistry.new()
+            let custom_base: u64 = 0xFFFF_1111_0000_0000u64
+            assert (try register_exports_at(mut reg, custom_base, 32u64)).is_ok()
+            assert (try reg.resolve_name("cryptsp.dll", "CryptAcquireContextW")) is .Ok(.FnPtr(0xFFFF_1111_0000_0020u64))
+
+            st.destroy()
+            assert st.live_prov_count() == 0
+            assert st.live_hash_count() == 0
+            assert st.live_key_count() == 0
+            assert st.live_asn1_count() == 0
+            assert st.live_alloc_count() == 0
+            free_scratch(page)
+        }
+    }
+}

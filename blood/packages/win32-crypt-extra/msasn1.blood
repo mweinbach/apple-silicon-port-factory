@@ -1,0 +1,2210 @@
+/// Clean-room MIT/Apache-2.0 `msasn1.dll` ITU-T X.690 BER/CER/DER runtime.
+///
+/// All `ASN1module_t`, `ASN1encoding_t`, `ASN1decoding_t`, and internal block
+/// handles are generational `win32_rt_base.HandleTable` identifiers tagged in
+/// bits `56..63` with `HASN1_TAG` (`0x35 << 56`, ASCII `'5'`). Cross-kind
+/// handle misuse (for example passing an `ASN1module_t` where an
+/// `ASN1encoding_t` is expected) fails cleanly with `ASN1_ERR_BADARGS` / `0`.
+///
+/// `ASN1tag_t` (`u32`) packs `(class << 30) | (constructed << 29) | tag_number`
+/// (with `tag_number` in `0..=0x1FFF_FFFF`). `ASN1BEREncExplicitTag` always
+/// sets the constructed bit on the wire and `ASN1BEREncEndOfContents` patches
+/// the minimal definite DER length (or emits `0x00, 0x00` for indefinite CER).
+///
+/// `ASN1_Encode` and `ASN1_Decode` validate handles, rules, and PDU indices,
+/// and return honest `ASN1_ERR_NYI` (`-1052`) because arbitrary x86-64 guest
+/// encoder/decoder function pointers in a module table cannot be invoked
+/// directly from pure Blood without a host-to-guest callback bridge.
+///
+/// All length, tag, integer, OID, and string operations are overflow- and
+/// bounds-checked; every caller-visible heap allocation (`ASN1octetstring_t`,
+/// `ASN1bitstring_t`, `ASN1charstring_t`, `ASN1objectidentifier_t`,
+/// `ASN1DecAlloc`) lives on `CryptExtraState`'s lazy `PROT_RW` `GuestHeap` and
+/// is tracked for safe release by `ASN1*_free`, `ASN1Free`, `ASN1_FreeEncoded`,
+/// `ASN1_FreeDecoded`, and `CryptExtraState.destroy()`.
+namespace win32_crypt_extra
+
+// Encoding rules (`ASN1encodingrule_e`, `msasn1.h`).
+pub const ASN1_PER_RULE_ALIGNED: u32 = 0x0001
+pub const ASN1_PER_RULE_UNALIGNED: u32 = 0x0002
+pub const ASN1_PER_RULE: u32 = 0x0003
+pub const ASN1_BER_RULE_BER: u32 = 0x0100
+pub const ASN1_BER_RULE_CER: u32 = 0x0200
+pub const ASN1_BER_RULE_DER: u32 = 0x0400
+pub const ASN1_BER_RULE: u32 = 0x0700
+
+// Error codes (`ASN1error_e`, `msasn1.h`).
+pub const ASN1_SUCCESS: i32 = 0
+pub const ASN1_WRN_EXTENDED: i32 = 1001
+pub const ASN1_WRN_NOEOD: i32 = 1002
+pub const ASN1_ERR_INTERNAL: i32 = -1001
+pub const ASN1_ERR_EOD: i32 = -1002
+pub const ASN1_ERR_CORRUPT: i32 = -1003
+pub const ASN1_ERR_LARGE: i32 = -1004
+pub const ASN1_ERR_CONSTRAINT: i32 = -1005
+pub const ASN1_ERR_MEMORY: i32 = -1006
+pub const ASN1_ERR_OVERFLOW: i32 = -1007
+pub const ASN1_ERR_BADPDU: i32 = -1008
+pub const ASN1_ERR_BADARGS: i32 = -1009
+pub const ASN1_ERR_BADREAL: i32 = -1010
+pub const ASN1_ERR_BADTAG: i32 = -1011
+pub const ASN1_ERR_CHOICE: i32 = -1012
+pub const ASN1_ERR_RULE: i32 = -1013
+pub const ASN1_ERR_UTF8: i32 = -1014
+pub const ASN1_ERR_PDU_TYPE: i32 = -1051
+pub const ASN1_ERR_NYI: i32 = -1052
+
+// Tag class / constructed masks in `ASN1tag_t`.
+pub const ASN1_TAG_UNIVERSAL: u32 = 0x0000_0000
+pub const ASN1_TAG_APPLICATION: u32 = 0x4000_0000
+pub const ASN1_TAG_CONTEXT: u32 = 0x8000_0000
+pub const ASN1_TAG_PRIVATE: u32 = 0xC000_0000
+pub const ASN1_TAG_CONSTRUCTED: u32 = 0x2000_0000
+pub const ASN1_TAG_NUMBER_MASK: u32 = 0x1FFF_FFFF
+
+// Common universal tags (ITU-T X.680).
+pub const ASN1_TAG_BOOL: u32 = 0x01
+pub const ASN1_TAG_INTEGER: u32 = 0x02
+pub const ASN1_TAG_BITSTRING: u32 = 0x03
+pub const ASN1_TAG_OCTETSTRING: u32 = 0x04
+pub const ASN1_TAG_NULL: u32 = 0x05
+pub const ASN1_TAG_OID: u32 = 0x06
+pub const ASN1_TAG_UTF8STRING: u32 = 0x0C
+pub const ASN1_TAG_SEQUENCE: u32 = 0x10
+pub const ASN1_TAG_SET: u32 = 0x11
+pub const ASN1_TAG_PRINTABLESTRING: u32 = 0x13
+pub const ASN1_TAG_IA5STRING: u32 = 0x16
+
+// Encoder/decoder option IDs (`ASN1option_e`, `msasn1.h`).
+pub const ASN1OPT_CHANGE_RULE: u32 = 0x101
+pub const ASN1OPT_GET_RULE: u32 = 0x201
+pub const ASN1OPT_NOTCHAR: u32 = 0x102
+pub const ASN1OPT_GET_ENCODED_LEN: u32 = 0x202
+pub const ASN1OPT_GET_FLAGS: u32 = 0x203
+pub const ASN1OPT_SET_FLAGS: u32 = 0x103
+
+// Block flags.
+pub const ASN1_DER_SET_OF_BLOCK: u32 = 0x0001
+
+priv const ASN1_MAX_OID_ARCS: u64 = 128
+priv const ASN1_MAX_DEPTH: u64 = 64
+
+priv fn is_supported_ber_rule(rule: u32) -> bool {
+    rule == ASN1_BER_RULE_BER || rule == ASN1_BER_RULE_CER || rule == ASN1_BER_RULE_DER
+}
+
+priv fn insert_asn1_ref(mut state: CryptExtraState, r: Asn1Ref) -> Option<u64> {
+    if state.destroyed {
+        return .None
+    }
+    let .Ok(outer) = (try state.asn1.insert(.Other, r)) else {
+        return .None
+    }
+    let _ = state.live_asn1.insert(outer)
+    .Some(tag_handle(HASN1_TAG, outer))
+}
+
+priv fn insert_asn1_mod(mut state: CryptExtraState, entry: Asn1ModuleEntry) -> Option<u64> {
+    let .Ok(mi) = (try state.asn1_mods.insert(.Other, entry)) else { return .None }
+    let .Some(h) = insert_asn1_ref(mut state, .Module(mi)) else {
+        let _ = (try state.asn1_mods.close(mi)).is_ok()
+        return .None
+    }
+    .Some(h)
+}
+
+priv fn insert_asn1_enc(mut state: CryptExtraState, move entry: Asn1EncoderEntry) -> Option<u64> {
+    let .Ok(ei) = (try state.asn1_encs.insert(.Other, move entry)) else { return .None }
+    let .Some(h) = insert_asn1_ref(mut state, .Encoder(ei)) else {
+        let _ = (try state.asn1_encs.close(ei)).is_ok()
+        return .None
+    }
+    .Some(h)
+}
+
+priv fn insert_asn1_dec(mut state: CryptExtraState, move entry: Asn1DecoderEntry) -> Option<u64> {
+    let .Ok(di) = (try state.asn1_decs.insert(.Other, move entry)) else { return .None }
+    let .Some(h) = insert_asn1_ref(mut state, .Decoder(di)) else {
+        let _ = (try state.asn1_decs.close(di)).is_ok()
+        return .None
+    }
+    .Some(h)
+}
+
+priv fn insert_asn1_blk(mut state: CryptExtraState, move entry: Asn1BlockEntry) -> Option<u64> {
+    let .Ok(bi) = (try state.asn1_blks.insert(.Other, move entry)) else { return .None }
+    let .Some(h) = insert_asn1_ref(mut state, .Block(bi)) else {
+        let _ = (try state.asn1_blks.close(bi)).is_ok()
+        return .None
+    }
+    .Some(h)
+}
+
+priv fn resolve_asn1_mod(state: CryptExtraState, h: u64) -> Option<(u64, u64)> {
+    if state.destroyed { return .None }
+    let .Some(outer) = untag_handle(h, HASN1_TAG) else { return .None }
+    match state.asn1.get(outer) {
+        .Some(.Module(mi)) => .Some((outer, mi))
+        _ => .None
+    }
+}
+
+priv fn resolve_asn1_enc(state: CryptExtraState, h: u64) -> Option<(u64, u64)> {
+    if state.destroyed { return .None }
+    let .Some(outer) = untag_handle(h, HASN1_TAG) else { return .None }
+    match state.asn1.get(outer) {
+        .Some(.Encoder(ei)) => .Some((outer, ei))
+        _ => .None
+    }
+}
+
+priv fn resolve_asn1_dec(state: CryptExtraState, h: u64) -> Option<(u64, u64)> {
+    if state.destroyed { return .None }
+    let .Some(outer) = untag_handle(h, HASN1_TAG) else { return .None }
+    match state.asn1.get(outer) {
+        .Some(.Decoder(di)) => .Some((outer, di))
+        _ => .None
+    }
+}
+
+priv fn resolve_asn1_blk(state: CryptExtraState, h: u64) -> Option<(u64, u64)> {
+    if state.destroyed { return .None }
+    let .Some(outer) = untag_handle(h, HASN1_TAG) else { return .None }
+    match state.asn1.get(outer) {
+        .Some(.Block(bi)) => .Some((outer, bi))
+        _ => .None
+    }
+}
+
+priv fn enc_set_err(mut state: CryptExtraState, ei: u64, err: i32) {
+    let _ = state.asn1_encs.get_mut(ei) { e =>
+        e.last_err = err
+    }
+}
+
+priv fn dec_set_err(mut state: CryptExtraState, di: u64, err: i32) {
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        d.last_err = err
+    }
+}
+
+priv fn enc_append(mut state: CryptExtraState, ei: u64, bytes: [u8]) -> bool {
+    let ok = false
+    let _ = state.asn1_encs.get_mut(ei) { e =>
+        let new_len = match (try port_bytes.checked_add_u64(e.buf.len(), bytes.len())) {
+            .Ok(v) => v
+            .Err(_) => {
+                e.last_err = ASN1_ERR_OVERFLOW
+                return
+            }
+        }
+        if new_len > MAX_ASN1_BUF_BYTES {
+            e.last_err = ASN1_ERR_MEMORY
+            return
+        }
+        if e.caller_buf_va != 0 && new_len > e.caller_buf_cap.to_u64() {
+            e.last_err = ASN1_ERR_OVERFLOW
+            return
+        }
+        for b in bytes {
+            e.buf.push(b)
+        }
+        ok = true
+    }
+    ok
+}
+
+priv fn enc_mirror_caller_buf(mut state: CryptExtraState, ei: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let (caller_va, caller_cap, data) = match state.asn1_encs.get(ei) {
+        .Some(e) => {
+            if e.caller_buf_va == 0 {
+                return true
+            }
+            (e.caller_buf_va, e.caller_buf_cap, e.buf.clone())
+        }
+        .None => return false
+    }
+    if data.len() > caller_cap.to_u64() {
+        enc_set_err(mut state, ei, ASN1_ERR_OVERFLOW)
+        return false
+    }
+    if !data.is_empty() && !guest_write_exact(caller_va, data.view_of()) {
+        enc_set_err(mut state, ei, ASN1_ERR_BADARGS)
+        return false
+    }
+    true
+}
+
+priv fn encode_tag_bytes(tag: u32) -> Vec<u8> {
+    let cls = ((tag >> 30) & 3u32).to_u8()
+    let cons = ((tag >> 29) & 1u32).to_u8()
+    let num = tag & ASN1_TAG_NUMBER_MASK
+    let out: Vec<u8> = Vec.with_capacity(6)
+    let prefix = (cls << 6) | (cons << 5)
+    if num < 31u32 {
+        out.push(prefix | num.to_u8())
+        return out
+    }
+    out.push(prefix | 0x1Fu8)
+    let rev: [u8; 5] = [0u8; 5]
+    let count: u64 = 0
+    let rem = num
+    while rem > 0u32 {
+        rev[count] = (rem & 0x7Fu32).to_u8()
+        rem = rem >> 7
+        count += 1
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        let b = if i == 0 { rev[i] } else { rev[i] | 0x80u8 }
+        out.push(b)
+    }
+    out
+}
+
+priv fn encode_length_bytes(len: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(5)
+    if len < 128u32 {
+        out.push(len.to_u8())
+        return out
+    }
+    if len <= 0xFFu32 {
+        out.push(0x81u8)
+        out.push(len.to_u8())
+    } else if len <= 0xFFFFu32 {
+        out.push(0x82u8)
+        out.push(((len >> 8) & 0xFFu32).to_u8())
+        out.push((len & 0xFFu32).to_u8())
+    } else if len <= 0xFF_FFFFu32 {
+        out.push(0x83u8)
+        out.push(((len >> 16) & 0xFFu32).to_u8())
+        out.push(((len >> 8) & 0xFFu32).to_u8())
+        out.push((len & 0xFFu32).to_u8())
+    } else {
+        out.push(0x84u8)
+        out.push(((len >> 24) & 0xFFu32).to_u8())
+        out.push(((len >> 16) & 0xFFu32).to_u8())
+        out.push(((len >> 8) & 0xFFu32).to_u8())
+        out.push((len & 0xFFu32).to_u8())
+    }
+    out
+}
+
+priv fn parse_tag_at(buf: [u8], pos: u64) -> Result<(u32, u64), i32> {
+    if pos >= buf.len() {
+        return .Err(ASN1_ERR_EOD)
+    }
+    let first = buf[pos]
+    let cls = ((first >> 6) & 3u8).to_u32()
+    let cons = ((first >> 5) & 1u8).to_u32()
+    let low = first & 0x1Fu8
+    if low < 31u8 {
+        let tag = (cls << 30) | (cons << 29) | low.to_u32()
+        return .Ok((tag, pos + 1))
+    }
+    let cur = pos + 1
+    if cur >= buf.len() {
+        return .Err(ASN1_ERR_EOD)
+    }
+    // ITU-T X.690 §8.1.2.4.2(c): first subsequent octet must not be 0x80 (non-minimal).
+    if buf[cur] == 0x80u8 {
+        return .Err(ASN1_ERR_CORRUPT)
+    }
+    let num: u64 = 0
+    let done = false
+    while cur < buf.len() {
+        let b = buf[cur]
+        cur += 1
+        if num > (ASN1_TAG_NUMBER_MASK.to_u64() >> 7) {
+            return .Err(ASN1_ERR_OVERFLOW)
+        }
+        num = (num << 7) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 {
+            done = true
+            break
+        }
+    }
+    if !done {
+        return .Err(ASN1_ERR_EOD)
+    }
+    if num < 31u64 || num > ASN1_TAG_NUMBER_MASK.to_u64() {
+        return .Err(ASN1_ERR_CORRUPT)
+    }
+    .Ok(((cls << 30) | (cons << 29) | num.to_u32(), cur))
+}
+
+priv fn parse_length_at(buf: [u8], pos: u64, rule: u32) -> Result<(u32, bool, u64), i32> {
+    if pos >= buf.len() {
+        return .Err(ASN1_ERR_EOD)
+    }
+    let first = buf[pos]
+    if first < 0x80u8 {
+        return .Ok((first.to_u32(), false, pos + 1))
+    }
+    if first == 0xFFu8 {
+        return .Err(ASN1_ERR_CORRUPT)
+    }
+    if first == 0x80u8 {
+        if rule == ASN1_BER_RULE_DER {
+            return .Err(ASN1_ERR_CORRUPT)
+        }
+        return .Ok((0u32, true, pos + 1))
+    }
+    let n = (first & 0x7Fu8).to_u64()
+    if n > 4 {
+        return .Err(ASN1_ERR_OVERFLOW)
+    }
+    let end = match (try port_bytes.checked_add_u64(pos + 1, n)) {
+        .Ok(v) => v
+        .Err(_) => return .Err(ASN1_ERR_OVERFLOW)
+    }
+    if end > buf.len() {
+        return .Err(ASN1_ERR_EOD)
+    }
+    if (rule == ASN1_BER_RULE_DER || rule == ASN1_BER_RULE_CER) && buf[pos + 1] == 0u8 {
+        return .Err(ASN1_ERR_CORRUPT)
+    }
+    let val: u32 = 0
+    for i in 0u64..n {
+        val = (val << 8) | buf[pos + 1 + i].to_u32()
+    }
+    if (rule == ASN1_BER_RULE_DER || rule == ASN1_BER_RULE_CER) && val < 128u32 {
+        return .Err(ASN1_ERR_CORRUPT)
+    }
+    .Ok((val, false, end))
+}
+
+priv fn free_asn1_ptr(mut state: CryptExtraState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0 && state.asn1_ptrs.remove(va) {
+        let _ = heap_free_raw(mut state, va)
+    }
+}
+
+priv fn free_oid_list(mut state: CryptExtraState, head: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = head
+    let steps: u64 = 0
+    while cur != 0 && steps <= ASN1_MAX_OID_ARCS {
+        if !state.asn1_ptrs.contains(cur) {
+            break
+        }
+        let next = guest_read_u64(cur) ?? 0u64
+        free_asn1_ptr(mut state, cur)
+        cur = next
+        steps += 1
+    }
+}
+
+priv fn encode_tlv(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    tag: u32,
+    content: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let tb = encode_tag_bytes(tag)
+    let lb = encode_length_bytes(content.len().to_u32())
+    let total = tb.len() + lb.len() + content.len()
+    let combined = std.bytes.Bytes.with_capacity(total)
+    combined.push_bytes(tb.view_of())
+    combined.push_bytes(lb.view_of())
+    if !content.is_empty() {
+        combined.push_bytes(content)
+    }
+    if !enc_append(mut state, ei, combined.view_of()) {
+        return 0
+    }
+    if !enc_mirror_caller_buf(mut state, ei) {
+        return 0
+    }
+    1
+}
+
+priv fn decode_primitive_tlv(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    expected_tag: u32,
+) -> Option<(Vec<u8>, u32)> {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return .None }
+    let res: Result<(Vec<u8>, u32), i32> = .Err(ASN1_ERR_BADARGS)
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        let (tag, after_tag) = match parse_tag_at(d.buf.view_of(), d.pos) {
+            .Ok(v) => v
+            .Err(e) => {
+                d.last_err = e
+                res = .Err(e)
+                return
+            }
+        }
+        if tag != expected_tag {
+            d.last_err = ASN1_ERR_BADTAG
+            res = .Err(ASN1_ERR_BADTAG)
+            return
+        }
+        let (len, indef, after_len) = match parse_length_at(d.buf.view_of(), after_tag, d.encoding_rule) {
+            .Ok(v) => v
+            .Err(e) => {
+                d.last_err = e
+                res = .Err(e)
+                return
+            }
+        }
+        if indef {
+            d.last_err = ASN1_ERR_CORRUPT
+            res = .Err(ASN1_ERR_CORRUPT)
+            return
+        }
+        let end = match (try port_bytes.checked_add_u64(after_len, len.to_u64())) {
+            .Ok(v) => v
+            .Err(_) => {
+                d.last_err = ASN1_ERR_OVERFLOW
+                res = .Err(ASN1_ERR_OVERFLOW)
+                return
+            }
+        }
+        if end > d.buf.len() {
+            d.last_err = ASN1_ERR_EOD
+            res = .Err(ASN1_ERR_EOD)
+            return
+        }
+        let content = d.buf.slice(after_len, end)
+        d.pos = end
+        res = .Ok((move content, d.encoding_rule))
+    }
+    res.ok()
+}
+
+/// Borrow/copy the accumulated encoded bytes of an `ASN1encoding_t` handle.
+pub fn asn1_encoder_bytes(state: CryptExtraState, enc_h: u64) -> Option<Vec<u8>> {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return .None }
+    match state.asn1_encs.get(ei) {
+        .Some(e) => .Some(e.buf.clone())
+        .None => .None
+    }
+}
+
+/// Return remaining unread byte count of an `ASN1decoding_t` handle (`0` if invalid).
+pub fn asn1_decoder_remaining(state: CryptExtraState, dec_h: u64) -> u64 {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    match state.asn1_decs.get(di) {
+        .Some(d) => if d.pos <= d.buf.len() { d.buf.len() - d.pos } else { 0 }
+        .None => 0
+    }
+}
+
+/// Return the guest buffer VA owned by an encoder after `ASN1BEREncFlush` (`0` if none).
+pub fn asn1_encoder_guest_buf(state: CryptExtraState, enc_h: u64) -> u64 {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    match state.asn1_encs.get(ei) {
+        .Some(e) => if e.owned_buf_va != 0 { e.owned_buf_va } else { e.caller_buf_va }
+        .None => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module / Encoder / Decoder lifecycle
+// ---------------------------------------------------------------------------
+
+/// `ASN1_CreateModule(nVersion, eRule, dwFlags, cPDUs, apfnEncoder, apfnDecoder, apfnFreeMemory, acbStructSize, nModuleName) -> ASN1module_t`.
+pub fn asn1_create_module(
+    mut state: CryptExtraState,
+    version: u32,
+    rule: u32,
+    flags: u32,
+    num_pdus: u32,
+    enc_table_va: u64,
+    dec_table_va: u64,
+    free_table_va: u64,
+    size_table_va: u64,
+    magic: u32,
+) -> u64 {
+    if state.destroyed || !is_supported_ber_rule(rule) {
+        return 0
+    }
+    let entry = Asn1ModuleEntry {
+        version
+        encoding_rule: rule
+        flags
+        num_pdus
+        enc_table_va
+        dec_table_va
+        free_table_va
+        size_table_va
+        magic
+    }
+    insert_asn1_mod(mut state, entry) ?? 0u64
+}
+
+/// `ASN1_CloseModule(pModule) -> void`.
+pub fn asn1_close_module(mut state: CryptExtraState, mod_h: u64) {
+    let .Some((outer, mi)) = resolve_asn1_mod(state, mod_h) else { return }
+    let _ = state.live_asn1.remove(outer)
+    let _ = (try state.asn1.close(outer)).is_ok()
+    let _ = (try state.asn1_mods.close(mi)).is_ok()
+}
+
+/// `ASN1_CreateEncoder(pModule, pEncoderInfo, pbBuf, cbBufSize, pParent) -> ASN1error_e`.
+pub fn asn1_create_encoder(
+    mut state: CryptExtraState,
+    mod_h: u64,
+    p_enc_out: u64,
+    pb_buf: u64,
+    cb_buf_size: u32,
+    parent_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || p_enc_out == 0 || !checked_va_span(p_enc_out, 8) {
+        return ASN1_ERR_BADARGS
+    }
+    if pb_buf != 0 && !checked_va_span(pb_buf, cb_buf_size.to_u64()) {
+        return ASN1_ERR_BADARGS
+    }
+    let (rule, flags) = match resolve_asn1_mod(state, mod_h) {
+        .Some((_, mi)) => match state.asn1_mods.get(mi) {
+            .Some(m) => (m.encoding_rule, m.flags)
+            .None => return ASN1_ERR_BADARGS
+        }
+        .None => return ASN1_ERR_BADARGS
+    }
+    if parent_h != 0 && resolve_asn1_enc(state, parent_h).is_none() {
+        return ASN1_ERR_BADARGS
+    }
+    let entry = Asn1EncoderEntry {
+        module_handle: mod_h
+        encoding_rule: rule
+        flags
+        last_err: ASN1_SUCCESS
+        parent_handle: parent_h
+        parent_blk: 0u64
+        caller_buf_va: pb_buf
+        caller_buf_cap: cb_buf_size
+        owned_buf_va: 0u64
+        buf: Vec.new()
+        open_len_offsets: Vec.new()
+        indefinite_flags: Vec.new()
+    }
+    let .Some(h) = insert_asn1_enc(mut state, move entry) else {
+        return ASN1_ERR_MEMORY
+    }
+    if !guest_write_u64(p_enc_out, h) {
+        asn1_close_encoder(mut state, h)
+        return ASN1_ERR_BADARGS
+    }
+    ASN1_SUCCESS
+}
+
+/// `ASN1_CloseEncoder(pEncoderInfo) -> void` (and `ASN1_CloseEncoder2`).
+pub fn asn1_close_encoder(mut state: CryptExtraState, enc_h: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some((outer, ei)) = resolve_asn1_enc(state, enc_h) else { return }
+    let owned_va: u64 = 0u64
+    let _ = state.live_asn1.remove(outer)
+    let _ = (try state.asn1.close(outer)).is_ok()
+    if (try state.asn1_encs.close(ei)) is .Ok(.Destroyed { value: e, .. }) {
+        owned_va = e.owned_buf_va
+    }
+    if owned_va != 0 {
+        free_asn1_ptr(mut state, owned_va)
+    }
+}
+
+/// `ASN1_CreateDecoder(pModule, pDecoderInfo, pbBuf, cbBufSize, pParent) -> ASN1error_e`.
+pub fn asn1_create_decoder(
+    mut state: CryptExtraState,
+    mod_h: u64,
+    p_dec_out: u64,
+    pb_buf: u64,
+    cb_buf_size: u32,
+    parent_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || p_dec_out == 0 || !checked_va_span(p_dec_out, 8) {
+        return ASN1_ERR_BADARGS
+    }
+    if cb_buf_size != 0u32 && pb_buf == 0 {
+        return ASN1_ERR_BADARGS
+    }
+    if cb_buf_size.to_u64() > MAX_ASN1_BUF_BYTES {
+        return ASN1_ERR_MEMORY
+    }
+    let (rule, flags) = match resolve_asn1_mod(state, mod_h) {
+        .Some((_, mi)) => match state.asn1_mods.get(mi) {
+            .Some(m) => (m.encoding_rule, m.flags)
+            .None => return ASN1_ERR_BADARGS
+        }
+        .None => return ASN1_ERR_BADARGS
+    }
+    if parent_h != 0 && resolve_asn1_dec(state, parent_h).is_none() {
+        return ASN1_ERR_BADARGS
+    }
+    let buf = Vec.zeroed_u8(cb_buf_size.to_u64())
+    if cb_buf_size > 0u32 && !guest_read_exact(pb_buf, mut buf.view_of_mut()) {
+        return ASN1_ERR_BADARGS
+    }
+    let entry = Asn1DecoderEntry {
+        module_handle: mod_h
+        encoding_rule: rule
+        flags
+        last_err: ASN1_SUCCESS
+        parent_handle: parent_h
+        guest_buf_va: pb_buf
+        buf
+        pos: 0u64
+        indefinite: false
+    }
+    let .Some(h) = insert_asn1_dec(mut state, move entry) else {
+        return ASN1_ERR_MEMORY
+    }
+    if !guest_write_u64(p_dec_out, h) {
+        asn1_close_decoder(mut state, h)
+        return ASN1_ERR_BADARGS
+    }
+    ASN1_SUCCESS
+}
+
+/// `ASN1_CloseDecoder(pDecoderInfo) -> void`.
+pub fn asn1_close_decoder(mut state: CryptExtraState, dec_h: u64) {
+    let .Some((outer, di)) = resolve_asn1_dec(state, dec_h) else { return }
+    let _ = state.live_asn1.remove(outer)
+    let _ = (try state.asn1.close(outer)).is_ok()
+    let _ = (try state.asn1_decs.close(di)).is_ok()
+}
+
+/// `ASN1_Encode(pEncoderInfo, pDataStruct, nPduNum, dwFlags, pbBufEncoded, cbBufEncoded) -> ASN1error_e`.
+///
+/// Validates handles and PDU bounds, then returns honest `ASN1_ERR_NYI` because
+/// guest-provided encoder callback tables cannot be executed directly.
+pub fn asn1_encode(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    p_data: u64,
+    pdu_num: u32,
+    dw_flags: u32,
+    pb_buf: u64,
+    cb_buf: u32,
+) -> i32 {
+    let _ = dw_flags
+    let _ = pb_buf
+    let _ = cb_buf
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return ASN1_ERR_BADARGS }
+    let mod_h = match state.asn1_encs.get(ei) {
+        .Some(e) => e.module_handle
+        .None => return ASN1_ERR_BADARGS
+    }
+    if p_data == 0 {
+        enc_set_err(mut state, ei, ASN1_ERR_BADARGS)
+        return ASN1_ERR_BADARGS
+    }
+    let num_pdus = match resolve_asn1_mod(state, mod_h) {
+        .Some((_, mi)) => match state.asn1_mods.get(mi) {
+            .Some(m) => m.num_pdus
+            .None => 0u32
+        }
+        .None => 0u32
+    }
+    if pdu_num == 0u32 || pdu_num > num_pdus {
+        enc_set_err(mut state, ei, ASN1_ERR_BADPDU)
+        return ASN1_ERR_BADPDU
+    }
+    enc_set_err(mut state, ei, ASN1_ERR_NYI)
+    ASN1_ERR_NYI
+}
+
+/// `ASN1_Decode(pDecoderInfo, ppDataStruct, nPduNum, dwFlags, pbBufEncoded, cbBufEncoded) -> ASN1error_e`.
+///
+/// Validates handles and PDU bounds, then returns honest `ASN1_ERR_NYI`.
+pub fn asn1_decode(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    pp_data: u64,
+    pdu_num: u32,
+    dw_flags: u32,
+    pb_buf: u64,
+    cb_buf: u32,
+) -> i32 {
+    let _ = dw_flags
+    let _ = pb_buf
+    let _ = cb_buf
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return ASN1_ERR_BADARGS }
+    let mod_h = match state.asn1_decs.get(di) {
+        .Some(d) => d.module_handle
+        .None => return ASN1_ERR_BADARGS
+    }
+    if pp_data == 0 {
+        dec_set_err(mut state, di, ASN1_ERR_BADARGS)
+        return ASN1_ERR_BADARGS
+    }
+    let num_pdus = match resolve_asn1_mod(state, mod_h) {
+        .Some((_, mi)) => match state.asn1_mods.get(mi) {
+            .Some(m) => m.num_pdus
+            .None => 0u32
+        }
+        .None => 0u32
+    }
+    if pdu_num == 0u32 || pdu_num > num_pdus {
+        dec_set_err(mut state, di, ASN1_ERR_BADPDU)
+        return ASN1_ERR_BADPDU
+    }
+    dec_set_err(mut state, di, ASN1_ERR_NYI)
+    ASN1_ERR_NYI
+}
+
+/// `ASN1_FreeEncoded(pEncoderInfo, pBufEncoded) -> void`.
+pub fn asn1_free_encoded(mut state: CryptExtraState, enc_h: u64, p_buf: u64) needs { port_guest_mem.GuestMemSys } {
+    if resolve_asn1_enc(state, enc_h) is .Some((_, ei)) {
+        let _ = state.asn1_encs.get_mut(ei) { e =>
+            if e.owned_buf_va == p_buf {
+                e.owned_buf_va = 0u64
+            }
+        }
+    }
+    free_asn1_ptr(mut state, p_buf)
+}
+
+/// `ASN1_FreeDecoded(pDecoderInfo, pDataStruct, nPduNum) -> void`.
+pub fn asn1_free_decoded(mut state: CryptExtraState, dec_h: u64, p_data: u64, pdu_num: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = dec_h
+    let _ = pdu_num
+    free_asn1_ptr(mut state, p_data)
+}
+
+/// `ASN1_GetEncoderOption(pEncoderInfo, pOptionParam) -> ASN1error_e`.
+pub fn asn1_get_encoder_option(
+    state: CryptExtraState,
+    enc_h: u64,
+    p_opt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return ASN1_ERR_BADARGS }
+    let .Some(e) = state.asn1_encs.get(ei) else { return ASN1_ERR_BADARGS }
+    // `ASN1optionparam_t`: `{ ASN1option_e eOption (4), pad (4), union { u64 / u32 } (8) }` on Win64.
+    let .Some(opt) = guest_read_u32(p_opt) else { return ASN1_ERR_BADARGS }
+    match opt {
+        ASN1OPT_CHANGE_RULE | ASN1OPT_GET_RULE => {
+            if !guest_write_u32(p_opt + 8, e.encoding_rule) { return ASN1_ERR_BADARGS }
+            ASN1_SUCCESS
+        }
+        ASN1OPT_GET_FLAGS => {
+            if !guest_write_u32(p_opt + 8, e.flags) { return ASN1_ERR_BADARGS }
+            ASN1_SUCCESS
+        }
+        ASN1OPT_GET_ENCODED_LEN => {
+            if !guest_write_u32(p_opt + 8, e.buf.len().to_u32()) { return ASN1_ERR_BADARGS }
+            ASN1_SUCCESS
+        }
+        _ => ASN1_ERR_BADARGS
+    }
+}
+
+/// `ASN1_SetEncoderOption(pEncoderInfo, pOptionParam) -> ASN1error_e`.
+pub fn asn1_set_encoder_option(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    p_opt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return ASN1_ERR_BADARGS }
+    let .Some(opt) = guest_read_u32(p_opt) else { return ASN1_ERR_BADARGS }
+    let .Some(val) = guest_read_u32(p_opt + 8) else { return ASN1_ERR_BADARGS }
+    match opt {
+        ASN1OPT_CHANGE_RULE => {
+            if !is_supported_ber_rule(val) { return ASN1_ERR_RULE }
+            let _ = state.asn1_encs.get_mut(ei) { e =>
+                e.encoding_rule = val
+            }
+            ASN1_SUCCESS
+        }
+        ASN1OPT_SET_FLAGS => {
+            let _ = state.asn1_encs.get_mut(ei) { e =>
+                e.flags = val
+            }
+            ASN1_SUCCESS
+        }
+        _ => ASN1_ERR_BADARGS
+    }
+}
+
+/// `ASN1_GetDecoderOption(pDecoderInfo, pOptionParam) -> ASN1error_e`.
+pub fn asn1_get_decoder_option(
+    state: CryptExtraState,
+    dec_h: u64,
+    p_opt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return ASN1_ERR_BADARGS }
+    let .Some(d) = state.asn1_decs.get(di) else { return ASN1_ERR_BADARGS }
+    let .Some(opt) = guest_read_u32(p_opt) else { return ASN1_ERR_BADARGS }
+    match opt {
+        ASN1OPT_CHANGE_RULE | ASN1OPT_GET_RULE => {
+            if !guest_write_u32(p_opt + 8, d.encoding_rule) { return ASN1_ERR_BADARGS }
+            ASN1_SUCCESS
+        }
+        ASN1OPT_GET_FLAGS => {
+            if !guest_write_u32(p_opt + 8, d.flags) { return ASN1_ERR_BADARGS }
+            ASN1_SUCCESS
+        }
+        _ => ASN1_ERR_BADARGS
+    }
+}
+
+/// `ASN1_SetDecoderOption(pDecoderInfo, pOptionParam) -> ASN1error_e`.
+pub fn asn1_set_decoder_option(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    p_opt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return ASN1_ERR_BADARGS }
+    let .Some(opt) = guest_read_u32(p_opt) else { return ASN1_ERR_BADARGS }
+    let .Some(val) = guest_read_u32(p_opt + 8) else { return ASN1_ERR_BADARGS }
+    match opt {
+        ASN1OPT_CHANGE_RULE => {
+            if !is_supported_ber_rule(val) { return ASN1_ERR_RULE }
+            let _ = state.asn1_decs.get_mut(di) { d =>
+                d.encoding_rule = val
+            }
+            ASN1_SUCCESS
+        }
+        ASN1OPT_SET_FLAGS => {
+            let _ = state.asn1_decs.get_mut(di) { d =>
+                d.flags = val
+            }
+            ASN1_SUCCESS
+        }
+        _ => ASN1_ERR_BADARGS
+    }
+}
+
+/// `ASN1_GetEncoderError(enc) -> ASN1error_e`.
+pub fn asn1_get_encoder_error(state: CryptExtraState, enc_h: u64) -> i32 {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return ASN1_ERR_BADARGS }
+    match state.asn1_encs.get(ei) {
+        .Some(e) => e.last_err
+        .None => ASN1_ERR_BADARGS
+    }
+}
+
+/// `ASN1_GetDecoderError(dec) -> ASN1error_e`.
+pub fn asn1_get_decoder_error(state: CryptExtraState, dec_h: u64) -> i32 {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return ASN1_ERR_BADARGS }
+    match state.asn1_decs.get(di) {
+        .Some(d) => d.last_err
+        .None => ASN1_ERR_BADARGS
+    }
+}
+
+/// `ASN1EncSetError(enc, err) -> ASN1error_e`.
+pub fn asn1_enc_set_error(mut state: CryptExtraState, enc_h: u64, err: i32) -> i32 {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return ASN1_ERR_BADARGS }
+    enc_set_err(mut state, ei, err)
+    err
+}
+
+/// `ASN1DecSetError(dec, err) -> ASN1error_e`.
+pub fn asn1_dec_set_error(mut state: CryptExtraState, dec_h: u64, err: i32) -> i32 {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return ASN1_ERR_BADARGS }
+    dec_set_err(mut state, di, err)
+    err
+}
+
+// ---------------------------------------------------------------------------
+// BER/DER primitive encoders & decoders
+// ---------------------------------------------------------------------------
+
+/// `ASN1BEREncTag(enc, tag) -> int` (`1` on success, `0` on failure).
+pub fn asn1_ber_enc_tag(mut state: CryptExtraState, enc_h: u64, tag: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let tb = encode_tag_bytes(tag)
+    if !enc_append(mut state, ei, tb.view_of()) { return 0 }
+    if !enc_mirror_caller_buf(mut state, ei) { return 0 }
+    1
+}
+
+/// `ASN1BERDecTag(dec, tag, constructed) -> int`.
+///
+/// Decodes the identifier octets at `dec.pos` and verifies that the tag matches
+/// `expected_tag` (when `expected_tag != 0`) or writes the decoded tag to
+/// `p_constructed` when non-null (`1` if constructed, `0` if primitive).
+pub fn asn1_ber_dec_tag(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    expected_tag: u32,
+    p_constructed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    if p_constructed != 0 && !checked_va_span(p_constructed, 4) { return 0 }
+    let out_tag: u32 = 0
+    let ok = false
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        match parse_tag_at(d.buf.view_of(), d.pos) {
+            .Ok((t, next_pos)) => {
+                if expected_tag != 0u32 && (t & (std.u32.MAX ^ ASN1_TAG_CONSTRUCTED)) != (expected_tag & (std.u32.MAX ^ ASN1_TAG_CONSTRUCTED)) {
+                    d.last_err = ASN1_ERR_BADTAG
+                    return
+                }
+                d.pos = next_pos
+                out_tag = t
+                ok = true
+            }
+            .Err(e) => {
+                d.last_err = e
+            }
+        }
+    }
+    if !ok { return 0 }
+    if p_constructed != 0 {
+        let is_cons: u32 = if (out_tag & ASN1_TAG_CONSTRUCTED) != 0u32 { 1u32 } else { 0u32 }
+        if !guest_write_u32(p_constructed, is_cons) { return 0 }
+    }
+    1
+}
+
+/// `ASN1BERDecPeekTag(dec, pTag) -> int`. Does not advance `dec.pos`.
+pub fn asn1_ber_dec_peek_tag(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    p_tag: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    if p_tag == 0 || !checked_va_span(p_tag, 4) { return 0 }
+    let out_tag: u32 = 0
+    let ok = false
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        match parse_tag_at(d.buf.view_of(), d.pos) {
+            .Ok((t, _)) => {
+                out_tag = t
+                ok = true
+            }
+            .Err(e) => {
+                d.last_err = e
+            }
+        }
+    }
+    if !ok { return 0 }
+    if !guest_write_u32(p_tag, out_tag) { return 0 }
+    1
+}
+
+/// `ASN1BEREncLength(enc, len) -> int`.
+pub fn asn1_ber_enc_length(mut state: CryptExtraState, enc_h: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let lb = encode_length_bytes(len)
+    if !enc_append(mut state, ei, lb.view_of()) { return 0 }
+    if !enc_mirror_caller_buf(mut state, ei) { return 0 }
+    1
+}
+
+/// `ASN1BERDecLength(dec, pLen, pInfinite) -> int`.
+pub fn asn1_ber_dec_length(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    p_len: u64,
+    p_infinite: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    if p_len == 0 || !checked_va_span(p_len, 4) { return 0 }
+    if p_infinite != 0 && !checked_va_span(p_infinite, 4) { return 0 }
+    let out_len: u32 = 0
+    let out_indef = false
+    let ok = false
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        match parse_length_at(d.buf.view_of(), d.pos, d.encoding_rule) {
+            .Ok((l, indef, next_pos)) => {
+                if indef && p_infinite == 0 {
+                    d.last_err = ASN1_ERR_CORRUPT
+                    return
+                }
+                d.pos = next_pos
+                out_len = l
+                out_indef = indef
+                ok = true
+            }
+            .Err(e) => {
+                d.last_err = e
+            }
+        }
+    }
+    if !ok { return 0 }
+    if !guest_write_u32(p_len, out_len) { return 0 }
+    if p_infinite != 0 && !guest_write_u32(p_infinite, if out_indef { 1u32 } else { 0u32 }) { return 0 }
+    1
+}
+
+/// `ASN1BEREncNull(enc, tag) -> int`.
+pub fn asn1_ber_enc_null(mut state: CryptExtraState, enc_h: u64, tag: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let empty: [u8; 0] = []
+    encode_tlv(mut state, enc_h, tag, empty)
+}
+
+/// `ASN1BERDecNull(dec, tag) -> int`.
+pub fn asn1_ber_dec_null(mut state: CryptExtraState, dec_h: u64, tag: u32) -> i32 {
+    let .Some((content, _)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    if !content.is_empty() {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) {
+            dec_set_err(mut state, inner, ASN1_ERR_CORRUPT)
+        }
+        return 0
+    }
+    1
+}
+
+/// `ASN1BEREncBool(enc, tag, val) -> int`.
+pub fn asn1_ber_enc_bool(mut state: CryptExtraState, enc_h: u64, tag: u32, val: u8) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 1] = [if val != 0u8 { 0xFFu8 } else { 0x00u8 }]
+    encode_tlv(mut state, enc_h, tag, b)
+}
+
+/// `ASN1BERDecBool(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_bool(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    tag: u32,
+    p_val: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_val == 0 || !checked_va_span(p_val, 1) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    if content.len() != 1 {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) {
+            dec_set_err(mut state, inner, ASN1_ERR_CORRUPT)
+        }
+        return 0
+    }
+    let raw = content[0]
+    if (rule == ASN1_BER_RULE_DER || rule == ASN1_BER_RULE_CER) && raw != 0x00u8 && raw != 0xFFu8 {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) {
+            dec_set_err(mut state, inner, ASN1_ERR_CORRUPT)
+        }
+        return 0
+    }
+    if !guest_write_u8(p_val, if raw != 0u8 { 1u8 } else { 0u8 }) { return 0 }
+    1
+}
+
+/// `ASN1BEREncU32(enc, tag, val) -> int`. Minimal unsigned two's-complement big-endian.
+pub fn asn1_ber_enc_u32(mut state: CryptExtraState, enc_h: u64, tag: u32, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let content: Vec<u8> = Vec.with_capacity(5)
+    if val < 0x80u32 {
+        content.push(val.to_u8())
+    } else if val < 0x8000u32 {
+        content.push(((val >> 8) & 0xFFu32).to_u8())
+        content.push((val & 0xFFu32).to_u8())
+    } else if val < 0x80_0000u32 {
+        content.push(((val >> 16) & 0xFFu32).to_u8())
+        content.push(((val >> 8) & 0xFFu32).to_u8())
+        content.push((val & 0xFFu32).to_u8())
+    } else if val < 0x8000_0000u32 {
+        content.push(((val >> 24) & 0xFFu32).to_u8())
+        content.push(((val >> 16) & 0xFFu32).to_u8())
+        content.push(((val >> 8) & 0xFFu32).to_u8())
+        content.push((val & 0xFFu32).to_u8())
+    } else {
+        content.push(0x00u8)
+        content.push(((val >> 24) & 0xFFu32).to_u8())
+        content.push(((val >> 16) & 0xFFu32).to_u8())
+        content.push(((val >> 8) & 0xFFu32).to_u8())
+        content.push((val & 0xFFu32).to_u8())
+    }
+    encode_tlv(mut state, enc_h, tag, content.view_of())
+}
+
+priv fn decode_u32_content(content: [u8], rule: u32) -> Result<u32, i32> {
+    if content.is_empty() {
+        return .Err(ASN1_ERR_CORRUPT)
+    }
+    if (content[0] & 0x80u8) != 0u8 {
+        return .Err(ASN1_ERR_OVERFLOW)
+    }
+    if content.len() > 1 && content[0] == 0u8 && (content[1] & 0x80u8) == 0u8 {
+        if rule == ASN1_BER_RULE_DER || rule == ASN1_BER_RULE_CER {
+            return .Err(ASN1_ERR_CORRUPT)
+        }
+    }
+    if content.len() > 5 || (content.len() == 5 && content[0] != 0u8) {
+        return .Err(ASN1_ERR_OVERFLOW)
+    }
+    let val: u32 = 0
+    for b in content {
+        val = (val << 8) | b.to_u32()
+    }
+    .Ok(val)
+}
+
+/// `ASN1BERDecU32Val(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_u32_val(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    tag: u32,
+    p_val: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_val == 0 || !checked_va_span(p_val, 4) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    let val = match decode_u32_content(content.view_of(), rule) {
+        .Ok(v) => v
+        .Err(e) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) {
+                dec_set_err(mut state, inner, e)
+            }
+            return 0
+        }
+    }
+    if !guest_write_u32(p_val, val) { return 0 }
+    1
+}
+
+/// `ASN1BERDecU8Val(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_u8_val(mut state: CryptExtraState, dec_h: u64, tag: u32, p_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_val == 0 || !checked_va_span(p_val, 1) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    let val = match decode_u32_content(content.view_of(), rule) {
+        .Ok(v) if v <= 0xFFu32 => v.to_u8()
+        .Ok(_) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+            return 0
+        }
+        .Err(e) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, e) }
+            return 0
+        }
+    }
+    if !guest_write_u8(p_val, val) { return 0 }
+    1
+}
+
+/// `ASN1BERDecU16Val(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_u16_val(mut state: CryptExtraState, dec_h: u64, tag: u32, p_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_val == 0 || !checked_va_span(p_val, 2) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    let val = match decode_u32_content(content.view_of(), rule) {
+        .Ok(v) if v <= 0xFFFFu32 => v.to_u16()
+        .Ok(_) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+            return 0
+        }
+        .Err(e) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, e) }
+            return 0
+        }
+    }
+    if !guest_write_u16(p_val, val) { return 0 }
+    1
+}
+
+/// `ASN1BEREncS32(enc, tag, val) -> int`. Minimal signed two's-complement big-endian.
+pub fn asn1_ber_enc_s32(mut state: CryptExtraState, enc_h: u64, tag: u32, val: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = val.cast_unsigned()
+    let b0 = ((raw >> 24) & 0xFFu32).to_u8()
+    let b1 = ((raw >> 16) & 0xFFu32).to_u8()
+    let b2 = ((raw >> 8) & 0xFFu32).to_u8()
+    let b3 = (raw & 0xFFu32).to_u8()
+    let bytes: [u8; 4] = [b0, b1, b2, b3]
+    let start: u64 = 0
+    while start < 3 {
+        let cur = bytes[start]
+        let next = bytes[start + 1]
+        if (cur == 0x00u8 && (next & 0x80u8) == 0u8) || (cur == 0xFFu8 && (next & 0x80u8) != 0u8) {
+            start += 1
+        } else {
+            break
+        }
+    }
+    encode_tlv(mut state, enc_h, tag, bytes[start..4])
+}
+
+priv fn decode_s32_content(content: [u8], rule: u32) -> Result<i32, i32> {
+    if content.is_empty() {
+        return .Err(ASN1_ERR_CORRUPT)
+    }
+    if content.len() > 1 {
+        let c0 = content[0]
+        let c1 = content[1]
+        if (c0 == 0x00u8 && (c1 & 0x80u8) == 0u8) || (c0 == 0xFFu8 && (c1 & 0x80u8) != 0u8) {
+            if rule == ASN1_BER_RULE_DER || rule == ASN1_BER_RULE_CER {
+                return .Err(ASN1_ERR_CORRUPT)
+            }
+        }
+    }
+    if content.len() > 4 {
+        return .Err(ASN1_ERR_OVERFLOW)
+    }
+    let acc: u32 = if (content[0] & 0x80u8) != 0u8 { 0xFFFF_FFFFu32 } else { 0u32 }
+    for b in content {
+        acc = (acc << 8) | b.to_u32()
+    }
+    .Ok(acc.cast_signed())
+}
+
+/// `ASN1BERDecS32Val(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_s32_val(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    tag: u32,
+    p_val: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_val == 0 || !checked_va_span(p_val, 4) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    let val = match decode_s32_content(content.view_of(), rule) {
+        .Ok(v) => v
+        .Err(e) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) {
+                dec_set_err(mut state, inner, e)
+            }
+            return 0
+        }
+    }
+    if !guest_write_u32(p_val, val.cast_unsigned()) { return 0 }
+    1
+}
+
+/// `ASN1BERDecS8Val(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_s8_val(mut state: CryptExtraState, dec_h: u64, tag: u32, p_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_val == 0 || !checked_va_span(p_val, 1) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    let val = match decode_s32_content(content.view_of(), rule) {
+        .Ok(v) if v >= -128 && v <= 127 => (v.cast_unsigned() & 0xFFu32).to_u8()
+        .Ok(_) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+            return 0
+        }
+        .Err(e) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, e) }
+            return 0
+        }
+    }
+    if !guest_write_u8(p_val, val) { return 0 }
+    1
+}
+
+/// `ASN1BERDecS16Val(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_s16_val(mut state: CryptExtraState, dec_h: u64, tag: u32, p_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_val == 0 || !checked_va_span(p_val, 2) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    let val = match decode_s32_content(content.view_of(), rule) {
+        .Ok(v) if v >= -32768 && v <= 32767 => (v.cast_unsigned() & 0xFFFFu32).to_u16()
+        .Ok(_) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+            return 0
+        }
+        .Err(e) => {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, e) }
+            return 0
+        }
+    }
+    if !guest_write_u16(p_val, val) { return 0 }
+    1
+}
+
+/// `ASN1BEREncOctetString` / `ASN1DEREncOctetString` / `ASN1CEREncOctetString` (also used for CharString / UTF8String).
+pub fn asn1_enc_byte_string(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    tag: u32,
+    len: u32,
+    val_va: u64,
+    validate_utf8: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if len > 0u32 && val_va == 0 {
+        if resolve_asn1_enc(state, enc_h) is .Some((_, inner)) { enc_set_err(mut state, inner, ASN1_ERR_BADARGS) }
+        return 0
+    }
+    if len.to_u64() > MAX_ASN1_BUF_BYTES {
+        if resolve_asn1_enc(state, enc_h) is .Some((_, inner)) { enc_set_err(mut state, inner, ASN1_ERR_MEMORY) }
+        return 0
+    }
+    let data = Vec.zeroed_u8(len.to_u64())
+    if len > 0u32 && !guest_read_exact(val_va, mut data.view_of_mut()) {
+        if resolve_asn1_enc(state, enc_h) is .Some((_, inner)) { enc_set_err(mut state, inner, ASN1_ERR_BADARGS) }
+        return 0
+    }
+    if validate_utf8 && len > 0u32 && (try std.text.from_utf8_slice(data.view_of())).is_err() {
+        if resolve_asn1_enc(state, enc_h) is .Some((_, inner)) { enc_set_err(mut state, inner, ASN1_ERR_UTF8) }
+        return 0
+    }
+    encode_tlv(mut state, enc_h, tag, data.view_of())
+}
+
+/// `ASN1BERDecOctetString` / `ASN1BERDecCharString` / `ASN1BERDecUTF8String`.
+pub fn asn1_dec_byte_string(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    tag: u32,
+    p_out_struct: u64,
+    validate_utf8: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_out_struct == 0 || !checked_va_span(p_out_struct, 16) { return 0 }
+    let .Some((content, _)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    if validate_utf8 && !content.is_empty() && (try std.text.from_utf8_slice(content.view_of())).is_err() {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_UTF8) }
+        return 0
+    }
+    let val_va: u64 = if content.is_empty() {
+        0u64
+    } else {
+        let .Some(va) = alloc_asn1_bytes(mut state, content.view_of()) else {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_MEMORY) }
+            return 0
+        }
+        va
+    }
+    if !guest_write_u32(p_out_struct, content.len().to_u32()) || !guest_write_u64(p_out_struct + 8, val_va) {
+        free_asn1_ptr(mut state, val_va)
+        return 0
+    }
+    1
+}
+
+/// `ASN1BEREncBitString(enc, tag, bitLen, val) -> int`.
+pub fn asn1_ber_enc_bit_string(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    tag: u32,
+    bit_len: u32,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let byte_len = ((bit_len.to_u64() + 7) / 8)
+    if byte_len > MAX_ASN1_BUF_BYTES {
+        if resolve_asn1_enc(state, enc_h) is .Some((_, inner)) { enc_set_err(mut state, inner, ASN1_ERR_MEMORY) }
+        return 0
+    }
+    if byte_len > 0 && val_va == 0 {
+        if resolve_asn1_enc(state, enc_h) is .Some((_, inner)) { enc_set_err(mut state, inner, ASN1_ERR_BADARGS) }
+        return 0
+    }
+    let unused: u8 = ((8 - (bit_len % 8)) % 8).to_u8()
+    let content = Vec.zeroed_u8(1 + byte_len)
+    content[0] = unused
+    if byte_len > 0 && !guest_read_exact(val_va, mut content[1..(1 + byte_len)]) {
+        return 0
+    }
+    if byte_len > 0 && unused > 0u8 {
+        let mask: u8 = (0xFFu32 << unused.to_u32()).to_u8()
+        content[byte_len] = content[byte_len] & mask
+    }
+    encode_tlv(mut state, enc_h, tag, content.view_of())
+}
+
+/// `ASN1BERDecBitString(dec, tag, pVal) -> int`.
+pub fn asn1_ber_dec_bit_string(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    tag: u32,
+    p_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_out == 0 || !checked_va_span(p_out, 16) { return 0 }
+    let .Some((content, rule)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    if content.is_empty() {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_CORRUPT) }
+        return 0
+    }
+    let unused = content[0]
+    if unused > 7u8 || (content.len() == 1 && unused != 0u8) {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_CORRUPT) }
+        return 0
+    }
+    let payload_len = content.len() - 1
+    if payload_len > 0 && unused > 0u8 && (rule == ASN1_BER_RULE_DER || rule == ASN1_BER_RULE_CER) {
+        let low_mask: u8 = ((1u32 << unused.to_u32()) - 1u32).to_u8()
+        if (content[payload_len] & low_mask) != 0u8 {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_CORRUPT) }
+            return 0
+        }
+    }
+    let bit_len = (payload_len * 8) - unused.to_u64()
+    let val_va: u64 = if payload_len == 0 {
+        0u64
+    } else {
+        let .Some(va) = alloc_asn1_bytes(mut state, content.view_range(1, content.len())) else {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_MEMORY) }
+            return 0
+        }
+        va
+    }
+    if !guest_write_u32(p_out, bit_len.to_u32()) || !guest_write_u64(p_out + 8, val_va) {
+        free_asn1_ptr(mut state, val_va)
+        return 0
+    }
+    1
+}
+
+priv fn push_oid_subid(mut out: Vec<u8>, val: u64) {
+    if val < 128u64 {
+        out.push(val.to_u8())
+        return
+    }
+    let rev: [u8; 10] = [0u8; 10]
+    let count: u64 = 0
+    let rem = val
+    while rem > 0u64 {
+        rev[count] = (rem & 0x7Fu64).to_u8()
+        rem = rem >> 7
+        count += 1
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        out.push(if i == 0 { rev[i] } else { rev[i] | 0x80u8 })
+    }
+}
+
+/// `ASN1BEREncObjectIdentifier(enc, tag, pVal) -> int`.
+///
+/// `pVal` points to an `ASN1objectidentifier_t` head pointer (`*ASN1objectidentifier_s`),
+/// where each node is `{ next: u64, value: u32, pad: u32 }` (16 bytes).
+pub fn asn1_ber_enc_oid(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    tag: u32,
+    p_oid_head: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, inner)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let .Some(head) = guest_read_u64(p_oid_head) else {
+        enc_set_err(mut state, inner, ASN1_ERR_BADARGS)
+        return 0
+    }
+    let arcs: Vec<u32> = Vec.new()
+    let cur = head
+    while cur != 0 {
+        if arcs.len() >= ASN1_MAX_OID_ARCS {
+            enc_set_err(mut state, inner, ASN1_ERR_OVERFLOW)
+            return 0
+        }
+        let .Some(next) = guest_read_u64(cur) else {
+            enc_set_err(mut state, inner, ASN1_ERR_BADARGS)
+            return 0
+        }
+        let .Some(v) = guest_read_u32(cur + 8) else {
+            enc_set_err(mut state, inner, ASN1_ERR_BADARGS)
+            return 0
+        }
+        arcs.push(v)
+        cur = next
+    }
+    if arcs.len() < 2 {
+        enc_set_err(mut state, inner, ASN1_ERR_BADARGS)
+        return 0
+    }
+    let a0 = arcs[0].to_u64()
+    let a1 = arcs[1].to_u64()
+    if a0 > 2u64 || (a0 < 2u64 && a1 > 39u64) {
+        enc_set_err(mut state, inner, ASN1_ERR_BADARGS)
+        return 0
+    }
+    let first = (a0 * 40u64) + a1
+    let content: Vec<u8> = Vec.with_capacity(arcs.len() * 2)
+    push_oid_subid(mut content, first)
+    for i in 2u64..arcs.len() {
+        push_oid_subid(mut content, arcs[i].to_u64())
+    }
+    encode_tlv(mut state, enc_h, tag, content.view_of())
+}
+
+/// `ASN1BERDecObjectIdentifier(dec, tag, pVal) -> int`.
+///
+/// Allocates a singly-linked list of `ASN1objectidentifier_s` nodes on
+/// `CryptExtraState`'s `GuestHeap` and stores the head pointer at `*pVal`.
+pub fn asn1_ber_dec_oid(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    tag: u32,
+    p_oid_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_oid_out == 0 || !checked_va_span(p_oid_out, 8) { return 0 }
+    let .Some((content, _)) = decode_primitive_tlv(mut state, dec_h, tag) else { return 0 }
+    if content.is_empty() {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_CORRUPT) }
+        return 0
+    }
+    let subids: Vec<u64> = Vec.new()
+    let pos: u64 = 0
+    while pos < content.len() {
+        if subids.len() >= ASN1_MAX_OID_ARCS {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+            return 0
+        }
+        // ITU-T X.690 §8.19.2: leading 0x80 is forbidden (subidentifier must be minimal).
+        if content[pos] == 0x80u8 {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_CORRUPT) }
+            return 0
+        }
+        let val: u64 = 0
+        let done = false
+        while pos < content.len() {
+            let b = content[pos]
+            pos += 1
+            if val > (0xFFFF_FFFF_FFFF_FFFFu64 >> 7) {
+                if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+                return 0
+            }
+            val = (val << 7) | (b & 0x7Fu8).to_u64()
+            if (b & 0x80u8) == 0u8 {
+                done = true
+                break
+            }
+        }
+        if !done {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_EOD) }
+            return 0
+        }
+        subids.push(val)
+    }
+    let first = subids[0]
+    let (a0, a1) = if first < 40u64 {
+        (0u32, first)
+    } else if first < 80u64 {
+        (1u32, first - 40u64)
+    } else {
+        (2u32, first - 80u64)
+    }
+    if a1 > std.u32.MAX.to_u64() {
+        if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+        return 0
+    }
+    let arcs: Vec<u32> = Vec.with_capacity(subids.len() + 1)
+    arcs.push(a0)
+    arcs.push(a1.to_u32())
+    for i in 1u64..subids.len() {
+        if subids[i] > std.u32.MAX.to_u64() {
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_OVERFLOW) }
+            return 0
+        }
+        arcs.push(subids[i].to_u32())
+    }
+    // Build linked list from tail to head.
+    let head: u64 = 0u64
+    let idx = arcs.len()
+    while idx > 0 {
+        idx -= 1
+        let node_bytes: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut node_bytes, 0, head)
+        std.bytes.store_u32_le_slice(mut node_bytes, 8, arcs[idx])
+        let .Some(node_va) = alloc_asn1_bytes(mut state, node_bytes) else {
+            free_oid_list(mut state, head)
+            if resolve_asn1_dec(state, dec_h) is .Some((_, inner)) { dec_set_err(mut state, inner, ASN1_ERR_MEMORY) }
+            return 0
+        }
+        head = node_va
+    }
+    if !guest_write_u64(p_oid_out, head) {
+        free_oid_list(mut state, head)
+        return 0
+    }
+    1
+}
+
+/// `ASN1BEREncExplicitTag(enc, tag, pLengthOffset) -> int`.
+///
+/// Emits `tag | ASN1_TAG_CONSTRUCTED` followed by a 1-byte length placeholder
+/// (`0x00` for DER/BER definite, `0x80` for CER indefinite). Pair with
+/// `ASN1BEREncEndOfContents(enc, lenOffset)`.
+pub fn asn1_ber_enc_explicit_tag(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    tag: u32,
+    p_len_off: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_len_off == 0 || !checked_va_span(p_len_off, 4) { return 0 }
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let tb = encode_tag_bytes(tag | ASN1_TAG_CONSTRUCTED)
+    let len_off: u64 = 0
+    let ok = false
+    let _ = state.asn1_encs.get_mut(ei) { e =>
+        if e.open_len_offsets.len() >= ASN1_MAX_DEPTH {
+            e.last_err = ASN1_ERR_OVERFLOW
+            return
+        }
+        let need = e.buf.len() + tb.len() + 1
+        if need > MAX_ASN1_BUF_BYTES || (e.caller_buf_va != 0 && need > e.caller_buf_cap.to_u64()) {
+            e.last_err = ASN1_ERR_OVERFLOW
+            return
+        }
+        for b in tb.view_of() {
+            e.buf.push(b)
+        }
+        len_off = e.buf.len()
+        let indef = e.encoding_rule == ASN1_BER_RULE_CER
+        e.buf.push(if indef { 0x80u8 } else { 0x00u8 })
+        e.open_len_offsets.push(len_off)
+        e.indefinite_flags.push(indef)
+        ok = true
+    }
+    if !ok { return 0 }
+    if !guest_write_u32(p_len_off, len_off.to_u32()) { return 0 }
+    if !enc_mirror_caller_buf(mut state, ei) { return 0 }
+    1
+}
+
+/// `ASN1BEREncEndOfContents(enc, lenOffset) -> int`.
+///
+/// Finalizes a matching `ASN1BEREncExplicitTag`, inserting minimal definite
+/// DER length bytes (shifting the encoded body right when `content_len >= 128`)
+/// or appending `0x00, 0x00` for indefinite-length CER.
+pub fn asn1_ber_enc_end_of_contents(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    len_off_u32: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let len_off = len_off_u32.to_u64()
+    let ok = false
+    let _ = state.asn1_encs.get_mut(ei) { e =>
+        let depth = e.open_len_offsets.len()
+        if depth == 0 || e.open_len_offsets[depth - 1] != len_off {
+            e.last_err = ASN1_ERR_BADARGS
+            return
+        }
+        let indef = e.indefinite_flags[depth - 1]
+        let _ = (try e.open_len_offsets.pop()).is_ok()
+        let _ = (try e.indefinite_flags.pop()).is_ok()
+        if indef {
+            let need = e.buf.len() + 2
+            if need > MAX_ASN1_BUF_BYTES || (e.caller_buf_va != 0 && need > e.caller_buf_cap.to_u64()) {
+                e.last_err = ASN1_ERR_OVERFLOW
+                return
+            }
+            e.buf.push(0x00u8)
+            e.buf.push(0x00u8)
+            ok = true
+            return
+        }
+        if len_off + 1 > e.buf.len() {
+            e.last_err = ASN1_ERR_INTERNAL
+            return
+        }
+        let content_len = e.buf.len() - (len_off + 1)
+        let lb = encode_length_bytes(content_len.to_u32())
+        if lb.len() == 1 {
+            e.buf[len_off] = lb[0]
+            ok = true
+            return
+        }
+        let extra = lb.len() - 1
+        let new_len = e.buf.len() + extra
+        if new_len > MAX_ASN1_BUF_BYTES || (e.caller_buf_va != 0 && new_len > e.caller_buf_cap.to_u64()) {
+            e.last_err = ASN1_ERR_OVERFLOW
+            return
+        }
+        let rebuilt = std.bytes.Bytes.with_capacity(new_len)
+        rebuilt.push_bytes(e.buf.view_range(0, len_off))
+        rebuilt.push_bytes(lb.view_of())
+        rebuilt.push_bytes(e.buf.view_range(len_off + 1, e.buf.len()))
+        e.buf = std.bytes.Bytes.into_vec(move rebuilt)
+        ok = true
+    }
+    if !ok { return 0 }
+    if !enc_mirror_caller_buf(mut state, ei) { return 0 }
+    1
+}
+
+/// `ASN1BERDecExplicitTag(dec, tag, pSubDec, ppbContents) -> int`.
+pub fn asn1_ber_dec_explicit_tag(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    tag: u32,
+    p_sub_dec: u64,
+    ppb_contents: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_sub_dec != 0 && !checked_va_span(p_sub_dec, 8) { return 0 }
+    if ppb_contents != 0 && !checked_va_span(ppb_contents, 8) { return 0 }
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    let expected = tag | ASN1_TAG_CONSTRUCTED
+    let sub_buf: Vec<u8> = Vec.new()
+    let sub_rule: u32 = ASN1_BER_RULE_DER
+    let sub_flags: u32 = 0
+    let sub_mod: u64 = 0
+    let sub_indef = false
+    let sub_guest_va: u64 = 0
+    let ok = false
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        let (got_tag, after_tag) = match parse_tag_at(d.buf.view_of(), d.pos) {
+            .Ok(v) => v
+            .Err(e) => { d.last_err = e; return }
+        }
+        if got_tag != expected {
+            d.last_err = ASN1_ERR_BADTAG
+            return
+        }
+        let (len, indef, after_len) = match parse_length_at(d.buf.view_of(), after_tag, d.encoding_rule) {
+            .Ok(v) => v
+            .Err(e) => { d.last_err = e; return }
+        }
+        sub_rule = d.encoding_rule
+        sub_flags = d.flags
+        sub_mod = d.module_handle
+        sub_indef = indef
+        sub_guest_va = if d.guest_buf_va != 0 { d.guest_buf_va + after_len } else { 0u64 }
+        if indef {
+            if p_sub_dec != 0 {
+                sub_buf = d.buf.slice(after_len, d.buf.len())
+            }
+            d.pos = after_len
+            ok = true
+            return
+        }
+        let end = match (try port_bytes.checked_add_u64(after_len, len.to_u64())) {
+            .Ok(v) => v
+            .Err(_) => { d.last_err = ASN1_ERR_OVERFLOW; return }
+        }
+        if end > d.buf.len() {
+            d.last_err = ASN1_ERR_EOD
+            return
+        }
+        if p_sub_dec != 0 {
+            sub_buf = d.buf.slice(after_len, end)
+            d.pos = end
+        } else {
+            d.pos = after_len
+        }
+        ok = true
+    }
+    if !ok { return 0 }
+    if p_sub_dec != 0 {
+        let sub_entry = Asn1DecoderEntry {
+            module_handle: sub_mod
+            encoding_rule: sub_rule
+            flags: sub_flags
+            last_err: ASN1_SUCCESS
+            parent_handle: dec_h
+            guest_buf_va: sub_guest_va
+            buf: move sub_buf
+            pos: 0u64
+            indefinite: sub_indef
+        }
+        let .Some(sub_h) = insert_asn1_dec(mut state, move sub_entry) else {
+            dec_set_err(mut state, di, ASN1_ERR_MEMORY)
+            return 0
+        }
+        if !guest_write_u64(p_sub_dec, sub_h) {
+            asn1_close_decoder(mut state, sub_h)
+            return 0
+        }
+    }
+    if ppb_contents != 0 && !guest_write_u64(ppb_contents, sub_guest_va) {
+        return 0
+    }
+    1
+}
+
+/// `ASN1BERDecEndOfContents(dec, subDec, ppbContents) -> int`.
+pub fn asn1_ber_dec_end_of_contents(
+    mut state: CryptExtraState,
+    dec_h: u64,
+    sub_dec_h: u64,
+    ppb_contents: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    if sub_dec_h != 0 {
+        let .Some((_, sub_di)) = resolve_asn1_dec(state, sub_dec_h) else { return 0 }
+        let (is_indef, sub_pos, sub_len, eoc_ok) = match state.asn1_decs.get(sub_di) {
+            .Some(sd) => {
+                if sd.indefinite {
+                    let has_eoc = sd.pos + 2 <= sd.buf.len() && sd.buf[sd.pos] == 0x00u8 && sd.buf[sd.pos + 1] == 0x00u8
+                    (true, sd.pos, sd.buf.len(), has_eoc)
+                } else {
+                    (false, sd.pos, sd.buf.len(), true)
+                }
+            }
+            .None => return 0
+        }
+        asn1_close_decoder(mut state, sub_dec_h)
+        if is_indef {
+            if !eoc_ok {
+                dec_set_err(mut state, di, ASN1_ERR_EOD)
+                return 0
+            }
+            let advance = sub_pos + 2
+            let _ = state.asn1_decs.get_mut(di) { d =>
+                if d.pos + advance <= d.buf.len() {
+                    d.pos += advance
+                }
+            }
+        } else if sub_pos > sub_len {
+            dec_set_err(mut state, di, ASN1_ERR_CORRUPT)
+            return 0
+        }
+    } else if ppb_contents == 0 {
+        let ok = false
+        let _ = state.asn1_decs.get_mut(di) { d =>
+            if d.pos + 2 <= d.buf.len() && d.buf[d.pos] == 0x00u8 && d.buf[d.pos + 1] == 0x00u8 {
+                d.pos += 2
+                ok = true
+            } else {
+                d.last_err = ASN1_ERR_EOD
+            }
+        }
+        if !ok { return 0 }
+    }
+    if ppb_contents != 0 {
+        let cur_va = match state.asn1_decs.get(di) {
+            .Some(d) => if d.guest_buf_va != 0 { d.guest_buf_va + d.pos } else { 0u64 }
+            .None => 0u64
+        }
+        let _ = guest_write_u64(ppb_contents, cur_va)
+    }
+    1
+}
+
+/// `ASN1BERDecNotEndOfContents(dec, pbContents) -> int` (`1` if more bytes remain before EOC).
+pub fn asn1_ber_dec_not_end_of_contents(state: CryptExtraState, dec_h: u64, pb_contents: u64) -> i32 {
+    let _ = pb_contents
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    let .Some(d) = state.asn1_decs.get(di) else { return 0 }
+    if d.pos >= d.buf.len() {
+        return 0
+    }
+    if d.indefinite && d.pos + 2 <= d.buf.len() && d.buf[d.pos] == 0x00u8 && d.buf[d.pos + 1] == 0x00u8 {
+        return 0
+    }
+    1
+}
+
+/// `ASN1BERDecSkip(dec) -> int`. Skips one complete definite-length TLV element.
+pub fn asn1_ber_dec_skip(mut state: CryptExtraState, dec_h: u64) -> i32 {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    let ok = false
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        let (_, after_tag) = match parse_tag_at(d.buf.view_of(), d.pos) {
+            .Ok(v) => v
+            .Err(e) => { d.last_err = e; return }
+        }
+        let (len, indef, after_len) = match parse_length_at(d.buf.view_of(), after_tag, d.encoding_rule) {
+            .Ok(v) => v
+            .Err(e) => { d.last_err = e; return }
+        }
+        if indef {
+            d.last_err = ASN1_ERR_CORRUPT
+            return
+        }
+        let end = match (try port_bytes.checked_add_u64(after_len, len.to_u64())) {
+            .Ok(v) => v
+            .Err(_) => { d.last_err = ASN1_ERR_OVERFLOW; return }
+        }
+        if end > d.buf.len() {
+            d.last_err = ASN1_ERR_EOD
+            return
+        }
+        d.pos = end
+        ok = true
+    }
+    if ok { 1 } else { 0 }
+}
+
+/// `ASN1BEREncCheck(enc, len) -> int`.
+pub fn asn1_ber_enc_check(mut state: CryptExtraState, enc_h: u64, add_len: u32) -> i32 {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let ok = false
+    let _ = state.asn1_encs.get_mut(ei) { e =>
+        let need = match (try port_bytes.checked_add_u64(e.buf.len(), add_len.to_u64())) {
+            .Ok(v) => v
+            .Err(_) => { e.last_err = ASN1_ERR_OVERFLOW; return }
+        }
+        if need > MAX_ASN1_BUF_BYTES || (e.caller_buf_va != 0 && need > e.caller_buf_cap.to_u64()) {
+            e.last_err = ASN1_ERR_OVERFLOW
+            return
+        }
+        ok = true
+    }
+    if ok { 1 } else { 0 }
+}
+
+/// `ASN1BERDecCheck(dec, len) -> int`.
+pub fn asn1_ber_dec_check(mut state: CryptExtraState, dec_h: u64, need_len: u32) -> i32 {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    let ok = false
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        let end = match (try port_bytes.checked_add_u64(d.pos, need_len.to_u64())) {
+            .Ok(v) => v
+            .Err(_) => { d.last_err = ASN1_ERR_OVERFLOW; return }
+        }
+        if end > d.buf.len() {
+            d.last_err = ASN1_ERR_EOD
+            return
+        }
+        ok = true
+    }
+    if ok { 1 } else { 0 }
+}
+
+/// `ASN1BEREncFlush(enc) -> int`.
+///
+/// Mirrors accumulated bytes to the caller buffer (if supplied at creation) or
+/// publishes a fresh tracked `GuestHeap` buffer accessible via
+/// `asn1_encoder_guest_buf` (freed on `ASN1_FreeEncoded` / `ASN1_CloseEncoder`).
+pub fn asn1_ber_enc_flush(mut state: CryptExtraState, enc_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let (has_caller, old_owned, data) = match state.asn1_encs.get(ei) {
+        .Some(e) => (e.caller_buf_va != 0, e.owned_buf_va, e.buf.clone())
+        .None => return 0
+    }
+    if has_caller {
+        return if enc_mirror_caller_buf(mut state, ei) { 1 } else { 0 }
+    }
+    if old_owned != 0 {
+        free_asn1_ptr(mut state, old_owned)
+    }
+    let new_va: u64 = if data.is_empty() {
+        0u64
+    } else {
+        let .Some(va) = alloc_asn1_bytes(mut state, data.view_of()) else {
+            enc_set_err(mut state, ei, ASN1_ERR_MEMORY)
+            return 0
+        }
+        va
+    }
+    let _ = state.asn1_encs.get_mut(ei) { e =>
+        e.owned_buf_va = new_va
+    }
+    1
+}
+
+/// `ASN1BERDecFlush(dec) -> int`.
+pub fn asn1_ber_dec_flush(state: CryptExtraState, dec_h: u64) -> i32 {
+    if resolve_asn1_dec(state, dec_h).is_some() { 1 } else { 0 }
+}
+
+/// `ASN1EncAbort(enc) -> void` / `ASN1EncDone(enc) -> void`.
+pub fn asn1_enc_reset(mut state: CryptExtraState, enc_h: u64) {
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return }
+    let _ = state.asn1_encs.get_mut(ei) { e =>
+        e.buf = Vec.new()
+        e.open_len_offsets = Vec.new()
+        e.indefinite_flags = Vec.new()
+    }
+}
+
+/// `ASN1DecAbort(dec) -> void` / `ASN1DecDone(dec) -> void`.
+pub fn asn1_dec_reset(mut state: CryptExtraState, dec_h: u64) {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return }
+    let _ = state.asn1_decs.get_mut(di) { d =>
+        d.pos = d.buf.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DER/CER block helpers (SET-OF canonical lexicographic sorting, X.690 §11.6)
+// ---------------------------------------------------------------------------
+
+priv fn lex_less_bytes(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    a.len() < b.len()
+}
+
+/// `ASN1DEREncBeginBlk` / `ASN1CEREncBeginBlk(enc, eBlkType, ppBlk) -> int`.
+pub fn asn1_der_enc_begin_blk(
+    mut state: CryptExtraState,
+    enc_h: u64,
+    blk_flags: u32,
+    pp_blk: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_blk == 0 || !checked_va_span(pp_blk, 8) { return 0 }
+    let .Some((_, ei)) = resolve_asn1_enc(state, enc_h) else { return 0 }
+    let blk = Asn1BlockEntry {
+        parent_enc: enc_h
+        flags: blk_flags
+        elements: Vec.new()
+    }
+    let .Some(bh) = insert_asn1_blk(mut state, move blk) else {
+        enc_set_err(mut state, ei, ASN1_ERR_MEMORY)
+        return 0
+    }
+    if !guest_write_u64(pp_blk, bh) {
+        let _ = asn1_der_enc_end_blk(mut state, bh)
+        return 0
+    }
+    1
+}
+
+/// `ASN1CEREncNewBlkElement(pBlk, ppSubEnc) -> int`.
+pub fn asn1_cer_enc_new_blk_element(
+    mut state: CryptExtraState,
+    blk_h: u64,
+    pp_sub_enc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_sub_enc == 0 || !checked_va_span(pp_sub_enc, 8) { return 0 }
+    let .Some((_, bi)) = resolve_asn1_blk(state, blk_h) else { return 0 }
+    let parent_enc = match state.asn1_blks.get(bi) {
+        .Some(b) => b.parent_enc
+        .None => return 0
+    }
+    let (mod_h, rule) = match resolve_asn1_enc(state, parent_enc) {
+        .Some((_, ei)) => match state.asn1_encs.get(ei) {
+            .Some(e) => (e.module_handle, e.encoding_rule)
+            .None => return 0
+        }
+        .None => return 0
+    }
+    let entry = Asn1EncoderEntry {
+        module_handle: mod_h
+        encoding_rule: rule
+        flags: 0u32
+        last_err: ASN1_SUCCESS
+        parent_handle: parent_enc
+        parent_blk: blk_h
+        caller_buf_va: 0u64
+        caller_buf_cap: 0u32
+        owned_buf_va: 0u64
+        buf: Vec.new()
+        open_len_offsets: Vec.new()
+        indefinite_flags: Vec.new()
+    }
+    let .Some(sh) = insert_asn1_enc(mut state, move entry) else { return 0 }
+    if !guest_write_u64(pp_sub_enc, sh) {
+        asn1_close_encoder(mut state, sh)
+        return 0
+    }
+    1
+}
+
+/// `ASN1DEREncFlushBlkElement` / `ASN1CEREncFlushBlkElement(pSubEnc) -> int`.
+pub fn asn1_der_enc_flush_blk_element(mut state: CryptExtraState, sub_enc_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, si)) = resolve_asn1_enc(state, sub_enc_h) else { return 0 }
+    let (blk_h, elem) = match state.asn1_encs.get(si) {
+        .Some(e) => (e.parent_blk, e.buf.clone())
+        .None => return 0
+    }
+    if blk_h == 0 { return 0 }
+    let .Some((_, bi)) = resolve_asn1_blk(state, blk_h) else { return 0 }
+    let pushed = false
+    let _ = state.asn1_blks.get_mut(bi) { b =>
+        b.elements.push(elem.clone())
+        pushed = true
+    }
+    asn1_close_encoder(mut state, sub_enc_h)
+    if pushed { 1 } else { 0 }
+}
+
+/// `ASN1DEREncEndBlk` / `ASN1CEREncEndBlk(pBlk) -> int`.
+pub fn asn1_der_enc_end_blk(mut state: CryptExtraState, blk_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((outer, bi)) = resolve_asn1_blk(state, blk_h) else { return 0 }
+    let _ = state.live_asn1.remove(outer)
+    let _ = (try state.asn1.close(outer)).is_ok()
+    let blk = match (try state.asn1_blks.close(bi)) {
+        .Ok(.Destroyed { value: b, .. }) => move b
+        _ => return 0
+    }
+    let .Some((_, ei)) = resolve_asn1_enc(state, blk.parent_enc) else { return 0 }
+    let rule = match state.asn1_encs.get(ei) {
+        .Some(e) => e.encoding_rule
+        .None => return 0
+    }
+    let should_sort = (blk.flags & ASN1_DER_SET_OF_BLOCK) != 0u32 || rule == ASN1_BER_RULE_DER
+    let n = blk.elements.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    if should_sort && n > 1 {
+        // Insertion sort on indices (stable, simple, zero extra Vec moves).
+        for i in 1u64..n {
+            let key_idx = order[i]
+            let j = i
+            while j > 0 && lex_less_bytes(blk.elements[key_idx].view_of(), blk.elements[order[j - 1]].view_of()) {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = key_idx
+        }
+    }
+    let total: u64 = 0
+    for i in 0u64..n {
+        total += blk.elements[order[i]].len()
+    }
+    let merged = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..n {
+        merged.push_bytes(blk.elements[order[i]].view_of())
+    }
+    if !enc_append(mut state, ei, merged.view_of()) { return 0 }
+    if !enc_mirror_caller_buf(mut state, ei) { return 0 }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Memory allocation, free, and value helpers
+// ---------------------------------------------------------------------------
+
+/// `ASN1DecAlloc(dec, size) -> void*`.
+pub fn asn1_dec_alloc(mut state: CryptExtraState, dec_h: u64, size: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    if size.to_u64() > MAX_ASN1_BUF_BYTES {
+        dec_set_err(mut state, di, ASN1_ERR_MEMORY)
+        return 0
+    }
+    let .Some(va) = heap_alloc_zeroed(mut state, size.to_u64()) else {
+        dec_set_err(mut state, di, ASN1_ERR_MEMORY)
+        return 0
+    }
+    let _ = state.asn1_ptrs.insert(va)
+    va
+}
+
+/// `ASN1DecRealloc(dec, ptr, size) -> void*`.
+pub fn asn1_dec_realloc(mut state: CryptExtraState, dec_h: u64, ptr: u64, size: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, di)) = resolve_asn1_dec(state, dec_h) else { return 0 }
+    if ptr == 0 {
+        return asn1_dec_alloc(mut state, dec_h, size)
+    }
+    if !state.asn1_ptrs.contains(ptr) || size.to_u64() > MAX_ASN1_BUF_BYTES {
+        dec_set_err(mut state, di, ASN1_ERR_BADARGS)
+        return 0
+    }
+    let .Some(new_va) = heap_realloc_zeroed(mut state, ptr, size.to_u64()) else {
+        dec_set_err(mut state, di, ASN1_ERR_MEMORY)
+        return 0
+    }
+    if new_va != ptr {
+        let _ = state.asn1_ptrs.remove(ptr)
+        let _ = state.asn1_ptrs.insert(new_va)
+    }
+    new_va
+}
+
+/// `ASN1Free(ptr) -> void`.
+pub fn asn1_free(mut state: CryptExtraState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    free_asn1_ptr(mut state, ptr)
+}
+
+/// Free `{ length: u32, pad: u32, value: u64 }` (`ASN1bitstring_free`,
+/// `ASN1octetstring_free`, `ASN1charstring_free`, `ASN1utf8string_free`, `ASN1open_free`).
+pub fn asn1_len_ptr_free(mut state: CryptExtraState, p_struct: u64) needs { port_guest_mem.GuestMemSys } {
+    if p_struct == 0 || !checked_va_span(p_struct, 16) { return }
+    let val_va = guest_read_u64(p_struct + 8) ?? 0u64
+    free_asn1_ptr(mut state, val_va)
+    let _ = guest_write_u32(p_struct, 0u32)
+    let _ = guest_write_u64(p_struct + 8, 0u64)
+}
+
+/// `ASN1objectidentifier_free(pVal) -> void`.
+pub fn asn1_objectidentifier_free(mut state: CryptExtraState, p_oid: u64) needs { port_guest_mem.GuestMemSys } {
+    if p_oid == 0 || !checked_va_span(p_oid, 8) { return }
+    let head = guest_read_u64(p_oid) ?? 0u64
+    free_oid_list(mut state, head)
+    let _ = guest_write_u64(p_oid, 0u64)
+}
+
+/// `ASN1octetstring_cmp` / `ASN1charstring_cmp` (`0` if equal, non-zero otherwise).
+pub fn asn1_len_ptr_cmp(p_a: u64, p_b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(la) = guest_read_u32(p_a) else { return -1 }
+    let .Some(lb) = guest_read_u32(p_b) else { return 1 }
+    if la != lb {
+        return if la < lb { -1 } else { 1 }
+    }
+    if la == 0u32 { return 0 }
+    if la.to_u64() > MAX_ASN1_BUF_BYTES { return -1 }
+    let .Some(va) = guest_read_u64(p_a + 8) else { return -1 }
+    let .Some(vb) = guest_read_u64(p_b + 8) else { return 1 }
+    let ba = Vec.zeroed_u8(la.to_u64())
+    let bb = Vec.zeroed_u8(lb.to_u64())
+    if !guest_read_exact(va, mut ba.view_of_mut()) || !guest_read_exact(vb, mut bb.view_of_mut()) {
+        return -1
+    }
+    for i in 0u64..la.to_u64() {
+        if ba[i] != bb[i] {
+            return if ba[i] < bb[i] { -1 } else { 1 }
+        }
+    }
+    0
+}
+
+/// `ASN1uint32_uoctets(val) -> ASN1uint32_t` (minimal unsigned integer octet count).
+pub fn asn1_uint32_uoctets(val: u32) -> u32 {
+    if val <= 0xFFu32 { 1u32 }
+    else if val <= 0xFFFFu32 { 2u32 }
+    else if val <= 0xFF_FFFFu32 { 3u32 }
+    else { 4u32 }
+}

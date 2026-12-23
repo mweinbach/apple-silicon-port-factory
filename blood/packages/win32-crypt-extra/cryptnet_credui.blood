@@ -1,0 +1,801 @@
+/// Clean-room MIT/Apache-2.0 `cryptnet.dll` (strictly offline; zero host
+/// network fetches, zero fake OCSP/CRL revocation) and `credui.dll` (headless;
+/// interactive prompts always return `ERROR_CANCELLED`, while user-name
+/// parsing and authentication-buffer packing/unpacking are real).
+namespace win32_crypt_extra
+
+// ---------------------------------------------------------------------------
+// `cryptnet.dll` — strictly offline (zero host network I/O)
+// ---------------------------------------------------------------------------
+
+/// `CRYPT_CACHE_ONLY_RETRIEVAL` (`wincrypt.h`).
+pub const CRYPT_CACHE_ONLY_RETRIEVAL: u32 = 0x0000_0002
+
+priv fn crypt_retrieve_object_by_url_impl(
+    psz_url: u64,
+    dw_retrieval_flags: u32,
+    ppv_object: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_object != 0 && checked_va_span(ppv_object, 8) {
+        let _ = guest_write_u64(ppv_object, 0u64)
+    }
+    if psz_url == 0 || ppv_object == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if read_guest_str(psz_url, wide, MAX_GUEST_STR_CHARS).is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    // Strictly offline: never perform unrequested host network fetches.
+    if (dw_retrieval_flags & CRYPT_CACHE_ONLY_RETRIEVAL) != 0u32 {
+        set_last_error(CRYPT_E_NOT_FOUND)
+    } else {
+        set_last_error(ERROR_INTERNET_CANNOT_CONNECT)
+    }
+    WIN32_FALSE
+}
+
+/// `CryptRetrieveObjectByUrlA(...) -> BOOL`. Strictly offline.
+pub fn crypt_retrieve_object_by_url_a(
+    psz_url: u64,
+    dw_retrieval_flags: u32,
+    ppv_object: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    crypt_retrieve_object_by_url_impl(psz_url, dw_retrieval_flags, ppv_object, false)
+}
+
+/// `CryptRetrieveObjectByUrlW(...) -> BOOL`. Strictly offline.
+pub fn crypt_retrieve_object_by_url_w(
+    psz_url: u64,
+    dw_retrieval_flags: u32,
+    ppv_object: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    crypt_retrieve_object_by_url_impl(psz_url, dw_retrieval_flags, ppv_object, true)
+}
+
+/// `CryptGetObjectUrl(...) -> BOOL`. Honest `FALSE` + `CRYPT_E_NOT_FOUND`.
+pub fn crypt_get_object_url(
+    pv_object: u64,
+    p_url_array: u64,
+    pcb_url_array: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = p_url_array
+    if pv_object == 0 || pcb_url_array == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(CRYPT_E_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `CryptInstallCancelRetrieval(pfnCancel, pvArg, dwFlags, pvReserved) -> BOOL`.
+pub fn crypt_install_cancel_retrieval(
+    mut state: CryptExtraState,
+    pfn_cancel: u64,
+    pv_arg: u64,
+    dw_flags: u32,
+    pv_reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pfn_cancel == 0 || pv_reserved != 0 || dw_flags != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    state.cancel_retrieval = .Some(CancelRetrievalRecord { fn_va: pfn_cancel, pv_arg, flags: dw_flags })
+    WIN32_TRUE
+}
+
+/// `CryptUninstallCancelRetrieval(dwFlags, pvReserved) -> BOOL`.
+pub fn crypt_uninstall_cancel_retrieval(
+    mut state: CryptExtraState,
+    dw_flags: u32,
+    pv_reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if dw_flags != 0u32 || pv_reserved != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if state.cancel_retrieval.is_none() {
+        set_last_error(ERROR_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    state.cancel_retrieval = .None
+    WIN32_TRUE
+}
+
+/// `CryptCancelAsynchronousRetrieval` / `CryptCancelAsyncRetrieval(hAsyncRetrieval) -> BOOL`.
+pub fn crypt_cancel_async_retrieval(h_async: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_async == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(CRYPT_E_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `CryptFlushTimeValidObject(...) -> BOOL`. Cache is always empty; returns `TRUE`.
+pub fn crypt_flush_time_valid_object(state: CryptExtraState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `CryptGetTimeValidObject(...) -> BOOL`. Honest `FALSE` + `CRYPT_E_NOT_FOUND`.
+pub fn crypt_get_time_valid_object(ppv_object: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_object != 0 && checked_va_span(ppv_object, 8) {
+        let _ = guest_write_u64(ppv_object, 0u64)
+    }
+    set_last_error(CRYPT_E_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `I_CryptNetGetUserDsStoreUrl(pwszUserAttribute, ppwszUrl) -> BOOL`.
+pub fn i_cryptnet_get_user_ds_store_url(
+    pwsz_attr: u64,
+    ppwsz_url: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = pwsz_attr
+    if ppwsz_url != 0 && checked_va_span(ppwsz_url, 8) {
+        let _ = guest_write_u64(ppwsz_url, 0u64)
+    }
+    set_last_error(CRYPT_E_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `I_CryptNetGetConnectivity(pvReserved) -> DWORD`. Returns `0` (offline).
+pub fn i_cryptnet_get_connectivity(_pv_reserved: u64) -> u32 {
+    0u32
+}
+
+/// `I_CryptNetIsConnected() -> BOOL`. Returns `FALSE` (offline).
+pub fn i_cryptnet_is_connected() -> i32 {
+    WIN32_FALSE
+}
+
+/// `I_CryptNetGetHostNameFromUrl(pwszUrl, cchHostName, pwszHostName) -> BOOL`.
+///
+/// Extracts the authority host component from a `scheme://[user@]host[:port]/...`
+/// wide URL without performing any network or DNS lookup.
+pub fn i_cryptnet_get_host_name_from_url(
+    pwsz_url: u64,
+    cch_host: u32,
+    pwsz_host: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(url) = read_guest_str(pwsz_url, true, MAX_GUEST_STR_CHARS) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if pwsz_host == 0 || cch_host == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let bytes = std.bytes.of_str(url)
+    let n = bytes.len()
+    let scheme_end: u64 = 0
+    let found_scheme = false
+    if n >= 4 {
+        for i in 0u64..(n - 2) {
+            if bytes[i] == 58u8 && bytes[i + 1] == 47u8 && bytes[i + 2] == 47u8 { // "://"
+                scheme_end = i + 3
+                found_scheme = true
+                break
+            }
+        }
+    }
+    if !found_scheme || scheme_end >= n {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let auth_end = scheme_end
+    while auth_end < n && bytes[auth_end] != 47u8 && bytes[auth_end] != 63u8 && bytes[auth_end] != 35u8 {
+        auth_end += 1
+    }
+    let host_start = scheme_end
+    for i in scheme_end..auth_end {
+        if bytes[i] == 64u8 { // '@'
+            host_start = i + 1
+        }
+    }
+    if host_start >= auth_end {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let host_end = auth_end
+    if bytes[host_start] == 91u8 { // '[' IPv6 literal
+        let close = host_start + 1
+        while close < auth_end && bytes[close] != 93u8 {
+            close += 1
+        }
+        if close >= auth_end {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        host_end = close + 1
+    } else {
+        for i in host_start..auth_end {
+            if bytes[i] == 58u8 { // ':'
+                host_end = i
+                break
+            }
+        }
+    }
+    if host_end <= host_start {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Ok(host) = (try std.text.from_utf8_slice(bytes.view_range(host_start, host_end))) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (try win32_rt_base.write_wstr_u16(pwsz_host, cch_host.to_u64(), host)).is_err() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `CertDllVerifyRevocation` / `CryptVerifyRevocation` — honest failure, never fakes revocation pass.
+pub fn crypt_verify_revocation_offline(p_rev_status: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_rev_status != 0 && checked_va_span(p_rev_status, 16) {
+        let _ = guest_write_u32(p_rev_status + 8, CRYPT_E_NO_REVOCATION_CHECK)
+    }
+    set_last_error(CRYPT_E_NO_REVOCATION_CHECK)
+    WIN32_FALSE
+}
+
+/// `CertDllVerifyCTLUsage` — honest `FALSE` + `CRYPT_E_NOT_FOUND`.
+pub fn cert_dll_verify_ctl_usage() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(CRYPT_E_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `I_CryptNetEnumUrlCacheEntry` — honest `FALSE` + `ERROR_NO_MORE_ITEMS`.
+pub fn i_cryptnet_enum_url_cache_entry() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NO_MORE_ITEMS)
+    WIN32_FALSE
+}
+
+/// `LdapProvOpenStore` — honest `FALSE` + `ERROR_NOT_SUPPORTED`.
+pub fn ldap_prov_open_store() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// `credui.dll` — headless prompts (`ERROR_CANCELLED`) + real parser/packer
+// ---------------------------------------------------------------------------
+
+// `CredPackAuthenticationBuffer` flags (`wincred.h`).
+pub const CRED_PACK_PROTECTED_CREDENTIALS: u32 = 0x0000_0001
+pub const CRED_PACK_WOW_BUFFER: u32 = 0x0000_0002
+pub const CRED_PACK_GENERIC_CREDENTIALS: u32 = 0x0000_0004
+pub const CRED_PACK_ID_PROVIDER_CREDENTIALS: u32 = 0x0000_0008
+
+priv const CRED_PACK_ALLOWED_FLAGS: u32 = CRED_PACK_PROTECTED_CREDENTIALS | CRED_PACK_GENERIC_CREDENTIALS
+priv const CRED_PACK_MAGIC: [u8; 8] = [0x41u8, 0x53u8, 0x50u8, 0x46u8, 0x43u8, 0x52u8, 0x30u8, 0x31u8] // "ASPFCR01"
+priv const CRED_PACK_HEADER_SIZE: u64 = 16 // magic (8) + flags (4) + payload_len (4)
+
+/// `CredUIPromptForCredentials{A,W}`, `CredUIPromptForWindowsCredentials{A,W}`,
+/// `CredUICmdLinePromptForCredentials{A,W}`, `SspiPromptForCredentialsW`.
+/// Always returns `ERROR_CANCELLED` (`1223`) in headless mode; never fabricates credentials.
+pub fn credui_prompt_cancelled() -> u32 {
+    ERROR_CANCELLED
+}
+
+/// `CredUIConfirmCredentials{A,W}(pszTargetName, bConfirm) -> DWORD`.
+pub fn credui_confirm_credentials(psz_target_name: u64, _b_confirm: i32) -> u32 {
+    if psz_target_name == 0 {
+        ERROR_INVALID_PARAMETER
+    } else {
+        NO_ERROR
+    }
+}
+
+/// `CredUIInitControls() -> BOOL`.
+pub fn credui_init_controls() -> i32 {
+    WIN32_TRUE
+}
+
+priv fn parse_user_name_str(full: str) -> Option<(str, str)> {
+    let bytes = std.bytes.of_str(full)
+    let n = bytes.len()
+    if n == 0 {
+        return .None
+    }
+    let slash_count: u64 = 0
+    let slash_pos: u64 = 0
+    let at_count: u64 = 0
+    let last_at: u64 = 0
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b == 92u8 { // '\'
+            slash_count += 1
+            slash_pos = i
+        } else if b == 64u8 { // '@'
+            at_count += 1
+            last_at = i
+        }
+    }
+    if slash_count > 0 {
+        if slash_count != 1 || at_count > 0 || slash_pos == 0 || slash_pos + 1 >= n {
+            return .None
+        }
+        let .Ok(dom) = (try std.text.from_utf8_slice(bytes.view_range(0, slash_pos))) else { return .None }
+        let .Ok(usr) = (try std.text.from_utf8_slice(bytes.view_range(slash_pos + 1, n))) else { return .None }
+        return .Some((move dom, move usr))
+    }
+    if at_count > 0 {
+        // Per Microsoft Learn `CredUIParseUserName`: UPN uses the last '@',
+        // returns the entire UPN in `pszUser`, and sets `pszDomain` to `""`.
+        if last_at == 0 || last_at + 1 >= n {
+            return .None
+        }
+        return .Some(("", full.clone()))
+    }
+    .None
+}
+
+priv fn credui_parse_user_name_impl(
+    psz_user_name: u64,
+    psz_user: u64,
+    ul_user_max: u32,
+    psz_domain: u64,
+    ul_domain_max: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if psz_user_name == 0 || psz_user == 0 || psz_domain == 0 || ul_user_max == 0u32 || ul_domain_max == 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(full) = read_guest_str(psz_user_name, wide, MAX_GUEST_STR_CHARS) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some((domain, user)) = parse_user_name_str(full) else {
+        return ERROR_INVALID_ACCOUNT_NAME
+    }
+    let user_req = (if wide { win32_rt_base.utf16_code_unit_len(user) } else { user.len() }) + 1
+    let dom_req = (if wide { win32_rt_base.utf16_code_unit_len(domain) } else { domain.len() }) + 1
+    if ul_user_max.to_u64() < user_req || ul_domain_max.to_u64() < dom_req {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let u_ok = if wide {
+        (try win32_rt_base.write_wstr_u16(psz_user, ul_user_max.to_u64(), user)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(psz_user, ul_user_max.to_u64(), user)).is_ok()
+    }
+    let d_ok = if wide {
+        (try win32_rt_base.write_wstr_u16(psz_domain, ul_domain_max.to_u64(), domain)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(psz_domain, ul_domain_max.to_u64(), domain)).is_ok()
+    }
+    if !u_ok || !d_ok {
+        return ERROR_INVALID_PARAMETER
+    }
+    NO_ERROR
+}
+
+/// `CredUIParseUserNameA(pszUserName, pszUser, ulUserMaxChars, pszDomain, ulDomainMaxChars) -> DWORD`.
+pub fn credui_parse_user_name_a(
+    psz_user_name: u64,
+    psz_user: u64,
+    ul_user_max: u32,
+    psz_domain: u64,
+    ul_domain_max: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    credui_parse_user_name_impl(psz_user_name, psz_user, ul_user_max, psz_domain, ul_domain_max, false)
+}
+
+/// `CredUIParseUserNameW(pszUserName, pszUser, ulUserMaxChars, pszDomain, ulDomainMaxChars) -> DWORD`.
+pub fn credui_parse_user_name_w(
+    psz_user_name: u64,
+    psz_user: u64,
+    ul_user_max: u32,
+    psz_domain: u64,
+    ul_domain_max: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    credui_parse_user_name_impl(psz_user_name, psz_user, ul_user_max, psz_domain, ul_domain_max, true)
+}
+
+priv fn cred_pack_impl(
+    mut state: CryptExtraState,
+    dw_flags: u32,
+    psz_user_name: u64,
+    psz_password: u64,
+    p_packed: u64,
+    pcb_packed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pcb_packed == 0 || !checked_va_span(pcb_packed, 4) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (dw_flags & (std.u32.MAX ^ CRED_PACK_ALLOWED_FLAGS)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    if psz_user_name == 0 || psz_password == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(raw_user) = read_guest_str(psz_user_name, wide, MAX_GUEST_STR_CHARS) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(password) = read_guest_str(psz_password, wide, MAX_GUEST_STR_CHARS) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let (domain, user) = match parse_user_name_str(raw_user) {
+        .Some(pair) => pair
+        .None => ("", move raw_user)
+    }
+    let dom_u16 = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into(domain, mut dom_u16)
+    let usr_u16 = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into(user, mut usr_u16)
+    let pwd_u16 = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into(password, mut pwd_u16)
+
+    let inner_b = std.bytes.Bytes.with_capacity(12 + dom_u16.len() + usr_u16.len() + pwd_u16.len())
+    port_bytes.append_u32_le(mut inner_b, dom_u16.len().to_u32())
+    port_bytes.append_u32_le(mut inner_b, usr_u16.len().to_u32())
+    port_bytes.append_u32_le(mut inner_b, pwd_u16.len().to_u32())
+    inner_b.push_bytes(dom_u16.view_of())
+    inner_b.push_bytes(usr_u16.view_of())
+    inner_b.push_bytes(pwd_u16.view_of())
+    let pwd_u16_vec = std.bytes.Bytes.into_vec(move pwd_u16)
+    win32_bcrypt.secure_zero(mut pwd_u16_vec.view_of_mut())
+    let inner_vec = std.bytes.Bytes.into_vec(move inner_b)
+
+    let is_protected = (dw_flags & CRED_PACK_PROTECTED_CREDENTIALS) != 0u32
+    let payload: Vec<u8> = if is_protected {
+        let empty: [u8; 0] = []
+        let res = dpapi_protect_raw(mut state, inner_vec.view_of(), empty, false)
+        win32_bcrypt.secure_zero(mut inner_vec.view_of_mut())
+        match res {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(e)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        move inner_vec
+    }
+
+    let total = CRED_PACK_HEADER_SIZE + payload.len()
+    let total_u32 = total.to_u32()
+    let cap = guest_read_u32(pcb_packed) ?? 0u32
+    let _ = guest_write_u32(pcb_packed, total_u32)
+    if p_packed == 0 || cap < total_u32 {
+        win32_bcrypt.secure_zero(mut payload.view_of_mut())
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    for i in 0u64..8u64 {
+        hdr[i] = CRED_PACK_MAGIC[i]
+    }
+    std.bytes.store_u32_le_slice(mut hdr, 8, dw_flags)
+    std.bytes.store_u32_le_slice(mut hdr, 12, payload.len().to_u32())
+    let ok = guest_write_exact(p_packed, hdr) && guest_write_exact(p_packed + CRED_PACK_HEADER_SIZE, payload.view_of())
+    win32_bcrypt.secure_zero(mut payload.view_of_mut())
+    if !ok {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `CredPackAuthenticationBufferA(dwFlags, pszUserName, pszPassword, pPackedCredentials, pcbPackedCredentials) -> BOOL`.
+pub fn cred_pack_authentication_buffer_a(
+    mut state: CryptExtraState,
+    dw_flags: u32,
+    psz_user_name: u64,
+    psz_password: u64,
+    p_packed: u64,
+    pcb_packed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    cred_pack_impl(mut state, dw_flags, psz_user_name, psz_password, p_packed, pcb_packed, false)
+}
+
+/// `CredPackAuthenticationBufferW(dwFlags, pszUserName, pszPassword, pPackedCredentials, pcbPackedCredentials) -> BOOL`.
+pub fn cred_pack_authentication_buffer_w(
+    mut state: CryptExtraState,
+    dw_flags: u32,
+    psz_user_name: u64,
+    psz_password: u64,
+    p_packed: u64,
+    pcb_packed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    cred_pack_impl(mut state, dw_flags, psz_user_name, psz_password, p_packed, pcb_packed, true)
+}
+
+priv fn cred_unpack_impl(
+    mut state: CryptExtraState,
+    dw_flags: u32,
+    p_auth_buf: u64,
+    cb_auth_buf: u32,
+    psz_user: u64,
+    pcch_user: u64,
+    psz_domain: u64,
+    pcch_domain: u64,
+    psz_password: u64,
+    pcch_password: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if (dw_flags & (std.u32.MAX ^ CRED_PACK_PROTECTED_CREDENTIALS)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    if p_auth_buf == 0 || cb_auth_buf.to_u64() < CRED_PACK_HEADER_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let total_len = cb_auth_buf.to_u64()
+    if total_len > MAX_CRYPTO_STAGE_BYTES {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let raw = Vec.zeroed_u8(total_len)
+    if !guest_read_exact(p_auth_buf, mut raw.view_of_mut()) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    for i in 0u64..8u64 {
+        if raw[i] != CRED_PACK_MAGIC[i] {
+            win32_bcrypt.secure_zero(mut raw.view_of_mut())
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+    }
+    let .Ok(stored_flags) = (try port_bytes.read_u32_le(raw.view_of(), 8)) else {
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(payload_len_u32) = (try port_bytes.read_u32_le(raw.view_of(), 12)) else {
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let payload_len = payload_len_u32.to_u64()
+    if CRED_PACK_HEADER_SIZE + payload_len != total_len {
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let is_protected = (stored_flags & CRED_PACK_PROTECTED_CREDENTIALS) != 0u32
+    let inner: Vec<u8> = if is_protected {
+        if (dw_flags & CRED_PACK_PROTECTED_CREDENTIALS) == 0u32 {
+            win32_bcrypt.secure_zero(mut raw.view_of_mut())
+            set_last_error(ERROR_ACCESS_DENIED)
+            return WIN32_FALSE
+        }
+        let empty: [u8; 0] = []
+        let res = dpapi_unprotect_raw(mut state, raw.view_range(CRED_PACK_HEADER_SIZE, total_len), empty)
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
+        match res {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(e)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        let s = raw.slice(CRED_PACK_HEADER_SIZE, total_len)
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
+        move s
+    }
+
+    if inner.len() < 12 {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(dom_len_u) = (try port_bytes.read_u32_le(inner.view_of(), 0)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(usr_len_u) = (try port_bytes.read_u32_le(inner.view_of(), 4)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(pwd_len_u) = (try port_bytes.read_u32_le(inner.view_of(), 8)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let dom_len = dom_len_u.to_u64()
+    let usr_len = usr_len_u.to_u64()
+    let pwd_len = pwd_len_u.to_u64()
+    if ((dom_len | usr_len | pwd_len) & 1u64) != 0u64 {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(usr_off) = (try port_bytes.checked_add_u64(12u64, dom_len)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(pwd_off) = (try port_bytes.checked_add_u64(usr_off, usr_len)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(end_off) = (try port_bytes.checked_add_u64(pwd_off, pwd_len)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    if end_off != inner.len() {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(domain) = (try win32_rt_base.utf16le_to_utf8(inner.view_range(12, usr_off))) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(user) = (try win32_rt_base.utf16le_to_utf8(inner.view_range(usr_off, pwd_off))) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(password) = (try win32_rt_base.utf16le_to_utf8(inner.view_range(pwd_off, end_off))) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    win32_bcrypt.secure_zero(mut inner.view_of_mut())
+
+    let u_req = ((if wide { win32_rt_base.utf16_code_unit_len(user) } else { user.len() }) + 1).to_u32()
+    let d_req = ((if wide { win32_rt_base.utf16_code_unit_len(domain) } else { domain.len() }) + 1).to_u32()
+    let p_req = ((if wide { win32_rt_base.utf16_code_unit_len(password) } else { password.len() }) + 1).to_u32()
+
+    let too_small = false
+    let u_cap = if pcch_user != 0 { guest_read_u32(pcch_user) ?? 0u32 } else { 0u32 }
+    let d_cap = if pcch_domain != 0 { guest_read_u32(pcch_domain) ?? 0u32 } else { 0u32 }
+    let p_cap = if pcch_password != 0 { guest_read_u32(pcch_password) ?? 0u32 } else { 0u32 }
+
+    if pcch_user != 0 {
+        let _ = guest_write_u32(pcch_user, u_req)
+        if psz_user == 0 || u_cap < u_req { too_small = true }
+    }
+    if pcch_domain != 0 {
+        let _ = guest_write_u32(pcch_domain, d_req)
+        if psz_domain == 0 || d_cap < d_req { too_small = true }
+    }
+    if pcch_password != 0 {
+        let _ = guest_write_u32(pcch_password, p_req)
+        if psz_password == 0 || p_cap < p_req { too_small = true }
+    }
+    if too_small {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if psz_user != 0 && pcch_user != 0 {
+        let ok = if wide {
+            (try win32_rt_base.write_wstr_u16(psz_user, u_cap.to_u64(), user)).is_ok()
+        } else {
+            (try win32_rt_base.write_cstr_u8(psz_user, u_cap.to_u64(), user)).is_ok()
+        }
+        if !ok { set_last_error(ERROR_NOACCESS); return WIN32_FALSE }
+    }
+    if psz_domain != 0 && pcch_domain != 0 {
+        let ok = if wide {
+            (try win32_rt_base.write_wstr_u16(psz_domain, d_cap.to_u64(), domain)).is_ok()
+        } else {
+            (try win32_rt_base.write_cstr_u8(psz_domain, d_cap.to_u64(), domain)).is_ok()
+        }
+        if !ok { set_last_error(ERROR_NOACCESS); return WIN32_FALSE }
+    }
+    if psz_password != 0 && pcch_password != 0 {
+        let ok = if wide {
+            (try win32_rt_base.write_wstr_u16(psz_password, p_cap.to_u64(), password)).is_ok()
+        } else {
+            (try win32_rt_base.write_cstr_u8(psz_password, p_cap.to_u64(), password)).is_ok()
+        }
+        if !ok { set_last_error(ERROR_NOACCESS); return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+/// `CredUnPackAuthenticationBufferA(...) -> BOOL`.
+pub fn cred_unpack_authentication_buffer_a(
+    mut state: CryptExtraState,
+    dw_flags: u32,
+    p_auth_buf: u64,
+    cb_auth_buf: u32,
+    psz_user: u64,
+    pcch_user: u64,
+    psz_domain: u64,
+    pcch_domain: u64,
+    psz_password: u64,
+    pcch_password: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    cred_unpack_impl(
+        mut state, dw_flags, p_auth_buf, cb_auth_buf,
+        psz_user, pcch_user, psz_domain, pcch_domain, psz_password, pcch_password, false,
+    )
+}
+
+/// `CredUnPackAuthenticationBufferW(...) -> BOOL`.
+pub fn cred_unpack_authentication_buffer_w(
+    mut state: CryptExtraState,
+    dw_flags: u32,
+    p_auth_buf: u64,
+    cb_auth_buf: u32,
+    psz_user: u64,
+    pcch_user: u64,
+    psz_domain: u64,
+    pcch_domain: u64,
+    psz_password: u64,
+    pcch_password: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    cred_unpack_impl(
+        mut state, dw_flags, p_auth_buf, cb_auth_buf,
+        psz_user, pcch_user, psz_domain, pcch_domain, psz_password, pcch_password, true,
+    )
+}
+
+priv fn cred_is_marshaled_impl(va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = read_guest_str(va, wide, 4096) else {
+        return WIN32_FALSE
+    }
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() < 4 {
+        return WIN32_FALSE
+    }
+    if bytes[0] != 64u8 || bytes[1] != 64u8 { // "@@"
+        return WIN32_FALSE
+    }
+    for i in 2u64..bytes.len() {
+        let b = bytes[i]
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return WIN32_FALSE
+        }
+    }
+    WIN32_TRUE
+}
+
+/// `CredIsMarshaledCredentialA(MarshaledCredential) -> BOOL`.
+pub fn cred_is_marshaled_credential_a(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cred_is_marshaled_impl(va, false)
+}
+
+/// `CredIsMarshaledCredentialW(MarshaledCredential) -> BOOL`.
+pub fn cred_is_marshaled_credential_w(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cred_is_marshaled_impl(va, true)
+}
+
+/// `DllGetClassObject` — clears `*ppv` if non-null and returns `CLASS_E_CLASSNOTAVAILABLE`.
+pub fn dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv, 0u64)
+    CLASS_E_CLASSNOTAVAILABLE
+}

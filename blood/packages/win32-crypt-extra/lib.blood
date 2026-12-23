@@ -1,0 +1,879 @@
+/// Clean-room MIT/Apache-2.0 core state, ABI constants, disjoint generational
+/// handle tags, lazy `PROT_RW` `GuestHeap` management, and unaligned-safe
+/// guest-VA memory helpers for `win32_crypt_extra` (`cryptsp.dll`, `dpapi.dll`,
+/// `msasn1.dll`, `schannel.dll`, `cryptnet.dll`, and `credui.dll`).
+///
+/// Zero new `port_guest_mem` TLS or global slots are allocated; Win32
+/// `LastError` reuses `win32_rt_base.tls_set_last_error` (fast TLS slot `3`).
+/// Every guest pointer read/write passes through `port_guest_mem` (`align 1`)
+/// with overflow-checked address spans.
+///
+/// All cryptographic primitives delegate exclusively to `win32_bcrypt` (Apple
+/// `libSystem` `arc4random_buf` / `CommonCrypto`) and X.509 validation
+/// delegates exclusively to `win32_crypt32` (Apple `Security.framework`).
+/// `pkg/tls` and `std.crypto` are never imported.
+namespace win32_crypt_extra
+
+/// Package ABI contract version for `win32_crypt_extra`.
+pub const ABI_VERSION: u32 = 1
+
+/// Disjoint synthetic dispatch base (non-user canonical high VA tagged `"CRX"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4352_5800_0000
+
+/// Byte stride between adjacent synthetic dispatch slots (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Synthetic thunk VA base for `SecurityFunctionTableA` (32 function-pointer slots).
+pub const SSPI_TABLE_A_BASE: u64 = DISPATCH_BASE + 0x2000
+
+/// Synthetic thunk VA base for `SecurityFunctionTableW` (32 function-pointer slots).
+pub const SSPI_TABLE_W_BASE: u64 = DISPATCH_BASE + 0x2200
+
+/// Number of pointer slots following `dwVersion` (+ pad) in `SecurityFunctionTable{A,W}`.
+pub const SSPI_TABLE_SLOT_COUNT: u32 = 32
+
+/// Win64 byte size of `SecurityFunctionTable{A,W}` (`dwVersion` + pad + 32 pointers).
+pub const SSPI_TABLE_BYTE_SIZE: u64 = 8 + (32 * 8)
+
+/// Exclusive upper bound of the `win32_crypt_extra` dispatch token range.
+pub const DISPATCH_END: u64 = SSPI_TABLE_W_BASE + (SSPI_TABLE_SLOT_COUNT.to_u64() * DISPATCH_STRIDE)
+
+// ---------------------------------------------------------------------------
+// Disjoint handle tags (bits 56..63 over `win32_rt_base.HandleTable` 56-bit ids)
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Tag `'1'` (`0x31 << 56`) for `HCRYPTPROV` handles.
+pub const HCRYPTPROV_TAG: u64 = 0x3100_0000_0000_0000
+
+/// Tag `'3'` (`0x33 << 56`) for `HCRYPTHASH` handles.
+pub const HCRYPTHASH_TAG: u64 = 0x3300_0000_0000_0000
+
+/// Tag `'4'` (`0x34 << 56`) for `HCRYPTKEY` handles.
+pub const HCRYPTKEY_TAG: u64 = 0x3400_0000_0000_0000
+
+/// Tag `'5'` (`0x35 << 56`) for `ASN1module_t`, `ASN1encoding_t`, and `ASN1decoding_t` handles.
+pub const HASN1_TAG: u64 = 0x3500_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, error codes, HRESULTs, NTE_*, CRYPT_E_*, and SEC_E_* codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const NO_ERROR: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_CANCELLED: u32 = 1223
+pub const ERROR_INVALID_ACCOUNT_NAME: u32 = 1315
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784
+pub const ERROR_INTERNET_CANNOT_CONNECT: u32 = 12029
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+/// `CLASS_E_CLASSNOTAVAILABLE` (`0x8004_0111`).
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF
+
+// CryptoAPI `NTE_*` error codes (`winerror.h`, unsigned 32-bit for `SetLastError`).
+pub const NTE_BAD_UID: u32 = 0x8009_0001
+pub const NTE_BAD_HASH: u32 = 0x8009_0002
+pub const NTE_BAD_KEY: u32 = 0x8009_0003
+pub const NTE_BAD_LEN: u32 = 0x8009_0004
+pub const NTE_BAD_DATA: u32 = 0x8009_0005
+pub const NTE_BAD_SIGNATURE: u32 = 0x8009_0006
+pub const NTE_BAD_VER: u32 = 0x8009_0007
+pub const NTE_BAD_ALGID: u32 = 0x8009_0008
+pub const NTE_BAD_FLAGS: u32 = 0x8009_0009
+pub const NTE_BAD_TYPE: u32 = 0x8009_000A
+pub const NTE_BAD_KEY_STATE: u32 = 0x8009_000B
+pub const NTE_BAD_HASH_STATE: u32 = 0x8009_000C
+pub const NTE_NO_KEY: u32 = 0x8009_000D
+pub const NTE_NO_MEMORY: u32 = 0x8009_000E
+pub const NTE_EXISTS: u32 = 0x8009_000F
+pub const NTE_PERM: u32 = 0x8009_0010
+pub const NTE_NOT_FOUND: u32 = 0x8009_0011
+pub const NTE_BAD_PROV_TYPE: u32 = 0x8009_0014
+pub const NTE_BAD_PUBLIC_KEY: u32 = 0x8009_0015
+pub const NTE_BAD_KEYSET: u32 = 0x8009_0016
+pub const NTE_PROV_TYPE_NOT_DEF: u32 = 0x8009_0017
+pub const NTE_PROV_TYPE_ENTRY_BAD: u32 = 0x8009_0018
+pub const NTE_KEYSET_NOT_DEF: u32 = 0x8009_0019
+pub const NTE_PROV_TYPE_NO_MATCH: u32 = 0x8009_001B
+pub const NTE_INVALID_HANDLE: u32 = 0x8009_0026
+pub const NTE_INVALID_PARAMETER: u32 = 0x8009_0027
+pub const NTE_NOT_SUPPORTED: u32 = 0x8009_0029
+
+// CryptoAPI `CRYPT_E_*` codes.
+pub const CRYPT_E_NOT_FOUND: u32 = win32_crypt32.CRYPT_E_NOT_FOUND
+pub const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x8009_2012
+pub const CRYPT_E_INVALID_MSG_TYPE: u32 = 0x8009_200D
+
+// SSPI `SEC_E_*` signed 32-bit `SECURITY_STATUS` codes.
+pub const SEC_E_OK: i32 = win32_crypt32.SEC_E_OK
+/// `SEC_E_INSUFFICIENT_MEMORY` (`0x8009_0300`).
+pub const SEC_E_INSUFFICIENT_MEMORY: i32 = -0x7FF6_FD00
+/// `SEC_E_INVALID_HANDLE` (`0x8009_0301`).
+pub const SEC_E_INVALID_HANDLE: i32 = -0x7FF6_FCFF
+/// `SEC_E_UNSUPPORTED_FUNCTION` (`0x8009_0302`).
+pub const SEC_E_UNSUPPORTED_FUNCTION: i32 = win32_crypt32.SEC_E_UNSUPPORTED_FUNCTION
+/// `SEC_E_INTERNAL_ERROR` (`0x8009_0304`).
+pub const SEC_E_INTERNAL_ERROR: i32 = -0x7FF6_FCFC
+/// `SEC_E_SECPKG_NOT_FOUND` (`0x8009_0305`).
+pub const SEC_E_SECPKG_NOT_FOUND: i32 = win32_crypt32.SEC_E_SECPKG_NOT_FOUND
+/// `SEC_E_INVALID_TOKEN` (`0x8009_0308`).
+pub const SEC_E_INVALID_TOKEN: i32 = win32_crypt32.SEC_E_INVALID_TOKEN
+/// `SEC_E_NO_CREDENTIALS` (`0x8009_030E`).
+pub const SEC_E_NO_CREDENTIALS: i32 = -0x7FF6_FCF2
+
+// Internal bounds protecting host allocations against untrusted guest `u32` lengths.
+priv const GUEST_HEAP_INIT_BYTES: u64 = 64 * 1024
+pub const MAX_GUEST_STR_CHARS: u64 = 32_768
+pub const MAX_CRYPTO_STAGE_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_DPAPI_DESCR_BYTES: u64 = 64 * 1024
+pub const MAX_ASN1_BUF_BYTES: u64 = 4 * 1024 * 1024
+
+// ---------------------------------------------------------------------------
+// Internal state records (shared across package modules)
+// ---------------------------------------------------------------------------
+
+priv struct ProvEntry {
+    prov_type: u32
+    flags: u32
+    verify_context: bool
+    machine_keyset: bool
+    container_name: str
+    provider_name: str
+    refcount: u64
+    next_enum_alg: u32
+}
+
+priv struct HashEntry {
+    prov_handle: u64
+    alg_id: u32
+    shim_alg: i32
+    digest_len: u32
+    is_hmac: bool
+    hmac_key_handle: u64
+    hmac_ready: bool
+    native_handle: u64
+    finished: bool
+    digest: Vec<u8>
+}
+
+priv struct KeyEntry {
+    prov_handle: u64
+    alg_id: u32
+    key_bits: u32
+    mode: u32
+    padding: u32
+    exportable: bool
+    native_handle: u64
+    base_iv: Vec<u8>
+    cur_iv: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv struct Asn1ModuleEntry {
+    version: u32
+    encoding_rule: u32
+    flags: u32
+    num_pdus: u32
+    enc_table_va: u64
+    dec_table_va: u64
+    free_table_va: u64
+    size_table_va: u64
+    magic: u32
+}
+
+priv struct Asn1EncoderEntry {
+    module_handle: u64
+    encoding_rule: u32
+    flags: u32
+    last_err: i32
+    parent_handle: u64
+    parent_blk: u64
+    caller_buf_va: u64
+    caller_buf_cap: u32
+    owned_buf_va: u64
+    buf: Vec<u8>
+    open_len_offsets: Vec<u64>
+    indefinite_flags: Vec<bool>
+}
+
+priv struct Asn1DecoderEntry {
+    module_handle: u64
+    encoding_rule: u32
+    flags: u32
+    last_err: i32
+    parent_handle: u64
+    guest_buf_va: u64
+    buf: Vec<u8>
+    pos: u64
+    indefinite: bool
+}
+
+priv struct Asn1BlockEntry {
+    parent_enc: u64
+    flags: u32
+    elements: Vec<Vec<u8>>
+}
+
+@derive(Copy, Eq)
+priv enum Asn1Ref {
+    Module(u64)
+    Encoder(u64)
+    Decoder(u64)
+    Block(u64)
+}
+
+@derive(Copy, Eq)
+priv struct SslCertRecord {
+    subj_va: u64
+}
+
+@derive(Copy, Eq)
+priv struct CancelRetrievalRecord {
+    fn_va: u64
+    pv_arg: u64
+    flags: u32
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate runtime state (`CryptExtraState`)
+// ---------------------------------------------------------------------------
+
+/// Caller-owned, global-free runtime state for `win32_crypt_extra`.
+///
+/// Embeds `win32_bcrypt.BcryptState` and `win32_crypt32.Crypt32State` so all
+/// cryptographic operations and X.509 validation reuse the workspace's existing
+/// OS-backed engines. Ephemeral DPAPI master keys are stored strictly as opaque
+/// reusable HMAC-SHA256 handles inside `win32_bcrypt`'s C11 shim (never kept as
+/// raw bytes in Blood memory, and never persisted to disk unless a caller
+/// supplies a custom `DpapiKeyHook`).
+///
+/// Always invoke `CryptExtraState.destroy()` when tearing down an instance so
+/// every native `CommonCrypto` handle, cached digest, IV, `GuestHeap` arena,
+/// and `PROT_RW` `SecurityFunctionTable` page is securely wiped and released.
+pub struct CryptExtraState {
+    pub bcrypt: win32_bcrypt.BcryptState
+    pub crypt32: win32_crypt32.Crypt32State
+    priv provs: win32_rt_base.HandleTable<ProvEntry>
+    priv live_provs: Set<u64>
+    priv hashes: win32_rt_base.HandleTable<HashEntry>
+    priv live_hashes: Set<u64>
+    priv keys: win32_rt_base.HandleTable<KeyEntry>
+    priv live_keys: Set<u64>
+    priv keysets: Set<str>
+    priv asn1: win32_rt_base.HandleTable<Asn1Ref>
+    priv asn1_mods: win32_rt_base.HandleTable<Asn1ModuleEntry>
+    priv asn1_encs: win32_rt_base.HandleTable<Asn1EncoderEntry>
+    priv asn1_decs: win32_rt_base.HandleTable<Asn1DecoderEntry>
+    priv asn1_blks: win32_rt_base.HandleTable<Asn1BlockEntry>
+    priv live_asn1: Set<u64>
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_ptrs: Set<u64>
+    priv asn1_ptrs: Set<u64>
+    priv sspi_ptrs: Set<u64>
+    priv ssl_certs: Map<u64, SslCertRecord>
+    priv sspi_table_page_va: u64
+    priv sspi_table_page_len: u64
+    priv sspi_table_a_va: u64
+    priv sspi_table_w_va: u64
+    priv dpapi_user_kdf: u64
+    priv dpapi_machine_kdf: u64
+    priv dpapi_mem_kdf: u64
+    priv cancel_retrieval: Option<CancelRetrievalRecord>
+    priv destroyed: bool
+}
+
+/// Create a fresh, empty `CryptExtraState` (pure; heap pages and ephemeral
+/// DPAPI KDF handles are allocated lazily on first use).
+pub fn CryptExtraState.new() -> CryptExtraState {
+    CryptExtraState {
+        bcrypt: win32_bcrypt.BcryptState.new()
+        crypt32: win32_crypt32.Crypt32State.new()
+        provs: win32_rt_base.HandleTable.new()
+        live_provs: Set.new()
+        hashes: win32_rt_base.HandleTable.new()
+        live_hashes: Set.new()
+        keys: win32_rt_base.HandleTable.new()
+        live_keys: Set.new()
+        keysets: Set.new()
+        asn1: win32_rt_base.HandleTable.new()
+        asn1_mods: win32_rt_base.HandleTable.new()
+        asn1_encs: win32_rt_base.HandleTable.new()
+        asn1_decs: win32_rt_base.HandleTable.new()
+        asn1_blks: win32_rt_base.HandleTable.new()
+        live_asn1: Set.new()
+        heap: .None
+        local_ptrs: Set.new()
+        asn1_ptrs: Set.new()
+        sspi_ptrs: Set.new()
+        ssl_certs: Map.new()
+        sspi_table_page_va: 0
+        sspi_table_page_len: 0
+        sspi_table_a_va: 0
+        sspi_table_w_va: 0
+        dpapi_user_kdf: 0
+        dpapi_machine_kdf: 0
+        dpapi_mem_kdf: 0
+        cancel_retrieval: .None
+        destroyed: false
+    }
+}
+
+/// Return `true` iff `destroy()` has already been called on `state`.
+pub fn CryptExtraState.is_destroyed(state: CryptExtraState) -> bool {
+    state.destroyed
+}
+
+/// Number of currently live `HCRYPTPROV` handles.
+pub fn CryptExtraState.live_prov_count(state: CryptExtraState) -> u64 {
+    state.live_provs.len()
+}
+
+/// Number of currently live `HCRYPTHASH` handles.
+pub fn CryptExtraState.live_hash_count(state: CryptExtraState) -> u64 {
+    state.live_hashes.len()
+}
+
+/// Number of currently live `HCRYPTKEY` handles.
+pub fn CryptExtraState.live_key_count(state: CryptExtraState) -> u64 {
+    state.live_keys.len()
+}
+
+/// Number of currently live `ASN1*` module/encoder/decoder/block handles.
+pub fn CryptExtraState.live_asn1_count(state: CryptExtraState) -> u64 {
+    state.live_asn1.len()
+}
+
+/// Total number of tracked guest heap allocations (`LocalAlloc`, `msasn1`, SSPI).
+pub fn CryptExtraState.live_alloc_count(state: CryptExtraState) -> u64 {
+    state.local_ptrs.len() + state.asn1_ptrs.len() + state.sspi_ptrs.len() + state.ssl_certs.len()
+}
+
+/// Securely wipe and release every native crypto handle, ephemeral DPAPI key
+/// handle, guest heap allocation, `PROT_RW` SSPI table page, and embedded
+/// `BcryptState` / `Crypt32State`. Idempotent.
+pub fn CryptExtraState.destroy(
+    mut state: CryptExtraState,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+
+    if state.dpapi_user_kdf != 0 {
+        let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(state.dpapi_user_kdf)
+        state.dpapi_user_kdf = 0
+    }
+    if state.dpapi_machine_kdf != 0 {
+        let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(state.dpapi_machine_kdf)
+        state.dpapi_machine_kdf = 0
+    }
+    if state.dpapi_mem_kdf != 0 {
+        let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(state.dpapi_mem_kdf)
+        state.dpapi_mem_kdf = 0
+    }
+
+    let hash_ids: Vec<u64> = Vec.new()
+    for h in state.live_hashes.items_view() {
+        hash_ids.push(h)
+    }
+    state.live_hashes = Set.new()
+    for h in hash_ids {
+        if (try state.hashes.close(h)) is .Ok(.Destroyed { value, .. }) {
+            let entry = move value
+            if entry.native_handle != 0 {
+                let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(entry.native_handle)
+            }
+            if !entry.digest.is_empty() {
+                win32_bcrypt.secure_zero(mut entry.digest.view_of_mut())
+            }
+        }
+    }
+    state.hashes = win32_rt_base.HandleTable.new()
+
+    let key_ids: Vec<u64> = Vec.new()
+    for h in state.live_keys.items_view() {
+        key_ids.push(h)
+    }
+    state.live_keys = Set.new()
+    for h in key_ids {
+        if (try state.keys.close(h)) is .Ok(.Destroyed { value, .. }) {
+            let entry = move value
+            if entry.native_handle != 0 {
+                let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(entry.native_handle)
+            }
+            if !entry.base_iv.is_empty() {
+                win32_bcrypt.secure_zero(mut entry.base_iv.view_of_mut())
+            }
+            if !entry.cur_iv.is_empty() {
+                win32_bcrypt.secure_zero(mut entry.cur_iv.view_of_mut())
+            }
+        }
+    }
+    state.keys = win32_rt_base.HandleTable.new()
+
+    state.live_provs = Set.new()
+    state.provs = win32_rt_base.HandleTable.new()
+    state.keysets = Set.new()
+    state.live_asn1 = Set.new()
+    state.asn1 = win32_rt_base.HandleTable.new()
+    state.asn1_mods = win32_rt_base.HandleTable.new()
+    state.asn1_encs = win32_rt_base.HandleTable.new()
+    state.asn1_decs = win32_rt_base.HandleTable.new()
+    state.asn1_blks = win32_rt_base.HandleTable.new()
+
+    if state.sspi_table_page_va != 0 {
+        let _ = (try port_guest_mem.vm_free(state.sspi_table_page_va, state.sspi_table_page_len)).is_ok()
+        state.sspi_table_page_va = 0
+        state.sspi_table_page_len = 0
+        state.sspi_table_a_va = 0
+        state.sspi_table_w_va = 0
+    }
+
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.local_ptrs = Set.new()
+    state.asn1_ptrs = Set.new()
+    state.sspi_ptrs = Set.new()
+    state.ssl_certs = Map.new()
+    state.cancel_retrieval = .None
+
+    state.bcrypt.destroy()
+    state.crypt32.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, TLS error, and disjoint handle-tag helpers
+// ---------------------------------------------------------------------------
+
+/// Truncate `v` to its low 32 bits (`DWORD` / `ULONG` / `ALG_ID` in Win64).
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+/// Truncate `v` to its low 32 bits interpreted as signed `i32`.
+pub fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+/// Truncate `v` to its low 8 bits (`ASN1bool_t` / `BYTE`).
+pub fn low_u8(v: u64) -> u8 {
+    (v & 0xFF).to_u8()
+}
+
+/// Zero-extend a 32-bit `BOOL` into Win64 `RAX`.
+pub fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Sign-extend a 32-bit `HRESULT` / `SECURITY_STATUS` / `ASN1error_e` into `RAX`.
+pub fn status_to_rax(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+/// Record Win32 `LastError` via `win32_rt_base`'s shared fast TLS slot `3`.
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read Win32 `LastError` via `win32_rt_base`'s shared fast TLS slot `3`.
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Attach `tag` (bits `56..63`) to a 56-bit `win32_rt_base.HandleTable` handle.
+pub fn tag_handle(tag: u64, raw: u64) -> u64 {
+    tag | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Validate `tag` and underlying `HandleTable` bit layout, returning the raw
+/// 56-bit handle payload.
+pub fn untag_handle(h: u64, tag: u64) -> Option<u64> {
+    if (h & HANDLE_TAG_MASK) != tag {
+        return .None
+    }
+    let inner = h & HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(inner) {
+        return .None
+    }
+    .Some(inner)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-VA memory & string helpers (all via `port_guest_mem`)
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `[base, base + len)` is non-null (for `len > 0`) and does
+/// not overflow `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if base == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+/// Read `dst.len()` bytes from an unaligned guest VA.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+/// Write `src` bytes to an unaligned guest VA.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+/// Read a single byte from an unaligned guest VA.
+pub fn guest_read_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 1) {
+        return .None
+    }
+    (try port_guest_mem.rd_u8(va)).ok()
+}
+
+/// Read a little-endian `u16` from an unaligned guest VA.
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) {
+        return .None
+    }
+    (try port_guest_mem.rd_u16(va)).ok()
+}
+
+/// Read a little-endian `u32` from an unaligned guest VA.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4) {
+        return .None
+    }
+    (try port_guest_mem.rd_u32(va)).ok()
+}
+
+/// Read a little-endian `u64` from an unaligned guest VA.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8) {
+        return .None
+    }
+    (try port_guest_mem.rd_u64(va)).ok()
+}
+
+/// Write a single byte to an unaligned guest VA.
+pub fn guest_write_u8(va: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 1) {
+        return false
+    }
+    (try port_guest_mem.wr_u8(va, val)).is_ok()
+}
+
+/// Write a little-endian `u16` to an unaligned guest VA.
+pub fn guest_write_u16(va: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) {
+        return false
+    }
+    (try port_guest_mem.wr_u16(va, val)).is_ok()
+}
+
+/// Write a little-endian `u32` to an unaligned guest VA.
+pub fn guest_write_u32(va: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4) {
+        return false
+    }
+    (try port_guest_mem.wr_u32(va, val)).is_ok()
+}
+
+/// Write a little-endian `u64` to an unaligned guest VA.
+pub fn guest_write_u64(va: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8) {
+        return false
+    }
+    (try port_guest_mem.wr_u64(va, val)).is_ok()
+}
+
+/// Allocate `size` zero-initialized bytes inside `state`'s lazy `PROT_RW` `GuestHeap`.
+priv fn heap_alloc_zeroed(
+    mut state: CryptExtraState,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let req = if size == 0 { 1u64 } else { size }
+    let cur = std.mem.replace(mut state.heap, .None)
+    let heap = match cur {
+        .Some(h) => move h
+        .None => {
+            match (try win32_rt_base.GuestHeap.create(win32_rt_base.HEAP_ZERO_MEMORY, GUEST_HEAP_INIT_BYTES, 0)) {
+                .Ok(h) => move h
+                .Err(e) => {
+                    set_last_error(e.win32_code())
+                    return .None
+                }
+            }
+        }
+    }
+    let res = try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)
+    state.heap = .Some(move heap)
+    match res {
+        .Ok(va) => .Some(va)
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            .None
+        }
+    }
+}
+
+/// Free a previously allocated block on `state`'s lazy `GuestHeap`, preserving
+/// any existing `LastError`.
+priv fn heap_free_raw(
+    mut state: CryptExtraState,
+    va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return true
+    }
+    let cur = std.mem.replace(mut state.heap, .None)
+    if cur is .Some(h) {
+        let ok = (try h.free(va)).is_ok()
+        state.heap = .Some(move h)
+        return ok
+    }
+    false
+}
+
+/// Reallocate a block on `state`'s lazy `GuestHeap`.
+priv fn heap_realloc_zeroed(
+    mut state: CryptExtraState,
+    va: u64,
+    new_size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if va == 0 {
+        return heap_alloc_zeroed(mut state, new_size)
+    }
+    let req = if new_size == 0 { 1u64 } else { new_size }
+    let cur = std.mem.replace(mut state.heap, .None)
+    if cur is .Some(h) {
+        let res = try h.realloc(win32_rt_base.HEAP_ZERO_MEMORY, va, req)
+        state.heap = .Some(move h)
+        return match res {
+            .Ok(new_va) => .Some(new_va)
+            .Err(e) => {
+                set_last_error(e.win32_code())
+                .None
+            }
+        }
+    }
+    .None
+}
+
+/// Return `true` iff `va` is a currently live DPAPI `LocalAlloc`-compatible
+/// buffer owned by `state`.
+pub fn is_local_buffer(state: CryptExtraState, va: u64) -> bool {
+    va != 0 && state.local_ptrs.contains(va)
+}
+
+/// Release a guest buffer allocated by `CryptProtectData` / `CryptUnprotectData`
+/// (`DATA_BLOB.pbData` or `*ppszDataDescr`). `NULL` returns `true`; unknown or
+/// already-freed pointers return `false` and set `ERROR_INVALID_HANDLE`.
+pub fn dpapi_local_free(
+    mut state: CryptExtraState,
+    va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return true
+    }
+    if !state.local_ptrs.remove(va) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return false
+    }
+    let _ = heap_free_raw(mut state, va)
+    true
+}
+
+/// Allocate a `LocalAlloc`-tracked buffer and write `bytes` into it.
+priv fn alloc_local_bytes(
+    mut state: CryptExtraState,
+    bytes: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = heap_alloc_zeroed(mut state, bytes.len()) else {
+        return .None
+    }
+    if !bytes.is_empty() && !guest_write_exact(va, bytes) {
+        let _ = heap_free_raw(mut state, va)
+        set_last_error(ERROR_NOACCESS)
+        return .None
+    }
+    let _ = state.local_ptrs.insert(va)
+    .Some(va)
+}
+
+/// Allocate a `msasn1`-tracked buffer and write `bytes` into it.
+priv fn alloc_asn1_bytes(
+    mut state: CryptExtraState,
+    bytes: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = heap_alloc_zeroed(mut state, bytes.len()) else {
+        return .None
+    }
+    if !bytes.is_empty() && !guest_write_exact(va, bytes) {
+        let _ = heap_free_raw(mut state, va)
+        set_last_error(ERROR_NOACCESS)
+        return .None
+    }
+    let _ = state.asn1_ptrs.insert(va)
+    .Some(va)
+}
+
+/// Read a NUL-terminated ANSI (`wide == false`) or UTF-16LE (`wide == true`) string.
+priv fn read_guest_str(
+    va: u64,
+    wide: bool,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return .None
+    }
+    if wide {
+        match (try win32_rt_base.read_wstr_u16(va, max_units)) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => .None
+        }
+    } else {
+        match (try win32_rt_base.read_cstr_u8_lossy(va, max_units)) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => .None
+        }
+    }
+}
+
+/// Two-call byte-sized output helper for CryptoAPI (`CryptGetProvParam`,
+/// `CryptGetHashParam`, `CryptGetKeyParam`, `CryptEnumProviders*`, etc.).
+priv fn write_bytes_two_call(
+    data: [u8],
+    pb_data: u64,
+    pdw_data_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap) = guest_read_u32(pdw_data_len) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if data.len() > std.u32.MAX.to_u64() {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let needed = data.len().to_u32()
+    if pb_data == 0 {
+        let _ = guest_write_u32(pdw_data_len, needed)
+        return WIN32_TRUE
+    }
+    if cap < needed {
+        let _ = guest_write_u32(pdw_data_len, needed)
+        set_last_error(ERROR_MORE_DATA)
+        return WIN32_FALSE
+    }
+    if !data.is_empty() && !guest_write_exact(pb_data, data) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u32(pdw_data_len, needed)
+    WIN32_TRUE
+}
+
+/// Two-call `u32` output helper.
+priv fn write_u32_two_call(
+    val: u32,
+    pb_data: u64,
+    pdw_data_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, val)
+    write_bytes_two_call(buf, pb_data, pdw_data_len)
+}
+
+/// Two-call byte-sized NUL-terminated string helper (CryptoAPI reports byte
+/// counts including the trailing NUL for both `A` and `W` functions).
+priv fn write_str_bytes_two_call(
+    text: str,
+    wide: bool,
+    pb_data: u64,
+    pcb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let enc = win32_rt_base.utf8_to_utf16le_z(text)
+        write_bytes_two_call(enc.view_of(), pb_data, pcb_data)
+    } else {
+        let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+        out.push_str(text)
+        out.push_byte(0u8)
+        write_bytes_two_call(out.view_of(), pb_data, pcb_data)
+    }
+}
+
+/// Copy `src` into a newly allocated `Vec<u8>`.
+priv fn clone_slice(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compute one-shot HMAC-SHA256 using an existing reusable HMAC-SHA256 native
+/// handle in `win32_bcrypt`. Returns `true` on success.
+priv fn hmac_sha256_with_handle(
+    hmac_handle: u64,
+    data: [u8],
+    mut out_tag: [u8],
+) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
+    if hmac_handle == 0 || out_tag.len() != 32 {
+        return false
+    }
+    if !data.is_empty() {
+        let rc = win32_bcrypt.BcryptAppleFfi.hash_update(hmac_handle, data, data.len().to_u32())
+        if rc != win32_bcrypt.SHIM_OK {
+            return false
+        }
+    }
+    let fin = win32_bcrypt.BcryptAppleFfi.hash_finish(hmac_handle, mut out_tag, 32u32)
+    fin == win32_bcrypt.SHIM_OK
+}

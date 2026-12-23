@@ -1,0 +1,735 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch for
+/// `win32_crypt_extra` (221 exports across 6 DLLs plus `SecurityFunctionTableA`
+/// and `SecurityFunctionTableW` synthetic thunks):
+/// - `cryptsp.dll`:   39 exports (`0..39`; also identical to `advapi32.dll` `Crypt*`)
+/// - `dpapi.dll`:      7 exports (`39..46`)
+/// - `msasn1.dll`:    86 exports (`46..132`)
+/// - `schannel.dll`:  42 exports (`132..174`)
+/// - `cryptnet.dll`:  21 exports (`174..195`)
+/// - `credui.dll`:    26 exports (`195..221`)
+///
+/// Follows the workspace `x86_interp.InterpStop.HostCall` convention:
+/// arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`, and argument `4 + k`
+/// (`k >= 0`) lives at `[rsp + 0x20 + k * 8]`, read unaligned-safely through
+/// `port_guest_mem`.
+namespace win32_crypt_extra
+
+pub const CRYPTSP_DLL: str = "cryptsp.dll"
+pub const DPAPI_DLL: str = "dpapi.dll"
+pub const MSASN1_DLL: str = "msasn1.dll"
+pub const SCHANNEL_DLL: str = "schannel.dll"
+pub const CRYPTNET_DLL: str = "cryptnet.dll"
+pub const CREDUI_DLL: str = "credui.dll"
+pub const ADVAPI32_DLL: str = "advapi32.dll"
+
+pub const CRYPTSP_EXPORT_COUNT: u64 = 39
+pub const DPAPI_EXPORT_COUNT: u64 = 7
+pub const MSASN1_EXPORT_COUNT: u64 = 86
+pub const SCHANNEL_EXPORT_COUNT: u64 = 42
+pub const CRYPTNET_EXPORT_COUNT: u64 = 21
+pub const CREDUI_EXPORT_COUNT: u64 = 26
+
+pub const TOTAL_EXPORT_COUNT: u64 = CRYPTSP_EXPORT_COUNT
+    + DPAPI_EXPORT_COUNT
+    + MSASN1_EXPORT_COUNT
+    + SCHANNEL_EXPORT_COUNT
+    + CRYPTNET_EXPORT_COUNT
+    + CREDUI_EXPORT_COUNT
+
+/// Exclusive upper bound of the 221 DLL export dispatch slots.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Exact case-sensitive export names across all 6 DLLs (indices `0..221`).
+pub const EXPORT_NAMES: [str; 221] = [
+    // cryptsp.dll (0..39)
+    "CryptAcquireContextA",
+    "CryptAcquireContextW",
+    "CryptReleaseContext",
+    "CryptContextAddRef",
+    "CryptGenRandom",
+    "CryptCreateHash",
+    "CryptHashData",
+    "CryptHashSessionKey",
+    "CryptGetHashParam",
+    "CryptSetHashParam",
+    "CryptDuplicateHash",
+    "CryptDestroyHash",
+    "CryptDeriveKey",
+    "CryptImportKey",
+    "CryptExportKey",
+    "CryptGenKey",
+    "CryptDuplicateKey",
+    "CryptDestroyKey",
+    "CryptGetUserKey",
+    "CryptEncrypt",
+    "CryptDecrypt",
+    "CryptSetKeyParam",
+    "CryptGetKeyParam",
+    "CryptGetProvParam",
+    "CryptSetProvParam",
+    "CryptEnumProvidersA",
+    "CryptEnumProvidersW",
+    "CryptEnumProviderTypesA",
+    "CryptEnumProviderTypesW",
+    "CryptGetDefaultProviderA",
+    "CryptGetDefaultProviderW",
+    "CryptSetProviderA",
+    "CryptSetProviderW",
+    "CryptSetProviderExA",
+    "CryptSetProviderExW",
+    "CryptSignHashA",
+    "CryptSignHashW",
+    "CryptVerifySignatureA",
+    "CryptVerifySignatureW",
+    // dpapi.dll (39..46)
+    "CryptProtectData",
+    "CryptProtectDataNoUI",
+    "CryptUnprotectData",
+    "CryptUnprotectDataNoUI",
+    "CryptProtectMemory",
+    "CryptUnprotectMemory",
+    "CryptUpdateProtectedState",
+    // msasn1.dll (46..132)
+    "ASN1_CreateModule",
+    "ASN1_CloseModule",
+    "ASN1_CreateEncoder",
+    "ASN1_CloseEncoder",
+    "ASN1_CloseEncoder2",
+    "ASN1_CreateDecoder",
+    "ASN1_CreateDecoderEx",
+    "ASN1_CloseDecoder",
+    "ASN1_Encode",
+    "ASN1_Decode",
+    "ASN1_FreeEncoded",
+    "ASN1_FreeDecoded",
+    "ASN1_GetEncoderOption",
+    "ASN1_SetEncoderOption",
+    "ASN1_GetDecoderOption",
+    "ASN1_SetDecoderOption",
+    "ASN1_GetEncoderError",
+    "ASN1_GetDecoderError",
+    "ASN1EncSetError",
+    "ASN1DecSetError",
+    "ASN1BEREncTag",
+    "ASN1BERDecTag",
+    "ASN1BERDecPeekTag",
+    "ASN1BEREncLength",
+    "ASN1BERDecLength",
+    "ASN1BEREncU32",
+    "ASN1BERDecU32Val",
+    "ASN1BERDecU8Val",
+    "ASN1BERDecU16Val",
+    "ASN1BEREncS32",
+    "ASN1BERDecS32Val",
+    "ASN1BERDecS8Val",
+    "ASN1BERDecS16Val",
+    "ASN1BEREncBool",
+    "ASN1BERDecBool",
+    "ASN1BEREncNull",
+    "ASN1BERDecNull",
+    "ASN1BEREncBitString",
+    "ASN1BERDecBitString",
+    "ASN1BEREncOctetString",
+    "ASN1BERDecOctetString",
+    "ASN1BEREncCharString",
+    "ASN1BERDecCharString",
+    "ASN1BEREncUTF8String",
+    "ASN1BERDecUTF8String",
+    "ASN1BEREncObjectIdentifier",
+    "ASN1BERDecObjectIdentifier",
+    "ASN1BEREncExplicitTag",
+    "ASN1BERDecExplicitTag",
+    "ASN1BEREncEndOfContents",
+    "ASN1BERDecEndOfContents",
+    "ASN1BERDecNotEndOfContents",
+    "ASN1BERDecSkip",
+    "ASN1BEREncCheck",
+    "ASN1BERDecCheck",
+    "ASN1BEREncFlush",
+    "ASN1BERDecFlush",
+    "ASN1CEREncNewBlkElement",
+    "ASN1DEREncOctetString",
+    "ASN1DEREncCharString",
+    "ASN1DEREncUTF8String",
+    "ASN1DEREncBeginBlk",
+    "ASN1DEREncEndBlk",
+    "ASN1DEREncFlushBlkElement",
+    "ASN1CEREncOctetString",
+    "ASN1CEREncCharString",
+    "ASN1CEREncBitString",
+    "ASN1CEREncBeginBlk",
+    "ASN1CEREncEndBlk",
+    "ASN1CEREncFlushBlkElement",
+    "ASN1EncAbort",
+    "ASN1EncDone",
+    "ASN1DecAbort",
+    "ASN1DecDone",
+    "ASN1DecAlloc",
+    "ASN1DecRealloc",
+    "ASN1Free",
+    "ASN1bitstring_free",
+    "ASN1octetstring_free",
+    "ASN1objectidentifier_free",
+    "ASN1charstring_free",
+    "ASN1utf8string_free",
+    "ASN1open_free",
+    "ASN1octetstring_cmp",
+    "ASN1charstring_cmp",
+    "ASN1uint32_uoctets",
+    // schannel.dll (132..174)
+    "InitSecurityInterfaceA",
+    "InitSecurityInterfaceW",
+    "AcquireCredentialsHandleA",
+    "AcquireCredentialsHandleW",
+    "FreeCredentialsHandle",
+    "InitializeSecurityContextA",
+    "InitializeSecurityContextW",
+    "AcceptSecurityContext",
+    "DeleteSecurityContext",
+    "QueryContextAttributesA",
+    "QueryContextAttributesW",
+    "QueryCredentialsAttributesA",
+    "QueryCredentialsAttributesW",
+    "EncryptMessage",
+    "DecryptMessage",
+    "SealMessage",
+    "UnsealMessage",
+    "ApplyControlToken",
+    "CompleteAuthToken",
+    "ImpersonateSecurityContext",
+    "RevertSecurityContext",
+    "MakeSignature",
+    "VerifySignature",
+    "FreeContextBuffer",
+    "EnumerateSecurityPackagesA",
+    "EnumerateSecurityPackagesW",
+    "QuerySecurityPackageInfoA",
+    "QuerySecurityPackageInfoW",
+    "SslEmptyCacheA",
+    "SslEmptyCacheW",
+    "SslFreeObject",
+    "SslCrackCertificate",
+    "SslFreeCertificate",
+    "SslGenerateKeyPair",
+    "SslGenerateRandomBits",
+    "SslGetMaximumKeySize",
+    "SslLoadCertificate",
+    "SpLsaModeInitialize",
+    "SpUserModeInitialize",
+    "OpenSslPerformanceData",
+    "CollectSslPerformanceData",
+    "CloseSslPerformanceData",
+    // cryptnet.dll (174..195)
+    "CryptRetrieveObjectByUrlA",
+    "CryptRetrieveObjectByUrlW",
+    "CryptGetObjectUrl",
+    "CryptInstallCancelRetrieval",
+    "CryptUninstallCancelRetrieval",
+    "CryptCancelAsynchronousRetrieval",
+    "CryptCancelAsyncRetrieval",
+    "CryptFlushTimeValidObject",
+    "CryptGetTimeValidObject",
+    "I_CryptNetGetUserDsStoreUrl",
+    "I_CryptNetGetConnectivity",
+    "I_CryptNetIsConnected",
+    "I_CryptNetGetHostNameFromUrl",
+    "I_CryptNetEnumUrlCacheEntry",
+    "CertDllVerifyCTLUsage",
+    "CertDllVerifyRevocation",
+    "CryptVerifyRevocation",
+    "CryptnetWlxLogoffEvent",
+    "LdapProvOpenStore",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // credui.dll (195..221)
+    "CredUIPromptForCredentialsA",
+    "CredUIPromptForCredentialsW",
+    "CredUIPromptForWindowsCredentialsA",
+    "CredUIPromptForWindowsCredentialsW",
+    "CredUICmdLinePromptForCredentialsA",
+    "CredUICmdLinePromptForCredentialsW",
+    "SspiPromptForCredentialsW",
+    "CredUIConfirmCredentialsA",
+    "CredUIConfirmCredentialsW",
+    "CredUIInitControls",
+    "CredUIParseUserNameA",
+    "CredUIParseUserNameW",
+    "CredPackAuthenticationBufferA",
+    "CredPackAuthenticationBufferW",
+    "CredUnPackAuthenticationBufferA",
+    "CredUnPackAuthenticationBufferW",
+    "CredIsMarshaledCredentialA",
+    "CredIsMarshaledCredentialW",
+    "CredUIReadSSOCredA",
+    "CredUIReadSSOCredW",
+    "CredUIStoreSSOCredA",
+    "CredUIStoreSSOCredW",
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+]
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the owning lowercase DLL name for export index `idx` (`0..221`).
+pub fn dll_name_for_index(idx: u64) -> Option<str> {
+    if idx < 39 { return .Some(CRYPTSP_DLL) }
+    if idx < 46 { return .Some(DPAPI_DLL) }
+    if idx < 132 { return .Some(MSASN1_DLL) }
+    if idx < 174 { return .Some(SCHANNEL_DLL) }
+    if idx < 195 { return .Some(CRYPTNET_DLL) }
+    if idx < TOTAL_EXPORT_COUNT { return .Some(CREDUI_DLL) }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for `(dll, name)` (case-insensitive DLL).
+pub fn export_va(dll: str, name: str) -> Option<u64> {
+    let want_dll = win32_crypt32.ascii_lower_str(dll)
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            if dll_name_for_index(i) is .Some(d) && d == want_dll {
+                return .Some(DISPATCH_BASE + (i * DISPATCH_STRIDE))
+            }
+        }
+    }
+    .None
+}
+
+/// Return the first matching synthetic dispatch VA for exact symbol `name`.
+pub fn export_va_by_name(name: str) -> Option<u64> {
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + (i * DISPATCH_STRIDE))
+        }
+    }
+    .None
+}
+
+/// Return `true` iff `va` is a valid 16-byte-aligned dispatch slot or active
+/// `SecurityFunctionTable{A,W}` thunk VA belonging to `win32_crypt_extra`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return false
+    }
+    if decode_slot(va, DISPATCH_BASE, TOTAL_EXPORT_COUNT).is_some() {
+        return true
+    }
+    if decode_slot(va, SSPI_TABLE_A_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+        return !is_sspi_reserved_slot(s.to_u32())
+    }
+    if decode_slot(va, SSPI_TABLE_W_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+        return !is_sspi_reserved_slot(s.to_u32())
+    }
+    false
+}
+
+/// Register all 221 exports across the 6 DLLs at `base + i * stride`.
+/// Validates the entire address span atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let span = std.u64.checked_mul(TOTAL_EXPORT_COUNT - 1u64, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        let .Some(dll) = dll_name_for_index(i) else { continue }
+        let name = EXPORT_NAMES[i]
+        reg.register_export(dll, .Name(name.clone()), .FnPtr(base + (i * stride)))
+    }
+}
+
+/// Register all 221 exports across the 6 DLLs using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Optionally register all 39 `advapi32.dll!Crypt*` forwarders to `cryptsp.dll`
+/// (matching Windows 7+ forwarding; none are distinct from `cryptsp.dll`).
+pub fn register_advapi32_crypt_forwards(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..CRYPTSP_EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        reg.register_forward(ADVAPI32_DLL, .Name(name.clone()), CRYPTSP_DLL, .Name(name.clone()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 `HostCall` arguments (`[rsp + 0x20 + k * 8]`, 40 bytes, `Copy`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp` at a
+/// `HostCall` intercept (5th argument resides at `[rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `rcx`, `rdx`, `r8`, `r9`, and `rsp`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read the `k`-th Win64 stack argument (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` registers, `4+` stack).
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => args.rcx
+        1 => args.rdx
+        2 => args.r8
+        3 => args.r9
+        _ => win64_stack_arg(args.rsp, index - 4u64) ?? 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal dispatch tables
+// ---------------------------------------------------------------------------
+
+priv fn decode_slot(va: u64, base: u64, count: u64) -> Option<u64> {
+    if va < base { return .None }
+    let delta = va - base
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let slot = delta / DISPATCH_STRIDE
+    if slot >= count { return .None }
+    .Some(slot)
+}
+
+priv fn dispatch_cryptsp(
+    mut state: CryptExtraState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    match idx {
+        0 => bool_to_rax(crypt_acquire_context_a(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), low_u32(args.arg(4))))
+        1 => bool_to_rax(crypt_acquire_context_w(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), low_u32(args.arg(4))))
+        2 => bool_to_rax(crypt_release_context(mut state, args.rcx, low_u32(args.rdx)))
+        3 => bool_to_rax(crypt_context_add_ref(mut state, args.rcx, args.rdx, low_u32(args.r8)))
+        4 => bool_to_rax(crypt_gen_random(state, args.rcx, low_u32(args.rdx), args.r8))
+        5 => bool_to_rax(crypt_create_hash(mut state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4)))
+        6 => bool_to_rax(crypt_hash_data(state, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9)))
+        7 => bool_to_rax(crypt_hash_session_key(state, args.rcx, args.rdx, low_u32(args.r8)))
+        8 => bool_to_rax(crypt_get_hash_param(mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9, low_u32(args.arg(4))))
+        9 => bool_to_rax(crypt_set_hash_param(mut state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)))
+        10 => bool_to_rax(crypt_duplicate_hash(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        11 => bool_to_rax(crypt_destroy_hash(mut state, args.rcx))
+        12 => bool_to_rax(crypt_derive_key(mut state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4)))
+        13 => bool_to_rax(crypt_import_key(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9, low_u32(args.arg(4)), args.arg(5)))
+        14 => bool_to_rax(crypt_export_key(state, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), args.arg(4), args.arg(5)))
+        15 => bool_to_rax(crypt_gen_key(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9))
+        16 => bool_to_rax(crypt_duplicate_key(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        17 => bool_to_rax(crypt_destroy_key(mut state, args.rcx))
+        18 => bool_to_rax(crypt_get_user_key(state, args.rcx, low_u32(args.rdx), args.r8))
+        19 => bool_to_rax(crypt_encrypt(mut state, args.rcx, args.rdx, low_i32(args.r8), low_u32(args.r9), args.arg(4), args.arg(5), low_u32(args.arg(6))))
+        20 => bool_to_rax(crypt_decrypt(mut state, args.rcx, args.rdx, low_i32(args.r8), low_u32(args.r9), args.arg(4), args.arg(5)))
+        21 => bool_to_rax(crypt_set_key_param(mut state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)))
+        22 => bool_to_rax(crypt_get_key_param(state, args.rcx, low_u32(args.rdx), args.r8, args.r9, low_u32(args.arg(4))))
+        23 => bool_to_rax(crypt_get_prov_param(mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9, low_u32(args.arg(4))))
+        24 => bool_to_rax(crypt_set_prov_param(state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)))
+        25 => bool_to_rax(crypt_enum_providers_a(low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5)))
+        26 => bool_to_rax(crypt_enum_providers_w(low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5)))
+        27 => bool_to_rax(crypt_enum_provider_types_a(low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5)))
+        28 => bool_to_rax(crypt_enum_provider_types_w(low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5)))
+        29 => bool_to_rax(crypt_get_default_provider_a(low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4)))
+        30 => bool_to_rax(crypt_get_default_provider_w(low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4)))
+        31 | 32 | 33 | 34 => bool_to_rax(crypt_set_provider_unsupported())
+        35 | 36 => bool_to_rax(crypt_sign_hash_impl(state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4), args.arg(5)))
+        37 | 38 => bool_to_rax(crypt_verify_signature_impl(state, args.rcx, args.rdx, low_u32(args.r8), args.r9, args.arg(4), low_u32(args.arg(5))))
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_dpapi(
+    mut state: CryptExtraState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    match idx {
+        39 => bool_to_rax(crypt_protect_data(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), low_u32(args.arg(5)), args.arg(6)))
+        40 => bool_to_rax(crypt_protect_data_no_ui(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), low_u32(args.arg(5)), args.arg(6)))
+        41 => bool_to_rax(crypt_unprotect_data(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), low_u32(args.arg(5)), args.arg(6)))
+        42 => bool_to_rax(crypt_unprotect_data_no_ui(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), low_u32(args.arg(5)), args.arg(6)))
+        43 => bool_to_rax(crypt_protect_memory(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
+        44 => bool_to_rax(crypt_unprotect_memory(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
+        45 => bool_to_rax(crypt_update_protected_state())
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_msasn1(
+    mut state: CryptExtraState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        46 => asn1_create_module(mut state, low_u32(args.rcx), low_u32(args.rdx), low_u32(args.r8), low_u32(args.r9), args.arg(4), args.arg(5), args.arg(6), args.arg(7), low_u32(args.arg(8)))
+        47 => { asn1_close_module(mut state, args.rcx); 0u64 }
+        48 => status_to_rax(asn1_create_encoder(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4)))
+        49 | 50 => { asn1_close_encoder(mut state, args.rcx); 0u64 }
+        51 | 52 => status_to_rax(asn1_create_decoder(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4)))
+        53 => { asn1_close_decoder(mut state, args.rcx); 0u64 }
+        54 => status_to_rax(asn1_encode(mut state, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), args.arg(4), low_u32(args.arg(5))))
+        55 => status_to_rax(asn1_decode(mut state, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), args.arg(4), low_u32(args.arg(5))))
+        56 => { asn1_free_encoded(mut state, args.rcx, args.rdx); 0u64 }
+        57 => { asn1_free_decoded(mut state, args.rcx, args.rdx, low_u32(args.r8)); 0u64 }
+        58 => status_to_rax(asn1_get_encoder_option(state, args.rcx, args.rdx))
+        59 => status_to_rax(asn1_set_encoder_option(mut state, args.rcx, args.rdx))
+        60 => status_to_rax(asn1_get_decoder_option(state, args.rcx, args.rdx))
+        61 => status_to_rax(asn1_set_decoder_option(mut state, args.rcx, args.rdx))
+        62 => status_to_rax(asn1_get_encoder_error(state, args.rcx))
+        63 => status_to_rax(asn1_get_decoder_error(state, args.rcx))
+        64 => status_to_rax(asn1_enc_set_error(mut state, args.rcx, low_i32(args.rdx)))
+        65 => status_to_rax(asn1_dec_set_error(mut state, args.rcx, low_i32(args.rdx)))
+        66 => bool_to_rax(asn1_ber_enc_tag(mut state, args.rcx, low_u32(args.rdx)))
+        67 => bool_to_rax(asn1_ber_dec_tag(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        68 => bool_to_rax(asn1_ber_dec_peek_tag(mut state, args.rcx, args.rdx))
+        69 => bool_to_rax(asn1_ber_enc_length(mut state, args.rcx, low_u32(args.rdx)))
+        70 => bool_to_rax(asn1_ber_dec_length(mut state, args.rcx, args.rdx, args.r8))
+        71 => bool_to_rax(asn1_ber_enc_u32(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
+        72 => bool_to_rax(asn1_ber_dec_u32_val(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        73 => bool_to_rax(asn1_ber_dec_u8_val(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        74 => bool_to_rax(asn1_ber_dec_u16_val(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        75 => bool_to_rax(asn1_ber_enc_s32(mut state, args.rcx, low_u32(args.rdx), low_i32(args.r8)))
+        76 => bool_to_rax(asn1_ber_dec_s32_val(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        77 => bool_to_rax(asn1_ber_dec_s8_val(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        78 => bool_to_rax(asn1_ber_dec_s16_val(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        79 => bool_to_rax(asn1_ber_enc_bool(mut state, args.rcx, low_u32(args.rdx), low_u8(args.r8)))
+        80 => bool_to_rax(asn1_ber_dec_bool(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        81 => bool_to_rax(asn1_ber_enc_null(mut state, args.rcx, low_u32(args.rdx)))
+        82 => bool_to_rax(asn1_ber_dec_null(mut state, args.rcx, low_u32(args.rdx)))
+        83 | 112 => bool_to_rax(asn1_ber_enc_bit_string(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9))
+        84 => bool_to_rax(asn1_ber_dec_bit_string(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        85 | 104 | 110 => bool_to_rax(asn1_enc_byte_string(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9, false))
+        86 => bool_to_rax(asn1_dec_byte_string(mut state, args.rcx, low_u32(args.rdx), args.r8, false))
+        87 | 105 | 111 => bool_to_rax(asn1_enc_byte_string(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9, false))
+        88 => bool_to_rax(asn1_dec_byte_string(mut state, args.rcx, low_u32(args.rdx), args.r8, false))
+        89 | 106 => bool_to_rax(asn1_enc_byte_string(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9, true))
+        90 => bool_to_rax(asn1_dec_byte_string(mut state, args.rcx, low_u32(args.rdx), args.r8, true))
+        91 => bool_to_rax(asn1_ber_enc_oid(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        92 => bool_to_rax(asn1_ber_dec_oid(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        93 => bool_to_rax(asn1_ber_enc_explicit_tag(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        94 => bool_to_rax(asn1_ber_dec_explicit_tag(mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9))
+        95 => bool_to_rax(asn1_ber_enc_end_of_contents(mut state, args.rcx, low_u32(args.rdx)))
+        96 => bool_to_rax(asn1_ber_dec_end_of_contents(mut state, args.rcx, args.rdx, args.r8))
+        97 => bool_to_rax(asn1_ber_dec_not_end_of_contents(state, args.rcx, args.rdx))
+        98 => bool_to_rax(asn1_ber_dec_skip(mut state, args.rcx))
+        99 => bool_to_rax(asn1_ber_enc_check(mut state, args.rcx, low_u32(args.rdx)))
+        100 => bool_to_rax(asn1_ber_dec_check(mut state, args.rcx, low_u32(args.rdx)))
+        101 => bool_to_rax(asn1_ber_enc_flush(mut state, args.rcx))
+        102 => bool_to_rax(asn1_ber_dec_flush(state, args.rcx))
+        103 => bool_to_rax(asn1_cer_enc_new_blk_element(mut state, args.rcx, args.rdx))
+        107 | 113 => bool_to_rax(asn1_der_enc_begin_blk(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        108 | 114 => bool_to_rax(asn1_der_enc_end_blk(mut state, args.rcx))
+        109 | 115 => bool_to_rax(asn1_der_enc_flush_blk_element(mut state, args.rcx))
+        116 | 117 => { asn1_enc_reset(mut state, args.rcx); 0u64 }
+        118 | 119 => { asn1_dec_reset(mut state, args.rcx); 0u64 }
+        120 => asn1_dec_alloc(mut state, args.rcx, low_u32(args.rdx))
+        121 => asn1_dec_realloc(mut state, args.rcx, args.rdx, low_u32(args.r8))
+        122 => { asn1_free(mut state, args.rcx); 0u64 }
+        123 | 124 | 126 | 127 | 128 => { asn1_len_ptr_free(mut state, args.rcx); 0u64 }
+        125 => { asn1_objectidentifier_free(mut state, args.rcx); 0u64 }
+        129 | 130 => status_to_rax(asn1_len_ptr_cmp(args.rcx, args.rdx))
+        131 => asn1_uint32_uoctets(low_u32(args.rcx)).to_u64()
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_schannel(
+    mut state: CryptExtraState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+    match idx {
+        132 => init_security_interface_a(mut state)
+        133 => init_security_interface_w(mut state)
+        134 | 135 => status_to_rax(schannel_acquire_credentials_handle(args.arg(7)))
+        136 => status_to_rax(schannel_free_credentials_handle(args.rcx))
+        137 | 138 => status_to_rax(schannel_initialize_security_context(args.arg(8)))
+        139 => status_to_rax(schannel_accept_security_context(args.arg(5)))
+        140 => status_to_rax(schannel_delete_security_context(args.rcx))
+        141 | 142 | 143 | 144 => status_to_rax(if args.rcx == 0 { SEC_E_INVALID_HANDLE } else { SEC_E_UNSUPPORTED_FUNCTION })
+        145 | 146 | 147 | 148 => status_to_rax(SEC_E_UNSUPPORTED_FUNCTION)
+        149 | 150 | 151 | 152 | 153 | 154 => status_to_rax(SEC_E_UNSUPPORTED_FUNCTION)
+        155 => status_to_rax(schannel_free_context_buffer(mut state, args.rcx))
+        156 => status_to_rax(schannel_enumerate_security_packages_a(args.rcx, args.rdx))
+        157 => status_to_rax(schannel_enumerate_security_packages_w(args.rcx, args.rdx))
+        158 | 159 => status_to_rax(schannel_query_security_package_info(args.rcx, args.rdx))
+        160 | 161 => bool_to_rax(ssl_empty_cache(args.rcx, low_u32(args.rdx)))
+        162 => status_to_rax(ssl_free_object(mut state, args.rcx, low_u32(args.rdx)))
+        163 => bool_to_rax(ssl_crack_certificate(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9))
+        164 => bool_to_rax(ssl_free_certificate(mut state, args.rcx))
+        165 => bool_to_rax(ssl_generate_key_pair())
+        166 => { ssl_generate_random_bits(state, args.rcx, low_i32(args.rdx)); 0u64 }
+        167 => ssl_get_maximum_key_size(low_u32(args.rcx)).to_u64()
+        168 => ssl_load_certificate()
+        169 | 170 => status_to_rax(SEC_E_UNSUPPORTED_FUNCTION)
+        171 | 172 | 173 => ERROR_NOT_SUPPORTED.to_u64()
+        _ => status_to_rax(SEC_E_UNSUPPORTED_FUNCTION)
+    }
+}
+
+priv fn dispatch_sspi_slot(
+    mut state: CryptExtraState,
+    wide: bool,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0 => status_to_rax(if wide { schannel_enumerate_security_packages_w(args.rcx, args.rdx) } else { schannel_enumerate_security_packages_a(args.rcx, args.rdx) })
+        1 => status_to_rax(if args.rcx == 0 { SEC_E_INVALID_HANDLE } else { SEC_E_UNSUPPORTED_FUNCTION })
+        2 => status_to_rax(schannel_acquire_credentials_handle(args.arg(7)))
+        3 => status_to_rax(schannel_free_credentials_handle(args.rcx))
+        5 => status_to_rax(schannel_initialize_security_context(args.arg(8)))
+        6 => status_to_rax(schannel_accept_security_context(args.arg(5)))
+        8 => status_to_rax(schannel_delete_security_context(args.rcx))
+        10 => status_to_rax(if args.rcx == 0 { SEC_E_INVALID_HANDLE } else { SEC_E_UNSUPPORTED_FUNCTION })
+        15 => status_to_rax(schannel_free_context_buffer(mut state, args.rcx))
+        16 => status_to_rax(schannel_query_security_package_info(args.rcx, args.rdx))
+        _ => status_to_rax(SEC_E_UNSUPPORTED_FUNCTION)
+    }
+}
+
+priv fn dispatch_cryptnet(
+    mut state: CryptExtraState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        174 => bool_to_rax(crypt_retrieve_object_by_url_a(args.rcx, low_u32(args.r8), args.arg(4)))
+        175 => bool_to_rax(crypt_retrieve_object_by_url_w(args.rcx, low_u32(args.r8), args.arg(4)))
+        176 => bool_to_rax(crypt_get_object_url(args.rdx, args.r9, args.arg(4)))
+        177 => bool_to_rax(crypt_install_cancel_retrieval(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        178 => bool_to_rax(crypt_uninstall_cancel_retrieval(mut state, low_u32(args.rcx), args.rdx))
+        179 | 180 => bool_to_rax(crypt_cancel_async_retrieval(args.rcx))
+        181 => bool_to_rax(crypt_flush_time_valid_object(state))
+        182 => bool_to_rax(crypt_get_time_valid_object(args.arg(6)))
+        183 => bool_to_rax(i_cryptnet_get_user_ds_store_url(args.rcx, args.rdx))
+        184 => i_cryptnet_get_connectivity(args.rcx).to_u64()
+        185 => bool_to_rax(i_cryptnet_is_connected())
+        186 => bool_to_rax(i_cryptnet_get_host_name_from_url(args.rcx, low_u32(args.rdx), args.r8))
+        187 => bool_to_rax(i_cryptnet_enum_url_cache_entry())
+        188 => bool_to_rax(cert_dll_verify_ctl_usage())
+        189 | 190 => bool_to_rax(crypt_verify_revocation_offline(args.arg(6)))
+        191 => 0u64
+        192 => bool_to_rax(ldap_prov_open_store())
+        193 | 194 => status_to_rax(E_NOTIMPL)
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_credui(
+    mut state: CryptExtraState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    match idx {
+        195 | 196 | 197 | 198 | 199 | 200 | 201 => credui_prompt_cancelled().to_u64()
+        202 | 203 => credui_confirm_credentials(args.rcx, low_i32(args.rdx)).to_u64()
+        204 => bool_to_rax(credui_init_controls())
+        205 => credui_parse_user_name_a(args.rcx, args.rdx, low_u32(args.r8), args.r9, low_u32(args.arg(4))).to_u64()
+        206 => credui_parse_user_name_w(args.rcx, args.rdx, low_u32(args.r8), args.r9, low_u32(args.arg(4))).to_u64()
+        207 => bool_to_rax(cred_pack_authentication_buffer_a(mut state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg(4)))
+        208 => bool_to_rax(cred_pack_authentication_buffer_w(mut state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg(4)))
+        209 => bool_to_rax(cred_unpack_authentication_buffer_a(mut state, low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
+        210 => bool_to_rax(cred_unpack_authentication_buffer_w(mut state, low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
+        211 => bool_to_rax(cred_is_marshaled_credential_a(args.rcx))
+        212 => bool_to_rax(cred_is_marshaled_credential_w(args.rcx))
+        213 | 214 => ERROR_NOT_FOUND.to_u64()
+        215 | 216 => ERROR_NOT_SUPPORTED.to_u64()
+        217 => status_to_rax(S_FALSE)
+        218 => status_to_rax(dll_get_class_object(args.r8))
+        219 | 220 => status_to_rax(E_NOTIMPL)
+        _ => 0u64
+    }
+}
+
+/// Dispatch a synthetic `win32_crypt_extra` export VA or active
+/// `SecurityFunctionTable{A,W}` thunk VA under the Win64 `HostCall` convention.
+/// Returns `.None` when `va` does not belong to this package (or is unaligned
+/// or references a reserved `NULL` SSPI slot).
+pub fn dispatch_va(
+    mut state: CryptExtraState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return .None
+    }
+    if decode_slot(va, DISPATCH_BASE, TOTAL_EXPORT_COUNT) is .Some(idx) {
+        if idx < 39 { return .Some(dispatch_cryptsp(mut state, idx, args)) }
+        if idx < 46 { return .Some(dispatch_dpapi(mut state, idx, args)) }
+        if idx < 132 { return .Some(dispatch_msasn1(mut state, idx, args)) }
+        if idx < 174 { return .Some(dispatch_schannel(mut state, idx, args)) }
+        if idx < 195 { return .Some(dispatch_cryptnet(mut state, idx, args)) }
+        return .Some(dispatch_credui(mut state, idx, args))
+    }
+    if decode_slot(va, SSPI_TABLE_A_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+        let su = s.to_u32()
+        if is_sspi_reserved_slot(su) { return .None }
+        return .Some(dispatch_sspi_slot(mut state, false, su, args))
+    }
+    if decode_slot(va, SSPI_TABLE_W_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+        let su = s.to_u32()
+        if is_sspi_reserved_slot(su) { return .None }
+        return .Some(dispatch_sspi_slot(mut state, true, su, args))
+    }
+    .None
+}
+
+/// Dispatch `va` directly from a `win32_abi_core.Context` snapshot.
+pub fn dispatch_context(
+    mut state: CryptExtraState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch a DLL export by `(dll, exact_symbol_name)`.
+pub fn dispatch_name(
+    mut state: CryptExtraState,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    let .Some(va) = export_va(dll, name) else { return .None }
+    dispatch_va(mut state, va, args)
+}

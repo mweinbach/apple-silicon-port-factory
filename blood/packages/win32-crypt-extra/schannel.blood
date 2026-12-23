@@ -1,0 +1,383 @@
+/// Clean-room MIT/Apache-2.0 `schannel.dll` SSPI surface.
+///
+/// - `InitSecurityInterface{A,W}` lazily maps a single `PROT_RW` page holding
+///   Win64 `SecurityFunctionTableA` and `SecurityFunctionTableW` (264 bytes
+///   each, `dwVersion = 1`, exact Microsoft SDK `sspi.h` field order). Reserved
+///   slots are `NULL` (`0`); all other slots hold synthetic thunk VAs in
+///   `SSPI_TABLE_{A,W}_BASE` dispatched by `dispatch_va`.
+/// - `EnumerateSecurityPackages{A,W}` delegates directly to `win32_crypt32`
+///   (honestly reporting `0` packages).
+/// - `AcquireCredentialsHandle{A,W}` fails honestly with `SEC_E_NO_CREDENTIALS`
+///   (or `SEC_E_SECPKG_NOT_FOUND` for unknown package names); live TLS
+///   handshakes (`InitializeSecurityContext{A,W}`, `AcceptSecurityContext`),
+///   message protection (`EncryptMessage` / `SealMessage`, `DecryptMessage` /
+///   `UnsealMessage`), signing (`MakeSignature`, `VerifySignature`), and
+///   attribute queries (`QueryContextAttributes*`,
+///   `QueryCredentialsAttributes*`) return honest `SEC_E_UNSUPPORTED_FUNCTION`
+///   (or `SEC_E_INVALID_HANDLE` for invalid pointers/handles). A TLS session is
+///   never claimed to be encrypted or verified without a real handshake.
+/// - `SslCrackCertificate` delegates DER X.509 validation strictly to
+///   `win32_crypt32.validate_cert_der` (Apple `Security.framework`) and
+///   populates a Win64 64-byte `X509Certificate` struct on `GuestHeap`, freed
+///   by `SslFreeCertificate`.
+/// - `SslGenerateRandomBits` delegates directly to `win32_bcrypt` (`arc4random_buf`).
+namespace win32_crypt_extra
+
+/// `SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION` (`sspi.h`).
+pub const SSPI_INTERFACE_VERSION: u32 = 1
+
+/// Win64 `X509Certificate` struct size (`schannel.h`).
+pub const X509_CERTIFICATE_SIZE: u64 = 64
+
+/// `CF_CERT_FROM_FILE` flag (`schannel.h`). Rejected honestly (no host file reads).
+pub const CF_CERT_FROM_FILE: u32 = 0x0000_0001
+
+priv const SSPI_PAGE_MIN_BYTES: u64 = 4096
+priv const SSPI_TABLE_A_OFFSET: u64 = 0x000
+priv const SSPI_TABLE_W_OFFSET: u64 = 0x200
+
+/// Return `true` iff `SecurityFunctionTable` pointer slot `slot` (`0..32`) is a
+/// reserved (`NULL`) slot per Microsoft SDK `sspi.h`.
+pub fn is_sspi_reserved_slot(slot: u32) -> bool {
+    slot == 4u32 || slot == 17u32 || slot == 18u32 || slot == 22u32 || slot == 29u32
+}
+
+/// Return the synthetic thunk VA for `SecurityFunctionTable{A,W}` slot `slot`
+/// (`0` for reserved slots).
+pub fn sspi_slot_va(wide: bool, slot: u32) -> u64 {
+    if slot >= SSPI_TABLE_SLOT_COUNT || is_sspi_reserved_slot(slot) {
+        return 0u64
+    }
+    let base = if wide { SSPI_TABLE_W_BASE } else { SSPI_TABLE_A_BASE }
+    base + (slot.to_u64() * DISPATCH_STRIDE)
+}
+
+priv fn ensure_sspi_tables(mut state: CryptExtraState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return false
+    }
+    if state.sspi_table_page_va != 0 {
+        return true
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { SSPI_PAGE_MIN_BYTES } else { ps }
+    let want = if SSPI_PAGE_MIN_BYTES < eff_ps { eff_ps } else { SSPI_PAGE_MIN_BYTES }
+    let .Ok(mapped) = (try port_bytes.align_up_u64(want, eff_ps)) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return false
+    }
+    let va = match (try port_guest_mem.vm_alloc(0, mapped, port_guest_mem.PROT_RW, false)) {
+        .Ok(v) if v != 0 => v
+        _ => {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return false
+        }
+    }
+    let _ = (try port_guest_mem.zero(va, mapped)).is_ok()
+    let ta = va + SSPI_TABLE_A_OFFSET
+    let tw = va + SSPI_TABLE_W_OFFSET
+    let _ = guest_write_u32(ta, SSPI_INTERFACE_VERSION)
+    let _ = guest_write_u32(tw, SSPI_INTERFACE_VERSION)
+    for slot in 0u32..SSPI_TABLE_SLOT_COUNT {
+        let off = 8u64 + (slot.to_u64() * 8u64)
+        let _ = guest_write_u64(ta + off, sspi_slot_va(false, slot))
+        let _ = guest_write_u64(tw + off, sspi_slot_va(true, slot))
+    }
+    state.sspi_table_page_va = va
+    state.sspi_table_page_len = mapped
+    state.sspi_table_a_va = ta
+    state.sspi_table_w_va = tw
+    true
+}
+
+/// `InitSecurityInterfaceA() -> PSecurityFunctionTableA`.
+pub fn init_security_interface_a(mut state: CryptExtraState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_sspi_tables(mut state) {
+        return 0u64
+    }
+    state.sspi_table_a_va
+}
+
+/// `InitSecurityInterfaceW() -> PSecurityFunctionTableW`.
+pub fn init_security_interface_w(mut state: CryptExtraState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_sspi_tables(mut state) {
+        return 0u64
+    }
+    state.sspi_table_w_va
+}
+
+/// `EnumerateSecurityPackagesA(pcPackages, ppPackageInfo) -> SECURITY_STATUS`.
+/// Delegates to `win32_crypt32.enumerate_security_packages_a` (`0` packages).
+pub fn schannel_enumerate_security_packages_a(
+    pc_packages: u64,
+    pp_package_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_crypt32.enumerate_security_packages_a(pc_packages, pp_package_info)
+}
+
+/// `EnumerateSecurityPackagesW(pcPackages, ppPackageInfo) -> SECURITY_STATUS`.
+/// Delegates to `win32_crypt32.enumerate_security_packages_w` (`0` packages).
+pub fn schannel_enumerate_security_packages_w(
+    pc_packages: u64,
+    pp_package_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_crypt32.enumerate_security_packages_w(pc_packages, pp_package_info)
+}
+
+/// `QuerySecurityPackageInfo{A,W}(pszPackageName, ppPackageInfo) -> SECURITY_STATUS`.
+pub fn schannel_query_security_package_info(
+    psz_package_name: u64,
+    pp_package_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_package_info != 0 {
+        let _ = guest_write_u64(pp_package_info, 0u64)
+    }
+    if psz_package_name == 0 || pp_package_info == 0 {
+        return SEC_E_SECPKG_NOT_FOUND
+    }
+    win32_crypt32.query_security_package_info_w()
+}
+
+/// `AcquireCredentialsHandle{A,W}(...) -> SECURITY_STATUS`.
+/// Honest `SEC_E_NO_CREDENTIALS` (zeros output `phCredential` if non-null).
+pub fn schannel_acquire_credentials_handle(
+    ph_credential: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_credential != 0 && checked_va_span(ph_credential, 16) {
+        let _ = guest_write_u64(ph_credential, 0u64)
+        let _ = guest_write_u64(ph_credential + 8, 0u64)
+    }
+    SEC_E_NO_CREDENTIALS
+}
+
+/// `FreeCredentialsHandle(phCredential) -> SECURITY_STATUS`.
+pub fn schannel_free_credentials_handle(ph_credential: u64) -> i32 {
+    if ph_credential == 0 { SEC_E_INVALID_HANDLE } else { SEC_E_OK }
+}
+
+/// `InitializeSecurityContext{A,W}(...) -> SECURITY_STATUS`.
+pub fn schannel_initialize_security_context(ph_new_context: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_new_context != 0 && checked_va_span(ph_new_context, 16) {
+        let _ = guest_write_u64(ph_new_context, 0u64)
+        let _ = guest_write_u64(ph_new_context + 8, 0u64)
+    }
+    SEC_E_UNSUPPORTED_FUNCTION
+}
+
+/// `AcceptSecurityContext(...) -> SECURITY_STATUS`.
+pub fn schannel_accept_security_context(ph_new_context: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_new_context != 0 && checked_va_span(ph_new_context, 16) {
+        let _ = guest_write_u64(ph_new_context, 0u64)
+        let _ = guest_write_u64(ph_new_context + 8, 0u64)
+    }
+    SEC_E_UNSUPPORTED_FUNCTION
+}
+
+/// `DeleteSecurityContext(phContext) -> SECURITY_STATUS`.
+pub fn schannel_delete_security_context(ph_context: u64) -> i32 {
+    if ph_context == 0 { SEC_E_INVALID_HANDLE } else { SEC_E_OK }
+}
+
+/// `FreeContextBuffer(pvContextBuffer) -> SECURITY_STATUS`.
+pub fn schannel_free_context_buffer(
+    mut state: CryptExtraState,
+    pv_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_buf == 0 {
+        return SEC_E_OK
+    }
+    if state.sspi_ptrs.remove(pv_buf) {
+        let _ = heap_free_raw(mut state, pv_buf)
+        return SEC_E_OK
+    }
+    win32_crypt32.free_context_buffer(pv_buf)
+}
+
+/// `SslEmptyCache{A,W}(pszTargetName, dwFlags) -> BOOL`. Returns `TRUE`.
+pub fn ssl_empty_cache(psz_target_name: u64, dw_flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = psz_target_name
+    if dw_flags != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SslFreeObject(hObject, dwFlags) -> SECURITY_STATUS`.
+pub fn ssl_free_object(
+    mut state: CryptExtraState,
+    h_object: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dw_flags != 0u32 {
+        return SEC_E_UNSUPPORTED_FUNCTION
+    }
+    if h_object == 0 {
+        return SEC_E_OK
+    }
+    if state.sspi_ptrs.remove(h_object) {
+        let _ = heap_free_raw(mut state, h_object)
+        return SEC_E_OK
+    }
+    SEC_E_INVALID_HANDLE
+}
+
+/// `SslCrackCertificate(pbCertificate, cbCertificate, dwFlags, ppCertificate) -> BOOL`.
+///
+/// Validates DER X.509 bytes via Apple `Security.framework` (`win32_crypt32.validate_cert_der`)
+/// and allocates a 64-byte Win64 `X509Certificate` struct (plus `pszSubject`
+/// ANSI string) on `GuestHeap`. Rejects `CF_CERT_FROM_FILE` honestly.
+pub fn ssl_crack_certificate(
+    mut state: CryptExtraState,
+    pb_cert: u64,
+    cb_cert: u32,
+    dw_flags: u32,
+    pp_cert: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pp_cert != 0 && checked_va_span(pp_cert, 8) {
+        let _ = guest_write_u64(pp_cert, 0u64)
+    }
+    if dw_flags != 0u32 {
+        set_last_error(if (dw_flags & CF_CERT_FROM_FILE) != 0u32 { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_PARAMETER })
+        return WIN32_FALSE
+    }
+    let len = cb_cert.to_u64()
+    if pb_cert == 0 || pp_cert == 0 || len == 0 || len > win32_crypt32.C32_MAX_DER_LEN {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let der = Vec.zeroed_u8(len)
+    if !guest_read_exact(pb_cert, mut der.view_of_mut()) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let info = match (try win32_crypt32.validate_cert_der(der.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return WIN32_FALSE
+        }
+    }
+    // Extract optional X.509 version from outer SEQUENCE -> TBSCertificate -> [0] EXPLICIT INTEGER.
+    let version: u32 = 1u32
+    if parse_tag_at(der.view_of(), 0) is .Ok((_, after_outer_tag)) {
+        if parse_length_at(der.view_of(), after_outer_tag, ASN1_BER_RULE_DER) is .Ok((_, false, tbs_pos)) {
+            if parse_tag_at(der.view_of(), tbs_pos) is .Ok((_, after_tbs_tag)) {
+                if parse_length_at(der.view_of(), after_tbs_tag, ASN1_BER_RULE_DER) is .Ok((_, false, f0_pos)) {
+                    if parse_tag_at(der.view_of(), f0_pos) is .Ok((t, after_vtag)) {
+                        if t == (ASN1_TAG_CONTEXT | ASN1_TAG_CONSTRUCTED) {
+                            if parse_length_at(der.view_of(), after_vtag, ASN1_BER_RULE_DER) is .Ok((_, false, vint_pos)) {
+                                if vint_pos + 3 <= der.len() && der[vint_pos] == 0x02u8 && der[vint_pos + 1] == 0x01u8 {
+                                    version = der[vint_pos + 2].to_u32() + 1u32
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let subj_va: u64 = if info.subject.is_empty() {
+        0u64
+    } else {
+        let sb = std.bytes.Bytes.with_capacity(info.subject.len() + 1)
+        sb.push_str(info.subject)
+        sb.push_byte(0u8)
+        let .Some(sva) = heap_alloc_zeroed(mut state, sb.len()) else {
+            return WIN32_FALSE
+        }
+        if !guest_write_exact(sva, sb.view_of()) {
+            let _ = heap_free_raw(mut state, sva)
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        sva
+    }
+
+    let .Some(cert_va) = heap_alloc_zeroed(mut state, X509_CERTIFICATE_SIZE) else {
+        if subj_va != 0 { let _ = heap_free_raw(mut state, subj_va) }
+        return WIN32_FALSE
+    }
+    let rec_buf: [u8; 64] = [0u8; 64]
+    std.bytes.store_u32_le_slice(mut rec_buf, 0x00, version)
+    let copy_ser = if info.serial.len() < 16 { info.serial.len() } else { 16 }
+    for i in 0u64..copy_ser {
+        rec_buf[0x04 + i] = info.serial[i]
+    }
+    std.bytes.store_u64_le_slice(mut rec_buf, 0x30, subj_va)
+    if !guest_write_exact(cert_va, rec_buf) {
+        let _ = heap_free_raw(mut state, cert_va)
+        if subj_va != 0 { let _ = heap_free_raw(mut state, subj_va) }
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if !guest_write_u64(pp_cert, cert_va) {
+        let _ = heap_free_raw(mut state, cert_va)
+        if subj_va != 0 { let _ = heap_free_raw(mut state, subj_va) }
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let _ = state.ssl_certs.insert(cert_va, SslCertRecord { subj_va })
+    WIN32_TRUE
+}
+
+/// `SslFreeCertificate(pCertificate) -> BOOL`.
+pub fn ssl_free_certificate(
+    mut state: CryptExtraState,
+    p_cert: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_cert == 0 {
+        return WIN32_TRUE
+    }
+    let .Some(rec) = state.ssl_certs.remove(p_cert) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if rec.subj_va != 0 {
+        let _ = heap_free_raw(mut state, rec.subj_va)
+    }
+    let _ = heap_free_raw(mut state, p_cert)
+    WIN32_TRUE
+}
+
+/// `SslGenerateRandomBits(pRandomData, cRandomData) -> void`.
+/// Delegates directly to `win32_bcrypt` (`arc4random_buf`).
+pub fn ssl_generate_random_bits(
+    state: CryptExtraState,
+    p_random_data: u64,
+    c_random_data: i32,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    if p_random_data == 0 || c_random_data <= 0 {
+        return
+    }
+    let _ = win32_bcrypt.bcrypt_gen_random(
+        state.bcrypt,
+        0u64,
+        p_random_data,
+        c_random_data.cast_unsigned(),
+        win32_bcrypt.BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    )
+}
+
+/// `SslGetMaximumKeySize(Reserved) -> DWORD`. Reports `0` (no live TLS cipher).
+pub fn ssl_get_maximum_key_size(_reserved: u32) -> u32 {
+    0u32
+}
+
+/// `SslGenerateKeyPair` — honest `FALSE` + `ERROR_NOT_SUPPORTED`.
+pub fn ssl_generate_key_pair() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+/// `SslLoadCertificate` — honest `0` + `ERROR_NOT_SUPPORTED`.
+pub fn ssl_load_certificate() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0u64
+}

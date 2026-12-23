@@ -1,0 +1,894 @@
+/// Clean-room MIT/Apache-2.0 Windows DPAPI (`dpapi.dll`) implementation:
+/// `CryptProtectData`, `CryptUnprotectData`, `CryptProtectDataNoUI`,
+/// `CryptUnprotectDataNoUI`, `CryptProtectMemory`, `CryptUnprotectMemory`, and
+/// `CryptUpdateProtectedState`.
+///
+/// ### Cryptography & persistence contract
+/// - Every `CryptProtectData` blob uses the explicit 8-byte versioned header
+///   `ASPFDP01`, a 4-byte scope word, a fresh 16-byte IV from Apple
+///   `arc4random_buf` (via `win32_bcrypt`), AES-256-CBC with PKCS#7 padding,
+///   and encrypt-then-MAC HMAC-SHA256 over the header, IV, length-prefixed
+///   ciphertext, and length-prefixed optional entropy (`pOptionalEntropy`).
+/// - Both the payload and `szDataDescr` are encrypted inside the ciphertext so
+///   no plaintext leaks into the output blob.
+/// - `CryptUnprotectData` verifies the HMAC-SHA256 tag in constant time via
+///   `win32_bcrypt.consttime_eq` (`timingsafe_bcmp`) **before** attempting AES
+///   decryption, preventing padding-oracle behavior, and wipes all derived keys
+///   and intermediate plaintext buffers via `win32_bcrypt.secure_zero`
+///   (`memset_s`).
+/// - **Persistence note:** By default (`DpapiKeyHook.Ephemeral`), each
+///   `CryptExtraState` derives its encryption and MAC subkeys from a fresh
+///   256-bit random master key generated via `arc4random_buf` and stored only
+///   as an opaque reusable HMAC-SHA256 handle inside `win32_bcrypt`'s C shim.
+///   No hardcoded static key is ever used and plaintext is never returned.
+///   Blobs therefore do **not** persist across process restarts unless the host
+///   provides a persistent 256-bit master key via `DpapiKeyHook` (e.g. backed
+///   by Apple Keychain or a sealed per-profile key file).
+/// - `CryptProtectMemory` / `CryptUnprotectMemory` perform in-place AES-256-CBC
+///   (no padding, exact 16-byte block multiples) using a separate domain-separated
+///   256-bit key and 16-byte IV derived from the process's memory-protection key
+///   and scope flag (`0`, `1`, or `2`).
+namespace win32_crypt_extra
+
+// DPAPI data flags (`dpapi.h`).
+pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x0000_0001
+pub const CRYPTPROTECT_LOCAL_MACHINE: u32 = 0x0000_0004
+pub const CRYPTPROTECT_CRED_SYNC: u32 = 0x0000_0008
+pub const CRYPTPROTECT_AUDIT: u32 = 0x0000_0010
+pub const CRYPTPROTECT_NO_RECOVERY: u32 = 0x0000_0020
+pub const CRYPTPROTECT_VERIFY_PROTECTION: u32 = 0x0000_0040
+pub const CRYPTPROTECT_CRED_REGENERATE: u32 = 0x0000_0080
+
+priv const DPAPI_PROTECT_FLAGS_MASK: u32 = CRYPTPROTECT_UI_FORBIDDEN
+    | CRYPTPROTECT_LOCAL_MACHINE
+    | CRYPTPROTECT_CRED_SYNC
+    | CRYPTPROTECT_AUDIT
+    | CRYPTPROTECT_NO_RECOVERY
+    | CRYPTPROTECT_VERIFY_PROTECTION
+
+priv const DPAPI_UNPROTECT_FLAGS_MASK: u32 = CRYPTPROTECT_UI_FORBIDDEN
+    | CRYPTPROTECT_LOCAL_MACHINE
+    | CRYPTPROTECT_VERIFY_PROTECTION
+
+// DPAPI memory protection flags & block size (`dpapi.h`).
+pub const CRYPTPROTECTMEMORY_BLOCK_SIZE: u32 = 16
+pub const CRYPTPROTECTMEMORY_SAME_PROCESS: u32 = 0x0000_0000
+pub const CRYPTPROTECTMEMORY_CROSS_PROCESS: u32 = 0x0000_0001
+pub const CRYPTPROTECTMEMORY_SAME_LOGON: u32 = 0x0000_0002
+
+/// Explicit versioned blob header tag (`"ASPFDP01"`).
+pub const DPAPI_MAGIC: [u8; 8] = [0x41u8, 0x53u8, 0x50u8, 0x46u8, 0x44u8, 0x50u8, 0x30u8, 0x31u8]
+
+priv const DPAPI_HEADER_SIZE: u64 = 28 // magic (8) + scope (4) + iv (16)
+priv const DPAPI_TAG_SIZE: u64 = 32    // HMAC-SHA256
+priv const DPAPI_MIN_BLOB_SIZE: u64 = DPAPI_HEADER_SIZE + 16 + DPAPI_TAG_SIZE
+priv const DPAPI_DESCR_NONE: u32 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Optional `DpapiKeyHook` service for host-supplied persistent master keys
+// ---------------------------------------------------------------------------
+
+/// Result returned by `DpapiKeyHook.get_master_key`.
+@derive(Copy, Eq)
+pub enum DpapiKeyResult {
+    /// Use the supplied 256-bit master key for this operation (caller-managed
+    /// persistence, e.g. Apple Keychain). The copy is wiped immediately after
+    /// subkey derivation.
+    Provided([u8; 32])
+    /// Use the state's lazily generated ephemeral 256-bit `arc4random_buf` key.
+    UseEphemeral
+    /// Deny access to the DPAPI key (`FALSE` + `ERROR_ACCESS_DENIED`).
+    Denied
+}
+
+/// Optional host key provider hook for DPAPI. Defaults to
+/// `DpapiKeyHook.Ephemeral` (fresh per-`CryptExtraState` random 256-bit key
+/// from `arc4random_buf`, never persisted across restarts).
+pub service DpapiKeyHook default DpapiKeyHook.Ephemeral {
+    fn get_master_key(local_machine: bool) -> DpapiKeyResult
+}
+
+/// Default `DpapiKeyHook` layer selecting per-state ephemeral random keys.
+pub layer DpapiKeyHook.Ephemeral: DpapiKeyHook {
+    fn get_master_key(_local_machine: bool) -> DpapiKeyResult {
+        .UseEphemeral
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal KDF, encryption, and authentication helpers
+// ---------------------------------------------------------------------------
+
+priv fn create_hmac_handle_from_key(
+    key: [u8],
+    reusable: bool,
+) -> Option<u64> needs { win32_bcrypt.BcryptAppleFfi } {
+    let h: u64 = 0
+    let reuse_i: i32 = if reusable { 1 } else { 0 }
+    let rc = win32_bcrypt.BcryptAppleFfi.hash_create(
+        win32_bcrypt.SHIM_HASH_SHA256,
+        1,
+        reuse_i,
+        key,
+        key.len().to_u32(),
+        mut h,
+    )
+    if rc != win32_bcrypt.SHIM_OK {
+        return .None
+    }
+    .Some(h)
+}
+
+priv fn create_random_kdf_handle() -> Option<u64> needs { win32_bcrypt.BcryptAppleFfi } {
+    let raw: [u8; 32] = [0u8; 32]
+    let rc = win32_bcrypt.BcryptAppleFfi.random(mut raw, 32u32)
+    if rc != win32_bcrypt.SHIM_OK {
+        win32_bcrypt.secure_zero(mut raw)
+        return .None
+    }
+    let res = create_hmac_handle_from_key(raw, true)
+    win32_bcrypt.secure_zero(mut raw)
+    res
+}
+
+/// Acquire `(kdf_handle, owned_temp)` for DPAPI subkey derivation.
+priv fn acquire_dpapi_kdf(
+    mut state: CryptExtraState,
+    local_machine: bool,
+    for_memory: bool,
+) -> Result<(u64, bool), u32> needs { win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    if state.destroyed {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if !for_memory {
+        match DpapiKeyHook.get_master_key(local_machine) {
+            .Provided(key) => {
+                let mut_key = key
+                let maybe_h = create_hmac_handle_from_key(mut_key, true)
+                win32_bcrypt.secure_zero(mut mut_key)
+                let .Some(h) = maybe_h else {
+                    return .Err(ERROR_NOT_ENOUGH_MEMORY)
+                }
+                return .Ok((h, true))
+            }
+            .Denied => return .Err(ERROR_ACCESS_DENIED)
+            .UseEphemeral => {}
+        }
+    }
+    if for_memory {
+        if state.dpapi_mem_kdf == 0 {
+            let .Some(h) = create_random_kdf_handle() else {
+                return .Err(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            state.dpapi_mem_kdf = h
+        }
+        return .Ok((state.dpapi_mem_kdf, false))
+    }
+    if local_machine {
+        if state.dpapi_machine_kdf == 0 {
+            let .Some(h) = create_random_kdf_handle() else {
+                return .Err(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            state.dpapi_machine_kdf = h
+        }
+        .Ok((state.dpapi_machine_kdf, false))
+    } else {
+        if state.dpapi_user_kdf == 0 {
+            let .Some(h) = create_random_kdf_handle() else {
+                return .Err(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            state.dpapi_user_kdf = h
+        }
+        .Ok((state.dpapi_user_kdf, false))
+    }
+}
+
+priv fn release_temp_kdf(kdf: u64, owned: bool) needs { win32_bcrypt.BcryptAppleFfi } {
+    if owned && kdf != 0 {
+        let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(kdf)
+    }
+}
+
+priv fn derive_subkey(
+    kdf_handle: u64,
+    label: str,
+    scope: u32,
+    mut out_key: [u8],
+) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
+    let info = std.bytes.Bytes.with_capacity(label.len() + 4)
+    info.push_str(label)
+    port_bytes.append_u32_le(mut info, scope)
+    hmac_sha256_with_handle(kdf_handle, info.view_of(), mut out_key)
+}
+
+priv fn compute_dpapi_mac(
+    mac_key: [u8],
+    header: [u8],
+    ciphertext: [u8],
+    entropy: [u8],
+    mut out_tag: [u8],
+) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
+    let .Some(h) = create_hmac_handle_from_key(mac_key, false) else {
+        return false
+    }
+    let ok = true
+    if win32_bcrypt.BcryptAppleFfi.hash_update(h, header, header.len().to_u32()) != win32_bcrypt.SHIM_OK {
+        ok = false
+    }
+    let ct_len_buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut ct_len_buf, 0, ciphertext.len())
+    if ok && win32_bcrypt.BcryptAppleFfi.hash_update(h, ct_len_buf, 8u32) != win32_bcrypt.SHIM_OK {
+        ok = false
+    }
+    if ok && !ciphertext.is_empty() {
+        if win32_bcrypt.BcryptAppleFfi.hash_update(h, ciphertext, ciphertext.len().to_u32()) != win32_bcrypt.SHIM_OK {
+            ok = false
+        }
+    }
+    let ent_len_buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut ent_len_buf, 0, entropy.len())
+    if ok && win32_bcrypt.BcryptAppleFfi.hash_update(h, ent_len_buf, 8u32) != win32_bcrypt.SHIM_OK {
+        ok = false
+    }
+    if ok && !entropy.is_empty() {
+        if win32_bcrypt.BcryptAppleFfi.hash_update(h, entropy, entropy.len().to_u32()) != win32_bcrypt.SHIM_OK {
+            ok = false
+        }
+    }
+    if ok && win32_bcrypt.BcryptAppleFfi.hash_finish(h, mut out_tag, 32u32) != win32_bcrypt.SHIM_OK {
+        ok = false
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    ok
+}
+
+priv fn aes256_cbc_crypt(
+    key: [u8],
+    iv: [u8],
+    is_encrypt: bool,
+    pkcs7: bool,
+    input: [u8],
+) -> Result<Vec<u8>, u32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let cipher_h: u64 = 0
+    let c_rc = win32_bcrypt.BcryptAppleFfi.cipher_create(
+        win32_bcrypt.SHIM_CIPHER_AES,
+        win32_bcrypt.SHIM_MODE_CBC,
+        key,
+        32u32,
+        mut cipher_h,
+    )
+    if c_rc != win32_bcrypt.SHIM_OK {
+        return .Err(ERROR_GEN_FAILURE)
+    }
+    let enc_i: i32 = if is_encrypt { 1 } else { 0 }
+    let pad_i: i32 = if pkcs7 { 1 } else { 0 }
+    let in_dummy: [u8; 1] = [0u8]
+    let out_dummy: [u8; 1] = [0u8]
+    let iv_work: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        iv_work[i] = iv[i]
+    }
+    let needed: u32 = 0
+    let q_rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+        cipher_h,
+        enc_i,
+        pad_i,
+        1,
+        mut iv_work,
+        16u32,
+        in_dummy,
+        input.len().to_u32(),
+        mut out_dummy,
+        0u32,
+        mut needed,
+    )
+    if q_rc != win32_bcrypt.SHIM_OK {
+        let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(cipher_h)
+        win32_bcrypt.secure_zero(mut iv_work)
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if needed == 0 {
+        let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(cipher_h)
+        win32_bcrypt.secure_zero(mut iv_work)
+        return .Ok(Vec.new())
+    }
+    let out_buf = Vec.zeroed_u8(needed.to_u64())
+    let actual: u32 = 0
+    let in_slice: [u8] = if input.is_empty() { in_dummy } else { input }
+    let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+        cipher_h,
+        enc_i,
+        pad_i,
+        0,
+        mut iv_work,
+        16u32,
+        in_slice,
+        input.len().to_u32(),
+        mut out_buf.view_of_mut(),
+        needed,
+        mut actual,
+    )
+    let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(cipher_h)
+    win32_bcrypt.secure_zero(mut iv_work)
+    if rc != win32_bcrypt.SHIM_OK {
+        win32_bcrypt.secure_zero(mut out_buf.view_of_mut())
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if actual.to_u64() == out_buf.len() {
+        return .Ok(move out_buf)
+    }
+    let trimmed = out_buf.slice(0, actual.to_u64())
+    win32_bcrypt.secure_zero(mut out_buf.view_of_mut())
+    .Ok(move trimmed)
+}
+
+/// Encrypt raw `inner_plain` bytes into a versioned `ASPFDP01` authenticated blob.
+priv fn dpapi_protect_raw(
+    mut state: CryptExtraState,
+    inner_plain: [u8],
+    entropy: [u8],
+    local_machine: bool,
+) -> Result<Vec<u8>, u32> needs { win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    let scope: u32 = if local_machine { CRYPTPROTECT_LOCAL_MACHINE } else { 0u32 }
+    let (kdf_h, kdf_owned) = match acquire_dpapi_kdf(mut state, local_machine, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let enc_key: [u8; 32] = [0u8; 32]
+    let mac_key: [u8; 32] = [0u8; 32]
+    let iv: [u8; 16] = [0u8; 16]
+    let ok_k = derive_subkey(kdf_h, "ASPFDP01-ENC", scope, mut enc_key)
+        && derive_subkey(kdf_h, "ASPFDP01-MAC", scope, mut mac_key)
+        && (win32_bcrypt.BcryptAppleFfi.random(mut iv, 16u32) == win32_bcrypt.SHIM_OK)
+    release_temp_kdf(kdf_h, kdf_owned)
+    if !ok_k {
+        win32_bcrypt.secure_zero(mut enc_key)
+        win32_bcrypt.secure_zero(mut mac_key)
+        win32_bcrypt.secure_zero(mut iv)
+        return .Err(ERROR_GEN_FAILURE)
+    }
+
+    let ct_res = aes256_cbc_crypt(enc_key, iv, true, true, inner_plain)
+    win32_bcrypt.secure_zero(mut enc_key)
+    let ciphertext = match ct_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            win32_bcrypt.secure_zero(mut mac_key)
+            win32_bcrypt.secure_zero(mut iv)
+            return .Err(e)
+        }
+    }
+
+    let header: [u8; 28] = [0u8; 28]
+    for i in 0u64..8u64 {
+        header[i] = DPAPI_MAGIC[i]
+    }
+    std.bytes.store_u32_le_slice(mut header, 8, scope)
+    for i in 0u64..16u64 {
+        header[12 + i] = iv[i]
+    }
+    win32_bcrypt.secure_zero(mut iv)
+
+    let tag: [u8; 32] = [0u8; 32]
+    let mac_ok = compute_dpapi_mac(mac_key, header, ciphertext.view_of(), entropy, mut tag)
+    win32_bcrypt.secure_zero(mut mac_key)
+    if !mac_ok {
+        win32_bcrypt.secure_zero(mut ciphertext.view_of_mut())
+        win32_bcrypt.secure_zero(mut tag)
+        return .Err(ERROR_GEN_FAILURE)
+    }
+
+    let blob = std.bytes.Bytes.with_capacity(DPAPI_HEADER_SIZE + ciphertext.len() + DPAPI_TAG_SIZE)
+    blob.push_bytes(header)
+    blob.push_bytes(ciphertext.view_of())
+    blob.push_bytes(tag)
+    .Ok(std.bytes.Bytes.into_vec(move blob))
+}
+
+/// Verify HMAC-SHA256 in constant time and decrypt a versioned `ASPFDP01` blob.
+priv fn dpapi_unprotect_raw(
+    mut state: CryptExtraState,
+    blob: [u8],
+    entropy: [u8],
+) -> Result<Vec<u8>, u32> needs { win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    if blob.len() < DPAPI_MIN_BLOB_SIZE {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    for i in 0u64..8u64 {
+        if blob[i] != DPAPI_MAGIC[i] {
+            return .Err(ERROR_INVALID_DATA)
+        }
+    }
+    let .Ok(scope) = (try port_bytes.read_u32_le(blob, 8)) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if scope != 0u32 && scope != CRYPTPROTECT_LOCAL_MACHINE {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let ct_len = blob.len() - DPAPI_HEADER_SIZE - DPAPI_TAG_SIZE
+    if ct_len == 0 || (ct_len % 16) != 0 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let local_machine = (scope & CRYPTPROTECT_LOCAL_MACHINE) != 0u32
+    let (kdf_h, kdf_owned) = match acquire_dpapi_kdf(mut state, local_machine, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let enc_key: [u8; 32] = [0u8; 32]
+    let mac_key: [u8; 32] = [0u8; 32]
+    let ok_k = derive_subkey(kdf_h, "ASPFDP01-ENC", scope, mut enc_key)
+        && derive_subkey(kdf_h, "ASPFDP01-MAC", scope, mut mac_key)
+    release_temp_kdf(kdf_h, kdf_owned)
+    if !ok_k {
+        win32_bcrypt.secure_zero(mut enc_key)
+        win32_bcrypt.secure_zero(mut mac_key)
+        return .Err(ERROR_GEN_FAILURE)
+    }
+
+    let header = blob[0..DPAPI_HEADER_SIZE]
+    let ciphertext = blob[DPAPI_HEADER_SIZE..(DPAPI_HEADER_SIZE + ct_len)]
+    let stored_tag = blob[(DPAPI_HEADER_SIZE + ct_len)..blob.len()]
+
+    let expected_tag: [u8; 32] = [0u8; 32]
+    let mac_ok = compute_dpapi_mac(mac_key, header, ciphertext, entropy, mut expected_tag)
+    win32_bcrypt.secure_zero(mut mac_key)
+    let tag_valid = mac_ok && win32_bcrypt.consttime_eq(expected_tag, stored_tag)
+    win32_bcrypt.secure_zero(mut expected_tag)
+    if !tag_valid {
+        win32_bcrypt.secure_zero(mut enc_key)
+        return .Err(ERROR_INVALID_DATA)
+    }
+
+    let iv = blob[12..28]
+    let pt_res = aes256_cbc_crypt(enc_key, iv, false, true, ciphertext)
+    win32_bcrypt.secure_zero(mut enc_key)
+    pt_res
+}
+
+priv fn read_data_blob(
+    blob_va: u64,
+    max_len: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cb_data) = guest_read_u32(blob_va) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(pb_data) = guest_read_u64(blob_va + 8) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let len = cb_data.to_u64()
+    if len == 0 {
+        return .Ok(Vec.new())
+    }
+    if pb_data == 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if len > max_len {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let buf = Vec.zeroed_u8(len)
+    if !guest_read_exact(pb_data, mut buf.view_of_mut()) {
+        return .Err(ERROR_NOACCESS)
+    }
+    .Ok(move buf)
+}
+
+priv fn read_optional_wstr_raw_bytes(
+    va: u64,
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return .Ok(.None)
+    }
+    let max_units = MAX_DPAPI_DESCR_BYTES / 2
+    let units = match (try win32_rt_base.wstr_len_u16(va, max_units)) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e.win32_code())
+    }
+    let byte_len = units * 2
+    if byte_len == 0 {
+        return .Ok(.Some(Vec.new()))
+    }
+    let buf = Vec.zeroed_u8(byte_len)
+    if !guest_read_exact(va, mut buf.view_of_mut()) {
+        return .Err(ERROR_NOACCESS)
+    }
+    .Ok(.Some(move buf))
+}
+
+priv fn write_data_blob_header(blob_va: u64, cb_data: u32, pb_data: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_write_u32(blob_va, cb_data) && guest_write_u64(blob_va + 8, pb_data)
+}
+
+// ---------------------------------------------------------------------------
+// `dpapi.dll` exports (7)
+// ---------------------------------------------------------------------------
+
+/// `CryptProtectData(pDataIn, szDataDescr, pOptionalEntropy, pvReserved, pPromptStruct, dwFlags, pDataOut) -> BOOL`.
+pub fn crypt_protect_data(
+    mut state: CryptExtraState,
+    p_data_in: u64,
+    sz_data_descr: u64,
+    p_optional_entropy: u64,
+    pv_reserved: u64,
+    p_prompt_struct: u64,
+    dw_flags: u32,
+    p_data_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    let _ = p_prompt_struct
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if p_data_in == 0 || p_data_out == 0 || pv_reserved != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !checked_va_span(p_data_out, 16) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (dw_flags & (std.u32.MAX ^ DPAPI_PROTECT_FLAGS_MASK)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    let data_in = match read_data_blob(p_data_in, MAX_CRYPTO_STAGE_BYTES) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let descr_opt = match read_optional_wstr_raw_bytes(sz_data_descr) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if !data_in.is_empty() { win32_bcrypt.secure_zero(mut data_in.view_of_mut()) }
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let entropy = if p_optional_entropy != 0 {
+        match read_data_blob(p_optional_entropy, MAX_CRYPTO_STAGE_BYTES) {
+            .Ok(v) => move v
+            .Err(e) => {
+                if !data_in.is_empty() { win32_bcrypt.secure_zero(mut data_in.view_of_mut()) }
+                set_last_error(e)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        Vec.new()
+    }
+
+    let descr_len: u64 = match descr_opt {
+        .Some(d) => d.len()
+        .None => 0
+    }
+    let inner_bytes = std.bytes.Bytes.with_capacity(4 + descr_len + data_in.len())
+    match descr_opt {
+        .Some(d) => {
+            port_bytes.append_u32_le(mut inner_bytes, d.len().to_u32())
+            if !d.is_empty() {
+                inner_bytes.push_bytes(d.view_of())
+            }
+        }
+        .None => {
+            port_bytes.append_u32_le(mut inner_bytes, DPAPI_DESCR_NONE)
+        }
+    }
+    if !data_in.is_empty() {
+        inner_bytes.push_bytes(data_in.view_of())
+        win32_bcrypt.secure_zero(mut data_in.view_of_mut())
+    }
+    let inner_vec = std.bytes.Bytes.into_vec(move inner_bytes)
+
+    let local_machine = (dw_flags & CRYPTPROTECT_LOCAL_MACHINE) != 0u32
+    let prot_res = dpapi_protect_raw(mut state, inner_vec.view_of(), entropy.view_of(), local_machine)
+    win32_bcrypt.secure_zero(mut inner_vec.view_of_mut())
+    if !entropy.is_empty() {
+        win32_bcrypt.secure_zero(mut entropy.view_of_mut())
+    }
+    let blob = match prot_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(out_va) = alloc_local_bytes(mut state, blob.view_of()) else {
+        return WIN32_FALSE
+    }
+    if !write_data_blob_header(p_data_out, blob.len().to_u32(), out_va) {
+        let _ = dpapi_local_free(mut state, out_va)
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `CryptProtectDataNoUI(...) -> BOOL`. Enforces `CRYPTPROTECT_UI_FORBIDDEN`.
+pub fn crypt_protect_data_no_ui(
+    mut state: CryptExtraState,
+    p_data_in: u64,
+    sz_data_descr: u64,
+    p_optional_entropy: u64,
+    pv_reserved: u64,
+    p_prompt_struct: u64,
+    dw_flags: u32,
+    p_data_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    crypt_protect_data(
+        mut state,
+        p_data_in,
+        sz_data_descr,
+        p_optional_entropy,
+        pv_reserved,
+        p_prompt_struct,
+        dw_flags | CRYPTPROTECT_UI_FORBIDDEN,
+        p_data_out,
+    )
+}
+
+/// `CryptUnprotectData(pDataIn, ppszDataDescr, pOptionalEntropy, pvReserved, pPromptStruct, dwFlags, pDataOut) -> BOOL`.
+pub fn crypt_unprotect_data(
+    mut state: CryptExtraState,
+    p_data_in: u64,
+    ppsz_data_descr: u64,
+    p_optional_entropy: u64,
+    pv_reserved: u64,
+    p_prompt_struct: u64,
+    dw_flags: u32,
+    p_data_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    let _ = p_prompt_struct
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if p_data_in == 0 || p_data_out == 0 || pv_reserved != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !checked_va_span(p_data_out, 16) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if ppsz_data_descr != 0 && !checked_va_span(ppsz_data_descr, 8) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (dw_flags & (std.u32.MAX ^ DPAPI_UNPROTECT_FLAGS_MASK)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    let blob_in = match read_data_blob(p_data_in, MAX_CRYPTO_STAGE_BYTES + 256 + MAX_DPAPI_DESCR_BYTES) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let entropy = if p_optional_entropy != 0 {
+        match read_data_blob(p_optional_entropy, MAX_CRYPTO_STAGE_BYTES) {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(e)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        Vec.new()
+    }
+
+    let inner = match dpapi_unprotect_raw(mut state, blob_in.view_of(), entropy.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if !entropy.is_empty() { win32_bcrypt.secure_zero(mut entropy.view_of_mut()) }
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    if !entropy.is_empty() {
+        win32_bcrypt.secure_zero(mut entropy.view_of_mut())
+    }
+
+    if inner.len() < 4 {
+        if !inner.is_empty() { win32_bcrypt.secure_zero(mut inner.view_of_mut()) }
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(descr_tag) = (try port_bytes.read_u32_le(inner.view_of(), 0)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let has_descr = descr_tag != DPAPI_DESCR_NONE
+    let descr_bytes_len: u64 = if has_descr { descr_tag.to_u64() } else { 0u64 }
+    if has_descr && ((descr_bytes_len & 1u64) != 0u64 || descr_bytes_len > MAX_DPAPI_DESCR_BYTES) {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Ok(payload_off) = (try port_bytes.checked_add_u64(4u64, descr_bytes_len)) else {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    if payload_off > inner.len() {
+        win32_bcrypt.secure_zero(mut inner.view_of_mut())
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let payload_len = inner.len() - payload_off
+
+    let out_va: u64 = if payload_len == 0 {
+        0u64
+    } else {
+        let .Some(va) = alloc_local_bytes(mut state, inner.view_range(payload_off, inner.len())) else {
+            win32_bcrypt.secure_zero(mut inner.view_of_mut())
+            return WIN32_FALSE
+        }
+        va
+    }
+
+    let descr_va: u64 = 0u64
+    if ppsz_data_descr != 0 && has_descr {
+        let db = std.bytes.Bytes.with_capacity(descr_bytes_len + 2)
+        if descr_bytes_len > 0 {
+            db.push_bytes(inner.view_range(4, 4 + descr_bytes_len))
+        }
+        db.push_byte(0u8)
+        db.push_byte(0u8)
+        let db_vec = std.bytes.Bytes.into_vec(move db)
+        let maybe_dva = alloc_local_bytes(mut state, db_vec.view_of())
+        win32_bcrypt.secure_zero(mut db_vec.view_of_mut())
+        let .Some(dva) = maybe_dva else {
+            if out_va != 0 { let _ = dpapi_local_free(mut state, out_va) }
+            win32_bcrypt.secure_zero(mut inner.view_of_mut())
+            return WIN32_FALSE
+        }
+        descr_va = dva
+    }
+    win32_bcrypt.secure_zero(mut inner.view_of_mut())
+
+    if !write_data_blob_header(p_data_out, payload_len.to_u32(), out_va) {
+        if out_va != 0 { let _ = dpapi_local_free(mut state, out_va) }
+        if descr_va != 0 { let _ = dpapi_local_free(mut state, descr_va) }
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if ppsz_data_descr != 0 && !guest_write_u64(ppsz_data_descr, descr_va) {
+        if out_va != 0 { let _ = dpapi_local_free(mut state, out_va) }
+        if descr_va != 0 { let _ = dpapi_local_free(mut state, descr_va) }
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `CryptUnprotectDataNoUI(...) -> BOOL`. Enforces `CRYPTPROTECT_UI_FORBIDDEN`.
+pub fn crypt_unprotect_data_no_ui(
+    mut state: CryptExtraState,
+    p_data_in: u64,
+    ppsz_data_descr: u64,
+    p_optional_entropy: u64,
+    pv_reserved: u64,
+    p_prompt_struct: u64,
+    dw_flags: u32,
+    p_data_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    crypt_unprotect_data(
+        mut state,
+        p_data_in,
+        ppsz_data_descr,
+        p_optional_entropy,
+        pv_reserved,
+        p_prompt_struct,
+        dw_flags | CRYPTPROTECT_UI_FORBIDDEN,
+        p_data_out,
+    )
+}
+
+priv fn crypt_memory_common(
+    mut state: CryptExtraState,
+    is_encrypt: bool,
+    p_data_in: u64,
+    cb_data_in: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if p_data_in == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if dw_flags > CRYPTPROTECTMEMORY_SAME_LOGON {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    if (cb_data_in % CRYPTPROTECTMEMORY_BLOCK_SIZE) != 0u32 {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    let len = cb_data_in.to_u64()
+    if len == 0 {
+        return WIN32_TRUE
+    }
+    if len > MAX_CRYPTO_STAGE_BYTES {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let (kdf_h, kdf_owned) = match acquire_dpapi_kdf(mut state, false, true) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let iv_full: [u8; 32] = [0u8; 32]
+    let ok_k = derive_subkey(kdf_h, "ASPFDP01-MEM-K", dw_flags, mut key)
+        && derive_subkey(kdf_h, "ASPFDP01-MEM-IV", dw_flags, mut iv_full)
+    release_temp_kdf(kdf_h, kdf_owned)
+    if !ok_k {
+        win32_bcrypt.secure_zero(mut key)
+        win32_bcrypt.secure_zero(mut iv_full)
+        set_last_error(ERROR_GEN_FAILURE)
+        return WIN32_FALSE
+    }
+
+    let buf = Vec.zeroed_u8(len)
+    if !guest_read_exact(p_data_in, mut buf.view_of_mut()) {
+        win32_bcrypt.secure_zero(mut key)
+        win32_bcrypt.secure_zero(mut iv_full)
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let out_res = aes256_cbc_crypt(key, iv_full[0..16], is_encrypt, false, buf.view_of())
+    win32_bcrypt.secure_zero(mut key)
+    win32_bcrypt.secure_zero(mut iv_full)
+    win32_bcrypt.secure_zero(mut buf.view_of_mut())
+    let out = match out_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let wr_ok = guest_write_exact(p_data_in, out.view_of())
+    win32_bcrypt.secure_zero(mut out.view_of_mut())
+    if !wr_ok {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `CryptProtectMemory(pDataIn, cbDataIn, dwFlags) -> BOOL`.
+///
+/// Encrypts `cbDataIn` bytes (must be a multiple of 16) in place using
+/// AES-256-CBC with a per-state random key derived via `win32_bcrypt`.
+pub fn crypt_protect_memory(
+    mut state: CryptExtraState,
+    p_data_in: u64,
+    cb_data_in: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    crypt_memory_common(mut state, true, p_data_in, cb_data_in, dw_flags)
+}
+
+/// `CryptUnprotectMemory(pDataIn, cbDataIn, dwFlags) -> BOOL`.
+pub fn crypt_unprotect_memory(
+    mut state: CryptExtraState,
+    p_data_in: u64,
+    cb_data_in: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    crypt_memory_common(mut state, false, p_data_in, cb_data_in, dw_flags)
+}
+
+/// `CryptUpdateProtectedState(...) -> BOOL`. Honest `FALSE` + `ERROR_NOT_SUPPORTED`.
+pub fn crypt_update_protected_state() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
