@@ -1,0 +1,421 @@
+/// Atomic x86-64 memory RMW, CAS, and 128-bit `cmpxchg16b` ARM64 emitters.
+///
+/// Covered mnemonics (13 mnemonics, plus `emit_atomic_bit_rmw` for `LOCK bts`/`btr`/`btc`):
+/// - `xchg` (8/16/32/64 reg-mem or mem-reg, implicit `LOCK`, with or without prefix).
+/// - `lock cmpxchg` (8/16/32/64 `[mem], reg`): updates `AL`/`AX`/`EAX`/`RAX` on
+///   failure (zero-extending 32-bit `EAX`), sets `ZF`/`CF`/`SF`/`OF`/`PF`
+///   identically to `SUB(acc, actual, bits)`.
+/// - `lock xadd` (8/16/32/64 `[mem], reg`): writes old value back to `reg` and
+///   sets `ADD` flags (`ZF`/`CF`/`SF`/`OF`/`PF`).
+/// - `lock add`/`sub`/`and`/`or`/`xor`/`inc`/`dec`/`neg`/`not` (8/16/32/64 `[mem]`).
+/// - `cmpxchg16b` / `lock cmpxchg16b` (`[m128]`): emitted via ARM64 `LDAXP` /
+///   `STLXP` (+ `CLREX` on mismatch) with a strict 16-byte `#GP` alignment guard
+///   before touching memory, updating `ZF` and `RDX:RAX` on failure.
+///
+/// Ordering & fault accuracy:
+/// - Naturally aligned 8/16/32/64-bit atomics use ARM64 LSE acquire-release ops
+///   (`swpal`, `casal`, `ldaddal`, `ldclral`, `ldeoral`, `ldsetal`) followed by
+///   `dmb ish` for full x86 `LOCK` sequential consistency (including failed CAS).
+/// - Misaligned 16/32/64-bit atomics bail out cleanly (`.UnalignedAtomic`) to
+///   `x86_interp` / `port_guest_mem`'s striped-mutex path before touching memory
+///   or flags, staying mutually atomic with `x86_interp` and avoiding ARM64
+///   split-lock alignment faults.
+/// - Every `Cpu` flag and register update occurs strictly *after* the atomic
+///   memory instruction finishes, so a faulting access leaves `Cpu` untouched.
+/// - `AF` is not stored in `x86_cpu.Cpu` (always reads as `0` in `Cpu.rflags()`,
+///   matching `x86_interp` and `x86_jit`).
+namespace x86_jit_ext
+
+/// Private ARM64 `LDAXP Xt1, Xt2, [Xn]` (64-bit load-acquire exclusive pair).
+@overflow(wrap)
+priv fn emit_ldaxp_x(mut em: ExtEmitter, rt1: u32, rt2: u32, rn: u32) {
+    assert rt1 != rt2
+    em.asm.emit(0xC87F_8000u32 | (rt2 << 10) | (rn << 5) | rt1)
+}
+
+/// Private ARM64 `STLXP Ws, Xt1, Xt2, [Xn]` (64-bit store-release exclusive pair).
+@overflow(wrap)
+priv fn emit_stlxp_x(mut em: ExtEmitter, rs: u32, rt1: u32, rt2: u32, rn: u32) {
+    assert rs != rt1 && rs != rt2 && rs != rn
+    em.asm.emit(0xC820_8000u32 | (rs << 16) | (rt2 << 10) | (rn << 5) | rt1)
+}
+
+priv fn is_atomic_mnemonic(ins: x86_ir.DecodedInsn) -> bool {
+    match ins.mnemonic {
+        .Xchg => ins.op(0u8).kind == .Mem || ins.op(1u8).kind == .Mem
+        .Cmpxchg16b => ins.op(0u8).kind == .Mem
+        .Cmpxchg | .Xadd | .Add | .Sub | .And | .Or | .Xor
+        | .Inc | .Dec | .Neg | .Not => ins.is_lock() && ins.op(0u8).kind == .Mem
+        _ => false
+    }
+}
+
+priv fn try_lower_atomic(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<ExtLowerStep> {
+    match ins.mnemonic {
+        .Xchg => if ins.op(0u8).kind == .Mem || ins.op(1u8).kind == .Mem {
+            .Some(lower_xchg_mem(mut em, ins, done_count))
+        } else {
+            .None
+        }
+        .Cmpxchg16b => .Some(lower_cmpxchg16b(mut em, ins, done_count))
+        _ => {
+            if !ins.is_lock() {
+                return .None
+            }
+            match ins.mnemonic {
+                .Cmpxchg => .Some(lower_lock_cmpxchg(mut em, ins, done_count))
+                .Xadd => .Some(lower_lock_xadd(mut em, ins, done_count))
+                .Add => .Some(lower_lock_alu_bin(mut em, ins, 0u8, done_count))
+                .Sub => .Some(lower_lock_alu_bin(mut em, ins, 1u8, done_count))
+                .And => .Some(lower_lock_alu_bin(mut em, ins, 2u8, done_count))
+                .Or => .Some(lower_lock_alu_bin(mut em, ins, 3u8, done_count))
+                .Xor => .Some(lower_lock_alu_bin(mut em, ins, 4u8, done_count))
+                .Inc => .Some(lower_lock_inc_dec(mut em, ins, false, done_count))
+                .Dec => .Some(lower_lock_inc_dec(mut em, ins, true, done_count))
+                .Neg => .Some(lower_lock_neg(mut em, ins, done_count))
+                .Not => .Some(lower_lock_not(mut em, ins, done_count))
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Shared atomic bit-test-and-modify helper used by `bit_cmov.blood` for
+/// `LOCK bts` (`1`), `LOCK btr` (`2`), and `LOCK btc` (`3`).
+priv fn emit_atomic_bit_rmw(
+    mut em: ExtEmitter,
+    addr: u32,
+    bits: u32,
+    mode: u8,
+    mask_reg: u32,
+    old_dst: u32,
+    at_rip: u64,
+    done_count: u32,
+) {
+    emit_align_guard(mut em, addr, (bits / 8u32).to_u64(), at_rip, done_count, .UnalignedAtomic)
+    match mode {
+        1u8 => em.asm.ldsetal(bits, mask_reg, old_dst, addr)
+        2u8 => em.asm.ldclral(bits, mask_reg, old_dst, addr)
+        _ => em.asm.ldeoral(bits, mask_reg, old_dst, addr)
+    }
+    em.asm.dmb_ish()
+}
+
+priv fn acc_reg(bits: u32) -> x86_ir.Reg {
+    match bits {
+        8u32 => .AL
+        16u32 => .AX
+        32u32 => .EAX
+        _ => .RAX
+    }
+}
+
+priv fn lower_xchg_mem(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let (mem_op, reg_op) = if op0.kind == .Mem && op1.kind == .Reg {
+        (op0.mem, op1.reg)
+    } else if op1.kind == .Mem && op0.kind == .Reg {
+        (op1.mem, op0.reg)
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if !reg_op.is_gpr() {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_mem(ins, mem_op) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = reg_op.bit_width().to_u32()
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_load_gpr(mut em, reg_op, R_T1)
+    emit_eff_addr(mut em, mem_op, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    em.asm.swpal(bits, R_T1, R_T0, R_ADDR)
+    em.asm.dmb_ish()
+    emit_store_gpr(mut em, reg_op, R_T0)
+    .Continue
+}
+
+priv fn lower_lock_cmpxchg(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Mem || op1.kind != .Reg || !op1.reg.is_gpr() {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if validate_mem(ins, op0.mem) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = op1.reg.bit_width().to_u32()
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    let acc = acc_reg(bits)
+    emit_load_gpr(mut em, op1.reg, R_T1) // desired
+    emit_load_gpr(mut em, acc, R_T2)     // expected (zero-extended)
+    emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+
+    em.asm.mov_rr(true, R_T0, R_T2)
+    em.asm.casal(bits, R_T0, R_T1, R_ADDR)
+    em.asm.dmb_ish()
+    // `R_T0` holds zero-extended previous memory value; `R_T2` holds zero-extended `acc`.
+    emit_add_sub_core(mut em, bits, true, true, R_T2, R_T0, R_T3)
+    em.asm.addsub_rr(true, true, true, R_ZR, R_T2, R_T0, 0u32)
+    let matched = em.asm.bcond(a64_encode.EQ)
+    emit_store_gpr(mut em, acc, R_T0)
+    em.asm.bind(matched)
+    .Continue
+}
+
+priv fn lower_lock_xadd(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Mem || op1.kind != .Reg || !op1.reg.is_gpr() {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if validate_mem(ins, op0.mem) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = op1.reg.bit_width().to_u32()
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_load_gpr(mut em, op1.reg, R_T1)
+    emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    em.asm.ldaddal(bits, R_T1, R_T0, R_ADDR)
+    em.asm.dmb_ish()
+    emit_add_sub_core(mut em, bits, false, true, R_T0, R_T1, R_T2)
+    emit_store_gpr(mut em, op1.reg, R_T0)
+    .Continue
+}
+
+/// Lower `LOCK` binary ALU (`kind`: 0=add, 1=sub, 2=and, 3=or, 4=xor).
+priv fn lower_lock_alu_bin(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    kind: u8,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 2u8 || ins.op(0u8).kind != .Mem {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if validate_mem(ins, ins.op(0u8).mem) is .Some(r) {
+        return .Bailout(r)
+    }
+    if validate_int_op(ins, 1u8, false, true) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    let op1 = ins.op(1u8)
+    if op1.kind == .Reg && op1.reg.bit_width().to_u32() != bits {
+        return .Bailout(.UnsupportedWidth { bits: op1.reg.bit_width().to_u32() })
+    }
+    emit_read_int_op(mut em, ins, 1u8, bits, R_T1)
+    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    let x = bits == 64u32
+    match kind {
+        0u8 => {
+            em.asm.ldaddal(bits, R_T1, R_T0, R_ADDR)
+            em.asm.dmb_ish()
+            emit_add_sub_core(mut em, bits, false, true, R_T0, R_T1, R_T2)
+        }
+        1u8 => {
+            em.asm.addsub_rr(x, true, false, R_T2, R_ZR, R_T1, 0u32)
+            em.asm.ldaddal(bits, R_T2, R_T0, R_ADDR)
+            em.asm.dmb_ish()
+            emit_add_sub_core(mut em, bits, true, true, R_T0, R_T1, R_T2)
+        }
+        2u8 => {
+            emit_mvn(mut em, x, R_T2, R_T1)
+            em.asm.ldclral(bits, R_T2, R_T0, R_ADDR)
+            em.asm.dmb_ish()
+            em.asm.logic_rr(x, 0u32, R_T2, R_T0, R_T1, 0u32, 0u32)
+            emit_set_logic_flags(mut em, R_T2, bits)
+        }
+        3u8 => {
+            em.asm.ldsetal(bits, R_T1, R_T0, R_ADDR)
+            em.asm.dmb_ish()
+            em.asm.logic_rr(x, 1u32, R_T2, R_T0, R_T1, 0u32, 0u32)
+            emit_set_logic_flags(mut em, R_T2, bits)
+        }
+        _ => {
+            em.asm.ldeoral(bits, R_T1, R_T0, R_ADDR)
+            em.asm.dmb_ish()
+            em.asm.logic_rr(x, 2u32, R_T2, R_T0, R_T1, 0u32, 0u32)
+            emit_set_logic_flags(mut em, R_T2, bits)
+        }
+    }
+    .Continue
+}
+
+priv fn lower_lock_inc_dec(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    is_dec: bool,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if validate_mem(ins, ins.op(0u8).mem) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    let x = bits == 64u32
+    if is_dec {
+        em.asm.movn(x, R_T2, 0u32, 0u32)
+    } else {
+        em.asm.movz(x, R_T2, 1u32, 0u32)
+    }
+    em.asm.ldaddal(bits, R_T2, R_T0, R_ADDR)
+    em.asm.dmb_ish()
+    em.asm.movz(true, R_T1, 1u32, 0u32)
+    // `INC`/`DEC` preserve `CF`.
+    emit_add_sub_core(mut em, bits, is_dec, false, R_T0, R_T1, R_T2)
+    .Continue
+}
+
+priv fn lower_lock_neg(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if validate_mem(ins, ins.op(0u8).mem) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    let x = bits == 64u32
+    em.asm.ldr(bits, R_T0, R_ADDR, 0u32)
+    let retry = em.asm.pos()
+    em.asm.mov_rr(x, R_T2, R_T0)
+    em.asm.addsub_rr(x, true, false, R_T1, R_ZR, R_T0, 0u32)
+    em.asm.casal(bits, R_T0, R_T1, R_ADDR)
+    em.asm.addsub_rr(x, true, true, R_ZR, R_T0, R_T2, 0u32)
+    let failed = em.asm.bcond(a64_encode.NE)
+    em.asm.patch(failed, retry)
+    em.asm.dmb_ish()
+    em.asm.movz(true, R_T2, 0u32, 0u32)
+    emit_add_sub_core(mut em, bits, true, true, R_T2, R_T0, R_T1)
+    .Continue
+}
+
+priv fn lower_lock_not(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if validate_mem(ins, ins.op(0u8).mem) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    em.asm.movn(bits == 64u32, R_T1, 0u32, 0u32)
+    em.asm.ldeoral(bits, R_T1, R_T0, R_ADDR)
+    em.asm.dmb_ish()
+    .Continue
+}
+
+priv fn lower_cmpxchg16b(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 1u8 || ins.op(0u8).kind != .Mem {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let mem = ins.op(0u8).mem
+    if mem.size_bytes != 0u8 && mem.size_bytes != 16u8 {
+        return .Bailout(.UnsupportedWidth { bits: mem.size_bytes.to_u32() * 8u32 })
+    }
+    if validate_mem(ins, mem) is .Some(r) {
+        return .Bailout(r)
+    }
+    emit_eff_addr(mut em, mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+    // Intel SDM: `CMPXCHG16B` requires 16-byte alignment (`#GP(0)` otherwise).
+    emit_align_guard(mut em, R_ADDR, 16u64, ins.ip, done_count, .AlignmentGp)
+
+    // Expected = RDX:RAX (`R_T3:R_T2`), Desired = RCX:RBX (`R_T5:R_T4`).
+    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RAX.to_u8(), R_T2)
+    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RDX.to_u8(), R_T3)
+    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RBX.to_u8(), R_T4)
+    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RCX.to_u8(), R_T5)
+
+    let retry = em.asm.pos()
+    emit_ldaxp_x(mut em, R_T0, R_T1, R_ADDR)
+    em.asm.logic_rr(true, 2u32, R_TMP, R_T0, R_T2, 0u32, 0u32)
+    em.asm.logic_rr(true, 2u32, R_TMP2, R_T1, R_T3, 0u32, 0u32)
+    em.asm.logic_rr(true, 1u32, R_TMP, R_TMP, R_TMP2, 0u32, 0u32)
+    let mismatch = em.asm.cbnz(true, R_TMP)
+    emit_stlxp_x(mut em, R_TMP, R_T4, R_T5, R_ADDR)
+    let st_fail = em.asm.cbnz(false, R_TMP)
+    em.asm.patch(st_fail, retry)
+
+    // Success: full barrier + `ZF = 1` (other flags and `RDX:RAX` unchanged).
+    em.asm.dmb_ish()
+    em.asm.movz(false, R_TMP, 1u32, 0u32)
+    em.asm.str(8u32, R_TMP, R_CPU, O_ZF)
+    let done = em.asm.b()
+
+    // Mismatch: clear monitor, full barrier, `ZF = 0`, `RDX:RAX = old`.
+    em.asm.bind(mismatch)
+    em.asm.clrex()
+    em.asm.dmb_ish()
+    em.asm.str(8u32, R_ZR, R_CPU, O_ZF)
+    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RAX.to_u8(), R_T0)
+    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RDX.to_u8(), R_T1)
+    em.asm.bind(done)
+    .Continue
+}

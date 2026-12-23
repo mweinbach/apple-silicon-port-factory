@@ -1,0 +1,1039 @@
+/// Extended ARM64/NEON JIT emitters and W^X polymorphic indirect-branch inline
+/// caches built strictly over `x86_jit`'s AAPCS64 compiled-block ABI.
+///
+/// # Compiled-Block ABI (100% compatible with `x86_jit`)
+///
+/// - Signature: `fn(cpu: *mut x86_cpu.Cpu) -> u64` (callable via
+///   `x86_jit.exec_block`, `x86_jit.exec_block_with_buf`, or
+///   `port_guest_mem.call_fenced` / `call_plain`).
+/// - Pinned callee-saved registers: `x27` (`REG_BUDGET`, signed remaining
+///   instruction budget) and `x28` (`REG_CPU`, `cpu: *mut Cpu`), saved at
+///   prologue word 0 with `stp x27, x28, [sp, #-16]!` and restored with
+///   `ldp x27, x28, [sp], #16` on every exit path.
+/// - Untouched registers: `x18` (Darwin platform register), `x19..x26`,
+///   `x29`/`x30`, and `d8..d15` (`v8..v15`) are never modified.
+/// - Scratch registers: caller-saved `x0..x6`, `x9..x11`, `x17` (reserved for
+///   `a64_encode.Asm.add_imm`), and caller-saved `v0..v7`.
+/// - Chained entry: word 4 (`+16` bytes, `x86_jit.CHAIN_ENTRY_WORD_OFFSET`),
+///   identical to `x86_jit`, checking `x27 >= insn_count` before jumping to the
+///   block body so `x86_jit` blocks and `x86_jit_ext` blocks chain seamlessly
+///   and PIC `br host_entry` hits target `chain_entry_addr()` directly.
+/// - Runtime bailouts: return `x86_jit.EXIT_BAILOUT` (`0xFFFF_FFFF_FFFF_FFFF`)
+///   in `x0`, write the exact bailing instruction RIP to `cpu.rip`, write the
+///   remaining budget (charging only instructions completed before the bailing
+///   instruction) to `cpu.jx.budget`, and store `x86_jit.BlockExitReason.Bailout`
+///   (`6`) in `cpu.jx.target` before modifying any guest state or memory.
+/// - `AF` flag note: `x86_cpu.Cpu` stores `CF`, `ZF`, `SF`, `OF`, lazy `PF`
+///   (`pfv`), and `DF` (no `AF` storage field; `Cpu.rflags()` always reports
+///   `AF = 0`, matching `x86_interp` and `x86_jit`).
+namespace x86_jit_ext
+
+/// ABI version matching `x86_jit.ABI_VERSION`.
+pub const ABI_VERSION: u32 = x86_jit.ABI_VERSION
+
+/// Pinned ARM64 register holding `cpu: *mut x86_cpu.Cpu` (matches `x86_jit`).
+pub const REG_CPU: u32 = 28u32
+
+/// Pinned ARM64 register holding signed remaining instruction budget (matches `x86_jit`).
+pub const REG_BUDGET: u32 = 27u32
+
+// Caller-saved scratch GPRs (`x18`, `x19..x26`, `x29`, `x30` are never touched;
+// `x17` is reserved for `a64_encode.Asm.add_imm` when an offset exceeds 16 MiB).
+priv const R_T0: u32 = 0u32
+priv const R_T1: u32 = 1u32
+priv const R_T2: u32 = 2u32
+priv const R_T3: u32 = 3u32
+priv const R_T4: u32 = 4u32
+priv const R_T5: u32 = 5u32
+priv const R_ADDR: u32 = 6u32
+priv const R_TMP: u32 = 9u32
+priv const R_TMP2: u32 = 10u32
+priv const R_TMP3: u32 = 11u32
+priv const R_BUDGET: u32 = REG_BUDGET
+priv const R_CPU: u32 = REG_CPU
+priv const R_ZR: u32 = a64_encode.ZR
+priv const R_SP: u32 = a64_encode.SP
+
+// Caller-saved NEON/FP scratch registers (`v8..v15` / `d8..d15` are never touched).
+priv const V_T0: u32 = 0u32
+priv const V_T1: u32 = 1u32
+priv const V_T2: u32 = 2u32
+priv const V_T3: u32 = 3u32
+priv const V_T4: u32 = 4u32
+priv const V_T5: u32 = 5u32
+priv const V_T6: u32 = 6u32
+priv const V_T7: u32 = 7u32
+
+// Cached `x86_cpu.Cpu` byte offsets as `u32` (matches `x86_jit`).
+priv const O_RIP: u32 = x86_cpu.OFF_RIP.to_u32()
+priv const O_CF: u32 = x86_cpu.OFF_CF.to_u32()
+priv const O_ZF: u32 = x86_cpu.OFF_ZF.to_u32()
+priv const O_SF: u32 = x86_cpu.OFF_SF.to_u32()
+priv const O_OF: u32 = x86_cpu.OFF_OF.to_u32()
+priv const O_PFV: u32 = x86_cpu.OFF_PFV.to_u32()
+priv const O_BUDGET: u32 = x86_cpu.OFF_BUDGET.to_u32()
+priv const O_TARGET: u32 = x86_cpu.OFF_TARGET.to_u32()
+priv const O_MXCSR: u32 = x86_cpu.OFF_MXCSR.to_u32()
+priv const O_IC_TABLE: u32 = x86_cpu.OFF_IC_TABLE.to_u32()
+
+// Instruction prefix flags always rejected (LOCK is checked per-instruction).
+priv const UNSUPPORTED_NON_LOCK_FLAGS: u32 = x86_ir.InsnFlags.REP
+    | x86_ir.InsnFlags.REPNE
+    | x86_ir.InsnFlags.XACQUIRE
+    | x86_ir.InsnFlags.XRELEASE
+    | x86_ir.InsnFlags.BROADCAST
+    | x86_ir.InsnFlags.ZEROING
+    | x86_ir.InsnFlags.SUPPRESS_ALL_EXCEPTIONS
+    | x86_ir.InsnFlags.VEX
+    | x86_ir.InsnFlags.EVEX
+    | x86_ir.InsnFlags.XOP
+
+/// Classification of a deferred runtime bailout emitted by `x86_jit_ext`.
+/// All kinds exit using `x86_jit`'s standard `BlockExitReason.Bailout` (`6`)
+/// + `EXIT_BAILOUT` return contract so execution hands off cleanly to the
+/// interpreter (`x86_interp` / `x86_x87_sse`).
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtBailKind {
+    /// Non-default `MXCSR` control bits (`RC != 0`, `FTZ`, or `DAZ`) before a packed FP op.
+    MxcsrNonDefault
+    /// Misaligned 16-byte memory operand (`#GP`) on aligned SSE or `cmpxchg16b`.
+    AlignmentGp
+    /// Naturally misaligned 16/32/64-bit `LOCK` atomic handed off to striped-mutex interpreter.
+    UnalignedAtomic
+}
+
+/// Metadata for one deferred runtime bailout branch emitted inside a block.
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtBailSite {
+    pub branch_pos: u64
+    pub at_rip: u64
+    pub done_count: u32
+    pub kind: ExtBailKind
+}
+
+/// Lowering step returned by extended instruction emitters.
+@derive(Copy, Eq, Show)
+pub enum ExtLowerStep {
+    /// Non-terminator instruction lowered; block emission may continue.
+    Continue
+    /// Terminator instruction lowered (`jmp r/m64`, `call r/m64`, or `ret`).
+    Terminated { exit_reason: x86_jit.BlockExitReason, next_rip: u64, branch_target: u64 }
+    /// Instruction cannot be lowered safely; stop before it with `reason`.
+    Bailout(x86_jit.BailoutReason)
+}
+
+/// Compiled block accompanied by extended inline-cache and bailout metadata.
+@derive(Eq)
+pub struct CompiledExtBlock {
+    pub block: x86_jit.CompiledBlock
+    pub ic_sites: Vec<IcSiteDesc>
+    pub bail_kinds: Vec<ExtBailKind>
+}
+
+/// Result of attempting to compile an extended block with metadata.
+pub enum CompileExtOutcome {
+    Compiled(CompiledExtBlock)
+    Bailout { at_rip: u64, reason: x86_jit.BailoutReason }
+}
+
+/// Reusable ARM64 codegen emitter matching `x86_jit`'s exact ABI.
+///
+/// Callers can either compile standalone blocks via `compile_ext_block*` or
+/// construct an `ExtEmitter` over an existing `a64_encode.Asm` via
+/// `ExtEmitter.with_asm`, invoke `try_emit_insn`, and bind the recorded
+/// `bail_sites` to their own tail bailout handler.
+pub struct ExtEmitter {
+    pub asm: a64_encode.Asm
+    pub opts: x86_jit.JitOptions
+    pub entry_rip: u64
+    priv body_branch_pos: u64
+    priv chain_branch_pos: u64
+    priv body_pos: u64
+    priv epilogue_jumps: Vec<u64>
+    priv bail_sites: Vec<ExtBailSite>
+    priv links: Vec<x86_jit.BlockLink>
+    priv ic_sites: Vec<IcSiteDesc>
+    priv mxcsr_checked: bool
+}
+
+/// Create a fresh standalone `ExtEmitter` targeting `entry_rip` with `opts`.
+pub fn ExtEmitter.new(entry_rip: u64, opts: x86_jit.JitOptions) -> ExtEmitter {
+    ExtEmitter.with_asm(a64_encode.Asm.new(0u64, opts.max_words), entry_rip, opts)
+}
+
+/// Wrap an existing `a64_encode.Asm` buffer in an `ExtEmitter` so individual
+/// extended emitters can plug directly into an enclosing `x86_jit`-ABI block.
+pub fn ExtEmitter.with_asm(
+    move asm: a64_encode.Asm,
+    entry_rip: u64,
+    opts: x86_jit.JitOptions,
+) -> ExtEmitter {
+    ExtEmitter {
+        asm: move asm
+        opts
+        entry_rip
+        body_branch_pos: 0u64
+        chain_branch_pos: 0u64
+        body_pos: 0u64
+        epilogue_jumps: []
+        bail_sites: []
+        links: []
+        ic_sites: []
+        mxcsr_checked: false
+    }
+}
+
+/// Return a snapshot copy of the deferred runtime bailout sites recorded so far.
+pub fn ExtEmitter.bail_sites(em: ExtEmitter) -> Vec<ExtBailSite> {
+    let out: Vec<ExtBailSite> = Vec.with_capacity(em.bail_sites.len())
+    for s in em.bail_sites {
+        out.push(s)
+    }
+    out
+}
+
+/// Return `true` iff `em.asm` overflowed its capacity or branch reach.
+pub fn ExtEmitter.overflow(em: ExtEmitter) -> bool {
+    em.asm.overflow()
+}
+
+/// Attempt to emit a single decoded instruction into `em` without an inline
+/// cache site (indirect `jmp`/`call`/`ret` emit clean `x86_jit` dynamic exits).
+pub fn ExtEmitter.try_emit_insn(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    lower_one_ext_insn(mut em, ins, done_count, ins.ip, false, .None)
+}
+
+/// Attempt to emit a single decoded instruction into `em`, wiring an indirect
+/// `jmp r/m64`, `call r/m64`, or `ret` through `ic_site` when provided.
+pub fn ExtEmitter.try_emit_insn_with_ic(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+    ic_site: Option<IcSite>,
+) -> ExtLowerStep {
+    lower_one_ext_insn(mut em, ins, done_count, ins.ip, false, ic_site)
+}
+
+// ---------------------------------------------------------------------------
+// Public pure block compilers (`compile_ext_block*`, `compile_ext_insn`)
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `ins.mnemonic` (together with its `LOCK` prefix) belongs
+/// to one of `x86_jit_ext`'s supported emitter families.
+pub fn is_ext_mnemonic(ins: x86_ir.DecodedInsn) -> bool {
+    if is_atomic_mnemonic(ins) {
+        return true
+    }
+    if is_bit_cmov_mnemonic(ins) {
+        return true
+    }
+    if ins.is_lock() {
+        return false
+    }
+    if is_neon_sse_mnemonic(ins.mnemonic) {
+        return true
+    }
+    is_ic_cf_mnemonic(ins)
+}
+
+/// Compile the longest supported prefix of `insns` using `x86_jit`'s ABI and
+/// return full `CompileExtOutcome` metadata (optionally wiring a trailing
+/// indirect `jmp`/`call`/`ret` terminator to `ic_site`).
+pub fn compile_ext_block_with_ic_site(
+    insns: [x86_ir.DecodedInsn],
+    opts: x86_jit.JitOptions,
+    ic_site: Option<IcSite>,
+) -> CompileExtOutcome fails { x86_jit.JitError } {
+    if opts.max_insns == 0u32 || opts.max_words == 0u64 {
+        fail .InvalidOptions
+    }
+    if insns.is_empty() {
+        fail .EmptyBlock
+    }
+    if ic_site is .Some(site) {
+        if site.ways < IC_MIN_WAYS || site.ways > IC_MAX_WAYS {
+            fail .InvalidOptions
+        }
+    }
+
+    let entry_rip = insns[0u64].ip
+    let em = ExtEmitter.new(entry_rip, opts)
+    emit_prologue(mut em)
+
+    let count: u32 = 0u32
+    let guest_bytes: u32 = 0u32
+    let expected_rip = entry_rip
+    let terminated = false
+    let exit_reason: x86_jit.BlockExitReason = .Fallthrough
+    let next_rip = entry_rip
+    let branch_target: u64 = 0u64
+
+    let n = insns.len()
+    let i: u64 = 0u64
+    while i < n && count < opts.max_insns {
+        let ins = insns[i]
+        let step = lower_one_ext_insn(mut em, ins, count, expected_rip, count > 0u32, ic_site)
+        match step {
+            .Continue => {
+                let ilen = ins.len.to_u32()
+                if guest_bytes > std.u32.MAX - ilen {
+                    break
+                }
+                count += 1u32
+                guest_bytes += ilen
+                let nxt = ins.next_ip()
+                expected_rip = nxt
+                if nxt <= ins.ip {
+                    break
+                }
+            }
+            .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                let ilen = ins.len.to_u32()
+                if guest_bytes <= std.u32.MAX - ilen {
+                    guest_bytes += ilen
+                }
+                count += 1u32
+                terminated = true
+                exit_reason = er
+                next_rip = nr
+                branch_target = bt
+                break
+            }
+            .Bailout(reason) => {
+                if count == 0u32 {
+                    return .Bailout { at_rip: ins.ip, reason }
+                }
+                break
+            }
+        }
+        i += 1u64
+    }
+
+    if count == 0u32 {
+        return .Bailout { at_rip: entry_rip, reason: .InvalidInstruction }
+    }
+
+    if !terminated {
+        emit_sub_budget(mut em, count)
+        emit_static_exit(mut em, expected_rip, .Fallthrough, .Fallthrough)
+        exit_reason = .Fallthrough
+        next_rip = expected_rip
+        branch_target = 0u64
+    }
+
+    let bail_kinds: Vec<ExtBailKind> = Vec.with_capacity(em.bail_sites.len())
+    for s in em.bail_sites {
+        bail_kinds.push(s.kind)
+    }
+
+    emit_epilogue_and_patch(mut em, count)
+
+    if em.asm.overflow() {
+        fail .AssemblerOverflow
+    }
+    let words = em.asm.into_words()
+    if words.is_empty() || words.len() > (std.u32.MAX / 4u32).to_u64() {
+        fail .AssemblerOverflow
+    }
+    let host_bytes = (words.len() * 4u64).to_u32()
+
+    let block = x86_jit.CompiledBlock {
+        entry_rip
+        guest_bytes
+        host_addr: 0u64
+        host_bytes
+        insn_count: count
+        exit_reason
+        next_rip
+        branch_target
+        aot_words: move words
+        links: move em.links
+    }
+    .Compiled(CompiledExtBlock {
+        block: move block
+        ic_sites: move em.ic_sites
+        bail_kinds: move bail_kinds
+    })
+}
+
+/// Pure compiler returning a standard `x86_jit.CompileOutcome` (no inline cache).
+pub fn compile_ext_block_outcome(
+    insns: [x86_ir.DecodedInsn],
+    opts: x86_jit.JitOptions,
+) -> x86_jit.CompileOutcome fails { x86_jit.JitError } {
+    match move compile_ext_block_with_ic_site(insns, opts, .None)? {
+        .Compiled(ext) => .Compiled(move ext.block)
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+    }
+}
+
+/// Pure compiler returning a standard `x86_jit.CompiledBlock` or failing with
+/// `x86_jit.JitError.Bailout`.
+pub fn compile_ext_block(
+    insns: [x86_ir.DecodedInsn],
+    opts: x86_jit.JitOptions,
+) -> x86_jit.CompiledBlock fails { x86_jit.JitError } {
+    match move compile_ext_block_outcome(insns, opts)? {
+        .Compiled(block) => block
+        .Bailout { at_rip, reason } => fail .Bailout { at_rip, reason }
+    }
+}
+
+/// Compile a single extended instruction into a standalone `x86_jit.CompiledBlock`.
+pub fn compile_ext_insn(
+    ins: x86_ir.DecodedInsn,
+    opts: x86_jit.JitOptions,
+) -> x86_jit.CompiledBlock fails { x86_jit.JitError } {
+    let copy = x86_exec.clone_decoded_insn(ins)
+    compile_ext_block([move copy], opts)?
+}
+
+/// Emit `ext.block` into `arena` under strict W^X, returning its executable host address.
+pub fn emit_ext_block_to_arena(
+    mut ext: CompiledExtBlock,
+    mut arena: x86_exec.JitArena,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { x86_jit.JitError } {
+    x86_jit.emit_block_to_arena(mut ext.block, mut arena)?
+}
+
+// ---------------------------------------------------------------------------
+// Internal instruction dispatch & validation
+// ---------------------------------------------------------------------------
+
+priv fn check_ext_insn_common(ins: x86_ir.DecodedInsn) -> Option<x86_jit.BailoutReason> {
+    if !ins.is_valid() || ins.len == 0u8 {
+        return .Some(.InvalidInstruction)
+    }
+    if (ins.flags & UNSUPPORTED_NON_LOCK_FLAGS) != 0u32 {
+        return .Some(.UnsupportedPrefix { flags: ins.flags & UNSUPPORTED_NON_LOCK_FLAGS })
+    }
+    if ins.rounding_control != x86_ir.ROUNDING_NONE {
+        return .Some(.UnsupportedEncoding)
+    }
+    if ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+        return .Some(.UnsupportedOperand)
+    }
+    .None
+}
+
+priv fn lower_one_ext_insn(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+    expected_rip: u64,
+    check_contiguous: bool,
+    ic_site: Option<IcSite>,
+) -> ExtLowerStep {
+    if check_contiguous && ins.ip != expected_rip {
+        return .Bailout(.NonContiguousInsn { expected: expected_rip, actual: ins.ip })
+    }
+    if check_ext_insn_common(ins) is .Some(reason) {
+        return .Bailout(reason)
+    }
+    if try_lower_atomic(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_bit_cmov(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if ins.is_lock() {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if try_lower_neon_sse(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_ic_cf(mut em, ins, done_count, ic_site) is .Some(step) {
+        return step
+    }
+    .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })
+}
+
+// ---------------------------------------------------------------------------
+// Prologue, chain budget guard, exits, bailout stubs, and shared epilogue
+// ---------------------------------------------------------------------------
+
+priv fn emit_prologue(mut em: ExtEmitter) {
+    // +0x00 (word 0): save callee-saved (x27, x28), keeping sp 16-byte aligned.
+    em.asm.stp_pre(R_BUDGET, R_CPU, R_SP, -16i32)
+    // +0x04 (word 1): x28 = cpu: *mut Cpu.
+    em.asm.mov_rr(true, R_CPU, R_T0)
+    // +0x08 (word 2): x27 = cpu.jx.budget.
+    em.asm.ldr(64u32, R_BUDGET, R_CPU, O_BUDGET)
+    // +0x0C (word 3): public entry bypasses chain budget check.
+    em.body_branch_pos = em.asm.b()
+    // +0x10 (word 4 == x86_jit.CHAIN_ENTRY_WORD_OFFSET): chained entry checks budget.
+    em.chain_branch_pos = em.asm.b()
+    em.body_pos = em.asm.pos()
+    em.asm.bind(em.body_branch_pos)
+}
+
+priv fn emit_sub_budget(mut em: ExtEmitter, done_count: u32) {
+    if done_count == 0u32 {
+        return
+    }
+    em.asm.add_imm(true, R_BUDGET, R_BUDGET, -(done_count.to_i64()))
+}
+
+priv fn emit_static_exit(
+    mut em: ExtEmitter,
+    target_rip: u64,
+    reason: x86_jit.BlockExitReason,
+    kind: x86_jit.LinkKind,
+) {
+    if em.opts.emit_chain_slots && !em.asm.overflow() {
+        let slot_pos = em.asm.pos()
+        em.asm.emit(x86_jit.A64_NOP)
+        if !em.asm.overflow() && slot_pos <= std.u32.MAX.to_u64() {
+            em.links.push(x86_jit.BlockLink {
+                word_offset: slot_pos.to_u32()
+                kind
+                target_rip
+                patched_host_addr: 0u64
+            })
+        }
+    }
+    em.asm.mov_imm(true, R_T0, target_rip)
+    em.asm.movz(false, R_T1, reason.to_u64().to_u32(), 0u32)
+    let j = em.asm.b()
+    em.epilogue_jumps.push(j)
+}
+
+priv fn emit_dynamic_exit(mut em: ExtEmitter, reason: x86_jit.BlockExitReason) {
+    em.asm.movz(false, R_T1, reason.to_u64().to_u32(), 0u32)
+    let j = em.asm.b()
+    em.epilogue_jumps.push(j)
+}
+
+priv fn emit_epilogue_and_patch(mut em: ExtEmitter, insn_count: u32) {
+    // Chained entry: branch to `body` iff `x27 >= insn_count` (signed).
+    em.asm.bind(em.chain_branch_pos)
+    em.asm.mov_imm(true, R_TMP, insn_count.to_u64())
+    em.asm.addsub_rr(true, true, true, R_ZR, R_BUDGET, R_TMP, 0u32)
+    let ok = em.asm.bcond(a64_encode.GE)
+    em.asm.patch(ok, em.body_pos)
+    em.asm.mov_imm(true, R_T0, em.entry_rip)
+    em.asm.movz(false, R_T1, x86_jit.BlockExitReason.Fallthrough.to_u64().to_u32(), 0u32)
+
+    // Shared normal epilogue (`x0` = next_rip, `w1` = BlockExitReason 0..=5).
+    let epi_pos = em.asm.pos()
+    for j in em.epilogue_jumps {
+        em.asm.patch(j, epi_pos)
+    }
+    em.asm.str(64u32, R_T0, R_CPU, O_RIP)
+    em.asm.str(64u32, R_BUDGET, R_CPU, O_BUDGET)
+    em.asm.str(64u32, R_T1, R_CPU, O_TARGET)
+    em.asm.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
+    em.asm.ret()
+
+    // Deferred runtime bailout stubs.
+    if !em.bail_sites.is_empty() {
+        let bail_epi_jumps: Vec<u64> = []
+        for site in em.bail_sites {
+            em.asm.bind(site.branch_pos)
+            emit_sub_budget(mut em, site.done_count)
+            em.asm.mov_imm(true, R_TMP, site.at_rip)
+            let bj = em.asm.b()
+            bail_epi_jumps.push(bj)
+        }
+        let bail_epi = em.asm.pos()
+        for bj in bail_epi_jumps {
+            em.asm.patch(bj, bail_epi)
+        }
+        em.asm.str(64u32, R_TMP, R_CPU, O_RIP)
+        em.asm.str(64u32, R_BUDGET, R_CPU, O_BUDGET)
+        em.asm.movz(false, R_T1, x86_jit.BlockExitReason.Bailout.to_u64().to_u32(), 0u32)
+        em.asm.str(64u32, R_T1, R_CPU, O_TARGET)
+        em.asm.movn(true, R_T0, 0u32, 0u32) // EXIT_BAILOUT = 0xFFFF_FFFF_FFFF_FFFF
+        em.asm.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
+        em.asm.ret()
+    }
+}
+
+/// Guard that `MXCSR` has RN-even rounding and `DAZ == 0 && FTZ == 0` once per block.
+/// Bails out cleanly before touching memory or destination registers otherwise.
+priv fn emit_mxcsr_default_guard(mut em: ExtEmitter, at_rip: u64, done_count: u32) {
+    if em.mxcsr_checked {
+        return
+    }
+    em.asm.ldr(32u32, R_TMP, R_CPU, O_MXCSR)
+    em.asm.movz(false, R_TMP2, x86_cpu.MXCSR_CTRL_MASK, 0u32)
+    em.asm.logic_rr(false, 3u32, R_ZR, R_TMP, R_TMP2, 0u32, 0u32)
+    let fail_br = em.asm.bcond(a64_encode.NE)
+    em.bail_sites.push(ExtBailSite {
+        branch_pos: fail_br
+        at_rip
+        done_count
+        kind: .MxcsrNonDefault
+    })
+    em.mxcsr_checked = true
+}
+
+/// Emit `tst addr, #(align - 1); b.ne bail` for power-of-two `align > 1`.
+/// Clobbers `NZCV` (and `R_TMP` only if `align - 1` is not a logical immediate).
+priv fn emit_align_guard(
+    mut em: ExtEmitter,
+    addr: u32,
+    align: u64,
+    at_rip: u64,
+    done_count: u32,
+    kind: ExtBailKind,
+) {
+    if align <= 1u64 {
+        return
+    }
+    emit_logic_imm(mut em, true, 3u32, R_ZR, addr, align - 1u64, R_TMP)
+    let fail_br = em.asm.bcond(a64_encode.NE)
+    em.bail_sites.push(ExtBailSite { branch_pos: fail_br, at_rip, done_count, kind })
+}
+
+// ---------------------------------------------------------------------------
+// Shared ARM64 lowering helpers (matching `x86_jit/emit.blood` conventions)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_scalar_width(bits: u32) -> bool {
+    bits == 8u32 || bits == 16u32 || bits == 32u32 || bits == 64u32
+}
+
+priv fn gpr_off(idx: u8) -> u32 {
+    (x86_cpu.OFF_GPR + idx.to_u64() * 8u64).to_u32()
+}
+
+priv fn xmm_off(idx: u8) -> u32 {
+    (x86_cpu.OFF_XMM + idx.to_u64() * 16u64).to_u32()
+}
+
+priv fn last_bits_off(idx: u8) -> u32 {
+    (x86_cpu.OFF_LAST_BITS + idx.to_u64()).to_u32()
+}
+
+priv fn validate_mem(ins: x86_ir.DecodedInsn, mem: x86_ir.MemOp) -> Option<x86_jit.BailoutReason> {
+    if mem.seg == .GS || mem.seg == .FS {
+        return .Some(.UnsupportedSegment { seg: mem.seg })
+    }
+    if ins.addr_size_bits != 64u8 && ins.addr_size_bits != 32u8 {
+        return .Some(.UnsupportedAddressMode)
+    }
+    if mem.scale != 0u8 && mem.scale != 1u8 && mem.scale != 2u8 && mem.scale != 4u8 && mem.scale != 8u8 {
+        return .Some(.UnsupportedAddressMode)
+    }
+    if !mem.base.is_none() && mem.base != .RIP && mem.base != .EIP {
+        if !mem.base.is_gpr() {
+            return .Some(.UnsupportedAddressMode)
+        }
+        let bw = mem.base.bit_width()
+        if bw != 32u16 && bw != 64u16 {
+            return .Some(.UnsupportedAddressMode)
+        }
+    }
+    if !mem.index.is_none() {
+        if !mem.index.is_gpr() {
+            return .Some(.UnsupportedAddressMode)
+        }
+        let iw = mem.index.bit_width()
+        if iw != 32u16 && iw != 64u16 {
+            return .Some(.UnsupportedAddressMode)
+        }
+    }
+    .None
+}
+
+priv fn validate_int_op(
+    ins: x86_ir.DecodedInsn,
+    index: u8,
+    allow_mem: bool,
+    allow_imm: bool,
+) -> Option<x86_jit.BailoutReason> {
+    let op = ins.op(index)
+    match op.kind {
+        .Reg => if op.reg.is_gpr() { .None } else { .Some(.UnsupportedOperand) }
+        .Mem => if allow_mem { validate_mem(ins, op.mem) } else { .Some(.UnsupportedOperand) }
+        .Imm => if allow_imm { .None } else { .Some(.UnsupportedOperand) }
+        _ => .Some(.UnsupportedOperand)
+    }
+}
+
+priv fn eval_imm(op: x86_ir.Operand, dst_bits: u32) -> u64 {
+    let w = op.width_bits.to_u32()
+    let raw = if w != 0u32 && w < dst_bits {
+        x86_interp.sign_extend(op.imm, w)
+    } else {
+        op.imm
+    }
+    raw & x86_interp.width_mask(dst_bits)
+}
+
+priv fn emit_logic_imm(mut em: ExtEmitter, x: bool, opc: u32, d: u32, n: u32, imm: u64, scratch: u32) {
+    if a64_encode.enc_logic_imm(imm, x) is .Some(enc) {
+        em.asm.logic_ri(x, opc, d, n, enc)
+    } else {
+        em.asm.mov_imm(x, scratch, imm)
+        em.asm.logic_rr(x, opc, d, n, scratch, 0u32, 0u32)
+    }
+}
+
+/// Private ARM64 `MVN d, m` (`ORN d, xzr/wzr, m`) encoding helper.
+@overflow(wrap)
+priv fn emit_mvn(mut em: ExtEmitter, x: bool, d: u32, m: u32) {
+    let sf_bit: u32 = if x { 1u32 << 31 } else { 0u32 }
+    em.asm.emit(0x2A20_03E0u32 | sf_bit | (m << 16) | d)
+}
+
+priv fn emit_zext(mut em: ExtEmitter, r: u32, bits: u32) {
+    match bits {
+        8u32 => em.asm.ubfm(true, r, r, 0u32, 7u32)
+        16u32 => em.asm.ubfm(true, r, r, 0u32, 15u32)
+        32u32 => em.asm.mov_rr(false, r, r)
+        _ => {}
+    }
+}
+
+priv fn emit_load_gpr(mut em: ExtEmitter, r: x86_ir.Reg, dst: u32) {
+    let off = gpr_off(r.index())
+    match r.bit_width() {
+        8u16 => {
+            let byte_off = if r.is_high8() { off + 1u32 } else { off }
+            em.asm.ldr(8u32, dst, R_CPU, byte_off)
+        }
+        16u16 => em.asm.ldr(16u32, dst, R_CPU, off)
+        32u16 => em.asm.ldr(32u32, dst, R_CPU, off)
+        _ => em.asm.ldr(64u32, dst, R_CPU, off)
+    }
+}
+
+priv fn emit_load_gpr64_idx(mut em: ExtEmitter, idx: u8, dst: u32) {
+    em.asm.ldr(64u32, dst, R_CPU, gpr_off(idx))
+}
+
+priv fn emit_store_gpr64_idx(mut em: ExtEmitter, idx: u8, src: u32) {
+    em.asm.str(64u32, src, R_CPU, gpr_off(idx))
+    if em.opts.track_last_bits {
+        em.asm.movz(false, R_TMP3, 64u32, 0u32)
+        em.asm.str(8u32, R_TMP3, R_CPU, last_bits_off(idx))
+    }
+}
+
+/// Store `src` into guest GPR `r`, zero-extending 32-bit writes to 64 bits,
+/// preserving untouched bytes on 8/16-bit writes, and matching `Cpu.last_bits`.
+/// Clobbers `R_TMP3` (caller must not pass `R_TMP3` as `src`).
+priv fn emit_store_gpr(mut em: ExtEmitter, r: x86_ir.Reg, src: u32) {
+    let idx = r.index()
+    let off = gpr_off(idx)
+    let bits = r.bit_width()
+    let hi8 = r.is_high8()
+    match bits {
+        8u16 => {
+            let byte_off = if hi8 { off + 1u32 } else { off }
+            em.asm.str(8u32, src, R_CPU, byte_off)
+        }
+        16u16 => em.asm.str(16u32, src, R_CPU, off)
+        32u16 => {
+            em.asm.mov_rr(false, R_TMP3, src)
+            em.asm.str(64u32, R_TMP3, R_CPU, off)
+        }
+        _ => em.asm.str(64u32, src, R_CPU, off)
+    }
+    if em.opts.track_last_bits {
+        let lb: u32 = if bits == 8u16 && !hi8 {
+            8u32
+        } else if bits == 16u16 {
+            16u32
+        } else {
+            64u32
+        }
+        em.asm.movz(false, R_TMP3, lb, 0u32)
+        em.asm.str(8u32, R_TMP3, R_CPU, last_bits_off(idx))
+    }
+}
+
+priv fn emit_eff_addr(
+    mut em: ExtEmitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    dst: u32,
+) {
+    let is_a32 = addr_size_bits == 32u8
+    em.asm.mov_imm(true, dst, mem.disp.cast_unsigned())
+    if !mem.base.is_none() {
+        if mem.base == .RIP {
+            em.asm.mov_imm(true, R_TMP, next_ip)
+            em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+        } else if mem.base == .EIP {
+            em.asm.mov_imm(false, R_TMP, next_ip & 0xFFFF_FFFFu64)
+            em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+            is_a32 = true
+        } else {
+            if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
+                is_a32 = true
+            }
+            emit_load_gpr(mut em, mem.base, R_TMP)
+            em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+        }
+    }
+    if !mem.index.is_none() {
+        if mem.index.is_gpr() && mem.index.bit_width() == 32u16 {
+            is_a32 = true
+        }
+        emit_load_gpr(mut em, mem.index, R_TMP)
+        let shift: u32 = match mem.scale {
+            2u8 => 1u32
+            4u8 => 2u32
+            8u8 => 3u32
+            _ => 0u32
+        }
+        em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, shift)
+    }
+    if is_a32 {
+        em.asm.mov_rr(false, dst, dst)
+    }
+}
+
+priv fn emit_load_mem(mut em: ExtEmitter, addr: u32, bits: u32, dst: u32) {
+    if !em.opts.tso {
+        em.asm.ldr(bits, dst, addr, 0u32)
+        return
+    }
+    if bits == 8u32 {
+        em.asm.ldapr(8u32, dst, addr)
+        return
+    }
+    let mask = ((bits / 8u32) - 1u32).to_u64()
+    emit_logic_imm(mut em, true, 3u32, R_ZR, addr, mask, R_TMP)
+    let unal = em.asm.bcond(a64_encode.NE)
+    em.asm.ldapr(bits, dst, addr)
+    let done = em.asm.b()
+    em.asm.bind(unal)
+    em.asm.ldr(bits, dst, addr, 0u32)
+    em.asm.dmb_ishld()
+    em.asm.bind(done)
+}
+
+priv fn emit_store_mem(mut em: ExtEmitter, addr: u32, bits: u32, src: u32) {
+    if !em.opts.tso {
+        em.asm.str(bits, src, addr, 0u32)
+        return
+    }
+    if bits == 8u32 {
+        em.asm.stlr(8u32, src, addr)
+        return
+    }
+    let mask = ((bits / 8u32) - 1u32).to_u64()
+    emit_logic_imm(mut em, true, 3u32, R_ZR, addr, mask, R_TMP)
+    let unal = em.asm.bcond(a64_encode.NE)
+    em.asm.stlr(bits, src, addr)
+    let done = em.asm.b()
+    em.asm.bind(unal)
+    em.asm.dmb_ish()
+    em.asm.str(bits, src, addr, 0u32)
+    em.asm.bind(done)
+}
+
+priv fn emit_load_mem128(mut em: ExtEmitter, addr: u32, vd: u32) {
+    em.asm.ldr_v(128u32, vd, addr, 0u32)
+    if em.opts.tso {
+        em.asm.dmb_ishld()
+    }
+}
+
+priv fn emit_store_mem128(mut em: ExtEmitter, addr: u32, vs: u32) {
+    if em.opts.tso {
+        em.asm.dmb_ish()
+    }
+    em.asm.str_v(128u32, vs, addr, 0u32)
+}
+
+priv fn emit_read_int_op(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    index: u8,
+    bits: u32,
+    dst: u32,
+) {
+    let op = ins.op(index)
+    match op.kind {
+        .Reg => {
+            emit_load_gpr(mut em, op.reg, dst)
+            emit_zext(mut em, dst, bits)
+        }
+        .Mem => {
+            emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+            emit_load_mem(mut em, R_ADDR, bits, dst)
+        }
+        .Imm | .NearBranch | .FarBranch => {
+            em.asm.mov_imm(true, dst, eval_imm(op, bits))
+        }
+        .None => em.asm.movz(true, dst, 0u32, 0u32)
+    }
+}
+
+priv fn emit_write_int_op(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    index: u8,
+    bits: u32,
+    src: u32,
+) {
+    let op = ins.op(index)
+    match op.kind {
+        .Reg => emit_store_gpr(mut em, op.reg, src)
+        .Mem => {
+            emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+            emit_store_mem(mut em, R_ADDR, bits, src)
+        }
+        _ => {}
+    }
+}
+
+priv fn store_op0_reuse_addr(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, bits: u32, src: u32) {
+    let op0 = ins.op(0u8)
+    if op0.kind == .Mem {
+        emit_store_mem(mut em, R_ADDR, bits, src)
+    } else if op0.kind == .Reg {
+        emit_store_gpr(mut em, op0.reg, src)
+    }
+}
+
+priv fn emit_store_nzcv_flags(mut em: ExtEmitter, res_reg: u32, write_cf: bool, invert_c: bool) {
+    if write_cf {
+        let cf_cc = if invert_c { a64_encode.LO } else { a64_encode.HS }
+        em.asm.cset(R_TMP, cf_cc)
+        em.asm.str(8u32, R_TMP, R_CPU, O_CF)
+    }
+    em.asm.cset(R_TMP, a64_encode.EQ)
+    em.asm.str(8u32, R_TMP, R_CPU, O_ZF)
+    em.asm.cset(R_TMP, a64_encode.MI)
+    em.asm.str(8u32, R_TMP, R_CPU, O_SF)
+    em.asm.cset(R_TMP, a64_encode.VS)
+    em.asm.str(8u32, R_TMP, R_CPU, O_OF)
+    em.asm.str(8u32, res_reg, R_CPU, O_PFV)
+}
+
+/// Compute `a +/- b` at `bits` (8/16/32/64) and materialize `ZF/SF/OF/PFV` (and
+/// `CF` when `write_cf`). Does not modify `a_reg` or `b_reg` unless aliased with
+/// `res_reg`; for 8/16-bit uses `R_T3`, `R_T4`, `R_T5` as scratch.
+priv fn emit_add_sub_core(
+    mut em: ExtEmitter,
+    bits: u32,
+    is_sub: bool,
+    write_cf: bool,
+    a_reg: u32,
+    b_reg: u32,
+    res_reg: u32,
+) {
+    if bits == 8u32 || bits == 16u32 {
+        let sh = 32u32 - bits
+        em.asm.lsl_i(false, R_T3, a_reg, sh)
+        em.asm.lsl_i(false, R_T4, b_reg, sh)
+        em.asm.addsub_rr(false, is_sub, true, R_T5, R_T3, R_T4, 0u32)
+        em.asm.lsr_i(false, res_reg, R_T5, sh)
+        emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub)
+    } else {
+        em.asm.addsub_rr(bits == 64u32, is_sub, true, res_reg, a_reg, b_reg, 0u32)
+        emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub)
+    }
+}
+
+priv fn emit_set_szp(mut em: ExtEmitter, res_reg: u32, bits: u32) {
+    if bits == 8u32 {
+        em.asm.lsl_i(false, R_TMP, res_reg, 24u32)
+        em.asm.logic_rr(false, 3u32, R_ZR, R_TMP, R_TMP, 0u32, 0u32)
+    } else if bits == 16u32 {
+        em.asm.lsl_i(false, R_TMP, res_reg, 16u32)
+        em.asm.logic_rr(false, 3u32, R_ZR, R_TMP, R_TMP, 0u32, 0u32)
+    } else {
+        let x = bits == 64u32
+        em.asm.logic_rr(x, 3u32, R_ZR, res_reg, res_reg, 0u32, 0u32)
+    }
+    em.asm.cset(R_TMP, a64_encode.EQ)
+    em.asm.str(8u32, R_TMP, R_CPU, O_ZF)
+    em.asm.cset(R_TMP, a64_encode.MI)
+    em.asm.str(8u32, R_TMP, R_CPU, O_SF)
+    em.asm.str(8u32, res_reg, R_CPU, O_PFV)
+}
+
+priv fn emit_set_logic_flags(mut em: ExtEmitter, res_reg: u32, bits: u32) {
+    em.asm.str(8u32, R_ZR, R_CPU, O_CF)
+    em.asm.str(8u32, R_ZR, R_CPU, O_OF)
+    emit_set_szp(mut em, res_reg, bits)
+}
+
+priv fn emit_eval_cond(mut em: ExtEmitter, cc: x86_ir.CondCode, dst: u32) {
+    match cc {
+        .O => em.asm.ldr(8u32, dst, R_CPU, O_OF)
+        .NO => {
+            em.asm.ldr(8u32, dst, R_CPU, O_OF)
+            emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+        }
+        .B => em.asm.ldr(8u32, dst, R_CPU, O_CF)
+        .AE => {
+            em.asm.ldr(8u32, dst, R_CPU, O_CF)
+            emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+        }
+        .E => em.asm.ldr(8u32, dst, R_CPU, O_ZF)
+        .NE => {
+            em.asm.ldr(8u32, dst, R_CPU, O_ZF)
+            emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+        }
+        .BE => {
+            em.asm.ldr(8u32, dst, R_CPU, O_CF)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_ZF)
+            em.asm.logic_rr(false, 1u32, dst, dst, R_TMP, 0u32, 0u32)
+        }
+        .A => {
+            em.asm.ldr(8u32, dst, R_CPU, O_CF)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_ZF)
+            em.asm.logic_rr(false, 1u32, dst, dst, R_TMP, 0u32, 0u32)
+            emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+        }
+        .S => em.asm.ldr(8u32, dst, R_CPU, O_SF)
+        .NS => {
+            em.asm.ldr(8u32, dst, R_CPU, O_SF)
+            emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+        }
+        .P => emit_eval_parity(mut em, dst, true)
+        .NP => emit_eval_parity(mut em, dst, false)
+        .L => {
+            em.asm.ldr(8u32, dst, R_CPU, O_SF)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_OF)
+            em.asm.logic_rr(false, 2u32, dst, dst, R_TMP, 0u32, 0u32)
+        }
+        .GE => {
+            em.asm.ldr(8u32, dst, R_CPU, O_SF)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_OF)
+            em.asm.logic_rr(false, 2u32, dst, dst, R_TMP, 0u32, 0u32)
+            emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+        }
+        .LE => {
+            em.asm.ldr(8u32, dst, R_CPU, O_SF)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_OF)
+            em.asm.logic_rr(false, 2u32, dst, dst, R_TMP, 0u32, 0u32)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_ZF)
+            em.asm.logic_rr(false, 1u32, dst, dst, R_TMP, 0u32, 0u32)
+        }
+        .G => {
+            em.asm.ldr(8u32, dst, R_CPU, O_SF)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_OF)
+            em.asm.logic_rr(false, 2u32, dst, dst, R_TMP, 0u32, 0u32)
+            em.asm.ldr(8u32, R_TMP, R_CPU, O_ZF)
+            em.asm.logic_rr(false, 1u32, dst, dst, R_TMP, 0u32, 0u32)
+            emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+        }
+        .None => em.asm.movz(false, dst, 0u32, 0u32)
+    }
+}
+
+priv fn emit_eval_parity(mut em: ExtEmitter, dst: u32, even: bool) {
+    em.asm.ldr(8u32, dst, R_CPU, O_PFV)
+    em.asm.logic_rr(false, 2u32, dst, dst, dst, 1u32, 4u32)
+    em.asm.logic_rr(false, 2u32, dst, dst, dst, 1u32, 2u32)
+    em.asm.logic_rr(false, 2u32, dst, dst, dst, 1u32, 1u32)
+    if even {
+        emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+    }
+    em.asm.ubfx(dst, dst, 0u32, 1u32)
+}

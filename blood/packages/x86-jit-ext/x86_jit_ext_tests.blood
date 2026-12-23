@@ -1,0 +1,1193 @@
+/// Pure codegen, encoding-word, and live `MAP_JIT` parity tests for `x86_jit_ext`.
+///
+/// Pure tests run without `MAP_JIT` and verify ABI constants, error paths,
+/// `LDAXP`/`STLXP`/`CLREX` and `CMOVcc` unconditional-load encodings, bailout
+/// classifications, and `is_ext_mnemonic` coverage. Live execution tests assert
+/// `port_guest_mem.jit_probe_writable()` whenever `X86_JIT_EXT_REQUIRE_JIT` is
+/// set to a non-empty value other than `"0"`, compare every emitted instruction
+/// family bit-for-bit against `x86_x87_sse` and `x86_interp`, verify zero writes
+/// to executable `MAP_JIT` pages during PIC updates, verify AAPCS64 callee-saved
+/// preservation, and assert zero changes to `port_guest_mem` fast TLS slots.
+namespace x86_jit_ext
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct TlsSnap {
+    slots: [u64; 16]
+}
+
+priv fn snap_tls() -> TlsSnap needs { port_guest_mem.GuestMemSys } {
+    let s: [u64; 16] = [0u64; 16]
+    let i: u32 = 0u32
+    while i < 16u32 {
+        s[i.to_u64()] = port_guest_mem.GuestMemSys.tls_get(i)
+        i += 1u32
+    }
+    TlsSnap { slots: s }
+}
+
+priv fn assert_tls_eq(before: TlsSnap) needs { port_guest_mem.GuestMemSys } {
+    let after = snap_tls()
+    for i in 0u64..16u64 {
+        assert after.slots[i] == before.slots[i]
+    }
+}
+
+priv fn ensure_jit_or_skip() -> bool needs { port_guest_mem.GuestMemSys, std.sys.Env, std.r#test.Asserts } {
+    let required = std.sys.Env.var_non_empty("X86_JIT_EXT_REQUIRE_JIT") is .Some(v) && v != "0"
+    if port_guest_mem.jit_probe_writable() {
+        return true
+    }
+    if required {
+        std.r#test.fail_msg("X86_JIT_EXT_REQUIRE_JIT is set, but port_guest_mem.jit_probe_writable() returned false")
+    }
+    false
+}
+
+priv fn alloc_rw_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps < 4096u64 { 4096u64 } else { ps }
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn make_insn(
+    ip: u64,
+    len: u8,
+    mnemonic: x86_ir.Mnemonic,
+    op_count: u8,
+    o0: x86_ir.Operand,
+    o1: x86_ir.Operand,
+    o2: x86_ir.Operand,
+    flags: u32,
+    op_size_bits: u16,
+) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip
+        len
+        mnemonic
+        op_count
+        ops: [o0, o1, o2, x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow: .Next
+        cond: .None
+        flags
+        op_size_bits
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+}
+
+priv fn mem_base_disp(base: x86_ir.Reg, disp: i64, size_bytes: u8) -> x86_ir.Operand {
+    x86_ir.Operand.mem(x86_ir.MemOp {
+        disp
+        base
+        index: .None
+        scale: 0u8
+        seg: .None
+        size_bytes
+    })
+}
+
+priv fn ins0(mn: x86_ir.Mnemonic, flags: u32, ip: u64) -> x86_ir.DecodedInsn {
+    let n = x86_ir.Operand.none()
+    make_insn(ip, 4u8, mn, 0u8, n, n, n, flags, 64u16)
+}
+
+priv fn ins1(mn: x86_ir.Mnemonic, o0: x86_ir.Operand, flags: u32, osz: u16, ip: u64) -> x86_ir.DecodedInsn {
+    let n = x86_ir.Operand.none()
+    make_insn(ip, 4u8, mn, 1u8, o0, n, n, flags, osz)
+}
+
+priv fn ins2(mn: x86_ir.Mnemonic, o0: x86_ir.Operand, o1: x86_ir.Operand, flags: u32, osz: u16, ip: u64) -> x86_ir.DecodedInsn {
+    make_insn(ip, 4u8, mn, 2u8, o0, o1, x86_ir.Operand.none(), flags, osz)
+}
+
+priv fn ins3(mn: x86_ir.Mnemonic, o0: x86_ir.Operand, o1: x86_ir.Operand, o2: x86_ir.Operand, flags: u32, osz: u16, ip: u64) -> x86_ir.DecodedInsn {
+    make_insn(ip, 5u8, mn, 3u8, o0, o1, o2, flags, osz)
+}
+
+priv fn seed_cpu() -> x86_cpu.Cpu {
+    let c = x86_cpu.Cpu.new()
+    c.gpr[0u64] = 0x1122_3344_5566_7788u64
+    c.gpr[1u64] = 0x99AA_BBCC_DDEE_FF01u64
+    c.gpr[2u64] = 0x0123_4567_89AB_CDEFu64
+    c.gpr[3u64] = 0xFEDC_BA98_7654_3210u64
+    c.gpr[5u64] = 0xAAAA_5555_1234_5678u64
+    c.gpr[6u64] = 0x00FF_00FF_8001_7FFEu64
+    c.gpr[8u64] = 0x1357_9BDF_2468_ACE0u64
+    c.cf = true
+    c.zf = false
+    c.sf = true
+    c.of = true
+    c.set_pf(true)
+    c
+}
+
+priv fn assert_cpu_eq(a: x86_cpu.Cpu, b: x86_cpu.Cpu, check_rip: bool) {
+    if check_rip {
+        assert a.rip == b.rip
+    }
+    for i in 0u64..16u64 {
+        assert a.gpr[i] == b.gpr[i]
+        assert a.last_bits[i] == b.last_bits[i]
+    }
+    for i in 0u64..32u64 {
+        assert a.xmm[i] == b.xmm[i]
+        assert a.ymm_hi[i] == b.ymm_hi[i]
+    }
+    assert a.cf == b.cf
+    assert a.zf == b.zf
+    assert a.sf == b.sf
+    assert a.of == b.of
+    assert a.pf() == b.pf()
+    assert a.df == b.df
+    assert a.mxcsr() == b.mxcsr()
+}
+
+priv fn run_single_ext(
+    mut arena: x86_exec.JitArena,
+    cpu_buf: u64,
+    ins: x86_ir.DecodedInsn,
+    opts: x86_jit.JitOptions,
+    mut cpu: x86_cpu.Cpu,
+    budget: u64,
+) -> x86_jit.BlockExecResult needs { port_guest_mem.GuestMemSys } fails { x86_jit.JitError } {
+    let blk = compile_ext_insn(ins, opts)?
+    let _ = x86_jit.emit_block_to_arena(mut blk, mut arena)?
+    x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, budget)?
+}
+
+priv fn assert_sse_parity(
+    mut arena: x86_exec.JitArena,
+    cpu_buf: u64,
+    data_pg: u64,
+    init_mem: [u8; 64],
+    ins: x86_ir.DecodedInsn,
+    init_cpu: x86_cpu.Cpu,
+) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_jit.JitError } {
+    port_guest_mem.write_from(data_pg, init_mem)?
+    let icpu = x86_exec.clone_cpu(init_cpu)
+    icpu.rip = ins.ip
+    icpu.gpr[x86_cpu.GPR_RDI] = data_pg
+    let ires = x86_x87_sse.step_sse_vec(mut icpu, ins)
+    let imem: [u8; 64] = [0u8; 64]
+    port_guest_mem.read_into(data_pg, mut imem)?
+
+    port_guest_mem.write_from(data_pg, init_mem)?
+    let jcpu = x86_exec.clone_cpu(init_cpu)
+    jcpu.rip = ins.ip
+    jcpu.gpr[x86_cpu.GPR_RDI] = data_pg
+    let jres = run_single_ext(mut arena, cpu_buf, ins, x86_jit.JitOptions.default(), mut jcpu, 16u64)?
+    let jmem: [u8; 64] = [0u8; 64]
+    port_guest_mem.read_into(data_pg, mut jmem)?
+
+    match ires {
+        .Handled => {
+            assert jres.reason == .Fallthrough
+            assert jres.next_rip == ins.next_ip()
+            assert jres.insns_executed == 1u64
+            assert_cpu_eq(jcpu, icpu, false)
+            assert jmem == imem
+        }
+        .Fault(.Alignment) => {
+            assert jres.reason == .Bailout
+            assert jres.raw_x0 == x86_jit.EXIT_BAILOUT
+            assert jcpu.rip == ins.ip
+            assert jres.insns_executed == 0u64
+            assert_cpu_eq(jcpu, icpu, true)
+            assert jmem == init_mem
+        }
+        _ => std.r#test.fail_msg("unexpected x86_x87_sse result in parity test")
+    }
+}
+
+priv fn assert_interp_parity(
+    mut arena: x86_exec.JitArena,
+    cpu_buf: u64,
+    data_pg: u64,
+    init_mem: [u8; 64],
+    ins: x86_ir.DecodedInsn,
+    init_cpu: x86_cpu.Cpu,
+) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_jit.JitError } {
+    port_guest_mem.write_from(data_pg, init_mem)?
+    let icpu = x86_exec.clone_cpu(init_cpu)
+    icpu.rip = ins.ip
+    icpu.gpr[x86_cpu.GPR_RDI] = data_pg
+    let ctx = x86_interp.InterpCtx.default()
+    let istop = x86_interp.step(mut icpu, ins, ctx)?
+    assert istop == .Step
+    let imem: [u8; 64] = [0u8; 64]
+    port_guest_mem.read_into(data_pg, mut imem)?
+
+    port_guest_mem.write_from(data_pg, init_mem)?
+    let jcpu = x86_exec.clone_cpu(init_cpu)
+    jcpu.rip = ins.ip
+    jcpu.gpr[x86_cpu.GPR_RDI] = data_pg
+    let jres = run_single_ext(mut arena, cpu_buf, ins, x86_jit.JitOptions.default(), mut jcpu, 16u64)?
+    let jmem: [u8; 64] = [0u8; 64]
+    port_guest_mem.read_into(data_pg, mut jmem)?
+
+    assert jres.reason == .Fallthrough
+    assert jres.next_rip == ins.next_ip()
+    assert jres.insns_executed == 1u64
+    assert_cpu_eq(jcpu, icpu, true)
+    assert jmem == imem
+}
+
+priv fn default_mem_pattern() -> [u8; 64] {
+    [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+        0x80u8, 0x7Fu8, 0x00u8, 0xFFu8, 0xFEu8, 0x01u8, 0x12u8, 0x34u8,
+        0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8, 0xA5u8, 0x5Au8,
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        0xF0u8, 0xE1u8, 0xD2u8, 0xC3u8, 0xB4u8, 0xA5u8, 0x96u8, 0x87u8,
+        0x78u8, 0x69u8, 0x5Au8, 0x4Bu8, 0x3Cu8, 0x2Du8, 0x1Eu8, 0x0Fu8,
+    ]
+}
+
+priv fn pack_f32x4(a: u32, b: u32, c: u32, d: u32) -> (u64, u64) {
+    (a.to_u64() | (b.to_u64() << 32), c.to_u64() | (d.to_u64() << 32))
+}
+
+priv fn contains_word(words: [u32], target: u32) -> bool {
+    for w in words {
+        if w == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_branch_word(w: u32) -> bool {
+    (w & 0x7C00_0000u32) == 0x1400_0000u32
+        || (w & 0xFF00_0010u32) == 0x5400_0000u32
+        || (w & 0x7E00_0000u32) == 0x3400_0000u32
+        || (w & 0x7E00_0000u32) == 0x3600_0000u32
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure codegen, encoding-word, and error tests (no MAP_JIT required)
+// ---------------------------------------------------------------------------
+
+test "pure abi constants errors bailouts and encodings" {
+    assert ABI_VERSION == x86_jit.ABI_VERSION
+    assert REG_CPU == 28u32
+    assert REG_BUDGET == 27u32
+    assert IC_ENTRY_BYTES == 16u64
+    assert IC_MIN_WAYS == 2u32
+    assert IC_DEFAULT_WAYS == 4u32
+    assert IC_MAX_WAYS == 4u32
+
+    let opts = x86_jit.JitOptions.default()
+    let empty: [x86_ir.DecodedInsn; 0] = []
+    assert (try compile_ext_block(empty, opts)) is .Err(.EmptyBlock)
+
+    let bad_opts = opts
+    bad_opts.max_insns = 0u32
+    let sample = ins2(.Movaps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64)
+    assert (try compile_ext_block([sample], bad_opts)) is .Err(.InvalidOptions)
+
+    let tiny = opts
+    tiny.max_words = 4u64
+    assert (try compile_ext_insn(ins2(.Paddd, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), tiny)) is .Err(.AssemblerOverflow)
+
+    let bad_site = IcSite { id: 0u32, byte_offset: 0u64, ways: 1u32 }
+    assert (try compile_ext_block_with_ic_site(
+        [ins0(.Ret, 0u32, 0x1000u64)],
+        opts,
+        .Some(bad_site),
+    )) is .Err(.InvalidOptions)
+
+    // Invalid instruction, VEX, XMM16, GS:, invalid LOCK, reg-only/mem-only checks.
+    assert (compile_ext_block_outcome([x86_ir.DecodedInsn.invalid(0x1000u64)], opts)?) is .Bailout { reason: .InvalidInstruction, .. }
+    assert (compile_ext_block_outcome([ins2(.Addps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), x86_ir.InsnFlags.VEX, 128u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedPrefix { .. }, .. }
+    assert (compile_ext_block_outcome([ins2(.Movaps, x86_ir.Operand.reg(.XMM16), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedOperand, .. }
+    assert (compile_ext_block_outcome([ins2(.Paddb, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), x86_ir.InsnFlags.LOCK, 128u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedPrefix { .. }, .. }
+    assert (compile_ext_block_outcome([ins2(.Add, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RCX), x86_ir.InsnFlags.LOCK, 64u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedPrefix { .. }, .. }
+    assert (compile_ext_block_outcome([ins2(.Bt, mem_base_disp(.RDI, 0i64, 4u8), x86_ir.Operand.imm(1u64, 8u16), x86_ir.InsnFlags.LOCK, 32u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedPrefix { .. }, .. }
+    assert (compile_ext_block_outcome([ins2(.Lddqu, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedOperand, .. }
+    assert (compile_ext_block_outcome([ins2(.Lddqu, mem_base_disp(.RDI, 0i64, 16u8), x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedOperand, .. }
+    assert (compile_ext_block_outcome([ins2(.Movlhps, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 0i64, 16u8), 0u32, 128u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedOperand, .. }
+    assert (compile_ext_block_outcome([ins2(.Pmovmskb, x86_ir.Operand.reg(.AX), x86_ir.Operand.reg(.XMM0), 0u32, 16u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedWidth { bits: 16u32 }, .. }
+    assert (compile_ext_block_outcome([ins3(.Shld, x86_ir.Operand.reg(.AX), x86_ir.Operand.reg(.CX), x86_ir.Operand.imm(1u64, 8u16), 0u32, 16u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedWidth { bits: 16u32 }, .. }
+    let gs_mem = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RDI, index: .None, scale: 0u8, seg: .GS, size_bytes: 16u8 })
+    assert (compile_ext_block_outcome([ins2(.Movups, x86_ir.Operand.reg(.XMM0), gs_mem, 0u32, 128u16, 0x1000u64)], opts)?) is .Bailout { reason: .UnsupportedSegment { seg: .GS }, .. }
+
+    // Non-contiguous slice stops cleanly before the gap.
+    let i0 = ins2(.Movaps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64)
+    let i1 = ins2(.Movaps, x86_ir.Operand.reg(.XMM1), x86_ir.Operand.reg(.XMM2), 0u32, 128u16, 0x2000u64)
+    let gblk = compile_ext_block([i0, i1], opts)?
+    assert gblk.insn_count == 1u32 && gblk.next_rip == 0x1004u64
+
+    // Verify `cmpxchg16b` emits `LDAXP x0, x1, [x6]`, `STLXP w9, x4, x5, [x6]`, `CLREX`,
+    // and records `ExtBailKind.AlignmentGp`.
+    let cx16 = ins1(.Cmpxchg16b, mem_base_disp(.RDI, 0i64, 16u8), x86_ir.InsnFlags.LOCK, 128u16, 0x1000u64)
+    let .Compiled(cx_ext) = (compile_ext_block_with_ic_site([cx16], opts, .None)?) else {
+        assert false
+        return
+    }
+    let cxw = cx_ext.block.aot_words.view_of()
+    assert contains_word(cxw, 0xC87F_84C0u32) // ldaxp x0, x1, [x6]
+    assert contains_word(cxw, 0xC829_94C4u32) // stlxp w9, x4, x5, [x6]
+    assert contains_word(cxw, 0xD503_3F5Fu32) // clrex
+    assert cx_ext.bail_kinds.len() == 1u64 && cx_ext.bail_kinds[0u64] == .AlignmentGp
+
+    // Verify `cmove rax, [rcx]` (with `tso = false`) emits unconditional `LDR x0, [x6]`
+    // BEFORE `CSEL x0, x0, x1, ne` with zero conditional branches before the load!
+    let notso = opts
+    notso.tso = false
+    let cmov_m = ins2(.Cmove, x86_ir.Operand.reg(.RAX), mem_base_disp(.RCX, 0i64, 8u8), 0u32, 64u16, 0x1000u64)
+    let cblk = compile_ext_insn(cmov_m, notso)?
+    let cw = cblk.aot_words.view_of()
+    let ldr_idx: u64 = cw.len()
+    let csel_idx: u64 = cw.len()
+    let idx: u64 = 5u64 // body starts at word 5 after 5-word prologue
+    while idx < cw.len() {
+        if ldr_idx == cw.len() && cw[idx] == 0xF940_00C0u32 { // ldr x0, [x6]
+            ldr_idx = idx
+        }
+        if csel_idx == cw.len() && cw[idx] == 0x9A81_1000u32 { // csel x0, x0, x1, ne
+            csel_idx = idx
+        }
+        idx += 1u64
+    }
+    assert ldr_idx < csel_idx && csel_idx < cw.len()
+    for p in 5u64..ldr_idx {
+        assert !is_branch_word(cw[p])
+    }
+
+    // Verify `MXCSR` guard is emitted once across two packed FP ops + `AlignmentGp` on aligned mem.
+    let fp0 = ins2(.Addps, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 0i64, 16u8), 0u32, 128u16, 0x1000u64)
+    let fp1 = ins2(.Mulps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1004u64)
+    let .Compiled(fp_ext) = (compile_ext_block_with_ic_site([fp0, fp1], opts, .None)?) else {
+        assert false
+        return
+    }
+    assert fp_ext.bail_kinds.len() == 2u64
+    assert fp_ext.bail_kinds[0u64] == .MxcsrNonDefault
+    assert fp_ext.bail_kinds[1u64] == .AlignmentGp
+
+    // Verify `emit_ic_probe` loads `OFF_IC_TABLE` (`0x368`) and emits `ways` `br x3` words.
+    let site3 = IcSite { id: 2u32, byte_offset: 96u64, ways: 3u32 }
+    let .Compiled(ic_ext) = (compile_ext_block_with_ic_site(
+        [ins1(.Jmp, x86_ir.Operand.reg(.RAX), 0u32, 64u16, 0x1000u64)],
+        opts,
+        .Some(site3),
+    )?) else {
+        assert false
+        return
+    }
+    assert ic_ext.ic_sites.len() == 1u64
+    assert ic_ext.ic_sites[0u64].kind == .IndirectJmp && ic_ext.ic_sites[0u64].site_id == 2u32
+    let iw = ic_ext.block.aot_words.view_of()
+    let expected_ldr_ic: u32 = 0xF940_0000u32 | ((x86_cpu.OFF_IC_TABLE.to_u32() / 8u32) << 10) | (28u32 << 5) | 1u32
+    assert contains_word(iw, expected_ldr_ic)
+    let br_count: u32 = 0u32
+    for w in iw {
+        if w == 0xD61F_0060u32 { // br x3
+            br_count += 1u32
+        }
+    }
+    assert br_count == 3u32
+    assert is_ext_mnemonic(ins2(.Paddusb, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0u64))
+    assert is_ext_mnemonic(ins2(.Xchg, mem_base_disp(.RDI, 0i64, 8u8), x86_ir.Operand.reg(.RAX), 0u32, 64u16, 0u64))
+    assert !is_ext_mnemonic(ins2(.Add, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RCX), 0u32, 64u16, 0u64))
+    assert !is_ext_mnemonic(ins1(.Jmp, x86_ir.Operand.near_branch(0x2000u64, 64u16), 0u32, 64u16, 0u64))
+
+    // Exercise direct `ExtEmitter.with_asm` / `try_emit_insn` / `try_emit_insn_with_ic` embedding API.
+    let ext_em = ExtEmitter.with_asm(a64_encode.Asm.new(0u64, 256u64), 0x8000u64, opts)
+    assert ext_em.try_emit_insn(
+        ins2(.Movaps, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 0i64, 16u8), 0u32, 128u16, 0x8000u64),
+        0u32,
+    ) == .Continue
+    assert ext_em.try_emit_insn_with_ic(ins0(.Ret, 0u32, 0x8004u64), 1u32, .Some(site3))
+        == .Terminated { exit_reason: .Ret, next_rip: 0u64, branch_target: 0u64 }
+    assert !ext_em.overflow()
+    assert ext_em.bail_sites().len() == 1u64
+    assert ext_em.bail_sites()[0u64].kind == .AlignmentGp
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live MAP_JIT ABI + SSE/NEON parity tests
+// ---------------------------------------------------------------------------
+
+test "live abi callee saved preservation and tls invariance" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            assert_tls_eq(before_tls)
+        }
+        let ins = ins2(.Paddd, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x3000u64)
+        let blk = compile_ext_insn(ins, x86_jit.JitOptions.default())?
+        let host = x86_jit.emit_block_to_arena(mut blk, mut arena)?
+
+        let cpu = x86_cpu.Cpu.new()
+        cpu.xmm_set(0u8, 0x0000_0002_0000_0001u64, 0x0000_0004_0000_0003u64)
+        cpu.xmm_set(1u8, 0x0000_0010_0000_0005u64, 0x0000_0020_0000_0015u64)
+        cpu.jx.budget = 7i64
+        x86_exec.write_cpu_raw(cpu_pg, cpu)?
+
+        let (nv_before, _) = port_guest_mem.capture_nv()
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.gpr[0u64] = cpu_pg
+        port_guest_mem.call_plain(host, mut frame, false)?
+        let (nv_after, _) = port_guest_mem.capture_nv()
+        assert nv_before.regs == nv_after.regs
+        assert frame.gpr[0u64] == 0x3004u64
+        let out = x86_exec.read_cpu_raw(cpu_pg)?
+        assert out.xmm_get(0u8) == (0x0000_0012_0000_0006u64, 0x0000_0024_0000_0018u64)
+        assert out.jx.budget == 6i64
+    }
+}
+
+test "live parity mov128 alignment guards and bitwise128" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before_tls)
+        }
+        let mem = default_mem_pattern()
+        let cpu = seed_cpu()
+        cpu.xmm_set(0u8, 0xF0E1_D2C3_B4A5_9687u64, 0x7869_5A4B_3C2D_1E0Fu64)
+        cpu.xmm_set(1u8, 0x0F0F_FF00_AA55_1234u64, 0xDEAD_BEEF_CAFE_BABEu64)
+        cpu.ymm_hi_set(0u8, 0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64)
+
+        // Aligned moves: pass at +0/+16, bail out at +8 (load & store) without touching state.
+        let aligned_movs: [x86_ir.Mnemonic; 3] = [.Movaps, .Movapd, .Movdqa]
+        for mn in aligned_movs {
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 0i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 8i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 16i64, 16u8), x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 8i64, 16u8), x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64), cpu)?
+        }
+
+        // Unaligned moves: pass at +1 (load & store); `lddqu` load-only at +1.
+        let unaligned_movs: [x86_ir.Mnemonic; 3] = [.Movups, .Movupd, .Movdqu]
+        for mn in unaligned_movs {
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 1i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 1i64, 16u8), x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64), cpu)?
+        }
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Lddqu, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 1i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+
+        // Explicit `movaps` misaligned `+8` guard against unmapped low address `8` (must NOT touch memory!).
+        let bad_cpu = x86_exec.clone_cpu(cpu)
+        bad_cpu.gpr[x86_cpu.GPR_RDI] = 8u64
+        bad_cpu.xmm_set(2u8, 0x1234u64, 0x5678u64)
+        let bad_res = run_single_ext(
+            mut arena,
+            cpu_pg,
+            ins2(.Movaps, x86_ir.Operand.reg(.XMM2), mem_base_disp(.RDI, 0i64, 16u8), 0u32, 128u16, 0x1234u64),
+            x86_jit.JitOptions.default(),
+            mut bad_cpu,
+            5u64,
+        )?
+        assert bad_res.reason == .Bailout && bad_res.raw_x0 == x86_jit.EXIT_BAILOUT
+        assert bad_cpu.rip == 0x1234u64 && bad_cpu.xmm_get(2u8) == (0x1234u64, 0x5678u64)
+
+        // All 12 Bitwise128 mnemonics: reg-reg, aligned mem, and misaligned `+8` bailout.
+        let bw_ops: [x86_ir.Mnemonic; 12] = [
+            .Andps, .Andpd, .Andnps, .Andnpd, .Orps, .Orpd,
+            .Xorps, .Xorpd, .Pand, .Pandn, .Por, .Pxor,
+        ]
+        for mn in bw_ops {
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 0i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+        }
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xorps, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 8i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Pandn, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 4i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+    }
+}
+
+test "live parity all 37 packed int emitters" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(512u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before_tls)
+        }
+        let mem = default_mem_pattern()
+        let cpu = seed_cpu()
+        // Include wrapping, signed/unsigned saturation, equal, and sign-bit edge lanes.
+        cpu.xmm_set(0u8, 0x7FFF_8000_FF01_7F80u64, 0x0000_FFFF_1234_8001u64)
+        cpu.xmm_set(1u8, 0x0001_8000_02FE_0180u64, 0xFFFF_0001_1234_7FFFu64)
+        cpu.ymm_hi_set(0u8, 0xABCD_EF01_2345_6789u64, 0x9876_5432_10FE_DCBAu64)
+
+        let bin_ops: [x86_ir.Mnemonic; 35] = [
+            .Paddb, .Paddw, .Paddd, .Paddq,
+            .Psubb, .Psubw, .Psubd, .Psubq,
+            .Paddsb, .Paddsw, .Paddusb, .Paddusw,
+            .Psubsb, .Psubsw, .Psubusb, .Psubusw,
+            .Pcmpeqb, .Pcmpeqw, .Pcmpeqd,
+            .Pcmpgtb, .Pcmpgtw, .Pcmpgtd,
+            .Pminub, .Pminsw, .Pmaxub, .Pmaxsw,
+            .Pmullw,
+            .Punpcklbw, .Punpcklwd, .Punpckldq, .Punpcklqdq,
+            .Punpckhbw, .Punpckhwd, .Punpckhdq, .Punpckhqdq,
+        ]
+        for mn in bin_ops {
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 16i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+        }
+        // Misaligned memory operand on packed int bails out cleanly.
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Paddd, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 8i64, 16u8), 0u32, 128u16, 0x1000u64), cpu)?
+
+        // `pmovmskb` (32-bit zero-extending & 64-bit) on multiple bit patterns.
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Pmovmskb, x86_ir.Operand.reg(.EAX), x86_ir.Operand.reg(.XMM0), 0u32, 32u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Pmovmskb, x86_ir.Operand.reg(.RCX), x86_ir.Operand.reg(.XMM1), 0u32, 64u16, 0x1000u64), cpu)?
+        let c_all = x86_exec.clone_cpu(cpu)
+        c_all.xmm_set(3u8, 0x8000_8080_0080_0080u64, 0x8080_0000_8000_8000u64)
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Pmovmskb, x86_ir.Operand.reg(.EAX), x86_ir.Operand.reg(.XMM3), 0u32, 32u16, 0x1000u64), c_all)?
+
+        // `pshufd` (identity, broadcast, reverse, swap, self-alias, mem, misaligned).
+        let imms: [u64; 5] = [0x00u64, 0x55u64, 0xAAu64, 0xE4u64, 0x1Bu64]
+        for imm in imms {
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Pshufd, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), x86_ir.Operand.imm(imm, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Pshufd, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM0), x86_ir.Operand.imm(imm, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+        }
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Pshufd, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 0i64, 16u8), x86_ir.Operand.imm(0x4Eu64, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Pshufd, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 8i64, 16u8), x86_ir.Operand.imm(0x1Bu64, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+    }
+}
+
+test "live parity all 17 packed fp emitters nan minmax and mxcsr bailout" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(512u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before_tls)
+        }
+        let mem = default_mem_pattern()
+        let cpu = seed_cpu()
+        let f_one: u32 = std.f32.to_bits(1.0f32)
+        let f_two: u32 = std.f32.to_bits(2.0f32)
+        let f_m3: u32 = std.f32.to_bits(-3.5f32)
+        let f_four: u32 = std.f32.to_bits(4.0f32)
+        let f_nine: u32 = std.f32.to_bits(9.0f32)
+        let f_pzero: u32 = 0x0000_0000u32
+        let f_mzero: u32 = 0x8000_0000u32
+        let f_qnan1: u32 = 0x7FC0_0011u32
+        let f_qnan2: u32 = 0x7FC0_0022u32
+        let f_snan1: u32 = 0x7F80_0001u32
+        let f_snan2: u32 = 0x7F80_0002u32
+
+        let (a_lo, a_hi) = pack_f32x4(f_one, f_m3, f_four, f_nine)
+        let (b_lo, b_hi) = pack_f32x4(f_two, f_four, f_one, f_two)
+        cpu.xmm_set(0u8, a_lo, a_hi)
+        cpu.xmm_set(1u8, b_lo, b_hi)
+        cpu.xmm_set(2u8, std.f64.to_bits(1.5f64), std.f64.to_bits(16.0f64))
+        cpu.xmm_set(3u8, std.f64.to_bits(-2.25f64), std.f64.to_bits(4.0f64))
+
+        for mn in [x86_ir.Mnemonic.Addps, .Subps, .Mulps, .Divps, .Sqrtps, .Minps, .Maxps] {
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), cpu)?
+        }
+        for mn in [x86_ir.Mnemonic.Addpd, .Subpd, .Mulpd, .Divpd, .Sqrtpd, .Minpd, .Maxpd] {
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16, 0x1000u64), cpu)?
+        }
+        // `shufps`, `movlhps`, `movhlps` (including self-alias).
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Shufps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), x86_ir.Operand.imm(0xD2u64, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Shufps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM0), x86_ir.Operand.imm(0x1Bu64, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Shufps, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 0i64, 16u8), x86_ir.Operand.imm(0x4Eu64, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins3(.Shufps, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RDI, 8i64, 16u8), x86_ir.Operand.imm(0x4Eu64, 8u16), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Movlhps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Movhlps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Movlhps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64), cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Movhlps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64), cpu)?
+
+        // `minps`/`maxps` exact NaN (both orders, unquieted) and `(-0.0, +0.0) -> +0.0` / `(+0.0, -0.0) -> -0.0`.
+        let mm_cpu = seed_cpu()
+        let (ml0, mh0) = pack_f32x4(f_qnan1, f_one, f_mzero, f_pzero)
+        let (ml1, mh1) = pack_f32x4(f_one, f_qnan2, f_pzero, f_mzero)
+        mm_cpu.xmm_set(0u8, ml0, mh0)
+        mm_cpu.xmm_set(1u8, ml1, mh1)
+        let want_mm = pack_f32x4(f_one, f_qnan2, f_pzero, f_mzero)
+        for mn in [x86_ir.Mnemonic.Minps, .Maxps] {
+            let tc = x86_exec.clone_cpu(mm_cpu)
+            let r = run_single_ext(mut arena, cpu_pg, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), x86_jit.JitOptions.default(), mut tc, 8u64)?
+            assert r.reason == .Fallthrough
+            assert tc.xmm_get(0u8) == want_mm
+            assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), mm_cpu)?
+        }
+        // `sNaN` preserved unquieted on `minps`/`maxps`, and `minpd`/`maxpd` signed-zero/NaN parity.
+        let sn_cpu = seed_cpu()
+        let (sl0, sh0) = pack_f32x4(f_snan1, f_pzero, std.f32.to_bits(-2.0f32), f_snan1)
+        let (sl1, sh1) = pack_f32x4(f_snan2, f_snan2, std.f32.to_bits(3.0f32), f_two)
+        sn_cpu.xmm_set(0u8, sl0, sh0)
+        sn_cpu.xmm_set(1u8, sl1, sh1)
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Minps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), sn_cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Maxps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), sn_cpu)?
+        sn_cpu.xmm_set(2u8, 0x8000_0000_0000_0000u64, 0x7FF8_0000_0000_0001u64)
+        sn_cpu.xmm_set(3u8, 0x0000_0000_0000_0000u64, std.f64.to_bits(5.0f64))
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Minpd, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16, 0x1000u64), sn_cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Maxpd, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16, 0x1000u64), sn_cpu)?
+
+        // Exact x86 NaN propagation & negative real indefinite (`0xFFC0_0000` / `0xFFF8_...`).
+        let nan_cpu = seed_cpu()
+        let (nl0, nh0) = pack_f32x4(f_snan1, f_one, f_pzero, f_m3)
+        let (nl1, nh1) = pack_f32x4(f_snan2, f_snan2, f_pzero, f_m3)
+        nan_cpu.xmm_set(0u8, nl0, nh0)
+        nan_cpu.xmm_set(1u8, nl1, nh1)
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Divps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), nan_cpu)?
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Sqrtps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x1000u64), nan_cpu)?
+        nan_cpu.xmm_set(2u8, 0x0000_0000_0000_0000u64, 0x7FF0_0000_0000_0007u64)
+        nan_cpu.xmm_set(3u8, 0x0000_0000_0000_0000u64, 0x7FF0_0000_0000_0009u64)
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Divpd, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16, 0x1000u64), nan_cpu)?
+        let (il0, ih0) = pack_f32x4(f_snan1, f_one, 0x7F80_0000u32, 0xFF80_0000u32)
+        let (il1, ih1) = pack_f32x4(f_one, f_snan2, 0xFF80_0000u32, 0x7F80_0000u32)
+        nan_cpu.xmm_set(4u8, il0, ih0)
+        nan_cpu.xmm_set(5u8, il1, ih1)
+        assert_sse_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Addps, x86_ir.Operand.reg(.XMM4), x86_ir.Operand.reg(.XMM5), 0u32, 128u16, 0x1000u64), nan_cpu)?
+
+        // Non-default `MXCSR` (`RC = RM/RP/RZ`, `FTZ`, `DAZ`) triggers clean bailout.
+        let bad_mxcsrs: [u32; 5] = [
+            x86_cpu.MXCSR_DEFAULT | (1u32 << x86_cpu.MXCSR_RC_SHIFT),
+            x86_cpu.MXCSR_DEFAULT | (2u32 << x86_cpu.MXCSR_RC_SHIFT),
+            x86_cpu.MXCSR_DEFAULT | (3u32 << x86_cpu.MXCSR_RC_SHIFT),
+            x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT,
+            x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_DAZ_BIT,
+        ]
+        for mx in bad_mxcsrs {
+            let mc = x86_exec.clone_cpu(cpu)
+            mc.set_mxcsr(mx)
+            let before_x0 = mc.xmm_get(0u8)
+            let br = run_single_ext(mut arena, cpu_pg, ins2(.Addps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x4000u64), x86_jit.JitOptions.default(), mut mc, 8u64)?
+            assert br.reason == .Bailout && br.raw_x0 == x86_jit.EXIT_BAILOUT
+            assert mc.rip == 0x4000u64 && mc.xmm_get(0u8) == before_x0 && br.insns_executed == 0u64
+        }
+        // Multi-instruction block `[paddd; addps]` with `MXCSR.RC = RP`: `paddd` commits, `addps` bails at +4.
+        let blk2 = compile_ext_block([
+            ins2(.Paddd, x86_ir.Operand.reg(.XMM4), x86_ir.Operand.reg(.XMM5), 0u32, 128u16, 0x5000u64),
+            ins2(.Addps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x5004u64),
+        ], x86_jit.JitOptions.default())?
+        let _ = x86_jit.emit_block_to_arena(mut blk2, mut arena)?
+        let mc2 = x86_exec.clone_cpu(cpu)
+        mc2.xmm_set(4u8, 10u64, 0u64)
+        mc2.xmm_set(5u8, 32u64, 0u64)
+        mc2.set_mxcsr(x86_cpu.MXCSR_DEFAULT | (2u32 << x86_cpu.MXCSR_RC_SHIFT))
+        let r2 = x86_jit.exec_block_with_buf(blk2.host_addr, cpu_pg, mut mc2, 10u64)?
+        assert r2.reason == .Bailout && r2.insns_executed == 1u64 && mc2.rip == 0x5004u64
+        assert mc2.xmm_get(4u8) == (42u64, 0u64) && mc2.xmm_get(0u8) == cpu.xmm_get(0u8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live MAP_JIT parity tests for bit-manip, rotates, shld/shrd, and CMOVcc
+// ---------------------------------------------------------------------------
+
+test "live parity bit manip bswap popcnt lzcnt tzcnt bsf bsr and bt family" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(512u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before_tls)
+        }
+        let mem = default_mem_pattern()
+        let cpu = seed_cpu()
+
+        // `bswap` 16/32/64 & `mov` 32-bit zero-extension.
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(.Bswap, x86_ir.Operand.reg(.AX), 0u32, 16u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(.Bswap, x86_ir.Operand.reg(.EAX), 0u32, 32u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(.Bswap, x86_ir.Operand.reg(.RAX), 0u32, 64u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Mov, x86_ir.Operand.reg(.EAX), x86_ir.Operand.imm(0x1234_5678u64, 32u16), 0u32, 32u16, 0x1000u64), cpu)?
+
+        // `popcnt`, `lzcnt`, `tzcnt`, `bsf`, `bsr` across edge values (including 0!).
+        let vals: [u64; 6] = [
+            0u64, 1u64, 0x8000u64, 0x8000_0000u64,
+            0x8000_0000_0000_0000u64, 0xF0F0_0F0F_5555_AAAAu64,
+        ]
+        for mn in [x86_ir.Mnemonic.Popcnt, .Lzcnt, .Tzcnt, .Bsf, .Bsr] {
+            for v in vals {
+                let c = seed_cpu()
+                c.gpr[0u64] = 0xDEAD_BEEF_CAFE_BABEu64
+                c.last_bits[0u64] = 8u8
+                c.gpr[1u64] = v
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.AX), x86_ir.Operand.reg(.CX), 0u32, 16u16, 0x1000u64), c)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.EAX), x86_ir.Operand.reg(.ECX), 0u32, 32u16, 0x1000u64), c)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RCX), 0u32, 64u16, 0x1000u64), c)?
+            }
+            // Memory operand (unaligned +1).
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.RAX), mem_base_disp(.RDI, 1i64, 8u8), 0u32, 64u16, 0x1000u64), cpu)?
+        }
+
+        // `bt`/`bts`/`btr`/`btc`: reg-imm, reg-reg, mem-imm, mem-reg (pos & neg signed offset), and `LOCK`.
+        for mn in [x86_ir.Mnemonic.Bt, .Bts, .Btr, .Btc] {
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.AX), x86_ir.Operand.imm(3u64, 8u16), 0u32, 16u16, 0x1000u64), cpu)?
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.EAX), x86_ir.Operand.imm(31u64, 8u16), 0u32, 32u16, 0x1000u64), cpu)?
+            let cr = seed_cpu()
+            cr.gpr[1u64] = 67u64 // masked to 3 for reg-reg 64-bit
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RCX), 0u32, 64u16, 0x1000u64), cr)?
+            // Mem-imm: masked to bits - 1 (no address shift).
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 32i64, 4u8), x86_ir.Operand.imm(37u64, 8u16), 0u32, 32u16, 0x1000u64), cpu)?
+            // Mem-reg: signed offset `-1` and `-33` and `+65` relative to `[rdi + 32]`.
+            for off in [0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFDFu64, 65u64] {
+                let cm = seed_cpu()
+                cm.gpr[1u64] = off
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 32i64, 4u8), x86_ir.Operand.reg(.ECX), 0u32, 32u16, 0x1000u64), cm)?
+            }
+            if mn != .Bt {
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 16i64, 8u8), x86_ir.Operand.imm(13u64, 8u16), x86_ir.InsnFlags.LOCK, 64u16, 0x1000u64), cpu)?
+            }
+        }
+        // Misaligned `LOCK bts` bails out cleanly without modifying `CF` or memory.
+        port_guest_mem.write_from(data_pg, mem)?
+        let lb_cpu = seed_cpu()
+        lb_cpu.gpr[x86_cpu.GPR_RDI] = data_pg
+        lb_cpu.rip = 0x1800u64
+        let lb_snap = x86_exec.clone_cpu(lb_cpu)
+        let lb_res = run_single_ext(
+            mut arena,
+            cpu_pg,
+            ins2(.Bts, mem_base_disp(.RDI, 1i64, 4u8), x86_ir.Operand.imm(3u64, 8u16), x86_ir.InsnFlags.LOCK, 32u16, 0x1800u64),
+            x86_jit.JitOptions.default(),
+            mut lb_cpu,
+            8u64,
+        )?
+        assert lb_res.reason == .Bailout && lb_res.insns_executed == 0u64
+        assert_cpu_eq(lb_cpu, lb_snap, true)
+    }
+}
+
+test "live parity rol ror shld shrd and fault accurate cmovcc" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(512u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before_tls)
+        }
+        let mem = default_mem_pattern()
+
+        // `rol`/`ror` across 8/16/32/64 and counts incl. 0, 1, 8, 16, 31, 32, 63, 64, 0x80 (masked to 0!).
+        let rot_counts: [u64; 9] = [0u64, 1u64, 7u64, 8u64, 16u64, 31u64, 32u64, 63u64, 64u64]
+        for mn in [x86_ir.Mnemonic.Rol, .Ror] {
+            for cnt in rot_counts {
+                let c = seed_cpu()
+                c.gpr[0u64] = 0xDEAD_BEEF_C001_81C3u64
+                c.gpr[1u64] = cnt | 0x80u64
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.AL), x86_ir.Operand.reg(.CL), 0u32, 8u16, 0x1000u64), c)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.AX), x86_ir.Operand.reg(.CL), 0u32, 16u16, 0x1000u64), c)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.EAX), x86_ir.Operand.reg(.CL), 0u32, 32u16, 0x1000u64), c)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.CL), 0u32, 64u16, 0x1000u64), c)?
+            }
+            // Memory operand and immediate count 0 & 1.
+            let c0 = seed_cpu()
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 3i64, 4u8), x86_ir.Operand.imm(0u64, 8u16), 0u32, 32u16, 0x1000u64), c0)?
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 3i64, 4u8), x86_ir.Operand.imm(1u64, 8u16), 0u32, 32u16, 0x1000u64), c0)?
+        }
+
+        // `shld`/`shrd` across 32/64, `CL` and `imm8`, incl. `count == 0` and masked `count == 0`.
+        let shd_counts: [u64; 6] = [0u64, 1u64, 5u64, 31u64, 32u64, 63u64]
+        for mn in [x86_ir.Mnemonic.Shld, .Shrd] {
+            for cnt in shd_counts {
+                let c = seed_cpu()
+                c.gpr[0u64] = 0xDEAD_BEEF_8000_0001u64
+                c.gpr[2u64] = 0xF0E1_D2C3_B4A5_9687u64
+                c.gpr[1u64] = cnt | 0xC0u64
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins3(mn, x86_ir.Operand.reg(.EAX), x86_ir.Operand.reg(.EDX), x86_ir.Operand.reg(.CL), 0u32, 32u16, 0x1000u64), c)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins3(mn, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RDX), x86_ir.Operand.reg(.CL), 0u32, 64u16, 0x1000u64), c)?
+            }
+            let cm = seed_cpu()
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins3(mn, mem_base_disp(.RDI, 8i64, 8u8), x86_ir.Operand.reg(.RDX), x86_ir.Operand.imm(17u64, 8u16), 0u32, 64u16, 0x1000u64), cm)?
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins3(mn, x86_ir.Operand.reg(.EAX), x86_ir.Operand.reg(.EDX), x86_ir.Operand.imm(0u64, 8u16), 0u32, 32u16, 0x1000u64), cm)?
+        }
+
+        // `cmovcc`: explicit 32-bit untaken zero-extension of upper 32 bits of RAX!
+        let cz = seed_cpu()
+        cz.gpr[0u64] = 0xDEAD_BEEF_1234_5678u64
+        cz.gpr[1u64] = 0xCAFE_BABE_9999_8888u64
+        cz.zf = false
+        let cr = run_single_ext(mut arena, cpu_pg, ins2(.Cmove, x86_ir.Operand.reg(.EAX), x86_ir.Operand.reg(.ECX), 0u32, 32u16, 0x1000u64), x86_jit.JitOptions.default(), mut cz, 8u64)?
+        assert cr.reason == .Fallthrough && cz.gpr[0u64] == 0x0000_0000_1234_5678u64 && cz.last_bits[0u64] == 64u8
+
+        // All 16 `cmovcc` across 16/32/64 reg & mem under 4 flag patterns (covers taken & untaken).
+        let cmovs: [x86_ir.Mnemonic; 16] = [
+            .Cmovo, .Cmovno, .Cmovb, .Cmovae, .Cmove, .Cmovne, .Cmovbe, .Cmova,
+            .Cmovs, .Cmovns, .Cmovp, .Cmovnp, .Cmovl, .Cmovge, .Cmovle, .Cmovg,
+        ]
+        for mask in [0u32, 0x1u32, 0xC4u32, 0x885u32] {
+            let cf = seed_cpu()
+            cf.set_rflags(mask)
+            cf.last_bits[0u64] = 8u8
+            for mn in cmovs {
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.AX), x86_ir.Operand.reg(.CX), 0u32, 16u16, 0x1000u64), cf)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.EAX), mem_base_disp(.RDI, 4i64, 4u8), 0u32, 32u16, 0x1000u64), cf)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, x86_ir.Operand.reg(.RAX), mem_base_disp(.RDI, 1i64, 8u8), 0u32, 64u16, 0x1000u64), cf)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live MAP_JIT parity tests for atomics (`xchg`, `lock *`, `cmpxchg16b`)
+// ---------------------------------------------------------------------------
+
+test "live parity atomics xchg cmpxchg xadd alu and cmpxchg16b" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(512u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(before_tls)
+        }
+        let mem = default_mem_pattern()
+        let lock = x86_ir.InsnFlags.LOCK
+        let cpu = seed_cpu()
+
+        // Implicit-`LOCK` `xchg` (both operand orders) across 8/16/32/64.
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xchg, mem_base_disp(.RDI, 1i64, 1u8), x86_ir.Operand.reg(.CL), 0u32, 8u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xchg, x86_ir.Operand.reg(.CX), mem_base_disp(.RDI, 2i64, 2u8), 0u32, 16u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xchg, mem_base_disp(.RDI, 4i64, 4u8), x86_ir.Operand.reg(.ECX), 0u32, 32u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xchg, x86_ir.Operand.reg(.RCX), mem_base_disp(.RDI, 8i64, 8u8), lock, 64u16, 0x1000u64), cpu)?
+
+        // `lock cmpxchg` (8/16/32/64): success AND failure (`RAX` update + full `SUB` flags).
+        // `mem[0..8]` LE is `0x8877_6655_4433_2211`.
+        let c_ok = seed_cpu()
+        c_ok.gpr[0u64] = 0x8877_6655_4433_2211u64
+        c_ok.gpr[1u64] = 0xAABB_CCDD_EEFF_1122u64
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 1u8), x86_ir.Operand.reg(.CL), lock, 8u16, 0x1000u64), c_ok)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 2u8), x86_ir.Operand.reg(.CX), lock, 16u16, 0x1000u64), c_ok)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 4u8), x86_ir.Operand.reg(.ECX), lock, 32u16, 0x1000u64), c_ok)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 8u8), x86_ir.Operand.reg(.RCX), lock, 64u16, 0x1000u64), c_ok)?
+
+        let c_fail = seed_cpu()
+        c_fail.gpr[0u64] = 0xDEAD_BEEF_0000_0001u64
+        c_fail.gpr[1u64] = 0xAABB_CCDD_EEFF_1122u64
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 1u8), x86_ir.Operand.reg(.CL), lock, 8u16, 0x1000u64), c_fail)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 2u8), x86_ir.Operand.reg(.CX), lock, 16u16, 0x1000u64), c_fail)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 4u8), x86_ir.Operand.reg(.ECX), lock, 32u16, 0x1000u64), c_fail)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Cmpxchg, mem_base_disp(.RDI, 0i64, 8u8), x86_ir.Operand.reg(.RCX), lock, 64u16, 0x1000u64), c_fail)?
+
+        // `lock xadd` (8/16/32/64).
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xadd, mem_base_disp(.RDI, 0i64, 1u8), x86_ir.Operand.reg(.CL), lock, 8u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xadd, mem_base_disp(.RDI, 2i64, 2u8), x86_ir.Operand.reg(.CX), lock, 16u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xadd, mem_base_disp(.RDI, 4i64, 4u8), x86_ir.Operand.reg(.ECX), lock, 32u16, 0x1000u64), cpu)?
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(.Xadd, mem_base_disp(.RDI, 8i64, 8u8), x86_ir.Operand.reg(.RCX), lock, 64u16, 0x1000u64), cpu)?
+
+        // `lock add`/`sub`/`and`/`or`/`xor` across 8/16/32/64 (reg + sign-extended imm8).
+        for mn in [x86_ir.Mnemonic.Add, .Sub, .And, .Or, .Xor] {
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 16i64, 1u8), x86_ir.Operand.reg(.CL), lock, 8u16, 0x1000u64), cpu)?
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 16i64, 2u8), x86_ir.Operand.reg(.CX), lock, 16u16, 0x1000u64), cpu)?
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 16i64, 4u8), x86_ir.Operand.imm(0xFEu64, 8u16), lock, 32u16, 0x1000u64), cpu)?
+            assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins2(mn, mem_base_disp(.RDI, 16i64, 8u8), x86_ir.Operand.reg(.RCX), lock, 64u16, 0x1000u64), cpu)?
+        }
+
+        // `lock inc`/`dec`/`neg`/`not` across 8/16/32/64 (`CF` preservation on inc/dec, `INT_MIN`/`0` on neg).
+        for cf_in in [false, true] {
+            let ci = seed_cpu()
+            ci.cf = cf_in
+            for mn in [x86_ir.Mnemonic.Inc, .Dec, .Neg, .Not] {
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(mn, mem_base_disp(.RDI, 16i64, 1u8), lock, 8u16, 0x1000u64), ci)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(mn, mem_base_disp(.RDI, 18i64, 2u8), lock, 16u16, 0x1000u64), ci)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(mn, mem_base_disp(.RDI, 16i64, 4u8), lock, 32u16, 0x1000u64), ci)?
+                assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(mn, mem_base_disp(.RDI, 16i64, 8u8), lock, 64u16, 0x1000u64), ci)?
+            }
+        }
+        // `lock neg` on zero byte (`mem[18] == 0x00`) and `0x80` (`mem[16] == 0x80`).
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(.Neg, mem_base_disp(.RDI, 18i64, 1u8), lock, 8u16, 0x1000u64), cpu)?
+
+        // Misaligned `lock add` bails out cleanly without modifying memory or flags.
+        port_guest_mem.write_from(data_pg, mem)?
+        let unal_cpu = seed_cpu()
+        unal_cpu.gpr[x86_cpu.GPR_RDI] = data_pg
+        unal_cpu.rip = 0x2000u64
+        let unal_snap = x86_exec.clone_cpu(unal_cpu)
+        let ur = run_single_ext(mut arena, cpu_pg, ins2(.Add, mem_base_disp(.RDI, 3i64, 8u8), x86_ir.Operand.imm(1u64, 8u16), lock, 64u16, 0x2000u64), x86_jit.JitOptions.default(), mut unal_cpu, 8u64)?
+        assert ur.reason == .Bailout && ur.raw_x0 == x86_jit.EXIT_BAILOUT && ur.insns_executed == 0u64
+        assert_cpu_eq(unal_cpu, unal_snap, true)
+        let umem: [u8; 64] = [0u8; 64]
+        port_guest_mem.read_into(data_pg, mut umem)?
+        assert umem == mem
+
+        // `lock cmpxchg16b`: success, failure (`RDX:RAX` updated, `ZF=0`), and misaligned `+8` `#GP` bailout.
+        let cx_ok = seed_cpu()
+        cx_ok.gpr[x86_cpu.GPR_RAX] = 0x8877_6655_4433_2211u64
+        cx_ok.gpr[x86_cpu.GPR_RDX] = 0x01FF_EEDD_CCBB_AA99u64
+        cx_ok.gpr[x86_cpu.GPR_RBX] = 0x1111_2222_3333_4444u64
+        cx_ok.gpr[x86_cpu.GPR_RCX] = 0x5555_6666_7777_8888u64
+        cx_ok.zf = false
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(.Cmpxchg16b, mem_base_disp(.RDI, 0i64, 16u8), lock, 128u16, 0x1000u64), cx_ok)?
+
+        let cx_fail = seed_cpu()
+        cx_fail.gpr[x86_cpu.GPR_RAX] = 0x9999u64
+        cx_fail.gpr[x86_cpu.GPR_RDX] = 0x8888u64
+        cx_fail.gpr[x86_cpu.GPR_RBX] = 0x1111u64
+        cx_fail.gpr[x86_cpu.GPR_RCX] = 0x2222u64
+        cx_fail.zf = true
+        assert_interp_parity(mut arena, cpu_pg, data_pg, mem, ins1(.Cmpxchg16b, mem_base_disp(.RDI, 0i64, 16u8), lock, 128u16, 0x1000u64), cx_fail)?
+
+        port_guest_mem.write_from(data_pg, mem)?
+        let cx_mis = x86_exec.clone_cpu(cx_ok)
+        cx_mis.gpr[x86_cpu.GPR_RDI] = data_pg + 8u64
+        cx_mis.rip = 0x6000u64
+        let cx_mis_snap = x86_exec.clone_cpu(cx_mis)
+        let cmr = run_single_ext(mut arena, cpu_pg, ins1(.Cmpxchg16b, mem_base_disp(.RDI, 0i64, 16u8), lock, 128u16, 0x6000u64), x86_jit.JitOptions.default(), mut cx_mis, 8u64)?
+        assert cmr.reason == .Bailout && cmr.raw_x0 == x86_jit.EXIT_BAILOUT && cmr.insns_executed == 0u64
+        assert_cpu_eq(cx_mis, cx_mis_snap, true)
+        let cmem: [u8; 64] = [0u8; 64]
+        port_guest_mem.read_into(data_pg, mut cmem)?
+        assert cmem == mem
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live W^X polymorphic inline cache (`IcTable` + `jmp`/`call`/`ret`) tests
+// ---------------------------------------------------------------------------
+
+test "live wx polymorphic inline cache hits misses invalidation and rx immutability" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before_tls)
+        }
+
+        // `IcTable` validation & round-robin eviction on 2-way table.
+        assert (try IcTable.new(0u32, 4u32)) is .Err(.InvalidArgument)
+        assert (try IcTable.new(4u32, 1u32)) is .Err(.InvalidWays { ways: 1u32 })
+        assert (try IcTable.new(4u32, 5u32)) is .Err(.InvalidWays { ways: 5u32 })
+        let t2 = IcTable.new(1u32, 2u32)?
+        defer { let _ = try t2.destroy() }
+        assert t2.capacity() == 1u32 && t2.ways() == 2u32 && t2.allocated_sites() == 0u32
+        let s0 = t2.allocate_site()?
+        assert s0.id == 0u32 && s0.byte_offset == 0u64
+        assert (try t2.allocate_site()) is .Err(.TableFull { capacity: 1u32 })
+        assert (try t2.update_site(1u32, 0x100u64, 0x2000u64)) is .Err(.InvalidSite { site_id: 1u32 })
+        assert (try t2.update_site(0u32, IC_EMPTY_GUEST_RIP, 0x2000u64)) is .Err(.InvalidEntry)
+        assert (try t2.update_site(0u32, 0x100u64, 0u64)) is .Err(.InvalidEntry)
+        assert (try t2.update_site(0u32, 0x100u64, 0x2002u64)) is .Err(.InvalidEntry)
+        assert t2.update_site(0u32, 0x100u64, 0x2000u64)? == 0u32
+        assert t2.update_site(0u32, 0x200u64, 0x3000u64)? == 1u32
+        // Duplicate guest_rip refreshes slot 0 in place.
+        assert t2.update_site(0u32, 0x100u64, 0x2040u64)? == 0u32
+        // Third distinct guest_rip evicts slot 0 round-robin, fourth evicts slot 1.
+        assert t2.update_site(0u32, 0x300u64, 0x4000u64)? == 0u32
+        assert t2.update_site(0u32, 0x400u64, 0x5000u64)? == 1u32
+        assert t2.read_slot(0u32, 0u32)?.guest_rip == 0x300u64
+        assert t2.read_slot(0u32, 1u32)?.guest_rip == 0x400u64
+        assert (try t2.read_slot(0u32, 2u32)) is .Err(.InvalidSlot { way: 2u32 })
+        t2.invalidate_site(0u32)?
+        assert t2.read_slot(0u32, 0u32)?.host_entry == 0u64
+        t2.destroy()?
+        assert t2.is_destroyed() && t2.base_addr() == 0u64
+        t2.destroy()? // idempotent
+        assert (try t2.allocate_site()) is .Err(.TableDestroyed)
+        assert (try t2.update_site(0u32, 0x100u64, 0x2000u64)) is .Err(.TableDestroyed)
+        assert (try t2.invalidate_all()) is .Err(.TableDestroyed)
+
+        // Live 4-way PIC for `jmp rax`, `call [rdi]`, and `ret 8`.
+        let ic = IcTable.with_default_ways(4u32)?
+        defer { let _ = try ic.destroy() }
+        let jmp_site = ic.allocate_site()?
+        let call_site = ic.allocate_site()?
+        let ret_site = ic.allocate_site()?
+        assert call_site.byte_offset == 64u64 && ret_site.byte_offset == 128u64
+
+        let opts = x86_jit.JitOptions.default()
+        // Target blocks T0 (0x2000), T1 (0x3000), T2 (0x4000), T3 (0x5000).
+        let t0_blk = compile_ext_insn(ins2(.Mov, x86_ir.Operand.reg(.RBX), x86_ir.Operand.imm(0x1111u64, 64u16), 0u32, 64u16, 0x2000u64), opts)?
+        let t1_blk = compile_ext_insn(ins2(.Mov, x86_ir.Operand.reg(.RBX), x86_ir.Operand.imm(0x2222u64, 64u16), 0u32, 64u16, 0x3000u64), opts)?
+        let t2_blk = compile_ext_insn(ins2(.Mov, x86_ir.Operand.reg(.RBX), x86_ir.Operand.imm(0x3333u64, 64u16), 0u32, 64u16, 0x4000u64), opts)?
+        let t3_blk = compile_ext_insn(ins2(.Mov, x86_ir.Operand.reg(.RBX), x86_ir.Operand.imm(0x4444u64, 64u16), 0u32, 64u16, 0x5000u64), opts)?
+        let _ = x86_jit.emit_block_to_arena(mut t0_blk, mut arena)?
+        let _ = x86_jit.emit_block_to_arena(mut t1_blk, mut arena)?
+        let _ = x86_jit.emit_block_to_arena(mut t2_blk, mut arena)?
+        let _ = x86_jit.emit_block_to_arena(mut t3_blk, mut arena)?
+
+        let .Compiled(jmp_ext) = (compile_ext_block_with_ic_site(
+            [ins1(.Jmp, x86_ir.Operand.reg(.RAX), 0u32, 64u16, 0x1000u64)],
+            opts,
+            .Some(jmp_site),
+        )?) else {
+            assert false
+            return
+        }
+        let jmp_host = emit_ext_block_to_arena(mut jmp_ext, mut arena)?
+        // Ensure `MAP_JIT` stays strictly RX and snapshot every emitted word.
+        port_guest_mem.jit_write_protect(true)
+        let n_words = jmp_ext.block.aot_words.len()
+        let rx_snap: Vec<u32> = Vec.with_capacity(n_words)
+        for i in 0u64..n_words {
+            rx_snap.push(port_guest_mem.rd_u32(jmp_host + i * 4u64)?)
+        }
+
+        // Null `ic_table` -> miss fallback.
+        let c = x86_cpu.Cpu.new()
+        c.gpr[x86_cpu.GPR_RAX] = 0x2000u64
+        let r_null = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert r_null.reason == .IndirectBranch && c.rip == 0x2000u64 && c.gpr[x86_cpu.GPR_RBX] == 0u64
+
+        // Empty IC -> miss fallback.
+        c.jx.ic_table = ic.base_addr()
+        let r_cold = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert r_cold.reason == .IndirectBranch && c.rip == 0x2000u64 && r_cold.insns_executed == 1u64
+
+        // Populate slot 0 -> hit T0!
+        assert ic.update_site(jmp_site.id, 0x2000u64, t0_blk.chain_entry_addr())? == 0u32
+        c.gpr[x86_cpu.GPR_RBX] = 0u64
+        let r_h0 = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert r_h0.reason == .Fallthrough && c.rip == 0x2004u64 && c.gpr[x86_cpu.GPR_RBX] == 0x1111u64 && r_h0.insns_executed == 2u64
+
+        // Populate slot 1, 2, 3 -> polymorphic hits on every slot!
+        assert ic.update_site(jmp_site.id, 0x3000u64, t1_blk.chain_entry_addr())? == 1u32
+        assert ic.update_site(jmp_site.id, 0x4000u64, t2_blk.chain_entry_addr())? == 2u32
+        assert ic.update_site(jmp_site.id, 0x5000u64, t3_blk.chain_entry_addr())? == 3u32
+
+        c.gpr[x86_cpu.GPR_RAX] = 0x3000u64
+        let r_h1 = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert r_h1.reason == .Fallthrough && c.rip == 0x3004u64 && c.gpr[x86_cpu.GPR_RBX] == 0x2222u64
+
+        c.gpr[x86_cpu.GPR_RAX] = 0x5000u64
+        let r_h3 = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert r_h3.reason == .Fallthrough && c.rip == 0x5004u64 && c.gpr[x86_cpu.GPR_RBX] == 0x4444u64
+
+        c.gpr[x86_cpu.GPR_RAX] = 0x2000u64
+        let r_h0b = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert r_h0b.reason == .Fallthrough && c.gpr[x86_cpu.GPR_RBX] == 0x1111u64
+
+        // Uncached target -> miss fallback.
+        c.gpr[x86_cpu.GPR_RAX] = 0x9999u64
+        c.gpr[x86_cpu.GPR_RBX] = 0u64
+        let r_miss = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert r_miss.reason == .IndirectBranch && c.rip == 0x9999u64 && c.gpr[x86_cpu.GPR_RBX] == 0u64
+
+        // Budget exhaustion (`budget = 1`) on PIC hit stops cleanly before running T0.
+        c.gpr[x86_cpu.GPR_RAX] = 0x2000u64
+        c.gpr[x86_cpu.GPR_RBX] = 0u64
+        let r_bud = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 1u64)?
+        assert r_bud.reason == .Fallthrough && c.rip == 0x2000u64 && c.gpr[x86_cpu.GPR_RBX] == 0u64 && r_bud.insns_executed == 1u64
+
+        // `call [rdi]` and `ret 8` with PIC hits.
+        let .Compiled(call_ext) = (compile_ext_block_with_ic_site(
+            [ins1(.Call, mem_base_disp(.RDI, 0i64, 8u8), 0u32, 64u16, 0x1100u64)],
+            opts,
+            .Some(call_site),
+        )?) else {
+            assert false
+            return
+        }
+        let call_host = emit_ext_block_to_arena(mut call_ext, mut arena)?
+        let _ = ic.update_site(call_site.id, 0x4000u64, t2_blk.chain_entry_addr())?
+        let rsp0 = stack_pg + stack_len - 0x40u64
+        port_guest_mem.wr_u64(stack_pg, 0x4000u64)?
+        let cc = x86_cpu.Cpu.new()
+        cc.jx.ic_table = ic.base_addr()
+        cc.gpr[x86_cpu.GPR_RDI] = stack_pg
+        cc.gpr[x86_cpu.GPR_RSP] = rsp0
+        let rc = x86_jit.exec_block_with_buf(call_host, cpu_pg, mut cc, 10u64)?
+        assert rc.reason == .Fallthrough && cc.rip == 0x4004u64 && cc.gpr[x86_cpu.GPR_RBX] == 0x3333u64
+        assert cc.gpr[x86_cpu.GPR_RSP] == rsp0 - 8u64
+        assert port_guest_mem.rd_u64(rsp0 - 8u64)? == 0x1104u64
+
+        let .Compiled(ret_ext) = (compile_ext_block_with_ic_site(
+            [ins1(.Ret, x86_ir.Operand.imm(8u64, 16u16), 0u32, 64u16, 0x1200u64)],
+            opts,
+            .Some(ret_site),
+        )?) else {
+            assert false
+            return
+        }
+        let ret_host = emit_ext_block_to_arena(mut ret_ext, mut arena)?
+        let _ = ic.update_site(ret_site.id, 0x3000u64, t1_blk.chain_entry_addr())?
+        port_guest_mem.wr_u64(rsp0, 0x3000u64)?
+        let rc2_cpu = x86_cpu.Cpu.new()
+        rc2_cpu.jx.ic_table = ic.base_addr()
+        rc2_cpu.gpr[x86_cpu.GPR_RSP] = rsp0
+        let rr = x86_jit.exec_block_with_buf(ret_host, cpu_pg, mut rc2_cpu, 10u64)?
+        assert rr.reason == .Fallthrough && rc2_cpu.rip == 0x3004u64 && rc2_cpu.gpr[x86_cpu.GPR_RBX] == 0x2222u64
+        assert rc2_cpu.gpr[x86_cpu.GPR_RSP] == rsp0 + 16u64
+
+        // `invalidate_all()` forces both `jmp` slot 0/1 to miss again.
+        ic.invalidate_all()?
+        c.gpr[x86_cpu.GPR_RAX] = 0x2000u64
+        c.gpr[x86_cpu.GPR_RBX] = 0u64
+        let ri0 = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert ri0.reason == .IndirectBranch && c.rip == 0x2000u64 && c.gpr[x86_cpu.GPR_RBX] == 0u64
+        c.gpr[x86_cpu.GPR_RAX] = 0x3000u64
+        let ri1 = x86_jit.exec_block_with_buf(jmp_host, cpu_pg, mut c, 10u64)?
+        assert ri1.reason == .IndirectBranch && c.rip == 0x3000u64 && c.gpr[x86_cpu.GPR_RBX] == 0u64
+
+        // Confirm zero bytes of the RX caller code pages were modified at any point.
+        for i in 0u64..n_words {
+            assert port_guest_mem.rd_u32(jmp_host + i * 4u64)? == rx_snap[i]
+        }
+        let cw_len = call_ext.block.aot_words.len()
+        for i in 0u64..cw_len {
+            assert port_guest_mem.rd_u32(call_host + i * 4u64)? == call_ext.block.aot_words[i]
+        }
+        let rw_len = ret_ext.block.aot_words.len()
+        for i in 0u64..rw_len {
+            assert port_guest_mem.rd_u32(ret_host + i * 4u64)? == ret_ext.block.aot_words[i]
+        }
+    }
+}

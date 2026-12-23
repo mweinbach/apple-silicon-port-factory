@@ -1,0 +1,551 @@
+/// NEON-accelerated legacy 128-bit SSE/SSE2 packed instruction emitters.
+///
+/// Legacy `XMM0..XMM15` only (preserving `ymm_hi[0..16]`); `XMM16..XMM31`,
+/// VEX/EVEX, and `GS:`/`FS:` operands bail out cleanly.
+///
+/// Covered families (73 mnemonics):
+/// - `Mov128` (7): `movaps`, `movapd`, `movdqa` (strict 16-byte `#GP` alignment
+///   guard before touching memory), `movups`, `movupd`, `movdqu`, `lddqu`
+///   (unaligned permitted; `lddqu` is load-only).
+/// - `Bitwise128` (12): `andps`, `andpd`, `andnps`, `andnpd`, `orps`, `orpd`,
+///   `xorps`, `xorpd`, `pand`, `pandn`, `por`, `pxor` (16-byte alignment guard
+///   on memory operands).
+/// - `PackedInt` (37): `padd{b,w,d,q}`, `psub{b,w,d,q}`, `padd{s,us}{b,w}`,
+///   `psub{s,us}{b,w}`, `pcmpeq{b,w,d}`, `pcmpgt{b,w,d}`, `pmin{ub,sw}`,
+///   `pmax{ub,sw}`, `pmullw`, `pmovmskb`, `pshufd`, `punpck{l,h}{bw,wd,dq,qdq}`.
+/// - `PackedFp` (17): `add{ps,pd}`, `sub{ps,pd}`, `mul{ps,pd}`, `div{ps,pd}`,
+///   `sqrt{ps,pd}`, `min{ps,pd}`, `max{ps,pd}`, `shufps`, `movlhps`, `movhlps`.
+///   - Arithmetic, `sqrt`, and `min`/`max` bail out cleanly before touching
+///     state when `MXCSR` has `RC != 0`, `FTZ`, or `DAZ` set.
+///   - `min{ps,pd}` and `max{ps,pd}` use strict-greater `FCMGT` + `BSL` (NOT
+///     ARM64 `FMIN`/`FMAX` or `FCMGE`) so `a < b ? a : b` and `a > b ? a : b`
+///     match x86's second-operand-wins rule for NaN (unquieted) AND `±0.0`.
+///   - When `opts.exact_nan` is enabled, `add`/`sub`/`mul`/`div`/`sqrt` emit a
+///     fast-path NaN check (`v_fcmeq` + `v_uminv_s` + `cbnz`) with a branchless
+///     NEON fixup matching `x86_cpu.x86_nan32` / `x86_nan64` (first NaN source
+///     quieted, else negative real indefinite `0xFFC0_0000` / `0xFFF8_0000_0000_0000`).
+namespace x86_jit_ext
+
+priv const F32_QNAN_BIT: u64 = 0x0040_0000u64
+priv const F32_INDEF: u64 = 0xFFC0_0000u64
+priv const F64_QNAN_BIT: u64 = 0x0008_0000_0000_0000u64
+priv const F64_INDEF: u64 = 0xFFF8_0000_0000_0000u64
+priv const PMOVMSKB_WEIGHTS: u64 = 0x8040_2010_0804_0201u64
+
+priv fn is_neon_sse_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Movaps | .Movapd | .Movdqa | .Movups | .Movupd | .Movdqu | .Lddqu
+        | .Andps | .Andpd | .Andnps | .Andnpd | .Orps | .Orpd | .Xorps | .Xorpd
+        | .Pand | .Pandn | .Por | .Pxor
+        | .Paddb | .Paddw | .Paddd | .Paddq
+        | .Psubb | .Psubw | .Psubd | .Psubq
+        | .Paddsb | .Paddsw | .Paddusb | .Paddusw
+        | .Psubsb | .Psubsw | .Psubusb | .Psubusw
+        | .Pcmpeqb | .Pcmpeqw | .Pcmpeqd
+        | .Pcmpgtb | .Pcmpgtw | .Pcmpgtd
+        | .Pminub | .Pminsw | .Pmaxub | .Pmaxsw
+        | .Pmullw | .Pmovmskb | .Pshufd
+        | .Punpcklbw | .Punpcklwd | .Punpckldq | .Punpcklqdq
+        | .Punpckhbw | .Punpckhwd | .Punpckhdq | .Punpckhqdq
+        | .Addps | .Addpd | .Subps | .Subpd | .Mulps | .Mulpd | .Divps | .Divpd
+        | .Sqrtps | .Sqrtpd | .Minps | .Minpd | .Maxps | .Maxpd
+        | .Shufps | .Movlhps | .Movhlps => true
+        _ => false
+    }
+}
+
+/// Emit a legacy 128-bit SSE/SSE2 instruction if handled by `neon_sse`.
+priv fn try_lower_neon_sse(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<ExtLowerStep> {
+    match ins.mnemonic {
+        // Mov128
+        .Movaps | .Movapd | .Movdqa => .Some(lower_mov128(mut em, ins, true, true, done_count))
+        .Movups | .Movupd | .Movdqu => .Some(lower_mov128(mut em, ins, false, true, done_count))
+        .Lddqu => .Some(lower_mov128(mut em, ins, false, false, done_count))
+
+        // Bitwise128
+        .Andps | .Andpd | .Pand => .Some(lower_bitwise128(mut em, ins, 0u8, done_count))
+        .Andnps | .Andnpd | .Pandn => .Some(lower_bitwise128(mut em, ins, 1u8, done_count))
+        .Orps | .Orpd | .Por => .Some(lower_bitwise128(mut em, ins, 2u8, done_count))
+        .Xorps | .Xorpd | .Pxor => .Some(lower_bitwise128(mut em, ins, 3u8, done_count))
+
+        // PackedInt: wrapping add/sub (NEON ADD/SUB, opcode 16)
+        .Paddb => .Some(lower_packed_int_3same(mut em, ins, false, 0u32, 16u32, done_count))
+        .Paddw => .Some(lower_packed_int_3same(mut em, ins, false, 1u32, 16u32, done_count))
+        .Paddd => .Some(lower_packed_int_3same(mut em, ins, false, 2u32, 16u32, done_count))
+        .Paddq => .Some(lower_packed_int_3same(mut em, ins, false, 3u32, 16u32, done_count))
+        .Psubb => .Some(lower_packed_int_3same(mut em, ins, true, 0u32, 16u32, done_count))
+        .Psubw => .Some(lower_packed_int_3same(mut em, ins, true, 1u32, 16u32, done_count))
+        .Psubd => .Some(lower_packed_int_3same(mut em, ins, true, 2u32, 16u32, done_count))
+        .Psubq => .Some(lower_packed_int_3same(mut em, ins, true, 3u32, 16u32, done_count))
+
+        // PackedInt: saturating add/sub (SQADD/UQADD opcode 1, SQSUB/UQSUB opcode 5)
+        .Paddsb => .Some(lower_packed_int_3same(mut em, ins, false, 0u32, 1u32, done_count))
+        .Paddsw => .Some(lower_packed_int_3same(mut em, ins, false, 1u32, 1u32, done_count))
+        .Paddusb => .Some(lower_packed_int_3same(mut em, ins, true, 0u32, 1u32, done_count))
+        .Paddusw => .Some(lower_packed_int_3same(mut em, ins, true, 1u32, 1u32, done_count))
+        .Psubsb => .Some(lower_packed_int_3same(mut em, ins, false, 0u32, 5u32, done_count))
+        .Psubsw => .Some(lower_packed_int_3same(mut em, ins, false, 1u32, 5u32, done_count))
+        .Psubusb => .Some(lower_packed_int_3same(mut em, ins, true, 0u32, 5u32, done_count))
+        .Psubusw => .Some(lower_packed_int_3same(mut em, ins, true, 1u32, 5u32, done_count))
+
+        // PackedInt: compare eq/gt (CMEQ opcode 17, CMGT opcode 6)
+        .Pcmpeqb => .Some(lower_packed_int_3same(mut em, ins, true, 0u32, 17u32, done_count))
+        .Pcmpeqw => .Some(lower_packed_int_3same(mut em, ins, true, 1u32, 17u32, done_count))
+        .Pcmpeqd => .Some(lower_packed_int_3same(mut em, ins, true, 2u32, 17u32, done_count))
+        .Pcmpgtb => .Some(lower_packed_int_3same(mut em, ins, false, 0u32, 6u32, done_count))
+        .Pcmpgtw => .Some(lower_packed_int_3same(mut em, ins, false, 1u32, 6u32, done_count))
+        .Pcmpgtd => .Some(lower_packed_int_3same(mut em, ins, false, 2u32, 6u32, done_count))
+
+        // PackedInt: min/max/mullw (UMIN/SMIN 13, UMAX/SMAX 12, MUL 19)
+        .Pminub => .Some(lower_packed_int_3same(mut em, ins, true, 0u32, 13u32, done_count))
+        .Pmaxub => .Some(lower_packed_int_3same(mut em, ins, true, 0u32, 12u32, done_count))
+        .Pminsw => .Some(lower_packed_int_3same(mut em, ins, false, 1u32, 13u32, done_count))
+        .Pmaxsw => .Some(lower_packed_int_3same(mut em, ins, false, 1u32, 12u32, done_count))
+        .Pmullw => .Some(lower_packed_int_3same(mut em, ins, false, 1u32, 19u32, done_count))
+
+        // PackedInt: mask, shuffle, unpack
+        .Pmovmskb => .Some(lower_pmovmskb(mut em, ins))
+        .Pshufd => .Some(lower_pshufd(mut em, ins, done_count))
+        .Punpcklbw => .Some(lower_punpck(mut em, ins, 0u32, false, done_count))
+        .Punpcklwd => .Some(lower_punpck(mut em, ins, 1u32, false, done_count))
+        .Punpckldq => .Some(lower_punpck(mut em, ins, 2u32, false, done_count))
+        .Punpcklqdq => .Some(lower_punpck(mut em, ins, 3u32, false, done_count))
+        .Punpckhbw => .Some(lower_punpck(mut em, ins, 0u32, true, done_count))
+        .Punpckhwd => .Some(lower_punpck(mut em, ins, 1u32, true, done_count))
+        .Punpckhdq => .Some(lower_punpck(mut em, ins, 2u32, true, done_count))
+        .Punpckhqdq => .Some(lower_punpck(mut em, ins, 3u32, true, done_count))
+
+        // PackedFp
+        .Addps => .Some(lower_packed_fp_arith(mut em, ins, 0u8, false, done_count))
+        .Subps => .Some(lower_packed_fp_arith(mut em, ins, 1u8, false, done_count))
+        .Mulps => .Some(lower_packed_fp_arith(mut em, ins, 2u8, false, done_count))
+        .Divps => .Some(lower_packed_fp_arith(mut em, ins, 3u8, false, done_count))
+        .Addpd => .Some(lower_packed_fp_arith(mut em, ins, 0u8, true, done_count))
+        .Subpd => .Some(lower_packed_fp_arith(mut em, ins, 1u8, true, done_count))
+        .Mulpd => .Some(lower_packed_fp_arith(mut em, ins, 2u8, true, done_count))
+        .Divpd => .Some(lower_packed_fp_arith(mut em, ins, 3u8, true, done_count))
+        .Sqrtps => .Some(lower_packed_fp_sqrt(mut em, ins, false, done_count))
+        .Sqrtpd => .Some(lower_packed_fp_sqrt(mut em, ins, true, done_count))
+        .Minps => .Some(lower_packed_fp_minmax(mut em, ins, false, false, done_count))
+        .Maxps => .Some(lower_packed_fp_minmax(mut em, ins, true, false, done_count))
+        .Minpd => .Some(lower_packed_fp_minmax(mut em, ins, false, true, done_count))
+        .Maxpd => .Some(lower_packed_fp_minmax(mut em, ins, true, true, done_count))
+        .Shufps => .Some(lower_shufps(mut em, ins, done_count))
+        .Movlhps => .Some(lower_movhl_lh(mut em, ins, false))
+        .Movhlps => .Some(lower_movhl_lh(mut em, ins, true))
+
+        _ => .None
+    }
+}
+
+priv fn validate_xmm_or_mem(ins: x86_ir.DecodedInsn, index: u8) -> Option<x86_jit.BailoutReason> {
+    let op = ins.op(index)
+    match op.kind {
+        .Reg => if x86_interp.xmm16_index(op.reg).is_some() {
+            .None
+        } else {
+            .Some(.UnsupportedOperand)
+        }
+        .Mem => validate_mem(ins, op.mem)
+        _ => .Some(.UnsupportedOperand)
+    }
+}
+
+/// Load `xmm` or `m128` operand `index` into `vd`, emitting a strict 16-byte
+/// `#GP` alignment guard before touching memory when `require_align` is `true`.
+priv fn emit_load_xmm_or_mem128(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    index: u8,
+    vd: u32,
+    require_align: bool,
+    done_count: u32,
+) {
+    let op = ins.op(index)
+    if op.kind == .Reg {
+        em.asm.ldr_v(128u32, vd, R_CPU, xmm_off(op.reg.index()))
+    } else {
+        emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        if require_align {
+            emit_align_guard(mut em, R_ADDR, 16u64, ins.ip, done_count, .AlignmentGp)
+        }
+        emit_load_mem128(mut em, R_ADDR, vd)
+    }
+}
+
+/// Validate a standard 2-operand `xmm, xmm/m128` instruction and return `dst` index.
+priv fn validate_xmm_rm128(ins: x86_ir.DecodedInsn) -> Result<u8, x86_jit.BailoutReason> {
+    if ins.op_count != 2u8 {
+        return .Err(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg {
+        return .Err(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+        return .Err(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Err(r)
+    }
+    .Ok(d)
+}
+
+// ---------------------------------------------------------------------------
+// Mov128 & Bitwise128
+// ---------------------------------------------------------------------------
+
+priv fn lower_mov128(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    require_align: bool,
+    allow_store_and_rr: bool,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 0u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind == .Mem && op1.kind == .Mem {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if op0.kind == .Reg {
+        if !allow_store_and_rr && op1.kind != .Mem {
+            return .Bailout(.UnsupportedOperand)
+        }
+        let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T0, require_align, done_count)
+        em.asm.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+        .Continue
+    } else {
+        if !allow_store_and_rr {
+            return .Bailout(.UnsupportedOperand)
+        }
+        let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        // Check address alignment before touching memory or destination.
+        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        if require_align {
+            emit_align_guard(mut em, R_ADDR, 16u64, ins.ip, done_count, .AlignmentGp)
+        }
+        em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
+        emit_store_mem128(mut em, R_ADDR, V_T0)
+        .Continue
+    }
+}
+
+priv fn lower_bitwise128(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    kind: u8,
+    done_count: u32,
+) -> ExtLowerStep {
+    let d = match validate_xmm_rm128(ins) {
+        .Ok(idx) => idx
+        .Err(r) => return .Bailout(r)
+    }
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    match kind {
+        0u8 => em.asm.v_and(V_T0, V_T0, V_T1)
+        // x86 `andnp*`/`pandn`: `dst = (~dst) & src` == ARM64 `BIC src, dst`.
+        1u8 => em.asm.v_bic(V_T0, V_T1, V_T0)
+        2u8 => em.asm.v_orr(V_T0, V_T0, V_T1)
+        _ => em.asm.v_eor(V_T0, V_T0, V_T1)
+    }
+    em.asm.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// PackedInt
+// ---------------------------------------------------------------------------
+
+priv fn lower_packed_int_3same(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    u: bool,
+    size: u32,
+    opcode: u32,
+    done_count: u32,
+) -> ExtLowerStep {
+    let d = match validate_xmm_rm128(ins) {
+        .Ok(idx) => idx
+        .Err(r) => return .Bailout(r)
+    }
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    em.asm.neon_3same(u, size, opcode, V_T0, V_T0, V_T1)
+    em.asm.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    .Continue
+}
+
+priv fn lower_pmovmskb(mut em: ExtEmitter, ins: x86_ir.DecodedInsn) -> ExtLowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let dst_bits = op0.reg.bit_width().to_u32()
+    if dst_bits != 32u32 && dst_bits != 64u32 {
+        return .Bailout(.UnsupportedWidth { bits: dst_bits })
+    }
+    let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
+    em.asm.mov_imm(true, R_TMP, PMOVMSKB_WEIGHTS)
+    em.asm.v_dup(3u32, V_T2, R_TMP)
+    em.asm.v_cmlt0(0u32, V_T0, V_T0)
+    em.asm.v_and(V_T0, V_T0, V_T2)
+    // Three `ADDP .16B` reductions pack byte-lane MSBs 0..7 into byte 0 and 8..15 into byte 1.
+    em.asm.neon_3same(false, 0u32, 23u32, V_T0, V_T0, V_T0)
+    em.asm.neon_3same(false, 0u32, 23u32, V_T0, V_T0, V_T0)
+    em.asm.neon_3same(false, 0u32, 23u32, V_T0, V_T0, V_T0)
+    em.asm.v_umov_elem(1u32, R_T0, V_T0, 0u32)
+    emit_store_gpr(mut em, op0.reg, R_T0)
+    .Continue
+}
+
+priv fn lower_pshufd(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 3u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op2 = ins.op(2u8)
+    if op0.kind != .Reg || op2.kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let imm = op2.imm.to_u32() & 0xFFu32
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let s0 = imm & 3u32
+    let s1 = (imm >> 2) & 3u32
+    let s2 = (imm >> 4) & 3u32
+    let s3 = (imm >> 6) & 3u32
+    if imm == 0xE4u32 {
+        em.asm.str_v(128u32, V_T1, R_CPU, xmm_off(d))
+    } else if s0 == s1 && s1 == s2 && s2 == s3 {
+        em.asm.v_dup_lane_s(V_T0, V_T1, s0)
+        em.asm.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    } else {
+        em.asm.v_ins_lane(2u32, V_T0, 0u32, V_T1, s0)
+        em.asm.v_ins_lane(2u32, V_T0, 1u32, V_T1, s1)
+        em.asm.v_ins_lane(2u32, V_T0, 2u32, V_T1, s2)
+        em.asm.v_ins_lane(2u32, V_T0, 3u32, V_T1, s3)
+        em.asm.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    }
+    .Continue
+}
+
+priv fn lower_punpck(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    size: u32,
+    high: bool,
+    done_count: u32,
+) -> ExtLowerStep {
+    let d = match validate_xmm_rm128(ins) {
+        .Ok(idx) => idx
+        .Err(r) => return .Bailout(r)
+    }
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    if high {
+        em.asm.v_zip2(size, V_T0, V_T0, V_T1)
+    } else {
+        em.asm.v_zip1(size, V_T0, V_T0, V_T1)
+    }
+    em.asm.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// PackedFp (MXCSR-guarded, exact x86 NaN fixup, exact min/max)
+// ---------------------------------------------------------------------------
+
+/// Replace any NaN lane of `V_T2` with the exact x86-64 result (`x86_nan32` /
+/// `x86_nan64`) from `V_T0` (lhs) and `V_T1` (rhs, or sole input for `sqrt`).
+priv fn emit_packed_nan_fixup(mut em: ExtEmitter, is_f64: bool, unary_b: bool) {
+    if !em.opts.exact_nan {
+        return
+    }
+    em.asm.v_fcmeq(is_f64, V_T3, V_T2, V_T2)
+    em.asm.v_uminv_s(V_T4, V_T3)
+    em.asm.fmov_fg(false, R_TMP, V_T4)
+    let all_ok = em.asm.cbnz(false, R_TMP)
+
+    let sz: u32 = if is_f64 { 3u32 } else { 2u32 }
+    let indef = if is_f64 { F64_INDEF } else { F32_INDEF }
+    let qbit = if is_f64 { F64_QNAN_BIT } else { F32_QNAN_BIT }
+    em.asm.mov_imm(is_f64, R_TMP, indef)
+    em.asm.v_dup(sz, V_T4, R_TMP)
+    em.asm.mov_imm(is_f64, R_TMP, qbit)
+    em.asm.v_dup(sz, V_T5, R_TMP)
+
+    // `V_T7 = isnan(b) ? quiet(b) : indef`.
+    em.asm.v_orr(V_T6, V_T1, V_T5)
+    em.asm.v_fcmeq(is_f64, V_T7, V_T1, V_T1)
+    em.asm.v_bsl(V_T7, V_T4, V_T6)
+    if !unary_b {
+        // `V_T4 = isnan(a) ? quiet(a) : V_T7`.
+        em.asm.v_orr(V_T6, V_T0, V_T5)
+        em.asm.v_fcmeq(is_f64, V_T4, V_T0, V_T0)
+        em.asm.v_bsl(V_T4, V_T7, V_T6)
+        em.asm.v_bsl(V_T3, V_T2, V_T4)
+    } else {
+        em.asm.v_bsl(V_T3, V_T2, V_T7)
+    }
+    em.asm.v_mov(V_T2, V_T3)
+    em.asm.bind(all_ok)
+}
+
+priv fn lower_packed_fp_arith(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    op_code: u8,
+    is_f64: bool,
+    done_count: u32,
+) -> ExtLowerStep {
+    let d = match validate_xmm_rm128(ins) {
+        .Ok(idx) => idx
+        .Err(r) => return .Bailout(r)
+    }
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    em.asm.v_farith(is_f64, op_code, V_T2, V_T0, V_T1)
+    emit_packed_nan_fixup(mut em, is_f64, false)
+    em.asm.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    .Continue
+}
+
+priv fn lower_packed_fp_sqrt(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    is_f64: bool,
+    done_count: u32,
+) -> ExtLowerStep {
+    let d = match validate_xmm_rm128(ins) {
+        .Ok(idx) => idx
+        .Err(r) => return .Bailout(r)
+    }
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    em.asm.v_fsqrt(is_f64, V_T2, V_T1)
+    emit_packed_nan_fixup(mut em, is_f64, true)
+    em.asm.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    .Continue
+}
+
+priv fn lower_packed_fp_minmax(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    is_max: bool,
+    is_f64: bool,
+    done_count: u32,
+) -> ExtLowerStep {
+    let d = match validate_xmm_rm128(ins) {
+        .Ok(idx) => idx
+        .Err(r) => return .Bailout(r)
+    }
+    // Guard MXCSR so `DAZ` subnormal flushing falls back cleanly to `x86_x87_sse`.
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    // `min(a, b) = (b > a) ? a : b`; `max(a, b) = (a > b) ? a : b`.
+    // Using strict `FCMGT` ensures NaN in either operand and `±0.0` ties both
+    // produce a `0` mask lane and return the second operand `b` unquieted.
+    if is_max {
+        em.asm.v_fcmgt(is_f64, V_T2, V_T0, V_T1)
+    } else {
+        em.asm.v_fcmgt(is_f64, V_T2, V_T1, V_T0)
+    }
+    em.asm.v_bsl(V_T2, V_T0, V_T1)
+    em.asm.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    .Continue
+}
+
+priv fn lower_shufps(
+    mut em: ExtEmitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> ExtLowerStep {
+    if ins.op_count != 3u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op2 = ins.op(2u8)
+    if op0.kind != .Reg || op2.kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let imm = op2.imm.to_u32() & 0xFFu32
+    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    em.asm.v_ins_lane(2u32, V_T2, 0u32, V_T0, imm & 3u32)
+    em.asm.v_ins_lane(2u32, V_T2, 1u32, V_T0, (imm >> 2) & 3u32)
+    em.asm.v_ins_lane(2u32, V_T2, 2u32, V_T1, (imm >> 4) & 3u32)
+    em.asm.v_ins_lane(2u32, V_T2, 3u32, V_T1, (imm >> 6) & 3u32)
+    em.asm.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    .Continue
+}
+
+priv fn lower_movhl_lh(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, is_hl: bool) -> ExtLowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg || op1.kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    em.asm.ldr_v(128u32, V_T1, R_CPU, xmm_off(s))
+    if is_hl {
+        // `movhlps dst, src`: `(src.hi, dst.hi)`.
+        em.asm.v_zip2(3u32, V_T0, V_T1, V_T0)
+    } else {
+        // `movlhps dst, src`: `(dst.lo, src.lo)`.
+        em.asm.v_zip1(3u32, V_T0, V_T0, V_T1)
+    }
+    em.asm.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    .Continue
+}

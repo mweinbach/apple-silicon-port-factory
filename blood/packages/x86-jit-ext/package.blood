@@ -1,0 +1,46 @@
+/// `x86_jit_ext`: extended ARM64/NEON JIT emitters and strictly W^X polymorphic
+/// indirect-branch inline cache (`IcTable`) matching `x86_jit`'s exact AAPCS64
+/// compiled-block ABI.
+///
+/// Covers:
+/// - `neon_sse`: NEON-accelerated SSE/SSE2 128-bit moves (strict 16-byte `#GP`
+///   alignment guards on `movaps`/`movapd`/`movdqa`), 128-bit bitwise ops,
+///   packed integer ops (`padd*`/`psub*`/`pcmpeq*`/`pcmpgt*`/`pmin*`/`pmax*`/
+///   `pmullw`/`pmovmskb`/`pshufd`/`punpck*`), and packed FP ops (with runtime
+///   `MXCSR` default guard, exact x86 `min`/`max` `NaN`/`±0.0` second-operand-
+///   wins semantics, and exact x86 NaN propagation when `JitOptions.exact_nan`
+///   is enabled).
+/// - `bit_cmov`: `bswap`, `popcnt`, `lzcnt`, `tzcnt`, `bsf`/`bsr`, `bt`/`bts`/
+///   `btr`/`btc` (including `LOCK` memory forms), `rol`/`ror`, `shld`/`shrd`,
+///   `mov`, and fault-accurate branchless `cmovcc` (unconditional memory load
+///   before `csel`, plus 32-bit zero-extension even when untaken).
+/// - `atomic`: implicit-`LOCK` reg-mem `xchg`, `lock cmpxchg`, `lock xadd`,
+///   `lock add`/`sub`/`and`/`or`/`xor`/`inc`/`dec`/`neg`/`not` via ARM64 LSE
+///   (`swpal`/`casal`/`ldaddal`/`ldclral`/`ldeoral`/`ldsetal`) + `dmb ish`, and
+///   `cmpxchg16b` via `ldaxp`/`stlxp` with a 16-byte `#GP` alignment guard.
+/// - `ic`: strictly W^X `PROT_RW`-backed `IcTable` (2–4 ways per site) and
+///   ARM64 inline-cache probe emitters for indirect `jmp r/m64`, `call r/m64`,
+///   and `ret` / `ret imm16` (zero writes to executable code pages at runtime).
+///
+/// Declares `caps: []`, `test_caps: [.Env]` (for `X86_JIT_EXT_REQUIRE_JIT`),
+/// zero C/ObjC sources, zero `libs`/`frameworks`, and `ffi: Ffi { symbols: [] }`
+/// so it remains `--emit staticlib`-safe while allowing downstream workspace
+/// members and tests to wire `port_guest_mem.GuestMemSys`.
+Package {
+    name: "x86_jit_ext"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "x86_ir" }
+        Dep { name: "x86_cpu" }
+        Dep { name: "a64_encode" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "x86_interp", allow_ffi: true }
+        Dep { name: "x86_exec", allow_ffi: true }
+        Dep { name: "x86_jit", allow_ffi: true }
+        Dep { name: "x86_x87_sse", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}
