@@ -1,0 +1,195 @@
+/// Shared error types, process command specification, and checked byte/offset
+/// helpers for `shader_tools`.
+namespace shader_tools
+
+/// Typed, recoverable error for Metal toolchain invocation, `MTLB` inspection,
+/// and clean-room `d3dcompiler` operations.
+@derive(Eq, Show)
+pub enum ToolError {
+    InvalidInput { message: str }
+    Unsupported { message: str }
+    ToolchainUnavailable { message: str }
+    CompileFailed { tool: str, exit_code: i32, stderr: str }
+    NotFound { message: str }
+    Io { message: str }
+    Process { message: str }
+    Compression { message: str }
+    Dxbc { error: dxbc_core.DxbcError }
+}
+
+/// Format `e` as a concise, human-readable diagnostic string.
+pub fn ToolError.message(e: ToolError) -> str {
+    match e {
+        .InvalidInput { message } => "invalid input: $message"
+        .Unsupported { message } => "unsupported: $message"
+        .ToolchainUnavailable { message } => "toolchain unavailable: $message"
+        .CompileFailed { tool, exit_code, stderr } => {
+            if stderr.is_empty() {
+                "$tool failed with exit code $exit_code"
+            } else {
+                "$tool failed with exit code $exit_code: $stderr"
+            }
+        }
+        .NotFound { message } => "not found: $message"
+        .Io { message } => "I/O error: $message"
+        .Process { message } => "process error: $message"
+        .Compression { message } => "compression error: $message"
+        .Dxbc { error } => error.message()
+    }
+}
+
+/// Program executable and explicit argv vector (never passed through a shell).
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// Construct a `CommandSpec` from an executable path and argument vector.
+pub fn CommandSpec.new(program: str, move args: Vec<str>) -> CommandSpec {
+    CommandSpec { program: program.clone(), args }
+}
+
+/// Checked `u64` addition mapped to `ToolError.InvalidInput`.
+pub fn checked_add(a: u64, b: u64, context: str) -> u64 fails { ToolError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch {
+        _ => fail .InvalidInput { message: "$context: u64 addition overflow" }
+    }
+}
+
+/// Checked `u64` subtraction mapped to `ToolError.InvalidInput`.
+pub fn checked_sub(a: u64, b: u64, context: str) -> u64 fails { ToolError } {
+    try { port_bytes.checked_sub_u64(a, b)? } catch {
+        _ => fail .InvalidInput { message: "$context: u64 subtraction underflow" }
+    }
+}
+
+/// Checked `u64` multiplication mapped to `ToolError.InvalidInput`.
+pub fn checked_mul(a: u64, b: u64, context: str) -> u64 fails { ToolError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch {
+        _ => fail .InvalidInput { message: "$context: u64 multiplication overflow" }
+    }
+}
+
+/// Validate `[offset, offset + len)` against `total`, returning `(offset, end)`.
+pub fn checked_span(offset: u64, len: u64, total: u64, context: str) -> (u64, u64) fails { ToolError } {
+    try { port_bytes.checked_range(offset, len, total)? } catch {
+        _ => fail .InvalidInput { message: "$context: range out of bounds or overflow" }
+    }
+}
+
+/// Borrow a validated subslice `[offset, offset + len)` from `data`.
+pub fn checked_slice(data: [u8], offset: u64, len: u64, context: str) -> [u8] from { data } fails { ToolError } {
+    try { port_bytes.read_slice(data, offset, len)? } catch {
+        _ => fail .InvalidInput { message: "$context: slice out of bounds or overflow" }
+    }
+}
+
+/// Cap a preallocation count `requested` against `remaining / elem_min_bytes`
+/// so untrusted headers can never trigger huge `with_capacity` allocations.
+pub fn bounded_capacity(requested: u64, remaining: u64, elem_min_bytes: u64) -> u64 {
+    if elem_min_bytes == 0 {
+        return 0
+    }
+    let max_fit = remaining / elem_min_bytes
+    std.num.min(requested, max_fit)
+}
+
+/// Convert `value` to `u32`, failing with `ToolError.InvalidInput` if it exceeds `u32.MAX`.
+pub fn checked_u32(value: u64, context: str) -> u32 fails { ToolError } {
+    if value > std.u32.MAX.to_u64() {
+        fail .InvalidInput { message: "$context: value $value exceeds u32 max" }
+    }
+    value.to_u32()
+}
+
+/// Convert `value` to `u16`, failing with `ToolError.InvalidInput` if it exceeds `u16.MAX`.
+pub fn checked_u16(value: u64, context: str) -> u16 fails { ToolError } {
+    if value > std.u16.MAX.to_u64() {
+        fail .InvalidInput { message: "$context: value $value exceeds u16 max" }
+    }
+    value.to_u16()
+}
+
+/// Copy a borrowed byte slice into an owned `Vec<u8>`.
+pub fn slice_to_vec(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Return `true` iff `s` contains an interior NUL byte.
+pub fn has_nul_byte(s: str) -> bool {
+    let raw: [u8] = s
+    std.bytes.find_byte(raw, 0, raw.len(), 0u8) < raw.len()
+}
+
+/// Return `true` iff `s` contains any ASCII whitespace byte.
+pub fn has_ascii_whitespace(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if std.text.is_ascii_space(raw[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Read a little-endian `u16` at `offset`, mapping bounds failures to `ToolError.InvalidInput`.
+priv fn rd_u16(data: [u8], offset: u64, context: str) -> u16 fails { ToolError } {
+    try { port_bytes.read_u16_le(data, offset)? } catch {
+        _ => fail .InvalidInput { message: "$context: truncated u16 at offset $offset" }
+    }
+}
+
+/// Read a little-endian `u32` at `offset`, mapping bounds failures to `ToolError.InvalidInput`.
+priv fn rd_u32(data: [u8], offset: u64, context: str) -> u32 fails { ToolError } {
+    try { port_bytes.read_u32_le(data, offset)? } catch {
+        _ => fail .InvalidInput { message: "$context: truncated u32 at offset $offset" }
+    }
+}
+
+/// Read a little-endian `u64` at `offset`, mapping bounds failures to `ToolError.InvalidInput`.
+priv fn rd_u64(data: [u8], offset: u64, context: str) -> u64 fails { ToolError } {
+    try { port_bytes.read_u64_le(data, offset)? } catch {
+        _ => fail .InvalidInput { message: "$context: truncated u64 at offset $offset" }
+    }
+}
+
+/// Return a human-readable label for `std.sys.IoKind`.
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+}
+
+/// Format an `IoError` with caller context into `ToolError.Io`.
+priv fn map_io_err(context: str, err: std.sys.IoError) -> ToolError {
+    let label = io_kind_label(err.kind)
+    if err.path.is_empty() {
+        .Io { message: "$context: $label" }
+    } else {
+        .Io { message: "$context (${err.path}): $label" }
+    }
+}
+
+/// Convert `dxbc_core.DxbcError` into `ToolError.Dxbc`.
+priv fn map_dxbc_err(error: dxbc_core.DxbcError) -> ToolError {
+    .Dxbc { error }
+}
+
+/// Convert `port_zlib.ZlibError` into `ToolError.Compression`.
+priv fn map_zlib_err(context: str, err: port_zlib.ZlibError) -> ToolError {
+    .Compression { message: "$context: ${std.text.show(err)}" }
+}

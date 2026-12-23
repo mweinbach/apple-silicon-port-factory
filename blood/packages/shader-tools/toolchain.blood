@@ -1,0 +1,499 @@
+/// Apple native Metal offline compiler (`metal` / `metallib`) discovery, pure
+/// argv planning, and scoped process execution.
+///
+/// Uses only Apple's `xcrun metal` / `metallib` tools (or explicit
+/// `PORT_METAL_BIN` / `PORT_METALLIB_BIN` overrides). Never invokes `libdxilconv`
+/// or Apple Metal Shader Converter, and never interpolates arguments through a shell.
+namespace shader_tools
+
+/// Environment variable overriding the `metal` compiler executable path.
+pub const ENV_METAL_BIN: str = "PORT_METAL_BIN"
+
+/// Environment variable overriding the `metallib` linker executable path.
+pub const ENV_METALLIB_BIN: str = "PORT_METALLIB_BIN"
+
+/// Target Apple SDK for offline `metal` discovery and deployment flags.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MetalSdk {
+    MacOs
+    IOs
+    IOsSimulator
+}
+
+/// Convert `MetalSdk` to `shader_types.ApplePlatform`.
+pub fn MetalSdk.to_platform(sdk: MetalSdk) -> shader_types.ApplePlatform {
+    match sdk {
+        .MacOs => .MacOS
+        .IOs => .Ios
+        .IOsSimulator => .IosSimulator
+    }
+}
+
+/// Convert `shader_types.ApplePlatform` to `MetalSdk`.
+pub fn MetalSdk.from_platform(platform: shader_types.ApplePlatform) -> MetalSdk {
+    match platform {
+        .MacOS => .MacOs
+        .Ios => .IOs
+        .IosSimulator => .IOsSimulator
+    }
+}
+
+/// Return the `xcrun -sdk` name (`"macosx"`, `"iphoneos"`, `"iphonesimulator"`).
+pub fn MetalSdk.sdk_name(sdk: MetalSdk) -> str {
+    sdk.to_platform().sdk()
+}
+
+/// Return the minimum-OS compiler flag prefix for `sdk`.
+pub fn MetalSdk.min_os_flag_prefix(sdk: MetalSdk) -> str {
+    match sdk {
+        .MacOs => "-mmacosx-version-min="
+        .IOs => "-mios-version-min="
+        .IOsSimulator => "-mios-simulator-version-min="
+    }
+}
+
+/// Metal Shading Language standard passed via `-std=`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MetalStd {
+    Metal3_1
+    Metal3_2
+    Metal4_0
+    Metal4_1
+}
+
+/// Return the `-std=` identifier (for example `"metal4.0"`).
+pub fn MetalStd.as_str(s: MetalStd) -> str {
+    match s {
+        .Metal3_1 => "metal3.1"
+        .Metal3_2 => "metal3.2"
+        .Metal4_0 => "metal4.0"
+        .Metal4_1 => "metal4.1"
+    }
+}
+
+/// Parse a `-std=` identifier into `MetalStd`.
+pub fn MetalStd.from_str(raw: str) -> Option<MetalStd> {
+    if raw == "metal3.1" {
+        .Some(.Metal3_1)
+    } else if raw == "metal3.2" {
+        .Some(.Metal3_2)
+    } else if raw == "metal4.0" {
+        .Some(.Metal4_0)
+    } else if raw == "metal4.1" {
+        .Some(.Metal4_1)
+    } else {
+        .None
+    }
+}
+
+/// Preprocessor macro definition passed to `metal` via `-DNAME` or `-DNAME=VALUE`.
+@derive(Eq, Hash, Show)
+pub struct MacroDefine {
+    pub name: str
+    pub value: Option<str>
+}
+
+/// Construct a valueless macro definition (`-DNAME`).
+pub fn MacroDefine.flag(name: str) -> MacroDefine {
+    MacroDefine { name: name.clone(), value: .None }
+}
+
+/// Construct a macro definition with an explicit value (`-DNAME=VALUE`).
+pub fn MacroDefine.with_value(name: str, value: str) -> MacroDefine {
+    MacroDefine { name: name.clone(), value: .Some(value.clone()) }
+}
+
+/// Options controlling offline `metal` compilation (MSL -> AIR).
+@derive(Eq, Show)
+pub struct CompileOptions {
+    pub sdk: MetalSdk = .MacOs
+    pub std: MetalStd = .Metal4_0
+    pub min_os_version: str = "26.0"
+    pub fast_math: bool = false
+    pub preserve_invariance: bool = true
+    pub debug_info: bool = false
+    pub defines: Vec<MacroDefine> = []
+    pub extra_warnings: bool = false
+}
+
+/// Construct safe-math macOS Metal 4.0 defaults (`min_os_version: "26.0"`,
+/// `fast_math: false`, `preserve_invariance: true`).
+pub fn CompileOptions.default_macos() -> CompileOptions {
+    CompileOptions {}
+}
+
+/// Resolved `metal` compiler and `metallib` linker paths for a target SDK.
+@derive(Eq, Show)
+pub struct MetalToolchain {
+    pub sdk: MetalSdk
+    pub metal_bin: str
+    pub metallib_bin: str
+}
+
+priv fn validate_non_empty_arg(value: str, label: str) fails { ToolError } {
+    if value.is_empty() {
+        fail .InvalidInput { message: "$label must not be empty" }
+    }
+    if has_nul_byte(value) {
+        fail .InvalidInput { message: "$label must not contain NUL bytes" }
+    }
+}
+
+/// Build the explicit argv list for compiling `src_path` (MSL) to `air_path` (AIR).
+///
+/// Always emits `-std=...`, minimum OS version (`-mmacosx-version-min=...` /
+/// `-mios-version-min=...` / `-mios-simulator-version-min=...`), explicit math
+/// mode (`-ffast-math`/`-fno-fast-math` and `-ffp-contract=fast`/`off`), and
+/// `-fpreserve-invariance` when enabled. Never invokes a shell.
+pub fn build_metal_compile_args(
+    src_path: str,
+    air_path: str,
+    opts: CompileOptions,
+) -> Vec<str> fails { ToolError } {
+    validate_non_empty_arg(src_path, "src_path")?
+    validate_non_empty_arg(air_path, "air_path")?
+    validate_non_empty_arg(opts.min_os_version, "min_os_version")?
+    if has_ascii_whitespace(opts.min_os_version) {
+        fail .InvalidInput { message: "min_os_version must not contain whitespace" }
+    }
+    let args: Vec<str> = Vec.with_capacity(14 + opts.defines.len())
+    args.push("-std=${opts.std.as_str()}")
+    args.push("${opts.sdk.min_os_flag_prefix()}${opts.min_os_version}")
+    args.push("-O2")
+    if opts.fast_math {
+        args.push("-ffast-math")
+        args.push("-ffp-contract=fast")
+    } else {
+        args.push("-fno-fast-math")
+        args.push("-ffp-contract=off")
+    }
+    if opts.preserve_invariance {
+        args.push("-fpreserve-invariance")
+    }
+    if opts.debug_info {
+        args.push("-g")
+        args.push("-frecord-sources")
+    }
+    if opts.extra_warnings {
+        args.push("-Wall")
+        args.push("-Wextra")
+    }
+    for def in opts.defines {
+        validate_non_empty_arg(def.name, "define name")?
+        if has_ascii_whitespace(def.name) || def.name.contains("=") {
+            fail .InvalidInput { message: "define name must not contain whitespace or '='" }
+        }
+        match def.value {
+            .None => args.push("-D${def.name}")
+            .Some(v) => {
+                if has_nul_byte(v) {
+                    fail .InvalidInput { message: "define value must not contain NUL bytes" }
+                }
+                args.push("-D${def.name}=$v")
+            }
+        }
+    }
+    args.push("-c")
+    args.push(src_path.clone())
+    args.push("-o")
+    args.push(air_path.clone())
+    args
+}
+
+/// Build the explicit argv list for linking `air_paths` into `out_path` (`.metallib`).
+pub fn build_metallib_link_args(air_paths: [str], out_path: str) -> Vec<str> fails { ToolError } {
+    if air_paths.is_empty() {
+        fail .InvalidInput { message: "metallib link requires at least one AIR input" }
+    }
+    validate_non_empty_arg(out_path, "out_path")?
+    let args: Vec<str> = Vec.with_capacity(air_paths.len() + 2)
+    for p in air_paths {
+        validate_non_empty_arg(p, "air_path")?
+        args.push(p.clone())
+    }
+    args.push("-o")
+    args.push(out_path.clone())
+    args
+}
+
+/// Build a full `CommandSpec` for compiling `src_path` to `air_path` with `tc`.
+pub fn plan_metal_compile(
+    tc: MetalToolchain,
+    src_path: str,
+    air_path: str,
+    opts: CompileOptions,
+) -> CommandSpec fails { ToolError } {
+    validate_non_empty_arg(tc.metal_bin, "metal_bin")?
+    let args = build_metal_compile_args(src_path, air_path, opts)?
+    CommandSpec.new(tc.metal_bin, move args)
+}
+
+/// Build a full `CommandSpec` for linking `air_paths` into `out_path` with `tc`.
+pub fn plan_metallib_link(
+    tc: MetalToolchain,
+    air_paths: [str],
+    out_path: str,
+) -> CommandSpec fails { ToolError } {
+    validate_non_empty_arg(tc.metallib_bin, "metallib_bin")?
+    let args = build_metallib_link_args(air_paths, out_path)?
+    CommandSpec.new(tc.metallib_bin, move args)
+}
+
+/// Return `true` iff `path` exists as a regular file (and has an execute bit on POSIX).
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || has_nul_byte(path) {
+        return false
+    }
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return false }
+    if st.kind != .File {
+        return false
+    }
+    // Virtual in-memory filesystems report mode 0 (no POSIX mode bits tracked).
+    st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16
+}
+
+priv fn run_spec(spec: CommandSpec) -> std.sys.Output needs { std.sys.Process } fails { ToolError } {
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        std.sys.arg(mut cmd, a)
+    }
+    try { std.sys.Process.run_status(cmd)? } catch {
+        err => {
+            if err.kind is .NotFound {
+                fail .ToolchainUnavailable { message: "executable not found: ${spec.program}" }
+            }
+            let label = io_kind_label(err.kind)
+            fail .Process { message: "failed to spawn ${spec.program}: $label" }
+        }
+    }
+}
+
+priv fn first_non_empty_line(text: str) -> Option<str> {
+    let lines = text.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+priv fn resolve_tool(
+    env_name: str,
+    tool_name: str,
+    sdk: MetalSdk,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let env_val = std.sys.Env.var_non_empty(env_name)
+    if env_val is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if !is_executable_file(trimmed) {
+                fail .ToolchainUnavailable {
+                    message: "$env_name does not point to an executable file: $trimmed"
+                }
+            }
+            return trimmed
+        }
+    }
+    let sdk_name = sdk.sdk_name()
+    let args: Vec<str> = ["-sdk", sdk_name.clone(), "-f", tool_name.clone()]
+    let spec = CommandSpec.new("xcrun", move args)
+    let out = try { run_spec(spec)? } catch {
+        ToolError.ToolchainUnavailable { .. } => {
+            fail .ToolchainUnavailable {
+                message: "xcrun is not installed; cannot locate $tool_name for sdk $sdk_name"
+            }
+        }
+        e => fail e
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {}
+        .Code { code } => {
+            let detail = out.stderr.trim()
+            if detail.is_empty() {
+                fail .ToolchainUnavailable {
+                    message: "xcrun -sdk $sdk_name -f $tool_name exited with status $code"
+                }
+            }
+            fail .ToolchainUnavailable {
+                message: "xcrun -sdk $sdk_name -f $tool_name failed: $detail"
+            }
+        }
+        .Signal { number } => {
+            fail .ToolchainUnavailable {
+                message: "xcrun -sdk $sdk_name -f $tool_name terminated by signal $number"
+            }
+        }
+        .Unknown => {
+            fail .ToolchainUnavailable {
+                message: "xcrun -sdk $sdk_name -f $tool_name failed with unknown status"
+            }
+        }
+    }
+    let .Some(found) = first_non_empty_line(out.stdout) else {
+        fail .ToolchainUnavailable {
+            message: "xcrun -sdk $sdk_name -f $tool_name returned empty output"
+        }
+    }
+    if !is_executable_file(found) {
+        fail .ToolchainUnavailable {
+            message: "xcrun returned non-executable path for $tool_name: $found"
+        }
+    }
+    found
+}
+
+/// Discover Apple's `metal` and `metallib` tools for `MetalSdk.MacOs`.
+///
+/// Checks `PORT_METAL_BIN` and `PORT_METALLIB_BIN` first (failing with
+/// `ToolError.ToolchainUnavailable` without silent fallback if an explicit
+/// override does not point to an executable file), then queries
+/// `xcrun -sdk macosx -f metal` and `metallib`.
+pub fn discover_metal_toolchain() -> MetalToolchain needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    discover_metal_toolchain_for(.MacOs)?
+}
+
+/// Discover Apple's `metal` and `metallib` tools for an explicit `sdk`.
+pub fn discover_metal_toolchain_for(
+    sdk: MetalSdk,
+) -> MetalToolchain needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let metal_bin = resolve_tool(ENV_METAL_BIN, "metal", sdk)?
+    let metallib_bin = resolve_tool(ENV_METALLIB_BIN, "metallib", sdk)?
+    MetalToolchain { sdk, metal_bin, metallib_bin }
+}
+
+/// Create a fresh, collision-free per-invocation directory inside `temp_dir`.
+priv fn create_scratch_dir(temp_dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+    validate_non_empty_arg(temp_dir, "temp_dir")?
+    try { std.sys.Fs.make_dir_all(temp_dir)? } catch {
+        err => fail map_io_err("create temp_dir", err)
+    }
+    let pid = std.sys.Process.pid()
+    let (_, seed) = std.sys.Fs.temp_seed("shader-tools")
+    for attempt in 0u64..1024u64 {
+        let leaf = "shader-tools-$pid-$seed-$attempt"
+        let candidate = std.path.join(temp_dir, leaf)
+        let res = try std.sys.Fs.create_dir(candidate)
+        match res {
+            .Ok(()) => return candidate
+            .Err(err) => {
+                if !(err.kind is .Exists) {
+                    fail map_io_err("create scratch directory", err)
+                }
+            }
+        }
+    }
+    fail .Io { message: "exhausted scratch directory attempts under $temp_dir" }
+}
+
+priv fn check_tool_exit(tool: str, out: std.sys.Output) fails { ToolError } {
+    match out.status {
+        .Code { code } if code == 0u8 => {}
+        .Code { code } => {
+            let err_text = out.stderr.trim()
+            let detail = if err_text.is_empty() { out.stdout.trim() } else { err_text }
+            fail .CompileFailed { tool: tool.clone(), exit_code: code.to_i32(), stderr: detail }
+        }
+        .Signal { number } => {
+            fail .Process { message: "$tool terminated by signal $number" }
+        }
+        .Unknown => {
+            fail .Process { message: "$tool exited with unknown status" }
+        }
+    }
+}
+
+/// Compile Metal Shading Language bytes (`msl_bytes`) into AIR bitcode bytes
+/// using `tc.metal_bin`, placing temporaries inside a scoped subdirectory of
+/// `temp_dir` that is always removed via `defer`.
+pub fn compile_msl_to_air(
+    tc: MetalToolchain,
+    msl_bytes: [u8],
+    opts: CompileOptions,
+    temp_dir: str,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+    if msl_bytes.is_empty() {
+        fail .InvalidInput { message: "msl_bytes must not be empty" }
+    }
+    validate_non_empty_arg(tc.metal_bin, "metal_bin")?
+    let work_dir = create_scratch_dir(temp_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+    }
+    let src_path = std.path.join(work_dir, "shader.metal")
+    let air_path = std.path.join(work_dir, "shader.air")
+    try { std.sys.Fs.write(src_path, slice_to_vec(msl_bytes))? } catch {
+        err => fail map_io_err("write MSL source", err)
+    }
+    let spec = plan_metal_compile(tc, src_path, air_path, opts)?
+    let out = run_spec(spec)?
+    check_tool_exit("metal", out)?
+    let air = try { std.sys.Fs.read(air_path)? } catch {
+        err => fail map_io_err("read compiled AIR output", err)
+    }
+    if air.is_empty() {
+        fail .CompileFailed { tool: "metal", exit_code: 0, stderr: "metal produced an empty AIR output" }
+    }
+    air
+}
+
+/// Link one or more AIR bitcode blobs into a `.metallib` (`MTLB`) container
+/// using `tc.metallib_bin`, cleaning up all temporary files via `defer`.
+///
+/// Validates the produced binary with `parse_metallib` so an ignored or
+/// corrupted output is never silently returned as a valid library.
+pub fn link_air_to_metallib(
+    tc: MetalToolchain,
+    air_blobs: [Vec<u8>],
+    temp_dir: str,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+    if air_blobs.is_empty() {
+        fail .InvalidInput { message: "air_blobs must not be empty" }
+    }
+    for i in 0u64..air_blobs.len() {
+        if air_blobs[i].is_empty() {
+            fail .InvalidInput { message: "air_blobs[$i] must not be empty" }
+        }
+    }
+    validate_non_empty_arg(tc.metallib_bin, "metallib_bin")?
+    let work_dir = create_scratch_dir(temp_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+    }
+    let air_paths: Vec<str> = Vec.with_capacity(air_blobs.len())
+    for i in 0u64..air_blobs.len() {
+        let p = std.path.join(work_dir, "input_$i.air")
+        try { std.sys.Fs.write(p, air_blobs[i].clone())? } catch {
+            err => fail map_io_err("write AIR input", err)
+        }
+        air_paths.push(p)
+    }
+    let out_path = std.path.join(work_dir, "shader.metallib")
+    let spec = plan_metallib_link(tc, air_paths, out_path)?
+    let out = run_spec(spec)?
+    check_tool_exit("metallib", out)?
+    let lib = try { std.sys.Fs.read(out_path)? } catch {
+        err => fail map_io_err("read linked metallib", err)
+    }
+    let _ = try { parse_metallib(lib)? } catch {
+        e => fail .CompileFailed {
+            tool: "metallib"
+            exit_code: 0
+            stderr: "invalid metallib output: ${e.message()}"
+        }
+    }
+    lib
+}
+
+/// Compile MSL source bytes to AIR and link the result into a validated `.metallib`.
+pub fn compile_msl_to_metallib(
+    tc: MetalToolchain,
+    msl_bytes: [u8],
+    opts: CompileOptions,
+    temp_dir: str,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+    let air = compile_msl_to_air(tc, msl_bytes, opts, temp_dir)?
+    let blobs: Vec<Vec<u8>> = [air]
+    link_air_to_metallib(tc, blobs, temp_dir)?
+}

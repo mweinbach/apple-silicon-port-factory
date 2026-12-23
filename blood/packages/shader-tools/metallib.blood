@@ -1,0 +1,445 @@
+/// Pure, overflow-checked parser and inspector for Apple's `MTLB` (`.metallib`)
+/// binary library container format (88-byte header + tagged function list).
+namespace shader_tools
+
+/// Magic 4-byte prefix of an Apple `.metallib` container.
+pub const MTLB_MAGIC: port_bytes.FourCc = port_bytes.FourCc { bytes: b"MTLB" }
+
+/// Fixed size of the global `MTLB` file header in bytes.
+pub const MTLB_HEADER_SIZE: u64 = 88
+
+/// Minimum size of one function-list record (`u32 size` + 4-byte `ENDT` tag).
+priv const MTLB_MIN_FN_RECORD_SIZE: u64 = 8
+
+/// Bit 15 in the `u16` header version-major word marks macOS libraries in `MTLB`.
+priv const MTLB_VERSION_MACOS_BIT: u16 = 0x8000u16
+
+/// Library file type byte stored at offset 10 of the `MTLB` header.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MetallibFileType {
+    Executable
+    CoreImage
+    Dynamic
+    Companion
+    Stitchable
+    Unknown { raw: u8 }
+}
+
+/// Decode a raw `MTLB` file-type byte.
+pub fn MetallibFileType.from_raw(raw: u8) -> MetallibFileType {
+    match raw {
+        0u8 => .Executable
+        1u8 => .CoreImage
+        2u8 => .Dynamic
+        3u8 => .Companion
+        4u8 => .Stitchable
+        _ => .Unknown { raw }
+    }
+}
+
+/// Encode `MetallibFileType` back to its raw header byte.
+pub fn MetallibFileType.to_raw(ft: MetallibFileType) -> u8 {
+    match ft {
+        .Executable => 0u8
+        .CoreImage => 1u8
+        .Dynamic => 2u8
+        .Companion => 3u8
+        .Stitchable => 4u8
+        .Unknown { raw } => raw
+    }
+}
+
+/// Function kind byte stored in an `MTLB` `TYPE` tag.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MetallibFunctionType {
+    Vertex
+    Fragment
+    Kernel
+    Unqualified
+    Visible
+    Extern
+    Intersection
+    Mesh
+    Object
+    Unknown { raw: u8 }
+}
+
+/// Decode a raw `TYPE` tag byte.
+pub fn MetallibFunctionType.from_raw(raw: u8) -> MetallibFunctionType {
+    match raw {
+        0u8 => .Vertex
+        1u8 => .Fragment
+        2u8 => .Kernel
+        3u8 => .Unqualified
+        4u8 => .Visible
+        5u8 => .Extern
+        6u8 => .Intersection
+        7u8 => .Mesh
+        8u8 => .Object
+        _ => .Unknown { raw }
+    }
+}
+
+/// Encode `MetallibFunctionType` back to its raw `TYPE` tag byte.
+pub fn MetallibFunctionType.to_raw(ft: MetallibFunctionType) -> u8 {
+    match ft {
+        .Vertex => 0u8
+        .Fragment => 1u8
+        .Kernel => 2u8
+        .Unqualified => 3u8
+        .Visible => 4u8
+        .Extern => 5u8
+        .Intersection => 6u8
+        .Mesh => 7u8
+        .Object => 8u8
+        .Unknown { raw } => raw
+    }
+}
+
+/// Map `MetallibFunctionType` to `shader_types.ShaderStage` when there is a
+/// direct pipeline-stage correspondence.
+pub fn MetallibFunctionType.to_shader_stage(ft: MetallibFunctionType) -> Option<shader_types.ShaderStage> {
+    match ft {
+        .Vertex => .Some(.Vertex)
+        .Fragment => .Some(.Fragment)
+        .Kernel => .Some(.Compute)
+        .Intersection => .Some(.Intersection)
+        .Mesh => .Some(.Mesh)
+        .Object => .Some(.Amplification)
+        _ => .None
+    }
+}
+
+/// Two-component `(major, minor)` version stored in `MTLB` headers and `VERS` tags.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct MetallibVersion {
+    pub major: u16
+    pub minor: u16
+}
+
+/// Format a `MetallibVersion` as `"major.minor"`.
+pub fn MetallibVersion.format(v: MetallibVersion) -> str {
+    "${v.major}.${v.minor}"
+}
+
+/// Offset/length directory entry in the 88-byte `MTLB` header.
+///
+/// For `function_list`, Apple stores `size` excluding the leading 4-byte `u32`
+/// function count, so the full section occupies `[offset, offset + 4 + size)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct MetallibSection {
+    pub offset: u64
+    pub size: u64
+}
+
+/// Decoded 88-byte `MTLB` container header.
+@derive(Eq, Hash, Show)
+pub struct MetallibHeader {
+    /// Raw `u16` at offset 4 (includes `0x8000` macOS target flag when set).
+    pub version_raw: u16
+    /// Container major version (`version_raw & 0x7FFF`).
+    pub version_major: u16
+    /// Container minor version (offset 6).
+    pub version_minor: u16
+    /// Container update/patch version (offset 8).
+    pub version_update: u16
+    /// `true` when bit 15 (`0x8000`) of `version_raw` is set.
+    pub is_macos_flag: bool
+    /// Library file type (offset 10).
+    pub file_type: MetallibFileType
+    /// Raw target OS tag byte (offset 11; e.g. `0x81` macOS, `0x82` iOS, `0x87` iOS Simulator).
+    pub target_os_raw: u8
+    /// Recognized `shader_types.ApplePlatform`, if `target_os_raw` matches a known tag.
+    pub platform: Option<shader_types.ApplePlatform>
+    /// Minimum target OS `(major, minor)` (offsets 12..16).
+    pub os_version: MetallibVersion
+    /// Total file size in bytes (offset 16), verified equal to the input length.
+    pub file_size: u64
+    /// Function-list directory entry (offsets 24..40).
+    pub function_list: MetallibSection
+    /// Public metadata directory entry (offsets 40..56).
+    pub public_metadata: MetallibSection
+    /// Private metadata directory entry (offsets 56..72).
+    pub private_metadata: MetallibSection
+    /// Embedded AIR bitcode directory entry (offsets 72..88).
+    pub bitcode: MetallibSection
+}
+
+/// Parsed function record from an `MTLB` function list.
+@derive(Eq)
+pub struct MetallibFunction {
+    pub name: str
+    pub func_type: MetallibFunctionType
+    pub sha256_hash: Option<[u8; 32]>
+    pub public_meta_offset: Option<u64>
+    pub private_meta_offset: Option<u64>
+    pub bitcode_offset: Option<u64>
+    pub bitcode_size: Option<u64>
+    pub source_offset: Option<u64>
+    pub air_version: Option<MetallibVersion>
+    pub language_version: Option<MetallibVersion>
+}
+
+/// Complete parsed `MTLB` header and function directory.
+@derive(Eq)
+pub struct MetallibInfo {
+    pub header: MetallibHeader
+    pub functions: Vec<MetallibFunction>
+}
+
+priv fn mtlb_err(msg: str) -> ToolError {
+    .InvalidInput { message: "MTLB: $msg" }
+}
+
+priv fn read_section(data: [u8], off: u64, min_start: u64, extra_prefix: u64, total: u64, label: str) -> (MetallibSection, u64) fails { ToolError } {
+    let start = rd_u64(data, off, "MTLB $label offset")?
+    let size = rd_u64(data, off + 8, "MTLB $label size")?
+    if start < min_start {
+        fail mtlb_err("$label section starts at $start, overlapping prior region ending at $min_start")
+    }
+    let with_prefix = checked_add(start, extra_prefix, "MTLB $label prefix")?
+    let end = checked_add(with_prefix, size, "MTLB $label end")?
+    if end > total {
+        fail mtlb_err("$label section end $end exceeds file size $total")
+    }
+    (MetallibSection { offset: start, size }, end)
+}
+
+/// Parse and strictly validate the 88-byte `MTLB` header without walking the
+/// function list. Rejects truncated buffers, bad magic, mismatched file size,
+/// overflowing ranges, overlapping/out-of-order sections, and empty bitcode.
+pub fn parse_metallib_header(bytes: [u8]) -> MetallibHeader fails { ToolError } {
+    if bytes.len() < MTLB_HEADER_SIZE {
+        fail mtlb_err("truncated header (${bytes.len()} bytes, need $MTLB_HEADER_SIZE)")
+    }
+    let magic = try { port_bytes.read_fourcc(bytes, 0)? } catch {
+        _ => fail mtlb_err("truncated magic")
+    }
+    if magic != MTLB_MAGIC {
+        fail mtlb_err("missing MTLB magic")
+    }
+    let version_raw = rd_u16(bytes, 4, "MTLB version_raw")?
+    let version_minor = rd_u16(bytes, 6, "MTLB version_minor")?
+    let version_update = rd_u16(bytes, 8, "MTLB version_update")?
+    let file_type = MetallibFileType.from_raw(bytes[10])
+    let target_os_raw = bytes[11]
+    let platform = shader_types.ApplePlatform.from_mtlb_tag(target_os_raw)
+    let os_major = rd_u16(bytes, 12, "MTLB os_major")?
+    let os_minor = rd_u16(bytes, 14, "MTLB os_minor")?
+    let file_size = rd_u64(bytes, 16, "MTLB file_size")?
+    if file_size != bytes.len() {
+        fail mtlb_err("header file_size $file_size does not match input length ${bytes.len()}")
+    }
+    let (function_list, after_fn) = read_section(bytes, 24, MTLB_HEADER_SIZE, 4, file_size, "function_list")?
+    let (public_metadata, after_pub) = read_section(bytes, 40, after_fn, 0, file_size, "public_metadata")?
+    let (private_metadata, after_priv) = read_section(bytes, 56, after_pub, 0, file_size, "private_metadata")?
+    let (bitcode, _) = read_section(bytes, 72, after_priv, 0, file_size, "bitcode")?
+    if bitcode.size == 0 {
+        fail mtlb_err("bitcode section must not be empty")
+    }
+    MetallibHeader {
+        version_raw
+        version_major: version_raw & 0x7FFFu16
+        version_minor
+        version_update
+        is_macos_flag: (version_raw & MTLB_VERSION_MACOS_BIT) != 0u16
+        file_type
+        target_os_raw
+        platform
+        os_version: MetallibVersion { major: os_major, minor: os_minor }
+        file_size
+        function_list
+        public_metadata
+        private_metadata
+        bitcode
+    }
+}
+
+priv fn parse_function_record(
+    rec_bytes: [u8],
+    header: MetallibHeader,
+) -> MetallibFunction fails { ToolError } {
+    let rec = port_bytes.Reader.new(rec_bytes)
+    let name: Option<str> = .None
+    let func_type: Option<MetallibFunctionType> = .None
+    let sha256_hash: Option<[u8; 32]> = .None
+    let public_meta_offset: Option<u64> = .None
+    let private_meta_offset: Option<u64> = .None
+    let bitcode_offset: Option<u64> = .None
+    let bitcode_size: Option<u64> = .None
+    let source_offset: Option<u64> = .None
+    let air_version: Option<MetallibVersion> = .None
+    let language_version: Option<MetallibVersion> = .None
+    let saw_endt = false
+    let tag_endt = port_bytes.FourCc { bytes: b"ENDT" }
+    let tag_name = port_bytes.FourCc { bytes: b"NAME" }
+    let tag_type = port_bytes.FourCc { bytes: b"TYPE" }
+    let tag_hash = port_bytes.FourCc { bytes: b"HASH" }
+    let tag_mdsz = port_bytes.FourCc { bytes: b"MDSZ" }
+    let tag_offt = port_bytes.FourCc { bytes: b"OFFT" }
+    let tag_vers = port_bytes.FourCc { bytes: b"VERS" }
+    let tag_soff = port_bytes.FourCc { bytes: b"SOFF" }
+
+    while !rec.is_empty() {
+        let tag = try { rec.fourcc()? } catch {
+            _ => fail mtlb_err("truncated tag in function record")
+        }
+        if tag == tag_endt {
+            saw_endt = true
+            break
+        }
+        let vlen = try { rec.u16_le()?.to_u64() } catch {
+            _ => fail mtlb_err("truncated tag length in function record")
+        }
+        let val = try { rec.take(vlen)? } catch {
+            _ => fail mtlb_err("truncated tag payload in function record")
+        }
+        if tag == tag_name {
+            if name.is_some() { fail mtlb_err("duplicate NAME tag") }
+            if vlen == 0 || val[vlen - 1] != 0u8 {
+                fail mtlb_err("NAME tag must be NUL-terminated")
+            }
+            let text = try { port_bytes.read_cstr(val, 0)? } catch {
+                _ => fail mtlb_err("invalid UTF-8 in NAME tag")
+            }
+            if text.len() + 1 != vlen || text.is_empty() {
+                fail mtlb_err("NAME tag is empty or contains interior NUL")
+            }
+            name = .Some(text)
+        } else if tag == tag_type {
+            if func_type.is_some() { fail mtlb_err("duplicate TYPE tag") }
+            if vlen != 1 { fail mtlb_err("TYPE tag must be 1 byte") }
+            func_type = .Some(MetallibFunctionType.from_raw(val[0]))
+        } else if tag == tag_hash {
+            if sha256_hash.is_some() { fail mtlb_err("duplicate HASH tag") }
+            if vlen != 32 { fail mtlb_err("HASH tag must be 32 bytes") }
+            let digest: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                digest[i] = val[i]
+            }
+            sha256_hash = .Some(digest)
+        } else if tag == tag_mdsz {
+            if bitcode_size.is_some() { fail mtlb_err("duplicate MDSZ tag") }
+            if vlen != 8 { fail mtlb_err("MDSZ tag must be 8 bytes") }
+            bitcode_size = .Some(std.bytes.load_u64_le(val, 0))
+        } else if tag == tag_offt {
+            if bitcode_offset.is_some() { fail mtlb_err("duplicate OFFT tag") }
+            if vlen != 24 { fail mtlb_err("OFFT tag must be 24 bytes") }
+            public_meta_offset = .Some(std.bytes.load_u64_le(val, 0))
+            private_meta_offset = .Some(std.bytes.load_u64_le(val, 8))
+            bitcode_offset = .Some(std.bytes.load_u64_le(val, 16))
+        } else if tag == tag_vers {
+            if air_version.is_some() { fail mtlb_err("duplicate VERS tag") }
+            if vlen != 8 { fail mtlb_err("VERS tag must be 8 bytes") }
+            air_version = .Some(MetallibVersion {
+                major: std.bytes.load_u16_le(val, 0)
+                minor: std.bytes.load_u16_le(val, 2)
+            })
+            language_version = .Some(MetallibVersion {
+                major: std.bytes.load_u16_le(val, 4)
+                minor: std.bytes.load_u16_le(val, 6)
+            })
+        } else if tag == tag_soff {
+            if source_offset.is_some() { fail mtlb_err("duplicate SOFF tag") }
+            if vlen != 8 { fail mtlb_err("SOFF tag must be 8 bytes") }
+            source_offset = .Some(std.bytes.load_u64_le(val, 0))
+        }
+        // Unknown extension tags (e.g. RFLT, LAYR, TESS) are already bounds-checked above.
+    }
+
+    if !saw_endt {
+        fail mtlb_err("function record missing ENDT terminator")
+    }
+    if !rec.is_empty() {
+        fail mtlb_err("trailing bytes after ENDT in function record")
+    }
+    let .Some(fn_name) = name else { fail mtlb_err("function record missing NAME tag") }
+    let .Some(fn_type) = func_type else { fail mtlb_err("function record missing TYPE tag") }
+
+    if public_meta_offset is .Some(po) && po > header.public_metadata.size {
+        fail mtlb_err("function public metadata offset exceeds section size")
+    }
+    if private_meta_offset is .Some(pro) && pro > header.private_metadata.size {
+        fail mtlb_err("function private metadata offset exceeds section size")
+    }
+    if bitcode_offset is .Some(bo) && bo > header.bitcode.size {
+        fail mtlb_err("function bitcode offset exceeds section size")
+    }
+    if bitcode_size is .Some(bs) {
+        let base = bitcode_offset ?? 0u64
+        let _ = checked_span(base, bs, header.bitcode.size, "MTLB function bitcode range")?
+    }
+
+    MetallibFunction {
+        name: fn_name
+        func_type: fn_type
+        sha256_hash
+        public_meta_offset
+        private_meta_offset
+        bitcode_offset
+        bitcode_size
+        source_offset
+        air_version
+        language_version
+    }
+}
+
+/// Parse an `MTLB` container's 88-byte header and complete function list.
+pub fn parse_metallib(bytes: [u8]) -> MetallibInfo fails { ToolError } {
+    let header = parse_metallib_header(bytes)?
+    let fn_total = checked_add(header.function_list.size, 4, "MTLB function_list span")?
+    let fn_slice = checked_slice(bytes, header.function_list.offset, fn_total, "MTLB function_list")?
+    let records = port_bytes.Reader.new(fn_slice)
+    let count = try { records.u32_le()?.to_u64() } catch {
+        _ => fail mtlb_err("truncated function count")
+    }
+    let max_entries = records.remaining() / MTLB_MIN_FN_RECORD_SIZE
+    if count > max_entries {
+        fail mtlb_err("function count $count exceeds maximum $max_entries for remaining bytes")
+    }
+    let cap = bounded_capacity(count, records.remaining(), MTLB_MIN_FN_RECORD_SIZE)
+    let functions: Vec<MetallibFunction> = Vec.with_capacity(cap)
+    for _ in 0u64..count {
+        let raw_size = try { records.u32_le()?.to_u64() } catch {
+            _ => fail mtlb_err("truncated function record size")
+        }
+        let body_len = checked_sub(raw_size, 4, "MTLB function record size")?
+        let body = try { records.take(body_len)? } catch {
+            _ => fail mtlb_err("function record exceeds function_list bounds")
+        }
+        let func = parse_function_record(body, header)?
+        functions.push(func)
+    }
+    if !records.is_empty() {
+        fail mtlb_err("trailing bytes in function_list section")
+    }
+    MetallibInfo { header, functions }
+}
+
+/// Look up a function by exact name inside `info`.
+pub fn MetallibInfo.find_function(info: MetallibInfo, name: str) -> Option<MetallibFunction> {
+    for f in info.functions {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// Borrow the embedded AIR bitcode slice for `func` from the backing `bytes`
+/// buffer (requiring `OFFT` and `MDSZ` tags on `func`).
+pub fn MetallibInfo.function_bitcode(
+    info: MetallibInfo,
+    bytes: [u8],
+    func: MetallibFunction,
+) -> [u8] from { bytes } fails { ToolError } {
+    let .Some(rel_off) = func.bitcode_offset else {
+        fail .NotFound { message: "MTLB function '${func.name}' has no OFFT tag" }
+    }
+    let .Some(len) = func.bitcode_size else {
+        fail .NotFound { message: "MTLB function '${func.name}' has no MDSZ tag" }
+    }
+    let _ = checked_span(rel_off, len, info.header.bitcode.size, "MTLB function bitcode")?
+    let abs_off = checked_add(info.header.bitcode.offset, rel_off, "MTLB function bitcode abs")?
+    checked_slice(bytes, abs_off, len, "MTLB function bitcode slice")?
+}

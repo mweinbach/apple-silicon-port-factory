@@ -1,0 +1,1686 @@
+/// Clean-room `d3dcompiler_47` blob part extraction/replacement, shader stripping,
+/// `BSCD` 1.1 / `[MS-CAB]` 2.2 shader archive compression/decompression, and
+/// DXBC/DXIL shader reflection over plain byte slices (`[u8]`).
+///
+/// Operates purely on byte slices via `dxbc_core`, `port_bytes`, and `port_zlib`
+/// (zero guest pointers, so this package stays free of `port_guest_mem`).
+///
+/// Archive format note (`compress_shaders` / `decompress_shaders`):
+/// Retail `d3dcompiler_43/46/47` wraps a Microsoft `[MS-CAB]` v1.3 (`MSCF`)
+/// archive in a 32-byte `BSCD` v1.1 header (`"BSCD"`, `0x0001_0001u32`, `0u32`,
+/// `shader_count: u32`, 16 zero bytes). Each member is named `'S'` + 4-byte
+/// FourCC + little-endian base-64 shader index (digit 0 = `'!'`). DX9 SM 1-3
+/// token streams use FourCC `"0000"`. Retail DLLs write LZX and read NONE/MSZIP/LZX;
+/// this clean-room module writes MSZIP (`'C','K'` + raw DEFLATE with 32 KiB
+/// cross-block sliding window via `port_zlib`) and reads both NONE and MSZIP,
+/// returning `ToolError.Unsupported` honestly for LZX or Quantum folders.
+namespace shader_tools
+
+// Additional DXBC FourCC tags not already exported by `dxbc_core`.
+pub const FOURCC_SDBG: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SDBG" }
+pub const FOURCC_SPDB: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SPDB" }
+pub const FOURCC_ILDB: port_bytes.FourCc = port_bytes.FourCc { bytes: b"ILDB" }
+pub const FOURCC_ILDN: port_bytes.FourCc = port_bytes.FourCc { bytes: b"ILDN" }
+pub const FOURCC_PRIV: port_bytes.FourCc = port_bytes.FourCc { bytes: b"PRIV" }
+pub const FOURCC_AON9: port_bytes.FourCc = port_bytes.FourCc { bytes: b"Aon9" }
+pub const FOURCC_XNAP: port_bytes.FourCc = port_bytes.FourCc { bytes: b"XNAP" }
+pub const FOURCC_XNAS: port_bytes.FourCc = port_bytes.FourCc { bytes: b"XNAS" }
+pub const FOURCC_SDTL: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SDTL" }
+pub const FOURCC_PERF: port_bytes.FourCc = port_bytes.FourCc { bytes: b"PERF" }
+pub const FOURCC_SMID: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SMID" }
+pub const FOURCC_IFCE: port_bytes.FourCc = port_bytes.FourCc { bytes: b"IFCE" }
+
+/// `D3DCOMPILER_STRIP_REFLECTION_DATA` (`0x0000_0001`).
+pub const STRIP_REFLECTION_DATA: u32 = 1u32
+/// `D3DCOMPILER_STRIP_DEBUG_INFO` (`0x0000_0002`).
+pub const STRIP_DEBUG_INFO: u32 = 2u32
+/// `D3DCOMPILER_STRIP_TEST_BLOBS` (`0x0000_0004`).
+pub const STRIP_TEST_BLOBS: u32 = 4u32
+/// `D3DCOMPILER_STRIP_PRIVATE_DATA` (`0x0000_0008`).
+pub const STRIP_PRIVATE_DATA: u32 = 8u32
+/// `D3DCOMPILER_STRIP_ROOT_SIGNATURE` (`0x0000_0010`).
+pub const STRIP_ROOT_SIGNATURE: u32 = 16u32
+priv const STRIP_KNOWN_MASK: u32 = 0x1Fu32
+
+/// `D3D_COMPRESS_SHADER_KEEP_ALL_PARTS` (`0x0000_0001`).
+pub const D3D_COMPRESS_SHADER_KEEP_ALL_PARTS: u32 = 1u32
+
+priv const BSCD_HEADER_SIZE: u64 = 32
+priv const BSCD_VERSION_1_1: u32 = 0x0001_0001u32
+priv const BSCD_MAX_GROUPS: u64 = 20
+priv const BSCD_MAX_PARTS_PER_SHADER: u64 = 4096
+priv const BSCD_MAX_SHADERS: u64 = 65_535
+priv const BSCD_MAX_OUTPUT: u64 = 268_435_456 // 256 MiB
+priv const BSCD_RAW_TAG: [u8; 4] = b"0000"
+priv const EMPTY_SIG_PAYLOAD: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8]
+
+priv const CAB_VERSION_1_3: u16 = 0x0103u16
+priv const CAB_FLAG_RESERVE_PRESENT: u16 = 0x0004u16
+priv const CAB_MAX_CHUNK: u64 = 32_768
+priv const CAB_MAX_COMPRESSED_CHUNK: u64 = 32_768 + 6_144
+priv const TCOMP_MASK_TYPE: u16 = 0x000Fu16
+priv const TCOMP_TYPE_NONE: u16 = 0x0000u16
+priv const TCOMP_TYPE_MSZIP: u16 = 0x0001u16
+priv const TCOMP_TYPE_QUANTUM: u16 = 0x0002u16
+priv const TCOMP_TYPE_LZX: u16 = 0x0003u16
+
+priv const RDEF_MAX_RECORDS: u64 = 4096
+
+/// `D3D_BLOB_PART` enumeration from `<d3dcompiler.h>`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum D3DBlobPart {
+    InputSignatureBlob
+    OutputSignatureBlob
+    InputAndOutputSignatureBlob
+    PatchConstantSignatureBlob
+    AllSignatureBlob
+    DebugInfo
+    LegacyShader
+    XnaPrepassShader
+    XnaShader
+    Pdb
+    PrivateData
+    RootSignature
+    DebugName
+    TestAlternateShader
+    TestCompileDetails
+    TestCompilePerf
+    TestCompileReport
+}
+
+/// Convert `D3DBlobPart` to its numeric `<d3dcompiler.h>` constant.
+pub fn D3DBlobPart.to_raw(part: D3DBlobPart) -> u32 {
+    match part {
+        .InputSignatureBlob => 0u32
+        .OutputSignatureBlob => 1u32
+        .InputAndOutputSignatureBlob => 2u32
+        .PatchConstantSignatureBlob => 3u32
+        .AllSignatureBlob => 4u32
+        .DebugInfo => 5u32
+        .LegacyShader => 6u32
+        .XnaPrepassShader => 7u32
+        .XnaShader => 8u32
+        .Pdb => 9u32
+        .PrivateData => 10u32
+        .RootSignature => 11u32
+        .DebugName => 12u32
+        .TestAlternateShader => 0x8000u32
+        .TestCompileDetails => 0x8001u32
+        .TestCompilePerf => 0x8002u32
+        .TestCompileReport => 0x8003u32
+    }
+}
+
+/// Parse a numeric `<d3dcompiler.h>` `D3D_BLOB_PART` value.
+pub fn D3DBlobPart.from_raw(raw: u32) -> Option<D3DBlobPart> {
+    match raw {
+        0u32 => .Some(.InputSignatureBlob)
+        1u32 => .Some(.OutputSignatureBlob)
+        2u32 => .Some(.InputAndOutputSignatureBlob)
+        3u32 => .Some(.PatchConstantSignatureBlob)
+        4u32 => .Some(.AllSignatureBlob)
+        5u32 => .Some(.DebugInfo)
+        6u32 => .Some(.LegacyShader)
+        7u32 => .Some(.XnaPrepassShader)
+        8u32 => .Some(.XnaShader)
+        9u32 => .Some(.Pdb)
+        10u32 => .Some(.PrivateData)
+        11u32 => .Some(.RootSignature)
+        12u32 => .Some(.DebugName)
+        0x8000u32 => .Some(.TestAlternateShader)
+        0x8001u32 => .Some(.TestCompileDetails)
+        0x8002u32 => .Some(.TestCompilePerf)
+        0x8003u32 => .Some(.TestCompileReport)
+        _ => .None
+    }
+}
+
+/// Bitmask wrapper for `D3DCOMPILER_STRIP_FLAGS`.
+@derive(Copy, Eq, Hash, Show)
+pub struct D3DCompilerStripFlags {
+    pub bits: u32
+}
+
+pub fn D3DCompilerStripFlags.none() -> D3DCompilerStripFlags {
+    D3DCompilerStripFlags { bits: 0u32 }
+}
+
+pub fn D3DCompilerStripFlags.from_bits(bits: u32) -> D3DCompilerStripFlags {
+    D3DCompilerStripFlags { bits }
+}
+
+pub fn D3DCompilerStripFlags.with(f: D3DCompilerStripFlags, mask: u32) -> D3DCompilerStripFlags {
+    D3DCompilerStripFlags { bits: f.bits | mask }
+}
+
+pub fn D3DCompilerStripFlags.contains(f: D3DCompilerStripFlags, mask: u32) -> bool {
+    (f.bits & mask) == mask
+}
+
+pub fn D3DCompilerStripFlags.is_empty(f: D3DCompilerStripFlags) -> bool {
+    f.bits == 0u32
+}
+
+pub fn D3DCompilerStripFlags.has_unknown_bits(f: D3DCompilerStripFlags) -> bool {
+    (f.bits & (std.u32.MAX ^ STRIP_KNOWN_MASK)) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Blob part extraction, insertion/replacement, and stripping
+// ---------------------------------------------------------------------------
+
+priv fn parse_exact_dxbc(dxbc: [u8]) -> dxbc_core.Container from { dxbc } fails { ToolError } {
+    let c = try { dxbc_core.Container.parse(dxbc)? } catch {
+        e => fail map_dxbc_err(e)
+    }
+    if c.total_size != dxbc.len() {
+        fail .InvalidInput {
+            message: "DXBC container size ${c.total_size} does not match input length ${dxbc.len()}"
+        }
+    }
+    c
+}
+
+priv fn is_input_sig_tag(tag: port_bytes.FourCc) -> bool {
+    tag == dxbc_core.FOURCC_ISGN || tag == dxbc_core.FOURCC_ISG1
+}
+
+priv fn is_output_sig_tag(tag: port_bytes.FourCc) -> bool {
+    tag == dxbc_core.FOURCC_OSGN || tag == dxbc_core.FOURCC_OSG5 || tag == dxbc_core.FOURCC_OSG1
+}
+
+priv fn is_patch_sig_tag(tag: port_bytes.FourCc) -> bool {
+    tag == dxbc_core.FOURCC_PCSG || tag == dxbc_core.FOURCC_PSG1
+}
+
+priv fn part_matches_tag(part: D3DBlobPart, tag: port_bytes.FourCc) -> bool {
+    match part {
+        .InputSignatureBlob => is_input_sig_tag(tag)
+        .OutputSignatureBlob => is_output_sig_tag(tag)
+        .PatchConstantSignatureBlob => is_patch_sig_tag(tag)
+        .DebugInfo => tag == FOURCC_SDBG
+        .LegacyShader => tag == FOURCC_AON9
+        .XnaPrepassShader => tag == FOURCC_XNAP
+        .XnaShader => tag == FOURCC_XNAS
+        .Pdb => tag == FOURCC_SPDB
+        .PrivateData => tag == FOURCC_PRIV
+        .RootSignature => tag == dxbc_core.FOURCC_RTS0
+        .DebugName => tag == FOURCC_ILDN
+        .TestCompileDetails => tag == FOURCC_SDTL
+        .TestCompilePerf => tag == FOURCC_PERF
+        _ => false
+    }
+}
+
+priv fn canonical_insert_tag(part: D3DBlobPart) -> port_bytes.FourCc fails { ToolError } {
+    match part {
+        .InputSignatureBlob => dxbc_core.FOURCC_ISGN
+        .OutputSignatureBlob => dxbc_core.FOURCC_OSGN
+        .PatchConstantSignatureBlob => dxbc_core.FOURCC_PCSG
+        .DebugInfo => FOURCC_SDBG
+        .LegacyShader => FOURCC_AON9
+        .XnaPrepassShader => FOURCC_XNAP
+        .XnaShader => FOURCC_XNAS
+        .Pdb => FOURCC_SPDB
+        .PrivateData => FOURCC_PRIV
+        .RootSignature => dxbc_core.FOURCC_RTS0
+        .DebugName => FOURCC_ILDN
+        .TestCompileDetails => FOURCC_SDTL
+        .TestCompilePerf => FOURCC_PERF
+        .InputAndOutputSignatureBlob | .AllSignatureBlob => {
+            fail .InvalidInput { message: "cannot insert or replace composite signature blob part" }
+        }
+        .TestAlternateShader | .TestCompileReport => {
+            fail .Unsupported { message: "internal test-compiler blob part FourCC is undocumented" }
+        }
+    }
+}
+
+priv fn find_unique_part(c: dxbc_core.Container, part: D3DBlobPart) -> Option<dxbc_core.PartEntry> fails { ToolError } {
+    let found: Option<dxbc_core.PartEntry> = .None
+    for entry in c.parts {
+        if part_matches_tag(part, entry.fourcc) {
+            if found.is_some() {
+                fail .InvalidInput { message: "duplicate DXBC chunk for ${std.text.show(part)}" }
+            }
+            found = .Some(entry)
+        }
+    }
+    found
+}
+
+priv fn wrap_entries(c: dxbc_core.Container, entries: [dxbc_core.PartEntry]) -> Vec<u8> fails { ToolError } {
+    let builder = dxbc_core.ContainerBuilder.new()
+    for entry in entries {
+        let payload = c.part_data(entry)
+        try { builder.push(entry.fourcc, payload)? } catch {
+            e => fail map_dxbc_err(e)
+        }
+    }
+    try { builder.finish()? } catch {
+        e => fail map_dxbc_err(e)
+    }
+}
+
+/// Extract the raw payload of the first chunk matching `fourcc` from `dxbc`.
+pub fn get_chunk_raw(dxbc: [u8], fourcc: port_bytes.FourCc) -> Vec<u8> fails { ToolError } {
+    let c = parse_exact_dxbc(dxbc)?
+    let .Some(payload) = c.part(fourcc) else {
+        fail .NotFound { message: "DXBC chunk '${dxbc_core.format_fourcc(fourcc)}' not found" }
+    }
+    slice_to_vec(payload)
+}
+
+/// Extract a blob part from a DXBC container (matching `D3DGetBlobPart`).
+///
+/// Signature parts (`0..=4`) and `RootSignature` (`RTS0`) are returned wrapped
+/// in a freshly signed DXBC container (matching `d3dcompiler_47`, `CreateInputLayout`,
+/// and `D3D12SerializeRootSignature`). All other single-chunk parts (`PrivateData`,
+/// `Pdb`, `DebugInfo`, `DebugName`, `LegacyShader`, `Xna*`, `TestCompile*`) are
+/// returned as their raw chunk payload bytes.
+pub fn get_blob_part(dxbc: [u8], part: D3DBlobPart) -> Vec<u8> fails { ToolError } {
+    let c = parse_exact_dxbc(dxbc)?
+    match part {
+        .InputSignatureBlob | .OutputSignatureBlob | .PatchConstantSignatureBlob | .RootSignature => {
+            let .Some(entry) = find_unique_part(c, part)? else {
+                fail .NotFound { message: "DXBC blob part ${std.text.show(part)} not found" }
+            }
+            wrap_entries(c, [entry])?
+        }
+        .InputAndOutputSignatureBlob => {
+            let .Some(inp) = find_unique_part(c, .InputSignatureBlob)? else {
+                fail .NotFound { message: "DXBC input signature not found" }
+            }
+            let .Some(outp) = find_unique_part(c, .OutputSignatureBlob)? else {
+                fail .NotFound { message: "DXBC output signature not found" }
+            }
+            wrap_entries(c, [inp, outp])?
+        }
+        .AllSignatureBlob => {
+            let picked: Vec<dxbc_core.PartEntry> = []
+            if find_unique_part(c, .InputSignatureBlob)? is .Some(inp) {
+                picked.push(inp)
+            }
+            if find_unique_part(c, .OutputSignatureBlob)? is .Some(outp) {
+                picked.push(outp)
+            }
+            if find_unique_part(c, .PatchConstantSignatureBlob)? is .Some(pcs) {
+                picked.push(pcs)
+            }
+            if picked.is_empty() {
+                fail .NotFound { message: "DXBC container contains no signature chunks" }
+            }
+            wrap_entries(c, picked)?
+        }
+        .TestAlternateShader | .TestCompileReport => {
+            fail .Unsupported { message: "internal test-compiler blob part FourCC is undocumented" }
+        }
+        _ => {
+            let .Some(entry) = find_unique_part(c, part)? else {
+                fail .NotFound { message: "DXBC blob part ${std.text.show(part)} not found" }
+            }
+            slice_to_vec(c.part_data(entry))
+        }
+    }
+}
+
+/// Convenience wrapper for `get_blob_part(dxbc, .DebugInfo)` (`D3DGetDebugInfo`).
+pub fn get_debug_info(dxbc: [u8]) -> Vec<u8> fails { ToolError } {
+    get_blob_part(dxbc, .DebugInfo)?
+}
+
+/// Convenience wrapper for `get_blob_part(dxbc, .InputSignatureBlob)` (`D3DGetInputSignatureBlob`).
+pub fn get_input_signature(dxbc: [u8]) -> Vec<u8> fails { ToolError } {
+    get_blob_part(dxbc, .InputSignatureBlob)?
+}
+
+/// Convenience wrapper for `get_blob_part(dxbc, .OutputSignatureBlob)` (`D3DGetOutputSignatureBlob`).
+pub fn get_output_signature(dxbc: [u8]) -> Vec<u8> fails { ToolError } {
+    get_blob_part(dxbc, .OutputSignatureBlob)?
+}
+
+/// Convenience wrapper for `get_blob_part(dxbc, .InputAndOutputSignatureBlob)`.
+pub fn get_input_and_output_signature(dxbc: [u8]) -> Vec<u8> fails { ToolError } {
+    get_blob_part(dxbc, .InputAndOutputSignatureBlob)?
+}
+
+/// Convenience wrapper for `get_blob_part(dxbc, .RootSignature)`.
+pub fn get_root_signature(dxbc: [u8]) -> Vec<u8> fails { ToolError } {
+    get_blob_part(dxbc, .RootSignature)?
+}
+
+priv fn is_wrapped_part(part: D3DBlobPart) -> bool {
+    part is .InputSignatureBlob | .OutputSignatureBlob | .PatchConstantSignatureBlob | .RootSignature
+}
+
+/// Insert or replace a single-chunk blob part in `dxbc` and re-sign the DXBC
+/// modified-MD5 checksum via `dxbc_core`.
+///
+/// If a matching chunk already exists and `overwrite` is `false`, fails with
+/// `ToolError.InvalidInput`. For DXBC-wrapped parts (single signatures and
+/// `RootSignature`), a single-part DXBC container matching `part` is unwrapped
+/// automatically so `get_blob_part` -> `set_blob_part` round-trips cleanly.
+/// Unwrapped parts (including `PrivateData`) are always stored verbatim.
+pub fn set_blob_part(
+    dxbc: [u8],
+    part: D3DBlobPart,
+    data: [u8],
+    overwrite: bool,
+) -> Vec<u8> fails { ToolError } {
+    let default_tag = canonical_insert_tag(part)?
+    let insert_tag = default_tag
+    let payload_off: u64 = 0
+    let payload_len = data.len()
+    if is_wrapped_part(part) && dxbc_core.Container.is_container(data) {
+        let inner = parse_exact_dxbc(data)?
+        if inner.parts.len() != 1 || !part_matches_tag(part, inner.parts[0].fourcc) {
+            fail .InvalidInput {
+                message: "wrapped replacement blob must contain exactly one matching chunk"
+            }
+        }
+        insert_tag = inner.parts[0].fourcc
+        payload_off = inner.parts[0].data_offset
+        payload_len = inner.parts[0].data_len
+    }
+    let payload = checked_slice(data, payload_off, payload_len, "set_blob_part payload")?
+    let c = parse_exact_dxbc(dxbc)?
+    let existing = find_unique_part(c, part)?
+    if existing.is_some() && !overwrite {
+        fail .InvalidInput {
+            message: "DXBC blob part ${std.text.show(part)} already exists and overwrite is false"
+        }
+    }
+    let builder = dxbc_core.ContainerBuilder.new()
+    let replaced = false
+    for entry in c.parts {
+        if part_matches_tag(part, entry.fourcc) {
+            let keep_tag = if is_wrapped_part(part) && dxbc_core.Container.is_container(data) {
+                insert_tag
+            } else {
+                entry.fourcc
+            }
+            try { builder.push(keep_tag, payload)? } catch {
+                e => fail map_dxbc_err(e)
+            }
+            replaced = true
+        } else {
+            try { builder.push(entry.fourcc, c.part_data(entry))? } catch {
+                e => fail map_dxbc_err(e)
+            }
+        }
+    }
+    if !replaced {
+        try { builder.push(insert_tag, payload)? } catch {
+            e => fail map_dxbc_err(e)
+        }
+    }
+    try { builder.finish()? } catch {
+        e => fail map_dxbc_err(e)
+    }
+}
+
+/// Remove a single-chunk blob part from `dxbc` (if present) and re-sign the checksum.
+pub fn remove_blob_part(dxbc: [u8], part: D3DBlobPart) -> Vec<u8> fails { ToolError } {
+    let _ = canonical_insert_tag(part)?
+    let c = parse_exact_dxbc(dxbc)?
+    let builder = dxbc_core.ContainerBuilder.new()
+    for entry in c.parts {
+        if !part_matches_tag(part, entry.fourcc) {
+            try { builder.push(entry.fourcc, c.part_data(entry))? } catch {
+                e => fail map_dxbc_err(e)
+            }
+        }
+    }
+    try { builder.finish()? } catch {
+        e => fail map_dxbc_err(e)
+    }
+}
+
+priv fn should_strip_tag(tag: port_bytes.FourCc, flags: D3DCompilerStripFlags) -> bool {
+    if flags.contains(STRIP_REFLECTION_DATA)
+        && (tag == dxbc_core.FOURCC_RDEF || tag == dxbc_core.FOURCC_STAT || tag == FOURCC_IFCE)
+    {
+        return true
+    }
+    if flags.contains(STRIP_DEBUG_INFO)
+        && (tag == FOURCC_SDBG || tag == FOURCC_SPDB || tag == FOURCC_ILDB || tag == FOURCC_ILDN)
+    {
+        return true
+    }
+    if flags.contains(STRIP_TEST_BLOBS)
+        && (tag == FOURCC_SDTL || tag == FOURCC_PERF || tag == FOURCC_SMID)
+    {
+        return true
+    }
+    if flags.contains(STRIP_PRIVATE_DATA) && tag == FOURCC_PRIV {
+        return true
+    }
+    if flags.contains(STRIP_ROOT_SIGNATURE) && tag == dxbc_core.FOURCC_RTS0 {
+        return true
+    }
+    false
+}
+
+/// Strip matching chunks from `dxbc` according to `flags` and re-sign the DXBC
+/// modified-MD5 checksum via `dxbc_core` (matching `D3DStripShader`).
+pub fn strip_shader(dxbc: [u8], flags: D3DCompilerStripFlags) -> Vec<u8> fails { ToolError } {
+    if flags.has_unknown_bits() {
+        fail .InvalidInput { message: "unknown D3DCompilerStripFlags bits: ${flags.bits}" }
+    }
+    let c = parse_exact_dxbc(dxbc)?
+    let builder = dxbc_core.ContainerBuilder.new()
+    for entry in c.parts {
+        if !should_strip_tag(entry.fourcc, flags) {
+            try { builder.push(entry.fourcc, c.part_data(entry))? } catch {
+                e => fail map_dxbc_err(e)
+            }
+        }
+    }
+    try { builder.finish()? } catch {
+        e => fail map_dxbc_err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BSCD 1.1 / [MS-CAB] 2.2 shader archive compression & decompression
+// ---------------------------------------------------------------------------
+
+/// Result of range or indexed shader decompression (`D3DDecompressShaders`).
+@derive(Eq, Show)
+pub struct DecompressedShaders {
+    pub total_shaders: u32
+    pub shaders: Vec<Option<Vec<u8>>>
+}
+
+priv struct ArchiveEntry {
+    tag: [u8; 4]
+    shader_index: u32
+    data: Vec<u8>
+}
+
+priv struct TagGroup {
+    tag: [u8; 4]
+    members: Vec<ArchiveEntry>
+}
+
+@derive(Copy)
+priv struct DecodedMember {
+    tag: [u8; 4]
+    shader_index: u32
+    start: u64
+    len: u64
+}
+
+priv struct DecodedFolder {
+    bytes: Vec<u8>
+    members: Vec<DecodedMember>
+}
+
+priv struct NamedPart {
+    tag: [u8; 4]
+    data: Vec<u8>
+}
+
+priv fn is_ascii_tag(tag: [u8; 4]) -> bool {
+    for i in 0u64..4u64 {
+        if tag[i] == 0u8 || tag[i] >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_optional_bscd_part(tag: port_bytes.FourCc, data: [u8]) -> bool {
+    if tag == FOURCC_SDTL
+        || tag == FOURCC_SMID
+        || tag == dxbc_core.FOURCC_RDEF
+        || tag == FOURCC_PERF
+        || tag == FOURCC_SDBG
+        || tag == dxbc_core.FOURCC_STAT
+    {
+        return true
+    }
+    if tag == dxbc_core.FOURCC_ISGN || tag == dxbc_core.FOURCC_OSGN {
+        return shader_types.slice_eq(data, EMPTY_SIG_PAYLOAD)
+    }
+    false
+}
+
+priv fn is_valid_dx9_tokens(data: [u8]) -> bool {
+    if data.len() < 8 || (data.len() & 3u64) != 0u64 {
+        return false
+    }
+    let ver = std.bytes.load_u32_le(data, 0)
+    let kind = ver >> 16
+    let major = (ver >> 8) & 0xFFu32
+    if kind != 0xFFFEu32 && kind != 0xFFFFu32 {
+        return false
+    }
+    if major < 1u32 || major > 3u32 {
+        return false
+    }
+    let end_tok = std.bytes.load_u32_le(data, data.len() - 4)
+    end_tok == 0x0000_FFFFu32
+}
+
+/// `[MS-CAB]` 2.2.4 `CSUMCompute` over `data` (starting from seed `0`).
+priv fn cab_checksum(data: [u8]) -> u32 {
+    let csum: u32 = 0u32
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        csum ^= std.bytes.load_u32_le(data, i)
+        i += 4u64
+    }
+    let rem = n - i
+    let tail: u32 = match rem {
+        3u64 => (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i + 2].to_u32()
+        2u64 => (data[i].to_u32() << 8) | data[i + 1].to_u32()
+        1u64 => data[i].to_u32()
+        _ => 0u32
+    }
+    csum ^ tail
+}
+
+priv fn update_sliding_window(history: [u8], block: [u8]) -> Vec<u8> {
+    if block.len() >= CAB_MAX_CHUNK {
+        let start = block.len() - CAB_MAX_CHUNK
+        return slice_to_vec(block[start..block.len()])
+    }
+    let combined = history.len() + block.len()
+    let drop = if combined > CAB_MAX_CHUNK { combined - CAB_MAX_CHUNK } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(combined - drop)
+    if drop < history.len() {
+        out.push_bytes(history[drop..history.len()])
+    }
+    out.push_bytes(block)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mszip_compress_block(block: [u8], history: [u8]) -> Vec<u8> needs { port_zlib.Zlib } fails { ToolError } {
+    if history.is_empty() {
+        let raw = std.compress.deflate.deflate_level(block, 6u8)
+        let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+        out.push_byte('C')
+        out.push_byte('K')
+        out.push_bytes(raw)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let def = try { port_zlib.Deflater.new(6i32, port_zlib.WINDOW_BITS_RAW)? } catch {
+        e => fail map_zlib_err("MSZIP deflate_new", e)
+    }
+    let res = try {
+        def.set_dictionary(history)?
+        let out = std.bytes.Bytes.with_capacity(block.len() + 64)
+        out.push_byte('C')
+        out.push_byte('K')
+        let scratch = std.bytes.Bytes.zeroed(8192)
+        let in_off: u64 = 0u64
+        loop {
+            let dst = scratch.slice_mut(0, 8192)
+            let r = def.step(block[in_off..block.len()], mut dst, .Finish)?
+            in_off += r.consumed
+            if r.written > 0 {
+                out.push_bytes(scratch.view_range(0, r.written))
+            }
+            match r.status {
+                .StreamEnd => break
+                .NeedDict => fail port_zlib.ZlibError.NeedDict
+                .Ok => {
+                    if r.consumed == 0 && r.written == 0 {
+                        fail port_zlib.ZlibError.BufError
+                    }
+                }
+            }
+        }
+        std.bytes.Bytes.into_vec(move out)
+    }
+    match res {
+        .Ok(packed) => {
+            try { def.close()? } catch { e => fail map_zlib_err("MSZIP deflate_close", e) }
+            packed
+        }
+        .Err(e) => {
+            def.release()
+            fail map_zlib_err("MSZIP deflate", e)
+        }
+    }
+}
+
+priv fn mszip_decompress_block(
+    packed: [u8],
+    expected: u64,
+    history: [u8],
+) -> Vec<u8> needs { port_zlib.Zlib } fails { ToolError } {
+    if packed.len() < 2 || packed[0] != 'C' || packed[1] != 'K' {
+        fail .Compression { message: "MSZIP block missing 'CK' signature" }
+    }
+    let payload = packed[2..packed.len()]
+    let inf = try { port_zlib.Inflater.new(port_zlib.WINDOW_BITS_RAW)? } catch {
+        e => fail map_zlib_err("MSZIP inflate_new", e)
+    }
+    let res = try {
+        if !history.is_empty() {
+            inf.set_dictionary(history)?
+        }
+        let out = std.bytes.Bytes.zeroed(expected + 1)
+        let in_off: u64 = 0u64
+        let out_off: u64 = 0u64
+        loop {
+            let dst = out.slice_mut(out_off, expected + 1)
+            let r = inf.step(payload[in_off..payload.len()], mut dst, .NoFlush)?
+            in_off += r.consumed
+            out_off += r.written
+            if out_off > expected {
+                fail port_zlib.ZlibError.BufError
+            }
+            match r.status {
+                .StreamEnd => break
+                .NeedDict => fail port_zlib.ZlibError.NeedDict
+                .Ok => {
+                    if r.consumed == 0 && r.written == 0 {
+                        fail port_zlib.ZlibError.BufError
+                    }
+                }
+            }
+        }
+        if out_off != expected || in_off != payload.len() {
+            fail port_zlib.ZlibError.DataError
+        }
+        let vec = std.bytes.Bytes.into_vec(move out)
+        vec.truncate(out_off)
+        vec
+    }
+    match res {
+        .Ok(vec) => {
+            try { inf.close()? } catch { e => fail map_zlib_err("MSZIP inflate_close", e) }
+            vec
+        }
+        .Err(e) => {
+            inf.release()
+            fail map_zlib_err("MSZIP inflate", e)
+        }
+    }
+}
+
+priv fn decode_bscd_member_name(name: [u8]) -> ([u8; 4], u32) fails { ToolError } {
+    if name.len() < 6 || name.len() > 11 || name[0] != 'S' {
+        fail .InvalidInput { message: "invalid BSCD member name" }
+    }
+    let tag: [u8; 4] = [name[1], name[2], name[3], name[4]]
+    if !is_ascii_tag(tag) {
+        fail .InvalidInput { message: "non-ASCII BSCD member FourCC" }
+    }
+    let index: u64 = 0u64
+    let i = name.len()
+    while i > 5 {
+        i -= 1
+        let ch = name[i]
+        if ch < '!' {
+            fail .InvalidInput { message: "invalid BSCD member index digit" }
+        }
+        let digit = (ch - '!').to_u64()
+        if digit > 63u64 {
+            fail .InvalidInput { message: "invalid BSCD member index digit" }
+        }
+        let shifted = checked_mul(index, 64u64, "BSCD member index")?
+        index = checked_add(shifted, digit, "BSCD member index")?
+        if index > std.u32.MAX.to_u64() {
+            fail .InvalidInput { message: "BSCD member index overflow" }
+        }
+    }
+    (tag, index.to_u32())
+}
+
+priv fn encode_bscd_cab(entries: [ArchiveEntry]) -> Vec<u8> needs { port_zlib.Zlib } fails { ToolError } {
+    let file_count = checked_u16(entries.len(), "CAB file count")?
+    let cab = std.bytes.Bytes.new()
+    // Reserve 36-byte CFHEADER + 8-byte CFFOLDER = 44 bytes (patched below).
+    let header_pad: [u8; 44] = [0u8; 44]
+    cab.push_bytes(header_pad)
+
+    let raw = std.bytes.Bytes.new()
+    for part in entries {
+        let next_raw = checked_add(raw.len(), part.data.len(), "CAB folder size")?
+        if next_raw > BSCD_MAX_OUTPUT {
+            fail .InvalidInput { message: "CAB uncompressed payload exceeds 256 MiB limit" }
+        }
+        let cb_file = checked_u32(part.data.len(), "CAB CFFILE size")?
+        let uoff = checked_u32(raw.len(), "CAB CFFILE offset")?
+        cab.push_u32_le(cb_file)
+        cab.push_u32_le(uoff)
+        cab.push_u16_le(0u16) // iFolder
+        cab.push_u16_le(0x0021u16) // date: 1980-01-01
+        cab.push_u16_le(0u16) // time
+        cab.push_u16_le(0x0020u16) // attribs: archive
+        cab.push_byte('S')
+        cab.push_bytes(part.tag)
+        let idx = part.shader_index
+        loop {
+            cab.push_byte('!' + (idx & 63u32).to_u8())
+            idx >>= 6
+            if idx == 0u32 {
+                break
+            }
+        }
+        cab.push_byte(0u8)
+        raw.push_bytes(part.data)
+    }
+
+    let data_start = checked_u32(cab.len(), "CAB data start")?
+    let raw_len = raw.len()
+    let block_count_u64 = if raw_len == 0 { 0u64 } else { (raw_len - 1u64) / CAB_MAX_CHUNK + 1u64 }
+    let block_count = checked_u16(block_count_u64, "CAB CFDATA block count")?
+
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+    let history: Vec<u8> = []
+    let pos: u64 = 0u64
+    while pos < raw_len {
+        let take_len = std.num.min(CAB_MAX_CHUNK, raw_len - pos)
+        let block = raw_vec[pos..pos + take_len]
+        let packed = mszip_compress_block(block, history)?
+        if packed.len() > CAB_MAX_COMPRESSED_CHUNK {
+            fail .Compression { message: "MSZIP block exceeded maximum compressed chunk size" }
+        }
+        let cb_data = checked_u16(packed.len(), "CAB CFDATA cbData")?
+        let cb_uncomp = checked_u16(take_len, "CAB CFDATA cbUncomp")?
+        let csum = cab_checksum(packed) ^ (cb_data.to_u32() | (cb_uncomp.to_u32() << 16))
+        cab.push_u32_le(csum)
+        cab.push_u16_le(cb_data)
+        cab.push_u16_le(cb_uncomp)
+        cab.push_bytes(packed)
+        history = update_sliding_window(history, block)
+        pos += take_len
+    }
+
+    let total_size = checked_u32(cab.len(), "CAB total size")?
+    let out = std.bytes.Bytes.into_vec(move cab)
+    out.copy_from_slice(0, b"MSCF", 0, 4)
+    try {
+        port_bytes.write_u32_le(mut out, 8, total_size)?
+        port_bytes.write_u32_le(mut out, 16, 44u32)? // coffFiles
+        out[24] = 3u8 // versionMinor
+        out[25] = 1u8 // versionMajor
+        port_bytes.write_u16_le(mut out, 26, 1u16)? // cFolders
+        port_bytes.write_u16_le(mut out, 28, file_count)? // cFiles
+        port_bytes.write_u32_le(mut out, 36, data_start)? // CFFOLDER.coffCabStart
+        port_bytes.write_u16_le(mut out, 40, block_count)? // CFFOLDER.cCFData
+        port_bytes.write_u16_le(mut out, 42, TCOMP_TYPE_MSZIP)? // CFFOLDER.typeCompress
+    } catch {
+        _ => fail .InvalidInput { message: "failed to patch CAB header" }
+    }
+    out
+}
+
+priv fn decode_bscd_cab_folder(
+    cab: [u8],
+    start: u64,
+    num_blocks: u64,
+    cb_data_reserve: u64,
+    ctype: u16,
+    mut budget: u64,
+) -> (Vec<u8>, u64) needs { port_zlib.Zlib } fails { ToolError } {
+    let kind = ctype & TCOMP_MASK_TYPE
+    if kind == TCOMP_TYPE_LZX {
+        fail .Unsupported {
+            message: "BSCD CAB uses LZX compression; only NONE and MSZIP are implemented clean-room"
+        }
+    }
+    if kind == TCOMP_TYPE_QUANTUM {
+        fail .Unsupported { message: "BSCD CAB uses unsupported Quantum compression" }
+    }
+    if kind != TCOMP_TYPE_NONE && kind != TCOMP_TYPE_MSZIP {
+        fail .Unsupported { message: "BSCD CAB uses unknown compression type $kind" }
+    }
+    if ctype != kind {
+        fail .InvalidInput { message: "unexpected CAB compression option flags in typeCompress $ctype" }
+    }
+    let raw = std.bytes.Bytes.new()
+    let history: Vec<u8> = []
+    let pos = start
+    for _ in 0u64..num_blocks {
+        let csum = rd_u32(cab, pos, "CAB CFDATA csum")?
+        let stored = rd_u16(cab, pos + 4, "CAB CFDATA cbData")?.to_u64()
+        let expanded = rd_u16(cab, pos + 6, "CAB CFDATA cbUncomp")?.to_u64()
+        if expanded == 0 || expanded > CAB_MAX_CHUNK || stored > CAB_MAX_COMPRESSED_CHUNK {
+            fail .InvalidInput { message: "CAB CFDATA block size out of range" }
+        }
+        if expanded > budget {
+            fail .InvalidInput { message: "CAB uncompressed payload exceeds 256 MiB limit" }
+        }
+        budget -= expanded
+        let hdr_len = checked_add(4u64, cb_data_reserve, "CAB CFDATA header len")?
+        let hdr_slice = checked_slice(cab, pos + 4, hdr_len, "CAB CFDATA header")?
+        let data_off = checked_add(pos + 4, hdr_len, "CAB CFDATA payload offset")?
+        let packed = checked_slice(cab, data_off, stored, "CAB CFDATA payload")?
+        let next_pos = checked_add(data_off, stored, "CAB CFDATA next offset")?
+        if csum != 0u32 {
+            // [MS-CAB] 2.2.4: checksum ab separately from (cbData, cbUncomp, abReserve).
+            let actual = cab_checksum(packed) ^ cab_checksum(hdr_slice)
+            if actual != csum {
+                fail .Compression { message: "CAB CFDATA checksum mismatch" }
+            }
+        }
+        if kind == TCOMP_TYPE_NONE {
+            if stored != expanded {
+                fail .InvalidInput { message: "CAB uncompressed block size mismatch" }
+            }
+            raw.push_bytes(packed)
+        } else {
+            let block = mszip_decompress_block(packed, expanded, history)?
+            raw.push_bytes(block)
+            history = update_sliding_window(history, block)
+        }
+        pos = next_pos
+    }
+    (std.bytes.Bytes.into_vec(move raw), pos)
+}
+
+priv fn decode_bscd_cab(cab: [u8]) -> Vec<DecodedFolder> needs { port_zlib.Zlib } fails { ToolError } {
+    if cab.len() < 36 {
+        fail .InvalidInput { message: "truncated MSCF cabinet header" }
+    }
+    let magic = try { port_bytes.read_fourcc(cab, 0)? } catch {
+        _ => fail .InvalidInput { message: "truncated MSCF magic" }
+    }
+    if magic != (port_bytes.FourCc { bytes: b"MSCF" }) {
+        fail .InvalidInput { message: "missing MSCF cabinet magic" }
+    }
+    let declared_size = rd_u32(cab, 8, "CAB cbCabinet")?.to_u64()
+    if declared_size != cab.len() {
+        fail .InvalidInput { message: "CAB cbCabinet $declared_size does not match length ${cab.len()}" }
+    }
+    let version = rd_u16(cab, 24, "CAB version")?
+    if version != CAB_VERSION_1_3 {
+        fail .InvalidInput { message: "unsupported CAB version $version" }
+    }
+    let folder_count = rd_u16(cab, 26, "CAB cFolders")?.to_u64()
+    let file_count = rd_u16(cab, 28, "CAB cFiles")?.to_u64()
+    let flags = rd_u16(cab, 30, "CAB flags")?
+    if (flags & (std.u16.MAX ^ CAB_FLAG_RESERVE_PRESENT)) != 0u16 {
+        fail .InvalidInput { message: "unsupported CAB flags $flags" }
+    }
+    let file_pos = rd_u32(cab, 16, "CAB coffFiles")?.to_u64()
+    let table_off: u64 = 36u64
+    let folder_reserve: u64 = 0u64
+    let data_reserve: u64 = 0u64
+    if flags == CAB_FLAG_RESERVE_PRESENT {
+        if cab.len() < 40 {
+            fail .InvalidInput { message: "truncated CAB reserve header" }
+        }
+        let hdr_reserve = rd_u16(cab, 36, "CAB cbCFHeader")?.to_u64()
+        folder_reserve = cab[38].to_u64()
+        data_reserve = cab[39].to_u64()
+        table_off = checked_add(40u64, hdr_reserve, "CAB folder table offset")?
+    }
+    let folder_stride = checked_add(8u64, folder_reserve, "CAB folder stride")?
+    let folder_bytes = checked_mul(folder_stride, folder_count, "CAB folder table size")?
+    let folder_end = checked_add(table_off, folder_bytes, "CAB folder table end")?
+    if folder_end > file_pos {
+        fail .InvalidInput { message: "CAB folder table overlaps CFFILE array" }
+    }
+    let min_files_bytes = checked_mul(file_count, 23u64, "CAB CFFILE min size")?
+    let _ = checked_span(file_pos, min_files_bytes, cab.len(), "CAB CFFILE array")?
+
+    let folders: Vec<DecodedFolder> = Vec.with_capacity(bounded_capacity(folder_count, cab.len(), 8u64))
+    for _ in 0u64..folder_count {
+        folders.push(DecodedFolder { bytes: [], members: [] })
+    }
+    let last_ends: Vec<u64> = Vec.with_capacity(folder_count)
+    for _ in 0u64..folder_count {
+        last_ends.push(0u64)
+    }
+
+    let cursor = file_pos
+    for _ in 0u64..file_count {
+        let size = rd_u32(cab, cursor, "CAB CFFILE cbFile")?.to_u64()
+        let uoff = rd_u32(cab, cursor + 4, "CAB CFFILE uoffFolderStart")?.to_u64()
+        let folder_idx = rd_u16(cab, cursor + 8, "CAB CFFILE iFolder")?.to_u64()
+        if folder_idx >= folder_count {
+            fail .InvalidInput { message: "CAB CFFILE references out-of-range folder $folder_idx" }
+        }
+        let name_start = checked_add(cursor, 16u64, "CAB CFFILE name offset")?
+        let scan_end = std.num.min(cab.len(), name_start + 12u64)
+        let nul = std.bytes.find_byte(cab, name_start, scan_end, 0u8)
+        if nul >= scan_end {
+            fail .InvalidInput { message: "CAB CFFILE name missing NUL terminator or too long" }
+        }
+        let (tag, shader_idx) = decode_bscd_member_name(cab[name_start..nul])?
+        cursor = nul + 1u64
+        if uoff < last_ends[folder_idx] {
+            fail .InvalidInput { message: "CAB CFFILE ranges overlap or are out of order" }
+        }
+        let member_end = checked_add(uoff, size, "CAB CFFILE member end")?
+        last_ends[folder_idx] = member_end
+        folders[folder_idx].members.push(DecodedMember {
+            tag
+            shader_index: shader_idx
+            start: uoff
+            len: size
+        })
+    }
+
+    let budget = BSCD_MAX_OUTPUT
+    let data_floor = cursor
+    for i in 0u64..folder_count {
+        let off = table_off + i * folder_stride
+        let start = rd_u32(cab, off, "CAB CFFOLDER coffCabStart")?.to_u64()
+        let num_blocks = rd_u16(cab, off + 4, "CAB CFFOLDER cCFData")?.to_u64()
+        let ctype = rd_u16(cab, off + 6, "CAB CFFOLDER typeCompress")?
+        if start < data_floor || start > cab.len() {
+            fail .InvalidInput { message: "CAB CFFOLDER data offset out of range" }
+        }
+        let (decoded, next_pos) = decode_bscd_cab_folder(
+            cab, start, num_blocks, data_reserve, ctype, mut budget,
+        )?
+        if last_ends[i] > decoded.len() {
+            fail .InvalidInput { message: "CAB CFFILE member extends past decoded folder" }
+        }
+        folders[i].bytes = decoded
+        data_floor = next_pos
+    }
+    if data_floor != cab.len() {
+        fail .InvalidInput { message: "trailing bytes after CAB CFDATA stream" }
+    }
+    folders
+}
+
+priv fn find_or_add_group(mut groups: Vec<TagGroup>, tag: [u8; 4]) -> u64 fails { ToolError } {
+    for i in 0u64..groups.len() {
+        if shader_types.slice_eq(groups[i].tag, tag) {
+            return i
+        }
+    }
+    if groups.len() >= BSCD_MAX_GROUPS {
+        fail .InvalidInput { message: "BSCD archive exceeds maximum $BSCD_MAX_GROUPS distinct chunk tags" }
+    }
+    groups.push(TagGroup { tag, members: [] })
+    groups.len() - 1u64
+}
+
+priv fn has_part_tag(parts: [NamedPart], fourcc: port_bytes.FourCc) -> bool {
+    let want = fourcc.as_bytes()
+    for p in parts {
+        if shader_types.slice_eq(p.tag, want) {
+            return true
+        }
+    }
+    false
+}
+
+/// Compress one or more compiled shader blobs into Microsoft's `BSCD` 1.1 /
+/// `[MS-CAB]` 2.2 (MSZIP) container format (matching `D3DCompressShaders`).
+///
+/// Each input must be either a signed, valid DXBC v1.0 container or a raw DX9
+/// SM 1-3 token stream. Pass `flags = D3D_COMPRESS_SHADER_KEEP_ALL_PARTS` (`1`)
+/// to preserve optional chunks (`RDEF`, `STAT`, `SDBG`, `SDTL`, `PERF`, `SMID`,
+/// and empty `ISGN`/`OSGN`), or `0` to omit them.
+pub fn compress_shaders(
+    blobs: [Vec<u8>],
+    flags: u32,
+) -> Vec<u8> needs { port_zlib.Zlib } fails { ToolError } {
+    if flags > D3D_COMPRESS_SHADER_KEEP_ALL_PARTS {
+        fail .InvalidInput { message: "unsupported D3DCompressShaders flags: $flags" }
+    }
+    if blobs.len() > BSCD_MAX_SHADERS {
+        fail .InvalidInput { message: "shader count exceeds BSCD maximum $BSCD_MAX_SHADERS" }
+    }
+    let keep = flags == D3D_COMPRESS_SHADER_KEEP_ALL_PARTS
+    let groups: Vec<TagGroup> = []
+    let total_entries: u64 = 0u64
+    let budget = BSCD_MAX_OUTPUT
+
+    for idx in 0u64..blobs.len() {
+        let input = blobs[idx].view_of()
+        if input.len() > budget {
+            fail .InvalidInput { message: "total shader input exceeds 256 MiB limit" }
+        }
+        budget -= input.len()
+        let before = total_entries
+        if dxbc_core.Container.is_container(input) {
+            let c = parse_exact_dxbc(input)?
+            if c.version_major != 1u16 || c.version_minor != 0u16 {
+                fail .InvalidInput { message: "BSCD requires DXBC container version 1.0" }
+            }
+            if !dxbc_core.verify_checksum(input) {
+                fail .InvalidInput { message: "BSCD requires signed DXBC containers" }
+            }
+            for entry in c.parts {
+                let data = c.part_data(entry)
+                if !keep && is_optional_bscd_part(entry.fourcc, data) {
+                    continue
+                }
+                let raw_tag = entry.fourcc.as_bytes()
+                if !is_ascii_tag(raw_tag) || shader_types.slice_eq(raw_tag, BSCD_RAW_TAG) {
+                    fail .InvalidInput { message: "invalid DXBC chunk tag for BSCD archive" }
+                }
+                if total_entries >= BSCD_MAX_SHADERS {
+                    fail .InvalidInput { message: "BSCD member count exceeds 65535" }
+                }
+                let gi = find_or_add_group(mut groups, raw_tag)?
+                groups[gi].members.push(ArchiveEntry {
+                    tag: raw_tag
+                    shader_index: idx.to_u32()
+                    data: slice_to_vec(data)
+                })
+                total_entries += 1u64
+            }
+        } else {
+            if !is_valid_dx9_tokens(input) {
+                fail .InvalidInput { message: "shader input is neither DXBC nor a valid DX9 SM 1-3 stream" }
+            }
+            if total_entries >= BSCD_MAX_SHADERS {
+                fail .InvalidInput { message: "BSCD member count exceeds 65535" }
+            }
+            let gi = find_or_add_group(mut groups, BSCD_RAW_TAG)?
+            groups[gi].members.push(ArchiveEntry {
+                tag: BSCD_RAW_TAG
+                shader_index: idx.to_u32()
+                data: slice_to_vec(input)
+            })
+            total_entries += 1u64
+        }
+        if total_entries == before {
+            fail .InvalidInput { message: "shader at index $idx has no retained parts" }
+        }
+    }
+
+    let flat: Vec<ArchiveEntry> = Vec.with_capacity(total_entries)
+    for g in mut groups {
+        g.members.sort_by { (a: ArchiveEntry, b: ArchiveEntry) -> Ordering =>
+            if a.data.len() < b.data.len() {
+                .Less
+            } else if a.data.len() > b.data.len() {
+                .Greater
+            } else if a.shader_index > b.shader_index {
+                .Less
+            } else if a.shader_index < b.shader_index {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    for g in groups {
+        for m in g.members {
+            flat.push(ArchiveEntry {
+                tag: m.tag
+                shader_index: m.shader_index
+                data: m.data.clone()
+            })
+        }
+    }
+
+    let cab = encode_bscd_cab(flat)?
+    let out = std.bytes.Bytes.with_capacity(BSCD_HEADER_SIZE + cab.len())
+    out.push_bytes(b"BSCD")
+    out.push_u32_le(BSCD_VERSION_1_1)
+    out.push_u32_le(0u32)
+    out.push_u32_le(blobs.len().to_u32())
+    let zeros: [u8; 16] = [0u8; 16]
+    out.push_bytes(zeros)
+    out.push_bytes(cab)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_bscd_selected(
+    archive: [u8],
+    requested: [u32],
+    decode_all: bool,
+) -> (u32, Vec<Option<Vec<u8>>>) needs { port_zlib.Zlib } fails { ToolError } {
+    if archive.len() < BSCD_HEADER_SIZE {
+        fail .InvalidInput { message: "truncated BSCD archive header" }
+    }
+    if !shader_types.slice_eq(archive[0..4], b"BSCD") {
+        fail .InvalidInput { message: "missing BSCD archive magic" }
+    }
+    let version = rd_u32(archive, 4, "BSCD version")?
+    let reserved = rd_u32(archive, 8, "BSCD reserved")?
+    let header_count = rd_u32(archive, 12, "BSCD shader_count")?
+    if version != BSCD_VERSION_1_1 || reserved != 0u32 {
+        fail .InvalidInput { message: "unsupported BSCD header version or flags" }
+    }
+    for i in 16u64..32u64 {
+        if archive[i] != 0u8 {
+            fail .InvalidInput { message: "non-zero reserved bytes in BSCD header" }
+        }
+    }
+    let folders = decode_bscd_cab(archive[BSCD_HEADER_SIZE..archive.len()])?
+    let max_plus_one: u64 = 0u64
+    for folder in folders {
+        for m in folder.members {
+            let next = checked_add(m.shader_index.to_u64(), 1u64, "BSCD shader index")?
+            if next > max_plus_one {
+                max_plus_one = next
+            }
+        }
+    }
+    let total = checked_u32(max_plus_one, "BSCD total shaders")?
+    if header_count != total {
+        fail .InvalidInput {
+            message: "BSCD header shader_count $header_count disagrees with members ($total)"
+        }
+    }
+
+    let slot_map: Map<u32, u64> = Map.new()
+    let num_slots: u64 = if decode_all { total.to_u64() } else { requested.len() }
+    if decode_all {
+        for i in 0u64..num_slots {
+            slot_map.insert(i.to_u32(), i)
+        }
+    } else {
+        for i in 0u64..num_slots {
+            let want = requested[i]
+            // Match retail behavior: first matching explicit index owns the slot.
+            if !slot_map.contains(want) {
+                slot_map.insert(want, i)
+            }
+        }
+    }
+
+    let buckets: Vec<Vec<NamedPart>> = Vec.with_capacity(num_slots)
+    for _ in 0u64..num_slots {
+        buckets.push([])
+    }
+    for folder in folders {
+        for m in folder.members {
+            if slot_map.lookup(m.shader_index) is .Some(slot) {
+                if buckets[slot].len() >= BSCD_MAX_PARTS_PER_SHADER {
+                    fail .InvalidInput { message: "BSCD shader exceeds $BSCD_MAX_PARTS_PER_SHADER parts" }
+                }
+                let slice = checked_slice(folder.bytes, m.start, m.len, "BSCD member slice")?
+                buckets[slot].push(NamedPart { tag: m.tag, data: slice_to_vec(slice) })
+            }
+        }
+    }
+
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(num_slots)
+    let raw_fourcc = port_bytes.FourCc { bytes: BSCD_RAW_TAG }
+    for slot in 0u64..num_slots {
+        let parts = buckets[slot].view_of()
+        if parts.is_empty() {
+            out.push(.None)
+            continue
+        }
+        if has_part_tag(parts, raw_fourcc) {
+            if parts.len() != 1 {
+                fail .InvalidInput { message: "BSCD raw DX9 shader cannot contain multiple parts" }
+            }
+            out.push(.Some(parts[0].data.clone()))
+            continue
+        }
+        let builder = dxbc_core.ContainerBuilder.new()
+        for p in parts {
+            try { builder.push(port_bytes.FourCc { bytes: p.tag }, p.data)? } catch {
+                e => fail map_dxbc_err(e)
+            }
+        }
+        let is_legacy_fx = has_part_tag(parts, dxbc_core.FOURCC_SHDR)
+            || has_part_tag(parts, dxbc_core.FOURCC_SHEX)
+        if is_legacy_fx {
+            if !has_part_tag(parts, dxbc_core.FOURCC_ISGN) {
+                try { builder.push(dxbc_core.FOURCC_ISGN, EMPTY_SIG_PAYLOAD)? } catch {
+                    e => fail map_dxbc_err(e)
+                }
+            }
+            if !has_part_tag(parts, dxbc_core.FOURCC_OSGN)
+                && !has_part_tag(parts, dxbc_core.FOURCC_OSG5)
+            {
+                try { builder.push(dxbc_core.FOURCC_OSGN, EMPTY_SIG_PAYLOAD)? } catch {
+                    e => fail map_dxbc_err(e)
+                }
+            }
+        }
+        let rebuilt = try { builder.finish()? } catch {
+            e => fail map_dxbc_err(e)
+        }
+        out.push(.Some(rebuilt))
+    }
+    (total, out)
+}
+
+/// Decompress every shader stored in a `BSCD` 1.1 / `[MS-CAB]` 2.2 archive.
+pub fn decompress_shaders(archive: [u8]) -> Vec<Vec<u8>> needs { port_zlib.Zlib } fails { ToolError } {
+    let empty: [u32; 0] = []
+    let (_, slots) = decode_bscd_selected(archive, empty, true)?
+    let out: Vec<Vec<u8>> = Vec.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        match slots[i] {
+            .Some(bytes) => out.push(bytes.clone())
+            .None => fail .InvalidInput { message: "BSCD archive missing shader at index $i" }
+        }
+    }
+    out
+}
+
+/// Decompress a contiguous range `[start_index, start_index + num_shaders)` of
+/// shaders from a `BSCD` 1.1 archive (matching `D3DDecompressShaders` with null indices).
+pub fn decompress_shaders_range(
+    archive: [u8],
+    start_index: u32,
+    num_shaders: u32,
+) -> DecompressedShaders needs { port_zlib.Zlib } fails { ToolError } {
+    if num_shaders.to_u64() > BSCD_MAX_SHADERS {
+        fail .InvalidInput { message: "requested shader count exceeds BSCD maximum $BSCD_MAX_SHADERS" }
+    }
+    let indices: Vec<u32> = Vec.with_capacity(num_shaders.to_u64())
+    for i in 0u64..num_shaders.to_u64() {
+        let idx = checked_add(start_index.to_u64(), i, "D3DDecompressShaders start+i")?
+        indices.push(checked_u32(idx, "D3DDecompressShaders index")?)
+    }
+    decompress_shaders_indexed(archive, indices)?
+}
+
+/// Decompress explicitly indexed shaders from a `BSCD` 1.1 archive (matching
+/// `D3DDecompressShaders` with a non-null index array). Missing or duplicate
+/// indices leave `.None` in their output slot.
+pub fn decompress_shaders_indexed(
+    archive: [u8],
+    indices: [u32],
+) -> DecompressedShaders needs { port_zlib.Zlib } fails { ToolError } {
+    if indices.len() > BSCD_MAX_SHADERS {
+        fail .InvalidInput { message: "requested shader count exceeds BSCD maximum $BSCD_MAX_SHADERS" }
+    }
+    let (total_shaders, shaders) = decode_bscd_selected(archive, indices, false)?
+    DecompressedShaders { total_shaders, shaders }
+}
+
+// ---------------------------------------------------------------------------
+// Shader reflection (reusing `dxbc_core` + clean-room RDEF / FXC STAT)
+// ---------------------------------------------------------------------------
+
+/// Summary of one DXBC container chunk.
+@derive(Eq, Hash)
+pub struct ChunkSummary {
+    pub fourcc: port_bytes.FourCc
+    pub tag: str
+    pub size: u64
+}
+
+/// One bound resource parsed from an `RDEF` chunk (`D3D12_SHADER_INPUT_BIND_DESC`).
+@derive(Eq, Hash, Show)
+pub struct RdefResourceBinding {
+    pub name: str
+    pub input_type: u32
+    pub return_type: u32
+    pub dimension: u32
+    pub num_samples: u32
+    pub bind_point: u32
+    pub bind_count: u32
+    pub flags: u32
+    pub space: u32
+    pub id: u32
+}
+
+/// One variable inside an `RDEF` constant buffer (`D3D12_SHADER_VARIABLE_DESC`).
+@derive(Eq, Hash, Show)
+pub struct ConstantBufferVariable {
+    pub name: str
+    pub start_offset: u32
+    pub size: u32
+    pub flags: u32
+    pub type_name: str
+}
+
+/// One constant buffer descriptor parsed from an `RDEF` chunk (`D3D12_SHADER_BUFFER_DESC`).
+@derive(Eq, Hash, Show)
+pub struct ConstantBufferInfo {
+    pub name: str
+    pub cb_type: u32
+    pub size: u32
+    pub flags: u32
+    pub variables: Vec<ConstantBufferVariable>
+}
+
+/// Instruction and register counters decoded from an FXC SM 4/5 `STAT` chunk.
+@derive(Eq, Hash, Show, Default)
+pub struct ShaderStats {
+    pub instruction_count: u32 = 0u32
+    pub temp_register_count: u32 = 0u32
+    pub def_count: u32 = 0u32
+    pub dcl_count: u32 = 0u32
+    pub float_instruction_count: u32 = 0u32
+    pub int_instruction_count: u32 = 0u32
+    pub uint_instruction_count: u32 = 0u32
+    pub static_flow_control_count: u32 = 0u32
+    pub dynamic_flow_control_count: u32 = 0u32
+    pub temp_array_count: u32 = 0u32
+    pub array_instruction_count: u32 = 0u32
+    pub texture_normal_instructions: u32 = 0u32
+    pub texture_load_instructions: u32 = 0u32
+    pub texture_comp_instructions: u32 = 0u32
+    pub texture_bias_instructions: u32 = 0u32
+    pub texture_gradient_instructions: u32 = 0u32
+    pub barrier_instructions: u32 = 0u32
+    pub interlocked_instructions: u32 = 0u32
+    pub texture_store_instructions: u32 = 0u32
+}
+
+/// Structured reflection view over a DXBC or DXIL shader container.
+@derive(Eq)
+pub struct ShaderReflection {
+    pub program_kind: dxbc_core.ProgramKind
+    pub shader_model_major: u8
+    pub shader_model_minor: u8
+    pub dxil_version: u32
+    pub entry_point: Option<str>
+    pub creator: str
+    pub compile_flags: u32
+    pub feature_flags: u64
+    pub threadgroup_size: Option<[u32; 3]>
+    pub stats: Option<ShaderStats>
+    pub chunks: Vec<ChunkSummary>
+    pub input_parameters: Vec<dxbc_core.SignatureParameter>
+    pub output_parameters: Vec<dxbc_core.SignatureParameter>
+    pub patch_constant_parameters: Vec<dxbc_core.SignatureParameter>
+    pub resource_bindings: Vec<dxbc_core.ResourceBinding>
+    pub rdef_bindings: Vec<RdefResourceBinding>
+    pub constant_buffers: Vec<ConstantBufferInfo>
+    pub has_root_signature: bool
+    pub has_debug_info: bool
+    pub has_pdb: bool
+    pub has_private_data: bool
+    pub has_dxil_stat: bool
+}
+
+/// Format the reflected shader profile (for example `"vs_6_0"` or `"ps_5_0"`).
+pub fn ShaderReflection.profile(r: ShaderReflection) -> str {
+    "${r.program_kind.short_name()}_${r.shader_model_major}_${r.shader_model_minor}"
+}
+
+priv fn read_optional_sig(
+    c: dxbc_core.Container,
+    kind: dxbc_core.SignatureKind,
+) -> Vec<dxbc_core.SignatureParameter> fails { ToolError } {
+    try { dxbc_core.read_signature(c, kind)? } catch {
+        dxbc_core.DxbcError.MissingSignature(_) => []
+        e => fail map_dxbc_err(e)
+    }
+}
+
+priv fn read_rdef_cstr(rdef: [u8], offset: u64, context: str) -> str fails { ToolError } {
+    if offset == 0u64 {
+        return ""
+    }
+    try { port_bytes.read_cstr(rdef, offset)? } catch {
+        _ => fail .InvalidInput { message: "$context: invalid RDEF string at offset $offset" }
+    }
+}
+
+priv fn hlsl_scalar_name(var_type: u16) -> str {
+    match var_type {
+        0u16 => "void"
+        1u16 => "bool"
+        2u16 => "int"
+        3u16 => "float"
+        4u16 => "string"
+        19u16 => "uint"
+        20u16 => "uint8"
+        39u16 => "double"
+        54u16 => "min16float"
+        56u16 => "min16int"
+        57u16 => "min16uint"
+        58u16 => "int16_t"
+        59u16 => "uint16_t"
+        60u16 => "float16_t"
+        61u16 => "int64_t"
+        62u16 => "uint64_t"
+        _ => "type_$var_type"
+    }
+}
+
+priv fn read_rdef_type_name(rdef: [u8], offset: u64, type_stride: u64) -> str fails { ToolError } {
+    if offset == 0u64 {
+        return ""
+    }
+    let _ = checked_span(offset, 16u64, rdef.len(), "RDEF type")?
+    let class = std.bytes.load_u16_le(rdef, offset)
+    let var_type = std.bytes.load_u16_le(rdef, offset + 2)
+    let rows = std.bytes.load_u16_le(rdef, offset + 4)
+    let cols = std.bytes.load_u16_le(rdef, offset + 6)
+    if type_stride >= 36u64 && offset + 36u64 <= rdef.len() {
+        let name_off = std.bytes.load_u32_le(rdef, offset + 32).to_u64()
+        if name_off != 0u64 {
+            let named = read_rdef_cstr(rdef, name_off, "RDEF type name")?
+            if !named.is_empty() {
+                return named
+            }
+        }
+    }
+    let base = hlsl_scalar_name(var_type)
+    match class {
+        0u16 => base
+        1u16 => if cols > 1u16 { "$base$cols" } else { base }
+        2u16 | 3u16 => "$base${rows}x$cols"
+        _ => base
+    }
+}
+
+priv fn parse_rdef_chunk(
+    rdef: [u8],
+) -> (str, u32, Vec<RdefResourceBinding>, Vec<ConstantBufferInfo>) fails { ToolError } {
+    if rdef.len() < 28 {
+        fail .InvalidInput { message: "RDEF chunk truncated (${rdef.len()} bytes, need 28)" }
+    }
+    let cb_count = std.bytes.load_u32_le(rdef, 0).to_u64()
+    let cb_offset = std.bytes.load_u32_le(rdef, 4).to_u64()
+    let rb_count = std.bytes.load_u32_le(rdef, 8).to_u64()
+    let rb_offset = std.bytes.load_u32_le(rdef, 12).to_u64()
+    let compile_flags = std.bytes.load_u32_le(rdef, 20)
+    let creator_off = std.bytes.load_u32_le(rdef, 24).to_u64()
+    let creator = read_rdef_cstr(rdef, creator_off, "RDEF creator")?
+
+    let is_rd11 = rdef.len() >= 60
+        && (shader_types.slice_eq(rdef[28..32], b"RD11")
+            || shader_types.slice_eq(rdef[28..32], [0x13u8, 0x13u8, 'D', '%']))
+    let cb_stride: u64 = 24u64
+    let rb_stride: u64 = 32u64
+    let var_stride: u64 = 24u64
+    let type_stride: u64 = 16u64
+    if is_rd11 {
+        cb_stride = std.num.max(24u64, std.bytes.load_u32_le(rdef, 36).to_u64())
+        rb_stride = std.num.max(32u64, std.bytes.load_u32_le(rdef, 40).to_u64())
+        var_stride = std.num.max(24u64, std.bytes.load_u32_le(rdef, 44).to_u64())
+        type_stride = std.num.max(16u64, std.bytes.load_u32_le(rdef, 48).to_u64())
+    }
+
+    if rb_count > RDEF_MAX_RECORDS || cb_count > RDEF_MAX_RECORDS {
+        fail .InvalidInput { message: "RDEF record count exceeds limit $RDEF_MAX_RECORDS" }
+    }
+
+    let bindings: Vec<RdefResourceBinding> = []
+    if rb_count > 0 {
+        let rb_bytes = checked_mul(rb_count, rb_stride, "RDEF resource bindings")?
+        let _ = checked_span(rb_offset, rb_bytes, rdef.len(), "RDEF resource bindings")?
+        for i in 0u64..rb_count {
+            let o = rb_offset + i * rb_stride
+            let name = read_rdef_cstr(rdef, std.bytes.load_u32_le(rdef, o).to_u64(), "RDEF binding name")?
+            let bind_point = std.bytes.load_u32_le(rdef, o + 20)
+            let space = if rb_stride >= 40u64 { std.bytes.load_u32_le(rdef, o + 32) } else { 0u32 }
+            let id = if rb_stride >= 40u64 { std.bytes.load_u32_le(rdef, o + 36) } else { bind_point }
+            bindings.push(RdefResourceBinding {
+                name
+                input_type: std.bytes.load_u32_le(rdef, o + 4)
+                return_type: std.bytes.load_u32_le(rdef, o + 8)
+                dimension: std.bytes.load_u32_le(rdef, o + 12)
+                num_samples: std.bytes.load_u32_le(rdef, o + 16)
+                bind_point
+                bind_count: std.bytes.load_u32_le(rdef, o + 24)
+                flags: std.bytes.load_u32_le(rdef, o + 28)
+                space
+                id
+            })
+        }
+    }
+
+    let cbuffers: Vec<ConstantBufferInfo> = []
+    if cb_count > 0 {
+        let cb_bytes = checked_mul(cb_count, cb_stride, "RDEF constant buffers")?
+        let _ = checked_span(cb_offset, cb_bytes, rdef.len(), "RDEF constant buffers")?
+        for i in 0u64..cb_count {
+            let o = cb_offset + i * cb_stride
+            let name = read_rdef_cstr(rdef, std.bytes.load_u32_le(rdef, o).to_u64(), "RDEF cbuffer name")?
+            let var_count = std.bytes.load_u32_le(rdef, o + 4).to_u64()
+            let var_off = std.bytes.load_u32_le(rdef, o + 8).to_u64()
+            if var_count > RDEF_MAX_RECORDS {
+                fail .InvalidInput { message: "RDEF cbuffer variable count exceeds limit" }
+            }
+            let vars: Vec<ConstantBufferVariable> = []
+            if var_count > 0 {
+                let var_bytes = checked_mul(var_count, var_stride, "RDEF cbuffer variables")?
+                let _ = checked_span(var_off, var_bytes, rdef.len(), "RDEF cbuffer variables")?
+                for j in 0u64..var_count {
+                    let vo = var_off + j * var_stride
+                    let vname = read_rdef_cstr(rdef, std.bytes.load_u32_le(rdef, vo).to_u64(), "RDEF var name")?
+                    let type_off = std.bytes.load_u32_le(rdef, vo + 16).to_u64()
+                    let type_name = read_rdef_type_name(rdef, type_off, type_stride)?
+                    vars.push(ConstantBufferVariable {
+                        name: vname
+                        start_offset: std.bytes.load_u32_le(rdef, vo + 4)
+                        size: std.bytes.load_u32_le(rdef, vo + 8)
+                        flags: std.bytes.load_u32_le(rdef, vo + 12)
+                        type_name
+                    })
+                }
+            }
+            cbuffers.push(ConstantBufferInfo {
+                name
+                cb_type: std.bytes.load_u32_le(rdef, o + 20)
+                size: std.bytes.load_u32_le(rdef, o + 12)
+                flags: std.bytes.load_u32_le(rdef, o + 16)
+                variables: vars
+            })
+        }
+    }
+
+    (creator, compile_flags, bindings, cbuffers)
+}
+
+priv fn parse_fxc_stat_chunk(stat: [u8]) -> (Option<ShaderStats>, bool) {
+    // DXC emits a DXIL reflection module under `STAT` (magic `"DXIL"` at offset 8).
+    if stat.len() >= 24 && shader_types.slice_eq(stat[8..12], b"DXIL") {
+        return (.None, true)
+    }
+    if stat.len() < 112 || stat.len() > 256 {
+        return (.None, false)
+    }
+    let s = ShaderStats {
+        instruction_count: std.bytes.load_u32_le(stat, 0)
+        temp_register_count: std.bytes.load_u32_le(stat, 4)
+        def_count: std.bytes.load_u32_le(stat, 8)
+        dcl_count: std.bytes.load_u32_le(stat, 12)
+        float_instruction_count: std.bytes.load_u32_le(stat, 16)
+        int_instruction_count: std.bytes.load_u32_le(stat, 20)
+        uint_instruction_count: std.bytes.load_u32_le(stat, 24)
+        static_flow_control_count: std.bytes.load_u32_le(stat, 28)
+        dynamic_flow_control_count: std.bytes.load_u32_le(stat, 32)
+        temp_array_count: std.bytes.load_u32_le(stat, 40)
+        array_instruction_count: std.bytes.load_u32_le(stat, 44)
+        texture_normal_instructions: std.bytes.load_u32_le(stat, 56)
+        texture_load_instructions: std.bytes.load_u32_le(stat, 60)
+        texture_comp_instructions: std.bytes.load_u32_le(stat, 64)
+        texture_bias_instructions: std.bytes.load_u32_le(stat, 68)
+        texture_gradient_instructions: std.bytes.load_u32_le(stat, 72)
+        barrier_instructions: if stat.len() >= 148 { std.bytes.load_u32_le(stat, 136) } else { 0u32 }
+        interlocked_instructions: if stat.len() >= 148 { std.bytes.load_u32_le(stat, 140) } else { 0u32 }
+        texture_store_instructions: if stat.len() >= 148 { std.bytes.load_u32_le(stat, 144) } else { 0u32 }
+    }
+    (.Some(s), false)
+}
+
+/// Reflect a DXBC (SM 4/5) or DXIL (SM 6+) container into structured metadata
+/// reusing `dxbc_core` for program headers, signatures, `PSV0`/`RDAT` bindings,
+/// and `SFI0` feature flags, plus clean-room `RDEF` and FXC `STAT` decoding.
+pub fn reflect_shader(dxbc: [u8]) -> ShaderReflection fails { ToolError } {
+    let c = parse_exact_dxbc(dxbc)?
+    let prog = c.program()
+    let (program_kind, shader_model_major, shader_model_minor, dxil_version) = match prog {
+        .Some(p) => (p.kind, p.major, p.minor, p.dxil_version)
+        .None => fail .InvalidInput { message: "DXBC container has no DXIL, SHEX, or SHDR program chunk" }
+    }
+    let chunks: Vec<ChunkSummary> = Vec.with_capacity(c.parts.len())
+    for entry in c.parts {
+        chunks.push(ChunkSummary {
+            fourcc: entry.fourcc
+            tag: dxbc_core.format_fourcc(entry.fourcc)
+            size: entry.data_len
+        })
+    }
+    let input_parameters = read_optional_sig(c, .Input)?
+    let output_parameters = read_optional_sig(c, .Output)?
+    let patch_constant_parameters = read_optional_sig(c, .PatchConstant)?
+    let resource_bindings = c.resource_bindings() ?? []
+
+    let creator: str = ""
+    let compile_flags: u32 = 0u32
+    let rdef_bindings: Vec<RdefResourceBinding> = []
+    let constant_buffers: Vec<ConstantBufferInfo> = []
+    if c.part(dxbc_core.FOURCC_RDEF) is .Some(rdef) {
+        let (cr, cf, rb, cb) = parse_rdef_chunk(rdef)?
+        creator = cr
+        compile_flags = cf
+        rdef_bindings = rb
+        constant_buffers = cb
+    }
+
+    let stats: Option<ShaderStats> = .None
+    let has_dxil_stat = false
+    if c.stat() is .Some(stat_bytes) {
+        let (st, is_dxil) = parse_fxc_stat_chunk(stat_bytes)
+        stats = st
+        has_dxil_stat = is_dxil
+    }
+
+    let threadgroup_size: Option<[u32; 3]> = if c.is_sm4_bytecode() {
+        match (try c.legacy_declarations()) {
+            .Ok(d) => d.threadgroup_size
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+
+    ShaderReflection {
+        program_kind
+        shader_model_major
+        shader_model_minor
+        dxil_version
+        entry_point: c.psv_entry_point()
+        creator
+        compile_flags
+        feature_flags: c.feature_flags()
+        threadgroup_size
+        stats
+        chunks
+        input_parameters
+        output_parameters
+        patch_constant_parameters
+        resource_bindings
+        rdef_bindings
+        constant_buffers
+        has_root_signature: c.rts0().is_some()
+        has_debug_info: c.part(FOURCC_SDBG).is_some() || c.part(FOURCC_ILDB).is_some()
+        has_pdb: c.part(FOURCC_SPDB).is_some()
+        has_private_data: c.part(FOURCC_PRIV).is_some()
+        has_dxil_stat
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Honest unsupported entry points (runtime HLSL compilation & disassembly)
+// ---------------------------------------------------------------------------
+
+/// Runtime HLSL compilation is not implemented in `shader_tools`.
+pub fn compile_hlsl(
+    _source: str,
+    _entry_point: str,
+    _target: str,
+    _flags: u32,
+) -> Vec<u8> fails { ToolError } {
+    fail .Unsupported { message: "runtime HLSL compilation requires DXC/FXC" }
+}
+
+/// Shader disassembly is not implemented in `shader_tools`.
+pub fn disassemble_shader(_dxbc: [u8], _flags: u32) -> str fails { ToolError } {
+    fail .Unsupported { message: "shader disassembly requires DXC/FXC" }
+}

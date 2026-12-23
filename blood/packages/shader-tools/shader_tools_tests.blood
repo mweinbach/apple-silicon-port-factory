@@ -1,0 +1,791 @@
+/// Unit and fixture tests for `shader_tools`: Metal argv planning, toolchain
+/// discovery & runner cleanup, `MTLB` parsing & bounds checks, clean-room
+/// `d3dcompiler` blob parts/stripping/reflection, and `BSCD` 1.1 / `[MS-CAB]`
+/// MSZIP compression round-trips.
+namespace shader_tools
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_tlv(mut buf: std.bytes.Bytes, tag: [u8; 4], val: [u8]) {
+    buf.push_bytes(tag)
+    buf.push_u16_le(val.len().to_u16())
+    buf.push_bytes(val)
+}
+
+priv fn make_mtlb_fn_record(
+    name: str,
+    kind: u8,
+    hash_fill: Option<u8>,
+    offt: Option<(u64, u64, u64)>,
+    mdsz: Option<u64>,
+    vers: Option<(u16, u16, u16, u16)>,
+    soff: Option<u64>,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let name_bytes = std.bytes.Bytes.with_capacity(name.len() + 1)
+    name_bytes.push_str(name)
+    name_bytes.push_byte(0u8)
+    push_tlv(mut body, b"NAME", name_bytes.view_of())
+    push_tlv(mut body, b"TYPE", [kind])
+    if hash_fill is .Some(fill) {
+        let digest: [u8; 32] = [fill; 32]
+        push_tlv(mut body, b"HASH", digest)
+    }
+    if offt is .Some((po, pro, bo)) {
+        let o = std.bytes.Bytes.with_capacity(24)
+        o.push_u64_le(po)
+        o.push_u64_le(pro)
+        o.push_u64_le(bo)
+        push_tlv(mut body, b"OFFT", o.view_of())
+    }
+    if mdsz is .Some(sz) {
+        let m = std.bytes.Bytes.with_capacity(8)
+        m.push_u64_le(sz)
+        push_tlv(mut body, b"MDSZ", m.view_of())
+    }
+    if vers is .Some((amaj, amin, lmaj, lmin)) {
+        let v = std.bytes.Bytes.with_capacity(8)
+        v.push_u16_le(amaj)
+        v.push_u16_le(amin)
+        v.push_u16_le(lmaj)
+        v.push_u16_le(lmin)
+        push_tlv(mut body, b"VERS", v.view_of())
+    }
+    if soff is .Some(so) {
+        let s = std.bytes.Bytes.with_capacity(8)
+        s.push_u64_le(so)
+        push_tlv(mut body, b"SOFF", s.view_of())
+    }
+    // Include an unknown extension tag to verify it is skipped safely.
+    push_tlv(mut body, b"RFLT", [1u8, 0u8, 0u8, 0u8])
+    body.push_bytes(b"ENDT")
+
+    let rec = std.bytes.Bytes.with_capacity(body.len() + 4)
+    rec.push_u32_le((body.len() + 4).to_u32())
+    rec.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move rec)
+}
+
+priv fn make_synthetic_mtlb(
+    version_raw: u16,
+    version_minor: u16,
+    version_update: u16,
+    file_type: u8,
+    target_os: u8,
+    os_major: u16,
+    os_minor: u16,
+    records: [Vec<u8>],
+    pub_meta: [u8],
+    priv_meta: [u8],
+    bitcode: [u8],
+) -> Vec<u8> {
+    let fn_body = std.bytes.Bytes.new()
+    for r in records {
+        fn_body.push_bytes(r)
+    }
+    let fn_off = MTLB_HEADER_SIZE
+    let fn_size = fn_body.len()
+    let pub_off = fn_off + 4 + fn_size
+    let priv_off = pub_off + pub_meta.len()
+    let bc_off = priv_off + priv_meta.len()
+    let total = bc_off + bitcode.len()
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(b"MTLB")
+    out.push_u16_le(version_raw)
+    out.push_u16_le(version_minor)
+    out.push_u16_le(version_update)
+    out.push_byte(file_type)
+    out.push_byte(target_os)
+    out.push_u16_le(os_major)
+    out.push_u16_le(os_minor)
+    out.push_u64_le(total)
+    out.push_u64_le(fn_off)
+    out.push_u64_le(fn_size)
+    out.push_u64_le(pub_off)
+    out.push_u64_le(pub_meta.len())
+    out.push_u64_le(priv_off)
+    out.push_u64_le(priv_meta.len())
+    out.push_u64_le(bc_off)
+    out.push_u64_le(bitcode.len())
+    out.push_u32_le(records.len().to_u32())
+    out.push_bytes(fn_body.view_of())
+    out.push_bytes(pub_meta)
+    out.push_bytes(priv_meta)
+    out.push_bytes(bitcode)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_sample_sm4_shader(large_stat: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    // Minimal ps_4_0 program: version token 0x0000_0040, 3 dwords, ret (0x0100_003e).
+    let code = std.bytes.Bytes.new()
+    code.push_u32_le(0x0000_0040u32)
+    code.push_u32_le(3u32)
+    code.push_u32_le(0x0100_003Eu32)
+
+    let stat_len: u64 = if large_stat { 72_531u64 } else { 148u64 }
+    let stat = Vec.zeroed_u8(stat_len)
+    if large_stat {
+        for i in 0u64..stat_len {
+            stat[i] = 0x5Bu8
+        }
+    } else {
+        // instruction_count = 12, temp_register_count = 4, float_instruction_count = 7, barrier = 1
+        stat[0] = 12u8
+        stat[4] = 4u8
+        stat[16] = 7u8
+        stat[136] = 1u8
+    }
+
+    let empty_sig: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8]
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_SHDR, code.view_of())?
+    b.push(dxbc_core.FOURCC_STAT, stat)?
+    b.push(dxbc_core.FOURCC_ISGN, empty_sig)?
+    b.push(dxbc_core.FOURCC_OSGN, empty_sig)?
+    b.finish()?
+}
+
+priv fn make_synthetic_rdef() -> Vec<u8> {
+    // Layout:
+    // 0..28: header (1 cbuffer @ 60, 1 resource binding @ 84, creator @ 180)
+    // 28..60: RD11 extended header (strides: cb=24, rb=40, var=24, type=16, mem=12)
+    // 60..84: cbuffer desc (name @ 192, 1 var @ 124, size=64, flags=1, cb_type=0)
+    // 84..124: resource binding desc (name @ 204, type=2(tex), ret=5(float), dim=4(tex2d), samples=0, bp=3, bc=1, flags=0, space=2, id=9)
+    // 124..148: variable desc (name @ 216, start=16, size=16, flags=2, type @ 148, def=0)
+    // 148..164: type desc (class=1(vec), var_type=3(float), rows=1, cols=4, elems=0, members=0, mem_off=0)
+    // 164..180: padding
+    // 180: "test-fxc\0"
+    // 192: "FrameCB\0"
+    // 204: "g_albedo\0"
+    // 216: "u_tint\0"
+    let out = Vec.zeroed_u8(232)
+    let _ = try {
+        port_bytes.write_u32_le(mut out, 0, 1u32)?
+        port_bytes.write_u32_le(mut out, 4, 60u32)?
+        port_bytes.write_u32_le(mut out, 8, 1u32)?
+        port_bytes.write_u32_le(mut out, 12, 84u32)?
+        port_bytes.write_u32_le(mut out, 16, 0xFFFF_0500u32)?
+        port_bytes.write_u32_le(mut out, 20, 0x0000_0001u32)?
+        port_bytes.write_u32_le(mut out, 24, 180u32)?
+        out.copy_from_slice(28, b"RD11", 0, 4)
+        port_bytes.write_u32_le(mut out, 32, 60u32)?
+        port_bytes.write_u32_le(mut out, 36, 24u32)?
+        port_bytes.write_u32_le(mut out, 40, 40u32)?
+        port_bytes.write_u32_le(mut out, 44, 24u32)?
+        port_bytes.write_u32_le(mut out, 48, 16u32)?
+        port_bytes.write_u32_le(mut out, 52, 12u32)?
+        port_bytes.write_u32_le(mut out, 56, 40u32)?
+
+        // CBuffer
+        port_bytes.write_u32_le(mut out, 60, 192u32)?
+        port_bytes.write_u32_le(mut out, 64, 1u32)?
+        port_bytes.write_u32_le(mut out, 68, 124u32)?
+        port_bytes.write_u32_le(mut out, 72, 64u32)?
+        port_bytes.write_u32_le(mut out, 76, 1u32)?
+        port_bytes.write_u32_le(mut out, 80, 0u32)?
+
+        // Resource binding
+        port_bytes.write_u32_le(mut out, 84, 204u32)?
+        port_bytes.write_u32_le(mut out, 88, 2u32)?
+        port_bytes.write_u32_le(mut out, 92, 5u32)?
+        port_bytes.write_u32_le(mut out, 96, 4u32)?
+        port_bytes.write_u32_le(mut out, 100, 0u32)?
+        port_bytes.write_u32_le(mut out, 104, 3u32)?
+        port_bytes.write_u32_le(mut out, 108, 1u32)?
+        port_bytes.write_u32_le(mut out, 112, 0u32)?
+        port_bytes.write_u32_le(mut out, 116, 2u32)?
+        port_bytes.write_u32_le(mut out, 120, 9u32)?
+
+        // Variable
+        port_bytes.write_u32_le(mut out, 124, 216u32)?
+        port_bytes.write_u32_le(mut out, 128, 16u32)?
+        port_bytes.write_u32_le(mut out, 132, 16u32)?
+        port_bytes.write_u32_le(mut out, 136, 2u32)?
+        port_bytes.write_u32_le(mut out, 140, 148u32)?
+        port_bytes.write_u32_le(mut out, 144, 0u32)?
+
+        // Type: float4
+        port_bytes.write_u16_le(mut out, 148, 1u16)?
+        port_bytes.write_u16_le(mut out, 150, 3u16)?
+        port_bytes.write_u16_le(mut out, 152, 1u16)?
+        port_bytes.write_u16_le(mut out, 154, 4u16)?
+    }
+    out.copy_from_slice(180, b"test-fxc\0", 0, 9)
+    out.copy_from_slice(192, b"FrameCB\0", 0, 8)
+    out.copy_from_slice(204, b"g_albedo\0", 0, 9)
+    out.copy_from_slice(216, b"u_tint\0", 0, 7)
+    out
+}
+
+priv fn make_executable_script(
+    dir: str,
+    name: str,
+    body: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let p = std.path.join(dir, name)
+    std.sys.write_text(p, body)?
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "0755")
+    std.sys.arg(mut cmd, p)
+    let _ = std.sys.Process.run(cmd)?
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Toolchain argv planning & discovery tests
+// ---------------------------------------------------------------------------
+
+test "metal compile args emit explicit macos safe math flags" {
+    let opts = CompileOptions.default_macos()
+    let args = build_metal_compile_args("in.metal", "out.air", opts)?
+    assert args.contains("-std=metal4.0")
+    assert args.contains("-mmacosx-version-min=26.0")
+    assert args.contains("-fno-fast-math")
+    assert args.contains("-ffp-contract=off")
+    assert !args.contains("-ffast-math")
+    assert args.contains("-fpreserve-invariance")
+    assert !args.contains("-g")
+    assert !args.contains("-Wall")
+    assert args[args.len() - 4] == "-c"
+    assert args[args.len() - 3] == "in.metal"
+    assert args[args.len() - 2] == "-o"
+    assert args[args.len() - 1] == "out.air"
+}
+
+test "metal compile args handle ios simulator fast math debug and defines" {
+    let opts = CompileOptions {
+        sdk: .IOsSimulator
+        std: .Metal4_1
+        min_os_version: "27.0"
+        fast_math: true
+        preserve_invariance: false
+        debug_info: true
+        defines: [
+            MacroDefine.flag("ENABLE_HDR"),
+            MacroDefine.with_value("MAX_LIGHTS", "64"),
+        ]
+        extra_warnings: true
+    }
+    let args = build_metal_compile_args("a.metal", "a.air", opts)?
+    assert args.contains("-std=metal4.1")
+    assert args.contains("-mios-simulator-version-min=27.0")
+    assert args.contains("-ffast-math")
+    assert args.contains("-ffp-contract=fast")
+    assert !args.contains("-fno-fast-math")
+    assert !args.contains("-fpreserve-invariance")
+    assert args.contains("-g")
+    assert args.contains("-frecord-sources")
+    assert args.contains("-Wall")
+    assert args.contains("-Wextra")
+    assert args.contains("-DENABLE_HDR")
+    assert args.contains("-DMAX_LIGHTS=64")
+
+    let ios_opts = CompileOptions { sdk: .IOs, std: .Metal3_2, min_os_version: "18.0" }
+    let ios_args = build_metal_compile_args("b.metal", "b.air", ios_opts)?
+    assert ios_args.contains("-std=metal3.2")
+    assert ios_args.contains("-mios-version-min=18.0")
+}
+
+test "metal argv builders reject invalid inputs and build link args" {
+    let opts = CompileOptions.default_macos()
+    assert (try build_metal_compile_args("", "out.air", opts)).is_err()
+    assert (try build_metal_compile_args("in.metal", "", opts)).is_err()
+    let bad_os = CompileOptions { min_os_version: "26.0 -O0" }
+    assert (try build_metal_compile_args("in.metal", "out.air", bad_os)).is_err()
+    let bad_def = CompileOptions { defines: [MacroDefine.flag("FOO=1")] }
+    assert (try build_metal_compile_args("in.metal", "out.air", bad_def)).is_err()
+    let empty_paths: [str; 0] = []
+    assert (try build_metallib_link_args(empty_paths, "out.metallib")).is_err()
+    assert (try build_metallib_link_args(["a.air"], "")).is_err()
+    let link = build_metallib_link_args(["a.air", "b.air"], "out.metallib")?
+    assert link == ["a.air", "b.air", "-o", "out.metallib"]
+    assert MetalStd.from_str("metal3.1") == .Some(.Metal3_1)
+    assert MetalStd.from_str("metal9.9").is_none()
+    assert MetalSdk.from_platform(MetalSdk.IOs.to_platform()) == .IOs
+}
+
+test "discover metal toolchain fails cleanly on missing env override and accepts valid ones" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set(ENV_METAL_BIN, "/nonexistent/path/to/metal")
+        std.sys.Env.Test.set(ENV_METALLIB_BIN, "/nonexistent/path/to/metallib")
+        let res = try discover_metal_toolchain()
+        assert res is .Err(.ToolchainUnavailable { .. })
+
+        // Valid PORT_METAL_BIN with missing PORT_METALLIB_BIN still fails cleanly.
+        std.sys.Fs.make_dir_all("/fake-bin")?
+        std.sys.Fs.write("/fake-bin/metal", slice_to_vec(b"bin"))?
+        std.sys.Env.Test.set(ENV_METAL_BIN, "/fake-bin/metal")
+        assert (try discover_metal_toolchain()) is .Err(.ToolchainUnavailable { .. })
+
+        // Both overrides valid returns resolved toolchain without spawning xcrun.
+        std.sys.Fs.write("/fake-bin/metallib", slice_to_vec(b"bin"))?
+        std.sys.Env.Test.set(ENV_METALLIB_BIN, "/fake-bin/metallib")
+        let tc = discover_metal_toolchain_for(.IOs)?
+        assert tc.sdk == .IOs
+        assert tc.metal_bin == "/fake-bin/metal"
+        assert tc.metallib_bin == "/fake-bin/metallib"
+    }
+}
+
+test "discover metal toolchain probes host xcrun honestly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        // On CLT-only macOS hosts this returns ToolchainUnavailable.
+        // If full Xcode Metal tools are installed, verify a real compile round-trip.
+        let res = try discover_metal_toolchain()
+        let ok = match res {
+            .Err(.ToolchainUnavailable { message }) => !message.is_empty()
+            .Err(other) => {
+                std.r#test.fail_msg("unexpected discovery error: ${other.message()}")
+                false
+            }
+            .Ok(tc) => {
+                std.r#test.with_temp_dir("shader-tools-real-") { dir =>
+                    let src = b"#include <metal_stdlib>\nkernel void nop(device uint* p [[buffer(0)]]) { p[0] = 1u; }\n"
+                    let lib = compile_msl_to_metallib(tc, src, CompileOptions.default_macos(), dir)?
+                    let info = parse_metallib(lib)?
+                    info.find_function("nop").is_some()
+                }?
+            }
+        }
+        assert ok
+    }
+}
+
+test "toolchain runner surfaces stderr validates metallib and cleans scratch dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("shader-tools-run-") { td =>
+        let scratch = std.path.join(td, "scratch")
+        std.sys.Fs.make_dir_all(scratch)?
+
+        // Harness script: writes dummy AIR bytes on success, or fails with custom stderr.
+        let fail_metal = make_executable_script(
+            td,
+            "fail_metal.sh",
+            "#!/bin/sh\necho 'synthetic metal syntax error' >&2\nexit 7\n",
+        )?
+        let tc_fail = MetalToolchain {
+            sdk: .MacOs
+            metal_bin: fail_metal
+            metallib_bin: "/nonexistent/metallib"
+        }
+        let err_res = try compile_msl_to_air(tc_fail, b"kernel void k() {}", CompileOptions.default_macos(), scratch)
+        match err_res {
+            .Err(.CompileFailed { tool, exit_code, stderr }) => {
+                assert tool == "metal"
+                assert exit_code == 7
+                assert stderr.contains("synthetic metal syntax error")
+            }
+            _ => std.r#test.fail_msg("expected CompileFailed with stderr")
+        }
+        assert std.sys.Fs.list(scratch)?.is_empty()
+
+        // Missing executable maps to ToolchainUnavailable and cleans scratch dir.
+        let tc_missing = MetalToolchain {
+            sdk: .MacOs
+            metal_bin: "/nonexistent/metal"
+            metallib_bin: "/nonexistent/metallib"
+        }
+        assert (try compile_msl_to_air(tc_missing, b"kernel void k() {}", CompileOptions.default_macos(), scratch))
+            is .Err(.ToolchainUnavailable { .. })
+        assert std.sys.Fs.list(scratch)?.is_empty()
+
+        // Harness script that outputs bogus non-MTLB bytes must be rejected by link_air_to_metallib.
+        let bad_link = make_executable_script(
+            td,
+            "bad_link.sh",
+            "#!/bin/sh\nout=''\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = '-o' ]; then out=\"$$2\"; shift 2; else shift; fi\ndone\nprintf 'NOPE' > \"$$out\"\n",
+        )?
+        let tc_bad_link = MetalToolchain {
+            sdk: .MacOs
+            metal_bin: "/nonexistent/metal"
+            metallib_bin: bad_link
+        }
+        assert (try link_air_to_metallib(tc_bad_link, [slice_to_vec(b"AIR0")], scratch))
+            is .Err(.CompileFailed { .. })
+        assert std.sys.Fs.list(scratch)?.is_empty()
+
+        // Harness scripts proving end-to-end compile -> link -> validate -> cleanup.
+        let rec = make_mtlb_fn_record("main0", 2u8, .Some(0xAAu8), .Some((0, 0, 0)), .Some(4), .None, .None)
+        let valid_mtlb = make_synthetic_mtlb(0x8001u16, 2u16, 9u16, 0u8, 0x81u8, 26u16, 0u16, [rec], b"", b"", b"BC\xC0\xDE")
+        let fixture_lib = std.path.join(td, "fixture.metallib")
+        std.sys.Fs.write(fixture_lib, valid_mtlb)?
+        let ok_metal = make_executable_script(
+            td,
+            "ok_metal.sh",
+            "#!/bin/sh\nout=''\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = '-o' ]; then out=\"$$2\"; shift 2; else shift; fi\ndone\nprintf 'AIRDATA' > \"$$out\"\n",
+        )?
+        let ok_link = make_executable_script(
+            td,
+            "ok_link.sh",
+            "#!/bin/sh\nout=''\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = '-o' ]; then out=\"$$2\"; shift 2; else shift; fi\ndone\ncp '$fixture_lib' \"$$out\"\n",
+        )?
+        let tc_ok = MetalToolchain { sdk: .MacOs, metal_bin: ok_metal, metallib_bin: ok_link }
+        let linked = compile_msl_to_metallib(tc_ok, b"kernel void main0() {}", CompileOptions.default_macos(), scratch)?
+        assert linked == valid_mtlb
+        assert std.sys.Fs.list(scratch)?.is_empty()
+        }?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MTLB inspector tests
+// ---------------------------------------------------------------------------
+
+test "mtlb parser decodes header tags and function bitcode slice" {
+    let rec0 = make_mtlb_fn_record(
+        "vs_main",
+        0u8,
+        .Some(0x11u8),
+        .Some((0u64, 4u64, 2u64)),
+        .Some(6u64),
+        .Some((2u16, 9u16, 4u16, 1u16)),
+        .Some(128u64),
+    )
+    let rec1 = make_mtlb_fn_record(
+        "cs_main",
+        2u8,
+        .None,
+        .Some((8u64, 4u64, 8u64)),
+        .Some(4u64),
+        .None,
+        .None,
+    )
+    let bytes = make_synthetic_mtlb(
+        0x8001u16,
+        2u16,
+        9u16,
+        0u8,
+        0x81u8,
+        27u16,
+        2u16,
+        [rec0, rec1],
+        b"PUBMETA1",
+        b"PRIV",
+        b"01BC\xC0\xDE99DEAD",
+    )
+    let info = parse_metallib(bytes)?
+    assert info.header.version_major == 1u16
+    assert info.header.version_minor == 2u16
+    assert info.header.version_update == 9u16
+    assert info.header.is_macos_flag
+    assert info.header.file_type == .Executable
+    assert info.header.platform == .Some(.MacOS)
+    assert info.header.os_version.format() == "27.2"
+    assert info.header.file_size == bytes.len()
+    assert info.functions.len() == 2
+
+    let f0 = info.functions[0]
+    assert f0.name == "vs_main"
+    assert f0.func_type == .Vertex
+    assert f0.func_type.to_shader_stage() == .Some(.Vertex)
+    assert f0.sha256_hash == .Some([0x11u8; 32])
+    assert f0.public_meta_offset == .Some(0u64)
+    assert f0.private_meta_offset == .Some(4u64)
+    assert f0.bitcode_offset == .Some(2u64)
+    assert f0.bitcode_size == .Some(6u64)
+    assert f0.source_offset == .Some(128u64)
+    assert f0.air_version == .Some(MetallibVersion { major: 2u16, minor: 9u16 })
+    assert f0.language_version == .Some(MetallibVersion { major: 4u16, minor: 1u16 })
+    let bc0 = info.function_bitcode(bytes, f0)?
+    assert shader_types.slice_eq(bc0, b"BC\xC0\xDE99")
+
+    let .Some(f1) = info.find_function("cs_main") else {
+        std.r#test.fail_msg("expected cs_main")
+        return
+    }
+    assert f1.func_type == .Kernel
+    assert f1.func_type.to_shader_stage() == .Some(.Compute)
+    assert f1.sha256_hash.is_none()
+    assert info.find_function("missing").is_none()
+}
+
+test "mtlb parser rejects bad magic truncation overflows and overlaps" {
+    let rec = make_mtlb_fn_record("k", 2u8, .Some(0x22u8), .Some((0, 0, 0)), .Some(4), .None, .None)
+    let valid = make_synthetic_mtlb(0x8001u16, 2u16, 0u16, 0u8, 0x81u8, 26u16, 0u16, [rec], b"", b"", b"BC\xC0\xDE")
+
+    // Truncated at every prefix.
+    for n in 0u64..valid.len() {
+        assert (try parse_metallib(valid[0..n])) is .Err(.InvalidInput { .. })
+    }
+
+    // Bad magic.
+    let bad_magic = valid.clone()
+    bad_magic[0] = 'X'
+    assert (try parse_metallib(bad_magic)) is .Err(.InvalidInput { .. })
+
+    // Overflowing bitcode size.
+    let ovf = valid.clone()
+    port_bytes.write_u64_le(mut ovf, 80, std.u64.MAX)?
+    assert (try parse_metallib(ovf)) is .Err(.InvalidInput { .. })
+
+    // Overlapping public_metadata offset (< function_list end).
+    let overlap = valid.clone()
+    port_bytes.write_u64_le(mut overlap, 40, MTLB_HEADER_SIZE)?
+    assert (try parse_metallib(overlap)) is .Err(.InvalidInput { .. })
+
+    // Huge function count rejected without huge allocation.
+    let huge_cnt = valid.clone()
+    port_bytes.write_u32_le(mut huge_cnt, MTLB_HEADER_SIZE, 0xFFFF_FFFFu32)?
+    assert (try parse_metallib(huge_cnt)) is .Err(.InvalidInput { .. })
+
+    // Empty bitcode section rejected.
+    let no_bc = make_synthetic_mtlb(0x8001u16, 2u16, 0u16, 0u8, 0x81u8, 26u16, 0u16, [], b"", b"", b"")
+    assert (try parse_metallib(no_bc)) is .Err(.InvalidInput { .. })
+
+    // OFFT/MDSZ exceeding bitcode section rejected, and missing ENDT rejected.
+    let oob_rec = make_mtlb_fn_record("oob", 2u8, .None, .Some((0, 0, 2)), .Some(4), .None, .None)
+    let oob_mtlb = make_synthetic_mtlb(0x8001u16, 2u16, 0u16, 0u8, 0x81u8, 26u16, 0u16, [oob_rec], b"", b"", b"BC\xC0\xDE")
+    assert (try parse_metallib(oob_mtlb)) is .Err(.InvalidInput { .. })
+
+    let bad_endt_body = std.bytes.Bytes.new()
+    bad_endt_body.push_u32_le(12u32)
+    bad_endt_body.push_bytes(b"TYPE")
+    bad_endt_body.push_u16_le(1u16)
+    bad_endt_body.push_byte(0u8)
+    bad_endt_body.push_byte(0u8)
+    let bad_endt = make_synthetic_mtlb(
+        0x0001u16, 2u16, 0u16, 4u8, 0x82u8, 18u16, 0u16,
+        [std.bytes.Bytes.into_vec(move bad_endt_body)], b"", b"", b"BC\xC0\xDE",
+    )
+    assert (try parse_metallib(bad_endt)) is .Err(.InvalidInput { .. })
+    // iOS platform & stitchable file type decode properly on header-only parse.
+    let hdr = parse_metallib_header(bad_endt)?
+    assert !hdr.is_macos_flag
+    assert hdr.platform == .Some(.Ios)
+    assert hdr.file_type == .Stitchable
+}
+
+// ---------------------------------------------------------------------------
+// d3dcompiler blob part, strip, reflection, and BSCD compression tests
+// ---------------------------------------------------------------------------
+
+test "d3dcompiler blob parts set overwrite get strip and checksum round trip" {
+    let base = make_sample_sm4_shader(false)?
+    assert dxbc_core.verify_checksum(base)
+    assert (try get_blob_part(base, .PrivateData)) is .Err(.NotFound { .. })
+    assert (try get_debug_info(base)) is .Err(.NotFound { .. })
+    assert (try get_root_signature(base)) is .Err(.NotFound { .. })
+
+    // Insert private data, debug info, pdb, debug name, and a root signature.
+    let with_priv = set_blob_part(base, .PrivateData, b"opaque-tag-42", false)?
+    assert dxbc_core.verify_checksum(with_priv)
+    assert shader_types.slice_eq(get_blob_part(with_priv, .PrivateData)?, b"opaque-tag-42")
+    // Duplicate without overwrite must fail.
+    assert (try set_blob_part(with_priv, .PrivateData, b"other", false)) is .Err(.InvalidInput { .. })
+    let replaced = set_blob_part(with_priv, .PrivateData, b"updated-tag", true)?
+    assert dxbc_core.verify_checksum(replaced)
+    assert shader_types.slice_eq(get_blob_part(replaced, .PrivateData)?, b"updated-tag")
+    let removed = remove_blob_part(replaced, .PrivateData)?
+    assert dxbc_core.verify_checksum(removed)
+    assert (try get_blob_part(removed, .PrivateData)) is .Err(.NotFound { .. })
+
+    let with_dbg = set_blob_part(replaced, .DebugInfo, b"SDBG-DATA", false)?
+    let with_pdb = set_blob_part(with_dbg, .Pdb, b"PDB-DATA", false)?
+    let with_ildn = set_blob_part(with_pdb, .DebugName, b"\x00\x00\x05\x00a.pdb", false)?
+    let rs_desc = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        parameters: []
+        static_samplers: []
+        flags: 0u32
+    }
+    let rs_blob = rs_desc.to_blob()?
+    let full = set_blob_part(with_ildn, .RootSignature, rs_blob, false)?
+    assert dxbc_core.verify_checksum(full)
+
+    assert shader_types.slice_eq(get_debug_info(full)?, b"SDBG-DATA")
+    assert shader_types.slice_eq(get_blob_part(full, .Pdb)?, b"PDB-DATA")
+    let extracted_rs = get_root_signature(full)?
+    assert dxbc_core.Container.is_container(extracted_rs)
+    assert dxbc_core.verify_checksum(extracted_rs)
+    let _ = dxbc_core.RootSignatureDesc.from_blob(extracted_rs)?
+
+    // Signature helpers return signed DXBC containers.
+    let isgn = get_input_signature(full)?
+    let osgn = get_output_signature(full)?
+    let iosgn = get_input_and_output_signature(full)?
+    let all_sig = get_blob_part(full, .AllSignatureBlob)?
+    assert dxbc_core.verify_checksum(isgn)
+    assert dxbc_core.verify_checksum(osgn)
+    assert dxbc_core.Container.parse(iosgn)?.part_count() == 2
+    assert dxbc_core.Container.parse(all_sig)?.part_count() == 2
+
+    // Strip debug + private + root signature + reflection.
+    let flags = D3DCompilerStripFlags.from_bits(
+        STRIP_DEBUG_INFO | STRIP_PRIVATE_DATA | STRIP_ROOT_SIGNATURE | STRIP_REFLECTION_DATA
+    )
+    let stripped = strip_shader(full, flags)?
+    assert dxbc_core.verify_checksum(stripped)
+    assert (try get_debug_info(stripped)) is .Err(.NotFound { .. })
+    assert (try get_blob_part(stripped, .Pdb)) is .Err(.NotFound { .. })
+    assert (try get_blob_part(stripped, .DebugName)) is .Err(.NotFound { .. })
+    assert (try get_blob_part(stripped, .PrivateData)) is .Err(.NotFound { .. })
+    assert (try get_root_signature(stripped)) is .Err(.NotFound { .. })
+    assert (try get_chunk_raw(stripped, dxbc_core.FOURCC_STAT)) is .Err(.NotFound { .. })
+    assert (try get_chunk_raw(stripped, dxbc_core.FOURCC_SHDR)).is_ok()
+
+    // Unknown strip flags and unsupported test parts/compilers fail cleanly.
+    assert (try strip_shader(full, D3DCompilerStripFlags.from_bits(0x80u32))) is .Err(.InvalidInput { .. })
+    assert (try compile_hlsl("void main(){}", "main", "ps_5_0", 0u32)) is .Err(.Unsupported { .. })
+    assert (try disassemble_shader(full, 0u32)) is .Err(.Unsupported { .. })
+    assert D3DBlobPart.from_raw(D3DBlobPart.RootSignature.to_raw()) == .Some(.RootSignature)
+    assert D3DBlobPart.from_raw(0x8000u32) == .Some(.TestAlternateShader)
+    assert D3DBlobPart.from_raw(999u32).is_none()
+}
+
+test "d3dcompiler reflect shader parses synthetic rdef and fxc stat" {
+    let base = make_sample_sm4_shader(false)?
+    let rdef = make_synthetic_rdef()
+    let c = dxbc_core.Container.parse(base)?
+    let b = dxbc_core.ContainerBuilder.new()
+    for entry in c.parts {
+        b.push(entry.fourcc, c.part_data(entry))?
+    }
+    b.push(dxbc_core.FOURCC_RDEF, rdef)?
+    let shader = b.finish()?
+
+    let refl = reflect_shader(shader)?
+    assert refl.program_kind == .Pixel
+    assert refl.shader_model_major == 4u8
+    assert refl.shader_model_minor == 0u8
+    assert refl.profile() == "ps_4_0"
+    assert refl.creator == "test-fxc"
+    assert refl.compile_flags == 1u32
+    assert !refl.has_dxil_stat
+    let .Some(st) = refl.stats else {
+        std.r#test.fail_msg("expected FXC STAT stats")
+        return
+    }
+    assert st.instruction_count == 12u32
+    assert st.temp_register_count == 4u32
+    assert st.float_instruction_count == 7u32
+    assert st.barrier_instructions == 1u32
+    assert refl.rdef_bindings.len() == 1
+    assert refl.rdef_bindings[0].name == "g_albedo"
+    assert refl.rdef_bindings[0].bind_point == 3u32
+    assert refl.rdef_bindings[0].space == 2u32
+    assert refl.constant_buffers.len() == 1
+    assert refl.constant_buffers[0].name == "FrameCB"
+    assert refl.constant_buffers[0].variables.len() == 1
+    assert refl.constant_buffers[0].variables[0].name == "u_tint"
+    assert refl.constant_buffers[0].variables[0].type_name == "float4"
+}
+
+test "d3dcompiler reflect shader and blob ops on real dxil fixtures" {
+    provide { std.sys.SystemFs } {
+        let vs_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")?
+        let vs = reflect_shader(vs_bytes)?
+        assert vs.program_kind == .Vertex
+        assert vs.shader_model_major >= 6u8
+        assert !vs.input_parameters.is_empty()
+        assert !vs.output_parameters.is_empty()
+        assert vs.has_private_data
+        let vs_priv = get_blob_part(vs_bytes, .PrivateData)?
+        assert vs_priv.len() == 16
+        let vs_stripped = strip_shader(vs_bytes, D3DCompilerStripFlags.from_bits(STRIP_PRIVATE_DATA))?
+        assert dxbc_core.verify_checksum(vs_stripped)
+        assert !reflect_shader(vs_stripped)?.has_private_data
+
+        let ps_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+        let ps = reflect_shader(ps_bytes)?
+        assert ps.program_kind == .Pixel
+        assert !ps.output_parameters.is_empty()
+
+        let cs_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/static_samplers.cs.dxil")?
+        let cs = reflect_shader(cs_bytes)?
+        assert cs.program_kind == .Compute
+        assert cs.has_dxil_stat
+        assert cs.stats.is_none()
+        let cs_no_stat = strip_shader(cs_bytes, D3DCompilerStripFlags.from_bits(STRIP_REFLECTION_DATA))?
+        assert dxbc_core.verify_checksum(cs_no_stat)
+        assert !reflect_shader(cs_no_stat)?.has_dxil_stat
+    }
+}
+
+test "d3dcompiler bscd compress and decompress round trip across multiple mszip blocks" {
+    provide { port_zlib.Zlib } {
+        let large = make_sample_sm4_shader(true)?
+        let raw_dx9_buf = std.bytes.Bytes.new()
+        raw_dx9_buf.push_u32_le(0xFFFF_0300u32)
+        raw_dx9_buf.push_u32_le(0x0000_FFFFu32)
+        let raw_dx9 = std.bytes.Bytes.into_vec(move raw_dx9_buf)
+
+        let archive = compress_shaders([large.clone(), raw_dx9.clone()], D3D_COMPRESS_SHADER_KEEP_ALL_PARTS)?
+        assert shader_types.slice_eq(archive[0..8], [0x42u8, 0x53u8, 0x43u8, 0x44u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8])
+        assert shader_types.slice_eq(archive[32..36], b"MSCF")
+        // 72.5 KiB payload compresses well across 3 MSZIP 32 KiB blocks.
+        assert archive.len() < large.len()
+
+        let all = decompress_shaders(archive)?
+        assert all.len() == 2
+        assert all[0] == large
+        assert all[1] == raw_dx9
+
+        // Indexed selection with duplicate and out-of-range indices.
+        let picked = decompress_shaders_indexed(archive, [1u32, 0u32, 0u32, 9u32])?
+        assert picked.total_shaders == 2u32
+        assert picked.shaders[0] == .Some(raw_dx9.clone())
+        assert picked.shaders[1] == .Some(large.clone())
+        assert picked.shaders[2].is_none()
+        assert picked.shaders[3].is_none()
+
+        // Range selection.
+        let ranged = decompress_shaders_range(archive, 1u32, 1u32)?
+        assert ranged.total_shaders == 2u32
+        assert ranged.shaders[0] == .Some(raw_dx9)
+
+        // flags = 0 strips optional STAT and empty ISGN/OSGN, and decompress restores empty signatures.
+        let reduced = compress_shaders([large.clone()], 0u32)?
+        let reduced_out = decompress_shaders(reduced)?
+        assert reduced_out.len() == 1
+        assert dxbc_core.verify_checksum(reduced_out[0])
+        let parsed = dxbc_core.Container.parse(reduced_out[0])?
+        assert parsed.part(dxbc_core.FOURCC_STAT).is_none()
+        assert parsed.part(dxbc_core.FOURCC_ISGN).is_some()
+        assert parsed.part(dxbc_core.FOURCC_OSGN).is_some()
+
+        // Empty shader list round-trip.
+        let empty_in: [Vec<u8>; 0] = []
+        let empty_arc = compress_shaders(empty_in, 0u32)?
+        assert decompress_shaders(empty_arc)?.is_empty()
+
+        // Reject invalid flags, truncated archives, and corrupted header/checksum bytes.
+        assert (try compress_shaders([large.clone()], 2u32)) is .Err(.InvalidInput { .. })
+        for n in 0u64..reduced.len() {
+            assert (try decompress_shaders(reduced[0..n])).is_err()
+        }
+        let flipped = reduced.clone()
+        flipped[flipped.len() - 1] ^= 0x01u8
+        assert (try decompress_shaders(flipped)) is .Err(.Compression { .. })
+
+        // Header shader_count mismatch rejected (spec-first check).
+        let bad_count = reduced.clone()
+        bad_count[12] = 9u8
+        assert (try decompress_shaders(bad_count)) is .Err(.InvalidInput { .. })
+
+        // LZX folder type is rejected honestly with Unsupported.
+        let lzx_arc = reduced.clone()
+        // CFFOLDER.typeCompress sits at 32 (BSCD) + 42 = 74; LZX-21 = 0x1503.
+        lzx_arc[74] = 0x03u8
+        lzx_arc[75] = 0x15u8
+        assert (try decompress_shaders(lzx_arc)) is .Err(.Unsupported { .. })
+    }
+}
+
+test "d3dcompiler bscd round trip on real dxil fixture" {
+    provide { std.sys.SystemFs, port_zlib.Zlib } {
+        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let packed = compress_shaders([cs.clone()], D3D_COMPRESS_SHADER_KEEP_ALL_PARTS)?
+        assert packed.len() < cs.len()
+        let unpacked = decompress_shaders(packed)?
+        assert unpacked.len() == 1
+        assert dxbc_core.verify_checksum(unpacked[0])
+        let orig_c = dxbc_core.Container.parse(cs)?
+        let out_c = dxbc_core.Container.parse(unpacked[0])?
+        assert out_c.part_count() == orig_c.part_count()
+        assert out_c.dxil().is_some()
+        assert out_c.program() == orig_c.program()
+    }
+}
