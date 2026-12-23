@@ -1828,11 +1828,20 @@ priv fn dispatch_ext_target(
                 low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
             )
             let res = win32_d3d12_com.dispatch_va(mut st, va, args)
+            let trace = meta_trace_gpu(h)
+            let is_err = res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64
+            let err_msg = if trace && is_err && !st.last_error_msg.is_empty() {
+                let m = st.last_error_msg.clone()
+                st.last_error_msg = ""
+                m
+            } else {
+                ""
+            }
             put_lazy(h.ext.d3d12, move st)
             if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
                 wake_fence_watcher(h)
             }
-            if meta_trace_gpu(h) {
+            if trace {
                 let is_exec = va == win32_d3d12_com.com_slot_va(.Queue, 10u64)
                 let is_pso = va == win32_d3d12_com.com_slot_va(.Device, 10u64)
                     || va == win32_d3d12_com.com_slot_va(.Device, 11u64)
@@ -1847,7 +1856,8 @@ priv fn dispatch_ext_target(
                     }
                 }
                 if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
-                    log_gpu_err_once(h, d3d12_va_label(va), v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)} r9=${win32_abi_core.format_hex_u64(r9)}")
+                    let extra = if err_msg.is_empty() { "" } else { " msg=\"$err_msg\"" }
+                    log_gpu_err_once(h, d3d12_va_label(va), v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)} r9=${win32_abi_core.format_hex_u64(r9)}$extra")
                 }
             }
             finish_opt_u64(h, target, res)
