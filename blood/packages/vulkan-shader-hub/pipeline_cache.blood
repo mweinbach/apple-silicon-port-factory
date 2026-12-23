@@ -1,0 +1,646 @@
+/// Khronos Vulkan `VkPipelineCacheHeaderVersionOne` (32-byte) + versioned
+/// `ASPFVK01` binary pipeline cache codec and `PipelineCacheStore`.
+///
+/// Wire layout (all integers little-endian):
+/// - `[0..32]`  `VkPipelineCacheHeaderVersionOne`:
+///   `headerSize (32)`, `headerVersion (1)`, `vendorID`, `deviceID`,
+///   `pipelineCacheUUID[16]`.
+/// - `[32..40]` `magic = "ASPFVK01"`.
+/// - `[40..44]` `payloadVersion = 1`.
+/// - `[44..48]` `flags = 0` (reserved; non-zero rejected).
+/// - `[48..52]` `entryCount` (bounded by `MAX_PIPELINE_CACHE_ENTRIES` and remaining bytes).
+/// - `[52..N-12]` `entryCount` canonical entries sorted ascending by `key` (`Hash128`):
+///   `key (16)`, `producerTag (1)`, `stageRaw (1)`, `entryFlags (2, must be 0)`,
+///   `entryPointLen (4)`, `entryPoint UTF-8`, `mslLen (4)`, `msl UTF-8`,
+///   `metallibLen (4)`, `metallib bytes`.
+/// - `[N-12..N]` integrity trailer covering `[0..N-12]`:
+///   `crc32 (u32 IEEE)` + `fnv1a64 (u64)`.
+namespace vulkan_shader_hub
+
+/// Exact byte length of Khronos `VkPipelineCacheHeaderVersionOne`.
+pub const VK_PIPELINE_CACHE_HEADER_SIZE: u32 = 32u32
+/// `VK_PIPELINE_CACHE_HEADER_VERSION_ONE`.
+pub const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: u32 = 1u32
+/// 8-byte versioned payload magic following the Vulkan pipeline cache header.
+pub const PIPELINE_CACHE_MAGIC: [u8; 8] = b"ASPFVK01"
+/// Current `ASPFVK01` payload schema version.
+pub const PIPELINE_CACHE_PAYLOAD_VERSION: u32 = 1u32
+/// Hard upper bound on entry count accepted from untrusted pipeline cache blobs.
+pub const MAX_PIPELINE_CACHE_ENTRIES: u32 = 65536u32
+/// Hard upper bound (256 MiB) on serialized pipeline cache blob size on disk.
+pub const MAX_PIPELINE_CACHE_BYTES: u64 = 256u64 << 20
+/// Hard upper bound (16 MiB) on one cached entry's MSL source length.
+pub const MAX_ENTRY_MSL_BYTES: u32 = 16u32 << 20
+/// Hard upper bound (64 MiB) on one cached entry's metallib length.
+pub const MAX_ENTRY_METALLIB_BYTES: u32 = 64u32 << 20
+/// Hard upper bound (4 KiB) on one cached entry's entry-point name length.
+pub const MAX_ENTRY_NAME_BYTES: u32 = 4096u32
+
+priv const PAYLOAD_PREFIX_BYTES: u64 = 20u64 // magic(8) + version(4) + flags(4) + count(4)
+priv const TRAILER_BYTES: u64 = 12u64 // crc32(4) + fnv1a64(8)
+priv const MIN_CACHE_BLOB_BYTES: u64 = 32u64 + PAYLOAD_PREFIX_BYTES + TRAILER_BYTES
+priv const MIN_CACHE_ENTRY_BYTES: u64 = 32u64 // key(16) + prod(1) + stage(1) + flags(2) + 3*len(12)
+
+/// Khronos Vulkan `VkPipelineCacheHeaderVersionOne` identity (32 bytes on wire).
+@derive(Copy, Eq)
+pub struct PipelineCacheHeader {
+    pub vendor_id: u32
+    pub device_id: u32
+    pub pipeline_cache_uuid: [u8; 16]
+}
+
+/// Construct a `PipelineCacheHeader` from vendor ID, device ID, and 16-byte UUID.
+pub fn PipelineCacheHeader.new(
+    vendor_id: u32,
+    device_id: u32,
+    pipeline_cache_uuid: [u8; 16],
+) -> PipelineCacheHeader {
+    PipelineCacheHeader { vendor_id, device_id, pipeline_cache_uuid }
+}
+
+/// Derive a deterministic 16-byte `pipelineCacheUUID` from a 128-bit digest.
+pub fn uuid_from_hash(h: shader_types.Hash128) -> [u8; 16] {
+    h.to_le_bytes()
+}
+
+/// Format a 16-byte UUID as 32 lowercase hexadecimal characters.
+pub fn format_uuid_hex(uuid: [u8; 16]) -> str {
+    let s: str = ""
+    for i in 0u64..vulkan_types.VK_UUID_SIZE {
+        std.text.push_hex_u64(mut s, uuid[i].to_u64(), 2u64)
+    }
+    s
+}
+
+impl std.Show for PipelineCacheHeader {
+    fn show(h: PipelineCacheHeader, mut s: str) {
+        s.push("PipelineCacheHeader { vendor_id: ")
+        std.text.push_u64(mut s, h.vendor_id.to_u64())
+        s.push(", device_id: ")
+        std.text.push_u64(mut s, h.device_id.to_u64())
+        s.push(", uuid: \"")
+        s.push(format_uuid_hex(h.pipeline_cache_uuid))
+        s.push("\" }")
+    }
+}
+
+/// Encode `h` into its exact 32-byte little-endian `VkPipelineCacheHeaderVersionOne` layout.
+pub fn PipelineCacheHeader.encode(h: PipelineCacheHeader) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u32_le_slice(mut out, 0u64, VK_PIPELINE_CACHE_HEADER_SIZE)
+    std.bytes.store_u32_le_slice(mut out, 4u64, VK_PIPELINE_CACHE_HEADER_VERSION_ONE)
+    std.bytes.store_u32_le_slice(mut out, 8u64, h.vendor_id)
+    std.bytes.store_u32_le_slice(mut out, 12u64, h.device_id)
+    for i in 0u64..16u64 {
+        out[16u64 + i] = h.pipeline_cache_uuid[i]
+    }
+    out
+}
+
+/// Parse and validate the leading 32-byte `VkPipelineCacheHeaderVersionOne` header.
+pub fn PipelineCacheHeader.parse(bytes: [u8]) -> PipelineCacheHeader fails { VulkanShaderHubError } {
+    if bytes.len() < 32u64 {
+        fail .CacheCorrupt {
+            message: "truncated VkPipelineCache header (${bytes.len()} bytes, need 32)"
+        }
+    }
+    let header_size = std.bytes.load_u32_le(bytes, 0u64)
+    if header_size != VK_PIPELINE_CACHE_HEADER_SIZE {
+        fail .CacheHeaderMismatch {
+            field: "headerSize"
+            message: "invalid VkPipelineCache headerSize $header_size (expected $VK_PIPELINE_CACHE_HEADER_SIZE)"
+        }
+    }
+    let header_version = std.bytes.load_u32_le(bytes, 4u64)
+    if header_version != VK_PIPELINE_CACHE_HEADER_VERSION_ONE {
+        fail .CacheHeaderMismatch {
+            field: "headerVersion"
+            message: "unsupported VkPipelineCache headerVersion $header_version (expected $VK_PIPELINE_CACHE_HEADER_VERSION_ONE)"
+        }
+    }
+    let vendor_id = std.bytes.load_u32_le(bytes, 8u64)
+    let device_id = std.bytes.load_u32_le(bytes, 12u64)
+    let uuid: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        uuid[i] = bytes[16u64 + i]
+    }
+    PipelineCacheHeader {
+        vendor_id
+        device_id
+        pipeline_cache_uuid: uuid
+    }
+}
+
+/// Verify that `actual` matches `expected` on `vendor_id`, `device_id`, and `pipeline_cache_uuid`.
+pub fn PipelineCacheHeader.verify_matches(
+    actual: PipelineCacheHeader,
+    expected: PipelineCacheHeader,
+) fails { VulkanShaderHubError } {
+    if actual.vendor_id != expected.vendor_id {
+        fail .CacheHeaderMismatch {
+            field: "vendorID"
+            message: "VkPipelineCache vendorID mismatch: got ${actual.vendor_id}, expected ${expected.vendor_id}"
+        }
+    }
+    if actual.device_id != expected.device_id {
+        fail .CacheHeaderMismatch {
+            field: "deviceID"
+            message: "VkPipelineCache deviceID mismatch: got ${actual.device_id}, expected ${expected.device_id}"
+        }
+    }
+    for i in 0u64..16u64 {
+        if actual.pipeline_cache_uuid[i] != expected.pipeline_cache_uuid[i] {
+            fail .CacheHeaderMismatch {
+                field: "pipelineCacheUUID"
+                message: "VkPipelineCache pipelineCacheUUID mismatch: got ${format_uuid_hex(actual.pipeline_cache_uuid)}, expected ${format_uuid_hex(expected.pipeline_cache_uuid)}"
+            }
+        }
+    }
+}
+
+/// Decode a `shader_hub.Producer` from its canonical numeric tag (`1..=6`).
+pub fn producer_from_tag(tag: u8) -> Option<shader_hub.Producer> {
+    match tag {
+        1u8 => .Some(.NativeSm13)
+        2u8 => .Some(.NativeDxbc)
+        3u8 => .Some(.NativeDxil)
+        4u8 => .Some(.SpirvMsl)
+        5u8 => .Some(.PassthroughMsl)
+        6u8 => .Some(.PassthroughMtlb)
+        _ => .None
+    }
+}
+
+/// One cached shader/pipeline artifact stored inside a `PipelineCacheStore`.
+@derive(Eq, Show)
+pub struct PipelineCacheEntry {
+    pub key: shader_types.Hash128
+    pub producer: shader_hub.Producer
+    pub stage: shader_types.ShaderStage
+    pub entry_point: str
+    /// Optional translated MSL source (`.None` when only compiled `metallib` is retained).
+    pub msl: Option<str>
+    /// Optional compiled Apple `.metallib` bytes (validated as `MTLB` when non-empty).
+    pub metallib: Vec<u8>
+}
+
+priv fn validate_cache_entry(entry: PipelineCacheEntry) fails { VulkanShaderHubError } {
+    if entry.entry_point.len() > MAX_ENTRY_NAME_BYTES.to_u64() {
+        fail .CacheCorrupt {
+            message: "pipeline cache entry_point length (${entry.entry_point.len()}) exceeds limit ($MAX_ENTRY_NAME_BYTES)"
+        }
+    }
+    if shader_tools.has_nul_byte(entry.entry_point) {
+        fail .CacheCorrupt { message: "pipeline cache entry_point contains NUL byte" }
+    }
+    let has_msl = match entry.msl {
+        .Some(src) => {
+            if src.len() > MAX_ENTRY_MSL_BYTES.to_u64() {
+                fail .CacheCorrupt {
+                    message: "pipeline cache MSL length (${src.len()}) exceeds limit ($MAX_ENTRY_MSL_BYTES)"
+                }
+            }
+            if shader_tools.has_nul_byte(src) {
+                fail .CacheCorrupt { message: "pipeline cache MSL contains NUL byte" }
+            }
+            !src.is_empty()
+        }
+        .None => false
+    }
+    let has_mtlb = !entry.metallib.is_empty()
+    if !has_msl && !has_mtlb {
+        fail .InvalidInput {
+            message: "pipeline cache entry ${entry.key.to_hex()} must carry MSL source, metallib bytes, or both"
+        }
+    }
+    if entry.metallib.len() > MAX_ENTRY_METALLIB_BYTES.to_u64() {
+        fail .CacheCorrupt {
+            message: "pipeline cache metallib length (${entry.metallib.len()}) exceeds limit ($MAX_ENTRY_METALLIB_BYTES)"
+        }
+    }
+    if has_mtlb {
+        let _ = try { shader_tools.parse_metallib(entry.metallib)? } catch {
+            e => fail .CacheCorrupt {
+                message: "pipeline cache entry ${entry.key.to_hex()} has invalid MTLB payload: ${e.message()}"
+            }
+        }
+    }
+}
+
+/// In-memory and disk-backed `VkPipelineCache` store (`ASPFVK01`).
+pub struct PipelineCacheStore {
+    priv header: PipelineCacheHeader
+    priv entries: Map<shader_types.Hash128, PipelineCacheEntry>
+}
+
+/// Create an empty `PipelineCacheStore` bound to `header`.
+pub fn PipelineCacheStore.new(header: PipelineCacheHeader) -> PipelineCacheStore {
+    PipelineCacheStore {
+        header
+        entries: Map.new()
+    }
+}
+
+/// Return the 32-byte Vulkan cache header identity for `store`.
+pub fn PipelineCacheStore.header(store: PipelineCacheStore) -> PipelineCacheHeader {
+    store.header
+}
+
+/// Return the number of entries currently stored in `store`.
+pub fn PipelineCacheStore.len(store: PipelineCacheStore) -> u64 {
+    store.entries.len()
+}
+
+/// Return `true` when `store` contains zero entries.
+pub fn PipelineCacheStore.is_empty(store: PipelineCacheStore) -> bool {
+    store.entries.is_empty()
+}
+
+/// Return `true` when `store` contains an entry for `key`.
+pub fn PipelineCacheStore.contains(store: PipelineCacheStore, key: shader_types.Hash128) -> bool {
+    store.entries.contains(key)
+}
+
+/// Look up and clone the entry matching `key`, or return `.None`.
+pub fn PipelineCacheStore.get(
+    store: PipelineCacheStore,
+    key: shader_types.Hash128,
+) -> Option<PipelineCacheEntry> {
+    store.entries.get_cloned(key)
+}
+
+/// Validate and insert `entry` into `store`, replacing any existing entry with the same key.
+pub fn PipelineCacheStore.put(
+    mut store: PipelineCacheStore,
+    move entry: PipelineCacheEntry,
+) fails { VulkanShaderHubError } {
+    if entry.msl is .Some(src) && src.is_empty() {
+        entry.msl = .None
+    }
+    validate_cache_entry(entry)?
+    let key = entry.key
+    if !store.entries.contains(key) && store.entries.len() >= MAX_PIPELINE_CACHE_ENTRIES.to_u64() {
+        fail .CacheTooLarge {
+            size: store.entries.len() + 1u64
+            limit: MAX_PIPELINE_CACHE_ENTRIES.to_u64()
+            message: "pipeline cache entry count exceeds maximum ($MAX_PIPELINE_CACHE_ENTRIES)"
+        }
+    }
+    store.entries.insert(key, move entry)
+}
+
+/// Validate and insert `entry` only if `entry.key` is not already present (preserving
+/// the first valid entry). Returns `true` if inserted, `false` if already present.
+pub fn PipelineCacheStore.put_if_absent(
+    mut store: PipelineCacheStore,
+    move entry: PipelineCacheEntry,
+) -> bool fails { VulkanShaderHubError } {
+    if entry.msl is .Some(src) && src.is_empty() {
+        entry.msl = .None
+    }
+    validate_cache_entry(entry)?
+    let key = entry.key
+    if store.entries.contains(key) {
+        return false
+    }
+    if store.entries.len() >= MAX_PIPELINE_CACHE_ENTRIES.to_u64() {
+        fail .CacheTooLarge {
+            size: store.entries.len() + 1u64
+            limit: MAX_PIPELINE_CACHE_ENTRIES.to_u64()
+            message: "pipeline cache entry count exceeds maximum ($MAX_PIPELINE_CACHE_ENTRIES)"
+        }
+    }
+    store.entries.insert(key, move entry)
+    true
+}
+
+/// Remove and return the entry matching `key`, if present.
+pub fn PipelineCacheStore.remove(
+    mut store: PipelineCacheStore,
+    key: shader_types.Hash128,
+) -> Option<PipelineCacheEntry> {
+    store.entries.remove(key)
+}
+
+/// Return all keys in `store`, sorted deterministically ascending.
+pub fn PipelineCacheStore.keys(store: PipelineCacheStore) -> Vec<shader_types.Hash128> {
+    let ks = store.entries.keys()
+    ks.sort()
+    ks
+}
+
+/// Merge `src` into `dst` (`vkMergePipelineCaches` semantics): rejects mismatched
+/// `VkPipelineCacheHeaderVersionOne` identities and deduplicates by key, strictly
+/// preserving the first valid entry already in `dst`. Returns the count of newly
+/// inserted entries.
+pub fn PipelineCacheStore.merge(
+    mut dst: PipelineCacheStore,
+    src: PipelineCacheStore,
+) -> u64 fails { VulkanShaderHubError } {
+    src.header.verify_matches(dst.header)?
+    let added: u64 = 0u64
+    let ks = src.keys()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if dst.entries.contains(k) {
+            continue
+        }
+        if src.entries.get_cloned(k) is .Some(entry) {
+            if dst.put_if_absent(move entry)? {
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+/// Merge multiple source caches into `dst` in order (`dst` wins over `srcs[0]`,
+/// `srcs[0]` wins over `srcs[1]`, etc.). Validates every source header before
+/// inserting any entries so a mismatched source leaves `dst` unchanged.
+pub fn PipelineCacheStore.merge_many(
+    mut dst: PipelineCacheStore,
+    srcs: [PipelineCacheStore],
+) -> u64 fails { VulkanShaderHubError } {
+    for i in 0u64..srcs.len() {
+        srcs[i].header.verify_matches(dst.header)?
+    }
+    let total_added: u64 = 0u64
+    for i in 0u64..srcs.len() {
+        total_added += dst.merge(srcs[i])?
+    }
+    total_added
+}
+
+/// Serialize `store` into canonical `VkPipelineCacheHeaderVersionOne` + `ASPFVK01`
+/// bytes terminated by an IEEE CRC32 + FNV-1a-64 integrity trailer.
+pub fn PipelineCacheStore.encode(store: PipelineCacheStore) -> Vec<u8> {
+    let ks = store.keys()
+    let out = std.bytes.Bytes.with_capacity(MIN_CACHE_BLOB_BYTES + ks.len() * 64u64)
+    let hdr = store.header.encode()
+    out.push_bytes(hdr)
+    out.push_bytes(PIPELINE_CACHE_MAGIC)
+    port_bytes.append_u32_le(mut out, PIPELINE_CACHE_PAYLOAD_VERSION)
+    port_bytes.append_u32_le(mut out, 0u32) // reserved flags
+    port_bytes.append_u32_le(mut out, ks.len().to_u32())
+
+    for i in 0u64..ks.len() {
+        let .Some(e) = store.entries.get_view(ks[i]) else { continue }
+        e.key.append_le(mut out)
+        out.push_byte(e.producer.tag())
+        out.push_byte(e.stage.to_raw().to_u8())
+        port_bytes.append_u16_le(mut out, 0u16) // reserved entry flags
+        let ep_bytes: [u8] = e.entry_point
+        port_bytes.append_u32_le(mut out, ep_bytes.len().to_u32())
+        out.push_bytes(ep_bytes)
+        match e.msl {
+            .Some(src) => {
+                let msl_bytes: [u8] = src
+                port_bytes.append_u32_le(mut out, msl_bytes.len().to_u32())
+                out.push_bytes(msl_bytes)
+            }
+            .None => port_bytes.append_u32_le(mut out, 0u32)
+        }
+        port_bytes.append_u32_le(mut out, e.metallib.len().to_u32())
+        out.push_bytes(e.metallib)
+    }
+
+    let body_view = out.view_of()
+    let crc = std.hash.crc32(body_view)
+    let fnv = std.hash.fnv1a(body_view)
+    port_bytes.append_u32_le(mut out, crc)
+    port_bytes.append_u64_le(mut out, fnv)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decode and verify a `VkPipelineCacheHeaderVersionOne` + `ASPFVK01` blob
+/// against `expected`. Rejects truncated blobs, mismatched vendor/device/UUID,
+/// wrong magic/version/flags, corrupt CRC32 or FNV-1a-64 checksums, oversized counts,
+/// duplicate keys, invalid UTF-8/NUL bytes, unknown producer tags, invalid `MTLB`
+/// payloads, and trailing bytes.
+pub fn PipelineCacheStore.decode(
+    bytes: [u8],
+    expected: PipelineCacheHeader,
+) -> PipelineCacheStore fails { VulkanShaderHubError } {
+    if bytes.len() > MAX_PIPELINE_CACHE_BYTES {
+        fail .CacheTooLarge {
+            size: bytes.len()
+            limit: MAX_PIPELINE_CACHE_BYTES
+            message: "pipeline cache blob size (${bytes.len()}) exceeds limit ($MAX_PIPELINE_CACHE_BYTES)"
+        }
+    }
+    let header = PipelineCacheHeader.parse(bytes)?
+    header.verify_matches(expected)?
+
+    if bytes.len() < MIN_CACHE_BLOB_BYTES {
+        fail .CacheCorrupt {
+            message: "truncated pipeline cache blob (${bytes.len()} bytes, need at least $MIN_CACHE_BLOB_BYTES)"
+        }
+    }
+    if !shader_types.slice_eq(bytes[32u64..40u64], PIPELINE_CACHE_MAGIC) {
+        fail .CacheCorrupt { message: "pipeline cache payload missing ASPFVK01 magic" }
+    }
+    let payload_ver = std.bytes.load_u32_le(bytes, 40u64)
+    if payload_ver != PIPELINE_CACHE_PAYLOAD_VERSION {
+        fail .CacheCorrupt {
+            message: "unsupported ASPFVK01 payload version $payload_ver (expected $PIPELINE_CACHE_PAYLOAD_VERSION)"
+        }
+    }
+    let flags = std.bytes.load_u32_le(bytes, 44u64)
+    if flags != 0u32 {
+        fail .CacheCorrupt { message: "pipeline cache payload has non-zero reserved flags $flags" }
+    }
+
+    let payload_end = bytes.len() - TRAILER_BYTES
+    let stored_crc = std.bytes.load_u32_le(bytes, payload_end)
+    let stored_fnv = std.bytes.load_u64_le(bytes, payload_end + 4u64)
+    let covered = bytes[0u64..payload_end]
+    let calc_crc = std.hash.crc32(covered)
+    if stored_crc != calc_crc {
+        fail .CacheCorrupt {
+            message: "pipeline cache CRC32 mismatch (stored $stored_crc, computed $calc_crc)"
+        }
+    }
+    let calc_fnv = std.hash.fnv1a(covered)
+    if stored_fnv != calc_fnv {
+        fail .CacheCorrupt {
+            message: "pipeline cache FNV-1a-64 checksum mismatch (stored $stored_fnv, computed $calc_fnv)"
+        }
+    }
+
+    let count = std.bytes.load_u32_le(bytes, 48u64)
+    if count > MAX_PIPELINE_CACHE_ENTRIES {
+        fail .CacheTooLarge {
+            size: count.to_u64()
+            limit: MAX_PIPELINE_CACHE_ENTRIES.to_u64()
+            message: "pipeline cache entry count $count exceeds maximum ($MAX_PIPELINE_CACHE_ENTRIES)"
+        }
+    }
+    let body_start: u64 = 52u64
+    let body = bytes[body_start..payload_end]
+    let max_fit = body.len() / MIN_CACHE_ENTRY_BYTES
+    if count.to_u64() > max_fit {
+        fail .CacheCorrupt {
+            message: "pipeline cache entry count $count exceeds maximum $max_fit for ${body.len()} payload bytes"
+        }
+    }
+
+    let cap = shader_tools.bounded_capacity(count.to_u64(), body.len(), MIN_CACHE_ENTRY_BYTES)
+    let entries: Map<shader_types.Hash128, PipelineCacheEntry> = Map.with_capacity(cap)
+    let r = port_bytes.Reader.new(body)
+
+    for idx in 0u64..count.to_u64() {
+        let key = try { shader_types.read_hash128_le(mut r)? } catch {
+            _ => fail .CacheCorrupt { message: "truncated key in pipeline cache entry #$idx" }
+        }
+        let prod_tag = try { r.u8()? } catch {
+            _ => fail .CacheCorrupt { message: "truncated producer tag in entry #$idx" }
+        }
+        let .Some(producer) = producer_from_tag(prod_tag) else {
+            fail .CacheCorrupt { message: "unknown producer tag $prod_tag in entry #$idx" }
+        }
+        let stage_raw = try { r.u8()? } catch {
+            _ => fail .CacheCorrupt { message: "truncated stage byte in entry #$idx" }
+        }
+        let stage = shader_types.ShaderStage.from_raw(stage_raw.to_u32())
+        if stage == .Invalid && stage_raw != 0u8 {
+            fail .CacheCorrupt { message: "unknown shader stage tag $stage_raw in entry #$idx" }
+        }
+        let entry_flags = try { r.u16_le()? } catch {
+            _ => fail .CacheCorrupt { message: "truncated entry flags in entry #$idx" }
+        }
+        if entry_flags != 0u16 {
+            fail .CacheCorrupt { message: "non-zero reserved entry flags $entry_flags in entry #$idx" }
+        }
+        let ep_len = try { r.u32_le()? } catch {
+            _ => fail .CacheCorrupt { message: "truncated entry_point length in entry #$idx" }
+        }
+        if ep_len > MAX_ENTRY_NAME_BYTES {
+            fail .CacheCorrupt { message: "entry_point length $ep_len exceeds limit in entry #$idx" }
+        }
+        let ep_raw = try { r.take(ep_len.to_u64())? } catch {
+            _ => fail .CacheCorrupt { message: "truncated entry_point bytes in entry #$idx" }
+        }
+        let entry_point = try { std.text.from_utf8_slice(ep_raw)? } catch {
+            std.Malformed { .. } => fail .CacheCorrupt { message: "invalid UTF-8 entry_point in entry #$idx" }
+        }
+        let msl_len = try { r.u32_le()? } catch {
+            _ => fail .CacheCorrupt { message: "truncated MSL length in entry #$idx" }
+        }
+        if msl_len > MAX_ENTRY_MSL_BYTES {
+            fail .CacheCorrupt { message: "MSL length $msl_len exceeds limit in entry #$idx" }
+        }
+        let msl: Option<str> = if msl_len == 0u32 {
+            .None
+        } else {
+            let msl_raw = try { r.take(msl_len.to_u64())? } catch {
+                _ => fail .CacheCorrupt { message: "truncated MSL bytes in entry #$idx" }
+            }
+            let text = try { std.text.from_utf8_slice(msl_raw)? } catch {
+                std.Malformed { .. } => fail .CacheCorrupt { message: "invalid UTF-8 MSL in entry #$idx" }
+            }
+            .Some(text)
+        }
+        let mtlb_len = try { r.u32_le()? } catch {
+            _ => fail .CacheCorrupt { message: "truncated metallib length in entry #$idx" }
+        }
+        if mtlb_len > MAX_ENTRY_METALLIB_BYTES {
+            fail .CacheCorrupt { message: "metallib length $mtlb_len exceeds limit in entry #$idx" }
+        }
+        let metallib: Vec<u8> = if mtlb_len == 0u32 {
+            []
+        } else {
+            let mtlb_raw = try { r.take(mtlb_len.to_u64())? } catch {
+                _ => fail .CacheCorrupt { message: "truncated metallib bytes in entry #$idx" }
+            }
+            shader_tools.slice_to_vec(mtlb_raw)
+        }
+        if entries.contains(key) {
+            fail .CacheCorrupt { message: "duplicate key ${key.to_hex()} in pipeline cache blob" }
+        }
+        let entry = PipelineCacheEntry {
+            key
+            producer
+            stage
+            entry_point
+            msl
+            metallib
+        }
+        validate_cache_entry(entry)?
+        entries.insert(key, move entry)
+    }
+
+    if !r.is_empty() {
+        fail .CacheCorrupt {
+            message: "pipeline cache blob contains ${r.remaining()} trailing byte(s) after $count entries"
+        }
+    }
+
+    PipelineCacheStore { header, entries }
+}
+
+priv fn validate_disk_path(path: str) fails { VulkanShaderHubError } {
+    if path.is_empty() || shader_tools.has_nul_byte(path) {
+        fail .InvalidInput { message: "pipeline cache path must be non-empty and contain no NUL bytes" }
+    }
+}
+
+/// Inspect the 32-byte `VkPipelineCacheHeaderVersionOne` without decoding entries.
+pub fn inspect_pipeline_cache_header(bytes: [u8]) -> PipelineCacheHeader fails { VulkanShaderHubError } {
+    PipelineCacheHeader.parse(bytes)?
+}
+
+/// Load a `PipelineCacheStore` from disk via `lstat` + bounded no-follow regular
+/// file read (`shader_cache.read_regular_bytes` / `Fs.read_regular_bounded_nofollow`).
+/// Rejects symlinks, non-regular files, oversized files, and corrupt/mismatched blobs.
+pub fn PipelineCacheStore.load_file(
+    path: str,
+    expected: PipelineCacheHeader,
+    max_bytes: u64,
+) -> PipelineCacheStore needs { std.sys.Fs } fails { VulkanShaderHubError } {
+    validate_disk_path(path)?
+    if max_bytes == 0u64 || max_bytes > MAX_PIPELINE_CACHE_BYTES {
+        fail .InvalidInput {
+            message: "max_bytes ($max_bytes) must be in 1..=$MAX_PIPELINE_CACHE_BYTES"
+        }
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        err => fail .IoError { message: "lstat $path failed: ${shader_cache.io_kind_str(err.kind)}" }
+    }
+    if st.kind == .Symlink {
+        fail .IoError { message: "refusing to follow symlink pipeline cache at $path" }
+    }
+    if st.kind != .File {
+        fail .IoError { message: "pipeline cache path $path is not a regular file" }
+    }
+    if st.len > max_bytes {
+        fail .CacheTooLarge {
+            size: st.len
+            limit: max_bytes
+            message: "pipeline cache file $path is ${st.len} bytes, exceeding limit $max_bytes"
+        }
+    }
+    let raw = try { shader_cache.read_regular_bytes(path, max_bytes)? } catch {
+        e => fail .IoError { message: e.message() }
+    }
+    PipelineCacheStore.decode(raw, expected)?
+}
+
+/// Atomically persist `store` to `path` via sibling temporary file and rename
+/// (`shader_cache.write_atomic`), creating missing parent directories first.
+pub fn PipelineCacheStore.save_file(
+    store: PipelineCacheStore,
+    path: str,
+) needs { std.sys.Fs } fails { VulkanShaderHubError } {
+    validate_disk_path(path)?
+    let encoded = store.encode()
+    if encoded.len() > MAX_PIPELINE_CACHE_BYTES {
+        fail .CacheTooLarge {
+            size: encoded.len()
+            limit: MAX_PIPELINE_CACHE_BYTES
+            message: "encoded pipeline cache (${encoded.len()} bytes) exceeds limit ($MAX_PIPELINE_CACHE_BYTES)"
+        }
+    }
+    try { shader_cache.write_atomic(path, encoded)? } catch {
+        e => fail .IoError { message: e.message() }
+    }
+}

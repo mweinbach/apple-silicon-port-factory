@@ -1,0 +1,2170 @@
+/// Deterministic Vulkan descriptor-set binding planner targeting Apple Metal 4
+/// argument tables (discrete slots or per-set argument buffers) and pure SPIR-V
+/// entry-point and interface reflection.
+namespace vulkan_shader_hub
+
+// ---------------------------------------------------------------------------
+// Apple Metal 4 slot-table limits (aligned with `vulkan_pipeline` / `spirv_msl`)
+// ---------------------------------------------------------------------------
+
+/// Total per-stage Metal argument-table buffer slots (`0..31`).
+pub const MAX_METAL_BUFFERS: u32 = 31u32
+/// Total per-stage Metal argument-table texture slots (`0..128`).
+pub const MAX_METAL_TEXTURES: u32 = 128u32
+/// Total per-stage Metal argument-table sampler slots (`0..16`).
+pub const MAX_METAL_SAMPLERS: u32 = 16u32
+/// Default Metal buffer index reserved for Vulkan push constants.
+pub const PUSH_CONSTANT_BUFFER_INDEX: u32 = 30u32
+/// Default Metal buffer index reserved for runtime-array byte lengths (`OpArrayLength`).
+pub const SIZES_BUFFER_INDEX: u32 = 29u32
+/// Exclusive upper bound for general descriptor and vertex buffer slots (`0..29`).
+pub const MAX_GENERAL_BUFFERS: u32 = 29u32
+/// Highest buffer slot allocated downward to vertex-input streams.
+pub const VERTEX_BUFFER_TOP_SLOT: u32 = 28u32
+/// Maximum bound Vulkan descriptor sets supported in argument-buffer mode.
+pub const MAX_DESCRIPTOR_SETS: u32 = 8u32
+/// Maximum total push-constant block span in bytes (matches inline `setBytes` cap).
+pub const MAX_PUSH_CONSTANT_BYTES: u32 = 4096u32
+/// Maximum `[[id(n)]]` field index inside a single tier-2 argument buffer struct.
+pub const MAX_ARGUMENT_BUFFER_ID: u32 = 65535u32
+/// Byte stride per tier-2 descriptor entry (64-bit GPU address or resource ID).
+pub const DESCRIPTOR_STRIDE_BYTES: u64 = 8u64
+
+/// SPIR-V `ExecutionModel` enumerants outside `spirv_decode`'s core subset.
+priv const EXEC_MODEL_RAYGEN_KHR: u32 = 5313u32
+priv const EXEC_MODEL_INTERSECTION_KHR: u32 = 5314u32
+priv const EXEC_MODEL_ANY_HIT_KHR: u32 = 5315u32
+priv const EXEC_MODEL_CLOSEST_HIT_KHR: u32 = 5316u32
+priv const EXEC_MODEL_MISS_KHR: u32 = 5317u32
+priv const EXEC_MODEL_CALLABLE_KHR: u32 = 5318u32
+
+// ---------------------------------------------------------------------------
+// Vulkan descriptor types & binding-plan types
+// ---------------------------------------------------------------------------
+
+/// Vulkan descriptor type classification for binding planning and reflection.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DescriptorType {
+    Sampler
+    CombinedImageSampler
+    SampledImage
+    StorageImage
+    UniformTexelBuffer
+    StorageTexelBuffer
+    UniformBuffer
+    StorageBuffer
+    UniformBufferDynamic
+    StorageBufferDynamic
+    InputAttachment
+    /// Valid or unknown Vulkan `VkDescriptorType` not supported by Metal 4 slot planning
+    /// (for example `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`, inline uniform blocks,
+    /// or mutable descriptors).
+    Unsupported { raw: u32 }
+}
+
+/// Convert a raw `VkDescriptorType` integer into `DescriptorType`.
+pub fn DescriptorType.from_vk(raw: u32) -> DescriptorType {
+    if raw == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER {
+        .Sampler
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER {
+        .CombinedImageSampler
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE {
+        .SampledImage
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE {
+        .StorageImage
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER {
+        .UniformTexelBuffer
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER {
+        .StorageTexelBuffer
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER {
+        .UniformBuffer
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER {
+        .StorageBuffer
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC {
+        .UniformBufferDynamic
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC {
+        .StorageBufferDynamic
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT {
+        .InputAttachment
+    } else {
+        .Unsupported { raw }
+    }
+}
+
+/// Convert `DescriptorType` back to its raw `VkDescriptorType` numeric value.
+pub fn DescriptorType.to_vk(dt: DescriptorType) -> u32 {
+    match dt {
+        .Sampler => vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER
+        .CombinedImageSampler => vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        .SampledImage => vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        .StorageImage => vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        .UniformTexelBuffer => vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+        .StorageTexelBuffer => vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+        .UniformBuffer => vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        .StorageBuffer => vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        .UniformBufferDynamic => vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        .StorageBufferDynamic => vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+        .InputAttachment => vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+        .Unsupported { raw } => raw
+    }
+}
+
+/// True when `dt` occupies a Metal buffer slot in discrete mode.
+pub fn DescriptorType.uses_buffer(dt: DescriptorType) -> bool {
+    dt is .UniformBuffer | .StorageBuffer | .UniformBufferDynamic | .StorageBufferDynamic
+}
+
+/// True when `dt` carries a dynamic byte offset on `vkCmdBindDescriptorSets`.
+pub fn DescriptorType.is_dynamic(dt: DescriptorType) -> bool {
+    dt is .UniformBufferDynamic | .StorageBufferDynamic
+}
+
+/// True when `dt` occupies a Metal texture slot in discrete mode.
+pub fn DescriptorType.uses_texture(dt: DescriptorType) -> bool {
+    dt is .CombinedImageSampler
+        | .SampledImage
+        | .StorageImage
+        | .UniformTexelBuffer
+        | .StorageTexelBuffer
+        | .InputAttachment
+}
+
+/// True when `dt` occupies a Metal sampler slot in discrete mode.
+pub fn DescriptorType.uses_sampler(dt: DescriptorType) -> bool {
+    dt is .Sampler | .CombinedImageSampler
+}
+
+/// Check whether a layout descriptor type `declared` matches a SPIR-V reflected type `used`.
+/// Dynamic buffer variants satisfy the corresponding static SPIR-V uniform/storage block.
+pub fn DescriptorType.compatible_with_spirv(declared: DescriptorType, used: DescriptorType) -> bool {
+    if declared == used {
+        return true
+    }
+    match (declared, used) {
+        (.UniformBufferDynamic, .UniformBuffer) => true
+        (.StorageBufferDynamic, .StorageBuffer) => true
+        _ => false
+    }
+}
+
+/// Strategy used by `VulkanBindingPlan` when assigning Metal resource slots.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BindingMode {
+    /// Flat per-stage `MTL4ArgumentTable` buffer/texture/sampler indices.
+    Discrete
+    /// One Metal tier-2 argument buffer per descriptor set (`[[buffer(set)]]`),
+    /// with sequential `[[id(n)]]` fields inside each set.
+    ArgumentBuffers
+}
+
+/// Configuration controlling slot reservations and limits during binding planning.
+@derive(Copy, Eq, Hash, Show)
+pub struct BindingPlanConfig {
+    pub mode: BindingMode = .Discrete
+    /// Bitmask of `VkShaderStageFlagBits` to include (defaults to all stages).
+    pub stage_filter: u32 = vulkan_types.VK_SHADER_STAGE_ALL
+    /// Metal buffer index reserved for push constants when push constants are present.
+    pub push_constant_buffer_index: u32 = PUSH_CONSTANT_BUFFER_INDEX
+    /// Metal buffer index reserved for runtime-array sizes when `reserve_sizes_buffer` is set.
+    pub sizes_buffer_index: u32 = SIZES_BUFFER_INDEX
+    /// Whether to reserve `sizes_buffer_index` in discrete mode.
+    pub reserve_sizes_buffer: bool = false
+    /// Always reserve `push_constant_buffer_index` even when no push-constant range is declared.
+    pub always_reserve_push_slot: bool = false
+    /// Number of vertex-input buffer slots reserved downward from `VERTEX_BUFFER_TOP_SLOT`.
+    pub reserved_vertex_buffers: u32 = 0u32
+    /// Maximum descriptor-set index + 1 accepted in `ArgumentBuffers` mode.
+    pub max_descriptor_sets: u32 = MAX_DESCRIPTOR_SETS
+    /// In `ArgumentBuffers` mode, reserve `[[id(0)]]` inside any set containing a buffer
+    /// for its runtime-array byte-length table.
+    pub reserve_arg_buffer_sizes_id: bool = false
+    /// Maximum allowed total push-constant byte extent (`offset + size`).
+    pub max_push_constant_bytes: u32 = MAX_PUSH_CONSTANT_BYTES
+    /// Maximum per-stage Metal buffer slots.
+    pub max_buffers: u32 = MAX_METAL_BUFFERS
+    /// Maximum per-stage Metal texture slots.
+    pub max_textures: u32 = MAX_METAL_TEXTURES
+    /// Maximum per-stage Metal sampler slots.
+    pub max_samplers: u32 = MAX_METAL_SAMPLERS
+}
+
+/// Construct default discrete Metal 4 binding-plan configuration.
+pub fn BindingPlanConfig.default() -> BindingPlanConfig {
+    BindingPlanConfig {}
+}
+
+/// Construct default argument-buffer binding-plan configuration.
+pub fn BindingPlanConfig.argument_buffers() -> BindingPlanConfig {
+    BindingPlanConfig {
+        mode: .ArgumentBuffers
+        reserve_arg_buffer_sizes_id: true
+    }
+}
+
+/// One Vulkan descriptor-set binding input to `VulkanBindingPlan.build`.
+@derive(Copy, Eq, Hash, Show)
+pub struct DescriptorBindingSpec {
+    pub set: u32
+    pub binding: u32
+    pub descriptor_type: DescriptorType
+    pub count: u32 = 1u32
+    pub stage_flags: u32 = vulkan_types.VK_SHADER_STAGE_ALL
+    /// Optional explicit pinned Metal buffer index (discrete mode).
+    pub explicit_buffer_slot: Option<u32> = .None
+    /// Optional explicit pinned Metal texture index (discrete mode).
+    pub explicit_texture_slot: Option<u32> = .None
+    /// Optional explicit pinned Metal sampler index (discrete mode).
+    pub explicit_sampler_slot: Option<u32> = .None
+}
+
+/// Construct a `DescriptorBindingSpec` with `count = 1` and all shader stages visible.
+pub fn DescriptorBindingSpec.simple(
+    set: u32,
+    binding: u32,
+    descriptor_type: DescriptorType,
+) -> DescriptorBindingSpec {
+    DescriptorBindingSpec { set, binding, descriptor_type }
+}
+
+/// Construct a `DescriptorBindingSpec` from a raw `VkDescriptorType` integer.
+pub fn DescriptorBindingSpec.from_vk(
+    set: u32,
+    binding: u32,
+    vk_descriptor_type: u32,
+    count: u32,
+    stage_flags: u32,
+) -> DescriptorBindingSpec {
+    DescriptorBindingSpec {
+        set
+        binding
+        descriptor_type: DescriptorType.from_vk(vk_descriptor_type)
+        count
+        stage_flags
+    }
+}
+
+/// Assigned Metal 4 slot(s) for one Vulkan `(set, binding)` in a `VulkanBindingPlan`.
+@derive(Eq, Hash, Show)
+pub struct PlannedBinding {
+    pub set: u32
+    pub binding: u32
+    pub descriptor_type: DescriptorType
+    pub count: u32
+    pub stage_flags: u32
+    /// Discrete `[[buffer(n)]]` base slot (when applicable in `Discrete` mode).
+    pub buffer_slot: Option<u32>
+    /// Discrete `[[texture(n)]]` base slot (when applicable in `Discrete` mode).
+    pub texture_slot: Option<u32>
+    /// Discrete `[[sampler(n)]]` base slot (when applicable in `Discrete` mode).
+    pub sampler_slot: Option<u32>
+    /// Argument-buffer `[[buffer(set)]]` slot in `ArgumentBuffers` mode.
+    pub arg_buffer_index: Option<u32>
+    /// Primary `[[id(n)]]` field index inside the set's argument buffer (buffer/texture/sampler).
+    pub arg_buffer_id: Option<u32>
+    /// Secondary `[[id(n)]]` field index for the sampler half of `CombinedImageSampler`.
+    pub arg_buffer_sampler_id: Option<u32>
+    /// Byte offset inside the set's packed 8-byte-per-descriptor table.
+    pub arg_buffer_byte_offset: u64
+    /// Index into the auxiliary dynamic-offset array (`UniformBufferDynamic` / `StorageBufferDynamic`).
+    pub dynamic_offset_index: Option<u32>
+}
+
+/// Per-set argument-buffer summary in `ArgumentBuffers` mode.
+@derive(Copy, Eq, Hash, Show)
+pub struct SetArgBufferLayout {
+    pub set: u32
+    pub buffer_index: u32
+    pub field_count: u32
+    pub byte_size: u64
+    pub reserves_sizes_id: bool
+}
+
+/// Deterministic, validated mapping from Vulkan descriptor-set bindings and
+/// push-constant ranges to Apple Metal 4 buffer, texture, sampler, and
+/// argument-buffer slots.
+@derive(Eq, Show)
+pub struct VulkanBindingPlan {
+    pub mode: BindingMode
+    pub stage_filter: u32
+    /// Sorted ascending by `(set, binding)`.
+    pub bindings: Vec<PlannedBinding>
+    /// Validated push-constant ranges matching `stage_filter`, sorted by `(offset, stage_flags)`.
+    pub push_constant_ranges: Vec<vulkan_types.VkPushConstantRange>
+    /// Reserved push-constant Metal buffer index (`.Some` when active or forced).
+    pub push_constant_slot: Option<u32>
+    /// Configured push-constant Metal buffer index (passed to `spirv_msl.TranslateOptions`).
+    pub push_constant_buffer_index: u32
+    /// Maximum `offset + size` across active push-constant ranges (`0` if none).
+    pub push_constant_size: u32
+    /// Reserved runtime-array sizes buffer slot (if reserved).
+    pub sizes_buffer_slot: Option<u32>
+    /// Auxiliary dynamic-offset buffer slot in `ArgumentBuffers` mode (when dynamic buffers exist).
+    pub dynamic_offset_buffer_slot: Option<u32>
+    /// Reserved vertex-input Metal buffer slots (sorted ascending).
+    pub reserved_vertex_slots: Vec<u32>
+    /// Total discrete buffer slots occupied (including reserved push/sizes/vertex slots).
+    pub buffer_slots_used: u32
+    /// Total discrete texture slots occupied.
+    pub texture_slots_used: u32
+    /// Total discrete sampler slots occupied.
+    pub sampler_slots_used: u32
+    /// Per-set argument-buffer summaries (non-empty only in `ArgumentBuffers` mode).
+    pub set_layouts: Vec<SetArgBufferLayout>
+}
+
+priv fn sort_specs(mut specs: Vec<DescriptorBindingSpec>) {
+    let n = specs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = specs[j - 1u64]
+            let b = specs[j]
+            if a.set > b.set || (a.set == b.set && a.binding > b.binding) {
+                specs.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sort_push_ranges(mut ranges: Vec<vulkan_types.VkPushConstantRange>) {
+    let n = ranges.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = ranges[j - 1u64]
+            let b = ranges[j]
+            if a.offset > b.offset || (a.offset == b.offset && a.stage_flags > b.stage_flags) {
+                ranges.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn checked_u32_add_overflow(
+    a: u32,
+    b: u32,
+    resource: str,
+    limit: u32,
+) -> u32 fails { VulkanShaderHubError } {
+    try { port_bytes.checked_add_u32(a, b)? } catch {
+        _ => fail .SlotOverflow {
+            resource: resource.clone()
+            requested: std.u32.MAX
+            limit
+            message: "$resource slot range overflows u32 ($a + $b, limit $limit)"
+        }
+    }
+}
+
+priv fn reserve_slot_range(
+    mut used: Set<u32>,
+    start: u32,
+    count: u32,
+    limit: u32,
+    resource: str,
+    label: str,
+) fails { VulkanShaderHubError } {
+    if count == 0u32 {
+        return
+    }
+    let end = checked_u32_add_overflow(start, count, resource, limit)?
+    if end > limit {
+        fail .SlotOverflow {
+            resource: resource.clone()
+            requested: end
+            limit
+            message: "$label requests $resource slots [$start..$end), exceeding limit $limit"
+        }
+    }
+    for s in start..end {
+        if !used.insert(s) {
+            fail .SlotCollision {
+                resource: resource.clone()
+                slot: s
+                message: "$label collides on $resource slot $s"
+            }
+        }
+    }
+}
+
+priv fn alloc_contiguous_slots(
+    mut used: Set<u32>,
+    count: u32,
+    limit: u32,
+    resource: str,
+    label: str,
+) -> u32 fails { VulkanShaderHubError } {
+    if count == 0u32 {
+        return 0u32
+    }
+    if count > limit {
+        fail .SlotOverflow {
+            resource: resource.clone()
+            requested: count
+            limit
+            message: "$label requires $count contiguous $resource slot(s), exceeding limit $limit"
+        }
+    }
+    let start: u32 = 0u32
+    let max_start = limit - count
+    loop {
+        let ok = true
+        let blocker: u32 = start
+        for off in 0u32..count {
+            let cand = start + off
+            if used.contains(cand) {
+                ok = false
+                blocker = cand
+                break
+            }
+        }
+        if ok {
+            for off in 0u32..count {
+                let _ = used.insert(start + off)
+            }
+            return start
+        }
+        if blocker >= max_start {
+            fail .SlotOverflow {
+                resource: resource.clone()
+                requested: count
+                limit
+                message: "$label cannot fit $count contiguous $resource slot(s) within limit $limit"
+            }
+        }
+        start = blocker + 1u32
+    }
+}
+
+priv fn validate_plan_config(cfg: BindingPlanConfig) fails { VulkanShaderHubError } {
+    if cfg.stage_filter == 0u32 {
+        fail .InvalidInput { message: "binding plan stage_filter must be non-zero" }
+    }
+    if cfg.max_buffers == 0u32 || cfg.max_buffers > MAX_METAL_BUFFERS {
+        fail .InvalidInput {
+            message: "binding plan max_buffers (${cfg.max_buffers}) must be in 1..=$MAX_METAL_BUFFERS"
+        }
+    }
+    if cfg.max_textures == 0u32 || cfg.max_textures > MAX_METAL_TEXTURES {
+        fail .InvalidInput {
+            message: "binding plan max_textures (${cfg.max_textures}) must be in 1..=$MAX_METAL_TEXTURES"
+        }
+    }
+    if cfg.max_samplers == 0u32 || cfg.max_samplers > MAX_METAL_SAMPLERS {
+        fail .InvalidInput {
+            message: "binding plan max_samplers (${cfg.max_samplers}) must be in 1..=$MAX_METAL_SAMPLERS"
+        }
+    }
+    if cfg.max_descriptor_sets == 0u32 || cfg.max_descriptor_sets > MAX_DESCRIPTOR_SETS {
+        fail .InvalidInput {
+            message: "binding plan max_descriptor_sets (${cfg.max_descriptor_sets}) must be in 1..=$MAX_DESCRIPTOR_SETS"
+        }
+    }
+    if cfg.max_push_constant_bytes == 0u32 || (cfg.max_push_constant_bytes & 3u32) != 0u32 {
+        fail .InvalidInput { message: "binding plan max_push_constant_bytes must be a positive multiple of 4" }
+    }
+    if cfg.push_constant_buffer_index >= cfg.max_buffers {
+        fail .SlotOverflow {
+            resource: "buffer"
+            requested: cfg.push_constant_buffer_index + 1u32
+            limit: cfg.max_buffers
+            message: "push_constant_buffer_index ${cfg.push_constant_buffer_index} exceeds max_buffers ${cfg.max_buffers}"
+        }
+    }
+    if cfg.sizes_buffer_index >= cfg.max_buffers {
+        fail .SlotOverflow {
+            resource: "buffer"
+            requested: cfg.sizes_buffer_index + 1u32
+            limit: cfg.max_buffers
+            message: "sizes_buffer_index ${cfg.sizes_buffer_index} exceeds max_buffers ${cfg.max_buffers}"
+        }
+    }
+    if cfg.reserved_vertex_buffers > cfg.max_buffers {
+        fail .SlotOverflow {
+            resource: "buffer"
+            requested: cfg.reserved_vertex_buffers
+            limit: cfg.max_buffers
+            message: "reserved_vertex_buffers (${cfg.reserved_vertex_buffers}) exceeds max_buffers (${cfg.max_buffers})"
+        }
+    }
+}
+
+priv fn validate_push_ranges(
+    push_ranges: [vulkan_types.VkPushConstantRange],
+    cfg: BindingPlanConfig,
+) -> (Vec<vulkan_types.VkPushConstantRange>, u32) fails { VulkanShaderHubError } {
+    let active: Vec<vulkan_types.VkPushConstantRange> = []
+    let seen_stages: u32 = 0u32
+    let max_end: u32 = 0u32
+    for i in 0u64..push_ranges.len() {
+        let r = push_ranges[i]
+        if r.stage_flags == 0u32 {
+            fail .InvalidInput { message: "push constant range #$i has empty stage_flags" }
+        }
+        if r.size == 0u32 {
+            fail .InvalidInput { message: "push constant range #$i has zero size" }
+        }
+        if (r.offset & 3u32) != 0u32 || (r.size & 3u32) != 0u32 {
+            fail .InvalidInput {
+                message: "push constant range #$i (offset ${r.offset}, size ${r.size}) must be 4-byte aligned"
+            }
+        }
+        let end = try { port_bytes.checked_add_u32(r.offset, r.size)? } catch {
+            _ => fail .InvalidInput { message: "push constant range #$i offset + size overflows u32" }
+        }
+        if end > cfg.max_push_constant_bytes {
+            fail .SlotOverflow {
+                resource: "push_constant"
+                requested: end
+                limit: cfg.max_push_constant_bytes
+                message: "push constant range #$i end ($end bytes) exceeds limit (${cfg.max_push_constant_bytes} bytes)"
+            }
+        }
+        // Vulkan forbids multiple push-constant ranges containing the same shader stage bit.
+        let overlap = seen_stages & r.stage_flags
+        if overlap != 0u32 {
+            fail .SlotCollision {
+                resource: "push_constant"
+                slot: overlap
+                message: "push constant range #$i shares shader stage mask $overlap with an earlier range"
+            }
+        }
+        seen_stages = seen_stages | r.stage_flags
+        if (r.stage_flags & cfg.stage_filter) != 0u32 {
+            active.push(r)
+            if end > max_end {
+                max_end = end
+            }
+        }
+    }
+    sort_push_ranges(mut active)
+    (active, max_end)
+}
+
+priv fn check_explicit_slot_kind(spec: DescriptorBindingSpec) fails { VulkanShaderHubError } {
+    let dt = spec.descriptor_type
+    if spec.explicit_buffer_slot.is_some() && !dt.uses_buffer() {
+        fail .InvalidInput {
+            message: "explicit buffer slot specified for non-buffer binding (set=${spec.set}, binding=${spec.binding})"
+        }
+    }
+    if spec.explicit_texture_slot.is_some() && !dt.uses_texture() {
+        fail .InvalidInput {
+            message: "explicit texture slot specified for non-texture binding (set=${spec.set}, binding=${spec.binding})"
+        }
+    }
+    if spec.explicit_sampler_slot.is_some() && !dt.uses_sampler() {
+        fail .InvalidInput {
+            message: "explicit sampler slot specified for non-sampler binding (set=${spec.set}, binding=${spec.binding})"
+        }
+    }
+}
+
+priv fn reserve_vertex_slots(
+    mut used_bufs: Set<u32>,
+    cfg: BindingPlanConfig,
+) -> Vec<u32> fails { VulkanShaderHubError } {
+    let slots: Vec<u32> = Vec.with_capacity(cfg.reserved_vertex_buffers.to_u64())
+    if cfg.reserved_vertex_buffers == 0u32 {
+        return slots
+    }
+    let top = std.num.min(VERTEX_BUFFER_TOP_SLOT, cfg.max_buffers - 1u32)
+    let placed: u32 = 0u32
+    let cur = top
+    loop {
+        if !used_bufs.contains(cur) {
+            let _ = used_bufs.insert(cur)
+            slots.push(cur)
+            placed += 1u32
+            if placed == cfg.reserved_vertex_buffers {
+                break
+            }
+        }
+        if cur == 0u32 {
+            fail .SlotOverflow {
+                resource: "buffer"
+                requested: cfg.reserved_vertex_buffers
+                limit: cfg.max_buffers
+                message: "cannot reserve ${cfg.reserved_vertex_buffers} vertex buffer slot(s) within ${cfg.max_buffers} buffers"
+            }
+        }
+        cur -= 1u32
+    }
+    slots.sort()
+    slots
+}
+
+/// Build a deterministic, collision-checked `VulkanBindingPlan` from Vulkan
+/// descriptor-set binding specs and push-constant ranges.
+pub fn VulkanBindingPlan.build(
+    specs: [DescriptorBindingSpec],
+    push_ranges: [vulkan_types.VkPushConstantRange],
+    cfg: BindingPlanConfig,
+) -> VulkanBindingPlan fails { VulkanShaderHubError } {
+    validate_plan_config(cfg)?
+    let (active_pushes, push_size) = validate_push_ranges(push_ranges, cfg)?
+
+    let ordered: Vec<DescriptorBindingSpec> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        ordered.push(specs[i])
+    }
+    sort_specs(mut ordered)
+
+    // Reject duplicate (set, binding) and unsupported descriptor types up front.
+    for i in 0u64..ordered.len() {
+        let s = ordered[i]
+        if s.descriptor_type is .Unsupported { raw } {
+            fail .Unsupported {
+                message: "unsupported VkDescriptorType $raw at (set=${s.set}, binding=${s.binding})"
+            }
+        }
+        if i > 0u64 {
+            let prev = ordered[i - 1u64]
+            if prev.set == s.set && prev.binding == s.binding {
+                fail .SlotCollision {
+                    resource: "descriptor_binding"
+                    slot: s.binding
+                    message: "duplicate descriptor binding (set=${s.set}, binding=${s.binding})"
+                }
+            }
+        }
+        if cfg.mode == .Discrete {
+            check_explicit_slot_kind(s)?
+        } else if s.explicit_buffer_slot.is_some()
+            || s.explicit_texture_slot.is_some()
+            || s.explicit_sampler_slot.is_some()
+        {
+            fail .InvalidInput {
+                message: "explicit discrete Metal slots are not valid in ArgumentBuffers mode (set=${s.set}, binding=${s.binding})"
+            }
+        }
+    }
+
+    let used_bufs: Set<u32> = Set.new()
+    let used_texs: Set<u32> = Set.new()
+    let used_smps: Set<u32> = Set.new()
+
+    let want_push = push_size > 0u32 || cfg.always_reserve_push_slot
+    let push_slot: Option<u32> = if want_push {
+        reserve_slot_range(mut used_bufs, cfg.push_constant_buffer_index, 1u32, cfg.max_buffers, "buffer", "push constants")?
+        .Some(cfg.push_constant_buffer_index)
+    } else {
+        .None
+    }
+
+    let sizes_slot: Option<u32> = if cfg.mode == .Discrete && cfg.reserve_sizes_buffer {
+        reserve_slot_range(mut used_bufs, cfg.sizes_buffer_index, 1u32, cfg.max_buffers, "buffer", "runtime-array sizes buffer")?
+        .Some(cfg.sizes_buffer_index)
+    } else {
+        .None
+    }
+
+    let vertex_slots = reserve_vertex_slots(mut used_bufs, cfg)?
+    let planned: Vec<PlannedBinding> = Vec.with_capacity(ordered.len())
+
+    if cfg.mode == .Discrete {
+        // Reserve all caller-pinned explicit slots before auto-assigning remaining bindings.
+        for i in 0u64..ordered.len() {
+            let s = ordered[i]
+            if (s.stage_flags & cfg.stage_filter) == 0u32 || s.count == 0u32 {
+                continue
+            }
+            let lbl = "binding (set=${s.set}, binding=${s.binding})"
+            if s.explicit_buffer_slot is .Some(bs) {
+                reserve_slot_range(mut used_bufs, bs, s.count, cfg.max_buffers, "buffer", lbl)?
+            }
+            if s.explicit_texture_slot is .Some(ts) {
+                reserve_slot_range(mut used_texs, ts, s.count, cfg.max_textures, "texture", lbl)?
+            }
+            if s.explicit_sampler_slot is .Some(ss) {
+                reserve_slot_range(mut used_smps, ss, s.count, cfg.max_samplers, "sampler", lbl)?
+            }
+        }
+
+        let dyn_idx: u32 = 0u32
+        let cur_set: Option<u32> = .None
+        let set_byte_off: u64 = 0u64
+        for i in 0u64..ordered.len() {
+            let s = ordered[i]
+            if (s.stage_flags & cfg.stage_filter) == 0u32 {
+                continue
+            }
+            if cur_set != .Some(s.set) {
+                cur_set = .Some(s.set)
+                set_byte_off = 0u64
+            }
+            let dt = s.descriptor_type
+            let lbl = "binding (set=${s.set}, binding=${s.binding})"
+            let b_slot: Option<u32> = if dt.uses_buffer() && s.count > 0u32 {
+                match s.explicit_buffer_slot {
+                    .Some(bs) => .Some(bs)
+                    .None => .Some(alloc_contiguous_slots(mut used_bufs, s.count, cfg.max_buffers, "buffer", lbl)?)
+                }
+            } else {
+                .None
+            }
+            let t_slot: Option<u32> = if dt.uses_texture() && s.count > 0u32 {
+                match s.explicit_texture_slot {
+                    .Some(ts) => .Some(ts)
+                    .None => .Some(alloc_contiguous_slots(mut used_texs, s.count, cfg.max_textures, "texture", lbl)?)
+                }
+            } else {
+                .None
+            }
+            let s_slot: Option<u32> = if dt.uses_sampler() && s.count > 0u32 {
+                match s.explicit_sampler_slot {
+                    .Some(ss) => .Some(ss)
+                    .None => .Some(alloc_contiguous_slots(mut used_smps, s.count, cfg.max_samplers, "sampler", lbl)?)
+                }
+            } else {
+                .None
+            }
+            let d_idx: Option<u32> = if dt.is_dynamic() && s.count > 0u32 {
+                let start = dyn_idx
+                dyn_idx = checked_u32_add_overflow(dyn_idx, s.count, "dynamic_offset", std.u32.MAX)?
+                .Some(start)
+            } else {
+                .None
+            }
+            let entry_off = set_byte_off
+            let units: u64 = if dt == .CombinedImageSampler { 2u64 } else { 1u64 }
+            let span = try {
+                let per = port_bytes.checked_mul_u64(units, DESCRIPTOR_STRIDE_BYTES)?
+                port_bytes.checked_mul_u64(s.count.to_u64(), per)?
+            } catch {
+                _ => fail .SlotOverflow {
+                    resource: "argument_buffer"
+                    requested: s.count
+                    limit: MAX_ARGUMENT_BUFFER_ID
+                    message: "descriptor byte offset overflow at $lbl"
+                }
+            }
+            set_byte_off = try { port_bytes.checked_add_u64(set_byte_off, span)? } catch {
+                _ => fail .SlotOverflow {
+                    resource: "argument_buffer"
+                    requested: s.count
+                    limit: MAX_ARGUMENT_BUFFER_ID
+                    message: "descriptor byte offset overflow at $lbl"
+                }
+            }
+            planned.push(PlannedBinding {
+                set: s.set
+                binding: s.binding
+                descriptor_type: dt
+                count: s.count
+                stage_flags: s.stage_flags
+                buffer_slot: b_slot
+                texture_slot: t_slot
+                sampler_slot: s_slot
+                arg_buffer_index: .None
+                arg_buffer_id: .None
+                arg_buffer_sampler_id: .None
+                arg_buffer_byte_offset: entry_off
+                dynamic_offset_index: d_idx
+            })
+        }
+
+        return VulkanBindingPlan {
+            mode: .Discrete
+            stage_filter: cfg.stage_filter
+            bindings: planned
+            push_constant_ranges: active_pushes
+            push_constant_slot: push_slot
+            push_constant_buffer_index: cfg.push_constant_buffer_index
+            push_constant_size: push_size
+            sizes_buffer_slot: sizes_slot
+            dynamic_offset_buffer_slot: .None
+            reserved_vertex_slots: vertex_slots
+            buffer_slots_used: used_bufs.len().to_u32()
+            texture_slots_used: used_texs.len().to_u32()
+            sampler_slots_used: used_smps.len().to_u32()
+            set_layouts: []
+        }
+    }
+
+    // ArgumentBuffers mode: every descriptor set occupies `[[buffer(set)]]`.
+    let set_has_buffer: Set<u32> = Set.new()
+    let present_sets: Vec<u32> = []
+    for i in 0u64..ordered.len() {
+        let s = ordered[i]
+        if s.set >= cfg.max_descriptor_sets {
+            fail .SlotOverflow {
+                resource: "descriptor_set"
+                requested: s.set + 1u32
+                limit: cfg.max_descriptor_sets
+                message: "descriptor set ${s.set} exceeds max_descriptor_sets (${cfg.max_descriptor_sets})"
+            }
+        }
+        if present_sets.is_empty() || present_sets[present_sets.len() - 1u64] != s.set {
+            present_sets.push(s.set)
+        }
+        if s.count > 0u32 && s.descriptor_type.uses_buffer() {
+            let _ = set_has_buffer.insert(s.set)
+        }
+    }
+    for i in 0u64..present_sets.len() {
+        let set_id = present_sets[i]
+        reserve_slot_range(mut used_bufs, set_id, 1u32, cfg.max_buffers, "buffer", "argument buffer for set $set_id")?
+    }
+
+    let set_layouts: Vec<SetArgBufferLayout> = Vec.with_capacity(present_sets.len())
+    let dyn_idx: u32 = 0u32
+    let idx: u64 = 0u64
+    for si in 0u64..present_sets.len() {
+        let set_id = present_sets[si]
+        let reserve_sizes = cfg.reserve_arg_buffer_sizes_id && set_has_buffer.contains(set_id)
+        let next_id: u32 = if reserve_sizes { 1u32 } else { 0u32 }
+        while idx < ordered.len() && ordered[idx].set == set_id {
+            let s = ordered[idx]
+            idx += 1u64
+            let dt = s.descriptor_type
+            let lbl = "argument binding (set=${s.set}, binding=${s.binding})"
+            let primary_id: Option<u32> = .None
+            let sampler_id: Option<u32> = .None
+            let byte_off = next_id.to_u64() * DESCRIPTOR_STRIDE_BYTES
+            let d_idx: Option<u32> = .None
+            if s.count > 0u32 {
+                let id0 = next_id
+                let after0 = checked_u32_add_overflow(next_id, s.count, "argument_id", MAX_ARGUMENT_BUFFER_ID + 1u32)?
+                if after0 > MAX_ARGUMENT_BUFFER_ID + 1u32 {
+                    fail .SlotOverflow {
+                        resource: "argument_id"
+                        requested: after0
+                        limit: MAX_ARGUMENT_BUFFER_ID + 1u32
+                        message: "$lbl exceeds max argument buffer field count (${MAX_ARGUMENT_BUFFER_ID + 1u32})"
+                    }
+                }
+                next_id = after0
+                primary_id = .Some(id0)
+                if dt == .CombinedImageSampler {
+                    let id1 = next_id
+                    let after1 = checked_u32_add_overflow(next_id, s.count, "argument_id", MAX_ARGUMENT_BUFFER_ID + 1u32)?
+                    if after1 > MAX_ARGUMENT_BUFFER_ID + 1u32 {
+                        fail .SlotOverflow {
+                            resource: "argument_id"
+                            requested: after1
+                            limit: MAX_ARGUMENT_BUFFER_ID + 1u32
+                            message: "$lbl sampler field exceeds max argument buffer field count"
+                        }
+                    }
+                    next_id = after1
+                    sampler_id = .Some(id1)
+                }
+                if dt.is_dynamic() {
+                    let start = dyn_idx
+                    dyn_idx = checked_u32_add_overflow(dyn_idx, s.count, "dynamic_offset", std.u32.MAX)?
+                    d_idx = .Some(start)
+                }
+            }
+            if (s.stage_flags & cfg.stage_filter) != 0u32 {
+                planned.push(PlannedBinding {
+                    set: s.set
+                    binding: s.binding
+                    descriptor_type: dt
+                    count: s.count
+                    stage_flags: s.stage_flags
+                    buffer_slot: .None
+                    texture_slot: .None
+                    sampler_slot: .None
+                    arg_buffer_index: .Some(set_id)
+                    arg_buffer_id: primary_id
+                    arg_buffer_sampler_id: sampler_id
+                    arg_buffer_byte_offset: byte_off
+                    dynamic_offset_index: d_idx
+                })
+            }
+        }
+        set_layouts.push(SetArgBufferLayout {
+            set: set_id
+            buffer_index: set_id
+            field_count: next_id
+            byte_size: next_id.to_u64() * DESCRIPTOR_STRIDE_BYTES
+            reserves_sizes_id: reserve_sizes
+        })
+    }
+
+    let dyn_buf_slot: Option<u32> = if dyn_idx > 0u32 {
+        let top = std.num.min(VERTEX_BUFFER_TOP_SLOT, cfg.max_buffers - 1u32)
+        let chosen: Option<u32> = .None
+        let cur = top
+        loop {
+            if !used_bufs.contains(cur) {
+                let _ = used_bufs.insert(cur)
+                chosen = .Some(cur)
+                break
+            }
+            if cur == 0u32 {
+                fail .SlotOverflow {
+                    resource: "buffer"
+                    requested: used_bufs.len().to_u32() + 1u32
+                    limit: cfg.max_buffers
+                    message: "no free Metal buffer slot for dynamic descriptor offsets"
+                }
+            }
+            cur -= 1u32
+        }
+        chosen
+    } else {
+        .None
+    }
+
+    VulkanBindingPlan {
+        mode: .ArgumentBuffers
+        stage_filter: cfg.stage_filter
+        bindings: planned
+        push_constant_ranges: active_pushes
+        push_constant_slot: push_slot
+        push_constant_buffer_index: cfg.push_constant_buffer_index
+        push_constant_size: push_size
+        sizes_buffer_slot: .None
+        dynamic_offset_buffer_slot: dyn_buf_slot
+        reserved_vertex_slots: vertex_slots
+        buffer_slots_used: used_bufs.len().to_u32()
+        texture_slots_used: 0u32
+        sampler_slots_used: 0u32
+        set_layouts
+    }
+}
+
+/// Look up a planned binding by exact `(set, binding)`.
+pub fn VulkanBindingPlan.find(plan: VulkanBindingPlan, set: u32, binding: u32) -> Option<PlannedBinding> {
+    for i in 0u64..plan.bindings.len() {
+        let b = plan.bindings[i]
+        if b.set == set && b.binding == binding {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+/// Convert a discrete `VulkanBindingPlan` into `spirv_msl.BindingMapEntry` overrides.
+/// Fails honestly with `Unsupported` in `ArgumentBuffers` mode or when a
+/// `CombinedImageSampler` receives distinct texture and sampler indices (which
+/// `spirv_msl.BindingMapEntry`'s single `msl_index` cannot express).
+pub fn VulkanBindingPlan.to_spirv_msl_binding_map(
+    plan: VulkanBindingPlan,
+) -> Vec<spirv_msl.BindingMapEntry> fails { VulkanShaderHubError } {
+    if plan.mode != .Discrete {
+        fail .Unsupported {
+            message: "spirv_msl emits discrete Metal 4 argument-table slots; ArgumentBuffers mode is not supported"
+        }
+    }
+    let out: Vec<spirv_msl.BindingMapEntry> = Vec.with_capacity(plan.bindings.len())
+    for i in 0u64..plan.bindings.len() {
+        let b = plan.bindings[i]
+        if b.count == 0u32 {
+            continue
+        }
+        if b.descriptor_type == .CombinedImageSampler {
+            match (b.texture_slot, b.sampler_slot) {
+                (.Some(ts), .Some(ss)) if ts == ss => {
+                    out.push(spirv_msl.BindingMapEntry { set: b.set, binding: b.binding, msl_index: ts })
+                }
+                (.Some(ts), .Some(ss)) => {
+                    fail .Unsupported {
+                        message: "CombinedImageSampler (set=${b.set}, binding=${b.binding}) mapped to distinct texture($ts) and sampler($ss) slots; spirv_msl requires a shared slot index"
+                    }
+                }
+                _ => {}
+            }
+        } else if b.buffer_slot is .Some(bs) {
+            out.push(spirv_msl.BindingMapEntry { set: b.set, binding: b.binding, msl_index: bs })
+        } else if b.texture_slot is .Some(ts) {
+            out.push(spirv_msl.BindingMapEntry { set: b.set, binding: b.binding, msl_index: ts })
+        } else if b.sampler_slot is .Some(ss) {
+            out.push(spirv_msl.BindingMapEntry { set: b.set, binding: b.binding, msl_index: ss })
+        }
+    }
+    out
+}
+
+priv fn hash_opt_u32(mut k: shader_types.KeyHasher, v: Option<u32>) {
+    match v {
+        .None => k.u32(0u32)
+        .Some(x) => {
+            k.u32(1u32)
+            k.u32(x)
+        }
+    }
+}
+
+/// Mix the complete canonical representation of `plan` into `k` so shader cache
+/// entries stay strictly isolated across distinct binding plans.
+pub fn VulkanBindingPlan.hash_into(plan: VulkanBindingPlan, mut k: shader_types.KeyHasher) {
+    let mode_tag: u32 = match plan.mode {
+        .Discrete => 1u32
+        .ArgumentBuffers => 2u32
+    }
+    k.u32(mode_tag)
+    k.u32(plan.stage_filter)
+    hash_opt_u32(mut k, plan.push_constant_slot)
+    k.u32(plan.push_constant_buffer_index)
+    k.u32(plan.push_constant_size)
+    hash_opt_u32(mut k, plan.sizes_buffer_slot)
+    hash_opt_u32(mut k, plan.dynamic_offset_buffer_slot)
+    k.u32(plan.reserved_vertex_slots.len().to_u32())
+    for i in 0u64..plan.reserved_vertex_slots.len() {
+        k.u32(plan.reserved_vertex_slots[i])
+    }
+    k.u32(plan.push_constant_ranges.len().to_u32())
+    for i in 0u64..plan.push_constant_ranges.len() {
+        let r = plan.push_constant_ranges[i]
+        k.u32(r.stage_flags)
+        k.u32(r.offset)
+        k.u32(r.size)
+    }
+    k.u32(plan.bindings.len().to_u32())
+    for i in 0u64..plan.bindings.len() {
+        let b = plan.bindings[i]
+        k.u32(b.set)
+        k.u32(b.binding)
+        k.u32(b.descriptor_type.to_vk())
+        k.u32(b.count)
+        k.u32(b.stage_flags)
+        hash_opt_u32(mut k, b.buffer_slot)
+        hash_opt_u32(mut k, b.texture_slot)
+        hash_opt_u32(mut k, b.sampler_slot)
+        hash_opt_u32(mut k, b.arg_buffer_index)
+        hash_opt_u32(mut k, b.arg_buffer_id)
+        hash_opt_u32(mut k, b.arg_buffer_sampler_id)
+        k.u64(b.arg_buffer_byte_offset)
+        hash_opt_u32(mut k, b.dynamic_offset_index)
+    }
+    k.u32(plan.set_layouts.len().to_u32())
+    for i in 0u64..plan.set_layouts.len() {
+        let sl = plan.set_layouts[i]
+        k.u32(sl.set)
+        k.u32(sl.buffer_index)
+        k.u32(sl.field_count)
+        k.u64(sl.byte_size)
+        k.u32(if sl.reserves_sizes_id { 1u32 } else { 0u32 })
+    }
+}
+
+/// Compute a 128-bit deterministic digest for `plan`.
+pub fn VulkanBindingPlan.digest(plan: VulkanBindingPlan) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("port-factory/vulkan-binding-plan/v1")
+    plan.hash_into(mut k)
+    k.finish()
+}
+
+/// Build a `VulkanBindingPlan` directly from a reflected `EntryPointInfo`.
+pub fn VulkanBindingPlan.from_entry_point(
+    ep: EntryPointInfo,
+    cfg: BindingPlanConfig,
+) -> VulkanBindingPlan fails { VulkanShaderHubError } {
+    let stage_bit = ep.execution_model.to_vk_stage_bit()
+    let eff_stage = if stage_bit != 0u32 { stage_bit } else { vulkan_types.VK_SHADER_STAGE_ALL }
+    let specs: Vec<DescriptorBindingSpec> = Vec.with_capacity(ep.bindings.len())
+    for i in 0u64..ep.bindings.len() {
+        let b = ep.bindings[i]
+        if b.is_runtime_array {
+            fail .Unsupported {
+                message: "cannot auto-size runtime-array descriptor (set=${b.set}, binding=${b.binding}); pass an explicit VulkanBindingPlan"
+            }
+        }
+        specs.push(DescriptorBindingSpec {
+            set: b.set
+            binding: b.binding
+            descriptor_type: b.descriptor_type
+            count: b.count
+            stage_flags: eff_stage
+        })
+    }
+    let pushes: Vec<vulkan_types.VkPushConstantRange> = []
+    if ep.push_constant_size > 0u32 {
+        let aligned = try { port_bytes.align_up_u32(ep.push_constant_size, 4u32)? } catch {
+            _ => fail .InvalidInput { message: "push constant size overflows 4-byte alignment" }
+        }
+        pushes.push(vulkan_types.VkPushConstantRange {
+            stage_flags: eff_stage
+            offset: 0u32
+            size: aligned
+        })
+    }
+    VulkanBindingPlan.build(specs, pushes, cfg)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure SPIR-V entry-point & interface reflection
+// ---------------------------------------------------------------------------
+
+/// SPIR-V `ExecutionModel` associated with an `OpEntryPoint`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExecutionModel {
+    Vertex
+    TessellationControl
+    TessellationEvaluation
+    Geometry
+    Fragment
+    GLCompute
+    Kernel
+    TaskExt
+    MeshExt
+    RayGenerationKhr
+    IntersectionKhr
+    AnyHitKhr
+    ClosestHitKhr
+    MissKhr
+    CallableKhr
+    Unknown { raw: u32 }
+}
+
+/// Decode a raw SPIR-V `ExecutionModel` word.
+pub fn ExecutionModel.from_raw(raw: u32) -> ExecutionModel {
+    if raw == spirv_decode.ExecutionModel.VERTEX { .Vertex }
+    else if raw == spirv_decode.ExecutionModel.TESSELLATION_CONTROL { .TessellationControl }
+    else if raw == spirv_decode.ExecutionModel.TESSELLATION_EVALUATION { .TessellationEvaluation }
+    else if raw == spirv_decode.ExecutionModel.GEOMETRY { .Geometry }
+    else if raw == spirv_decode.ExecutionModel.FRAGMENT { .Fragment }
+    else if raw == spirv_decode.ExecutionModel.GL_COMPUTE { .GLCompute }
+    else if raw == spirv_decode.ExecutionModel.KERNEL { .Kernel }
+    else if raw == spirv_decode.ExecutionModel.TASK_EXT { .TaskExt }
+    else if raw == spirv_decode.ExecutionModel.MESH_EXT { .MeshExt }
+    else if raw == EXEC_MODEL_RAYGEN_KHR { .RayGenerationKhr }
+    else if raw == EXEC_MODEL_INTERSECTION_KHR { .IntersectionKhr }
+    else if raw == EXEC_MODEL_ANY_HIT_KHR { .AnyHitKhr }
+    else if raw == EXEC_MODEL_CLOSEST_HIT_KHR { .ClosestHitKhr }
+    else if raw == EXEC_MODEL_MISS_KHR { .MissKhr }
+    else if raw == EXEC_MODEL_CALLABLE_KHR { .CallableKhr }
+    else { .Unknown { raw } }
+}
+
+/// Convert `ExecutionModel` back to its raw SPIR-V integer discriminant.
+pub fn ExecutionModel.to_raw(m: ExecutionModel) -> u32 {
+    match m {
+        .Vertex => spirv_decode.ExecutionModel.VERTEX
+        .TessellationControl => spirv_decode.ExecutionModel.TESSELLATION_CONTROL
+        .TessellationEvaluation => spirv_decode.ExecutionModel.TESSELLATION_EVALUATION
+        .Geometry => spirv_decode.ExecutionModel.GEOMETRY
+        .Fragment => spirv_decode.ExecutionModel.FRAGMENT
+        .GLCompute => spirv_decode.ExecutionModel.GL_COMPUTE
+        .Kernel => spirv_decode.ExecutionModel.KERNEL
+        .TaskExt => spirv_decode.ExecutionModel.TASK_EXT
+        .MeshExt => spirv_decode.ExecutionModel.MESH_EXT
+        .RayGenerationKhr => EXEC_MODEL_RAYGEN_KHR
+        .IntersectionKhr => EXEC_MODEL_INTERSECTION_KHR
+        .AnyHitKhr => EXEC_MODEL_ANY_HIT_KHR
+        .ClosestHitKhr => EXEC_MODEL_CLOSEST_HIT_KHR
+        .MissKhr => EXEC_MODEL_MISS_KHR
+        .CallableKhr => EXEC_MODEL_CALLABLE_KHR
+        .Unknown { raw } => raw
+    }
+}
+
+/// Map `ExecutionModel` to `shader_types.ShaderStage`.
+pub fn ExecutionModel.to_shader_stage(m: ExecutionModel) -> shader_types.ShaderStage {
+    match m {
+        .Vertex => .Vertex
+        .TessellationControl => .Hull
+        .TessellationEvaluation => .Domain
+        .Geometry => .Geometry
+        .Fragment => .Fragment
+        .GLCompute | .Kernel => .Compute
+        .TaskExt => .Amplification
+        .MeshExt => .Mesh
+        .RayGenerationKhr => .RayGeneration
+        .IntersectionKhr => .Intersection
+        .AnyHitKhr => .AnyHit
+        .ClosestHitKhr => .ClosestHit
+        .MissKhr => .Miss
+        .CallableKhr => .Callable
+        .Unknown { .. } => .Invalid
+    }
+}
+
+/// Map `ExecutionModel` to its `VkShaderStageFlagBits` value (`0` if unmapped).
+pub fn ExecutionModel.to_vk_stage_bit(m: ExecutionModel) -> u32 {
+    match m {
+        .Vertex => vulkan_types.VK_SHADER_STAGE_VERTEX_BIT
+        .TessellationControl => vulkan_types.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
+        .TessellationEvaluation => vulkan_types.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+        .Geometry => vulkan_types.VK_SHADER_STAGE_GEOMETRY_BIT
+        .Fragment => vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT
+        .GLCompute => vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+        .TaskExt => vulkan_types.VK_SHADER_STAGE_TASK_BIT_EXT
+        .MeshExt => vulkan_types.VK_SHADER_STAGE_MESH_BIT_EXT
+        .RayGenerationKhr => vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR
+        .IntersectionKhr => vulkan_types.VK_SHADER_STAGE_INTERSECTION_BIT_KHR
+        .AnyHitKhr => vulkan_types.VK_SHADER_STAGE_ANY_HIT_BIT_KHR
+        .ClosestHitKhr => vulkan_types.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+        .MissKhr => vulkan_types.VK_SHADER_STAGE_MISS_BIT_KHR
+        .CallableKhr => vulkan_types.VK_SHADER_STAGE_CALLABLE_BIT_KHR
+        .Kernel | .Unknown { .. } => 0u32
+    }
+}
+
+/// How a compute entry point's local workgroup size was specified in SPIR-V.
+@derive(Copy, Eq)
+pub enum LocalSizeSource {
+    None
+    /// Literal `OpExecutionMode LocalSize x y z`.
+    Literal([u32; 3])
+    /// `OpExecutionModeId LocalSizeId id_x id_y id_z` with optional default/constant resolution.
+    Ids { ids: [u32; 3], resolved: Option<[u32; 3]> }
+    /// `OpDecorate id BuiltIn WorkgroupSize` constant composite.
+    WorkgroupSizeBuiltIn { id: u32, resolved: Option<[u32; 3]> }
+}
+
+priv fn push_u32_triple(mut s: str, t: [u32; 3]) {
+    s.push("[")
+    std.text.push_u64(mut s, t[0].to_u64())
+    s.push(", ")
+    std.text.push_u64(mut s, t[1].to_u64())
+    s.push(", ")
+    std.text.push_u64(mut s, t[2].to_u64())
+    s.push("]")
+}
+
+impl std.Show for LocalSizeSource {
+    fn show(x: LocalSizeSource, mut s: str) {
+        match x {
+            .None => s.push("None")
+            .Literal(t) => {
+                s.push("Literal(")
+                push_u32_triple(mut s, t)
+                s.push(")")
+            }
+            .Ids { ids, resolved } => {
+                s.push("Ids(")
+                push_u32_triple(mut s, ids)
+                if resolved is .Some(r) {
+                    s.push(" -> ")
+                    push_u32_triple(mut s, r)
+                }
+                s.push(")")
+            }
+            .WorkgroupSizeBuiltIn { id, resolved } => {
+                s.push("WorkgroupSizeBuiltIn(%")
+                std.text.push_u64(mut s, id.to_u64())
+                if resolved is .Some(r) {
+                    s.push(" -> ")
+                    push_u32_triple(mut s, r)
+                }
+                s.push(")")
+            }
+        }
+    }
+}
+
+/// One reflected SPIR-V descriptor-set resource variable.
+@derive(Eq, Hash, Show)
+pub struct DescriptorBinding {
+    pub var_id: u32
+    pub set: u32
+    pub binding: u32
+    pub descriptor_type: DescriptorType
+    pub count: u32
+    pub is_runtime_array: bool
+    pub non_writable: bool
+    pub non_readable: bool
+    pub block_size: Option<u32>
+    pub used: bool
+    pub name: str
+}
+
+/// One reflected SPIR-V stage input or output interface variable.
+@derive(Eq, Hash, Show)
+pub struct InterfaceVariable {
+    pub var_id: u32
+    pub name: str
+    pub location: Option<u32>
+    pub component: u32
+    pub built_in: Option<u32>
+    pub is_output: bool
+    pub type_id: u32
+}
+
+/// Type classification of a reflected SPIR-V specialization constant.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SpecConstantKind {
+    Bool
+    I32
+    U32
+    F32
+    I64
+    U64
+    F64
+    Composite
+    Op
+    Other
+}
+
+/// Default bit-exact value of a reflected SPIR-V specialization constant.
+@derive(Eq, Hash, Show)
+pub enum SpecConstantValue {
+    Bool(bool)
+    Bits32(u32)
+    Bits64 { lo: u32, hi: u32 }
+    Composite(Vec<u32>)
+    Op { opcode: u32 }
+    Unknown
+}
+
+/// Reflected specialization constant declaration (`OpSpecConstant*`).
+@derive(Eq, Hash, Show)
+pub struct SpecConstantInfo {
+    pub result_id: u32
+    pub spec_id: Option<u32>
+    pub type_id: u32
+    pub name: str
+    pub kind: SpecConstantKind
+    pub default_value: SpecConstantValue
+}
+
+/// Pure reflection summary for one SPIR-V `OpEntryPoint`.
+@derive(Eq)
+pub struct EntryPointInfo {
+    /// Original SPIR-V entry-point name.
+    pub name: str
+    /// Sanitized MSL entry-point identifier (Metal forbids `main`, so `main -> main0`).
+    pub msl_name: str
+    /// `true` when `name == "main"` and MSL renaming maps it to `"main0"`.
+    pub renamed_from_main: bool
+    /// Diagnostic note describing any `name -> msl_name` renaming (including `main -> main0`).
+    pub rename_note: Option<str>
+    /// SPIR-V function result ID for this entry point.
+    pub entry_id: u32
+    pub execution_model: ExecutionModel
+    pub stage: shader_types.ShaderStage
+    /// Resolved `[x, y, z]` local workgroup size (from `LocalSize`, `LocalSizeId`, or `BuiltIn WorkgroupSize`).
+    pub local_size: Option<[u32; 3]>
+    pub local_size_source: LocalSizeSource
+    /// Descriptor-set bindings sorted ascending by `(set, binding, var_id)`.
+    pub bindings: Vec<DescriptorBinding>
+    /// Byte span of the entry point's `PushConstant` block (`0` if none).
+    pub push_constant_size: u32
+    pub inputs: Vec<InterfaceVariable>
+    pub outputs: Vec<InterfaceVariable>
+    /// Sorted, deduplicated explicit input `Location` decorations.
+    pub input_locations: Vec<u32>
+    /// Sorted, deduplicated explicit output `Location` decorations.
+    pub output_locations: Vec<u32>
+    /// Module specialization constants sorted ascending by `(spec_id, result_id)`.
+    pub spec_constants: Vec<SpecConstantInfo>
+}
+
+impl std.Show for EntryPointInfo {
+    fn show(ep: EntryPointInfo, mut s: str) {
+        s.push("EntryPointInfo { name: \"")
+        s.push(ep.name)
+        s.push("\", msl_name: \"")
+        s.push(ep.msl_name)
+        s.push("\", stage: ")
+        s.push(ep.stage.as_str())
+        if ep.local_size is .Some(ls) {
+            s.push(", local_size: ")
+            push_u32_triple(mut s, ls)
+        }
+        s.push(", bindings: ")
+        std.text.push_u64(mut s, ep.bindings.len())
+        s.push(", push_constant_size: ")
+        std.text.push_u64(mut s, ep.push_constant_size.to_u64())
+        s.push(" }")
+    }
+}
+
+/// Reflected overview of an entire SPIR-V module.
+@derive(Eq, Show)
+pub struct ModuleReflection {
+    pub version_major: u8
+    pub version_minor: u8
+    pub generator_magic: u32
+    pub bound: u32
+    pub capabilities: Vec<u32>
+    pub entry_points: Vec<EntryPointInfo>
+    pub spec_constants: Vec<SpecConstantInfo>
+}
+
+// --- Internal SPIR-V reflection helpers ---
+
+priv enum ReflType {
+    Bool
+    Int { width: u32, signed: bool }
+    Float { width: u32 }
+    Vector { elem: u32, count: u32 }
+    Matrix { col: u32, count: u32 }
+    Image { dim: u32, sampled: u32 }
+    Sampler
+    SampledImage
+    Array { elem: u32, len_id: u32 }
+    RuntimeArray { elem: u32 }
+    Struct { members: Vec<u32> }
+    Pointer { storage_class: u32, pointee: u32 }
+}
+
+priv struct RawEntry {
+    exec_model: u32
+    entry_id: u32
+    name: str
+    interface_ids: Vec<u32>
+    local_size: Option<[u32; 3]>
+    local_size_ids: Option<[u32; 3]>
+}
+
+@derive(Copy)
+priv struct RawGlobal {
+    id: u32
+    ptr_ty: u32
+    storage_class: u32
+}
+
+priv fn pack_id_pair(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+priv fn refl_lookup_u32(m: Map<u32, u32>, k: u32) -> Option<u32> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn refl_lookup_u64_u32(m: Map<u64, u32>, k: u64) -> Option<u32> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn refl_type_size(
+    ty_id: u32,
+    types: Map<u32, ReflType>,
+    scalar_u32: Map<u32, u32>,
+    array_strides: Map<u32, u32>,
+    member_offsets: Map<u64, u32>,
+    matrix_strides: Map<u64, u32>,
+    row_major_members: Set<u64>,
+    parent_pair: Option<u64>,
+    depth: u32,
+) -> Option<u32> {
+    if depth >= 32u32 {
+        return .None
+    }
+    let ty = types.get_view(ty_id)?
+    match ty {
+        .Bool => .Some(4u32)
+        .Int { width, .. } => if width >= 8u32 && (width & 7u32) == 0u32 { .Some(width / 8u32) } else { .None }
+        .Float { width } => if width >= 8u32 && (width & 7u32) == 0u32 { .Some(width / 8u32) } else { .None }
+        .Vector { elem, count } => {
+            let es = refl_type_size(elem, types, scalar_u32, array_strides, member_offsets, matrix_strides, row_major_members, .None, depth + 1u32)?
+            (try port_bytes.checked_mul_u32(es, count)).ok()
+        }
+        .Matrix { col, count } => {
+            let rows: u32 = match types.get_view(col)? {
+                .Vector { count: rc, .. } => rc
+                _ => return .None
+            }
+            let cs = refl_type_size(col, types, scalar_u32, array_strides, member_offsets, matrix_strides, row_major_members, .None, depth + 1u32)?
+            let is_rm = match parent_pair {
+                .Some(pp) => row_major_members.contains(pp)
+                .None => false
+            }
+            let mstride: Option<u32> = match parent_pair {
+                .Some(pp) => refl_lookup_u64_u32(matrix_strides, pp)
+                .None => Option.None
+            }
+            let vecs = if is_rm { rows } else { count }
+            let stride = mstride ?? cs
+            (try port_bytes.checked_mul_u32(stride, vecs)).ok()
+        }
+        .Array { elem, len_id } => {
+            let n = refl_lookup_u32(scalar_u32, len_id)?
+            let stride = match refl_lookup_u32(array_strides, ty_id) {
+                .Some(st) => st
+                .None => refl_type_size(elem, types, scalar_u32, array_strides, member_offsets, matrix_strides, row_major_members, .None, depth + 1u32)?
+            }
+            (try port_bytes.checked_mul_u32(stride, n)).ok()
+        }
+        .Struct { members } => {
+            let end: u32 = 0u32
+            for mi in 0u64..members.len() {
+                let pair = pack_id_pair(ty_id, mi.to_u32())
+                let off = refl_lookup_u64_u32(member_offsets, pair) ?? end
+                let msz = refl_type_size(
+                    members[mi],
+                    types,
+                    scalar_u32,
+                    array_strides,
+                    member_offsets,
+                    matrix_strides,
+                    row_major_members,
+                    .Some(pair),
+                    depth + 1u32,
+                ) ?? 0u32
+                let mend = (try port_bytes.checked_add_u32(off, msz)).ok()?
+                if mend > end {
+                    end = mend
+                }
+            }
+            .Some(end)
+        }
+        _ => .None
+    }
+}
+
+priv fn sort_descriptor_bindings(mut list: Vec<DescriptorBinding>) {
+    let n = list.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = list[j - 1u64]
+            let b = list[j]
+            let gt = a.set > b.set
+                || (a.set == b.set && a.binding > b.binding)
+                || (a.set == b.set && a.binding == b.binding && a.var_id > b.var_id)
+            if gt {
+                list.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sort_interface_vars(mut list: Vec<InterfaceVariable>) {
+    let n = list.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = list[j - 1u64]
+            let b = list[j]
+            let al = a.location ?? std.u32.MAX
+            let bl = b.location ?? std.u32.MAX
+            let gt = al > bl
+                || (al == bl && a.component > b.component)
+                || (al == bl && a.component == b.component && a.var_id > b.var_id)
+            if gt {
+                list.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sort_spec_consts(mut list: Vec<SpecConstantInfo>) {
+    let n = list.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = list[j - 1u64]
+            let b = list[j]
+            let asid = a.spec_id ?? std.u32.MAX
+            let bsid = b.spec_id ?? std.u32.MAX
+            if asid > bsid || (asid == bsid && a.result_id > b.result_id) {
+                list.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn unique_sorted_locations(vars: [InterfaceVariable]) -> Vec<u32> {
+    let locs: Vec<u32> = []
+    for i in 0u64..vars.len() {
+        if vars[i].location is .Some(loc) {
+            if !locs.contains(loc) {
+                locs.push(loc)
+            }
+        }
+    }
+    locs.sort()
+    locs
+}
+
+priv fn collect_reachable_globals(
+    entry_id: u32,
+    func_calls: Map<u32, Vec<u32>>,
+    func_globals: Map<u32, Vec<u32>>,
+) -> Set<u32> {
+    let visited: Set<u32> = Set.new()
+    let out: Set<u32> = Set.new()
+    let stack: Vec<u32> = [entry_id]
+    while !stack.is_empty() {
+        let .Ok(fid) = try stack.pop() else { break }
+        if !visited.insert(fid) {
+            continue
+        }
+        if func_globals.get_view(fid) is .Some(gs) {
+            for i in 0u64..gs.len() {
+                let _ = out.insert(gs[i])
+            }
+        }
+        if func_calls.get_view(fid) is .Some(cs) {
+            for i in 0u64..cs.len() {
+                let callee = cs[i]
+                if !visited.contains(callee) {
+                    stack.push(callee)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn classify_spec_kind(ty_id: u32, types: Map<u32, ReflType>) -> SpecConstantKind {
+    match types.get_view(ty_id) {
+        .Some(.Bool) => .Bool
+        .Some(.Int { width, signed }) if width == 32u32 => if signed { .I32 } else { .U32 }
+        .Some(.Int { width, signed }) if width == 64u32 => if signed { .I64 } else { .U64 }
+        .Some(.Float { width }) if width == 32u32 => .F32
+        .Some(.Float { width }) if width == 64u32 => .F64
+        _ => .Other
+    }
+}
+
+priv fn classify_descriptor_var(
+    storage_class: u32,
+    pointee_ty: u32,
+    types: Map<u32, ReflType>,
+    scalar_u32: Map<u32, u32>,
+    buffer_blocks: Set<u32>,
+) -> Option<(DescriptorType, u32, bool, u32)> {
+    let count: u32 = 1u32
+    let is_rta = false
+    let inner_ty = pointee_ty
+    match types.get_view(pointee_ty) {
+        .Some(.Array { elem, len_id }) => {
+            count = refl_lookup_u32(scalar_u32, len_id) ?? 1u32
+            inner_ty = elem
+        }
+        .Some(.RuntimeArray { elem }) => {
+            count = 0u32
+            is_rta = true
+            inner_ty = elem
+        }
+        _ => {}
+    }
+    if storage_class == spirv_decode.StorageClass.STORAGE_BUFFER {
+        return .Some((.StorageBuffer, count, is_rta, inner_ty))
+    }
+    if storage_class == spirv_decode.StorageClass.UNIFORM {
+        let dt = if buffer_blocks.contains(inner_ty) { DescriptorType.StorageBuffer } else { DescriptorType.UniformBuffer }
+        return .Some((dt, count, is_rta, inner_ty))
+    }
+    if storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
+        match types.get_view(inner_ty) {
+            .Some(.Sampler) => return .Some((.Sampler, count, is_rta, inner_ty))
+            .Some(.SampledImage) => return .Some((.CombinedImageSampler, count, is_rta, inner_ty))
+            .Some(.Image { dim, sampled }) => {
+                if dim == spirv_decode.Dim.SUBPASS_DATA {
+                    return .Some((.InputAttachment, count, is_rta, inner_ty))
+                }
+                if dim == spirv_decode.Dim.BUFFER {
+                    let dt = if sampled == 2u32 { DescriptorType.StorageTexelBuffer } else { DescriptorType.UniformTexelBuffer }
+                    return .Some((dt, count, is_rta, inner_ty))
+                }
+                let dt = if sampled == 2u32 { DescriptorType.StorageImage } else { DescriptorType.SampledImage }
+                return .Some((dt, count, is_rta, inner_ty))
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Reflect a validated host-endian SPIR-V 1.0-1.6 word stream, returning full
+/// module metadata and all `EntryPointInfo` records in declaration order.
+pub fn reflect_module(words: [u32]) -> ModuleReflection fails { VulkanShaderHubError } {
+    validate_spirv_words(words)?
+    let ver = words[1]
+    let ver_maj = ((ver >> 16) & 0xFFu32).to_u8()
+    let ver_min = ((ver >> 8) & 0xFFu32).to_u8()
+    let generator_magic = words[2]
+    let bound = words[3]
+
+    let capabilities: Vec<u32> = []
+    let raw_entries: Vec<RawEntry> = []
+    let names: Map<u32, str> = Map.new()
+    let spec_ids: Map<u32, u32> = Map.new()
+    let sets: Map<u32, u32> = Map.new()
+    let bindings_map: Map<u32, u32> = Map.new()
+    let locations: Map<u32, u32> = Map.new()
+    let components: Map<u32, u32> = Map.new()
+    let built_ins: Map<u32, u32> = Map.new()
+    let array_strides: Map<u32, u32> = Map.new()
+    let member_offsets: Map<u64, u32> = Map.new()
+    let matrix_strides: Map<u64, u32> = Map.new()
+    let row_major_members: Set<u64> = Set.new()
+    let buffer_blocks: Set<u32> = Set.new()
+    let non_writable: Set<u32> = Set.new()
+    let non_readable: Set<u32> = Set.new()
+    let wg_builtin_id: Option<u32> = .None
+
+    let types: Map<u32, ReflType> = Map.new()
+    let scalar_u32: Map<u32, u32> = Map.new()
+    let comp3: Map<u32, [u32; 3]> = Map.new()
+    let spec_consts: Vec<SpecConstantInfo> = []
+    let globals: Vec<RawGlobal> = []
+    let global_by_id: Map<u32, RawGlobal> = Map.new()
+
+    let func_calls: Map<u32, Vec<u32>> = Map.new()
+    let func_globals: Map<u32, Vec<u32>> = Map.new()
+    let cur_func: Option<u32> = .None
+    let cur_calls: Vec<u32> = []
+    let cur_refs: Vec<u32> = []
+
+    let it = spirv_decode.instructions(words)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == spirv_decode.Op.CAPABILITY && w.len() == 2u64 {
+            capabilities.push(w[1])
+        } else if op == spirv_decode.Op.ENTRY_POINT {
+            if w.len() < 4u64 {
+                fail .InvalidInput { message: "malformed OpEntryPoint at word ${inst.at}" }
+            }
+            let model = w[1]
+            let eid = w[2]
+            if eid == 0u32 || eid >= bound {
+                fail .InvalidInput { message: "OpEntryPoint target ID $eid out of bound $bound" }
+            }
+            let str_words = try { spirv_decode.string_end(w[3..])? } catch {
+                e => fail map_spirv_decode_err(e)
+            }
+            let ename = try { spirv_decode.decode_string(w[3..])? } catch {
+                e => fail map_spirv_decode_err(e)
+            }
+            let iface_start = 3u64 + str_words
+            let iface: Vec<u32> = Vec.with_capacity(w.len() - iface_start)
+            for k in iface_start..w.len() {
+                iface.push(w[k])
+            }
+            raw_entries.push(RawEntry {
+                exec_model: model
+                entry_id: eid
+                name: ename
+                interface_ids: iface
+                local_size: .None
+                local_size_ids: .None
+            })
+        } else if op == spirv_decode.Op.EXECUTION_MODE && w.len() >= 3u64 {
+            if w[2] == spirv_decode.ExecutionMode.LOCAL_SIZE {
+                if w.len() != 6u64 {
+                    fail .InvalidInput { message: "malformed OpExecutionMode LocalSize at word ${inst.at}" }
+                }
+                for ei in 0u64..raw_entries.len() {
+                    if raw_entries[ei].entry_id == w[1] {
+                        raw_entries[ei].local_size = .Some([w[3], w[4], w[5]])
+                    }
+                }
+            }
+        } else if op == spirv_decode.Op.EXECUTION_MODE_ID && w.len() >= 3u64 {
+            if w[2] == spirv_decode.ExecutionMode.LOCAL_SIZE_ID {
+                if w.len() != 6u64 {
+                    fail .InvalidInput { message: "malformed OpExecutionModeId LocalSizeId at word ${inst.at}" }
+                }
+                for ei in 0u64..raw_entries.len() {
+                    if raw_entries[ei].entry_id == w[1] {
+                        raw_entries[ei].local_size_ids = .Some([w[3], w[4], w[5]])
+                    }
+                }
+            }
+        } else if op == spirv_decode.Op.NAME && w.len() >= 3u64 {
+            if (try spirv_decode.decode_string(w[2..])) is .Ok(dname) {
+                names.insert(w[1], dname)
+            }
+        } else if op == spirv_decode.Op.DECORATE && w.len() >= 3u64 {
+            let target = w[1]
+            let deco = w[2]
+            if deco == spirv_decode.Decoration.SPEC_ID && w.len() == 4u64 {
+                spec_ids.insert(target, w[3])
+            } else if deco == spirv_decode.Decoration.DESCRIPTOR_SET && w.len() == 4u64 {
+                sets.insert(target, w[3])
+            } else if deco == spirv_decode.Decoration.BINDING && w.len() == 4u64 {
+                bindings_map.insert(target, w[3])
+            } else if deco == spirv_decode.Decoration.LOCATION && w.len() == 4u64 {
+                locations.insert(target, w[3])
+            } else if deco == spirv_decode.Decoration.COMPONENT && w.len() == 4u64 {
+                components.insert(target, w[3])
+            } else if deco == spirv_decode.Decoration.BUILT_IN && w.len() == 4u64 {
+                built_ins.insert(target, w[3])
+                if w[3] == spirv_decode.BuiltIn.WORKGROUP_SIZE {
+                    wg_builtin_id = .Some(target)
+                }
+            } else if deco == spirv_decode.Decoration.ARRAY_STRIDE && w.len() == 4u64 {
+                array_strides.insert(target, w[3])
+            } else if deco == spirv_decode.Decoration.BUFFER_BLOCK {
+                let _ = buffer_blocks.insert(target)
+            } else if deco == spirv_decode.Decoration.NON_WRITABLE {
+                let _ = non_writable.insert(target)
+            } else if deco == spirv_decode.Decoration.NON_READABLE {
+                let _ = non_readable.insert(target)
+            }
+        } else if op == spirv_decode.Op.MEMBER_DECORATE && w.len() >= 4u64 {
+            let pair = pack_id_pair(w[1], w[2])
+            let deco = w[3]
+            if deco == spirv_decode.Decoration.OFFSET && w.len() == 5u64 {
+                member_offsets.insert(pair, w[4])
+            } else if deco == spirv_decode.Decoration.MATRIX_STRIDE && w.len() == 5u64 {
+                matrix_strides.insert(pair, w[4])
+            } else if deco == spirv_decode.Decoration.ROW_MAJOR {
+                let _ = row_major_members.insert(pair)
+            }
+        } else if op == spirv_decode.Op.TYPE_BOOL && w.len() == 2u64 {
+            types.insert(w[1], .Bool)
+        } else if op == spirv_decode.Op.TYPE_INT && w.len() == 4u64 {
+            types.insert(w[1], .Int { width: w[2], signed: w[3] != 0u32 })
+        } else if op == spirv_decode.Op.TYPE_FLOAT && w.len() == 3u64 {
+            types.insert(w[1], .Float { width: w[2] })
+        } else if op == spirv_decode.Op.TYPE_VECTOR && w.len() == 4u64 {
+            types.insert(w[1], .Vector { elem: w[2], count: w[3] })
+        } else if op == spirv_decode.Op.TYPE_MATRIX && w.len() == 4u64 {
+            types.insert(w[1], .Matrix { col: w[2], count: w[3] })
+        } else if op == spirv_decode.Op.TYPE_IMAGE && w.len() >= 8u64 {
+            types.insert(w[1], .Image { dim: w[3], sampled: w[7] })
+        } else if op == spirv_decode.Op.TYPE_SAMPLER && w.len() == 2u64 {
+            types.insert(w[1], .Sampler)
+        } else if op == spirv_decode.Op.TYPE_SAMPLED_IMAGE && w.len() == 3u64 {
+            types.insert(w[1], .SampledImage)
+        } else if op == spirv_decode.Op.TYPE_ARRAY && w.len() == 4u64 {
+            types.insert(w[1], .Array { elem: w[2], len_id: w[3] })
+        } else if op == spirv_decode.Op.TYPE_RUNTIME_ARRAY && w.len() == 3u64 {
+            types.insert(w[1], .RuntimeArray { elem: w[2] })
+        } else if op == spirv_decode.Op.TYPE_STRUCT && w.len() >= 2u64 {
+            let mems: Vec<u32> = Vec.with_capacity(w.len() - 2u64)
+            for k in 2u64..w.len() {
+                mems.push(w[k])
+            }
+            types.insert(w[1], .Struct { members: mems })
+        } else if op == spirv_decode.Op.TYPE_POINTER && w.len() == 4u64 {
+            types.insert(w[1], .Pointer { storage_class: w[2], pointee: w[3] })
+        } else if op == spirv_decode.Op.CONSTANT && w.len() == 4u64 {
+            if types.get_view(w[1]) is .Some(.Int { width, .. }) && width == 32u32 {
+                scalar_u32.insert(w[2], w[3])
+            }
+        } else if op == spirv_decode.Op.CONSTANT_NULL && w.len() == 3u64 {
+            if types.get_view(w[1]) is .Some(.Int { width, .. }) && width == 32u32 {
+                scalar_u32.insert(w[2], 0u32)
+            }
+        } else if op == spirv_decode.Op.CONSTANT_COMPOSITE && w.len() == 6u64 {
+            comp3.insert(w[2], [w[3], w[4], w[5]])
+        } else if (op == spirv_decode.Op.SPEC_CONSTANT_TRUE || op == spirv_decode.Op.SPEC_CONSTANT_FALSE) && w.len() == 3u64 {
+            let val = op == spirv_decode.Op.SPEC_CONSTANT_TRUE
+            let dname = names.lookup(w[2]) ?? ""
+            spec_consts.push(SpecConstantInfo {
+                result_id: w[2]
+                spec_id: refl_lookup_u32(spec_ids, w[2])
+                type_id: w[1]
+                name: dname
+                kind: .Bool
+                default_value: .Bool(val)
+            })
+        } else if op == spirv_decode.Op.SPEC_CONSTANT && w.len() >= 4u64 {
+            let kind = classify_spec_kind(w[1], types)
+            let dname = names.lookup(w[2]) ?? ""
+            let dval: SpecConstantValue = if w.len() == 4u64 {
+                if types.get_view(w[1]) is .Some(.Int { width, .. }) && width == 32u32 {
+                    scalar_u32.insert(w[2], w[3])
+                }
+                .Bits32(w[3])
+            } else if w.len() == 5u64 {
+                .Bits64 { lo: w[3], hi: w[4] }
+            } else {
+                .Unknown
+            }
+            spec_consts.push(SpecConstantInfo {
+                result_id: w[2]
+                spec_id: refl_lookup_u32(spec_ids, w[2])
+                type_id: w[1]
+                name: dname
+                kind
+                default_value: dval
+            })
+        } else if op == spirv_decode.Op.SPEC_CONSTANT_COMPOSITE && w.len() >= 3u64 {
+            let elems: Vec<u32> = Vec.with_capacity(w.len() - 3u64)
+            for k in 3u64..w.len() {
+                elems.push(w[k])
+            }
+            if w.len() == 6u64 {
+                comp3.insert(w[2], [w[3], w[4], w[5]])
+            }
+            let dname = names.lookup(w[2]) ?? ""
+            spec_consts.push(SpecConstantInfo {
+                result_id: w[2]
+                spec_id: refl_lookup_u32(spec_ids, w[2])
+                type_id: w[1]
+                name: dname
+                kind: .Composite
+                default_value: .Composite(elems)
+            })
+        } else if op == spirv_decode.Op.SPEC_CONSTANT_OP && w.len() >= 4u64 {
+            let dname = names.lookup(w[2]) ?? ""
+            spec_consts.push(SpecConstantInfo {
+                result_id: w[2]
+                spec_id: refl_lookup_u32(spec_ids, w[2])
+                type_id: w[1]
+                name: dname
+                kind: .Op
+                default_value: .Op { opcode: w[3] }
+            })
+        } else if op == spirv_decode.Op.VARIABLE && w.len() >= 4u64 && cur_func.is_none() {
+            let g = RawGlobal { id: w[2], ptr_ty: w[1], storage_class: w[3] }
+            globals.push(g)
+            global_by_id.insert(g.id, g)
+        } else if op == spirv_decode.Op.FUNCTION && w.len() == 5u64 {
+            cur_func = .Some(w[2])
+            cur_calls = []
+            cur_refs = []
+        } else if op == spirv_decode.Op.FUNCTION_END {
+            if cur_func is .Some(fid) {
+                func_calls.insert(fid, move cur_calls)
+                func_globals.insert(fid, move cur_refs)
+                cur_calls = []
+                cur_refs = []
+                cur_func = .None
+            }
+        } else if cur_func.is_some() {
+            if op == spirv_decode.Op.FUNCTION_CALL && w.len() >= 4u64 {
+                cur_calls.push(w[3])
+            }
+            for k in 1u64..w.len() {
+                let candidate = w[k]
+                if global_by_id.contains(candidate) {
+                    cur_refs.push(candidate)
+                }
+            }
+        }
+    }
+
+    sort_spec_consts(mut spec_consts)
+    let multi_entry = raw_entries.len() > 1u64
+    let entry_points: Vec<EntryPointInfo> = Vec.with_capacity(raw_entries.len())
+
+    let wg_resolved: Option<[u32; 3]> = match wg_builtin_id {
+        .Some(wid) => match comp3.get_view(wid) {
+            .Some(ids) => {
+                match (refl_lookup_u32(scalar_u32, ids[0]), refl_lookup_u32(scalar_u32, ids[1]), refl_lookup_u32(scalar_u32, ids[2])) {
+                    (.Some(x), .Some(y), .Some(z)) => .Some([x, y, z])
+                    _ => .None
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+
+    for ei in 0u64..raw_entries.len() {
+        let re = raw_entries[ei]
+        let model = ExecutionModel.from_raw(re.exec_model)
+        let stage = model.to_shader_stage()
+        let msl_name = spirv_msl.sanitize_entry_point(re.name)
+        let renamed_from_main = re.name == "main"
+        let rename_note: Option<str> = if renamed_from_main {
+            .Some("MSL reserves 'main'; renamed entry point 'main' -> 'main0'")
+        } else if msl_name != re.name {
+            .Some("sanitized entry point '${re.name}' -> '$msl_name'")
+        } else {
+            .None
+        }
+
+        let (ls_opt, ls_src): (Option<[u32; 3]>, LocalSizeSource) = if re.local_size_ids is .Some(ids) {
+            let res: Option<[u32; 3]> = match (
+                refl_lookup_u32(scalar_u32, ids[0]),
+                refl_lookup_u32(scalar_u32, ids[1]),
+                refl_lookup_u32(scalar_u32, ids[2]),
+            ) {
+                (.Some(x), .Some(y), .Some(z)) => .Some([x, y, z])
+                _ => .None
+            }
+            (res, .Ids { ids, resolved: res })
+        } else if re.local_size is .Some(lit) {
+            (.Some(lit), .Literal(lit))
+        } else if wg_builtin_id is .Some(wid) && model == .GLCompute {
+            (wg_resolved, .WorkgroupSizeBuiltIn { id: wid, resolved: wg_resolved })
+        } else {
+            (.None, .None)
+        }
+
+        let reachable = collect_reachable_globals(re.entry_id, func_calls, func_globals)
+        let ep_bindings: Vec<DescriptorBinding> = []
+        let push_size: u32 = 0u32
+
+        for gi in 0u64..globals.len() {
+            let g = globals[gi]
+            let is_used = reachable.contains(g.id)
+            if multi_entry && !is_used {
+                continue
+            }
+            let pointee: u32 = match types.get_view(g.ptr_ty) {
+                .Some(.Pointer { pointee: pt, .. }) => pt
+                _ => continue
+            }
+            if g.storage_class == spirv_decode.StorageClass.PUSH_CONSTANT {
+                if refl_type_size(
+                    pointee,
+                    types,
+                    scalar_u32,
+                    array_strides,
+                    member_offsets,
+                    matrix_strides,
+                    row_major_members,
+                    .None,
+                    0u32,
+                ) is .Some(sz) {
+                    if sz > push_size {
+                        push_size = sz
+                    }
+                }
+                continue
+            }
+            if classify_descriptor_var(
+                g.storage_class,
+                pointee,
+                types,
+                scalar_u32,
+                buffer_blocks,
+            ) is .Some((dt, count, is_rta, inner_ty)) {
+                let bsz: Option<u32> = if dt.uses_buffer() {
+                    refl_type_size(
+                        inner_ty,
+                        types,
+                        scalar_u32,
+                        array_strides,
+                        member_offsets,
+                        matrix_strides,
+                        row_major_members,
+                        .None,
+                        0u32,
+                    )
+                } else {
+                    .None
+                }
+                ep_bindings.push(DescriptorBinding {
+                    var_id: g.id
+                    set: refl_lookup_u32(sets, g.id) ?? 0u32
+                    binding: refl_lookup_u32(bindings_map, g.id) ?? 0u32
+                    descriptor_type: dt
+                    count
+                    is_runtime_array: is_rta
+                    non_writable: non_writable.contains(g.id)
+                    non_readable: non_readable.contains(g.id)
+                    block_size: bsz
+                    used: is_used
+                    name: names.lookup(g.id) ?? "v_${g.id}"
+                })
+            }
+        }
+        sort_descriptor_bindings(mut ep_bindings)
+
+        let inputs: Vec<InterfaceVariable> = []
+        let outputs: Vec<InterfaceVariable> = []
+        let seen_iface: Set<u32> = Set.new()
+        for ii in 0u64..re.interface_ids.len() {
+            let vid = re.interface_ids[ii]
+            if !seen_iface.insert(vid) {
+                continue
+            }
+            let .Some(g) = global_by_id.lookup(vid) else { continue }
+            if g.storage_class != spirv_decode.StorageClass.INPUT
+                && g.storage_class != spirv_decode.StorageClass.OUTPUT
+            {
+                continue
+            }
+            let pointee: u32 = match types.get_view(g.ptr_ty) {
+                .Some(.Pointer { pointee: pt, .. }) => pt
+                _ => g.ptr_ty
+            }
+            let is_out = g.storage_class == spirv_decode.StorageClass.OUTPUT
+            let iv = InterfaceVariable {
+                var_id: vid
+                name: names.lookup(vid) ?? "v_$vid"
+                location: refl_lookup_u32(locations, vid)
+                component: refl_lookup_u32(components, vid) ?? 0u32
+                built_in: refl_lookup_u32(built_ins, vid)
+                is_output: is_out
+                type_id: pointee
+            }
+            if is_out {
+                outputs.push(iv)
+            } else {
+                inputs.push(iv)
+            }
+        }
+        sort_interface_vars(mut inputs)
+        sort_interface_vars(mut outputs)
+
+        let in_locs = unique_sorted_locations(inputs)
+        let out_locs = unique_sorted_locations(outputs)
+
+        entry_points.push(EntryPointInfo {
+            name: re.name.clone()
+            msl_name
+            renamed_from_main
+            rename_note
+            entry_id: re.entry_id
+            execution_model: model
+            stage
+            local_size: ls_opt
+            local_size_source: ls_src
+            bindings: ep_bindings
+            push_constant_size: push_size
+            inputs
+            outputs
+            input_locations: in_locs
+            output_locations: out_locs
+            spec_constants: spec_consts.clone()
+        })
+    }
+
+    ModuleReflection {
+        version_major: ver_maj
+        version_minor: ver_min
+        generator_magic
+        bound
+        capabilities
+        entry_points
+        spec_constants: spec_consts
+    }
+}
+
+/// Reflect all entry points declared in a host-endian SPIR-V word stream.
+pub fn reflect_spirv(words: [u32]) -> Vec<EntryPointInfo> fails { VulkanShaderHubError } {
+    reflect_module(words)?.entry_points
+}
+
+/// Decode little- or big-endian SPIR-V bytes and reflect all declared entry points.
+pub fn reflect_spirv_bytes(bytes: [u8]) -> Vec<EntryPointInfo> fails { VulkanShaderHubError } {
+    let stream = try { spirv_decode.words(bytes)? } catch {
+        e => fail map_spirv_decode_err(e)
+    }
+    reflect_spirv(stream)?
+}
+
+/// Reflect the single `OpEntryPoint` named `entry_point` in `words`.
+pub fn reflect_entry_point(words: [u32], entry_point: str) -> EntryPointInfo fails { VulkanShaderHubError } {
+    if entry_point.is_empty() {
+        fail .InvalidInput { message: "entry_point must not be empty" }
+    }
+    if shader_tools.has_nul_byte(entry_point) {
+        fail .InvalidInput { message: "entry_point must not contain NUL bytes" }
+    }
+    let module = reflect_module(words)?
+    for i in 0u64..module.entry_points.len() {
+        if module.entry_points[i].name == entry_point {
+            return module.entry_points[i].clone()
+        }
+    }
+    fail .InvalidInput { message: "SPIR-V entry point '$entry_point' not found" }
+}

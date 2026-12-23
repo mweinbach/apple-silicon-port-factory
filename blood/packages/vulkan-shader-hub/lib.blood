@@ -1,0 +1,785 @@
+/// Unified Vulkan shader compilation facade, shared error type, sealed cache-key
+/// derivation, and toolchain discovery helpers for `vulkan_shader_hub`.
+///
+/// Chains pure SPIR-V reflection -> specialization-constant patching ->
+/// `spirv_msl` -> `shader_cache` -> `shader_tools` / `shader_hub` `.metallib`
+/// compilation while strictly preserving `shader_hub.Producer.SpirvMsl` and
+/// isolating cache entries across distinct specialization constants and binding plans.
+namespace vulkan_shader_hub
+
+/// Monotonic schema version mixed into sealed `vulkan_shader_hub` cache keys.
+pub const VULKAN_SHADER_HUB_API_VERSION: u32 = 1u32
+
+/// Domain separator for sealed `vulkan_shader_hub` cache keys.
+priv const VK_HUB_CACHE_DOMAIN: str = "port-factory/vulkan-shader-hub/v1"
+
+// ---------------------------------------------------------------------------
+// Error type & mapping helpers
+// ---------------------------------------------------------------------------
+
+/// Typed, recoverable error returned by `vulkan_shader_hub` operations.
+@derive(Eq, Show)
+pub enum VulkanShaderHubError {
+    InvalidInput { message: str }
+    Unsupported { message: str }
+    SlotCollision { resource: str, slot: u32, message: str }
+    SlotOverflow { resource: str, requested: u32, limit: u32, message: str }
+    CacheHeaderMismatch { field: str, message: str }
+    CacheCorrupt { message: str }
+    CacheTooLarge { size: u64, limit: u64, message: str }
+    ToolchainUnavailable { message: str }
+    CompileFailed { tool: str, exit_code: i32, stderr: str }
+    CacheError { message: str }
+    IoError { message: str }
+}
+
+/// Format `e` as a concise diagnostic string.
+pub fn VulkanShaderHubError.message(e: VulkanShaderHubError) -> str {
+    match e {
+        .InvalidInput { message } => "invalid input: $message"
+        .Unsupported { message } => "unsupported: $message"
+        .SlotCollision { message, .. } => "slot collision: $message"
+        .SlotOverflow { message, .. } => "slot overflow: $message"
+        .CacheHeaderMismatch { message, .. } => "cache header mismatch: $message"
+        .CacheCorrupt { message } => "corrupt cache: $message"
+        .CacheTooLarge { message, .. } => "cache too large: $message"
+        .ToolchainUnavailable { message } => "toolchain unavailable: $message"
+        .CompileFailed { tool, exit_code, stderr } => {
+            if stderr.is_empty() {
+                "$tool failed with exit code $exit_code"
+            } else {
+                "$tool failed with exit code $exit_code: $stderr"
+            }
+        }
+        .CacheError { message } => "cache error: $message"
+        .IoError { message } => "I/O error: $message"
+    }
+}
+
+/// True when `e` represents an unsupported (rather than malformed) construct.
+pub fn VulkanShaderHubError.is_unsupported(e: VulkanShaderHubError) -> bool {
+    e is .Unsupported { .. }
+}
+
+/// True when `e` represents malformed or invalid caller input.
+pub fn VulkanShaderHubError.is_invalid(e: VulkanShaderHubError) -> bool {
+    e is .InvalidInput { .. }
+}
+
+priv fn map_spirv_decode_err(err: spirv_decode.SpirvError) -> VulkanShaderHubError {
+    if err.is_unsupported() {
+        .Unsupported { message: std.text.show(err) }
+    } else {
+        .InvalidInput { message: std.text.show(err) }
+    }
+}
+
+priv fn map_spirv_msl_err(err: spirv_msl.SpirvMslError) -> VulkanShaderHubError {
+    if err.is_unsupported() {
+        .Unsupported { message: err.message() }
+    } else {
+        .InvalidInput { message: err.message() }
+    }
+}
+
+priv fn map_hub_err(err: shader_hub.HubError) -> VulkanShaderHubError {
+    match err {
+        .InvalidInput { message } => .InvalidInput { message: message.clone() }
+        .UnsupportedFormat { message, .. } => .Unsupported { message: message.clone() }
+        .UnsupportedShader { message, .. } => .Unsupported { message: message.clone() }
+        .ToolchainUnavailable { message } => .ToolchainUnavailable { message: message.clone() }
+        .CompileFailed { tool, exit_code, stderr } => .CompileFailed {
+            tool: tool.clone()
+            exit_code
+            stderr: stderr.clone()
+        }
+        .CacheError { message } => .CacheError { message: message.clone() }
+        .IoError { message } => .IoError { message: message.clone() }
+    }
+}
+
+priv fn map_tool_err(err: shader_tools.ToolError) -> VulkanShaderHubError {
+    match err {
+        .InvalidInput { message } => .InvalidInput { message: message.clone() }
+        .Unsupported { message } => .Unsupported { message: message.clone() }
+        .ToolchainUnavailable { message } => .ToolchainUnavailable { message: message.clone() }
+        .CompileFailed { tool, exit_code, stderr } => .CompileFailed {
+            tool: tool.clone()
+            exit_code
+            stderr: stderr.clone()
+        }
+        .NotFound { message } => .ToolchainUnavailable { message: message.clone() }
+        .Io { message } => .IoError { message: message.clone() }
+        .Process { message } => .IoError { message: message.clone() }
+        .Compression { message } => .InvalidInput { message: message.clone() }
+        .Dxbc { error } => .InvalidInput { message: error.message() }
+    }
+}
+
+priv fn map_cache_err(err: shader_cache.CacheError) -> VulkanShaderHubError {
+    .CacheError { message: err.message() }
+}
+
+// ---------------------------------------------------------------------------
+// Shared internal SPIR-V helpers
+// ---------------------------------------------------------------------------
+
+/// Strictly validate a host-endian SPIR-V 1.0-1.6 word stream's header and framing.
+priv fn validate_spirv_words(words: [u32]) fails { VulkanShaderHubError } {
+    try { spirv_decode.check_framing(words)? } catch {
+        e => fail map_spirv_decode_err(e)
+    }
+    let ver = words[1]
+    let ver_maj = (ver >> 16) & 0xFFu32
+    let ver_min = (ver >> 8) & 0xFFu32
+    if ver_maj != 1u32 || ver_min > 6u32 || (ver & 0xFF00_00FFu32) != 0u32 {
+        fail .Unsupported { message: "unsupported SPIR-V version $ver_maj.$ver_min" }
+    }
+    if words[4] != 0u32 {
+        fail .InvalidInput { message: "non-zero SPIR-V header schema ${words[4]}" }
+    }
+}
+
+priv fn copy_u32_slice(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Convert a little- or big-endian SPIR-V byte slice into validated host-endian `u32` words.
+pub fn decode_spirv_words(bytes: [u8]) -> Vec<u32> fails { VulkanShaderHubError } {
+    let stream = try { spirv_decode.words(bytes)? } catch {
+        e => fail map_spirv_decode_err(e)
+    }
+    validate_spirv_words(stream)?
+    stream
+}
+
+// ---------------------------------------------------------------------------
+// Toolchain discovery (reusing `shader_hub` symlink-safe `metallib -> air-lld` logic)
+// ---------------------------------------------------------------------------
+
+/// Discover Apple's `metal` and `metallib` tools for macOS.
+/// Delegates directly to `shader_hub.discover_toolchain_for(.MacOs)` so Apple's
+/// `metallib -> air-lld` multi-call symlink retains its original `argv[0]`.
+pub fn discover_toolchain() -> shader_tools.MetalToolchain needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VulkanShaderHubError } {
+    discover_toolchain_for(.MacOs)?
+}
+
+/// Discover Apple's `metal` and `metallib` tools for an explicit Apple SDK.
+pub fn discover_toolchain_for(
+    sdk: shader_tools.MetalSdk,
+) -> shader_tools.MetalToolchain needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VulkanShaderHubError } {
+    try { shader_hub.discover_toolchain_for(sdk)? } catch {
+        e => fail map_hub_err(e)
+    }
+}
+
+/// Probe `toolchain`'s normalized, path-independent version fingerprint via `shader_hub`.
+pub fn probe_toolchain_fingerprint(
+    toolchain: shader_tools.MetalToolchain,
+) -> str needs { std.sys.Process } fails { VulkanShaderHubError } {
+    try { shader_hub.probe_toolchain_fingerprint(toolchain)? } catch {
+        e => fail map_hub_err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compilation options, results, and sealed cache keys
+// ---------------------------------------------------------------------------
+
+/// Target and compilation knobs for `translate_vulkan_shader` and
+/// `translate_and_compile_with_options`.
+@derive(Eq, Show)
+pub struct VulkanCompileOptions {
+    pub sdk: shader_tools.MetalSdk = .MacOs
+    pub msl_std: shader_tools.MetalStd = .Metal4_0
+    pub min_os_version: Option<str> = .None
+    pub fast_math: bool = false
+    pub preserve_invariance: bool = true
+    pub debug_info: bool = false
+    pub flip_vertex_y: bool = false
+    pub clamp_vertex_depth: bool = false
+    pub extra_warnings: bool = false
+    pub defines: Vec<shader_tools.MacroDefine> = []
+    /// Optional parent directory for scoped compiler scratch files (excluded from cache keys).
+    pub temp_dir: Option<str> = .None
+}
+
+/// Construct safe-math macOS Metal 4.0 defaults.
+pub fn VulkanCompileOptions.default() -> VulkanCompileOptions {
+    VulkanCompileOptions {}
+}
+
+/// Output of pure `translate_vulkan_shader` (reflection + spec-const patch + MSL).
+@derive(Eq, Show)
+pub struct TranslatedVulkanShader {
+    pub source_hash: shader_types.Hash128
+    pub patched_hash: shader_types.Hash128
+    pub producer: shader_hub.Producer
+    pub format: shader_hub.ShaderInputFormat
+    pub stage: shader_types.ShaderStage
+    pub spirv_entry_point: str
+    pub msl_entry_point: str
+    pub workgroup_size: [u32; 3]
+    pub reflection: EntryPointInfo
+    pub patched_spec_constants: Vec<PatchedSpecConstant>
+    pub patched_words: Vec<u32>
+    pub msl: str
+    pub translation: spirv_msl.MslTranslation
+}
+
+/// Output of `translate_and_compile` and its `with_options` / `with_fingerprint` variants.
+@derive(Eq, Show)
+pub struct CompiledVulkanShader {
+    pub key: shader_types.Hash128
+    pub source_hash: shader_types.Hash128
+    pub patched_hash: shader_types.Hash128
+    pub producer: shader_hub.Producer
+    pub format: shader_hub.ShaderInputFormat
+    pub stage: shader_types.ShaderStage
+    pub spirv_entry_point: str
+    pub msl_entry_point: str
+    pub workgroup_size: [u32; 3]
+    pub reflection: EntryPointInfo
+    pub patched_spec_constants: Vec<PatchedSpecConstant>
+    /// Populated on fresh compilation misses; `.None` on `shader_cache` hits.
+    pub msl: Option<str>
+    pub metallib: Vec<u8>
+    pub cache_hit: bool
+    pub toolchain_fingerprint: str
+}
+
+/// Convert a `CompiledVulkanShader` into a `PipelineCacheEntry` for `PipelineCacheStore`.
+pub fn CompiledVulkanShader.to_pipeline_cache_entry(c: CompiledVulkanShader) -> PipelineCacheEntry {
+    PipelineCacheEntry {
+        key: c.key
+        producer: c.producer
+        stage: c.stage
+        entry_point: c.msl_entry_point.clone()
+        msl: c.msl.clone()
+        metallib: c.metallib.clone()
+    }
+}
+
+priv fn bool_u32(v: bool) -> u32 {
+    if v { 1u32 } else { 0u32 }
+}
+
+priv fn to_hub_probe_request(opts: VulkanCompileOptions) -> shader_hub.ShaderRequest {
+    let req = shader_hub.ShaderRequest.new([0u8])
+    req.sdk = opts.sdk
+    req.msl_std = opts.msl_std
+    req.min_os_version = opts.min_os_version.clone()
+    req.fast_math = opts.fast_math
+    req.preserve_invariance = opts.preserve_invariance
+    req.debug_info = opts.debug_info
+    req.extra_warnings = opts.extra_warnings
+    req.defines = opts.defines.clone()
+    req
+}
+
+priv fn resolve_tool_options(
+    opts: VulkanCompileOptions,
+) -> (shader_tools.CompileOptions, str) fails { VulkanShaderHubError } {
+    let probe = to_hub_probe_request(opts)
+    let tool_opts = try { shader_hub.build_tool_compile_options(probe)? } catch {
+        e => fail map_hub_err(e)
+    }
+    let min_os = tool_opts.min_os_version.clone()
+    (tool_opts, min_os)
+}
+
+priv fn resolve_temp_dir(explicit: Option<str>) -> str needs { std.sys.Env } fails { VulkanShaderHubError } {
+    match explicit {
+        .Some(d) => {
+            if d.is_empty() || shader_tools.has_nul_byte(d) {
+                fail .InvalidInput { message: "temp_dir must be non-empty and contain no NUL bytes" }
+            }
+            d.clone()
+        }
+        .None => std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    }
+}
+
+priv struct PreparedStage {
+    source_hash: shader_types.Hash128
+    patched_hash: shader_types.Hash128
+    reflection: EntryPointInfo
+    workgroup_size: [u32; 3]
+    patch: SpecPatchResult
+    msl_opts: spirv_msl.TranslateOptions
+    tool_opts: shader_tools.CompileOptions
+    min_os: str
+    spec_info: SpecializationInfo
+}
+
+priv fn check_plan_covers_entry(
+    plan: VulkanBindingPlan,
+    ep: EntryPointInfo,
+) fails { VulkanShaderHubError } {
+    if ep.push_constant_size > 0u32 && plan.push_constant_size < ep.push_constant_size {
+        fail .InvalidInput {
+            message: "VulkanBindingPlan push_constant_size (${plan.push_constant_size}) is smaller than shader '${ep.name}' push constant block (${ep.push_constant_size} bytes)"
+        }
+    }
+    for i in 0u64..ep.bindings.len() {
+        let b = ep.bindings[i]
+        if !b.used {
+            continue
+        }
+        let .Some(pb) = plan.find(b.set, b.binding) else {
+            fail .InvalidInput {
+                message: "VulkanBindingPlan is missing descriptor (set=${b.set}, binding=${b.binding}) used by entry point '${ep.name}'"
+            }
+        }
+        if !pb.descriptor_type.compatible_with_spirv(b.descriptor_type) {
+            fail .InvalidInput {
+                message: "VulkanBindingPlan descriptor type mismatch at (set=${b.set}, binding=${b.binding}): plan has ${pb.descriptor_type.to_vk()}, shader expects ${b.descriptor_type.to_vk()}"
+            }
+        }
+        if !b.is_runtime_array && pb.count < b.count {
+            fail .InvalidInput {
+                message: "VulkanBindingPlan descriptor count at (set=${b.set}, binding=${b.binding}) is ${pb.count}, shader needs ${b.count}"
+            }
+        }
+    }
+}
+
+priv fn prepare_vulkan_stage(
+    spirv_words: [u32],
+    entry_point: str,
+    spec_info: Option<SpecializationInfo>,
+    layout_plan: Option<VulkanBindingPlan>,
+    opts: VulkanCompileOptions,
+) -> PreparedStage fails { VulkanShaderHubError } {
+    // 1. Reflect source SPIR-V entry point (validates header, framing, and stage).
+    let ep = reflect_entry_point(spirv_words, entry_point)?
+    if ep.stage != .Vertex && ep.stage != .Fragment && ep.stage != .Compute {
+        fail .Unsupported {
+            message: "entry point '${ep.name}' uses unsupported stage '${ep.stage.as_str()}' (spirv_msl supports vertex, fragment, compute)"
+        }
+    }
+    let source_bytes = spirv_decode.encode_words_le(spirv_words)
+    let source_hash = shader_types.hash128(source_bytes)
+
+    // 2. Patch specialization constants (bounds-checked, bit-exact).
+    let si = match spec_info {
+        .Some(s) => s.clone()
+        .None => SpecializationInfo.empty()
+    }
+    let patch = apply_spec_constants_detailed(spirv_words, si.entries, si.data)?
+    let patched_bytes = spirv_decode.encode_words_le(patch.words)
+    let patched_hash = shader_types.hash128(patched_bytes)
+
+    // Update reflected workgroup size if LocalSizeId / WorkgroupSize depended on spec constants.
+    let patched_ep = reflect_entry_point(patch.words, entry_point)?
+    let final_reflection = ep.clone()
+    if patched_ep.local_size.is_some() {
+        final_reflection.local_size = patched_ep.local_size
+    }
+    let wg: [u32; 3] = match final_reflection.local_size {
+        .Some(ls) => ls
+        .None => if ep.stage == .Compute { [1u32, 1u32, 1u32] } else { [0u32, 0u32, 0u32] }
+    }
+
+    // 3. Validate binding plan and derive `spirv_msl.TranslateOptions`.
+    let msl_opts = spirv_msl.TranslateOptions.default()
+    msl_opts.entry_point = .Some(entry_point.clone())
+    msl_opts.msl_version = shader_hub.metal_std_to_packed(opts.msl_std)
+    msl_opts.flip_vertex_y = opts.flip_vertex_y
+    msl_opts.clamp_vertex_depth = opts.clamp_vertex_depth
+    msl_opts.push_constant_buffer_index = PUSH_CONSTANT_BUFFER_INDEX
+
+    if layout_plan is .Some(plan) {
+        check_plan_covers_entry(plan, final_reflection)?
+        msl_opts.binding_map = plan.to_spirv_msl_binding_map()?
+        msl_opts.push_constant_buffer_index = plan.push_constant_buffer_index
+    }
+
+    let (tool_opts, min_os) = resolve_tool_options(opts)?
+    PreparedStage {
+        source_hash
+        patched_hash
+        reflection: final_reflection
+        workgroup_size: wg
+        patch
+        msl_opts
+        tool_opts
+        min_os
+        spec_info: si
+    }
+}
+
+priv fn compute_prepared_key(
+    prep: PreparedStage,
+    layout_plan: Option<VulkanBindingPlan>,
+    opts: VulkanCompileOptions,
+    toolchain_fingerprint: str,
+) -> shader_types.Hash128 fails { VulkanShaderHubError } {
+    if shader_tools.has_nul_byte(toolchain_fingerprint) {
+        fail .InvalidInput { message: "toolchain_fingerprint must not contain NUL bytes" }
+    }
+    let k = shader_types.KeyHasher.new(VK_HUB_CACHE_DOMAIN)
+    k.u32(VULKAN_SHADER_HUB_API_VERSION)
+    k.u32(shader_hub.Producer.SpirvMsl.tag().to_u32())
+    k.str(shader_hub.Producer.SpirvMsl.as_str())
+    k.hash128(prep.source_hash)
+    k.hash128(prep.patched_hash)
+    k.str(prep.reflection.name)
+    k.str(prep.reflection.msl_name)
+    prep.spec_info.hash_into(mut k)?
+    match layout_plan {
+        .None => k.u32(0u32)
+        .Some(plan) => {
+            k.u32(1u32)
+            plan.hash_into(mut k)
+        }
+    }
+    k.str(opts.sdk.sdk_name())
+    k.str(opts.msl_std.as_str())
+    k.str(prep.min_os)
+    k.u32(bool_u32(opts.fast_math))
+    k.u32(bool_u32(opts.preserve_invariance))
+    k.u32(bool_u32(opts.debug_info))
+    k.u32(bool_u32(opts.flip_vertex_y))
+    k.u32(bool_u32(opts.clamp_vertex_depth))
+    k.u32(bool_u32(opts.extra_warnings))
+    k.u32(opts.defines.len().to_u32())
+    for i in 0u64..opts.defines.len() {
+        let d = opts.defines[i]
+        k.str(d.name)
+        match d.value {
+            .None => k.u32(0u32)
+            .Some(v) => {
+                k.u32(1u32)
+                k.str(v)
+            }
+        }
+    }
+    k.str(toolchain_fingerprint)
+    k.finish()
+}
+
+/// Purely compute the 128-bit sealed cache key for a Vulkan SPIR-V compilation.
+/// Strictly isolates entries across distinct SPIR-V modules, entry points,
+/// specialization-constant values, binding plans, target options, and toolchains.
+pub fn compute_vulkan_shader_key(
+    spirv_words: [u32],
+    entry_point: str,
+    spec_info: Option<SpecializationInfo>,
+    layout_plan: Option<VulkanBindingPlan>,
+    opts: VulkanCompileOptions,
+    toolchain_fingerprint: str,
+) -> shader_types.Hash128 fails { VulkanShaderHubError } {
+    let prep = prepare_vulkan_stage(spirv_words, entry_point, spec_info, layout_plan, opts)?
+    compute_prepared_key(prep, layout_plan, opts, toolchain_fingerprint)?
+}
+
+/// Pure translation pass (zero OS effects): reflection -> specialization-constant
+/// patching -> `spirv_msl.translate`.
+pub fn translate_vulkan_shader(
+    spirv_words: [u32],
+    entry_point: str,
+    spec_info: Option<SpecializationInfo>,
+    layout_plan: Option<VulkanBindingPlan>,
+    opts: VulkanCompileOptions,
+) -> TranslatedVulkanShader fails { VulkanShaderHubError } {
+    let prep = prepare_vulkan_stage(spirv_words, entry_point, spec_info, layout_plan, opts)?
+    let translated = try { spirv_msl.translate(prep.patch.words, prep.msl_opts)? } catch {
+        e => fail map_spirv_msl_err(e)
+    }
+    if translated.stage != prep.reflection.stage {
+        fail .InvalidInput {
+            message: "spirv_msl stage mismatch: expected ${prep.reflection.stage.as_str()}, got ${translated.stage.as_str()}"
+        }
+    }
+    let wg: [u32; 3] = if translated.stage == .Compute {
+        [translated.workgroup_size.0, translated.workgroup_size.1, translated.workgroup_size.2]
+    } else {
+        prep.workgroup_size
+    }
+    TranslatedVulkanShader {
+        source_hash: prep.source_hash
+        patched_hash: prep.patched_hash
+        producer: .SpirvMsl
+        format: .Spirv
+        stage: translated.stage
+        spirv_entry_point: prep.reflection.name.clone()
+        msl_entry_point: translated.entry_point.clone()
+        workgroup_size: wg
+        reflection: prep.reflection
+        patched_spec_constants: prep.patch.patched
+        patched_words: prep.patch.words
+        msl: translated.msl.clone()
+        translation: translated
+    }
+}
+
+priv fn build_raw_reflection(t: spirv_msl.MslTranslation) -> shader_types.ShaderReflection {
+    let resources: Vec<shader_types.ResourceLocation> = Vec.with_capacity(t.bindings.len())
+    for i in 0u64..t.bindings.len() {
+        let b = t.bindings[i]
+        let rtype: shader_types.ResourceType = match b.kind {
+            .UniformBuffer => .Cbv
+            .StorageBuffer | .StorageTexture => .Uav
+            .Texture => .Srv
+            .Sampler => .Sampler
+        }
+        resources.push(shader_types.ResourceLocation {
+            resource_type: rtype
+            space: b.set
+            slot: b.binding
+            top_level_offset: b.msl_index
+            size_bytes: 0u64
+            name: b.name.clone()
+        })
+    }
+    let stage_info: shader_types.StageInfo = match t.stage {
+        .Compute => .Compute { threadgroup_size: [t.workgroup_size.0, t.workgroup_size.1, t.workgroup_size.2] }
+        .Vertex => {
+            let attrs: Vec<shader_types.VertexAttribute> = Vec.with_capacity(t.vertex_inputs.len())
+            for i in 0u64..t.vertex_inputs.len() {
+                let vi = t.vertex_inputs[i]
+                attrs.push(shader_types.VertexAttribute {
+                    name: vi.name.clone()
+                    attribute_index: (vi.location & 0xFFu32).to_u8()
+                })
+            }
+            .Vertex {
+                instance_id_index: -1i32
+                vertex_id_index: -1i32
+                vertex_output_size_in_bytes: 0u32
+                needs_draw_params: false
+                inputs: attrs
+            }
+        }
+        .Fragment => .Fragment {
+            num_render_targets: t.fragment_outputs.len().to_i32()
+            rt_index_int: 0u8
+            discards: false
+        }
+        _ => .None
+    }
+    shader_types.ShaderReflection {
+        stage: t.stage
+        function_name: t.entry_point.clone()
+        resources
+        needs_function_constants: false
+        function_constants: []
+        info: stage_info
+        json: shader_hub.SPIRV_MSL_REFLECTION_TAG
+    }
+}
+
+priv fn validate_cached_vulkan_shader(
+    cached: shader_types.CompiledShader,
+    expected_key: shader_types.Hash128,
+    expected_stage: shader_types.ShaderStage,
+    expected_msl_entry: str,
+) fails { VulkanShaderHubError } {
+    if cached.key != expected_key {
+        fail .CacheError {
+            message: "cached shader key mismatch: expected ${expected_key.to_hex()}, got ${cached.key.to_hex()}"
+        }
+    }
+    match shader_hub.producer_of_compiled(cached) {
+        .Some(.SpirvMsl) => {}
+        .Some(other) => {
+            fail .CacheError {
+                message: "cached shader producer mismatch: expected 'spirv-msl', got '${other.as_str()}'"
+            }
+        }
+        .None => {
+            fail .CacheError {
+                message: "cached shader carries foreign or unlabelled producer '${cached.producer.as_str()}'"
+            }
+        }
+    }
+    if cached.stage != expected_stage {
+        fail .CacheError {
+            message: "cached shader stage mismatch: expected ${expected_stage.as_str()}, got ${cached.stage.as_str()}"
+        }
+    }
+    if cached.function_name != expected_msl_entry {
+        fail .CacheError {
+            message: "cached shader entry mismatch: expected '$expected_msl_entry', got '${cached.function_name}'"
+        }
+    }
+    let info = try { shader_tools.parse_metallib(cached.metallib)? } catch {
+        e => fail .CacheError { message: "corrupt cached metallib: ${e.message()}" }
+    }
+    if info.find_function(expected_msl_entry).is_none() {
+        fail .CacheError {
+            message: "cached metallib does not export expected function '$expected_msl_entry'"
+        }
+    }
+    let _ = try { shader_types.verify_shader_library(cached)? } catch {
+        e => fail .CacheError { message: "cached metallib verification failed: ${e.message()}" }
+    }
+}
+
+/// Full Vulkan shader compilation pipeline with an explicit `toolchain_fingerprint`
+/// and optional `toolchain` (passing `.None` performs a verified cache-only lookup
+/// and fails with `ToolchainUnavailable` on miss without mutating `cache`).
+pub fn translate_and_compile_with_fingerprint(
+    spirv_words: [u32],
+    entry_point: str,
+    spec_info: Option<SpecializationInfo>,
+    layout_plan: Option<VulkanBindingPlan>,
+    opts: VulkanCompileOptions,
+    toolchain: Option<shader_tools.MetalToolchain>,
+    toolchain_fingerprint: str,
+    mut cache: shader_cache.ShaderCache,
+) -> CompiledVulkanShader needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VulkanShaderHubError } {
+    let prep = prepare_vulkan_stage(spirv_words, entry_point, spec_info, layout_plan, opts)?
+    let key = compute_prepared_key(prep, layout_plan, opts, toolchain_fingerprint)?
+
+    let cached_opt = try { cache.load(key)? } catch {
+        e => fail map_cache_err(e)
+    }
+    if cached_opt is .Some(cached) {
+        validate_cached_vulkan_shader(cached, key, prep.reflection.stage, prep.reflection.msl_name)?
+        let wg = cached.reflection.threadgroup_size() ?? prep.workgroup_size
+        return CompiledVulkanShader {
+            key
+            source_hash: prep.source_hash
+            patched_hash: prep.patched_hash
+            producer: .SpirvMsl
+            format: .Spirv
+            stage: cached.stage
+            spirv_entry_point: prep.reflection.name.clone()
+            msl_entry_point: cached.function_name
+            workgroup_size: wg
+            reflection: prep.reflection
+            patched_spec_constants: prep.patch.patched
+            msl: .None
+            metallib: cached.metallib
+            cache_hit: true
+            toolchain_fingerprint: toolchain_fingerprint.clone()
+        }
+    }
+
+    let .Some(tc) = toolchain else {
+        fail .ToolchainUnavailable {
+            message: "no Metal toolchain available to compile SPIR-V entry point '$entry_point'"
+        }
+    }
+
+    let translated = try { spirv_msl.translate(prep.patch.words, prep.msl_opts)? } catch {
+        e => fail map_spirv_msl_err(e)
+    }
+    if translated.stage != prep.reflection.stage {
+        fail .InvalidInput {
+            message: "spirv_msl stage mismatch: expected ${prep.reflection.stage.as_str()}, got ${translated.stage.as_str()}"
+        }
+    }
+    let temp_dir = resolve_temp_dir(opts.temp_dir)?
+    let msl_bytes: [u8] = translated.msl
+    let metallib = try {
+        shader_tools.compile_msl_to_metallib(tc, msl_bytes, prep.tool_opts, temp_dir)?
+    } catch {
+        e => fail map_tool_err(e)
+    }
+    let info = try { shader_tools.parse_metallib(metallib)? } catch {
+        e => fail .CompileFailed {
+            tool: "metallib"
+            exit_code: 0i32
+            stderr: "invalid MTLB output: ${e.message()}"
+        }
+    }
+    if info.find_function(translated.entry_point).is_none() {
+        fail .CompileFailed {
+            tool: "metallib"
+            exit_code: 0i32
+            stderr: "compiled MTLB missing expected function '${translated.entry_point}'"
+        }
+    }
+
+    let raw_refl = build_raw_reflection(translated)
+    let compiled = shader_types.CompiledShader {
+        producer: shader_hub.Producer.SpirvMsl.to_shader_producer()
+        native_bindings: .None
+        metallib: metallib.clone()
+        function_name: translated.entry_point.clone()
+        stage: translated.stage
+        reflection: raw_refl
+        key
+    }
+    let _ = try { shader_types.verify_shader_library(compiled)? } catch {
+        e => fail .CacheError { message: "compiled metallib verification failed: ${e.message()}" }
+    }
+    try { cache.store(move compiled)? } catch {
+        e => fail map_cache_err(e)
+    }
+
+    let wg: [u32; 3] = if translated.stage == .Compute {
+        [translated.workgroup_size.0, translated.workgroup_size.1, translated.workgroup_size.2]
+    } else {
+        prep.workgroup_size
+    }
+    CompiledVulkanShader {
+        key
+        source_hash: prep.source_hash
+        patched_hash: prep.patched_hash
+        producer: .SpirvMsl
+        format: .Spirv
+        stage: translated.stage
+        spirv_entry_point: prep.reflection.name.clone()
+        msl_entry_point: translated.entry_point
+        workgroup_size: wg
+        reflection: prep.reflection
+        patched_spec_constants: prep.patch.patched
+        msl: .Some(translated.msl)
+        metallib
+        cache_hit: false
+        toolchain_fingerprint: toolchain_fingerprint.clone()
+    }
+}
+
+/// Full Vulkan shader compilation pipeline with explicit `VulkanCompileOptions`.
+pub fn translate_and_compile_with_options(
+    spirv_words: [u32],
+    entry_point: str,
+    spec_info: Option<SpecializationInfo>,
+    layout_plan: Option<VulkanBindingPlan>,
+    opts: VulkanCompileOptions,
+    toolchain: shader_tools.MetalToolchain,
+    mut cache: shader_cache.ShaderCache,
+) -> CompiledVulkanShader needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VulkanShaderHubError } {
+    let fp = probe_toolchain_fingerprint(toolchain)?
+    translate_and_compile_with_fingerprint(
+        spirv_words,
+        entry_point,
+        spec_info,
+        layout_plan,
+        opts,
+        .Some(toolchain.clone()),
+        fp,
+        mut cache,
+    )?
+}
+
+/// Translate and compile a Vulkan SPIR-V entry point using safe-math Metal 4.0
+/// defaults, chaining reflection -> spec-constant patch -> `spirv_msl` ->
+/// `shader_cache` -> `shader_tools` / `shader_hub` `.metallib` compilation.
+pub fn translate_and_compile(
+    spirv_words: [u32],
+    entry_point: str,
+    spec_info: Option<SpecializationInfo>,
+    layout_plan: Option<VulkanBindingPlan>,
+    toolchain: shader_tools.MetalToolchain,
+    mut cache: shader_cache.ShaderCache,
+) -> CompiledVulkanShader needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VulkanShaderHubError } {
+    translate_and_compile_with_options(
+        spirv_words,
+        entry_point,
+        spec_info,
+        layout_plan,
+        VulkanCompileOptions.default(),
+        toolchain,
+        mut cache,
+    )?
+}

@@ -1,0 +1,1445 @@
+/// Unit and live Apple Metal offline compiler tests for `vulkan_shader_hub`.
+namespace vulkan_shader_hub
+
+// ---------------------------------------------------------------------------
+// Minimal SPIR-V 1.3 assembler helper for tests
+// ---------------------------------------------------------------------------
+
+priv struct TestSpvAsm {
+    words: Vec<u32>
+}
+
+priv fn TestSpvAsm.new() -> TestSpvAsm {
+    TestSpvAsm {
+        words: [
+            spirv_decode.SPIRV_MAGIC_LE,
+            0x0001_0300u32, // SPIR-V 1.3
+            0x0007_0001u32, // Khronos SPIR-V Tools Assembler
+            1u32,           // bound (incremented by id())
+            0u32,           // schema
+        ]
+    }
+}
+
+priv fn TestSpvAsm.id(mut a: TestSpvAsm) -> u32 {
+    let next = a.words[3]
+    a.words[3] = next + 1u32
+    next
+}
+
+priv fn TestSpvAsm.op(mut a: TestSpvAsm, opcode: u32, operands: [u32]) {
+    let wc = (operands.len() + 1u64).to_u32()
+    a.words.push((wc << 16) | (opcode & 0xFFFFu32))
+    for w in operands {
+        a.words.push(w)
+    }
+}
+
+priv fn TestSpvAsm.op_str(mut a: TestSpvAsm, opcode: u32, prefix: [u32], text: str, suffix: [u32]) {
+    let raw: [u8] = text
+    let sw = (raw.len() / 4u64) + 1u64
+    let wc = (1u64 + prefix.len() + sw + suffix.len()).to_u32()
+    a.words.push((wc << 16) | (opcode & 0xFFFFu32))
+    for w in prefix { a.words.push(w) }
+    for wi in 0u64..sw {
+        let base = wi * 4u64
+        let b0 = if base < raw.len() { raw[base].to_u32() } else { 0u32 }
+        let b1 = if base + 1u64 < raw.len() { raw[base + 1u64].to_u32() } else { 0u32 }
+        let b2 = if base + 2u64 < raw.len() { raw[base + 2u64].to_u32() } else { 0u32 }
+        let b3 = if base + 3u64 < raw.len() { raw[base + 3u64].to_u32() } else { 0u32 }
+        a.words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    for w in suffix { a.words.push(w) }
+}
+
+/// Build a SPIR-V 1.3 compute shader (`out[i] = in[i] * push.scale + (use_bias ? bias : 0.0)`)
+/// with `LocalSizeId(wg_x, 1, 1)` where `SpecId 0` is `bias` (`f32`, default `1.0`),
+/// `SpecId 1` is `wg_x` (`u32`, default `64`), and `SpecId 2` is `use_bias` (`bool`, default `true`).
+priv fn build_spec_compute_spv(entry_name: str) -> Vec<u32> {
+    let a = TestSpvAsm.new()
+    let t_void = a.id()
+    let t_fn = a.id()
+    let t_bool = a.id()
+    let t_f32 = a.id()
+    let t_u32 = a.id()
+    let t_uvec3 = a.id()
+    let t_rta = a.id()
+    let t_buf = a.id()
+    let t_push = a.id()
+    let p_buf = a.id()
+    let p_push = a.id()
+    let p_in_uvec3 = a.id()
+    let p_in_u32 = a.id()
+    let p_sb_f32 = a.id()
+    let p_pc_f32 = a.id()
+    let c_u0 = a.id()
+    let c_u1 = a.id()
+    let c_f0 = a.id()
+    let sc_bias = a.id()
+    let sc_wg_x = a.id()
+    let sc_use_bias = a.id()
+    let v_in = a.id()
+    let v_out = a.id()
+    let v_push = a.id()
+    let v_gid = a.id()
+    let f_main = a.id()
+    let lbl = a.id()
+    let gx_ptr = a.id()
+    let gx = a.id()
+    let in_ptr = a.id()
+    let in_val = a.id()
+    let sc_ptr = a.id()
+    let sc_val = a.id()
+    let mul = a.id()
+    let eff_bias = a.id()
+    let add = a.id()
+    let out_ptr = a.id()
+
+    a.op(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    a.op(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    a.op_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, f_main], entry_name, [v_gid])
+    a.op(spirv_decode.Op.EXECUTION_MODE_ID, [f_main, spirv_decode.ExecutionMode.LOCAL_SIZE_ID, sc_wg_x, c_u1, c_u1])
+
+    a.op_str(spirv_decode.Op.NAME, [t_buf], "FloatBuf", [])
+    a.op_str(spirv_decode.Op.MEMBER_NAME, [t_buf, 0u32], "data", [])
+    a.op_str(spirv_decode.Op.NAME, [t_push], "PushData", [])
+    a.op_str(spirv_decode.Op.MEMBER_NAME, [t_push, 0u32], "scale", [])
+    a.op_str(spirv_decode.Op.NAME, [v_in], "in_buf", [])
+    a.op_str(spirv_decode.Op.NAME, [v_out], "out_buf", [])
+    a.op_str(spirv_decode.Op.NAME, [sc_bias], "k_bias", [])
+    a.op_str(spirv_decode.Op.NAME, [sc_wg_x], "k_wg_x", [])
+    a.op_str(spirv_decode.Op.NAME, [sc_use_bias], "k_use_bias", [])
+
+    a.op(spirv_decode.Op.DECORATE, [t_rta, spirv_decode.Decoration.ARRAY_STRIDE, 4u32])
+    a.op(spirv_decode.Op.DECORATE, [t_buf, spirv_decode.Decoration.BLOCK])
+    a.op(spirv_decode.Op.MEMBER_DECORATE, [t_buf, 0u32, spirv_decode.Decoration.OFFSET, 0u32])
+    a.op(spirv_decode.Op.DECORATE, [t_push, spirv_decode.Decoration.BLOCK])
+    a.op(spirv_decode.Op.MEMBER_DECORATE, [t_push, 0u32, spirv_decode.Decoration.OFFSET, 0u32])
+    a.op(spirv_decode.Op.DECORATE, [v_in, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    a.op(spirv_decode.Op.DECORATE, [v_in, spirv_decode.Decoration.BINDING, 0u32])
+    a.op(spirv_decode.Op.DECORATE, [v_in, spirv_decode.Decoration.NON_WRITABLE])
+    a.op(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    a.op(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.BINDING, 1u32])
+    a.op(spirv_decode.Op.DECORATE, [v_gid, spirv_decode.Decoration.BUILT_IN, 28u32]) // GlobalInvocationId
+    a.op(spirv_decode.Op.DECORATE, [sc_bias, spirv_decode.Decoration.SPEC_ID, 0u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_wg_x, spirv_decode.Decoration.SPEC_ID, 1u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_use_bias, spirv_decode.Decoration.SPEC_ID, 2u32])
+
+    a.op(spirv_decode.Op.TYPE_VOID, [t_void])
+    a.op(spirv_decode.Op.TYPE_FUNCTION, [t_fn, t_void])
+    a.op(spirv_decode.Op.TYPE_BOOL, [t_bool])
+    a.op(spirv_decode.Op.TYPE_FLOAT, [t_f32, 32u32])
+    a.op(spirv_decode.Op.TYPE_INT, [t_u32, 32u32, 0u32])
+    a.op(spirv_decode.Op.TYPE_VECTOR, [t_uvec3, t_u32, 3u32])
+    a.op(spirv_decode.Op.TYPE_RUNTIME_ARRAY, [t_rta, t_f32])
+    a.op(spirv_decode.Op.TYPE_STRUCT, [t_buf, t_rta])
+    a.op(spirv_decode.Op.TYPE_STRUCT, [t_push, t_f32])
+    a.op(spirv_decode.Op.TYPE_POINTER, [p_buf, spirv_decode.StorageClass.STORAGE_BUFFER, t_buf])
+    a.op(spirv_decode.Op.TYPE_POINTER, [p_push, spirv_decode.StorageClass.PUSH_CONSTANT, t_push])
+    a.op(spirv_decode.Op.TYPE_POINTER, [p_in_uvec3, spirv_decode.StorageClass.INPUT, t_uvec3])
+    a.op(spirv_decode.Op.TYPE_POINTER, [p_in_u32, spirv_decode.StorageClass.INPUT, t_u32])
+    a.op(spirv_decode.Op.TYPE_POINTER, [p_sb_f32, spirv_decode.StorageClass.STORAGE_BUFFER, t_f32])
+    a.op(spirv_decode.Op.TYPE_POINTER, [p_pc_f32, spirv_decode.StorageClass.PUSH_CONSTANT, t_f32])
+
+    a.op(spirv_decode.Op.CONSTANT, [t_u32, c_u0, 0u32])
+    a.op(spirv_decode.Op.CONSTANT, [t_u32, c_u1, 1u32])
+    a.op(spirv_decode.Op.CONSTANT, [t_f32, c_f0, 0u32])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_f32, sc_bias, std.f32.to_bits(1.0f32)])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_u32, sc_wg_x, 64u32])
+    a.op(spirv_decode.Op.SPEC_CONSTANT_TRUE, [t_bool, sc_use_bias])
+
+    a.op(spirv_decode.Op.VARIABLE, [p_buf, v_in, spirv_decode.StorageClass.STORAGE_BUFFER])
+    a.op(spirv_decode.Op.VARIABLE, [p_buf, v_out, spirv_decode.StorageClass.STORAGE_BUFFER])
+    a.op(spirv_decode.Op.VARIABLE, [p_push, v_push, spirv_decode.StorageClass.PUSH_CONSTANT])
+    a.op(spirv_decode.Op.VARIABLE, [p_in_uvec3, v_gid, spirv_decode.StorageClass.INPUT])
+
+    a.op(spirv_decode.Op.FUNCTION, [t_void, f_main, 0u32, t_fn])
+    a.op(spirv_decode.Op.LABEL, [lbl])
+    a.op(spirv_decode.Op.ACCESS_CHAIN, [p_in_u32, gx_ptr, v_gid, c_u0])
+    a.op(spirv_decode.Op.LOAD, [t_u32, gx, gx_ptr])
+    a.op(spirv_decode.Op.ACCESS_CHAIN, [p_sb_f32, in_ptr, v_in, c_u0, gx])
+    a.op(spirv_decode.Op.LOAD, [t_f32, in_val, in_ptr])
+    a.op(spirv_decode.Op.ACCESS_CHAIN, [p_pc_f32, sc_ptr, v_push, c_u0])
+    a.op(spirv_decode.Op.LOAD, [t_f32, sc_val, sc_ptr])
+    a.op(spirv_decode.Op.F_MUL, [t_f32, mul, in_val, sc_val])
+    a.op(spirv_decode.Op.SELECT, [t_f32, eff_bias, sc_use_bias, sc_bias, c_f0])
+    a.op(spirv_decode.Op.F_ADD, [t_f32, add, mul, eff_bias])
+    a.op(spirv_decode.Op.ACCESS_CHAIN, [p_sb_f32, out_ptr, v_out, c_u0, gx])
+    a.op(spirv_decode.Op.STORE, [out_ptr, add])
+    a.op(spirv_decode.Op.RETURN, [])
+    a.op(spirv_decode.Op.FUNCTION_END, [])
+    a.words
+}
+
+/// Build a SPIR-V 1.3 module containing all 7 supported scalar spec-constant types
+/// (Bool, I32, U32, F32, I64, U64, F64) plus a `BuiltIn WorkgroupSize` composite.
+priv fn build_all_scalar_spec_spv() -> Vec<u32> {
+    let a = TestSpvAsm.new()
+    let t_void = a.id()
+    let t_fn = a.id()
+    let t_bool = a.id()
+    let t_i32 = a.id()
+    let t_u32 = a.id()
+    let t_f32 = a.id()
+    let t_i64 = a.id()
+    let t_u64 = a.id()
+    let t_f64 = a.id()
+    let t_uvec3 = a.id()
+    let sc_bool = a.id()
+    let sc_bool_default = a.id()
+    let sc_i32 = a.id()
+    let sc_u32 = a.id()
+    let sc_f32 = a.id()
+    let sc_i64 = a.id()
+    let sc_u64 = a.id()
+    let sc_f64 = a.id()
+    let c_u1 = a.id()
+    let sc_wg = a.id()
+    let f_main = a.id()
+    let lbl = a.id()
+
+    a.op(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    a.op(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.INT64])
+    a.op(spirv_decode.Op.CAPABILITY, [10u32]) // Float64
+    a.op(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    a.op_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, f_main], "main", [])
+
+    a.op(spirv_decode.Op.DECORATE, [sc_bool, spirv_decode.Decoration.SPEC_ID, 0u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_bool_default, spirv_decode.Decoration.SPEC_ID, 1u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_i32, spirv_decode.Decoration.SPEC_ID, 2u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_u32, spirv_decode.Decoration.SPEC_ID, 3u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_f32, spirv_decode.Decoration.SPEC_ID, 4u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_i64, spirv_decode.Decoration.SPEC_ID, 5u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_u64, spirv_decode.Decoration.SPEC_ID, 6u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_f64, spirv_decode.Decoration.SPEC_ID, 7u32])
+    a.op(spirv_decode.Op.DECORATE, [sc_wg, spirv_decode.Decoration.BUILT_IN, spirv_decode.BuiltIn.WORKGROUP_SIZE])
+
+    a.op(spirv_decode.Op.TYPE_VOID, [t_void])
+    a.op(spirv_decode.Op.TYPE_FUNCTION, [t_fn, t_void])
+    a.op(spirv_decode.Op.TYPE_BOOL, [t_bool])
+    a.op(spirv_decode.Op.TYPE_INT, [t_i32, 32u32, 1u32])
+    a.op(spirv_decode.Op.TYPE_INT, [t_u32, 32u32, 0u32])
+    a.op(spirv_decode.Op.TYPE_FLOAT, [t_f32, 32u32])
+    a.op(spirv_decode.Op.TYPE_INT, [t_i64, 64u32, 1u32])
+    a.op(spirv_decode.Op.TYPE_INT, [t_u64, 64u32, 0u32])
+    a.op(spirv_decode.Op.TYPE_FLOAT, [t_f64, 64u32])
+    a.op(spirv_decode.Op.TYPE_VECTOR, [t_uvec3, t_u32, 3u32])
+
+    a.op(spirv_decode.Op.CONSTANT, [t_u32, c_u1, 1u32])
+    a.op(spirv_decode.Op.SPEC_CONSTANT_FALSE, [t_bool, sc_bool])
+    a.op(spirv_decode.Op.SPEC_CONSTANT_TRUE, [t_bool, sc_bool_default])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_i32, sc_i32, 7u32])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_u32, sc_u32, 16u32])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_f32, sc_f32, std.f32.to_bits(2.0f32)])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_i64, sc_i64, 10u32, 0u32])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_u64, sc_u64, 20u32, 0u32])
+    a.op(spirv_decode.Op.SPEC_CONSTANT, [t_f64, sc_f64, 0u32, 0x3FF0_0000u32]) // 1.0
+    a.op(spirv_decode.Op.SPEC_CONSTANT_COMPOSITE, [t_uvec3, sc_wg, sc_u32, c_u1, c_u1])
+
+    a.op(spirv_decode.Op.FUNCTION, [t_void, f_main, 0u32, t_fn])
+    a.op(spirv_decode.Op.LABEL, [lbl])
+    a.op(spirv_decode.Op.RETURN, [])
+    a.op(spirv_decode.Op.FUNCTION_END, [])
+    a.words
+}
+
+/// Build a minimal valid executable `MTLB` container with one `(name, kind)` export.
+priv fn make_test_mtlb(fn_name: str, fn_kind: u8) -> Vec<u8> {
+    let nb: [u8] = fn_name
+    let rec_body = std.bytes.Bytes.new()
+    rec_body.push_bytes(b"NAME")
+    port_bytes.append_u16_le(mut rec_body, (nb.len() + 1u64).to_u16())
+    rec_body.push_bytes(nb)
+    rec_body.push_byte(0u8)
+    rec_body.push_bytes(b"TYPE")
+    port_bytes.append_u16_le(mut rec_body, 1u16)
+    rec_body.push_byte(fn_kind)
+    rec_body.push_bytes(b"ENDT")
+    let rec_size = (rec_body.len() + 4u64).to_u32()
+
+    let fn_list = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fn_list, 1u32)
+    port_bytes.append_u32_le(mut fn_list, rec_size)
+    fn_list.push_bytes(rec_body.view_of())
+
+    let sec0_off: u64 = 88u64
+    let sec0_size: u64 = fn_list.len() - 4u64
+    let bc_off: u64 = sec0_off + fn_list.len()
+    let bc_size: u64 = 4u64
+    let total: u64 = bc_off + bc_size
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(b"MTLB")
+    port_bytes.append_u16_le(mut out, 0x8001u16)
+    port_bytes.append_u16_le(mut out, 2u16)
+    port_bytes.append_u16_le(mut out, 9u16)
+    out.push_byte(0u8)
+    out.push_byte(0x81u8) // macOS
+    port_bytes.append_u16_le(mut out, 26u16)
+    port_bytes.append_u16_le(mut out, 0u16)
+    port_bytes.append_u64_le(mut out, total)
+    port_bytes.append_u64_le(mut out, sec0_off)
+    port_bytes.append_u64_le(mut out, sec0_size)
+    port_bytes.append_u64_le(mut out, bc_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, bc_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, bc_off)
+    port_bytes.append_u64_le(mut out, bc_size)
+    out.push_bytes(fn_list.view_of())
+    out.push_bytes([0x42u8, 0x43u8, 0xC0u8, 0xDEu8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_dxbc(fcc: port_bytes.FourCc, payload: [u8]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(fcc, payload)?
+    b.finish()?
+}
+
+priv fn write_sec_hdr(
+    mut img: [u8],
+    off: u64,
+    name: [u8],
+    vsize: u32,
+    rva: u32,
+    raw_size: u32,
+    raw_off: u32,
+    chars: u32,
+) fails { port_bytes.BytesError } {
+    port_bytes.write_bytes(mut img, off, name)?
+    port_bytes.write_u32_le(mut img, off + 8u64, vsize)?
+    port_bytes.write_u32_le(mut img, off + 12u64, rva)?
+    port_bytes.write_u32_le(mut img, off + 16u64, raw_size)?
+    port_bytes.write_u32_le(mut img, off + 20u64, raw_off)?
+    port_bytes.write_u32_le(mut img, off + 36u64, chars)?
+}
+
+priv struct SyntheticPe {
+    bytes: Vec<u8>
+    text_raw: u64
+    rdata_raw: u64
+    rdata_rva: u32
+    data_raw: u64
+    data_rva: u32
+    reloc_raw: u64
+}
+
+priv fn test_align_up(v: u64, a: u64) -> u64 {
+    ((v + a - 1u64) / a) * a
+}
+
+priv fn expect_some<T>(move opt: Option<T>, label: str) -> T fails { VulkanShaderHubError } {
+    match opt {
+        .Some(v) => v
+        .None => fail .InvalidInput { message: "expected Some for $label, got None" }
+    }
+}
+
+priv fn build_synthetic_pe(
+    text_data: [u8],
+    rdata_data: [u8],
+    data_data: [u8],
+    reloc_data: [u8],
+) -> SyntheticPe fails { port_bytes.BytesError } {
+    let hdr_size: u64 = 0x400u64
+    let text_raw = hdr_size
+    let text_sz = test_align_up(std.num.max(text_data.len(), 0x200u64), 0x200u64)
+    let rdata_raw = text_raw + text_sz
+    let rdata_sz = test_align_up(std.num.max(rdata_data.len(), 0x200u64), 0x200u64)
+    let data_raw = rdata_raw + rdata_sz
+    let data_sz = test_align_up(std.num.max(data_data.len(), 0x200u64), 0x200u64)
+    let reloc_raw = data_raw + data_sz
+    let reloc_sz = test_align_up(std.num.max(reloc_data.len(), 0x200u64), 0x200u64)
+    let total = reloc_raw + reloc_sz
+
+    let text_rva: u32 = 0x1000u32
+    let rdata_rva: u32 = text_rva + test_align_up(text_sz, 0x1000u64).to_u32()
+    let data_rva: u32 = rdata_rva + test_align_up(rdata_sz, 0x1000u64).to_u32()
+    let reloc_rva: u32 = data_rva + test_align_up(data_sz, 0x1000u64).to_u32()
+    let img_size: u32 = reloc_rva + test_align_up(reloc_sz, 0x1000u64).to_u32()
+
+    let buf = std.bytes.Bytes.zeroed(total)
+    let img = buf.slice_mut(0u64, total)
+    port_bytes.write_bytes(mut img, 0u64, b"MZ")?
+    port_bytes.write_u32_le(mut img, 0x3Cu64, 0x80u32)?
+    port_bytes.write_u32_le(mut img, 0x80u64, 0x0000_4550u32)? // PE\0\0
+    port_bytes.write_u16_le(mut img, 0x84u64, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, 0x86u64, 4u16)? // 4 sections
+    port_bytes.write_u16_le(mut img, 0x94u64, 0xF0u16)?
+    port_bytes.write_u16_le(mut img, 0x96u64, 0x0022u16)?
+    let opt: u64 = 0x98u64
+    port_bytes.write_u16_le(mut img, opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    port_bytes.write_u32_le(mut img, opt + 16u64, text_rva)?
+    port_bytes.write_u64_le(mut img, opt + 24u64, 0x1_4000_0000u64)?
+    port_bytes.write_u32_le(mut img, opt + 32u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, opt + 36u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, opt + 56u64, img_size)?
+    port_bytes.write_u32_le(mut img, opt + 60u64, hdr_size.to_u32())?
+    port_bytes.write_u32_le(mut img, opt + 108u64, 16u32)?
+
+    let sec = opt + 0xF0u64
+    write_sec_hdr(
+        mut img, sec, b".text", text_sz.to_u32(), text_rva, text_sz.to_u32(), text_raw.to_u32(),
+        pe_image.consts.IMAGE_SCN_CNT_CODE | pe_image.consts.IMAGE_SCN_MEM_EXECUTE | pe_image.consts.IMAGE_SCN_MEM_READ,
+    )?
+    write_sec_hdr(
+        mut img, sec + 40u64, b".rdata", rdata_sz.to_u32(), rdata_rva, rdata_sz.to_u32(), rdata_raw.to_u32(),
+        pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ,
+    )?
+    write_sec_hdr(
+        mut img, sec + 80u64, b".data", data_sz.to_u32(), data_rva, data_sz.to_u32(), data_raw.to_u32(),
+        pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ | pe_image.consts.IMAGE_SCN_MEM_WRITE,
+    )?
+    write_sec_hdr(
+        mut img, sec + 120u64, b".reloc", reloc_sz.to_u32(), reloc_rva, reloc_sz.to_u32(), reloc_raw.to_u32(),
+        pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ | pe_image.consts.IMAGE_SCN_MEM_DISCARDABLE,
+    )?
+
+    port_bytes.write_bytes(mut img, text_raw, text_data)?
+    port_bytes.write_bytes(mut img, rdata_raw, rdata_data)?
+    port_bytes.write_bytes(mut img, data_raw, data_data)?
+    port_bytes.write_bytes(mut img, reloc_raw, reloc_data)?
+
+    SyntheticPe {
+        bytes: std.bytes.Bytes.into_vec(move buf)
+        text_raw
+        rdata_raw
+        rdata_rva
+        data_raw
+        data_rva
+        reloc_raw
+    }
+}
+
+priv fn test_cache_header() -> PipelineCacheHeader {
+    PipelineCacheHeader.new(
+        0x106Bu32, // Apple vendor ID
+        0x0001_0004u32,
+        [
+            0x10u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+            0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xF0u8, 0x0Fu8,
+        ],
+    )
+}
+
+priv fn rehash_cache_blob(mut blob: Vec<u8>) {
+    let end = blob.len() - 12u64
+    let crc = std.hash.crc32(blob[0u64..end])
+    let fnv = std.hash.fnv1a(blob[0u64..end])
+    std.bytes.store_u32_le_slice(mut blob, end, crc)
+    std.bytes.store_u64_le_slice(mut blob, end + 4u64, fnv)
+}
+
+priv fn make_disk_shader_cache(dir: str, ns: str) -> shader_cache.ShaderCache fails { shader_cache.CacheError } {
+    let cfg = shader_types.CacheConfig {
+        disk_dir: .Some(dir.clone())
+        memory_limit_bytes: 64u64 << 20
+    }
+    shader_cache.ShaderCache.new(cfg, ns)?
+}
+
+priv fn xcrun_reports_metal_present() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn find_inst_op(words: [u32], opcode: u32, result_id: u32) -> Option<Vec<u32>> {
+    let it = spirv_decode.instructions(words)
+    while it.next() is .Some(inst) {
+        if inst.opcode == opcode && inst.words.len() >= 3u64 && inst.words[2] == result_id {
+            let v: Vec<u32> = Vec.with_capacity(inst.words.len())
+            for w in inst.words { v.push(w) }
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Descriptor-set binding plan tests
+// ---------------------------------------------------------------------------
+
+test "binding plan discrete mode is deterministic across input order" {
+    let specs_a: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec { set: 1u32, binding: 2u32, descriptor_type: .Sampler, count: 2u32 },
+        DescriptorBindingSpec { set: 0u32, binding: 3u32, descriptor_type: .SampledImage, count: 4u32 },
+        DescriptorBindingSpec.simple(0u32, 0u32, .UniformBufferDynamic),
+        DescriptorBindingSpec.simple(0u32, 1u32, .StorageBuffer),
+        DescriptorBindingSpec.simple(1u32, 0u32, .CombinedImageSampler),
+    ]
+    let specs_b: Vec<DescriptorBindingSpec> = [
+        specs_a[4], specs_a[2], specs_a[0], specs_a[3], specs_a[1],
+    ]
+    let pushes: Vec<vulkan_types.VkPushConstantRange> = [
+        vulkan_types.VkPushConstantRange {
+            stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            offset: 0u32
+            size: 16u32
+        },
+    ]
+    let cfg = BindingPlanConfig {
+        reserve_sizes_buffer: true
+        reserved_vertex_buffers: 2u32
+    }
+    let pa = VulkanBindingPlan.build(specs_a, pushes, cfg)?
+    let pb = VulkanBindingPlan.build(specs_b, pushes, cfg)?
+    assert pa == pb
+    assert pa.digest() == pb.digest()
+    assert pa.push_constant_slot == .Some(30u32)
+    assert pa.sizes_buffer_slot == .Some(29u32)
+    assert pa.reserved_vertex_slots == [27u32, 28u32]
+    assert expect_some(pa.find(0u32, 0u32), "0,0")?.buffer_slot == .Some(0u32)
+    assert expect_some(pa.find(0u32, 0u32), "0,0 dyn")?.dynamic_offset_index == .Some(0u32)
+    assert expect_some(pa.find(0u32, 1u32), "0,1")?.buffer_slot == .Some(1u32)
+    assert expect_some(pa.find(0u32, 3u32), "0,3")?.texture_slot == .Some(0u32)
+    assert expect_some(pa.find(1u32, 0u32), "1,0 tex")?.texture_slot == .Some(4u32)
+    assert expect_some(pa.find(1u32, 0u32), "1,0 smp")?.sampler_slot == .Some(0u32)
+    assert expect_some(pa.find(1u32, 2u32), "1,2")?.sampler_slot == .Some(1u32)
+    // CombinedImageSampler has distinct texture(4) and sampler(0) -> spirv_msl map rejects honestly.
+    assert (try pa.to_spirv_msl_binding_map()) is .Err(.Unsupported { .. })
+}
+
+test "binding plan skips pinned slots and detects collisions overflow and unsupported types" {
+    let pinned: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .StorageBuffer, explicit_buffer_slot: .Some(1u32) },
+        DescriptorBindingSpec { set: 0u32, binding: 1u32, descriptor_type: .StorageBuffer, count: 2u32 },
+        DescriptorBindingSpec.simple(0u32, 2u32, .UniformBuffer),
+    ]
+    let plan = VulkanBindingPlan.build(pinned, [], BindingPlanConfig.default())?
+    assert expect_some(plan.find(0u32, 0u32), "pinned 0")?.buffer_slot == .Some(1u32)
+    // Contiguous 2-slot array must skip slot 1 and land at [2, 3].
+    assert expect_some(plan.find(0u32, 1u32), "pinned 1")?.buffer_slot == .Some(2u32)
+    // Single buffer backfills free slot 0.
+    assert expect_some(plan.find(0u32, 2u32), "pinned 2")?.buffer_slot == .Some(0u32)
+
+    // Duplicate (set, binding).
+    let dup: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec.simple(0u32, 1u32, .UniformBuffer),
+        DescriptorBindingSpec.simple(0u32, 1u32, .StorageBuffer),
+    ]
+    assert (try VulkanBindingPlan.build(dup, [], BindingPlanConfig.default())) is .Err(.SlotCollision { .. })
+
+    // Explicit buffer collision.
+    let col: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .UniformBuffer, explicit_buffer_slot: .Some(4u32) },
+        DescriptorBindingSpec { set: 0u32, binding: 1u32, descriptor_type: .StorageBuffer, explicit_buffer_slot: .Some(4u32) },
+    ]
+    assert (try VulkanBindingPlan.build(col, [], BindingPlanConfig.default())) is .Err(.SlotCollision { .. })
+
+    // Explicit buffer colliding with push constant slot 30.
+    let push_col: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .UniformBuffer, explicit_buffer_slot: .Some(30u32) },
+    ]
+    let push = [vulkan_types.VkPushConstantRange { stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT, offset: 0u32, size: 8u32 }]
+    assert (try VulkanBindingPlan.build(push_col, push, BindingPlanConfig.default())) is .Err(.SlotCollision { .. })
+
+    // Explicit buffer colliding with reserved vertex buffer slot 28.
+    let vtx_col: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .UniformBuffer, explicit_buffer_slot: .Some(28u32) },
+    ]
+    let vtx_cfg = BindingPlanConfig { reserved_vertex_buffers: 1u32 }
+    assert (try VulkanBindingPlan.build(vtx_col, [], vtx_cfg)) is .Err(.SlotCollision { .. })
+
+    // Buffer, texture, and sampler overflows.
+    let too_many_bufs = [DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .StorageBuffer, count: 32u32 }]
+    assert (try VulkanBindingPlan.build(too_many_bufs, [], BindingPlanConfig.default())) is .Err(.SlotOverflow { .. })
+    let too_many_tex = [DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .SampledImage, count: 129u32 }]
+    assert (try VulkanBindingPlan.build(too_many_tex, [], BindingPlanConfig.default())) is .Err(.SlotOverflow { .. })
+    let too_many_smp = [DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .Sampler, count: 17u32 }]
+    assert (try VulkanBindingPlan.build(too_many_smp, [], BindingPlanConfig.default())) is .Err(.SlotOverflow { .. })
+
+    // Unsupported descriptor type (acceleration structure).
+    let rt_spec = [DescriptorBindingSpec.from_vk(0u32, 0u32, vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1u32, vulkan_types.VK_SHADER_STAGE_ALL)]
+    assert (try VulkanBindingPlan.build(rt_spec, [], BindingPlanConfig.default())) is .Err(.Unsupported { .. })
+
+    // Invalid push constant ranges (misaligned, zero, overlapping stage bits, >4096).
+    let bad_align = [vulkan_types.VkPushConstantRange { stage_flags: 1u32, offset: 2u32, size: 4u32 }]
+    assert (try VulkanBindingPlan.build([], bad_align, BindingPlanConfig.default())) is .Err(.InvalidInput { .. })
+    let bad_zero = [vulkan_types.VkPushConstantRange { stage_flags: 1u32, offset: 0u32, size: 0u32 }]
+    assert (try VulkanBindingPlan.build([], bad_zero, BindingPlanConfig.default())) is .Err(.InvalidInput { .. })
+    let overlap_stage = [
+        vulkan_types.VkPushConstantRange { stage_flags: 0x11u32, offset: 0u32, size: 16u32 },
+        vulkan_types.VkPushConstantRange { stage_flags: 0x10u32, offset: 16u32, size: 16u32 },
+    ]
+    assert (try VulkanBindingPlan.build([], overlap_stage, BindingPlanConfig.default())) is .Err(.SlotCollision { .. })
+    let huge_push = [vulkan_types.VkPushConstantRange { stage_flags: 1u32, offset: 4096u32, size: 4u32 }]
+    assert (try VulkanBindingPlan.build([], huge_push, BindingPlanConfig.default())) is .Err(.SlotOverflow { .. })
+}
+
+test "binding plan argument buffers mode assigns set buffers ids and dynamic slot" {
+    let specs: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec.simple(0u32, 0u32, .UniformBufferDynamic),
+        DescriptorBindingSpec.simple(0u32, 1u32, .CombinedImageSampler),
+        DescriptorBindingSpec.simple(2u32, 0u32, .SampledImage),
+    ]
+    let plan = VulkanBindingPlan.build(specs, [], BindingPlanConfig.argument_buffers())?
+    assert plan.mode == .ArgumentBuffers
+    // Set 0 contains a buffer -> id 0 reserved for sizes table, UBO starts at id 1.
+    assert expect_some(plan.find(0u32, 0u32), "arg 0,0")?.arg_buffer_index == .Some(0u32)
+    assert expect_some(plan.find(0u32, 0u32), "arg 0,0 id")?.arg_buffer_id == .Some(1u32)
+    assert expect_some(plan.find(0u32, 0u32), "arg 0,0 dyn")?.dynamic_offset_index == .Some(0u32)
+    assert expect_some(plan.find(0u32, 1u32), "arg 0,1 id")?.arg_buffer_id == .Some(2u32)
+    assert expect_some(plan.find(0u32, 1u32), "arg 0,1 sid")?.arg_buffer_sampler_id == .Some(3u32)
+    // Set 2 has no buffer -> starts at id 0.
+    assert expect_some(plan.find(2u32, 0u32), "arg 2,0")?.arg_buffer_index == .Some(2u32)
+    assert expect_some(plan.find(2u32, 0u32), "arg 2,0 id")?.arg_buffer_id == .Some(0u32)
+    assert plan.dynamic_offset_buffer_slot == .Some(28u32)
+    assert plan.set_layouts.len() == 2u64
+    assert plan.set_layouts[0].reserves_sizes_id
+    assert !plan.set_layouts[1].reserves_sizes_id
+    assert (try plan.to_spirv_msl_binding_map()) is .Err(.Unsupported { .. })
+
+    // Set index >= 8 overflows.
+    let bad_set = [DescriptorBindingSpec.simple(8u32, 0u32, .UniformBuffer)]
+    assert (try VulkanBindingPlan.build(bad_set, [], BindingPlanConfig.argument_buffers())) is .Err(.SlotOverflow { .. })
+
+    // Push constant colliding with set 0 argument buffer.
+    let col_cfg = BindingPlanConfig { mode: .ArgumentBuffers, push_constant_buffer_index: 0u32, always_reserve_push_slot: true }
+    assert (try VulkanBindingPlan.build([DescriptorBindingSpec.simple(0u32, 0u32, .UniformBuffer)], [], col_cfg)) is .Err(.SlotCollision { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. SPIR-V reflection tests
+// ---------------------------------------------------------------------------
+
+test "reflect spirv reports entry point rename local size id bindings push size and spec consts" {
+    let words = build_spec_compute_spv("main")
+    let ep = reflect_entry_point(words, "main")?
+    assert ep.name == "main"
+    assert ep.msl_name == "main0"
+    assert ep.renamed_from_main
+    assert ep.rename_note is .Some(_)
+    assert ep.execution_model == .GLCompute
+    assert ep.stage == .Compute
+    assert ep.local_size == .Some([64u32, 1u32, 1u32])
+    assert ep.local_size_source is .Ids { .. }
+    assert ep.push_constant_size == 4u32
+    assert ep.bindings.len() == 2u64
+    assert ep.bindings[0].set == 0u32 && ep.bindings[0].binding == 0u32
+    assert ep.bindings[0].descriptor_type == .StorageBuffer
+    assert ep.bindings[0].non_writable
+    assert ep.bindings[0].used
+    assert ep.bindings[0].name == "in_buf"
+    assert ep.bindings[1].set == 0u32 && ep.bindings[1].binding == 1u32
+    assert !ep.bindings[1].non_writable
+    assert ep.spec_constants.len() == 3u64
+    assert ep.spec_constants[0].spec_id == .Some(0u32) && ep.spec_constants[0].kind == .F32
+    assert ep.spec_constants[1].spec_id == .Some(1u32) && ep.spec_constants[1].kind == .U32
+    assert ep.spec_constants[2].spec_id == .Some(2u32) && ep.spec_constants[2].kind == .Bool
+
+    let ep_custom = reflect_entry_point(build_spec_compute_spv("cs_custom"), "cs_custom")?
+    assert !ep_custom.renamed_from_main
+    assert ep_custom.msl_name == "cs_custom"
+    assert ep_custom.rename_note.is_none()
+
+    let ep_reserved = reflect_entry_point(build_spec_compute_spv("kernel"), "kernel")?
+    assert ep_reserved.msl_name == "kernel_ep"
+    assert ep_reserved.rename_note.is_some()
+
+    // Vertex input/output locations and BuiltIn exclusion from input_locations/output_locations.
+    let va = TestSpvAsm.new()
+    let t_void = va.id()
+    let t_fn = va.id()
+    let t_f32 = va.id()
+    let t_v4 = va.id()
+    let p_in = va.id()
+    let p_out = va.id()
+    let v_pos = va.id()
+    let v_uv = va.id()
+    let v_out_pos = va.id()
+    let v_out_col = va.id()
+    let fv = va.id()
+    let lbl = va.id()
+    va.op(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    va.op(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    va.op_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.VERTEX, fv], "vs_main", [v_uv, v_pos, v_out_col, v_out_pos])
+    va.op(spirv_decode.Op.DECORATE, [v_pos, spirv_decode.Decoration.LOCATION, 0u32])
+    va.op(spirv_decode.Op.DECORATE, [v_uv, spirv_decode.Decoration.LOCATION, 2u32])
+    va.op(spirv_decode.Op.DECORATE, [v_out_pos, spirv_decode.Decoration.BUILT_IN, 0u32])
+    va.op(spirv_decode.Op.DECORATE, [v_out_col, spirv_decode.Decoration.LOCATION, 1u32])
+    va.op(spirv_decode.Op.TYPE_VOID, [t_void])
+    va.op(spirv_decode.Op.TYPE_FUNCTION, [t_fn, t_void])
+    va.op(spirv_decode.Op.TYPE_FLOAT, [t_f32, 32u32])
+    va.op(spirv_decode.Op.TYPE_VECTOR, [t_v4, t_f32, 4u32])
+    va.op(spirv_decode.Op.TYPE_POINTER, [p_in, spirv_decode.StorageClass.INPUT, t_v4])
+    va.op(spirv_decode.Op.TYPE_POINTER, [p_out, spirv_decode.StorageClass.OUTPUT, t_v4])
+    va.op(spirv_decode.Op.VARIABLE, [p_in, v_pos, spirv_decode.StorageClass.INPUT])
+    va.op(spirv_decode.Op.VARIABLE, [p_in, v_uv, spirv_decode.StorageClass.INPUT])
+    va.op(spirv_decode.Op.VARIABLE, [p_out, v_out_pos, spirv_decode.StorageClass.OUTPUT])
+    va.op(spirv_decode.Op.VARIABLE, [p_out, v_out_col, spirv_decode.StorageClass.OUTPUT])
+    va.op(spirv_decode.Op.FUNCTION, [t_void, fv, 0u32, t_fn])
+    va.op(spirv_decode.Op.LABEL, [lbl])
+    va.op(spirv_decode.Op.RETURN, [])
+    va.op(spirv_decode.Op.FUNCTION_END, [])
+    let vep = reflect_entry_point(va.words, "vs_main")?
+    assert vep.stage == .Vertex
+    assert vep.input_locations == [0u32, 2u32]
+    assert vep.output_locations == [1u32]
+    assert (try reflect_entry_point(va.words, "missing")) is .Err(.InvalidInput { .. })
+
+    // BuiltIn WorkgroupSize reflection.
+    let all_ep = reflect_entry_point(build_all_scalar_spec_spv(), "main")?
+    assert all_ep.local_size == .Some([16u32, 1u32, 1u32])
+    assert all_ep.local_size_source is .WorkgroupSizeBuiltIn { .. }
+
+    // Multi-entry-point reachability isolates per-entry descriptor bindings.
+    let ma = TestSpvAsm.new()
+    let mtv = ma.id()
+    let mtf = ma.id()
+    let mtu = ma.id()
+    let mts = ma.id()
+    let mp_buf = ma.id()
+    let mp_u32 = ma.id()
+    let mc0 = ma.id()
+    let mv_a = ma.id()
+    let mv_b = ma.id()
+    let mf_a = ma.id()
+    let mf_b = ma.id()
+    let ml_a = ma.id()
+    let ml_b = ma.id()
+    let mp_a = ma.id()
+    let mp_b = ma.id()
+    let mld_a = ma.id()
+    let mld_b = ma.id()
+    ma.op(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    ma.op(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    ma.op_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, mf_a], "entry_a", [])
+    ma.op_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, mf_b], "entry_b", [])
+    ma.op(spirv_decode.Op.EXECUTION_MODE, [mf_a, spirv_decode.ExecutionMode.LOCAL_SIZE, 8u32, 1u32, 1u32])
+    ma.op(spirv_decode.Op.EXECUTION_MODE, [mf_b, spirv_decode.ExecutionMode.LOCAL_SIZE, 16u32, 1u32, 1u32])
+    ma.op(spirv_decode.Op.DECORATE, [mts, spirv_decode.Decoration.BLOCK])
+    ma.op(spirv_decode.Op.MEMBER_DECORATE, [mts, 0u32, spirv_decode.Decoration.OFFSET, 0u32])
+    ma.op(spirv_decode.Op.DECORATE, [mv_a, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    ma.op(spirv_decode.Op.DECORATE, [mv_a, spirv_decode.Decoration.BINDING, 0u32])
+    ma.op(spirv_decode.Op.DECORATE, [mv_b, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    ma.op(spirv_decode.Op.DECORATE, [mv_b, spirv_decode.Decoration.BINDING, 1u32])
+    ma.op(spirv_decode.Op.TYPE_VOID, [mtv])
+    ma.op(spirv_decode.Op.TYPE_FUNCTION, [mtf, mtv])
+    ma.op(spirv_decode.Op.TYPE_INT, [mtu, 32u32, 0u32])
+    ma.op(spirv_decode.Op.TYPE_STRUCT, [mts, mtu])
+    ma.op(spirv_decode.Op.TYPE_POINTER, [mp_buf, spirv_decode.StorageClass.UNIFORM, mts])
+    ma.op(spirv_decode.Op.TYPE_POINTER, [mp_u32, spirv_decode.StorageClass.UNIFORM, mtu])
+    ma.op(spirv_decode.Op.CONSTANT, [mtu, mc0, 0u32])
+    ma.op(spirv_decode.Op.VARIABLE, [mp_buf, mv_a, spirv_decode.StorageClass.UNIFORM])
+    ma.op(spirv_decode.Op.VARIABLE, [mp_buf, mv_b, spirv_decode.StorageClass.UNIFORM])
+    ma.op(spirv_decode.Op.FUNCTION, [mtv, mf_a, 0u32, mtf])
+    ma.op(spirv_decode.Op.LABEL, [ml_a])
+    ma.op(spirv_decode.Op.ACCESS_CHAIN, [mp_u32, mp_a, mv_a, mc0])
+    ma.op(spirv_decode.Op.LOAD, [mtu, mld_a, mp_a])
+    ma.op(spirv_decode.Op.RETURN, [])
+    ma.op(spirv_decode.Op.FUNCTION_END, [])
+    ma.op(spirv_decode.Op.FUNCTION, [mtv, mf_b, 0u32, mtf])
+    ma.op(spirv_decode.Op.LABEL, [ml_b])
+    ma.op(spirv_decode.Op.ACCESS_CHAIN, [mp_u32, mp_b, mv_b, mc0])
+    ma.op(spirv_decode.Op.LOAD, [mtu, mld_b, mp_b])
+    ma.op(spirv_decode.Op.RETURN, [])
+    ma.op(spirv_decode.Op.FUNCTION_END, [])
+    let m_eps = reflect_spirv(ma.words)?
+    assert m_eps.len() == 2u64
+    assert m_eps[0].bindings.len() == 1u64 && m_eps[0].bindings[0].binding == 0u32
+    assert m_eps[0].local_size == .Some([8u32, 1u32, 1u32])
+    assert m_eps[1].bindings.len() == 1u64 && m_eps[1].bindings[0].binding == 1u32
+    assert m_eps[1].local_size == .Some([16u32, 1u32, 1u32])
+}
+
+// ---------------------------------------------------------------------------
+// 3. Specialization-constant patching tests
+// ---------------------------------------------------------------------------
+
+test "apply spec constants patches 32-bit and 64-bit scalars bit-exactly and folds composite" {
+    let words = build_all_scalar_spec_spv()
+    let orig_bound = words[3]
+    let sb = SpecializationBuilder.new()
+    // Non-zero VkBool32 (42) must evaluate to true (OpConstantTrue).
+    sb.push_u32(0u32, 42u32)
+    // SpecId 1 intentionally omitted -> keeps default true.
+    sb.push_i32(2u32, -123456i32)
+    sb.push_u32(3u32, 128u32)
+    // Subnormal f32 bit pattern must stay bit-exact.
+    sb.push_u32(4u32, 0x0000_0001u32)
+    // Exact 64-bit values exceeding f64 53-bit mantissa precision.
+    sb.push_i64(5u32, -1125899906842623i64)
+    sb.push_u64(6u32, 0x0123_4567_89AB_CDEFu64)
+    sb.push_u64(7u32, 0x4009_21FB_5444_2D18u64) // pi in IEEE-754 f64
+    // Unknown SpecId 99 with valid in-bounds 4-byte entry is ignored per Vulkan spec.
+    sb.push_u32(99u32, 0xDEAD_BEEFu32)
+    let info = sb.finish()
+
+    let res = apply_spec_constants_detailed(words, info.entries, info.data)?
+    assert res.words[0] == spirv_decode.SPIRV_MAGIC_LE
+    assert res.words[1] == words[1]
+    assert res.words[2] == words[2]
+    assert res.words[3] == orig_bound
+    assert res.words[4] == 0u32
+    assert res.folded_composites == 1u64
+    assert res.patched.len() == 8u64
+    spirv_decode.check_framing(res.words)?
+
+    // No SpecId decoration or OpSpecConstant* remains; BuiltIn WorkgroupSize survives.
+    let it = spirv_decode.instructions(res.words)
+    let saw_wg_builtin = false
+    while it.next() is .Some(inst) {
+        assert inst.opcode != spirv_decode.Op.SPEC_CONSTANT
+        assert inst.opcode != spirv_decode.Op.SPEC_CONSTANT_TRUE
+        assert inst.opcode != spirv_decode.Op.SPEC_CONSTANT_FALSE
+        assert inst.opcode != spirv_decode.Op.SPEC_CONSTANT_COMPOSITE
+        if inst.opcode == spirv_decode.Op.DECORATE && inst.words.len() >= 3u64 {
+            assert inst.words[2] != spirv_decode.Decoration.SPEC_ID
+            if inst.words[2] == spirv_decode.Decoration.BUILT_IN
+                && inst.words[3] == spirv_decode.BuiltIn.WORKGROUP_SIZE
+            {
+                saw_wg_builtin = true
+            }
+        }
+    }
+    assert saw_wg_builtin
+
+    // Verify exact patched bit patterns.
+    assert find_inst_op(res.words, spirv_decode.Op.CONSTANT_TRUE, res.patched[0].result_id).is_some()
+    assert res.patched[0].overridden
+    assert find_inst_op(res.words, spirv_decode.Op.CONSTANT_TRUE, res.patched[1].result_id).is_some()
+    assert !res.patched[1].overridden
+    let c_i32 = expect_some(find_inst_op(res.words, spirv_decode.Op.CONSTANT, res.patched[2].result_id), "i32")?
+    assert c_i32[3].to_i32() == -123456i32
+    let c_u32 = expect_some(find_inst_op(res.words, spirv_decode.Op.CONSTANT, res.patched[3].result_id), "u32")?
+    assert c_u32[3] == 128u32
+    let c_f32 = expect_some(find_inst_op(res.words, spirv_decode.Op.CONSTANT, res.patched[4].result_id), "f32")?
+    assert c_f32[3] == 0x0000_0001u32
+    let c_i64 = expect_some(find_inst_op(res.words, spirv_decode.Op.CONSTANT, res.patched[5].result_id), "i64")?
+    let got_i64 = (c_i64[3].to_u64() | (c_i64[4].to_u64() << 32)).to_i64()
+    assert got_i64 == -1125899906842623i64
+    let c_u64 = expect_some(find_inst_op(res.words, spirv_decode.Op.CONSTANT, res.patched[6].result_id), "u64")?
+    assert (c_u64[3].to_u64() | (c_u64[4].to_u64() << 32)) == 0x0123_4567_89AB_CDEFu64
+    let c_f64 = expect_some(find_inst_op(res.words, spirv_decode.Op.CONSTANT, res.patched[7].result_id), "f64")?
+    assert (c_f64[3].to_u64() | (c_f64[4].to_u64() << 32)) == 0x4009_21FB_5444_2D18u64
+
+    // Post-patch reflection reports updated WorkgroupSize [128, 1, 1].
+    let ep_after = reflect_entry_point(res.words, "main")?
+    assert ep_after.local_size == .Some([128u32, 1u32, 1u32])
+}
+
+test "apply spec constants rejects invalid entries sizes malformed spirv and SpecConstantOp" {
+    let words = build_all_scalar_spec_spv()
+    let data4: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    let data8: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    // Out-of-bounds offset.
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 2u32, offset: 4u32, size: 4u64 }], data4)) is .Err(.InvalidInput { .. })
+    // Offset + size overflow.
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 2u32, offset: std.u32.MAX, size: 4u64 }], data4)) is .Err(.InvalidInput { .. })
+    // Unknown sizes (0, 1, 3, 12).
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 0u32, offset: 0u32, size: 0u64 }], data4)) is .Err(.InvalidInput { .. })
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 0u32, offset: 0u32, size: 1u64 }], data4)) is .Err(.InvalidInput { .. })
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 2u32, offset: 0u32, size: 3u64 }], data4)) is .Err(.InvalidInput { .. })
+    // Mismatched sizes (8 for i32, 4 for i64, 8 for VkBool32).
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 2u32, offset: 0u32, size: 8u64 }], data8)) is .Err(.InvalidInput { .. })
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 5u32, offset: 0u32, size: 4u64 }], data4)) is .Err(.InvalidInput { .. })
+    assert (try apply_spec_constants(words, [SpecMapEntry { constant_id: 0u32, offset: 0u32, size: 8u64 }], data8)) is .Err(.InvalidInput { .. })
+    // Duplicate constant_id.
+    let dup = [
+        SpecMapEntry { constant_id: 2u32, offset: 0u32, size: 4u64 },
+        SpecMapEntry { constant_id: 2u32, offset: 0u32, size: 4u64 },
+    ]
+    assert (try apply_spec_constants(words, dup, data4)) is .Err(.InvalidInput { .. })
+    // Malformed SPIR-V (truncated / bad magic).
+    assert (try apply_spec_constants([0x0723_0203u32, 0x0001_0300u32], [], [])) is .Err(.InvalidInput { .. })
+    assert (try apply_spec_constants([0x1234_5678u32, 0x0001_0300u32, 0u32, 2u32, 0u32], [], [])) is .Err(.InvalidInput { .. })
+
+    // LocalSizeId specialized to 0 rejected.
+    let cs = build_spec_compute_spv("main")
+    let zero_wg = SpecializationBuilder.new()
+    zero_wg.push_u32(1u32, 0u32)
+    let zi = zero_wg.finish()
+    assert (try apply_spec_constants(cs, zi.entries, zi.data)) is .Err(.InvalidInput { .. })
+
+    // OpSpecConstantOp returns Unsupported.
+    let oa = TestSpvAsm.new()
+    let tv = oa.id()
+    let tf = oa.id()
+    let ti = oa.id()
+    let c1 = oa.id()
+    let sc_op = oa.id()
+    let fm = oa.id()
+    let lb = oa.id()
+    oa.op(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    oa.op(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    oa.op_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, fm], "main", [])
+    oa.op(spirv_decode.Op.TYPE_VOID, [tv])
+    oa.op(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    oa.op(spirv_decode.Op.TYPE_INT, [ti, 32u32, 1u32])
+    oa.op(spirv_decode.Op.CONSTANT, [ti, c1, 1u32])
+    oa.op(spirv_decode.Op.SPEC_CONSTANT_OP, [ti, sc_op, spirv_decode.Op.I_ADD, c1, c1])
+    oa.op(spirv_decode.Op.FUNCTION, [tv, fm, 0u32, tf])
+    oa.op(spirv_decode.Op.LABEL, [lb])
+    oa.op(spirv_decode.Op.RETURN, [])
+    oa.op(spirv_decode.Op.FUNCTION_END, [])
+    assert (try apply_spec_constants(oa.words, [], [])) is .Err(.Unsupported { .. })
+
+    // Dangling SpecId decoration on plain OpConstant rejected.
+    let da = TestSpvAsm.new()
+    let dtv = da.id()
+    let dtf = da.id()
+    let dti = da.id()
+    let dc1 = da.id()
+    let dfm = da.id()
+    let dlb = da.id()
+    da.op(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    da.op(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    da.op_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, dfm], "main", [])
+    da.op(spirv_decode.Op.DECORATE, [dc1, spirv_decode.Decoration.SPEC_ID, 0u32])
+    da.op(spirv_decode.Op.TYPE_VOID, [dtv])
+    da.op(spirv_decode.Op.TYPE_FUNCTION, [dtf, dtv])
+    da.op(spirv_decode.Op.TYPE_INT, [dti, 32u32, 1u32])
+    da.op(spirv_decode.Op.CONSTANT, [dti, dc1, 1u32])
+    da.op(spirv_decode.Op.FUNCTION, [dtv, dfm, 0u32, dtf])
+    da.op(spirv_decode.Op.LABEL, [dlb])
+    da.op(spirv_decode.Op.RETURN, [])
+    da.op(spirv_decode.Op.FUNCTION_END, [])
+    assert (try apply_spec_constants(da.words, [], [])) is .Err(.InvalidInput { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 4. VkPipelineCache codec, merge, and disk store tests
+// ---------------------------------------------------------------------------
+
+test "pipeline cache header layout encode decode merge and corruption rejection" {
+    let hdr = test_cache_header()
+    let mtlb_a = make_test_mtlb("main0", 2u8)
+    let mtlb_b = make_test_mtlb("main_b", 2u8)
+    let mtlb_alt = make_test_mtlb("main_alt", 2u8)
+    let k1 = shader_types.hash128(b"key-one")
+    let k2 = shader_types.hash128(b"key-two")
+
+    let e1 = PipelineCacheEntry {
+        key: k1
+        producer: .SpirvMsl
+        stage: .Compute
+        entry_point: "main0"
+        msl: .Some("kernel void main0() {}")
+        metallib: mtlb_a.clone()
+    }
+    let e2 = PipelineCacheEntry {
+        key: k2
+        producer: .SpirvMsl
+        stage: .Compute
+        entry_point: "main_b"
+        msl: .None
+        metallib: mtlb_b.clone()
+    }
+    let e1_alt = PipelineCacheEntry {
+        key: k1
+        producer: .SpirvMsl
+        stage: .Compute
+        entry_point: "main_alt"
+        msl: .Some("kernel void main_alt() {}")
+        metallib: mtlb_alt
+    }
+
+    // Empty store is exact 64 bytes with canonical 32-byte Vulkan header + ASPFVK01.
+    let empty_blob = PipelineCacheStore.new(hdr).encode()
+    assert empty_blob.len() == 64u64
+    assert std.bytes.load_u32_le(empty_blob, 0u64) == 32u32
+    assert std.bytes.load_u32_le(empty_blob, 4u64) == 1u32
+    assert std.bytes.load_u32_le(empty_blob, 8u64) == hdr.vendor_id
+    assert std.bytes.load_u32_le(empty_blob, 12u64) == hdr.device_id
+    assert shader_types.slice_eq(empty_blob[32u64..40u64], b"ASPFVK01")
+    let empty_dec = PipelineCacheStore.decode(empty_blob, hdr)?
+    assert empty_dec.is_empty()
+
+    // Canonical serialization regardless of insertion order.
+    let s1 = PipelineCacheStore.new(hdr)
+    s1.put(e1.clone())?
+    s1.put(e2.clone())?
+    let s2 = PipelineCacheStore.new(hdr)
+    s2.put(e2.clone())?
+    s2.put(e1.clone())?
+    let blob = s1.encode()
+    assert blob == s2.encode()
+
+    let dec = PipelineCacheStore.decode(blob, hdr)?
+    assert dec.len() == 2u64
+    assert dec.get(k1) == .Some(e1.clone())
+    assert dec.get(k2) == .Some(e2.clone())
+
+    // Merge preserves first valid entry (dst wins over src).
+    let dst = PipelineCacheStore.new(hdr)
+    dst.put(e1.clone())?
+    let src = PipelineCacheStore.new(hdr)
+    src.put(e1_alt.clone())?
+    src.put(e2.clone())?
+    let added = dst.merge(src)?
+    assert added == 1u64
+    assert dst.len() == 2u64
+    assert dst.get(k1) == .Some(e1.clone())
+    assert dst.get(k2) == .Some(e2.clone())
+
+    // Merge rejects mismatched header without mutating dst.
+    let bad_hdr = PipelineCacheHeader.new(hdr.vendor_id + 1u32, hdr.device_id, hdr.pipeline_cache_uuid)
+    let bad_src = PipelineCacheStore.new(bad_hdr)
+    bad_src.put(e2.clone())?
+    assert (try dst.merge(bad_src)) is .Err(.CacheHeaderMismatch { .. })
+
+    // Header mismatches: vendorID, deviceID, UUID.
+    assert (try PipelineCacheStore.decode(blob, bad_hdr)) is .Err(.CacheHeaderMismatch { .. })
+    let bad_dev = PipelineCacheHeader.new(hdr.vendor_id, hdr.device_id + 1u32, hdr.pipeline_cache_uuid)
+    assert (try PipelineCacheStore.decode(blob, bad_dev)) is .Err(.CacheHeaderMismatch { .. })
+    let bad_uuid = hdr.pipeline_cache_uuid
+    bad_uuid[15] = bad_uuid[15] ^ 0x01u8
+    let bad_uuid_hdr = PipelineCacheHeader.new(hdr.vendor_id, hdr.device_id, bad_uuid)
+    assert (try PipelineCacheStore.decode(blob, bad_uuid_hdr)) is .Err(.CacheHeaderMismatch { .. })
+
+    // Truncated header & truncated payload.
+    assert (try PipelineCacheStore.decode(blob[0u64..16u64], hdr)) is .Err(.CacheCorrupt { .. })
+    assert (try PipelineCacheStore.decode(blob[0u64..60u64], hdr)) is .Err(.CacheCorrupt { .. })
+    assert (try PipelineCacheStore.decode(blob[0u64..blob.len() - 1u64], hdr)) is .Err(.CacheCorrupt { .. })
+
+    // Corrupt headerSize & headerVersion.
+    let bad_hs = blob.clone()
+    std.bytes.store_u32_le_slice(mut bad_hs, 0u64, 36u32)
+    assert (try PipelineCacheStore.decode(bad_hs, hdr)) is .Err(.CacheHeaderMismatch { .. })
+    let bad_hv = blob.clone()
+    std.bytes.store_u32_le_slice(mut bad_hv, 4u64, 2u32)
+    assert (try PipelineCacheStore.decode(bad_hv, hdr)) is .Err(.CacheHeaderMismatch { .. })
+
+    // Corrupt payload byte (CRC32/FNV mismatch) and corrupt FNV alone.
+    let flip = blob.clone()
+    flip[55] = flip[55] ^ 0x80u8
+    assert (try PipelineCacheStore.decode(flip, hdr)) is .Err(.CacheCorrupt { .. })
+    let flip_fnv = blob.clone()
+    flip_fnv[flip_fnv.len() - 1u64] = flip_fnv[flip_fnv.len() - 1u64] ^ 0x01u8
+    assert (try PipelineCacheStore.decode(flip_fnv, hdr)) is .Err(.CacheCorrupt { .. })
+
+    // Oversized entry count (even with recomputed checksum).
+    let over_cnt = empty_blob.clone()
+    std.bytes.store_u32_le_slice(mut over_cnt, 48u64, MAX_PIPELINE_CACHE_ENTRIES + 1u32)
+    rehash_cache_blob(mut over_cnt)
+    assert (try PipelineCacheStore.decode(over_cnt, hdr)) is .Err(.CacheTooLarge { .. })
+    let fit_cnt = empty_blob.clone()
+    std.bytes.store_u32_le_slice(mut fit_cnt, 48u64, 10u32)
+    rehash_cache_blob(mut fit_cnt)
+    assert (try PipelineCacheStore.decode(fit_cnt, hdr)) is .Err(.CacheCorrupt { .. })
+
+    // Trailing byte (even with recomputed checksum).
+    let trail = blob.clone()
+    trail.push(0xAAu8)
+    assert (try PipelineCacheStore.decode(trail, hdr)) is .Err(.CacheCorrupt { .. })
+
+    // Invalid MTLB payload rejected by put.
+    let bad_entry = PipelineCacheEntry {
+        key: k1
+        producer: .SpirvMsl
+        stage: .Compute
+        entry_point: "main0"
+        msl: .None
+        metallib: [0x4Du8, 0x54u8, 0x4Cu8, 0x42u8, 0x00u8]
+    }
+    assert (try dst.put(bad_entry)) is .Err(.CacheCorrupt { .. })
+}
+
+test "pipeline cache atomic disk save bounded load and symlink rejection" {
+    let hdr = test_cache_header()
+    let store = PipelineCacheStore.new(hdr)
+    let k = shader_types.hash128(b"disk-key")
+    store.put(PipelineCacheEntry {
+        key: k
+        producer: .SpirvMsl
+        stage: .Compute
+        entry_point: "main0"
+        msl: .Some("kernel void main0() {}")
+        metallib: make_test_mtlb("main0", 2u8)
+    })?
+
+    provide { std.sys.MemFs } {
+        let p = "/cache/sub/vk.bin"
+        store.save_file(p)?
+        let loaded = PipelineCacheStore.load_file(p, hdr, 1u64 << 20)?
+        assert loaded.len() == 1u64
+        assert loaded.get(k) == store.get(k)
+        // Bounded limit too small -> CacheTooLarge.
+        assert (try PipelineCacheStore.load_file(p, hdr, 32u64)) is .Err(.CacheTooLarge { .. })
+        // Empty path rejected.
+        assert (try PipelineCacheStore.load_file("", hdr, 1024u64)) is .Err(.InvalidInput { .. })
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("vk-pcache-link-") { td =>
+            let real_path = std.path.join(td, "real.bin")
+            let link_path = std.path.join(td, "link.bin")
+            store.save_file(real_path)?
+            std.sys.Fs.symlink(real_path, link_path)?
+            assert (try PipelineCacheStore.load_file(link_path, hdr, 1u64 << 20)) is .Err(.IoError { .. })
+        }?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Embedded PE32+ shader scanner tests
+// ---------------------------------------------------------------------------
+
+test "pe scan finds dxbc spirv and mtlb skips executable discardable false positives and dedups" {
+    let dxil = make_test_dxbc(dxbc_core.FOURCC_DXIL, [0x10u8, 0x20u8, 0x30u8, 0x40u8])?
+    let shex = make_test_dxbc(dxbc_core.FOURCC_SHEX, [0x50u8, 0x60u8, 0x70u8, 0x80u8])?
+    let shdr = make_test_dxbc(dxbc_core.FOURCC_SHDR, [0x01u8, 0x02u8, 0x03u8, 0x04u8])?
+    let non_shader_dxbc = make_test_dxbc(dxbc_core.FOURCC_STAT, [0xAAu8; 8])?
+    let corrupt_dxil = dxil.clone()
+    corrupt_dxil[corrupt_dxil.len() - 1u64] = corrupt_dxil[corrupt_dxil.len() - 1u64] ^ 0xFFu8
+
+    let spv1 = spirv_decode.sample_vulkan_compute_spirv()
+    let spv2 = spirv_decode.encode_words_le(build_spec_compute_spv("spv_two"))
+    let spv_in_text = spirv_decode.encode_words_le(build_spec_compute_spv("only_in_text"))
+    let spv_in_reloc = spirv_decode.encode_words_le(build_spec_compute_spv("only_in_reloc"))
+
+    let mtlb1 = make_test_mtlb("fn_one", 2u8)
+    let mtlb2 = make_test_mtlb("fn_two", 1u8)
+
+    let rdata = std.bytes.Bytes.new()
+    // False-positive DXBC / MTLB / SPIR-V headers.
+    rdata.push_bytes(b"DXBC")
+    rdata.push_bytes([0u8; 16])
+    port_bytes.append_u16_le(mut rdata, 9u16) // bad major version
+    port_bytes.append_u16_le(mut rdata, 0u16)
+    port_bytes.append_u32_le(mut rdata, 32u32)
+    port_bytes.append_u32_le(mut rdata, 0u32)
+    rdata.push_bytes(non_shader_dxbc)
+    rdata.push_bytes(corrupt_dxil)
+    rdata.push_bytes(b"MTLB")
+    rdata.push_bytes([0u8; 12])
+    port_bytes.append_u64_le(mut rdata, 999_999_999u64) // oversized file_size
+    rdata.push_bytes([0x03u8, 0x02u8, 0x23u8, 0x07u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+
+    let off_dxil = rdata.len()
+    rdata.push_bytes(dxil)
+    rdata.push_bytes([0xCCu8; 3]) // unaligned gap
+    let off_shex = rdata.len()
+    rdata.push_bytes(shex)
+    rdata.push_bytes([0u8; 5])
+    let off_shdr = rdata.len()
+    rdata.push_bytes(shdr)
+    // Back-to-back SPIR-V modules with zero gap between spv1 and spv2!
+    let off_spv1 = rdata.len()
+    rdata.push_bytes(spv1)
+    let off_spv2 = rdata.len()
+    rdata.push_bytes(spv2)
+    // Duplicate of spv1 inside .rdata.
+    rdata.push_bytes(spv1)
+    let off_mtlb1 = rdata.len()
+    rdata.push_bytes(mtlb1)
+
+    let data_sec = std.bytes.Bytes.new()
+    data_sec.push_bytes([0x55u8; 16])
+    data_sec.push_bytes(mtlb1) // cross-section duplicate
+    let off_mtlb2 = data_sec.len()
+    data_sec.push_bytes(mtlb2)
+
+    let pe = build_synthetic_pe(spv_in_text, rdata.view_of(), data_sec.view_of(), spv_in_reloc)?
+    let report = scan_pe_shaders(pe.bytes)?
+    assert report.sections_scanned == 2u64
+    assert report.duplicates_skipped == 2u64
+    assert report.total_valid_found == 9u64
+    assert report.hits.len() == 7u64
+
+    assert report.hits[0].section_name == ".rdata"
+    assert report.hits[0].format == .DxilSm6
+    assert report.hits[0].file_offset == pe.rdata_raw + off_dxil
+    assert report.hits[0].rva == pe.rdata_rva + off_dxil.to_u32()
+    assert report.hits[0].size == dxil.len()
+    assert shader_types.slice_eq(report.hits[0].slice(pe.bytes)?, dxil)
+
+    assert report.hits[1].format == .DxbcSm45
+    assert report.hits[1].file_offset == pe.rdata_raw + off_shex
+    assert report.hits[2].format == .DxbcSm45
+    assert report.hits[2].file_offset == pe.rdata_raw + off_shdr
+
+    assert report.hits[3].format == .Spirv
+    assert report.hits[3].file_offset == pe.rdata_raw + off_spv1
+    assert report.hits[3].size == spv1.len()
+    assert shader_types.slice_eq(report.hits[3].slice(pe.bytes)?, spv1)
+
+    assert report.hits[4].format == .Spirv
+    assert report.hits[4].file_offset == pe.rdata_raw + off_spv2
+    assert report.hits[4].size == spv2.len()
+    assert shader_types.slice_eq(report.hits[4].slice(pe.bytes)?, spv2)
+
+    assert report.hits[5].format == .Mtlb
+    assert report.hits[5].file_offset == pe.rdata_raw + off_mtlb1
+    assert shader_types.slice_eq(report.hits[5].slice(pe.bytes)?, mtlb1)
+
+    assert report.hits[6].section_name == ".data"
+    assert report.hits[6].format == .Mtlb
+    assert report.hits[6].file_offset == pe.data_raw + off_mtlb2
+    assert report.hits[6].rva == pe.data_rva + off_mtlb2.to_u32()
+
+    // Non-deduplicated + discardable enabled includes the 2 duplicates and .reloc SPIR-V (still not .text).
+    let opts = PeScanOptions { deduplicate: false, include_discardable: true }
+    let full = scan_pe_shaders_with_options(pe.bytes, opts)?
+    assert full.sections_scanned == 3u64
+    assert full.hits.len() == 10u64
+
+    // Non-PE rejected.
+    assert (try scan_pe_shaders(b"not a PE file at all")) is .Err(.InvalidInput { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pure translation, cache-key isolation, and live xcrun metal/metallib test
+// ---------------------------------------------------------------------------
+
+test "translate vulkan shader isolates cache keys across spec constants and binding plans" {
+    let words = build_spec_compute_spv("main")
+    let sb_a = SpecializationBuilder.new()
+    sb_a.push_f32(0u32, 1.5f32)
+    sb_a.push_u32(1u32, 32u32)
+    let spec_a = sb_a.finish()
+
+    // Identical specialization values in reversed order must share the same cache key.
+    let sb_a_rev = SpecializationBuilder.new()
+    sb_a_rev.push_u32(1u32, 32u32)
+    sb_a_rev.push_f32(0u32, 1.5f32)
+    let spec_a_rev = sb_a_rev.finish()
+
+    let sb_b = SpecializationBuilder.new()
+    sb_b.push_f32(0u32, 4.25f32)
+    sb_b.push_u32(1u32, 64u32)
+    let spec_b = sb_b.finish()
+
+    let push = [vulkan_types.VkPushConstantRange { stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT, offset: 0u32, size: 4u32 }]
+    let plan1 = VulkanBindingPlan.build([
+        DescriptorBindingSpec.simple(0u32, 0u32, .StorageBuffer),
+        DescriptorBindingSpec.simple(0u32, 1u32, .StorageBuffer),
+    ], push, BindingPlanConfig.default())?
+    let plan2 = VulkanBindingPlan.build([
+        DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .StorageBuffer, explicit_buffer_slot: .Some(2u32) },
+        DescriptorBindingSpec { set: 0u32, binding: 1u32, descriptor_type: .StorageBuffer, explicit_buffer_slot: .Some(5u32) },
+    ], push, BindingPlanConfig { push_constant_buffer_index: 27u32 })?
+
+    let opts = VulkanCompileOptions.default()
+    let fp = "metal=test|metallib=test"
+    let ka1 = compute_vulkan_shader_key(words, "main", .Some(spec_a.clone()), .Some(plan1.clone()), opts, fp)?
+    let ka1_rev = compute_vulkan_shader_key(words, "main", .Some(spec_a_rev), .Some(plan1.clone()), opts, fp)?
+    let kb1 = compute_vulkan_shader_key(words, "main", .Some(spec_b.clone()), .Some(plan1.clone()), opts, fp)?
+    let ka2 = compute_vulkan_shader_key(words, "main", .Some(spec_a.clone()), .Some(plan2.clone()), opts, fp)?
+    assert ka1 == ka1_rev
+    assert ka1 != kb1
+    assert ka1 != ka2
+    assert kb1 != ka2
+
+    let tr = translate_vulkan_shader(words, "main", .Some(spec_a), .Some(plan2), opts)?
+    assert tr.producer == .SpirvMsl
+    assert tr.msl_entry_point == "main0"
+    assert tr.workgroup_size == [32u32, 1u32, 1u32]
+    assert tr.msl.contains("[[buffer(2)]]")
+    assert tr.msl.contains("[[buffer(5)]]")
+    assert tr.msl.contains("[[buffer(27)]]")
+    assert tr.msl.contains("1.5f")
+
+    // Incomplete binding plan (missing push range or missing descriptor) rejected cleanly.
+    let no_push_plan = VulkanBindingPlan.build([
+        DescriptorBindingSpec.simple(0u32, 0u32, .StorageBuffer),
+        DescriptorBindingSpec.simple(0u32, 1u32, .StorageBuffer),
+    ], [], BindingPlanConfig.default())?
+    assert (try translate_vulkan_shader(words, "main", .None, .Some(no_push_plan), opts)) is .Err(.InvalidInput { .. })
+
+    // Cache-only compile (toolchain = .None) fails cleanly on miss without writing to cache.
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let mem_cache = make_disk_shader_cache("/vk-cache", "v1")?
+        assert (try translate_and_compile_with_fingerprint(words, "main", .None, .None, opts, .None, fp, mut mem_cache)) is .Err(.ToolchainUnavailable { .. })
+        // Producer tag spoof in shader_cache is rejected on load.
+        let key_def = compute_vulkan_shader_key(words, "main", .None, .None, opts, fp)?
+        let spoof = shader_types.CompiledShader {
+            producer: .Msl
+            native_bindings: .None
+            metallib: make_test_mtlb("main0", 2u8)
+            function_name: "main0"
+            stage: .Compute
+            reflection: shader_types.ShaderReflection {
+                stage: .Compute
+                function_name: "main0"
+                resources: []
+                needs_function_constants: false
+                function_constants: []
+                info: .Compute { threadgroup_size: [64u32, 1u32, 1u32] }
+                json: shader_hub.PASSTHROUGH_MSL_REFLECTION_TAG
+            }
+            key: key_def
+        }
+        mem_cache.store(move spoof)?
+        assert (try translate_and_compile_with_fingerprint(words, "main", .None, .None, opts, .None, fp, mut mem_cache)) is .Err(.CacheError { .. })
+    }
+}
+
+test "live xcrun metal compiles specialized spirv caches isolates and round-trips pipeline cache" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let require_metal = std.sys.Env.var_non_empty("PORT_VK_SHADER_REQUIRE_METAL") is .Some(v)
+            && v != "0"
+        let tc: shader_tools.MetalToolchain = match (try discover_toolchain()) {
+            .Ok(found) => found
+            .Err(.ToolchainUnavailable { message }) => {
+                if require_metal || xcrun_reports_metal_present() {
+                    std.r#test.fail_msg("Metal toolchain is required/available but discover_toolchain failed: $message")
+                }
+                return
+            }
+            .Err(other) => {
+                std.r#test.fail_msg("unexpected discover_toolchain error: ${other.message()}")
+                return
+            }
+        }
+
+        let fp = probe_toolchain_fingerprint(tc)?
+        assert fp.starts_with("metal=")
+        assert fp.contains("|metallib=")
+
+        let words = build_spec_compute_spv("main")
+        let sb1 = SpecializationBuilder.new()
+        sb1.push_f32(0u32, 1.5f32)
+        sb1.push_u32(1u32, 32u32)
+        sb1.push_bool(2u32, true)
+        let spec1 = sb1.finish()
+
+        let sb2 = SpecializationBuilder.new()
+        sb2.push_f32(0u32, 4.25f32)
+        sb2.push_u32(1u32, 64u32)
+        sb2.push_bool(2u32, false)
+        let spec2 = sb2.finish()
+
+        let push = [vulkan_types.VkPushConstantRange { stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT, offset: 0u32, size: 4u32 }]
+        let plan_default = VulkanBindingPlan.build([
+            DescriptorBindingSpec.simple(0u32, 0u32, .StorageBuffer),
+            DescriptorBindingSpec.simple(0u32, 1u32, .StorageBuffer),
+        ], push, BindingPlanConfig.default())?
+        let plan_remapped = VulkanBindingPlan.build([
+            DescriptorBindingSpec { set: 0u32, binding: 0u32, descriptor_type: .StorageBuffer, explicit_buffer_slot: .Some(3u32) },
+            DescriptorBindingSpec { set: 0u32, binding: 1u32, descriptor_type: .StorageBuffer, explicit_buffer_slot: .Some(6u32) },
+        ], push, BindingPlanConfig { push_constant_buffer_index: 26u32 })?
+
+        std.r#test.with_temp_dir("vk-shader-hub-live-") { td =>
+            let cache_dir = std.path.join(td, "shader-cache")
+            let scratch = std.path.join(td, "scratch")
+            std.sys.Fs.make_dir_all(scratch)?
+            let ns = "vulkan-shader-hub-live-v1"
+            let cache = make_disk_shader_cache(cache_dir, ns)?
+            let opts = VulkanCompileOptions { temp_dir: .Some(scratch) }
+
+            // 1. Compile spec1 via the 6-arg `translate_and_compile` entry point (miss -> valid MTLB).
+            let c1 = translate_and_compile(words, "main", .Some(spec1.clone()), .Some(plan_default.clone()), tc, mut cache)?
+            assert !c1.cache_hit
+            assert c1.producer == .SpirvMsl
+            assert c1.format == .Spirv
+            assert c1.stage == .Compute
+            assert c1.spirv_entry_point == "main"
+            assert c1.msl_entry_point == "main0"
+            assert c1.reflection.renamed_from_main
+            assert c1.workgroup_size == [32u32, 1u32, 1u32]
+            assert c1.msl is .Some(_)
+            let info1 = shader_tools.parse_metallib(c1.metallib)?
+            assert expect_some(info1.find_function("main0"), "main0 c1")?.func_type == .Kernel
+
+            // 2. Compile spec2 with different specialization values -> distinct key & valid MTLB.
+            let c2 = translate_and_compile_with_options(words, "main", .Some(spec2.clone()), .Some(plan_default.clone()), opts, tc, mut cache)?
+            assert !c2.cache_hit
+            assert c2.key != c1.key
+            assert c2.patched_hash != c1.patched_hash
+            assert c2.source_hash == c1.source_hash
+            assert c2.workgroup_size == [64u32, 1u32, 1u32]
+            let info2 = shader_tools.parse_metallib(c2.metallib)?
+            assert expect_some(info2.find_function("main0"), "main0 c2")?.func_type == .Kernel
+            assert c2.metallib != c1.metallib
+
+            // 3. Compile spec1 with remapped binding plan -> distinct key & distinct MTLB.
+            let c3 = translate_and_compile_with_options(words, "main", .Some(spec1.clone()), .Some(plan_remapped), opts, tc, mut cache)?
+            assert !c3.cache_hit
+            assert c3.key != c1.key
+            assert c3.key != c2.key
+            let info3 = shader_tools.parse_metallib(c3.metallib)?
+            assert expect_some(info3.find_function("main0"), "main0 c3")?.func_type == .Kernel
+
+            // 4. Warm hit + fresh cold disk hit preserve producer and exact MTLB bytes.
+            let warm1 = translate_and_compile(words, "main", .Some(spec1.clone()), .Some(plan_default.clone()), tc, mut cache)?
+            assert warm1.cache_hit
+            assert warm1.key == c1.key
+            assert warm1.producer == .SpirvMsl
+            assert warm1.msl.is_none()
+            assert warm1.metallib == c1.metallib
+
+            let cold_cache = make_disk_shader_cache(cache_dir, ns)?
+            let cold2 = translate_and_compile_with_options(words, "main", .Some(spec2), .Some(plan_default), opts, tc, mut cold_cache)?
+            assert cold2.cache_hit
+            assert cold2.key == c2.key
+            assert cold2.producer == .SpirvMsl
+            assert cold2.metallib == c2.metallib
+
+            // 5. VkPipelineCache serialize -> merge -> reload -> hit, plus corrupt UUID/checksum rejection.
+            let fp_bytes: [u8] = fp
+            let hdr = PipelineCacheHeader.new(0x106Bu32, 0x0004_0000u32, uuid_from_hash(shader_types.hash128(fp_bytes)))
+            let pstore1 = PipelineCacheStore.new(hdr)
+            pstore1.put(c1.to_pipeline_cache_entry())?
+            let pstore2 = PipelineCacheStore.new(hdr)
+            // Insert conflicting entry under c1.key to prove merge preserves first valid entry (c1).
+            let dup_c1 = c1.to_pipeline_cache_entry()
+            dup_c1.msl = .Some("// later duplicate should be ignored")
+            pstore2.put(dup_c1)?
+            pstore2.put(c2.to_pipeline_cache_entry())?
+
+            let p1_path = std.path.join(td, "pc1.bin")
+            let p2_path = std.path.join(td, "pc2.bin")
+            let merged_path = std.path.join(td, "merged.bin")
+            pstore1.save_file(p1_path)?
+            pstore2.save_file(p2_path)?
+
+            let r1 = PipelineCacheStore.load_file(p1_path, hdr, 64u64 << 20)?
+            let r2 = PipelineCacheStore.load_file(p2_path, hdr, 64u64 << 20)?
+            let merged_added = r1.merge(r2)?
+            assert merged_added == 1u64
+            r1.save_file(merged_path)?
+
+            let reloaded = PipelineCacheStore.load_file(merged_path, hdr, 64u64 << 20)?
+            assert reloaded.len() == 2u64
+            let hit1 = expect_some(reloaded.get(c1.key), "reloaded c1")?
+            assert hit1.metallib == c1.metallib
+            assert hit1.msl == c1.msl
+            assert hit1.producer == .SpirvMsl
+            let hit2 = expect_some(reloaded.get(c2.key), "reloaded c2")?
+            assert hit2.metallib == c2.metallib
+
+            // Corrupt UUID and checksum rejection on the live serialized blob.
+            let raw_merged = std.sys.Fs.read(merged_path)?
+            assert std.bytes.load_u32_le(raw_merged, 0u64) == 32u32
+            assert std.bytes.load_u32_le(raw_merged, 4u64) == 1u32
+            assert shader_types.slice_eq(raw_merged[32u64..40u64], b"ASPFVK01")
+            let bad_uuid = hdr.pipeline_cache_uuid
+            bad_uuid[0] = bad_uuid[0] ^ 0xFFu8
+            assert (try PipelineCacheStore.decode(raw_merged, PipelineCacheHeader.new(hdr.vendor_id, hdr.device_id, bad_uuid))) is .Err(.CacheHeaderMismatch { .. })
+            let bad_crc = raw_merged.clone()
+            let mid = bad_crc.len() / 2u64
+            bad_crc[mid] = bad_crc[mid] ^ 0x01u8
+            assert (try PipelineCacheStore.decode(bad_crc, hdr)) is .Err(.CacheCorrupt { .. })
+
+            // 6. Embed the real live-compiled MTLB + SPIR-V + DXBC + false-positive magic in a PE32+.
+            let dxbc_live = make_test_dxbc(dxbc_core.FOURCC_DXIL, [0x42u8; 8])?
+            let spv_live = spirv_decode.encode_words_le(words)
+            let sec = std.bytes.Bytes.new()
+            sec.push_bytes(b"MTLBfakeDXBCfake")
+            sec.push_bytes([0x03u8, 0x02u8, 0x23u8, 0x07u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+            sec.push_bytes(dxbc_live)
+            sec.push_bytes(spv_live)
+            sec.push_bytes(c1.metallib)
+            let pe_live = build_synthetic_pe([], sec.view_of(), [], [])?
+            let scan = scan_pe_shaders(pe_live.bytes)?
+            assert scan.hits.len() == 3u64
+            assert scan.hits[0].format == .DxilSm6
+            assert scan.hits[1].format == .Spirv
+            assert scan.hits[2].format == .Mtlb
+            assert scan.hits[2].size == c1.metallib.len()
+        }?
+    }
+}

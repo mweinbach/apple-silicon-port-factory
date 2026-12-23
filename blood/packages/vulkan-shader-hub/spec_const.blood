@@ -1,0 +1,593 @@
+/// Pure, bounds-checked, bit-exact SPIR-V specialization-constant patcher.
+///
+/// Resolves `OpDecorate id SpecId N` paired with `OpSpecConstantTrue`,
+/// `OpSpecConstantFalse`, and `OpSpecConstant` (32-bit int/float/bool and
+/// 64-bit int/float) directly into `OpConstantTrue`, `OpConstantFalse`, and
+/// `OpConstant` without lossy floating-point conversion. Preserves the 5-word
+/// SPIR-V header, `bound`, and instruction word counts, strips now-invalid
+/// `SpecId` decorations on frozen constants, folds `OpSpecConstantComposite`
+/// when all operands are constant, and returns `Unsupported` for
+/// `OpSpecConstantOp` (or non-foldable `OpSpecConstantComposite`) expressions.
+namespace vulkan_shader_hub
+
+/// Maximum number of `SpecMapEntry` items accepted in one `SpecializationInfo`.
+pub const MAX_SPEC_MAP_ENTRIES: u64 = 4096u64
+
+/// Safe value-type mirror of `VkSpecializationMapEntry` (`constantID`, `offset`, `size`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct SpecMapEntry {
+    pub constant_id: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub size: u64 = 0u64
+}
+
+/// Convert a `vulkan_types.VkSpecializationMapEntry` into `SpecMapEntry`.
+pub fn SpecMapEntry.from_vk(e: vulkan_types.VkSpecializationMapEntry) -> SpecMapEntry {
+    SpecMapEntry {
+        constant_id: e.constant_id
+        offset: e.offset
+        size: e.size
+    }
+}
+
+/// Convert `SpecMapEntry` into a `vulkan_types.VkSpecializationMapEntry`.
+pub fn SpecMapEntry.to_vk(e: SpecMapEntry) -> vulkan_types.VkSpecializationMapEntry {
+    vulkan_types.VkSpecializationMapEntry {
+        constant_id: e.constant_id
+        offset: e.offset
+        size: e.size
+    }
+}
+
+/// Owned specialization-constant map entries plus raw little-endian payload buffer.
+@derive(Eq, Hash, Show, Default)
+pub struct SpecializationInfo {
+    pub entries: Vec<SpecMapEntry> = []
+    pub data: Vec<u8> = []
+}
+
+/// Construct an empty `SpecializationInfo` (all spec constants keep their SPIR-V defaults).
+pub fn SpecializationInfo.empty() -> SpecializationInfo {
+    SpecializationInfo {}
+}
+
+/// Construct a `SpecializationInfo` from copied `entries` and `data`.
+pub fn SpecializationInfo.new(entries: [SpecMapEntry], data: [u8]) -> SpecializationInfo {
+    let ev: Vec<SpecMapEntry> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        ev.push(entries[i])
+    }
+    SpecializationInfo {
+        entries: ev
+        data: shader_tools.slice_to_vec(data)
+    }
+}
+
+/// Validate `entries` against `data` and mix their canonical `(constant_id, bytes)`
+/// mapping (sorted by `constant_id`, independent of raw buffer layout/order) into `k`.
+pub fn SpecializationInfo.hash_into(
+    info: SpecializationInfo,
+    mut k: shader_types.KeyHasher,
+) fails { VulkanShaderHubError } {
+    let _ = validate_spec_entries(info.entries, info.data)?
+    let sorted: Vec<SpecMapEntry> = Vec.with_capacity(info.entries.len())
+    for i in 0u64..info.entries.len() {
+        sorted.push(info.entries[i])
+    }
+    sorted.sort_by_key { e => e.constant_id }
+    k.u32(sorted.len().to_u32())
+    for i in 0u64..sorted.len() {
+        let e = sorted[i]
+        let start = e.offset.to_u64()
+        let slice = try { port_bytes.read_slice(info.data, start, e.size)? } catch {
+            _ => fail .InvalidInput {
+                message: "SpecMapEntry constant_id=${e.constant_id} range [${e.offset}, +${e.size}) out of bounds"
+            }
+        }
+        k.u32(e.constant_id)
+        k.bytes(slice)
+    }
+}
+
+/// Ergonomic builder for constructing validated `SpecializationInfo` payloads.
+pub struct SpecializationBuilder {
+    priv entries: Vec<SpecMapEntry>
+    priv data: std.bytes.Bytes
+}
+
+/// Create an empty `SpecializationBuilder`.
+pub fn SpecializationBuilder.new() -> SpecializationBuilder {
+    SpecializationBuilder {
+        entries: []
+        data: std.bytes.Bytes.new()
+    }
+}
+
+/// Append a `VkBool32` (4-byte) specialization constant entry (`0` or `1`).
+pub fn SpecializationBuilder.push_bool(mut b: SpecializationBuilder, constant_id: u32, value: bool) {
+    let off = b.data.len().to_u32()
+    port_bytes.append_u32_le(mut b.data, if value { 1u32 } else { 0u32 })
+    b.entries.push(SpecMapEntry { constant_id, offset: off, size: 4u64 })
+}
+
+/// Append a 32-bit unsigned integer specialization constant entry.
+pub fn SpecializationBuilder.push_u32(mut b: SpecializationBuilder, constant_id: u32, value: u32) {
+    let off = b.data.len().to_u32()
+    port_bytes.append_u32_le(mut b.data, value)
+    b.entries.push(SpecMapEntry { constant_id, offset: off, size: 4u64 })
+}
+
+/// Append a 32-bit signed integer specialization constant entry.
+pub fn SpecializationBuilder.push_i32(mut b: SpecializationBuilder, constant_id: u32, value: i32) {
+    let off = b.data.len().to_u32()
+    port_bytes.append_u32_le(mut b.data, value.to_u32())
+    b.entries.push(SpecMapEntry { constant_id, offset: off, size: 4u64 })
+}
+
+/// Append an IEEE-754 32-bit float specialization constant entry (preserving exact bit pattern).
+pub fn SpecializationBuilder.push_f32(mut b: SpecializationBuilder, constant_id: u32, value: f32) {
+    b.push_u32(constant_id, std.f32.to_bits(value))
+}
+
+/// Append a 64-bit unsigned integer specialization constant entry.
+pub fn SpecializationBuilder.push_u64(mut b: SpecializationBuilder, constant_id: u32, value: u64) {
+    let off = b.data.len().to_u32()
+    port_bytes.append_u64_le(mut b.data, value)
+    b.entries.push(SpecMapEntry { constant_id, offset: off, size: 8u64 })
+}
+
+/// Append a 64-bit signed integer specialization constant entry.
+pub fn SpecializationBuilder.push_i64(mut b: SpecializationBuilder, constant_id: u32, value: i64) {
+    let off = b.data.len().to_u32()
+    port_bytes.append_u64_le(mut b.data, value.to_u64())
+    b.entries.push(SpecMapEntry { constant_id, offset: off, size: 8u64 })
+}
+
+/// Append an IEEE-754 64-bit float specialization constant entry (preserving exact bit pattern).
+pub fn SpecializationBuilder.push_f64(mut b: SpecializationBuilder, constant_id: u32, value: f64) {
+    b.push_u64(constant_id, std.f64.to_bits(value))
+}
+
+/// Finalize `b` into an owned `SpecializationInfo`.
+pub fn SpecializationBuilder.finish(move b: SpecializationBuilder) -> SpecializationInfo {
+    SpecializationInfo {
+        entries: b.entries
+        data: std.bytes.Bytes.into_vec(move b.data)
+    }
+}
+
+/// Scalar type supported by `apply_spec_constants`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SpecScalarType {
+    Bool
+    I32
+    U32
+    F32
+    I64
+    U64
+    F64
+}
+
+/// Expected byte size of a `VkSpecializationMapEntry` targeting `ty`.
+/// Per Vulkan 10.7, boolean specialization constants use `sizeof(VkBool32) == 4`.
+pub fn SpecScalarType.byte_size(ty: SpecScalarType) -> u64 {
+    match ty {
+        .Bool | .I32 | .U32 | .F32 => 4u64
+        .I64 | .U64 | .F64 => 8u64
+    }
+}
+
+/// One resolved scalar specialization constant emitted by `apply_spec_constants_detailed`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PatchedSpecConstant {
+    pub result_id: u32
+    pub spec_id: Option<u32>
+    pub scalar: SpecScalarType
+    pub lo: u32
+    pub hi: u32
+    pub overridden: bool
+}
+
+/// Detailed output of `apply_spec_constants_detailed`.
+@derive(Eq, Show)
+pub struct SpecPatchResult {
+    pub words: Vec<u32>
+    pub patched: Vec<PatchedSpecConstant>
+    pub folded_composites: u64
+}
+
+@derive(Copy)
+priv struct SpecIntLiteral {
+    scalar: SpecScalarType
+    lo: u32
+    hi: u32
+}
+
+priv fn is_zero_or_neg_int(lit: SpecIntLiteral) -> bool {
+    match lit.scalar {
+        .U32 => lit.lo == 0u32
+        .I32 => lit.lo == 0u32 || lit.lo.to_i32() < 0i32
+        .U64 => lit.lo == 0u32 && lit.hi == 0u32
+        .I64 => (lit.lo == 0u32 && lit.hi == 0u32) || (lit.hi & 0x8000_0000u32) != 0u32
+        _ => false
+    }
+}
+
+priv fn validate_spec_entries(
+    entries: [SpecMapEntry],
+    data: [u8],
+) -> Map<u32, SpecMapEntry> fails { VulkanShaderHubError } {
+    if entries.len() > MAX_SPEC_MAP_ENTRIES {
+        fail .InvalidInput {
+            message: "specialization map entry count (${entries.len()}) exceeds maximum ($MAX_SPEC_MAP_ENTRIES)"
+        }
+    }
+    let by_id: Map<u32, SpecMapEntry> = Map.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.size != 4u64 && e.size != 8u64 {
+            fail .InvalidInput {
+                message: "SpecMapEntry constant_id=${e.constant_id} has unsupported/unknown size ${e.size} (expected 4 or 8 bytes)"
+            }
+        }
+        let start = e.offset.to_u64()
+        let _ = try { port_bytes.checked_range(start, e.size, data.len())? } catch {
+            port_bytes.BytesError.Overflow => fail .InvalidInput {
+                message: "SpecMapEntry constant_id=${e.constant_id} offset (${e.offset}) + size (${e.size}) overflows u64"
+            }
+            _ => fail .InvalidInput {
+                message: "SpecMapEntry constant_id=${e.constant_id} range [${e.offset}, +${e.size}) exceeds data length (${data.len()})"
+            }
+        }
+        if by_id.contains(e.constant_id) {
+            fail .InvalidInput {
+                message: "duplicate SpecMapEntry for constant_id=${e.constant_id}"
+            }
+        }
+        by_id.insert(e.constant_id, e)
+    }
+    by_id
+}
+
+priv fn check_spv_id(id: u32, bound: u32, ctx: str, at: u64) fails { VulkanShaderHubError } {
+    if id == 0u32 || id >= bound {
+        fail .InvalidInput { message: "$ctx ID $id out of SPIR-V bound $bound at word $at" }
+    }
+}
+
+/// Patch specialization constants in host-endian SPIR-V `words` using Vulkan
+/// `SpecMapEntry` descriptors and little-endian `data`, returning both the
+/// patched SPIR-V word stream and per-constant patch diagnostics.
+pub fn apply_spec_constants_detailed(
+    words: [u32],
+    entries: [SpecMapEntry],
+    data: [u8],
+) -> SpecPatchResult fails { VulkanShaderHubError } {
+    validate_spirv_words(words)?
+    let entry_map = validate_spec_entries(entries, data)?
+    let bound = words[3]
+
+    // Pass 1: collect scalar types, SpecId decorations, LocalSizeId references,
+    // and check for malformed/unsupported specialization instructions.
+    let scalar_types: Map<u32, SpecScalarType> = Map.new()
+    let spec_id_for_res: Map<u32, u32> = Map.new()
+    let spec_targets: Set<u32> = Set.new()
+    let local_size_ref_ids: Set<u32> = Set.new()
+    let has_any_spec = false
+
+    let it = spirv_decode.instructions(words)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        let at = inst.at
+        if op == spirv_decode.Op.EXECUTION_MODE_ID && w.len() == 6u64
+            && w[2] == spirv_decode.ExecutionMode.LOCAL_SIZE_ID
+        {
+            let _ = local_size_ref_ids.insert(w[3])
+            let _ = local_size_ref_ids.insert(w[4])
+            let _ = local_size_ref_ids.insert(w[5])
+        } else if op == spirv_decode.Op.DECORATE && w.len() >= 3u64
+            && w[2] == spirv_decode.Decoration.SPEC_ID
+        {
+            if w.len() != 4u64 {
+                fail .InvalidInput { message: "malformed OpDecorate SpecId at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpDecorate SpecId target", at)?
+            if spec_id_for_res.get_view(w[1]) is .Some(prev) && prev != w[3] {
+                fail .InvalidInput {
+                    message: "conflicting SpecId decorations on result ID ${w[1]} ($prev vs ${w[3]})"
+                }
+            }
+            spec_id_for_res.insert(w[1], w[3])
+        } else if op == spirv_decode.Op.TYPE_BOOL {
+            if w.len() != 2u64 {
+                fail .InvalidInput { message: "malformed OpTypeBool at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpTypeBool", at)?
+            scalar_types.insert(w[1], .Bool)
+        } else if op == spirv_decode.Op.TYPE_INT {
+            if w.len() != 4u64 {
+                fail .InvalidInput { message: "malformed OpTypeInt at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpTypeInt", at)?
+            if w[3] != 0u32 && w[3] != 1u32 {
+                fail .InvalidInput { message: "invalid OpTypeInt signedness ${w[3]} at word $at" }
+            }
+            if w[2] == 32u32 {
+                scalar_types.insert(w[1], if w[3] == 1u32 { .I32 } else { .U32 })
+            } else if w[2] == 64u32 {
+                scalar_types.insert(w[1], if w[3] == 1u32 { .I64 } else { .U64 })
+            }
+        } else if op == spirv_decode.Op.TYPE_FLOAT {
+            if w.len() != 3u64 {
+                fail .InvalidInput { message: "malformed OpTypeFloat at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpTypeFloat", at)?
+            if w[2] == 32u32 {
+                scalar_types.insert(w[1], .F32)
+            } else if w[2] == 64u32 {
+                scalar_types.insert(w[1], .F64)
+            }
+        } else if op == spirv_decode.Op.SPEC_CONSTANT_TRUE || op == spirv_decode.Op.SPEC_CONSTANT_FALSE {
+            if w.len() != 3u64 {
+                fail .InvalidInput { message: "malformed OpSpecConstantTrue/False at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpSpecConstant bool type", at)?
+            check_spv_id(w[2], bound, "OpSpecConstant bool result", at)?
+            match scalar_types.get_view(w[1]) {
+                .Some(.Bool) => {}
+                _ => fail .InvalidInput { message: "OpSpecConstantTrue/False result ID ${w[2]} must have OpTypeBool" }
+            }
+            if !spec_targets.insert(w[2]) {
+                fail .InvalidInput { message: "duplicate specialization constant result ID ${w[2]}" }
+            }
+            has_any_spec = true
+        } else if op == spirv_decode.Op.SPEC_CONSTANT {
+            if w.len() < 4u64 {
+                fail .InvalidInput { message: "malformed OpSpecConstant at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpSpecConstant type", at)?
+            check_spv_id(w[2], bound, "OpSpecConstant result", at)?
+            let .Some(sc_view) = scalar_types.get_view(w[1]) else {
+                fail .Unsupported {
+                    message: "OpSpecConstant result ID ${w[2]} uses unsupported scalar type ID ${w[1]}"
+                }
+            }
+            let sc = sc_view.to_owned()
+            if sc == .Bool {
+                fail .InvalidInput {
+                    message: "OpSpecConstant result ID ${w[2]} must not use OpTypeBool (use OpSpecConstantTrue/False)"
+                }
+            }
+            let need_words: u64 = if sc.byte_size() == 8u64 { 5u64 } else { 4u64 }
+            if w.len() != need_words {
+                fail .InvalidInput {
+                    message: "OpSpecConstant result ID ${w[2]} has word count ${w.len()}, expected $need_words"
+                }
+            }
+            if !spec_targets.insert(w[2]) {
+                fail .InvalidInput { message: "duplicate specialization constant result ID ${w[2]}" }
+            }
+            has_any_spec = true
+        } else if op == spirv_decode.Op.SPEC_CONSTANT_COMPOSITE {
+            if w.len() < 3u64 {
+                fail .InvalidInput { message: "malformed OpSpecConstantComposite at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpSpecConstantComposite type", at)?
+            check_spv_id(w[2], bound, "OpSpecConstantComposite result", at)?
+            if spec_id_for_res.contains(w[2]) {
+                fail .InvalidInput {
+                    message: "SpecId decoration is forbidden on OpSpecConstantComposite result ID ${w[2]}"
+                }
+            }
+            has_any_spec = true
+        } else if op == spirv_decode.Op.SPEC_CONSTANT_OP {
+            if w.len() < 4u64 {
+                fail .InvalidInput { message: "malformed OpSpecConstantOp at word $at" }
+            }
+            check_spv_id(w[1], bound, "OpSpecConstantOp type", at)?
+            check_spv_id(w[2], bound, "OpSpecConstantOp result", at)?
+            if spec_id_for_res.contains(w[2]) {
+                fail .InvalidInput {
+                    message: "SpecId decoration is forbidden on OpSpecConstantOp result ID ${w[2]}"
+                }
+            }
+            fail .Unsupported {
+                message: "OpSpecConstantOp (inner opcode ${w[3]}) at word $at is unsupported"
+            }
+        }
+    }
+
+    // Verify every SpecId decoration actually targets a scalar OpSpecConstant*.
+    let decorated_keys = spec_id_for_res.keys_view()
+    for i in 0u64..decorated_keys.len() {
+        let tid = decorated_keys[i]
+        if !spec_targets.contains(tid) {
+            fail .InvalidInput {
+                message: "OpDecorate SpecId targets ID $tid which is not a scalar OpSpecConstant*"
+            }
+        }
+    }
+
+    if !has_any_spec {
+        return SpecPatchResult {
+            words: copy_u32_slice(words)
+            patched: []
+            folded_composites: 0u64
+        }
+    }
+
+    // Pass 2: rewrite OpSpecConstant* -> OpConstant*, strip frozen SpecId decorations,
+    // fold OpSpecConstantComposite whose constituents are all constant, and preserve header/bound.
+    let writer = try { spirv_decode.Writer.new(words)? } catch {
+        e => fail map_spirv_decode_err(e)
+    }
+    let patched: Vec<PatchedSpecConstant> = []
+    let folded_composites: u64 = 0u64
+    let known_constants: Set<u32> = Set.new()
+    let int_literals: Map<u32, SpecIntLiteral> = Map.new()
+
+    let it2 = spirv_decode.instructions(words)
+    while it2.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        let at = inst.at
+        if op == spirv_decode.Op.DECORATE && w.len() == 4u64
+            && w[2] == spirv_decode.Decoration.SPEC_ID
+            && spec_targets.contains(w[1])
+        {
+            // SPIR-V forbids SpecId on plain OpConstant*; drop once frozen.
+            continue
+        } else if op == spirv_decode.Op.SPEC_CONSTANT_TRUE || op == spirv_decode.Op.SPEC_CONSTANT_FALSE {
+            let ty = w[1]
+            let rid = w[2]
+            let val_bool = op == spirv_decode.Op.SPEC_CONSTANT_TRUE
+            let sid_opt: Option<u32> = match spec_id_for_res.get_view(rid) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+            let overridden = false
+            if sid_opt is .Some(sid) {
+                if entry_map.lookup(sid) is .Some(ent) {
+                    if ent.size != 4u64 {
+                        fail .InvalidInput {
+                            message: "SpecMapEntry constant_id=$sid has size ${ent.size}, expected 4 bytes (VkBool32)"
+                        }
+                    }
+                    let raw = try { port_bytes.read_u32_le(data, ent.offset.to_u64())? } catch {
+                        _ => fail .InvalidInput { message: "truncated VkBool32 for constant_id=$sid" }
+                    }
+                    // Per Vulkan spec, any non-zero VkBool32 evaluates to true.
+                    val_bool = raw != 0u32
+                    overridden = true
+                }
+            }
+            let out_op = if val_bool { spirv_decode.Op.CONSTANT_TRUE } else { spirv_decode.Op.CONSTANT_FALSE }
+            try { writer.push(out_op, [ty, rid])? } catch {
+                e => fail map_spirv_decode_err(e)
+            }
+            let _ = known_constants.insert(rid)
+            patched.push(PatchedSpecConstant {
+                result_id: rid
+                spec_id: sid_opt
+                scalar: .Bool
+                lo: if val_bool { 1u32 } else { 0u32 }
+                hi: 0u32
+                overridden
+            })
+        } else if op == spirv_decode.Op.SPEC_CONSTANT {
+            let ty = w[1]
+            let rid = w[2]
+            let sc = match scalar_types.get_view(ty) {
+                .Some(v) => v.to_owned()
+                .None => fail .InvalidInput { message: "missing type ID $ty for OpSpecConstant $rid" }
+            }
+            let is_64 = sc.byte_size() == 8u64
+            let lo = w[3]
+            let hi = if is_64 { w[4] } else { 0u32 }
+            let sid_opt: Option<u32> = match spec_id_for_res.get_view(rid) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+            let overridden = false
+            if sid_opt is .Some(sid) {
+                if entry_map.lookup(sid) is .Some(ent) {
+                    let want = sc.byte_size()
+                    if ent.size != want {
+                        fail .InvalidInput {
+                            message: "SpecMapEntry constant_id=$sid size mismatch: got ${ent.size} bytes, expected $want bytes"
+                        }
+                    }
+                    let off = ent.offset.to_u64()
+                    lo = try { port_bytes.read_u32_le(data, off)? } catch {
+                        _ => fail .InvalidInput { message: "truncated specialization constant constant_id=$sid" }
+                    }
+                    hi = if is_64 {
+                        try { port_bytes.read_u32_le(data, off + 4u64)? } catch {
+                            _ => fail .InvalidInput { message: "truncated 64-bit specialization constant constant_id=$sid" }
+                        }
+                    } else {
+                        0u32
+                    }
+                    overridden = true
+                }
+            }
+            if sc is .I32 | .U32 | .I64 | .U64 {
+                let lit = SpecIntLiteral { scalar: sc, lo, hi }
+                if local_size_ref_ids.contains(rid) && is_zero_or_neg_int(lit) {
+                    fail .InvalidInput {
+                        message: "LocalSizeId specialization constant result ID $rid must be strictly positive"
+                    }
+                }
+                int_literals.insert(rid, lit)
+            }
+            if is_64 {
+                try { writer.push(spirv_decode.Op.CONSTANT, [ty, rid, lo, hi])? } catch {
+                    e => fail map_spirv_decode_err(e)
+                }
+            } else {
+                try { writer.push(spirv_decode.Op.CONSTANT, [ty, rid, lo])? } catch {
+                    e => fail map_spirv_decode_err(e)
+                }
+            }
+            let _ = known_constants.insert(rid)
+            patched.push(PatchedSpecConstant {
+                result_id: rid
+                spec_id: sid_opt
+                scalar: sc
+                lo
+                hi
+                overridden
+            })
+        } else if op == spirv_decode.Op.SPEC_CONSTANT_COMPOSITE {
+            for k in 3u64..w.len() {
+                if !known_constants.contains(w[k]) {
+                    fail .Unsupported {
+                        message: "OpSpecConstantComposite result ID ${w[2]} at word $at references non-constant operand ID ${w[k]}"
+                    }
+                }
+            }
+            try { writer.push(spirv_decode.Op.CONSTANT_COMPOSITE, w[1..])? } catch {
+                e => fail map_spirv_decode_err(e)
+            }
+            let _ = known_constants.insert(w[2])
+            folded_composites += 1u64
+        } else if op == spirv_decode.Op.TYPE_ARRAY && w.len() == 4u64 {
+            if int_literals.get_view(w[3]) is .Some(lit) && is_zero_or_neg_int(lit) {
+                fail .InvalidInput {
+                    message: "OpTypeArray result ID ${w[1]} specialized to non-positive length"
+                }
+            }
+            writer.copy_words(w)
+        } else if (op == spirv_decode.Op.CONSTANT
+            || op == spirv_decode.Op.CONSTANT_TRUE
+            || op == spirv_decode.Op.CONSTANT_FALSE
+            || op == spirv_decode.Op.CONSTANT_COMPOSITE
+            || op == spirv_decode.Op.CONSTANT_NULL)
+            && w.len() >= 3u64
+        {
+            let _ = known_constants.insert(w[2])
+            writer.copy_words(w)
+        } else {
+            writer.copy_words(w)
+        }
+    }
+
+    let out_words = writer.finish()
+    validate_spirv_words(out_words)?
+    SpecPatchResult {
+        words: out_words
+        patched
+        folded_composites
+    }
+}
+
+/// Patch specialization constants in host-endian SPIR-V `words` using `entries`
+/// and little-endian `data`, returning the updated SPIR-V word stream.
+pub fn apply_spec_constants(
+    words: [u32],
+    entries: [SpecMapEntry],
+    data: [u8],
+) -> Vec<u32> fails { VulkanShaderHubError } {
+    apply_spec_constants_detailed(words, entries, data)?.words
+}

@@ -1,0 +1,440 @@
+/// Pure, bounded, zero-copy scanner for embedded shader blobs (`DXBC` containing
+/// `DXIL`/`SHDR`/`SHEX`, little-endian `SPIR-V` `0x07230203`, and Apple `MTLB`)
+/// inside PE32+ read-only and initialized data sections parsed via `pe_image`.
+///
+/// Never copies or fabricates shader blobs: each hit reports only location,
+/// declared/validated size, content hash, and `shader_hub.ShaderInputFormat`.
+/// Callers borrow the underlying slice on demand via `PeShaderHit.slice`.
+namespace vulkan_shader_hub
+
+/// Default maximum PE image size scanned (512 MiB).
+pub const DEFAULT_MAX_PE_IMAGE_BYTES: u64 = 512u64 << 20
+/// Default maximum single section byte span scanned (256 MiB).
+pub const DEFAULT_MAX_PE_SECTION_BYTES: u64 = 256u64 << 20
+/// Default maximum single embedded blob length (64 MiB).
+pub const DEFAULT_MAX_PE_BLOB_BYTES: u64 = 64u64 << 20
+/// Hard DXBC container cap (16 MiB, matching `dxil-metal` `pe.rs`).
+pub const MAX_EMBEDDED_DXBC_BYTES: u64 = 16u64 << 20
+/// Maximum DXBC part count accepted when probing embedded containers.
+pub const MAX_EMBEDDED_DXBC_PARTS: u64 = 64u64
+/// Default maximum unique shader hits reported before stopping.
+pub const DEFAULT_MAX_PE_RESULTS: u64 = 16384u64
+
+priv const MAX_PROBED_SPIRV_WORDS: u64 = 512u64 * 1024u64
+priv const SPIRV_MIN_MODULE_BYTES: u64 = 28u64
+priv const OP_LINE: u32 = 8u32
+priv const OP_NO_LINE: u32 = 317u32
+
+/// Bounds and filtering knobs for `scan_pe_shaders_with_options`.
+@derive(Copy, Eq, Show)
+pub struct PeScanOptions {
+    pub layout: pe_image.Layout = .File
+    pub max_image_bytes: u64 = DEFAULT_MAX_PE_IMAGE_BYTES
+    pub max_section_bytes: u64 = DEFAULT_MAX_PE_SECTION_BYTES
+    pub max_blob_bytes: u64 = DEFAULT_MAX_PE_BLOB_BYTES
+    pub max_results: u64 = DEFAULT_MAX_PE_RESULTS
+    /// Deduplicate reported hits by 128-bit content hash (keeping the first occurrence).
+    pub deduplicate: bool = true
+    /// Also scan sections marked `IMAGE_SCN_MEM_DISCARDABLE` (default `false`).
+    pub include_discardable: bool = false
+    /// Require `dxbc_core.Container.validate_strict` on embedded `DXBC` containers.
+    pub strict_dxbc: bool = true
+}
+
+/// Construct default PE scan options (`File` layout, deduplicated, strict DXBC).
+pub fn PeScanOptions.default() -> PeScanOptions {
+    PeScanOptions {}
+}
+
+/// Metadata-only record describing one validated shader blob embedded in a PE32+ image.
+@derive(Eq, Hash, Show)
+pub struct PeShaderHit {
+    pub section_name: str
+    pub rva: u32
+    /// Byte offset inside the caller's backing image buffer (file offset for `Layout.File`).
+    pub file_offset: u64
+    pub size: u64
+    pub format: shader_hub.ShaderInputFormat
+    pub hash: shader_types.Hash128
+}
+
+/// Borrow the exact backing bytes of `hit` from `image` without copying.
+pub fn PeShaderHit.slice(
+    hit: PeShaderHit,
+    image: [u8],
+) -> [u8] from { image } fails { VulkanShaderHubError } {
+    try { port_bytes.read_slice(image, hit.file_offset, hit.size)? } catch {
+        _ => fail .InvalidInput {
+            message: "PeShaderHit range [${hit.file_offset}, +${hit.size}) exceeds image length (${image.len()})"
+        }
+    }
+}
+
+/// Summary returned by `scan_pe_shaders` / `scan_pe_shaders_with_options`.
+@derive(Eq, Show)
+pub struct PeScanReport {
+    pub hits: Vec<PeShaderHit>
+    pub sections_scanned: u64
+    pub bytes_scanned: u64
+    pub total_valid_found: u64
+    pub duplicates_skipped: u64
+    pub truncated_by_limit: bool
+}
+
+priv fn pe_error_message(err: pe_image.PeError) -> str {
+    match err {
+        .InvalidDosHeader => "invalid or truncated DOS header"
+        .OverlappingPeOffset { offset } => "e_lfanew ($offset) overlaps DOS header"
+        .InvalidPeSignature { signature } => "invalid PE signature ($signature)"
+        .TruncatedHeader => "truncated PE header or section table"
+        .MissingOptionalHeader => "missing PE optional header"
+        .UnsupportedOptionalMagic { magic } => "unsupported optional header magic ($magic)"
+        .WrongArch(w) => w.to_string()
+        .InvalidSectionName => "invalid PE section name"
+        .Overflow => "integer overflow in PE header"
+        .OutOfBounds { offset } => "PE header offset $offset out of bounds"
+        _ => "malformed PE32+ image"
+    }
+}
+
+priv fn is_scannable_section(sec: pe_image.Section, include_discardable: bool) -> bool {
+    if sec.is_exec() || (sec.characteristics & pe_image.consts.IMAGE_SCN_CNT_CODE) != 0u32 {
+        return false
+    }
+    if !include_discardable && (sec.characteristics & pe_image.consts.IMAGE_SCN_MEM_DISCARDABLE) != 0u32 {
+        return false
+    }
+    sec.is_read() || (sec.characteristics & pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA) != 0u32
+}
+
+priv fn is_printable_fourcc(fcc: port_bytes.FourCc) -> bool {
+    for i in 0u64..4u64 {
+        let b = fcc.bytes[i]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn probe_dxbc(
+    tail: [u8],
+    max_blob: u64,
+    strict: bool,
+) -> Option<(u64, shader_hub.ShaderInputFormat)> {
+    if tail.len() < 32u64 {
+        return .None
+    }
+    if tail[0] != 'D' || tail[1] != 'X' || tail[2] != 'B' || tail[3] != 'C' {
+        return .None
+    }
+    let ver_maj = std.bytes.load_u16_le(tail, 20u64)
+    let ver_min = std.bytes.load_u16_le(tail, 22u64)
+    if ver_maj != 1u16 || ver_min != 0u16 {
+        return .None
+    }
+    let size = std.bytes.load_u32_le(tail, 24u64).to_u64()
+    let count = std.bytes.load_u32_le(tail, 28u64).to_u64()
+    let cap = std.num.min(max_blob, MAX_EMBEDDED_DXBC_BYTES)
+    if size < 32u64 || size > cap || size > tail.len() {
+        return .None
+    }
+    if count == 0u64 || count > MAX_EMBEDDED_DXBC_PARTS {
+        return .None
+    }
+    let dir_end = 32u64 + count * 4u64
+    if dir_end > size {
+        return .None
+    }
+    let candidate = tail[0u64..size]
+    let .Ok(container) = try dxbc_core.Container.parse(candidate) else {
+        return .None
+    }
+    if strict {
+        if (try container.validate_strict()).is_err() {
+            return .None
+        }
+    }
+    for i in 0u64..container.parts.len() {
+        if !is_printable_fourcc(container.parts[i].fourcc) {
+            return .None
+        }
+    }
+    if container.part(dxbc_core.FOURCC_DXIL).is_some() {
+        return .Some((size, .DxilSm6))
+    }
+    if container.part(dxbc_core.FOURCC_SHEX).is_some()
+        || container.part(dxbc_core.FOURCC_SHDR).is_some()
+    {
+        return .Some((size, .DxbcSm45))
+    }
+    .None
+}
+
+priv fn probe_mtlb(tail: [u8], max_blob: u64) -> Option<(u64, shader_hub.ShaderInputFormat)> {
+    if tail.len() < shader_tools.MTLB_HEADER_SIZE {
+        return .None
+    }
+    if tail[0] != 'M' || tail[1] != 'T' || tail[2] != 'L' || tail[3] != 'B' {
+        return .None
+    }
+    let file_size = std.bytes.load_u64_le(tail, 16u64)
+    if file_size < shader_tools.MTLB_HEADER_SIZE || file_size > max_blob || file_size > tail.len() {
+        return .None
+    }
+    let candidate = tail[0u64..file_size]
+    let .Ok(info) = try shader_tools.parse_metallib(candidate) else {
+        return .None
+    }
+    if info.functions.is_empty() {
+        return .None
+    }
+    .Some((file_size, .Mtlb))
+}
+
+priv fn probe_spirv_le(tail: [u8], max_blob: u64) -> Option<(u64, shader_hub.ShaderInputFormat)> {
+    if tail.len() < SPIRV_MIN_MODULE_BYTES {
+        return .None
+    }
+    if tail[0] != 0x03u8 || tail[1] != 0x02u8 || tail[2] != 0x23u8 || tail[3] != 0x07u8 {
+        return .None
+    }
+    let ver = std.bytes.load_u32_le(tail, 4u64)
+    let ver_maj = (ver >> 16) & 0xFFu32
+    let ver_min = (ver >> 8) & 0xFFu32
+    if ver_maj != 1u32 || ver_min > 6u32 || (ver & 0xFF00_00FFu32) != 0u32 {
+        return .None
+    }
+    let bound = std.bytes.load_u32_le(tail, 12u64)
+    let schema = std.bytes.load_u32_le(tail, 16u64)
+    if bound < 2u32 || bound > spirv_decode.MAX_ID_BOUND || schema != 0u32 {
+        return .None
+    }
+    let first = std.bytes.load_u32_le(tail, 20u64)
+    let first_op = first & 0xFFFFu32
+    let first_wc = (first >> 16).to_u64()
+    if first_op != spirv_decode.Op.CAPABILITY || first_wc != 2u64 {
+        return .None
+    }
+
+    let cap_bytes = std.num.min(tail.len(), max_blob)
+    let max_words = std.num.min(cap_bytes / 4u64, MAX_PROBED_SPIRV_WORDS)
+    let w_idx: u64 = 5u64
+    let saw_mem_model = false
+    let saw_entry = false
+    let saw_any_func = false
+    let fn_depth: i64 = 0i64
+    let last_valid_end: u64 = 0u64
+
+    while w_idx < max_words {
+        let word = std.bytes.load_u32_le(tail, w_idx * 4u64)
+        if word == spirv_decode.SPIRV_MAGIC_LE {
+            // Do not walk into a back-to-back SPIR-V module.
+            break
+        }
+        let op = word & 0xFFFFu32
+        let wc = (word >> 16).to_u64()
+        if wc == 0u64 || wc > max_words - w_idx {
+            break
+        }
+        if !spirv_decode.Op.is_known(op) {
+            break
+        }
+        if saw_any_func && fn_depth == 0i64 {
+            // Per SPIR-V logical layout, only function definitions (or debug line/nop)
+            // may follow the first function in a module.
+            if op != spirv_decode.Op.FUNCTION
+                && op != spirv_decode.Op.NOP
+                && op != OP_LINE
+                && op != OP_NO_LINE
+            {
+                break
+            }
+        }
+        if op == spirv_decode.Op.MEMORY_MODEL {
+            if wc != 3u64 || saw_mem_model {
+                break
+            }
+            saw_mem_model = true
+        } else if op == spirv_decode.Op.ENTRY_POINT {
+            if wc < 4u64 {
+                break
+            }
+            let eid = std.bytes.load_u32_le(tail, (w_idx + 2u64) * 4u64)
+            if eid == 0u32 || eid >= bound {
+                break
+            }
+            let str_wc = wc - 3u64
+            let sw: Vec<u32> = Vec.with_capacity(str_wc)
+            for k in 0u64..str_wc {
+                sw.push(std.bytes.load_u32_le(tail, (w_idx + 3u64 + k) * 4u64))
+            }
+            if (try spirv_decode.decode_string(sw)).is_err() {
+                break
+            }
+            saw_entry = true
+        } else if op == spirv_decode.Op.FUNCTION {
+            if wc != 5u64 || fn_depth != 0i64 {
+                break
+            }
+            let fid = std.bytes.load_u32_le(tail, (w_idx + 2u64) * 4u64)
+            if fid == 0u32 || fid >= bound {
+                break
+            }
+            saw_any_func = true
+            fn_depth += 1i64
+        } else if op == spirv_decode.Op.FUNCTION_END {
+            if wc != 1u64 || fn_depth != 1i64 {
+                break
+            }
+            fn_depth = 0i64
+            if saw_mem_model && saw_entry {
+                last_valid_end = w_idx + 1u64
+            }
+        } else if op == spirv_decode.Op.NOP && wc != 1u64 {
+            break
+        }
+        w_idx += wc
+    }
+
+    if last_valid_end < 7u64 {
+        return .None
+    }
+    let byte_len = last_valid_end * 4u64
+    if byte_len > cap_bytes {
+        return .None
+    }
+    let candidate = tail[0u64..byte_len]
+    if (try spirv_decode.SpirvHeader.parse(candidate)).is_err() {
+        return .None
+    }
+    .Some((byte_len, .Spirv))
+}
+
+/// Scan read-only and initialized data sections of a PE32+ image for valid embedded
+/// `DXBC` (`DXIL`/`SHDR`/`SHEX`), `SPIR-V` (`0x07230203`), and `MTLB` shader blobs
+/// using explicit bounds and options.
+pub fn scan_pe_shaders_with_options(
+    pe_bytes: [u8],
+    opts: PeScanOptions,
+) -> PeScanReport fails { VulkanShaderHubError } {
+    if pe_bytes.len() > opts.max_image_bytes {
+        fail .InvalidInput {
+            message: "PE image size (${pe_bytes.len()} bytes) exceeds scan limit (${opts.max_image_bytes} bytes)"
+        }
+    }
+    if opts.max_blob_bytes < 28u64 {
+        fail .InvalidInput { message: "PeScanOptions.max_blob_bytes must be at least 28" }
+    }
+    let pe = try { pe_image.Pe.parse_with_layout(pe_bytes, opts.layout)? } catch {
+        e => fail .InvalidInput { message: "failed to parse PE32+ image: ${pe_error_message(e)}" }
+    }
+
+    let hits: Vec<PeShaderHit> = []
+    let seen: Set<shader_types.Hash128> = Set.new()
+    let sections_scanned: u64 = 0u64
+    let bytes_scanned: u64 = 0u64
+    let total_valid_found: u64 = 0u64
+    let duplicates_skipped: u64 = 0u64
+    let truncated_by_limit = false
+
+    for si in 0u64..pe.sections.len() {
+        if truncated_by_limit {
+            break
+        }
+        let sec = pe.sections[si]
+        if !is_scannable_section(sec, opts.include_discardable) {
+            continue
+        }
+        let (base_off, raw_span): (u64, u64) = match opts.layout {
+            .File => {
+                if sec.raw_offset == 0u32 || sec.raw_size == 0u32 {
+                    continue
+                }
+                (sec.raw_offset.to_u64(), sec.raw_size.to_u64())
+            }
+            .Mapped => {
+                let ms = sec.mem_size()
+                if ms == 0u32 {
+                    continue
+                }
+                (sec.rva.to_u64(), ms.to_u64())
+            }
+        }
+        if base_off >= pe_bytes.len() {
+            continue
+        }
+        let avail = std.num.min(raw_span, pe_bytes.len() - base_off)
+        let scan_len = std.num.min(avail, opts.max_section_bytes)
+        if scan_len < 28u64 {
+            continue
+        }
+        if scan_len < avail {
+            truncated_by_limit = true
+        }
+        sections_scanned += 1u64
+        bytes_scanned += scan_len
+        let sec_slice = pe_bytes[base_off..base_off + scan_len]
+
+        let rel: u64 = 0u64
+        while rel + 4u64 <= scan_len {
+            let b0 = sec_slice[rel]
+            let found: Option<(u64, shader_hub.ShaderInputFormat)> = if b0 == 'D' {
+                probe_dxbc(sec_slice[rel..scan_len], opts.max_blob_bytes, opts.strict_dxbc)
+            } else if b0 == 'M' {
+                probe_mtlb(sec_slice[rel..scan_len], opts.max_blob_bytes)
+            } else if b0 == 0x03u8 {
+                probe_spirv_le(sec_slice[rel..scan_len], opts.max_blob_bytes)
+            } else {
+                .None
+            }
+            match found {
+                .Some((sz, fmt)) => {
+                    total_valid_found += 1u64
+                    let blob = sec_slice[rel..rel + sz]
+                    let h = shader_types.hash128(blob)
+                    let keep = if opts.deduplicate { seen.insert(h) } else { true }
+                    if keep {
+                        if hits.len() >= opts.max_results {
+                            truncated_by_limit = true
+                            break
+                        }
+                        if rel <= std.u32.MAX.to_u64() {
+                            if (try port_bytes.checked_add_u32(sec.rva, rel.to_u32())) is .Ok(rva) {
+                                hits.push(PeShaderHit {
+                                    section_name: sec.name.clone()
+                                    rva
+                                    file_offset: base_off + rel
+                                    size: sz
+                                    format: fmt
+                                    hash: h
+                                })
+                            }
+                        }
+                    } else {
+                        duplicates_skipped += 1u64
+                    }
+                    rel += sz
+                }
+                .None => {
+                    rel += 1u64
+                }
+            }
+        }
+    }
+
+    PeScanReport {
+        hits
+        sections_scanned
+        bytes_scanned
+        total_valid_found
+        duplicates_skipped
+        truncated_by_limit
+    }
+}
+
+/// Scan read-only and initialized data sections of a raw PE32+ file using default
+/// bounds (`PeScanOptions.default()`, deduplicating by 128-bit content hash).
+pub fn scan_pe_shaders(pe_bytes: [u8]) -> PeScanReport fails { VulkanShaderHubError } {
+    scan_pe_shaders_with_options(pe_bytes, PeScanOptions.default())?
+}
