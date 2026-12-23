@@ -1,0 +1,116 @@
+namespace dxbc_core
+
+/// Direction/role of a DXBC/DXIL shader signature chunk.
+@derive(Copy, Eq, Hash, Show)
+pub enum SignatureKind {
+    Input
+    Output
+    PatchConstant
+}
+
+/// One parameter record from an `ISGN`/`OSGN`/`PCSG`/`OSG5`/`ISG1`/`OSG1`/`PSG1` chunk.
+@derive(Eq, Hash, Show)
+pub struct SignatureParameter {
+    pub semantic_name: str
+    pub semantic_index: u32
+    pub system_value_type: u32
+    pub component_type: u32
+    pub register: u32
+    pub mask: u8
+    /// Raw `ReadWriteMask` including high bits. Input bits indicate reads;
+    /// output bits indicate lanes never written.
+    pub read_write_mask: u8
+    pub stream: u32
+    pub min_precision: u32
+}
+
+/// Match `semantic_name` (ASCII case-insensitive) and `semantic_index`.
+pub fn SignatureParameter.matches(p: SignatureParameter, name: str, index: u32) -> bool {
+    p.semantic_index == index && std.text.eq_ignore_ascii_case(p.semantic_name, name)
+}
+
+/// Return `(kind, record_stride_bytes)` for a known signature FourCC.
+pub fn signature_chunk_layout(fourcc: port_bytes.FourCc) -> Option<(SignatureKind, u64)> {
+    if fourcc == FOURCC_ISGN {
+        .Some((.Input, 24))
+    } else if fourcc == FOURCC_OSGN {
+        .Some((.Output, 24))
+    } else if fourcc == FOURCC_PCSG {
+        .Some((.PatchConstant, 24))
+    } else if fourcc == FOURCC_OSG5 {
+        .Some((.Output, 28))
+    } else if fourcc == FOURCC_ISG1 {
+        .Some((.Input, 32))
+    } else if fourcc == FOURCC_OSG1 {
+        .Some((.Output, 32))
+    } else if fourcc == FOURCC_PSG1 {
+        .Some((.PatchConstant, 32))
+    } else {
+        .None
+    }
+}
+
+/// Read exactly one signature table of `kind` from `container`.
+/// An explicitly empty signature succeeds; missing, duplicate, or malformed tables fail.
+pub fn read_signature(container: Container, kind: SignatureKind) -> Vec<SignatureParameter> fails { DxbcError } {
+    let found: Option<PartEntry> = .None
+    for entry in container.parts {
+        if signature_chunk_layout(entry.fourcc) is .Some((k, _)) && k == kind {
+            if found.is_some() {
+                fail .MultipleSignatures(kind)
+            }
+            found = .Some(entry)
+        }
+    }
+    let .Some(entry) = found else { fail .MissingSignature(kind) }
+    parse_signature_chunk(entry.fourcc, container.part_data(entry))?
+}
+
+/// Parse one signature chunk payload (excluding its 8-byte FourCC + length header).
+/// Legacy tables omit `stream` and/or `min_precision`, which default to zero.
+pub fn parse_signature_chunk(fourcc: port_bytes.FourCc, data: [u8]) -> Vec<SignatureParameter> fails { DxbcError } {
+    let .Some((_, stride)) = signature_chunk_layout(fourcc) else {
+        fail .UnknownSignatureFourCc(fourcc.to_u32_le())
+    }
+    if data.len() < 8 {
+        fail .TruncatedSignatureHeader
+    }
+    let count = std.bytes.load_u32_le(data, 0).to_u64()
+    let start = std.bytes.load_u32_le(data, 4).to_u64()
+    let .Some(table_bytes) = mul_u64_opt(count, stride) else { fail .InvalidSignatureTable }
+    let .Some(end) = add_u64_opt(start, table_bytes) else { fail .InvalidSignatureTable }
+    if count > 4096 || start < 8 || end > data.len() {
+        fail .InvalidSignatureTable
+    }
+    let out: Vec<SignatureParameter> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let rec = start + i * stride
+        let row = if stride == 24 { rec } else { rec + 4 }
+        let name_off = std.bytes.load_u32_le(data, row).to_u64()
+        if name_off < end {
+            fail .InvalidSemanticName(i.to_u32())
+        }
+        let semantic_name = try {
+            port_bytes.read_cstr(data, name_off)?
+        } catch {
+            _ => fail .InvalidSemanticName(i.to_u32())
+        }
+        if semantic_name.is_empty() {
+            fail .InvalidSemanticName(i.to_u32())
+        }
+        let stream = if stride > 24 { std.bytes.load_u32_le(data, rec) } else { 0u32 }
+        let min_precision = if stride == 32 { std.bytes.load_u32_le(data, rec + 28) } else { 0u32 }
+        out.push(SignatureParameter {
+            semantic_name
+            semantic_index: std.bytes.load_u32_le(data, row + 4)
+            system_value_type: std.bytes.load_u32_le(data, row + 8)
+            component_type: std.bytes.load_u32_le(data, row + 12)
+            register: std.bytes.load_u32_le(data, row + 16)
+            mask: data[row + 20]
+            read_write_mask: data[row + 21]
+            stream
+            min_precision
+        })
+    }
+    out
+}

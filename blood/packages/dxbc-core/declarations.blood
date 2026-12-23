@@ -1,0 +1,201 @@
+namespace dxbc_core
+
+/// Resource bindings and threadgroup size read directly from an SM4/SM5 `SHDR`/`SHEX` program.
+@derive(Eq)
+pub struct LegacyDeclarations {
+    /// Declared ranges (including unused slots) in DXIL `PsvResource` units.
+    pub resources: Vec<PsvResource>
+    /// Present iff the program is a compute shader.
+    pub threadgroup_size: Option<[u32; 3]>
+}
+
+priv const OP_CUSTOMDATA: u32 = 0x35
+priv const OP_DCL_RESOURCE: u32 = 0x58
+priv const OP_DCL_CONSTANT_BUFFER: u32 = 0x59
+priv const OP_DCL_SAMPLER: u32 = 0x5A
+priv const OP_DCL_THREAD_GROUP: u32 = 0x9B
+priv const OP_DCL_UAV_TYPED: u32 = 0x9C
+priv const OP_DCL_UAV_RAW: u32 = 0x9D
+priv const OP_DCL_UAV_STRUCTURED: u32 = 0x9E
+priv const OP_DCL_RESOURCE_RAW: u32 = 0xA1
+priv const OP_DCL_RESOURCE_STRUCTURED: u32 = 0xA2
+
+priv fn is_legacy_stage(kind: ProgramKind) -> bool {
+    kind is .Pixel | .Vertex | .Geometry | .Hull | .Domain | .Compute
+}
+
+/// Read `SHDR`/`SHEX` declarations directly (including SM5.1 spaces and inclusive bounds).
+/// Fails and discards the entire result on any ambiguous declaration or broken instruction boundary.
+pub fn Container.legacy_declarations(c: Container) -> LegacyDeclarations fails { DxbcError } {
+    let found: Option<PartEntry> = .None
+    for entry in c.parts {
+        if entry.fourcc == FOURCC_SHDR || entry.fourcc == FOURCC_SHEX || entry.fourcc == FOURCC_DXIL {
+            if found.is_some() {
+                fail .MultipleShaderPrograms
+            }
+            found = .Some(entry)
+        }
+    }
+    let .Some(program_entry) = found else { fail .MissingLegacyProgram }
+    if program_entry.fourcc == FOURCC_DXIL {
+        fail .MultipleShaderPrograms
+    }
+    let bytes = c.part_data(program_entry)
+    let .Some(info) = c.program() else { fail .UnsupportedProgramVersion }
+    let valid_ver = (info.major == 4 || info.major == 5) && (info.minor == 0 || info.minor == 1)
+    if bytes.len() < 4 || !valid_ver || !is_legacy_stage(info.kind) || bytes[1] != 0 {
+        fail .UnsupportedProgramVersion
+    }
+    if bytes.len() < 12 || (bytes.len() % 4) != 0 {
+        fail .InvalidProgramLength
+    }
+    let declared_words = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if declared_words != bytes.len() / 4 {
+        fail .InvalidProgramLength
+    }
+    let sm51 = info.major == 5 && info.minor == 1
+    let raw_resources: Vec<PsvResource> = []
+    let threadgroup_size: Option<[u32; 3]> = .None
+    let has_counter_op = false
+    let offset: u64 = 8
+    while offset < bytes.len() {
+        let token = std.bytes.load_u32_le(bytes, offset)
+        let op = token & 0x7FFu32
+        let word = (offset / 4).to_u32()
+        let words: u64 = if op == OP_CUSTOMDATA {
+            let .Some(n) = rd32_opt(bytes, offset + 4) else {
+                fail .InvalidInstructionLength { word, opcode: op }
+            }
+            if n >= 2 { n.to_u64() } else { 0 }
+        } else {
+            ((token >> 24) & 0x7Fu32).to_u64()
+        }
+        if words == 0 || words > (bytes.len() - offset) / 4 {
+            fail .InvalidInstructionLength { word, opcode: op }
+        }
+        let inst = bytes[offset..offset + words * 4]
+        if op == OP_DCL_THREAD_GROUP {
+            if words != 4 || (token >> 31) != 0 || threadgroup_size.is_some() || info.kind != .Compute {
+                fail .InvalidThreadGroup { word }
+            }
+            let x = std.bytes.load_u32_le(inst, 4)
+            let y = std.bytes.load_u32_le(inst, 8)
+            let z = std.bytes.load_u32_le(inst, 12)
+            let prod = std.u32.saturating_mul(std.u32.saturating_mul(x, y), z)
+            if x == 0 || y == 0 || z == 0 || z > 64 || prod > 1024 {
+                fail .InvalidThreadGroupDimensions { word }
+            }
+            threadgroup_size = .Some([x, y, z])
+        } else if op == OP_DCL_RESOURCE
+            || op == OP_DCL_CONSTANT_BUFFER
+            || op == OP_DCL_SAMPLER
+            || op == OP_DCL_UAV_TYPED
+            || op == OP_DCL_UAV_RAW
+            || op == OP_DCL_UAV_STRUCTURED
+            || op == OP_DCL_RESOURCE_RAW
+            || op == OP_DCL_RESOURCE_STRUCTURED
+        {
+            let .Some(binding) = decode_legacy_declaration(op, token, inst, sm51) else {
+                fail .InvalidResourceDeclaration { word, opcode: op }
+            }
+            raw_resources.push(binding)
+        } else if op == 0xB2 || op == 0xB3 {
+            has_counter_op = true
+        } else if op == 0x78 || (op >= 0x90 && op <= 0x92) {
+            fail .UnspecializedShaderInterface { word, opcode: op }
+        } else if op == 0x6B || op == 0x70 || op == 0xD1 || op == 0xDA || op >= 0xEB {
+            fail .UnknownOpcode { word, opcode: op }
+        }
+        offset += inst.len()
+    }
+    if info.kind == .Compute && threadgroup_size.is_none() {
+        fail .MissingThreadGroup
+    }
+    // Stably partition by class order matching DXILConv's PSV tables (CBV, sampler, SRV, UAV).
+    let cbvs: Vec<PsvResource> = []
+    let samplers: Vec<PsvResource> = []
+    let srvs: Vec<PsvResource> = []
+    let uavs: Vec<PsvResource> = []
+    for r in raw_resources {
+        let item = if has_counter_op && r.res_type == 8 {
+            PsvResource { res_type: 9, ..r }
+        } else {
+            r
+        }
+        match item.res_type {
+            2 => cbvs.push(item)
+            1 => samplers.push(item)
+            3 | 4 | 5 => srvs.push(item)
+            _ => uavs.push(item)
+        }
+    }
+    let resources: Vec<PsvResource> = Vec.with_capacity(raw_resources.len())
+    for r in cbvs { resources.push(r) }
+    for r in samplers { resources.push(r) }
+    for r in srvs { resources.push(r) }
+    for r in uavs { resources.push(r) }
+    LegacyDeclarations { resources, threadgroup_size }
+}
+
+priv fn decode_legacy_declaration(op: u32, token: u32, inst: [u8], sm51: bool) -> Option<PsvResource> {
+    let (file, res_type, kind, extra): (u32, u32, u32, u64) = match op {
+        0x5A => (6, 1, 14, 0)
+        0x59 => (8, 2, 13, if sm51 { 1 } else { 0 })
+        0x58 => (7, 3, legacy_typed_kind(token)?, 1)
+        0xA1 => (7, 4, 11, 0)
+        0xA2 => (7, 5, 12, 1)
+        0x9C => (30, 6, legacy_typed_kind(token)?, 1)
+        0x9D => (30, 7, 11, 0)
+        0x9E => (30, if (token & (1u32 << 23)) != 0 { 9 } else { 8 }, 12, 1)
+        _ => return .None
+    }
+    let indices: u32 = if sm51 {
+        3
+    } else if op == OP_DCL_CONSTANT_BUFFER {
+        2
+    } else {
+        1
+    }
+    let operand = rd32_opt(inst, 4)?
+    let sm51_words: u64 = if sm51 { 1 } else { 0 }
+    let expected_len = 4 * (2 + indices.to_u64() + extra + sm51_words)
+    if (token >> 31) != 0
+        || (operand >> 22) != 0
+        || ((operand >> 12) & 0xFFu32) != file
+        || ((operand >> 20) & 3u32) != indices
+        || inst.len() != expected_len
+    {
+        return .None
+    }
+    let (lower_bound, upper_bound, space): (u32, u32, u32) = if sm51 {
+        (
+            rd32_opt(inst, 12)?,
+            rd32_opt(inst, 16)?,
+            rd32_opt(inst, inst.len() - 4)?,
+        )
+    } else {
+        let reg = rd32_opt(inst, 8)?
+        (reg, reg, 0)
+    }
+    if lower_bound == std.u32.MAX || upper_bound < lower_bound {
+        return .None
+    }
+    .Some(PsvResource {
+        res_type
+        space
+        lower_bound
+        upper_bound
+        kind
+    })
+}
+
+priv fn legacy_typed_kind(token: u32) -> Option<u32> {
+    let dim = (token >> 11) & 31u32
+    if dim == 1 {
+        .Some(10)
+    } else if dim >= 2 && dim <= 10 {
+        .Some(dim - 1)
+    } else {
+        .None
+    }
+}

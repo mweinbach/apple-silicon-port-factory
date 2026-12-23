@@ -1,0 +1,1140 @@
+namespace dxbc_core
+
+priv fn assert_dxbc_err<T>(res: Result<T, DxbcError>, expected: DxbcError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_digest_eq(actual: [u8; 16], expected: [u8; 16]) needs { std.test.Asserts } {
+    for i in 0u64..16u64 {
+        assert actual[i] == expected[i]
+    }
+}
+
+@overflow(wrap)
+priv fn seq_byte(i: u64) -> u8 {
+    (i * 31 + 17).to_u8()
+}
+
+priv fn make_seq_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        v.push(seq_byte(i))
+    }
+    v
+}
+
+priv fn make_id_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        v.push(i.to_u8())
+    }
+    v
+}
+
+priv fn make_xor_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        v.push((i ^ 0x5Au64).to_u8())
+    }
+    v
+}
+
+priv fn words_to_bytes(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 4)
+    for w in words {
+        out.push_u32_le(w)
+    }
+    out
+}
+
+priv fn make_program_container(tag: port_bytes.FourCc, version: u32, body: [u32]) -> Vec<u8> fails { DxbcError } {
+    let words = Vec.with_capacity<u8>((body.len() + 2) * 4)
+    words.push_u32_le(version)
+    words.push_u32_le((body.len() + 2).to_u32())
+    for w in body {
+        words.push_u32_le(w)
+    }
+    let b = ContainerBuilder.new()
+    b.push(tag, words)?
+    b.finish()?
+}
+
+priv fn make_dxil_part(kind: u16) -> Vec<u8> {
+    let p = Vec.zeroed_u8(24)
+    let pv = (kind.to_u32() << 16) | (6u32 << 4) | 5u32
+    p.put_u32_le(0, pv)
+    p.copy_from_slice(8, b"DXIL", 0, 4)
+    p.put_u32_le(12, 0x105)
+    p
+}
+
+priv fn make_osg1_part(entries: [(str, u32, u32)]) -> Vec<u8> {
+    let header_end = 8 + entries.len() * 32
+    let out = Vec.zeroed_u8(header_end)
+    out.put_u32_le(0, entries.len().to_u32())
+    out.put_u32_le(4, 8)
+    for i in 0u64..entries.len() {
+        let (name, idx, sv) = entries[i]
+        let noff = out.len().to_u32()
+        out.push_str(name)
+        out.push_byte(0)
+        let base = 8 + i * 32
+        out.put_u32_le(base + 4, noff)
+        out.put_u32_le(base + 8, idx)
+        out.put_u32_le(base + 12, sv)
+    }
+    out
+}
+
+priv fn make_sig_chunk(stride: u64) -> Vec<u8> {
+    let fields = Vec.with_capacity<u32>(12)
+    fields.push(1)
+    fields.push(12)
+    fields.push(0)
+    if stride > 24 {
+        fields.push(2)
+    }
+    fields.push((12 + stride).to_u32())
+    fields.push(3)
+    fields.push(65)
+    fields.push(3)
+    fields.push(std.u32.MAX)
+    fields.push(0xFE01)
+    if stride == 32 {
+        fields.push(1)
+    }
+    let data = words_to_bytes(fields)
+    data.push_str("Test")
+    data.push_byte(0)
+    data
+}
+
+priv fn make_psv_clean() -> Vec<u8> {
+    let v = Vec.zeroed_u8(52)
+    v.put_u32_le(0, 48)
+    v
+}
+
+priv fn make_binding(res_type: u32, kind: u32, space: u32, lo: u32, hi: u32) -> PsvResource {
+    PsvResource { res_type, space, lower_bound: lo, upper_bound: hi, kind }
+}
+
+priv fn handmade_v10_rts0() -> Vec<u8> {
+    let w = Vec.with_capacity<u32>(40)
+    // header: version, numParams, paramsOffset, numSamplers, samplersOffset, flags
+    w.push(1)
+    w.push(3)
+    w.push(24)
+    w.push(1)
+    w.push(0)
+    w.push(RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
+    let params_at = w.len()
+    for _ in 0u64..9u64 { w.push(0) }
+    // param 0: table with 2 ranges
+    let p0 = w.len() * 4
+    w.push(2)
+    w.push(0)
+    let ranges_at = w.len() * 4
+    w[p0 / 4 + 1] = ranges_at.to_u32()
+    w.push(0); w.push(4); w.push(0); w.push(0); w.push(0xFFFF_FFFF)
+    w.push(2); w.push(1); w.push(0); w.push(0); w.push(0xFFFF_FFFF)
+    // param 1: constants b1, 4 values
+    let p1 = w.len() * 4
+    w.push(1); w.push(0); w.push(4)
+    // param 2: root UAV u0 space 1
+    let p2 = w.len() * 4
+    w.push(0); w.push(1)
+    // sampler
+    let s_at = w.len() * 4
+    w[4] = s_at.to_u32()
+    w.push(0x15); w.push(3); w.push(3); w.push(3)
+    w.push(std.f32.to_bits(0.0f32))
+    w.push(16); w.push(1); w.push(0)
+    w.push(std.f32.to_bits(0.0f32))
+    w.push(std.f32.to_bits(1000.0f32))
+    w.push(0); w.push(0); w.push(5)
+    w[params_at] = 0; w[params_at + 1] = 0; w[params_at + 2] = p0.to_u32()
+    w[params_at + 3] = 1; w[params_at + 4] = 5; w[params_at + 5] = p1.to_u32()
+    w[params_at + 6] = 4; w[params_at + 7] = 0; w[params_at + 8] = p2.to_u32()
+    words_to_bytes(w)
+}
+
+priv fn complex_root_desc(version: RootSignatureVersion) -> RootSignatureDesc {
+    let rf: u32 = if version >= .V1_1 { 0x8 } else { 0 }
+    let table0: Vec<DescriptorRange> = [
+        DescriptorRange { range_type: .Srv, num_descriptors: 8, base_shader_register: 0, register_space: 0, flags: rf, offset_in_descriptors_from_table_start: DESCRIPTOR_RANGE_OFFSET_APPEND },
+        DescriptorRange { range_type: .Uav, num_descriptors: 2, base_shader_register: 0, register_space: 0, flags: rf, offset_in_descriptors_from_table_start: 10 },
+        DescriptorRange { range_type: .Cbv, num_descriptors: 1, base_shader_register: 2, register_space: 0, flags: rf, offset_in_descriptors_from_table_start: DESCRIPTOR_RANGE_OFFSET_APPEND },
+        DescriptorRange { range_type: .Srv, num_descriptors: DESCRIPTOR_RANGE_UNBOUNDED, base_shader_register: 0, register_space: 5, flags: rf, offset_in_descriptors_from_table_start: DESCRIPTOR_RANGE_OFFSET_APPEND },
+    ]
+    let table1: Vec<DescriptorRange> = [
+        DescriptorRange { range_type: .Sampler, num_descriptors: 4, base_shader_register: 0, register_space: 0, flags: rf, offset_in_descriptors_from_table_start: 0 },
+    ]
+    let parameters: Vec<RootParameter> = [
+        RootParameter { kind: .Constants { shader_register: 0, register_space: 0, num_32bit_values: 3 }, visibility: 0 },
+        RootParameter { kind: .Descriptor(.Cbv, RootDescriptor { shader_register: 1, register_space: 0, flags: rf }), visibility: 0 },
+        RootParameter { kind: .DescriptorTable(table0), visibility: 0 },
+        RootParameter { kind: .DescriptorTable(table1), visibility: 5 },
+        RootParameter { kind: .Constants { shader_register: 3, register_space: 0, num_32bit_values: 1 }, visibility: 0 },
+        RootParameter { kind: .Descriptor(.Srv, RootDescriptor { shader_register: 9, register_space: 0, flags: 0 }), visibility: 0 },
+    ]
+    let border: u32 = if version == .V1_2 { 4 } else { 2 }
+    let sflags: u32 = if version == .V1_2 { SAMPLER_FLAG_UINT_BORDER_COLOR } else { 0 }
+    let static_samplers: Vec<StaticSampler> = [
+        StaticSampler { shader_register: 10, border_color: border, flags: sflags, ..StaticSampler.default() },
+    ]
+    RootSignatureDesc {
+        version
+        parameters
+        static_samplers
+        flags: RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    }
+}
+
+priv fn table_range_param(rt: DescriptorRangeType, rf: u32) -> RootParameter {
+    let ranges: Vec<DescriptorRange> = [
+        DescriptorRange {
+            range_type: rt
+            num_descriptors: 1
+            base_shader_register: 0
+            register_space: 0
+            flags: rf
+            offset_in_descriptors_from_table_start: DESCRIPTOR_RANGE_OFFSET_APPEND
+        },
+    ]
+    RootParameter { kind: .DescriptorTable(ranges), visibility: 0 }
+}
+
+// ---- dxbc_checksum bit-exact tests (verified against Rust dxil_metal::hash::dxbc_checksum) ----
+
+test "dxbc checksum matches rust reference on identity pattern lengths" {
+    assert_digest_eq(dxbc_checksum(make_id_bytes(0)), [0x14, 0x0d, 0x60, 0xf6, 0xb7, 0x75, 0xe2, 0xba, 0x4e, 0x4a, 0xbe, 0xd4, 0x01, 0xb2, 0xe9, 0xa1])
+    assert_digest_eq(dxbc_checksum(make_id_bytes(1)), [0x29, 0x64, 0x83, 0x6e, 0x48, 0xbd, 0x2a, 0x4c, 0xb1, 0x70, 0x03, 0xda, 0xc0, 0x71, 0x6b, 0x0a])
+    assert_digest_eq(dxbc_checksum(make_id_bytes(55)), [0x84, 0x2e, 0x55, 0x53, 0x4b, 0xa9, 0x3d, 0xaa, 0x93, 0xe9, 0x4b, 0xd5, 0xaf, 0x9b, 0x0c, 0x03])
+    assert_digest_eq(dxbc_checksum(make_id_bytes(56)), [0x00, 0xf9, 0xcc, 0x96, 0x4f, 0xf2, 0xec, 0x81, 0x95, 0x9d, 0x4a, 0x3f, 0x09, 0x2c, 0xe6, 0x3f])
+    assert_digest_eq(dxbc_checksum(make_id_bytes(63)), [0x44, 0x00, 0xd4, 0x28, 0xa4, 0x1d, 0x0e, 0x75, 0xdc, 0x98, 0xb9, 0x36, 0x69, 0x3f, 0x7b, 0xfb])
+    assert_digest_eq(dxbc_checksum(make_id_bytes(64)), [0xf4, 0x2e, 0xb0, 0x6c, 0xa9, 0x21, 0xc8, 0x78, 0xe4, 0x35, 0xe3, 0xb8, 0xd4, 0xf9, 0x2b, 0x13])
+    assert_digest_eq(dxbc_checksum(make_id_bytes(128)), [0x7f, 0x04, 0x68, 0xe3, 0xc7, 0xa6, 0x68, 0x78, 0x1a, 0x3d, 0x62, 0xe3, 0x1d, 0x49, 0xbf, 0x72])
+}
+
+test "dxbc checksum matches rust reference across block boundaries" {
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(0)), [0x14, 0x0d, 0x60, 0xf6, 0xb7, 0x75, 0xe2, 0xba, 0x4e, 0x4a, 0xbe, 0xd4, 0x01, 0xb2, 0xe9, 0xa1])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(1)), [0x53, 0x8e, 0xf7, 0x70, 0x9f, 0xac, 0x34, 0x6d, 0xc1, 0xd6, 0x47, 0xe6, 0xe3, 0x35, 0x9e, 0x8f])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(2)), [0x84, 0x73, 0x30, 0x5e, 0x71, 0x4b, 0xa4, 0xbe, 0x26, 0x24, 0x33, 0x3b, 0xd0, 0x25, 0x1b, 0xda])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(3)), [0x25, 0x12, 0xd7, 0x6b, 0x30, 0x1b, 0xb2, 0xed, 0x78, 0x1b, 0x42, 0xf9, 0xe0, 0x5f, 0x67, 0xbe])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(4)), [0xdc, 0xe1, 0xbf, 0x34, 0xb2, 0xd0, 0x67, 0x6a, 0x64, 0x43, 0x6c, 0x45, 0xfb, 0x81, 0xa6, 0x00])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(54)), [0xa7, 0x4c, 0x0d, 0x7c, 0x28, 0xb4, 0x53, 0xaa, 0x28, 0xc3, 0x4e, 0x5b, 0xb1, 0x59, 0xbe, 0x8d])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(55)), [0x15, 0x83, 0x89, 0x00, 0x30, 0xfb, 0xa7, 0x4b, 0xff, 0xfc, 0xaf, 0x97, 0xf5, 0x2e, 0xab, 0x21])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(56)), [0x94, 0xa7, 0x14, 0xe3, 0x1b, 0x5b, 0x31, 0xc4, 0x20, 0xf1, 0x15, 0x75, 0x99, 0x95, 0xe8, 0xf1])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(57)), [0x2c, 0xc8, 0xd2, 0xc2, 0x15, 0x74, 0xcb, 0xc9, 0x88, 0x88, 0xca, 0x2e, 0x76, 0x8b, 0xcf, 0xe7])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(62)), [0x10, 0xe2, 0xe0, 0x35, 0xde, 0xe1, 0xe1, 0x04, 0x1a, 0xfe, 0x98, 0x03, 0x95, 0xb3, 0xfb, 0xc4])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(63)), [0x49, 0x9a, 0x7a, 0x81, 0x8c, 0x0b, 0xe5, 0xa9, 0x67, 0xee, 0xcc, 0x82, 0xee, 0x2a, 0x66, 0xfe])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(64)), [0xbf, 0x58, 0x3b, 0x22, 0xa7, 0x21, 0xf9, 0x49, 0x88, 0x16, 0x7a, 0x07, 0x6a, 0x0e, 0x55, 0x8d])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(65)), [0x4e, 0xbd, 0xa9, 0x3a, 0x94, 0x3d, 0x1a, 0x3c, 0x77, 0xfd, 0x6f, 0x8c, 0x22, 0xbb, 0x6c, 0x64])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(119)), [0x5e, 0x72, 0xd5, 0xf4, 0xd6, 0xa9, 0xc3, 0xbb, 0x00, 0xa4, 0x99, 0x69, 0x0d, 0x6d, 0xd6, 0x04])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(120)), [0xd8, 0xa9, 0xbe, 0xac, 0x88, 0x93, 0xd0, 0xc4, 0x5d, 0xcf, 0x97, 0x46, 0xd7, 0x6f, 0xe1, 0x8a])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(127)), [0x1a, 0xfc, 0xd2, 0xbb, 0x12, 0xd4, 0x58, 0x19, 0x13, 0xef, 0xf5, 0xf1, 0x82, 0x86, 0xab, 0xe9])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(128)), [0xb2, 0x3a, 0xaf, 0x79, 0x42, 0x51, 0x21, 0xfd, 0xc6, 0xce, 0x7a, 0x6d, 0xcb, 0x93, 0xf9, 0xc3])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(129)), [0xac, 0xf9, 0xca, 0x44, 0x92, 0xa8, 0xf9, 0xd5, 0x9d, 0x10, 0xea, 0x87, 0xc7, 0xa3, 0xf1, 0x04])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(255)), [0x75, 0x2e, 0xe6, 0xb4, 0xeb, 0x61, 0xe5, 0x88, 0x7b, 0x1e, 0xa8, 0x68, 0xf5, 0xf3, 0xc4, 0x2c])
+    assert_digest_eq(dxbc_checksum(make_seq_bytes(256)), [0x06, 0xcd, 0xad, 0x2a, 0xca, 0x11, 0x4d, 0xd6, 0xac, 0x34, 0x40, 0x31, 0x50, 0xf7, 0xd7, 0xf3])
+}
+
+test "dxbc container checksum matches rust reference for full containers" {
+    let empty_b = ContainerBuilder.new()
+    let c0 = empty_b.finish()?
+    assert c0.len() == 32
+    assert verify_checksum(c0)
+    assert_digest_eq(Container.parse(c0)?.digest, [0xfe, 0x86, 0x07, 0x4c, 0x40, 0x2f, 0xc2, 0xe9, 0x0e, 0x0f, 0x4f, 0xa3, 0xbf, 0x06, 0x5b, 0xc0])
+
+    let shex = words_to_bytes([0x0005_0050, 7, 0x0400_009b, 4, 8, 1, 0x0100_003e])
+    let isgn: [u8; 8] = [0, 0, 0, 0, 8, 0, 0, 0]
+    let b1 = ContainerBuilder.new()
+    b1.push(FOURCC_ISGN, isgn)?
+    b1.push(FOURCC_SHEX, shex)?
+    let c1 = b1.finish()?
+    assert c1.len() == 92
+    assert verify_checksum(c1)
+    assert_digest_eq(Container.parse(c1)?.digest, [0xed, 0x8e, 0x20, 0xa2, 0x36, 0x94, 0x2c, 0xfe, 0x25, 0xf3, 0x20, 0x46, 0x41, 0x40, 0xa1, 0x08])
+
+    // Single-part RTS0 containers with body lengths (total - 20) hitting 55, 56, 63, 64, 128
+    let b55 = ContainerBuilder.new()
+    b55.push(FOURCC_RTS0, make_xor_bytes(31))?
+    let c55 = b55.finish()?
+    assert c55.len() - 20 == 55
+    assert_digest_eq(Container.parse(c55)?.digest, [0x92, 0x3d, 0x0e, 0x7e, 0xfb, 0x53, 0x79, 0x63, 0xe5, 0x64, 0x8a, 0xa7, 0x39, 0xa0, 0x0f, 0xc0])
+
+    let b56 = ContainerBuilder.new()
+    b56.push(FOURCC_RTS0, make_xor_bytes(32))?
+    let c56 = b56.finish()?
+    assert c56.len() - 20 == 56
+    assert_digest_eq(Container.parse(c56)?.digest, [0x47, 0xc9, 0xb7, 0x62, 0x5c, 0xa5, 0x33, 0x6e, 0xd7, 0x72, 0xf6, 0x94, 0x88, 0x9d, 0xe1, 0x97])
+
+    let b63 = ContainerBuilder.new()
+    b63.push(FOURCC_RTS0, make_xor_bytes(39))?
+    let c63 = b63.finish()?
+    assert c63.len() - 20 == 63
+    assert_digest_eq(Container.parse(c63)?.digest, [0xcb, 0x65, 0x14, 0x98, 0x0a, 0x15, 0x25, 0x62, 0x64, 0xdb, 0x6b, 0xf6, 0xed, 0x0f, 0x99, 0xe9])
+
+    let b64 = ContainerBuilder.new()
+    b64.push(FOURCC_RTS0, make_xor_bytes(40))?
+    let c64 = b64.finish()?
+    assert c64.len() - 20 == 64
+    assert_digest_eq(Container.parse(c64)?.digest, [0x7a, 0x9f, 0x93, 0x40, 0x90, 0xe8, 0x4e, 0xad, 0x89, 0x1d, 0x54, 0x54, 0x5a, 0xfb, 0x4f, 0x4e])
+
+    let b128 = ContainerBuilder.new()
+    b128.push(FOURCC_RTS0, make_xor_bytes(104))?
+    let c128 = b128.finish()?
+    assert c128.len() - 20 == 128
+    assert_digest_eq(Container.parse(c128)?.digest, [0x54, 0x15, 0x48, 0xbd, 0xd9, 0x2c, 0x9e, 0xc0, 0xe2, 0x79, 0xbe, 0x7f, 0x36, 0x3a, 0x49, 0x18])
+}
+
+// ---- DXBC container tests ----
+
+test "container build parse roundtrip sign and verify checksum" {
+    let lens: [u64; 10] = [0, 3, 20, 27, 28, 40, 63, 64, 100, 200]
+    let test_tag = port_bytes.FourCc { bytes: b"TEST" }
+    for n in lens {
+        let payload = make_id_bytes(n)
+        let bytes = build_container([
+            PartSlice { fourcc: FOURCC_RTS0, data: payload },
+            PartSlice { fourcc: test_tag, data: b"xyz" },
+        ])?
+        assert verify_checksum(bytes)
+        let p = Container.parse(bytes)?
+        assert p.version_major == 1 && p.version_minor == 0
+        assert p.part_count() == 2
+        p.validate_strict()?
+        let .Some(rts) = p.rts0() else { assert false }
+        assert std.bytes.eq(rts, payload)
+        let .Some(t) = p.part(test_tag) else { assert false }
+        assert std.bytes.eq(t, b"xyz")
+        let .Some(first) = p.part_at(0) else { assert false }
+        assert std.bytes.eq(first, payload)
+        assert p.part_at(2).is_none()
+    }
+
+    // Corrupt a payload byte, confirm checksum fails, re-sign in place, confirm passes.
+    let c = build_container([PartSlice { fourcc: FOURCC_STAT, data: b"statdata" }])?
+    let mut_slice = c.view_of()
+    assert verify_checksum(mut_slice)
+    let raw = c
+    raw[raw.len() - 1] ^= 0xFFu8
+    assert !verify_checksum(raw)
+    assert_dxbc_err(try Container.parse(raw)?.validate_strict(), .InvalidChecksum)
+    // Zero digest passes validate_strict (unsigned programmatic producer)
+    for i in 4u64..20u64 { raw[i] = 0 }
+    assert !verify_checksum(raw)
+    Container.parse(raw)?.validate_strict()?
+    let buf: [u8; 52] = [0; 52]
+    assert raw.len() == 52
+    for i in 0u64..52u64 { buf[i] = raw[i] }
+    sign_container(mut buf)?
+    assert verify_checksum(buf)
+}
+
+test "container rejects malformed headers bounds and strict violations" {
+    assert !Container.is_container([])
+    assert !Container.is_container(b"DXBC")
+    assert_dxbc_err(try Container.parse(b"NOPE0123456789012345678901234567"), .MissingMagic)
+
+    // Size < 32 and size > len
+    let hdr = Vec.zeroed_u8(32)
+    hdr.copy_from_slice(0, b"DXBC", 0, 4)
+    hdr.put_u32_le(24, 31)
+    assert_dxbc_err(try Container.parse(hdr), .InvalidContainerSize)
+    hdr.put_u32_le(24, 33)
+    assert_dxbc_err(try Container.parse(hdr), .InvalidContainerSize)
+
+    // Huge count (> 1024) and count exceeding container size
+    hdr.put_u32_le(24, 32)
+    hdr.put_u32_le(28, 1025)
+    assert_dxbc_err(try Container.parse(hdr), .InvalidPartCount)
+    hdr.put_u32_le(28, 1)
+    assert_dxbc_err(try Container.parse(hdr), .InvalidPartCount)
+
+    // Part offset out of bounds and u32::MAX overflow
+    let bad_off = Vec.zeroed_u8(44)
+    bad_off.copy_from_slice(0, b"DXBC", 0, 4)
+    bad_off.put_u16_le(20, 1)
+    bad_off.put_u32_le(24, 44)
+    bad_off.put_u32_le(28, 1)
+    bad_off.put_u32_le(32, std.u32.MAX)
+    assert_dxbc_err(try Container.parse(bad_off), .InvalidPartBounds)
+
+    // Part length out of bounds and u32::MAX
+    bad_off.put_u32_le(32, 36)
+    bad_off.copy_from_slice(36, b"STAT", 0, 4)
+    bad_off.put_u32_le(40, std.u32.MAX)
+    assert_dxbc_err(try Container.parse(bad_off), .InvalidPartBounds)
+    bad_off.put_u32_le(40, 1)
+    assert_dxbc_err(try Container.parse(bad_off), .InvalidPartBounds)
+
+    // Part offset 0 has fourcc "DXBC" and length 0 (from zeroed digest[0..4]); parses but fails validate_strict as overlapping.
+    let overlap = Vec.zeroed_u8(44)
+    overlap.copy_from_slice(0, b"DXBC", 0, 4)
+    overlap.put_u16_le(20, 1)
+    overlap.put_u32_le(24, 44)
+    overlap.put_u32_le(28, 1)
+    overlap.put_u32_le(32, 0)
+    assert_dxbc_err(try Container.parse(overlap)?.validate_strict(), .OverlappingParts)
+    let overlap2 = build_container([
+        PartSlice { fourcc: FOURCC_STAT, data: b"abcd" },
+        PartSlice { fourcc: FOURCC_RDEF, data: b"efgh" },
+    ])?
+    let first_off = port_bytes.read_u32_le(overlap2, 32)?
+    overlap2.put_u32_le(36, first_off)
+    for i in 4u64..20u64 { overlap2[i] = 0 }
+    assert_dxbc_err(try Container.parse(overlap2)?.validate_strict(), .OverlappingParts)
+
+    // Bad version rejected by validate_strict
+    let bad_ver = build_container([])?
+    bad_ver.put_u16_le(20, 2)
+    assert_dxbc_err(try Container.parse(bad_ver)?.validate_strict(), .InvalidContainerVersion(2))
+
+    // Duplicate RTS0 rejected by validate_strict
+    let dup_rts = build_container([
+        PartSlice { fourcc: FOURCC_RTS0, data: b"" },
+        PartSlice { fourcc: FOURCC_RTS0, data: b"" },
+    ])?
+    assert_dxbc_err(try Container.parse(dup_rts)?.validate_strict(), .DuplicatePart(FOURCC_RTS0.to_u32_le()))
+}
+
+test "container program info metadata sfi0 psv0 rdat and summary" {
+    let dxil = make_dxil_part(5) // Compute 6.5
+    let sfi0 = Vec.zeroed_u8(8)
+    sfi0.put_u64_le(0, (1u64 << 0) | (1u64 << 14) | (1u64 << 40))
+    let hash_part = Vec.zeroed_u8(20)
+    for i in 0u64..16u64 { hash_part[4 + i] = (0xA0 + i).to_u8() }
+    // PSV0 v3: info_size=52, wave=(64, 64) at bytes 20..28, entry name off=1 at byte 52, nres=1, bind_size=24, string table="\0cs_main\0"
+    let psv = Vec.zeroed_u8(4 + 52 + 4 + 4 + 24 + 4)
+    psv.put_u32_le(0, 52)
+    psv.put_u32_le(20, 64)
+    psv.put_u32_le(24, 64)
+    psv.put_u32_le(52, 1)
+    psv.put_u32_le(56, 1)
+    psv.put_u32_le(60, 24)
+    psv.put_u32_le(64, 2)  // CBV
+    psv.put_u32_le(68, 1)  // space 1
+    psv.put_u32_le(72, 0)  // lower
+    psv.put_u32_le(76, 3)  // upper
+    psv.put_u32_le(80, 13) // CBuffer kind
+    psv.put_u32_le(88, 9)  // string table size
+    psv.push_byte(0)
+    psv.push_str("cs_main")
+    psv.push_byte(0)
+
+    let blob = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil },
+        PartSlice { fourcc: FOURCC_SFI0, data: sfi0 },
+        PartSlice { fourcc: FOURCC_HASH, data: hash_part },
+        PartSlice { fourcc: FOURCC_PSV0, data: psv },
+        PartSlice { fourcc: FOURCC_STAT, data: b"ok" },
+    ])?
+    let c = Container.parse(blob)?
+    assert !c.is_sm4_bytecode()
+    let .Some(prog) = c.program() else { assert false }
+    assert prog.kind == .Compute && prog.major == 6 && prog.minor == 5 && prog.dxil_version == 0x105
+    assert prog.profile() == "cs_6_5"
+    assert ProgramKind.from_raw(99).short_name() == "unknown"
+    assert c.expected_wave_lane_count() == .Some((64, 64))
+    assert c.psv_entry_point() == .Some("cs_main")
+    let .Some(res) = c.declared_resources() else { assert false }
+    assert res.len() == 1 && res[0] == make_binding(2, 13, 1, 0, 3)
+    let .Some(rb) = c.resource_bindings() else { assert false }
+    assert rb.len() == 1 && rb[0] == ResourceBinding { range_type: 2, space: 1, lower_bound: 0, upper_bound: 3 }
+    let .Some(sh) = c.shader_hash() else { assert false }
+    assert sh[0] == 0xA0 && sh[15] == 0xAF
+    let .Some(st) = c.stat() else { assert false }
+    assert std.bytes.eq(st, b"ok")
+    assert c.shdr().is_none() && c.shex().is_none()
+
+    let fnames = feature_names(c.feature_flags())
+    assert fnames.len() == 3 && fnames[0] == "Doubles" && fnames[1] == "WaveOps" && fnames[2] == "bit40"
+
+    let sum = summarize(blob)?
+    assert sum.entry_point == .Some("cs_main") && !sum.has_root_signature && sum.library_functions.is_empty()
+
+    // Malformed PSV0 with overflow bind_size returns None without trapping
+    let bad_psv = Vec.zeroed_u8(64)
+    bad_psv.put_u32_le(0, 52)
+    bad_psv.put_u32_le(56, std.u32.MAX)
+    bad_psv.put_u32_le(60, std.u32.MAX)
+    let bad_blob = build_container([PartSlice { fourcc: FOURCC_PSV0, data: bad_psv }])?
+    let bc = Container.parse(bad_blob)?
+    assert bc.psv_entry_point().is_none()
+    assert bc.psv_resources().is_none()
+
+    // PsvResource predicates
+    let tex = make_binding(3, 2, 0, 0, 0)
+    assert tex.is_srv_uav() && tex.is_texture() && !tex.is_buffer()
+    let rawbuf = make_binding(7, 11, 0, 0, 0)
+    assert rawbuf.is_srv_uav() && !rawbuf.is_texture() && rawbuf.is_buffer()
+    let cbv = make_binding(2, 13, 0, 0, 0)
+    assert !cbv.is_srv_uav() && !cbv.is_texture() && !cbv.is_buffer()
+}
+
+test "container rdat library functions resources and global root" {
+    let strings = b"\x00rayGenMain\x00mangled\x00"
+    let raw_bytes = b"ROOTBYTES"
+    // Function table (part 4): count=1, stride=44
+    let ftab = Vec.zeroed_u8(8 + 44)
+    ftab.put_u32_le(0, 1)
+    ftab.put_u32_le(4, 44)
+    ftab.put_u32_le(8, 12)  // mangled
+    ftab.put_u32_le(12, 1)  // rayGenMain
+    ftab.put_u32_le(24, 7)  // RayGeneration
+    ftab.put_u32_le(28, 32) // payload
+    ftab.put_u32_le(32, 8)  // attribute
+    ftab.put_u32_le(36, 5)  // features lo
+    ftab.put_u32_le(40, 1)  // features hi
+    ftab.put_u32_le(48, 0x0007_0063)
+    // Resource table (part 3): count=1, stride=24
+    let rtab = Vec.zeroed_u8(8 + 24)
+    rtab.put_u32_le(0, 1)
+    rtab.put_u32_le(4, 24)
+    rtab.put_u32_le(8, 0)  // SRV
+    rtab.put_u32_le(20, 2) // space 2
+    rtab.put_u32_le(24, 4) // lo
+    rtab.put_u32_le(28, 7) // hi
+    // Subobject table (part 6): count=1, stride=16, kind=1 (GlobalRootSignature), off=0, size=9
+    let stab = Vec.zeroed_u8(8 + 16)
+    stab.put_u32_le(0, 1)
+    stab.put_u32_le(4, 16)
+    stab.put_u32_le(8, 1)
+    stab.put_u32_le(16, 0)
+    stab.put_u32_le(20, 9)
+
+    let rdat = Vec.zeroed_u8(8 + 5 * 4)
+    rdat.put_u32_le(0, 0x100)
+    rdat.put_u32_le(4, 5)
+    let o0 = rdat.len().to_u32()
+    rdat.push_u32_le(1); rdat.push_u32_le(strings.len().to_u32()); rdat.push_bytes(strings)
+    let o1 = rdat.len().to_u32()
+    rdat.push_u32_le(3); rdat.push_u32_le(rtab.len().to_u32()); rdat.push_bytes(rtab)
+    let o2 = rdat.len().to_u32()
+    rdat.push_u32_le(4); rdat.push_u32_le(ftab.len().to_u32()); rdat.push_bytes(ftab)
+    let o3 = rdat.len().to_u32()
+    rdat.push_u32_le(5); rdat.push_u32_le(raw_bytes.len().to_u32()); rdat.push_bytes(raw_bytes)
+    let o4 = rdat.len().to_u32()
+    rdat.push_u32_le(6); rdat.push_u32_le(stab.len().to_u32()); rdat.push_bytes(stab)
+    rdat.put_u32_le(8, o0); rdat.put_u32_le(12, o1); rdat.put_u32_le(16, o2)
+    rdat.put_u32_le(20, o3); rdat.put_u32_le(24, o4)
+
+    let blob = build_container([PartSlice { fourcc: FOURCC_RDAT, data: rdat }])?
+    let c = Container.parse(blob)?
+    let fns = c.library_functions()
+    assert fns.len() == 1
+    assert fns[0].name == "mangled" && fns[0].unmangled_name == "rayGenMain"
+    assert fns[0].kind == .RayGeneration && fns[0].payload_size == 32 && fns[0].attribute_size == 8
+    assert fns[0].features == (5u64 | (1u64 << 32))
+    let .Some(rb) = c.resource_bindings() else { assert false }
+    assert rb.len() == 1 && rb[0] == ResourceBinding { range_type: 0, space: 2, lower_bound: 4, upper_bound: 7 }
+    let .Some(gr) = c.library_global_root_signature()? else { assert false }
+    assert std.bytes.eq(gr, raw_bytes)
+
+    // Matching RTS0 succeeds; conflicting RTS0 fails
+    let blob_same = build_container([
+        PartSlice { fourcc: FOURCC_RTS0, data: raw_bytes },
+        PartSlice { fourcc: FOURCC_RDAT, data: rdat },
+    ])?
+    assert Container.parse(blob_same)?.library_global_root_signature()?.is_some()
+    let blob_diff = build_container([
+        PartSlice { fourcc: FOURCC_RTS0, data: b"OTHER" },
+        PartSlice { fourcc: FOURCC_RDAT, data: rdat },
+    ])?
+    assert_dxbc_err(try Container.parse(blob_diff)?.library_global_root_signature(), .ConflictingGlobalRoot)
+
+    // Unsupported subobject kind
+    rdat.put_u32_le(o4.to_u64() + 16, 2)
+    let blob_kind = build_container([PartSlice { fourcc: FOURCC_RDAT, data: rdat }])?
+    assert_dxbc_err(try Container.parse(blob_kind)?.library_global_root_signature(), .UnsupportedRdatSubobjectKind(2))
+
+    // Truncated / malformed RDAT
+    let blob_bad = build_container([PartSlice { fourcc: FOURCC_RDAT, data: b"\x00\x01" }])?
+    assert_dxbc_err(try Container.parse(blob_bad)?.library_global_root_signature(), .InvalidRdat)
+}
+
+test "ps has only target outputs accepts target only and rejects depth stencil coverage" {
+    let dxil_ps = make_dxil_part(0)
+    let dxil_vs = make_dxil_part(1)
+    let psv_clean = make_psv_clean()
+    let psv_depth = make_psv_clean()
+    psv_depth[4] = 1
+
+    let osg_empty = make_osg1_part([])
+    let b_empty = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_PSV0, data: psv_clean },
+        PartSlice { fourcc: FOURCC_OSG1, data: osg_empty },
+    ])?
+    assert Container.parse(b_empty)?.ps_has_only_target_outputs()
+
+    let osg_targets = make_osg1_part([("SV_Target", 0, 64), ("SV_TARGET", 1, 0)])
+    let b_targets = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_PSV0, data: psv_clean },
+        PartSlice { fourcc: FOURCC_OSG1, data: osg_targets },
+    ])?
+    assert Container.parse(b_targets)?.ps_has_only_target_outputs()
+
+    let bad_names: [(str, u32, u32); 4] = [
+        ("SV_Depth", 0, 65),
+        ("SV_Depth", 0, 0),
+        ("SV_StencilRef", 0, 69),
+        ("SV_Coverage", 0, 66),
+    ]
+    for i in 0u64..bad_names.len() {
+        let bad_osg = make_osg1_part(bad_names[i..i + 1])
+        let bb = build_container([
+            PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+            PartSlice { fourcc: FOURCC_PSV0, data: psv_clean },
+            PartSlice { fourcc: FOURCC_OSG1, data: bad_osg },
+        ])?
+        assert !Container.parse(bb)?.ps_has_only_target_outputs()
+    }
+    let bad_mix = make_osg1_part([("SV_Target", 0, 64), ("SV_DepthLessEqual", 0, 68)])
+    let b_mix = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_PSV0, data: psv_clean },
+        PartSlice { fourcc: FOURCC_OSG1, data: bad_mix },
+    ])?
+    assert !Container.parse(b_mix)?.ps_has_only_target_outputs()
+
+    let dup = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_OSG1, data: osg_empty },
+        PartSlice { fourcc: FOURCC_OSGN, data: osg_empty },
+    ])?
+    assert !Container.parse(dup)?.ps_has_only_target_outputs()
+
+    let bad_off = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_OSG1, data: [0u8; 8] },
+    ])?
+    assert !Container.parse(bad_off)?.ps_has_only_target_outputs()
+
+    let b_depth = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_PSV0, data: psv_depth },
+        PartSlice { fourcc: FOURCC_OSG1, data: osg_empty },
+    ])?
+    assert !Container.parse(b_depth)?.ps_has_only_target_outputs()
+
+    let b_no_osg = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_PSV0, data: psv_clean },
+    ])?
+    assert !Container.parse(b_no_osg)?.ps_has_only_target_outputs()
+
+    let b_vs = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_vs },
+        PartSlice { fourcc: FOURCC_OSG1, data: osg_empty },
+    ])?
+    assert !Container.parse(b_vs)?.ps_has_only_target_outputs()
+
+    let sfi_stencil = Vec.zeroed_u8(8)
+    sfi_stencil.put_u64_le(0, 1u64 << 9)
+    let b_sfi = build_container([
+        PartSlice { fourcc: FOURCC_DXIL, data: dxil_ps },
+        PartSlice { fourcc: FOURCC_SFI0, data: sfi_stencil },
+        PartSlice { fourcc: FOURCC_OSG1, data: osg_empty },
+    ])?
+    assert !Container.parse(b_sfi)?.ps_has_only_target_outputs()
+}
+
+// ---- Signature tests ----
+
+test "signature parser reads every layout without normalizing fields" {
+    let cases: [(port_bytes.FourCc, u64); 7] = [
+        (FOURCC_ISGN, 24),
+        (FOURCC_OSGN, 24),
+        (FOURCC_PCSG, 24),
+        (FOURCC_OSG5, 28),
+        (FOURCC_ISG1, 32),
+        (FOURCC_OSG1, 32),
+        (FOURCC_PSG1, 32),
+    ]
+    for (tag, stride) in cases {
+        let data = make_sig_chunk(stride)
+        let rows = parse_signature_chunk(tag, data)?
+        assert rows.len() == 1
+        let expected_stream: u32 = if stride > 24 { 2 } else { 0 }
+        let expected_prec: u32 = if stride == 32 { 1 } else { 0 }
+        assert rows[0] == SignatureParameter {
+            semantic_name: "Test"
+            semantic_index: 3
+            system_value_type: 65
+            component_type: 3
+            register: std.u32.MAX
+            mask: 1
+            read_write_mask: 0xFE
+            stream: expected_stream
+            min_precision: expected_prec
+        }
+        assert rows[0].matches("tEST", 3)
+        assert !rows[0].matches("Test", 0)
+    }
+}
+
+test "signature parser rejects truncation bad offsets counts and names" {
+    let data = make_sig_chunk(32)
+    for end in 0u64..data.len() {
+        assert (try parse_signature_chunk(FOURCC_ISG1, data[0..end])).is_err()
+    }
+    let bad_patches: [(u64, u32); 6] = [
+        (0, std.u32.MAX),
+        (4, 4),
+        (4, std.u32.MAX),
+        (16, 12),
+        (16, std.u32.MAX),
+        (16, 48),
+    ]
+    for (off, val) in bad_patches {
+        let broken = data.clone()
+        broken.put_u32_le(off, val)
+        assert (try parse_signature_chunk(FOURCC_ISG1, broken)).is_err()
+    }
+    let bad_utf8 = data.clone()
+    bad_utf8[44] = 0xFF
+    assert_dxbc_err(try parse_signature_chunk(FOURCC_ISG1, bad_utf8), .InvalidSemanticName(0))
+    assert_dxbc_err(try parse_signature_chunk(FOURCC_DXIL, data), .UnknownSignatureFourCc(FOURCC_DXIL.to_u32_le()))
+}
+
+test "read signature distinguishes missing empty and ambiguous" {
+    let empty: [u8; 8] = [0, 0, 0, 0, 8, 0, 0, 0]
+    let bytes = build_container([
+        PartSlice { fourcc: FOURCC_ISGN, data: empty },
+        PartSlice { fourcc: FOURCC_OSG1, data: empty },
+        PartSlice { fourcc: FOURCC_OSGN, data: empty },
+    ])?
+    let c = Container.parse(bytes)?
+    assert read_signature(c, .Input)?.is_empty()
+    assert_dxbc_err(try read_signature(c, .Output), .MultipleSignatures(.Output))
+    assert_dxbc_err(try read_signature(c, .PatchConstant), .MissingSignature(.PatchConstant))
+}
+
+// ---- Legacy declarations tests (ported from tests/dxbc_declarations.rs) ----
+
+test "stripped shdr distinguishes empty resources from missing metadata" {
+    let bytes = make_program_container(FOURCC_SHDR, 0x10040, [0x0100_003e])?
+    let c = Container.parse(bytes)?
+    assert c.is_sm4_bytecode()
+    assert c.psv_resources().is_none()
+    let .Some(decl) = c.declared_resources() else { assert false }
+    assert decl.is_empty()
+    assert c.legacy_declarations()?.threadgroup_size.is_none()
+    let .Some(cov) = RootSignatureDesc.covering_dxil(bytes) else { assert false }
+    assert cov.parameters.is_empty()
+
+    let missing = build_container([PartSlice { fourcc: FOURCC_ISGN, data: [0u8; 8] }])?
+    assert Container.parse(missing)?.declared_resources().is_none()
+    assert RootSignatureDesc.covering_dxil(missing).is_none()
+}
+
+test "shex legacy declarations cover sparse bindings kinds and numthreads" {
+    let body: [u32; 40] = [
+        0x0400_0859, 0x0020_8e46, 9, 128,
+        0x0300_005a, 0x0010_6000, 4,
+        0x0400_1858, 0x0010_7000, 2, 0x5555,
+        0x0300_00a1, 0x0010_7000, 17,
+        0x0400_00a2, 0x0010_7000, 23, 16,
+        0x0400_089c, 0x0011_e000, 3, 0x4444,
+        0x0300_009d, 0x0011_e000, 4,
+        0x0480_009e, 0x0011_e000, 6, 16,
+        0x0400_009b, 8, 4, 2,
+        0x0000_1835, 6, 0x0300_009d, 0x0011_e000, 7, 0,
+        0x0100_003e,
+    ]
+    let bytes = make_program_container(FOURCC_SHEX, 0x50050, body)?
+    let c = Container.parse(bytes)?
+    let d = c.legacy_declarations()?
+    let .Some(tg) = d.threadgroup_size else { assert false }
+    assert tg[0] == 8 && tg[1] == 4 && tg[2] == 2
+    assert d.resources.len() == 8
+    assert d.resources[0] == make_binding(2, 13, 0, 9, 9)
+    assert d.resources[1] == make_binding(1, 14, 0, 4, 4)
+    assert d.resources[2] == make_binding(3, 2, 0, 2, 2)
+    assert d.resources[3] == make_binding(4, 11, 0, 17, 17)
+    assert d.resources[4] == make_binding(5, 12, 0, 23, 23)
+    assert d.resources[5] == make_binding(6, 10, 0, 3, 3)
+    assert d.resources[6] == make_binding(7, 11, 0, 4, 4)
+    assert d.resources[7] == make_binding(9, 12, 0, 6, 6)
+
+    let .Some(cov) = RootSignatureDesc.covering_dxil(bytes) else { assert false }
+    let layout = cov.layout()?
+    assert layout.parameters.len() == 2
+    let .DescriptorTable { sampler: s0, ranges: r0 } = layout.parameters[0].kind else { assert false }
+    assert !s0 && r0[0].range_type == .Cbv && r0[0].num_descriptors == .Some(1)
+    assert r0[4].range_type == .Uav && r0[4].byte_offset == 4 * 24
+    let .DescriptorTable { sampler: s1, .. } = layout.parameters[1].kind else { assert false }
+    assert s1
+}
+
+test "sm51 legacy declarations use bounds and space instead of range id" {
+    let body: [u32; 28] = [
+        0x0700_0059, 0x0030_8e46, 0, 2, 5, 4, 7,
+        0x0600_005a, 0x0030_6000, 1, 8, 9, 11,
+        0x0700_5058, 0x0030_7000, 2, 10, std.u32.MAX, 0x5555, 4,
+        0x0700_009e, 0x0031_e000, 3, 0, 2, 16, 12,
+        0x0100_003e,
+    ]
+    let bytes = make_program_container(FOURCC_SHEX, 0x51, body)?
+    let .Some(res) = Container.parse(bytes)?.declared_resources() else { assert false }
+    assert res.len() == 4
+    assert res[0] == make_binding(2, 13, 7, 2, 5)
+    assert res[1] == make_binding(1, 14, 11, 8, 9)
+    assert res[2] == make_binding(3, 9, 4, 10, std.u32.MAX)
+    assert res[3] == make_binding(8, 12, 12, 0, 2)
+}
+
+test "legacy declarations reject malformed programs without partial results" {
+    let prefix: [u32; 3] = [0x0300_005a, 0x0010_6000, 4]
+    let cases: [(u32, Vec<u32>); 10] = [
+        (0x50, [0x0400_1858, 0x0010_7000, 3]),
+        (0x50, [0x0300_009d, 0x0091_e000, 0]),
+        (0x50, [0x0300_009d, 0x0010_7000, 0]),
+        (0x50, [0x0100_0078]),
+        (0x50, [0x0100_07ff]),
+        (0x50, [0x35, std.u32.MAX]),
+        (0x50, [0]),
+        (0x50050, [0x0100_003e]),
+        (0x50050, [0x0400_009b, 0, 1, 1]),
+        (0x50050, [0x0400_009b, 8, 8, 1, 0x0400_009b, 1, 1, 1]),
+    ]
+    for (ver, tail) in cases {
+        let body: Vec<u32> = []
+        for w in prefix { body.push(w) }
+        for w in tail { body.push(w) }
+        let bytes = make_program_container(FOURCC_SHEX, ver, body)?
+        let c = Container.parse(bytes)?
+        assert (try c.legacy_declarations()).is_err()
+        assert c.declared_resources().is_none()
+        assert RootSignatureDesc.covering_dxil(bytes).is_none()
+    }
+}
+
+// ---- Root signature tests ----
+
+test "root signature parses handmade v10 blob and reserializes identically" {
+    let rts0 = handmade_v10_rts0()
+    let d = RootSignatureDesc.from_blob(rts0)?
+    assert d.version == .V1_0
+    assert d.parameters.len() == 3
+    let .DescriptorTable(ranges) = d.parameters[0].kind else { assert false }
+    assert ranges.len() == 2 && ranges[1].range_type == .Cbv
+    assert d.parameters[1].kind == .Constants { shader_register: 1, register_space: 0, num_32bit_values: 4 }
+    assert d.parameters[1].visibility == 5
+    let .Descriptor(.Uav, rd) = d.parameters[2].kind else { assert false }
+    assert rd.register_space == 1
+    assert d.static_samplers.len() == 1
+    assert d.static_samplers[0].max_lod == 1000.0f32
+    assert d.static_samplers[0].visibility == 5
+    assert std.bytes.eq(d.to_rts0()?, rts0)
+    let blob = d.to_blob()?
+    assert verify_checksum(blob)
+    assert RootSignatureDesc.from_blob(blob)? == d
+    assert RootSignatureDesc.from_dxil(blob)? == .Some(d)
+}
+
+test "root signature round trips v10 v11 and v12" {
+    let versions: [RootSignatureVersion; 3] = [.V1_0, .V1_1, .V1_2]
+    for v in versions {
+        let d = complex_root_desc(v)
+        let blob = d.to_blob()?
+        let back = RootSignatureDesc.from_blob(blob)?
+        assert back == d
+    }
+}
+
+test "root signature rejects garbage truncation bad counts and overflow" {
+    assert_dxbc_err(try RootSignatureDesc.from_blob([1u8, 2, 3]), .RootSignatureTruncated)
+    let bad_ver = complex_root_desc(.V1_1).to_rts0()?
+    bad_ver[0] = 9
+    assert_dxbc_err(try RootSignatureDesc.from_rts0(bad_ver), .UnknownRootSignatureVersion(9))
+    let orig = complex_root_desc(.V1_1).to_rts0()?
+    assert_dxbc_err(try RootSignatureDesc.from_rts0(orig[0..orig.len() - 8]), .RootSignatureTruncated)
+
+    // Implausible counts must not allocate or trap
+    let hdr = Vec.zeroed_u8(24)
+    hdr.put_u32_le(0, 2)
+    hdr.put_u32_le(4, 65537)
+    hdr.put_u32_le(8, 24)
+    assert_dxbc_err(try RootSignatureDesc.from_rts0(hdr), .ImplausibleRootSignatureCount)
+
+    // Plausible count (65536) with truncated payload must reject without OOM
+    hdr.put_u32_le(4, 65536)
+    assert_dxbc_err(try RootSignatureDesc.from_rts0(hdr), .RootSignatureTruncated)
+
+    // Unknown parameter type
+    let bad_ty = Vec.zeroed_u8(36)
+    bad_ty.put_u32_le(0, 2)
+    bad_ty.put_u32_le(4, 1)
+    bad_ty.put_u32_le(8, 24)
+    bad_ty.put_u32_le(24, 99)
+    assert_dxbc_err(try RootSignatureDesc.from_rts0(bad_ty), .UnknownRootParameterType(99))
+
+    // Unknown descriptor range type
+    let bad_rt = Vec.zeroed_u8(24 + 12 + 8 + 20)
+    bad_rt.put_u32_le(0, 1)
+    bad_rt.put_u32_le(4, 1)
+    bad_rt.put_u32_le(8, 24)
+    bad_rt.put_u32_le(24, 0)
+    bad_rt.put_u32_le(32, 36)
+    bad_rt.put_u32_le(36, 1)
+    bad_rt.put_u32_le(40, 44)
+    bad_rt.put_u32_le(44, 7)
+    assert_dxbc_err(try RootSignatureDesc.from_rts0(bad_rt), .UnknownDescriptorRangeType(7))
+
+    // DXBC container missing RTS0
+    let no_rts = build_container([PartSlice { fourcc: FOURCC_STAT, data: b"" }])?
+    assert_dxbc_err(try RootSignatureDesc.from_blob(no_rts), .MissingPart(FOURCC_RTS0.to_u32_le()))
+    assert RootSignatureDesc.from_dxil(no_rts)?.is_none()
+
+    // Layout overflow on huge num_32bit_values
+    let overflow_desc = RootSignatureDesc {
+        version: .V1_1
+        parameters: [RootParameter { kind: .Constants { shader_register: 0, register_space: 0, num_32bit_values: std.u32.MAX }, visibility: 0 }]
+        static_samplers: []
+        flags: 0
+    }
+    assert_dxbc_err(try overflow_desc.layout(), .RootSignatureLayoutOverflow)
+}
+
+test "root signature layout rules and argument buffer writes" {
+    let l = complex_root_desc(.V1_1).layout()?
+    assert l.parameters.len() == 6
+    let expected: [(u32, u32); 6] = [(0, 12), (16, 8), (24, 8), (32, 8), (40, 4), (48, 8)]
+    for i in 0u64..6u64 {
+        assert l.parameters[i].offset == expected[i].0
+        assert l.parameters[i].size == expected[i].1
+    }
+    assert l.static_samplers == .Some(StaticSamplerTableLayout { offset: 56, count: 1 })
+    assert l.size == 64
+    let .DescriptorTable { sampler, ranges } = l.parameters[2].kind else { assert false }
+    assert !sampler
+    assert ranges[0].descriptor_offset == 0
+    assert ranges[1].descriptor_offset == 10
+    assert ranges[2].descriptor_offset == 12
+    assert ranges[3].descriptor_offset == 13
+    assert ranges[3].num_descriptors.is_none()
+    assert ranges[1].byte_offset == 240
+
+    let ab = l.new_argument_buffer()
+    ab.set_constants(l, 0, 1, [0xAABB_CCDD, 7])?
+    ab.set_root_descriptor(l, 1, 0x1122_3344_5566_7788)?
+    ab.set_descriptor_table(l, 2, 0xDEAD_0000)?
+    ab.set_static_sampler_table(l, 0xCAFE_BABE)?
+    assert port_bytes.read_u32_le(ab.bytes, 4)? == 0xAABB_CCDD
+    assert port_bytes.read_u32_le(ab.bytes, 8)? == 7
+    assert port_bytes.read_u64_le(ab.bytes, 16)? == 0x1122_3344_5566_7788
+    assert port_bytes.read_u64_le(ab.bytes, 24)? == 0xDEAD_0000
+    assert port_bytes.read_u64_le(ab.bytes, 56)? == 0xCAFE_BABE
+
+    // Checked argument buffer errors (no traps)
+    assert_dxbc_err(try ab.set_constants(l, 0, 2, [1, 2]), .RootConstantsOutOfRange)
+    assert_dxbc_err(try ab.set_constants(l, 1, 0, [1]), .RootParameterKindMismatch(1))
+    assert_dxbc_err(try ab.set_root_descriptor(l, 0, 0), .RootParameterKindMismatch(0))
+    assert_dxbc_err(try ab.set_descriptor_table(l, 9, 0), .InvalidRootParameterIndex(9))
+    let empty_l = RootSignatureDesc { version: .V1_1, parameters: [], static_samplers: [], flags: 0 }.layout()?
+    let empty_ab = empty_l.new_argument_buffer()
+    assert empty_ab.bytes.len() == 8
+    assert_dxbc_err(try empty_ab.set_static_sampler_table(empty_l, 0), .MissingStaticSamplers)
+}
+
+test "root signature covering splits multiple unbounded ranges" {
+    let cov = RootSignatureDesc.covering_bindings([
+        CoveringBinding { range_type: .Srv, space: 0, base_register: 0, count: DESCRIPTOR_RANGE_UNBOUNDED },
+        CoveringBinding { range_type: .Cbv, space: 0, base_register: 0, count: 2 },
+        CoveringBinding { range_type: .Uav, space: 1, base_register: 0, count: DESCRIPTOR_RANGE_UNBOUNDED },
+    ])
+    assert cov.parameters.len() == 2
+    let .DescriptorTable(t0) = cov.parameters[0].kind else { assert false }
+    let .DescriptorTable(t1) = cov.parameters[1].kind else { assert false }
+    assert t0.len() == 1 && t0[0].num_descriptors == DESCRIPTOR_RANGE_UNBOUNDED
+    assert t1.len() == 2 && t1[0].range_type == .Cbv && t1[1].num_descriptors == DESCRIPTOR_RANGE_UNBOUNDED
+}
+
+test "typed buffer descriptor volatility classifies v10 v11 and sm66" {
+    let static_v11 = RootSignatureDesc {
+        version: .V1_1
+        parameters: [
+            table_range_param(.Srv, 0),
+            table_range_param(.Uav, 0x10000),
+            table_range_param(.Cbv, DESCRIPTOR_RANGE_DESCRIPTORS_VOLATILE),
+            table_range_param(.Sampler, DESCRIPTOR_RANGE_DESCRIPTORS_VOLATILE),
+        ]
+        static_samplers: []
+        flags: 0
+    }
+    assert static_v11.typed_buffer_descriptor_volatility() == (false, false)
+
+    let volatile_srv = RootSignatureDesc {
+        version: .V1_1
+        parameters: [table_range_param(.Srv, DESCRIPTOR_RANGE_DESCRIPTORS_VOLATILE), table_range_param(.Uav, 0)]
+        static_samplers: []
+        flags: 0
+    }
+    assert volatile_srv.typed_buffer_descriptor_volatility() == (true, false)
+
+    let volatile_uav = RootSignatureDesc {
+        version: .V1_1
+        parameters: [table_range_param(.Srv, 0), table_range_param(.Uav, DESCRIPTOR_RANGE_DESCRIPTORS_VOLATILE)]
+        static_samplers: []
+        flags: 0
+    }
+    assert volatile_uav.typed_buffer_descriptor_volatility() == (true, true)
+
+    let v10_srv = RootSignatureDesc { version: .V1_0, parameters: [table_range_param(.Srv, 0)], static_samplers: [], flags: 0 }
+    assert v10_srv.typed_buffer_descriptor_volatility() == (true, false)
+
+    let v10_uav = RootSignatureDesc { version: .V1_0, parameters: [table_range_param(.Uav, 0)], static_samplers: [], flags: 0 }
+    assert v10_uav.typed_buffer_descriptor_volatility() == (true, true)
+
+    let sm66 = RootSignatureDesc { version: .V1_1, parameters: [], static_samplers: [], flags: RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED }
+    assert sm66.typed_buffer_descriptor_volatility() == (true, true)
+}
+
+// ---- Runtime & compat tests ----
+
+test "runtime layouts encodings and metadata helpers match header" {
+    assert std.mem.size_of<DescriptorTableEntry>() == DESCRIPTOR_TABLE_ENTRY_SIZE
+    assert std.mem.size_of<RuntimeVertexBuffer>() == 16
+    assert std.mem.size_of<RuntimeDrawInfo>() == 24
+    assert RUNTIME_DRAW_PARAMS_SIZE == 20
+
+    let e = DescriptorTableEntry.buffer_view(BufferView {
+        gpu_va: 0x1000
+        size: 0x1_0000_0040
+        texture_buffer_view_id: 7
+        texture_view_offset_in_elements: 0x1FF
+        typed_buffer: true
+    })
+    assert e.metadata == (0x40u64 | (0xFFu64 << 32) | (1u64 << 63))
+    assert e.texture_view_id == 7
+    let eb = e.to_bytes()
+    assert port_bytes.read_u64_le(eb, 0)? == 0x1000
+    assert port_bytes.read_u64_le(eb, 8)? == 7
+    assert port_bytes.read_u64_le(eb, 16)? == e.metadata
+
+    let t = DescriptorTableEntry.texture(42, 1.5f32, 0)
+    assert t == DescriptorTableEntry { gpu_va: 0, texture_view_id: 42, metadata: std.f32.to_bits(1.5f32).to_u64() }
+    let s = DescriptorTableEntry.sampler(9, -0.5f32)
+    assert s == DescriptorTableEntry { gpu_va: 9, texture_view_id: 0, metadata: std.f32.to_bits(-0.5f32).to_u64() }
+    assert metal_index_type_to_ir(1) == 2
+    assert metal_index_type_to_ir(std.u64.MAX) == 0
+
+    // Mapped / word UAV / software typed metadata
+    let mapped = buffer_metadata_mapped(0x2_0000_0000, .R8G8B8A8Unorm)
+    assert mapped == (BUF_SIZE_MASK | (1u64 << 63) | (10u64 << 48))
+    let uav = buffer_metadata_word_uav_with_prefix(128, true, 5)
+    assert uav == (128u64 | (5u64 << 32) | (1u64 << 63) | (27u64 << 48) | (1u64 << 54))
+    let sw = buffer_metadata_sw(1024, .R32G32B32Float, DEFAULT_SWIZZLE)
+    assert sw == (1024u64 | (3u64 << 40) | (0x0688u64 << 48) | (1u64 << 63))
+
+    // Draw params wire serialization
+    let dp = RuntimeDrawParams.DrawIndexed(RuntimeDrawIndexedArgument {
+        index_count_per_instance: 36
+        instance_count: 2
+        start_index_location: 0
+        base_vertex_location: -4
+        start_instance_location: 1
+    }).to_bytes()
+    assert port_bytes.read_u32_le(dp, 0)? == 36
+    assert port_bytes.read_i32_le(dp, 12)? == -4
+    assert port_bytes.read_u32_le(dp, 16)? == 1
+
+    // SwTypedFormat roundtrip and DXGI mapping consistency
+    for raw in 0u8..48u8 {
+        let .Some(fmt) = SwTypedFormat.from_raw(raw) else { assert false }
+        assert fmt.to_raw() == raw
+    }
+    assert SwTypedFormat.from_raw(48).is_none()
+    for dxgi in 0u32..100u32 {
+        if SwTypedFormat.from_dxgi(dxgi) is .Some((fmt, bpe)) {
+            assert fmt.bpe() == bpe
+        }
+    }
+    assert SwTypedFormat.Native.bpe() == 0
+
+    // Compat flags are distinct single bits
+    assert COMPAT_VERTEX_POSITION_INF_TO_NAN == 2
+    assert COMPAT_SAMPLER_LOD_BIAS == 8
+    assert COMPAT_DISABLE_NAN_INF_OPTIMIZATION == 512
+}
+
+// ---- Fragment validation tests ----
+
+test "fragment projection validate link color and encoding" {
+    let proj = FragmentProjection.empty()
+    proj.validate(0)?
+    assert encode_fragment_targets(proj.colors)[0] == 0
+
+    // Slot 0: float RGBA with blend_alpha_only, slot 1: R32_UINT, slot 2: SINT scalar masked
+    let colors = empty_fragment_targets()
+    colors[0] = .Some(FragmentTarget { component: .Float, mask: 0xF, width: 4 })
+    colors[1] = .Some(FragmentTarget { component: .Uint, mask: 0x1, width: 1 })
+    colors[2] = .Some(FragmentTarget { component: .Sint, mask: 0x0, width: 1 })
+    let p = FragmentProjection { colors, blend_alpha_only: 1, r32_uint: 2 }
+    assert fragment_integer_mask(p.colors) == 0b110
+    p.validate(0b110)?
+    validate_fragment(p, 0b110)?
+    assert_dxbc_err(try p.validate(0b010), .FragmentIntMaskMismatch { expected: 0b010, actual: 0b110 })
+
+    // Accepts rules (including float -> R32_UINT raw-bit export)
+    assert p.accepts(0, .Float) && !p.accepts(0, .Uint)
+    assert p.accepts(1, .Uint) && p.accepts(1, .Float) && !p.accepts(1, .Sint)
+    assert p.accepts(2, .Sint) && !p.accepts(2, .Float)
+    assert !p.accepts(8, .Float)
+
+    // Link color with missing undeclared alpha on slot 0 and float->uint cast on slot 1
+    let outs = FragmentOutputs.empty()
+    p.link_color(mut outs, 0, .Float, 7, 7)?
+    assert outs.unspecified_alpha == 1
+    assert outs.source_mask(0) == 7
+    p.link_color(mut outs, 1, .Float, 1, 1)?
+    assert outs.float_bits_to_uint == 2
+    // Masked slot 2 accepts matching class without inserting output
+    p.link_color(mut outs, 2, .Sint, 1, 0)?
+    assert outs.colors[2].is_none()
+    // Duplicate, mismatch, missing lanes, bad masks, out-of-range slot
+    assert_dxbc_err(try p.link_color(mut outs, 0, .Float, 15, 15), .DuplicateFragmentTarget(0))
+    assert_dxbc_err(try p.link_color(mut outs, 2, .Float, 1, 1), .FragmentComponentMismatch { slot: 2, source: .Float, expected: .Sint })
+    let outs2 = FragmentOutputs.empty()
+    assert_dxbc_err(try p.link_color(mut outs2, 0, .Float, 15, 7), .MissingFragmentLanes { slot: 0, required: 0xF, available: 7 })
+    assert_dxbc_err(try p.link_color(mut outs2, 0, .Float, 5, 1), .InvalidFragmentSourceMasks(0))
+    assert_dxbc_err(try p.link_color(mut outs2, 0, .Float, 1, 2), .InvalidFragmentSourceMasks(0))
+    assert_dxbc_err(try p.link_color(mut outs2, 8, .Float, 1, 1), .InvalidFragmentSlot(8))
+
+    // Invalid mask/width, blend_alpha_only, r32_uint
+    let bad_w = empty_fragment_targets()
+    bad_w[3] = .Some(FragmentTarget { component: .Float, mask: 4, width: 2 })
+    assert_dxbc_err(try validate_fragment_fields(bad_w, 0, 0), .InvalidFragmentMaskOrWidth(3))
+    let bad_b = empty_fragment_targets()
+    bad_b[0] = .Some(FragmentTarget { component: .Float, mask: 8, width: 4 })
+    assert_dxbc_err(try validate_fragment_fields(bad_b, 1, 0), .InvalidBlendAlphaInput(0))
+    let bad_r = empty_fragment_targets()
+    bad_r[1] = .Some(FragmentTarget { component: .Uint, mask: 3, width: 2 })
+    assert_dxbc_err(try validate_fragment_fields(bad_r, 0, 2), .InvalidR32UintExport(1))
+
+    // Encoding & StandaloneOutputs
+    let enc = encode_fragment_targets(colors)
+    assert enc[0] == 1 && enc[1] == 0xF && enc[2] == 4
+    assert enc[3] == 2 && enc[4] == 0x1 && enc[5] == 1
+    assert enc[6] == 3 && enc[7] == 0x0 && enc[8] == 1
+    assert enc[9] == 0
+    let sa = StandaloneOutputs.empty()
+    assert !sa.adapted() && sa.valid_fields()
+    sa.colors[0] = .Some(FragmentTarget { component: .Uint, mask: 3, width: 2 })
+    sa.float_bits_to_uint = 1
+    assert sa.adapted() && sa.valid_fields()
+    sa.possibly_unwritten[0] = 4
+    assert !sa.valid_fields()
+
+    // Error Show formatting produces non-empty text
+    assert !std.text.show(DxbcError.MissingMagic).is_empty()
+    assert !std.text.show(DxbcError.MissingPart(FOURCC_RTS0.to_u32_le())).is_empty()
+}

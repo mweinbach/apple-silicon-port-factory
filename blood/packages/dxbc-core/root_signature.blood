@@ -1,0 +1,837 @@
+namespace dxbc_core
+
+/// `D3D_ROOT_SIGNATURE_VERSION`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RootSignatureVersion {
+    V1_0
+    V1_1
+    V1_2
+}
+
+pub fn RootSignatureVersion.from_raw(v: u32) -> Option<RootSignatureVersion> {
+    match v {
+        1 => .Some(.V1_0)
+        2 => .Some(.V1_1)
+        3 => .Some(.V1_2)
+        _ => .None
+    }
+}
+
+pub fn RootSignatureVersion.to_raw(v: RootSignatureVersion) -> u32 {
+    match v {
+        .V1_0 => 1
+        .V1_1 => 2
+        .V1_2 => 3
+    }
+}
+
+/// `D3D12_DESCRIPTOR_RANGE_TYPE`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DescriptorRangeType {
+    Srv
+    Uav
+    Cbv
+    Sampler
+}
+
+pub fn DescriptorRangeType.from_raw(v: u32) -> Option<DescriptorRangeType> {
+    match v {
+        0 => .Some(.Srv)
+        1 => .Some(.Uav)
+        2 => .Some(.Cbv)
+        3 => .Some(.Sampler)
+        _ => .None
+    }
+}
+
+pub fn DescriptorRangeType.to_raw(t: DescriptorRangeType) -> u32 {
+    match t {
+        .Srv => 0
+        .Uav => 1
+        .Cbv => 2
+        .Sampler => 3
+    }
+}
+
+/// `D3D12_ROOT_SIGNATURE_FLAGS` and descriptor-range/sampler constants.
+pub const RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT: u32 = 0x1
+pub const RS_LOCAL_ROOT_SIGNATURE: u32 = 0x80
+pub const RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400
+pub const RS_SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800
+/// `D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND`.
+pub const DESCRIPTOR_RANGE_OFFSET_APPEND: u32 = 0xFFFF_FFFF
+/// `NumDescriptors` value for an unbounded range.
+pub const DESCRIPTOR_RANGE_UNBOUNDED: u32 = 0xFFFF_FFFF
+/// `D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE`.
+pub const DESCRIPTOR_RANGE_DESCRIPTORS_VOLATILE: u32 = 0x1
+/// 1.0 semantics expressed as 1.1 flags (`DESCRIPTORS_VOLATILE | DATA_VOLATILE`).
+pub const DESCRIPTOR_RANGE_V1_0_DEFAULT_CBV_SRV_UAV: u32 = 0x3
+/// 1.0 sampler semantics expressed as 1.1 flags (`DESCRIPTORS_VOLATILE`).
+pub const DESCRIPTOR_RANGE_V1_0_DEFAULT_SAMPLER: u32 = 0x1
+/// 1.0 root descriptor semantics expressed as 1.1 flags (`DATA_VOLATILE`).
+pub const ROOT_DESCRIPTOR_V1_0_DEFAULT: u32 = 0x2
+/// `D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR` (1.2 static samplers).
+pub const SAMPLER_FLAG_UINT_BORDER_COLOR: u32 = 0x1
+pub const SAMPLER_FLAG_NON_NORMALIZED_COORDINATES: u32 = 0x2
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DescriptorRange {
+    pub range_type: DescriptorRangeType
+    /// `DESCRIPTOR_RANGE_UNBOUNDED` for unbounded ranges.
+    pub num_descriptors: u32
+    pub base_shader_register: u32
+    pub register_space: u32
+    /// `D3D12_DESCRIPTOR_RANGE_FLAGS` (`0` for 1.0 blobs).
+    pub flags: u32
+    /// `DESCRIPTOR_RANGE_OFFSET_APPEND` or an explicit descriptor offset.
+    pub offset_in_descriptors_from_table_start: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RootDescriptor {
+    pub shader_register: u32
+    pub register_space: u32
+    /// `D3D12_ROOT_DESCRIPTOR_FLAGS` (`0` for 1.0 blobs).
+    pub flags: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RootDescriptorKind {
+    Cbv
+    Srv
+    Uav
+}
+
+@derive(Eq, Hash, Show)
+pub enum RootParameterKind {
+    DescriptorTable(Vec<DescriptorRange>)
+    Constants { shader_register: u32, register_space: u32, num_32bit_values: u32 }
+    Descriptor(RootDescriptorKind, RootDescriptor)
+}
+
+/// `D3D12_ROOT_PARAMETER_TYPE`.
+pub fn RootParameterKind.raw_type(k: RootParameterKind) -> u32 {
+    match k {
+        .DescriptorTable(_) => 0
+        .Constants { .. } => 1
+        .Descriptor(.Cbv, _) => 2
+        .Descriptor(.Srv, _) => 3
+        .Descriptor(.Uav, _) => 4
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct RootParameter {
+    pub kind: RootParameterKind
+    /// `D3D12_SHADER_VISIBILITY` (`0` = all).
+    pub visibility: u32
+}
+
+/// `D3D12_STATIC_SAMPLER_DESC1` (1.0/1.1 blobs have `flags == 0`).
+@derive(Copy, Show)
+pub struct StaticSampler {
+    pub filter: u32 = 0x15
+    pub address_u: u32 = 1
+    pub address_v: u32 = 1
+    pub address_w: u32 = 1
+    pub mip_lod_bias: f32 = 0.0
+    pub max_anisotropy: u32 = 1
+    pub comparison_func: u32 = 1
+    pub border_color: u32 = 0
+    pub min_lod: f32 = 0.0
+    pub max_lod: f32 = std.f32.MAX
+    pub shader_register: u32 = 0
+    pub register_space: u32 = 0
+    pub visibility: u32 = 0
+    pub flags: u32 = 0
+}
+
+pub fn StaticSampler.default() -> StaticSampler {
+    StaticSampler {}
+}
+
+impl std.Eq for StaticSampler {
+    fn eq(a: StaticSampler, b: StaticSampler) -> bool {
+        a.filter == b.filter
+            && a.address_u == b.address_u
+            && a.address_v == b.address_v
+            && a.address_w == b.address_w
+            && a.mip_lod_bias == b.mip_lod_bias
+            && a.max_anisotropy == b.max_anisotropy
+            && a.comparison_func == b.comparison_func
+            && a.border_color == b.border_color
+            && a.min_lod == b.min_lod
+            && a.max_lod == b.max_lod
+            && a.shader_register == b.shader_register
+            && a.register_space == b.register_space
+            && a.visibility == b.visibility
+            && a.flags == b.flags
+    }
+}
+
+/// A complete versioned D3D12 root signature description.
+@derive(Eq, Show)
+pub struct RootSignatureDesc {
+    pub version: RootSignatureVersion
+    pub parameters: Vec<RootParameter>
+    pub static_samplers: Vec<StaticSampler>
+    pub flags: u32
+}
+
+/// Input binding record for `RootSignatureDesc.covering_bindings`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CoveringBinding {
+    pub range_type: DescriptorRangeType
+    pub space: u32
+    pub base_register: u32
+    pub count: u32
+}
+
+/// Return `(read_volatile, write_volatile)` indicating whether D3D12 allows typed-buffer
+/// descriptors reachable through `d` to change after command-list recording.
+pub fn RootSignatureDesc.typed_buffer_descriptor_volatility(d: RootSignatureDesc) -> (bool, bool) {
+    if (d.flags & RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0 {
+        return (true, true)
+    }
+    let v10 = d.version == .V1_0
+    let read_volatile = false
+    let write_volatile = false
+    for p in d.parameters {
+        if p.kind is .DescriptorTable(ranges) {
+            for r in ranges {
+                let is_volatile = v10 || (r.flags & DESCRIPTOR_RANGE_DESCRIPTORS_VOLATILE) != 0
+                if !is_volatile { continue }
+                match r.range_type {
+                    .Srv => read_volatile = true
+                    .Uav => {
+                        read_volatile = true
+                        write_volatile = true
+                    }
+                    .Cbv | .Sampler => {}
+                }
+            }
+        }
+    }
+    (read_volatile, write_volatile)
+}
+
+priv fn rts_u32(b: [u8], off: u64) -> u32 fails { DxbcError } {
+    try { port_bytes.read_u32_le(b, off)? } catch { _ => fail .RootSignatureTruncated }
+}
+
+priv fn rts_f32(b: [u8], off: u64) -> f32 fails { DxbcError } {
+    std.f32.from_bits(rts_u32(b, off)?)
+}
+
+priv fn rts_check_array(off: u64, count: u64, stride: u64, total: u64) fails { DxbcError } {
+    if count == 0 { return }
+    let span = try { port_bytes.checked_mul_u64(count, stride)? } catch { _ => fail .RootSignatureTruncated }
+    let _ = try { port_bytes.checked_range(off, span, total)? } catch { _ => fail .RootSignatureTruncated }
+}
+
+/// Parse a serialized root signature: either a DXBC container with an `RTS0` part
+/// or a bare `RTS0` payload.
+pub fn RootSignatureDesc.from_blob(blob: [u8]) -> RootSignatureDesc fails { DxbcError } {
+    if Container.is_container(blob) {
+        let c = Container.parse(blob)?
+        let .Some(rts0) = c.part(FOURCC_RTS0) else {
+            fail .MissingPart(FOURCC_RTS0.to_u32_le())
+        }
+        return RootSignatureDesc.from_rts0(rts0)?
+    }
+    RootSignatureDesc.from_rts0(blob)?
+}
+
+/// Extract the root signature embedded in a DXBC/DXIL shader container, if any.
+pub fn RootSignatureDesc.from_dxil(dxil: [u8]) -> Option<RootSignatureDesc> fails { DxbcError } {
+    let c = Container.parse(dxil)?
+    let .Some(rts0) = c.part(FOURCC_RTS0) else { return .None }
+    .Some(RootSignatureDesc.from_rts0(rts0)?)
+}
+
+/// Parse a bare `RTS0` payload (v1.0, v1.1, or v1.2).
+pub fn RootSignatureDesc.from_rts0(b: [u8]) -> RootSignatureDesc fails { DxbcError } {
+    let raw_version = rts_u32(b, 0)?
+    let .Some(version) = RootSignatureVersion.from_raw(raw_version) else {
+        fail .UnknownRootSignatureVersion(raw_version)
+    }
+    let v11 = version >= .V1_1
+    let num_params = rts_u32(b, 4)?.to_u64()
+    let params_off = rts_u32(b, 8)?.to_u64()
+    let num_samplers = rts_u32(b, 12)?.to_u64()
+    let samplers_off = rts_u32(b, 16)?.to_u64()
+    let flags = rts_u32(b, 20)?
+    if num_params > 65536 || num_samplers > 65536 {
+        fail .ImplausibleRootSignatureCount
+    }
+    rts_check_array(params_off, num_params, 12, b.len())?
+    let parameters: Vec<RootParameter> = Vec.with_capacity(num_params)
+    for i in 0u64..num_params {
+        let p = params_off + i * 12
+        let ty = rts_u32(b, p)?
+        let visibility = rts_u32(b, p + 4)?
+        let payload = rts_u32(b, p + 8)?.to_u64()
+        let kind: RootParameterKind = match ty {
+            0 => {
+                let n = rts_u32(b, payload)?.to_u64()
+                let off_at = try { port_bytes.checked_add_u64(payload, 4)? } catch { _ => fail .RootSignatureTruncated }
+                let off = rts_u32(b, off_at)?.to_u64()
+                if n > 65536 { fail .ImplausibleRootSignatureCount }
+                let stride: u64 = if v11 { 24 } else { 20 }
+                rts_check_array(off, n, stride, b.len())?
+                let ranges: Vec<DescriptorRange> = Vec.with_capacity(n)
+                for j in 0u64..n {
+                    let q = off + j * stride
+                    let rt = rts_u32(b, q)?
+                    let .Some(range_type) = DescriptorRangeType.from_raw(rt) else {
+                        fail .UnknownDescriptorRangeType(rt)
+                    }
+                    let r_flags = if v11 { rts_u32(b, q + 16)? } else { 0u32 }
+                    let r_off_field: u64 = if v11 { 20 } else { 16 }
+                    ranges.push(DescriptorRange {
+                        range_type
+                        num_descriptors: rts_u32(b, q + 4)?
+                        base_shader_register: rts_u32(b, q + 8)?
+                        register_space: rts_u32(b, q + 12)?
+                        flags: r_flags
+                        offset_in_descriptors_from_table_start: rts_u32(b, q + r_off_field)?
+                    })
+                }
+                .DescriptorTable(ranges)
+            }
+            1 => .Constants {
+                shader_register: rts_u32(b, payload)?
+                register_space: rts_u32(b, payload + 4)?
+                num_32bit_values: rts_u32(b, payload + 8)?
+            }
+            2 | 3 | 4 => {
+                let dkind: RootDescriptorKind = match ty {
+                    2 => .Cbv
+                    3 => .Srv
+                    _ => .Uav
+                }
+                let d_flags = if v11 { rts_u32(b, payload + 8)? } else { 0u32 }
+                .Descriptor(dkind, RootDescriptor {
+                    shader_register: rts_u32(b, payload)?
+                    register_space: rts_u32(b, payload + 4)?
+                    flags: d_flags
+                })
+            }
+            t => fail .UnknownRootParameterType(t)
+        }
+        parameters.push(RootParameter { kind, visibility })
+    }
+    let sstride: u64 = if version >= .V1_2 { 56 } else { 52 }
+    rts_check_array(samplers_off, num_samplers, sstride, b.len())?
+    let static_samplers: Vec<StaticSampler> = Vec.with_capacity(num_samplers)
+    for i in 0u64..num_samplers {
+        let s = samplers_off + i * sstride
+        let s_flags = if sstride == 56 { rts_u32(b, s + 52)? } else { 0u32 }
+        static_samplers.push(StaticSampler {
+            filter: rts_u32(b, s)?
+            address_u: rts_u32(b, s + 4)?
+            address_v: rts_u32(b, s + 8)?
+            address_w: rts_u32(b, s + 12)?
+            mip_lod_bias: rts_f32(b, s + 16)?
+            max_anisotropy: rts_u32(b, s + 20)?
+            comparison_func: rts_u32(b, s + 24)?
+            border_color: rts_u32(b, s + 28)?
+            min_lod: rts_f32(b, s + 32)?
+            max_lod: rts_f32(b, s + 36)?
+            shader_register: rts_u32(b, s + 40)?
+            register_space: rts_u32(b, s + 44)?
+            visibility: rts_u32(b, s + 48)?
+            flags: s_flags
+        })
+    }
+    RootSignatureDesc { version, parameters, static_samplers, flags }
+}
+
+priv fn checked_u32_len(n: u64) -> u32 fails { DxbcError } {
+    if n > std.u32.MAX.to_u64() { fail .RootSignatureTooLarge }
+    n.to_u32()
+}
+
+/// Serialize `d` to a bare `RTS0` payload (header, parameter array, payloads, static samplers).
+pub fn RootSignatureDesc.to_rts0(d: RootSignatureDesc) -> Vec<u8> fails { DxbcError } {
+    let v11 = d.version >= .V1_1
+    let param_bytes = try { port_bytes.checked_mul_u64(d.parameters.len(), 12)? } catch { _ => fail .RootSignatureTooLarge }
+    let header_len = try { port_bytes.checked_add_u64(24, param_bytes)? } catch { _ => fail .RootSignatureTooLarge }
+    let out = Vec.zeroed_u8(header_len)
+    out.put_u32_le(0, d.version.to_raw())
+    out.put_u32_le(4, checked_u32_len(d.parameters.len())?)
+    out.put_u32_le(8, 24)
+    out.put_u32_le(12, checked_u32_len(d.static_samplers.len())?)
+    out.put_u32_le(20, d.flags)
+    for i in 0u64..d.parameters.len() {
+        let p = d.parameters[i]
+        let at = 24 + i * 12
+        out.put_u32_le(at, p.kind.raw_type())
+        out.put_u32_le(at + 4, p.visibility)
+        out.put_u32_le(at + 8, checked_u32_len(out.len())?)
+        match p.kind {
+            .DescriptorTable(ranges) => {
+                out.push_u32_le(checked_u32_len(ranges.len())?)
+                let ranges_off = checked_u32_len(out.len() + 4)?
+                out.push_u32_le(if ranges.is_empty() { 0u32 } else { ranges_off })
+                for r in ranges {
+                    out.push_u32_le(r.range_type.to_raw())
+                    out.push_u32_le(r.num_descriptors)
+                    out.push_u32_le(r.base_shader_register)
+                    out.push_u32_le(r.register_space)
+                    if v11 {
+                        out.push_u32_le(r.flags)
+                    }
+                    out.push_u32_le(r.offset_in_descriptors_from_table_start)
+                }
+            }
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                out.push_u32_le(shader_register)
+                out.push_u32_le(register_space)
+                out.push_u32_le(num_32bit_values)
+            }
+            .Descriptor(_, desc) => {
+                out.push_u32_le(desc.shader_register)
+                out.push_u32_le(desc.register_space)
+                if v11 {
+                    out.push_u32_le(desc.flags)
+                }
+            }
+        }
+    }
+    let soff = checked_u32_len(out.len())?
+    out.put_u32_le(16, if d.static_samplers.is_empty() { 0u32 } else { soff })
+    for s in d.static_samplers {
+        out.push_u32_le(s.filter)
+        out.push_u32_le(s.address_u)
+        out.push_u32_le(s.address_v)
+        out.push_u32_le(s.address_w)
+        out.push_u32_le(std.f32.to_bits(s.mip_lod_bias))
+        out.push_u32_le(s.max_anisotropy)
+        out.push_u32_le(s.comparison_func)
+        out.push_u32_le(s.border_color)
+        out.push_u32_le(std.f32.to_bits(s.min_lod))
+        out.push_u32_le(std.f32.to_bits(s.max_lod))
+        out.push_u32_le(s.shader_register)
+        out.push_u32_le(s.register_space)
+        out.push_u32_le(s.visibility)
+        if d.version >= .V1_2 {
+            out.push_u32_le(s.flags)
+        }
+    }
+    let _ = checked_u32_len(out.len())?
+    out
+}
+
+/// Serialize `d` into a signed DXBC container holding a single `RTS0` part.
+pub fn RootSignatureDesc.to_blob(d: RootSignatureDesc) -> Vec<u8> fails { DxbcError } {
+    let rts0 = d.to_rts0()?
+    let b = ContainerBuilder.new()
+    b.push(FOURCC_RTS0, rts0)?
+    b.finish()?
+}
+
+/// Compute the top-level argument buffer layout for `d`.
+pub fn RootSignatureDesc.layout(d: RootSignatureDesc) -> RootSignatureLayout fails { DxbcError } {
+    RootSignatureLayout.compute(d)?
+}
+
+/// Build a v1.1 root signature covering `resources` via descriptor tables.
+pub fn RootSignatureDesc.covering(resources: [ResourceLocation]) -> RootSignatureDesc {
+    let bindings: Vec<CoveringBinding> = []
+    for r in resources {
+        let rt: Option<DescriptorRangeType> = match r.resource_type {
+            .Srv => .Some(.Srv)
+            .Uav => .Some(.Uav)
+            .Cbv => .Some(.Cbv)
+            .Sampler => .Some(.Sampler)
+            .Table | .Constant | .Invalid => .None
+        }
+        if rt is .Some(range_type) {
+            let count = std.num.max(r.size_bytes / DESCRIPTOR_TABLE_ENTRY_SIZE, 1).to_u32()
+            bindings.push(CoveringBinding {
+                range_type
+                space: r.space
+                base_register: r.slot
+                count
+            })
+        }
+    }
+    RootSignatureDesc.covering_bindings(bindings)
+}
+
+/// Build a v1.1 covering root signature directly from a shader container's declarations
+/// (`SHDR`/`SHEX`, `PSV0`, or library `RDAT`).
+pub fn RootSignatureDesc.covering_dxil(dxil: [u8]) -> Option<RootSignatureDesc> {
+    let .Ok(c) = try Container.parse(dxil) else { return .None }
+    let res = c.resource_bindings()?
+    let bindings: Vec<CoveringBinding> = Vec.with_capacity(res.len())
+    for r in res {
+        if DescriptorRangeType.from_raw(r.range_type) is .Some(range_type) {
+            let count = if r.upper_bound == std.u32.MAX {
+                DESCRIPTOR_RANGE_UNBOUNDED
+            } else {
+                std.u32.saturating_add(std.u32.saturating_sub(r.upper_bound, r.lower_bound), 1)
+            }
+            bindings.push(CoveringBinding {
+                range_type
+                space: r.space
+                base_register: r.lower_bound
+                count
+            })
+        }
+    }
+    .Some(RootSignatureDesc.covering_bindings(bindings))
+}
+
+priv fn insert_covering_range(mut list: Vec<DescriptorRange>, range: DescriptorRange) {
+    if range.num_descriptors == DESCRIPTOR_RANGE_UNBOUNDED {
+        list.push(range)
+        return
+    }
+    let pos = list.len()
+    for i in 0u64..list.len() {
+        if list[i].num_descriptors == DESCRIPTOR_RANGE_UNBOUNDED {
+            pos = i
+            break
+        }
+    }
+    let _ = try { list.insert(pos, range)? } catch { NotFound { .. } => list.push(range) }
+}
+
+priv fn push_covering_table(move t: Vec<DescriptorRange>, mut params: Vec<RootParameter>) {
+    while t.len() > 1 && t[t.len() - 2].num_descriptors == DESCRIPTOR_RANGE_UNBOUNDED {
+        let idx = t.len() - 2
+        if t.try_remove(idx) is .Some(r) {
+            let single: Vec<DescriptorRange> = [r]
+            params.push(RootParameter { kind: .DescriptorTable(single), visibility: 0 })
+        } else {
+            break
+        }
+    }
+    if !t.is_empty() {
+        params.push(RootParameter { kind: .DescriptorTable(move t), visibility: 0 })
+    }
+}
+
+/// Build a covering v1.1 root signature from explicit `CoveringBinding` records,
+/// placing unbounded ranges at the end of their own descriptor tables.
+pub fn RootSignatureDesc.covering_bindings(bindings: [CoveringBinding]) -> RootSignatureDesc {
+    let views: Vec<DescriptorRange> = []
+    let samplers: Vec<DescriptorRange> = []
+    for b in bindings {
+        let range = DescriptorRange {
+            range_type: b.range_type
+            num_descriptors: b.count
+            base_shader_register: b.base_register
+            register_space: b.space
+            flags: 0
+            offset_in_descriptors_from_table_start: DESCRIPTOR_RANGE_OFFSET_APPEND
+        }
+        if b.range_type == .Sampler {
+            insert_covering_range(mut samplers, range)
+        } else {
+            insert_covering_range(mut views, range)
+        }
+    }
+    let parameters: Vec<RootParameter> = []
+    push_covering_table(move views, mut parameters)
+    push_covering_table(move samplers, mut parameters)
+    RootSignatureDesc {
+        version: .V1_1
+        parameters
+        static_samplers: []
+        flags: RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    }
+}
+
+/// Layout of one root parameter inside the top-level argument buffer.
+@derive(Eq, Show)
+pub struct RootParameterLayout {
+    pub offset: u32
+    pub size: u32
+    pub visibility: u32
+    pub kind: RootParameterLayoutKind
+}
+
+@derive(Eq, Show)
+pub enum RootParameterLayoutKind {
+    DescriptorTable { sampler: bool, ranges: Vec<TableRangeLayout> }
+    Constants { shader_register: u32, register_space: u32, num_32bit_values: u32 }
+    Descriptor { kind: RootDescriptorKind, shader_register: u32, register_space: u32 }
+}
+
+/// A descriptor range with its `DESCRIPTOR_RANGE_OFFSET_APPEND` offset resolved.
+@derive(Copy, Eq, Hash, Show)
+pub struct TableRangeLayout {
+    pub range_type: DescriptorRangeType
+    pub base_shader_register: u32
+    pub register_space: u32
+    /// `None` for unbounded ranges.
+    pub num_descriptors: Option<u32>
+    pub descriptor_offset: u32
+    pub byte_offset: u64
+}
+
+/// Layout of the trailing static-sampler table pointer in the top-level argument buffer.
+@derive(Copy, Eq, Hash, Show)
+pub struct StaticSamplerTableLayout {
+    pub offset: u32
+    pub count: u32
+}
+
+@derive(Eq, Show)
+pub struct RootSignatureLayout {
+    pub parameters: Vec<RootParameterLayout>
+    pub static_samplers: Option<StaticSamplerTableLayout>
+    pub size: u32
+    pub flags: u32
+}
+
+/// Compute the top-level argument buffer layout in declaration order with checked arithmetic.
+pub fn RootSignatureLayout.compute(desc: RootSignatureDesc) -> RootSignatureLayout fails { DxbcError } {
+    let off: u32 = 0
+    let parameters: Vec<RootParameterLayout> = Vec.with_capacity(desc.parameters.len())
+    for p in desc.parameters {
+        let align: u32 = 8
+        let size: u32 = 8
+        let kind: RootParameterLayoutKind = match p.kind {
+            .DescriptorTable(ranges) => {
+                let next: u32 = 0
+                let out: Vec<TableRangeLayout> = Vec.with_capacity(ranges.len())
+                for r in ranges {
+                    let start = if r.offset_in_descriptors_from_table_start == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                        next
+                    } else {
+                        r.offset_in_descriptors_from_table_start
+                    }
+                    let count: Option<u32> = if r.num_descriptors == DESCRIPTOR_RANGE_UNBOUNDED {
+                        .None
+                    } else {
+                        .Some(r.num_descriptors)
+                    }
+                    next = std.u32.saturating_add(start, count ?? 0)
+                    out.push(TableRangeLayout {
+                        range_type: r.range_type
+                        base_shader_register: r.base_shader_register
+                        register_space: r.register_space
+                        num_descriptors: count
+                        descriptor_offset: start
+                        byte_offset: start.to_u64() * DESCRIPTOR_TABLE_ENTRY_SIZE
+                    })
+                }
+                let sampler = !ranges.is_empty() && ranges[0].range_type == .Sampler
+                .DescriptorTable { sampler, ranges: out }
+            }
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                align = 4
+                size = try {
+                    port_bytes.checked_mul_u32(4, num_32bit_values)?
+                } catch {
+                    _ => fail .RootSignatureLayoutOverflow
+                }
+                .Constants { shader_register, register_space, num_32bit_values }
+            }
+            .Descriptor(dkind, d) => .Descriptor {
+                kind: dkind
+                shader_register: d.shader_register
+                register_space: d.register_space
+            }
+        }
+        off = try { port_bytes.align_up_u32(off, align)? } catch { _ => fail .RootSignatureLayoutOverflow }
+        parameters.push(RootParameterLayout { offset: off, size, visibility: p.visibility, kind })
+        off = try { port_bytes.checked_add_u32(off, size)? } catch { _ => fail .RootSignatureLayoutOverflow }
+    }
+    let static_samplers: Option<StaticSamplerTableLayout> = if desc.static_samplers.is_empty() {
+        .None
+    } else {
+        off = try { port_bytes.align_up_u32(off, 8)? } catch { _ => fail .RootSignatureLayoutOverflow }
+        let count = checked_u32_len(desc.static_samplers.len())?
+        let t = StaticSamplerTableLayout { offset: off, count }
+        off = try { port_bytes.checked_add_u32(off, 8)? } catch { _ => fail .RootSignatureLayoutOverflow }
+        .Some(t)
+    }
+    RootSignatureLayout { parameters, static_samplers, size: off, flags: desc.flags }
+}
+
+/// Allocate a zeroed top-level argument buffer image (`max(layout.size, 8)` bytes).
+pub fn RootSignatureLayout.new_argument_buffer(layout: RootSignatureLayout) -> TopLevelArgumentBuffer {
+    let n = std.num.max(layout.size.to_u64(), 8)
+    TopLevelArgumentBuffer { bytes: Vec.zeroed_u8(n) }
+}
+
+/// CPU-side image of a top-level argument buffer populated by `Set*Root*` calls.
+@derive(Eq, Show)
+pub struct TopLevelArgumentBuffer {
+    pub bytes: Vec<u8>
+}
+
+priv fn put_arg_u64(mut ab: TopLevelArgumentBuffer, at: u32, value: u64) fails { DxbcError } {
+    let off = at.to_u64()
+    let _ = try { port_bytes.checked_range(off, 8, ab.bytes.len())? } catch { _ => fail .ArgumentBufferOutOfBounds }
+    ab.bytes.put_u64_le(off, value)
+}
+
+priv fn put_arg_u32(mut ab: TopLevelArgumentBuffer, at: u64, value: u32) fails { DxbcError } {
+    let _ = try { port_bytes.checked_range(at, 4, ab.bytes.len())? } catch { _ => fail .ArgumentBufferOutOfBounds }
+    ab.bytes.put_u32_le(at, value)
+}
+
+/// Write a descriptor-table GPU address (`Set*RootDescriptorTable`).
+pub fn TopLevelArgumentBuffer.set_descriptor_table(
+    mut ab: TopLevelArgumentBuffer,
+    layout: RootSignatureLayout,
+    param: u64,
+    table_gpu_address: u64,
+) fails { DxbcError } {
+    if param >= layout.parameters.len() { fail .InvalidRootParameterIndex(param) }
+    let p = layout.parameters[param]
+    if !(p.kind is .DescriptorTable { .. }) { fail .RootParameterKindMismatch(param) }
+    put_arg_u64(mut ab, p.offset, table_gpu_address)?
+}
+
+/// Write the trailing static-sampler table GPU address.
+pub fn TopLevelArgumentBuffer.set_static_sampler_table(
+    mut ab: TopLevelArgumentBuffer,
+    layout: RootSignatureLayout,
+    table_gpu_address: u64,
+) fails { DxbcError } {
+    let .Some(t) = layout.static_samplers else { fail .MissingStaticSamplers }
+    put_arg_u64(mut ab, t.offset, table_gpu_address)?
+}
+
+/// Write a root CBV/SRV/UAV GPU virtual address (`Set*Root{ConstantBuffer,ShaderResource,UnorderedAccess}View`).
+pub fn TopLevelArgumentBuffer.set_root_descriptor(
+    mut ab: TopLevelArgumentBuffer,
+    layout: RootSignatureLayout,
+    param: u64,
+    gpu_va: u64,
+) fails { DxbcError } {
+    if param >= layout.parameters.len() { fail .InvalidRootParameterIndex(param) }
+    let p = layout.parameters[param]
+    if !(p.kind is .Descriptor { .. }) { fail .RootParameterKindMismatch(param) }
+    put_arg_u64(mut ab, p.offset, gpu_va)?
+}
+
+/// Write inline 32-bit root constants (`Set*Root32BitConstants`).
+pub fn TopLevelArgumentBuffer.set_constants(
+    mut ab: TopLevelArgumentBuffer,
+    layout: RootSignatureLayout,
+    param: u64,
+    dest_offset: u32,
+    values: [u32],
+) fails { DxbcError } {
+    if param >= layout.parameters.len() { fail .InvalidRootParameterIndex(param) }
+    let p = layout.parameters[param]
+    let .Constants { num_32bit_values, .. } = p.kind else { fail .RootParameterKindMismatch(param) }
+    let end = try {
+        port_bytes.checked_add_u64(dest_offset.to_u64(), values.len())?
+    } catch {
+        _ => fail .RootConstantsOutOfRange
+    }
+    if end > num_32bit_values.to_u64() { fail .RootConstantsOutOfRange }
+    for i in 0u64..values.len() {
+        let word_off = dest_offset.to_u64() + i
+        let byte_off = p.offset.to_u64() + word_off * 4
+        put_arg_u32(mut ab, byte_off, values[i])?
+    }
+}
+
+/// Resource location record (`IRResourceLocation`).
+@derive(Eq, Show)
+pub struct ResourceLocation {
+    pub resource_type: ResourceType
+    pub space: u32
+    pub slot: u32
+    pub top_level_offset: u32
+    pub size_bytes: u64
+    pub name: str
+}
+
+/// `IRResourceType`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ResourceType {
+    Table
+    Constant
+    Cbv
+    Srv
+    Uav
+    Sampler
+    Invalid
+}
+
+pub fn ResourceType.from_raw(v: u32) -> ResourceType {
+    match v {
+        0 => .Table
+        1 => .Constant
+        2 => .Cbv
+        3 => .Srv
+        4 => .Uav
+        5 => .Sampler
+        _ => .Invalid
+    }
+}
+
+pub fn ResourceType.to_raw(t: ResourceType) -> u32 {
+    match t {
+        .Table => 0
+        .Constant => 1
+        .Cbv => 2
+        .Srv => 3
+        .Uav => 4
+        .Sampler => 5
+        .Invalid => 6
+    }
+}
+
+/// `IRErrorCode`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ErrorCode {
+    NoError
+    ShaderRequiresRootSignature
+    UnrecognizedRootSignatureDescriptor
+    UnrecognizedParameterTypeInRootSignature
+    ResourceNotReferencedByRootSignature
+    ShaderIncompatibleWithDualSourceBlending
+    UnsupportedWaveSize
+    UnsupportedInstruction
+    CompilationError
+    FailedToSynthesizeStageInFunction
+    FailedToSynthesizeStreamOutFunction
+    FailedToSynthesizeIndirectIntersectionFunction
+    UnableToVerifyModule
+    UnableToLinkModule
+    UnrecognizedDXILHeader
+    InvalidRaytracingAttribute
+    NullHullShaderInputOutputMismatch
+    InvalidRaytracingUserAttributeSize
+    IncorrectHitgroupType
+    FP64Usage
+    Unknown
+}
+
+pub fn ErrorCode.from_raw(v: u32) -> ErrorCode {
+    match v {
+        0 => .NoError
+        1 => .ShaderRequiresRootSignature
+        2 => .UnrecognizedRootSignatureDescriptor
+        3 => .UnrecognizedParameterTypeInRootSignature
+        4 => .ResourceNotReferencedByRootSignature
+        5 => .ShaderIncompatibleWithDualSourceBlending
+        6 => .UnsupportedWaveSize
+        7 => .UnsupportedInstruction
+        8 => .CompilationError
+        9 => .FailedToSynthesizeStageInFunction
+        10 => .FailedToSynthesizeStreamOutFunction
+        11 => .FailedToSynthesizeIndirectIntersectionFunction
+        12 => .UnableToVerifyModule
+        13 => .UnableToLinkModule
+        14 => .UnrecognizedDXILHeader
+        15 => .InvalidRaytracingAttribute
+        16 => .NullHullShaderInputOutputMismatch
+        17 => .InvalidRaytracingUserAttributeSize
+        18 => .IncorrectHitgroupType
+        19 => .FP64Usage
+        _ => .Unknown
+    }
+}

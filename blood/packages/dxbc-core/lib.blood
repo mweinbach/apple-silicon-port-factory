@@ -1,0 +1,172 @@
+namespace dxbc_core
+
+/// Typed, recoverable error for DXBC container, signature, declaration, root signature,
+/// and fragment validation operations. All malformed inputs fail with `DxbcError` rather
+/// than trapping.
+@derive(Copy, Eq)
+pub enum DxbcError {
+    Bytes(port_bytes.BytesError)
+    MissingMagic
+    InvalidContainerSize
+    InvalidPartCount
+    InvalidPartBounds
+    ContainerTooLarge
+    PartTooLarge
+    InvalidChecksum
+    InvalidContainerVersion(u32)
+    OverlappingParts
+    MissingPart(u32)
+    DuplicatePart(u32)
+    InvalidRdat
+    UnsupportedRdatSubobjectKind(u32)
+    ConflictingGlobalRoot
+    MissingLegacyProgram
+    MultipleShaderPrograms
+    UnsupportedProgramVersion
+    InvalidProgramLength
+    InvalidInstructionLength { word: u32, opcode: u32 }
+    InvalidThreadGroup { word: u32 }
+    InvalidThreadGroupDimensions { word: u32 }
+    MissingThreadGroup
+    InvalidResourceDeclaration { word: u32, opcode: u32 }
+    UnspecializedShaderInterface { word: u32, opcode: u32 }
+    UnknownOpcode { word: u32, opcode: u32 }
+    UnknownSignatureFourCc(u32)
+    MissingSignature(SignatureKind)
+    MultipleSignatures(SignatureKind)
+    TruncatedSignatureHeader
+    InvalidSignatureTable
+    InvalidSemanticName(u32)
+    RootSignatureTruncated
+    UnknownRootSignatureVersion(u32)
+    ImplausibleRootSignatureCount
+    UnknownRootParameterType(u32)
+    UnknownDescriptorRangeType(u32)
+    RootSignatureTooLarge
+    RootSignatureLayoutOverflow
+    InvalidRootParameterIndex(u64)
+    RootParameterKindMismatch(u64)
+    RootConstantsOutOfRange
+    MissingStaticSamplers
+    ArgumentBufferOutOfBounds
+    InvalidFragmentSlot(u64)
+    InvalidFragmentMaskOrWidth(u64)
+    InvalidFragmentSourceMasks(u64)
+    DuplicateFragmentTarget(u64)
+    FragmentComponentMismatch { slot: u64, source: FragmentComponent, expected: FragmentComponent }
+    MissingFragmentLanes { slot: u64, required: u8, available: u8 }
+    InvalidBlendAlphaInput(u64)
+    InvalidR32UintExport(u64)
+    FragmentIntMaskMismatch { expected: u8, actual: u8 }
+}
+
+/// Format a `FourCc` raw little-endian value lossily as printable ASCII (or `.` for non-ASCII).
+pub fn format_fourcc(tag: port_bytes.FourCc) -> str {
+    let raw = tag.as_bytes()
+    let out = std.bytes.Bytes.with_capacity(4)
+    for i in 0u64..4u64 {
+        let b = raw[i]
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('.')
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "...." }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn DxbcError.message(e: DxbcError) -> str {
+    match e {
+        .Bytes(be) => "bytes error: ${std.text.show(be)}"
+        .MissingMagic => "DXBC: missing DXBC magic"
+        .InvalidContainerSize => "DXBC: container size out of range"
+        .InvalidPartCount => "DXBC: bad part count"
+        .InvalidPartBounds => "DXBC: part offset or size out of range"
+        .ContainerTooLarge => "DXBC: container exceeds 32-bit size limit"
+        .PartTooLarge => "DXBC: part exceeds 32-bit size limit"
+        .InvalidChecksum => "DXBC: checksum mismatch"
+        .InvalidContainerVersion(v) => "DXBC: unexpected container version $v"
+        .OverlappingParts => "DXBC: overlapping parts or header"
+        .MissingPart(raw) => "DXBC: missing part ${format_fourcc(port_bytes.FourCc.from_u32_le(raw))}"
+        .DuplicatePart(raw) => "DXBC: duplicate part ${format_fourcc(port_bytes.FourCc.from_u32_le(raw))}"
+        .InvalidRdat => "DXBC: invalid RDAT subobject table or root signature range"
+        .UnsupportedRdatSubobjectKind(k) => "DXBC: unsupported RDAT subobject kind $k"
+        .ConflictingGlobalRoot => "DXBC: conflicting embedded global root signatures"
+        .MissingLegacyProgram => "DXBC declarations: missing SHDR/SHEX"
+        .MultipleShaderPrograms => "DXBC declarations: expected one SHDR or SHEX program"
+        .UnsupportedProgramVersion => "DXBC declarations: unsupported stage or version"
+        .InvalidProgramLength => "DXBC declarations: invalid program length"
+        .InvalidInstructionLength { word, opcode } => "DXBC declarations: opcode $opcode at word $word: invalid instruction length"
+        .InvalidThreadGroup { word } => "DXBC declarations: word $word: invalid dcl_thread_group"
+        .InvalidThreadGroupDimensions { word } => "DXBC declarations: word $word: invalid thread group dimensions"
+        .MissingThreadGroup => "DXBC declarations: missing dcl_thread_group"
+        .InvalidResourceDeclaration { word, opcode } => "DXBC declarations: opcode $opcode at word $word: malformed resource declaration"
+        .UnspecializedShaderInterface { word, opcode } => "DXBC declarations: opcode $opcode at word $word: unspecialized shader interface"
+        .UnknownOpcode { word, opcode } => "DXBC declarations: opcode $opcode at word $word: unknown opcode"
+        .UnknownSignatureFourCc(raw) => "signature: unknown FourCC ${format_fourcc(port_bytes.FourCc.from_u32_le(raw))}"
+        .MissingSignature(k) => "signature: missing ${std.text.show(k)} signature"
+        .MultipleSignatures(k) => "signature: multiple ${std.text.show(k)} signatures"
+        .TruncatedSignatureHeader => "signature: truncated header"
+        .InvalidSignatureTable => "signature: invalid record table"
+        .InvalidSemanticName(idx) => "signature: invalid semantic name at record $idx"
+        .RootSignatureTruncated => "root signature: read past end"
+        .UnknownRootSignatureVersion(v) => "root signature: unknown version $v"
+        .ImplausibleRootSignatureCount => "root signature: implausible counts"
+        .UnknownRootParameterType(t) => "root signature: unknown parameter type $t"
+        .UnknownDescriptorRangeType(t) => "root signature: unknown descriptor range type $t"
+        .RootSignatureTooLarge => "root signature: serialized payload exceeds 32-bit size limit"
+        .RootSignatureLayoutOverflow => "root signature: argument buffer layout overflow"
+        .InvalidRootParameterIndex(i) => "root signature: parameter index $i out of range"
+        .RootParameterKindMismatch(i) => "root signature: parameter $i kind mismatch"
+        .RootConstantsOutOfRange => "root signature: root constants out of range"
+        .MissingStaticSamplers => "root signature: no static samplers declared"
+        .ArgumentBufferOutOfBounds => "root signature: argument buffer write out of bounds"
+        .InvalidFragmentSlot(s) => "fragment: invalid SV_Target$s"
+        .InvalidFragmentMaskOrWidth(s) => "fragment: invalid lane mask or width for SV_Target$s"
+        .InvalidFragmentSourceMasks(s) => "fragment: invalid source masks for SV_Target$s"
+        .DuplicateFragmentTarget(s) => "fragment: duplicate SV_Target$s"
+        .FragmentComponentMismatch { slot, source, expected } => "fragment: SV_Target$slot is ${std.text.show(source)}, attachment needs ${std.text.show(expected)}"
+        .MissingFragmentLanes { slot, required, available } => "fragment: SV_Target$slot needs lanes $required, available $available"
+        .InvalidBlendAlphaInput(s) => "fragment: invalid blend alpha input for SV_Target$s"
+        .InvalidR32UintExport(s) => "fragment: invalid R32_UINT export for SV_Target$s"
+        .FragmentIntMaskMismatch { expected, actual } => "fragment: targets disagree with int_rt_mask (expected $expected, actual $actual)"
+    }
+}
+
+impl std.Show for DxbcError {
+    fn show(x: DxbcError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// Bounds-checked little-endian `u32` read returning `Option` without trapping.
+priv fn rd32_opt(data: [u8], offset: u64) -> Option<u32> {
+    (try port_bytes.read_u32_le(data, offset)).ok()
+}
+
+/// Bounds-checked subslice returning `Option` without trapping.
+priv fn slice_opt(data: [u8], offset: u64, len: u64) -> Option<[u8]> from { data } {
+    match (try port_bytes.read_slice(data, offset, len)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Checked addition returning `Option`.
+priv fn add_u64_opt(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+/// Checked multiplication returning `Option`.
+priv fn mul_u64_opt(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+/// Compare two 16-byte digests for equality.
+priv fn digest_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}

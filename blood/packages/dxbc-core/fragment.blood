@@ -1,0 +1,327 @@
+namespace dxbc_core
+
+/// Numeric component class of a fragment render-target slot (wire values 1/2/3 via `to_raw`).
+@derive(Copy, Eq, Hash, Show)
+pub enum FragmentComponent {
+    Float
+    Uint
+    Sint
+}
+
+pub fn FragmentComponent.from_raw(v: u8) -> Option<FragmentComponent> {
+    match v {
+        1 => .Some(.Float)
+        2 => .Some(.Uint)
+        3 => .Some(.Sint)
+        _ => .None
+    }
+}
+
+pub fn FragmentComponent.to_raw(c: FragmentComponent) -> u8 {
+    match c {
+        .Float => 1
+        .Uint => 2
+        .Sint => 3
+    }
+}
+
+/// Fixed-function requirement for a single `SV_Target` slot.
+@derive(Copy, Eq, Hash, Show)
+pub struct FragmentTarget {
+    pub component: FragmentComponent
+    /// D3D RGBA bits required by storage or the blend equation.
+    pub mask: u8
+    /// Metal vector width (`1..=4`). Any padding channel must lie outside `mask`.
+    pub width: u8
+}
+
+pub fn FragmentTarget.valid(t: FragmentTarget) -> bool {
+    t.width >= 1 && t.width <= 4 && (t.mask >> t.width) == 0
+}
+
+/// Depth output mode of a pixel shader.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum FragmentDepth {
+    None
+    Any
+    LessEqual
+    GreaterEqual
+}
+
+pub fn FragmentDepth.from_raw(v: u8) -> Option<FragmentDepth> {
+    match v {
+        0 => .Some(.None)
+        1 => .Some(.Any)
+        2 => .Some(.LessEqual)
+        3 => .Some(.GreaterEqual)
+        _ => .None
+    }
+}
+
+pub fn FragmentDepth.to_raw(d: FragmentDepth) -> u8 {
+    match d {
+        .None => 0
+        .Any => 1
+        .LessEqual => 2
+        .GreaterEqual => 3
+    }
+}
+
+/// Fixed-function pixel pipeline output contract indexed by `SV_Target` slot (`0..8`).
+/// `None` is an unbound slot; `Some` with `mask == 0` is bound but unobserved (still type-checked).
+@derive(Copy, Eq, Hash, Show)
+pub struct FragmentProjection {
+    pub colors: [Option<FragmentTarget>; 8]
+    /// Slots whose live RGB blend equation reads alpha without storing alpha.
+    pub blend_alpha_only: u8
+    /// Slots with precisely `DXGI_FORMAT_R32_UINT` storage.
+    pub r32_uint: u8
+}
+
+pub fn empty_fragment_targets() -> [Option<FragmentTarget>; 8] {
+    [.None, .None, .None, .None, .None, .None, .None, .None]
+}
+
+pub fn FragmentProjection.empty() -> FragmentProjection {
+    FragmentProjection {
+        colors: empty_fragment_targets()
+        blend_alpha_only: 0
+        r32_uint: 0
+    }
+}
+
+pub fn FragmentProjection.from_colors(colors: [Option<FragmentTarget>; 8]) -> FragmentProjection {
+    FragmentProjection {
+        colors
+        blend_alpha_only: 0
+        r32_uint: 0
+    }
+}
+
+/// Check whether `slot` accepts a source output of class `component`.
+/// Class mismatches are invalid even on a masked slot.
+pub fn FragmentProjection.accepts(p: FragmentProjection, slot: u64, component: FragmentComponent) -> bool {
+    if slot >= 8 { return false }
+    let .Some(t) = p.colors[slot] else { return false }
+    if t.component == component { return true }
+    let bit = 1u8 << slot.to_u8()
+    component == .Float && t.component == .Uint && t.width == 1 && (p.r32_uint & bit) != 0
+}
+
+/// Link one declared source register into `outputs`.
+pub fn FragmentProjection.link_color(
+    p: FragmentProjection,
+    mut outputs: FragmentOutputs,
+    slot: u64,
+    component: FragmentComponent,
+    declared: u8,
+    available: u8,
+) fails { DxbcError } {
+    if slot >= 8 { fail .InvalidFragmentSlot(slot) }
+    let entry = p.colors[slot]
+    validate_fragment_slot(slot, entry, p.blend_alpha_only, p.r32_uint)?
+    let .Some(target) = entry else { return }
+    if !(declared == 1 || declared == 3 || declared == 7 || declared == 15) || (available & (~declared)) != 0 {
+        fail .InvalidFragmentSourceMasks(slot)
+    }
+    if outputs.colors[slot].is_some() {
+        fail .DuplicateFragmentTarget(slot)
+    }
+    if !p.accepts(slot, component) {
+        fail .FragmentComponentMismatch { slot, source: component, expected: target.component }
+    }
+    if target.mask == 0 {
+        return
+    }
+    let bit = 1u8 << slot.to_u8()
+    let missing_alpha = (p.blend_alpha_only & bit) != 0 && (declared & 8) == 0
+    let required = fragment_source_mask_of(target.mask, missing_alpha)
+    if (required & (~available)) != 0 {
+        fail .MissingFragmentLanes { slot, required: target.mask, available }
+    }
+    outputs.colors[slot] = .Some(target)
+    if missing_alpha {
+        outputs.unspecified_alpha |= bit
+    }
+    if component != target.component {
+        outputs.float_bits_to_uint |= bit
+    }
+}
+
+/// Validate `p` against `int_rt_mask`.
+pub fn FragmentProjection.validate(p: FragmentProjection, int_rt_mask: u8) fails { DxbcError } {
+    validate_fragment(p, int_rt_mask)?
+}
+
+/// Adaptations of an unlinked pixel entry exposing every declared channel.
+@derive(Copy, Eq, Show)
+pub struct StandaloneOutputs {
+    pub colors: [Option<FragmentTarget>; 8]
+    pub depth: FragmentDepth
+    pub coverage: bool
+    /// Per-slot RGBA bits that may lack a store on a surviving return.
+    pub possibly_unwritten: [u8; 8]
+    /// Explicit integer slots receiving raw float32 register words as uint.
+    pub float_bits_to_uint: u8
+}
+
+pub fn StandaloneOutputs.empty() -> StandaloneOutputs {
+    StandaloneOutputs {
+        colors: empty_fragment_targets()
+        depth: .None
+        coverage: false
+        possibly_unwritten: [0; 8]
+        float_bits_to_uint: 0
+    }
+}
+
+pub fn StandaloneOutputs.adapted(s: StandaloneOutputs) -> bool {
+    if s.float_bits_to_uint != 0 { return true }
+    for i in 0u64..8u64 {
+        if s.possibly_unwritten[i] != 0 { return true }
+    }
+    false
+}
+
+pub fn StandaloneOutputs.valid_fields(s: StandaloneOutputs) -> bool {
+    for slot in 0u64..8u64 {
+        let bit = 1u8 << slot.to_u8()
+        let cast = (s.float_bits_to_uint & bit) != 0
+        let missing = s.possibly_unwritten[slot]
+        match s.colors[slot] {
+            .None => {
+                if cast || missing != 0 { return false }
+            }
+            .Some(t) => {
+                if !t.valid() { return false }
+                let full_mask = (1u8 << t.width) - 1
+                if t.mask != full_mask { return false }
+                if (missing & (~t.mask)) != 0 { return false }
+                if cast && t.component != .Uint { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Flat inputs required from the native ordered vertex ABI.
+@derive(Copy, Eq, Show)
+pub struct OrderedFragmentInputs {
+    pub layer: bool
+    pub viewport: bool
+    pub primitive_base: bool
+}
+
+/// Emitted output contract of a linked pixel entry.
+@derive(Copy, Eq, Show)
+pub struct FragmentOutputs {
+    pub colors: [Option<FragmentTarget>; 8]
+    pub depth: FragmentDepth
+    pub coverage: bool
+    /// Slot bits where the RGB equation consumes an undeclared source alpha (`+0.0` emitted).
+    pub unspecified_alpha: u8
+    /// Slot bits where a float32 source exports raw red bits to `R32_UINT`.
+    pub float_bits_to_uint: u8
+    /// Per-slot RGBA bits needed by the merger that a surviving path may leave unwritten.
+    pub possibly_unwritten: [u8; 8]
+}
+
+pub fn FragmentOutputs.empty() -> FragmentOutputs {
+    FragmentOutputs {
+        colors: empty_fragment_targets()
+        depth: .None
+        coverage: false
+        unspecified_alpha: 0
+        float_bits_to_uint: 0
+        possibly_unwritten: [0; 8]
+    }
+}
+
+/// Original stores that must reach every surviving return for `slot` (`0` if `slot >= 8`).
+pub fn FragmentOutputs.source_mask(o: FragmentOutputs, slot: u64) -> u8 {
+    if slot >= 8 { return 0 }
+    let mask = match o.colors[slot] {
+        .Some(t) => t.mask
+        .None => 0
+    }
+    let bit = 1u8 << slot.to_u8()
+    fragment_source_mask_of(mask, (o.unspecified_alpha & bit) != 0)
+}
+
+priv fn fragment_source_mask_of(mask: u8, unspecified_alpha: bool) -> u8 {
+    if unspecified_alpha { mask & (~8u8) } else { mask }
+}
+
+/// Return the 8-bit mask of slots whose component class is non-float (`Uint` or `Sint`).
+pub fn fragment_integer_mask(targets: [Option<FragmentTarget>; 8]) -> u8 {
+    let mask: u8 = 0
+    for i in 0u64..8u64 {
+        if targets[i] is .Some(t) && t.component != .Float {
+            mask |= 1u8 << i.to_u8()
+        }
+    }
+    mask
+}
+
+priv fn validate_fragment_slot(
+    slot: u64,
+    color: Option<FragmentTarget>,
+    blend_alpha_only: u8,
+    r32_uint: u8,
+) fails { DxbcError } {
+    if color is .Some(t) && !t.valid() {
+        fail .InvalidFragmentMaskOrWidth(slot)
+    }
+    let bit = 1u8 << slot.to_u8()
+    if (blend_alpha_only & bit) != 0 {
+        let ok = if color is .Some(t) {
+            t.component == .Float && (t.mask & 8) != 0 && (t.mask & 7) != 0
+        } else {
+            false
+        }
+        if !ok { fail .InvalidBlendAlphaInput(slot) }
+    }
+    if (r32_uint & bit) != 0 {
+        let ok = if color is .Some(t) {
+            t.component == .Uint && t.width == 1
+        } else {
+            false
+        }
+        if !ok { fail .InvalidR32UintExport(slot) }
+    }
+}
+
+/// Validate all 8 slots of a fragment target table along with `blend_alpha_only` and `r32_uint`.
+pub fn validate_fragment_fields(
+    colors: [Option<FragmentTarget>; 8],
+    blend_alpha_only: u8,
+    r32_uint: u8,
+) fails { DxbcError } {
+    for i in 0u64..8u64 {
+        validate_fragment_slot(i, colors[i], blend_alpha_only, r32_uint)?
+    }
+}
+
+/// Validate a fragment projection and ensure its non-float slot bitmask matches `int_rt_mask`.
+pub fn validate_fragment(targets: FragmentProjection, int_rt_mask: u8) fails { DxbcError } {
+    validate_fragment_fields(targets.colors, targets.blend_alpha_only, targets.r32_uint)?
+    let actual = fragment_integer_mask(targets.colors)
+    if actual != int_rt_mask {
+        fail .FragmentIntMaskMismatch { expected: int_rt_mask, actual }
+    }
+}
+
+/// Fixed 24-byte encoding of 8 fragment targets (3 bytes per slot: component, mask, width).
+pub fn encode_fragment_targets(targets: [Option<FragmentTarget>; 8]) -> [u8; 24] {
+    let bytes: [u8; 24] = [0; 24]
+    for i in 0u64..8u64 {
+        if targets[i] is .Some(t) {
+            let base = i * 3
+            bytes[base] = t.component.to_raw()
+            bytes[base + 1] = t.mask
+            bytes[base + 2] = t.width
+        }
+    }
+    bytes
+}

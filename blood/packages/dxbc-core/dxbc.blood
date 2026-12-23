@@ -1,0 +1,830 @@
+namespace dxbc_core
+
+pub const FOURCC_DXBC: port_bytes.FourCc = port_bytes.FourCc { bytes: b"DXBC" }
+pub const FOURCC_DXIL: port_bytes.FourCc = port_bytes.FourCc { bytes: b"DXIL" }
+pub const FOURCC_RTS0: port_bytes.FourCc = port_bytes.FourCc { bytes: b"RTS0" }
+pub const FOURCC_SFI0: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SFI0" }
+pub const FOURCC_PSV0: port_bytes.FourCc = port_bytes.FourCc { bytes: b"PSV0" }
+pub const FOURCC_HASH: port_bytes.FourCc = port_bytes.FourCc { bytes: b"HASH" }
+pub const FOURCC_RDAT: port_bytes.FourCc = port_bytes.FourCc { bytes: b"RDAT" }
+/// SM5 / SM4 token-stream bytecode (FXC output).
+pub const FOURCC_SHEX: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SHEX" }
+pub const FOURCC_SHDR: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SHDR" }
+pub const FOURCC_STAT: port_bytes.FourCc = port_bytes.FourCc { bytes: b"STAT" }
+pub const FOURCC_RDEF: port_bytes.FourCc = port_bytes.FourCc { bytes: b"RDEF" }
+pub const FOURCC_ISGN: port_bytes.FourCc = port_bytes.FourCc { bytes: b"ISGN" }
+pub const FOURCC_OSGN: port_bytes.FourCc = port_bytes.FourCc { bytes: b"OSGN" }
+pub const FOURCC_PCSG: port_bytes.FourCc = port_bytes.FourCc { bytes: b"PCSG" }
+pub const FOURCC_OSG5: port_bytes.FourCc = port_bytes.FourCc { bytes: b"OSG5" }
+pub const FOURCC_ISG1: port_bytes.FourCc = port_bytes.FourCc { bytes: b"ISG1" }
+pub const FOURCC_OSG1: port_bytes.FourCc = port_bytes.FourCc { bytes: b"OSG1" }
+pub const FOURCC_PSG1: port_bytes.FourCc = port_bytes.FourCc { bytes: b"PSG1" }
+
+/// Indexed metadata for a validated part inside a `Container`.
+@derive(Copy, Eq, Hash)
+pub struct PartEntry {
+    pub fourcc: port_bytes.FourCc
+    /// Byte offset of the 8-byte chunk header (`fourcc` + `len`) within the container.
+    pub header_offset: u64
+    /// Byte offset of the chunk payload (`header_offset + 8`).
+    pub data_offset: u64
+    /// Byte length of the chunk payload.
+    pub data_len: u64
+}
+
+/// Borrowed `(fourcc, data)` pair for `build_container`.
+@derive(Copy)
+pub struct PartSlice {
+    pub fourcc: port_bytes.FourCc
+    pub data: [u8]
+}
+
+/// A parsed DXBC container borrowing its underlying byte slice.
+pub struct Container {
+    pub digest: [u8; 16]
+    pub version_major: u16
+    pub version_minor: u16
+    pub total_size: u64
+    pub parts: Vec<PartEntry>
+    priv data: [u8]
+}
+
+/// Return `true` iff `bytes` is at least 32 bytes long and begins with `"DXBC"`.
+pub fn Container.is_container(bytes: [u8]) -> bool {
+    if bytes.len() < 32 { return false }
+    let .Ok(tag) = try port_bytes.read_fourcc(bytes, 0) else { return false }
+    tag == FOURCC_DXBC
+}
+
+/// Parse a DXBC container header and part directory, bounds-checking every part range.
+/// Matches `dxil_metal::dxbc::Container::parse` (does not verify checksum or reject version != 1;
+/// call `verify_checksum` or `Container.validate_strict` for strict checks).
+pub fn Container.parse(bytes: [u8]) -> Container from { bytes } fails { DxbcError } {
+    if !Container.is_container(bytes) {
+        fail .MissingMagic
+    }
+    let version_major = try { port_bytes.read_u16_le(bytes, 20)? } catch { _ => fail .InvalidContainerSize }
+    let version_minor = try { port_bytes.read_u16_le(bytes, 22)? } catch { _ => fail .InvalidContainerSize }
+    let size = try { port_bytes.read_u32_le(bytes, 24)?.to_u64() } catch { _ => fail .InvalidContainerSize }
+    let count = try { port_bytes.read_u32_le(bytes, 28)?.to_u64() } catch { _ => fail .InvalidPartCount }
+    if size < 32 || size > bytes.len() {
+        fail .InvalidContainerSize
+    }
+    let bounded = bytes[0..size]
+    if count > 1024 || 32 + count * 4 > size {
+        fail .InvalidPartCount
+    }
+    let parts: Vec<PartEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let off = std.bytes.load_u32_le(bounded, 32 + i * 4).to_u64()
+        let fourcc = try {
+            port_bytes.read_fourcc(bounded, off)?
+        } catch {
+            _ => fail .InvalidPartBounds
+        }
+        let .Some(len_off) = add_u64_opt(off, 4) else { fail .InvalidPartBounds }
+        let len = try {
+            port_bytes.read_u32_le(bounded, len_off)?.to_u64()
+        } catch {
+            _ => fail .InvalidPartBounds
+        }
+        let .Some(data_off) = add_u64_opt(off, 8) else { fail .InvalidPartBounds }
+        let _ = try {
+            port_bytes.checked_range(data_off, len, size)?
+        } catch {
+            _ => fail .InvalidPartBounds
+        }
+        parts.push(PartEntry {
+            fourcc
+            header_offset: off
+            data_offset: data_off
+            data_len: len
+        })
+    }
+    let digest: [u8; 16] = [0; 16]
+    for i in 0u64..16u64 {
+        digest[i] = bounded[4 + i]
+    }
+    Container {
+        digest
+        version_major
+        version_minor
+        total_size: size
+        parts
+        data: bounded
+    }
+}
+
+/// Borrow the payload slice for a `PartEntry` belonging to `c`.
+/// Returns an empty slice if `entry` is out of bounds.
+pub fn Container.part_data(c: Container, entry: PartEntry) -> [u8] from { c } {
+    slice_opt(c.data, entry.data_offset, entry.data_len) ?? c.data[0..0]
+}
+
+/// Borrow the payload of the part at `index`, if in bounds.
+pub fn Container.part_at(c: Container, index: u64) -> Option<[u8]> from { c } {
+    if index >= c.parts.len() { return .None }
+    let entry = c.parts[index]
+    slice_opt(c.data, entry.data_offset, entry.data_len)
+}
+
+/// Return the number of parts in `c`.
+pub fn Container.part_count(c: Container) -> u64 {
+    c.parts.len()
+}
+
+/// Return the first part payload matching `fourcc`, if present.
+pub fn Container.part(c: Container, fourcc: port_bytes.FourCc) -> Option<[u8]> from { c } {
+    for entry in c.parts {
+        if entry.fourcc == fourcc {
+            return slice_opt(c.data, entry.data_offset, entry.data_len)
+        }
+    }
+    .None
+}
+
+/// Count parts matching `fourcc`.
+pub fn Container.count_parts(c: Container, fourcc: port_bytes.FourCc) -> u64 {
+    let n: u64 = 0
+    for entry in c.parts {
+        if entry.fourcc == fourcc { n += 1 }
+    }
+    n
+}
+
+pub fn Container.dxil(c: Container) -> Option<[u8]> from { c } { c.part(FOURCC_DXIL) }
+pub fn Container.shex(c: Container) -> Option<[u8]> from { c } { c.part(FOURCC_SHEX) }
+pub fn Container.shdr(c: Container) -> Option<[u8]> from { c } { c.part(FOURCC_SHDR) }
+pub fn Container.stat(c: Container) -> Option<[u8]> from { c } { c.part(FOURCC_STAT) }
+pub fn Container.rts0(c: Container) -> Option<[u8]> from { c } { c.part(FOURCC_RTS0) }
+
+/// Borrow the raw validated container bytes (`0..total_size`).
+pub fn Container.as_bytes(c: Container) -> [u8] from { c } {
+    c.data
+}
+
+/// Strict check matching `native_dxbc::tokens::container`: verifies container version `1.0`,
+/// checks any non-zero digest against `dxbc_checksum`, rejects overlapping parts or overlap
+/// with the header/offset directory, and rejects duplicate `RTS0` parts.
+pub fn Container.validate_strict(c: Container) fails { DxbcError } {
+    let raw_ver = c.version_major.to_u32() | (c.version_minor.to_u32() << 16)
+    if raw_ver != 1 {
+        fail .InvalidContainerVersion(raw_ver)
+    }
+    let zero: [u8; 16] = [0; 16]
+    if !digest_eq(c.digest, zero) {
+        let calc = dxbc_checksum(c.data[20..c.total_size])
+        if !digest_eq(calc, c.digest) {
+            fail .InvalidChecksum
+        }
+    }
+    let regions: Vec<(u64, u64)> = Vec.with_capacity(c.parts.len())
+    for entry in c.parts {
+        regions.push((entry.header_offset, entry.data_offset + entry.data_len))
+    }
+    regions.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let end = 32 + 4 * c.parts.len()
+    for reg in regions {
+        if reg.0 < end {
+            fail .OverlappingParts
+        }
+        end = reg.1
+    }
+    if c.count_parts(FOURCC_RTS0) > 1 {
+        fail .DuplicatePart(FOURCC_RTS0.to_u32_le())
+    }
+}
+
+/// True for FXC (SM4/SM5) output: token-stream bytecode and no `DXIL` part.
+pub fn Container.is_sm4_bytecode(c: Container) -> bool {
+    c.part(FOURCC_DXIL).is_none()
+        && (c.part(FOURCC_SHEX).is_some() || c.part(FOURCC_SHDR).is_some())
+}
+
+/// Program info from the `DXIL` part, or from the `SHEX`/`SHDR` version token for SM4/SM5.
+pub fn Container.program(c: Container) -> Option<ProgramInfo> {
+    if c.part(FOURCC_DXIL) is .Some(dxil) {
+        return ProgramInfo.parse(dxil)
+    }
+    if c.part(FOURCC_SHEX) is .Some(shex) {
+        return ProgramInfo.parse_shex(shex)
+    }
+    if c.part(FOURCC_SHDR) is .Some(shdr) {
+        return ProgramInfo.parse_shex(shdr)
+    }
+    .None
+}
+
+/// Shader feature flags from `SFI0` (`0` when absent or shorter than 8 bytes).
+pub fn Container.feature_flags(c: Container) -> u64 {
+    let .Some(d) = c.part(FOURCC_SFI0) else { return 0 }
+    (try port_bytes.read_u64_le(d, 0)).unwrap_or(0)
+}
+
+/// Entry point name recorded in `PSV0` (`PSVRuntimeInfo3+`, validator 1.8+).
+pub fn Container.psv_entry_point(c: Container) -> Option<str> {
+    let d = c.part(FOURCC_PSV0)?
+    let info_size = rd32_opt(d, 0)?.to_u64()
+    if info_size < 52 { return .None }
+    let name_off = rd32_opt(d, 52)?.to_u64()
+    let q = add_u64_opt(4, info_size)?
+    let nres = rd32_opt(d, q)?.to_u64()
+    q = add_u64_opt(q, 4)?
+    if nres > 0 {
+        let bind_size = rd32_opt(d, q)?.to_u64()
+        let span = mul_u64_opt(nres, bind_size)?
+        q = add_u64_opt(add_u64_opt(q, 4)?, span)?
+    }
+    let table_size = rd32_opt(d, q)?.to_u64()
+    let table_start = add_u64_opt(q, 4)?
+    let table = slice_opt(d, table_start, table_size)?
+    let .Ok(raw) = try port_bytes.read_cstr_bytes(table, name_off) else { return .None }
+    if raw.len() == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(raw))
+}
+
+/// `(MinimumExpectedWaveLaneCount, MaximumExpectedWaveLaneCount)` from `PSV0` (`PSVRuntimeInfo0`).
+pub fn Container.expected_wave_lane_count(c: Container) -> Option<(u32, u32)> {
+    let d = c.part(FOURCC_PSV0)?
+    let info_size = rd32_opt(d, 0)?.to_u64()
+    if info_size < 24 { return .None }
+    let lo = rd32_opt(d, 20)?
+    let hi = rd32_opt(d, 24)?
+    .Some((lo, hi))
+}
+
+/// Resource bindings recorded in `PSV0` (non-library shaders).
+pub fn Container.psv_resources(c: Container) -> Option<Vec<PsvResource>> {
+    let d = c.part(FOURCC_PSV0)?
+    let info_size = rd32_opt(d, 0)?.to_u64()
+    let q = add_u64_opt(4, info_size)?
+    let n = rd32_opt(d, q)?.to_u64()
+    if n == 0 { return .Some([]) }
+    let stride = rd32_opt(d, add_u64_opt(q, 4)?)?.to_u64()
+    let table_start = add_u64_opt(q, 8)?
+    if stride < 16 || n > 65536 || table_start > d.len() { return .None }
+    if n > (d.len() - table_start) / stride { return .None }
+    let out: Vec<PsvResource> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = table_start + i * stride
+        let kind = if stride >= 24 { std.bytes.load_u32_le(d, o + 16) } else { 0u32 }
+        out.push(PsvResource {
+            res_type: std.bytes.load_u32_le(d, o)
+            space: std.bytes.load_u32_le(d, o + 4)
+            lower_bound: std.bytes.load_u32_le(d, o + 8)
+            upper_bound: std.bytes.load_u32_le(d, o + 12)
+            kind
+        })
+    }
+    .Some(out)
+}
+
+/// Functions of a DXIL library (from the `RDAT` runtime data function table).
+pub fn Container.library_functions(c: Container) -> Vec<LibraryFunction> {
+    let .Some(r) = c.part(FOURCC_RDAT) else { return [] }
+    parse_rdat_functions(r) ?? []
+}
+
+/// Resolve the single embedded global root signature from `RTS0` and/or `RDAT` part 6 (subobjects).
+pub fn Container.library_global_root_signature(c: Container) -> Option<[u8]> from { c } fails { DxbcError } {
+    let root = c.part(FOURCC_RTS0)
+    let .Some(r) = c.part(FOURCC_RDAT) else { return root }
+    let .Some(parts_u32) = rd32_opt(r, 4) else { fail .InvalidRdat }
+    let parts = parts_u32.to_u64()
+    if parts > 64 { fail .InvalidRdat }
+    let raw: Option<[u8]> = .None
+    let table: Option<[u8]> = .None
+    for i in 0u64..parts {
+        let .Some(off_u32) = rd32_opt(r, 8 + i * 4) else { fail .InvalidRdat }
+        let off = off_u32.to_u64()
+        let .Some(kind) = rd32_opt(r, off) else { fail .InvalidRdat }
+        let .Some(sz_off) = add_u64_opt(off, 4) else { fail .InvalidRdat }
+        let .Some(size_u32) = rd32_opt(r, sz_off) else { fail .InvalidRdat }
+        let .Some(data_off) = add_u64_opt(off, 8) else { fail .InvalidRdat }
+        let .Some(data) = slice_opt(r, data_off, size_u32.to_u64()) else { fail .InvalidRdat }
+        if kind == 5 {
+            if raw.is_some() { fail .InvalidRdat }
+            raw = .Some(data)
+        } else if kind == 6 {
+            if table.is_some() { fail .InvalidRdat }
+            table = .Some(data)
+        }
+    }
+    let .Some(tbl) = table else { return root }
+    let .Some(count_u32) = rd32_opt(tbl, 0) else { fail .InvalidRdat }
+    let .Some(stride_u32) = rd32_opt(tbl, 4) else { fail .InvalidRdat }
+    let count = count_u32.to_u64()
+    let stride = stride_u32.to_u64()
+    if stride < 16 || tbl.len() < 8 || count > (tbl.len() - 8) / stride {
+        fail .InvalidRdat
+    }
+    for i in 0u64..count {
+        let row_off = 8 + i * stride
+        let .Some(kind) = rd32_opt(tbl, row_off) else { fail .InvalidRdat }
+        if kind != 1 {
+            fail .UnsupportedRdatSubobjectKind(kind)
+        }
+        let .Some(raw_bytes) = raw else { fail .InvalidRdat }
+        let .Some(offset_u32) = rd32_opt(tbl, row_off + 8) else { fail .InvalidRdat }
+        let .Some(size_u32) = rd32_opt(tbl, row_off + 12) else { fail .InvalidRdat }
+        let .Some(bytes) = slice_opt(raw_bytes, offset_u32.to_u64(), size_u32.to_u64()) else { fail .InvalidRdat }
+        if root is .Some(prev) && !std.bytes.eq(prev, bytes) {
+            fail .ConflictingGlobalRoot
+        }
+        root = .Some(bytes)
+    }
+    root
+}
+
+/// Register ranges and kinds from the original program (`SHDR`/`SHEX` or `PSV0`).
+/// Returns `None` if the declaration list is missing, duplicated, or malformed.
+pub fn Container.declared_resources(c: Container) -> Option<Vec<PsvResource>> {
+    if c.is_sm4_bytecode() {
+        return match (try c.legacy_declarations()) {
+            .Ok(d) => .Some(d.resources)
+            .Err(_) => .None
+        }
+    }
+    if c.count_parts(FOURCC_PSV0) != 1 { return .None }
+    let psv = c.part(FOURCC_PSV0)?
+    if rd32_opt(psv, 0)? < 24 { return .None }
+    let resources = c.psv_resources()?
+    for r in resources {
+        if r.lower_bound == std.u32.MAX || r.lower_bound > r.upper_bound { return .None }
+        let k = r.kind
+        let ok = match r.res_type {
+            1 => k == 0 || k == 14
+            2 => k == 0 || k == 13
+            3 | 6 => k <= 10 || k == 15 || k == 17 || k == 18
+            4 => k == 0 || k == 11 || k == 16
+            7 => k == 0 || k == 11
+            5 | 8 | 9 => k == 0 || k == 12
+            _ => false
+        }
+        if !ok { return .None }
+    }
+    .Some(resources)
+}
+
+/// Every resource binding declared by the shader, from `SHDR`/`SHEX`, `PSV0`, or library `RDAT`.
+pub fn Container.resource_bindings(c: Container) -> Option<Vec<ResourceBinding>> {
+    if c.is_sm4_bytecode() || c.part(FOURCC_PSV0).is_some() {
+        let psv = c.declared_resources()?
+        let out: Vec<ResourceBinding> = Vec.with_capacity(psv.len())
+        for r in psv {
+            let range_type: Option<u32> = match r.res_type {
+                1 => .Some(3)
+                2 => .Some(2)
+                3 | 4 | 5 => .Some(0)
+                6 | 7 | 8 | 9 => .Some(1)
+                _ => .None
+            }
+            if range_type is .Some(rt) {
+                out.push(ResourceBinding {
+                    range_type: rt
+                    space: r.space
+                    lower_bound: r.lower_bound
+                    upper_bound: r.upper_bound
+                })
+            }
+        }
+        return .Some(out)
+    }
+    let rdat = c.part(FOURCC_RDAT)?
+    parse_rdat_resources(rdat)
+}
+
+/// The 16-byte shader hash from the `HASH` part (flags `u32` + digest), if present.
+pub fn Container.shader_hash(c: Container) -> Option<[u8; 16]> {
+    let h = c.part(FOURCC_HASH)?
+    let sub = slice_opt(h, 4, 16)?
+    let out: [u8; 16] = [0; 16]
+    for i in 0u64..16u64 { out[i] = sub[i] }
+    .Some(out)
+}
+
+/// Fail-closed check proving that `c` is a pixel shader whose output signature contains
+/// strictly `SV_Target*` color targets (or zero outputs) and declares no depth output,
+/// stencil ref, ROV, sampler feedback, or int64 atomic feature flags.
+pub fn Container.ps_has_only_target_outputs(c: Container) -> bool {
+    let sfi0_forbidden: u64 = (1u64 << 9) | (1u64 << 12) | (1u64 << 21) | (1u64 << 22) | (1u64 << 28)
+    let .Some(prog) = c.program() else { return false }
+    if prog.kind != .Pixel { return false }
+    if c.part(FOURCC_SFI0) is .Some(sfi) && sfi.len() < 8 { return false }
+    if (c.feature_flags() & sfi0_forbidden) != 0 { return false }
+    if c.part(FOURCC_PSV0) is .Some(psv) {
+        let .Some(info_size_u32) = rd32_opt(psv, 0) else { return false }
+        let info_size = info_size_u32.to_u64()
+        let .Some(end) = add_u64_opt(info_size, 4) else { return false }
+        if info_size < 4 || end > psv.len() { return false }
+        if psv[4] != 0 { return false }
+    }
+    let .Ok(params) = try read_signature(c, .Output) else { return false }
+    for p in params {
+        if !(p.system_value_type == 0 || p.system_value_type == 64) { return false }
+        if !std.text.eq_ignore_ascii_case(p.semantic_name, "SV_Target") { return false }
+    }
+    true
+}
+
+/// Build a DXBC container (with a valid modified-MD5 checksum) from borrowed parts.
+pub fn build_container(parts: [PartSlice]) -> Vec<u8> fails { DxbcError } {
+    let b = ContainerBuilder.new()
+    for p in parts {
+        b.push(p.fourcc, p.data)?
+    }
+    b.finish()?
+}
+
+/// Incremental builder for DXBC containers with automatic checksum generation.
+pub struct ContainerBuilder {
+    priv fourccs: Vec<port_bytes.FourCc>
+    priv lengths: Vec<u32>
+    priv payloads: std.bytes.Bytes
+}
+
+pub fn ContainerBuilder.new() -> ContainerBuilder {
+    ContainerBuilder {
+        fourccs: []
+        lengths: []
+        payloads: std.bytes.Bytes.new()
+    }
+}
+
+pub fn ContainerBuilder.push(mut b: ContainerBuilder, fourcc: port_bytes.FourCc, data: [u8]) fails { DxbcError } {
+    if data.len() > std.u32.MAX.to_u64() {
+        fail .PartTooLarge
+    }
+    b.fourccs.push(fourcc)
+    b.lengths.push(data.len().to_u32())
+    b.payloads.push_bytes(data)
+}
+
+pub fn ContainerBuilder.finish(b: ContainerBuilder) -> Vec<u8> fails { DxbcError } {
+    let count = b.fourccs.len()
+    let dir_bytes = try { port_bytes.checked_mul_u64(count, 4)? } catch { _ => fail .ContainerTooLarge }
+    let header = try { port_bytes.checked_add_u64(32, dir_bytes)? } catch { _ => fail .ContainerTooLarge }
+    let total = header
+    for len in b.lengths {
+        let chunk = try { port_bytes.checked_add_u64(8, len.to_u64())? } catch { _ => fail .ContainerTooLarge }
+        total = try { port_bytes.checked_add_u64(total, chunk)? } catch { _ => fail .ContainerTooLarge }
+    }
+    if count > std.u32.MAX.to_u64() || total > std.u32.MAX.to_u64() {
+        fail .ContainerTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(FOURCC_DXBC.as_bytes())
+    let zeros: [u8; 16] = [0; 16]
+    out.push_bytes(zeros)
+    out.push_u16_le(1)
+    out.push_u16_le(0)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(count.to_u32())
+    let off = header
+    for len in b.lengths {
+        out.push_u32_le(off.to_u32())
+        off += 8 + len.to_u64()
+    }
+    let all_payloads = b.payloads.view_of()
+    let cursor: u64 = 0
+    for i in 0u64..count {
+        let len = b.lengths[i]
+        out.push_bytes(b.fourccs[i].as_bytes())
+        out.push_u32_le(len)
+        let n = len.to_u64()
+        out.push_bytes(all_payloads[cursor..cursor + n])
+        cursor += n
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let digest = dxbc_checksum(vec[20..total])
+    vec.copy_from_slice(4, digest, 0, 16)
+    vec
+}
+
+priv fn validated_container_size(bytes: [u8]) -> u64 fails { DxbcError } {
+    let c = Container.parse(bytes)?
+    c.total_size
+}
+
+/// Recompute a DXBC container's checksum in place.
+pub fn sign_container(mut bytes: [u8]) fails { DxbcError } {
+    let size = validated_container_size(bytes)?
+    let digest = dxbc_checksum(bytes[20..size])
+    for i in 0u64..16u64 {
+        bytes[4 + i] = digest[i]
+    }
+}
+
+/// Verify a DXBC container's header bounds and modified-MD5 checksum.
+pub fn verify_checksum(bytes: [u8]) -> bool {
+    let .Ok(c) = try Container.parse(bytes) else { return false }
+    let calc = dxbc_checksum(c.data[20..c.total_size])
+    digest_eq(calc, c.digest)
+}
+
+/// One `RuntimeDataFunctionInfo` record from `RDAT`.
+@derive(Eq, Show)
+pub struct LibraryFunction {
+    pub name: str
+    pub unmangled_name: str
+    pub kind: ProgramKind
+    pub payload_size: u32
+    pub attribute_size: u32
+    pub features: u64
+    pub min_shader_target: u32
+}
+
+priv fn rdat_part(r: [u8], ty: u32) -> Option<[u8]> from { r } {
+    let part_count = rd32_opt(r, 4)?.to_u64()
+    let limit = std.num.min(part_count, 64)
+    for i in 0u64..limit {
+        let off = rd32_opt(r, 8 + i * 4)?.to_u64()
+        let kind = rd32_opt(r, off)?
+        let size = rd32_opt(r, add_u64_opt(off, 4)?)?.to_u64()
+        if kind == ty {
+            return slice_opt(r, add_u64_opt(off, 8)?, size)
+        }
+    }
+    .None
+}
+
+priv fn parse_rdat_resources(r: [u8]) -> Option<Vec<ResourceBinding>> {
+    let t = rdat_part(r, 3)?
+    let count = rd32_opt(t, 0)?.to_u64()
+    let stride = rd32_opt(t, 4)?.to_u64()
+    if stride < 24 || t.len() < 8 || count > (t.len() - 8) / stride { return .None }
+    let out: Vec<ResourceBinding> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let o = 8 + i * stride
+        let class = std.bytes.load_u32_le(t, o)
+        if class > 3 { return .None }
+        out.push(ResourceBinding {
+            range_type: class
+            space: std.bytes.load_u32_le(t, o + 12)
+            lower_bound: std.bytes.load_u32_le(t, o + 16)
+            upper_bound: std.bytes.load_u32_le(t, o + 20)
+        })
+    }
+    .Some(out)
+}
+
+priv fn rdat_string(strings: [u8], offset: u32) -> str {
+    let off = offset.to_u64()
+    if off >= strings.len() { return "" }
+    let nul = std.bytes.find_byte(strings, off, strings.len(), 0)
+    std.text.from_utf8_lossy(strings[off..nul])
+}
+
+priv fn parse_rdat_functions(r: [u8]) -> Option<Vec<LibraryFunction>> {
+    let empty: [u8; 0] = []
+    let strings = rdat_part(r, 1) ?? empty[..]
+    let t = rdat_part(r, 4)?
+    let count = rd32_opt(t, 0)?.to_u64()
+    let stride = rd32_opt(t, 4)?.to_u64()
+    if stride < 44 || t.len() < 8 || count > (t.len() - 8) / stride { return .None }
+    let out: Vec<LibraryFunction> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let o = 8 + i * stride
+        let lo = std.bytes.load_u32_le(t, o + 28).to_u64()
+        let hi = std.bytes.load_u32_le(t, o + 32).to_u64()
+        out.push(LibraryFunction {
+            name: rdat_string(strings, std.bytes.load_u32_le(t, o))
+            unmangled_name: rdat_string(strings, std.bytes.load_u32_le(t, o + 4))
+            kind: ProgramKind.from_raw(std.bytes.load_u32_le(t, o + 16).to_u16())
+            payload_size: std.bytes.load_u32_le(t, o + 20)
+            attribute_size: std.bytes.load_u32_le(t, o + 24)
+            features: lo | (hi << 32)
+            min_shader_target: std.bytes.load_u32_le(t, o + 40)
+        })
+    }
+    .Some(out)
+}
+
+/// A resource binding range from `SHDR`/`SHEX`, `PSV0`, or `RDAT`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ResourceBinding {
+    /// `D3D12_DESCRIPTOR_RANGE_TYPE`: `0` SRV, `1` UAV, `2` CBV, `3` sampler.
+    pub range_type: u32
+    pub space: u32
+    pub lower_bound: u32
+    /// Inclusive; `std.u32.MAX` for unbounded arrays.
+    pub upper_bound: u32
+}
+
+/// One PSV binding or an equivalent original SM4/5 token declaration in the same units.
+@derive(Copy, Eq, Hash, Show)
+pub struct PsvResource {
+    /// `PSVResourceType`: `1` sampler, `2` CBV, `3..=5` SRV, `6..=9` UAV.
+    pub res_type: u32
+    pub space: u32
+    pub lower_bound: u32
+    /// Inclusive; `std.u32.MAX` for unbounded arrays.
+    pub upper_bound: u32
+    /// `DXIL::ResourceKind` (`PSVResourceBindInfo1`); `0` when unknown (v0 records).
+    pub kind: u32
+}
+
+pub fn PsvResource.is_srv_uav(r: PsvResource) -> bool {
+    r.res_type >= 3 && r.res_type <= 9
+}
+
+pub fn PsvResource.is_texture(r: PsvResource) -> bool {
+    (r.kind >= 1 && r.kind <= 9) || r.kind == 17 || r.kind == 18
+}
+
+pub fn PsvResource.is_buffer(r: PsvResource) -> bool {
+    (r.kind >= 10 && r.kind <= 12) || r.kind == 15 || r.kind == 16
+}
+
+/// DXIL/SM shader kind (high 16 bits of the program version word).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ProgramKind {
+    Pixel
+    Vertex
+    Geometry
+    Hull
+    Domain
+    Compute
+    Library
+    RayGeneration
+    Intersection
+    AnyHit
+    ClosestHit
+    Miss
+    Callable
+    Mesh
+    Amplification
+    Node
+    Unknown(u16)
+}
+
+pub fn ProgramKind.from_raw(v: u16) -> ProgramKind {
+    match v {
+        0 => .Pixel
+        1 => .Vertex
+        2 => .Geometry
+        3 => .Hull
+        4 => .Domain
+        5 => .Compute
+        6 => .Library
+        7 => .RayGeneration
+        8 => .Intersection
+        9 => .AnyHit
+        10 => .ClosestHit
+        11 => .Miss
+        12 => .Callable
+        13 => .Mesh
+        14 => .Amplification
+        15 => .Node
+        x => .Unknown(x)
+    }
+}
+
+pub fn ProgramKind.short_name(k: ProgramKind) -> str {
+    match k {
+        .Pixel => "ps"
+        .Vertex => "vs"
+        .Geometry => "gs"
+        .Hull => "hs"
+        .Domain => "ds"
+        .Compute => "cs"
+        .Library => "lib"
+        .RayGeneration => "raygen"
+        .Intersection => "intersection"
+        .AnyHit => "anyhit"
+        .ClosestHit => "closesthit"
+        .Miss => "miss"
+        .Callable => "callable"
+        .Mesh => "ms"
+        .Amplification => "as"
+        .Node => "node"
+        .Unknown(_) => "unknown"
+    }
+}
+
+/// Decoded shader program header (`DXIL` or `SHEX`/`SHDR`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ProgramInfo {
+    pub kind: ProgramKind
+    pub major: u8
+    pub minor: u8
+    /// `DxilBitcodeHeader::DxilVersion` (e.g. `0x105` = 1.5), or `0` for `SHEX`/`SHDR`.
+    pub dxil_version: u32
+}
+
+pub fn ProgramInfo.parse(dxil_part: [u8]) -> Option<ProgramInfo> {
+    let pv = rd32_opt(dxil_part, 0)?
+    let .Ok(magic) = try port_bytes.read_fourcc(dxil_part, 8) else { return .None }
+    if magic != FOURCC_DXIL { return .None }
+    let dxil_version = rd32_opt(dxil_part, 12)?
+    .Some(ProgramInfo {
+        kind: ProgramKind.from_raw((pv >> 16).to_u16())
+        major: ((pv >> 4) & 0xFu32).to_u8()
+        minor: (pv & 0xFu32).to_u8()
+        dxil_version
+    })
+}
+
+/// Parse the SM4/SM5 version token at offset 0 of a `SHEX` or `SHDR` part.
+pub fn ProgramInfo.parse_shex(shex_part: [u8]) -> Option<ProgramInfo> {
+    let pv = rd32_opt(shex_part, 0)?
+    .Some(ProgramInfo {
+        kind: ProgramKind.from_raw((pv >> 16).to_u16())
+        major: ((pv >> 4) & 0xFu32).to_u8()
+        minor: (pv & 0xFu32).to_u8()
+        dxil_version: 0
+    })
+}
+
+/// Format as e.g. `cs_6_5` or `ps_5_0`.
+pub fn ProgramInfo.profile(info: ProgramInfo) -> str {
+    "${info.kind.short_name()}_${info.major}_${info.minor}"
+}
+
+/// Names of `SFI0` feature bits (`D3D_SHADER_REQUIRES_*` / `DXIL::ShaderFeatureInfo`).
+pub const FEATURE_NAMES: [str; 33] = [
+    "Doubles",
+    "EarlyDepthStencil",
+    "UAVsAtEveryStage",
+    "64UAVs",
+    "MinimumPrecision",
+    "11_1_DoubleExtensions",
+    "11_1_ShaderExtensions",
+    "Level9ComparisonFiltering",
+    "TiledResources",
+    "StencilRef",
+    "InnerCoverage",
+    "TypedUAVLoadAdditionalFormats",
+    "ROVs",
+    "ViewportAndRTArrayIndexFromAnyShader",
+    "WaveOps",
+    "Int64Ops",
+    "ViewID",
+    "Barycentrics",
+    "Native16BitOps",
+    "ShadingRate",
+    "Raytracing_Tier_1_1",
+    "SamplerFeedback",
+    "AtomicInt64OnTypedResource",
+    "AtomicInt64OnGroupShared",
+    "DerivativesInMeshAndAmpShaders",
+    "ResourceDescriptorHeapIndexing",
+    "SamplerDescriptorHeapIndexing",
+    "WaveMMA",
+    "AtomicInt64OnDescriptorHeapResource",
+    "AdvancedTextureOps",
+    "WriteableMSAATextures",
+    "SampleCmpGradientOrBias",
+    "ExtendedCommandInfo",
+]
+
+/// Decode `SFI0` bits into names (`bit<N>` for unknown bits).
+pub fn feature_names(flags: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in 0u64..64u64 {
+        if ((flags >> b) & 1) == 1 {
+            if b < FEATURE_NAMES.len() {
+                out.push(FEATURE_NAMES[b].clone())
+            } else {
+                out.push("bit$b")
+            }
+        }
+    }
+    out
+}
+
+/// Diagnostic summary of a DXBC/DXIL container.
+@derive(Eq)
+pub struct DxilSummary {
+    pub program: Option<ProgramInfo>
+    pub entry_point: Option<str>
+    pub features: u64
+    pub has_root_signature: bool
+    pub library_functions: Vec<LibraryFunction>
+    pub shader_hash: Option<[u8; 16]>
+}
+
+/// Parse `dxil` and extract its diagnostic summary.
+pub fn summarize(dxil: [u8]) -> DxilSummary fails { DxbcError } {
+    let c = Container.parse(dxil)?
+    DxilSummary {
+        program: c.program()
+        entry_point: c.psv_entry_point()
+        features: c.feature_flags()
+        has_root_signature: c.part(FOURCC_RTS0).is_some()
+        library_functions: c.library_functions()
+        shader_hash: c.shader_hash()
+    }
+}
