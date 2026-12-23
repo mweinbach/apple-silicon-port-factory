@@ -1,0 +1,301 @@
+/// Recorded D3D12 command-list pipeline, binding, IA, RS, OM, encoder, and
+/// dirty-bit state plus compact `Copy` view structs (`<= 64` bytes).
+namespace d3d12_cmdlist
+
+/// Number of input-assembler vertex buffer slots tracked per command list.
+pub const MAX_IA_VERTEX_SLOTS: u32 = 16
+/// Maximum simultaneous D3D12 viewports.
+pub const MAX_VIEWPORTS: u32 = 16
+/// Maximum simultaneous D3D12 scissor rectangles.
+pub const MAX_SCISSORS: u32 = 16
+/// Maximum simultaneous D3D12 render targets.
+pub const MAX_RENDER_TARGETS: u32 = 8
+
+/// `D3D12_CLEAR_FLAG_DEPTH`.
+pub const CLEAR_FLAG_DEPTH: u32 = 0x1
+/// `D3D12_CLEAR_FLAG_STENCIL`.
+pub const CLEAR_FLAG_STENCIL: u32 = 0x2
+
+// Dirty-bit flags for lazy Metal 4 encoder/argument-table synchronization.
+pub const DIRTY_GFX_PSO: u32 = 1 << 0
+pub const DIRTY_GFX_ROOT: u32 = 1 << 1
+pub const DIRTY_GFX_HEAPS: u32 = 1 << 2
+pub const DIRTY_GFX_VBS: u32 = 1 << 3
+pub const DIRTY_GFX_VIEWPORTS: u32 = 1 << 4
+pub const DIRTY_GFX_SCISSORS: u32 = 1 << 5
+pub const DIRTY_GFX_RASTER: u32 = 1 << 6
+pub const DIRTY_GFX_BLEND_FACTOR: u32 = 1 << 7
+pub const DIRTY_GFX_STENCIL_REF: u32 = 1 << 8
+pub const DIRTY_GFX_TARGETS: u32 = 1 << 9
+pub const DIRTY_CS_PSO: u32 = 1 << 10
+pub const DIRTY_CS_ROOT: u32 = 1 << 11
+pub const DIRTY_CS_HEAPS: u32 = 1 << 12
+
+pub const DIRTY_GFX_ALL: u32 =
+    DIRTY_GFX_PSO
+    | DIRTY_GFX_ROOT
+    | DIRTY_GFX_HEAPS
+    | DIRTY_GFX_VBS
+    | DIRTY_GFX_VIEWPORTS
+    | DIRTY_GFX_SCISSORS
+    | DIRTY_GFX_RASTER
+    | DIRTY_GFX_BLEND_FACTOR
+    | DIRTY_GFX_STENCIL_REF
+    | DIRTY_GFX_TARGETS
+
+pub const DIRTY_CS_ALL: u32 = DIRTY_CS_PSO | DIRTY_CS_ROOT | DIRTY_CS_HEAPS
+
+// ---------------------------------------------------------------------------
+// D3D12 IA view descriptors (16 bytes each, Windows x64 C layout)
+// ---------------------------------------------------------------------------
+
+/// `D3D12_VERTEX_BUFFER_VIEW` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct VertexBufferView {
+    pub buffer_location: u64 = 0
+    pub size_in_bytes: u32 = 0
+    pub stride_in_bytes: u32 = 0
+}
+
+pub fn VertexBufferView.empty() -> VertexBufferView { VertexBufferView {} }
+
+/// `D3D12_INDEX_BUFFER_VIEW` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct IndexBufferView {
+    pub buffer_location: u64 = 0
+    pub size_in_bytes: u32 = 0
+    /// `DXGI_FORMAT_R16_UINT` (`57`) or `DXGI_FORMAT_R32_UINT` (`42`).
+    pub format: u32 = 0
+}
+
+pub fn IndexBufferView.empty() -> IndexBufferView { IndexBufferView {} }
+
+// ---------------------------------------------------------------------------
+// Pipeline selection & active Metal 4 encoder state
+// ---------------------------------------------------------------------------
+
+/// Kind of the currently bound D3D12 pipeline state object.
+@derive(Copy, Eq, Hash, Show)
+pub enum PipelineKind {
+    None
+    Graphics
+    Compute
+}
+
+/// Tagged generational pipeline state handle (`ID3D12PipelineState` slot).
+@derive(Copy, Eq, Hash, Show)
+pub enum PsoId {
+    None
+    Graphics(d3d12_pipeline.GraphicsPsoId)
+    Compute(d3d12_pipeline.ComputePsoId)
+}
+
+pub fn PsoId.kind(id: PsoId) -> PipelineKind {
+    match id {
+        .None => .None
+        .Graphics(_) => .Graphics
+        .Compute(_) => .Compute
+    }
+}
+
+/// Lifecycle state of a `GraphicsCommandList`.
+@derive(Copy, Eq, Hash, Show)
+pub enum CmdListStatus {
+    Open
+    Closed
+    Failed
+}
+
+/// Currently active `MTL4CommandEncoder` on a recording command buffer.
+@derive(Copy, Eq)
+pub enum ActiveEncoder {
+    None
+    Render(port_metal4.RenderEncoder)
+    Compute(port_metal4.ComputeEncoder)
+}
+
+// ---------------------------------------------------------------------------
+// RecordedState & internal EncoderState
+// ---------------------------------------------------------------------------
+
+/// Deferred RTV clear awaiting coalescing into `LoadAction.Clear` or a
+/// standalone clear-only render pass (64 B).
+@derive(Copy)
+struct PendingRtvClear {
+    view: d3d12_resources.TargetView
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+/// Deferred DSV clear awaiting coalescing into `LoadAction.Clear` or a
+/// standalone clear-only render pass (56 B).
+@derive(Copy)
+struct PendingDsvClear {
+    view: d3d12_resources.TargetView
+    clear_depth: bool
+    clear_stencil: bool
+    depth: f64
+    stencil: u32
+}
+
+/// Internal encoder bookkeeping paired with `RecordedState` (non-`Copy`).
+struct EncoderState {
+    open_rtvs: Vec<d3d12_resources.TargetView>
+    open_dsv: Option<d3d12_resources.TargetView>
+    pass_width: u32
+    pass_height: u32
+    /// Stages that have executed work inside the currently open encoder.
+    enc_written_stages: u64
+    /// Visibility flags required when emitting the current encoder's closing producer barrier.
+    enc_close_vis: u32
+    /// Deferred barrier waiting for the next encoder/operation.
+    pending_barrier: PendingBarrier
+    pending_rtv_clears: Vec<PendingRtvClear>
+    pending_dsv_clears: Vec<PendingDsvClear>
+    /// Diagnostic counters useful for verifying clear coalescing & pass counts.
+    render_pass_count: u64
+    compute_encoder_count: u64
+    barrier_emit_count: u64
+    /// Cached current upload buffer write cursor into `cmd.upload_buffers`.
+    cur_upload_pos: u64
+    cur_upload_cap: u64
+    /// Deduplication sets for retained handles and static sampler buffers.
+    retained_ids: Set<u64>
+    static_sampler_ids: Set<u64>
+}
+
+fn EncoderState.new() -> EncoderState {
+    EncoderState {
+        open_rtvs: []
+        open_dsv: .None
+        pass_width: 0u32
+        pass_height: 0u32
+        enc_written_stages: 0u64
+        enc_close_vis: port_metal4.VISIBILITY_DEVICE
+        pending_barrier: PendingBarrier.empty()
+        pending_rtv_clears: []
+        pending_dsv_clears: []
+        render_pass_count: 0u64
+        compute_encoder_count: 0u64
+        barrier_emit_count: 0u64
+        cur_upload_pos: 0u64
+        cur_upload_cap: 0u64
+        retained_ids: Set.new()
+        static_sampler_ids: Set.new()
+    }
+}
+
+/// Complete CPU-side D3D12 command-list state (non-`Copy`).
+pub struct RecordedState {
+    pub pipeline_kind: PipelineKind
+    pub active_pso: PsoId
+    pub graphics_root_sig: Option<d3d12_pipeline.RootSigId>
+    pub compute_root_sig: Option<d3d12_pipeline.RootSigId>
+    pub graphics_root: d3d12_pipeline.RootBindingState
+    pub compute_root: d3d12_pipeline.RootBindingState
+    pub graphics_root_va: u64
+    pub compute_root_va: u64
+    pub cbv_srv_uav_heap: Option<d3d12_resources.DescHeapId>
+    pub cbv_srv_uav_heap_va: u64
+    pub sampler_heap: Option<d3d12_resources.DescHeapId>
+    pub sampler_heap_va: u64
+    pub topology: u32
+    pub vertex_buffers: Vec<VertexBufferView>
+    pub index_buffer: IndexBufferView
+    pub has_index_buffer: bool
+    pub viewports: Vec<d3d12_types.Viewport>
+    pub scissors: Vec<d3d12_types.Rect>
+    pub rtvs: Vec<d3d12_resources.TargetView>
+    pub dsv: Option<d3d12_resources.TargetView>
+    pub blend_factor: [f32; 4]
+    pub stencil_ref: u32
+    pub active_encoder: ActiveEncoder
+    pub dirty: u32
+}
+
+/// Construct a freshly reset `RecordedState` with default D3D12 state.
+pub fn RecordedState.new() -> RecordedState {
+    let vbs: Vec<VertexBufferView> = Vec.with_capacity(MAX_IA_VERTEX_SLOTS.to_u64())
+    for _ in 0u32..MAX_IA_VERTEX_SLOTS {
+        vbs.push(VertexBufferView.empty())
+    }
+    RecordedState {
+        pipeline_kind: .None
+        active_pso: .None
+        graphics_root_sig: .None
+        compute_root_sig: .None
+        graphics_root: d3d12_pipeline.RootBindingState.new()
+        compute_root: d3d12_pipeline.RootBindingState.new()
+        graphics_root_va: 0u64
+        compute_root_va: 0u64
+        cbv_srv_uav_heap: .None
+        cbv_srv_uav_heap_va: 0u64
+        sampler_heap: .None
+        sampler_heap_va: 0u64
+        topology: d3d12_types.TOPO_UNDEFINED
+        vertex_buffers: vbs
+        index_buffer: IndexBufferView.empty()
+        has_index_buffer: false
+        viewports: []
+        scissors: []
+        rtvs: []
+        dsv: .None
+        blend_factor: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        stencil_ref: 0u32
+        active_encoder: .None
+        dirty: DIRTY_GFX_ALL | DIRTY_CS_ALL
+    }
+}
+
+/// Return `true` iff two non-null `TargetView`s address the same subresource view.
+pub fn same_target_view(a: d3d12_resources.TargetView, b: d3d12_resources.TargetView) -> bool {
+    if a.is_null() && b.is_null() { return true }
+    if a.is_null() || b.is_null() { return false }
+    a.resource == b.resource
+        && a.format == b.format
+        && a.mip == b.mip
+        && a.plane == b.plane
+        && a.first_slice == b.first_slice
+        && a.slices == b.slices
+        && a.flags == b.flags
+}
+
+/// Return `true` iff two `(rtvs, dsv)` bindings match (ignoring trailing null RTVs).
+pub fn same_target_bindings(
+    a_rtvs: [d3d12_resources.TargetView],
+    a_dsv: Option<d3d12_resources.TargetView>,
+    b_rtvs: [d3d12_resources.TargetView],
+    b_dsv: Option<d3d12_resources.TargetView>,
+) -> bool {
+    let an = a_rtvs.len()
+    while an > 0u64 && a_rtvs[an - 1u64].is_null() {
+        an -= 1u64
+    }
+    let bn = b_rtvs.len()
+    while bn > 0u64 && b_rtvs[bn - 1u64].is_null() {
+        bn -= 1u64
+    }
+    if an != bn { return false }
+    for i in 0u64..an {
+        if !same_target_view(a_rtvs[i], b_rtvs[i]) {
+            return false
+        }
+    }
+    let ad: Option<d3d12_resources.TargetView> = match a_dsv {
+        .Some(v) if !v.is_null() => .Some(v)
+        _ => .None
+    }
+    let bd: Option<d3d12_resources.TargetView> = match b_dsv {
+        .Some(v) if !v.is_null() => .Some(v)
+        _ => .None
+    }
+    match (ad, bd) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => same_target_view(x, y)
+        _ => false
+    }
+}

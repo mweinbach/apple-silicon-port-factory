@@ -1,0 +1,153 @@
+/// `ID3D12CommandAllocator` backed by `port_metal4.CommandAllocator`.
+///
+/// Tracks the currently bound open command list and in-flight GPU completion
+/// tickets (`in_flight_fence_val` and `in_flight_count`). Rejects `reset` while
+/// an open command list is recording into the allocator or while GPU work
+/// referencing it is still in flight with `DXGI_ERROR_INVALID_CALL`.
+namespace d3d12_cmdlist
+
+/// Owned D3D12 command allocator stored inside `CmdRuntime.allocators` (`<= 64` bytes).
+@derive(Copy)
+pub struct CommandAllocator {
+    list_type: CommandListType
+    mtl: port_metal4.CommandAllocator
+    open_cmdlist: Option<CmdListId>
+    in_flight_queue: Option<QueueId>
+    in_flight_fence_val: u64
+    in_flight_count: u64
+    epoch: u64
+}
+
+/// Read-only snapshot of a `CommandAllocator`'s state (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct AllocatorInfo {
+    pub list_type: CommandListType
+    pub has_open_cmdlist: bool
+    pub in_flight_count: u64
+    pub in_flight_fence_val: u64
+    pub epoch: u64
+    pub allocated_size: u64
+}
+
+/// `ID3D12Device::CreateCommandAllocator`.
+pub fn CmdRuntime.create_command_allocator(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    list_type: CommandListType,
+) -> AllocatorId needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let mtl = rt.ensure_device(dev)?
+    let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    let handle = alloc.handle()
+    let entry = CommandAllocator {
+        list_type
+        mtl: alloc
+        open_cmdlist: .None
+        in_flight_queue: .None
+        in_flight_fence_val: 0u64
+        in_flight_count: 0u64
+        epoch: 1u64
+    }
+    match (try rt.allocators.insert(move entry)) {
+        .Ok((idx, gen)) => AllocatorId.from_parts(idx, gen)
+        .Err(e) => {
+            port_metal4.release(handle)
+            fail e
+        }
+    }
+}
+
+/// `CreateCommandAllocator` taking a raw `D3D12_COMMAND_LIST_TYPE` integer
+/// (`BUNDLE` returns `E_NOTIMPL`).
+pub fn CmdRuntime.create_command_allocator_raw(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    raw_type: u32,
+) -> AllocatorId needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let ty = CommandListType.from_raw(raw_type)?
+    rt.create_command_allocator(dev, ty)?
+}
+
+/// `ID3D12CommandAllocator::Reset`.
+///
+/// Reaps completed GPU submissions first, then rejects resetting if an open
+/// command list is currently bound or if any submission referencing this
+/// allocator is still executing on the GPU (`DXGI_ERROR_INVALID_CALL`).
+pub fn CmdRuntime.reset_command_allocator(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    id: AllocatorId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let _ = rt.ensure_device(dev)?
+    let _ = rt.reap_completed()
+    let .Some(alloc) = rt.allocators.take(id.index(), id.generation()) else {
+        fail .StaleHandle { kind: "AllocatorId", raw: id.to_raw() }
+    }
+    if alloc.open_cmdlist.is_some() {
+        rt.allocators.put_back(id.index(), move alloc)
+        fail .InvalidCall { message: "cannot reset command allocator while an open command list is recording into it" }
+    }
+    if alloc.in_flight_count > 0u64 {
+        let fval = alloc.in_flight_fence_val
+        rt.allocators.put_back(id.index(), move alloc)
+        fail .InvalidCall { message: "cannot reset command allocator while GPU work (fence $fval) is still in flight" }
+    }
+    alloc.mtl.reset()
+    alloc.in_flight_queue = .None
+    alloc.in_flight_fence_val = 0u64
+    alloc.epoch = wrapping_inc_u64(alloc.epoch)
+    rt.allocators.put_back(id.index(), move alloc)
+}
+
+/// Destroy `AllocatorId`. Rejects destruction while an open command list is
+/// still recording into it. If GPU work is still referencing the allocator,
+/// in-flight submissions hold their own retained `MTL4CommandAllocator` ref so
+/// the Metal object remains alive until GPU completion.
+pub fn CmdRuntime.destroy_command_allocator(
+    mut rt: CmdRuntime,
+    id: AllocatorId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    rt.require_alive()?
+    let _ = rt.reap_completed()
+    let .Some(alloc) = rt.allocators.take(id.index(), id.generation()) else {
+        fail .StaleHandle { kind: "AllocatorId", raw: id.to_raw() }
+    }
+    if alloc.open_cmdlist.is_some() {
+        rt.allocators.put_back(id.index(), move alloc)
+        fail .InvalidCall { message: "cannot destroy command allocator while an open command list is bound to it" }
+    }
+    let mtl_h = alloc.mtl.handle()
+    rt.allocators.put_back(id.index(), move alloc)
+    let _ = rt.allocators.remove(id.index(), id.generation())
+    port_metal4.release(mtl_h)
+}
+
+/// Inspect a live `CommandAllocator`.
+pub fn CmdRuntime.allocator_info(
+    rt: CmdRuntime,
+    id: AllocatorId,
+) -> AllocatorInfo needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    rt.require_alive()?
+    let a = rt.allocators.get_view(id.index(), id.generation(), "AllocatorId")?
+    AllocatorInfo {
+        list_type: a.list_type
+        has_open_cmdlist: a.open_cmdlist.is_some()
+        in_flight_count: a.in_flight_count
+        in_flight_fence_val: a.in_flight_fence_val
+        epoch: a.epoch
+        allocated_size: a.mtl.allocated_size()
+    }
+}
+
+fn CmdRuntime.clear_allocator_open_if_matches(
+    mut rt: CmdRuntime,
+    alloc_id: AllocatorId,
+    cmd_id: CmdListId,
+) {
+    let .Some(alloc) = rt.allocators.take(alloc_id.index(), alloc_id.generation()) else { return }
+    if alloc.open_cmdlist is .Some(bound) && bound == cmd_id {
+        alloc.open_cmdlist = .None
+    }
+    rt.allocators.put_back(alloc_id.index(), move alloc)
+}

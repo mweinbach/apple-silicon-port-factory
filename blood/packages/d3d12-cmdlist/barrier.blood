@@ -1,0 +1,343 @@
+/// D3D12 resource barriers (`Transition`, `Aliasing`, `Uav`) and explicit
+/// Metal 4 stage/visibility synchronization.
+///
+/// Metal 4 does NOT perform automatic intra-encoder hazard tracking. Every
+/// D3D12 barrier translates into conservative Metal 4 `MTLStages` masks and
+/// `MTL4VisibilityOptions`, updating `D3d12Device.transition_resource_state`
+/// (with `ALL_SUBRESOURCES = 0xFFFF_FFFF` and `BEGIN_ONLY` / `END_ONLY` split
+/// barriers) and breaking an open render pass whenever a transition targets
+/// compute/blit stages or a render/depth attachment.
+namespace d3d12_cmdlist
+
+/// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` (`0xFFFF_FFFF`).
+pub const ALL_SUBRESOURCES: u32 = d3d12_resources.RESOURCE_BARRIER_ALL_SUBRESOURCES
+
+/// `D3D12_RESOURCE_BARRIER_FLAGS`.
+pub const BARRIER_FLAG_NONE: u32 = 0x0
+pub const BARRIER_FLAG_BEGIN_ONLY: u32 = 0x1
+pub const BARRIER_FLAG_END_ONLY: u32 = 0x2
+
+/// Valid `MTLStages` on a Metal 4 `MTL4RenderCommandEncoder` in this backend.
+pub const STAGE_MASK_RENDER: u64 = port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT
+/// Valid `MTLStages` on a Metal 4 `MTL4ComputeCommandEncoder` in this backend.
+pub const STAGE_MASK_COMPUTE: u64 = port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT
+/// Union of active graphics, compute, and blit stages.
+pub const STAGE_MASK_ALL: u64 = STAGE_MASK_RENDER | STAGE_MASK_COMPUTE
+
+/// Typed D3D12 `D3D12_RESOURCE_BARRIER` (32 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ResourceBarrier {
+    Transition {
+        resource: d3d12_resources.ResourceId
+        subresource: u32
+        before: u32
+        after: u32
+        flags: u32
+    }
+    Aliasing {
+        before: Option<d3d12_resources.ResourceId>
+        after: Option<d3d12_resources.ResourceId>
+    }
+    Uav {
+        resource: Option<d3d12_resources.ResourceId>
+    }
+}
+
+/// Construct a full-flag `Transition` barrier for a single subresource.
+pub fn ResourceBarrier.transition(
+    resource: d3d12_resources.ResourceId,
+    subresource: u32,
+    before: u32,
+    after: u32,
+) -> ResourceBarrier {
+    .Transition { resource, subresource, before, after, flags: BARRIER_FLAG_NONE }
+}
+
+/// Construct a `Transition` barrier covering `ALL_SUBRESOURCES`.
+pub fn ResourceBarrier.transition_all(
+    resource: d3d12_resources.ResourceId,
+    before: u32,
+    after: u32,
+) -> ResourceBarrier {
+    .Transition { resource, subresource: ALL_SUBRESOURCES, before, after, flags: BARRIER_FLAG_NONE }
+}
+
+/// Construct a `Uav` barrier (`.None` = global UAV barrier across all resources).
+pub fn ResourceBarrier.uav(resource: Option<d3d12_resources.ResourceId>) -> ResourceBarrier {
+    .Uav { resource }
+}
+
+/// Construct an `Aliasing` barrier (either side `.None` = wildcard).
+pub fn ResourceBarrier.aliasing(
+    before: Option<d3d12_resources.ResourceId>,
+    after: Option<d3d12_resources.ResourceId>,
+) -> ResourceBarrier {
+    .Aliasing { before, after }
+}
+
+/// Accumulated Metal 4 barrier mask waiting to be emitted on an encoder (24 bytes).
+@derive(Copy, Eq, Show)
+pub struct PendingBarrier {
+    pub after_stages: u64
+    pub before_stages: u64
+    pub visibility: u32
+    pub needs_render_pass_break: bool
+}
+
+pub fn PendingBarrier.empty() -> PendingBarrier {
+    PendingBarrier {
+        after_stages: 0u64
+        before_stages: 0u64
+        visibility: port_metal4.VISIBILITY_NONE
+        needs_render_pass_break: false
+    }
+}
+
+pub fn PendingBarrier.is_empty(p: PendingBarrier) -> bool {
+    p.after_stages == 0u64 || p.before_stages == 0u64
+}
+
+pub fn PendingBarrier.merge(mut p: PendingBarrier, other: PendingBarrier) {
+    if other.is_empty() && !other.needs_render_pass_break { return }
+    p.after_stages |= other.after_stages
+    p.before_stages |= other.before_stages
+    p.visibility |= other.visibility
+    p.needs_render_pass_break = p.needs_render_pass_break || other.needs_render_pass_break
+}
+
+pub fn PendingBarrier.clear(mut p: PendingBarrier) {
+    p.after_stages = 0u64
+    p.before_stages = 0u64
+    p.visibility = port_metal4.VISIBILITY_NONE
+    p.needs_render_pass_break = false
+}
+
+/// Translate a `D3D12_RESOURCE_STATES` bitmask into conservative Metal 4
+/// `MTLStages` bits.
+pub fn d3d12_state_to_metal_stages(state: u32) -> u64 {
+    if state == d3d12_resources.STATE_COMMON {
+        return STAGE_MASK_ALL
+    }
+    let known_mask: u32 =
+        d3d12_resources.STATE_VERTEX_AND_CONSTANT_BUFFER
+        | d3d12_resources.STATE_INDEX_BUFFER
+        | d3d12_resources.STATE_RENDER_TARGET
+        | d3d12_resources.STATE_UNORDERED_ACCESS
+        | d3d12_resources.STATE_DEPTH_WRITE
+        | d3d12_resources.STATE_DEPTH_READ
+        | d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE
+        | d3d12_resources.STATE_PIXEL_SHADER_RESOURCE
+        | d3d12_resources.STATE_STREAM_OUT
+        | d3d12_resources.STATE_INDIRECT_ARGUMENT
+        | d3d12_resources.STATE_COPY_DEST
+        | d3d12_resources.STATE_COPY_SOURCE
+        | d3d12_resources.STATE_RESOLVE_DEST
+        | d3d12_resources.STATE_RESOLVE_SOURCE
+        | d3d12_resources.STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    if (state & (std.u32.MAX ^ known_mask)) != 0u32 {
+        return STAGE_MASK_ALL
+    }
+    let stages: u64 = 0u64
+    if (state & d3d12_resources.STATE_VERTEX_AND_CONSTANT_BUFFER) != 0u32 {
+        stages |= port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT | port_metal4.STAGE_DISPATCH
+    }
+    if (state & d3d12_resources.STATE_INDEX_BUFFER) != 0u32 {
+        stages |= port_metal4.STAGE_VERTEX
+    }
+    if (state & d3d12_resources.STATE_RENDER_TARGET) != 0u32 {
+        stages |= port_metal4.STAGE_FRAGMENT
+    }
+    if (state & d3d12_resources.STATE_UNORDERED_ACCESS) != 0u32 {
+        stages |= port_metal4.STAGE_DISPATCH | port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT
+    }
+    if (state & (d3d12_resources.STATE_DEPTH_WRITE | d3d12_resources.STATE_DEPTH_READ)) != 0u32 {
+        stages |= port_metal4.STAGE_FRAGMENT
+    }
+    if (state & d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE) != 0u32 {
+        stages |= port_metal4.STAGE_VERTEX | port_metal4.STAGE_DISPATCH
+    }
+    if (state & d3d12_resources.STATE_PIXEL_SHADER_RESOURCE) != 0u32 {
+        stages |= port_metal4.STAGE_FRAGMENT
+    }
+    if (state & d3d12_resources.STATE_STREAM_OUT) != 0u32 {
+        stages |= port_metal4.STAGE_VERTEX
+    }
+    if (state & d3d12_resources.STATE_INDIRECT_ARGUMENT) != 0u32 {
+        stages |= STAGE_MASK_ALL
+    }
+    if (state & (d3d12_resources.STATE_COPY_DEST | d3d12_resources.STATE_COPY_SOURCE)) != 0u32 {
+        stages |= port_metal4.STAGE_BLIT
+    }
+    if (state & (d3d12_resources.STATE_RESOLVE_DEST | d3d12_resources.STATE_RESOLVE_SOURCE)) != 0u32 {
+        stages |= port_metal4.STAGE_FRAGMENT | port_metal4.STAGE_BLIT
+    }
+    if (state & d3d12_resources.STATE_RAYTRACING_ACCELERATION_STRUCTURE) != 0u32 {
+        stages |= STAGE_MASK_ALL
+    }
+    if stages == 0u64 { STAGE_MASK_ALL } else { stages }
+}
+
+priv fn touches_attachment_state(state: u32) -> bool {
+    let att_mask = d3d12_resources.STATE_RENDER_TARGET
+        | d3d12_resources.STATE_DEPTH_WRITE
+        | d3d12_resources.STATE_DEPTH_READ
+    (state & att_mask) != 0u32
+}
+
+/// Validate `barrier` and compute its conservative `PendingBarrier` stage mask.
+pub fn translate_barrier(barrier: ResourceBarrier) -> PendingBarrier fails { CmdError } {
+    match barrier {
+        .Transition { before, after, flags, .. } => {
+            if flags > BARRIER_FLAG_END_ONLY {
+                fail .InvalidArg { message: "invalid D3D12_RESOURCE_BARRIER_FLAGS $flags" }
+            }
+            if before == after && flags == BARRIER_FLAG_NONE {
+                return PendingBarrier.empty()
+            }
+            let after_s = d3d12_state_to_metal_stages(before)
+            let before_s = d3d12_state_to_metal_stages(after)
+            let breaks_rp = ((after_s | before_s) & STAGE_MASK_COMPUTE) != 0u64
+                || touches_attachment_state(before)
+                || touches_attachment_state(after)
+            PendingBarrier {
+                after_stages: after_s
+                before_stages: before_s
+                visibility: port_metal4.VISIBILITY_DEVICE
+                needs_render_pass_break: breaks_rp
+            }
+        }
+        .Aliasing { .. } => PendingBarrier {
+            after_stages: STAGE_MASK_ALL
+            before_stages: STAGE_MASK_ALL
+            visibility: port_metal4.VISIBILITY_DEVICE | port_metal4.VISIBILITY_RESOURCE_ALIAS
+            needs_render_pass_break: true
+        }
+        .Uav { .. } => PendingBarrier {
+            after_stages: port_metal4.STAGE_DISPATCH | STAGE_MASK_RENDER
+            before_stages: port_metal4.STAGE_DISPATCH | STAGE_MASK_RENDER
+            visibility: port_metal4.VISIBILITY_DEVICE
+            needs_render_pass_break: false
+        }
+    }
+}
+
+/// Validate `barrier` against `dev`, update `D3d12Device`'s subresource state
+/// tracker (deferring state mutation on `BEGIN_ONLY` split barriers until
+/// `END_ONLY` while still emitting conservative stage synchronization), and
+/// merge into `pending`.
+pub fn emit_barrier(
+    mut dev: d3d12_resources.D3d12Device,
+    barrier: ResourceBarrier,
+    mut pending: PendingBarrier,
+) fails { CmdError } {
+    let delta = translate_barrier(barrier)?
+    match barrier {
+        .Transition { resource, subresource, before, after, flags } => {
+            if resource.is_null() {
+                fail .InvalidPointer { message: "Transition barrier has null ResourceId" }
+            }
+            if flags == BARRIER_FLAG_BEGIN_ONLY {
+                // Verify the resource and subresource exist without advancing the
+                // tracked state until the matching END_ONLY barrier arrives.
+                let r = try { dev.get_resource(resource)? } catch { e => fail CmdError.from_resource(e) }
+                if subresource != ALL_SUBRESOURCES && subresource >= r.subresource_count() {
+                    fail .OutOfBounds { message: "Transition barrier subresource $subresource out of bounds" }
+                }
+            } else {
+                try {
+                    dev.transition_resource_state(resource, subresource, before, after)?
+                } catch {
+                    e => fail CmdError.from_resource(e)
+                }
+            }
+        }
+        .Aliasing { before, after } => {
+            if before is .Some(rid) && !rid.is_null() {
+                let _ = try { dev.get_resource(rid)? } catch { e => fail CmdError.from_resource(e) }
+            }
+            if after is .Some(rid) && !rid.is_null() {
+                let _ = try { dev.get_resource(rid)? } catch { e => fail CmdError.from_resource(e) }
+            }
+        }
+        .Uav { resource } => {
+            if resource is .Some(rid) && !rid.is_null() {
+                let _ = try { dev.get_resource(rid)? } catch { e => fail CmdError.from_resource(e) }
+            }
+        }
+    }
+    pending.merge(delta)
+}
+
+/// Emit `pending` onto `enc` using stage masks strictly legal for that Metal 4
+/// encoder kind, clearing the satisfied portions of `pending`.
+/// Returns the number of Metal 4 barrier calls emitted.
+pub fn flush_pending_barriers(
+    enc: ActiveEncoder,
+    mut pending: PendingBarrier,
+    enc_has_prior_work: bool,
+) -> u64 needs { port_metal4.Metal4Ffi } {
+    if pending.is_empty() {
+        return 0u64
+    }
+    let vis = if pending.visibility == port_metal4.VISIBILITY_NONE {
+        port_metal4.VISIBILITY_DEVICE
+    } else {
+        pending.visibility
+    }
+    let emitted: u64 = 0u64
+    match enc {
+        .None => return 0u64
+        .Compute(ce) => {
+            let h = ce.handle()
+            let a_c = pending.after_stages & STAGE_MASK_COMPUTE
+            let b_c = pending.before_stages & STAGE_MASK_COMPUTE
+            let a_r = pending.after_stages & STAGE_MASK_RENDER
+            let b_r = pending.before_stages & STAGE_MASK_RENDER
+            if b_c != 0u64 {
+                if enc_has_prior_work && a_c != 0u64 {
+                    port_metal4.encoder_barrier_after_encoder_stages(h, a_c, b_c, vis)
+                    emitted += 1u64
+                }
+                let q_after = if enc_has_prior_work { a_r } else { pending.after_stages & STAGE_MASK_ALL }
+                if q_after != 0u64 {
+                    port_metal4.encoder_barrier_after_queue_stages(h, q_after, b_c, vis)
+                    emitted += 1u64
+                }
+            }
+            // Keep any render-consumer portion pending for the next render encoder
+            // (the compute encoder's closing producer barrier will also publish writes).
+            if b_r != 0u64 {
+                pending.before_stages = b_r
+                pending.after_stages = pending.after_stages & STAGE_MASK_ALL
+                pending.needs_render_pass_break = false
+            } else {
+                pending.clear()
+            }
+        }
+        .Render(re) => {
+            let h = re.handle()
+            let a_r = pending.after_stages & STAGE_MASK_RENDER
+            let b_r = pending.before_stages & STAGE_MASK_RENDER
+            let a_c = pending.after_stages & STAGE_MASK_COMPUTE
+            let b_c = pending.before_stages & STAGE_MASK_COMPUTE
+            if b_r != 0u64 {
+                if enc_has_prior_work && a_r != 0u64 {
+                    port_metal4.encoder_barrier_after_encoder_stages(h, a_r, b_r, vis)
+                    emitted += 1u64
+                }
+                let q_after = if enc_has_prior_work { a_c } else { pending.after_stages & STAGE_MASK_ALL }
+                if q_after != 0u64 {
+                    port_metal4.encoder_barrier_after_queue_stages(h, q_after, b_r, vis)
+                    emitted += 1u64
+                }
+            }
+            if b_c != 0u64 {
+                pending.before_stages = b_c
+                pending.after_stages = pending.after_stages & STAGE_MASK_ALL
+            } else {
+                pending.clear()
+            }
+        }
+    }
+    emitted
+}

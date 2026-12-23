@@ -1,0 +1,585 @@
+/// `ID3D12CommandQueue` backed by `port_metal4.CommandQueue` and a per-queue
+/// `metal_core.sync.SharedEvent` for asynchronous in-flight lifetime tracking.
+///
+/// Before every commit, staged device residency is flushed (`dev.commit_residency`)
+/// and attached alongside the runtime's isolated scratch residency set. Submitted
+/// `MTL4CommandBuffer`s, upload/static-sampler buffers, retained auxiliary handles,
+/// and allocator in-flight tickets stay alive until the GPU signals the
+/// submission's completion ticket. On `CommandQueue.commit` error, retained
+/// handles are released, `dev.mark_device_removed` is called, and
+/// `DXGI_ERROR_DEVICE_REMOVED` is returned honestly.
+namespace d3d12_cmdlist
+
+/// `D3D12_COMMAND_QUEUE_FLAG_NONE`.
+pub const QUEUE_FLAG_NONE: u32 = 0x0
+/// `D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT`.
+pub const QUEUE_FLAG_DISABLE_GPU_TIMEOUT: u32 = 0x1
+
+/// Infinite timeout (milliseconds) forwarded from `d3d12_resources`.
+pub const WAIT_INFINITE_MS: u64 = d3d12_resources.WAIT_INFINITE_MS
+
+@derive(Copy, Eq)
+struct RetainedAllocatorRef {
+    id: AllocatorId
+    mtl: port_metal4.CommandAllocator
+}
+
+/// Retained GPU objects owned by a single submitted `execute_command_lists` batch.
+struct InFlightSubmission {
+    ticket: u64
+    cmd_buffers: Vec<port_metal4.CommandBuffer>
+    allocators: Vec<RetainedAllocatorRef>
+    scratch_buffers: Vec<port_metal4.Buffer>
+    retained_handles: Vec<port_metal4.MtlHandle>
+}
+
+/// Owned D3D12 command queue (non-`Copy`).
+pub struct CommandQueue {
+    list_type: CommandListType
+    flags: u32
+    priority: i32
+    mtl: port_metal4.CommandQueue
+    attached_dev_residency: port_metal4.ResidencySet
+    scratch_attached: bool
+    progress_ev: metal_core.sync.SharedEvent
+    inflight_atomic: port_metal4.AtomicSlot
+    next_ticket: u64
+    submit_count: u64
+    saw_external_wait: bool
+    in_flight: Vec<InFlightSubmission>
+}
+
+/// Read-only snapshot of a `CommandQueue`'s state (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct QueueInfo {
+    pub list_type: CommandListType
+    pub flags: u32
+    pub next_ticket: u64
+    pub completed_ticket: u64
+    pub in_flight_count: u64
+    pub submit_count: u64
+}
+
+fn release_submission_handles(
+    mut rt: CmdRuntime,
+    sub: InFlightSubmission,
+    decrement_allocs: bool,
+) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..sub.cmd_buffers.len() {
+        port_metal4.release(sub.cmd_buffers[i].handle())
+    }
+    for i in 0u64..sub.scratch_buffers.len() {
+        let h = sub.scratch_buffers[i].handle()
+        rt.untrack_scratch_handle(h)
+        port_metal4.release(h)
+    }
+    for i in 0u64..sub.retained_handles.len() {
+        port_metal4.release(sub.retained_handles[i])
+    }
+    for i in 0u64..sub.allocators.len() {
+        let aref = sub.allocators[i]
+        if decrement_allocs {
+            if rt.allocators.take(aref.id.index(), aref.id.generation()) is .Some(alloc) {
+                if alloc.in_flight_count > 0u64 {
+                    alloc.in_flight_count -= 1u64
+                }
+                if alloc.in_flight_count == 0u64 {
+                    alloc.in_flight_queue = .None
+                    alloc.in_flight_fence_val = 0u64
+                }
+                rt.allocators.put_back(aref.id.index(), move alloc)
+            }
+        }
+        port_metal4.release(aref.mtl.handle())
+    }
+}
+
+fn drain_and_wait_queue_for_destroy(q: CommandQueue) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if q.in_flight.is_empty() { return }
+    let target = q.next_ticket
+    let hw = q.progress_ev.ev.signaled_value()
+    let _ = q.progress_ev.record_observed(hw)
+    if hw >= target { return }
+    let timeout = if q.saw_external_wait { DESTROY_EXTERNAL_WAIT_TIMEOUT_MS } else { WAIT_INFINITE_MS }
+    let _ = q.progress_ev.wait_cpu(target, timeout)
+}
+
+fn release_queue_metal_handles(
+    q: CommandQueue,
+    scratch_set: port_metal4.ResidencySet,
+) needs { port_metal4.Metal4Ffi } {
+    if !q.attached_dev_residency.is_null() {
+        q.mtl.remove_residency(q.attached_dev_residency)
+        port_metal4.release(q.attached_dev_residency.handle())
+    }
+    if q.scratch_attached && !scratch_set.is_null() {
+        q.mtl.remove_residency(scratch_set)
+    }
+    let ev = q.progress_ev
+    metal_core.sync.SharedEvent.close(move ev)
+    q.inflight_atomic.free()
+    port_metal4.release(q.mtl.handle())
+}
+
+/// `ID3D12Device::CreateCommandQueue`.
+pub fn CmdRuntime.create_command_queue(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    desc: d3d12_types.CommandQueueDesc,
+    label: str,
+) -> QueueId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if desc.node_mask > 1u32 {
+        fail .InvalidArg { message: "command queue node_mask must be 0 or 1" }
+    }
+    if (desc.flags & (std.u32.MAX ^ QUEUE_FLAG_DISABLE_GPU_TIMEOUT)) != 0u32 {
+        fail .InvalidArg { message: "unknown D3D12_COMMAND_QUEUE_FLAGS bits in ${desc.flags}" }
+    }
+    let list_type = CommandListType.from_raw(desc.list_type)?
+    let mtl = rt.ensure_device(dev)?
+    let lbl = non_empty_label(label, "d3d12-command-queue")
+    let q_mtl = try { port_metal4.CommandQueue.new_labeled(mtl, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    errdefer port_metal4.release(q_mtl.handle())
+    let progress_ev = try {
+        metal_core.sync.SharedEvent.new_on(mtl, 0u64, port_metal4.AtomicSlot.null())?
+    } catch {
+        e => fail err_from_core(e)
+    }
+    let ev_copy = progress_ev
+    let atomic_res = try port_metal4.AtomicSlot.new(0u64)
+    let inflight_atomic = match atomic_res {
+        .Ok(s) => s
+        .Err(e) => {
+            metal_core.sync.SharedEvent.close(move ev_copy)
+            fail err_from_metal(e)
+        }
+    }
+    let res_setup = try {
+        dev.commit_residency()?
+        dev.attach_residency(q_mtl)?
+        dev.core()?.residency.retain()
+    }
+    let dev_res = match res_setup {
+        .Ok(r) => r
+        .Err(e) => {
+            inflight_atomic.free()
+            metal_core.sync.SharedEvent.close(move ev_copy)
+            fail CmdError.from_resource(e)
+        }
+    }
+    let entry = CommandQueue {
+        list_type
+        flags: desc.flags
+        priority: desc.priority
+        mtl: q_mtl
+        attached_dev_residency: dev_res
+        scratch_attached: false
+        progress_ev
+        inflight_atomic
+        next_ticket: 0u64
+        submit_count: 0u64
+        saw_external_wait: false
+        in_flight: []
+    }
+    match (try rt.queues.insert(move entry)) {
+        .Ok((idx, gen)) => QueueId.from_parts(idx, gen)
+        .Err(e) => {
+            q_mtl.remove_residency(dev_res)
+            port_metal4.release(dev_res.handle())
+            inflight_atomic.free()
+            metal_core.sync.SharedEvent.close(move ev_copy)
+            // `errdefer` releases `q_mtl.handle()`.
+            fail e
+        }
+    }
+}
+
+priv fn CmdRuntime.reap_queue_index(
+    mut rt: CmdRuntime,
+    slot_idx: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot_idx >= rt.queues.slots.len() { return 0u64 }
+    let empty_q: Option<CommandQueue> = .None
+    let .Some(q) = std.mem.replace(mut rt.queues.slots[slot_idx].value, move empty_q) else {
+        return 0u64
+    }
+    if q.in_flight.is_empty() {
+        rt.queues.slots[slot_idx].value = .Some(move q)
+        return 0u64
+    }
+    // Read hardware signaledValue directly so callers waking from an external
+    // fence wait never observe a stale cached completion count.
+    let hw = q.progress_ev.ev.signaled_value()
+    let _ = q.progress_ev.record_observed(hw)
+    let empty_subs: Vec<InFlightSubmission> = []
+    let subs = std.mem.replace(mut q.in_flight, move empty_subs)
+    let done: Vec<InFlightSubmission> = []
+    let keep: Vec<InFlightSubmission> = []
+    while (try subs.pop()) is .Ok(s) {
+        if s.ticket <= hw {
+            done.push(move s)
+        } else {
+            keep.push(move s)
+        }
+    }
+    let reaped = done.len()
+    q.in_flight = keep
+    if q.in_flight.is_empty() {
+        q.saw_external_wait = false
+    }
+    rt.queues.slots[slot_idx].value = .Some(move q)
+    while (try done.pop()) is .Ok(s) {
+        release_submission_handles(mut rt, s, true)
+    }
+    reaped
+}
+
+/// Reclaim completed submissions across all live queues, returning the number
+/// of submissions reaped.
+pub fn CmdRuntime.reap_completed(
+    mut rt: CmdRuntime,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if rt.destroyed { return 0u64 }
+    let total: u64 = 0u64
+    let n = rt.queues.slots.len()
+    for i in 0u64..n {
+        total += rt.reap_queue_index(i)
+    }
+    total
+}
+
+priv fn CmdRuntime.abort_retained_batch(
+    mut rt: CmdRuntime,
+    cbs: Vec<port_metal4.CommandBuffer>,
+    allocs: Vec<RetainedAllocatorRef>,
+    scratch: Vec<port_metal4.Buffer>,
+    handles: Vec<port_metal4.MtlHandle>,
+) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..cbs.len() {
+        port_metal4.release(cbs[i].handle())
+    }
+    for i in 0u64..allocs.len() {
+        port_metal4.release(allocs[i].mtl.handle())
+    }
+    for i in 0u64..scratch.len() {
+        let h = scratch[i].handle()
+        rt.untrack_scratch_handle(h)
+        port_metal4.release(h)
+    }
+    for i in 0u64..handles.len() {
+        port_metal4.release(handles[i])
+    }
+}
+
+/// `ID3D12CommandQueue::ExecuteCommandLists`.
+///
+/// Validates every command list (live, closed, not failed, matching queue type,
+/// and backed by an un-reset allocator) before mutating state or committing.
+pub fn CmdRuntime.execute_command_lists(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    lists: [CmdListId],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let _ = rt.ensure_device(dev)?
+    let _ = rt.reap_completed()
+    let (queue_type, cur_ticket) = {
+        let qv = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
+        (qv.list_type, qv.next_ticket)
+    }
+    if lists.is_empty() {
+        try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
+        return
+    }
+    if cur_ticket == std.u64.MAX {
+        fail .Overflow { message: "command queue completion ticket overflow" }
+    }
+
+    // 1. Pre-validate every command list atomically before retaining or committing.
+    let seen_cids: Set<u64> = Set.new()
+    for i in 0u64..lists.len() {
+        let cid = lists[i]
+        if !seen_cids.insert(cid.to_raw()) {
+            fail .InvalidCall { message: "duplicate command list handle in ExecuteCommandLists batch (index $i)" }
+        }
+        let cl = rt.cmdlists.get_view(cid.index(), cid.generation(), "CmdListId")?
+        match cl.status {
+            .Open => fail .InvalidCall { message: "cannot execute an open command list (index $i)" }
+            .Failed => fail .InvalidCall { message: "cannot execute a failed command list (index $i)" }
+            .Closed => {}
+        }
+        if !queue_type.accepts_list(cl.list_type) {
+            fail .InvalidCall {
+                message: "command list type ${std.text.show(cl.list_type)} cannot execute on ${std.text.show(queue_type)} queue"
+            }
+        }
+        if cl.cb.is_null() {
+            fail .InvalidCall { message: "command list $i has no recorded command buffer (never reset after creation)" }
+        }
+        let .Some(aid) = cl.allocator else {
+            fail .InvalidCall { message: "command list $i is not backed by an allocator" }
+        }
+        let alloc = try {
+            rt.allocators.get_view(aid.index(), aid.generation(), "AllocatorId")?
+        } catch {
+            _ => fail .InvalidCall { message: "command list $i allocator was destroyed prior to execution" }
+        }
+        if alloc.epoch != cl.allocator_epoch {
+            fail .InvalidCall { message: "command list $i was invalidated by a subsequent allocator reset" }
+        }
+        if cl.committed {
+            fail .NotImplemented { message: "re-executing an already-committed command list (index $i) without reset_command_list is unsupported on single-commit MTL4CommandBuffer" }
+        }
+    }
+
+    // 2. Commit staged device residency and ensure it is attached to the queue.
+    let dev_res_cur = try {
+        dev.commit_residency()?
+        dev.core()?.residency
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+
+    // 3. Retain command buffers, allocators, upload/static-sampler buffers, and handles.
+    let retained_cbs: Vec<port_metal4.CommandBuffer> = Vec.with_capacity(lists.len())
+    let retained_allocs: Vec<RetainedAllocatorRef> = Vec.with_capacity(lists.len())
+    let retained_scratch: Vec<port_metal4.Buffer> = []
+    let retained_handles: Vec<port_metal4.MtlHandle> = []
+    for i in 0u64..lists.len() {
+        let cid = lists[i]
+        let (cb_h, aid, up_bufs, ss_bufs, aux_handles) = {
+            let cl = rt.cmdlists.get_view(cid.index(), cid.generation(), "CmdListId")?
+            let ups: Vec<port_metal4.Buffer> = Vec.with_capacity(cl.upload_buffers.len())
+            for j in 0u64..cl.upload_buffers.len() {
+                ups.push(cl.upload_buffers[j])
+            }
+            let sss: Vec<port_metal4.Buffer> = Vec.with_capacity(cl.static_sampler_buffers.len())
+            for j in 0u64..cl.static_sampler_buffers.len() {
+                sss.push(cl.static_sampler_buffers[j])
+            }
+            let aux: Vec<port_metal4.MtlHandle> = Vec.with_capacity(cl.retained_handles.len() + 2u64)
+            for j in 0u64..cl.retained_handles.len() {
+                aux.push(cl.retained_handles[j])
+            }
+            if !cl.gfx_arg_table.is_null() {
+                aux.push(cl.gfx_arg_table.handle())
+            }
+            if !cl.cs_arg_table.is_null() {
+                aux.push(cl.cs_arg_table.handle())
+            }
+            let bound_aid = cl.allocator ?? AllocatorId.null()
+            (cl.cb, bound_aid, ups, sss, aux)
+        }
+        let alloc_mtl = match (try rt.allocators.get_view(aid.index(), aid.generation(), "AllocatorId")) {
+            .Ok(a) => a.mtl
+            .Err(e) => {
+                rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+                fail e
+            }
+        }
+        retained_cbs.push(cb_h.retain())
+        retained_allocs.push(RetainedAllocatorRef { id: aid, mtl: alloc_mtl.retain() })
+        for j in 0u64..up_bufs.len() {
+            let b = up_bufs[j]
+            if (try rt.track_scratch_handle(b.handle())) is .Err(e) {
+                rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+                fail e
+            }
+            retained_scratch.push(b.retain())
+        }
+        for j in 0u64..ss_bufs.len() {
+            let b = ss_bufs[j]
+            if (try rt.track_scratch_handle(b.handle())) is .Err(e) {
+                rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+                fail e
+            }
+            retained_scratch.push(b.retain())
+        }
+        for j in 0u64..aux_handles.len() {
+            retained_handles.push(port_metal4.retain(aux_handles[j]))
+        }
+    }
+
+    // 4. Attach residency sets and commit to Metal 4.
+    let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
+        rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+        fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+    }
+    if q.attached_dev_residency.handle().bits() != dev_res_cur.handle().bits() {
+        let attach_res = try dev.attach_residency(q.mtl)
+        if attach_res is .Err(e) {
+            rt.queues.put_back(queue_id.index(), move q)
+            rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+            fail CmdError.from_resource(e)
+        }
+        if !q.attached_dev_residency.is_null() {
+            q.mtl.remove_residency(q.attached_dev_residency)
+            port_metal4.release(q.attached_dev_residency.handle())
+        }
+        q.attached_dev_residency = dev_res_cur.retain()
+    }
+    q.scratch_attached = rt.commit_scratch_residency(q.mtl, q.scratch_attached)
+
+    let _ = q.inflight_atomic.fetch_add(1u64)
+    let commit_res = try q.mtl.commit(retained_cbs.view_of(), q.inflight_atomic, port_metal4.Semaphore.null())
+    if commit_res is .Err(me) {
+        let _ = q.inflight_atomic.fetch_sub(1u64)
+        rt.queues.put_back(queue_id.index(), move q)
+        rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+        dev.mark_device_removed(DXGI_ERROR_DEVICE_REMOVED)
+        fail .DeviceRemoved { message: "MTL4 CommandQueue.commit failed: ${std.text.show(me)}" }
+    }
+
+    // 5. Enqueue completion ticket signal and record in-flight submission.
+    let ticket = q.next_ticket + 1u64
+    q.next_ticket = ticket
+    q.submit_count = wrapping_inc_u64(q.submit_count)
+    q.progress_ev.signal_gpu(q.mtl, ticket)
+    let alloc_ids: Vec<AllocatorId> = Vec.with_capacity(retained_allocs.len())
+    for i in 0u64..retained_allocs.len() {
+        alloc_ids.push(retained_allocs[i].id)
+    }
+    q.in_flight.push(InFlightSubmission {
+        ticket
+        cmd_buffers: retained_cbs
+        allocators: retained_allocs
+        scratch_buffers: retained_scratch
+        retained_handles
+    })
+    rt.queues.put_back(queue_id.index(), move q)
+
+    for i in 0u64..lists.len() {
+        let cid = lists[i]
+        if rt.cmdlists.take(cid.index(), cid.generation()) is .Some(cl) {
+            cl.committed = true
+            rt.cmdlists.put_back(cid.index(), move cl)
+        }
+    }
+    for i in 0u64..alloc_ids.len() {
+        let aid = alloc_ids[i]
+        if rt.allocators.take(aid.index(), aid.generation()) is .Some(alloc) {
+            alloc.in_flight_count += 1u64
+            alloc.in_flight_queue = .Some(queue_id)
+            alloc.in_flight_fence_val = ticket
+            rt.allocators.put_back(aid.index(), move alloc)
+        }
+    }
+}
+
+/// `ID3D12CommandQueue::Signal` (GPU-side).
+pub fn CmdRuntime.queue_signal(
+    rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    fence_id: d3d12_resources.FenceId,
+    value: u64,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    rt.require_alive()?
+    let q_mtl = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?.mtl
+    try {
+        let _ = dev.mtl_device()?
+        dev.get_fence(fence_id)?.signal_gpu(q_mtl, value)?
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+}
+
+/// `ID3D12CommandQueue::Wait` (GPU-side).
+pub fn CmdRuntime.queue_wait(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    fence_id: d3d12_resources.FenceId,
+    value: u64,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    rt.require_alive()?
+    let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
+        fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+    }
+    let res = try {
+        let _ = dev.mtl_device()?
+        dev.get_fence(fence_id)?.wait_gpu(q.mtl, value)?
+    }
+    if res.is_ok() {
+        q.saw_external_wait = true
+    }
+    rt.queues.put_back(queue_id.index(), move q)
+    if res is .Err(e) {
+        fail CmdError.from_resource(e)
+    }
+}
+
+/// Block until all submissions on `queue_id` complete or `timeout_ms` elapses,
+/// then reap completed submissions on that queue.
+pub fn CmdRuntime.queue_wait_idle_ms(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    timeout_ms: u64,
+) -> port_metal4.WaitStatus needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let _ = rt.ensure_device(dev)?
+    let (ev, target) = {
+        let qv = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
+        (qv.progress_ev, qv.next_ticket)
+    }
+    if target == 0u64 {
+        let _ = rt.reap_queue_index(queue_id.index().to_u64())
+        return .Signaled
+    }
+    let done = ev.wait_cpu(target, timeout_ms)
+    let _ = rt.reap_queue_index(queue_id.index().to_u64())
+    if done { .Signaled } else { .TimedOut }
+}
+
+/// Block indefinitely until all submissions on `queue_id` complete and reap them.
+pub fn CmdRuntime.queue_wait_idle(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let _ = rt.queue_wait_idle_ms(dev, queue_id, WAIT_INFINITE_MS)?
+}
+
+/// Drain and destroy `QueueId`, releasing its `SharedEvent`, residency
+/// attachments, and `MTL4CommandQueue`.
+pub fn CmdRuntime.destroy_command_queue(
+    mut rt: CmdRuntime,
+    queue_id: QueueId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    rt.require_alive()?
+    let _ = rt.reap_queue_index(queue_id.index().to_u64())
+    let .Some(q) = rt.queues.remove(queue_id.index(), queue_id.generation()) else {
+        fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+    }
+    drain_and_wait_queue_for_destroy(q)
+    let empty_subs: Vec<InFlightSubmission> = []
+    let subs = std.mem.replace(mut q.in_flight, move empty_subs)
+    let scratch_set = rt.scratch_residency
+    release_queue_metal_handles(q, scratch_set)
+    while (try subs.pop()) is .Ok(s) {
+        release_submission_handles(mut rt, s, true)
+    }
+}
+
+/// Inspect a live `CommandQueue`.
+pub fn CmdRuntime.queue_info(
+    rt: CmdRuntime,
+    queue_id: QueueId,
+) -> QueueInfo needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    rt.require_alive()?
+    let q = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
+    let completed = if q.in_flight.is_empty() {
+        q.next_ticket
+    } else {
+        q.progress_ev.ev.signaled_value()
+    }
+    QueueInfo {
+        list_type: q.list_type
+        flags: q.flags
+        next_ticket: q.next_ticket
+        completed_ticket: completed
+        in_flight_count: q.in_flight.len()
+        submit_count: q.submit_count
+    }
+}

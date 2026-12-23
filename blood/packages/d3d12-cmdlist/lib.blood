@@ -1,0 +1,753 @@
+/// Game-agnostic D3D12 command submission runtime (`CommandQueue`,
+/// `CommandAllocator`, `GraphicsCommandList`) layered over `d3d12_resources`,
+/// `d3d12_pipeline`, `metal_core`, `port_metal4` v2, `d3d12_types`, and
+/// `dxbc_core`.
+///
+/// All command objects live in generational slot tables owned by `CmdRuntime`
+/// (zero new global or TLS slots) and are addressed via compact 8-byte opaque
+/// IDs (`QueueId`, `AllocatorId`, `CmdListId`; `generation == 0` is reserved
+/// invalid and slots retire permanently on `u32.MAX` exhaustion).
+namespace d3d12_cmdlist
+
+/// Public package ABI version.
+pub const ABI_VERSION: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / DXGI / D3D12 HRESULT status codes (mirrored from siblings)
+// ---------------------------------------------------------------------------
+
+pub const S_OK: u32 = d3d12_resources.S_OK
+pub const E_NOTIMPL: u32 = d3d12_resources.E_NOTIMPL
+pub const E_POINTER: u32 = d3d12_resources.E_POINTER
+pub const E_FAIL: u32 = d3d12_resources.E_FAIL
+pub const E_OUTOFMEMORY: u32 = d3d12_resources.E_OUTOFMEMORY
+pub const E_INVALIDARG: u32 = d3d12_resources.E_INVALIDARG
+
+pub const DXGI_ERROR_INVALID_CALL: u32 = d3d12_resources.DXGI_ERROR_INVALID_CALL
+pub const DXGI_ERROR_NOT_FOUND: u32 = d3d12_resources.DXGI_ERROR_NOT_FOUND
+pub const DXGI_ERROR_UNSUPPORTED: u32 = d3d12_resources.DXGI_ERROR_UNSUPPORTED
+pub const DXGI_ERROR_DEVICE_REMOVED: u32 = d3d12_resources.DXGI_ERROR_DEVICE_REMOVED
+pub const DXGI_ERROR_DEVICE_HUNG: u32 = d3d12_resources.DXGI_ERROR_DEVICE_HUNG
+pub const DXGI_ERROR_DEVICE_RESET: u32 = d3d12_resources.DXGI_ERROR_DEVICE_RESET
+pub const DXGI_ERROR_WAS_STILL_DRAWING: u32 = d3d12_resources.DXGI_ERROR_WAS_STILL_DRAWING
+
+// ---------------------------------------------------------------------------
+// Raw `D3D12_COMMAND_LIST_TYPE` values
+// ---------------------------------------------------------------------------
+
+pub const CMD_LIST_TYPE_DIRECT: u32 = 0
+pub const CMD_LIST_TYPE_BUNDLE: u32 = 1
+pub const CMD_LIST_TYPE_COMPUTE: u32 = 2
+pub const CMD_LIST_TYPE_COPY: u32 = 3
+
+/// Supported `D3D12_COMMAND_LIST_TYPE` values. `BUNDLE` (`1`) is rejected
+/// honestly with `CmdError.NotImplemented` (`E_NOTIMPL`).
+@derive(Copy, Eq, Hash, Show)
+pub enum CommandListType {
+    Direct
+    Compute
+    Copy
+}
+
+/// Convert a raw `D3D12_COMMAND_LIST_TYPE` integer (`0`, `2`, `3`).
+/// Rejects `BUNDLE` (`1`) with `E_NOTIMPL` and unknown values with `E_INVALIDARG`.
+pub fn CommandListType.from_raw(raw: u32) -> CommandListType fails { CmdError } {
+    match raw {
+        CMD_LIST_TYPE_DIRECT => .Direct
+        CMD_LIST_TYPE_BUNDLE => fail .NotImplemented { message: "D3D12_COMMAND_LIST_TYPE_BUNDLE (1) is not implemented" }
+        CMD_LIST_TYPE_COMPUTE => .Compute
+        CMD_LIST_TYPE_COPY => .Copy
+        other => fail .InvalidArg { message: "unknown D3D12_COMMAND_LIST_TYPE $other" }
+    }
+}
+
+/// Convert `t` back to its raw `D3D12_COMMAND_LIST_TYPE` numeric code.
+pub fn CommandListType.to_raw(t: CommandListType) -> u32 {
+    match t {
+        .Direct => CMD_LIST_TYPE_DIRECT
+        .Compute => CMD_LIST_TYPE_COMPUTE
+        .Copy => CMD_LIST_TYPE_COPY
+    }
+}
+
+/// Strict D3D12 `ExecuteCommandLists` queue/list type compatibility: every
+/// submitted command list must match the queue's `CommandListType`.
+pub fn CommandListType.accepts_list(queue_type: CommandListType, list_type: CommandListType) -> bool {
+    queue_type == list_type
+}
+
+// ---------------------------------------------------------------------------
+// Typed error & HRESULT mapping
+// ---------------------------------------------------------------------------
+
+/// Typed, recoverable error returned by `d3d12_cmdlist` operations.
+@derive(Eq)
+pub enum CmdError {
+    InvalidArg { message: str }
+    InvalidPointer { message: str }
+    OutOfMemory { message: str }
+    NotImplemented { message: str }
+    Unsupported { message: str }
+    DeviceRemoved { message: str }
+    DeviceHung { message: str }
+    DeviceReset { message: str }
+    WasStillDrawing { message: str }
+    InvalidCall { message: str }
+    NotFound { message: str }
+    StaleHandle { kind: str, raw: u64 }
+    OutOfBounds { message: str }
+    Overflow { message: str }
+    Failed { message: str }
+}
+
+/// Map `e` to its standard D3D12 / DXGI / Win32 `HRESULT` value.
+pub fn CmdError.to_hresult(e: CmdError) -> u32 {
+    match e {
+        .InvalidArg { .. } => E_INVALIDARG
+        .InvalidPointer { .. } => E_POINTER
+        .OutOfMemory { .. } => E_OUTOFMEMORY
+        .NotImplemented { .. } => E_NOTIMPL
+        .Unsupported { .. } => DXGI_ERROR_UNSUPPORTED
+        .DeviceRemoved { .. } => DXGI_ERROR_DEVICE_REMOVED
+        .DeviceHung { .. } => DXGI_ERROR_DEVICE_HUNG
+        .DeviceReset { .. } => DXGI_ERROR_DEVICE_RESET
+        .WasStillDrawing { .. } => DXGI_ERROR_WAS_STILL_DRAWING
+        .InvalidCall { .. } => DXGI_ERROR_INVALID_CALL
+        .NotFound { .. } => DXGI_ERROR_NOT_FOUND
+        .StaleHandle { .. } => E_INVALIDARG
+        .OutOfBounds { .. } => E_INVALIDARG
+        .Overflow { .. } => E_INVALIDARG
+        .Failed { .. } => E_FAIL
+    }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn CmdError.message(e: CmdError) -> str {
+    match e {
+        .InvalidArg { message } => message.clone()
+        .InvalidPointer { message } => message.clone()
+        .OutOfMemory { message } => message.clone()
+        .NotImplemented { message } => message.clone()
+        .Unsupported { message } => message.clone()
+        .DeviceRemoved { message } => message.clone()
+        .DeviceHung { message } => message.clone()
+        .DeviceReset { message } => message.clone()
+        .WasStillDrawing { message } => message.clone()
+        .InvalidCall { message } => message.clone()
+        .NotFound { message } => message.clone()
+        .StaleHandle { kind, raw } => "stale or null $kind handle ($raw)"
+        .OutOfBounds { message } => message.clone()
+        .Overflow { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+impl std.Show for CmdError {
+    fn show(x: CmdError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// Clone `e` (used when recording the first error on an open command list).
+pub fn CmdError.duplicate(e: CmdError) -> CmdError {
+    match e {
+        .InvalidArg { message } => .InvalidArg { message: message.clone() }
+        .InvalidPointer { message } => .InvalidPointer { message: message.clone() }
+        .OutOfMemory { message } => .OutOfMemory { message: message.clone() }
+        .NotImplemented { message } => .NotImplemented { message: message.clone() }
+        .Unsupported { message } => .Unsupported { message: message.clone() }
+        .DeviceRemoved { message } => .DeviceRemoved { message: message.clone() }
+        .DeviceHung { message } => .DeviceHung { message: message.clone() }
+        .DeviceReset { message } => .DeviceReset { message: message.clone() }
+        .WasStillDrawing { message } => .WasStillDrawing { message: message.clone() }
+        .InvalidCall { message } => .InvalidCall { message: message.clone() }
+        .NotFound { message } => .NotFound { message: message.clone() }
+        .StaleHandle { kind, raw } => .StaleHandle { kind: kind.clone(), raw }
+        .OutOfBounds { message } => .OutOfBounds { message: message.clone() }
+        .Overflow { message } => .Overflow { message: message.clone() }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+/// Translate a `d3d12_resources.D3d12Error` while preserving its exact `HRESULT`.
+pub fn CmdError.from_resource(e: d3d12_resources.D3d12Error) -> CmdError {
+    match e {
+        .InvalidArg { message } => .InvalidArg { message: message.clone() }
+        .InvalidPointer { message } => .InvalidPointer { message: message.clone() }
+        .OutOfMemory { message } => .OutOfMemory { message: message.clone() }
+        .NotImplemented { message } => .NotImplemented { message: message.clone() }
+        .Unsupported { message } => .Unsupported { message: message.clone() }
+        .DeviceRemoved { message } => .DeviceRemoved { message: message.clone() }
+        .DeviceHung { message } => .DeviceHung { message: message.clone() }
+        .DeviceReset { message } => .DeviceReset { message: message.clone() }
+        .WasStillDrawing { message } => .WasStillDrawing { message: message.clone() }
+        .InvalidCall { message } => .InvalidCall { message: message.clone() }
+        .NotFound { message } => .NotFound { message: message.clone() }
+        .StaleHandle { kind, raw } => .StaleHandle { kind: kind.clone(), raw }
+        .OutOfBounds { message } => .OutOfBounds { message: message.clone() }
+        .Overflow { message } => .Overflow { message: message.clone() }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+/// Translate a `d3d12_pipeline.PipelineError` while preserving its exact `HRESULT`.
+pub fn CmdError.from_pipeline(e: d3d12_pipeline.PipelineError) -> CmdError {
+    match e.to_hresult() {
+        d3d12_pipeline.HRESULT_E_NOTIMPL => .NotImplemented { message: e.message() }
+        d3d12_pipeline.HRESULT_E_OUTOFMEMORY => .OutOfMemory { message: e.message() }
+        d3d12_pipeline.HRESULT_DXGI_ERROR_UNSUPPORTED => .Unsupported { message: e.message() }
+        d3d12_pipeline.HRESULT_E_INVALIDARG => match e {
+            .OutOfBounds { message } => .OutOfBounds { message: message.clone() }
+            .Overflow { message } => .Overflow { message: message.clone() }
+            _ => .InvalidArg { message: e.message() }
+        }
+        _ => .Failed { message: e.message() }
+    }
+}
+
+fn err_from_metal(e: port_metal4.MetalError) -> CmdError {
+    match e {
+        .Unavailable { message } => .Unsupported { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArg { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "Metal operation out of bounds" }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+fn err_from_metal_alloc(e: port_metal4.MetalError) -> CmdError {
+    match e {
+        .Unavailable { message } => .Unsupported { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArg { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "Metal allocation out of bounds" }
+        .Failed { message } => .OutOfMemory { message: message.clone() }
+    }
+}
+
+fn err_from_core(e: metal_core.CoreError) -> CmdError {
+    match e {
+        .Unavailable { message } => .Unsupported { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArg { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "metal_core operation out of bounds" }
+        _ => .Failed { message: e.message() }
+    }
+}
+
+fn err_from_bytes(e: port_bytes.BytesError, ctx: str) -> CmdError {
+    match e {
+        .Overflow => .Overflow { message: "$ctx: integer overflow" }
+        .OutOfBounds | .UnexpectedEof => .OutOfBounds { message: "$ctx: out of bounds" }
+        .InvalidAlignment => .InvalidArg { message: "$ctx: invalid alignment" }
+        _ => .InvalidArg { message: "$ctx: ${std.text.show(e)}" }
+    }
+}
+
+fn checked_add_u64(a: u64, b: u64, ctx: str) -> u64 fails { CmdError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn checked_mul_u64(a: u64, b: u64, ctx: str) -> u64 fails { CmdError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn checked_add_u32(a: u32, b: u32, ctx: str) -> u32 fails { CmdError } {
+    try { port_bytes.checked_add_u32(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn checked_range_u64(offset: u64, len: u64, total: u64, ctx: str) -> (u64, u64) fails { CmdError } {
+    try { port_bytes.checked_range(offset, len, total)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn align_up_u64(v: u64, align: u64, ctx: str) -> u64 fails { CmdError } {
+    try { port_bytes.align_up_u64(v, align)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn div_ceil_u64(v: u64, d: u64, ctx: str) -> u64 fails { CmdError } {
+    if d == 0 {
+        fail .Overflow { message: "$ctx: division by zero" }
+    }
+    if v == 0 { return 0 }
+    (v - 1) / d + 1
+}
+
+/// Guard against `port_metal4` `setLabel:nil` assertions on empty labels.
+fn non_empty_label(label: str, fallback: str) -> str {
+    if label.is_empty() { fallback.clone() } else { label.clone() }
+}
+
+@overflow(wrap)
+fn wrapping_inc_u64(v: u64) -> u64 {
+    v + 1u64
+}
+
+priv fn pack_id(index: u32, generation: u32) -> u64 {
+    (generation.to_u64() << 32) | index.to_u64()
+}
+
+priv fn unpack_id(raw: u64) -> (u32, u32) {
+    ((raw & 0xFFFF_FFFFu64).to_u32(), (raw >> 32).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Generational opaque IDs (8 bytes each; `generation == 0` is reserved invalid)
+// ---------------------------------------------------------------------------
+
+/// Opaque generational handle to an owned `CommandQueue`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct QueueId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn QueueId.null() -> QueueId { QueueId { index: 0, generation: 0 } }
+pub fn QueueId.is_null(id: QueueId) -> bool { id.generation == 0 }
+pub fn QueueId.is_valid(id: QueueId) -> bool { id.generation != 0 }
+pub fn QueueId.index(id: QueueId) -> u32 { id.index }
+pub fn QueueId.generation(id: QueueId) -> u32 { id.generation }
+pub fn QueueId.to_raw(id: QueueId) -> u64 { pack_id(id.index, id.generation) }
+pub fn QueueId.from_raw(raw: u64) -> QueueId {
+    let (index, generation) = unpack_id(raw)
+    QueueId { index, generation }
+}
+fn QueueId.from_parts(index: u32, generation: u32) -> QueueId { QueueId { index, generation } }
+
+/// Opaque generational handle to an owned `CommandAllocator`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct AllocatorId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn AllocatorId.null() -> AllocatorId { AllocatorId { index: 0, generation: 0 } }
+pub fn AllocatorId.is_null(id: AllocatorId) -> bool { id.generation == 0 }
+pub fn AllocatorId.is_valid(id: AllocatorId) -> bool { id.generation != 0 }
+pub fn AllocatorId.index(id: AllocatorId) -> u32 { id.index }
+pub fn AllocatorId.generation(id: AllocatorId) -> u32 { id.generation }
+pub fn AllocatorId.to_raw(id: AllocatorId) -> u64 { pack_id(id.index, id.generation) }
+pub fn AllocatorId.from_raw(raw: u64) -> AllocatorId {
+    let (index, generation) = unpack_id(raw)
+    AllocatorId { index, generation }
+}
+fn AllocatorId.from_parts(index: u32, generation: u32) -> AllocatorId { AllocatorId { index, generation } }
+
+/// Opaque generational handle to an owned `GraphicsCommandList`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct CmdListId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn CmdListId.null() -> CmdListId { CmdListId { index: 0, generation: 0 } }
+pub fn CmdListId.is_null(id: CmdListId) -> bool { id.generation == 0 }
+pub fn CmdListId.is_valid(id: CmdListId) -> bool { id.generation != 0 }
+pub fn CmdListId.index(id: CmdListId) -> u32 { id.index }
+pub fn CmdListId.generation(id: CmdListId) -> u32 { id.generation }
+pub fn CmdListId.to_raw(id: CmdListId) -> u64 { pack_id(id.index, id.generation) }
+pub fn CmdListId.from_raw(raw: u64) -> CmdListId {
+    let (index, generation) = unpack_id(raw)
+    CmdListId { index, generation }
+}
+fn CmdListId.from_parts(index: u32, generation: u32) -> CmdListId { CmdListId { index, generation } }
+
+// ---------------------------------------------------------------------------
+// Internal generational slot table (permanent retirement on `u32.MAX` wrap)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct Slot<T> {
+    generation: u32
+    value: Option<T>
+}
+
+struct SlotTable<T> {
+    slots: Vec<Slot<T>>
+    free: Vec<u32>
+    live: u64
+    retired: u64
+}
+
+fn SlotTable.new<T>() -> SlotTable<T> {
+    SlotTable { slots: [], free: [], live: 0, retired: 0 }
+}
+
+fn SlotTable.insert<T>(mut t: SlotTable<T>, move val: T) -> (u32, u32) fails { CmdError } {
+    if (try t.free.pop()) is .Ok(idx) {
+        let i = idx.to_u64()
+        let gen = t.slots[i].generation
+        t.slots[i].value = .Some(move val)
+        t.live += 1
+        return (idx, gen)
+    }
+    let len = t.slots.len()
+    if len >= std.u32.MAX.to_u64() {
+        fail .OutOfMemory { message: "command handle table capacity exhausted" }
+    }
+    let idx = len.to_u32()
+    t.slots.push(Slot { generation: 1u32, value: .Some(move val) })
+    t.live += 1
+    (idx, 1u32)
+}
+
+fn SlotTable.contains<T>(t: SlotTable<T>, index: u32, generation: u32) -> bool {
+    if generation == 0u32 { return false }
+    let i = index.to_u64()
+    if i >= t.slots.len() { return false }
+    t.slots[i].generation == generation && t.slots[i].value.is_some()
+}
+
+fn SlotTable.get_view<T>(
+    t: SlotTable<T>,
+    index: u32,
+    generation: u32,
+    kind: str,
+) -> view T from { t } fails { CmdError } {
+    if generation == 0u32 {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    match t.slots[i].value {
+        .Some(v) => v
+        .None => fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+}
+
+fn SlotTable.take<T: std.Storable>(mut t: SlotTable<T>, index: u32, generation: u32) -> Option<T> {
+    if !t.contains(index, generation) { return .None }
+    let empty: Option<T> = .None
+    std.mem.replace(mut t.slots[index.to_u64()].value, move empty)
+}
+
+fn SlotTable.put_back<T>(mut t: SlotTable<T>, index: u32, move val: T) {
+    let i = index.to_u64()
+    if i < t.slots.len() {
+        t.slots[i].value = .Some(move val)
+    }
+}
+
+fn SlotTable.remove<T: std.Storable>(mut t: SlotTable<T>, index: u32, generation: u32) -> Option<T> {
+    if !t.contains(index, generation) { return .None }
+    let i = index.to_u64()
+    let empty: Option<T> = .None
+    let taken = std.mem.replace(mut t.slots[i].value, move empty)
+    let gen = t.slots[i].generation
+    if gen < std.u32.MAX {
+        t.slots[i].generation = gen + 1u32
+        t.free.push(index)
+    } else {
+        // Retire slot permanently instead of wrapping generation back to 1.
+        t.slots[i].generation = 0u32
+        t.retired += 1
+    }
+    t.live -= 1
+    taken
+}
+
+fn SlotTable.drain_all<T: std.Storable>(mut t: SlotTable<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(t.live)
+    for slot in mut t.slots {
+        let empty: Option<T> = .None
+        if std.mem.replace(mut slot.value, move empty) is .Some(v) {
+            out.push(move v)
+        }
+        let gen = slot.generation
+        if gen > 0u32 && gen < std.u32.MAX {
+            slot.generation = gen + 1u32
+        } else if gen == std.u32.MAX {
+            slot.generation = 0u32
+            t.retired += 1
+        }
+    }
+    let empty_free: Vec<u32> = []
+    t.free = empty_free
+    t.live = 0
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lazily compiled utility compute pipelines for `clear_uav_uint` / `clear_uav_float`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct ClearPipelineCache {
+    initialized: bool
+    compiler: port_metal4.Compiler
+    library: port_metal4.Library
+    buf_u32: port_metal4.ComputePipeline
+    buf_u32x4: port_metal4.ComputePipeline
+    tex2d_u32: port_metal4.ComputePipeline
+    tex2d_f32: port_metal4.ComputePipeline
+}
+
+fn ClearPipelineCache.empty() -> ClearPipelineCache {
+    ClearPipelineCache {
+        initialized: false
+        compiler: port_metal4.Compiler.null()
+        library: port_metal4.Library.null()
+        buf_u32: port_metal4.ComputePipeline.null()
+        buf_u32x4: port_metal4.ComputePipeline.null()
+        tex2d_u32: port_metal4.ComputePipeline.null()
+        tex2d_f32: port_metal4.ComputePipeline.null()
+    }
+}
+
+fn ClearPipelineCache.release(mut c: ClearPipelineCache) needs { port_metal4.Metal4Ffi } {
+    if !c.initialized { return }
+    c.initialized = false
+    port_metal4.release(c.tex2d_f32.handle())
+    port_metal4.release(c.tex2d_u32.handle())
+    port_metal4.release(c.buf_u32x4.handle())
+    port_metal4.release(c.buf_u32.handle())
+    port_metal4.release(c.library.handle())
+    port_metal4.release(c.compiler.handle())
+    c.tex2d_f32 = port_metal4.ComputePipeline.null()
+    c.tex2d_u32 = port_metal4.ComputePipeline.null()
+    c.buf_u32x4 = port_metal4.ComputePipeline.null()
+    c.buf_u32 = port_metal4.ComputePipeline.null()
+    c.library = port_metal4.Library.null()
+    c.compiler = port_metal4.Compiler.null()
+}
+
+// ---------------------------------------------------------------------------
+// CmdRuntime
+// ---------------------------------------------------------------------------
+
+/// Live object counts for a `CmdRuntime` (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct CmdRuntimeStats {
+    pub queues: u64
+    pub allocators: u64
+    pub cmdlists: u64
+    pub in_flight_submissions: u64
+    pub scratch_buffers: u64
+    pub destroyed: bool
+}
+
+/// Finite GPU drain timeout used during `destroy()` when a queue observed an
+/// external `queue_wait` that may never be signaled by a test or caller.
+const DESTROY_EXTERNAL_WAIT_TIMEOUT_MS: u64 = 5000
+
+/// Retained entry in `CmdRuntime`'s isolated scratch residency set (upload
+/// buffers and root-signature static sampler tables).
+@derive(Copy, Eq)
+priv struct ScratchRef {
+    handle: port_metal4.MtlHandle
+    refs: u64
+}
+
+/// Owning runtime holding generational tables of `CommandQueue`,
+/// `CommandAllocator`, and `GraphicsCommandList`, plus an isolated scratch
+/// `MTLResidencySet` for transient per-command-list upload buffers and lazily
+/// compiled UAV-clear helper pipelines.
+///
+/// Call `CmdRuntime.destroy` (idempotent) before `D3d12Device.destroy` (also
+/// ARC-safe if called afterwards).
+pub struct CmdRuntime {
+    priv destroyed: bool
+    priv mtl_dev: port_metal4.Device
+    priv scratch_residency: port_metal4.ResidencySet
+    priv scratch_dirty: bool
+    priv scratch_refs: Map<u64, ScratchRef>
+    priv queues: SlotTable<CommandQueue>
+    priv allocators: SlotTable<CommandAllocator>
+    priv cmdlists: SlotTable<GraphicsCommandList>
+    priv clear_cache: ClearPipelineCache
+}
+
+/// Construct an empty `CmdRuntime`.
+pub fn CmdRuntime.new() -> CmdRuntime {
+    CmdRuntime {
+        destroyed: false
+        mtl_dev: port_metal4.Device.null()
+        scratch_residency: port_metal4.ResidencySet.null()
+        scratch_dirty: false
+        scratch_refs: Map.new()
+        queues: SlotTable.new()
+        allocators: SlotTable.new()
+        cmdlists: SlotTable.new()
+        clear_cache: ClearPipelineCache.empty()
+    }
+}
+
+pub fn CmdRuntime.is_destroyed(rt: CmdRuntime) -> bool {
+    rt.destroyed
+}
+
+pub fn CmdRuntime.stats(rt: CmdRuntime) -> CmdRuntimeStats {
+    let inflight: u64 = 0
+    for i in 0u64..rt.queues.slots.len() {
+        if rt.queues.slots[i].value is .Some(q) {
+            inflight += q.in_flight.len()
+        }
+    }
+    CmdRuntimeStats {
+        queues: rt.queues.live
+        allocators: rt.allocators.live
+        cmdlists: rt.cmdlists.live
+        in_flight_submissions: inflight
+        scratch_buffers: rt.scratch_refs.len()
+        destroyed: rt.destroyed
+    }
+}
+
+fn CmdRuntime.require_alive(rt: CmdRuntime) fails { CmdError } {
+    if rt.destroyed {
+        fail .DeviceRemoved { message: "CmdRuntime has been destroyed" }
+    }
+}
+
+fn CmdRuntime.ensure_device(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+) -> port_metal4.Device needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    rt.require_alive()?
+    let mtl = try { dev.mtl_device()? } catch { e => fail CmdError.from_resource(e) }
+    if rt.mtl_dev.is_null() {
+        rt.mtl_dev = mtl.retain()
+        return mtl
+    }
+    if rt.mtl_dev.handle().bits() != mtl.handle().bits() {
+        fail .InvalidArg { message: "CmdRuntime cannot be shared across different MTLDevice instances" }
+    }
+    mtl
+}
+
+/// Refcount-track `h` in the runtime's isolated scratch `MTLResidencySet`.
+fn CmdRuntime.track_scratch_handle(
+    mut rt: CmdRuntime,
+    h: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if h.is_null() { return }
+    let key = h.bits()
+    if rt.scratch_refs.lookup(key) is .Some(cur) {
+        if cur.refs == std.u64.MAX {
+            fail .Overflow { message: "scratch residency refcount overflow" }
+        }
+        rt.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs + 1 })
+        return
+    }
+    if rt.scratch_residency.is_null() {
+        if rt.mtl_dev.is_null() {
+            fail .InvalidCall { message: "scratch residency requested before device binding" }
+        }
+        let set = try { port_metal4.ResidencySet.new(rt.mtl_dev, 16u32, "d3d12-cmd-scratch-residency")? } catch {
+            e => fail err_from_metal_alloc(e)
+        }
+        rt.scratch_residency = set
+    }
+    rt.scratch_residency.add(h)
+    rt.scratch_dirty = true
+    rt.scratch_refs.insert(key, ScratchRef { handle: h, refs: 1 })
+}
+
+/// Decrement refcount for `h` in the scratch residency set; removes when 0.
+fn CmdRuntime.untrack_scratch_handle(
+    mut rt: CmdRuntime,
+    h: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi } {
+    if h.is_null() { return }
+    let key = h.bits()
+    let .Some(cur) = rt.scratch_refs.lookup(key) else { return }
+    if cur.refs > 1 {
+        rt.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs - 1 })
+        return
+    }
+    let _ = rt.scratch_refs.remove(key)
+    if !rt.scratch_residency.is_null() {
+        rt.scratch_residency.remove(cur.handle)
+        rt.scratch_dirty = true
+    }
+}
+
+/// Commit pending scratch residency mutations and attach the set to `q_mtl` if needed.
+fn CmdRuntime.commit_scratch_residency(
+    mut rt: CmdRuntime,
+    q_mtl: port_metal4.CommandQueue,
+    already_attached: bool,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    if rt.scratch_residency.is_null() {
+        return already_attached
+    }
+    if rt.scratch_dirty {
+        rt.scratch_residency.commit()
+        rt.scratch_dirty = false
+    }
+    if !already_attached {
+        q_mtl.add_residency(rt.scratch_residency)
+        return true
+    }
+    true
+}
+
+/// Wait for any in-flight GPU work and release all owned Metal 4 objects.
+/// Safe to call more than once.
+pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if rt.destroyed { return }
+    rt.destroyed = true
+
+    // 1. Drain queues first so in-flight GPU submissions finish before freeing
+    //    command buffers, allocators, upload buffers, and residency sets.
+    let q_list = rt.queues.drain_all()
+    let scratch_set = rt.scratch_residency
+    for i in 0u64..q_list.len() {
+        drain_and_wait_queue_for_destroy(q_list[i])
+    }
+
+    // 2. Release all tracked submissions' scratch refs & handles now that GPU work finished.
+    let drained_subs: Vec<InFlightSubmission> = []
+    for q in mut q_list {
+        let empty_subs: Vec<InFlightSubmission> = []
+        let subs = std.mem.replace(mut q.in_flight, move empty_subs)
+        while (try subs.pop()) is .Ok(sub) {
+            drained_subs.push(move sub)
+        }
+        release_queue_metal_handles(q, scratch_set)
+    }
+    while (try drained_subs.pop()) is .Ok(sub) {
+        release_submission_handles(mut rt, sub, false)
+    }
+
+    // 3. Release all command lists (ending any open encoders/buffers cleanly).
+    let cl_list = rt.cmdlists.drain_all()
+    while (try cl_list.pop()) is .Ok(cl) {
+        release_cmdlist_handles(mut rt, mut cl)
+    }
+
+    // 4. Release all command allocators.
+    let al_list = rt.allocators.drain_all()
+    for i in 0u64..al_list.len() {
+        port_metal4.release(al_list[i].mtl.handle())
+    }
+
+    // 5. Release clear helper pipelines, scratch residency set, and retained device.
+    rt.clear_cache.release()
+    if !rt.scratch_residency.is_null() {
+        let keys = rt.scratch_refs.keys_view()
+        let to_rm: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keys.len())
+        for i in 0u64..keys.len() {
+            if rt.scratch_refs.lookup(keys[i]) is .Some(sr) {
+                to_rm.push(sr.handle)
+            }
+        }
+        let empty_map: Map<u64, ScratchRef> = Map.new()
+        rt.scratch_refs = empty_map
+        for i in 0u64..to_rm.len() {
+            rt.scratch_residency.remove(to_rm[i])
+            rt.scratch_dirty = true
+        }
+        if rt.scratch_dirty {
+            rt.scratch_residency.commit()
+            rt.scratch_dirty = false
+        }
+        port_metal4.release(rt.scratch_residency.handle())
+        rt.scratch_residency = port_metal4.ResidencySet.null()
+    }
+    if !rt.mtl_dev.is_null() {
+        port_metal4.release(rt.mtl_dev.handle())
+        rt.mtl_dev = port_metal4.Device.null()
+    }
+}
