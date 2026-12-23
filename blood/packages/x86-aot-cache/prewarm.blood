@@ -1,0 +1,890 @@
+/// Pure offline x86-64 -> ARM64 AOT prewarm driver.
+///
+/// Discovers executable roots from a parsed PE32+ image (entry point, non-forwarder
+/// exports, `.pdata` `RUNTIME_FUNCTION` ranges, TLS callbacks, and explicit caller VAs)
+/// or from a raw code slice + base VA, performs bounded static BFS CFG closure using
+/// `x86_decode_mini`, compiles supported blocks with `x86_jit.compile_block_outcome`,
+/// honestly records every skipped/unsupported/bailout block, schedules hot blocks using
+/// `aot_format.layout`, packs multi-bank `aot_format.Image` code within `AOT_BANK_SPAN`,
+/// and serializes a validated `.aot` v9 binary.
+///
+/// Performs zero filesystem or `MAP_JIT` operations (`caps: []`, no effects).
+namespace x86_aot_cache
+
+/// Default BFS static CFG closure depth from each root.
+pub const DEFAULT_MAX_CLOSURE_DEPTH: u32 = 128u32
+
+/// Default maximum compiled blocks emitted in one prewarm pass.
+pub const DEFAULT_MAX_BLOCKS: u64 = 65_536u64
+
+/// Default maximum ARM64 host code bytes emitted in one prewarm pass (`128 MiB`).
+pub const DEFAULT_MAX_HOST_CODE_BYTES: u64 = 128u64 << 20
+
+/// Default maximum skipped-block detail records retained in `PrewarmResult.skipped`
+/// (aggregate counters in `PrewarmStats` remain exact regardless of this cap).
+pub const DEFAULT_MAX_SKIPPED_RECORDS: u64 = 4096u64
+
+/// Maximum number of `ip`-sorted blocks scheduled together in one layout chunk.
+priv const LAYOUT_CHUNK_BLOCKS: u64 = 256u64
+
+/// Origin of a discovered seed root.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RootSource {
+    EntryPoint
+    Export
+    Pdata
+    TlsCallback
+    Explicit
+}
+
+/// Configuration for offline prewarming.
+pub struct PrewarmOptions {
+    pub jit: x86_jit.JitOptions
+    pub max_block_bytes: u32
+    pub max_closure_depth: u32
+    pub max_blocks: u64
+    pub max_host_code_bytes: u64
+    pub max_skipped_records: u64
+    pub hash_mode: aot_format.ImageHashMode
+    pub version_salt: u64
+    pub lse2_digest: Option<u64>
+    pub stubs: aot_format.AotStubOffs
+    /// When `true` and `prewarm_code` receives no explicit roots, seed from `base_va`.
+    pub seed_base_if_empty: bool
+    /// When `true`, enqueue `ins.next_ip()` after a cleanly decoded `Next`/`Call`
+    /// instruction that `x86_jit` bailed out on (e.g. `cpuid`), while still recording
+    /// the bailed instruction as skipped. Never guesses past decode failures.
+    pub continue_after_bailout: bool
+    /// When `true`, apply `aot_format.layout` chunk scheduling to improve adjacency.
+    pub schedule_layout: bool
+}
+
+/// Default `PrewarmOptions` (`x86_jit.JitOptions.default()`, `standard_stub_offs()`,
+/// depth `128`, `65_536` max blocks, `schedule_layout: true`, `continue_after_bailout: true`).
+pub fn PrewarmOptions.default() -> PrewarmOptions {
+    PrewarmOptions {
+        jit: x86_jit.JitOptions.default()
+        max_block_bytes: x86_jit.DEFAULT_MAX_BLOCK_BYTES
+        max_closure_depth: DEFAULT_MAX_CLOSURE_DEPTH
+        max_blocks: DEFAULT_MAX_BLOCKS
+        max_host_code_bytes: DEFAULT_MAX_HOST_CODE_BYTES
+        max_skipped_records: DEFAULT_MAX_SKIPPED_RECORDS
+        hash_mode: .Base
+        version_salt: 0u64
+        lse2_digest: .None
+        stubs: standard_stub_offs()
+        seed_base_if_empty: true
+        continue_after_bailout: true
+        schedule_layout: true
+    }
+}
+
+/// Honest reason a candidate basic block was skipped instead of compiled.
+@derive(Copy, Eq, Show)
+pub enum SkipReason {
+    OutsideExecutableRange
+    RvaOutOfRange
+    EmptyBlock
+    Decode(x86_decode_mini.DecodeError)
+    Bailout(x86_jit.BailoutReason)
+    CompileError(x86_jit.JitError)
+    CodeSizeLimitExceeded
+}
+
+/// One skipped block recorded during prewarming.
+@derive(Copy, Eq, Show)
+pub struct SkippedBlock {
+    pub rip: u64
+    pub reason: SkipReason
+}
+
+/// Exact coverage and build telemetry emitted by an offline prewarm pass.
+@derive(Default, Eq, Hash, Show)
+pub struct PrewarmStats {
+    pub roots_discovered: u64 = 0u64
+    pub roots_entry: u64 = 0u64
+    pub roots_export: u64 = 0u64
+    pub roots_pdata: u64 = 0u64
+    pub roots_tls: u64 = 0u64
+    pub roots_explicit: u64 = 0u64
+    pub pdata_functions: u64 = 0u64
+    pub blocks_visited: u64 = 0u64
+    pub blocks_compiled: u64 = 0u64
+    pub blocks_skipped: u64 = 0u64
+    pub skipped_decode: u64 = 0u64
+    pub skipped_bailout: u64 = 0u64
+    pub skipped_out_of_range: u64 = 0u64
+    pub skipped_other: u64 = 0u64
+    pub insns_compiled: u64 = 0u64
+    pub guest_bytes_compiled: u64 = 0u64
+    pub host_code_words: u64 = 0u64
+    pub links_emitted: u64 = 0u64
+    pub scheduled_edges: u64 = 0u64
+    pub stub_banks: u64 = 0u64
+    pub truncated_by_limit: bool = false
+}
+
+/// Output of an offline prewarm pass (both structured `Image` and serialized v9 bytes).
+pub struct PrewarmResult {
+    pub name: str
+    pub key: aot_format.AotKey
+    pub image: aot_format.Image
+    pub bytes: Vec<u8>
+    pub flags: u32
+    pub stats: PrewarmStats
+    pub skipped: Vec<SkippedBlock>
+}
+
+@derive(Copy)
+priv struct CodeSpan {
+    rva_start: u64
+    rva_end: u64
+    data_off: u64
+}
+
+@derive(Copy)
+priv struct SeedRoot {
+    va: u64
+    source: RootSource
+}
+
+@derive(Copy)
+priv struct QueueItem {
+    va: u64
+    depth: u32
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn source_rank(s: RootSource) -> u32 {
+    match s {
+        .EntryPoint => 0u32
+        .Export => 1u32
+        .Pdata => 2u32
+        .TlsCallback => 3u32
+        .Explicit => 4u32
+    }
+}
+
+priv fn validate_prewarm_opts(opts: PrewarmOptions) fails { AotCacheError } {
+    if opts.jit.max_insns == 0u32 || opts.jit.max_words == 0u64 {
+        fail .InvalidOptions { reason: "jit max_insns and max_words must be positive" }
+    }
+    if opts.max_block_bytes == 0u32 {
+        fail .InvalidOptions { reason: "max_block_bytes must be positive" }
+    }
+    if opts.max_host_code_bytes > aot_format.MAX_CODE {
+        fail .InvalidOptions { reason: "max_host_code_bytes exceeds aot_format.MAX_CODE" }
+    }
+    let max_stub_words = aot_format.AOT_STUBS_BYTES / aot_format.CODE_WORD_BYTES
+    for i in 0u64..aot_format.STUB_COUNT {
+        let w = opts.stubs.offsets[i]
+        if w != aot_format.STUB_ABSENT && w.to_u64() >= max_stub_words {
+            fail .InvalidOptions { reason: "stub offset exceeds AOT_STUBS_BYTES" }
+        }
+    }
+}
+
+priv fn find_span_idx(spans: [CodeSpan], rva: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if spans[mid].rva_start <= rva {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let s = spans[lo - 1u64]
+    if rva < s.rva_end {
+        .Some(lo - 1u64)
+    } else {
+        .None
+    }
+}
+
+priv fn is_in_spans(spans: [CodeSpan], base_va: u64, va: u64) -> bool {
+    if va < base_va {
+        return false
+    }
+    let rva = va - base_va
+    if rva > std.u32.MAX.to_u64() {
+        return false
+    }
+    find_span_idx(spans, rva).is_some()
+}
+
+priv fn record_skip(
+    mut stats: PrewarmStats,
+    mut skipped: Vec<SkippedBlock>,
+    max_records: u64,
+    rip: u64,
+    reason: SkipReason,
+) {
+    stats.blocks_skipped += 1u64
+    match reason {
+        .Decode(_) => stats.skipped_decode += 1u64
+        .Bailout(_) => stats.skipped_bailout += 1u64
+        .OutsideExecutableRange | .RvaOutOfRange => stats.skipped_out_of_range += 1u64
+        _ => stats.skipped_other += 1u64
+    }
+    if skipped.len() < max_records {
+        skipped.push(SkippedBlock { rip, reason })
+    }
+}
+
+priv fn decode_slice_block(
+    slice: [u8],
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+) -> Vec<x86_ir.DecodedInsn> fails { x86_decode_mini.DecodeError } {
+    let out: Vec<x86_ir.DecodedInsn> = []
+    let off: u64 = 0u64
+    let rip = entry_rip
+    let total = slice.len()
+    let cap_bytes = std.num.min(total, max_bytes.to_u64())
+    let count: u32 = 0u32
+    while count < max_insns && off < cap_bytes {
+        match (try x86_decode_mini.decode(slice[off..total], rip)) {
+            .Ok(ins) => {
+                let ilen = ins.len.to_u64()
+                if ilen == 0u64 || ilen > cap_bytes - off {
+                    break
+                }
+                let flow = ins.flow
+                let nxt = ins.next_ip()
+                out.push(move ins)
+                count += 1u32
+                off += ilen
+                if flow != .Next || nxt <= rip {
+                    break
+                }
+                rip = nxt
+            }
+            .Err(err) => {
+                if count == 0u32 {
+                    fail err
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn enqueue_if_new(
+    mut visited: Set<u64>,
+    mut queue: Vec<QueueItem>,
+    va: u64,
+    depth: u32,
+) -> bool {
+    if visited.insert(va) {
+        queue.push(QueueItem { va, depth })
+        true
+    } else {
+        false
+    }
+}
+
+priv fn enqueue_successor(
+    spans: [CodeSpan],
+    base_va: u64,
+    target: u64,
+    next_depth: u32,
+    mut visited: Set<u64>,
+    mut queue: Vec<QueueItem>,
+) {
+    if target == 0u64 {
+        return
+    }
+    if is_in_spans(spans, base_va, target) {
+        let _ = enqueue_if_new(mut visited, mut queue, target, next_depth)
+    }
+}
+
+priv fn find_ip_in_order(
+    compiled: [x86_jit.CompiledBlock],
+    order: [(u64, u64)],
+    chunk_lo: u64,
+    chunk_len: u64,
+    target: u64,
+) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = chunk_len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let ip = compiled[order[chunk_lo + mid].1].entry_rip
+        if ip == target {
+            return .Some(mid)
+        } else if ip < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Choose physical emission order for a strictly `ip`-sorted chunk using
+/// `aot_format.layout.schedule` (and falling back to `aot_format.layout.order` over
+/// static `DirectBranch` / `Fallthrough` tail links when blocks use `x86_jit`'s
+/// inline `NOP` chaining slots rather than trailing split `B` words).
+priv fn schedule_chunk_order(
+    compiled: [x86_jit.CompiledBlock],
+    order: [(u64, u64)],
+    chunk_lo: u64,
+    chunk_len: u64,
+) -> Option<(Vec<u64>, u64)> {
+    if chunk_len < 2u64 {
+        return .None
+    }
+    let chunk_blocks: Vec<aot_format.layout.ChunkBlock> = Vec.with_capacity(chunk_len)
+    for i in 0u64..chunk_len {
+        let blk = compiled[order[chunk_lo + i].1]
+        let words_copy: Vec<u32> = Vec.with_capacity(blk.aot_words.len())
+        for w in blk.aot_words {
+            words_copy.push(w)
+        }
+        let links_copy: Vec<aot_format.layout.AotLink> = Vec.with_capacity(blk.links.len())
+        for l in blk.links {
+            links_copy.push(aot_format.layout.AotLink {
+                site: l.word_offset
+                fallback: std.u32.saturating_add(l.word_offset, 1u32)
+                cond: aot_format.NO_COND_OFF
+                target: l.target_rip
+            })
+        }
+        chunk_blocks.push(aot_format.layout.ChunkBlock {
+            ip: blk.entry_rip
+            words: move words_copy
+            main: blk.aot_words.len().to_u32()
+            host_entry: false
+            links: move links_copy
+        })
+    }
+    if aot_format.layout.schedule(chunk_blocks.view_of()) is .Some(res) {
+        return .Some(move res)
+    }
+
+    let edges: Vec<(u64, u64)> = []
+    for src in 0u64..chunk_len {
+        let blk = compiled[order[chunk_lo + src].1]
+        let has_target = false
+        let target: u64 = 0u64
+        for l in blk.links {
+            if l.kind == .DirectBranch || l.kind == .Fallthrough {
+                target = l.target_rip
+                has_target = true
+                break
+            }
+        }
+        if !has_target {
+            continue
+        }
+        if find_ip_in_order(compiled, order, chunk_lo, chunk_len, target) is .Some(dst) && dst != src {
+            edges.push((src, dst))
+        }
+    }
+    if edges.is_empty() {
+        return .None
+    }
+    aot_format.layout.order(chunk_len, edges.view_of())
+}
+
+priv fn pack_image(
+    compiled: [x86_jit.CompiledBlock],
+    stubs: aot_format.AotStubOffs,
+    mut stats: PrewarmStats,
+    schedule_layout: bool,
+) -> aot_format.Image fails { AotCacheError } {
+    let img = aot_format.Image.new()
+    let stub_offs: [u32; 18] = [0u32; 18]
+    for i in 0u64..aot_format.STUB_COUNT {
+        stub_offs[i] = stubs.offsets[i]
+    }
+    img.stubs = aot_format.AotStubOffs.from_array(stub_offs)
+    img.blocks_sorted = true
+
+    let n = compiled.len()
+    if n == 0u64 {
+        stats.stub_banks = img.bank_count()
+        return img
+    }
+
+    // Sort indices by strictly ascending guest `entry_rip` without moving `CompiledBlock`.
+    let order: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push((compiled[i].entry_rip, i))
+    }
+    order.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.0, b.0)
+        if c == .Equal { cmp_u64(a.1, b.1) } else { c }
+    }
+
+    img.blocks.reserve(n)
+    let cur_bank_off: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        // Choose a chunk of up to `LAYOUT_CHUNK_BLOCKS` that fits in one stub bank.
+        let chunk_start = pos
+        let chunk_bytes: u64 = 0u64
+        let bank_used = checked_add_u64_err(
+            aot_format.AOT_STUBS_BYTES,
+            checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
+        )? - cur_bank_off
+        while pos < n && (pos - chunk_start) < LAYOUT_CHUNK_BLOCKS {
+            let blk_bytes = checked_mul_u64_err(
+                compiled[order[pos].1].aot_words.len(),
+                aot_format.CODE_WORD_BYTES,
+            )?
+            let next_chunk = checked_add_u64_err(chunk_bytes, blk_bytes)?
+            let next_bank = checked_add_u64_err(bank_used, next_chunk)?
+            if next_bank > aot_format.AOT_BANK_SPAN {
+                if pos == chunk_start {
+                    // Start a fresh stub bank when even the first block of the chunk overflows.
+                    let new_bank = try {
+                        img.start_new_bank(0u64)?
+                    } catch {
+                        e => fail .Format(e)
+                    }
+                    cur_bank_off = new_bank
+                    bank_used = aot_format.AOT_STUBS_BYTES
+                    if bank_used + blk_bytes > aot_format.AOT_BANK_SPAN {
+                        fail .Format(.InvalidBankLayout)
+                    }
+                } else {
+                    break
+                }
+            }
+            chunk_bytes = checked_add_u64_err(chunk_bytes, blk_bytes)?
+            pos += 1u64
+        }
+
+        let chunk_len = pos - chunk_start
+        let perm_opt: Option<(Vec<u64>, u64)> = if schedule_layout {
+            schedule_chunk_order(compiled, order.view_of(), chunk_start, chunk_len)
+        } else {
+            .None
+        }
+
+        let hot_offs: Vec<u32> = Vec.filled(chunk_len, 0u32)
+        if perm_opt is .Some((perm, extra)) {
+            img.scheduled_edges += extra
+            stats.scheduled_edges += extra
+            for p in 0u64..perm.len() {
+                let bi = perm[p]
+                let blk = compiled[order[chunk_start + bi].1]
+                let off = checked_add_u64_err(
+                    aot_format.AOT_STUBS_BYTES,
+                    checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
+                )?
+                if off > std.u32.MAX.to_u64() {
+                    fail .Format(.Overflow)
+                }
+                hot_offs[bi] = off.to_u32()
+                for w in blk.aot_words {
+                    img.code.push(w)
+                }
+            }
+        } else {
+            for bi in 0u64..chunk_len {
+                let blk = compiled[order[chunk_start + bi].1]
+                let off = checked_add_u64_err(
+                    aot_format.AOT_STUBS_BYTES,
+                    checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
+                )?
+                if off > std.u32.MAX.to_u64() {
+                    fail .Format(.Overflow)
+                }
+                hot_offs[bi] = off.to_u32()
+                for w in blk.aot_words {
+                    img.code.push(w)
+                }
+            }
+        }
+
+        // Shared monotone `cold_off` preserves `Image.block_at_offset` even when hot
+        // blocks inside this chunk were reordered by the layout scheduler.
+        let chunk_end = checked_add_u64_err(
+            aot_format.AOT_STUBS_BYTES,
+            checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
+        )?
+        if chunk_end > std.u32.MAX.to_u64() {
+            fail .Format(.Overflow)
+        }
+        let chunk_end32 = chunk_end.to_u32()
+
+        for bi in 0u64..chunk_len {
+            let blk = compiled[order[chunk_start + bi].1]
+            let code_off = hot_offs[bi]
+            let words_n = blk.aot_words.len().to_u32()
+            if img.links.len() > std.u32.MAX.to_u64() {
+                fail .Format(.Overflow)
+            }
+            let link_lo = img.links.len().to_u32()
+            let link_n: u32 = 0u32
+            for l in blk.links {
+                let woff = l.word_offset
+                if woff.to_u64() + 1u64 >= blk.aot_words.len() {
+                    fail .Format(.InvalidLink)
+                }
+                let site_off = code_off + woff * 4u32
+                let fallback_off = code_off + (woff + 1u32) * 4u32
+                img.links.push(aot_format.LinkEnt {
+                    site_off
+                    fallback_off
+                    cond_off: aot_format.NO_COND_OFF
+                    target: l.target_rip
+                })
+                link_n += 1u32
+            }
+            stats.links_emitted += link_n.to_u64()
+            img.blocks.push(aot_format.BlockEnt {
+                ip: blk.entry_rip
+                code_off
+                cold_off: chunk_end32
+                words: words_n
+                main: words_n
+                guest: blk.guest_bytes
+                host_entry: false
+                link_lo
+                link_n
+                reloc_lo: 0u32
+                reloc_n: 0u32
+                assume_lo: 0u32
+                assume_n: 0u32
+            })
+        }
+    }
+
+    img.code_words_len = img.code.len()
+    stats.host_code_words = img.code.len()
+    stats.stub_banks = img.bank_count()
+    try {
+        img.validate()?
+    } catch {
+        e => fail .Format(e)
+    }
+    img
+}
+
+priv fn prewarm_spans(
+    name: str,
+    key: aot_format.AotKey,
+    data: [u8],
+    base_va: u64,
+    spans: [CodeSpan],
+    mut seeds: Vec<SeedRoot>,
+    pdata_functions: u64,
+    opts: PrewarmOptions,
+) -> PrewarmResult fails { AotCacheError } {
+    validate_name_component(name)?
+    validate_prewarm_opts(opts)?
+
+    // Deterministic root ordering: ascending VA, then deterministic source priority.
+    seeds.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.va, b.va)
+        if c == .Equal {
+            let ra = source_rank(a.source)
+            let rb = source_rank(b.source)
+            if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+        } else {
+            c
+        }
+    }
+
+    let stats = PrewarmStats { pdata_functions }
+    let skipped: Vec<SkippedBlock> = []
+    let visited: Set<u64> = Set.new()
+    let queue: Vec<QueueItem> = []
+
+    for i in 0u64..seeds.len() {
+        let s = seeds[i]
+        if enqueue_if_new(mut visited, mut queue, s.va, 0u32) {
+            stats.roots_discovered += 1u64
+            match s.source {
+                .EntryPoint => stats.roots_entry += 1u64
+                .Export => stats.roots_export += 1u64
+                .Pdata => stats.roots_pdata += 1u64
+                .TlsCallback => stats.roots_tls += 1u64
+                .Explicit => stats.roots_explicit += 1u64
+            }
+        }
+    }
+
+    let compiled: Vec<x86_jit.CompiledBlock> = []
+    let emitted_code_bytes: u64 = 0u64
+    let head: u64 = 0u64
+
+    while head < queue.len() {
+        let item = queue[head]
+        head += 1u64
+        if compiled.len() >= opts.max_blocks {
+            stats.truncated_by_limit = true
+            break
+        }
+        stats.blocks_visited += 1u64
+        let va = item.va
+        if va < base_va || (va - base_va) > std.u32.MAX.to_u64() {
+            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .RvaOutOfRange)
+            continue
+        }
+        let rva = va - base_va
+        let .Some(si) = find_span_idx(spans, rva) else {
+            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .OutsideExecutableRange)
+            continue
+        }
+        let sp = spans[si]
+        let slice_start = sp.data_off + (rva - sp.rva_start)
+        let slice_end = sp.data_off + (sp.rva_end - sp.rva_start)
+        if slice_start >= slice_end || slice_end > data.len() {
+            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .OutsideExecutableRange)
+            continue
+        }
+        let slice = data[slice_start..slice_end]
+
+        let insns = match (try decode_slice_block(slice, va, opts.jit.max_insns, opts.max_block_bytes)) {
+            .Ok(v) => move v
+            .Err(de) => {
+                record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .Decode(de))
+                continue
+            }
+        }
+        if insns.is_empty() {
+            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .EmptyBlock)
+            continue
+        }
+
+        let first_flow = insns[0u64].flow
+        let first_next = insns[0u64].next_ip()
+        let first_ip = insns[0u64].ip
+        let first_call_target: u64 = if first_flow == .Call && insns[0u64].op_count >= 1u8 {
+            let op0 = insns[0u64].op(0u8)
+            if op0.kind == .NearBranch || op0.kind == .Imm { op0.imm } else { 0u64 }
+        } else {
+            0u64
+        }
+
+        match (try x86_jit.compile_block_outcome(insns.view_of(), opts.jit)) {
+            .Err(je) => {
+                record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .CompileError(je))
+                continue
+            }
+            .Ok(.Bailout { at_rip, reason }) => {
+                record_skip(mut stats, mut skipped, opts.max_skipped_records, at_rip, .Bailout(reason))
+                if opts.continue_after_bailout && item.depth < opts.max_closure_depth {
+                    let nd = item.depth + 1u32
+                    if (first_flow == .Next || first_flow == .Call) && first_next > first_ip {
+                        enqueue_successor(spans, base_va, first_next, nd, mut visited, mut queue)
+                    }
+                    if first_call_target != 0u64 {
+                        enqueue_successor(spans, base_va, first_call_target, nd, mut visited, mut queue)
+                    }
+                }
+                continue
+            }
+            .Ok(.Compiled(block)) => {
+                let blk_bytes = block.aot_words.len() * aot_format.CODE_WORD_BYTES
+                if blk_bytes > opts.max_host_code_bytes - emitted_code_bytes {
+                    record_skip(
+                        mut stats,
+                        mut skipped,
+                        opts.max_skipped_records,
+                        va,
+                        .CodeSizeLimitExceeded,
+                    )
+                    stats.truncated_by_limit = true
+                    continue
+                }
+                emitted_code_bytes += blk_bytes
+                stats.blocks_compiled += 1u64
+                stats.insns_compiled += block.insn_count.to_u64()
+                stats.guest_bytes_compiled += block.guest_bytes.to_u64()
+
+                if item.depth < opts.max_closure_depth {
+                    let nd = item.depth + 1u32
+                    match block.exit_reason {
+                        .Fallthrough => {
+                            enqueue_successor(spans, base_va, block.next_rip, nd, mut visited, mut queue)
+                        }
+                        .DirectBranch => {
+                            enqueue_successor(spans, base_va, block.branch_target, nd, mut visited, mut queue)
+                        }
+                        .CondBranch => {
+                            enqueue_successor(spans, base_va, block.next_rip, nd, mut visited, mut queue)
+                            enqueue_successor(spans, base_va, block.branch_target, nd, mut visited, mut queue)
+                        }
+                        .Call => {
+                            enqueue_successor(spans, base_va, block.next_rip, nd, mut visited, mut queue)
+                            enqueue_successor(spans, base_va, block.branch_target, nd, mut visited, mut queue)
+                        }
+                        _ => {}
+                    }
+                }
+                compiled.push(move block)
+            }
+        }
+    }
+
+    let image = pack_image(compiled.view_of(), opts.stubs, mut stats, opts.schedule_layout)?
+    let flags = 0u32
+    let bytes = try {
+        aot_format.encode(name, key, image, flags)?
+    } catch {
+        e => fail .Format(e)
+    }
+    PrewarmResult {
+        name: name.clone()
+        key
+        image: move image
+        bytes: move bytes
+        flags
+        stats
+        skipped: move skipped
+    }
+}
+
+/// Offline-prewarm a raw x86-64 code slice mapped at `base_va` into a `.aot` v9 image.
+pub fn prewarm_code(
+    name: str,
+    code: [u8],
+    base_va: u64,
+    roots: [u64],
+    opts: PrewarmOptions,
+) -> PrewarmResult fails { AotCacheError } {
+    let key = module_key_for_code(code, base_va, opts.jit, opts.version_salt)
+    let spans: Vec<CodeSpan> = []
+    if !code.is_empty() {
+        let len = std.num.min(code.len(), std.u32.MAX.to_u64() + 1u64)
+        spans.push(CodeSpan { rva_start: 0u64, rva_end: len, data_off: 0u64 })
+    }
+    let seeds: Vec<SeedRoot> = Vec.with_capacity(roots.len() + 1u64)
+    for r in roots {
+        seeds.push(SeedRoot { va: r, source: .Explicit })
+    }
+    if seeds.is_empty() && opts.seed_base_if_empty && !code.is_empty() {
+        seeds.push(SeedRoot { va: base_va, source: .Explicit })
+    }
+    prewarm_spans(name, key, code, base_va, spans.view_of(), mut seeds, 0u64, opts)?
+}
+
+priv fn build_pe_exec_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
+    let spans: Vec<CodeSpan> = []
+    let data_len = pe.data().len()
+    let is_file = pe.layout() == .File
+    for i in 0u64..pe.sections.len() {
+        let sec = pe.sections[i]
+        if !sec.is_exec() {
+            continue
+        }
+        let rva = sec.rva.to_u64()
+        let span_len = if is_file {
+            std.num.min(sec.mem_size(), sec.raw_size).to_u64()
+        } else {
+            sec.mem_size().to_u64()
+        }
+        let data_off = if is_file { sec.raw_offset.to_u64() } else { rva }
+        if span_len == 0u64 || data_off >= data_len {
+            continue
+        }
+        let avail = std.num.min(span_len, data_len - data_off)
+        let rva_end = std.u64.saturating_add(rva, avail)
+        if rva_end > rva {
+            spans.push(CodeSpan { rva_start: rva, rva_end, data_off })
+        }
+    }
+    spans.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.rva_start, b.rva_start)
+        if c == .Equal { cmp_u64(a.rva_end, b.rva_end) } else { c }
+    }
+    spans
+}
+
+priv fn push_rva_seed(mut seeds: Vec<SeedRoot>, base_va: u64, rva: u32, source: RootSource) {
+    if rva == 0u32 {
+        return
+    }
+    if (try port_bytes.checked_add_u64(base_va, rva.to_u64())) is .Ok(va) {
+        seeds.push(SeedRoot { va, source })
+    }
+}
+
+/// Offline-prewarm a parsed PE32+ image (file or mapped layout) into a `.aot` v9 image.
+/// Discovers roots from `headers.entry_rva`, non-forwarder exports, `.pdata`
+/// `RUNTIME_FUNCTION` entries, TLS callbacks, and `extra_roots`.
+pub fn prewarm_pe(
+    name: str,
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    extra_roots: [u64],
+    opts: PrewarmOptions,
+) -> PrewarmResult fails { AotCacheError } {
+    let base_va = mapped_base ?? pe.headers.image_base
+    let key = module_key_for_pe(pe, mapped_base, opts.jit, opts.hash_mode, opts.version_salt, opts.lse2_digest)
+    let spans = build_pe_exec_spans(pe)
+    let seeds: Vec<SeedRoot> = []
+
+    push_rva_seed(mut seeds, base_va, pe.headers.entry_rva, .EntryPoint)
+
+    let exports = try {
+        pe.exports()?
+    } catch {
+        e => fail .Pe(e)
+    }
+    for i in 0u64..exports.entries.len() {
+        if exports.entries[i].target is .Rva(rva) {
+            push_rva_seed(mut seeds, base_va, rva, .Export)
+        }
+    }
+
+    let rfs = try {
+        pe.runtime_functions()?
+    } catch {
+        e => fail .Pe(e)
+    }
+    for i in 0u64..rfs.len() {
+        let rf = rfs[i]
+        if rf.begin_rva != 0u32 && rf.end_rva > rf.begin_rva {
+            push_rva_seed(mut seeds, base_va, rf.begin_rva, .Pdata)
+        }
+    }
+
+    let tls_cbs = try {
+        pe.tls_callback_rvas()?
+    } catch {
+        e => fail .Pe(e)
+    }
+    for rva in tls_cbs {
+        push_rva_seed(mut seeds, base_va, rva, .TlsCallback)
+    }
+
+    for va in extra_roots {
+        seeds.push(SeedRoot { va, source: .Explicit })
+    }
+
+    prewarm_spans(name, key, pe.data(), base_va, spans.view_of(), mut seeds, rfs.len(), opts)?
+}
+
+/// Parse raw PE32+ bytes in `layout` and run `prewarm_pe`.
+pub fn prewarm_pe_bytes(
+    name: str,
+    pe_bytes: [u8],
+    layout: pe_image.Layout,
+    mapped_base: Option<u64>,
+    extra_roots: [u64],
+    opts: PrewarmOptions,
+) -> PrewarmResult fails { AotCacheError } {
+    let pe = try {
+        pe_image.Pe.parse_with_layout(pe_bytes, layout)?
+    } catch {
+        e => fail .Pe(e)
+    }
+    prewarm_pe(name, pe, mapped_base, extra_roots, opts)?
+}

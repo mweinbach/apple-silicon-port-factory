@@ -1,0 +1,368 @@
+/// Persistent `.aot` disk cache, offline prewarm driver, and strict W^X ARM64 loader.
+///
+/// - `lib.blood`: shared constants, `AotCacheError`, deterministic `AotKey` / codegen-hash
+///   builders, and canonical shared-stub offset layout.
+/// - `store.blood`: path-traversal-safe `<dir>/<name>-<id>.aot` disk store, `PORT_AOT_DIR`
+///   environment resolution, bounded nofollow reads with symlink rejection, and atomic saves.
+/// - `prewarm.blood`: pure offline PE32+ and raw-code discovery, `x86_decode_mini` decoding,
+///   `x86_jit` block compilation, honest skip reporting, `aot_format.layout` scheduling,
+///   and v9 `.aot` serialization.
+/// - `loader.blood`: strict W^X executable mapping via `x86_exec.JitArena` + `with_writable`,
+///   range-checked internal branch & external stub patching (`±128 MiB`), relocation binding,
+///   `LoadedAot.lookup`, execution helpers, and idempotent `LoadedAot.destroy`.
+namespace x86_aot_cache
+
+/// Package ABI/contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Internal cache schema version mixed into every computed `codegen_hash`.
+pub const CACHE_SCHEMA_VERSION: u64 = 1u64
+
+/// Environment variable overriding the primary writable `.aot` cache directory.
+pub const ENV_AOT_DIR: str = "PORT_AOT_DIR"
+
+/// Environment variable specifying an optional read-only fallback `.aot` cache directory.
+pub const ENV_AOT_FALLBACK_DIR: str = "PORT_AOT_FALLBACK_DIR"
+
+/// Default subdirectory beneath `$HOME` used when `PORT_AOT_DIR` is unset or empty.
+pub const DEFAULT_CACHE_SUBDIR: str = "Library/Caches/port-factory/aot"
+
+/// Minimum supported `.aot` binary format version accepted on load.
+pub const MIN_SUPPORTED_VERSION: u32 = aot_format.FORMAT_VERSION_V5
+
+/// Current `.aot` binary format version emitted by `prewarm`.
+pub const EMITTED_VERSION: u32 = aot_format.FORMAT_VERSION
+
+/// Default per-file bounded read/write limit (`256 MiB`).
+pub const DEFAULT_MAX_AOT_BYTES: u64 = 256u64 << 20
+
+/// Maximum length in bytes of a validated module cache name component.
+pub const MAX_MODULE_NAME_BYTES: u64 = 128u64
+
+/// Number of 32-bit ARM64 instruction words reserved per stub in `standard_stub_offs()`
+/// (8 words = 32 bytes; holds a 5-word `mov_imm` + `br x16` far trampoline with headroom).
+pub const STUB_SLOT_WORDS: u32 = 8u32
+
+/// ARM64 `BRK #0xA07` trap word written into unused/unbound stub-bank words.
+pub const ARM64_BRK_UNBOUND: u32 = 0xD421_40E0u32
+
+/// Maximum negative signed displacement (bytes) for ARM64 `B`/`BL` (`-128 MiB`).
+pub const ARM64_BRANCH_MIN_OFF: i64 = -(128i64 << 20)
+
+/// Maximum positive signed displacement (bytes) for ARM64 `B`/`BL` (`+128 MiB - 4`).
+pub const ARM64_BRANCH_MAX_OFF: i64 = (128i64 << 20) - 4i64
+
+// Domain-separation constants for deterministic hashing (distinct from `aot_format`).
+priv const RAW_CODE_HASH_DOMAIN: u64 = 0x5241_5743_4F44_4531u64 // "RAWCODE1"
+priv const PE_FILE_HASH_DOMAIN: u64 = 0x5045_4649_4C45_3031u64  // "PEFILE01"
+priv const PE_META_KNOB_DOMAIN: u64 = 0x5045_4D45_5441_3031u64  // "PEMETA01"
+priv const TARGET_ABI_TAG: [u8; 22] = b"x86_64->aarch64-darwin"
+
+/// Typed, recoverable failure returned across `store`, `prewarm`, and `loader`.
+@derive(Eq)
+pub enum AotCacheError {
+    NotFound { path: str }
+    NoCacheDir
+    PathTraversal { value: str, reason: str }
+    SymlinkRejected { path: str }
+    NotRegularFile { path: str }
+    NotDirectory { path: str }
+    FileTooLarge { path: str, actual: u64, limit: u64 }
+    KeyMismatch { path: str, reason: str }
+    InvalidOptions { reason: str }
+    Format(aot_format.AotError)
+    Pe(pe_image.PeError)
+    Jit(x86_jit.JitError)
+    Exec(x86_exec.ExecError)
+    Mem(port_guest_mem.MemError)
+    Io { path: str, kind: std.sys.IoKind, action: str }
+    MissingCodeWords
+    DuplicateBlock { ip: u64 }
+    EmptyBlockCode { ip: u64 }
+    InvalidLinkTarget { target_ip: u64, offset: u32, block_bytes: u32 }
+    InvalidLinkInstruction { site_off: u32, word: u32 }
+    BranchOutOfRange { from: u64, to: u64 }
+    MisalignedAddress { addr: u64 }
+    AddressOverflow
+    UnboundStub { index: u64 }
+    StubOverlap { index: u64, word_off: u32 }
+    UnsupportedRelocKind { kind: u8, slot_off: u32 }
+    UnresolvedReloc { kind: u8, va: u64, slot_off: u32 }
+    Destroyed
+    BlockNotFound { rip: u64 }
+}
+
+/// Format `std.sys.IoKind` as a short diagnostic string.
+pub fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid input"
+        .Other { code } => "os error $code"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected eof"
+        .WouldBlock => "would block"
+    }
+}
+
+/// Render a human-readable diagnostic description for `err`.
+pub fn AotCacheError.message(err: AotCacheError) -> str {
+    match err {
+        .NotFound { path } => "cache entry not found: $path"
+        .NoCacheDir => "no AOT cache directory configured ($ENV_AOT_DIR and HOME are unset)"
+        .PathTraversal { value, reason } => "invalid cache path component '$value': $reason"
+        .SymlinkRejected { path } => "symlink rejected: $path"
+        .NotRegularFile { path } => "expected regular file: $path"
+        .NotDirectory { path } => "expected directory: $path"
+        .FileTooLarge { path, actual, limit } => "file '$path' size $actual exceeds limit $limit"
+        .KeyMismatch { path, reason } => "cache key mismatch for '$path': $reason"
+        .InvalidOptions { reason } => "invalid options: $reason"
+        .Format(e) => "aot format error: ${std.text.show(e)}"
+        .Pe(e) => "pe image error: ${std.text.show(e)}"
+        .Jit(e) => "x86 jit error: ${x86_jit.JitError.to_string(e)}"
+        .Exec(e) => "x86 exec error: ${x86_exec.ExecError.to_string(e)}"
+        .Mem(e) => "guest memory error: ${std.text.show(e)}"
+        .Io { path, kind, action } => "$action '$path': ${io_kind_label(kind)}"
+        .MissingCodeWords => "image code words were released before loading"
+        .DuplicateBlock { ip } => "duplicate block entry for guest RIP $ip"
+        .EmptyBlockCode { ip } => "block at guest RIP $ip has zero hot words"
+        .InvalidLinkTarget { target_ip, offset, block_bytes } => {
+            "link target $target_ip entry offset $offset exceeds block size $block_bytes"
+        }
+        .InvalidLinkInstruction { site_off, word } => {
+            "unexpected ARM64 instruction $word at link site offset $site_off"
+        }
+        .BranchOutOfRange { from, to } => "ARM64 branch from $from to $to exceeds reach"
+        .MisalignedAddress { addr } => "misaligned ARM64 address $addr"
+        .AddressOverflow => "address calculation overflow"
+        .UnboundStub { index } => "required shared stub $index is unbound"
+        .StubOverlap { index, word_off } => "shared stub $index overlaps or overflows at word $word_off"
+        .UnsupportedRelocKind { kind, slot_off } => {
+            "unsupported relocation kind $kind at offset $slot_off"
+        }
+        .UnresolvedReloc { kind, va, slot_off } => {
+            "unresolved relocation kind $kind for VA $va at offset $slot_off"
+        }
+        .Destroyed => "loaded AOT image has already been destroyed"
+        .BlockNotFound { rip } => "no compiled AOT block at guest RIP $rip"
+    }
+}
+
+impl std.Show for AotCacheError {
+    fn show(x: AotCacheError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// Build the canonical 18-entry stub-offset table (`0, 8, 16, ..., 136` words),
+/// allocating `STUB_SLOT_WORDS` (32 bytes) per shared stub inside each `4096`-byte bank.
+pub fn standard_stub_offs() -> aot_format.AotStubOffs {
+    let offs: [u32; 18] = [0u32; 18]
+    for i in 0u64..aot_format.STUB_COUNT {
+        offs[i] = i.to_u32() * STUB_SLOT_WORDS
+    }
+    aot_format.AotStubOffs.from_array(offs)
+}
+
+priv fn hash_mode_tag(mode: aot_format.ImageHashMode) -> u64 {
+    match mode {
+        .Base => 0u64
+        .Regions => 1u64
+        .RegionsAndRam => 2u64
+    }
+}
+
+/// Compute a deterministic 64-bit `codegen_hash` binding `aot_format.AOT_CODEGEN_VERSION`,
+/// `aot_format.FORMAT_VERSION`, target ISA/ABI tag, `CACHE_SCHEMA_VERSION`,
+/// `x86_jit.ABI_VERSION`, `x86_cpu.CPU_SIZE_BYTES`, `jit_opts`, and caller `version_salt`.
+pub fn compute_codegen_hash(jit_opts: x86_jit.JitOptions, version_salt: u64) -> u64 {
+    let h = aot_format.codegen_hasher()
+    h.bytes(TARGET_ABI_TAG)
+    h.word(CACHE_SCHEMA_VERSION)
+    h.word(ABI_VERSION.to_u64())
+    h.word(x86_jit.ABI_VERSION.to_u64())
+    h.word(if jit_opts.tso { 1u64 } else { 0u64 })
+    h.word(if jit_opts.track_last_bits { 1u64 } else { 0u64 })
+    h.word(if jit_opts.exact_nan { 1u64 } else { 0u64 })
+    h.word(if jit_opts.emit_chain_slots { 1u64 } else { 0u64 })
+    h.word(version_salt)
+    aot_format.finish_codegen_hash(h, x86_cpu.CPU_SIZE_BYTES, jit_opts.max_insns.to_u64())
+}
+
+/// Encode `JitOptions` and hash-mode bits into the lower 8 bits of `AotKey.knobs`
+/// (leaving bits `[63:39]` clear for `aot_format.mix_lse2_digest`).
+pub fn encode_jit_knobs(
+    jit_opts: x86_jit.JitOptions,
+    mode: aot_format.ImageHashMode,
+    is_file_layout: bool,
+) -> u64 {
+    let k: u64 = 0u64
+    if jit_opts.tso { k |= 1u64 << 0 }
+    if jit_opts.track_last_bits { k |= 1u64 << 1 }
+    if jit_opts.exact_nan { k |= 1u64 << 2 }
+    if jit_opts.emit_chain_slots { k |= 1u64 << 3 }
+    k |= (hash_mode_tag(mode) & 3u64) << 4
+    if is_file_layout { k |= 1u64 << 6 }
+    k
+}
+
+/// Compute a deterministic `AotKey.knobs` word for a PE32+ module, mixing PE header
+/// metadata (`entry_rva`, `characteristics`, `dll_characteristics`, `size_of_image`,
+/// `max_insns`) into bits `[38:8]` and the optional LSE2 digest into bits `[63:39]`.
+pub fn encode_pe_knobs(
+    jit_opts: x86_jit.JitOptions,
+    mode: aot_format.ImageHashMode,
+    is_file_layout: bool,
+    headers: pe_image.Headers,
+    lse2_digest: Option<u64>,
+) -> u64 {
+    let base = encode_jit_knobs(jit_opts, mode, is_file_layout)
+    let h = aot_format.H128.new(PE_META_KNOB_DOMAIN)
+    h.word(headers.entry_rva.to_u64())
+    h.word(headers.machine.to_u64())
+    h.word(headers.characteristics.to_u64())
+    h.word(headers.dll_characteristics.to_u64())
+    h.word(headers.size_of_image.to_u64())
+    h.word(headers.subsystem.to_u64())
+    h.word(jit_opts.max_insns.to_u64())
+    let meta31 = h.finish()[0] & ((1u64 << 31) - 1u64)
+    let combined = base | (meta31 << 8)
+    match lse2_digest {
+        .Some(d) => aot_format.mix_lse2_digest(combined, d)
+        .None => combined
+    }
+}
+
+/// Compute a deterministic 128-bit `image_hash` for a parsed PE32+ image.
+///
+/// For `pe_image.Layout.Mapped`, delegates directly to `aot_format.image_hash_pe`
+/// (or `image_hash_pe_with_volatile` when valid volatile metadata is present) so the
+/// hash matches `aot_format.matches_static_image`. For `pe_image.Layout.File`, hashes
+/// PE metadata plus every executable section's raw bytes under a distinct domain tag.
+pub fn compute_pe_image_hash(
+    pe: pe_image.Pe,
+    mapped_base: u64,
+    mode: aot_format.ImageHashMode,
+) -> [u64; 2] {
+    let vm_opt: Option<pe_image.VolatileMetadata> = match (try pe.volatile_metadata_at_base(mapped_base)) {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+    let data = pe.data()
+    if pe.layout() == .Mapped {
+        if vm_opt is .Some(vm) {
+            let pairs: Vec<(u32, u32)> = Vec.with_capacity(vm.ranges.len())
+            for r in vm.ranges {
+                pairs.push((r.start_rva, r.end_rva))
+            }
+            return aot_format.image_hash_pe_with_volatile(
+                data,
+                mode,
+                pairs.view_of(),
+                vm.access_rvas.view_of(),
+            )
+        }
+        return aot_format.image_hash_pe(data, mode)
+    }
+
+    let h = aot_format.H128.new(PE_FILE_HASH_DOMAIN)
+    h.word(pe.headers.size_of_image.to_u64())
+    h.word(pe.headers.size_of_headers.to_u64())
+    h.word(pe.headers.machine.to_u64())
+    h.word(pe.headers.characteristics.to_u64())
+    h.word(pe.headers.entry_rva.to_u64())
+    h.word(hash_mode_tag(mode))
+    let code_mask = pe_image.consts.IMAGE_SCN_MEM_EXECUTE | pe_image.consts.IMAGE_SCN_CNT_CODE
+    for i in 0u64..pe.sections.len() {
+        let sec = pe.sections[i]
+        if (sec.characteristics & code_mask) == 0u32 {
+            continue
+        }
+        h.word(sec.rva.to_u64())
+        h.word(sec.virtual_size.to_u64())
+        h.word(sec.raw_size.to_u64())
+        h.word(sec.characteristics.to_u64())
+        let raw_off = sec.raw_offset.to_u64()
+        let span = std.num.min(sec.mem_size(), sec.raw_size).to_u64()
+        if raw_off < data.len() && span > 0u64 {
+            let avail = std.num.min(span, data.len() - raw_off)
+            h.bytes(data[raw_off..(raw_off + avail)])
+        } else {
+            h.word(0u64)
+        }
+    }
+    if vm_opt is .Some(vm) {
+        let pairs: Vec<(u32, u32)> = Vec.with_capacity(vm.ranges.len())
+        for r in vm.ranges {
+            pairs.push((r.start_rva, r.end_rva))
+        }
+        aot_format.feed_volatile_meta(mut h, pairs.view_of(), vm.access_rvas.view_of())
+    }
+    h.finish()
+}
+
+/// Build a deterministic `aot_format.AotKey` for a parsed PE32+ image.
+pub fn module_key_for_pe(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    jit_opts: x86_jit.JitOptions,
+    mode: aot_format.ImageHashMode,
+    version_salt: u64,
+    lse2_digest: Option<u64>,
+) -> aot_format.AotKey {
+    let base = mapped_base ?? pe.headers.image_base
+    let is_file = pe.layout() == .File
+    let image_hash = compute_pe_image_hash(pe, base, mode)
+    let image_size = if is_file {
+        pe.headers.size_of_image.to_u64()
+    } else {
+        pe.data().len()
+    }
+    let codegen_hash = compute_codegen_hash(jit_opts, version_salt)
+    let knobs = encode_pe_knobs(jit_opts, mode, is_file, pe.headers, lse2_digest)
+    aot_format.AotKey.new(image_hash, base, image_size, codegen_hash, knobs)
+}
+
+/// Build a deterministic `aot_format.AotKey` for a raw x86-64 code slice mapped at `base_va`.
+pub fn module_key_for_code(
+    code: [u8],
+    base_va: u64,
+    jit_opts: x86_jit.JitOptions,
+    version_salt: u64,
+) -> aot_format.AotKey {
+    let h = aot_format.H128.new(RAW_CODE_HASH_DOMAIN)
+    h.word(base_va)
+    h.word(code.len())
+    h.bytes(code)
+    let image_hash = h.finish()
+    let codegen_hash = compute_codegen_hash(jit_opts, version_salt)
+    let knobs = encode_jit_knobs(jit_opts, .Base, false)
+    aot_format.AotKey.new(image_hash, base_va, code.len(), codegen_hash, knobs)
+}
+
+/// Format the 16-digit lowercase hex cache identifier of `key`.
+pub fn key_id_hex(key: aot_format.AotKey) -> str {
+    let s: str = ""
+    std.text.push_hex_u64(mut s, key.id(), 16u64)
+    s
+}
+
+/// Format the bare key cache filename `<id:016x>.aot`.
+pub fn key_cache_filename(key: aot_format.AotKey) -> str {
+    let s = key_id_hex(key)
+    s.push(".aot")
+    s
+}
+
+priv fn checked_add_u64_err(a: u64, b: u64) -> u64 fails { AotCacheError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .AddressOverflow }
+}
+
+priv fn checked_mul_u64_err(a: u64, b: u64) -> u64 fails { AotCacheError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .AddressOverflow }
+}

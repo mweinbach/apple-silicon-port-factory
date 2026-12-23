@@ -1,0 +1,960 @@
+/// Strict W^X relocatable ARM64 loader, branch/stub patcher, and execution driver for
+/// validated `aot_format` v5–v9 images.
+///
+/// Executable pages are allocated exclusively through `x86_exec.JitArena` (which keeps
+/// mappings in execute mode by default) and written solely inside a single scoped
+/// `x86_exec.with_writable` closure that unconditionally restores execute mode, invalidates
+/// the instruction cache, and executes `dsb_isb()` on every exit path. Zero mutable runtime
+/// metadata or CPU state is ever stored on executable pages.
+namespace x86_aot_cache
+
+priv const ARM64_B_MASK: u32 = 0xFC00_0000u32
+priv const ARM64_B_OP: u32 = 0x1400_0000u32
+priv const ARM64_BL_OP: u32 = 0x9400_0000u32
+
+/// External helper stub and relocation bindings supplied when loading an AOT image.
+pub struct StubBindings {
+    /// Target host addresses for the 18 shared stubs (`0` = unbound).
+    pub addrs: [u64; 18]
+    /// Host pointer for `RELOC_QPC_STATE` (`0` = unbound).
+    pub qpc_state: u64
+    /// Host pointer for `RELOC_XINPUT_STATE` (`0` = unbound).
+    pub xinput_state: u64
+    /// Inline host function bindings for `RELOC_HOST_FN`: `guest_va -> (host_fn, bail)`.
+    pub host_fns: Map<u64, (u64, bool)>
+    /// Optional import-slot value overrides for `RELOC_SLOT_VAL`: `src -> value`.
+    pub slot_vals: Map<u64, u64>
+}
+
+/// Construct an empty `StubBindings` with all stubs and relocations unbound.
+pub fn StubBindings.empty() -> StubBindings {
+    StubBindings {
+        addrs: [0u64; 18]
+        qpc_state: 0u64
+        xinput_state: 0u64
+        host_fns: Map.new()
+        slot_vals: Map.new()
+    }
+}
+
+/// Bind shared stub `index` (`0..aot_format.STUB_COUNT`) to `host_addr`.
+pub fn StubBindings.set_stub(mut b: StubBindings, index: u64, host_addr: u64) fails { AotCacheError } {
+    if index >= aot_format.STUB_COUNT {
+        fail .InvalidOptions { reason: "stub index out of range" }
+    }
+    b.addrs[index] = host_addr
+}
+
+/// Bind a `RELOC_HOST_FN` target for `guest_va` to `(host_fn, bail)`.
+pub fn StubBindings.set_host_fn(mut b: StubBindings, guest_va: u64, host_fn: u64, bail: bool) {
+    b.host_fns.insert(guest_va, (host_fn, bail))
+}
+
+/// Bind a `RELOC_SLOT_VAL` override for guest import slot `src`.
+pub fn StubBindings.set_slot_val(mut b: StubBindings, src: u64, value: u64) {
+    b.slot_vals.insert(src, value)
+}
+
+/// Configuration controlling W^X loading and relocation/branch patching.
+@derive(Copy, Eq, Show)
+pub struct LoaderOptions {
+    /// Byte offset added to a target block's `code_off` when patching an internal
+    /// block-to-block `LinkEnt`. Defaults to `x86_jit.CHAIN_ENTRY_BYTE_OFFSET` (`16`).
+    /// Use `LoaderOptions.raw()` (`0`) for synthetic or raw-entry `.aot` images.
+    pub chain_entry_offset: u32
+    /// When `true`, fail if any declared (`!= STUB_ABSENT`) stub has `addrs[i] == 0`.
+    pub require_all_stubs: bool
+    /// When `true`, stubs must be patched as single direct `B` branches within `±128 MiB`
+    /// instead of emitting a `mov_imm` + `br x16` far trampoline.
+    pub stub_direct_branch_only: bool
+    /// When `true`, fail if a `LinkEnt.cond_off` hot conditional branch cannot reach its
+    /// target directly (instead of leaving it pointing at `site_off`).
+    pub strict_cond_range: bool
+}
+
+/// Default loader options for images produced by `prewarm` (`x86_jit` chained-entry ABI).
+pub fn LoaderOptions.default() -> LoaderOptions {
+    LoaderOptions {
+        chain_entry_offset: x86_jit.CHAIN_ENTRY_BYTE_OFFSET.to_u32()
+        require_all_stubs: false
+        stub_direct_branch_only: false
+        strict_cond_range: false
+    }
+}
+
+/// Loader options for raw/synthetic `.aot` images whose blocks enter at offset `0`.
+pub fn LoaderOptions.raw() -> LoaderOptions {
+    LoaderOptions {
+        chain_entry_offset: 0u32
+        require_all_stubs: false
+        stub_direct_branch_only: false
+        strict_cond_range: false
+    }
+}
+
+/// Counters reported after successfully loading a `.aot` image.
+@derive(Default, Eq, Hash, Show)
+pub struct LoadStats {
+    pub blocks_loaded: u64 = 0u64
+    pub stub_banks: u64 = 0u64
+    pub stubs_bound: u64 = 0u64
+    pub stubs_unbound: u64 = 0u64
+    pub links_patched: u64 = 0u64
+    pub links_unresolved: u64 = 0u64
+    pub cond_links_patched: u64 = 0u64
+    pub relocs_patched: u64 = 0u64
+    pub region_bytes: u64 = 0u64
+}
+
+/// Read-only metadata entry for one loaded basic block (kept off executable pages).
+@derive(Copy, Eq, Hash, Show)
+pub struct LoadedBlock {
+    pub guest_rip: u64
+    pub host_addr: u64
+    pub chain_addr: u64
+    pub host_bytes: u32
+    pub guest_bytes: u32
+    pub host_entry: bool
+}
+
+/// Compute exact signed byte displacement `to - from` without `u64` wraparound.
+priv fn checked_signed_diff(from: u64, to: u64) -> Option<i64> {
+    if to >= from {
+        let d = to - from
+        if d <= std.i64.MAX.to_u64() { .Some(d.to_i64()) } else { .None }
+    } else {
+        let d = from - to
+        let min_mag: u64 = 1u64 << 63
+        if d < min_mag {
+            .Some(-(d.to_i64()))
+        } else if d == min_mag {
+            .Some(std.i64.MIN)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Encode an ARM64 `B` (`is_call == false`) or `BL` (`is_call == true`) placed at
+/// `site_addr` targeting `target_addr`. Rejects zero/misaligned addresses and any
+/// displacement outside `[-128 MiB, +128 MiB - 4]` (`±128 MiB`) without wrapping.
+pub fn encode_branch_checked(site_addr: u64, target_addr: u64, is_call: bool) -> u32 fails { AotCacheError } {
+    if (site_addr & 3u64) != 0u64 {
+        fail .MisalignedAddress { addr: site_addr }
+    }
+    if (target_addr & 3u64) != 0u64 {
+        fail .MisalignedAddress { addr: target_addr }
+    }
+    let .Some(diff) = checked_signed_diff(site_addr, target_addr) else {
+        fail .BranchOutOfRange { from: site_addr, to: target_addr }
+    }
+    if diff < ARM64_BRANCH_MIN_OFF || diff > ARM64_BRANCH_MAX_OFF {
+        fail .BranchOutOfRange { from: site_addr, to: target_addr }
+    }
+    let asm = a64_encode.Asm.new(site_addr, 1u64)
+    if is_call {
+        asm.bl_to(target_addr)
+    } else {
+        asm.b_to(target_addr)
+    }
+    if asm.overflow() || asm.pos() != 1u64 {
+        fail .BranchOutOfRange { from: site_addr, to: target_addr }
+    }
+    asm.read(0u64)
+}
+
+/// Return `true` iff `word` is an ARM64 `B.cond`, `CBZ`, `CBNZ`, `TBZ`, or `TBNZ`.
+priv fn is_cond_branch_word(word: u32) -> bool {
+    (word & 0xFF00_0010u32) == 0x5400_0000u32
+        || (word & 0x7E00_0000u32) == 0x3400_0000u32
+        || (word & 0x7E00_0000u32) == 0x3600_0000u32
+}
+
+/// Re-encode a conditional ARM64 branch `word` at `cond_addr` targeting `target_addr`.
+/// Returns `.None` when `target_addr - cond_addr` exceeds the branch's immediate reach
+/// (`±1 MiB` for `B.cond`/`CBZ`/`CBNZ`, `±32 KiB` for `TBZ`/`TBNZ`).
+pub fn encode_cond_branch_checked(
+    word: u32,
+    cond_addr: u64,
+    target_addr: u64,
+) -> Option<u32> {
+    if !is_cond_branch_word(word) || (cond_addr & 3u64) != 0u64 || (target_addr & 3u64) != 0u64 {
+        return .None
+    }
+    let .Some(diff) = checked_signed_diff(cond_addr, target_addr) else {
+        return .None
+    }
+    a64_encode.try_patch_branch(word, diff / 4i64)
+}
+
+@derive(Copy)
+priv struct PlannedWordWrite {
+    off: u32
+    word: u32
+}
+
+@derive(Copy)
+priv struct PlannedU64Write {
+    off: u32
+    value: u64
+}
+
+@derive(Copy)
+priv struct PlannedStub {
+    bank_idx: u64
+    stub_idx: u64
+    off: u32
+    target: u64
+    slot_words: u32
+}
+
+priv fn read_code_word(code: [u32], region_off: u32) -> u32 fails { AotCacheError } {
+    let off64 = region_off.to_u64()
+    if off64 < aot_format.AOT_STUBS_BYTES || (off64 & 3u64) != 0u64 {
+        fail .Format(.OutOfBounds)
+    }
+    let idx = (off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
+    if idx >= code.len() {
+        fail .Format(.OutOfBounds)
+    }
+    code[idx]
+}
+
+priv fn plan_stub_slots(
+    stubs: aot_format.AotStubOffs,
+    bank_count: u64,
+    img: aot_format.Image,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+    mut stats: LoadStats,
+) -> Vec<PlannedStub> fails { AotCacheError } {
+    let max_words = (aot_format.AOT_STUBS_BYTES / aot_format.CODE_WORD_BYTES).to_u32()
+    let planned: Vec<PlannedStub> = []
+
+    // Detect colliding offsets across distinct bound stub targets before allocating.
+    for i in 0u64..aot_format.STUB_COUNT {
+        let wi = stubs.offsets[i]
+        if wi == aot_format.STUB_ABSENT {
+            continue
+        }
+        if wi >= max_words {
+            fail .Format(.OutOfBounds)
+        }
+        let ti = bindings.addrs[i]
+        if ti != 0u64 {
+            if (ti & 3u64) != 0u64 {
+                fail .MisalignedAddress { addr: ti }
+            }
+            for j in (i + 1u64)..aot_format.STUB_COUNT {
+                if stubs.offsets[j] == wi {
+                    let tj = bindings.addrs[j]
+                    if tj != 0u64 && tj != ti {
+                        fail .StubOverlap { index: j, word_off: wi }
+                    }
+                }
+            }
+        }
+    }
+
+    for bi in 0u64..bank_count {
+        let bank_off = try { img.bank_at(bi)? } catch { e => fail .Format(e) }
+        for si in 0u64..aot_format.STUB_COUNT {
+            let woff = stubs.offsets[si]
+            if woff == aot_format.STUB_ABSENT {
+                continue
+            }
+            let target = bindings.addrs[si]
+            if target == 0u64 {
+                if opts.require_all_stubs {
+                    fail .UnboundStub { index: si }
+                }
+                stats.stubs_unbound += 1u64
+                continue
+            }
+            // Compute available words up to the next strictly larger declared stub offset.
+            let next_off = max_words
+            for sj in 0u64..aot_format.STUB_COUNT {
+                let wj = stubs.offsets[sj]
+                if wj != aot_format.STUB_ABSENT && wj > woff && wj < next_off {
+                    next_off = wj
+                }
+            }
+            let avail = next_off - woff
+            if avail == 0u32 {
+                fail .StubOverlap { index: si, word_off: woff }
+            }
+            let byte_off = checked_add_u64_err(bank_off.to_u64(), woff.to_u64() * 4u64)?
+            if byte_off > std.u32.MAX.to_u64() {
+                fail .AddressOverflow
+            }
+            planned.push(PlannedStub {
+                bank_idx: bi
+                stub_idx: si
+                off: byte_off.to_u32()
+                target
+                slot_words: avail
+            })
+        }
+    }
+    planned
+}
+
+priv fn build_stub_trampoline(
+    stub_addr: u64,
+    stub_idx: u64,
+    word_off: u32,
+    target: u64,
+    slot_words: u32,
+    direct_only: bool,
+) -> Vec<u32> fails { AotCacheError } {
+    if direct_only || slot_words == 1u32 {
+        let br = encode_branch_checked(stub_addr, target, false)?
+        let out: Vec<u32> = [br]
+        return out
+    }
+    if (try encode_branch_checked(stub_addr, target, false)) is .Ok(br) {
+        let out: Vec<u32> = [br]
+        return out
+    }
+    // Far 64-bit trampoline using AAPCS64 IP0 (`x16` / `a64_encode.XA`): at most 5 words.
+    let asm = a64_encode.Asm.new(stub_addr, slot_words.to_u64())
+    asm.mov_imm(true, a64_encode.XA, target)
+    asm.br(a64_encode.XA)
+    if asm.overflow() || asm.pos() == 0u64 {
+        fail .StubOverlap { index: stub_idx, word_off }
+    }
+    asm.into_words()
+}
+
+/// Live W^X-mapped `.aot` module owning its `x86_exec.JitArena`.
+/// Call `destroy()` when done (idempotent) to release the executable mapping.
+pub struct LoadedAot {
+    priv arena: x86_exec.JitArena
+    priv key_val: aot_format.AotKey
+    priv name_val: str
+    priv version_val: u32
+    priv base_addr: u64
+    priv size_bytes: u64
+    priv block_index: Map<u64, u64>
+    priv blocks: Vec<LoadedBlock>
+    priv bank_stubs: Vec<[u64; 18]>
+    priv stats_val: LoadStats
+    priv destroyed: bool
+}
+
+/// Load a validated `aot_format.Image` into a strictly W^X executable arena, patch
+/// internal block-to-block branches, external helper stubs, and inline relocation slots,
+/// invalidate icache, and return the live `LoadedAot` handle.
+///
+/// On any validation, range, binding, or mapping error, any allocated executable arena
+/// is released cleanly before returning the error.
+pub fn load_image(
+    name: str,
+    key: aot_format.AotKey,
+    version: u32,
+    img: aot_format.Image,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if version < MIN_SUPPORTED_VERSION || version > EMITTED_VERSION {
+        fail .Format(.UnsupportedVersion)
+    }
+    if (opts.chain_entry_offset & 3u32) != 0u32 {
+        fail .InvalidOptions { reason: "chain_entry_offset must be 4-byte aligned" }
+    }
+    try {
+        img.validate()?
+    } catch {
+        e => fail .Format(e)
+    }
+    if img.code.len() < img.code_words_len {
+        fail .MissingCodeWords
+    }
+    let code = img.code.view_of()
+    let code_bytes = checked_mul_u64_err(code.len(), aot_format.CODE_WORD_BYTES)?
+    let total_bytes = checked_add_u64_err(aot_format.AOT_STUBS_BYTES, code_bytes)?
+    if total_bytes > std.u32.MAX.to_u64() {
+        fail .Format(.Overflow)
+    }
+
+    // Build and deduplicate block index before mapping executable memory.
+    let block_count = img.blocks.len()
+    let idx_map: Map<u64, u64> = Map.with_capacity(block_count)
+    for i in 0u64..block_count {
+        let b = img.blocks[i]
+        if b.main == 0u32 {
+            fail .EmptyBlockCode { ip: b.ip }
+        }
+        if idx_map.contains(b.ip) {
+            fail .DuplicateBlock { ip: b.ip }
+        }
+        idx_map.insert(b.ip, i)
+    }
+
+    let bank_count = img.bank_count()
+    let stats = LoadStats {
+        blocks_loaded: block_count
+        stub_banks: bank_count
+        region_bytes: total_bytes
+    }
+
+    // Plan and validate relative link patches (displacement is translation-invariant
+    // inside the single contiguous mapping, so this runs before allocating `MAP_JIT`).
+    let word_patches: Vec<PlannedWordWrite> = []
+    for i in 0u64..img.links.len() {
+        let l = img.links[i]
+        let orig = read_code_word(code, l.site_off)?
+        let is_nop = orig == aot_format.ARM64_NOP
+        let is_b = (orig & ARM64_B_MASK) == ARM64_B_OP
+        let is_bl = (orig & ARM64_B_MASK) == ARM64_BL_OP
+        if !is_nop && !is_b && !is_bl {
+            fail .InvalidLinkInstruction { site_off: l.site_off, word: orig }
+        }
+        let site64 = l.site_off.to_u64()
+        if (try idx_map.get(l.target)) is .Ok(dst_idx) {
+            let dst = img.blocks[dst_idx]
+            let dst_main_bytes = checked_mul_u64_err(dst.main.to_u64(), aot_format.CODE_WORD_BYTES)?
+            if opts.chain_entry_offset.to_u64() >= dst_main_bytes {
+                fail .InvalidLinkTarget {
+                    target_ip: dst.ip
+                    offset: opts.chain_entry_offset
+                    block_bytes: dst_main_bytes.to_u32()
+                }
+            }
+            let dst_off = checked_add_u64_err(dst.code_off.to_u64(), opts.chain_entry_offset.to_u64())?
+            let patched = encode_branch_checked(site64, dst_off, is_bl)?
+            word_patches.push(PlannedWordWrite { off: l.site_off, word: patched })
+            if l.cond_off != aot_format.NO_COND_OFF {
+                let cond_word = read_code_word(code, l.cond_off)?
+                if !is_cond_branch_word(cond_word) {
+                    fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
+                }
+                if encode_cond_branch_checked(cond_word, l.cond_off.to_u64(), dst_off) is .Some(pw) {
+                    word_patches.push(PlannedWordWrite { off: l.cond_off, word: pw })
+                    stats.cond_links_patched += 1u64
+                } else if opts.strict_cond_range {
+                    fail .BranchOutOfRange { from: l.cond_off.to_u64(), to: dst_off }
+                }
+            }
+            stats.links_patched += 1u64
+        } else {
+            if !is_nop {
+                let fb_word = encode_branch_checked(site64, l.fallback_off.to_u64(), is_bl)?
+                word_patches.push(PlannedWordWrite { off: l.site_off, word: fb_word })
+            }
+            stats.links_unresolved += 1u64
+        }
+    }
+
+    // Plan and resolve inline relocation literal slots (reject static-GOT `adrp; ldr`).
+    let reloc_patches: Vec<PlannedU64Write> = []
+    for i in 0u64..img.relocs.len() {
+        let r = img.relocs[i]
+        if (r.kind & aot_format.RELOC_GOT_FLAG) != 0u8 {
+            fail .UnsupportedRelocKind { kind: r.kind, slot_off: r.slot_off }
+        }
+        let resolved: u64 = match r.kind {
+            0u8 => {
+                // `RELOC_HOST_FN`
+                let .Ok(pair) = try bindings.host_fns.get(r.va) else {
+                    fail .UnresolvedReloc { kind: r.kind, va: r.va, slot_off: r.slot_off }
+                }
+                if pair.0 == 0u64 || pair.1 != r.bail {
+                    fail .UnresolvedReloc { kind: r.kind, va: r.va, slot_off: r.slot_off }
+                }
+                pair.0
+            }
+            1u8 => {
+                // `RELOC_SLOT_VAL`
+                match (try bindings.slot_vals.get(r.src)) {
+                    .Ok(v) => v
+                    .Err(_) => r.va
+                }
+            }
+            2u8 => {
+                // `RELOC_QPC_STATE`
+                if bindings.qpc_state == 0u64 {
+                    fail .UnresolvedReloc { kind: r.kind, va: r.va, slot_off: r.slot_off }
+                }
+                bindings.qpc_state
+            }
+            3u8 => {
+                // `RELOC_XINPUT_STATE`
+                if bindings.xinput_state == 0u64 {
+                    fail .UnresolvedReloc { kind: r.kind, va: r.va, slot_off: r.slot_off }
+                }
+                bindings.xinput_state
+            }
+            _ => fail .UnsupportedRelocKind { kind: r.kind, slot_off: r.slot_off }
+        }
+        reloc_patches.push(PlannedU64Write { off: r.slot_off, value: resolved })
+        stats.relocs_patched += 1u64
+    }
+
+    let planned_stubs = plan_stub_slots(img.stubs, bank_count, img, bindings, opts, mut stats)?
+
+    // Allocate the executable mapping via `JitArena` (starts strictly RX) and release it
+    // cleanly if any subsequent step fails.
+    let arena = try {
+        x86_exec.JitArena.new(total_bytes)?
+    } catch {
+        e => fail .Exec(e)
+    }
+    let bank_stubs: Vec<[u64; 18]> = Vec.with_capacity(bank_count)
+    let region_base: u64 = 0u64
+    let populated = try {
+        let base = try {
+            arena.alloc_aligned(total_bytes, 16u64)?
+        } catch {
+            e => fail .Exec(e)
+        }
+        let _ = checked_add_u64_err(base, total_bytes)?
+        region_base = base
+
+        // Encode stub trampolines against the real `region_base` before toggling W^X writable.
+        let stub_writes: Vec<PlannedWordWrite> = []
+        for _ in 0u64..bank_count {
+            bank_stubs.push([0u64; 18])
+        }
+        for i in 0u64..planned_stubs.len() {
+            let ps = planned_stubs[i]
+            let stub_addr = checked_add_u64_err(region_base, ps.off.to_u64())?
+            let woff = img.stubs.offsets[ps.stub_idx]
+            let words = build_stub_trampoline(
+                stub_addr,
+                ps.stub_idx,
+                woff,
+                ps.target,
+                ps.slot_words,
+                opts.stub_direct_branch_only,
+            )?
+            for w_idx in 0u64..words.len() {
+                let wo = ps.off + w_idx.to_u32() * 4u32
+                stub_writes.push(PlannedWordWrite { off: wo, word: words[w_idx] })
+            }
+            bank_stubs[ps.bank_idx][ps.stub_idx] = stub_addr
+            stats.stubs_bound += 1u64
+        }
+
+        // Collect bank offsets for stub-page initialization.
+        let bank_offs: Vec<u32> = Vec.with_capacity(bank_count)
+        for bi in 0u64..bank_count {
+            let bo = try { img.bank_at(bi)? } catch { e => fail .Format(e) }
+            bank_offs.push(bo)
+        }
+
+        // Populate the entire region inside one scoped W^X write window (`defer` restores RX +
+        // invalidates icache + issues `dsb_isb()` even on error).
+        x86_exec.with_writable(region_base, total_bytes) { =>
+            // 1. Copy translated ARM64 code words (word 0 at `region_base + AOT_STUBS_BYTES`).
+            let code_base = region_base + aot_format.AOT_STUBS_BYTES
+            for i in 0u64..code.len() {
+                try {
+                    port_guest_mem.wr_u32(code_base + i * 4u64, code[i])?
+                } catch {
+                    e => fail .Mem(e)
+                }
+            }
+            // 2. Fill every bank's `AOT_STUBS_BYTES` table with trap words, then write bound stubs.
+            let stub_words_n = aot_format.AOT_STUBS_BYTES / aot_format.CODE_WORD_BYTES
+            for bi in 0u64..bank_offs.len() {
+                let bank_base = region_base + bank_offs[bi].to_u64()
+                for wi in 0u64..stub_words_n {
+                    try {
+                        port_guest_mem.wr_u32(bank_base + wi * 4u64, ARM64_BRK_UNBOUND)?
+                    } catch {
+                        e => fail .Mem(e)
+                    }
+                }
+            }
+            for i in 0u64..stub_writes.len() {
+                let sw = stub_writes[i]
+                try {
+                    port_guest_mem.wr_u32(region_base + sw.off.to_u64(), sw.word)?
+                } catch {
+                    e => fail .Mem(e)
+                }
+            }
+            // 3. Patch internal branch links (and any reachable hot conditional branches).
+            for i in 0u64..word_patches.len() {
+                let wp = word_patches[i]
+                try {
+                    port_guest_mem.wr_u32(region_base + wp.off.to_u64(), wp.word)?
+                } catch {
+                    e => fail .Mem(e)
+                }
+            }
+            // 4. Write resolved 8-byte inline relocation literal slots.
+            for i in 0u64..reloc_patches.len() {
+                let rp = reloc_patches[i]
+                try {
+                    port_guest_mem.wr_u64(region_base + rp.off.to_u64(), rp.value)?
+                } catch {
+                    e => fail .Mem(e)
+                }
+            }
+        }?
+    }
+    if populated is .Err(err) {
+        try {
+            arena.destroy()?
+        } catch {
+            destroy_err => fail .Exec(destroy_err)
+        }
+        fail err
+    }
+
+    let loaded_blocks: Vec<LoadedBlock> = Vec.with_capacity(block_count)
+    for i in 0u64..block_count {
+        let b = img.blocks[i]
+        let host_addr = region_base + b.code_off.to_u64()
+        let main_bytes = b.main.to_u64() * aot_format.CODE_WORD_BYTES
+        let chain_addr = if opts.chain_entry_offset.to_u64() < main_bytes {
+            host_addr + opts.chain_entry_offset.to_u64()
+        } else {
+            host_addr
+        }
+        loaded_blocks.push(LoadedBlock {
+            guest_rip: b.ip
+            host_addr
+            chain_addr
+            host_bytes: b.words * 4u32
+            guest_bytes: b.guest
+            host_entry: b.host_entry
+        })
+    }
+
+    LoadedAot {
+        arena: move arena
+        key_val: key
+        name_val: name.clone()
+        version_val: version
+        base_addr: region_base
+        size_bytes: total_bytes
+        block_index: move idx_map
+        blocks: move loaded_blocks
+        bank_stubs: move bank_stubs
+        stats_val: move stats
+        destroyed: false
+    }
+}
+
+/// Load a `aot_format.DecodedImage` under strict W^X.
+pub fn load_decoded(
+    decoded: aot_format.DecodedImage,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    load_image(decoded.name, decoded.key, decoded.version, decoded.image, bindings, opts)?
+}
+
+/// Decode raw `.aot` bytes (v5–v9) and load into a strictly W^X arena.
+pub fn load_bytes(
+    bytes: [u8],
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let decoded = try {
+        aot_format.decode(bytes)?
+    } catch {
+        e => fail .Format(e)
+    }
+    load_decoded(decoded, bindings, opts)?
+}
+
+/// Look up the host public entry address for `guest_rip`, or `.None` if absent/destroyed.
+pub fn LoadedAot.lookup(loaded: LoadedAot, guest_rip: u64) -> Option<u64> {
+    if loaded.destroyed {
+        return .None
+    }
+    let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
+        return .None
+    }
+    .Some(loaded.blocks[idx].host_addr)
+}
+
+/// Look up the host chained entry address for `guest_rip`, or `.None` if absent/destroyed.
+pub fn LoadedAot.lookup_chain(loaded: LoadedAot, guest_rip: u64) -> Option<u64> {
+    if loaded.destroyed {
+        return .None
+    }
+    let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
+        return .None
+    }
+    .Some(loaded.blocks[idx].chain_addr)
+}
+
+/// Look up full metadata for the loaded block at `guest_rip`.
+pub fn LoadedAot.block_info(loaded: LoadedAot, guest_rip: u64) -> Option<LoadedBlock> {
+    if loaded.destroyed {
+        return .None
+    }
+    let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
+        return .None
+    }
+    .Some(loaded.blocks[idx])
+}
+
+/// Look up the bound host entry address of shared stub `stub_idx` in `bank_idx`.
+pub fn LoadedAot.lookup_stub(loaded: LoadedAot, bank_idx: u64, stub_idx: u64) -> Option<u64> {
+    if loaded.destroyed || bank_idx >= loaded.bank_stubs.len() || stub_idx >= aot_format.STUB_COUNT {
+        return .None
+    }
+    let addr = loaded.bank_stubs[bank_idx][stub_idx]
+    if addr == 0u64 { .None } else { .Some(addr) }
+}
+
+pub fn LoadedAot.block_count(loaded: LoadedAot) -> u64 {
+    if loaded.destroyed { 0u64 } else { loaded.blocks.len() }
+}
+
+pub fn LoadedAot.region_base(loaded: LoadedAot) -> u64 {
+    loaded.base_addr
+}
+
+pub fn LoadedAot.region_size(loaded: LoadedAot) -> u64 {
+    loaded.size_bytes
+}
+
+pub fn LoadedAot.key(loaded: LoadedAot) -> aot_format.AotKey {
+    loaded.key_val
+}
+
+pub fn LoadedAot.name(loaded: LoadedAot) -> str {
+    loaded.name_val.clone()
+}
+
+pub fn LoadedAot.version(loaded: LoadedAot) -> u32 {
+    loaded.version_val
+}
+
+pub fn LoadedAot.stats(loaded: LoadedAot) -> LoadStats {
+    loaded.stats_val.clone()
+}
+
+pub fn LoadedAot.is_destroyed(loaded: LoadedAot) -> bool {
+    loaded.destroyed
+}
+
+/// Idempotently release the underlying W^X `JitArena` mapping and clear lookup tables.
+pub fn LoadedAot.destroy(
+    mut loaded: LoadedAot,
+) needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        return
+    }
+    loaded.destroyed = true
+    loaded.base_addr = 0u64
+    loaded.size_bytes = 0u64
+    loaded.block_index = Map.new()
+    loaded.blocks.clear()
+    loaded.bank_stubs.clear()
+    try {
+        loaded.arena.destroy()?
+    } catch {
+        e => fail .Exec(e)
+    }
+}
+
+/// Execute the single loaded block at `guest_rip` (following any patched direct-branch
+/// chains up to `budget`) using a caller-supplied 16-byte-aligned RW `cpu_buf_addr`.
+pub fn LoadedAot.exec_block_with_buf(
+    loaded: LoadedAot,
+    guest_rip: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    budget: u64,
+) -> x86_jit.BlockExecResult needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    let .Some(host_addr) = loaded.lookup(guest_rip) else {
+        fail .BlockNotFound { rip: guest_rip }
+    }
+    try {
+        x86_jit.exec_block_with_buf(host_addr, cpu_buf_addr, mut cpu, budget)?
+    } catch {
+        e => fail .Jit(e)
+    }
+}
+
+/// Execute the loaded block at `guest_rip`, allocating and freeing a temporary RW `Cpu` page.
+pub fn LoadedAot.exec_block(
+    loaded: LoadedAot,
+    guest_rip: u64,
+    mut cpu: x86_cpu.Cpu,
+    budget: u64,
+) -> x86_jit.BlockExecResult needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps < x86_cpu.CPU_SIZE_BYTES { x86_cpu.CPU_SIZE_BYTES } else { ps }
+    let buf = try {
+        port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Mem(e)
+    }
+    defer {
+        let _ = try port_guest_mem.vm_free(buf, len)
+    }
+    loaded.exec_block_with_buf(guest_rip, buf, mut cpu, budget)?
+}
+
+/// Terminal stop reason returned by `LoadedAot.run`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AotStop {
+    Returned
+    StepLimit
+    Miss { rip: u64 }
+    Bailout { rip: u64 }
+    Interp(x86_interp.InterpStop)
+}
+
+/// Execution telemetry returned by `LoadedAot.run` and `LoadedAot.run_with_interp`.
+@derive(Default, Eq, Hash, Show)
+pub struct AotRunResult {
+    pub stop: AotStop = .StepLimit
+    pub steps: u64 = 0u64
+    pub aot_entries: u64 = 0u64
+    pub aot_insns: u64 = 0u64
+    pub interp_insns: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub bailouts: u64 = 0u64
+}
+
+/// Execute strictly within loaded AOT blocks starting at `cpu.rip` until `return_sentinel`,
+/// `step_limit`, a cache miss (`.Miss`), or a runtime bailout (`.Bailout`).
+pub fn LoadedAot.run(
+    loaded: LoadedAot,
+    mut cpu: x86_cpu.Cpu,
+    return_sentinel: u64,
+    step_limit: u64,
+) -> AotRunResult needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    let ps = port_guest_mem.page_size()
+    let len = if ps < x86_cpu.CPU_SIZE_BYTES { x86_cpu.CPU_SIZE_BYTES } else { ps }
+    let cpu_buf = try {
+        port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Mem(e)
+    }
+    defer {
+        let _ = try port_guest_mem.vm_free(cpu_buf, len)
+    }
+    let out = AotRunResult {}
+    loop {
+        if cpu.rip == return_sentinel {
+            out.stop = .Returned
+            return out
+        }
+        if out.steps >= step_limit {
+            out.stop = .StepLimit
+            return out
+        }
+        let rip = cpu.rip
+        let .Some(host_addr) = loaded.lookup(rip) else {
+            out.misses += 1u64
+            out.stop = .Miss { rip }
+            return out
+        }
+        let remaining = step_limit - out.steps
+        let res = try {
+            x86_jit.exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
+        } catch {
+            e => fail .Jit(e)
+        }
+        out.aot_entries += 1u64
+        out.steps += res.insns_executed
+        out.aot_insns += res.insns_executed
+        if res.reason == .Bailout || res.raw_x0 == x86_jit.EXIT_BAILOUT {
+            out.bailouts += 1u64
+            out.stop = .Bailout { rip: cpu.rip }
+            return out
+        }
+    }
+}
+
+/// Execute loaded AOT blocks starting at `cpu.rip`, stepping single missed or bailed-out
+/// instructions via `x86_interp.step` so mixed supported/unsupported code finishes cleanly.
+pub fn LoadedAot.run_with_interp(
+    loaded: LoadedAot,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    step_limit: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+) -> AotRunResult needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    let ps = port_guest_mem.page_size()
+    let len = if ps < x86_cpu.CPU_SIZE_BYTES { x86_cpu.CPU_SIZE_BYTES } else { ps }
+    let cpu_buf = try {
+        port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Mem(e)
+    }
+    defer {
+        let _ = try port_guest_mem.vm_free(cpu_buf, len)
+    }
+    let out = AotRunResult {}
+    loop {
+        if cpu.rip == ctx.return_sentinel {
+            out.stop = .Returned
+            return out
+        }
+        if out.steps >= step_limit {
+            out.stop = .StepLimit
+            return out
+        }
+        let rip = cpu.rip
+        let need_interp = false
+        if loaded.lookup(rip) is .Some(host_addr) {
+            let remaining = step_limit - out.steps
+            let res = try {
+                x86_jit.exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
+            } catch {
+                e => fail .Jit(e)
+            }
+            out.aot_entries += 1u64
+            out.steps += res.insns_executed
+            out.aot_insns += res.insns_executed
+            if res.reason == .Bailout || res.raw_x0 == x86_jit.EXIT_BAILOUT {
+                out.bailouts += 1u64
+                if cpu.rip == ctx.return_sentinel {
+                    out.stop = .Returned
+                    return out
+                }
+                if out.steps >= step_limit {
+                    out.stop = .StepLimit
+                    return out
+                }
+                need_interp = true
+            }
+        } else {
+            out.misses += 1u64
+            need_interp = true
+        }
+        if need_interp {
+            let ins = try {
+                decode_cache.decode_guest(cpu.rip)?
+            } catch {
+                e => fail .Exec(e)
+            }
+            let istop = try {
+                x86_interp.step(mut cpu, ins, ctx)?
+            } catch {
+                e => fail .Mem(e)
+            }
+            out.steps += 1u64
+            out.interp_insns += 1u64
+            if istop == .Returned {
+                out.stop = .Returned
+                return out
+            }
+            if istop != .Step {
+                out.stop = .Interp(istop)
+                return out
+            }
+        }
+    }
+}
