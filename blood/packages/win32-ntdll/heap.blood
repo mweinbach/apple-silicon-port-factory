@@ -1,0 +1,226 @@
+/// Clean-room Windows NT heap wrappers (`RtlCreateHeap`, `RtlDestroyHeap`,
+/// `RtlAllocateHeap`, `RtlFreeHeap`, `RtlReAllocateHeap`, `RtlSizeHeap`,
+/// `RtlValidateHeap`) backed by `win32_rt_base.GuestHeap`.
+///
+/// Heap handles are unique, 16-byte-aligned non-zero values allocated in a
+/// monotonic namespace (`0x0040_0000`, `0x0040_1000`, ...) disjoint from `0`,
+/// `INVALID_HANDLE_VALUE`, and `HandleTable` slot handles. The default process
+/// heap created by `HeapTable.new` cannot be destroyed via `RtlDestroyHeap`.
+namespace win32_ntdll
+
+priv const HEAP_HANDLE_BASE: u64 = 0x0000_0000_0040_0000
+priv const HEAP_HANDLE_STRIDE: u64 = 0x1000
+
+/// Sentinel returned by `RtlSizeHeap` on failure (`(SIZE_T)-1`).
+pub const RTL_SIZE_HEAP_FAILED: u64 = std.u64.MAX
+
+/// Owned registry of `win32_rt_base.GuestHeap` instances, always containing the
+/// default process heap until `HeapTable.destroy()` is called.
+pub struct HeapTable {
+    priv process_heap: u64
+    priv next_handle: u64
+    priv heaps: Map<u64, win32_rt_base.GuestHeap>
+}
+
+/// Create a `HeapTable` containing an initialized growable default process heap.
+pub fn HeapTable.new() -> HeapTable needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.HeapError } {
+    let default_heap = win32_rt_base.GuestHeap.create(0, 0, 0)?
+    let heaps: Map<u64, win32_rt_base.GuestHeap> = Map.new()
+    heaps.insert(HEAP_HANDLE_BASE, move default_heap)
+    HeapTable {
+        process_heap: HEAP_HANDLE_BASE
+        next_handle: HEAP_HANDLE_BASE + HEAP_HANDLE_STRIDE
+        heaps: move heaps
+    }
+}
+
+/// Return the opaque handle of the default process heap.
+pub fn HeapTable.process_heap_handle(t: HeapTable) -> u64 {
+    t.process_heap
+}
+
+/// Return the number of currently live heaps (including the default process heap).
+pub fn HeapTable.count(t: HeapTable) -> u64 {
+    t.heaps.len()
+}
+
+/// Destroy every live heap in `t`. Safe to call more than once.
+pub fn HeapTable.destroy(mut t: HeapTable) needs { port_guest_mem.GuestMemSys } {
+    let keys = t.heaps.keys()
+    for h in keys {
+        if t.heaps.remove(h) is .Some(heap) {
+            let _ = (try heap.destroy()).is_ok()
+        }
+    }
+}
+
+/// `RtlCreateHeap(Flags, HeapBase, ReserveSize, CommitSize, Lock, Parameters)`.
+/// Returns the new heap handle on success, or `0` on failure.
+/// Rejects `HEAP_CREATE_ENABLE_EXECUTE` (enforcing W^X) and non-zero caller-supplied
+/// `HeapBase` (unsupported fixed-buffer heaps).
+pub fn rtl_create_heap(
+    mut state: NtdllState,
+    flags: u32,
+    heap_base: u64,
+    reserve_size: u64,
+    commit_size: u64,
+    _lock_va: u64,
+    _params_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if heap_base != 0 {
+        win32_rt_base.tls_set_last_error(ERROR_NOT_SUPPORTED)
+        return 0
+    }
+    let heap = try {
+        win32_rt_base.GuestHeap.create(flags, commit_size, reserve_size)?
+    } catch {
+        e => {
+            win32_rt_base.tls_set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    let handle = state.heaps.next_handle
+    let .Some(next) = checked_add64(handle, HEAP_HANDLE_STRIDE) else {
+        let _ = (try heap.destroy()).is_ok()
+        win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    state.heaps.next_handle = next
+    state.heaps.heaps.insert(handle, move heap)
+    handle
+}
+
+/// `RtlDestroyHeap(HeapHandle)`.
+/// Per the Windows specification, returns `0` (`NULL`) on success and `heap_handle`
+/// (or non-zero) on failure. Refuses to destroy the default process heap.
+pub fn rtl_destroy_heap(
+    mut state: NtdllState,
+    heap_handle: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if heap_handle == 0 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return 1
+    }
+    if heap_handle == state.heaps.process_heap {
+        win32_rt_base.tls_set_last_error(ERROR_ACCESS_DENIED)
+        return heap_handle
+    }
+    let .Some(heap) = state.heaps.heaps.remove(heap_handle) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return heap_handle
+    }
+    let _ = try {
+        heap.destroy()?
+    } catch {
+        e => {
+            win32_rt_base.tls_set_last_error(e.win32_code())
+            return heap_handle
+        }
+    }
+    0
+}
+
+/// `RtlAllocateHeap(HeapHandle, Flags, Size)`. Returns `0` on failure.
+pub fn rtl_allocate_heap(
+    mut state: NtdllState,
+    heap_handle: u64,
+    flags: u32,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(heap) = state.heaps.heaps.remove(heap_handle) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let res = try { heap.alloc(flags, size)? } catch {
+        e => {
+            state.heaps.heaps.insert(heap_handle, move heap)
+            win32_rt_base.tls_set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    state.heaps.heaps.insert(heap_handle, move heap)
+    res
+}
+
+/// `RtlFreeHeap(HeapHandle, Flags, BaseAddress)`. Returns `1` on success, `0` on failure.
+pub fn rtl_free_heap(
+    mut state: NtdllState,
+    heap_handle: u64,
+    _flags: u32,
+    ptr: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(heap) = state.heaps.heaps.remove(heap_handle) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let ok = try {
+        heap.free(ptr)?
+        true
+    } catch {
+        e => {
+            win32_rt_base.tls_set_last_error(e.win32_code())
+            false
+        }
+    }
+    state.heaps.heaps.insert(heap_handle, move heap)
+    if ok { 1 } else { 0 }
+}
+
+/// `RtlReAllocateHeap(HeapHandle, Flags, BaseAddress, Size)`.
+/// Returns the resized block VA on success, or `0` on failure (preserving the original block).
+pub fn rtl_re_allocate_heap(
+    mut state: NtdllState,
+    heap_handle: u64,
+    flags: u32,
+    ptr: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(heap) = state.heaps.heaps.remove(heap_handle) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let res = try { heap.realloc(flags, ptr, size)? } catch {
+        e => {
+            state.heaps.heaps.insert(heap_handle, move heap)
+            win32_rt_base.tls_set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    state.heaps.heaps.insert(heap_handle, move heap)
+    res
+}
+
+/// `RtlSizeHeap(HeapHandle, Flags, BaseAddress)`. Returns `RTL_SIZE_HEAP_FAILED` (`-1`) on failure.
+pub fn rtl_size_heap(
+    state: NtdllState,
+    heap_handle: u64,
+    _flags: u32,
+    ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(heap) = state.heaps.heaps.get_view(heap_handle) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return RTL_SIZE_HEAP_FAILED
+    }
+    try {
+        heap.size(ptr)?
+    } catch {
+        e => {
+            win32_rt_base.tls_set_last_error(e.win32_code())
+            RTL_SIZE_HEAP_FAILED
+        }
+    }
+}
+
+/// `RtlValidateHeap(HeapHandle, Flags, BaseAddress)`. Returns `1` if valid, `0` otherwise.
+pub fn rtl_validate_heap(
+    state: NtdllState,
+    heap_handle: u64,
+    _flags: u32,
+    ptr: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(heap) = state.heaps.heaps.get_view(heap_handle) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if heap.validate(ptr) { 1 } else { 0 }
+}

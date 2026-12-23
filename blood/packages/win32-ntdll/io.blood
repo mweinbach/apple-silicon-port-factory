@@ -1,0 +1,1003 @@
+/// Clean-room Windows NT handle and synchronous file I/O routines:
+/// `NtClose`, `NtDuplicateObject`, `NtCreateFile`, `NtOpenFile`, `NtReadFile`,
+/// `NtWriteFile`, `NtQueryInformationFile`, and `NtSetInformationFile`.
+///
+/// All guest-memory structure accesses (`OBJECT_ATTRIBUTES`, `UNICODE_STRING`,
+/// `IO_STATUS_BLOCK`, and file information records) use `port_guest_mem`
+/// unaligned-safe transfers and `win32_rt_base` string codecs (never raw
+/// aligned `Ptr.read` / `MutPtr.write`).
+///
+/// Path resolution delegates strictly to `win32_rt_base.Vfs`, rejecting `..`
+/// traversal above the virtual drive root. Async/overlapped I/O (`Event`,
+/// `ApcRoutine`, `ApcContext`, or `Key`) and unsupported file information
+/// classes return `STATUS_NOT_IMPLEMENTED`.
+namespace win32_ntdll
+
+/// Maximum UTF-16 code units read from a single `OBJECT_ATTRIBUTES.ObjectName`.
+priv const MAX_OBJECT_NAME_UNITS: u64 = 32_767
+/// Maximum host staging buffer size per `NtReadFile` / `NtWriteFile` iteration (1 MiB).
+priv const IO_CHUNK_BYTES: u64 = 1024 * 1024
+
+/// Decoded Win64 `OBJECT_ATTRIBUTES` header (48 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ObjectAttributes {
+    pub length: u32 = 0
+    pub root_directory: u64 = 0
+    pub object_name_va: u64 = 0
+    pub attributes: u32 = 0
+    pub security_descriptor: u64 = 0
+    pub security_qos: u64 = 0
+}
+
+/// Read and validate a 48-byte Win64 `OBJECT_ATTRIBUTES` struct from guest memory.
+pub fn read_object_attributes(
+    addr: u64,
+) -> Result<ObjectAttributes, i32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let buf: [u8; 48] = [0u8; 48]
+    if (try port_guest_mem.read_into(addr, mut buf)).is_err() {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let length = std.bytes.load_u32_le(buf, 0)
+    if length != OBJECT_ATTRIBUTES_SIZE.to_u32() {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let attributes = std.bytes.load_u32_le(buf, 24)
+    if (attributes & (std.u32.MAX ^ OBJ_VALID_ATTRIBUTES)) != 0 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(ObjectAttributes {
+        length
+        root_directory: std.bytes.load_u64_le(buf, 8)
+        object_name_va: std.bytes.load_u64_le(buf, 16)
+        attributes
+        security_descriptor: std.bytes.load_u64_le(buf, 32)
+        security_qos: std.bytes.load_u64_le(buf, 40)
+    })
+}
+
+/// Read an optional `OBJECT_ATTRIBUTES` pointer (returning `.None` when `addr == 0`).
+priv fn read_opt_object_attributes(
+    addr: u64,
+) -> Result<Option<ObjectAttributes>, i32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return .Ok(.None)
+    }
+    match read_object_attributes(addr) {
+        .Ok(oa) => .Ok(.Some(oa))
+        .Err(st) => .Err(st)
+    }
+}
+
+/// Write a 16-byte Win64 `IO_STATUS_BLOCK` (`Status: i32`, pad, `Information: u64`).
+pub fn write_io_status_block(
+    addr: u64,
+    status: i32,
+    information: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return false
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut buf, 0, status.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 4, 0u32)
+    std.bytes.store_u64_le_slice(mut buf, 8, information)
+    guest_write_bytes(addr, buf)
+}
+
+priv fn handle_flags_from_obj_attrs(attrs: u32) -> u32 {
+    if (attrs & OBJ_INHERIT) != 0 { HANDLE_FLAG_INHERIT } else { 0u32 }
+}
+
+priv fn map_handle_err(e: win32_rt_base.HandleError) -> i32 {
+    match e {
+        .InvalidHandle => STATUS_INVALID_HANDLE
+        .ProtectedFromClose => STATUS_HANDLE_NOT_CLOSABLE
+        .TableFull => STATUS_TOO_MANY_OPENED_FILES
+        .RefCountOverflow => STATUS_QUOTA_EXCEEDED
+    }
+}
+
+priv fn map_vfs_err(e: win32_rt_base.VfsError) -> i32 {
+    match e {
+        .EmptyPath | .InvalidPath => STATUS_OBJECT_NAME_INVALID
+        .EscapesRoot => STATUS_ACCESS_DENIED
+        .UnsupportedPath => STATUS_NOT_SUPPORTED
+        .UnmountedDrive { .. } => STATUS_OBJECT_PATH_NOT_FOUND
+        .InvalidMountRoot => STATUS_INVALID_PARAMETER
+        .Io => STATUS_UNSUCCESSFUL
+    }
+}
+
+priv fn map_io_err(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .NotFound => STATUS_OBJECT_NAME_NOT_FOUND
+        .Denied => STATUS_ACCESS_DENIED
+        .Exists => STATUS_OBJECT_NAME_COLLISION
+        .NotDir => STATUS_NOT_A_DIRECTORY
+        .IsDir => STATUS_FILE_IS_A_DIRECTORY
+        .Invalid => STATUS_INVALID_PARAMETER
+        .NotEmpty => STATUS_DIRECTORY_NOT_EMPTY
+        .TimedOut => STATUS_IO_TIMEOUT
+        .BrokenPipe => STATUS_PIPE_BROKEN
+        .UnexpectedEof => STATUS_END_OF_FILE
+        .WouldBlock => STATUS_PENDING
+        .Other { .. } => STATUS_UNSUCCESSFUL
+    }
+}
+
+priv fn is_sync_file_options(options: u32) -> bool {
+    (options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) != 0
+}
+
+priv fn wants_write_access(access: u32) -> bool {
+    (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | MAXIMUM_ALLOWED)) != 0
+}
+
+priv fn wants_read_access(access: u32) -> bool {
+    (access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA | MAXIMUM_ALLOWED)) != 0
+}
+
+priv fn is_append_only_access(access: u32) -> bool {
+    let has_append = (access & FILE_APPEND_DATA) != 0
+    let has_write = (access & (FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0
+    has_append && !has_write
+}
+
+/// Convert a `std.time.Timestamp` (nanoseconds since Unix epoch) to Windows `FILETIME` ticks.
+pub fn timestamp_to_filetime(ts: std.time.Timestamp) -> u64 {
+    let ns = ts.ns
+    let secs = ns / 1_000_000_000
+    let rem = ns % 1_000_000_000
+    win32_abi_core.unix_to_filetime(secs, rem)
+}
+
+priv fn fs_stat_raw(raw_fd: i32) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw_fd)
+    let out = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn fs_size_raw(raw_fd: i32) -> Result<u64, std.sys.IoError> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw_fd)
+    let out = try std.sys.Fs.size(fd)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn fs_truncate_raw(raw_fd: i32, len: u64) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw_fd)
+    let out = try std.sys.Fs.truncate(fd, len)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn fs_read_at_raw(
+    raw_fd: i32,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw_fd)
+    let out = try std.sys.Fs.read_at(fd, at, len, mut into)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn fs_write_at_raw(
+    raw_fd: i32,
+    at: u64,
+    bytes: [u8],
+) -> Result<u64, std.sys.IoError> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw_fd)
+    let out = try std.sys.Fs.write_at(fd, at, bytes)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn close_file_object(mut state: NtdllState, file: FileObject) needs { std.sys.Fs } {
+    if file.raw_fd >= 0 {
+        untrack_open_fd(mut state, file.raw_fd)
+        let _ = close_raw_fd_best_effort(file.raw_fd)
+    }
+    if file.delete_pending && !file.host_path.is_empty() {
+        let _ = (try std.sys.Fs.remove(file.host_path)).is_ok()
+    }
+}
+
+/// `NtClose(Handle)`.
+/// Honors `HANDLE_FLAG_PROTECT_FROM_CLOSE` by returning `STATUS_HANDLE_NOT_CLOSABLE`
+/// without closing the handle. Pseudo-handles (`-1`, `-2`) are rejected with
+/// `STATUS_INVALID_HANDLE` per `NtClose` semantics.
+pub fn nt_close(
+    mut state: NtdllState,
+    handle: u64,
+) -> i32 needs { std.sys.Fs } {
+    let outcome = try {
+        state.handles.close(handle)?
+    } catch {
+        e => return map_handle_err(e)
+    }
+    if outcome is .Destroyed { value, .. } {
+        if value is .File(file) {
+            close_file_object(mut state, file)
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtDuplicateObject(SourceProcessHandle, SourceHandle, TargetProcessHandle, TargetHandle, DesiredAccess, HandleAttributes, Options)`.
+/// Supports intra-process duplication (`CURRENT_PROCESS_HANDLE = -1` for source and
+/// target), `DUPLICATE_SAME_ACCESS`, `DUPLICATE_SAME_ATTRIBUTES`, and
+/// `DUPLICATE_CLOSE_SOURCE`.
+pub fn nt_duplicate_object(
+    mut state: NtdllState,
+    source_process: u64,
+    source_handle: u64,
+    target_process: u64,
+    target_handle_va: u64,
+    _desired_access: u32,
+    handle_attributes: u32,
+    options: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let valid_opts = DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS | DUPLICATE_SAME_ATTRIBUTES
+    if (options & (std.u32.MAX ^ valid_opts)) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if source_process != CURRENT_PROCESS_HANDLE {
+        return STATUS_INVALID_HANDLE
+    }
+    let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0
+    if target_process != 0 && target_process != CURRENT_PROCESS_HANDLE {
+        return STATUS_NOT_SUPPORTED
+    }
+    let .Some(src_flags) = state.handles.flags(source_handle) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let new_flags = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
+        src_flags
+    } else {
+        handle_flags_from_obj_attrs(handle_attributes)
+    }
+    // Note: when `target_process == 0` and `DUPLICATE_CLOSE_SOURCE` is set, Windows
+    // closes the source handle without producing a duplicate.
+    let created: Option<u64> = .None
+    if target_process != 0 && target_handle_va != 0 {
+        let dup = try {
+            state.handles.duplicate_with_flags(source_handle, new_flags)?
+        } catch {
+            e => return map_handle_err(e)
+        }
+        if !guest_write_u64(target_handle_va, dup) {
+            let _ = nt_close(mut state, dup)
+            return STATUS_ACCESS_VIOLATION
+        }
+        created = .Some(dup)
+    }
+    if close_source {
+        let close_st = nt_close(mut state, source_handle)
+        if close_st != STATUS_SUCCESS {
+            if created is .Some(dup) {
+                let _ = nt_close(mut state, dup)
+                let _ = guest_write_u64(target_handle_va, 0)
+            }
+            return close_st
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// Resolve `OBJECT_ATTRIBUTES` into `(normalized_win_path, host_path)`.
+priv fn resolve_file_object_path(
+    state: NtdllState,
+    oa: ObjectAttributes,
+) -> Result<(str, str), i32> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if oa.object_name_va == 0 {
+        return .Err(STATUS_OBJECT_NAME_INVALID)
+    }
+    let raw_name = try {
+        win32_rt_base.read_unicode_string(oa.object_name_va, MAX_OBJECT_NAME_UNITS)?
+    } catch {
+        win32_rt_base.StringError.NullPointer => return .Err(STATUS_OBJECT_NAME_INVALID)
+        win32_rt_base.StringError.InvalidUtf16 => return .Err(STATUS_OBJECT_NAME_INVALID)
+        win32_rt_base.StringError.Unterminated => return .Err(STATUS_NAME_TOO_LONG)
+        win32_rt_base.StringError.Overflow => return .Err(STATUS_NAME_TOO_LONG)
+        _ => return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let combined = if oa.root_directory != 0 {
+        let .Some(root_obj) = state.handles.get(oa.root_directory) else {
+            return .Err(STATUS_INVALID_HANDLE)
+        }
+        let .File(root_file) = root_obj else {
+            return .Err(STATUS_OBJECT_TYPE_MISMATCH)
+        }
+        if !root_file.is_dir {
+            return .Err(STATUS_INVALID_HANDLE)
+        }
+        if raw_name.is_empty() {
+            root_file.win_path.clone()
+        } else {
+            let b0 = raw_name.byte(0)
+            if b0 == '\\' || b0 == '/' {
+                return .Err(STATUS_OBJECT_NAME_INVALID)
+            }
+            let joined = root_file.win_path.clone()
+            if !joined.ends_with("\\") {
+                joined.push("\\")
+            }
+            joined.push(raw_name)
+            joined
+        }
+    } else {
+        raw_name
+    }
+    let norm_win = try { state.vfs.normalize(combined)? } catch { e => return .Err(map_vfs_err(e)) }
+    let case_insensitive = (oa.attributes & OBJ_CASE_INSENSITIVE) != 0
+    let host_path = if case_insensitive {
+        try { state.vfs.resolve_case_insensitive(norm_win)? } catch { e => return .Err(map_vfs_err(e)) }
+    } else {
+        try { state.vfs.resolve(norm_win)? } catch { e => return .Err(map_vfs_err(e)) }
+    }
+    .Ok((norm_win, host_path))
+}
+
+priv fn open_existing_how(access: u32, force_write: bool) -> std.sys.OpenHow {
+    let w = force_write || wants_write_access(access)
+    let r = wants_read_access(access)
+    if w && r { .ReadWrite } else if w { .WriteOnly } else { .Read }
+}
+
+priv fn open_host_regular_file(
+    host_path: str,
+    access: u32,
+    disposition: u32,
+) -> Result<(i32, u64), i32> needs { std.sys.Fs } {
+    match disposition {
+        FILE_OPEN => {
+            let how = open_existing_how(access, false)
+            let fd = try { std.sys.Fs.open(host_path, how)? } catch { e => return .Err(map_io_err(e)) }
+            .Ok((std.os.into_raw(move fd), FILE_OPENED))
+        }
+        FILE_CREATE => {
+            let fd = try {
+                std.sys.Fs.open(host_path, .ReadWriteCreateNew)?
+            } catch {
+                e => return .Err(map_io_err(e))
+            }
+            .Ok((std.os.into_raw(move fd), FILE_CREATED))
+        }
+        FILE_OPEN_IF => {
+            let created = try std.sys.Fs.open(host_path, .ReadWriteCreateNew)
+            match move created {
+                .Ok(fd) => .Ok((std.os.into_raw(move fd), FILE_CREATED))
+                .Err(e) => {
+                    if e.kind is .Exists {
+                        let how = open_existing_how(access, false)
+                        let fd = try { std.sys.Fs.open(host_path, how)? } catch { e2 => return .Err(map_io_err(e2)) }
+                        return .Ok((std.os.into_raw(move fd), FILE_OPENED))
+                    }
+                    .Err(map_io_err(e))
+                }
+            }
+        }
+        FILE_OVERWRITE => {
+            let how = open_existing_how(access, true)
+            let fd = try { std.sys.Fs.open(host_path, how)? } catch { e => return .Err(map_io_err(e)) }
+            let raw = std.os.into_raw(move fd)
+            let trunc_res = fs_truncate_raw(raw, 0)
+            if trunc_res is .Err(e) {
+                let _ = close_raw_fd_best_effort(raw)
+                return .Err(map_io_err(e))
+            }
+            .Ok((raw, FILE_OVERWRITTEN))
+        }
+        FILE_OVERWRITE_IF | FILE_SUPERSEDE => {
+            let existing_info = if disposition == FILE_SUPERSEDE { FILE_SUPERSEDED } else { FILE_OVERWRITTEN }
+            let created = try std.sys.Fs.open(host_path, .ReadWriteCreateNew)
+            match move created {
+                .Ok(fd) => .Ok((std.os.into_raw(move fd), FILE_CREATED))
+                .Err(e) => {
+                    if e.kind is .Exists {
+                        let how = open_existing_how(access, true)
+                        let fd = try { std.sys.Fs.open(host_path, how)? } catch { e2 => return .Err(map_io_err(e2)) }
+                        let raw = std.os.into_raw(move fd)
+                        let trunc_res = fs_truncate_raw(raw, 0)
+                        if trunc_res is .Err(te) {
+                            let _ = close_raw_fd_best_effort(raw)
+                            return .Err(map_io_err(te))
+                        }
+                        return .Ok((raw, existing_info))
+                    }
+                    .Err(map_io_err(e))
+                }
+            }
+        }
+        _ => .Err(STATUS_INVALID_PARAMETER)
+    }
+}
+
+priv fn open_host_directory(
+    host_path: str,
+    disposition: u32,
+) -> Result<(i32, u64), i32> needs { std.sys.Fs } {
+    let info: u64 = FILE_OPENED
+    match disposition {
+        FILE_OPEN => {}
+        FILE_CREATE => {
+            let _ = try { std.sys.Fs.create_dir_mode(host_path, 0o755)? } catch { e => return .Err(map_io_err(e)) }
+            info = FILE_CREATED
+        }
+        FILE_OPEN_IF => {
+            let mk = try std.sys.Fs.create_dir_mode(host_path, 0o755)
+            match mk {
+                .Ok(()) => info = FILE_CREATED
+                .Err(e) => {
+                    if !(e.kind is .Exists) {
+                        return .Err(map_io_err(e))
+                    }
+                    info = FILE_OPENED
+                }
+            }
+        }
+        _ => return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let fd = try { std.sys.Fs.open(host_path, .Read)? } catch { e => return .Err(map_io_err(e)) }
+    let raw = std.os.into_raw(move fd)
+    let st = fs_stat_raw(raw)
+    match st {
+        .Ok(meta) => {
+            if !(meta.kind is .Dir) {
+                let _ = close_raw_fd_best_effort(raw)
+                return .Err(STATUS_NOT_A_DIRECTORY)
+            }
+        }
+        .Err(e) => {
+            let _ = close_raw_fd_best_effort(raw)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok((raw, info))
+}
+
+/// `NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, CreateDisposition, CreateOptions, EaBuffer, EaLength)`.
+pub fn nt_create_file(
+    mut state: NtdllState,
+    file_handle_va: u64,
+    desired_access: u32,
+    obj_attrs_va: u64,
+    io_status_va: u64,
+    alloc_size_va: u64,
+    _file_attributes: u32,
+    _share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    ea_buffer_va: u64,
+    ea_length: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if file_handle_va == 0 || io_status_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if (create_options & FILE_DIRECTORY_FILE) != 0 && (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (create_options & FILE_OPEN_BY_FILE_ID) != 0 {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    if ea_buffer_va != 0 && ea_length != 0 {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    let oa = match read_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let alloc_hint: u64 = if alloc_size_va != 0 {
+        let .Some(raw) = guest_read_u64(alloc_size_va) else { return STATUS_ACCESS_VIOLATION }
+        let signed = raw.cast_signed()
+        if signed < 0 { return STATUS_INVALID_PARAMETER }
+        raw
+    } else {
+        0u64
+    }
+    let (norm_win, host_path) = match resolve_file_object_path(state, oa) {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    let want_dir = (create_options & FILE_DIRECTORY_FILE) != 0
+    let want_nondir = (create_options & FILE_NON_DIRECTORY_FILE) != 0
+    let open_res = if want_dir {
+        open_host_directory(host_path, create_disposition)
+    } else {
+        // When neither `FILE_DIRECTORY_FILE` nor `FILE_NON_DIRECTORY_FILE` is specified,
+        // `FILE_OPEN` / `FILE_OPEN_IF` on an existing directory should open it read-only.
+        let existing_is_dir = if !want_nondir && (create_disposition == FILE_OPEN || create_disposition == FILE_OPEN_IF) {
+            let st_res = try std.sys.Fs.stat(host_path)
+            match st_res {
+                .Ok(meta) => meta.kind is .Dir
+                .Err(_) => false
+            }
+        } else {
+            false
+        }
+        if existing_is_dir {
+            open_host_directory(host_path, FILE_OPEN)
+        } else {
+            open_host_regular_file(host_path, desired_access, create_disposition)
+        }
+    }
+    let (raw_fd, info) = match open_res {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    let is_dir = match fs_stat_raw(raw_fd) {
+        .Ok(meta) => meta.kind is .Dir
+        .Err(_) => want_dir
+    }
+    if want_nondir && is_dir {
+        let _ = close_raw_fd_best_effort(raw_fd)
+        return STATUS_FILE_IS_A_DIRECTORY
+    }
+    let delete_pending = (create_options & FILE_DELETE_ON_CLOSE) != 0
+    let file_obj = FileObject {
+        raw_fd
+        is_dir
+        host_path: host_path.clone()
+        win_path: norm_win
+        position: 0
+        access: desired_access
+        options: create_options
+        delete_pending
+        allocation_size: alloc_hint
+    }
+    let flags = handle_flags_from_obj_attrs(oa.attributes)
+    let handle = try {
+        state.handles.insert_with_flags(.File, flags, .File(move file_obj))?
+    } catch {
+        e => {
+            let _ = close_raw_fd_best_effort(raw_fd)
+            return map_handle_err(e)
+        }
+    }
+    track_open_fd(mut state, raw_fd, host_path)
+    if !guest_write_u64(file_handle_va, handle) {
+        let _ = nt_close(mut state, handle)
+        return STATUS_ACCESS_VIOLATION
+    }
+    let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, info)
+    STATUS_SUCCESS
+}
+
+/// `NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, ShareAccess, OpenOptions)`.
+pub fn nt_open_file(
+    mut state: NtdllState,
+    file_handle_va: u64,
+    desired_access: u32,
+    obj_attrs_va: u64,
+    io_status_va: u64,
+    share_access: u32,
+    open_options: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    nt_create_file(
+        mut state,
+        file_handle_va,
+        desired_access,
+        obj_attrs_va,
+        io_status_va,
+        0,
+        0,
+        share_access,
+        FILE_OPEN,
+        open_options,
+        0,
+        0,
+    )
+}
+
+@derive(Copy, Eq)
+priv struct FileSnapshot {
+    raw_fd: i32
+    is_dir: bool
+    position: u64
+    access: u32
+    options: u32
+    delete_pending: bool
+    allocation_size: u64
+}
+
+priv fn snapshot_file(state: NtdllState, handle: u64) -> Result<FileSnapshot, i32> {
+    let .Some(obj) = state.handles.get(handle) else { return .Err(STATUS_INVALID_HANDLE) }
+    let .File(f) = obj else { return .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+    .Ok(FileSnapshot {
+        raw_fd: f.raw_fd
+        is_dir: f.is_dir
+        position: f.position
+        access: f.access
+        options: f.options
+        delete_pending: f.delete_pending
+        allocation_size: f.allocation_size
+    })
+}
+
+priv fn update_file_position(mut state: NtdllState, handle: u64, new_pos: u64) {
+    let _ = state.handles.get_mut(handle) { mut obj =>
+        if obj is .File(f) {
+            let updated = FileObject {
+                raw_fd: f.raw_fd
+                is_dir: f.is_dir
+                host_path: f.host_path.clone()
+                win_path: f.win_path.clone()
+                position: new_pos
+                access: f.access
+                options: f.options
+                delete_pending: f.delete_pending
+                allocation_size: f.allocation_size
+            }
+            obj = .File(move updated)
+        }
+    }
+}
+
+priv fn resolve_io_offset(
+    snap: FileSnapshot,
+    byte_offset_va: u64,
+    is_write: bool,
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let is_sync = is_sync_file_options(snap.options)
+    if byte_offset_va == 0 {
+        if !is_sync {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        if is_write && is_append_only_access(snap.access) {
+            let eof = match fs_size_raw(snap.raw_fd) {
+                .Ok(sz) => sz
+                .Err(e) => return .Err(map_io_err(e))
+            }
+            return .Ok((eof, true))
+        }
+        return .Ok((snap.position, true))
+    }
+    let .Some(raw) = guest_read_u64(byte_offset_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let signed = raw.cast_signed()
+    if signed == FILE_USE_FILE_POINTER_POSITION {
+        if !is_sync {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        if is_write && is_append_only_access(snap.access) {
+            let eof = match fs_size_raw(snap.raw_fd) {
+                .Ok(sz) => sz
+                .Err(e) => return .Err(map_io_err(e))
+            }
+            return .Ok((eof, true))
+        }
+        return .Ok((snap.position, true))
+    }
+    if signed == FILE_WRITE_TO_END_OF_FILE && is_write {
+        let eof = match fs_size_raw(snap.raw_fd) {
+            .Ok(sz) => sz
+            .Err(e) => return .Err(map_io_err(e))
+        }
+        return .Ok((eof, is_sync))
+    }
+    if signed < 0 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok((raw, is_sync))
+}
+
+/// `NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, Key)`.
+pub fn nt_read_file(
+    mut state: NtdllState,
+    file_handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    io_status_va: u64,
+    buffer_va: u64,
+    length: u32,
+    byte_offset_va: u64,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if event != 0 || apc_routine != 0 || apc_context != 0 || key_va != 0 {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    if io_status_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let snap = match snapshot_file(state, file_handle) {
+        .Ok(s) => s
+        .Err(st) => return st
+    }
+    if snap.is_dir {
+        return STATUS_INVALID_DEVICE_REQUEST
+    }
+    let (offset, update_pos) = match resolve_io_offset(snap, byte_offset_va, false) {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    let want = length.to_u64()
+    if want == 0 {
+        let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 0)
+        return STATUS_SUCCESS
+    }
+    if buffer_va == 0 || checked_add64(buffer_va, want).is_none() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let chunk_cap = std.num.min(want, IO_CHUNK_BYTES)
+    let tmp = std.bytes.Bytes.with_capacity(chunk_cap)
+    let total: u64 = 0
+    while total < want {
+        tmp.clear()
+        let take = std.num.min(want - total, IO_CHUNK_BYTES)
+        let at = std.u64.saturating_add(offset, total)
+        let read_res = fs_read_at_raw(snap.raw_fd, at, take, mut tmp)
+        let got = match read_res {
+            .Ok(n) => n
+            .Err(e) => {
+                if total > 0 { break }
+                let st = map_io_err(e)
+                let _ = write_io_status_block(io_status_va, st, 0)
+                return st
+            }
+        }
+        if got == 0 {
+            break
+        }
+        let actual = std.num.min(got, tmp.len())
+        if !guest_write_bytes(buffer_va + total, tmp.view_of()[0..actual]) {
+            let _ = write_io_status_block(io_status_va, STATUS_ACCESS_VIOLATION, total)
+            return STATUS_ACCESS_VIOLATION
+        }
+        total += actual
+        if actual < take {
+            break
+        }
+    }
+    if total == 0 {
+        let _ = write_io_status_block(io_status_va, STATUS_END_OF_FILE, 0)
+        return STATUS_END_OF_FILE
+    }
+    if update_pos {
+        update_file_position(mut state, file_handle, std.u64.saturating_add(offset, total))
+    }
+    let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, total)
+    STATUS_SUCCESS
+}
+
+/// `NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, Key)`.
+pub fn nt_write_file(
+    mut state: NtdllState,
+    file_handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    io_status_va: u64,
+    buffer_va: u64,
+    length: u32,
+    byte_offset_va: u64,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if event != 0 || apc_routine != 0 || apc_context != 0 || key_va != 0 {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    if io_status_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let snap = match snapshot_file(state, file_handle) {
+        .Ok(s) => s
+        .Err(st) => return st
+    }
+    if snap.is_dir {
+        return STATUS_INVALID_DEVICE_REQUEST
+    }
+    let (offset, update_pos) = match resolve_io_offset(snap, byte_offset_va, true) {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    let want = length.to_u64()
+    if want == 0 {
+        let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 0)
+        return STATUS_SUCCESS
+    }
+    if buffer_va == 0 || checked_add64(buffer_va, want).is_none() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let chunk_cap = std.num.min(want, IO_CHUNK_BYTES)
+    let data = Vec.zeroed_u8(chunk_cap)
+    let written: u64 = 0
+    while written < want {
+        let take = std.num.min(want - written, IO_CHUNK_BYTES)
+        port_guest_mem.GuestMemSys.read_into(buffer_va + written, mut data.view_of_mut(), take)
+        let sent: u64 = 0
+        while sent < take {
+            let slice: [u8] = data.view_of()[sent..take]
+            let at = std.u64.saturating_add(offset, written)
+            let wr = fs_write_at_raw(snap.raw_fd, at, slice)
+            match wr {
+                .Ok(n) => {
+                    if n == 0 {
+                        let _ = write_io_status_block(io_status_va, STATUS_DISK_FULL, written)
+                        return STATUS_DISK_FULL
+                    }
+                    sent += n
+                    written += n
+                }
+                .Err(e) => {
+                    let st = map_io_err(e)
+                    let _ = write_io_status_block(io_status_va, st, written)
+                    return st
+                }
+            }
+        }
+    }
+    if update_pos {
+        update_file_position(mut state, file_handle, std.u64.saturating_add(offset, written))
+    }
+    let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, written)
+    STATUS_SUCCESS
+}
+
+/// `NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass)`.
+/// Supports `FileBasicInformation` (`4`), `FileStandardInformation` (`5`), and
+/// `FilePositionInformation` (`14`); returns `STATUS_NOT_IMPLEMENTED` for others.
+pub fn nt_query_information_file(
+    state: NtdllState,
+    file_handle: u64,
+    io_status_va: u64,
+    info_va: u64,
+    length: u32,
+    info_class: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if io_status_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let snap = match snapshot_file(state, file_handle) {
+        .Ok(s) => s
+        .Err(st) => return st
+    }
+    let len64 = length.to_u64()
+    match info_class {
+        FILE_BASIC_INFORMATION_CLASS => {
+            if len64 < FILE_BASIC_INFORMATION_SIZE {
+                let _ = write_io_status_block(io_status_va, STATUS_INFO_LENGTH_MISMATCH, 0)
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let meta = match fs_stat_raw(snap.raw_fd) {
+                .Ok(m) => m
+                .Err(e) => return map_io_err(e)
+            }
+            let mtime = timestamp_to_filetime(meta.modified)
+            let ctime = if meta.changed.ns != 0 { timestamp_to_filetime(meta.changed) } else { mtime }
+            let attrs = if snap.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL }
+            let buf: [u8; 40] = [0u8; 40]
+            std.bytes.store_u64_le_slice(mut buf, 0, ctime)
+            std.bytes.store_u64_le_slice(mut buf, 8, mtime)
+            std.bytes.store_u64_le_slice(mut buf, 16, mtime)
+            std.bytes.store_u64_le_slice(mut buf, 24, ctime)
+            std.bytes.store_u32_le_slice(mut buf, 32, attrs)
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, FILE_BASIC_INFORMATION_SIZE)
+            STATUS_SUCCESS
+        }
+        FILE_STANDARD_INFORMATION_CLASS => {
+            if len64 < FILE_STANDARD_INFORMATION_SIZE {
+                let _ = write_io_status_block(io_status_va, STATUS_INFO_LENGTH_MISMATCH, 0)
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let meta = match fs_stat_raw(snap.raw_fd) {
+                .Ok(m) => m
+                .Err(e) => return map_io_err(e)
+            }
+            let eof = if snap.is_dir { 0u64 } else { meta.len }
+            let aligned_eof = if eof == 0 { 0u64 } else { align_up64(eof, GUEST_PAGE_SIZE) ?? eof }
+            let alloc_sz = std.num.max(snap.allocation_size, aligned_eof)
+            let buf: [u8; 24] = [0u8; 24]
+            std.bytes.store_u64_le_slice(mut buf, 0, alloc_sz)
+            std.bytes.store_u64_le_slice(mut buf, 8, eof)
+            std.bytes.store_u32_le_slice(mut buf, 16, 1u32)
+            buf[20] = if snap.delete_pending { 1u8 } else { 0u8 }
+            buf[21] = if snap.is_dir { 1u8 } else { 0u8 }
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, FILE_STANDARD_INFORMATION_SIZE)
+            STATUS_SUCCESS
+        }
+        FILE_POSITION_INFORMATION_CLASS => {
+            if len64 < FILE_POSITION_INFORMATION_SIZE {
+                let _ = write_io_status_block(io_status_va, STATUS_INFO_LENGTH_MISMATCH, 0)
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if !guest_write_u64(info_va, snap.position) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, FILE_POSITION_INFORMATION_SIZE)
+            STATUS_SUCCESS
+        }
+        _ => STATUS_NOT_IMPLEMENTED
+    }
+}
+
+/// `NtSetInformationFile(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass)`.
+/// Supports `FileDispositionInformation` (`13`), `FilePositionInformation` (`14`), and
+/// `FileEndOfFileInformation` (`20`); returns `STATUS_NOT_IMPLEMENTED` for others.
+pub fn nt_set_information_file(
+    mut state: NtdllState,
+    file_handle: u64,
+    io_status_va: u64,
+    info_va: u64,
+    length: u32,
+    info_class: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if io_status_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let snap = match snapshot_file(state, file_handle) {
+        .Ok(s) => s
+        .Err(st) => return st
+    }
+    let len64 = length.to_u64()
+    match info_class {
+        FILE_DISPOSITION_INFORMATION_CLASS => {
+            if len64 < FILE_DISPOSITION_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            let .Some(flag) = guest_read_u8(info_va) else { return STATUS_ACCESS_VIOLATION }
+            let del = flag != 0
+            let _ = state.handles.get_mut(file_handle) { mut obj =>
+                if obj is .File(f) {
+                    let updated = FileObject {
+                        raw_fd: f.raw_fd
+                        is_dir: f.is_dir
+                        host_path: f.host_path.clone()
+                        win_path: f.win_path.clone()
+                        position: f.position
+                        access: f.access
+                        options: f.options
+                        delete_pending: del
+                        allocation_size: f.allocation_size
+                    }
+                    obj = .File(move updated)
+                }
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 0)
+            STATUS_SUCCESS
+        }
+        FILE_POSITION_INFORMATION_CLASS => {
+            if len64 < FILE_POSITION_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            let .Some(raw) = guest_read_u64(info_va) else { return STATUS_ACCESS_VIOLATION }
+            if raw.cast_signed() < 0 {
+                return STATUS_INVALID_PARAMETER
+            }
+            update_file_position(mut state, file_handle, raw)
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 0)
+            STATUS_SUCCESS
+        }
+        FILE_END_OF_FILE_INFORMATION_CLASS => {
+            if len64 < FILE_END_OF_FILE_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if snap.is_dir {
+                return STATUS_INVALID_DEVICE_REQUEST
+            }
+            let .Some(raw) = guest_read_u64(info_va) else { return STATUS_ACCESS_VIOLATION }
+            if raw.cast_signed() < 0 {
+                return STATUS_INVALID_PARAMETER
+            }
+            let tr = fs_truncate_raw(snap.raw_fd, raw)
+            if tr is .Err(e) {
+                return map_io_err(e)
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 0)
+            STATUS_SUCCESS
+        }
+        _ => STATUS_NOT_IMPLEMENTED
+    }
+}

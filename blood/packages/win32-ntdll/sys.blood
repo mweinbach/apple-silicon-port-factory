@@ -1,0 +1,603 @@
+/// Clean-room Windows NT system information, time, counted-string, status/error
+/// mapping, version, and process/thread termination routines.
+///
+/// Covers:
+/// - `NtQuerySystemInformation` (`SystemBasicInformation`, `SystemProcessorInformation`,
+///   `SystemPerformanceInformation`, `SystemTimeOfDayInformation`,
+///   `SystemLogicalProcessorInformation`)
+/// - `NtQueryPerformanceCounter`, `NtQuerySystemTime`, `NtDelayExecution`, `NtYieldExecution`
+/// - `RtlInitUnicodeString`, `RtlInitUnicodeStringEx`, `RtlInitAnsiString`,
+///   `RtlCompareUnicodeString`, `RtlEqualUnicodeString`, `RtlCopyUnicodeString`
+/// - `RtlNtStatusToDosError`, `RtlNtStatusToDosErrorNoTeb`, `RtlGetVersion`,
+///   `RtlGetLastWin32Error`, `RtlSetLastWin32Error`,
+///   `RtlSetLastWin32ErrorAndNtStatusFromNtStatus`
+/// - `NtTerminateProcess`, `NtTerminateThread` (never exit the host process)
+namespace win32_ntdll
+
+/// Maximum `Length` (in bytes) of a NUL-terminated `UNICODE_STRING` (`0xFFFC`).
+/// Strings of byte length `>= 0xFFFE` cannot fit with a trailing `0x0000` in `u16`.
+priv const UNICODE_STRING_MAX_BYTES_NO_NUL: u64 = 0xFFFC
+priv const UNICODE_STRING_MAX_UNITS_NO_NUL: u64 = 0x7FFE
+priv const ANSI_STRING_MAX_BYTES_NO_NUL: u64 = 0xFFFE
+
+priv const VER_NT_WORKSTATION: u8 = 1
+priv const MIN_USER_ADDRESS: u64 = 0x0000_0000_0001_0000
+priv const MAX_USER_ADDRESS: u64 = 0x0000_7FFF_FFFE_FFFF
+
+/// Return the current system wall-clock time as 100-nanosecond Windows `FILETIME` ticks.
+/// Honors `win32_abi_core.RuntimeClock.frozen_filetime()` for deterministic tests/replay.
+pub fn current_system_filetime() -> u64 needs { std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if win32_abi_core.RuntimeClock.frozen_filetime() is .Some(ft) {
+        return ft
+    }
+    timestamp_to_filetime(std.sys.Clock.wall())
+}
+
+@overflow(wrap)
+priv fn uptime_100ns(boot_cntvct: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0 { return 0 }
+    let now = port_guest_mem.cntvct_ordered()
+    let delta = now - boot_cntvct
+    let secs = delta / freq
+    let rem = delta % freq
+    std.u64.saturating_add(
+        std.u64.saturating_mul(secs, 10_000_000),
+        (std.u64.saturating_mul(rem, 10_000_000)) / freq,
+    )
+}
+
+priv fn active_processor_mask(count: u32) -> u64 {
+    if count >= 64 { std.u64.MAX } else { (1u64 << count) - 1u64 }
+}
+
+priv fn clamped_u32_pages(bytes: u64) -> u32 {
+    let pages = bytes / GUEST_PAGE_SIZE
+    if pages > std.u32.MAX_U64 { std.u32.MAX } else { pages.to_u32() }
+}
+
+/// `NtQuerySystemInformation(SystemInformationClass, SystemInformation, SystemInformationLength, ReturnLength)`.
+pub fn nt_query_system_information(
+    state: NtdllState,
+    info_class: u32,
+    info_va: u64,
+    length: u32,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let len64 = length.to_u64()
+    let ncpus = state.config.processor_count
+    match info_class {
+        SYSTEM_BASIC_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, SYSTEM_BASIC_INFORMATION_SIZE.to_u32())
+            if len64 < SYSTEM_BASIC_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let total_pages = clamped_u32_pages(state.config.physical_memory_bytes)
+            let buf: [u8; 64] = [0u8; 64]
+            std.bytes.store_u32_le_slice(mut buf, 4, win32_abi_core.KUSER_TICK_100NS.to_u32())
+            std.bytes.store_u32_le_slice(mut buf, 8, GUEST_PAGE_SIZE.to_u32())
+            std.bytes.store_u32_le_slice(mut buf, 12, total_pages)
+            std.bytes.store_u32_le_slice(mut buf, 16, 1u32)
+            std.bytes.store_u32_le_slice(mut buf, 20, total_pages)
+            std.bytes.store_u32_le_slice(mut buf, 24, ALLOCATION_GRANULARITY.to_u32())
+            std.bytes.store_u64_le_slice(mut buf, 32, MIN_USER_ADDRESS)
+            std.bytes.store_u64_le_slice(mut buf, 40, MAX_USER_ADDRESS)
+            std.bytes.store_u64_le_slice(mut buf, 48, active_processor_mask(ncpus))
+            buf[56] = (ncpus & 0xFF).to_u8()
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        SYSTEM_PROCESSOR_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, SYSTEM_PROCESSOR_INFORMATION_SIZE.to_u32())
+            if len64 < SYSTEM_PROCESSOR_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let buf: [u8; 12] = [0u8; 12]
+            std.bytes.store_u16_le_slice(mut buf, 0, win32_abi_core.PROCESSOR_ARCHITECTURE_AMD64)
+            std.bytes.store_u16_le_slice(mut buf, 2, 6u16)
+            std.bytes.store_u16_le_slice(mut buf, 4, 0u16)
+            std.bytes.store_u16_le_slice(mut buf, 6, (ncpus & 0xFFFF).to_u16())
+            std.bytes.store_u32_le_slice(mut buf, 8, 0u32)
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        SYSTEM_PERFORMANCE_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, SYSTEM_PERFORMANCE_INFORMATION_SIZE.to_u32())
+            if len64 < SYSTEM_PERFORMANCE_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let total_pages = clamped_u32_pages(state.config.physical_memory_bytes)
+            let committed_pages = clamped_u32_pages(state.vm.committed_bytes())
+            let peak_pages = clamped_u32_pages(state.vm.peak_committed_bytes())
+            let avail_pages = if committed_pages >= total_pages { 0u32 } else { total_pages - committed_pages }
+            let buf: [u8; 312] = [0u8; 312]
+            std.bytes.store_u64_le_slice(mut buf, 0, uptime_100ns(state.boot_cntvct))
+            std.bytes.store_u32_le_slice(mut buf, 44, avail_pages)
+            std.bytes.store_u32_le_slice(mut buf, 48, committed_pages)
+            std.bytes.store_u32_le_slice(mut buf, 52, total_pages)
+            std.bytes.store_u32_le_slice(mut buf, 56, peak_pages)
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        SYSTEM_TIME_OF_DAY_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, SYSTEM_TIME_OF_DAY_INFORMATION_SIZE.to_u32())
+            if len64 < SYSTEM_TIME_OF_DAY_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let now_ft = current_system_filetime()
+            let up = uptime_100ns(state.boot_cntvct)
+            let boot_ft = if up >= now_ft { 0u64 } else { now_ft - up }
+            let buf: [u8; 48] = [0u8; 48]
+            std.bytes.store_u64_le_slice(mut buf, 0, boot_ft)
+            std.bytes.store_u64_le_slice(mut buf, 8, now_ft)
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS => {
+            let needed = ncpus.to_u64() * SYSTEM_LOGICAL_PROCESSOR_INFORMATION_SIZE
+            guest_write_opt_u32(ret_len_va, needed.to_u32())
+            if len64 < needed {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let buf: [u8; 2048] = [0u8; 2048]
+            for i in 0..ncpus.to_u64() {
+                let off = i * SYSTEM_LOGICAL_PROCESSOR_INFORMATION_SIZE
+                let mask = 1u64 << i.to_u32()
+                std.bytes.store_u64_le_slice(mut buf, off, mask)
+                // Relationship = RelationProcessorCore (0), Flags = 0.
+                std.bytes.store_u32_le_slice(mut buf, off + 8, 0u32)
+            }
+            if !guest_write_bytes(info_va, buf[0..needed]) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS
+    }
+}
+
+/// `NtQueryPerformanceCounter(PerformanceCounter, PerformanceFrequency)`.
+pub fn nt_query_performance_counter(
+    counter_va: u64,
+    freq_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if counter_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let count = port_guest_mem.cntvct_ordered()
+    if !guest_write_u64(counter_va, count) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if freq_va != 0 {
+        let raw_freq = port_guest_mem.cntfrq()
+        let freq = if raw_freq == 0 { 1u64 } else { raw_freq }
+        if !guest_write_u64(freq_va, freq) {
+            return STATUS_ACCESS_VIOLATION
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtQuerySystemTime(SystemTime)`.
+pub fn nt_query_system_time(
+    time_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if !guest_write_u64(time_va, current_system_filetime()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtDelayExecution(Alertable, DelayInterval)`.
+/// Negative values delay for `|interval|` 100ns units; `0` yields cleanly;
+/// positive values delay until the absolute Windows `FILETIME` (returns immediately if past).
+pub fn nt_delay_execution(
+    _alertable: u8,
+    interval_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if interval_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let dl = match parse_nt_timeout(interval_va) {
+        .Ok(d) => d
+        .Err(st) => return st
+    }
+    match dl {
+        .Immediate => {
+            let _ = nt_yield_execution()
+            STATUS_SUCCESS
+        }
+        _ => {
+            sleep_until_deadline(dl)
+            STATUS_SUCCESS
+        }
+    }
+}
+
+/// `NtYieldExecution()`.
+pub fn nt_yield_execution() -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.fence(.SeqCst)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Counted strings (`UNICODE_STRING` / `ANSI_STRING`)
+// ---------------------------------------------------------------------------
+
+priv fn write_unicode_string_hdr(
+    dest_va: u64,
+    length: u16,
+    max_length: u16,
+    buffer: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0 { return false }
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u16_le_slice(mut buf, 0, length)
+    std.bytes.store_u16_le_slice(mut buf, 2, max_length)
+    std.bytes.store_u32_le_slice(mut buf, 4, 0u32)
+    std.bytes.store_u64_le_slice(mut buf, 8, buffer)
+    guest_write_bytes(dest_va, buf)
+}
+
+priv fn read_unicode_string_hdr(
+    va: u64,
+) -> Option<win32_abi_core.UnicodeString> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return .None }
+    let buf: [u8; 16] = [0u8; 16]
+    if (try port_guest_mem.read_into(va, mut buf)).is_err() {
+        return .None
+    }
+    (try win32_abi_core.UnicodeString.read_le(buf, 0)).ok()
+}
+
+/// `RtlInitUnicodeString(DestinationString, SourceString)`.
+/// Caps `Length` at `0xFFFC` (`MaximumLength = 0xFFFE`) so `u16` length fields never wrap.
+pub fn rtl_init_unicode_string(
+    dest_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0 { return }
+    if src_va == 0 {
+        let _ = write_unicode_string_hdr(dest_va, 0, 0, 0)
+        return
+    }
+    let len_res = try win32_rt_base.wstr_len_u16(src_va, UNICODE_STRING_MAX_UNITS_NO_NUL + 1)
+    let units = match len_res {
+        .Ok(n) => std.num.min(n, UNICODE_STRING_MAX_UNITS_NO_NUL)
+        .Err(_) => UNICODE_STRING_MAX_UNITS_NO_NUL
+    }
+    let byte_len = (units * 2).to_u16()
+    let _ = write_unicode_string_hdr(dest_va, byte_len, byte_len + 2u16, src_va)
+}
+
+/// `RtlInitUnicodeStringEx(DestinationString, SourceString)`.
+/// Returns `STATUS_NAME_TOO_LONG` (`0xC000_0106`) when the source string is
+/// `>= 0xFFFE` bytes (`>= 0x7FFF` UTF-16 code units, excluding NUL) without modifying
+/// `DestinationString`.
+pub fn rtl_init_unicode_string_ex(
+    dest_va: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if src_va == 0 {
+        let _ = write_unicode_string_hdr(dest_va, 0, 0, 0)
+        return STATUS_SUCCESS
+    }
+    let units = try {
+        win32_rt_base.wstr_len_u16(src_va, UNICODE_STRING_MAX_UNITS_NO_NUL + 1)?
+    } catch {
+        win32_rt_base.StringError.Unterminated | win32_rt_base.StringError.Overflow => {
+            return STATUS_NAME_TOO_LONG
+        }
+        e => {
+            let _ = e.win32_code()
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    let byte_len = units * 2
+    if byte_len > UNICODE_STRING_MAX_BYTES_NO_NUL {
+        return STATUS_NAME_TOO_LONG
+    }
+    let len16 = byte_len.to_u16()
+    if !write_unicode_string_hdr(dest_va, len16, len16 + 2u16, src_va) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlInitAnsiString(DestinationString, SourceString)`.
+pub fn rtl_init_ansi_string(
+    dest_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0 { return }
+    let (len16, max16, buf_ptr) = if src_va == 0 {
+        (0u16, 0u16, 0u64)
+    } else {
+        let len_res = try win32_rt_base.cstr_len_u8(src_va, ANSI_STRING_MAX_BYTES_NO_NUL + 1)
+        let n = match len_res {
+            .Ok(v) => std.num.min(v, ANSI_STRING_MAX_BYTES_NO_NUL)
+            .Err(_) => ANSI_STRING_MAX_BYTES_NO_NUL
+        }
+        (n.to_u16(), (n + 1).to_u16(), src_va)
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u16_le_slice(mut buf, 0, len16)
+    std.bytes.store_u16_le_slice(mut buf, 2, max16)
+    std.bytes.store_u32_le_slice(mut buf, 4, 0u32)
+    std.bytes.store_u64_le_slice(mut buf, 8, buf_ptr)
+    let _ = guest_write_bytes(dest_va, buf)
+}
+
+priv fn ascii_upcase_u16(c: u16) -> u16 {
+    if c >= 0x0061u16 && c <= 0x007Au16 { c - 32u16 } else { c }
+}
+
+/// `RtlCompareUnicodeString(String1, String2, CaseInSensitive)`.
+/// Performs unsigned UTF-16 code-unit comparison (ASCII case folding when
+/// `case_insensitive != 0`; full NLS Unicode casing is deferred to Wave 5).
+pub fn rtl_compare_unicode_string(
+    s1_va: u64,
+    s2_va: u64,
+    case_insensitive: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let u1 = read_unicode_string_hdr(s1_va) ?? win32_abi_core.UnicodeString { length: 0, maximum_length: 0, reserved: 0, buffer: 0 }
+    let u2 = read_unicode_string_hdr(s2_va) ?? win32_abi_core.UnicodeString { length: 0, maximum_length: 0, reserved: 0, buffer: 0 }
+    let n1 = if u1.buffer == 0 { 0u64 } else { (u1.length >> 1).to_u64() }
+    let n2 = if u2.buffer == 0 { 0u64 } else { (u2.length >> 1).to_u64() }
+    let common = std.num.min(n1, n2)
+    let fold = case_insensitive != 0
+    for i in 0..common {
+        let a_raw = port_guest_mem.GuestMemSys.rd_u16(u1.buffer + i * 2)
+        let b_raw = port_guest_mem.GuestMemSys.rd_u16(u2.buffer + i * 2)
+        let a = if fold { ascii_upcase_u16(a_raw) } else { a_raw }
+        let b = if fold { ascii_upcase_u16(b_raw) } else { b_raw }
+        if a != b {
+            return a.to_u32().cast_signed() - b.to_u32().cast_signed()
+        }
+    }
+    n1.to_u32().cast_signed() - n2.to_u32().cast_signed()
+}
+
+/// `RtlEqualUnicodeString(String1, String2, CaseInSensitive)`. Returns `1` iff equal.
+pub fn rtl_equal_unicode_string(
+    s1_va: u64,
+    s2_va: u64,
+    case_insensitive: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let u1 = read_unicode_string_hdr(s1_va) ?? win32_abi_core.UnicodeString { length: 0, maximum_length: 0, reserved: 0, buffer: 0 }
+    let u2 = read_unicode_string_hdr(s2_va) ?? win32_abi_core.UnicodeString { length: 0, maximum_length: 0, reserved: 0, buffer: 0 }
+    if (u1.length >> 1) != (u2.length >> 1) {
+        return 0
+    }
+    if rtl_compare_unicode_string(s1_va, s2_va, case_insensitive) == 0 { 1 } else { 0 }
+}
+
+/// `RtlCopyUnicodeString(DestinationString, SourceString)`.
+/// Appends a trailing `0x0000` NUL when at least 2 bytes remain in `MaximumLength`.
+pub fn rtl_copy_unicode_string(
+    dest_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(dst) = read_unicode_string_hdr(dest_va) else { return }
+    if src_va == 0 {
+        let _ = write_unicode_string_hdr(dest_va, 0, dst.maximum_length, dst.buffer)
+        return
+    }
+    let .Some(src) = read_unicode_string_hdr(src_va) else {
+        let _ = write_unicode_string_hdr(dest_va, 0, dst.maximum_length, dst.buffer)
+        return
+    }
+    let src_bytes = (src.length & 0xFFFEu16).to_u64()
+    let cap_bytes = (dst.maximum_length & 0xFFFEu16).to_u64()
+    let copy_bytes = if dst.buffer == 0 || src.buffer == 0 {
+        0u64
+    } else {
+        std.num.min(src_bytes, cap_bytes)
+    }
+    if copy_bytes > 0 && checked_add64(dst.buffer, copy_bytes).is_some() && checked_add64(src.buffer, copy_bytes).is_some() {
+        port_guest_mem.GuestMemSys.move_bytes(dst.buffer, src.buffer, copy_bytes)
+    }
+    if dst.buffer != 0 && copy_bytes + 2 <= cap_bytes {
+        port_guest_mem.GuestMemSys.wr_u16(dst.buffer + copy_bytes, 0u16)
+    }
+    let _ = write_unicode_string_hdr(dest_va, copy_bytes.to_u16(), dst.maximum_length, dst.buffer)
+}
+
+// ---------------------------------------------------------------------------
+// NTSTATUS -> Win32 mapping, version, TLS last error, and termination
+// ---------------------------------------------------------------------------
+
+/// `RtlNtStatusToDosErrorNoTeb(Status)`.
+/// Maps standard Windows `NTSTATUS` values to Win32 `ERROR_*` codes, returning
+/// `ERROR_MR_MID_NOT_FOUND` (`317`) for unmapped statuses per the Windows specification.
+pub fn rtl_nt_status_to_dos_error_no_teb(status: i32) -> u32 {
+    if status == STATUS_SUCCESS || status == STATUS_WAIT_0 { return ERROR_SUCCESS }
+    if status == STATUS_TIMEOUT { return ERROR_TIMEOUT }
+    if status == STATUS_PENDING { return ERROR_IO_PENDING }
+    if status == STATUS_OBJECT_NAME_EXISTS { return ERROR_ALREADY_EXISTS }
+    if status == STATUS_BUFFER_OVERFLOW { return ERROR_MORE_DATA }
+    if status == STATUS_NO_MORE_FILES { return ERROR_NO_MORE_FILES }
+    if status == STATUS_NO_MORE_ENTRIES { return ERROR_NO_MORE_ITEMS }
+    if status == STATUS_UNSUCCESSFUL { return ERROR_GEN_FAILURE }
+    if status == STATUS_NOT_IMPLEMENTED { return ERROR_INVALID_FUNCTION }
+    if status == STATUS_INVALID_INFO_CLASS { return ERROR_INVALID_PARAMETER }
+    if status == STATUS_INFO_LENGTH_MISMATCH { return ERROR_BAD_LENGTH }
+    if status == STATUS_ACCESS_VIOLATION { return ERROR_NOACCESS }
+    if status == STATUS_INVALID_HANDLE { return ERROR_INVALID_HANDLE }
+    if status == STATUS_INVALID_PARAMETER
+        || status == STATUS_INVALID_PARAMETER_1
+        || status == STATUS_INVALID_PARAMETER_2
+        || status == STATUS_INVALID_PARAMETER_3
+        || status == STATUS_INVALID_PARAMETER_4
+        || status == STATUS_INVALID_PARAMETER_5
+        || status == STATUS_INVALID_PARAMETER_6
+        || status == STATUS_INVALID_PARAMETER_MIX
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if status == STATUS_NO_SUCH_FILE { return ERROR_FILE_NOT_FOUND }
+    if status == STATUS_INVALID_DEVICE_REQUEST { return ERROR_INVALID_FUNCTION }
+    if status == STATUS_END_OF_FILE { return ERROR_HANDLE_EOF }
+    if status == STATUS_NO_MEMORY { return ERROR_NOT_ENOUGH_MEMORY }
+    if status == STATUS_CONFLICTING_ADDRESSES { return ERROR_INVALID_ADDRESS }
+    if status == STATUS_NOT_MAPPED_VIEW { return ERROR_INVALID_ADDRESS }
+    if status == STATUS_UNABLE_TO_FREE_VM { return ERROR_INVALID_PARAMETER }
+    if status == STATUS_ACCESS_DENIED { return ERROR_ACCESS_DENIED }
+    if status == STATUS_BUFFER_TOO_SMALL { return ERROR_INSUFFICIENT_BUFFER }
+    if status == STATUS_OBJECT_TYPE_MISMATCH { return ERROR_INVALID_HANDLE }
+    if status == STATUS_NOT_COMMITTED { return ERROR_INVALID_ADDRESS }
+    if status == STATUS_OBJECT_NAME_INVALID { return ERROR_INVALID_NAME }
+    if status == STATUS_OBJECT_NAME_NOT_FOUND { return ERROR_FILE_NOT_FOUND }
+    if status == STATUS_OBJECT_NAME_COLLISION { return ERROR_ALREADY_EXISTS }
+    if status == STATUS_OBJECT_PATH_INVALID { return ERROR_BAD_PATHNAME }
+    if status == STATUS_OBJECT_PATH_NOT_FOUND { return ERROR_PATH_NOT_FOUND }
+    if status == STATUS_OBJECT_PATH_SYNTAX_BAD { return ERROR_BAD_PATHNAME }
+    if status == STATUS_SHARING_VIOLATION { return ERROR_SHARING_VIOLATION }
+    if status == STATUS_QUOTA_EXCEEDED { return ERROR_NOT_ENOUGH_QUOTA }
+    if status == STATUS_INVALID_PAGE_PROTECTION { return ERROR_INVALID_PARAMETER }
+    if status == STATUS_MUTANT_NOT_OWNED { return ERROR_NOT_OWNER }
+    if status == STATUS_SEMAPHORE_LIMIT_EXCEEDED { return ERROR_TOO_MANY_POSTS }
+    if status == STATUS_PRIVILEGE_NOT_HELD { return ERROR_PRIVILEGE_NOT_HELD }
+    if status == STATUS_PROCEDURE_NOT_FOUND { return ERROR_PROC_NOT_FOUND }
+    if status == STATUS_DISK_FULL { return ERROR_DISK_FULL }
+    if status == STATUS_INSUFFICIENT_RESOURCES { return ERROR_NO_SYSTEM_RESOURCES }
+    if status == STATUS_FILE_INVALID { return ERROR_INVALID_HANDLE }
+    if status == STATUS_FREE_VM_NOT_AT_BASE { return ERROR_INVALID_PARAMETER }
+    if status == STATUS_MEMORY_NOT_ALLOCATED { return ERROR_INVALID_ADDRESS }
+    if status == STATUS_IO_TIMEOUT { return ERROR_SEM_TIMEOUT }
+    if status == STATUS_FILE_IS_A_DIRECTORY { return ERROR_ACCESS_DENIED }
+    if status == STATUS_NOT_SUPPORTED { return ERROR_NOT_SUPPORTED }
+    if status == STATUS_NOT_SAME_DEVICE { return ERROR_NOT_SAME_DEVICE }
+    if status == STATUS_DIRECTORY_NOT_EMPTY { return ERROR_DIR_NOT_EMPTY }
+    if status == STATUS_NOT_A_DIRECTORY { return ERROR_DIRECTORY }
+    if status == STATUS_NAME_TOO_LONG { return ERROR_FILENAME_EXCED_RANGE }
+    if status == STATUS_TOO_MANY_OPENED_FILES { return ERROR_TOO_MANY_OPEN_FILES }
+    if status == STATUS_CANCELLED { return ERROR_OPERATION_ABORTED }
+    if status == STATUS_CANNOT_DELETE { return ERROR_ACCESS_DENIED }
+    if status == STATUS_FILE_CLOSED { return ERROR_INVALID_HANDLE }
+    if status == STATUS_DLL_NOT_FOUND { return ERROR_MOD_NOT_FOUND }
+    if status == STATUS_ORDINAL_NOT_FOUND { return ERROR_INVALID_ORDINAL }
+    if status == STATUS_ENTRYPOINT_NOT_FOUND { return ERROR_PROC_NOT_FOUND }
+    if status == STATUS_DLL_INIT_FAILED { return ERROR_DLL_INIT_FAILED }
+    if status == STATUS_PIPE_BROKEN { return ERROR_BROKEN_PIPE }
+    if status == STATUS_NOT_FOUND { return ERROR_NOT_FOUND }
+    if status == STATUS_HANDLE_NOT_CLOSABLE { return ERROR_INVALID_HANDLE }
+    // Facility WIN32 NTSTATUS values (`0xC007_xxxx` / `0x8007_xxxx`) unwrap directly.
+    let raw = status.cast_unsigned()
+    if (raw & 0xFFFF_0000) == 0xC007_0000 || (raw & 0xFFFF_0000) == 0x8007_0000 {
+        return raw & 0xFFFF
+    }
+    ERROR_MR_MID_NOT_FOUND
+}
+
+/// `RtlNtStatusToDosError(Status)`. Also updates `TEB.LastStatusValue` when a TEB is active.
+pub fn rtl_nt_status_to_dos_error(status: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        let _ = guest_write_u32(teb_va + win32_abi_core.TEB_LAST_STATUS, status.cast_unsigned())
+    }
+    rtl_nt_status_to_dos_error_no_teb(status)
+}
+
+/// `RtlGetVersion(VersionInformation)`.
+/// Reports Windows 10 22H2 (`10.0.19045`, `VER_PLATFORM_WIN32_NT`). Validates that
+/// `dwOSVersionInfoSize` is at least `sizeof(RTL_OSVERSIONINFOW)` (`276`) before writing
+/// so undersized guest buffers are never overrun.
+pub fn rtl_get_version(ver_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(size) = guest_read_u32(ver_va) else { return STATUS_INVALID_PARAMETER }
+    let size64 = size.to_u64()
+    if size64 < RTL_OSVERSIONINFOW_SIZE {
+        return STATUS_INVALID_PARAMETER
+    }
+    let write_len = if size64 >= RTL_OSVERSIONINFOEXW_SIZE {
+        RTL_OSVERSIONINFOEXW_SIZE
+    } else {
+        RTL_OSVERSIONINFOW_SIZE
+    }
+    let buf: [u8; 284] = [0u8; 284]
+    std.bytes.store_u32_le_slice(mut buf, 0, size)
+    std.bytes.store_u32_le_slice(mut buf, 4, win32_abi_core.OS_MAJOR)
+    std.bytes.store_u32_le_slice(mut buf, 8, win32_abi_core.OS_MINOR)
+    std.bytes.store_u32_le_slice(mut buf, 12, win32_abi_core.OS_BUILD)
+    std.bytes.store_u32_le_slice(mut buf, 16, win32_abi_core.OS_PLATFORM_WIN32_NT)
+    if write_len == RTL_OSVERSIONINFOEXW_SIZE {
+        std.bytes.store_u16_le_slice(mut buf, 276, 0u16)
+        std.bytes.store_u16_le_slice(mut buf, 278, 0u16)
+        std.bytes.store_u16_le_slice(mut buf, 280, win32_abi_core.VER_SUITE_SINGLEUSERTS.to_u16())
+        buf[282] = VER_NT_WORKSTATION
+        buf[283] = 0u8
+    }
+    if !guest_write_bytes(ver_va, buf[0..write_len]) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlGetLastWin32Error()`.
+pub fn rtl_get_last_win32_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// `RtlSetLastWin32Error(Win32Error)`.
+pub fn rtl_set_last_win32_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// `RtlSetLastWin32ErrorAndNtStatusFromNtStatus(Status)`.
+pub fn rtl_set_last_win32_error_and_nt_status_from_nt_status(
+    status: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let dos = rtl_nt_status_to_dos_error(status)
+    win32_rt_base.tls_set_last_error(dos)
+}
+
+/// `NtTerminateProcess(ProcessHandle, ExitStatus)`.
+/// Never terminates the host process:
+/// - `CURRENT_PROCESS_HANDLE` (`-1`): records `state.exit_code` and returns
+///   `NtdllCallOutcome.TerminateProcess(exit_status)`.
+/// - `0` (`NULL`): per Windows NT semantics, terminates all other threads in the
+///   current process and returns `STATUS_SUCCESS` without exiting the caller.
+/// - Any other handle: returns `STATUS_INVALID_HANDLE`.
+pub fn nt_terminate_process(
+    mut state: NtdllState,
+    process_handle: u64,
+    exit_status: u32,
+) -> NtdllCallOutcome {
+    if process_handle == CURRENT_PROCESS_HANDLE {
+        state.exit_code = .Some(exit_status)
+        return .TerminateProcess(exit_status)
+    }
+    if process_handle == 0 {
+        return .Return(status_to_u32(STATUS_SUCCESS))
+    }
+    .Return(status_to_u32(STATUS_INVALID_HANDLE))
+}
+
+/// `NtTerminateThread(ThreadHandle, ExitStatus)`.
+/// Never terminates the host thread; returns `NtdllCallOutcome.TerminateThread(exit_status)`
+/// for `CURRENT_THREAD_HANDLE` (`-2`), or `STATUS_INVALID_HANDLE` otherwise.
+pub fn nt_terminate_thread(
+    thread_handle: u64,
+    exit_status: u32,
+) -> NtdllCallOutcome {
+    if thread_handle == CURRENT_THREAD_HANDLE {
+        return .TerminateThread(exit_status)
+    }
+    .Return(status_to_u32(STATUS_INVALID_HANDLE))
+}

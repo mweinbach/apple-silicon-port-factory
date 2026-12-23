@@ -1,0 +1,517 @@
+/// Clean-room Windows NT loader routines (`LdrLoadDll`, `LdrUnloadDll`,
+/// `LdrGetDllHandle`, `LdrGetProcedureAddress`, `LdrGetProcedureAddressEx`)
+/// and DLL load/unload notification subscriptions (`LdrRegisterDllNotification`,
+/// `LdrUnregisterDllNotification`).
+///
+/// Decoupled from `port-mapper` / `port-runner` via the `LoaderHooks` service
+/// (default layer `LoaderHooks.Unavailable` returning honest `STATUS_DLL_NOT_FOUND`
+/// / `STATUS_PROCEDURE_NOT_FOUND`) so the package DAG stays strictly acyclic.
+namespace win32_ntdll
+
+priv const MAX_LDR_PATH_UNITS: u64 = 32_767
+priv const MAX_LDR_SYMBOL_BYTES: u64 = 65_535
+
+/// Errors returned by `LoaderHooks` implementations.
+@derive(Copy, Eq, Show)
+pub enum LoaderError {
+    DllNotFound
+    ProcedureNotFound
+    OrdinalNotFound
+    InvalidHandle
+    InvalidParameter
+    DllInitFailed
+    NoMemory
+}
+
+/// Map a `LoaderError` to its canonical Windows `NTSTATUS`.
+pub fn LoaderError.to_ntstatus(e: LoaderError) -> i32 {
+    match e {
+        .DllNotFound => STATUS_DLL_NOT_FOUND
+        .ProcedureNotFound => STATUS_PROCEDURE_NOT_FOUND
+        .OrdinalNotFound => STATUS_ORDINAL_NOT_FOUND
+        .InvalidHandle => STATUS_INVALID_HANDLE
+        .InvalidParameter => STATUS_INVALID_PARAMETER
+        .DllInitFailed => STATUS_DLL_INIT_FAILED
+        .NoMemory => STATUS_NO_MEMORY
+    }
+}
+
+/// Decoupled loader backend service supplied by `port-mapper` / `port-runner`.
+pub service LoaderHooks default LoaderHooks.Unavailable {
+    fn load_dll(search_path: Option<str>, flags: u32, module_name: str) -> u64 fails { LoaderError }
+    fn unload_dll(module_handle: u64) fails { LoaderError }
+    fn get_dll_handle(search_path: Option<str>, module_name: str) -> u64 fails { LoaderError }
+    fn get_procedure_address(
+        module_handle: u64,
+        key: win32_abi_core.ExportKey,
+        flags: u32,
+    ) -> u64 fails { LoaderError }
+}
+
+/// Default fail-closed `LoaderHooks` layer when no PE mapper is wired.
+pub layer LoaderHooks.Unavailable: LoaderHooks {
+    fn load_dll(_search_path: Option<str>, _flags: u32, _module_name: str) -> u64 fails { LoaderError } {
+        fail .DllNotFound
+    }
+
+    fn unload_dll(_module_handle: u64) fails { LoaderError } {
+        fail .DllNotFound
+    }
+
+    fn get_dll_handle(_search_path: Option<str>, _module_name: str) -> u64 fails { LoaderError } {
+        fail .DllNotFound
+    }
+
+    fn get_procedure_address(
+        _module_handle: u64,
+        key: win32_abi_core.ExportKey,
+        _flags: u32,
+    ) -> u64 fails { LoaderError } {
+        match key {
+            .Name(_) => fail .ProcedureNotFound
+            .Ordinal(_) => fail .OrdinalNotFound
+        }
+    }
+}
+
+priv fn read_opt_search_path(
+    path_va: u64,
+) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0 {
+        return .Ok(.None)
+    }
+    let s = try {
+        win32_rt_base.read_wstr_u16(path_va, MAX_LDR_PATH_UNITS)?
+    } catch {
+        win32_rt_base.StringError.Unterminated => return .Err(STATUS_NAME_TOO_LONG)
+        win32_rt_base.StringError.Overflow => return .Err(STATUS_NAME_TOO_LONG)
+        win32_rt_base.StringError.InvalidUtf16 => return .Err(STATUS_OBJECT_NAME_INVALID)
+        _ => return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(.Some(s))
+}
+
+priv fn read_module_name_us(
+    name_va: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let s = try {
+        win32_rt_base.read_unicode_string(name_va, MAX_LDR_PATH_UNITS)?
+    } catch {
+        win32_rt_base.StringError.Unterminated => return .Err(STATUS_NAME_TOO_LONG)
+        win32_rt_base.StringError.Overflow => return .Err(STATUS_NAME_TOO_LONG)
+        win32_rt_base.StringError.InvalidUtf16 => return .Err(STATUS_OBJECT_NAME_INVALID)
+        _ => return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if s.is_empty() {
+        return .Err(STATUS_OBJECT_NAME_INVALID)
+    }
+    .Ok(s)
+}
+
+/// `LdrLoadDll(PathToFile, Flags, ModuleFileName, ModuleHandle)`.
+/// Note per Win64 `ntdll` ABI: `PathToFile` is an optional NUL-terminated UTF-16LE
+/// `PWSTR`, `Flags` is an optional `PULONG`, and `ModuleFileName` is a `PUNICODE_STRING`.
+pub fn ldr_load_dll(
+    path_to_file_va: u64,
+    flags_va: u64,
+    module_name_va: u64,
+    module_handle_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, LoaderHooks } {
+    if module_handle_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let search_path = match read_opt_search_path(path_to_file_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let flags: u32 = if flags_va != 0 {
+        let .Some(f) = guest_read_u32(flags_va) else { return STATUS_ACCESS_VIOLATION }
+        f
+    } else {
+        0u32
+    }
+    let name = match read_module_name_us(module_name_va) {
+        .Ok(n) => n
+        .Err(st) => return st
+    }
+    let handle = try {
+        LoaderHooks.load_dll(search_path, flags, name)?
+    } catch {
+        e => {
+            let _ = guest_write_u64(module_handle_out_va, 0)
+            return e.to_ntstatus()
+        }
+    }
+    if !guest_write_u64(module_handle_out_va, handle) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `LdrUnloadDll(ModuleHandle)`.
+pub fn ldr_unload_dll(
+    module_handle: u64,
+) -> i32 needs { LoaderHooks } {
+    if module_handle == 0 {
+        return STATUS_DLL_NOT_FOUND
+    }
+    try {
+        LoaderHooks.unload_dll(module_handle)?
+        STATUS_SUCCESS
+    } catch {
+        e => e.to_ntstatus()
+    }
+}
+
+/// `LdrGetDllHandle(DllPath, DllCharacteristics, DllName, DllHandle)`.
+pub fn ldr_get_dll_handle(
+    dll_path_va: u64,
+    _dll_chars_va: u64,
+    dll_name_va: u64,
+    dll_handle_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, LoaderHooks } {
+    if dll_handle_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let search_path = match read_opt_search_path(dll_path_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let name = match read_module_name_us(dll_name_va) {
+        .Ok(n) => n
+        .Err(st) => return st
+    }
+    let handle = try {
+        LoaderHooks.get_dll_handle(search_path, name)?
+    } catch {
+        e => {
+            let _ = guest_write_u64(dll_handle_out_va, 0)
+            return e.to_ntstatus()
+        }
+    }
+    if !guest_write_u64(dll_handle_out_va, handle) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `LdrGetProcedureAddressEx(ModuleHandle, ProcedureName, Ordinal, ProcedureAddress, Flags)`.
+pub fn ldr_get_procedure_address_ex(
+    module_handle: u64,
+    proc_name_va: u64,
+    ordinal: u32,
+    proc_addr_out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, LoaderHooks } {
+    if proc_addr_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if module_handle == 0 {
+        let _ = guest_write_u64(proc_addr_out_va, 0)
+        return STATUS_INVALID_HANDLE
+    }
+    let key: win32_abi_core.ExportKey = if proc_name_va != 0 {
+        let .Ok(name) = try win32_rt_base.read_ansi_string(proc_name_va, MAX_LDR_SYMBOL_BYTES) else {
+            let _ = guest_write_u64(proc_addr_out_va, 0)
+            return STATUS_INVALID_PARAMETER
+        }
+        if name.is_empty() {
+            let _ = guest_write_u64(proc_addr_out_va, 0)
+            return STATUS_INVALID_PARAMETER
+        }
+        .Name(name)
+    } else {
+        if ordinal == 0 || ordinal > 0xFFFF {
+            let _ = guest_write_u64(proc_addr_out_va, 0)
+            return STATUS_INVALID_PARAMETER
+        }
+        .Ordinal(ordinal.to_u16())
+    }
+    let addr = try {
+        LoaderHooks.get_procedure_address(module_handle, key, flags)?
+    } catch {
+        e => {
+            let _ = guest_write_u64(proc_addr_out_va, 0)
+            return e.to_ntstatus()
+        }
+    }
+    if !guest_write_u64(proc_addr_out_va, addr) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `LdrGetProcedureAddress(ModuleHandle, ProcedureName, Ordinal, ProcedureAddress)`.
+pub fn ldr_get_procedure_address(
+    module_handle: u64,
+    proc_name_va: u64,
+    ordinal: u32,
+    proc_addr_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, LoaderHooks } {
+    ldr_get_procedure_address_ex(module_handle, proc_name_va, ordinal, proc_addr_out_va, 0)
+}
+
+// ---------------------------------------------------------------------------
+// DLL load/unload notifications (`LdrRegisterDllNotification` / `Unregister`)
+// ---------------------------------------------------------------------------
+
+/// One registered DLL notification subscriber.
+@derive(Copy, Eq, Show)
+pub struct DllNotificationEntry {
+    pub cookie: u64
+    pub callback: u64
+    pub context: u64
+}
+
+/// Invocation descriptor emitted for each subscriber during `notify_dll_*_with`.
+/// `data_va` points to a valid 40-byte Win64 `LDR_DLL_LOADED_NOTIFICATION_DATA`
+/// (or `LDR_DLL_UNLOADED_NOTIFICATION_DATA`) struct in guest memory for the duration
+/// of the callback.
+@derive(Copy, Eq, Show)
+pub struct DllNotificationCall {
+    pub cookie: u64
+    pub reason: u32
+    pub callback: u64
+    pub data_va: u64
+    pub context: u64
+}
+
+/// Ordered registry of active DLL notification subscribers.
+pub struct DllNotificationTable {
+    priv next_cookie: u64
+    priv entries: Vec<DllNotificationEntry>
+}
+
+pub fn DllNotificationTable.new() -> DllNotificationTable {
+    DllNotificationTable {
+        next_cookie: 1
+        entries: Vec.new()
+    }
+}
+
+pub fn DllNotificationTable.len(t: DllNotificationTable) -> u64 {
+    t.entries.len()
+}
+
+pub fn DllNotificationTable.clear(mut t: DllNotificationTable) {
+    t.entries.clear()
+}
+
+/// Return a snapshot of subscribers in registration order (safe across reentrant updates).
+pub fn DllNotificationTable.snapshot(t: DllNotificationTable) -> Vec<DllNotificationEntry> {
+    let out: Vec<DllNotificationEntry> = Vec.with_capacity(t.entries.len())
+    for e in t.entries {
+        out.push(e)
+    }
+    out
+}
+
+/// `LdrRegisterDllNotification(Flags, NotificationFunction, Context, Cookie)`.
+/// Strictly validates `Flags == 0` per the Windows specification, rejects null
+/// `NotificationFunction` or `Cookie`, and writes a unique non-zero `u64` cookie.
+pub fn ldr_register_dll_notification(
+    mut state: NtdllState,
+    flags: u32,
+    callback: u64,
+    context: u64,
+    cookie_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0 || callback == 0 || cookie_out_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let cookie = state.dll_notifications.next_cookie
+    let .Some(next) = checked_add64(cookie, 1) else {
+        return STATUS_NO_MEMORY
+    }
+    if !guest_write_u64(cookie_out_va, cookie) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    state.dll_notifications.next_cookie = next
+    state.dll_notifications.entries.push(DllNotificationEntry { cookie, callback, context })
+    STATUS_SUCCESS
+}
+
+/// `LdrUnregisterDllNotification(Cookie)`.
+/// Removes the matching subscriber while preserving registration order of remaining ones.
+pub fn ldr_unregister_dll_notification(
+    mut state: NtdllState,
+    cookie: u64,
+) -> i32 {
+    if cookie == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let before = state.dll_notifications.entries.len()
+    state.dll_notifications.entries.retain { e => e.cookie != cookie }
+    if state.dll_notifications.entries.len() == before {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// Build a temporary `PROT_RW` guest buffer containing the Win64 40-byte
+/// `LDR_DLL_LOADED_NOTIFICATION_DATA` struct, two `UNICODE_STRING` headers,
+/// and their NUL-terminated UTF-16LE payloads, invoke `emit` for every subscriber
+/// in registration order, and unmap the temporary buffer before returning.
+pub fn notify_dll_event_with(
+    state: NtdllState,
+    reason: u32,
+    full_name: str,
+    base_name: str,
+    dll_base: u64,
+    size_of_image: u32,
+    emit: DllNotificationCall -> (),
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let subscribers = state.dll_notifications.snapshot()
+    if subscribers.is_empty() {
+        return 0
+    }
+    let full_utf16 = win32_rt_base.utf8_to_utf16le_z(full_name)
+    let base_utf16 = win32_rt_base.utf8_to_utf16le_z(base_name)
+    let full_max = std.num.min(full_utf16.len(), 0xFFFE)
+    let base_max = std.num.min(base_utf16.len(), 0xFFFE)
+    let full_len = if full_max >= 2 { full_max - 2 } else { 0 }
+    let base_len = if base_max >= 2 { base_max - 2 } else { 0 }
+
+    // Layout inside the scratch page(s):
+    //   [0x00..0x28): LDR_DLL_LOADED_NOTIFICATION_DATA (40 bytes)
+    //   [0x28..0x38): FullDllName UNICODE_STRING (16 bytes)
+    //   [0x38..0x48): BaseDllName UNICODE_STRING (16 bytes)
+    //   [0x48..):     FullDllName UTF-16LE bytes (including NUL)
+    //   [...):        BaseDllName UTF-16LE bytes (including NUL)
+    let off_full_us: u64 = 0x28
+    let off_base_us: u64 = 0x38
+    let off_full_buf: u64 = 0x48
+    let off_base_buf: u64 = off_full_buf + full_max
+    let total_need: u64 = off_base_buf + base_max
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(map_len) = align_up64(total_need, eff_ps) else { return 0 }
+    let .Some(buf_va) = guest_vm_alloc_rw(map_len) else { return 0 }
+    let full_us_va = buf_va + off_full_us
+    let base_us_va = buf_va + off_base_us
+    let full_buf_va = buf_va + off_full_buf
+    let base_buf_va = buf_va + off_base_buf
+
+    let hdr: [u8; 40] = [0u8; 40]
+    std.bytes.store_u32_le_slice(mut hdr, 0, 0u32)
+    std.bytes.store_u32_le_slice(mut hdr, 4, 0u32)
+    std.bytes.store_u64_le_slice(mut hdr, 8, full_us_va)
+    std.bytes.store_u64_le_slice(mut hdr, 16, base_us_va)
+    std.bytes.store_u64_le_slice(mut hdr, 24, dll_base)
+    std.bytes.store_u32_le_slice(mut hdr, 32, size_of_image)
+    std.bytes.store_u32_le_slice(mut hdr, 36, 0u32)
+    let _ = guest_write_bytes(buf_va, hdr)
+    let _ = write_unicode_string_hdr(full_us_va, full_len.to_u16(), full_max.to_u16(), full_buf_va)
+    let _ = write_unicode_string_hdr(base_us_va, base_len.to_u16(), base_max.to_u16(), base_buf_va)
+    if full_max > 0 {
+        let _ = guest_write_bytes(full_buf_va, full_utf16.view_of()[0..full_max])
+    }
+    if base_max > 0 {
+        let _ = guest_write_bytes(base_buf_va, base_utf16.view_of()[0..base_max])
+    }
+
+    let dispatched: u64 = 0
+    for entry in subscribers {
+        emit(DllNotificationCall {
+            cookie: entry.cookie
+            reason
+            callback: entry.callback
+            data_va: buf_va
+            context: entry.context
+        })
+        dispatched += 1
+    }
+    let _ = guest_vm_free(buf_va, map_len)
+    dispatched
+}
+
+/// Convenience wrapper for `LDR_DLL_NOTIFICATION_REASON_LOADED` with a custom emitter.
+pub fn notify_dll_loaded_with(
+    state: NtdllState,
+    full_name: str,
+    base_name: str,
+    dll_base: u64,
+    size_of_image: u32,
+    emit: DllNotificationCall -> (),
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    notify_dll_event_with(
+        state,
+        LDR_DLL_NOTIFICATION_REASON_LOADED,
+        full_name,
+        base_name,
+        dll_base,
+        size_of_image,
+        emit,
+    )
+}
+
+/// Convenience wrapper for `LDR_DLL_NOTIFICATION_REASON_UNLOADED` with a custom emitter.
+pub fn notify_dll_unloaded_with(
+    state: NtdllState,
+    full_name: str,
+    base_name: str,
+    dll_base: u64,
+    size_of_image: u32,
+    emit: DllNotificationCall -> (),
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    notify_dll_event_with(
+        state,
+        LDR_DLL_NOTIFICATION_REASON_UNLOADED,
+        full_name,
+        base_name,
+        dll_base,
+        size_of_image,
+        emit,
+    )
+}
+
+/// Emit `LDR_DLL_NOTIFICATION_REASON_LOADED` notifications through `x86_eh.GuestDispatch`
+/// in registration order. Returns the number of callbacks invoked.
+pub fn notify_dll_loaded(
+    state: NtdllState,
+    full_name: str,
+    base_name: str,
+    dll_base: u64,
+    size_of_image: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let invoked: u64 = 0
+    let _ = notify_dll_loaded_with(state, full_name, base_name, dll_base, size_of_image) { call =>
+        if (try x86_eh.GuestDispatch.call_guest4(
+            call.callback,
+            call.reason.to_u64(),
+            call.data_va,
+            call.context,
+            0,
+        )).is_ok() {
+            invoked += 1
+        }
+    }
+    invoked
+}
+
+/// Emit `LDR_DLL_NOTIFICATION_REASON_UNLOADED` notifications through `x86_eh.GuestDispatch`
+/// in registration order. Returns the number of callbacks invoked.
+pub fn notify_dll_unloaded(
+    state: NtdllState,
+    full_name: str,
+    base_name: str,
+    dll_base: u64,
+    size_of_image: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let invoked: u64 = 0
+    let _ = notify_dll_unloaded_with(state, full_name, base_name, dll_base, size_of_image) { call =>
+        if (try x86_eh.GuestDispatch.call_guest4(
+            call.callback,
+            call.reason.to_u64(),
+            call.data_va,
+            call.context,
+            0,
+        )).is_ok() {
+            invoked += 1
+        }
+    }
+    invoked
+}

@@ -1,0 +1,965 @@
+/// Clean-room Windows NT synchronization primitives and wait routines reusing
+/// `win32_rt_base` (`Event`, `Mutex`, `Semaphore`, `CritSec`, `SrwLock`,
+/// `SyncRegion`) and ARM64 monotonic counter deadlines (`cntvct_ordered`/`cntfrq`).
+///
+/// Covers:
+/// - Events: `NtCreateEvent`, `NtSetEvent`, `NtResetEvent`, `NtClearEvent`, `NtPulseEvent`
+/// - Mutants: `NtCreateMutant`, `NtReleaseMutant`
+/// - Semaphores: `NtCreateSemaphore`, `NtReleaseSemaphore`
+/// - Waitable timers: `NtCreateTimer`, `NtSetTimer`, `NtCancelTimer`
+/// - Waits: `NtWaitForSingleObject`, `NtWaitForMultipleObjects` (`WaitAll` & `WaitAny`)
+/// - Critical sections: `RtlInitializeCriticalSection{,AndSpinCount,Ex}`,
+///   `RtlEnterCriticalSection`, `RtlTryEnterCriticalSection`,
+///   `RtlLeaveCriticalSection`, `RtlDeleteCriticalSection`
+/// - SRW locks: `RtlInitializeSRWLock`, `RtlAcquireSRWLock{Exclusive,Shared}`,
+///   `RtlTryAcquireSRWLock{Exclusive,Shared}`, `RtlReleaseSRWLock{Exclusive,Shared}`
+namespace win32_ntdll
+
+priv const SYNC_SPIN_ITERS: u32 = 64
+priv const SYNC_MAX_SLEEP_SLICE_NS: u64 = 200_000
+priv const RTL_CRITSEC_FLAG_MASK: u32 = 0xFF00_0000
+
+/// Growable pool of `win32_rt_base.SyncRegion` slabs backing kernel sync objects.
+pub struct SyncPool {
+    priv slabs: Vec<win32_rt_base.SyncRegion>
+    priv slab_bytes: u64
+}
+
+/// Create a `SyncPool` pre-seeded with one slab of `slab_bytes`.
+pub fn SyncPool.new(
+    slab_bytes: u64,
+) -> SyncPool needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.SyncError } {
+    let first = win32_rt_base.SyncRegion.create(slab_bytes)?
+    let slabs: Vec<win32_rt_base.SyncRegion> = Vec.with_capacity(4)
+    slabs.push(first)
+    SyncPool { slabs: move slabs, slab_bytes }
+}
+
+/// Allocate an aligned backing slot of `bytes` (growing with a new slab if full).
+pub fn SyncPool.alloc_slot(
+    mut pool: SyncPool,
+    bytes: u64,
+    align: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.SyncError } {
+    let n = pool.slabs.len()
+    if n > 0 {
+        let last = pool.slabs[n - 1]
+        if (try last.alloc_slot(bytes, align)) is .Ok(addr) {
+            pool.slabs[n - 1] = last
+            return addr
+        }
+    }
+    let next_sz = std.num.max(pool.slab_bytes, bytes + align)
+    let fresh = win32_rt_base.SyncRegion.create(next_sz)?
+    let addr = fresh.alloc_slot(bytes, align)?
+    pool.slabs.push(fresh)
+    addr
+}
+
+/// Unmap every slab owned by `pool`. Safe to call more than once.
+pub fn SyncPool.destroy(mut pool: SyncPool) needs { port_guest_mem.GuestMemSys } {
+    for slab in mut pool.slabs {
+        let _ = (try slab.destroy()).is_ok()
+    }
+    pool.slabs.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Time / deadline helpers (shared with `sys.blood`)
+// ---------------------------------------------------------------------------
+
+/// Convert a duration in 100-nanosecond NT ticks into ARM64 `cntvct` ticks (rounding up).
+priv fn hns_to_cntvct_ticks(hns: u64, freq: u64) -> u64 {
+    if hns == 0 || freq == 0 { return 0 }
+    let secs = hns / 10_000_000
+    let rem = hns % 10_000_000
+    let whole = std.u64.saturating_mul(secs, freq)
+    let frac = std.u64.saturating_add(std.u64.saturating_mul(rem, freq), 9_999_999) / 10_000_000
+    std.u64.saturating_add(whole, frac)
+}
+
+/// Convert `milliseconds` into ARM64 `cntvct` ticks (rounding up).
+priv fn ms_to_cntvct_ticks(ms: u64, freq: u64) -> u64 {
+    if ms == 0 || freq == 0 { return 0 }
+    let secs = ms / 1000
+    let rem = ms % 1000
+    let whole = std.u64.saturating_mul(secs, freq)
+    let frac = std.u64.saturating_add(std.u64.saturating_mul(rem, freq), 999) / 1000
+    std.u64.saturating_add(whole, frac)
+}
+
+/// Read the unsigned magnitude of a negative `i64` (handles `i64.MIN` without overflow).
+@overflow(wrap)
+priv fn neg_i64_magnitude(v: i64) -> u64 {
+    0u64 - v.cast_unsigned()
+}
+
+@derive(Copy, Eq)
+priv enum NtDeadline {
+    Infinite
+    Immediate
+    At { ticks: u64, freq: u64 }
+}
+
+/// Decode a Windows NT `PLARGE_INTEGER` timeout pointer (`0` = infinite, `0` value = poll,
+/// negative = relative 100ns ticks, positive = absolute Windows `FILETIME` 100ns ticks).
+@overflow(wrap)
+priv fn parse_nt_timeout(
+    timeout_va: u64,
+) -> Result<NtDeadline, i32> needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if timeout_va == 0 {
+        return .Ok(.Infinite)
+    }
+    let .Some(raw) = guest_read_u64(timeout_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let val = raw.cast_signed()
+    if val == 0 {
+        return .Ok(.Immediate)
+    }
+    let freq = port_guest_mem.cntfrq()
+    let now = port_guest_mem.cntvct_ordered()
+    if val < 0 {
+        let hns = neg_i64_magnitude(val)
+        let delta = hns_to_cntvct_ticks(hns, freq)
+        return .Ok(.At { ticks: now + delta, freq })
+    }
+    let now_ft = current_system_filetime()
+    let target_ft = raw
+    if target_ft <= now_ft {
+        return .Ok(.Immediate)
+    }
+    let delta = hns_to_cntvct_ticks(target_ft - now_ft, freq)
+    .Ok(.At { ticks: now + delta, freq })
+}
+
+@overflow(wrap)
+priv fn deadline_remaining_ns(dl: NtDeadline) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match dl {
+        .Infinite => .Some(SYNC_MAX_SLEEP_SLICE_NS)
+        .Immediate => .None
+        .At { ticks, freq } => {
+            if freq == 0 { return .None }
+            let now = port_guest_mem.cntvct_ordered()
+            let diff = ticks.cast_signed() - now.cast_signed()
+            if diff <= 0 { return .None }
+            let rem_ticks = diff.cast_unsigned()
+            let whole_s = rem_ticks / freq
+            let rem_t = rem_ticks % freq
+            if whole_s > 10_000_000 {
+                return .Some(SYNC_MAX_SLEEP_SLICE_NS)
+            }
+            let ns = (whole_s * 1_000_000_000) + ((rem_t * 1_000_000_000) / freq)
+            .Some(if ns == 0 { 1 } else { ns })
+        }
+    }
+}
+
+/// Sleep/spin one backoff step toward `dl`, returning `false` once `dl` has expired.
+priv fn sleep_backoff_step(dl: NtDeadline, spin: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(rem) = deadline_remaining_ns(dl) else { return false }
+    if spin < SYNC_SPIN_ITERS {
+        port_guest_mem.fence(.Acquire)
+        return true
+    }
+    let slice = std.num.min(rem, SYNC_MAX_SLEEP_SLICE_NS)
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(slice)
+    flag.close()
+    true
+}
+
+/// Sleep until `dl` expires using `WaitFlag.wait_timeout` (no `.Clock` sleep needed).
+priv fn sleep_until_deadline(dl: NtDeadline) needs { port_guest_mem.GuestMemSys } {
+    let spin: u32 = 0
+    while sleep_backoff_step(dl, spin) {
+        spin = if spin < SYNC_SPIN_ITERS { spin + 1 } else { spin }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// `NtCreateEvent(EventHandle, DesiredAccess, ObjectAttributes, EventType, InitialState)`.
+pub fn nt_create_event(
+    mut state: NtdllState,
+    handle_out_va: u64,
+    _desired_access: u32,
+    obj_attrs_va: u64,
+    event_type: u32,
+    initial_state: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let reset_mode: win32_rt_base.EventReset = match event_type {
+        EVENT_TYPE_NOTIFICATION => .Manual
+        EVENT_TYPE_SYNCHRONIZATION => .Auto
+        _ => return STATUS_INVALID_PARAMETER
+    }
+    let oa = match read_opt_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let .Ok(slot) = try state.sync_pool.alloc_slot(win32_rt_base.EVENT_STATE_SIZE, 8) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    let .Ok(ev) = try win32_rt_base.Event.init_at(slot, reset_mode, initial_state != 0) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    let flags = match oa {
+        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
+        .None => 0u32
+    }
+    let handle = try {
+        state.handles.insert_with_flags(.Event, flags, .Event(ev))?
+    } catch {
+        e => return map_handle_err(e)
+    }
+    if !guest_write_u64(handle_out_va, handle) {
+        let _ = (try state.handles.close(handle)).is_ok()
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+priv fn get_event(state: NtdllState, handle: u64) -> Result<win32_rt_base.Event, i32> {
+    let .Some(obj) = state.handles.get(handle) else { return .Err(STATUS_INVALID_HANDLE) }
+    let .Event(ev) = obj else { return .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+    .Ok(ev)
+}
+
+/// `NtSetEvent(EventHandle, PreviousState)`.
+pub fn nt_set_event(
+    state: NtdllState,
+    handle: u64,
+    prev_state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ev = match get_event(state, handle) {
+        .Ok(e) => e
+        .Err(st) => return st
+    }
+    let .Ok(was_unsignaled) = try ev.set() else { return STATUS_UNSUCCESSFUL }
+    let prev: u32 = if was_unsignaled { 0u32 } else { 1u32 }
+    guest_write_opt_u32(prev_state_va, prev)
+    STATUS_SUCCESS
+}
+
+/// `NtResetEvent(EventHandle, PreviousState)`.
+pub fn nt_reset_event(
+    state: NtdllState,
+    handle: u64,
+    prev_state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ev = match get_event(state, handle) {
+        .Ok(e) => e
+        .Err(st) => return st
+    }
+    let .Ok(prev) = try port_guest_mem.atomic_xchg_u32(ev.addr, 0, .AcqRel) else {
+        return STATUS_UNSUCCESSFUL
+    }
+    guest_write_opt_u32(prev_state_va, if prev != 0 { 1u32 } else { 0u32 })
+    STATUS_SUCCESS
+}
+
+/// `NtClearEvent(EventHandle)`.
+pub fn nt_clear_event(
+    state: NtdllState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ev = match get_event(state, handle) {
+        .Ok(e) => e
+        .Err(st) => return st
+    }
+    if (try ev.reset()).is_err() { return STATUS_UNSUCCESSFUL }
+    STATUS_SUCCESS
+}
+
+/// `NtPulseEvent(EventHandle, PreviousState)`.
+pub fn nt_pulse_event(
+    state: NtdllState,
+    handle: u64,
+    prev_state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ev = match get_event(state, handle) {
+        .Ok(e) => e
+        .Err(st) => return st
+    }
+    let .Ok(prev) = try port_guest_mem.atomic_xchg_u32(ev.addr, 1, .AcqRel) else {
+        return STATUS_UNSUCCESSFUL
+    }
+    port_guest_mem.fence(.SeqCst)
+    if (try ev.reset()).is_err() { return STATUS_UNSUCCESSFUL }
+    guest_write_opt_u32(prev_state_va, if prev != 0 { 1u32 } else { 0u32 })
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Mutants
+// ---------------------------------------------------------------------------
+
+/// `NtCreateMutant(MutantHandle, DesiredAccess, ObjectAttributes, InitialOwner)`.
+pub fn nt_create_mutant(
+    mut state: NtdllState,
+    handle_out_va: u64,
+    _desired_access: u32,
+    obj_attrs_va: u64,
+    initial_owner: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let oa = match read_opt_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let .Ok(slot) = try state.sync_pool.alloc_slot(win32_rt_base.MUTEX_STATE_SIZE, 8) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    let .Ok(mtx) = try win32_rt_base.Mutex.init_at(slot, initial_owner != 0) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    let flags = match oa {
+        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
+        .None => 0u32
+    }
+    let handle = try {
+        state.handles.insert_with_flags(.Mutex, flags, .Mutant(mtx))?
+    } catch {
+        e => return map_handle_err(e)
+    }
+    if !guest_write_u64(handle_out_va, handle) {
+        let _ = (try state.handles.close(handle)).is_ok()
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtReleaseMutant(MutantHandle, PreviousCount)`.
+/// Note: in NT's signed `KMUTANT` convention, `PreviousCount` is `1 - recursion_count`
+/// (i.e. `0` when releasing the last recursion level, `-1` for recursion depth 2, etc.).
+@overflow(wrap)
+pub fn nt_release_mutant(
+    state: NtdllState,
+    handle: u64,
+    prev_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = state.handles.get(handle) else { return STATUS_INVALID_HANDLE }
+    let .Mutant(mtx) = obj else { return STATUS_OBJECT_TYPE_MISMATCH }
+    let tid = current_tid_u64()
+    let .Ok(owner) = try mtx.owner_tid() else { return STATUS_UNSUCCESSFUL }
+    if owner != tid {
+        return STATUS_MUTANT_NOT_OWNED
+    }
+    let .Ok(rec) = try mtx.recursion_count() else { return STATUS_UNSUCCESSFUL }
+    if (try mtx.release_as(tid)) is .Err(e) {
+        if e is .NotOwner { return STATUS_MUTANT_NOT_OWNED }
+        return STATUS_UNSUCCESSFUL
+    }
+    let prev_nt: i32 = 1i32 - rec.cast_signed()
+    guest_write_opt_u32(prev_count_va, prev_nt.cast_unsigned())
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Semaphores
+// ---------------------------------------------------------------------------
+
+/// `NtCreateSemaphore(SemaphoreHandle, DesiredAccess, ObjectAttributes, InitialCount, MaximumCount)`.
+pub fn nt_create_semaphore(
+    mut state: NtdllState,
+    handle_out_va: u64,
+    _desired_access: u32,
+    obj_attrs_va: u64,
+    initial_count: i32,
+    maximum_count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if maximum_count <= 0 || initial_count < 0 || initial_count > maximum_count {
+        return STATUS_INVALID_PARAMETER
+    }
+    let oa = match read_opt_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let .Ok(slot) = try state.sync_pool.alloc_slot(win32_rt_base.SEMAPHORE_STATE_SIZE, 8) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    let .Ok(sem) = try win32_rt_base.Semaphore.init_at(slot, initial_count.cast_unsigned(), maximum_count.cast_unsigned()) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    let flags = match oa {
+        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
+        .None => 0u32
+    }
+    let handle = try {
+        state.handles.insert_with_flags(.Semaphore, flags, .Semaphore(sem))?
+    } catch {
+        e => return map_handle_err(e)
+    }
+    if !guest_write_u64(handle_out_va, handle) {
+        let _ = (try state.handles.close(handle)).is_ok()
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtReleaseSemaphore(SemaphoreHandle, ReleaseCount, PreviousCount)`.
+pub fn nt_release_semaphore(
+    state: NtdllState,
+    handle: u64,
+    release_count: i32,
+    prev_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if release_count <= 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(obj) = state.handles.get(handle) else { return STATUS_INVALID_HANDLE }
+    let .Semaphore(sem) = obj else { return STATUS_OBJECT_TYPE_MISMATCH }
+    let rel_res = try sem.release(release_count.cast_unsigned())
+    let prev = match rel_res {
+        .Ok(v) => v
+        .Err(win32_rt_base.SyncError.TooManyPosts) => return STATUS_SEMAPHORE_LIMIT_EXCEEDED
+        .Err(win32_rt_base.SyncError.InvalidCount) => return STATUS_INVALID_PARAMETER
+        .Err(_) => return STATUS_UNSUCCESSFUL
+    }
+    guest_write_opt_u32(prev_count_va, prev)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Waitable timers (`NtCreateTimer`, `NtSetTimer`, `NtCancelTimer`)
+// ---------------------------------------------------------------------------
+
+/// `NtCreateTimer(TimerHandle, DesiredAccess, ObjectAttributes, TimerType)`.
+pub fn nt_create_timer(
+    mut state: NtdllState,
+    handle_out_va: u64,
+    _desired_access: u32,
+    obj_attrs_va: u64,
+    timer_type: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let manual_reset = match timer_type {
+        TIMER_TYPE_NOTIFICATION => true
+        TIMER_TYPE_SYNCHRONIZATION => false
+        _ => return STATUS_INVALID_PARAMETER
+    }
+    let oa = match read_opt_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let flags = match oa {
+        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
+        .None => 0u32
+    }
+    let timer = TimerObject {
+        manual_reset
+        armed: false
+        signaled: false
+        deadline_ticks: 0
+        period_ticks: 0
+    }
+    let handle = try {
+        state.handles.insert_with_flags(.Timer, flags, .Timer(timer))?
+    } catch {
+        e => return map_handle_err(e)
+    }
+    if !guest_write_u64(handle_out_va, handle) {
+        let _ = (try state.handles.close(handle)).is_ok()
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtSetTimer(TimerHandle, DueTime, TimerApcRoutine, TimerContext, ResumeTimer, Period, PreviousState)`.
+/// Returns `STATUS_NOT_IMPLEMENTED` if `TimerApcRoutine != 0`.
+@overflow(wrap)
+pub fn nt_set_timer(
+    mut state: NtdllState,
+    handle: u64,
+    due_time_va: u64,
+    apc_routine: u64,
+    _apc_context: u64,
+    _resume_timer: u8,
+    period_ms: i32,
+    prev_state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if due_time_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if period_ms < 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if apc_routine != 0 {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    let dl = match parse_nt_timeout(due_time_va) {
+        .Ok(d) => d
+        .Err(st) => return st
+    }
+    let freq = port_guest_mem.cntfrq()
+    let now = port_guest_mem.cntvct_ordered()
+    let period_ticks = ms_to_cntvct_ticks(period_ms.cast_unsigned().to_u64(), freq)
+    let (armed, signaled, deadline_ticks) = match dl {
+        .Immediate => {
+            if period_ticks > 0 {
+                (true, true, now + period_ticks)
+            } else {
+                (false, true, 0u64)
+            }
+        }
+        .At { ticks, .. } => (true, false, ticks)
+        .Infinite => (false, false, 0u64)
+    }
+    let result_code: i32 = STATUS_INVALID_HANDLE
+    let prev_sig: u8 = 0u8
+    let _ = state.handles.get_mut(handle) { mut obj =>
+        if obj is .Timer(t) {
+            let tm = t
+            prev_sig = if refresh_timer(mut tm, now) { 1u8 } else { 0u8 }
+            tm.armed = armed
+            tm.signaled = signaled
+            tm.deadline_ticks = deadline_ticks
+            tm.period_ticks = period_ticks
+            obj = .Timer(tm)
+            result_code = STATUS_SUCCESS
+        } else {
+            result_code = STATUS_OBJECT_TYPE_MISMATCH
+        }
+    }
+    if result_code != STATUS_SUCCESS {
+        return result_code
+    }
+    guest_write_opt_u8(prev_state_va, prev_sig)
+    STATUS_SUCCESS
+}
+
+/// `NtCancelTimer(TimerHandle, CurrentState)`.
+pub fn nt_cancel_timer(
+    mut state: NtdllState,
+    handle: u64,
+    cur_state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let now = port_guest_mem.cntvct_ordered()
+    let result_code: i32 = STATUS_INVALID_HANDLE
+    let prev_sig: u8 = 0u8
+    let _ = state.handles.get_mut(handle) { mut obj =>
+        if obj is .Timer(t) {
+            let tm = t
+            prev_sig = if refresh_timer(mut tm, now) { 1u8 } else { 0u8 }
+            tm.armed = false
+            tm.signaled = false
+            tm.deadline_ticks = 0
+            tm.period_ticks = 0
+            obj = .Timer(tm)
+            result_code = STATUS_SUCCESS
+        } else {
+            result_code = STATUS_OBJECT_TYPE_MISMATCH
+        }
+    }
+    if result_code != STATUS_SUCCESS {
+        return result_code
+    }
+    guest_write_opt_u8(cur_state_va, prev_sig)
+    STATUS_SUCCESS
+}
+
+@overflow(wrap)
+priv fn refresh_timer(mut t: TimerObject, now: u64) -> bool {
+    if t.armed {
+        let diff = t.deadline_ticks.cast_signed() - now.cast_signed()
+        if diff <= 0 {
+            t.signaled = true
+            if t.period_ticks > 0 {
+                let elapsed = (now - t.deadline_ticks)
+                let steps = (elapsed / t.period_ticks) + 1
+                t.deadline_ticks = t.deadline_ticks + (steps * t.period_ticks)
+            } else {
+                t.armed = false
+            }
+        }
+    }
+    t.signaled
+}
+
+// ---------------------------------------------------------------------------
+// Wait engine (`NtWaitForSingleObject`, `NtWaitForMultipleObjects`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum AcquireRecord {
+    EventAuto(win32_rt_base.Event)
+    EventManual
+    Mutant { mtx: win32_rt_base.Mutex, abandoned: bool }
+    Semaphore(win32_rt_base.Semaphore)
+    TimerAuto(u64)
+    TimerManual
+}
+
+@derive(Copy, Eq)
+priv enum TryAcquireOutcome {
+    Acquired(AcquireRecord)
+    Busy
+    Invalid
+    NotWaitable
+}
+
+priv fn try_acquire_handle(
+    mut state: NtdllState,
+    handle: u64,
+    tid: u64,
+) -> TryAcquireOutcome needs { port_guest_mem.GuestMemSys } {
+    let now = port_guest_mem.cntvct_ordered()
+    let outcome: TryAcquireOutcome = .Invalid
+    let _ = state.handles.get_mut(handle) { mut obj =>
+        match obj {
+            .Event(ev) => {
+                let ok = (try ev.try_wait()).ok() ?? false
+                if ok {
+                    outcome = if ev.is_manual_reset() {
+                        .Acquired(.EventManual)
+                    } else {
+                        .Acquired(.EventAuto(ev))
+                    }
+                } else {
+                    outcome = .Busy
+                }
+            }
+            .Mutant(mtx) => {
+                match mtx.try_acquire_as(tid) {
+                    .Object0(_) => outcome = .Acquired(.Mutant { mtx, abandoned: false })
+                    .Abandoned(_) => outcome = .Acquired(.Mutant { mtx, abandoned: true })
+                    .Timeout => outcome = .Busy
+                    .Failed => outcome = .Invalid
+                }
+            }
+            .Semaphore(sem) => {
+                let ok = (try sem.try_acquire()).ok() ?? false
+                outcome = if ok { .Acquired(.Semaphore(sem)) } else { .Busy }
+            }
+            .Timer(t) => {
+                let tm = t
+                let fired = refresh_timer(mut tm, now)
+                if fired {
+                    if tm.manual_reset {
+                        outcome = .Acquired(.TimerManual)
+                    } else {
+                        tm.signaled = false
+                        outcome = .Acquired(.TimerAuto(handle))
+                    }
+                } else {
+                    outcome = .Busy
+                }
+                obj = .Timer(tm)
+            }
+            .File(_) | .Section(_) => outcome = .NotWaitable
+        }
+    }
+    outcome
+}
+
+/// Undo a previously acquired object when a `WaitAll` attempt fails on a later handle.
+priv fn rollback_acquired(
+    mut state: NtdllState,
+    records: [AcquireRecord],
+    tid: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let i = records.len()
+    while i > 0 {
+        i -= 1
+        match records[i] {
+            .EventAuto(ev) => {
+                let _ = (try ev.set()).is_ok()
+            }
+            .EventManual | .TimerManual => {}
+            .Mutant { mtx, abandoned } => {
+                let _ = (try mtx.release_as(tid)).is_ok()
+                if abandoned {
+                    let _ = (try port_guest_mem.atomic_store_u64(mtx.addr, std.u64.MAX, .Release)).is_ok()
+                }
+            }
+            .Semaphore(sem) => {
+                let _ = (try sem.release(1)).is_ok()
+            }
+            .TimerAuto(h) => {
+                let _ = state.handles.get_mut(h) { mut obj =>
+                    if obj is .Timer(t) {
+                        let tm = t
+                        tm.signaled = true
+                        obj = .Timer(tm)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_waitable_handle(state: NtdllState, handle: u64) -> i32 {
+    let .Some(kind) = state.handles.kind_of(handle) else { return STATUS_INVALID_HANDLE }
+    match kind {
+        .Event | .Mutex | .Semaphore | .Timer => STATUS_SUCCESS
+        _ => STATUS_OBJECT_TYPE_MISMATCH
+    }
+}
+
+/// `NtWaitForSingleObject(Handle, Alertable, Timeout)`.
+pub fn nt_wait_for_single_object(
+    mut state: NtdllState,
+    handle: u64,
+    _alertable: u8,
+    timeout_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let check = validate_waitable_handle(state, handle)
+    if check != STATUS_SUCCESS {
+        return check
+    }
+    let dl = match parse_nt_timeout(timeout_va) {
+        .Ok(d) => d
+        .Err(st) => return st
+    }
+    let tid = current_tid_u64()
+    let spin: u32 = 0
+    loop {
+        match try_acquire_handle(mut state, handle, tid) {
+            .Acquired(rec) => {
+                if rec is .Mutant { abandoned: true, .. } {
+                    return STATUS_ABANDONED_WAIT_0
+                }
+                return STATUS_WAIT_0
+            }
+            .Busy => {}
+            .Invalid => return STATUS_INVALID_HANDLE
+            .NotWaitable => return STATUS_OBJECT_TYPE_MISMATCH
+        }
+        if !sleep_backoff_step(dl, spin) {
+            return STATUS_TIMEOUT
+        }
+        spin = if spin < SYNC_SPIN_ITERS { spin + 1 } else { spin }
+    }
+}
+
+/// `NtWaitForMultipleObjects(Count, Handles, WaitType, Alertable, Timeout)`.
+/// Validates `1 <= Count <= MAXIMUM_WAIT_OBJECTS (64)`, rejects invalid/non-waitable
+/// handles upfront, rejects duplicate handles under `WaitAll`, and acquires `WaitAll`
+/// handles atomically (rolling back earlier acquisitions if a later object is busy).
+pub fn nt_wait_for_multiple_objects(
+    mut state: NtdllState,
+    count: u32,
+    handles_va: u64,
+    wait_type: u32,
+    _alertable: u8,
+    timeout_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if count == 0 || count > MAXIMUM_WAIT_OBJECTS {
+        return STATUS_INVALID_PARAMETER
+    }
+    if wait_type != WAIT_ALL && wait_type != WAIT_ANY {
+        return STATUS_INVALID_PARAMETER
+    }
+    if handles_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let n = count.to_u64()
+    let list: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let .Some(slot_va) = checked_add64(handles_va, i * 8) else { return STATUS_ACCESS_VIOLATION }
+        let .Some(h) = guest_read_u64(slot_va) else { return STATUS_ACCESS_VIOLATION }
+        let check = validate_waitable_handle(state, h)
+        if check != STATUS_SUCCESS {
+            return check
+        }
+        if wait_type == WAIT_ALL && list.contains(h) {
+            return STATUS_INVALID_PARAMETER
+        }
+        list.push(h)
+    }
+    let dl = match parse_nt_timeout(timeout_va) {
+        .Ok(d) => d
+        .Err(st) => return st
+    }
+    let tid = current_tid_u64()
+    let spin: u32 = 0
+    let acquired: Vec<AcquireRecord> = Vec.with_capacity(n)
+    loop {
+        if wait_type == WAIT_ANY {
+            for i in 0..n {
+                match try_acquire_handle(mut state, list[i], tid) {
+                    .Acquired(rec) => {
+                        let idx = i.to_u32().cast_signed()
+                        if rec is .Mutant { abandoned: true, .. } {
+                            return STATUS_ABANDONED_WAIT_0 + idx
+                        }
+                        return STATUS_WAIT_0 + idx
+                    }
+                    .Busy => {}
+                    .Invalid => return STATUS_INVALID_HANDLE
+                    .NotWaitable => return STATUS_OBJECT_TYPE_MISMATCH
+                }
+            }
+        } else {
+            acquired.clear()
+            let all_ok = true
+            let any_abandoned = false
+            let err_status: Option<i32> = .None
+            for i in 0..n {
+                match try_acquire_handle(mut state, list[i], tid) {
+                    .Acquired(rec) => {
+                        if rec is .Mutant { abandoned: true, .. } {
+                            any_abandoned = true
+                        }
+                        acquired.push(rec)
+                    }
+                    .Busy => {
+                        all_ok = false
+                        break
+                    }
+                    .Invalid => {
+                        all_ok = false
+                        err_status = .Some(STATUS_INVALID_HANDLE)
+                        break
+                    }
+                    .NotWaitable => {
+                        all_ok = false
+                        err_status = .Some(STATUS_OBJECT_TYPE_MISMATCH)
+                        break
+                    }
+                }
+            }
+            if all_ok {
+                return if any_abandoned { STATUS_ABANDONED_WAIT_0 } else { STATUS_SUCCESS }
+            }
+            rollback_acquired(mut state, acquired, tid)
+            if err_status is .Some(st) {
+                return st
+            }
+        }
+        if !sleep_backoff_step(dl, spin) {
+            return STATUS_TIMEOUT
+        }
+        spin = if spin < SYNC_SPIN_ITERS { spin + 1 } else { spin }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Critical sections (`RTL_CRITICAL_SECTION`)
+// ---------------------------------------------------------------------------
+
+/// `RtlInitializeCriticalSection(CriticalSection)`.
+pub fn rtl_initialize_critical_section(
+    cs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    rtl_initialize_critical_section_and_spin_count(cs_va, 0)
+}
+
+/// `RtlInitializeCriticalSectionAndSpinCount(CriticalSection, SpinCount)`.
+pub fn rtl_initialize_critical_section_and_spin_count(
+    cs_va: u64,
+    spin_count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.init(cs_va, spin_count)).is_err() {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlInitializeCriticalSectionEx(CriticalSection, SpinCount, Flags)`.
+pub fn rtl_initialize_critical_section_ex(
+    cs_va: u64,
+    spin_count: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (flags & (std.u32.MAX ^ RTL_CRITSEC_FLAG_MASK)) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    rtl_initialize_critical_section_and_spin_count(cs_va, spin_count)
+}
+
+/// `RtlEnterCriticalSection(CriticalSection)`.
+pub fn rtl_enter_critical_section(
+    cs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cs) = try win32_rt_base.CritSec.from_addr(cs_va) else { return STATUS_INVALID_PARAMETER }
+    if (try cs.enter()) is .Err(e) {
+        if e is .RecursionOverflow { return STATUS_QUOTA_EXCEEDED }
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlTryEnterCriticalSection(CriticalSection)`. Returns `1` on acquisition, `0` otherwise.
+pub fn rtl_try_enter_critical_section(
+    cs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cs) = try win32_rt_base.CritSec.from_addr(cs_va) else { return 0 }
+    if ((try cs.try_enter()).ok() ?? false) { 1 } else { 0 }
+}
+
+/// `RtlLeaveCriticalSection(CriticalSection)`.
+pub fn rtl_leave_critical_section(
+    cs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cs) = try win32_rt_base.CritSec.from_addr(cs_va) else { return STATUS_INVALID_PARAMETER }
+    if (try cs.leave()) is .Err(e) {
+        if e is .NotOwner { return STATUS_MUTANT_NOT_OWNED }
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlDeleteCriticalSection(CriticalSection)`.
+pub fn rtl_delete_critical_section(
+    cs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cs) = try win32_rt_base.CritSec.from_addr(cs_va) else { return STATUS_INVALID_PARAMETER }
+    if (try cs.delete()).is_err() { return STATUS_INVALID_PARAMETER }
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// SRW locks (`RTL_SRWLOCK`)
+// ---------------------------------------------------------------------------
+
+/// `RtlInitializeSRWLock(SRWLock)`.
+pub fn rtl_initialize_srw_lock(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.SrwLock.init(lock_va)).is_ok()
+}
+
+/// `RtlAcquireSRWLockExclusive(SRWLock)`.
+pub fn rtl_acquire_srw_lock_exclusive(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Ok(l) = try win32_rt_base.SrwLock.from_addr(lock_va) else { return }
+    let _ = (try l.acquire_exclusive()).is_ok()
+}
+
+/// `RtlAcquireSRWLockShared(SRWLock)`.
+pub fn rtl_acquire_srw_lock_shared(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Ok(l) = try win32_rt_base.SrwLock.from_addr(lock_va) else { return }
+    let _ = (try l.acquire_shared()).is_ok()
+}
+
+/// `RtlTryAcquireSRWLockExclusive(SRWLock)`. Returns `1` on acquisition, `0` otherwise.
+pub fn rtl_try_acquire_srw_lock_exclusive(lock_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(l) = try win32_rt_base.SrwLock.from_addr(lock_va) else { return 0 }
+    if ((try l.try_acquire_exclusive()).ok() ?? false) { 1 } else { 0 }
+}
+
+/// `RtlTryAcquireSRWLockShared(SRWLock)`. Returns `1` on acquisition, `0` otherwise.
+pub fn rtl_try_acquire_srw_lock_shared(lock_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(l) = try win32_rt_base.SrwLock.from_addr(lock_va) else { return 0 }
+    if ((try l.try_acquire_shared()).ok() ?? false) { 1 } else { 0 }
+}
+
+/// `RtlReleaseSRWLockExclusive(SRWLock)`.
+pub fn rtl_release_srw_lock_exclusive(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Ok(l) = try win32_rt_base.SrwLock.from_addr(lock_va) else { return }
+    let _ = (try l.release_exclusive()).is_ok()
+}
+
+/// `RtlReleaseSRWLockShared(SRWLock)`.
+pub fn rtl_release_srw_lock_shared(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Ok(l) = try win32_rt_base.SrwLock.from_addr(lock_va) else { return }
+    let _ = (try l.release_shared()).is_ok()
+}

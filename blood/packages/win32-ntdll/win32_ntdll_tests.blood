@@ -1,0 +1,896 @@
+namespace win32_ntdll
+
+@derive(Copy, Eq)
+priv struct SavedTls {
+    s0: u64
+    s1: u64
+    s2: u64
+    s3: u64
+    s8: u64
+    s9: u64
+    s10: u64
+}
+
+priv fn save_tls() -> SavedTls needs { port_guest_mem.GuestMemSys } {
+    SavedTls {
+        s0: win32_rt_base.tls_get_teb()
+        s1: win32_rt_base.tls_get_cur_cpu()
+        s2: win32_rt_base.tls_get_call_ctx()
+        s3: port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+        s8: port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_EH_CHAIN)
+        s9: port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_ANCHOR_HEAD)
+        s10: port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_FH4_STATE_OVERRIDE)
+    }
+}
+
+priv fn restore_tls(saved: SavedTls) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_TEB, saved.s0)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CUR_CPU, saved.s1)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CALL_CTX, saved.s2)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, saved.s3)
+    port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_EH_CHAIN, saved.s8)
+    port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_ANCHOR_HEAD, saved.s9)
+    port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_FH4_STATE_OVERRIDE, saved.s10)
+}
+
+priv fn alloc_scratch_page(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    guest_vm_alloc_rw(rounded) ?? 0
+}
+
+priv fn free_scratch_page(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return }
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let _ = guest_vm_free(va, rounded)
+}
+
+priv fn write_test_object_attrs(
+    oa_va: u64,
+    us_va: u64,
+    str_va: u64,
+    root_dir: u64,
+    attrs: u32,
+    path: str,
+) needs { port_guest_mem.GuestMemSys } {
+    let encoded = win32_rt_base.utf8_to_utf16le_z(path)
+    assert guest_write_bytes(str_va, encoded.view_of())
+    let byte_len = (encoded.len() - 2).to_u16()
+    let max_len = encoded.len().to_u16()
+    assert write_unicode_string_hdr(us_va, byte_len, max_len, str_va)
+    let buf: [u8; 48] = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut buf, 0, OBJECT_ATTRIBUTES_SIZE.to_u32())
+    std.bytes.store_u64_le_slice(mut buf, 8, root_dir)
+    std.bytes.store_u64_le_slice(mut buf, 16, us_va)
+    std.bytes.store_u32_le_slice(mut buf, 24, attrs)
+    assert guest_write_bytes(oa_va, buf)
+}
+
+test "vm reserve commit protect strict wx and release" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let base_va = scratch + 0
+        let size_va = scratch + 8
+        let old_va = scratch + 16
+        let mbi_va = scratch + 64
+        let ret_va = scratch + 128
+
+        // Reserve 3 logical 4 KiB pages.
+        let _ = guest_write_u64(base_va, 0)
+        let _ = guest_write_u64(size_va, 3 * GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESERVE, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let base = guest_read_u64(base_va) ?? 0
+        assert base != 0
+        assert (base % ALLOCATION_GRANULARITY) == 0
+        assert (guest_read_u64(size_va) ?? 0) == 3 * GUEST_PAGE_SIZE
+        assert state.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_NONE)
+
+        // Commit middle 4 KiB page (`base + 4096`).
+        let p = base + GUEST_PAGE_SIZE
+        let _ = guest_write_u64(base_va, p)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(base_va) ?? 0) == p
+        assert (guest_read_u8(p) ?? 1) == 0
+
+        // Protecting across reserved + committed fails atomically without touching `old_protect`.
+        let _ = guest_write_u32(old_va, 0x1234_5678)
+        let _ = guest_write_u64(base_va, base)
+        let _ = guest_write_u64(size_va, 2 * GUEST_PAGE_SIZE)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READONLY, old_va,
+        ) == STATUS_NOT_COMMITTED
+        assert (guest_read_u32(old_va) ?? 0) == 0x1234_5678
+
+        // Protect `p` to PAGE_EXECUTE_READWRITE: logical protect is RWX, host is strictly PROT_RW (no PROT_EXEC).
+        let _ = guest_write_u8(p, 42)
+        let _ = guest_write_u64(base_va, p)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_EXECUTE_READWRITE, old_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u32(old_va) ?? 0) == PAGE_READWRITE
+        assert state.vm.host_prot_at(p) == .Some(port_guest_mem.PROT_RW)
+        assert ((state.vm.host_prot_at(p) ?? 0) & port_guest_mem.PROT_EXEC) == 0
+
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, p, MEMORY_BASIC_INFORMATION_CLASS, mbi_va, 48, ret_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(ret_va) ?? 0) == 48
+        assert (guest_read_u64(mbi_va + 0) ?? 0) == p
+        assert (guest_read_u64(mbi_va + 8) ?? 0) == base
+        assert (guest_read_u32(mbi_va + 16) ?? 0) == PAGE_READWRITE
+        assert (guest_read_u64(mbi_va + 24) ?? 0) == GUEST_PAGE_SIZE
+        assert (guest_read_u32(mbi_va + 32) ?? 0) == MEM_COMMIT
+        assert (guest_read_u32(mbi_va + 36) ?? 0) == PAGE_EXECUTE_READWRITE
+        assert (guest_read_u32(mbi_va + 40) ?? 0) == MEM_PRIVATE
+
+        // PAGE_EXECUTE_READ maps to host PROT_READ (strict W^X).
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_EXECUTE_READ, old_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u32(old_va) ?? 0) == PAGE_EXECUTE_READWRITE
+        assert state.vm.host_prot_at(p) == .Some(port_guest_mem.PROT_READ)
+        assert (guest_read_u8(p) ?? 0) == 42
+
+        // Decommit then re-commit observes zero-filled bytes even inside a 16 KiB host page.
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_DECOMMIT,
+        ) == STATUS_SUCCESS
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u8(p) ?? 99) == 0
+
+        // MEM_RELEASE rejects non-zero size and non-base address.
+        let _ = guest_write_u64(base_va, base)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE,
+        ) == STATUS_FREE_VM_NOT_AT_BASE
+        let _ = guest_write_u64(base_va, p)
+        let _ = guest_write_u64(size_va, 0)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE,
+        ) == STATUS_FREE_VM_NOT_AT_BASE
+
+        // MEM_RELEASE succeeds with exact base and size == 0.
+        let _ = guest_write_u64(base_va, base)
+        let _ = guest_write_u64(size_va, 0)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE,
+        ) == STATUS_SUCCESS
+        assert state.vm.allocation_count() == 0
+        assert state.vm.committed_bytes() == 0
+
+        // Overflow check on `base + size`.
+        let _ = guest_write_u64(base_va, std.u64.MAX - 0x100)
+        let _ = guest_write_u64(size_va, 0x2000)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESERVE, PAGE_READWRITE,
+        ) == STATUS_INVALID_PARAMETER
+    }
+}
+
+test "io file lifecycle protected close duplicate and traversal rejection" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_ntdll_io_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let state = NtdllState.with_drive_c(root)?
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let fh_va = scratch + 0
+        let dup_va = scratch + 8
+        let iosb_va = scratch + 16
+        let oa_va = scratch + 64
+        let us_va = scratch + 128
+        let str_va = scratch + 160
+        let data_va = scratch + 512
+        let info_va = scratch + 640
+
+        // VFS traversal escape is rejected.
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\..\\escape.txt")
+        assert nt_create_file(
+            mut state, fh_va, GENERIC_READ | GENERIC_WRITE, oa_va, iosb_va,
+            0, 0, 0, FILE_CREATE, FILE_SYNCHRONOUS_IO_NONALERT, 0, 0,
+        ) == STATUS_ACCESS_DENIED
+
+        // Create file and write "hello world" (11 bytes) using an unaligned IOSB/buffer offset.
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\sample.bin")
+        assert nt_create_file(
+            mut state, fh_va, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, oa_va, iosb_va,
+            0, 0, 0, FILE_CREATE, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, 0, 0,
+        ) == STATUS_SUCCESS
+        let h = guest_read_u64(fh_va) ?? 0
+        assert h != 0
+        assert (guest_read_u64(iosb_va + 8) ?? 99) == FILE_CREATED
+
+        let msg = std.bytes.of_str("hello world")
+        let _ = try port_guest_mem.write_from(data_va + 1, msg.view_of())
+        assert nt_write_file(mut state, h, 0, 0, 0, iosb_va, data_va + 1, 11, 0, 0) == STATUS_SUCCESS
+        assert (guest_read_u64(iosb_va + 8) ?? 0) == 11
+
+        // Async event parameter returns honest STATUS_NOT_IMPLEMENTED.
+        assert nt_write_file(mut state, h, 0x100, 0, 0, iosb_va, data_va + 1, 1, 0, 0) == STATUS_NOT_IMPLEMENTED
+
+        // Query standard & position information.
+        assert nt_query_information_file(state, h, iosb_va, info_va, 24, FILE_STANDARD_INFORMATION_CLASS) == STATUS_SUCCESS
+        assert (guest_read_u64(info_va + 8) ?? 0) == 11
+        assert (guest_read_u8(info_va + 20) ?? 1) == 0
+        assert (guest_read_u8(info_va + 21) ?? 1) == 0
+        assert nt_query_information_file(state, h, iosb_va, info_va, 8, FILE_POSITION_INFORMATION_CLASS) == STATUS_SUCCESS
+        assert (guest_read_u64(info_va) ?? 0) == 11
+        assert nt_query_information_file(state, h, iosb_va, info_va, 40, FILE_BASIC_INFORMATION_CLASS) == STATUS_SUCCESS
+        assert (guest_read_u32(info_va + 32) ?? 0) == FILE_ATTRIBUTE_NORMAL
+        assert nt_query_information_file(state, h, iosb_va, info_va, 64, 999) == STATUS_NOT_IMPLEMENTED
+
+        // Truncate to 5 bytes and seek back to 0.
+        let _ = guest_write_u64(info_va, 5)
+        assert nt_set_information_file(mut state, h, iosb_va, info_va, 8, FILE_END_OF_FILE_INFORMATION_CLASS) == STATUS_SUCCESS
+        let _ = guest_write_u64(info_va, 0)
+        assert nt_set_information_file(mut state, h, iosb_va, info_va, 8, FILE_POSITION_INFORMATION_CLASS) == STATUS_SUCCESS
+
+        // Read back 5 bytes then hit EOF.
+        let _ = try port_guest_mem.zero(data_va + 64, 16)
+        assert nt_read_file(mut state, h, 0, 0, 0, iosb_va, data_va + 64, 16, 0, 0) == STATUS_SUCCESS
+        assert (guest_read_u64(iosb_va + 8) ?? 0) == 5
+        assert nt_read_file(mut state, h, 0, 0, 0, iosb_va, data_va + 64, 16, 0, 0) == STATUS_END_OF_FILE
+        let out_bytes = Vec.zeroed_u8(5)
+        let _ = try port_guest_mem.read_into(data_va + 64, mut out_bytes.view_of_mut())
+        let out_str = std.text.from_utf8(out_bytes)?
+        assert out_str == "hello"
+
+        // Duplicate handle, mark delete-on-close via FileDispositionInformation, and close source.
+        let _ = guest_write_u8(info_va, 1)
+        assert nt_set_information_file(mut state, h, iosb_va, info_va, 1, FILE_DISPOSITION_INFORMATION_CLASS) == STATUS_SUCCESS
+        assert nt_duplicate_object(
+            mut state, CURRENT_PROCESS_HANDLE, h, CURRENT_PROCESS_HANDLE, dup_va,
+            0, 0, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
+        ) == STATUS_SUCCESS
+        let dup = guest_read_u64(dup_va) ?? 0
+        assert dup != 0 && dup != h
+        assert nt_close(mut state, h) == STATUS_INVALID_HANDLE
+
+        // Protect duplicate from close -> STATUS_HANDLE_NOT_CLOSABLE.
+        let _ = try state.handles.set_flags(dup, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE)
+        assert nt_close(mut state, dup) == STATUS_HANDLE_NOT_CLOSABLE
+        let _ = try state.handles.set_flags(dup, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0)
+        assert nt_close(mut state, dup) == STATUS_SUCCESS
+
+        // File was unlinked on final close because delete_pending was set.
+        assert !(std.sys.Fs.exists(std.path.join(root, "sample.bin"))?)
+    }
+}
+
+test "sync events mutant semaphore timer waits critsec and srwlock" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(1_000_000, .Some(win32_abi_core.EPOCH_DIFF_100NS)),
+    } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let h0_va = scratch + 0
+        let h1_va = scratch + 8
+        let prev_va = scratch + 16
+        let to_va = scratch + 24
+        let arr_va = scratch + 32
+
+        // Auto-reset and manual-reset events.
+        assert nt_create_event(mut state, h0_va, SYNCHRONIZE, 0, EVENT_TYPE_SYNCHRONIZATION, 0) == STATUS_SUCCESS
+        assert nt_create_event(mut state, h1_va, SYNCHRONIZE, 0, EVENT_TYPE_NOTIFICATION, 0) == STATUS_SUCCESS
+        let ev_auto = guest_read_u64(h0_va) ?? 0
+        let ev_man = guest_read_u64(h1_va) ?? 0
+
+        let _ = guest_write_u64(to_va, 0)
+        assert nt_wait_for_single_object(mut state, ev_auto, 0, to_va) == STATUS_TIMEOUT
+        assert nt_set_event(state, ev_auto, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u32(prev_va) ?? 99) == 0
+        assert nt_wait_for_single_object(mut state, ev_auto, 0, to_va) == STATUS_WAIT_0
+        assert nt_wait_for_single_object(mut state, ev_auto, 0, to_va) == STATUS_TIMEOUT
+
+        // WaitAll rolls back `ev_auto` when `ev_man` is unsignaled!
+        assert nt_set_event(state, ev_auto, 0) == STATUS_SUCCESS
+        let _ = guest_write_u64(arr_va, ev_auto)
+        let _ = guest_write_u64(arr_va + 8, ev_man)
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ALL, 0, to_va) == STATUS_TIMEOUT
+        // WaitAny picks index 0 (`ev_auto` was preserved).
+        assert nt_set_event(state, ev_man, 0) == STATUS_SUCCESS
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ALL, 0, to_va) == STATUS_SUCCESS
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ANY, 0, to_va) == STATUS_WAIT_0 + 1
+        assert nt_reset_event(state, ev_man, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u32(prev_va) ?? 0) == 1
+        assert nt_clear_event(state, ev_man) == STATUS_SUCCESS
+        assert nt_pulse_event(state, ev_man, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u32(prev_va) ?? 1) == 0
+        // Duplicate handle in WaitAll is rejected.
+        let _ = guest_write_u64(arr_va + 8, ev_auto)
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ALL, 0, to_va) == STATUS_INVALID_PARAMETER
+
+        // Mutant recursive acquire/release.
+        assert nt_create_mutant(mut state, h0_va, SYNCHRONIZE, 0, 1) == STATUS_SUCCESS
+        let mtx = guest_read_u64(h0_va) ?? 0
+        assert nt_wait_for_single_object(mut state, mtx, 0, to_va) == STATUS_WAIT_0
+        assert nt_release_mutant(state, mtx, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u32(prev_va) ?? 0) == (-1i32).cast_unsigned()
+        assert nt_release_mutant(state, mtx, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u32(prev_va) ?? 99) == 0
+        assert nt_release_mutant(state, mtx, prev_va) == STATUS_MUTANT_NOT_OWNED
+
+        // Semaphore acquire/release/limit.
+        assert nt_create_semaphore(mut state, h0_va, SYNCHRONIZE, 0, 1, 2) == STATUS_SUCCESS
+        let sem = guest_read_u64(h0_va) ?? 0
+        assert nt_wait_for_single_object(mut state, sem, 0, to_va) == STATUS_WAIT_0
+        assert nt_wait_for_single_object(mut state, sem, 0, to_va) == STATUS_TIMEOUT
+        assert nt_release_semaphore(state, sem, 2, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u32(prev_va) ?? 99) == 0
+        assert nt_release_semaphore(state, sem, 1, prev_va) == STATUS_SEMAPHORE_LIMIT_EXCEEDED
+
+        // Auto-reset waitable timer (1 ms relative negative timeout).
+        assert nt_create_timer(mut state, h0_va, SYNCHRONIZE, 0, TIMER_TYPE_SYNCHRONIZATION) == STATUS_SUCCESS
+        let tmr = guest_read_u64(h0_va) ?? 0
+        let _ = guest_write_u64(to_va, (-10_000i64).cast_unsigned())
+        assert nt_set_timer(mut state, tmr, to_va, 0, 0, 0, 0, prev_va) == STATUS_SUCCESS
+        let _ = guest_write_u64(to_va, (-5_000_000i64).cast_unsigned())
+        assert nt_wait_for_single_object(mut state, tmr, 0, to_va) == STATUS_WAIT_0
+        let _ = guest_write_u64(to_va, 0)
+        assert nt_wait_for_single_object(mut state, tmr, 0, to_va) == STATUS_TIMEOUT
+        assert nt_cancel_timer(mut state, tmr, prev_va) == STATUS_SUCCESS
+
+        // Critical section.
+        let cs_va = scratch + 128
+        assert rtl_initialize_critical_section_and_spin_count(cs_va, 4000) == STATUS_SUCCESS
+        assert rtl_enter_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_try_enter_critical_section(cs_va) == 1
+        assert rtl_leave_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_leave_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_leave_critical_section(cs_va) == STATUS_MUTANT_NOT_OWNED
+        assert rtl_delete_critical_section(cs_va) == STATUS_SUCCESS
+
+        // SRW lock.
+        let srw_va = scratch + 256
+        rtl_initialize_srw_lock(srw_va)
+        assert rtl_try_acquire_srw_lock_shared(srw_va) == 1
+        assert rtl_try_acquire_srw_lock_shared(srw_va) == 1
+        assert rtl_try_acquire_srw_lock_exclusive(srw_va) == 0
+        rtl_release_srw_lock_shared(srw_va)
+        rtl_release_srw_lock_shared(srw_va)
+        assert rtl_try_acquire_srw_lock_exclusive(srw_va) == 1
+        assert rtl_try_acquire_srw_lock_shared(srw_va) == 0
+        rtl_release_srw_lock_exclusive(srw_va)
+    }
+}
+
+test "heap create alloc realloc size validate free and destroy" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        defer {
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let proc_h = state.process_heap_handle()
+        assert proc_h != 0
+        assert rtl_destroy_heap(mut state, proc_h) == proc_h
+        assert rtl_create_heap(mut state, HEAP_CREATE_ENABLE_EXECUTE, 0, 0, 0, 0, 0) == 0
+
+        let h = rtl_create_heap(mut state, HEAP_ZERO_MEMORY, 0, 0, 0, 0, 0)
+        assert h != 0 && h != proc_h
+        let p = rtl_allocate_heap(mut state, h, 0, 32)
+        assert p != 0 && (p % 16) == 0
+        assert (guest_read_u64(p) ?? 1) == 0
+        assert rtl_size_heap(state, h, 0, p) == 32
+        assert rtl_validate_heap(state, h, 0, p) == 1
+        let _ = guest_write_u64(p, 0xCAFE_BABE_1234_5678)
+
+        let p2 = rtl_re_allocate_heap(mut state, h, HEAP_ZERO_MEMORY, p, 8192)
+        assert p2 != 0 && (p2 % 16) == 0
+        assert (guest_read_u64(p2) ?? 0) == 0xCAFE_BABE_1234_5678
+        assert (guest_read_u64(p2 + 8184) ?? 1) == 0
+        assert rtl_size_heap(state, h, 0, p2) == 8192
+
+        assert rtl_free_heap(mut state, h, 0, p2) == 1
+        assert rtl_size_heap(state, h, 0, p2) == RTL_SIZE_HEAP_FAILED
+        assert rtl_destroy_heap(mut state, h) == 0
+        assert rtl_destroy_heap(mut state, h) == h
+    }
+}
+
+test "sys strings errors qpc sysinfo version and terminate" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(5_000_000, .Some(win32_abi_core.EPOCH_DIFF_100NS + 123_456)),
+    } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        let big = alloc_scratch_page(0x1_4000)
+        assert scratch != 0 && big != 0
+        defer {
+            free_scratch_page(big, 0x1_4000)
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        // RtlInitUnicodeStringEx rejects strings >= 0xFFFE bytes (0x7FFF non-NUL UTF-16 code units).
+        let _ = try port_guest_mem.fill(big, 0x41u8, 0x1_0000)
+        port_guest_mem.GuestMemSys.wr_u16(big + 0xFFFE, 0u16)
+        let us_va = scratch + 0
+        let _ = guest_write_u64(us_va, 0xDEAD_BEEF)
+        assert rtl_init_unicode_string_ex(us_va, big) == STATUS_NAME_TOO_LONG
+        assert (guest_read_u64(us_va) ?? 0) == 0xDEAD_BEEF
+        // 0x7FFE code units = 0xFFFC bytes fits (`MaximumLength = 0xFFFE`).
+        port_guest_mem.GuestMemSys.wr_u16(big + 0xFFFC, 0u16)
+        assert rtl_init_unicode_string_ex(us_va, big) == STATUS_SUCCESS
+        assert (port_guest_mem.GuestMemSys.rd_u16(us_va)) == 0xFFFCu16
+        assert (port_guest_mem.GuestMemSys.rd_u16(us_va + 2)) == 0xFFFEu16
+
+        // Compare / equal / copy.
+        let s1_buf = scratch + 64
+        let s2_buf = scratch + 128
+        let s1_us = scratch + 192
+        let s2_us = scratch + 208
+        let _ = try port_guest_mem.write_from(s1_buf, win32_rt_base.utf8_to_utf16le_z("NtDll").view_of())
+        let _ = try port_guest_mem.write_from(s2_buf, win32_rt_base.utf8_to_utf16le_z("ntdll").view_of())
+        rtl_init_unicode_string(s1_us, s1_buf)
+        rtl_init_unicode_string(s2_us, s2_buf)
+        assert rtl_equal_unicode_string(s1_us, s2_us, 0) == 0
+        assert rtl_equal_unicode_string(s1_us, s2_us, 1) == 1
+        assert rtl_compare_unicode_string(s1_us, s2_us, 1) == 0
+
+        // RtlNtStatusToDosError: known + unmapped -> 317 (ERROR_MR_MID_NOT_FOUND).
+        assert rtl_nt_status_to_dos_error(STATUS_SUCCESS) == ERROR_SUCCESS
+        assert rtl_nt_status_to_dos_error(STATUS_OBJECT_NAME_NOT_FOUND) == ERROR_FILE_NOT_FOUND
+        assert rtl_nt_status_to_dos_error(STATUS_ACCESS_DENIED) == ERROR_ACCESS_DENIED
+        assert rtl_nt_status_to_dos_error(STATUS_PROCEDURE_NOT_FOUND) == ERROR_PROC_NOT_FOUND
+        assert rtl_nt_status_to_dos_error(STATUS_NAME_TOO_LONG) == ERROR_FILENAME_EXCED_RANGE
+        assert rtl_nt_status_to_dos_error(-0x3F00_1234) == ERROR_MR_MID_NOT_FOUND
+        rtl_set_last_win32_error_and_nt_status_from_nt_status(STATUS_INVALID_HANDLE)
+        assert rtl_get_last_win32_error() == ERROR_INVALID_HANDLE
+
+        // QPC & SystemTime.
+        let c1_va = scratch + 256
+        let f_va = scratch + 264
+        let t_va = scratch + 272
+        assert nt_query_performance_counter(c1_va, f_va) == STATUS_SUCCESS
+        let c1 = guest_read_u64(c1_va) ?? 0
+        let freq = guest_read_u64(f_va) ?? 0
+        assert freq > 0
+        assert nt_query_performance_counter(c1_va, 0) == STATUS_SUCCESS
+        let c2 = guest_read_u64(c1_va) ?? 0
+        assert c2 >= c1
+        assert nt_query_system_time(t_va) == STATUS_SUCCESS
+        assert (guest_read_u64(t_va) ?? 0) == win32_abi_core.EPOCH_DIFF_100NS + 123_456
+
+        // NtQuerySystemInformation: valid, short buffer, unknown class.
+        let info_va = scratch + 512
+        let ret_va = scratch + 1024
+        assert nt_query_system_information(state, SYSTEM_BASIC_INFORMATION_CLASS, info_va, 16, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(ret_va) ?? 0) == SYSTEM_BASIC_INFORMATION_SIZE.to_u32()
+        assert nt_query_system_information(state, SYSTEM_BASIC_INFORMATION_CLASS, info_va, 64, ret_va) == STATUS_SUCCESS
+        assert (guest_read_u32(info_va + 8) ?? 0) == GUEST_PAGE_SIZE.to_u32()
+        assert (guest_read_u32(info_va + 24) ?? 0) == ALLOCATION_GRANULARITY.to_u32()
+        assert nt_query_system_information(state, SYSTEM_PROCESSOR_INFORMATION_CLASS, info_va, 12, ret_va) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u16(info_va) == win32_abi_core.PROCESSOR_ARCHITECTURE_AMD64
+        assert nt_query_system_information(state, SYSTEM_PERFORMANCE_INFORMATION_CLASS, info_va, 312, ret_va) == STATUS_SUCCESS
+        assert nt_query_system_information(state, SYSTEM_TIME_OF_DAY_INFORMATION_CLASS, info_va, 48, ret_va) == STATUS_SUCCESS
+        assert (guest_read_u64(info_va + 8) ?? 0) == win32_abi_core.EPOCH_DIFF_100NS + 123_456
+        assert nt_query_system_information(state, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS, 0, 0, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        let lp_need = guest_read_u32(ret_va) ?? 0
+        assert nt_query_system_information(state, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS, info_va, lp_need, ret_va) == STATUS_SUCCESS
+        assert (guest_read_u64(info_va) ?? 0) == 1
+        assert nt_query_system_information(state, 0xFFFF, info_va, 64, ret_va) == STATUS_INVALID_INFO_CLASS
+
+        // RtlGetVersion (10.0.19045) + undersized buffer rejection.
+        let ver_va = scratch + 1280
+        let _ = guest_write_u32(ver_va, 16)
+        assert rtl_get_version(ver_va) == STATUS_INVALID_PARAMETER
+        let _ = guest_write_u32(ver_va, RTL_OSVERSIONINFOEXW_SIZE.to_u32())
+        assert rtl_get_version(ver_va) == STATUS_SUCCESS
+        assert (guest_read_u32(ver_va + 4) ?? 0) == 10
+        assert (guest_read_u32(ver_va + 8) ?? 0) == 0
+        assert (guest_read_u32(ver_va + 12) ?? 0) == 19045
+        assert (guest_read_u32(ver_va + 16) ?? 0) == 2
+
+        // NtTerminateProcess / NtTerminateThread never exit host.
+        assert nt_terminate_process(mut state, CURRENT_PROCESS_HANDLE, 42) == .TerminateProcess(42)
+        assert state.exit_code == .Some(42)
+        assert nt_terminate_process(mut state, 0, 7) == .Return(0)
+        assert nt_terminate_thread(state.process_heap_handle(), 9) == .Return(status_to_u32(STATUS_INVALID_HANDLE))
+        assert nt_terminate_thread(CURRENT_THREAD_HANDLE, 9) == .TerminateThread(9)
+    }
+}
+
+test "eh function table lookup and ldr dll notifications" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty, x86_eh.GuestDispatch.Unavailable } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        // Dynamic RUNTIME_FUNCTION table (1 entry: [0x1000, 0x1200), unwind_rva = 0x2000).
+        let rf_va = scratch + 0
+        let _ = guest_write_u32(rf_va + 0, 0x1000)
+        let _ = guest_write_u32(rf_va + 4, 0x1200)
+        let _ = guest_write_u32(rf_va + 8, 0x2000)
+        let base_out_va = scratch + 32
+        let img_base: u64 = 0x0000_0001_4000_0000
+
+        assert rtl_add_function_table(mut state, rf_va, 1, img_base) == 1
+        assert rtl_lookup_function_entry(mut state, img_base + 0x1050, base_out_va, 0) == rf_va
+        assert (guest_read_u64(base_out_va) ?? 0) == img_base
+        assert rtl_lookup_function_entry(mut state, img_base + 0x1300, base_out_va, 0) == 0
+        assert (guest_read_u64(base_out_va) ?? 1) == 0
+        assert rtl_delete_function_table(mut state, rf_va) == 1
+        assert rtl_lookup_function_entry(mut state, img_base + 0x1050, base_out_va, 0) == 0
+
+        // LdrRegisterDllNotification -> notify_dll_loaded_with -> LdrUnregisterDllNotification.
+        let c1_va = scratch + 64
+        let c2_va = scratch + 72
+        assert ldr_register_dll_notification(mut state, 1, 0x2000, 0x11, c1_va) == STATUS_INVALID_PARAMETER
+        assert ldr_register_dll_notification(mut state, 0, 0, 0x11, c1_va) == STATUS_INVALID_PARAMETER
+        assert ldr_register_dll_notification(mut state, 0, 0x2000, 0x11, c1_va) == STATUS_SUCCESS
+        assert ldr_register_dll_notification(mut state, 0, 0x3000, 0x22, c2_va) == STATUS_SUCCESS
+        let cookie1 = guest_read_u64(c1_va) ?? 0
+        let cookie2 = guest_read_u64(c2_va) ?? 0
+        assert cookie1 != 0 && cookie2 != 0 && cookie1 != cookie2
+
+        let seen: Vec<(u64, u32, u64, u64, u32)> = Vec.new()
+        let count = notify_dll_loaded_with(state, "C:\\Windows\\System32\\notify_fixture.dll", "notify_fixture.dll", 0x7000_0000, 0x5000) { call =>
+            let dll_base = port_guest_mem.GuestMemSys.rd_u64(call.data_va + 24)
+            let img_size = port_guest_mem.GuestMemSys.rd_u32(call.data_va + 32)
+            let base_us_va = port_guest_mem.GuestMemSys.rd_u64(call.data_va + 16)
+            let full_us_va = port_guest_mem.GuestMemSys.rd_u64(call.data_va + 8)
+            let base_str = (try win32_rt_base.read_unicode_string(base_us_va, 128)).ok() ?? "<err>"
+            let full_str = (try win32_rt_base.read_unicode_string(full_us_va, 128)).ok() ?? "<err>"
+            assert base_str == "notify_fixture.dll"
+            assert full_str == "C:\\Windows\\System32\\notify_fixture.dll"
+            assert port_guest_mem.GuestMemSys.rd_u32(call.data_va) == 0
+            seen.push((call.callback, call.reason, call.context, dll_base, img_size))
+        }
+        assert count == 2
+        assert seen.len() == 2
+        let e0 = seen[0]
+        let e1 = seen[1]
+        assert e0.0 == 0x2000 && e0.1 == LDR_DLL_NOTIFICATION_REASON_LOADED && e0.2 == 0x11 && e0.3 == 0x7000_0000 && e0.4 == 0x5000
+        assert e1.0 == 0x3000 && e1.1 == LDR_DLL_NOTIFICATION_REASON_LOADED && e1.2 == 0x22 && e1.3 == 0x7000_0000 && e1.4 == 0x5000
+
+        assert ldr_unregister_dll_notification(mut state, cookie1) == STATUS_SUCCESS
+        assert ldr_unregister_dll_notification(mut state, cookie1) == STATUS_INVALID_PARAMETER
+        let seen2: Vec<u64> = Vec.new()
+        let count2 = notify_dll_unloaded_with(state, "C:\\Windows\\System32\\notify_fixture.dll", "notify_fixture.dll", 0x7000_0000, 0x5000) { call =>
+            assert call.reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED
+            seen2.push(call.callback)
+        }
+        assert count2 == 1 && seen2.len() == 1 && seen2[0] == 0x3000
+        assert ldr_unregister_dll_notification(mut state, cookie2) == STATUS_SUCCESS
+    }
+}
+
+test "register exports and dispatch round trip with host call stack args" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let base_thunk: u64 = 0x0000_0001_8000_0000
+        let stride: u64 = 16
+        let n = register_exports_table(mut reg, base_thunk, stride)
+        assert n == NTDLL_EXPORT_COUNT.to_u64()
+        assert n == 82
+
+        // Every export resolves to its exact thunk VA and round-trips through `export_id_by_name`.
+        for i in 0u64..n {
+            let name = NTDLL_EXPORT_NAMES[i]
+            assert export_id_by_name(name) == .Some(i.to_u32())
+            let target = try { reg.resolve_name("ntdll.dll", name)? } catch { _ => { assert false; return } }
+            assert target == .FnPtr(base_thunk + i * stride)
+        }
+
+        // Dispatch `RtlNtStatusToDosError` with dirty upper 32 bits in RCX (Win64 ABI masks narrow args).
+        let dirty_rcx = 0xDEAD_BEEF_0000_0000u64 | STATUS_OBJECT_NAME_NOT_FOUND.cast_unsigned().to_u64()
+        let out = dispatch_ntdll(mut state, "RtlNtStatusToDosError", Win64Args.from_host_call(dirty_rcx, 0, 0, 0, 0))
+        assert out == .Return(ERROR_FILE_NOT_FOUND)
+
+        // Dispatch `NtAllocateVirtualMemory` using 5th & 6th stack args at `[rsp + 0x20]` / `[rsp + 0x28]`.
+        let fake_rsp = scratch + 512
+        let base_va = scratch + 0
+        let size_va = scratch + 8
+        let _ = guest_write_u64(base_va, 0)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        let _ = guest_write_u64(fake_rsp + 0x20, (MEM_RESERVE | MEM_COMMIT).to_u64())
+        let _ = guest_write_u64(fake_rsp + 0x28, PAGE_READWRITE.to_u64())
+        let alloc_args = Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, base_va, 0, size_va, fake_rsp)
+        assert dispatch_ntdll_by_id(mut state, EXP_NT_ALLOCATE_VIRTUAL_MEMORY, alloc_args) == .Return(0)
+        let alloc_base = guest_read_u64(base_va) ?? 0
+        assert alloc_base != 0 && (alloc_base % ALLOCATION_GRANULARITY) == 0
+
+        let free_args = Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE.to_u64(), 0)
+        let _ = guest_write_u64(size_va, 0)
+        assert dispatch_ntdll(mut state, "NtFreeVirtualMemory", free_args) == .Return(0)
+
+        // 64-bit heap return uses `Return64` without truncating high bits.
+        let heap_out = dispatch_ntdll(mut state, "RtlCreateHeap", Win64Args.from_host_call(0, 0, 0, 0, fake_rsp))
+        assert heap_out.to_rax().is_some()
+        let hh = heap_out.to_rax() ?? 0
+        assert hh != 0
+        assert dispatch_ntdll(mut state, "RtlDestroyHeap", Win64Args.from_host_call(hh, 0, 0, 0, 0)) == .Return64(0)
+
+        // Default LoaderHooks returns honest STATUS_DLL_NOT_FOUND.
+        let us_va = scratch + 128
+        let s_va = scratch + 160
+        let mod_va = scratch + 256
+        let _ = try port_guest_mem.write_from(s_va, win32_rt_base.utf8_to_utf16le_z("missing.dll").view_of())
+        rtl_init_unicode_string(us_va, s_va)
+        assert dispatch_ntdll(mut state, "LdrLoadDll", Win64Args.from_host_call(0, 0, us_va, mod_va, 0))
+            == .Return(status_to_u32(STATUS_DLL_NOT_FOUND))
+
+        // Unknown export returns `.Unimplemented`.
+        assert dispatch_ntdll(mut state, "NtDoesNotExist", Win64Args.from_host_call(0, 0, 0, 0, 0)) == .Unimplemented
+    }
+}
+
+priv layer StubLoaderHooks: LoaderHooks {
+    fn load_dll(_search_path: Option<str>, _flags: u32, module_name: str) -> u64 fails { LoaderError } {
+        if module_name == "sample.dll" { return 0x7001_0000 }
+        fail .DllNotFound
+    }
+
+    fn unload_dll(module_handle: u64) fails { LoaderError } {
+        if module_handle == 0x7001_0000 { return }
+        fail .DllNotFound
+    }
+
+    fn get_dll_handle(_search_path: Option<str>, module_name: str) -> u64 fails { LoaderError } {
+        if module_name == "sample.dll" { return 0x7001_0000 }
+        fail .DllNotFound
+    }
+
+    fn get_procedure_address(
+        module_handle: u64,
+        key: win32_abi_core.ExportKey,
+        _flags: u32,
+    ) -> u64 fails { LoaderError } {
+        if module_handle != 0x7001_0000 { fail .InvalidHandle }
+        match key {
+            .Name(name) => if name == "FnA" { 0x7001_1234 } else { fail .ProcedureNotFound }
+            .Ordinal(ord) => if ord == 3u16 { 0x7001_5678 } else { fail .OrdinalNotFound }
+        }
+    }
+}
+
+test "extended coverage open file rootdir strings teb eh unwind and ldr" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_ntdll_ext_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let state = NtdllState.with_drive_c(root)?
+        let scratch = alloc_scratch_page(16384)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 16384)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        // Create directory and open child relative to RootDirectory via NtCreateFile / NtOpenFile.
+        let dir_h_va = scratch + 0
+        let file_h_va = scratch + 8
+        let iosb_va = scratch + 16
+        let oa_va = scratch + 64
+        let us_va = scratch + 128
+        let str_va = scratch + 160
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\Sub")
+        assert nt_create_file(
+            mut state, dir_h_va, GENERIC_READ | SYNCHRONIZE, oa_va, iosb_va,
+            0, 0, 0, FILE_CREATE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, 0, 0,
+        ) == STATUS_SUCCESS
+        let dir_h = guest_read_u64(dir_h_va) ?? 0
+        assert dir_h != 0
+
+        write_test_object_attrs(oa_va, us_va, str_va, dir_h, OBJ_CASE_INSENSITIVE, "note.txt")
+        assert nt_create_file(
+            mut state, file_h_va, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, oa_va, iosb_va,
+            0, 0, 0, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, 0, 0,
+        ) == STATUS_SUCCESS
+        let fh = guest_read_u64(file_h_va) ?? 0
+        assert nt_close(mut state, fh) == STATUS_SUCCESS
+
+        // Re-open with NtOpenFile using different casing under OBJ_CASE_INSENSITIVE.
+        write_test_object_attrs(oa_va, us_va, str_va, dir_h, OBJ_CASE_INSENSITIVE, "NOTE.TXT")
+        assert nt_open_file(
+            mut state, file_h_va, GENERIC_READ | SYNCHRONIZE, oa_va, iosb_va,
+            0, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ) == STATUS_SUCCESS
+        let fh2 = guest_read_u64(file_h_va) ?? 0
+        assert nt_close(mut state, fh2) == STATUS_SUCCESS
+        assert nt_close(mut state, dir_h) == STATUS_SUCCESS
+
+        // RtlInitAnsiString & RtlCopyUnicodeString.
+        let as_va = scratch + 512
+        let abuf = scratch + 528
+        let _ = win32_rt_base.write_cstr_u8(abuf, 32, "ExportA")?
+        rtl_init_ansi_string(as_va, abuf)
+        assert port_guest_mem.GuestMemSys.rd_u16(as_va) == 7u16
+        assert port_guest_mem.GuestMemSys.rd_u16(as_va + 2) == 8u16
+
+        let dst_us = scratch + 560
+        let dst_buf = scratch + 592
+        assert write_unicode_string_hdr(dst_us, 0, 32, dst_buf)
+        let src_us = scratch + 640
+        let src_buf = scratch + 672
+        let _ = win32_rt_base.write_wstr_u16(src_buf, 16, "CopyMe")?
+        rtl_init_unicode_string(src_us, src_buf)
+        rtl_copy_unicode_string(dst_us, src_us)
+        assert win32_rt_base.read_unicode_string(dst_us, 32)? == "CopyMe"
+        assert port_guest_mem.GuestMemSys.rd_u16(dst_buf + 12) == 0u16
+
+        // TEB mirroring for RtlNtStatusToDosError & RtlSetLastWin32Error.
+        let teb_va = scratch + 1024
+        win32_rt_base.tls_set_teb(teb_va)
+        rtl_set_last_win32_error_and_nt_status_from_nt_status(STATUS_ACCESS_DENIED)
+        assert (guest_read_u32(teb_va + win32_abi_core.TEB_LAST_ERROR) ?? 0) == ERROR_ACCESS_DENIED
+        assert (guest_read_u32(teb_va + win32_abi_core.TEB_LAST_STATUS) ?? 0) == status_to_u32(STATUS_ACCESS_DENIED)
+
+        // Abandoned mutant wait yields STATUS_ABANDONED_WAIT_0.
+        let mh_va = scratch + 720
+        assert nt_create_mutant(mut state, mh_va, SYNCHRONIZE, 0, 0) == STATUS_SUCCESS
+        let mh = guest_read_u64(mh_va) ?? 0
+        if state.handles.get(mh) is .Some(.Mutant(mtx)) {
+            assert mtx.try_acquire_as(0x777) == .Object0(0)
+            assert mtx.mark_abandoned(0x777)?
+        }
+        let zero_to = scratch + 728
+        let _ = guest_write_u64(zero_to, 0)
+        assert nt_wait_for_single_object(mut state, mh, 0, zero_to) == STATUS_ABANDONED_WAIT_0
+        assert nt_release_mutant(state, mh, 0) == STATUS_SUCCESS
+        assert nt_delay_execution(0, zero_to) == STATUS_SUCCESS
+        assert nt_yield_execution() == STATUS_SUCCESS
+
+        // Growable function table, RtlCaptureContext, and RtlVirtualUnwind (`sub rsp, 0x28`).
+        let img = scratch + 8192
+        let rf_va = img + 0x100
+        let uw_va = img + 0x200
+        let dyn_va = scratch + 736
+        // Code at [0x010, 0x050): single 0x90 (nop) so not inside epilog.
+        let _ = guest_write_u8(img + 0x020, 0x90u8)
+        let _ = guest_write_u32(rf_va + 0, 0x010)
+        let _ = guest_write_u32(rf_va + 4, 0x050)
+        let _ = guest_write_u32(rf_va + 8, 0x200)
+        // UNWIND_INFO v1, flags=0, prolog=4, count=1, frame=0; code: off=4, UWOP_ALLOC_SMALL(info=4 -> 40 bytes).
+        let _ = guest_write_u8(uw_va + 0, 0x01u8)
+        let _ = guest_write_u8(uw_va + 1, 0x04u8)
+        let _ = guest_write_u8(uw_va + 2, 0x01u8)
+        let _ = guest_write_u8(uw_va + 3, 0x00u8)
+        let _ = guest_write_u8(uw_va + 4, 0x04u8)
+        let _ = guest_write_u8(uw_va + 5, 0x42u8)
+        assert rtl_add_growable_function_table(mut state, dyn_va, rf_va, 0, 2, img, img + 0x1000) == STATUS_SUCCESS
+        let dyn_h = guest_read_u64(dyn_va) ?? 0
+        assert dyn_h != 0
+        assert rtl_lookup_function_entry(mut state, img + 0x020, 0, 0) == 0
+        rtl_grow_function_table(mut state, dyn_h, 1)
+        assert rtl_lookup_function_entry(mut state, img + 0x020, 0, 0) == rf_va
+
+        let ctx_va = scratch + 9216
+        rtl_capture_context(ctx_va)
+        assert (guest_read_u32(ctx_va + win32_abi_core.CTX_OFF_CONTEXT_FLAGS) ?? 0) == win32_abi_core.CONTEXT_FULL
+        let stk_va = scratch + 11264
+        let _ = guest_write_u64(stk_va + 40, 0x1122_3344_5566_7788)
+        let _ = guest_write_u64(ctx_va + win32_abi_core.CTX_OFF_RSP, stk_va)
+        let _ = guest_write_u64(ctx_va + win32_abi_core.CTX_OFF_RIP, img + 0x020)
+        let hd_va = scratch + 744
+        let est_va = scratch + 752
+        assert rtl_virtual_unwind(0, img, img + 0x020, rf_va, ctx_va, hd_va, est_va, 0) == 0
+        assert (guest_read_u64(ctx_va + win32_abi_core.CTX_OFF_RIP) ?? 0) == 0x1122_3344_5566_7788
+        assert (guest_read_u64(ctx_va + win32_abi_core.CTX_OFF_RSP) ?? 0) == stk_va + 48
+        assert (guest_read_u64(est_va) ?? 0) == stk_va
+
+        // RtlUnwindEx walks to target frame and produces Unwind outcome with return value.
+        let _ = guest_write_u64(ctx_va + win32_abi_core.CTX_OFF_RSP, stk_va)
+        let _ = guest_write_u64(ctx_va + win32_abi_core.CTX_OFF_RIP, img + 0x020)
+        let unw_out = rtl_unwind_ex(mut state, stk_va, 0x0000_0001_4000_9999, 0, 0xABCD, ctx_va, 0)
+        assert unw_out == .Unwind(UnwindTarget {
+            rip: 0x0000_0001_4000_9999
+            rsp: stk_va + 48
+            return_value: 0xABCD
+            target_frame: stk_va
+            context_va: ctx_va
+        })
+        assert (guest_read_u64(ctx_va + win32_abi_core.CTX_OFF_RAX) ?? 0) == 0xABCD
+        rtl_delete_growable_function_table(mut state, dyn_h)
+        assert rtl_lookup_function_entry(mut state, img + 0x020, 0, 0) == 0
+
+        // LdrGetDllHandle / LdrGetProcedureAddress / LdrUnloadDll default unavailable behavior.
+        let out_va = scratch + 760
+        assert ldr_get_dll_handle(0, 0, src_us, out_va) == STATUS_DLL_NOT_FOUND
+        assert ldr_get_procedure_address(0x1000, as_va, 0, out_va) == STATUS_PROCEDURE_NOT_FOUND
+        assert ldr_get_procedure_address(0x1000, 0, 7, out_va) == STATUS_ORDINAL_NOT_FOUND
+        assert ldr_unload_dll(0x1000) == STATUS_DLL_NOT_FOUND
+
+        // Custom LoaderHooks layer resolves DLLs by name and procedures by name/ordinal.
+        let dll_us = scratch + 768
+        let dll_buf = scratch + 784
+        let _ = win32_rt_base.write_wstr_u16(dll_buf, 16, "sample.dll")?
+        rtl_init_unicode_string(dll_us, dll_buf)
+        let _ = win32_rt_base.write_cstr_u8(abuf, 16, "FnA")?
+        rtl_init_ansi_string(as_va, abuf)
+        provide { StubLoaderHooks } {
+            assert ldr_load_dll(0, 0, dll_us, out_va) == STATUS_SUCCESS
+            assert (guest_read_u64(out_va) ?? 0) == 0x7001_0000
+            assert ldr_get_dll_handle(0, 0, dll_us, out_va) == STATUS_SUCCESS
+            assert (guest_read_u64(out_va) ?? 0) == 0x7001_0000
+            assert ldr_get_procedure_address(0x7001_0000, as_va, 0, out_va) == STATUS_SUCCESS
+            assert (guest_read_u64(out_va) ?? 0) == 0x7001_1234
+            assert ldr_get_procedure_address(0x7001_0000, 0, 3, out_va) == STATUS_SUCCESS
+            assert (guest_read_u64(out_va) ?? 0) == 0x7001_5678
+            assert ldr_unload_dll(0x7001_0000) == STATUS_SUCCESS
+        }
+    }
+}

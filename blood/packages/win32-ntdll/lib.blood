@@ -1,0 +1,747 @@
+/// Clean-room MIT/Apache-2.0 Windows NT native API (`ntdll.dll`) core.
+///
+/// Owns all per-process kernel-object state inside `NtdllState` (zero new
+/// `port_guest_mem` TLS or global slots; reuses `win32_rt_base` TLS `0..3`
+/// and `x86_eh` TLS `8..10`). Callers must invoke `NtdllState.destroy()` to
+/// release mapped VM ranges, heaps, sync slabs, EH scratch entries, and any
+/// still-open host file descriptors.
+namespace win32_ntdll
+
+/// Package ABI version for `win32_ntdll`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical DLL basename registered in `win32_abi_core.DllRegistry`.
+pub const NTDLL_DLL_NAME: str = "ntdll.dll"
+
+/// Construct a `win32_abi_core.NtStatus` from a raw signed 32-bit `NTSTATUS`.
+pub fn nt_status(raw: i32) -> win32_abi_core.NtStatus {
+    win32_abi_core.NtStatus.from_raw(raw)
+}
+
+/// Return `true` iff `status` satisfies Windows `NT_SUCCESS(status)` (`status >= 0`).
+pub fn nt_success(status: i32) -> bool {
+    status >= 0
+}
+
+// ---------------------------------------------------------------------------
+// NTSTATUS constants (signed 32-bit; non-negative satisfies `NT_SUCCESS`)
+// ---------------------------------------------------------------------------
+
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const STATUS_WAIT_0: i32 = win32_abi_core.STATUS_WAIT_0
+pub const STATUS_ABANDONED_WAIT_0: i32 = win32_abi_core.STATUS_ABANDONED_WAIT_0
+pub const STATUS_USER_APC: i32 = win32_abi_core.STATUS_USER_APC
+pub const STATUS_ALERTED: i32 = 0x0000_0101
+pub const STATUS_TIMEOUT: i32 = win32_abi_core.STATUS_TIMEOUT
+pub const STATUS_PENDING: i32 = win32_abi_core.STATUS_PENDING
+pub const STATUS_NO_YIELD_PERFORMED: i32 = 0x4000_0024
+pub const STATUS_OBJECT_NAME_EXISTS: i32 = win32_abi_core.STATUS_OBJECT_NAME_EXISTS
+
+pub const STATUS_BUFFER_OVERFLOW: i32 = win32_abi_core.STATUS_BUFFER_OVERFLOW
+pub const STATUS_NO_MORE_FILES: i32 = win32_abi_core.STATUS_NO_MORE_FILES
+pub const STATUS_NO_MORE_ENTRIES: i32 = win32_abi_core.STATUS_NO_MORE_ENTRIES
+
+pub const STATUS_UNSUCCESSFUL: i32 = win32_abi_core.STATUS_UNSUCCESSFUL
+pub const STATUS_NOT_IMPLEMENTED: i32 = win32_abi_core.STATUS_NOT_IMPLEMENTED
+pub const STATUS_INVALID_INFO_CLASS: i32 = win32_abi_core.STATUS_INVALID_INFO_CLASS
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = win32_abi_core.STATUS_INFO_LENGTH_MISMATCH
+pub const STATUS_ACCESS_VIOLATION: i32 = win32_abi_core.STATUS_ACCESS_VIOLATION
+pub const STATUS_INVALID_HANDLE: i32 = win32_abi_core.STATUS_INVALID_HANDLE
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
+pub const STATUS_NO_SUCH_FILE: i32 = win32_abi_core.STATUS_NO_SUCH_FILE
+pub const STATUS_INVALID_DEVICE_REQUEST: i32 = win32_abi_core.STATUS_INVALID_DEVICE_REQUEST
+pub const STATUS_END_OF_FILE: i32 = win32_abi_core.STATUS_END_OF_FILE
+pub const STATUS_NO_MEMORY: i32 = win32_abi_core.STATUS_NO_MEMORY
+pub const STATUS_CONFLICTING_ADDRESSES: i32 = win32_abi_core.STATUS_CONFLICTING_ADDRESSES
+pub const STATUS_NOT_MAPPED_VIEW: i32 = win32_abi_core.STATUS_NOT_MAPPED_VIEW
+pub const STATUS_UNABLE_TO_FREE_VM: i32 = win32_abi_core.STATUS_UNABLE_TO_FREE_VM
+pub const STATUS_ACCESS_DENIED: i32 = win32_abi_core.STATUS_ACCESS_DENIED
+pub const STATUS_BUFFER_TOO_SMALL: i32 = win32_abi_core.STATUS_BUFFER_TOO_SMALL
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = win32_abi_core.STATUS_OBJECT_TYPE_MISMATCH
+pub const STATUS_NONCONTINUABLE_EXCEPTION: i32 = win32_abi_core.STATUS_NONCONTINUABLE_EXCEPTION
+pub const STATUS_INVALID_DISPOSITION: i32 = win32_abi_core.STATUS_INVALID_DISPOSITION
+pub const STATUS_UNWIND: i32 = win32_abi_core.STATUS_UNWIND
+pub const STATUS_NOT_COMMITTED: i32 = win32_abi_core.STATUS_NOT_COMMITTED
+pub const STATUS_OBJECT_NAME_INVALID: i32 = win32_abi_core.STATUS_OBJECT_NAME_INVALID
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = win32_abi_core.STATUS_OBJECT_NAME_NOT_FOUND
+pub const STATUS_OBJECT_NAME_COLLISION: i32 = win32_abi_core.STATUS_OBJECT_NAME_COLLISION
+pub const STATUS_OBJECT_PATH_INVALID: i32 = -0x3FFF_FFC7 // 0xC000_0039
+pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = win32_abi_core.STATUS_OBJECT_PATH_NOT_FOUND
+pub const STATUS_OBJECT_PATH_SYNTAX_BAD: i32 = -0x3FFF_FFC5 // 0xC000_003B
+pub const STATUS_SHARING_VIOLATION: i32 = -0x3FFF_FFBD // 0xC000_0043
+pub const STATUS_QUOTA_EXCEEDED: i32 = -0x3FFF_FFBC // 0xC000_0044
+pub const STATUS_INVALID_PAGE_PROTECTION: i32 = win32_abi_core.STATUS_INVALID_PAGE_PROTECTION
+pub const STATUS_MUTANT_NOT_OWNED: i32 = -0x3FFF_FFBA // 0xC000_0046
+pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: i32 = win32_abi_core.STATUS_SEMAPHORE_LIMIT_EXCEEDED
+pub const STATUS_PRIVILEGE_NOT_HELD: i32 = win32_abi_core.STATUS_PRIVILEGE_NOT_HELD
+pub const STATUS_DISK_FULL: i32 = -0x3FFF_FF81 // 0xC000_007F
+pub const STATUS_PROCEDURE_NOT_FOUND: i32 = -0x3FFF_FF86 // 0xC000_007A
+pub const STATUS_INSUFFICIENT_RESOURCES: i32 = -0x3FFF_FF66 // 0xC000_009A
+pub const STATUS_FILE_INVALID: i32 = win32_abi_core.STATUS_FILE_INVALID
+pub const STATUS_FREE_VM_NOT_AT_BASE: i32 = win32_abi_core.STATUS_FREE_VM_NOT_AT_BASE
+pub const STATUS_MEMORY_NOT_ALLOCATED: i32 = win32_abi_core.STATUS_MEMORY_NOT_ALLOCATED
+pub const STATUS_NOT_SAME_DEVICE: i32 = -0x3FFF_FF2C // 0xC000_00D4
+pub const STATUS_FILE_IS_A_DIRECTORY: i32 = -0x3FFF_FF46 // 0xC000_00BA
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45 // 0xC000_00BB
+pub const STATUS_TOO_MANY_OPENED_FILES: i32 = -0x3FFF_FEE7 // 0xC000_0119
+pub const STATUS_CANCELLED: i32 = -0x3FFF_FEE0 // 0xC000_0120
+pub const STATUS_CANNOT_DELETE: i32 = -0x3FFF_FEDF // 0xC000_0121
+pub const STATUS_FILE_CLOSED: i32 = -0x3FFF_FED8 // 0xC000_0128
+pub const STATUS_PIPE_BROKEN: i32 = -0x3FFF_FEB5 // 0xC000_014B
+pub const STATUS_NOT_A_DIRECTORY: i32 = -0x3FFF_FEFD // 0xC000_0103
+pub const STATUS_NAME_TOO_LONG: i32 = -0x3FFF_FEFA // 0xC000_0106
+pub const STATUS_DIRECTORY_NOT_EMPTY: i32 = -0x3FFF_FEFF // 0xC000_0101
+pub const STATUS_DLL_NOT_FOUND: i32 = win32_abi_core.STATUS_DLL_NOT_FOUND
+pub const STATUS_ORDINAL_NOT_FOUND: i32 = win32_abi_core.STATUS_ORDINAL_NOT_FOUND
+pub const STATUS_ENTRYPOINT_NOT_FOUND: i32 = win32_abi_core.STATUS_ENTRYPOINT_NOT_FOUND
+pub const STATUS_DLL_INIT_FAILED: i32 = win32_abi_core.STATUS_DLL_INIT_FAILED
+pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDB // 0xC000_0225
+pub const STATUS_HANDLE_NOT_CLOSABLE: i32 = -0x3FFF_FDCB // 0xC000_0235
+pub const STATUS_IO_TIMEOUT: i32 = -0x3FFF_FF4B // 0xC000_00B5
+pub const STATUS_INVALID_PARAMETER_1: i32 = -0x3FFF_FF11 // 0xC000_00EF
+pub const STATUS_INVALID_PARAMETER_2: i32 = -0x3FFF_FF10 // 0xC000_00F0
+pub const STATUS_INVALID_PARAMETER_3: i32 = -0x3FFF_FF0F // 0xC000_00F1
+pub const STATUS_INVALID_PARAMETER_4: i32 = -0x3FFF_FF0E // 0xC000_00F2
+pub const STATUS_INVALID_PARAMETER_5: i32 = -0x3FFF_FF0D // 0xC000_00F3
+pub const STATUS_INVALID_PARAMETER_6: i32 = -0x3FFF_FF0C // 0xC000_00F4
+pub const STATUS_INVALID_PARAMETER_MIX: i32 = -0x3FFF_FFD0 // 0xC000_0030
+
+// ---------------------------------------------------------------------------
+// Win32 ERROR_* constants (re-exported / supplemented)
+// ---------------------------------------------------------------------------
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_FUNCTION: u32 = win32_abi_core.ERROR_INVALID_FUNCTION
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_TOO_MANY_OPEN_FILES: u32 = win32_abi_core.ERROR_TOO_MANY_OPEN_FILES
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_BAD_LENGTH: u32 = win32_abi_core.ERROR_BAD_LENGTH
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_SHARING_VIOLATION: u32 = win32_abi_core.ERROR_SHARING_VIOLATION
+pub const ERROR_HANDLE_EOF: u32 = win32_abi_core.ERROR_HANDLE_EOF
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_BROKEN_PIPE: u32 = win32_abi_core.ERROR_BROKEN_PIPE
+pub const ERROR_DISK_FULL: u32 = win32_abi_core.ERROR_DISK_FULL
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERROR_PROC_NOT_FOUND: u32 = win32_abi_core.ERROR_PROC_NOT_FOUND
+pub const ERROR_DIR_NOT_EMPTY: u32 = win32_abi_core.ERROR_DIR_NOT_EMPTY
+pub const ERROR_BAD_PATHNAME: u32 = 161
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_INVALID_ORDINAL: u32 = 182
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_DIRECTORY: u32 = 267
+pub const ERROR_NOT_OWNER: u32 = win32_abi_core.ERROR_NOT_OWNER
+pub const ERROR_TOO_MANY_POSTS: u32 = win32_abi_core.ERROR_TOO_MANY_POSTS
+pub const ERROR_MR_MID_NOT_FOUND: u32 = win32_abi_core.ERROR_MR_MID_NOT_FOUND
+pub const ERROR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
+pub const ERROR_OPERATION_ABORTED: u32 = win32_abi_core.ERROR_OPERATION_ABORTED
+pub const ERROR_IO_PENDING: u32 = win32_abi_core.ERROR_IO_PENDING
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_DLL_INIT_FAILED: u32 = win32_abi_core.ERROR_DLL_INIT_FAILED
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = win32_abi_core.ERROR_PRIVILEGE_NOT_HELD
+pub const ERROR_SEM_TIMEOUT: u32 = 121
+pub const ERROR_TIMEOUT: u32 = win32_abi_core.ERROR_TIMEOUT
+pub const ERROR_NO_SYSTEM_RESOURCES: u32 = 1450
+pub const ERROR_NOT_ENOUGH_QUOTA: u32 = win32_abi_core.ERROR_NOT_ENOUGH_QUOTA
+pub const ERROR_NOT_SAME_DEVICE: u32 = 17
+pub const ERROR_BAD_COMMAND: u32 = 22
+pub const ERROR_UNIDENTIFIED_ERROR: u32 = 1287
+pub const ERROR_NO_DATA_DETECTED: u32 = 1104
+
+// ---------------------------------------------------------------------------
+// PAGE_* / MEM_* constants
+// ---------------------------------------------------------------------------
+
+pub const PAGE_NOACCESS: u32 = 0x01
+pub const PAGE_READONLY: u32 = 0x02
+pub const PAGE_READWRITE: u32 = 0x04
+pub const PAGE_WRITECOPY: u32 = 0x08
+pub const PAGE_EXECUTE: u32 = 0x10
+pub const PAGE_EXECUTE_READ: u32 = 0x20
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80
+pub const PAGE_GUARD: u32 = 0x100
+pub const PAGE_NOCACHE: u32 = 0x200
+pub const PAGE_WRITECOMBINE: u32 = 0x400
+
+pub const MEM_COMMIT: u32 = 0x0000_1000
+pub const MEM_RESERVE: u32 = 0x0000_2000
+pub const MEM_DECOMMIT: u32 = 0x0000_4000
+pub const MEM_RELEASE: u32 = 0x0000_8000
+pub const MEM_FREE: u32 = 0x0001_0000
+pub const MEM_PRIVATE: u32 = 0x0002_0000
+pub const MEM_MAPPED: u32 = 0x0004_0000
+pub const MEM_RESET: u32 = 0x0008_0000
+pub const MEM_TOP_DOWN: u32 = 0x0010_0000
+pub const MEM_WRITE_WATCH: u32 = 0x0020_0000
+pub const MEM_LARGE_PAGES: u32 = 0x2000_0000
+pub const MEM_IMAGE: u32 = 0x0100_0000
+
+pub const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0
+pub const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48
+
+/// Logical Windows guest page size (4 KiB).
+pub const GUEST_PAGE_SIZE: u64 = 0x1000
+/// Windows `SYSTEM_INFO.dwAllocationGranularity` (64 KiB).
+pub const ALLOCATION_GRANULARITY: u64 = 0x10000
+
+// ---------------------------------------------------------------------------
+// Handle / object / access / duplicate constants
+// ---------------------------------------------------------------------------
+
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const CURRENT_THREAD_HANDLE: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const HANDLE_FLAG_INHERIT: u32 = win32_rt_base.HANDLE_FLAG_INHERIT
+pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE
+
+pub const OBJ_INHERIT: u32 = 0x0000_0002
+pub const OBJ_PERMANENT: u32 = 0x0000_0010
+pub const OBJ_EXCLUSIVE: u32 = 0x0000_0020
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040
+pub const OBJ_OPENIF: u32 = 0x0000_0080
+pub const OBJ_OPENLINK: u32 = 0x0000_0100
+pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200
+pub const OBJ_FORCE_ACCESS_CHECK: u32 = 0x0000_0400
+pub const OBJ_VALID_ATTRIBUTES: u32 = 0x0000_07F2
+
+pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x0000_0001
+pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002
+pub const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x0000_0004
+
+pub const OBJECT_ATTRIBUTES_SIZE: u64 = 48
+pub const IO_STATUS_BLOCK_SIZE: u64 = 16
+
+pub const DELETE_ACCESS: u32 = 0x0001_0000
+pub const READ_CONTROL: u32 = 0x0002_0000
+pub const SYNCHRONIZE: u32 = 0x0010_0000
+pub const GENERIC_ALL: u32 = 0x1000_0000
+pub const GENERIC_EXECUTE: u32 = 0x2000_0000
+pub const GENERIC_WRITE: u32 = 0x4000_0000
+pub const GENERIC_READ: u32 = 0x8000_0000
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000
+
+// ---------------------------------------------------------------------------
+// FILE_* constants
+// ---------------------------------------------------------------------------
+
+pub const FILE_READ_DATA: u32 = 0x0001
+pub const FILE_WRITE_DATA: u32 = 0x0002
+pub const FILE_APPEND_DATA: u32 = 0x0004
+pub const FILE_READ_ATTRIBUTES: u32 = 0x0080
+pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0100
+
+pub const FILE_SUPERSEDE: u32 = 0
+pub const FILE_OPEN: u32 = 1
+pub const FILE_CREATE: u32 = 2
+pub const FILE_OPEN_IF: u32 = 3
+pub const FILE_OVERWRITE: u32 = 4
+pub const FILE_OVERWRITE_IF: u32 = 5
+
+pub const FILE_SUPERSEDED: u64 = 0
+pub const FILE_OPENED: u64 = 1
+pub const FILE_CREATED: u64 = 2
+pub const FILE_OVERWRITTEN: u64 = 3
+pub const FILE_EXISTS: u64 = 4
+pub const FILE_DOES_NOT_EXIST: u64 = 5
+
+pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001
+pub const FILE_WRITE_THROUGH: u32 = 0x0000_0002
+pub const FILE_SEQUENTIAL_ONLY: u32 = 0x0000_0004
+pub const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008
+pub const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x0000_0010
+pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020
+pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040
+pub const FILE_RANDOM_ACCESS: u32 = 0x0000_0800
+pub const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000
+pub const FILE_OPEN_BY_FILE_ID: u32 = 0x0000_2000
+
+pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010
+pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080
+
+pub const FILE_BASIC_INFORMATION_CLASS: u32 = 4
+pub const FILE_STANDARD_INFORMATION_CLASS: u32 = 5
+pub const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13
+pub const FILE_POSITION_INFORMATION_CLASS: u32 = 14
+pub const FILE_END_OF_FILE_INFORMATION_CLASS: u32 = 20
+
+pub const FILE_BASIC_INFORMATION_SIZE: u64 = 40
+pub const FILE_STANDARD_INFORMATION_SIZE: u64 = 24
+pub const FILE_DISPOSITION_INFORMATION_SIZE: u64 = 1
+pub const FILE_POSITION_INFORMATION_SIZE: u64 = 8
+pub const FILE_END_OF_FILE_INFORMATION_SIZE: u64 = 8
+
+pub const FILE_WRITE_TO_END_OF_FILE: i64 = -1
+pub const FILE_USE_FILE_POINTER_POSITION: i64 = -2
+
+// ---------------------------------------------------------------------------
+// WAIT_* / sync / timer constants
+// ---------------------------------------------------------------------------
+
+pub const WAIT_ALL: u32 = 0
+pub const WAIT_ANY: u32 = 1
+pub const WAIT_OBJECT_0: u32 = win32_abi_core.WAIT_OBJECT_0
+pub const WAIT_ABANDONED_0: u32 = win32_abi_core.WAIT_ABANDONED_0
+pub const WAIT_IO_COMPLETION: u32 = win32_abi_core.WAIT_IO_COMPLETION
+pub const WAIT_TIMEOUT: u32 = win32_abi_core.WAIT_TIMEOUT
+pub const WAIT_FAILED: u32 = win32_abi_core.WAIT_FAILED
+pub const MAXIMUM_WAIT_OBJECTS: u32 = win32_abi_core.MAXIMUM_WAIT_OBJECTS
+
+pub const EVENT_TYPE_NOTIFICATION: u32 = 0
+pub const EVENT_TYPE_SYNCHRONIZATION: u32 = 1
+
+pub const TIMER_TYPE_NOTIFICATION: u32 = 0
+pub const TIMER_TYPE_SYNCHRONIZATION: u32 = 1
+
+pub const HEAP_NO_SERIALIZE: u32 = win32_rt_base.HEAP_NO_SERIALIZE
+pub const HEAP_GENERATE_EXCEPTIONS: u32 = win32_rt_base.HEAP_GENERATE_EXCEPTIONS
+pub const HEAP_ZERO_MEMORY: u32 = win32_rt_base.HEAP_ZERO_MEMORY
+pub const HEAP_REALLOC_IN_PLACE_ONLY: u32 = win32_rt_base.HEAP_REALLOC_IN_PLACE_ONLY
+pub const HEAP_CREATE_ENABLE_EXECUTE: u32 = win32_rt_base.HEAP_CREATE_ENABLE_EXECUTE
+
+// ---------------------------------------------------------------------------
+// System information & loader notification constants
+// ---------------------------------------------------------------------------
+
+pub const SYSTEM_BASIC_INFORMATION_CLASS: u32 = 0
+pub const SYSTEM_PROCESSOR_INFORMATION_CLASS: u32 = 1
+pub const SYSTEM_PERFORMANCE_INFORMATION_CLASS: u32 = 2
+pub const SYSTEM_TIME_OF_DAY_INFORMATION_CLASS: u32 = 3
+pub const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS: u32 = 73
+
+pub const SYSTEM_BASIC_INFORMATION_SIZE: u64 = 64
+pub const SYSTEM_PROCESSOR_INFORMATION_SIZE: u64 = 12
+pub const SYSTEM_PERFORMANCE_INFORMATION_SIZE: u64 = 312
+pub const SYSTEM_TIME_OF_DAY_INFORMATION_SIZE: u64 = 48
+pub const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_SIZE: u64 = 32
+
+pub const RTL_OSVERSIONINFOW_SIZE: u64 = 276
+pub const RTL_OSVERSIONINFOEXW_SIZE: u64 = 284
+
+pub const LDR_DLL_NOTIFICATION_REASON_LOADED: u32 = 1
+pub const LDR_DLL_NOTIFICATION_REASON_UNLOADED: u32 = 2
+pub const LDR_DLL_NOTIFICATION_DATA_SIZE: u64 = 40
+
+// ---------------------------------------------------------------------------
+// Initialization errors and call outcomes
+// ---------------------------------------------------------------------------
+
+/// Errors returned while constructing an `NtdllState`.
+@derive(Copy, Eq, Show)
+pub enum NtdllError {
+    Vfs(win32_rt_base.VfsError)
+    Heap(win32_rt_base.HeapError)
+    Sync(win32_rt_base.SyncError)
+    InvalidConfig
+}
+
+/// Guest resume target produced by `RtlUnwindEx`.
+@derive(Copy, Default, Eq, Show)
+pub struct UnwindTarget {
+    pub rip: u64 = 0
+    pub rsp: u64 = 0
+    pub return_value: u64 = 0
+    pub target_frame: u64 = 0
+    pub context_va: u64 = 0
+}
+
+/// Outcome returned by `dispatch_ntdll` / `dispatch_ntdll_by_id` and process/thread
+/// termination routines (never terminates the host process).
+@derive(Copy, Eq, Show)
+pub enum NtdllCallOutcome {
+    /// Return a 32-bit integer result (`NTSTATUS`, `DWORD`, or `BOOLEAN`) in `RAX`.
+    Return(u32)
+    /// Return a full 64-bit integer/pointer/size result in `RAX` (e.g. `RtlAllocateHeap`).
+    Return64(u64)
+    /// Terminate the guest process with `exit_code`.
+    TerminateProcess(u32)
+    /// Terminate the guest thread with `exit_code`.
+    TerminateThread(u32)
+    /// Transfer guest control flow after `RtlUnwindEx`.
+    Unwind(UnwindTarget)
+    /// Requested export is not implemented by `win32_ntdll`.
+    Unimplemented
+}
+
+/// Reinterpret a signed `NTSTATUS` as its raw unsigned 32-bit wire encoding.
+pub fn status_to_u32(status: i32) -> u32 {
+    status.cast_unsigned()
+}
+
+/// Convert a normal return outcome (`Return` or `Return64`) to its `RAX` `u64` value.
+pub fn NtdllCallOutcome.to_rax(outcome: NtdllCallOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel objects stored in `win32_rt_base.HandleTable<KernelObject>`
+// ---------------------------------------------------------------------------
+
+/// Backing state for an open NT file or directory handle.
+@derive(Eq, Show)
+pub struct FileObject {
+    /// Raw descriptor extracted from linear `std.os.Fd` (closed on final release or `destroy`).
+    pub raw_fd: i32
+    /// `true` when the handle refers to a directory.
+    pub is_dir: bool
+    /// Resolved host POSIX path (used for `delete_pending` removal on final close).
+    pub host_path: str
+    /// Normalized Windows path (used as base for `OBJECT_ATTRIBUTES.RootDirectory`).
+    pub win_path: str
+    /// Current byte offset for synchronous file I/O.
+    pub position: u64
+    /// Granted `ACCESS_MASK`.
+    pub access: u32
+    /// `CreateOptions` (`FILE_*`).
+    pub options: u32
+    /// When `true`, unlink `host_path` on final handle close.
+    pub delete_pending: bool
+    /// Requested/tracked allocation size hint (bytes).
+    pub allocation_size: u64
+}
+
+/// Backing state for an NT waitable timer (`NtCreateTimer` / `NtSetTimer` / `NtCancelTimer`).
+@derive(Copy, Eq, Show)
+pub struct TimerObject {
+    /// `true` for `NotificationTimer` (manual-reset), `false` for `SynchronizationTimer` (auto-reset).
+    pub manual_reset: bool
+    /// `true` when a deadline is armed and not yet fired/canceled.
+    pub armed: bool
+    /// `true` when currently signaled (retained for manual-reset until `SetTimer`/`CancelTimer`,
+    /// cleared on the first successful wait for auto-reset).
+    pub signaled: bool
+    /// Monotonic deadline in `cntvct` ticks (meaningful when `armed == true`).
+    pub deadline_ticks: u64
+    /// Periodic repeat interval in `cntvct` ticks (`0` for one-shot).
+    pub period_ticks: u64
+}
+
+/// Placeholder variant for NT section objects (full section/view mapping is deferred to Wave 5).
+@derive(Copy, Eq, Show)
+pub struct SectionObject {
+    pub max_size: u64
+    pub page_protect: u32
+}
+
+/// Kernel object variants stored in `NtdllState.handles`.
+@derive(Eq, Show)
+pub enum KernelObject {
+    File(FileObject)
+    Event(win32_rt_base.Event)
+    Mutant(win32_rt_base.Mutex)
+    Semaphore(win32_rt_base.Semaphore)
+    Timer(TimerObject)
+    Section(SectionObject)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and owned `NtdllState`
+// ---------------------------------------------------------------------------
+
+/// Game-agnostic host/virtual-machine identity parameters reported to guest queries.
+@derive(Eq, Show)
+pub struct NtdllConfig {
+    /// Virtual filesystem configuration (`C:\` root, initial CWD, optional game mount).
+    pub vfs: win32_rt_base.VfsConfig
+    /// Logical processor count reported to the guest (clamped to `1..=64`).
+    pub processor_count: u32
+    /// Total physical RAM in bytes reported by `NtQuerySystemInformation` (default 16 GiB).
+    pub physical_memory_bytes: u64
+    /// Initial sync-state region slab size in bytes (default 64 KiB).
+    pub initial_sync_bytes: u64
+}
+
+/// Default 16 GiB reported guest physical memory.
+pub const DEFAULT_PHYSICAL_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024
+/// Default 64 KiB sync-slot slab size.
+pub const DEFAULT_SYNC_REGION_BYTES: u64 = 64 * 1024
+/// Default logical processor count.
+pub const DEFAULT_PROCESSOR_COUNT: u32 = 8
+
+/// Construct an `NtdllConfig` rooted at `drive_c` with sensible defaults.
+pub fn NtdllConfig.with_drive_c(drive_c: str) -> NtdllConfig {
+    NtdllConfig {
+        vfs: win32_rt_base.VfsConfig.new(drive_c, "C:\\", .None)
+        processor_count: DEFAULT_PROCESSOR_COUNT
+        physical_memory_bytes: DEFAULT_PHYSICAL_MEMORY_BYTES
+        initial_sync_bytes: DEFAULT_SYNC_REGION_BYTES
+    }
+}
+
+/// Owned per-process `ntdll.dll` runtime state (no hidden global/TLS slots).
+pub struct NtdllState {
+    pub config: NtdllConfig
+    pub handles: win32_rt_base.HandleTable<KernelObject>
+    pub vm: VmTable
+    pub heaps: HeapTable
+    pub vfs: win32_rt_base.Vfs
+    pub sync_pool: SyncPool
+    pub fn_tables: x86_eh.FunctionTableRegistry
+    pub eh_scratch: EhScratch
+    pub dll_notifications: DllNotificationTable
+    pub exit_code: Option<u32>
+    /// Tracks open raw host descriptors (`raw_fd -> host_path`) for leak-free `destroy()`.
+    priv open_fds: Map<i32, str>
+    /// Monotonic counter snapshot captured when `NtdllState` was constructed.
+    pub boot_cntvct: u64
+    priv destroyed: bool
+}
+
+/// Create a fresh `NtdllState` including the default process heap and initial sync slab.
+pub fn NtdllState.new(
+    move config: NtdllConfig,
+) -> NtdllState needs { port_guest_mem.GuestMemSys } fails { NtdllError } {
+    if config.processor_count == 0 {
+        fail .InvalidConfig
+    }
+    let procs = if config.processor_count > 64 { 64 } else { config.processor_count }
+    let phys = if config.physical_memory_bytes < GUEST_PAGE_SIZE {
+        GUEST_PAGE_SIZE
+    } else {
+        config.physical_memory_bytes
+    }
+    let sync_bytes = if config.initial_sync_bytes == 0 {
+        DEFAULT_SYNC_REGION_BYTES
+    } else {
+        config.initial_sync_bytes
+    }
+    let vfs_cfg = win32_rt_base.VfsConfig.new(
+        config.vfs.drive_c,
+        config.vfs.cwd_win,
+        config.vfs.game_dir,
+    )
+    let norm_cfg = NtdllConfig {
+        vfs: move vfs_cfg
+        processor_count: procs
+        physical_memory_bytes: phys
+        initial_sync_bytes: sync_bytes
+    }
+    let vfs = try { win32_rt_base.Vfs.new(move config.vfs)? } catch { e => fail .Vfs(e) }
+    let heaps = try { HeapTable.new()? } catch { e => fail .Heap(e) }
+    let sync_pool = try {
+        SyncPool.new(sync_bytes)?
+    } catch {
+        e => {
+            heaps.destroy()
+            fail .Sync(e)
+        }
+    }
+    let boot_cntvct = port_guest_mem.cntvct_ordered()
+    NtdllState {
+        config: move norm_cfg
+        handles: win32_rt_base.HandleTable.with_capacity(64)
+        vm: VmTable.new()
+        heaps: move heaps
+        vfs: move vfs
+        sync_pool: move sync_pool
+        fn_tables: x86_eh.FunctionTableRegistry.new()
+        eh_scratch: EhScratch.new()
+        dll_notifications: DllNotificationTable.new()
+        exit_code: .None
+        open_fds: Map.new()
+        boot_cntvct
+        destroyed: false
+    }
+}
+
+/// Convenience constructor using `NtdllConfig.with_drive_c(drive_c)`.
+pub fn NtdllState.with_drive_c(
+    drive_c: str,
+) -> NtdllState needs { port_guest_mem.GuestMemSys } fails { NtdllError } {
+    NtdllState.new(NtdllConfig.with_drive_c(drive_c))?
+}
+
+/// Return the default process heap handle (cannot be destroyed by `RtlDestroyHeap`).
+pub fn NtdllState.process_heap_handle(s: NtdllState) -> u64 {
+    s.heaps.process_heap_handle()
+}
+
+/// Return `true` after `NtdllState.destroy()` has completed.
+pub fn NtdllState.is_destroyed(s: NtdllState) -> bool {
+    s.destroyed
+}
+
+/// Record a newly opened raw host descriptor for teardown tracking.
+priv fn track_open_fd(mut s: NtdllState, raw_fd: i32, host_path: str) {
+    s.open_fds.insert(raw_fd, host_path.clone())
+}
+
+/// Stop tracking a raw host descriptor that is about to be closed.
+priv fn untrack_open_fd(mut s: NtdllState, raw_fd: i32) {
+    let _ = s.open_fds.remove(raw_fd)
+}
+
+/// Release all VM mappings, heaps, sync slabs, EH scratch pages, and any still-open
+/// host file descriptors. Safe to call more than once.
+pub fn NtdllState.destroy(
+    mut s: NtdllState,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if s.destroyed {
+        return
+    }
+    s.destroyed = true
+    let fds = s.open_fds.keys()
+    for raw_fd in fds {
+        if raw_fd >= 0 {
+            let _ = close_raw_fd_best_effort(raw_fd)
+        }
+    }
+    s.open_fds.clear()
+    s.handles = win32_rt_base.HandleTable.new()
+    s.dll_notifications.clear()
+    s.fn_tables.clear()
+    s.eh_scratch.destroy()
+    s.sync_pool.destroy()
+    s.heaps.destroy()
+    s.vm.destroy()
+}
+
+/// Unaligned-safe `u64` read from guest memory returning `.None` on `0` or overflow.
+priv fn guest_read_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    let .Ok(_) = try std.u64.checked_add(addr, 8) else { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+/// Unaligned-safe `u32` read from guest memory returning `.None` on `0` or overflow.
+priv fn guest_read_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    let .Ok(_) = try std.u64.checked_add(addr, 4) else { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+/// Unaligned-safe `u8` read from guest memory returning `.None` on `0`.
+priv fn guest_read_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+/// Unaligned-safe `u64` write to guest memory returning `false` on `0` or overflow.
+priv fn guest_write_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    let .Ok(_) = try std.u64.checked_add(addr, 8) else { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+/// Unaligned-safe `u32` write to guest memory returning `false` on `0` or overflow.
+priv fn guest_write_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    let .Ok(_) = try std.u64.checked_add(addr, 4) else { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+/// Unaligned-safe `u8` write to guest memory returning `false` on `0`.
+priv fn guest_write_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
+}
+
+/// Write an optional `u32` output pointer when `addr != 0`.
+priv fn guest_write_opt_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0 {
+        let _ = guest_write_u32(addr, val)
+    }
+}
+
+/// Write an optional `u64` output pointer when `addr != 0`.
+priv fn guest_write_opt_u64(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0 {
+        let _ = guest_write_u64(addr, val)
+    }
+}
+
+/// Write an optional `u8` output pointer when `addr != 0`.
+priv fn guest_write_opt_u8(addr: u64, val: u8) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0 {
+        let _ = guest_write_u8(addr, val)
+    }
+}
+
+/// Checked `u64` addition returning `Option`.
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+/// Checked power-of-two `u64` round-up returning `Option`.
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+/// Power-of-two `u64` round-down (`align` must be a non-zero power of two).
+priv fn align_down64(val: u64, align: u64) -> u64 {
+    val & (std.u64.MAX ^ (align - 1))
+}
+
+/// Unaligned-safe bulk guest write returning `false` on null address or `addr + len` overflow.
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0 { return true }
+    if addr == 0 || checked_add64(addr, n).is_none() { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+/// Unaligned-safe bulk guest read returning `false` on null address or `addr + len` overflow.
+priv fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0 { return true }
+    if addr == 0 || checked_add64(addr, n).is_none() { return false }
+    port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    true
+}
+
+/// Allocate `len` bytes of `PROT_RW` memory via `GuestMemSys.vm_alloc`.
+priv fn guest_vm_alloc_rw(len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return .None }
+    let p = port_guest_mem.GuestMemSys.vm_alloc(0, len, port_guest_mem.PROT_RW, 0)
+    if p == 0 { .None } else { .Some(p) }
+}
+
+/// Reserve `len` bytes of `PROT_NONE` memory at optional `hint` (non-fixed).
+priv fn guest_vm_alloc_none(hint: u64, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return .None }
+    let p = port_guest_mem.GuestMemSys.vm_alloc(hint, len, port_guest_mem.PROT_NONE, 0)
+    if p == 0 { .None } else { .Some(p) }
+}
+
+/// Release a host VM mapping during teardown or error rollback. Returns `true` on success.
+priv fn guest_vm_free(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || len == 0 { return false }
+    port_guest_mem.GuestMemSys.vm_free(addr, len) == 0
+}
+
+/// Close a linear `std.os.Fd` wrapped around `raw_fd` during cleanup. Returns `true` on success.
+priv fn close_raw_fd_best_effort(raw_fd: i32) -> bool needs { std.sys.Fs } {
+    if raw_fd < 0 { return false }
+    let fd = std.os.from_raw(raw_fd)
+    (try std.sys.Fs.close(move fd)).is_ok()
+}
+
+/// Read the calling thread's OS thread ID, normalized to a non-zero value distinct from `u64.MAX`.
+priv fn current_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0 || tid == std.u64.MAX { 1 } else { tid }
+}

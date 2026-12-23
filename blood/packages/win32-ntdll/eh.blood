@@ -1,0 +1,443 @@
+/// Clean-room Windows NT x64 exception handling and unwinding exports delegating
+/// strictly to `x86_eh` and `win32_abi_core`:
+/// - `RtlCaptureContext`
+/// - `RtlLookupFunctionEntry`
+/// - `RtlVirtualUnwind`
+/// - `RtlUnwindEx`
+/// - `RtlAddFunctionTable`, `RtlDeleteFunctionTable`
+/// - `RtlAddGrowableFunctionTable`, `RtlGrowFunctionTable`, `RtlDeleteGrowableFunctionTable`
+///
+/// Reuses `win32_rt_base` TLS slot `1` (`TLS_SLOT_CUR_CPU`) and `x86_eh` TLS
+/// slots `8..10` without claiming any new TLS slots.
+namespace win32_ntdll
+
+priv const EH_SCRATCH_SLAB_BYTES: u64 = 16 * 1024
+
+@derive(Copy, Eq, Hash)
+priv struct StaticRfKey {
+    image_base: u64
+    begin_rva: u32
+    end_rva: u32
+    unwind_rva: u32
+}
+
+/// Small `PROT_RW` guest-memory cache materializing 12-byte `RUNTIME_FUNCTION`
+/// records for owned static `.pdata` tables (so `RtlLookupFunctionEntry` can
+/// return a valid non-null guest `PRUNTIME_FUNCTION` pointer) plus temporary
+/// `DISPATCHER_CONTEXT` / `EXCEPTION_RECORD` buffers for `RtlUnwindEx`.
+pub struct EhScratch {
+    priv slabs: Vec<(u64, u64)>
+    priv cursor: u64
+    priv static_cache: Map<StaticRfKey, u64>
+    priv unwind_buf: u64
+}
+
+pub fn EhScratch.new() -> EhScratch {
+    EhScratch {
+        slabs: Vec.new()
+        cursor: 0
+        static_cache: Map.new()
+        unwind_buf: 0
+    }
+}
+
+priv fn EhScratch.alloc_bytes(
+    mut s: EhScratch,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 4 { 4 } else { align }
+    let n = s.slabs.len()
+    if n > 0 {
+        let slab = s.slabs[n - 1]
+        if align_up64(s.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, bytes) is .Some(end) && end <= slab.1 {
+                s.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { GUEST_PAGE_SIZE } else { ps }
+    let want = std.num.max(EH_SCRATCH_SLAB_BYTES, bytes + eff_align)
+    let .Some(len) = align_up64(want, eff_ps) else { return .None }
+    let .Some(base) = guest_vm_alloc_rw(len) else { return .None }
+    s.slabs.push((base, len))
+    s.cursor = bytes
+    .Some(base)
+}
+
+priv fn EhScratch.materialize_rf(
+    mut s: EhScratch,
+    image_base: u64,
+    rf: pe_image.RuntimeFunction,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let key = StaticRfKey {
+        image_base
+        begin_rva: rf.begin_rva
+        end_rva: rf.end_rva
+        unwind_rva: rf.unwind_rva
+    }
+    if s.static_cache.get_cloned(key) is .Some(va) {
+        return va
+    }
+    let .Some(va) = s.alloc_bytes(x86_eh.RUNTIME_FUNCTION_SIZE, 4) else { return 0 }
+    port_guest_mem.GuestMemSys.wr_u32(va, rf.begin_rva)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4, rf.end_rva)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8, rf.unwind_rva)
+    s.static_cache.insert(key, va)
+    va
+}
+
+priv fn EhScratch.ensure_unwind_buf(mut s: EhScratch) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if s.unwind_buf != 0 {
+        return .Some(s.unwind_buf)
+    }
+    let need = win32_abi_core.EXCEPTION_RECORD_SIZE + win32_abi_core.DISPATCHER_CONTEXT_SIZE
+    let .Some(va) = s.alloc_bytes(need, 16) else { return .None }
+    s.unwind_buf = va
+    .Some(va)
+}
+
+/// Unmap all scratch slabs. Safe to call more than once.
+pub fn EhScratch.destroy(mut s: EhScratch) needs { port_guest_mem.GuestMemSys } {
+    for slab in s.slabs {
+        let _ = guest_vm_free(slab.0, slab.1)
+    }
+    s.slabs.clear()
+    s.static_cache.clear()
+    s.cursor = 0
+    s.unwind_buf = 0
+}
+
+/// `RtlCaptureContext(ContextRecord)`.
+/// Reads the active guest `Context` from `ChainHooks.read_cpu_callout(TLS_SLOT_CUR_CPU)`
+/// when present; otherwise writes a baseline `CONTEXT_FULL` record seeded with the
+/// provided `fallback` registers (or zeroed GPRs + standard user-mode CS/SS/MXCSR).
+pub fn rtl_capture_context_with(
+    ctx_va: u64,
+    fallback: Option<win32_abi_core.Context>,
+) needs { port_guest_mem.GuestMemSys, x86_eh.ChainHooks } {
+    if ctx_va == 0 { return }
+    let cpu_va = win32_rt_base.tls_get_cur_cpu()
+    let captured = if cpu_va != 0 {
+        match x86_eh.ChainHooks.read_cpu_callout(cpu_va) {
+            .Some(c) => c
+            .None => match fallback {
+                .Some(f) => f
+                .None => baseline_capture_context()
+            }
+        }
+    } else {
+        match fallback {
+            .Some(f) => f
+            .None => baseline_capture_context()
+        }
+    }
+    let _ = (try x86_eh.write_context_raw(ctx_va, captured)).is_ok()
+}
+
+/// `RtlCaptureContext(ContextRecord)` using the thread's active `TLS_SLOT_CUR_CPU`.
+pub fn rtl_capture_context(
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.ChainHooks } {
+    rtl_capture_context_with(ctx_va, .None)
+}
+
+priv fn baseline_capture_context() -> win32_abi_core.Context {
+    win32_abi_core.Context.from_guest_regs(
+        [0u64; 16],
+        [win32_abi_core.M128A.zero(); 16],
+        0u64,
+        0x202u32,
+    )
+}
+
+/// `RtlLookupFunctionEntry(ControlPc, ImageBase, HistoryTable)`.
+/// Returns the guest `PRUNTIME_FUNCTION` VA (`0` if `control_pc` is a leaf/unknown
+/// function) and stores the matching `ImageBase` (or `0` on miss) in `*ImageBase`.
+pub fn rtl_lookup_function_entry(
+    mut state: NtdllState,
+    control_pc: u64,
+    image_base_out_va: u64,
+    _history_table_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let found = state.fn_tables.lookup_with(
+        control_pc,
+        { addr, mut dst => guest_read_bytes(addr, mut dst) },
+        { cb, pc =>
+            match cb.target {
+                .Guest { va } => (try x86_eh.GuestDispatch.call_guest4(va, pc, cb.context, 0, 0)).ok()
+                .Host { .. } => .None
+            }
+        },
+    )
+    match found {
+        .Some(hit) => {
+            guest_write_opt_u64(image_base_out_va, hit.image_base)
+            if hit.entry_addr != 0 {
+                return hit.entry_addr
+            }
+            state.eh_scratch.materialize_rf(hit.image_base, hit.entry)
+        }
+        .None => {
+            guest_write_opt_u64(image_base_out_va, 0)
+            0
+        }
+    }
+}
+
+/// `RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, ContextRecord, HandlerData, EstablisherFrame, ContextPointers)`.
+/// Delegates strictly to `x86_eh.virtual_unwind` and returns the language handler VA (`0` if none).
+pub fn rtl_virtual_unwind(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    fn_entry_va: u64,
+    ctx_va: u64,
+    handler_data_out_va: u64,
+    establisher_frame_out_va: u64,
+    _ctx_ptrs_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if fn_entry_va == 0 || ctx_va == 0 {
+        return 0
+    }
+    let .Ok(rf) = try x86_eh.read_runtime_function_raw(fn_entry_va) else { return 0 }
+    let .Ok(ctx) = try x86_eh.read_context_raw(ctx_va) else { return 0 }
+    let .Ok(res) = try x86_eh.virtual_unwind(handler_type, image_base, control_pc, rf, mut ctx) else {
+        return 0
+    }
+    if (try x86_eh.write_context_raw(ctx_va, ctx)).is_err() {
+        return 0
+    }
+    guest_write_opt_u64(handler_data_out_va, res.handler_data)
+    guest_write_opt_u64(establisher_frame_out_va, res.establisher_frame)
+    res.handler ?? 0
+}
+
+/// `RtlUnwindEx(TargetFrame, TargetIp, ExceptionRecord, ReturnValue, OriginalContext, HistoryTable)`.
+/// Walks frames via `x86_eh`, invoking `UNW_FLAG_UHANDLER` termination handlers via
+/// `x86_eh.GuestDispatch` until reaching `TargetFrame` (or a frame at/above it), then
+/// updates `OriginalContext` (`RAX = ReturnValue`, `RIP = TargetIp`) and returns
+/// `NtdllCallOutcome.Unwind(...)`.
+pub fn rtl_unwind_ex(
+    mut state: NtdllState,
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec_va_in: u64,
+    return_value: u64,
+    orig_ctx_va: u64,
+    history_table_va: u64,
+) -> NtdllCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if orig_ctx_va == 0 {
+        return .Return(status_to_u32(STATUS_INVALID_PARAMETER))
+    }
+    let .Ok(ctx) = try x86_eh.read_context_raw(orig_ctx_va) else {
+        return .Return(status_to_u32(STATUS_ACCESS_VIOLATION))
+    }
+    let .Some(scratch_va) = state.eh_scratch.ensure_unwind_buf() else {
+        return .Return(status_to_u32(STATUS_NO_MEMORY))
+    }
+    let exc_scratch_va = scratch_va
+    let disp_scratch_va = scratch_va + win32_abi_core.EXCEPTION_RECORD_SIZE
+    let exc_va = if exc_rec_va_in != 0 { exc_rec_va_in } else { exc_scratch_va }
+    let exc = if exc_rec_va_in != 0 {
+        let .Ok(parsed_exc) = try x86_eh.read_exception_record_raw(exc_rec_va_in) else {
+            return .Return(status_to_u32(STATUS_ACCESS_VIOLATION))
+        }
+        parsed_exc
+    } else {
+        let synth = win32_abi_core.ExceptionRecord.zeroed()
+        synth.code = status_to_u32(STATUS_UNWIND)
+        synth.address = ctx.rip
+        synth
+    }
+    let base_flags = exc.flags | win32_abi_core.EXCEPTION_UNWINDING | if target_frame == 0 && target_ip == 0 {
+        win32_abi_core.EXCEPTION_EXIT_UNWIND
+    } else {
+        0u32
+    }
+    let cur_pc = ctx.rip
+    let steps: u64 = 0
+    while steps < x86_eh.MAX_CHAIN_DEPTH && cur_pc != 0 {
+        steps += 1
+        let image_base: u64 = 0
+        let rf_va = state.fn_tables.lookup_with(
+            cur_pc,
+            { addr, mut dst => guest_read_bytes(addr, mut dst) },
+            { cb, pc =>
+                match cb.target {
+                    .Guest { va } => (try x86_eh.GuestDispatch.call_guest4(va, pc, cb.context, 0, 0)).ok()
+                    .Host { .. } => .None
+                }
+            },
+        )
+        match rf_va {
+            .None => {
+                // Leaf frame: establisher is current RSP; pop return address.
+                let establisher = ctx.gpr[win32_abi_core.RSP]
+                if target_frame != 0 && establisher >= target_frame {
+                    break
+                }
+                let .Some(ret_rip) = guest_read_u64(establisher) else { break }
+                let .Some(next_rsp) = checked_add64(establisher, 8) else { break }
+                ctx.gpr[win32_abi_core.RSP] = next_rsp
+                ctx.rip = ret_rip
+                cur_pc = ret_rip
+            }
+            .Some(hit) => {
+                image_base = hit.image_base
+                let entry_va = if hit.entry_addr != 0 {
+                    hit.entry_addr
+                } else {
+                    state.eh_scratch.materialize_rf(image_base, hit.entry)
+                }
+                let .Ok(unw) = try x86_eh.virtual_unwind(
+                    win32_abi_core.UNW_FLAG_UHANDLER,
+                    image_base,
+                    cur_pc,
+                    hit.entry,
+                    mut ctx,
+                ) else {
+                    break
+                }
+                let is_target = target_frame != 0 && unw.establisher_frame == target_frame
+                let past_target = target_frame != 0 && unw.establisher_frame > target_frame
+                if past_target {
+                    break
+                }
+                if unw.handler is .Some(handler_va) {
+                    exc.flags = if is_target {
+                        base_flags | win32_abi_core.EXCEPTION_TARGET_UNWIND
+                    } else {
+                        base_flags & (std.u32.MAX ^ win32_abi_core.EXCEPTION_TARGET_UNWIND)
+                    }
+                    if (try x86_eh.write_exception_record_raw(exc_va, exc)).is_err() {
+                        break
+                    }
+                    if (try x86_eh.write_context_raw(orig_ctx_va, ctx)).is_err() {
+                        break
+                    }
+                    let dc = win32_abi_core.DispatcherContext {
+                        control_pc: cur_pc
+                        image_base
+                        function_entry: entry_va
+                        establisher_frame: unw.establisher_frame
+                        target_ip
+                        context_record: orig_ctx_va
+                        language_handler: handler_va
+                        handler_data: unw.handler_data
+                        history_table: history_table_va
+                        scope_index: 0
+                        fill0: 0
+                    }
+                    if (try x86_eh.write_dispatcher_context_raw(disp_scratch_va, dc)).is_err() {
+                        break
+                    }
+                    let disp_res = try x86_eh.GuestDispatch.call_guest4(
+                        handler_va,
+                        exc_va,
+                        unw.establisher_frame,
+                        orig_ctx_va,
+                        disp_scratch_va,
+                    )
+                    if disp_res is .Ok(disp_raw) {
+                        let disp = (disp_raw & 0xFFFF_FFFF).to_u32()
+                        if disp == win32_abi_core.EXCEPTION_COLLIDED_UNWIND_DISP {
+                            if (try x86_eh.read_dispatcher_context_raw(disp_scratch_va)) is .Ok(next_dc) {
+                                cur_pc = next_dc.control_pc
+                                if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(updated) {
+                                    ctx = updated
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
+                if is_target {
+                    break
+                }
+                cur_pc = ctx.rip
+            }
+        }
+    }
+    if target_ip != 0 {
+        ctx.rip = target_ip
+    }
+    ctx.gpr[win32_abi_core.RAX] = return_value
+    if (try x86_eh.write_context_raw(orig_ctx_va, ctx)).is_err() {
+        return .Return(status_to_u32(STATUS_ACCESS_VIOLATION))
+    }
+    .Unwind(UnwindTarget {
+        rip: ctx.rip
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        return_value
+        target_frame
+        context_va: orig_ctx_va
+    })
+}
+
+/// `RtlAddFunctionTable(FunctionTable, EntryCount, BaseAddress)`. Returns `1` on success.
+pub fn rtl_add_function_table(
+    mut state: NtdllState,
+    table_addr: u64,
+    entry_count: u32,
+    base_addr: u64,
+) -> u8 {
+    if state.fn_tables.add_function_table(table_addr, entry_count, base_addr) { 1 } else { 0 }
+}
+
+/// `RtlDeleteFunctionTable(FunctionTable)`. Returns `1` if removed, `0` otherwise.
+pub fn rtl_delete_function_table(
+    mut state: NtdllState,
+    table_or_id: u64,
+) -> u8 {
+    if state.fn_tables.delete_function_table(table_or_id) { 1 } else { 0 }
+}
+
+/// `RtlAddGrowableFunctionTable(DynamicTable, FunctionTable, EntryCount, MaximumEntryCount, RangeBase, RangeEnd)`.
+pub fn rtl_add_growable_function_table(
+    mut state: NtdllState,
+    dynamic_table_out_va: u64,
+    table_addr: u64,
+    entry_count: u32,
+    max_entry_count: u32,
+    range_base: u64,
+    range_end: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dynamic_table_out_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let st = state.fn_tables.add_growable_function_table(
+        table_addr,
+        entry_count,
+        max_entry_count,
+        range_base,
+        range_end,
+    )
+    if st != STATUS_SUCCESS {
+        return st
+    }
+    if !guest_write_u64(dynamic_table_out_va, table_addr) {
+        let _ = state.fn_tables.delete_growable_function_table(table_addr)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlGrowFunctionTable(DynamicTable, NewEntryCount)`.
+pub fn rtl_grow_function_table(
+    mut state: NtdllState,
+    dynamic_table: u64,
+    new_entry_count: u32,
+) {
+    let _ = state.fn_tables.grow_function_table(dynamic_table, new_entry_count)
+}
+
+/// `RtlDeleteGrowableFunctionTable(DynamicTable)`.
+pub fn rtl_delete_growable_function_table(
+    mut state: NtdllState,
+    dynamic_table: u64,
+) {
+    let _ = state.fn_tables.delete_growable_function_table(dynamic_table)
+}

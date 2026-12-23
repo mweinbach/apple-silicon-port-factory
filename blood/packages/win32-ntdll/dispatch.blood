@@ -1,0 +1,569 @@
+/// `ntdll.dll` export registry registration and Win64 ABI dispatcher.
+///
+/// # `x86_interp.InterpStop.HostCall` `RSP` convention
+/// When `x86_interp` intercepts a `call` (or tail `jmp`/`jcc`) to a host/import
+/// VA, `RSP` points directly at the 32-byte Win64 shadow space (no pushed return
+/// address remains at `[RSP]` — for `call`, `RSP` is untouched; for a tail jump,
+/// the return address has already been popped into `return_rip`). Therefore the
+/// 5th argument (`index == 4`) lives at `[RSP + 0x20]`, and argument `k >= 4`
+/// lives at `[RSP + 0x20 + (k - 4) * 8]`.
+///
+/// Use `Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)` for `InterpStop.HostCall`,
+/// or `Win64Args.from_callee_entry(rcx, rdx, r8, r9, rsp)` (`[RSP + 0x28]`) when
+/// a callee return address is still pushed at `[RSP]`.
+///
+/// Narrow accessors (`.u8`, `.u16`, `.u32`, `.i32`) always mask away undefined
+/// upper bits per the Win64 calling convention.
+namespace win32_ntdll
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return address at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28
+
+/// Win64 integer/pointer argument reader for a single inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of the 5th argument (`index == 4`, i.e. first 8-byte stack slot past shadow space).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state
+/// (`5th arg = [rsp + 0x20]`).
+@overflow(wrap)
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET }
+    }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+@overflow(wrap)
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET }
+    }
+}
+
+/// Construct `Win64Args` with an explicit base pointer to the 5th+ stack argument slots.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (returns `0` if out of guest range).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 { return 0 }
+            let .Some(off) = (try std.u64.checked_mul(index - 4, 8)).ok() else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_read_u64(va) ?? 0
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFF).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFF).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Export IDs and name catalog (82 implemented `ntdll.dll` exports)
+// ---------------------------------------------------------------------------
+
+pub const EXP_NT_ALLOCATE_VIRTUAL_MEMORY: u32 = 0
+pub const EXP_NT_FREE_VIRTUAL_MEMORY: u32 = 1
+pub const EXP_NT_PROTECT_VIRTUAL_MEMORY: u32 = 2
+pub const EXP_NT_QUERY_VIRTUAL_MEMORY: u32 = 3
+
+pub const EXP_NT_CLOSE: u32 = 4
+pub const EXP_NT_DUPLICATE_OBJECT: u32 = 5
+pub const EXP_NT_CREATE_FILE: u32 = 6
+pub const EXP_NT_OPEN_FILE: u32 = 7
+pub const EXP_NT_READ_FILE: u32 = 8
+pub const EXP_NT_WRITE_FILE: u32 = 9
+pub const EXP_NT_QUERY_INFORMATION_FILE: u32 = 10
+pub const EXP_NT_SET_INFORMATION_FILE: u32 = 11
+
+pub const EXP_NT_CREATE_EVENT: u32 = 12
+pub const EXP_NT_SET_EVENT: u32 = 13
+pub const EXP_NT_RESET_EVENT: u32 = 14
+pub const EXP_NT_CLEAR_EVENT: u32 = 15
+pub const EXP_NT_PULSE_EVENT: u32 = 16
+pub const EXP_NT_CREATE_MUTANT: u32 = 17
+pub const EXP_NT_RELEASE_MUTANT: u32 = 18
+pub const EXP_NT_CREATE_SEMAPHORE: u32 = 19
+pub const EXP_NT_RELEASE_SEMAPHORE: u32 = 20
+pub const EXP_NT_CREATE_TIMER: u32 = 21
+pub const EXP_NT_SET_TIMER: u32 = 22
+pub const EXP_NT_CANCEL_TIMER: u32 = 23
+pub const EXP_NT_WAIT_FOR_SINGLE_OBJECT: u32 = 24
+pub const EXP_NT_WAIT_FOR_MULTIPLE_OBJECTS: u32 = 25
+pub const EXP_RTL_INIT_CRITSEC: u32 = 26
+pub const EXP_RTL_INIT_CRITSEC_SPIN: u32 = 27
+pub const EXP_RTL_INIT_CRITSEC_EX: u32 = 28
+pub const EXP_RTL_ENTER_CRITSEC: u32 = 29
+pub const EXP_RTL_TRY_ENTER_CRITSEC: u32 = 30
+pub const EXP_RTL_LEAVE_CRITSEC: u32 = 31
+pub const EXP_RTL_DELETE_CRITSEC: u32 = 32
+pub const EXP_RTL_INIT_SRW_LOCK: u32 = 33
+pub const EXP_RTL_ACQUIRE_SRW_EXCL: u32 = 34
+pub const EXP_RTL_ACQUIRE_SRW_SHARED: u32 = 35
+pub const EXP_RTL_TRY_ACQUIRE_SRW_EXCL: u32 = 36
+pub const EXP_RTL_TRY_ACQUIRE_SRW_SHARED: u32 = 37
+pub const EXP_RTL_RELEASE_SRW_EXCL: u32 = 38
+pub const EXP_RTL_RELEASE_SRW_SHARED: u32 = 39
+
+pub const EXP_RTL_CREATE_HEAP: u32 = 40
+pub const EXP_RTL_DESTROY_HEAP: u32 = 41
+pub const EXP_RTL_ALLOCATE_HEAP: u32 = 42
+pub const EXP_RTL_FREE_HEAP: u32 = 43
+pub const EXP_RTL_REALLOCATE_HEAP: u32 = 44
+pub const EXP_RTL_SIZE_HEAP: u32 = 45
+pub const EXP_RTL_VALIDATE_HEAP: u32 = 46
+
+pub const EXP_NT_QUERY_SYSTEM_INFO: u32 = 47
+pub const EXP_NT_QUERY_PERF_COUNTER: u32 = 48
+pub const EXP_NT_QUERY_SYSTEM_TIME: u32 = 49
+pub const EXP_NT_DELAY_EXECUTION: u32 = 50
+pub const EXP_NT_YIELD_EXECUTION: u32 = 51
+pub const EXP_RTL_INIT_UNICODE_STRING: u32 = 52
+pub const EXP_RTL_INIT_UNICODE_STRING_EX: u32 = 53
+pub const EXP_RTL_INIT_ANSI_STRING: u32 = 54
+pub const EXP_RTL_COMPARE_UNICODE_STRING: u32 = 55
+pub const EXP_RTL_EQUAL_UNICODE_STRING: u32 = 56
+pub const EXP_RTL_COPY_UNICODE_STRING: u32 = 57
+pub const EXP_RTL_NTSTATUS_TO_DOS_ERROR: u32 = 58
+pub const EXP_RTL_NTSTATUS_TO_DOS_ERROR_NO_TEB: u32 = 59
+pub const EXP_RTL_GET_VERSION: u32 = 60
+pub const EXP_RTL_GET_LAST_WIN32_ERROR: u32 = 61
+pub const EXP_RTL_SET_LAST_WIN32_ERROR: u32 = 62
+pub const EXP_RTL_SET_LAST_WIN32_AND_NTSTATUS: u32 = 63
+pub const EXP_NT_TERMINATE_PROCESS: u32 = 64
+pub const EXP_NT_TERMINATE_THREAD: u32 = 65
+
+pub const EXP_RTL_CAPTURE_CONTEXT: u32 = 66
+pub const EXP_RTL_LOOKUP_FUNCTION_ENTRY: u32 = 67
+pub const EXP_RTL_VIRTUAL_UNWIND: u32 = 68
+pub const EXP_RTL_UNWIND_EX: u32 = 69
+pub const EXP_RTL_ADD_FUNCTION_TABLE: u32 = 70
+pub const EXP_RTL_DELETE_FUNCTION_TABLE: u32 = 71
+pub const EXP_RTL_ADD_GROWABLE_FN_TABLE: u32 = 72
+pub const EXP_RTL_GROW_FN_TABLE: u32 = 73
+pub const EXP_RTL_DELETE_GROWABLE_FN_TABLE: u32 = 74
+
+pub const EXP_LDR_LOAD_DLL: u32 = 75
+pub const EXP_LDR_UNLOAD_DLL: u32 = 76
+pub const EXP_LDR_GET_DLL_HANDLE: u32 = 77
+pub const EXP_LDR_GET_PROC_ADDR: u32 = 78
+pub const EXP_LDR_GET_PROC_ADDR_EX: u32 = 79
+pub const EXP_LDR_REGISTER_DLL_NOTIFY: u32 = 80
+pub const EXP_LDR_UNREGISTER_DLL_NOTIFY: u32 = 81
+
+/// Total number of implemented `ntdll.dll` exports registered by `register_exports`.
+pub const NTDLL_EXPORT_COUNT: u32 = 82
+
+/// Canonical ordered export names indexed by export ID (`0..NTDLL_EXPORT_COUNT`).
+pub const NTDLL_EXPORT_NAMES: [str; 82] = [
+    "NtAllocateVirtualMemory",
+    "NtFreeVirtualMemory",
+    "NtProtectVirtualMemory",
+    "NtQueryVirtualMemory",
+    "NtClose",
+    "NtDuplicateObject",
+    "NtCreateFile",
+    "NtOpenFile",
+    "NtReadFile",
+    "NtWriteFile",
+    "NtQueryInformationFile",
+    "NtSetInformationFile",
+    "NtCreateEvent",
+    "NtSetEvent",
+    "NtResetEvent",
+    "NtClearEvent",
+    "NtPulseEvent",
+    "NtCreateMutant",
+    "NtReleaseMutant",
+    "NtCreateSemaphore",
+    "NtReleaseSemaphore",
+    "NtCreateTimer",
+    "NtSetTimer",
+    "NtCancelTimer",
+    "NtWaitForSingleObject",
+    "NtWaitForMultipleObjects",
+    "RtlInitializeCriticalSection",
+    "RtlInitializeCriticalSectionAndSpinCount",
+    "RtlInitializeCriticalSectionEx",
+    "RtlEnterCriticalSection",
+    "RtlTryEnterCriticalSection",
+    "RtlLeaveCriticalSection",
+    "RtlDeleteCriticalSection",
+    "RtlInitializeSRWLock",
+    "RtlAcquireSRWLockExclusive",
+    "RtlAcquireSRWLockShared",
+    "RtlTryAcquireSRWLockExclusive",
+    "RtlTryAcquireSRWLockShared",
+    "RtlReleaseSRWLockExclusive",
+    "RtlReleaseSRWLockShared",
+    "RtlCreateHeap",
+    "RtlDestroyHeap",
+    "RtlAllocateHeap",
+    "RtlFreeHeap",
+    "RtlReAllocateHeap",
+    "RtlSizeHeap",
+    "RtlValidateHeap",
+    "NtQuerySystemInformation",
+    "NtQueryPerformanceCounter",
+    "NtQuerySystemTime",
+    "NtDelayExecution",
+    "NtYieldExecution",
+    "RtlInitUnicodeString",
+    "RtlInitUnicodeStringEx",
+    "RtlInitAnsiString",
+    "RtlCompareUnicodeString",
+    "RtlEqualUnicodeString",
+    "RtlCopyUnicodeString",
+    "RtlNtStatusToDosError",
+    "RtlNtStatusToDosErrorNoTeb",
+    "RtlGetVersion",
+    "RtlGetLastWin32Error",
+    "RtlSetLastWin32Error",
+    "RtlSetLastWin32ErrorAndNtStatusFromNtStatus",
+    "NtTerminateProcess",
+    "NtTerminateThread",
+    "RtlCaptureContext",
+    "RtlLookupFunctionEntry",
+    "RtlVirtualUnwind",
+    "RtlUnwindEx",
+    "RtlAddFunctionTable",
+    "RtlDeleteFunctionTable",
+    "RtlAddGrowableFunctionTable",
+    "RtlGrowFunctionTable",
+    "RtlDeleteGrowableFunctionTable",
+    "LdrLoadDll",
+    "LdrUnloadDll",
+    "LdrGetDllHandle",
+    "LdrGetProcedureAddress",
+    "LdrGetProcedureAddressEx",
+    "LdrRegisterDllNotification",
+    "LdrUnregisterDllNotification",
+]
+
+/// Look up the numeric export ID for an `ntdll.dll` symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..NTDLL_EXPORT_COUNT.to_u64() {
+        if NTDLL_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up the symbol name for a numeric export ID.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if id >= NTDLL_EXPORT_COUNT {
+        return .None
+    }
+    .Some(NTDLL_EXPORT_NAMES[id.to_u64()].clone())
+}
+
+/// Register every implemented `ntdll.dll` export into `reg` using `stub_va_for(id)`.
+/// Returns the number of registered exports (`NTDLL_EXPORT_COUNT`).
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    stub_va_for: u32 -> u64,
+) -> u64 {
+    let count = NTDLL_EXPORT_COUNT.to_u64()
+    for i in 0u64..count {
+        let id = i.to_u32()
+        let name = NTDLL_EXPORT_NAMES[i].clone()
+        reg.register_export(NTDLL_DLL_NAME, .Name(name), .FnPtr(stub_va_for(id)))
+    }
+    count
+}
+
+/// Register every implemented `ntdll.dll` export at consecutive addresses
+/// `base_va + id * stride` (convenient for thunk-table runners).
+pub fn register_exports_table(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> u64 {
+    register_exports(mut reg) { id => base_va + id.to_u64() * stride }
+}
+
+priv fn ret_st(status: i32) -> NtdllCallOutcome {
+    .Return(status_to_u32(status))
+}
+
+/// Dispatch an `ntdll.dll` export by numeric ID (`0..NTDLL_EXPORT_COUNT`).
+pub fn dispatch_ntdll_by_id(
+    mut state: NtdllState,
+    id: u32,
+    args: Win64Args,
+) -> NtdllCallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    LoaderHooks,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+} {
+    match id {
+        EXP_NT_ALLOCATE_VIRTUAL_MEMORY => ret_st(nt_allocate_virtual_memory(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.u32(4), args.u32(5),
+        ))
+        EXP_NT_FREE_VIRTUAL_MEMORY => ret_st(nt_free_virtual_memory(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.u32(3),
+        ))
+        EXP_NT_PROTECT_VIRTUAL_MEMORY => ret_st(nt_protect_virtual_memory(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.arg(4),
+        ))
+        EXP_NT_QUERY_VIRTUAL_MEMORY => ret_st(nt_query_virtual_memory(
+            state, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4), args.arg(5),
+        ))
+        EXP_NT_CLOSE => ret_st(nt_close(mut state, args.arg(0)))
+        EXP_NT_DUPLICATE_OBJECT => ret_st(nt_duplicate_object(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.u32(4), args.u32(5), args.u32(6),
+        ))
+        EXP_NT_CREATE_FILE => ret_st(nt_create_file(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+            args.arg(4), args.u32(5), args.u32(6), args.u32(7), args.u32(8),
+            args.arg(9), args.u32(10),
+        ))
+        EXP_NT_OPEN_FILE => ret_st(nt_open_file(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.u32(4), args.u32(5),
+        ))
+        EXP_NT_READ_FILE => ret_st(nt_read_file(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.u32(6), args.arg(7), args.arg(8),
+        ))
+        EXP_NT_WRITE_FILE => ret_st(nt_write_file(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.u32(6), args.arg(7), args.arg(8),
+        ))
+        EXP_NT_QUERY_INFORMATION_FILE => ret_st(nt_query_information_file(
+            state, args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.u32(4),
+        ))
+        EXP_NT_SET_INFORMATION_FILE => ret_st(nt_set_information_file(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.u32(4),
+        ))
+        EXP_NT_CREATE_EVENT => ret_st(nt_create_event(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3), args.u8(4),
+        ))
+        EXP_NT_SET_EVENT => ret_st(nt_set_event(state, args.arg(0), args.arg(1)))
+        EXP_NT_RESET_EVENT => ret_st(nt_reset_event(state, args.arg(0), args.arg(1)))
+        EXP_NT_CLEAR_EVENT => ret_st(nt_clear_event(state, args.arg(0)))
+        EXP_NT_PULSE_EVENT => ret_st(nt_pulse_event(state, args.arg(0), args.arg(1)))
+        EXP_NT_CREATE_MUTANT => ret_st(nt_create_mutant(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.u8(3),
+        ))
+        EXP_NT_RELEASE_MUTANT => ret_st(nt_release_mutant(state, args.arg(0), args.arg(1)))
+        EXP_NT_CREATE_SEMAPHORE => ret_st(nt_create_semaphore(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.i32(3), args.i32(4),
+        ))
+        EXP_NT_RELEASE_SEMAPHORE => ret_st(nt_release_semaphore(
+            state, args.arg(0), args.i32(1), args.arg(2),
+        ))
+        EXP_NT_CREATE_TIMER => ret_st(nt_create_timer(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ))
+        EXP_NT_SET_TIMER => ret_st(nt_set_timer(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.u8(4), args.i32(5), args.arg(6),
+        ))
+        EXP_NT_CANCEL_TIMER => ret_st(nt_cancel_timer(mut state, args.arg(0), args.arg(1)))
+        EXP_NT_WAIT_FOR_SINGLE_OBJECT => ret_st(nt_wait_for_single_object(
+            mut state, args.arg(0), args.u8(1), args.arg(2),
+        ))
+        EXP_NT_WAIT_FOR_MULTIPLE_OBJECTS => ret_st(nt_wait_for_multiple_objects(
+            mut state, args.u32(0), args.arg(1), args.u32(2), args.u8(3), args.arg(4),
+        ))
+        EXP_RTL_INIT_CRITSEC => ret_st(rtl_initialize_critical_section(args.arg(0)))
+        EXP_RTL_INIT_CRITSEC_SPIN => ret_st(rtl_initialize_critical_section_and_spin_count(
+            args.arg(0), args.u32(1),
+        ))
+        EXP_RTL_INIT_CRITSEC_EX => ret_st(rtl_initialize_critical_section_ex(
+            args.arg(0), args.u32(1), args.u32(2),
+        ))
+        EXP_RTL_ENTER_CRITSEC => ret_st(rtl_enter_critical_section(args.arg(0)))
+        EXP_RTL_TRY_ENTER_CRITSEC => .Return(rtl_try_enter_critical_section(args.arg(0)))
+        EXP_RTL_LEAVE_CRITSEC => ret_st(rtl_leave_critical_section(args.arg(0)))
+        EXP_RTL_DELETE_CRITSEC => ret_st(rtl_delete_critical_section(args.arg(0)))
+        EXP_RTL_INIT_SRW_LOCK => {
+            rtl_initialize_srw_lock(args.arg(0))
+            .Return(0)
+        }
+        EXP_RTL_ACQUIRE_SRW_EXCL => {
+            rtl_acquire_srw_lock_exclusive(args.arg(0))
+            .Return(0)
+        }
+        EXP_RTL_ACQUIRE_SRW_SHARED => {
+            rtl_acquire_srw_lock_shared(args.arg(0))
+            .Return(0)
+        }
+        EXP_RTL_TRY_ACQUIRE_SRW_EXCL => .Return(rtl_try_acquire_srw_lock_exclusive(args.arg(0)).to_u32())
+        EXP_RTL_TRY_ACQUIRE_SRW_SHARED => .Return(rtl_try_acquire_srw_lock_shared(args.arg(0)).to_u32())
+        EXP_RTL_RELEASE_SRW_EXCL => {
+            rtl_release_srw_lock_exclusive(args.arg(0))
+            .Return(0)
+        }
+        EXP_RTL_RELEASE_SRW_SHARED => {
+            rtl_release_srw_lock_shared(args.arg(0))
+            .Return(0)
+        }
+        EXP_RTL_CREATE_HEAP => .Return64(rtl_create_heap(
+            mut state, args.u32(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5),
+        ))
+        EXP_RTL_DESTROY_HEAP => .Return64(rtl_destroy_heap(mut state, args.arg(0)))
+        EXP_RTL_ALLOCATE_HEAP => .Return64(rtl_allocate_heap(
+            mut state, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_RTL_FREE_HEAP => .Return(rtl_free_heap(
+            mut state, args.arg(0), args.u32(1), args.arg(2),
+        ).to_u32())
+        EXP_RTL_REALLOCATE_HEAP => .Return64(rtl_re_allocate_heap(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ))
+        EXP_RTL_SIZE_HEAP => .Return64(rtl_size_heap(
+            state, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_RTL_VALIDATE_HEAP => .Return(rtl_validate_heap(
+            state, args.arg(0), args.u32(1), args.arg(2),
+        ).to_u32())
+        EXP_NT_QUERY_SYSTEM_INFO => ret_st(nt_query_system_information(
+            state, args.u32(0), args.arg(1), args.u32(2), args.arg(3),
+        ))
+        EXP_NT_QUERY_PERF_COUNTER => ret_st(nt_query_performance_counter(args.arg(0), args.arg(1)))
+        EXP_NT_QUERY_SYSTEM_TIME => ret_st(nt_query_system_time(args.arg(0)))
+        EXP_NT_DELAY_EXECUTION => ret_st(nt_delay_execution(args.u8(0), args.arg(1)))
+        EXP_NT_YIELD_EXECUTION => ret_st(nt_yield_execution())
+        EXP_RTL_INIT_UNICODE_STRING => {
+            rtl_init_unicode_string(args.arg(0), args.arg(1))
+            .Return(0)
+        }
+        EXP_RTL_INIT_UNICODE_STRING_EX => ret_st(rtl_init_unicode_string_ex(args.arg(0), args.arg(1)))
+        EXP_RTL_INIT_ANSI_STRING => {
+            rtl_init_ansi_string(args.arg(0), args.arg(1))
+            .Return(0)
+        }
+        EXP_RTL_COMPARE_UNICODE_STRING => ret_st(rtl_compare_unicode_string(
+            args.arg(0), args.arg(1), args.u8(2),
+        ))
+        EXP_RTL_EQUAL_UNICODE_STRING => .Return(rtl_equal_unicode_string(
+            args.arg(0), args.arg(1), args.u8(2),
+        ).to_u32())
+        EXP_RTL_COPY_UNICODE_STRING => {
+            rtl_copy_unicode_string(args.arg(0), args.arg(1))
+            .Return(0)
+        }
+        EXP_RTL_NTSTATUS_TO_DOS_ERROR => .Return(rtl_nt_status_to_dos_error(args.i32(0)))
+        EXP_RTL_NTSTATUS_TO_DOS_ERROR_NO_TEB => .Return(rtl_nt_status_to_dos_error_no_teb(args.i32(0)))
+        EXP_RTL_GET_VERSION => ret_st(rtl_get_version(args.arg(0)))
+        EXP_RTL_GET_LAST_WIN32_ERROR => .Return(rtl_get_last_win32_error())
+        EXP_RTL_SET_LAST_WIN32_ERROR => {
+            rtl_set_last_win32_error(args.u32(0))
+            .Return(0)
+        }
+        EXP_RTL_SET_LAST_WIN32_AND_NTSTATUS => {
+            rtl_set_last_win32_error_and_nt_status_from_nt_status(args.i32(0))
+            .Return(0)
+        }
+        EXP_NT_TERMINATE_PROCESS => nt_terminate_process(mut state, args.arg(0), args.u32(1))
+        EXP_NT_TERMINATE_THREAD => nt_terminate_thread(args.arg(0), args.u32(1))
+        EXP_RTL_CAPTURE_CONTEXT => {
+            rtl_capture_context(args.arg(0))
+            .Return(0)
+        }
+        EXP_RTL_LOOKUP_FUNCTION_ENTRY => .Return64(rtl_lookup_function_entry(
+            mut state, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_RTL_VIRTUAL_UNWIND => .Return64(rtl_virtual_unwind(
+            args.u32(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        ))
+        EXP_RTL_UNWIND_EX => rtl_unwind_ex(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5),
+        )
+        EXP_RTL_ADD_FUNCTION_TABLE => .Return(rtl_add_function_table(
+            mut state, args.arg(0), args.u32(1), args.arg(2),
+        ).to_u32())
+        EXP_RTL_DELETE_FUNCTION_TABLE => .Return(rtl_delete_function_table(
+            mut state, args.arg(0),
+        ).to_u32())
+        EXP_RTL_ADD_GROWABLE_FN_TABLE => ret_st(rtl_add_growable_function_table(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4), args.arg(5),
+        ))
+        EXP_RTL_GROW_FN_TABLE => {
+            rtl_grow_function_table(mut state, args.arg(0), args.u32(1))
+            .Return(0)
+        }
+        EXP_RTL_DELETE_GROWABLE_FN_TABLE => {
+            rtl_delete_growable_function_table(mut state, args.arg(0))
+            .Return(0)
+        }
+        EXP_LDR_LOAD_DLL => ret_st(ldr_load_dll(
+            args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ))
+        EXP_LDR_UNLOAD_DLL => ret_st(ldr_unload_dll(args.arg(0)))
+        EXP_LDR_GET_DLL_HANDLE => ret_st(ldr_get_dll_handle(
+            args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ))
+        EXP_LDR_GET_PROC_ADDR => ret_st(ldr_get_procedure_address(
+            args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ))
+        EXP_LDR_GET_PROC_ADDR_EX => ret_st(ldr_get_procedure_address_ex(
+            args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.u32(4),
+        ))
+        EXP_LDR_REGISTER_DLL_NOTIFY => ret_st(ldr_register_dll_notification(
+            mut state, args.u32(0), args.arg(1), args.arg(2), args.arg(3),
+        ))
+        EXP_LDR_UNREGISTER_DLL_NOTIFY => ret_st(ldr_unregister_dll_notification(
+            mut state, args.arg(0),
+        ))
+        _ => .Unimplemented
+    }
+}
+
+/// Dispatch an `ntdll.dll` export by symbol name.
+pub fn dispatch_ntdll(
+    mut state: NtdllState,
+    name: str,
+    args: Win64Args,
+) -> NtdllCallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    LoaderHooks,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+} {
+    let .Some(id) = export_id_by_name(name) else { return .Unimplemented }
+    dispatch_ntdll_by_id(mut state, id, args)
+}
