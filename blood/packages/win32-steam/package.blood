@@ -1,0 +1,35 @@
+/// `win32_steam`: clean-room MIT/Apache-2.0 `steam_api64.dll` (`steam_api.dll`)
+/// Steamworks SDK bridge with an optional native ARM64 `steamclient.dylib` /
+/// `libsteam_api.dylib` `dlopen` loader in `native/steam_bridge.c`.
+///
+/// When no native Steam client library is installed or Steam is not running,
+/// every lifecycle, interface, identity, and ownership query returns honest
+/// documented "Steam not running" failures (zero fabricated Steam IDs, zero
+/// fake licenses/DLC ownership, zero raw host pointers leaked to guest code).
+///
+/// All mutable state lives inside an owned `SteamState` (zero new
+/// `port_guest_mem` TLS or global slots). Links only `libSystem` (`dlopen` /
+/// `dlsym` / `dlclose`, zero extra frameworks).
+Package {
+    name: "win32_steam"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["aspf_steam_*"]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        macos: Link {
+            c_sources: ["native/steam_bridge.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", "-fno-common"]
+        }
+    }
+}

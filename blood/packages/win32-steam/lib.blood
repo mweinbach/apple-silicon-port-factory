@@ -1,0 +1,963 @@
+/// Clean-room MIT/Apache-2.0 `steam_api64.dll` (`steam_api.dll`) runtime state,
+/// tagged native-library handle lifecycle, and uninitialized honest-failure
+/// Steamworks SDK entry points.
+///
+/// Design invariants:
+/// - **Zero fabricated identity or ownership:** when no native ARM64
+///   `steamclient.dylib` or `libsteam_api.dylib` is available (or the Steam
+///   client is not running), `SteamAPI_Init` returns `0` (`false`),
+///   `SteamAPI_InitFlat`/`InitEx` return `K_ESTEAM_API_INIT_RESULT_NO_STEAM_CLIENT`
+///   (`2`), `SteamAPI_IsSteamRunning` returns `0`, `SteamAPI_GetHSteamUser` /
+///   `GetHSteamPipe` return `0`, all interface accessors return `0` (`NULL`),
+///   `GetSteamID` returns `0`, and `BLoggedOn` / `BIsSubscribed*` /
+///   `BIsDlcInstalled` return `0`.
+/// - **Zero raw host pointers exposed to guests:** open `dlopen` handles remain
+///   inside `native/steam_bridge.c`'s generation-checked slot table and are
+///   tagged with the unique top byte `0x73` (`'s'`, `STEAM_LIB_HANDLE_TAG`).
+/// - **Unaligned guest access:** every read and write against guest virtual
+///   addresses goes through `port_guest_mem` (`align 1`).
+/// - **Zero new TLS or global slots:** all mutable state lives in `SteamState`.
+///   Call `SteamState.destroy()` to disconnect any active session, `dlclose`
+///   the native library handle, and unmap lazily allocated guest RW scratch.
+namespace win32_steam
+
+/// Package ABI contract version for `win32_steam`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const DLL_NAME: str = "steam_api64.dll"
+/// Legacy 32-bit/unqualified alias canonicalized to `steam_api64.dll`.
+pub const DLL_ALIAS: str = "steam_api.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`"STM"` in bits `47..24`, inside
+/// `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`, unique top 40 bits).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5354_4D00_0000
+/// Byte stride between adjacent synthetic dispatch VAs.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Unique top-byte handle tag (`0x73` = ASCII `'s'`) for loaded Steam bridge handles.
+pub const STEAM_LIB_TAG_BYTE: u8 = 0x73
+/// Bit shift of the top-byte handle tag.
+pub const STEAM_LIB_TAG_SHIFT: u32 = 56
+/// Tagged mask (`0x73 << 56`) distinguishing `win32_steam` handles across all `win32-*` packages.
+pub const STEAM_LIB_HANDLE_TAG: u64 = 0x7300_0000_0000_0000
+/// Mask isolating the top tag byte.
+pub const STEAM_LIB_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask isolating the 56-bit generation-checked native bridge handle.
+pub const STEAM_LIB_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// `ESteamAPIInitResult::k_ESteamAPIInitResult_OK`.
+pub const K_ESTEAM_API_INIT_RESULT_OK: i32 = 0
+/// `ESteamAPIInitResult::k_ESteamAPIInitResult_FailedGeneric`.
+pub const K_ESTEAM_API_INIT_RESULT_FAILED_GENERIC: i32 = 1
+/// `ESteamAPIInitResult::k_ESteamAPIInitResult_NoSteamClient`.
+pub const K_ESTEAM_API_INIT_RESULT_NO_STEAM_CLIENT: i32 = 2
+/// `ESteamAPIInitResult::k_ESteamAPIInitResult_VersionMismatch`.
+pub const K_ESTEAM_API_INIT_RESULT_VERSION_MISMATCH: i32 = 3
+
+/// `CCallbackBase::k_ECallbackFlagsRegistered`.
+pub const K_E_CALLBACK_FLAGS_REGISTERED: u8 = 0x01
+/// `k_HAuthTicketInvalid`.
+pub const K_H_AUTH_TICKET_INVALID: u32 = 0
+/// Fixed byte length of `SteamErrMsg` (`char[1024]`).
+pub const STEAM_ERR_MSG_CAP: u64 = 1024
+
+/// Win64 `CCallbackBase` offset of `uint8_t m_nCallbackFlags`.
+pub const CALLBACK_OFF_FLAGS: u64 = 8
+/// Win64 `CCallbackBase` offset of `int32_t m_iCallback`.
+pub const CALLBACK_OFF_ID: u64 = 12
+
+/// Win64 `CallbackMsg_t` total size in bytes (`i32 user, i32 cb, u8* param, i32 len, pad`).
+pub const CALLBACK_MSG_SIZE: u64 = 24
+pub const CALLBACK_MSG_OFF_USER: u64 = 0
+pub const CALLBACK_MSG_OFF_ID: u64 = 4
+pub const CALLBACK_MSG_OFF_PARAM: u64 = 8
+pub const CALLBACK_MSG_OFF_LEN: u64 = 16
+
+priv const MAX_CALLBACK_PARAM_BYTES: u64 = 65_536
+priv const ERR_BUF_CAP: u64 = 512
+priv const REQUIRED_CLIENT_SYMS: u32 = SYM_CREATE_INTERFACE
+    | SYM_CREATE_PIPE
+    | SYM_RELEASE_PIPE
+    | SYM_CONNECT_GLOBAL_USER
+    | SYM_RELEASE_USER
+
+/// Decoupled callback hook invoked by `SteamInternal_ContextInit` when a live
+/// session is active and the inline `CSteamAPIContext` needs initialization.
+/// Defaults to `ContextInitHook.Noop`.
+pub service ContextInitHook default ContextInitHook.Noop {
+    fn invoke(cb_va: u64, ctx_va: u64)
+}
+
+/// Default no-op `ContextInitHook` layer.
+pub layer ContextInitHook.Noop: ContextInitHook {
+    fn invoke(_cb_va: u64, _ctx_va: u64) {}
+}
+
+/// Operating mode of a loaded native Steam library.
+@derive(Copy, Eq, Show)
+pub enum NativeBridgeMode {
+    /// No native Steam library is loaded or active.
+    None
+    /// Connected via `steamclient.dylib` low-level pipe + global user IPC.
+    SteamClientPipe
+    /// Connected via `libsteam_api.dylib` `SteamAPI_*` entry points.
+    SteamApiDylib
+}
+
+@derive(Copy, Eq, Show)
+priv struct RegisteredCallback {
+    ptr_va: u64
+    callback_id: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct RegisteredCallResult {
+    ptr_va: u64
+    api_call: u64
+}
+
+/// Instance-scoped Steamworks runtime state.
+pub struct SteamState {
+    priv app_id: u32
+    priv initialized: bool
+    priv mode: NativeBridgeMode
+    priv lib_handle: u64
+    priv sym_flags: u32
+    priv loaded_path: str
+    priv last_error: str
+    priv explicit_dylib_path: str
+    priv allow_standard_paths: bool
+    priv steam_pipe: i32
+    priv steam_user: i32
+    priv ctx_init_counter: u64
+    priv manual_dispatch: bool
+    priv callbacks: Vec<RegisteredCallback>
+    priv call_results: Vec<RegisteredCallResult>
+    priv scratch_va: u64
+    priv scratch_len: u64
+    priv destroyed: bool
+}
+
+/// Construct a fresh, uninitialized `SteamState` with zero side effects.
+pub fn SteamState.new() -> SteamState {
+    SteamState {
+        app_id: 0u32
+        initialized: false
+        mode: .None
+        lib_handle: 0u64
+        sym_flags: 0u32
+        loaded_path: ""
+        last_error: ""
+        explicit_dylib_path: ""
+        allow_standard_paths: true
+        steam_pipe: 0i32
+        steam_user: 0i32
+        ctx_init_counter: 1u64
+        manual_dispatch: false
+        callbacks: Vec.new()
+        call_results: Vec.new()
+        scratch_va: 0u64
+        scratch_len: 0u64
+        destroyed: false
+    }
+}
+
+/// Configure the fallback Steam AppID (overridden by `STEAM_APPID` / `SteamAppId`).
+pub fn SteamState.set_app_id(mut st: SteamState, app_id: u32) {
+    st.app_id = app_id
+}
+
+/// Configure an explicit native dylib path checked ahead of environment variables.
+pub fn SteamState.set_dylib_path(mut st: SteamState, path_str: str) {
+    st.explicit_dylib_path = path_str.clone()
+}
+
+/// Enable or disable probing standard macOS Steam install directories.
+pub fn SteamState.set_allow_standard_paths(mut st: SteamState, allow: bool) {
+    st.allow_standard_paths = allow
+}
+
+/// Return `true` iff a live Steam session is currently initialized.
+pub fn SteamState.is_initialized(st: SteamState) -> bool {
+    st.initialized && !st.destroyed
+}
+
+/// Return the currently active `NativeBridgeMode`.
+pub fn SteamState.bridge_mode(st: SteamState) -> NativeBridgeMode {
+    st.mode
+}
+
+/// Return the tagged `0x73`-prefixed handle of the loaded native dylib (`0` if none).
+pub fn SteamState.library_handle(st: SteamState) -> u64 {
+    st.lib_handle
+}
+
+/// Return the `SYM_*` bitmask of the loaded native dylib (`0` if none).
+pub fn SteamState.symbol_flags(st: SteamState) -> u32 {
+    st.sym_flags
+}
+
+/// Return the path of the loaded native dylib (empty if none).
+pub fn SteamState.loaded_library_path(st: SteamState) -> str {
+    st.loaded_path.clone()
+}
+
+/// Return the last loader or initialization diagnostic message.
+pub fn SteamState.last_error_message(st: SteamState) -> str {
+    st.last_error.clone()
+}
+
+/// Return the currently configured AppID (`0` if unset).
+pub fn SteamState.configured_app_id(st: SteamState) -> u32 {
+    st.app_id
+}
+
+/// Return the number of currently registered broadcast callbacks.
+pub fn SteamState.callback_count(st: SteamState) -> u64 {
+    st.callbacks.len()
+}
+
+/// Return the number of currently registered async `SteamAPICall_t` listeners.
+pub fn SteamState.call_result_count(st: SteamState) -> u64 {
+    st.call_results.len()
+}
+
+/// Return `true` after `SteamState.destroy()` has run.
+pub fn SteamState.is_destroyed(st: SteamState) -> bool {
+    st.destroyed
+}
+
+/// True iff `h` carries `STEAM_LIB_HANDLE_TAG` (`0x73 << 56`) and a non-zero payload.
+pub fn is_tagged_steam_handle(h: u64) -> bool {
+    (h & STEAM_LIB_TAG_MASK) == STEAM_LIB_HANDLE_TAG && (h & STEAM_LIB_PAYLOAD_MASK) != 0u64
+}
+
+priv fn encode_lib_handle(raw: u64) -> u64 {
+    if raw == 0u64 { 0u64 } else { (raw & STEAM_LIB_PAYLOAD_MASK) | STEAM_LIB_HANDLE_TAG }
+}
+
+priv fn decode_lib_handle(h: u64) -> u64 {
+    if is_tagged_steam_handle(h) { h & STEAM_LIB_PAYLOAD_MASK } else { 0u64 }
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+/// Lazily allocate a `PROT_RW` guest scratch page block:
+/// - `[0..16)`: NUL-terminated empty C string (`""`)
+/// - `[16..16 + MAX_CALLBACK_PARAM_BYTES)`: staged `CallbackMsg_t.m_pubParam` buffer
+priv fn ensure_scratch(mut st: SteamState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return 0u64
+    }
+    if st.scratch_va != 0u64 {
+        return st.scratch_va
+    }
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 4096u64 } else { ps }
+    let need = 16u64 + MAX_CALLBACK_PARAM_BYTES
+    let aligned = (try port_bytes.align_up_u64(need, page)).ok() ?? need
+    let base = (try port_guest_mem.vm_alloc(0u64, aligned, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if base == 0u64 {
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.zero(base, 16u64)
+    st.scratch_va = base
+    st.scratch_len = aligned
+    base
+}
+
+priv fn empty_guest_cstr(mut st: SteamState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_scratch(mut st)
+}
+
+priv fn callback_param_buf_va(mut st: SteamState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = ensure_scratch(mut st)
+    if base == 0u64 { 0u64 } else { base + 16u64 }
+}
+
+priv fn write_steam_err_msg(dst_va: u64, msg: str) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 {
+        return
+    }
+    let _ = (try win32_rt_base.write_cstr_u8_trunc(dst_va, STEAM_ERR_MSG_CAP, msg)).is_ok()
+}
+
+priv fn parse_u32_env(name: str) -> u32 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return 0u32 }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return 0u32
+    }
+    let val = (try std.num.parse_u64(trimmed)).ok() ?? 0u64
+    if val == 0u64 || val > std.u32.MAX.to_u64() {
+        return 0u32
+    }
+    val.to_u32()
+}
+
+priv fn resolve_app_id(st: SteamState) -> u32 needs { std.sys.Env } {
+    let a = parse_u32_env("STEAM_APPID")
+    if a != 0u32 { return a }
+    let b = parse_u32_env("SteamAppId")
+    if b != 0u32 { return b }
+    st.app_id
+}
+
+priv fn push_unique_candidate(mut out: Vec<str>, cand: str) {
+    let trimmed = cand.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if !out.contains(trimmed) {
+        out.push(trimmed.clone())
+    }
+}
+
+priv fn collect_candidate_paths(st: SteamState) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    if !st.explicit_dylib_path.is_empty() {
+        push_unique_candidate(mut out, st.explicit_dylib_path)
+    }
+    if std.sys.Env.var("PORT_STEAMCLIENT_DYLIB") is .Some(explicit) {
+        push_unique_candidate(mut out, explicit)
+    }
+    if std.sys.Env.var("STEAM_LIBRARY_PATH") is .Some(lib_dir) {
+        let trimmed = lib_dir.trim()
+        if !trimmed.is_empty() {
+            if trimmed.ends_with(".dylib") {
+                push_unique_candidate(mut out, trimmed)
+            } else {
+                let p_client = std.path.join(trimmed, "steamclient.dylib")
+                let p_api = std.path.join(trimmed, "libsteam_api.dylib")
+                push_unique_candidate(mut out, p_client)
+                push_unique_candidate(mut out, p_api)
+            }
+        }
+    }
+    if st.allow_standard_paths {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let trimmed = home.trim()
+            if !trimmed.is_empty() {
+                let macos_dir = std.path.join(
+                    trimmed,
+                    "Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS",
+                )
+                let h_client = std.path.join(macos_dir, "steamclient.dylib")
+                let h_api = std.path.join(macos_dir, "libsteam_api.dylib")
+                push_unique_candidate(mut out, h_client)
+                push_unique_candidate(mut out, h_api)
+            }
+        }
+        push_unique_candidate(mut out, "/Applications/Steam.app/Contents/MacOS/steamclient.dylib")
+        push_unique_candidate(mut out, "/Applications/Steam.app/Contents/MacOS/libsteam_api.dylib")
+    }
+    out
+}
+
+/// Attempt to load a single native `steamclient.dylib` or `libsteam_api.dylib`
+/// at `dylib_path`. Returns `true` on success and stores the tagged handle in
+/// `st` (closing any previously loaded library after shutting down).
+pub fn SteamState.try_load_library(
+    mut st: SteamState,
+    dylib_path: str,
+) -> bool needs { SteamBridgeSys } {
+    if st.destroyed {
+        st.last_error = "steam state is destroyed"
+        return false
+    }
+    let path_bytes = std.bytes.of_str(dylib_path)
+    if path_bytes.is_empty() {
+        st.last_error = "empty library path"
+        return false
+    }
+    let flags: u32 = 0u32
+    let err_buf = Vec.zeroed_u8(ERR_BUF_CAP)
+    let err_len: u64 = 0u64
+    let raw = SteamBridgeSys.open_dylib(
+        path_bytes.view_of(),
+        path_bytes.len(),
+        mut flags,
+        mut err_buf.view_of_mut(),
+        ERR_BUF_CAP,
+        mut err_len,
+    )
+    if raw == 0u64 {
+        let take = if err_len < err_buf.len() { err_len } else { err_buf.len() }
+        if take > 0u64 {
+            let err_view = err_buf[0u64..take]
+            st.last_error = std.text.from_utf8_lossy(err_view)
+        } else {
+            st.last_error = "failed to load native Steam library"
+        }
+        return false
+    }
+    st.close_loaded_library()
+    st.lib_handle = encode_lib_handle(raw)
+    st.sym_flags = flags
+    st.loaded_path = dylib_path.clone()
+    st.last_error = ""
+    true
+}
+
+/// Query whether the currently loaded native library exports `sym_name`.
+pub fn SteamState.has_native_symbol(st: SteamState, sym_name: str) -> bool needs { SteamBridgeSys } {
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw == 0u64 {
+        return false
+    }
+    let name_bytes = std.bytes.of_str(sym_name)
+    if name_bytes.is_empty() {
+        return false
+    }
+    SteamBridgeSys.has_symbol(raw, name_bytes.view_of(), name_bytes.len()) != 0i32
+}
+
+priv fn SteamState.close_loaded_library(mut st: SteamState) needs { SteamBridgeSys } {
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw != 0u64 {
+        let _ = SteamBridgeSys.close_dylib(raw)
+    }
+    st.lib_handle = 0u64
+    st.sym_flags = 0u32
+    st.loaded_path = ""
+}
+
+priv fn ensure_native_library(mut st: SteamState) -> bool needs { SteamBridgeSys, std.sys.Env } {
+    if std.sys.Env.var("PORT_STEAM_NATIVE") is .Some(v) && v.trim() == "0" {
+        st.last_error = "native Steam bridge disabled by PORT_STEAM_NATIVE=0"
+        return false
+    }
+    if decode_lib_handle(st.lib_handle) != 0u64 {
+        return true
+    }
+    let candidates = collect_candidate_paths(st)
+    if candidates.is_empty() {
+        st.last_error = "no native Steam library candidates configured"
+        return false
+    }
+    let first_err: str = ""
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i].clone()
+        if st.try_load_library(cand) {
+            return true
+        }
+        if first_err.is_empty() && !st.last_error.is_empty() {
+            first_err = st.last_error.clone()
+        }
+    }
+    if !first_err.is_empty() {
+        st.last_error = first_err
+    } else {
+        st.last_error = "Steam client is not installed"
+    }
+    false
+}
+
+/// Disconnect any active session, `dlclose` any loaded native library, and
+/// unmap the lazily allocated guest scratch buffer. Safe to call repeatedly.
+pub fn SteamState.destroy(
+    mut st: SteamState,
+) needs { port_guest_mem.GuestMemSys, SteamBridgeSys } {
+    if st.destroyed {
+        return
+    }
+    st.steam_api_shutdown()
+    st.close_loaded_library()
+    if st.scratch_va != 0u64 && st.scratch_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.scratch_va, st.scratch_len)).is_ok()
+    }
+    st.scratch_va = 0u64
+    st.scratch_len = 0u64
+    st.destroyed = true
+}
+
+// ---------------------------------------------------------------------------
+// Steamworks SDK lifecycle and IPC entry points
+// ---------------------------------------------------------------------------
+
+/// `SteamAPI_RestartAppIfNecessary(unOwnAppID)` — records `unOwnAppID` if
+/// non-zero and returns `0` (`false`) so the guest does not terminate trying
+/// to relaunch via a Windows Steam executable.
+pub fn SteamState.steam_api_restart_app_if_necessary(mut st: SteamState, own_app_id: u32) -> u8 {
+    if own_app_id != 0u32 && !st.destroyed {
+        st.app_id = own_app_id
+    }
+    0u8
+}
+
+/// `SteamAPI_Init()` — returns `1` only when a native ARM64 Steam library is
+/// loaded and connects to a running Steam client; otherwise returns `0`.
+pub fn SteamState.steam_api_init(
+    mut st: SteamState,
+) -> u8 needs { SteamBridgeSys, std.sys.Env } {
+    if st.destroyed {
+        st.last_error = "steam state is destroyed"
+        return 0u8
+    }
+    if st.initialized {
+        return 1u8
+    }
+    if !ensure_native_library(mut st) {
+        return 0u8
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw == 0u64 {
+        return 0u8
+    }
+    let app_id = resolve_app_id(st)
+    if (st.sym_flags & REQUIRED_CLIENT_SYMS) == REQUIRED_CLIENT_SYMS {
+        if app_id == 0u32 {
+            st.last_error = "Steam AppID is not configured"
+            return 0u8
+        }
+        let pipe: i32 = 0i32
+        let user: i32 = 0i32
+        if SteamBridgeSys.connect_pipe(raw, app_id, mut pipe, mut user) != 0i32 {
+            st.app_id = app_id
+            st.steam_pipe = pipe
+            st.steam_user = user
+            st.mode = .SteamClientPipe
+            st.initialized = true
+            st.last_error = ""
+            return 1u8
+        }
+        st.last_error = "Steam client is not running"
+        return 0u8
+    }
+    if (st.sym_flags & SYM_API_INIT) != 0u32 {
+        if SteamBridgeSys.api_init(raw, app_id) != 0i32 {
+            st.app_id = app_id
+            st.steam_pipe = SteamBridgeSys.api_get_hsteam_pipe(raw)
+            st.steam_user = SteamBridgeSys.api_get_hsteam_user(raw)
+            st.mode = .SteamApiDylib
+            st.initialized = true
+            st.last_error = ""
+            return 1u8
+        }
+        st.last_error = "SteamAPI_Init failed in native library"
+        return 0u8
+    }
+    st.last_error = "Steam client is not running"
+    0u8
+}
+
+/// `SteamAPI_InitSafe()` — alias of `SteamAPI_Init()`.
+pub fn SteamState.steam_api_init_safe(
+    mut st: SteamState,
+) -> u8 needs { SteamBridgeSys, std.sys.Env } {
+    st.steam_api_init()
+}
+
+/// `SteamAPI_InitFlat(pOutErrMsg)` / `SteamAPI_InitEx(pOutErrMsg)` — returns
+/// `0` (`k_ESteamAPIInitResult_OK`) on success, or
+/// `2` (`k_ESteamAPIInitResult_NoSteamClient`) when Steam is absent/not running.
+pub fn SteamState.steam_api_init_flat(
+    mut st: SteamState,
+    err_msg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env } {
+    if st.steam_api_init() != 0u8 {
+        if err_msg_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u8(err_msg_va, 0u8)
+        }
+        return K_ESTEAM_API_INIT_RESULT_OK
+    }
+    let msg = if st.last_error.is_empty() { "Steam client is not running" } else { st.last_error.clone() }
+    write_steam_err_msg(err_msg_va, msg)
+    K_ESTEAM_API_INIT_RESULT_NO_STEAM_CLIENT
+}
+
+/// `SteamAPI_Shutdown()` — disconnects any live session and clears callbacks.
+pub fn SteamState.steam_api_shutdown(mut st: SteamState) needs { SteamBridgeSys } {
+    let raw = decode_lib_handle(st.lib_handle)
+    if st.initialized && raw != 0u64 {
+        match st.mode {
+            .SteamClientPipe => {
+                SteamBridgeSys.disconnect_pipe(raw, st.steam_pipe, st.steam_user)
+            }
+            .SteamApiDylib => {
+                SteamBridgeSys.api_shutdown(raw)
+            }
+            .None => {}
+        }
+    }
+    st.initialized = false
+    st.mode = .None
+    st.steam_pipe = 0i32
+    st.steam_user = 0i32
+    st.manual_dispatch = false
+    st.callbacks.clear()
+    st.call_results.clear()
+    if st.ctx_init_counter < std.u64.MAX {
+        st.ctx_init_counter += 1u64
+    }
+}
+
+/// `SteamAPI_IsSteamRunning()` — returns `1` only when a live Steam client is running.
+pub fn SteamState.steam_api_is_steam_running(st: SteamState) -> u8 needs { SteamBridgeSys } {
+    if st.destroyed {
+        return 0u8
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw == 0u64 {
+        return 0u8
+    }
+    match st.mode {
+        .SteamClientPipe => if st.initialized { 1u8 } else { 0u8 }
+        .SteamApiDylib => if SteamBridgeSys.api_is_running(raw) != 0i32 { 1u8 } else { 0u8 }
+        .None => {
+            if (st.sym_flags & SYM_API_IS_RUNNING) != 0u32 {
+                if SteamBridgeSys.api_is_running(raw) != 0i32 { 1u8 } else { 0u8 }
+            } else {
+                0u8
+            }
+        }
+    }
+}
+
+/// `SteamAPI_RunCallbacks()` — pumps native callbacks in `libsteam_api.dylib`
+/// mode; safe no-op when uninitialized.
+pub fn SteamState.steam_api_run_callbacks(st: SteamState) needs { SteamBridgeSys } {
+    if !st.is_initialized() {
+        return
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw == 0u64 {
+        return
+    }
+    if st.mode is .SteamApiDylib {
+        SteamBridgeSys.api_run_callbacks(raw)
+    }
+}
+
+/// `SteamAPI_ReleaseCurrentThreadMemory()` — forwards when a native library is loaded.
+pub fn SteamState.steam_api_release_current_thread_memory(st: SteamState) needs { SteamBridgeSys } {
+    if !st.is_initialized() {
+        return
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw != 0u64 {
+        SteamBridgeSys.release_thread_memory(raw)
+    }
+}
+
+/// `SteamAPI_GetHSteamUser()` — returns `0` when uninitialized.
+pub fn SteamState.steam_api_get_hsteam_user(st: SteamState) -> i32 {
+    if st.is_initialized() { st.steam_user } else { 0i32 }
+}
+
+/// `SteamAPI_GetHSteamPipe()` — returns `0` when uninitialized.
+pub fn SteamState.steam_api_get_hsteam_pipe(st: SteamState) -> i32 {
+    if st.is_initialized() { st.steam_pipe } else { 0i32 }
+}
+
+/// `SteamAPI_GetSteamInstallPath()` — returns an empty guest string (`""`) when
+/// uninitialized (never fabricates a Windows install path).
+pub fn SteamState.steam_api_get_steam_install_path(
+    mut st: SteamState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    empty_guest_cstr(mut st)
+}
+
+// ---------------------------------------------------------------------------
+// Callback & call-result registration (`CCallbackBase` Win64 layout)
+// ---------------------------------------------------------------------------
+
+/// `SteamAPI_RegisterCallback(pCallback, iCallback)`.
+pub fn SteamState.steam_api_register_callback(
+    mut st: SteamState,
+    cb_va: u64,
+    callback_id: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || !valid_guest_span(cb_va, 16u64) || cb_va == 0u64 {
+        return
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS)
+    port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, flags | K_E_CALLBACK_FLAGS_REGISTERED)
+    port_guest_mem.GuestMemSys.wr_u32(cb_va + CALLBACK_OFF_ID, callback_id.cast_unsigned())
+    let entry = RegisteredCallback { ptr_va: cb_va, callback_id }
+    if !st.callbacks.contains(entry) {
+        st.callbacks.push(entry)
+    }
+}
+
+/// `SteamAPI_UnregisterCallback(pCallback)`.
+pub fn SteamState.steam_api_unregister_callback(
+    mut st: SteamState,
+    cb_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(cb_va, 16u64) || cb_va == 0u64 {
+        return
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS)
+    let cleared = flags & (0xFFu8 ^ K_E_CALLBACK_FLAGS_REGISTERED)
+    port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, cleared)
+    let i: u64 = 0u64
+    while i < st.callbacks.len() {
+        if st.callbacks[i].ptr_va == cb_va {
+            let _ = (try st.callbacks.swap_remove(i)).is_ok()
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// `SteamAPI_RegisterCallResult(pCallback, hAPICall)`.
+pub fn SteamState.steam_api_register_call_result(
+    mut st: SteamState,
+    cb_va: u64,
+    api_call: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || cb_va == 0u64 || api_call == 0u64 || !valid_guest_span(cb_va, 16u64) {
+        return
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS)
+    port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, flags | K_E_CALLBACK_FLAGS_REGISTERED)
+    let entry = RegisteredCallResult { ptr_va: cb_va, api_call }
+    if !st.call_results.contains(entry) {
+        st.call_results.push(entry)
+    }
+}
+
+/// `SteamAPI_UnregisterCallResult(pCallback, hAPICall)`.
+pub fn SteamState.steam_api_unregister_call_result(
+    mut st: SteamState,
+    cb_va: u64,
+    api_call: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if cb_va == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    let remaining_for_cb = false
+    while i < st.call_results.len() {
+        let cur = st.call_results[i]
+        if cur.ptr_va == cb_va && cur.api_call == api_call {
+            let _ = (try st.call_results.swap_remove(i)).is_ok()
+        } else {
+            if cur.ptr_va == cb_va {
+                remaining_for_cb = true
+            }
+            i += 1u64
+        }
+    }
+    if !remaining_for_cb && valid_guest_span(cb_va, 16u64) {
+        let flags = port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS)
+        let cleared = flags & (0xFFu8 ^ K_E_CALLBACK_FLAGS_REGISTERED)
+        port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, cleared)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ManualDispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn effective_pipe(st: SteamState, req_pipe: i32) -> i32 {
+    if req_pipe > 0i32 { req_pipe } else { st.steam_pipe }
+}
+
+/// `SteamAPI_ManualDispatch_Init()`.
+pub fn SteamState.steam_api_manual_dispatch_init(mut st: SteamState) needs { SteamBridgeSys } {
+    if !st.is_initialized() {
+        return
+    }
+    st.manual_dispatch = true
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw != 0u64 {
+        SteamBridgeSys.manual_init(raw)
+    }
+}
+
+/// `SteamAPI_ManualDispatch_RunFrame(hSteamPipe)`.
+pub fn SteamState.steam_api_manual_dispatch_run_frame(
+    st: SteamState,
+    h_steam_pipe: i32,
+) needs { SteamBridgeSys } {
+    if !st.is_initialized() {
+        return
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    let pipe = effective_pipe(st, h_steam_pipe)
+    if raw != 0u64 && pipe > 0i32 {
+        SteamBridgeSys.manual_run_frame(raw, pipe)
+    }
+}
+
+/// `SteamAPI_ManualDispatch_GetNextCallback(hSteamPipe, pCallbackMsg)`.
+pub fn SteamState.steam_api_manual_dispatch_get_next_callback(
+    mut st: SteamState,
+    h_steam_pipe: i32,
+    msg_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, SteamBridgeSys } {
+    if !st.is_initialized() || msg_va == 0u64 || !valid_guest_span(msg_va, CALLBACK_MSG_SIZE) {
+        return 0u8
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    let pipe = effective_pipe(st, h_steam_pipe)
+    if raw == 0u64 || pipe <= 0i32 {
+        return 0u8
+    }
+    let staging = Vec.zeroed_u8(MAX_CALLBACK_PARAM_BYTES)
+    let out_user: i32 = 0i32
+    let out_id: i32 = 0i32
+    let out_len: i32 = 0i32
+    let ok = SteamBridgeSys.manual_get_next_callback(
+        raw,
+        pipe,
+        mut out_user,
+        mut out_id,
+        mut staging.view_of_mut(),
+        MAX_CALLBACK_PARAM_BYTES.to_i32(),
+        mut out_len,
+    )
+    if ok == 0i32 {
+        return 0u8
+    }
+    let param_va: u64 = 0u64
+    let param_len: u32 = 0u32
+    if out_len > 0i32 {
+        let n = out_len.cast_unsigned().to_u64()
+        let take = if n < MAX_CALLBACK_PARAM_BYTES { n } else { MAX_CALLBACK_PARAM_BYTES }
+        let dst = callback_param_buf_va(mut st)
+        if dst != 0u64 {
+            port_guest_mem.GuestMemSys.write_from(dst, staging[0u64..take], take)
+            param_va = dst
+            param_len = take.to_u32()
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(msg_va + CALLBACK_MSG_OFF_USER, out_user.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(msg_va + CALLBACK_MSG_OFF_ID, out_id.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(msg_va + CALLBACK_MSG_OFF_PARAM, param_va)
+    port_guest_mem.GuestMemSys.wr_u32(msg_va + CALLBACK_MSG_OFF_LEN, param_len)
+    1u8
+}
+
+/// `SteamAPI_ManualDispatch_FreeLastCallback(hSteamPipe)`.
+pub fn SteamState.steam_api_manual_dispatch_free_last_callback(
+    st: SteamState,
+    h_steam_pipe: i32,
+) needs { SteamBridgeSys } {
+    if !st.is_initialized() {
+        return
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    let pipe = effective_pipe(st, h_steam_pipe)
+    if raw != 0u64 && pipe > 0i32 {
+        SteamBridgeSys.manual_free_last_callback(raw, pipe)
+    }
+}
+
+/// `SteamAPI_ManualDispatch_GetAPICallResult(...)`.
+pub fn SteamState.steam_api_manual_dispatch_get_api_call_result(
+    st: SteamState,
+    h_steam_pipe: i32,
+    api_call: u64,
+    callback_buf_va: u64,
+    callback_len: i32,
+    expected_cb: i32,
+    failed_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, SteamBridgeSys } {
+    if !st.is_initialized() {
+        if failed_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u8(failed_va, 1u8)
+        }
+        return 0u8
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    let pipe = effective_pipe(st, h_steam_pipe)
+    if raw == 0u64 || pipe <= 0i32 || callback_len < 0i32 {
+        if failed_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u8(failed_va, 1u8)
+        }
+        return 0u8
+    }
+    let n = callback_len.cast_unsigned().to_u64()
+    if n > MAX_CALLBACK_PARAM_BYTES || (n > 0u64 && !valid_guest_span(callback_buf_va, n)) {
+        if failed_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u8(failed_va, 1u8)
+        }
+        return 0u8
+    }
+    let alloc_n = if n == 0u64 { 1u64 } else { n }
+    let staging = Vec.zeroed_u8(alloc_n)
+    let failed: u8 = 1u8
+    let ok = SteamBridgeSys.manual_get_api_call_result(
+        raw,
+        pipe,
+        api_call,
+        mut staging.view_of_mut(),
+        callback_len,
+        expected_cb,
+        mut failed,
+    )
+    if failed_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u8(failed_va, failed)
+    }
+    if ok != 0i32 && n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(callback_buf_va, staging[0u64..n], n)
+    }
+    if ok != 0i32 { 1u8 } else { 0u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers & flat `ISteam*` entry points
+// ---------------------------------------------------------------------------
+
+/// `SteamInternal_ContextInit(pContextInitData)` — returns `0` (`NULL`) when
+/// uninitialized so callers never inspect an unpopulated `CSteamAPIContext`.
+pub fn SteamState.steam_internal_context_init(
+    st: SteamState,
+    ctx_data_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ContextInitHook } {
+    if !st.is_initialized() || ctx_data_va == 0u64 || !valid_guest_span(ctx_data_va, 24u64) {
+        return 0u64
+    }
+    let cb_va = port_guest_mem.GuestMemSys.rd_u64(ctx_data_va)
+    let flag = port_guest_mem.GuestMemSys.rd_u64(ctx_data_va + 8u64)
+    let ctx_va = ctx_data_va + 16u64
+    if flag != st.ctx_init_counter {
+        port_guest_mem.GuestMemSys.wr_u64(ctx_data_va + 8u64, st.ctx_init_counter)
+        if cb_va != 0u64 {
+            ContextInitHook.invoke(cb_va, ctx_va)
+        }
+    }
+    ctx_va
+}
+
+/// `SteamAPI_ISteamUser_BLoggedOn(self)` — queries native `Steam_BLoggedOn`
+/// only when a live pipe session is active; otherwise returns `0`.
+pub fn SteamState.steam_api_user_logged_on(st: SteamState) -> u8 needs { SteamBridgeSys } {
+    if !st.is_initialized() || !(st.mode is .SteamClientPipe) {
+        return 0u8
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw == 0u64 {
+        return 0u8
+    }
+    if SteamBridgeSys.b_logged_on(raw, st.steam_pipe, st.steam_user) != 0i32 { 1u8 } else { 0u8 }
+}
+
+/// `SteamAPI_ISteamUser_GetAuthSessionTicket` — writes `*pcbTicket = 0` and
+/// returns `k_HAuthTicketInvalid` (`0`).
+pub fn SteamState.steam_api_user_get_auth_session_ticket(
+    pcb_ticket_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pcb_ticket_va != 0u64 && valid_guest_span(pcb_ticket_va, 4u64) {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_ticket_va, 0u32)
+    }
+    K_H_AUTH_TICKET_INVALID
+}
+
+/// `SteamAPI_ISteamUtils_GetAppID` — returns the active AppID when initialized,
+/// else `0`.
+pub fn SteamState.steam_api_utils_get_app_id(st: SteamState) -> u32 {
+    if st.is_initialized() { st.app_id } else { 0u32 }
+}

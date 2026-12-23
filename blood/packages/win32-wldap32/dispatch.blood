@@ -1,0 +1,656 @@
+/// Complete 245-export `wldap32.dll` catalog (exact Windows ordinals
+/// `10..=333` matching `db/win32_apis.tsv`), `DllRegistry` registration,
+/// and Win64 ABI dispatch for `win32_wldap32`.
+namespace win32_wldap32
+
+/// Offset from `RSP` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+/// Metadata for one `wldap32.dll` export slot.
+@derive(Eq, Show)
+pub struct WldapExportEntry {
+    pub id: u32
+    pub name: str
+    pub ordinal: u16
+}
+
+/// One fixed ordinal mapping returned by `export_ordinals()`.
+@derive(Eq, Show)
+pub struct WldapOrdinalEntry {
+    pub ordinal: u16
+    pub id: u32
+    pub name: str
+}
+
+/// Errors returned by `register_exports_at` on invalid dispatch-band parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Exact `wldap32.dll` export names sorted ascending by fixed ordinal (`0..245`).
+pub const WLDAP32_EXPORT_NAMES: [str; 245] = [
+    "ldap_abandon" // #10
+    "ldap_add" // #11
+    "ldap_get_optionW" // #12
+    "ldap_unbind" // #13
+    "ldap_set_optionW" // #14
+    "LdapGetLastError" // #16
+    "cldap_open" // #17
+    "LdapMapErrorToWin32" // #18
+    "ldap_compare" // #19
+    "ldap_delete" // #20
+    "ldap_result2error" // #21
+    "ldap_err2string" // #22
+    "ldap_modify" // #23
+    "ldap_modrdn" // #24
+    "ldap_open" // #25
+    "ldap_first_entry" // #26
+    "ldap_next_entry" // #27
+    "cldap_openW" // #28
+    "LdapUTF8ToUnicode" // #29
+    "ldap_get_dn" // #30
+    "ldap_dn2ufn" // #31
+    "ldap_first_attribute" // #32
+    "ldap_next_attribute" // #33
+    "ldap_get_values" // #34
+    "ldap_get_values_len" // #35
+    "ldap_count_entries" // #36
+    "ldap_count_values" // #37
+    "ldap_value_free" // #38
+    "ldap_explode_dn" // #39
+    "ldap_result" // #40
+    "ldap_msgfree" // #41
+    "ldap_addW" // #42
+    "ldap_search" // #43
+    "ldap_add_s" // #44
+    "ldap_bind_s" // #45
+    "ldap_unbind_s" // #46
+    "ldap_delete_s" // #47
+    "ldap_modify_s" // #48
+    "ldap_modrdn_s" // #49
+    "ldap_search_s" // #50
+    "ldap_search_st" // #51
+    "ldap_compare_s" // #52
+    "LdapUnicodeToUTF8" // #53
+    "ber_bvfree" // #54
+    "cldap_openA" // #55
+    "ldap_addA" // #56
+    "ldap_add_ext" // #57
+    "ldap_add_extA" // #58
+    "ldap_simple_bind" // #59
+    "ldap_simple_bind_s" // #60
+    "ldap_bind" // #61
+    "ldap_add_extW" // #62
+    "ldap_add_ext_s" // #63
+    "ldap_add_ext_sA" // #64
+    "ldap_add_ext_sW" // #65
+    "ldap_add_sA" // #66
+    "ldap_modrdn2" // #67
+    "ldap_modrdn2_s" // #68
+    "ldap_add_sW" // #69
+    "ldap_bindA" // #70
+    "ldap_bindW" // #71
+    "ldap_bind_sA" // #72
+    "ldap_bind_sW" // #73
+    "ldap_close_extended_op" // #74
+    "ldap_compareA" // #75
+    "ldap_compareW" // #76
+    "ldap_count_values_len" // #77
+    "ldap_compare_ext" // #78
+    "ldap_value_free_len" // #79
+    "ldap_compare_extA" // #80
+    "ldap_compare_extW" // #81
+    "ldap_perror" // #82
+    "ldap_compare_ext_s" // #83
+    "ldap_compare_ext_sA" // #84
+    "ldap_compare_ext_sW" // #85
+    "ldap_compare_sA" // #86
+    "ldap_compare_sW" // #87
+    "ldap_connect" // #88
+    "ldap_control_free" // #89
+    "ldap_control_freeA" // #90
+    "ldap_control_freeW" // #91
+    "ldap_controls_free" // #92
+    "ldap_controls_freeA" // #93
+    "ldap_controls_freeW" // #94
+    "ldap_count_references" // #95
+    "ldap_count_valuesA" // #96
+    "ldap_count_valuesW" // #97
+    "ldap_create_page_control" // #98
+    "ldap_create_page_controlA" // #99
+    "ldap_create_page_controlW" // #100
+    "ldap_create_sort_control" // #101
+    "ldap_create_sort_controlA" // #102
+    "ldap_create_sort_controlW" // #103
+    "ldap_deleteA" // #104
+    "ldap_deleteW" // #105
+    "ldap_delete_ext" // #106
+    "ldap_delete_extA" // #107
+    "ldap_delete_extW" // #108
+    "ldap_delete_ext_s" // #109
+    "ldap_delete_ext_sA" // #110
+    "ldap_delete_ext_sW" // #111
+    "ldap_delete_sA" // #112
+    "ldap_delete_sW" // #113
+    "ldap_dn2ufnW" // #114
+    "ldap_encode_sort_controlA" // #115
+    "ldap_encode_sort_controlW" // #116
+    "ldap_err2stringA" // #117
+    "ldap_err2stringW" // #118
+    "ldap_escape_filter_elementA" // #119
+    "ldap_escape_filter_elementW" // #120
+    "ldap_explode_dnA" // #121
+    "ldap_explode_dnW" // #122
+    "ldap_extended_operation" // #123
+    "ldap_extended_operationA" // #124
+    "ldap_extended_operationW" // #125
+    "ldap_first_attributeA" // #126
+    "ldap_first_attributeW" // #127
+    "ldap_first_reference" // #128
+    "ldap_free_controls" // #129
+    "ldap_free_controlsA" // #130
+    "ldap_free_controlsW" // #131
+    "ldap_get_dnA" // #132
+    "ldap_get_dnW" // #133
+    "ldap_get_next_page" // #134
+    "ldap_get_next_page_s" // #135
+    "ldap_get_option" // #136
+    "ldap_get_optionA" // #137
+    "ldap_get_paged_count" // #138
+    "ldap_get_valuesA" // #139
+    "ldap_get_valuesW" // #140
+    "ldap_get_values_lenA" // #141
+    "ldap_get_values_lenW" // #142
+    "ldap_init" // #143
+    "ldap_initA" // #144
+    "ldap_initW" // #145
+    "ldap_memfreeA" // #146
+    "ldap_memfreeW" // #147
+    "ldap_modifyA" // #148
+    "ldap_modifyW" // #149
+    "ldap_modify_ext" // #150
+    "ldap_modify_extA" // #151
+    "ldap_modify_extW" // #152
+    "ldap_modify_ext_s" // #153
+    "ldap_modify_ext_sA" // #154
+    "ldap_modify_ext_sW" // #155
+    "ldap_modify_sA" // #156
+    "ldap_modify_sW" // #157
+    "ldap_modrdn2A" // #158
+    "ldap_modrdn2W" // #159
+    "ldap_modrdn2_sA" // #160
+    "ldap_modrdn2_sW" // #161
+    "ldap_modrdnA" // #162
+    "ldap_modrdnW" // #163
+    "ldap_modrdn_sA" // #164
+    "ldap_modrdn_sW" // #165
+    "ldap_next_attributeA" // #166
+    "ldap_next_attributeW" // #167
+    "ldap_next_reference" // #168
+    "ldap_openA" // #169
+    "ldap_openW" // #170
+    "ldap_parse_page_control" // #171
+    "ldap_parse_page_controlA" // #172
+    "ldap_parse_page_controlW" // #173
+    "ldap_parse_reference" // #174
+    "ldap_parse_referenceA" // #175
+    "ldap_parse_referenceW" // #176
+    "ldap_parse_result" // #177
+    "ldap_parse_resultA" // #178
+    "ldap_parse_resultW" // #179
+    "ldap_parse_sort_control" // #180
+    "ldap_parse_sort_controlA" // #181
+    "ldap_parse_sort_controlW" // #182
+    "ldap_rename_ext" // #183
+    "ldap_rename_extA" // #184
+    "ldap_rename_extW" // #185
+    "ldap_rename_ext_s" // #186
+    "ldap_rename_ext_sA" // #187
+    "ldap_rename_ext_sW" // #188
+    "ldap_searchA" // #189
+    "ldap_searchW" // #190
+    "ldap_search_abandon_page" // #191
+    "ldap_search_ext" // #192
+    "ldap_search_extA" // #193
+    "ldap_search_extW" // #194
+    "ldap_search_ext_s" // #195
+    "ldap_search_ext_sA" // #196
+    "ldap_escape_filter_element" // #197
+    "ldap_set_dbg_flags" // #198
+    "ldap_set_dbg_routine" // #199
+    "ldap_memfree" // #200
+    "ldap_startup" // #201
+    "ldap_cleanup" // #202
+    "ldap_search_ext_sW" // #203
+    "ldap_search_init_page" // #204
+    "ldap_search_init_pageA" // #205
+    "ldap_search_init_pageW" // #206
+    "ldap_search_sA" // #207
+    "ldap_search_sW" // #208
+    "ldap_search_stA" // #209
+    "ldap_search_stW" // #210
+    "ldap_set_option" // #211
+    "ldap_set_optionA" // #212
+    "ldap_simple_bindA" // #213
+    "ldap_simple_bindW" // #214
+    "ldap_simple_bind_sA" // #215
+    "ldap_simple_bind_sW" // #216
+    "ldap_sslinit" // #217
+    "ldap_sslinitA" // #218
+    "ldap_sslinitW" // #219
+    "ldap_ufn2dn" // #220
+    "ldap_ufn2dnA" // #221
+    "ldap_ufn2dnW" // #222
+    "ldap_value_freeA" // #223
+    "ldap_value_freeW" // #224
+    "ldap_check_filterA" // #230
+    "ldap_check_filterW" // #231
+    "ldap_dn2ufnA" // #232
+    "ber_init" // #300
+    "ber_free" // #301
+    "ber_bvecfree" // #302
+    "ber_bvdup" // #303
+    "ber_alloc_t" // #304
+    "ber_skip_tag" // #305
+    "ber_peek_tag" // #306
+    "ber_first_element" // #307
+    "ber_next_element" // #308
+    "ber_flatten" // #309
+    "ber_printf" // #310
+    "ber_scanf" // #311
+    "ldap_conn_from_msg" // #312
+    "ldap_sasl_bindW" // #313
+    "ldap_sasl_bind_sW" // #314
+    "ldap_sasl_bindA" // #315
+    "ldap_sasl_bind_sA" // #316
+    "ldap_parse_extended_resultW" // #317
+    "ldap_parse_extended_resultA" // #318
+    "ldap_create_vlv_controlW" // #319
+    "ldap_create_vlv_controlA" // #320
+    "ldap_parse_vlv_controlW" // #321
+    "ldap_parse_vlv_controlA" // #322
+    "ldap_start_tls_sW" // #329
+    "ldap_start_tls_sA" // #330
+    "ldap_stop_tls_s" // #331
+    "ldap_extended_operation_sW" // #332
+    "ldap_extended_operation_sA" // #333
+]
+
+/// Exact fixed Windows `wldap32.dll` ordinals parallel to `WLDAP32_EXPORT_NAMES`.
+pub const WLDAP32_EXPORT_ORDINALS: [u16; 245] = [
+    10u16, 11u16, 12u16, 13u16, 14u16, 16u16, 17u16, 18u16, 19u16, 20u16,
+    21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16,
+    31u16, 32u16, 33u16, 34u16, 35u16, 36u16, 37u16, 38u16, 39u16, 40u16,
+    41u16, 42u16, 43u16, 44u16, 45u16, 46u16, 47u16, 48u16, 49u16, 50u16,
+    51u16, 52u16, 53u16, 54u16, 55u16, 56u16, 57u16, 58u16, 59u16, 60u16,
+    61u16, 62u16, 63u16, 64u16, 65u16, 66u16, 67u16, 68u16, 69u16, 70u16,
+    71u16, 72u16, 73u16, 74u16, 75u16, 76u16, 77u16, 78u16, 79u16, 80u16,
+    81u16, 82u16, 83u16, 84u16, 85u16, 86u16, 87u16, 88u16, 89u16, 90u16,
+    91u16, 92u16, 93u16, 94u16, 95u16, 96u16, 97u16, 98u16, 99u16, 100u16,
+    101u16, 102u16, 103u16, 104u16, 105u16, 106u16, 107u16, 108u16, 109u16, 110u16,
+    111u16, 112u16, 113u16, 114u16, 115u16, 116u16, 117u16, 118u16, 119u16, 120u16,
+    121u16, 122u16, 123u16, 124u16, 125u16, 126u16, 127u16, 128u16, 129u16, 130u16,
+    131u16, 132u16, 133u16, 134u16, 135u16, 136u16, 137u16, 138u16, 139u16, 140u16,
+    141u16, 142u16, 143u16, 144u16, 145u16, 146u16, 147u16, 148u16, 149u16, 150u16,
+    151u16, 152u16, 153u16, 154u16, 155u16, 156u16, 157u16, 158u16, 159u16, 160u16,
+    161u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 168u16, 169u16, 170u16,
+    171u16, 172u16, 173u16, 174u16, 175u16, 176u16, 177u16, 178u16, 179u16, 180u16,
+    181u16, 182u16, 183u16, 184u16, 185u16, 186u16, 187u16, 188u16, 189u16, 190u16,
+    191u16, 192u16, 193u16, 194u16, 195u16, 196u16, 197u16, 198u16, 199u16, 200u16,
+    201u16, 202u16, 203u16, 204u16, 205u16, 206u16, 207u16, 208u16, 209u16, 210u16,
+    211u16, 212u16, 213u16, 214u16, 215u16, 216u16, 217u16, 218u16, 219u16, 220u16,
+    221u16, 222u16, 223u16, 224u16, 230u16, 231u16, 232u16, 300u16, 301u16, 302u16,
+    303u16, 304u16, 305u16, 306u16, 307u16, 308u16, 309u16, 310u16, 311u16, 312u16,
+    313u16, 314u16, 315u16, 316u16, 317u16, 318u16, 319u16, 320u16, 321u16, 322u16,
+    329u16, 330u16, 331u16, 332u16, 333u16,
+]
+
+/// Look up the catalog entry for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_entry(id: u32) -> Option<WldapExportEntry> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(WldapExportEntry {
+        id
+        name: WLDAP32_EXPORT_NAMES[idx]
+        ordinal: WLDAP32_EXPORT_ORDINALS[idx]
+    })
+}
+
+/// Return all 245 `wldap32.dll` catalog entries in ascending ordinal order.
+pub fn export_entries() -> Vec<WldapExportEntry> {
+    let out: Vec<WldapExportEntry> = Vec.with_capacity(EXPORT_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        out.push(WldapExportEntry {
+            id: i.to_u32()
+            name: WLDAP32_EXPORT_NAMES[i]
+            ordinal: WLDAP32_EXPORT_ORDINALS[i]
+        })
+    }
+    out
+}
+
+/// Return all 245 fixed ordinal mappings in ascending ordinal order.
+pub fn export_ordinals() -> Vec<WldapOrdinalEntry> {
+    let out: Vec<WldapOrdinalEntry> = Vec.with_capacity(EXPORT_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        out.push(WldapOrdinalEntry {
+            ordinal: WLDAP32_EXPORT_ORDINALS[i]
+            id: i.to_u32()
+            name: WLDAP32_EXPORT_NAMES[i]
+        })
+    }
+    out
+}
+
+/// Return the exact symbol name for dense slot `id`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(WLDAP32_EXPORT_NAMES[idx]) }
+}
+
+/// Return the fixed ordinal for dense slot `id`.
+pub fn export_ordinal_by_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(WLDAP32_EXPORT_ORDINALS[idx]) }
+}
+
+/// Look up the dense slot `id` for an exact case-sensitive `wldap32.dll` symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if WLDAP32_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up the dense slot `id` for a fixed `wldap32.dll` ordinal via binary search.
+pub fn lookup_ordinal(ord: u16) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cur = WLDAP32_EXPORT_ORDINALS[mid]
+        if cur == ord {
+            return .Some(mid.to_u32())
+        }
+        if cur < ord {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Look up the exact symbol name for a fixed `wldap32.dll` ordinal.
+pub fn lookup_ordinal_name(ord: u16) -> Option<str> {
+    let .Some(id) = lookup_ordinal(ord) else { return .None }
+    export_name_by_id(id)
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE) }
+}
+
+/// True iff `va` is a valid stride-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Decode a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` into its dense slot `id`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic VA relative to `(base, stride)` into its dense slot `id`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// Register all 245 `wldap32.dll` exports (both name and fixed ordinal) at
+/// `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..EXPORT_COUNT {
+        let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        reg.register_export(DLL_NAME, .Name(WLDAP32_EXPORT_NAMES[i]), .FnPtr(va))
+        reg.register_export(DLL_NAME, .Ordinal(WLDAP32_EXPORT_ORDINALS[i]), .FnPtr(va))
+    }
+}
+
+/// Register all 245 `wldap32.dll` exports (both name and fixed ordinal) at
+/// `base + id * stride`, validating the entire range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(EXPORT_COUNT - 1u64, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        reg.register_export(DLL_NAME, .Name(WLDAP32_EXPORT_NAMES[i]), .FnPtr(va))
+        reg.register_export(DLL_NAME, .Ordinal(WLDAP32_EXPORT_ORDINALS[i]), .FnPtr(va))
+    }
+}
+
+/// Win64 integer/pointer argument frame for one inbound `wldap32.dll` call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for a `HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+priv fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 {
+                return 0u64
+            }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+priv fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+priv fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+priv fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Dispatch one `wldap32.dll` export by dense slot `id` (`0..EXPORT_COUNT`).
+pub fn dispatch_by_id(
+    mut st: WldapState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id.to_u64() >= EXPORT_COUNT {
+        return .None
+    }
+    let rax: u64 = match id {
+        0u32 | 33u32 | 34u32 | 36u32 | 37u32 | 38u32 | 41u32 | 49u32 | 52u32 | 53u32 | 54u32 | 55u32 | 57u32 | 58u32 | 61u32 | 62u32 | 63u32 | 72u32 | 73u32 | 74u32 | 75u32 | 76u32 | 98u32 | 99u32 | 100u32 | 101u32 | 102u32 | 142u32 | 143u32 | 144u32 | 145u32 | 146u32 | 149u32 | 150u32 | 153u32 | 154u32 | 175u32 | 176u32 | 177u32 | 204u32 | 205u32 | 231u32 | 233u32 | 243u32 | 244u32 => fail_net_code(mut st, args.arg(0u64)).to_u64()
+        1u32 | 8u32 | 9u32 | 12u32 | 13u32 | 31u32 | 32u32 | 45u32 | 48u32 | 50u32 | 56u32 | 59u32 | 60u32 | 64u32 | 65u32 | 93u32 | 94u32 | 137u32 | 138u32 | 147u32 | 148u32 | 151u32 | 152u32 | 178u32 | 179u32 | 202u32 | 203u32 => fail_net_msgid(mut st, args.arg(0u64)).to_u64()
+        2u32 => ldap_get_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), true).to_u64()
+        3u32 | 35u32 => ldap_unbind(mut st, args.arg(0u64)).to_u64()
+        4u32 => ldap_set_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), true).to_u64()
+        5u32 => ldap_get_last_error(st).to_u64()
+        6u32 | 14u32 | 17u32 | 44u32 | 158u32 | 159u32 => ldap_open_offline(mut st)
+        7u32 => ldap_map_error_to_win32(args.u32(0u64)).to_u64()
+        10u32 => set_session_error(mut st, args.arg(0u64), LDAP_PARAM_ERROR).to_u64()
+        11u32 | 106u32 => ldap_err2string(mut st, args.u32(0u64), false)
+        15u32 | 16u32 | 19u32 | 22u32 | 23u32 | 24u32 | 117u32 | 121u32 | 122u32 | 128u32 | 129u32 | 130u32 | 131u32 | 155u32 | 156u32 | 157u32 | 193u32 | 194u32 | 195u32 => fail_ptr(mut st, args.arg(0u64), LDAP_PARAM_ERROR)
+        18u32 => ldap_utf8_to_unicode(args.arg(0u64), args.i32(1u64), args.arg(2u64), args.i32(3u64)).to_i64().cast_unsigned()
+        20u32 | 28u32 | 103u32 | 110u32 | 111u32 | 216u32 | 217u32 | 220u32 | 221u32 | 229u32 => fail_ptr(mut st, 0u64, LDAP_NOT_SUPPORTED)
+        21u32 | 115u32 | 116u32 => fail_first_attribute(mut st, args.arg(0u64), args.arg(2u64))
+        25u32 | 84u32 => count_entries_or_refs(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
+        26u32 | 66u32 | 85u32 | 86u32 => ldap_count_ptr_array(args.arg(0u64)).to_u64()
+        27u32 | 212u32 | 213u32 => ldap_value_free(mut st, args.arg(0u64)).to_u64()
+        29u32 => fail_result(mut st, args.arg(0u64), args.arg(4u64)).to_u64()
+        30u32 => ldap_msgfree(mut st, args.arg(0u64)).to_u64()
+        39u32 | 196u32 | 197u32 => fail_search_s(mut st, args.arg(0u64), args.arg(6u64)).to_u64()
+        40u32 | 198u32 | 199u32 => fail_search_s(mut st, args.arg(0u64), args.arg(7u64)).to_u64()
+        42u32 => ldap_unicode_to_utf8(args.arg(0u64), args.i32(1u64), args.arg(2u64), args.i32(3u64)).to_i64().cast_unsigned()
+        43u32 => {
+            ber_bvfree(mut st, args.arg(0u64))
+            0u64
+        }
+        46u32 | 47u32 | 51u32 | 112u32 | 113u32 | 114u32 | 139u32 | 140u32 | 141u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(5u64)).to_u64()
+        67u32 | 69u32 | 70u32 | 172u32 | 173u32 | 174u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(7u64)).to_u64()
+        68u32 => ldap_value_free_len(mut st, args.arg(0u64)).to_u64()
+        71u32 | 187u32 | 188u32 => 0u64
+        77u32 => ldap_connect(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
+        78u32 | 79u32 | 80u32 => ldap_control_free(mut st, args.arg(0u64)).to_u64()
+        81u32 | 82u32 | 83u32 | 118u32 | 119u32 | 120u32 => ldap_controls_free(mut st, args.arg(0u64)).to_u64()
+        87u32 | 88u32 => ldap_create_page_control(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.u8(3u64), args.arg(4u64), false).to_u64()
+        89u32 => ldap_create_page_control(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.u8(3u64), args.arg(4u64), true).to_u64()
+        95u32 | 96u32 | 97u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(4u64)).to_u64()
+        107u32 => ldap_err2string(mut st, args.u32(0u64), true)
+        108u32 | 109u32 | 186u32 | 209u32 | 210u32 | 211u32 => fail_unsupported_code(mut st, 0u64).to_u64()
+        123u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(3u64)).to_u64()
+        124u32 => fail_search_s(mut st, args.arg(0u64), args.arg(5u64)).to_u64()
+        125u32 | 126u32 => ldap_get_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), false).to_u64()
+        132u32 | 133u32 => ldap_init_a(mut st, args.arg(0u64), args.u32(1u64))
+        134u32 => ldap_init_w(mut st, args.arg(0u64), args.u32(1u64))
+        135u32 | 136u32 | 189u32 => {
+            ldap_memfree(mut st, args.arg(0u64))
+            0u64
+        }
+        160u32 | 161u32 => ldap_parse_page_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), false).to_u64()
+        162u32 => ldap_parse_page_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), true).to_u64()
+        181u32 | 182u32 | 183u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(10u64)).to_u64()
+        184u32 | 185u32 | 192u32 => fail_search_s(mut st, args.arg(0u64), args.arg(10u64)).to_u64()
+        190u32 => ldap_startup(mut st, args.arg(0u64)).to_u64()
+        191u32 => ldap_cleanup(mut st).to_u64()
+        200u32 | 201u32 => ldap_set_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), false).to_u64()
+        206u32 | 207u32 => ldap_sslinit_a(mut st, args.arg(0u64), args.u32(1u64), args.i32(2u64))
+        208u32 => ldap_sslinit_w(mut st, args.arg(0u64), args.u32(1u64), args.i32(2u64))
+        218u32 => {
+            ber_free(mut st, args.arg(0u64), args.i32(1u64))
+            0u64
+        }
+        219u32 => {
+            ber_bvecfree(mut st, args.arg(0u64))
+            0u64
+        }
+        222u32 | 223u32 | 224u32 | 225u32 | 226u32 | 227u32 | 228u32 => {
+            st.last_error = LDAP_NOT_SUPPORTED
+            LBER_ERROR.to_u64()
+        }
+        230u32 | 232u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(6u64)).to_u64()
+        240u32 | 241u32 => fail_start_tls(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64)).to_u64()
+        242u32 => fail_ptr(mut st, args.arg(0u64), LDAP_NOT_SUPPORTED)
+        _ => fail_unsupported_code(mut st, args.arg(0u64)).to_u64()
+    }
+    .Some(rax)
+}
+
+/// Dispatch a `wldap32.dll` export by its default `DISPATCH_BASE` synthetic VA.
+pub fn dispatch_va(
+    mut st: WldapState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, rcx, rdx, r8, r9, rsp)
+}
+
+/// Dispatch a `wldap32.dll` export relative to `(base, stride)`.
+pub fn dispatch_va_at(
+    mut st: WldapState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id(mut st, id, args)
+}
+
+/// Dispatch a `wldap32.dll` export by exact case-sensitive symbol name.
+pub fn dispatch_by_name(
+    mut st: WldapState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id(mut st, id, args)
+}
+
+/// Dispatch a `wldap32.dll` export by fixed Windows ordinal.
+pub fn dispatch_by_ordinal(
+    mut st: WldapState,
+    ord: u16,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_ordinal(ord) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id(mut st, id, args)
+}

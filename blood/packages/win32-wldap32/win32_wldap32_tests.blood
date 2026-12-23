@@ -1,0 +1,283 @@
+/// Unit tests for `win32_wldap32`.
+namespace win32_wldap32
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn put_w(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let _ = (try win32_rt_base.write_wstr_u16(addr, units + 1u64, text)).is_ok()
+}
+
+priv fn put_a(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.write_cstr_u8(addr, text.len() + 1u64, text)).is_ok()
+}
+
+test "wldap32 catalog has 245 unique names and ordinals within limit 333" {
+    assert EXPORT_COUNT == 245u64
+    let entries = export_entries()
+    let ords = export_ordinals()
+    assert entries.len() == 245u64
+    assert ords.len() == 245u64
+
+    let seen_names: Set<str> = Set.new()
+    let seen_ords: Set<u16> = Set.new()
+    for i in 0u64..entries.len() {
+        let .Some(e) = entries.get_cloned(i) else {
+            assert false
+            return
+        }
+        assert e.id == i.to_u32()
+        assert e.ordinal >= 10u16 && e.ordinal <= MAX_FIXED_ORDINAL
+        assert seen_names.insert(e.name.clone())
+        assert seen_ords.insert(e.ordinal)
+        assert export_id_by_name(e.name) == .Some(e.id)
+        assert lookup_ordinal(e.ordinal) == .Some(e.id)
+        assert lookup_ordinal_name(e.ordinal) == .Some(e.name.clone())
+        let .Some(va) = export_va_by_id(e.id) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(va)
+        assert export_id_from_va(va) == .Some(e.id)
+    }
+    assert seen_names.len() == 245u64
+    assert seen_ords.len() == 245u64
+
+    // Verify canonical ordinals including commonly imported entries.
+    assert lookup_ordinal_name(12u16) == .Some("ldap_get_optionW")
+    assert lookup_ordinal_name(13u16) == .Some("ldap_unbind")
+    assert lookup_ordinal_name(14u16) == .Some("ldap_set_optionW")
+    assert lookup_ordinal_name(16u16) == .Some("LdapGetLastError")
+    assert lookup_ordinal_name(18u16) == .Some("LdapMapErrorToWin32")
+    assert lookup_ordinal_name(22u16) == .Some("ldap_err2string")
+    assert lookup_ordinal_name(26u16) == .Some("ldap_first_entry")
+    assert lookup_ordinal_name(27u16) == .Some("ldap_next_entry")
+    assert lookup_ordinal_name(30u16) == .Some("ldap_get_dn")
+    assert lookup_ordinal_name(32u16) == .Some("ldap_first_attribute")
+    assert lookup_ordinal_name(33u16) == .Some("ldap_next_attribute")
+    assert lookup_ordinal_name(35u16) == .Some("ldap_get_values_len")
+    assert lookup_ordinal_name(41u16) == .Some("ldap_msgfree")
+    assert lookup_ordinal_name(46u16) == .Some("ldap_unbind_s")
+    assert lookup_ordinal_name(50u16) == .Some("ldap_search_s")
+    assert lookup_ordinal_name(60u16) == .Some("ldap_simple_bind_s")
+    assert lookup_ordinal_name(79u16) == .Some("ldap_value_free_len")
+    assert lookup_ordinal_name(88u16) == .Some("ldap_connect")
+    assert lookup_ordinal_name(143u16) == .Some("ldap_init")
+    assert lookup_ordinal_name(145u16) == .Some("ldap_initW")
+    assert lookup_ordinal_name(200u16) == .Some("ldap_memfree")
+    assert lookup_ordinal_name(211u16) == .Some("ldap_set_option")
+    assert lookup_ordinal_name(219u16) == .Some("ldap_sslinitW")
+    assert lookup_ordinal_name(301u16) == .Some("ber_free")
+    assert lookup_ordinal_name(329u16) == .Some("ldap_start_tls_sW")
+    assert lookup_ordinal_name(333u16) == .Some("ldap_extended_operation_sA")
+    assert lookup_ordinal(15u16).is_none()
+    assert lookup_ordinal(334u16).is_none()
+
+    // DllRegistry registration binds both name and ordinal to the exact same FnPtr.
+    let reg = win32_abi_core.DllRegistry.new()
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+    let by_name = try reg.resolve_name("wldap32.dll", "ldap_init")
+    let by_ord = try reg.resolve_ordinal("wldap32.dll", 143u16)
+    assert by_name == by_ord
+    assert by_name.is_ok()
+
+    let bad = win32_abi_core.DllRegistry.new()
+    let r_null = try register_exports_at(mut bad, 0u64, 16u64)
+    assert r_null.err() == .Some(.NullBase)
+    let r_zero = try register_exports_at(mut bad, DISPATCH_BASE, 0u64)
+    assert r_zero.err() == .Some(.ZeroStride)
+    let r_ovf = try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)
+    assert r_ovf.err() == .Some(.AddressOverflow)
+}
+
+test "wldap32 session init options connect error mapping err2string and unbind" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (scratch, slen) = try { alloc_page()? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+
+        let st = WldapState.new()
+        defer { st.destroy() }
+
+        // ldap_initW with default port (0 -> 389)
+        let host_va = scratch + 2u64
+        put_w(host_va, "dir.example.invalid")
+        let .Some(ld) = dispatch_by_name(mut st, "ldap_initW", host_va, 0u64, 0u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert ld != 0u64
+        assert is_tagged_ldap_handle(ld)
+        assert (ld >> 56) == LDAP_HANDLE_TAG_BYTE.to_u64()
+        assert st.open_handle_count() == 1u64
+        assert st.session_port(ld) == .Some(LDAP_PORT)
+        assert st.session_is_ssl(ld) == .Some(false)
+
+        // ldap_set_optionW / ldap_get_optionW for protocol version (use unaligned +3)
+        let ver_in = scratch + 103u64
+        let ver_out = scratch + 111u64
+        port_guest_mem.GuestMemSys.wr_u32(ver_in, LDAP_VERSION3)
+        assert dispatch_by_name(mut st, "ldap_set_optionW", ld, LDAP_OPT_PROTOCOL_VERSION.to_u64(), ver_in, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "ldap_get_optionW", ld, LDAP_OPT_PROTOCOL_VERSION.to_u64(), ver_out, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u32(ver_out) == LDAP_VERSION3
+
+        // Invalid protocol version rejected with LDAP_PARAM_ERROR
+        port_guest_mem.GuestMemSys.wr_u32(ver_in, 99u32)
+        assert dispatch_by_name(mut st, "ldap_set_optionW", ld, LDAP_OPT_PROTOCOL_VERSION.to_u64(), ver_in, 0u64, 0u64) == .Some(LDAP_PARAM_ERROR.to_u64())
+
+        // Direct sentinel LDAP_OPT_OFF (0) and LDAP_OPT_ON (1) without dereferencing
+        assert dispatch_by_name(mut st, "ldap_set_optionW", ld, LDAP_OPT_REFERRALS.to_u64(), LDAP_OPT_OFF.to_u64(), 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "ldap_get_optionW", ld, LDAP_OPT_REFERRALS.to_u64(), ver_out, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u32(ver_out) == LDAP_OPT_OFF
+
+        // Host name retrieved as tracked wide string and freed via ldap_memfreeW
+        let host_out_ptr = scratch + 128u64
+        assert dispatch_by_name(mut st, "ldap_get_optionW", ld, LDAP_OPT_HOST_NAME.to_u64(), host_out_ptr, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        let got_host_va = port_guest_mem.GuestMemSys.rd_u64(host_out_ptr)
+        assert got_host_va != 0u64
+        assert (try win32_rt_base.read_wstr_u16(got_host_va, 128u64)).ok() == .Some("dir.example.invalid")
+        assert st.live_alloc_count() == 1u64
+        let _ = dispatch_by_name(mut st, "ldap_memfreeW", got_host_va, 0u64, 0u64, 0u64, 0u64)
+        assert st.live_alloc_count() == 0u64
+
+        // ldap_connect fails honestly with LDAP_SERVER_DOWN (0x51)
+        assert dispatch_by_name(mut st, "ldap_connect", ld, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_SERVER_DOWN.to_u64())
+        assert dispatch_by_ordinal(mut st, 16u16, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_SERVER_DOWN.to_u64())
+
+        // LdapMapErrorToWin32 maps standard LDAP error codes accurately
+        assert dispatch_by_name(mut st, "LdapMapErrorToWin32", LDAP_SERVER_DOWN.to_u64(), 0u64, 0u64, 0u64, 0u64) == .Some(ERROR_DS_SERVER_DOWN.to_u64())
+        assert dispatch_by_name(mut st, "LdapMapErrorToWin32", LDAP_PARAM_ERROR.to_u64(), 0u64, 0u64, 0u64, 0u64) == .Some(ERROR_DS_PARAM_ERROR.to_u64())
+        assert dispatch_by_name(mut st, "LdapMapErrorToWin32", LDAP_NOT_SUPPORTED.to_u64(), 0u64, 0u64, 0u64, 0u64) == .Some(ERROR_DS_NOT_SUPPORTED.to_u64())
+        assert dispatch_by_name(mut st, "LdapMapErrorToWin32", LDAP_SUCCESS.to_u64(), 0u64, 0u64, 0u64, 0u64) == .Some(ERROR_SUCCESS.to_u64())
+
+        // ldap_err2stringW returns a cached static guest RW string (not freed by ldap_memfree)
+        let .Some(s1) = dispatch_by_name(mut st, "ldap_err2stringW", LDAP_SERVER_DOWN.to_u64(), 0u64, 0u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        let .Some(s2) = dispatch_by_name(mut st, "ldap_err2stringW", LDAP_SERVER_DOWN.to_u64(), 0u64, 0u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert s1 != 0u64
+        assert s1 == s2
+        assert (try win32_rt_base.read_wstr_u16(s1, 128u64)).ok() == .Some("Server Down")
+        let _ = dispatch_by_name(mut st, "ldap_memfreeW", s1, 0u64, 0u64, 0u64, 0u64)
+        assert (try win32_rt_base.read_wstr_u16(s1, 128u64)).ok() == .Some("Server Down")
+
+        // ldap_search_s clears *res out-ptr (arg 6 at [rsp + 0x30]) and returns LDAP_SERVER_DOWN
+        let stack_va = scratch + 512u64
+        let res_ptr_va = scratch + 256u64
+        port_guest_mem.GuestMemSys.wr_u64(res_ptr_va, 0xDEADu64)
+        port_guest_mem.GuestMemSys.wr_u64(stack_va + 0x20u64, 0u64) // attrs (arg 4)
+        port_guest_mem.GuestMemSys.wr_u64(stack_va + 0x28u64, 0u64) // attrsonly (arg 5)
+        port_guest_mem.GuestMemSys.wr_u64(stack_va + 0x30u64, res_ptr_va) // res (arg 6)
+        assert dispatch_by_ordinal(mut st, 50u16, ld, 0u64, 0u64, 0u64, stack_va) == .Some(LDAP_SERVER_DOWN.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u64(res_ptr_va) == 0u64
+
+        // ldap_unbind closes handle and rejects stale double-unbind via generation check
+        assert dispatch_by_name(mut st, "ldap_unbind", ld, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert st.open_handle_count() == 0u64
+        assert dispatch_by_name(mut st, "ldap_unbind", ld, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_PARAM_ERROR.to_u64())
+        assert dispatch_by_name(mut st, "ldap_connect", ld, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_PARAM_ERROR.to_u64())
+    }
+}
+
+test "wldap32 page control roundtrip sslinit utf8 helpers and dispatch_va" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (scratch, slen) = try { alloc_page()? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+
+        let st = WldapState.new()
+        defer { st.destroy() }
+
+        // ldap_sslinitA defaults port to 636 when secure != 0
+        let host_va = scratch + 16u64
+        put_a(host_va, "ldaps.example.invalid")
+        let .Some(ld_id) = export_id_by_name("ldap_sslinitA") else {
+            assert false
+            return
+        }
+        let .Some(ld_va) = export_va_by_id(ld_id) else {
+            assert false
+            return
+        }
+        let .Some(ld) = dispatch_va(mut st, ld_va, host_va, 0u64, 1u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert st.session_port(ld) == .Some(LDAP_SSL_PORT)
+        assert st.session_is_ssl(ld) == .Some(true)
+
+        // Create and parse RFC 2696 page control with non-empty cookie
+        let cookie_bytes_va = scratch + 128u64
+        let cookie_data = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        port_guest_mem.GuestMemSys.write_from(cookie_bytes_va, cookie_data, 4u64)
+        let in_bv = scratch + 144u64
+        port_guest_mem.GuestMemSys.wr_u32(in_bv + BERVAL_OFF_LEN, 4u32)
+        port_guest_mem.GuestMemSys.wr_u64(in_bv + BERVAL_OFF_VAL, cookie_bytes_va)
+        let out_ctl = scratch + 176u64
+        assert ldap_create_page_control(mut st, ld, 500u32, in_bv, 1u8, out_ctl, false) == LDAP_SUCCESS
+        let ctl_va = port_guest_mem.GuestMemSys.rd_u64(out_ctl)
+        assert ctl_va != 0u64
+
+        let ctl_arr = scratch + 200u64
+        port_guest_mem.GuestMemSys.wr_u64(ctl_arr, ctl_va)
+        port_guest_mem.GuestMemSys.wr_u64(ctl_arr + 8u64, 0u64)
+        let out_total = scratch + 224u64
+        let out_bv_ptr = scratch + 232u64
+        assert ldap_parse_page_control(mut st, ld, ctl_arr, out_total, out_bv_ptr, false) == LDAP_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_total) == 500u32
+        let parsed_bv = port_guest_mem.GuestMemSys.rd_u64(out_bv_ptr)
+        assert parsed_bv != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(parsed_bv + BERVAL_OFF_LEN) == 4u32
+        let parsed_data = port_guest_mem.GuestMemSys.rd_u64(parsed_bv + BERVAL_OFF_VAL)
+        assert port_guest_mem.GuestMemSys.rd_u8(parsed_data) == 0xDEu8
+        assert port_guest_mem.GuestMemSys.rd_u8(parsed_data + 3u64) == 0xEFu8
+
+        ber_bvfree(mut st, parsed_bv)
+        assert ldap_control_free(mut st, ctl_va) == LDAP_SUCCESS
+        assert st.live_alloc_count() == 0u64
+
+        // ldap_open / cldap_open return NULL + LDAP_SERVER_DOWN
+        assert dispatch_by_name(mut st, "ldap_openW", host_va, 389u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert st.last_error_code() == LDAP_SERVER_DOWN
+        assert dispatch_by_name(mut st, "cldap_openA", host_va, 389u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert st.last_error_code() == LDAP_SERVER_DOWN
+
+        // ldap_start_tls_sW fails honestly with LDAP_NOT_SUPPORTED
+        let srv_rc = scratch + 300u64
+        let srv_msg = scratch + 308u64
+        assert dispatch_by_name(mut st, "ldap_start_tls_sW", ld, srv_rc, srv_msg, 0u64, 0u64) == .Some(LDAP_NOT_SUPPORTED.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u64(srv_msg) == 0u64
+
+        // LdapUTF8ToUnicode / LdapUnicodeToUTF8 round-trip
+        let u8_src = scratch + 400u64
+        let u16_dst = scratch + 464u64
+        let u8_rt = scratch + 528u64
+        put_a(u8_src, "hello")
+        let need_u16 = ldap_utf8_to_unicode(u8_src, -1i32, 0u64, 0i32)
+        assert need_u16 == 6i32
+        assert ldap_utf8_to_unicode(u8_src, -1i32, u16_dst, need_u16) == 6i32
+        assert (try win32_rt_base.read_wstr_u16(u16_dst, 16u64)).ok() == .Some("hello")
+        assert ldap_unicode_to_utf8(u16_dst, -1i32, u8_rt, 16i32) == 6i32
+        assert (try win32_rt_base.read_cstr_u8(u8_rt, 16u64)).ok() == .Some("hello")
+
+        assert ldap_unbind(mut st, ld) == LDAP_SUCCESS
+        assert dispatch_va(mut st, DISPATCH_END, 0u64, 0u64, 0u64, 0u64, 0u64).is_none()
+    }
+}

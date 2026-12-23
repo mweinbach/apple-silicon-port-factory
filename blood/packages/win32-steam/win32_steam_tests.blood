@@ -1,0 +1,259 @@
+/// Unit tests for `win32_steam`.
+namespace win32_steam
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+test "steam catalog has 77 unique exports and registers cleanly" {
+    assert EXPORT_COUNT == 77u64
+    let entries = export_entries()
+    assert entries.len() == 77u64
+    let seen: Set<str> = Set.new()
+    for i in 0u64..entries.len() {
+        let .Some(e) = entries.get_cloned(i) else {
+            assert false
+            return
+        }
+        assert e.id == i.to_u32()
+        assert !e.name.is_empty()
+        assert seen.insert(e.name.clone())
+        assert export_id_by_name(e.name) == .Some(e.id)
+        let .Some(va) = export_va_by_id(e.id) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(va)
+        assert export_id_from_va(va) == .Some(e.id)
+    }
+    assert seen.len() == 77u64
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert export_entry(77u32).is_none()
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    let r_init = try reg.resolve_name("steam_api64.dll", "SteamAPI_Init")
+    assert r_init == .Ok(.FnPtr(DISPATCH_BASE + 18u64 * DISPATCH_STRIDE))
+    let r_alias = try reg.resolve_name("steam_api.dll", "SteamClient")
+    assert r_alias == .Ok(.FnPtr(DISPATCH_BASE + 48u64 * DISPATCH_STRIDE))
+
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    let r_null = try register_exports_at(mut bad_reg, 0u64, 16u64)
+    assert r_null.err() == .Some(.NullBase)
+    let r_zero = try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)
+    assert r_zero.err() == .Some(.ZeroStride)
+    let r_ovf = try register_exports_at(mut bad_reg, std.u64.MAX - 16u64, 16u64)
+    assert r_ovf.err() == .Some(.AddressOverflow)
+}
+
+test "steam uninitialized calls return honest failure with no fake identity" {
+    provide { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env.Test, ContextInitHook.Noop } {
+        let (scratch, slen) = try { alloc_page()? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+
+        let st = SteamState.new()
+        st.set_allow_standard_paths(false)
+        defer { st.destroy() }
+
+        assert !st.is_initialized()
+        assert st.bridge_mode() == .None
+        assert st.library_handle() == 0u64
+
+        // RestartAppIfNecessary returns 0 (false) and remembers the AppID.
+        assert dispatch_by_name(mut st, "SteamAPI_RestartAppIfNecessary", 480u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert st.configured_app_id() == 480u32
+
+        // Init fails honestly when no native dylib is present.
+        assert dispatch_by_name(mut st, "SteamAPI_Init", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_InitSafe", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert !st.is_initialized()
+
+        // InitFlat and InitEx return k_ESteamAPIInitResult_NoSteamClient (2) and write err msg.
+        let err_va = scratch
+        port_guest_mem.GuestMemSys.wr_u8(err_va, 0u8)
+        assert dispatch_by_name(mut st, "SteamAPI_InitFlat", err_va, 0u64, 0u64, 0u64, 0u64) == .Some(2u64)
+        let msg = (try win32_rt_base.read_cstr_u8(err_va, 256u64)).ok() ?? ""
+        assert !msg.is_empty()
+        assert dispatch_by_name(mut st, "SteamAPI_InitEx", err_va, 0u64, 0u64, 0u64, 0u64) == .Some(2u64)
+
+        // Handles, running status, and ownership stay strictly zero/false.
+        assert dispatch_by_name(mut st, "SteamAPI_IsSteamRunning", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_GetHSteamUser", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_GetHSteamPipe", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUser_GetSteamID", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUser_BLoggedOn", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamApps_BIsSubscribed", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamApps_BIsSubscribedApp", 0u64, 480u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamApps_BIsDlcInstalled", 0u64, 481u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUtils_GetAppID", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUtils_IsOverlayEnabled", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+
+        // Auth ticket zeros *pcbTicket and returns k_HAuthTicketInvalid (0).
+        let pcb_va = scratch + 1024u64
+        port_guest_mem.GuestMemSys.wr_u32(pcb_va, 99u32)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUser_GetAuthSessionTicket", 0u64, 0u64, 0u64, pcb_va, 0u64) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(pcb_va) == 0u32
+
+        // String accessors return valid empty NUL-terminated guest strings (never fake persona/path).
+        let .Some(path_va) = dispatch_by_name(mut st, "SteamAPI_GetSteamInstallPath", 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert path_va != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u8(path_va) == 0u8
+        let .Some(persona_va) = dispatch_by_name(mut st, "SteamAPI_ISteamFriends_GetPersonaName", 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert persona_va != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u8(persona_va) == 0u8
+
+        // Interface accessors return NULL (0) when uninitialized.
+        let ifaces = [
+            "SteamClient", "SteamUser", "SteamFriends", "SteamUtils", "SteamRemoteStorage",
+            "SteamApps", "SteamUserStats", "SteamNetworking", "SteamNetworkingSockets",
+            "SteamInput", "SteamController", "SteamHTTP", "SteamScreenshots", "SteamUGC",
+            "SteamMatchmaking", "SteamMatchmakingServers", "SteamAPI_SteamUser_v021",
+            "SteamAPI_SteamUser_v023", "SteamInternal_CreateInterface",
+            "SteamInternal_FindOrCreateUserInterface", "SteamInternal_FindOrCreateGameServerInterface",
+            "SteamInternal_ContextInit",
+        ]
+        for name in ifaces {
+            assert dispatch_by_name(mut st, name, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        }
+
+        // ManualDispatch returns 0 and marks *pbFailed = 1 when uninitialized.
+        assert dispatch_by_name(mut st, "SteamAPI_ManualDispatch_GetNextCallback", 0u64, scratch + 1100u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        let stack_va = scratch + 2048u64
+        let failed_va = scratch + 1200u64
+        port_guest_mem.GuestMemSys.wr_u8(failed_va, 0u8)
+        port_guest_mem.GuestMemSys.wr_u64(stack_va + 0x20u64, 163u64) // expected_cb
+        port_guest_mem.GuestMemSys.wr_u64(stack_va + 0x28u64, failed_va) // pbFailed
+        assert dispatch_by_name(mut st, "SteamAPI_ManualDispatch_GetAPICallResult", 0u64, 1u64, 0u64, 0u64, stack_va) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u8(failed_va) == 1u8
+
+        // RunCallbacks and Shutdown are safe no-ops.
+        assert dispatch_by_name(mut st, "SteamAPI_RunCallbacks", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_Shutdown", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 18u64 * DISPATCH_STRIDE, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_END, 0u64, 0u64, 0u64, 0u64, 0u64).is_none()
+    }
+}
+
+test "steam invalid dylib path and disabled env are handled cleanly" {
+    provide { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env.Test, ContextInitHook.Noop } {
+        let st = SteamState.new()
+        st.set_allow_standard_paths(false)
+        defer { st.destroy() }
+
+        // Missing file path
+        assert !st.try_load_library("/nonexistent/aspf-missing-steamclient.dylib")
+        assert st.library_handle() == 0u64
+        assert !st.last_error_message().is_empty()
+        assert !st.has_native_symbol("CreateInterface")
+
+        // Empty path
+        assert !st.try_load_library("")
+        assert !st.last_error_message().is_empty()
+
+        // Path via PORT_STEAMCLIENT_DYLIB and STEAM_LIBRARY_PATH
+        std.sys.Env.Test.set("PORT_STEAMCLIENT_DYLIB", "/nonexistent/override-steamclient.dylib")
+        std.sys.Env.Test.set("STEAM_LIBRARY_PATH", "/nonexistent/steam-lib-dir")
+        assert st.steam_api_init() == 0u8
+        assert !st.is_initialized()
+        assert !st.last_error_message().is_empty()
+
+        // PORT_STEAM_NATIVE=0 short-circuits native loading cleanly
+        std.sys.Env.Test.set("PORT_STEAM_NATIVE", "0")
+        assert st.steam_api_init() == 0u8
+        assert !st.is_initialized()
+
+        // Stale/invalid close handle returns 0
+        assert !is_tagged_steam_handle(0u64)
+        assert !is_tagged_steam_handle(0x7300_0000_0000_0000u64)
+        assert is_tagged_steam_handle(0x7300_0000_0100_0001u64)
+        assert SteamBridgeSys.close_dylib(0u64) == 0i32
+        assert SteamBridgeSys.close_dylib(0x0000_0000_0100_0001u64) == 0i32
+    }
+}
+
+test "steam rejects corrupt dylib file cleanly via dlopen" {
+    provide { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let tmp = try { std.r#test.TempDir.with_prefix("aspf-steam-")? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let root = tmp.path().clone()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let bogus_path = std.path.join(root, "not_a_dylib.dylib")
+        let _ = (try std.sys.write_text(bogus_path, "not a mach-o binary")).is_ok()
+
+        let st = SteamState.new()
+        st.set_allow_standard_paths(false)
+        defer { st.destroy() }
+        assert !st.try_load_library(bogus_path)
+        assert st.library_handle() == 0u64
+        assert !st.last_error_message().is_empty()
+    }
+}
+
+test "steam callback registration updates CCallbackBase flags and id" {
+    provide { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env.Test, ContextInitHook.Noop } {
+        let (scratch, slen) = try { alloc_page()? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+
+        let st = SteamState.new()
+        st.set_allow_standard_paths(false)
+        defer { st.destroy() }
+
+        // Use an intentionally unaligned guest address (+3) to verify align-1 access.
+        let cb_va = scratch + 3u64
+        port_guest_mem.GuestMemSys.zero(cb_va, 16u64)
+
+        st.steam_api_register_callback(cb_va, 163i32)
+        assert st.callback_count() == 1u64
+        assert (port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) == K_E_CALLBACK_FLAGS_REGISTERED
+        assert port_guest_mem.GuestMemSys.rd_u32(cb_va + CALLBACK_OFF_ID).cast_signed() == 163i32
+
+        // Duplicate registration is deduplicated.
+        st.steam_api_register_callback(cb_va, 163i32)
+        assert st.callback_count() == 1u64
+
+        st.steam_api_unregister_callback(cb_va)
+        assert st.callback_count() == 0u64
+        assert (port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) == 0u8
+
+        st.steam_api_register_call_result(cb_va, 0xCAFE_BABEu64)
+        assert st.call_result_count() == 1u64
+        assert (port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) == K_E_CALLBACK_FLAGS_REGISTERED
+
+        st.steam_api_unregister_call_result(cb_va, 0xCAFE_BABEu64)
+        assert st.call_result_count() == 0u64
+        assert (port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) == 0u8
+
+        // destroy() is idempotent.
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}

@@ -1,0 +1,105 @@
+/// Clean-room C-ABI declarations bound to `native/steam_bridge.c`.
+///
+/// Consumers in other workspace packages must set `allow_ffi: true` on their
+/// `win32_steam` dependency and wire `provide { SteamBridgeSys } { ... }`
+/// alongside `port_guest_mem.GuestMemSys` and `std.sys.Env`.
+namespace win32_steam
+
+/// `CreateInterface` exported (matches `ASPF_STEAM_SYM_CREATE_INTERFACE`).
+pub const SYM_CREATE_INTERFACE: u32 = 1u32 << 0
+/// `Steam_CreateSteamPipe` exported.
+pub const SYM_CREATE_PIPE: u32 = 1u32 << 1
+/// `Steam_BReleaseSteamPipe` exported.
+pub const SYM_RELEASE_PIPE: u32 = 1u32 << 2
+/// `Steam_ConnectToGlobalUser` exported.
+pub const SYM_CONNECT_GLOBAL_USER: u32 = 1u32 << 3
+/// `Steam_ReleaseUser` exported.
+pub const SYM_RELEASE_USER: u32 = 1u32 << 4
+/// `Steam_BGetCallback` exported.
+pub const SYM_B_GET_CALLBACK: u32 = 1u32 << 5
+/// `Steam_FreeLastCallback` exported.
+pub const SYM_FREE_LAST_CALLBACK: u32 = 1u32 << 6
+/// `Steam_GetAPICallResult` exported.
+pub const SYM_GET_API_CALL_RESULT: u32 = 1u32 << 7
+/// `Steam_BLoggedOn` exported.
+pub const SYM_B_LOGGED_ON: u32 = 1u32 << 8
+/// `Steam_ReleaseThreadLocalMemory` exported.
+pub const SYM_RELEASE_THREAD_MEM: u32 = 1u32 << 9
+/// `SteamAPI_Init` exported.
+pub const SYM_API_INIT: u32 = 1u32 << 10
+/// `SteamAPI_Shutdown` exported.
+pub const SYM_API_SHUTDOWN: u32 = 1u32 << 11
+/// `SteamAPI_IsSteamRunning` exported.
+pub const SYM_API_IS_RUNNING: u32 = 1u32 << 12
+/// `SteamAPI_RunCallbacks` exported.
+pub const SYM_API_RUN_CALLBACKS: u32 = 1u32 << 13
+/// `SteamAPI_GetHSteamUser` exported.
+pub const SYM_API_GET_HSTEAM_USER: u32 = 1u32 << 14
+/// `SteamAPI_GetHSteamPipe` exported.
+pub const SYM_API_GET_HSTEAM_PIPE: u32 = 1u32 << 15
+/// `SteamAPI_ManualDispatch_Init` exported.
+pub const SYM_MANUAL_INIT: u32 = 1u32 << 16
+/// `SteamAPI_ManualDispatch_RunFrame` exported.
+pub const SYM_MANUAL_RUN_FRAME: u32 = 1u32 << 17
+/// `SteamAPI_ManualDispatch_GetNextCallback` exported.
+pub const SYM_MANUAL_GET_NEXT: u32 = 1u32 << 18
+/// `SteamAPI_ManualDispatch_FreeLastCallback` exported.
+pub const SYM_MANUAL_FREE_LAST: u32 = 1u32 << 19
+/// `SteamAPI_ManualDispatch_GetAPICallResult` exported.
+pub const SYM_MANUAL_GET_RESULT: u32 = 1u32 << 20
+
+/// Flat C-ABI service wrapping `native/steam_bridge.c` (`dlopen`/`dlsym`/`dlclose`).
+/// Contains zero `@indirect` operations and invokes zero Blood callbacks.
+pub shareable extern service SteamBridgeSys {
+    fn open_dylib(
+        @ptr path: [u8],
+        path_len: u64,
+        mut out_flags: u32,
+        @ptr mut err_buf: [u8],
+        err_cap: u64,
+        mut out_err_len: u64,
+    ) -> u64 = "aspf_steam_dlopen"
+
+    fn close_dylib(raw_handle: u64) -> i32 = "aspf_steam_dlclose"
+    fn has_symbol(raw_handle: u64, @ptr name: [u8], name_len: u64) -> i32 = "aspf_steam_has_symbol"
+    fn symbol_flags(raw_handle: u64) -> u32 = "aspf_steam_symbol_flags"
+
+    fn connect_pipe(
+        raw_handle: u64,
+        app_id: u32,
+        mut out_pipe: i32,
+        mut out_user: i32,
+    ) -> i32 = "aspf_steam_connect_pipe"
+    fn disconnect_pipe(raw_handle: u64, pipe: i32, user: i32) = "aspf_steam_disconnect_pipe"
+    fn b_logged_on(raw_handle: u64, pipe: i32, user: i32) -> i32 = "aspf_steam_b_logged_on"
+    fn release_thread_memory(raw_handle: u64) = "aspf_steam_release_thread_memory"
+
+    fn api_init(raw_handle: u64, app_id: u32) -> i32 = "aspf_steam_api_init"
+    fn api_shutdown(raw_handle: u64) = "aspf_steam_api_shutdown"
+    fn api_is_running(raw_handle: u64) -> i32 = "aspf_steam_api_is_running"
+    fn api_run_callbacks(raw_handle: u64) = "aspf_steam_api_run_callbacks"
+    fn api_get_hsteam_user(raw_handle: u64) -> i32 = "aspf_steam_api_get_hsteam_user"
+    fn api_get_hsteam_pipe(raw_handle: u64) -> i32 = "aspf_steam_api_get_hsteam_pipe"
+
+    fn manual_init(raw_handle: u64) = "aspf_steam_manual_init"
+    fn manual_run_frame(raw_handle: u64, pipe: i32) = "aspf_steam_manual_run_frame"
+    fn manual_get_next_callback(
+        raw_handle: u64,
+        pipe: i32,
+        mut out_user: i32,
+        mut out_callback_id: i32,
+        @ptr mut out_param: [u8],
+        param_cap: i32,
+        mut out_param_len: i32,
+    ) -> i32 = "aspf_steam_manual_get_next_callback"
+    fn manual_free_last_callback(raw_handle: u64, pipe: i32) = "aspf_steam_manual_free_last_callback"
+    fn manual_get_api_call_result(
+        raw_handle: u64,
+        pipe: i32,
+        api_call: u64,
+        @ptr mut out_buf: [u8],
+        buf_len: i32,
+        expected_cb: i32,
+        mut out_failed: u8,
+    ) -> i32 = "aspf_steam_manual_get_api_call_result"
+}

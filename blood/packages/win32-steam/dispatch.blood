@@ -1,0 +1,398 @@
+/// `steam_api64.dll` export catalog (77 exports matching `db/win32_apis.tsv`),
+/// `DllRegistry` registration, and Win64 ABI dispatch for `win32_steam`.
+///
+/// Arguments `0..4` arrive in `(rcx, rdx, r8, r9)`. Stack argument `k >= 0`
+/// (5th Win64 argument onward) is read from `[rsp + 0x20 + k * 8]` via
+/// unaligned-safe `port_guest_mem` helpers.
+namespace win32_steam
+
+/// Total number of `steam_api64.dll` exports in this catalog.
+pub const EXPORT_COUNT: u64 = 77
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+/// Exact `steam_api64.dll` export names in sorted canonical slot order (`0..77`).
+pub const STEAM_EXPORT_NAMES: [str; 77] = [
+    "SteamAPI_GetHSteamPipe"
+    "SteamAPI_GetHSteamUser"
+    "SteamAPI_GetSteamInstallPath"
+    "SteamAPI_ISteamApps_BIsDlcInstalled"
+    "SteamAPI_ISteamApps_BIsSubscribed"
+    "SteamAPI_ISteamApps_BIsSubscribedApp"
+    "SteamAPI_ISteamApps_GetAvailableGameLanguages"
+    "SteamAPI_ISteamApps_GetCurrentGameLanguage"
+    "SteamAPI_ISteamFriends_GetPersonaName"
+    "SteamAPI_ISteamUser_BLoggedOn"
+    "SteamAPI_ISteamUser_CancelAuthTicket"
+    "SteamAPI_ISteamUser_GetAuthSessionTicket"
+    "SteamAPI_ISteamUser_GetAuthTicketForWebApi"
+    "SteamAPI_ISteamUser_GetSteamID"
+    "SteamAPI_ISteamUtils_GetAppID"
+    "SteamAPI_ISteamUtils_GetIPCountry"
+    "SteamAPI_ISteamUtils_IsOverlayEnabled"
+    "SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck"
+    "SteamAPI_Init"
+    "SteamAPI_InitEx"
+    "SteamAPI_InitFlat"
+    "SteamAPI_InitSafe"
+    "SteamAPI_IsSteamRunning"
+    "SteamAPI_ManualDispatch_FreeLastCallback"
+    "SteamAPI_ManualDispatch_GetAPICallResult"
+    "SteamAPI_ManualDispatch_GetNextCallback"
+    "SteamAPI_ManualDispatch_Init"
+    "SteamAPI_ManualDispatch_RunFrame"
+    "SteamAPI_RegisterCallResult"
+    "SteamAPI_RegisterCallback"
+    "SteamAPI_ReleaseCurrentThreadMemory"
+    "SteamAPI_RestartAppIfNecessary"
+    "SteamAPI_RunCallbacks"
+    "SteamAPI_SetMiniDumpComment"
+    "SteamAPI_Shutdown"
+    "SteamAPI_SteamApps_v008"
+    "SteamAPI_SteamFriends_v017"
+    "SteamAPI_SteamInput_v006"
+    "SteamAPI_SteamRemoteStorage_v016"
+    "SteamAPI_SteamUserStats_v012"
+    "SteamAPI_SteamUser_v021"
+    "SteamAPI_SteamUser_v023"
+    "SteamAPI_SteamUtils_v010"
+    "SteamAPI_UnregisterCallResult"
+    "SteamAPI_UnregisterCallback"
+    "SteamAPI_WriteMiniDump"
+    "SteamAppList"
+    "SteamApps"
+    "SteamClient"
+    "SteamController"
+    "SteamFriends"
+    "SteamHTMLSurface"
+    "SteamHTTP"
+    "SteamInput"
+    "SteamInternal_ContextInit"
+    "SteamInternal_CreateInterface"
+    "SteamInternal_FindOrCreateGameServerInterface"
+    "SteamInternal_FindOrCreateUserInterface"
+    "SteamInventory"
+    "SteamMatchmaking"
+    "SteamMatchmakingServers"
+    "SteamMusic"
+    "SteamMusicRemote"
+    "SteamNetworking"
+    "SteamNetworkingMessages"
+    "SteamNetworkingSockets"
+    "SteamNetworkingUtils"
+    "SteamParentalSettings"
+    "SteamParties"
+    "SteamRemotePlay"
+    "SteamRemoteStorage"
+    "SteamScreenshots"
+    "SteamUGC"
+    "SteamUser"
+    "SteamUserStats"
+    "SteamUtils"
+    "SteamVideo"
+]
+
+/// Metadata for one `steam_api64.dll` export slot.
+@derive(Eq, Show)
+pub struct SteamExportEntry {
+    pub id: u32
+    pub name: str
+}
+
+/// Errors returned by `register_exports_at` on invalid dispatch-band parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Look up the catalog entry for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_entry(id: u32) -> Option<SteamExportEntry> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(SteamExportEntry { id, name: STEAM_EXPORT_NAMES[idx] })
+}
+
+/// Return all 77 catalog entries in canonical slot order.
+pub fn export_entries() -> Vec<SteamExportEntry> {
+    let out: Vec<SteamExportEntry> = Vec.with_capacity(EXPORT_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        out.push(SteamExportEntry { id: i.to_u32(), name: STEAM_EXPORT_NAMES[i] })
+    }
+    out
+}
+
+/// Return the exact symbol name for dense slot `id`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(STEAM_EXPORT_NAMES[idx]) }
+}
+
+/// Look up the dense slot `id` for an exact case-sensitive `steam_api64.dll` symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if STEAM_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE) }
+}
+
+/// True iff `va` is a valid stride-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Decode a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` into its dense slot `id`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic VA relative to `(base, stride)` into its dense slot `id`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// Register all 77 `steam_api64.dll` exports at `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..EXPORT_COUNT {
+        reg.register_export(DLL_NAME, .Name(STEAM_EXPORT_NAMES[i]), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+}
+
+/// Register all 77 `steam_api64.dll` exports at `base + id * stride`, validating
+/// the entire range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(EXPORT_COUNT - 1u64, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        reg.register_export(DLL_NAME, .Name(STEAM_EXPORT_NAMES[i]), .FnPtr(base + i * stride))
+    }
+}
+
+/// Win64 integer/pointer argument frame for one inbound `steam_api64.dll` call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for a `HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+priv fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 {
+                return 0u64
+            }
+            let .Some(off) = (try std.u64.checked_mul(index - 4u64, 8u64)).ok() else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            if !valid_guest_span(va, 8u64) { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
+        }
+    }
+}
+
+priv fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+priv fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+priv fn ret_i32(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Dispatch one `steam_api64.dll` export by dense slot `id` (`0..EXPORT_COUNT`).
+pub fn dispatch_by_id(
+    mut st: SteamState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
+    if id.to_u64() >= EXPORT_COUNT {
+        return .None
+    }
+    let rax: u64 = match id {
+        0u32 => ret_i32(st.steam_api_get_hsteam_pipe())
+        1u32 => ret_i32(st.steam_api_get_hsteam_user())
+        2u32 => st.steam_api_get_steam_install_path()
+        3u32 => 0u64 // SteamAPI_ISteamApps_BIsDlcInstalled
+        4u32 => 0u64 // SteamAPI_ISteamApps_BIsSubscribed
+        5u32 => 0u64 // SteamAPI_ISteamApps_BIsSubscribedApp
+        6u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamApps_GetAvailableGameLanguages
+        7u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamApps_GetCurrentGameLanguage
+        8u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamFriends_GetPersonaName
+        9u32 => st.steam_api_user_logged_on().to_u64()
+        10u32 => 0u64 // SteamAPI_ISteamUser_CancelAuthTicket (void)
+        11u32 => SteamState.steam_api_user_get_auth_session_ticket(args.arg(3u64)).to_u64()
+        12u32 => K_H_AUTH_TICKET_INVALID.to_u64() // SteamAPI_ISteamUser_GetAuthTicketForWebApi
+        13u32 => 0u64 // SteamAPI_ISteamUser_GetSteamID (never fabricate)
+        14u32 => st.steam_api_utils_get_app_id().to_u64()
+        15u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamUtils_GetIPCountry
+        16u32 => 0u64 // SteamAPI_ISteamUtils_IsOverlayEnabled
+        17u32 => 0u64 // SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck
+        18u32 => st.steam_api_init().to_u64()
+        19u32 => ret_i32(st.steam_api_init_flat(args.arg(0u64))) // SteamAPI_InitEx
+        20u32 => ret_i32(st.steam_api_init_flat(args.arg(0u64))) // SteamAPI_InitFlat
+        21u32 => st.steam_api_init_safe().to_u64()
+        22u32 => st.steam_api_is_steam_running().to_u64()
+        23u32 => {
+            st.steam_api_manual_dispatch_free_last_callback(args.i32(0u64))
+            0u64
+        }
+        24u32 => st.steam_api_manual_dispatch_get_api_call_result(
+            args.i32(0u64),
+            args.arg(1u64),
+            args.arg(2u64),
+            args.i32(3u64),
+            args.i32(4u64),
+            args.arg(5u64),
+        ).to_u64()
+        25u32 => st.steam_api_manual_dispatch_get_next_callback(
+            args.i32(0u64),
+            args.arg(1u64),
+        ).to_u64()
+        26u32 => {
+            st.steam_api_manual_dispatch_init()
+            0u64
+        }
+        27u32 => {
+            st.steam_api_manual_dispatch_run_frame(args.i32(0u64))
+            0u64
+        }
+        28u32 => {
+            st.steam_api_register_call_result(args.arg(0u64), args.arg(1u64))
+            0u64
+        }
+        29u32 => {
+            st.steam_api_register_callback(args.arg(0u64), args.i32(1u64))
+            0u64
+        }
+        30u32 => {
+            st.steam_api_release_current_thread_memory()
+            0u64
+        }
+        31u32 => st.steam_api_restart_app_if_necessary(args.u32(0u64)).to_u64()
+        32u32 => {
+            st.steam_api_run_callbacks()
+            0u64
+        }
+        33u32 => 0u64 // SteamAPI_SetMiniDumpComment (void)
+        34u32 => {
+            st.steam_api_shutdown()
+            0u64
+        }
+        43u32 => {
+            st.steam_api_unregister_call_result(args.arg(0u64), args.arg(1u64))
+            0u64
+        }
+        44u32 => {
+            st.steam_api_unregister_callback(args.arg(0u64))
+            0u64
+        }
+        45u32 => 0u64 // SteamAPI_WriteMiniDump (void)
+        54u32 => st.steam_internal_context_init(args.arg(0u64))
+        // Slots 35..=42, 46..=53, 55..=76: versioned & classic interface accessors
+        // plus SteamInternal_{Create,FindOrCreate*}Interface -> NULL (0) when
+        // uninitialized or without a Win64 C++ vtable bridge.
+        _ => 0u64
+    }
+    .Some(rax)
+}
+
+/// Dispatch a `steam_api64.dll` export by its default `DISPATCH_BASE` synthetic VA.
+pub fn dispatch_va(
+    mut st: SteamState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, rcx, rdx, r8, r9, rsp)
+}
+
+/// Dispatch a `steam_api64.dll` export relative to `(base, stride)`.
+pub fn dispatch_va_at(
+    mut st: SteamState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id(mut st, id, args)
+}
+
+/// Dispatch a `steam_api64.dll` export by exact case-sensitive name.
+pub fn dispatch_by_name(
+    mut st: SteamState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id(mut st, id, args)
+}
