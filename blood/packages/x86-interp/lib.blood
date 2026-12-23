@@ -1,11 +1,13 @@
 /// `x86_interp`: x86-64 interpreter covering scalar integer, atomics, strings,
-/// scalar SSE2, and (via `x86_x87_sse`) architectural x87 FPU and packed 128-bit
-/// SSE/SSE2/SSE3/SSSE3/SSE4.1 over `x86_ir`, `x86_cpu`, `win32_abi_core`, and
+/// scalar SSE2, (via `x86_x87_sse`) architectural x87 FPU and packed 128-bit
+/// SSE/SSE2/SSE3/SSSE3/SSE4.1, and (via `x86_avx`) AVX/AVX2, FMA3, F16C, BMI1/2,
+/// SSE4.2, AES-NI, and PCLMULQDQ over `x86_ir`, `x86_cpu`, `win32_abi_core`, and
 /// `port_guest_mem`.
 ///
 /// All guest memory reads, writes, fences, and atomics go through `port_guest_mem`'s
 /// `align 1` `memcpy` and atomic helpers (zero `Ptr.read` / `MutPtr.write`).
-/// Deferred ISA families (AVX/AVX2/AVX-512, MMX, SSE4.2) return `Unimplemented` cleanly.
+/// Deferred ISA families (AVX-512/EVEX, MMX, unsupported VEX/scalar forms) return
+/// `Unimplemented` cleanly.
 /// x87 instructions run via `step_with_x87` / `step_detail_with_x87`, or via
 /// `cpu.jx.x87_state` when non-zero; when `cpu.jx.x87_state == 0`, `step` / `step_with`
 /// report `Unimplemented` rather than silently discarding x87 register updates.
@@ -90,7 +92,8 @@ pub enum StepStop {
     DivideByZero { rip: u64 }
     /// `div` or `idiv` quotient overflow (`STATUS_INTEGER_OVERFLOW`, `0xC000_0095`).
     DivideOverflow { rip: u64 }
-    /// Legacy aligned 128-bit SSE memory operand not 16-byte aligned (`#GP(0)` ->
+    /// Aligned SSE/SSE4.2/AES-NI/PCLMULQDQ (16-byte) or aligned AVX
+    /// (`vmovaps`/`vmovapd`/`vmovdqa`, 16/32-byte) memory operand misaligned (`#GP(0)` ->
     /// `STATUS_ACCESS_VIOLATION`, `0xC000_0005` on Windows x64).
     GeneralProtection { rip: u64 }
     StepLimit
@@ -339,6 +342,9 @@ priv fn step_core_detail(
             return .Some(.GeneralProtection { rip: cur_ip })
         }
         .Unhandled => {}
+    }
+    if exec_avx_detail(mut cpu, insn, cur_ip, next_ip, ctx)? is .Some(stop) {
+        return .Some(stop)
     }
     .None
 }

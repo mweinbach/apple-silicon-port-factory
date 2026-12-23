@@ -277,6 +277,70 @@ priv enum FetchDecodeErr {
     Decode(x86_decode_mini.DecodeError)
 }
 
+priv fn ext_mnemonic_opcodes(mn: x86_decode_ext.ExtMnemonic) -> (u8, u8) {
+    match mn {
+        .Fcom2 => (0xDCu8, 0xD0u8)
+        .Fcomp3 => (0xDCu8, 0xD8u8)
+        .Fcomp5 => (0xDEu8, 0xD0u8)
+        .Fxch4 => (0xDDu8, 0xC8u8)
+        .Fxch7 => (0xDFu8, 0xC8u8)
+        .Fstp8 => (0xDFu8, 0xD0u8)
+        .Fstp9 => (0xDFu8, 0xD8u8)
+    }
+}
+
+priv fn vex_error_tag(reason: x86_decode_ext.VexError) -> u8 {
+    match reason {
+        .RexBeforeVex => 1u8
+        .MandatoryPrefixBeforeVex => 2u8
+        .LockBeforeVex => 3u8
+        .InvalidMap => 4u8
+        .InvalidVvvv => 5u8
+        .InvalidVectorLength => 6u8
+        .InvalidW => 7u8
+    }
+}
+
+priv fn find_vex_lead(bytes: [u8]) -> u8 {
+    for b in bytes {
+        if b == 0xC4u8 || b == 0xC5u8 {
+            return b
+        }
+    }
+    0xC4u8
+}
+
+/// Convert `x86_decode_ext.DecodeError` into the backwards-compatible
+/// `x86_decode_mini.DecodeError` exposed by `ExecError`, `ExecStop`, and `JitBurstOutcome`.
+priv fn map_ext_decode_err(
+    err: x86_decode_ext.DecodeError,
+    bytes: [u8],
+) -> x86_decode_mini.DecodeError {
+    match err {
+        .Empty => .Empty
+        .Truncated { rip, need, have } => .Truncated { rip, need, have }
+        .TooLong { rip } => .TooLong { rip }
+        .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f } => {
+            .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f }
+        }
+        .UnsupportedMnemonic { rip, mnemonic } => {
+            let (opcode, opcode2) = ext_mnemonic_opcodes(mnemonic)
+            .UnsupportedOpcode { rip, prefix: 0u8, opcode, opcode2, has_0f: false }
+        }
+        .InvalidModRm { rip } => .InvalidModRm { rip }
+        .InvalidLock { rip } => .InvalidLock { rip }
+        .InvalidVex { rip, reason } => {
+            .UnsupportedOpcode {
+                rip
+                prefix: 0u8
+                opcode: find_vex_lead(bytes)
+                opcode2: vex_error_tag(reason)
+                has_0f: false
+            }
+        }
+    }
+}
+
 priv fn fetch_and_decode_guest(
     rip: u64,
     page_sz: u64,
@@ -284,7 +348,7 @@ priv fn fetch_and_decode_guest(
     if rip == 0u64 {
         fail .NullRip
     }
-    let max_len = x86_decode_mini.MAX_INSN_LEN
+    let max_len = x86_decode_ext.MAX_INSN_LEN
     let remain_addr = (std.u64.MAX - rip)
     let limit = if remain_addr < max_len - 1u64 { remain_addr + 1u64 } else { max_len }
     let ps = if page_sz == 0u64 || !port_bytes.is_aligned_u64(page_sz, page_sz) { 4096u64 } else { page_sz }
@@ -293,56 +357,35 @@ priv fn fetch_and_decode_guest(
 
     let buf: [u8; 15] = [0u8; 15]
     port_guest_mem.GuestMemSys.read_into(rip, mut buf, first_len)
-    let first_res = try x86_decode_mini.decode(buf[0u64..first_len], rip)
-    match move first_res {
-        .Ok(ins) => return ins
-        .Err(err) => {
-            if err is .Truncated { need, .. } {
-                let want = need.to_u64()
-                if want > first_len && want <= limit {
-                    // Only cross the page boundary when the instruction genuinely spans it.
-                    let extra = want - first_len
-                    let tail: [u8; 15] = [0u8; 15]
-                    port_guest_mem.GuestMemSys.read_into(rip + first_len, mut tail, extra)
-                    let i: u64 = 0u64
-                    while i < extra {
-                        buf[first_len + i] = tail[i]
-                        i += 1u64
-                    }
-                    // Retry up to `limit` in case a second truncation needs another byte (e.g. disp + imm).
-                    let filled = want
-                    loop {
-                        match move (try x86_decode_mini.decode(buf[0u64..filled], rip)) {
-                            .Ok(ins2) => return ins2
-                            .Err(err2) => {
-                                if err2 is .Truncated { need: need2, .. } {
-                                    let want2 = need2.to_u64()
-                                    if want2 > filled && want2 <= limit {
-                                        let more = want2 - filled
-                                        let tail2: [u8; 15] = [0u8; 15]
-                                        port_guest_mem.GuestMemSys.read_into(rip + filled, mut tail2, more)
-                                        let j: u64 = 0u64
-                                        while j < more {
-                                            buf[filled + j] = tail2[j]
-                                            j += 1u64
-                                        }
-                                        filled = want2
-                                        continue
-                                    }
-                                }
-                                fail .Decode(err2)
-                            }
+    let filled = first_len
+    loop {
+        match move x86_decode_ext.decode_ir(buf[0u64..filled], rip) {
+            .Ok(ins) => return ins
+            .Err(err) => {
+                if err is .Truncated { need, .. } {
+                    let want = need.to_u64()
+                    if want > filled && want <= limit {
+                        // Only cross the page boundary when the instruction genuinely spans it.
+                        let more = want - filled
+                        let tail: [u8; 15] = [0u8; 15]
+                        port_guest_mem.GuestMemSys.read_into(rip + filled, mut tail, more)
+                        let j: u64 = 0u64
+                        while j < more {
+                            buf[filled + j] = tail[j]
+                            j += 1u64
                         }
+                        filled = want
+                        continue
                     }
                 }
+                fail .Decode(map_ext_decode_err(err, buf[0u64..filled]))
             }
-            fail .Decode(err)
         }
     }
 }
 
 /// Fetch and decode the guest instruction at `rip`, returning a cached copy on hit
-/// or decoding via `x86_decode_mini.decode` (without crossing the current page
+/// or decoding via `x86_decode_ext.decode_ir` (without crossing the current page
 /// boundary unless the instruction actually spans it) on miss.
 pub fn DecodeCache.decode_guest(
     mut cache: DecodeCache,

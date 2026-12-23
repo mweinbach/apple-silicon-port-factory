@@ -1,10 +1,14 @@
-/// Legacy scalar SSE2 execution and delegation to `x86_x87_sse` for x87 FPU and
-/// packed 128-bit SSE/SSE2/SSE3/SSSE3/SSE4.1 instructions.
+/// Legacy scalar SSE2 execution, delegation to `x86_x87_sse` for x87 FPU and
+/// packed 128-bit SSE/SSE2/SSE3/SSSE3/SSE4.1, and delegation to `x86_avx` for
+/// AVX/AVX2, FMA3, F16C, BMI1/2, SSE4.2, AES-NI, and PCLMULQDQ instructions.
 ///
 /// Reuses `x86_x87_sse`'s single-rounded `MXCSR` (`DAZ`/`FTZ`/`RC`) scalar FP kernels
-/// and strict 16-byte `#GP` alignment enforcement on legacy aligned 128-bit memory
-/// operands (without mutating host `FPCR`). VEX/EVEX and `YMM`/`ZMM`/`XMM16..31`
-/// encodings return `.Unhandled` so stepping reports `Unimplemented`.
+/// and strict alignment enforcement on legacy 128-bit SSE/SSE4.2/AES-NI/PCLMULQDQ
+/// memory operands (16-byte) and aligned VEX moves (`vmovaps`/`vmovapd`/`vmovdqa`,
+/// 16/32-byte), without mutating host `FPCR`. `exec_sse_detail` returns `.Unhandled`
+/// for VEX/EVEX and `YMM`/`ZMM`/`XMM16..31` so `step_core_detail` forwards supported
+/// AVX/BMI/SSE4.2/AES-NI/PCLMULQDQ ops to `exec_avx_detail` and reports `Unimplemented`
+/// for EVEX/`ZMM`/`XMM16..31` or unsupported encodings.
 namespace x86_interp
 
 priv const F32_QNAN_BIT: u32 = 0x0040_0000u32
@@ -530,6 +534,45 @@ priv fn exec_sse_detail(
         fs_base: ctx.fs_base
     }
     map_ext_result(x86_x87_sse.step_sse_vec_with(mut cpu, insn, cfg))?
+}
+
+/// Delegate mnemonics supported by `x86_avx` (AVX/AVX2, FMA3, F16C, BMI1/2, `movbe`,
+/// SSE4.2, AES-NI, and PCLMULQDQ) after native integer, string, and legacy SSE dispatch
+/// (preserving existing `x86_interp` behavior for `tzcnt`/`lzcnt`/`popcnt` and the 7
+/// `x86_jit`-compatibility legacy bitwise ops).
+priv fn exec_avx_detail(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if insn.is_evex() || !x86_avx.AvxOp.is_supported(insn.mnemonic) {
+        return .None
+    }
+    let cfg = x86_avx.AvxConfig {
+        check_alignment: true
+        tso: ctx.tso
+        gs_base: ctx.gs_base
+        fs_base: ctx.fs_base
+    }
+    match x86_avx.step_avx_with(mut cpu, insn, cfg) {
+        .Handled => {
+            cpu.rip = next_ip
+            .Some(.Step)
+        }
+        .Unimplemented => .None
+        .Fault(.Alignment) => {
+            cpu.rip = cur_ip
+            .Some(.GeneralProtection { rip: cur_ip })
+        }
+        .Fault(.InvalidOpcode) => {
+            cpu.rip = cur_ip
+            .Some(.Ud2 { rip: cur_ip })
+        }
+        .Fault(.NullAddress) => fail .NullAddress
+        .Fault(.MemoryFault) => fail .Fault
+    }
 }
 
 /// Dispatch legacy scalar and packed 128-bit SSE/SSE2/SSE3/SSSE3/SSE4.1 instructions.

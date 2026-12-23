@@ -361,3 +361,134 @@ test "div and idiv distinguish divide by zero 0xC0000094 from overflow 0xC000009
             == .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
     }
 }
+
+priv fn mk4(
+    mn: x86_ir.Mnemonic,
+    o0: x86_ir.Operand,
+    o1: x86_ir.Operand,
+    o2: x86_ir.Operand,
+    o3: x86_ir.Operand,
+) -> x86_ir.DecodedInsn {
+    let ins = mk_insn(TEST_BASE_IP, 5u8, mn, 4u8, o0, o1, o2)
+    ins.ops[3] = o3
+    ins
+}
+
+test "avx avx2 fma3 f16c bmi sse42 aes pclmul wiring and fault mapping" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+        cpu.write_gpr(.RDI, base)
+
+        // 256-bit `vaddps` permits unaligned memory operands (+1 and +16).
+        let (a_lo, a_hi) = pack_f32x4(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+        let (a_hi0, a_hi1) = pack_f32x4(5.0f32, 6.0f32, 7.0f32, 8.0f32)
+        let (b_lo, b_hi) = pack_f32x4(0.5f32, -0.5f32, 1.5f32, -1.5f32)
+        let (b_hi0, b_hi1) = pack_f32x4(2.5f32, -2.5f32, 3.5f32, -3.5f32)
+        cpu.write_vec(1u8, .Vex256, a_lo, a_hi, a_hi0, a_hi1)
+        let unaligned_off = 0x11u64
+        port_guest_mem.wr_u64(base + unaligned_off + 0u64, b_lo)?
+        port_guest_mem.wr_u64(base + unaligned_off + 8u64, b_hi)?
+        port_guest_mem.wr_u64(base + unaligned_off + 16u64, b_hi0)?
+        port_guest_mem.wr_u64(base + unaligned_off + 24u64, b_hi1)?
+        let vadd = with_flag(mk3(.Vaddps, op_r(.YMM0), op_r(.YMM1), op_mbd(.RDI, unaligned_off.cast_signed(), 32u8)), x86_ir.InsnFlags.VEX)
+        assert step_detail(mut cpu, vadd, ctx)? == .Step
+        let (e_lo, e_hi) = pack_f32x4(1.5f32, 1.5f32, 4.5f32, 2.5f32)
+        let (e_hi0, e_hi1) = pack_f32x4(7.5f32, 3.5f32, 10.5f32, 4.5f32)
+        assert cpu.ymm_get(0u8) == (e_lo, e_hi, e_hi0, e_hi1)
+
+        // VEX-128 `vpaddd` zeroes `ymm0_hi` while leaving `ymm1_hi` intact; `vzeroupper` clears all.
+        let vp128 = with_flag(mk3(.Vpaddd, op_r(.XMM0), op_r(.XMM0), op_r(.XMM0)), x86_ir.InsnFlags.VEX)
+        assert step_detail(mut cpu, vp128, ctx)? == .Step
+        assert cpu.ymm_hi_get(0u8) == (0u64, 0u64)
+        assert cpu.ymm_hi_get(1u8) == (a_hi0, a_hi1)
+        let saved_x1 = cpu.xmm_get(1u8)
+        assert step_detail(mut cpu, with_flag(mk0(.Vzeroupper), x86_ir.InsnFlags.VEX), ctx)? == .Step
+        assert cpu.ymm_hi_get(1u8) == (0u64, 0u64)
+        assert cpu.xmm_get(1u8) == saved_x1
+        assert cpu.jx.ymm_dirty == 0u16
+
+        // `vmovaps`/`vmovapd`/`vmovdqa` enforce 32-byte alignment for YMM (+16 faults!) and 16-byte for XMM (+8 faults!).
+        cpu.write_vec(2u8, .Vex256, 11u64, 22u64, 33u64, 44u64)
+        for mn in [x86_ir.Mnemonic.Vmovaps, .Vmovapd, .Vmovdqa] {
+            let bad32 = with_flag(mk2(mn, op_r(.YMM2), op_mbd(.RDI, 0x10i64, 32u8)), x86_ir.InsnFlags.VEX)
+            let st32 = step_detail(mut cpu, bad32, ctx)?
+            assert st32 == .GeneralProtection { rip: TEST_BASE_IP }
+            assert st32.exception_status() == .Some(win32_abi_core.STATUS_ACCESS_VIOLATION)
+            assert st32.to_interp_stop().is_none()
+            assert (try step(mut cpu, bad32, ctx)) == .Err(.Fault)
+            assert cpu.rip == TEST_BASE_IP
+            assert cpu.ymm_get(2u8) == (11u64, 22u64, 33u64, 44u64)
+
+            let bad16 = with_flag(mk2(mn, op_r(.XMM2), op_mbd(.RDI, 0x08i64, 16u8)), x86_ir.InsnFlags.VEX)
+            assert step_detail(mut cpu, bad16, ctx)? == .GeneralProtection { rip: TEST_BASE_IP }
+            assert cpu.ymm_get(2u8) == (11u64, 22u64, 33u64, 44u64)
+
+            let ok16 = with_flag(mk2(mn, op_r(.XMM3), op_mbd(.RDI, 0x10i64, 16u8)), x86_ir.InsnFlags.VEX)
+            assert step_detail(mut cpu, ok16, ctx)? == .Step
+        }
+
+        // Legacy 16-byte misaligned `aesenc`, `pclmulqdq`, `pcmpgtq`, `pcmpistri` raise `GeneralProtection`.
+        cpu.write_vec(4u8, .Vex256, 0x1111u64, 0x2222u64, 0x3333u64, 0x4444u64)
+        for mn in [x86_ir.Mnemonic.Aesenc, .Pcmpgtq] {
+            let ins = mk2(mn, op_r(.XMM4), op_mbd(.RDI, 0x04i64, 16u8))
+            assert step_detail(mut cpu, ins, ctx)? == .GeneralProtection { rip: TEST_BASE_IP }
+            assert cpu.ymm_get(4u8) == (0x1111u64, 0x2222u64, 0x3333u64, 0x4444u64)
+        }
+        for mn in [x86_ir.Mnemonic.Pclmulqdq, .Pcmpistri] {
+            let ins = mk3(mn, op_r(.XMM4), op_mbd(.RDI, 0x08i64, 16u8), op_i8(0u8))
+            assert step_detail(mut cpu, ins, ctx)? == .GeneralProtection { rip: TEST_BASE_IP }
+            assert cpu.ymm_get(4u8) == (0x1111u64, 0x2222u64, 0x3333u64, 0x4444u64)
+        }
+
+        // Legacy `pclmulqdq` preserves `ymm_hi`; VEX `vpclmulqdq` zeroes `ymm_hi`.
+        cpu.write_vec(5u8, .Vex256, 0x6374_6F72_5D53_475Du64, 0x7B5B_5465_7374_5665u64, 0x7777u64, 0x8888u64)
+        cpu.xmm_set(6u8, 0x5B47_7565_726F_6E5Du64, 0x4869_2853_6861_7929u64)
+        assert step_detail(mut cpu, mk3(.Pclmulqdq, op_r(.XMM5), op_r(.XMM6), op_i8(0u8)), ctx)? == .Step
+        assert cpu.ymm_get(5u8) == (0x9296_33D5_D36F_0451u64, 0x1D4D_84C8_5C34_40C0u64, 0x7777u64, 0x8888u64)
+        cpu.write_vec(7u8, .Vex256, 0u64, 0u64, 0x9999u64, 0xAAAAu64)
+        cpu.xmm_set(5u8, 0x6374_6F72_5D53_475Du64, 0x7B5B_5465_7374_5665u64)
+        assert step_detail(mut cpu, with_flag(mk4(.Vpclmulqdq, op_r(.XMM7), op_r(.XMM5), op_r(.XMM6), op_i8(0u8)), x86_ir.InsnFlags.VEX), ctx)? == .Step
+        assert cpu.ymm_get(7u8) == (0x9296_33D5_D36F_0451u64, 0x1D4D_84C8_5C34_40C0u64, 0u64, 0u64)
+
+        // FMA3 single-rounding `vfmadd213sd`: (1 + 2^-52)^2 - (1 + 2^-51) = 2^-104.
+        cpu.write_vec(0u8, .Vex256, 0x3FF0_0000_0000_0001u64, 0xABCDu64, 0xDEADu64, 0xBEEFu64)
+        cpu.xmm_set(1u8, 0x3FF0_0000_0000_0001u64, 0u64)
+        cpu.xmm_set(2u8, 0xBFF0_0000_0000_0002u64, 0u64)
+        assert step_detail(mut cpu, with_flag(mk3(.Vfmadd213sd, op_r(.XMM0), op_r(.XMM1), op_r(.XMM2)), x86_ir.InsnFlags.VEX), ctx)? == .Step
+        assert cpu.ymm_get(0u8) == (0x3970_0000_0000_0000u64, 0xABCDu64, 0u64, 0u64)
+
+        // BMI1/BMI2 + `movbe` + `GS:` segment forwarding into `x86_avx`.
+        cpu.write_gpr(.RCX, 0x1234_5678u64)
+        cpu.write_gpr(.RDX, 0x0F0F_00FF_AA55_00F0u64)
+        assert step_detail(mut cpu, with_flag(mk3(.Pdep, op_r(.RAX), op_r(.RCX), op_r(.RDX)), x86_ir.InsnFlags.VEX), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x0203_0045_2815_0080u64
+        assert step_detail(mut cpu, with_flag(mk3(.Pext, op_r(.RBX), op_r(.RAX), op_r(.RDX)), x86_ir.InsnFlags.VEX), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 0x0234_5678u64
+        port_guest_mem.wr_u64(base + 0x80u64, 0x0102_0304_0506_0708u64)?
+        let gs_ctx = InterpCtx.with_segments(base, 0u64)
+        assert step_detail(mut cpu, mk2(.Movbe, op_r(.R8), op_segd(.GS, 0x80i64, 8u8)), gs_ctx)? == .Step
+        assert cpu.read_gpr(.R8) == 0x0807_0605_0403_0201u64
+
+        // `AvxFault.InvalidOpcode` (aliasing `vgatherdps` dest == mask) maps to `.Ud2` (`STATUS_ILLEGAL_INSTRUCTION`).
+        let bad_gather = with_flag(
+            mk3(.Vgatherdps, op_r(.XMM0), op_mbisd(.RDI, .XMM1, 4u8, 0i64, .None, 4u8), op_r(.XMM0)),
+            x86_ir.InsnFlags.VEX,
+        )
+        let ud = step_detail(mut cpu, bad_gather, ctx)?
+        assert ud == .Ud2 { rip: TEST_BASE_IP }
+        assert ud.exception_status() == .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+        assert step(mut cpu, bad_gather, ctx)? == .Ud2 { rip: TEST_BASE_IP }
+
+        // `AvxFault.NullAddress` maps to `MemError.NullAddress`.
+        cpu.write_gpr(.RDI, 0u64)
+        assert (try step_detail(mut cpu, with_flag(mk2(.Vmovdqu, op_r(.YMM0), op_mb(.RDI, 32u8)), x86_ir.InsnFlags.VEX), ctx))
+            == .Err(.NullAddress)
+
+        // EVEX-flagged AVX mnemonic still reports `Unimplemented` honestly.
+        let evex_vadd = with_flag(mk3(.Vaddps, op_r(.YMM0), op_r(.YMM1), op_r(.YMM2)), x86_ir.InsnFlags.EVEX)
+        assert step_detail(mut cpu, evex_vadd, ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Vaddps }
+    }
+}
