@@ -1,0 +1,951 @@
+/// Read-only Steam library folder, `appmanifest_*.acf`, launch-candidate, and
+/// starter `GameManifest` discovery over `std.sys.Fs` and `std.sys.Env`.
+///
+/// Never spawns subprocesses, never opens network sockets, never reads account
+/// credentials or tokens, and skips symlinks and path-traversal segments cleanly
+/// while recording per-file warnings.
+namespace factory_store.steam
+
+/// Steam `AppState.StateFlags` bit indicating the application is fully installed.
+pub const STATE_FULLY_INSTALLED: u32 = 4u32
+
+priv const MAX_WALK_DEPTH: u64 = 16
+priv const MAX_WALK_ENTRIES: u64 = 65_536
+priv const PE_FAST_PROBE_BYTES: u64 = 4096
+priv const PE_DOS_HEADER_LEN: u64 = 64
+priv const PE_NT_PREFIX_LEN: u64 = 26
+priv const PE_MAX_LFANEW: u64 = 16 * 1024 * 1024
+priv const MAX_STEAM_APPID_TXT_BYTES: u64 = 64
+
+/// One library folder entry parsed from `libraryfolders.vdf`.
+@derive(Eq, Show)
+pub struct LibraryFolder {
+    pub path: str
+    pub label: str
+    pub contentid: str
+    pub totalsize: u64
+    /// Installed `(app_id, size_on_disk_bytes)` pairs listed under `"apps"`.
+    pub apps: Vec<(u32, u64)>
+    pub index: u32 = 0u32
+}
+
+/// One depot entry parsed from `AppState.InstalledDepots` in an `.acf` manifest.
+@derive(Copy, Eq, Show)
+pub struct InstalledDepot {
+    pub depot_id: u32
+    pub manifest: u64
+    pub size: u64
+}
+
+/// Parsed Steam `appmanifest_<appid>.acf` record.
+@derive(Eq, Show)
+pub struct AppManifest {
+    pub app_id: u32
+    pub name: str
+    pub install_dir: str
+    pub state_flags: u32
+    pub size_on_disk: u64
+    pub build_id: u64
+    pub last_updated: u64
+    pub last_played: u64
+    pub installed_depots: Vec<InstalledDepot>
+}
+
+/// True when `StateFlags` has bit 2 (`STATE_FULLY_INSTALLED = 4`) set.
+pub fn AppManifest.is_fully_installed(m: AppManifest) -> bool {
+    (m.state_flags & STATE_FULLY_INSTALLED) != 0u32
+}
+
+/// An installed Steam application discovered on disk.
+@derive(Eq, Show)
+pub struct InstalledSteamApp {
+    pub manifest: AppManifest
+    pub manifest_path: str
+    pub steamapps_dir: str
+    pub install_path: str
+    pub install_dir_exists: bool
+}
+
+/// Full output of read-only Steam library discovery, including non-fatal warnings.
+@derive(Eq, Show)
+pub struct SteamDiscoveryReport {
+    pub library_folders: Vec<str>
+    pub apps: Vec<InstalledSteamApp>
+    pub warnings: Vec<factory_store.DiscoveryWarning>
+}
+
+/// Detailed PE32+ executable candidate discovered inside an install directory.
+@derive(Eq, Show)
+pub struct LaunchCandidate {
+    /// Forward-slash path relative to `install_path`.
+    pub rel_path: str
+    pub size_bytes: u64
+    pub is_top_level: bool
+    pub is_shipping: bool
+    pub is_launcher: bool
+}
+
+/// Validate a Steam `installdir` value (must be a single safe directory name;
+/// rejects empty, whitespace-only, `.`, `..`, `/`, `\`, NUL, control bytes, and drive prefixes).
+pub fn validate_install_dir(name: str) fails { factory_store.StoreError } {
+    factory_store.validate_single_dir_name(name)?
+}
+
+priv fn parse_folder_apps(apps_val: factory_store.vdf_text.VdfValue) -> Vec<(u32, u64)> fails { factory_store.StoreError } {
+    let .Some(entries) = apps_val.as_map() else {
+        fail .TypeMismatch { field: "libraryfolders.apps", expected: "object" }
+    }
+    let apps: Vec<(u32, u64)> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let .Some(app_id) = factory_store.parse_u32_strict(entry.key) else {
+            fail .InvalidInteger {
+                field: "libraryfolders.apps.${entry.key}",
+                value: entry.key.clone(),
+                reason: "expected unsigned 32-bit Steam AppID",
+            }
+        }
+        let .Some(size_str) = entry.value.as_str() else {
+            fail .TypeMismatch {
+                field: "libraryfolders.apps.${entry.key}",
+                expected: "string",
+            }
+        }
+        let .Some(size_bytes) = factory_store.parse_u64_strict(size_str) else {
+            fail .InvalidInteger {
+                field: "libraryfolders.apps.${entry.key}",
+                value: size_str.to_owned(),
+                reason: "expected unsigned 64-bit byte size",
+            }
+        }
+        apps.push((app_id, size_bytes))
+    }
+    apps
+}
+
+/// Parse a Steam `libraryfolders.vdf` text document (supports both modern object
+/// entries and legacy string-path entries).
+pub fn parse_library_folders(vdf: str) -> Vec<LibraryFolder> fails { factory_store.StoreError } {
+    let doc = factory_store.vdf_text.parse(vdf)?
+    let root = doc.require_map("libraryfolders", "libraryfolders")?
+    let .Some(entries) = root.as_map() else {
+        fail .TypeMismatch { field: "libraryfolders", expected: "object" }
+    }
+    let out: Vec<LibraryFolder> = []
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        // Steam emits non-numeric metadata keys such as `contentstatsid` alongside folder slots.
+        if !port_manifest.is_ascii_digits(entry.key) {
+            continue
+        }
+        let .Some(index) = factory_store.parse_u32_strict(entry.key) else {
+            fail .InvalidInteger {
+                field: "libraryfolders.${entry.key}",
+                value: entry.key.clone(),
+                reason: "library folder index overflows u32",
+            }
+        }
+        let prefix = "libraryfolders.${entry.key}"
+        match entry.value {
+            .Str { value: raw_path } => {
+                if raw_path.is_empty() || factory_store.contains_nul(raw_path) || factory_store.has_ascii_control(raw_path) {
+                    fail .InvalidPath { path: raw_path.clone(), reason: "library folder path is empty or contains control bytes" }
+                }
+                out.push(LibraryFolder {
+                    path: raw_path.clone(),
+                    label: "",
+                    contentid: "",
+                    totalsize: 0u64,
+                    apps: [],
+                    index,
+                })
+            }
+            .Map { .. } => {
+                let raw_path = entry.value.require_str("path", "$prefix.path")?
+                if raw_path.is_empty() || factory_store.contains_nul(raw_path) || factory_store.has_ascii_control(raw_path) {
+                    fail .InvalidPath { path: raw_path, reason: "library folder path is empty or contains control bytes" }
+                }
+                let label = entry.value.optional_str("label", "$prefix.label")? ?? ""
+                let contentid = entry.value.optional_str("contentid", "$prefix.contentid")? ?? ""
+                let totalsize = entry.value.optional_u64("totalsize", "$prefix.totalsize")? ?? 0u64
+                let apps: Vec<(u32, u64)> = if entry.value.get("apps") is .Some(apps_val) {
+                    parse_folder_apps(apps_val)?
+                } else {
+                    []
+                }
+                out.push(LibraryFolder { path: raw_path, label, contentid, totalsize, apps, index })
+            }
+        }
+    }
+    out
+}
+
+/// Read and parse a `libraryfolders.vdf` file from disk without following a trailing symlink.
+pub fn parse_library_folders_file(path: str) -> Vec<LibraryFolder> needs { std.sys.Fs } fails { factory_store.StoreError } {
+    let text = factory_store.read_text_bounded_nofollow(path, factory_store.MAX_MANIFEST_BYTES)?
+    parse_library_folders(text)?
+}
+
+priv fn parse_installed_depots(depots_val: factory_store.vdf_text.VdfValue) -> Vec<InstalledDepot> fails { factory_store.StoreError } {
+    let .Some(entries) = depots_val.as_map() else {
+        fail .TypeMismatch { field: "AppState.InstalledDepots", expected: "object" }
+    }
+    let out: Vec<InstalledDepot> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let .Some(depot_id) = factory_store.parse_u32_strict(entry.key) else {
+            fail .InvalidInteger {
+                field: "AppState.InstalledDepots.${entry.key}",
+                value: entry.key.clone(),
+                reason: "expected unsigned 32-bit depot ID",
+            }
+        }
+        if !entry.value.is_map() {
+            fail .TypeMismatch {
+                field: "AppState.InstalledDepots.${entry.key}",
+                expected: "object",
+            }
+        }
+        let prefix = "AppState.InstalledDepots.${entry.key}"
+        let manifest = entry.value.optional_u64("manifest", "$prefix.manifest")? ?? 0u64
+        let size = entry.value.optional_u64("size", "$prefix.size")? ?? 0u64
+        out.push(InstalledDepot { depot_id, manifest, size })
+    }
+    out
+}
+
+/// Parse a Steam `appmanifest_<appid>.acf` text document strictly.
+///
+/// Rejects malformed VDF, missing `AppState`, non-positive/invalid `appid`, invalid
+/// integer fields, and unsafe `installdir` values (`..`, `.`, `/`, `\`, NUL, control bytes).
+pub fn parse_app_manifest(acf: str) -> AppManifest fails { factory_store.StoreError } {
+    let doc = factory_store.vdf_text.parse(acf)?
+    let state = doc.require_map("AppState", "AppState")?
+
+    let app_id = state.require_u32("appid", "AppState.appid")?
+    if app_id == 0u32 {
+        fail .InvalidInteger {
+            field: "AppState.appid",
+            value: "0",
+            reason: "Steam AppID must be greater than zero",
+        }
+    }
+    let name = state.require_str("name", "AppState.name")?
+    let install_dir = state.require_str("installdir", "AppState.installdir")?
+    validate_install_dir(install_dir)?
+
+    let state_flags = state.optional_u32("StateFlags", "AppState.StateFlags")? ?? 0u32
+    let size_on_disk = state.optional_u64("SizeOnDisk", "AppState.SizeOnDisk")? ?? 0u64
+    let build_id = state.optional_u64("buildid", "AppState.buildid")? ?? 0u64
+    let last_updated = state.optional_u64("LastUpdated", "AppState.LastUpdated")? ?? 0u64
+    let last_played = state.optional_u64("LastPlayed", "AppState.LastPlayed")? ?? 0u64
+
+    let installed_depots: Vec<InstalledDepot> = if state.get("InstalledDepots") is .Some(dv) {
+        parse_installed_depots(dv)?
+    } else {
+        []
+    }
+
+    AppManifest {
+        app_id,
+        name,
+        install_dir,
+        state_flags,
+        size_on_disk,
+        build_id,
+        last_updated,
+        last_played,
+        installed_depots,
+    }
+}
+
+/// Read and parse an `appmanifest_*.acf` file without following a trailing symlink.
+pub fn parse_app_manifest_file(path: str) -> AppManifest needs { std.sys.Fs } fails { factory_store.StoreError } {
+    let text = factory_store.read_text_bounded_nofollow(path, factory_store.MAX_MANIFEST_BYTES)?
+    parse_app_manifest(text)?
+}
+
+/// Resolve a `libraryfolders.vdf` folder path against `steam_root`, translating
+/// Windows `C:\...` bottle paths when `steam_root` resides under a `drive_c` ancestor.
+///
+/// Rejects relative paths, NUL/control bytes, drive paths other than `C:` without a
+/// `drive_c` ancestor, and any `..` traversal segment.
+pub fn resolve_library_folder_path(steam_root: str, raw_path: str) -> str fails { factory_store.StoreError } {
+    if raw_path.is_empty() || factory_store.contains_nul(raw_path) || factory_store.has_ascii_control(raw_path) {
+        fail .InvalidPath { path: raw_path.clone(), reason: "library path is empty or contains control bytes" }
+    }
+    if factory_store.has_traversal_segment(raw_path) {
+        fail .PathTraversal { path: raw_path.clone(), reason: "library path contains '..' segment" }
+    }
+    if raw_path.byte(0) == '/' {
+        return factory_store.trim_trailing_slashes(raw_path)
+    }
+    if factory_store.has_win_drive_prefix(raw_path) && raw_path.len() >= 3 {
+        let sep = raw_path.byte(2)
+        if sep != '\\' && sep != '/' {
+            fail .InvalidPath { path: raw_path.clone(), reason: "drive-relative Windows path is not supported" }
+        }
+        let drive = factory_store.ascii_lower_byte(raw_path.byte(0))
+        if drive != 'c' {
+            fail .InvalidPath { path: raw_path.clone(), reason: "cannot map non-C: Windows drive path" }
+        }
+        let .Some(drive_c) = find_drive_c_ancestor(steam_root) else {
+            fail .InvalidPath { path: raw_path.clone(), reason: "no drive_c ancestor for Windows library path" }
+        }
+        let bytes: [u8] = raw_path
+        let rel_buf = std.bytes.Bytes.with_capacity(bytes.len() - 2)
+        let i: u64 = 2
+        while i < bytes.len() && (bytes[i] == '\\' || bytes[i] == '/') {
+            i += 1
+        }
+        while i < bytes.len() {
+            let b = bytes[i]
+            rel_buf.push_byte(if b == '\\' { '/' } else { b })
+            i += 1
+        }
+        let rel = factory_store.bytes_into_str(move rel_buf, 0)?
+        if rel.is_empty() {
+            return factory_store.trim_trailing_slashes(drive_c)
+        }
+        return factory_store.trim_trailing_slashes(std.path.join(drive_c, rel))
+    }
+    fail .InvalidPath { path: raw_path.clone(), reason: "library path must be absolute" }
+}
+
+priv fn find_drive_c_ancestor(path: str) -> Option<str> {
+    let cur = factory_store.trim_trailing_slashes(path)
+    loop {
+        if std.path.file_name_view(cur) is .Some(name) {
+            if std.text.eq_ignore_ascii_case(name, "drive_c") {
+                return .Some(cur)
+            }
+        }
+        let .Some(parent_v) = std.path.parent_view(cur) else { return .None }
+        if parent_v.is_empty() || parent_v == cur {
+            return .None
+        }
+        cur = parent_v.to_owned()
+    }
+}
+
+/// Resolve the default Steam root directory from `PORT_STEAM_HOME` or `$HOME`.
+pub fn default_steam_root() -> Option<str> needs { std.sys.Env } {
+    if factory_store.env_non_empty("PORT_STEAM_HOME") is .Some(override_dir) {
+        if (try factory_store.sanitize_host_path(override_dir)) is .Ok(clean) {
+            return .Some(clean)
+        }
+        return .None
+    }
+    if factory_store.env_non_empty("HOME") is .Some(home) {
+        if (try factory_store.sanitize_host_path(home)) is .Ok(clean_home) {
+            return .Some(std.path.join(clean_home, "Library/Application Support/Steam"))
+        }
+    }
+    .None
+}
+
+/// Resolve the default Port Factory managed Steam downloads directory from `$HOME`.
+pub fn default_steam_downloads_dir() -> Option<str> needs { std.sys.Env } {
+    if factory_store.env_non_empty("HOME") is .Some(home) {
+        if (try factory_store.sanitize_host_path(home)) is .Ok(clean_home) {
+            return .Some(std.path.join(clean_home, "Games/PortFactory/steam"))
+        }
+    }
+    .None
+}
+
+priv fn is_acf_filename(name: str) -> bool {
+    name.starts_with("appmanifest_") && name.ends_with(".acf") && name.len() > 16
+}
+
+priv fn extract_acf_filename_appid(name: str) -> Option<u32> {
+    if !is_acf_filename(name) { return .None }
+    let bytes: [u8] = name
+    // "appmanifest_" is 12 bytes, ".acf" is 4 bytes (both pure ASCII).
+    let .Ok(stem) = try factory_store.slice_utf8(bytes, 12, bytes.len() - 4) else {
+        return .None
+    }
+    factory_store.parse_u32_strict(stem)
+}
+
+priv fn push_warn(mut warnings: Vec<factory_store.DiscoveryWarning>, path: str, message: str) {
+    warnings.push(factory_store.DiscoveryWarning { path: path.clone(), message: message.clone() })
+}
+
+priv fn enqueue_steamapps(
+    steamapps: str,
+    mut seen_dirs: Set<str>,
+    mut queue: Vec<str>,
+) {
+    let norm = factory_store.trim_trailing_slashes(steamapps)
+    if seen_dirs.insert(norm.clone()) {
+        queue.push(move norm)
+    }
+}
+
+priv fn collect_library_vdf_folders(
+    root: str,
+    vdf_rel_dir: str,
+    mut seen_dirs: Set<str>,
+    mut queue: Vec<str>,
+    mut warnings: Vec<factory_store.DiscoveryWarning>,
+) needs { std.sys.Fs } {
+    let parent = std.path.join(root, vdf_rel_dir)
+    if factory_store.lstat_kind(parent) is .Some(pkind) {
+        if pkind is .Symlink {
+            push_warn(mut warnings, parent, "skipped symlinked directory")
+            return
+        }
+        if !(pkind is .Dir) {
+            return
+        }
+    } else {
+        return
+    }
+    let vdf_path = std.path.join(parent, "libraryfolders.vdf")
+    let .Some(kind) = factory_store.lstat_kind(vdf_path) else {
+        return
+    }
+    if kind is .Symlink {
+        push_warn(mut warnings, vdf_path, "skipped symlinked libraryfolders.vdf")
+        return
+    }
+    if !(kind is .File) {
+        push_warn(mut warnings, vdf_path, "skipped non-regular libraryfolders.vdf")
+        return
+    }
+    let folders = match (try parse_library_folders_file(vdf_path)) {
+        .Ok(fs) => fs
+        .Err(err) => {
+            push_warn(mut warnings, vdf_path, "failed to parse libraryfolders.vdf: ${err.to_string()}")
+            return
+        }
+    }
+    for folder in folders {
+        match (try resolve_library_folder_path(root, folder.path)) {
+            .Ok(resolved) => {
+                if factory_store.lstat_kind(resolved) is .Some(rkind) && rkind is .Symlink {
+                    push_warn(mut warnings, resolved, "skipped symlinked library folder")
+                    continue
+                }
+                enqueue_steamapps(std.path.join(resolved, "steamapps"), mut seen_dirs, mut queue)
+            }
+            .Err(err) => {
+                push_warn(mut warnings, vdf_path, "skipped unsafe library folder '${folder.path}': ${err.to_string()}")
+            }
+        }
+    }
+}
+
+/// Walk each Steam `root`'s `steamapps/libraryfolders.vdf` (plus `config/libraryfolders.vdf`
+/// if present) and every `steamapps/appmanifest_*.acf`, returning discovered apps, visited
+/// `steamapps` folders, and non-fatal per-file warnings.
+///
+/// Symlinks and traversal paths are skipped with warnings; apps are deduplicated by `app_id`
+/// in deterministic discovery order (first occurrence wins).
+pub fn discover_installed_apps_report(roots: [str]) -> SteamDiscoveryReport needs { std.sys.Fs } {
+    let seen_steamapps: Set<str> = Set.new()
+    let seen_apps: Set<u32> = Set.new()
+    let steamapps_queue: Vec<str> = []
+    let library_folders: Vec<str> = []
+    let apps: Vec<InstalledSteamApp> = []
+    let warnings: Vec<factory_store.DiscoveryWarning> = []
+
+    for i in 0u64..roots.len() {
+        let raw_root = roots[i]
+        let root = match (try factory_store.sanitize_host_path(raw_root)) {
+            .Ok(clean) => clean
+            .Err(err) => {
+                push_warn(mut warnings, raw_root, "skipped unsafe root: ${err.to_string()}")
+                continue
+            }
+        }
+        let .Some(rkind) = factory_store.lstat_kind(root) else {
+            continue
+        }
+        if rkind is .Symlink {
+            push_warn(mut warnings, root, "skipped symlinked Steam root")
+            continue
+        }
+        if !(rkind is .Dir) {
+            push_warn(mut warnings, root, "skipped non-directory Steam root")
+            continue
+        }
+        enqueue_steamapps(std.path.join(root, "steamapps"), mut seen_steamapps, mut steamapps_queue)
+        collect_library_vdf_folders(root, "steamapps", mut seen_steamapps, mut steamapps_queue, mut warnings)
+        collect_library_vdf_folders(root, "config", mut seen_steamapps, mut steamapps_queue, mut warnings)
+    }
+
+    for sa_dir in steamapps_queue {
+        let .Some(skind) = factory_store.lstat_kind(sa_dir) else {
+            continue
+        }
+        if skind is .Symlink {
+            push_warn(mut warnings, sa_dir, "skipped symlinked steamapps directory")
+            continue
+        }
+        if !(skind is .Dir) {
+            push_warn(mut warnings, sa_dir, "skipped non-directory steamapps entry")
+            continue
+        }
+        library_folders.push(sa_dir.clone())
+
+        let common_dir = std.path.join(sa_dir, "common")
+        let common_is_symlink = if factory_store.lstat_kind(common_dir) is .Some(ck) {
+            ck is .Symlink
+        } else {
+            false
+        }
+        if common_is_symlink {
+            push_warn(mut warnings, common_dir, "skipped symlinked steamapps/common directory")
+        }
+
+        let entries = match (try std.sys.Fs.list(sa_dir)) {
+            .Ok(es) => es
+            .Err(err) => {
+                push_warn(mut warnings, sa_dir, "failed to list directory: ${factory_store.io_kind_str(err.kind)}")
+                continue
+            }
+        }
+        entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+        for ent in entries {
+            if !is_acf_filename(ent.name) {
+                continue
+            }
+            if (try factory_store.validate_single_dir_name(ent.name)) is .Err(err) {
+                push_warn(mut warnings, sa_dir, "skipped unsafe manifest entry '${ent.name}': ${err.to_string()}")
+                continue
+            }
+            let acf_path = std.path.join(sa_dir, ent.name)
+            if ent.kind is .Symlink {
+                push_warn(mut warnings, acf_path, "skipped symlinked app manifest")
+                continue
+            }
+            let .Some(fkind) = factory_store.lstat_kind(acf_path) else {
+                push_warn(mut warnings, acf_path, "failed to stat app manifest")
+                continue
+            }
+            if fkind is .Symlink {
+                push_warn(mut warnings, acf_path, "skipped symlinked app manifest")
+                continue
+            }
+            if !(fkind is .File) {
+                push_warn(mut warnings, acf_path, "skipped non-regular app manifest")
+                continue
+            }
+            let manifest = match (try parse_app_manifest_file(acf_path)) {
+                .Ok(m) => m
+                .Err(err) => {
+                    push_warn(mut warnings, acf_path, err.to_string())
+                    continue
+                }
+            }
+            if extract_acf_filename_appid(ent.name) is .Some(file_id) && file_id != manifest.app_id {
+                push_warn(
+                    mut warnings,
+                    acf_path,
+                    "filename AppID $file_id does not match manifest appid ${manifest.app_id}",
+                )
+            }
+            if seen_apps.contains(manifest.app_id) {
+                continue
+            }
+            let install_path = std.path.join(common_dir, manifest.install_dir)
+            if common_is_symlink {
+                push_warn(mut warnings, acf_path, "skipped app because steamapps/common is a symlink")
+                continue
+            }
+            let install_dir_exists = match factory_store.lstat_kind(install_path) {
+                .Some(ik) => {
+                    if ik is .Symlink {
+                        push_warn(mut warnings, install_path, "skipped symlinked install directory")
+                        continue
+                    }
+                    ik is .Dir
+                }
+                .None => false
+            }
+            let _ = seen_apps.insert(manifest.app_id)
+            apps.push(InstalledSteamApp {
+                manifest,
+                manifest_path: acf_path,
+                steamapps_dir: sa_dir.clone(),
+                install_path,
+                install_dir_exists,
+            })
+        }
+    }
+
+    SteamDiscoveryReport { library_folders, apps, warnings }
+}
+
+/// Discover installed Steam applications across `roots`, deduplicated by `app_id`.
+///
+/// Use `discover_installed_apps_report` to inspect collected per-file warnings as well.
+pub fn discover_installed_apps(roots: [str]) -> Vec<InstalledSteamApp> needs { std.sys.Fs } {
+    discover_installed_apps_report(roots).apps
+}
+
+/// Discover installed Steam applications using `default_steam_root()` from the environment.
+pub fn discover_default_steam_apps() -> SteamDiscoveryReport needs { std.sys.Fs, std.sys.Env } {
+    let .Some(root) = default_steam_root() else {
+        return SteamDiscoveryReport { library_folders: [], apps: [], warnings: [] }
+    }
+    discover_installed_apps_report([root])
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ launch-candidate detection
+// ---------------------------------------------------------------------------
+
+/// True when a subdirectory name belongs to common redistributable, prerequisite,
+/// crash-reporter, anti-cheat runtime, or metadata folders skipped during launch scan.
+pub fn is_ignored_launch_dir(name: str) -> bool {
+    let lower = port_manifest.to_ascii_lower(name)
+    match lower {
+        "_commonredist"
+        | "commonredist"
+        | "redist"
+        | "redistributables"
+        | "prereq"
+        | "prerequisites"
+        | "directx"
+        | "vcredist"
+        | "dotnet"
+        | "physx"
+        | "openal"
+        | "support"
+        | "crashreportclient"
+        | "crashreporter"
+        | "crashhandler"
+        | "crashpad"
+        | "bugsplat"
+        | "easyanticheat"
+        | "easyanticheat_eos"
+        | "battleye"
+        | "__macosx"
+        | ".git"
+        | ".egstore" => true
+        _ => false
+    }
+}
+
+/// True when an executable filename matches a common redistributable, installer,
+/// uninstaller, crash reporter, anti-cheat service, or embedded browser helper.
+pub fn is_ignored_launch_exe(name: str) -> bool {
+    let lower = port_manifest.to_ascii_lower(name)
+    let needles: [str; 25] = [
+        "unins",
+        "crash",
+        "crs-handler",
+        "crs-video",
+        "bugsplat",
+        "werfault",
+        "reportbug",
+        "minidump",
+        "redist",
+        "vcredist",
+        "vc_redist",
+        "dxsetup",
+        "dxwebsetup",
+        "oalinst",
+        "dotnet",
+        "ndp4",
+        "physx",
+        "prereq",
+        "ue4prereq",
+        "ueprereq",
+        "setup",
+        "installer",
+        "easyanticheat",
+        "battleye",
+        "cefsubprocess",
+    ]
+    for needle in needles {
+        if lower.contains(needle) {
+            return true
+        }
+    }
+    lower.contains("webhelper") || lower.contains("beservice") || lower.contains("bedaisy")
+}
+
+/// True when an executable filename looks like a secondary launcher/bootstrapper
+/// (kept as a candidate, but ranked below primary executables).
+pub fn is_launcher_exe(name: str) -> bool {
+    let lower = port_manifest.to_ascii_lower(name)
+    lower.contains("launcher") || lower.contains("bootstrapper")
+}
+
+priv fn read_exact_at_bytes(
+    fd: std.os.Fd,
+    at: u64,
+    len: u64,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let off = at
+    let rem = len
+    while rem > 0 {
+        let .Ok(got) = try std.sys.Fs.read_at(fd, off, rem, mut buf) else { return .None }
+        if got == 0 || got > rem { return .None }
+        off += got
+        rem -= got
+    }
+    .Some(buf)
+}
+
+priv fn is_pe32_plus_non_dll_bytes(data: [u8]) -> bool {
+    if !(pe_image.probe_pe_arch_bytes(data) is .Amd64Pe32Plus) {
+        return false
+    }
+    let .Ok(lfanew_u32) = try port_bytes.read_u32_le(data, 0x3C) else { return false }
+    let lfanew = lfanew_u32.to_u64()
+    let .Ok(char_off) = try port_bytes.checked_add_u64(lfanew, 22) else { return false }
+    let .Ok(characteristics) = try port_bytes.read_u16_le(data, char_off) else { return false }
+    (characteristics & pe_image.consts.IMAGE_FILE_DLL) == 0u16
+}
+
+priv fn probe_open_pe32_plus_exe(fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if !(st.kind is .File) { return .None }
+    let file_len = st.len
+    if file_len < PE_DOS_HEADER_LEN + PE_NT_PREFIX_LEN { return .None }
+
+    let fast_len = std.num.min(file_len, PE_FAST_PROBE_BYTES)
+    let .Some(prefix) = read_exact_at_bytes(fd, 0, fast_len) else { return .None }
+    let pv = prefix.view_of()
+    if is_pe32_plus_non_dll_bytes(pv) {
+        return .Some(file_len)
+    }
+
+    // Handle valid PE32+ files with an unusually large DOS stub (e_lfanew up to 16 MiB).
+    let .Ok(mz) = try port_bytes.read_u16_le(pv, 0) else { return .None }
+    if mz != 0x5A4Du16 { return .None }
+    let .Ok(lfanew_u32) = try port_bytes.read_u32_le(pv, 0x3C) else { return .None }
+    let lfanew = lfanew_u32.to_u64()
+    if lfanew < PE_DOS_HEADER_LEN || lfanew > PE_MAX_LFANEW { return .None }
+    if lfanew > file_len - PE_NT_PREFIX_LEN { return .None }
+    if lfanew + PE_NT_PREFIX_LEN <= fast_len { return .None }
+
+    let .Some(nt_hdr) = read_exact_at_bytes(fd, lfanew, PE_NT_PREFIX_LEN) else { return .None }
+    let stitched = std.bytes.Bytes.with_capacity(PE_DOS_HEADER_LEN + PE_NT_PREFIX_LEN)
+    stitched.push_bytes(pv[0..PE_DOS_HEADER_LEN])
+    stitched.push_bytes(nt_hdr.view_of())
+    let patched = stitched.slice_mut(0, stitched.len())
+    let .Ok(_) = try port_bytes.write_u32_le(mut patched, 0x3C, PE_DOS_HEADER_LEN.to_u32()) else {
+        return .None
+    }
+    if is_pe32_plus_non_dll_bytes(stitched.view_of()) {
+        .Some(file_len)
+    } else {
+        .None
+    }
+}
+
+priv fn probe_pe32_plus_exe_file(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if factory_store.lstat_kind(path) is .Some(kind) {
+        if !(kind is .File) { return .None }
+    } else {
+        return .None
+    }
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return .None }
+    let result = probe_open_pe32_plus_exe(fd)
+    std.sys.Fs.close_quiet(move fd)
+    result
+}
+
+priv fn candidate_tier(c: LaunchCandidate) -> u8 {
+    if c.is_shipping && !c.is_launcher {
+        4u8
+    } else if c.is_top_level && !c.is_launcher {
+        3u8
+    } else if !c.is_launcher {
+        2u8
+    } else if c.is_top_level {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn cmp_candidates(a: LaunchCandidate, b: LaunchCandidate) -> Ordering {
+    let ta = candidate_tier(a)
+    let tb = candidate_tier(b)
+    if ta != tb {
+        // Higher tier first.
+        return if ta > tb { .Less } else { .Greater }
+    }
+    if a.size_bytes != b.size_bytes {
+        // Larger binary first within the same tier.
+        return if a.size_bytes > b.size_bytes { .Less } else { .Greater }
+    }
+    factory_store.cmp_ascii_ci_then_exact(a.rel_path, b.rel_path)
+}
+
+/// Find non-DLL AMD64 PE32+ `.exe` candidates under `install_path` (excluding symlinks
+/// and common redistributable/crash-reporter paths), sorted deterministically from most
+/// likely primary executable to least likely.
+pub fn detect_launch_candidate_details(install_path: str) -> Vec<LaunchCandidate> needs { std.sys.Fs } {
+    let .Ok(root) = try factory_store.sanitize_host_path(install_path) else {
+        return []
+    }
+    if !factory_store.is_real_dir(root) {
+        return []
+    }
+    let candidates: Vec<LaunchCandidate> = []
+    let stack: Vec<(str, u64)> = [("", 0u64)]
+    let visited: u64 = 0
+
+    while !stack.is_empty() {
+        let .Ok((rel_dir, depth)) = try stack.pop() else { break }
+        let entries_res = if rel_dir.is_empty() {
+            try std.sys.Fs.list(root)
+        } else {
+            try std.sys.Fs.list(std.path.join(root, rel_dir))
+        }
+        let .Ok(entries) = entries_res else { continue }
+        entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+        for ent in entries {
+            visited += 1
+            if visited > MAX_WALK_ENTRIES {
+                candidates.sort_by { a, b => cmp_candidates(a, b) }
+                return candidates
+            }
+            if ent.kind is .Symlink {
+                continue
+            }
+            if (try factory_store.validate_single_dir_name(ent.name)) is .Err(_) {
+                continue
+            }
+            let rel = if rel_dir.is_empty() { ent.name.clone() } else { "$rel_dir/${ent.name}" }
+            let host_entry = std.path.join(root, rel)
+            let .Some(kind) = factory_store.lstat_kind(host_entry) else { continue }
+            match kind {
+                .Symlink | .Other => continue
+                .Dir => {
+                    if depth < MAX_WALK_DEPTH && !is_ignored_launch_dir(ent.name) {
+                        stack.push((move rel, depth + 1))
+                    }
+                }
+                .File => {
+                    if !factory_store.ends_with_ignore_ascii_case(ent.name, ".exe") {
+                        continue
+                    }
+                    if is_ignored_launch_exe(ent.name) {
+                        continue
+                    }
+                    if probe_pe32_plus_exe_file(host_entry) is .Some(size_bytes) {
+                        let is_shipping = factory_store.ends_with_ignore_ascii_case(ent.name, "-shipping.exe")
+                        candidates.push(LaunchCandidate {
+                            rel_path: move rel,
+                            size_bytes,
+                            is_top_level: rel_dir.is_empty(),
+                            is_shipping,
+                            is_launcher: is_launcher_exe(ent.name),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort_by { a, b => cmp_candidates(a, b) }
+    candidates
+}
+
+/// Find non-DLL AMD64 PE32+ `.exe` relative paths under `install_path` (excluding symlinks
+/// and common redistributable/crash-reporter paths), sorted deterministically.
+pub fn detect_launch_candidates(install_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let details = detect_launch_candidate_details(install_path)
+    let out: Vec<str> = Vec.with_capacity(details.len())
+    for item in move details {
+        out.push(move item.rel_path)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Game-agnostic starter `GameManifest` extraction
+// ---------------------------------------------------------------------------
+
+priv fn read_steam_appid_txt(install_dir: str) -> Option<u32> needs { std.sys.Fs } {
+    let path = std.path.join(install_dir, "steam_appid.txt")
+    let .Ok(raw) = try factory_store.read_text_bounded_nofollow(path, MAX_STEAM_APPID_TXT_BYTES) else {
+        return .None
+    }
+    let trimmed: view str = std.text.trim_view(raw)
+    if factory_store.parse_u32_strict(trimmed) is .Some(id) && id > 0u32 {
+        .Some(id)
+    } else {
+        .None
+    }
+}
+
+priv fn assign_primary_exe(mut m: port_manifest.manifest.GameManifest, candidates: [str]) {
+    if candidates.is_empty() { return }
+    let primary = candidates[0]
+    m.exe = .Some(primary.clone())
+    if std.path.parent_view(primary) is .Some(dir) && !dir.is_empty() {
+        m.working_dir = .Some(dir.to_owned())
+    } else {
+        m.working_dir = .Some(".")
+    }
+}
+
+/// Inspect `install_path` and produce a game-agnostic starter `GameManifest` draft
+/// suitable for serializing via `GameManifest.to_toml`.
+pub fn extract_app_metadata(install_path: str) -> port_manifest.manifest.GameManifest needs { std.sys.Fs } fails { factory_store.StoreError } {
+    let clean = factory_store.sanitize_host_path(install_path)?
+    let .Some(kind) = factory_store.lstat_kind(clean) else {
+        fail .NotFound { path: clean }
+    }
+    if kind is .Symlink {
+        fail .SymlinkRejected { path: clean }
+    }
+    if !(kind is .Dir) {
+        fail .Io { path: clean, message: "not a directory" }
+    }
+
+    let m = port_manifest.manifest.GameManifest.new()
+    let display_name = if std.path.file_name_view(clean) is .Some(fname) && !fname.is_empty() {
+        fname.to_owned()
+    } else {
+        "App"
+    }
+    m.id = .Some(factory_store.sanitize_app_slug(display_name))
+    m.name = .Some(display_name)
+
+    if read_steam_appid_txt(clean) is .Some(app_id) {
+        let id_str = "$app_id"
+        m.store = .Some("steam")
+        m.app_id = .Some(id_str.clone())
+        m.steam_app_id = .Some(id_str)
+    }
+
+    let candidates = detect_launch_candidates(clean)
+    assign_primary_exe(mut m, candidates.view_of())
+    m
+}
+
+/// Build a starter `GameManifest` draft from a discovered `InstalledSteamApp`,
+/// scanning `app.install_path` for PE32+ launch candidates when it exists.
+pub fn extract_steam_app_metadata(app: InstalledSteamApp) -> port_manifest.manifest.GameManifest needs { std.sys.Fs } {
+    let m = port_manifest.manifest.GameManifest.new()
+    let title = if !app.manifest.name.is_empty() {
+        app.manifest.name.clone()
+    } else {
+        app.manifest.install_dir.clone()
+    }
+    let id_str = "${app.manifest.app_id}"
+    m.id = .Some(factory_store.sanitize_app_slug(title))
+    m.name = .Some(title)
+    m.store = .Some("steam")
+    m.app_id = .Some(id_str.clone())
+    m.steam_app_id = .Some(id_str)
+    if app.install_dir_exists {
+        let candidates = detect_launch_candidates(app.install_path)
+        assign_primary_exe(mut m, candidates.view_of())
+    }
+    m
+}

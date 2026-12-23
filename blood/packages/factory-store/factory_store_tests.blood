@@ -1,0 +1,744 @@
+/// Pure, `MemFs`, and `Env.Test` test suite for `factory_store`.
+///
+/// Uses strictly synthetic paths, small synthetic identifiers, and generic names.
+namespace factory_store
+
+priv fn write_txt(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        let dir = p.to_owned()
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, body)?
+}
+
+priv fn write_bin(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        let dir = p.to_owned()
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn make_synthetic_pe(
+    machine: u16,
+    opt_magic: u16,
+    characteristics: u16,
+    lfanew: u64,
+    total_size: u64,
+) -> Vec<u8> fails { port_bytes.BytesError } {
+    let buf = std.bytes.Bytes.zeroed(total_size)
+    let img = buf.slice_mut(0, total_size)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    port_bytes.write_u32_le(mut img, 0x3C, lfanew.to_u32())?
+    port_bytes.write_u32_le(mut img, lfanew, 0x0000_4550u32)?
+    port_bytes.write_u16_le(mut img, lfanew + 4, machine)?
+    port_bytes.write_u16_le(mut img, lfanew + 20, 240u16)?
+    port_bytes.write_u16_le(mut img, lfanew + 22, characteristics)?
+    port_bytes.write_u16_le(mut img, lfanew + 24, opt_magic)?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn make_pe64_exe(total_size: u64) -> Vec<u8> fails { port_bytes.BytesError } {
+    make_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        0x0022u16,
+        0x80,
+        total_size,
+    )?
+}
+
+priv fn make_pe32_exe(total_size: u64) -> Vec<u8> fails { port_bytes.BytesError } {
+    make_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_I386,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+        0x0102u16,
+        0x80,
+        total_size,
+    )?
+}
+
+priv fn make_pe64_dll(total_size: u64) -> Vec<u8> fails { port_bytes.BytesError } {
+    make_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        0x2022u16,
+        0x80,
+        total_size,
+    )?
+}
+
+priv fn build_nested_text_vdf(depth: u64) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(depth * 6 + 16)
+    for _ in 0u64..depth {
+        out.push_bytes(b"\"n\"{")
+    }
+    out.push_bytes(b"\"leaf\" \"ok\"")
+    for _ in 0u64..depth {
+        out.push_byte('}')
+    }
+    std.bytes.Bytes.into_str(move out)?
+}
+
+priv fn build_nested_binary_vdf(depth: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(depth * 4 + 8)
+    for _ in 0u64..depth {
+        out.push_byte(vdf_binary.TAG_MAP)
+        out.push_bytes(b"n\0")
+    }
+    out.push_byte(vdf_binary.TAG_INT32)
+    out.push_bytes(b"v\0")
+    out.push_u32_le(7u32)
+    for _ in 0u64..(depth + 1) {
+        out.push_byte(vdf_binary.TAG_END)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Text VDF parser & canonical serializer
+// ---------------------------------------------------------------------------
+
+test "text vdf parses comments escapes unquoted tokens and utf8 emoji keys" {
+    let src = "\u{FEFF}// leading comment\n\"Root\"\n{\n\tbare_key bare_val//inline comment\n\t\"path\" \"C:\\\\Games\\\\Example\"\n\t\"msg\" \"line1\\nline2\\t\\\"quoted\\\"\\rend\"\n\t\"🎮_key\" \"café 🚀\"\n\t日本語_key 値\n\t\"slash\" a/b/c\n\t\"empty\" \"\"\n\t\"EmptyMap\" { }\n}// trailing comment without newline"
+    let doc = vdf_text.parse(src)?
+    let .Some(root) = doc.get("root") else { assert false }
+
+    assert root.get_str("BARE_KEY") == .Some("bare_val")
+    assert root.get_str("path") == .Some("C:\\Games\\Example")
+    assert root.get_str("msg") == .Some("line1\nline2\t\"quoted\"\rend")
+    assert root.get_str("🎮_KEY") == .Some("café 🚀")
+    assert root.get_str("日本語_key") == .Some("値")
+    assert root.get_str("slash") == .Some("a/b/c")
+    assert root.get_str("empty") == .Some("")
+    assert doc.get_path(["ROOT", "emptymap"]) is .Some(em) && em.is_map() && em.len() == 0
+
+    // Canonical serializer round-trip preserves insertion order, escapes, and emoji.
+    let canonical = vdf_text.serialize(doc)?
+    assert canonical.contains("\"msg\"\t\t\"line1\\nline2\\t\\\"quoted\\\"\\rend\"\n")
+    let reparsed = vdf_text.parse(canonical)?
+    assert reparsed == doc
+
+    // Insertion order preserved.
+    let .Some(entries) = root.as_map() else { assert false }
+    assert entries.len() == 8
+    assert entries[0].key == "bare_key"
+    assert entries[3].key == "🎮_key"
+    assert entries[7].key == "EmptyMap"
+}
+
+test "text vdf handles duplicate policies and typed accessors" {
+    let src = "\"Item\" \"first\" \"item\" \"second\" \"ITEM\" \"third\" \"num_u64\" \"18446744073709551615\" \"num_i64\" \"-9223372036854775808\" \"plus\" \"+1\" \"bad_int\" \"12x\" \"b1\" \"1\" \"b0\" \"0\" \"bt\" \"TRUE\" \"bf\" \"False\" \"bb\" \"yes\""
+
+    let all = vdf_text.parse(src)?
+    assert all.get_str("ITEM") == .Some("first")
+    assert all.get_last("item") is .Some(last) && last.as_str() == .Some("third")
+    assert all.count_key("item") == 3
+    assert all.has_duplicate_keys()
+    let vals = all.get_all_str("item")
+    assert vals.len() == 3 && vals[0] == "first" && vals[1] == "second" && vals[2] == "third"
+    assert all.get_all_indices("item").len() == 3
+    assert all.get_all("item").len() == 3
+
+    assert all.get_u64("num_u64") == .Some(std.u64.MAX)
+    assert all.get_i64("num_i64") == .Some(std.i64.MIN)
+    assert all.get_i64("plus").is_none()
+    assert all.get_u64("bad_int").is_none()
+    assert all.get_bool("b1") == .Some(true)
+    assert all.get_bool("b0") == .Some(false)
+    assert all.get_bool("bt") == .Some(true)
+    assert all.get_bool("bf") == .Some(false)
+    assert all.get_bool("bb").is_none()
+    assert (try all.require_u64("bad_int", "bad_int")) is .Err(.InvalidInteger { .. })
+    assert (try all.require_i64("plus", "plus")) is .Err(.InvalidInteger { .. })
+    assert (try all.require_bool("bb", "bb")) is .Err(.InvalidValue { .. })
+    assert (try all.require_str("missing", "missing")) is .Err(.MissingField { .. })
+
+    let keep_first = vdf_text.parse_with(src, vdf_text.VdfOptions { duplicates: .KeepFirst })?
+    assert keep_first.count_key("item") == 1
+    assert keep_first.get_str("item") == .Some("first")
+    assert !keep_first.has_duplicate_keys()
+
+    let keep_last = vdf_text.parse_with(src, vdf_text.VdfOptions { duplicates: .KeepLast })?
+    assert keep_last.count_key("item") == 1
+    assert keep_last.get_str("item") == .Some("third")
+    let .Some(kl_entries) = keep_last.as_map() else { assert false }
+    assert kl_entries[0].key == "ITEM"
+
+    assert (try vdf_text.parse_with(src, vdf_text.VdfOptions { duplicates: .Reject })) is .Err(.DuplicateKey { .. })
+}
+
+test "text vdf allows unknown escapes safely when opted in and enforces depth limit" {
+    let raw = "\"k\" \"a\\xb\\é\""
+    assert (try vdf_text.parse(raw)) is .Err(.InvalidEscape { .. })
+    let opts = vdf_text.VdfOptions { allow_unknown_escapes: true }
+    let ok = vdf_text.parse_with(raw, opts)?
+    assert ok.get_str("k") == .Some("a\\xb\\é")
+
+    // Exact MAX_DEPTH (64) succeeds; 65 is rejected.
+    let d64 = build_nested_text_vdf(MAX_DEPTH)?
+    let parsed64 = vdf_text.parse(d64)?
+    let rt64 = vdf_text.serialize(parsed64)?
+    assert vdf_text.parse(rt64)? == parsed64
+
+    let d65 = build_nested_text_vdf(MAX_DEPTH + 1)?
+    assert (try vdf_text.parse(d65)) is .Err(.MaxDepthExceeded { .. })
+
+    // Entry count limit and max_depth ceiling.
+    assert (try vdf_text.parse_with("a 1 b 2 c 3", vdf_text.VdfOptions { max_entries: 2 })) is .Err(.LimitExceeded { .. })
+    assert (try vdf_text.parse_with("", vdf_text.VdfOptions { max_depth: MAX_DEPTH + 1 })) is .Err(.LimitExceeded { .. })
+}
+
+test "text vdf rejects malformed syntax quotes braces nul and invalid utf8" {
+    assert (try vdf_text.parse("\"k\" \"unterminated")) is .Err(.UnterminatedString { .. })
+    assert (try vdf_text.parse("\"k\" \"trailing\\")) is .Err(.UnterminatedString { .. })
+    assert (try vdf_text.parse("\"k\" { \"a\" \"b\"")) is .Err(.UnterminatedObject { .. })
+    assert (try vdf_text.parse("\"k\" \"v\" }")) is .Err(.UnexpectedCloseBrace { .. })
+    assert (try vdf_text.parse("{ \"a\" \"b\" }")) is .Err(.Syntax { .. })
+    assert (try vdf_text.parse("\"dangling\"")) is .Err(.UnexpectedEof { .. })
+    assert (try vdf_text.parse("\"k\" { \"dangling\" }")) is .Err(.Syntax { .. })
+    assert (try vdf_text.parse_bytes(b"\"k\"\0\"v\"")) is .Err(.Syntax { .. })
+    assert (try vdf_text.parse_bytes([0x22u8, 0xFFu8, 0x22u8])) is .Err(.InvalidUtf8 { .. })
+    assert (try vdf_text.serialize(vdf_text.VdfValue.text("scalar"))) is .Err(.TypeMismatch { .. })
+    assert (try vdf_text.quote_token("a\0b")) is .Err(.InvalidValue { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary VDF parser, encoder, and appinfo.vdf v27-v29 reader
+// ---------------------------------------------------------------------------
+
+test "binary vdf round trips all supported tags and rejects truncation and errors" {
+    let inner = vdf_binary.BinaryVdfBuilder.new()
+    inner.str("AppName", "Example 🚀")
+    inner.i32("Neg", std.i32.MIN)
+    inner.i32("Pos", 42)
+    inner.f32("Scale", 3.5f32)
+    inner.f32("NegZero", std.f32.from_bits(0x8000_0000u32))
+    inner.f32("NaNVal", std.f32.from_bits(0x7FC0_1234u32))
+    inner.u64("Big", std.u64.MAX)
+
+    let root_b = vdf_binary.BinaryVdfBuilder.new()
+    root_b.val("shortcuts", inner.build())
+    let root = root_b.build()
+
+    let encoded = vdf_binary.encode(root)?
+    let decoded = vdf_binary.parse(encoded.view_of())?
+    assert decoded == root
+    assert decoded.get_path(["SHORTCUTS", "appname"]) is .Some(n) && n.as_str() == .Some("Example 🚀")
+    assert decoded.get_path(["shortcuts", "neg"]) is .Some(ni) && ni.as_i32() == .Some(std.i32.MIN)
+    assert decoded.get_path(["shortcuts", "scale"]) is .Some(sf) && sf.as_f32() == .Some(3.5f32)
+    assert decoded.get_path(["shortcuts", "negzero"]) is .Some(nz) && nz.as_f32_bits() == .Some(0x8000_0000u32)
+    assert decoded.get_path(["shortcuts", "nanval"]) is .Some(nv) && nv.as_f32_bits() == .Some(0x7FC0_1234u32)
+    assert decoded.get_path(["shortcuts", "big"]) is .Some(bv) && bv.as_u64() == .Some(std.u64.MAX)
+
+    // Empty map is a single 0x08 byte.
+    let empty = vdf_binary.parse([0x08u8])?
+    assert empty.as_map() is .Some(es) && es.is_empty()
+
+    // Every strict prefix is truncated and must fail with UnexpectedEof.
+    let raw = encoded.view_of()
+    for cut in 0u64..raw.len() {
+        assert (try vdf_binary.parse(raw[0..cut])) is .Err(.UnexpectedEof { .. })
+    }
+
+    // Trailing data rejected by default, accepted when allow_trailing is true.
+    let with_extra = std.bytes.Bytes.new()
+    with_extra.push_bytes(raw)
+    with_extra.push_byte(0xAAu8)
+    assert (try vdf_binary.parse(with_extra.view_of())) is .Err(.TrailingData { remaining: 1, .. })
+    let ok_trail = vdf_binary.parse_with_options(
+        with_extra.view_of(),
+        .None,
+        vdf_binary.BinaryVdfOptions { allow_trailing: true },
+    )?
+    assert ok_trail == root
+
+    // Unknown tags and invalid UTF-8 rejected.
+    assert (try vdf_binary.parse(b"\x04k\0\x00\x00\x00\x00\x08")) is .Err(.UnknownBinaryTag { tag: 0x04u8, .. })
+    assert (try vdf_binary.parse(b"\xFFk\0\x08")) is .Err(.UnknownBinaryTag { tag: 0xFFu8, .. })
+    assert (try vdf_binary.parse([0x01u8, 0xFFu8, 0x00u8, 'v', 0x00u8, 0x08u8])) is .Err(.InvalidUtf8 { .. })
+    assert (try vdf_binary.parse([0x01u8, 'k', 0x00u8, 0xC3u8, 0x28u8, 0x00u8, 0x08u8])) is .Err(.InvalidUtf8 { .. })
+
+    // Depth 64 accepted; depth 65 rejected.
+    let bd64 = build_nested_binary_vdf(MAX_DEPTH)
+    assert (try vdf_binary.parse(bd64.view_of())) is .Ok(_)
+    let bd65 = build_nested_binary_vdf(MAX_DEPTH + 1)
+    assert (try vdf_binary.parse(bd65.view_of())) is .Err(.MaxDepthExceeded { .. })
+
+    // String-table key indexing and bounds check.
+    let table: [str; 2] = ["root", "title"]
+    let tbl_payload = std.bytes.Bytes.new()
+    tbl_payload.push_byte(0x00u8)
+    tbl_payload.push_u32_le(0u32)
+    tbl_payload.push_byte(0x01u8)
+    tbl_payload.push_u32_le(1u32)
+    tbl_payload.push_bytes(b"Hello\0")
+    tbl_payload.push_byte(0x08u8)
+    tbl_payload.push_byte(0x08u8)
+    let tp = vdf_binary.parse_with_table(tbl_payload.view_of(), table)?
+    assert tp.get_path(["root", "title"]) is .Some(tv) && tv.as_str() == .Some("Hello")
+
+    let bad_tbl = std.bytes.Bytes.new()
+    bad_tbl.push_byte(0x01u8)
+    bad_tbl.push_u32_le(9u32)
+    bad_tbl.push_bytes(b"x\0\x08")
+    assert (try vdf_binary.parse_with_table(bad_tbl.view_of(), table)) is .Err(.InvalidStringTableIndex { index: 9u32, .. })
+
+    // Encoder rejects embedded NUL.
+    let bad_b = vdf_binary.BinaryVdfBuilder.new()
+    bad_b.str("k", "a\0b")
+    assert (try vdf_binary.encode(bad_b.build())) is .Err(.InvalidValue { .. })
+}
+
+test "appinfo binary container parses v28 v29 filters and rejects crafted headers" {
+    // v28 payload.
+    let p28 = b"\x00appinfo\0\x00common\0\x01name\0Example App\0\x08\x08\x08"
+    let d28 = std.bytes.Bytes.new()
+    d28.push_u32_le(vdf_binary.APPINFO_MAGIC_V28)
+    d28.push_u32_le(1u32)
+    d28.push_u32_le(42u32)
+    d28.push_u32_le((60 + p28.len()).to_u32())
+    d28.push_u32_le(2u32)
+    d28.push_u32_le(1000u32)
+    for _ in 0u64..28 { d28.push_byte(0u8) }
+    d28.push_u32_le(99u32)
+    for _ in 0u64..20 { d28.push_byte(0u8) }
+    d28.push_bytes(p28)
+    d28.push_u32_le(0u32)
+
+    let f28 = vdf_binary.parse_appinfo(d28.view_of())?
+    assert f28.entries.len() == 1
+    assert f28.entries[0].app_id == 42u32 && f28.entries[0].change_number == 99u32
+    assert f28.entries[0].root.get_path(["appinfo", "common", "name"]) is .Some(n) && n.as_str() == .Some("Example App")
+
+    // Filter misses app 42.
+    let filter: Set<u32> = Set.new()
+    let _ = filter.insert(77u32)
+    assert vdf_binary.parse_appinfo_filtered(d28.view_of(), .Some(filter))?.entries.is_empty()
+
+    // v29 payload with string table at tail.
+    let p29 = std.bytes.Bytes.new()
+    p29.push_byte(0x00u8)
+    p29.push_u32_le(0u32)
+    p29.push_byte(0x01u8)
+    p29.push_u32_le(1u32)
+    p29.push_bytes(b"Sample V29\0\x08\x08")
+
+    let rec_size = (60 + p29.len()).to_u32()
+    let table_off: u64 = 16 + 8 + rec_size.to_u64() + 4
+    let d29 = std.bytes.Bytes.new()
+    d29.push_u32_le(vdf_binary.APPINFO_MAGIC_V29)
+    d29.push_u32_le(1u32)
+    d29.push_u64_le(table_off)
+    d29.push_u32_le(55u32)
+    d29.push_u32_le(rec_size)
+    for _ in 0u64..60 { d29.push_byte(0u8) }
+    d29.push_bytes(p29.view_of())
+    d29.push_u32_le(0u32)
+    d29.push_u32_le(2u32)
+    d29.push_bytes(b"common\0name\0")
+
+    let f29 = vdf_binary.parse_appinfo(d29.view_of())?
+    assert f29.entries.len() == 1 && f29.entries[0].app_id == 55u32
+    assert f29.entries[0].root.get_path(["common", "name"]) is .Some(n2) && n2.as_str() == .Some("Sample V29")
+
+    // Bad magic and crafted string-table count exceeding remaining bytes.
+    assert (try vdf_binary.parse_appinfo(b"\x01\x02\x03\x04\x01\x00\x00\x00")) is .Err(.UnsupportedVersion { .. })
+    let crafted = std.bytes.Bytes.new()
+    crafted.push_u32_le(vdf_binary.APPINFO_MAGIC_V29)
+    crafted.push_u32_le(1u32)
+    crafted.push_u64_le(16u64)
+    crafted.push_u32_le(100_000u32)
+    assert (try vdf_binary.parse_appinfo(crafted.view_of())) is .Err(.UnexpectedEof { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Steam libraryfolders.vdf, appmanifest_*.acf, discovery, launch & metadata
+// ---------------------------------------------------------------------------
+
+test "steam parses library folders and app manifests and rejects traversal" {
+    let lf_vdf = """
+"libraryfolders"
+{
+	"contentstatsid"		"12345"
+	"0"
+	{
+		"path"		"/steam"
+		"label"		"Primary"
+		"contentid"		"9001"
+		"totalsize"		"500000000000"
+		"apps"
+		{
+			"42"		"1048576"
+			"100"		"2097152"
+		}
+	}
+	"1"		"/extra_lib"
+}
+"""
+    let folders = steam.parse_library_folders(lf_vdf)?
+    assert folders.len() == 2
+    assert folders[0].index == 0u32
+    assert folders[0].path == "/steam"
+    assert folders[0].label == "Primary"
+    assert folders[0].contentid == "9001"
+    assert folders[0].totalsize == 500_000_000_000u64
+    assert folders[0].apps.len() == 2
+    assert folders[0].apps[0].0 == 42u32 && folders[0].apps[0].1 == 1_048_576u64
+    assert folders[1].index == 1u32 && folders[1].path == "/extra_lib" && folders[1].apps.is_empty()
+
+    assert (try steam.parse_library_folders("\"other\" {}")) is .Err(.MissingField { .. })
+    assert (try steam.parse_library_folders("\"libraryfolders\" { \"0\" { \"path\" \"/s\" \"totalsize\" \"nope\" } }")) is .Err(.InvalidInteger { .. })
+    assert (try steam.parse_library_folders("\"libraryfolders\" { \"0\" { \"path\" \"/s\" \"apps\" { \"42\" \"bad\" } } }")) is .Err(.InvalidInteger { .. })
+    assert (try steam.parse_library_folders("\"libraryfolders\" { \"99999999999\" { \"path\" \"/s\" } }")) is .Err(.InvalidInteger { .. })
+
+    let acf = """
+"AppState"
+{
+	"appid"		"42"
+	"name"		"Example Game"
+	"installdir"		"Example Game"
+	"StateFlags"		"4"
+	"SizeOnDisk"		"987654321"
+	"buildid"		"55001"
+	"LastUpdated"		"1700000000"
+	"LastPlayed"		"1700001234"
+	"InstalledDepots"
+	{
+		"43"
+		{
+			"manifest"		"112233445566"
+			"size"		"987654321"
+		}
+	}
+}
+"""
+    let m = steam.parse_app_manifest(acf)?
+    assert m.app_id == 42u32
+    assert m.name == "Example Game"
+    assert m.install_dir == "Example Game"
+    assert m.state_flags == 4u32
+    assert m.is_fully_installed()
+    assert m.size_on_disk == 987_654_321u64
+    assert m.build_id == 55001u64
+    assert m.last_updated == 1_700_000_000u64
+    assert m.last_played == 1_700_001_234u64
+    assert m.installed_depots.len() == 1
+    assert m.installed_depots[0].depot_id == 43u32
+    assert m.installed_depots[0].manifest == 112_233_445_566u64
+
+    let partial = steam.parse_app_manifest("\"AppState\" { \"appid\" \"7\" \"name\" \"P\" \"installdir\" \"P\" \"StateFlags\" \"2\" }")?
+    assert !partial.is_fully_installed()
+    let updating = steam.parse_app_manifest("\"AppState\" { \"appid\" \"7\" \"name\" \"P\" \"installdir\" \"P\" \"StateFlags\" \"6\" }")?
+    assert updating.is_fully_installed()
+
+    // Unsafe installdir rejection (traversal, separators, dots, drive prefix, empty, control).
+    let bad_dirs: [str; 9] = [
+        "../escape",
+        "..",
+        ".",
+        "sub/dir",
+        "sub\\\\dir",
+        "foo..bar",
+        "",
+        "   ",
+        "C:bad",
+    ]
+    for bd in bad_dirs {
+        let bad_acf = "\"AppState\" { \"appid\" \"9\" \"name\" \"Bad\" \"installdir\" \"$bd\" }"
+        assert (try steam.parse_app_manifest(bad_acf)) is .Err(_)
+    }
+    assert (try steam.validate_install_dir("bad\0dir")) is .Err(.InvalidPath { .. })
+    assert (try steam.validate_install_dir("bad\ndir")) is .Err(.InvalidPath { .. })
+
+    // Invalid integer fields and zero AppID.
+    assert (try steam.parse_app_manifest("\"AppState\" { \"appid\" \"0\" \"name\" \"X\" \"installdir\" \"X\" }")) is .Err(.InvalidInteger { .. })
+    assert (try steam.parse_app_manifest("\"AppState\" { \"appid\" \"abc\" \"name\" \"X\" \"installdir\" \"X\" }")) is .Err(.InvalidInteger { .. })
+    assert (try steam.parse_app_manifest("\"AppState\" { \"appid\" \"1\" \"name\" \"X\" \"installdir\" \"X\" \"SizeOnDisk\" \"-5\" }")) is .Err(.InvalidInteger { .. })
+    assert (try steam.parse_app_manifest("\"AppState\" { \"appid\" \"1\" \"name\" \"X\" \"installdir\" \"X\" \"buildid\" \"v1\" }")) is .Err(.InvalidInteger { .. })
+    assert (try steam.parse_app_manifest("\"AppState\" { \"appid\" \"1\" \"name\" \"X\" \"installdir\" \"X\" \"InstalledDepots\" { \"43\" { \"manifest\" \"zz\" } } }")) is .Err(.InvalidInteger { .. })
+
+    // Windows drive_c bottle path translation.
+    let bottle_root = "/bottles/test/drive_c/Program Files/Steam"
+    assert steam.resolve_library_folder_path(bottle_root, "C:\\Games\\Lib")? == "/bottles/test/drive_c/Games/Lib"
+    assert (try steam.resolve_library_folder_path(bottle_root, "C:\\..\\escape")) is .Err(.PathTraversal { .. })
+    assert (try steam.resolve_library_folder_path(bottle_root, "D:\\Games")) is .Err(.InvalidPath { .. })
+    assert (try steam.resolve_library_folder_path("/steam", "relative/lib")) is .Err(.InvalidPath { .. })
+}
+
+test "steam discovers installed apps skips symlinks traversal and collects warnings in MemFs" {
+    provide { std.sys.MemFs } {
+        let root = "/steam"
+        let lib2 = "/lib2"
+        write_txt(
+            "$root/steamapps/libraryfolders.vdf",
+            "\"libraryfolders\" { \"0\" { \"path\" \"$root\" } \"1\" { \"path\" \"$lib2\" } \"2\" { \"path\" \"/steam/../../escape\" } }",
+        )?
+        write_txt(
+            "$root/steamapps/appmanifest_42.acf",
+            "\"AppState\" { \"appid\" \"42\" \"name\" \"Example One\" \"installdir\" \"ExampleOne\" \"StateFlags\" \"4\" }",
+        )?
+        std.sys.Fs.make_dir_all("$root/steamapps/common/ExampleOne")?
+
+        // Corrupt ACF and traversal installdir ACF must warn without stopping discovery.
+        write_txt("$root/steamapps/appmanifest_50.acf", "\"AppState\" { \"appid\" \"50\"")?
+        write_txt(
+            "$root/steamapps/appmanifest_51.acf",
+            "\"AppState\" { \"appid\" \"51\" \"name\" \"Evil\" \"installdir\" \"../outside\" }",
+        )?
+
+        // Symlinked manifest and symlinked install dir must be skipped with warnings.
+        write_txt(
+            "/outside/secret.acf",
+            "\"AppState\" { \"appid\" \"60\" \"name\" \"Secret\" \"installdir\" \"Secret\" }",
+        )?
+        std.sys.Fs.symlink("/outside/secret.acf", "$root/steamapps/appmanifest_60.acf")?
+
+        write_txt(
+            "$root/steamapps/appmanifest_61.acf",
+            "\"AppState\" { \"appid\" \"61\" \"name\" \"LinkedDir\" \"installdir\" \"LinkedDir\" }",
+        )?
+        std.sys.Fs.make_dir_all("/outside/real_dir")?
+        std.sys.Fs.symlink("/outside/real_dir", "$root/steamapps/common/LinkedDir")?
+
+        // Secondary library: duplicate app 42 (must be deduplicated) + distinct app 100 (missing dir allowed).
+        write_txt(
+            "$lib2/steamapps/appmanifest_42.acf",
+            "\"AppState\" { \"appid\" \"42\" \"name\" \"Duplicate Copy\" \"installdir\" \"Dup\" \"StateFlags\" \"4\" }",
+        )?
+        write_txt(
+            "$lib2/steamapps/appmanifest_100.acf",
+            "\"AppState\" { \"appid\" \"100\" \"name\" \"Example Two\" \"installdir\" \"ExampleTwo\" \"StateFlags\" \"4\" }",
+        )?
+
+        // Symlinked root and traversal root.
+        std.sys.Fs.symlink("/steam", "/steam_link")?
+
+        let report = steam.discover_installed_apps_report([
+            root.clone(),
+            "/steam_link",
+            "/bad/../root",
+            "/does_not_exist",
+        ])
+        assert report.apps.len() == 2
+        assert report.apps[0].manifest.app_id == 42u32
+        assert report.apps[0].manifest.name == "Example One"
+        assert report.apps[0].install_dir_exists
+        assert report.apps[1].manifest.app_id == 100u32
+        assert !report.apps[1].install_dir_exists
+
+        // Expect warnings for: traversal folder, corrupt 50, traversal 51, symlink acf 60,
+        // symlink install dir 61, symlink root, traversal root = 7 warnings.
+        assert report.warnings.len() == 7
+
+        // Convenience wrapper matches report.apps.
+        let simple = steam.discover_installed_apps([root.clone()])
+        assert simple.len() == 2 && simple[0].manifest.app_id == 42u32 && simple[1].manifest.app_id == 100u32
+    }
+}
+
+test "steam detects launch candidates deterministically and extracts starter manifest" {
+    provide { std.sys.MemFs } {
+        let dir = "/games/Example Game"
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Valid PE32+ executables at various tiers and sizes.
+        write_bin("$dir/Binaries/Win64/Example-Win64-Shipping.exe", make_pe64_exe(512)?)?
+        write_bin("$dir/MainLarge.exe", make_pe64_exe(1024)?)?
+        write_bin("$dir/MainSmall.exe", make_pe64_exe(256)?)?
+        write_bin("$dir/Sub/Tool.exe", make_pe64_exe(256)?)?
+        write_bin("$dir/GameLauncher.exe", make_pe64_exe(4096)?)?
+
+        // PE32+ with large DOS stub (e_lfanew = 0x2000 > fast 4 KiB probe).
+        let big_stub = make_synthetic_pe(
+            pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+            pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+            0x0022u16,
+            0x2000,
+            0x2400,
+        )?
+        write_bin("$dir/Sub/LargeStub.exe", move big_stub)?
+
+        // Non-candidates: PE32, PE32+ DLL, non-PE, ignored dirs, ignored helper exes, symlink.
+        write_bin("$dir/Old32.exe", make_pe32_exe(512)?)?
+        write_bin("$dir/FakeDll.exe", make_pe64_dll(512)?)?
+        write_txt("$dir/NotPe.exe", "plain text payload that is definitely long enough to probe")?
+        write_bin("$dir/_CommonRedist/vcredist/VC_redist.x64.exe", make_pe64_exe(512)?)?
+        write_bin("$dir/CrashReportClient/Helper.exe", make_pe64_exe(512)?)?
+        write_bin("$dir/UnityCrashHandler64.exe", make_pe64_exe(512)?)?
+        write_bin("$dir/unins000.exe", make_pe64_exe(512)?)?
+        write_bin("/outside/Escape.exe", make_pe64_exe(8192)?)?
+        std.sys.Fs.symlink("/outside/Escape.exe", "$dir/Symlinked.exe")?
+
+        let cands = steam.detect_launch_candidates(dir)
+        assert cands.len() == 6
+        assert cands[0] == "Binaries/Win64/Example-Win64-Shipping.exe"
+        assert cands[1] == "MainLarge.exe"
+        assert cands[2] == "MainSmall.exe"
+        assert cands[3] == "Sub/LargeStub.exe"
+        assert cands[4] == "Sub/Tool.exe"
+        assert cands[5] == "GameLauncher.exe"
+
+        // Traversal and missing dirs return empty.
+        assert steam.detect_launch_candidates("/games/../escape").is_empty()
+        assert steam.detect_launch_candidates("/games/missing").is_empty()
+
+        // Metadata extraction + steam_appid.txt + GameManifest TOML round-trip.
+        write_txt("$dir/steam_appid.txt", "42\n")?
+        let meta = steam.extract_app_metadata(dir)?
+        assert meta.id == .Some("example-game")
+        assert meta.name == .Some("Example Game")
+        assert meta.store == .Some("steam")
+        assert meta.app_id == .Some("42")
+        assert meta.steam_app_id == .Some("42")
+        assert meta.exe == .Some("Binaries/Win64/Example-Win64-Shipping.exe")
+        assert meta.working_dir == .Some("Binaries/Win64")
+
+        let toml = meta.to_toml()
+        let parsed = port_manifest.manifest.GameManifest.parse(toml)
+        assert parsed == meta
+
+        assert (try steam.extract_app_metadata("/games/missing")) is .Err(.NotFound { .. })
+        assert (try steam.extract_app_metadata("/games/../bad")) is .Err(.PathTraversal { .. })
+        std.sys.Fs.symlink(dir, "/games/link_dir")?
+        assert (try steam.extract_app_metadata("/games/link_dir")) is .Err(.SymlinkRejected { .. })
+
+        // `extract_steam_app_metadata` populates from InstalledSteamApp.
+        let installed = steam.InstalledSteamApp {
+            manifest: steam.AppManifest {
+                app_id: 42u32,
+                name: "Example Game",
+                install_dir: "Example Game",
+                state_flags: 4u32,
+                size_on_disk: 1024u64,
+                build_id: 10u64,
+                last_updated: 0u64,
+                last_played: 0u64,
+                installed_depots: [],
+            },
+            manifest_path: "/steam/steamapps/appmanifest_42.acf",
+            steamapps_dir: "/steam/steamapps",
+            install_path: dir.clone(),
+            install_dir_exists: true,
+        }
+        assert steam.extract_steam_app_metadata(installed) == meta
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Epic Games `.item` manifest parser & discovery
+// ---------------------------------------------------------------------------
+
+test "epic parses item manifests validates surrogates and paths and discovers via MemFs" {
+    let valid_json = """
+{
+  "CatalogItemId": "cat_0001",
+  "AppName": "ExampleAlpha",
+  "DisplayName": "Example Alpha",
+  "InstallLocation": "/epic_games/ExampleAlpha",
+  "LaunchExecutable": "Bin\\\\Win64\\\\Alpha.exe",
+  "AppVersionString": "1.4.2",
+  "InstallSize": 4294967296,
+  "bIsIncompleteInstall": false
+}
+"""
+    let item = epic.parse_epic_item(valid_json)?
+    assert item.catalog_item_id == "cat_0001"
+    assert item.app_name == "ExampleAlpha"
+    assert item.display_name == "Example Alpha"
+    assert item.install_location == "/epic_games/ExampleAlpha"
+    assert item.launch_executable == "Bin\\Win64\\Alpha.exe"
+    assert item.normalized_launch_executable() == "Bin/Win64/Alpha.exe"
+    assert item.app_version_string == "1.4.2"
+    assert item.install_size == 4_294_967_296u64
+    assert item.is_fully_installed()
+
+    // Starter GameManifest round-trip.
+    let draft = epic.extract_epic_app_metadata(item)
+    assert draft.store == .Some("epic")
+    assert draft.app_id == .Some("ExampleAlpha")
+    assert draft.exe == .Some("Bin/Win64/Alpha.exe")
+    assert draft.working_dir == .Some("Bin/Win64")
+    assert port_manifest.manifest.GameManifest.parse(draft.to_toml()) == draft
+
+    // Minimal valid item (optional fields default).
+    let minimal = epic.parse_epic_item("{\"CatalogItemId\":\"c\",\"AppName\":\"Min\",\"DisplayName\":\"Min\",\"InstallLocation\":\"/g/Min\"}")?
+    assert minimal.launch_executable == "" && minimal.install_size == 0u64 && minimal.is_fully_installed()
+
+    // Lone surrogate, invalid numbers, wrong types, missing fields, traversal rejected.
+    assert (try epic.parse_epic_item("{\"CatalogItemId\":\"c\",\"AppName\":\"A\",\"DisplayName\":\"\\uD800\",\"InstallLocation\":\"/g\"}")) is .Err(.Json { .. })
+    assert (try epic.parse_epic_item("[]")) is .Err(.TypeMismatch { .. })
+    assert (try epic.parse_epic_item("{\"AppName\":\"A\"}")) is .Err(.MissingField { .. })
+    assert (try epic.parse_epic_item("{\"CatalogItemId\":\"c\",\"AppName\":\"A\",\"DisplayName\":\"D\",\"InstallLocation\":\"/g\",\"InstallSize\":-1}")) is .Err(.InvalidInteger { .. })
+    assert (try epic.parse_epic_item("{\"CatalogItemId\":\"c\",\"AppName\":\"A\",\"DisplayName\":\"D\",\"InstallLocation\":\"/g\",\"InstallSize\":1.5}")) is .Err(.TypeMismatch { .. })
+    assert (try epic.parse_epic_item("{\"CatalogItemId\":\"c\",\"AppName\":\"A\",\"DisplayName\":\"D\",\"InstallLocation\":\"/g\",\"bIsIncompleteInstall\":\"false\"}")) is .Err(.TypeMismatch { .. })
+    assert (try epic.parse_epic_item("{\"CatalogItemId\":\"c\",\"AppName\":\"A\",\"DisplayName\":\"D\",\"InstallLocation\":\"/g\",\"LaunchExecutable\":\"../bad.exe\"}")) is .Err(.PathTraversal { .. })
+    assert (try epic.parse_epic_item("{\"CatalogItemId\":\"c\",\"AppName\":\"A\",\"DisplayName\":\"D\",\"InstallLocation\":\"/g/../etc\"}")) is .Err(.PathTraversal { .. })
+
+    provide { std.sys.MemFs } {
+        let mdir = "/epic/Manifests"
+        std.sys.Fs.make_dir_all("/epic_games/ExampleAlpha")?
+        write_txt("$mdir/01_alpha.item", valid_json)?
+        // Duplicate app_name skipped.
+        write_txt("$mdir/02_alpha_dup.ITEM", valid_json)?
+        // Corrupt file produces warning.
+        write_txt("$mdir/03_bad.item", "{not json")?
+        // Non-.item ignored.
+        write_txt("$mdir/notes.txt", "ignore me")?
+        // Symlinked .item skipped with warning.
+        write_txt("/outside/ext.item", "{\"CatalogItemId\":\"x\",\"AppName\":\"Ext\",\"DisplayName\":\"Ext\",\"InstallLocation\":\"/g/Ext\"}")?
+        std.sys.Fs.symlink("/outside/ext.item", "$mdir/04_link.item")?
+
+        let report = epic.discover_epic_manifests_report(mdir)
+        assert report.apps.len() == 1
+        assert report.apps[0].manifest.app_name == "ExampleAlpha"
+        assert report.apps[0].install_dir_exists
+        assert report.warnings.len() == 2
+
+        let items = epic.discover_epic_manifests(mdir)
+        assert items.len() == 1 && items[0].app_name == "ExampleAlpha"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Env-backed default roots and helper utilities
+// ---------------------------------------------------------------------------
+
+test "env helpers resolve default steam and epic roots safely" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert steam.default_steam_root() == .Some("/home/tester/Library/Application Support/Steam")
+        assert steam.default_steam_downloads_dir() == .Some("/home/tester/Games/PortFactory/steam")
+        assert epic.default_epic_manifests_dir() == .Some("/home/tester/Library/Application Support/Epic/EpicGamesLauncher/Data/Manifests")
+
+        std.sys.Env.Test.set("PORT_STEAM_HOME", "/custom/steam/")
+        assert steam.default_steam_root() == .Some("/custom/steam")
+        write_txt(
+            "/custom/steam/steamapps/appmanifest_12.acf",
+            "\"AppState\" { \"appid\" \"12\" \"name\" \"Env App\" \"installdir\" \"EnvApp\" \"StateFlags\" \"4\" }",
+        )?
+        assert steam.discover_default_steam_apps().apps.len() == 1
+
+        std.sys.Env.Test.set("PORT_EPIC_MANIFESTS_DIR", "/custom/epic")
+        write_txt(
+            "/custom/epic/one.item",
+            "{\"CatalogItemId\":\"c1\",\"AppName\":\"EnvEpic\",\"DisplayName\":\"Env Epic\",\"InstallLocation\":\"/g/EnvEpic\"}",
+        )?
+        assert epic.discover_default_epic_manifests().apps.len() == 1
+
+        // Traversal in env override is rejected honestly.
+        std.sys.Env.Test.set("PORT_STEAM_HOME", "/custom/../escape")
+        assert steam.default_steam_root().is_none()
+        assert steam.discover_default_steam_apps().apps.is_empty()
+
+        // Slug/title sanitization helpers.
+        assert sanitize_app_slug("Example: Game! 2025") == "example-game-2025"
+        assert sanitize_app_slug("!!!") == "app"
+        assert sanitize_game_title("  Example:  Game_2! ") == "Example Game_2"
+        assert sanitize_game_title("...") == "App"
+
+        // Error formatting produces non-empty diagnostics.
+        let err: StoreError = .UnknownBinaryTag { tag: 0x05u8, offset: 12 }
+        assert err.to_string().contains("0x05")
+    }
+}

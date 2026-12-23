@@ -1,0 +1,779 @@
+/// Strict Valve KeyValues text VDF / ACF parser and canonical serializer.
+///
+/// Design invariants:
+/// - Byte-level scanning over `[u8]` with zero `str[a..b]` slicing (immune to
+///   UTF-8 char-boundary traps). Multi-byte UTF-8 keys and values (including
+///   emoji) are preserved verbatim after strict UTF-8 validation.
+/// - Supports quoted and unquoted tokens, `\\`, `\"`, `\n`, `\t`, and `\r`
+///   escapes, `//` line comments, optional UTF-8 BOM, and nested `{ ... }`.
+/// - Strictly rejects embedded NUL bytes, unterminated quotes, trailing `\` at
+///   EOF, unknown escape sequences (unless `allow_unknown_escapes` is enabled),
+///   stray `{` or `}`, keys missing a value, unclosed `{`, nesting depth beyond
+///   `MAX_DEPTH` (64), and entry counts beyond `MAX_ENTRIES`.
+/// - Preserves insertion order, supports case-insensitive ASCII lookup, and
+///   supports configurable duplicate-key handling (`KeepAll` by default).
+namespace factory_store.vdf_text
+
+/// Policy controlling how duplicate keys (matched ASCII case-insensitively)
+/// within the same object are handled during parsing.
+@derive(Copy, Eq, Show)
+pub enum DuplicatePolicy {
+    /// Keep every occurrence in insertion order (default).
+    KeepAll
+    /// Keep only the first occurrence; ignore subsequent duplicates.
+    KeepFirst
+    /// Overwrite the first matching entry's value in place; preserve slot order.
+    KeepLast
+    /// Fail parsing with `StoreError.DuplicateKey`.
+    Reject
+}
+
+/// Parser options for `parse_with` and `parse_bytes_with`.
+@derive(Copy, Eq, Show)
+pub struct VdfOptions {
+    /// Maximum `{ ... }` nesting depth beneath the root map (default `MAX_DEPTH = 64`).
+    pub max_depth: u64 = factory_store.MAX_DEPTH
+    /// Maximum total `(key, value)` entries across the entire document.
+    pub max_entries: u64 = factory_store.MAX_ENTRIES
+    /// Duplicate-key policy within each map (default `KeepAll`).
+    pub duplicates: DuplicatePolicy = .KeepAll
+    /// When `true`, preserve unrecognized `\x` sequences verbatim without
+    /// corrupting multi-byte UTF-8 bytes; when `false`, reject them.
+    pub allow_unknown_escapes: bool = false
+}
+
+/// Formatting options for `serialize_with`.
+@derive(Eq, Show)
+pub struct VdfFormatOptions {
+    /// Indentation string emitted once per nesting level (default `"\t"`).
+    pub indent: str = "\t"
+    /// Separator emitted between a quoted key and quoted scalar value (default `"\t\t"`).
+    pub separator: str = "\t\t"
+    /// Maximum nesting depth permitted during serialization (default `MAX_DEPTH = 64`).
+    pub max_depth: u64 = factory_store.MAX_DEPTH
+}
+
+/// One ordered `(key, value)` pair inside a `VdfValue.Map`.
+@derive(Eq, Show)
+pub struct VdfEntry {
+    pub key: str
+    pub value: VdfValue
+}
+
+/// Parsed node in a Valve KeyValues text document.
+@derive(Eq, Show)
+pub enum VdfValue {
+    Str { value: str }
+    Map { entries: Vec<VdfEntry> }
+}
+
+/// Construct an empty `VdfValue.Map`.
+pub fn VdfValue.empty_map() -> VdfValue {
+    .Map { entries: [] }
+}
+
+/// Construct a `VdfValue.Map` from owned entries.
+pub fn VdfValue.from_entries(move entries: Vec<VdfEntry>) -> VdfValue {
+    .Map { entries }
+}
+
+/// Construct a `VdfValue.Str`.
+pub fn VdfValue.text(value: str) -> VdfValue {
+    .Str { value: value.clone() }
+}
+
+/// True when `v` is a `VdfValue.Str`.
+pub fn VdfValue.is_str(v: VdfValue) -> bool {
+    v is .Str { .. }
+}
+
+/// True when `v` is a `VdfValue.Map`.
+pub fn VdfValue.is_map(v: VdfValue) -> bool {
+    v is .Map { .. }
+}
+
+/// Number of child entries when `v` is a `Map`, or `0` for `Str`.
+pub fn VdfValue.len(v: VdfValue) -> u64 {
+    if v is .Map { entries } { entries.len() } else { 0 }
+}
+
+/// Borrow the string payload when `v` is `VdfValue.Str`.
+pub fn VdfValue.as_str(v: VdfValue) -> Option<view str> from { v } {
+    if v is .Str { value } { .Some(value) } else { .None }
+}
+
+/// Borrow the ordered child slice when `v` is `VdfValue.Map`.
+pub fn VdfValue.as_map(v: VdfValue) -> Option<[VdfEntry]> from { v } {
+    if v is .Map { entries } { .Some(entries.view_of()) } else { .None }
+}
+
+/// Parse a `VdfValue.Str` as a strict base-10 `u64`.
+pub fn VdfValue.as_u64(v: VdfValue) -> Option<u64> {
+    if v is .Str { value } { factory_store.parse_u64_strict(value) } else { .None }
+}
+
+/// Parse a `VdfValue.Str` as a strict base-10 `u32`.
+pub fn VdfValue.as_u32(v: VdfValue) -> Option<u32> {
+    if v is .Str { value } { factory_store.parse_u32_strict(value) } else { .None }
+}
+
+/// Parse a `VdfValue.Str` as a strict base-10 `i64`.
+pub fn VdfValue.as_i64(v: VdfValue) -> Option<i64> {
+    if v is .Str { value } { factory_store.parse_i64_strict(value) } else { .None }
+}
+
+/// Parse a `VdfValue.Str` as a strict boolean (`1`/`0`/`true`/`false`, ASCII case-insensitive).
+pub fn VdfValue.as_bool(v: VdfValue) -> Option<bool> {
+    if v is .Str { value } { factory_store.parse_bool_strict(value) } else { .None }
+}
+
+/// Look up the first child matching `key` (ASCII case-insensitive), preserving insertion order.
+pub fn VdfValue.get(v: VdfValue, key: str) -> Option<view VdfValue> from { v } {
+    if v is .Map { entries } {
+        for i in 0u64..entries.len() {
+            if std.text.eq_ignore_ascii_case(entries[i].key, key) {
+                return .Some(entries[i].value)
+            }
+        }
+    }
+    .None
+}
+
+/// Look up the last child matching `key` (ASCII case-insensitive).
+pub fn VdfValue.get_last(v: VdfValue, key: str) -> Option<view VdfValue> from { v } {
+    if v is .Map { entries } {
+        let i = entries.len()
+        while i > 0 {
+            i -= 1
+            if std.text.eq_ignore_ascii_case(entries[i].key, key) {
+                return .Some(entries[i].value)
+            }
+        }
+    }
+    .None
+}
+
+/// Return the indices of all children matching `key` (ASCII case-insensitive) in insertion order.
+pub fn VdfValue.get_all_indices(v: VdfValue, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if v is .Map { entries } {
+        for i in 0u64..entries.len() {
+            if std.text.eq_ignore_ascii_case(entries[i].key, key) {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+/// Return cloned values for all children matching `key` (ASCII case-insensitive) in insertion order.
+pub fn VdfValue.get_all(v: VdfValue, key: str) -> Vec<VdfValue> {
+    let out: Vec<VdfValue> = []
+    if v is .Map { entries } {
+        for i in 0u64..entries.len() {
+            if std.text.eq_ignore_ascii_case(entries[i].key, key) {
+                out.push(entries[i].value.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Return cloned string payloads for all matching string children in insertion order.
+pub fn VdfValue.get_all_str(v: VdfValue, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Map { entries } {
+        for i in 0u64..entries.len() {
+            if std.text.eq_ignore_ascii_case(entries[i].key, key) {
+                if entries[i].value is .Str { value } {
+                    out.push(value.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Count children matching `key` (ASCII case-insensitive).
+pub fn VdfValue.count_key(v: VdfValue, key: str) -> u64 {
+    let count: u64 = 0
+    if v is .Map { entries } {
+        for i in 0u64..entries.len() {
+            if std.text.eq_ignore_ascii_case(entries[i].key, key) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// True when `v` is a `Map` containing at least two keys that compare equal ASCII case-insensitively.
+pub fn VdfValue.has_duplicate_keys(v: VdfValue) -> bool {
+    if v is .Map { entries } {
+        let seen: Set<str> = Set.with_capacity(entries.len())
+        for i in 0u64..entries.len() {
+            let lower = port_manifest.to_ascii_lower(entries[i].key)
+            if !seen.insert(move lower) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Look up the first matching child's string payload.
+pub fn VdfValue.get_str(v: VdfValue, key: str) -> Option<view str> from { v } {
+    if v.get(key) is .Some(child) { child.as_str() } else { .None }
+}
+
+/// Look up the first matching child's entries slice.
+pub fn VdfValue.get_map(v: VdfValue, key: str) -> Option<[VdfEntry]> from { v } {
+    if v.get(key) is .Some(child) { child.as_map() } else { .None }
+}
+
+/// Look up the first matching child parsed strictly as `u64`.
+pub fn VdfValue.get_u64(v: VdfValue, key: str) -> Option<u64> {
+    if v.get(key) is .Some(child) { child.as_u64() } else { .None }
+}
+
+/// Look up the first matching child parsed strictly as `u32`.
+pub fn VdfValue.get_u32(v: VdfValue, key: str) -> Option<u32> {
+    if v.get(key) is .Some(child) { child.as_u32() } else { .None }
+}
+
+/// Look up the first matching child parsed strictly as `i64`.
+pub fn VdfValue.get_i64(v: VdfValue, key: str) -> Option<i64> {
+    if v.get(key) is .Some(child) { child.as_i64() } else { .None }
+}
+
+/// Look up the first matching child parsed strictly as `bool`.
+pub fn VdfValue.get_bool(v: VdfValue, key: str) -> Option<bool> {
+    if v.get(key) is .Some(child) { child.as_bool() } else { .None }
+}
+
+priv fn get_path_from(v: VdfValue, segments: [str], idx: u64) -> Option<view VdfValue> from { v } {
+    if idx >= segments.len() { return .Some(v) }
+    let .Some(next) = v.get(segments[idx]) else { return .None }
+    get_path_from(next, segments, idx + 1)
+}
+
+/// Deep ASCII case-insensitive lookup along `segments` (e.g. `["AppState", "name"]`).
+pub fn VdfValue.get_path(v: VdfValue, segments: [str]) -> Option<view VdfValue> from { v } {
+    get_path_from(v, segments, 0)
+}
+
+/// Look up a required child string, failing with `MissingField` or `TypeMismatch`.
+pub fn VdfValue.require_str(v: VdfValue, key: str, field_path: str) -> str fails { factory_store.StoreError } {
+    let .Some(child) = v.get(key) else {
+        fail .MissingField { field: field_path.clone() }
+    }
+    let .Some(s) = child.as_str() else {
+        fail .TypeMismatch { field: field_path.clone(), expected: "string" }
+    }
+    s.to_owned()
+}
+
+/// Look up an optional child string, failing with `TypeMismatch` if present and not a string.
+pub fn VdfValue.optional_str(v: VdfValue, key: str, field_path: str) -> Option<str> fails { factory_store.StoreError } {
+    let .Some(child) = v.get(key) else { return .None }
+    let .Some(s) = child.as_str() else {
+        fail .TypeMismatch { field: field_path.clone(), expected: "string" }
+    }
+    .Some(s.to_owned())
+}
+
+/// Look up a required child parsed strictly as `u32`.
+pub fn VdfValue.require_u32(v: VdfValue, key: str, field_path: str) -> u32 fails { factory_store.StoreError } {
+    let raw = v.require_str(key, field_path)?
+    let .Some(num) = factory_store.parse_u32_strict(raw) else {
+        fail .InvalidInteger { field: field_path.clone(), value: raw, reason: "expected unsigned 32-bit decimal integer" }
+    }
+    num
+}
+
+/// Look up an optional child parsed strictly as `u32` (fails if present and malformed).
+pub fn VdfValue.optional_u32(v: VdfValue, key: str, field_path: str) -> Option<u32> fails { factory_store.StoreError } {
+    let .Some(raw) = v.optional_str(key, field_path)? else { return .None }
+    let .Some(num) = factory_store.parse_u32_strict(raw) else {
+        fail .InvalidInteger { field: field_path.clone(), value: raw, reason: "expected unsigned 32-bit decimal integer" }
+    }
+    .Some(num)
+}
+
+/// Look up a required child parsed strictly as `u64`.
+pub fn VdfValue.require_u64(v: VdfValue, key: str, field_path: str) -> u64 fails { factory_store.StoreError } {
+    let raw = v.require_str(key, field_path)?
+    let .Some(num) = factory_store.parse_u64_strict(raw) else {
+        fail .InvalidInteger { field: field_path.clone(), value: raw, reason: "expected unsigned 64-bit decimal integer" }
+    }
+    num
+}
+
+/// Look up an optional child parsed strictly as `u64` (fails if present and malformed).
+pub fn VdfValue.optional_u64(v: VdfValue, key: str, field_path: str) -> Option<u64> fails { factory_store.StoreError } {
+    let .Some(raw) = v.optional_str(key, field_path)? else { return .None }
+    let .Some(num) = factory_store.parse_u64_strict(raw) else {
+        fail .InvalidInteger { field: field_path.clone(), value: raw, reason: "expected unsigned 64-bit decimal integer" }
+    }
+    .Some(num)
+}
+
+/// Look up a required child parsed strictly as `i64`.
+pub fn VdfValue.require_i64(v: VdfValue, key: str, field_path: str) -> i64 fails { factory_store.StoreError } {
+    let raw = v.require_str(key, field_path)?
+    let .Some(num) = factory_store.parse_i64_strict(raw) else {
+        fail .InvalidInteger { field: field_path.clone(), value: raw, reason: "expected signed 64-bit decimal integer" }
+    }
+    num
+}
+
+/// Look up an optional child parsed strictly as `i64` (fails if present and malformed).
+pub fn VdfValue.optional_i64(v: VdfValue, key: str, field_path: str) -> Option<i64> fails { factory_store.StoreError } {
+    let .Some(raw) = v.optional_str(key, field_path)? else { return .None }
+    let .Some(num) = factory_store.parse_i64_strict(raw) else {
+        fail .InvalidInteger { field: field_path.clone(), value: raw, reason: "expected signed 64-bit decimal integer" }
+    }
+    .Some(num)
+}
+
+/// Look up a required child parsed strictly as `bool`.
+pub fn VdfValue.require_bool(v: VdfValue, key: str, field_path: str) -> bool fails { factory_store.StoreError } {
+    let raw = v.require_str(key, field_path)?
+    let .Some(flag) = factory_store.parse_bool_strict(raw) else {
+        fail .InvalidValue { field: field_path.clone(), message: "expected boolean ('0', '1', 'true', or 'false'), got '$raw'" }
+    }
+    flag
+}
+
+/// Look up a required child map node.
+pub fn VdfValue.require_map(v: VdfValue, key: str, field_path: str) -> view VdfValue from { v } fails { factory_store.StoreError } {
+    let .Some(child) = v.get(key) else {
+        fail .MissingField { field: field_path.clone() }
+    }
+    if !(child is .Map { .. }) {
+        fail .TypeMismatch { field: field_path.clone(), expected: "object" }
+    }
+    child
+}
+
+/// Ergonomic ordered builder for `VdfValue.Map`.
+pub struct VdfBuilder {
+    pub entries: Vec<VdfEntry>
+}
+
+/// Create an empty `VdfBuilder`.
+pub fn VdfBuilder.new() -> VdfBuilder {
+    VdfBuilder { entries: [] }
+}
+
+/// Append a string entry.
+pub fn VdfBuilder.str(mut b: VdfBuilder, key: str, value: str) {
+    b.entries.push(VdfEntry { key: key.clone(), value: .Str { value: value.clone() } })
+}
+
+/// Append an arbitrary child `VdfValue`.
+pub fn VdfBuilder.val(mut b: VdfBuilder, key: str, move value: VdfValue) {
+    b.entries.push(VdfEntry { key: key.clone(), value })
+}
+
+/// Consume the builder and produce a `VdfValue.Map`.
+pub fn VdfBuilder.build(move b: VdfBuilder) -> VdfValue {
+    .Map { entries: b.entries }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level streaming scanner & bounded recursive-descent parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Scanner {
+    pos: u64
+    line: u64
+    col: u64
+    entries_seen: u64
+    opts: VdfOptions
+}
+
+priv enum Token {
+    Eof
+    LBrace { line: u64, col: u64, offset: u64 }
+    RBrace { line: u64, col: u64, offset: u64 }
+    Word { text: str, offset: u64 }
+}
+
+priv fn advance_byte(mut sc: Scanner, b: u8) {
+    sc.pos += 1
+    if b == '\n' {
+        sc.line += 1
+        sc.col = 1
+    } else {
+        sc.col += 1
+    }
+}
+
+priv fn skip_ws_and_comments(bytes: [u8], mut sc: Scanner) {
+    let n = bytes.len()
+    while sc.pos < n {
+        let b = bytes[sc.pos]
+        if factory_store.is_ascii_ws(b) {
+            advance_byte(mut sc, b)
+        } else if b == '/' && sc.pos + 1 < n && bytes[sc.pos + 1] == '/' {
+            advance_byte(mut sc, '/')
+            advance_byte(mut sc, '/')
+            while sc.pos < n {
+                let cb = bytes[sc.pos]
+                advance_byte(mut sc, cb)
+                if cb == '\n' { break }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn read_quoted(bytes: [u8], mut sc: Scanner) -> Token fails { factory_store.StoreError } {
+    let n = bytes.len()
+    let start_line = sc.line
+    let start_col = sc.col
+    let start_off = sc.pos
+    advance_byte(mut sc, '"')
+
+    let seg_start = sc.pos
+    let has_escape = false
+    let buf = std.bytes.Bytes.new()
+
+    while sc.pos < n {
+        let b = bytes[sc.pos]
+        if b == '"' {
+            let text = if !has_escape {
+                factory_store.slice_utf8(bytes, seg_start, sc.pos)?
+            } else {
+                if sc.pos > seg_start {
+                    buf.push_bytes(bytes[seg_start..sc.pos])
+                }
+                factory_store.bytes_into_str(move buf, start_off)?
+            }
+            advance_byte(mut sc, '"')
+            return .Word { text, offset: start_off }
+        }
+        if b == '\\' {
+            let esc_line = sc.line
+            let esc_col = sc.col
+            let esc_off = sc.pos
+            if sc.pos + 1 >= n {
+                fail .UnterminatedString { line: start_line, col: start_col, offset: start_off }
+            }
+            has_escape = true
+            if sc.pos > seg_start {
+                buf.push_bytes(bytes[seg_start..sc.pos])
+            }
+            let esc = bytes[sc.pos + 1]
+            advance_byte(mut sc, '\\')
+            match esc {
+                'n' => {
+                    buf.push_byte('\n')
+                    advance_byte(mut sc, esc)
+                }
+                't' => {
+                    buf.push_byte('\t')
+                    advance_byte(mut sc, esc)
+                }
+                'r' => {
+                    buf.push_byte('\r')
+                    advance_byte(mut sc, esc)
+                }
+                '\\' => {
+                    buf.push_byte('\\')
+                    advance_byte(mut sc, esc)
+                }
+                '"' => {
+                    buf.push_byte('"')
+                    advance_byte(mut sc, esc)
+                }
+                _ => {
+                    if sc.opts.allow_unknown_escapes {
+                        // Emit backslash literally and leave `esc` unconsumed so
+                        // multi-byte UTF-8 sequences stay intact.
+                        buf.push_byte('\\')
+                    } else {
+                        fail .InvalidEscape { line: esc_line, col: esc_col, offset: esc_off, byte: esc }
+                    }
+                }
+            }
+            seg_start = sc.pos
+        } else {
+            advance_byte(mut sc, b)
+        }
+    }
+    fail .UnterminatedString { line: start_line, col: start_col, offset: start_off }
+}
+
+priv fn read_unquoted(bytes: [u8], mut sc: Scanner) -> Token fails { factory_store.StoreError } {
+    let n = bytes.len()
+    let start_off = sc.pos
+    while sc.pos < n {
+        let b = bytes[sc.pos]
+        if factory_store.is_ascii_ws(b) || b == '{' || b == '}' || b == '"' {
+            break
+        }
+        if b == '/' && sc.pos + 1 < n && bytes[sc.pos + 1] == '/' {
+            break
+        }
+        advance_byte(mut sc, b)
+    }
+    let text = factory_store.slice_utf8(bytes, start_off, sc.pos)?
+    .Word { text, offset: start_off }
+}
+
+priv fn next_token(bytes: [u8], mut sc: Scanner) -> Token fails { factory_store.StoreError } {
+    skip_ws_and_comments(bytes, mut sc)
+    if sc.pos >= bytes.len() {
+        return .Eof
+    }
+    let b = bytes[sc.pos]
+    let line = sc.line
+    let col = sc.col
+    let offset = sc.pos
+    if b == '{' {
+        advance_byte(mut sc, '{')
+        .LBrace { line, col, offset }
+    } else if b == '}' {
+        advance_byte(mut sc, '}')
+        .RBrace { line, col, offset }
+    } else if b == '"' {
+        read_quoted(bytes, mut sc)?
+    } else {
+        read_unquoted(bytes, mut sc)?
+    }
+}
+
+priv fn insert_entry(
+    mut entries: Vec<VdfEntry>,
+    mut seen: Map<str, u64>,
+    policy: DuplicatePolicy,
+    move key: str,
+    move value: VdfValue,
+    offset: u64,
+) fails { factory_store.StoreError } {
+    match policy {
+        .KeepAll => {
+            entries.push(VdfEntry { key, value })
+        }
+        .KeepFirst => {
+            let lower = port_manifest.to_ascii_lower(key)
+            if !seen.contains(lower) {
+                seen.insert(move lower, entries.len())
+                entries.push(VdfEntry { key, value })
+            }
+        }
+        .KeepLast => {
+            let lower = port_manifest.to_ascii_lower(key)
+            if seen.get_cloned(lower) is .Some(idx) {
+                entries[idx] = VdfEntry { key, value }
+            } else {
+                seen.insert(move lower, entries.len())
+                entries.push(VdfEntry { key, value })
+            }
+        }
+        .Reject => {
+            let lower = port_manifest.to_ascii_lower(key)
+            if seen.contains(lower) {
+                fail .DuplicateKey { key, offset }
+            }
+            seen.insert(move lower, entries.len())
+            entries.push(VdfEntry { key, value })
+        }
+    }
+}
+
+priv fn parse_map(
+    bytes: [u8],
+    mut sc: Scanner,
+    depth: u64,
+    expect_close: bool,
+    open_line: u64,
+    open_col: u64,
+    open_off: u64,
+) -> Vec<VdfEntry> fails { factory_store.StoreError } {
+    let entries: Vec<VdfEntry> = []
+    let seen: Map<str, u64> = Map.new()
+    loop {
+        match next_token(bytes, mut sc)? {
+            .Eof => {
+                if expect_close {
+                    fail .UnterminatedObject { line: open_line, col: open_col, offset: open_off }
+                }
+                return entries
+            }
+            .RBrace { line, col, offset } => {
+                if !expect_close {
+                    fail .UnexpectedCloseBrace { line, col, offset }
+                }
+                return entries
+            }
+            .LBrace { line, col, offset } => {
+                fail .Syntax { line, col, offset, message: "unexpected '{' without preceding key" }
+            }
+            .Word { text: key, offset: key_off } => {
+                let value: VdfValue = match next_token(bytes, mut sc)? {
+                    .Eof => {
+                        fail .UnexpectedEof { offset: sc.pos, message: "missing value for key '$key'" }
+                    }
+                    .RBrace { line, col, offset } => {
+                        fail .Syntax { line, col, offset, message: "missing value for key '$key' before '}'" }
+                    }
+                    .Word { text: s, .. } => .Str { value: s }
+                    .LBrace { line: bl, col: bc, offset: bo } => {
+                        let next_depth = depth + 1
+                        if next_depth > sc.opts.max_depth {
+                            fail .MaxDepthExceeded { depth: next_depth, max: sc.opts.max_depth, offset: bo }
+                        }
+                        let children = parse_map(bytes, mut sc, next_depth, true, bl, bc, bo)?
+                        .Map { entries: children }
+                    }
+                }
+                sc.entries_seen += 1
+                if sc.entries_seen > sc.opts.max_entries {
+                    fail .LimitExceeded {
+                        context: "VDF entry count",
+                        actual: sc.entries_seen,
+                        limit: sc.opts.max_entries,
+                    }
+                }
+                insert_entry(mut entries, mut seen, sc.opts.duplicates, move key, move value, key_off)?
+            }
+        }
+    }
+}
+
+/// Parse a raw UTF-8 byte slice as a Valve KeyValues text VDF/ACF document using `opts`.
+pub fn parse_bytes_with(data: [u8], opts: VdfOptions) -> VdfValue fails { factory_store.StoreError } {
+    if opts.max_depth > factory_store.MAX_DEPTH {
+        fail .LimitExceeded { context: "VDF max_depth", actual: opts.max_depth, limit: factory_store.MAX_DEPTH }
+    }
+    if (try std.text.from_utf8_slice(data)) is .Err(_) {
+        fail .InvalidUtf8 { offset: 0, message: "input is not valid UTF-8" }
+    }
+    let nul = std.bytes.find_byte(data, 0, data.len(), 0u8)
+    if nul < data.len() {
+        fail .Syntax { line: 1, col: nul + 1, offset: nul, message: "embedded NUL byte is not allowed in text VDF" }
+    }
+    let start: u64 = if data.len() >= 3 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        3
+    } else {
+        0
+    }
+    let sc = Scanner { pos: start, line: 1, col: 1, entries_seen: 0, opts }
+    let entries = parse_map(data, mut sc, 0, false, 1, 1, 0)?
+    .Map { entries }
+}
+
+/// Parse a UTF-8 string as a Valve KeyValues text VDF/ACF document using `opts`.
+pub fn parse_with(input: str, opts: VdfOptions) -> VdfValue fails { factory_store.StoreError } {
+    let bytes: [u8] = input
+    parse_bytes_with(bytes, opts)?
+}
+
+/// Parse a raw UTF-8 byte slice with default strict options (`MAX_DEPTH = 64`, `KeepAll`).
+pub fn parse_bytes(data: [u8]) -> VdfValue fails { factory_store.StoreError } {
+    parse_bytes_with(data, VdfOptions {})?
+}
+
+/// Parse a UTF-8 string with default strict options (`MAX_DEPTH = 64`, `KeepAll`).
+pub fn parse(input: str) -> VdfValue fails { factory_store.StoreError } {
+    parse_with(input, VdfOptions {})?
+}
+
+// ---------------------------------------------------------------------------
+// Canonical serializer
+// ---------------------------------------------------------------------------
+
+priv fn push_escaped_quoted(mut out: std.bytes.Bytes, s: str) fails { factory_store.StoreError } {
+    out.push_byte('"')
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 0u8 {
+            fail .InvalidValue { field: "vdf", message: "cannot serialize embedded NUL byte in text VDF" }
+        } else if b == '\\' {
+            out.push_bytes(b"\\\\")
+        } else if b == '"' {
+            out.push_bytes(b"\\\"")
+        } else if b == '\n' {
+            out.push_bytes(b"\\n")
+        } else if b == '\t' {
+            out.push_bytes(b"\\t")
+        } else if b == '\r' {
+            out.push_bytes(b"\\r")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, indent: str, depth: u64) {
+    for _ in 0u64..depth {
+        out.push_str(indent)
+    }
+}
+
+priv fn write_entries(
+    mut out: std.bytes.Bytes,
+    entries: [VdfEntry],
+    depth: u64,
+    opts: VdfFormatOptions,
+) fails { factory_store.StoreError } {
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        push_indent(mut out, opts.indent, depth)
+        push_escaped_quoted(mut out, entry.key)?
+        match entry.value {
+            .Str { value } => {
+                out.push_str(opts.separator)
+                push_escaped_quoted(mut out, value)?
+                out.push_byte('\n')
+            }
+            .Map { entries: children } => {
+                let next_depth = depth + 1
+                if next_depth > opts.max_depth {
+                    fail .MaxDepthExceeded { depth: next_depth, max: opts.max_depth, offset: out.len() }
+                }
+                out.push_byte('\n')
+                push_indent(mut out, opts.indent, depth)
+                out.push_bytes(b"{\n")
+                write_entries(mut out, children.view_of(), next_depth, opts)?
+                push_indent(mut out, opts.indent, depth)
+                out.push_bytes(b"}\n")
+            }
+        }
+    }
+}
+
+/// Escape and double-quote a single VDF text token (rejecting embedded NUL).
+pub fn quote_token(s: str) -> str fails { factory_store.StoreError } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    push_escaped_quoted(mut out, s)?
+    factory_store.bytes_into_str(move out, 0)?
+}
+
+/// Serialize a root `VdfValue.Map` using custom formatting options.
+pub fn serialize_with(doc: VdfValue, opts: VdfFormatOptions) -> str fails { factory_store.StoreError } {
+    let .Some(entries) = doc.as_map() else {
+        fail .TypeMismatch { field: "$", expected: "root VDF map" }
+    }
+    if opts.max_depth > factory_store.MAX_DEPTH {
+        fail .LimitExceeded { context: "VDF max_depth", actual: opts.max_depth, limit: factory_store.MAX_DEPTH }
+    }
+    if factory_store.contains_nul(opts.indent) || factory_store.contains_nul(opts.separator) {
+        fail .InvalidValue { field: "options", message: "indent and separator must not contain NUL" }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    write_entries(mut out, entries, 0, opts)?
+    factory_store.bytes_into_str(move out, 0)?
+}
+
+/// Serialize a root `VdfValue.Map` into canonical tab-indented Valve KeyValues text (LF endings).
+pub fn serialize(doc: VdfValue) -> str fails { factory_store.StoreError } {
+    serialize_with(doc, VdfFormatOptions {})?
+}

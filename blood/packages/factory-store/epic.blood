@@ -1,0 +1,328 @@
+/// Read-only Epic Games `.item` JSON manifest parser and directory discovery.
+///
+/// Parses strictly via `std.json.Doc.parse_with` with `surrogates: .Reject` and
+/// bounded depth (`MAX_DEPTH = 64`), rejecting lone surrogates, floating-point or
+/// negative `InstallSize` values, type mismatches, missing required fields, and
+/// path-traversal payloads without spawning processes or touching the network.
+namespace factory_store.epic
+
+/// Parsed subset of an Epic Games Launcher `.item` installation manifest.
+@derive(Eq, Show)
+pub struct EpicItemManifest {
+    pub catalog_item_id: str
+    pub app_name: str
+    pub display_name: str
+    pub install_location: str
+    pub launch_executable: str
+    pub app_version_string: str
+    pub install_size: u64
+    pub is_incomplete_install: bool
+}
+
+/// True when `bIsIncompleteInstall` is `false`.
+pub fn EpicItemManifest.is_fully_installed(m: EpicItemManifest) -> bool {
+    !m.is_incomplete_install
+}
+
+/// Return `launch_executable` with `\` normalized to `/`.
+pub fn EpicItemManifest.normalized_launch_executable(m: EpicItemManifest) -> str {
+    std.text.replace_ascii_byte(m.launch_executable, '\\', '/')
+}
+
+/// An Epic Games `.item` manifest discovered in a manifests directory.
+@derive(Eq, Show)
+pub struct InstalledEpicApp {
+    pub manifest: EpicItemManifest
+    pub manifest_path: str
+    pub install_dir_exists: bool
+}
+
+/// Full output of read-only Epic `.item` discovery, including non-fatal warnings.
+@derive(Eq, Show)
+pub struct EpicDiscoveryReport {
+    pub apps: Vec<InstalledEpicApp>
+    pub warnings: Vec<factory_store.DiscoveryWarning>
+}
+
+priv fn raw_is_float_token(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn req_str(root: std.json.DocNode, key: str) -> str fails { factory_store.StoreError } {
+    let .Some(node) = root.get(key) else {
+        fail .MissingField { field: key.clone() }
+    }
+    let .Some(s) = node.as_str() else {
+        fail .TypeMismatch { field: key.clone(), expected: "string" }
+    }
+    s
+}
+
+priv fn opt_str(root: std.json.DocNode, key: str) -> str fails { factory_store.StoreError } {
+    let .Some(node) = root.get(key) else { return "" }
+    let .Some(s) = node.as_str() else {
+        fail .TypeMismatch { field: key.clone(), expected: "string" }
+    }
+    s
+}
+
+priv fn opt_u64(root: std.json.DocNode, key: str) -> u64 fails { factory_store.StoreError } {
+    let .Some(node) = root.get(key) else { return 0u64 }
+    if !node.is_number() {
+        fail .TypeMismatch { field: key.clone(), expected: "unsigned integer" }
+    }
+    let raw = node.raw_bytes()
+    if raw_is_float_token(raw) {
+        fail .TypeMismatch { field: key.clone(), expected: "unsigned integer (not float)" }
+    }
+    if raw.len() > 0 && raw[0] == '-' {
+        fail .InvalidInteger {
+            field: key.clone(),
+            value: std.text.from_utf8_lossy(raw),
+            reason: "expected non-negative 64-bit integer",
+        }
+    }
+    let .Some(v) = node.as_u64() else {
+        fail .InvalidInteger {
+            field: key.clone(),
+            value: std.text.from_utf8_lossy(raw),
+            reason: "unsigned integer out of u64 range",
+        }
+    }
+    v
+}
+
+priv fn opt_bool(root: std.json.DocNode, key: str) -> bool fails { factory_store.StoreError } {
+    let .Some(node) = root.get(key) else { return false }
+    let .Some(flag) = node.as_bool() else {
+        fail .TypeMismatch { field: key.clone(), expected: "boolean" }
+    }
+    flag
+}
+
+/// Parse an Epic Games Launcher `.item` JSON manifest string strictly.
+pub fn parse_epic_item(json: str) -> EpicItemManifest fails { factory_store.StoreError } {
+    let opts = std.json.ParseOptions {
+        max_depth: factory_store.MAX_DEPTH,
+        surrogates: .Reject,
+    }
+    let doc = try {
+        std.json.Doc.parse_with(json, opts)?
+    } catch {
+        bad => {
+            let src_bytes: [u8] = json
+            fail .Json {
+                offset: .Some(bad.offset()),
+                field: bad.path(),
+                message: bad.format_in(src_bytes),
+            }
+        }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail .TypeMismatch { field: "$", expected: "JSON object" }
+    }
+
+    let catalog_item_id = req_str(root, "CatalogItemId")?
+    let app_name = req_str(root, "AppName")?
+    if app_name.is_empty() || factory_store.contains_nul(app_name) {
+        fail .InvalidValue { field: "AppName", message: "AppName must be non-empty without NUL" }
+    }
+    let display_name = req_str(root, "DisplayName")?
+    let install_location = req_str(root, "InstallLocation")?
+    if install_location.is_empty()
+        || factory_store.contains_nul(install_location)
+        || factory_store.has_ascii_control(install_location)
+    {
+        fail .InvalidPath { path: install_location, reason: "InstallLocation is empty or contains control bytes" }
+    }
+    if factory_store.has_traversal_segment(install_location) {
+        fail .PathTraversal { path: install_location, reason: "InstallLocation contains '..' segment" }
+    }
+
+    let launch_executable = opt_str(root, "LaunchExecutable")?
+    if !launch_executable.is_empty() {
+        factory_store.validate_safe_relative_path(launch_executable)?
+    }
+    let app_version_string = opt_str(root, "AppVersionString")?
+    let install_size = opt_u64(root, "InstallSize")?
+    let is_incomplete_install = opt_bool(root, "bIsIncompleteInstall")?
+
+    EpicItemManifest {
+        catalog_item_id,
+        app_name,
+        display_name,
+        install_location,
+        launch_executable,
+        app_version_string,
+        install_size,
+        is_incomplete_install,
+    }
+}
+
+/// Read and parse an Epic `.item` manifest file without following a trailing symlink.
+pub fn parse_epic_item_file(path: str) -> EpicItemManifest needs { std.sys.Fs } fails { factory_store.StoreError } {
+    let text = factory_store.read_text_bounded_nofollow(path, factory_store.MAX_MANIFEST_BYTES)?
+    parse_epic_item(text)?
+}
+
+/// Resolve the default Epic `.item` manifests directory from `PORT_EPIC_MANIFESTS_DIR` or `$HOME`.
+pub fn default_epic_manifests_dir() -> Option<str> needs { std.sys.Env } {
+    if factory_store.env_non_empty("PORT_EPIC_MANIFESTS_DIR") is .Some(override_dir) {
+        if (try factory_store.sanitize_host_path(override_dir)) is .Ok(clean) {
+            return .Some(clean)
+        }
+        return .None
+    }
+    if factory_store.env_non_empty("HOME") is .Some(home) {
+        if (try factory_store.sanitize_host_path(home)) is .Ok(clean_home) {
+            return .Some(
+                std.path.join(clean_home, "Library/Application Support/Epic/EpicGamesLauncher/Data/Manifests"),
+            )
+        }
+    }
+    .None
+}
+
+priv fn push_warn(mut warnings: Vec<factory_store.DiscoveryWarning>, path: str, message: str) {
+    warnings.push(factory_store.DiscoveryWarning { path: path.clone(), message: message.clone() })
+}
+
+/// Scan `dir` for `*.item` Epic Games manifests, skipping symlinks and recording
+/// non-fatal per-file warnings. Deduplicates by `app_name` in sorted filename order.
+pub fn discover_epic_manifests_report(dir: str) -> EpicDiscoveryReport needs { std.sys.Fs } {
+    let apps: Vec<InstalledEpicApp> = []
+    let warnings: Vec<factory_store.DiscoveryWarning> = []
+    let clean = match (try factory_store.sanitize_host_path(dir)) {
+        .Ok(p) => p
+        .Err(err) => {
+            push_warn(mut warnings, dir, "skipped unsafe directory: ${err.to_string()}")
+            return EpicDiscoveryReport { apps, warnings }
+        }
+    }
+    let .Some(dkind) = factory_store.lstat_kind(clean) else {
+        return EpicDiscoveryReport { apps, warnings }
+    }
+    if dkind is .Symlink {
+        push_warn(mut warnings, clean, "skipped symlinked manifests directory")
+        return EpicDiscoveryReport { apps, warnings }
+    }
+    if !(dkind is .Dir) {
+        push_warn(mut warnings, clean, "manifests path is not a directory")
+        return EpicDiscoveryReport { apps, warnings }
+    }
+    let entries = match (try std.sys.Fs.list(clean)) {
+        .Ok(es) => es
+        .Err(err) => {
+            push_warn(mut warnings, clean, "failed to list directory: ${factory_store.io_kind_str(err.kind)}")
+            return EpicDiscoveryReport { apps, warnings }
+        }
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    let seen: Set<str> = Set.new()
+    for ent in entries {
+        if !factory_store.ends_with_ignore_ascii_case(ent.name, ".item") {
+            continue
+        }
+        if (try factory_store.validate_single_dir_name(ent.name)) is .Err(err) {
+            push_warn(mut warnings, clean, "skipped unsafe manifest entry '${ent.name}': ${err.to_string()}")
+            continue
+        }
+        let item_path = std.path.join(clean, ent.name)
+        if ent.kind is .Symlink {
+            push_warn(mut warnings, item_path, "skipped symlinked .item manifest")
+            continue
+        }
+        let .Some(fkind) = factory_store.lstat_kind(item_path) else {
+            push_warn(mut warnings, item_path, "failed to stat .item manifest")
+            continue
+        }
+        if fkind is .Symlink {
+            push_warn(mut warnings, item_path, "skipped symlinked .item manifest")
+            continue
+        }
+        if !(fkind is .File) {
+            push_warn(mut warnings, item_path, "skipped non-regular .item manifest")
+            continue
+        }
+        let manifest = match (try parse_epic_item_file(item_path)) {
+            .Ok(m) => m
+            .Err(err) => {
+                push_warn(mut warnings, item_path, err.to_string())
+                continue
+            }
+        }
+        if seen.contains(manifest.app_name) {
+            continue
+        }
+        let install_dir_exists = if manifest.install_location.byte(0) == '/' {
+            match factory_store.lstat_kind(manifest.install_location) {
+                .Some(ik) => {
+                    if ik is .Symlink {
+                        push_warn(mut warnings, manifest.install_location, "skipped symlinked install directory")
+                        continue
+                    }
+                    ik is .Dir
+                }
+                .None => false
+            }
+        } else {
+            false
+        }
+        let _ = seen.insert(manifest.app_name.clone())
+        apps.push(InstalledEpicApp { manifest, manifest_path: item_path, install_dir_exists })
+    }
+
+    EpicDiscoveryReport { apps, warnings }
+}
+
+/// Discover valid Epic Games `.item` manifests in `dir`, deduplicated by `app_name`.
+///
+/// Use `discover_epic_manifests_report` to inspect per-file warnings and install paths.
+pub fn discover_epic_manifests(dir: str) -> Vec<EpicItemManifest> needs { std.sys.Fs } {
+    let report = discover_epic_manifests_report(dir)
+    let out: Vec<EpicItemManifest> = Vec.with_capacity(report.apps.len())
+    for app in move report.apps {
+        out.push(move app.manifest)
+    }
+    out
+}
+
+/// Discover Epic Games `.item` manifests using `default_epic_manifests_dir()`.
+pub fn discover_default_epic_manifests() -> EpicDiscoveryReport needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = default_epic_manifests_dir() else {
+        return EpicDiscoveryReport { apps: [], warnings: [] }
+    }
+    discover_epic_manifests_report(dir)
+}
+
+/// Build a starter `GameManifest` draft from a parsed `EpicItemManifest`.
+pub fn extract_epic_app_metadata(item: EpicItemManifest) -> port_manifest.manifest.GameManifest {
+    let m = port_manifest.manifest.GameManifest.new()
+    let title = if !item.display_name.is_empty() {
+        item.display_name.clone()
+    } else {
+        item.app_name.clone()
+    }
+    m.id = .Some(factory_store.sanitize_app_slug(title))
+    m.name = .Some(title)
+    m.store = .Some("epic")
+    m.app_id = .Some(item.app_name.clone())
+    if !item.launch_executable.is_empty() {
+        let exe = item.normalized_launch_executable()
+        if std.path.parent_view(exe) is .Some(dir) && !dir.is_empty() {
+            m.working_dir = .Some(dir.to_owned())
+        } else {
+            m.working_dir = .Some(".")
+        }
+        m.exe = .Some(exe)
+    }
+    m
+}

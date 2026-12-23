@@ -1,0 +1,519 @@
+/// Pure-Blood, zero-FFI Valve text/binary VDF/ACF parsers and read-only local
+/// storefront manifest discovery (`factory_store`).
+///
+/// Submodules:
+/// - `factory_store.vdf_text`: strict Valve KeyValues text VDF/ACF parser and canonical serializer
+/// - `factory_store.vdf_binary`: strict Valve binary VDF and `appinfo.vdf` v27-v29 payload parser
+/// - `factory_store.steam`: read-only Steam `libraryfolders.vdf` / `appmanifest_*.acf` discovery,
+///   PE32+ launch-candidate detection, and starter `GameManifest` extraction
+/// - `factory_store.epic`: read-only Epic Games `.item` JSON manifest parser and discovery
+namespace factory_store
+
+/// Maximum permitted container nesting depth for text VDF, binary VDF, and Epic `.item` JSON.
+pub const MAX_DEPTH: u64 = 64
+
+/// Default upper bound on total key/value entries parsed from a single VDF document.
+pub const MAX_ENTRIES: u64 = 1_000_000
+
+/// Maximum byte size accepted when reading a single text manifest (`.vdf`, `.acf`, `.item`).
+pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum byte size accepted for a single `appinfo.vdf` application record.
+pub const MAX_APPINFO_RECORD_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum entry count accepted for an `appinfo.vdf` v29 string table.
+pub const MAX_STRING_TABLE_ENTRIES: u64 = 2_000_000
+
+/// Typed error returned by `factory_store` parsers, validators, and file helpers.
+@derive(Eq)
+pub enum StoreError {
+    Syntax { line: u64, col: u64, offset: u64, message: str }
+    UnterminatedString { line: u64, col: u64, offset: u64 }
+    UnterminatedObject { line: u64, col: u64, offset: u64 }
+    UnexpectedCloseBrace { line: u64, col: u64, offset: u64 }
+    InvalidEscape { line: u64, col: u64, offset: u64, byte: u8 }
+    DuplicateKey { key: str, offset: u64 }
+    MaxDepthExceeded { depth: u64, max: u64, offset: u64 }
+    LimitExceeded { context: str, actual: u64, limit: u64 }
+    UnexpectedEof { offset: u64, message: str }
+    InvalidUtf8 { offset: u64, message: str }
+    UnknownBinaryTag { tag: u8, offset: u64 }
+    TrailingData { offset: u64, remaining: u64 }
+    InvalidStringTableIndex { index: u32, count: u64, offset: u64 }
+    UnsupportedVersion { format: str, magic: u32 }
+    Overflow { offset: u64, message: str }
+    MissingField { field: str }
+    TypeMismatch { field: str, expected: str }
+    InvalidInteger { field: str, value: str, reason: str }
+    InvalidValue { field: str, message: str }
+    PathTraversal { path: str, reason: str }
+    InvalidPath { path: str, reason: str }
+    SymlinkRejected { path: str }
+    Json { offset: Option<u64>, field: Option<str>, message: str }
+    NotFound { path: str }
+    Io { path: str, message: str }
+}
+
+/// Format a `StoreError` into a single-line human-readable diagnostic string.
+pub fn StoreError.to_string(err: StoreError) -> str {
+    match err {
+        .Syntax { line, col, message, .. } => "syntax error at $line:$col: $message"
+        .UnterminatedString { line, col, .. } => "unterminated quoted string starting at $line:$col"
+        .UnterminatedObject { line, col, .. } => "unterminated object starting at $line:$col"
+        .UnexpectedCloseBrace { line, col, .. } => "unexpected '}' at $line:$col"
+        .InvalidEscape { line, col, byte, .. } => {
+            let hex = std.text.fmt_hex_u64(byte.to_u64(), 2)
+            "invalid escape sequence '\\0x$hex' at $line:$col"
+        }
+        .DuplicateKey { key, offset } => "duplicate key '$key' at byte $offset"
+        .MaxDepthExceeded { depth, max, offset } => {
+            "nesting depth $depth exceeds maximum $max at byte $offset"
+        }
+        .LimitExceeded { context, actual, limit } => {
+            "$context limit exceeded ($actual > $limit)"
+        }
+        .UnexpectedEof { offset, message } => "unexpected EOF at byte $offset: $message"
+        .InvalidUtf8 { offset, message } => "invalid UTF-8 at byte $offset: $message"
+        .UnknownBinaryTag { tag, offset } => {
+            let hex = std.text.fmt_hex_u64(tag.to_u64(), 2)
+            "unknown binary VDF tag 0x$hex at byte $offset"
+        }
+        .TrailingData { offset, remaining } => {
+            "$remaining trailing byte(s) after end of document at byte $offset"
+        }
+        .InvalidStringTableIndex { index, count, offset } => {
+            "string table index $index out of range (len $count) at byte $offset"
+        }
+        .UnsupportedVersion { format, magic } => {
+            let hex = std.text.fmt_hex_u64(magic.to_u64(), 8)
+            "unsupported $format magic 0x$hex"
+        }
+        .Overflow { offset, message } => "integer overflow at byte $offset: $message"
+        .MissingField { field } => "missing required field '$field'"
+        .TypeMismatch { field, expected } => "field '$field': expected $expected"
+        .InvalidInteger { field, value, reason } => {
+            "field '$field': invalid integer '$value' ($reason)"
+        }
+        .InvalidValue { field, message } => "field '$field': $message"
+        .PathTraversal { path, reason } => "path traversal rejected '$path': $reason"
+        .InvalidPath { path, reason } => "invalid path '$path': $reason"
+        .SymlinkRejected { path } => "symlink rejected '$path'"
+        .Json { offset, field, message } => {
+            let out = std.text.Builder.with_capacity(message.len() + 48)
+            if field is .Some(f) {
+                out.push_str("field '")
+                out.push_str(f)
+                out.push_str("': ")
+            }
+            out.push_str(message)
+            if offset is .Some(off) {
+                out.push_str(" (at byte ")
+                out.push_u64(off)
+                out.push_byte(')')
+            }
+            out.finish()
+        }
+        .NotFound { path } => "not found: '$path'"
+        .Io { path, message } => {
+            if path.is_empty() { "I/O error: $message" } else { "$path: $message" }
+        }
+    }
+}
+
+impl std.Show for StoreError {
+    fn show(x: StoreError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Non-fatal per-file warning emitted during read-only library discovery.
+@derive(Eq, Show)
+pub struct DiscoveryWarning {
+    pub path: str
+    pub message: str
+}
+
+/// Convert `std.sys.IoKind` into a concise diagnostic string.
+pub fn io_kind_str(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument or size limit exceeded"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "OS error $code"
+    }
+}
+
+/// Map a `std.sys.IoError` into `StoreError.Io`.
+pub fn map_io_err(path: str, action: str, err: std.sys.IoError) -> StoreError {
+    .Io { path: path.clone(), message: "$action: ${io_kind_str(err.kind)}" }
+}
+
+/// Lowercase a single ASCII byte (`A`..=`Z` -> `a`..=`z`).
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// True when `b` is an ASCII letter (`A`..=`Z` or `a`..=`z`).
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// True when `b` is an ASCII decimal digit (`0`..=`9`).
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// True when `b` is an ASCII alphanumeric byte.
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// True when `b` is an ASCII whitespace byte.
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// True when `s` contains an embedded NUL (`0x00`) byte.
+pub fn contains_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), 0u8) < s.len()
+}
+
+/// True when `s` starts with `prefix` under ASCII case-insensitive comparison.
+pub fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    let sl = s.len()
+    let pl = prefix.len()
+    if pl > sl { return false }
+    for i in 0u64..pl {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` ends with `suffix` under ASCII case-insensitive comparison.
+pub fn ends_with_ignore_ascii_case(s: str, suffix: str) -> bool {
+    let sl = s.len()
+    let xl = suffix.len()
+    if xl > sl { return false }
+    let off = sl - xl
+    for i in 0u64..xl {
+        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Safely decode `bytes[from..to]` as strict UTF-8 without slicing a `str`.
+pub fn slice_utf8(bytes: [u8], from: u64, to: u64) -> str fails { StoreError } {
+    if from > to || to > bytes.len() {
+        fail .Overflow { offset: from, message: "slice range out of bounds" }
+    }
+    try {
+        std.text.from_utf8_slice(bytes[from..to])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: from, message: "invalid UTF-8 bytes" }
+    }
+}
+
+/// Convert an owned `std.bytes.Bytes` buffer into `str` with strict UTF-8 checking.
+pub fn bytes_into_str(move buf: std.bytes.Bytes, offset: u64) -> str fails { StoreError } {
+    try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset, message: "invalid UTF-8 bytes" }
+    }
+}
+
+/// Parse a strict signed base-10 `i64` (optional leading `-`, no `+`, spaces, or underscores).
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let start: u64 = if s.byte(0) == '-' { 1 } else { 0 }
+    if start == n { return .None }
+    for i in start..n {
+        if !is_ascii_digit(s.byte(i)) { return .None }
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Parse a strict unsigned base-10 `u64` (digits only, no sign/whitespace/underscores).
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    port_manifest.parse_u64_strict(s)
+}
+
+/// Parse a strict unsigned base-10 `u32` (digits only, no sign/whitespace/underscores).
+pub fn parse_u32_strict(s: str) -> Option<u32> {
+    port_manifest.parse_u32_strict(s)
+}
+
+/// Parse a strict VDF/config boolean string (`1`/`0`/`true`/`false`, ASCII case-insensitive).
+pub fn parse_bool_strict(s: str) -> Option<bool> {
+    if s == "1" || std.text.eq_ignore_ascii_case(s, "true") {
+        .Some(true)
+    } else if s == "0" || std.text.eq_ignore_ascii_case(s, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Compare two `u32` values.
+pub fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Compare two `u64` values.
+pub fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Compare two strings by ASCII-lowercased byte order, breaking ties by exact UTF-8 byte order.
+pub fn cmp_ascii_ci_then_exact(a: str, b: str) -> Ordering {
+    let al = port_manifest.to_ascii_lower(a)
+    let bl = port_manifest.to_ascii_lower(b)
+    let c = std.text.cmp(al, bl)
+    if c is .Equal { std.text.cmp(a, b) } else { c }
+}
+
+/// True when `path` contains a `..` segment (splitting on both `/` and `\`).
+pub fn has_traversal_segment(path: str) -> bool {
+    let n = path.len()
+    let start: u64 = 0
+    while start <= n {
+        let end = start
+        while end < n && path.byte(end) != '/' && path.byte(end) != '\\' {
+            end += 1
+        }
+        if end - start == 2 && path.byte(start) == '.' && path.byte(start + 1) == '.' {
+            return true
+        }
+        if end == n { break }
+        start = end + 1
+    }
+    false
+}
+
+/// True when `s` starts with a Windows drive-letter prefix such as `C:` or `c:`.
+pub fn has_win_drive_prefix(s: str) -> bool {
+    s.len() >= 2 && is_ascii_alpha(s.byte(0)) && s.byte(1) == ':'
+}
+
+/// True when `s` contains any ASCII control character (`< 0x20` or `0x7F`).
+pub fn has_ascii_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+/// Validate a single safe directory name (as required for Steam `installdir`).
+///
+/// Rejects empty or whitespace-only names, `.`, `..`, any `..` substring, `/`, `\`,
+/// NUL, and ASCII control characters.
+pub fn validate_single_dir_name(name: str) fails { StoreError } {
+    if name.is_empty() {
+        fail .InvalidPath { path: name.clone(), reason: "directory name is empty" }
+    }
+    if contains_nul(name) {
+        fail .InvalidPath { path: name.clone(), reason: "directory name contains NUL byte" }
+    }
+    if has_ascii_control(name) {
+        fail .InvalidPath { path: name.clone(), reason: "directory name contains control byte" }
+    }
+    let all_ws = true
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' {
+            fail .PathTraversal { path: name.clone(), reason: "directory name must not contain path separators" }
+        }
+        if !is_ascii_ws(b) {
+            all_ws = false
+        }
+    }
+    if all_ws {
+        fail .InvalidPath { path: name.clone(), reason: "directory name is whitespace-only" }
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        fail .PathTraversal { path: name.clone(), reason: "directory name must not contain '.' or '..' traversal" }
+    }
+    if has_win_drive_prefix(name) {
+        fail .PathTraversal { path: name.clone(), reason: "directory name must not contain a drive prefix" }
+    }
+}
+
+/// Validate a safe relative path (allowing `/` or `\`, normalized by callers to `/`).
+///
+/// Rejects empty strings, leading `/` or `\`, Windows drive prefixes, NUL or ASCII
+/// control characters, and any `..` segment.
+pub fn validate_safe_relative_path(rel: str) fails { StoreError } {
+    if rel.is_empty() {
+        fail .InvalidPath { path: rel.clone(), reason: "relative path is empty" }
+    }
+    if contains_nul(rel) {
+        fail .InvalidPath { path: rel.clone(), reason: "relative path contains NUL byte" }
+    }
+    if has_ascii_control(rel) {
+        fail .InvalidPath { path: rel.clone(), reason: "relative path contains control byte" }
+    }
+    let first = rel.byte(0)
+    if first == '/' || first == '\\' {
+        fail .PathTraversal { path: rel.clone(), reason: "expected relative path, got absolute path" }
+    }
+    if has_win_drive_prefix(rel) {
+        fail .PathTraversal { path: rel.clone(), reason: "relative path must not contain a drive prefix" }
+    }
+    if has_traversal_segment(rel) {
+        fail .PathTraversal { path: rel.clone(), reason: "relative path contains '..' segment" }
+    }
+}
+
+/// Trim trailing `/` bytes from a POSIX path, preserving `"/"` for root.
+pub fn trim_trailing_slashes(path: str) -> str {
+    let bytes: [u8] = path
+    let end = bytes.len()
+    while end > 1 && bytes[end - 1] == '/' {
+        end -= 1
+    }
+    try {
+        std.text.from_utf8_slice(bytes[0..end])?
+    } catch {
+        std.Malformed { .. } => path.clone()
+    }
+}
+
+/// Validate a caller-supplied POSIX path for read-only filesystem lookup
+/// (non-empty, no NUL, no ASCII control bytes, no `..` segment) and trim trailing `/`.
+pub fn sanitize_host_path(path: str) -> str fails { StoreError } {
+    if path.is_empty() {
+        fail .InvalidPath { path: path.clone(), reason: "path is empty" }
+    }
+    if contains_nul(path) {
+        fail .InvalidPath { path: path.clone(), reason: "path contains NUL byte" }
+    }
+    if has_ascii_control(path) {
+        fail .InvalidPath { path: path.clone(), reason: "path contains control byte" }
+    }
+    if has_traversal_segment(path) {
+        fail .PathTraversal { path: path.clone(), reason: "path contains '..' segment" }
+    }
+    trim_trailing_slashes(path)
+}
+
+/// Sanitize a display title into a safe ASCII folder/bundle label.
+pub fn sanitize_game_title(name: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(name.len())
+    let pending_space = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if is_ascii_alnum(b) || b == '-' || b == '_' {
+            if pending_space && !buf.is_empty() {
+                buf.push_byte(' ')
+            }
+            pending_space = false
+            buf.push_byte(b)
+        } else if b == ' ' {
+            if !buf.is_empty() {
+                pending_space = true
+            }
+        }
+    }
+    if buf.is_empty() {
+        return "App"
+    }
+    try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.Malformed { .. } => "App"
+    }
+}
+
+/// Sanitize a display title into a lowercase kebab-case manifest identifier slug (`[a-z0-9-]`).
+pub fn sanitize_app_slug(name: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(name.len())
+    let pending_dash = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if is_ascii_alnum(b) {
+            if pending_dash && !buf.is_empty() {
+                buf.push_byte('-')
+            }
+            pending_dash = false
+            buf.push_byte(ascii_lower_byte(b))
+        } else if !buf.is_empty() {
+            pending_dash = true
+        }
+    }
+    if buf.is_empty() {
+        return "app"
+    }
+    try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.Malformed { .. } => "app"
+    }
+}
+
+/// Return the `FileKind` of `path` without following a trailing symlink (`.None` on error).
+pub fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st.kind)
+        .Err(_) => .None
+    }
+}
+
+/// Return `true` when `path` currently resolves via `lstat` to a non-symlink directory.
+pub fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    if lstat_kind(path) is .Some(kind) {
+        kind is .Dir
+    } else {
+        false
+    }
+}
+
+/// Read a regular, non-symlink UTF-8 text file bounded by `max_bytes`.
+pub fn read_text_bounded_nofollow(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    let clean = sanitize_host_path(path)?
+    if lstat_kind(clean) is .Some(kind) {
+        if kind is .Symlink {
+            fail .SymlinkRejected { path: clean }
+        }
+        if kind is .Dir {
+            fail .Io { path: clean, message: "read: is a directory" }
+        }
+        if !(kind is .File) {
+            fail .Io { path: clean, message: "read: not a regular file" }
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(clean, max_bytes)?
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                fail .NotFound { path: clean }
+            }
+            fail map_io_err(clean, "read", e)
+        }
+    }
+    bytes_into_str(move raw, 0)?
+}
+
+/// Read a non-empty environment variable, returning `.None` if unset or empty.
+pub fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name)
+}

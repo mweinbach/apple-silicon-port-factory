@@ -1,0 +1,594 @@
+/// Strict Valve binary VDF parser/encoder and `appinfo.vdf` v27-v29 container reader.
+///
+/// Supports the KeyValues binary payload used by `shortcuts.vdf` and `appinfo.vdf`:
+/// - `0x00`: nested map (terminated by `0x08`)
+/// - `0x01`: NUL-terminated strict UTF-8 string
+/// - `0x02`: little-endian `i32`
+/// - `0x03`: little-endian IEEE 754 `f32`
+/// - `0x07`: little-endian `u64`
+/// - `0x08`: end-of-map marker
+///
+/// All reads go through `port_bytes.Reader` and `port_bytes` checked arithmetic.
+/// Unknown type tags, truncated streams, missing end-of-map markers, invalid UTF-8,
+/// trailing bytes (unless explicitly permitted), out-of-range string-table indices,
+/// and nesting beyond `MAX_DEPTH` (64) return honest `StoreError` values.
+namespace factory_store.vdf_binary
+
+/// Binary VDF type tag for a nested map terminated by `TAG_END`.
+pub const TAG_MAP: u8 = 0x00u8
+/// Binary VDF type tag for a NUL-terminated UTF-8 string.
+pub const TAG_STRING: u8 = 0x01u8
+/// Binary VDF type tag for a 32-bit little-endian signed integer.
+pub const TAG_INT32: u8 = 0x02u8
+/// Binary VDF type tag for a 32-bit little-endian IEEE 754 float.
+pub const TAG_FLOAT32: u8 = 0x03u8
+/// Binary VDF type tag for a 64-bit little-endian unsigned integer.
+pub const TAG_UINT64: u8 = 0x07u8
+/// Binary VDF type tag marking the end of the enclosing map.
+pub const TAG_END: u8 = 0x08u8
+
+/// Steam `appinfo.vdf` header magic for version 27.
+pub const APPINFO_MAGIC_V27: u32 = 0x0756_4427u32
+/// Steam `appinfo.vdf` header magic for version 28.
+pub const APPINFO_MAGIC_V28: u32 = 0x0756_4428u32
+/// Steam `appinfo.vdf` header magic for version 29 (external key string table).
+pub const APPINFO_MAGIC_V29: u32 = 0x0756_4429u32
+
+priv const APPINFO_V27_RECORD_HEADER: u64 = 40
+priv const APPINFO_V28_RECORD_HEADER: u64 = 60
+
+/// Parser options for `parse_with_options` and `parse_from_reader`.
+@derive(Copy, Eq, Show)
+pub struct BinaryVdfOptions {
+    /// Maximum nested map depth beneath the root map (default `MAX_DEPTH = 64`).
+    pub max_depth: u64 = factory_store.MAX_DEPTH
+    /// Maximum total entries parsed from one payload (default `MAX_ENTRIES`).
+    pub max_entries: u64 = factory_store.MAX_ENTRIES
+    /// When `false` (default), fail if bytes remain after the root `0x08` terminator.
+    pub allow_trailing: bool = false
+}
+
+/// One ordered `(key, value)` entry in a `BinaryVdfValue.Map`.
+@derive(Show)
+pub struct BinaryVdfEntry {
+    pub key: str
+    pub value: BinaryVdfValue
+}
+
+/// Decoded node in a Valve binary VDF payload.
+///
+/// Equality compares `Float32` payloads by raw IEEE 754 bit pattern so `Eq` stays
+/// reflexive, symmetric, and transitive (preserving `-0.0` vs `+0.0` and `NaN` bit patterns).
+@derive(Show)
+pub enum BinaryVdfValue {
+    Map { entries: Vec<BinaryVdfEntry> }
+    Str { value: str }
+    Int32 { value: i32 }
+    Float32 { value: f32 }
+    UInt64 { value: u64 }
+}
+
+impl std.Eq for BinaryVdfEntry {
+    fn eq(a: BinaryVdfEntry, b: BinaryVdfEntry) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+impl std.Eq for BinaryVdfValue {
+    fn eq(a: BinaryVdfValue, b: BinaryVdfValue) -> bool {
+        match a {
+            .Map { entries: ae } => {
+                if b is .Map { entries: be } {
+                    if ae.len() != be.len() { return false }
+                    for i in 0u64..ae.len() {
+                        if ae[i] != be[i] { return false }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            .Str { value: av } => if b is .Str { value: bv } { av == bv } else { false }
+            .Int32 { value: av } => if b is .Int32 { value: bv } { av == bv } else { false }
+            .Float32 { value: av } => {
+                if b is .Float32 { value: bv } {
+                    std.f32.to_bits(av) == std.f32.to_bits(bv)
+                } else {
+                    false
+                }
+            }
+            .UInt64 { value: av } => if b is .UInt64 { value: bv } { av == bv } else { false }
+        }
+    }
+}
+
+/// Construct an empty `BinaryVdfValue.Map`.
+pub fn BinaryVdfValue.empty_map() -> BinaryVdfValue {
+    .Map { entries: [] }
+}
+
+/// Borrow the child slice when `v` is a `Map`.
+pub fn BinaryVdfValue.as_map(v: BinaryVdfValue) -> Option<[BinaryVdfEntry]> from { v } {
+    if v is .Map { entries } { .Some(entries.view_of()) } else { .None }
+}
+
+/// Borrow the UTF-8 string payload when `v` is `Str`.
+pub fn BinaryVdfValue.as_str(v: BinaryVdfValue) -> Option<view str> from { v } {
+    if v is .Str { value } { .Some(value) } else { .None }
+}
+
+/// Return the `i32` payload when `v` is `Int32`.
+pub fn BinaryVdfValue.as_i32(v: BinaryVdfValue) -> Option<i32> {
+    if v is .Int32 { value } { .Some(value) } else { .None }
+}
+
+/// Return the `f32` payload when `v` is `Float32`.
+pub fn BinaryVdfValue.as_f32(v: BinaryVdfValue) -> Option<f32> {
+    if v is .Float32 { value } { .Some(value) } else { .None }
+}
+
+/// Return the raw IEEE 754 `u32` bits when `v` is `Float32`.
+pub fn BinaryVdfValue.as_f32_bits(v: BinaryVdfValue) -> Option<u32> {
+    if v is .Float32 { value } { .Some(std.f32.to_bits(value)) } else { .None }
+}
+
+/// Return the `u64` payload when `v` is `UInt64`.
+pub fn BinaryVdfValue.as_u64(v: BinaryVdfValue) -> Option<u64> {
+    if v is .UInt64 { value } { .Some(value) } else { .None }
+}
+
+/// Look up the first matching child (ASCII case-insensitive), preserving insertion order.
+pub fn BinaryVdfValue.get(v: BinaryVdfValue, key: str) -> Option<view BinaryVdfValue> from { v } {
+    if v is .Map { entries } {
+        for i in 0u64..entries.len() {
+            if std.text.eq_ignore_ascii_case(entries[i].key, key) {
+                return .Some(entries[i].value)
+            }
+        }
+    }
+    .None
+}
+
+/// Look up the first matching child's string payload.
+pub fn BinaryVdfValue.get_str(v: BinaryVdfValue, key: str) -> Option<view str> from { v } {
+    if v.get(key) is .Some(child) { child.as_str() } else { .None }
+}
+
+/// Look up the first matching child's `i32` payload.
+pub fn BinaryVdfValue.get_i32(v: BinaryVdfValue, key: str) -> Option<i32> {
+    if v.get(key) is .Some(child) { child.as_i32() } else { .None }
+}
+
+/// Look up the first matching child's `f32` payload.
+pub fn BinaryVdfValue.get_f32(v: BinaryVdfValue, key: str) -> Option<f32> {
+    if v.get(key) is .Some(child) { child.as_f32() } else { .None }
+}
+
+/// Look up the first matching child's `u64` payload.
+pub fn BinaryVdfValue.get_u64(v: BinaryVdfValue, key: str) -> Option<u64> {
+    if v.get(key) is .Some(child) { child.as_u64() } else { .None }
+}
+
+priv fn get_path_from(v: BinaryVdfValue, segments: [str], idx: u64) -> Option<view BinaryVdfValue> from { v } {
+    if idx >= segments.len() { return .Some(v) }
+    let .Some(next) = v.get(segments[idx]) else { return .None }
+    get_path_from(next, segments, idx + 1)
+}
+
+/// Deep ASCII case-insensitive lookup along `segments`.
+pub fn BinaryVdfValue.get_path(v: BinaryVdfValue, segments: [str]) -> Option<view BinaryVdfValue> from { v } {
+    get_path_from(v, segments, 0)
+}
+
+/// Ergonomic builder for `BinaryVdfValue.Map`.
+pub struct BinaryVdfBuilder {
+    pub entries: Vec<BinaryVdfEntry>
+}
+
+/// Create an empty `BinaryVdfBuilder`.
+pub fn BinaryVdfBuilder.new() -> BinaryVdfBuilder {
+    BinaryVdfBuilder { entries: [] }
+}
+
+/// Append a string entry (`0x01`).
+pub fn BinaryVdfBuilder.str(mut b: BinaryVdfBuilder, key: str, value: str) {
+    b.entries.push(BinaryVdfEntry { key: key.clone(), value: .Str { value: value.clone() } })
+}
+
+/// Append an `i32` entry (`0x02`).
+pub fn BinaryVdfBuilder.i32(mut b: BinaryVdfBuilder, key: str, value: i32) {
+    b.entries.push(BinaryVdfEntry { key: key.clone(), value: .Int32 { value } })
+}
+
+/// Append an `f32` entry (`0x03`).
+pub fn BinaryVdfBuilder.f32(mut b: BinaryVdfBuilder, key: str, value: f32) {
+    b.entries.push(BinaryVdfEntry { key: key.clone(), value: .Float32 { value } })
+}
+
+/// Append a `u64` entry (`0x07`).
+pub fn BinaryVdfBuilder.u64(mut b: BinaryVdfBuilder, key: str, value: u64) {
+    b.entries.push(BinaryVdfEntry { key: key.clone(), value: .UInt64 { value } })
+}
+
+/// Append a nested `BinaryVdfValue` (`0x00` for maps).
+pub fn BinaryVdfBuilder.val(mut b: BinaryVdfBuilder, key: str, move value: BinaryVdfValue) {
+    b.entries.push(BinaryVdfEntry { key: key.clone(), value })
+}
+
+/// Consume the builder and return `BinaryVdfValue.Map`.
+pub fn BinaryVdfBuilder.build(move b: BinaryVdfBuilder) -> BinaryVdfValue {
+    .Map { entries: b.entries }
+}
+
+priv fn map_bytes_err(err: port_bytes.BytesError, offset: u64, what: str) -> factory_store.StoreError {
+    match err {
+        .UnexpectedEof | .OutOfBounds => .UnexpectedEof { offset, message: what.clone() }
+        .InvalidUtf8 => .InvalidUtf8 { offset, message: "invalid UTF-8 in $what" }
+        .Overflow => .Overflow { offset, message: what.clone() }
+        .InvalidUtf16 | .InvalidGuid | .InvalidAlignment => {
+            .UnexpectedEof { offset, message: what.clone() }
+        }
+    }
+}
+
+priv fn read_key(
+    mut r: port_bytes.Reader,
+    string_table: Option<[str]>,
+) -> str fails { factory_store.StoreError } {
+    let off = r.pos()
+    if string_table is .Some(table) {
+        let idx = try {
+            r.u32_le()?
+        } catch {
+            e => fail map_bytes_err(e, off, "string table key index")
+        }
+        let idx_u64 = idx.to_u64()
+        if idx_u64 >= table.len() {
+            fail .InvalidStringTableIndex { index: idx, count: table.len(), offset: off }
+        }
+        table[idx_u64].clone()
+    } else {
+        try {
+            r.cstr()?
+        } catch {
+            e => fail map_bytes_err(e, off, "binary VDF key")
+        }
+    }
+}
+
+priv fn parse_map(
+    mut r: port_bytes.Reader,
+    string_table: Option<[str]>,
+    depth: u64,
+    mut entries_seen: u64,
+    opts: BinaryVdfOptions,
+) -> Vec<BinaryVdfEntry> fails { factory_store.StoreError } {
+    let entries: Vec<BinaryVdfEntry> = []
+    loop {
+        let tag_off = r.pos()
+        let tag = try {
+            r.u8()?
+        } catch {
+            e => fail map_bytes_err(e, tag_off, "binary VDF tag (missing 0x08 end-of-map)")
+        }
+        if tag == TAG_END {
+            return entries
+        }
+        let key = read_key(mut r, string_table)?
+        let val_off = r.pos()
+        let value: BinaryVdfValue = match tag {
+            0x00u8 => {
+                let next_depth = depth + 1
+                if next_depth > opts.max_depth {
+                    fail .MaxDepthExceeded { depth: next_depth, max: opts.max_depth, offset: tag_off }
+                }
+                let children = parse_map(mut r, string_table, next_depth, mut entries_seen, opts)?
+                .Map { entries: children }
+            }
+            0x01u8 => {
+                let s = try {
+                    r.cstr()?
+                } catch {
+                    e => fail map_bytes_err(e, val_off, "binary VDF string value")
+                }
+                .Str { value: s }
+            }
+            0x02u8 => {
+                let v = try {
+                    r.i32_le()?
+                } catch {
+                    e => fail map_bytes_err(e, val_off, "binary VDF i32 value")
+                }
+                .Int32 { value: v }
+            }
+            0x03u8 => {
+                let v = try {
+                    r.f32_le()?
+                } catch {
+                    e => fail map_bytes_err(e, val_off, "binary VDF f32 value")
+                }
+                .Float32 { value: v }
+            }
+            0x07u8 => {
+                let v = try {
+                    r.u64_le()?
+                } catch {
+                    e => fail map_bytes_err(e, val_off, "binary VDF u64 value")
+                }
+                .UInt64 { value: v }
+            }
+            _ => fail .UnknownBinaryTag { tag, offset: tag_off }
+        }
+        entries_seen += 1
+        if entries_seen > opts.max_entries {
+            fail .LimitExceeded {
+                context: "binary VDF entry count",
+                actual: entries_seen,
+                limit: opts.max_entries,
+            }
+        }
+        entries.push(BinaryVdfEntry { key, value })
+    }
+}
+
+/// Parse one binary VDF map starting at `r.pos()` and advance `r` past its closing `0x08`.
+pub fn parse_from_reader(
+    mut r: port_bytes.Reader,
+    string_table: Option<[str]>,
+    opts: BinaryVdfOptions,
+) -> BinaryVdfValue fails { factory_store.StoreError } {
+    if opts.max_depth > factory_store.MAX_DEPTH {
+        fail .LimitExceeded {
+            context: "binary VDF max_depth",
+            actual: opts.max_depth,
+            limit: factory_store.MAX_DEPTH,
+        }
+    }
+    let seen: u64 = 0
+    let entries = parse_map(mut r, string_table, 0, mut seen, opts)?
+    .Map { entries }
+}
+
+/// Parse a binary VDF payload with an optional external key string table and options.
+pub fn parse_with_options(
+    data: [u8],
+    string_table: Option<[str]>,
+    opts: BinaryVdfOptions,
+) -> BinaryVdfValue fails { factory_store.StoreError } {
+    let r = port_bytes.Reader.new(data)
+    let root = parse_from_reader(mut r, string_table, opts)?
+    if !opts.allow_trailing && !r.is_empty() {
+        fail .TrailingData { offset: r.pos(), remaining: r.remaining() }
+    }
+    root
+}
+
+/// Parse a binary VDF payload whose keys are indexed into `string_table` (e.g. `appinfo.vdf` v29).
+pub fn parse_with_table(data: [u8], string_table: [str]) -> BinaryVdfValue fails { factory_store.StoreError } {
+    parse_with_options(data, .Some(string_table), BinaryVdfOptions {})?
+}
+
+/// Parse a binary VDF payload with inline NUL-terminated UTF-8 keys and default strict options.
+pub fn parse(data: [u8]) -> BinaryVdfValue fails { factory_store.StoreError } {
+    parse_with_options(data, .None, BinaryVdfOptions {})?
+}
+
+// ---------------------------------------------------------------------------
+// Binary VDF encoder (inline NUL-terminated keys)
+// ---------------------------------------------------------------------------
+
+priv fn push_cstr(mut out: std.bytes.Bytes, s: str, field: str) fails { factory_store.StoreError } {
+    if factory_store.contains_nul(s) {
+        fail .InvalidValue { field: field.clone(), message: "binary VDF string must not contain NUL byte" }
+    }
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn encode_map(
+    mut out: std.bytes.Bytes,
+    entries: [BinaryVdfEntry],
+    depth: u64,
+) fails { factory_store.StoreError } {
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        match entry.value {
+            .Map { entries: children } => {
+                let next_depth = depth + 1
+                if next_depth > factory_store.MAX_DEPTH {
+                    fail .MaxDepthExceeded {
+                        depth: next_depth,
+                        max: factory_store.MAX_DEPTH,
+                        offset: out.len(),
+                    }
+                }
+                out.push_byte(TAG_MAP)
+                push_cstr(mut out, entry.key, "key")?
+                encode_map(mut out, children.view_of(), next_depth)?
+            }
+            .Str { value } => {
+                out.push_byte(TAG_STRING)
+                push_cstr(mut out, entry.key, "key")?
+                push_cstr(mut out, value, entry.key)?
+            }
+            .Int32 { value } => {
+                out.push_byte(TAG_INT32)
+                push_cstr(mut out, entry.key, "key")?
+                out.push_u32_le(value.to_u32())
+            }
+            .Float32 { value } => {
+                out.push_byte(TAG_FLOAT32)
+                push_cstr(mut out, entry.key, "key")?
+                out.push_u32_le(std.f32.to_bits(value))
+            }
+            .UInt64 { value } => {
+                out.push_byte(TAG_UINT64)
+                push_cstr(mut out, entry.key, "key")?
+                out.push_u64_le(value)
+            }
+        }
+    }
+    out.push_byte(TAG_END)
+}
+
+/// Append the canonical binary VDF encoding of a root `Map` (with inline keys) to `out`.
+pub fn encode_into(doc: BinaryVdfValue, mut out: std.bytes.Bytes) fails { factory_store.StoreError } {
+    let .Some(entries) = doc.as_map() else {
+        fail .TypeMismatch { field: "$", expected: "root binary VDF map" }
+    }
+    encode_map(mut out, entries, 0)?
+}
+
+/// Encode a root `BinaryVdfValue.Map` into an owned `Vec<u8>`.
+pub fn encode(doc: BinaryVdfValue) -> Vec<u8> fails { factory_store.StoreError } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    encode_into(doc, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Steam `appinfo.vdf` v27-v29 container reader
+// ---------------------------------------------------------------------------
+
+/// One parsed application record from `appcache/appinfo.vdf`.
+@derive(Eq, Show)
+pub struct AppInfoEntry {
+    pub app_id: u32
+    pub info_state: u32
+    pub last_updated: u32
+    pub change_number: u32
+    pub root: BinaryVdfValue
+}
+
+/// Parsed `appcache/appinfo.vdf` container (v27, v28, or v29).
+@derive(Eq, Show)
+pub struct AppInfoFile {
+    pub magic: u32
+    pub universe: u32
+    pub entries: Vec<AppInfoEntry>
+}
+
+priv fn parse_v29_string_table(data: [u8], table_offset: u64) -> Vec<str> fails { factory_store.StoreError } {
+    if table_offset > data.len() {
+        fail .UnexpectedEof { offset: table_offset, message: "appinfo v29 string table offset past EOF" }
+    }
+    let r = port_bytes.Reader.new(data)
+    let _ = try { r.seek(table_offset)? } catch { e => fail map_bytes_err(e, table_offset, "string table seek") }
+    let count_u32 = try {
+        r.u32_le()?
+    } catch {
+        e => fail map_bytes_err(e, table_offset, "string table count")
+    }
+    let count = count_u32.to_u64()
+    if count > factory_store.MAX_STRING_TABLE_ENTRIES {
+        fail .LimitExceeded {
+            context: "appinfo string table entries",
+            actual: count,
+            limit: factory_store.MAX_STRING_TABLE_ENTRIES,
+        }
+    }
+    // Each NUL-terminated entry occupies at least 1 byte; prevent pre-allocation DoS.
+    if count > r.remaining() {
+        fail .UnexpectedEof { offset: r.pos(), message: "appinfo string table count exceeds remaining bytes" }
+    }
+    let table: Vec<str> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let off = r.pos()
+        let s = try {
+            r.cstr()?
+        } catch {
+            e => fail map_bytes_err(e, off, "appinfo string table entry")
+        }
+        table.push(move s)
+    }
+    table
+}
+
+/// Parse an `appinfo.vdf` (v27/v28/v29) byte buffer, decoding only records matching `filter_ids`
+/// (or all records when `filter_ids` is `.None`).
+pub fn parse_appinfo_filtered(
+    data: [u8],
+    filter_ids: Option<Set<u32>>,
+) -> AppInfoFile fails { factory_store.StoreError } {
+    let r = port_bytes.Reader.new(data)
+    let magic = try { r.u32_le()? } catch { e => fail map_bytes_err(e, 0, "appinfo magic") }
+    let universe = try { r.u32_le()? } catch { e => fail map_bytes_err(e, 4, "appinfo universe") }
+    let header_len: u64 = if magic == APPINFO_MAGIC_V27 {
+        APPINFO_V27_RECORD_HEADER
+    } else if magic == APPINFO_MAGIC_V28 || magic == APPINFO_MAGIC_V29 {
+        APPINFO_V28_RECORD_HEADER
+    } else {
+        fail .UnsupportedVersion { format: "appinfo.vdf", magic }
+    }
+
+    let has_table = magic == APPINFO_MAGIC_V29
+    let owned_table: Vec<str> = []
+    if has_table {
+        let table_off = try { r.u64_le()? } catch { e => fail map_bytes_err(e, 8, "appinfo string table offset") }
+        owned_table = parse_v29_string_table(data, table_off)?
+    }
+    let table_view: Option<[str]> = if has_table { .Some(owned_table.view_of()) } else { .None }
+    let entries: Vec<AppInfoEntry> = []
+    let opts = BinaryVdfOptions {}
+
+    while !r.is_empty() {
+        let id_off = r.pos()
+        let app_id = try { r.u32_le()? } catch { e => fail map_bytes_err(e, id_off, "appinfo app_id") }
+        if app_id == 0u32 {
+            break
+        }
+        let size_off = r.pos()
+        let size_u32 = try { r.u32_le()? } catch { e => fail map_bytes_err(e, size_off, "appinfo record size") }
+        let rec_size = size_u32.to_u64()
+        let rec_start = r.pos()
+        let rec_end = try {
+            port_bytes.checked_add_u64(rec_start, rec_size)?
+        } catch {
+            e => fail map_bytes_err(e, size_off, "appinfo record end offset")
+        }
+        if rec_end > data.len() {
+            fail .UnexpectedEof { offset: size_off, message: "appinfo record extends past EOF" }
+        }
+        let wanted = match filter_ids {
+            .Some(ids) => ids.contains(app_id)
+            .None => true
+        }
+        if !wanted {
+            let _ = try { r.seek(rec_end)? } catch { e => fail map_bytes_err(e, rec_start, "skip appinfo record") }
+            continue
+        }
+        if rec_size < header_len {
+            fail .UnexpectedEof { offset: size_off, message: "appinfo record smaller than header" }
+        }
+        if rec_size > factory_store.MAX_APPINFO_RECORD_BYTES {
+            fail .LimitExceeded {
+                context: "appinfo record size",
+                actual: rec_size,
+                limit: factory_store.MAX_APPINFO_RECORD_BYTES,
+            }
+        }
+        let info_state = try { r.u32_le()? } catch { e => fail map_bytes_err(e, r.pos(), "info_state") }
+        let last_updated = try { r.u32_le()? } catch { e => fail map_bytes_err(e, r.pos(), "last_updated") }
+        // Skip access_token (8) + sha1 (20) = 28 bytes.
+        let _ = try { r.skip(28)? } catch { e => fail map_bytes_err(e, r.pos(), "appinfo token/hash") }
+        let change_number = try { r.u32_le()? } catch { e => fail map_bytes_err(e, r.pos(), "change_number") }
+        if header_len > APPINFO_V27_RECORD_HEADER {
+            // Skip binary VDF SHA-1 (20 bytes) in v28/v29.
+            let _ = try { r.skip(header_len - APPINFO_V27_RECORD_HEADER)? } catch {
+                e => fail map_bytes_err(e, r.pos(), "appinfo vdf hash")
+            }
+        }
+        let payload_len = rec_end - r.pos()
+        let payload_slice = data[r.pos()..r.pos() + payload_len]
+        let root = parse_with_options(payload_slice, table_view, opts)?
+        let _ = try { r.seek(rec_end)? } catch { e => fail map_bytes_err(e, rec_start, "advance appinfo record") }
+        entries.push(AppInfoEntry { app_id, info_state, last_updated, change_number, root })
+    }
+
+    AppInfoFile { magic, universe, entries }
+}
+
+/// Parse all application records in an `appinfo.vdf` (v27/v28/v29) byte buffer.
+pub fn parse_appinfo(data: [u8]) -> AppInfoFile fails { factory_store.StoreError } {
+    parse_appinfo_filtered(data, .None)?
+}
