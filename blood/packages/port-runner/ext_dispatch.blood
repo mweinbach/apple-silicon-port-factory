@@ -199,6 +199,7 @@ priv struct FenceWaitQueue {
     wake_sem: port_metal4.Semaphore
     started: bool
     pending: Vec<PendingFenceWait>
+    pso_compilers: Vec<port_metal4.Compiler>
 }
 
 priv fn new_fence_wait_queue() -> FenceWaitQueue {
@@ -206,6 +207,36 @@ priv fn new_fence_wait_queue() -> FenceWaitQueue {
         wake_sem: port_metal4.Semaphore.null()
         started: false
         pending: []
+        pso_compilers: []
+    }
+}
+
+priv fn acquire_pso_compiler(
+    h: RunnerHandle,
+    dev: port_metal4.Device,
+) -> Result<port_metal4.Compiler, port_metal4.MetalError> needs { port_metal4.Metal4Ffi } {
+    let pooled = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.pso_compilers.try_pop() }
+    if pooled is .Some(c) && !c.is_null() {
+        return .Ok(c)
+    }
+    try port_metal4.Compiler.new(dev)
+}
+
+priv fn release_pso_compiler(
+    h: RunnerHandle,
+    comp: port_metal4.Compiler,
+) needs { port_metal4.Metal4Ffi } {
+    if comp.is_null() { return }
+    let kept = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+        if q.pso_compilers.len() < 16u64 {
+            q.pso_compilers.push(comp)
+            true
+        } else {
+            false
+        }
+    }
+    if !kept {
+        port_metal4.release(comp.handle())
     }
 }
 
@@ -338,6 +369,28 @@ priv fn run_fence_watcher(
     }
 }
 
+/// COM activation registry recording unimplemented `CoCreateInstance` requests
+/// when `PORT_TRACE_GPU=1` (returning honest `REGDB_E_CLASSNOTREG` for unknown classes).
+priv layer RunnerComRegistry(
+    move h: RunnerHandle,
+): win32_com_shell.ComRegistry {
+    defer close_runner_handle(move h)
+
+    fn create_instance(
+        clsid: port_bytes.Guid,
+        _outer_va: u64,
+        _cls_context: u32,
+        iid: port_bytes.Guid,
+    ) -> u64 fails { win32_com_shell.ComError } {
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if m.trace_gpu && m.gpu_err_logged.len() < 128u64 {
+                let _ = m.gpu_err_logged.insert("com:${clsid.to_string()}:${iid.to_string()}")
+            }
+        }
+        fail .ClassNotRegistered
+    }
+}
+
 priv fn shader_source_bytes(src: d3d12_pipeline.ShaderSource) -> u64 {
     match src {
         .Dxil { bytes } => bytes.len()
@@ -347,13 +400,21 @@ priv fn shader_source_bytes(src: d3d12_pipeline.ShaderSource) -> u64 {
     }
 }
 
-/// Compile `CreateGraphicsPipelineState` / `CreateComputePipelineState` misses
-/// on a per-call `MTL4Compiler` outside `h.ext.d3d12` so worker threads and the
-/// main render thread never serialize on DXIL lowering or Metal compilation.
+@derive(Copy, Eq)
+priv enum PsoCreateKind {
+    Graphics
+    Compute
+    Stream
+}
+
+/// Compile `CreateGraphicsPipelineState` / `CreateComputePipelineState` /
+/// `CreatePipelineState` misses on a pooled `MTL4Compiler` outside `h.ext.d3d12`
+/// so worker threads and the main render thread never serialize on DXIL lowering
+/// or Metal compilation.
 priv fn dispatch_d3d12_create_pso_unlocked(
     h: RunnerHandle,
     va: u64,
-    is_compute: bool,
+    req_kind: PsoCreateKind,
     this_va: u64,
     desc_va: u64,
     riid_va: u64,
@@ -364,10 +425,10 @@ priv fn dispatch_d3d12_create_pso_unlocked(
     let .Some(st) = take_or_init_d3d12_com(h) else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
     }
-    let prep = if is_compute {
-        win32_d3d12_com.device_prepare_compute_pso(mut st, this_va, desc_va, riid_va, pp_va)
-    } else {
-        win32_d3d12_com.device_prepare_graphics_pso(mut st, this_va, desc_va, riid_va, pp_va)
+    let prep = match req_kind {
+        .Compute => win32_d3d12_com.device_prepare_compute_pso(mut st, this_va, desc_va, riid_va, pp_va)
+        .Graphics => win32_d3d12_com.device_prepare_graphics_pso(mut st, this_va, desc_va, riid_va, pp_va)
+        .Stream => win32_d3d12_com.device_prepare_pipeline_state(mut st, this_va, desc_va, riid_va, pp_va)
     }
     let mtl_dev = match st.backend {
         .Some(be) => match (try be.dev.mtl_device()) {
@@ -392,7 +453,11 @@ priv fn dispatch_d3d12_create_pso_unlocked(
 
     let hr: u32 = 0u32
     let err_msg: str = prep_err
-    let kind: str = if is_compute { "cs" } else { "gfx" }
+    let kind: str = match req_kind {
+        .Compute => "cs"
+        .Graphics => "gfx"
+        .Stream => "stream"
+    }
     let nbytes: u64 = 0u64
     let comp_ms: u64 = 0u64
     match move prep {
@@ -405,7 +470,16 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             } else {
                 if trace { nbytes = shader_source_bytes(desc.shader) }
                 let t0 = if trace { std.sys.Clock.now() } else { 0u64 }
-                let built = try d3d12_pipeline.ComputePipeline.create_on_device(mtl_dev, desc)
+                let comp = match acquire_pso_compiler(h, mtl_dev) {
+                    .Ok(c) => c
+                    .Err(_) => port_metal4.Compiler.null()
+                }
+                let built = if comp.is_null() {
+                    try d3d12_pipeline.ComputePipeline.create_on_device(mtl_dev, desc)
+                } else {
+                    defer release_pso_compiler(h, comp)
+                    try d3d12_pipeline.ComputePipeline.create(mtl_dev, comp, desc)
+                }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
                 match move built {
                     .Ok(pso) => {
@@ -433,7 +507,16 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             } else {
                 if trace { nbytes = shader_source_bytes(desc.vs) }
                 let t0 = if trace { std.sys.Clock.now() } else { 0u64 }
-                let built = try d3d12_pipeline.GraphicsPipeline.create_on_device(mtl_dev, desc)
+                let comp = match acquire_pso_compiler(h, mtl_dev) {
+                    .Ok(c) => c
+                    .Err(_) => port_metal4.Compiler.null()
+                }
+                let built = if comp.is_null() {
+                    try d3d12_pipeline.GraphicsPipeline.create_on_device(mtl_dev, desc)
+                } else {
+                    defer release_pso_compiler(h, comp)
+                    try d3d12_pipeline.GraphicsPipeline.create(mtl_dev, comp, desc)
+                }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
                 match move built {
                     .Ok(pso) => {
@@ -811,6 +894,20 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
         }
     }
     emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err audio_init=$audio_init $d3d_line")
+    if trace {
+        let com_logs: Vec<str> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            let out: Vec<str> = []
+            for k in m.gpu_err_logged.items_view() {
+                if k.starts_with("com:") {
+                    out.push(k.clone())
+                }
+            }
+            out
+        }
+        for line in com_logs {
+            emit_stderr_line("[$line]")
+        }
+    }
     if trace && !counts.is_empty() {
         let top = std.num.min(counts.len(), 20u64)
         for i in 0u64..top {
@@ -874,6 +971,12 @@ priv fn destroy_ext_states(
         if !q.wake_sem.is_null() {
             q.wake_sem.release()
             q.wake_sem = port_metal4.Semaphore.null()
+        }
+        let comps = std.mem.replace(mut q.pso_compilers, [])
+        for c in move comps {
+            if !c.is_null() {
+                port_metal4.release(c.handle())
+            }
         }
     }
     if take_lazy_opt(e.audio) is .Some(st) { st.destroy() }
@@ -1964,10 +2067,13 @@ priv fn dispatch_ext_target(
                 return dispatch_d3d12_set_event_on_completion(h, rcx, rdx, r8)
             }
             if va == win32_d3d12_com.com_slot_va(.Device, 11u64) {
-                return dispatch_d3d12_create_pso_unlocked(h, va, true, rcx, rdx, r8, r9, cpu.rip)
+                return dispatch_d3d12_create_pso_unlocked(h, va, .Compute, rcx, rdx, r8, r9, cpu.rip)
             }
             if va == win32_d3d12_com.com_slot_va(.Device, 10u64) {
-                return dispatch_d3d12_create_pso_unlocked(h, va, false, rcx, rdx, r8, r9, cpu.rip)
+                return dispatch_d3d12_create_pso_unlocked(h, va, .Graphics, rcx, rdx, r8, r9, cpu.rip)
+            }
+            if va == win32_d3d12_com.com_slot_va(.Device, 47u64) {
+                return dispatch_d3d12_create_pso_unlocked(h, va, .Stream, rcx, rdx, r8, r9, cpu.rip)
             }
             let .Some(st) = take_or_init_d3d12_com(h) else {
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })

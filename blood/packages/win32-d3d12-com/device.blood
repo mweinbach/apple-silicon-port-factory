@@ -1865,23 +1865,25 @@ priv fn align_up_guest(v: u64, align: u64) -> Option<u64> {
 /// `ID3D12Device2::CreatePipelineState` (slot 47).
 /// Parses the 8-byte-aligned `D3D12_PIPELINE_STATE_STREAM_DESC` subobject stream
 /// (subobject types `0..=28`) and delegates to `PipelineStore` compute or
-/// graphics PSO creation (honest `E_NOTIMPL` on AS/MS and view instancing > 1).
-pub fn device_create_pipeline_state(
+/// `ID3D12Device2::CreatePipelineState` (slot 47) stream parse + cache check.
+/// Parses the 8-byte-aligned `D3D12_PIPELINE_STATE_STREAM_DESC` subobject stream
+/// (subobject types `0..=28`) so misses can compile outside `D3d12ComState`.
+pub fn device_prepare_pipeline_state(
     mut st: D3d12ComState,
     this_va: u64,
     desc_va: u64,
     riid_va: u64,
     pp_va: u64,
-) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+) -> PreparedPso needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_va)
-    let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+    let .Some(dh) = resolve_device(st, this_va) else { return .Done(E_INVALIDARG) }
     if desc_va == 0 || !guest_range_ok(desc_va, 16) {
-        return E_INVALIDARG
+        return .Done(E_INVALIDARG)
     }
     let size = port_guest_mem.GuestMemSys.rd_u64(desc_va)
     let stream_va = port_guest_mem.GuestMemSys.rd_u64(desc_va + 8)
     if stream_va == 0 || size == 0 || size > (1u64 << 20) || !guest_range_ok(stream_va, size) {
-        return E_INVALIDARG
+        return .Done(E_INVALIDARG)
     }
     let rs_va: u64 = 0
     let vs: Option<d3d12_pipeline.ShaderSource> = .None
@@ -1907,38 +1909,38 @@ pub fn device_create_pipeline_state(
     let off: u64 = 0
     while off + 4 <= size {
         let ty = port_guest_mem.GuestMemSys.rd_u32(stream_va + off)
-        let .Some((al, sz)) = stream_subobject_layout(ty) else { return E_INVALIDARG }
-        let .Some(i) = align_up_guest(off + 4, al) else { return E_INVALIDARG }
-        let .Some(end) = (try port_bytes.checked_add_u64(i, sz)).ok() else { return E_INVALIDARG }
+        let .Some((al, sz)) = stream_subobject_layout(ty) else { return .Done(E_INVALIDARG) }
+        let .Some(i) = align_up_guest(off + 4, al) else { return .Done(E_INVALIDARG) }
+        let .Some(end) = (try port_bytes.checked_add_u64(i, sz)).ok() else { return .Done(E_INVALIDARG) }
         if end > size {
-            return E_INVALIDARG
+            return .Done(E_INVALIDARG)
         }
         let q = stream_va + i
         match ty {
             0 => rs_va = port_guest_mem.GuestMemSys.rd_u64(q)
             1 => match read_shader_bytecode_opt(q) {
                 .Ok(s) => vs = move s
-                .Err(hr) => return hr
+                .Err(hr) => return .Done(hr)
             }
             2 => match read_shader_bytecode_opt(q) {
                 .Ok(s) => ps = move s
-                .Err(hr) => return hr
+                .Err(hr) => return .Done(hr)
             }
             3 => match read_shader_bytecode_opt(q) {
                 .Ok(s) => ds = move s
-                .Err(hr) => return hr
+                .Err(hr) => return .Done(hr)
             }
             4 => match read_shader_bytecode_opt(q) {
                 .Ok(s) => hs = move s
-                .Err(hr) => return hr
+                .Err(hr) => return .Done(hr)
             }
             5 => match read_shader_bytecode_opt(q) {
                 .Ok(s) => gs = move s
-                .Err(hr) => return hr
+                .Err(hr) => return .Done(hr)
             }
             6 => match read_shader_bytecode_opt(q) {
                 .Ok(s) => cs = move s
-                .Err(hr) => return hr
+                .Err(hr) => return .Done(hr)
             }
             24 | 25 => {
                 if port_guest_mem.GuestMemSys.rd_u64(q) != 0 && port_guest_mem.GuestMemSys.rd_u64(q + 8) != 0 {
@@ -1986,7 +1988,7 @@ pub fn device_create_pipeline_state(
             12 => {
                 let il_ptr = port_guest_mem.GuestMemSys.rd_u64(q)
                 let il_count = port_guest_mem.GuestMemSys.rd_u32(q + 8).to_u64()
-                let .Some(elems) = read_input_elements_guest(il_ptr, il_count) else { return E_INVALIDARG }
+                let .Some(elems) = read_input_elements_guest(il_ptr, il_count) else { return .Done(E_INVALIDARG) }
                 input_elements = move elems
             }
             13 => strip_cut_value = port_guest_mem.GuestMemSys.rd_u32(q)
@@ -1994,7 +1996,7 @@ pub fn device_create_pipeline_state(
             15 => {
                 let n = port_guest_mem.GuestMemSys.rd_u32(q + 32).to_u64()
                 if n > 8 {
-                    return E_INVALIDARG
+                    return .Done(E_INVALIDARG)
                 }
                 let fmts: Vec<u32> = Vec.with_capacity(n)
                 for k in 0u64..n {
@@ -2014,59 +2016,58 @@ pub fn device_create_pipeline_state(
             }
             _ => {}
         }
-        let .Some(next_off) = align_up_guest(end, 8) else { return E_INVALIDARG }
+        let .Some(next_off) = align_up_guest(end, 8) else { return .Done(E_INVALIDARG) }
         off = next_off
     }
 
     if move cs is .Some(cs_src) {
-        let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+        let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
         let rem = check_device_alive_or_removed(be)
         if rem != S_OK {
             put_backend(mut st, move be)
-            return rem
+            return .Done(rem)
         }
         let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
             .Ok(d) => move d
             .Err(hr) => {
                 put_backend(mut st, move be)
-                return hr
+                return .Done(hr)
             }
         }
-        let cid = match (try be.psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+        let pso_desc = d3d12_pipeline.ComputePipelineDesc {
             shader: move cs_src
             root_signature: move rs_desc
-        })) {
-            .Ok(id) => id
+        }
+        let key = pso_desc.cache_key()
+        return match (try be.psos.try_retain_compute_pso(key)) {
+            .Ok(.Some(cid)) => .Done(finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid))
+            .Ok(.None) => {
+                put_backend(mut st, move be)
+                .CompileCompute { key, desc: move pso_desc }
+            }
             .Err(e) => {
                 st.last_error_msg = e.message()
                 put_backend(mut st, move be)
-                return e.to_hresult()
+                .Done(e.to_hresult())
             }
         }
-        if pp_va == 0 {
-            let _ = be.psos.release_compute_pso(cid)
-            put_backend(mut st, move be)
-            return S_FALSE
-        }
-        put_backend(mut st, move be)
-        return com_finish_create(mut st, this_va, dh, .ComputePso(ComputePsoData { id: cid }), riid_va, pp_va)
     }
 
     if has_mesh_or_amp || has_view_instancing {
-        return E_NOTIMPL
+        return .Done(E_NOTIMPL)
     }
-    let .Some(vs_src) = move vs else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some(vs_src) = move vs else { return .Done(E_INVALIDARG) }
+    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
     let rem = check_device_alive_or_removed(be)
     if rem != S_OK {
         put_backend(mut st, move be)
-        return rem
+        return .Done(rem)
     }
     let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
         .Ok(d) => move d
         .Err(hr) => {
             put_backend(mut st, move be)
-            return hr
+            return .Done(hr)
         }
     }
     let pso_desc = d3d12_pipeline.GraphicsPipelineDesc {
@@ -2088,21 +2089,56 @@ pub fn device_create_pipeline_state(
         strip_cut_value
         sample_count
     }
-    let gid = match (try be.psos.create_graphics_pso(pso_desc)) {
-        .Ok(id) => id
+    let key = pso_desc.cache_key()
+    match (try be.psos.try_retain_graphics_pso(key)) {
+        .Ok(.Some(gid)) => .Done(finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid))
+        .Ok(.None) => {
+            put_backend(mut st, move be)
+            .CompileGraphics { key, desc: move pso_desc }
+        }
         .Err(e) => {
             st.last_error_msg = e.message()
             put_backend(mut st, move be)
-            return e.to_hresult()
+            .Done(e.to_hresult())
         }
     }
-    if pp_va == 0 {
-        let _ = be.psos.release_graphics_pso(gid)
-        put_backend(mut st, move be)
-        return S_FALSE
+}
+
+/// `ID3D12Device2::CreatePipelineState` (slot 47).
+pub fn device_create_pipeline_state(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    match device_prepare_pipeline_state(mut st, this_va, desc_va, riid_va, pp_va) {
+        .Done(hr) => hr
+        .CompileCompute { key: _, desc } => {
+            let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+            let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+            match (try be.psos.create_compute_pso(desc)) {
+                .Ok(cid) => finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid)
+                .Err(e) => {
+                    st.last_error_msg = e.message()
+                    put_backend(mut st, move be)
+                    e.to_hresult()
+                }
+            }
+        }
+        .CompileGraphics { key: _, desc } => {
+            let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+            let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+            match (try be.psos.create_graphics_pso(desc)) {
+                .Ok(gid) => finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid)
+                .Err(e) => {
+                    st.last_error_msg = e.message()
+                    put_backend(mut st, move be)
+                    e.to_hresult()
+                }
+            }
+        }
     }
-    put_backend(mut st, move be)
-    com_finish_create(mut st, this_va, dh, .GraphicsPso(GraphicsPsoData { id: gid }), riid_va, pp_va)
 }
 
 /// Validate that a `D3D12_RESOURCE_DESC1` has an all-zero `SamplerFeedbackMipRegion`.
