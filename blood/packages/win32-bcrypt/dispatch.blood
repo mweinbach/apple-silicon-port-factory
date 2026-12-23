@@ -21,13 +21,13 @@ pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28
 
 /// Export counts per DLL and across the entire package.
-pub const BCRYPT_EXPORT_COUNT: u64 = 19
+pub const BCRYPT_EXPORT_COUNT: u64 = 21
 pub const BCRYPTPRIMITIVES_EXPORT_COUNT: u64 = 1
 pub const CRYPTBASE_EXPORT_COUNT: u64 = 1
-pub const TOTAL_EXPORT_COUNT: u64 = 21
+pub const TOTAL_EXPORT_COUNT: u64 = 23
 
 /// Exact Win32 export names registered under `bcrypt.dll`, in dispatch order.
-pub const BCRYPT_EXPORT_NAMES: [str; 19] = [
+pub const BCRYPT_EXPORT_NAMES: [str; 21] = [
     "BCryptOpenAlgorithmProvider"
     "BCryptCloseAlgorithmProvider"
     "BCryptGetProperty"
@@ -47,6 +47,8 @@ pub const BCRYPT_EXPORT_NAMES: [str; 19] = [
     "BCryptDecrypt"
     "BCryptDestroyKey"
     "BCryptDeriveKeyPBKDF2"
+    "BCryptImportKeyPair"
+    "BCryptVerifySignature"
 ]
 
 /// Exact Win32 export names registered under `bcryptprimitives.dll`.
@@ -88,6 +90,8 @@ pub enum BcryptExport {
     BCryptDecrypt
     BCryptDestroyKey
     BCryptDeriveKeyPBKDF2
+    BCryptImportKeyPair
+    BCryptVerifySignature
     ProcessPrng
     SystemFunction036
 }
@@ -114,8 +118,10 @@ pub fn BcryptExport.index(exp: BcryptExport) -> u64 {
         .BCryptDecrypt => 16
         .BCryptDestroyKey => 17
         .BCryptDeriveKeyPBKDF2 => 18
-        .ProcessPrng => 19
-        .SystemFunction036 => 20
+        .BCryptImportKeyPair => 19
+        .BCryptVerifySignature => 20
+        .ProcessPrng => 21
+        .SystemFunction036 => 22
     }
 }
 
@@ -141,8 +147,10 @@ pub fn BcryptExport.from_index(idx: u64) -> Option<BcryptExport> {
         16 => .Some(.BCryptDecrypt)
         17 => .Some(.BCryptDestroyKey)
         18 => .Some(.BCryptDeriveKeyPBKDF2)
-        19 => .Some(.ProcessPrng)
-        20 => .Some(.SystemFunction036)
+        19 => .Some(.BCryptImportKeyPair)
+        20 => .Some(.BCryptVerifySignature)
+        21 => .Some(.ProcessPrng)
+        22 => .Some(.SystemFunction036)
         _ => .None
     }
 }
@@ -190,6 +198,8 @@ pub fn BcryptExport.from_name(name: str) -> Option<BcryptExport> {
         "BCryptDecrypt" => .Some(.BCryptDecrypt)
         "BCryptDestroyKey" => .Some(.BCryptDestroyKey)
         "BCryptDeriveKeyPBKDF2" => .Some(.BCryptDeriveKeyPBKDF2)
+        "BCryptImportKeyPair" => .Some(.BCryptImportKeyPair)
+        "BCryptVerifySignature" => .Some(.BCryptVerifySignature)
         "ProcessPrng" => .Some(.ProcessPrng)
         "SystemFunction036" => .Some(.SystemFunction036)
         _ => .None
@@ -503,6 +513,26 @@ pub fn dispatch_bcrypt(
             args.arg(6),
             args.arg_u32(7),
             args.arg_u32(8),
+        ))
+        .BCryptImportKeyPair => ret_nt(bcrypt_import_key_pair(
+            mut st,
+            args.arg(0),
+            args.arg(1),
+            args.arg(2),
+            args.arg(3),
+            args.arg(4),
+            args.arg_u32(5),
+            args.arg_u32(6),
+        ))
+        .BCryptVerifySignature => ret_nt(bcrypt_verify_signature(
+            st,
+            args.arg(0),
+            args.arg(1),
+            args.arg(2),
+            args.arg_u32(3),
+            args.arg(4),
+            args.arg_u32(5),
+            args.arg_u32(6),
         ))
         .ProcessPrng => ret_i32(process_prng(args.arg(0), args.arg(1)))
         .SystemFunction036 => system_function_036(args.arg(0), args.arg_u32(1)).to_u64()

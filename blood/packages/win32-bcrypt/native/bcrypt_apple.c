@@ -28,6 +28,8 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
 #include <pthread.h>
 #endif
 
@@ -97,6 +99,7 @@ int32_t aspf_bc_consttime_eq(const uint8_t *a, const uint8_t *b, uint32_t len) {
 #define BC_TAG_MASK    (0xFULL << 60)
 #define BC_TAG_HASH    (0x1ULL << 60)
 #define BC_TAG_CIPHER  (0x2ULL << 60)
+#define BC_TAG_RSA     (0x3ULL << 60)
 #define BC_GEN_SHIFT   28u
 #define BC_GEN_MASK    0xFFFFFFFFULL
 #define BC_LOW_MASK    0x0FFFFFFFULL
@@ -148,12 +151,19 @@ typedef struct {
     uint8_t key[BC_AES_MAX_KEY];
 } bc_cipher_t;
 
-/* Lock ordering: `g_bc_mu` protects only `g_hash_tbl`, `g_cipher_tbl`, and
- * object `refs` counters. It is never held while locking an object mutex or
- * invoking CommonCrypto routines. */
+typedef struct {
+    uint32_t refs; /* protected by g_bc_mu */
+    uint32_t key_bits;
+    SecKeyRef key;
+} bc_rsa_t;
+
+/* Lock ordering: `g_bc_mu` protects only `g_hash_tbl`, `g_cipher_tbl`,
+ * `g_rsa_tbl`, and object `refs` counters. It is never held while locking an
+ * object mutex or invoking CommonCrypto / Security.framework routines. */
 static pthread_mutex_t g_bc_mu = PTHREAD_MUTEX_INITIALIZER;
 static bc_tbl_t g_hash_tbl   = { NULL, 0u, BC_FREE_END, BC_TAG_HASH };
 static bc_tbl_t g_cipher_tbl = { NULL, 0u, BC_FREE_END, BC_TAG_CIPHER };
+static bc_tbl_t g_rsa_tbl    = { NULL, 0u, BC_FREE_END, BC_TAG_RSA };
 
 static uint64_t bc_tbl_insert_locked(bc_tbl_t *tbl, void *ptr) {
     if (tbl->free_head == BC_FREE_END) {
@@ -1149,6 +1159,190 @@ int32_t aspf_bc_pbkdf2(
     return (rc == kCCSuccess) ? ASPF_BC_OK : bc_cc_status_to_err((CCCryptorStatus)rc);
 }
 
+/* -------------------------------------------------------------------------
+ * RSA public-key verification (Apple Security.framework / SecKey)
+ * ------------------------------------------------------------------------- */
+
+static bc_rsa_t *bc_rsa_acquire(uint64_t handle) {
+    pthread_mutex_lock(&g_bc_mu);
+    bc_slot_t *slot = bc_tbl_find_locked(&g_rsa_tbl, handle, NULL);
+    bc_rsa_t *obj = (slot != NULL) ? (bc_rsa_t *)slot->ptr : NULL;
+    if (obj != NULL) {
+        if (obj->refs == UINT32_MAX) {
+            obj = NULL;
+        } else {
+            obj->refs += 1u;
+        }
+    }
+    pthread_mutex_unlock(&g_bc_mu);
+    return obj;
+}
+
+static void bc_rsa_release(bc_rsa_t *obj) {
+    if (obj == NULL) {
+        return;
+    }
+    int should_free = 0;
+    pthread_mutex_lock(&g_bc_mu);
+    if (obj->refs > 0u) {
+        obj->refs -= 1u;
+        if (obj->refs == 0u) {
+            should_free = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_bc_mu);
+    if (should_free) {
+        if (obj->key != NULL) {
+            CFRelease(obj->key);
+        }
+        free(obj);
+    }
+}
+
+int32_t aspf_bc_rsa_pub_create(
+    uint32_t key_bits,
+    const uint8_t *der,
+    uint32_t der_len,
+    uint64_t *out_handle
+) {
+    if (out_handle == NULL || der == NULL || der_len == 0u || key_bits < 512u || key_bits > 16384u) {
+        if (out_handle != NULL) { *out_handle = 0u; }
+        return ASPF_BC_ERR_INVALID_PARAM;
+    }
+    *out_handle = 0u;
+
+    CFDataRef key_data = CFDataCreate(kCFAllocatorDefault, der, (CFIndex)der_len);
+    if (key_data == NULL) {
+        return ASPF_BC_ERR_NO_MEMORY;
+    }
+    int32_t bits_i32 = (int32_t)key_bits;
+    CFNumberRef bits_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bits_i32);
+    if (bits_num == NULL) {
+        CFRelease(key_data);
+        return ASPF_BC_ERR_NO_MEMORY;
+    }
+    const void *keys[3] = { kSecAttrKeyType, kSecAttrKeyClass, kSecAttrKeySizeInBits };
+    const void *vals[3] = { kSecAttrKeyTypeRSA, kSecAttrKeyClassPublic, bits_num };
+    CFDictionaryRef attrs = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        keys,
+        vals,
+        3,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+    CFRelease(bits_num);
+    if (attrs == NULL) {
+        CFRelease(key_data);
+        return ASPF_BC_ERR_NO_MEMORY;
+    }
+
+    CFErrorRef err = NULL;
+    SecKeyRef sec_key = SecKeyCreateWithData(key_data, attrs, &err);
+    CFRelease(attrs);
+    CFRelease(key_data);
+    if (sec_key == NULL) {
+        if (err != NULL) { CFRelease(err); }
+        return ASPF_BC_ERR_INVALID_PARAM;
+    }
+
+    bc_rsa_t *obj = (bc_rsa_t *)calloc(1u, sizeof(bc_rsa_t));
+    if (obj == NULL) {
+        CFRelease(sec_key);
+        return ASPF_BC_ERR_NO_MEMORY;
+    }
+    obj->refs = 1u;
+    obj->key_bits = key_bits;
+    obj->key = sec_key;
+
+    pthread_mutex_lock(&g_bc_mu);
+    uint64_t handle = bc_tbl_insert_locked(&g_rsa_tbl, obj);
+    pthread_mutex_unlock(&g_bc_mu);
+    if (handle == 0u) {
+        CFRelease(sec_key);
+        free(obj);
+        return ASPF_BC_ERR_NO_MEMORY;
+    }
+    *out_handle = handle;
+    return ASPF_BC_OK;
+}
+
+int32_t aspf_bc_rsa_verify(
+    uint64_t handle,
+    int32_t pad_mode,
+    int32_t hash_alg,
+    uint32_t salt_len,
+    const uint8_t *digest,
+    uint32_t digest_len,
+    const uint8_t *sig,
+    uint32_t sig_len
+) {
+    if (digest == NULL || digest_len == 0u || sig == NULL || sig_len == 0u) {
+        return ASPF_BC_ERR_INVALID_PARAM;
+    }
+
+    SecKeyAlgorithm alg = NULL;
+    if (pad_mode == ASPF_BC_PAD_PKCS1) {
+        switch (hash_alg) {
+            case ASPF_BC_HASH_NONE:   alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15Raw;    break;
+            case ASPF_BC_HASH_SHA1:   alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1;   break;
+            case ASPF_BC_HASH_SHA256: alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256; break;
+            case ASPF_BC_HASH_SHA384: alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384; break;
+            case ASPF_BC_HASH_SHA512: alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512; break;
+            default:                  return ASPF_BC_ERR_UNSUPPORTED;
+        }
+    } else if (pad_mode == ASPF_BC_PAD_PSS) {
+        uint32_t expected_salt = 0u;
+        switch (hash_alg) {
+            case ASPF_BC_HASH_SHA1:   alg = kSecKeyAlgorithmRSASignatureDigestPSSSHA1;   expected_salt = 20u; break;
+            case ASPF_BC_HASH_SHA256: alg = kSecKeyAlgorithmRSASignatureDigestPSSSHA256; expected_salt = 32u; break;
+            case ASPF_BC_HASH_SHA384: alg = kSecKeyAlgorithmRSASignatureDigestPSSSHA384; expected_salt = 48u; break;
+            case ASPF_BC_HASH_SHA512: alg = kSecKeyAlgorithmRSASignatureDigestPSSSHA512; expected_salt = 64u; break;
+            default:                  return ASPF_BC_ERR_UNSUPPORTED;
+        }
+        if (salt_len != expected_salt) {
+            return ASPF_BC_ERR_UNSUPPORTED;
+        }
+    } else {
+        return ASPF_BC_ERR_INVALID_PARAM;
+    }
+
+    bc_rsa_t *obj = bc_rsa_acquire(handle);
+    if (obj == NULL) {
+        return ASPF_BC_ERR_INVALID_HANDLE;
+    }
+
+    CFDataRef digest_cf = CFDataCreate(kCFAllocatorDefault, digest, (CFIndex)digest_len);
+    CFDataRef sig_cf = CFDataCreate(kCFAllocatorDefault, sig, (CFIndex)sig_len);
+    if (digest_cf == NULL || sig_cf == NULL) {
+        if (digest_cf != NULL) { CFRelease(digest_cf); }
+        if (sig_cf != NULL) { CFRelease(sig_cf); }
+        bc_rsa_release(obj);
+        return ASPF_BC_ERR_NO_MEMORY;
+    }
+
+    CFErrorRef err = NULL;
+    Boolean ok = SecKeyVerifySignature(obj->key, alg, digest_cf, sig_cf, &err);
+    CFRelease(sig_cf);
+    CFRelease(digest_cf);
+    bc_rsa_release(obj);
+    if (err != NULL) {
+        CFRelease(err);
+    }
+    return ok ? ASPF_BC_OK : ASPF_BC_ERR_INVALID_SIGNATURE;
+}
+
+int32_t aspf_bc_rsa_destroy(uint64_t handle) {
+    pthread_mutex_lock(&g_bc_mu);
+    bc_rsa_t *obj = (bc_rsa_t *)bc_tbl_remove_locked(&g_rsa_tbl, handle);
+    pthread_mutex_unlock(&g_bc_mu);
+    if (obj == NULL) {
+        return ASPF_BC_ERR_INVALID_HANDLE;
+    }
+    bc_rsa_release(obj);
+    return ASPF_BC_OK;
+}
+
 #else /* !__APPLE__ */
 
 void aspf_bc_zero(uint8_t *buf, uint32_t len) {
@@ -1261,6 +1455,28 @@ int32_t aspf_bc_pbkdf2(
 ) {
     (void)prf_alg; (void)password; (void)password_len; (void)salt;
     (void)salt_len; (void)iterations; (void)out; (void)out_len;
+    return ASPF_BC_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_bc_rsa_pub_create(
+    uint32_t key_bits, const uint8_t *der, uint32_t der_len, uint64_t *out_handle
+) {
+    (void)key_bits; (void)der; (void)der_len;
+    if (out_handle != NULL) { *out_handle = 0u; }
+    return ASPF_BC_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_bc_rsa_verify(
+    uint64_t handle, int32_t pad_mode, int32_t hash_alg, uint32_t salt_len,
+    const uint8_t *digest, uint32_t digest_len, const uint8_t *sig, uint32_t sig_len
+) {
+    (void)handle; (void)pad_mode; (void)hash_alg; (void)salt_len;
+    (void)digest; (void)digest_len; (void)sig; (void)sig_len;
+    return ASPF_BC_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_bc_rsa_destroy(uint64_t handle) {
+    (void)handle;
     return ASPF_BC_ERR_UNSUPPORTED;
 }
 

@@ -895,3 +895,92 @@ test "unaligned plus-one guest buffers and win64 dispatch stack args" {
         free_guest_page(page)
     }
 }
+
+test "rsa 2048 import public blob and verify pkcs1 and pss signatures" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let alg_va = page + 0x10
+        let sha_va = page + 0x40
+        let blob_type_va = page + 0x80
+        let prop_va = page + 0xC0
+        let ph_alg = page + 0x101
+        let ph_key = page + 0x111
+        let out_va = page + 0x120
+        let res_va = page + 0x140
+        let pad_va = page + 0x161
+        let digest_va = page + 0x201
+        let blob_va = page + 0x301
+        let sig_va = page + 0x501
+        let pss_va = page + 0x701
+        let rsp = page + 0x1000
+
+        let _ = write_guest_wstr(alg_va, "RSA")
+        let _ = write_guest_wstr(sha_va, "SHA256")
+        let _ = write_guest_wstr(blob_type_va, "RSAPUBLICBLOB")
+        let _ = write_guest_wstr(prop_va, "KeyLength")
+
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, alg_va, 0, 0) == STATUS_SUCCESS
+        let h_rsa = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, alg_va, 0, BCRYPT_ALG_HANDLE_HMAC_FLAG) == STATUS_NOT_SUPPORTED
+
+        let blob_len = write_guest_hex(
+            blob_va,
+            "525341310008000003000000000100000000000000000000010001c16da7c672bd918ae9e2b67efa3979b7d8a954e99afeda19ab1449dbb8465bc5cd5f90bc88ca705856a36c69404822f2d8f6bef1fa9ab20643a84732934f083488da1b69a180a61823c8482dd96c9de2abec882121823f217defc0525260dfcbbb910d924ebe67ecadd8f0a035925a13e5b236ab53a75018546eb04deb0709c35de63692ff6ad1b1ec1ff2522272d8c53e827793f7bf76084aacc495c9f87407ed4090ddc04fc6a7f5991f1faa80b8ad4160c9e6d40f2872298e8dd41b2cbcd72ca71ae47d73e9023ae2ff29f218328546bb1e144eae7533d6efcfcc565fd92ab3e0eac7e40f9f7882aefd816cd4152a92e95825f1ccccf14c7230f535ef0459",
+        )
+        assert blob_len == 283
+        let digest_len = write_guest_hex(
+            digest_va,
+            "dd60a983e3ebee590a2063768698a9863654a17cfaf62b04dc3aa28290936da0",
+        )
+        let sig_len = write_guest_hex(
+            sig_va,
+            "0ab2939c43da28678aca359ca7045a724728ffe444858997c6602e0d68d7faa2aa129b1da09f98f9a2270f8072bcde0610200138e5d4b7c15a36f6039d5aca72aa69527705cc76942cffca2ee9c3a918b4f5d92e6d3617ec6128e42e4219ca00f100b269d026186184c5e5aa98b6983bf69fcb79894d8d06a1a66acafb484e240c5829e3fccf2a250d43727c7d363f46d05bbe34362fb8493b8469e0a94bbd4902e53f15b7854ee76548c1ead1e8fb219b70e4f291e7fd4e0ca7e24d8086a51f9a21395bc160c031e2e12d158363b56c950676424f51d7d4d1f8b69a19246750ea9ad67b0b8e6b51adc18884d42b68b544eaa0542a7ce5640096c951d536ea56",
+        )
+        let pss_len = write_guest_hex(
+            pss_va,
+            "c07d91e9223cf5ff62761121ce064a231afd214d650b1be6a28f2bbc23a879a6840862d83e7f27e945645fa930ecd19eab11330e620ed60998abe1bc45d95b867011225d34b70fd4d7de0d80163dcc39b159a62c75e444f9ca785d01f4d139aa4b4eca4c158e3cfd4e9a2b63f3638d6574993e04e7027a4f87a2ee73b7c56f86d7c336f0cf2bb247b900e3fc60f289c10950ce8a46701f5b64dcd32e3edcef1e96b55c5e057bb3bfe6c87b51fa1dd57f67446dc351e3714aa508a2f5868277a1fc97c9b0e68f54bb23b82d0fedd34d57dbb5057466cc0cea658d6d861173320a636c46b7f9dc3ff38001a3a64a502cb4b7f99439629601f9c758af4ec5c1af04",
+        )
+
+        // Dispatch 7-arg BCryptImportKeyPair via Win64 stack slots.
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, blob_va)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, blob_len.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, 0)
+        assert dispatch_bcrypt_regs(mut st, .BCryptImportKeyPair, h_rsa, 0, blob_type_va, ph_key, rsp) == 0
+        let h_key = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+        assert h_key != 0
+
+        assert bcrypt_get_property(st, h_key, prop_va, out_va, 4, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == 2048
+
+        // PKCS#1 v1.5 SHA-256 verification (valid + tampered).
+        port_guest_mem.GuestMemSys.wr_u64(pad_va, sha_va)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, sig_va)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, sig_len.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, BCRYPT_PAD_PKCS1.to_u64())
+        assert dispatch_bcrypt_regs(mut st, .BCryptVerifySignature, h_key, pad_va, digest_va, digest_len.to_u64(), rsp) == 0
+
+        let orig = port_guest_mem.GuestMemSys.rd_u8(sig_va + 17)
+        port_guest_mem.GuestMemSys.wr_u8(sig_va + 17, orig ^ 0x01u8)
+        assert bcrypt_verify_signature(st, h_key, pad_va, digest_va, digest_len, sig_va, sig_len, BCRYPT_PAD_PKCS1) == STATUS_INVALID_SIGNATURE
+        port_guest_mem.GuestMemSys.wr_u8(sig_va + 17, orig)
+
+        // PSS SHA-256 verification (valid + unsupported salt length).
+        port_guest_mem.GuestMemSys.wr_u32(pad_va + 8, 32)
+        assert bcrypt_verify_signature(st, h_key, pad_va, digest_va, digest_len, pss_va, pss_len, BCRYPT_PAD_PSS) == STATUS_SUCCESS
+        port_guest_mem.GuestMemSys.wr_u32(pad_va + 8, 20)
+        assert bcrypt_verify_signature(st, h_key, pad_va, digest_va, digest_len, pss_va, pss_len, BCRYPT_PAD_PSS) == STATUS_NOT_SUPPORTED
+
+        // Wrong digest length rejected cleanly.
+        assert bcrypt_verify_signature(st, h_key, pad_va, digest_va, 20, sig_va, sig_len, BCRYPT_PAD_PKCS1) == STATUS_INVALID_PARAMETER
+
+        // Clean destruction and use-after-destroy rejection.
+        assert bcrypt_destroy_key(mut st, h_key) == STATUS_SUCCESS
+        assert bcrypt_destroy_key(mut st, h_key) == STATUS_INVALID_HANDLE
+        assert bcrypt_close_algorithm_provider(mut st, h_rsa, 0) == STATUS_SUCCESS
+        assert st.live_count() == 0
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}

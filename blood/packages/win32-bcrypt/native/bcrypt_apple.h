@@ -20,18 +20,26 @@ enum {
     ASPF_BC_ERR_UNSUPPORTED      = 5,
     ASPF_BC_ERR_INVALID_STATE    = 6,
     ASPF_BC_ERR_DATA_ERROR       = 7,
-    ASPF_BC_ERR_ALIGNMENT        = 8
+    ASPF_BC_ERR_ALIGNMENT        = 8,
+    ASPF_BC_ERR_INVALID_SIGNATURE = 9
 };
 
 /* Hash / HMAC digest identifiers.
  * MD5 and SHA-1 are retained strictly for legacy Windows binary compatibility;
  * neither is suitable for new security-sensitive contexts. */
 enum {
+    ASPF_BC_HASH_NONE   = 0,
     ASPF_BC_HASH_MD5    = 1,
     ASPF_BC_HASH_SHA1   = 2,
     ASPF_BC_HASH_SHA256 = 3,
     ASPF_BC_HASH_SHA384 = 4,
     ASPF_BC_HASH_SHA512 = 5
+};
+
+/* RSA signature padding identifiers. */
+enum {
+    ASPF_BC_PAD_PKCS1 = 1,
+    ASPF_BC_PAD_PSS   = 2
 };
 
 /* Symmetric cipher identifiers. */
@@ -149,6 +157,33 @@ int32_t aspf_bc_pbkdf2(
     uint8_t *out,
     uint32_t out_len
 );
+
+/* Imports a PKCS#1 ASN.1 DER `RSAPublicKey` (`SEQUENCE { INTEGER n, INTEGER e }`)
+ * using Apple `Security.framework` (`SecKeyCreateWithData`). */
+int32_t aspf_bc_rsa_pub_create(
+    uint32_t key_bits,
+    const uint8_t *der,
+    uint32_t der_len,
+    uint64_t *out_handle
+);
+
+/* Verifies an RSA signature over a precomputed digest using `SecKeyVerifySignature`.
+ * For `ASPF_BC_PAD_PKCS1`, `hash_alg` may be `NONE` (raw), `MD5`, `SHA1`, `SHA256`,
+ * `SHA384`, or `SHA512`. For `ASPF_BC_PAD_PSS`, `hash_alg` must be `SHA1..SHA512`
+ * and `salt_len` must equal the digest length (matching Security.framework). */
+int32_t aspf_bc_rsa_verify(
+    uint64_t handle,
+    int32_t pad_mode,
+    int32_t hash_alg,
+    uint32_t salt_len,
+    const uint8_t *digest,
+    uint32_t digest_len,
+    const uint8_t *sig,
+    uint32_t sig_len
+);
+
+/* Releases a live RSA public key handle. */
+int32_t aspf_bc_rsa_destroy(uint64_t handle);
 
 #ifdef __cplusplus
 }
