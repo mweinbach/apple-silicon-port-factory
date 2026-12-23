@@ -1,0 +1,228 @@
+/// Core error type, transparent ABI scalar and handle wrappers, API version helpers,
+/// and fixed-buffer C-string helpers for `vulkan_types`.
+namespace vulkan_types
+
+/// Error returned by pure `vulkan_types` handle-table and format-layout helpers.
+@derive(Copy, Eq, Show)
+pub enum VkError {
+    /// Handle value is `VK_NULL_HANDLE` (`0`).
+    NullHandle
+    /// Handle carries a tag that does not match the target table.
+    HandleTagMismatch
+    /// Handle generation does not match the current slot generation (removed or retired).
+    StaleHandle
+    /// Handle index or encoding is out of range or malformed.
+    InvalidHandle
+    /// Handle table reached the maximum addressable slot count (`2^24` slots).
+    TableFull
+    /// Vulkan format is unknown or has no supported block layout / Metal mapping.
+    UnsupportedFormat
+    /// Integer size or stride calculation overflowed `u64`.
+    Overflow
+    /// Alignment argument is zero or not a power of two.
+    InvalidAlignment
+    /// Caller supplied an invalid non-format argument (for example zero divisor).
+    InvalidArgument
+    /// Raw Vulkan `VkResult` error code (`< 0`).
+    ResultCode { code: i32 }
+}
+
+/// Map a `VkError` to a representative Vulkan `VkResult` status code.
+pub fn VkError.to_vk_result(err: VkError) -> i32 {
+    match err {
+        .NullHandle | .HandleTagMismatch | .StaleHandle | .InvalidHandle | .InvalidAlignment
+            | .InvalidArgument => VK_ERROR_UNKNOWN
+        .TableFull | .Overflow => VK_ERROR_OUT_OF_HOST_MEMORY
+        .UnsupportedFormat => VK_ERROR_FORMAT_NOT_SUPPORTED
+        .ResultCode { code } => code
+    }
+}
+
+/// Return `true` when raw Vulkan `VkResult` `code` indicates success (`>= 0`).
+pub fn vk_succeeded(code: i32) -> bool {
+    code >= 0
+}
+
+/// Return `true` when raw Vulkan `VkResult` `code` indicates failure (`< 0`).
+pub fn vk_is_error(code: i32) -> bool {
+    code < 0
+}
+
+/// Pack a Vulkan 1.2+ API version (`VK_MAKE_API_VERSION`).
+@overflow(wrap)
+pub fn make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
+    (variant << 29) | ((major & 0x7F) << 22) | ((minor & 0x3FF) << 12) | (patch & 0xFFF)
+}
+
+/// Extract the 3-bit variant field from a packed Vulkan API version.
+pub fn api_version_variant(version: u32) -> u32 {
+    version >> 29
+}
+
+/// Extract the 7-bit major version field from a packed Vulkan API version.
+pub fn api_version_major(version: u32) -> u32 {
+    (version >> 22) & 0x7F
+}
+
+/// Extract the 10-bit minor version field from a packed Vulkan API version.
+pub fn api_version_minor(version: u32) -> u32 {
+    (version >> 12) & 0x3FF
+}
+
+/// Extract the 12-bit patch version field from a packed Vulkan API version.
+pub fn api_version_patch(version: u32) -> u32 {
+    version & 0xFFF
+}
+
+/// Zero-fill `dst` and copy up to `dst.len() - 1` UTF-8 bytes from `s`, preserving a
+/// trailing NUL terminator whenever `dst` is non-empty.
+pub fn copy_cstr(mut dst: [u8], s: str) {
+    for b in mut dst {
+        b = 0
+    }
+    if dst.len() == 0 {
+        return
+    }
+    let limit = dst.len() - 1
+    let count = std.num.min(limit, s.len())
+    for i in 0..count {
+        dst[i] = s.byte(i)
+    }
+}
+
+/// Return the byte length before the first NUL byte in `buf`, or `buf.len()` if none.
+pub fn cstr_len(buf: [u8]) -> u64 {
+    std.bytes.find_byte(buf, 0, buf.len(), 0)
+}
+
+// ---------------------------------------------------------------------------
+// Transparent ABI scalar wrappers (matching `vk.rs` typedefs)
+// ---------------------------------------------------------------------------
+
+/// Vulkan `VkResult` (`i32`; non-negative values indicate success).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkResult {
+    pub raw: i32 = 0
+}
+
+pub fn VkResult.from_raw(raw: i32) -> VkResult { VkResult { raw } }
+pub fn VkResult.is_ok(r: VkResult) -> bool { r.raw == VK_SUCCESS }
+pub fn VkResult.succeeded(r: VkResult) -> bool { r.raw >= 0 }
+pub fn VkResult.is_error(r: VkResult) -> bool { r.raw < 0 }
+
+/// Vulkan `VkBool32` (`u32`; `0` is false, non-zero is true).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkBool32 {
+    pub raw: u32 = 0
+}
+
+pub fn VkBool32.from_bool(v: bool) -> VkBool32 { VkBool32 { raw: if v { VK_TRUE } else { VK_FALSE } } }
+pub fn VkBool32.from_raw(raw: u32) -> VkBool32 { VkBool32 { raw } }
+pub fn VkBool32.is_true(b: VkBool32) -> bool { b.raw != VK_FALSE }
+
+/// Vulkan `VkFlags` (`u32` bitmask).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkFlags {
+    pub raw: u32 = 0
+}
+
+pub fn VkFlags.from_raw(raw: u32) -> VkFlags { VkFlags { raw } }
+
+/// Vulkan `VkFlags64` (`u64` bitmask).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkFlags64 {
+    pub raw: u64 = 0
+}
+
+pub fn VkFlags64.from_raw(raw: u64) -> VkFlags64 { VkFlags64 { raw } }
+
+/// Vulkan `VkDeviceSize` (`u64` byte size or offset).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDeviceSize {
+    pub raw: u64 = 0
+}
+
+pub fn VkDeviceSize.from_raw(raw: u64) -> VkDeviceSize { VkDeviceSize { raw } }
+
+// ---------------------------------------------------------------------------
+// Transparent 64-bit opaque handle wrappers (`0` == `VK_NULL_HANDLE`)
+// ---------------------------------------------------------------------------
+
+/// Untyped 64-bit opaque Vulkan handle (covers both dispatchable and non-dispatchable handles).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkHandle {
+    pub raw: u64 = 0
+}
+
+pub fn VkHandle.null() -> VkHandle { VkHandle { raw: 0 } }
+pub fn VkHandle.from_raw(raw: u64) -> VkHandle { VkHandle { raw } }
+pub fn VkHandle.is_null(h: VkHandle) -> bool { h.raw == 0 }
+
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkInstance { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkPhysicalDevice { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDevice { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkQueue { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkCommandBuffer { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDeviceMemory { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkBuffer { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkImage { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkImageView { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkBufferView { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkSampler { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkSamplerYcbcrConversion { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkShaderModule { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDescriptorSetLayout { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkPipelineLayout { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDescriptorPool { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDescriptorSet { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDescriptorUpdateTemplate { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkQueryPool { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkAccelerationStructureKHR { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkDeferredOperationKHR { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkRenderPass { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkFramebuffer { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkPipeline { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkPipelineCache { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkCommandPool { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkFence { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkSemaphore { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkEvent { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkSurfaceKHR { pub raw: u64 = 0 }
+@repr(transparent) @derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct VkSwapchainKHR { pub raw: u64 = 0 }

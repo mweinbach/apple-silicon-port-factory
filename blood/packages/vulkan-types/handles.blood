@@ -1,0 +1,502 @@
+/// Tagged generational opaque handle table and `FxHasher64` ported from
+/// `crates/vulkan-metal/src/handles.rs`.
+///
+/// Handle layout (64 bits, never `0` for any live handle because `generation >= 1`):
+/// - bits `0..24`: slot index (`0..=0x00FF_FFFF`, up to 16,777,216 slots)
+/// - bits `24..56`: 32-bit generation (`1..=0xFFFF_FFFF`; retired on exhaustion)
+/// - bits `56..64`: 8-bit caller-chosen object tag
+///
+/// `HandleTable<T>` is a pure, trap-free, single-owner collection. Callers requiring
+/// cross-thread sharing wrap it in `Shared<Mutex<HandleTable<T>>>` and release the lock
+/// before performing blocking or GPU work.
+namespace vulkan_types
+
+// ---------------------------------------------------------------------------
+// FxHasher64 (non-cryptographic fast hasher matching `handles.rs`)
+// ---------------------------------------------------------------------------
+
+/// Multiplicative mixing constant used by `FxHasher64`.
+pub const FX_HASH_K: u64 = 0x517C_C1B7_2722_0A95
+
+/// Fast non-cryptographic 64-bit hasher matching `crates/vulkan-metal/src/handles.rs`.
+@derive(Copy, Default, Eq, Show)
+pub struct FxHasher64 {
+    priv state: u64 = 0
+}
+
+/// Create a zero-seeded `FxHasher64`.
+pub fn FxHasher64.new() -> FxHasher64 {
+    FxHasher64 { state: 0 }
+}
+
+/// Create an `FxHasher64` initialized with `seed`.
+pub fn FxHasher64.from_seed(seed: u64) -> FxHasher64 {
+    FxHasher64 { state: seed }
+}
+
+/// Mix a 64-bit word into `h` using wrapping arithmetic.
+@overflow(wrap)
+pub fn FxHasher64.write_u64(mut h: FxHasher64, word: u64) {
+    h.state = (h.state.rotate_left(5) ^ word) * FX_HASH_K
+}
+
+/// Mix a zero-extended 32-bit word into `h`.
+pub fn FxHasher64.write_u32(mut h: FxHasher64, word: u32) {
+    h.write_u64(word.to_u64())
+}
+
+/// Mix raw bytes into `h` in 8-byte, 4-byte, and 1-byte little-endian chunks.
+pub fn FxHasher64.write_bytes(mut h: FxHasher64, bytes: [u8]) {
+    let at: u64 = 0
+    while bytes.len() - at >= 8 {
+        h.write_u64(std.bytes.load_u64_le(bytes, at))
+        at += 8
+    }
+    if bytes.len() - at >= 4 {
+        h.write_u64(std.bytes.load_u32_le(bytes, at).to_u64())
+        at += 4
+    }
+    while at < bytes.len() {
+        h.write_u64(bytes[at].to_u64())
+        at += 1
+    }
+}
+
+/// Return the finalized 64-bit hash state.
+pub fn FxHasher64.finish(h: FxHasher64) -> u64 {
+    h.state
+}
+
+/// Convenience helper hashing a single `u64` with `FxHasher64`.
+pub fn fx_hash_u64(word: u64) -> u64 {
+    let h = FxHasher64.new()
+    h.write_u64(word)
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Handle bit layout and standard object tags
+// ---------------------------------------------------------------------------
+
+pub const HANDLE_INDEX_BITS: u32 = 24
+pub const HANDLE_INDEX_MASK: u64 = 0x00FF_FFFF
+pub const HANDLE_MAX_SLOTS: u64 = 0x0100_0000
+pub const HANDLE_GEN_SHIFT: u32 = 24
+pub const HANDLE_GEN_MASK: u64 = 0xFFFF_FFFF
+pub const HANDLE_TAG_SHIFT: u32 = 56
+
+pub const HANDLE_TAG_NONE: u8 = 0
+pub const HANDLE_TAG_INSTANCE: u8 = 1
+pub const HANDLE_TAG_PHYSICAL_DEVICE: u8 = 2
+pub const HANDLE_TAG_DEVICE: u8 = 3
+pub const HANDLE_TAG_QUEUE: u8 = 4
+pub const HANDLE_TAG_COMMAND_BUFFER: u8 = 5
+pub const HANDLE_TAG_MEMORY: u8 = 6
+pub const HANDLE_TAG_BUFFER: u8 = 7
+pub const HANDLE_TAG_IMAGE: u8 = 8
+pub const HANDLE_TAG_IMAGE_VIEW: u8 = 9
+pub const HANDLE_TAG_BUFFER_VIEW: u8 = 10
+pub const HANDLE_TAG_SAMPLER: u8 = 11
+pub const HANDLE_TAG_YCBCR_CONVERSION: u8 = 12
+pub const HANDLE_TAG_SHADER_MODULE: u8 = 13
+pub const HANDLE_TAG_SET_LAYOUT: u8 = 14
+pub const HANDLE_TAG_PIPELINE_LAYOUT: u8 = 15
+pub const HANDLE_TAG_DESCRIPTOR_POOL: u8 = 16
+pub const HANDLE_TAG_DESCRIPTOR_SET: u8 = 17
+pub const HANDLE_TAG_UPDATE_TEMPLATE: u8 = 18
+pub const HANDLE_TAG_QUERY_POOL: u8 = 19
+pub const HANDLE_TAG_ACCELERATION_STRUCTURE: u8 = 20
+pub const HANDLE_TAG_DEFERRED_OPERATION: u8 = 21
+pub const HANDLE_TAG_RENDER_PASS: u8 = 22
+pub const HANDLE_TAG_FRAMEBUFFER: u8 = 23
+pub const HANDLE_TAG_PIPELINE: u8 = 24
+pub const HANDLE_TAG_PIPELINE_CACHE: u8 = 25
+pub const HANDLE_TAG_COMMAND_POOL: u8 = 26
+pub const HANDLE_TAG_FENCE: u8 = 27
+pub const HANDLE_TAG_SEMAPHORE: u8 = 28
+pub const HANDLE_TAG_EVENT: u8 = 29
+pub const HANDLE_TAG_SURFACE: u8 = 30
+pub const HANDLE_TAG_SWAPCHAIN: u8 = 31
+
+/// Encode `(tag, generation, index)` into a non-zero 64-bit handle.
+/// Returns `.None` if `generation == 0` or `index > HANDLE_INDEX_MASK`.
+pub fn pack_handle(tag: u8, generation: u32, index: u32) -> Option<u64> {
+    if generation == 0 || index.to_u64() > HANDLE_INDEX_MASK {
+        return .None
+    }
+    .Some(encode_handle_unchecked(tag, generation, index))
+}
+
+priv fn encode_handle_unchecked(tag: u8, generation: u32, index: u32) -> u64 {
+    (tag.to_u64() << HANDLE_TAG_SHIFT)
+        | (generation.to_u64() << HANDLE_GEN_SHIFT)
+        | (index.to_u64() & HANDLE_INDEX_MASK)
+}
+
+/// Extract the 8-bit object tag from `handle`.
+pub fn handle_tag(handle: u64) -> u8 {
+    (handle >> HANDLE_TAG_SHIFT).to_u8()
+}
+
+/// Extract the 32-bit generation counter from `handle`.
+pub fn handle_generation(handle: u64) -> u32 {
+    ((handle >> HANDLE_GEN_SHIFT) & HANDLE_GEN_MASK).to_u32()
+}
+
+/// Extract the 24-bit slot index from `handle`.
+pub fn handle_index(handle: u64) -> u32 {
+    (handle & HANDLE_INDEX_MASK).to_u32()
+}
+
+/// Return `true` iff `handle` is `VK_NULL_HANDLE` (`0`).
+pub fn handle_is_null(handle: u64) -> bool {
+    handle == VK_NULL_HANDLE
+}
+
+// ---------------------------------------------------------------------------
+// HandleTable<T>
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct HandleSlot<T> {
+    generation: u32
+    value: Option<T>
+}
+
+/// Tagged generational opaque handle table mapping non-zero `u64` handles to owned `T`.
+pub struct HandleTable<T> {
+    priv tag: u8
+    priv initial_gen: u32
+    priv live_count: u64
+    priv slots: Vec<HandleSlot<T>>
+    priv free_list: Vec<u32>
+}
+
+/// Create an empty untagged (`HANDLE_TAG_NONE`) `HandleTable`.
+pub fn HandleTable.new<T>() -> HandleTable<T> {
+    HandleTable.with_tag(HANDLE_TAG_NONE)
+}
+
+/// Create an empty `HandleTable` stamping every issued handle with `tag`.
+pub fn HandleTable.with_tag<T>(tag: u8) -> HandleTable<T> {
+    HandleTable.with_capacity(tag, 0)
+}
+
+/// Create an empty tagged `HandleTable` with pre-allocated slot capacity.
+pub fn HandleTable.with_capacity<T>(tag: u8, cap: u64) -> HandleTable<T> {
+    HandleTable {
+        tag
+        initial_gen: 1
+        live_count: 0
+        slots: Vec.with_capacity(cap)
+        free_list: []
+    }
+}
+
+/// Create an empty tagged `HandleTable` whose newly allocated slots begin at `initial_gen`
+/// (clamped to `1` if `0` is passed so live handles remain strictly non-zero).
+pub fn HandleTable.with_initial_generation<T>(tag: u8, initial_gen: u32) -> HandleTable<T> {
+    let start_gen = if initial_gen == 0 { 1 } else { initial_gen }
+    HandleTable {
+        tag
+        initial_gen: start_gen
+        live_count: 0
+        slots: []
+        free_list: []
+    }
+}
+
+/// Return the 8-bit tag stamped on handles issued by `table`.
+pub fn HandleTable.tag<T>(table: HandleTable<T>) -> u8 {
+    table.tag
+}
+
+/// Return the number of currently live entries in `table`.
+pub fn HandleTable.len<T>(table: HandleTable<T>) -> u64 {
+    table.live_count
+}
+
+/// Return `true` iff `table` contains no live entries.
+pub fn HandleTable.is_empty<T>(table: HandleTable<T>) -> bool {
+    table.live_count == 0
+}
+
+/// Return the total number of backing slots (live, free, and retired) allocated in `table`.
+pub fn HandleTable.slot_count<T>(table: HandleTable<T>) -> u64 {
+    table.slots.len()
+}
+
+/// Validate `id` against `table` and return its backing slot index on success, or a typed
+/// `VkError` (`NullHandle`, `HandleTagMismatch`, `InvalidHandle`, or `StaleHandle`).
+pub fn HandleTable.validate<T>(table: HandleTable<T>, id: u64) -> u64 fails { VkError } {
+    if id == VK_NULL_HANDLE {
+        fail .NullHandle
+    }
+    if handle_tag(id) != table.tag {
+        fail .HandleTagMismatch
+    }
+    let gen = handle_generation(id)
+    if gen == 0 {
+        fail .InvalidHandle
+    }
+    let idx = handle_index(id).to_u64()
+    let .Some(slot) = table.slots.get_view(idx) else {
+        fail .InvalidHandle
+    }
+    if slot.generation != gen {
+        if gen < slot.generation {
+            fail .StaleHandle
+        }
+        fail .InvalidHandle
+    }
+    if slot.value.is_none() {
+        fail .StaleHandle
+    }
+    idx
+}
+
+priv fn find_live_slot<T>(table: HandleTable<T>, id: u64) -> Option<u64> {
+    if id == VK_NULL_HANDLE || handle_tag(id) != table.tag {
+        return .None
+    }
+    let gen = handle_generation(id)
+    if gen == 0 {
+        return .None
+    }
+    let idx = handle_index(id).to_u64()
+    if idx >= table.slots.len() || table.slots[idx].generation != gen {
+        return .None
+    }
+    if table.slots[idx].value.is_none() {
+        return .None
+    }
+    .Some(idx)
+}
+
+/// Return `true` iff `id` currently refers to a live entry in `table`.
+pub fn HandleTable.contains<T>(table: HandleTable<T>, id: u64) -> bool {
+    find_live_slot(table, id).is_some()
+}
+
+/// Insert `value` into `table` (reusing a freed slot when available) and return its
+/// non-zero tagged generational handle. Fails with `VkError.TableFull` if all `2^24`
+/// slot indices are exhausted.
+pub fn HandleTable.insert<T>(mut table: HandleTable<T>, move value: T) -> u64 fails { VkError } {
+    if (try table.free_list.pop()).ok() is .Some(idx_u32) {
+        let idx = idx_u32.to_u64()
+        let gen = table.slots[idx].generation
+        table.slots[idx].value = .Some(move value)
+        table.live_count += 1
+        return encode_handle_unchecked(table.tag, gen, idx_u32)
+    }
+    let next_idx = table.slots.len()
+    if next_idx >= HANDLE_MAX_SLOTS {
+        fail .TableFull
+    }
+    let gen = table.initial_gen
+    table.slots.push(HandleSlot { generation: gen, value: .Some(move value) })
+    table.live_count += 1
+    encode_handle_unchecked(table.tag, gen, next_idx.to_u32())
+}
+
+/// Borrow the live entry identified by `id` without cloning, returning `.None` if `id`
+/// is null, stale, tagged for another table, or out of range.
+pub fn HandleTable.get_view<T>(table: HandleTable<T>, id: u64) -> Option<view T> from { table } {
+    let .Some(idx) = find_live_slot(table, id) else {
+        return .None
+    }
+    if table.slots[idx].value is .Some(v) {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+/// Borrow the live entry identified by `id`, failing with a typed `VkError` if invalid.
+pub fn HandleTable.get_checked_view<T>(
+    table: HandleTable<T>,
+    id: u64,
+) -> view T from { table } fails { VkError } {
+    let idx = table.validate(id)?
+    if table.slots[idx].value is .Some(v) {
+        v
+    } else {
+        fail .StaleHandle
+    }
+}
+
+/// Clone the live entry identified by `id`, returning `.None` if absent or invalid.
+pub fn HandleTable.get_cloned<T: std.Clone>(table: HandleTable<T>, id: u64) -> Option<T> {
+    let .Some(idx) = find_live_slot(table, id) else {
+        return .None
+    }
+    if table.slots[idx].value is .Some(v) {
+        .Some(v.clone())
+    } else {
+        .None
+    }
+}
+
+/// Clone the live entry identified by `id`, failing with a typed `VkError` if invalid.
+pub fn HandleTable.get<T: std.Clone>(table: HandleTable<T>, id: u64) -> T fails { VkError } {
+    let v = table.get_checked_view(id)?
+    v.to_owned()
+}
+
+/// Mutate the live entry identified by `id` in place via `f`. Returns `.None` without
+/// calling `f` if `id` is null, stale, mismatched, or out of range.
+pub fn HandleTable.with_mut<T: std.Storable, R>(
+    mut table: HandleTable<T>,
+    id: u64,
+    f: (mut T) -> R from { f },
+) -> Option<R> {
+    let .Some(idx) = find_live_slot(table, id) else {
+        return .None
+    }
+    let old = std.mem.replace(mut table.slots[idx].value, .None)
+    let .Some(val) = old else {
+        return .None
+    }
+    let result = f(mut val)
+    table.slots[idx].value = .Some(move val)
+    .Some(move result)
+}
+
+/// Replace the live value at `id` with `value`, returning the previous value or `.None`
+/// if `id` is invalid (the handle and its generation remain unchanged on success).
+pub fn HandleTable.replace<T: std.Storable>(
+    mut table: HandleTable<T>,
+    id: u64,
+    move value: T,
+) -> Option<T> {
+    let .Some(idx) = find_live_slot(table, id) else {
+        return .None
+    }
+    std.mem.replace(mut table.slots[idx].value, .Some(move value))
+}
+
+priv fn vacate_slot<T: std.Storable>(mut table: HandleTable<T>, idx: u64) -> Option<T> {
+    let removed = std.mem.replace(mut table.slots[idx].value, .None)
+    if removed.is_some() {
+        table.live_count -= 1
+        let gen = table.slots[idx].generation
+        if gen < std.u32.MAX {
+            table.slots[idx].generation = gen + 1
+            table.free_list.push(idx.to_u32())
+        }
+    }
+    removed
+}
+
+/// Remove and return the live entry identified by `id`, bumping its slot generation and
+/// recycling the slot (unless generation reached `u32.MAX`, in which case the slot is
+/// permanently retired). Returns `.None` if `id` is null, stale, mismatched, or invalid.
+pub fn HandleTable.remove<T: std.Storable>(mut table: HandleTable<T>, id: u64) -> Option<T> {
+    let .Some(idx) = find_live_slot(table, id) else {
+        return .None
+    }
+    vacate_slot(mut table, idx)
+}
+
+/// Remove and return the live entry identified by `id`, failing with a typed `VkError`
+/// if `id` is null, stale, mismatched, or out of range.
+pub fn HandleTable.remove_checked<T: std.Storable>(mut table: HandleTable<T>, id: u64) -> T fails { VkError } {
+    let idx = table.validate(id)?
+    let .Some(v) = vacate_slot(mut table, idx) else {
+        fail .StaleHandle
+    }
+    v
+}
+
+/// Keep only live entries for which `keep(handle, value)` returns `true`.
+/// Removed slots have their generations incremented and are recycled (or retired at `u32.MAX`).
+pub fn HandleTable.retain<T: std.Storable>(mut table: HandleTable<T>, keep: (u64, T) -> bool) {
+    let n = table.slots.len()
+    for idx in 0..n {
+        let gen = table.slots[idx].generation
+        let handle = encode_handle_unchecked(table.tag, gen, idx.to_u32())
+        let should_drop = if table.slots[idx].value is .Some(v) {
+            !keep(handle, v)
+        } else {
+            false
+        }
+        if should_drop {
+            let _ = vacate_slot(mut table, idx)
+        }
+    }
+}
+
+/// Visit every live `(handle, value)` pair in slot order without cloning.
+pub fn HandleTable.for_each<T>(table: HandleTable<T>, visit: (u64, T) -> ()) {
+    let n = table.slots.len()
+    for idx in 0..n {
+        if table.slots[idx].value is .Some(v) {
+            let handle = encode_handle_unchecked(table.tag, table.slots[idx].generation, idx.to_u32())
+            visit(handle, v)
+        }
+    }
+}
+
+/// Visit every live `(handle, mut value)` pair in slot order in place.
+pub fn HandleTable.for_each_mut<T: std.Storable>(mut table: HandleTable<T>, visit: (u64, mut T) -> ()) {
+    let n = table.slots.len()
+    for idx in 0..n {
+        if table.slots[idx].value.is_some() {
+            let handle = encode_handle_unchecked(table.tag, table.slots[idx].generation, idx.to_u32())
+            let old = std.mem.replace(mut table.slots[idx].value, .None)
+            if old is .Some(val) {
+                visit(handle, mut val)
+                table.slots[idx].value = .Some(move val)
+            }
+        }
+    }
+}
+
+/// Return all currently live handle IDs in slot order.
+pub fn HandleTable.handles<T>(table: HandleTable<T>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(table.live_count)
+    let n = table.slots.len()
+    for idx in 0..n {
+        if table.slots[idx].value.is_some() {
+            out.push(encode_handle_unchecked(table.tag, table.slots[idx].generation, idx.to_u32()))
+        }
+    }
+    out
+}
+
+/// Clone every currently live value into a new `Vec` (matching `handles.rs::snapshot`).
+pub fn HandleTable.snapshot<T: std.Clone>(table: HandleTable<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(table.live_count)
+    let n = table.slots.len()
+    for idx in 0..n {
+        if table.slots[idx].value is .Some(v) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+/// Clone only live values matching `pred` without cloning unrelated entries.
+pub fn HandleTable.filter_collect<T: std.Clone>(table: HandleTable<T>, pred: T -> bool) -> Vec<T> {
+    let out: Vec<T> = []
+    let n = table.slots.len()
+    for idx in 0..n {
+        if table.slots[idx].value is .Some(v) {
+            if pred(v) {
+                out.push(v.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Remove all live entries while bumping their slot generations so previously issued
+/// handles remain permanently stale and cannot alias subsequent insertions.
+pub fn HandleTable.clear<T: std.Storable>(mut table: HandleTable<T>) {
+    let n = table.slots.len()
+    for idx in 0..n {
+        if table.slots[idx].value.is_some() {
+            let _ = vacate_slot(mut table, idx)
+        }
+    }
+}

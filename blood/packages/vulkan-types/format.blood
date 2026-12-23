@@ -1,0 +1,1301 @@
+/// Pure, zero-FFI Vulkan-to-Metal pixel format, vertex format, attribute format, YCbCr,
+/// texel buffer, format properties, block/pitch/size arithmetic, and pipeline/sampler state
+/// conversions ported from `crates/vulkan-metal/src/format.rs` and `texel_buffer.rs`.
+///
+/// All `MTL_*` numeric constants are verified directly against the macOS Metal SDK headers
+/// so `vulkan_types` carries no dependency on `port_metal4` or Objective-C frameworks.
+namespace vulkan_types
+
+// ---------------------------------------------------------------------------
+// MTLPixelFormat constants (Metal/MTLPixelFormat.h)
+// ---------------------------------------------------------------------------
+
+pub const MTL_PIXEL_FORMAT_INVALID: u32 = 0
+pub const MTL_PIXEL_FORMAT_R8_UNORM: u32 = 10
+pub const MTL_PIXEL_FORMAT_R8_UNORM_SRGB: u32 = 11
+pub const MTL_PIXEL_FORMAT_R8_SNORM: u32 = 12
+pub const MTL_PIXEL_FORMAT_R8_UINT: u32 = 13
+pub const MTL_PIXEL_FORMAT_R8_SINT: u32 = 14
+pub const MTL_PIXEL_FORMAT_R16_UNORM: u32 = 20
+pub const MTL_PIXEL_FORMAT_R16_SNORM: u32 = 22
+pub const MTL_PIXEL_FORMAT_R16_UINT: u32 = 23
+pub const MTL_PIXEL_FORMAT_R16_SINT: u32 = 24
+pub const MTL_PIXEL_FORMAT_R16_FLOAT: u32 = 25
+pub const MTL_PIXEL_FORMAT_RG8_UNORM: u32 = 30
+pub const MTL_PIXEL_FORMAT_RG8_UNORM_SRGB: u32 = 31
+pub const MTL_PIXEL_FORMAT_RG8_SNORM: u32 = 32
+pub const MTL_PIXEL_FORMAT_RG8_UINT: u32 = 33
+pub const MTL_PIXEL_FORMAT_RG8_SINT: u32 = 34
+pub const MTL_PIXEL_FORMAT_B5G6R5_UNORM: u32 = 40
+pub const MTL_PIXEL_FORMAT_RGB8_UNORM: u32 = 45
+pub const MTL_PIXEL_FORMAT_RGB8_SNORM: u32 = 46
+pub const MTL_PIXEL_FORMAT_RGB8_UINT: u32 = 47
+pub const MTL_PIXEL_FORMAT_RGB8_SINT: u32 = 48
+pub const MTL_PIXEL_FORMAT_R32_UINT: u32 = 53
+pub const MTL_PIXEL_FORMAT_R32_SINT: u32 = 54
+pub const MTL_PIXEL_FORMAT_R32_FLOAT: u32 = 55
+pub const MTL_PIXEL_FORMAT_RG16_UNORM: u32 = 60
+pub const MTL_PIXEL_FORMAT_RG16_SNORM: u32 = 62
+pub const MTL_PIXEL_FORMAT_RG16_UINT: u32 = 63
+pub const MTL_PIXEL_FORMAT_RG16_SINT: u32 = 64
+pub const MTL_PIXEL_FORMAT_RG16_FLOAT: u32 = 65
+pub const MTL_PIXEL_FORMAT_RGBA8_UNORM: u32 = 70
+pub const MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB: u32 = 71
+pub const MTL_PIXEL_FORMAT_RGBA8_SNORM: u32 = 72
+pub const MTL_PIXEL_FORMAT_RGBA8_UINT: u32 = 73
+pub const MTL_PIXEL_FORMAT_RGBA8_SINT: u32 = 74
+pub const MTL_PIXEL_FORMAT_BGRA8_UNORM: u32 = 80
+pub const MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB: u32 = 81
+pub const MTL_PIXEL_FORMAT_RGB10A2_UNORM: u32 = 90
+pub const MTL_PIXEL_FORMAT_RGB10A2_UINT: u32 = 91
+pub const MTL_PIXEL_FORMAT_RG11B10_FLOAT: u32 = 92
+pub const MTL_PIXEL_FORMAT_RGB9E5_FLOAT: u32 = 93
+pub const MTL_PIXEL_FORMAT_BGR10A2_UNORM: u32 = 94
+pub const MTL_PIXEL_FORMAT_RGB16_UNORM: u32 = 95
+pub const MTL_PIXEL_FORMAT_RGB16_SNORM: u32 = 96
+pub const MTL_PIXEL_FORMAT_RGB16_UINT: u32 = 97
+pub const MTL_PIXEL_FORMAT_RGB16_SINT: u32 = 98
+pub const MTL_PIXEL_FORMAT_RGB16_FLOAT: u32 = 99
+pub const MTL_PIXEL_FORMAT_RG32_UINT: u32 = 103
+pub const MTL_PIXEL_FORMAT_RG32_SINT: u32 = 104
+pub const MTL_PIXEL_FORMAT_RG32_FLOAT: u32 = 105
+pub const MTL_PIXEL_FORMAT_RGBA16_UNORM: u32 = 110
+pub const MTL_PIXEL_FORMAT_RGBA16_SNORM: u32 = 112
+pub const MTL_PIXEL_FORMAT_RGBA16_UINT: u32 = 113
+pub const MTL_PIXEL_FORMAT_RGBA16_SINT: u32 = 114
+pub const MTL_PIXEL_FORMAT_RGBA16_FLOAT: u32 = 115
+pub const MTL_PIXEL_FORMAT_RGB32_UINT: u32 = 120
+pub const MTL_PIXEL_FORMAT_RGB32_SINT: u32 = 121
+pub const MTL_PIXEL_FORMAT_RGB32_FLOAT: u32 = 122
+pub const MTL_PIXEL_FORMAT_RGBA32_UINT: u32 = 123
+pub const MTL_PIXEL_FORMAT_RGBA32_SINT: u32 = 124
+pub const MTL_PIXEL_FORMAT_RGBA32_FLOAT: u32 = 125
+pub const MTL_PIXEL_FORMAT_BC1_RGBA: u32 = 130
+pub const MTL_PIXEL_FORMAT_BC1_RGBA_SRGB: u32 = 131
+pub const MTL_PIXEL_FORMAT_BC2_RGBA: u32 = 132
+pub const MTL_PIXEL_FORMAT_BC2_RGBA_SRGB: u32 = 133
+pub const MTL_PIXEL_FORMAT_BC3_RGBA: u32 = 134
+pub const MTL_PIXEL_FORMAT_BC3_RGBA_SRGB: u32 = 135
+pub const MTL_PIXEL_FORMAT_BC4_R_UNORM: u32 = 140
+pub const MTL_PIXEL_FORMAT_BC4_R_SNORM: u32 = 141
+pub const MTL_PIXEL_FORMAT_BC5_RG_UNORM: u32 = 142
+pub const MTL_PIXEL_FORMAT_BC5_RG_SNORM: u32 = 143
+pub const MTL_PIXEL_FORMAT_BC6H_RGB_FLOAT: u32 = 150
+pub const MTL_PIXEL_FORMAT_BC6H_RGB_UFLOAT: u32 = 151
+pub const MTL_PIXEL_FORMAT_BC7_RGBA_UNORM: u32 = 152
+pub const MTL_PIXEL_FORMAT_BC7_RGBA_UNORM_SRGB: u32 = 153
+pub const MTL_PIXEL_FORMAT_EAC_R11_UNORM: u32 = 170
+pub const MTL_PIXEL_FORMAT_EAC_R11_SNORM: u32 = 172
+pub const MTL_PIXEL_FORMAT_EAC_RG11_UNORM: u32 = 174
+pub const MTL_PIXEL_FORMAT_EAC_RG11_SNORM: u32 = 176
+pub const MTL_PIXEL_FORMAT_EAC_RGBA8: u32 = 178
+pub const MTL_PIXEL_FORMAT_EAC_RGBA8_SRGB: u32 = 179
+pub const MTL_PIXEL_FORMAT_ETC2_RGB8: u32 = 180
+pub const MTL_PIXEL_FORMAT_ETC2_RGB8_SRGB: u32 = 181
+pub const MTL_PIXEL_FORMAT_ETC2_RGB8A1: u32 = 182
+pub const MTL_PIXEL_FORMAT_ETC2_RGB8A1_SRGB: u32 = 183
+pub const MTL_PIXEL_FORMAT_ASTC_4X4_SRGB: u32 = 186
+pub const MTL_PIXEL_FORMAT_ASTC_6X6_SRGB: u32 = 190
+pub const MTL_PIXEL_FORMAT_ASTC_8X8_SRGB: u32 = 194
+pub const MTL_PIXEL_FORMAT_ASTC_4X4_LDR: u32 = 204
+pub const MTL_PIXEL_FORMAT_ASTC_6X6_LDR: u32 = 208
+pub const MTL_PIXEL_FORMAT_ASTC_8X8_LDR: u32 = 212
+pub const MTL_PIXEL_FORMAT_DEPTH16_UNORM: u32 = 250
+pub const MTL_PIXEL_FORMAT_DEPTH32_FLOAT: u32 = 252
+pub const MTL_PIXEL_FORMAT_STENCIL8: u32 = 253
+pub const MTL_PIXEL_FORMAT_DEPTH24_UNORM_STENCIL8: u32 = 255
+pub const MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8: u32 = 260
+
+// ---------------------------------------------------------------------------
+// MTLAttributeFormat constants (Metal/MTLStageInputOutputDescriptor.h)
+// ---------------------------------------------------------------------------
+
+pub const MTL_ATTRIBUTE_FORMAT_INVALID: u32 = 0
+pub const MTL_ATTRIBUTE_FORMAT_USHORT2_NORMALIZED: u32 = 19
+pub const MTL_ATTRIBUTE_FORMAT_USHORT4_NORMALIZED: u32 = 21
+pub const MTL_ATTRIBUTE_FORMAT_SHORT2_NORMALIZED: u32 = 22
+pub const MTL_ATTRIBUTE_FORMAT_SHORT4_NORMALIZED: u32 = 24
+pub const MTL_ATTRIBUTE_FORMAT_HALF2: u32 = 25
+pub const MTL_ATTRIBUTE_FORMAT_HALF3: u32 = 26
+pub const MTL_ATTRIBUTE_FORMAT_HALF4: u32 = 27
+pub const MTL_ATTRIBUTE_FORMAT_FLOAT2: u32 = 29
+pub const MTL_ATTRIBUTE_FORMAT_FLOAT3: u32 = 30
+pub const MTL_ATTRIBUTE_FORMAT_FLOAT4: u32 = 31
+
+// ---------------------------------------------------------------------------
+// MTLVertexFormat constants (Metal/MTLVertexDescriptor.h)
+// ---------------------------------------------------------------------------
+
+pub const MTL_VERTEX_FORMAT_INVALID: u32 = 0
+pub const MTL_VERTEX_FORMAT_UCHAR2: u32 = 1
+pub const MTL_VERTEX_FORMAT_UCHAR3: u32 = 2
+pub const MTL_VERTEX_FORMAT_UCHAR4: u32 = 3
+pub const MTL_VERTEX_FORMAT_CHAR2: u32 = 4
+pub const MTL_VERTEX_FORMAT_CHAR3: u32 = 5
+pub const MTL_VERTEX_FORMAT_CHAR4: u32 = 6
+pub const MTL_VERTEX_FORMAT_UCHAR2_NORMALIZED: u32 = 7
+pub const MTL_VERTEX_FORMAT_UCHAR3_NORMALIZED: u32 = 8
+pub const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED: u32 = 9
+pub const MTL_VERTEX_FORMAT_CHAR2_NORMALIZED: u32 = 10
+pub const MTL_VERTEX_FORMAT_CHAR3_NORMALIZED: u32 = 11
+pub const MTL_VERTEX_FORMAT_CHAR4_NORMALIZED: u32 = 12
+pub const MTL_VERTEX_FORMAT_USHORT2: u32 = 13
+pub const MTL_VERTEX_FORMAT_USHORT3: u32 = 14
+pub const MTL_VERTEX_FORMAT_USHORT4: u32 = 15
+pub const MTL_VERTEX_FORMAT_SHORT2: u32 = 16
+pub const MTL_VERTEX_FORMAT_SHORT3: u32 = 17
+pub const MTL_VERTEX_FORMAT_SHORT4: u32 = 18
+pub const MTL_VERTEX_FORMAT_USHORT2_NORMALIZED: u32 = 19
+pub const MTL_VERTEX_FORMAT_USHORT3_NORMALIZED: u32 = 20
+pub const MTL_VERTEX_FORMAT_USHORT4_NORMALIZED: u32 = 21
+pub const MTL_VERTEX_FORMAT_SHORT2_NORMALIZED: u32 = 22
+pub const MTL_VERTEX_FORMAT_SHORT3_NORMALIZED: u32 = 23
+pub const MTL_VERTEX_FORMAT_SHORT4_NORMALIZED: u32 = 24
+pub const MTL_VERTEX_FORMAT_HALF2: u32 = 25
+pub const MTL_VERTEX_FORMAT_HALF3: u32 = 26
+pub const MTL_VERTEX_FORMAT_HALF4: u32 = 27
+pub const MTL_VERTEX_FORMAT_FLOAT: u32 = 28
+pub const MTL_VERTEX_FORMAT_FLOAT2: u32 = 29
+pub const MTL_VERTEX_FORMAT_FLOAT3: u32 = 30
+pub const MTL_VERTEX_FORMAT_FLOAT4: u32 = 31
+pub const MTL_VERTEX_FORMAT_INT: u32 = 32
+pub const MTL_VERTEX_FORMAT_INT2: u32 = 33
+pub const MTL_VERTEX_FORMAT_INT3: u32 = 34
+pub const MTL_VERTEX_FORMAT_INT4: u32 = 35
+pub const MTL_VERTEX_FORMAT_UINT: u32 = 36
+pub const MTL_VERTEX_FORMAT_UINT2: u32 = 37
+pub const MTL_VERTEX_FORMAT_UINT3: u32 = 38
+pub const MTL_VERTEX_FORMAT_UINT4: u32 = 39
+pub const MTL_VERTEX_FORMAT_INT1010102_NORMALIZED: u32 = 40
+pub const MTL_VERTEX_FORMAT_UINT1010102_NORMALIZED: u32 = 41
+pub const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA: u32 = 42
+pub const MTL_VERTEX_FORMAT_UCHAR: u32 = 45
+pub const MTL_VERTEX_FORMAT_CHAR: u32 = 46
+pub const MTL_VERTEX_FORMAT_UCHAR_NORMALIZED: u32 = 47
+pub const MTL_VERTEX_FORMAT_CHAR_NORMALIZED: u32 = 48
+pub const MTL_VERTEX_FORMAT_USHORT: u32 = 49
+pub const MTL_VERTEX_FORMAT_SHORT: u32 = 50
+pub const MTL_VERTEX_FORMAT_USHORT_NORMALIZED: u32 = 51
+pub const MTL_VERTEX_FORMAT_SHORT_NORMALIZED: u32 = 52
+pub const MTL_VERTEX_FORMAT_HALF: u32 = 53
+
+// ---------------------------------------------------------------------------
+// Metal pipeline, depth/stencil, blend, render-pass, sampler, and swizzle enums
+// ---------------------------------------------------------------------------
+
+pub const MTL_PRIMITIVE_TYPE_POINT: u32 = 0
+pub const MTL_PRIMITIVE_TYPE_LINE: u32 = 1
+pub const MTL_PRIMITIVE_TYPE_LINE_STRIP: u32 = 2
+pub const MTL_PRIMITIVE_TYPE_TRIANGLE: u32 = 3
+pub const MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP: u32 = 4
+
+pub const MTL_PRIMITIVE_TOPOLOGY_CLASS_UNSPECIFIED: u32 = 0
+pub const MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT: u32 = 1
+pub const MTL_PRIMITIVE_TOPOLOGY_CLASS_LINE: u32 = 2
+pub const MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE: u32 = 3
+
+pub const MTL_CULL_MODE_NONE: u32 = 0
+pub const MTL_CULL_MODE_FRONT: u32 = 1
+pub const MTL_CULL_MODE_BACK: u32 = 2
+
+pub const MTL_WINDING_CLOCKWISE: u32 = 0
+pub const MTL_WINDING_COUNTER_CLOCKWISE: u32 = 1
+
+pub const MTL_COMPARE_FUNCTION_NEVER: u32 = 0
+pub const MTL_COMPARE_FUNCTION_LESS: u32 = 1
+pub const MTL_COMPARE_FUNCTION_EQUAL: u32 = 2
+pub const MTL_COMPARE_FUNCTION_LESS_EQUAL: u32 = 3
+pub const MTL_COMPARE_FUNCTION_GREATER: u32 = 4
+pub const MTL_COMPARE_FUNCTION_NOT_EQUAL: u32 = 5
+pub const MTL_COMPARE_FUNCTION_GREATER_EQUAL: u32 = 6
+pub const MTL_COMPARE_FUNCTION_ALWAYS: u32 = 7
+
+pub const MTL_STENCIL_OPERATION_KEEP: u32 = 0
+pub const MTL_STENCIL_OPERATION_ZERO: u32 = 1
+pub const MTL_STENCIL_OPERATION_REPLACE: u32 = 2
+pub const MTL_STENCIL_OPERATION_INCREMENT_CLAMP: u32 = 3
+pub const MTL_STENCIL_OPERATION_DECREMENT_CLAMP: u32 = 4
+pub const MTL_STENCIL_OPERATION_INVERT: u32 = 5
+pub const MTL_STENCIL_OPERATION_INCREMENT_WRAP: u32 = 6
+pub const MTL_STENCIL_OPERATION_DECREMENT_WRAP: u32 = 7
+
+pub const MTL_BLEND_FACTOR_ZERO: u32 = 0
+pub const MTL_BLEND_FACTOR_ONE: u32 = 1
+pub const MTL_BLEND_FACTOR_SOURCE_COLOR: u32 = 2
+pub const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_COLOR: u32 = 3
+pub const MTL_BLEND_FACTOR_SOURCE_ALPHA: u32 = 4
+pub const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA: u32 = 5
+pub const MTL_BLEND_FACTOR_DESTINATION_COLOR: u32 = 6
+pub const MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_COLOR: u32 = 7
+pub const MTL_BLEND_FACTOR_DESTINATION_ALPHA: u32 = 8
+pub const MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_ALPHA: u32 = 9
+pub const MTL_BLEND_FACTOR_SOURCE_ALPHA_SATURATED: u32 = 10
+pub const MTL_BLEND_FACTOR_BLEND_COLOR: u32 = 11
+pub const MTL_BLEND_FACTOR_ONE_MINUS_BLEND_COLOR: u32 = 12
+pub const MTL_BLEND_FACTOR_BLEND_ALPHA: u32 = 13
+pub const MTL_BLEND_FACTOR_ONE_MINUS_BLEND_ALPHA: u32 = 14
+pub const MTL_BLEND_FACTOR_SOURCE1_COLOR: u32 = 15
+pub const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE1_COLOR: u32 = 16
+pub const MTL_BLEND_FACTOR_SOURCE1_ALPHA: u32 = 17
+pub const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE1_ALPHA: u32 = 18
+
+pub const MTL_BLEND_OPERATION_ADD: u32 = 0
+pub const MTL_BLEND_OPERATION_SUBTRACT: u32 = 1
+pub const MTL_BLEND_OPERATION_REVERSE_SUBTRACT: u32 = 2
+pub const MTL_BLEND_OPERATION_MIN: u32 = 3
+pub const MTL_BLEND_OPERATION_MAX: u32 = 4
+
+pub const MTL_COLOR_WRITE_MASK_NONE: u8 = 0
+pub const MTL_COLOR_WRITE_MASK_ALPHA: u8 = 1
+pub const MTL_COLOR_WRITE_MASK_BLUE: u8 = 2
+pub const MTL_COLOR_WRITE_MASK_GREEN: u8 = 4
+pub const MTL_COLOR_WRITE_MASK_RED: u8 = 8
+pub const MTL_COLOR_WRITE_MASK_ALL: u8 = 15
+
+pub const MTL_LOAD_ACTION_DONT_CARE: u32 = 0
+pub const MTL_LOAD_ACTION_LOAD: u32 = 1
+pub const MTL_LOAD_ACTION_CLEAR: u32 = 2
+
+pub const MTL_STORE_ACTION_DONT_CARE: u32 = 0
+pub const MTL_STORE_ACTION_STORE: u32 = 1
+pub const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: u32 = 2
+
+pub const MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 0
+pub const MTL_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u32 = 1
+pub const MTL_SAMPLER_ADDRESS_MODE_REPEAT: u32 = 2
+pub const MTL_SAMPLER_ADDRESS_MODE_MIRROR_REPEAT: u32 = 3
+pub const MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_ZERO: u32 = 4
+pub const MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER_COLOR: u32 = 5
+
+pub const MTL_SAMPLER_MIN_MAG_FILTER_NEAREST: u32 = 0
+pub const MTL_SAMPLER_MIN_MAG_FILTER_LINEAR: u32 = 1
+
+pub const MTL_SAMPLER_MIP_FILTER_NOT_MIPMAPPED: u32 = 0
+pub const MTL_SAMPLER_MIP_FILTER_NEAREST: u32 = 1
+pub const MTL_SAMPLER_MIP_FILTER_LINEAR: u32 = 2
+
+pub const MTL_TEXTURE_SWIZZLE_ZERO: u8 = 0
+pub const MTL_TEXTURE_SWIZZLE_ONE: u8 = 1
+pub const MTL_TEXTURE_SWIZZLE_RED: u8 = 2
+pub const MTL_TEXTURE_SWIZZLE_GREEN: u8 = 3
+pub const MTL_TEXTURE_SWIZZLE_BLUE: u8 = 4
+pub const MTL_TEXTURE_SWIZZLE_ALPHA: u8 = 5
+
+// ---------------------------------------------------------------------------
+// Format metadata records
+// ---------------------------------------------------------------------------
+
+/// Texel block footprint for a single-plane Vulkan format.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct BlockInfo {
+    pub bytes_per_block: u32 = 0
+    pub block_width: u32 = 1
+    pub block_height: u32 = 1
+}
+
+/// Plane descriptor inside `YcbcrFormatInfo`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct YcbcrPlane {
+    pub mtl_format: u32 = 0
+    pub bpb: u32 = 0
+    pub div_x: u32 = 1
+    pub div_y: u32 = 1
+}
+
+/// Multi-planar or packed YCbCr layout info (> 64 bytes; intentionally non-`Copy`).
+@derive(Eq)
+pub struct YcbcrFormatInfo {
+    pub fmt_kind: u32 = 0
+    pub bit_depth: u32 = 0
+    pub sub_x: u32 = 1
+    pub sub_y: u32 = 1
+    pub plane_count: u64 = 0
+    pub planes: [YcbcrPlane; 3] = [YcbcrPlane {}; 3]
+}
+
+/// Metal texel buffer format metadata matching `crates/vulkan-metal/src/texel_buffer.rs`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct TexelFormat {
+    pub mtl_format: u32 = 0
+    pub bytes: u32 = 0
+    pub storage: bool = false
+}
+
+/// Pure GPU capability switches queried by `vk_format_properties`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FormatDeviceCaps {
+    pub bc_textures: bool = true
+    pub float32_blend: bool = false
+    pub rgb_texel_buffers: bool = false
+    pub depth24_stencil8: bool = true
+}
+
+/// Metal ray-tracing / stage-in attribute format paired with its byte size.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct MtlAttributeInfo {
+    pub format: u32 = 0
+    pub byte_size: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// VkFormat <-> MTLPixelFormat mapping
+// ---------------------------------------------------------------------------
+
+/// Map a Vulkan `VkFormat` to its raw `MTLPixelFormat` value (macOS mapping, matching
+/// `crates/vulkan-metal/src/format.rs`, including `D24_UNORM_S8_UINT`).
+pub fn vk_format_to_mtl(fmt: u32) -> Option<u32> {
+    vk_format_to_mtl_for(fmt, true)
+}
+
+/// Map a Vulkan `VkFormat` to its raw `MTLPixelFormat` value, allowing callers to toggle
+/// `D24_UNORM_S8_UINT` (macOS-only in `format.rs`).
+pub fn vk_format_to_mtl_for(fmt: u32, depth24_stencil8: bool) -> Option<u32> {
+    if fmt == VK_FORMAT_D24_UNORM_S8_UINT {
+        if depth24_stencil8 {
+            return .Some(MTL_PIXEL_FORMAT_DEPTH24_UNORM_STENCIL8)
+        }
+        return .None
+    }
+    let mtl: u32 = match fmt {
+        4 => MTL_PIXEL_FORMAT_B5G6R5_UNORM // R5G6B5_UNORM_PACK16 (packed fallback)
+        9 => MTL_PIXEL_FORMAT_R8_UNORM
+        10 => MTL_PIXEL_FORMAT_R8_SNORM
+        13 => MTL_PIXEL_FORMAT_R8_UINT
+        14 => MTL_PIXEL_FORMAT_R8_SINT
+        15 => MTL_PIXEL_FORMAT_R8_UNORM_SRGB
+        16 => MTL_PIXEL_FORMAT_RG8_UNORM
+        17 => MTL_PIXEL_FORMAT_RG8_SNORM
+        20 => MTL_PIXEL_FORMAT_RG8_UINT
+        21 => MTL_PIXEL_FORMAT_RG8_SINT
+        22 => MTL_PIXEL_FORMAT_RG8_UNORM_SRGB
+        37 => MTL_PIXEL_FORMAT_RGBA8_UNORM
+        38 => MTL_PIXEL_FORMAT_RGBA8_SNORM
+        41 => MTL_PIXEL_FORMAT_RGBA8_UINT
+        42 => MTL_PIXEL_FORMAT_RGBA8_SINT
+        43 => MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB
+        44 => MTL_PIXEL_FORMAT_BGRA8_UNORM
+        50 => MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB
+        51 => MTL_PIXEL_FORMAT_RGBA8_UNORM // A8B8G8R8_UNORM_PACK32
+        52 => MTL_PIXEL_FORMAT_RGBA8_SNORM // A8B8G8R8_SNORM_PACK32
+        55 => MTL_PIXEL_FORMAT_RGBA8_UINT // A8B8G8R8_UINT_PACK32
+        56 => MTL_PIXEL_FORMAT_RGBA8_SINT // A8B8G8R8_SINT_PACK32
+        57 => MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB // A8B8G8R8_SRGB_PACK32
+        58 => MTL_PIXEL_FORMAT_BGR10A2_UNORM // A2R10G10B10_UNORM_PACK32
+        64 => MTL_PIXEL_FORMAT_RGB10A2_UNORM // A2B10G10R10_UNORM_PACK32
+        68 => MTL_PIXEL_FORMAT_RGB10A2_UINT // A2B10G10R10_UINT_PACK32
+        70 => MTL_PIXEL_FORMAT_R16_UNORM
+        71 => MTL_PIXEL_FORMAT_R16_SNORM
+        74 => MTL_PIXEL_FORMAT_R16_UINT
+        75 => MTL_PIXEL_FORMAT_R16_SINT
+        76 => MTL_PIXEL_FORMAT_R16_FLOAT
+        77 => MTL_PIXEL_FORMAT_RG16_UNORM
+        78 => MTL_PIXEL_FORMAT_RG16_SNORM
+        81 => MTL_PIXEL_FORMAT_RG16_UINT
+        82 => MTL_PIXEL_FORMAT_RG16_SINT
+        83 => MTL_PIXEL_FORMAT_RG16_FLOAT
+        91 => MTL_PIXEL_FORMAT_RGBA16_UNORM
+        92 => MTL_PIXEL_FORMAT_RGBA16_SNORM
+        95 => MTL_PIXEL_FORMAT_RGBA16_UINT
+        96 => MTL_PIXEL_FORMAT_RGBA16_SINT
+        97 => MTL_PIXEL_FORMAT_RGBA16_FLOAT
+        98 => MTL_PIXEL_FORMAT_R32_UINT
+        99 => MTL_PIXEL_FORMAT_R32_SINT
+        100 => MTL_PIXEL_FORMAT_R32_FLOAT
+        101 => MTL_PIXEL_FORMAT_RG32_UINT
+        102 => MTL_PIXEL_FORMAT_RG32_SINT
+        103 => MTL_PIXEL_FORMAT_RG32_FLOAT
+        107 => MTL_PIXEL_FORMAT_RGBA32_UINT
+        108 => MTL_PIXEL_FORMAT_RGBA32_SINT
+        109 => MTL_PIXEL_FORMAT_RGBA32_FLOAT
+        122 => MTL_PIXEL_FORMAT_RG11B10_FLOAT
+        123 => MTL_PIXEL_FORMAT_RGB9E5_FLOAT
+        124 => MTL_PIXEL_FORMAT_DEPTH16_UNORM
+        126 => MTL_PIXEL_FORMAT_DEPTH32_FLOAT
+        127 => MTL_PIXEL_FORMAT_STENCIL8
+        130 => MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+        // BC1-BC7
+        131 => MTL_PIXEL_FORMAT_BC1_RGBA
+        132 => MTL_PIXEL_FORMAT_BC1_RGBA_SRGB
+        133 => MTL_PIXEL_FORMAT_BC1_RGBA
+        134 => MTL_PIXEL_FORMAT_BC1_RGBA_SRGB
+        135 => MTL_PIXEL_FORMAT_BC2_RGBA
+        136 => MTL_PIXEL_FORMAT_BC2_RGBA_SRGB
+        137 => MTL_PIXEL_FORMAT_BC3_RGBA
+        138 => MTL_PIXEL_FORMAT_BC3_RGBA_SRGB
+        139 => MTL_PIXEL_FORMAT_BC4_R_UNORM
+        140 => MTL_PIXEL_FORMAT_BC4_R_SNORM
+        141 => MTL_PIXEL_FORMAT_BC5_RG_UNORM
+        142 => MTL_PIXEL_FORMAT_BC5_RG_SNORM
+        143 => MTL_PIXEL_FORMAT_BC6H_RGB_UFLOAT
+        144 => MTL_PIXEL_FORMAT_BC6H_RGB_FLOAT
+        145 => MTL_PIXEL_FORMAT_BC7_RGBA_UNORM
+        146 => MTL_PIXEL_FORMAT_BC7_RGBA_UNORM_SRGB
+        // ETC2 / EAC / ASTC
+        147 => MTL_PIXEL_FORMAT_ETC2_RGB8
+        148 => MTL_PIXEL_FORMAT_ETC2_RGB8_SRGB
+        149 => MTL_PIXEL_FORMAT_ETC2_RGB8A1
+        150 => MTL_PIXEL_FORMAT_ETC2_RGB8A1_SRGB
+        151 => MTL_PIXEL_FORMAT_EAC_RGBA8
+        152 => MTL_PIXEL_FORMAT_EAC_RGBA8_SRGB
+        153 => MTL_PIXEL_FORMAT_EAC_R11_UNORM
+        154 => MTL_PIXEL_FORMAT_EAC_R11_SNORM
+        155 => MTL_PIXEL_FORMAT_EAC_RG11_UNORM
+        156 => MTL_PIXEL_FORMAT_EAC_RG11_SNORM
+        157 => MTL_PIXEL_FORMAT_ASTC_4X4_LDR
+        158 => MTL_PIXEL_FORMAT_ASTC_4X4_SRGB
+        165 => MTL_PIXEL_FORMAT_ASTC_6X6_LDR
+        166 => MTL_PIXEL_FORMAT_ASTC_6X6_SRGB
+        171 => MTL_PIXEL_FORMAT_ASTC_8X8_LDR
+        172 => MTL_PIXEL_FORMAT_ASTC_8X8_SRGB
+        _ => return .None
+    }
+    .Some(mtl)
+}
+
+/// Map a raw `MTLPixelFormat` back to its canonical Vulkan `VkFormat`.
+///
+/// Where `vk_format_to_mtl` aliases multiple Vulkan formats onto one Metal format,
+/// this returns the canonical Vulkan entry (`R8G8B8A8_*` over `A8B8G8R8_*_PACK32`,
+/// `BC1_RGBA_*_BLOCK` over `BC1_RGB_*_BLOCK`, and `R5G6B5_UNORM_PACK16` for `B5G6R5Unorm`).
+pub fn mtl_pixel_format_to_vk(mtl: u32) -> Option<u32> {
+    let vk: u32 = match mtl {
+        40 => VK_FORMAT_R5G6B5_UNORM_PACK16
+        10 => VK_FORMAT_R8_UNORM
+        12 => VK_FORMAT_R8_SNORM
+        13 => VK_FORMAT_R8_UINT
+        14 => VK_FORMAT_R8_SINT
+        11 => VK_FORMAT_R8_SRGB
+        30 => VK_FORMAT_R8G8_UNORM
+        32 => VK_FORMAT_R8G8_SNORM
+        33 => VK_FORMAT_R8G8_UINT
+        34 => VK_FORMAT_R8G8_SINT
+        31 => VK_FORMAT_R8G8_SRGB
+        70 => VK_FORMAT_R8G8B8A8_UNORM
+        72 => VK_FORMAT_R8G8B8A8_SNORM
+        73 => VK_FORMAT_R8G8B8A8_UINT
+        74 => VK_FORMAT_R8G8B8A8_SINT
+        71 => VK_FORMAT_R8G8B8A8_SRGB
+        80 => VK_FORMAT_B8G8R8A8_UNORM
+        81 => VK_FORMAT_B8G8R8A8_SRGB
+        94 => VK_FORMAT_A2R10G10B10_UNORM_PACK32
+        90 => VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        91 => VK_FORMAT_A2B10G10R10_UINT_PACK32
+        20 => VK_FORMAT_R16_UNORM
+        22 => VK_FORMAT_R16_SNORM
+        23 => VK_FORMAT_R16_UINT
+        24 => VK_FORMAT_R16_SINT
+        25 => VK_FORMAT_R16_SFLOAT
+        60 => VK_FORMAT_R16G16_UNORM
+        62 => VK_FORMAT_R16G16_SNORM
+        63 => VK_FORMAT_R16G16_UINT
+        64 => VK_FORMAT_R16G16_SINT
+        65 => VK_FORMAT_R16G16_SFLOAT
+        110 => VK_FORMAT_R16G16B16A16_UNORM
+        112 => VK_FORMAT_R16G16B16A16_SNORM
+        113 => VK_FORMAT_R16G16B16A16_UINT
+        114 => VK_FORMAT_R16G16B16A16_SINT
+        115 => VK_FORMAT_R16G16B16A16_SFLOAT
+        53 => VK_FORMAT_R32_UINT
+        54 => VK_FORMAT_R32_SINT
+        55 => VK_FORMAT_R32_SFLOAT
+        103 => VK_FORMAT_R32G32_UINT
+        104 => VK_FORMAT_R32G32_SINT
+        105 => VK_FORMAT_R32G32_SFLOAT
+        123 => VK_FORMAT_R32G32B32A32_UINT
+        124 => VK_FORMAT_R32G32B32A32_SINT
+        125 => VK_FORMAT_R32G32B32A32_SFLOAT
+        92 => VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        93 => VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+        250 => VK_FORMAT_D16_UNORM
+        252 => VK_FORMAT_D32_SFLOAT
+        253 => VK_FORMAT_S8_UINT
+        255 => VK_FORMAT_D24_UNORM_S8_UINT
+        260 => VK_FORMAT_D32_SFLOAT_S8_UINT
+        130 => VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+        131 => VK_FORMAT_BC1_RGBA_SRGB_BLOCK
+        132 => VK_FORMAT_BC2_UNORM_BLOCK
+        133 => VK_FORMAT_BC2_SRGB_BLOCK
+        134 => VK_FORMAT_BC3_UNORM_BLOCK
+        135 => VK_FORMAT_BC3_SRGB_BLOCK
+        140 => VK_FORMAT_BC4_UNORM_BLOCK
+        141 => VK_FORMAT_BC4_SNORM_BLOCK
+        142 => VK_FORMAT_BC5_UNORM_BLOCK
+        143 => VK_FORMAT_BC5_SNORM_BLOCK
+        151 => VK_FORMAT_BC6H_UFLOAT_BLOCK
+        150 => VK_FORMAT_BC6H_SFLOAT_BLOCK
+        152 => VK_FORMAT_BC7_UNORM_BLOCK
+        153 => VK_FORMAT_BC7_SRGB_BLOCK
+        180 => VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+        181 => VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        182 => VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK
+        183 => VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK
+        178 => VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+        179 => VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+        170 => VK_FORMAT_EAC_R11_UNORM_BLOCK
+        172 => VK_FORMAT_EAC_R11_SNORM_BLOCK
+        174 => VK_FORMAT_EAC_R11G11_UNORM_BLOCK
+        176 => VK_FORMAT_EAC_R11G11_SNORM_BLOCK
+        204 => VK_FORMAT_ASTC_4X4_UNORM_BLOCK
+        186 => VK_FORMAT_ASTC_4X4_SRGB_BLOCK
+        208 => VK_FORMAT_ASTC_6X6_UNORM_BLOCK
+        190 => VK_FORMAT_ASTC_6X6_SRGB_BLOCK
+        212 => VK_FORMAT_ASTC_8X8_UNORM_BLOCK
+        194 => VK_FORMAT_ASTC_8X8_SRGB_BLOCK
+        _ => return .None
+    }
+    .Some(vk)
+}
+
+// ---------------------------------------------------------------------------
+// Block info, aspects, predicates, and overflow-checked stride/size helpers
+// ---------------------------------------------------------------------------
+
+/// Return `(bytes_per_block, block_width, block_height)` for a Vulkan format supported by
+/// `vk_format_to_mtl` (matching `crates/vulkan-metal/src/format.rs`).
+pub fn vk_format_block_info(fmt: u32) -> Option<BlockInfo> {
+    let info = match fmt {
+        9 | 10 | 13 | 14 | 15 | 127 => BlockInfo { bytes_per_block: 1, block_width: 1, block_height: 1 }
+        4 | 16 | 17 | 20 | 21 | 22 | 70 | 71 | 74 | 75 | 76 | 124 => {
+            BlockInfo { bytes_per_block: 2, block_width: 1, block_height: 1 }
+        }
+        37 | 38 | 41 | 42 | 43 | 44 | 50 | 51 | 52 | 55 | 56 | 57 | 58 | 64 | 68 | 77 | 78
+            | 81 | 82 | 83 | 98 | 99 | 100 | 122 | 123 | 126 | 129 => {
+            BlockInfo { bytes_per_block: 4, block_width: 1, block_height: 1 }
+        }
+        91 | 92 | 95 | 96 | 97 | 101 | 102 | 103 | 130 => {
+            BlockInfo { bytes_per_block: 8, block_width: 1, block_height: 1 }
+        }
+        107 | 108 | 109 => BlockInfo { bytes_per_block: 16, block_width: 1, block_height: 1 }
+        131 | 132 | 133 | 134 | 139 | 140 | 147 | 148 | 149 | 150 | 153 | 154 => {
+            BlockInfo { bytes_per_block: 8, block_width: 4, block_height: 4 }
+        }
+        135 | 136 | 137 | 138 | 141 | 142 | 143 | 144 | 145 | 146 | 151 | 152 | 155 | 156
+            | 157 | 158 => {
+            BlockInfo { bytes_per_block: 16, block_width: 4, block_height: 4 }
+        }
+        165 | 166 => BlockInfo { bytes_per_block: 16, block_width: 6, block_height: 6 }
+        171 | 172 => BlockInfo { bytes_per_block: 16, block_width: 8, block_height: 8 }
+        _ => return .None
+    }
+    .Some(info)
+}
+
+/// Return bytes per texel block (or per texel for uncompressed formats).
+pub fn vk_format_bytes_per_block(fmt: u32) -> Option<u32> {
+    let .Some(info) = vk_format_block_info(fmt) else { return .None }
+    .Some(info.bytes_per_block)
+}
+
+/// Return `(block_width, block_height)` as a `VkExtent2D`.
+pub fn vk_format_block_extent(fmt: u32) -> Option<VkExtent2D> {
+    let .Some(info) = vk_format_block_info(fmt) else { return .None }
+    .Some(VkExtent2D { width: info.block_width, height: info.block_height })
+}
+
+/// Return the default `VkImageAspectFlags` bitmask for `fmt`, or `0` if unsupported.
+pub fn vk_format_aspect_flags(fmt: u32) -> u32 {
+    if fmt == VK_FORMAT_UNDEFINED {
+        return 0
+    }
+    if vk_is_depth_stencil(fmt) {
+        let mask: u32 = 0
+        if vk_is_depth_format(fmt) {
+            mask |= VK_IMAGE_ASPECT_DEPTH_BIT
+        }
+        if vk_is_stencil_format(fmt) {
+            mask |= VK_IMAGE_ASPECT_STENCIL_BIT
+        }
+        return mask
+    }
+    if vk_ycbcr_format_info(fmt) is .Some(yi) {
+        if yi.plane_count == 1 {
+            return VK_IMAGE_ASPECT_COLOR_BIT
+        }
+        if yi.plane_count == 2 {
+            return VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT
+        }
+        return VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT
+    }
+    if vk_format_block_info(fmt).is_some() {
+        return VK_IMAGE_ASPECT_COLOR_BIT
+    }
+    0
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { VkError } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { VkError } {
+    try { std.u64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn div_ceil_u64(n: u64, d: u64) -> u64 fails { VkError } {
+    if d == 0 {
+        fail .InvalidArgument
+    }
+    if n == 0 {
+        return 0
+    }
+    ((n - 1) / d) + 1
+}
+
+priv fn align_up_u64(value: u64, align: u64) -> u64 fails { VkError } {
+    if align == 0 {
+        fail .InvalidAlignment
+    }
+    let mask = align - 1
+    if (align & mask) != 0 {
+        fail .InvalidAlignment
+    }
+    let bumped = checked_add_u64(value, mask)?
+    bumped & (std.u64.MAX ^ mask)
+}
+
+/// Compute the tightly packed row pitch in bytes for `width` texels of `fmt`.
+/// Fails with `UnsupportedFormat` or `Overflow` (never traps).
+pub fn vk_format_row_pitch(fmt: u32, width: u64) -> u64 fails { VkError } {
+    let .Some(info) = vk_format_block_info(fmt) else { fail .UnsupportedFormat }
+    let blocks_x = div_ceil_u64(width, info.block_width.to_u64())?
+    checked_mul_u64(blocks_x, info.bytes_per_block.to_u64())?
+}
+
+/// Compute the row pitch in bytes rounded up to power-of-two `alignment`.
+/// Fails with `UnsupportedFormat`, `InvalidAlignment`, or `Overflow`.
+pub fn vk_format_row_pitch_aligned(fmt: u32, width: u64, alignment: u64) -> u64 fails { VkError } {
+    let raw = vk_format_row_pitch(fmt, width)?
+    align_up_u64(raw, alignment)?
+}
+
+/// Compute the tightly packed 2D slice size in bytes for `width x height` texels of `fmt`.
+/// Fails with `UnsupportedFormat` or `Overflow`.
+pub fn vk_format_slice_size(fmt: u32, width: u64, height: u64) -> u64 fails { VkError } {
+    let .Some(info) = vk_format_block_info(fmt) else { fail .UnsupportedFormat }
+    let blocks_x = div_ceil_u64(width, info.block_width.to_u64())?
+    let row = checked_mul_u64(blocks_x, info.bytes_per_block.to_u64())?
+    let blocks_y = div_ceil_u64(height, info.block_height.to_u64())?
+    checked_mul_u64(row, blocks_y)?
+}
+
+/// Compute the tightly packed 3D / array-layer image size in bytes for `width x height x depth`.
+/// Fails with `UnsupportedFormat` or `Overflow`.
+pub fn vk_format_image_size(fmt: u32, width: u64, height: u64, depth: u64) -> u64 fails { VkError } {
+    let slice = vk_format_slice_size(fmt, width, height)?
+    checked_mul_u64(slice, depth)?
+}
+
+/// Compute the image size in bytes with each row rounded up to power-of-two `row_alignment`.
+/// Fails with `UnsupportedFormat`, `InvalidAlignment`, or `Overflow`.
+pub fn vk_format_image_size_aligned(
+    fmt: u32,
+    width: u64,
+    height: u64,
+    depth: u64,
+    row_alignment: u64,
+) -> u64 fails { VkError } {
+    let .Some(info) = vk_format_block_info(fmt) else { fail .UnsupportedFormat }
+    let row = vk_format_row_pitch_aligned(fmt, width, row_alignment)?
+    let blocks_y = div_ceil_u64(height, info.block_height.to_u64())?
+    let slice = checked_mul_u64(row, blocks_y)?
+    checked_mul_u64(slice, depth)?
+}
+
+priv fn mip_dim(dim: u32, mip_level: u32) -> u32 {
+    if dim == 0 {
+        return 0
+    }
+    if mip_level >= 32 {
+        return 1
+    }
+    std.num.max(1, dim >> mip_level)
+}
+
+/// Compute the mip-level extent for `base` without shifting past 31 bits.
+pub fn vk_mip_extent(base: VkExtent3D, mip_level: u32) -> VkExtent3D {
+    VkExtent3D {
+        width: mip_dim(base.width, mip_level)
+        height: mip_dim(base.height, mip_level)
+        depth: mip_dim(base.depth, mip_level)
+    }
+}
+
+/// Return `true` iff `fmt` is one of the depth formats handled by `format.rs`.
+pub fn vk_is_depth_format(fmt: u32) -> bool {
+    fmt is 124 | 126 | 129 | 130
+}
+
+/// Return `true` iff `fmt` is one of the stencil formats handled by `format.rs`.
+pub fn vk_is_stencil_format(fmt: u32) -> bool {
+    fmt is 127 | 129 | 130
+}
+
+/// Return `true` iff `fmt` carries a depth or stencil aspect in `format.rs`.
+pub fn vk_is_depth_stencil(fmt: u32) -> bool {
+    vk_is_depth_format(fmt) || vk_is_stencil_format(fmt)
+}
+
+/// Return `true` iff `fmt` lies in the core block-compressed range (`131..=184`, BC/ETC2/EAC/ASTC).
+pub fn vk_is_compressed(fmt: u32) -> bool {
+    fmt >= 131 && fmt <= 184
+}
+
+/// Return `true` iff `fmt` is an unsigned integer pixel format in `format.rs`.
+pub fn vk_is_uint_format(fmt: u32) -> bool {
+    fmt is 13 | 20 | 41 | 55 | 68 | 74 | 81 | 95 | 98 | 101 | 107
+}
+
+/// Return `true` iff `fmt` is a signed integer pixel format in `format.rs`.
+pub fn vk_is_sint_format(fmt: u32) -> bool {
+    fmt is 14 | 21 | 42 | 56 | 75 | 82 | 96 | 99 | 102 | 108
+}
+
+/// Return `true` iff `fmt` is an unsigned or signed integer pixel format in `format.rs`.
+pub fn vk_is_integer_format(fmt: u32) -> bool {
+    vk_is_uint_format(fmt) || vk_is_sint_format(fmt)
+}
+
+/// Return `true` iff `fmt` is an sRGB pixel format handled by `format.rs`.
+pub fn vk_is_srgb_format(fmt: u32) -> bool {
+    fmt is 15 | 22 | 43 | 50 | 57 | 132 | 134 | 136 | 138 | 146 | 148 | 150 | 152 | 158 | 166 | 172
+}
+
+// ---------------------------------------------------------------------------
+// YCbCr plane layouts
+// ---------------------------------------------------------------------------
+
+priv const DUMMY_YCBCR_PLANE: YcbcrPlane = YcbcrPlane {
+    mtl_format: MTL_PIXEL_FORMAT_INVALID
+    bpb: 0
+    div_x: 1
+    div_y: 1
+}
+
+priv fn ycbcr_plane(mtl_format: u32, bpb: u32, div_x: u32, div_y: u32) -> YcbcrPlane {
+    YcbcrPlane { mtl_format, bpb, div_x, div_y }
+}
+
+/// Return the Metal plane decomposition for a supported Vulkan YCbCr format.
+pub fn vk_ycbcr_format_info(fmt: u32) -> Option<YcbcrFormatInfo> {
+    let packed422 = ycbcr_plane(MTL_PIXEL_FORMAT_RGBA8_UNORM, 4, 2, 1)
+    let r8_11 = ycbcr_plane(MTL_PIXEL_FORMAT_R8_UNORM, 1, 1, 1)
+    let r8_21 = ycbcr_plane(MTL_PIXEL_FORMAT_R8_UNORM, 1, 2, 1)
+    let r8_22 = ycbcr_plane(MTL_PIXEL_FORMAT_R8_UNORM, 1, 2, 2)
+    let rg8_11 = ycbcr_plane(MTL_PIXEL_FORMAT_RG8_UNORM, 2, 1, 1)
+    let rg8_21 = ycbcr_plane(MTL_PIXEL_FORMAT_RG8_UNORM, 2, 2, 1)
+    let rg8_22 = ycbcr_plane(MTL_PIXEL_FORMAT_RG8_UNORM, 2, 2, 2)
+    let r16_11 = ycbcr_plane(MTL_PIXEL_FORMAT_R16_UNORM, 2, 1, 1)
+    let r16_22 = ycbcr_plane(MTL_PIXEL_FORMAT_R16_UNORM, 2, 2, 2)
+    let rg16_22 = ycbcr_plane(MTL_PIXEL_FORMAT_RG16_UNORM, 4, 2, 2)
+    let info = match fmt {
+        1_000_156_000 => YcbcrFormatInfo {
+            fmt_kind: 2
+            bit_depth: 8
+            sub_x: 2
+            sub_y: 1
+            plane_count: 1
+            planes: [packed422, DUMMY_YCBCR_PLANE, DUMMY_YCBCR_PLANE]
+        }
+        1_000_156_001 => YcbcrFormatInfo {
+            fmt_kind: 3
+            bit_depth: 8
+            sub_x: 2
+            sub_y: 1
+            plane_count: 1
+            planes: [packed422, DUMMY_YCBCR_PLANE, DUMMY_YCBCR_PLANE]
+        }
+        1_000_156_002 => YcbcrFormatInfo {
+            fmt_kind: 1
+            bit_depth: 8
+            sub_x: 2
+            sub_y: 2
+            plane_count: 3
+            planes: [r8_11, r8_22, r8_22]
+        }
+        1_000_156_003 => YcbcrFormatInfo {
+            fmt_kind: 0
+            bit_depth: 8
+            sub_x: 2
+            sub_y: 2
+            plane_count: 2
+            planes: [r8_11, rg8_22, DUMMY_YCBCR_PLANE]
+        }
+        1_000_156_004 => YcbcrFormatInfo {
+            fmt_kind: 1
+            bit_depth: 8
+            sub_x: 2
+            sub_y: 1
+            plane_count: 3
+            planes: [r8_11, r8_21, r8_21]
+        }
+        1_000_156_005 => YcbcrFormatInfo {
+            fmt_kind: 0
+            bit_depth: 8
+            sub_x: 2
+            sub_y: 1
+            plane_count: 2
+            planes: [r8_11, rg8_21, DUMMY_YCBCR_PLANE]
+        }
+        1_000_156_006 => YcbcrFormatInfo {
+            fmt_kind: 1
+            bit_depth: 8
+            sub_x: 1
+            sub_y: 1
+            plane_count: 3
+            planes: [r8_11, r8_11, r8_11]
+        }
+        1_000_330_000 => YcbcrFormatInfo {
+            fmt_kind: 0
+            bit_depth: 8
+            sub_x: 1
+            sub_y: 1
+            plane_count: 2
+            planes: [r8_11, rg8_11, DUMMY_YCBCR_PLANE]
+        }
+        1_000_156_013 => YcbcrFormatInfo {
+            fmt_kind: 0
+            bit_depth: 10
+            sub_x: 2
+            sub_y: 2
+            plane_count: 2
+            planes: [r16_11, rg16_22, DUMMY_YCBCR_PLANE]
+        }
+        1_000_156_029 => YcbcrFormatInfo {
+            fmt_kind: 1
+            bit_depth: 16
+            sub_x: 2
+            sub_y: 2
+            plane_count: 3
+            planes: [r16_11, r16_22, r16_22]
+        }
+        1_000_156_030 => YcbcrFormatInfo {
+            fmt_kind: 0
+            bit_depth: 16
+            sub_x: 2
+            sub_y: 2
+            plane_count: 2
+            planes: [r16_11, rg16_22, DUMMY_YCBCR_PLANE]
+        }
+        _ => return .None
+    }
+    .Some(move info)
+}
+
+// ---------------------------------------------------------------------------
+// Texel buffers, attribute formats, vertex formats, and VkFormatProperties
+// ---------------------------------------------------------------------------
+
+priv fn rgb_texel_format(fmt: u32) -> Option<TexelFormat> {
+    let tf = match fmt {
+        23 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB8_UNORM, bytes: 3, storage: false }
+        24 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB8_SNORM, bytes: 3, storage: false }
+        27 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB8_UINT, bytes: 3, storage: false }
+        28 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB8_SINT, bytes: 3, storage: false }
+        84 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB16_UNORM, bytes: 6, storage: false }
+        85 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB16_SNORM, bytes: 6, storage: false }
+        88 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB16_UINT, bytes: 6, storage: false }
+        89 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB16_SINT, bytes: 6, storage: false }
+        90 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB16_FLOAT, bytes: 6, storage: false }
+        104 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB32_UINT, bytes: 12, storage: false }
+        105 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB32_SINT, bytes: 12, storage: false }
+        106 => TexelFormat { mtl_format: MTL_PIXEL_FORMAT_RGB32_FLOAT, bytes: 12, storage: false }
+        _ => return .None
+    }
+    .Some(tf)
+}
+
+/// Return the Metal texel buffer format for `fmt`, matching `texel_buffer.rs::texel_format_with`.
+/// Three-component `RGB{8,16,32}*` formats are read-only and gated on `rgb_texel_buffers`.
+pub fn vk_texel_format(fmt: u32, rgb_texel_buffers: bool) -> Option<TexelFormat> {
+    if rgb_texel_format(fmt) is .Some(rgb) {
+        if rgb_texel_buffers {
+            return .Some(rgb)
+        }
+        return .None
+    }
+    if vk_is_compressed(fmt) || vk_is_depth_stencil(fmt) || vk_is_srgb_format(fmt)
+        || fmt == VK_FORMAT_R5G6B5_UNORM_PACK16 || fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 {
+        return .None
+    }
+    let .Some(mtl) = vk_format_to_mtl(fmt) else { return .None }
+    let .Some(info) = vk_format_block_info(fmt) else { return .None }
+    if info.block_width != 1 || info.block_height != 1 {
+        return .None
+    }
+    .Some(TexelFormat { mtl_format: mtl, bytes: info.bytes_per_block, storage: true })
+}
+
+/// Map a Vulkan `VkFormat` to `(MTLAttributeFormat, byte_size)` for ray-tracing / attribute descriptors.
+pub fn vk_format_to_mtl_attribute(fmt: u32) -> Option<MtlAttributeInfo> {
+    let info = match fmt {
+        106 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_FLOAT3, byte_size: 12 }
+        109 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_FLOAT4, byte_size: 16 }
+        103 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_FLOAT2, byte_size: 8 }
+        90 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_HALF3, byte_size: 6 }
+        97 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_HALF4, byte_size: 8 }
+        83 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_HALF2, byte_size: 4 }
+        92 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_SHORT4_NORMALIZED, byte_size: 8 }
+        78 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_SHORT2_NORMALIZED, byte_size: 4 }
+        91 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_USHORT4_NORMALIZED, byte_size: 8 }
+        77 => MtlAttributeInfo { format: MTL_ATTRIBUTE_FORMAT_USHORT2_NORMALIZED, byte_size: 4 }
+        _ => return .None
+    }
+    .Some(info)
+}
+
+/// Map a Vulkan `VkFormat` to its raw `MTLVertexFormat` value.
+pub fn vk_format_to_mtl_vertex(fmt: u32) -> Option<u32> {
+    let vf: u32 = match fmt {
+        9 => MTL_VERTEX_FORMAT_UCHAR_NORMALIZED
+        10 => MTL_VERTEX_FORMAT_CHAR_NORMALIZED
+        13 => MTL_VERTEX_FORMAT_UCHAR
+        14 => MTL_VERTEX_FORMAT_CHAR
+        16 => MTL_VERTEX_FORMAT_UCHAR2_NORMALIZED
+        17 => MTL_VERTEX_FORMAT_CHAR2_NORMALIZED
+        20 => MTL_VERTEX_FORMAT_UCHAR2
+        21 => MTL_VERTEX_FORMAT_CHAR2
+        23 => MTL_VERTEX_FORMAT_UCHAR3_NORMALIZED
+        24 => MTL_VERTEX_FORMAT_CHAR3_NORMALIZED
+        27 => MTL_VERTEX_FORMAT_UCHAR3
+        28 => MTL_VERTEX_FORMAT_CHAR3
+        37 => MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED
+        38 => MTL_VERTEX_FORMAT_CHAR4_NORMALIZED
+        41 => MTL_VERTEX_FORMAT_UCHAR4
+        42 => MTL_VERTEX_FORMAT_CHAR4
+        44 => MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA
+        64 => MTL_VERTEX_FORMAT_UINT1010102_NORMALIZED
+        65 => MTL_VERTEX_FORMAT_INT1010102_NORMALIZED
+        70 => MTL_VERTEX_FORMAT_USHORT_NORMALIZED
+        71 => MTL_VERTEX_FORMAT_SHORT_NORMALIZED
+        74 => MTL_VERTEX_FORMAT_USHORT
+        75 => MTL_VERTEX_FORMAT_SHORT
+        76 => MTL_VERTEX_FORMAT_HALF
+        77 => MTL_VERTEX_FORMAT_USHORT2_NORMALIZED
+        78 => MTL_VERTEX_FORMAT_SHORT2_NORMALIZED
+        81 => MTL_VERTEX_FORMAT_USHORT2
+        82 => MTL_VERTEX_FORMAT_SHORT2
+        83 => MTL_VERTEX_FORMAT_HALF2
+        84 => MTL_VERTEX_FORMAT_USHORT3_NORMALIZED
+        85 => MTL_VERTEX_FORMAT_SHORT3_NORMALIZED
+        88 => MTL_VERTEX_FORMAT_USHORT3
+        89 => MTL_VERTEX_FORMAT_SHORT3
+        90 => MTL_VERTEX_FORMAT_HALF3
+        91 => MTL_VERTEX_FORMAT_USHORT4_NORMALIZED
+        92 => MTL_VERTEX_FORMAT_SHORT4_NORMALIZED
+        95 => MTL_VERTEX_FORMAT_USHORT4
+        96 => MTL_VERTEX_FORMAT_SHORT4
+        97 => MTL_VERTEX_FORMAT_HALF4
+        98 => MTL_VERTEX_FORMAT_UINT
+        99 => MTL_VERTEX_FORMAT_INT
+        100 => MTL_VERTEX_FORMAT_FLOAT
+        101 => MTL_VERTEX_FORMAT_UINT2
+        102 => MTL_VERTEX_FORMAT_INT2
+        103 => MTL_VERTEX_FORMAT_FLOAT2
+        104 => MTL_VERTEX_FORMAT_UINT3
+        105 => MTL_VERTEX_FORMAT_INT3
+        106 => MTL_VERTEX_FORMAT_FLOAT3
+        107 => MTL_VERTEX_FORMAT_UINT4
+        108 => MTL_VERTEX_FORMAT_INT4
+        109 => MTL_VERTEX_FORMAT_FLOAT4
+        _ => return .None
+    }
+    .Some(vf)
+}
+
+/// Compute `VkFormatProperties` for `fmt` given pure `FormatDeviceCaps`, matching
+/// `crates/vulkan-metal/src/format.rs::vk_format_properties`.
+pub fn vk_format_properties(caps: FormatDeviceCaps, fmt: u32) -> VkFormatProperties {
+    let optimal: u32 = 0
+    let linear: u32 = 0
+    if vk_ycbcr_format_info(fmt) is .Some(yi) {
+        let feat = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+            | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+            | VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+            | VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT
+            | VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT
+            | VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT
+            | VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT
+        if yi.plane_count > 1 {
+            feat |= VK_FORMAT_FEATURE_DISJOINT_BIT
+        }
+        return VkFormatProperties {
+            linear_tiling_features: feat
+            optimal_tiling_features: feat
+            buffer_features: 0
+        }
+    }
+    if vk_format_to_mtl_for(fmt, caps.depth24_stencil8).is_some() {
+        if vk_is_compressed(fmt) {
+            let is_bc = fmt >= 131 && fmt <= 146
+            let supported = if is_bc { caps.bc_textures } else { true }
+            if supported {
+                optimal = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+                    | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+                    | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                    | VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+            }
+        } else if vk_is_depth_stencil(fmt) {
+            optimal = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+                | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+                | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                | VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+        } else {
+            let flags = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+                | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                | VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                | VK_FORMAT_FEATURE_BLIT_SRC_BIT
+            let is_f32 = fmt is 100 | 103 | 109
+            let is_int = vk_is_integer_format(fmt)
+            if !is_int && (!is_f32 || caps.float32_blend) {
+                flags |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            }
+            if fmt != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 {
+                flags |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT
+                if !is_int && (!is_f32 || caps.float32_blend) {
+                    flags |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT
+                }
+                if !vk_is_srgb_format(fmt) && fmt != VK_FORMAT_R5G6B5_UNORM_PACK16 {
+                    flags |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT
+                }
+            }
+            optimal = flags
+            linear = flags
+        }
+    }
+    let buffer: u32 = 0
+    if vk_texel_format(fmt, caps.rgb_texel_buffers) is .Some(t) {
+        buffer |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT
+        if t.storage {
+            buffer |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT
+        }
+    }
+    if vk_format_to_mtl_vertex(fmt).is_some() {
+        buffer |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT
+    }
+    VkFormatProperties {
+        linear_tiling_features: linear
+        optimal_tiling_features: optimal
+        buffer_features: buffer
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline, render-pass, sampler, and swizzle state conversions
+// ---------------------------------------------------------------------------
+
+/// Map `VkPrimitiveTopology` to raw `MTLPrimitiveType`.
+pub fn vk_topology_to_mtl(topology: u32) -> Option<u32> {
+    let pt: u32 = match topology {
+        0 => MTL_PRIMITIVE_TYPE_POINT
+        1 => MTL_PRIMITIVE_TYPE_LINE
+        2 => MTL_PRIMITIVE_TYPE_LINE_STRIP
+        3 => MTL_PRIMITIVE_TYPE_TRIANGLE
+        4 => MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP
+        _ => return .None
+    }
+    .Some(pt)
+}
+
+/// Classify a `VkPrimitiveTopology` into `1` (Point), `2` (Line), or `3` (Triangle).
+pub fn vk_topology_class(topology: u32) -> u8 {
+    match topology {
+        0 => 1
+        1 | 2 => 2
+        _ => 3
+    }
+}
+
+/// Convert a compact topology class byte (`1`/`2`/`3`) to raw `MTLPrimitiveTopologyClass`.
+pub fn topology_class_to_mtl(cls: u8) -> u32 {
+    match cls {
+        1 => MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT
+        2 => MTL_PRIMITIVE_TOPOLOGY_CLASS_LINE
+        _ => MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE
+    }
+}
+
+/// Map `VkCullModeFlags` to raw `MTLCullMode`.
+pub fn vk_cull_mode(mask: u32) -> u32 {
+    match mask & 3 {
+        1 => MTL_CULL_MODE_FRONT
+        2 => MTL_CULL_MODE_BACK
+        _ => MTL_CULL_MODE_NONE
+    }
+}
+
+/// Map `VkFrontFace` to raw `MTLWinding`.
+/// Vulkan clip Y is flipped in vertex shaders (matching Metal screen Y-down), so
+/// `VK_FRONT_FACE_CLOCKWISE` (`1`) maps to `MTL_WINDING_CLOCKWISE` (`0`).
+pub fn vk_front_face(ff: u32) -> u32 {
+    if ff == VK_FRONT_FACE_CLOCKWISE {
+        MTL_WINDING_CLOCKWISE
+    } else {
+        MTL_WINDING_COUNTER_CLOCKWISE
+    }
+}
+
+/// Map `VkCompareOp` to raw `MTLCompareFunction`.
+pub fn vk_compare_op(op: u32) -> u32 {
+    match op {
+        0 => MTL_COMPARE_FUNCTION_NEVER
+        1 => MTL_COMPARE_FUNCTION_LESS
+        2 => MTL_COMPARE_FUNCTION_EQUAL
+        3 => MTL_COMPARE_FUNCTION_LESS_EQUAL
+        4 => MTL_COMPARE_FUNCTION_GREATER
+        5 => MTL_COMPARE_FUNCTION_NOT_EQUAL
+        6 => MTL_COMPARE_FUNCTION_GREATER_EQUAL
+        _ => MTL_COMPARE_FUNCTION_ALWAYS
+    }
+}
+
+/// Map `VkStencilOp` to raw `MTLStencilOperation`.
+pub fn vk_stencil_op(op: u32) -> u32 {
+    match op {
+        0 => MTL_STENCIL_OPERATION_KEEP
+        1 => MTL_STENCIL_OPERATION_ZERO
+        2 => MTL_STENCIL_OPERATION_REPLACE
+        3 => MTL_STENCIL_OPERATION_INCREMENT_CLAMP
+        4 => MTL_STENCIL_OPERATION_DECREMENT_CLAMP
+        5 => MTL_STENCIL_OPERATION_INVERT
+        6 => MTL_STENCIL_OPERATION_INCREMENT_WRAP
+        7 => MTL_STENCIL_OPERATION_DECREMENT_WRAP
+        _ => MTL_STENCIL_OPERATION_KEEP
+    }
+}
+
+/// Map `VkBlendFactor` to raw `MTLBlendFactor`.
+pub fn vk_blend_factor(factor: u32) -> u32 {
+    match factor {
+        0 => MTL_BLEND_FACTOR_ZERO
+        1 => MTL_BLEND_FACTOR_ONE
+        2 => MTL_BLEND_FACTOR_SOURCE_COLOR
+        3 => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_COLOR
+        4 => MTL_BLEND_FACTOR_DESTINATION_COLOR
+        5 => MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_COLOR
+        6 => MTL_BLEND_FACTOR_SOURCE_ALPHA
+        7 => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA
+        8 => MTL_BLEND_FACTOR_DESTINATION_ALPHA
+        9 => MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_ALPHA
+        10 => MTL_BLEND_FACTOR_BLEND_COLOR
+        11 => MTL_BLEND_FACTOR_ONE_MINUS_BLEND_COLOR
+        12 => MTL_BLEND_FACTOR_BLEND_ALPHA
+        13 => MTL_BLEND_FACTOR_ONE_MINUS_BLEND_ALPHA
+        14 => MTL_BLEND_FACTOR_SOURCE_ALPHA_SATURATED
+        15 => MTL_BLEND_FACTOR_SOURCE1_COLOR
+        16 => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE1_COLOR
+        17 => MTL_BLEND_FACTOR_SOURCE1_ALPHA
+        18 => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE1_ALPHA
+        _ => MTL_BLEND_FACTOR_ONE
+    }
+}
+
+/// Map `VkBlendOp` to raw `MTLBlendOperation`.
+pub fn vk_blend_op(op: u32) -> u32 {
+    match op {
+        0 => MTL_BLEND_OPERATION_ADD
+        1 => MTL_BLEND_OPERATION_SUBTRACT
+        2 => MTL_BLEND_OPERATION_REVERSE_SUBTRACT
+        3 => MTL_BLEND_OPERATION_MIN
+        4 => MTL_BLEND_OPERATION_MAX
+        _ => MTL_BLEND_OPERATION_ADD
+    }
+}
+
+/// Map `VkColorComponentFlags` (R=1, G=2, B=4, A=8) to raw `MTLColorWriteMask` (R=8, G=4, B=2, A=1).
+pub fn vk_color_write_mask(mask: u8) -> u8 {
+    let out: u8 = MTL_COLOR_WRITE_MASK_NONE
+    if (mask & 1) != 0 {
+        out |= MTL_COLOR_WRITE_MASK_RED
+    }
+    if (mask & 2) != 0 {
+        out |= MTL_COLOR_WRITE_MASK_GREEN
+    }
+    if (mask & 4) != 0 {
+        out |= MTL_COLOR_WRITE_MASK_BLUE
+    }
+    if (mask & 8) != 0 {
+        out |= MTL_COLOR_WRITE_MASK_ALPHA
+    }
+    out
+}
+
+/// Map `VkAttachmentLoadOp` to raw `MTLLoadAction`.
+pub fn vk_load_op(op: u32) -> u32 {
+    match op {
+        0 => MTL_LOAD_ACTION_LOAD
+        1 => MTL_LOAD_ACTION_CLEAR
+        _ => MTL_LOAD_ACTION_DONT_CARE
+    }
+}
+
+/// Map `VkAttachmentStoreOp` to raw `MTLStoreAction`.
+/// Both `STORE` (`0`) and `NONE` (`1_000_301_000`) map to `MTLStoreActionStore` so
+/// unmodified read-only attachments are never discarded on TBDR GPUs.
+pub fn vk_store_op(op: u32) -> u32 {
+    match op {
+        0 | 1_000_301_000 => MTL_STORE_ACTION_STORE
+        _ => MTL_STORE_ACTION_DONT_CARE
+    }
+}
+
+/// Map `VkSamplerAddressMode` to raw `MTLSamplerAddressMode` (macOS mapping:
+/// `CLAMP_TO_BORDER` maps to `ClampToBorderColor`).
+pub fn vk_address_mode(mode: u32) -> u32 {
+    vk_address_mode_for(mode, true)
+}
+
+/// Map `VkSamplerAddressMode` to raw `MTLSamplerAddressMode`, falling back from
+/// `ClampToBorderColor` to `ClampToZero` when `clamp_to_border` is `false`.
+pub fn vk_address_mode_for(mode: u32, clamp_to_border: bool) -> u32 {
+    match mode {
+        0 => MTL_SAMPLER_ADDRESS_MODE_REPEAT
+        1 => MTL_SAMPLER_ADDRESS_MODE_MIRROR_REPEAT
+        2 => MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        3 => {
+            if clamp_to_border {
+                MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER_COLOR
+            } else {
+                MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_ZERO
+            }
+        }
+        4 => MTL_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE
+        _ => MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    }
+}
+
+/// Map `VkFilter` to raw `MTLSamplerMinMagFilter`.
+pub fn vk_min_mag_filter(filter: u32) -> u32 {
+    if filter == VK_FILTER_LINEAR {
+        MTL_SAMPLER_MIN_MAG_FILTER_LINEAR
+    } else {
+        MTL_SAMPLER_MIN_MAG_FILTER_NEAREST
+    }
+}
+
+/// Map `VkSamplerMipmapMode` to raw `MTLSamplerMipFilter`.
+pub fn vk_mip_filter(mode: u32) -> u32 {
+    if mode == VK_SAMPLER_MIPMAP_MODE_LINEAR {
+        MTL_SAMPLER_MIP_FILTER_LINEAR
+    } else {
+        MTL_SAMPLER_MIP_FILTER_NEAREST
+    }
+}
+
+/// Map `VkComponentSwizzle` to raw `MTLTextureSwizzle`, substituting `identity` for `IDENTITY` or unknown.
+pub fn vk_swizzle(swizzle: u32, identity: u8) -> u8 {
+    match swizzle {
+        0 => identity
+        1 => MTL_TEXTURE_SWIZZLE_ZERO
+        2 => MTL_TEXTURE_SWIZZLE_ONE
+        3 => MTL_TEXTURE_SWIZZLE_RED
+        4 => MTL_TEXTURE_SWIZZLE_GREEN
+        5 => MTL_TEXTURE_SWIZZLE_BLUE
+        6 => MTL_TEXTURE_SWIZZLE_ALPHA
+        _ => identity
+    }
+}
+
+/// Return `true` iff `c` represents an identity RGBA component swizzle.
+pub fn vk_swizzle_is_identity(c: VkComponentMapping) -> bool {
+    (c.r is 0 | 3) && (c.g is 0 | 4) && (c.b is 0 | 5) && (c.a is 0 | 6)
+}

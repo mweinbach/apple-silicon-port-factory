@@ -1,0 +1,665 @@
+/// Unit tests for `vulkan_types`: constants, transparent wrappers, API versions,
+/// C-string helpers, `@repr(C, union)` overlays, `FxHasher64`, `HandleTable<T>`,
+/// `VkFormat` <-> `MTLPixelFormat` mappings, predicates, YCbCr, texel buffers,
+/// `VkFormatProperties`, overflow-checked pitch/size math, and Metal state enums.
+namespace vulkan_types
+
+// ---------------------------------------------------------------------------
+// Constants, version helpers, C-strings, transparent wrappers, and unions
+// ---------------------------------------------------------------------------
+
+test "core vk result and status constants match vulkan spec" {
+    assert VK_SUCCESS == 0
+    assert VK_NOT_READY == 1
+    assert VK_TIMEOUT == 2
+    assert VK_EVENT_SET == 3
+    assert VK_EVENT_RESET == 4
+    assert VK_INCOMPLETE == 5
+    assert VK_ERROR_OUT_OF_HOST_MEMORY == -1
+    assert VK_ERROR_OUT_OF_DEVICE_MEMORY == -2
+    assert VK_ERROR_INITIALIZATION_FAILED == -3
+    assert VK_ERROR_DEVICE_LOST == -4
+    assert VK_ERROR_MEMORY_MAP_FAILED == -5
+    assert VK_ERROR_LAYER_NOT_PRESENT == -6
+    assert VK_ERROR_EXTENSION_NOT_PRESENT == -7
+    assert VK_ERROR_FEATURE_NOT_PRESENT == -8
+    assert VK_ERROR_INCOMPATIBLE_DRIVER == -9
+    assert VK_ERROR_TOO_MANY_OBJECTS == -10
+    assert VK_ERROR_FORMAT_NOT_SUPPORTED == -11
+    assert VK_ERROR_FRAGMENTED_POOL == -12
+    assert VK_ERROR_UNKNOWN == -13
+    assert VK_SUBOPTIMAL_KHR == 1_000_001_003
+    assert VK_ERROR_OUT_OF_DATE_KHR == -1_000_001_004
+    assert VK_ERROR_OUT_OF_POOL_MEMORY == -1_000_069_000
+    assert VK_ERROR_FRAGMENTATION == -1_000_161_000
+    assert VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS == -1_000_257_000
+    assert VK_PIPELINE_COMPILE_REQUIRED == 1_000_297_000
+    assert VK_THREAD_IDLE_KHR == 1_000_268_000
+    assert VK_THREAD_DONE_KHR == 1_000_268_001
+    assert VK_OPERATION_DEFERRED_KHR == 1_000_268_002
+    assert VK_OPERATION_NOT_DEFERRED_KHR == 1_000_268_003
+
+    assert vk_succeeded(VK_SUCCESS) && !vk_is_error(VK_SUCCESS)
+    assert vk_succeeded(VK_SUBOPTIMAL_KHR) && !vk_is_error(VK_SUBOPTIMAL_KHR)
+    assert !vk_succeeded(VK_ERROR_DEVICE_LOST) && vk_is_error(VK_ERROR_DEVICE_LOST)
+    assert !vk_succeeded(VK_ERROR_OUT_OF_DATE_KHR) && vk_is_error(VK_ERROR_OUT_OF_DATE_KHR)
+    assert VkError.UnsupportedFormat.to_vk_result() == VK_ERROR_FORMAT_NOT_SUPPORTED
+    assert VkError.Overflow.to_vk_result() == VK_ERROR_OUT_OF_HOST_MEMORY
+    assert VkError.TableFull.to_vk_result() == VK_ERROR_OUT_OF_HOST_MEMORY
+    assert VkError.ResultCode { code: VK_ERROR_DEVICE_LOST }.to_vk_result() == VK_ERROR_DEVICE_LOST
+}
+
+test "structure types formats flags and sentinels match vulkan spec" {
+    assert VK_NULL_HANDLE == 0
+    assert VK_FALSE == 0 && VK_TRUE == 1
+    assert VK_WHOLE_SIZE == std.u64.MAX
+    assert VK_REMAINING_MIP_LEVELS == std.u32.MAX
+    assert VK_REMAINING_ARRAY_LAYERS == std.u32.MAX
+    assert VK_ATTACHMENT_UNUSED == std.u32.MAX
+    assert VK_QUEUE_FAMILY_IGNORED == std.u32.MAX
+    assert VK_SUBPASS_EXTERNAL == std.u32.MAX
+    assert VK_SHADER_UNUSED_KHR == std.u32.MAX
+    assert VK_MAX_PHYSICAL_DEVICE_NAME_SIZE == 256
+    assert VK_UUID_SIZE == 16 && VK_LUID_SIZE == 8
+    assert VK_MAX_MEMORY_TYPES == 32 && VK_MAX_MEMORY_HEAPS == 16
+
+    assert VK_STRUCTURE_TYPE_APPLICATION_INFO == 0
+    assert VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO == 1
+    assert VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO == 3
+    assert VK_STRUCTURE_TYPE_SUBMIT_INFO == 4
+    assert VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO == 12
+    assert VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO == 14
+    assert VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO == 15
+    assert VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO == 16
+    assert VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO == 28
+    assert VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO == 29
+    assert VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO == 43
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES == 49
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES == 54
+    assert VK_STRUCTURE_TYPE_RENDERING_INFO == 1_000_044_000
+    assert VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO == 1_000_044_002
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 == 1_000_059_000
+    assert VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR == 1_000_150_000
+    assert VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO == 1_000_156_000
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES == 1_000_161_001
+    assert VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT == 1_000_217_000
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES == 1_000_314_002
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT == 1_000_328_000
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR == 1_000_347_000
+    assert VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT == 1_000_455_000
+
+    assert VK_FORMAT_UNDEFINED == 0
+    assert VK_FORMAT_R5G6B5_UNORM_PACK16 == 4
+    assert VK_FORMAT_R8_UNORM == 9
+    assert VK_FORMAT_R8G8B8A8_UNORM == 37
+    assert VK_FORMAT_R8G8B8A8_SRGB == 43
+    assert VK_FORMAT_B8G8R8A8_UNORM == 44
+    assert VK_FORMAT_B8G8R8A8_SRGB == 50
+    assert VK_FORMAT_A8B8G8R8_UNORM_PACK32 == 51
+    assert VK_FORMAT_A2R10G10B10_UNORM_PACK32 == 58
+    assert VK_FORMAT_A2B10G10R10_UNORM_PACK32 == 64
+    assert VK_FORMAT_R16G16B16A16_SFLOAT == 97
+    assert VK_FORMAT_R32_SFLOAT == 100
+    assert VK_FORMAT_R32G32B32_SFLOAT == 106
+    assert VK_FORMAT_R32G32B32A32_SFLOAT == 109
+    assert VK_FORMAT_B10G11R11_UFLOAT_PACK32 == 122
+    assert VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 == 123
+    assert VK_FORMAT_D16_UNORM == 124
+    assert VK_FORMAT_D32_SFLOAT == 126
+    assert VK_FORMAT_S8_UINT == 127
+    assert VK_FORMAT_D24_UNORM_S8_UINT == 129
+    assert VK_FORMAT_D32_SFLOAT_S8_UINT == 130
+    assert VK_FORMAT_BC1_RGB_UNORM_BLOCK == 131
+    assert VK_FORMAT_BC7_SRGB_BLOCK == 146
+    assert VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK == 147
+    assert VK_FORMAT_ASTC_4X4_UNORM_BLOCK == 157
+    assert VK_FORMAT_ASTC_6X6_UNORM_BLOCK == 165
+    assert VK_FORMAT_ASTC_8X8_UNORM_BLOCK == 171
+    assert VK_FORMAT_ASTC_12X12_SRGB_BLOCK == 184
+    assert VK_FORMAT_G8_B8R8_2PLANE_420_UNORM == 1_000_156_003
+    assert VK_FORMAT_G8_B8R8_2PLANE_444_UNORM == 1_000_330_000
+
+    assert VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK == 0x073F
+    assert VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK == 0x07FF
+    assert DYN_VIEWPORT == 1 && DYN_PATCH_CONTROL_POINTS == (1 << 21)
+    assert VK_SHADER_STAGE_ALL_GRAPHICS == 0x1F
+    assert VK_ATTACHMENT_STORE_OP_NONE == 1_000_301_000
+}
+
+test "api version pack and unpack round trips" {
+    assert make_api_version(0, 1, 0, 0) == VK_API_VERSION_1_0
+    assert make_api_version(0, 1, 1, 0) == VK_API_VERSION_1_1
+    assert make_api_version(0, 1, 2, 0) == VK_API_VERSION_1_2
+    assert make_api_version(0, 1, 3, 0) == VK_API_VERSION_1_3
+    let v = make_api_version(2, 1, 3, 290)
+    assert api_version_variant(v) == 2
+    assert api_version_major(v) == 1
+    assert api_version_minor(v) == 3
+    assert api_version_patch(v) == 290
+}
+
+test "copy_cstr truncates and zero terminates fixed byte arrays" {
+    let buf: [u8; 8] = [0xAA; 8]
+    copy_cstr(mut buf, "vk")
+    assert buf[0] == 'v' && buf[1] == 'k' && buf[2] == 0 && buf[7] == 0
+    assert cstr_len(buf) == 2
+
+    let small: [u8; 4] = [0xFF; 4]
+    copy_cstr(mut small, "abcdef")
+    assert small[0] == 'a' && small[1] == 'b' && small[2] == 'c' && small[3] == 0
+    assert cstr_len(small) == 3
+
+    let one: [u8; 1] = [0x7F]
+    copy_cstr(mut one, "hello")
+    assert one[0] == 0 && cstr_len(one) == 0
+
+    let full: [u8; 3] = ['x', 'y', 'z']
+    assert cstr_len(full) == 3
+}
+
+test "transparent wrappers have expected sizes and predicates" {
+    assert std.mem.size_of<VkResult>() == 4 && std.mem.align_of<VkResult>() == 4
+    assert std.mem.size_of<VkBool32>() == 4 && std.mem.align_of<VkBool32>() == 4
+    assert std.mem.size_of<VkFlags>() == 4 && std.mem.align_of<VkFlags>() == 4
+    assert std.mem.size_of<VkFlags64>() == 8 && std.mem.align_of<VkFlags64>() == 8
+    assert std.mem.size_of<VkDeviceSize>() == 8 && std.mem.align_of<VkDeviceSize>() == 8
+    assert std.mem.size_of<VkHandle>() == 8 && std.mem.align_of<VkHandle>() == 8
+    assert std.mem.size_of<VkInstance>() == 8
+    assert std.mem.size_of<VkDevice>() == 8
+    assert std.mem.size_of<VkBuffer>() == 8
+    assert std.mem.size_of<VkImage>() == 8
+    assert std.mem.size_of<VkSwapchainKHR>() == 8
+    assert std.mem.size_of<VkAccelerationStructureKHR>() == 8
+
+    assert VkResult.from_raw(VK_SUCCESS).is_ok()
+    assert VkResult.from_raw(VK_INCOMPLETE).succeeded() && !VkResult.from_raw(VK_INCOMPLETE).is_ok()
+    assert VkResult.from_raw(VK_ERROR_DEVICE_LOST).is_error()
+    assert VkBool32.from_bool(true).is_true() && !VkBool32.from_bool(false).is_true()
+    assert VkHandle.null().is_null() && !VkHandle.from_raw(42).is_null()
+}
+
+test "repr C unions share offset zero and preserve bits" {
+    let cc = VkClearColorValue.from_f32(1.0, -2.0, 0.5, 0.0)
+    assert cc.uint32[0] == 0x3F80_0000
+    assert cc.uint32[1] == 0xC000_0000
+    assert cc.uint32[2] == 0x3F00_0000
+    assert cc.uint32[3] == 0
+
+    let ci = VkClearColorValue.from_i32(-1, 7, 0, 123)
+    assert ci.uint32[0] == 0xFFFF_FFFF && ci.uint32[1] == 7
+
+    let cc_u = VkClearColorValue.from_u32(0x4000_0000, 0x3F80_0000, 0, 0x8000_0000)
+    assert cc_u.float32[0] == 2.0 && cc_u.float32[1] == 1.0 && cc_u.int32[3] == std.i32.MIN
+
+    // Nested struct/union members of `@repr(C, union)` are constructible in pure code
+    // (reading them back requires `std.Unsafe` at the FFI boundary); verify size and construction.
+    let cv_ds = VkClearValue.from_depth_stencil(1.0, 0xAB)
+    let _ = VkClearValue.from_color(cc_u)
+    let att = VkRenderingAttachmentInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO
+        clear_value: cv_ds
+    }
+    assert att.s_type == VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO
+    let aabbs = VkAccelerationStructureGeometryAabbsDataKHR {
+        s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR
+        data: 0xDEAD_BEEF
+        stride: 24
+    }
+    let geom = VkAccelerationStructureGeometryKHR {
+        s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
+        geometry_type: VK_GEOMETRY_TYPE_AABBS_KHR
+        geometry: VkAccelerationStructureGeometryDataKHR { aabbs }
+    }
+    assert geom.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+    let geom_zero = VkAccelerationStructureGeometryKHR {}
+    assert geom_zero.flags == 0
+}
+
+// ---------------------------------------------------------------------------
+// FxHasher64 and HandleTable<T>
+// ---------------------------------------------------------------------------
+
+test "fx hasher64 matches rust reference values across chunk sizes" {
+    assert fx_hash_u64(1) == 0x517C_C1B7_2722_0A95
+    assert fx_hash_u64(0x10_0000) == 0x1B72_7220_A950_0000
+
+    let h = FxHasher64.new()
+    h.write_u32(1)
+    h.write_u32(2)
+    assert h.finish() == 0x6A4B_E67F_F98F_ABC8
+
+    let hb1 = FxHasher64.new()
+    hb1.write_bytes(b"abcdefghijklmno")
+    assert hb1.finish() == 0x9AFD_5B30_CC43_587F
+
+    let hb2 = FxHasher64.new()
+    hb2.write_bytes(b"abc")
+    assert hb2.finish() == 0x62FD_7437_241E_1ADF
+
+    let hb3 = FxHasher64.new()
+    hb3.write_bytes(b"abcd")
+    assert hb3.finish() == 0x178A_F1AD_2792_0C75
+}
+
+test "handle bit packing and unpacking rejects zero gen and overflow index" {
+    assert pack_handle(HANDLE_TAG_NONE, 0, 0).is_none()
+    assert pack_handle(HANDLE_TAG_BUFFER, 0, 5).is_none()
+    assert pack_handle(HANDLE_TAG_BUFFER, 1, 0x0100_0000).is_none()
+    assert handle_is_null(VK_NULL_HANDLE)
+
+    let .Some(h0) = pack_handle(HANDLE_TAG_NONE, 1, 0) else { assert false; return }
+    assert !handle_is_null(h0)
+    assert handle_tag(h0) == 0 && handle_generation(h0) == 1 && handle_index(h0) == 0
+
+    let .Some(h1) = pack_handle(HANDLE_TAG_IMAGE, 0x1234_5678, 0x00AB_CDEF) else {
+        assert false
+        return
+    }
+    assert handle_tag(h1) == HANDLE_TAG_IMAGE
+    assert handle_generation(h1) == 0x1234_5678
+    assert handle_index(h1) == 0x00AB_CDEF
+}
+
+test "handle table insert get remove stale reuse null invalid and tag mismatch" {
+    let t: HandleTable<u64> = HandleTable.with_tag(HANDLE_TAG_BUFFER)
+    assert t.is_empty() && t.len() == 0 && t.slot_count() == 0 && t.tag() == HANDLE_TAG_BUFFER
+
+    let a = t.insert(100)?
+    let b = t.insert(200)?
+    assert a != 0 && b != 0 && a != b
+    assert t.len() == 2 && t.slot_count() == 2 && !t.is_empty()
+    assert t.contains(a) && t.contains(b)
+    assert handle_tag(a) == HANDLE_TAG_BUFFER
+    assert handle_generation(a) == 1 && handle_index(a) == 0
+    assert handle_index(b) == 1
+
+    assert t.get_cloned(a) == .Some(100)
+    assert t.get_cloned(b) == .Some(200)
+    assert t.get(a)? == 100
+    if t.get_view(b) is .Some(vb) { assert vb == 200 } else { assert false }
+    assert t.get_checked_view(a)? == 100
+
+    // Null, forged zero-gen, out-of-range, future-gen, and wrong-tag handles never trap
+    assert t.get_cloned(0).is_none()
+    assert (try t.get(0)).err() == .Some(.NullHandle)
+    assert (try t.remove_checked(0)).err() == .Some(.NullHandle)
+    let zero_gen: u64 = (HANDLE_TAG_BUFFER.to_u64() << HANDLE_TAG_SHIFT) | 0
+    assert (try t.get(zero_gen)).err() == .Some(.InvalidHandle)
+    let .Some(oob) = pack_handle(HANDLE_TAG_BUFFER, 1, 999) else { assert false; return }
+    assert (try t.get(oob)).err() == .Some(.InvalidHandle)
+    let .Some(future_gen) = pack_handle(HANDLE_TAG_BUFFER, 77, 0) else { assert false; return }
+    assert (try t.get(future_gen)).err() == .Some(.InvalidHandle)
+    let .Some(wrong_tag) = pack_handle(HANDLE_TAG_IMAGE, 1, 0) else { assert false; return }
+    assert (try t.get(wrong_tag)).err() == .Some(.HandleTagMismatch)
+    assert t.remove(wrong_tag).is_none()
+    assert !t.contains(wrong_tag)
+
+    // Remove and verify stale rejection + double remove safety
+    assert t.remove(a) == .Some(100)
+    assert t.len() == 1 && !t.contains(a)
+    assert t.remove(a).is_none()
+    assert t.get_cloned(a).is_none()
+    assert (try t.get(a)).err() == .Some(.StaleHandle)
+    assert (try t.remove_checked(a)).err() == .Some(.StaleHandle)
+
+    // Slot 0 is reused with bumped generation 2; old handle `a` stays stale
+    let c = t.insert(300)?
+    assert handle_index(c) == 0 && handle_generation(c) == 2
+    assert t.slot_count() == 2 && t.len() == 2
+    assert t.get(c)? == 300
+    assert (try t.get(a)).err() == .Some(.StaleHandle)
+    assert t.remove_checked(b)? == 200
+    assert t.len() == 1
+}
+
+test "handle table with_mut replace retain filter_collect snapshot clear and non-copy" {
+    let t: HandleTable<u64> = HandleTable.with_capacity(HANDLE_TAG_IMAGE, 4)
+    let h1 = t.insert(10)?
+    let h2 = t.insert(20)?
+    let h3 = t.insert(30)?
+
+    let prev = t.replace(h2, 25)
+    assert prev == .Some(20) && t.get(h2)? == 25
+    assert t.replace(0, 99).is_none()
+
+    let doubled = t.with_mut(h1) { v =>
+        v += 5
+        v * 2
+    }
+    assert doubled == .Some(30) && t.get(h1)? == 15
+    assert t.with_mut(0, { v => v }).is_none()
+
+    let sum: u64 = 0
+    t.for_each { _, v => sum += v }
+    assert sum == 70
+
+    t.for_each_mut { _, v => v += 1 }
+    assert t.get(h1)? == 16 && t.get(h2)? == 26 && t.get(h3)? == 31
+
+    let snap = t.snapshot()
+    assert snap.len() == 3
+    let big = t.filter_collect { v => v >= 25 }
+    assert big.len() == 2
+    let ids = t.handles()
+    assert ids.len() == 3 && ids[0] == h1 && ids[1] == h2 && ids[2] == h3
+
+    t.retain { _, v => v != 26 }
+    assert t.len() == 2 && !t.contains(h2)
+    assert (try t.get(h2)).err() == .Some(.StaleHandle)
+
+    // clear invalidates old handles permanently and recycles slots
+    t.clear()
+    assert t.is_empty() && t.len() == 0
+    assert (try t.get(h1)).err() == .Some(.StaleHandle)
+    assert (try t.get(h3)).err() == .Some(.StaleHandle)
+    let h4 = t.insert(40)?
+    assert h4 != h1 && h4 != h2 && h4 != h3
+    assert t.get(h4)? == 40
+
+    // Owned non-Copy str payloads
+    let names: HandleTable<str> = HandleTable.new()
+    let hs = names.insert("pipeline-color-attachment-very-long-heap-name")?
+    assert names.get_cloned(hs) == .Some("pipeline-color-attachment-very-long-heap-name")
+    assert names.get(hs)? == "pipeline-color-attachment-very-long-heap-name"
+    assert names.remove(hs) == .Some("pipeline-color-attachment-very-long-heap-name")
+}
+
+test "handle table retires slot when generation reaches u32 max" {
+    let t: HandleTable<u32> = HandleTable.with_initial_generation(HANDLE_TAG_FENCE, std.u32.MAX)
+    let h0 = t.insert(7)?
+    assert handle_generation(h0) == std.u32.MAX && handle_index(h0) == 0
+    assert t.remove(h0) == .Some(7)
+    assert (try t.get(h0)).err() == .Some(.StaleHandle)
+
+    // Slot 0 must NOT be reused because generation cannot advance without wrapping
+    let h1 = t.insert(9)?
+    assert handle_index(h1) == 1 && t.slot_count() == 2
+    assert (try t.get(h0)).err() == .Some(.StaleHandle)
+    assert t.get(h1)? == 9
+}
+
+// ---------------------------------------------------------------------------
+// Format mappings, predicates, YCbCr, texel buffers, and VkFormatProperties
+// ---------------------------------------------------------------------------
+
+test "vk_format_to_mtl and reverse mapping cover color depth BCn ETC2 and ASTC" {
+    assert vk_format_to_mtl(VK_FORMAT_UNDEFINED).is_none()
+    assert vk_format_to_mtl(VK_FORMAT_R5G6B5_UNORM_PACK16) == .Some(MTL_PIXEL_FORMAT_B5G6R5_UNORM)
+    assert vk_format_to_mtl(VK_FORMAT_R8_UNORM) == .Some(10)
+    assert vk_format_to_mtl(VK_FORMAT_R8_SRGB) == .Some(11)
+    assert vk_format_to_mtl(VK_FORMAT_R8G8B8A8_UNORM) == .Some(70)
+    assert vk_format_to_mtl(VK_FORMAT_R8G8B8A8_SRGB) == .Some(71)
+    assert vk_format_to_mtl(VK_FORMAT_B8G8R8A8_UNORM) == .Some(80)
+    assert vk_format_to_mtl(VK_FORMAT_B8G8R8A8_SRGB) == .Some(81)
+    assert vk_format_to_mtl(VK_FORMAT_A8B8G8R8_UNORM_PACK32) == .Some(70)
+    assert vk_format_to_mtl(VK_FORMAT_A2R10G10B10_UNORM_PACK32) == .Some(94)
+    assert vk_format_to_mtl(VK_FORMAT_A2B10G10R10_UNORM_PACK32) == .Some(90)
+    assert vk_format_to_mtl(VK_FORMAT_R16G16B16A16_SFLOAT) == .Some(115)
+    assert vk_format_to_mtl(VK_FORMAT_R32_SFLOAT) == .Some(55)
+    assert vk_format_to_mtl(VK_FORMAT_R32G32B32A32_SFLOAT) == .Some(125)
+    assert vk_format_to_mtl(VK_FORMAT_B10G11R11_UFLOAT_PACK32) == .Some(92)
+    assert vk_format_to_mtl(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) == .Some(93)
+    assert vk_format_to_mtl(VK_FORMAT_D16_UNORM) == .Some(250)
+    assert vk_format_to_mtl(VK_FORMAT_D32_SFLOAT) == .Some(252)
+    assert vk_format_to_mtl(VK_FORMAT_S8_UINT) == .Some(253)
+    assert vk_format_to_mtl(VK_FORMAT_D24_UNORM_S8_UINT) == .Some(255)
+    assert vk_format_to_mtl_for(VK_FORMAT_D24_UNORM_S8_UINT, false).is_none()
+    assert vk_format_to_mtl(VK_FORMAT_D32_SFLOAT_S8_UINT) == .Some(260)
+
+    // BC1-BC7 (note BC6H Float=150, Ufloat=151 in Metal)
+    assert vk_format_to_mtl(VK_FORMAT_BC1_RGB_UNORM_BLOCK) == .Some(130)
+    assert vk_format_to_mtl(VK_FORMAT_BC1_RGBA_SRGB_BLOCK) == .Some(131)
+    assert vk_format_to_mtl(VK_FORMAT_BC3_UNORM_BLOCK) == .Some(134)
+    assert vk_format_to_mtl(VK_FORMAT_BC4_SNORM_BLOCK) == .Some(141)
+    assert vk_format_to_mtl(VK_FORMAT_BC5_UNORM_BLOCK) == .Some(142)
+    assert vk_format_to_mtl(VK_FORMAT_BC6H_UFLOAT_BLOCK) == .Some(151)
+    assert vk_format_to_mtl(VK_FORMAT_BC6H_SFLOAT_BLOCK) == .Some(150)
+    assert vk_format_to_mtl(VK_FORMAT_BC7_UNORM_BLOCK) == .Some(152)
+    assert vk_format_to_mtl(VK_FORMAT_BC7_SRGB_BLOCK) == .Some(153)
+
+    // ETC2 / EAC / ASTC
+    assert vk_format_to_mtl(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK) == .Some(180)
+    assert vk_format_to_mtl(VK_FORMAT_EAC_R11_UNORM_BLOCK) == .Some(170)
+    assert vk_format_to_mtl(VK_FORMAT_ASTC_4X4_UNORM_BLOCK) == .Some(204)
+    assert vk_format_to_mtl(VK_FORMAT_ASTC_4X4_SRGB_BLOCK) == .Some(186)
+    assert vk_format_to_mtl(VK_FORMAT_ASTC_6X6_UNORM_BLOCK) == .Some(208)
+    assert vk_format_to_mtl(VK_FORMAT_ASTC_6X6_SRGB_BLOCK) == .Some(190)
+    assert vk_format_to_mtl(VK_FORMAT_ASTC_8X8_UNORM_BLOCK) == .Some(212)
+    assert vk_format_to_mtl(VK_FORMAT_ASTC_8X8_SRGB_BLOCK) == .Some(194)
+
+    // Reverse lookup round-trips every mapped format cleanly
+    for fmt in 0u32..=184u32 {
+        if vk_format_to_mtl(fmt) is .Some(mtl) {
+            assert vk_format_block_info(fmt).is_some()
+            let .Some(canon) = mtl_pixel_format_to_vk(mtl) else { assert false; return }
+            assert vk_format_to_mtl(canon) == .Some(mtl)
+        }
+    }
+    assert mtl_pixel_format_to_vk(MTL_PIXEL_FORMAT_INVALID).is_none()
+    assert mtl_pixel_format_to_vk(MTL_PIXEL_FORMAT_RGBA8_UNORM) == .Some(VK_FORMAT_R8G8B8A8_UNORM)
+    assert mtl_pixel_format_to_vk(MTL_PIXEL_FORMAT_BC1_RGBA) == .Some(VK_FORMAT_BC1_RGBA_UNORM_BLOCK)
+}
+
+test "format predicates aspect flags and block info match format.rs" {
+    assert vk_is_depth_format(VK_FORMAT_D16_UNORM)
+    assert vk_is_depth_format(VK_FORMAT_D32_SFLOAT)
+    assert !vk_is_depth_format(VK_FORMAT_S8_UINT)
+    assert vk_is_stencil_format(VK_FORMAT_S8_UINT)
+    assert vk_is_stencil_format(VK_FORMAT_D24_UNORM_S8_UINT)
+    assert vk_is_depth_stencil(VK_FORMAT_D32_SFLOAT_S8_UINT)
+    assert !vk_is_depth_stencil(VK_FORMAT_R8G8B8A8_UNORM)
+
+    assert vk_format_aspect_flags(VK_FORMAT_UNDEFINED) == 0
+    assert vk_format_aspect_flags(VK_FORMAT_R8G8B8A8_UNORM) == VK_IMAGE_ASPECT_COLOR_BIT
+    assert vk_format_aspect_flags(VK_FORMAT_BC7_SRGB_BLOCK) == VK_IMAGE_ASPECT_COLOR_BIT
+    assert vk_format_aspect_flags(VK_FORMAT_D32_SFLOAT) == VK_IMAGE_ASPECT_DEPTH_BIT
+    assert vk_format_aspect_flags(VK_FORMAT_S8_UINT) == VK_IMAGE_ASPECT_STENCIL_BIT
+    assert vk_format_aspect_flags(VK_FORMAT_D32_SFLOAT_S8_UINT)
+        == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+    assert vk_format_aspect_flags(VK_FORMAT_G8B8G8R8_422_UNORM) == VK_IMAGE_ASPECT_COLOR_BIT
+    assert vk_format_aspect_flags(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
+        == (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT)
+    assert vk_format_aspect_flags(VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM)
+        == (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT)
+
+    assert !vk_is_compressed(130) && vk_is_compressed(131) && vk_is_compressed(184) && !vk_is_compressed(185)
+    assert vk_is_uint_format(VK_FORMAT_R32_UINT) && !vk_is_sint_format(VK_FORMAT_R32_UINT)
+    assert vk_is_sint_format(VK_FORMAT_R32_SINT) && !vk_is_uint_format(VK_FORMAT_R32_SINT)
+    assert vk_is_integer_format(VK_FORMAT_R8G8B8A8_UINT) && vk_is_integer_format(VK_FORMAT_R16G16_SINT)
+    assert !vk_is_integer_format(VK_FORMAT_R8G8B8A8_UNORM) && !vk_is_integer_format(VK_FORMAT_R32_SFLOAT)
+
+    assert vk_is_srgb_format(VK_FORMAT_R8_SRGB) && vk_is_srgb_format(VK_FORMAT_R8G8B8A8_SRGB)
+    assert vk_is_srgb_format(VK_FORMAT_B8G8R8A8_SRGB) && vk_is_srgb_format(VK_FORMAT_BC7_SRGB_BLOCK)
+    assert vk_is_srgb_format(VK_FORMAT_ASTC_8X8_SRGB_BLOCK)
+    assert !vk_is_srgb_format(VK_FORMAT_R8G8B8A8_UNORM) && !vk_is_srgb_format(VK_FORMAT_ASTC_8X8_UNORM_BLOCK)
+
+    assert vk_format_bytes_per_block(VK_FORMAT_R8_UNORM) == .Some(1)
+    assert vk_format_bytes_per_block(VK_FORMAT_R16_SFLOAT) == .Some(2)
+    assert vk_format_bytes_per_block(VK_FORMAT_R8G8B8A8_UNORM) == .Some(4)
+    assert vk_format_bytes_per_block(VK_FORMAT_D32_SFLOAT_S8_UINT) == .Some(8)
+    assert vk_format_bytes_per_block(VK_FORMAT_R32G32B32A32_SFLOAT) == .Some(16)
+    assert vk_format_block_info(VK_FORMAT_BC1_RGBA_UNORM_BLOCK)
+        == .Some(BlockInfo { bytes_per_block: 8, block_width: 4, block_height: 4 })
+    assert vk_format_block_info(VK_FORMAT_BC7_UNORM_BLOCK)
+        == .Some(BlockInfo { bytes_per_block: 16, block_width: 4, block_height: 4 })
+    assert vk_format_block_extent(VK_FORMAT_ASTC_6X6_UNORM_BLOCK)
+        == .Some(VkExtent2D { width: 6, height: 6 })
+    assert vk_format_block_extent(VK_FORMAT_ASTC_8X8_SRGB_BLOCK)
+        == .Some(VkExtent2D { width: 8, height: 8 })
+    assert vk_format_block_info(VK_FORMAT_UNDEFINED).is_none()
+}
+
+test "row_pitch image_size alignment mip_extent and overflow checks" {
+    assert vk_format_row_pitch(VK_FORMAT_R8G8B8A8_UNORM, 0)? == 0
+    assert vk_format_row_pitch(VK_FORMAT_R8G8B8A8_UNORM, 17)? == 68
+    assert vk_format_row_pitch_aligned(VK_FORMAT_R8G8B8A8_UNORM, 17, 256)? == 256
+    assert vk_format_row_pitch_aligned(VK_FORMAT_R8G8B8A8_UNORM, 64, 256)? == 256
+    assert vk_format_row_pitch_aligned(VK_FORMAT_R8G8B8A8_UNORM, 65, 256)? == 512
+
+    // Block-compressed ceiling division
+    assert vk_format_row_pitch(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 1)? == 8
+    assert vk_format_row_pitch(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 4)? == 8
+    assert vk_format_row_pitch(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 5)? == 16
+    assert vk_format_slice_size(VK_FORMAT_BC7_UNORM_BLOCK, 5, 5)? == 64
+    assert vk_format_slice_size(VK_FORMAT_ASTC_6X6_UNORM_BLOCK, 7, 13)? == 96
+    assert vk_format_image_size(VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 3)? == 192
+    assert vk_format_image_size_aligned(VK_FORMAT_R8G8B8A8_UNORM, 3, 2, 2, 16)? == 64
+    assert vk_format_image_size(VK_FORMAT_BC7_UNORM_BLOCK, 16, 16, 0)? == 0
+
+    // Error and overflow checks (never trap)
+    assert (try vk_format_row_pitch(VK_FORMAT_UNDEFINED, 4)).err() == .Some(.UnsupportedFormat)
+    assert (try vk_format_row_pitch_aligned(VK_FORMAT_R8_UNORM, 4, 0)).err() == .Some(.InvalidAlignment)
+    assert (try vk_format_row_pitch_aligned(VK_FORMAT_R8_UNORM, 4, 3)).err() == .Some(.InvalidAlignment)
+    assert (try vk_format_row_pitch(VK_FORMAT_R8_UNORM, std.u64.MAX))? == std.u64.MAX
+    assert (try vk_format_row_pitch(VK_FORMAT_R8G8B8A8_UNORM, std.u64.MAX)).err() == .Some(.Overflow)
+    assert (try vk_format_row_pitch(VK_FORMAT_BC7_UNORM_BLOCK, std.u64.MAX)).err() == .Some(.Overflow)
+    assert (try vk_format_row_pitch_aligned(VK_FORMAT_R8_UNORM, std.u64.MAX, 16)).err() == .Some(.Overflow)
+    assert (try vk_format_slice_size(VK_FORMAT_R8_UNORM, 1 << 32, 1 << 32)).err() == .Some(.Overflow)
+    assert (try vk_format_image_size(VK_FORMAT_R8G8B8A8_UNORM, 1 << 22, 1 << 22, 1 << 22)).err()
+        == .Some(.Overflow)
+
+    // Mip extents including high mip levels >= 32
+    let ext = VkExtent3D { width: 1024, height: 512, depth: 4 }
+    assert vk_mip_extent(ext, 0) == ext
+    assert vk_mip_extent(ext, 1) == VkExtent3D { width: 512, height: 256, depth: 2 }
+    assert vk_mip_extent(ext, 9) == VkExtent3D { width: 2, height: 1, depth: 1 }
+    assert vk_mip_extent(ext, 64) == VkExtent3D { width: 1, height: 1, depth: 1 }
+    assert vk_mip_extent(VkExtent3D { width: 0, height: 8, depth: 1 }, 1)
+        == VkExtent3D { width: 0, height: 4, depth: 1 }
+}
+
+test "ycbcr texel format and vk_format_properties match caps" {
+    assert vk_ycbcr_format_info(VK_FORMAT_R8G8B8A8_UNORM).is_none()
+    if vk_ycbcr_format_info(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) is .Some(nv12) {
+        assert nv12.plane_count == 2 && nv12.bit_depth == 8 && nv12.sub_x == 2 && nv12.sub_y == 2
+        assert nv12.planes[0].mtl_format == MTL_PIXEL_FORMAT_R8_UNORM
+        assert nv12.planes[1].mtl_format == MTL_PIXEL_FORMAT_RG8_UNORM
+        assert nv12.planes[1].div_x == 2 && nv12.planes[1].div_y == 2
+    } else {
+        assert false
+    }
+    if vk_ycbcr_format_info(VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) is .Some(p010) {
+        assert p010.bit_depth == 10 && p010.plane_count == 2
+        assert p010.planes[0].mtl_format == MTL_PIXEL_FORMAT_R16_UNORM
+        assert p010.planes[1].mtl_format == MTL_PIXEL_FORMAT_RG16_UNORM
+    } else {
+        assert false
+    }
+    if vk_ycbcr_format_info(VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM) is .Some(y16) {
+        assert y16.plane_count == 3 && y16.bit_depth == 16 && y16.fmt_kind == 1
+    } else {
+        assert false
+    }
+
+    // 3-component RGB texel buffers are read-only and gated
+    let rgb_fmts: [u32; 12] = [23, 24, 27, 28, 84, 85, 88, 89, 90, 104, 105, 106]
+    for f in rgb_fmts {
+        assert vk_texel_format(f, false).is_none()
+        let .Some(tf) = vk_texel_format(f, true) else { assert false; return }
+        assert !tf.storage && (tf.bytes % 3) == 0
+    }
+    assert vk_texel_format(VK_FORMAT_R32_SFLOAT, false)
+        == .Some(TexelFormat { mtl_format: 55, bytes: 4, storage: true })
+    let excluded: [u32; 5] = [4, 43, 123, 126, 131]
+    for f in excluded {
+        assert vk_texel_format(f, true).is_none()
+    }
+
+    // vk_format_properties toggles
+    let no_bc = FormatDeviceCaps { bc_textures: false, float32_blend: false, rgb_texel_buffers: false, depth24_stencil8: false }
+    let all_caps = FormatDeviceCaps { bc_textures: true, float32_blend: true, rgb_texel_buffers: true, depth24_stencil8: true }
+    assert vk_format_properties(no_bc, VK_FORMAT_BC7_UNORM_BLOCK).optimal_tiling_features == 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_BC7_UNORM_BLOCK).optimal_tiling_features
+        & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0
+    assert vk_format_properties(no_bc, VK_FORMAT_D24_UNORM_S8_UINT).optimal_tiling_features == 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_D24_UNORM_S8_UINT).optimal_tiling_features
+        & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0
+    assert (vk_format_properties(no_bc, VK_FORMAT_R32_SFLOAT).optimal_tiling_features
+        & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) == 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_R32_SFLOAT).optimal_tiling_features
+        & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_R8G8B8A8_SRGB).optimal_tiling_features
+        & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32).optimal_tiling_features
+        & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_R32G32B32_SFLOAT).buffer_features
+        & (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT))
+        == (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)
+    assert (vk_format_properties(all_caps, VK_FORMAT_R32G32B32_SFLOAT).buffer_features
+        & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) == 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM).optimal_tiling_features
+        & VK_FORMAT_FEATURE_DISJOINT_BIT) != 0
+    assert (vk_format_properties(all_caps, VK_FORMAT_G8B8G8R8_422_UNORM).optimal_tiling_features
+        & VK_FORMAT_FEATURE_DISJOINT_BIT) == 0
+}
+
+test "vertex attribute pipeline render-pass sampler and swizzle conversions" {
+    assert vk_format_to_mtl_attribute(VK_FORMAT_R32G32B32_SFLOAT)
+        == .Some(MtlAttributeInfo { format: 30, byte_size: 12 })
+    assert vk_format_to_mtl_attribute(VK_FORMAT_R16G16B16_SFLOAT)
+        == .Some(MtlAttributeInfo { format: 26, byte_size: 6 })
+    assert vk_format_to_mtl_attribute(VK_FORMAT_R8_UNORM).is_none()
+
+    assert vk_format_to_mtl_vertex(VK_FORMAT_R32G32B32A32_SFLOAT) == .Some(31)
+    assert vk_format_to_mtl_vertex(VK_FORMAT_B8G8R8A8_UNORM) == .Some(42)
+    assert vk_format_to_mtl_vertex(VK_FORMAT_A2B10G10R10_UNORM_PACK32) == .Some(41)
+    assert vk_format_to_mtl_vertex(VK_FORMAT_A2B10G10R10_SNORM_PACK32) == .Some(40)
+    assert vk_format_to_mtl_vertex(VK_FORMAT_R16_SFLOAT) == .Some(53)
+    assert vk_format_to_mtl_vertex(VK_FORMAT_UNDEFINED).is_none()
+
+    assert vk_topology_to_mtl(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) == .Some(3)
+    assert vk_topology_to_mtl(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN).is_none()
+    assert vk_topology_class(VK_PRIMITIVE_TOPOLOGY_POINT_LIST) == 1
+    assert vk_topology_class(VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) == 2
+    assert topology_class_to_mtl(vk_topology_class(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)) == 3
+
+    assert vk_cull_mode(VK_CULL_MODE_NONE) == 0
+    assert vk_cull_mode(VK_CULL_MODE_FRONT_BIT) == 1
+    assert vk_cull_mode(VK_CULL_MODE_BACK_BIT) == 2
+    assert vk_cull_mode(VK_CULL_MODE_FRONT_AND_BACK) == 0
+    assert vk_front_face(VK_FRONT_FACE_CLOCKWISE) == MTL_WINDING_CLOCKWISE
+    assert vk_front_face(VK_FRONT_FACE_COUNTER_CLOCKWISE) == MTL_WINDING_COUNTER_CLOCKWISE
+    assert vk_compare_op(VK_COMPARE_OP_LESS_OR_EQUAL) == 3
+    assert vk_compare_op(99) == MTL_COMPARE_FUNCTION_ALWAYS
+    assert vk_stencil_op(VK_STENCIL_OP_DECREMENT_AND_WRAP) == 7
+    assert vk_stencil_op(99) == MTL_STENCIL_OPERATION_KEEP
+
+    // Metal blend factor ordering differs from Vulkan for DstColor/SrcAlpha/BlendColor
+    assert vk_blend_factor(VK_BLEND_FACTOR_DST_COLOR) == 6
+    assert vk_blend_factor(VK_BLEND_FACTOR_SRC_ALPHA) == 4
+    assert vk_blend_factor(VK_BLEND_FACTOR_CONSTANT_COLOR) == 11
+    assert vk_blend_factor(VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) == 10
+    assert vk_blend_factor(99) == MTL_BLEND_FACTOR_ONE
+    assert vk_blend_op(VK_BLEND_OP_REVERSE_SUBTRACT) == 2
+    assert vk_blend_op(99) == MTL_BLEND_OPERATION_ADD
+
+    assert vk_color_write_mask(0) == 0
+    assert vk_color_write_mask(1) == 8
+    assert vk_color_write_mask(2) == 4
+    assert vk_color_write_mask(4) == 2
+    assert vk_color_write_mask(8) == 1
+    assert vk_color_write_mask(15) == 15
+
+    assert vk_load_op(VK_ATTACHMENT_LOAD_OP_LOAD) == 1
+    assert vk_load_op(VK_ATTACHMENT_LOAD_OP_CLEAR) == 2
+    assert vk_load_op(VK_ATTACHMENT_LOAD_OP_DONT_CARE) == 0
+    assert vk_store_op(VK_ATTACHMENT_STORE_OP_STORE) == 1
+    assert vk_store_op(VK_ATTACHMENT_STORE_OP_NONE) == 1
+    assert vk_store_op(VK_ATTACHMENT_STORE_OP_DONT_CARE) == 0
+
+    assert vk_address_mode(VK_SAMPLER_ADDRESS_MODE_REPEAT) == 2
+    assert vk_address_mode(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) == 0
+    assert vk_address_mode(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) == 5
+    assert vk_address_mode_for(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, false) == 4
+    assert vk_address_mode(VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE) == 1
+    assert vk_min_mag_filter(VK_FILTER_NEAREST) == 0 && vk_min_mag_filter(VK_FILTER_LINEAR) == 1
+    assert vk_mip_filter(VK_SAMPLER_MIPMAP_MODE_NEAREST) == 1 && vk_mip_filter(VK_SAMPLER_MIPMAP_MODE_LINEAR) == 2
+
+    assert vk_swizzle(VK_COMPONENT_SWIZZLE_IDENTITY, MTL_TEXTURE_SWIZZLE_GREEN) == MTL_TEXTURE_SWIZZLE_GREEN
+    assert vk_swizzle(VK_COMPONENT_SWIZZLE_ZERO, MTL_TEXTURE_SWIZZLE_RED) == 0
+    assert vk_swizzle(VK_COMPONENT_SWIZZLE_ONE, MTL_TEXTURE_SWIZZLE_RED) == 1
+    assert vk_swizzle(VK_COMPONENT_SWIZZLE_A, MTL_TEXTURE_SWIZZLE_RED) == 5
+    assert vk_swizzle_is_identity(VkComponentMapping {})
+    assert vk_swizzle_is_identity(VkComponentMapping { r: 3, g: 4, b: 5, a: 6 })
+    assert !vk_swizzle_is_identity(VkComponentMapping { r: 5, g: 4, b: 3, a: 6 })
+}
