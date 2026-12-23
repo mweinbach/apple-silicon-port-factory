@@ -1,0 +1,2777 @@
+/// Device-level Vulkan 1.0-1.3 Win64 ABI adapters: memory, buffers, images,
+/// views, samplers, sync primitives, shader modules, descriptors, pipeline
+/// layouts, render passes, framebuffers, pipeline caches, compute & graphics
+/// pipelines (wired through `SpirvMslLayer`), command pools/buffers,
+/// swapchains, and queue submission/present/wait-idle.
+namespace win32_vulkan
+
+priv fn ok_or_vk_dev(res: Result<i32, vulkan_types.VkError>) -> i32 {
+    match res {
+        .Ok(code) => code
+        .Err(e) => e.to_vk_result()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `VkDeviceMemory`
+// ---------------------------------------------------------------------------
+
+pub fn api_allocate_memory(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_alloc_info: u64,
+    _p_allocator: u64,
+    p_memory: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_memory, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let p_next = check_struct_header(p_alloc_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)?
+        reject_deferred_pnext(p_next)?
+        let info = vulkan_types.VkMemoryAllocateInfo {
+            s_type: vulkan_types.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+            p_next: p_next
+            allocation_size: port_guest_mem.GuestMemSys.rd_u64(p_alloc_info + 16u64)
+            memory_type_index: port_guest_mem.GuestMemSys.rd_u32(p_alloc_info + 24u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_allocate_memory(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        let mem = res?
+        wr_u64_checked(p_memory, mem.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_free_memory(
+    mut st: VulkanBridgeState,
+    device: u64,
+    memory: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if memory == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_free_memory(mut de.dev, vulkan_types.VkDeviceMemory { raw: memory })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_map_memory(
+    mut st: VulkanBridgeState,
+    device: u64,
+    memory: u64,
+    offset: u64,
+    size: u64,
+    flags: u32,
+    pp_data: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(pp_data, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_map_memory(mut de.dev, vulkan_types.VkDeviceMemory { raw: memory }, offset, size, flags)
+        checkin_device(mut st, device, move de)
+        let ptr = res?
+        wr_u64_checked(pp_data, ptr)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_map_memory2(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    pp_data: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(pp_data, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let p_next = check_struct_header(p_info, 48u64, STYPE_MEMORY_MAP_INFO)?
+        reject_deferred_pnext(p_next)?
+        let info = vulkan_types.VkMemoryMapInfo {
+            s_type: STYPE_MEMORY_MAP_INFO
+            p_next: p_next
+            flags: port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+            memory: port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+            offset: port_guest_mem.GuestMemSys.rd_u64(p_info + 32u64)
+            size: port_guest_mem.GuestMemSys.rd_u64(p_info + 40u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_map_memory2(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(pp_data, res?)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_unmap_memory(
+    mut st: VulkanBridgeState,
+    device: u64,
+    memory: u64,
+) {
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_unmap_memory(mut de.dev, vulkan_types.VkDeviceMemory { raw: memory })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_unmap_memory2(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let p_next = check_struct_header(p_info, 32u64, STYPE_MEMORY_UNMAP_INFO)?
+        reject_deferred_pnext(p_next)?
+        let info = vulkan_types.VkMemoryUnmapInfo {
+            s_type: STYPE_MEMORY_UNMAP_INFO
+            p_next: p_next
+            flags: port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+            memory: port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_unmap_memory2(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+priv fn rd_mapped_ranges(
+    count: u32,
+    p_ranges: u64,
+) -> Vec<vulkan_resources.VkMappedMemoryRange> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let n = count.to_u64()
+    check_guest_array(p_ranges, n, 40u64)?
+    let out: Vec<vulkan_resources.VkMappedMemoryRange> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let va = p_ranges + i * 40u64
+        let pn = check_struct_header(va, 40u64, vulkan_types.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE)?
+        reject_deferred_pnext(pn)?
+        out.push(vulkan_resources.VkMappedMemoryRange {
+            memory: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            offset: port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+            size: port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+        })
+    }
+    out
+}
+
+pub fn api_flush_mapped_memory_ranges(
+    mut st: VulkanBridgeState,
+    device: u64,
+    count: u32,
+    p_ranges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let ranges = rd_mapped_ranges(count, p_ranges)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_flush_mapped_memory_ranges(de.dev, ranges)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_invalidate_mapped_memory_ranges(
+    mut st: VulkanBridgeState,
+    device: u64,
+    count: u32,
+    p_ranges: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let ranges = rd_mapped_ranges(count, p_ranges)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_invalidate_mapped_memory_ranges(de.dev, ranges)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_get_device_memory_commitment(
+    mut st: VulkanBridgeState,
+    device: u64,
+    memory: u64,
+    p_out: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if !guest_range_ok(p_out, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_device_memory_commitment(de.dev, vulkan_types.VkDeviceMemory { raw: memory })
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_out, res?)?
+    }).ok()
+}
+
+// ---------------------------------------------------------------------------
+// `VkBuffer`, `VkBufferView`
+// ---------------------------------------------------------------------------
+
+pub fn api_create_buffer(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_buffer: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_buffer, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let info = read_buffer_create_info(p_info)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_buffer(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_buffer, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_buffer(
+    mut st: VulkanBridgeState,
+    device: u64,
+    buffer: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if buffer == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_buffer(mut de.dev, vulkan_types.VkBuffer { raw: buffer })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_get_buffer_memory_requirements(
+    mut st: VulkanBridgeState,
+    device: u64,
+    buffer: u64,
+    p_reqs: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_buffer_memory_requirements(de.dev, vulkan_types.VkBuffer { raw: buffer })
+        checkin_device(mut st, device, move de)
+        write_memory_requirements(p_reqs, res?)?
+    }).ok()
+}
+
+pub fn api_get_buffer_memory_requirements2(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_reqs2: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_info, 24u64, STYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2)?
+        reject_deferred_pnext(pn)?
+        let _ = check_struct_header(p_reqs2, 40u64, STYPE_MEMORY_REQUIREMENTS_2)?
+        let info = vulkan_types.VkBufferMemoryRequirementsInfo2 {
+            buffer: port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_buffer_memory_requirements2(de.dev, info)
+        checkin_device(mut st, device, move de)
+        write_memory_requirements(p_reqs2 + 16u64, res?.memory_requirements)?
+    }).ok()
+}
+
+pub fn api_get_device_buffer_memory_requirements(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_reqs2: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_info, 24u64, STYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS)?
+        reject_deferred_pnext(pn)?
+        let _ = check_struct_header(p_reqs2, 40u64, STYPE_MEMORY_REQUIREMENTS_2)?
+        let p_ci = port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        let ci = read_buffer_create_info(p_ci)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_device_buffer_memory_requirements(de.dev, ci)
+        checkin_device(mut st, device, move de)
+        write_memory_requirements(p_reqs2 + 16u64, res?)?
+    }).ok()
+}
+
+pub fn api_bind_buffer_memory(
+    mut st: VulkanBridgeState,
+    device: u64,
+    buffer: u64,
+    memory: u64,
+    offset: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_bind_buffer_memory(
+            mut de.dev,
+            vulkan_types.VkBuffer { raw: buffer },
+            vulkan_types.VkDeviceMemory { raw: memory },
+            offset,
+        )
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_bind_buffer_memory2(
+    mut st: VulkanBridgeState,
+    device: u64,
+    count: u32,
+    p_infos: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let n = count.to_u64()
+        check_guest_array(p_infos, n, 40u64)?
+        let infos: Vec<vulkan_types.VkBindBufferMemoryInfo> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_infos + i * 40u64
+            let pn = check_struct_header(va, 40u64, STYPE_BIND_BUFFER_MEMORY_INFO)?
+            reject_deferred_pnext(pn)?
+            infos.push(vulkan_types.VkBindBufferMemoryInfo {
+                buffer: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+                memory: port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+                memory_offset: port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+            })
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_bind_buffer_memory2(mut de.dev, infos)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_get_buffer_device_address(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try {
+        let pn = check_struct_header(p_info, 24u64, STYPE_BUFFER_DEVICE_ADDRESS_INFO)?
+        reject_deferred_pnext(pn)?
+        let info = vulkan_types.VkBufferDeviceAddressInfo {
+            buffer: port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_buffer_device_address(de.dev, info)
+        checkin_device(mut st, device, move de)
+        res?
+    }) {
+        .Ok(addr) => addr
+        .Err(_) => 0u64
+    }
+}
+
+pub fn api_create_buffer_view(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_view: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_view, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let info = read_buffer_view_create_info(p_info)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_buffer_view(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_view, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_buffer_view(
+    mut st: VulkanBridgeState,
+    device: u64,
+    view: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if view == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_buffer_view(mut de.dev, vulkan_types.VkBufferView { raw: view })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+// ---------------------------------------------------------------------------
+// `VkImage`, `VkImageView`, `VkSampler`
+// ---------------------------------------------------------------------------
+
+pub fn api_create_image(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_image: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_image, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let info = read_image_create_info(p_info)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_image(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_image, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_image(
+    mut st: VulkanBridgeState,
+    device: u64,
+    image: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if image == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_image(mut de.dev, vulkan_types.VkImage { raw: image })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_get_image_memory_requirements(
+    mut st: VulkanBridgeState,
+    device: u64,
+    image: u64,
+    p_reqs: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_image_memory_requirements(de.dev, vulkan_types.VkImage { raw: image })
+        checkin_device(mut st, device, move de)
+        write_memory_requirements(p_reqs, res?)?
+    }).ok()
+}
+
+pub fn api_get_image_memory_requirements2(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_reqs2: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_info, 24u64, STYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2)?
+        reject_deferred_pnext(pn)?
+        let _ = check_struct_header(p_reqs2, 40u64, STYPE_MEMORY_REQUIREMENTS_2)?
+        let info = vulkan_types.VkImageMemoryRequirementsInfo2 {
+            image: port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_image_memory_requirements2(de.dev, info)
+        checkin_device(mut st, device, move de)
+        write_memory_requirements(p_reqs2 + 16u64, res?.memory_requirements)?
+    }).ok()
+}
+
+pub fn api_get_device_image_memory_requirements(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_reqs2: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_info, 32u64, STYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS)?
+        reject_deferred_pnext(pn)?
+        let _ = check_struct_header(p_reqs2, 40u64, STYPE_MEMORY_REQUIREMENTS_2)?
+        let p_ci = port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        let ci = read_image_create_info(p_ci)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_device_image_memory_requirements(de.dev, ci)
+        checkin_device(mut st, device, move de)
+        write_memory_requirements(p_reqs2 + 16u64, res?)?
+    }).ok()
+}
+
+pub fn api_bind_image_memory(
+    mut st: VulkanBridgeState,
+    device: u64,
+    image: u64,
+    memory: u64,
+    offset: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_bind_image_memory(
+            mut de.dev,
+            vulkan_types.VkImage { raw: image },
+            vulkan_types.VkDeviceMemory { raw: memory },
+            offset,
+        )
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_bind_image_memory2(
+    mut st: VulkanBridgeState,
+    device: u64,
+    count: u32,
+    p_infos: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let n = count.to_u64()
+        check_guest_array(p_infos, n, 40u64)?
+        let infos: Vec<vulkan_types.VkBindImageMemoryInfo> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_infos + i * 40u64
+            let pn = check_struct_header(va, 40u64, STYPE_BIND_IMAGE_MEMORY_INFO)?
+            reject_deferred_pnext(pn)?
+            infos.push(vulkan_types.VkBindImageMemoryInfo {
+                image: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+                memory: port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+                memory_offset: port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+            })
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_bind_image_memory2(mut de.dev, infos)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_get_image_subresource_layout(
+    mut st: VulkanBridgeState,
+    device: u64,
+    image: u64,
+    p_sub: u64,
+    p_layout: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if !guest_range_ok(p_sub, 12u64) { fail vulkan_types.VkError.InvalidArgument }
+        let sub = vulkan_types.VkImageSubresource {
+            aspect_mask: port_guest_mem.GuestMemSys.rd_u32(p_sub)
+            mip_level: port_guest_mem.GuestMemSys.rd_u32(p_sub + 4u64)
+            array_layer: port_guest_mem.GuestMemSys.rd_u32(p_sub + 8u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_image_subresource_layout(de.dev, vulkan_types.VkImage { raw: image }, sub)
+        checkin_device(mut st, device, move de)
+        write_subresource_layout(p_layout, res?)?
+    }).ok()
+}
+
+pub fn api_create_image_view(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_view: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_view, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let (info, min_lod) = read_image_view_create_info(p_info)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_image_view_with_min_lod(mut de.dev, info, min_lod)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_view, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_image_view(
+    mut st: VulkanBridgeState,
+    device: u64,
+    view: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if view == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_image_view(mut de.dev, vulkan_types.VkImageView { raw: view })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_create_sampler(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_sampler: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_sampler, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let (info, opts) = read_sampler_create_info(p_info)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_sampler_with_options(mut de.dev, info, opts)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_sampler, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_sampler(
+    mut st: VulkanBridgeState,
+    device: u64,
+    sampler: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if sampler == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_sampler(mut de.dev, vulkan_types.VkSampler { raw: sampler })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+// ---------------------------------------------------------------------------
+// `VkFence`, `VkSemaphore` (binary & timeline), `VkEvent`
+// ---------------------------------------------------------------------------
+
+pub fn api_create_fence(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_fence: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_fence, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 24u64, vulkan_types.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let info = vulkan_types.VkFenceCreateInfo {
+            flags: port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_fence(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_fence, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_fence(
+    mut st: VulkanBridgeState,
+    device: u64,
+    fence: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if fence == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_fence(mut de.dev, vulkan_types.VkFence { raw: fence })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+priv fn rd_fences(count: u32, p_fences: u64) -> Vec<vulkan_types.VkFence> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let raw = rd_u64_array(p_fences, count)?
+    let out: Vec<vulkan_types.VkFence> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() { out.push(vulkan_types.VkFence { raw: raw[i] }) }
+    out
+}
+
+pub fn api_reset_fences(
+    mut st: VulkanBridgeState,
+    device: u64,
+    count: u32,
+    p_fences: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let fences = rd_fences(count, p_fences)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_reset_fences(mut de.dev, fences)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_get_fence_status(
+    mut st: VulkanBridgeState,
+    device: u64,
+    fence: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_fence_status(mut de.dev, vulkan_types.VkFence { raw: fence })
+        checkin_device(mut st, device, move de)
+        res?.raw
+    })
+}
+
+pub fn api_wait_for_fences(
+    mut st: VulkanBridgeState,
+    device: u64,
+    count: u32,
+    p_fences: u64,
+    wait_all: u32,
+    timeout: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let fences = rd_fences(count, p_fences)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_wait_for_fences(mut de.dev, fences, wait_all != 0u32, timeout)
+        checkin_device(mut st, device, move de)
+        res?.raw
+    })
+}
+
+pub fn api_create_semaphore(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_sem: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_sem, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let p_next = check_struct_header(p_info, 24u64, vulkan_types.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let type_info = vulkan_types.VkSemaphoreTypeCreateInfo {
+            s_type: vulkan_types.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO
+            semaphore_type: vulkan_types.VK_SEMAPHORE_TYPE_BINARY
+            initial_value: 0u64
+        }
+        let cur = p_next
+        let steps: u64 = 0
+        while cur != 0 {
+            if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) { fail vulkan_types.VkError.InvalidArgument }
+            let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+            if stype == vulkan_types.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO {
+                if !guest_range_ok(cur, 32u64) { fail vulkan_types.VkError.InvalidArgument }
+                type_info.semaphore_type = port_guest_mem.GuestMemSys.rd_u32(cur + 16u64)
+                type_info.initial_value = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+            }
+            cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+            steps += 1
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_semaphore_with_type(mut de.dev, flags, type_info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_sem, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_semaphore(
+    mut st: VulkanBridgeState,
+    device: u64,
+    sem: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if sem == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_semaphore(mut de.dev, vulkan_types.VkSemaphore { raw: sem })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_get_semaphore_counter_value(
+    mut st: VulkanBridgeState,
+    device: u64,
+    sem: u64,
+    p_value: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_value, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_semaphore_counter_value(de.dev, vulkan_types.VkSemaphore { raw: sem })
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_value, res?)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_signal_semaphore(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let pn = check_struct_header(p_info, 32u64, STYPE_SEMAPHORE_SIGNAL_INFO)?
+        reject_deferred_pnext(pn)?
+        let info = vulkan_types.VkSemaphoreSignalInfo {
+            semaphore: port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+            value: port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_signal_semaphore(mut de.dev, info)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_wait_semaphores(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    timeout: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let pn = check_struct_header(p_info, 40u64, STYPE_SEMAPHORE_WAIT_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let count = port_guest_mem.GuestMemSys.rd_u32(p_info + 20u64)
+        let p_sems = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let p_vals = port_guest_mem.GuestMemSys.rd_u64(p_info + 32u64)
+        let raw_sems = rd_u64_array(p_sems, count)?
+        let vals = rd_u64_array(p_vals, count)?
+        let sems: Vec<vulkan_types.VkSemaphore> = Vec.with_capacity(raw_sems.len())
+        for i in 0u64..raw_sems.len() { sems.push(vulkan_types.VkSemaphore { raw: raw_sems[i] }) }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_wait_semaphores(de.dev, sems, vals, flags, timeout)
+        checkin_device(mut st, device, move de)
+        res?.raw
+    })
+}
+
+pub fn api_create_event(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_event: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_event, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 24u64, vulkan_types.VK_STRUCTURE_TYPE_EVENT_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_event(mut de.dev, flags)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_event, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_event(
+    mut st: VulkanBridgeState,
+    device: u64,
+    event: u64,
+    _p_allocator: u64,
+) {
+    if event == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_event(mut de.dev, vulkan_types.VkEvent { raw: event })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_get_event_status(
+    mut st: VulkanBridgeState,
+    device: u64,
+    event: u64,
+) -> i32 {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_event_status(de.dev, vulkan_types.VkEvent { raw: event })
+        checkin_device(mut st, device, move de)
+        res?.raw
+    })
+}
+
+pub fn api_set_event(mut st: VulkanBridgeState, device: u64, event: u64) -> i32 {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_set_event(mut de.dev, vulkan_types.VkEvent { raw: event })
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_reset_event(mut st: VulkanBridgeState, device: u64, event: u64) -> i32 {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_reset_event(mut de.dev, vulkan_types.VkEvent { raw: event })
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `VkShaderModule`
+// ---------------------------------------------------------------------------
+
+pub fn api_create_shader_module(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_module: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_module, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 40u64, vulkan_types.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let code_size = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let p_code = port_guest_mem.GuestMemSys.rd_u64(p_info + 32u64)
+        if flags != 0u32 {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        if code_size < 20u64 || (code_size & 3u64) != 0u64 || code_size > MAX_SHADER_CODE_BYTES || p_code == 0u64 {
+            fail vulkan_pipeline.err_invalid_shader()
+        }
+        let bytes = rd_bytes_checked(p_code, code_size)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_create_shader_module_spirv_bytes(mut de.pipeline, de.dev, bytes.view_of())
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_module, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_shader_module(
+    mut st: VulkanBridgeState,
+    device: u64,
+    module: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if module == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut de.pipeline, de.dev, vulkan_types.VkShaderModule { raw: module })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+// ---------------------------------------------------------------------------
+// Descriptors & pipeline layouts
+// ---------------------------------------------------------------------------
+
+pub fn api_create_descriptor_set_layout(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_layout: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_layout, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let p_next = check_struct_header(p_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let b_count = port_guest_mem.GuestMemSys.rd_u32(p_info + 20u64)
+        let p_bindings = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let b_flags: Vec<u32> = []
+        let cur = p_next
+        let steps: u64 = 0
+        while cur != 0 {
+            if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) { fail vulkan_types.VkError.InvalidArgument }
+            let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+            if stype == vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO {
+                if !guest_range_ok(cur, 32u64) { fail vulkan_types.VkError.InvalidArgument }
+                let fc = port_guest_mem.GuestMemSys.rd_u32(cur + 16u64)
+                let pf = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+                if fc != 0u32 && fc != b_count { fail vulkan_types.VkError.InvalidArgument }
+                b_flags = rd_u32_array(pf, fc)?
+            }
+            cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+            steps += 1
+        }
+        let n = b_count.to_u64()
+        check_guest_array(p_bindings, n, 24u64)?
+        let specs: Vec<vulkan_resources.LayoutBindingSpec> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_bindings + i * 24u64
+            let d_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+            let p_imm = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            let imm: Vec<vulkan_types.VkSampler> = []
+            if p_imm != 0u64 && d_cnt > 0u32 {
+                let raw_s = rd_u64_array(p_imm, d_cnt)?
+                for j in 0u64..raw_s.len() { imm.push(vulkan_types.VkSampler { raw: raw_s[j] }) }
+            }
+            specs.push(vulkan_resources.LayoutBindingSpec {
+                binding: port_guest_mem.GuestMemSys.rd_u32(va)
+                descriptor_type: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+                descriptor_count: d_cnt
+                stage_flags: port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+                binding_flags: if i < b_flags.len() { b_flags[i] } else { 0u32 }
+                immutable_samplers: move imm
+            })
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_descriptor_set_layout(mut de.dev, flags, specs)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_layout, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_descriptor_set_layout(
+    mut st: VulkanBridgeState,
+    device: u64,
+    layout: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if layout == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_descriptor_set_layout(mut de.dev, vulkan_types.VkDescriptorSetLayout { raw: layout })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_create_pipeline_layout(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_layout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_layout, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 48u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let sl_count = port_guest_mem.GuestMemSys.rd_u32(p_info + 20u64)
+        let p_sls = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let pc_count = port_guest_mem.GuestMemSys.rd_u32(p_info + 32u64)
+        let p_pcs = port_guest_mem.GuestMemSys.rd_u64(p_info + 40u64)
+        let raw_sls = rd_u64_array(p_sls, sl_count)?
+        let sls: Vec<vulkan_types.VkDescriptorSetLayout> = Vec.with_capacity(raw_sls.len())
+        for i in 0u64..raw_sls.len() { sls.push(vulkan_types.VkDescriptorSetLayout { raw: raw_sls[i] }) }
+        check_guest_array(p_pcs, pc_count.to_u64(), 12u64)?
+        let pcs: Vec<vulkan_types.VkPushConstantRange> = Vec.with_capacity(pc_count.to_u64())
+        for i in 0u64..pc_count.to_u64() {
+            let va = p_pcs + i * 12u64
+            pcs.push(vulkan_types.VkPushConstantRange {
+                stage_flags: port_guest_mem.GuestMemSys.rd_u32(va)
+                offset: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+                size: port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+            })
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_pipeline_layout(mut de.dev, flags, sls, pcs)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_layout, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_pipeline_layout(
+    mut st: VulkanBridgeState,
+    device: u64,
+    layout: u64,
+    _p_allocator: u64,
+) {
+    if layout == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut de.dev, vulkan_types.VkPipelineLayout { raw: layout })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_create_descriptor_pool(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_pool: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_pool, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 40u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let max_sets = port_guest_mem.GuestMemSys.rd_u32(p_info + 20u64)
+        let ps_count = port_guest_mem.GuestMemSys.rd_u32(p_info + 24u64)
+        let p_sizes = port_guest_mem.GuestMemSys.rd_u64(p_info + 32u64)
+        check_guest_array(p_sizes, ps_count.to_u64(), 8u64)?
+        let sizes: Vec<vulkan_resources.VkDescriptorPoolSize> = Vec.with_capacity(ps_count.to_u64())
+        for i in 0u64..ps_count.to_u64() {
+            let va = p_sizes + i * 8u64
+            sizes.push(vulkan_resources.VkDescriptorPoolSize {
+                descriptor_type: port_guest_mem.GuestMemSys.rd_u32(va)
+                descriptor_count: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+            })
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_descriptor_pool(mut de.dev, flags, max_sets, sizes)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_pool, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_descriptor_pool(
+    mut st: VulkanBridgeState,
+    device: u64,
+    pool: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pool == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_resources.vk_destroy_descriptor_pool(mut de.dev, vulkan_types.VkDescriptorPool { raw: pool })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_reset_descriptor_pool(
+    mut st: VulkanBridgeState,
+    device: u64,
+    pool: u64,
+    flags: u32,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_reset_descriptor_pool(mut de.dev, vulkan_types.VkDescriptorPool { raw: pool }, flags)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_allocate_descriptor_sets(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_sets: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let p_next = check_struct_header(p_info, 40u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)?
+        let pool = port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        let count = port_guest_mem.GuestMemSys.rd_u32(p_info + 24u64)
+        let p_layouts = port_guest_mem.GuestMemSys.rd_u64(p_info + 32u64)
+        check_guest_array(p_sets, count.to_u64(), 8u64)?
+        let var_counts: Vec<u32> = []
+        let cur = p_next
+        let steps: u64 = 0
+        while cur != 0 {
+            if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) { fail vulkan_types.VkError.InvalidArgument }
+            let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+            if stype == vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO {
+                if !guest_range_ok(cur, 32u64) { fail vulkan_types.VkError.InvalidArgument }
+                let vc = port_guest_mem.GuestMemSys.rd_u32(cur + 16u64)
+                let pvc = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+                if vc != 0u32 && vc != count { fail vulkan_types.VkError.InvalidArgument }
+                var_counts = rd_u32_array(pvc, vc)?
+            }
+            cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+            steps += 1
+        }
+        let raw_ls = rd_u64_array(p_layouts, count)?
+        let sls: Vec<vulkan_types.VkDescriptorSetLayout> = Vec.with_capacity(raw_ls.len())
+        for i in 0u64..raw_ls.len() { sls.push(vulkan_types.VkDescriptorSetLayout { raw: raw_ls[i] }) }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_allocate_descriptor_sets(
+            mut de.dev, vulkan_types.VkDescriptorPool { raw: pool }, sls, var_counts,
+        )
+        checkin_device(mut st, device, move de)
+        let created = res?
+        for i in 0u64..created.len() {
+            wr_u64_checked(p_sets + i * 8u64, created[i].raw)?
+        }
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_free_descriptor_sets(
+    mut st: VulkanBridgeState,
+    device: u64,
+    pool: u64,
+    count: u32,
+    p_sets: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let raw = rd_u64_array(p_sets, count)?
+        let sets: Vec<vulkan_types.VkDescriptorSet> = Vec.with_capacity(raw.len())
+        for i in 0u64..raw.len() { sets.push(vulkan_types.VkDescriptorSet { raw: raw[i] }) }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_free_descriptor_sets(mut de.dev, vulkan_types.VkDescriptorPool { raw: pool }, sets)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+priv fn dt_is_buffer(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+}
+
+priv fn dt_is_image(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+}
+
+priv fn dt_is_texel(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+}
+
+pub fn api_update_descriptor_sets(
+    mut st: VulkanBridgeState,
+    device: u64,
+    write_count: u32,
+    p_writes: u64,
+    copy_count: u32,
+    p_copies: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        check_guest_array(p_writes, write_count.to_u64(), 64u64)?
+        let writes: Vec<vulkan_resources.DescriptorWrite> = Vec.with_capacity(write_count.to_u64())
+        for i in 0u64..write_count.to_u64() {
+            let va = p_writes + i * 64u64
+            let pn = check_struct_header(va, 64u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)?
+            reject_deferred_pnext(pn)?
+            let dst_set = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            let dst_binding = port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+            let dst_elem = port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+            let d_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
+            let dt = port_guest_mem.GuestMemSys.rd_u32(va + 36u64)
+            let p_img = port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+            let p_buf = port_guest_mem.GuestMemSys.rd_u64(va + 48u64)
+            let p_tbv = port_guest_mem.GuestMemSys.rd_u64(va + 56u64)
+            let bufs: Vec<vulkan_types.VkDescriptorBufferInfo> = []
+            let imgs: Vec<vulkan_types.VkDescriptorImageInfo> = []
+            let tbvs: Vec<vulkan_types.VkBufferView> = []
+            if dt_is_buffer(dt) {
+                check_guest_array(p_buf, d_cnt.to_u64(), 24u64)?
+                for j in 0u64..d_cnt.to_u64() {
+                    let ba = p_buf + j * 24u64
+                    bufs.push(vulkan_types.VkDescriptorBufferInfo {
+                        buffer: port_guest_mem.GuestMemSys.rd_u64(ba)
+                        offset: port_guest_mem.GuestMemSys.rd_u64(ba + 8u64)
+                        range: port_guest_mem.GuestMemSys.rd_u64(ba + 16u64)
+                    })
+                }
+            } else if dt_is_image(dt) {
+                check_guest_array(p_img, d_cnt.to_u64(), 24u64)?
+                for j in 0u64..d_cnt.to_u64() {
+                    let ia = p_img + j * 24u64
+                    imgs.push(vulkan_types.VkDescriptorImageInfo {
+                        sampler: port_guest_mem.GuestMemSys.rd_u64(ia)
+                        image_view: port_guest_mem.GuestMemSys.rd_u64(ia + 8u64)
+                        image_layout: port_guest_mem.GuestMemSys.rd_u32(ia + 16u64)
+                    })
+                }
+            } else if dt_is_texel(dt) {
+                let raw_t = rd_u64_array(p_tbv, d_cnt)?
+                for j in 0u64..raw_t.len() { tbvs.push(vulkan_types.VkBufferView { raw: raw_t[j] }) }
+            }
+            writes.push(vulkan_resources.DescriptorWrite {
+                dst_set: vulkan_types.VkDescriptorSet { raw: dst_set }
+                dst_binding: dst_binding
+                dst_array_element: dst_elem
+                descriptor_type: dt
+                buffers: move bufs
+                images: move imgs
+                texel_buffer_views: move tbvs
+            })
+        }
+        check_guest_array(p_copies, copy_count.to_u64(), 56u64)?
+        let copies: Vec<vulkan_resources.DescriptorCopy> = Vec.with_capacity(copy_count.to_u64())
+        for i in 0u64..copy_count.to_u64() {
+            let va = p_copies + i * 56u64
+            let pn = check_struct_header(va, 56u64, vulkan_types.VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET)?
+            reject_deferred_pnext(pn)?
+            copies.push(vulkan_resources.DescriptorCopy {
+                src_set: vulkan_types.VkDescriptorSet { raw: port_guest_mem.GuestMemSys.rd_u64(va + 16u64) }
+                src_binding: port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+                src_array_element: port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+                dst_set: vulkan_types.VkDescriptorSet { raw: port_guest_mem.GuestMemSys.rd_u64(va + 32u64) }
+                dst_binding: port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
+                dst_array_element: port_guest_mem.GuestMemSys.rd_u32(va + 44u64)
+                descriptor_count: port_guest_mem.GuestMemSys.rd_u32(va + 48u64)
+            })
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_update_descriptor_sets(mut de.dev, writes, copies)
+        checkin_device(mut st, device, move de)
+        res?
+    }).ok()
+}
+
+// ---------------------------------------------------------------------------
+// `VkRenderPass`, `VkFramebuffer`
+// ---------------------------------------------------------------------------
+
+priv fn rd_att_refs(addr: u64, count: u32) -> Vec<vulkan_types.VkAttachmentReference> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let n = count.to_u64()
+    check_guest_array(addr, n, 8u64)?
+    let out: Vec<vulkan_types.VkAttachmentReference> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let va = addr + i * 8u64
+        out.push(vulkan_types.VkAttachmentReference {
+            attachment: port_guest_mem.GuestMemSys.rd_u32(va)
+            layout: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+        })
+    }
+    out
+}
+
+pub fn api_create_render_pass(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_rp: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_rp, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let att_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 20u64)
+        let p_atts = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let sp_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 32u64)
+        let p_sps = port_guest_mem.GuestMemSys.rd_u64(p_info + 40u64)
+        let dep_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 48u64)
+        let p_deps = port_guest_mem.GuestMemSys.rd_u64(p_info + 56u64)
+
+        check_guest_array(p_atts, att_cnt.to_u64(), 36u64)?
+        let atts: Vec<vulkan_types.VkAttachmentDescription> = Vec.with_capacity(att_cnt.to_u64())
+        for i in 0u64..att_cnt.to_u64() {
+            let va = p_atts + i * 36u64
+            atts.push(vulkan_types.VkAttachmentDescription {
+                flags: port_guest_mem.GuestMemSys.rd_u32(va)
+                format: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+                samples: port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+                load_op: port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+                store_op: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+                stencil_load_op: port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+                stencil_store_op: port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+                initial_layout: port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+                final_layout: port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
+            })
+        }
+        check_guest_array(p_sps, sp_cnt.to_u64(), 72u64)?
+        let sps: Vec<vulkan_pipeline.SubpassDescription> = Vec.with_capacity(sp_cnt.to_u64())
+        for i in 0u64..sp_cnt.to_u64() {
+            let va = p_sps + i * 72u64
+            let in_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+            let p_in = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            let col_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+            let p_col = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+            let p_res = port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+            let p_ds = port_guest_mem.GuestMemSys.rd_u64(va + 48u64)
+            let pres_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 56u64)
+            let p_pres = port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
+            let resolves = if p_res != 0u64 { rd_att_refs(p_res, col_cnt)? } else { [] }
+            let ds_opt: Option<vulkan_types.VkAttachmentReference> = if p_ds != 0u64 {
+                if !guest_range_ok(p_ds, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+                .Some(vulkan_types.VkAttachmentReference {
+                    attachment: port_guest_mem.GuestMemSys.rd_u32(p_ds)
+                    layout: port_guest_mem.GuestMemSys.rd_u32(p_ds + 4u64)
+                })
+            } else {
+                .None
+            }
+            sps.push(vulkan_pipeline.SubpassDescription {
+                flags: port_guest_mem.GuestMemSys.rd_u32(va)
+                pipeline_bind_point: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+                input_attachments: rd_att_refs(p_in, in_cnt)?
+                color_attachments: rd_att_refs(p_col, col_cnt)?
+                resolve_attachments: move resolves
+                depth_stencil_attachment: ds_opt
+                preserve_attachments: rd_u32_array(p_pres, pres_cnt)?
+            })
+        }
+        check_guest_array(p_deps, dep_cnt.to_u64(), 28u64)?
+        let deps: Vec<vulkan_pipeline.SubpassDependency> = Vec.with_capacity(dep_cnt.to_u64())
+        for i in 0u64..dep_cnt.to_u64() {
+            let va = p_deps + i * 28u64
+            deps.push(vulkan_pipeline.SubpassDependency {
+                src_subpass: port_guest_mem.GuestMemSys.rd_u32(va)
+                dst_subpass: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+                src_stage_mask: port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+                dst_stage_mask: port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+                src_access_mask: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+                dst_access_mask: port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+                dependency_flags: port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+            })
+        }
+        let info = vulkan_pipeline.RenderPassCreateInfo {
+            flags: flags
+            attachments: move atts
+            subpasses: move sps
+            dependencies: move deps
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_create_render_pass(mut de.pipeline, de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_rp, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_render_pass(
+    mut st: VulkanBridgeState,
+    device: u64,
+    rp: u64,
+    _p_allocator: u64,
+) {
+    if rp == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_pipeline.vk_destroy_render_pass(mut de.pipeline, de.dev, vulkan_types.VkRenderPass { raw: rp })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_create_framebuffer(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_fb: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_fb, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let att_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 32u64)
+        let p_atts = port_guest_mem.GuestMemSys.rd_u64(p_info + 40u64)
+        let raw_atts = rd_u64_array(p_atts, att_cnt)?
+        let atts: Vec<vulkan_types.VkImageView> = Vec.with_capacity(raw_atts.len())
+        for i in 0u64..raw_atts.len() { atts.push(vulkan_types.VkImageView { raw: raw_atts[i] }) }
+        let info = vulkan_pipeline.FramebufferCreateInfo {
+            flags: port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+            render_pass: vulkan_types.VkRenderPass { raw: port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64) }
+            attachments: move atts
+            width: port_guest_mem.GuestMemSys.rd_u32(p_info + 48u64)
+            height: port_guest_mem.GuestMemSys.rd_u32(p_info + 52u64)
+            layers: port_guest_mem.GuestMemSys.rd_u32(p_info + 56u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_create_framebuffer(mut de.pipeline, de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_fb, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_framebuffer(
+    mut st: VulkanBridgeState,
+    device: u64,
+    fb: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if fb == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_pipeline.vk_destroy_framebuffer(mut de.pipeline, de.dev, vulkan_types.VkFramebuffer { raw: fb })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+// ---------------------------------------------------------------------------
+// `VkPipelineCache` & `VkPipeline` (compute & graphics via `SpirvMslLayer`)
+// ---------------------------------------------------------------------------
+
+pub fn api_create_pipeline_cache(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_cache: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_cache, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 40u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let data_sz = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let p_data = port_guest_mem.GuestMemSys.rd_u64(p_info + 32u64)
+        if data_sz > MAX_SHADER_CODE_BYTES { fail vulkan_types.VkError.InvalidArgument }
+        let init = if data_sz > 0u64 { rd_bytes_checked(p_data, data_sz)? } else { [] }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_create_pipeline_cache(
+            mut de.pipeline, de.dev,
+            vulkan_pipeline.PipelineCacheCreateInfo { flags: flags, initial_data: move init },
+        )
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_cache, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_pipeline_cache(
+    mut st: VulkanBridgeState,
+    device: u64,
+    cache: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if cache == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_pipeline.vk_destroy_pipeline_cache(mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_get_pipeline_cache_data(
+    mut st: VulkanBridgeState,
+    device: u64,
+    cache: u64,
+    p_data_size: u64,
+    p_data: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_data_size, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_get_pipeline_cache_data(de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache })
+        checkin_device(mut st, device, move de)
+        let data = res?
+        let total = data.len()
+        if p_data == 0u64 {
+            wr_u64_checked(p_data_size, total)?
+            return vulkan_types.VK_SUCCESS
+        }
+        let cap = port_guest_mem.GuestMemSys.rd_u64(p_data_size)
+        let to_write = std.num.min(cap, total)
+        wr_bytes_checked(p_data, data.view_of()[0..to_write])?
+        wr_u64_checked(p_data_size, to_write)?
+        if to_write < total { vulkan_types.VK_INCOMPLETE } else { vulkan_types.VK_SUCCESS }
+    })
+}
+
+pub fn api_merge_pipeline_caches(
+    mut st: VulkanBridgeState,
+    device: u64,
+    dst_cache: u64,
+    src_count: u32,
+    p_srcs: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let raw = rd_u64_array(p_srcs, src_count)?
+        let srcs: Vec<vulkan_types.VkPipelineCache> = Vec.with_capacity(raw.len())
+        for i in 0u64..raw.len() { srcs.push(vulkan_types.VkPipelineCache { raw: raw[i] }) }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_merge_pipeline_caches(
+            mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: dst_cache }, srcs,
+        )
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+priv fn rd_shader_stage(
+    addr: u64,
+) -> (vulkan_pipeline.ShaderStageCreateInfo, str) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let pn = check_struct_header(addr, 48u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)?
+    reject_deferred_pnext(pn)?
+    let flags = port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+    let stage = port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+    let module = port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
+    let p_name = port_guest_mem.GuestMemSys.rd_u64(addr + 32u64)
+    let p_spec = port_guest_mem.GuestMemSys.rd_u64(addr + 40u64)
+    if p_spec != 0u64 {
+        let map_cnt = rd_u32_checked(p_spec)?
+        if map_cnt > 0u32 {
+            fail vulkan_resources.err_feature_not_present()
+        }
+    }
+    let raw_entry = rd_cstr_checked(p_name)?
+    if raw_entry.is_empty() {
+        fail vulkan_types.VkError.InvalidArgument
+    }
+    (
+        vulkan_pipeline.ShaderStageCreateInfo {
+            flags: flags
+            stage: stage
+            module: vulkan_types.VkShaderModule { raw: module }
+            entry: raw_entry.clone()
+        },
+        move raw_entry,
+    )
+}
+
+priv fn prepare_stage_for_msl(
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    mut stage_info: vulkan_pipeline.ShaderStageCreateInfo,
+    raw_entry: str,
+) -> [u32; 3] fails { vulkan_types.VkError } {
+    let sm = pstate.shader_modules.get_checked_view(stage_info.module.raw)?
+    match sm.payload {
+        .Spirv(words) => {
+            let .Some(pair) = resolve_exact_spirv_entry(words, raw_entry, stage_info.stage) else {
+                fail vulkan_pipeline.err_invalid_shader()
+            }
+            let (msl_entry, local_size) = pair
+            stage_info.entry = move msl_entry
+            local_size
+        }
+        _ => [1u32, 1u32, 1u32]
+    }
+}
+
+priv fn zero_guest_u64_array(addr: u64, count: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(addr + i * 8u64, 0u64)
+    }
+}
+
+pub fn api_create_compute_pipelines(
+    mut st: VulkanBridgeState,
+    device: u64,
+    cache: u64,
+    count: u32,
+    p_infos: u64,
+    _p_allocator: u64,
+    p_pipelines: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let n = count.to_u64()
+        if n == 0u64 { return vulkan_types.VK_SUCCESS }
+        check_guest_array(p_infos, n, 96u64)?
+        check_guest_array(p_pipelines, n, 8u64)?
+        zero_guest_u64_array(p_pipelines, n)
+
+        let raw_infos: Vec<(vulkan_pipeline.ComputePipelineCreateInfo, str)> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_infos + i * 96u64
+            let pn = check_struct_header(va, 96u64, vulkan_types.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)?
+            reject_deferred_pnext(pn)?
+            let flags = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+            let (stage_info, raw_entry) = rd_shader_stage(va + 24u64)?
+            let layout = port_guest_mem.GuestMemSys.rd_u64(va + 72u64)
+            raw_infos.push((
+                vulkan_pipeline.ComputePipelineCreateInfo {
+                    flags: flags
+                    stage: move stage_info
+                    layout: vulkan_types.VkPipelineLayout { raw: layout }
+                },
+                move raw_entry,
+            ))
+        }
+
+        let de = checkout_device(mut st, device)?
+        let res: Result<Vec<vulkan_types.VkPipeline>, vulkan_types.VkError> = try {
+            let created: Vec<vulkan_types.VkPipeline> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let (ci, raw_entry) = (
+                    vulkan_pipeline.ComputePipelineCreateInfo {
+                        flags: raw_infos[i].0.flags
+                        stage: vulkan_pipeline.ShaderStageCreateInfo {
+                            flags: raw_infos[i].0.stage.flags
+                            stage: raw_infos[i].0.stage.stage
+                            module: raw_infos[i].0.stage.module
+                            entry: raw_infos[i].0.stage.entry.clone()
+                        }
+                        layout: raw_infos[i].0.layout
+                    },
+                    raw_infos[i].1.clone(),
+                )
+                let ls_res = try prepare_stage_for_msl(de.pipeline, mut ci.stage, raw_entry)
+                match ls_res {
+                    .Ok(ls) => ci.local_size = ls
+                    .Err(e) => {
+                        for k in 0u64..created.len() {
+                            let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
+                        }
+                        fail e
+                    }
+                }
+                let bmap = build_layout_binding_map(de.dev, ci.layout)
+                let one = try create_compute_pipelines_with_msl(
+                    mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache }, [move ci], move bmap,
+                )
+                match one {
+                    .Ok(ps) => {
+                        for k in 0u64..ps.len() { created.push(ps[k]) }
+                    }
+                    .Err(e) => {
+                        for k in 0u64..created.len() {
+                            let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
+                        }
+                        fail e
+                    }
+                }
+            }
+            created
+        }
+        checkin_device(mut st, device, move de)
+        let created = res?
+        for i in 0u64..created.len() {
+            wr_u64_checked(p_pipelines + i * 8u64, created[i].raw)?
+        }
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+priv fn rd_graphics_pipeline_info(
+    va: u64,
+) -> (vulkan_pipeline.GraphicsPipelineCreateInfo, Vec<str>) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let p_next = check_struct_header(va, 144u64, vulkan_types.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO)?
+    let rendering_opt: Option<vulkan_pipeline.PipelineRenderingInfo> = .None
+    let cur = p_next
+    let steps: u64 = 0
+    while cur != 0 {
+        if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) { fail vulkan_types.VkError.InvalidArgument }
+        let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO {
+            if !guest_range_ok(cur, 40u64) { fail vulkan_types.VkError.InvalidArgument }
+            let vm = port_guest_mem.GuestMemSys.rd_u32(cur + 16u64)
+            let cc = port_guest_mem.GuestMemSys.rd_u32(cur + 20u64)
+            let pcf = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+            let df = port_guest_mem.GuestMemSys.rd_u32(cur + 32u64)
+            let sf = port_guest_mem.GuestMemSys.rd_u32(cur + 36u64)
+            rendering_opt = .Some(vulkan_pipeline.PipelineRenderingInfo {
+                view_mask: vm
+                color_attachment_formats: rd_u32_array(pcf, cc)?
+                depth_attachment_format: df
+                stencil_attachment_format: sf
+            })
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR {
+            fail vulkan_resources.err_extension_not_present()
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        steps += 1
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+    let stage_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+    let p_stages = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+    let p_vi = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+    let p_ia = port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+    let p_tess = port_guest_mem.GuestMemSys.rd_u64(va + 48u64)
+    let p_vp = port_guest_mem.GuestMemSys.rd_u64(va + 56u64)
+    let p_rast = port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
+    let p_ms = port_guest_mem.GuestMemSys.rd_u64(va + 72u64)
+    let p_ds = port_guest_mem.GuestMemSys.rd_u64(va + 80u64)
+    let p_cb = port_guest_mem.GuestMemSys.rd_u64(va + 88u64)
+    let p_dyn = port_guest_mem.GuestMemSys.rd_u64(va + 96u64)
+    let layout = port_guest_mem.GuestMemSys.rd_u64(va + 104u64)
+    let render_pass = port_guest_mem.GuestMemSys.rd_u64(va + 112u64)
+    let subpass = port_guest_mem.GuestMemSys.rd_u32(va + 120u64)
+
+    if p_tess != 0u64 {
+        fail vulkan_resources.err_feature_not_present()
+    }
+    check_guest_array(p_stages, stage_cnt.to_u64(), 48u64)?
+    let stages: Vec<vulkan_pipeline.ShaderStageCreateInfo> = Vec.with_capacity(stage_cnt.to_u64())
+    let raw_entries: Vec<str> = Vec.with_capacity(stage_cnt.to_u64())
+    for i in 0u64..stage_cnt.to_u64() {
+        let (si, re) = rd_shader_stage(p_stages + i * 48u64)?
+        stages.push(move si)
+        raw_entries.push(move re)
+    }
+
+    let vi = vulkan_pipeline.VertexInputState {}
+    if p_vi != 0u64 {
+        let pn = check_struct_header(p_vi, 48u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let bc = port_guest_mem.GuestMemSys.rd_u32(p_vi + 20u64)
+        let pb = port_guest_mem.GuestMemSys.rd_u64(p_vi + 24u64)
+        let ac = port_guest_mem.GuestMemSys.rd_u32(p_vi + 32u64)
+        let pa = port_guest_mem.GuestMemSys.rd_u64(p_vi + 40u64)
+        check_guest_array(pb, bc.to_u64(), 12u64)?
+        for i in 0u64..bc.to_u64() {
+            let ba = pb + i * 12u64
+            vi.bindings.push(vulkan_types.VkVertexInputBindingDescription {
+                binding: port_guest_mem.GuestMemSys.rd_u32(ba)
+                stride: port_guest_mem.GuestMemSys.rd_u32(ba + 4u64)
+                input_rate: port_guest_mem.GuestMemSys.rd_u32(ba + 8u64)
+            })
+        }
+        check_guest_array(pa, ac.to_u64(), 16u64)?
+        for i in 0u64..ac.to_u64() {
+            let aa = pa + i * 16u64
+            vi.attributes.push(vulkan_types.VkVertexInputAttributeDescription {
+                location: port_guest_mem.GuestMemSys.rd_u32(aa)
+                binding: port_guest_mem.GuestMemSys.rd_u32(aa + 4u64)
+                format: port_guest_mem.GuestMemSys.rd_u32(aa + 8u64)
+                offset: port_guest_mem.GuestMemSys.rd_u32(aa + 12u64)
+            })
+        }
+    }
+
+    let ia = vulkan_pipeline.InputAssemblyState {}
+    if p_ia != 0u64 {
+        let pn = check_struct_header(p_ia, 32u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        ia = vulkan_pipeline.InputAssemblyState {
+            topology: port_guest_mem.GuestMemSys.rd_u32(p_ia + 20u64)
+            primitive_restart_enable: port_guest_mem.GuestMemSys.rd_u32(p_ia + 24u64) != 0u32
+        }
+    }
+
+    let vp_opt: Option<vulkan_pipeline.ViewportState> = if p_vp != 0u64 {
+        let pn = check_struct_header(p_vp, 48u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let vc = port_guest_mem.GuestMemSys.rd_u32(p_vp + 20u64)
+        let pv = port_guest_mem.GuestMemSys.rd_u64(p_vp + 24u64)
+        let sc = port_guest_mem.GuestMemSys.rd_u32(p_vp + 32u64)
+        let ps = port_guest_mem.GuestMemSys.rd_u64(p_vp + 40u64)
+        let vps: Vec<vulkan_types.VkViewport> = []
+        if pv != 0u64 {
+            check_guest_array(pv, vc.to_u64(), 24u64)?
+            for i in 0u64..vc.to_u64() { vps.push(rd_viewport(pv + i * 24u64)) }
+        }
+        let scs: Vec<vulkan_types.VkRect2D> = []
+        if ps != 0u64 {
+            check_guest_array(ps, sc.to_u64(), 16u64)?
+            for i in 0u64..sc.to_u64() { scs.push(rd_rect2d(ps + i * 16u64)) }
+        }
+        .Some(vulkan_pipeline.ViewportState {
+            viewport_count: vc
+            viewports: move vps
+            scissor_count: sc
+            scissors: move scs
+        })
+    } else {
+        .None
+    }
+
+    let rast = vulkan_pipeline.RasterizationState {}
+    if p_rast != 0u64 {
+        let pn = check_struct_header(p_rast, 64u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        rast = vulkan_pipeline.RasterizationState {
+            depth_clamp_enable: port_guest_mem.GuestMemSys.rd_u32(p_rast + 20u64) != 0u32
+            rasterizer_discard_enable: port_guest_mem.GuestMemSys.rd_u32(p_rast + 24u64) != 0u32
+            polygon_mode: port_guest_mem.GuestMemSys.rd_u32(p_rast + 28u64)
+            cull_mode: port_guest_mem.GuestMemSys.rd_u32(p_rast + 32u64)
+            front_face: port_guest_mem.GuestMemSys.rd_u32(p_rast + 36u64)
+            depth_bias_enable: port_guest_mem.GuestMemSys.rd_u32(p_rast + 40u64) != 0u32
+            depth_bias_constant_factor: port_guest_mem.GuestMemSys.rd_f32(p_rast + 44u64)
+            depth_bias_clamp: port_guest_mem.GuestMemSys.rd_f32(p_rast + 48u64)
+            depth_bias_slope_factor: port_guest_mem.GuestMemSys.rd_f32(p_rast + 52u64)
+            line_width: port_guest_mem.GuestMemSys.rd_f32(p_rast + 56u64)
+        }
+    }
+
+    let ms = vulkan_pipeline.MultisampleState {}
+    if p_ms != 0u64 {
+        let pn = check_struct_header(p_ms, 48u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        ms = vulkan_pipeline.MultisampleState {
+            rasterization_samples: port_guest_mem.GuestMemSys.rd_u32(p_ms + 20u64)
+            sample_shading_enable: port_guest_mem.GuestMemSys.rd_u32(p_ms + 24u64) != 0u32
+            min_sample_shading: port_guest_mem.GuestMemSys.rd_f32(p_ms + 28u64)
+            alpha_to_coverage_enable: port_guest_mem.GuestMemSys.rd_u32(p_ms + 40u64) != 0u32
+            alpha_to_one_enable: port_guest_mem.GuestMemSys.rd_u32(p_ms + 44u64) != 0u32
+        }
+    }
+
+    let ds_opt: Option<vulkan_pipeline.DepthStencilStateInfo> = if p_ds != 0u64 {
+        let pn = check_struct_header(p_ds, 104u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        .Some(vulkan_pipeline.DepthStencilStateInfo {
+            depth_test_enable: port_guest_mem.GuestMemSys.rd_u32(p_ds + 20u64) != 0u32
+            depth_write_enable: port_guest_mem.GuestMemSys.rd_u32(p_ds + 24u64) != 0u32
+            depth_compare_op: port_guest_mem.GuestMemSys.rd_u32(p_ds + 28u64)
+            depth_bounds_test_enable: port_guest_mem.GuestMemSys.rd_u32(p_ds + 32u64) != 0u32
+            stencil_test_enable: port_guest_mem.GuestMemSys.rd_u32(p_ds + 36u64) != 0u32
+            front: rd_stencil_op_state(p_ds + 40u64)
+            back: rd_stencil_op_state(p_ds + 68u64)
+            min_depth_bounds: port_guest_mem.GuestMemSys.rd_f32(p_ds + 96u64)
+            max_depth_bounds: port_guest_mem.GuestMemSys.rd_f32(p_ds + 100u64)
+        })
+    } else {
+        .None
+    }
+
+    let cb = vulkan_pipeline.ColorBlendState {}
+    if p_cb != 0u64 {
+        let pn = check_struct_header(p_cb, 56u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let ac = port_guest_mem.GuestMemSys.rd_u32(p_cb + 28u64)
+        let pa = port_guest_mem.GuestMemSys.rd_u64(p_cb + 32u64)
+        let atts: Vec<vulkan_types.VkPipelineColorBlendAttachmentState> = Vec.with_capacity(ac.to_u64())
+        check_guest_array(pa, ac.to_u64(), 32u64)?
+        for i in 0u64..ac.to_u64() {
+            let aa = pa + i * 32u64
+            atts.push(vulkan_types.VkPipelineColorBlendAttachmentState {
+                blend_enable: port_guest_mem.GuestMemSys.rd_u32(aa)
+                src_color_blend_factor: port_guest_mem.GuestMemSys.rd_u32(aa + 4u64)
+                dst_color_blend_factor: port_guest_mem.GuestMemSys.rd_u32(aa + 8u64)
+                color_blend_op: port_guest_mem.GuestMemSys.rd_u32(aa + 12u64)
+                src_alpha_blend_factor: port_guest_mem.GuestMemSys.rd_u32(aa + 16u64)
+                dst_alpha_blend_factor: port_guest_mem.GuestMemSys.rd_u32(aa + 20u64)
+                alpha_blend_op: port_guest_mem.GuestMemSys.rd_u32(aa + 24u64)
+                color_write_mask: port_guest_mem.GuestMemSys.rd_u32(aa + 28u64)
+            })
+        }
+        cb = vulkan_pipeline.ColorBlendState {
+            logic_op_enable: port_guest_mem.GuestMemSys.rd_u32(p_cb + 20u64) != 0u32
+            logic_op: port_guest_mem.GuestMemSys.rd_u32(p_cb + 24u64)
+            attachments: move atts
+            blend_constants: [
+                port_guest_mem.GuestMemSys.rd_f32(p_cb + 40u64),
+                port_guest_mem.GuestMemSys.rd_f32(p_cb + 44u64),
+                port_guest_mem.GuestMemSys.rd_f32(p_cb + 48u64),
+                port_guest_mem.GuestMemSys.rd_f32(p_cb + 52u64),
+            ]
+        }
+    }
+
+    let dyn_states: Vec<u32> = if p_dyn != 0u64 {
+        let pn = check_struct_header(p_dyn, 32u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let dc = port_guest_mem.GuestMemSys.rd_u32(p_dyn + 20u64)
+        let pd = port_guest_mem.GuestMemSys.rd_u64(p_dyn + 24u64)
+        rd_u32_array(pd, dc)?
+    } else {
+        []
+    }
+
+    (
+        vulkan_pipeline.GraphicsPipelineCreateInfo {
+            flags: flags
+            stages: move stages
+            vertex_input: move vi
+            input_assembly: ia
+            viewport_state: move vp_opt
+            rasterization: rast
+            multisample: ms
+            depth_stencil: move ds_opt
+            color_blend: move cb
+            dynamic_states: move dyn_states
+            layout: vulkan_types.VkPipelineLayout { raw: layout }
+            render_pass: vulkan_types.VkRenderPass { raw: render_pass }
+            subpass: subpass
+            rendering: move rendering_opt
+        },
+        move raw_entries,
+    )
+}
+
+pub fn api_create_graphics_pipelines(
+    mut st: VulkanBridgeState,
+    device: u64,
+    cache: u64,
+    count: u32,
+    p_infos: u64,
+    _p_allocator: u64,
+    p_pipelines: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let n = count.to_u64()
+        if n == 0u64 { return vulkan_types.VK_SUCCESS }
+        check_guest_array(p_infos, n, 144u64)?
+        check_guest_array(p_pipelines, n, 8u64)?
+        zero_guest_u64_array(p_pipelines, n)
+
+        let de = checkout_device(mut st, device)?
+        let res: Result<Vec<vulkan_types.VkPipeline>, vulkan_types.VkError> = try {
+            let created: Vec<vulkan_types.VkPipeline> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let parsed = try rd_graphics_pipeline_info(p_infos + i * 144u64)
+                let (gi, raw_entries) = match parsed {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        for k in 0u64..created.len() {
+                            let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
+                        }
+                        fail e
+                    }
+                }
+                for si in 0u64..gi.stages.len() {
+                    if (try prepare_stage_for_msl(de.pipeline, mut gi.stages[si], raw_entries[si])) is .Err(e) {
+                        for k in 0u64..created.len() {
+                            let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
+                        }
+                        fail e
+                    }
+                }
+                let bmap = build_layout_binding_map(de.dev, gi.layout)
+                let one = try create_graphics_pipelines_with_msl(
+                    mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache }, [move gi], move bmap,
+                )
+                match one {
+                    .Ok(ps) => {
+                        for k in 0u64..ps.len() { created.push(ps[k]) }
+                    }
+                    .Err(e) => {
+                        for k in 0u64..created.len() {
+                            let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
+                        }
+                        fail e
+                    }
+                }
+            }
+            created
+        }
+        checkin_device(mut st, device, move de)
+        let created = res?
+        for i in 0u64..created.len() {
+            wr_u64_checked(p_pipelines + i * 8u64, created[i].raw)?
+        }
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_pipeline(
+    mut st: VulkanBridgeState,
+    device: u64,
+    pipeline: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if pipeline == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, vulkan_types.VkPipeline { raw: pipeline })).ok()
+    checkin_device(mut st, device, move de)
+}
+
+// ---------------------------------------------------------------------------
+// `VkCommandPool` & `VkCommandBuffer`
+// ---------------------------------------------------------------------------
+
+pub fn api_create_command_pool(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_pool: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_pool, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let pn = check_struct_header(p_info, 24u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let info = vulkan_pipeline.CommandPoolCreateInfo {
+            flags: port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+            queue_family_index: port_guest_mem.GuestMemSys.rd_u32(p_info + 20u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_create_command_pool(mut de.pipeline, de.dev, info)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_pool, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_command_pool(
+    mut st: VulkanBridgeState,
+    device: u64,
+    pool: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pool == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let res = try vulkan_pipeline.vk_destroy_command_pool(mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool })
+    checkin_device(mut st, device, move de)
+    if res.is_ok() {
+        let all = st.command_buffers.handles()
+        for i in 0u64..all.len() {
+            let belongs = match st.command_buffers.get_view(all[i]) {
+                .Some(r) => r.device == device && r.pool == pool
+                .None => false
+            }
+            if belongs {
+                let _ = st.command_buffers.remove(all[i])
+            }
+        }
+    }
+}
+
+pub fn api_reset_command_pool(
+    mut st: VulkanBridgeState,
+    device: u64,
+    pool: u64,
+    flags: u32,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_reset_command_pool(mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool }, flags)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_allocate_command_buffers(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_cbs: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let pn = check_struct_header(p_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let pool = port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        let level = port_guest_mem.GuestMemSys.rd_u32(p_info + 24u64)
+        let count = port_guest_mem.GuestMemSys.rd_u32(p_info + 28u64)
+        check_guest_array(p_cbs, count.to_u64(), 8u64)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_pipeline.vk_allocate_command_buffers(
+            mut de.pipeline, de.dev,
+            vulkan_pipeline.CommandBufferAllocateInfo {
+                command_pool: vulkan_types.VkCommandPool { raw: pool }
+                level: level
+                command_buffer_count: count
+            },
+        )
+        let backend_cbs = match res {
+            .Ok(v) => v
+            .Err(e) => {
+                checkin_device(mut st, device, move de)
+                fail e
+            }
+        }
+        let guest_cbs: Vec<u64> = Vec.with_capacity(backend_cbs.len())
+        for i in 0u64..backend_cbs.len() {
+            match (try st.command_buffers.insert(CommandBufferRef {
+                device: device
+                pool: pool
+                backend_cb: backend_cbs[i]
+            })) {
+                .Ok(gh) => guest_cbs.push(gh)
+                .Err(e) => {
+                    for k in 0u64..guest_cbs.len() { let _ = st.command_buffers.remove(guest_cbs[k]) }
+                    let _ = (try vulkan_pipeline.vk_free_command_buffers(
+                        mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool }, backend_cbs,
+                    )).ok()
+                    checkin_device(mut st, device, move de)
+                    fail e
+                }
+            }
+        }
+        checkin_device(mut st, device, move de)
+        for i in 0u64..guest_cbs.len() {
+            wr_u64_checked(p_cbs + i * 8u64, guest_cbs[i])?
+        }
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_free_command_buffers(
+    mut st: VulkanBridgeState,
+    device: u64,
+    pool: u64,
+    count: u32,
+    p_cbs: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Ok(raw) = (try rd_u64_array(p_cbs, count)) else { return }
+    let backend: Vec<vulkan_types.VkCommandBuffer> = Vec.with_capacity(raw.len())
+    let to_remove: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let gh = raw[i]
+        if gh == vulkan_types.VK_NULL_HANDLE { continue }
+        if st.command_buffers.get_view(gh) is .Some(r) && r.device == device && r.pool == pool {
+            backend.push(r.backend_cb)
+            to_remove.push(gh)
+        }
+    }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let res = try vulkan_pipeline.vk_free_command_buffers(
+        mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool }, backend,
+    )
+    checkin_device(mut st, device, move de)
+    if res.is_ok() {
+        for i in 0u64..to_remove.len() {
+            let _ = st.command_buffers.remove(to_remove[i])
+        }
+    }
+}
+
+pub fn api_begin_command_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    p_info: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let pn = check_struct_header(p_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_begin_command_buffer(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_pipeline.CommandBufferBeginInfo { flags: flags },
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_end_command_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_end_command_buffer(mut de.pipeline, de.dev, cref.backend_cb)
+        checkin_device(mut st, cref.device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_reset_command_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    flags: u32,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_reset_command_buffer(mut de.pipeline, de.dev, cref.backend_cb, flags)
+        checkin_device(mut st, cref.device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `VkSwapchainKHR` (backend `CAMetalLayer` & headless offscreen)
+// ---------------------------------------------------------------------------
+
+priv fn create_headless_swapchain(
+    mut dev: vulkan_resources.VulkanDevice,
+    info: vulkan_types.VkSwapchainCreateInfoKHR,
+) -> HeadlessSwapchain needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if info.image_extent.width == 0u32 || info.image_extent.height == 0u32
+        || info.image_extent.width > 16384u32 || info.image_extent.height > 16384u32
+        || info.min_image_count == 0u32
+        || (info.image_array_layers != 0u32 && info.image_array_layers != 1u32)
+    {
+        fail vulkan_types.VkError.InvalidArgument
+    }
+    let count = std.num.clamp(info.min_image_count, 2u32, 8u32)
+    let eff_usage = info.image_usage
+        | vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+    let images: Vec<vulkan_types.VkImage> = Vec.with_capacity(count.to_u64())
+    let memories: Vec<vulkan_types.VkDeviceMemory> = Vec.with_capacity(count.to_u64())
+    for _ in 0u32..count {
+        let img_res = try vulkan_resources.vk_create_image(mut dev, vulkan_types.VkImageCreateInfo {
+            image_type: vulkan_types.VK_IMAGE_TYPE_2D
+            format: info.image_format
+            extent: vulkan_types.VkExtent3D { width: info.image_extent.width, height: info.image_extent.height, depth: 1u32 }
+            mip_levels: 1u32
+            array_layers: 1u32
+            samples: vulkan_types.VK_SAMPLE_COUNT_1_BIT
+            tiling: vulkan_types.VK_IMAGE_TILING_OPTIMAL
+            usage: eff_usage
+        })
+        let img = match img_res {
+            .Ok(im) => im
+            .Err(e) => {
+                release_headless_swapchain(mut dev, HeadlessSwapchain {
+                    surface: info.surface, format: info.image_format, extent: info.image_extent,
+                    images: move images, memories: move memories, next_index: 0u32, retired: false,
+                })
+                fail e
+            }
+        }
+        let req = vulkan_resources.vk_get_image_memory_requirements(dev, img)?
+        let mem_res = try vulkan_resources.vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+            allocation_size: req.size
+            memory_type_index: vulkan_resources.MEM_TYPE_PRIVATE
+        })
+        let mem = match mem_res {
+            .Ok(m) => m
+            .Err(e) => {
+                let _ = (try vulkan_resources.vk_destroy_image(mut dev, img)).ok()
+                release_headless_swapchain(mut dev, HeadlessSwapchain {
+                    surface: info.surface, format: info.image_format, extent: info.image_extent,
+                    images: move images, memories: move memories, next_index: 0u32, retired: false,
+                })
+                fail e
+            }
+        }
+        if (try vulkan_resources.vk_bind_image_memory(mut dev, img, mem, 0u64)) is .Err(e) {
+            let _ = (try vulkan_resources.vk_destroy_image(mut dev, img)).ok()
+            let _ = (try vulkan_resources.vk_free_memory(mut dev, mem)).ok()
+            release_headless_swapchain(mut dev, HeadlessSwapchain {
+                surface: info.surface, format: info.image_format, extent: info.image_extent,
+                images: move images, memories: move memories, next_index: 0u32, retired: false,
+            })
+            fail e
+        }
+        images.push(img)
+        memories.push(mem)
+    }
+    HeadlessSwapchain {
+        surface: info.surface
+        format: info.image_format
+        extent: info.image_extent
+        images: move images
+        memories: move memories
+        next_index: 0u32
+        retired: false
+    }
+}
+
+pub fn api_create_swapchain_khr(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_swapchain: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_swapchain, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let info = read_swapchain_create_info(p_info)?
+        let de = checkout_device(mut st, device)?
+        let inst_raw = de.instance
+        let ie = match (try checkout_instance(mut st, inst_raw)) {
+            .Ok(v) => v
+            .Err(e) => {
+                checkin_device(mut st, device, move de)
+                fail e
+            }
+        }
+        let res: Result<u64, vulkan_types.VkError> = try {
+            if !de.swapchain_enabled {
+                fail vulkan_resources.err_extension_not_present()
+            }
+            let bs = ie.surfaces.get_checked_view(info.surface)?.to_owned()
+            let old_guest = info.old_swapchain
+            let entry: BridgeSwapchain = match bs.backing {
+                .Backend { surface: bsurf, .. } => {
+                    if old_guest != vulkan_types.VK_NULL_HANDLE {
+                        let old_entry = de.swapchains.get_checked_view(old_guest)?
+                        match old_entry {
+                            .Backend(ob) => info.old_swapchain = ob.raw
+                            .Headless(_) => info.old_swapchain = 0u64
+                        }
+                    }
+                    info.surface = bsurf.raw
+                    let bsc = vulkan_resources.vk_create_swapchain_khr(mut de.dev, ie.inst, info)?
+                    .Backend(bsc)
+                }
+                .Headless => {
+                    if old_guest != vulkan_types.VK_NULL_HANDLE {
+                        let _ = de.swapchains.validate(old_guest)?
+                    }
+                    let hs = create_headless_swapchain(mut de.dev, info)?
+                    .Headless(move hs)
+                }
+                .PendingMetalLayer { .. } => {
+                    // Honest failure: caller must attach a live backend surface via `bind_backend_surface`.
+                    fail vulkan_resources.err_init_failed()
+                }
+            }
+            if old_guest != vulkan_types.VK_NULL_HANDLE {
+                let _ = de.swapchains.with_mut(old_guest) { mut old =>
+                    let sentinel = BridgeSwapchain.Backend(vulkan_types.VkSwapchainKHR { raw: 0 })
+                    match std.mem.replace(mut old, sentinel) {
+                        .Headless(hs) => {
+                            hs.retired = true
+                            old = BridgeSwapchain.Headless(move hs)
+                        }
+                        .Backend(b) => {
+                            old = BridgeSwapchain.Backend(b)
+                        }
+                    }
+                }
+            }
+            de.swapchains.insert(move entry)?
+        }
+        checkin_instance(mut st, inst_raw, move ie)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_swapchain, res?)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_destroy_swapchain_khr(
+    mut st: VulkanBridgeState,
+    device: u64,
+    swapchain: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if swapchain == vulkan_types.VK_NULL_HANDLE { return }
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    if de.swapchains.remove(swapchain) is .Some(sc) {
+        match move sc {
+            .Backend(bsc) => {
+                let _ = (try vulkan_resources.vk_destroy_swapchain_khr(mut de.dev, bsc)).ok()
+            }
+            .Headless(hs) => release_headless_swapchain(mut de.dev, move hs)
+        }
+    }
+    checkin_device(mut st, device, move de)
+}
+
+pub fn api_get_swapchain_images_khr(
+    mut st: VulkanBridgeState,
+    device: u64,
+    swapchain: u64,
+    p_count: u64,
+    p_images: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let de = checkout_device(mut st, device)?
+        let res: Result<Vec<vulkan_types.VkImage>, vulkan_types.VkError> = try {
+            let sc = de.swapchains.get_checked_view(swapchain)?
+            match sc {
+                .Backend(bsc) => vulkan_resources.vk_get_swapchain_images_khr(de.dev, bsc)?
+                .Headless(hs) => hs.images.clone()
+            }
+        }
+        checkin_device(mut st, device, move de)
+        let imgs = res?
+        let (to_write, status) = write_two_call_header(p_count, p_images, imgs.len(), 8u64)?
+        for i in 0u64..to_write {
+            wr_u64_checked(p_images + i * 8u64, imgs[i].raw)?
+        }
+        status
+    })
+}
+
+pub fn api_acquire_next_image_khr(
+    mut st: VulkanBridgeState,
+    device: u64,
+    swapchain: u64,
+    timeout: u64,
+    semaphore: u64,
+    fence: u64,
+    p_image_index: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        if !guest_range_ok(p_image_index, 4u64) { fail vulkan_types.VkError.InvalidArgument }
+        let de = checkout_device(mut st, device)?
+        let res: Result<vulkan_resources.AcquireImageResult, vulkan_types.VkError> = try {
+            let kind_opt: Option<vulkan_types.VkSwapchainKHR> = match de.swapchains.get_checked_view(swapchain)? {
+                .Backend(bsc) => .Some(bsc)
+                .Headless(_) => .None
+            }
+            match kind_opt {
+                .Some(bsc) => {
+                    vulkan_resources.vk_acquire_next_image_khr(
+                        mut de.dev, bsc, timeout,
+                        vulkan_types.VkSemaphore { raw: semaphore },
+                        vulkan_types.VkFence { raw: fence },
+                    )?
+                }
+                .None => {
+                    let (retired, idx, cnt) = de.swapchains.with_mut(swapchain) { mut sc =>
+                        let sentinel = BridgeSwapchain.Backend(vulkan_types.VkSwapchainKHR { raw: 0 })
+                        match std.mem.replace(mut sc, sentinel) {
+                            .Headless(hs) => {
+                                let c = hs.images.len().to_u32()
+                                let cur = hs.next_index
+                                let is_ret = hs.retired
+                                if !is_ret && c > 0u32 {
+                                    hs.next_index = (cur + 1u32) % c
+                                }
+                                sc = BridgeSwapchain.Headless(move hs)
+                                (is_ret, cur, c)
+                            }
+                            .Backend(b) => {
+                                sc = BridgeSwapchain.Backend(b)
+                                (true, 0u32, 0u32)
+                            }
+                        }
+                    } ?? (true, 0u32, 0u32)
+                    if retired || cnt == 0u32 {
+                        fail vulkan_resources.err_out_of_date()
+                    }
+                    if semaphore != vulkan_types.VK_NULL_HANDLE || fence != vulkan_types.VK_NULL_HANDLE {
+                        if de.dev.queue_handles.is_empty() {
+                            fail vulkan_types.VkError.InvalidHandle
+                        }
+                        let sigs: Vec<vulkan_resources.SemaphoreSignalOp> = if semaphore != vulkan_types.VK_NULL_HANDLE {
+                            [vulkan_resources.SemaphoreSignalOp {
+                                semaphore: vulkan_types.VkSemaphore { raw: semaphore }
+                                value: 0u64
+                                stage_mask: 0u64
+                            }]
+                        } else {
+                            []
+                        }
+                        vulkan_resources.vk_queue_submit_trivial(
+                            mut de.dev, de.dev.queue_handles[0], [], sigs, vulkan_types.VkFence { raw: fence },
+                        )?
+                    }
+                    vulkan_resources.AcquireImageResult {
+                        image_index: idx
+                        result: vulkan_resources.vk_success()
+                    }
+                }
+            }
+        }
+        checkin_device(mut st, device, move de)
+        let acq = res?
+        if acq.result.raw == vulkan_types.VK_SUCCESS || acq.result.raw == vulkan_types.VK_SUBOPTIMAL_KHR {
+            wr_u32_checked(p_image_index, acq.image_index)?
+        }
+        acq.result.raw
+    })
+}
+
+pub fn api_acquire_next_image2_khr(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_image_index: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let tuple = match (try {
+        let pn = check_struct_header(p_info, 56u64, STYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR)?
+        reject_deferred_pnext(pn)?
+        (
+            port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64),
+            port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64),
+            port_guest_mem.GuestMemSys.rd_u64(p_info + 32u64),
+            port_guest_mem.GuestMemSys.rd_u64(p_info + 40u64),
+        )
+    }) {
+        .Ok(v) => v
+        .Err(e) => return e.to_vk_result()
+    }
+    api_acquire_next_image_khr(mut st, device, tuple.0, tuple.1, tuple.2, tuple.3, p_image_index)
+}
+
+// ---------------------------------------------------------------------------
+// `vkQueueSubmit`, `vkQueueSubmit2`, `vkQueueWaitIdle`, `vkQueuePresentKHR`
+// ---------------------------------------------------------------------------
+
+priv struct ParsedSubmitBatch {
+    waits: Vec<vulkan_resources.SemaphoreWaitOp>
+    cbs: Vec<vulkan_types.VkCommandBuffer>
+    signals: Vec<vulkan_resources.SemaphoreSignalOp>
+}
+
+pub fn api_queue_submit(
+    mut st: VulkanBridgeState,
+    queue_raw: u64,
+    submit_count: u32,
+    p_submits: u64,
+    fence_raw: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
+        let n = submit_count.to_u64()
+        check_guest_array(p_submits, n, 72u64)?
+        let batches: Vec<ParsedSubmitBatch> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_submits + i * 72u64
+            let p_next = check_struct_header(va, 72u64, vulkan_types.VK_STRUCTURE_TYPE_SUBMIT_INFO)?
+            let wait_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+            let p_waits = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+            let p_stages = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+            let cb_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
+            let p_cbs = port_guest_mem.GuestMemSys.rd_u64(va + 48u64)
+            let sig_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 56u64)
+            let p_sigs = port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
+
+            let wait_vals: Vec<u64> = []
+            let sig_vals: Vec<u64> = []
+            let cur = p_next
+            let steps: u64 = 0
+            while cur != 0 {
+                if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) { fail vulkan_types.VkError.InvalidArgument }
+                let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+                if stype == vulkan_types.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO {
+                    if !guest_range_ok(cur, 48u64) { fail vulkan_types.VkError.InvalidArgument }
+                    let wvc = port_guest_mem.GuestMemSys.rd_u32(cur + 16u64)
+                    let pwv = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+                    let svc = port_guest_mem.GuestMemSys.rd_u32(cur + 32u64)
+                    let psv = port_guest_mem.GuestMemSys.rd_u64(cur + 40u64)
+                    wait_vals = rd_u64_array(pwv, wvc)?
+                    sig_vals = rd_u64_array(psv, svc)?
+                }
+                cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+                steps += 1
+            }
+
+            let raw_waits = rd_u64_array(p_waits, wait_cnt)?
+            let stages = if p_stages != 0u64 { rd_u32_array(p_stages, wait_cnt)? } else { [] }
+            let waits: Vec<vulkan_resources.SemaphoreWaitOp> = Vec.with_capacity(raw_waits.len())
+            for j in 0u64..raw_waits.len() {
+                waits.push(vulkan_resources.SemaphoreWaitOp {
+                    semaphore: vulkan_types.VkSemaphore { raw: raw_waits[j] }
+                    value: if j < wait_vals.len() { wait_vals[j] } else { 0u64 }
+                    stage_mask: if j < stages.len() { stages[j].to_u64() } else { 0u64 }
+                })
+            }
+
+            let raw_cbs = rd_u64_array(p_cbs, cb_cnt)?
+            let cbs: Vec<vulkan_types.VkCommandBuffer> = Vec.with_capacity(raw_cbs.len())
+            for j in 0u64..raw_cbs.len() {
+                let cref = st.command_buffers.get_checked_view(raw_cbs[j])?.to_owned()
+                if cref.device != qref.device {
+                    fail vulkan_types.VkError.InvalidHandle
+                }
+                cbs.push(cref.backend_cb)
+            }
+
+            let raw_sigs = rd_u64_array(p_sigs, sig_cnt)?
+            let sigs: Vec<vulkan_resources.SemaphoreSignalOp> = Vec.with_capacity(raw_sigs.len())
+            for j in 0u64..raw_sigs.len() {
+                sigs.push(vulkan_resources.SemaphoreSignalOp {
+                    semaphore: vulkan_types.VkSemaphore { raw: raw_sigs[j] }
+                    value: if j < sig_vals.len() { sig_vals[j] } else { 0u64 }
+                    stage_mask: 0u64
+                })
+            }
+            batches.push(ParsedSubmitBatch { waits: move waits, cbs: move cbs, signals: move sigs })
+        }
+
+        let fence = vulkan_types.VkFence { raw: fence_raw }
+        let de = checkout_device(mut st, qref.device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            if batches.is_empty() {
+                vulkan_pipeline.vk_queue_submit_command_buffers(
+                    mut de.pipeline, mut de.dev, qref.backend_queue, [], [], [], fence,
+                )?
+            } else {
+                for bi in 0u64..batches.len() {
+                    let b = batches[bi]
+                    let bf = if bi + 1u64 == batches.len() { fence } else { vulkan_types.VkFence { raw: 0u64 } }
+                    vulkan_pipeline.vk_queue_submit_command_buffers(
+                        mut de.pipeline, mut de.dev, qref.backend_queue, b.waits, b.cbs, b.signals, bf,
+                    )?
+                }
+            }
+        }
+        checkin_device(mut st, qref.device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_queue_submit2(
+    mut st: VulkanBridgeState,
+    queue_raw: u64,
+    submit_count: u32,
+    p_submits: u64,
+    fence_raw: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
+        let n = submit_count.to_u64()
+        check_guest_array(p_submits, n, 64u64)?
+        let batches: Vec<ParsedSubmitBatch> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_submits + i * 64u64
+            let pn = check_struct_header(va, 64u64, STYPE_SUBMIT_INFO_2)?
+            reject_deferred_pnext(pn)?
+            let w_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+            let p_w = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+            let c_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
+            let p_c = port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+            let s_cnt = port_guest_mem.GuestMemSys.rd_u32(va + 48u64)
+            let p_s = port_guest_mem.GuestMemSys.rd_u64(va + 56u64)
+
+            check_guest_array(p_w, w_cnt.to_u64(), 48u64)?
+            let waits: Vec<vulkan_resources.SemaphoreWaitOp> = Vec.with_capacity(w_cnt.to_u64())
+            for j in 0u64..w_cnt.to_u64() {
+                let wa = p_w + j * 48u64
+                let _ = check_struct_header(wa, 48u64, STYPE_SEMAPHORE_SUBMIT_INFO)?
+                waits.push(vulkan_resources.SemaphoreWaitOp {
+                    semaphore: vulkan_types.VkSemaphore { raw: port_guest_mem.GuestMemSys.rd_u64(wa + 16u64) }
+                    value: port_guest_mem.GuestMemSys.rd_u64(wa + 24u64)
+                    stage_mask: port_guest_mem.GuestMemSys.rd_u64(wa + 32u64)
+                })
+            }
+
+            check_guest_array(p_c, c_cnt.to_u64(), 32u64)?
+            let cbs: Vec<vulkan_types.VkCommandBuffer> = Vec.with_capacity(c_cnt.to_u64())
+            for j in 0u64..c_cnt.to_u64() {
+                let ca = p_c + j * 32u64
+                let _ = check_struct_header(ca, 32u64, STYPE_COMMAND_BUFFER_SUBMIT_INFO)?
+                let gh = port_guest_mem.GuestMemSys.rd_u64(ca + 16u64)
+                let cref = st.command_buffers.get_checked_view(gh)?.to_owned()
+                if cref.device != qref.device { fail vulkan_types.VkError.InvalidHandle }
+                cbs.push(cref.backend_cb)
+            }
+
+            check_guest_array(p_s, s_cnt.to_u64(), 48u64)?
+            let sigs: Vec<vulkan_resources.SemaphoreSignalOp> = Vec.with_capacity(s_cnt.to_u64())
+            for j in 0u64..s_cnt.to_u64() {
+                let sa = p_s + j * 48u64
+                let _ = check_struct_header(sa, 48u64, STYPE_SEMAPHORE_SUBMIT_INFO)?
+                sigs.push(vulkan_resources.SemaphoreSignalOp {
+                    semaphore: vulkan_types.VkSemaphore { raw: port_guest_mem.GuestMemSys.rd_u64(sa + 16u64) }
+                    value: port_guest_mem.GuestMemSys.rd_u64(sa + 24u64)
+                    stage_mask: port_guest_mem.GuestMemSys.rd_u64(sa + 32u64)
+                })
+            }
+            batches.push(ParsedSubmitBatch { waits: move waits, cbs: move cbs, signals: move sigs })
+        }
+
+        let fence = vulkan_types.VkFence { raw: fence_raw }
+        let de = checkout_device(mut st, qref.device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            if batches.is_empty() {
+                vulkan_pipeline.vk_queue_submit_command_buffers(
+                    mut de.pipeline, mut de.dev, qref.backend_queue, [], [], [], fence,
+                )?
+            } else {
+                for bi in 0u64..batches.len() {
+                    let b = batches[bi]
+                    let bf = if bi + 1u64 == batches.len() { fence } else { vulkan_types.VkFence { raw: 0u64 } }
+                    vulkan_pipeline.vk_queue_submit_command_buffers(
+                        mut de.pipeline, mut de.dev, qref.backend_queue, b.waits, b.cbs, b.signals, bf,
+                    )?
+                }
+            }
+        }
+        checkin_device(mut st, qref.device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_queue_wait_idle(
+    mut st: VulkanBridgeState,
+    queue_raw: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
+        let de = checkout_device(mut st, qref.device)?
+        let res = try vulkan_resources.vk_queue_wait_idle(mut de.dev, qref.backend_queue)
+        checkin_device(mut st, qref.device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+pub fn api_queue_present_khr(
+    mut st: VulkanBridgeState,
+    queue_raw: u64,
+    p_info: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk_dev(try {
+        let pn = check_struct_header(p_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)?
+        reject_deferred_pnext(pn)?
+        let wait_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let p_waits = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let sc_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 32u64)
+        let p_scs = port_guest_mem.GuestMemSys.rd_u64(p_info + 40u64)
+        let p_idxs = port_guest_mem.GuestMemSys.rd_u64(p_info + 48u64)
+        let p_results = port_guest_mem.GuestMemSys.rd_u64(p_info + 56u64)
+
+        let raw_waits = rd_u64_array(p_waits, wait_cnt)?
+        let wait_sems: Vec<vulkan_types.VkSemaphore> = Vec.with_capacity(raw_waits.len())
+        for i in 0u64..raw_waits.len() { wait_sems.push(vulkan_types.VkSemaphore { raw: raw_waits[i] }) }
+        let raw_scs = rd_u64_array(p_scs, sc_cnt)?
+        let idxs = rd_u32_array(p_idxs, sc_cnt)?
+        if p_results != 0u64 {
+            check_guest_array(p_results, sc_cnt.to_u64(), 4u64)?
+        }
+
+        let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
+        let de = checkout_device(mut st, qref.device)?
+        let res: Result<Vec<i32>, vulkan_types.VkError> = try {
+            let backend_reqs: Vec<vulkan_resources.PresentRequest> = []
+            let backend_positions: Vec<u64> = []
+            let out_codes: Vec<i32> = Vec.with_capacity(raw_scs.len())
+            let has_headless = false
+            for i in 0u64..raw_scs.len() {
+                let sc_opt = de.swapchains.get_view(raw_scs[i])
+                match sc_opt {
+                    .Some(.Backend(bsc)) => {
+                        backend_reqs.push(vulkan_resources.PresentRequest {
+                            swapchain: bsc
+                            image_index: idxs[i]
+                            min_duration_secs: .None
+                        })
+                        backend_positions.push(i)
+                        out_codes.push(vulkan_types.VK_SUCCESS)
+                    }
+                    .Some(.Headless(hs)) => {
+                        has_headless = true
+                        if hs.retired || idxs[i].to_u64() >= hs.images.len() {
+                            out_codes.push(vulkan_types.VK_ERROR_OUT_OF_DATE_KHR)
+                        } else {
+                            out_codes.push(vulkan_types.VK_SUCCESS)
+                        }
+                    }
+                    .None => out_codes.push(vulkan_types.VK_ERROR_OUT_OF_DATE_KHR)
+                }
+            }
+            if !backend_reqs.is_empty() {
+                let b_res = vulkan_resources.vk_queue_present_khr(mut de.dev, qref.backend_queue, wait_sems, backend_reqs)?
+                for k in 0u64..b_res.len() {
+                    if k < backend_positions.len() {
+                        out_codes[backend_positions[k]] = b_res[k].raw
+                    }
+                }
+            } else if has_headless && !wait_sems.is_empty() {
+                let wops: Vec<vulkan_resources.SemaphoreWaitOp> = Vec.with_capacity(wait_sems.len())
+                for i in 0u64..wait_sems.len() {
+                    wops.push(vulkan_resources.SemaphoreWaitOp { semaphore: wait_sems[i], value: 0u64, stage_mask: 0u64 })
+                }
+                vulkan_resources.vk_queue_submit_trivial(
+                    mut de.dev, qref.backend_queue, wops, [], vulkan_types.VkFence { raw: 0u64 },
+                )?
+            }
+            out_codes
+        }
+        checkin_device(mut st, qref.device, move de)
+        let codes = res?
+        let worst: i32 = vulkan_types.VK_SUCCESS
+        for i in 0u64..codes.len() {
+            if p_results != 0u64 {
+                wr_i32_checked(p_results + i * 4u64, codes[i])?
+            }
+            if codes[i] < 0i32 && worst >= 0i32 {
+                worst = codes[i]
+            } else if codes[i] != vulkan_types.VK_SUCCESS && worst == vulkan_types.VK_SUCCESS {
+                worst = codes[i]
+            }
+        }
+        worst
+    })
+}

@@ -1,0 +1,378 @@
+/// `SpirvMslLayer` wiring `spirv_msl.translate` into `vulkan_pipeline.SpirvTranslator`,
+/// Vulkan stage-flag to `shader_types.ShaderStage` mapping, clean `SpirvMslError`
+/// formatting, and SPIR-V entry-point / `LocalSize` inspection helpers.
+namespace win32_vulkan
+
+/// Default MSL language version passed to `spirv_msl.translate` (MSL 4.0).
+pub const DEFAULT_MSL_VERSION: u32 = 0x0004_0000u32
+
+/// Map a single Vulkan `VkShaderStageFlagBits` value to `shader_types.ShaderStage`.
+/// Returns `.None` when `stage` is zero, combines multiple bits, or is unknown.
+pub fn vk_stage_to_shader_stage(stage: u32) -> Option<shader_types.ShaderStage> {
+    if stage == vulkan_types.VK_SHADER_STAGE_VERTEX_BIT {
+        .Some(.Vertex)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT {
+        .Some(.Hull)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT {
+        .Some(.Domain)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_GEOMETRY_BIT {
+        .Some(.Geometry)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT {
+        .Some(.Fragment)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT {
+        .Some(.Compute)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_TASK_BIT_EXT {
+        .Some(.Amplification)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_MESH_BIT_EXT {
+        .Some(.Mesh)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR {
+        .Some(.RayGeneration)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_ANY_HIT_BIT_KHR {
+        .Some(.AnyHit)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR {
+        .Some(.ClosestHit)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_MISS_BIT_KHR {
+        .Some(.Miss)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_INTERSECTION_BIT_KHR {
+        .Some(.Intersection)
+    } else if stage == vulkan_types.VK_SHADER_STAGE_CALLABLE_BIT_KHR {
+        .Some(.Callable)
+    } else {
+        .None
+    }
+}
+
+priv fn shader_stage_to_exec_model(stage: shader_types.ShaderStage) -> Option<u32> {
+    match stage {
+        .Vertex => .Some(spirv_decode.ExecutionModel.VERTEX)
+        .Fragment => .Some(spirv_decode.ExecutionModel.FRAGMENT)
+        .Compute => .Some(spirv_decode.ExecutionModel.GL_COMPUTE)
+        _ => .None
+    }
+}
+
+/// Format a `spirv_msl.SpirvMslError` into a concise, actionable diagnostic string.
+pub fn format_spirv_msl_error(err: spirv_msl.SpirvMslError) -> str {
+    err.message()
+}
+
+/// Metadata extracted from one `OpEntryPoint` instruction in a SPIR-V module.
+@derive(Eq, Show)
+pub struct SpirvEntryInfo {
+    pub name: str
+    pub entry_id: u32
+    pub exec_model: u32
+    pub local_size: [u32; 3]
+}
+
+/// Scan `words` for `OpEntryPoint` and `OpExecutionMode LocalSize` (plus optional
+/// `BuiltIn WorkgroupSize` constant-composite fallback).
+pub fn inspect_spirv_entries(words: [u32]) -> Vec<SpirvEntryInfo> {
+    if (try spirv_decode.check_framing(words)).is_err() {
+        return []
+    }
+    let entries: Vec<SpirvEntryInfo> = []
+    let const_u32: Map<u32, u32> = Map.new()
+    let comp_ids: Map<u32, (u32, u32, u32)> = Map.new()
+    let wg_builtin_id: Option<u32> = .None
+    let int32_types: Set<u32> = Set.new()
+
+    let it = spirv_decode.instructions(words)
+    loop {
+        let .Some(inst) = it.next() else { break }
+        let op = inst.opcode
+        let w = inst.words
+        if op == spirv_decode.Op.ENTRY_POINT && w.len() >= 4 {
+            let model = w[1]
+            let eid = w[2]
+            if (try spirv_decode.decode_string(w[3..w.len()])) is .Ok(name) {
+                entries.push(SpirvEntryInfo {
+                    name: move name
+                    entry_id: eid
+                    exec_model: model
+                    local_size: [0u32, 0u32, 0u32]
+                })
+            }
+        } else if op == spirv_decode.Op.EXECUTION_MODE && w.len() >= 6 {
+            let target = w[1]
+            let mode = w[2]
+            if mode == spirv_decode.ExecutionMode.LOCAL_SIZE {
+                for i in 0u64..entries.len() {
+                    if entries[i].entry_id == target {
+                        entries[i].local_size = [w[3], w[4], w[5]]
+                    }
+                }
+            }
+        } else if op == spirv_decode.Op.DECORATE && w.len() >= 4 {
+            if w[2] == spirv_decode.Decoration.BUILT_IN && w[3] == spirv_decode.BuiltIn.WORKGROUP_SIZE {
+                wg_builtin_id = .Some(w[1])
+            }
+        } else if op == spirv_decode.Op.TYPE_INT && w.len() >= 3 && w[2] == 32u32 {
+            let _ = int32_types.insert(w[1])
+        } else if op == spirv_decode.Op.CONSTANT && w.len() == 4 && int32_types.contains(w[1]) {
+            const_u32.insert(w[2], w[3])
+        } else if op == spirv_decode.Op.CONSTANT_COMPOSITE && w.len() == 6 {
+            comp_ids.insert(w[2], (w[3], w[4], w[5]))
+        }
+    }
+
+    let wg_fallback: [u32; 3] = match wg_builtin_id {
+        .Some(cid) => match comp_ids.lookup(cid) {
+            .Some(triple) => {
+                let (cx, cy, cz) = triple
+                [
+                    const_u32.lookup(cx) ?? 1u32,
+                    const_u32.lookup(cy) ?? 1u32,
+                    const_u32.lookup(cz) ?? 1u32,
+                ]
+            }
+            .None => [1u32, 1u32, 1u32]
+        }
+        .None => [1u32, 1u32, 1u32]
+    }
+    for i in 0u64..entries.len() {
+        let ls = entries[i].local_size
+        if ls[0] == 0u32 && ls[1] == 0u32 && ls[2] == 0u32 {
+            entries[i].local_size = wg_fallback
+        }
+    }
+    entries
+}
+
+/// Find an exact `OpEntryPoint` matching `(raw_entry, stage)` and return its
+/// sanitized MSL entry name together with its compute workgroup size `[x, y, z]`.
+pub fn resolve_exact_spirv_entry(
+    words: [u32],
+    raw_entry: str,
+    stage: u32,
+) -> Option<(str, [u32; 3])> {
+    let .Some(ss) = vk_stage_to_shader_stage(stage) else { return .None }
+    let .Some(model) = shader_stage_to_exec_model(ss) else { return .None }
+    let entries = inspect_spirv_entries(words)
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.exec_model == model && e.name == raw_entry {
+            return .Some((spirv_msl.sanitize_entry_point(raw_entry), e.local_size))
+        }
+    }
+    .None
+}
+
+/// Resolve an incoming translator entry name to the SPIR-V `OpEntryPoint` name.
+///
+/// Checks exact `(name == entry)` first, then falls back to a unique entry whose
+/// `spirv_msl.sanitize_entry_point(name) == entry` (for example `"main"` when
+/// `vulkan_pipeline` requests `"main0"` because MSL forbids entry point `main`).
+priv fn resolve_spirv_entry_for_model(words: [u32], entry: str, model: u32) -> Option<str> {
+    let entries = inspect_spirv_entries(words)
+    for i in 0u64..entries.len() {
+        if entries[i].exec_model == model && entries[i].name == entry {
+            return .Some(entries[i].name.clone())
+        }
+    }
+    let matched: Option<str> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].exec_model == model
+            && spirv_msl.sanitize_entry_point(entries[i].name) == entry
+        {
+            if matched.is_some() {
+                return .None
+            }
+            matched = .Some(entries[i].name.clone())
+        }
+    }
+    matched
+}
+
+priv fn translate_with_binding_map(
+    words: [u32],
+    entry: str,
+    stage: u32,
+    allow_sanitized_lookup: bool,
+    binding_map: [spirv_msl.BindingMapEntry],
+) -> Result<spirv_msl.MslTranslation, str> {
+    if words.is_empty() {
+        return .Err("invalid SPIR-V: empty word stream")
+    }
+    if entry.is_empty() {
+        return .Err("invalid SPIR-V: empty entry point name")
+    }
+    let .Some(expected_stage) = vk_stage_to_shader_stage(stage) else {
+        return .Err("unsupported Vulkan shader stage mask $stage")
+    }
+    let .Some(exec_model) = shader_stage_to_exec_model(expected_stage) else {
+        let sname = expected_stage.as_str()
+        return .Err("unsupported shader stage '$sname' for spirv_msl")
+    }
+    let chosen_entry: str = if allow_sanitized_lookup {
+        match resolve_spirv_entry_for_model(words, entry, exec_model) {
+            .Some(n) => n
+            .None => entry.clone()
+        }
+    } else {
+        entry.clone()
+    }
+    let bmap_vec: Vec<spirv_msl.BindingMapEntry> = Vec.with_capacity(binding_map.len())
+    for i in 0u64..binding_map.len() {
+        bmap_vec.push(binding_map[i])
+    }
+    let opts = spirv_msl.TranslateOptions {
+        entry_point: .Some(chosen_entry)
+        msl_version: DEFAULT_MSL_VERSION
+        flip_vertex_y: false
+        clamp_vertex_depth: false
+        push_constant_buffer_index: vulkan_pipeline.PUSH_CONSTANT_BUFFER_INDEX
+        binding_map: move bmap_vec
+    }
+    let translated = match (try spirv_msl.translate(words, opts)) {
+        .Ok(t) => t
+        .Err(e) => return .Err(format_spirv_msl_error(e))
+    }
+    if translated.stage != expected_stage {
+        let want = expected_stage.as_str()
+        let got = translated.stage.as_str()
+        return .Err("SPIR-V entry point '$entry' stage mismatch: expected $want, got $got")
+    }
+    .Ok(move translated)
+}
+
+/// Translate host-endian SPIR-V `words` for `(entry, stage)` into an
+/// `spirv_msl.MslTranslation` targeting MSL 4.0 with push constants at buffer 30.
+pub fn translate_spirv_words(
+    words: [u32],
+    entry: str,
+    stage: u32,
+) -> Result<spirv_msl.MslTranslation, str> {
+    translate_with_binding_map(words, entry, stage, false, [])
+}
+
+/// `vulkan_pipeline.SpirvTranslator` implementation backed by `spirv_msl.translate`.
+pub layer SpirvMslLayer: vulkan_pipeline.SpirvTranslator {
+    fn translate(words: [u32], entry: str, stage: u32) -> Result<str, str> {
+        match translate_with_binding_map(words, entry, stage, true, []) {
+            .Ok(t) => .Ok(t.msl)
+            .Err(msg) => .Err(msg)
+        }
+    }
+}
+
+/// Internal `SpirvTranslator` layer applying explicit `(set, binding) -> slot`
+/// overrides derived from a `VkPipelineLayout` so sparse descriptor sets align
+/// with `vulkan_resources` argument-table slot assignments.
+priv layer SpirvMslMappedLayer(binding_map: Vec<spirv_msl.BindingMapEntry>): vulkan_pipeline.SpirvTranslator {
+    fn translate(words: [u32], entry: str, stage: u32) -> Result<str, str> {
+        match translate_with_binding_map(words, entry, stage, true, binding_map) {
+            .Ok(t) => .Ok(t.msl)
+            .Err(msg) => .Err(msg)
+        }
+    }
+}
+
+/// Build `spirv_msl.BindingMapEntry` overrides from `layout` in `dev` when the
+/// layout has unambiguous per-class binding slot indices.
+pub fn build_layout_binding_map(
+    dev: vulkan_resources.VulkanDevice,
+    layout: vulkan_types.VkPipelineLayout,
+) -> Vec<spirv_msl.BindingMapEntry> {
+    let .Some(pl) = dev.pipeline_layouts.get_view(layout.raw) else {
+        return []
+    }
+    let out: Vec<spirv_msl.BindingMapEntry> = []
+    let base_buf: u32 = 0
+    let base_tex: u32 = 0
+    let base_smp: u32 = 0
+    for si in 0u64..pl.set_layouts.len() {
+        let .Some(dsl) = dev.set_layouts.get_view(pl.set_layouts[si].raw) else {
+            return []
+        }
+        let set_u32 = si.to_u32()
+        for bi in 0u64..dsl.bindings.len() {
+            let b = dsl.bindings[bi]
+            let dt = b.descriptor_type
+            let is_buf = dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                || dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+            let is_combined = dt == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+            let is_smp = dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER
+            let is_tex = dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                || dt == vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                || dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+            if is_buf {
+                out.push(spirv_msl.BindingMapEntry {
+                    set: set_u32
+                    binding: b.binding
+                    msl_index: std.u32.saturating_add(base_buf, b.buffer_index_base)
+                })
+            } else if is_tex {
+                out.push(spirv_msl.BindingMapEntry {
+                    set: set_u32
+                    binding: b.binding
+                    msl_index: std.u32.saturating_add(base_tex, b.texture_index_base)
+                })
+            } else if is_smp {
+                out.push(spirv_msl.BindingMapEntry {
+                    set: set_u32
+                    binding: b.binding
+                    msl_index: std.u32.saturating_add(base_smp, b.sampler_index_base)
+                })
+            } else if is_combined {
+                let ts = std.u32.saturating_add(base_tex, b.texture_index_base)
+                let ss = std.u32.saturating_add(base_smp, b.sampler_index_base)
+                if ts == ss {
+                    out.push(spirv_msl.BindingMapEntry {
+                        set: set_u32
+                        binding: b.binding
+                        msl_index: ts
+                    })
+                }
+            }
+        }
+        base_buf = std.u32.saturating_add(base_buf, dsl.total_buffers)
+        base_tex = std.u32.saturating_add(base_tex, dsl.total_textures)
+        base_smp = std.u32.saturating_add(base_smp, dsl.total_samplers)
+    }
+    out
+}
+
+/// Compile compute pipelines using `SpirvMslLayer` (or `SpirvMslMappedLayer`
+/// when `binding_map` is non-empty).
+pub fn create_compute_pipelines_with_msl(
+    mut state: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cache: vulkan_types.VkPipelineCache,
+    infos: [vulkan_pipeline.ComputePipelineCreateInfo],
+    move binding_map: Vec<spirv_msl.BindingMapEntry>,
+) -> Vec<vulkan_types.VkPipeline> needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if binding_map.is_empty() {
+        provide { SpirvMslLayer } {
+            vulkan_pipeline.vk_create_compute_pipelines(mut state, dev, cache, infos)?
+        }
+    } else {
+        provide { SpirvMslMappedLayer(binding_map) } {
+            vulkan_pipeline.vk_create_compute_pipelines(mut state, dev, cache, infos)?
+        }
+    }
+}
+
+/// Compile graphics pipelines using `SpirvMslLayer` (or `SpirvMslMappedLayer`
+/// when `binding_map` is non-empty).
+pub fn create_graphics_pipelines_with_msl(
+    mut state: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cache: vulkan_types.VkPipelineCache,
+    infos: [vulkan_pipeline.GraphicsPipelineCreateInfo],
+    move binding_map: Vec<spirv_msl.BindingMapEntry>,
+) -> Vec<vulkan_types.VkPipeline> needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if binding_map.is_empty() {
+        provide { SpirvMslLayer } {
+            vulkan_pipeline.vk_create_graphics_pipelines(mut state, dev, cache, infos)?
+        }
+    } else {
+        provide { SpirvMslMappedLayer(binding_map) } {
+            vulkan_pipeline.vk_create_graphics_pipelines(mut state, dev, cache, infos)?
+        }
+    }
+}

@@ -1,0 +1,578 @@
+/// Public API root for `win32_vulkan`: ABI constants, `Win32SurfaceHook` service,
+/// `VK_KHR_win32_surface` <-> `VK_EXT_metal_surface` extension translation,
+/// `DeviceHandle`, and the owned `VulkanBridgeState` runtime container.
+///
+/// Zero process-global or TLS slots are claimed from `port_guest_mem`.
+/// Zero direct `port_metal4` calls, types, or constants exist in this package.
+namespace win32_vulkan
+
+/// Package contract version for `win32_vulkan`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module name registered in `win32_abi_core.DllRegistry`.
+pub const VULKAN_DLL: str = "vulkan-1.dll"
+
+/// Deterministic non-guest VA base for `vulkan-1.dll` synthetic dispatch thunks.
+pub const DISPATCH_BASE: u64 = 0xFFFF_564B_3100_0000
+
+/// Fixed byte stride between consecutive synthetic dispatch thunk VAs.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Instance-level Vulkan API version reported by `vkEnumerateInstanceVersion` (`1.3.0`).
+pub const VULKAN_INSTANCE_API_VERSION: u32 = vulkan_types.VK_API_VERSION_1_3
+
+/// Default fallback pixel width/height for headless surfaces when `Win32SurfaceHook`
+/// reports `(0, 0)`.
+pub const DEFAULT_HEADLESS_WIDTH: u32 = 1280
+pub const DEFAULT_HEADLESS_HEIGHT: u32 = 720
+
+/// Canonical Khronos extension name constants for Win32 surface translation.
+pub const EXT_KHR_SURFACE: str = "VK_KHR_surface"
+pub const EXT_KHR_WIN32_SURFACE: str = "VK_KHR_win32_surface"
+pub const EXT_EXT_METAL_SURFACE: str = "VK_EXT_metal_surface"
+pub const EXT_KHR_SWAPCHAIN: str = "VK_KHR_swapchain"
+
+/// Specification version advertised for `VK_KHR_win32_surface` (revision 6).
+pub const VK_KHR_WIN32_SURFACE_SPEC_VERSION: u32 = 6
+
+// ---------------------------------------------------------------------------
+// Host windowing hook service (default `.Headless`)
+// ---------------------------------------------------------------------------
+
+/// Optional host hook mapping a Win32 `HWND` to its opaque `CAMetalLayer *`
+/// pointer (`0` when headless) and current client pixel extent `(width, height)`.
+pub service Win32SurfaceHook default Win32SurfaceHook.Headless {
+    /// Return the unretained `CAMetalLayer *` pointer as `u64`, or `0` if headless.
+    fn metal_layer_for_hwnd(hwnd: u64) -> u64
+    /// Return `(width, height)` in pixels for `hwnd`, or `(0, 0)` if headless/unknown.
+    fn window_extent(hwnd: u64) -> (u32, u32)
+}
+
+/// Default headless surface hook (`0` layer pointer, `(0, 0)` extent).
+pub layer Win32SurfaceHook.Headless: Win32SurfaceHook {
+    fn metal_layer_for_hwnd(_hwnd: u64) -> u64 { 0u64 }
+    fn window_extent(_hwnd: u64) -> (u32, u32) { (0u32, 0u32) }
+}
+
+// ---------------------------------------------------------------------------
+// Transparent device handle & Win32 surface extension translation
+// ---------------------------------------------------------------------------
+
+/// Opaque guest-visible logical device handle issued by `VulkanBridgeState`.
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct DeviceHandle {
+    pub raw: u64 = 0
+}
+
+pub fn DeviceHandle.null() -> DeviceHandle { DeviceHandle { raw: 0 } }
+pub fn DeviceHandle.from_raw(raw: u64) -> DeviceHandle { DeviceHandle { raw } }
+pub fn DeviceHandle.is_null(h: DeviceHandle) -> bool { h.raw == 0 }
+
+/// Result of translating Win32 instance extensions for `vulkan_resources.vk_create_instance`.
+@derive(Eq, Show)
+pub struct TranslatedExtensions {
+    pub backend_extensions: Vec<str>
+    pub surface_enabled: bool
+    pub win32_surface_enabled: bool
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Return the instance extensions advertised to Windows guests by `vulkan-1.dll`.
+/// Replaces `VK_EXT_metal_surface` with `VK_KHR_win32_surface` (spec version 6)
+/// and includes only extensions whose entrypoints are wired by `win32_vulkan`.
+pub fn advertised_instance_extensions() -> Vec<vulkan_resources.ExtensionInfo> {
+    let raw = vulkan_resources.vk_enumerate_instance_extension_properties()
+    let out: Vec<vulkan_resources.ExtensionInfo> = Vec.with_capacity(raw.len())
+    let saw_win32 = false
+    for i in 0u64..raw.len() {
+        let e = raw[i]
+        if e.name == EXT_EXT_METAL_SURFACE {
+            if !saw_win32 {
+                out.push(vulkan_resources.ExtensionInfo {
+                    name: EXT_KHR_WIN32_SURFACE.clone()
+                    spec_version: VK_KHR_WIN32_SURFACE_SPEC_VERSION
+                })
+                saw_win32 = true
+            }
+        } else if e.name == "VK_KHR_surface"
+            || e.name == "VK_EXT_swapchain_colorspace"
+            || e.name == "VK_KHR_get_physical_device_properties2"
+            || e.name == "VK_KHR_portability_enumeration"
+        {
+            out.push(vulkan_resources.ExtensionInfo {
+                name: e.name.clone()
+                spec_version: e.spec_version
+            })
+        }
+    }
+    if !saw_win32 {
+        out.push(vulkan_resources.ExtensionInfo {
+            name: EXT_KHR_WIN32_SURFACE.clone()
+            spec_version: VK_KHR_WIN32_SURFACE_SPEC_VERSION
+        })
+    }
+    out
+}
+
+/// Translate guest-requested instance extensions, rewriting `VK_KHR_win32_surface`
+/// to `VK_EXT_metal_surface` (deduplicated) for `vulkan_resources.vk_create_instance`.
+/// Rejects raw `VK_EXT_metal_surface` directly from Windows guests because
+/// `vkCreateMetalSurfaceEXT` is not exported by `vulkan-1.dll`.
+pub fn win32_surface_ext_translate(
+    requested: [str],
+) -> TranslatedExtensions fails { vulkan_types.VkError } {
+    let avail = advertised_instance_extensions()
+    let out: Vec<str> = Vec.with_capacity(requested.len())
+    let surface_en = false
+    let win32_en = false
+    for i in 0u64..requested.len() {
+        let name = requested[i]
+        let ok = for j in 0u64..avail.len() {
+            if avail[j].name == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail vulkan_resources.err_extension_not_present()
+        }
+        if name == EXT_KHR_SURFACE {
+            surface_en = true
+        }
+        if name == EXT_KHR_WIN32_SURFACE {
+            win32_en = true
+            if !str_vec_contains(out, EXT_EXT_METAL_SURFACE) {
+                out.push(EXT_EXT_METAL_SURFACE.clone())
+            }
+        } else if !str_vec_contains(out, name) {
+            out.push(name.clone())
+        }
+    }
+    TranslatedExtensions {
+        backend_extensions: move out
+        surface_enabled: surface_en
+        win32_surface_enabled: win32_en
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned handle-table records
+// ---------------------------------------------------------------------------
+
+/// Backing mode for a bridge-managed `VkSurfaceKHR`.
+@derive(Copy, Eq, Show)
+pub enum SurfaceBacking {
+    /// Headless surface (`metal_layer_for_hwnd` returned `0`).
+    Headless
+    /// Host provided a non-zero `CAMetalLayer *` pointer that has not yet been
+    /// attached to a `vulkan_resources.VkSurfaceKHR` via `bind_backend_surface`.
+    PendingMetalLayer { pub raw_layer: u64 }
+    /// Attached to a live `vulkan_resources` `VK_EXT_metal_surface` `VkSurfaceKHR`.
+    Backend { pub surface: vulkan_types.VkSurfaceKHR, pub raw_layer: u64 }
+}
+
+/// Bridge-owned `VkSurfaceKHR` record.
+@derive(Copy, Eq, Show)
+pub struct BridgeSurface {
+    pub hinstance: u64
+    pub hwnd: u64
+    pub backing: SurfaceBacking
+    pub width: u32
+    pub height: u32
+}
+
+/// Offscreen image-backed headless swapchain used when `VkSurfaceKHR` is `.Headless`.
+pub struct HeadlessSwapchain {
+    pub surface: u64
+    pub format: u32
+    pub extent: vulkan_types.VkExtent2D
+    pub images: Vec<vulkan_types.VkImage>
+    pub memories: Vec<vulkan_types.VkDeviceMemory>
+    pub next_index: u32
+    pub retired: bool
+}
+
+/// Bridge-managed `VkSwapchainKHR` record (either backend-owned or headless offscreen).
+pub enum BridgeSwapchain {
+    Backend(vulkan_types.VkSwapchainKHR)
+    Headless(HeadlessSwapchain)
+}
+
+/// Owned `VkInstance` entry inside `VulkanBridgeState`.
+pub struct InstanceEntry {
+    pub inst: vulkan_resources.VulkanInstance
+    pub surface_enabled: bool
+    pub win32_surface_enabled: bool
+    pub enabled_extensions: Vec<str>
+    pub physical_device_handles: Vec<u64>
+    pub surfaces: vulkan_types.HandleTable<BridgeSurface>
+}
+
+/// Dispatchable `VkPhysicalDevice` -> owning `(instance, backend_pd)` reference.
+@derive(Copy, Eq, Show)
+pub struct PhysicalDeviceRef {
+    pub instance: u64
+    pub backend_pd: vulkan_types.VkPhysicalDevice
+}
+
+/// Owned `VkDevice` entry combining `VulkanDevice`, `VulkanPipelineState`,
+/// its `DeviceHandle`, queue handles, and swapchain table.
+pub struct DeviceEntry {
+    pub handle: DeviceHandle
+    pub instance: u64
+    pub physical_device: u64
+    pub dev: vulkan_resources.VulkanDevice
+    pub pipeline: vulkan_pipeline.VulkanPipelineState
+    pub swapchain_enabled: bool
+    pub enabled_extensions: Vec<str>
+    pub queue_handles: Vec<u64>
+    pub swapchains: vulkan_types.HandleTable<BridgeSwapchain>
+}
+
+/// Dispatchable `VkQueue` -> owning `(device, backend_queue)` reference.
+@derive(Copy, Eq, Show)
+pub struct QueueRef {
+    pub device: u64
+    pub backend_queue: vulkan_types.VkQueue
+}
+
+/// Dispatchable `VkCommandBuffer` -> owning `(device, pool, backend_cb)` reference.
+@derive(Copy, Eq, Show)
+pub struct CommandBufferRef {
+    pub device: u64
+    pub pool: u64
+    pub backend_cb: vulkan_types.VkCommandBuffer
+}
+
+/// Snapshot of live bridge-tracked handle counts.
+@derive(Copy, Default, Eq, Show)
+pub struct BridgeCounts {
+    pub instances: u64 = 0
+    pub physical_devices: u64 = 0
+    pub devices: u64 = 0
+    pub queues: u64 = 0
+    pub command_buffers: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// VulkanBridgeState
+// ---------------------------------------------------------------------------
+
+/// Owned `vulkan-1.dll` Win64 bridge state holding all live instances,
+/// physical devices, logical devices (`VulkanDevice` + `VulkanPipelineState` +
+/// `DeviceHandle`), dispatchable queue/command-buffer indirection tables, and
+/// Win32 surfaces. Call `.destroy()` (idempotent) to release all GPU resources.
+pub struct VulkanBridgeState {
+    pub dispatch_base: u64
+    pub use_singleton_metal_device: bool
+    pub instances: vulkan_types.HandleTable<Option<InstanceEntry>>
+    pub physical_devices: vulkan_types.HandleTable<PhysicalDeviceRef>
+    pub devices: vulkan_types.HandleTable<Option<DeviceEntry>>
+    pub queues: vulkan_types.HandleTable<QueueRef>
+    pub command_buffers: vulkan_types.HandleTable<CommandBufferRef>
+    priv destroyed: bool
+}
+
+/// Create a fresh `VulkanBridgeState` rooted at `DISPATCH_BASE`.
+pub fn VulkanBridgeState.new() -> VulkanBridgeState {
+    VulkanBridgeState.new_at(DISPATCH_BASE)
+}
+
+/// Create a fresh `VulkanBridgeState` rooted at `dispatch_base`.
+pub fn VulkanBridgeState.new_at(dispatch_base: u64) -> VulkanBridgeState {
+    VulkanBridgeState {
+        dispatch_base: dispatch_base
+        use_singleton_metal_device: false
+        instances: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_INSTANCE)
+        physical_devices: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_PHYSICAL_DEVICE)
+        devices: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_DEVICE)
+        queues: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_QUEUE)
+        command_buffers: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_COMMAND_BUFFER)
+        destroyed: false
+    }
+}
+
+/// Return `true` after `VulkanBridgeState.destroy` has been called.
+pub fn VulkanBridgeState.is_destroyed(st: VulkanBridgeState) -> bool {
+    st.destroyed
+}
+
+/// Return counts of currently live dispatchable handles owned by `st`.
+pub fn VulkanBridgeState.live_counts(st: VulkanBridgeState) -> BridgeCounts {
+    BridgeCounts {
+        instances: st.instances.len()
+        physical_devices: st.physical_devices.len()
+        devices: st.devices.len()
+        queues: st.queues.len()
+        command_buffers: st.command_buffers.len()
+    }
+}
+
+/// Temporarily remove the `InstanceEntry` at `inst_raw` for effectful mutation
+/// without bumping its generational handle. Pair with `checkin_instance`.
+pub fn checkout_instance(
+    mut st: VulkanBridgeState,
+    inst_raw: u64,
+) -> InstanceEntry fails { vulkan_types.VkError } {
+    if st.destroyed {
+        fail .InvalidHandle
+    }
+    match st.instances.replace(inst_raw, .None) {
+        .Some(.Some(ie)) => ie
+        _ => fail .InvalidHandle
+    }
+}
+
+/// Return a previously checked-out `InstanceEntry` to `inst_raw`.
+pub fn checkin_instance(
+    mut st: VulkanBridgeState,
+    inst_raw: u64,
+    move ie: InstanceEntry,
+) {
+    let _ = st.instances.replace(inst_raw, .Some(move ie))
+}
+
+/// Temporarily remove the `DeviceEntry` at `dev_raw` for effectful mutation
+/// without bumping its generational handle. Pair with `checkin_device`.
+pub fn checkout_device(
+    mut st: VulkanBridgeState,
+    dev_raw: u64,
+) -> DeviceEntry fails { vulkan_types.VkError } {
+    if st.destroyed {
+        fail .InvalidHandle
+    }
+    match st.devices.replace(dev_raw, .None) {
+        .Some(.Some(de)) => de
+        _ => fail .InvalidHandle
+    }
+}
+
+/// Return a previously checked-out `DeviceEntry` to `dev_raw`.
+pub fn checkin_device(
+    mut st: VulkanBridgeState,
+    dev_raw: u64,
+    move de: DeviceEntry,
+) {
+    let _ = st.devices.replace(dev_raw, .Some(move de))
+}
+
+/// Return all currently live `DeviceHandle`s.
+pub fn VulkanBridgeState.device_handles(st: VulkanBridgeState) -> Vec<DeviceHandle> {
+    let raw = st.devices.handles()
+    let out: Vec<DeviceHandle> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(DeviceHandle { raw: raw[i] })
+    }
+    out
+}
+
+/// Inspect the opaque `CAMetalLayer *` `u64` pointer recorded for `(instance, surface)`.
+/// Returns `.None` if either handle is invalid/stale, or `.Some(0)` if headless.
+pub fn VulkanBridgeState.surface_metal_layer(
+    st: VulkanBridgeState,
+    instance: u64,
+    surface: u64,
+) -> Option<u64> {
+    let .Some(.Some(ie)) = st.instances.get_view(instance) else { return .None }
+    let .Some(bs) = ie.surfaces.get_view(surface) else { return .None }
+    match bs.backing {
+        .Headless => .Some(0u64)
+        .PendingMetalLayer { raw_layer } => .Some(raw_layer)
+        .Backend { raw_layer, .. } => .Some(raw_layer)
+    }
+}
+
+/// Return `true` iff `(instance, surface)` is currently a headless surface.
+pub fn VulkanBridgeState.surface_is_headless(
+    st: VulkanBridgeState,
+    instance: u64,
+    surface: u64,
+) -> bool {
+    let .Some(.Some(ie)) = st.instances.get_view(instance) else { return false }
+    let .Some(bs) = ie.surfaces.get_view(surface) else { return false }
+    bs.backing is .Headless
+}
+
+/// Attach a backend-created `vulkan_resources.VkSurfaceKHR` (created by a host
+/// holding a `CAMetalLayer`) to an existing bridge surface. Keeps `win32_vulkan`
+/// completely free of `port_metal4` types and calls.
+pub fn VulkanBridgeState.bind_backend_surface(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    surface: u64,
+    backend_surface: vulkan_types.VkSurfaceKHR,
+) -> bool {
+    if backend_surface.raw == vulkan_types.VK_NULL_HANDLE {
+        return false
+    }
+    st.instances.with_mut(instance) { mut slot =>
+        match std.mem.replace(mut slot, Option.None) {
+            .Some(ie) => {
+                let ok = ie.surfaces.with_mut(surface) { mut bs =>
+                    let raw_layer = match bs.backing {
+                        .PendingMetalLayer { raw_layer } => raw_layer
+                        .Backend { raw_layer, .. } => raw_layer
+                        .Headless => 0u64
+                    }
+                    bs.backing = .Backend { surface: backend_surface, raw_layer: raw_layer }
+                    true
+                } ?? false
+                slot = .Some(move ie)
+                ok
+            }
+            .None => false
+        }
+    } ?? false
+}
+
+/// Run a caller-supplied closure with mutable access to the underlying
+/// `vulkan_resources.VulkanInstance` (for example, to attach a `CAMetalLayer`
+/// surface without coupling `win32_vulkan` to `port_metal4`).
+pub fn VulkanBridgeState.with_instance_mut<R>(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    f: (mut vulkan_resources.VulkanInstance) -> R from { f },
+) -> Option<R> {
+    st.instances.with_mut(instance) { mut slot =>
+        match std.mem.replace(mut slot, Option.None) {
+            .Some(ie) => {
+                let res = f(mut ie.inst)
+                slot = .Some(move ie)
+                Option.Some(res)
+            }
+            .None => Option.None
+        }
+    } ?? Option.None
+}
+
+/// Return the normalized surface extent for `(hwnd, fallback_w, fallback_h)`.
+pub fn resolve_surface_extent(
+    hwnd: u64,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> vulkan_types.VkExtent2D needs { Win32SurfaceHook } {
+    let (hw, hh) = Win32SurfaceHook.window_extent(hwnd)
+    if hw > 0u32 && hh > 0u32 {
+        return vulkan_types.VkExtent2D { width: hw, height: hh }
+    }
+    let w = if fallback_w > 0u32 { fallback_w } else { DEFAULT_HEADLESS_WIDTH }
+    let h = if fallback_h > 0u32 { fallback_h } else { DEFAULT_HEADLESS_HEIGHT }
+    vulkan_types.VkExtent2D { width: w, height: h }
+}
+
+/// Release a `HeadlessSwapchain`'s images and backing memory on `dev`.
+pub fn release_headless_swapchain(
+    mut dev: vulkan_resources.VulkanDevice,
+    move hs: HeadlessSwapchain,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..hs.images.len() {
+        let _ = (try vulkan_resources.vk_destroy_image(mut dev, hs.images[i])).ok()
+    }
+    for i in 0u64..hs.memories.len() {
+        let _ = (try vulkan_resources.vk_free_memory(mut dev, hs.memories[i])).ok()
+    }
+}
+
+/// Destroy one `DeviceEntry` and purge its queues and command buffers from `st`.
+pub fn destroy_device_handle(
+    mut st: VulkanBridgeState,
+    dev_raw: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if dev_raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let .Some(.Some(entry)) = st.devices.remove(dev_raw) else {
+        return
+    }
+    for i in 0u64..entry.queue_handles.len() {
+        let _ = st.queues.remove(entry.queue_handles[i])
+    }
+    let all_cbs = st.command_buffers.handles()
+    for i in 0u64..all_cbs.len() {
+        let belongs = match st.command_buffers.get_view(all_cbs[i]) {
+            .Some(r) => r.device == dev_raw
+            .None => false
+        }
+        if belongs {
+            let _ = st.command_buffers.remove(all_cbs[i])
+        }
+    }
+    let _ = (try vulkan_resources.vk_device_wait_idle(mut entry.dev)).ok()
+    let sc_hs = entry.swapchains.handles()
+    for i in 0u64..sc_hs.len() {
+        if entry.swapchains.remove(sc_hs[i]) is .Some(sc) {
+            match move sc {
+                .Backend(bsc) => {
+                    let _ = (try vulkan_resources.vk_destroy_swapchain_khr(mut entry.dev, bsc)).ok()
+                }
+                .Headless(hs) => release_headless_swapchain(mut entry.dev, move hs)
+            }
+        }
+    }
+    // `VulkanPipelineState.destroy` must run strictly before `VulkanDevice.destroy`.
+    entry.pipeline.destroy()
+    entry.dev.destroy()
+}
+
+/// Destroy one `InstanceEntry` (plus any orphaned child devices) and purge its
+/// physical devices from `st`.
+pub fn destroy_instance_handle(
+    mut st: VulkanBridgeState,
+    inst_raw: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if inst_raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    if !st.instances.contains(inst_raw) {
+        return
+    }
+    let dev_hs = st.devices.handles()
+    for i in 0u64..dev_hs.len() {
+        let child = match st.devices.get_view(dev_hs[i]) {
+            .Some(.Some(de)) => de.instance == inst_raw
+            _ => false
+        }
+        if child {
+            destroy_device_handle(mut st, dev_hs[i])
+        }
+    }
+    let .Some(.Some(ie)) = st.instances.remove(inst_raw) else {
+        return
+    }
+    for i in 0u64..ie.physical_device_handles.len() {
+        let _ = st.physical_devices.remove(ie.physical_device_handles[i])
+    }
+    ie.surfaces.clear()
+    ie.inst.destroy()
+}
+
+/// Idempotently destroy every live logical device, surface, and instance owned by `st`.
+pub fn VulkanBridgeState.destroy(
+    mut st: VulkanBridgeState,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    let dev_hs = st.devices.handles()
+    for i in 0u64..dev_hs.len() {
+        destroy_device_handle(mut st, dev_hs[i])
+    }
+    let inst_hs = st.instances.handles()
+    for i in 0u64..inst_hs.len() {
+        destroy_instance_handle(mut st, inst_hs[i])
+    }
+    st.command_buffers.clear()
+    st.queues.clear()
+    st.physical_devices.clear()
+}

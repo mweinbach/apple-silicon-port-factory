@@ -1,0 +1,814 @@
+/// Command-recording (`vkCmd*`) Win64 ABI adapters over `vulkan_pipeline`.
+/// Every guest pointer is read via overflow-checked `port_guest_mem` helpers.
+namespace win32_vulkan
+
+priv fn resolve_cb(
+    st: VulkanBridgeState,
+    cb_raw: u64,
+) -> CommandBufferRef fails { vulkan_types.VkError } {
+    st.command_buffers.get_checked_view(cb_raw)?.to_owned()
+}
+
+pub fn api_cmd_begin_render_pass(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    p_info: u64,
+    contents: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)?
+        reject_deferred_pnext(pn)?
+        let rp_raw = port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        let fb_raw = port_guest_mem.GuestMemSys.rd_u64(p_info + 24u64)
+        let area = rd_rect2d(p_info + 32u64)
+        let cv_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 48u64)
+        let p_cvs = port_guest_mem.GuestMemSys.rd_u64(p_info + 56u64)
+        check_guest_array(p_cvs, cv_cnt.to_u64(), 16u64)?
+
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let cvs: Vec<vulkan_pipeline.ClearValue> = Vec.with_capacity(cv_cnt.to_u64())
+            let att_fmts: Vec<u32> = match de.pipeline.render_passes.get_view(rp_raw) {
+                .Some(rp) => {
+                    let out: Vec<u32> = Vec.with_capacity(rp.attachments.len())
+                    for i in 0u64..rp.attachments.len() { out.push(rp.attachments[i].format) }
+                    out
+                }
+                .None => []
+            }
+            for i in 0u64..cv_cnt.to_u64() {
+                let fmt = if i < att_fmts.len() { att_fmts[i] } else { vulkan_types.VK_FORMAT_UNDEFINED }
+                cvs.push(rd_clear_value_for_format(p_cvs + i * 16u64, fmt))
+            }
+            vulkan_pipeline.vk_cmd_begin_render_pass(
+                mut de.pipeline, de.dev, cref.backend_cb,
+                vulkan_pipeline.RenderPassBeginInfo {
+                    render_pass: vulkan_types.VkRenderPass { raw: rp_raw }
+                    framebuffer: vulkan_types.VkFramebuffer { raw: fb_raw }
+                    render_area: area
+                    clear_values: move cvs
+                },
+                contents,
+            )?
+        }
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_next_subpass(mut st: VulkanBridgeState, cb_raw: u64, contents: u32) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_next_subpass(mut de.pipeline, cref.backend_cb, contents)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_end_render_pass(mut st: VulkanBridgeState, cb_raw: u64) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_end_render_pass(mut de.pipeline, cref.backend_cb)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+priv fn rd_rendering_attachment(
+    dev: vulkan_resources.VulkanDevice,
+    va: u64,
+    is_depth_stencil: bool,
+) -> vulkan_pipeline.RenderingAttachmentInfo needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let pn = check_struct_header(va, 72u64, vulkan_types.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO)?
+    reject_deferred_pnext(pn)?
+    let view_raw = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+    let fmt = match dev.image_views.get_view(view_raw) {
+        .Some(iv) => iv.format
+        .None => if is_depth_stencil { vulkan_types.VK_FORMAT_D32_SFLOAT } else { vulkan_types.VK_FORMAT_UNDEFINED }
+    }
+    let cv = if is_depth_stencil {
+        vulkan_pipeline.ClearValue.DepthStencil {
+            depth: port_guest_mem.GuestMemSys.rd_f32(va + 52u64)
+            stencil: port_guest_mem.GuestMemSys.rd_u32(va + 56u64)
+        }
+    } else {
+        rd_clear_value_for_format(va + 52u64, fmt)
+    }
+    vulkan_pipeline.RenderingAttachmentInfo {
+        image_view: vulkan_types.VkImageView { raw: view_raw }
+        image_layout: port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+        resolve_mode: port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+        resolve_image_view: vulkan_types.VkImageView { raw: port_guest_mem.GuestMemSys.rd_u64(va + 32u64) }
+        resolve_image_layout: port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
+        load_op: port_guest_mem.GuestMemSys.rd_u32(va + 44u64)
+        store_op: port_guest_mem.GuestMemSys.rd_u32(va + 48u64)
+        clear_value: cv
+    }
+}
+
+pub fn api_cmd_begin_rendering(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    p_info: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_info, 72u64, vulkan_types.VK_STRUCTURE_TYPE_RENDERING_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let area = rd_rect2d(p_info + 20u64)
+        let layer_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 36u64)
+        let view_mask = port_guest_mem.GuestMemSys.rd_u32(p_info + 40u64)
+        let col_cnt = port_guest_mem.GuestMemSys.rd_u32(p_info + 44u64)
+        let p_cols = port_guest_mem.GuestMemSys.rd_u64(p_info + 48u64)
+        let p_depth = port_guest_mem.GuestMemSys.rd_u64(p_info + 56u64)
+        let p_stencil = port_guest_mem.GuestMemSys.rd_u64(p_info + 64u64)
+        check_guest_array(p_cols, col_cnt.to_u64(), 72u64)?
+
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let cols: Vec<vulkan_pipeline.RenderingAttachmentInfo> = Vec.with_capacity(col_cnt.to_u64())
+            for i in 0u64..col_cnt.to_u64() {
+                cols.push(rd_rendering_attachment(de.dev, p_cols + i * 72u64, false)?)
+            }
+            let d_opt: Option<vulkan_pipeline.RenderingAttachmentInfo> = if p_depth != 0u64 { .Some(rd_rendering_attachment(de.dev, p_depth, true)?) } else { .None }
+            let s_opt: Option<vulkan_pipeline.RenderingAttachmentInfo> = if p_stencil != 0u64 { .Some(rd_rendering_attachment(de.dev, p_stencil, true)?) } else { .None }
+            vulkan_pipeline.vk_cmd_begin_rendering(
+                mut de.pipeline, de.dev, cref.backend_cb,
+                vulkan_pipeline.RenderingInfo {
+                    flags: flags
+                    render_area: area
+                    layer_count: layer_cnt
+                    view_mask: view_mask
+                    color_attachments: move cols
+                    depth_attachment: d_opt
+                    stencil_attachment: s_opt
+                },
+            )?
+        }
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_end_rendering(mut st: VulkanBridgeState, cb_raw: u64) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_end_rendering(mut de.pipeline, cref.backend_cb)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_bind_pipeline(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    bind_point: u32,
+    pipeline: u64,
+) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_bind_pipeline(
+            mut de.pipeline, cref.backend_cb, bind_point, vulkan_types.VkPipeline { raw: pipeline },
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_bind_descriptor_sets(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    bind_point: u32,
+    layout: u64,
+    first_set: u32,
+    set_count: u32,
+    p_sets: u64,
+    dyn_count: u32,
+    p_dyn_offsets: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let raw_sets = rd_u64_array(p_sets, set_count)?
+        let sets: Vec<vulkan_types.VkDescriptorSet> = Vec.with_capacity(raw_sets.len())
+        for i in 0u64..raw_sets.len() { sets.push(vulkan_types.VkDescriptorSet { raw: raw_sets[i] }) }
+        let dyns = rd_u32_array(p_dyn_offsets, dyn_count)?
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_bind_descriptor_sets(
+            mut de.pipeline, de.dev, cref.backend_cb, bind_point,
+            vulkan_types.VkPipelineLayout { raw: layout }, first_set, sets, dyns,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_push_constants(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    layout: u64,
+    stage_flags: u32,
+    offset: u32,
+    size: u32,
+    p_values: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if size == 0u32 || size > vulkan_pipeline.MAX_PUSH_CONSTANTS_SIZE || (size & 3u32) != 0u32 {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let data = rd_bytes_checked(p_values, size.to_u64())?
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_push_constants(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkPipelineLayout { raw: layout }, stage_flags, offset, data.view_of(),
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_bind_vertex_buffers(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    first_binding: u32,
+    binding_count: u32,
+    p_buffers: u64,
+    p_offsets: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let raw_bufs = rd_u64_array(p_buffers, binding_count)?
+        let offs = rd_u64_array(p_offsets, binding_count)?
+        let bufs: Vec<vulkan_types.VkBuffer> = Vec.with_capacity(raw_bufs.len())
+        for i in 0u64..raw_bufs.len() { bufs.push(vulkan_types.VkBuffer { raw: raw_bufs[i] }) }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_bind_vertex_buffers(
+            mut de.pipeline, de.dev, cref.backend_cb, first_binding, bufs, offs,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_bind_index_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    buffer: u64,
+    offset: u64,
+    index_type: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_bind_index_buffer(
+            mut de.pipeline, de.dev, cref.backend_cb, vulkan_types.VkBuffer { raw: buffer }, offset, index_type,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_set_viewport(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    first_viewport: u32,
+    viewport_count: u32,
+    p_viewports: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        check_guest_array(p_viewports, viewport_count.to_u64(), 24u64)?
+        let vps: Vec<vulkan_types.VkViewport> = Vec.with_capacity(viewport_count.to_u64())
+        for i in 0u64..viewport_count.to_u64() { vps.push(rd_viewport(p_viewports + i * 24u64)) }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_set_viewport(mut de.pipeline, cref.backend_cb, first_viewport, vps)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_set_scissor(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    first_scissor: u32,
+    scissor_count: u32,
+    p_scissors: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        check_guest_array(p_scissors, scissor_count.to_u64(), 16u64)?
+        let scs: Vec<vulkan_types.VkRect2D> = Vec.with_capacity(scissor_count.to_u64())
+        for i in 0u64..scissor_count.to_u64() { scs.push(rd_rect2d(p_scissors + i * 16u64)) }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_set_scissor(mut de.pipeline, cref.backend_cb, first_scissor, scs)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_set_blend_constants(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    p_constants: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if !guest_range_ok(p_constants, 16u64) { fail vulkan_types.VkError.InvalidArgument }
+        let c: [f32; 4] = [
+            port_guest_mem.GuestMemSys.rd_f32(p_constants),
+            port_guest_mem.GuestMemSys.rd_f32(p_constants + 4u64),
+            port_guest_mem.GuestMemSys.rd_f32(p_constants + 8u64),
+            port_guest_mem.GuestMemSys.rd_f32(p_constants + 12u64),
+        ]
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_set_blend_constants(mut de.pipeline, cref.backend_cb, c)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_set_stencil_reference(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    face_mask: u32,
+    reference: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_set_stencil_reference(mut de.pipeline, cref.backend_cb, face_mask, reference)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_set_cull_mode(mut st: VulkanBridgeState, cb_raw: u64, cull_mode: u32) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_set_cull_mode(mut de.pipeline, cref.backend_cb, cull_mode)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_set_front_face(mut st: VulkanBridgeState, cb_raw: u64, front_face: u32) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_set_front_face(mut de.pipeline, cref.backend_cb, front_face)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_set_primitive_topology(mut st: VulkanBridgeState, cb_raw: u64, topology: u32) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_set_primitive_topology(mut de.pipeline, cref.backend_cb, topology)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_draw(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_draw(
+            mut de.pipeline, cref.backend_cb, vertex_count, instance_count, first_vertex, first_instance,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_draw_indexed(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_draw_indexed(
+            mut de.pipeline, cref.backend_cb, index_count, instance_count, first_index, vertex_offset, first_instance,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_dispatch(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_dispatch(mut de.pipeline, cref.backend_cb, gx, gy, gz)
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_copy_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    src_buf: u64,
+    dst_buf: u64,
+    region_count: u32,
+    p_regions: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let n = region_count.to_u64()
+        check_guest_array(p_regions, n, 24u64)?
+        let regs: Vec<vulkan_types.VkBufferCopy> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_regions + i * 24u64
+            regs.push(vulkan_types.VkBufferCopy {
+                src_offset: port_guest_mem.GuestMemSys.rd_u64(va)
+                dst_offset: port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+                size: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            })
+        }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_copy_buffer(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkBuffer { raw: src_buf }, vulkan_types.VkBuffer { raw: dst_buf }, regs,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+priv fn rd_buf_img_copies(
+    count: u32,
+    addr: u64,
+) -> Vec<vulkan_types.VkBufferImageCopy> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let n = count.to_u64()
+    check_guest_array(addr, n, 56u64)?
+    let out: Vec<vulkan_types.VkBufferImageCopy> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let va = addr + i * 56u64
+        out.push(vulkan_types.VkBufferImageCopy {
+            buffer_offset: port_guest_mem.GuestMemSys.rd_u64(va)
+            buffer_row_length: port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+            buffer_image_height: port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+            image_subresource: rd_subresource_layers(va + 16u64)
+            image_offset: rd_offset3d(va + 32u64)
+            image_extent: rd_extent3d(va + 44u64)
+        })
+    }
+    out
+}
+
+pub fn api_cmd_copy_buffer_to_image(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    src_buf: u64,
+    dst_img: u64,
+    dst_layout: u32,
+    region_count: u32,
+    p_regions: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let regs = rd_buf_img_copies(region_count, p_regions)?
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_copy_buffer_to_image(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkBuffer { raw: src_buf }, vulkan_types.VkImage { raw: dst_img }, dst_layout, regs,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_copy_image_to_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    src_img: u64,
+    src_layout: u32,
+    dst_buf: u64,
+    region_count: u32,
+    p_regions: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let regs = rd_buf_img_copies(region_count, p_regions)?
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_copy_image_to_buffer(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkImage { raw: src_img }, src_layout, vulkan_types.VkBuffer { raw: dst_buf }, regs,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_copy_image(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    src_img: u64,
+    src_layout: u32,
+    dst_img: u64,
+    dst_layout: u32,
+    region_count: u32,
+    p_regions: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let n = region_count.to_u64()
+        check_guest_array(p_regions, n, 68u64)?
+        let regs: Vec<vulkan_types.VkImageCopy> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_regions + i * 68u64
+            regs.push(vulkan_types.VkImageCopy {
+                src_subresource: rd_subresource_layers(va)
+                src_offset: rd_offset3d(va + 16u64)
+                dst_subresource: rd_subresource_layers(va + 28u64)
+                dst_offset: rd_offset3d(va + 44u64)
+                extent: rd_extent3d(va + 56u64)
+            })
+        }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_copy_image(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkImage { raw: src_img }, src_layout,
+            vulkan_types.VkImage { raw: dst_img }, dst_layout, regs,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_fill_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    dst_buf: u64,
+    dst_offset: u64,
+    size: u64,
+    data: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_fill_buffer(
+            mut de.pipeline, de.dev, cref.backend_cb, vulkan_types.VkBuffer { raw: dst_buf }, dst_offset, size, data,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_update_buffer(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    dst_buf: u64,
+    dst_offset: u64,
+    data_size: u64,
+    p_data: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if data_size == 0u64 || data_size > vulkan_pipeline.MAX_UPDATE_BUFFER_SIZE || (data_size & 3u64) != 0u64 {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let data = rd_bytes_checked(p_data, data_size)?
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_update_buffer(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkBuffer { raw: dst_buf }, dst_offset, data.view_of(),
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_clear_color_image(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    image: u64,
+    image_layout: u32,
+    p_color: u64,
+    range_count: u32,
+    p_ranges: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if !guest_range_ok(p_color, 16u64) { fail vulkan_types.VkError.InvalidArgument }
+        let n = range_count.to_u64()
+        check_guest_array(p_ranges, n, 20u64)?
+        let ranges: Vec<vulkan_types.VkImageSubresourceRange> = Vec.with_capacity(n)
+        for i in 0u64..n { ranges.push(rd_subresource_range(p_ranges + i * 20u64)) }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let fmt = match de.dev.images.get_view(image) {
+                .Some(im) => im.format
+                .None => vulkan_types.VK_FORMAT_UNDEFINED
+            }
+            let color = rd_clear_color_for_format(p_color, fmt)
+            vulkan_pipeline.vk_cmd_clear_color_image(
+                mut de.pipeline, de.dev, cref.backend_cb,
+                vulkan_types.VkImage { raw: image }, image_layout, color, ranges,
+            )?
+        }
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_clear_depth_stencil_image(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    image: u64,
+    image_layout: u32,
+    p_ds: u64,
+    range_count: u32,
+    p_ranges: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if !guest_range_ok(p_ds, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        let ds = vulkan_types.VkClearDepthStencilValue {
+            depth: port_guest_mem.GuestMemSys.rd_f32(p_ds)
+            stencil: port_guest_mem.GuestMemSys.rd_u32(p_ds + 4u64)
+        }
+        let n = range_count.to_u64()
+        check_guest_array(p_ranges, n, 20u64)?
+        let ranges: Vec<vulkan_types.VkImageSubresourceRange> = Vec.with_capacity(n)
+        for i in 0u64..n { ranges.push(rd_subresource_range(p_ranges + i * 20u64)) }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_clear_depth_stencil_image(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkImage { raw: image }, image_layout, ds, ranges,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_blit_image(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    src_img: u64,
+    src_layout: u32,
+    dst_img: u64,
+    dst_layout: u32,
+    region_count: u32,
+    p_regions: u64,
+    filter: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let n = region_count.to_u64()
+        check_guest_array(p_regions, n, 80u64)?
+        let regs: Vec<vulkan_types.VkImageBlit> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let va = p_regions + i * 80u64
+            regs.push(vulkan_types.VkImageBlit {
+                src_subresource: rd_subresource_layers(va)
+                src_offsets: [rd_offset3d(va + 16u64), rd_offset3d(va + 28u64)]
+                dst_subresource: rd_subresource_layers(va + 40u64)
+                dst_offsets: [rd_offset3d(va + 56u64), rd_offset3d(va + 68u64)]
+            })
+        }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_blit_image(
+            mut de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkImage { raw: src_img }, src_layout,
+            vulkan_types.VkImage { raw: dst_img }, dst_layout, regs, filter,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_pipeline_barrier(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    src_stage_mask: u32,
+    dst_stage_mask: u32,
+    dependency_flags: u32,
+    mem_cnt: u32,
+    p_mem: u64,
+    buf_cnt: u32,
+    p_buf: u64,
+    img_cnt: u32,
+    p_img: u64,
+) {
+    let _ = (try {
+        check_guest_array(p_mem, mem_cnt.to_u64(), 24u64)?
+        check_guest_array(p_buf, buf_cnt.to_u64(), 56u64)?
+        check_guest_array(p_img, img_cnt.to_u64(), 72u64)?
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_pipeline_barrier(
+            mut de.pipeline, cref.backend_cb, src_stage_mask, dst_stage_mask, dependency_flags,
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+pub fn api_cmd_pipeline_barrier2(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    p_dep_info: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_dep_info, 64u64, STYPE_DEPENDENCY_INFO)?
+        reject_deferred_pnext(pn)?
+        let dep_flags = port_guest_mem.GuestMemSys.rd_u32(p_dep_info + 16u64)
+        let mc = port_guest_mem.GuestMemSys.rd_u32(p_dep_info + 20u64)
+        let pm = port_guest_mem.GuestMemSys.rd_u64(p_dep_info + 24u64)
+        let bc = port_guest_mem.GuestMemSys.rd_u32(p_dep_info + 32u64)
+        let pb = port_guest_mem.GuestMemSys.rd_u64(p_dep_info + 40u64)
+        let ic = port_guest_mem.GuestMemSys.rd_u32(p_dep_info + 48u64)
+        let pi = port_guest_mem.GuestMemSys.rd_u64(p_dep_info + 56u64)
+
+        check_guest_array(pm, mc.to_u64(), 48u64)?
+        let mbs: Vec<vulkan_pipeline.MemoryBarrier2> = Vec.with_capacity(mc.to_u64())
+        for i in 0u64..mc.to_u64() {
+            let va = pm + i * 48u64
+            let _ = check_struct_header(va, 48u64, STYPE_MEMORY_BARRIER_2)?
+            mbs.push(vulkan_pipeline.MemoryBarrier2 {
+                src_stage_mask: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+                src_access_mask: port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+                dst_stage_mask: port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+                dst_access_mask: port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+            })
+        }
+        check_guest_array(pb, bc.to_u64(), 80u64)?
+        let bbs: Vec<vulkan_pipeline.BufferMemoryBarrier2> = Vec.with_capacity(bc.to_u64())
+        for i in 0u64..bc.to_u64() {
+            let va = pb + i * 80u64
+            let _ = check_struct_header(va, 80u64, STYPE_BUFFER_MEMORY_BARRIER_2)?
+            bbs.push(vulkan_pipeline.BufferMemoryBarrier2 {
+                src_stage_mask: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+                src_access_mask: port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+                dst_stage_mask: port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+                dst_access_mask: port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+                src_queue_family_index: port_guest_mem.GuestMemSys.rd_u32(va + 48u64)
+                dst_queue_family_index: port_guest_mem.GuestMemSys.rd_u32(va + 52u64)
+                buffer: vulkan_types.VkBuffer { raw: port_guest_mem.GuestMemSys.rd_u64(va + 56u64) }
+                offset: port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
+                size: port_guest_mem.GuestMemSys.rd_u64(va + 72u64)
+            })
+        }
+        check_guest_array(pi, ic.to_u64(), 96u64)?
+        let ibs: Vec<vulkan_pipeline.ImageMemoryBarrier2> = Vec.with_capacity(ic.to_u64())
+        for i in 0u64..ic.to_u64() {
+            let va = pi + i * 96u64
+            let _ = check_struct_header(va, 96u64, STYPE_IMAGE_MEMORY_BARRIER_2)?
+            ibs.push(vulkan_pipeline.ImageMemoryBarrier2 {
+                src_stage_mask: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+                src_access_mask: port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+                dst_stage_mask: port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+                dst_access_mask: port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+                old_layout: port_guest_mem.GuestMemSys.rd_u32(va + 48u64)
+                new_layout: port_guest_mem.GuestMemSys.rd_u32(va + 52u64)
+                src_queue_family_index: port_guest_mem.GuestMemSys.rd_u32(va + 56u64)
+                dst_queue_family_index: port_guest_mem.GuestMemSys.rd_u32(va + 60u64)
+                image: vulkan_types.VkImage { raw: port_guest_mem.GuestMemSys.rd_u64(va + 64u64) }
+                subresource_range: rd_subresource_range(va + 72u64)
+            })
+        }
+        let cref = resolve_cb(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_pipeline.vk_cmd_pipeline_barrier2(
+            mut de.pipeline, cref.backend_cb,
+            vulkan_pipeline.DependencyInfo {
+                dependency_flags: dep_flags
+                memory_barriers: move mbs
+                buffer_barriers: move bbs
+                image_barriers: move ibs
+            },
+        )
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}

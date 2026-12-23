@@ -1,0 +1,937 @@
+/// Global and instance-level Vulkan 1.0-1.3 Win64 ABI adapters, including
+/// `VK_KHR_win32_surface` <-> `VK_EXT_metal_surface` translation, physical-device
+/// queries, surface queries, and logical device creation/destruction/wait-idle.
+namespace win32_vulkan
+
+priv fn ok_or_vk(res: Result<i32, vulkan_types.VkError>) -> i32 {
+    match res {
+        .Ok(code) => code
+        .Err(e) => e.to_vk_result()
+    }
+}
+
+priv fn resolve_pd(
+    st: VulkanBridgeState,
+    pd_raw: u64,
+) -> PhysicalDeviceRef fails { vulkan_types.VkError } {
+    st.physical_devices.get_checked_view(pd_raw)?.to_owned()
+}
+
+/// Default headless surface formats matching `vulkan_resources`.
+pub fn default_surface_formats() -> Vec<vulkan_types.VkSurfaceFormatKHR> {
+    [
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_B8G8R8A8_UNORM
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_B8G8R8A8_SRGB
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_R16G16B16A16_SFLOAT
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_R16G16B16A16_SFLOAT
+            color_space: vulkan_resources.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_R16G16B16A16_SFLOAT
+            color_space: vulkan_resources.VK_COLOR_SPACE_HDR10_ST2084_EXT
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_A2R10G10B10_UNORM_PACK32
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_A2R10G10B10_UNORM_PACK32
+            color_space: vulkan_resources.VK_COLOR_SPACE_HDR10_ST2084_EXT
+        }
+    ]
+}
+
+/// Default headless surface present modes matching `vulkan_resources`.
+pub fn default_present_modes() -> Vec<u32> {
+    [
+        vulkan_types.VK_PRESENT_MODE_FIFO_KHR
+        vulkan_types.VK_PRESENT_MODE_MAILBOX_KHR
+        vulkan_types.VK_PRESENT_MODE_IMMEDIATE_KHR
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Global commands
+// ---------------------------------------------------------------------------
+
+/// `vkEnumerateInstanceVersion(uint32_t* pApiVersion)` -> `1.3.0`.
+pub fn api_enumerate_instance_version(
+    p_api_version: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        wr_u32_checked(p_api_version, VULKAN_INSTANCE_API_VERSION)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+/// `vkEnumerateInstanceExtensionProperties(pLayerName, pPropertyCount, pProperties)`.
+pub fn api_enumerate_instance_extension_properties(
+    p_layer_name: u64,
+    p_property_count: u64,
+    p_properties: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        check_empty_layer_name(p_layer_name)?
+        let exts = advertised_instance_extensions()
+        let (to_write, status) = write_two_call_header(p_property_count, p_properties, exts.len(), 260u64)?
+        for i in 0u64..to_write {
+            write_extension_properties(p_properties + i * 260u64, exts[i])?
+        }
+        status
+    })
+}
+
+/// `vkEnumerateInstanceLayerProperties(pPropertyCount, pProperties)` (honestly 0 layers).
+pub fn api_enumerate_instance_layer_properties(
+    p_property_count: u64,
+    p_properties: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        let (_, status) = write_two_call_header(p_property_count, p_properties, 0u64, 520u64)?
+        status
+    })
+}
+
+/// `vkCreateInstance(pCreateInfo, pAllocator, pInstance)`.
+/// Rewrites `VK_KHR_win32_surface` -> `VK_EXT_metal_surface` before calling
+/// `vulkan_resources.vk_create_instance`.
+pub fn api_create_instance(
+    mut st: VulkanBridgeState,
+    p_create_info: u64,
+    _p_allocator: u64,
+    p_instance: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        if st.is_destroyed() || !guest_range_ok(p_instance, 8u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let p_next = check_struct_header(p_create_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)?
+        reject_deferred_pnext(p_next)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_create_info + 16u64)
+        let layer_count = port_guest_mem.GuestMemSys.rd_u32(p_create_info + 32u64)
+        let pp_layers = port_guest_mem.GuestMemSys.rd_u64(p_create_info + 40u64)
+        let ext_count = port_guest_mem.GuestMemSys.rd_u32(p_create_info + 48u64)
+        let pp_exts = port_guest_mem.GuestMemSys.rd_u64(p_create_info + 56u64)
+        let layers = rd_cstr_array(pp_layers, layer_count)?
+        if !layers.is_empty() {
+            fail vulkan_resources.err_layer_not_present()
+        }
+        let req_exts = rd_cstr_array(pp_exts, ext_count)?
+        let translated = win32_surface_ext_translate(req_exts)?
+        let inst = vulkan_resources.vk_create_instance(vulkan_resources.InstanceCreateOptions {
+            flags: flags
+            enabled_layers: move layers
+            enabled_extensions: translated.backend_extensions.clone()
+            use_singleton_metal_device: st.use_singleton_metal_device
+        })?
+        let backend_pds = vulkan_resources.vk_enumerate_physical_devices(inst)
+        let entry = InstanceEntry {
+            inst: move inst
+            surface_enabled: translated.surface_enabled
+            win32_surface_enabled: translated.win32_surface_enabled
+            enabled_extensions: move translated.backend_extensions
+            physical_device_handles: []
+            surfaces: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SURFACE)
+        }
+        let inst_raw = match (try st.instances.insert(.Some(move entry))) {
+            .Ok(h) => h
+            .Err(e) => fail e
+        }
+        let pd_handles: Vec<u64> = Vec.with_capacity(backend_pds.len())
+        for i in 0u64..backend_pds.len() {
+            match (try st.physical_devices.insert(PhysicalDeviceRef {
+                instance: inst_raw
+                backend_pd: backend_pds[i]
+            })) {
+                .Ok(ph) => pd_handles.push(ph)
+                .Err(e) => {
+                    for k in 0u64..pd_handles.len() {
+                        let _ = st.physical_devices.remove(pd_handles[k])
+                    }
+                    destroy_instance_handle(mut st, inst_raw)
+                    fail e
+                }
+            }
+        }
+        let _ = st.instances.with_mut(inst_raw) { mut slot =>
+            match std.mem.replace(mut slot, Option.None) {
+                .Some(ie) => {
+                    for k in 0u64..pd_handles.len() {
+                        ie.physical_device_handles.push(pd_handles[k])
+                    }
+                    slot = .Some(move ie)
+                }
+                .None => {}
+            }
+        }
+        wr_u64_checked(p_instance, inst_raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+/// `vkDestroyInstance(instance, pAllocator)`.
+pub fn api_destroy_instance(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    destroy_instance_handle(mut st, instance)
+}
+
+// ---------------------------------------------------------------------------
+// Physical device enumeration & queries
+// ---------------------------------------------------------------------------
+
+/// `vkEnumeratePhysicalDevices(instance, pPhysicalDeviceCount, pPhysicalDevices)`.
+pub fn api_enumerate_physical_devices(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    p_count: u64,
+    p_devices: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        let ie = checkout_instance(mut st, instance)?
+        let res: Result<i32, vulkan_types.VkError> = try {
+            let n = ie.physical_device_handles.len()
+            let (to_write, status) = write_two_call_header(p_count, p_devices, n, 8u64)?
+            for i in 0u64..to_write {
+                wr_u64_checked(p_devices + i * 8u64, ie.physical_device_handles[i])?
+            }
+            status
+        }
+        checkin_instance(mut st, instance, move ie)
+        res?
+    })
+}
+
+/// `vkGetPhysicalDeviceProperties(physicalDevice, pProperties)`.
+pub fn api_get_physical_device_properties(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_props: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let props = vulkan_resources.vk_get_physical_device_properties(ie.inst, pref.backend_pd)?
+            write_physical_device_properties(p_props, props)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceProperties2(physicalDevice, pProperties2)`.
+pub fn api_get_physical_device_properties2(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_props2: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let _ = check_struct_header(p_props2, 840u64, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2)?
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let props = vulkan_resources.vk_get_physical_device_properties(ie.inst, pref.backend_pd)?
+            write_physical_device_properties(p_props2 + 16u64, props)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceFeatures(physicalDevice, pFeatures)`.
+pub fn api_get_physical_device_features(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_features: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let feats = vulkan_resources.vk_get_physical_device_features(ie.inst, pref.backend_pd)?
+            write_physical_device_features(p_features, feats)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+priv fn populate_features2_pnext(
+    p_next: u64,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let cur = p_next
+    let steps: u64 = 0
+    let t = vulkan_types.VK_TRUE
+    let f = vulkan_types.VK_FALSE
+    while cur != 0 {
+        if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES {
+            wr_u32_checked(cur + 16u64, t)?
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES {
+            wr_u32_checked(cur + 16u64, t)?
+        } else if stype == STYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_SPEC {
+            wr_u32_checked(cur + 16u64, t)?
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES {
+            wr_u32_checked(cur + 16u64, t)? // bufferDeviceAddress
+            wr_u32_checked(cur + 20u64, f)? // bufferDeviceAddressCaptureReplay
+            wr_u32_checked(cur + 24u64, f)? // bufferDeviceAddressMultiDevice
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES
+        {
+            wr_u32_checked(cur + 16u64, f)?
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
+        {
+            wr_u32_checked(cur + 16u64, f)?
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        steps += 1
+    }
+}
+
+/// `vkGetPhysicalDeviceFeatures2(physicalDevice, pFeatures2)`.
+pub fn api_get_physical_device_features2(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_features2: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let p_next = check_struct_header(p_features2, 240u64, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)?
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let feats = vulkan_resources.vk_get_physical_device_features(ie.inst, pref.backend_pd)?
+            write_physical_device_features(p_features2 + 16u64, feats)?
+            populate_features2_pnext(p_next)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties)`.
+pub fn api_get_physical_device_memory_properties(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_mem_props: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let mp = vulkan_resources.vk_get_physical_device_memory_properties(ie.inst, pref.backend_pd)?
+            write_memory_properties(p_mem_props, mp)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceMemoryProperties2(physicalDevice, pMemoryProperties2)`.
+pub fn api_get_physical_device_memory_properties2(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_mem_props2: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let _ = check_struct_header(p_mem_props2, 536u64, STYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2)?
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let mp = vulkan_resources.vk_get_physical_device_memory_properties(ie.inst, pref.backend_pd)?
+            write_memory_properties(p_mem_props2 + 16u64, mp)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, pCount, pProperties)`.
+pub fn api_get_physical_device_queue_family_properties(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_count: u64,
+    p_props: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let qfs = vulkan_resources.vk_get_physical_device_queue_family_properties(ie.inst, pref.backend_pd)?
+            let (to_write, _) = write_two_call_header(p_count, p_props, qfs.len(), 24u64)?
+            for i in 0u64..to_write {
+                write_queue_family_properties(p_props + i * 24u64, qfs[i])?
+            }
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, pCount, pProperties2)`.
+pub fn api_get_physical_device_queue_family_properties2(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_count: u64,
+    p_props2: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let qfs = vulkan_resources.vk_get_physical_device_queue_family_properties(ie.inst, pref.backend_pd)?
+            let (to_write, _) = write_two_call_header(p_count, p_props2, qfs.len(), 40u64)?
+            for i in 0u64..to_write {
+                let elem = p_props2 + i * 40u64
+                let _ = check_struct_header(elem, 40u64, STYPE_QUEUE_FAMILY_PROPERTIES_2)?
+                write_queue_family_properties(elem + 16u64, qfs[i])?
+            }
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceFormatProperties(physicalDevice, format, pFormatProperties)`.
+pub fn api_get_physical_device_format_properties(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    format: u32,
+    p_props: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let fp = vulkan_resources.vk_get_physical_device_format_properties(ie.inst, pref.backend_pd, format)?
+            write_format_properties(p_props, fp)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, pFormatProperties2)`.
+pub fn api_get_physical_device_format_properties2(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    format: u32,
+    p_props2: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let _ = check_struct_header(p_props2, 32u64, STYPE_FORMAT_PROPERTIES_2)?
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let fp = vulkan_resources.vk_get_physical_device_format_properties(ie.inst, pref.backend_pd, format)?
+            write_format_properties(p_props2 + 16u64, fp)?
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    }).ok()
+}
+
+/// `vkEnumerateDeviceExtensionProperties(pd, pLayerName, pPropertyCount, pProperties)`.
+pub fn api_enumerate_device_extension_properties(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_layer_name: u64,
+    p_count: u64,
+    p_props: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        check_empty_layer_name(p_layer_name)?
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<i32, vulkan_types.VkError> = try {
+            let exts = vulkan_resources.vk_enumerate_device_extension_properties(ie.inst, pref.backend_pd)?
+            let (to_write, status) = write_two_call_header(p_count, p_props, exts.len(), 260u64)?
+            for i in 0u64..to_write {
+                write_extension_properties(p_props + i * 260u64, exts[i])?
+            }
+            status
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `VK_KHR_win32_surface` & `VK_KHR_surface`
+// ---------------------------------------------------------------------------
+
+/// `vkCreateWin32SurfaceKHR(instance, pCreateInfo, pAllocator, pSurface)`.
+/// Resolves `hwnd` through `Win32SurfaceHook`; creates a `.Headless` surface
+/// when `metal_layer == 0`, or `.PendingMetalLayer` (ready for host-side
+/// `bind_backend_surface`) when non-zero.
+pub fn api_create_win32_surface_khr(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    p_create_info: u64,
+    _p_allocator: u64,
+    p_surface: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+    ok_or_vk(try {
+        if !guest_range_ok(p_surface, 8u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let p_next = check_struct_header(p_create_info, 40u64, STYPE_WIN32_SURFACE_CREATE_INFO_KHR)?
+        reject_deferred_pnext(p_next)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_create_info + 16u64)
+        if flags != 0 {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let hinstance = port_guest_mem.GuestMemSys.rd_u64(p_create_info + 24u64)
+        let hwnd = port_guest_mem.GuestMemSys.rd_u64(p_create_info + 32u64)
+
+        let ie = checkout_instance(mut st, instance)?
+        let res: Result<i32, vulkan_types.VkError> = try {
+            if !ie.win32_surface_enabled {
+                fail vulkan_resources.err_extension_not_present()
+            }
+            let raw_layer = Win32SurfaceHook.metal_layer_for_hwnd(hwnd)
+            let (ew, eh) = Win32SurfaceHook.window_extent(hwnd)
+            let backing: SurfaceBacking = if raw_layer == 0u64 {
+                .Headless
+            } else {
+                .PendingMetalLayer { raw_layer: raw_layer }
+            }
+            let surf = BridgeSurface {
+                hinstance: hinstance
+                hwnd: hwnd
+                backing: backing
+                width: ew
+                height: eh
+            }
+            let sh = ie.surfaces.insert(surf)?
+            wr_u64_checked(p_surface, sh)?
+            vulkan_types.VK_SUCCESS
+        }
+        checkin_instance(mut st, instance, move ie)
+        res?
+    })
+}
+
+/// `vkDestroySurfaceKHR(instance, surface, pAllocator)`.
+pub fn api_destroy_surface_khr(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    surface: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if instance == vulkan_types.VK_NULL_HANDLE || surface == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let .Ok(ie) = (try checkout_instance(mut st, instance)) else {
+        return
+    }
+    if ie.surfaces.remove(surface) is .Some(bs) {
+        if bs.backing is .Backend { surface: bsurf, .. } {
+            let _ = (try vulkan_resources.vk_destroy_surface_khr(mut ie.inst, bsurf)).ok()
+        }
+    }
+    checkin_instance(mut st, instance, move ie)
+}
+
+/// `vkGetPhysicalDeviceWin32PresentationSupportKHR(physicalDevice, queueFamilyIndex)`.
+/// Returns `VK_TRUE` for queue family `0` on a valid physical device, `VK_FALSE` otherwise.
+pub fn api_get_physical_device_win32_presentation_support_khr(
+    st: VulkanBridgeState,
+    pd_raw: u64,
+    queue_family_index: u32,
+) -> u32 {
+    if !st.physical_devices.contains(pd_raw) {
+        return vulkan_types.VK_FALSE
+    }
+    if queue_family_index == 0u32 {
+        vulkan_types.VK_TRUE
+    } else {
+        vulkan_types.VK_FALSE
+    }
+}
+
+/// `vkGetPhysicalDeviceSurfaceSupportKHR(pd, queueFamilyIndex, surface, pSupported)`.
+pub fn api_get_physical_device_surface_support_khr(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    queue_family_index: u32,
+    surface: u64,
+    p_supported: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        if !guest_range_ok(p_supported, 4u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<i32, vulkan_types.VkError> = try {
+            let bs = ie.surfaces.get_checked_view(surface)?.to_owned()
+            let supported = match bs.backing {
+                .Backend { surface: bsurf, .. } => {
+                    vulkan_resources.vk_get_physical_device_surface_support_khr(
+                        ie.inst, pref.backend_pd, queue_family_index, bsurf,
+                    )?
+                }
+                .Headless | .PendingMetalLayer { .. } => queue_family_index == 0u32
+            }
+            let val = if supported { vulkan_types.VK_TRUE } else { vulkan_types.VK_FALSE }
+            wr_u32_checked(p_supported, val)?
+            vulkan_types.VK_SUCCESS
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    })
+}
+
+/// `vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface, pSurfaceCapabilities)`.
+pub fn api_get_physical_device_surface_capabilities_khr(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    surface: u64,
+    p_caps: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+    ok_or_vk(try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<i32, vulkan_types.VkError> = try {
+            let bs = ie.surfaces.get_checked_view(surface)?.to_owned()
+            let caps = match bs.backing {
+                .Backend { surface: bsurf, .. } => {
+                    vulkan_resources.vk_get_physical_device_surface_capabilities_khr(
+                        ie.inst, pref.backend_pd, bsurf,
+                    )?
+                }
+                .Headless | .PendingMetalLayer { .. } => {
+                    let ext = resolve_surface_extent(bs.hwnd, bs.width, bs.height)
+                    vulkan_types.VkSurfaceCapabilitiesKHR {
+                        min_image_count: 2u32
+                        max_image_count: 8u32
+                        current_extent: ext
+                        min_image_extent: vulkan_types.VkExtent2D { width: 1u32, height: 1u32 }
+                        max_image_extent: vulkan_types.VkExtent2D { width: 16384u32, height: 16384u32 }
+                        max_image_array_layers: 1u32
+                        supported_transforms: vulkan_types.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                        current_transform: vulkan_types.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                        supported_composite_alpha: vulkan_types.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                        supported_usage_flags: vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                            | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                            | vulkan_types.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                            | vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT
+                            | vulkan_types.VK_IMAGE_USAGE_STORAGE_BIT
+                    }
+                }
+            }
+            write_surface_capabilities(p_caps, caps)?
+            vulkan_types.VK_SUCCESS
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    })
+}
+
+/// `vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface, pCount, pSurfaceFormats)`.
+pub fn api_get_physical_device_surface_formats_khr(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    surface: u64,
+    p_count: u64,
+    p_formats: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<i32, vulkan_types.VkError> = try {
+            let bs = ie.surfaces.get_checked_view(surface)?.to_owned()
+            let fmts = match bs.backing {
+                .Backend { surface: bsurf, .. } => {
+                    vulkan_resources.vk_get_physical_device_surface_formats_khr(
+                        ie.inst, pref.backend_pd, bsurf,
+                    )?
+                }
+                .Headless | .PendingMetalLayer { .. } => default_surface_formats()
+            }
+            let (to_write, status) = write_two_call_header(p_count, p_formats, fmts.len(), 8u64)?
+            for i in 0u64..to_write {
+                let va = p_formats + i * 8u64
+                port_guest_mem.GuestMemSys.wr_u32(va, fmts[i].format)
+                port_guest_mem.GuestMemSys.wr_u32(va + 4u64, fmts[i].color_space)
+            }
+            status
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    })
+}
+
+/// `vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface, pCount, pPresentModes)`.
+pub fn api_get_physical_device_surface_present_modes_khr(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    surface: u64,
+    p_count: u64,
+    p_modes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let res: Result<i32, vulkan_types.VkError> = try {
+            let bs = ie.surfaces.get_checked_view(surface)?.to_owned()
+            let modes = match bs.backing {
+                .Backend { surface: bsurf, .. } => {
+                    vulkan_resources.vk_get_physical_device_surface_present_modes_khr(
+                        ie.inst, pref.backend_pd, bsurf,
+                    )?
+                }
+                .Headless | .PendingMetalLayer { .. } => default_present_modes()
+            }
+            let (to_write, status) = write_two_call_header(p_count, p_modes, modes.len(), 4u64)?
+            for i in 0u64..to_write {
+                port_guest_mem.GuestMemSys.wr_u32(p_modes + i * 4u64, modes[i])
+            }
+            status
+        }
+        checkin_instance(mut st, pref.instance, move ie)
+        res?
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Logical device creation, destruction, queue lookup, wait-idle
+// ---------------------------------------------------------------------------
+
+priv fn any_u32_nonzero(addr: u64, count: u64) -> bool needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    check_guest_array(addr, count, 4u64)?
+    for i in 0u64..count {
+        if port_guest_mem.GuestMemSys.rd_u32(addr + i * 4u64) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_device_pnext(
+    p_next: u64,
+    mut opts: vulkan_resources.DeviceCreateOptions,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let cur = p_next
+    let steps: u64 = 0
+    while cur != 0 {
+        if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES {
+            opts.timeline_semaphore = rd_u32_checked(cur + 16u64)? != 0u32
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES {
+            opts.dynamic_rendering = rd_u32_checked(cur + 16u64)? != 0u32
+        } else if stype == STYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_SPEC {
+            opts.synchronization2 = rd_u32_checked(cur + 16u64)? != 0u32
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES {
+            opts.buffer_device_address = rd_u32_checked(cur + 16u64)? != 0u32
+            if rd_u32_checked(cur + 20u64)? != 0u32 || rd_u32_checked(cur + 24u64)? != 0u32 {
+                fail vulkan_resources.err_feature_not_present()
+            }
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES {
+            opts.descriptor_indexing = true
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
+        {
+            if any_u32_nonzero(cur + 16u64, 1u64)? {
+                fail vulkan_resources.err_feature_not_present()
+            }
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES
+        {
+            if rd_u32_checked(cur + 16u64)? != 0u32 {
+                fail vulkan_resources.err_feature_not_present()
+            }
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 {
+            let feats = read_physical_device_features(cur + 16u64)?
+            opts.enabled_features = .Some(feats)
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        steps += 1
+    }
+}
+
+/// `vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice)`.
+pub fn api_create_device(
+    mut st: VulkanBridgeState,
+    pd_raw: u64,
+    p_create_info: u64,
+    _p_allocator: u64,
+    p_device: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        if st.is_destroyed() || !guest_range_ok(p_device, 8u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let p_next = check_struct_header(p_create_info, 72u64, vulkan_types.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_create_info + 16u64)
+        let q_count = port_guest_mem.GuestMemSys.rd_u32(p_create_info + 20u64)
+        let p_queues = port_guest_mem.GuestMemSys.rd_u64(p_create_info + 24u64)
+        let ext_count = port_guest_mem.GuestMemSys.rd_u32(p_create_info + 48u64)
+        let pp_exts = port_guest_mem.GuestMemSys.rd_u64(p_create_info + 56u64)
+        let p_feats = port_guest_mem.GuestMemSys.rd_u64(p_create_info + 64u64)
+
+        if q_count == 0 {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        check_guest_array(p_queues, q_count.to_u64(), 40u64)?
+        let q_specs: Vec<vulkan_resources.DeviceQueueCreateSpec> = Vec.with_capacity(q_count.to_u64())
+        for i in 0u64..q_count.to_u64() {
+            let qa = p_queues + i * 40u64
+            let qp_next = check_struct_header(qa, 40u64, vulkan_types.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)?
+            reject_deferred_pnext(qp_next)?
+            q_specs.push(vulkan_resources.DeviceQueueCreateSpec {
+                flags: port_guest_mem.GuestMemSys.rd_u32(qa + 16u64)
+                queue_family_index: port_guest_mem.GuestMemSys.rd_u32(qa + 20u64)
+                queue_count: port_guest_mem.GuestMemSys.rd_u32(qa + 24u64)
+            })
+        }
+        let exts = rd_cstr_array(pp_exts, ext_count)?
+        let swapchain_en = str_vec_contains(exts, EXT_KHR_SWAPCHAIN)
+        let enabled_feats: Option<vulkan_types.VkPhysicalDeviceFeatures> = if p_feats != 0 {
+            .Some(read_physical_device_features(p_feats)?)
+        } else {
+            .None
+        }
+        let opts = vulkan_resources.DeviceCreateOptions {
+            flags: flags
+            queues: move q_specs
+            enabled_extensions: exts.clone()
+            enabled_features: enabled_feats
+        }
+        parse_device_pnext(p_next, mut opts)?
+
+        let pref = resolve_pd(st, pd_raw)?
+        let ie = checkout_instance(mut st, pref.instance)?
+        let dev_res = try vulkan_resources.vk_create_device(mut ie.inst, pref.backend_pd, opts)
+        checkin_instance(mut st, pref.instance, move ie)
+        let dev = dev_res?
+
+        let pipeline = match (try vulkan_pipeline.VulkanPipelineState.new(dev)) {
+            .Ok(ps) => ps
+            .Err(e) => {
+                dev.destroy()
+                fail e
+            }
+        }
+        let backend_queues = dev.queue_handles.clone()
+        let entry = DeviceEntry {
+            handle: DeviceHandle.null()
+            instance: pref.instance
+            physical_device: pd_raw
+            dev: move dev
+            pipeline: move pipeline
+            swapchain_enabled: swapchain_en
+            enabled_extensions: move exts
+            queue_handles: []
+            swapchains: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SWAPCHAIN)
+        }
+        let dev_raw = match (try st.devices.insert(.Some(move entry))) {
+            .Ok(h) => h
+            .Err(e) => fail e
+        }
+        let q_handles: Vec<u64> = Vec.with_capacity(backend_queues.len())
+        for i in 0u64..backend_queues.len() {
+            match (try st.queues.insert(QueueRef {
+                device: dev_raw
+                backend_queue: backend_queues[i]
+            })) {
+                .Ok(qh) => q_handles.push(qh)
+                .Err(e) => {
+                    for k in 0u64..q_handles.len() {
+                        let _ = st.queues.remove(q_handles[k])
+                    }
+                    destroy_device_handle(mut st, dev_raw)
+                    fail e
+                }
+            }
+        }
+        let _ = st.devices.with_mut(dev_raw) { mut slot =>
+            match std.mem.replace(mut slot, Option.None) {
+                .Some(de) => {
+                    de.handle = DeviceHandle { raw: dev_raw }
+                    for k in 0u64..q_handles.len() {
+                        de.queue_handles.push(q_handles[k])
+                    }
+                    slot = .Some(move de)
+                }
+                .None => {}
+            }
+        }
+        wr_u64_checked(p_device, dev_raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+/// `vkDestroyDevice(device, pAllocator)`.
+pub fn api_destroy_device(
+    mut st: VulkanBridgeState,
+    device: u64,
+    _p_allocator: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    destroy_device_handle(mut st, device)
+}
+
+/// `vkGetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue)`.
+pub fn api_get_device_queue(
+    mut st: VulkanBridgeState,
+    device: u64,
+    queue_family_index: u32,
+    queue_index: u32,
+    p_queue: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if queue_family_index != 0u32 || !guest_range_ok(p_queue, 8u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let de = checkout_device(mut st, device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let qi = queue_index.to_u64()
+            if qi >= de.queue_handles.len() {
+                fail vulkan_types.VkError.InvalidArgument
+            }
+            wr_u64_checked(p_queue, de.queue_handles[qi])?
+        }
+        checkin_device(mut st, device, move de)
+        res?
+    }).ok()
+}
+
+/// `vkDeviceWaitIdle(device)`.
+pub fn api_device_wait_idle(
+    mut st: VulkanBridgeState,
+    device: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ok_or_vk(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_device_wait_idle(mut de.dev)
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}

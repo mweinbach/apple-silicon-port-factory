@@ -1,0 +1,1018 @@
+/// Unaligned Win64 guest-memory readers/writers, overflow-checked range guards,
+/// supplementary Khronos Vulkan 1.0-1.3 `VkStructureType` constants, and
+/// `pNext` chain validators.
+///
+/// Every guest read and write uses `port_guest_mem` (`align 1` `memcpy`-backed)
+/// — zero raw typed pointer reads or writes.
+namespace win32_vulkan
+
+/// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Upper bound on narrow guest strings read for Vulkan names/extensions/entry points.
+pub const MAX_VK_NAME_BYTES: u64 = 4096
+
+/// Upper bound on `pNext` chain traversal length to guard against cyclic guest lists.
+pub const MAX_PNEXT_NODES: u64 = 64
+
+/// Upper bound on SPIR-V shader module byte size accepted from guest memory (64 MiB).
+pub const MAX_SHADER_CODE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Upper bound on guest descriptor/array counts to avoid pathological allocations.
+pub const MAX_GUEST_ARRAY_COUNT: u64 = 1_048_576u64
+
+// ---------------------------------------------------------------------------
+// Supplementary Khronos Vulkan 1.1-1.3 `VkStructureType` constants
+// (verified against Khronos `vk.xml` / `vulkan_core.h`)
+// ---------------------------------------------------------------------------
+
+pub const STYPE_FORMAT_PROPERTIES_2: u32 = 1_000_059_002
+pub const STYPE_QUEUE_FAMILY_PROPERTIES_2: u32 = 1_000_059_005
+pub const STYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006
+pub const STYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR: u32 = 1_000_060_010
+pub const STYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO: u32 = 1_000_130_001
+pub const STYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2: u32 = 1_000_146_000
+pub const STYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2: u32 = 1_000_146_001
+pub const STYPE_MEMORY_REQUIREMENTS_2: u32 = 1_000_146_003
+pub const STYPE_BIND_BUFFER_MEMORY_INFO: u32 = 1_000_157_000
+pub const STYPE_BIND_IMAGE_MEMORY_INFO: u32 = 1_000_157_001
+pub const STYPE_SEMAPHORE_WAIT_INFO: u32 = 1_000_207_004
+pub const STYPE_SEMAPHORE_SIGNAL_INFO: u32 = 1_000_207_005
+pub const STYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001
+pub const STYPE_MEMORY_MAP_INFO: u32 = 1_000_271_000
+pub const STYPE_MEMORY_UNMAP_INFO: u32 = 1_000_271_001
+pub const STYPE_MEMORY_BARRIER_2: u32 = 1_000_314_000
+pub const STYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1_000_314_001
+pub const STYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1_000_314_002
+pub const STYPE_DEPENDENCY_INFO: u32 = 1_000_314_003
+pub const STYPE_SUBMIT_INFO_2: u32 = 1_000_314_004
+pub const STYPE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_314_005
+pub const STYPE_COMMAND_BUFFER_SUBMIT_INFO: u32 = 1_000_314_006
+pub const STYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_SPEC: u32 = 1_000_314_007
+pub const STYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS: u32 = 1_000_413_002
+pub const STYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS: u32 = 1_000_413_003
+pub const STYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = vulkan_types.VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR
+
+// ---------------------------------------------------------------------------
+// Win64 argument frame & VkResult return conversion
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument frame (`rcx`, `rdx`, `r8`, `r9`, plus `rsp`
+/// pointing to the 32-byte shadow space so 5th+ args live at `[rsp + 0x20 + k*8]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from an `InterpStop.HostCall` state (`[rsp + 0x20 + k*8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`[rsp + 0x28 + k*8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj: u64 = if rsp == 0 {
+        0u64
+    } else {
+        match (try port_bytes.checked_add_u64(rsp, 8u64)) {
+            .Ok(v) => v
+            .Err(_) => 0u64
+        }
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+/// Read the 0-based Win64 integer/pointer argument (`0..3` from `rcx..r9`,
+/// `4 + k` from `[rsp + 0x20 + k*8]`). Returns `0` on null `rsp` or overflow.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.rsp == 0 {
+                return 0u64
+            }
+            let k = index - 4u64
+            let k_off = match (try port_bytes.checked_mul_u64(k, 8u64)) {
+                .Ok(v) => v
+                .Err(_) => return 0u64
+            }
+            let disp = match (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, k_off)) {
+                .Ok(v) => v
+                .Err(_) => return 0u64
+            }
+            let va = match (try port_bytes.checked_add_u64(a.rsp, disp)) {
+                .Ok(v) => v
+                .Err(_) => return 0u64
+            }
+            read_guest_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument as `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Zero-extend a 32-bit `VkResult` (`i32`) into a Win64 `RAX` return value.
+pub fn vk_ret(code: i32) -> u64 {
+    code.cast_unsigned().to_u64()
+}
+
+/// Extract a 32-bit `VkResult` (`i32`) from a Win64 `RAX` return value.
+pub fn vk_from_ret(rax: u64) -> i32 {
+    (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Primitive unaligned guest-memory helpers
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `[addr, addr + len)` is non-null and does not wrap `u64`.
+pub fn guest_range_ok(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(addr, len)).is_ok()
+}
+
+/// Compute `addr + index * stride` with overflow checking.
+pub fn guest_elem_va(addr: u64, index: u64, stride: u64) -> u64 fails { vulkan_types.VkError } {
+    let off = try { port_bytes.checked_mul_u64(index, stride)? } catch {
+        _ => fail .Overflow
+    }
+    try { port_bytes.checked_add_u64(addr, off)? } catch {
+        _ => fail .Overflow
+    }
+}
+
+/// Validate `[addr, addr + count * stride)` for a guest array of `count` items.
+pub fn check_guest_array(addr: u64, count: u64, stride: u64) fails { vulkan_types.VkError } {
+    if count == 0 {
+        return
+    }
+    if addr == 0 || count > MAX_GUEST_ARRAY_COUNT {
+        fail .InvalidArgument
+    }
+    let total = try { port_bytes.checked_mul_u64(count, stride)? } catch {
+        _ => fail .Overflow
+    }
+    if !guest_range_ok(addr, total) {
+        fail .Overflow
+    }
+}
+
+/// Read an unaligned `u32` from `addr`, failing with `.InvalidArgument` / `.Overflow`.
+pub fn rd_u32_checked(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !guest_range_ok(addr, 4u64) {
+        fail .InvalidArgument
+    }
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+
+/// Read an unaligned `i32` from `addr`.
+pub fn rd_i32_checked(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    rd_u32_checked(addr)?.cast_signed()
+}
+
+/// Read an unaligned `u64` from `addr`.
+pub fn rd_u64_checked(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !guest_range_ok(addr, 8u64) {
+        fail .InvalidArgument
+    }
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+/// Read an unaligned `f32` from `addr`.
+pub fn rd_f32_checked(addr: u64) -> f32 needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !guest_range_ok(addr, 4u64) {
+        fail .InvalidArgument
+    }
+    port_guest_mem.GuestMemSys.rd_f32(addr)
+}
+
+/// Read an unaligned `u64` returning `Option`.
+pub fn read_guest_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, 8u64) {
+        return .None
+    }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+/// Write an unaligned `u32` to `addr`.
+pub fn wr_u32_checked(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !guest_range_ok(addr, 4u64) {
+        fail .InvalidArgument
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+}
+
+/// Write an unaligned `i32` to `addr`.
+pub fn wr_i32_checked(addr: u64, val: i32) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    wr_u32_checked(addr, val.cast_unsigned())?
+}
+
+/// Write an unaligned `u64` to `addr`.
+pub fn wr_u64_checked(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !guest_range_ok(addr, 8u64) {
+        fail .InvalidArgument
+    }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+}
+
+/// Write raw bytes to unaligned guest address `addr`.
+pub fn wr_bytes_checked(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if data.is_empty() {
+        return
+    }
+    if !guest_range_ok(addr, data.len()) {
+        fail .InvalidArgument
+    }
+    try { port_guest_mem.write_from(addr, data)? } catch {
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Read `len` raw bytes from unaligned guest address `addr`.
+pub fn rd_bytes_checked(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if len == 0 {
+        return []
+    }
+    if !guest_range_ok(addr, len) {
+        fail .InvalidArgument
+    }
+    let out = Vec.zeroed_u8(len)
+    try { port_guest_mem.read_into(addr, mut out.view_of_mut())? } catch {
+        _ => fail .InvalidArgument
+    }
+    out
+}
+
+/// Read a NUL-terminated UTF-8 string from guest address `addr`.
+pub fn rd_cstr_checked(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if addr == 0 {
+        fail .InvalidArgument
+    }
+    try { win32_rt_base.read_cstr_u8(addr, MAX_VK_NAME_BYTES)? } catch {
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Read `count` `u32` values from unaligned guest `addr`.
+pub fn rd_u32_array(addr: u64, count: u32) -> Vec<u32> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let n = count.to_u64()
+    check_guest_array(addr, n, 4u64)?
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(port_guest_mem.GuestMemSys.rd_u32(addr + i * 4u64))
+    }
+    out
+}
+
+/// Read `count` `u64` values from unaligned guest `addr`.
+pub fn rd_u64_array(addr: u64, count: u32) -> Vec<u64> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let n = count.to_u64()
+    check_guest_array(addr, n, 8u64)?
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(port_guest_mem.GuestMemSys.rd_u64(addr + i * 8u64))
+    }
+    out
+}
+
+/// Read `count` NUL-terminated narrow strings from a `const char* const*` array.
+pub fn rd_cstr_array(addr: u64, count: u32) -> Vec<str> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let n = count.to_u64()
+    check_guest_array(addr, n, 8u64)?
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let p = port_guest_mem.GuestMemSys.rd_u64(addr + i * 8u64)
+        out.push(rd_cstr_checked(p)?)
+    }
+    out
+}
+
+/// Validate a struct header's `sType` and return its `pNext` pointer.
+pub fn check_struct_header(
+    addr: u64,
+    size: u64,
+    expected_stype: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !guest_range_ok(addr, size) {
+        fail .InvalidArgument
+    }
+    let stype = port_guest_mem.GuestMemSys.rd_u32(addr)
+    if stype != expected_stype {
+        fail classify_unexpected_stype(stype)
+    }
+    port_guest_mem.GuestMemSys.rd_u64(addr + 8u64)
+}
+
+/// Return an honest `VkError` for an unexpected or deferred `VkStructureType`.
+pub fn classify_unexpected_stype(stype: u32) -> vulkan_types.VkError {
+    if stype == vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_MACOS_SURFACE_CREATE_INFO_MVK
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT
+    {
+        return vulkan_resources.err_extension_not_present()
+    }
+    if stype == vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_BIND_SPARSE_INFO
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES
+        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES
+    {
+        return vulkan_resources.err_feature_not_present()
+    }
+    vulkan_resources.err_feature_not_present()
+}
+
+/// Walk a `pNext` chain on a create-info struct, returning an honest error if a
+/// known deferred extension/feature `sType` is encountered.
+pub fn reject_deferred_pnext(
+    p_next: u64,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let cur = p_next
+    let steps: u64 = 0
+    while cur != 0 {
+        if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) {
+            fail .InvalidArgument
+        }
+        let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO
+        {
+            fail vulkan_resources.err_extension_not_present()
+        }
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_BIND_SPARSE_INFO
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
+        {
+            fail vulkan_resources.err_feature_not_present()
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        steps += 1
+    }
+}
+
+/// Check that a non-zero `pLayerName` is absent (empty layer list).
+pub fn check_empty_layer_name(
+    p_layer_name: u64,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if p_layer_name == 0 {
+        return
+    }
+    let name = rd_cstr_checked(p_layer_name)?
+    if !name.is_empty() {
+        fail vulkan_resources.err_layer_not_present()
+    }
+}
+
+/// Implement the standard Vulkan two-call enumeration count/fill protocol.
+/// When `p_items == 0`, writes `total` to `*p_count` and returns `VK_SUCCESS`.
+/// Otherwise writes `min(*p_count, total)` items via `write_item(i, elem_va)`,
+/// updates `*p_count`, and returns `VK_INCOMPLETE` if truncated.
+pub fn write_two_call_header(
+    p_count: u64,
+    p_items: u64,
+    total: u64,
+    stride: u64,
+) -> (u64, i32) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if p_count == 0 || !guest_range_ok(p_count, 4u64) {
+        fail .InvalidArgument
+    }
+    let total_u32 = std.num.min(total, std.u32.MAX.to_u64()).to_u32()
+    if p_items == 0 {
+        port_guest_mem.GuestMemSys.wr_u32(p_count, total_u32)
+        return (0u64, vulkan_types.VK_SUCCESS)
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(p_count).to_u64()
+    let to_write = std.num.min(cap, total)
+    check_guest_array(p_items, to_write, stride)?
+    port_guest_mem.GuestMemSys.wr_u32(p_count, to_write.to_u32())
+    let status = if to_write < total {
+        vulkan_types.VK_INCOMPLETE
+    } else {
+        vulkan_types.VK_SUCCESS
+    }
+    (to_write, status)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned serializers for physical-device & output structs
+// ---------------------------------------------------------------------------
+
+/// Write `VkExtensionProperties` (260 bytes) to unaligned `addr`.
+pub fn write_extension_properties(
+    addr: u64,
+    ext: vulkan_resources.ExtensionInfo,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let vk = ext.to_vk()
+    let buf = std.bytes.Bytes.with_capacity(260u64)
+    buf.push_bytes(vk.extension_name)
+    buf.push_u32_le(vk.spec_version)
+    wr_bytes_checked(addr, buf.view_of())?
+}
+
+/// Write `VkQueueFamilyProperties` (24 bytes) to unaligned `addr`.
+pub fn write_queue_family_properties(
+    addr: u64,
+    q: vulkan_types.VkQueueFamilyProperties,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = std.bytes.Bytes.with_capacity(24u64)
+    buf.push_u32_le(q.queue_flags)
+    buf.push_u32_le(q.queue_count)
+    buf.push_u32_le(q.timestamp_valid_bits)
+    buf.push_u32_le(q.min_image_transfer_granularity.width)
+    buf.push_u32_le(q.min_image_transfer_granularity.height)
+    buf.push_u32_le(q.min_image_transfer_granularity.depth)
+    wr_bytes_checked(addr, buf.view_of())?
+}
+
+/// Write `VkFormatProperties` (12 bytes) to unaligned `addr`.
+pub fn write_format_properties(
+    addr: u64,
+    fp: vulkan_types.VkFormatProperties,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = std.bytes.Bytes.with_capacity(12u64)
+    buf.push_u32_le(fp.linear_tiling_features)
+    buf.push_u32_le(fp.optimal_tiling_features)
+    buf.push_u32_le(fp.buffer_features)
+    wr_bytes_checked(addr, buf.view_of())?
+}
+
+/// Write `VkPhysicalDeviceFeatures` (220 bytes) to unaligned `addr`.
+pub fn write_physical_device_features(
+    addr: u64,
+    f: vulkan_types.VkPhysicalDeviceFeatures,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = std.bytes.Bytes.with_capacity(220u64)
+    for i in 0u64..55u64 {
+        buf.push_u32_le(f.fields[i])
+    }
+    wr_bytes_checked(addr, buf.view_of())?
+}
+
+/// Read `VkPhysicalDeviceFeatures` (220 bytes) from unaligned `addr`.
+pub fn read_physical_device_features(
+    addr: u64,
+) -> vulkan_types.VkPhysicalDeviceFeatures needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !guest_range_ok(addr, 220u64) {
+        fail .InvalidArgument
+    }
+    let out = vulkan_types.VkPhysicalDeviceFeatures {}
+    for i in 0u64..55u64 {
+        out.fields[i] = port_guest_mem.GuestMemSys.rd_u32(addr + i * 4u64)
+    }
+    out
+}
+
+/// Serialize `VkPhysicalDeviceMemoryProperties` (520 bytes) matching Win64 C ABI.
+pub fn encode_memory_properties(mp: vulkan_types.VkPhysicalDeviceMemoryProperties) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(520u64)
+    buf.push_u32_le(mp.memory_type_count)
+    for i in 0u64..32u64 {
+        buf.push_u32_le(mp.memory_types[i].property_flags)
+        buf.push_u32_le(mp.memory_types[i].heap_index)
+    }
+    buf.push_u32_le(mp.memory_heap_count)
+    // offset = 4 + 256 + 4 = 264 (already 8-byte aligned before memory_heaps)
+    for i in 0u64..16u64 {
+        buf.push_u64_le(mp.memory_heaps[i].size)
+        buf.push_u32_le(mp.memory_heaps[i].flags)
+        buf.push_u32_le(0u32) // VkMemoryHeap 4-byte tail pad
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Write `VkPhysicalDeviceMemoryProperties` (520 bytes) to unaligned `addr`.
+pub fn write_memory_properties(
+    addr: u64,
+    mp: vulkan_types.VkPhysicalDeviceMemoryProperties,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let bytes = encode_memory_properties(mp)
+    wr_bytes_checked(addr, bytes.view_of())?
+}
+
+priv fn push_f32_le(mut buf: std.bytes.Bytes, v: f32) {
+    buf.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Serialize `VkPhysicalDeviceProperties` (824 bytes) matching Win64/C11 ABI.
+pub fn encode_physical_device_properties(p: vulkan_types.VkPhysicalDeviceProperties) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(824u64)
+    buf.push_u32_le(p.api_version)
+    buf.push_u32_le(p.driver_version)
+    buf.push_u32_le(p.vendor_id)
+    buf.push_u32_le(p.device_id)
+    buf.push_u32_le(p.device_type)
+    buf.push_bytes(p.device_name)
+    buf.push_bytes(p.pipeline_cache_uuid)
+    buf.push_u32_le(0u32) // pad 292 -> 296 before VkPhysicalDeviceLimits
+
+    let l = p.limits
+    buf.push_u32_le(l.max_image_dimension_1d)
+    buf.push_u32_le(l.max_image_dimension_2d)
+    buf.push_u32_le(l.max_image_dimension_3d)
+    buf.push_u32_le(l.max_image_dimension_cube)
+    buf.push_u32_le(l.max_image_array_layers)
+    buf.push_u32_le(l.max_texel_buffer_elements)
+    buf.push_u32_le(l.max_uniform_buffer_range)
+    buf.push_u32_le(l.max_storage_buffer_range)
+    buf.push_u32_le(l.max_push_constants_size)
+    buf.push_u32_le(l.max_memory_allocation_count)
+    buf.push_u32_le(l.max_sampler_allocation_count)
+    buf.push_u32_le(0u32) // limits +44 -> +48 pad before u64
+    buf.push_u64_le(l.buffer_image_granularity)
+    buf.push_u64_le(l.sparse_address_space_size)
+    buf.push_u32_le(l.max_bound_descriptor_sets)
+    buf.push_u32_le(l.max_per_stage_descriptor_samplers)
+    buf.push_u32_le(l.max_per_stage_descriptor_uniform_buffers)
+    buf.push_u32_le(l.max_per_stage_descriptor_storage_buffers)
+    buf.push_u32_le(l.max_per_stage_descriptor_sampled_images)
+    buf.push_u32_le(l.max_per_stage_descriptor_storage_images)
+    buf.push_u32_le(l.max_per_stage_descriptor_input_attachments)
+    buf.push_u32_le(l.max_per_stage_resources)
+    buf.push_u32_le(l.max_descriptor_set_samplers)
+    buf.push_u32_le(l.max_descriptor_set_uniform_buffers)
+    buf.push_u32_le(l.max_descriptor_set_uniform_buffers_dynamic)
+    buf.push_u32_le(l.max_descriptor_set_storage_buffers)
+    buf.push_u32_le(l.max_descriptor_set_storage_buffers_dynamic)
+    buf.push_u32_le(l.max_descriptor_set_sampled_images)
+    buf.push_u32_le(l.max_descriptor_set_storage_images)
+    buf.push_u32_le(l.max_descriptor_set_input_attachments)
+    buf.push_u32_le(l.max_vertex_input_attributes)
+    buf.push_u32_le(l.max_vertex_input_bindings)
+    buf.push_u32_le(l.max_vertex_input_attribute_offset)
+    buf.push_u32_le(l.max_vertex_input_binding_stride)
+    buf.push_u32_le(l.max_vertex_output_components)
+    buf.push_u32_le(l.max_tessellation_generation_level)
+    buf.push_u32_le(l.max_tessellation_patch_size)
+    buf.push_u32_le(l.max_tessellation_control_per_vertex_input_components)
+    buf.push_u32_le(l.max_tessellation_control_per_vertex_output_components)
+    buf.push_u32_le(l.max_tessellation_control_per_patch_output_components)
+    buf.push_u32_le(l.max_tessellation_control_total_output_components)
+    buf.push_u32_le(l.max_tessellation_evaluation_input_components)
+    buf.push_u32_le(l.max_tessellation_evaluation_output_components)
+    buf.push_u32_le(l.max_geometry_shader_invocations)
+    buf.push_u32_le(l.max_geometry_input_components)
+    buf.push_u32_le(l.max_geometry_output_components)
+    buf.push_u32_le(l.max_geometry_output_vertices)
+    buf.push_u32_le(l.max_geometry_total_output_components)
+    buf.push_u32_le(l.max_fragment_input_components)
+    buf.push_u32_le(l.max_fragment_output_attachments)
+    buf.push_u32_le(l.max_fragment_dual_src_attachments)
+    buf.push_u32_le(l.max_fragment_combined_output_resources)
+    buf.push_u32_le(l.max_compute_shared_memory_size)
+    buf.push_u32_le(l.max_compute_work_group_count[0])
+    buf.push_u32_le(l.max_compute_work_group_count[1])
+    buf.push_u32_le(l.max_compute_work_group_count[2])
+    buf.push_u32_le(l.max_compute_work_group_invocations)
+    buf.push_u32_le(l.max_compute_work_group_size[0])
+    buf.push_u32_le(l.max_compute_work_group_size[1])
+    buf.push_u32_le(l.max_compute_work_group_size[2])
+    buf.push_u32_le(l.sub_pixel_precision_bits)
+    buf.push_u32_le(l.sub_texel_precision_bits)
+    buf.push_u32_le(l.mipmap_precision_bits)
+    buf.push_u32_le(l.max_draw_indexed_index_value)
+    buf.push_u32_le(l.max_draw_indirect_count)
+    push_f32_le(mut buf, l.max_sampler_lod_bias)
+    push_f32_le(mut buf, l.max_sampler_anisotropy)
+    buf.push_u32_le(l.max_viewports)
+    buf.push_u32_le(l.max_viewport_dimensions[0])
+    buf.push_u32_le(l.max_viewport_dimensions[1])
+    push_f32_le(mut buf, l.viewport_bounds_range[0])
+    push_f32_le(mut buf, l.viewport_bounds_range[1])
+    buf.push_u32_le(l.viewport_sub_pixel_bits)
+    buf.push_u32_le(0u32) // limits +300 -> +304 pad before u64
+    buf.push_u64_le(l.min_memory_map_alignment)
+    buf.push_u64_le(l.min_texel_buffer_offset_alignment)
+    buf.push_u64_le(l.min_uniform_buffer_offset_alignment)
+    buf.push_u64_le(l.min_storage_buffer_offset_alignment)
+    buf.push_u32_le(l.min_texel_offset.cast_unsigned())
+    buf.push_u32_le(l.max_texel_offset)
+    buf.push_u32_le(l.min_texel_gather_offset.cast_unsigned())
+    buf.push_u32_le(l.max_texel_gather_offset)
+    push_f32_le(mut buf, l.min_interpolation_offset)
+    push_f32_le(mut buf, l.max_interpolation_offset)
+    buf.push_u32_le(l.sub_pixel_interpolation_offset_bits)
+    buf.push_u32_le(l.max_framebuffer_width)
+    buf.push_u32_le(l.max_framebuffer_height)
+    buf.push_u32_le(l.max_framebuffer_layers)
+    buf.push_u32_le(l.framebuffer_color_sample_counts)
+    buf.push_u32_le(l.framebuffer_depth_sample_counts)
+    buf.push_u32_le(l.framebuffer_stencil_sample_counts)
+    buf.push_u32_le(l.framebuffer_no_attachments_sample_counts)
+    buf.push_u32_le(l.max_color_attachments)
+    buf.push_u32_le(l.sampled_image_color_sample_counts)
+    buf.push_u32_le(l.sampled_image_integer_sample_counts)
+    buf.push_u32_le(l.sampled_image_depth_sample_counts)
+    buf.push_u32_le(l.sampled_image_stencil_sample_counts)
+    buf.push_u32_le(l.storage_image_sample_counts)
+    buf.push_u32_le(l.max_sample_mask_words)
+    buf.push_u32_le(l.timestamp_compute_and_graphics)
+    push_f32_le(mut buf, l.timestamp_period)
+    buf.push_u32_le(l.max_clip_distances)
+    buf.push_u32_le(l.max_cull_distances)
+    buf.push_u32_le(l.max_combined_clip_and_cull_distances)
+    buf.push_u32_le(l.discrete_queue_priorities)
+    push_f32_le(mut buf, l.point_size_range[0])
+    push_f32_le(mut buf, l.point_size_range[1])
+    push_f32_le(mut buf, l.line_width_range[0])
+    push_f32_le(mut buf, l.line_width_range[1])
+    push_f32_le(mut buf, l.point_size_granularity)
+    push_f32_le(mut buf, l.line_width_granularity)
+    buf.push_u32_le(l.strict_lines)
+    buf.push_u32_le(l.standard_sample_locations)
+    buf.push_u32_le(0u32) // limits +476 -> +480 pad before u64
+    buf.push_u64_le(l.optimal_buffer_copy_offset_alignment)
+    buf.push_u64_le(l.optimal_buffer_copy_row_pitch_alignment)
+    buf.push_u64_le(l.non_coherent_atom_size)
+
+    // offset 800: VkPhysicalDeviceSparseProperties (20 bytes) + 4-byte tail pad = 824
+    let sp = p.sparse_properties
+    buf.push_u32_le(sp.residency_standard_2d_block_shape)
+    buf.push_u32_le(sp.residency_standard_2d_multisample_block_shape)
+    buf.push_u32_le(sp.residency_standard_3d_block_shape)
+    buf.push_u32_le(sp.residency_aligned_mip_size)
+    buf.push_u32_le(sp.residency_non_resident_strict)
+    buf.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Write `VkPhysicalDeviceProperties` (824 bytes) to unaligned `addr`.
+pub fn write_physical_device_properties(
+    addr: u64,
+    p: vulkan_types.VkPhysicalDeviceProperties,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let bytes = encode_physical_device_properties(p)
+    wr_bytes_checked(addr, bytes.view_of())?
+}
+
+/// Write `VkSurfaceCapabilitiesKHR` (52 bytes) to unaligned `addr`.
+pub fn write_surface_capabilities(
+    addr: u64,
+    c: vulkan_types.VkSurfaceCapabilitiesKHR,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = std.bytes.Bytes.with_capacity(52u64)
+    buf.push_u32_le(c.min_image_count)
+    buf.push_u32_le(c.max_image_count)
+    buf.push_u32_le(c.current_extent.width)
+    buf.push_u32_le(c.current_extent.height)
+    buf.push_u32_le(c.min_image_extent.width)
+    buf.push_u32_le(c.min_image_extent.height)
+    buf.push_u32_le(c.max_image_extent.width)
+    buf.push_u32_le(c.max_image_extent.height)
+    buf.push_u32_le(c.max_image_array_layers)
+    buf.push_u32_le(c.supported_transforms)
+    buf.push_u32_le(c.current_transform)
+    buf.push_u32_le(c.supported_composite_alpha)
+    buf.push_u32_le(c.supported_usage_flags)
+    wr_bytes_checked(addr, buf.view_of())?
+}
+
+/// Write `VkMemoryRequirements` (24 bytes) to unaligned `addr`.
+pub fn write_memory_requirements(
+    addr: u64,
+    r: vulkan_types.VkMemoryRequirements,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = std.bytes.Bytes.with_capacity(24u64)
+    buf.push_u64_le(r.size)
+    buf.push_u64_le(r.alignment)
+    buf.push_u32_le(r.memory_type_bits)
+    buf.push_u32_le(0u32)
+    wr_bytes_checked(addr, buf.view_of())?
+}
+
+/// Write `VkSubresourceLayout` (40 bytes) to unaligned `addr`.
+pub fn write_subresource_layout(
+    addr: u64,
+    l: vulkan_types.VkSubresourceLayout,
+) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = std.bytes.Bytes.with_capacity(40u64)
+    buf.push_u64_le(l.offset)
+    buf.push_u64_le(l.size)
+    buf.push_u64_le(l.row_pitch)
+    buf.push_u64_le(l.array_pitch)
+    buf.push_u64_le(l.depth_pitch)
+    wr_bytes_checked(addr, buf.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned readers for shared geometry & subresource structs
+// ---------------------------------------------------------------------------
+
+pub fn rd_rect2d(addr: u64) -> vulkan_types.VkRect2D needs { port_guest_mem.GuestMemSys } {
+    vulkan_types.VkRect2D {
+        offset: vulkan_types.VkOffset2D {
+            x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+            y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+        }
+        extent: vulkan_types.VkExtent2D {
+            width: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+            height: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        }
+    }
+}
+
+pub fn rd_offset3d(addr: u64) -> vulkan_types.VkOffset3D needs { port_guest_mem.GuestMemSys } {
+    vulkan_types.VkOffset3D {
+        x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+        z: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).cast_signed()
+    }
+}
+
+pub fn rd_extent3d(addr: u64) -> vulkan_types.VkExtent3D needs { port_guest_mem.GuestMemSys } {
+    vulkan_types.VkExtent3D {
+        width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        depth: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+    }
+}
+
+pub fn rd_subresource_layers(addr: u64) -> vulkan_types.VkImageSubresourceLayers needs { port_guest_mem.GuestMemSys } {
+    vulkan_types.VkImageSubresourceLayers {
+        aspect_mask: port_guest_mem.GuestMemSys.rd_u32(addr)
+        mip_level: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        base_array_layer: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        layer_count: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+    }
+}
+
+pub fn rd_subresource_range(addr: u64) -> vulkan_types.VkImageSubresourceRange needs { port_guest_mem.GuestMemSys } {
+    vulkan_types.VkImageSubresourceRange {
+        aspect_mask: port_guest_mem.GuestMemSys.rd_u32(addr)
+        base_mip_level: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        level_count: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        base_array_layer: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        layer_count: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+    }
+}
+
+pub fn rd_viewport(addr: u64) -> vulkan_types.VkViewport needs { port_guest_mem.GuestMemSys } {
+    vulkan_types.VkViewport {
+        x: port_guest_mem.GuestMemSys.rd_f32(addr)
+        y: port_guest_mem.GuestMemSys.rd_f32(addr + 4u64)
+        width: port_guest_mem.GuestMemSys.rd_f32(addr + 8u64)
+        height: port_guest_mem.GuestMemSys.rd_f32(addr + 12u64)
+        min_depth: port_guest_mem.GuestMemSys.rd_f32(addr + 16u64)
+        max_depth: port_guest_mem.GuestMemSys.rd_f32(addr + 20u64)
+    }
+}
+
+pub fn rd_stencil_op_state(addr: u64) -> vulkan_types.VkStencilOpState needs { port_guest_mem.GuestMemSys } {
+    vulkan_types.VkStencilOpState {
+        fail_op: port_guest_mem.GuestMemSys.rd_u32(addr)
+        pass_op: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        depth_fail_op: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        compare_op: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        compare_mask: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        write_mask: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        reference: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+    }
+}
+
+pub fn rd_clear_color_for_format(addr: u64, vk_format: u32) -> vulkan_pipeline.ClearColor needs { port_guest_mem.GuestMemSys } {
+    if vulkan_types.vk_is_uint_format(vk_format) {
+        .Uint(
+            port_guest_mem.GuestMemSys.rd_u32(addr),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 4u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 8u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 12u64),
+        )
+    } else if vulkan_types.vk_is_sint_format(vk_format) {
+        .Int(
+            port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed(),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed(),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).cast_signed(),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).cast_signed(),
+        )
+    } else {
+        .Float(
+            port_guest_mem.GuestMemSys.rd_f32(addr),
+            port_guest_mem.GuestMemSys.rd_f32(addr + 4u64),
+            port_guest_mem.GuestMemSys.rd_f32(addr + 8u64),
+            port_guest_mem.GuestMemSys.rd_f32(addr + 12u64),
+        )
+    }
+}
+
+pub fn rd_clear_value_for_format(addr: u64, vk_format: u32) -> vulkan_pipeline.ClearValue needs { port_guest_mem.GuestMemSys } {
+    if vulkan_types.vk_is_depth_stencil(vk_format) {
+        .DepthStencil {
+            depth: port_guest_mem.GuestMemSys.rd_f32(addr)
+            stencil: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        }
+    } else {
+        .Color(rd_clear_color_for_format(addr, vk_format))
+    }
+}
+
+/// Read `VkBufferCreateInfo` (56 bytes) from unaligned `addr`.
+pub fn read_buffer_create_info(
+    addr: u64,
+) -> vulkan_types.VkBufferCreateInfo needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let p_next = check_struct_header(addr, 56u64, vulkan_types.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)?
+    reject_deferred_pnext(p_next)?
+    vulkan_types.VkBufferCreateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+        p_next: p_next
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        size: port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+        sharing_mode: port_guest_mem.GuestMemSys.rd_u32(addr + 36u64)
+        queue_family_index_count: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+        p_queue_family_indices: port_guest_mem.GuestMemSys.rd_u64(addr + 48u64)
+    }
+}
+
+/// Read `VkImageCreateInfo` (88 bytes) from unaligned `addr`.
+pub fn read_image_create_info(
+    addr: u64,
+) -> vulkan_types.VkImageCreateInfo needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let p_next = check_struct_header(addr, 88u64, vulkan_types.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)?
+    reject_deferred_pnext(p_next)?
+    vulkan_types.VkImageCreateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
+        p_next: p_next
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        image_type: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        extent: rd_extent3d(addr + 28u64)
+        mip_levels: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+        array_layers: port_guest_mem.GuestMemSys.rd_u32(addr + 44u64)
+        samples: port_guest_mem.GuestMemSys.rd_u32(addr + 48u64)
+        tiling: port_guest_mem.GuestMemSys.rd_u32(addr + 52u64)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 56u64)
+        sharing_mode: port_guest_mem.GuestMemSys.rd_u32(addr + 60u64)
+        queue_family_index_count: port_guest_mem.GuestMemSys.rd_u32(addr + 64u64)
+        p_queue_family_indices: port_guest_mem.GuestMemSys.rd_u64(addr + 72u64)
+        initial_layout: port_guest_mem.GuestMemSys.rd_u32(addr + 80u64)
+    }
+}
+
+/// Read `VkBufferViewCreateInfo` (56 bytes) from unaligned `addr`.
+pub fn read_buffer_view_create_info(
+    addr: u64,
+) -> vulkan_types.VkBufferViewCreateInfo needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let p_next = check_struct_header(addr, 56u64, vulkan_types.VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO)?
+    reject_deferred_pnext(p_next)?
+    vulkan_types.VkBufferViewCreateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO
+        p_next: p_next
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        buffer: port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+        offset: port_guest_mem.GuestMemSys.rd_u64(addr + 40u64)
+        range: port_guest_mem.GuestMemSys.rd_u64(addr + 48u64)
+    }
+}
+
+/// Read `VkImageViewCreateInfo` (80 bytes) plus optional `VkImageViewMinLodCreateInfoEXT`.
+pub fn read_image_view_create_info(
+    addr: u64,
+) -> (vulkan_types.VkImageViewCreateInfo, f32) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let p_next = check_struct_header(addr, 80u64, vulkan_types.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO)?
+    let min_lod: f32 = 0.0f32
+    let cur = p_next
+    let steps: u64 = 0
+    while cur != 0 {
+        if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) {
+            fail .InvalidArgument
+        }
+        let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT {
+            if !guest_range_ok(cur, 24u64) { fail .InvalidArgument }
+            min_lod = port_guest_mem.GuestMemSys.rd_f32(cur + 16u64)
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO {
+            fail vulkan_resources.err_extension_not_present()
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        steps += 1
+    }
+    let ci = vulkan_types.VkImageViewCreateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+        p_next: p_next
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        image: port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
+        view_type: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 36u64)
+        components: vulkan_types.VkComponentMapping {
+            r: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+            g: port_guest_mem.GuestMemSys.rd_u32(addr + 44u64)
+            b: port_guest_mem.GuestMemSys.rd_u32(addr + 48u64)
+            a: port_guest_mem.GuestMemSys.rd_u32(addr + 52u64)
+        }
+        subresource_range: rd_subresource_range(addr + 56u64)
+    }
+    (ci, min_lod)
+}
+
+/// Read `VkSamplerCreateInfo` (80 bytes) plus optional `VkSamplerReductionModeCreateInfo`.
+pub fn read_sampler_create_info(
+    addr: u64,
+) -> (vulkan_types.VkSamplerCreateInfo, vulkan_resources.SamplerCreateOptions) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let p_next = check_struct_header(addr, 80u64, vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)?
+    let opts = vulkan_resources.SamplerCreateOptions {}
+    let cur = p_next
+    let steps: u64 = 0
+    while cur != 0 {
+        if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) {
+            fail .InvalidArgument
+        }
+        let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+        if stype == STYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO {
+            if !guest_range_ok(cur, 24u64) { fail .InvalidArgument }
+            opts.reduction_mode = port_guest_mem.GuestMemSys.rd_u32(cur + 16u64)
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO {
+            fail vulkan_resources.err_extension_not_present()
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        steps += 1
+    }
+    let ci = vulkan_types.VkSamplerCreateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO
+        p_next: p_next
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        mag_filter: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        min_filter: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        mipmap_mode: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64)
+        address_mode_u: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+        address_mode_v: port_guest_mem.GuestMemSys.rd_u32(addr + 36u64)
+        address_mode_w: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+        mip_lod_bias: port_guest_mem.GuestMemSys.rd_f32(addr + 44u64)
+        anisotropy_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 48u64)
+        max_anisotropy: port_guest_mem.GuestMemSys.rd_f32(addr + 52u64)
+        compare_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 56u64)
+        compare_op: port_guest_mem.GuestMemSys.rd_u32(addr + 60u64)
+        min_lod: port_guest_mem.GuestMemSys.rd_f32(addr + 64u64)
+        max_lod: port_guest_mem.GuestMemSys.rd_f32(addr + 68u64)
+        border_color: port_guest_mem.GuestMemSys.rd_u32(addr + 72u64)
+        unnormalized_coordinates: port_guest_mem.GuestMemSys.rd_u32(addr + 76u64)
+    }
+    (ci, opts)
+}
+
+/// Read `VkSwapchainCreateInfoKHR` (104 bytes) from unaligned `addr`.
+pub fn read_swapchain_create_info(
+    addr: u64,
+) -> vulkan_types.VkSwapchainCreateInfoKHR needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let p_next = check_struct_header(addr, 104u64, vulkan_types.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)?
+    reject_deferred_pnext(p_next)?
+    vulkan_types.VkSwapchainCreateInfoKHR {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR
+        p_next: p_next
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        surface: port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
+        min_image_count: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+        image_format: port_guest_mem.GuestMemSys.rd_u32(addr + 36u64)
+        image_color_space: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+        image_extent: vulkan_types.VkExtent2D {
+            width: port_guest_mem.GuestMemSys.rd_u32(addr + 44u64)
+            height: port_guest_mem.GuestMemSys.rd_u32(addr + 48u64)
+        }
+        image_array_layers: port_guest_mem.GuestMemSys.rd_u32(addr + 52u64)
+        image_usage: port_guest_mem.GuestMemSys.rd_u32(addr + 56u64)
+        image_sharing_mode: port_guest_mem.GuestMemSys.rd_u32(addr + 60u64)
+        queue_family_index_count: port_guest_mem.GuestMemSys.rd_u32(addr + 64u64)
+        p_queue_family_indices: port_guest_mem.GuestMemSys.rd_u64(addr + 72u64)
+        pre_transform: port_guest_mem.GuestMemSys.rd_u32(addr + 80u64)
+        composite_alpha: port_guest_mem.GuestMemSys.rd_u32(addr + 84u64)
+        present_mode: port_guest_mem.GuestMemSys.rd_u32(addr + 88u64)
+        clipped: port_guest_mem.GuestMemSys.rd_u32(addr + 92u64)
+        old_swapchain: port_guest_mem.GuestMemSys.rd_u64(addr + 96u64)
+    }
+}

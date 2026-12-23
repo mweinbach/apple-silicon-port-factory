@@ -1,0 +1,601 @@
+/// `vulkan-1.dll` export table (`VULKAN_EXPORT_NAMES`), `DllRegistry`
+/// registration, deterministic `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`
+/// lookup, and Win64 ABI dispatch in `[dispatch_base, dispatch_end)`.
+///
+/// Every resolved function pointer is a synthetic non-guest VA at
+/// `dispatch_base + index * 16` (`DISPATCH_STRIDE = 16`); zero `PROT_EXEC`
+/// pages are allocated.
+namespace win32_vulkan
+
+/// Exact number of canonical `vulkan-1.dll` entrypoints wired by `win32_vulkan`.
+pub const VULKAN_EXPORT_COUNT: u64 = 147
+
+/// Exclusive upper bound of the default dispatch VA band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VULKAN_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Errors returned when registering exports at an invalid target VA base.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Canonical `vulkan-1.dll` export names in exact dispatch-slot order (`0..147`).
+/// Only genuinely implemented entrypoints are listed; deferred RT, mesh, query,
+/// sparse, YCbCr, indirect, and `VK_EXT_metal_surface` procs are omitted.
+pub const VULKAN_EXPORT_NAMES: [str; 147] = [
+    // Global (0..5)
+    "vkGetInstanceProcAddr",
+    "vkEnumerateInstanceVersion",
+    "vkEnumerateInstanceExtensionProperties",
+    "vkEnumerateInstanceLayerProperties",
+    "vkCreateInstance",
+
+    // Instance (5..27)
+    "vkDestroyInstance",
+    "vkEnumeratePhysicalDevices",
+    "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceProperties2",
+    "vkGetPhysicalDeviceFeatures",
+    "vkGetPhysicalDeviceFeatures2",
+    "vkGetPhysicalDeviceMemoryProperties",
+    "vkGetPhysicalDeviceMemoryProperties2",
+    "vkGetPhysicalDeviceQueueFamilyProperties",
+    "vkGetPhysicalDeviceQueueFamilyProperties2",
+    "vkGetPhysicalDeviceFormatProperties",
+    "vkGetPhysicalDeviceFormatProperties2",
+    "vkEnumerateDeviceExtensionProperties",
+    "vkCreateDevice",
+    "vkGetDeviceProcAddr",
+    "vkCreateWin32SurfaceKHR",
+    "vkGetPhysicalDeviceWin32PresentationSupportKHR",
+    "vkDestroySurfaceKHR",
+    "vkGetPhysicalDeviceSurfaceSupportKHR",
+    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+    "vkGetPhysicalDeviceSurfaceFormatsKHR",
+    "vkGetPhysicalDeviceSurfacePresentModesKHR",
+
+    // Device & queue (27..33)
+    "vkDestroyDevice",
+    "vkDeviceWaitIdle",
+    "vkGetDeviceQueue",
+    "vkQueueWaitIdle",
+    "vkQueueSubmit",
+    "vkQueueSubmit2",
+
+    // Memory (33..42)
+    "vkAllocateMemory",
+    "vkFreeMemory",
+    "vkMapMemory",
+    "vkMapMemory2",
+    "vkUnmapMemory",
+    "vkUnmapMemory2",
+    "vkFlushMappedMemoryRanges",
+    "vkInvalidateMappedMemoryRanges",
+    "vkGetDeviceMemoryCommitment",
+
+    // Buffers, images, views, samplers (42..64)
+    "vkCreateBuffer",
+    "vkDestroyBuffer",
+    "vkGetBufferMemoryRequirements",
+    "vkGetBufferMemoryRequirements2",
+    "vkGetDeviceBufferMemoryRequirements",
+    "vkBindBufferMemory",
+    "vkBindBufferMemory2",
+    "vkGetBufferDeviceAddress",
+    "vkCreateImage",
+    "vkDestroyImage",
+    "vkGetImageMemoryRequirements",
+    "vkGetImageMemoryRequirements2",
+    "vkGetDeviceImageMemoryRequirements",
+    "vkBindImageMemory",
+    "vkBindImageMemory2",
+    "vkGetImageSubresourceLayout",
+    "vkCreateBufferView",
+    "vkDestroyBufferView",
+    "vkCreateImageView",
+    "vkDestroyImageView",
+    "vkCreateSampler",
+    "vkDestroySampler",
+
+    // Descriptors & pipeline layouts (64..74)
+    "vkCreateDescriptorSetLayout",
+    "vkDestroyDescriptorSetLayout",
+    "vkCreatePipelineLayout",
+    "vkDestroyPipelineLayout",
+    "vkCreateDescriptorPool",
+    "vkDestroyDescriptorPool",
+    "vkResetDescriptorPool",
+    "vkAllocateDescriptorSets",
+    "vkFreeDescriptorSets",
+    "vkUpdateDescriptorSets",
+
+    // Sync (74..89)
+    "vkCreateFence",
+    "vkDestroyFence",
+    "vkResetFences",
+    "vkGetFenceStatus",
+    "vkWaitForFences",
+    "vkCreateSemaphore",
+    "vkDestroySemaphore",
+    "vkGetSemaphoreCounterValue",
+    "vkSignalSemaphore",
+    "vkWaitSemaphores",
+    "vkCreateEvent",
+    "vkDestroyEvent",
+    "vkGetEventStatus",
+    "vkSetEvent",
+    "vkResetEvent",
+
+    // Shaders, caches, render passes, framebuffers, pipelines (89..102)
+    "vkCreateShaderModule",
+    "vkDestroyShaderModule",
+    "vkCreatePipelineCache",
+    "vkDestroyPipelineCache",
+    "vkGetPipelineCacheData",
+    "vkMergePipelineCaches",
+    "vkCreateRenderPass",
+    "vkDestroyRenderPass",
+    "vkCreateFramebuffer",
+    "vkDestroyFramebuffer",
+    "vkCreateComputePipelines",
+    "vkCreateGraphicsPipelines",
+    "vkDestroyPipeline",
+
+    // Command pools & command buffers (102..110)
+    "vkCreateCommandPool",
+    "vkDestroyCommandPool",
+    "vkResetCommandPool",
+    "vkAllocateCommandBuffers",
+    "vkFreeCommandBuffers",
+    "vkBeginCommandBuffer",
+    "vkEndCommandBuffer",
+    "vkResetCommandBuffer",
+
+    // Swapchain (110..116)
+    "vkCreateSwapchainKHR",
+    "vkDestroySwapchainKHR",
+    "vkGetSwapchainImagesKHR",
+    "vkAcquireNextImageKHR",
+    "vkAcquireNextImage2KHR",
+    "vkQueuePresentKHR",
+
+    // Command recording (116..147)
+    "vkCmdBeginRenderPass",
+    "vkCmdNextSubpass",
+    "vkCmdEndRenderPass",
+    "vkCmdBeginRendering",
+    "vkCmdEndRendering",
+    "vkCmdBindPipeline",
+    "vkCmdBindDescriptorSets",
+    "vkCmdPushConstants",
+    "vkCmdBindVertexBuffers",
+    "vkCmdBindIndexBuffer",
+    "vkCmdSetViewport",
+    "vkCmdSetScissor",
+    "vkCmdSetBlendConstants",
+    "vkCmdSetStencilReference",
+    "vkCmdSetCullMode",
+    "vkCmdSetFrontFace",
+    "vkCmdSetPrimitiveTopology",
+    "vkCmdDraw",
+    "vkCmdDrawIndexed",
+    "vkCmdDispatch",
+    "vkCmdCopyBuffer",
+    "vkCmdCopyImage",
+    "vkCmdCopyBufferToImage",
+    "vkCmdCopyImageToBuffer",
+    "vkCmdBlitImage",
+    "vkCmdFillBuffer",
+    "vkCmdUpdateBuffer",
+    "vkCmdClearColorImage",
+    "vkCmdClearDepthStencilImage",
+    "vkCmdPipelineBarrier",
+    "vkCmdPipelineBarrier2",
+]
+
+priv const FIRST_INSTANCE_SLOT: u64 = 5
+priv const FIRST_DEVICE_SLOT: u64 = 27
+priv const SLOT_CREATE_WIN32_SURFACE: u64 = 20
+priv const SLOT_WIN32_PRESENT_SUPPORT: u64 = 21
+priv const SLOT_DESTROY_SURFACE: u64 = 22
+priv const SLOT_SURFACE_PRESENT_MODES: u64 = 26
+priv const SLOT_CREATE_SWAPCHAIN: u64 = 110
+priv const SLOT_QUEUE_PRESENT: u64 = 115
+
+/// Return the synthetic thunk VA for canonical export slot `index` at `DISPATCH_BASE`.
+pub fn export_va(index: u64) -> u64 {
+    DISPATCH_BASE + index * DISPATCH_STRIDE
+}
+
+/// Return the synthetic thunk VA for canonical export slot `index` on `st`.
+pub fn VulkanBridgeState.slot_va(st: VulkanBridgeState, index: u64) -> u64 {
+    st.dispatch_base + index * DISPATCH_STRIDE
+}
+
+/// Return `true` iff `va` is a `DISPATCH_STRIDE`-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_vulkan_va(va: u64) -> bool {
+    is_vulkan_va_at(va, DISPATCH_BASE)
+}
+
+/// Return `true` iff `va` is a `DISPATCH_STRIDE`-aligned slot in `st`'s dispatch band.
+pub fn VulkanBridgeState.is_vulkan_va(st: VulkanBridgeState, va: u64) -> bool {
+    is_vulkan_va_at(va, st.dispatch_base)
+}
+
+priv fn is_vulkan_va_at(va: u64, base: u64) -> bool {
+    let span = VULKAN_EXPORT_COUNT * DISPATCH_STRIDE
+    let end = match (try port_bytes.checked_add_u64(base, span)) {
+        .Ok(e) => e
+        .Err(_) => return false
+    }
+    if va < base || va >= end {
+        return false
+    }
+    ((va - base) & (DISPATCH_STRIDE - 1u64)) == 0u64
+}
+
+/// Resolve a canonical Vulkan entrypoint name (or promoted KHR/EXT alias) to its slot index.
+pub fn proc_slot_by_name(name: str) -> Option<u64> {
+    let canonical: str = match name {
+        "vkGetPhysicalDeviceProperties2KHR" => "vkGetPhysicalDeviceProperties2"
+        "vkGetPhysicalDeviceFeatures2KHR" => "vkGetPhysicalDeviceFeatures2"
+        "vkGetPhysicalDeviceMemoryProperties2KHR" => "vkGetPhysicalDeviceMemoryProperties2"
+        "vkGetPhysicalDeviceQueueFamilyProperties2KHR" => "vkGetPhysicalDeviceQueueFamilyProperties2"
+        "vkGetPhysicalDeviceFormatProperties2KHR" => "vkGetPhysicalDeviceFormatProperties2"
+        "vkQueueSubmit2KHR" => "vkQueueSubmit2"
+        "vkMapMemory2KHR" => "vkMapMemory2"
+        "vkUnmapMemory2KHR" => "vkUnmapMemory2"
+        "vkGetBufferMemoryRequirements2KHR" => "vkGetBufferMemoryRequirements2"
+        "vkGetDeviceBufferMemoryRequirementsKHR" => "vkGetDeviceBufferMemoryRequirements"
+        "vkBindBufferMemory2KHR" => "vkBindBufferMemory2"
+        "vkGetBufferDeviceAddressKHR" => "vkGetBufferDeviceAddress"
+        "vkGetImageMemoryRequirements2KHR" => "vkGetImageMemoryRequirements2"
+        "vkGetDeviceImageMemoryRequirementsKHR" => "vkGetDeviceImageMemoryRequirements"
+        "vkBindImageMemory2KHR" => "vkBindImageMemory2"
+        "vkGetSemaphoreCounterValueKHR" => "vkGetSemaphoreCounterValue"
+        "vkSignalSemaphoreKHR" => "vkSignalSemaphore"
+        "vkWaitSemaphoresKHR" => "vkWaitSemaphores"
+        "vkCmdBeginRenderingKHR" => "vkCmdBeginRendering"
+        "vkCmdEndRenderingKHR" => "vkCmdEndRendering"
+        "vkCmdSetCullModeEXT" => "vkCmdSetCullMode"
+        "vkCmdSetFrontFaceEXT" => "vkCmdSetFrontFace"
+        "vkCmdSetPrimitiveTopologyEXT" => "vkCmdSetPrimitiveTopology"
+        "vkCmdPipelineBarrier2KHR" => "vkCmdPipelineBarrier2"
+        _ => name
+    }
+    for i in 0u64..VULKAN_EXPORT_COUNT {
+        if VULKAN_EXPORT_NAMES[i] == canonical {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Register all `VULKAN_EXPORT_NAMES` on `vulkan-1.dll` in `reg` at `DISPATCH_BASE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..VULKAN_EXPORT_COUNT {
+        let name = VULKAN_EXPORT_NAMES[i]
+        reg.register_export(VULKAN_DLL, .Name(name.clone()), .FnPtr(export_va(i)))
+    }
+}
+
+/// Register all `VULKAN_EXPORT_NAMES` on `vulkan-1.dll` in `reg` at `base + i * stride`.
+/// Validates the entire range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let span = try { port_bytes.checked_mul_u64(VULKAN_EXPORT_COUNT - 1u64, stride)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
+        _ => fail .AddressOverflow
+    }
+    for i in 0u64..VULKAN_EXPORT_COUNT {
+        let name = VULKAN_EXPORT_NAMES[i]
+        reg.register_export(VULKAN_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+/// Resolve `name` via `vkGetInstanceProcAddr` semantics against `st`.
+///
+/// - When `instance == 0`, only global commands (`0..5`) resolve.
+/// - When `instance != 0`, validates `instance` is live, resolves global,
+///   enabled-extension instance commands, and dispatchable device commands.
+/// - Unknown or deferred entrypoints return `0`.
+pub fn vk_get_instance_proc_addr(
+    st: VulkanBridgeState,
+    instance: u64,
+    name: str,
+) -> u64 {
+    let .Some(slot) = proc_slot_by_name(name) else {
+        return 0u64
+    }
+    if slot < FIRST_INSTANCE_SLOT {
+        return st.slot_va(slot)
+    }
+    if instance == vulkan_types.VK_NULL_HANDLE {
+        return 0u64
+    }
+    let .Some(.Some(ie)) = st.instances.get_view(instance) else {
+        return 0u64
+    }
+    if slot == SLOT_CREATE_WIN32_SURFACE || slot == SLOT_WIN32_PRESENT_SUPPORT {
+        if !ie.win32_surface_enabled {
+            return 0u64
+        }
+    } else if slot >= SLOT_DESTROY_SURFACE && slot <= SLOT_SURFACE_PRESENT_MODES {
+        if !ie.surface_enabled && !ie.win32_surface_enabled {
+            return 0u64
+        }
+    }
+    st.slot_va(slot)
+}
+
+/// Resolve `name` via `vkGetDeviceProcAddr` semantics against `st`.
+///
+/// - Returns `0` when `device == 0` or stale, for global/instance commands, for
+///   swapchain commands when `VK_KHR_swapchain` was not enabled, or for any
+///   unknown/deferred entrypoint.
+pub fn vk_get_device_proc_addr(
+    st: VulkanBridgeState,
+    device: u64,
+    name: str,
+) -> u64 {
+    if device == vulkan_types.VK_NULL_HANDLE {
+        return 0u64
+    }
+    let .Some(slot) = proc_slot_by_name(name) else {
+        return 0u64
+    }
+    if slot < FIRST_DEVICE_SLOT {
+        return 0u64
+    }
+    let .Some(.Some(de)) = st.devices.get_view(device) else {
+        return 0u64
+    }
+    if slot >= SLOT_CREATE_SWAPCHAIN && slot <= SLOT_QUEUE_PRESENT && !de.swapchain_enabled {
+        return 0u64
+    }
+    st.slot_va(slot)
+}
+
+priv fn api_get_instance_proc_addr_guest(
+    st: VulkanBridgeState,
+    instance: u64,
+    p_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_name == 0u64 { return 0u64 }
+    let .Ok(name) = (try rd_cstr_checked(p_name)) else { return 0u64 }
+    vk_get_instance_proc_addr(st, instance, name)
+}
+
+priv fn api_get_device_proc_addr_guest(
+    st: VulkanBridgeState,
+    device: u64,
+    p_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_name == 0u64 { return 0u64 }
+    let .Ok(name) = (try rd_cstr_checked(p_name)) else { return 0u64 }
+    vk_get_device_proc_addr(st, device, name)
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Win64 dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_cmd_slot(
+    mut st: VulkanBridgeState,
+    slot: u64,
+    a: Win64Args,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        116 => api_cmd_begin_render_pass(mut st, a.rcx, a.rdx, a.u32(2))
+        117 => api_cmd_next_subpass(mut st, a.rcx, a.u32(1))
+        118 => api_cmd_end_render_pass(mut st, a.rcx)
+        119 => api_cmd_begin_rendering(mut st, a.rcx, a.rdx)
+        120 => api_cmd_end_rendering(mut st, a.rcx)
+        121 => api_cmd_bind_pipeline(mut st, a.rcx, a.u32(1), a.r8)
+        122 => api_cmd_bind_descriptor_sets(
+            mut st, a.rcx, a.u32(1), a.r8, a.u32(3),
+            a.u32(4), a.arg(5), a.u32(6), a.arg(7),
+        )
+        123 => api_cmd_push_constants(mut st, a.rcx, a.rdx, a.u32(2), a.u32(3), a.u32(4), a.arg(5))
+        124 => api_cmd_bind_vertex_buffers(mut st, a.rcx, a.u32(1), a.u32(2), a.r9, a.arg(4))
+        125 => api_cmd_bind_index_buffer(mut st, a.rcx, a.rdx, a.r8, a.u32(3))
+        126 => api_cmd_set_viewport(mut st, a.rcx, a.u32(1), a.u32(2), a.r9)
+        127 => api_cmd_set_scissor(mut st, a.rcx, a.u32(1), a.u32(2), a.r9)
+        128 => api_cmd_set_blend_constants(mut st, a.rcx, a.rdx)
+        129 => api_cmd_set_stencil_reference(mut st, a.rcx, a.u32(1), a.u32(2))
+        130 => api_cmd_set_cull_mode(mut st, a.rcx, a.u32(1))
+        131 => api_cmd_set_front_face(mut st, a.rcx, a.u32(1))
+        132 => api_cmd_set_primitive_topology(mut st, a.rcx, a.u32(1))
+        133 => api_cmd_draw(mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3), a.u32(4))
+        134 => api_cmd_draw_indexed(mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3), a.i32(4), a.u32(5))
+        135 => api_cmd_dispatch(mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3))
+        136 => api_cmd_copy_buffer(mut st, a.rcx, a.rdx, a.r8, a.u32(3), a.arg(4))
+        137 => api_cmd_copy_image(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.u32(4), a.u32(5), a.arg(6))
+        138 => api_cmd_copy_buffer_to_image(mut st, a.rcx, a.rdx, a.r8, a.u32(3), a.u32(4), a.arg(5))
+        139 => api_cmd_copy_image_to_buffer(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.u32(4), a.arg(5))
+        140 => api_cmd_blit_image(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.u32(4), a.u32(5), a.arg(6), a.u32(7))
+        141 => api_cmd_fill_buffer(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4))
+        142 => api_cmd_update_buffer(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4))
+        143 => api_cmd_clear_color_image(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.u32(4), a.arg(5))
+        144 => api_cmd_clear_depth_stencil_image(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.u32(4), a.arg(5))
+        145 => api_cmd_pipeline_barrier(
+            mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3),
+            a.u32(4), a.arg(5), a.u32(6), a.arg(7), a.u32(8), a.arg(9),
+        )
+        146 => api_cmd_pipeline_barrier2(mut st, a.rcx, a.rdx)
+        _ => {}
+    }
+}
+
+priv fn dispatch_device_slot(
+    mut st: VulkanBridgeState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        27 => { api_destroy_device(mut st, a.rcx, a.rdx); 0u64 }
+        28 => vk_ret(api_device_wait_idle(mut st, a.rcx))
+        29 => { api_get_device_queue(mut st, a.rcx, a.u32(1), a.u32(2), a.r9); 0u64 }
+        30 => vk_ret(api_queue_wait_idle(mut st, a.rcx))
+        31 => vk_ret(api_queue_submit(mut st, a.rcx, a.u32(1), a.r8, a.r9))
+        32 => vk_ret(api_queue_submit2(mut st, a.rcx, a.u32(1), a.r8, a.r9))
+
+        33 => vk_ret(api_allocate_memory(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        34 => { api_free_memory(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        35 => vk_ret(api_map_memory(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4), a.arg(5)))
+        36 => vk_ret(api_map_memory2(mut st, a.rcx, a.rdx, a.r8))
+        37 => { api_unmap_memory(mut st, a.rcx, a.rdx); 0u64 }
+        38 => vk_ret(api_unmap_memory2(mut st, a.rcx, a.rdx))
+        39 => vk_ret(api_flush_mapped_memory_ranges(mut st, a.rcx, a.u32(1), a.r8))
+        40 => vk_ret(api_invalidate_mapped_memory_ranges(mut st, a.rcx, a.u32(1), a.r8))
+        41 => { api_get_device_memory_commitment(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+
+        42 => vk_ret(api_create_buffer(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        43 => { api_destroy_buffer(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        44 => { api_get_buffer_memory_requirements(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        45 => { api_get_buffer_memory_requirements2(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        46 => { api_get_device_buffer_memory_requirements(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        47 => vk_ret(api_bind_buffer_memory(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        48 => vk_ret(api_bind_buffer_memory2(mut st, a.rcx, a.u32(1), a.r8))
+        49 => api_get_buffer_device_address(mut st, a.rcx, a.rdx)
+        50 => vk_ret(api_create_image(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        51 => { api_destroy_image(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        52 => { api_get_image_memory_requirements(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        53 => { api_get_image_memory_requirements2(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        54 => { api_get_device_image_memory_requirements(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        55 => vk_ret(api_bind_image_memory(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        56 => vk_ret(api_bind_image_memory2(mut st, a.rcx, a.u32(1), a.r8))
+        57 => { api_get_image_subresource_layout(mut st, a.rcx, a.rdx, a.r8, a.r9); 0u64 }
+        58 => vk_ret(api_create_buffer_view(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        59 => { api_destroy_buffer_view(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        60 => vk_ret(api_create_image_view(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        61 => { api_destroy_image_view(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        62 => vk_ret(api_create_sampler(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        63 => { api_destroy_sampler(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+
+        64 => vk_ret(api_create_descriptor_set_layout(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        65 => { api_destroy_descriptor_set_layout(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        66 => vk_ret(api_create_pipeline_layout(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        67 => { api_destroy_pipeline_layout(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        68 => vk_ret(api_create_descriptor_pool(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        69 => { api_destroy_descriptor_pool(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        70 => vk_ret(api_reset_descriptor_pool(mut st, a.rcx, a.rdx, a.u32(2)))
+        71 => vk_ret(api_allocate_descriptor_sets(mut st, a.rcx, a.rdx, a.r8))
+        72 => vk_ret(api_free_descriptor_sets(mut st, a.rcx, a.rdx, a.u32(2), a.r9))
+        73 => { api_update_descriptor_sets(mut st, a.rcx, a.u32(1), a.r8, a.u32(3), a.arg(4)); 0u64 }
+
+        74 => vk_ret(api_create_fence(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        75 => { api_destroy_fence(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        76 => vk_ret(api_reset_fences(mut st, a.rcx, a.u32(1), a.r8))
+        77 => vk_ret(api_get_fence_status(mut st, a.rcx, a.rdx))
+        78 => vk_ret(api_wait_for_fences(mut st, a.rcx, a.u32(1), a.r8, a.u32(3), a.arg(4)))
+        79 => vk_ret(api_create_semaphore(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        80 => { api_destroy_semaphore(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        81 => vk_ret(api_get_semaphore_counter_value(mut st, a.rcx, a.rdx, a.r8))
+        82 => vk_ret(api_signal_semaphore(mut st, a.rcx, a.rdx))
+        83 => vk_ret(api_wait_semaphores(mut st, a.rcx, a.rdx, a.r8))
+        84 => vk_ret(api_create_event(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        85 => { api_destroy_event(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        86 => vk_ret(api_get_event_status(mut st, a.rcx, a.rdx))
+        87 => vk_ret(api_set_event(mut st, a.rcx, a.rdx))
+        88 => vk_ret(api_reset_event(mut st, a.rcx, a.rdx))
+
+        89 => vk_ret(api_create_shader_module(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        90 => { api_destroy_shader_module(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        91 => vk_ret(api_create_pipeline_cache(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        92 => { api_destroy_pipeline_cache(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        93 => vk_ret(api_get_pipeline_cache_data(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        94 => vk_ret(api_merge_pipeline_caches(mut st, a.rcx, a.rdx, a.u32(2), a.r9))
+        95 => vk_ret(api_create_render_pass(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        96 => { api_destroy_render_pass(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        97 => vk_ret(api_create_framebuffer(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        98 => { api_destroy_framebuffer(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        99 => vk_ret(api_create_compute_pipelines(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.arg(4), a.arg(5)))
+        100 => vk_ret(api_create_graphics_pipelines(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.arg(4), a.arg(5)))
+        101 => { api_destroy_pipeline(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+
+        102 => vk_ret(api_create_command_pool(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        103 => { api_destroy_command_pool(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        104 => vk_ret(api_reset_command_pool(mut st, a.rcx, a.rdx, a.u32(2)))
+        105 => vk_ret(api_allocate_command_buffers(mut st, a.rcx, a.rdx, a.r8))
+        106 => { api_free_command_buffers(mut st, a.rcx, a.rdx, a.u32(2), a.r9); 0u64 }
+        107 => vk_ret(api_begin_command_buffer(mut st, a.rcx, a.rdx))
+        108 => vk_ret(api_end_command_buffer(mut st, a.rcx))
+        109 => vk_ret(api_reset_command_buffer(mut st, a.rcx, a.u32(1)))
+
+        110 => vk_ret(api_create_swapchain_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        111 => { api_destroy_swapchain_khr(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        112 => vk_ret(api_get_swapchain_images_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        113 => vk_ret(api_acquire_next_image_khr(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4), a.arg(5)))
+        114 => vk_ret(api_acquire_next_image2_khr(mut st, a.rcx, a.rdx, a.r8))
+        115 => vk_ret(api_queue_present_khr(mut st, a.rcx, a.rdx))
+
+        _ => vk_ret(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    }
+}
+
+/// Dispatch a synthetic `vulkan-1.dll` thunk `va` using Win64 arguments `a`
+/// (`rcx..r9`, stack args at `[rsp + 0x20 + k*8]`).
+/// Returns `.None` iff `va` is not a `DISPATCH_STRIDE`-aligned slot in `st`'s band.
+pub fn dispatch_va(
+    mut st: VulkanBridgeState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+    if !st.is_vulkan_va(va) {
+        return .None
+    }
+    let slot = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if slot >= 116u64 {
+        dispatch_cmd_slot(mut st, slot, a)
+        return .Some(0u64)
+    }
+    if slot >= FIRST_DEVICE_SLOT {
+        return .Some(dispatch_device_slot(mut st, slot, a))
+    }
+    let ret: u64 = match slot {
+        0 => api_get_instance_proc_addr_guest(st, a.rcx, a.rdx)
+        1 => vk_ret(api_enumerate_instance_version(a.rcx))
+        2 => vk_ret(api_enumerate_instance_extension_properties(a.rcx, a.rdx, a.r8))
+        3 => vk_ret(api_enumerate_instance_layer_properties(a.rcx, a.rdx))
+        4 => vk_ret(api_create_instance(mut st, a.rcx, a.rdx, a.r8))
+
+        5 => { api_destroy_instance(mut st, a.rcx, a.rdx); 0u64 }
+        6 => vk_ret(api_enumerate_physical_devices(mut st, a.rcx, a.rdx, a.r8))
+        7 => { api_get_physical_device_properties(mut st, a.rcx, a.rdx); 0u64 }
+        8 => { api_get_physical_device_properties2(mut st, a.rcx, a.rdx); 0u64 }
+        9 => { api_get_physical_device_features(mut st, a.rcx, a.rdx); 0u64 }
+        10 => { api_get_physical_device_features2(mut st, a.rcx, a.rdx); 0u64 }
+        11 => { api_get_physical_device_memory_properties(mut st, a.rcx, a.rdx); 0u64 }
+        12 => { api_get_physical_device_memory_properties2(mut st, a.rcx, a.rdx); 0u64 }
+        13 => { api_get_physical_device_queue_family_properties(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        14 => { api_get_physical_device_queue_family_properties2(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        15 => { api_get_physical_device_format_properties(mut st, a.rcx, a.u32(1), a.r8); 0u64 }
+        16 => { api_get_physical_device_format_properties2(mut st, a.rcx, a.u32(1), a.r8); 0u64 }
+        17 => vk_ret(api_enumerate_device_extension_properties(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        18 => vk_ret(api_create_device(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        19 => api_get_device_proc_addr_guest(st, a.rcx, a.rdx)
+        20 => vk_ret(api_create_win32_surface_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        21 => api_get_physical_device_win32_presentation_support_khr(st, a.rcx, a.u32(1)).to_u64()
+        22 => { api_destroy_surface_khr(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        23 => vk_ret(api_get_physical_device_surface_support_khr(mut st, a.rcx, a.u32(1), a.r8, a.r9))
+        24 => vk_ret(api_get_physical_device_surface_capabilities_khr(mut st, a.rcx, a.rdx, a.r8))
+        25 => vk_ret(api_get_physical_device_surface_formats_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        26 => vk_ret(api_get_physical_device_surface_present_modes_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        _ => vk_ret(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    }
+    .Some(ret)
+}
