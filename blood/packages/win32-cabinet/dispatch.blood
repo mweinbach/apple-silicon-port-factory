@@ -1,0 +1,582 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch for:
+/// - `cabinet.dll` (6 exports: `FDICreate`, `FDIIsCabinet`, `FDICopy`,
+///   `FDITruncateCabinet`, `FDIDestroy`, `FCICreate`)
+/// - `lz32.dll` (12 exports: `LZOpenFile{A,W}`, `LZInit`, `LZStart`, `LZCopy`,
+///   `LZSeek`, `LZRead`, `LZClose`, `LZDone`, `GetExpandedName{A,W}`,
+///   `CopyLZFile`)
+/// - `ntdll.dll` compression helper (5 exports:
+///   `RtlGetCompressionWorkSpaceSize`, `RtlCompressBuffer`,
+///   `RtlDecompressBuffer`, `RtlDecompressBufferEx`, `RtlDecompressFragment`)
+///
+/// Note on `port_manifest.dll_map.canonical_dll`: `lz32.dll` canonicalizes to
+/// `kernel32.dll` (matching Windows 10/11 forwarders), so registering under
+/// `"lz32.dll"` resolves cleanly for lookups against `"lz32.dll"`, `"LZ32.DLL"`,
+/// and `"kernel32.dll"`.
+///
+/// `register_exports` registers `cabinet.dll` (6) + `lz32.dll` (12) only;
+/// callers such as `port-runner` opt in to `ntdll.dll` compression bindings via
+/// `register_ntdll_compression_exports` (or `register_all_exports`) so wiring
+/// `Rtl*Compress*` never collides with `win32_ntdll` unexpectedly.
+///
+/// Win64 `HostCall` stack-argument convention: arguments `0..=3` arrive in
+/// `rcx`, `rdx`, `r8`, `r9`; argument `4 + k` (`k >= 0`) lives at
+/// `[rsp + 0x20 + k * 8]` (read unaligned-safely via `port_guest_mem`).
+///
+/// Return-value widening into Win64 `RAX`:
+/// - `BOOL` (`i32`) and `NTSTATUS` (`i32`): zero-extended 32-bit in `EAX`
+///   (matches `win32_ntdll` for `NTSTATUS`, e.g. `0xC000_0242`).
+/// - Signed `INT` / `LONG` (`lz32.dll` `LZERROR_*` negative codes): sign-extended
+///   into `RAX` (matches `win32_setupapi`).
+/// - Pointer / `HFDI` / `HFCI`: full 64-bit `u64`.
+namespace win32_cabinet
+
+/// Canonical DLL name for `cabinet.dll`.
+pub const CABINET_DLL: str = "cabinet.dll"
+/// DLL name passed to `DllRegistry` for `lz32.dll` exports.
+pub const LZ32_DLL: str = "lz32.dll"
+/// Canonical DLL name for `ntdll.dll` compression exports.
+pub const NTDLL_DLL: str = "ntdll.dll"
+
+/// Number of exports registered on `cabinet.dll`.
+pub const CABINET_EXPORT_COUNT: u64 = 6
+/// Number of exports registered on `lz32.dll`.
+pub const LZ32_EXPORT_COUNT: u64 = 12
+/// Number of `ntdll.dll` compression exports exposed via the helper.
+pub const NTDLL_COMPRESSION_EXPORT_COUNT: u64 = 5
+/// Default count registered by `register_exports` (`cabinet.dll` + `lz32.dll` = `18`).
+pub const DEFAULT_EXPORT_COUNT: u64 = 18
+/// Total distinct export dispatch slots (`6 + 12 + 5 = 23`).
+pub const EXPORT_COUNT: u64 = 23
+
+/// First dispatch index for `lz32.dll` exports.
+pub const LZ32_FIRST_INDEX: u64 = 6
+/// First dispatch index for `ntdll.dll` compression exports.
+pub const NTDLL_COMPRESSION_FIRST_INDEX: u64 = 18
+
+/// Default dispatch token base for the 5 `ntdll.dll` compression exports.
+pub const NTDLL_COMPRESSION_DISPATCH_BASE: u64 = DISPATCH_BASE + (NTDLL_COMPRESSION_FIRST_INDEX * DISPATCH_STRIDE)
+
+/// Exclusive upper bound of the default dispatch token range (`DISPATCH_BASE + 23 * 16`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20
+
+/// Exact export names for `cabinet.dll` (indices `0..6`).
+pub const CABINET_EXPORT_NAMES: [str; 6] = [
+    "FDICreate",
+    "FDIIsCabinet",
+    "FDICopy",
+    "FDITruncateCabinet",
+    "FDIDestroy",
+    "FCICreate",
+]
+
+/// Exact export names for `lz32.dll` (indices `6..18`).
+pub const LZ32_EXPORT_NAMES: [str; 12] = [
+    "LZOpenFileA",
+    "LZOpenFileW",
+    "LZInit",
+    "LZStart",
+    "LZCopy",
+    "LZSeek",
+    "LZRead",
+    "LZClose",
+    "LZDone",
+    "GetExpandedNameA",
+    "GetExpandedNameW",
+    "CopyLZFile",
+]
+
+/// Exact export names for `ntdll.dll` compression (indices `18..23`).
+pub const NTDLL_COMPRESSION_EXPORT_NAMES: [str; 5] = [
+    "RtlGetCompressionWorkSpaceSize",
+    "RtlCompressBuffer",
+    "RtlDecompressBuffer",
+    "RtlDecompressBufferEx",
+    "RtlDecompressFragment",
+]
+
+/// All 23 export names in canonical dispatch order.
+pub const ALL_EXPORT_NAMES: [str; 23] = [
+    // cabinet.dll (0..6)
+    "FDICreate",
+    "FDIIsCabinet",
+    "FDICopy",
+    "FDITruncateCabinet",
+    "FDIDestroy",
+    "FCICreate",
+    // lz32.dll (6..18)
+    "LZOpenFileA",
+    "LZOpenFileW",
+    "LZInit",
+    "LZStart",
+    "LZCopy",
+    "LZSeek",
+    "LZRead",
+    "LZClose",
+    "LZDone",
+    "GetExpandedNameA",
+    "GetExpandedNameW",
+    "CopyLZFile",
+    // ntdll.dll compression (18..23)
+    "RtlGetCompressionWorkSpaceSize",
+    "RtlCompressBuffer",
+    "RtlDecompressBuffer",
+    "RtlDecompressBufferEx",
+    "RtlDecompressFragment",
+]
+
+/// Typed identifier for every export implemented by `win32_cabinet`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    FdiCreate
+    FdiIsCabinet
+    FdiCopy
+    FdiTruncateCabinet
+    FdiDestroy
+    FciCreate
+    LzOpenFileA
+    LzOpenFileW
+    LzInit
+    LzStart
+    LzCopy
+    LzSeek
+    LzRead
+    LzClose
+    LzDone
+    GetExpandedNameA
+    GetExpandedNameW
+    CopyLzFile
+    RtlGetCompressionWorkSpaceSize
+    RtlCompressBuffer
+    RtlDecompressBuffer
+    RtlDecompressBufferEx
+    RtlDecompressFragment
+}
+
+/// Errors returned by `register_*_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the zero-based dispatch index (`0..EXPORT_COUNT`) of `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .FdiCreate => 0
+        .FdiIsCabinet => 1
+        .FdiCopy => 2
+        .FdiTruncateCabinet => 3
+        .FdiDestroy => 4
+        .FciCreate => 5
+        .LzOpenFileA => 6
+        .LzOpenFileW => 7
+        .LzInit => 8
+        .LzStart => 9
+        .LzCopy => 10
+        .LzSeek => 11
+        .LzRead => 12
+        .LzClose => 13
+        .LzDone => 14
+        .GetExpandedNameA => 15
+        .GetExpandedNameW => 16
+        .CopyLzFile => 17
+        .RtlGetCompressionWorkSpaceSize => 18
+        .RtlCompressBuffer => 19
+        .RtlDecompressBuffer => 20
+        .RtlDecompressBufferEx => 21
+        .RtlDecompressFragment => 22
+    }
+}
+
+/// Resolve a zero-based index (`0..EXPORT_COUNT`) back to an `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.FdiCreate)
+        1 => .Some(.FdiIsCabinet)
+        2 => .Some(.FdiCopy)
+        3 => .Some(.FdiTruncateCabinet)
+        4 => .Some(.FdiDestroy)
+        5 => .Some(.FciCreate)
+        6 => .Some(.LzOpenFileA)
+        7 => .Some(.LzOpenFileW)
+        8 => .Some(.LzInit)
+        9 => .Some(.LzStart)
+        10 => .Some(.LzCopy)
+        11 => .Some(.LzSeek)
+        12 => .Some(.LzRead)
+        13 => .Some(.LzClose)
+        14 => .Some(.LzDone)
+        15 => .Some(.GetExpandedNameA)
+        16 => .Some(.GetExpandedNameW)
+        17 => .Some(.CopyLzFile)
+        18 => .Some(.RtlGetCompressionWorkSpaceSize)
+        19 => .Some(.RtlCompressBuffer)
+        20 => .Some(.RtlDecompressBuffer)
+        21 => .Some(.RtlDecompressBufferEx)
+        22 => .Some(.RtlDecompressFragment)
+        _ => .None
+    }
+}
+
+/// Return the exact, case-sensitive Win32 export name of `export`.
+pub fn Export.name(export: Export) -> str {
+    ALL_EXPORT_NAMES[export.index()].clone()
+}
+
+/// Look up an `Export` by exact, case-sensitive Win32 export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    for i in 0u64..EXPORT_COUNT {
+        if ALL_EXPORT_NAMES[i] == name {
+            return Export.from_index(i)
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic `FnPtr` token assigned for `export`.
+pub fn Export.id(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to an `Export`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let off = id - DISPATCH_BASE
+    if (off % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(off / DISPATCH_STRIDE)
+}
+
+/// Return `true` iff `id` lies on a valid aligned slot inside `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_cabinet_dispatch_id(id: u64) -> bool {
+    Export.from_id(id).is_some()
+}
+
+/// Return a list of the 5 `(name, default_id)` pairs for `ntdll.dll` compression.
+pub fn ntdll_compression_exports() -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.with_capacity(NTDLL_COMPRESSION_EXPORT_COUNT)
+    for k in 0u64..NTDLL_COMPRESSION_EXPORT_COUNT {
+        out.push((
+            NTDLL_COMPRESSION_EXPORT_NAMES[k].clone(),
+            NTDLL_COMPRESSION_DISPATCH_BASE + (k * DISPATCH_STRIDE),
+        ))
+    }
+    out
+}
+
+priv fn validate_range(base: u64, stride: u64, count: u64) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    if count <= 1 {
+        return
+    }
+    let span = std.u64.checked_mul(count - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+}
+
+priv fn register_cabinet_and_lz32_unchecked(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    for i in 0u64..CABINET_EXPORT_COUNT {
+        let target = base + (i * stride)
+        reg.register_export(CABINET_DLL, .Name(CABINET_EXPORT_NAMES[i].clone()), .FnPtr(target))
+    }
+    for j in 0u64..LZ32_EXPORT_COUNT {
+        let target = base + ((LZ32_FIRST_INDEX + j) * stride)
+        reg.register_export(LZ32_DLL, .Name(LZ32_EXPORT_NAMES[j].clone()), .FnPtr(target))
+    }
+}
+
+priv fn register_ntdll_unchecked(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    for k in 0u64..NTDLL_COMPRESSION_EXPORT_COUNT {
+        let target = base + (k * stride)
+        reg.register_export(NTDLL_DLL, .Name(NTDLL_COMPRESSION_EXPORT_NAMES[k].clone()), .FnPtr(target))
+    }
+}
+
+/// Register the 6 `cabinet.dll` and 12 `lz32.dll` exports (`18` total) using
+/// `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`). Does not modify `ntdll.dll`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_cabinet_and_lz32_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register the 6 `cabinet.dll` and 12 `lz32.dll` exports at `base + i * stride`
+/// (validated atomically before mutating `reg`).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_range(base, stride, DEFAULT_EXPORT_COUNT)?
+    register_cabinet_and_lz32_unchecked(mut reg, base, stride)
+}
+
+/// Opt-in helper registering the 5 `Rtl*Compress*` / `Rtl*Decompress*` exports
+/// onto `ntdll.dll` at `NTDLL_COMPRESSION_DISPATCH_BASE + k * 16`.
+pub fn register_ntdll_compression_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_ntdll_unchecked(mut reg, NTDLL_COMPRESSION_DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Opt-in helper registering the 5 `ntdll.dll` compression exports at
+/// `base + k * stride` (validated atomically before mutating `reg`).
+pub fn register_ntdll_compression_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_range(base, stride, NTDLL_COMPRESSION_EXPORT_COUNT)?
+    register_ntdll_unchecked(mut reg, base, stride)
+}
+
+/// Register all 23 exports (`cabinet.dll` + `lz32.dll` + `ntdll.dll` compression)
+/// using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
+pub fn register_all_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_cabinet_and_lz32_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+    register_ntdll_unchecked(mut reg, NTDLL_COMPRESSION_DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register all 23 exports at `base + i * stride` (validated atomically before
+/// mutating `reg`).
+pub fn register_all_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_range(base, stride, EXPORT_COUNT)?
+    register_cabinet_and_lz32_unchecked(mut reg, base, stride)
+    register_ntdll_unchecked(mut reg, base + (NTDLL_COMPRESSION_FIRST_INDEX * stride), stride)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe Win64 `HostCall` argument reader (`[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp` at a
+/// `HostCall` boundary (5th argument lives at `[rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `rcx`, `rdx`, `r8`, `r9`, and `rsp`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the `k`-th Win64 stack argument (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0 {
+        return .None
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8)) else { return .None }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` from registers, `4+` from
+/// `[rsp + 0x20 + (index - 4) * 8]`).
+pub fn Win64Args.try_arg(args: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(args.rcx)
+        1 => .Some(args.rdx)
+        2 => .Some(args.r8)
+        3 => .Some(args.r9)
+        _ => win64_stack_arg(args.rsp, index - 4)
+    }
+}
+
+/// Read zero-based Win64 argument `index`, defaulting to `0` if stack is unreadable.
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    args.try_arg(index) ?? 0
+}
+
+/// Read zero-based Win64 argument `index` truncated to its low 16 bits.
+pub fn Win64Args.u16(args: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(args.arg(index))
+}
+
+/// Read zero-based Win64 argument `index` truncated to its low 32 bits.
+pub fn Win64Args.u32(args: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg(index))
+}
+
+/// Read zero-based Win64 argument `index` interpreted as a signed 32-bit `int`.
+pub fn Win64Args.i32(args: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg(index)).cast_signed()
+}
+
+priv fn u32_zext_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn i32_sext_rax(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+// ---------------------------------------------------------------------------
+// Dispatchers
+// ---------------------------------------------------------------------------
+
+/// Dispatch one of the 5 `ntdll.dll` compression exports without requiring
+/// `std.sys.Fs`, `port_zlib.Zlib`, or `FdiCallbacks`. Returns `.None` for
+/// non-`ntdll` exports.
+pub fn dispatch_ntdll_compression(
+    export: Export,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match export {
+        .RtlGetCompressionWorkSpaceSize => .Some(u32_zext_rax(
+            rtl_get_compression_work_space_size(low_u16(args.rcx), args.rdx, args.r8),
+        ))
+        .RtlCompressBuffer => .Some(u32_zext_rax(rtl_compress_buffer(
+            low_u16(args.rcx),
+            args.rdx,
+            low_u32(args.r8),
+            args.r9,
+            args.u32(4),
+            args.u32(5),
+            args.arg(6),
+            args.arg(7),
+        )))
+        .RtlDecompressBuffer => .Some(u32_zext_rax(rtl_decompress_buffer(
+            low_u16(args.rcx),
+            args.rdx,
+            low_u32(args.r8),
+            args.r9,
+            args.u32(4),
+            args.arg(5),
+        )))
+        .RtlDecompressBufferEx => .Some(u32_zext_rax(rtl_decompress_buffer_ex(
+            low_u16(args.rcx),
+            args.rdx,
+            low_u32(args.r8),
+            args.r9,
+            args.u32(4),
+            args.arg(5),
+            args.arg(6),
+        )))
+        .RtlDecompressFragment => .Some(u32_zext_rax(rtl_decompress_fragment(
+            low_u16(args.rcx),
+            args.rdx,
+            low_u32(args.r8),
+            args.r9,
+            args.u32(4),
+            args.u32(5),
+            args.arg(6),
+            args.arg(7),
+        )))
+        _ => .None
+    }
+}
+
+/// Dispatch a resolved `Export` across `cabinet.dll`, `lz32.dll`, and `ntdll.dll`
+/// compression using Win64 `HostCall` arguments (`[rsp + 0x20 + k * 8]`).
+pub fn dispatch_cabinet_export(
+    mut state: CabinetState,
+    vfs: win32_rt_base.Vfs,
+    export: Export,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs, port_zlib.Zlib, FdiCallbacks } {
+    match export {
+        .FdiCreate => fdi_create(
+            mut state,
+            args.rcx,
+            args.rdx,
+            args.r8,
+            args.r9,
+            args.arg(4),
+            args.arg(5),
+            args.arg(6),
+            args.i32(7),
+            args.arg(8),
+        )
+        .FdiIsCabinet => u32_zext_rax(fdi_is_cabinet(
+            state, args.rcx, args.rdx.cast_signed(), args.r8,
+        ))
+        .FdiCopy => u32_zext_rax(fdi_copy(
+            state, vfs, args.rcx, args.rdx, args.r8, low_u32(args.r9).cast_signed(),
+            args.arg(4), args.arg(5), args.arg(6),
+        ))
+        .FdiTruncateCabinet => u32_zext_rax(fdi_truncate_cabinet(
+            state, args.rcx, args.rdx, low_u16(args.r8),
+        ))
+        .FdiDestroy => u32_zext_rax(fdi_destroy(mut state, args.rcx))
+        .FciCreate => fci_create(args.rcx)
+        .LzOpenFileA => i32_sext_rax(lz_open_file_a(
+            mut state, vfs, args.rcx, args.rdx, low_u16(args.r8),
+        ))
+        .LzOpenFileW => i32_sext_rax(lz_open_file_w(
+            mut state, vfs, args.rcx, args.rdx, low_u16(args.r8),
+        ))
+        .LzInit => i32_sext_rax(lz_init(state, low_u32(args.rcx).cast_signed()))
+        .LzStart => i32_sext_rax(lz_start())
+        .LzCopy => i32_sext_rax(lz_copy(
+            mut state, low_u32(args.rcx).cast_signed(), low_u32(args.rdx).cast_signed(),
+        ))
+        .LzSeek => i32_sext_rax(lz_seek(
+            mut state,
+            low_u32(args.rcx).cast_signed(),
+            low_u32(args.rdx).cast_signed(),
+            low_u32(args.r8).cast_signed(),
+        ))
+        .LzRead => i32_sext_rax(lz_read(
+            mut state, low_u32(args.rcx).cast_signed(), args.rdx, low_u32(args.r8).cast_signed(),
+        ))
+        .LzClose => {
+            lz_close(mut state, low_u32(args.rcx).cast_signed())
+            0
+        }
+        .LzDone => {
+            lz_done()
+            0
+        }
+        .GetExpandedNameA => i32_sext_rax(get_expanded_name_a(vfs, args.rcx, args.rdx))
+        .GetExpandedNameW => i32_sext_rax(get_expanded_name_w(vfs, args.rcx, args.rdx))
+        .CopyLzFile => i32_sext_rax(copy_lz_file(
+            mut state, low_u32(args.rcx).cast_signed(), low_u32(args.rdx).cast_signed(),
+        ))
+        _ => dispatch_ntdll_compression(export, args) ?? 0
+    }
+}
+
+/// Dispatch an export by exact, case-sensitive Win32 symbol `name`.
+/// Returns `.None` if `name` is not implemented by `win32_cabinet`.
+pub fn dispatch_cabinet(
+    mut state: CabinetState,
+    vfs: win32_rt_base.Vfs,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs, port_zlib.Zlib, FdiCallbacks } {
+    let .Some(export) = Export.from_name(name) else { return .None }
+    .Some(dispatch_cabinet_export(mut state, vfs, export, args))
+}
+
+/// Dispatch an export by its default synthetic `FnPtr` token
+/// (`DISPATCH_BASE + index * DISPATCH_STRIDE`).
+pub fn dispatch_cabinet_id(
+    mut state: CabinetState,
+    vfs: win32_rt_base.Vfs,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs, port_zlib.Zlib, FdiCallbacks } {
+    let .Some(export) = Export.from_id(id) else { return .None }
+    .Some(dispatch_cabinet_export(mut state, vfs, export, args))
+}

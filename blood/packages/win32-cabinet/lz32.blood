@@ -1,0 +1,872 @@
+/// Clean-room Microsoft `SZDD` (LZSS) decompressor and `lz32.dll` (`lzexpand.h`)
+/// file APIs backed by `win32_rt_base.Vfs` and `std.sys.Fs`.
+///
+/// `SZDD` wire format (14-byte header):
+/// - `0..8`: signature `53 5A 44 44 88 F0 27 33` (`b"SZDD\x88\xF0\x27\x33"`)
+/// - `8`: compression mode (`0x41`, `'A'`)
+/// - `9`: missing trailing filename character replaced by `'_'` (or `0x00`)
+/// - `10..14`: little-endian `u32` expanded size in bytes
+/// - Payload: 8-bit flag bytes read LSB-first (`1` = 1-byte literal, `0` = 2-byte
+///   `(lo, hi)` back-reference with 12-bit ring index `lo | ((hi & 0xF0) << 4)`
+///   and length `(hi & 0x0F) + 3`) over a 4,096-byte sliding ring buffer
+///   pre-filled with `0x20` starting at write index `4096 - 16 = 4080`.
+namespace win32_cabinet
+
+/// 8-byte Microsoft `SZDD` header signature.
+pub const SZDD_MAGIC: [u8; 8] = [0x53u8, 0x5Au8, 0x44u8, 0x44u8, 0x88u8, 0xF0u8, 0x27u8, 0x33u8]
+/// Fixed byte length of an `SZDD` header.
+pub const SZDD_HEADER_LEN: u64 = 14
+/// Only documented `SZDD` compression mode (`'A'`).
+pub const SZDD_MODE_A: u8 = 0x41
+/// Sliding ring buffer byte length for `SZDD` LZSS.
+pub const SZDD_RING_SIZE: u64 = 4_096
+/// Mask wrapping indices inside the 4,096-byte `SZDD` ring buffer.
+pub const SZDD_RING_MASK: u64 = 0x0FFF
+/// Initial write position inside the `0x20`-filled `SZDD` ring buffer (`4096 - 16`).
+pub const SZDD_INIT_POS: u64 = 4_080
+/// Initial fill byte for the `SZDD` sliding ring buffer (ASCII space).
+pub const SZDD_RING_FILL: u8 = 0x20
+
+/// Hard safety cap on a single `LZ32` file read or expanded payload (`128 MiB`).
+pub const MAX_LZ_FILE_BYTES: u64 = 134_217_728
+
+// ---------------------------------------------------------------------------
+// `lzexpand.h` negative `INT` error codes
+// ---------------------------------------------------------------------------
+
+pub const LZERROR_BADINHANDLE: i32 = -1
+pub const LZERROR_BADOUTHANDLE: i32 = -2
+pub const LZERROR_READ: i32 = -3
+pub const LZERROR_WRITE: i32 = -4
+pub const LZERROR_GLOBALLOC: i32 = -5
+pub const LZERROR_GLOBLOCK: i32 = -6
+pub const LZERROR_BADVALUE: i32 = -7
+pub const LZERROR_UNKNOWNALG: i32 = -8
+
+// ---------------------------------------------------------------------------
+// `OFSTRUCT` layout & `OF_*` flags (`winbase.h` / `lzexpand.h`)
+// ---------------------------------------------------------------------------
+
+/// Byte size of `OFSTRUCT` (`1 + 1 + 2 + 2 + 2 + 128 = 136` bytes).
+pub const OFSTRUCT_SIZE: u64 = 136
+
+pub const OF_READ: u16 = 0x0000
+pub const OF_WRITE: u16 = 0x0001
+pub const OF_READWRITE: u16 = 0x0002
+pub const OF_ACCESS_MASK: u16 = 0x0003
+pub const OF_DELETE: u16 = 0x0200
+pub const OF_VERIFY: u16 = 0x0400
+pub const OF_CANCEL: u16 = 0x0800
+pub const OF_CREATE: u16 = 0x1000
+pub const OF_PROMPT: u16 = 0x2000
+pub const OF_EXIST: u16 = 0x4000
+pub const OF_REOPEN: u16 = 0x8000
+
+/// Seek origin: beginning of file (`SEEK_SET`).
+pub const LZ_SEEK_SET: i32 = 0
+/// Seek origin: current position (`SEEK_CUR`).
+pub const LZ_SEEK_CUR: i32 = 1
+/// Seek origin: end of file (`SEEK_END`).
+pub const LZ_SEEK_END: i32 = 2
+
+/// Typed error returned by `decompress_szdd`.
+@derive(Copy, Eq, Show)
+pub enum LzError {
+    /// Input does not begin with the 8-byte `SZDD` signature.
+    InvalidSignature
+    /// Input ended before the 14-byte header, a match token, or `expanded_size`.
+    Truncated
+    /// Header compression mode byte is not `'A'` (`0x41`).
+    UnsupportedMode { pub mode: u8 }
+    /// Declared `expanded_size` exceeds the caller's `max_out` cap.
+    OutputTooLarge { pub declared: u64, pub limit: u64 }
+    /// Decoded stream exceeded the declared `expanded_size`.
+    Corrupt
+}
+
+/// Map an `LzError` to its corresponding `LZERROR_*` negative `INT`.
+pub fn LzError.to_lz_code(err: LzError) -> i32 {
+    match err {
+        .UnsupportedMode { .. } => LZERROR_UNKNOWNALG
+        .OutputTooLarge { .. } => LZERROR_GLOBALLOC
+        .InvalidSignature | .Truncated | .Corrupt => LZERROR_READ
+    }
+}
+
+/// Return `true` iff `bytes` begins with the 8-byte Microsoft `SZDD` signature.
+pub fn is_szdd(bytes: [u8]) -> bool {
+    bytes.len() >= 8 && bytes_eq(bytes[0..8], SZDD_MAGIC)
+}
+
+/// Return the header's missing trailing filename byte if `bytes` holds at least
+/// 10 bytes starting with `SZDD_MAGIC`.
+pub fn szdd_missing_char(bytes: [u8]) -> Option<u8> {
+    if !is_szdd(bytes) || bytes.len() < 10 {
+        return .None
+    }
+    .Some(bytes[9])
+}
+
+/// Return the declared uncompressed byte length from a valid 14-byte `SZDD` header.
+pub fn szdd_expanded_size(bytes: [u8]) -> Option<u32> {
+    if !is_szdd(bytes) || bytes.len() < SZDD_HEADER_LEN {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(bytes, 10))
+}
+
+/// Restore a trailing `'_'` in `name` using the `SZDD` header's `missing_char`
+/// (e.g. `"FOO.DL_"` + `'L'` -> `"FOO.DLL"`). Leaves `name` unchanged when
+/// `missing_char == 0` or `name` does not end with `'_'`.
+pub fn expanded_name(name: str, missing_char: u8) -> str {
+    let n = name.len()
+    if missing_char == 0u8 || n == 0 || name.byte(n - 1) != '_' {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 2)
+    if n > 1 {
+        out.push_str_range(name, 0, n - 1)
+    }
+    if missing_char < 0x80u8 {
+        out.push_byte(missing_char)
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => name.clone() }
+    }
+    let prefix = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => return name.clone() }
+    let single: [u8; 1] = [missing_char]
+    std.text.push_windows_1252(mut prefix, single)
+    prefix
+}
+
+/// Decompress a Microsoft `SZDD` (mode `'A'`) payload into `std.bytes.Bytes`,
+/// strictly capping output at `max_out` bytes without eagerly trusting `expanded_size`.
+pub fn decompress_szdd(bytes: [u8], max_out: u64) -> Result<std.bytes.Bytes, LzError> {
+    if bytes.len() < 8 {
+        return .Err(.Truncated)
+    }
+    if !bytes_eq(bytes[0..8], SZDD_MAGIC) {
+        return .Err(.InvalidSignature)
+    }
+    if bytes.len() < SZDD_HEADER_LEN {
+        return .Err(.Truncated)
+    }
+    let mode = bytes[8]
+    if mode != SZDD_MODE_A {
+        return .Err(.UnsupportedMode { mode })
+    }
+    let expanded = std.bytes.load_u32_le(bytes, 10).to_u64()
+    if expanded > max_out {
+        return .Err(.OutputTooLarge { declared: expanded, limit: max_out })
+    }
+
+    let out = std.bytes.Bytes.with_capacity(std.num.min(expanded, 65_536))
+    let ring = std.bytes.Bytes.new()
+    ring.resize(SZDD_RING_SIZE, SZDD_RING_FILL)
+    let rpos = SZDD_INIT_POS
+
+    let in_pos = SZDD_HEADER_LEN
+    let in_len = bytes.len()
+
+    while in_pos < in_len && out.len() < expanded {
+        let flags = bytes[in_pos]
+        in_pos += 1
+        for bit in 0u8..8u8 {
+            if in_pos >= in_len || out.len() >= expanded {
+                break
+            }
+            let is_literal = ((flags >> bit) & 1u8) != 0u8
+            if is_literal {
+                let b = bytes[in_pos]
+                in_pos += 1
+                out.push_byte(b)
+                ring.set(rpos, b)
+                rpos = (rpos + 1) & SZDD_RING_MASK
+            } else {
+                if in_len - in_pos < 2 {
+                    return .Err(.Truncated)
+                }
+                let lo = bytes[in_pos].to_u64()
+                let hi = bytes[in_pos + 1].to_u64()
+                in_pos += 2
+                let offset = lo | ((hi & 0xF0u64) << 4)
+                let length = (hi & 0x0Fu64) + 3
+                if expanded - out.len() < length {
+                    return .Err(.Corrupt)
+                }
+                for k in 0u64..length {
+                    let b = ring.byte((offset + k) & SZDD_RING_MASK)
+                    out.push_byte(b)
+                    ring.set(rpos, b)
+                    rpos = (rpos + 1) & SZDD_RING_MASK
+                }
+            }
+        }
+    }
+
+    if out.len() != expanded {
+        return .Err(.Truncated)
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Positive 31-bit generational `LZ32` file handle table
+// ---------------------------------------------------------------------------
+
+priv const LZ_HANDLE_TAG_32: u32 = 0x4000_0000
+priv const LZ_HANDLE_TAG_MASK_32: u32 = 0xF000_0000
+priv const LZ_HANDLE_SLOT_MASK: u32 = 0x0FFF
+priv const LZ_HANDLE_GEN_SHIFT: u32 = 12
+priv const LZ_HANDLE_GEN_MASK: u32 = 0xFFFF
+priv const MAX_LZ_HANDLES: u64 = 4_096
+
+priv struct LzFile {
+    data: Vec<u8>
+    pos: u64
+    writable: bool
+    dirty: bool
+    host_path: Option<str>
+}
+
+priv struct LzSlot {
+    generation: u16
+    entry: Option<LzFile>
+}
+
+priv struct LzFileTable {
+    slots: Vec<LzSlot>
+    free_slots: Vec<u32>
+    live: u64
+}
+
+priv fn lz_file_table_new() -> LzFileTable {
+    LzFileTable {
+        slots: Vec.new()
+        free_slots: Vec.new()
+        live: 0
+    }
+}
+
+priv fn lz_file_table_clear(mut t: LzFileTable) {
+    t.slots = Vec.new()
+    t.free_slots = Vec.new()
+    t.live = 0
+}
+
+priv fn lz_file_table_live_count(t: LzFileTable) -> u64 {
+    t.live
+}
+
+priv fn encode_lz_handle(slot_idx: u64, gen: u16) -> i32 {
+    let raw = LZ_HANDLE_TAG_32 | (gen.to_u32() << LZ_HANDLE_GEN_SHIFT) | (slot_idx & 0x0FFFu64).to_u32()
+    raw.cast_signed()
+}
+
+priv fn decode_lz_handle(h: i32) -> Option<(u64, u16)> {
+    if h <= 0 {
+        return .None
+    }
+    let raw = h.cast_unsigned()
+    if (raw & LZ_HANDLE_TAG_MASK_32) != LZ_HANDLE_TAG_32 {
+        return .None
+    }
+    let idx = (raw & LZ_HANDLE_SLOT_MASK).to_u64()
+    let gen = ((raw >> LZ_HANDLE_GEN_SHIFT) & LZ_HANDLE_GEN_MASK).to_u16()
+    .Some((idx, gen))
+}
+
+priv fn LzFileTable.insert(mut t: LzFileTable, move file: LzFile) -> Option<i32> {
+    if t.free_slots.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let gen = t.slots[idx].generation
+        t.slots[idx] = LzSlot { generation: gen, entry: .Some(move file) }
+        t.live += 1
+        return .Some(encode_lz_handle(idx, gen))
+    }
+    let idx = t.slots.len()
+    if idx >= MAX_LZ_HANDLES {
+        return .None
+    }
+    t.slots.push(LzSlot { generation: 0u16, entry: .Some(move file) })
+    t.live += 1
+    .Some(encode_lz_handle(idx, 0u16))
+}
+
+priv fn LzFileTable.resolve_idx(t: LzFileTable, h: i32) -> Option<u64> {
+    let .Some((idx, gen)) = decode_lz_handle(h) else { return .None }
+    if idx >= t.slots.len() {
+        return .None
+    }
+    let slot = t.slots[idx]
+    if slot.generation != gen || slot.entry.is_none() {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn LzFileTable.is_live(t: LzFileTable, h: i32) -> bool {
+    t.resolve_idx(h).is_some()
+}
+
+priv fn LzFileTable.take_slot(mut t: LzFileTable, idx: u64) -> Option<(u16, LzFile)> {
+    if idx >= t.slots.len() {
+        return .None
+    }
+    let gen = t.slots[idx].generation
+    let prev = try {
+        t.slots.replace(idx, LzSlot { generation: gen, entry: .None })?
+    } catch {
+        NotFound => return .None
+    }
+    match move prev.entry {
+        .Some(f) => .Some((gen, move f))
+        .None => .None
+    }
+}
+
+priv fn LzFileTable.restore_slot(mut t: LzFileTable, idx: u64, gen: u16, move f: LzFile) {
+    let _ = try {
+        t.slots.replace(idx, LzSlot { generation: gen, entry: .Some(move f) })?
+    } catch {
+        NotFound => LzSlot { generation: 0u16, entry: .None }
+    }
+}
+
+priv fn LzFileTable.remove(mut t: LzFileTable, h: i32) -> Option<LzFile> {
+    let .Some(idx) = t.resolve_idx(h) else { return .None }
+    let old_gen = t.slots[idx].generation
+    let can_recycle = old_gen < std.u16.MAX
+    let next_gen = if can_recycle { old_gen + 1u16 } else { std.u16.MAX }
+    let prev = try {
+        t.slots.replace(idx, LzSlot { generation: next_gen, entry: .None })?
+    } catch {
+        NotFound => return .None
+    }
+    if can_recycle {
+        t.free_slots.push((idx & 0xFFFF_FFFFu64).to_u32())
+    }
+    t.live -= 1
+    prev.entry
+}
+
+// ---------------------------------------------------------------------------
+// Internal VFS / `OFSTRUCT` helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_ofstruct(va: u64, win_path: str, err_code: u16) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return
+    }
+    let buf = std.bytes.Bytes.zeroed(OFSTRUCT_SIZE)
+    buf.set(0, (OFSTRUCT_SIZE & 0xFFu64).to_u8())
+    buf.set(1, 1u8) // fFixedDisk
+    buf.put_u16_le(2, err_code)
+    let path_bytes = std.bytes.of_str(win_path)
+    let copy_len = if path_bytes.len() < OFS_MAXPATHNAME {
+        path_bytes.len()
+    } else {
+        win_path.floor_char_boundary(OFS_MAXPATHNAME - 1)
+    }
+    if copy_len > 0 {
+        buf.copy_from_slice(8, path_bytes.view_of(), 0, copy_len)
+    }
+    let _ = guest_write_exact(va, buf.view_of())
+}
+
+priv fn make_compressed_alias(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0 {
+        return .None
+    }
+    let last = path.byte(n - 1)
+    if last >= 0x80u8 || last == '_' || last == '\\' || last == '/' || last == ':' {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if n > 1 {
+        out.push_str_range(path, 0, n - 1)
+    }
+    out.push_byte('_')
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn try_resolve_existing_file(
+    vfs: win32_rt_base.Vfs,
+    win_path: str,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let .Ok(host) = (try vfs.resolve_case_insensitive(win_path)) else { return .None }
+    let .Ok(st) = (try std.sys.Fs.lstat(host)) else { return .None }
+    if !(st.kind is .File) {
+        return .None
+    }
+    .Some((win_path.clone(), move host))
+}
+
+priv fn resolve_read_candidate(
+    vfs: win32_rt_base.Vfs,
+    win_path: str,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    if try_resolve_existing_file(vfs, win_path) is .Some(found) {
+        return .Some(move found)
+    }
+    if make_compressed_alias(win_path) is .Some(alias) {
+        return try_resolve_existing_file(vfs, alias)
+    }
+    .None
+}
+
+priv fn read_header_prefix(host_path: str, max_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(host_path, .Read)) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(max_len)
+    if (try std.sys.Fs.read_at(fd, 0, max_len, mut buf)).is_err() {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn map_io_err_u16(e: std.sys.IoError) -> u16 {
+    if e.kind is .NotFound { return 2u16 }
+    if e.kind is .NotDir { return 3u16 }
+    if e.kind is .Denied || e.kind is .IsDir { return 5u16 }
+    13u16
+}
+
+priv fn flush_lz_file(mut file: LzFile) -> bool needs { std.sys.Fs } {
+    if !file.dirty || !file.writable {
+        return true
+    }
+    let .Some(path) = file.host_path else {
+        file.dirty = false
+        return true
+    }
+    if (try std.sys.Fs.write(path, file.data)).is_err() {
+        return false
+    }
+    file.dirty = false
+    true
+}
+
+priv fn lz_open_file_impl(
+    mut state: CabinetState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    reopen_buf_va: u64,
+    style: u16,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return LZERROR_BADINHANDLE
+    }
+    let .Some(win_path) = guest_read_str(file_name_va, wide) else {
+        write_ofstruct(reopen_buf_va, "", 87u16)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return LZERROR_BADVALUE
+    }
+
+    if (style & OF_DELETE) != 0u16 {
+        let .Some((matched_win, host)) = try_resolve_existing_file(vfs, win_path) else {
+            write_ofstruct(reopen_buf_va, win_path, 2u16)
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return LZERROR_BADINHANDLE
+        }
+        match (try std.sys.Fs.remove(host)) {
+            .Ok(_) => {
+                write_ofstruct(reopen_buf_va, matched_win, 0u16)
+                return 0i32
+            }
+            .Err(e) => {
+                let code = map_io_err_u16(e)
+                write_ofstruct(reopen_buf_va, matched_win, code)
+                set_last_error(code.to_u32())
+                return LZERROR_BADINHANDLE
+            }
+        }
+    }
+
+    if (style & OF_EXIST) != 0u16 && (style & OF_CREATE) == 0u16 {
+        let .Some((matched_win, _)) = resolve_read_candidate(vfs, win_path) else {
+            write_ofstruct(reopen_buf_va, win_path, 2u16)
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return LZERROR_BADINHANDLE
+        }
+        write_ofstruct(reopen_buf_va, matched_win, 0u16)
+        return 1i32
+    }
+
+    let access = style & OF_ACCESS_MASK
+    if (style & OF_CREATE) != 0u16 {
+        let host = match (try vfs.resolve_case_insensitive(win_path)) {
+            .Ok(p) => move p
+            .Err(e) => {
+                let code = e.win32_code()
+                write_ofstruct(reopen_buf_va, win_path, low_u16(code.to_u64()))
+                set_last_error(code)
+                return LZERROR_BADINHANDLE
+            }
+        }
+        if (try std.sys.Fs.write(host, Vec.new())).is_err() {
+            write_ofstruct(reopen_buf_va, win_path, 3u16)
+            set_last_error(ERROR_PATH_NOT_FOUND)
+            return LZERROR_BADINHANDLE
+        }
+        let .Some(handle) = state.lz_files.insert(LzFile {
+            data: Vec.new()
+            pos: 0
+            writable: true
+            dirty: false
+            host_path: .Some(move host)
+        }) else {
+            write_ofstruct(reopen_buf_va, win_path, 4u16)
+            set_last_error(ERROR_TOO_MANY_OPEN_FILES)
+            return LZERROR_GLOBALLOC
+        }
+        write_ofstruct(reopen_buf_va, win_path, 0u16)
+        return handle
+    }
+
+    if access == OF_WRITE || access == OF_READWRITE {
+        let .Some((matched_win, host)) = try_resolve_existing_file(vfs, win_path) else {
+            write_ofstruct(reopen_buf_va, win_path, 2u16)
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return LZERROR_BADINHANDLE
+        }
+        let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(host, MAX_LZ_FILE_BYTES)) {
+            .Ok(b) => std.bytes.Bytes.into_vec(move b)
+            .Err(e) => {
+                let code = map_io_err_u16(e)
+                write_ofstruct(reopen_buf_va, matched_win, code)
+                set_last_error(code.to_u32())
+                return LZERROR_READ
+            }
+        }
+        let .Some(handle) = state.lz_files.insert(LzFile {
+            data: move raw
+            pos: 0
+            writable: true
+            dirty: false
+            host_path: .Some(move host)
+        }) else {
+            write_ofstruct(reopen_buf_va, matched_win, 4u16)
+            set_last_error(ERROR_TOO_MANY_OPEN_FILES)
+            return LZERROR_GLOBALLOC
+        }
+        write_ofstruct(reopen_buf_va, matched_win, 0u16)
+        return handle
+    }
+
+    // Read-only open (`OF_READ`): transparently decompress `SZDD` or return plain bytes.
+    let .Some((matched_win, host)) = resolve_read_candidate(vfs, win_path) else {
+        write_ofstruct(reopen_buf_va, win_path, 2u16)
+        set_last_error(ERROR_FILE_NOT_FOUND)
+        return LZERROR_BADINHANDLE
+    }
+    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(host, MAX_LZ_FILE_BYTES)) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(e) => {
+            let code = map_io_err_u16(e)
+            write_ofstruct(reopen_buf_va, matched_win, code)
+            set_last_error(code.to_u32())
+            return LZERROR_READ
+        }
+    }
+    let payload: Vec<u8> = if is_szdd(raw.view_of()) {
+        match decompress_szdd(raw.view_of(), MAX_LZ_FILE_BYTES) {
+            .Ok(b) => std.bytes.Bytes.into_vec(move b)
+            .Err(e) => {
+                write_ofstruct(reopen_buf_va, matched_win, 13u16)
+                set_last_error(ERROR_INVALID_DATA)
+                return e.to_lz_code()
+            }
+        }
+    } else {
+        move raw
+    }
+    let .Some(handle) = state.lz_files.insert(LzFile {
+        data: move payload
+        pos: 0
+        writable: false
+        dirty: false
+        host_path: .None
+    }) else {
+        write_ofstruct(reopen_buf_va, matched_win, 4u16)
+        set_last_error(ERROR_TOO_MANY_OPEN_FILES)
+        return LZERROR_GLOBALLOC
+    }
+    write_ofstruct(reopen_buf_va, matched_win, 0u16)
+    handle
+}
+
+priv fn get_expanded_name_impl(
+    vfs: win32_rt_base.Vfs,
+    source_va: u64,
+    buffer_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if source_va == 0 || buffer_va == 0 {
+        return LZERROR_BADVALUE
+    }
+    let .Some(source) = guest_read_str(source_va, wide) else {
+        return LZERROR_BADVALUE
+    }
+    let .Some((matched_win, host)) = resolve_read_candidate(vfs, source) else {
+        return LZERROR_BADVALUE
+    }
+    let .Some(hdr) = read_header_prefix(host, SZDD_HEADER_LEN) else {
+        return LZERROR_BADVALUE
+    }
+    let result: str = match szdd_missing_char(hdr.view_of()) {
+        .Some(mc) => expanded_name(matched_win, mc)
+        .None => source.clone()
+    }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(buffer_va, MAX_WIN32_PATH, result)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(buffer_va, MAX_WIN32_PATH, result)).is_ok()
+    }
+    if !ok {
+        return LZERROR_BADVALUE
+    }
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// Exported `lz32.dll` Win64 APIs (12 exports)
+// ---------------------------------------------------------------------------
+
+/// `LZOpenFileA`: create, open, check, or delete a file via `vfs` + `std.sys.Fs`.
+pub fn lz_open_file_a(
+    mut state: CabinetState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    reopen_buf_va: u64,
+    style: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    lz_open_file_impl(mut state, vfs, file_name_va, reopen_buf_va, style, false)
+}
+
+/// `LZOpenFileW`: wide-path variant of `LZOpenFileA`.
+pub fn lz_open_file_w(
+    mut state: CabinetState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    reopen_buf_va: u64,
+    style: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    lz_open_file_impl(mut state, vfs, file_name_va, reopen_buf_va, style, true)
+}
+
+/// `LZInit`: return `hf_source` unchanged when it is a live `LZ32` handle
+/// (`LZOpenFile*` already initializes decompression), or `LZERROR_BADINHANDLE`
+/// for unknown/stale handles.
+pub fn lz_init(state: CabinetState, hf_source: i32) -> i32 {
+    if state.destroyed || !state.lz_files.is_live(hf_source) {
+        return LZERROR_BADINHANDLE
+    }
+    hf_source
+}
+
+/// `LZStart`: prepare for `CopyLZFile` transfers (returns `1` on success).
+pub fn lz_start() -> i32 {
+    1i32
+}
+
+/// `LZCopy`: copy from `hf_source`'s current position to EOF into `hf_dest`'s
+/// current position, flushing to `hf_dest`'s backing path via `std.sys.Fs`.
+pub fn lz_copy(
+    mut state: CabinetState,
+    hf_source: i32,
+    hf_dest: i32,
+) -> i32 needs { std.sys.Fs } {
+    if state.destroyed {
+        return LZERROR_BADINHANDLE
+    }
+    let .Some(src_idx) = state.lz_files.resolve_idx(hf_source) else {
+        return LZERROR_BADINHANDLE
+    }
+    let .Some(dst_idx) = state.lz_files.resolve_idx(hf_dest) else {
+        return LZERROR_BADOUTHANDLE
+    }
+    if src_idx == dst_idx {
+        return LZERROR_BADOUTHANDLE
+    }
+    let chunk: Vec<u8> = match state.lz_files.slots[src_idx].entry {
+        .Some(sf) => {
+            if sf.pos >= sf.data.len() {
+                Vec.new()
+            } else {
+                let tail = sf.data.view_range(sf.pos, sf.data.len())
+                let b = std.bytes.Bytes.with_capacity(tail.len())
+                b.push_bytes(tail)
+                std.bytes.Bytes.into_vec(move b)
+            }
+        }
+        .None => return LZERROR_BADINHANDLE
+    }
+    let copied = chunk.len()
+    if copied > std.i32.MAX.to_u64() {
+        return LZERROR_GLOBALLOC
+    }
+    let .Some((dst_gen, df)) = state.lz_files.take_slot(dst_idx) else {
+        return LZERROR_BADOUTHANDLE
+    }
+    let rc: i32 = 0i32
+    if !df.writable {
+        rc = LZERROR_BADOUTHANDLE
+    } else {
+        match (try port_bytes.checked_add_u64(df.pos, copied)) {
+            .Err(_) => rc = LZERROR_GLOBALLOC
+            .Ok(end_pos) => {
+                if end_pos > MAX_LZ_FILE_BYTES {
+                    rc = LZERROR_GLOBALLOC
+                } else {
+                    if end_pos > df.data.len() {
+                        df.data.reserve(end_pos - df.data.len())
+                        while df.data.len() < end_pos {
+                            df.data.push(0u8)
+                        }
+                    }
+                    for i in 0u64..copied {
+                        df.data[df.pos + i] = chunk[i]
+                    }
+                    df.pos = end_pos
+                    df.dirty = true
+                    if !flush_lz_file(mut df) {
+                        rc = LZERROR_WRITE
+                    }
+                }
+            }
+        }
+    }
+    state.lz_files.restore_slot(dst_idx, dst_gen, move df)
+    if rc < 0i32 {
+        return rc
+    }
+    if state.lz_files.take_slot(src_idx) is .Some((src_gen, sf)) {
+        sf.pos = sf.data.len()
+        state.lz_files.restore_slot(src_idx, src_gen, move sf)
+    }
+    (copied & 0x7FFF_FFFFu64).to_i32()
+}
+
+/// `CopyLZFile`: equivalent to `LZCopy` for multi-file transfers bracketed by
+/// `LZStart` and `LZDone`.
+pub fn copy_lz_file(
+    mut state: CabinetState,
+    hf_source: i32,
+    hf_dest: i32,
+) -> i32 needs { std.sys.Fs } {
+    lz_copy(mut state, hf_source, hf_dest)
+}
+
+/// `LZSeek`: reposition `h_file`'s cursor relative to `LZ_SEEK_{SET,CUR,END}`.
+pub fn lz_seek(mut state: CabinetState, h_file: i32, offset: i32, origin: i32) -> i32 {
+    if state.destroyed {
+        return LZERROR_BADINHANDLE
+    }
+    let .Some(idx) = state.lz_files.resolve_idx(h_file) else {
+        return LZERROR_BADINHANDLE
+    }
+    let .Some((gen, f)) = state.lz_files.take_slot(idx) else {
+        return LZERROR_BADINHANDLE
+    }
+    let res: i32 = match origin {
+        LZ_SEEK_SET | LZ_SEEK_CUR | LZ_SEEK_END => {
+            let base: i64 = match origin {
+                LZ_SEEK_SET => 0i64
+                LZ_SEEK_CUR => f.pos.cast_signed()
+                _ => f.data.len().cast_signed()
+            }
+            let target = base + offset.to_i64()
+            if target < 0i64 || target > std.i32.MAX.to_i64() {
+                LZERROR_BADVALUE
+            } else {
+                f.pos = target.cast_unsigned()
+                (target.cast_unsigned() & 0x7FFF_FFFFu64).to_i32()
+            }
+        }
+        _ => LZERROR_BADVALUE
+    }
+    state.lz_files.restore_slot(idx, gen, move f)
+    res
+}
+
+/// `LZRead`: read up to `cb_read` decompressed bytes from `h_file` into guest
+/// memory at `buffer_va` (unaligned-safe).
+pub fn lz_read(
+    mut state: CabinetState,
+    h_file: i32,
+    buffer_va: u64,
+    cb_read: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return LZERROR_BADINHANDLE
+    }
+    let .Some(idx) = state.lz_files.resolve_idx(h_file) else {
+        return LZERROR_BADINHANDLE
+    }
+    if cb_read < 0i32 {
+        return LZERROR_BADVALUE
+    }
+    if cb_read == 0i32 {
+        return 0i32
+    }
+    if buffer_va == 0 {
+        return LZERROR_BADVALUE
+    }
+    let .Some((gen, f)) = state.lz_files.take_slot(idx) else {
+        return LZERROR_BADINHANDLE
+    }
+    let res: i32 = if f.pos >= f.data.len() {
+        0i32
+    } else {
+        let avail = f.data.len() - f.pos
+        let want = cb_read.cast_unsigned().to_u64()
+        let take = std.num.min(avail, want)
+        let slice = f.data.view_range(f.pos, f.pos + take)
+        if !guest_write_exact(buffer_va, slice) {
+            LZERROR_WRITE
+        } else {
+            f.pos += take
+            (take & 0x7FFF_FFFFu64).to_i32()
+        }
+    }
+    state.lz_files.restore_slot(idx, gen, move f)
+    res
+}
+
+/// `LZClose`: flush (if writable/dirty) and close an `LZ32` file handle, bumping
+/// its generation so stale handles are rejected.
+pub fn lz_close(mut state: CabinetState, h_file: i32) needs { std.sys.Fs } {
+    if state.destroyed {
+        return
+    }
+    if state.lz_files.remove(h_file) is .Some(f) {
+        let _ = flush_lz_file(mut f)
+    }
+}
+
+/// `LZDone`: release transient resources allocated by `LZStart` (no-op).
+pub fn lz_done() {}
+
+/// `GetExpandedNameA`: inspect `source_va` and write the expanded name (up to
+/// `MAX_WIN32_PATH` bytes including NUL) to `buffer_va`.
+pub fn get_expanded_name_a(
+    vfs: win32_rt_base.Vfs,
+    source_va: u64,
+    buffer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    get_expanded_name_impl(vfs, source_va, buffer_va, false)
+}
+
+/// `GetExpandedNameW`: wide-string variant of `GetExpandedNameA`.
+pub fn get_expanded_name_w(
+    vfs: win32_rt_base.Vfs,
+    source_va: u64,
+    buffer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    get_expanded_name_impl(vfs, source_va, buffer_va, true)
+}

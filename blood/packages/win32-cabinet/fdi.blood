@@ -1,0 +1,735 @@
+/// Clean-room `cabinet.dll` FDI (`fdi.h`) core and `FCICreate` entry point.
+///
+/// Reuses `factory_doctor.msi_cab` (`list_cab_files`, `extract_cab_file`,
+/// `extract_cab_file_uncompressed`, `TCOMP_*`) directly for all `[MS-CAB]`
+/// folder/file/block parsing, `CFDATA` XOR checksum verification, `NONE`
+/// extraction, and `MSZIP` 32 KiB cross-block preset-dictionary DEFLATE inflate
+/// (via `port_zlib`). Only the 6 fixed-offset scalar fields of `CFHEADER` that
+/// `list_cab_files` does not expose (`cbCabinet`, `cFolders`, `cFiles`, `flags`,
+/// `setID`, `iCabinet`) are read from the already-validated header for
+/// `FDIIsCabinet` (`FDICABINETINFO`).
+///
+/// `Quantum` (2), `LZX` (3), and unknown compression types fail honestly with
+/// `FDIERROR_BAD_COMPR_TYPE` (`6`, aliased as `FDIERROR_UNKNOWN_COMPR_TYPE`).
+/// `FCICreate` is read-only/unimplemented in Wave 5 and returns `NULL` (`0`).
+namespace win32_cabinet
+
+/// Fixed `[MS-CAB]` `CFHEADER` minimum size in bytes.
+pub const CFHEADER_MIN_SIZE: u64 = 36
+
+/// Fixed byte size of `fdi.h`'s `FDICABINETINFO` record (`4 + 2*4 + 4*3 = 24`).
+pub const FDICABINETINFO_SIZE: u64 = 24
+
+/// Fixed byte size of `fdi.h` / `fci.h`'s `ERF` record (`3 * 4 = 12`).
+pub const ERF_SIZE: u64 = 12
+
+/// Hard safety cap on a single cabinet file loaded through `Vfs` (`256 MiB`).
+pub const MAX_CAB_BYTES: u64 = 268_435_456
+
+/// `CFHEADER.flags` bit: chained to a previous cabinet.
+pub const CFHDR_PREV_CABINET: u16 = 0x0001
+/// `CFHEADER.flags` bit: chained to a next cabinet.
+pub const CFHDR_NEXT_CABINET: u16 = 0x0002
+/// `CFHEADER.flags` bit: reserve size fields present.
+pub const CFHDR_RESERVE_PRESENT: u16 = 0x0004
+
+// ---------------------------------------------------------------------------
+// `FDIERROR` (`fdi.h`), `FCIERROR` (`fci.h`), `cpu*`, and `fdint*` constants
+// ---------------------------------------------------------------------------
+
+pub const FDIERROR_NONE: i32 = 0
+pub const FDIERROR_CABINET_NOT_FOUND: i32 = 1
+pub const FDIERROR_NOT_A_CABINET: i32 = 2
+pub const FDIERROR_UNKNOWN_CABINET_VERSION: i32 = 3
+pub const FDIERROR_CORRUPT_CABINET: i32 = 4
+pub const FDIERROR_ALLOC_FAIL: i32 = 5
+/// `fdi.h` `FDIERROR_BAD_COMPR_TYPE` (`6`).
+pub const FDIERROR_BAD_COMPR_TYPE: i32 = 6
+/// Alias for `FDIERROR_BAD_COMPR_TYPE` (`6`).
+pub const FDIERROR_UNKNOWN_COMPR_TYPE: i32 = 6
+pub const FDIERROR_MDI_FAIL: i32 = 7
+pub const FDIERROR_TARGET_FILE: i32 = 8
+pub const FDIERROR_RESERVE_MISMATCH: i32 = 9
+pub const FDIERROR_WRONG_CABINET: i32 = 10
+pub const FDIERROR_USER_ABORT: i32 = 11
+pub const FDIERROR_EOF: i32 = 12
+
+pub const FCIERR_NONE: i32 = 0
+pub const FCIERR_BAD_COMPR_TYPE: i32 = 5
+pub const FCIERR_USER_ABORT: i32 = 7
+
+pub const CPU_UNKNOWN: i32 = -1
+pub const CPU_80286: i32 = 0
+pub const CPU_80386: i32 = 1
+
+pub const FDINT_CABINET_INFO: i32 = 0
+pub const FDINT_PARTIAL_FILE: i32 = 1
+pub const FDINT_COPY_FILE: i32 = 2
+pub const FDINT_CLOSE_FILE_INFO: i32 = 3
+pub const FDINT_NEXT_CABINET: i32 = 4
+pub const FDINT_ENUMERATE: i32 = 5
+
+/// Typed error returned by pure/in-memory CAB inspection and extraction helpers.
+@derive(Copy, Eq, Show)
+pub enum FdiError {
+    NotACabinet
+    UnknownVersion { pub major: u8, pub minor: u8 }
+    CorruptCabinet
+    UnsupportedCompression { pub kind: u16 }
+    UnsupportedMultiVolume
+    LimitExceeded { pub actual: u64, pub limit: u64 }
+}
+
+/// Convert an `FdiError` to its `fdi.h` `FDIERROR_*` code.
+pub fn FdiError.to_fdi_code(err: FdiError) -> i32 {
+    match err {
+        .NotACabinet => FDIERROR_NOT_A_CABINET
+        .UnknownVersion { .. } => FDIERROR_UNKNOWN_CABINET_VERSION
+        .CorruptCabinet => FDIERROR_CORRUPT_CABINET
+        .UnsupportedCompression { .. } => FDIERROR_BAD_COMPR_TYPE
+        .UnsupportedMultiVolume => FDIERROR_CORRUPT_CABINET
+        .LimitExceeded { .. } => FDIERROR_ALLOC_FAIL
+    }
+}
+
+/// `fdi.h` `ERF` error record (12 bytes on Win64).
+@derive(Copy, Default, Eq, Show)
+pub struct FdiErf {
+    pub erf_oper: i32 = 0
+    pub erf_type: i32 = 0
+    pub f_error: i32 = 0
+}
+
+/// Encode `erf` into 12 little-endian bytes at `dst[offset..offset + 12]`.
+pub fn FdiErf.write_le(erf: FdiErf, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, ERF_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, erf.erf_oper.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + 4, erf.erf_type.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + 8, erf.f_error.cast_unsigned())?
+}
+
+/// Decode a 12-byte little-endian `ERF` record at `data[offset..offset + 12]`.
+pub fn FdiErf.read_le(data: [u8], offset: u64) -> FdiErf fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, ERF_SIZE, data.len())?
+    FdiErf {
+        erf_oper: port_bytes.read_u32_le(data, offset)?.cast_signed()
+        erf_type: port_bytes.read_u32_le(data, offset + 4)?.cast_signed()
+        f_error: port_bytes.read_u32_le(data, offset + 8)?.cast_signed()
+    }
+}
+
+/// `fdi.h` `FDICABINETINFO` record (24 bytes on Win64).
+@derive(Copy, Default, Eq, Show)
+pub struct FdiCabinetInfo {
+    pub cb_cabinet: u32 = 0
+    pub c_folders: u16 = 0
+    pub c_files: u16 = 0
+    pub set_id: u16 = 0
+    pub i_cabinet: u16 = 0
+    pub f_reserve: bool = false
+    pub has_prev: bool = false
+    pub has_next: bool = false
+}
+
+/// Encode `info` into 24 little-endian bytes at `dst[offset..offset + 24]`.
+pub fn FdiCabinetInfo.write_le(info: FdiCabinetInfo, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, FDICABINETINFO_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, info.cb_cabinet)?
+    port_bytes.write_u16_le(mut dst, offset + 4, info.c_folders)?
+    port_bytes.write_u16_le(mut dst, offset + 6, info.c_files)?
+    port_bytes.write_u16_le(mut dst, offset + 8, info.set_id)?
+    port_bytes.write_u16_le(mut dst, offset + 10, info.i_cabinet)?
+    port_bytes.write_u32_le(mut dst, offset + 12, if info.f_reserve { 1u32 } else { 0u32 })?
+    port_bytes.write_u32_le(mut dst, offset + 16, if info.has_prev { 1u32 } else { 0u32 })?
+    port_bytes.write_u32_le(mut dst, offset + 20, if info.has_next { 1u32 } else { 0u32 })?
+}
+
+/// Decode a 24-byte little-endian `FDICABINETINFO` record at `data[offset..offset + 24]`.
+pub fn FdiCabinetInfo.read_le(data: [u8], offset: u64) -> FdiCabinetInfo fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, FDICABINETINFO_SIZE, data.len())?
+    FdiCabinetInfo {
+        cb_cabinet: port_bytes.read_u32_le(data, offset)?
+        c_folders: port_bytes.read_u16_le(data, offset + 4)?
+        c_files: port_bytes.read_u16_le(data, offset + 6)?
+        set_id: port_bytes.read_u16_le(data, offset + 8)?
+        i_cabinet: port_bytes.read_u16_le(data, offset + 10)?
+        f_reserve: port_bytes.read_u32_le(data, offset + 12)? != 0u32
+        has_prev: port_bytes.read_u32_le(data, offset + 16)? != 0u32
+        has_next: port_bytes.read_u32_le(data, offset + 20)? != 0u32
+    }
+}
+
+/// One extracted file member returned by `extract_cab_memory`.
+@derive(Eq)
+pub struct ExtractedCabFile {
+    pub name: str
+    pub date: u16
+    pub time: u16
+    pub attribs: u16
+    pub folder_index: u16
+    pub compression_type: u16
+    pub data: Vec<u8>
+}
+
+@derive(Eq)
+priv struct FdiContext {
+    pfnalloc_va: u64
+    pfnfree_va: u64
+    pfnopen_va: u64
+    pfnread_va: u64
+    pfnwrite_va: u64
+    pfnclose_va: u64
+    pfnseek_va: u64
+    cpu_type: i32
+    perf_va: u64
+}
+
+priv fn write_erf(perf_va: u64, oper: i32, erf_type: i32, f_error: i32) needs { port_guest_mem.GuestMemSys } {
+    if perf_va == 0 {
+        return
+    }
+    let buf: [u8; 12] = [0u8; 12]
+    let erf = FdiErf { erf_oper: oper, erf_type, f_error }
+    if (try erf.write_le(mut buf, 0)).is_ok() {
+        let _ = guest_write_exact(perf_va, buf)
+    }
+}
+
+priv fn map_doctor_err(err: factory_doctor.DoctorError, cab: [u8]) -> FdiError {
+    match err {
+        .UnsupportedCompression { kind, .. } => .UnsupportedCompression { kind }
+        .LimitExceeded { actual, limit, .. } => .LimitExceeded { actual, limit }
+        .UnsupportedFormat { .. } => {
+            if cab.len() >= CFHEADER_MIN_SIZE && bytes_eq(cab[0..4], b"MSCF") {
+                let minor = cab[24]
+                let major = cab[25]
+                if major != 1u8 || minor != 3u8 {
+                    return .UnknownVersion { major, minor }
+                }
+            }
+            .UnsupportedMultiVolume
+        }
+        _ => .CorruptCabinet
+    }
+}
+
+/// Validate `cab` via `factory_doctor.msi_cab.list_cab_files` (zero duplicate
+/// folder/file parsing) and return its `FDICABINETINFO` plus entry list.
+priv fn inspect_and_list(
+    cab: [u8],
+) -> Result<(FdiCabinetInfo, Vec<factory_doctor.msi_cab.CabFileEntry>), FdiError> {
+    if cab.len() < 4 || !bytes_eq(cab[0..4], b"MSCF") {
+        return .Err(.NotACabinet)
+    }
+    let entries = match (try factory_doctor.msi_cab.list_cab_files(cab)) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(map_doctor_err(e, cab))
+    }
+    let flags = std.bytes.load_u16_le(cab, 30)
+    let info = FdiCabinetInfo {
+        cb_cabinet: std.bytes.load_u32_le(cab, 8)
+        c_folders: std.bytes.load_u16_le(cab, 26)
+        c_files: std.bytes.load_u16_le(cab, 28)
+        set_id: std.bytes.load_u16_le(cab, 32)
+        i_cabinet: std.bytes.load_u16_le(cab, 34)
+        f_reserve: (flags & CFHDR_RESERVE_PRESENT) != 0u16
+        has_prev: (flags & CFHDR_PREV_CABINET) != 0u16
+        has_next: (flags & CFHDR_NEXT_CABINET) != 0u16
+    }
+    .Ok((info, move entries))
+}
+
+/// Pure helper inspecting an in-memory `[MS-CAB]` buffer and returning its
+/// `FdiCabinetInfo` (reusing `factory_doctor.msi_cab.list_cab_files`).
+pub fn inspect_cab_memory(cab: [u8]) -> Result<FdiCabinetInfo, FdiError> {
+    match inspect_and_list(cab) {
+        .Ok((info, _)) => .Ok(info)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Zero-FFI helper extracting all uncompressed (`TCOMP_TYPE_NONE`) files from an
+/// in-memory `[MS-CAB]` buffer while enforcing `max_total_bytes`.
+pub fn extract_cab_memory_uncompressed(
+    cab: [u8],
+    max_total_bytes: u64,
+) -> Result<Vec<ExtractedCabFile>, FdiError> {
+    let (_, entries) = match inspect_and_list(cab) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<ExtractedCabFile> = Vec.with_capacity(entries.len())
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    for ent in entries.view_of() {
+        // `factory_doctor.msi_cab.extract_cab_file_*` resolves by first matching name.
+        if !seen.insert_str_view(ent.name) {
+            return .Err(.CorruptCabinet)
+        }
+        let sz = ent.size.to_u64()
+        let remaining = max_total_bytes - total
+        if sz > remaining {
+            return .Err(.LimitExceeded { actual: total + sz, limit: max_total_bytes })
+        }
+        let data = match (try factory_doctor.msi_cab.extract_cab_file_uncompressed(cab, ent.name, remaining)) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(map_doctor_err(e, cab))
+        }
+        total += data.len()
+        out.push(ExtractedCabFile {
+            name: ent.name.clone()
+            date: ent.date
+            time: ent.time
+            attribs: ent.attribs
+            folder_index: ent.folder_index
+            compression_type: ent.compression_type
+            data: move data
+        })
+    }
+    .Ok(move out)
+}
+
+/// In-memory convenience helper extracting all files from an `[MS-CAB]` buffer
+/// supporting `TCOMP_TYPE_NONE` and `TCOMP_TYPE_MSZIP` (via
+/// `factory_doctor.msi_cab.extract_cab_file`), enforcing `max_total_bytes` across
+/// all members.
+pub fn extract_cab_memory(
+    cab: [u8],
+    max_total_bytes: u64,
+) -> Result<Vec<ExtractedCabFile>, FdiError> needs { port_zlib.Zlib } {
+    let (_, entries) = match inspect_and_list(cab) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<ExtractedCabFile> = Vec.with_capacity(entries.len())
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    for ent in entries.view_of() {
+        if !seen.insert_str_view(ent.name) {
+            return .Err(.CorruptCabinet)
+        }
+        let sz = ent.size.to_u64()
+        let remaining = max_total_bytes - total
+        if sz > remaining {
+            return .Err(.LimitExceeded { actual: total + sz, limit: max_total_bytes })
+        }
+        let data = match (try factory_doctor.msi_cab.extract_cab_file(cab, ent.name, remaining)) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(map_doctor_err(e, cab))
+        }
+        total += data.len()
+        out.push(ExtractedCabFile {
+            name: ent.name.clone()
+            date: ent.date
+            time: ent.time
+            attribs: ent.attribs
+            folder_index: ent.folder_index
+            compression_type: ent.compression_type
+            data: move data
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn join_cab_path(cab_path: str, cab_name: str) -> str {
+    if cab_path.is_empty() {
+        return cab_name.clone()
+    }
+    let last = cab_path.byte(cab_path.len() - 1)
+    let needs_sep = last != '\\' && last != '/'
+    let out = std.bytes.Bytes.with_capacity(cab_path.len() + cab_name.len() + 1)
+    out.push_str(cab_path)
+    if needs_sep {
+        out.push_byte('\\')
+    }
+    out.push_str(cab_name)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => cab_name.clone() }
+}
+
+priv fn lookup_fdi_ctx(state: CabinetState, hfdi: u64) -> Option<FdiContext> {
+    if state.destroyed {
+        return .None
+    }
+    let .Some(raw) = untag_handle(hfdi, HFDI_HANDLE_TAG) else {
+        return .None
+    }
+    let .Some(ctx) = state.fdi_handles.get(raw) else {
+        return .None
+    }
+    .Some(FdiContext {
+        pfnalloc_va: ctx.pfnalloc_va
+        pfnfree_va: ctx.pfnfree_va
+        pfnopen_va: ctx.pfnopen_va
+        pfnread_va: ctx.pfnread_va
+        pfnwrite_va: ctx.pfnwrite_va
+        pfnclose_va: ctx.pfnclose_va
+        pfnseek_va: ctx.pfnseek_va
+        cpu_type: ctx.cpu_type
+        perf_va: ctx.perf_va
+    })
+}
+
+priv fn check_cab_info_into(
+    ctx: FdiContext,
+    cab: [u8],
+    pfdici_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pfdici_va == 0 {
+        write_erf(ctx.perf_va, FDIERROR_CORRUPT_CABINET, 0, WIN32_TRUE)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match inspect_cab_memory(cab) {
+        .Ok(info) => {
+            let buf: [u8; 24] = [0u8; 24]
+            if (try info.write_le(mut buf, 0)).is_err() || !guest_write_exact(pfdici_va, buf) {
+                write_erf(ctx.perf_va, FDIERROR_CORRUPT_CABINET, 0, WIN32_TRUE)
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            WIN32_TRUE
+        }
+        .Err(.NotACabinet) => {
+            // Per `fdi.h`, `FDIIsCabinet` returns FALSE without flagging an error
+            // when the inspected stream is simply not a cabinet archive.
+            write_erf(ctx.perf_va, FDIERROR_NONE, 0, WIN32_FALSE)
+            WIN32_FALSE
+        }
+        .Err(e) => {
+            write_erf(ctx.perf_va, e.to_fdi_code(), 0, WIN32_TRUE)
+            set_last_error(ERROR_INVALID_DATA)
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported `cabinet.dll` Win64 APIs (6 exports)
+// ---------------------------------------------------------------------------
+
+/// `FDICreate`: allocate a generational `HFDI` context tagged with `'F'`.
+pub fn fdi_create(
+    mut state: CabinetState,
+    pfnalloc_va: u64,
+    pfnfree_va: u64,
+    pfnopen_va: u64,
+    pfnread_va: u64,
+    pfnwrite_va: u64,
+    pfnclose_va: u64,
+    pfnseek_va: u64,
+    cpu_type: i32,
+    perf_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        write_erf(perf_va, FDIERROR_ALLOC_FAIL, 0, WIN32_TRUE)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if cpu_type != CPU_UNKNOWN && cpu_type != CPU_80286 && cpu_type != CPU_80386 {
+        write_erf(perf_va, FDIERROR_CORRUPT_CABINET, 0, WIN32_TRUE)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let ctx = FdiContext {
+        pfnalloc_va
+        pfnfree_va
+        pfnopen_va
+        pfnread_va
+        pfnwrite_va
+        pfnclose_va
+        pfnseek_va
+        cpu_type
+        perf_va
+    }
+    let .Ok(raw) = (try state.fdi_handles.insert(.Other, move ctx)) else {
+        write_erf(perf_va, FDIERROR_ALLOC_FAIL, 0, WIN32_TRUE)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    write_erf(perf_va, FDIERROR_NONE, 0, WIN32_FALSE)
+    tag_handle(HFDI_HANDLE_TAG, raw)
+}
+
+/// Inspect an in-memory cabinet slice directly for a live `HFDI` handle and
+/// write its 24-byte `FDICABINETINFO` to `pfdici_va`.
+pub fn fdi_is_cabinet_bytes(
+    state: CabinetState,
+    hfdi: u64,
+    cab: [u8],
+    pfdici_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ctx) = lookup_fdi_ctx(state, hfdi) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    check_cab_info_into(ctx, cab, pfdici_va)
+}
+
+/// `FDIIsCabinet`: inspect cabinet stream `hf` (first checking handles
+/// registered via `CabinetState.open_fdi_memory`, then `FdiCallbacks.read_handle`)
+/// and populate the 24-byte `FDICABINETINFO` at `pfdici_va`.
+pub fn fdi_is_cabinet(
+    state: CabinetState,
+    hfdi: u64,
+    hf: i64,
+    pfdici_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FdiCallbacks } {
+    let .Some(ctx) = lookup_fdi_ctx(state, hfdi) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if hf > 0 {
+        if untag_handle(hf.cast_unsigned(), HFDI_STREAM_HANDLE_TAG) is .Some(raw) {
+            if state.fdi_streams.get(raw) is .Some(buf) {
+                return check_cab_info_into(ctx, buf.view_of(), pfdici_va)
+            }
+        }
+    }
+    match FdiCallbacks.read_handle(ctx.pfnread_va, hf) {
+        .Some(buf) => check_cab_info_into(ctx, buf.view_of(), pfdici_va)
+        .None => {
+            write_erf(ctx.perf_va, FDIERROR_CABINET_NOT_FOUND, 0, WIN32_TRUE)
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// Stream files from an in-memory `[MS-CAB]` slice through `FdiCallbacks.notify`
+/// for a live `HFDI` handle.
+pub fn fdi_copy_bytes(
+    state: CabinetState,
+    hfdi: u64,
+    cab: [u8],
+    cab_path: str,
+    _flags: i32,
+    pfnfdin_va: u64,
+    _pfnfdid_va: u64,
+    pv_user: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FdiCallbacks } {
+    let .Some(ctx) = lookup_fdi_ctx(state, hfdi) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let (info, entries) = match inspect_and_list(cab) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_erf(ctx.perf_va, e.to_fdi_code(), 0, WIN32_TRUE)
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+    }
+
+    let info_notif = FdiNotification {
+        cb: info.cb_cabinet.to_i64()
+        psz1: ""
+        psz2: ""
+        psz3: cab_path.clone()
+        data: Vec.new()
+        pv_user
+        pfnfdin_va
+        hf: 0
+        date: 0
+        time: 0
+        attribs: 0
+        set_id: info.set_id
+        i_cabinet: info.i_cabinet
+        i_folder: 0
+        fdie: FDIERROR_NONE
+    }
+    if FdiCallbacks.notify(FDINT_CABINET_INFO, info_notif) == -1i64 {
+        write_erf(ctx.perf_va, FDIERROR_USER_ABORT, 0, WIN32_TRUE)
+        set_last_error(ERROR_OPERATION_ABORTED)
+        return WIN32_FALSE
+    }
+
+    let seen: Set<str> = Set.new()
+    let total_extracted: u64 = 0
+    for ent in entries.view_of() {
+        if !seen.insert_str_view(ent.name) {
+            write_erf(ctx.perf_va, FDIERROR_CORRUPT_CABINET, 0, WIN32_TRUE)
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+        let sz = ent.size.to_u64()
+        let remaining = MAX_CAB_BYTES - total_extracted
+        if sz > remaining {
+            write_erf(ctx.perf_va, FDIERROR_ALLOC_FAIL, 0, WIN32_TRUE)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return WIN32_FALSE
+        }
+        let data = match (try factory_doctor.msi_cab.extract_cab_file(cab, ent.name, remaining)) {
+            .Ok(v) => move v
+            .Err(e) => {
+                let fe = map_doctor_err(e, cab)
+                write_erf(ctx.perf_va, fe.to_fdi_code(), 0, WIN32_TRUE)
+                set_last_error(if fe is .UnsupportedCompression { .. } { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_DATA })
+                return WIN32_FALSE
+            }
+        }
+        total_extracted += data.len()
+
+        let copy_notif = FdiNotification {
+            cb: ent.size.to_i64()
+            psz1: ent.name.clone()
+            psz2: ""
+            psz3: cab_path.clone()
+            data: move data
+            pv_user
+            pfnfdin_va
+            hf: 0
+            date: ent.date
+            time: ent.time
+            attribs: ent.attribs
+            set_id: info.set_id
+            i_cabinet: info.i_cabinet
+            i_folder: ent.folder_index
+            fdie: FDIERROR_NONE
+        }
+        let target_hf = FdiCallbacks.notify(FDINT_COPY_FILE, copy_notif)
+        if target_hf == -1i64 {
+            write_erf(ctx.perf_va, FDIERROR_USER_ABORT, 0, WIN32_TRUE)
+            set_last_error(ERROR_OPERATION_ABORTED)
+            return WIN32_FALSE
+        }
+        if target_hf == 0i64 {
+            continue
+        }
+
+        let close_notif = FdiNotification {
+            cb: 0
+            psz1: ent.name.clone()
+            psz2: ""
+            psz3: cab_path.clone()
+            data: Vec.new()
+            pv_user
+            pfnfdin_va
+            hf: target_hf
+            date: ent.date
+            time: ent.time
+            attribs: ent.attribs
+            set_id: info.set_id
+            i_cabinet: info.i_cabinet
+            i_folder: ent.folder_index
+            fdie: FDIERROR_NONE
+        }
+        let close_rc = FdiCallbacks.notify(FDINT_CLOSE_FILE_INFO, close_notif)
+        if close_rc == -1i64 {
+            write_erf(ctx.perf_va, FDIERROR_USER_ABORT, 0, WIN32_TRUE)
+            set_last_error(ERROR_OPERATION_ABORTED)
+            return WIN32_FALSE
+        }
+        if close_rc == 0i64 {
+            write_erf(ctx.perf_va, FDIERROR_TARGET_FILE, 0, WIN32_TRUE)
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+    }
+
+    write_erf(ctx.perf_va, FDIERROR_NONE, 0, WIN32_FALSE)
+    WIN32_TRUE
+}
+
+/// `FDICopy`: load `pszCabPath + pszCabinet` via `vfs` + `std.sys.Fs` and
+/// deliver extracted filenames and bytes through `FdiCallbacks.notify`.
+pub fn fdi_copy(
+    state: CabinetState,
+    vfs: win32_rt_base.Vfs,
+    hfdi: u64,
+    cab_name_va: u64,
+    cab_path_va: u64,
+    flags: i32,
+    pfnfdin_va: u64,
+    pfnfdid_va: u64,
+    pv_user: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, port_zlib.Zlib, FdiCallbacks } {
+    let .Some(ctx) = lookup_fdi_ctx(state, hfdi) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(cab_name) = guest_read_str_a(cab_name_va) else {
+        write_erf(ctx.perf_va, FDIERROR_CABINET_NOT_FOUND, 0, WIN32_TRUE)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cab_path: str = if cab_path_va == 0 {
+        ""
+    } else {
+        let .Some(p) = guest_read_str_a(cab_path_va) else {
+            write_erf(ctx.perf_va, FDIERROR_CABINET_NOT_FOUND, 0, WIN32_TRUE)
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        move p
+    }
+    let full_win = join_cab_path(cab_path, cab_name)
+    let host_path = match (try vfs.resolve_case_insensitive(full_win)) {
+        .Ok(p) => move p
+        .Err(e) => {
+            write_erf(ctx.perf_va, FDIERROR_CABINET_NOT_FOUND, 0, WIN32_TRUE)
+            set_last_error(e.win32_code())
+            return WIN32_FALSE
+        }
+    }
+    if (try std.sys.Fs.lstat(host_path)) is .Ok(st) {
+        if !(st.kind is .File) {
+            write_erf(ctx.perf_va, FDIERROR_CABINET_NOT_FOUND, 0, WIN32_TRUE)
+            set_last_error(ERROR_ACCESS_DENIED)
+            return WIN32_FALSE
+        }
+    }
+    let cab_bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_CAB_BYTES)) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(_) => {
+            write_erf(ctx.perf_va, FDIERROR_CABINET_NOT_FOUND, 0, WIN32_TRUE)
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return WIN32_FALSE
+        }
+    }
+    fdi_copy_bytes(state, hfdi, cab_bytes.view_of(), cab_path, flags, pfnfdin_va, pfnfdid_va, pv_user)
+}
+
+/// `FDITruncateCabinet`: not supported in read-only Wave 5 FDI; honestly
+/// returns `FALSE` and records `FDIERROR_USER_ABORT`.
+pub fn fdi_truncate_cabinet(
+    state: CabinetState,
+    hfdi: u64,
+    _cab_name_va: u64,
+    _folder_to_delete: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ctx) = lookup_fdi_ctx(state, hfdi) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    write_erf(ctx.perf_va, FDIERROR_USER_ABORT, 0, WIN32_TRUE)
+    set_last_error(ERROR_OPERATION_ABORTED)
+    WIN32_FALSE
+}
+
+/// `FDIDestroy`: close a live `HFDI` context, bumping its generation so stale
+/// handles are rejected.
+pub fn fdi_destroy(mut state: CabinetState, hfdi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = untag_handle(hfdi, HFDI_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match (try state.fdi_handles.close(raw)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `FCICreate`: read-only FDI slice; honestly returns `NULL` (`0`) and records
+/// `FCIERR_NONE` / `E_NOTIMPL` when `perf_va` is non-null.
+pub fn fci_create(perf_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    write_erf(perf_va, FCIERR_NONE, E_NOTIMPL, WIN32_TRUE)
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    0
+}

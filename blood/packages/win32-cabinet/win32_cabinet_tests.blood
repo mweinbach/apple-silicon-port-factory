@@ -1,0 +1,1109 @@
+/// Comprehensive unit and integration test suite for `win32_cabinet`.
+///
+/// Covers:
+/// - `[MS-XCA]` §2.5 `LZNT1`: empty, literal-only/incompressible fallback,
+///   overlapping RLE (`disp = 1, len = 200`), multi-chunk (`> 8 KiB`), hand-coded
+///   dynamic displacement/length split transitions across all 8 boundaries
+///   (`16, 32, 64, 128, 256, 512, 1024, 2048`), round-trip `STANDARD` and
+///   `MAXIMUM` engines, `0x0000` end-of-stream terminator with trailing bytes,
+///   truncated header/chunk/flag/copy token, bad signature, bad back-reference
+///   offset, chunk overflow, post-short-chunk data, `STATUS_BUFFER_TOO_SMALL`,
+///   `XPRESS`/`XPRESS_HUFF` -> `STATUS_UNSUPPORTED_COMPRESSION`, `NONE`/`DEFAULT`
+///   -> `STATUS_INVALID_PARAMETER`, `RtlDecompressBufferEx`, and
+///   `RtlDecompressFragment`.
+/// - Microsoft `SZDD` / `lz32.dll`: synthetic `SZDD` with `0x20` prefill spaces,
+///   overlapping back-reference, ring-buffer wrap, `expanded_name` (`"FOO.DL_"`
+///   -> `"FOO.DLL"`), `LZOpenFile{A,W}` / `LZInit` / `LZStart` / `LZRead` /
+///   `LZSeek` / `LZCopy` / `CopyLZFile` / `LZDone` / `LZClose` /
+///   `GetExpandedName{A,W}` via `MemFs` on both compressed and plain files,
+///   `.DL_` fallback lookup, `OF_CREATE`/`OF_EXIST`/`OF_DELETE`, stale 31-bit
+///   handle rejection, and corrupt/truncated/bad-mode/oversized rejection.
+/// - `cabinet.dll` FDI (reusing `factory_doctor.msi_cab`): `FDICreate` ->
+///   `FDIIsCabinet` (24-byte layout + flags) -> `FDICopy` on synthetic `[MS-CAB]`
+///   (`NONE` and multi-block `MSZIP` with 32 KiB cross-block preset dictionary)
+///   -> `FDIDestroy`, `FdiCallbacks` skip/abort/close-fail/default-unavailable,
+///   `LZX`/`Quantum` rejection (`FDIERROR_BAD_COMPR_TYPE`), corrupt checksum,
+///   bad version, duplicate entry name, `extract_cab_memory` total cap,
+///   `FDITruncateCabinet`, `FCICreate`, stale/cross-tag `HFDI` rejection,
+///   unaligned `+1` guest buffers, `DllRegistry` routing (including opt-in
+///   `ntdll` compression exports), Win64 `[rsp + 0x20 + k * 8]` dispatch, and
+///   `CabinetState.destroy()`.
+namespace win32_cabinet
+
+priv const TEST_CALLBACK_VA: u64 = 0x0000_0001_4000_5500
+priv const TEST_PV_USER: u64 = 0x0000_CAFE_BABE_1234
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0 { 4_096 } else { ps }
+    let len = unit * pages
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.vm_free(base, len)
+    set_last_error(ERROR_SUCCESS)
+}
+
+priv fn make_test_vfs() -> win32_rt_base.Vfs fails { win32_rt_base.VfsError } {
+    win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\Work", .None))?
+}
+
+priv fn write_memfs_bytes(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        std.sys.Fs.make_dir_all(p.to_owned())?
+    }
+    std.sys.Fs.write(path, data)?
+}
+
+priv fn write_guest_cstr_a(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move out)
+    assert guest_write_exact(va, v.view_of())
+}
+
+priv fn write_guest_cstr_w(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    assert guest_write_exact(va, enc.view_of())
+}
+
+priv fn read_guest_erf(va: u64) -> FdiErf needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 12] = [0u8; 12]
+    assert guest_read_exact(va, mut buf)
+    match (try FdiErf.read_le(buf, 0)) {
+        .Ok(e) => e
+        .Err(_) => {
+            assert false
+            FdiErf {}
+        }
+    }
+}
+
+priv fn read_guest_cab_info(va: u64) -> FdiCabinetInfo needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 24] = [0u8; 24]
+    assert guest_read_exact(va, mut buf)
+    match (try FdiCabinetInfo.read_le(buf, 0)) {
+        .Ok(info) => info
+        .Err(_) => {
+            assert false
+            FdiCabinetInfo {}
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn pseudo_random_bytes(n: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let s = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    for _ in 0u64..n {
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        out.push_byte((s & 0xFFu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn slice_to_vec(xs: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Build a hand-encoded single-chunk LZNT1 stream emitting `prefix` as literals,
+/// followed immediately by one copy token `(disp, copy_len)` using the exact
+/// `[MS-XCA]` §2.5 split shift `o_shift` for `chunk_pos = prefix.len()`.
+priv fn build_lznt1_split_stream(prefix: [u8], disp: u64, copy_len: u64, o_shift: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let group = std.bytes.Bytes.new()
+    let flags: u8 = 0u8
+    let bit: u8 = 0u8
+    for i in 0u64..prefix.len() {
+        group.push_byte(prefix[i])
+        bit += 1u8
+        if bit == 8u8 {
+            body.push_byte(flags)
+            body.push_bytes(group.view_of())
+            group.clear()
+            flags = 0u8
+            bit = 0u8
+        }
+    }
+    flags |= 1u8 << bit
+    let token = (((disp - 1) & 0x0FFFu64).to_u16() << (o_shift & 0xFu32).to_u16()) | ((copy_len - 3) & 0x0FFFu64).to_u16()
+    group.push_u16_le(token)
+    body.push_byte(flags)
+    body.push_bytes(group.view_of())
+
+    let stream = std.bytes.Bytes.with_capacity(2 + body.len())
+    let hdr = LZNT1_COMPRESSED_FLAG | (LZNT1_CHUNK_SIGNATURE << 12) | ((body.len() - 1) & 0x0FFFu64).to_u16()
+    stream.push_u16_le(hdr)
+    stream.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move stream)
+}
+
+priv fn build_cab(
+    files: [(str, Vec<u8>)],
+    blocks: [(Vec<u8>, u16)],
+    ctype: u16,
+    set_id: u16,
+    i_cabinet: u16,
+    flags: u16,
+) -> Vec<u8> {
+    let file_entries = std.bytes.Bytes.new()
+    let uoff: u32 = 0
+    for i in 0u64..files.len() {
+        let len = low_u32(files[i].1.len())
+        file_entries.push_u32_le(len)
+        file_entries.push_u32_le(uoff)
+        file_entries.push_u16_le(0u16)
+        file_entries.push_u16_le(0x5421u16) // date
+        file_entries.push_u16_le(0x6100u16) // time
+        file_entries.push_u16_le(0x0080u16) // _A_NAME_IS_UTF
+        file_entries.push_str(files[i].0)
+        file_entries.push_byte(0u8)
+        uoff += len
+    }
+    let block_bytes = std.bytes.Bytes.new()
+    for i in 0u64..blocks.len() {
+        let payload = blocks[i].0.view_of()
+        let uncomp = blocks[i].1
+        let csum = factory_doctor.msi_cab.cab_checksum(payload)
+            ^ (low_u32(payload.len()) | (uncomp.to_u32() << 16))
+        block_bytes.push_u32_le(csum)
+        block_bytes.push_u16_le(low_u16(payload.len()))
+        block_bytes.push_u16_le(uncomp)
+        block_bytes.push_bytes(payload)
+    }
+    let extra = std.bytes.Bytes.new()
+    if (flags & CFHDR_RESERVE_PRESENT) != 0u16 {
+        extra.push_u16_le(2u16) // cbCFHeader
+        extra.push_byte(0u8)    // cbCFFolder
+        extra.push_byte(0u8)    // cbCFData
+        extra.push_byte(0xAAu8)
+        extra.push_byte(0xBBu8)
+    }
+    if (flags & CFHDR_PREV_CABINET) != 0u16 {
+        extra.push_str("prev.cab")
+        extra.push_byte(0u8)
+        extra.push_str("Disk 0")
+        extra.push_byte(0u8)
+    }
+    if (flags & CFHDR_NEXT_CABINET) != 0u16 {
+        extra.push_str("next.cab")
+        extra.push_byte(0u8)
+        extra.push_str("Disk 2")
+        extra.push_byte(0u8)
+    }
+    let coff_files: u32 = 36u32 + low_u32(extra.len()) + 8u32
+    let coff_cab_start = coff_files + low_u32(file_entries.len())
+    let cb_cabinet = coff_cab_start + low_u32(block_bytes.len())
+
+    let out = std.bytes.Bytes.with_capacity(cb_cabinet.to_u64())
+    out.push_bytes(b"MSCF")
+    out.push_u32_le(0u32)
+    out.push_u32_le(cb_cabinet)
+    out.push_u32_le(0u32)
+    out.push_u32_le(coff_files)
+    out.push_u32_le(0u32)
+    out.push_byte(3u8) // minor
+    out.push_byte(1u8) // major
+    out.push_u16_le(1u16) // cFolders
+    out.push_u16_le(low_u16(files.len()))
+    out.push_u16_le(flags)
+    out.push_u16_le(set_id)
+    out.push_u16_le(i_cabinet)
+    out.push_bytes(extra.view_of())
+    out.push_u32_le(coff_cab_start)
+    out.push_u16_le(low_u16(blocks.len()))
+    out.push_u16_le(ctype)
+    out.push_bytes(file_entries.view_of())
+    out.push_bytes(block_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn deflate_raw_dict(src: [u8], dict: [u8]) -> Vec<u8> needs { port_zlib.Zlib } fails { port_zlib.ZlibError } {
+    let def = port_zlib.Deflater.new(6, port_zlib.WINDOW_BITS_RAW)?
+    defer def.close()?
+    if !dict.is_empty() {
+        def.set_dictionary(dict)?
+    }
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(16_384)
+    let in_off: u64 = 0
+    loop {
+        let dst = scratch.slice_mut(0, 16_384)
+        let r = def.step(src[in_off..src.len()], mut dst, .Finish)?
+        in_off += r.consumed
+        if r.written > 0 {
+            out.push_bytes(scratch.view_range(0, r.written))
+        }
+        if r.status == .StreamEnd {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_mszip_cab(files: [(str, Vec<u8>)]) -> Vec<u8> needs { port_zlib.Zlib } fails { port_zlib.ZlibError } {
+    let flat = std.bytes.Bytes.new()
+    for i in 0u64..files.len() {
+        flat.push_bytes(files[i].1.view_of())
+    }
+    let fv = flat.view_of()
+    let blocks: Vec<(Vec<u8>, u16)> = []
+    let history: Vec<u8> = []
+    let off: u64 = 0
+    while off < fv.len() {
+        let end = std.num.min(off + 32_768, fv.len())
+        let chunk = fv[off..end]
+        let comp = if history.is_empty() {
+            std.compress.deflate.deflate(chunk)
+        } else {
+            deflate_raw_dict(chunk, history.view_of())?
+        }
+        let payload = std.bytes.Bytes.with_capacity(2 + comp.len())
+        payload.push_byte('C')
+        payload.push_byte('K')
+        payload.push_bytes(comp.view_of())
+        blocks.push((std.bytes.Bytes.into_vec(move payload), low_u16(chunk.len())))
+
+        let combined = history.len() + chunk.len()
+        let drop = if combined > 32_768 { combined - 32_768 } else { 0 }
+        let next_h = std.bytes.Bytes.with_capacity(combined - drop)
+        if drop < history.len() {
+            next_h.push_bytes(history.view_range(drop, history.len()))
+        }
+        next_h.push_bytes(chunk)
+        history = std.bytes.Bytes.into_vec(move next_h)
+        off = end
+    }
+    build_cab(files, blocks, factory_doctor.msi_cab.TCOMP_TYPE_MSZIP, 0x1234u16, 2u16, 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// Recording `FdiCallbacks` test layer (backed by unaligned-safe scratch memory)
+// ---------------------------------------------------------------------------
+// Layout at `log_va`:
+//   +0x00: info_count  (u32)
+//   +0x04: copy_count  (u32)
+//   +0x08: close_count (u32)
+//   +0x0C: data_len    (u32) — total concatenated extracted bytes
+//   +0x10: last_set_id (u16)
+//   +0x12: last_icab   (u16)
+//   +0x14: name_len    (u32) — total concatenated `name\0` bytes
+//   +0x18: last_pv     (u64)
+//   +0x20: last_pfn    (u64)
+//   +0x100: names buffer (up to 0x700 bytes)
+//   +0x800: data buffer  (up to 0x1800 bytes)
+priv layer RecordingFdiCallbacks(
+    log_va: u64,
+    mode: u32,
+): FdiCallbacks needs { port_guest_mem.GuestMemSys } {
+    fn notify(fdint: i32, notif: FdiNotification) -> i64 {
+        let _ = guest_write_u64(log_va + 0x18, notif.pv_user)
+        let _ = guest_write_u64(log_va + 0x20, notif.pfnfdin_va)
+        if fdint == FDINT_CABINET_INFO {
+            let c = guest_read_u32(log_va) ?? 0u32
+            let _ = guest_write_u32(log_va, c + 1u32)
+            let _ = guest_write_u16(log_va + 0x10, notif.set_id)
+            let _ = guest_write_u16(log_va + 0x12, notif.i_cabinet)
+            if mode == 1u32 {
+                return -1i64 // abort on cabinet info
+            }
+            return 0i64
+        }
+        if fdint == FDINT_COPY_FILE {
+            let c = guest_read_u32(log_va + 0x04) ?? 0u32
+            let _ = guest_write_u32(log_va + 0x04, c + 1u32)
+            let nlen = (guest_read_u32(log_va + 0x14) ?? 0u32).to_u64()
+            let nb = std.bytes.of_str(notif.psz1)
+            if nlen + nb.len() + 1 <= 0x700 {
+                let _ = guest_write_exact(log_va + 0x100 + nlen, nb.view_of())
+                let _ = try port_guest_mem.wr_u8(log_va + 0x100 + nlen + nb.len(), 0u8)
+                let _ = guest_write_u32(log_va + 0x14, low_u32(nlen + nb.len() + 1))
+            }
+            if mode == 2u32 {
+                return 0i64 // skip all files
+            }
+            if mode == 3u32 {
+                return -1i64 // abort on copy
+            }
+            let dlen = (guest_read_u32(log_va + 0x0C) ?? 0u32).to_u64()
+            let take = std.num.min(notif.data.len(), if dlen < 0x1800 { 0x1800 - dlen } else { 0 })
+            if take > 0 {
+                let _ = guest_write_exact(log_va + 0x800 + dlen, notif.data.view_range(0, take))
+            }
+            let _ = guest_write_u32(log_va + 0x0C, low_u32(dlen + notif.data.len()))
+            return (100u64 + c.to_u64()).cast_signed()
+        }
+        if fdint == FDINT_CLOSE_FILE_INFO {
+            let c = guest_read_u32(log_va + 0x08) ?? 0u32
+            let _ = guest_write_u32(log_va + 0x08, c + 1u32)
+            if mode == 4u32 {
+                return 0i64 // target file close failure
+            }
+            return 1i64
+        }
+        0i64
+    }
+
+    fn read_handle(_pfnread_va: u64, _hf: i64) -> Option<Vec<u8>> {
+        .None
+    }
+}
+
+priv fn build_szdd_payload(mode: u8, missing_char: u8, expanded_size: u32, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SZDD_HEADER_LEN + body.len())
+    out.push_bytes(SZDD_MAGIC)
+    out.push_byte(mode)
+    out.push_byte(missing_char)
+    out.push_u32_le(expanded_size)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. LZNT1 pure tests
+// ---------------------------------------------------------------------------
+
+test "lznt1 handles empty, literal-only, incompressible fallback, and RLE disp 1 len 200" {
+    // Empty input.
+    let empty: [u8; 0] = []
+    let .Ok(c_empty) = compress_lznt1(empty, COMPRESSION_FORMAT_LZNT1) else { assert false; return }
+    assert c_empty.is_empty()
+    let .Ok(d_empty) = decompress_lznt1(c_empty.view_of(), 0) else { assert false; return }
+    assert d_empty.is_empty()
+
+    // Explicit 0x0000 end-of-stream terminator followed by arbitrary trailing junk.
+    let term_only: [u8; 4] = [0x00u8, 0x00u8, 0xFFu8, 0xFFu8]
+    let .Ok(d_term) = decompress_lznt1(term_only, 16) else { assert false; return }
+    assert d_term.is_empty()
+
+    // Literal-only short payload does not shrink -> uncompressed chunk header `0x3004`.
+    let lit = b"Hello"
+    let .Ok(c_lit) = compress_lznt1(lit, COMPRESSION_FORMAT_LZNT1) else { assert false; return }
+    assert c_lit.len() == 2 + lit.len()
+    assert std.bytes.load_u16_le(c_lit.view_of(), 0) == 0x3004u16
+    let .Ok(d_lit) = decompress_lznt1(c_lit.view_of(), 5) else { assert false; return }
+    assert bytes_eq(d_lit.view_of(), lit)
+
+    // Hand-coded overlapping RLE copy: 1 literal 'A' + copy(disp=1, len=200) -> 201 'A's.
+    // At chunk_pos = 1: o_shift = 12, l_mask = 0x0FFF -> token = (0 << 12) | 197 = 0x00C5.
+    // Body = [0x02, 'A', 0xC5, 0x00] (4 bytes -> header = 0xB003).
+    let rle_raw: [u8; 6] = [0x03u8, 0xB0u8, 0x02u8, 0x41u8, 0xC5u8, 0x00u8]
+    let .Ok(d_rle) = decompress_lznt1(rle_raw, 201) else { assert false; return }
+    assert d_rle.len() == 201
+    for i in 0u64..201u64 {
+        assert d_rle.byte(i) == 0x41u8
+    }
+
+    // Compressor also shrinks 201 'A's to the exact same 6 bytes (and round-trips).
+    let .Ok(c_rle) = compress_lznt1(d_rle.view_of(), COMPRESSION_FORMAT_LZNT1) else { assert false; return }
+    assert bytes_eq(c_rle.view_of(), rle_raw)
+    let .Ok(d_rle2) = decompress_lznt1(c_rle.view_of(), 201) else { assert false; return }
+    assert bytes_eq(d_rle2.view_of(), d_rle.view_of())
+
+    // 4,096 incompressible pseudo-random bytes fall back to `0x3FFF` (4,098 bytes).
+    let rnd = pseudo_random_bytes(4_096, 42)
+    let .Ok(c_rnd) = compress_lznt1(rnd.view_of(), COMPRESSION_FORMAT_LZNT1) else { assert false; return }
+    assert c_rnd.len() == 4_098
+    assert std.bytes.load_u16_le(c_rnd.view_of(), 0) == 0x3FFFu16
+    let .Ok(d_rnd) = decompress_lznt1(c_rnd.view_of(), 4_096) else { assert false; return }
+    assert bytes_eq(d_rnd.view_of(), rnd.view_of())
+}
+
+test "lznt1 dynamic split transitions across all 8 power-of-two boundaries" {
+    let boundaries: [u64; 8] = [16, 32, 64, 128, 256, 512, 1_024, 2_048]
+    let shifts_at: [u32; 8] = [12, 11, 10, 9, 8, 7, 6, 5]
+    let base = pseudo_random_bytes(2_100, 1_337)
+
+    for bi in 0u64..8u64 {
+        let b = boundaries[bi]
+        let s = shifts_at[bi]
+
+        // At chunk_pos == b, shift is still `s` and disp == b reaches index 0.
+        let p_at = base.view_range(0, b)
+        let stream_at = build_lznt1_split_stream(p_at, b, 10, s)
+        let .Ok(got_at) = decompress_lznt1(stream_at.view_of(), b + 10) else { assert false; return }
+        assert got_at.len() == b + 10
+        assert bytes_eq(got_at.view_range(0, b), p_at)
+        assert bytes_eq(got_at.view_range(b, b + 10), p_at[0..10])
+
+        // Round-trip compressor across the same input at chunk_pos == b.
+        let .Ok(rt_at) = compress_lznt1(got_at.view_of(), COMPRESSION_FORMAT_LZNT1) else { assert false; return }
+        let .Ok(dec_at) = decompress_lznt1(rt_at.view_of(), b + 10) else { assert false; return }
+        assert bytes_eq(dec_at.view_of(), got_at.view_of())
+
+        // At chunk_pos == b + 1, shift drops to `s - 1` and disp == b + 1 reaches index 0.
+        let p_past = base.view_range(0, b + 1)
+        let stream_past = build_lznt1_split_stream(p_past, b + 1, 10, s - 1u32)
+        let .Ok(got_past) = decompress_lznt1(stream_past.view_of(), b + 11) else { assert false; return }
+        assert got_past.len() == b + 11
+        assert bytes_eq(got_past.view_range(0, b + 1), p_past)
+        assert bytes_eq(got_past.view_range(b + 1, b + 11), p_past[0..10])
+
+        let .Ok(rt_past) = compress_lznt1(got_past.view_of(), COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_MAXIMUM) else {
+            assert false
+            return
+        }
+        let .Ok(dec_past) = decompress_lznt1(rt_past.view_of(), b + 11) else { assert false; return }
+        assert bytes_eq(dec_past.view_of(), got_past.view_of())
+    }
+}
+
+test "lznt1 multi-chunk over 8 KiB, fragments, format validation, and corrupt rejection" {
+    // 3 chunks (4096 compressible + 4096 incompressible + 1500 mixed = 9,692 bytes).
+    let buf = std.bytes.Bytes.with_capacity(9_692)
+    for i in 0u64..4_096u64 {
+        buf.push_byte(((i % 13) + 0x41).to_u8())
+    }
+    let rnd = pseudo_random_bytes(4_096, 9_999)
+    buf.push_bytes(rnd.view_of())
+    for i in 0u64..1_500u64 {
+        buf.push_byte((if (i / 30) % 2 == 0 { 0x5Au8 } else { ((i * 7) & 0xFF).to_u8() }))
+    }
+    let raw = buf.view_of()
+
+    let .Ok(comp_std) = compress_lznt1(raw, COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_STANDARD) else {
+        assert false
+        return
+    }
+    let .Ok(comp_max) = compress_lznt1(raw, COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_MAXIMUM) else {
+        assert false
+        return
+    }
+    assert comp_std.len() < raw.len()
+    assert comp_max.len() < raw.len()
+    // Append 0x0000 terminator + trailing sentinel to ensure early stop works.
+    let with_term = std.bytes.Bytes.with_capacity(comp_std.len() + 4)
+    with_term.push_bytes(comp_std.view_of())
+    with_term.push_u16_le(0u16)
+    with_term.push_u16_le(0xDEADu16)
+    let .Ok(dec_std) = decompress_lznt1(with_term.view_of(), raw.len()) else { assert false; return }
+    assert bytes_eq(dec_std.view_of(), raw)
+    let .Ok(dec_max) = decompress_lznt1(comp_max.view_of(), raw.len()) else { assert false; return }
+    assert bytes_eq(dec_max.view_of(), raw)
+
+    // Fragment spanning chunk 0 -> chunk 1 -> chunk 2.
+    let .Ok(frag) = decompress_lznt1_fragment(comp_std.view_of(), 4_000, 4_300) else { assert false; return }
+    assert frag.len() == 4_300
+    assert bytes_eq(frag.view_of(), raw[4_000..8_300])
+    // Fragment clipped at EOF returns remaining bytes without BufferTooSmall.
+    let .Ok(tail) = decompress_lznt1_fragment(comp_std.view_of(), 9_600, 500) else { assert false; return }
+    assert tail.len() == 92
+    assert bytes_eq(tail.view_of(), raw[9_600..9_692])
+    // Fragment starting past EOF fails with BadCompressionBuffer.
+    assert decompress_lznt1_fragment(comp_std.view_of(), 10_000, 16) is .Err(.BadCompressionBuffer)
+
+    // Buffer too small (1 byte short).
+    assert decompress_lznt1(comp_std.view_of(), raw.len() - 1) is .Err(.BufferTooSmall)
+
+    // Bad signature (0b010 instead of 0b011).
+    let bad_sig: [u8; 3] = [0x00u8, 0x20u8, 0x41u8]
+    assert decompress_lznt1(bad_sig, 16) is .Err(.BadCompressionBuffer)
+    // Stray single trailing byte (truncated header).
+    let stray: [u8; 1] = [0x00u8]
+    assert decompress_lznt1(stray, 16) is .Err(.BadCompressionBuffer)
+    // Truncated chunk body (declares 5 bytes payload, only 2 present).
+    let trunc_body: [u8; 4] = [0x04u8, 0x30u8, 0x41u8, 0x42u8]
+    assert decompress_lznt1(trunc_body, 16) is .Err(.BadCompressionBuffer)
+    // Dangling flag byte at end of compressed chunk.
+    let dangling_flag: [u8; 3] = [0x00u8, 0xB0u8, 0x00u8]
+    assert decompress_lznt1(dangling_flag, 16) is .Err(.BadCompressionBuffer)
+    // Truncated 1-byte copy token.
+    let trunc_tok: [u8; 4] = [0x01u8, 0xB0u8, 0x01u8, 0x00u8]
+    assert decompress_lznt1(trunc_tok, 16) is .Err(.BadCompressionBuffer)
+    // Set flag bit past end of chunk payload.
+    let bad_tail_flag: [u8; 4] = [0x01u8, 0xB0u8, 0x04u8, 0x41u8]
+    assert decompress_lznt1(bad_tail_flag, 16) is .Err(.BadCompressionBuffer)
+    // Bad back-reference offset (disp = 2 at chunk_pos = 1).
+    let bad_disp: [u8; 6] = [0x03u8, 0xB0u8, 0x02u8, 0x41u8, 0x00u8, 0x10u8]
+    assert decompress_lznt1(bad_disp, 64) is .Err(.BadCompressionBuffer)
+    // Chunk overflow (> 4096 bytes in one chunk: 1 literal + copy(disp=1, len=4096) = 4097).
+    let over_chunk: [u8; 6] = [0x03u8, 0xB0u8, 0x02u8, 0x41u8, 0xFDu8, 0x0Fu8]
+    assert decompress_lznt1(over_chunk, 8_192) is .Err(.BadCompressionBuffer)
+    // Non-zero chunk following a short (< 4096) chunk is rejected.
+    let after_short: [u8; 6] = [0x00u8, 0x30u8, 0x41u8, 0x00u8, 0x30u8, 0x42u8]
+    assert decompress_lznt1(after_short, 16) is .Err(.BadCompressionBuffer)
+
+    // Format validation.
+    assert work_space_size(COMPRESSION_FORMAT_NONE) is .Err(.InvalidParameter)
+    assert work_space_size(COMPRESSION_FORMAT_DEFAULT) is .Err(.InvalidParameter)
+    assert work_space_size(COMPRESSION_FORMAT_XPRESS) is .Err(.UnsupportedCompression)
+    assert work_space_size(COMPRESSION_FORMAT_XPRESS_HUFF) is .Err(.UnsupportedCompression)
+    assert work_space_size(COMPRESSION_FORMAT_LZNT1 | 0x0500u16) is .Err(.UnsupportedCompression)
+    assert STATUS_BAD_COMPRESSION_BUFFER.cast_unsigned() == 0xC000_0242u32
+    assert STATUS_UNSUPPORTED_COMPRESSION.cast_unsigned() == 0xC000_025Fu32
+}
+
+// ---------------------------------------------------------------------------
+// 2. SZDD pure and lz32.dll MemFs tests
+// ---------------------------------------------------------------------------
+
+test "szdd decompresses prefill spaces, back-reference, ring wrap, and rejects bad inputs" {
+    // Flag byte 0x0A = 0b0000_1010:
+    //   bit 0 = 0 (match): offset = 0x000, len = 3 -> "   " (from 0x20 prefill)
+    //   bit 1 = 1 (lit):   'A' (written at ring[4083])
+    //   bit 2 = 0 (match): offset = 4083 (0xFF3 -> lo=0xF3, hi=0xF2), len = 5 -> "AAAAA"
+    //   bit 3 = 1 (lit):   '!'
+    // Total = 3 + 1 + 5 + 1 = 10 bytes: "   AAAAAA!".
+    let body: [u8; 7] = [0x0Au8, 0x00u8, 0x00u8, 0x41u8, 0xF3u8, 0xF2u8, 0x21u8]
+    let szdd = build_szdd_payload(SZDD_MODE_A, 'L', 10u32, body)
+
+    assert is_szdd(szdd.view_of())
+    assert szdd_missing_char(szdd.view_of()) == .Some('L')
+    assert szdd_expanded_size(szdd.view_of()) == .Some(10u32)
+    assert expanded_name("FOO.DL_", 'L') == "FOO.DLL"
+    assert expanded_name("C:\\Dir\\file.ex_", 'e') == "C:\\Dir\\file.exe"
+    assert expanded_name("FOO.DLL", 'L') == "FOO.DLL"
+    assert expanded_name("FOO.DL_", 0u8) == "FOO.DL_"
+
+    let .Ok(out) = decompress_szdd(szdd.view_of(), 10) else { assert false; return }
+    assert bytes_eq(out.view_of(), b"   AAAAAA!")
+
+    // Ring wrap across index 4095 -> 0: 18 spaces (4080..4098) then 'Z' at 2, match at 2 len 4.
+    let wrap_body: [u8; 6] = [0x02u8, 0x00u8, 0x0Fu8, 0x5Au8, 0x02u8, 0x01u8]
+    let wrap = build_szdd_payload(SZDD_MODE_A, 0u8, 23u32, wrap_body)
+    let .Ok(wout) = decompress_szdd(wrap.view_of(), 23) else { assert false; return }
+    assert wout.len() == 23
+    for i in 0u64..18u64 { assert wout.byte(i) == 0x20u8 }
+    for i in 18u64..23u64 { assert wout.byte(i) == 0x5Au8 }
+
+    // Empty SZDD (expanded_size == 0).
+    let empty_body: [u8; 0] = []
+    let sz_empty = build_szdd_payload(SZDD_MODE_A, 0u8, 0u32, empty_body)
+    let .Ok(eout) = decompress_szdd(sz_empty.view_of(), 0) else { assert false; return }
+    assert eout.is_empty()
+
+    // Error paths.
+    assert decompress_szdd(b"short", 64) is .Err(.Truncated)
+    assert !is_szdd(b"NOT_SZDD_HEADER")
+    assert decompress_szdd(b"NOT_SZDD_HEADER", 64) is .Err(.InvalidSignature)
+    let trunc_hdr: [u8; 10] = [0x53u8, 0x5Au8, 0x44u8, 0x44u8, 0x88u8, 0xF0u8, 0x27u8, 0x33u8, 0x41u8, 0x00u8]
+    assert decompress_szdd(trunc_hdr, 64) is .Err(.Truncated)
+    let bad_mode = build_szdd_payload('B', 0u8, 0u32, empty_body)
+    assert decompress_szdd(bad_mode.view_of(), 64) is .Err(.UnsupportedMode { mode: 0x42u8 })
+    // Oversized expanded_size rejected without allocating.
+    let huge = build_szdd_payload(SZDD_MODE_A, 0u8, 0xFFFF_FFFFu32, empty_body)
+    assert decompress_szdd(huge.view_of(), 1_024) is .Err(.OutputTooLarge { .. })
+    // Truncated match token (only 1 byte instead of 2).
+    let bad_tok_body: [u8; 2] = [0x00u8, 0x10u8]
+    let bad_tok = build_szdd_payload(SZDD_MODE_A, 0u8, 3u32, bad_tok_body)
+    assert decompress_szdd(bad_tok.view_of(), 16) is .Err(.Truncated)
+    // Stream produces fewer bytes than declared.
+    let short_out = build_szdd_payload(SZDD_MODE_A, 0u8, 12u32, body)
+    assert decompress_szdd(short_out.view_of(), 16) is .Err(.Truncated)
+    // Match token expands past declared expanded_size.
+    let over_out = build_szdd_payload(SZDD_MODE_A, 0u8, 5u32, body)
+    assert decompress_szdd(over_out.view_of(), 16) is .Err(.Corrupt)
+}
+
+test "lz32 open, read, seek, copy, expanded name, and stale handles over MemFs" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let vfs = make_test_vfs()?
+        let state = CabinetState.new()
+
+        let body: [u8; 7] = [0x0Au8, 0x00u8, 0x00u8, 0x41u8, 0xF3u8, 0xF2u8, 0x21u8]
+        let szdd = build_szdd_payload(SZDD_MODE_A, 'L', 10u32, body)
+        write_memfs_bytes("/drive_c/Work/FOO.DL_", szdd.clone())?
+        write_memfs_bytes("/drive_c/Work/plain.txt", slice_to_vec(b"PlainText123"))?
+        let bad_mode = build_szdd_payload('Z', 0u8, 0u32, body)
+        write_memfs_bytes("/drive_c/Work/bad.da_", move bad_mode)?
+
+        // Unaligned +1 guest pointers for every string/buffer/OFSTRUCT.
+        let path_va = base + 0x001
+        let ofs_va = base + 0x101
+        let buf_va = base + 0x301
+        let dst_path_va = base + 0x501
+        let exp_va = base + 0x701
+
+        // Open compressed file via `LZOpenFileW`.
+        write_guest_cstr_w(path_va, "C:\\Work\\FOO.DL_")
+        let h_sz = lz_open_file_w(mut state, vfs, path_va, ofs_va, OF_READ)
+        assert h_sz > 0
+        assert state.lz_file_count() == 1
+        assert lz_init(state, h_sz) == h_sz
+        assert lz_init(state, -1i32) == LZERROR_BADINHANDLE
+        assert (port_guest_mem.rd_u8(ofs_va)?) == 136u8
+        assert guest_read_u16(ofs_va + 2) == .Some(0u16)
+
+        // Seek + read partial slices.
+        assert lz_seek(mut state, h_sz, 3, LZ_SEEK_SET) == 3
+        let r1 = lz_read(mut state, h_sz, buf_va, 4)
+        assert r1 == 4
+        let got4: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(buf_va, mut got4)
+        assert bytes_eq(got4, b"AAAA")
+        assert lz_seek(mut state, h_sz, -1, LZ_SEEK_END) == 9
+        assert lz_read(mut state, h_sz, buf_va, 10) == 1
+        assert (port_guest_mem.rd_u8(buf_va)?) == 0x21u8
+        assert lz_read(mut state, h_sz, buf_va, 4) == 0 // EOF
+        assert lz_seek(mut state, h_sz, -20, LZ_SEEK_CUR) == LZERROR_BADVALUE
+        assert lz_seek(mut state, h_sz, 0, 99) == LZERROR_BADVALUE
+        assert lz_read(mut state, h_sz, buf_va, -5) == LZERROR_BADVALUE
+
+        // `LZOpenFileW` auto-fallback from `FOO.DLL` -> `FOO.DL_`.
+        write_guest_cstr_w(path_va, "C:\\Work\\FOO.DLL")
+        let h_fb = lz_open_file_w(mut state, vfs, path_va, ofs_va, OF_READ)
+        assert h_fb > 0 && h_fb != h_sz
+        assert lz_read(mut state, h_fb, buf_va, 10) == 10
+        let got10: [u8; 10] = [0u8; 10]
+        assert guest_read_exact(buf_va, mut got10)
+        assert bytes_eq(got10, b"   AAAAAA!")
+        lz_close(mut state, h_fb)
+
+        // `GetExpandedNameW` and `GetExpandedNameA` (compressed & plain).
+        write_guest_cstr_w(path_va, "C:\\Work\\FOO.DL_")
+        assert get_expanded_name_w(vfs, path_va, exp_va) == 1
+        assert guest_read_str_w(exp_va) == .Some("C:\\Work\\FOO.DLL")
+        write_guest_cstr_a(path_va, "plain.txt")
+        assert get_expanded_name_a(vfs, path_va, exp_va) == 1
+        assert guest_read_str_a(exp_va) == .Some("plain.txt")
+
+        // `LZCopy` compressed -> newly created file via `OF_CREATE`.
+        assert lz_seek(mut state, h_sz, 0, LZ_SEEK_SET) == 0
+        write_guest_cstr_w(dst_path_va, "C:\\Work\\out.bin")
+        let h_dst = lz_open_file_w(mut state, vfs, dst_path_va, ofs_va, OF_CREATE | OF_WRITE)
+        assert h_dst > 0
+        assert lz_start() == 1
+        assert lz_copy(mut state, h_sz, h_dst) == 10
+        lz_done()
+        lz_close(mut state, h_dst)
+        let written = std.sys.Fs.read("/drive_c/Work/out.bin")?
+        assert bytes_eq(written.view_of(), b"   AAAAAA!")
+
+        // `LZOpenFileA` on plain file + `CopyLZFile`.
+        write_guest_cstr_a(path_va, "C:\\Work\\plain.txt")
+        let h_plain = lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_READ)
+        assert h_plain > 0
+        write_guest_cstr_a(dst_path_va, "C:\\Work\\plain_copy.txt")
+        let h_dst2 = lz_open_file_a(mut state, vfs, dst_path_va, ofs_va, OF_CREATE)
+        assert h_dst2 > 0
+        assert copy_lz_file(mut state, h_plain, h_dst2) == 12
+        lz_close(mut state, h_plain)
+        lz_close(mut state, h_dst2)
+        let copied = std.sys.Fs.read("/drive_c/Work/plain_copy.txt")?
+        assert bytes_eq(copied.view_of(), b"PlainText123")
+
+        // Unknown SZDD mode returns `LZERROR_UNKNOWNALG`.
+        write_guest_cstr_a(path_va, "C:\\Work\\bad.da_")
+        assert lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_READ) == LZERROR_UNKNOWNALG
+
+        // `OF_EXIST` and `OF_DELETE`.
+        write_guest_cstr_a(path_va, "C:\\Work\\plain_copy.txt")
+        assert lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_EXIST) == 1
+        assert lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_DELETE) == 0
+        assert lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_EXIST) == LZERROR_BADINHANDLE
+
+        // Stale 31-bit handle rejected after close and after slot reuse.
+        lz_close(mut state, h_sz)
+        assert lz_read(mut state, h_sz, buf_va, 1) == LZERROR_BADINHANDLE
+        assert lz_seek(mut state, h_sz, 0, LZ_SEEK_SET) == LZERROR_BADINHANDLE
+        write_guest_cstr_a(path_va, "C:\\Work\\plain.txt")
+        let h_reused = lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_READ)
+        assert h_reused > 0 && h_reused != h_sz
+        assert lz_read(mut state, h_sz, buf_va, 1) == LZERROR_BADINHANDLE
+
+        // `CabinetState.destroy()` releases remaining handles idempotently.
+        state.destroy()
+        assert state.is_destroyed()
+        assert state.lz_file_count() == 0
+        assert lz_read(mut state, h_reused, buf_va, 1) == LZERROR_BADINHANDLE
+        state.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. FDI (cabinet.dll) tests — NONE, multi-block MSZIP, errors, unaligned
+// ---------------------------------------------------------------------------
+
+test "fdi lifecycle, FDICABINETINFO 24-byte layout, NONE and MSZIP extraction, and errors" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, port_zlib.Zlib, FdiCallbacks.Unavailable } {
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let vfs = make_test_vfs()?
+        let state = CabinetState.new()
+
+        // Unaligned +1 guest structs and strings.
+        let erf_va = base + 0x0001
+        let info_va = base + 0x0021
+        let cab_name_va = base + 0x0051
+        let cab_path_va = base + 0x0091
+        let log_va = base + 0x1001
+
+        let hfdi = fdi_create(mut state, 1, 2, 3, 4, 5, 6, 7, CPU_UNKNOWN, erf_va)
+        assert hfdi != 0
+        assert (hfdi & HANDLE_TAG_MASK) == HFDI_HANDLE_TAG
+        assert state.fdi_count() == 1
+        assert read_guest_erf(erf_va).f_error == WIN32_FALSE
+
+        // Build uncompressed CAB with reserve + prev + next flags.
+        let f1 = slice_to_vec(b"hello ")
+        let f2 = slice_to_vec(b"cabinet!")
+        let flat_none = slice_to_vec(b"hello cabinet!")
+        let none_files: Vec<(str, Vec<u8>)> = [("a.txt", f1.clone()), ("b.txt", f2.clone())]
+        let none_blocks: Vec<(Vec<u8>, u16)> = [(move flat_none, 14u16)]
+        let none_cab = build_cab(
+            none_files,
+            none_blocks,
+            factory_doctor.msi_cab.TCOMP_TYPE_NONE,
+            0x7788u16,
+            3u16,
+            CFHDR_RESERVE_PRESENT | CFHDR_PREV_CABINET | CFHDR_NEXT_CABINET,
+        )
+
+        // Register in-memory stream handle and verify `FDIIsCabinet`.
+        let .Some(hf) = state.open_fdi_memory(none_cab.clone()) else { assert false; return }
+        assert hf > 0
+        assert fdi_is_cabinet(state, hfdi, hf, info_va) == WIN32_TRUE
+        let info = read_guest_cab_info(info_va)
+        assert info.cb_cabinet.to_u64() == none_cab.len()
+        assert info.c_folders == 1u16
+        assert info.c_files == 2u16
+        assert info.set_id == 0x7788u16
+        assert info.i_cabinet == 3u16
+        assert info.f_reserve && info.has_prev && info.has_next
+        assert state.close_fdi_memory(hf)
+        assert !state.close_fdi_memory(hf)
+
+        // Non-cabinet returns FALSE without setting `fError`.
+        assert fdi_is_cabinet_bytes(state, hfdi, b"NOT_A_CAB", info_va) == WIN32_FALSE
+        assert read_guest_erf(erf_va).f_error == WIN32_FALSE
+
+        // Write NONE CAB to MemFs and call `FDICopy`.
+        write_memfs_bytes("/drive_c/Work/cabs/none.cab", none_cab.clone())?
+        write_guest_cstr_a(cab_name_va, "none.cab")
+        write_guest_cstr_a(cab_path_va, "C:\\Work\\cabs\\")
+
+        // Default `FdiCallbacks.Unavailable` fails closed with `FDIERROR_USER_ABORT`.
+        assert fdi_copy(state, vfs, hfdi, cab_name_va, cab_path_va, 0, TEST_CALLBACK_VA, 0, TEST_PV_USER) == WIN32_FALSE
+        assert read_guest_erf(erf_va).erf_oper == FDIERROR_USER_ABORT
+
+        // Full extraction through `RecordingFdiCallbacks`.
+        port_guest_mem.zero(log_va, 0x2000)?
+        provide { RecordingFdiCallbacks(log_va, 0u32) } {
+            assert fdi_copy(state, vfs, hfdi, cab_name_va, cab_path_va, 0, TEST_CALLBACK_VA, 0, TEST_PV_USER) == WIN32_TRUE
+        }
+        assert guest_read_u32(log_va) == .Some(1u32)
+        assert guest_read_u32(log_va + 0x04) == .Some(2u32)
+        assert guest_read_u32(log_va + 0x08) == .Some(2u32)
+        assert guest_read_u32(log_va + 0x0C) == .Some(14u32)
+        assert guest_read_u16(log_va + 0x10) == .Some(0x7788u16)
+        assert guest_read_u16(log_va + 0x12) == .Some(3u16)
+        assert guest_read_u64(log_va + 0x18) == .Some(TEST_PV_USER)
+        assert guest_read_u64(log_va + 0x20) == .Some(TEST_CALLBACK_VA)
+        assert guest_read_str_a(log_va + 0x100) == .Some("a.txt")
+        assert guest_read_str_a(log_va + 0x106) == .Some("b.txt")
+        let cat: [u8; 14] = [0u8; 14]
+        assert guest_read_exact(log_va + 0x800, mut cat)
+        assert bytes_eq(cat, b"hello cabinet!")
+
+        // Skip mode (`FDINT_COPY_FILE` returns 0 -> no `FDINT_CLOSE_FILE_INFO`).
+        port_guest_mem.zero(log_va, 0x2000)?
+        provide { RecordingFdiCallbacks(log_va, 2u32) } {
+            assert fdi_copy_bytes(state, hfdi, none_cab.view_of(), "", 0, TEST_CALLBACK_VA, 0, 0) == WIN32_TRUE
+        }
+        assert guest_read_u32(log_va + 0x04) == .Some(2u32)
+        assert guest_read_u32(log_va + 0x08) == .Some(0u32)
+
+        // Abort on `FDINT_COPY_FILE` -> `FDIERROR_USER_ABORT`, and close-file-info failure -> `FDIERROR_TARGET_FILE`.
+        port_guest_mem.zero(log_va, 0x2000)?
+        provide { RecordingFdiCallbacks(log_va, 3u32) } {
+            assert fdi_copy_bytes(state, hfdi, none_cab.view_of(), "", 0, TEST_CALLBACK_VA, 0, 0) == WIN32_FALSE
+        }
+        assert read_guest_erf(erf_va).erf_oper == FDIERROR_USER_ABORT
+        assert guest_read_u32(log_va + 0x04) == .Some(1u32)
+        assert guest_read_u32(log_va + 0x08) == .Some(0u32)
+
+        port_guest_mem.zero(log_va, 0x2000)?
+        provide { RecordingFdiCallbacks(log_va, 4u32) } {
+            assert fdi_copy_bytes(state, hfdi, none_cab.view_of(), "", 0, TEST_CALLBACK_VA, 0, 0) == WIN32_FALSE
+        }
+        assert read_guest_erf(erf_va).erf_oper == FDIERROR_TARGET_FILE
+
+        // Multi-block MSZIP CAB (> 32 KiB folder exercising cross-block preset dictionary).
+        let big = pseudo_random_bytes(30_000, 77)
+        let repeated = std.bytes.Bytes.with_capacity(40_000)
+        repeated.push_bytes(big.view_of())
+        repeated.push_bytes(big.view_range(0, 10_000))
+        let rep_vec = std.bytes.Bytes.into_vec(move repeated)
+        let small = slice_to_vec(b"tail-mszip")
+        let mz_files: Vec<(str, Vec<u8>)> = [("big.bin", rep_vec.clone()), ("tail.txt", small.clone())]
+        let mz_cab = build_mszip_cab(mz_files)?
+
+        assert fdi_is_cabinet_bytes(state, hfdi, mz_cab.view_of(), info_va) == WIN32_TRUE
+        let mz_info = read_guest_cab_info(info_va)
+        assert mz_info.c_files == 2u16 && mz_info.set_id == 0x1234u16 && mz_info.i_cabinet == 2u16
+
+        // `FDICopy` streaming the multi-block MSZIP CAB from MemFs.
+        write_memfs_bytes("/drive_c/Work/cabs/mszip.cab", mz_cab.clone())?
+        write_guest_cstr_a(cab_name_va, "mszip.cab")
+        port_guest_mem.zero(log_va, 0x2000)?
+        provide { RecordingFdiCallbacks(log_va, 0u32) } {
+            assert fdi_copy(state, vfs, hfdi, cab_name_va, cab_path_va, 0, TEST_CALLBACK_VA, 0, TEST_PV_USER) == WIN32_TRUE
+        }
+        assert guest_read_u32(log_va + 0x04) == .Some(2u32)
+        assert guest_read_u32(log_va + 0x08) == .Some(2u32)
+        assert guest_read_u32(log_va + 0x0C) == .Some(40_010u32)
+
+        let .Ok(extracted) = extract_cab_memory(mz_cab.view_of(), 50_000) else { assert false; return }
+        assert extracted.len() == 2
+        assert extracted[0].name == "big.bin" && bytes_eq(extracted[0].data.view_of(), rep_vec.view_of())
+        assert extracted[1].name == "tail.txt" && bytes_eq(extracted[1].data.view_of(), small.view_of())
+
+        // `max_total_bytes` enforced across members.
+        assert extract_cab_memory(mz_cab.view_of(), 40_005) is .Err(.LimitExceeded { .. })
+        // Zero-FFI `extract_cab_memory_uncompressed` rejects MSZIP honestly.
+        assert extract_cab_memory_uncompressed(mz_cab.view_of(), 50_000) is .Err(.UnsupportedCompression { kind: 1u16 })
+        assert extract_cab_memory_uncompressed(none_cab.view_of(), 100) is .Ok(_)
+
+        // LZX and Quantum rejected honestly with `FDIERROR_BAD_COMPR_TYPE` (`6`).
+        let lzx_files: Vec<(str, Vec<u8>)> = [("x.bin", slice_to_vec(b"1234"))]
+        let lzx_blocks: Vec<(Vec<u8>, u16)> = [(slice_to_vec(b"1234"), 4u16)]
+        let lzx_cab = build_cab(lzx_files, lzx_blocks, factory_doctor.msi_cab.TCOMP_TYPE_LZX, 0, 0, 0)
+        port_guest_mem.zero(log_va, 0x100)?
+        provide { RecordingFdiCallbacks(log_va, 0u32) } {
+            assert fdi_copy_bytes(state, hfdi, lzx_cab.view_of(), "", 0, TEST_CALLBACK_VA, 0, 0) == WIN32_FALSE
+        }
+        assert read_guest_erf(erf_va).erf_oper == FDIERROR_UNKNOWN_COMPR_TYPE
+        let q_files: Vec<(str, Vec<u8>)> = [("x.bin", slice_to_vec(b"1234"))]
+        let q_blocks: Vec<(Vec<u8>, u16)> = [(slice_to_vec(b"1234"), 4u16)]
+        let q_cab = build_cab(q_files, q_blocks, factory_doctor.msi_cab.TCOMP_TYPE_QUANTUM, 0, 0, 0)
+        assert extract_cab_memory(q_cab.view_of(), 64) is .Err(.UnsupportedCompression { kind: 2u16 })
+
+        // Corrupt checksum rejected with `FDIERROR_CORRUPT_CABINET`.
+        let bad_csum = none_cab.clone()
+        let last_i = bad_csum.len() - 1
+        bad_csum[last_i] = bad_csum[last_i] ^ 0xFFu8
+        provide { RecordingFdiCallbacks(log_va, 0u32) } {
+            assert fdi_copy_bytes(state, hfdi, bad_csum.view_of(), "", 0, TEST_CALLBACK_VA, 0, 0) == WIN32_FALSE
+        }
+        assert read_guest_erf(erf_va).erf_oper == FDIERROR_CORRUPT_CABINET
+
+        // Unknown cabinet version rejected with `FDIERROR_UNKNOWN_CABINET_VERSION`.
+        let bad_ver = none_cab.clone()
+        bad_ver[25] = 2u8
+        assert fdi_is_cabinet_bytes(state, hfdi, bad_ver.view_of(), info_va) == WIN32_FALSE
+        assert read_guest_erf(erf_va).erf_oper == FDIERROR_UNKNOWN_CABINET_VERSION
+
+        // Duplicate entry names rejected honestly.
+        let dup_files: Vec<(str, Vec<u8>)> = [("dup.txt", slice_to_vec(b"a")), ("dup.txt", slice_to_vec(b"b"))]
+        let dup_blocks: Vec<(Vec<u8>, u16)> = [(slice_to_vec(b"ab"), 2u16)]
+        let dup_cab = build_cab(dup_files, dup_blocks, factory_doctor.msi_cab.TCOMP_TYPE_NONE, 0, 0, 0)
+        assert extract_cab_memory_uncompressed(dup_cab.view_of(), 64) is .Err(.CorruptCabinet)
+
+        // `FDITruncateCabinet` -> honest FALSE + `FDIERROR_USER_ABORT`.
+        assert fdi_truncate_cabinet(state, hfdi, cab_name_va, 0u16) == WIN32_FALSE
+        assert read_guest_erf(erf_va).erf_oper == FDIERROR_USER_ABORT
+
+        // `FCICreate` -> honest NULL + `FCIERR_NONE` / `E_NOTIMPL`.
+        assert fci_create(erf_va) == 0
+        let fci_erf = read_guest_erf(erf_va)
+        assert fci_erf.erf_oper == FCIERR_NONE
+        assert fci_erf.erf_type == E_NOTIMPL
+        assert fci_erf.f_error == WIN32_TRUE
+
+        // Destroy `HFDI`, confirm stale rejection and generation bump on reuse.
+        assert fdi_destroy(mut state, hfdi) == WIN32_TRUE
+        assert fdi_destroy(mut state, hfdi) == WIN32_FALSE
+        assert fdi_is_cabinet_bytes(state, hfdi, none_cab.view_of(), info_va) == WIN32_FALSE
+        let hfdi2 = fdi_create(mut state, 0, 0, 0, 0, 0, 0, 0, CPU_80386, erf_va)
+        assert hfdi2 != 0 && hfdi2 != hfdi
+        assert fdi_is_cabinet_bytes(state, hfdi, none_cab.view_of(), info_va) == WIN32_FALSE
+        // Cross-tag handle rejected.
+        assert fdi_destroy(mut state, HFDI_STREAM_HANDLE_TAG | 0x100) == WIN32_FALSE
+
+        state.destroy()
+        assert state.fdi_count() == 0
+        assert fdi_destroy(mut state, hfdi2) == WIN32_FALSE
+        assert fdi_create(mut state, 0, 0, 0, 0, 0, 0, 0, CPU_UNKNOWN, erf_va) == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. DllRegistry registration and Win64 `[rsp + 0x20 + k * 8]` dispatch tests
+// ---------------------------------------------------------------------------
+
+test "dll registry routing, opt-in ntdll compression, and win64 stack-arg dispatch" {
+    assert abi_version() == ABI_VERSION
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4341_4200_0000
+    assert DISPATCH_STRIDE == 16u64
+    assert CABINET_EXPORT_COUNT == 6u64
+    assert LZ32_EXPORT_COUNT == 12u64
+    assert NTDLL_COMPRESSION_EXPORT_COUNT == 5u64
+    assert EXPORT_COUNT == 23u64
+    assert ntdll_compression_exports().len() == 5u64
+
+    // Default `register_exports` registers cabinet.dll (6) + lz32.dll (12), NOT ntdll.dll.
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == 18u64
+    for i in 0u64..CABINET_EXPORT_COUNT {
+        let name = CABINET_EXPORT_NAMES[i]
+        let expected = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert (try reg.resolve_name("CABINET.DLL", name)) == .Ok(.FnPtr(expected))
+    }
+    for j in 0u64..LZ32_EXPORT_COUNT {
+        let name = LZ32_EXPORT_NAMES[j]
+        let expected = DISPATCH_BASE + ((LZ32_FIRST_INDEX + j) * DISPATCH_STRIDE)
+        assert (try reg.resolve_name("LZ32.DLL", name)) == .Ok(.FnPtr(expected))
+        // `lz32.dll` canonicalizes to `kernel32.dll` in `port_manifest`.
+        assert (try reg.resolve_name("kernel32.dll", name)) == .Ok(.FnPtr(expected))
+    }
+    assert (try reg.resolve_name("ntdll.dll", "RtlCompressBuffer")).is_err()
+
+    // Opt-in `register_ntdll_compression_exports` wires the 5 `Rtl*` exports onto `ntdll.dll`.
+    register_ntdll_compression_exports(mut reg)
+    assert reg.builtin_count() == 23u64
+    for k in 0u64..NTDLL_COMPRESSION_EXPORT_COUNT {
+        let name = NTDLL_COMPRESSION_EXPORT_NAMES[k]
+        let expected = NTDLL_COMPRESSION_DISPATCH_BASE + (k * DISPATCH_STRIDE)
+        assert (try reg.resolve_name("NTDLL.DLL", name)) == .Ok(.FnPtr(expected))
+        assert Export.from_id(expected).is_some()
+        assert is_cabinet_dispatch_id(expected)
+    }
+    assert Export.from_id(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+    assert Export.from_id(DISPATCH_BASE + 1).is_none()
+    assert Export.from_id(DISPATCH_END).is_none()
+
+    // Range validation rejects null base, zero stride, and overflow without mutating `reg`.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_all_exports_at(mut reg2, 0, 16)) is .Err(.NullBase)
+    assert (try register_all_exports_at(mut reg2, 0x1000, 0)) is .Err(.ZeroStride)
+    assert (try register_all_exports_at(mut reg2, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+
+    // End-to-end Win64 dispatch using unaligned `+1` `rsp` and `[rsp + 0x20 + k * 8]`.
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, port_zlib.Zlib, FdiCallbacks.Unavailable } {
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let vfs = make_test_vfs()?
+        let state = CabinetState.new()
+
+        let rsp_va = base + 0x0001
+        let ws_va = base + 0x0101
+        let buf_ws_va = base + 0x0121
+        let frag_ws_va = base + 0x0129
+        let src_va = base + 0x0201
+        let comp_va = base + 0x0401
+        let dec_va = base + 0x0601
+        let frag_va = base + 0x0801
+        let out_sz_va = base + 0x0901
+        let erf_va = base + 0x0A01
+
+        // `RtlGetCompressionWorkSpaceSize` for LZNT1 and XPRESS.
+        let st_ws = dispatch_cabinet(
+            mut state, vfs, "RtlGetCompressionWorkSpaceSize",
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), buf_ws_va, frag_ws_va, 0, rsp_va),
+        )
+        assert st_ws == .Some(0u64)
+        assert guest_read_u32(buf_ws_va) == .Some(LZNT1_WORK_SPACE_STANDARD)
+        assert guest_read_u32(frag_ws_va) == .Some(LZNT1_FRAGMENT_WORK_SPACE)
+
+        let st_xpress = dispatch_ntdll_compression(
+            .RtlGetCompressionWorkSpaceSize,
+            Win64Args.from_regs(COMPRESSION_FORMAT_XPRESS.to_u64(), buf_ws_va, frag_ws_va, 0, 0),
+        )
+        assert st_xpress == .Some(0xC000_025Fu64)
+
+        // `RtlCompressBuffer` (8 args -> 4 in regs + 4 at [rsp+0x20..0x38]).
+        let msg = b"Win32CabinetWin32CabinetWin32CabinetWin32CabinetWin32Cabinet1234"
+        assert guest_write_exact(src_va, msg)
+        assert guest_write_u64(rsp_va + 0x20, 256u64) // CompressedBufferSize
+        assert guest_write_u64(rsp_va + 0x28, 4_096u64) // UncompressedChunkSize
+        assert guest_write_u64(rsp_va + 0x30, out_sz_va) // FinalCompressedSize
+        assert guest_write_u64(rsp_va + 0x38, ws_va) // WorkSpace
+        let st_cmp = dispatch_cabinet_id(
+            mut state, vfs, Export.RtlCompressBuffer.id(),
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), src_va, msg.len(), comp_va, rsp_va),
+        )
+        assert st_cmp == .Some(0u64)
+        let comp_len = (guest_read_u32(out_sz_va) ?? 0u32).to_u64()
+        assert comp_len > 0 && comp_len < msg.len()
+
+        // `RtlCompressBuffer` with tiny output buffer -> `STATUS_BUFFER_TOO_SMALL`.
+        assert guest_write_u64(rsp_va + 0x20, 2u64)
+        let st_small = dispatch_ntdll_compression(
+            .RtlCompressBuffer,
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), src_va, msg.len(), comp_va, rsp_va),
+        )
+        assert st_small == .Some(0xC000_0023u64)
+
+        // `RtlDecompressBuffer` (6 args) + error propagation (`0xC000_0023` / `0xC000_0242`).
+        assert guest_write_u64(rsp_va + 0x20, comp_len)
+        assert guest_write_u64(rsp_va + 0x28, out_sz_va)
+        assert dispatch_ntdll_compression(
+            .RtlDecompressBuffer,
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), dec_va, 256u64, comp_va, rsp_va),
+        ) == .Some(0u64)
+        assert guest_read_u32(out_sz_va) == .Some(low_u32(msg.len()))
+        assert dispatch_ntdll_compression(
+            .RtlDecompressBuffer,
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), dec_va, 4u64, comp_va, rsp_va),
+        ) == .Some(0xC000_0023u64)
+        let bad_sig_va = base + 0x0B01
+        let bad_sig: [u8; 3] = [0x00u8, 0x20u8, 0x41u8]
+        assert guest_write_exact(bad_sig_va, bad_sig)
+        assert guest_write_u64(rsp_va + 0x20, 3u64)
+        assert dispatch_ntdll_compression(
+            .RtlDecompressBuffer,
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), dec_va, 16u64, bad_sig_va, rsp_va),
+        ) == .Some(0xC000_0242u64)
+
+        // `RtlDecompressBufferEx` (7 args -> 4 in regs + 3 at [rsp+0x20..0x30]).
+        assert guest_write_u64(rsp_va + 0x20, comp_len)
+        assert guest_write_u64(rsp_va + 0x28, out_sz_va)
+        assert guest_write_u64(rsp_va + 0x30, 0u64) // NULL WorkSpace allowed for LZNT1
+        let st_dec = dispatch_cabinet(
+            mut state, vfs, "RtlDecompressBufferEx",
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), dec_va, 256u64, comp_va, rsp_va),
+        )
+        assert st_dec == .Some(0u64)
+        assert guest_read_u32(out_sz_va) == .Some(low_u32(msg.len()))
+        let got_msg: [u8; 64] = [0u8; 64]
+        assert guest_read_exact(dec_va, mut got_msg)
+        assert bytes_eq(got_msg, msg)
+
+        // `RtlDecompressFragment` (8 args -> 4 in regs + 4 at [rsp+0x20..0x38]).
+        assert guest_write_u64(rsp_va + 0x20, comp_len)
+        assert guest_write_u64(rsp_va + 0x28, 12u64) // FragmentOffset
+        assert guest_write_u64(rsp_va + 0x30, out_sz_va)
+        assert guest_write_u64(rsp_va + 0x38, ws_va)
+        let st_frag = dispatch_cabinet(
+            mut state, vfs, "RtlDecompressFragment",
+            Win64Args.from_regs(COMPRESSION_FORMAT_LZNT1.to_u64(), frag_va, 12u64, comp_va, rsp_va),
+        )
+        assert st_frag == .Some(0u64)
+        assert guest_read_u32(out_sz_va) == .Some(12u32)
+        let got_frag: [u8; 12] = [0u8; 12]
+        assert guest_read_exact(frag_va, mut got_frag)
+        assert bytes_eq(got_frag, b"Win32Cabinet")
+
+        // `FDICreate` (9 args -> 5 stack args at [rsp+0x20..0x40]) and `FDIDestroy`.
+        assert guest_write_u64(rsp_va + 0x20, 0x10u64)
+        assert guest_write_u64(rsp_va + 0x28, 0x20u64)
+        assert guest_write_u64(rsp_va + 0x30, 0x30u64)
+        assert guest_write_u64(rsp_va + 0x38, CPU_UNKNOWN.to_i64().cast_unsigned())
+        assert guest_write_u64(rsp_va + 0x40, erf_va)
+        let .Some(hfdi) = dispatch_cabinet(
+            mut state, vfs, "FDICreate",
+            Win64Args.from_regs(1, 2, 3, 4, rsp_va),
+        ) else { assert false; return }
+        assert (hfdi & HANDLE_TAG_MASK) == HFDI_HANDLE_TAG
+        assert dispatch_cabinet(mut state, vfs, "FDIDestroy", Win64Args.from_regs(hfdi, 0, 0, 0, rsp_va)) == .Some(1u64)
+        assert dispatch_cabinet(mut state, vfs, "NoSuchExport", Win64Args.from_regs(0, 0, 0, 0, 0)).is_none()
+
+        state.destroy()
+    }
+}

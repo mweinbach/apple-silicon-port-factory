@@ -1,0 +1,394 @@
+/// Clean-room MIT/Apache-2.0 Windows `cabinet.dll` (FDI), `lz32.dll` (`SZDD`
+/// LZSS), and NT `[MS-XCA]` §2.5 `LZNT1` compression core constants, handle
+/// tables, callback service, owned `CabinetState`, and unaligned-safe guest
+/// memory helpers.
+///
+/// Handle encoding:
+/// - `HFDI` (64-bit pointer handle): builds on `win32_rt_base.HandleTable`
+///   (4-byte aligned, generational, top 8 bits `0x00`) tagged with
+///   `HFDI_HANDLE_TAG` (`0x46 << 56`, ASCII `'F'`), disjoint from untagged
+///   kernel handles (`0x00`), `'B'` (FDI streams), `'C'`/`'K'` (`crypt32`),
+///   `'D'` (`HDC`), `'H'`/`'P'` (HID), `'I'`/`'S'` (`setupapi`), `'R'` (`HKEY`),
+///   `'T'` (tokens), `'V'` (`vcomp`), `'W'` (`HWND`), `NULL`, and `0xFF`.
+/// - FDI in-memory stream handles (`INT_PTR` `hf` passed to `FDIIsCabinet`):
+///   tagged with `HFDI_STREAM_HANDLE_TAG` (`0x42 << 56`, ASCII `'B'`).
+/// - `LZ32` file handles (signed 32-bit `INT` in `lzexpand.h`): encoded inside
+///   positive 31-bit values `0x4000_0000 | (gen16 << 12) | slot12` so they are
+///   always strictly non-negative (disjoint from negative `LZERROR_*` codes)
+///   while retaining 16-bit generational stale-handle rejection.
+///
+/// All mutable state lives inside caller-owned `CabinetState` — zero process
+/// globals and zero new TLS slots are claimed.
+namespace win32_cabinet
+
+/// Package contract version for `win32_cabinet`.
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Default tagged `FnPtr` base for `register_exports` (high non-user address
+/// tagged with ASCII `"CAB"`, disjoint from user-space pointers and sibling DLLs).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4341_4200_0000
+
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Maximum elements scanned when reading a NUL-terminated guest string.
+pub const MAX_GUEST_STR_LEN: u64 = 32_768
+
+/// Maximum Windows `MAX_PATH` length used by fixed-buffer `lz32.dll` outputs.
+pub const MAX_WIN32_PATH: u64 = 260
+
+/// Maximum `OFSTRUCT.szPathName` byte capacity (including trailing NUL).
+pub const OFS_MAXPATHNAME: u64 = 128
+
+// ---------------------------------------------------------------------------
+// Disjoint tagged handle constants (64-bit `HFDI` and FDI streams)
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Top-byte tag (`0x46`, ASCII `'F'`) for `HFDI` handles.
+pub const HFDI_TAG_BYTE: u8 = 0x46
+
+/// Top-byte tag (`0x42`, ASCII `'B'`) for registered in-memory FDI stream handles.
+pub const HFDI_STREAM_TAG_BYTE: u8 = 0x42
+
+/// Shifted tag (`0x46 << 56`, ASCII `'F'`) for `HFDI` handles.
+pub const HFDI_HANDLE_TAG: u64 = 0x4600_0000_0000_0000
+
+/// Shifted tag (`0x42 << 56`, ASCII `'B'`) for registered in-memory FDI stream handles.
+pub const HFDI_STREAM_HANDLE_TAG: u64 = 0x4200_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, HRESULT, NTSTATUS, and Win32 error constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_TOO_MANY_OPEN_FILES: u32 = win32_abi_core.ERROR_TOO_MANY_OPEN_FILES
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_OPERATION_ABORTED: u32 = win32_abi_core.ERROR_OPERATION_ABORTED
+
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
+pub const STATUS_NO_MEMORY: i32 = win32_abi_core.STATUS_NO_MEMORY
+pub const STATUS_BUFFER_TOO_SMALL: i32 = win32_abi_core.STATUS_BUFFER_TOO_SMALL
+
+/// NT `STATUS_BAD_COMPRESSION_BUFFER` (`0xC000_0242`).
+pub const STATUS_BAD_COMPRESSION_BUFFER: i32 = -0x3FFF_FDBE
+
+/// NT `STATUS_UNSUPPORTED_COMPRESSION` (`0xC000_025F`).
+pub const STATUS_UNSUPPORTED_COMPRESSION: i32 = -0x3FFF_FDA1
+
+// ---------------------------------------------------------------------------
+// FDI callback notification payload & service (non-reentrant boundary)
+// ---------------------------------------------------------------------------
+
+/// Host-side equivalent of `fdi.h`'s `FDINOTIFICATION`, extended with the
+/// extracted file payload (`data`) and guest `pfnfdin` VA so `FDICopy` delivers
+/// extracted filenames and bytes without unsafely re-entering guest code.
+@derive(Eq)
+pub struct FdiNotification {
+    pub cb: i64 = 0
+    pub psz1: str = ""
+    pub psz2: str = ""
+    pub psz3: str = ""
+    pub data: Vec<u8> = []
+    pub pv_user: u64 = 0
+    pub pfnfdin_va: u64 = 0
+    pub hf: i64 = 0
+    pub date: u16 = 0
+    pub time: u16 = 0
+    pub attribs: u16 = 0
+    pub set_id: u16 = 0
+    pub i_cabinet: u16 = 0
+    pub i_folder: u16 = 0
+    pub fdie: i32 = 0
+}
+
+/// Callback boundary invoked by `FDICopy` and `FDIIsCabinet` to deliver
+/// notifications and optionally resolve caller-owned FDI stream handles without
+/// re-entering guest x86-64 code unsafely.
+///
+/// `notify` return convention matches `PFNFDINOTIFY` in `fdi.h`:
+/// - `FDINT_CABINET_INFO`: `-1` aborts (`FDIERROR_USER_ABORT`); `>= 0` continues.
+/// - `FDINT_COPY_FILE`: `-1` aborts, `0` skips file, any other non-zero value
+///   is treated as the opened target handle `hf` and triggers `FDINT_CLOSE_FILE_INFO`.
+/// - `FDINT_CLOSE_FILE_INFO`: `-1` aborts (`FDIERROR_USER_ABORT`), `0` fails
+///   (`FDIERROR_TARGET_FILE`), any other non-zero value succeeds.
+pub service FdiCallbacks default FdiCallbacks.Unavailable {
+    fn notify(fdint: i32, notif: FdiNotification) -> i64
+    fn read_handle(pfnread_va: u64, hf: i64) -> Option<Vec<u8>>
+}
+
+/// Default fail-closed `FdiCallbacks` layer: aborts `FDICopy` notifications
+/// (`-1`) instead of silently claiming extraction succeeded, and declines all
+/// external FDI stream handles.
+pub layer FdiCallbacks.Unavailable: FdiCallbacks {
+    fn notify(_fdint: i32, _notif: FdiNotification) -> i64 {
+        -1i64
+    }
+
+    fn read_handle(_pfnread_va: u64, _hf: i64) -> Option<Vec<u8>> {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate subsystem state
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free state holding live generational `HFDI` contexts,
+/// registered in-memory FDI cabinet streams, and open `LZ32` file handles.
+pub struct CabinetState {
+    priv fdi_handles: win32_rt_base.HandleTable<FdiContext>
+    priv fdi_streams: win32_rt_base.HandleTable<Vec<u8>>
+    priv lz_files: LzFileTable
+    priv destroyed: bool
+}
+
+/// Create an empty `CabinetState`.
+pub fn CabinetState.new() -> CabinetState {
+    CabinetState {
+        fdi_handles: win32_rt_base.HandleTable.new()
+        fdi_streams: win32_rt_base.HandleTable.new()
+        lz_files: lz_file_table_new()
+        destroyed: false
+    }
+}
+
+/// Release all open `HFDI` contexts, registered FDI streams, and `LZ32` file
+/// handles. Idempotent; safe to call multiple times.
+pub fn CabinetState.destroy(mut state: CabinetState) {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.fdi_handles = win32_rt_base.HandleTable.new()
+    state.fdi_streams = win32_rt_base.HandleTable.new()
+    lz_file_table_clear(mut state.lz_files)
+}
+
+/// Return `true` iff `CabinetState.destroy` has been called on `state`.
+pub fn CabinetState.is_destroyed(state: CabinetState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently open `HFDI` handles.
+pub fn CabinetState.fdi_count(state: CabinetState) -> u64 {
+    state.fdi_handles.handle_count()
+}
+
+/// Return the number of currently registered in-memory FDI stream handles.
+pub fn CabinetState.fdi_stream_count(state: CabinetState) -> u64 {
+    state.fdi_streams.handle_count()
+}
+
+/// Return the number of currently open `LZ32` file handles.
+pub fn CabinetState.lz_file_count(state: CabinetState) -> u64 {
+    lz_file_table_live_count(state.lz_files)
+}
+
+/// Register raw cabinet bytes as a generational in-memory `INT_PTR` handle for
+/// `FDIIsCabinet`, returning `.None` if `state` is destroyed or full.
+pub fn CabinetState.open_fdi_memory(mut state: CabinetState, move bytes: Vec<u8>) -> Option<i64> {
+    if state.destroyed {
+        return .None
+    }
+    let .Ok(raw) = (try state.fdi_streams.insert(.File, move bytes)) else {
+        return .None
+    }
+    .Some(tag_handle(HFDI_STREAM_HANDLE_TAG, raw).cast_signed())
+}
+
+/// Close an in-memory FDI stream handle previously returned by `open_fdi_memory`.
+pub fn CabinetState.close_fdi_memory(mut state: CabinetState, hf: i64) -> bool {
+    if state.destroyed || hf <= 0 {
+        return false
+    }
+    let .Some(raw) = untag_handle(hf.cast_unsigned(), HFDI_STREAM_HANDLE_TAG) else {
+        return false
+    }
+    (try state.fdi_streams.close(raw)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Shared scalar, handle-tag, error, slice, and unaligned guest-VA helpers
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 16 bits without trapping.
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+/// Truncate a `u64` to its low 32 bits without trapping.
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Record a Win32 error code in `win32_rt_base`'s shared fast TLS slot `3`.
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 error code from shared fast TLS slot `3`.
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Attach subsystem `tag` (bits `56..63`) to a raw 56-bit `HandleTable` handle.
+pub fn tag_handle(tag: u64, raw: u64) -> u64 {
+    tag | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Return `true` iff `h` carries `tag` in bits `56..63` and valid underlying
+/// `win32_rt_base.HandleTable` bits in `0..56`.
+pub fn has_handle_tag(h: u64, tag: u64) -> bool {
+    (h & HANDLE_TAG_MASK) == tag
+        && win32_rt_base.is_valid_handle_bits(h & HANDLE_PAYLOAD_MASK)
+}
+
+/// Strip `tag` from `h` and return the underlying `HandleTable` handle if valid.
+pub fn untag_handle(h: u64, tag: u64) -> Option<u64> {
+    if !has_handle_tag(h, tag) {
+        return .None
+    }
+    .Some(h & HANDLE_PAYLOAD_MASK)
+}
+
+/// Return `true` iff `a` and `b` have identical length and contents.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (for `len > 0`) and does
+/// not overflow `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if base == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+/// Read `dst.len()` bytes from unaligned raw guest address `va`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+/// Write `src` to unaligned raw guest address `va`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+/// Read a little-endian `u16` from unaligned raw guest address `va`.
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, 0))
+}
+
+/// Write a little-endian `u16` to unaligned raw guest address `va`.
+pub fn guest_write_u16(va: u64, value: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u32` from unaligned raw guest address `va`.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, 0))
+}
+
+/// Write a little-endian `u32` to unaligned raw guest address `va`.
+pub fn guest_write_u32(va: u64, value: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u64` from unaligned raw guest address `va`.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0))
+}
+
+/// Write a little-endian `u64` to unaligned raw guest address `va`.
+pub fn guest_write_u64(va: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a bounded NUL-terminated narrow (UTF-8) guest string.
+pub fn guest_read_str_a(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    match (try win32_rt_base.read_cstr_u8(va, MAX_GUEST_STR_LEN)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Read a bounded NUL-terminated wide (UTF-16LE) guest string.
+pub fn guest_read_str_w(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    match (try win32_rt_base.read_wstr_u16(va, MAX_GUEST_STR_LEN)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Read a narrow or wide NUL-terminated guest string depending on `wide`.
+priv fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if wide { guest_read_str_w(va) } else { guest_read_str_a(va) }
+}

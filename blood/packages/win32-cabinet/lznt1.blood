@@ -1,0 +1,682 @@
+/// Clean-room `[MS-XCA]` §2.5 `LZNT1` compressor, decompressor, fragment
+/// decoder, and Win64 `ntdll.dll` `Rtl*Compress*` / `Rtl*Decompress*` wrappers.
+///
+/// Format summary (`[MS-XCA]` §2.5):
+/// - Stream is a sequence of independent chunks representing up to `4,096`
+///   uncompressed bytes each, optionally terminated by a `0x0000` header (or
+///   ending cleanly when the input slice is exhausted).
+/// - Each chunk begins with a 16-bit little-endian header:
+///   - bits `0..=11`: `chunk_size_minus_3` (total chunk size including header
+///     is `field + 3`; payload byte count excluding the 2-byte header is
+///     `field + 1`, in `1..=4,096`).
+///   - bits `12..=14`: signature, which must equal `0b011` (`3`).
+///   - bit `15`: `1` if compressed, `0` if stored uncompressed.
+/// - Compressed chunks contain groups prefixed by an 8-bit flag byte read
+///   LSB-first (`0` = 1-byte literal, `1` = 2-byte LE copy token).
+/// - Copy tokens split 16 bits dynamically based on `chunk_pos` (bytes already
+///   emitted in the current chunk): starting at `pow2 = 16` (`4` displacement
+///   bits, `12` length bits), each time `chunk_pos > pow2`, `pow2` doubles,
+///   displacement bits increase by `1`, and length bits decrease by `1`, up to
+///   `pow2 = 4096` (`12` displacement bits, `4` length bits).
+///   `length = (token & l_mask) + 3`, `displacement = (token >> o_shift) + 1`.
+/// - Overlapping copies (`displacement < length`) are copied byte-by-byte.
+/// - When a compressed chunk does not strictly shrink below its uncompressed
+///   length, the compressor falls back to an uncompressed chunk (`0x3000 | (n - 1)`).
+namespace win32_cabinet
+
+/// Compression format selector: none (`0`).
+pub const COMPRESSION_FORMAT_NONE: u16 = 0x0000
+/// Compression format selector: default (`1`).
+pub const COMPRESSION_FORMAT_DEFAULT: u16 = 0x0001
+/// Compression format selector: LZNT1 (`2`).
+pub const COMPRESSION_FORMAT_LZNT1: u16 = 0x0002
+/// Compression format selector: XPRESS LZ77 (`3`, unsupported in this slice).
+pub const COMPRESSION_FORMAT_XPRESS: u16 = 0x0003
+/// Compression format selector: XPRESS LZ77+Huffman (`4`, unsupported in this slice).
+pub const COMPRESSION_FORMAT_XPRESS_HUFF: u16 = 0x0004
+
+/// Mask selecting the low-byte compression format.
+pub const COMPRESSION_FORMAT_MASK: u16 = 0x00FF
+/// Mask selecting the high-byte compression engine.
+pub const COMPRESSION_ENGINE_MASK: u16 = 0xFF00
+
+/// Compression engine selector: standard (`0x0000`).
+pub const COMPRESSION_ENGINE_STANDARD: u16 = 0x0000
+/// Compression engine selector: maximum (`0x0100`).
+pub const COMPRESSION_ENGINE_MAXIMUM: u16 = 0x0100
+/// Compression engine selector: hibernation (`0x0200`).
+pub const COMPRESSION_ENGINE_HIBER: u16 = 0x0200
+
+/// Maximum uncompressed bytes per LZNT1 chunk (`[MS-XCA]` §2.5).
+pub const LZNT1_CHUNK_SIZE: u64 = 4_096
+
+/// Required 3-bit chunk header signature (`0b011`) in bits `12..=14`.
+pub const LZNT1_CHUNK_SIGNATURE: u16 = 0x3
+
+/// Compressed-chunk flag bit (bit `15`) in the 16-bit chunk header.
+pub const LZNT1_COMPRESSED_FLAG: u16 = 0x8000
+
+/// Mask for `chunk_size_minus_3` (bits `0..=11`) in the 16-bit chunk header.
+pub const LZNT1_SIZE_MASK: u16 = 0x0FFF
+
+/// Workspace byte size reported for `LZNT1` + `COMPRESSION_ENGINE_STANDARD`.
+pub const LZNT1_WORK_SPACE_STANDARD: u32 = 32_768
+/// Workspace byte size reported for `LZNT1` + `COMPRESSION_ENGINE_MAXIMUM` / `HIBER`.
+pub const LZNT1_WORK_SPACE_MAXIMUM: u32 = 65_536
+/// Fragment-decompression workspace byte size reported for `LZNT1`.
+pub const LZNT1_FRAGMENT_WORK_SPACE: u32 = 4_096
+
+/// Hard safety cap on a single guest compression/decompression input (`256 MiB`).
+pub const MAX_LZNT1_BUFFER_BYTES: u64 = 268_435_456
+
+priv const HASH_BITS: u32 = 12
+priv const HASH_SIZE: u64 = 4_096
+priv const HASH_MASK: u64 = HASH_SIZE - 1
+priv const STANDARD_CHAIN_LIMIT: u64 = 64
+priv const MAXIMUM_CHAIN_LIMIT: u64 = 512
+
+/// Typed error returned by pure `LZNT1` compression and decompression helpers.
+@derive(Copy, Eq, Show)
+pub enum Lznt1Error {
+    /// Invalid parameter (such as `COMPRESSION_FORMAT_NONE` / `DEFAULT`).
+    InvalidParameter
+    /// Unsupported format or engine (such as `XPRESS` / `XPRESS_HUFF`).
+    UnsupportedCompression
+    /// Caller-supplied output buffer or `max_out` cap was too small.
+    BufferTooSmall
+    /// Malformed, truncated, or out-of-range compressed stream.
+    BadCompressionBuffer
+}
+
+/// Convert an `Lznt1Error` to its documented Windows `NTSTATUS`.
+pub fn Lznt1Error.to_ntstatus(err: Lznt1Error) -> i32 {
+    match err {
+        .InvalidParameter => STATUS_INVALID_PARAMETER
+        .UnsupportedCompression => STATUS_UNSUPPORTED_COMPRESSION
+        .BufferTooSmall => STATUS_BUFFER_TOO_SMALL
+        .BadCompressionBuffer => STATUS_BAD_COMPRESSION_BUFFER
+    }
+}
+
+/// Workspace byte counts returned by `work_space_size` for `LZNT1`.
+@derive(Copy, Eq, Show)
+pub struct Lznt1WorkSpace {
+    pub compress_buffer: u32
+    pub compress_fragment: u32
+}
+
+/// Validate `format_and_engine`, returning `true` when `COMPRESSION_ENGINE_MAXIMUM`
+/// or `COMPRESSION_ENGINE_HIBER` is selected and `false` for `STANDARD`.
+///
+/// Matches Microsoft Learn:
+/// - `NONE` (`0`) and `DEFAULT` (`1`) fail with `InvalidParameter`.
+/// - `XPRESS` (`3`), `XPRESS_HUFF` (`4`), unknown formats, and unknown engine
+///   selectors fail with `UnsupportedCompression`.
+pub fn validate_lznt1_format(format_and_engine: u16) -> Result<bool, Lznt1Error> {
+    let fmt = format_and_engine & COMPRESSION_FORMAT_MASK
+    let eng = format_and_engine & COMPRESSION_ENGINE_MASK
+    if fmt == COMPRESSION_FORMAT_NONE || fmt == COMPRESSION_FORMAT_DEFAULT {
+        return .Err(.InvalidParameter)
+    }
+    if fmt != COMPRESSION_FORMAT_LZNT1 {
+        return .Err(.UnsupportedCompression)
+    }
+    if eng == COMPRESSION_ENGINE_STANDARD {
+        return .Ok(false)
+    }
+    if eng == COMPRESSION_ENGINE_MAXIMUM || eng == COMPRESSION_ENGINE_HIBER {
+        return .Ok(true)
+    }
+    .Err(.UnsupportedCompression)
+}
+
+/// Pure helper returning the `RtlGetCompressionWorkSpaceSize` byte counts for
+/// `format_and_engine`.
+pub fn work_space_size(format_and_engine: u16) -> Result<Lznt1WorkSpace, Lznt1Error> {
+    let high = match validate_lznt1_format(format_and_engine) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let buf_ws = if high { LZNT1_WORK_SPACE_MAXIMUM } else { LZNT1_WORK_SPACE_STANDARD }
+    .Ok(Lznt1WorkSpace {
+        compress_buffer: buf_ws
+        compress_fragment: LZNT1_FRAGMENT_WORK_SPACE
+    })
+}
+
+/// Compute the 3-byte hash index (`0..4096`) starting at `chunk[pos]`.
+@overflow(wrap)
+priv fn hash3(chunk: [u8], pos: u64) -> u64 {
+    let a = chunk[pos].to_u64()
+    let b = chunk[pos + 1].to_u64()
+    let c = chunk[pos + 2].to_u64()
+    let v = (a << 16) | (b << 8) | c
+    ((v * 2_654_435_761u64) >> (32u32 - HASH_BITS)) & HASH_MASK
+}
+
+priv fn insert_hash(chunk: [u8], pos: u64, mut head: [i32], mut prev: [i32]) {
+    if pos + 3 > chunk.len() {
+        return
+    }
+    let h = hash3(chunk, pos)
+    prev[pos] = head[h]
+    head[h] = (pos & 0x7FFF_FFFFu64).to_i32()
+}
+
+priv fn measure_match(chunk: [u8], src_pos: u64, dst_pos: u64, max_len: u64) -> u64 {
+    let len: u64 = 0
+    while len < max_len && chunk[src_pos + len] == chunk[dst_pos + len] {
+        len += 1
+    }
+    len
+}
+
+priv fn compress_chunk(chunk: [u8], maximum: bool, mut out: std.bytes.Bytes) {
+    let n = chunk.len()
+    if n == 0 {
+        return
+    }
+    let head = Vec.with_capacity(HASH_SIZE)
+    let prev = Vec.with_capacity(n)
+    for _ in 0u64..HASH_SIZE {
+        head.push(-1i32)
+    }
+    for _ in 0u64..n {
+        prev.push(-1i32)
+    }
+    let chain_limit = if maximum { MAXIMUM_CHAIN_LIMIT } else { STANDARD_CHAIN_LIMIT }
+
+    let comp_body = std.bytes.Bytes.with_capacity(n)
+    let group = std.bytes.Bytes.with_capacity(16)
+    let flags: u8 = 0
+    let bit: u8 = 0
+
+    let pow2: u64 = 16
+    let o_shift: u32 = 12
+    let l_mask: u64 = 0x0FFF
+    let pos: u64 = 0
+    let expanded = false
+
+    while pos < n {
+        while pow2 < pos {
+            pow2 = pow2 << 1
+            o_shift -= 1
+            l_mask = l_mask >> 1
+        }
+        let rem = n - pos
+        let max_len = std.num.min(l_mask + 3, rem)
+        let best_len: u64 = 0
+        let best_disp: u64 = 0
+
+        if pos >= 1 && max_len >= 3 {
+            // Probe disp = 1 first so overlapping RLE runs reach `max_len` immediately.
+            let rle = measure_match(chunk, pos - 1, pos, max_len)
+            if rle >= 3 {
+                best_len = rle
+                best_disp = 1
+            }
+            if best_len < max_len {
+                let h = hash3(chunk, pos)
+                let cand = head[h]
+                let steps: u64 = 0
+                while cand >= 0 && steps < chain_limit {
+                    let cpos = cand.cast_unsigned().to_u64()
+                    let disp = pos - cpos
+                    if disp > pow2 {
+                        break
+                    }
+                    if disp != 1 {
+                        let mlen = measure_match(chunk, cpos, pos, max_len)
+                        if mlen >= 3 && mlen > best_len {
+                            best_len = mlen
+                            best_disp = disp
+                            if best_len == max_len {
+                                break
+                            }
+                        }
+                    }
+                    cand = prev[cpos]
+                    steps += 1
+                }
+            }
+        }
+
+        if best_len >= 3 {
+            flags |= 1u8 << bit
+            let disp_field = ((best_disp - 1) & 0x0FFFu64).to_u16()
+            let len_field = ((best_len - 3) & 0x0FFFu64).to_u16()
+            let token = (disp_field << (o_shift & 0xFu32).to_u16()) | len_field
+            group.push_u16_le(token)
+            for k in 0u64..best_len {
+                insert_hash(chunk, pos + k, mut head.view_of_mut(), mut prev.view_of_mut())
+            }
+            pos += best_len
+        } else {
+            group.push_byte(chunk[pos])
+            insert_hash(chunk, pos, mut head.view_of_mut(), mut prev.view_of_mut())
+            pos += 1
+        }
+        bit += 1u8
+
+        if bit == 8u8 || pos == n {
+            if comp_body.len() + 1 + group.len() >= n {
+                expanded = true
+                break
+            }
+            comp_body.push_byte(flags)
+            comp_body.push_bytes(group.view_of())
+            group.clear()
+            flags = 0u8
+            bit = 0u8
+        }
+    }
+
+    if !expanded && comp_body.len() >= 1 && comp_body.len() < n {
+        let header = LZNT1_COMPRESSED_FLAG | (LZNT1_CHUNK_SIGNATURE << 12) | ((comp_body.len() - 1) & 0x0FFFu64).to_u16()
+        out.push_u16_le(header)
+        out.push_bytes(comp_body.view_of())
+    } else {
+        let header = (LZNT1_CHUNK_SIGNATURE << 12) | ((n - 1) & 0x0FFFu64).to_u16()
+        out.push_u16_le(header)
+        out.push_bytes(chunk)
+    }
+}
+
+/// Compress `src` using `[MS-XCA]` §2.5 `LZNT1` (4,096-byte chunks with
+/// uncompressed fallback when a chunk does not shrink).
+pub fn compress_lznt1(src: [u8], format_and_engine: u16) -> Result<std.bytes.Bytes, Lznt1Error> {
+    let maximum = match validate_lznt1_format(format_and_engine) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(src.len() + 16, 65_536))
+    let off: u64 = 0
+    while off < src.len() {
+        let end = std.num.min(off + LZNT1_CHUNK_SIZE, src.len())
+        compress_chunk(src[off..end], maximum, mut out)
+        off = end
+    }
+    .Ok(move out)
+}
+
+/// Decompress a single compressed LZNT1 chunk body `payload` (`1..=4,096` bytes)
+/// directly into `out`, enforcing both the `4,096`-byte chunk ceiling and the
+/// caller's `max_out` byte limit. Returns the number of bytes appended.
+priv fn decompress_chunk_body(
+    payload: [u8],
+    max_out: u64,
+    mut out: std.bytes.Bytes,
+) -> Result<u64, Lznt1Error> {
+    let in_pos: u64 = 0
+    let in_len = payload.len()
+    let chunk_pos: u64 = 0
+    let pow2: u64 = 16
+    let o_shift: u32 = 12
+    let l_mask: u64 = 0x0FFF
+
+    while in_pos < in_len {
+        let flags = payload[in_pos]
+        in_pos += 1
+        // A flag byte at the exact end of the chunk payload has no tokens (truncated).
+        if in_pos >= in_len {
+            return .Err(.BadCompressionBuffer)
+        }
+        for bit in 0u8..8u8 {
+            if in_pos >= in_len {
+                // Any remaining set flag bit after the payload ends indicates truncation.
+                if (flags >> bit) != 0u8 {
+                    return .Err(.BadCompressionBuffer)
+                }
+                break
+            }
+            let is_copy = ((flags >> bit) & 1u8) != 0u8
+            if !is_copy {
+                if chunk_pos >= LZNT1_CHUNK_SIZE {
+                    return .Err(.BadCompressionBuffer)
+                }
+                if out.len() >= max_out {
+                    return .Err(.BufferTooSmall)
+                }
+                out.push_byte(payload[in_pos])
+                in_pos += 1
+                chunk_pos += 1
+            } else {
+                if in_len - in_pos < 2 {
+                    return .Err(.BadCompressionBuffer)
+                }
+                let token = std.bytes.load_u16_le(payload, in_pos).to_u64()
+                in_pos += 2
+                while pow2 < chunk_pos {
+                    pow2 = pow2 << 1
+                    o_shift -= 1
+                    l_mask = l_mask >> 1
+                }
+                let length = (token & l_mask) + 3
+                let disp = (token >> o_shift) + 1
+                if disp > chunk_pos {
+                    return .Err(.BadCompressionBuffer)
+                }
+                if chunk_pos + length > LZNT1_CHUNK_SIZE {
+                    return .Err(.BadCompressionBuffer)
+                }
+                if max_out - out.len() < length {
+                    return .Err(.BufferTooSmall)
+                }
+                // Copy byte-by-byte so overlapping RLE references (`disp < length`) repeat accurately.
+                for _ in 0u64..length {
+                    let b = out.byte(out.len() - disp)
+                    out.push_byte(b)
+                }
+                chunk_pos += length
+            }
+        }
+    }
+    .Ok(chunk_pos)
+}
+
+/// Decompress an `[MS-XCA]` §2.5 `LZNT1` stream into a `Bytes` buffer capped at
+/// `max_out` bytes (strictly bounds-checked before every emit; allocates lazily).
+pub fn decompress_lznt1(src: [u8], max_out: u64) -> Result<std.bytes.Bytes, Lznt1Error> {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(max_out, 65_536))
+    let pos: u64 = 0
+    let total = src.len()
+    let saw_short_chunk = false
+
+    while pos < total {
+        if total - pos < 2 {
+            return .Err(.BadCompressionBuffer)
+        }
+        let header = std.bytes.load_u16_le(src, pos)
+        pos += 2
+        if header == 0u16 {
+            break
+        }
+        if saw_short_chunk {
+            return .Err(.BadCompressionBuffer)
+        }
+        let sig = (header >> 12) & 0x7u16
+        if sig != LZNT1_CHUNK_SIGNATURE {
+            return .Err(.BadCompressionBuffer)
+        }
+        let payload_len = (header & LZNT1_SIZE_MASK).to_u64() + 1
+        if total - pos < payload_len {
+            return .Err(.BadCompressionBuffer)
+        }
+        let payload = src[pos..pos + payload_len]
+        pos += payload_len
+
+        let is_compressed = (header & LZNT1_COMPRESSED_FLAG) != 0u16
+        let produced: u64 = if !is_compressed {
+            if out.len() > max_out || max_out - out.len() < payload_len {
+                return .Err(.BufferTooSmall)
+            }
+            out.push_bytes(payload)
+            payload_len
+        } else {
+            match decompress_chunk_body(payload, max_out, mut out) {
+                .Ok(n) => n
+                .Err(e) => return .Err(e)
+            }
+        }
+        if produced < LZNT1_CHUNK_SIZE {
+            saw_short_chunk = true
+        }
+    }
+    .Ok(move out)
+}
+
+/// Decompress up to `fragment_len` bytes starting at uncompressed byte offset
+/// `fragment_offset` from an `[MS-XCA]` §2.5 `LZNT1` stream.
+pub fn decompress_lznt1_fragment(
+    src: [u8],
+    fragment_offset: u64,
+    fragment_len: u64,
+) -> Result<std.bytes.Bytes, Lznt1Error> {
+    let .Ok(want_end) = (try port_bytes.checked_add_u64(fragment_offset, fragment_len)) else {
+        return .Err(.InvalidParameter)
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(fragment_len, 65_536))
+    let scratch = std.bytes.Bytes.with_capacity(LZNT1_CHUNK_SIZE)
+    let pos: u64 = 0
+    let total = src.len()
+    let stream_off: u64 = 0
+    let saw_short_chunk = false
+
+    while pos < total && stream_off < want_end {
+        if total - pos < 2 {
+            return .Err(.BadCompressionBuffer)
+        }
+        let header = std.bytes.load_u16_le(src, pos)
+        pos += 2
+        if header == 0u16 {
+            break
+        }
+        if saw_short_chunk {
+            return .Err(.BadCompressionBuffer)
+        }
+        let sig = (header >> 12) & 0x7u16
+        if sig != LZNT1_CHUNK_SIGNATURE {
+            return .Err(.BadCompressionBuffer)
+        }
+        let payload_len = (header & LZNT1_SIZE_MASK).to_u64() + 1
+        if total - pos < payload_len {
+            return .Err(.BadCompressionBuffer)
+        }
+        let payload = src[pos..pos + payload_len]
+        pos += payload_len
+
+        let is_compressed = (header & LZNT1_COMPRESSED_FLAG) != 0u16
+        let chunk_len: u64 = 0
+        let chunk_start = stream_off
+
+        if !is_compressed {
+            chunk_len = payload_len
+            let chunk_end = chunk_start + chunk_len
+            if chunk_end > fragment_offset && chunk_start < want_end {
+                let lo = if fragment_offset > chunk_start { fragment_offset - chunk_start } else { 0 }
+                let hi = std.num.min(want_end, chunk_end) - chunk_start
+                out.push_bytes(payload[lo..hi])
+            }
+        } else {
+            scratch.clear()
+            chunk_len = match decompress_chunk_body(payload, LZNT1_CHUNK_SIZE, mut scratch) {
+                .Ok(n) => n
+                .Err(e) => return .Err(e)
+            }
+            let chunk_end = chunk_start + chunk_len
+            if chunk_end > fragment_offset && chunk_start < want_end {
+                let lo = if fragment_offset > chunk_start { fragment_offset - chunk_start } else { 0 }
+                let hi = std.num.min(want_end, chunk_end) - chunk_start
+                out.push_bytes(scratch.view_range(lo, hi))
+            }
+        }
+        stream_off += chunk_len
+        if chunk_len < LZNT1_CHUNK_SIZE {
+            saw_short_chunk = true
+        }
+    }
+
+    if stream_off < fragment_offset {
+        return .Err(.BadCompressionBuffer)
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 `ntdll.dll` compression APIs (unaligned-safe guest-VA wrappers)
+// ---------------------------------------------------------------------------
+
+/// `RtlGetCompressionWorkSpaceSize`: query required workspace sizes in bytes.
+pub fn rtl_get_compression_work_space_size(
+    format_and_engine: u16,
+    compress_buf_ws_va: u64,
+    compress_frag_ws_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if compress_buf_ws_va == 0 || compress_frag_ws_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let ws = match work_space_size(format_and_engine) {
+        .Ok(v) => v
+        .Err(e) => return e.to_ntstatus()
+    }
+    if !guest_write_u32(compress_buf_ws_va, ws.compress_buffer) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_write_u32(compress_frag_ws_va, ws.compress_fragment) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlCompressBuffer`: compress a guest buffer with `LZNT1`.
+pub fn rtl_compress_buffer(
+    format_and_engine: u16,
+    uncompressed_va: u64,
+    uncompressed_size: u32,
+    compressed_va: u64,
+    compressed_size: u32,
+    _uncompressed_chunk_size: u32,
+    final_compressed_size_va: u64,
+    work_space_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = match validate_lznt1_format(format_and_engine) {
+        .Ok(h) => h
+        .Err(e) => return e.to_ntstatus()
+    }
+    let in_len = uncompressed_size.to_u64()
+    let out_cap = compressed_size.to_u64()
+    if final_compressed_size_va == 0 || work_space_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !checked_va_span(uncompressed_va, in_len) || !checked_va_span(compressed_va, out_cap) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if in_len > MAX_LZNT1_BUFFER_BYTES {
+        return STATUS_NO_MEMORY
+    }
+    let src = Vec.zeroed_u8(in_len)
+    if in_len > 0 && !guest_read_exact(uncompressed_va, mut src.view_of_mut()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let compressed = match compress_lznt1(src.view_of(), format_and_engine) {
+        .Ok(b) => move b
+        .Err(e) => return e.to_ntstatus()
+    }
+    if compressed.len() > out_cap {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !guest_write_exact(compressed_va, compressed.view_of()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_write_u32(final_compressed_size_va, low_u32(compressed.len())) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlDecompressBuffer`: decompress a guest `LZNT1` buffer into guest memory.
+pub fn rtl_decompress_buffer(
+    compression_format: u16,
+    uncompressed_va: u64,
+    uncompressed_size: u32,
+    compressed_va: u64,
+    compressed_size: u32,
+    final_uncompressed_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = match validate_lznt1_format(compression_format) {
+        .Ok(h) => h
+        .Err(e) => return e.to_ntstatus()
+    }
+    let out_cap = uncompressed_size.to_u64()
+    let in_len = compressed_size.to_u64()
+    if final_uncompressed_size_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !checked_va_span(uncompressed_va, out_cap) || !checked_va_span(compressed_va, in_len) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if in_len > MAX_LZNT1_BUFFER_BYTES {
+        return STATUS_NO_MEMORY
+    }
+    let src = Vec.zeroed_u8(in_len)
+    if in_len > 0 && !guest_read_exact(compressed_va, mut src.view_of_mut()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let out = match decompress_lznt1(src.view_of(), out_cap) {
+        .Ok(b) => move b
+        .Err(e) => return e.to_ntstatus()
+    }
+    if !guest_write_exact(uncompressed_va, out.view_of()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_write_u32(final_uncompressed_size_va, low_u32(out.len())) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlDecompressBufferEx`: extended decompression entry point (`WorkSpace` is
+/// optional/unused for `LZNT1`; `XPRESS`/`XPRESS_HUFF` return
+/// `STATUS_UNSUPPORTED_COMPRESSION`).
+pub fn rtl_decompress_buffer_ex(
+    compression_format: u16,
+    uncompressed_va: u64,
+    uncompressed_size: u32,
+    compressed_va: u64,
+    compressed_size: u32,
+    final_uncompressed_size_va: u64,
+    _work_space_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    rtl_decompress_buffer(
+        compression_format,
+        uncompressed_va,
+        uncompressed_size,
+        compressed_va,
+        compressed_size,
+        final_uncompressed_size_va,
+    )
+}
+
+/// `RtlDecompressFragment`: decompress a slice beginning at `fragment_offset`
+/// from a compressed `LZNT1` buffer into `uncompressed_fragment_va`.
+pub fn rtl_decompress_fragment(
+    compression_format: u16,
+    uncompressed_fragment_va: u64,
+    uncompressed_fragment_size: u32,
+    compressed_va: u64,
+    compressed_size: u32,
+    fragment_offset: u32,
+    final_uncompressed_size_va: u64,
+    _work_space_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = match validate_lznt1_format(compression_format) {
+        .Ok(h) => h
+        .Err(e) => return e.to_ntstatus()
+    }
+    let frag_len = uncompressed_fragment_size.to_u64()
+    let in_len = compressed_size.to_u64()
+    if final_uncompressed_size_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !checked_va_span(uncompressed_fragment_va, frag_len) || !checked_va_span(compressed_va, in_len) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if in_len > MAX_LZNT1_BUFFER_BYTES {
+        return STATUS_NO_MEMORY
+    }
+    let src = Vec.zeroed_u8(in_len)
+    if in_len > 0 && !guest_read_exact(compressed_va, mut src.view_of_mut()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let out = match decompress_lznt1_fragment(src.view_of(), fragment_offset.to_u64(), frag_len) {
+        .Ok(b) => move b
+        .Err(e) => return e.to_ntstatus()
+    }
+    if !guest_write_exact(uncompressed_fragment_va, out.view_of()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_write_u32(final_uncompressed_size_va, low_u32(out.len())) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
