@@ -19,7 +19,8 @@ and `vgmstream`). Pass `--all` to include every reference checkout.
 |---|---|---|---|
 | **Apple Metal Shader Converter** (`libmetalirconverter.dylib`) | 4.0.1 | Optional reference compiler for `msc` and `prefer-native` on macOS. | `./scripts/install_metal_shader_converter.sh` → `~/.local/opt/metal-shaderconverter` (override `METAL_IRCONVERTER_DYLIB`) |
 | **dxilconv** (`libdxilconv.dylib`) | Pinned DXC commit (NCSA) | Optional SM 4/5 FXC DXBC → DXIL converter for the MSC path. Built from open-source Microsoft DXC with a small macOS build patch. | `crates/dxil-metal/tools/dxilconv/build.sh` → `~/.local/lib` (override `AW2_DXILCONV`) |
-| **MoltenVK** (`libMoltenVK.dylib`) | Homebrew / Vulkan SDK | Optional runtime backend dynamically `dlopen`ed by `crates/win32-rt/src/misc/vulkan_1.rs` for Windows Vulkan games. | `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
+| **MoltenVK** (`libMoltenVK.dylib`) | 1.4.0 (or Homebrew / Vulkan SDK) | Optional runtime backend dynamically `dlopen`ed by `crates/win32-rt/src/misc/vulkan_1.rs` for Windows Vulkan games. | `crates/dxil-metal/tools/moltenvk/build.sh` or `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
+| **FFmpeg** (`libavutil 61`, `libavcodec 63`, `libavformat 63`, `libswscale 10`, `libswresample 7`) | 9.0.1 (LGPL-2.1+) | Optional media decode/demux runtime dynamically `dlopen`ed by `crates/win32-rt/src/misc/mediadecoders/ffmpeg.rs`. | `./scripts/build_ffmpeg.sh` → `~/.local/opt/ffmpeg-9.0.1/lib` (override `PORT_FFMPEG_LIB_DIR`; auto-discovered before Homebrew) |
 | **Xcode Metal Toolchain** (`xcrun -sdk macosx metal`) | Matching Xcode | Builds native Direct3D and Naga-generated MSL into `.metallib` files. | Xcode / `xcodebuild -downloadComponent MetalToolchain` |
 
 ---
@@ -97,7 +98,7 @@ Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
 
 | Reference | Upstream | Pin | Role |
 |---|---|---|---|
-| `fidelityfx-sdk` | `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` | `main` | ABI layout reference for `amd_fidelityfx_loader_dx12.rs` (which routes upscaling into native MetalFX). |
+| `fidelityfx-sdk` | `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` | `v2.3.0` | ABI layout reference for `amd_fidelityfx_loader_dx12.rs` (which routes upscaling into native MetalFX). |
 | `streamline` | `NVIDIA-RTX/Streamline` | `v2.7.2` | ABI reference for stubbing `sl.interposer.dll` cleanly. |
 | `physx-3.4` | `NVIDIAGameWorks/PhysX-3.4` | 3.4.2 + APEX 1.4.1 | Struct/ABI reference for PhysX middleware. |
 | `nvcloth` | `NVIDIAGameWorks/NvCloth` | 1.1.6 | Cloth simulation ABI reference. |

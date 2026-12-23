@@ -11,23 +11,23 @@ set -euo pipefail
 cd "${0:A:h}/.."
 export GIT_LFS_SKIP_SMUDGE=1
 
-# name | url | ref-kind (branch|tag) | ref
+# name | url | ref-kind (branch|tag|commit) | ref
 ALL_DEPS=(
-  "directx-headers|https://github.com/microsoft/DirectX-Headers.git|branch|main"
-  "vgmstream|https://github.com/vgmstream/vgmstream.git|branch|master"
+  "directx-headers|https://github.com/microsoft/DirectX-Headers.git|commit|adbd6f3ba40795c46a8d0f33af00bcb57ff0f0a4"
+  "vgmstream|https://github.com/vgmstream/vgmstream.git|commit|7dc938fa2f210943b37c7b6511852b516ef432ab"
   "wine-12|https://github.com/wine-mirror/wine.git|tag|wine-12.0-rc2"
-  "wwiser|https://github.com/bnnm/wwiser.git|branch|master"
-  "faudio|https://github.com/FNA-XNA/FAudio.git|branch|master"
+  "wwiser|https://github.com/bnnm/wwiser.git|commit|08e937b649bc7007c234bbd59e34a41d5eef3b38"
+  "faudio|https://github.com/FNA-XNA/FAudio.git|tag|26.10"
   "mimalloc|https://github.com/microsoft/mimalloc.git|tag|v2.1.2"
-  "luau|https://github.com/luau-lang/luau.git|branch|master"
-  "recastnavigation|https://github.com/recastnavigation/recastnavigation.git|branch|main"
-  "nv_cluster_builder|https://github.com/nvpro-samples/nv_cluster_builder.git|branch|main"
+  "luau|https://github.com/luau-lang/luau.git|commit|421cc8158a752c8933a3d73555fd79df631a90b6"
+  "recastnavigation|https://github.com/recastnavigation/recastnavigation.git|commit|9f4ce64458dfae86e1239c525ddc219c4e9e06f1"
+  "nv_cluster_builder|https://github.com/nvpro-samples/nv_cluster_builder.git|commit|2c5634b1b51e1fb2e43cfc630c590d6807372ce0"
   "nri|https://github.com/NVIDIA-RTX/NRI.git|tag|v1.99"
   "nrd|https://github.com/NVIDIA-RTX/NRD.git|tag|v4.3.6"
   "streamline|https://github.com/NVIDIA-RTX/Streamline.git|tag|v2.7.2"
-  "fidelityfx-sdk|https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git|branch|main"
-  "nvcloth|https://github.com/NVIDIAGameWorks/NvCloth.git|branch|1.1.6"
-  "physx-3.4|https://github.com/NVIDIAGameWorks/PhysX-3.4.git|branch|master"
+  "fidelityfx-sdk|https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git|tag|v2.3.0"
+  "nvcloth|https://github.com/NVIDIAGameWorks/NvCloth.git|commit|d243404d4ba88bcf53f7310cc8980b4efe38c19f"
+  "physx-3.4|https://github.com/NVIDIAGameWorks/PhysX-3.4.git|commit|5e42a5f112351a223c19c17bb331e6c55037b8eb"
   "opendlss-nr|https://github.com/maanHimself/OpenDLSS-NR.git|branch|main"
 )
 
@@ -67,6 +67,13 @@ for wanted in "${SELECTED[@]}"; do
   dest="third_party/$name"
   if [[ -d "$dest" && -n "$(ls -A "$dest" 2>/dev/null)" ]]; then
     echo "== $name: already present at $dest"
+  elif [[ "$kind" == "commit" ]]; then
+    echo "== fetching $name (commit ${ref[1,12]}) -> $dest"
+    mkdir -p "$dest"
+    git -C "$dest" init -q
+    git -C "$dest" remote add origin "$url"
+    git -C "$dest" fetch --depth 1 origin "$ref"
+    git -C "$dest" checkout -q FETCH_HEAD
   else
     echo "== cloning $name ($kind $ref) -> $dest"
     git clone --depth 1 --branch "$ref" "$url" "$dest"
