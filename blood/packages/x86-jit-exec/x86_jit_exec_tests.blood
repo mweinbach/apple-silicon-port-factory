@@ -1889,3 +1889,143 @@ test "hook at mapped guest va is never compiled cached or chained and preserves 
         }
     }
 }
+
+test "parity hw_fpcr gs_teb and baseline vex lowering" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let before = snap_tls()
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let (teb_pg, teb_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            let _ = try port_guest_mem.vm_free(teb_pg, teb_len)
+            assert port_guest_mem.read_fpcr() == orig_fpcr
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+
+        let tuned = JitExecState.new_tuned(0u32, 64u32)
+        provide { JitRunnerLive(move tuned) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+
+            // 1. `hw_fpcr`: `addsd xmm0, xmm1; ret` across FTZ==DAZ modes (0 bailouts)
+            //    and mixed FTZ!=DAZ modes (clean interpreter bailout), restoring host FPCR.
+            let p_fp = code_pg
+            port_guest_mem.write_from(p_fp, [0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8, 0xC3u8])?
+            let ftz_daz = x86_cpu.MXCSR_FTZ_BIT | x86_cpu.MXCSR_DAZ_BIT
+            for flush in [0u32, ftz_daz] {
+                for rc in 0u32..4u32 {
+                    let mx = x86_cpu.MXCSR_DEFAULT | flush | (rc << 13)
+                    let ci = x86_cpu.Cpu.new()
+                    let cj = x86_cpu.Cpu.new()
+                    ci.set_mxcsr(mx)
+                    cj.set_mxcsr(mx)
+                    ci.write_gpr(.RSP, rsp_top)
+                    cj.write_gpr(.RSP, rsp_top)
+                    let a = x86_exec.GuestArgs.empty()
+                        .with_xmm(0u8, std.f64.to_bits(1.0f64), 0u64)
+                        .with_xmm(1u8, 0x3C30_0000_0000_0000u64, 0u64)
+                    let _ = eng_i.call_guest_no_hooks(mut ci, p_fp, clone_args(a), 16u64)?
+                    let _ = eng_j.call_guest_jit_no_hooks(mut cj, p_fp, a, 16u64)?
+                    assert cj.xmm_get(0u8) == ci.xmm_get(0u8)
+                    assert eng_j.last_jit_stats().bailouts == 0u64
+                    assert eng_j.last_jit_stats().jit_insns == 2u64
+                    assert port_guest_mem.read_fpcr() == orig_fpcr
+                }
+            }
+            // Subnormal flush under FTZ|DAZ (1e-45f + 0.0f -> 0.0f).
+            let p_den = code_pg + 0x10u64
+            port_guest_mem.write_from(p_den, [0xF3u8, 0x0Fu8, 0x58u8, 0xC1u8, 0xC3u8])?
+            let cdi = x86_cpu.Cpu.new()
+            let cdj = x86_cpu.Cpu.new()
+            cdi.set_mxcsr(x86_cpu.MXCSR_DEFAULT | ftz_daz)
+            cdj.set_mxcsr(x86_cpu.MXCSR_DEFAULT | ftz_daz)
+            cdi.write_gpr(.RSP, rsp_top)
+            cdj.write_gpr(.RSP, rsp_top)
+            let da = x86_exec.GuestArgs.empty().with_xmm(0u8, 1u64, 0u64).with_xmm(1u8, 0u64, 0u64)
+            let _ = eng_i.call_guest_no_hooks(mut cdi, p_den, clone_args(da), 16u64)?
+            let _ = eng_j.call_guest_jit_no_hooks(mut cdj, p_den, da, 16u64)?
+            assert cdj.xmm_get(0u8).0 == 0u64
+            assert cdj.xmm_get(0u8) == cdi.xmm_get(0u8)
+            assert eng_j.last_jit_stats().bailouts == 0u64
+            // Mixed FTZ-only still bails out cleanly.
+            let cmi = x86_cpu.Cpu.new()
+            let cmj = x86_cpu.Cpu.new()
+            cmi.set_mxcsr(x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT)
+            cmj.set_mxcsr(x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT)
+            cmi.write_gpr(.RSP, rsp_top)
+            cmj.write_gpr(.RSP, rsp_top)
+            let _ = eng_i.call_guest_no_hooks(mut cmi, p_fp, clone_args(da), 16u64)?
+            let _ = eng_j.call_guest_jit_no_hooks(mut cmj, p_fp, da, 16u64)?
+            assert cmj.xmm_get(0u8) == cmi.xmm_get(0u8)
+            assert eng_j.last_jit_stats().bailouts >= 1u64
+
+            // 2. `gs_teb`: `mov rax, gs:[0x58]; ret` matches interpreter with zero interp insns.
+            port_guest_mem.wr_u64(teb_pg + 0x58u64, 0xCAFE_BABE_1234_5678u64)?
+            let p_gs = code_pg + 0x20u64
+            port_guest_mem.write_from(p_gs, [0x65u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x58u8, 0u8, 0u8, 0u8, 0xC3u8])?
+            let cgi = x86_cpu.Cpu.new()
+            let cgj = x86_cpu.Cpu.new()
+            cgi.jx.teb = teb_pg
+            cgj.jx.teb = teb_pg
+            cgi.write_gpr(.RSP, rsp_top)
+            cgj.write_gpr(.RSP, rsp_top)
+            let rgi = eng_i.call_guest_no_hooks(mut cgi, p_gs, x86_exec.GuestArgs.empty(), 16u64)?
+            let rgj = eng_j.call_guest_jit_no_hooks(mut cgj, p_gs, x86_exec.GuestArgs.empty(), 16u64)?
+            assert rgi == rgj
+            assert cgj.gpr[x86_cpu.GPR_RAX] == 0xCAFE_BABE_1234_5678u64
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+
+            // 3. Baseline VEX 128/256: `vxorps`, `vcvtsi2sd`, `vdivsd`, `vcomisd`,
+            //    `vmovdqu` 256-bit (load+store), `vzeroupper`, checking `ymm_hi` & `ymm_dirty`.
+            port_guest_mem.wr_u64(data_pg + 0x00u64, 0x1111_2222_3333_4444u64)?
+            port_guest_mem.wr_u64(data_pg + 0x08u64, 0x5555_6666_7777_8888u64)?
+            port_guest_mem.wr_u64(data_pg + 0x10u64, 0x9999_AAAA_BBBB_CCCCu64)?
+            port_guest_mem.wr_u64(data_pg + 0x18u64, 0xDDDD_EEEE_FFFF_0001u64)?
+            let p_vex = code_pg + 0x40u64
+            port_guest_mem.write_from(p_vex, [
+                0xC5u8, 0xFDu8, 0x6Fu8, 0x01u8,       // vmovdqu ymm0, [rcx]
+                0xC5u8, 0xFDu8, 0x7Fu8, 0x41u8, 0x20u8, // vmovdqu [rcx+0x20], ymm0
+                0xC5u8, 0xC8u8, 0x57u8, 0xF6u8,       // vxorps xmm6, xmm6, xmm6
+                0xC4u8, 0xE1u8, 0xCBu8, 0x2Au8, 0xF2u8, // vcvtsi2sd xmm6, xmm6, rdx
+                0xC5u8, 0xF8u8, 0x57u8, 0xC9u8,       // vxorps xmm1, xmm1, xmm1
+                0xC4u8, 0xE1u8, 0xF3u8, 0x2Au8, 0xC8u8, // vcvtsi2sd xmm1, xmm1, rax
+                0xC5u8, 0xCBu8, 0x5Eu8, 0xC1u8,       // vdivsd xmm0, xmm6, xmm1
+                0xC5u8, 0xF9u8, 0x2Fu8, 0xC6u8,       // vcomisd xmm0, xmm6
+                0xC3u8,
+            ])?
+            let cvi = x86_cpu.Cpu.new()
+            let cvj = x86_cpu.Cpu.new()
+            cvi.write_gpr(.RSP, rsp_top)
+            cvj.write_gpr(.RSP, rsp_top)
+            cvi.write_gpr(.RAX, 4u64)
+            cvj.write_gpr(.RAX, 4u64)
+            cvi.ymm_hi_set(6u8, 0xDEADu64, 0xBEEFu64)
+            cvj.ymm_hi_set(6u8, 0xDEADu64, 0xBEEFu64)
+            let va = x86_exec.GuestArgs.regs(data_pg, 100u64, 0u64, 0u64)
+            let _ = eng_i.call_guest_no_hooks(mut cvi, p_vex, clone_args(va), 32u64)?
+            // Clear destination slot before JIT run so we verify JIT actually wrote it.
+            for k in 0u64..4u64 { port_guest_mem.wr_u64(data_pg + 0x20u64 + k * 8u64, 0u64)? }
+            let _ = eng_j.call_guest_jit_no_hooks(mut cvj, p_vex, va, 32u64)?
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+            assert eng_j.last_jit_stats().jit_insns == 9u64
+            assert cvj.xmm_get(0u8).0 == std.f64.to_bits(25.0f64)
+            assert cvj.ymm_hi_get(6u8) == (0u64, 0u64)
+            assert cvj.ymm_hi_get(0u8) == (0u64, 0u64)
+            assert cvj.jx.ymm_dirty == cvi.jx.ymm_dirty
+            assert cvj.cf == cvi.cf && cvj.zf == cvi.zf && cvj.pfv == cvi.pfv
+            assert port_guest_mem.rd_u64(data_pg + 0x38u64)? == 0xDDDD_EEEE_FFFF_0001u64
+        }
+    }
+}

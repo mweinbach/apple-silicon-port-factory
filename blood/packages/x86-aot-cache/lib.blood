@@ -190,6 +190,8 @@ pub fn compute_codegen_hash(jit_opts: x86_jit.JitOptions, version_salt: u64) -> 
     h.word(if jit_opts.track_last_bits { 1u64 } else { 0u64 })
     h.word(if jit_opts.exact_nan { 1u64 } else { 0u64 })
     h.word(if jit_opts.emit_chain_slots { 1u64 } else { 0u64 })
+    h.word(if jit_opts.hw_fpcr { 1u64 } else { 0u64 })
+    h.word(if jit_opts.gs_teb { 1u64 } else { 0u64 })
     h.word(version_salt)
     aot_format.finish_codegen_hash(h, x86_cpu.CPU_SIZE_BYTES, jit_opts.max_insns.to_u64())
 }
@@ -208,6 +210,7 @@ pub fn encode_jit_knobs(
     if jit_opts.emit_chain_slots { k |= 1u64 << 3 }
     k |= (hash_mode_tag(mode) & 3u64) << 4
     if is_file_layout { k |= 1u64 << 6 }
+    if jit_opts.hw_fpcr { k |= 1u64 << 7 }
     k
 }
 
@@ -230,6 +233,7 @@ pub fn encode_pe_knobs(
     h.word(headers.size_of_image.to_u64())
     h.word(headers.subsystem.to_u64())
     h.word(jit_opts.max_insns.to_u64())
+    h.word(if jit_opts.gs_teb { 1u64 } else { 0u64 })
     let meta31 = h.finish()[0] & ((1u64 << 31) - 1u64)
     let combined = base | (meta31 << 8)
     match lse2_digest {

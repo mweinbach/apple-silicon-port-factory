@@ -268,9 +268,14 @@ pub fn JitExecState.with_ic_capacity(
     state_with_ic_capacity(cfg, chaining, ext, ic_capacity)
 }
 
-/// Construct a default `JitExecState` tuned with `hot_threshold` and `ic_capacity`.
+/// Construct a default `JitExecState` tuned with `hot_threshold`, `ic_capacity`,
+/// and hardware `FPCR` tracking (`hw_fpcr = true`, so `FTZ == DAZ` and all 4
+/// rounding modes stay inside JIT without bailing out to `x86_interp`).
 pub fn JitExecState.new_tuned(hot_threshold: u32, ic_capacity: u32) -> JitExecState {
-    let st = state_with_ic_capacity(x86_jit.JitRunConfig.default(), .Enabled, .Enabled, ic_capacity)
+    let cfg = x86_jit.JitRunConfig.default()
+    cfg.opts.hw_fpcr = true
+    cfg.opts.gs_teb = true
+    let st = state_with_ic_capacity(cfg, .Enabled, .Enabled, ic_capacity)
     if hot_threshold > 0u32 {
         st.set_hot_threshold(hot_threshold)
     }
@@ -1019,6 +1024,8 @@ priv fn step_interp_synced(
     mut cpu_in_buf: bool,
     saved_ic: u64,
     saved_ctx: u64,
+    host_fpcr: u64,
+    mut cur_fpcr: u64,
     ctx: x86_interp.InterpCtx,
     mut decode_cache: x86_exec.DecodeCache,
     hooks: x86_exec.HookRegistry,
@@ -1028,6 +1035,10 @@ priv fn step_interp_synced(
         if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx)) is .Err(e) {
             return .Some(.Error { err: e, stats })
         }
+    }
+    if cur_fpcr != host_fpcr {
+        port_guest_mem.write_fpcr(host_fpcr)
+        cur_fpcr = host_fpcr
     }
     step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats)
 }
@@ -1042,6 +1053,7 @@ priv fn run_burst_locked(
     mut decode_cache: x86_exec.DecodeCache,
     mut arena: x86_exec.JitArena,
     hooks: x86_exec.HookRegistry,
+    host_fpcr: u64,
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys } {
     let stats = x86_exec.JitBurstStats.zero()
     sync_generations(mut slot, arena, hooks)
@@ -1053,6 +1065,7 @@ priv fn run_burst_locked(
     }
     let eff_opts = slot.cfg.opts
     eff_opts.tso = ctx.tso
+    eff_opts.gs_teb = slot.cfg.opts.gs_teb && (ctx.gs_base == 0u64 || ctx.gs_base == cpu.jx.teb)
     eff_opts.emit_chain_slots = eff_opts.emit_chain_slots && slot.cache.enable_chaining
     if eff_opts.max_insns > slot.cfg.max_block_insns {
         eff_opts.max_insns = slot.cfg.max_block_insns
@@ -1061,6 +1074,7 @@ priv fn run_burst_locked(
     let use_ic = slot.enable_ext && slot.cache.enable_chaining && slot.ic_capacity > 0u32
     let pending_ic_site: Option<u32> = .None
     let cpu_in_buf = false
+    let cur_fpcr = host_fpcr
     let saved_ic = cpu.jx.ic_table
     let saved_ctx = cpu.jx.ctx_entry
     let call_frame = port_guest_mem.CallFrame.zero()
@@ -1130,7 +1144,7 @@ priv fn run_burst_locked(
             if fe.gen == slot.fast_gen && fe.rip == rip {
                 if (fe.flags & FAST_FLAG_BAILOUT) != 0u8 {
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1172,7 +1186,7 @@ priv fn run_burst_locked(
             if slot.bailout_rips.contains(rip) {
                 fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
                 pending_ic_site = .None
-                if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                     return done
                 }
                 continue
@@ -1184,7 +1198,7 @@ priv fn run_burst_locked(
                     slot.hot_tags[hidx] = rip
                     slot.hot_counts[hidx] = hc + 1u32
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1222,7 +1236,7 @@ priv fn run_burst_locked(
             if n == 0u64 {
                 pending_ic_site = .None
                 stats.bailouts += 1u64
-                if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                     return done
                 }
                 continue
@@ -1238,7 +1252,7 @@ priv fn run_burst_locked(
             if has_hooks && is_direct_host_call(insns[compile_n - 1u64], hooks) {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1249,7 +1263,7 @@ priv fn run_burst_locked(
             if has_hooks && is_indirect_call(insns[compile_n - 1u64]) && !can_use_ic {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1275,7 +1289,7 @@ priv fn run_burst_locked(
                     pending_ic_site = .None
                     slot.bailout_rips.insert(rip, true)
                     fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1285,7 +1299,7 @@ priv fn run_burst_locked(
                     slot.bailout_rips.insert(rip, true)
                     fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
                     stats.bailouts += 1u64
-                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
                     continue
@@ -1365,13 +1379,21 @@ priv fn run_burst_locked(
             || blk_static_host_call
             || blk_unguarded_ind_call
         {
-            if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+            if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 return done
             }
             continue
         }
 
         if !cpu_in_buf {
+            if eff_opts.hw_fpcr {
+                let want = (host_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
+                    | x86_cpu.mxcsr_to_fpcr(cpu.jx.mxcsr, false)
+                if want != cur_fpcr {
+                    port_guest_mem.write_fpcr(want)
+                    cur_fpcr = want
+                }
+            }
             saved_ic = cpu.jx.ic_table
             saved_ctx = cpu.jx.ctx_entry
             if (try x86_exec.write_cpu_raw(cpu_buf_addr, cpu)) is .Err(e) {
@@ -1419,7 +1441,7 @@ priv fn run_burst_locked(
                 }
                 return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
             }
-            if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+            if step_interp_synced(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, host_fpcr, mut cur_fpcr, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 return done
             }
             if is_guarded_call_miss {
@@ -1486,6 +1508,8 @@ priv fn run_state_burst(
     hooks: x86_exec.HookRegistry,
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys } {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        let track_fpcr = slot.cfg.opts.hw_fpcr
+        let saved_fpcr = if track_fpcr { port_guest_mem.read_fpcr() } else { 0u64 }
         let out = run_burst_locked(
             mut slot,
             mut cpu,
@@ -1495,7 +1519,11 @@ priv fn run_state_burst(
             mut decode_cache,
             mut arena,
             hooks,
+            saved_fpcr,
         )
+        if track_fpcr && port_guest_mem.read_fpcr() != saved_fpcr {
+            port_guest_mem.write_fpcr(saved_fpcr)
+        }
         add_totals(mut slot.totals, outcome_stats(out))
         out
     }

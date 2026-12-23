@@ -190,10 +190,19 @@ pub struct JitOptions {
     pub exact_nan: bool
     /// Emit a patchable 1-word `NOP` chaining slot before each static exit edge.
     pub emit_chain_slots: bool
+    /// Assume the host installs ARM64 `FPCR` from `Cpu.jx.mxcsr` (via
+    /// `x86_cpu.mxcsr_to_fpcr(mxcsr, false)`) around compiled block execution,
+    /// so the per-block MXCSR guard accepts all 8 modes with `FTZ == DAZ`
+    /// (`{normal, FTZ|DAZ} x {RN, RM, RP, RZ}`) and only bails on `FTZ != DAZ`.
+    pub hw_fpcr: bool = false
+    /// Lower `GS:`-prefixed memory operands by adding `Cpu.jx.teb` (matching
+    /// Windows x64 TEB addressing when `InterpCtx.gs_base == 0 || gs_base == teb`).
+    pub gs_teb: bool = false
 }
 
 /// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `last_bits` tracked,
-/// exact x86 NaN propagation enabled, and patchable chaining slots enabled.
+/// exact x86 NaN propagation enabled, patchable chaining slots enabled, and
+/// `hw_fpcr`/`gs_teb` disabled (standalone callers keep default bailout contracts).
 pub fn JitOptions.default() -> JitOptions {
     JitOptions {
         max_insns: DEFAULT_MAX_BLOCK_INSNS
@@ -202,6 +211,8 @@ pub fn JitOptions.default() -> JitOptions {
         track_last_bits: true
         exact_nan: true
         emit_chain_slots: true
+        hw_fpcr: false
+        gs_teb: false
     }
 }
 
@@ -581,8 +592,35 @@ priv fn lower_one_insn(
     if done_count > 0u32 && ins.ip != expected_rip {
         return .Bailout(.NonContiguousInsn { expected: expected_rip, actual: ins.ip })
     }
+    if ins.is_valid()
+        && ins.len != 0u8
+        && (ins.flags & x86_ir.InsnFlags.VEX) != 0u32
+        && (ins.flags & UNSUPPORTED_VEX_FLAGS) == 0u32
+        && ins.rounding_control == x86_ir.ROUNDING_NONE
+        && ins.op_count.to_u64() <= x86_ir.MAX_OPERANDS
+    {
+        if !em.opts.gs_teb {
+            for oi in 0u8..ins.op_count {
+                let op = ins.op(oi)
+                if op.kind == .Mem && op.mem.seg == .GS {
+                    return .Bailout(.UnsupportedSegment { seg: .GS })
+                }
+            }
+        }
+        if try_lower_vex(mut em, ins, done_count) is .Some(step) {
+            return step
+        }
+    }
     if check_insn_common(ins) is .Some(reason) {
         return .Bailout(reason)
+    }
+    if !em.opts.gs_teb && ins.mnemonic != .Lea {
+        for oi in 0u8..ins.op_count {
+            let op = ins.op(oi)
+            if op.kind == .Mem && op.mem.seg == .GS {
+                return .Bailout(.UnsupportedSegment { seg: .GS })
+            }
+        }
     }
     if try_lower_cf(mut em, ins, done_count) is .Some(step) {
         return step
@@ -620,14 +658,18 @@ priv fn xmm_off(idx: u8) -> u32 {
     (x86_cpu.OFF_XMM + idx.to_u64() * 16u64).to_u32()
 }
 
+priv fn ymm_off(idx: u8) -> u32 {
+    (x86_cpu.OFF_YMM_HI + idx.to_u64() * 16u64).to_u32()
+}
+
 priv fn last_bits_off(idx: u8) -> u32 {
     (x86_cpu.OFF_LAST_BITS + idx.to_u64()).to_u32()
 }
 
 priv fn is_supported_mem_seg(seg: x86_ir.Reg) -> bool {
-    // In 64-bit mode CS/DS/ES/SS bases are architecturally zero; GS/FS require
-    // runtime segment bases and bail out cleanly to `x86_interp`.
-    seg != .GS && seg != .FS
+    // In 64-bit mode CS/DS/ES/SS bases are architecturally zero; FS always bails
+    // out, and GS is permitted only when `em.opts.gs_teb` is checked in `lower_one_insn`.
+    seg != .FS
 }
 
 /// Validate a memory operand's addressing components (and segment override unless

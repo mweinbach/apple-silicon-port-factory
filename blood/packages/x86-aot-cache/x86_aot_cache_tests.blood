@@ -1156,3 +1156,20 @@ test "file layout pe prewarm max blocks cap stem load peek and chained self loop
         assert icpu2.rip == code_pg + 8u64 && icpu2.gpr[x86_cpu.GPR_RAX] == 1u64 && icpu2.gpr[x86_cpu.GPR_RCX] == 2u64
     }
 }
+
+test "codegen hash distinguishes hw_fpcr and gs_teb" {
+    let base = x86_jit.JitOptions.default()
+    let with_fpcr = x86_jit.JitOptions.default()
+    with_fpcr.hw_fpcr = true
+    let with_gs = x86_jit.JitOptions.default()
+    with_gs.gs_teb = true
+    let with_both = x86_jit.JitOptions.default()
+    with_both.hw_fpcr = true
+    with_both.gs_teb = true
+    let h0 = compute_codegen_hash(base, 0u64)
+    let h1 = compute_codegen_hash(with_fpcr, 0u64)
+    let h2 = compute_codegen_hash(with_gs, 0u64)
+    let h3 = compute_codegen_hash(with_both, 0u64)
+    assert h0 != h1 && h0 != h2 && h0 != h3 && h1 != h2 && h1 != h3 && h2 != h3
+    assert encode_jit_knobs(base, .Base, false) != encode_jit_knobs(with_fpcr, .Base, false)
+}

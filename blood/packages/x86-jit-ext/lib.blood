@@ -590,14 +590,21 @@ priv fn emit_epilogue_and_patch(mut em: ExtEmitter, insn_count: u32) {
     }
 }
 
-/// Guard that `MXCSR` has RN-even rounding and `DAZ == 0 && FTZ == 0` once per block.
+/// Guard once per block that `MXCSR` is compatible with the JIT block:
+/// - `hw_fpcr == false`: RN-even with `DAZ == 0 && FTZ == 0`.
+/// - `hw_fpcr == true`: `FTZ == DAZ` across all 4 rounding modes (host installs `FPCR`).
 /// Bails out cleanly before touching memory or destination registers otherwise.
 priv fn emit_mxcsr_default_guard(mut em: ExtEmitter, at_rip: u64, done_count: u32) {
     if em.mxcsr_checked {
         return
     }
     em.asm.ldr(32u32, R_TMP, R_CPU, O_MXCSR)
-    em.asm.movz(false, R_TMP2, x86_cpu.MXCSR_CTRL_MASK, 0u32)
+    if em.opts.hw_fpcr {
+        em.asm.logic_rr(false, 2u32, R_TMP, R_TMP, R_TMP, 1u32, 9u32)
+        em.asm.movz(false, R_TMP2, x86_cpu.MXCSR_DAZ_BIT, 0u32)
+    } else {
+        em.asm.movz(false, R_TMP2, x86_cpu.MXCSR_CTRL_MASK, 0u32)
+    }
     em.asm.logic_rr(false, 3u32, R_ZR, R_TMP, R_TMP2, 0u32, 0u32)
     let fail_br = em.asm.bcond(a64_encode.NE)
     em.bail_sites.push(ExtBailSite {
