@@ -796,7 +796,20 @@ priv fn cmd_win32_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { 
     }
     if audits.len() > 1 && total_imports > 0 {
         let pct = std.text.fmt_f64_fixed_ties_even((total_resolved.to_f64() * 100.0) / total_imports.to_f64(), 2)
+        let n_real: u64 = 0
+        let n_sib: u64 = 0
+        let n_partial: u64 = 0
+        let n_stub: u64 = 0
+        let n_failing: u64 = 0
+        for a in audits {
+            n_real += a.resolved_by_impl_kind.lookup(.Real) ?? 0
+            n_sib += a.resolved_sibling
+            n_partial += a.resolved_by_impl_kind.lookup(.Partial) ?? 0
+            n_stub += a.resolved_by_impl_kind.lookup(.Stub) ?? 0
+            n_failing += a.resolved_by_impl_kind.lookup(.Failing) ?? 0
+        }
         b.push_line("Aggregate: $total_resolved/$total_imports resolved ($pct%), $total_unresolved unresolved across ${audits.len()} binaries")
+        b.push_line("  Breakdown: real=$n_real (+ $n_sib sibling PE), partial=$n_partial, stub=$n_stub, failing=$n_failing, unresolved=$total_unresolved")
     }
     b.push_line("Note: cpu_scan_performed=false (static import audit only).")
     CliOutput.text(code, b.finish(), "")
@@ -1539,7 +1552,7 @@ priv fn cmd_anticheat_audit(opts: GlobalOptions, paths: [str]) -> CliOutput need
             b.push_line("  [$tag] ${h.family} (${h.kind}): ${h.rel_path}")
         }
     }
-    b.push_line("Note: instruction_scan_performed=${!reports.is_empty()} via ${x86_audit.decode_backend_name()} (0x0F 38/3A, x87, VEX/AVX, EVEX not decoded).")
+    b.push_line("Note: instruction_scan_performed=${!reports.is_empty()} via ${x86_audit.decode_backend_name()}.")
     CliOutput.text(code, b.finish(), "")
 }
 

@@ -239,6 +239,25 @@ priv fn record_skip(
     }
 }
 
+priv fn map_ext_err_to_mini(err: x86_decode_ext.DecodeError) -> x86_decode_mini.DecodeError {
+    match err {
+        .Empty => .Empty
+        .Truncated { rip, need, have } => .Truncated { rip, need, have }
+        .TooLong { rip } => .TooLong { rip }
+        .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f } => {
+            .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f }
+        }
+        .UnsupportedMnemonic { rip, .. } => {
+            .UnsupportedOpcode { rip, prefix: 0u8, opcode: 0xD8u8, opcode2: 0u8, has_0f: false }
+        }
+        .InvalidModRm { rip } => .InvalidModRm { rip }
+        .InvalidLock { rip } => .InvalidLock { rip }
+        .InvalidVex { rip, .. } | .InvalidEvex { rip, .. } => {
+            .UnsupportedOpcode { rip, prefix: 0u8, opcode: 0xC4u8, opcode2: 0u8, has_0f: false }
+        }
+    }
+}
+
 priv fn decode_slice_block(
     slice: [u8],
     entry_rip: u64,
@@ -252,7 +271,7 @@ priv fn decode_slice_block(
     let cap_bytes = std.num.min(total, max_bytes.to_u64())
     let count: u32 = 0u32
     while count < max_insns && off < cap_bytes {
-        match (try x86_decode_mini.decode(slice[off..total], rip)) {
+        match move x86_decode_ext.decode_ir(slice[off..total], rip) {
             .Ok(ins) => {
                 let ilen = ins.len.to_u64()
                 if ilen == 0u64 || ilen > cap_bytes - off {
@@ -270,7 +289,7 @@ priv fn decode_slice_block(
             }
             .Err(err) => {
                 if count == 0u32 {
-                    fail err
+                    fail map_ext_err_to_mini(err)
                 }
                 break
             }

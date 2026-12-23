@@ -562,7 +562,7 @@ test "anticheat detects clean eac battleye blocking imports case insensitively a
     assert clean.severity == .None
     assert clean.verdict == "compatible_clean"
     assert clean.findings.is_empty()
-    assert clean.decode_backend == "x86-decode-mini"
+    assert clean.decode_backend == "x86-decode-ext"
     assert clean.decoded_insns == 2
 
     // Case-insensitive EAC DLL import + filename + BattlEye import.
@@ -673,13 +673,18 @@ test "scanner reports honest undecoded bytes resyncs at pdata and rolls up ops i
     assert capped.truncated_by_limit
     assert capped.decoded_insns == 2 // `push rbp; mov rbp, rsp`
 
-    // Raw code bytes helper + LOCK classification.
-    let raw = scan_code_bytes(b"\xF0\x48\x0F\xC1\x08\x62\xC3", 0x1000)
-    assert raw.decode_backend == "x86-decode-mini"
+    // Raw code bytes helper + LOCK classification (`0x62 0xC3` is truncated EVEX -> 1 undecoded byte, then `ret` fails/decodes; test via explicit MiniDecoder too).
+    let raw_mini = scan_code_bytes_with(MiniDecoder.new(), b"\xF0\x48\x0F\xC1\x08\x62\xC3", 0x1000, idx, ScanOptions {})
+    assert raw_mini.decode_backend == "x86-decode-mini"
+    assert raw_mini.category_count(.GpAtomic) == 1
+    assert raw_mini.undecoded_bytes == 1 // EVEX 0x62
+    assert raw_mini.unknown_opcodes == 1
+    assert raw_mini.decoded_insns == 2 // `lock xadd` + `ret`
+    let raw = scan_code_bytes(b"\xF0\x48\x0F\xC1\x08\x62\xF2\xF5\x08\x3B\xC8\xC3", 0x1000)
+    assert raw.decode_backend == "x86-decode-ext"
     assert raw.category_count(.GpAtomic) == 1
-    assert raw.undecoded_bytes == 1 // EVEX 0x62
-    assert raw.unknown_opcodes == 1
-    assert raw.decoded_insns == 2 // `lock xadd` + `ret`
+    assert raw.undecoded_bytes == 0
+    assert raw.decoded_insns == 3 // `lock xadd` + `vpminuq` + `ret`
     // Executable-section fallback when `.pdata` is absent.
     let no_pdata_pe = build_synthetic_pe(b"\x90\xC3", SyntheticPeSpec {})?
     let fallback = scan_pe(no_pdata_pe, idx)?
@@ -730,8 +735,8 @@ test "runtime audit detects rwx ldmxcsr x87 lock xadd cpuid syscall and caps sam
         ]
     })?
 
-    // Default MiniDecoder pass: detects all supported hazards & reports undecoded bytes honestly.
-    let rep = audit_runtime_pe(pe, "hazard.dll")?
+    // Explicit MiniDecoder pass: detects baseline hazards & reports undecoded extended bytes honestly.
+    let rep = audit_runtime_pe_with(MiniDecoder.new(), pe, "hazard.dll", DEFAULT_MAX_SAMPLE_RVAS)?
     assert rep.decode_backend == "x86-decode-mini"
     assert rep.max_severity == .Some(.High)
     assert rep.rwx_sections == [".text"]
@@ -766,6 +771,13 @@ test "runtime audit detects rwx ldmxcsr x87 lock xadd cpuid syscall and caps sam
     } else {
         assert false
     }
+
+    // Default ExtDecoder pass: decodes `fld1`, `wrfsbase`, and `xgetbv` natively.
+    let rep_ext = audit_runtime_pe(pe, "hazard.dll")?
+    assert rep_ext.decode_backend == "x86-decode-ext"
+    assert rep_ext.count_of(.X87Fpu) == 1
+    assert rep_ext.count_of(.FsGsBase) == 1
+    assert rep_ext.count_of(.CpuProbe) == 3
 
     // Pluggable extended decoder pass: classifies `FLD1`, `CLI`, `WRFSBASE`, `XGETBV` when decoded.
     let ext = audit_runtime_pe_with(TestExtendedDecoder {}, pe, "hazard.dll", 2)?
@@ -837,7 +849,7 @@ test "coverage handles zero denominators custom ops index and aot pdata matching
     assert !cov_unm.unimplemented_mnemonics.is_empty()
     let isa_txt = format_isa_coverage_text(cov_unm)
     let isa_tsv = format_isa_coverage_tsv(cov_unm)
-    assert isa_txt.contains("ISA Coverage (x86-decode-mini)")
+    assert isa_txt.contains("ISA Coverage (x86-decode-ext)")
     assert isa_tsv.starts_with("kind\tname\tcount\tshare_bps\tshare_pct\n")
 
     // AOT coverage against a real round-tripped `aot_format.DecodedImage`.
@@ -908,7 +920,7 @@ test "coverage handles zero denominators custom ops index and aot pdata matching
 // -----------------------------------------------------------------------------
 
 test "shared helpers handle utf8 boundaries utf16le and high level pe audit" {
-    assert decode_backend_name() == "x86-decode-mini"
+    assert decode_backend_name() == "x86-decode-ext"
     assert (AuditError.TruncatedClrHeader { size: 12 }).to_string().contains("12 < 72")
     assert (AuditError.Overflow { context: "test" }).to_string().contains("overflow")
 

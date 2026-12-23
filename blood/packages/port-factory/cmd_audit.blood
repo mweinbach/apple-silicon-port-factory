@@ -244,7 +244,7 @@ priv fn cmd_scan(
             }
         }
         let name = base_file_name(f)
-        match (try x86_audit.scan_pe_with(x86_audit.MiniDecoder.new(), bytes.view_of(), idx, scan_opts)) {
+        match (try x86_audit.scan_pe_with(x86_audit.ExtDecoder.new(), bytes.view_of(), idx, scan_opts)) {
             .Ok(rep) => {
                 total_decoded_bytes += rep.decoded_bytes
                 total_undecoded_bytes += rep.undecoded_bytes
@@ -284,7 +284,7 @@ priv fn cmd_scan(
         ])
         return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("scan", move data), opts.pretty)
     }
-    text.push_line("Note: decode_backend=${x86_audit.decode_backend_name()} (0x0F 38/3A, x87, VEX/AVX, EVEX are not decoded and count toward undecoded_bytes/unknown_opcodes).")
+    text.push_line("Note: decode_backend=${x86_audit.decode_backend_name()} (remaining unimplemented/non-code bytes count toward undecoded_bytes/unknown_opcodes).")
     CliOutput.ok_text(text.finish())
 }
 
@@ -452,7 +452,7 @@ priv fn cmd_runtime_audit(
         ])
         return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("runtime-audit", move data), opts.pretty)
     }
-    text.push_line("Note: decode_backend=${x86_audit.decode_backend_name()} (x87, VEX/AVX, EVEX, and 0x0F 38/3A are not decoded).")
+    text.push_line("Note: decode_backend=${x86_audit.decode_backend_name()} (x87, SSE–SSE4.2, AVX/AVX2/FMA3/BMI, EVEX/AVX-512, opmask, and XOP enabled).")
     CliOutput.ok_text(text.finish())
 }
 
@@ -583,6 +583,18 @@ priv fn cmd_app_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { st
         let .Ok(pe) = try pe_image.Pe.parse(bytes.view_of()) else { continue }
         let name = base_file_name(f)
         let cap = classify_pe_capabilities(name, pe)
+        let sh_opts = vulkan_shader_hub.PeScanOptions.default()
+        if (try vulkan_shader_hub.scan_pe_shaders_with_options(bytes.view_of(), sh_opts)) is .Ok(sh_rep) {
+            cap.embedded_shaders_total = sh_rep.total_valid_found
+            for h in sh_rep.hits {
+                match h.format {
+                    .DxilSm6 => cap.embedded_shaders_dxil += 1
+                    .DxbcSm45 | .Sm13 => cap.embedded_shaders_sm4_5 += 1
+                    .Spirv => cap.embedded_shaders_spirv += 1
+                    _ => {}
+                }
+            }
+        }
         let audit_opt = try x86_audit.audit_pe_bytes(bytes.view_of(), name, idx)
         if !opts.json {
             let sub_str = if cap.is_gui_subsystem {
@@ -593,7 +605,7 @@ priv fn cmd_app_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { st
                 "other(${pe.headers.subsystem})"
             }
             text.push_line("=== App Audit: $name [subsystem=$sub_str] ===")
-            text.push_line("  IPC/Console=${cap.console_pipe_ipc_apis.len()} | DesktopUI=${cap.desktop_ui_clipboard_dpi_apis.len()} | FS/Mmap=${cap.fs_watcher_mmap_apis.len()} | Net/TLS=${cap.net_tls_crypto_apis.len()} | GPU backends=${cap.gpu_apis_by_backend.len()}")
+            text.push_line("  IPC/Console=${cap.console_pipe_ipc_apis.len()} | DesktopUI=${cap.desktop_ui_clipboard_dpi_apis.len()} | FS/Mmap=${cap.fs_watcher_mmap_apis.len()} | Net/TLS=${cap.net_tls_crypto_apis.len()} | GPU backends=${cap.gpu_apis_by_backend.len()} | Shaders=${cap.embedded_shaders_total} (dxil=${cap.embedded_shaders_dxil}, dxbc=${cap.embedded_shaders_sm4_5}, spirv=${cap.embedded_shaders_spirv})")
             for bk in port_manifest.sorted_map_keys(cap.gpu_apis_by_backend) {
                 text.push_line("    GPU: $bk")
             }
@@ -616,13 +628,13 @@ priv fn cmd_app_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { st
     if opts.json {
         let base = factory_json.app_audit_data_json(profiles)
         let data = append_object_fields(base, [
-            member("embedded_shaders_scanned", .Bool { value: false }),
+            member("embedded_shaders_scanned", .Bool { value: true }),
             member("decode_backend", .Str { value: x86_audit.decode_backend_name() }),
             member("x86_audit", .Array { items: summaries }),
         ])
         return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("app-audit", move data), opts.pretty)
     }
-    text.push_line("Note: embedded_shaders_scanned=false (use `gpu-audit` for offline shader-cache/precompile-index audits).")
+    text.push_line("Note: embedded_shaders_scanned=true via vulkan-shader-hub (counts are unique embedded containers per PE; use `precompile-shaders` to translate).")
     CliOutput.ok_text(text.finish())
 }
 
@@ -646,7 +658,7 @@ priv fn cmd_isa_coverage(
         let bytes = try { factory_doctor.read_bytes_file(f)? } catch { e => fail map_doctor(e) }
         let name = base_file_name(f)
         let sr = try {
-            x86_audit.scan_pe_with(x86_audit.MiniDecoder.new(), bytes.view_of(), idx, scan_opts)?
+            x86_audit.scan_pe_with(x86_audit.ExtDecoder.new(), bytes.view_of(), idx, scan_opts)?
         } catch {
             e => fail map_audit(e)
         }

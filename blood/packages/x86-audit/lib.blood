@@ -13,17 +13,15 @@ namespace x86_audit
 /// Canonical backend identifier reported by `MiniDecoder` (`x86-decode-mini`).
 pub const DECODE_BACKEND_MINI: str = "x86-decode-mini"
 
+/// Canonical backend identifier reported by `ExtDecoder` (`x86-decode-ext`).
+pub const DECODE_BACKEND_EXT: str = "x86-decode-ext"
+
 /// Maximum directory recursion depth used by `*_dir` helpers to bound traversal.
 pub const MAX_WALK_DEPTH: u64 = 16
 
-/// Return the default decoder backend name (`"x86-decode-mini"`).
-///
-/// Note: `x86-decode-mini` covers baseline 1-byte and `0x0F` 2-byte x86-64 plus
-/// core SSE/SSE2 instructions. It does NOT decode `0x0F 0x38`/`0x0F 0x3A`, x87
-/// (`0xD8..=0xDF`), VEX/AVX (`0xC4`/`0xC5`), or EVEX/AVX-512 (`0x62`). Callers
-/// always observe undecoded bytes honestly via `undecoded_bytes` and `unknown_opcodes`.
+/// Return the default decoder backend name (`"x86-decode-ext"`).
 pub fn decode_backend_name() -> str {
-    DECODE_BACKEND_MINI
+    DECODE_BACKEND_EXT
 }
 
 // -----------------------------------------------------------------------------
@@ -145,7 +143,47 @@ pub trait InsnDecoder {
     fn decode_one(dec: Self, bytes: [u8], rip: u64) -> x86_ir.DecodedInsn fails { DecodeFailure }
 }
 
-/// Default `InsnDecoder` backed by pure-Blood `x86_decode_mini.decode`.
+/// Default `InsnDecoder` backed by pure-Blood `x86_decode_ext.decode_ir`
+/// (baseline x86-64, x87, SSE–SSE4.2, AVX/AVX2/FMA3/F16C/BMI, EVEX/AVX-512, opmask, XOP).
+@derive(Copy, Default, Eq, Show)
+pub struct ExtDecoder {}
+
+/// Construct the default `ExtDecoder`.
+pub fn ExtDecoder.new() -> ExtDecoder {
+    ExtDecoder {}
+}
+
+priv fn map_ext_decode_err(err: x86_decode_ext.DecodeError) -> DecodeFailure {
+    match err {
+        .Empty => .Empty
+        .Truncated { .. } => .Truncated
+        .TooLong { .. } => .TooLong
+        .UnsupportedOpcode { opcode, opcode2, has_0f, .. } => {
+            .UnsupportedOpcode { opcode, opcode2, has_0f }
+        }
+        .UnsupportedMnemonic { .. } => .UnsupportedOpcode { opcode: 0u8, opcode2: 0u8, has_0f: false }
+        .InvalidModRm { .. } | .InvalidLock { .. } | .InvalidVex { .. } | .InvalidEvex { .. } => .InvalidEncoding
+    }
+}
+
+impl InsnDecoder for ExtDecoder {
+    fn backend_name(_dec: ExtDecoder) -> str {
+        DECODE_BACKEND_EXT
+    }
+
+    fn decode_one(_dec: ExtDecoder, bytes: [u8], rip: u64) -> x86_ir.DecodedInsn fails { DecodeFailure } {
+        let ins = match move x86_decode_ext.decode_ir(bytes, rip) {
+            .Ok(v) => v
+            .Err(e) => fail map_ext_decode_err(e)
+        }
+        if !ins.is_valid() {
+            fail .InvalidEncoding
+        }
+        ins
+    }
+}
+
+/// Minimal `InsnDecoder` backed by pure-Blood `x86_decode_mini.decode`.
 @derive(Copy, Default, Eq, Show)
 pub struct MiniDecoder {}
 
@@ -187,7 +225,7 @@ impl InsnDecoder for MiniDecoder {
 /// Honest accounting of decoded versus undecoded bytes produced by a scan pass.
 @derive(Eq, Show)
 pub struct DecodeSummary {
-    pub decode_backend: str = DECODE_BACKEND_MINI
+    pub decode_backend: str = DECODE_BACKEND_EXT
     pub decoded_insns: u64 = 0
     pub decoded_bytes: u64 = 0
     pub undecoded_bytes: u64 = 0
@@ -592,7 +630,7 @@ pub fn audit_pe_bytes(
     filename: str,
     idx: factory_catalogs.ops_db.OpsIndex,
 ) -> PeAuditReport fails { AuditError } {
-    audit_pe_bytes_with(MiniDecoder.new(), pe_bytes, filename, idx, ScanOptions {})?
+    audit_pe_bytes_with(ExtDecoder.new(), pe_bytes, filename, idx, ScanOptions {})?
 }
 
 /// Run the combined pure static audit on a PE32+ buffer using a custom `InsnDecoder`.

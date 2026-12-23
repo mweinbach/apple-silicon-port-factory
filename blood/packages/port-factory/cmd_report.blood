@@ -235,6 +235,19 @@ priv fn cmd_gpu_audit(opts: GlobalOptions, a: GpuAuditArgs) -> CliOutput needs {
                     } catch {
                         e => fail map_report(e)
                     }
+                    if sub.shader_entries == 0 && sub.failure_entries == 0 && sub.metallib_entries == 0 && sub.corrupt_count == 0 && sub.precompile_indices.is_empty() && sub.traces.is_empty() && sub.selections.is_empty() {
+                        if (try std.sys.Fs.list(p)) is .Ok(ents) {
+                            let has_pe = for ent in ents {
+                                let lo = factory_report.path_extension_lower(ent.name)
+                                if lo == "exe" || lo == "dll" { break true }
+                            } else {
+                                false
+                            }
+                            if has_pe {
+                                sub.notes.push("hint: '$raw' looks like a game/PE directory with no Tier-1 shader cache; use `app-audit` or `precompile-shaders` to scan embedded PE shaders.")
+                            }
+                        }
+                    }
                     combined.merge(sub, a.max_samples)
                 }
             }
