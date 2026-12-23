@@ -1,0 +1,419 @@
+namespace port_metal4
+
+/// Error returned by `port_metal4` operations.
+@derive(Eq, Show)
+pub enum MetalError {
+    Unavailable { message: str }
+    InvalidArgument { message: str }
+    OutOfBounds
+    Failed { message: str }
+}
+
+/// Result of waiting on a dispatch semaphore or shared event.
+@derive(Copy, Eq, Show)
+pub enum WaitStatus {
+    Signaled
+    TimedOut
+}
+
+// ---------------------------------------------------------------------------
+// Opaque handles (all keep `priv raw: u64` — never `pub raw: u64` in Blood 0.0.19)
+// ---------------------------------------------------------------------------
+
+/// Untyped retained Objective-C / Metal object handle (`0` == `nil`).
+@repr(transparent) @derive(Copy, Eq, Hash)
+pub struct MtlHandle {
+    priv raw: u64
+}
+
+pub fn MtlHandle.null() -> MtlHandle { MtlHandle { raw: 0 } }
+pub fn MtlHandle.from_bits(bits: u64) -> MtlHandle { MtlHandle { raw: bits } }
+pub fn MtlHandle.bits(h: MtlHandle) -> u64 { h.raw }
+pub fn MtlHandle.is_null(h: MtlHandle) -> bool { h.raw == 0 }
+
+/// Token returned by `pool_push` and passed once to `pool_pop`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct AutoreleasePool {
+    priv raw: u64
+}
+
+pub fn AutoreleasePool.is_null(p: AutoreleasePool) -> bool { p.raw == 0 }
+
+/// Opaque retained `dispatch_semaphore_t` handle.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Semaphore {
+    priv raw: u64
+}
+
+pub fn Semaphore.null() -> Semaphore { Semaphore { raw: 0 } }
+pub fn Semaphore.from_bits(bits: u64) -> Semaphore { Semaphore { raw: bits } }
+pub fn Semaphore.bits(s: Semaphore) -> u64 { s.raw }
+pub fn Semaphore.is_null(s: Semaphore) -> bool { s.raw == 0 }
+
+/// Opaque heap-allocated 8-byte-aligned C11 `_Atomic uint64_t` slot for pure-C callbacks.
+@repr(transparent) @derive(Copy, Eq)
+pub struct AtomicSlot {
+    priv raw: u64
+}
+
+pub fn AtomicSlot.null() -> AtomicSlot { AtomicSlot { raw: 0 } }
+pub fn AtomicSlot.from_addr(addr: u64) -> AtomicSlot { AtomicSlot { raw: addr } }
+pub fn AtomicSlot.addr(s: AtomicSlot) -> u64 { s.raw }
+pub fn AtomicSlot.is_null(s: AtomicSlot) -> bool { s.raw == 0 }
+
+/// Retained `id<MTLDevice>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Device { priv raw: u64 }
+pub fn Device.null() -> Device { Device { raw: 0 } }
+pub fn Device.from_handle(h: MtlHandle) -> Device { Device { raw: h.raw } }
+pub fn Device.handle(self_h: Device) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Device.is_null(self_h: Device) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLResidencySet>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct ResidencySet { priv raw: u64 }
+pub fn ResidencySet.null() -> ResidencySet { ResidencySet { raw: 0 } }
+pub fn ResidencySet.from_handle(h: MtlHandle) -> ResidencySet { ResidencySet { raw: h.raw } }
+pub fn ResidencySet.handle(self_h: ResidencySet) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn ResidencySet.is_null(self_h: ResidencySet) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4CommandQueue>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct CommandQueue { priv raw: u64 }
+pub fn CommandQueue.null() -> CommandQueue { CommandQueue { raw: 0 } }
+pub fn CommandQueue.from_handle(h: MtlHandle) -> CommandQueue { CommandQueue { raw: h.raw } }
+pub fn CommandQueue.handle(self_h: CommandQueue) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn CommandQueue.is_null(self_h: CommandQueue) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4CommandAllocator>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct CommandAllocator { priv raw: u64 }
+pub fn CommandAllocator.null() -> CommandAllocator { CommandAllocator { raw: 0 } }
+pub fn CommandAllocator.from_handle(h: MtlHandle) -> CommandAllocator { CommandAllocator { raw: h.raw } }
+pub fn CommandAllocator.handle(self_h: CommandAllocator) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn CommandAllocator.is_null(self_h: CommandAllocator) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4CommandBuffer>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct CommandBuffer { priv raw: u64 }
+pub fn CommandBuffer.null() -> CommandBuffer { CommandBuffer { raw: 0 } }
+pub fn CommandBuffer.from_handle(h: MtlHandle) -> CommandBuffer { CommandBuffer { raw: h.raw } }
+pub fn CommandBuffer.handle(self_h: CommandBuffer) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn CommandBuffer.is_null(self_h: CommandBuffer) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLSharedEvent>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct SharedEvent { priv raw: u64 }
+pub fn SharedEvent.null() -> SharedEvent { SharedEvent { raw: 0 } }
+pub fn SharedEvent.from_handle(h: MtlHandle) -> SharedEvent { SharedEvent { raw: h.raw } }
+pub fn SharedEvent.handle(self_h: SharedEvent) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn SharedEvent.is_null(self_h: SharedEvent) -> bool { self_h.raw == 0 }
+
+/// Retained `MTLSharedEventListener *`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct SharedEventListener { priv raw: u64 }
+pub fn SharedEventListener.null() -> SharedEventListener { SharedEventListener { raw: 0 } }
+pub fn SharedEventListener.from_handle(h: MtlHandle) -> SharedEventListener { SharedEventListener { raw: h.raw } }
+pub fn SharedEventListener.handle(self_h: SharedEventListener) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn SharedEventListener.is_null(self_h: SharedEventListener) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4Compiler>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Compiler { priv raw: u64 }
+pub fn Compiler.null() -> Compiler { Compiler { raw: 0 } }
+pub fn Compiler.from_handle(h: MtlHandle) -> Compiler { Compiler { raw: h.raw } }
+pub fn Compiler.handle(self_h: Compiler) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Compiler.is_null(self_h: Compiler) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4Archive>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Archive { priv raw: u64 }
+pub fn Archive.null() -> Archive { Archive { raw: 0 } }
+pub fn Archive.from_handle(h: MtlHandle) -> Archive { Archive { raw: h.raw } }
+pub fn Archive.handle(self_h: Archive) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Archive.is_null(self_h: Archive) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4PipelineDataSetSerializer>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct PipelineSerializer { priv raw: u64 }
+pub fn PipelineSerializer.null() -> PipelineSerializer { PipelineSerializer { raw: 0 } }
+pub fn PipelineSerializer.from_handle(h: MtlHandle) -> PipelineSerializer { PipelineSerializer { raw: h.raw } }
+pub fn PipelineSerializer.handle(self_h: PipelineSerializer) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn PipelineSerializer.is_null(self_h: PipelineSerializer) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4BinaryFunction>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct BinaryFunction { priv raw: u64 }
+pub fn BinaryFunction.null() -> BinaryFunction { BinaryFunction { raw: 0 } }
+pub fn BinaryFunction.from_handle(h: MtlHandle) -> BinaryFunction { BinaryFunction { raw: h.raw } }
+pub fn BinaryFunction.handle(self_h: BinaryFunction) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn BinaryFunction.is_null(self_h: BinaryFunction) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLLibrary>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Library { priv raw: u64 }
+pub fn Library.null() -> Library { Library { raw: 0 } }
+pub fn Library.from_handle(h: MtlHandle) -> Library { Library { raw: h.raw } }
+pub fn Library.handle(self_h: Library) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Library.is_null(self_h: Library) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLFunction>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Function { priv raw: u64 }
+pub fn Function.null() -> Function { Function { raw: 0 } }
+pub fn Function.from_handle(h: MtlHandle) -> Function { Function { raw: h.raw } }
+pub fn Function.handle(self_h: Function) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Function.is_null(self_h: Function) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLBuffer>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Buffer { priv raw: u64 }
+pub fn Buffer.null() -> Buffer { Buffer { raw: 0 } }
+pub fn Buffer.from_handle(h: MtlHandle) -> Buffer { Buffer { raw: h.raw } }
+pub fn Buffer.handle(self_h: Buffer) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Buffer.is_null(self_h: Buffer) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLTexture>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Texture { priv raw: u64 }
+pub fn Texture.null() -> Texture { Texture { raw: 0 } }
+pub fn Texture.from_handle(h: MtlHandle) -> Texture { Texture { raw: h.raw } }
+pub fn Texture.handle(self_h: Texture) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Texture.is_null(self_h: Texture) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLFence>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Fence { priv raw: u64 }
+pub fn Fence.null() -> Fence { Fence { raw: 0 } }
+pub fn Fence.from_handle(h: MtlHandle) -> Fence { Fence { raw: h.raw } }
+pub fn Fence.handle(self_h: Fence) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Fence.is_null(self_h: Fence) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLSamplerState>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct SamplerState { priv raw: u64 }
+pub fn SamplerState.null() -> SamplerState { SamplerState { raw: 0 } }
+pub fn SamplerState.from_handle(h: MtlHandle) -> SamplerState { SamplerState { raw: h.raw } }
+pub fn SamplerState.handle(self_h: SamplerState) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn SamplerState.is_null(self_h: SamplerState) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4ArgumentTable>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct ArgumentTable { priv raw: u64 }
+pub fn ArgumentTable.null() -> ArgumentTable { ArgumentTable { raw: 0 } }
+pub fn ArgumentTable.from_handle(h: MtlHandle) -> ArgumentTable { ArgumentTable { raw: h.raw } }
+pub fn ArgumentTable.handle(self_h: ArgumentTable) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn ArgumentTable.is_null(self_h: ArgumentTable) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLRenderPipelineState>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct RenderPipeline { priv raw: u64 }
+pub fn RenderPipeline.null() -> RenderPipeline { RenderPipeline { raw: 0 } }
+pub fn RenderPipeline.from_handle(h: MtlHandle) -> RenderPipeline { RenderPipeline { raw: h.raw } }
+pub fn RenderPipeline.handle(self_h: RenderPipeline) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn RenderPipeline.is_null(self_h: RenderPipeline) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTLComputePipelineState>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct ComputePipeline { priv raw: u64 }
+pub fn ComputePipeline.null() -> ComputePipeline { ComputePipeline { raw: 0 } }
+pub fn ComputePipeline.from_handle(h: MtlHandle) -> ComputePipeline { ComputePipeline { raw: h.raw } }
+pub fn ComputePipeline.handle(self_h: ComputePipeline) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn ComputePipeline.is_null(self_h: ComputePipeline) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4RenderCommandEncoder>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct RenderEncoder { priv raw: u64 }
+pub fn RenderEncoder.null() -> RenderEncoder { RenderEncoder { raw: 0 } }
+pub fn RenderEncoder.from_handle(h: MtlHandle) -> RenderEncoder { RenderEncoder { raw: h.raw } }
+pub fn RenderEncoder.handle(self_h: RenderEncoder) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn RenderEncoder.is_null(self_h: RenderEncoder) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4ComputeCommandEncoder>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct ComputeEncoder { priv raw: u64 }
+pub fn ComputeEncoder.null() -> ComputeEncoder { ComputeEncoder { raw: 0 } }
+pub fn ComputeEncoder.from_handle(h: MtlHandle) -> ComputeEncoder { ComputeEncoder { raw: h.raw } }
+pub fn ComputeEncoder.handle(self_h: ComputeEncoder) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn ComputeEncoder.is_null(self_h: ComputeEncoder) -> bool { self_h.raw == 0 }
+
+/// Retained `CAMetalLayer *`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct MetalLayer { priv raw: u64 }
+pub fn MetalLayer.null() -> MetalLayer { MetalLayer { raw: 0 } }
+pub fn MetalLayer.from_handle(h: MtlHandle) -> MetalLayer { MetalLayer { raw: h.raw } }
+pub fn MetalLayer.handle(self_h: MetalLayer) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn MetalLayer.is_null(self_h: MetalLayer) -> bool { self_h.raw == 0 }
+
+/// Retained `id<CAMetalDrawable>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Drawable { priv raw: u64 }
+pub fn Drawable.null() -> Drawable { Drawable { raw: 0 } }
+pub fn Drawable.from_handle(h: MtlHandle) -> Drawable { Drawable { raw: h.raw } }
+pub fn Drawable.handle(self_h: Drawable) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn Drawable.is_null(self_h: Drawable) -> bool { self_h.raw == 0 }
+
+/// Retained `id<MTL4FXSpatialScaler>`.
+@repr(transparent) @derive(Copy, Eq)
+pub struct SpatialScaler { priv raw: u64 }
+pub fn SpatialScaler.null() -> SpatialScaler { SpatialScaler { raw: 0 } }
+pub fn SpatialScaler.from_handle(h: MtlHandle) -> SpatialScaler { SpatialScaler { raw: h.raw } }
+pub fn SpatialScaler.handle(self_h: SpatialScaler) -> MtlHandle { MtlHandle { raw: self_h.raw } }
+pub fn SpatialScaler.is_null(self_h: SpatialScaler) -> bool { self_h.raw == 0 }
+
+// ---------------------------------------------------------------------------
+// `@repr(C)` ABI descriptors mirroring `native/metal4_bridge.h`
+// ---------------------------------------------------------------------------
+
+/// Mach `task_vm_info` breakdown (`aspf_darwin_vm_t`).
+@repr(C) @derive(Copy, Eq, Show)
+pub struct DarwinVmSnapshot {
+    pub phys_footprint: u64
+    pub internal: u64
+    pub compressed: u64
+    pub resident: u64
+    pub virtual_size: u64
+    pub device: u64
+}
+
+pub fn DarwinVmSnapshot.zero() -> DarwinVmSnapshot {
+    DarwinVmSnapshot {
+        phys_footprint: 0
+        internal: 0
+        compressed: 0
+        resident: 0
+        virtual_size: 0
+        device: 0
+    }
+}
+
+/// Three `u32` dimensions or OS version components (`aspf_mtl_size3_t`).
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Size3 {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+/// Texture creation descriptor (`aspf_mtl_tex_desc_t`).
+@repr(C) @derive(Copy, Eq)
+pub struct TextureDesc {
+    pub texture_type: u32
+    pub pixel_format: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub mipmap_level_count: u32
+    pub sample_count: u32
+    pub array_length: u32
+    pub storage_mode: u32
+    pub usage: u32
+    pub hazard_tracking_mode: u32
+    pub swizzle_rgba_packed: u32
+    pub has_swizzle: u32
+}
+
+/// Construct a shared, untracked 2D texture descriptor.
+pub fn TextureDesc.shared_2d(pixel_format: u32, width: u32, height: u32, usage: u32) -> TextureDesc {
+    TextureDesc {
+        texture_type: TEXTURE_TYPE_2D
+        pixel_format: pixel_format
+        width: width
+        height: height
+        depth: 1
+        mipmap_level_count: 1
+        sample_count: 1
+        array_length: 1
+        storage_mode: STORAGE_MODE_SHARED
+        usage: usage
+        hazard_tracking_mode: HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: SWIZZLE_IDENTITY
+        has_swizzle: 0
+    }
+}
+
+/// Sampler descriptor (`aspf_mtl_sampler_desc_t`).
+@repr(C) @derive(Copy, Eq)
+pub struct SamplerDesc {
+    pub min_filter: u32
+    pub mag_filter: u32
+    pub mip_filter: u32
+    pub s_addr: u32
+    pub t_addr: u32
+    pub r_addr: u32
+    pub support_arg_buffers: i32
+}
+
+/// Render pipeline color attachment descriptor (`aspf_mtl4_color_att_t`).
+@repr(C) @derive(Copy, Eq)
+pub struct ColorAttachmentDesc {
+    pub pixel_format: u32
+    pub write_mask: u8
+    pub blend_enable: u8
+    pub rgb_op: u8
+    pub alpha_op: u8
+    pub src_rgb: u8
+    pub dst_rgb: u8
+    pub src_alpha: u8
+    pub dst_alpha: u8
+}
+
+/// Construct a non-blended color attachment writing all RGBA channels.
+pub fn ColorAttachmentDesc.opaque(pixel_format: u32) -> ColorAttachmentDesc {
+    ColorAttachmentDesc {
+        pixel_format: pixel_format
+        write_mask: COLOR_WRITE_ALL
+        blend_enable: 0
+        rgb_op: 0
+        alpha_op: 0
+        src_rgb: 0
+        dst_rgb: 0
+        src_alpha: 0
+        dst_alpha: 0
+    }
+}
+
+/// Vertex attribute descriptor (`aspf_mtl_vtx_attr_t`).
+@repr(C) @derive(Copy, Eq)
+pub struct VertexAttrDesc {
+    pub index: u32
+    pub format: u32
+    pub offset: u32
+    pub buffer_index: u32
+}
+
+/// Vertex buffer layout descriptor (`aspf_mtl_vtx_layout_t`).
+@repr(C) @derive(Copy, Eq)
+pub struct VertexLayoutDesc {
+    pub buffer_index: u32
+    pub stride: u32
+}
+
+/// Render pass color attachment descriptor (`aspf_mtl4_rp_color_t`).
+@repr(C) @derive(Copy)
+pub struct RenderPassColorDesc {
+    pub texture: Texture
+    pub load_action: u32
+    pub store_action: u32
+    pub level: u32
+    pub slice: u32
+    pub clear_r: f64
+    pub clear_g: f64
+    pub clear_b: f64
+    pub clear_a: f64
+}
+
+/// Construct a clear-and-store render pass color attachment for mip 0, slice 0.
+pub fn RenderPassColorDesc.clear_store(tex: Texture, r: f64, g: f64, b: f64, a: f64) -> RenderPassColorDesc {
+    RenderPassColorDesc {
+        texture: tex
+        load_action: LOAD_ACTION_CLEAR
+        store_action: STORE_ACTION_STORE
+        level: 0
+        slice: 0
+        clear_r: r
+        clear_g: g
+        clear_b: b
+        clear_a: a
+    }
+}

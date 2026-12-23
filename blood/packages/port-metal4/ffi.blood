@@ -1,0 +1,194 @@
+namespace port_metal4
+
+/// Raw flat C-ABI declarations bound to `native/metal4_bridge.m`.
+/// Consumers in other workspace packages must set `allow_ffi: true` on their
+/// `port_metal4` dependency and wire `provide { Metal4Ffi } { ... }`.
+pub extern service Metal4Ffi {
+    // Lifetime & ARC autorelease pool
+    fn retain(obj: u64) -> u64 = "aspf_mtl_retain"
+    fn release(obj: u64) = "aspf_mtl_release"
+    fn pool_push() -> u64 = "aspf_mtl_pool_push"
+    fn pool_pop(token: u64) = "aspf_mtl_pool_pop"
+
+    // Dispatch semaphore
+    fn sem_create(value: i64) -> u64 = "aspf_disp_sem_create"
+    fn sem_signal(sem: u64) -> i32 = "aspf_disp_sem_signal"
+    fn sem_wait_ns(sem: u64, timeout_ns: u64) -> i32 = "aspf_disp_sem_wait_ns"
+    fn sem_release(sem: u64) = "aspf_disp_sem_release"
+
+    // Pure-C atomic u64 slot
+    fn atomic_new(initial: u64) -> u64 = "aspf_mtl_atomic_new"
+    fn atomic_free(addr: u64) = "aspf_mtl_atomic_free"
+    fn atomic_load(addr: u64) -> u64 = "aspf_mtl_atomic_load"
+    fn atomic_store(addr: u64, val: u64) = "aspf_mtl_atomic_store"
+    fn atomic_fetch_add(addr: u64, delta: u64) -> u64 = "aspf_mtl_atomic_fetch_add"
+
+    // Darwin host telemetry & OS version
+    fn vm_snapshot(mut out: DarwinVmSnapshot) -> i32 = "aspf_darwin_vm_snapshot"
+    fn available_headroom() -> u64 = "aspf_darwin_available_headroom"
+    fn release_malloc_pressure() = "aspf_darwin_release_malloc_pressure"
+    fn thermal_state() -> i32 = "aspf_darwin_thermal_state"
+    fn physical_memory() -> u64 = "aspf_darwin_physical_memory"
+    fn gpu_core_count(registry_id: u64) -> u32 = "aspf_darwin_gpu_core_count"
+    fn os_version(mut out: Size3) = "aspf_darwin_os_version"
+
+    // MTLDevice & MTLAllocation
+    fn create_default_device() -> u64 = "aspf_mtl_create_default_device"
+    fn device_name(dev: u64, @ptr mut buf: [u8], cap: u32) -> u32 = "aspf_mtl_device_name"
+    fn device_registry_id(dev: u64) -> u64 = "aspf_mtl_device_registry_id"
+    fn device_has_unified_memory(dev: u64) -> i32 = "aspf_mtl_device_has_unified_memory"
+    fn device_recommended_working_set(dev: u64) -> u64 = "aspf_mtl_device_recommended_working_set"
+    fn device_max_buffer_length(dev: u64) -> u64 = "aspf_mtl_device_max_buffer_length"
+    fn device_max_tg_mem_length(dev: u64) -> u64 = "aspf_mtl_device_max_threadgroup_memory_length"
+    fn device_max_threads_per_tg(dev: u64, mut out: Size3) = "aspf_mtl_device_max_threads_per_threadgroup"
+    fn device_supports_family(dev: u64, family: u32) -> i32 = "aspf_mtl_device_supports_family"
+    fn device_supports_metal4(dev: u64) -> i32 = "aspf_mtl_device_supports_metal4"
+    fn device_supports_sample_count(dev: u64, samples: u32) -> i32 = "aspf_mtl_device_supports_sample_count"
+    fn device_supports_raster_order_groups(dev: u64) -> i32 = "aspf_mtl_device_supports_raster_order_groups"
+    fn device_supports_prog_sample_pos(dev: u64) -> i32 = "aspf_mtl_device_supports_prog_sample_pos"
+    fn device_is_shader_validation_active(dev: u64) -> i32 = "aspf_mtl_device_is_shader_validation_active"
+    fn allocation_size(alloc: u64) -> u64 = "aspf_mtl_allocation_size"
+
+    // MTLResidencySet
+    fn residency_new(dev: u64, initial_cap: u32, label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl_residency_new"
+    fn residency_add(set: u64, alloc: u64) = "aspf_mtl_residency_add"
+    fn residency_remove(set: u64, alloc: u64) = "aspf_mtl_residency_remove"
+    fn residency_add_batch(set: u64, @ptr allocs: [MtlHandle], count: u32) = "aspf_mtl_residency_add_batch"
+    fn residency_remove_batch(set: u64, @ptr allocs: [MtlHandle], count: u32) = "aspf_mtl_residency_remove_batch"
+    fn residency_commit(set: u64) = "aspf_mtl_residency_commit"
+    fn residency_request(set: u64) = "aspf_mtl_residency_request"
+    fn residency_end(set: u64) = "aspf_mtl_residency_end"
+    fn residency_contains(set: u64, alloc: u64) -> i32 = "aspf_mtl_residency_contains"
+    fn residency_count(set: u64) -> u64 = "aspf_mtl_residency_count"
+
+    // MTL4CommandQueue / Allocator / CommandBuffer
+    fn queue_new(dev: u64) -> u64 = "aspf_mtl4_queue_new"
+    fn queue_add_residency(q: u64, set: u64) = "aspf_mtl4_queue_add_residency"
+    fn queue_remove_residency(q: u64, set: u64) = "aspf_mtl4_queue_remove_residency"
+    fn queue_signal_event(q: u64, ev: u64, value: u64) = "aspf_mtl4_queue_signal_event"
+    fn queue_wait_event(q: u64, ev: u64, value: u64) = "aspf_mtl4_queue_wait_event"
+    fn queue_signal_drawable(q: u64, drawable: u64) = "aspf_mtl4_queue_signal_drawable"
+    fn queue_wait_drawable(q: u64, drawable: u64) = "aspf_mtl4_queue_wait_drawable"
+    fn queue_commit(q: u64, @ptr cbs: [CommandBuffer], count: u32, inflight_atomic: u64, signal_sem: u64) = "aspf_mtl4_queue_commit"
+    fn queue_commit_sync(q: u64, @ptr cbs: [CommandBuffer], count: u32, @ptr mut err: [u8], err_cap: u32) -> i32 = "aspf_mtl4_queue_commit_sync"
+    fn allocator_new(dev: u64) -> u64 = "aspf_mtl4_allocator_new"
+    fn allocator_reset(alloc: u64) = "aspf_mtl4_allocator_reset"
+    fn allocator_allocated_size(alloc: u64) -> u64 = "aspf_mtl4_allocator_allocated_size"
+    fn cb_new(dev: u64) -> u64 = "aspf_mtl4_cb_new"
+    fn cb_begin(cb: u64, alloc: u64) = "aspf_mtl4_cb_begin"
+    fn cb_end(cb: u64) = "aspf_mtl4_cb_end"
+    fn cb_use_residency(cb: u64, set: u64) = "aspf_mtl4_cb_use_residency"
+
+    // MTLSharedEvent & Listener
+    fn event_new(dev: u64) -> u64 = "aspf_mtl_event_new"
+    fn event_signaled_value(ev: u64) -> u64 = "aspf_mtl_event_signaled_value"
+    fn event_set_signaled_value(ev: u64, val: u64) = "aspf_mtl_event_set_signaled_value"
+    fn event_wait_ms(ev: u64, val: u64, timeout_ms: u64) -> i32 = "aspf_mtl_event_wait_ms"
+    fn listener_new(label: std.ffi.CStr, qos_user_interactive: i32) -> u64 = "aspf_mtl_listener_new"
+    fn event_notify_atomic(ev: u64, listener: u64, target: u64, completed_addr: u64, global_epoch_addr: u64, armed_addr: u64) = "aspf_mtl_event_notify_atomic"
+    fn event_notify_atomic_sem(ev: u64, listener: u64, target: u64, completed_addr: u64, global_epoch_addr: u64, armed_addr: u64, signal_sem: u64) = "aspf_mtl_event_notify_atomic_sem"
+
+    // MTL4Compiler / Archive / Serializer / BinaryFunction / MTLLibrary / MTLFunction
+    fn compiler_new(dev: u64, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_compiler_new"
+    fn compiler_new_with_serializer(dev: u64, serializer: u64, label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_compiler_new_with_serializer"
+    fn archive_new_from_path(dev: u64, path: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_archive_new_from_path"
+    fn serializer_new(dev: u64, config_flags: u32, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_serializer_new"
+    fn serializer_write_path(ser: u64, path: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> i32 = "aspf_mtl4_serializer_write_path"
+    fn binary_fn_new(compiler: u64, archive: u64, lib: u64, fn_name: std.ffi.CStr, out_name: std.ffi.CStr, options: u32, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_binary_fn_new"
+    fn binary_fn_type(bfn: u64) -> u32 = "aspf_mtl4_binary_fn_type"
+    fn library_from_data(dev: u64, @ptr data: [u8], len: u64, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl_library_from_data"
+    fn library_from_source(dev: u64, @ptr src: [u8], len: u64, lang_version: u32, math_mode: i32, round_to_zero: i32, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl_library_from_source"
+    fn compiler_library_from_source(compiler: u64, name: std.ffi.CStr, @ptr src: [u8], len: u64, lang_version: u32, math_mode: i32, round_to_zero: i32, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_compiler_library_from_source"
+    fn library_new_function(lib: u64, name: std.ffi.CStr) -> u64 = "aspf_mtl_library_new_function"
+    fn function_type(func: u64) -> u32 = "aspf_mtl_function_type"
+    fn runtime_supports_msl41() -> i32 = "aspf_mtl_runtime_supports_msl41"
+    fn supports_rtz_fp_conversion() -> i32 = "aspf_mtl_supports_rtz_fp_conversion"
+
+    // MTLBuffer, MTLTexture & MTLFence
+    fn buffer_new(dev: u64, len: u64, options: u32, label: std.ffi.CStr) -> u64 = "aspf_mtl_buffer_new"
+    fn buffer_new_with_bytes(dev: u64, @ptr bytes: [u8], len: u64, options: u32, label: std.ffi.CStr) -> u64 = "aspf_mtl_buffer_new_with_bytes"
+    fn buffer_contents(buf: u64) -> u64 = "aspf_mtl_buffer_contents"
+    fn buffer_gpu_address(buf: u64) -> u64 = "aspf_mtl_buffer_gpu_address"
+    fn buffer_length(buf: u64) -> u64 = "aspf_mtl_buffer_length"
+    fn buffer_write(buf: u64, offset: u64, @ptr src: [u8], len: u64) -> i32 = "aspf_mtl_buffer_write"
+    fn buffer_read(buf: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "aspf_mtl_buffer_read"
+
+    fn texture_new(dev: u64, desc: TextureDesc, label: std.ffi.CStr) -> u64 = "aspf_mtl_texture_new"
+    fn texture_gpu_resource_id(tex: u64) -> u64 = "aspf_mtl_texture_gpu_resource_id"
+    fn texture_replace_region(tex: u64, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32, mip: u32, slice: u32, @ptr bytes: [u8], bpr: u64, bpi: u64) = "aspf_mtl_texture_replace_region"
+    fn texture_get_bytes(tex: u64, @ptr mut dst: [u8], bpr: u64, bpi: u64, x: u32, y: u32, w: u32, h: u32, mip: u32, slice: u32) = "aspf_mtl_texture_get_bytes"
+    fn supports_tex_view_min_lod() -> i32 = "aspf_mtl_supports_tex_view_min_lod"
+    fn supports_compute_scheduling() -> u32 = "aspf_mtl_supports_compute_scheduling"
+    fn texture_new_view(tex: u64, pixel_format: u32, tex_type: u32, level_loc: u32, level_len: u32, slice_loc: u32, slice_len: u32, swizzle: u32, min_lod: f32) -> u64 = "aspf_mtl_texture_new_view"
+    fn fence_new(dev: u64) -> u64 = "aspf_mtl_fence_new"
+
+    // MTLSamplerState & MTL4ArgumentTable
+    fn sampler_new(dev: u64, desc: SamplerDesc) -> u64 = "aspf_mtl_sampler_new"
+    fn sampler_gpu_resource_id(smp: u64) -> u64 = "aspf_mtl_sampler_gpu_resource_id"
+    fn arg_table_new(dev: u64, max_bufs: u32, max_texs: u32, max_smps: u32, init_bindings: i32, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_arg_table_new"
+    fn arg_table_set_address(tbl: u64, gpu_addr: u64, idx: u32) = "aspf_mtl4_arg_table_set_address"
+    fn arg_table_set_texture(tbl: u64, res_id: u64, idx: u32) = "aspf_mtl4_arg_table_set_texture"
+    fn arg_table_set_sampler(tbl: u64, res_id: u64, idx: u32) = "aspf_mtl4_arg_table_set_sampler"
+
+    // MTL4 Render / Compute Pipelines & Encoders
+    fn render_pso_new(
+        compiler: u64, archive: u64, serializer: u64,
+        vs_lib: u64, vs_name: std.ffi.CStr, fs_lib: u64, fs_name: std.ffi.CStr,
+        @ptr attrs: Option<[VertexAttrDesc]>, attr_count: u32,
+        @ptr layouts: Option<[VertexLayoutDesc]>, layout_count: u32,
+        @ptr colors: Option<[ColorAttachmentDesc]>, color_count: u32,
+        depth_format: u32, topology_class: u32, sample_count: u32,
+        label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32
+    ) -> u64 = "aspf_mtl4_render_pso_new"
+    fn compute_pso_new(
+        compiler: u64, archive: u64, serializer: u64,
+        lib: u64, fn_name: std.ffi.CStr,
+        contention_relief: i32, forward_progress: i32, persistent_kernel: i32,
+        label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32
+    ) -> u64 = "aspf_mtl4_compute_pso_new"
+    fn compute_pso_max_threads_per_tg(pso: u64) -> u64 = "aspf_mtl_compute_pso_max_threads_per_tg"
+    fn compute_pso_thread_execution_width(pso: u64) -> u64 = "aspf_mtl_compute_pso_thread_execution_width"
+    fn compute_pso_static_tg_mem_len(pso: u64) -> u64 = "aspf_mtl_compute_pso_static_tg_mem_len"
+
+    fn render_enc_begin(cb: u64, @ptr colors: Option<[RenderPassColorDesc]>, count: u32) -> u64 = "aspf_mtl4_render_enc_begin"
+    fn render_enc_set_pso(enc: u64, pso: u64) = "aspf_mtl4_render_enc_set_pso"
+    fn render_enc_set_arg_table(enc: u64, tbl: u64, stages: u32) = "aspf_mtl4_render_enc_set_arg_table"
+    fn render_enc_set_viewport(enc: u64, x: f64, y: f64, w: f64, h: f64, znear: f64, zfar: f64) = "aspf_mtl4_render_enc_set_viewport"
+    fn render_enc_set_scissor(enc: u64, x: u32, y: u32, w: u32, h: u32) = "aspf_mtl4_render_enc_set_scissor"
+    fn render_enc_set_cull_winding(enc: u64, cull_mode: u32, winding: u32) = "aspf_mtl4_render_enc_set_cull_winding"
+    fn render_enc_draw(enc: u64, prim_type: u32, vstart: u32, vcount: u32) = "aspf_mtl4_render_enc_draw"
+    fn render_enc_draw_indexed(enc: u64, prim_type: u32, idx_count: u32, idx_type: u32, idx_gpu_addr: u64, idx_len: u64) = "aspf_mtl4_render_enc_draw_indexed"
+
+    fn enc_end(enc: u64) = "aspf_mtl4_enc_end"
+    fn enc_barrier_after_queue_stages(enc: u64, after_stages: u64, before_stages: u64, visibility: u32) = "aspf_mtl4_enc_barrier_after_queue_stages"
+    fn enc_barrier_after_stages(enc: u64, after_stages: u64, before_queue_stages: u64, visibility: u32) = "aspf_mtl4_enc_barrier_after_stages"
+    fn enc_barrier_after_encoder_stages(enc: u64, after_stages: u64, before_stages: u64, visibility: u32) = "aspf_mtl4_enc_barrier_after_encoder_stages"
+    fn enc_update_fence(enc: u64, fence: u64, after_stages: u64) = "aspf_mtl4_enc_update_fence"
+    fn enc_wait_fence(enc: u64, fence: u64, before_stages: u64) = "aspf_mtl4_enc_wait_fence"
+
+    fn compute_enc_begin(cb: u64) -> u64 = "aspf_mtl4_compute_enc_begin"
+    fn compute_enc_set_pso(enc: u64, pso: u64) = "aspf_mtl4_compute_enc_set_pso"
+    fn compute_enc_set_arg_table(enc: u64, tbl: u64) = "aspf_mtl4_compute_enc_set_arg_table"
+    fn compute_enc_set_tg_mem(enc: u64, len: u32, idx: u32) = "aspf_mtl4_compute_enc_set_tg_mem"
+    fn compute_enc_dispatch(enc: u64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) = "aspf_mtl4_compute_enc_dispatch"
+    fn compute_enc_dispatch_threads(enc: u64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) = "aspf_mtl4_compute_enc_dispatch_threads"
+
+    // CAMetalLayer & MTLCaptureManager
+    fn layer_new() -> u64 = "aspf_mtl_layer_new"
+    fn layer_attach_view(layer: u64, view: u64) -> i32 = "aspf_mtl_layer_attach_view"
+    fn layer_configure(layer: u64, dev: u64, pixel_format: u32, width: f64, height: f64, framebuffer_only: i32, max_drawables: u32, display_sync: i32) -> i32 = "aspf_mtl_layer_configure"
+    fn layer_next_drawable(layer: u64) -> u64 = "aspf_mtl_layer_next_drawable"
+    fn layer_residency_set(layer: u64) -> u64 = "aspf_mtl_layer_residency_set"
+    fn drawable_texture(drawable: u64) -> u64 = "aspf_mtl_drawable_texture"
+    fn drawable_present(drawable: u64) = "aspf_mtl_drawable_present"
+
+    fn capture_supports_trace() -> i32 = "aspf_mtl_capture_supports_trace"
+    fn capture_start(dev: u64, path: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> i32 = "aspf_mtl_capture_start"
+    fn capture_stop() = "aspf_mtl_capture_stop"
+    fn capture_is_capturing() -> i32 = "aspf_mtl_capture_is_capturing"
+
+    // MTL4FXSpatialScaler
+    fn fx_supports_spatial(dev: u64) -> i32 = "aspf_mtl4fx_supports_spatial"
+    fn fx_spatial_new(dev: u64, compiler: u64, in_w: u32, in_h: u32, out_w: u32, out_h: u32, color_fmt: u32, out_fmt: u32, color_mode: u32) -> u64 = "aspf_mtl4fx_spatial_new"
+    fn fx_spatial_encode(scaler: u64, cb: u64, color_tex: u64, out_tex: u64, content_w: u32, content_h: u32, fence: u64) = "aspf_mtl4fx_spatial_encode"
+}

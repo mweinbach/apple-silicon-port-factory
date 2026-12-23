@@ -1,0 +1,490 @@
+namespace port_metal4
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+test "default device telemetry and autorelease pool" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let dev_name = dev.name()
+        assert !dev_name.is_empty()
+        let reg_id = dev.registry_id()
+        assert reg_id != 0
+        assert dev.has_unified_memory()
+        assert dev.recommended_working_set() > 0
+        assert dev.max_buffer_length() > 0
+        assert dev.max_threadgroup_memory_length() > 0
+        let max_tg = dev.max_threads_per_threadgroup()
+        assert max_tg.x > 0 && max_tg.y > 0 && max_tg.z > 0
+        assert dev.supports_family(GPU_FAMILY_APPLE7)
+        assert dev.supports_metal4()
+        assert dev.supports_sample_count(1)
+        let _rog = dev.supports_raster_order_groups()
+        let _psp = dev.supports_prog_sample_pos()
+        let _sv = dev.is_shader_validation_active()
+
+        let cores = gpu_core_count(reg_id)
+        assert cores > 0
+        assert physical_memory() > 0
+        let thermal = thermal_state()
+        assert thermal >= 0 && thermal <= 3
+        let vm = vm_snapshot()?
+        assert vm.phys_footprint > 0
+        assert vm.resident > 0
+        let _headroom = available_headroom()
+        release_malloc_pressure()
+        let ver = os_version()
+        assert ver.x >= 26
+
+        // Null handle safety
+        release(MtlHandle.null())
+        assert retain(MtlHandle.null()).is_null()
+        pool_pop(AutoreleasePool { raw: 0 })
+    }
+}
+
+test "buffer retain release bounds and cpu roundtrip" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        let buf = Buffer.new(dev, 64, opts, "smoke-buf")?
+        assert buf.length() == 64
+        assert buf.contents() != 0
+        assert buf.gpu_address() != 0
+        assert allocation_size(buf.handle()) >= 64
+
+        // Retain extra reference, drop original, verify handle remains live.
+        let extra = retain(buf.handle())
+        release(buf.handle())
+        let buf2 = Buffer.from_handle(extra)
+        defer release(buf2.handle())
+
+        let payload: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD]
+        buf2.write(8, payload)?
+        let out: [u8; 8] = [0; 8]
+        buf2.read(8, mut out)?
+        for i in 0u64..8u64 {
+            assert out[i] == payload[i]
+        }
+
+        // Empty write/read at end is valid; past end fails with OutOfBounds.
+        buf2.write(64, [])?
+        let empty: [u8; 0] = []
+        buf2.read(64, mut empty)?
+        assert (try buf2.write(60, payload)).is_err()
+        assert (try buf2.read(60, mut out)).is_err()
+        assert (try Buffer.new(dev, 0, opts, "")).is_err()
+
+        // new_with_bytes roundtrip
+        let init_buf = Buffer.new_with_bytes(dev, payload, opts, "init-buf")?
+        defer release(init_buf.handle())
+        let out2: [u8; 8] = [0; 8]
+        init_buf.read(0, mut out2)?
+        for i in 0u64..8u64 {
+            assert out2[i] == payload[i]
+        }
+
+        // Private buffer denies CPU contents/write/read honestly.
+        let priv_buf = Buffer.new(dev, 64, RESOURCE_STORAGE_PRIVATE, "priv-buf")?
+        defer release(priv_buf.handle())
+        assert priv_buf.contents() == 0
+        assert (try priv_buf.write(0, payload)).is_err()
+        assert (try priv_buf.read(0, mut out)).is_err()
+    }
+}
+
+test "residency set add batch commit request end remove" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let res = ResidencySet.new(dev, 8, "smoke-res")?
+        defer release(res.handle())
+
+        let b1 = Buffer.new(dev, 256, RESOURCE_STORAGE_SHARED, "r1")?
+        defer release(b1.handle())
+        let b2 = Buffer.new(dev, 256, RESOURCE_STORAGE_SHARED, "r2")?
+        defer release(b2.handle())
+
+        res.add(b1.handle())
+        res.add_batch([b2.handle()])
+        res.commit()
+        assert res.contains(b1.handle())
+        assert res.contains(b2.handle())
+        assert res.count() == 2
+
+        res.request_residency()
+        res.end_residency()
+
+        res.remove_batch([b1.handle(), b2.handle()])
+        res.commit()
+        assert !res.contains(b1.handle())
+        assert !res.contains(b2.handle())
+        assert res.count() == 0
+    }
+}
+
+test "semaphore and shared event pure c atomic listener" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let sem = Semaphore.create(0)?
+        defer sem.release()
+        assert sem.wait_ns(1_000_000)? == .TimedOut
+        let _woke = sem.signal()
+        assert sem.wait_ns(1_000_000_000)? == .Signaled
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let ev = SharedEvent.new(dev)?
+        defer release(ev.handle())
+        assert ev.signaled_value() == 0
+        assert ev.wait_ms(1, 2)? == .TimedOut
+
+        let listener = SharedEventListener.new("port.metal4.test.listener", true)?
+        defer release(listener.handle())
+
+        let completed = AtomicSlot.new(0)?
+        defer completed.free()
+        let epoch = AtomicSlot.new(10)?
+        defer epoch.free()
+        let armed = AtomicSlot.new(5)?
+        defer armed.free()
+
+        ev.notify_atomic(listener, 5, completed, epoch, armed, sem)
+        ev.set_signaled_value(7)
+        assert ev.signaled_value() == 7
+        assert sem.wait_ns(5_000_000_000)? == .Signaled
+
+        // Callback runs purely in C (no Blood re-entry). Metal passes the registered
+        // `atValue` threshold (5) to the block while `ev.signaled_value()` is 7.
+        assert completed.load() == 5
+        assert epoch.load() == 11
+        assert armed.load() == 0
+        assert ev.wait_ms(7, 100)? == .Signaled
+    }
+}
+
+test "metal4 compute dispatch writes 42 and empty commit feedback" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        let buf = Buffer.new(dev, 64, opts, "compute-out")?
+        defer release(buf.handle())
+        let zeros: [u8; 16] = [0; 16]
+        buf.write(0, zeros)?
+
+        let res = ResidencySet.new(dev, 4, "compute-res")?
+        defer release(res.handle())
+        res.add(buf.handle())
+        res.commit()
+
+        let queue = CommandQueue.new(dev)?
+        defer release(queue.handle())
+        queue.add_residency(res)
+        defer queue.remove_residency(res)
+
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+
+        // 1. Empty command buffer commit with inflight atomic + semaphore feedback.
+        let inflight = AtomicSlot.new(0)?
+        defer inflight.free()
+        let _prev = inflight.fetch_add(1)
+        let done_sem = Semaphore.create(0)?
+        defer done_sem.release()
+        cb.begin(alloc)
+        cb.end()
+        queue.commit([cb], inflight, done_sem)
+        assert done_sem.wait_ns(5_000_000_000)? == .Signaled
+        assert inflight.load() == 0
+        alloc.reset()
+
+        // 2. Compile MSL compute kernel (+ [[visible]] function) and dispatch writing 42 + 0x12345678.
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\n[[visible]] float id_fn(float x) { return x; }\nkernel void write_answer(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {\n    if (tid == 0) { out[0] = 42u; out[1] = 0x12345678u; }\n}\n"
+        let lib = Library.from_source(dev, msl, LANG_VERSION_DEFAULT, MATH_MODE_SAFE, false)?
+        defer release(lib.handle())
+        let fn_h = lib.new_function("write_answer")?
+        defer release(fn_h.handle())
+        assert fn_h.function_type() == FUNCTION_TYPE_KERNEL
+
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+        let bfn = BinaryFunction.new(compiler, Archive.null(), lib, "id_fn", "id_fn_bin", BINARY_FN_NONE)?
+        defer release(bfn.handle())
+        assert !bfn.is_null()
+        // Note: AGXG15XFamilyBinaryFunction on macOS 27.3 reports functionType == 0;
+        // verify the query succeeds without fabricating a value.
+        let bfn_ty = bfn.function_type()
+        assert bfn_ty == 0 || bfn_ty == FUNCTION_TYPE_VISIBLE
+
+        let pso = ComputePipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            lib, "write_answer",
+            CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_UNSET, false,
+            "write_answer_pso"
+        )?
+        defer release(pso.handle())
+        assert pso.max_threads_per_threadgroup() > 0
+        assert pso.thread_execution_width() == 32
+        let _tg_mem = pso.static_threadgroup_memory_length()
+
+        let tbl = ArgumentTable.new(dev, 1, 0, 0, true)?
+        defer release(tbl.handle())
+        tbl.set_address(buf.gpu_address(), 0)
+
+        let fence = Fence.new(dev)?
+        defer release(fence.handle())
+
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let enc = cb.compute_encoder()?
+        enc.set_pso(pso)
+        enc.set_arg_table(tbl)
+        enc.dispatch_threadgroups(1, 1, 1, 1, 1, 1)
+        encoder_barrier_after_encoder_stages(enc.handle(), STAGE_DISPATCH, STAGE_DISPATCH, VISIBILITY_DEVICE)
+        encoder_update_fence(enc.handle(), fence, STAGE_DISPATCH)
+        enc.end()
+        release(enc.handle())
+        cb.end()
+
+        queue.commit_sync([cb])?
+
+        let readback: [u8; 8] = [0; 8]
+        buf.read(0, mut readback)?
+        assert read_u32_le(readback, 0) == 42
+        assert read_u32_le(readback, 4) == 0x1234_5678
+
+        // GPU signal/wait event roundtrip on MTL4CommandQueue.
+        let ev = SharedEvent.new(dev)?
+        defer release(ev.handle())
+        queue.signal_event(ev, 1)
+        assert ev.wait_ms(1, 5000)? == .Signaled
+
+        // Invalid MSL and mismatched persistent+Weak scheduling fail honestly.
+        assert (try Library.from_source(dev, "this is not valid msl {{{", 0, MATH_MODE_SAFE, false)).is_err()
+        assert (try ComputePipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            lib, "write_answer",
+            CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_WEAK, true,
+            "bad-sched"
+        )).is_err()
+
+        // Invalid metallib bytes fail honestly.
+        let junk: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        assert (try Library.from_data(dev, junk)).is_err()
+
+        // Check Metal 4.1 runtime selector probes and valid scheduling / RTZ paths if supported.
+        let _msl41 = runtime_supports_msl41()
+        if supports_rtz_fp_conversion() {
+            let rtz_lib = Library.from_source(dev, "#include <metal_stdlib>\nkernel void rtz_k() {}\n", LANG_VERSION_4_1, MATH_MODE_SAFE, true)?
+            release(rtz_lib.handle())
+        }
+        let _min_lod = supports_tex_view_min_lod()
+        let sched_caps = supports_compute_scheduling()
+        let all_sched = SCHED_CAP_FORWARD_PROGRESS | SCHED_CAP_CONTENTION_RELIEF | SCHED_CAP_PERSISTENT_KERNEL
+        if (sched_caps & all_sched) == all_sched {
+            let pso_m41 = ComputePipeline.new(
+                compiler, Archive.null(), PipelineSerializer.null(),
+                lib, "write_answer",
+                CONTENTION_RELIEF_AUTOMATIC, FORWARD_PROGRESS_AUTOMATIC, false,
+                "write_answer_m41"
+            )?
+            release(pso_m41.handle())
+        }
+    }
+}
+
+test "texture sampler view render clear layer capture and metalfx" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let usage = TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_PIXEL_FORMAT_VIEW
+        let desc = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, usage)
+        let tex = Texture.new(dev, desc, "smoke-tex")?
+        defer release(tex.handle())
+        assert tex.gpu_resource_id() != 0
+
+        let px: [u8; 64] = [0; 64]
+        px[0] = 0x10
+        px[1] = 0x20
+        px[2] = 0x30
+        px[3] = 0xFF
+        tex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, px, 16, 0)
+        let out: [u8; 64] = [0; 64]
+        tex.get_bytes(mut out, 16, 0, 0, 0, 4, 4, 0, 0)
+        assert out[0] == 0x10 && out[1] == 0x20 && out[2] == 0x30 && out[3] == 0xFF
+
+        let view = tex.new_view(PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_TYPE_2D, 0, 1, 0, 1, SWIZZLE_IDENTITY, -1.0f32)?
+        defer release(view.handle())
+        assert view.gpu_resource_id() != 0
+
+        let smp_desc = SamplerDesc {
+            min_filter: SAMPLER_FILTER_LINEAR
+            mag_filter: SAMPLER_FILTER_LINEAR
+            mip_filter: SAMPLER_MIP_NOT_MIPMAPPED
+            s_addr: SAMPLER_ADDR_CLAMP_TO_EDGE
+            t_addr: SAMPLER_ADDR_CLAMP_TO_EDGE
+            r_addr: SAMPLER_ADDR_CLAMP_TO_EDGE
+            support_arg_buffers: 1
+        }
+        let smp = SamplerState.new(dev, smp_desc)?
+        defer release(smp.handle())
+        assert smp.gpu_resource_id() != 0
+
+        let tbl = ArgumentTable.new(dev, 0, 1, 1, true)?
+        defer release(tbl.handle())
+        tbl.set_texture(view.gpu_resource_id(), 0)
+        tbl.set_sampler(smp.gpu_resource_id(), 0)
+
+        // Render pass clear + simple render pipeline compile & draw.
+        let rmsl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_main(uint vid [[vertex_id]]) {\n    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n    return float4(pos[vid], 0.0, 1.0);\n}\nfragment float4 fs_main() { return float4(0.0, 1.0, 0.0, 1.0); }\n"
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+        let rlib = compiler.library_from_source("smoke-render", rmsl, LANG_VERSION_DEFAULT, MATH_MODE_SAFE, false)?
+        defer release(rlib.handle())
+        let rpso = RenderPipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            rlib, "vs_main", rlib, "fs_main",
+            [], [], [ColorAttachmentDesc.opaque(PIXEL_FORMAT_RGBA8_UNORM)],
+            0, TOPOLOGY_TRIANGLE, 1, "smoke-rpso"
+        )?
+        defer release(rpso.handle())
+
+        let res = ResidencySet.new(dev, 4, "render-res")?
+        defer release(res.handle())
+        res.add(tex.handle())
+        res.commit()
+
+        let queue = CommandQueue.new(dev)?
+        defer release(queue.handle())
+        queue.add_residency(res)
+        defer queue.remove_residency(res)
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+
+        cb.begin(alloc)
+        let rp = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 1.0, 0.0, 0.0, 1.0)])?
+        rp.set_pso(rpso)
+        rp.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        rp.set_scissor(0, 0, 4, 4)
+        rp.set_cull_winding(CULL_NONE, WINDING_CLOCKWISE)
+        rp.draw(PRIMITIVE_TRIANGLE, 0, 3)
+        rp.end()
+        release(rp.handle())
+        cb.end()
+        queue.commit_sync([cb])?
+
+        let rendered: [u8; 64] = [0; 64]
+        tex.get_bytes(mut rendered, 16, 0, 0, 0, 4, 4, 0, 0)
+        // Fullscreen triangle outputs solid green (0, 255, 0, 255).
+        assert rendered[0] == 0 && rendered[1] == 255 && rendered[2] == 0 && rendered[3] == 255
+
+        // CAMetalLayer create & configure (invalid max_drawables fails honestly).
+        let layer = MetalLayer.new()?
+        defer release(layer.handle())
+        layer.configure(dev, PIXEL_FORMAT_BGRA8_UNORM, 64.0, 64.0, true, 3, 0)?
+        assert (try layer.configure(dev, PIXEL_FORMAT_BGRA8_UNORM, 64.0, 64.0, true, 5, 0)).is_err()
+        assert (try layer.attach_view(MtlHandle.null())).is_err()
+
+        // MTLCaptureManager state query.
+        assert !capture_is_capturing()
+        let _trace_ok = capture_supports_trace()
+
+        // MTL4FXSpatialScaler availability + creation if supported.
+        if supports_spatial_scaler(dev) {
+            let scaler = SpatialScaler.new(dev, compiler, 64, 64, 128, 128, PIXEL_FORMAT_RGBA8_UNORM, PIXEL_FORMAT_RGBA8_UNORM, FX_COLOR_PERCEPTUAL)?
+            release(scaler.handle())
+        }
+    }
+}
+
+test "pipeline serializer writes archive and archive reloads pso" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("port_metal4_arc_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Metal4Ffi } {
+            let pool = pool_push()
+            defer pool_pop(pool)
+
+            let dev = create_default_device()?
+            defer release(dev.handle())
+
+            let ser = PipelineSerializer.new(dev, SERIALIZER_CAPTURE_BINARIES)?
+            defer release(ser.handle())
+
+            let compiler = Compiler.new_with_serializer(dev, ser, "arc-compiler")?
+            defer release(compiler.handle())
+
+            let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void noop_k() {}\n"
+            let lib = Library.from_source(dev, msl, LANG_VERSION_DEFAULT, MATH_MODE_SAFE, false)?
+            defer release(lib.handle())
+
+            let pso = ComputePipeline.new(
+                compiler, Archive.null(), ser,
+                lib, "noop_k",
+                CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_UNSET, false,
+                "noop-pso"
+            )?
+            release(pso.handle())
+
+            let arc_path = std.path.join(tmp.path(), "cache.mtlarc")
+            ser.write_to_path(arc_path)?
+
+            let arc = Archive.open(dev, arc_path)?
+            defer release(arc.handle())
+            let pso2 = ComputePipeline.new(
+                Compiler.null(), arc, PipelineSerializer.null(),
+                lib, "noop_k",
+                CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_UNSET, false,
+                "noop-pso"
+            )?
+            release(pso2.handle())
+
+            // Passing a serializer not attached to the compiler fails honestly.
+            let plain_comp = Compiler.new(dev)?
+            defer release(plain_comp.handle())
+            assert (try ComputePipeline.new(
+                plain_comp, Archive.null(), ser,
+                lib, "noop_k",
+                CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_UNSET, false,
+                "mismatched-ser"
+            )).is_err()
+
+            // Opening a missing archive fails honestly.
+            assert (try Archive.open(dev, std.path.join(tmp.path(), "missing.mtlarc"))).is_err()
+        }
+    }
+}
