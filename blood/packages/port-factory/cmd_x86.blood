@@ -1,0 +1,428 @@
+/// Offline ARM64 AOT prewarming (`aot-prewarm`) backed by `x86_aot_cache` and
+/// 4-tier x86-64 differential verification (`verify-x86`) backed by `x86_verify`.
+namespace port_factory
+
+priv const MAX_X86_PE_BYTES: u64 = 512u64 << 20
+priv const DEFAULT_VERIFY_SEED: u64 = 0x5EED_CAFE_0000_0001u64
+priv const DEFAULT_VERIFY_PE_MAX_BLOCKS: u64 = 4096u64
+priv const MAX_VERIFY_PE_JSON_BLOCKS: u64 = 256u64
+
+priv fn map_aot_cache(e: x86_aot_cache.AotCacheError) -> CmdError {
+    match e {
+        .NotFound { .. }
+        | .NoCacheDir
+        | .PathTraversal { .. }
+        | .SymlinkRejected { .. }
+        | .NotRegularFile { .. }
+        | .NotDirectory { .. }
+        | .InvalidOptions { .. } => usage_error(e.message())
+        _ => runtime_error(e.message())
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { CmdError } {
+    if std.path.parent_view(path) is .Some(pv) && !pv.is_empty() && pv != "." && pv != "/" {
+        let dir = pv.to_owned()
+        if !port_manifest.is_directory(dir) {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                e => fail runtime_error("creating directory $dir: ${factory_doctor.io_kind_str(e.kind)}")
+            }
+        }
+    }
+}
+
+priv fn write_output_file_nofollow(dest: str, bytes: [u8]) needs { std.sys.Fs } fails { CmdError } {
+    match factory_doctor.lstat_kind(dest) {
+        .Some(.Symlink) => fail usage_error("refusing to overwrite symlink: $dest")
+        .Some(.Dir) => fail usage_error("output path is a directory: $dest")
+        _ => {}
+    }
+    ensure_parent_dir(dest)?
+    try {
+        shader_cache.write_atomic(dest, bytes)?
+    } catch {
+        e => fail runtime_error("writing $dest: ${e.message()}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// aot-prewarm <PE_FILE> [--out FILE.aot | --aot-dir DIR | --dry-run]
+//             [--max-blocks N] [--max-depth N] [--name NAME] [--no-schedule] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct AotPrewarmArgs {
+    pe_path: str
+    out_path: Option<str>
+    aot_dir: Option<str>
+    dry_run: bool
+    max_blocks: Option<u64>
+    max_depth: Option<u32>
+    module_name: Option<str>
+    no_schedule: bool
+}
+
+priv fn cmd_aot_prewarm(
+    opts: GlobalOptions,
+    a: AotPrewarmArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let resolved_pe = resolve_cli_read_path(a.pe_path)
+    match factory_doctor.lstat_kind(resolved_pe) {
+        .None => fail usage_error("aot-prewarm: PE file not found: ${a.pe_path}")
+        .Some(.Symlink) => fail usage_error("aot-prewarm: refusing to follow symlink: ${a.pe_path}")
+        .Some(.File) => {}
+        .Some(_) => fail usage_error("aot-prewarm: expected regular PE file: ${a.pe_path}")
+    }
+    let pe_bytes = try {
+        shader_cache.read_regular_bytes(resolved_pe, MAX_X86_PE_BYTES)?
+    } catch {
+        e => fail runtime_error("reading ${a.pe_path}: ${e.message()}")
+    }
+
+    let mod_name = a.module_name.clone() ?? base_file_name(a.pe_path)
+    let pre_opts = x86_aot_cache.PrewarmOptions.default()
+    if a.max_blocks is .Some(mb) { pre_opts.max_blocks = mb }
+    if a.max_depth is .Some(md) { pre_opts.max_closure_depth = md }
+    if a.no_schedule { pre_opts.schedule_layout = false }
+
+    let no_roots: [u64; 0] = []
+    let res = try {
+        x86_aot_cache.prewarm_pe_bytes(
+            mod_name,
+            pe_bytes.view_of(),
+            .File,
+            .None,
+            no_roots,
+            pre_opts,
+        )?
+    } catch {
+        e => fail map_aot_cache(e)
+    }
+
+    let output_path: Option<str> = .None
+    let written = false
+    if !a.dry_run {
+        match a.out_path {
+            .Some(dest) => {
+                write_output_file_nofollow(dest, res.bytes.view_of())?
+                output_path = .Some(dest.clone())
+                written = true
+            }
+            .None => {
+                let store = match a.aot_dir {
+                    .Some(dir) => try { x86_aot_cache.AotStore.new(dir)? } catch { e => fail map_aot_cache(e) }
+                    .None => try { x86_aot_cache.AotStore.from_env()? } catch { e => fail map_aot_cache(e) }
+                }
+                let saved = try { store.save_prewarmed(res)? } catch { e => fail map_aot_cache(e) }
+                output_path = .Some(move saved)
+                written = true
+            }
+        }
+    }
+
+    let st = res.stats
+    let key_id = x86_aot_cache.key_id_hex(res.key)
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(24)
+        o.str("pe_path", a.pe_path)
+        o.str("module_name", res.name)
+        o.str("key_id", key_id)
+        o.u64("format_version", x86_aot_cache.EMITTED_VERSION.to_u64())
+        o.bool("written", written)
+        o.opt_str("output_path", output_path)
+        o.u64("aot_bytes", res.bytes.len())
+        o.u64("roots_discovered", st.roots_discovered)
+        o.u64("roots_entry", st.roots_entry)
+        o.u64("roots_export", st.roots_export)
+        o.u64("roots_pdata", st.roots_pdata)
+        o.u64("roots_tls", st.roots_tls)
+        o.u64("pdata_functions", st.pdata_functions)
+        o.u64("blocks_visited", st.blocks_visited)
+        o.u64("blocks_compiled", st.blocks_compiled)
+        o.u64("blocks_skipped", st.blocks_skipped)
+        o.u64("skipped_decode", st.skipped_decode)
+        o.u64("skipped_bailout", st.skipped_bailout)
+        o.u64("skipped_out_of_range", st.skipped_out_of_range)
+        o.u64("skipped_other", st.skipped_other)
+        o.u64("insns_compiled", st.insns_compiled)
+        o.u64("guest_bytes_compiled", st.guest_bytes_compiled)
+        o.u64("host_code_words", st.host_code_words)
+        o.u64("links_emitted", st.links_emitted)
+        o.u64("scheduled_edges", st.scheduled_edges)
+        o.u64("stub_banks", st.stub_banks)
+        o.bool("truncated_by_limit", st.truncated_by_limit)
+        o.u64("skipped_records_retained", res.skipped.len())
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("aot-prewarm", o.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== AOT Prewarm: ${res.name} (key=$key_id, v${x86_aot_cache.EMITTED_VERSION}) ===")
+    match output_path {
+        .Some(p) => b.push_line("  Output              : $p (${res.bytes.len()} bytes)")
+        .None => b.push_line("  Output              : (dry-run; ${res.bytes.len()} bytes encoded, not written)")
+    }
+    b.push_line("  Roots discovered    : ${st.roots_discovered} (entry=${st.roots_entry}, export=${st.roots_export}, pdata=${st.roots_pdata}, tls=${st.roots_tls})")
+    b.push_line("  Blocks              : visited=${st.blocks_visited}, compiled=${st.blocks_compiled}, skipped=${st.blocks_skipped} (decode=${st.skipped_decode}, bailout=${st.skipped_bailout}, out_of_range=${st.skipped_out_of_range}, other=${st.skipped_other})")
+    b.push_line("  Instructions        : compiled=${st.insns_compiled} (${st.guest_bytes_compiled} guest bytes -> ${st.host_code_words} ARM64 words)")
+    b.push_line("  Layout              : links=${st.links_emitted}, scheduled_edges=${st.scheduled_edges}, stub_banks=${st.stub_banks}, truncated_by_limit=${st.truncated_by_limit}")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// verify-x86 [--corpus] [--fuzz N] [--seed U64] [--tier 1|2|3|4|all]
+//            [--no-chaining] [<PE_PATH> [--max-blocks N] [--strict]] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct VerifyX86Args {
+    corpus: bool
+    fuzz_count: Option<u64>
+    seed: Option<u64>
+    tier: Option<str>
+    no_chaining: bool
+    pe_path: Option<str>
+    max_blocks: u64
+    strict: bool
+}
+
+priv fn run_verify_pe_mode(
+    opts: GlobalOptions,
+    a: VerifyX86Args,
+    pe_path: str,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    if a.tier is .Some(t) {
+        let tl = port_manifest.to_ascii_lower(t)
+        if tl != "1" && tl != "tier1" && tl != "all" {
+            fail usage_error("verify-x86: PE mode performs non-executing Tier 1 decode + JIT compile-eligibility audit only (cannot run live tier '$t' on untrusted PE code)")
+        }
+    }
+    let resolved = resolve_cli_read_path(pe_path)
+    match factory_doctor.lstat_kind(resolved) {
+        .None => fail usage_error("verify-x86: PE file not found: $pe_path")
+        .Some(.Symlink) => fail usage_error("verify-x86: refusing to follow symlink: $pe_path")
+        .Some(.File) => {}
+        .Some(_) => fail usage_error("verify-x86: expected regular PE file: $pe_path")
+    }
+    let pe_bytes = try {
+        shader_cache.read_regular_bytes(resolved, MAX_X86_PE_BYTES)?
+    } catch {
+        e => fail runtime_error("reading $pe_path: ${e.message()}")
+    }
+    let rep = try {
+        x86_verify.verify_pe_blocks(pe_bytes.view_of(), a.max_blocks)?
+    } catch {
+        e => fail runtime_error("verify-x86: parsing PE $pe_path: ${e.to_string()}")
+    }
+
+    let errors: u64 = if a.strict { rep.blocks_decode_failed } else { 0u64 }
+    let clean = errors == 0u64
+    let code = if clean {
+        factory_json.exit_codes.OK
+    } else {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    }
+    let err_msg: Option<str> = if clean {
+        .None
+    } else {
+        .Some("verify-x86: ${rep.blocks_decode_failed} sampled PE block(s) failed to decode (--strict)")
+    }
+
+    if opts.json {
+        let show = if rep.blocks.len() < MAX_VERIFY_PE_JSON_BLOCKS {
+            rep.blocks.len()
+        } else {
+            MAX_VERIFY_PE_JSON_BLOCKS
+        }
+        let blocks_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(show)
+        for i in 0u64..show {
+            let blk = rep.blocks[i]
+            let bo = factory_json.JsonObj.with_capacity(7)
+            bo.str("rva", factory_json.fmt_hex_prefixed(blk.rva.to_u64(), 8))
+            bo.str("va", factory_json.fmt_hex_prefixed(blk.va, 16))
+            bo.u64("bytes_decoded", blk.bytes_decoded.to_u64())
+            bo.u64("insns_decoded", blk.insns_decoded.to_u64())
+            bo.bool("jit_eligible", blk.jit_eligible)
+            bo.u64("jit_insns", blk.jit_insns.to_u64())
+            bo.str("reason", blk.reason)
+            blocks_arr.push(bo.build())
+        }
+        let o = factory_json.JsonObj.with_capacity(17)
+        o.str("mode", "pe-static")
+        o.bool("executed", false)
+        o.str("pe_path", pe_path)
+        o.str("image_base", factory_json.fmt_hex_prefixed(rep.image_base, 16))
+        o.u64("exec_sections", rep.exec_sections)
+        o.u64("blocks_sampled", rep.blocks_sampled)
+        o.u64("blocks_decoded", rep.blocks_decoded)
+        o.u64("blocks_decode_failed", rep.blocks_decode_failed)
+        o.u64("blocks_jit_compiled", rep.blocks_jit_compiled)
+        o.u64("blocks_jit_bailed", rep.blocks_jit_bailed)
+        o.u64("insns_decoded", rep.insns_decoded)
+        o.u64("insns_jit_compiled", rep.insns_jit_compiled)
+        o.u64("diverged", 0u64)
+        o.u64("errors", errors)
+        o.bool("clean", clean)
+        o.bool("blocks_truncated", show < rep.blocks.len())
+        o.val("blocks", .Array { items: blocks_arr })
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("verify-x86", code, o.build(), err_msg),
+            opts.pretty,
+        )
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== verify-x86 PE Static Audit (non-executing): $pe_path ===")
+    b.push_line("  ImageBase      : ${factory_json.fmt_hex_prefixed(rep.image_base, 16)} | exec_sections=${rep.exec_sections}")
+    b.push_line("  Blocks sampled : ${rep.blocks_sampled} (decoded=${rep.blocks_decoded}, decode_failed=${rep.blocks_decode_failed})")
+    b.push_line("  JIT eligible   : ${rep.blocks_jit_compiled} (bailed=${rep.blocks_jit_bailed})")
+    b.push_line("  Instructions   : decoded=${rep.insns_decoded}, jit_compiled=${rep.insns_jit_compiled}")
+    b.push_line("Note: zero untrusted PE guest code was executed.")
+    CliOutput.text(code, b.finish(), "")
+}
+
+priv fn cmd_verify_x86(
+    opts: GlobalOptions,
+    a: VerifyX86Args,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if a.pe_path is .Some(pe_path) {
+        return run_verify_pe_mode(opts, a, pe_path)?
+    }
+
+    let tier_str = port_manifest.to_ascii_lower((a.tier ?? "all").trim())
+    let run_t1 = false
+    let run_t2 = false
+    let run_t3 = false
+    let run_t4 = false
+    match tier_str {
+        "1" | "tier1" => run_t1 = true
+        "2" | "tier2" => run_t2 = true
+        "3" | "tier3" => run_t3 = true
+        "4" | "tier4" => run_t4 = true
+        "all" => {
+            run_t1 = true
+            run_t2 = true
+            run_t3 = true
+            run_t4 = true
+        }
+        _ => fail usage_error("verify-x86: invalid --tier '$tier_str' (expected 1, 2, 3, 4, or all)")
+    }
+
+    let use_corpus = a.corpus || a.fuzz_count.is_none()
+    let use_fuzz = a.fuzz_count.is_some()
+    let mode = if use_corpus && use_fuzz {
+        "corpus+fuzz"
+    } else if use_fuzz {
+        "fuzz"
+    } else {
+        "corpus"
+    }
+
+    let cases: Vec<x86_verify.VerifyCase> = []
+    let corpus_count: u64 = 0u64
+    if use_corpus {
+        let builtin = x86_verify.builtin_corpus()
+        corpus_count = builtin.len()
+        for c in move builtin {
+            cases.push(move c)
+        }
+    }
+    let fuzz_count = a.fuzz_count ?? 0u64
+    let seed_used: Option<u64> = if use_fuzz {
+        let s = a.seed ?? DEFAULT_VERIFY_SEED
+        let fuzzed = x86_verify.generate_fuzz_cases(s, fuzz_count)
+        for c in move fuzzed {
+            cases.push(move c)
+        }
+        .Some(s)
+    } else {
+        .None
+    }
+
+    let needs_jit = run_t2 || run_t3 || run_t4
+    let jit_avail = if needs_jit { x86_verify.jit_available() } else { false }
+    let require_jit = x86_verify.require_jit_from_env()
+
+    let reports: Vec<x86_verify.SuiteReport> = []
+    if run_t1 {
+        reports.push(x86_verify.run_tier1_suite(cases.view_of()))
+    }
+    if run_t2 {
+        reports.push(x86_verify.run_tier2_suite(cases.view_of()))
+    }
+    if run_t3 {
+        reports.push(x86_verify.run_tier3_suite(cases.view_of(), !a.no_chaining))
+    }
+    if run_t4 {
+        reports.push(x86_verify.run_tier4_suite(cases.view_of()))
+    }
+
+    let total: u64 = 0u64
+    let passed: u64 = 0u64
+    let diverged: u64 = 0u64
+    let skipped_unsupported: u64 = 0u64
+    let skipped_no_jit: u64 = 0u64
+    let errors: u64 = 0u64
+    for r in reports {
+        total += r.total()
+        passed += r.passed
+        diverged += r.diverged
+        skipped_unsupported += r.skipped_unsupported
+        skipped_no_jit += r.skipped_no_jit
+        errors += r.errors
+    }
+
+    let jit_gate_failed = require_jit && needs_jit && (!jit_avail || skipped_no_jit > 0u64)
+    let clean = diverged == 0u64 && errors == 0u64 && !jit_gate_failed
+    let code = if clean {
+        factory_json.exit_codes.OK
+    } else {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    }
+    let err_msg: Option<str> = if diverged > 0u64 || errors > 0u64 {
+        .Some("verify-x86 failed: diverged=$diverged, errors=$errors")
+    } else if jit_gate_failed {
+        .Some("verify-x86 failed: X86_VERIFY_REQUIRE_JIT is set but MAP_JIT is unavailable")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let rep_vals: Vec<factory_json.JsonValue> = Vec.with_capacity(reports.len())
+        for r in reports {
+            rep_vals.push(parse_report_json_val(r.format_json())?)
+        }
+        let o = factory_json.JsonObj.with_capacity(16)
+        o.str("mode", mode)
+        o.str("tier", tier_str)
+        o.u64("cases_count", cases.len())
+        o.u64("corpus_count", corpus_count)
+        o.u64("fuzz_count", fuzz_count)
+        match seed_used {
+            .Some(s) => o.str("seed", factory_json.fmt_hex_prefixed(s, 16))
+            .None => o.null("seed")
+        }
+        o.bool("jit_available", jit_avail)
+        o.bool("require_jit", require_jit)
+        o.u64("total", total)
+        o.u64("passed", passed)
+        o.u64("diverged", diverged)
+        o.u64("skipped_unsupported", skipped_unsupported)
+        o.u64("skipped_no_jit", skipped_no_jit)
+        o.u64("errors", errors)
+        o.bool("clean", clean)
+        o.val("reports", .Array { items: rep_vals })
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("verify-x86", code, o.build(), err_msg),
+            opts.pretty,
+        )
+    }
+
+    let b = std.text.Builder.with_capacity(1024)
+    for r in reports {
+        b.push_str(r.format_text())
+    }
+    b.push_line("Summary (mode=$mode, tier=$tier_str): total=$total passed=$passed diverged=$diverged skipped_unsupported=$skipped_unsupported skipped_no_jit=$skipped_no_jit errors=$errors")
+    CliOutput.text(code, b.finish(), "")
+}

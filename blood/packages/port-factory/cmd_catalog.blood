@@ -1,0 +1,1034 @@
+/// Catalog and VFS CLI commands backed by `factory_doctor.vfs` and
+/// `factory_catalogs.{ops_db, win32_db, stub_inventory, game_profiles}`
+/// (`vfs-resolve`, `list`, `explain`, `win32-stats`, `stub-diff`, `game-profiles`).
+namespace port_factory
+
+// ---------------------------------------------------------------------------
+// vfs-resolve [--root DIR] [--app-dir DIR] [--app-win-dir PATH]
+//             [--mount WIN=HOST...] [--user NAME] [WIN_PATH...] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct VfsResolveArgs {
+    root: Option<str>
+    app_dir: Option<str>
+    app_win_dir: Option<str>
+    extra_mounts: Vec<str>
+    user: Option<str>
+    queries: Vec<str>
+}
+
+priv fn map_vfs_err(e: factory_doctor.DoctorError) -> CmdError {
+    match e {
+        .InvalidPath { .. } | .PathTraversal { .. } => usage_error(e.to_string())
+        _ => map_doctor(e)
+    }
+}
+
+priv fn cmd_vfs_resolve(
+    opts: GlobalOptions,
+    a: VfsResolveArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let translator_root = match a.root {
+        .Some(r) => r.clone()
+        .None => factory_doctor.vfs.default_translator_root()
+    }
+    let app_win: Option<str> = match a.app_dir {
+        .Some(_) => .Some(a.app_win_dir.clone() ?? "C:\\Games\\App")
+        .None => a.app_win_dir.clone()
+    }
+    let vfs = match a.user {
+        .Some(u) => try {
+            factory_doctor.vfs.WinFs.with_standard_layout_for_user(translator_root, u, a.app_dir, app_win)?
+        } catch {
+            e => fail map_vfs_err(e)
+        }
+        .None => try {
+            factory_doctor.vfs.WinFs.with_standard_layout(translator_root, a.app_dir, app_win)?
+        } catch {
+            e => fail map_vfs_err(e)
+        }
+    }
+    for spec in a.extra_mounts {
+        try {
+            vfs.add_mount_spec(spec)?
+        } catch {
+            e => fail map_vfs_err(e)
+        }
+    }
+
+    let raw_mounts = vfs.mounts()
+    let mount_dtos: Vec<factory_json.VfsMountDto> = Vec.with_capacity(raw_mounts.len())
+    for m in raw_mounts {
+        mount_dtos.push(factory_json.VfsMountDto {
+            windows_prefix: m.display.clone()
+            host_path: m.host.clone()
+            description: m.description.clone()
+        })
+    }
+
+    let resolutions: Vec<factory_json.VfsResolutionDto> = Vec.with_capacity(a.queries.len())
+    for q in a.queries {
+        let abs = try {
+            vfs.absolute_win_path(q)?
+        } catch {
+            e => fail map_vfs_err(e)
+        }
+        let resolved_opt = try {
+            vfs.to_host(q)?
+        } catch {
+            e => fail map_vfs_err(e)
+        }
+        let target: Option<factory_json.VfsResolvedTarget> = match resolved_opt {
+            .Some(r) => .Some(factory_json.VfsResolvedTarget {
+                host_path: r.host_path.clone()
+                mount: r.mount_display.clone()
+                exists: path_exists_any(r.host_path)
+            })
+            .None => .None
+        }
+        resolutions.push(factory_json.VfsResolutionDto {
+            query: q.clone()
+            absolute_windows_path: move abs
+            resolved: move target
+        })
+    }
+
+    let cwd = vfs.cwd().to_owned()
+    if opts.json {
+        let base = factory_json.vfs_resolve_data_json(cwd, mount_dtos, resolutions)
+        let data = append_object_fields(base, [
+            member("translator_root", .Str { value: translator_root }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("vfs-resolve", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(1024)
+    b.push_line("=== Windows Virtual Filesystem (VFS) Mount Table ===")
+    b.push_line("  Translator Root     : $translator_root")
+    b.push_line("  Current Working Dir : $cwd")
+    for m in mount_dtos {
+        b.push_str("  ")
+        factory_catalogs.push_pad_right(mut b, m.windows_prefix, 24)
+        b.push_str(" -> ")
+        factory_catalogs.push_pad_right(mut b, m.host_path, 44)
+        b.push_str(" (")
+        b.push_str(m.description)
+        b.push_line(")")
+    }
+    if !resolutions.is_empty() {
+        b.push_byte('\n')
+        b.push_line("=== Path Resolution Results ===")
+        for r in resolutions {
+            b.push_str("  ")
+            factory_catalogs.push_pad_right(mut b, r.query, 36)
+            match r.resolved {
+                .Some(t) => {
+                    b.push_line(" -> ${t.host_path} (win=${r.absolute_windows_path}, mount=${t.mount}, exists=${t.exists})")
+                }
+                .None => {
+                    b.push_line(" -> UNMOUNTED (win=${r.absolute_windows_path})")
+                }
+            }
+        }
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Shared ops loader (`db/ops_x86_to_arm64.tsv` or built-in catalog)
+// ---------------------------------------------------------------------------
+
+priv fn load_ops_records(
+    opts: GlobalOptions,
+    tsv_override: Option<str>,
+) -> (Vec<factory_catalogs.ops_db.OpRecord>, str) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if tsv_override is .Some(p) {
+        if !path_exists_any(p) {
+            fail usage_error("ops TSV not found: $p")
+        }
+        let raw = try { factory_doctor.read_text_file(p)? } catch { e => fail map_doctor(e) }
+        let recs = try { factory_catalogs.ops_db.parse_tsv(raw)? } catch { e => fail map_catalog(e) }
+        return (move recs, p.clone())
+    }
+    let root_opt: Option<str> = if opts.repo.is_some() {
+        .Some(require_repo_root(opts.repo)?)
+    } else {
+        match (try find_repo_root(.None)) {
+            .Ok(r) => r
+            .Err(_) => .None
+        }
+    }
+    if root_opt is .Some(root) {
+        let p = std.path.join(root, "db/ops_x86_to_arm64.tsv")
+        if port_manifest.is_regular_file(p) {
+            let raw = try { factory_doctor.read_text_file(p)? } catch { e => fail map_doctor(e) }
+            let recs = try { factory_catalogs.ops_db.parse_tsv(raw)? } catch { e => fail map_catalog(e) }
+            return (move recs, move p)
+        }
+    }
+    (factory_catalogs.ops_db.ops_catalog(), "builtin")
+}
+
+priv fn op_record_has_mnemonic(r: factory_catalogs.ops_db.OpRecord, needle: str) -> bool {
+    let s = r.x86_mnemonics
+    let n = s.len()
+    let pos: u64 = 0
+    loop {
+        let comma = std.text.find_byte_in(s, pos, n, ',')
+        let item: view str = std.text.trim_view(s[pos..comma])
+        if std.text.eq_ignore_ascii_case(item, needle) {
+            return true
+        }
+        if comma >= n { break }
+        pos = comma + 1
+    }
+    false
+}
+
+priv fn op_status_label(r: factory_catalogs.ops_db.OpRecord) -> str {
+    if r.verified_vectors > 0u32 { "verified" } else { "unverified" }
+}
+
+priv fn parse_tier_filter(raw: str) -> factory_catalogs.ops_db.TranslationTier fails { CmdError } {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "jit" | "jit_arm64" | "jit-arm64" => .JitArm64
+        "fast" | "fast_interp" | "fast-interp" => .FastInterp
+        "generic" | "generic_interp" | "generic-interp" => .GenericInterp
+        "trap" | "trap_boundary" | "trap-boundary" | "trap_or_boundary" | "boundary" => .TrapOrBoundary
+        _ => fail usage_error("list: invalid --tier '$raw' (expected JIT_ARM64, FAST_INTERP, GENERIC_INTERP, or TRAP_BOUNDARY)")
+    }
+}
+
+priv fn op_matches_status(r: factory_catalogs.ops_db.OpRecord, status_lower: str) -> bool {
+    match status_lower {
+        "all" => true
+        "verified" => r.verified_vectors > 0u32
+        "unverified" => r.verified_vectors == 0u32
+        "implemented" | "jit" => r.tier is .JitArm64
+        "interp" => r.tier is .FastInterp | .GenericInterp
+        "trap" => r.tier is .TrapOrBoundary
+        _ => false
+    }
+}
+
+priv fn op_record_full_json(r: factory_catalogs.ops_db.OpRecord) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(15)
+    o.str("id", r.id)
+    o.u64("fast_kind_id", r.fast_kind_id.to_u64())
+    o.str("fast_kind_name", r.fast_kind_name)
+    o.str("sub_op", r.sub_op)
+    o.str("category", r.category.as_str())
+    o.str("tier", r.tier.as_str())
+    o.str("status", op_status_label(r))
+    o.str("widths", r.widths)
+    o.str("operand_forms", r.operand_forms)
+    o.str("encodings", r.encodings)
+    o.str("x86_mnemonics", r.x86_mnemonics)
+    o.str("arm64_pattern", r.arm64_pattern)
+    o.str("semantics", r.semantics)
+    o.str("source_file", r.source_file)
+    o.u64("verified_vectors", r.verified_vectors.to_u64())
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// list [--tier T] [--status S] [--category C] [--search Q] [--top N] [--tsv P]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct ListOpsArgs {
+    tier: Option<str>
+    status: Option<str>
+    category: Option<str>
+    search: Option<str>
+    top: Option<u64>
+    tsv_path: Option<str>
+}
+
+priv fn cmd_list(
+    opts: GlobalOptions,
+    a: ListOpsArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let tier_opt: Option<factory_catalogs.ops_db.TranslationTier> = match a.tier {
+        .Some(t) => .Some(parse_tier_filter(t)?)
+        .None => .None
+    }
+    let status_lower_opt: Option<str> = match a.status {
+        .Some(s) => {
+            let sl = port_manifest.to_ascii_lower(s.trim())
+            if sl != "all" && sl != "verified" && sl != "unverified"
+                && sl != "implemented" && sl != "jit" && sl != "interp" && sl != "trap"
+            {
+                fail usage_error("list: invalid --status '$s' (expected verified, unverified, implemented, jit, interp, trap, or all)")
+            }
+            .Some(move sl)
+        }
+        .None => .None
+    }
+    let cat_lower_opt: Option<str> = match a.category {
+        .Some(c) => .Some(port_manifest.to_ascii_lower(c.trim()))
+        .None => .None
+    }
+    let search_lower_opt: Option<str> = match a.search {
+        .Some(q) => .Some(port_manifest.to_ascii_lower(q))
+        .None => .None
+    }
+
+    let (records, source) = load_ops_records(opts, a.tsv_path)?
+    let total_records = records.len()
+    let matched: Vec<u64> = []
+    for i in 0u64..records.len() {
+        let r = records[i]
+        if tier_opt is .Some(want_t) && r.tier != want_t { continue }
+        if status_lower_opt is .Some(sl) && !op_matches_status(r, sl) { continue }
+        if cat_lower_opt is .Some(cl) && !contains_ci(r.category.as_str(), cl) { continue }
+        if search_lower_opt is .Some(ql) {
+            let hit = contains_ci(r.id, ql)
+                || contains_ci(r.fast_kind_name, ql)
+                || contains_ci(r.x86_mnemonics, ql)
+                || contains_ci(r.arm64_pattern, ql)
+                || contains_ci(r.semantics, ql)
+            if !hit { continue }
+        }
+        matched.push(i)
+    }
+
+    let matched_count = matched.len()
+    let shown_count = match a.top {
+        .Some(n) if n < matched_count => n
+        _ => matched_count
+    }
+    let truncated = shown_count < matched_count
+
+    if opts.json {
+        let filters = factory_json.JsonObj.with_capacity(5)
+        filters.opt_str("tier", match tier_opt {
+            .Some(t) => .Some(t.as_str())
+            .None => .None
+        })
+        filters.opt_str("status", status_lower_opt)
+        filters.opt_str("category", a.category)
+        filters.opt_str("search", a.search)
+        match a.top {
+            .Some(n) => filters.u64("top", n)
+            .None => filters.null("top")
+        }
+        let items: Vec<factory_json.JsonValue> = Vec.with_capacity(shown_count)
+        for k in 0u64..shown_count {
+            let r = records[matched[k]]
+            let ro = factory_json.JsonObj.with_capacity(13)
+            ro.str("id", r.id)
+            ro.u64("fast_kind_id", r.fast_kind_id.to_u64())
+            ro.str("fast_kind_name", r.fast_kind_name)
+            ro.str("sub_op", r.sub_op)
+            ro.str("category", r.category.as_str())
+            ro.str("tier", r.tier.as_str())
+            ro.str("status", op_status_label(r))
+            ro.str("widths", r.widths)
+            ro.str("operand_forms", r.operand_forms)
+            ro.str("x86_mnemonics", r.x86_mnemonics)
+            ro.str("arm64_pattern", r.arm64_pattern)
+            ro.str("source_file", r.source_file)
+            ro.u64("verified_vectors", r.verified_vectors.to_u64())
+            items.push(ro.build())
+        }
+        let o = factory_json.JsonObj.with_capacity(7)
+        o.str("source", source)
+        o.u64("total_records", total_records)
+        o.u64("matched_count", matched_count)
+        o.u64("shown_count", shown_count)
+        o.bool("truncated", truncated)
+        o.val("filters", filters.build())
+        o.val("records", .Array { items })
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("list", o.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(1024)
+    for k in 0u64..shown_count {
+        let r = records[matched[k]]
+        factory_catalogs.push_pad_right(mut b, r.id, 28)
+        b.push_str(" [K_")
+        factory_catalogs.push_pad_right(mut b, "${r.fast_kind_id}", 3)
+        b.push_byte(' ')
+        factory_catalogs.push_pad_right(mut b, r.category.as_str(), 18)
+        b.push_str("] ")
+        factory_catalogs.push_pad_right(mut b, r.tier.as_str(), 14)
+        b.push_str(" widths=")
+        factory_catalogs.push_pad_right(mut b, r.widths, 11)
+        b.push_str(" -> ")
+        b.push_line(r.arm64_pattern)
+    }
+    if truncated {
+        b.push_line("... showing $shown_count of $matched_count matching op families (total=$total_records; pass higher --top or omit --top for all)")
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// explain <MNEMONIC_OR_ID> [--tsv PATH] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_explain(
+    opts: GlobalOptions,
+    query: str,
+    tsv_path: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        fail usage_error("explain requires a non-empty mnemonic or op ID")
+    }
+    let (records, source) = load_ops_records(opts, tsv_path)?
+    let hits: Vec<u64> = []
+    if factory_catalogs.ops_db.find_by_id(records, trimmed) is .Some(idx) {
+        hits.push(idx)
+    } else {
+        for i in 0u64..records.len() {
+            if op_record_has_mnemonic(records[i], trimmed) {
+                hits.push(i)
+            }
+        }
+    }
+    if hits.is_empty() {
+        fail runtime_error("no x86-64 -> ARM64 op entry found for '$query'")
+    }
+
+    if opts.json {
+        let items: Vec<factory_json.JsonValue> = Vec.with_capacity(hits.len())
+        for idx in hits {
+            items.push(op_record_full_json(records[idx]))
+        }
+        let o = factory_json.JsonObj.with_capacity(4)
+        o.str("query", query)
+        o.str("source", source)
+        o.u64("count", items.len())
+        o.val("matches", .Array { items })
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("explain", o.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    for idx in hits {
+        let r = records[idx]
+        b.push_line("=== ${r.id} (FastOp K_${r.fast_kind_id}: ${r.fast_kind_name}) ===")
+        b.push_line("  Category         : ${r.category.as_str()}")
+        b.push_line("  Execution Tier   : ${r.tier.as_str()}")
+        b.push_line("  Sub-op Selector  : ${r.sub_op}")
+        b.push_line("  Encodings        : ${r.encodings}")
+        b.push_line("  Operand Forms    : ${r.operand_forms}")
+        b.push_line("  Bit Widths       : ${r.widths}")
+        b.push_line("  x86-64 Mnemonics : ${r.x86_mnemonics}")
+        b.push_line("  ARM64 Lowering   : ${r.arm64_pattern}")
+        b.push_line("  Semantics        : ${r.semantics}")
+        b.push_line("  Implementation   : ${r.source_file}")
+        b.push_line("  Verified Vectors : ${r.verified_vectors}")
+        b.push_byte('\n')
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// win32-stats [--search QUERY] [--tsv PATH] [--json]
+// ---------------------------------------------------------------------------
+
+priv struct Win32DllRow {
+    dll: str
+    category: factory_catalogs.win32_db.Win32Category
+    exports: u64
+}
+
+priv fn cmd_win32_stats(
+    opts: GlobalOptions,
+    search: Option<str>,
+    tsv_path: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let db = match tsv_path {
+        .Some(p) => {
+            if !path_exists_any(p) {
+                fail usage_error("win32 TSV not found: $p")
+            }
+            let raw = try { factory_doctor.read_text_file(p)? } catch { e => fail map_doctor(e) }
+            try { factory_catalogs.win32_db.Win32Database.from_tsv(raw)? } catch { e => fail map_catalog(e) }
+        }
+        .None => {
+            let root = require_repo_root(opts.repo)?
+            try { factory_catalogs.win32_db.Win32Database.runtime(root)? } catch { e => fail map_catalog(e) }
+        }
+    }
+
+    if opts.json {
+        let data = factory_json.win32_stats_data_json(db.entries, search)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("win32-stats", move data), opts.pretty)
+    }
+
+    let by_cat: Map<factory_catalogs.win32_db.Win32Category, u64> = Map.new()
+    let dll_idx: Map<str, u64> = Map.new()
+    let dll_rows: Vec<Win32DllRow> = []
+    for e in db.entries {
+        let cc = by_cat.get_cloned(e.category) ?? 0
+        by_cat.insert(e.category, cc + 1)
+        let dkey = "${e.dll}\t${e.category.as_str()}"
+        match dll_idx.get_cloned_str(dkey) {
+            .Some(pos) => dll_rows[pos].exports += 1
+            .None => {
+                let pos = dll_rows.len()
+                dll_idx.insert(move dkey, pos)
+                dll_rows.push(Win32DllRow { dll: e.dll.clone(), category: e.category, exports: 1 })
+            }
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(dll_rows.len())
+    for i in 0u64..dll_rows.len() { order.push(i) }
+    order.sort_by { ia, ib =>
+        factory_catalogs.then_cmp(
+            std.text.cmp(dll_rows[ia].dll, dll_rows[ib].dll),
+            std.text.cmp(dll_rows[ia].category.as_str(), dll_rows[ib].category.as_str()),
+        )
+    }
+
+    let b = std.text.Builder.with_capacity(2048)
+    b.push_line("=== Wine-Style Core Windows API Mapping Database ===")
+    b.push_line("  Total mapped Win32 APIs : ${db.entries.len()}")
+    b.push_line("  Total Windows DLLs      : ${dll_rows.len()}")
+    b.push_line("  By Implementation Kind  : real=${db.count_by_impl_kind(.Real)}, partial=${db.count_by_impl_kind(.Partial)}, stub=${db.count_by_impl_kind(.Stub)}, failing=${db.count_by_impl_kind(.Failing)}")
+    b.push_byte('\n')
+    b.push_str("  ")
+    factory_catalogs.push_pad_right(mut b, "CATEGORY", 24)
+    b.push_byte(' ')
+    factory_catalogs.push_pad_left(mut b, "APIS", 10)
+    b.push_byte('\n')
+    b.push_line("  ${std.text.repeat("-", 36)}")
+    for cat in factory_catalogs.win32_db.ALL_CATEGORIES {
+        if by_cat.get_cloned(cat) is .Some(cnt) {
+            b.push_str("  ")
+            factory_catalogs.push_pad_right(mut b, cat.as_str(), 24)
+            b.push_byte(' ')
+            factory_catalogs.push_u64_pad_left(mut b, cnt, 10)
+            b.push_byte('\n')
+        }
+    }
+    b.push_byte('\n')
+    b.push_str("  ")
+    factory_catalogs.push_pad_right(mut b, "DLL", 34)
+    b.push_byte(' ')
+    factory_catalogs.push_pad_right(mut b, "CATEGORY", 24)
+    b.push_byte(' ')
+    factory_catalogs.push_pad_left(mut b, "EXPORTS", 8)
+    b.push_byte('\n')
+    b.push_line("  ${std.text.repeat("-", 68)}")
+    for idx in order {
+        let r = dll_rows[idx]
+        b.push_str("  ")
+        factory_catalogs.push_pad_right(mut b, r.dll, 34)
+        b.push_byte(' ')
+        factory_catalogs.push_pad_right(mut b, r.category.as_str(), 24)
+        b.push_byte(' ')
+        factory_catalogs.push_u64_pad_left(mut b, r.exports, 8)
+        b.push_byte('\n')
+    }
+
+    if search is .Some(q) {
+        let ql = port_manifest.to_ascii_lower(q)
+        b.push_byte('\n')
+        b.push_line("  Matching APIs for '$q':")
+        for e in db.entries {
+            if contains_ci(e.dll, ql) || contains_ci(e.symbol, ql) || contains_ci(e.rust_path, ql) {
+                b.push_line("    ${e.dll}!${e.symbol} [${e.impl_kind.as_str()}] -> ${e.rust_path} (${e.source_file})")
+            }
+        }
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// stub-diff [BEFORE [AFTER]] [--check] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn is_stub_tsv(path: str, raw: str) -> bool {
+    if port_manifest.to_ascii_lower(path).ends_with(".tsv") {
+        return true
+    }
+    let trimmed = std.text.trim_start_view(raw)
+    if trimmed.starts_with("{") {
+        return false
+    }
+    trimmed.starts_with("dll\t")
+}
+
+priv fn stub_inv_entry_json(e: factory_catalogs.stub_inventory.StubInventoryEntry) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(6)
+    o.str("dll", e.dll)
+    o.str("api", e.api)
+    o.str("kind", e.kind)
+    o.str("file", e.file)
+    o.u64("line", e.line)
+    o.str("detail", e.detail)
+    o.build()
+}
+
+priv fn stub_inv_list_json(items_in: [factory_catalogs.stub_inventory.StubInventoryEntry]) -> factory_json.JsonValue {
+    let out: Vec<factory_json.JsonValue> = Vec.with_capacity(items_in.len())
+    for e in items_in {
+        out.push(stub_inv_entry_json(e))
+    }
+    .Array { items: out }
+}
+
+priv fn diff_static_stub_lists(
+    opts: GlobalOptions,
+    before_label: str,
+    after_label: str,
+    baseline: [factory_catalogs.stub_inventory.StubInventoryEntry],
+    current: [factory_catalogs.stub_inventory.StubInventoryEntry],
+    check: bool,
+) -> CliOutput {
+    let added = factory_catalogs.stub_inventory.find_new_stubs(baseline, current)
+    let removed = factory_catalogs.stub_inventory.find_new_stubs(current, baseline)
+    let has_new = !added.is_empty()
+    let code = if check && has_new {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if check && has_new {
+        .Some("${added.len()} new stub site(s) compared to $before_label")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(10)
+        o.str("mode", "inventory_tsv")
+        o.str("before_path", before_label)
+        o.str("after_path", after_label)
+        o.u64("baseline_count", baseline.len())
+        o.u64("current_count", current.len())
+        o.u64("added_count", added.len())
+        o.u64("removed_count", removed.len())
+        o.bool("has_new_stubs", has_new)
+        o.val("added", stub_inv_list_json(added))
+        o.val("removed", stub_inv_list_json(removed))
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("stub-diff", code, o.build(), err_msg),
+            opts.pretty,
+        )
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_str("=== Stub Inventory Diff ($before_label -> $after_label: ${baseline.len()} -> ${current.len()} [")
+    factory_catalogs.push_signed_delta_u64(mut b, baseline.len(), current.len())
+    b.push_line("]) ===")
+    if added.is_empty() && removed.is_empty() {
+        b.push_line("  (no stub sites added or removed)")
+    } else {
+        for e in added {
+            b.push_line("  + ${e.file}:${e.line}  [${e.kind}]  ${e.dll}!${e.api}  (${e.detail})")
+        }
+        for e in removed {
+            b.push_line("  - ${e.file}:${e.line}  [${e.kind}]  ${e.dll}!${e.api}  (${e.detail})")
+        }
+    }
+    CliOutput.text(code, b.finish(), "")
+}
+
+priv struct RuntimeAgg {
+    dll: str
+    api: str
+    kind: str
+    hits: u64
+    first_frame: u64
+    first_guest_caller: str
+}
+
+priv fn aggregate_runtime_stubs(snap: factory_catalogs.stub_inventory.RuntimeStubSnapshot) -> Map<str, RuntimeAgg> {
+    let m: Map<str, RuntimeAgg> = Map.new()
+    for e in snap.entries {
+        let k = "${e.dll}\t${e.api}\t${e.kind}"
+        if m.index_of_str_opt(k) is .Some(slot) {
+            let vals = m.values_view_mut()
+            vals[slot].hits = std.u64.saturating_add(vals[slot].hits, e.hits)
+            if e.first_frame < vals[slot].first_frame {
+                vals[slot].first_frame = e.first_frame
+                vals[slot].first_guest_caller = e.first_guest_caller.clone()
+            }
+        } else {
+            m.insert(move k, RuntimeAgg {
+                dll: e.dll.clone()
+                api: e.api.clone()
+                kind: e.kind.clone()
+                hits: e.hits
+                first_frame: e.first_frame
+                first_guest_caller: e.first_guest_caller.clone()
+            })
+        }
+    }
+    m
+}
+
+priv fn cmd_stub_diff(
+    opts: GlobalOptions,
+    before_opt: Option<str>,
+    after_opt: Option<str>,
+    check: bool,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if before_opt is .Some(b_path) && after_opt is .Some(a_path) {
+        if !path_exists_any(b_path) {
+            fail usage_error("stub-diff: file not found: $b_path")
+        }
+        if !path_exists_any(a_path) {
+            fail usage_error("stub-diff: file not found: $a_path")
+        }
+        let b_raw = try { factory_doctor.read_text_file(b_path)? } catch { e => fail map_doctor(e) }
+        let a_raw = try { factory_doctor.read_text_file(a_path)? } catch { e => fail map_doctor(e) }
+        if is_stub_tsv(b_path, b_raw) && is_stub_tsv(a_path, a_raw) {
+            let base = factory_catalogs.stub_inventory.parse_inventory_tsv(b_raw)
+            let cur = factory_catalogs.stub_inventory.parse_inventory_tsv(a_raw)
+            return diff_static_stub_lists(opts, b_path, a_path, base, cur, check)
+        }
+        let before = try {
+            factory_catalogs.stub_inventory.parse_runtime_stub_snapshot(b_raw)?
+        } catch {
+            e => fail map_catalog(e)
+        }
+        let after = try {
+            factory_catalogs.stub_inventory.parse_runtime_stub_snapshot(a_raw)?
+        } catch {
+            e => fail map_catalog(e)
+        }
+        let bm = aggregate_runtime_stubs(before)
+        let am = aggregate_runtime_stubs(after)
+        let added_keys: Vec<str> = []
+        let removed_keys: Vec<str> = []
+        let changed_keys: Vec<str> = []
+        let unchanged: u64 = 0
+        for k in am.keys_view() {
+            let .Some(av) = am.get_view_str(k) else { continue }
+            match bm.get_view_str(k) {
+                .None => added_keys.push(k.clone())
+                .Some(bv) if bv.hits != av.hits => changed_keys.push(k.clone())
+                .Some(_) => unchanged += 1
+            }
+        }
+        for k in bm.keys_view() {
+            if !am.contains_str(k) {
+                removed_keys.push(k.clone())
+            }
+        }
+        added_keys.sort()
+        removed_keys.sort()
+        changed_keys.sort()
+        let has_new = !added_keys.is_empty()
+        let code = if check && has_new {
+            factory_json.exit_codes.VERIFICATION_FAILED
+        } else {
+            factory_json.exit_codes.OK
+        }
+        let err_msg: Option<str> = if check && has_new {
+            .Some("${added_keys.len()} new runtime stub(s) hit in $a_path")
+        } else {
+            .None
+        }
+        if opts.json {
+            let added_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(added_keys.len())
+            for k in added_keys {
+                if am.get_view_str(k) is .Some(v) {
+                    let eo = factory_json.JsonObj.with_capacity(6)
+                    eo.str("dll", v.dll)
+                    eo.str("api", v.api)
+                    eo.str("kind", v.kind)
+                    eo.u64("hits", v.hits)
+                    eo.u64("first_frame", v.first_frame)
+                    eo.str("first_guest_caller", v.first_guest_caller)
+                    added_arr.push(eo.build())
+                }
+            }
+            let rem_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(removed_keys.len())
+            for k in removed_keys {
+                if bm.get_view_str(k) is .Some(v) {
+                    let eo = factory_json.JsonObj.with_capacity(4)
+                    eo.str("dll", v.dll)
+                    eo.str("api", v.api)
+                    eo.str("kind", v.kind)
+                    eo.u64("hits", v.hits)
+                    rem_arr.push(eo.build())
+                }
+            }
+            let chg_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(changed_keys.len())
+            for k in changed_keys {
+                if bm.get_view_str(k) is .Some(bv) && am.get_view_str(k) is .Some(av) {
+                    let eo = factory_json.JsonObj.with_capacity(5)
+                    eo.str("dll", av.dll)
+                    eo.str("api", av.api)
+                    eo.str("kind", av.kind)
+                    eo.u64("before_hits", bv.hits)
+                    eo.u64("after_hits", av.hits)
+                    chg_arr.push(eo.build())
+                }
+            }
+            let o = factory_json.JsonObj.with_capacity(13)
+            o.str("mode", "runtime_json")
+            o.str("before_path", b_path)
+            o.str("after_path", a_path)
+            o.u64("before_unique", bm.len())
+            o.u64("after_unique", am.len())
+            o.u64("before_total_hits", before.total_hits)
+            o.u64("after_total_hits", after.total_hits)
+            o.u64("added_count", added_arr.len())
+            o.u64("removed_count", rem_arr.len())
+            o.u64("changed_count", chg_arr.len())
+            o.u64("unchanged_count", unchanged)
+            o.bool("has_new_stubs", has_new)
+            o.val("added", .Array { items: added_arr })
+            o.val("removed", .Array { items: rem_arr })
+            o.val("changed", .Array { items: chg_arr })
+            return CliOutput.from_envelope(
+                factory_json.JsonEnvelope.with_status("stub-diff", code, o.build(), err_msg),
+                opts.pretty,
+            )
+        }
+        return CliOutput.text(code, factory_catalogs.stub_inventory.format_runtime_stub_diff(before, after), "")
+    }
+
+    let root = require_repo_root(opts.repo)?
+    let baseline_path = before_opt ?? std.path.join(root, "db/stub_inventory.tsv")
+    if !path_exists_any(baseline_path) {
+        fail usage_error("stub-diff: baseline inventory not found: $baseline_path")
+    }
+    let b_raw = try { factory_doctor.read_text_file(baseline_path)? } catch { e => fail map_doctor(e) }
+    let baseline = factory_catalogs.stub_inventory.parse_inventory_tsv(b_raw)
+    let current = try {
+        factory_catalogs.stub_inventory.scan_workspace_stubs(root)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+    diff_static_stub_lists(opts, baseline_path, "workspace:$root", baseline, current, check)
+}
+
+// ---------------------------------------------------------------------------
+// game-profiles [PE_OR_DIR...] [--sync | --check] [--tsv PATH] [--json]
+// ---------------------------------------------------------------------------
+
+priv struct RepoGameManifestInfo {
+    dir_name: str
+    path: str
+    is_template: bool
+    valid: bool
+    id: Option<str>
+    name: Option<str>
+    exe: Option<str>
+    win_dir: Option<str>
+    store: Option<str>
+    app_id: Option<str>
+    steam_app_id: Option<str>
+    upscaler: Option<str>
+    error: Option<str>
+}
+
+priv fn scan_repo_game_manifests(root: str) -> Vec<RepoGameManifestInfo> needs { std.sys.Fs } {
+    let games_dir = std.path.join(root, "games")
+    let .Ok(entries) = try std.sys.Fs.list(games_dir) else { return [] }
+    let names: Vec<str> = []
+    for ent in entries {
+        if ent.kind is .Dir {
+            names.push(ent.name.clone())
+        }
+    }
+    names.sort()
+    let out: Vec<RepoGameManifestInfo> = []
+    for dir_name in names {
+        let toml_path = std.path.join(std.path.join(games_dir, dir_name), "game.toml")
+        if !port_manifest.is_regular_file(toml_path) {
+            continue
+        }
+        let is_template = dir_name == "_template"
+        let loaded = try {
+            port_manifest.manifest.GameManifest.load_file(toml_path)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                out.push(RepoGameManifestInfo {
+                    dir_name: dir_name.clone()
+                    path: move toml_path
+                    is_template
+                    valid: false
+                    id: .None
+                    name: .None
+                    exe: .None
+                    win_dir: .None
+                    store: .None
+                    app_id: .None
+                    steam_app_id: .None
+                    upscaler: .None
+                    error: .Some("I/O error: ${factory_doctor.io_kind_str(kind)}")
+                })
+                continue
+            }
+            std.Malformed { .. } => {
+                out.push(RepoGameManifestInfo {
+                    dir_name: dir_name.clone()
+                    path: move toml_path
+                    is_template
+                    valid: false
+                    id: .None
+                    name: .None
+                    exe: .None
+                    win_dir: .None
+                    store: .None
+                    app_id: .None
+                    steam_app_id: .None
+                    upscaler: .None
+                    error: .Some("invalid UTF-8 or malformed game.toml")
+                })
+                continue
+            }
+        }
+        out.push(RepoGameManifestInfo {
+            dir_name: dir_name.clone()
+            path: move toml_path
+            is_template
+            valid: true
+            id: loaded.id
+            name: loaded.name
+            exe: loaded.exe
+            win_dir: loaded.win_dir
+            store: loaded.store
+            app_id: loaded.app_id
+            steam_app_id: loaded.steam_app_id
+            upscaler: match loaded.upscaler {
+                .Some(u) => .Some(u.as_str())
+                .None => .None
+            }
+            error: .None
+        })
+    }
+    out
+}
+
+priv fn repo_manifests_json(items_in: [RepoGameManifestInfo]) -> factory_json.JsonValue {
+    let out: Vec<factory_json.JsonValue> = Vec.with_capacity(items_in.len())
+    for m in items_in {
+        let o = factory_json.JsonObj.with_capacity(13)
+        o.str("dir", m.dir_name)
+        o.str("path", m.path)
+        o.bool("is_template", m.is_template)
+        o.bool("valid", m.valid)
+        o.opt_str("id", m.id)
+        o.opt_str("name", m.name)
+        o.opt_str("exe", m.exe)
+        o.opt_str("win_dir", m.win_dir)
+        o.opt_str("store", m.store)
+        o.opt_str("app_id", m.app_id)
+        o.opt_str("steam_app_id", m.steam_app_id)
+        o.opt_str("upscaler", m.upscaler)
+        o.opt_str("error", m.error)
+        out.push(o.build())
+    }
+    .Array { items: out }
+}
+
+priv fn cmd_game_profiles(
+    opts: GlobalOptions,
+    pe_paths: [str],
+    sync: bool,
+    check: bool,
+    tsv_path_opt: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let tsv_path = tsv_path_opt ?? std.path.join(root, "db/game_profiles.tsv")
+    let win_db = try {
+        factory_catalogs.win32_db.Win32Database.runtime(root)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+
+    let parity_opt: Option<ParityCheck> = if check {
+        let expected = factory_catalogs.game_profiles.format_game_profiles_tsv()
+        .Some(check_text_parity(tsv_path, expected, "db/game_profiles.tsv")?)
+    } else {
+        .None
+    }
+
+    let write_opt: Option<str> = if sync { .Some(tsv_path.clone()) } else { .None }
+    let report_text = try {
+        factory_catalogs.game_profiles.sync_and_format_game_profiles(write_opt, win_db)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+
+    let detected: Vec<(str, str, str)> = []
+    if !pe_paths.is_empty() {
+        let files = collect_pe_files_checked(pe_paths, true)?
+        for f in files {
+            if (try factory_doctor.read_bytes_file(f)) is .Ok(bytes) {
+                if (try pe_image.Pe.parse(bytes.view_of())) is .Ok(pe) {
+                    if factory_catalogs.game_profiles.detect_pe_game_profile(pe) is .Some(prof) {
+                        detected.push((base_file_name(f), prof.profile_id.clone(), prof.engine_family.clone()))
+                    }
+                }
+            }
+        }
+    }
+
+    let manifests = scan_repo_game_manifests(root)
+    let drifted = match parity_opt {
+        .Some(p) => p.drifted
+        .None => false
+    }
+    let code = if drifted {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = match parity_opt {
+        .Some(p) if p.drifted => .Some(p.summary.clone())
+        _ => .None
+    }
+
+    if opts.json {
+        let audits = factory_catalogs.game_profiles.audit_all_game_profiles(win_db)
+        let synced_str: Option<str> = if sync { .Some(tsv_path.clone()) } else { .None }
+        let base = factory_json.game_profiles_data_json(audits, synced_str, detected)
+        let extra: Vec<factory_json.JsonMember> = [
+            member("manifests_count", .UInt { value: manifests.len() }),
+            member("manifests", repo_manifests_json(manifests)),
+        ]
+        if parity_opt is .Some(p) {
+            let po = factory_json.JsonObj.with_capacity(8)
+            po.str("path", tsv_path)
+            po.bool("check", true)
+            push_parity_json(mut po, p)
+            extra.push(member("parity", po.build()))
+        }
+        let data = append_object_fields(base, move extra)
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("game-profiles", code, move data, err_msg),
+            opts.pretty,
+        )
+    }
+
+    let b = std.text.Builder.with_capacity(4096)
+    b.push_str(report_text)
+    if sync {
+        b.push_line("synced ${factory_catalogs.game_profiles.top_game_profiles().len()} top game & engine profiles -> $tsv_path")
+    }
+    if parity_opt is .Some(p) {
+        b.push_byte('\n')
+        b.push_line(p.summary)
+    }
+    b.push_byte('\n')
+    b.push_line("=== Repository Game Manifests (games/*/game.toml: ${manifests.len()}) ===")
+    for m in manifests {
+        if m.valid {
+            let tag = if m.is_template { " [template]" } else { "" }
+            b.push_line("  * ${m.dir_name}$tag: id=${m.id ?? "-"} name=${m.name ?? "-"} exe=${m.exe ?? "-"} (${m.path})")
+        } else {
+            b.push_line("  ! ${m.dir_name}: ${m.error ?? "invalid"} (${m.path})")
+        }
+    }
+    if !detected.is_empty() {
+        b.push_byte('\n')
+        b.push_line("=== Detected Game / Engine Profiles for Target Binaries ===")
+        for d in detected {
+            b.push_line("  * ${d.0} -> ${d.1} [${d.2}]")
+        }
+    }
+    CliOutput.text(code, b.finish(), "")
+}

@@ -1,8 +1,9 @@
 /// Repository-root auto-discovery and command handlers for `port-factory`.
 ///
-/// All filesystem and environment access is injected via `needs { std.sys.Fs, std.sys.Env }`
-/// and outputs are returned in `CliOutput` so every command can be tested directly
-/// against `std.sys.MemFs` or `std.sys.SystemFs` without spawning subprocesses.
+/// All host effects (`Fs`, `Env`, `Process`, `GuestMemSys`) are injected via
+/// explicit `needs { ... }` rows and outputs are returned in `CliOutput` so
+/// every command can be tested directly against `std.sys.MemFs` or
+/// `std.sys.SystemFs` with `std.sys.Process.Test` or `std.sys.SystemProcess`.
 namespace port_factory
 
 priv const MAX_ANCESTOR_DEPTH: u64 = 128
@@ -91,7 +92,7 @@ priv fn require_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs, std.
 
 /// Parse and dispatch raw CLI arguments (excluding argv[0]), returning a
 /// complete `CliOutput` with canonical exit code, stdout, and stderr.
-pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env } {
+pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } {
     let parsed = match (try parse_args(args)) {
         .Ok(p) => p
         .Err(e) => {
@@ -113,7 +114,7 @@ pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Dispatch an already-parsed CLI invocation.
-pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env } {
+pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } {
     let opts = parsed.opts
     match parsed.command {
         .Help { topic } => {
@@ -168,7 +169,9 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .MachoInspect { paths, symbols, static_aot } => finish_cmd("macho-inspect", opts, try cmd_macho_inspect(opts, paths, symbols, static_aot))
         .AotStaticObj { input, out_path, platform, minos } => finish_cmd("aot-static-obj", opts, try cmd_aot_static_obj(opts, input, out_path, platform, minos))
         .BundlePlan { args } => finish_cmd("bundle-plan", opts, try run_bundle_plan(opts, args, .None, .None))
-        .IosBundlePlan { args, storage_dir, profile } => finish_cmd("ios-bundle", opts, try run_bundle_plan(opts, args, storage_dir, profile))
+        .IosBundlePlan { args } => finish_cmd("ios-bundle", opts, try cmd_ios_bundle_plan(opts, args))
+        .PsoPrewarmPlan { args } => finish_cmd("pso-prewarm", opts, try cmd_pso_prewarm_plan(opts, args))
+        .ProvisioningInspect { path, bundle_id, udid } => finish_cmd("provisioning-inspect", opts, try cmd_provisioning_inspect(opts, path, bundle_id, udid))
         .BundleVerify { paths, check_privacy_keys, check_symlinks } => cmd_bundle_verify(opts, paths, check_privacy_keys, check_symlinks)
         .IosVerify { path, platform, allow_adhoc, check_symlinks } => finish_cmd("ios-verify", opts, try cmd_ios_verify(opts, path, platform, allow_adhoc, check_symlinks))
         .Bundles { dirs } => finish_cmd("bundles", opts, try cmd_bundles(opts, dirs))
@@ -181,6 +184,17 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .EstimateStorage { args } => finish_cmd("estimate-storage", opts, try cmd_estimate_storage(opts, args))
         .ShaderFormats { sync, check, tsv_path } => finish_cmd("shader-formats", opts, try cmd_shader_formats(opts, sync, check, tsv_path))
         .ShaderInspect { paths } => finish_cmd("shader-inspect", opts, try cmd_shader_inspect(opts, paths))
+        .ShaderConvert { args } => finish_cmd("shader-convert", opts, try cmd_shader_convert(opts, args))
+        .PrecompileShaders { args } => finish_cmd("precompile-shaders", opts, try cmd_precompile_shaders(opts, args))
+        .PspcInspect { path, show_all_entries } => finish_cmd("pspc-inspect", opts, try cmd_pspc_inspect(opts, path, show_all_entries))
+        .VfsResolve { args } => finish_cmd("vfs-resolve", opts, try cmd_vfs_resolve(opts, args))
+        .ListOps { args } => finish_cmd("list", opts, try cmd_list(opts, args))
+        .ExplainOp { query, tsv_path } => finish_cmd("explain", opts, try cmd_explain(opts, query, tsv_path))
+        .Win32Stats { search, tsv_path } => finish_cmd("win32-stats", opts, try cmd_win32_stats(opts, search, tsv_path))
+        .StubDiff { before, after, check } => finish_cmd("stub-diff", opts, try cmd_stub_diff(opts, before, after, check))
+        .GameProfiles { pe_paths, sync, check, tsv_path } => finish_cmd("game-profiles", opts, try cmd_game_profiles(opts, pe_paths, sync, check, tsv_path))
+        .AotPrewarm { args } => finish_cmd("aot-prewarm", opts, try cmd_aot_prewarm(opts, args))
+        .VerifyX86 { args } => finish_cmd("verify-x86", opts, try cmd_verify_x86(opts, args))
     }
 }
 
@@ -2087,10 +2101,19 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         } catch {
             e => fail map_json(e)
         }
-        let cli_obj = factory_json.JsonObj.with_capacity(3)
+        let ported_list: Vec<str> = Vec.with_capacity(PORTED_COMMANDS.len())
+        for c in PORTED_COMMANDS { ported_list.push(c.clone()) }
+        let partial_list: Vec<str> = Vec.with_capacity(PARTIAL_MODE_COMMANDS.len())
+        for c in PARTIAL_MODE_COMMANDS { partial_list.push(c.clone()) }
+        let unimpl_list: Vec<str> = Vec.with_capacity(UNIMPLEMENTED_COMMANDS.len())
+        for c in UNIMPLEMENTED_COMMANDS { unimpl_list.push(c.clone()) }
+
+        let cli_obj = factory_json.JsonObj.with_capacity(5)
         cli_obj.str("version", CLI_VERSION)
         cli_obj.str("implementation", "blood")
         cli_obj.u64("schema_version", factory_json.SCHEMA_VERSION.to_u64())
+        cli_obj.u64("ported_commands", ported_list.len())
+        cli_obj.u64("unimplemented_commands", unimpl_list.len())
 
         let ws_obj = factory_json.JsonObj.with_capacity(6)
         match root_opt {
@@ -2131,24 +2154,12 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         ios_obj.val("devices", .Array { items: [] })
         ios_obj.str("warning", "iOS device discovery requires xcrun devicectl subprocess (not implemented in standalone port-factory)")
 
-        let subs_obj = factory_json.JsonObj.with_capacity(2)
-        subs_obj.str_array("ported", [
-            "doctor", "win32-sync", "win32-audit", "stub-sync", "stub-backlog",
-            "ops-db", "stats", "compatibility", "audit-game", "anticheat-audit",
-            "dotnet-audit", "report-diff", "knobs", "status",
-            "scan", "readiness", "runtime-audit", "app-audit", "isa-coverage",
-            "aot-coverage", "macho-inspect", "aot-static-obj", "bundle-plan",
-            "ios-bundle (--plan)", "bundle-verify", "ios-verify", "bundles",
-            "steam-scan", "store (list-installed/status/info)", "vdf-inspect",
-            "frame-report", "boot-triage (--log-file)", "gpu-audit",
-            "estimate-storage", "shader-formats", "shader-inspect",
-        ])
-        subs_obj.str_array("unimplemented", [
-            "store-network-and-auth", "steam-download-and-convert", "codesign-and-notarization",
-            "ios-devicectl-and-keychain", "aot-prewarm", "shader-compile-and-pso-prewarm",
-            "rosetta-oracle-and-live-runner", "optimize-assets-mutate", "launcher", "sdk",
-            "scaffold", "catalog-cli-extras",
-        ])
+        let subs_obj = factory_json.JsonObj.with_capacity(5)
+        subs_obj.u64("ported_count", ported_list.len())
+        subs_obj.u64("unimplemented_count", unimpl_list.len())
+        subs_obj.str_array("ported", ported_list)
+        subs_obj.str_array("partial_modes", partial_list)
+        subs_obj.str_array("unimplemented", unimpl_list)
 
         let data = append_object_fields(store_base, [
             member("cli", cli_obj.build()),
@@ -2177,6 +2188,7 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         }
     }
     b.push_line("  Built-in counts : $ops_count ops families, $gp_count game profiles, $knob_count knobs")
+    b.push_line("  Commands        : ${PORTED_COMMANDS.len()} ported, ${UNIMPLEMENTED_COMMANDS.len()} unimplemented (exit 2)")
     b.push_line("  Stores          : offline read-only local discovery (steam-scan / store list-installed); login/network unimplemented")
     b.push_line("  iOS devices     : unported (requires xcrun devicectl subprocess)")
     CliOutput.ok_text(b.finish())

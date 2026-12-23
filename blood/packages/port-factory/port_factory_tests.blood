@@ -175,9 +175,9 @@ test "cli parser rejects unknown flags missing values and invalid combinations" 
 }
 
 test "cli rejects unimplemented subcommands with non-zero exit and specific reason" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let cmds: [str; 8] = [
-            "steam-port", "oracle", "aot-prewarm", "ios-devices",
+            "steam-port", "oracle", "steam-convert", "ios-devices",
             "ios-install", "accounts", "launcher", "bench",
         ]
         for c in cmds {
@@ -199,8 +199,8 @@ test "cli rejects unimplemented subcommands with non-zero exit and specific reas
         // Specific backend reasons are surfaced.
         let out_oracle = run_args(["oracle"])
         assert out_oracle.exit_code == factory_json.exit_codes.USAGE_ERROR && out_oracle.stderr.contains("Rosetta")
-        let out_prewarm = run_args(["aot-prewarm"])
-        assert out_prewarm.exit_code == factory_json.exit_codes.USAGE_ERROR && out_prewarm.stderr.contains("x86-aot-cache")
+        let out_pcmap = run_args(["pc-map"])
+        assert out_pcmap.exit_code == factory_json.exit_codes.USAGE_ERROR && out_pcmap.stderr.contains("pcmap")
         let out_ios = run_args(["ios-install"])
         assert out_ios.exit_code == factory_json.exit_codes.USAGE_ERROR && out_ios.stderr.contains("devicectl")
 
@@ -223,7 +223,7 @@ test "cli rejects unimplemented subcommands with non-zero exit and specific reas
 }
 
 test "cli repo discovery fails honestly when no repo exists in MemFs" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let out = run_args(["stats", "--json"])
         assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
         let env = factory_json.parse_error_envelope(out.stdout)?
@@ -243,7 +243,7 @@ test "cli repo discovery fails honestly when no repo exists in MemFs" {
 // ---------------------------------------------------------------------------
 
 test "doctor fix repairs clean drift and refuses when blocking error exists" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let ws = "/ws"
         seed_minimal_repo(ws)?
 
@@ -281,7 +281,7 @@ test "doctor fix repairs clean drift and refuses when blocking error exists" {
 }
 
 test "win32 audit and audit game on synthetic PE report resolved vs unresolved honestly" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let ws = "/repo"
         write_txt("$ws/Cargo.toml", "[workspace]\n")?
         let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\n"
@@ -332,7 +332,7 @@ test "win32 audit and audit game on synthetic PE report resolved vs unresolved h
 }
 
 test "report diff compares two synthetic boot reports in text and json" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let old_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":100,\"frames_presented\":1,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[\"foo.dll!Bar\"]}"
         let new_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":80,\"frames_presented\":5,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[]}"
         write_txt("/reports/old.json", old_json)?
@@ -353,7 +353,7 @@ test "report diff compares two synthetic boot reports in text and json" {
 }
 
 test "knobs outputs valid json envelope and filters case insensitively" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let r_all = run_args(["knobs", "--json"])
         assert r_all.exit_code == 0
         let env = factory_json.parse_envelope(r_all.stdout)?
@@ -374,7 +374,7 @@ test "knobs outputs valid json envelope and filters case insensitively" {
 // ---------------------------------------------------------------------------
 
 test "live repo doctor passes with 10 ok 1 skipped and 0 failed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_guest_mem.GuestMemSys } {
         let out = run_args(["doctor", "--json", "--repo", ".."])
         std.r#test.assert_msg(out.exit_code == 0, "live doctor failed: ${out.stdout}\n${out.stderr}")
         let env = factory_json.parse_envelope(out.stdout)?
@@ -386,7 +386,7 @@ test "live repo doctor passes with 10 ok 1 skipped and 0 failed" {
 }
 
 test "live repo compatibility stats status and check commands succeed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_guest_mem.GuestMemSys } {
         // compatibility --json (catalog summary) round-trips via parse_compatibility_envelope.
         let c_out = run_args(["compatibility", "--json", "--repo", ".."])
         assert c_out.exit_code == 0
@@ -448,7 +448,7 @@ test "live repo compatibility stats status and check commands succeed" {
 }
 
 test "sync check commands detect drift and reject new stubs without writing" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let ws = "/ws"
         seed_minimal_repo(ws)?
         assert run_args(["doctor", "--fix", "--repo", ws.clone()]).exit_code == 0
@@ -549,7 +549,7 @@ priv fn make_minimal_arm64_exec(platform_id: u32) -> Vec<u8> {
 }
 
 test "x86-audit wired commands scan readiness runtime app isa and aot coverage" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         let ws = "/repo"
         write_txt("$ws/Cargo.toml", "[workspace]\n")?
         let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\nd3d12.dll\tD3D12CreateDevice\t-\tGRAPHICS\treal\twin32_rt::d3d12::D3D12CreateDevice\tcrates/win32-rt/src/d3d12/mod.rs\n"
@@ -619,7 +619,7 @@ test "x86-audit wired commands scan readiness runtime app isa and aot coverage" 
 }
 
 test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bundles" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         // aot-static-obj emits a valid ARM64 Mach-O .aot.o and rejects non-.aot input
         let aot_bytes = make_test_aot("sample.exe", 0x1_4000_0000u64)?
         write_bin("/work/sample.aot", move aot_bytes)?
@@ -708,7 +708,7 @@ test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bun
 }
 
 test "factory-store wired commands steam-scan store list-installed status info vdf-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"name\"\t\t\"Sample\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"installdir\"\t\t\"Sample\"\n\t\"SizeOnDisk\"\t\t\"1024\"\n\t\"buildid\"\t\t\"7\"\n}\n"
         write_txt("/steam/steamapps/appmanifest_42.acf", acf)?
@@ -769,7 +769,7 @@ test "factory-store wired commands steam-scan store list-installed status info v
 }
 
 test "factory-report wired commands frame-report boot-triage gpu-audit estimate-storage" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         write_txt("/logs/base.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=11.0\n")?
         write_txt("/logs/cand.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=25.0\n")?
         let fr = run_args(["frame-report", "/logs/cand.log", "--baseline", "/logs/base.log", "--json"])
@@ -811,7 +811,7 @@ test "factory-report wired commands frame-report boot-triage gpu-audit estimate-
 }
 
 test "shader-cache wired commands shader-formats and shader-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
         // shader-formats list needs no repo
         let sf = run_args(["shader-formats", "--json"])
         assert sf.exit_code == 0
@@ -835,5 +835,501 @@ test "shader-cache wired commands shader-formats and shader-inspect" {
 
         write_txt("/bad/broken.aw2s", "AW2SHC04short")?
         assert run_args(["shader-inspect", "/bad/broken.aw2s"]).exit_code == factory_json.exit_codes.RUNTIME_ERROR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Wave 6 wired subcommand tests (catalog/VFS, x86, shader-hub, ios-sign, PSPC)
+// ---------------------------------------------------------------------------
+
+priv fn words_le(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(words.len() * 4u64)
+    for w in words {
+        port_bytes.append_u32_le(mut out, w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Minimal `vs_1_1` (`m4x4 oPos, v0, c4; mov oT0.xy, v7; end`).
+priv fn sample_sm13_vs() -> Vec<u8> {
+    words_le([
+        0xFFFE_0101u32,
+        20u32, 0xC00F_0000u32, 0x90E4_0000u32, 0xA0E4_0004u32,
+        1u32, 0xE003_0000u32, 0x90E4_0007u32,
+        0x0000_FFFFu32,
+    ])
+}
+
+/// Minimal valid SPIR-V 1.3 compute shader (`LocalSize(1, 1, 1)`, empty `main`).
+priv fn sample_spirv_noop_compute() -> Vec<u8> {
+    // Header: magic, v1.3, gen=0, bound=6, schema=0
+    // %1 = void, %2 = fn() -> void, %3 = main, %4 = label
+    words_le([
+        0x0723_0203u32, 0x0001_0300u32, 0u32, 6u32, 0u32,
+        (2u32 << 16) | 17u32, 1u32,                                         // OpCapability Shader
+        (3u32 << 16) | 14u32, 0u32, 1u32,                                   // OpMemoryModel Logical GLSL450
+        (5u32 << 16) | 15u32, 5u32, 3u32, 0x6E69_616Du32, 0u32,             // OpEntryPoint GLCompute %3 "main"
+        (6u32 << 16) | 16u32, 3u32, 17u32, 1u32, 1u32, 1u32,                // OpExecutionMode %3 LocalSize 1 1 1
+        (2u32 << 16) | 19u32, 1u32,                                         // OpTypeVoid %1
+        (3u32 << 16) | 33u32, 2u32, 1u32,                                   // OpTypeFunction %2 %1
+        (5u32 << 16) | 54u32, 1u32, 3u32, 0u32, 2u32,                       // OpFunction %1 %3 None %2
+        (2u32 << 16) | 248u32, 4u32,                                        // OpLabel %4
+        (1u32 << 16) | 253u32,                                              // OpReturn
+        (1u32 << 16) | 56u32,                                               // OpFunctionEnd
+    ])
+}
+
+/// Minimal PE32+ file with custom `.text` machine code and custom `.rdata` payload.
+priv fn make_test_pe_with_sections(text_code: [u8], rdata_payload: [u8]) -> Vec<u8> fails { port_bytes.BytesError } {
+    let text_rva: u32 = 0x1000
+    let text_off: u64 = 0x200
+    let text_raw = port_bytes.align_up_u64(std.num.max(text_code.len(), 0x200), 0x200)?
+    let text_vsize = port_bytes.align_up_u64(std.num.max(text_code.len(), 1), 0x1000)?.to_u32()
+    let rdata_rva = text_rva + text_vsize
+    let rdata_off = text_off + text_raw
+    let rdata_raw = port_bytes.align_up_u64(std.num.max(rdata_payload.len(), 0x200), 0x200)?
+    let rdata_vsize = port_bytes.align_up_u64(std.num.max(rdata_payload.len(), 1), 0x1000)?.to_u32()
+    let total = rdata_off + rdata_raw
+
+    let buf = std.bytes.Bytes.zeroed(total)
+    let img = buf.slice_mut(0, total)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    let pe: u64 = 0x80
+    port_bytes.write_u32_le(mut img, 0x3C, pe.to_u32())?
+    port_bytes.write_u32_le(mut img, pe, 0x0000_4550)?
+    port_bytes.write_u16_le(mut img, pe + 4, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, pe + 6, 2)?
+    port_bytes.write_u16_le(mut img, pe + 20, 240)?
+    port_bytes.write_u16_le(mut img, pe + 22, 0x0022)?
+
+    let opt = pe + 24
+    port_bytes.write_u16_le(mut img, opt, 0x20B)?
+    port_bytes.write_u32_le(mut img, opt + 16, text_rva)?
+    port_bytes.write_u64_le(mut img, opt + 24, 0x1_4000_0000)?
+    port_bytes.write_u32_le(mut img, opt + 32, 0x1000)?
+    port_bytes.write_u32_le(mut img, opt + 36, 0x200)?
+    port_bytes.write_u32_le(mut img, opt + 56, rdata_rva + rdata_vsize)?
+    port_bytes.write_u32_le(mut img, opt + 60, 0x200)?
+    port_bytes.write_u16_le(mut img, opt + 68, 3)?
+    port_bytes.write_u32_le(mut img, opt + 108, 16)?
+
+    let s0 = opt + 240
+    port_bytes.write_bytes(mut img, s0, b".text")?
+    port_bytes.write_u32_le(mut img, s0 + 8, text_code.len().to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 12, text_rva)?
+    port_bytes.write_u32_le(mut img, s0 + 16, text_raw.to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 20, text_off.to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 36, 0x6000_0020)?
+
+    let s1 = s0 + 40
+    port_bytes.write_bytes(mut img, s1, b".rdata")?
+    port_bytes.write_u32_le(mut img, s1 + 8, rdata_payload.len().to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 12, rdata_rva)?
+    port_bytes.write_u32_le(mut img, s1 + 16, rdata_raw.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 20, rdata_off.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 36, 0x4000_0040)?
+
+    if !text_code.is_empty() {
+        port_bytes.write_bytes(mut img, text_off, text_code)?
+    }
+    if !rdata_payload.is_empty() {
+        port_bytes.write_bytes(mut img, rdata_off, rdata_payload)?
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn sample_mobileprovision_bytes() -> Vec<u8> {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>AppIDName</key><string>Sample App</string>\n  <key>CreationDate</key><date>2026-01-01T00:00:00Z</date>\n  <key>DeveloperCertificates</key><array><data>AAAA</data></array>\n  <key>Entitlements</key>\n  <dict>\n    <key>application-identifier</key><string>TEAM000001.com.example.*</string>\n    <key>com.apple.developer.team-identifier</key><string>TEAM000001</string>\n  </dict>\n  <key>ExpirationDate</key><date>2027-01-01T00:00:00Z</date>\n  <key>Name</key><string>Sample Dev Profile</string>\n  <key>ProvisionedDevices</key><array><string>00008140-TEST0001</string></array>\n  <key>TeamIdentifier</key><array><string>TEAM000001</string></array>\n  <key>TeamName</key><string>Example Team</string>\n  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>\n</dict>\n</plist>"
+    let out = std.bytes.Bytes.new()
+    // Synthetic CMS-like prefix/suffix bytes around the embedded XML plist.
+    out.push_bytes(b"\x30\x82\x01\x00CMSWRAP")
+    out.push_str(xml)
+    out.push_bytes(b"TRAILER\x00\x01")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "command registry status and help stay aligned with ported and unimplemented tables" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+        let seen: Set<str> = Set.new()
+        for c in PORTED_COMMANDS {
+            assert seen.insert(c.clone())
+            assert unimplemented_reason(c).is_none()
+            assert !format_help(.Some(c.clone())).contains("no help available")
+            let p = parse_args([c.clone(), "--help"])?
+            assert p.command == .Help { topic: .Some(c.clone()) }
+        }
+        for c in UNIMPLEMENTED_COMMANDS {
+            assert seen.insert(c.clone())
+            assert unimplemented_reason(c).is_some()
+            let out = run_args([c.clone()])
+            assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
+            assert out.stderr.contains("not implemented")
+        }
+        let st = run_args(["status", "--json"])
+        assert st.exit_code == 0
+        let env = factory_json.parse_envelope(st.stdout)?
+        assert env.data.get("subsystems") is .Some(subs)
+            && subs.get("ported_count") is .Some(pc) && pc.as_u64() == .Some(PORTED_COMMANDS.len())
+            && subs.get("unimplemented_count") is .Some(uc) && uc.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
+            && subs.get("ported") is .Some(pa) && pa.as_array() is .Some(pitems) && pitems.len() == PORTED_COMMANDS.len()
+            && subs.get("unimplemented") is .Some(ua) && ua.as_array() is .Some(uitems) && uitems.len() == UNIMPLEMENTED_COMMANDS.len()
+        assert env.data.get("cli") is .Some(cli)
+            && cli.get("ported_commands") is .Some(cp) && cp.as_u64() == .Some(PORTED_COMMANDS.len())
+            && cli.get("unimplemented_commands") is .Some(cu) && cu.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
+        assert PORTED_COMMANDS.len() == 49
+        assert UNIMPLEMENTED_COMMANDS.len() == 39
+    }
+}
+
+test "catalog and vfs wired commands vfs-resolve list explain win32-stats stub-diff game-profiles" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("USER", "tester")
+
+        // vfs-resolve with explicit --root, TRANSLATOR_HOME, and default ~/Translator.
+        write_txt("/vfs/Windows/System32/kernel32.dll", "stub")?
+        let vr = run_args(["vfs-resolve", "--root", "/vfs", "C:\\windows\\system32\\KERNEL32.DLL", "--json"])
+        std.r#test.assert_msg(vr.exit_code == 0, "vfs-resolve failed: ${vr.stderr}")
+        let vr_env = factory_json.parse_envelope(vr.stdout)?
+        assert vr_env.command == "vfs-resolve"
+        assert vr_env.data.get("translator_root") is .Some(v) && v.as_str() == .Some("/vfs")
+        assert vr_env.data.get("resolutions") is .Some(arr)
+            && arr.as_array() is .Some(items)
+            && items.len() == 1
+            && items[0].get("host_path") is .Some(hp) && hp.as_str() == .Some("/vfs/Windows/System32/kernel32.dll")
+            && items[0].get("exists") is .Some(ex) && ex.as_bool() == .Some(true)
+        assert run_args(["vfs-resolve", "--root", "/vfs", "C:\\..\\..\\etc\\passwd"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        std.sys.Env.Test.set("TRANSLATOR_HOME", "/env-vfs")
+        let vr_env_out = run_args(["vfs-resolve", "C:\\Windows", "--json"])
+        assert vr_env_out.exit_code == 0
+        assert factory_json.parse_envelope(vr_env_out.stdout)?.data.get("translator_root") is .Some(tr) && tr.as_str() == .Some("/env-vfs")
+        assert run_args(["vfs-resolve", "--root", "/vfs"]).exit_code == 0
+
+        // list with --tier, --status, --top, --category, --search (works without --repo via builtin).
+        let ls = run_args(["list", "--tier", "JIT_ARM64", "--top", "3", "--json"])
+        assert ls.exit_code == 0
+        let ls_env = factory_json.parse_envelope(ls.stdout)?
+        assert ls_env.data.get("shown_count") is .Some(sc) && sc.as_u64() == .Some(3)
+        assert ls_env.data.get("truncated") is .Some(tc) && tc.as_bool() == .Some(true)
+        assert run_args(["list", "--status", "verified", "--top", "2"]).exit_code == 0
+        assert run_args(["list", "--tier", "bogus"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["list", "--status", "bogus"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // explain by mnemonic and by ID, plus unknown mnemonic.
+        let ex_add = run_args(["explain", "add", "--json"])
+        assert ex_add.exit_code == 0
+        let ex_env = factory_json.parse_envelope(ex_add.stdout)?
+        assert ex_env.data.get("count") is .Some(c) && (c.as_u64() ?? 0) >= 1
+        assert run_args(["explain", "GP_MOV_RR"]).exit_code == 0
+        assert run_args(["explain", "NO_SUCH_OP_XYZ"]).exit_code == factory_json.exit_codes.RUNTIME_ERROR
+
+        // Seed minimal repo for win32-stats, stub-diff, and game-profiles.
+        let ws = "/ws"
+        write_txt("$ws/Cargo.toml", "[workspace]\n")?
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::kernel32::CloseHandle\tcrates/win32-rt/src/kernel32/file.rs\nws2_32.dll\tWSAStartup\t-\tNET_RPC\tpartial\twin32_rt::ws2_32::WSAStartup\tcrates/win32-rt/src/ws2_32.rs\n"
+        write_txt("$ws/db/win32_apis.tsv", win_tsv)?
+
+        let w32 = run_args(["win32-stats", "--repo", ws.clone(), "--search", "CreateFile", "--json"])
+        assert w32.exit_code == 0
+        let w32_env = factory_json.parse_envelope(w32.stdout)?
+        assert w32_env.data.get("total_apis") is .Some(ta) && ta.as_u64() == .Some(3)
+        assert w32_env.data.get("total_dlls") is .Some(td) && td.as_u64() == .Some(2)
+        assert w32_env.data.get("matches") is .Some(ma) && ma.as_array() is .Some(mi) && mi.len() == 1
+        assert run_args(["win32-stats", "--repo", ws.clone()]).exit_code == 0
+
+        // stub-diff: repo baseline vs live workspace scan, two .tsv files, and two .json snapshots.
+        let hdr = factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER
+        write_txt("$ws/db/stub_inventory.tsv", "$hdr\n")?
+        write_txt("$ws/crates/probe/src/lib.rs", "pub fn alpha() { stub!(\"todo\"); }\n")?
+        let sd_ws = run_args(["stub-diff", "--repo", ws.clone(), "--check", "--json"])
+        assert sd_ws.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        let sd_ws_env = factory_json.parse_error_envelope(sd_ws.stdout)?
+        assert sd_ws_env.command == "stub-diff"
+        assert run_args(["stub-diff", "--repo", ws.clone()]).exit_code == 0
+
+        write_txt("/s/a.tsv", "$hdr\nkernel32.dll\tOldFn\tstub\tcrates/a/src/lib.rs\t1\td\n")?
+        write_txt("/s/b.tsv", "$hdr\nkernel32.dll\tNewFn\tstub\tcrates/a/src/lib.rs\t2\td\n")?
+        let sd_tsv = run_args(["stub-diff", "/s/a.tsv", "/s/b.tsv", "--json"])
+        assert sd_tsv.exit_code == 0
+        let sd_tsv_env = factory_json.parse_envelope(sd_tsv.stdout)?
+        assert sd_tsv_env.data.get("mode") is .Some(m) && m.as_str() == .Some("inventory_tsv")
+        assert sd_tsv_env.data.get("added_count") is .Some(ac) && ac.as_u64() == .Some(1)
+        assert sd_tsv_env.data.get("removed_count") is .Some(rc) && rc.as_u64() == .Some(1)
+
+        write_txt("/s/r1.json", "{\"entries\":[{\"dll\":\"k.dll\",\"api\":\"A\",\"kind\":\"stub\",\"hits\":2,\"first_frame\":1,\"first_guest_caller\":\"0x1\"}]}")?
+        write_txt("/s/r2.json", "{\"entries\":[{\"dll\":\"k.dll\",\"api\":\"A\",\"kind\":\"stub\",\"hits\":5,\"first_frame\":1,\"first_guest_caller\":\"0x1\"},{\"dll\":\"k.dll\",\"api\":\"B\",\"kind\":\"stub\",\"hits\":1,\"first_frame\":2,\"first_guest_caller\":\"0x2\"}]}")?
+        let sd_json = run_args(["stub-diff", "/s/r1.json", "/s/r2.json", "--json"])
+        assert sd_json.exit_code == 0
+        let sd_jenv = factory_json.parse_envelope(sd_json.stdout)?
+        assert sd_jenv.data.get("mode") is .Some(m) && m.as_str() == .Some("runtime_json")
+        assert sd_jenv.data.get("added_count") is .Some(ac) && ac.as_u64() == .Some(1)
+        assert sd_jenv.data.get("changed_count") is .Some(cc) && cc.as_u64() == .Some(1)
+        assert run_args(["stub-diff", "/s/r1.json", "/s/r2.json"]).exit_code == 0
+
+        // game-profiles (and alias games-audit) inspects engine catalog + games/*/game.toml.
+        write_txt("$ws/games/_template/game.toml", "[app]\nid = \"my-game\"\nname = \"My Game\"\nexe = \"MyGame.exe\"\n")?
+        write_txt("$ws/games/sample-app/game.toml", "[app]\nid = \"sample-app\"\nname = \"Sample App\"\nexe = \"Sample.exe\"\n")?
+        let gp = run_args(["games-audit", "--repo", ws.clone(), "--json"])
+        std.r#test.assert_msg(gp.exit_code == 0, "game-profiles failed: ${gp.stderr}")
+        let gp_env = factory_json.parse_envelope(gp.stdout)?
+        assert gp_env.command == "game-profiles"
+        assert gp_env.data.get("profiles_count") is .Some(pc) && (pc.as_u64() ?? 0) == 12
+        assert gp_env.data.get("manifests_count") is .Some(mc) && mc.as_u64() == .Some(2)
+        assert run_args(["game-profiles", "--repo", ws.clone(), "--sync", "--tsv", "/out/gp.tsv"]).exit_code == 0
+        assert run_args(["game-profiles", "--repo", ws.clone(), "--check", "--tsv", "/out/gp.tsv"]).exit_code == 0
+        write_txt("/out/gp.tsv", "stale\n")?
+        assert run_args(["game-profiles", "--repo", ws, "--check", "--tsv", "/out/gp.tsv"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}
+
+test "aot-prewarm and verify-x86 wired commands" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+        // `mov eax, 42; ret`
+        let pe = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", b"")?
+        write_bin("/bin/mini.exe", move pe)?
+
+        // aot-prewarm --out (and alias prewarm-aot)
+        let ap = run_args(["prewarm-aot", "/bin/mini.exe", "--out", "/aot/mini.aot", "--max-blocks", "16", "--json"])
+        std.r#test.assert_msg(ap.exit_code == 0, "aot-prewarm failed: ${ap.stdout}\n${ap.stderr}")
+        let ap_env = factory_json.parse_envelope(ap.stdout)?
+        assert ap_env.command == "aot-prewarm"
+        assert ap_env.data.get("written") is .Some(w) && w.as_bool() == .Some(true)
+        assert ap_env.data.get("blocks_compiled") is .Some(bc) && (bc.as_u64() ?? 0) >= 1
+        assert ap_env.data.get("blocks_skipped").is_some()
+        assert ap_env.data.get("skipped_decode").is_some()
+        assert ap_env.data.get("skipped_bailout").is_some()
+        assert ap_env.data.get("stub_banks") is .Some(sb) && (sb.as_u64() ?? 0) >= 1
+        assert ap_env.data.get("truncated_by_limit") is .Some(tl) && tl.as_bool() == .Some(false)
+        assert std.sys.Fs.exists("/aot/mini.aot")?
+
+        // aot-prewarm --aot-dir via AotStore.save_prewarmed
+        let ap_dir = run_args(["aot-prewarm", "/bin/mini.exe", "--aot-dir", "/aot-store", "--json"])
+        assert ap_dir.exit_code == 0
+        let ap_dir_env = factory_json.parse_envelope(ap_dir.stdout)?
+        assert ap_dir_env.data.get("output_path") is .Some(op) && op.as_str() is .Some(ops) && ops.starts_with("/aot-store/") && ops.ends_with(".aot")
+
+        // Emitted .aot is accepted directly by aot-static-obj.
+        assert run_args(["aot-static-obj", "/aot/mini.aot", "--out", "/aot/mini.aot.o", "--platform", "ios"]).exit_code == 0
+
+        // --max-blocks 0 honestly flags truncated_by_limit.
+        let ap_lim = run_args(["aot-prewarm", "/bin/mini.exe", "--dry-run", "--max-blocks", "0", "--json"])
+        assert ap_lim.exit_code == 0
+        let ap_lim_env = factory_json.parse_envelope(ap_lim.stdout)?
+        assert ap_lim_env.data.get("written") is .Some(w) && w.as_bool() == .Some(false)
+        assert ap_lim_env.data.get("truncated_by_limit") is .Some(tl) && tl.as_bool() == .Some(true)
+
+        // Live-profile-only flags and mutually exclusive --out/--aot-dir exit 2.
+        assert run_args(["aot-prewarm", "/bin/mini.exe", "--with-pso-prewarm"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-prewarm", "/bin/mini.exe", "--profile", "live"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-prewarm", "/bin/mini.exe", "--out", "/a.aot", "--aot-dir", "/d"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // verify-x86 --corpus --tier 1 --json
+        let vx = run_args(["verify-x86", "--corpus", "--tier", "1", "--json"])
+        std.r#test.assert_msg(vx.exit_code == 0, "verify-x86 tier 1 failed: ${vx.stdout}\n${vx.stderr}")
+        let vx_env = factory_json.parse_envelope(vx.stdout)?
+        assert vx_env.command == "verify-x86"
+        assert vx_env.data.get("diverged") is .Some(d) && d.as_u64() == .Some(0)
+        assert vx_env.data.get("errors") is .Some(e) && e.as_u64() == .Some(0)
+        assert vx_env.data.get("passed") is .Some(p) && (p.as_u64() ?? 0) > 0
+
+        // verify-x86 --fuzz --seed --tier 1 --json (via alias x86-verify)
+        let vf = run_args(["x86-verify", "--fuzz", "6", "--seed", "0x1234", "--tier", "1", "--json"])
+        assert vf.exit_code == 0
+        let vf_env = factory_json.parse_envelope(vf.stdout)?
+        assert vf_env.data.get("mode") is .Some(m) && m.as_str() == .Some("fuzz")
+        assert vf_env.data.get("fuzz_count") is .Some(fc) && fc.as_u64() == .Some(6)
+
+        // verify-x86 <pe-path> non-executing static block audit
+        let vp = run_args(["verify-x86", "/bin/mini.exe", "--json"])
+        assert vp.exit_code == 0
+        let vp_env = factory_json.parse_envelope(vp.stdout)?
+        assert vp_env.data.get("mode") is .Some(m) && m.as_str() == .Some("pe-static")
+        assert vp_env.data.get("executed") is .Some(ex) && ex.as_bool() == .Some(false)
+        assert vp_env.data.get("blocks_sampled") is .Some(bs) && (bs.as_u64() ?? 0) >= 1
+        assert run_args(["verify-x86", "/bin/mini.exe", "--tier", "2"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // verify-x86 --oracle honestly rejected with exit 2 naming Rosetta 2.
+        let vo = run_args(["verify-x86", "--oracle"])
+        assert vo.exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert vo.stderr.contains("Rosetta 2")
+        let vo_j = run_args(["verify-x86", "--oracle-dir", "/tmp", "--json"])
+        assert vo_j.exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert factory_json.parse_error_envelope(vo_j.stdout)?.error is .Some(msg) && msg.contains("Rosetta 2")
+    }
+}
+
+test "shader-convert precompile-shaders and pspc-inspect wired commands" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+        std.sys.Env.Test.set("PORT_METAL_BIN", "/missing/metal")
+        std.sys.Env.Test.set("PORT_METALLIB_BIN", "/missing/metallib")
+
+        // shader-convert: SM 1-3 -> MSL translation
+        write_bin("/sh/vs1.bin", sample_sm13_vs())?
+        let sc = run_args(["shader-convert", "/sh/vs1.bin", "--format", "sm13", "--profile", "strict", "--out", "/sh/vs1.metal", "--json"])
+        std.r#test.assert_msg(sc.exit_code == 0, "shader-convert failed: ${sc.stdout}\n${sc.stderr}")
+        let sc_env = factory_json.parse_envelope(sc.stdout)?
+        assert sc_env.command == "shader-convert"
+        assert sc_env.data.get("compiled_metallib") is .Some(cm) && cm.as_bool() == .Some(false)
+        assert sc_env.data.get("producer") is .Some(pr) && pr.as_str() == .Some("native-sm1-3")
+        assert sc_env.data.get("msl") is .Some(msl) && msl.as_str() is .Some(s) && s.contains("vertex")
+        assert std.sys.Fs.exists("/sh/vs1.metal")?
+        assert run_args(["shader-convert", "/sh/vs1.bin", "--profile", "compat"]).exit_code == 0
+
+        // shader-convert --metallib returns honest non-zero ToolchainUnavailable when metal is absent.
+        let scm = run_args(["shader-convert", "/sh/vs1.bin", "--metallib", "--json"])
+        assert scm.exit_code == factory_json.exit_codes.RUNTIME_ERROR
+        assert factory_json.parse_error_envelope(scm.stdout)?.error is .Some(msg) && msg.contains("ToolchainUnavailable")
+        assert run_args(["shader-convert", "/sh/vs1.bin", "--metallib", "--msl-only"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // precompile-shaders: embedded SPIR-V in PE32+ .rdata
+        let spv = sample_spirv_noop_compute()
+        let pe = make_test_pe_with_sections(b"\xC3", spv.view_of())?
+        write_bin("/bin/with_spv.exe", move pe)?
+
+        let ps_dry = run_args(["shader-precompile", "/bin/with_spv.exe", "--dry-run", "--json"])
+        std.r#test.assert_msg(ps_dry.exit_code == 0, "precompile-shaders dry-run failed: ${ps_dry.stdout}\n${ps_dry.stderr}")
+        let ps_dry_env = factory_json.parse_envelope(ps_dry.stdout)?
+        assert ps_dry_env.command == "precompile-shaders"
+        assert ps_dry_env.data.get("unique_hits") is .Some(uh) && uh.as_u64() == .Some(1)
+
+        let ps_tr = run_args(["precompile-shaders", "/bin/with_spv.exe", "--translate-only", "--json"])
+        std.r#test.assert_msg(ps_tr.exit_code == 0, "precompile-shaders translate-only failed: ${ps_tr.stdout}\n${ps_tr.stderr}")
+        let ps_tr_env = factory_json.parse_envelope(ps_tr.stdout)?
+        assert ps_tr_env.data.get("counts") is .Some(cnt) && cnt.get("ok") is .Some(okv) && okv.as_u64() == .Some(1)
+
+        let ps_cmp = run_args(["precompile-shaders", "/bin/with_spv.exe", "--cache-dir", "/scache", "--json"])
+        assert ps_cmp.exit_code == factory_json.exit_codes.RUNTIME_ERROR
+        assert factory_json.parse_error_envelope(ps_cmp.stdout)?.error is .Some(msg) && msg.contains("ToolchainUnavailable")
+        assert run_args(["precompile-shaders", "/bin/with_spv.exe", "--dry-run", "--translate-only"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // pspc-inspect: valid PSPC v1 archive and corrupted byte rejection.
+        let pspc_bytes = port_loader_diag.encode(port_loader_diag.PspcArchive {
+            version: 1u32
+            flags: port_loader_diag.PSPC_FLAG_SEALED
+            entries: [
+                port_loader_diag.PspcEntry {
+                    pipeline_key: shader_types.Hash128.from_u64(1u64)
+                    shader_key: shader_types.Hash128.from_u64(2u64)
+                    kind: .Compute
+                    payload: [1u8, 2u8, 3u8, 4u8]
+                },
+                port_loader_diag.PspcEntry {
+                    pipeline_key: shader_types.Hash128.from_u64(3u64)
+                    shader_key: shader_types.Hash128.from_u64(4u64)
+                    kind: .Render
+                    payload: [9u8, 8u8]
+                },
+            ]
+        })?
+        let corrupt_pspc = pspc_bytes.clone()
+        corrupt_pspc[corrupt_pspc.len() - 1] = corrupt_pspc[corrupt_pspc.len() - 1] ^ 0xFFu8
+        write_bin("/pspc/ok.pspc", move pspc_bytes)?
+        write_bin("/pspc/bad.pspc", move corrupt_pspc)?
+
+        let pi = run_args(["pspc-inspect", "/pspc/ok.pspc", "--json"])
+        std.r#test.assert_msg(pi.exit_code == 0, "pspc-inspect failed: ${pi.stderr}")
+        let pi_env = factory_json.parse_envelope(pi.stdout)?
+        assert pi_env.data.get("valid") is .Some(v) && v.as_bool() == .Some(true)
+        assert pi_env.data.get("sealed") is .Some(s) && s.as_bool() == .Some(true)
+        assert pi_env.data.get("entry_count") is .Some(ec) && ec.as_u64() == .Some(2)
+        assert pi_env.data.get("total_payload_bytes") is .Some(tb) && tb.as_u64() == .Some(6)
+        assert run_args(["pspc-inspect", "/pspc/ok.pspc", "--entries"]).exit_code == 0
+        assert run_args(["pspc-inspect", "/pspc/bad.pspc"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}
+
+test "ios-bundle plan upgrade pso-prewarm plan and provisioning-inspect" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+        write_bin("/p/dev.mobileprovision", sample_mobileprovision_bytes())?
+        write_txt("/game/data.bin", "payload")?
+
+        // provisioning-inspect always reports cms_signature_verified: false.
+        let prv = run_args([
+            "provisioning-inspect", "/p/dev.mobileprovision",
+            "--bundle-id", "com.example.sample.ios",
+            "--udid", "00008140-TEST0001",
+            "--json",
+        ])
+        std.r#test.assert_msg(prv.exit_code == 0, "provisioning-inspect failed: ${prv.stderr}")
+        let prv_env = factory_json.parse_envelope(prv.stdout)?
+        assert prv_env.data.get("cms_signature_verified") is .Some(v) && v.as_bool() == .Some(false)
+        assert prv_env.data.get("bundle_id_check") is .Some(bc) && bc.get("matches") is .Some(m) && m.as_bool() == .Some(true)
+        assert prv_env.data.get("udid_check") is .Some(uc) && uc.get("included") is .Some(inc) && inc.as_bool() == .Some(true)
+        assert run_args(["provisioning-inspect", "/p/dev.mobileprovision"]).exit_code == 0
+
+        // ios-bundle --plan validates reverse-DNS, zero-MAP_JIT entitlements XML, and profile.
+        let ib = run_args([
+            "ios-bundle", "/game", "--plan",
+            "--out", "/out/Sample.ipa",
+            "--title", "Sample",
+            "--bundle-id", "com.example.sample.ios",
+            "--team-id", "TEAM000001",
+            "--static-aot", "/aot/sample.aot.o",
+            "--provisioning-profile", "/p/dev.mobileprovision",
+            "--increased-memory-limit",
+            "--json",
+        ])
+        std.r#test.assert_msg(ib.exit_code == 0, "ios-bundle --plan failed: ${ib.stdout}\n${ib.stderr}")
+        let ib_env = factory_json.parse_envelope(ib.stdout)?
+        assert ib_env.data.get("executed") is .Some(v) && v.as_bool() == .Some(false)
+        assert ib_env.data.get("zero_map_jit") is .Some(v) && v.as_bool() == .Some(true)
+        assert ib_env.data.get("reverse_dns_valid") is .Some(v) && v.as_bool() == .Some(true)
+        assert ib_env.data.get("output_mode") is .Some(v) && v.as_str() == .Some("ipa")
+        assert ib_env.data.get("entitlements_plist_xml") is .Some(xml)
+            && xml.as_str() is .Some(xs)
+            && xs.contains("TEAM000001.com.example.sample.ios")
+            && !xs.contains("allow-jit")
+        assert ib_env.data.get("provisioning_profile") is .Some(pp)
+            && pp.get("cms_signature_verified") is .Some(cv) && cv.as_bool() == .Some(false)
+
+        // Reject invalid bundle ID, --allow-jit, and --require-static-aot without objects.
+        assert run_args(["ios-bundle", "/game", "--plan", "--bundle-id", "notreversedns"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["ios-bundle", "/game", "--plan", "--allow-jit"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["ios-bundle", "/game", "--plan", "--require-static-aot"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // pso-prewarm without --plan exits 2 naming MTL4Archive.
+        let pp_live = run_args(["pso-prewarm"])
+        assert pp_live.exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert pp_live.stderr.contains("MTL4Archive")
+
+        // pso-prewarm --plan always reports archive_compiled: false (dir and file forms).
+        write_bin("/pso/records.p2m", [])?
+        write_txt("/cache/precompiled.tsv", "port-precompiled-v2\tpf2-native-0123456789abcdef0123456789abcdef\t26.0\t1009\tfalse\t0\t0\t00000000000000000000000000000000\tnative\tios\n")?
+        let pp_dir = run_args(["prewarm-pso", "--plan", "--manifest", "/pso", "--cache-dir", "/cache", "--json"])
+        std.r#test.assert_msg(pp_dir.exit_code == 0, "pso-prewarm --plan failed: ${pp_dir.stdout}\n${pp_dir.stderr}")
+        let pp_env = factory_json.parse_envelope(pp_dir.stdout)?
+        assert pp_env.command == "pso-prewarm"
+        assert pp_env.data.get("archive_compiled") is .Some(v) && v.as_bool() == .Some(false)
+        assert pp_env.data.get("mode") is .Some(v) && v.as_str() == .Some("plan")
+        assert pp_env.data.get("complete") is .Some(v) && v.as_bool() == .Some(true)
+
+        let pp_file = run_args(["pso-prewarm", "--plan", "--manifest", "/pso/records.p2m", "--index", "/cache/precompiled.tsv"])
+        assert pp_file.exit_code == 0 && pp_file.stdout.contains("archive_compiled=false")
+    }
+}
+
+test "live repo catalog commands win32-stats list explain game-profiles and stub-diff" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_guest_mem.GuestMemSys } {
+        let w32 = run_args(["win32-stats", "--repo", "..", "--json"])
+        assert w32.exit_code == 0
+        assert factory_json.parse_envelope(w32.stdout)?.data.get("total_apis") is .Some(v) && (v.as_u64() ?? 0) > 100
+
+        let ls = run_args(["list", "--repo", "..", "--top", "3", "--json"])
+        assert ls.exit_code == 0
+        assert factory_json.parse_envelope(ls.stdout)?.data.get("shown_count") is .Some(v) && v.as_u64() == .Some(3)
+
+        let ex = run_args(["explain", "ADD", "--repo", "..", "--json"])
+        assert ex.exit_code == 0
+        assert factory_json.parse_envelope(ex.stdout)?.data.get("count") is .Some(v) && (v.as_u64() ?? 0) >= 1
+
+        let gp = run_args(["game-profiles", "--repo", "..", "--json"])
+        assert gp.exit_code == 0
+        let gp_env = factory_json.parse_envelope(gp.stdout)?
+        assert gp_env.data.get("profiles_count") is .Some(v) && v.as_u64() == .Some(12)
+        assert gp_env.data.get("manifests_count") is .Some(v) && (v.as_u64() ?? 0) >= 1
+
+        let sd = run_args(["stub-diff", "--repo", "..", "--check", "--json"])
+        assert sd.exit_code == 0
     }
 }

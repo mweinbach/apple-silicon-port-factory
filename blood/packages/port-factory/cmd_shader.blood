@@ -1,5 +1,8 @@
-/// Shader format catalog and offline shader/cache inspection commands backed by
-/// `shader_cache` (`shader-formats`, `shader-inspect`).
+/// Shader format catalog, offline shader/cache inspection, shader translation
+/// and `.metallib` compilation, embedded PE shader precompilation, and `PSPC` v1
+/// binary cache inspection commands backed by `shader_cache`, `shader_hub`,
+/// `vulkan_shader_hub`, and `port_loader_diag` (`shader-formats`, `shader-inspect`,
+/// `shader-convert`, `precompile-shaders`, `pspc-inspect`).
 namespace port_factory
 
 priv fn map_shader_cache(e: shader_cache.CacheError) -> CmdError {
@@ -238,5 +241,603 @@ priv fn cmd_shader_inspect(opts: GlobalOptions, paths: [str]) -> CliOutput needs
         }
     }
     b.push_line("Note: format detection + .aw2s checksum verification only (deep DXIL/DXBC/SPIR-V bytecode reflection not performed).")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Shared `shader_hub` / `vulkan_shader_hub` helpers
+// ---------------------------------------------------------------------------
+
+priv fn map_hub_err(e: shader_hub.HubError) -> CmdError {
+    match e {
+        .InvalidInput { .. } => usage_error(e.message())
+        .ToolchainUnavailable { message } => runtime_error("ToolchainUnavailable: $message")
+        _ => runtime_error(e.message())
+    }
+}
+
+priv fn parse_shader_input_format(raw: str) -> Option<shader_hub.ShaderInputFormat> fails { CmdError } {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => .None
+        "sm13" | "sm1-3" | "sm1_3" | "d3d9" => .Some(.Sm13)
+        "dxbc" | "dxbc-sm45" | "dxbc_sm45" | "dxbc-fxc" | "sm4" | "sm5" => .Some(.DxbcSm45)
+        "dxil" | "dxil-sm6" | "dxil_sm6" | "sm6" => .Some(.DxilSm6)
+        "spirv" | "spv" => .Some(.Spirv)
+        "msl" | "metal" => .Some(.MslSource)
+        "mtlb" | "metallib" => .Some(.Mtlb)
+        "wgsl" => .Some(.Wgsl)
+        _ => fail usage_error("invalid --format '$raw' (expected auto, sm13, dxbc, dxil, spirv, msl, or mtlb)")
+    }
+}
+
+priv fn parse_shader_profile(raw: str) -> shader_types.Profile fails { CmdError } {
+    match (try shader_types.Profile.parse(raw)) {
+        .Ok(p) => p
+        .Err(_) => fail usage_error("invalid --profile '$raw' (expected strict, compat, or debug-faults)")
+    }
+}
+
+priv fn apply_shader_sdk_std(
+    mut req: shader_hub.ShaderRequest,
+    sdk_raw: str,
+    std_raw: str,
+) -> (shader_types.ApplePlatform, bool) fails { CmdError } {
+    let sdk_l = port_manifest.to_ascii_lower(sdk_raw.trim())
+    let plat: shader_types.ApplePlatform = match sdk_l {
+        "macos" | "macosx" => {
+            req.sdk = .MacOs
+            .MacOS
+        }
+        "ios" | "iphoneos" => {
+            req.sdk = .IOs
+            .Ios
+        }
+        "ios-sim" | "ios-simulator" | "iphonesimulator" => {
+            req.sdk = .IOsSimulator
+            .IosSimulator
+        }
+        _ => fail usage_error("invalid --sdk '$sdk_raw' (expected macos, ios, or ios-sim)")
+    }
+    let std_l = port_manifest.to_ascii_lower(std_raw.trim())
+    match std_l {
+        "metal3.1" | "3.1" => req.msl_std = .Metal3_1
+        "metal3.2" | "3.2" => req.msl_std = .Metal3_2
+        "metal4.0" | "4.0" => req.msl_std = .Metal4_0
+        "metal4.1" | "4.1" => req.msl_std = .Metal4_1
+        _ => fail usage_error("invalid --std '$std_raw' (expected metal3.1, metal3.2, metal4.0, or metal4.1)")
+    }
+    (plat, plat != .MacOS)
+}
+
+// ---------------------------------------------------------------------------
+// shader-convert <FILE> [--format FMT] [--profile strict|compat|debug-faults]
+//                [--entry NAME] [--sdk SDK] [--std STD] [--metallib | --msl-only]
+//                [--out PATH] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct ShaderConvertArgs {
+    input: str
+    format: Option<str>
+    profile: str
+    entry_point: Option<str>
+    sdk: str
+    msl_std: str
+    metallib: bool
+    out_path: Option<str>
+}
+
+priv fn cmd_shader_convert(
+    opts: GlobalOptions,
+    a: ShaderConvertArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let resolved = resolve_cli_read_path(a.input)
+    let bytes = try {
+        shader_cache.read_regular_bytes(resolved, shader_cache.MAX_CACHE_ENTRY_BYTES)?
+    } catch {
+        e => {
+            if !path_exists_any(resolved) {
+                fail usage_error("shader-convert: file not found: ${a.input}")
+            }
+            fail map_shader_cache(e)
+        }
+    }
+
+    let req = shader_hub.ShaderRequest.from_vec(move bytes)
+    req.label = a.input.clone()
+    if a.format is .Some(f_raw) {
+        req.format = parse_shader_input_format(f_raw)?
+    }
+    req.profile = parse_shader_profile(a.profile)?
+    req.entry_point = a.entry_point.clone()
+    let (plat, _) = apply_shader_sdk_std(mut req, a.sdk, a.msl_std)?
+    let _ = plat
+
+    if a.metallib {
+        let effective_fmt = shader_hub.resolve_format(req.bytes, req.format)
+        let art = if effective_fmt == .Mtlb {
+            try {
+                shader_hub.compile_to_metallib_uncached_with_fingerprint(
+                    req,
+                    .None,
+                    shader_hub.PASSTHROUGH_MTLB_FINGERPRINT,
+                )?
+            } catch {
+                e => fail map_hub_err(e)
+            }
+        } else {
+            let tc = try { shader_hub.discover_toolchain_for(req.sdk)? } catch { e => fail map_hub_err(e) }
+            try { shader_hub.compile_to_metallib_uncached(req, tc)? } catch { e => fail map_hub_err(e) }
+        }
+        if a.out_path is .Some(dest) {
+            write_output_file_nofollow(dest, art.metallib.view_of())?
+        }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(13)
+            o.str("input", a.input)
+            o.opt_str("output", a.out_path)
+            o.str("mode", "metallib")
+            o.bool("compiled_metallib", true)
+            o.str("format", art.format.as_str())
+            o.str("producer", art.producer.as_str())
+            o.str("stage", art.stage.as_str())
+            o.str("entry_point", art.entry_point)
+            o.str("key", art.key.to_hex())
+            o.str("input_hash", art.input_hash.to_hex())
+            o.u64("metallib_bytes", art.metallib.len())
+            o.str("toolchain_fingerprint", art.toolchain_fingerprint)
+            o.str_array("warnings", art.warnings)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("shader-convert", o.build()), opts.pretty)
+        }
+        let dest_note = match a.out_path {
+            .Some(dest) => " -> $dest"
+            .None => " (pass --out <file.metallib> to write binary output)"
+        }
+        return CliOutput.ok_text(
+            "compiled ${a.input} [${art.format.as_str()} -> ${art.producer.as_str()}, stage=${art.stage.as_str()}, entry=${art.entry_point}, ${art.metallib.len()} bytes]$dest_note\n",
+        )
+    }
+
+    let tr = try { shader_hub.translate(req)? } catch { e => fail map_hub_err(e) }
+    if a.out_path is .Some(dest) {
+        let msl_bytes: [u8] = tr.msl
+        write_output_file_nofollow(dest, msl_bytes)?
+    }
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(13)
+        o.str("input", a.input)
+        o.opt_str("output", a.out_path)
+        o.str("mode", "translate")
+        o.bool("compiled_metallib", false)
+        o.str("format", tr.format.as_str())
+        o.str("producer", tr.producer.as_str())
+        o.str("stage", tr.stage.as_str())
+        o.str("entry_point", tr.entry_point)
+        o.str("input_hash", tr.input_hash.to_hex())
+        o.u64("bindings_count", tr.reflection.bindings.len())
+        o.u64("msl_bytes", tr.msl.len())
+        o.str_array("warnings", tr.warnings)
+        o.str("msl", tr.msl)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("shader-convert", o.build()), opts.pretty)
+    }
+    if a.out_path is .Some(dest) {
+        return CliOutput.ok_text(
+            "translated ${a.input} [${tr.format.as_str()} -> ${tr.producer.as_str()}, stage=${tr.stage.as_str()}, entry=${tr.entry_point}, ${tr.msl.len()} bytes] -> $dest\n",
+        )
+    }
+    if tr.msl.ends_with("\n") {
+        CliOutput.ok_text(tr.msl)
+    } else {
+        CliOutput.ok_text("${tr.msl}\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// precompile-shaders <PE_OR_DIR...> [--dry-run | --translate-only]
+//                    [--cache-dir DIR] [--namespace NS] [--profile P]
+//                    [--sdk SDK] [--std STD] [--max-results N]
+//                    [--include-discardable] [--no-dedup] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct PrecompileShadersArgs {
+    paths: Vec<str>
+    dry_run: bool
+    translate_only: bool
+    cache_dir: Option<str>
+    namespace_name: str
+    profile: str
+    sdk: str
+    msl_std: str
+    max_results: Option<u64>
+    include_discardable: bool
+    no_dedup: bool
+}
+
+priv struct ScannedHitMeta {
+    pe_name: str
+    section_name: str
+    rva: u32
+    file_offset: u64
+    size: u64
+    format: str
+    hash_hex: str
+    label: str
+}
+
+priv fn batch_counts_json(c: shader_hub.BatchCounts) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(7)
+    o.u64("total", c.total())
+    o.u64("ok", c.ok)
+    o.u64("cache_hits", c.cache_hits)
+    o.u64("misses_compiled", c.misses_compiled())
+    o.u64("unsupported", c.unsupported)
+    o.u64("invalid", c.invalid)
+    o.u64("failed", c.failed)
+    o.build()
+}
+
+priv fn cmd_precompile_shaders(
+    opts: GlobalOptions,
+    a: PrecompileShadersArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let files = collect_pe_files_checked(a.paths, true)?
+    let profile = parse_shader_profile(a.profile)?
+    let probe_req = shader_hub.ShaderRequest.new([])
+    let (_, is_ios) = apply_shader_sdk_std(mut probe_req, a.sdk, a.msl_std)?
+    let target_sdk = probe_req.sdk
+    let target_std = probe_req.msl_std
+
+    let scan_opts = vulkan_shader_hub.PeScanOptions.default()
+    if a.max_results is .Some(mr) { scan_opts.max_results = mr }
+    if a.include_discardable { scan_opts.include_discardable = true }
+    if a.no_dedup { scan_opts.deduplicate = false }
+
+    let total_sections: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let total_valid: u64 = 0u64
+    let total_dups: u64 = 0u64
+    let any_truncated = false
+    let hit_metas: Vec<ScannedHitMeta> = []
+    let requests: Vec<shader_hub.ShaderRequest> = []
+
+    for f in files {
+        let resolved = resolve_cli_read_path(f)
+        let pe_bytes = try {
+            shader_cache.read_regular_bytes(resolved, vulkan_shader_hub.DEFAULT_MAX_PE_IMAGE_BYTES)?
+        } catch {
+            e => fail runtime_error("reading $f: ${e.message()}")
+        }
+        let rep = try {
+            vulkan_shader_hub.scan_pe_shaders_with_options(pe_bytes.view_of(), scan_opts)?
+        } catch {
+            e => fail runtime_error("scanning embedded shaders in $f: ${e.message()}")
+        }
+        total_sections += rep.sections_scanned
+        total_bytes += rep.bytes_scanned
+        total_valid += rep.total_valid_found
+        total_dups += rep.duplicates_skipped
+        if rep.truncated_by_limit { any_truncated = true }
+        let pname = base_file_name(f)
+        for h in rep.hits {
+            let label = "$pname:${h.section_name}@${factory_json.fmt_hex_prefixed(h.rva.to_u64(), 1)}"
+            hit_metas.push(ScannedHitMeta {
+                pe_name: pname.clone()
+                section_name: h.section_name.clone()
+                rva: h.rva
+                file_offset: h.file_offset
+                size: h.size
+                format: h.format.as_str()
+                hash_hex: h.hash.to_hex()
+                label: label.clone()
+            })
+            if !a.dry_run {
+                let blob = try { h.slice(pe_bytes.view_of())? } catch {
+                    e => fail runtime_error("slicing shader $label: ${e.message()}")
+                }
+                let req = shader_hub.ShaderRequest.new(blob)
+                req.label = move label
+                req.format = .Some(h.format)
+                req.profile = profile
+                req.sdk = target_sdk
+                req.msl_std = target_std
+                requests.push(move req)
+            }
+        }
+    }
+
+    let action = if a.dry_run {
+        "dry-run"
+    } else if a.translate_only {
+        "translate-only"
+    } else {
+        "compile"
+    }
+
+    if a.dry_run {
+        if opts.json {
+            let hits_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(hit_metas.len())
+            for hm in hit_metas {
+                let ho = factory_json.JsonObj.with_capacity(8)
+                ho.str("label", hm.label)
+                ho.str("binary", hm.pe_name)
+                ho.str("section", hm.section_name)
+                ho.str("rva", factory_json.fmt_hex_prefixed(hm.rva.to_u64(), 8))
+                ho.u64("file_offset", hm.file_offset)
+                ho.u64("size_bytes", hm.size)
+                ho.str("format", hm.format)
+                ho.str("hash", hm.hash_hex)
+                hits_arr.push(ho.build())
+            }
+            let o = factory_json.JsonObj.with_capacity(10)
+            o.str("action", action)
+            o.bool("compiled_metallib", false)
+            o.u64("binaries_scanned", files.len())
+            o.u64("sections_scanned", total_sections)
+            o.u64("bytes_scanned", total_bytes)
+            o.u64("total_valid_found", total_valid)
+            o.u64("unique_hits", hit_metas.len())
+            o.u64("duplicates_skipped", total_dups)
+            o.bool("truncated_by_limit", any_truncated)
+            o.val("hits", .Array { items: hits_arr })
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("precompile-shaders", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.with_capacity(512)
+        b.push_line("=== Precompile Shaders (dry-run): ${files.len()} PE binary(s) ===")
+        b.push_line("  Scanned : sections=$total_sections, bytes=$total_bytes, valid_found=$total_valid, unique=${hit_metas.len()}, duplicates_skipped=$total_dups, truncated=$any_truncated")
+        for hm in hit_metas {
+            b.push_line("  - ${hm.label} [${hm.format}, ${hm.size} B, hash=${hm.hash_hex}]")
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if a.translate_only {
+        let sum = shader_hub.batch_translate(requests.view_of())
+        let c = sum.counts
+        if opts.json {
+            let items_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(sum.items.len())
+            for it in sum.items {
+                let io = factory_json.JsonObj.with_capacity(8)
+                io.u64("index", it.index)
+                io.str("label", it.label)
+                match it.result {
+                    .Ok(tr) => {
+                        io.str("status", "ok")
+                        io.str("format", tr.format.as_str())
+                        io.str("producer", tr.producer.as_str())
+                        io.str("stage", tr.stage.as_str())
+                        io.str("entry_point", tr.entry_point)
+                        io.u64("msl_bytes", tr.msl.len())
+                    }
+                    .Err(err) => {
+                        let st = if err.is_unsupported() {
+                            "unsupported"
+                        } else if err.is_invalid() {
+                            "invalid"
+                        } else {
+                            "failed"
+                        }
+                        io.str("status", st)
+                        io.str("error", err.message())
+                    }
+                }
+                items_arr.push(io.build())
+            }
+            let o = factory_json.JsonObj.with_capacity(11)
+            o.str("action", action)
+            o.bool("compiled_metallib", false)
+            o.u64("binaries_scanned", files.len())
+            o.u64("sections_scanned", total_sections)
+            o.u64("bytes_scanned", total_bytes)
+            o.u64("total_valid_found", total_valid)
+            o.u64("unique_hits", hit_metas.len())
+            o.u64("duplicates_skipped", total_dups)
+            o.bool("truncated_by_limit", any_truncated)
+            o.val("counts", batch_counts_json(c))
+            o.val("items", .Array { items: items_arr })
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("precompile-shaders", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.with_capacity(512)
+        b.push_line("=== Precompile Shaders (translate-only): ${files.len()} PE binary(s) ===")
+        b.push_line("  Scanned : sections=$total_sections, bytes=$total_bytes, valid_found=$total_valid, unique=${hit_metas.len()}, duplicates_skipped=$total_dups")
+        b.push_line("  Results : total=${c.total()}, ok=${c.ok}, unsupported=${c.unsupported}, invalid=${c.invalid}, failed=${c.failed}")
+        return CliOutput.ok_text(b.finish())
+    }
+
+    // Full `.metallib` compile mode: verify Metal toolchain availability upfront so
+    // CLT-only hosts fail honestly with `ToolchainUnavailable` instead of silently succeeding.
+    let tc = try { shader_hub.discover_toolchain_for(target_sdk)? } catch { e => fail map_hub_err(e) }
+    let cache_cfg = match a.cache_dir {
+        .Some(dir) => shader_types.CacheConfig {
+            disk_dir: .Some(dir.clone())
+            memory_limit_bytes: 256u64 << 20
+        }
+        .None => shader_cache.cache_config_from_env(is_ios)
+    }
+    let cache = try { shader_cache.ShaderCache.new(cache_cfg, a.namespace_name)? } catch {
+        e => fail map_shader_cache(e)
+    }
+    let sum = shader_hub.batch_compile(requests.view_of(), tc, mut cache)
+    for it in sum.items {
+        if it.result is .Err(.ToolchainUnavailable { message }) {
+            fail runtime_error("ToolchainUnavailable: $message")
+        }
+    }
+    let c = sum.counts
+    let code = if c.failed > 0u64 {
+        factory_json.exit_codes.RUNTIME_ERROR
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if c.failed > 0u64 {
+        .Some("precompile-shaders: ${c.failed} shader(s) failed compilation")
+    } else {
+        .None
+    }
+    if opts.json {
+        let items_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(sum.items.len())
+        for it in sum.items {
+            let io = factory_json.JsonObj.with_capacity(9)
+            io.u64("index", it.index)
+            io.str("label", it.label)
+            match it.result {
+                .Ok(art) => {
+                    io.str("status", "ok")
+                    io.bool("cache_hit", art.cache_hit)
+                    io.str("format", art.format.as_str())
+                    io.str("producer", art.producer.as_str())
+                    io.str("stage", art.stage.as_str())
+                    io.str("key", art.key.to_hex())
+                    io.u64("metallib_bytes", art.metallib.len())
+                }
+                .Err(err) => {
+                    let st = if err.is_unsupported() {
+                        "unsupported"
+                    } else if err.is_invalid() {
+                        "invalid"
+                    } else {
+                        "failed"
+                    }
+                    io.str("status", st)
+                    io.str("error", err.message())
+                }
+            }
+            items_arr.push(io.build())
+        }
+        let o = factory_json.JsonObj.with_capacity(13)
+        o.str("action", action)
+        o.bool("compiled_metallib", true)
+        o.opt_str("cache_dir", cache.config().disk_dir)
+        o.str("namespace", a.namespace_name)
+        o.u64("binaries_scanned", files.len())
+        o.u64("sections_scanned", total_sections)
+        o.u64("bytes_scanned", total_bytes)
+        o.u64("total_valid_found", total_valid)
+        o.u64("unique_hits", hit_metas.len())
+        o.u64("duplicates_skipped", total_dups)
+        o.bool("truncated_by_limit", any_truncated)
+        o.val("counts", batch_counts_json(c))
+        o.val("items", .Array { items: items_arr })
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("precompile-shaders", code, o.build(), err_msg),
+            opts.pretty,
+        )
+    }
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Precompile Shaders (compile): ${files.len()} PE binary(s) ===")
+    b.push_line("  Scanned : sections=$total_sections, bytes=$total_bytes, valid_found=$total_valid, unique=${hit_metas.len()}, duplicates_skipped=$total_dups")
+    b.push_line("  Results : total=${c.total()}, ok=${c.ok} (cache_hits=${c.cache_hits}, compiled=${c.misses_compiled()}), unsupported=${c.unsupported}, invalid=${c.invalid}, failed=${c.failed}")
+    CliOutput.text(code, b.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// pspc-inspect <FILE> [--entries] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn pspc_kind_str(k: port_loader_diag.PspcEntryKind) -> str {
+    match k {
+        .Compute => "compute"
+        .Render => "render"
+        .Mesh => "mesh"
+        .Raytracing => "raytracing"
+        .Library => "library"
+    }
+}
+
+priv fn cmd_pspc_inspect(
+    opts: GlobalOptions,
+    path: str,
+    show_all_entries: bool,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let resolved = resolve_cli_read_path(path)
+    if !path_exists_any(resolved) {
+        fail usage_error("pspc-inspect: file not found: $path")
+    }
+    let bytes = try {
+        shader_cache.read_regular_bytes(resolved, port_loader_diag.PSPC_MAX_FILE_BYTES)?
+    } catch {
+        e => fail map_shader_cache(e)
+    }
+    let hdr = try { port_loader_diag.validate(bytes.view_of())? } catch {
+        e => fail verify_error("$path: ${e.message()}")
+    }
+    let archive = try { port_loader_diag.decode(bytes.view_of())? } catch {
+        e => fail verify_error("$path: ${e.message()}")
+    }
+
+    let compressed = (hdr.flags & port_loader_diag.PSPC_FLAG_COMPRESSED) != 0u32
+    let sealed = (hdr.flags & port_loader_diag.PSPC_FLAG_SEALED) != 0u32
+    let n_compute: u64 = 0u64
+    let n_render: u64 = 0u64
+    let n_mesh: u64 = 0u64
+    let n_rt: u64 = 0u64
+    let n_lib: u64 = 0u64
+    let total_payload: u64 = 0u64
+    for e in archive.entries {
+        total_payload += e.payload.len()
+        match e.kind {
+            .Compute => n_compute += 1u64
+            .Render => n_render += 1u64
+            .Mesh => n_mesh += 1u64
+            .Raytracing => n_rt += 1u64
+            .Library => n_lib += 1u64
+        }
+    }
+
+    if opts.json {
+        let bk = factory_json.JsonObj.with_capacity(5)
+        bk.u64("compute", n_compute)
+        bk.u64("render", n_render)
+        bk.u64("mesh", n_mesh)
+        bk.u64("raytracing", n_rt)
+        bk.u64("library", n_lib)
+
+        let entries_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(archive.entries.len())
+        for i in 0u64..archive.entries.len() {
+            let e = archive.entries[i]
+            let eo = factory_json.JsonObj.with_capacity(6)
+            eo.u64("index", i)
+            eo.str("pipeline_key", e.pipeline_key.to_hex())
+            eo.str("shader_key", e.shader_key.to_hex())
+            eo.str("kind", pspc_kind_str(e.kind))
+            eo.u64("flags", e.flags.to_u64())
+            eo.u64("payload_bytes", e.payload.len())
+            entries_arr.push(eo.build())
+        }
+        let o = factory_json.JsonObj.with_capacity(13)
+        o.str("path", path)
+        o.bool("valid", true)
+        o.u64("version", hdr.version.to_u64())
+        o.u64("flags", hdr.flags.to_u64())
+        o.bool("compressed", compressed)
+        o.bool("sealed", sealed)
+        o.u64("header_len", hdr.header_len.to_u64())
+        o.u64("entry_count", hdr.entry_count.to_u64())
+        o.u64("total_len", hdr.total_len)
+        o.str("checksum_xxh64", factory_json.fmt_hex_prefixed(hdr.checksum, 16))
+        o.u64("total_payload_bytes", total_payload)
+        o.val("by_kind", bk.build())
+        o.val("entries", .Array { items: entries_arr })
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("pspc-inspect", o.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== PSPC Cache: $path ===")
+    b.push_line("  Version  : ${hdr.version} | header_len=${hdr.header_len} | total_len=${hdr.total_len} B | valid=true")
+    b.push_line("  Flags    : ${hdr.flags} (compressed=$compressed, sealed=$sealed)")
+    b.push_line("  Checksum : ${factory_json.fmt_hex_prefixed(hdr.checksum, 16)} (XXH64 verified; per-entry CRC32C verified)")
+    b.push_line("  Entries  : ${hdr.entry_count} (total_payload=$total_payload B | compute=$n_compute, render=$n_render, mesh=$n_mesh, raytracing=$n_rt, library=$n_lib)")
+    let limit = if show_all_entries || archive.entries.len() <= 64u64 {
+        archive.entries.len()
+    } else {
+        64u64
+    }
+    for i in 0u64..limit {
+        let e = archive.entries[i]
+        b.push_line("    [$i] ${pspc_kind_str(e.kind)} pipeline=${e.pipeline_key.to_hex()} shader=${e.shader_key.to_hex()} (${e.payload.len()} B)")
+    }
+    if limit < archive.entries.len() {
+        b.push_line("    ... (${archive.entries.len() - limit} more; pass --entries or --json for all)")
+    }
     CliOutput.ok_text(b.finish())
 }

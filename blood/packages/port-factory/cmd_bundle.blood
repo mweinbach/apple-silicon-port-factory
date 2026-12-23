@@ -1,6 +1,8 @@
-/// Mach-O inspection, static `.aot.o` emission, bundle planning, offline bundle
-/// verification, and packaged bundle listing commands backed by `factory_bundle`
-/// (`macho-inspect`, `aot-static-obj`, `bundle-plan`, `ios-bundle --plan`,
+/// Mach-O inspection, static `.aot.o` emission, bundle planning, offline iOS
+/// bundle/entitlements/provisioning/PSO planning, offline bundle verification,
+/// and packaged bundle listing commands backed by `factory_bundle` and
+/// `factory_ios_sign` (`macho-inspect`, `aot-static-obj`, `bundle-plan`,
+/// `ios-bundle --plan`, `pso-prewarm --plan`, `provisioning-inspect`,
 /// `bundle-verify`, `ios-verify`, `bundles`).
 namespace port_factory
 
@@ -225,7 +227,7 @@ priv fn cmd_aot_static_obj(
 
     let bytes = try { factory_doctor.read_bytes_file(input)? } catch { e => fail map_doctor(e) }
     if bytes.len() < aot_format.MAGIC.len() || !std.bytes.eq(bytes[0..aot_format.MAGIC.len()], aot_format.MAGIC) {
-        fail usage_error("aot-static-obj: '$input' is not a v5-v9 .aot cache file (direct PE-to-.aot compilation is not yet wired; pending x86-aot-cache)")
+        fail usage_error("aot-static-obj: '$input' is not a v5-v9 .aot cache file (run `aot-prewarm` first to compile a PE32+ image to .aot)")
     }
 
     let emit_opts = factory_bundle.StaticAotEmitOptions { platform, minos }
@@ -783,5 +785,455 @@ priv fn cmd_bundles(opts: GlobalOptions, dirs: [str]) -> CliOutput needs { std.s
         b.push_line("  - ${bi.name} [${bi.platform}] id=${bi.bundle_id} signing=${bi.signing} runtime=${bi.runtime} aot=${bi.aot_modules} size=${bi.size_bytes} B -> ${bi.path}")
     }
     b.push_line("Note: external /Volumes capacity scanning is not performed (no statvfs FFI).")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// `factory_ios_sign` helpers (`ios-bundle --plan`, `pso-prewarm --plan`, `provisioning-inspect`)
+// ---------------------------------------------------------------------------
+
+priv fn map_ios_sign(e: factory_ios_sign.IosSignError) -> CmdError {
+    match e {
+        .InvalidBundleId { .. }
+        | .InvalidTeamId { .. }
+        | .InvalidPath { .. }
+        | .PathTraversal { .. }
+        | .InvalidArgument { .. }
+        | .InvalidConfig { .. }
+        | .ForbiddenEntitlement { .. }
+        | .InvalidEntitlement { .. }
+        | .InvalidSigningConfig { .. } => usage_error(e.to_string())
+        _ => runtime_error(e.to_string())
+    }
+}
+
+priv fn provisioning_profile_to_json(
+    p: factory_ios_sign.ProvisioningProfile,
+    path: str,
+    check_bundle_id: Option<str>,
+    check_udid: Option<str>,
+) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(17)
+    o.str("path", path)
+    o.bool("cms_signature_verified", false)
+    o.str("name", p.name)
+    o.str("team_name", p.team_name)
+    o.str_array("team_identifiers", p.team_identifiers)
+    o.opt_str("team_id", p.team_id())
+    o.str("uuid", p.uuid)
+    o.str("app_id_name", p.app_id_name)
+    o.opt_str("application_identifier", p.application_identifier)
+    o.str_array("entitlement_keys", p.entitlement_keys())
+    o.u64("provisioned_devices_count", p.provisioned_devices.len())
+    o.str_array("provisioned_devices", p.provisioned_devices)
+    o.bool("provisions_all_devices", p.provisions_all_devices)
+    o.opt_str("creation_date", p.creation_date_iso)
+    o.opt_str("expiration_date", p.expiration_date_iso)
+    o.u64("developer_certificate_count", p.developer_certificate_count)
+    if check_bundle_id is .Some(bid) {
+        let bo = factory_json.JsonObj.with_capacity(2)
+        bo.str("bundle_id", bid)
+        bo.bool("matches", p.matches_bundle_id(bid))
+        o.val("bundle_id_check", bo.build())
+    }
+    if check_udid is .Some(udid) {
+        let uo = factory_json.JsonObj.with_capacity(2)
+        uo.str("udid", udid)
+        uo.bool("included", p.includes_device(udid))
+        o.val("udid_check", uo.build())
+    }
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// ios-bundle <SOURCE> --plan [opts] (upgraded with `factory_ios_sign`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct IosBundlePlanArgs {
+    source: str
+    output_dir: str
+    app_name: str
+    bundle_id: str
+    executable_name: str
+    platform_raw: str
+    output_ipa: bool
+    min_ios_version: str
+    sign_identity: Option<str>
+    team_id: Option<str>
+    provisioning_profile: Option<str>
+    static_aot_objects: Vec<str>
+    require_static_aot: bool
+    increased_memory_limit: bool
+    extended_virtual_addressing: bool
+    allow_adhoc_offline: bool
+    storage_profile: Option<str>
+}
+
+priv fn cmd_ios_bundle_plan(
+    opts: GlobalOptions,
+    a: IosBundlePlanArgs,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let .Some(platform) = factory_bundle.Platform.parse(a.platform_raw) else {
+        fail usage_error("ios-bundle: invalid target platform '${a.platform_raw}' (expected device/ios or sim/ios-sim)")
+    }
+    if !platform.is_ios_family() {
+        fail usage_error("ios-bundle: target platform must be ios or ios-sim")
+    }
+
+    // Strict reverse-DNS & zero-MAP_JIT entitlements preview via `factory_ios_sign`.
+    try { factory_ios_sign.validate_bundle_id(a.bundle_id)? } catch { e => fail map_ios_sign(e) }
+    if a.team_id is .Some(tid) {
+        try { factory_ios_sign.validate_team_id(tid)? } catch { e => fail map_ios_sign(e) }
+    }
+
+    let app_id_ent: Option<str> = match a.team_id {
+        .Some(tid) => .Some("$tid.${a.bundle_id}")
+        .None => .None
+    }
+    let ent_spec = factory_ios_sign.EntitlementsSpec {
+        platform
+        allow_jit: false
+        allow_unsigned_executable_memory: false
+        disable_library_validation: false
+        hardened_runtime: false
+        application_identifier: move app_id_ent
+        team_identifier: a.team_id.clone()
+        increased_memory_limit: a.increased_memory_limit
+        extended_virtual_addressing: a.extended_virtual_addressing
+    }
+    let ent_xml = try { ent_spec.render_xml()? } catch { e => fail map_ios_sign(e) }
+
+    let out_mode: factory_ios_sign.IosOutputMode = if a.output_ipa { .Ipa } else { .App }
+    let cfg = factory_ios_sign.IosBundleConfig {
+        app_name: a.app_name.clone()
+        bundle_id: a.bundle_id.clone()
+        min_ios_version: a.min_ios_version.clone()
+        target_platform: platform
+        supports_extended_virtual_addressing: a.extended_virtual_addressing
+        increased_memory_limit: a.increased_memory_limit
+        pe_path: a.executable_name.clone()
+        executable_name: .Some(a.executable_name.clone())
+        executable_src: .Some("PortHost")
+        static_aot_objects: a.static_aot_objects.clone()
+        require_static_aot: a.require_static_aot
+        allow_dynamic_jit: false
+        game_dir: a.source.clone()
+        output_dir: a.output_dir.clone()
+        output_mode: out_mode
+        include_pkg_info: false
+        provisioning_profile_path: a.provisioning_profile.clone()
+        signing_identity: a.sign_identity.clone()
+        team_id: a.team_id.clone()
+        allow_adhoc_offline: a.allow_adhoc_offline
+        entitlements: .Some(move ent_spec)
+    }
+    let plan = try { factory_ios_sign.plan_ios_bundle(cfg)? } catch { e => fail map_ios_sign(e) }
+
+    let warnings: Vec<str> = []
+    for w in plan.warnings {
+        warnings.push(w.clone())
+    }
+    if plan.static_aot_objects.is_empty() {
+        warnings.push("no static .aot.o objects supplied; production zero-JIT iOS builds require at least one .aot.o object (pass --static-aot <file.aot.o> or --require-static-aot)")
+    }
+
+    let prov_val: Option<factory_json.JsonValue> = match a.provisioning_profile {
+        .Some(pp) => {
+            let resolved_pp = resolve_cli_read_path(pp)
+            let prof = try { factory_ios_sign.parse_mobileprovision_file(resolved_pp)? } catch {
+                e => fail map_ios_sign(e)
+            }
+            if !prof.matches_bundle_id(a.bundle_id) {
+                warnings.push("provisioning profile '${prof.name}' does not authorize bundle identifier '${a.bundle_id}'")
+            }
+            .Some(provisioning_profile_to_json(prof, pp, .Some(a.bundle_id.clone()), .None))
+        }
+        .None => .None
+    }
+
+    let storage_val: Option<factory_json.JsonValue> = {
+        let resolved_src = resolve_cli_read_path(a.source)
+        if port_manifest.is_directory(resolved_src) {
+            let pr_name = a.storage_profile ?? "none"
+            let .Some(prof) = factory_report.StorageOptProfile.parse(pr_name) else {
+                fail usage_error("ios-bundle: invalid --profile '$pr_name'")
+            }
+            let est = try {
+                factory_report.estimate_storage(resolved_src, factory_report.StorageEstimateOptions.from_profile(prof))?
+            } catch {
+                e => fail map_report(e)
+            }
+            .Some(parse_report_json_val(factory_report.format_storage_estimate_json(est))?)
+        } else {
+            .None
+        }
+    }
+
+    if opts.json {
+        let lo = factory_json.JsonObj.with_capacity(6)
+        lo.str("platform", plan.layout.platform.as_str())
+        lo.str("app_root", plan.layout.app_root)
+        lo.str("executable_path", plan.layout.executable_path)
+        lo.str("frameworks_dir", plan.layout.frameworks_dir)
+        lo.str("resources_dir", plan.layout.resources_dir)
+        lo.str("info_plist_path", plan.layout.info_plist_path)
+
+        let copies: Vec<factory_json.JsonValue> = Vec.with_capacity(plan.copied_assets.len())
+        for c in plan.copied_assets {
+            let co = factory_json.JsonObj.with_capacity(3)
+            co.str("src", c.src)
+            co.str("dst", c.dst)
+            co.bool("executable", c.executable)
+            copies.push(co.build())
+        }
+        let gens: Vec<factory_json.JsonValue> = Vec.with_capacity(plan.generated_files.len())
+        for g in plan.generated_files {
+            let go = factory_json.JsonObj.with_capacity(2)
+            go.str("path", g.path)
+            go.u64("size_bytes", g.bytes.len())
+            gens.push(go.build())
+        }
+        let cmds: Vec<factory_json.JsonValue> = Vec.with_capacity(plan.commands.len())
+        for cmd in plan.commands {
+            let co = factory_json.JsonObj.with_capacity(3)
+            co.str("program", cmd.program)
+            co.str_array("args", cmd.args)
+            co.str("display", cmd.to_display_string())
+            cmds.push(co.build())
+        }
+
+        let o = factory_json.JsonObj.with_capacity(19)
+        o.bool("executed", false)
+        o.bool("zero_map_jit", true)
+        o.bool("reverse_dns_valid", true)
+        o.str("bundle_id", plan.bundle_id)
+        o.str("min_ios_version", plan.min_ios_version)
+        o.str("output_mode", if a.output_ipa { "ipa" } else { "app" })
+        o.str("output_path", plan.output_path)
+        o.str("bundle_rel_root", plan.bundle_rel_root)
+        o.val("layout", lo.build())
+        o.str_array("directories", plan.directories)
+        o.str_array("static_aot_objects", plan.static_aot_objects)
+        o.val("copies", .Array { items: copies })
+        o.val("generated_files", .Array { items: gens })
+        o.val("commands", .Array { items: cmds })
+        o.str("info_plist_xml", plan.info_plist_xml)
+        o.str("entitlements_plist_xml", plan.entitlements_xml ?? ent_xml)
+        o.str_array("warnings", warnings)
+        o.val("provisioning_profile", prov_val ?? .Null)
+        if storage_val is .Some(sv) {
+            o.val("storage_estimate", move sv)
+        }
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("ios-bundle", o.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(1024)
+    b.push_line("=== iOS Bundle Plan (dry-run; zero-MAP_JIT, no files written, no subprocesses executed) ===")
+    b.push_line("  Bundle ID       : ${plan.bundle_id} (strict reverse-DNS valid)")
+    b.push_line("  Output          : ${plan.output_path} (${if a.output_ipa { "ipa" } else { "app" }}, ${plan.target_platform.as_str()} >= ${plan.min_ios_version})")
+    b.push_line("  App root        : ${plan.layout.app_root}")
+    b.push_line("  Executable      : ${plan.layout.executable_path}")
+    b.push_line("  Static AOT objs : ${plan.static_aot_objects.len()}")
+    b.push_line("  Directories     : ${plan.directories.len()} | Copies: ${plan.copied_assets.len()} | Generated: ${plan.generated_files.len()} | Commands: ${plan.commands.len()}")
+    for cmd in plan.commands {
+        b.push_line("    $ ${cmd.to_display_string()}")
+    }
+    if a.provisioning_profile is .Some(pp) {
+        b.push_line("  Profile         : $pp (cms_signature_verified=false)")
+    }
+    b.push_line("  Entitlements XML preview (zero-MAP_JIT):")
+    b.push_str(plan.entitlements_xml ?? ent_xml)
+    if !warnings.is_empty() {
+        b.push_line("  Warnings:")
+        for w in warnings {
+            b.push_line("    [WARN] $w")
+        }
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|FILE> | --cache-dir <DIR>)
+//             [--platform P] [--min-os V] [--namespace NS]
+//             [--verify-files] [--verify-hashes] [--allow-torn-tail]
+//             [--allow-geometry] [--allow-tessellation] [--allow-emulation]
+//             [--no-exact-min-os] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct PsoPrewarmPlanArgs {
+    manifest: str
+    index: Option<str>
+    cache_dir: Option<str>
+    platform: Option<str>
+    min_os: Option<str>
+    namespace_name: Option<str>
+    verify_files: bool
+    verify_hashes: bool
+    allow_torn_tail: bool
+    allow_geometry: bool
+    allow_tessellation: bool
+    no_exact_min_os: bool
+}
+
+priv fn cmd_pso_prewarm_plan(
+    opts: GlobalOptions,
+    a: PsoPrewarmPlanArgs,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let target_plat: Option<shader_types.ApplePlatform> = match a.platform {
+        .Some(raw) => match shader_cache.apple_platform_from_str(port_manifest.to_ascii_lower(raw)) {
+            .Some(p) => .Some(p)
+            .None => fail usage_error("pso-prewarm: invalid --platform '$raw' (expected macos, ios, or ios-simulator)")
+        }
+        .None => .None
+    }
+    let popts = factory_ios_sign.PrewarmOptions {
+        target_platform: target_plat
+        target_min_os: a.min_os.clone()
+        expected_namespace: a.namespace_name.clone()
+        require_clean_tail: !a.allow_torn_tail
+        require_exact_min_os: !a.no_exact_min_os
+        allow_geometry: a.allow_geometry
+        allow_tessellation: a.allow_tessellation
+        verify_disk_files: a.verify_files
+        verify_disk_hashes: a.verify_hashes
+    }
+
+    let resolved_manifest = resolve_cli_read_path(a.manifest)
+    let manifest_is_file = factory_doctor.lstat_kind(resolved_manifest) is .Some(.File)
+    let index_raw = a.index.clone() ?? a.cache_dir.clone() ?? ""
+    if index_raw.is_empty() {
+        fail usage_error("pso-prewarm --plan requires --index <dir|precompiled.tsv> or --cache-dir <dir>")
+    }
+    let resolved_index = resolve_cli_read_path(index_raw)
+    let index_is_file = factory_doctor.lstat_kind(resolved_index) is .Some(.File)
+
+    let plan = if !manifest_is_file && !index_is_file {
+        try {
+            factory_ios_sign.plan_pso_prewarm_from_dir(resolved_manifest, resolved_index, popts)?
+        } catch {
+            e => fail map_ios_sign(e)
+        }
+    } else {
+        let records_path = if manifest_is_file {
+            resolved_manifest.clone()
+        } else {
+            std.path.join(resolved_manifest, "records.p2m")
+        }
+        let manifest_dir = if manifest_is_file {
+            match std.path.parent_view(resolved_manifest) {
+                .Some(p) if !p.is_empty() => p.to_owned()
+                _ => "."
+            }
+        } else {
+            resolved_manifest.clone()
+        }
+        let index_file = if index_is_file {
+            resolved_index.clone()
+        } else {
+            std.path.join(resolved_index, "precompiled.tsv")
+        }
+        let precompiled_root = match a.cache_dir {
+            .Some(cd) => resolve_cli_read_path(cd)
+            .None => if index_is_file {
+                match std.path.parent_view(resolved_index) {
+                    .Some(p) if !p.is_empty() => p.to_owned()
+                    _ => "."
+                }
+            } else {
+                resolved_index.clone()
+            }
+        }
+        if !path_exists_any(records_path) {
+            fail usage_error("pso-prewarm: manifest records file not found: $records_path")
+        }
+        if !path_exists_any(index_file) {
+            fail usage_error("pso-prewarm: precompile index file not found: $index_file")
+        }
+        let rec_bytes = try {
+            shader_cache.read_regular_bytes(records_path, factory_ios_sign.MAX_PSO_RECORDS_BYTES)?
+        } catch {
+            e => fail runtime_error("reading $records_path: ${e.message()}")
+        }
+        let idx_text = try { factory_doctor.read_text_file(index_file)? } catch {
+            e => fail map_doctor(e)
+        }
+        try {
+            factory_ios_sign.plan_pso_prewarm_from_bytes(
+                manifest_dir,
+                rec_bytes.view_of(),
+                precompiled_root,
+                idx_text,
+                popts,
+            )?
+        } catch {
+            e => fail map_ios_sign(e)
+        }
+    }
+
+    if opts.json {
+        let base = parse_report_json_val(plan.to_json())?
+        let data = append_object_fields(base, [
+            member("mode", .Str { value: "plan" }),
+            member("executed", .Bool { value: false }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("pso-prewarm", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== PSO Prewarm Plan (offline; archive_compiled=false) ===")
+    b.push_line("  Manifest   : ${plan.manifest_dir} (clean_tail=${plan.manifest_clean_tail}, digest=${plan.manifest_digest.to_hex()})")
+    b.push_line("  Index      : ns=${plan.index_namespace}, platform=${plan.index_platform.as_str()}, min_os=${plan.index_minimum_os}")
+    b.push_line("  Records    : total=${plan.total_records}, unique=${plan.unique_records}, duplicates=${plan.duplicate_records}")
+    b.push_line("  Status     : ready=${plan.ready_count}, missing=${plan.missing_count}, stale=${plan.stale_count}, unsupported=${plan.unsupported_count}, complete=${plan.is_complete()}")
+    b.push_line("  Est. bytes : ${plan.estimated_archive_bytes} (missing_shaders=${plan.missing_shaders.len()}, stale_shaders=${plan.stale_shaders.len()})")
+    if !plan.unsupported_stages.is_empty() {
+        b.push_line("  Unsupported: ${std.text.join(plan.unsupported_stages, ", ")}")
+    }
+    b.push_line("Note: archive_compiled=false (live MTL4Archive compilation requires a Metal 4 device and is not performed in --plan mode).")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// provisioning-inspect <FILE.mobileprovision> [--bundle-id ID] [--udid UDID] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_provisioning_inspect(
+    opts: GlobalOptions,
+    path: str,
+    check_bundle_id: Option<str>,
+    check_udid: Option<str>,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let resolved = resolve_cli_read_path(path)
+    if !path_exists_any(resolved) {
+        fail usage_error("provisioning-inspect: file not found: $path")
+    }
+    let prof = try { factory_ios_sign.parse_mobileprovision_file(resolved)? } catch {
+        e => fail map_ios_sign(e)
+    }
+
+    if opts.json {
+        let data = provisioning_profile_to_json(prof, path, check_bundle_id, check_udid)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("provisioning-inspect", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Provisioning Profile: $path ===")
+    b.push_line("  CMS signature verified : false (offline XML plist extraction only)")
+    b.push_line("  Name                   : ${prof.name}")
+    b.push_line("  UUID                   : ${prof.uuid}")
+    b.push_line("  Team                   : ${prof.team_name} (${std.text.join(prof.team_identifiers, ", ")})")
+    b.push_line("  App ID Name            : ${prof.app_id_name}")
+    b.push_line("  Application ID         : ${prof.application_identifier ?? "(none)"}")
+    b.push_line("  Created / Expires      : ${prof.creation_date_iso ?? "-"} -> ${prof.expiration_date_iso ?? "-"}")
+    b.push_line("  Certificates / Devices : certs=${prof.developer_certificate_count}, devices=${prof.provisioned_devices.len()}, all_devices=${prof.provisions_all_devices}")
+    b.push_line("  Entitlement keys       : ${std.text.join(prof.entitlement_keys(), ", ")}")
+    if check_bundle_id is .Some(bid) {
+        b.push_line("  Bundle ID match        : $bid -> ${prof.matches_bundle_id(bid)}")
+    }
+    if check_udid is .Some(udid) {
+        b.push_line("  UDID included          : $udid -> ${prof.includes_device(udid)}")
+    }
     CliOutput.ok_text(b.finish())
 }
