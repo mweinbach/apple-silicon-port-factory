@@ -1,0 +1,562 @@
+/// Clean-room MIT/Apache-2.0 Windows Shell (`shell32.dll`) routines:
+/// - `CommandLineToArgvW` (exact Microsoft Learn `argv[0]` and backslash-before-quote
+///   rules, including doubled quotes inside quoted segments; single-block guest
+///   allocation containing `LPWSTR[argc + 1]` followed by UTF-16LE NUL strings)
+/// - `SHGetKnownFolderPath` (canonical `KNOWNFOLDERID` table resolving to
+///   game-agnostic `C:\users\Public` / `C:\users\user\...` paths allocated via
+///   `CoTaskMemAlloc`, with `KF_FLAG_CREATE` support via `Vfs` + `std.sys.Fs`)
+/// - `SHGetFolderPathW` / `SHGetFolderPathA` (`CSIDL_*` mapped onto the same
+///   known-folder table, with `CSIDL_FLAG_CREATE` support)
+/// - `SHCreateDirectoryExW` (recursive directory creation via `Vfs` + `std.sys.Fs`)
+///
+/// Note on `FOLDERID_Temp`: Microsoft Learn / Windows SDK `KnownFolders.h` defines
+/// no standard `FOLDERID_Temp` GUID (Win32 applications query temp paths via
+/// `GetTempPathW`, defaulting to `%LOCALAPPDATA%\Temp`). No synthetic GUID is
+/// fabricated here; `DEFAULT_TEMP_PATH` (`C:\users\user\AppData\Local\Temp`) is
+/// exposed alongside `FOLDERID_LocalAppData`, `FOLDERID_LocalAppDataLow`, and
+/// `FOLDERID_InternetCache`.
+namespace win32_com_shell
+
+// ---------------------------------------------------------------------------
+// Known folder flags, CSIDL values, and default game-agnostic paths
+// ---------------------------------------------------------------------------
+
+/// Create the folder if it does not already exist (`KF_FLAG_CREATE`, `shlobj_core.h`).
+pub const KF_FLAG_CREATE: u32 = 0x0000_8000
+/// `SHGFP_TYPE_CURRENT` (`0`).
+pub const SHGFP_TYPE_CURRENT: u32 = 0
+/// `SHGFP_TYPE_DEFAULT` (`1`).
+pub const SHGFP_TYPE_DEFAULT: u32 = 1
+
+/// `CSIDL_FLAG_CREATE` (`0x8000`) and allowed `CSIDL_FLAG_*` mask (`0xF800`).
+pub const CSIDL_FLAG_CREATE: u32 = 0x8000
+priv const CSIDL_FLAG_MASK: u32 = 0xF800
+priv const CSIDL_BASE_MASK: u32 = 0x00FF
+
+pub const CSIDL_DESKTOP: u32 = 0x0000
+pub const CSIDL_PERSONAL: u32 = 0x0005
+pub const CSIDL_MYDOCUMENTS: u32 = 0x0005
+pub const CSIDL_DESKTOPDIRECTORY: u32 = 0x0010
+pub const CSIDL_FONTS: u32 = 0x0014
+pub const CSIDL_COMMON_DESKTOPDIRECTORY: u32 = 0x0019
+pub const CSIDL_APPDATA: u32 = 0x001A
+pub const CSIDL_LOCAL_APPDATA: u32 = 0x001C
+pub const CSIDL_INTERNET_CACHE: u32 = 0x0020
+pub const CSIDL_COMMON_APPDATA: u32 = 0x0023
+pub const CSIDL_WINDOWS: u32 = 0x0024
+pub const CSIDL_SYSTEM: u32 = 0x0025
+pub const CSIDL_PROGRAM_FILES: u32 = 0x0026
+pub const CSIDL_PROFILE: u32 = 0x0028
+pub const CSIDL_SYSTEMX86: u32 = 0x0029
+pub const CSIDL_PROGRAM_FILESX86: u32 = 0x002A
+pub const CSIDL_PROGRAM_FILES_COMMON: u32 = 0x002B
+pub const CSIDL_COMMON_DOCUMENTS: u32 = 0x002E
+
+/// Default game-agnostic `%TEMP%` path (no standard `FOLDERID_Temp` exists in `KnownFolders.h`).
+pub const DEFAULT_TEMP_PATH: str = "C:\\users\\user\\AppData\\Local\\Temp"
+
+/// Standard Microsoft `KnownFolders.h` GUID constants.
+pub const FOLDERID_LOCAL_APP_DATA: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF1B3_2785, data2: 0x6FBA, data3: 0x4FCF,
+    data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+}
+pub const FOLDERID_LOCAL_APP_DATA_LOW: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA520_A1A4, data2: 0x1780, data3: 0x4FF6,
+    data4: [0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16],
+}
+pub const FOLDERID_ROAMING_APP_DATA: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3EB6_85DB, data2: 0x65F9, data3: 0x4CF6,
+    data4: [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D],
+}
+pub const FOLDERID_INTERNET_CACHE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3524_81E8, data2: 0x33BE, data3: 0x4251,
+    data4: [0xBA, 0x85, 0x60, 0x07, 0xCA, 0xED, 0xCF, 0x9D],
+}
+pub const FOLDERID_DOCUMENTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFDD3_9AD0, data2: 0x238F, data3: 0x46AF,
+    data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+}
+pub const FOLDERID_PROFILE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5E6C_858F, data2: 0x0E22, data3: 0x4760,
+    data4: [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73],
+}
+pub const FOLDERID_SAVED_GAMES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4C5C_32FF, data2: 0xBB9D, data3: 0x43B0,
+    data4: [0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4],
+}
+pub const FOLDERID_PROGRAM_DATA: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x62AB_5D82, data2: 0xFDC1, data3: 0x4DC3,
+    data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+}
+pub const FOLDERID_PUBLIC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDFDF_76A2, data2: 0xC82A, data3: 0x4D63,
+    data4: [0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85],
+}
+pub const FOLDERID_PUBLIC_DOCUMENTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xED48_24AF, data2: 0xDCE4, data3: 0x45A8,
+    data4: [0x81, 0xE2, 0xFC, 0x79, 0x65, 0x08, 0x36, 0x34],
+}
+pub const FOLDERID_PUBLIC_DESKTOP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC4AA_340D, data2: 0xF20F, data3: 0x4863,
+    data4: [0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25],
+}
+pub const FOLDERID_SYSTEM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1AC1_4E77, data2: 0x02E7, data3: 0x4E5D,
+    data4: [0xB7, 0x44, 0x2E, 0xB1, 0xAE, 0x51, 0x98, 0xB7],
+}
+pub const FOLDERID_SYSTEM_X86: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD652_31B0, data2: 0xB2F1, data3: 0x4857,
+    data4: [0xA4, 0xCE, 0xA8, 0xE7, 0xC6, 0xEA, 0x7D, 0x27],
+}
+pub const FOLDERID_WINDOWS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF38B_F404, data2: 0x1D43, data3: 0x42F2,
+    data4: [0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23],
+}
+pub const FOLDERID_PROGRAM_FILES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x905E_63B6, data2: 0xC1BF, data3: 0x494E,
+    data4: [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A],
+}
+pub const FOLDERID_PROGRAM_FILES_X86: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7C5A_40EF, data2: 0xA0FB, data3: 0x4BFC,
+    data4: [0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E],
+}
+pub const FOLDERID_PROGRAM_FILES_COMMON: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF7F1_ED05, data2: 0x9F6D, data3: 0x47A2,
+    data4: [0xAA, 0xAE, 0x29, 0xD3, 0x17, 0xC6, 0xF0, 0x66],
+}
+pub const FOLDERID_DESKTOP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB4BF_CC3A, data2: 0xDB2C, data3: 0x424C,
+    data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+}
+pub const FOLDERID_FONTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFD22_8CB7, data2: 0xAE11, data3: 0x4AE3,
+    data4: [0x86, 0x4C, 0x16, 0xF3, 0x91, 0x0A, 0xB8, 0xFE],
+}
+
+// ---------------------------------------------------------------------------
+// CommandLineToArgvW
+// ---------------------------------------------------------------------------
+
+priv fn is_cmdline_ws(u: u16) -> bool {
+    u == 0x0020u16 || u == 0x0009u16
+}
+
+/// Pure Microsoft Learn `CommandLineToArgvW` parser over UTF-16 code units.
+///
+/// Rules:
+/// - Empty input returns an empty `Vec` (the caller substitutes `module_image_path`).
+/// - `argv[0]` is parsed first without backslash escaping: `"` toggles quoted
+///   mode so spaces/tabs stay inside `argv[0]`, and parsing stops at the first
+///   unquoted space or tab (so `"C:\dir\" arg` yields `C:\dir\` and `arg`).
+/// - Subsequent arguments (`argv[1..]`) implement the exact Windows
+///   backslash-before-quote rules:
+///   - `2n` backslashes followed by `"` emit `n` backslashes and treat `"` as a
+///     delimiter (except an immediately doubled `""` while inside quotes, which
+///     emits one literal `"` and remains quoted).
+///   - `2n + 1` backslashes followed by `"` emit `n` backslashes plus one literal `"`
+///     without toggling quote state.
+///   - Backslashes not followed by `"` are emitted literally.
+pub fn parse_command_line_w(units: [u16]) -> Vec<Vec<u16>> {
+    let args: Vec<Vec<u16>> = Vec.new()
+    let n = units.len()
+    if n == 0 {
+        return args
+    }
+    let i: u64 = 0
+
+    // Parse argv[0] (program name: backslashes are literal).
+    let arg0: Vec<u16> = Vec.new()
+    let in_quotes0 = false
+    while i < n && (in_quotes0 || !is_cmdline_ws(units[i])) {
+        let ch = units[i]
+        i += 1
+        if ch == 0x0022u16 {
+            in_quotes0 = !in_quotes0
+        } else {
+            arg0.push(ch)
+        }
+    }
+    args.push(move arg0)
+
+    // Parse argv[1..].
+    while i < n {
+        while i < n && is_cmdline_ws(units[i]) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let arg: Vec<u16> = Vec.new()
+        let in_quotes = false
+        while i < n {
+            let slashes: u64 = 0
+            while i < n && units[i] == 0x005Cu16 {
+                slashes += 1
+                i += 1
+            }
+            if i < n && units[i] == 0x0022u16 {
+                let half = slashes / 2
+                for _ in 0u64..half {
+                    arg.push(0x005Cu16)
+                }
+                if (slashes & 1) == 0 {
+                    if in_quotes && i + 1 < n && units[i + 1] == 0x0022u16 {
+                        arg.push(0x0022u16)
+                        i += 2
+                    } else {
+                        in_quotes = !in_quotes
+                        i += 1
+                    }
+                } else {
+                    arg.push(0x0022u16)
+                    i += 1
+                }
+            } else {
+                for _ in 0u64..slashes {
+                    arg.push(0x005Cu16)
+                }
+                if i >= n {
+                    break
+                }
+                if !in_quotes && is_cmdline_ws(units[i]) {
+                    break
+                }
+                arg.push(units[i])
+                i += 1
+            }
+        }
+        args.push(move arg)
+    }
+    args
+}
+
+/// `CommandLineToArgvW(lpCmdLine, pNumArgs)`.
+///
+/// Allocates a single contiguous block in `state.heap` holding `(argc + 1)`
+/// `u64` pointers (with `argv[argc] == 0`) followed by each argument's
+/// NUL-terminated UTF-16LE string. When `lpCmdLine` points to `L""`, returns a
+/// 1-element argv containing `state.module_image_path`.
+pub fn command_line_to_argv_w(
+    mut state: ComShellState,
+    lp_cmd_line: u64,
+    p_num_args: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || lp_cmd_line == 0 || p_num_args == 0 || !is_valid_guest_span(p_num_args, 4) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(units) = guest_read_wstr_units(lp_cmd_line, MAX_GUEST_LONG_WSTR_UNITS) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let parsed = parse_command_line_w(units.view_of())
+    if parsed.is_empty() {
+        parsed.push(win32_rt_base.utf8_to_utf16_units(state.module_image_path))
+    }
+    let argc = parsed.len()
+    if argc > std.i32.MAX.to_u64() {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let .Some(ptr_slots) = checked_add64(argc, 1) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let .Some(ptrs_bytes) = checked_mul64(ptr_slots, 8) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let total = ptrs_bytes
+    for i in 0u64..argc {
+        let .Some(with_nul) = checked_add64(parsed[i].len(), 1) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        let .Some(str_bytes) = checked_mul64(with_nul, 2) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        let .Some(next_total) = checked_add64(total, str_bytes) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        total = next_total
+    }
+    let block = co_task_mem_alloc(mut state, total)
+    if block == 0 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let cursor = block + ptrs_bytes
+    for i in 0u64..argc {
+        let _ = guest_wr_u64(block + i * 8, cursor)
+        let u = parsed[i].view_of()
+        let str_bytes = (u.len() + 1) * 2
+        if !guest_write_wstr_units_z(cursor, u.len() + 1, u) {
+            co_task_mem_free(mut state, block)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        cursor += str_bytes
+    }
+    let _ = guest_wr_u64(block + argc * 8, 0)
+    let _ = guest_wr_u32(p_num_args, argc.to_u32())
+    block
+}
+
+// ---------------------------------------------------------------------------
+// Known folders & CSIDL resolution
+// ---------------------------------------------------------------------------
+
+/// Look up the canonical game-agnostic Windows path for a `KNOWNFOLDERID`.
+pub fn known_folder_path(fid: port_bytes.Guid) -> Option<str> {
+    if fid == FOLDERID_LOCAL_APP_DATA { return .Some("C:\\users\\user\\AppData\\Local") }
+    if fid == FOLDERID_LOCAL_APP_DATA_LOW { return .Some("C:\\users\\user\\AppData\\LocalLow") }
+    if fid == FOLDERID_ROAMING_APP_DATA { return .Some("C:\\users\\user\\AppData\\Roaming") }
+    if fid == FOLDERID_INTERNET_CACHE {
+        return .Some("C:\\users\\user\\AppData\\Local\\Microsoft\\Windows\\INetCache")
+    }
+    if fid == FOLDERID_DOCUMENTS { return .Some("C:\\users\\user\\Documents") }
+    if fid == FOLDERID_PROFILE { return .Some("C:\\users\\user") }
+    if fid == FOLDERID_SAVED_GAMES { return .Some("C:\\users\\user\\Saved Games") }
+    if fid == FOLDERID_DESKTOP { return .Some("C:\\users\\user\\Desktop") }
+    if fid == FOLDERID_PROGRAM_DATA { return .Some("C:\\ProgramData") }
+    if fid == FOLDERID_PUBLIC { return .Some("C:\\users\\Public") }
+    if fid == FOLDERID_PUBLIC_DOCUMENTS { return .Some("C:\\users\\Public\\Documents") }
+    if fid == FOLDERID_PUBLIC_DESKTOP { return .Some("C:\\users\\Public\\Desktop") }
+    if fid == FOLDERID_SYSTEM { return .Some("C:\\Windows\\System32") }
+    if fid == FOLDERID_SYSTEM_X86 { return .Some("C:\\Windows\\SysWOW64") }
+    if fid == FOLDERID_WINDOWS { return .Some("C:\\Windows") }
+    if fid == FOLDERID_PROGRAM_FILES { return .Some("C:\\Program Files") }
+    if fid == FOLDERID_PROGRAM_FILES_X86 { return .Some("C:\\Program Files (x86)") }
+    if fid == FOLDERID_PROGRAM_FILES_COMMON { return .Some("C:\\Program Files\\Common Files") }
+    if fid == FOLDERID_FONTS { return .Some("C:\\Windows\\Fonts") }
+    .None
+}
+
+/// Map a base `CSIDL_*` value (low 8 bits) onto its canonical `KNOWNFOLDERID`.
+pub fn csidl_to_known_folder(base_csidl: u32) -> Option<port_bytes.Guid> {
+    match base_csidl {
+        CSIDL_DESKTOP | CSIDL_DESKTOPDIRECTORY => .Some(FOLDERID_DESKTOP)
+        CSIDL_PERSONAL => .Some(FOLDERID_DOCUMENTS)
+        CSIDL_FONTS => .Some(FOLDERID_FONTS)
+        CSIDL_COMMON_DESKTOPDIRECTORY => .Some(FOLDERID_PUBLIC_DESKTOP)
+        CSIDL_APPDATA => .Some(FOLDERID_ROAMING_APP_DATA)
+        CSIDL_LOCAL_APPDATA => .Some(FOLDERID_LOCAL_APP_DATA)
+        CSIDL_INTERNET_CACHE => .Some(FOLDERID_INTERNET_CACHE)
+        CSIDL_COMMON_APPDATA => .Some(FOLDERID_PROGRAM_DATA)
+        CSIDL_WINDOWS => .Some(FOLDERID_WINDOWS)
+        CSIDL_SYSTEM => .Some(FOLDERID_SYSTEM)
+        CSIDL_PROGRAM_FILES => .Some(FOLDERID_PROGRAM_FILES)
+        CSIDL_PROFILE => .Some(FOLDERID_PROFILE)
+        CSIDL_SYSTEMX86 => .Some(FOLDERID_SYSTEM_X86)
+        CSIDL_PROGRAM_FILESX86 => .Some(FOLDERID_PROGRAM_FILES_X86)
+        CSIDL_PROGRAM_FILES_COMMON => .Some(FOLDERID_PROGRAM_FILES_COMMON)
+        CSIDL_COMMON_DOCUMENTS => .Some(FOLDERID_PUBLIC_DOCUMENTS)
+        _ => .None
+    }
+}
+
+priv fn ensure_vfs_dir(
+    state: ComShellState,
+    win_path: str,
+) -> Result<(), u32> needs { std.sys.Fs } {
+    let host_path = try {
+        state.vfs.resolve(win_path)?
+    } catch {
+        e => return .Err(e.win32_code())
+    }
+    if (try std.sys.Fs.stat(host_path)) is .Ok(st) {
+        if st.kind == .Dir {
+            return .Ok(())
+        }
+        return .Err(ERROR_FILE_EXISTS)
+    }
+    if (try std.sys.Fs.make_dir_all(host_path)) is .Err(io_err) {
+        return .Err(map_io_err_win32(io_err))
+    }
+    .Ok(())
+}
+
+/// `SHGetKnownFolderPath(rfid, dwFlags, hToken, ppszPath)`.
+///
+/// Always zeroes `*ppszPath` on entry when non-null. Allocates the returned
+/// UTF-16LE string via `CoTaskMemAlloc` (caller frees with `CoTaskMemFree`).
+/// Creates the directory under `state.vfs` when `KF_FLAG_CREATE` is set.
+/// Returns `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` for unknown folder IDs.
+pub fn sh_get_known_folder_path(
+    mut state: ComShellState,
+    rfid: u64,
+    dw_flags: u32,
+    _h_token: u64,
+    ppsz_path: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if ppsz_path == 0 || !guest_wr_u64(ppsz_path, 0) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some(fid) = guest_read_guid(rfid) else {
+        return E_INVALIDARG
+    }
+    let .Some(win_path) = known_folder_path(fid) else {
+        return win32_abi_core.hresult_from_win32(ERROR_FILE_NOT_FOUND)
+    }
+    if (dw_flags & KF_FLAG_CREATE) != 0 {
+        if ensure_vfs_dir(state, win_path) is .Err(err) {
+            return win32_abi_core.hresult_from_win32(err)
+        }
+    }
+    let ptr = co_task_alloc_wstr(mut state, win_path)
+    if ptr == 0 {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppsz_path, ptr) {
+        co_task_mem_free(mut state, ptr)
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn resolve_csidl_path(
+    state: ComShellState,
+    csidl: i32,
+    dw_flags: u32,
+) -> Result<str, i32> needs { std.sys.Fs } {
+    if dw_flags != SHGFP_TYPE_CURRENT && dw_flags != SHGFP_TYPE_DEFAULT {
+        return .Err(E_INVALIDARG)
+    }
+    let raw = csidl.cast_unsigned()
+    if (raw & (std.u32.MAX ^ (CSIDL_FLAG_MASK | CSIDL_BASE_MASK))) != 0 {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(fid) = csidl_to_known_folder(raw & CSIDL_BASE_MASK) else {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(win_path) = known_folder_path(fid) else {
+        return .Err(win32_abi_core.hresult_from_win32(ERROR_FILE_NOT_FOUND))
+    }
+    if (raw & CSIDL_FLAG_CREATE) != 0 {
+        if ensure_vfs_dir(state, win_path) is .Err(err) {
+            return .Err(win32_abi_core.hresult_from_win32(err))
+        }
+    }
+    .Ok(win_path)
+}
+
+/// `SHGetFolderPathW(hwnd, csidl, hToken, dwFlags, pszPath)`.
+/// Writes up to `MAX_PATH` UTF-16 code units (including NUL) into `pszPath`.
+pub fn sh_get_folder_path_w(
+    state: ComShellState,
+    _hwnd: u64,
+    csidl: i32,
+    _h_token: u64,
+    dw_flags: u32,
+    psz_path: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || psz_path == 0 || !is_valid_guest_span(psz_path, MAX_PATH * 2) {
+        return E_INVALIDARG
+    }
+    let win_path = match resolve_csidl_path(state, csidl, dw_flags) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if (try win32_rt_base.write_wstr_u16(psz_path, MAX_PATH, win_path)).is_err() {
+        return win32_abi_core.hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    S_OK
+}
+
+/// `SHGetFolderPathA(hwnd, csidl, hToken, dwFlags, pszPath)`.
+/// Writes up to `MAX_PATH` UTF-8/ASCII bytes (including NUL) into `pszPath`.
+pub fn sh_get_folder_path_a(
+    state: ComShellState,
+    _hwnd: u64,
+    csidl: i32,
+    _h_token: u64,
+    dw_flags: u32,
+    psz_path: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || psz_path == 0 || !is_valid_guest_span(psz_path, MAX_PATH) {
+        return E_INVALIDARG
+    }
+    let win_path = match resolve_csidl_path(state, csidl, dw_flags) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if (try win32_rt_base.write_cstr_u8(psz_path, MAX_PATH, win_path)).is_err() {
+        return win32_abi_core.hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    S_OK
+}
+
+priv fn is_fully_qualified_win_path(path: str) -> bool {
+    let n = path.len()
+    if n >= 3 && is_ascii_alpha_u8(path.byte(0)) && path.byte(1) == ':' {
+        let b2 = path.byte(2)
+        if b2 == '\\' || b2 == '/' {
+            return true
+        }
+    }
+    if n >= 4
+        && (path.byte(0) == '\\' || path.byte(0) == '/')
+        && (path.byte(1) == '\\' || path.byte(1) == '/' || path.byte(1) == '?')
+        && (path.byte(2) == '?' || path.byte(2) == '.')
+        && (path.byte(3) == '\\' || path.byte(3) == '/')
+    {
+        return true
+    }
+    false
+}
+
+/// `SHCreateDirectoryExW(hwnd, pszPath, psa)`.
+///
+/// Per Microsoft Learn:
+/// - Requires a fully qualified Windows path (`ERROR_BAD_PATHNAME` otherwise).
+/// - Creates any missing intermediate directories through `state.vfs` + `std.sys.Fs`.
+/// - Returns `ERROR_SUCCESS` (`0`) when created, `ERROR_ALREADY_EXISTS` (`183`)
+///   when the directory already exists, and `ERROR_FILE_EXISTS` (`80`) when a
+///   non-directory entry occupies that path.
+pub fn sh_create_directory_ex_w(
+    state: ComShellState,
+    _hwnd: u64,
+    psz_path: u64,
+    _psa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || psz_path == 0 {
+        return ERROR_BAD_PATHNAME.cast_signed()
+    }
+    let .Ok(path) = (try win32_rt_base.read_wstr_u16(psz_path, MAX_GUEST_WSTR_UNITS)) else {
+        return ERROR_BAD_PATHNAME.cast_signed()
+    }
+    if path.is_empty() || !is_fully_qualified_win_path(path) {
+        return ERROR_BAD_PATHNAME.cast_signed()
+    }
+    let host_path = match (try state.vfs.resolve(path)) {
+        .Ok(p) => p
+        .Err(.EscapesRoot) => return ERROR_ACCESS_DENIED.cast_signed()
+        .Err(.UnmountedDrive { .. }) => return ERROR_PATH_NOT_FOUND.cast_signed()
+        .Err(.UnsupportedPath) => return ERROR_NOT_SUPPORTED.cast_signed()
+        .Err(.EmptyPath | .InvalidPath | .InvalidMountRoot | .Io) => {
+            return ERROR_BAD_PATHNAME.cast_signed()
+        }
+    }
+    if (try std.sys.Fs.stat(host_path)) is .Ok(st) {
+        if st.kind == .Dir {
+            return ERROR_ALREADY_EXISTS.cast_signed()
+        }
+        return ERROR_FILE_EXISTS.cast_signed()
+    }
+    if (try std.sys.Fs.make_dir_all(host_path)) is .Err(io_err) {
+        let code = match io_err.kind {
+            .Exists => ERROR_ALREADY_EXISTS
+            .Denied => ERROR_ACCESS_DENIED
+            .NotFound | .NotDir => ERROR_PATH_NOT_FOUND
+            .Invalid => ERROR_INVALID_NAME
+            _ => ERROR_CANNOT_MAKE
+        }
+        return code.cast_signed()
+    }
+    ERROR_SUCCESS.cast_signed()
+}

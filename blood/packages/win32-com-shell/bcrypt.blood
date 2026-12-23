@@ -1,0 +1,204 @@
+/// Clean-room MIT/Apache-2.0 Windows CNG / BCrypt RNG routines
+/// (`bcrypt.dll` and `bcryptprimitives.dll`):
+/// - `BCryptOpenAlgorithmProvider` (`"RNG"` only; honest `STATUS_NOT_IMPLEMENTED`
+///   for unimplemented hashes/ciphers/KDFs/asymmetric algorithms)
+/// - `BCryptCloseAlgorithmProvider`
+/// - `BCryptGenRandom` (supports `BCRYPT_USE_SYSTEM_PREFERRED_RNG` and opened
+///   RNG algorithm handles)
+/// - `ProcessPrng` (`bcryptprimitives.dll`)
+///
+/// All random bytes come directly from the OS CSPRNG (`arc4random_buf`) via the
+/// tiny `native/bcrypt_rng.c` wrapper; zero unaudited Blood PRNGs are used.
+namespace win32_com_shell
+
+/// Canonical CNG RNG algorithm identifier (`BCRYPT_RNG_ALGORITHM`).
+pub const BCRYPT_RNG_ALGORITHM: str = "RNG"
+/// Canonical CNG default primitive provider name (`MS_PRIMITIVE_PROVIDER`).
+pub const MS_PRIMITIVE_PROVIDER: str = "Microsoft Primitive Provider"
+
+/// Legacy entropy-in-buffer flag (accepted and ignored on Windows 8+; OS CSPRNG is always used).
+pub const BCRYPT_RNG_USE_ENTROPY_IN_BUFFER: u32 = 0x0000_0001
+/// Use the system-preferred RNG without opening a provider handle (`hAlgorithm` must be `NULL`).
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002
+
+priv const BCRYPT_GEN_RANDOM_VALID_FLAGS: u32 =
+    BCRYPT_RNG_USE_ENTROPY_IN_BUFFER | BCRYPT_USE_SYSTEM_PREFERRED_RNG
+priv const RNG_CHUNK_BYTES: u64 = 4096
+priv const MAX_BCRYPT_NAME_UNITS: u64 = 256
+
+/// Payload stored inside `ComShellState.rng_handles` for an opened RNG provider.
+@derive(Copy, Eq, Show)
+pub struct RngProvider {
+    pub flags: u32
+}
+
+/// Raw C11 FFI service wrapping `arc4random_buf` (`native/bcrypt_rng.c`).
+pub shareable extern service BcryptRngSys {
+    fn gen_random(@ptr mut buf: [u8], len: u64) -> i32 = "aspf_bcrypt_gen_random"
+}
+
+/// Fill `dst` with cryptographically secure random bytes from the OS CSPRNG.
+/// Returns `true` on success, `false` if the native helper reports an error.
+pub fn fill_os_random_bytes(mut dst: [u8]) -> bool needs { BcryptRngSys } {
+    let n = dst.len()
+    if n == 0 {
+        return true
+    }
+    BcryptRngSys.gen_random(mut dst, n) == 0
+}
+
+/// Fill `[addr, addr + len)` in guest memory with OS CSPRNG bytes in bounded chunks
+/// using unaligned-safe `port_guest_mem` writes.
+priv fn fill_guest_random(
+    addr: u64,
+    len: u64,
+) -> bool needs { BcryptRngSys, port_guest_mem.GuestMemSys } {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 || !is_valid_guest_span(addr, len) {
+        return false
+    }
+    let chunk_cap = if len < RNG_CHUNK_BYTES { len } else { RNG_CHUNK_BYTES }
+    let chunk = Vec.zeroed_u8(chunk_cap)
+    let done: u64 = 0
+    while done < len {
+        let rem = len - done
+        let take = if rem < chunk_cap { rem } else { chunk_cap }
+        if BcryptRngSys.gen_random(mut chunk.view_of_mut(), take) != 0 {
+            return false
+        }
+        if !guest_write_bytes(addr + done, chunk.view_range(0, take)) {
+            return false
+        }
+        done += take
+    }
+    true
+}
+
+/// `BCryptOpenAlgorithmProvider(phAlgorithm, pszAlgId, pszImplementation, dwFlags)`.
+///
+/// Opens the `"RNG"` algorithm provider into `state.rng_handles`. Returns honest
+/// `STATUS_NOT_IMPLEMENTED` for all other valid algorithm names (hashes, ciphers,
+/// signatures, key agreement), `STATUS_NOT_FOUND` for unknown provider names,
+/// and `STATUS_INVALID_PARAMETER` for null/malformed inputs or unsupported flags.
+pub fn bcrypt_open_algorithm_provider(
+    mut state: ComShellState,
+    ph_algorithm: u64,
+    psz_alg_id: u64,
+    psz_implementation: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ph_algorithm == 0 || !is_valid_guest_span(ph_algorithm, 8) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(ph_algorithm, 0)
+    if psz_alg_id == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Ok(alg_id) = (try win32_rt_base.read_wstr_u16(psz_alg_id, MAX_BCRYPT_NAME_UNITS)) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if alg_id.is_empty() {
+        return STATUS_INVALID_PARAMETER
+    }
+    if psz_implementation != 0 {
+        let .Ok(impl_name) = (try win32_rt_base.read_wstr_u16(psz_implementation, MAX_BCRYPT_NAME_UNITS)) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        if !impl_name.is_empty()
+            && !eq_ignore_ascii_case(impl_name, MS_PRIMITIVE_PROVIDER)
+        {
+            return STATUS_NOT_FOUND
+        }
+    }
+    if !eq_ignore_ascii_case(alg_id, BCRYPT_RNG_ALGORITHM) {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    if dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Ok(handle) = (try state.rng_handles.insert(.Other, RngProvider { flags: dw_flags })) else {
+        return STATUS_NO_MEMORY
+    }
+    if !guest_wr_u64(ph_algorithm, handle) {
+        if (try state.rng_handles.close(handle)).is_err() {
+            return STATUS_INVALID_PARAMETER
+        }
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+/// `BCryptCloseAlgorithmProvider(hAlgorithm, dwFlags)`.
+pub fn bcrypt_close_algorithm_provider(
+    mut state: ComShellState,
+    h_algorithm: u64,
+    dw_flags: u32,
+) -> i32 {
+    if state.destroyed {
+        return STATUS_INVALID_HANDLE
+    }
+    if dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (try state.rng_handles.close(h_algorithm)).is_err() {
+        return STATUS_INVALID_HANDLE
+    }
+    STATUS_SUCCESS
+}
+
+/// `BCryptGenRandom(hAlgorithm, pbBuffer, cbBuffer, dwFlags)`.
+///
+/// Per Microsoft Learn:
+/// - When `BCRYPT_USE_SYSTEM_PREFERRED_RNG` (`0x2`) is set, `hAlgorithm` must be `0`.
+/// - Otherwise `hAlgorithm` must be a live handle opened by `BCryptOpenAlgorithmProvider`.
+/// - `BCRYPT_RNG_USE_ENTROPY_IN_BUFFER` (`0x1`) is accepted and ignored (matching
+///   Windows 8+); unknown flag bits fail with `STATUS_INVALID_PARAMETER`.
+pub fn bcrypt_gen_random(
+    state: ComShellState,
+    h_algorithm: u64,
+    pb_buffer: u64,
+    cb_buffer: u32,
+    dw_flags: u32,
+) -> i32 needs { BcryptRngSys, port_guest_mem.GuestMemSys } {
+    if (dw_flags & (std.u32.MAX ^ BCRYPT_GEN_RANDOM_VALID_FLAGS)) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let use_sys = (dw_flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0
+    if use_sys {
+        if h_algorithm != 0 {
+            return STATUS_INVALID_PARAMETER
+        }
+    } else if state.destroyed || !state.rng_handles.is_live(h_algorithm) {
+        return STATUS_INVALID_HANDLE
+    }
+    if cb_buffer == 0 {
+        return STATUS_SUCCESS
+    }
+    let len = cb_buffer.to_u64()
+    if pb_buffer == 0 || !is_valid_guest_span(pb_buffer, len) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !fill_guest_random(pb_buffer, len) {
+        return STATUS_UNSUCCESSFUL
+    }
+    STATUS_SUCCESS
+}
+
+/// `ProcessPrng(pbData, cbData)` (`bcryptprimitives.dll`).
+///
+/// Returns `1` (`TRUE`) on success, or `0` (`FALSE`) on invalid/wrapping buffer
+/// or underlying OS RNG failure.
+pub fn process_prng(
+    pb_data: u64,
+    cb_data: u64,
+) -> u32 needs { BcryptRngSys, port_guest_mem.GuestMemSys } {
+    if cb_data == 0 {
+        return 1
+    }
+    if pb_data == 0 || !is_valid_guest_span(pb_data, cb_data) {
+        return 0
+    }
+    if fill_guest_random(pb_data, cb_data) { 1 } else { 0 }
+}

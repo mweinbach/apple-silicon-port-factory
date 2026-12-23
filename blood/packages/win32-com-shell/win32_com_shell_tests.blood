@@ -1,0 +1,1118 @@
+namespace win32_com_shell
+
+@derive(Copy, Eq)
+priv struct SavedTls {
+    teb: u64
+    last_err: u64
+}
+
+priv fn save_tls() -> SavedTls needs { port_guest_mem.GuestMemSys } {
+    SavedTls {
+        teb: win32_rt_base.tls_get_teb()
+        last_err: port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+    }
+}
+
+priv fn restore_tls(saved: SavedTls) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_TEB, saved.teb)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, saved.last_err)
+}
+
+priv fn alloc_scratch(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    port_guest_mem.GuestMemSys.vm_alloc(0, rounded, port_guest_mem.PROT_RW, 0)
+}
+
+priv fn free_scratch(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return }
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, rounded)
+}
+
+priv fn put_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    let _ = guest_write_bytes(addr, enc.view_of())
+}
+
+priv fn get_wstr(addr: u64) -> str needs { port_guest_mem.GuestMemSys, std.test.Asserts } {
+    let .Ok(s) = (try win32_rt_base.read_wstr_u16(addr, 4096)) else {
+        assert false
+        return ""
+    }
+    s
+}
+
+priv fn put_cstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = try win32_rt_base.write_cstr_u8(addr, text.len() + 1, text)
+}
+
+priv fn get_cstr(addr: u64) -> str needs { port_guest_mem.GuestMemSys, std.test.Asserts } {
+    let .Ok(s) = (try win32_rt_base.read_cstr_u8_lossy(addr, 4096)) else {
+        assert false
+        return ""
+    }
+    s
+}
+
+priv fn units_to_str(units: [u16]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2)
+    for u in units {
+        raw.push_u16_le(u)
+    }
+    port_bytes.decode_utf16_le_lossy(raw.view_of()) ?? ""
+}
+
+priv fn bytes_any_nonzero(b: [u8]) -> bool {
+    for x in b {
+        if x != 0u8 { return true }
+    }
+    false
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv const TEST_CLSID_OK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1122_3344, data2: 0x5566, data3: 0x7788,
+    data4: [0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01],
+}
+
+priv const TEST_IID_OK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAABB_CCDD, data2: 0x1122, data3: 0x3344,
+    data4: [0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC],
+}
+
+priv layer StubComRegistry: ComRegistry {
+    fn create_instance(
+        clsid: port_bytes.Guid,
+        _outer_va: u64,
+        _cls_context: u32,
+        iid: port_bytes.Guid,
+    ) -> u64 fails { ComError } {
+        if clsid != TEST_CLSID_OK {
+            fail .ClassNotRegistered
+        }
+        if iid != TEST_IID_OK {
+            fail .NoInterface
+        }
+        0x0000_0001_4000_1230
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic PE32+ / VS_VERSIONINFO builder helpers for version.dll tests
+// ---------------------------------------------------------------------------
+
+priv fn pad4_bytes(mut out: std.bytes.Bytes) {
+    while (out.len() & 3) != 0 {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn build_ver_node(key: str, w_type: u16, w_val_len: u16, val: [u8], children: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(0u16)
+    out.push_u16_le(w_val_len)
+    out.push_u16_le(w_type)
+    port_bytes.encode_utf16_le_into(key, mut out)
+    out.push_u16_le(0u16)
+    if !val.is_empty() {
+        pad4_bytes(mut out)
+        out.push_bytes(val)
+    }
+    if !children.is_empty() {
+        pad4_bytes(mut out)
+        out.push_bytes(children)
+    }
+    let total = out.len().to_u16()
+    out.put_u16_le(0, total)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_ver_string(key: str, val: str) -> Vec<u8> {
+    let enc = win32_rt_base.utf8_to_utf16le_z(val)
+    let cch = (enc.len() / 2).to_u16()
+    build_ver_node(key, 1u16, cch, enc.view_of(), [])
+}
+
+priv fn build_sample_vs_version_info() -> Vec<u8> {
+    // VS_FIXEDFILEINFO (52 bytes)
+    let ffi = std.bytes.Bytes.zeroed(52)
+    ffi.put_u32_le(0, VS_FFI_SIGNATURE)
+    ffi.put_u32_le(4, 0x0001_0000)
+    ffi.put_u32_le(8, (2u32 << 16) | 4u32)
+    ffi.put_u32_le(12, (10u32 << 16) | 99u32)
+    ffi.put_u32_le(16, (2u32 << 16) | 4u32)
+    ffi.put_u32_le(20, (10u32 << 16) | 99u32)
+
+    let s1 = build_ver_string("CompanyName", "Example Corp")
+    let s2 = build_ver_string("FileDescription", "Synthetic Module")
+    let s3 = build_ver_string("ProductVersion", "2.4.10.99")
+    let tbl_children = std.bytes.Bytes.new()
+    tbl_children.push_bytes(s1.view_of())
+    pad4_bytes(mut tbl_children)
+    tbl_children.push_bytes(s2.view_of())
+    pad4_bytes(mut tbl_children)
+    tbl_children.push_bytes(s3.view_of())
+    let tbl = build_ver_node("040904b0", 1u16, 0u16, [], tbl_children.view_of())
+    let sfi = build_ver_node("StringFileInfo", 1u16, 0u16, [], tbl.view_of())
+
+    let trans_val = std.bytes.Bytes.new()
+    trans_val.push_u16_le(0x0409u16)
+    trans_val.push_u16_le(0x04B0u16)
+    let var = build_ver_node("Translation", 0u16, 4u16, trans_val.view_of(), [])
+    let vfi = build_ver_node("VarFileInfo", 1u16, 0u16, [], var.view_of())
+
+    let root_children = std.bytes.Bytes.new()
+    root_children.push_bytes(sfi.view_of())
+    pad4_bytes(mut root_children)
+    root_children.push_bytes(vfi.view_of())
+    build_ver_node("VS_VERSION_INFO", 0u16, 52u16, ffi.view_of(), root_children.view_of())
+}
+
+/// Build a PE32+ file with optional `.rsrc` section (`rva = 0x2000`, `raw_off = 0x400`).
+priv fn build_pe64_with_rsrc(ver_blob: Option<Vec<u8>>, dir_size_override: Option<u32>) -> Vec<u8> {
+    let rsrc_rva: u32 = 0x2000
+    let rsrc_raw_off: u32 = 0x400
+    let rsrc = std.bytes.Bytes.new()
+    let has_rsrc = false
+    if ver_blob is .Some(blob) {
+        has_rsrc = true
+        // Level 1 dir at 0x00 (16 + 8 = 24 bytes): ID 16 -> dir 0x18
+        // Level 2 dir at 0x18 (16 + 8 = 24 bytes): ID 1 -> dir 0x30
+        // Level 3 dir at 0x30 (16 + 8 = 24 bytes): ID 0x0409 -> data entry 0x48
+        // Data entry at 0x48 (16 bytes): rva = 0x2058, size = blob.len()
+        // Payload at 0x58
+        let total_rsrc = 0x58 + blob.len()
+        let padded_rsrc = align_up64(total_rsrc, 0x200) ?? 0x200
+        let buf = std.bytes.Bytes.zeroed(padded_rsrc)
+        buf.put_u16_le(0x00 + 14, 1u16)
+        buf.put_u32_le(0x10, RT_VERSION)
+        buf.put_u32_le(0x14, 0x8000_0018)
+
+        buf.put_u16_le(0x18 + 14, 1u16)
+        buf.put_u32_le(0x28, 1u32)
+        buf.put_u32_le(0x2C, 0x8000_0030)
+
+        buf.put_u16_le(0x30 + 14, 1u16)
+        buf.put_u32_le(0x40, 0x0409u32)
+        buf.put_u32_le(0x44, 0x0000_0048)
+
+        buf.put_u32_le(0x48, rsrc_rva + 0x58)
+        buf.put_u32_le(0x4C, blob.len().to_u32())
+        let s = buf.slice_mut(0x58, 0x58 + blob.len())
+        let _ = try port_bytes.write_bytes(mut s, 0, blob.view_of())
+        rsrc = move buf
+    }
+    let file_len = if has_rsrc { rsrc_raw_off.to_u64() + rsrc.len() } else { 0x400u64 }
+    let img = std.bytes.Bytes.zeroed(file_len)
+    img.put_u16_le(0, 0x5A4Du16)
+    img.put_u32_le(0x3C, 0x80u32)
+    img.put_u32_le(0x80, 0x0000_4550u32)
+    img.put_u16_le(0x84, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)
+    img.put_u16_le(0x86, if has_rsrc { 1u16 } else { 0u16 })
+    img.put_u16_le(0x94, 0xF0u16)
+    img.put_u16_le(0x96, 0x2022u16)
+    let opt: u64 = 0x98
+    img.put_u16_le(opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    img.put_u64_le(opt + 24, 0x1_8000_0000u64)
+    img.put_u32_le(opt + 32, 0x1000u32)
+    img.put_u32_le(opt + 36, 0x200u32)
+    img.put_u32_le(opt + 56, 0x4000u32)
+    img.put_u32_le(opt + 60, 0x400u32)
+    img.put_u32_le(opt + 108, 16u32)
+    if has_rsrc {
+        let dir_sz = dir_size_override ?? rsrc.len().to_u32()
+        let rsrc_dir_slot = opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_RESOURCE * 8
+        img.put_u32_le(rsrc_dir_slot, rsrc_rva)
+        img.put_u32_le(rsrc_dir_slot + 4, dir_sz)
+        let sec = opt + 0xF0
+        let sec_name = img.slice_mut(sec, sec + 5)
+        let _ = try port_bytes.write_bytes(mut sec_name, 0, b".rsrc")
+        img.put_u32_le(sec + 8, rsrc.len().to_u32())
+        img.put_u32_le(sec + 12, rsrc_rva)
+        img.put_u32_le(sec + 16, rsrc.len().to_u32())
+        img.put_u32_le(sec + 20, rsrc_raw_off)
+        img.put_u32_le(sec + 36, pe_image.consts.IMAGE_SCN_MEM_READ)
+        let dst = img.slice_mut(rsrc_raw_off.to_u64(), file_len)
+        let _ = try port_bytes.write_bytes(mut dst, 0, rsrc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move img)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "hresult and ntstatus wire bit patterns match winerror" {
+    assert RPC_E_CHANGED_MODE.cast_unsigned() == 0x8001_0106u32
+    assert DISP_E_BADVARTYPE.cast_unsigned() == 0x8002_0008u32
+    assert STG_E_INVALIDPARAMETER.cast_unsigned() == 0x8003_0057u32
+    assert CO_E_CLASSSTRING.cast_unsigned() == 0x8004_01F3u32
+    assert CO_E_IIDSTRING.cast_unsigned() == 0x8004_01F4u32
+    assert STATUS_NOT_FOUND.cast_unsigned() == 0xC000_0225u32
+    assert ERROR_RESOURCE_DATA_NOT_FOUND == 1812u32
+    assert BCRYPT_USE_SYSTEM_PREFERRED_RNG == 2u32
+    assert RT_VERSION == 16u32
+}
+
+test "com apartment tracking per thread and mode transitions" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let teb = alloc_scratch(win32_abi_core.TEB_SIZE)
+        assert teb != 0
+        defer {
+            free_scratch(teb, win32_abi_core.TEB_SIZE)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let _ = guest_zero(teb, win32_abi_core.TEB_SIZE)
+        let _ = guest_wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 1001)
+        win32_rt_base.tls_set_teb(teb)
+
+        // Invalid args rejected before creating apartment entry.
+        assert co_initialize_ex(mut state, 1, COINIT_APARTMENTTHREADED) == E_INVALIDARG
+        assert co_initialize_ex(mut state, 0, 0x1) == E_INVALIDARG
+        assert state.active_apartment_count() == 0
+
+        // Thread 1001 initializes STA, re-enters STA, and rejects MTA without bumping refcount.
+        assert co_initialize(mut state, 0) == S_OK
+        assert co_initialize_ex(mut state, 0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) == S_FALSE
+        assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == RPC_E_CHANGED_MODE
+        assert state.apartment_for_thread(1001) == .Some(ApartmentEntry { model: .Sta, refcount: 2 })
+
+        // Thread 2002 initializes MTA independently.
+        let _ = guest_wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 2002)
+        assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == S_OK
+        assert co_initialize(mut state, 0) == RPC_E_CHANGED_MODE
+        assert state.active_apartment_count() == 2
+
+        // CoGetCurrentProcess returns stable, non-zero, distinct thread-scoped tokens.
+        let p2 = co_get_current_process(mut state)
+        assert p2 != 0 && co_get_current_process(mut state) == p2
+        let _ = guest_wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 1001)
+        let p1 = co_get_current_process(mut state)
+        assert p1 != 0 && p1 != p2
+
+        // Unwind thread 1001 back to 0 refs, then switch cleanly to MTA.
+        co_uninitialize(mut state)
+        assert state.apartment_for_thread(1001) == .Some(ApartmentEntry { model: .Sta, refcount: 1 })
+        co_uninitialize(mut state)
+        assert state.apartment_for_thread(1001).is_none()
+        co_uninitialize(mut state) // extra uninit is a safe no-op
+        assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == S_OK
+        assert state.apartment_for_thread(1001) == .Some(ApartmentEntry { model: .Mta, refcount: 1 })
+    }
+}
+
+test "com task memory alloc realloc and free semantics" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        defer {
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let z = co_task_mem_alloc(mut state, 0)
+        assert z != 0 && (z & 15) == 0
+        co_task_mem_free(mut state, z)
+        co_task_mem_free(mut state, 0)
+        co_task_mem_free(mut state, 0x1234) // unknown pointer ignored safely
+
+        let p = co_task_mem_realloc(mut state, 0, 16)
+        assert p != 0 && (p & 15) == 0
+        let _ = guest_wr_u64(p, 0xCAFE_BABE_DEAD_BEEF)
+        let _ = guest_wr_u64(p + 8, 0x0102_0304_0506_0708)
+
+        let p2 = co_task_mem_realloc(mut state, p, 8192)
+        assert p2 != 0 && (p2 & 15) == 0
+        assert (guest_rd_u64(p2) ?? 0) == 0xCAFE_BABE_DEAD_BEEF
+        assert (guest_rd_u64(p2 + 8) ?? 0) == 0x0102_0304_0506_0708
+
+        // CoTaskMemRealloc(non_null, 0) frees the block and returns NULL.
+        let before = state.heap_stats().live_blocks
+        assert co_task_mem_realloc(mut state, p2, 0) == 0
+        assert state.heap_stats().live_blocks + 1 == before
+    }
+}
+
+test "com create instance honors initialization and registry delegation" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let clsid_va = scratch + 1
+        let iid_va = scratch + 33
+        let ppv_va = scratch + 65
+        let _ = guest_write_guid(clsid_va, TEST_CLSID_OK)
+        let _ = guest_write_guid(iid_va, TEST_IID_OK)
+        let _ = guest_wr_u64(ppv_va, 0x9999)
+
+        assert co_create_instance(state, clsid_va, 0, 1, iid_va, 0) == E_POINTER
+        assert co_create_instance(state, clsid_va, 0, 1, iid_va, ppv_va) == CO_E_NOTINITIALIZED
+        assert (guest_rd_u64(ppv_va) ?? 1) == 0
+
+        assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == S_OK
+        assert co_create_instance(state, clsid_va, 0x100, 1, iid_va, ppv_va) == CLASS_E_NOAGGREGATION
+        assert co_create_instance(state, clsid_va, 0, 1, iid_va, ppv_va) == REGDB_E_CLASSNOTREG
+
+        provide { StubComRegistry } {
+            assert co_create_instance(state, clsid_va, 0, 1, iid_va, ppv_va) == S_OK
+            assert (guest_rd_u64(ppv_va) ?? 0) == 0x0000_0001_4000_1230
+
+            let _ = guest_write_guid(iid_va, IID_IUNKNOWN)
+            assert co_create_instance(state, clsid_va, 0, 1, iid_va, ppv_va) == E_NOINTERFACE
+            assert (guest_rd_u64(ppv_va) ?? 1) == 0
+
+            let _ = guest_write_guid(clsid_va, FOLDERID_WINDOWS)
+            assert co_create_instance(state, clsid_va, 0, 1, iid_va, ppv_va) == REGDB_E_CLASSNOTREG
+        }
+    }
+}
+
+test "guid v4 bits and unaligned string round trip" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let g1_va = scratch + 1
+        let g2_va = scratch + 19
+        let g3_va = scratch + 37
+        let str_va = scratch + 65
+        let out_ptr_va = scratch + 257
+
+        assert co_create_guid(0) == E_INVALIDARG
+        assert co_create_guid(g1_va) == S_OK
+        assert co_create_guid(g2_va) == S_OK
+        assert is_equal_guid(g1_va, g2_va) == 0
+        assert is_equal_guid(g1_va, g1_va) == 1
+        assert is_equal_guid(0, g1_va) == 0
+
+        let g1 = guest_read_guid(g1_va) ?? port_bytes.Guid.nil()
+        assert ((g1.data3 >> 12) & 0xFu16) == 4u16
+        assert ((guest_rd_u8(g1_va + 7) ?? 0u8) & 0xF0u8) == 0x40u8
+        assert (g1.data4[0] & 0xC0u8) == 0x80u8
+
+        assert string_from_guid2(g1_va, str_va, 38) == 0
+        assert string_from_guid2(g1_va, str_va, 39) == 39
+        let s = get_wstr(str_va)
+        assert s.len() == 38 && s.byte(0) == '{' && s.byte(15) == '4' && s.byte(37) == '}'
+        let vch = s.byte(20)
+        assert vch == '8' || vch == '9' || vch == 'A' || vch == 'B'
+
+        assert clsid_from_string(str_va, g3_va) == S_OK
+        assert is_equal_guid(g1_va, g3_va) == 1
+        assert iid_from_string(str_va, g3_va) == S_OK
+        assert is_equal_guid(g1_va, g3_va) == 1
+
+        // StringFromCLSID allocates via CoTaskMemAlloc.
+        assert string_from_clsid(mut state, g1_va, out_ptr_va) == S_OK
+        let alloc_str = guest_rd_u64(out_ptr_va) ?? 0
+        assert alloc_str != 0 && get_wstr(alloc_str) == s
+        co_task_mem_free(mut state, alloc_str)
+
+        // Malformed/unbraced strings fail and zero output; NULL yields GUID_NULL + S_OK.
+        put_wstr(str_va, "11223344-5566-7788-99aa-bbccddeeff01")
+        assert clsid_from_string(str_va, g3_va) == CO_E_CLASSSTRING
+        assert (guest_read_guid(g3_va) ?? g1) == port_bytes.Guid.nil()
+        let _ = guest_write_guid(g3_va, g1)
+        assert iid_from_string(str_va, g3_va) == CO_E_IIDSTRING
+        assert (guest_read_guid(g3_va) ?? g1) == port_bytes.Guid.nil()
+        let _ = guest_write_guid(g3_va, g1)
+        assert clsid_from_string(0, g3_va) == S_OK
+        assert (guest_read_guid(g3_va) ?? g1) == port_bytes.Guid.nil()
+    }
+}
+
+test "bstr length prefix odd byte length realloc and null free" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let src_va = scratch + 3
+        let slot_va = scratch + 129
+
+        assert sys_alloc_string(mut state, 0) == 0
+        sys_free_string(mut state, 0)
+        assert sys_string_len(0) == 0 && sys_string_byte_len(0) == 0
+
+        put_wstr(src_va, "")
+        let empty = sys_alloc_string(mut state, src_va)
+        assert empty != 0 && (guest_rd_u32(empty - 4) ?? 99) == 0
+        assert (guest_rd_u16(empty) ?? 99) == 0
+        sys_free_string(mut state, empty)
+        sys_free_string(mut state, empty) // double free is a safe no-op
+
+        put_wstr(src_va, "Hello")
+        let b = sys_alloc_string(mut state, src_va)
+        assert b != 0 && (b & 15) == 0
+        assert (guest_rd_u32(b - 4) ?? 0) == 10u32
+        assert sys_string_byte_len(b) == 10u32
+        assert sys_string_len(b) == 5u32
+        assert get_wstr(b) == "Hello"
+        assert (guest_rd_u16(b + 10) ?? 1) == 0
+
+        // SysReAllocString with aliased suffix inside the old BSTR, then NULL.
+        let _ = guest_wr_u64(slot_va, b)
+        assert sys_realloc_string(mut state, slot_va, b + 4) == 1
+        let b2 = guest_rd_u64(slot_va) ?? 0
+        assert b2 != 0 && get_wstr(b2) == "llo" && sys_string_byte_len(b2) == 6u32
+        assert sys_realloc_string(mut state, slot_va, 0) == 1
+        assert (guest_rd_u64(slot_va) ?? 1) == 0
+
+        // Embedded NULs via SysAllocStringLen + NULL zero-init.
+        let _ = guest_wr_u16(src_va + 0, 0x41u16)
+        let _ = guest_wr_u16(src_va + 2, 0x00u16)
+        let _ = guest_wr_u16(src_va + 4, 0x42u16)
+        let emb = sys_alloc_string_len(mut state, src_va, 3)
+        assert sys_string_byte_len(emb) == 6u32 && sys_string_len(emb) == 3u32
+        assert (guest_rd_u16(emb + 4) ?? 0) == 0x42u16
+        sys_free_string(mut state, emb)
+
+        let zeroed = sys_alloc_string_len(mut state, 0, 4)
+        assert zeroed != 0 && (guest_rd_u64(zeroed) ?? 1) == 0
+        sys_free_string(mut state, zeroed)
+
+        // Odd byte length via SysAllocStringByteLen.
+        put_cstr(src_va, "abcde")
+        let odd = sys_alloc_string_byte_len(mut state, src_va, 5)
+        assert sys_string_byte_len(odd) == 5u32 && sys_string_len(odd) == 2u32
+        assert (guest_rd_u16(odd + 5) ?? 1) == 0
+        sys_free_string(mut state, odd)
+
+        // Guest-constructed BSTR reads prefix directly.
+        let raw_bstr = scratch + 516
+        let _ = guest_wr_u32(raw_bstr - 4, 14u32)
+        assert sys_string_byte_len(raw_bstr) == 14u32 && sys_string_len(raw_bstr) == 7u32
+        assert state.live_bstr_count() == 0
+    }
+}
+
+test "variant init clear copy and propvariant clear" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let v1 = scratch + 1
+        let v2 = scratch + 33
+        let pv = scratch + 65
+        let s_va = scratch + 129
+        put_wstr(s_va, "alpha")
+
+        let _ = guest_wr_u16(v1, VT_I4)
+        let _ = guest_wr_u64(v1 + 8, 42)
+        variant_init(v1)
+        assert (guest_rd_u16(v1) ?? 99) == VT_EMPTY
+        assert (guest_rd_u64(v1 + 8) ?? 0) == 42
+
+        // Scalar clear & copy.
+        let _ = guest_wr_u16(v1, VT_R8)
+        let _ = guest_wr_u64(v1 + 8, 0x3FF8_0000_0000_0000)
+        assert variant_copy(mut state, v2, v1) == S_OK
+        assert (guest_rd_u16(v2) ?? 0) == VT_R8
+        assert (guest_rd_u64(v2 + 8) ?? 0) == 0x3FF8_0000_0000_0000
+        assert variant_clear(mut state, v1) == S_OK
+        assert (guest_rd_u16(v1) ?? 99) == VT_EMPTY
+
+        // VT_BSTR deep copy and clear.
+        let b1 = sys_alloc_string(mut state, s_va)
+        assert state.live_bstr_count() == 1
+        let _ = guest_wr_u16(v1, VT_BSTR)
+        let _ = guest_wr_u64(v1 + 8, b1)
+        assert variant_copy(mut state, v1, v1) == S_OK
+        assert state.live_bstr_count() == 1
+        assert variant_copy(mut state, v2, v1) == S_OK
+        assert state.live_bstr_count() == 2
+        let b2 = guest_rd_u64(v2 + 8) ?? 0
+        assert b2 != 0 && b2 != b1 && get_wstr(b2) == "alpha"
+        assert variant_clear(mut state, v1) == S_OK
+        assert variant_clear(mut state, v2) == S_OK
+        assert state.live_bstr_count() == 0
+
+        // VT_BYREF leaves target untouched; VT_ARRAY / non-null VT_UNKNOWN return E_NOTIMPL.
+        let _ = guest_wr_u32(scratch + 256, 777)
+        let _ = guest_wr_u16(v1, VT_BYREF | VT_I4)
+        let _ = guest_wr_u64(v1 + 8, scratch + 256)
+        assert variant_clear(mut state, v1) == S_OK
+        assert (guest_rd_u32(scratch + 256) ?? 0) == 777
+
+        let _ = guest_wr_u16(v1, VT_ARRAY | VT_I4)
+        assert variant_clear(mut state, v1) == E_NOTIMPL
+        let _ = guest_wr_u16(v1, VT_UNKNOWN)
+        let _ = guest_wr_u64(v1 + 8, 0x1000)
+        assert variant_clear(mut state, v1) == E_NOTIMPL
+        let _ = guest_wr_u64(v1 + 8, 0)
+        assert variant_clear(mut state, v1) == S_OK
+        let _ = guest_wr_u16(v1, 999u16)
+        assert variant_clear(mut state, v1) == DISP_E_BADVARTYPE
+        let _ = guest_wr_u16(v1, 0x1003u16) // VT_VECTOR | VT_I4 invalid in VARIANT
+        assert variant_clear(mut state, v1) == DISP_E_BADVARTYPE
+
+        // PropVariantClear handles VT_LPWSTR, VT_BSTR, VT_FILETIME, VT_BLOB, and bad vt.
+        let lp = co_task_alloc_wstr(mut state, "prop")
+        let blocks0 = state.heap_stats().live_blocks
+        let _ = guest_wr_u16(pv, VT_LPWSTR)
+        let _ = guest_wr_u64(pv + 8, lp)
+        assert prop_variant_clear(mut state, pv) == S_OK
+        assert (guest_rd_u16(pv) ?? 99) == VT_EMPTY
+        assert state.heap_stats().live_blocks + 1 == blocks0
+
+        let bp = sys_alloc_string(mut state, s_va)
+        let _ = guest_wr_u16(pv, VT_BSTR)
+        let _ = guest_wr_u64(pv + 8, bp)
+        assert prop_variant_clear(mut state, pv) == S_OK
+        assert state.live_bstr_count() == 0
+
+        let _ = guest_wr_u16(pv, VT_FILETIME)
+        let _ = guest_wr_u64(pv + 8, 12345)
+        assert prop_variant_clear(mut state, pv) == S_OK
+        assert (guest_rd_u64(pv + 8) ?? 1) == 0
+
+        let blob = co_task_mem_alloc(mut state, 16)
+        let blob_blocks = state.heap_stats().live_blocks
+        let _ = guest_wr_u16(pv, VT_BLOB)
+        let _ = guest_wr_u32(pv + 8, 16)
+        let _ = guest_wr_u64(pv + 16, blob)
+        assert prop_variant_clear(mut state, pv) == S_OK
+        assert state.heap_stats().live_blocks + 1 == blob_blocks
+
+        let _ = guest_wr_u16(pv, 0x0555u16)
+        assert prop_variant_clear(mut state, pv) == STG_E_INVALIDPARAMETER
+        assert (guest_rd_u16(pv) ?? 99) == VT_EMPTY
+    }
+}
+
+priv fn assert_argv(cmd: str, expected: [str]) needs { std.test.Asserts } {
+    let units = win32_rt_base.utf8_to_utf16_units(cmd)
+    let got = parse_command_line_w(units.view_of())
+    assert got.len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert units_to_str(got[i].view_of()) == expected[i]
+    }
+}
+
+test "command line to argv w quotes backslashes and guest layout" {
+    assert_argv("prog \"abc\" d e", ["prog", "abc", "d", "e"])
+    assert_argv("prog a\\\\\\b d\"e f\"g h", ["prog", "a\\\\\\b", "de fg", "h"])
+    assert_argv("prog a\\\\\\\"b c d", ["prog", "a\\\"b", "c", "d"])
+    assert_argv("prog a\\\\\\\\\"b c\" d e", ["prog", "a\\\\b c", "d", "e"])
+    assert_argv("prog \"a\"\"b\"", ["prog", "a\"b"])
+    assert_argv("prog \"\"\"\"", ["prog", "\""])
+    assert_argv("prog \"\"   ", ["prog", ""])
+    assert_argv("prog \"a b\\\\\"", ["prog", "a b\\"])
+    assert_argv("\"C:\\Program Files\\app.exe\" -k \"v\"", ["C:\\Program Files\\app.exe", "-k", "v"])
+    // argv[0] treats backslashes literally even before a closing quote.
+    assert_argv("\"C:\\dir\\\" next", ["C:\\dir\\", "next"])
+
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let cmd_va = scratch + 1
+        let argc_va = scratch + 513
+
+        // Empty string yields module_image_path ("C:\app.exe").
+        put_wstr(cmd_va, "")
+        let argv0 = command_line_to_argv_w(mut state, cmd_va, argc_va)
+        assert argv0 != 0 && (guest_rd_u32(argc_va) ?? 0) == 1
+        assert get_wstr(guest_rd_u64(argv0) ?? 0) == DEFAULT_MODULE_IMAGE_PATH
+        assert (guest_rd_u64(argv0 + 8) ?? 1) == 0
+        co_task_mem_free(mut state, argv0)
+
+        put_wstr(cmd_va, "tool.exe \"one two\" three")
+        let argv = command_line_to_argv_w(mut state, cmd_va, argc_va)
+        assert argv != 0 && (guest_rd_u32(argc_va) ?? 0) == 3
+        assert get_wstr(guest_rd_u64(argv + 0) ?? 0) == "tool.exe"
+        assert get_wstr(guest_rd_u64(argv + 8) ?? 0) == "one two"
+        assert get_wstr(guest_rd_u64(argv + 16) ?? 0) == "three"
+        assert (guest_rd_u64(argv + 24) ?? 1) == 0
+        co_task_mem_free(mut state, argv)
+
+        assert command_line_to_argv_w(mut state, 0, argc_va) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+    }
+}
+
+test "known folders csidl and sh create directory ex w" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_sh_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let state = ComShellState.with_drive_c(root)?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let guid_va = scratch + 1
+        let out_ptr_va = scratch + 33
+        let path_va = scratch + 129
+
+        assert known_folder_path(FOLDERID_LOCAL_APP_DATA) == .Some("C:\\users\\user\\AppData\\Local")
+        assert known_folder_path(FOLDERID_ROAMING_APP_DATA) == .Some("C:\\users\\user\\AppData\\Roaming")
+        assert known_folder_path(FOLDERID_DOCUMENTS) == .Some("C:\\users\\user\\Documents")
+        assert known_folder_path(FOLDERID_PROFILE) == .Some("C:\\users\\user")
+        assert known_folder_path(FOLDERID_SAVED_GAMES) == .Some("C:\\users\\user\\Saved Games")
+        assert known_folder_path(FOLDERID_PROGRAM_DATA) == .Some("C:\\ProgramData")
+        assert known_folder_path(FOLDERID_PUBLIC) == .Some("C:\\users\\Public")
+        assert known_folder_path(FOLDERID_SYSTEM) == .Some("C:\\Windows\\System32")
+        assert known_folder_path(FOLDERID_WINDOWS) == .Some("C:\\Windows")
+        assert known_folder_path(FOLDERID_PROGRAM_FILES) == .Some("C:\\Program Files")
+        assert known_folder_path(FOLDERID_DESKTOP) == .Some("C:\\users\\user\\Desktop")
+        assert DEFAULT_TEMP_PATH == "C:\\users\\user\\AppData\\Local\\Temp"
+
+        let _ = guest_write_guid(guid_va, FOLDERID_SAVED_GAMES)
+        assert sh_get_known_folder_path(mut state, guid_va, KF_FLAG_CREATE, 0, out_ptr_va) == S_OK
+        let p = guest_rd_u64(out_ptr_va) ?? 0
+        assert p != 0 && get_wstr(p) == "C:\\users\\user\\Saved Games"
+        co_task_mem_free(mut state, p)
+        let saved_host = state.vfs.resolve("C:\\users\\user\\Saved Games")?
+        assert std.sys.Fs.stat(saved_host)?.kind == .Dir
+
+        // Unknown FOLDERID -> HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND).
+        let _ = guest_write_guid(guid_va, TEST_CLSID_OK)
+        assert sh_get_known_folder_path(mut state, guid_va, 0, 0, out_ptr_va)
+            == win32_abi_core.hresult_from_win32(ERROR_FILE_NOT_FOUND)
+        assert (guest_rd_u64(out_ptr_va) ?? 1) == 0
+
+        // CSIDL wide + narrow + CSIDL_FLAG_CREATE.
+        let csidl = (CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE).cast_signed()
+        assert sh_get_folder_path_w(state, 0, csidl, 0, SHGFP_TYPE_CURRENT, path_va) == S_OK
+        assert get_wstr(path_va) == "C:\\users\\user\\AppData\\Local"
+        assert sh_get_folder_path_a(state, 0, CSIDL_COMMON_APPDATA.cast_signed(), 0, SHGFP_TYPE_DEFAULT, path_va) == S_OK
+        assert get_cstr(path_va) == "C:\\ProgramData"
+        assert sh_get_folder_path_w(state, 0, CSIDL_WINDOWS.cast_signed(), 0, 99, path_va) == E_INVALIDARG
+        assert sh_get_folder_path_w(state, 0, 0x7F, 0, 0, path_va) == E_INVALIDARG
+
+        // SHCreateDirectoryExW.
+        put_wstr(path_va, "C:\\nested\\a\\b")
+        assert sh_create_directory_ex_w(state, 0, path_va, 0) == ERROR_SUCCESS.cast_signed()
+        assert sh_create_directory_ex_w(state, 0, path_va, 0) == ERROR_ALREADY_EXISTS.cast_signed()
+        put_wstr(path_va, "relative\\dir")
+        assert sh_create_directory_ex_w(state, 0, path_va, 0) == ERROR_BAD_PATHNAME.cast_signed()
+        put_wstr(path_va, "C:\\..\\escape")
+        assert sh_create_directory_ex_w(state, 0, path_va, 0) == ERROR_ACCESS_DENIED.cast_signed()
+
+        let blocker = std.path.join(root, "blocker.txt")
+        std.sys.Fs.write(blocker, Vec.zeroed_u8(4))?
+        put_wstr(path_va, "C:\\blocker.txt")
+        assert sh_create_directory_ex_w(state, 0, path_va, 0) == ERROR_FILE_EXISTS.cast_signed()
+    }
+}
+
+test "shlwapi path predicates manipulation and string comparison" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_lw_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let sub_dir = std.path.join(root, "SubDir")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.write(std.path.join(sub_dir, "Note.txt"), Vec.zeroed_u8(2))?
+
+        let state = ComShellState.with_drive_c(root)?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let b1 = scratch + 1
+        let b2 = scratch + 1025
+        let b3 = scratch + 2049
+
+        put_wstr(b1, "C:\\subdir")
+        assert path_file_exists_w(state, b1) == 1
+        assert path_is_directory_w(state, b1) == FILE_ATTRIBUTE_DIRECTORY.cast_signed()
+        put_cstr(b1, "C:\\subdir\\note.txt")
+        assert path_file_exists_a(state, b1) == 1
+        assert path_is_directory_a(state, b1) == 0
+        put_wstr(b1, "C:\\subdir\\missing.txt")
+        assert path_file_exists_w(state, b1) == 0
+        put_wstr(b1, "C:\\..\\outside")
+        assert path_file_exists_w(state, b1) == 0
+
+        // PathIsRelative
+        assert path_is_relative_w(0) == 1
+        put_wstr(b1, "C:\\abs")
+        assert path_is_relative_w(b1) == 0
+        put_wstr(b1, "\\rooted")
+        assert path_is_relative_w(b1) == 0
+        put_cstr(b1, "C:rel")
+        assert path_is_relative_a(b1) == 1
+        put_cstr(b1, "foo\\bar")
+        assert path_is_relative_a(b1) == 1
+
+        // PathFindFileName & PathFindExtension
+        put_wstr(b1, "C:\\dir.ext\\file.tar.gz")
+        assert get_wstr(path_find_file_name_w(b1)) == "file.tar.gz"
+        assert get_wstr(path_find_extension_w(b1)) == ".gz"
+        put_wstr(b1, "C:\\dir\\")
+        assert get_wstr(path_find_file_name_w(b1)) == "dir\\"
+        put_wstr(b1, "C:\\")
+        assert get_wstr(path_find_file_name_w(b1)) == "C:\\"
+        put_cstr(b1, "C:\\dir.ext\\plain name")
+        let ext_a = path_find_extension_a(b1)
+        assert (guest_rd_u8(ext_a) ?? 1) == 0
+        put_cstr(b1, "C:\\a.b c")
+        assert (guest_rd_u8(path_find_extension_a(b1)) ?? 1) == 0
+
+        // PathRemoveFileSpec
+        put_wstr(b1, "C:\\a\\b\\c.txt")
+        assert path_remove_file_spec_w(b1) == 1 && get_wstr(b1) == "C:\\a\\b"
+        assert path_remove_file_spec_w(b1) == 1 && get_wstr(b1) == "C:\\a"
+        assert path_remove_file_spec_w(b1) == 1 && get_wstr(b1) == "C:\\"
+        assert path_remove_file_spec_w(b1) == 0 && get_wstr(b1) == "C:\\"
+        put_cstr(b1, "solo.txt")
+        assert path_remove_file_spec_a(b1) == 1 && get_cstr(b1) == ""
+        assert path_remove_file_spec_a(b1) == 0
+
+        // PathCombineW, PathAppendW, PathStripPathW, PathRemoveExtensionW, PathAddBackslashW
+        put_wstr(b1, "C:\\a\\b")
+        put_wstr(b2, "..\\c\\.\\d.txt")
+        assert path_combine_w(b3, b1, b2) == b3 && get_wstr(b3) == "C:\\a\\c\\d.txt"
+        put_wstr(b2, "\\root.bin")
+        assert path_combine_w(b1, b1, b2) == b1 && get_wstr(b1) == "C:\\root.bin" // aliased dest
+        put_wstr(b1, "C:\\a")
+        put_wstr(b2, "c:sub")
+        assert path_combine_w(b3, b1, b2) == b3 && get_wstr(b3) == "C:\\a\\sub"
+        put_wstr(b2, "D:other")
+        assert path_combine_w(b3, b1, b2) == b3 && get_wstr(b3) == "D:other"
+
+        put_wstr(b1, "C:\\base")
+        put_wstr(b2, "\\sub\\item.dat")
+        assert path_append_w(b1, b2) == 1 && get_wstr(b1) == "C:\\base\\sub\\item.dat"
+        path_strip_path_w(b1)
+        assert get_wstr(b1) == "item.dat"
+        path_remove_extension_w(b1)
+        assert get_wstr(b1) == "item"
+
+        let nul1 = path_add_backslash_w(b1)
+        assert nul1 == b1 + 10 && get_wstr(b1) == "item\\"
+        let nul2 = path_add_backslash_w(b1)
+        assert nul2 == b1 + 10 && get_wstr(b1) == "item\\"
+        put_wstr(b1, "")
+        assert path_add_backslash_w(b1) == b1
+        for k in 0u64..259u64 {
+            let _ = guest_wr_u16(b1 + k * 2, 0x61u16)
+        }
+        let _ = guest_wr_u16(b1 + 259 * 2, 0u16)
+        assert path_add_backslash_w(b1) == 0
+
+        // StrCmpIW, StrCmpNIW, StrStrIW
+        put_wstr(b1, "HelloWorld")
+        put_wstr(b2, "helloworld")
+        assert str_cmp_iw(b1, b2) == 0
+        put_wstr(b2, "HELLOX")
+        assert str_cmp_niw(b1, b2, 5) == 0
+        assert str_cmp_niw(b1, b2, 6) < 0
+        assert str_cmp_niw(b1, b2, 0) == 0
+        put_wstr(b2, "WOR")
+        assert str_str_iw(b1, b2) == b1 + 10
+        put_wstr(b2, "")
+        assert str_str_iw(b1, b2) == 0
+    }
+}
+
+test "bcrypt gen random handles system preferred and process prng" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(16384)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 16384)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let h_va = scratch + 1
+        let alg_va = scratch + 33
+        let out1 = scratch + 129
+        let out2 = scratch + 193
+        let big = scratch + 513
+
+        // System-preferred RNG.
+        assert bcrypt_gen_random(state, 0, out1, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_SUCCESS
+        assert bcrypt_gen_random(state, 0, out2, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_SUCCESS
+        let a = Vec.zeroed_u8(32)
+        let b = Vec.zeroed_u8(32)
+        assert guest_read_bytes(out1, mut a.view_of_mut())
+        assert guest_read_bytes(out2, mut b.view_of_mut())
+        assert bytes_any_nonzero(a.view_of()) && bytes_any_nonzero(b.view_of())
+        assert !bytes_equal(a.view_of(), b.view_of())
+
+        // Validation errors & multi-chunk fill.
+        assert bcrypt_gen_random(state, 0x100, out1, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_INVALID_PARAMETER
+        assert bcrypt_gen_random(state, 0, out1, 16, 0x10) == STATUS_INVALID_PARAMETER
+        assert bcrypt_gen_random(state, 0, 0, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_INVALID_PARAMETER
+        assert bcrypt_gen_random(state, 0, 0, 0, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_SUCCESS
+        assert bcrypt_gen_random(state, 0, big, 6000, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_SUCCESS
+        let tail = Vec.zeroed_u8(32)
+        assert guest_read_bytes(big + 5968, mut tail.view_of_mut())
+        assert bytes_any_nonzero(tail.view_of())
+
+        // Opened RNG provider handle lifecycle & unimplemented algorithms.
+        put_wstr(alg_va, "SHA256")
+        assert bcrypt_open_algorithm_provider(mut state, h_va, alg_va, 0, 0) == STATUS_NOT_IMPLEMENTED
+        put_wstr(alg_va, "AES")
+        assert bcrypt_open_algorithm_provider(mut state, h_va, alg_va, 0, 0) == STATUS_NOT_IMPLEMENTED
+        put_wstr(alg_va, "RNG")
+        assert bcrypt_open_algorithm_provider(mut state, h_va, alg_va, 0, 0) == STATUS_SUCCESS
+        let h = guest_rd_u64(h_va) ?? 0
+        assert h != 0 && state.open_rng_handle_count() == 1
+        assert bcrypt_gen_random(state, h, out1, 32, 0) == STATUS_SUCCESS
+        assert bcrypt_close_algorithm_provider(mut state, h, 0) == STATUS_SUCCESS
+        assert state.open_rng_handle_count() == 0
+        assert bcrypt_gen_random(state, h, out1, 32, 0) == STATUS_INVALID_HANDLE
+        assert bcrypt_close_algorithm_provider(mut state, h, 0) == STATUS_INVALID_HANDLE
+
+        // ProcessPrng.
+        assert process_prng(0, 16) == 0
+        assert process_prng(0, 0) == 1
+        assert process_prng(out1, 32) == 1
+        assert process_prng(out2, 32) == 1
+        assert guest_read_bytes(out1, mut a.view_of_mut())
+        assert guest_read_bytes(out2, mut b.view_of_mut())
+        assert !bytes_equal(a.view_of(), b.view_of())
+    }
+}
+
+test "version info parses synthetic pe32 plus rsrc and rejects truncated" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_ver_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ver_blob = build_sample_vs_version_info()
+        let good_pe = build_pe64_with_rsrc(.Some(ver_blob.clone()), .None)
+        let no_rsrc_pe = build_pe64_with_rsrc(.None, .None)
+        let trunc_pe = build_pe64_with_rsrc(.Some(ver_blob.clone()), .Some(0x2000))
+        std.sys.Fs.write(std.path.join(root, "good.dll"), good_pe)?
+        std.sys.Fs.write(std.path.join(root, "plain.dll"), no_rsrc_pe)?
+        std.sys.Fs.write(std.path.join(root, "trunc.dll"), trunc_pe)?
+        std.sys.Fs.write(std.path.join(root, "junk.dll"), Vec.zeroed_u8(128))?
+
+        let state = ComShellState.with_drive_c(root)?
+        let scratch = alloc_scratch(16384)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 16384)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let name_va = scratch + 1
+        let sub_va = scratch + 257
+        let h_va = scratch + 513
+        let out_ptr_va = scratch + 521
+        let out_len_va = scratch + 529
+        let blk_va = scratch + 1025
+
+        // Wide query lifecycle.
+        let _ = guest_wr_u32(h_va, 0xDEAD)
+        put_wstr(name_va, "C:\\good.dll")
+        let sz_w = get_file_version_info_size_w(state, name_va, h_va)
+        assert sz_w >= ver_blob.len().to_u32()
+        assert (guest_rd_u32(h_va) ?? 1) == 0
+        assert get_file_version_info_w(mut state, name_va, 0, sz_w - 1, blk_va) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert get_file_version_info_w(mut state, name_va, 0, sz_w, blk_va) == 1
+
+        // Root `\` -> VS_FIXEDFILEINFO.
+        put_wstr(sub_va, "\\")
+        assert ver_query_value_w(blk_va, sub_va, out_ptr_va, out_len_va) == 1
+        assert (guest_rd_u32(out_len_va) ?? 0) == 52u32
+        let ffi_ptr = guest_rd_u64(out_ptr_va) ?? 0
+        assert (guest_rd_u32(ffi_ptr) ?? 0) == VS_FFI_SIGNATURE
+        assert (guest_rd_u32(ffi_ptr + 8) ?? 0) == ((2u32 << 16) | 4u32)
+        assert (guest_rd_u32(ffi_ptr + 12) ?? 0) == ((10u32 << 16) | 99u32)
+
+        // `\VarFileInfo\Translation`.
+        put_wstr(sub_va, "\\VarFileInfo\\Translation")
+        assert ver_query_value_w(blk_va, sub_va, out_ptr_va, out_len_va) == 1
+        assert (guest_rd_u32(out_len_va) ?? 0) == 4u32
+        let tr_ptr = guest_rd_u64(out_ptr_va) ?? 0
+        assert (guest_rd_u16(tr_ptr) ?? 0) == 0x0409u16
+        assert (guest_rd_u16(tr_ptr + 2) ?? 0) == 0x04B0u16
+
+        // `\StringFileInfo\<lang>\<key>` (case-insensitive) via W and A.
+        put_wstr(sub_va, "\\stringfileinfo\\040904B0\\productversion")
+        assert ver_query_value_w(blk_va, sub_va, out_ptr_va, out_len_va) == 1
+        assert (guest_rd_u32(out_len_va) ?? 0) == 10u32 // "2.4.10.99" + NUL
+        assert get_wstr(guest_rd_u64(out_ptr_va) ?? 0) == "2.4.10.99"
+
+        put_cstr(name_va, "C:\\good.dll")
+        let sz_a = get_file_version_info_size_a(state, name_va, h_va)
+        assert sz_a == sz_w
+        let blk_a = scratch + 4097
+        assert get_file_version_info_a(mut state, name_va, 0, sz_a, blk_a) == 1
+        put_cstr(sub_va, "\\StringFileInfo\\040904b0\\FileDescription")
+        assert ver_query_value_a(state, blk_a, sub_va, out_ptr_va, out_len_va) == 1
+        assert (guest_rd_u32(out_len_va) ?? 0) == 17u32 // "Synthetic Module" + NUL
+        assert get_cstr(guest_rd_u64(out_ptr_va) ?? 0) == "Synthetic Module"
+
+        // Missing key returns FALSE.
+        put_wstr(sub_va, "\\StringFileInfo\\040904b0\\NoSuchKey")
+        assert ver_query_value_w(blk_va, sub_va, out_ptr_va, out_len_va) == 0
+
+        // Raw untrailered VS_VERSIONINFO also works with VerQueryValueW.
+        let raw_va = scratch + 8193
+        assert guest_write_bytes(raw_va, ver_blob.view_of())
+        put_wstr(sub_va, "\\")
+        assert ver_query_value_w(raw_va, sub_va, out_ptr_va, out_len_va) == 1
+        assert (guest_rd_u32(out_len_va) ?? 0) == 52u32
+
+        // Missing `.rsrc`, truncated `.rsrc`, and non-PE all report ERROR_RESOURCE_DATA_NOT_FOUND (1812).
+        put_wstr(name_va, "C:\\plain.dll")
+        assert get_file_version_info_size_w(state, name_va, 0) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_RESOURCE_DATA_NOT_FOUND
+        put_wstr(name_va, "C:\\trunc.dll")
+        assert get_file_version_info_size_w(state, name_va, 0) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_RESOURCE_DATA_NOT_FOUND
+        put_wstr(name_va, "C:\\junk.dll")
+        assert get_file_version_info_size_w(state, name_va, 0) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_RESOURCE_DATA_NOT_FOUND
+        put_wstr(name_va, "C:\\absent.dll")
+        assert get_file_version_info_size_w(state, name_va, 0) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_FILE_NOT_FOUND
+    }
+}
+
+test "dispatch registration across eight dlls host call stack args and destroy" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_table(mut reg, 0, 16)) == .Err(.NullBase)
+        assert (try register_exports_table(mut reg, 0x1000, 0)) == .Err(.ZeroStride)
+        assert (try register_exports_table(mut reg, std.u64.MAX, 16)) == .Err(.AddressOverflow)
+
+        let base: u64 = 0x0000_0001_9000_0000
+        let stride: u64 = 16
+        let total = register_exports_table(mut reg, base, stride)?
+        assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
+        assert total == 73
+        assert reg.builtin_count() == 73
+        // bcryptprimitives.dll canonicalizes into bcrypt.dll (7 canonical DLLs, 8 source DLL names).
+        assert reg.dll_count() == 7
+
+        for i in 0u64..COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
+            let id = i.to_u32()
+            let name = COM_SHELL_EXPORT_NAMES[i]
+            let .Some(dll) = primary_dll_for_id(id) else { assert false; return }
+            assert export_id_by_name(name) == .Some(id)
+            assert export_name_by_id(id) == .Some(name.clone())
+            assert reg.resolve_name(dll, name)? == .FnPtr(base + i * stride)
+        }
+        for i in 0u64..COMBASE_EXPORT_COUNT.to_u64() {
+            let id = COMBASE_EXPORT_IDS[i]
+            let name = COM_SHELL_EXPORT_NAMES[id.to_u64()]
+            assert reg.resolve_name(COMBASE_DLL, name)? == .FnPtr(base + id.to_u64() * stride)
+        }
+        // API-set and alias routing inside DllRegistry.
+        assert reg.resolve_name("api-ms-win-core-com-l1-1-1.dll", "CoInitializeEx")?
+            == .FnPtr(base + EXP_CO_INITIALIZE_EX.to_u64() * stride)
+        assert reg.resolve_name("shfolder.dll", "SHGetFolderPathW")?
+            == .FnPtr(base + EXP_SH_GET_FOLDER_PATH_W.to_u64() * stride)
+        assert reg.resolve_name(BCRYPT_DLL, "ProcessPrng")?
+            == .FnPtr(base + EXP_PROCESS_PRNG.to_u64() * stride)
+
+        // Dispatch 5-argument SHGetFolderPathW with 5th arg at `[rsp + 0x20]` and dirty upper 32 bits.
+        let rsp = scratch + 512
+        let path_va = scratch + 1024
+        let _ = guest_wr_u64(rsp + 0x20, path_va)
+        let dirty_csidl = 0xDEAD_BEEF_0000_0000u64 | CSIDL_WINDOWS.to_u64()
+        let out = dispatch_com_shell(
+            mut state,
+            "SHGetFolderPathW",
+            Win64Args.from_host_call(0, dirty_csidl, 0, 0, rsp),
+        )
+        assert out == .Return(0)
+        assert get_wstr(path_va) == "C:\\Windows"
+
+        // Dispatch 5-argument CoCreateInstance via HostCall stack slot.
+        let clsid_va = scratch + 16
+        let ppv_va = scratch + 48
+        let _ = guest_write_guid(clsid_va, TEST_CLSID_OK)
+        let _ = guest_wr_u64(ppv_va, 0x77)
+        let _ = guest_wr_u64(rsp + 0x20, ppv_va)
+        assert dispatch_com_shell(mut state, "CoInitializeEx", Win64Args.from_host_call(0, 0, 0, 0, 0))
+            == .Return(0)
+        assert dispatch_com_shell(
+            mut state,
+            "CoCreateInstance",
+            Win64Args.from_host_call(clsid_va, 0, 1, clsid_va, rsp),
+        ) == .Return(hresult_to_u32(REGDB_E_CLASSNOTREG))
+        assert (guest_rd_u64(ppv_va) ?? 1) == 0
+
+        // Unknown export returns .Unimplemented; destroy clears all owned resources idempotently.
+        assert dispatch_com_shell(mut state, "NoSuchExport", Win64Args.default()) == .Unimplemented
+        let alg_va = scratch + 128
+        let h_va = scratch + 160
+        put_wstr(alg_va, "RNG")
+        assert bcrypt_open_algorithm_provider(mut state, h_va, alg_va, 0, 0) == STATUS_SUCCESS
+        let _ = sys_alloc_string(mut state, alg_va)
+        assert !state.is_destroyed()
+        state.destroy()
+        state.destroy()
+        assert state.is_destroyed()
+        assert state.active_apartment_count() == 0
+        assert state.open_rng_handle_count() == 0
+        assert state.live_bstr_count() == 0
+        assert state.heap_stats().mapped_bytes == 0
+        assert co_task_mem_alloc(mut state, 16) == 0
+        assert co_initialize_ex(mut state, 0, 0) == E_INVALIDARG
+    }
+}

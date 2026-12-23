@@ -1,0 +1,716 @@
+/// Clean-room MIT/Apache-2.0 Windows Version Information (`version.dll`) routines:
+/// - `GetFileVersionInfoSizeA`, `GetFileVersionInfoSizeW`
+/// - `GetFileVersionInfoA`, `GetFileVersionInfoW`
+/// - `VerQueryValueA`, `VerQueryValueW`
+///
+/// Parses real PE32+ `.rsrc` resource directories (`IMAGE_DIRECTORY_ENTRY_RESOURCE`,
+/// `RT_VERSION = 16`) via `pe_image` and navigates the `VS_VERSIONINFO` hierarchy:
+/// - `\` -> `VS_FIXEDFILEINFO` (verified against `VS_FFI_SIGNATURE = 0xFEEF04BD`)
+/// - `\VarFileInfo\Translation` (and other `Var` entries under `VarFileInfo`)
+/// - `\StringFileInfo\<lang-codepage>\<key>` (ASCII-case-insensitive traversal)
+///
+/// Missing, non-PE, or truncated `.rsrc` / `RT_VERSION` blocks are rejected with
+/// `ERROR_RESOURCE_DATA_NOT_FOUND` (`1812`).
+///
+/// # Self-contained ANSI trailer for `VerQueryValueA`
+/// `GetFileVersionInfo{A,W}` writes the raw UTF-16LE `VS_VERSIONINFO` block at
+/// offset `0` followed (after 4-byte alignment) by a compact `"A8VT"` UTF-8/ANSI
+/// lookup table mirroring every `StringFileInfo` text value. `VerQueryValueW`
+/// operates strictly inside `[0..wLength)` (so raw `VS_VERSIONINFO` buffers also
+/// work), while `VerQueryValueA` only inspects the trailer when `pBlock` was
+/// recorded in `ComShellState.version_blocks` (preventing out-of-bounds reads).
+namespace win32_com_shell
+
+/// PE resource type ID for version information (`RT_VERSION`).
+pub const RT_VERSION: u32 = 16
+/// Standard `VS_FIXEDFILEINFO.dwSignature` magic.
+pub const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD
+/// Byte size of `VS_FIXEDFILEINFO`.
+pub const VS_FIXEDFILEINFO_SIZE: u64 = 52
+
+priv const IMAGE_RESOURCE_DATA_IS_DIRECTORY: u32 = 0x8000_0000
+priv const IMAGE_RESOURCE_OFFSET_MASK: u32 = 0x7FFF_FFFF
+priv const RSRC_DIR_HDR_SIZE: u64 = 16
+priv const RSRC_DIR_ENTRY_SIZE: u64 = 8
+priv const RSRC_DATA_ENTRY_SIZE: u64 = 16
+priv const VERSION_NODE_HDR_SIZE: u64 = 6
+priv const LANG_EN_US: u32 = 0x0409
+priv const MAX_VERSION_FILE_BYTES: u64 = 256 * 1024 * 1024
+
+/// Magic (`"A8VT"`) marking the self-contained ANSI string pool appended to `pBlock`.
+priv const ANSI_POOL_MAGIC: u32 = 0x5456_3841
+priv const ANSI_POOL_HDR_SIZE: u64 = 8
+priv const ANSI_POOL_DESC_SIZE: u64 = 12
+
+/// Parsed header of a single `VS_VERSIONINFO` / `StringFileInfo` / `VarFileInfo` node.
+@derive(Eq, Show)
+priv struct VersionNode {
+    key: str
+    w_type: u16
+    w_value_len: u16
+    val_off: u64
+    val_bytes: u64
+    children_off: u64
+    node_end: u64
+}
+
+/// Match returned by pure `query_version_block`.
+@derive(Copy, Eq, Show)
+pub struct VersionQueryMatch {
+    /// Byte offset from the start of the `VS_VERSIONINFO` block.
+    pub offset: u64
+    /// `VerQueryValueW` `*puLen` value: bytes for binary nodes, `u16` code units for text nodes.
+    pub length: u32
+    /// `true` when the node has `wType == 1` (UTF-16LE text).
+    pub is_text: bool
+}
+
+@derive(Eq)
+priv struct AnsiPoolEntry {
+    utf16_val_off: u32
+    text_utf8: str
+    has_value: bool
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ `.rsrc` (`RT_VERSION = 16`) extraction
+// ---------------------------------------------------------------------------
+
+/// Verify `[rva, rva + size)` lies contiguously inside a single file-backed PE
+/// section's `raw_size` and return its borrowed slice.
+priv fn pe_section_backed_slice(
+    pe: pe_image.Pe,
+    rva: u32,
+    size: u32,
+) -> Option<[u8]> from { pe } {
+    if rva == 0 || size == 0 {
+        return .None
+    }
+    let .Ok(_) = (try port_bytes.checked_add_u32(rva, size)) else {
+        return .None
+    }
+    let .Some(sec) = pe.section_for_rva(rva) else {
+        return .None
+    }
+    let delta = rva - sec.rva
+    let .Ok(delta_end) = (try port_bytes.checked_add_u32(delta, size)) else {
+        return .None
+    }
+    if delta_end > sec.raw_size {
+        return .None
+    }
+    (try pe.bytes_at(rva, size.to_u64())).ok()
+}
+
+priv fn read_rsrc_dir_counts(rsrc: [u8], dir_off: u64) -> Option<(u64, u64, u64)> {
+    let .Ok(hdr) = (try port_bytes.read_slice(rsrc, dir_off, RSRC_DIR_HDR_SIZE)) else {
+        return .None
+    }
+    let named = (port_bytes.read_u16_le(hdr, 12) ?? 0u16).to_u64()
+    let id_count = (port_bytes.read_u16_le(hdr, 14) ?? 0u16).to_u64()
+    let total = named + id_count
+    let .Some(entries_off) = checked_add64(dir_off, RSRC_DIR_HDR_SIZE) else { return .None }
+    let .Some(entries_bytes) = checked_mul64(total, RSRC_DIR_ENTRY_SIZE) else { return .None }
+    if (try port_bytes.checked_range(entries_off, entries_bytes, rsrc.len())).is_err() {
+        return .None
+    }
+    .Some((entries_off, named, total))
+}
+
+priv fn find_rsrc_id_entry(rsrc: [u8], dir_off: u64, want_id: u32) -> Option<u32> {
+    let .Some((entries_off, named, total)) = read_rsrc_dir_counts(rsrc, dir_off) else {
+        return .None
+    }
+    for i in named..total {
+        let e_off = entries_off + i * RSRC_DIR_ENTRY_SIZE
+        let name_or_id = port_bytes.read_u32_le(rsrc, e_off) ?? 0u32
+        if name_or_id == want_id {
+            return (try port_bytes.read_u32_le(rsrc, e_off + 4)).ok()
+        }
+    }
+    .None
+}
+
+priv fn pick_rsrc_entry(rsrc: [u8], dir_off: u64, prefer_a: u32, prefer_b: Option<u32>) -> Option<u32> {
+    let .Some((entries_off, named, total)) = read_rsrc_dir_counts(rsrc, dir_off) else {
+        return .None
+    }
+    if total == 0 {
+        return .None
+    }
+    if find_rsrc_id_entry(rsrc, dir_off, prefer_a) is .Some(v) {
+        return .Some(v)
+    }
+    if prefer_b is .Some(b) {
+        if find_rsrc_id_entry(rsrc, dir_off, b) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    let _ = named
+    (try port_bytes.read_u32_le(rsrc, entries_off + 4)).ok()
+}
+
+/// Extract the validated raw `VS_VERSIONINFO` resource bytes from a PE32+ image.
+/// Returns `.None` if `pe_bytes` is not a valid PE32+, lacks `.rsrc` / `RT_VERSION`,
+/// or has any truncated directory/data/header range.
+pub fn extract_pe_version_info(pe_bytes: [u8]) -> Option<Vec<u8>> {
+    let .Ok(pe) = (try pe_image.Pe.parse(pe_bytes)) else {
+        return .None
+    }
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_RESOURCE)
+    if dir.rva == 0 || dir.size.to_u64() < RSRC_DIR_HDR_SIZE {
+        return .None
+    }
+    let .Some(rsrc) = pe_section_backed_slice(pe, dir.rva, dir.size) else {
+        return .None
+    }
+
+    // Level 1: Resource Type == RT_VERSION (16).
+    let .Some(type_target) = find_rsrc_id_entry(rsrc, 0, RT_VERSION) else {
+        return .None
+    }
+    if (type_target & IMAGE_RESOURCE_DATA_IS_DIRECTORY) == 0 {
+        return .None
+    }
+    let name_dir_off = (type_target & IMAGE_RESOURCE_OFFSET_MASK).to_u64()
+
+    // Level 2: Resource Name/ID (prefer standard ID 1, else first entry).
+    let .Some(name_target) = pick_rsrc_entry(rsrc, name_dir_off, 1, .None) else {
+        return .None
+    }
+    if (name_target & IMAGE_RESOURCE_DATA_IS_DIRECTORY) == 0 {
+        return .None
+    }
+    let lang_dir_off = (name_target & IMAGE_RESOURCE_OFFSET_MASK).to_u64()
+
+    // Level 3: Language ID (prefer en-US 0x0409, then neutral 0x0000, else first entry).
+    let .Some(lang_target) = pick_rsrc_entry(rsrc, lang_dir_off, LANG_EN_US, .Some(0)) else {
+        return .None
+    }
+    if (lang_target & IMAGE_RESOURCE_DATA_IS_DIRECTORY) != 0 {
+        return .None
+    }
+    let data_entry_off = (lang_target & IMAGE_RESOURCE_OFFSET_MASK).to_u64()
+    let .Ok(leaf) = (try port_bytes.read_slice(rsrc, data_entry_off, RSRC_DATA_ENTRY_SIZE)) else {
+        return .None
+    }
+    let data_rva = port_bytes.read_u32_le(leaf, 0) ?? 0u32
+    let data_size = port_bytes.read_u32_le(leaf, 4) ?? 0u32
+    if data_size.to_u64() < VERSION_NODE_HDR_SIZE {
+        return .None
+    }
+    let .Some(raw_ver) = pe_section_backed_slice(pe, data_rva, data_size) else {
+        return .None
+    }
+
+    // Validate root `VS_VERSIONINFO` header and signature.
+    let .Some(root) = parse_version_node(raw_ver, 0, raw_ver.len()) else {
+        return .None
+    }
+    if !eq_ignore_ascii_case(root.key, "VS_VERSION_INFO") {
+        return .None
+    }
+    if root.w_value_len > 0 {
+        if root.val_bytes < 4 {
+            return .None
+        }
+        let sig = port_bytes.read_u32_le(raw_ver, root.val_off) ?? 0u32
+        if sig != VS_FFI_SIGNATURE {
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(root.node_end)
+    out.push_bytes(raw_ver[0..root.node_end])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// `VS_VERSIONINFO` tree parser and ANSI pool builder
+// ---------------------------------------------------------------------------
+
+priv fn parse_version_node(buf: [u8], off: u64, limit: u64) -> Option<VersionNode> {
+    if off > limit || (limit - off) < VERSION_NODE_HDR_SIZE {
+        return .None
+    }
+    let w_len = (port_bytes.read_u16_le(buf, off) ?? 0u16).to_u64()
+    if w_len < VERSION_NODE_HDR_SIZE {
+        return .None
+    }
+    let .Some(node_end) = checked_add64(off, w_len) else { return .None }
+    if node_end > limit {
+        return .None
+    }
+    let w_value_len = port_bytes.read_u16_le(buf, off + 2) ?? 0u16
+    let w_type = port_bytes.read_u16_le(buf, off + 4) ?? 0u16
+    if w_type != 0u16 && w_type != 1u16 {
+        return .None
+    }
+
+    // Locate NUL-terminated UTF-16LE `szKey` inside `[off + 6, node_end)`.
+    let key_start = off + VERSION_NODE_HDR_SIZE
+    let cur = key_start
+    let found_nul = false
+    while (node_end - cur) >= 2 {
+        let u = port_bytes.read_u16_le(buf, cur) ?? 0u16
+        if u == 0u16 {
+            found_nul = true
+            break
+        }
+        cur += 2
+    }
+    if !found_nul {
+        return .None
+    }
+    let .Ok(key) = (try port_bytes.decode_utf16_le_lossy(buf[key_start..cur])) else {
+        return .None
+    }
+    let key_end = cur + 2
+    let .Some(val_off_raw) = align_up64(key_end, 4) else { return .None }
+    let val_bytes: u64 = if w_type == 1u16 {
+        w_value_len.to_u64() * 2
+    } else {
+        w_value_len.to_u64()
+    }
+    let val_off = if val_bytes == 0 && val_off_raw > node_end { node_end } else { val_off_raw }
+    let .Some(val_end) = checked_add64(val_off, val_bytes) else { return .None }
+    if val_end > node_end {
+        return .None
+    }
+    let .Some(children_raw) = align_up64(val_end, 4) else { return .None }
+    let children_off = if children_raw > node_end { node_end } else { children_raw }
+    .Some(VersionNode {
+        key: move key
+        w_type
+        w_value_len
+        val_off
+        val_bytes
+        children_off
+        node_end
+    })
+}
+
+priv fn find_child_node(buf: [u8], parent: VersionNode, want_key: str) -> Option<VersionNode> {
+    let pos = parent.children_off
+    while pos < parent.node_end {
+        let .Some(child) = parse_version_node(buf, pos, parent.node_end) else {
+            return .None
+        }
+        if eq_ignore_ascii_case(child.key, want_key) {
+            return .Some(move child)
+        }
+        let .Some(next) = align_up64(child.node_end, 4) else { return .None }
+        if next <= pos {
+            return .None
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn split_sub_block(sub_block: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let n = sub_block.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && sub_block.byte(i) == '\\' {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && sub_block.byte(i) != '\\' {
+            i += 1
+        }
+        parts.push(sub_block[start..i].clone())
+    }
+    parts
+}
+
+/// Pure lookup against a raw `VS_VERSIONINFO` byte slice.
+///
+/// Supports `"\\"`, `"\\VarFileInfo\\Translation"` (and other binary `Var` keys),
+/// and `"\\StringFileInfo\\<langcp>\\<key>"` (ASCII-case-insensitive).
+pub fn query_version_block(ver_bytes: [u8], sub_block: str) -> Option<VersionQueryMatch> {
+    if sub_block.is_empty() || sub_block.byte(0) != '\\' {
+        return .None
+    }
+    let .Some(root) = parse_version_node(ver_bytes, 0, ver_bytes.len()) else {
+        return .None
+    }
+    if sub_block == "\\" {
+        if root.w_value_len == 0 || root.val_bytes < 4 {
+            return .None
+        }
+        let sig = port_bytes.read_u32_le(ver_bytes, root.val_off) ?? 0u32
+        if sig != VS_FFI_SIGNATURE {
+            return .None
+        }
+        return .Some(VersionQueryMatch {
+            offset: root.val_off
+            length: root.w_value_len.to_u32()
+            is_text: false
+        })
+    }
+    let parts = split_sub_block(sub_block)
+    if parts.len() == 2 && eq_ignore_ascii_case(parts[0], "VarFileInfo") {
+        let .Some(vfi) = find_child_node(ver_bytes, root, "VarFileInfo") else { return .None }
+        let .Some(var) = find_child_node(ver_bytes, vfi, parts[1]) else { return .None }
+        return .Some(VersionQueryMatch {
+            offset: var.val_off
+            length: var.w_value_len.to_u32()
+            is_text: var.w_type == 1u16
+        })
+    }
+    if parts.len() == 3 && eq_ignore_ascii_case(parts[0], "StringFileInfo") {
+        let .Some(sfi) = find_child_node(ver_bytes, root, "StringFileInfo") else { return .None }
+        let .Some(tbl) = find_child_node(ver_bytes, sfi, parts[1]) else { return .None }
+        let .Some(entry) = find_child_node(ver_bytes, tbl, parts[2]) else { return .None }
+        return .Some(VersionQueryMatch {
+            offset: entry.val_off
+            length: entry.w_value_len.to_u32()
+            is_text: entry.w_type == 1u16
+        })
+    }
+    .None
+}
+
+priv fn collect_string_entries(
+    ver_bytes: [u8],
+    parent: VersionNode,
+    mut out: Vec<AnsiPoolEntry>,
+) {
+    let pos = parent.children_off
+    while pos < parent.node_end {
+        let .Some(child) = parse_version_node(ver_bytes, pos, parent.node_end) else {
+            return
+        }
+        if child.w_type == 1u16 && child.children_off >= child.node_end {
+            let trimmed_bytes = child.val_bytes
+            while trimmed_bytes >= 2 {
+                let tail = port_bytes.read_u16_le(ver_bytes, child.val_off + trimmed_bytes - 2) ?? 1u16
+                if tail == 0u16 {
+                    trimmed_bytes -= 2
+                } else {
+                    break
+                }
+            }
+            let decoded = port_bytes.decode_utf16_le_lossy(
+                ver_bytes[child.val_off..(child.val_off + trimmed_bytes)],
+            ) ?? ""
+            out.push(AnsiPoolEntry {
+                utf16_val_off: child.val_off.to_u32()
+                text_utf8: move decoded
+                has_value: child.w_value_len > 0
+            })
+        } else {
+            let child_end = child.node_end
+            collect_string_entries(ver_bytes, child, mut out)
+            let .Some(next) = align_up64(child_end, 4) else { return }
+            if next <= pos { return }
+            pos = next
+            continue
+        }
+        let .Some(next) = align_up64(child.node_end, 4) else { return }
+        if next <= pos { return }
+        pos = next
+    }
+}
+
+/// Pack `raw_ver` followed by a 4-byte-aligned `"A8VT"` UTF-8/ANSI lookup trailer.
+priv fn pack_version_block(raw_ver: [u8]) -> Option<Vec<u8>> {
+    let raw_len = raw_ver.len()
+    let .Some(trailer_off) = align_up64(raw_len, 4) else { return .None }
+    let entries: Vec<AnsiPoolEntry> = Vec.new()
+    if parse_version_node(raw_ver, 0, raw_len) is .Some(root) {
+        if find_child_node(raw_ver, root, "StringFileInfo") is .Some(sfi) {
+            collect_string_entries(raw_ver, sfi, mut entries)
+        }
+    }
+    let count = entries.len()
+    let desc_bytes = count * ANSI_POOL_DESC_SIZE
+    let strings_start = trailer_off + ANSI_POOL_HDR_SIZE + desc_bytes
+    let strings_buf = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(strings_start + 64)
+    out.push_bytes(raw_ver)
+    while out.len() < trailer_off {
+        out.push_byte(0u8)
+    }
+    out.push_u32_le(ANSI_POOL_MAGIC)
+    out.push_u32_le(count.to_u32())
+    for i in 0u64..count {
+        let e = entries[i]
+        let ansi_off = strings_start + strings_buf.len()
+        strings_buf.push_str(e.text_utf8)
+        strings_buf.push_byte(0u8)
+        let ansi_len: u32 = if e.has_value { (e.text_utf8.len() + 1).to_u32() } else { 0u32 }
+        out.push_u32_le(e.utf16_val_off)
+        out.push_u32_le(ansi_off.to_u32())
+        out.push_u32_le(ansi_len)
+    }
+    out.push_bytes(strings_buf.view_of())
+    if out.len() > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn load_packed_version_info(
+    state: ComShellState,
+    win_path: str,
+) -> Result<Vec<u8>, u32> needs { std.sys.Fs } {
+    if state.destroyed || win_path.is_empty() {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let host_path = try {
+        state.vfs.resolve_case_insensitive(win_path)?
+    } catch {
+        e => return .Err(e.win32_code())
+    }
+    let st = try {
+        std.sys.Fs.stat(host_path)?
+    } catch {
+        e => return .Err(map_io_err_win32(e))
+    }
+    if st.kind != .File {
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    if st.len < 64 || st.len > MAX_VERSION_FILE_BYTES {
+        return .Err(ERROR_RESOURCE_DATA_NOT_FOUND)
+    }
+    let pe_bytes = try {
+        std.sys.Fs.read(host_path)?
+    } catch {
+        e => return .Err(map_io_err_win32(e))
+    }
+    let .Some(raw_ver) = extract_pe_version_info(pe_bytes.view_of()) else {
+        return .Err(ERROR_RESOURCE_DATA_NOT_FOUND)
+    }
+    let .Some(packed) = pack_version_block(raw_ver.view_of()) else {
+        return .Err(ERROR_RESOURCE_DATA_NOT_FOUND)
+    }
+    .Ok(move packed)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win32 `version.dll` entry points
+// ---------------------------------------------------------------------------
+
+priv fn version_info_size_impl(
+    state: ComShellState,
+    win_path: str,
+    lpdw_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lpdw_handle != 0 {
+        let _ = guest_wr_u32(lpdw_handle, 0)
+    }
+    match load_packed_version_info(state, win_path) {
+        .Ok(packed) => packed.len().to_u32()
+        .Err(err) => {
+            set_last_error(err)
+            0
+        }
+    }
+}
+
+/// `GetFileVersionInfoSizeW(lptstrFilename, lpdwHandle)`.
+pub fn get_file_version_info_size_w(
+    state: ComShellState,
+    lptstr_filename: u64,
+    lpdw_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lpdw_handle != 0 {
+        let _ = guest_wr_u32(lpdw_handle, 0)
+    }
+    let .Ok(path) = (try win32_rt_base.read_wstr_u16(lptstr_filename, MAX_GUEST_WSTR_UNITS)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    version_info_size_impl(state, path, 0)
+}
+
+/// `GetFileVersionInfoSizeA(lptstrFilename, lpdwHandle)`.
+pub fn get_file_version_info_size_a(
+    state: ComShellState,
+    lptstr_filename: u64,
+    lpdw_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lpdw_handle != 0 {
+        let _ = guest_wr_u32(lpdw_handle, 0)
+    }
+    let .Ok(path) = (try win32_rt_base.read_cstr_u8_lossy(lptstr_filename, MAX_GUEST_CSTR_BYTES)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    version_info_size_impl(state, path, 0)
+}
+
+priv fn version_info_impl(
+    mut state: ComShellState,
+    win_path: str,
+    dw_len: u32,
+    lp_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lp_data == 0 || dw_len == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let packed = match load_packed_version_info(state, win_path) {
+        .Ok(b) => move b
+        .Err(err) => {
+            set_last_error(err)
+            return 0
+        }
+    }
+    if dw_len.to_u64() < packed.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if !guest_write_bytes(lp_data, packed.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    state.version_blocks.insert(lp_data, packed.len())
+    1
+}
+
+/// `GetFileVersionInfoW(lptstrFilename, dwHandle, dwLen, lpData)`.
+pub fn get_file_version_info_w(
+    mut state: ComShellState,
+    lptstr_filename: u64,
+    _dw_handle: u32,
+    dw_len: u32,
+    lp_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Ok(path) = (try win32_rt_base.read_wstr_u16(lptstr_filename, MAX_GUEST_WSTR_UNITS)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    version_info_impl(mut state, path, dw_len, lp_data)
+}
+
+/// `GetFileVersionInfoA(lptstrFilename, dwHandle, dwLen, lpData)`.
+pub fn get_file_version_info_a(
+    mut state: ComShellState,
+    lptstr_filename: u64,
+    _dw_handle: u32,
+    dw_len: u32,
+    lp_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Ok(path) = (try win32_rt_base.read_cstr_u8_lossy(lptstr_filename, MAX_GUEST_CSTR_BYTES)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    version_info_impl(mut state, path, dw_len, lp_data)
+}
+
+priv fn read_guest_version_root(p_block: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let .Some(w_len16) = guest_rd_u16(p_block) else { return .None }
+    let w_len = w_len16.to_u64()
+    if w_len < VERSION_NODE_HDR_SIZE || !is_valid_guest_span(p_block, w_len) {
+        return .None
+    }
+    let buf = Vec.zeroed_u8(w_len)
+    if !guest_read_bytes(p_block, mut buf.view_of_mut()) {
+        return .None
+    }
+    .Some(move buf)
+}
+
+/// `VerQueryValueW(pBlock, lpSubBlock, lplpBuffer, puLen)`.
+///
+/// Works on both `GetFileVersionInfo{A,W}` buffers and raw `VS_VERSIONINFO` blocks.
+/// Sets `*lplpBuffer` to point directly inside `pBlock` and `*puLen` to bytes
+/// (for `\` and `\VarFileInfo\...`) or `u16` code units including NUL (for
+/// `\StringFileInfo\<lang>\<key>`).
+pub fn ver_query_value_w(
+    p_block: u64,
+    lp_sub_block: u64,
+    lplp_buffer: u64,
+    pu_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lplp_buffer == 0 || pu_len == 0
+        || !guest_wr_u64(lplp_buffer, 0)
+        || !guest_wr_u32(pu_len, 0)
+    {
+        return 0
+    }
+    if p_block == 0 || lp_sub_block == 0 {
+        return 0
+    }
+    let .Ok(sub) = (try win32_rt_base.read_wstr_u16(lp_sub_block, MAX_GUEST_WSTR_UNITS)) else {
+        return 0
+    }
+    let .Some(raw) = read_guest_version_root(p_block) else { return 0 }
+    let .Some(hit) = query_version_block(raw.view_of(), sub) else { return 0 }
+    let .Some(target_va) = checked_add64(p_block, hit.offset) else { return 0 }
+    let _ = guest_wr_u64(lplp_buffer, target_va)
+    let _ = guest_wr_u32(pu_len, hit.length)
+    1
+}
+
+/// `VerQueryValueA(pBlock, lpSubBlock, lplpBuffer, puLen)`.
+///
+/// For `\` and `\VarFileInfo\...`, returns the raw binary pointer inside `pBlock`.
+/// For `\StringFileInfo\<lang>\<key>`, resolves the converted NUL-terminated
+/// UTF-8/ANSI string inside the `"A8VT"` trailer written by `GetFileVersionInfo{A,W}`.
+pub fn ver_query_value_a(
+    state: ComShellState,
+    p_block: u64,
+    lp_sub_block: u64,
+    lplp_buffer: u64,
+    pu_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lplp_buffer == 0 || pu_len == 0
+        || !guest_wr_u64(lplp_buffer, 0)
+        || !guest_wr_u32(pu_len, 0)
+    {
+        return 0
+    }
+    if p_block == 0 || lp_sub_block == 0 {
+        return 0
+    }
+    let .Ok(sub) = (try win32_rt_base.read_cstr_u8_lossy(lp_sub_block, MAX_GUEST_CSTR_BYTES)) else {
+        return 0
+    }
+    let .Some(raw) = read_guest_version_root(p_block) else { return 0 }
+    let .Some(hit) = query_version_block(raw.view_of(), sub) else { return 0 }
+    if !hit.is_text {
+        let .Some(target_va) = checked_add64(p_block, hit.offset) else { return 0 }
+        let _ = guest_wr_u64(lplp_buffer, target_va)
+        let _ = guest_wr_u32(pu_len, hit.length)
+        return 1
+    }
+    let .Some(total_len) = state.version_blocks.lookup(p_block) else { return 0 }
+    let .Some(trailer_off) = align_up64(raw.len(), 4) else { return 0 }
+    let .Some(hdr_end) = checked_add64(trailer_off, ANSI_POOL_HDR_SIZE) else { return 0 }
+    if hdr_end > total_len || !is_valid_guest_span(p_block, total_len) {
+        return 0
+    }
+    let magic = guest_rd_u32(p_block + trailer_off) ?? 0u32
+    if magic != ANSI_POOL_MAGIC {
+        return 0
+    }
+    let count = (guest_rd_u32(p_block + trailer_off + 4) ?? 0u32).to_u64()
+    let .Some(desc_bytes) = checked_mul64(count, ANSI_POOL_DESC_SIZE) else { return 0 }
+    let .Some(desc_end) = checked_add64(hdr_end, desc_bytes) else { return 0 }
+    if desc_end > total_len {
+        return 0
+    }
+    let want_off = hit.offset.to_u32()
+    for i in 0u64..count {
+        let d_va = p_block + hdr_end + i * ANSI_POOL_DESC_SIZE
+        let u16_off = guest_rd_u32(d_va) ?? 0u32
+        if u16_off == want_off {
+            let ansi_off = (guest_rd_u32(d_va + 4) ?? 0u32).to_u64()
+            let ansi_len = guest_rd_u32(d_va + 8) ?? 0u32
+            let span_need = if ansi_len == 0 { 1u64 } else { ansi_len.to_u64() }
+            let .Some(str_end) = checked_add64(ansi_off, span_need) else { return 0 }
+            if str_end > total_len {
+                return 0
+            }
+            let _ = guest_wr_u64(lplp_buffer, p_block + ansi_off)
+            let _ = guest_wr_u32(pu_len, ansi_len)
+            return 1
+        }
+    }
+    0
+}

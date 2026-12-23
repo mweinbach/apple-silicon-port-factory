@@ -1,0 +1,481 @@
+/// Clean-room MIT/Apache-2.0 COM, OLE Automation, Shell, Shlwapi, BCrypt RNG,
+/// and Version runtime core (`win32_com_shell`).
+///
+/// Owns all mutable state inside `ComShellState` — zero process globals and
+/// zero new `port_guest_mem` TLS slots (reuses only `win32_rt_base`'s existing
+/// TEB and `LastError` TLS slots `0` and `3`). Callers must invoke
+/// `ComShellState.destroy()` to unmap the owned `GuestHeap` and release
+/// tracked handles and metadata.
+///
+/// Every guest-memory access goes through unaligned-safe `port_guest_mem`
+/// transfers, `port_bytes` binary codecs, or `win32_rt_base` string helpers
+/// (zero aligned raw pointer reads or writes).
+namespace win32_com_shell
+
+/// Package ABI contract version for `win32_com_shell`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical DLL names exported by `win32_com_shell`.
+pub const OLE32_DLL: str = "ole32.dll"
+pub const COMBASE_DLL: str = "combase.dll"
+pub const OLEAUT32_DLL: str = "oleaut32.dll"
+pub const SHELL32_DLL: str = "shell32.dll"
+pub const SHLWAPI_DLL: str = "shlwapi.dll"
+pub const BCRYPT_DLL: str = "bcrypt.dll"
+pub const BCRYPTPRIMITIVES_DLL: str = "bcryptprimitives.dll"
+pub const VERSION_DLL: str = "version.dll"
+
+/// Standard Win32 `MAX_PATH` character capacity (including terminating NUL).
+pub const MAX_PATH: u64 = 260
+
+/// Default game-agnostic guest executable path returned by `CommandLineToArgvW(L"")`.
+pub const DEFAULT_MODULE_IMAGE_PATH: str = "C:\\app.exe"
+
+/// Upper bound on scanned NUL-terminated UTF-16 code units (32 KiB extended path cap).
+priv const MAX_GUEST_WSTR_UNITS: u64 = 32_768
+/// Upper bound on scanned NUL-terminated narrow/ANSI bytes.
+priv const MAX_GUEST_CSTR_BYTES: u64 = 65_536
+/// Upper bound on scanned BSTR/command-line UTF-16 code units (16 Mi units = 32 MiB).
+priv const MAX_GUEST_LONG_WSTR_UNITS: u64 = 16 * 1024 * 1024
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// HRESULT, NTSTATUS, and Win32 error constants (Microsoft Learn / winerror.h)
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const CO_E_NOTINITIALIZED: i32 = win32_abi_core.CO_E_NOTINITIALIZED
+
+/// `RPC_E_CHANGED_MODE` (`0x8001_0106`).
+pub const RPC_E_CHANGED_MODE: i32 = -0x7FFE_FEFA
+/// `DISP_E_BADVARTYPE` (`0x8002_0008`).
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8
+/// `STG_E_INVALIDPARAMETER` (`0x8003_0057`).
+pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9
+/// `CO_E_CLASSSTRING` (`0x8004_01F3`).
+pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0D
+/// `CO_E_IIDSTRING` (`0x8004_01F4`).
+pub const CO_E_IIDSTRING: i32 = -0x7FFB_FE0C
+
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const STATUS_UNSUCCESSFUL: i32 = win32_abi_core.STATUS_UNSUCCESSFUL
+pub const STATUS_NOT_IMPLEMENTED: i32 = win32_abi_core.STATUS_NOT_IMPLEMENTED
+pub const STATUS_INVALID_HANDLE: i32 = win32_abi_core.STATUS_INVALID_HANDLE
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
+pub const STATUS_NO_MEMORY: i32 = win32_abi_core.STATUS_NO_MEMORY
+/// `STATUS_NOT_FOUND` (`0xC000_0225`).
+pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDB
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_CANNOT_MAKE: u32 = 82
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_BAD_PATHNAME: u32 = 161
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_DATA_NOT_FOUND
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010
+
+// ---------------------------------------------------------------------------
+// Configuration, errors, and owned runtime state
+// ---------------------------------------------------------------------------
+
+/// Errors returned while constructing a `ComShellState`.
+@derive(Copy, Eq, Show)
+pub enum ComShellError {
+    Vfs(win32_rt_base.VfsError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Configuration for a `ComShellState` instance.
+@derive(Eq, Show)
+pub struct ComShellConfig {
+    /// Virtual Windows filesystem configuration (`C:\` root, initial CWD, optional mount).
+    pub vfs: win32_rt_base.VfsConfig
+    /// Guest executable image path returned when `CommandLineToArgvW` receives `L""`.
+    pub module_image_path: str
+}
+
+/// Construct a `ComShellConfig` rooted at `drive_c` with game-agnostic defaults.
+pub fn ComShellConfig.with_drive_c(drive_c: str) -> ComShellConfig {
+    ComShellConfig {
+        vfs: win32_rt_base.VfsConfig.new(drive_c, "C:\\", .None)
+        module_image_path: DEFAULT_MODULE_IMAGE_PATH
+    }
+}
+
+/// Owned, global-free state backing `ole32`, `combase`, `oleaut32`, `shell32`,
+/// `shlwapi`, `bcrypt`, `bcryptprimitives`, and `version` calls for one guest
+/// process instance.
+pub struct ComShellState {
+    pub vfs: win32_rt_base.Vfs
+    pub heap: win32_rt_base.GuestHeap
+    pub module_image_path: str
+    priv apartments: Map<u64, ApartmentEntry>
+    priv com_thread_ids: Map<u64, u32>
+    priv next_com_thread_id: u32
+    priv bstr_ptrs: Set<u64>
+    priv rng_handles: win32_rt_base.HandleTable<RngProvider>
+    /// Tracks `(pBlock_va -> total_bytes)` written by `GetFileVersionInfo{A,W}`
+    /// so `VerQueryValueA` only inspects trailing ANSI pools inside owned blocks.
+    priv version_blocks: Map<u64, u64>
+    priv destroyed: bool
+}
+
+/// Create a new `ComShellState` with an owned VFS and 16-byte-aligned `GuestHeap`.
+pub fn ComShellState.new(
+    move config: ComShellConfig,
+) -> ComShellState needs { port_guest_mem.GuestMemSys } fails { ComShellError } {
+    let vfs = try { win32_rt_base.Vfs.new(move config.vfs)? } catch { e => fail .Vfs(e) }
+    let heap = try { win32_rt_base.GuestHeap.create(0, 0, 0)? } catch { e => fail .Heap(e) }
+    let img_path = if config.module_image_path.is_empty() {
+        DEFAULT_MODULE_IMAGE_PATH
+    } else {
+        config.module_image_path
+    }
+    ComShellState {
+        vfs: move vfs
+        heap: move heap
+        module_image_path: img_path
+        apartments: Map.new()
+        com_thread_ids: Map.new()
+        next_com_thread_id: 1
+        bstr_ptrs: Set.new()
+        rng_handles: win32_rt_base.HandleTable.with_capacity(16)
+        version_blocks: Map.new()
+        destroyed: false
+    }
+}
+
+/// Convenience constructor using `ComShellConfig.with_drive_c(drive_c)`.
+pub fn ComShellState.with_drive_c(
+    drive_c: str,
+) -> ComShellState needs { port_guest_mem.GuestMemSys } fails { ComShellError } {
+    ComShellState.new(ComShellConfig.with_drive_c(drive_c))?
+}
+
+/// Return `true` after `ComShellState.destroy()` has run.
+pub fn ComShellState.is_destroyed(state: ComShellState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of threads currently initialized in COM on `state`.
+pub fn ComShellState.active_apartment_count(state: ComShellState) -> u64 {
+    state.apartments.len()
+}
+
+/// Return the number of currently open BCrypt algorithm handles.
+pub fn ComShellState.open_rng_handle_count(state: ComShellState) -> u64 {
+    state.rng_handles.handle_count()
+}
+
+/// Return the number of currently live `BSTR` allocations tracked by `state`.
+pub fn ComShellState.live_bstr_count(state: ComShellState) -> u64 {
+    state.bstr_ptrs.len()
+}
+
+/// Return accounting stats for `state`'s owned `GuestHeap`.
+pub fn ComShellState.heap_stats(state: ComShellState) -> win32_rt_base.HeapStats {
+    state.heap.stats()
+}
+
+/// Unmap the owned `GuestHeap` and clear all apartment entries, tracked `BSTR`
+/// pointers, open RNG handles, and version-block records. Idempotent.
+pub fn ComShellState.destroy(mut state: ComShellState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.apartments.clear()
+    state.com_thread_ids.clear()
+    state.bstr_ptrs.clear()
+    state.rng_handles = win32_rt_base.HandleTable.new()
+    state.version_blocks.clear()
+    if (try state.heap.destroy()) is .Err(e) {
+        set_last_error(e.win32_code())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (checked arithmetic, unaligned guest I/O, ASCII/UTF-16)
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+/// Return `true` iff `[addr, addr + len)` is non-null (when `len > 0`) and does not wrap `u64`.
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    checked_add64(addr, len - 1).is_some()
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
+}
+
+priv fn guest_wr_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    }
+    true
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+priv fn guest_copy(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.copy(dst, src, len)
+    }
+    true
+}
+
+priv fn guest_move(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.move_bytes(dst, src, len)
+    }
+    true
+}
+
+/// Read a 16-byte Windows mixed-endian `Guid` from unaligned guest address `addr`.
+priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !is_valid_guest_span(addr, 16) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+/// Write a 16-byte Windows mixed-endian `Guid` to unaligned guest address `addr`.
+priv fn guest_write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !is_valid_guest_span(addr, 16) { return false }
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 16)
+    true
+}
+
+/// Read raw UTF-16LE code units (excluding NUL) from `addr`, inspecting at most `max_units` units.
+priv fn guest_read_wstr_units(
+    addr: u64,
+    max_units: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, 2) else { return .None }
+        let .Some(cur) = checked_add64(addr, off) else { return .None }
+        let .Some(unit) = guest_rd_u16(cur) else { return .None }
+        if unit == 0u16 {
+            return .Some(move out)
+        }
+        out.push(unit)
+    }
+    .None
+}
+
+/// Read raw bytes (excluding NUL) from `addr`, inspecting at most `max_bytes` bytes.
+priv fn guest_read_cstr_raw(
+    addr: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { return .None }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == 0u8 {
+            return .Some(move out)
+        }
+        out.push(b)
+    }
+    .None
+}
+
+/// Write UTF-16LE code units plus a trailing `0x0000` NUL into `addr` (capacity `cap_units`).
+priv fn guest_write_wstr_units_z(
+    addr: u64,
+    cap_units: u64,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = units.len()
+    let .Some(total_units) = checked_add64(n, 1) else { return false }
+    if total_units > cap_units { return false }
+    let .Some(total_bytes) = checked_mul64(total_units, 2) else { return false }
+    if !is_valid_guest_span(addr, total_bytes) { return false }
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    for u in units {
+        buf.push_u16_le(u)
+    }
+    buf.push_u16_le(0u16)
+    guest_write_bytes(addr, buf.view_of())
+}
+
+/// Read the calling thread's logical Win64 TID (from installed TEB `ClientId.UniqueThread`
+/// if non-zero, otherwise OS `thr_self_id()`). Normalized to be non-zero.
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if guest_rd_u64(tid_va) is .Some(tid) && tid != 0 {
+                return tid
+            }
+        }
+    }
+    let os_tid = port_guest_mem.thr_self_id()
+    if os_tid == 0 || os_tid == std.u64.MAX { 1 } else { os_tid }
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn map_io_err_win32(e: std.sys.IoError) -> u32 {
+    match e.kind {
+        .NotFound => ERROR_FILE_NOT_FOUND
+        .Denied => ERROR_ACCESS_DENIED
+        .Exists => ERROR_ALREADY_EXISTS
+        .NotDir => ERROR_PATH_NOT_FOUND
+        .IsDir => ERROR_ACCESS_DENIED
+        .Invalid => ERROR_INVALID_NAME
+        _ => ERROR_GEN_FAILURE
+    }
+}
+
+priv fn is_ascii_alpha_u8(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_alpha_u16(u: u16) -> bool {
+    (u >= 0x41u16 && u <= 0x5Au16) || (u >= 0x61u16 && u <= 0x7Au16)
+}
+
+priv fn ascii_lower_u16(u: u16) -> u16 {
+    if u >= 0x41u16 && u <= 0x5Au16 { u + 32u16 } else { u }
+}
+
+priv fn to_ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    win32_rt_base.ascii_eq_ignore_case(a, b)
+}
+
+priv fn hresult_to_u32(hr: i32) -> u32 {
+    hr.cast_unsigned()
+}
+
+priv fn status_to_u32(st: i32) -> u32 {
+    st.cast_unsigned()
+}
+
+/// Format a `port_bytes.Guid` as uppercase `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`
+/// (38 ASCII characters, excluding NUL), reusing `port_bytes.Guid.to_string`.
+priv fn format_braced_guid_upper(g: port_bytes.Guid) -> str {
+    let core = to_ascii_upper_str(g.to_string())
+    let out = std.bytes.Bytes.with_capacity(38)
+    out.push_byte('{')
+    out.push_str(core)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? "{00000000-0000-0000-0000-000000000000}"
+}

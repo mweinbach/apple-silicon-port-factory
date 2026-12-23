@@ -1,0 +1,545 @@
+/// Clean-room MIT/Apache-2.0 Windows COM runtime routines (`ole32.dll` / `combase.dll`):
+/// - `CoInitialize`, `CoInitializeEx`, `CoUninitialize` (per-thread apartment model
+///   and refcount tracking returning `S_OK`, `S_FALSE`, or `RPC_E_CHANGED_MODE`)
+/// - `CoTaskMemAlloc`, `CoTaskMemRealloc`, `CoTaskMemFree` (backed by `ComShellState.heap`)
+/// - `CoCreateInstance` (delegating to the decoupled `ComRegistry` service, whose
+///   default `ComRegistry.Empty` layer returns honest `REGDB_E_CLASSNOTREG`)
+/// - `CoCreateGuid` (RFC 4122/9562 v4 via `arc4random_buf` CSPRNG)
+/// - `CLSIDFromString`, `IIDFromString`, `StringFromGUID2`, `StringFromCLSID`,
+///   `IsEqualGUID` (reusing `port_bytes.Guid`)
+/// - `CoGetCurrentProcess` (unique non-zero per-thread identifier per Microsoft Learn)
+/// - `PropVariantClear` (scalar types, `VT_BSTR`, `VT_LPSTR`, `VT_LPWSTR`, `VT_CLSID`,
+///   `VT_BLOB`, `VT_BYREF`, and null `VT_UNKNOWN`/`VT_DISPATCH`)
+///
+/// Note: `win32_abi_core` does not yet define a `ComRegistry` service, so this
+/// module declares a decoupled `ComRegistry` service (matching `win32_ntdll.LoaderHooks`)
+/// that hosts/tests can wire without introducing cross-package cycles.
+namespace win32_com_shell
+
+/// `COINIT_MULTITHREADED` (`0x0`).
+pub const COINIT_MULTITHREADED: u32 = 0x0
+/// `COINIT_APARTMENTTHREADED` (`0x2`).
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2
+/// `COINIT_DISABLE_OLE1DDE` (`0x4`).
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4
+/// `COINIT_SPEED_OVER_MEMORY` (`0x8`).
+pub const COINIT_SPEED_OVER_MEMORY: u32 = 0x8
+
+priv const COINIT_VALID_MASK: u32 =
+    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY
+
+/// Canonical `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0
+    data2: 0
+    data3: 0
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// Character count (including trailing NUL) of `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub const GUID_STRING_CCH: i32 = 39
+
+/// Byte size of a Win64 `PROPVARIANT`.
+pub const PROPVARIANT_SIZE: u64 = 24
+
+/// `PROPVARIANT`-specific `VARENUM` discriminants.
+pub const VT_LPSTR: u16 = 30
+pub const VT_LPWSTR: u16 = 31
+pub const VT_FILETIME: u16 = 64
+pub const VT_BLOB: u16 = 65
+pub const VT_CLSID: u16 = 72
+
+/// COM concurrency/apartment model assigned to an initialized thread.
+@derive(Copy, Eq, Show)
+pub enum ApartmentModel {
+    /// Single-threaded apartment (`COINIT_APARTMENTTHREADED`).
+    Sta
+    /// Multi-threaded apartment (`COINIT_MULTITHREADED`).
+    Mta
+}
+
+/// Per-thread apartment entry stored in `ComShellState.apartments`.
+@derive(Copy, Eq, Show)
+pub struct ApartmentEntry {
+    pub model: ApartmentModel
+    pub refcount: u64
+}
+
+/// Failure outcomes returned by `ComRegistry.create_instance`.
+@derive(Copy, Eq, Show)
+pub enum ComError {
+    ClassNotRegistered
+    NoInterface
+    NoAggregation
+    ClassNotAvailable
+    OutOfMemory
+    InvalidArg
+    Fail
+    Raw { pub hr: i32 }
+}
+
+/// Map a `ComError` to its canonical Windows `HRESULT`.
+pub fn ComError.to_hresult(e: ComError) -> i32 {
+    match e {
+        .ClassNotRegistered => REGDB_E_CLASSNOTREG
+        .NoInterface => E_NOINTERFACE
+        .NoAggregation => CLASS_E_NOAGGREGATION
+        .ClassNotAvailable => CLASS_E_CLASSNOTAVAILABLE
+        .OutOfMemory => E_OUTOFMEMORY
+        .InvalidArg => E_INVALIDARG
+        .Fail => E_FAIL
+        .Raw { hr } => hr
+    }
+}
+
+/// Decoupled COM class-activation registry service used by `CoCreateInstance`.
+pub service ComRegistry default ComRegistry.Empty {
+    fn create_instance(
+        clsid: port_bytes.Guid,
+        outer_va: u64,
+        cls_context: u32,
+        iid: port_bytes.Guid,
+    ) -> u64 fails { ComError }
+}
+
+/// Default fail-closed `ComRegistry` layer returning honest `REGDB_E_CLASSNOTREG`.
+pub layer ComRegistry.Empty: ComRegistry {
+    fn create_instance(
+        _clsid: port_bytes.Guid,
+        _outer_va: u64,
+        _cls_context: u32,
+        _iid: port_bytes.Guid,
+    ) -> u64 fails { ComError } {
+        fail .ClassNotRegistered
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apartment lifecycle
+// ---------------------------------------------------------------------------
+
+/// Return the active COM apartment state for `tid`, if initialized.
+pub fn ComShellState.apartment_for_thread(state: ComShellState, tid: u64) -> Option<ApartmentEntry> {
+    state.apartments.lookup(tid)
+}
+
+/// `CoInitializeEx` scoped to an explicit logical thread ID `tid`.
+///
+/// Per Microsoft Learn:
+/// - `pv_reserved` must be `0` (`E_INVALIDARG` otherwise).
+/// - First initialization on `tid` records `model` with `refcount = 1` and returns `S_OK`.
+/// - Re-initialization with the same `model` increments `refcount` and returns `S_FALSE`.
+/// - Re-initialization with a different `model` leaves `refcount` unchanged and returns
+///   `RPC_E_CHANGED_MODE` (the caller must not call `CoUninitialize` for that failed call).
+pub fn co_initialize_ex_for_thread(
+    mut state: ComShellState,
+    tid: u64,
+    pv_reserved: u64,
+    dw_co_init: u32,
+) -> i32 {
+    if state.destroyed || pv_reserved != 0 {
+        return E_INVALIDARG
+    }
+    if (dw_co_init & (std.u32.MAX ^ COINIT_VALID_MASK)) != 0 {
+        return E_INVALIDARG
+    }
+    let model: ApartmentModel = if (dw_co_init & COINIT_APARTMENTTHREADED) != 0 {
+        .Sta
+    } else {
+        .Mta
+    }
+    if state.apartments.lookup(tid) is .Some(entry) {
+        if entry.model != model {
+            return RPC_E_CHANGED_MODE
+        }
+        let .Some(next) = checked_add64(entry.refcount, 1) else {
+            return E_UNEXPECTED
+        }
+        state.apartments.insert(tid, ApartmentEntry { model, refcount: next })
+        return S_FALSE
+    }
+    state.apartments.insert(tid, ApartmentEntry { model, refcount: 1 })
+    S_OK
+}
+
+/// `CoUninitialize` scoped to an explicit logical thread ID `tid`.
+pub fn co_uninitialize_for_thread(mut state: ComShellState, tid: u64) {
+    if state.destroyed {
+        return
+    }
+    let .Some(entry) = state.apartments.lookup(tid) else {
+        return
+    }
+    if entry.refcount <= 1 {
+        let _ = state.apartments.remove(tid)
+    } else {
+        state.apartments.insert(tid, ApartmentEntry {
+            model: entry.model
+            refcount: entry.refcount - 1
+        })
+    }
+}
+
+/// `CoInitializeEx(pvReserved, dwCoInit)` for the calling thread.
+pub fn co_initialize_ex(
+    mut state: ComShellState,
+    pv_reserved: u64,
+    dw_co_init: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    co_initialize_ex_for_thread(mut state, current_tid(), pv_reserved, dw_co_init)
+}
+
+/// `CoInitialize(pvReserved)` — delegates to `CoInitializeEx(pvReserved, COINIT_APARTMENTTHREADED)`.
+pub fn co_initialize(
+    mut state: ComShellState,
+    pv_reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    co_initialize_ex(mut state, pv_reserved, COINIT_APARTMENTTHREADED)
+}
+
+/// `CoUninitialize()` for the calling thread.
+pub fn co_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys } {
+    co_uninitialize_for_thread(mut state, current_tid())
+}
+
+// ---------------------------------------------------------------------------
+// COM task memory allocator
+// ---------------------------------------------------------------------------
+
+/// `CoTaskMemAlloc(cb)` — 16-byte-aligned allocation from `state.heap`.
+/// Returns a valid unique non-null pointer when `cb == 0`, or `0` on failure.
+pub fn co_task_mem_alloc(
+    mut state: ComShellState,
+    cb: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0
+    }
+    (try state.heap.alloc(0, cb)).ok() ?? 0
+}
+
+/// `CoTaskMemRealloc(pv, cb)` — per Microsoft Learn:
+/// - `pv == 0` delegates to `CoTaskMemAlloc(cb)`.
+/// - `pv != 0 && cb == 0` frees `pv` and returns `0`.
+/// - On failure, returns `0` and leaves `pv` valid and unchanged.
+pub fn co_task_mem_realloc(
+    mut state: ComShellState,
+    pv: u64,
+    cb: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0
+    }
+    if pv == 0 {
+        return co_task_mem_alloc(mut state, cb)
+    }
+    if cb == 0 {
+        co_task_mem_free(mut state, pv)
+        return 0
+    }
+    (try state.heap.realloc(0, pv, cb)).ok() ?? 0
+}
+
+/// `CoTaskMemFree(pv)` — `pv == 0` is a no-op; unknown/already-freed pointers are ignored safely.
+pub fn co_task_mem_free(
+    mut state: ComShellState,
+    pv: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if pv == 0 || state.destroyed {
+        return
+    }
+    if (try state.heap.free(pv)).is_err() {
+        return
+    }
+}
+
+/// Allocate a NUL-terminated UTF-16LE string using `CoTaskMemAlloc`.
+priv fn co_task_alloc_wstr(
+    mut state: ComShellState,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let encoded = win32_rt_base.utf8_to_utf16le_z(text)
+    let ptr = co_task_mem_alloc(mut state, encoded.len())
+    if ptr == 0 {
+        return 0
+    }
+    if !guest_write_bytes(ptr, encoded.view_of()) {
+        co_task_mem_free(mut state, ptr)
+        return 0
+    }
+    ptr
+}
+
+// ---------------------------------------------------------------------------
+// Activation, GUID creation/formatting/parsing, and thread identity
+// ---------------------------------------------------------------------------
+
+/// `CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv)`.
+///
+/// Always zeroes `*ppv` before attempting activation when `ppv` is valid.
+/// Requires the calling thread to have initialized COM (`CO_E_NOTINITIALIZED`
+/// otherwise), enforces `IID_IUnknown` when aggregating (`pUnkOuter != 0`),
+/// and delegates activation to `ComRegistry`.
+pub fn co_create_instance(
+    state: ComShellState,
+    rclsid: u64,
+    p_unk_outer: u64,
+    dw_cls_context: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ComRegistry } {
+    if ppv == 0 || !guest_wr_u64(ppv, 0) {
+        return E_POINTER
+    }
+    let .Some(clsid) = guest_read_guid(rclsid) else {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid) else {
+        return E_INVALIDARG
+    }
+    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+        return CO_E_NOTINITIALIZED
+    }
+    if p_unk_outer != 0 && iid != IID_IUNKNOWN {
+        return CLASS_E_NOAGGREGATION
+    }
+    if dw_cls_context == 0 {
+        return REGDB_E_CLASSNOTREG
+    }
+    let obj_va = try {
+        ComRegistry.create_instance(clsid, p_unk_outer, dw_cls_context, iid)?
+    } catch {
+        e => return e.to_hresult()
+    }
+    if obj_va == 0 {
+        return E_FAIL
+    }
+    if !guest_wr_u64(ppv, obj_va) {
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// Generate a pure RFC 4122/9562 version-4 `Guid` from `BcryptRngSys`.
+pub fn generate_guid_v4() -> Option<port_bytes.Guid> needs { BcryptRngSys } {
+    let raw: [u8; 16] = [0u8; 16]
+    if !fill_os_random_bytes(mut raw) {
+        return .None
+    }
+    let g = port_bytes.Guid.from_le_bytes(raw)
+    // In Windows mixed-endian layout, `data3` is `time_hi_and_version` (top nibble = 4)
+    // and `data4[0]` is `clock_seq_hi_and_reserved` (top two bits = 0b10).
+    let versioned = port_bytes.Guid {
+        data1: g.data1
+        data2: g.data2
+        data3: (g.data3 & 0x0FFFu16) | 0x4000u16
+        data4: [
+            (g.data4[0] & 0x3Fu8) | 0x80u8,
+            g.data4[1], g.data4[2], g.data4[3],
+            g.data4[4], g.data4[5], g.data4[6], g.data4[7],
+        ]
+    }
+    .Some(versioned)
+}
+
+/// `CoCreateGuid(pguid)` — writes an RFC 4122/9562 v4 GUID using the OS CSPRNG.
+pub fn co_create_guid(pguid: u64) -> i32 needs { BcryptRngSys, port_guest_mem.GuestMemSys } {
+    if pguid == 0 || !is_valid_guest_span(pguid, 16) {
+        return E_INVALIDARG
+    }
+    let .Some(g) = generate_guid_v4() else {
+        return E_FAIL
+    }
+    if !guest_write_guid(pguid, g) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// Parse a strictly braced Win32 GUID string `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`
+/// (38 ASCII characters, case-insensitive hex) via `port_bytes.Guid.parse`.
+priv fn guid_from_braced_wstr(
+    lpsz: u64,
+    out_guid: u64,
+    bad_str_hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_guid == 0 || !is_valid_guest_span(out_guid, 16) {
+        return E_INVALIDARG
+    }
+    let _ = guest_write_guid(out_guid, port_bytes.Guid.nil())
+    if lpsz == 0 {
+        return S_OK
+    }
+    let .Ok(text) = (try win32_rt_base.read_wstr_u16(lpsz, 64)) else {
+        return bad_str_hr
+    }
+    if text.len() != 38 || text.byte(0) != '{' || text.byte(37) != '}' {
+        return bad_str_hr
+    }
+    let .Ok(parsed) = (try port_bytes.Guid.parse(text)) else {
+        return bad_str_hr
+    }
+    let _ = guest_write_guid(out_guid, parsed)
+    S_OK
+}
+
+/// `CLSIDFromString(lpsz, pclsid)`.
+///
+/// Per Microsoft Learn: `lpsz == NULL` sets `*pclsid = GUID_NULL` and returns `S_OK`;
+/// a malformed string (not a braced 38-char GUID) zeroes `*pclsid` and returns
+/// `CO_E_CLASSSTRING`. (ProgID registry resolution is not performed here.)
+pub fn clsid_from_string(
+    lpsz: u64,
+    pclsid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guid_from_braced_wstr(lpsz, pclsid, CO_E_CLASSSTRING)
+}
+
+/// `IIDFromString(lpsz, lpiid)` — returns `CO_E_IIDSTRING` on malformed strings.
+pub fn iid_from_string(
+    lpsz: u64,
+    lpiid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guid_from_braced_wstr(lpsz, lpiid, CO_E_IIDSTRING)
+}
+
+/// `StringFromGUID2(rguid, lpsz, cchMax)`.
+///
+/// Writes uppercase `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` plus NUL and returns
+/// `39` (including NUL), or `0` if either pointer is null or `cchMax < 39`.
+pub fn string_from_guid2(
+    rguid: u64,
+    lpsz: u64,
+    cch_max: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rguid == 0 || lpsz == 0 || cch_max < GUID_STRING_CCH {
+        return 0
+    }
+    let .Some(g) = guest_read_guid(rguid) else {
+        return 0
+    }
+    let formatted = format_braced_guid_upper(g)
+    if (try win32_rt_base.write_wstr_u16(lpsz, cch_max.to_u64(), formatted)).is_err() {
+        return 0
+    }
+    GUID_STRING_CCH
+}
+
+/// `StringFromCLSID(rclsid, lplpsz)` — allocates the braced uppercase UTF-16LE
+/// GUID string via `CoTaskMemAlloc` and writes its address to `*lplpsz`.
+pub fn string_from_clsid(
+    mut state: ComShellState,
+    rclsid: u64,
+    lplpsz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lplpsz == 0 || !guest_wr_u64(lplpsz, 0) {
+        return E_POINTER
+    }
+    let .Some(g) = guest_read_guid(rclsid) else {
+        return E_INVALIDARG
+    }
+    let formatted = format_braced_guid_upper(g)
+    let ptr = co_task_alloc_wstr(mut state, formatted)
+    if ptr == 0 {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(lplpsz, ptr) {
+        co_task_mem_free(mut state, ptr)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `IsEqualGUID(rguid1, rguid2)` — returns `1` (`TRUE`) if equal, `0` (`FALSE`) otherwise.
+pub fn is_equal_guid(rguid1: u64, rguid2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(g1) = guest_read_guid(rguid1) else { return 0 }
+    let .Some(g2) = guest_read_guid(rguid2) else { return 0 }
+    if g1 == g2 { 1 } else { 0 }
+}
+
+/// `CoGetCurrentProcess()` scoped to an explicit logical thread ID `tid`.
+///
+/// Per Microsoft Learn, `CoGetCurrentProcess` returns a non-zero `DWORD` that
+/// uniquely identifies the calling thread (avoiding TID-reuse aliasing).
+@overflow(wrap)
+pub fn co_get_current_process_for_thread(mut state: ComShellState, tid: u64) -> u32 {
+    if state.com_thread_ids.lookup(tid) is .Some(id) {
+        return id
+    }
+    let assigned = if state.next_com_thread_id == 0 { 1u32 } else { state.next_com_thread_id }
+    let next = assigned + 1u32
+    state.next_com_thread_id = if next == 0 { 1u32 } else { next }
+    state.com_thread_ids.insert(tid, assigned)
+    assigned
+}
+
+/// `CoGetCurrentProcess()` for the calling thread.
+pub fn co_get_current_process(
+    mut state: ComShellState,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    co_get_current_process_for_thread(mut state, current_tid())
+}
+
+// ---------------------------------------------------------------------------
+// PropVariantClear
+// ---------------------------------------------------------------------------
+
+priv fn is_scalar_propvar_vt(vt: u16) -> bool {
+    is_scalar_variant_vt(vt) || vt == VT_FILETIME
+}
+
+/// `PropVariantClear(pvar)` — clears a Win64 24-byte `PROPVARIANT`.
+///
+/// Frees `VT_BSTR` via `SysFreeString` and `VT_LPSTR` / `VT_LPWSTR` / `VT_CLSID`
+/// / `VT_BLOB.pBlobData` via `CoTaskMemFree`, zeroes all 24 bytes (leaving
+/// `vt == VT_EMPTY`), and returns `S_OK`. Non-null `VT_UNKNOWN` / `VT_DISPATCH`
+/// pointers return honest `E_NOTIMPL`; unsupported `vt` codes zero the struct
+/// and return `STG_E_INVALIDPARAMETER` per Microsoft Learn.
+pub fn prop_variant_clear(
+    mut state: ComShellState,
+    pvar: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pvar == 0 || !is_valid_guest_span(pvar, PROPVARIANT_SIZE) {
+        return E_INVALIDARG
+    }
+    let .Some(vt) = guest_rd_u16(pvar) else {
+        return E_INVALIDARG
+    }
+    if (vt & VT_BYREF) != 0 {
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    if is_scalar_propvar_vt(vt) {
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    if vt == VT_BSTR {
+        let bstr = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
+        sys_free_string(mut state, bstr)
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    if vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_CLSID {
+        let ptr = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
+        co_task_mem_free(mut state, ptr)
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    if vt == VT_BLOB {
+        // Win64 `BLOB { ULONG cbSize; uint32_t pad; BYTE *pBlobData; }` at offset +8.
+        let blob_ptr = guest_rd_u64(pvar + 16) ?? 0
+        co_task_mem_free(mut state, blob_ptr)
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        let punk = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
+        if punk == 0 {
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        return E_NOTIMPL
+    }
+    let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+    STG_E_INVALIDPARAMETER
+}

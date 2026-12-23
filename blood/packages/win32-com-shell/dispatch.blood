@@ -1,0 +1,519 @@
+/// Export registry registration and Win64 ABI dispatcher across all 8 DLLs:
+/// `ole32.dll` (15), `combase.dll` (13), `oleaut32.dll` (10), `shell32.dll` (5),
+/// `shlwapi.dll` (20), `bcrypt.dll` (3), `bcryptprimitives.dll` (1), and
+/// `version.dll` (6) — 60 unique export IDs, 73 total DLL registrations.
+///
+/// Note: `port_manifest.dll_map.canonical_dll` maps `bcryptprimitives.dll` ->
+/// `bcrypt.dll` (so `ProcessPrng` resolves under both names inside `DllRegistry`),
+/// `shfolder.dll` -> `shell32.dll`, and `api-ms-win-core-com-*` -> `ole32.dll`,
+/// while `combase.dll` remains its own canonical DLL sharing the 13 `EXP_*` IDs
+/// exported by both `ole32.dll` and `combase.dll` on Windows 10/11.
+///
+/// # `x86_interp.InterpStop.HostCall` `RSP` convention
+/// On `HostCall`, `RSP` points directly at the 32-byte Win64 shadow space (no
+/// return address remains at `[RSP]`). Therefore stack argument slot `k >= 0`
+/// (i.e. 0-based Win64 argument `4 + k`) resides at `[RSP + 0x20 + k * 8]`.
+namespace win32_com_shell
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return address at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28
+
+/// Win64 integer/pointer argument reader for a single inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of the 5th argument (`index == 4`, i.e. first stack slot past shadow space).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state
+/// (`5th arg = [rsp + 0x20 + 0 * 8]`, overflow-checked so wrapping `rsp` yields `0`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` with an explicit pointer to the 5th+ stack argument slots.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if out of range / wrapping).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 { return 0 }
+            let .Some(off) = checked_mul64(index - 4, 8) else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_rd_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index` (ignoring undefined upper 32 bits).
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+/// Read the low 32 bits of Win64 argument `index` as a signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Return outcome produced by `dispatch_com_shell` / `dispatch_com_shell_by_id`.
+@derive(Copy, Eq, Show)
+pub enum CallOutcome {
+    /// 32-bit return value (`HRESULT`, `NTSTATUS`, `BOOL`, `DWORD`, `int`, or `void` -> `0`).
+    Return(u32)
+    /// Full 64-bit pointer return value in `RAX`.
+    Return64(u64)
+    /// Requested export is not implemented by `win32_com_shell`.
+    Unimplemented
+}
+
+/// Extract the `RAX` value for handled calls, or `.None` for `.Unimplemented`.
+pub fn CallOutcome.to_rax(outcome: CallOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        .Unimplemented => .None
+    }
+}
+
+/// Errors returned by `register_exports_table` on invalid thunk-table parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Unique export IDs (0..60)
+// ---------------------------------------------------------------------------
+
+pub const EXP_CO_INITIALIZE: u32 = 0
+pub const EXP_CO_INITIALIZE_EX: u32 = 1
+pub const EXP_CO_UNINITIALIZE: u32 = 2
+pub const EXP_CO_TASK_MEM_ALLOC: u32 = 3
+pub const EXP_CO_TASK_MEM_REALLOC: u32 = 4
+pub const EXP_CO_TASK_MEM_FREE: u32 = 5
+pub const EXP_CO_CREATE_INSTANCE: u32 = 6
+pub const EXP_CO_CREATE_GUID: u32 = 7
+pub const EXP_CLSID_FROM_STRING: u32 = 8
+pub const EXP_IID_FROM_STRING: u32 = 9
+pub const EXP_STRING_FROM_GUID2: u32 = 10
+pub const EXP_STRING_FROM_CLSID: u32 = 11
+pub const EXP_IS_EQUAL_GUID: u32 = 12
+pub const EXP_CO_GET_CURRENT_PROCESS: u32 = 13
+pub const EXP_PROP_VARIANT_CLEAR: u32 = 14
+
+pub const EXP_SYS_ALLOC_STRING: u32 = 15
+pub const EXP_SYS_ALLOC_STRING_LEN: u32 = 16
+pub const EXP_SYS_ALLOC_STRING_BYTE_LEN: u32 = 17
+pub const EXP_SYS_REALLOC_STRING: u32 = 18
+pub const EXP_SYS_FREE_STRING: u32 = 19
+pub const EXP_SYS_STRING_LEN: u32 = 20
+pub const EXP_SYS_STRING_BYTE_LEN: u32 = 21
+pub const EXP_VARIANT_INIT: u32 = 22
+pub const EXP_VARIANT_CLEAR: u32 = 23
+pub const EXP_VARIANT_COPY: u32 = 24
+
+pub const EXP_COMMAND_LINE_TO_ARGV_W: u32 = 25
+pub const EXP_SH_GET_KNOWN_FOLDER_PATH: u32 = 26
+pub const EXP_SH_GET_FOLDER_PATH_W: u32 = 27
+pub const EXP_SH_GET_FOLDER_PATH_A: u32 = 28
+pub const EXP_SH_CREATE_DIRECTORY_EX_W: u32 = 29
+
+pub const EXP_PATH_FILE_EXISTS_A: u32 = 30
+pub const EXP_PATH_FILE_EXISTS_W: u32 = 31
+pub const EXP_PATH_IS_DIRECTORY_A: u32 = 32
+pub const EXP_PATH_IS_DIRECTORY_W: u32 = 33
+pub const EXP_PATH_IS_RELATIVE_A: u32 = 34
+pub const EXP_PATH_IS_RELATIVE_W: u32 = 35
+pub const EXP_PATH_FIND_FILE_NAME_A: u32 = 36
+pub const EXP_PATH_FIND_FILE_NAME_W: u32 = 37
+pub const EXP_PATH_FIND_EXTENSION_A: u32 = 38
+pub const EXP_PATH_FIND_EXTENSION_W: u32 = 39
+pub const EXP_PATH_REMOVE_FILE_SPEC_A: u32 = 40
+pub const EXP_PATH_REMOVE_FILE_SPEC_W: u32 = 41
+pub const EXP_PATH_COMBINE_W: u32 = 42
+pub const EXP_PATH_APPEND_W: u32 = 43
+pub const EXP_PATH_STRIP_PATH_W: u32 = 44
+pub const EXP_PATH_REMOVE_EXTENSION_W: u32 = 45
+pub const EXP_PATH_ADD_BACKSLASH_W: u32 = 46
+pub const EXP_STR_CMP_IW: u32 = 47
+pub const EXP_STR_CMP_NIW: u32 = 48
+pub const EXP_STR_STR_IW: u32 = 49
+
+pub const EXP_BCRYPT_OPEN_ALGORITHM_PROVIDER: u32 = 50
+pub const EXP_BCRYPT_CLOSE_ALGORITHM_PROVIDER: u32 = 51
+pub const EXP_BCRYPT_GEN_RANDOM: u32 = 52
+pub const EXP_PROCESS_PRNG: u32 = 53
+
+pub const EXP_GET_FILE_VERSION_INFO_SIZE_A: u32 = 54
+pub const EXP_GET_FILE_VERSION_INFO_SIZE_W: u32 = 55
+pub const EXP_GET_FILE_VERSION_INFO_A: u32 = 56
+pub const EXP_GET_FILE_VERSION_INFO_W: u32 = 57
+pub const EXP_VER_QUERY_VALUE_A: u32 = 58
+pub const EXP_VER_QUERY_VALUE_W: u32 = 59
+
+pub const OLE32_EXPORT_COUNT: u32 = 15
+pub const COMBASE_EXPORT_COUNT: u32 = 13
+pub const OLEAUT32_EXPORT_COUNT: u32 = 10
+pub const SHELL32_EXPORT_COUNT: u32 = 5
+pub const SHLWAPI_EXPORT_COUNT: u32 = 20
+pub const BCRYPT_EXPORT_COUNT: u32 = 3
+pub const BCRYPTPRIMITIVES_EXPORT_COUNT: u32 = 1
+pub const VERSION_EXPORT_COUNT: u32 = 6
+
+/// Number of unique dispatch IDs (`0..60`).
+pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 60
+/// Total `(dll, symbol)` registrations across all 8 DLLs (`15+13+10+5+20+3+1+6 = 73`).
+pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 73
+
+/// Canonical unique export names indexed by `EXP_*` (`0..60`).
+pub const COM_SHELL_EXPORT_NAMES: [str; 60] = [
+    "CoInitialize",
+    "CoInitializeEx",
+    "CoUninitialize",
+    "CoTaskMemAlloc",
+    "CoTaskMemRealloc",
+    "CoTaskMemFree",
+    "CoCreateInstance",
+    "CoCreateGuid",
+    "CLSIDFromString",
+    "IIDFromString",
+    "StringFromGUID2",
+    "StringFromCLSID",
+    "IsEqualGUID",
+    "CoGetCurrentProcess",
+    "PropVariantClear",
+    "SysAllocString",
+    "SysAllocStringLen",
+    "SysAllocStringByteLen",
+    "SysReAllocString",
+    "SysFreeString",
+    "SysStringLen",
+    "SysStringByteLen",
+    "VariantInit",
+    "VariantClear",
+    "VariantCopy",
+    "CommandLineToArgvW",
+    "SHGetKnownFolderPath",
+    "SHGetFolderPathW",
+    "SHGetFolderPathA",
+    "SHCreateDirectoryExW",
+    "PathFileExistsA",
+    "PathFileExistsW",
+    "PathIsDirectoryA",
+    "PathIsDirectoryW",
+    "PathIsRelativeA",
+    "PathIsRelativeW",
+    "PathFindFileNameA",
+    "PathFindFileNameW",
+    "PathFindExtensionA",
+    "PathFindExtensionW",
+    "PathRemoveFileSpecA",
+    "PathRemoveFileSpecW",
+    "PathCombineW",
+    "PathAppendW",
+    "PathStripPathW",
+    "PathRemoveExtensionW",
+    "PathAddBackslashW",
+    "StrCmpIW",
+    "StrCmpNIW",
+    "StrStrIW",
+    "BCryptOpenAlgorithmProvider",
+    "BCryptCloseAlgorithmProvider",
+    "BCryptGenRandom",
+    "ProcessPrng",
+    "GetFileVersionInfoSizeA",
+    "GetFileVersionInfoSizeW",
+    "GetFileVersionInfoA",
+    "GetFileVersionInfoW",
+    "VerQueryValueA",
+    "VerQueryValueW",
+]
+
+/// The 13 `ole32.dll` export IDs also exported directly by `combase.dll` on Windows 10/11.
+pub const COMBASE_EXPORT_IDS: [u32; 13] = [
+    EXP_CO_INITIALIZE_EX,
+    EXP_CO_UNINITIALIZE,
+    EXP_CO_TASK_MEM_ALLOC,
+    EXP_CO_TASK_MEM_REALLOC,
+    EXP_CO_TASK_MEM_FREE,
+    EXP_CO_CREATE_INSTANCE,
+    EXP_CO_CREATE_GUID,
+    EXP_CLSID_FROM_STRING,
+    EXP_IID_FROM_STRING,
+    EXP_STRING_FROM_GUID2,
+    EXP_STRING_FROM_CLSID,
+    EXP_CO_GET_CURRENT_PROCESS,
+    EXP_PROP_VARIANT_CLEAR,
+]
+
+/// Return the primary DLL name owning unique export `id`, or `.None` if out of range.
+pub fn primary_dll_for_id(id: u32) -> Option<str> {
+    if id < 15 { return .Some(OLE32_DLL) }
+    if id < 25 { return .Some(OLEAUT32_DLL) }
+    if id < 30 { return .Some(SHELL32_DLL) }
+    if id < 50 { return .Some(SHLWAPI_DLL) }
+    if id < 53 { return .Some(BCRYPT_DLL) }
+    if id == 53 { return .Some(BCRYPTPRIMITIVES_DLL) }
+    if id < 60 { return .Some(VERSION_DLL) }
+    .None
+}
+
+/// Look up the numeric export ID (`0..60`) for an exact Win32 export name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
+        if COM_SHELL_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up the exact Win32 export name for numeric export ID `id`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if id >= COM_SHELL_UNIQUE_EXPORT_COUNT {
+        return .None
+    }
+    .Some(COM_SHELL_EXPORT_NAMES[id.to_u64()].clone())
+}
+
+/// Register all 73 `(dll, symbol)` exports across all 8 DLLs into `reg` using
+/// `stub_va_for(id)`. Returns the total registration count (`73`).
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    stub_va_for: u32 -> u64,
+) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
+        let id = i.to_u32()
+        let .Some(dll) = primary_dll_for_id(id) else { continue }
+        let name = COM_SHELL_EXPORT_NAMES[i].clone()
+        reg.register_export(dll, .Name(move name), .FnPtr(stub_va_for(id)))
+        count += 1
+    }
+    for i in 0u64..COMBASE_EXPORT_COUNT.to_u64() {
+        let id = COMBASE_EXPORT_IDS[i]
+        let name = COM_SHELL_EXPORT_NAMES[id.to_u64()].clone()
+        reg.register_export(COMBASE_DLL, .Name(move name), .FnPtr(stub_va_for(id)))
+        count += 1
+    }
+    count
+}
+
+/// Register all exports at consecutive addresses `base_va + id * stride` after
+/// validating `base_va != 0`, `stride != 0`, and no `u64` overflow.
+pub fn register_exports_table(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base_va == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let .Some(span) = checked_mul64((COM_SHELL_UNIQUE_EXPORT_COUNT - 1).to_u64(), stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base_va, span).is_none() {
+        fail .AddressOverflow
+    }
+    register_exports(mut reg) { id => base_va + id.to_u64() * stride }
+}
+
+/// Dispatch an export by numeric ID (`0..COM_SHELL_UNIQUE_EXPORT_COUNT`).
+pub fn dispatch_com_shell_by_id(
+    mut state: ComShellState,
+    id: u32,
+    args: Win64Args,
+) -> CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    BcryptRngSys,
+    ComRegistry,
+    std.sys.Fs,
+} {
+    match id {
+        // ole32.dll / combase.dll
+        EXP_CO_INITIALIZE => .Return(hresult_to_u32(co_initialize(mut state, args.arg(0))))
+        EXP_CO_INITIALIZE_EX => .Return(hresult_to_u32(
+            co_initialize_ex(mut state, args.arg(0), args.u32(1)),
+        ))
+        EXP_CO_UNINITIALIZE => {
+            co_uninitialize(mut state)
+            .Return(0)
+        }
+        EXP_CO_TASK_MEM_ALLOC => .Return64(co_task_mem_alloc(mut state, args.arg(0)))
+        EXP_CO_TASK_MEM_REALLOC => .Return64(
+            co_task_mem_realloc(mut state, args.arg(0), args.arg(1)),
+        )
+        EXP_CO_TASK_MEM_FREE => {
+            co_task_mem_free(mut state, args.arg(0))
+            .Return(0)
+        }
+        EXP_CO_CREATE_INSTANCE => .Return(hresult_to_u32(co_create_instance(
+            state, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4),
+        )))
+        EXP_CO_CREATE_GUID => .Return(hresult_to_u32(co_create_guid(args.arg(0))))
+        EXP_CLSID_FROM_STRING => .Return(hresult_to_u32(
+            clsid_from_string(args.arg(0), args.arg(1)),
+        ))
+        EXP_IID_FROM_STRING => .Return(hresult_to_u32(
+            iid_from_string(args.arg(0), args.arg(1)),
+        ))
+        EXP_STRING_FROM_GUID2 => .Return(
+            string_from_guid2(args.arg(0), args.arg(1), args.i32(2)).cast_unsigned(),
+        )
+        EXP_STRING_FROM_CLSID => .Return(hresult_to_u32(
+            string_from_clsid(mut state, args.arg(0), args.arg(1)),
+        ))
+        EXP_IS_EQUAL_GUID => .Return(is_equal_guid(args.arg(0), args.arg(1)).cast_unsigned())
+        EXP_CO_GET_CURRENT_PROCESS => .Return(co_get_current_process(mut state))
+        EXP_PROP_VARIANT_CLEAR => .Return(hresult_to_u32(
+            prop_variant_clear(mut state, args.arg(0)),
+        ))
+
+        // oleaut32.dll
+        EXP_SYS_ALLOC_STRING => .Return64(sys_alloc_string(mut state, args.arg(0)))
+        EXP_SYS_ALLOC_STRING_LEN => .Return64(
+            sys_alloc_string_len(mut state, args.arg(0), args.u32(1)),
+        )
+        EXP_SYS_ALLOC_STRING_BYTE_LEN => .Return64(
+            sys_alloc_string_byte_len(mut state, args.arg(0), args.u32(1)),
+        )
+        EXP_SYS_REALLOC_STRING => .Return(
+            sys_realloc_string(mut state, args.arg(0), args.arg(1)).cast_unsigned(),
+        )
+        EXP_SYS_FREE_STRING => {
+            sys_free_string(mut state, args.arg(0))
+            .Return(0)
+        }
+        EXP_SYS_STRING_LEN => .Return(sys_string_len(args.arg(0)))
+        EXP_SYS_STRING_BYTE_LEN => .Return(sys_string_byte_len(args.arg(0)))
+        EXP_VARIANT_INIT => {
+            variant_init(args.arg(0))
+            .Return(0)
+        }
+        EXP_VARIANT_CLEAR => .Return(hresult_to_u32(variant_clear(mut state, args.arg(0))))
+        EXP_VARIANT_COPY => .Return(hresult_to_u32(
+            variant_copy(mut state, args.arg(0), args.arg(1)),
+        ))
+
+        // shell32.dll
+        EXP_COMMAND_LINE_TO_ARGV_W => .Return64(
+            command_line_to_argv_w(mut state, args.arg(0), args.arg(1)),
+        )
+        EXP_SH_GET_KNOWN_FOLDER_PATH => .Return(hresult_to_u32(sh_get_known_folder_path(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        )))
+        EXP_SH_GET_FOLDER_PATH_W => .Return(hresult_to_u32(sh_get_folder_path_w(
+            state, args.arg(0), args.i32(1), args.arg(2), args.u32(3), args.arg(4),
+        )))
+        EXP_SH_GET_FOLDER_PATH_A => .Return(hresult_to_u32(sh_get_folder_path_a(
+            state, args.arg(0), args.i32(1), args.arg(2), args.u32(3), args.arg(4),
+        )))
+        EXP_SH_CREATE_DIRECTORY_EX_W => .Return(sh_create_directory_ex_w(
+            state, args.arg(0), args.arg(1), args.arg(2),
+        ).cast_unsigned())
+
+        // shlwapi.dll
+        EXP_PATH_FILE_EXISTS_A => .Return(path_file_exists_a(state, args.arg(0)).cast_unsigned())
+        EXP_PATH_FILE_EXISTS_W => .Return(path_file_exists_w(state, args.arg(0)).cast_unsigned())
+        EXP_PATH_IS_DIRECTORY_A => .Return(path_is_directory_a(state, args.arg(0)).cast_unsigned())
+        EXP_PATH_IS_DIRECTORY_W => .Return(path_is_directory_w(state, args.arg(0)).cast_unsigned())
+        EXP_PATH_IS_RELATIVE_A => .Return(path_is_relative_a(args.arg(0)).cast_unsigned())
+        EXP_PATH_IS_RELATIVE_W => .Return(path_is_relative_w(args.arg(0)).cast_unsigned())
+        EXP_PATH_FIND_FILE_NAME_A => .Return64(path_find_file_name_a(args.arg(0)))
+        EXP_PATH_FIND_FILE_NAME_W => .Return64(path_find_file_name_w(args.arg(0)))
+        EXP_PATH_FIND_EXTENSION_A => .Return64(path_find_extension_a(args.arg(0)))
+        EXP_PATH_FIND_EXTENSION_W => .Return64(path_find_extension_w(args.arg(0)))
+        EXP_PATH_REMOVE_FILE_SPEC_A => .Return(path_remove_file_spec_a(args.arg(0)).cast_unsigned())
+        EXP_PATH_REMOVE_FILE_SPEC_W => .Return(path_remove_file_spec_w(args.arg(0)).cast_unsigned())
+        EXP_PATH_COMBINE_W => .Return64(path_combine_w(args.arg(0), args.arg(1), args.arg(2)))
+        EXP_PATH_APPEND_W => .Return(path_append_w(args.arg(0), args.arg(1)).cast_unsigned())
+        EXP_PATH_STRIP_PATH_W => {
+            path_strip_path_w(args.arg(0))
+            .Return(0)
+        }
+        EXP_PATH_REMOVE_EXTENSION_W => {
+            path_remove_extension_w(args.arg(0))
+            .Return(0)
+        }
+        EXP_PATH_ADD_BACKSLASH_W => .Return64(path_add_backslash_w(args.arg(0)))
+        EXP_STR_CMP_IW => .Return(str_cmp_iw(args.arg(0), args.arg(1)).cast_unsigned())
+        EXP_STR_CMP_NIW => .Return(
+            str_cmp_niw(args.arg(0), args.arg(1), args.i32(2)).cast_unsigned(),
+        )
+        EXP_STR_STR_IW => .Return64(str_str_iw(args.arg(0), args.arg(1)))
+
+        // bcrypt.dll / bcryptprimitives.dll
+        EXP_BCRYPT_OPEN_ALGORITHM_PROVIDER => .Return(status_to_u32(
+            bcrypt_open_algorithm_provider(
+                mut state, args.arg(0), args.arg(1), args.arg(2), args.u32(3),
+            ),
+        ))
+        EXP_BCRYPT_CLOSE_ALGORITHM_PROVIDER => .Return(status_to_u32(
+            bcrypt_close_algorithm_provider(mut state, args.arg(0), args.u32(1)),
+        ))
+        EXP_BCRYPT_GEN_RANDOM => .Return(status_to_u32(
+            bcrypt_gen_random(state, args.arg(0), args.arg(1), args.u32(2), args.u32(3)),
+        ))
+        EXP_PROCESS_PRNG => .Return(process_prng(args.arg(0), args.arg(1)))
+
+        // version.dll
+        EXP_GET_FILE_VERSION_INFO_SIZE_A => .Return(
+            get_file_version_info_size_a(state, args.arg(0), args.arg(1)),
+        )
+        EXP_GET_FILE_VERSION_INFO_SIZE_W => .Return(
+            get_file_version_info_size_w(state, args.arg(0), args.arg(1)),
+        )
+        EXP_GET_FILE_VERSION_INFO_A => .Return(get_file_version_info_a(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+        ).cast_unsigned())
+        EXP_GET_FILE_VERSION_INFO_W => .Return(get_file_version_info_w(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+        ).cast_unsigned())
+        EXP_VER_QUERY_VALUE_A => .Return(ver_query_value_a(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ).cast_unsigned())
+        EXP_VER_QUERY_VALUE_W => .Return(ver_query_value_w(
+            args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ).cast_unsigned())
+
+        _ => .Unimplemented
+    }
+}
+
+/// Dispatch an export by exact Win32 symbol `name` (all 60 export names are unique).
+pub fn dispatch_com_shell(
+    mut state: ComShellState,
+    name: str,
+    args: Win64Args,
+) -> CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    BcryptRngSys,
+    ComRegistry,
+    std.sys.Fs,
+} {
+    let .Some(id) = export_id_by_name(name) else {
+        return .Unimplemented
+    }
+    dispatch_com_shell_by_id(mut state, id, args)
+}

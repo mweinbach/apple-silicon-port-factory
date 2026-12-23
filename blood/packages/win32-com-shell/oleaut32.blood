@@ -1,0 +1,352 @@
+/// Clean-room MIT/Apache-2.0 Windows OLE Automation (`oleaut32.dll`) routines:
+/// - `SysAllocString`, `SysAllocStringLen`, `SysAllocStringByteLen`,
+///   `SysReAllocString`, `SysFreeString`, `SysStringLen`, `SysStringByteLen`
+/// - `VariantInit`, `VariantClear`, `VariantCopy`
+///
+/// # True Win32 `BSTR` layout
+/// Each allocated `BSTR` points immediately past a 4-byte little-endian `u32`
+/// byte-length prefix (excluding the trailing NUL) and is followed by a 2-byte
+/// `0x0000` NUL terminator at `bstr + byte_len` (even for odd `SysAllocStringByteLen`
+/// lengths). Internally, allocations reserve a 16-byte header preceding `bstr`
+/// (`bstr - 16..bstr - 4` zeroed, `bstr - 4..bstr` = `byte_len`) so the returned
+/// `BSTR` stays 16-byte aligned on Win64 while preserving the exact `bstr - 4`
+/// length prefix contract. `SysStringByteLen` and `SysStringLen` read `bstr - 4`
+/// directly so guest-constructed `BSTR` buffers also work.
+namespace win32_com_shell
+
+/// Total header bytes reserved ahead of a returned `BSTR` pointer (keeps 16-byte alignment).
+pub const BSTR_HEADER_SIZE: u64 = 16
+/// Byte offset before `BSTR` storing the 32-bit payload byte length (excluding NUL).
+pub const BSTR_LEN_PREFIX_OFFSET: u64 = 4
+/// Byte size of a Win64 `VARIANT`.
+pub const VARIANT_SIZE: u64 = 24
+/// Byte offset of `VARIANT.vt`.
+pub const VARIANT_OFF_VT: u64 = 0
+/// Byte offset of the 8-byte union payload (`llVal`, `dblVal`, `bstrVal`, `byref`, etc.).
+pub const VARIANT_OFF_DATA: u64 = 8
+
+/// Standard `VARENUM` constants (`wtypes.h`).
+pub const VT_EMPTY: u16 = 0
+pub const VT_NULL: u16 = 1
+pub const VT_I2: u16 = 2
+pub const VT_I4: u16 = 3
+pub const VT_R4: u16 = 4
+pub const VT_R8: u16 = 5
+pub const VT_CY: u16 = 6
+pub const VT_DATE: u16 = 7
+pub const VT_BSTR: u16 = 8
+pub const VT_DISPATCH: u16 = 9
+pub const VT_ERROR: u16 = 10
+pub const VT_BOOL: u16 = 11
+pub const VT_VARIANT: u16 = 12
+pub const VT_UNKNOWN: u16 = 13
+pub const VT_DECIMAL: u16 = 14
+pub const VT_I1: u16 = 16
+pub const VT_UI1: u16 = 17
+pub const VT_UI2: u16 = 18
+pub const VT_UI4: u16 = 19
+pub const VT_I8: u16 = 20
+pub const VT_UI8: u16 = 21
+pub const VT_INT: u16 = 22
+pub const VT_UINT: u16 = 23
+pub const VT_VOID: u16 = 24
+pub const VT_HRESULT: u16 = 25
+pub const VT_INT_PTR: u16 = 37
+pub const VT_UINT_PTR: u16 = 38
+
+pub const VT_ARRAY: u16 = 0x2000
+pub const VT_BYREF: u16 = 0x4000
+pub const VT_TYPEMASK: u16 = 0x0FFF
+
+pub const VARIANT_TRUE: i16 = -1
+pub const VARIANT_FALSE: i16 = 0
+
+// ---------------------------------------------------------------------------
+// BSTR allocation, inspection, and teardown
+// ---------------------------------------------------------------------------
+
+priv fn alloc_bstr_bytes(
+    mut state: ComShellState,
+    src_va: u64,
+    byte_len: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0
+    }
+    let len64 = byte_len.to_u64()
+    if src_va != 0 && len64 > 0 && !is_valid_guest_span(src_va, len64) {
+        return 0
+    }
+    let .Some(with_hdr) = checked_add64(BSTR_HEADER_SIZE, len64) else { return 0 }
+    let .Some(total) = checked_add64(with_hdr, 2) else { return 0 }
+    let .Ok(raw) = (try state.heap.alloc(0, total)) else { return 0 }
+    let bstr = raw + BSTR_HEADER_SIZE
+    let _ = guest_zero(raw, BSTR_HEADER_SIZE - BSTR_LEN_PREFIX_OFFSET)
+    let _ = guest_wr_u32(bstr - BSTR_LEN_PREFIX_OFFSET, byte_len)
+    if len64 > 0 {
+        if src_va != 0 {
+            let _ = guest_copy(bstr, src_va, len64)
+        } else {
+            let _ = guest_zero(bstr, len64)
+        }
+    }
+    let _ = guest_wr_u16(bstr + len64, 0u16)
+    let _ = state.bstr_ptrs.insert(bstr)
+    bstr
+}
+
+/// `SysAllocString(psz)`.
+///
+/// Per Microsoft Learn: returns `0` (`NULL`) when `psz == 0`; when `psz` points
+/// to `L""`, returns a valid non-null empty `BSTR` with length prefix `0`.
+pub fn sys_alloc_string(
+    mut state: ComShellState,
+    psz: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if psz == 0 {
+        return 0
+    }
+    let .Ok(units) = (try win32_rt_base.wstr_len_u16(psz, MAX_GUEST_LONG_WSTR_UNITS)) else {
+        return 0
+    }
+    if units > std.u32.MAX.to_u64() / 2 {
+        return 0
+    }
+    alloc_bstr_bytes(mut state, psz, (units * 2).to_u32())
+}
+
+/// `SysAllocStringLen(strIn, ui)`.
+///
+/// Allocates `ui` UTF-16 code units (`ui * 2` bytes) plus a trailing `0x0000`.
+/// Copies `ui * 2` raw bytes when `strIn != 0` (preserving embedded NULs), or
+/// zeroes the payload when `strIn == 0`.
+pub fn sys_alloc_string_len(
+    mut state: ComShellState,
+    str_in: u64,
+    ui: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let byte_len = ui.to_u64() * 2
+    if byte_len > std.u32.MAX.to_u64() {
+        return 0
+    }
+    alloc_bstr_bytes(mut state, str_in, byte_len.to_u32())
+}
+
+/// `SysAllocStringByteLen(psz, len)`.
+///
+/// Allocates a `BSTR` with exact 4-byte byte-length prefix `len` (including odd
+/// lengths) and appends a 2-byte `0x0000` terminator. Zeroes payload if `psz == 0`.
+pub fn sys_alloc_string_byte_len(
+    mut state: ComShellState,
+    psz: u64,
+    len: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_bstr_bytes(mut state, psz, len)
+}
+
+/// `SysReAllocString(pbstr, psz)`.
+///
+/// Returns `1` (`TRUE`) on success, `0` (`FALSE`) on null `pbstr` or OOM.
+/// If `psz == 0`, frees `*pbstr`, sets `*pbstr = 0`, and returns `1`.
+/// Allocates the replacement before freeing the old string so aliasing (`psz`
+/// inside `*pbstr`) and OOM rollback both remain safe.
+pub fn sys_realloc_string(
+    mut state: ComShellState,
+    pbstr: u64,
+    psz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(old) = guest_rd_u64(pbstr) else {
+        return 0
+    }
+    if psz == 0 {
+        sys_free_string(mut state, old)
+        let _ = guest_wr_u64(pbstr, 0)
+        return 1
+    }
+    let replacement = sys_alloc_string(mut state, psz)
+    if replacement == 0 {
+        return 0
+    }
+    sys_free_string(mut state, old)
+    let _ = guest_wr_u64(pbstr, replacement)
+    1
+}
+
+/// `SysFreeString(bstrString)` — `0` (`NULL`) and unrecognized pointers are safe no-ops.
+pub fn sys_free_string(
+    mut state: ComShellState,
+    bstr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if bstr == 0 || bstr < BSTR_HEADER_SIZE || state.destroyed {
+        return
+    }
+    if !state.bstr_ptrs.remove(bstr) {
+        return
+    }
+    if (try state.heap.free(bstr - BSTR_HEADER_SIZE)).is_err() {
+        return
+    }
+}
+
+/// `SysStringByteLen(bstr)` — returns the 32-bit byte-length prefix at `bstr - 4` (`0` if null).
+pub fn sys_string_byte_len(bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if bstr < BSTR_LEN_PREFIX_OFFSET {
+        return 0
+    }
+    port_guest_mem.GuestMemSys.rd_u32(bstr - BSTR_LEN_PREFIX_OFFSET)
+}
+
+/// `SysStringLen(bstr)` — returns `SysStringByteLen(bstr) / 2` (`0` if null).
+pub fn sys_string_len(bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    sys_string_byte_len(bstr) / 2
+}
+
+// ---------------------------------------------------------------------------
+// VARIANT lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn is_scalar_variant_vt(vt: u16) -> bool {
+    match vt {
+        VT_EMPTY | VT_NULL | VT_I2 | VT_I4 | VT_R4 | VT_R8 | VT_CY | VT_DATE
+        | VT_ERROR | VT_BOOL | VT_DECIMAL | VT_I1 | VT_UI1 | VT_UI2 | VT_UI4
+        | VT_I8 | VT_UI8 | VT_INT | VT_UINT | VT_VOID | VT_HRESULT
+        | VT_INT_PTR | VT_UINT_PTR => true
+        _ => false
+    }
+}
+
+priv fn is_known_byref_base(base: u16) -> bool {
+    if is_scalar_variant_vt(base) {
+        return base != VT_EMPTY && base != VT_NULL && base != VT_VOID
+    }
+    base == VT_BSTR || base == VT_DISPATCH || base == VT_UNKNOWN || base == VT_VARIANT
+}
+
+/// `VariantInit(pvarg)` — sets `pvarg->vt = VT_EMPTY` without inspecting prior contents.
+pub fn variant_init(pvarg: u64) needs { port_guest_mem.GuestMemSys } {
+    if pvarg == 0 {
+        return
+    }
+    let _ = guest_wr_u16(pvarg + VARIANT_OFF_VT, VT_EMPTY)
+}
+
+/// `VariantClear(pvarg)` — clears a Win64 24-byte `VARIANT`.
+///
+/// Frees `VT_BSTR` via `SysFreeString`, zeroes scalars/empty/null/`VT_BYREF`
+/// (leaving the referenced value untouched for `VT_BYREF`), returns honest
+/// `E_NOTIMPL` for `VT_ARRAY` or non-null `VT_UNKNOWN`/`VT_DISPATCH`, and
+/// returns `DISP_E_BADVARTYPE` for unrecognized `vt` tags.
+pub fn variant_clear(
+    mut state: ComShellState,
+    pvarg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pvarg == 0 || !is_valid_guest_span(pvarg, VARIANT_SIZE) {
+        return E_INVALIDARG
+    }
+    let .Some(vt) = guest_rd_u16(pvarg + VARIANT_OFF_VT) else {
+        return E_INVALIDARG
+    }
+    if (vt & (VT_ARRAY | VT_BYREF | VT_TYPEMASK)) != vt {
+        return DISP_E_BADVARTYPE
+    }
+    if (vt & VT_ARRAY) != 0 {
+        return E_NOTIMPL
+    }
+    if (vt & VT_BYREF) != 0 {
+        let base = vt & VT_TYPEMASK
+        if !is_known_byref_base(base) {
+            return DISP_E_BADVARTYPE
+        }
+        let _ = guest_zero(pvarg, VARIANT_SIZE)
+        return S_OK
+    }
+    if is_scalar_variant_vt(vt) {
+        let _ = guest_zero(pvarg, VARIANT_SIZE)
+        return S_OK
+    }
+    if vt == VT_BSTR {
+        let bstr = guest_rd_u64(pvarg + VARIANT_OFF_DATA) ?? 0
+        sys_free_string(mut state, bstr)
+        let _ = guest_zero(pvarg, VARIANT_SIZE)
+        return S_OK
+    }
+    if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        let punk = guest_rd_u64(pvarg + VARIANT_OFF_DATA) ?? 0
+        if punk == 0 {
+            let _ = guest_zero(pvarg, VARIANT_SIZE)
+            return S_OK
+        }
+        return E_NOTIMPL
+    }
+    DISP_E_BADVARTYPE
+}
+
+/// `VariantCopy(pvargDest, pvargSrc)` — copies a Win64 24-byte `VARIANT`,
+/// deep-copying `VT_BSTR` via `SysAllocStringByteLen` (preserving embedded NULs
+/// and odd byte lengths).
+pub fn variant_copy(
+    mut state: ComShellState,
+    pvarg_dest: u64,
+    pvarg_src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pvarg_dest == 0 || pvarg_src == 0
+        || !is_valid_guest_span(pvarg_dest, VARIANT_SIZE)
+        || !is_valid_guest_span(pvarg_src, VARIANT_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    if pvarg_dest == pvarg_src {
+        return S_OK
+    }
+    let src_buf: [u8; 24] = [0u8; 24]
+    if !guest_read_bytes(pvarg_src, mut src_buf) {
+        return E_INVALIDARG
+    }
+    let src_vt = std.bytes.load_u16_le(src_buf, VARIANT_OFF_VT)
+    if (src_vt & (VT_ARRAY | VT_BYREF | VT_TYPEMASK)) != src_vt {
+        return DISP_E_BADVARTYPE
+    }
+    if (src_vt & VT_ARRAY) != 0 {
+        return E_NOTIMPL
+    }
+    let valid_src = if (src_vt & VT_BYREF) != 0 {
+        is_known_byref_base(src_vt & VT_TYPEMASK)
+    } else if is_scalar_variant_vt(src_vt) || src_vt == VT_BSTR {
+        true
+    } else if src_vt == VT_UNKNOWN || src_vt == VT_DISPATCH {
+        let punk = std.bytes.load_u64_le(src_buf, VARIANT_OFF_DATA)
+        if punk != 0 {
+            return E_NOTIMPL
+        }
+        true
+    } else {
+        false
+    }
+    if !valid_src {
+        return DISP_E_BADVARTYPE
+    }
+    // Duplicate source BSTR before clearing destination in case of OOM.
+    let dup_bstr: u64 = 0
+    if src_vt == VT_BSTR {
+        let src_bstr = std.bytes.load_u64_le(src_buf, VARIANT_OFF_DATA)
+        if src_bstr != 0 {
+            let blen = sys_string_byte_len(src_bstr)
+            dup_bstr = sys_alloc_string_byte_len(mut state, src_bstr, blen)
+            if dup_bstr == 0 {
+                return E_OUTOFMEMORY
+            }
+        }
+    }
+    let clear_hr = variant_clear(mut state, pvarg_dest)
+    if clear_hr != S_OK {
+        if dup_bstr != 0 {
+            sys_free_string(mut state, dup_bstr)
+        }
+        return clear_hr
+    }
+    if src_vt == VT_BSTR {
+        std.bytes.store_u64_le_slice(mut src_buf, VARIANT_OFF_DATA, dup_bstr)
+    }
+    let _ = guest_write_bytes(pvarg_dest, src_buf)
+    S_OK
+}
