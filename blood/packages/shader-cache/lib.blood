@@ -1,0 +1,288 @@
+namespace shader_cache
+
+/// File extension for compiled shader cache entries (`.aw2s`).
+pub const AW2S_EXT: str = "aw2s"
+
+/// File extension for negative-cache failure entries (`.aw2e`).
+pub const AW2E_EXT: str = "aw2e"
+
+/// File extension for standalone Apple Metal library entries (`.metallib`).
+pub const METALLIB_EXT: str = "metallib"
+
+/// Upper bound (256 MiB) for bounded reads of `.aw2s` and `.metallib` entries.
+pub const MAX_CACHE_ENTRY_BYTES: u64 = 256u64 << 20
+
+/// Upper bound (4 MiB) for bounded reads of `.aw2e` negative-cache entries.
+pub const MAX_FAILURE_ENTRY_BYTES: u64 = 4u64 << 20
+
+/// Upper bound (32 MiB) for bounded reads of `precompiled.tsv` and manifest logs.
+pub const MAX_INDEX_BYTES: u64 = 32u64 << 20
+
+/// Upper bound (16 MiB) for bounded reads of `port-shader-selection-v1` files.
+pub const MAX_SELECTION_BYTES: u64 = 16u64 << 20
+
+/// Typed, recoverable error returned by `shader_cache` operations.
+@derive(Eq)
+pub enum CacheError {
+    NotFound { path: str, message: str }
+    Corrupt { path: str, message: str }
+    ProducerMismatch {
+        key: shader_types.Hash128
+        expected: shader_types.ShaderProducer
+        actual: shader_types.ShaderProducer
+        message: str
+    }
+    PolicyViolation { message: str }
+    PathTraversal { path: str, message: str }
+    InvalidNamespace { ns: str, message: str }
+    InvalidFormat { message: str }
+    InvalidLibrary { path: str, message: str }
+    Sealed { message: str }
+    NoDiskDir { message: str }
+    Io { path: str, kind: std.sys.IoKind, message: str }
+}
+
+/// Format `std.sys.IoKind` as a concise diagnostic label.
+pub fn io_kind_str(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid input"
+        .Other { code } => "os error $code"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected eof"
+        .WouldBlock => "would block"
+    }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn CacheError.message(e: CacheError) -> str {
+    match e {
+        .NotFound { message, .. } => message.clone()
+        .Corrupt { message, .. } => message.clone()
+        .ProducerMismatch { message, .. } => message.clone()
+        .PolicyViolation { message } => message.clone()
+        .PathTraversal { message, .. } => message.clone()
+        .InvalidNamespace { message, .. } => message.clone()
+        .InvalidFormat { message } => message.clone()
+        .InvalidLibrary { message, .. } => message.clone()
+        .Sealed { message } => message.clone()
+        .NoDiskDir { message } => message.clone()
+        .Io { message, .. } => message.clone()
+    }
+}
+
+impl std.Show for CacheError {
+    fn show(x: CacheError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// Count of shader entries attributed to a single `ShaderProducer`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ProducerCount {
+    pub producer: shader_types.ShaderProducer
+    pub count: u64
+}
+
+priv fn increment_producer(mut counts: Vec<ProducerCount>, producer: shader_types.ShaderProducer) {
+    for i in 0u64..counts.len() {
+        if counts[i].producer == producer {
+            counts[i].count += 1
+            return
+        }
+    }
+    counts.push(ProducerCount { producer, count: 1 })
+}
+
+priv fn sort_producer_counts(mut counts: Vec<ProducerCount>) {
+    counts.sort_by_key { c => c.producer.to_tag() }
+}
+
+priv fn io_to_cache_err(e: std.sys.IoError, path: str, action: str) -> CacheError {
+    let label = if e.path.is_empty() { path } else { e.path }
+    let detail = io_kind_str(e.kind)
+    if e.kind is .NotFound {
+        return .NotFound { path: label.clone(), message: "$action $label: $detail" }
+    }
+    .Io { path: label.clone(), kind: e.kind, message: "$action $label: $detail" }
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate that `rel` is a strictly relative, normalized POSIX path containing no
+/// `..`, `.`, empty segments (`//`), leading/trailing `/`, `\`, NUL, or control bytes.
+pub fn validate_relative_path(rel: str) fails { CacheError } {
+    if rel.is_empty() {
+        fail .PathTraversal { path: "", message: "empty relative path" }
+    }
+    if has_control_byte(rel) || shader_types.has_nul_byte(rel) {
+        fail .PathTraversal { path: rel.clone(), message: "control byte or NUL in relative path" }
+    }
+    if rel.contains("\\") || rel.starts_with("/") || rel.ends_with("/") {
+        fail .PathTraversal { path: rel.clone(), message: "relative path must not use leading/trailing '/' or '\\': $rel" }
+    }
+    try { pso_manifest.validate_relative_path(rel)? } catch {
+        err => fail .PathTraversal { path: rel.clone(), message: "${err.message()}: $rel" }
+    }
+    let parts = rel.split("/")
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail .PathTraversal { path: rel.clone(), message: "path traversal or unnormalized segment in '$rel'" }
+        }
+    }
+}
+
+/// Validate that `name` is a single safe path component (no separators, `.`, `..`, NUL, or control bytes).
+pub fn validate_filename(name: str) fails { CacheError } {
+    if name.is_empty() || name == "." || name == ".." {
+        fail .PathTraversal { path: name.clone(), message: "invalid filename '$name'" }
+    }
+    if name.contains("/") || name.contains("\\") || has_control_byte(name) || shader_types.has_nul_byte(name) {
+        fail .PathTraversal { path: name.clone(), message: "unsafe character or separator in filename '$name'" }
+    }
+}
+
+/// Validate that `ns` is a single safe cache namespace directory name.
+pub fn validate_namespace(ns: str) fails { CacheError } {
+    if ns.is_empty() || ns == "." || ns == ".." {
+        fail .InvalidNamespace { ns: ns.clone(), message: "invalid shader cache namespace '$ns'" }
+    }
+    if ns.contains("/") || ns.contains("\\") || has_control_byte(ns) || shader_types.has_nul_byte(ns) {
+        fail .InvalidNamespace { ns: ns.clone(), message: "unsafe separator or control byte in namespace '$ns'" }
+    }
+}
+
+/// Validate `rel` against path traversal and join it under `root`.
+pub fn join_safe_relative(root: str, rel: str) -> str fails { CacheError } {
+    validate_relative_path(rel)?
+    shader_types.join_path(root, rel)
+}
+
+/// Atomically write `bytes` to `path` via exclusive sibling temp file and rename,
+/// creating missing parent directories first.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CacheError } {
+    if std.path.parent_view(path) is .Some(parent)
+        && !parent.is_empty()
+        && parent != "."
+        && parent != "/"
+    {
+        let parent_owned = parent.to_owned()
+        try { std.sys.Fs.make_dir_all(parent_owned)? } catch {
+            e => fail io_to_cache_err(e, parent_owned, "create directory")
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        e => fail io_to_cache_err(e, path, "atomic write")
+    }
+}
+
+/// Atomically write UTF-8 `text` to `path`, creating missing parent directories first.
+pub fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { CacheError } {
+    let raw: [u8] = text
+    write_atomic(path, raw)?
+}
+
+/// Read a regular file without following a final-component symlink, bounded to `max_bytes`.
+pub fn read_regular_bytes(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { CacheError } {
+    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)? } catch {
+        e => fail io_to_cache_err(e, path, "read")
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Read a bounded regular UTF-8 text file without following a final-component symlink.
+pub fn read_regular_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { CacheError } {
+    let raw = read_regular_bytes(path, max_bytes)?
+    try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail .Corrupt { path: path.clone(), message: "$path: invalid UTF-8" }
+    }
+}
+
+/// True when `path` exists as a non-symlink directory (`lstat`).
+pub fn is_dir_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+/// True when `path` exists as a regular non-symlink file (`lstat`).
+pub fn is_regular_file_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+}
+
+/// Split `s` into lines matching Rust `str::lines` (`\n` or `\r\n`, omitting one trailing newline).
+pub fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(s, pos, n, '\n')
+        let end = if nl > pos && s.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let seg: view str = s[pos..end]
+        out.push(seg.to_owned())
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    out
+}
+
+/// Split `line` on ASCII tab `\t`, preserving empty fields.
+pub fn split_tabs(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let pos: u64 = 0
+    loop {
+        let tab = std.text.find_byte_in(line, pos, n, '\t')
+        let seg: view str = line[pos..tab]
+        out.push(seg.to_owned())
+        if tab >= n { break }
+        pos = tab + 1
+    }
+    out
+}
+
+/// True when `s` is exactly 2 lowercase ASCII hex digits (a shader cache shard name).
+pub fn is_shard_dir_name(s: str) -> bool {
+    let raw: [u8] = s
+    raw.len() == 2 && std.enc.is_lower_hex_byte(raw[0]) && std.enc.is_lower_hex_byte(raw[1])
+}
+
+/// Parse `ShaderProducer` from its canonical wire/TSV lowercase string.
+pub fn shader_producer_from_str(s: str) -> Option<shader_types.ShaderProducer> {
+    if s == "unrecorded" { return .Some(.Unrecorded) }
+    if s == "msc" { return .Some(.Msc) }
+    if s == "native-dxil" { return .Some(.NativeDxil) }
+    if s == "native-dxbc" { return .Some(.NativeDxbc) }
+    if s == "naga" { return .Some(.Naga) }
+    if s == "msl" { return .Some(.Msl) }
+    if s == "metallib" { return .Some(.Metallib) }
+    if s == "native-sm1-3" { return .Some(.NativeSm13) }
+    .None
+}
+
+/// Parse `ApplePlatform` from its canonical lowercase string.
+pub fn apple_platform_from_str(s: str) -> Option<shader_types.ApplePlatform> {
+    if s == "macos" { return .Some(.MacOS) }
+    if s == "ios" { return .Some(.Ios) }
+    if s == "ios-simulator" { return .Some(.IosSimulator) }
+    .None
+}

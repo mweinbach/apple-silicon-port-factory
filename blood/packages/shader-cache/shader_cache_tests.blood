@@ -1,0 +1,698 @@
+namespace shader_cache
+
+/// Build a minimal valid 64-bit executable `MTLB` container with one exported `(name, kind)`.
+priv fn make_test_mtlb(
+    platform: shader_types.ApplePlatform,
+    major: u16,
+    minor: u16,
+    fn_name: str,
+    fn_kind: u8,
+) -> Vec<u8> {
+    let name_bytes: [u8] = fn_name
+    let rec_body = std.bytes.Bytes.new()
+    rec_body.push_bytes(b"NAME")
+    port_bytes.append_u16_le(mut rec_body, (name_bytes.len() + 1).to_u16())
+    rec_body.push_bytes(name_bytes)
+    rec_body.push_byte(0u8)
+    rec_body.push_bytes(b"TYPE")
+    port_bytes.append_u16_le(mut rec_body, 1u16)
+    rec_body.push_byte(fn_kind)
+    rec_body.push_bytes(b"ENDT")
+    let rec_size = (rec_body.len() + 4).to_u32()
+
+    let fn_list = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fn_list, 1u32)
+    port_bytes.append_u32_le(mut fn_list, rec_size)
+    fn_list.push_bytes(rec_body.view_of())
+
+    let sec0_off: u64 = 88
+    let sec0_size: u64 = fn_list.len() - 4
+    let sec1_off: u64 = sec0_off + fn_list.len()
+    let sec3_off: u64 = sec1_off
+    let sec3_size: u64 = 4
+    let total_size: u64 = sec3_off + sec3_size
+
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_bytes(b"MTLB")
+    out.push_bytes([0u8, 0u8, 4u8, 0u8, 0u8, 0u8])
+    out.push_byte(0u8)
+    out.push_byte(platform.mtlb_tag())
+    port_bytes.append_u16_le(mut out, major)
+    port_bytes.append_u16_le(mut out, minor)
+    port_bytes.append_u64_le(mut out, total_size)
+    port_bytes.append_u64_le(mut out, sec0_off)
+    port_bytes.append_u64_le(mut out, sec0_size)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, sec3_off)
+    port_bytes.append_u64_le(mut out, sec3_size)
+    out.push_bytes(fn_list.view_of())
+    out.push_bytes([0x42u8, 0x43u8, 0xC0u8, 0xDEu8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build a minimal valid big-endian universal MTL4 archive (`0xcbfebabe`) with 1 slice.
+priv fn make_test_archive(payload_len: u32) -> Vec<u8> {
+    let off: u32 = 28 // 8-byte header + 1 * 20-byte arch entry
+    let out = std.bytes.Bytes.with_capacity((off + payload_len).to_u64())
+    port_bytes.append_u32_be(mut out, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut out, 1u32)
+    port_bytes.append_u32_be(mut out, 0x0100_000Cu32) // cputype
+    port_bytes.append_u32_be(mut out, 0u32)           // cpusubtype
+    port_bytes.append_u32_be(mut out, off)
+    port_bytes.append_u32_be(mut out, payload_len)
+    port_bytes.append_u32_be(mut out, 0u32)           // align
+    for i in 0u32..payload_len {
+        out.push_byte((i & 0xFFu32).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build a minimal valid `DXBC` container containing one part with `fourcc` and `payload`.
+priv fn make_test_dxbc(fourcc: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let part_off: u32 = 36 // 32B header + 1 * 4B offset
+    let total: u32 = part_off + 8 + payload.len().to_u32()
+    let body = std.bytes.Bytes.with_capacity(total.to_u64() - 20)
+    port_bytes.append_u16_le(mut body, 1u16)
+    port_bytes.append_u16_le(mut body, 0u16)
+    port_bytes.append_u32_le(mut body, total)
+    port_bytes.append_u32_le(mut body, 1u32)
+    port_bytes.append_u32_le(mut body, part_off)
+    body.push_bytes(fourcc)
+    port_bytes.append_u32_le(mut body, payload.len().to_u32())
+    body.push_bytes(payload)
+    let digest = shader_types.dxbc_checksum(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(total.to_u64())
+    out.push_bytes(b"DXBC")
+    out.push_bytes(digest)
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_shader(
+    key: shader_types.Hash128,
+    producer: shader_types.ShaderProducer,
+    platform: shader_types.ApplePlatform,
+    major: u16,
+    minor: u16,
+    fn_name: str,
+    with_v4_bindings: bool,
+) -> shader_types.CompiledShader {
+    let bindings: Option<shader_types.NativeBindings> = if with_v4_bindings {
+        .Some(.Raw { tag: 7u8, payload: [0x10u8, 0x20u8, 0x30u8] })
+    } else {
+        .None
+    }
+    shader_types.CompiledShader {
+        producer
+        native_bindings: bindings
+        metallib: make_test_mtlb(platform, major, minor, fn_name, 2u8)
+        function_name: fn_name.clone()
+        stage: .Compute
+        reflection: shader_types.ShaderReflection {
+            stage: .Compute
+            function_name: fn_name.clone()
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: .Compute { threadgroup_size: [8u32, 8u32, 1u32] }
+            json: "{}"
+        }
+        key
+    }
+}
+
+test "shader format catalog matches checked in db tsv byte for byte" {
+    assert SHADER_FORMAT_COUNT == 15
+    assert SHADER_FORMAT_CATALOG.len() == 15
+    assert shader_format_catalog().len() == 15
+    assert format_spec(.Unknown) == UNKNOWN_SHADER_FORMAT
+    assert format_spec(.DxbcDxilSm6).code == "DXBC_DXIL_SM6"
+    assert format_spec_by_code("NORTHLIGHT_BINRFX") is .Some(s) && s.id == .BinrfxBundle
+    assert format_spec_by_code("NO_SUCH_FORMAT").is_none()
+
+    let formatted = format_shader_formats_tsv()
+    let parsed = parse_shader_formats_tsv(formatted)?
+    assert parsed.len() == 15
+    for i in 0u64..15u64 {
+        assert parsed[i] == SHADER_FORMAT_CATALOG[i]
+    }
+    assert (try parse_shader_formats_tsv("bad\n")).is_err()
+    assert (try parse_shader_formats_tsv("$SHADER_FORMATS_HEADER_1\n$SHADER_FORMATS_HEADER_2\nonly_two\tcols\n")).is_err()
+    let dup_tsv = "$SHADER_FORMATS_HEADER_1\n$SHADER_FORMATS_HEADER_2\nA\tb\tc\td\te\tf\tg\th\nA\tb\tc\td\te\tf\tg\th\n"
+    assert (try parse_shader_formats_tsv(dup_tsv)).is_err()
+
+    let table = format_shader_catalog_table()
+    assert table.contains("Pipelines (15)")
+    assert table.contains("DXBC_DXIL_SM6")
+    assert table.contains("PE_EMBEDDED_CONTAINER")
+
+    provide { std.sys.SystemFs } {
+        let expected = std.sys.Fs.read_text("../db/shader_formats.tsv")?
+        std.r#test.assert_eq_str("shader_formats.tsv byte parity", formatted, expected)
+        let exp_bytes: [u8] = expected
+        let got_bytes: [u8] = formatted
+        assert got_bytes.len() == exp_bytes.len()
+        assert shader_types.slice_eq(got_bytes, exp_bytes)
+    }
+
+    provide { std.sys.MemFs } {
+        let count = sync_shader_formats_tsv("/out/db/shader_formats.tsv")?
+        assert count == 15
+        let written = std.sys.Fs.read_text("/out/db/shader_formats.tsv")?
+        std.r#test.assert_eq_str("synced shader_formats.tsv", written, formatted)
+    }
+}
+
+test "detect shader format identifies binary containers and sources" {
+    assert detect_shader_format(.None, b"AW2SHC03rest") == .TranslatorAw2sCache
+    assert detect_shader_format(.None, b"MTLBxxxx") == .MetalMetallib
+    assert detect_shader_format(.None, make_test_dxbc(b"DXIL", [0u8, 0u8, 0u8, 0u8])) == .DxbcDxilSm6
+    assert detect_shader_format(.None, make_test_dxbc(b"SHEX", [0u8, 0u8, 0u8, 0u8])) == .DxbcFxcSm4_5
+    assert detect_shader_format(.None, make_test_dxbc(b"SHDR", [0u8, 0u8, 0u8, 0u8])) == .DxbcFxcSm4_5
+    assert detect_shader_format(.None, make_test_dxbc(b"RTS0", [0u8, 0u8, 0u8, 0u8])) == .DxbcRootSignature
+    assert detect_shader_format(.None, [0x01u8, 0x01u8, 0xFFu8, 0xFFu8]) == .D3dTokensSm1_3
+
+    let spv = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut spv, 0x0723_0203u32)
+    port_bytes.append_u32_le(mut spv, 0x0001_0600u32)
+    port_bytes.append_u32_le(mut spv, 0u32)
+    port_bytes.append_u32_le(mut spv, 4u32)
+    port_bytes.append_u32_le(mut spv, 0u32)
+    assert detect_shader_format(.None, spv.view_of()) == .VulkanSpirvBinary
+
+    assert detect_shader_format(.Some("shader.air"), [0x42u8, 0x43u8, 0xC0u8, 0xDEu8]) == .MetalAirBitcode
+    assert detect_shader_format(.Some("shader.bc"), [0x42u8, 0x43u8, 0xC0u8, 0xDEu8]) == .DxilRawBitcode
+
+    let pe: Vec<u8> = Vec.with_capacity(64)
+    pe.push('M')
+    pe.push('Z')
+    for _ in 2u64..64u64 { pe.push(0u8) }
+    assert detect_shader_format(.None, pe) == .PeEmbeddedContainer
+
+    let rfx: Vec<u8> = Vec.with_capacity(32)
+    rfx.push(7u8)
+    for _ in 1u64..20u64 { rfx.push(0u8) }
+    rfx.push('D')
+    rfx.push('X')
+    rfx.push('B')
+    rfx.push('C')
+    for _ in 24u64..32u64 { rfx.push(0u8) }
+    assert detect_shader_format(.None, rfx) == .BinrfxBundle
+
+    assert detect_shader_format(.Some("a.wgsl"), b"fn f() {}") == .WgslSource
+    assert detect_shader_format(.Some("a.hlsl"), b"float x;") == .HlslSource
+    assert detect_shader_format(.Some("a.comp"), b"void main(){}") == .GlslSource
+    assert detect_shader_format(.Some("a.metal"), b"int x;") == .MetalMslSource
+    assert detect_shader_format(.None, b"#include <metal_stdlib>\n") == .MetalMslSource
+    assert detect_shader_format(.None, b"@compute @workgroup_size(1) fn main() {}") == .WgslSource
+    assert detect_shader_format(.None, b"#version 450\nlayout(binding=0) uniform U { int x; };") == .GlslSource
+    assert detect_shader_format(.None, b"[numthreads(1,1,1)] void main() {}") == .HlslSource
+    assert detect_shader_format(.None, b"unrecognized binary blob") == .Unknown
+}
+
+test "shader cache aw2s aw2e metallib round trip corrupt producer mismatch and atomic replace in MemFs" {
+    provide { std.sys.MemFs } {
+        let cfg = shader_types.CacheConfig {
+            disk_dir: .Some("/cache")
+            memory_limit_bytes: 1024u64 * 1024u64
+        }
+        let ns = "pf2-native-${shader_types.Hash128.from_u64(1).to_hex()}"
+        let cache = ShaderCache.new(cfg, ns)?
+        let k1 = shader_types.Hash128.from_parts(0xAB00_0000_0000_0000u64, 1u64)
+        let k2 = shader_types.Hash128.from_parts(0xAB00_0000_0000_0000u64, 2u64)
+        let k3 = shader_types.Hash128.from_parts(0xCD00_0000_0000_0000u64, 3u64)
+
+        // Miss on empty cache.
+        assert cache.load(k1)?.is_none()
+        assert !cache.has_entry(k1)
+
+        // Store v3 and v4 entries; verify memory hit, disk hit, inspect, ExactLibraryKey.
+        let s1 = make_test_shader(k1, .NativeDxil, .MacOS, 26u16, 0u16, "cs_one", false)
+        let s2 = make_test_shader(k2, .NativeDxil, .MacOS, 26u16, 0u16, "cs_two", true)
+        cache.store(s1.clone())?
+        cache.store(s2.clone())?
+        assert cache.has_entry(k1)
+        assert cache.memory_bytes() == s1.metallib.len() + s2.metallib.len()
+
+        let hit_mem = cache.load(k1)?
+        assert hit_mem == .Some(s1.clone())
+        assert cache.stats().memory_hits == 1
+        assert cache.stats().disk_hits == 0
+
+        cache.clear_memory()
+        assert cache.memory_bytes() == 0
+        let hit_disk = cache.load(k2)?
+        assert hit_disk == .Some(s2)
+        assert cache.stats().disk_hits == 1
+
+        let .Some((info2, exports2)) = cache.inspect(k2)? else { assert false; return }
+        assert info2.version == 4u8 && info2.producer == .NativeDxil && exports2.len() == 1
+
+        let exact = s1.exact_library_key(42u64)
+        assert cache.load_exact_library(exact)? == .Some(s1.clone())
+        let bad_exact = shader_types.ExactLibraryKey {
+            shader_key: k1
+            metallib_hash: shader_types.Hash128.from_u64(0xDEADu64)
+            device_registry_id: 42u64
+        }
+        assert (try cache.load_exact_library(bad_exact)) is .Err(.Corrupt { .. })
+
+        // Producer mismatch on load_with_producer and store (original entry must stay intact).
+        assert (try cache.load_with_producer(k1, .Msc)) is .Err(.ProducerMismatch { expected: .Msc, actual: .NativeDxil, .. })
+        let s1_msc = make_test_shader(k1, .Msc, .MacOS, 26u16, 0u16, "cs_msc", false)
+        assert (try cache.store(s1_msc)) is .Err(.ProducerMismatch { expected: .NativeDxil, actual: .Msc, .. })
+        assert cache.load(k1)? == .Some(s1)
+
+        // Atomic replace with the same producer succeeds and leaves zero leftover temp files.
+        let s1_updated = make_test_shader(k1, .NativeDxil, .MacOS, 26u16, 0u16, "cs_one_v2", false)
+        cache.store(s1_updated.clone())?
+        cache.clear_memory()
+        assert cache.load_verified(k1, .Some(.NativeDxil), .Some((.MacOS, [27u16, 0u16, 0u16])))? == .Some(s1_updated.clone())
+        let shard_entries = std.sys.Fs.list("/cache/$ns/ab")?
+        assert shard_entries.len() == 2
+
+        // Negative cache (.aw2e) round-trip and corrupt/stale rejection.
+        let det_err: shader_types.ShaderError = .Unsupported { message: "no fp64" }
+        let trans_err: shader_types.ShaderError = .Helper { message: "worker timeout" }
+        assert is_deterministic_error(det_err)
+        assert !is_deterministic_error(trans_err)
+        assert !cache.record_failure_if_deterministic(k3, trans_err)?
+        assert cache.record_failure_if_deterministic(k3, det_err)?
+        cache.clear_memory()
+        assert cache.load_failure(k3)? == .Some(det_err.clone())
+        assert cache.stats().negative_hits == 1
+        let .Some(fp3) = cache.failure_path(k3) else { assert false; return }
+        write_atomic(fp3, b"AW2SHE02_stale_failure_entry_0000000000000000")?
+        cache.clear_memory()
+        assert (try cache.load_failure(k3)) is .Err(.Corrupt { .. })
+
+        // Standalone .metallib store/load and invalid header rejection.
+        let lib_key = shader_types.Hash128.from_parts(0xEF00_0000_0000_0000u64, 9u64)
+        let lib_bytes = make_test_mtlb(.MacOS, 26u16, 0u16, "util_fn", 2u8)
+        cache.store_metallib(lib_key, lib_bytes, .MacOS, [27u16, 0u16, 0u16])?
+        assert cache.load_metallib(lib_key, .MacOS, [27u16, 0u16, 0u16])? == .Some(lib_bytes)
+        assert (try cache.load_metallib(lib_key, .Ios, [27u16, 0u16, 0u16])) is .Err(.InvalidLibrary { .. })
+        assert (try cache.store_metallib(k3, b"NOT_MTLB", .MacOS, [27u16, 0u16, 0u16])) is .Err(.InvalidLibrary { .. })
+
+        // Corrupt .aw2s rejection (non-destructive by default, optional cleanup when enabled).
+        let .Some(p2) = cache.entry_path(k2) else { assert false; return }
+        let raw2 = std.sys.Fs.read(p2)?
+        raw2[12] = raw2[12] ^ 0xFFu8
+        std.sys.Fs.write(p2, raw2)?
+        cache.clear_memory()
+        assert (try cache.load(k2)) is .Err(.Corrupt { .. })
+        assert std.sys.Fs.exists(p2)?
+
+        // Scan reports valid + corrupt counts accurately.
+        let scan_rep = cache.scan(true)?
+        assert scan_rep.shader_entries == 2
+        assert scan_rep.failure_entries == 1
+        assert scan_rep.metallib_entries == 1
+        assert scan_rep.corrupt_entries == 2 // corrupted k2 .aw2s + stale k3 .aw2e
+        assert scan_rep.producer_counts.len() == 1
+        assert scan_rep.producer_counts[0] == ProducerCount { producer: .NativeDxil, count: 1 }
+
+        // Enabling remove_corrupt deletes corrupt primary entry on load.
+        cache.set_remove_corrupt(true)?
+        assert (try cache.load(k2)) is .Err(.Corrupt { .. })
+        assert !std.sys.Fs.exists(p2)?
+
+        // Sealed cache is strictly read-only, never deletes corrupt files, and enforces policy.
+        let sealed_cache = ShaderCache.open_sealed(cfg, ns, .Native)?
+        assert sealed_cache.is_sealed()
+        assert sealed_cache.load(k1)? == .Some(s1_updated.clone())
+        assert (try sealed_cache.store(s1_updated.clone())) is .Err(.Sealed { .. })
+        assert (try sealed_cache.store_failure(k1, det_err)) is .Err(.Sealed { .. })
+        assert (try sealed_cache.remove(k1)) is .Err(.Sealed { .. })
+        assert (try sealed_cache.clear()) is .Err(.Sealed { .. })
+        assert (try sealed_cache.set_remove_corrupt(true)) is .Err(.Sealed { .. })
+        assert (try sealed_cache.set_preserve_producer(false)) is .Err(.Sealed { .. })
+        assert (try sealed_cache.load_failure(k3)) is .Err(.Corrupt { .. })
+        assert std.sys.Fs.exists(fp3)?
+
+        // Write an MSC entry directly and confirm sealed Native cache refuses it.
+        let k_msc = shader_types.Hash128.from_parts(0x1100_0000_0000_0000u64, 7u64)
+        let msc_sh = make_test_shader(k_msc, .Msc, .MacOS, 26u16, 0u16, "msc_fn", false)
+        let .Some(p_msc) = sealed_cache.entry_path(k_msc) else { assert false; return }
+        write_atomic(p_msc, encode_aw2s(msc_sh))?
+        assert (try sealed_cache.load(k_msc)) is .Err(.PolicyViolation { .. })
+
+        // Remove and clear leave sibling namespaces intact.
+        write_atomic("/cache/other-ns/keep.txt", b"stay")?
+        assert cache.remove(k1)?
+        assert !cache.remove(k1)?
+        let deleted = cache.clear()?
+        assert deleted >= 2
+        assert std.sys.Fs.exists("/cache/other-ns/keep.txt")?
+        let empty_scan = cache.scan(false)?
+        assert empty_scan.entries.is_empty()
+    }
+}
+
+test "shader cache rejects path traversal handles fallback and resolves namespaces" {
+    for bad_ns in ["", ".", "..", "../escape", "a/b", "a\\b", "bad\0ns", "bad\nns"] {
+        assert (try validate_namespace(bad_ns)) is .Err(.InvalidNamespace { .. })
+        assert (try ShaderCache.new(shader_types.CacheConfig.memory_only(), bad_ns)) is .Err(.InvalidNamespace { .. })
+    }
+    for bad_rel in ["", ".", "..", "../a", "a/../b", "/abs/path", "trail/", "a//b", "a/./b", "a\\b", "a\0b", "a\nb"] {
+        assert (try validate_relative_path(bad_rel)) is .Err(.PathTraversal { .. })
+        assert (try join_safe_relative("/root", bad_rel)) is .Err(.PathTraversal { .. })
+    }
+    for bad_fn in ["", ".", "..", "a/b", "a\\b", "x\0y"] {
+        assert (try validate_filename(bad_fn)) is .Err(.PathTraversal { .. })
+    }
+    assert sanitize_namespace("ir4.0.1/mac arm64")? == "ir4.0.1_mac_arm64"
+    assert join_safe_relative("/root", "ab/01.aw2s")? == "/root/ab/01.aw2s"
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        // Fallback resolution: legacy ir* resolves sibling; pf2-* requires exact match.
+        std.sys.Fs.make_dir_all("/roots/ir4.0.1-uuid-aaaa")?
+        let pf_a = "pf2-native-${shader_types.Hash128.from_u64(10).to_hex()}"
+        let pf_b = "pf2-native-${shader_types.Hash128.from_u64(11).to_hex()}"
+        std.sys.Fs.make_dir_all("/roots/$pf_a")?
+        assert resolve_namespace_dir("/roots", "ir4.0.1-999-123")? == .Some("/roots/ir4.0.1-uuid-aaaa")
+        assert resolve_namespace_dir("/roots", pf_a)? == .Some("/roots/$pf_a")
+        assert resolve_namespace_dir("/roots", pf_b)?.is_none()
+
+        // Fallback hit copies exact bytes verbatim to primary.
+        let key = shader_types.Hash128.from_parts(0x2200_0000_0000_0000u64, 5u64)
+        let sh = make_test_shader(key, .NativeDxil, .MacOS, 26u16, 0u16, "fb_fn", false)
+        let raw = encode_aw2s(sh)
+        write_atomic("/bundle/$pf_a/${sharded_rel_path(key, AW2S_EXT)}", raw)?
+        let cfg = shader_types.CacheConfig { disk_dir: .Some("/primary"), memory_limit_bytes: 0 }
+        let cache = ShaderCache.with_fallback(cfg, pf_a, .Some("/bundle/$pf_a"), .Some(pf_a.clone()))?
+        assert cache.load(key)? == .Some(sh)
+        assert cache.memory_bytes() == 0
+        let copied = std.sys.Fs.read("/primary/$pf_a/${sharded_rel_path(key, AW2S_EXT)}")?
+        assert shader_types.slice_eq(copied, raw)
+
+        // Env resolution via std.sys.Env.Test.
+        std.sys.Env.Test.set("PORT_SHADER_CACHE", "/env-cache")
+        std.sys.Env.Test.set("PORT_SHADER_CACHE_MEM_MB", "64")
+        let env_cfg = cache_config_from_env(false)
+        assert env_cfg.disk_dir == .Some("/env-cache")
+        assert env_cfg.memory_limit_bytes == 64u64 << 20
+        std.sys.Env.Test.set("PORT_SHADER_CACHE", "off")
+        assert cache_config_from_env(false).disk_dir.is_none()
+
+        // pso_manifest disk helpers round-trip.
+        let arc_bytes = make_test_archive(16u32)
+        write_atomic("/pso/a0.mtl4a", arc_bytes)?
+        let idx_keys: [pso_manifest.ExpectedCacheKey; 1] = [.Compute { key }]
+        write_archive_index("/pso/a0.mtl4a", idx_keys, false)?
+        let loaded_idx = read_archive_index("/pso/a0.mtl4a")?
+        assert loaded_idx.contains(.Compute { key })
+        assert loaded_idx.has_unkeyed == .Some(false)
+        write_atomic("/pso/manifest/records.p2m", [])?
+        let pm = read_pso_manifest_from_dir("/pso/manifest")?
+        assert pm.clean_tail && pm.entries.is_empty()
+        write_atomic("/pso/smanifest/records.aw2m", [])?
+        assert read_shader_manifest_strict("/pso/smanifest")?.is_empty()
+    }
+}
+
+test "shader selection persistence verification and env loading in MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let mixed_ns = "pf2-mixed-${shader_types.Hash128.from_u64(7).to_hex()}"
+        let other_ns = "pf2-mixed-${shader_types.Hash128.from_u64(8).to_hex()}"
+        let r1 = shader_types.Hash128.from_u64(21)
+        let r2 = shader_types.Hash128.from_u64(22)
+        let sel = shader_types.ShaderSelection { compiler: mixed_ns.clone(), recipes: [r2, r1, r2] }
+
+        save_shader_selection("/sel/approved.txt", sel)?
+        let loaded = load_shader_selection("/sel/approved.txt")?
+        assert loaded.recipes == [r1, r2]
+        assert loaded.encode() == encode_shader_selection(sel)
+        verify_shader_selection(loaded, .PreferNative, mixed_ns)?
+        assert (try verify_shader_selection(loaded, .Native, mixed_ns)) is .Err(.PolicyViolation { .. })
+        assert (try verify_shader_selection(loaded, .Msc, mixed_ns)) is .Err(.PolicyViolation { .. })
+        assert (try verify_shader_selection(loaded, .PreferNative, other_ns)) is .Err(.PolicyViolation { .. })
+
+        let bad_sel = shader_types.ShaderSelection {
+            compiler: "pf2-native-${shader_types.Hash128.from_u64(7).to_hex()}"
+            recipes: []
+        }
+        assert (try save_shader_selection("/sel/bad.txt", bad_sel)) is .Err(.InvalidNamespace { .. })
+
+        // Env loading.
+        assert load_shader_selection_from_env(.PreferNative, mixed_ns)?.is_none()
+        std.sys.Env.Test.set(ENV_SHADER_SELECTION, "/sel/approved.txt")
+        assert load_shader_selection_from_env(.PreferNative, mixed_ns)? == .Some(loaded)
+        assert (try load_shader_selection_from_env(.Native, mixed_ns)) is .Err(.PolicyViolation { .. })
+        std.sys.Env.Test.set(ENV_SHADER_SELECTION, "")
+        assert (try load_shader_selection_from_env(.PreferNative, mixed_ns)) is .Err(.InvalidFormat { .. })
+    }
+}
+
+test "precompile index lookup verification traversal rejection and discovery in MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let root = "/app/Resources/ShaderCache"
+        let ns = "pf2-native-${shader_types.Hash128.from_u64(3).to_hex()}"
+        let k1 = shader_types.Hash128.from_parts(0x4400_0000_0000_0000u64, 1u64)
+        let k_missing = shader_types.Hash128.from_parts(0x5500_0000_0000_0000u64, 2u64)
+        let sh = make_test_shader(k1, .NativeDxil, .MacOS, 26u16, 0u16, "main_cs", false)
+        let sh_bytes = encode_aw2s(sh)
+        let sh_rel = "$ns/${sharded_rel_path(k1, AW2S_EXT)}"
+        write_atomic("$root/$sh_rel", sh_bytes)?
+
+        let util_bytes = make_test_mtlb(.MacOS, 26u16, 0u16, "util_entry", 2u8)
+        write_atomic("$root/utilities.metallib", util_bytes)?
+
+        let arc_bytes = make_test_archive(64u32)
+        write_atomic("$root/pipelines.metallib", arc_bytes)?
+
+        write_atomic("$root/pso/pso_manifest/records.p2m", [])?
+
+        let bundle = pso_manifest.PrecompiledBundle {
+            root: root.clone()
+            ns: ns.clone()
+            gpu_family: 1009u32
+            moltenvk: false
+            requests: 0
+            recipes: 0
+        }
+        let entries: [PrecompileEntry; 4] = [
+            PrecompileEntry {
+                hash: shader_types.hash128(sh_bytes)
+                size_bytes: sh_bytes.len()
+                rel_path: sh_rel.clone()
+                producer: .Some(.NativeDxil)
+                shader_key: .Some(k1)
+            },
+            PrecompileEntry {
+                hash: shader_types.hash128(util_bytes)
+                size_bytes: util_bytes.len()
+                rel_path: "utilities.metallib"
+                producer: .None
+                shader_key: .None
+            },
+            PrecompileEntry {
+                hash: compute_archive_chunk_digest(arc_bytes)
+                size_bytes: arc_bytes.len()
+                rel_path: "pipelines.metallib"
+                producer: .None
+                shader_key: .None
+            },
+            PrecompileEntry {
+                hash: shader_types.hash128([])
+                size_bytes: 0
+                rel_path: "pso/pso_manifest/records.p2m"
+                producer: .None
+                shader_key: .None
+            },
+        ]
+        let idx = PrecompileIndex.new(
+            .V2,
+            bundle,
+            "27.0.0",
+            shader_types.hash128(b"name = \"test\"\n"),
+            .Native,
+            .MacOS,
+            entries,
+        )?
+        let saved_hash = idx.save()?
+        let loaded = PrecompileIndex.load(root)?
+        assert loaded.inventory_hash == saved_hash
+        assert loaded == idx
+
+        // Verify all indexed files and lookup by key.
+        let verified = loaded.verify_files(.Some(.MacOS))?
+        assert verified.verified_files == 4
+        assert verified.producer_counts == [ProducerCount { producer: .NativeDxil, count: 1 }]
+        assert (try loaded.verify_files(.Some(.Ios))) is .Err(.PolicyViolation { .. })
+
+        assert lookup_by_key(loaded, k_missing).is_none()
+        assert lookup_by_key(loaded, k1) is .Some(e) && e.rel_path == sh_rel
+        assert load_by_key(loaded, k1, true)? == .Some(sh.clone())
+        assert loaded.lookup_path("utilities.metallib")?.is_some()
+        assert (try loaded.lookup_path("../escape")).is_err()
+
+        // Inspect metallib file and reject path traversal / wrong platform.
+        let exports = inspect_metallib_file(root, "utilities.metallib", .MacOS, [27u16, 0u16, 0u16])?
+        assert exports.len() == 1 && exports[0].name == "util_entry"
+        assert (try inspect_metallib_file(root, "../utilities.metallib", .MacOS, [27u16, 0u16, 0u16])) is .Err(.PathTraversal { .. })
+        assert (try inspect_metallib_file(root, "utilities.metallib", .MacOS, [25u16, 0u16, 0u16])) is .Err(.InvalidLibrary { .. })
+
+        // Reject tampered shader bytes and producer mismatch in index.
+        let bad_bytes = sh_bytes.clone()
+        bad_bytes[bad_bytes.len() - 1] = bad_bytes[bad_bytes.len() - 1] ^ 1u8
+        write_atomic("$root/$sh_rel", bad_bytes)?
+        assert (try load_by_key(loaded, k1, true)) is .Err(.Corrupt { .. })
+        write_atomic("$root/$sh_rel", sh_bytes)?
+
+        let wrong_prod_text = loaded.encode().replace("\tnative-dxil\n", "\tnative-dxbc\n")
+        let wrong_prod_idx = PrecompileIndex.parse(root, wrong_prod_text)?
+        assert (try load_by_key(wrong_prod_idx, k1, true)) is .Err(.ProducerMismatch { .. })
+
+        // Reject invalid MTLB inside a v2 indexed shader.
+        let bad_mtlb_sh = shader_types.CompiledShader {
+            producer: .NativeDxil
+            native_bindings: .None
+            metallib: std.bytes.of_str("MTLB_too_short")
+            function_name: "main_cs"
+            stage: .Compute
+            reflection: sh.reflection.clone()
+            key: k1
+        }
+        let bad_mtlb_bytes = encode_aw2s(bad_mtlb_sh)
+        write_atomic("$root/$sh_rel", bad_mtlb_bytes)?
+        let bad_mtlb_idx = PrecompileIndex.new(
+            .V2,
+            loaded.bundle,
+            "27.0.0",
+            loaded.game_toml_hash,
+            .Native,
+            .MacOS,
+            [PrecompileEntry {
+                hash: shader_types.hash128(bad_mtlb_bytes)
+                size_bytes: bad_mtlb_bytes.len()
+                rel_path: sh_rel.clone()
+                producer: .Some(.NativeDxil)
+                shader_key: .Some(k1)
+            }],
+        )?
+        assert (try load_by_key(bad_mtlb_idx, k1, true)) is .Err(.InvalidLibrary { .. })
+        write_atomic("$root/$sh_rel", sh_bytes)?
+
+        // Reject path traversal, self-reference, duplicate path, and missing producer in precompiled.tsv.
+        let hdr = "${pso_manifest.PRECOMPILED_V2}\t$ns\t27.0.0\t1009\tfalse\t0\t0\t${shader_types.Hash128.zero().to_hex()}\tnative\tmacos\n"
+        let z = shader_types.Hash128.zero().to_hex()
+        for bad_row in [
+            "$z\t4\t../secret.metallib\n",
+            "$z\t4\tsub/../secret.metallib\n",
+            "$z\t4\t/etc/passwd\n",
+            "$z\t4\ta\\b.metallib\n",
+            "$z\t4\tprecompiled.tsv\n",
+            "$z\t4\tutilities.metallib\n$z\t4\tutilities.metallib\n",
+            "$z\t4\t$sh_rel\n",
+        ] {
+            assert (try PrecompileIndex.parse(root, "$hdr$bad_row")).is_err()
+        }
+
+        // Discovery across indexed, loose, malformed, and env-configured roots.
+        let loose_ns = "pf2-native-${shader_types.Hash128.from_u64(99).to_hex()}"
+        std.sys.Fs.make_dir_all("/loose/$loose_ns")?
+        std.sys.Fs.make_dir_all("/loose/ir4.0.1-legacy")?
+        write_atomic_text("/broken/precompiled.tsv", "garbage-header\n")?
+
+        let found = discover_precompiled([root.clone(), "/missing", "/loose", "/broken"])
+        assert found.len() == 4
+        assert found[0].has_index && found[0].ns == ns && found[0].entry_count == 4 && found[0].error.is_none()
+        assert !found[1].has_index && found[1].ns == "ir4.0.1-legacy" && found[1].policy == .Msc
+        assert !found[2].has_index && found[2].ns == loose_ns && found[2].policy == .Native
+        assert found[3].has_index && found[3].error.is_some()
+
+        std.sys.Env.Test.set("PORT_SHADER_CACHE_FALLBACK", root)
+        let env_found = discover_precompiled_from_env(shader_types.CacheConfig.memory_only(), .None)
+        assert env_found.len() == 1 && env_found[0].ns == ns
+        std.sys.Env.Test.set("PORT_SHADER_CACHE_FALLBACK", "off")
+        assert discover_precompiled_from_env(shader_types.CacheConfig.memory_only(), .None).is_empty()
+
+        // V1 index parse & verify (legacy ir* MSC namespace, no producer column).
+        let v1_root = "/legacy/ShaderCache"
+        let v1_ns = "ir4.0.1-uuid-deadbeef"
+        let v1_sh = make_test_shader(k1, .Msc, .MacOS, 26u16, 0u16, "legacy_cs", false)
+        let v1_bytes = encode_aw2s(v1_sh)
+        let v1_rel = "$v1_ns/${sharded_rel_path(k1, AW2S_EXT)}"
+        write_atomic("$v1_root/$v1_rel", v1_bytes)?
+        let v1_text = "${pso_manifest.PRECOMPILED_V1}\t$v1_ns\t27.0.0\t1009\tfalse\t0\t0\t${shader_types.Hash128.zero().to_hex()}\n${shader_types.hash128(v1_bytes).to_hex()}\t${v1_bytes.len()}\t$v1_rel\n"
+        let v1_idx = PrecompileIndex.parse(v1_root, v1_text)?
+        assert v1_idx.version == .V1 && v1_idx.policy == .Msc && v1_idx.platform == .MacOS
+        assert v1_idx.verify_files(.Some(.MacOS))?.verified_files == 1
+        assert (try PrecompileIndex.parse(v1_root, "${v1_text.trim()}\tmsc\n")).is_err()
+
+        // GPU family and AppleDouble helpers.
+        check_gpu_family(1007u32, 1009u32, false)?
+        assert (try check_gpu_family(1007u32, 1009u32, true)) is .Err(.PolicyViolation { .. })
+        assert (try check_gpu_family(1009u32, 1007u32, false)) is .Err(.PolicyViolation { .. })
+        assert is_apple_double_header([0x00u8, 0x05u8, 0x16u8, 0x07u8, 0x00u8])
+        assert !is_apple_double_header(b"MTLB")
+    }
+}
+
+test "shader cache and precompile index round trip on real TempDir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("shader_cache_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        let cfg = shader_types.CacheConfig {
+            disk_dir: .Some("$base/cache")
+            memory_limit_bytes: 64u64 * 1024u64
+        }
+        let ns = "pf2-native-${shader_types.Hash128.from_u64(55).to_hex()}"
+        let cache = ShaderCache.new(cfg, ns)?
+        let key = shader_types.Hash128.from_parts(0x9900_0000_0000_0000u64, 12u64)
+        let v1 = make_test_shader(key, .NativeDxil, .MacOS, 26u16, 0u16, "rt_v1", false)
+        let v2 = make_test_shader(key, .NativeDxil, .MacOS, 26u16, 0u16, "rt_v2", true)
+        cache.store(v1)?
+        cache.store(v2.clone())?
+        cache.clear_memory()
+        assert cache.load(key)? == .Some(v2.clone())
+        // Confirm atomic rename left exactly one file in the shard dir.
+        let files = std.sys.Fs.list("$base/cache/$ns/99")?
+        assert files.len() == 1
+
+        // Selection and precompiled index round-trip on real disk.
+        let mixed = "pf2-mixed-${shader_types.Hash128.from_u64(56).to_hex()}"
+        let sel = shader_types.ShaderSelection { compiler: mixed, recipes: [key] }
+        save_shader_selection("$base/sel.txt", sel)?
+        assert load_shader_selection("$base/sel.txt")? == sel
+
+        let raw = encode_aw2s(v2)
+        let rel = "$ns/${sharded_rel_path(key, AW2S_EXT)}"
+        write_atomic("$base/bundle/$rel", raw)?
+        let idx = PrecompileIndex.new(
+            .V2,
+            pso_manifest.PrecompiledBundle {
+                root: "$base/bundle"
+                ns: ns.clone()
+                gpu_family: 1009u32
+                moltenvk: false
+                requests: 0
+                recipes: 0
+            },
+            "27.0.0",
+            shader_types.Hash128.zero(),
+            .Native,
+            .MacOS,
+            [PrecompileEntry {
+                hash: shader_types.hash128(raw)
+                size_bytes: raw.len()
+                rel_path: rel
+                producer: .Some(.NativeDxil)
+                shader_key: .Some(key)
+            }],
+        )?
+        let _ = idx.save()?
+        let loaded = PrecompileIndex.load("$base/bundle")?
+        let verified = loaded.verify_files(.Some(.MacOS))?
+        assert verified.verified_files == 1
+        assert load_by_key(loaded, key, true)? == .Some(v2)
+
+        assert cache.clear()? == 1
+    }
+}

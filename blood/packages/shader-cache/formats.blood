@@ -1,0 +1,548 @@
+namespace shader_cache
+
+/// First canonical header line of `db/shader_formats.tsv`.
+pub const SHADER_FORMATS_HEADER_1: str = "# Standardized Shader File Format & Native Metal Conversion Pipeline Database"
+
+/// Second canonical header line (column names) of `db/shader_formats.tsv`.
+pub const SHADER_FORMATS_HEADER_2: str = "# format_code\tfamily\textensions\tmagic_signature\theader_layout\tinner_chunks_or_sections\tnative_metal_pipeline\tstatus"
+
+/// Number of canonical formats in `SHADER_FORMAT_CATALOG`.
+pub const SHADER_FORMAT_COUNT: u64 = 15
+
+priv const SPIRV_MAGIC_LE: u32 = 0x0723_0203u32
+priv const SPIRV_MAGIC_BE: u32 = 0x0302_2307u32
+
+/// Static specification of a standardized shader file format
+/// (mirrors `dxil_metal::formats::ShaderFormatSpec`).
+/// Kept non-`Copy` because it exceeds 64 bytes.
+@derive(Eq, Show)
+pub struct ShaderFormatSpec {
+    pub id: shader_types.ShaderFormatId
+    pub code: str
+    pub family: str
+    pub extensions: str
+    pub magic_signature: str
+    pub header_layout: str
+    pub inner_chunks_or_sections: str
+    pub native_metal_pipeline: str
+    pub status: str
+}
+
+/// Fallback specification returned when a format is unrecognized.
+pub const UNKNOWN_SHADER_FORMAT: ShaderFormatSpec = ShaderFormatSpec {
+    id: .Unknown
+    code: "UNKNOWN"
+    family: "Unrecognized input"
+    extensions: ""
+    magic_signature: ""
+    header_layout: ""
+    inner_chunks_or_sections: ""
+    native_metal_pipeline: "No single-shader conversion"
+    status: "unsupported"
+}
+
+/// All 15 canonical shader formats recognized by the inspector.
+/// Recognition alone does not imply translation support.
+/// Serializes byte-for-byte to `db/shader_formats.tsv` via `format_shader_formats_tsv()`.
+pub const SHADER_FORMAT_CATALOG: [ShaderFormatSpec; 15] = [
+    ShaderFormatSpec {
+        id: .DxbcDxilSm6
+        code: "DXBC_DXIL_SM6"
+        family: "DirectX 12 (SM 6.x containers)"
+        extensions: ".dxil,.cso,.bin,.shader"
+        magic_signature: "44 58 42 43 ('DXBC' @ +0) + 'DXIL' (44 58 49 4C) part"
+        header_layout: "32B DXBC Header: magic[4]='DXBC', md5_digest[16], ver=1.0(u16x2), total_size(u32), part_count(u32), part_offsets[part_count]"
+        inner_chunks_or_sections: "DXIL (24B ProgramHeader + 'BC\\xc0\\xde' LLVM 3.7 bitcode), PSV0 (Pipeline State Validation + resources + wave size), RTS0 (Root Signature), RDAT (DXR Library Runtime Data), SFI0 (Feature Flags), HASH"
+        native_metal_pipeline: "Original DXIL + root signature -> native subset (default) or opt-in MSC -> Metal library. Native translation can emit MSL"
+        status: "msc_or_native_subset"
+    },
+    ShaderFormatSpec {
+        id: .DxilRawBitcode
+        code: "DXIL_RAW_BITCODE"
+        family: "DirectX 12 Bare DXIL"
+        extensions: ".dxil,.bc"
+        magic_signature: "42 43 C0 DE ('BC\\xc0\\xde' @ +0) or 'DXIL' @ +8"
+        header_layout: "24B DxilProgramHeader (ProgramVersion u32, SizeInUint32 u32, 'DXIL'[4], DxilVersion u32, BitcodeOffset u32, BitcodeSize u32) or raw LLVM 3.7 bitcode stream"
+        inner_chunks_or_sections: "MODULE_BLOCK (8), PARAMATTR_BLOCK (9), TYPE_BLOCK (17), FUNCTION_BLOCK (12), VALUE_SYMTAB (14), METADATA_BLOCK (15: dx.entryPoints, dx.resources, dx.shaderModel)"
+        native_metal_pipeline: "A DXIL program with its header can be wrapped in DXBC. Headerless LLVM bitcode is inspection only"
+        status: "requires_program_header"
+    },
+    ShaderFormatSpec {
+        id: .DxbcFxcSm4_5
+        code: "DXBC_FXC_SM4_5"
+        family: "DirectX 10/11 (SM 4.0-5.1)"
+        extensions: ".dxbc,.cso,.fxo,.vso,.pso,.csh"
+        magic_signature: "44 58 42 43 ('DXBC' @ +0) + 'SHEX' (53 48 45 58) or 'SHDR' (53 48 44 52) part"
+        header_layout: "32B DXBC Header + SHEX/SHDR token stream (VersionToken u32 = kind<<16 | major<<4 | minor, LengthInDwords u32, D3D10_SB_OPCODE_* tokens)"
+        inner_chunks_or_sections: "SHEX/SHDR (SM4/5 Opcode Stream), ISGN (Input Signature), OSGN (Output Signature), PCSG (Patch Constant Signature), RDEF (Resource Definitions), STAT"
+        native_metal_pipeline: "Original SHDR/SHEX -> native subset (default) or opt-in DXILConv and MSC -> Metal library"
+        status: "msc_or_native_subset"
+    },
+    ShaderFormatSpec {
+        id: .D3dTokensSm1_3
+        code: "D3D_TOKENS_SM1_3"
+        family: "Direct3D 8/9 (SM 1-3)"
+        extensions: ".vso,.pso,.bin"
+        magic_signature: "LE version DWORD 0xfffeMMmm (vertex) or 0xffffMMmm (pixel)"
+        header_layout: "Version, instruction and operand DWORDs, END"
+        inner_chunks_or_sections: "One original vertex or pixel function"
+        native_metal_pipeline: "native_sm13 -> MSL with stage-local bindings -> Metal tools"
+        status: "native_subset"
+    },
+    ShaderFormatSpec {
+        id: .DxbcRootSignature
+        code: "DXBC_ROOT_SIGNATURE"
+        family: "DirectX 12 Root Signature"
+        extensions: ".rs,.rts0,.cso"
+        magic_signature: "44 58 42 43 ('DXBC' @ +0) + 'RTS0' (52 54 53 30) part only"
+        header_layout: "32B DXBC Header + RTS0 part (Version u32=1|2, NumParameters u32, RootParametersOffset u32, NumStaticSamplers u32, StaticSamplersOffset u32, Flags u32)"
+        inner_chunks_or_sections: "RTS0 (DescriptorTable / RootConstants / RootCBV / RootSRV / RootUAV + StaticSamplers)"
+        native_metal_pipeline: "Use a serialized signature or bare RTS0 with shader-convert --root-signature"
+        status: "layout_input"
+    },
+    ShaderFormatSpec {
+        id: .VulkanSpirvBinary
+        code: "VULKAN_SPIRV_BINARY"
+        family: "Vulkan / OpenGL / OpenCL (SPIR-V 1.0-1.6)"
+        extensions: ".spv,.spirv"
+        magic_signature: "03 02 23 07 (0x07230203 LE) or 07 23 02 03 (0x03022307 BE) @ +0"
+        header_layout: "20B (5-word) Header: magic=0x07230203, version=0x00MMmm00 (1.0..1.6), generator_magic(tool_id<<16|ver), bound(max_id+1), schema=0"
+        inner_chunks_or_sections: "Word-stream instructions (wc=w>>16, op=w&0xFFFF): OpCapability(17), OpExtInstImport(11), OpMemoryModel(14), OpEntryPoint(15), OpExecutionMode(16), OpDecorate(71 DescriptorSet/Binding), OpFunction(54)..OpFunctionEnd(56)"
+        native_metal_pipeline: "Offline SPIR-V -> Naga -> MSL and direct bindings -> Metal tools"
+        status: "naga_subset"
+    },
+    ShaderFormatSpec {
+        id: .BinrfxBundle
+        code: "NORTHLIGHT_BINRFX"
+        family: "Remedy Northlight Engine Bundle"
+        extensions: ".binrfx"
+        magic_signature: "06 00 00 00 or 07 00 00 00 (version 6/7 u32 LE) + 6 stage slots"
+        header_layout: "Northlight RFX v6/v7 Header: version(u32), 6 stage presence flags (VS,PS,GS,HS,DS,CS), constant buffers, SRVs, UAVs, samplers, permutation table"
+        inner_chunks_or_sections: "Per-permutation compressed/raw DXBC(DXIL) shader containers + engine reflection tables"
+        native_metal_pipeline: "Extract individual shader containers with the separate asset tools first"
+        status: "container_only"
+    },
+    ShaderFormatSpec {
+        id: .WgslSource
+        code: "WGSL_SOURCE"
+        family: "WebGPU Shading Language"
+        extensions: ".wgsl"
+        magic_signature: "UTF-8 text ('@vertex', '@fragment', '@compute', '@workgroup_size', '@group(')"
+        header_layout: "UTF-8 WGSL source module"
+        inner_chunks_or_sections: "struct declarations, @group(G) @binding(B) var<uniform|storage>, @vertex/@fragment/@compute fn entry points"
+        native_metal_pipeline: "WGSL -> Naga -> MSL and direct bindings -> Metal tools"
+        status: "naga_subset"
+    },
+    ShaderFormatSpec {
+        id: .HlslSource
+        code: "HLSL_SOURCE"
+        family: "DirectX HLSL Source"
+        extensions: ".hlsl,.fx,.hlsli,.ush,.usf"
+        magic_signature: "UTF-8 text ('cbuffer', 'StructuredBuffer', 'SV_Position', 'SV_Target', '[numthreads(')"
+        header_layout: "UTF-8 HLSL source file"
+        inner_chunks_or_sections: "Constant buffers (b#), textures/buffers (t#), UAVs (u#), samplers (s#), shader stage entry functions"
+        native_metal_pipeline: "Compile with a separate HLSL compiler first, then supply original DXIL or DXBC"
+        status: "inspect_only"
+    },
+    ShaderFormatSpec {
+        id: .GlslSource
+        code: "GLSL_SOURCE"
+        family: "Vulkan / OpenGL GLSL Source"
+        extensions: ".glsl,.vert,.frag,.comp,.geom,.tesc,.tese"
+        magic_signature: "UTF-8 text ('#version 450', 'layout(set =', 'layout(binding =', 'gl_Position')"
+        header_layout: "UTF-8 GLSL source file"
+        inner_chunks_or_sections: "#version directive, layout(set, binding) uniforms/buffers, void main()"
+        native_metal_pipeline: "Vulkan-style GLSL (default) or desktop GL stage (--compiler opengl) -> Naga -> MSL and explicit bindings -> Metal tools"
+        status: "naga_subset"
+    },
+    ShaderFormatSpec {
+        id: .MetalMslSource
+        code: "METAL_MSL_SOURCE"
+        family: "Apple Metal Shading Language Source"
+        extensions: ".metal,.msl"
+        magic_signature: "UTF-8 text ('#include <metal_stdlib>', 'using namespace metal;', 'kernel void', 'vertex ', 'fragment ')"
+        header_layout: "UTF-8 Metal C++14/C++17 shading language source"
+        inner_chunks_or_sections: "stage_in structs, [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] bindings, vertex/fragment/kernel functions"
+        native_metal_pipeline: "Self-contained MSL -> Apple metal and metallib for the selected SDK"
+        status: "native_direct"
+    },
+    ShaderFormatSpec {
+        id: .MetalAirBitcode
+        code: "METAL_AIR_BITCODE"
+        family: "Apple Metal LLVM AIR Bitcode"
+        extensions: ".air"
+        magic_signature: "DE C0 17 0B (LLVM bitcode wrapper) or 42 43 C0 DE ('BC\\xc0\\xde')"
+        header_layout: "20B LLVM Bitcode Wrapper (Magic=0x0B17C0DE, Version=0, Offset, Size, CPUType) + AIR bitcode stream"
+        inner_chunks_or_sections: "air.vertex / air.fragment / air.kernel metadata + Apple GPU LLVM IR"
+        native_metal_pipeline: "Link compatible AIR separately with Apple's metallib tool"
+        status: "inspect_only"
+    },
+    ShaderFormatSpec {
+        id: .MetalMetallib
+        code: "METAL_METALLIB"
+        family: "Apple Compiled Metal Library"
+        extensions: ".metallib"
+        magic_signature: "4D 54 4C 42 ('MTLB' @ +0)"
+        header_layout: "MTLB container header: magic[4]='MTLB', platform/version tags, file size, function list offset, bitcode payload offset"
+        inner_chunks_or_sections: "NAME (entry function names), MDSZ, TYPE, HASH, Embedded AIR bitcode / GPU machine code"
+        native_metal_pipeline: "Inspect public functions or copy existing library bytes. No conversion or resource reflection"
+        status: "compiled_input"
+    },
+    ShaderFormatSpec {
+        id: .TranslatorAw2sCache
+        code: "TRANSLATOR_AW2S_CACHE"
+        family: "Translator Pre-Compiled Metal Cache Entry"
+        extensions: ".aw2s"
+        magic_signature: "AW2SHC followed by a two-digit version accepted by the runtime cache reader"
+        header_layout: "8B magic + 16B key (u128 LE) + producer (v3+) + stage, entry and reflection + metallib + optional native bindings (v4+) + 16B checksum"
+        inner_chunks_or_sections: "ShaderStage, Metal function_name, ResourceLocations[], FunctionConstants[], StageInfo, reflection JSON, MTLB metallib, optional typed resource accesses"
+        native_metal_pipeline: "Verify and inspect stored reflection, extract the library or preserve the original record"
+        status: "compiled_input"
+    },
+    ShaderFormatSpec {
+        id: .PeEmbeddedContainer
+        code: "PE_EMBEDDED_CONTAINER"
+        family: "Windows PE Executable / DLL with Embedded Shaders"
+        extensions: ".exe,.dll"
+        magic_signature: "4D 5A ('MZ' @ +0) + 'PE\\0\\0' + embedded 'DXBC' (44 58 42 43) or 'SPIR-V' (03 02 23 07) blobs"
+        header_layout: "DOS Header + PE32+ OptionalHeader + Section Table (.text, .rdata, .data) containing embedded shader arrays"
+        inner_chunks_or_sections: "Embedded DXBC(DXIL SM6), DXBC(SHEX/SHDR SM4/5), and/or Vulkan SPIR-V (0x07230203) binary modules"
+        native_metal_pipeline: "Select an embedded DXBC or SPIR-V shader and process it as a single input"
+        status: "embedded_shaders"
+    },
+]
+
+/// Return all 15 canonical `ShaderFormatSpec` entries as an owned `Vec`.
+pub fn shader_format_catalog() -> Vec<ShaderFormatSpec> {
+    let out: Vec<ShaderFormatSpec> = Vec.with_capacity(SHADER_FORMAT_COUNT)
+    for i in 0u64..SHADER_FORMAT_COUNT {
+        out.push(SHADER_FORMAT_CATALOG[i].clone())
+    }
+    out
+}
+
+/// Look up the canonical `ShaderFormatSpec` for `id`, returning `UNKNOWN_SHADER_FORMAT` if absent.
+pub fn format_spec(id: shader_types.ShaderFormatId) -> ShaderFormatSpec {
+    for i in 0u64..SHADER_FORMAT_COUNT {
+        if SHADER_FORMAT_CATALOG[i].id == id {
+            return SHADER_FORMAT_CATALOG[i].clone()
+        }
+    }
+    UNKNOWN_SHADER_FORMAT.clone()
+}
+
+/// Look up a canonical `ShaderFormatSpec` by its exact TSV `format_code`.
+pub fn format_spec_by_code(code: str) -> Option<ShaderFormatSpec> {
+    for i in 0u64..SHADER_FORMAT_COUNT {
+        if SHADER_FORMAT_CATALOG[i].code == code {
+            return .Some(SHADER_FORMAT_CATALOG[i].clone())
+        }
+    }
+    .None
+}
+
+/// Serialize `SHADER_FORMAT_CATALOG` into the canonical `db/shader_formats.tsv` bytes.
+pub fn format_shader_formats_tsv() -> str {
+    let b = std.text.Builder.with_capacity(7000)
+    b.push_str(SHADER_FORMATS_HEADER_1)
+    b.push_byte('\n')
+    b.push_str(SHADER_FORMATS_HEADER_2)
+    b.push_byte('\n')
+    for i in 0u64..SHADER_FORMAT_COUNT {
+        let s = SHADER_FORMAT_CATALOG[i]
+        b.push_str(s.code)
+        b.push_byte('\t')
+        b.push_str(s.family)
+        b.push_byte('\t')
+        b.push_str(s.extensions)
+        b.push_byte('\t')
+        b.push_str(s.magic_signature)
+        b.push_byte('\t')
+        b.push_str(s.header_layout)
+        b.push_byte('\t')
+        b.push_str(s.inner_chunks_or_sections)
+        b.push_byte('\t')
+        b.push_str(s.native_metal_pipeline)
+        b.push_byte('\t')
+        b.push_str(s.status)
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Parse and structurally validate a `db/shader_formats.tsv` document.
+pub fn parse_shader_formats_tsv(text: str) -> Vec<ShaderFormatSpec> fails { CacheError } {
+    let lines = split_lines(text)
+    if lines.len() < 2 || lines[0] != SHADER_FORMATS_HEADER_1 || lines[1] != SHADER_FORMATS_HEADER_2 {
+        fail .InvalidFormat { message: "shader_formats.tsv: invalid canonical 2-line header" }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<ShaderFormatSpec> = Vec.with_capacity(lines.len() - 2)
+    for i in 2u64..lines.len() {
+        let cols = split_tabs(lines[i])
+        if cols.len() != 8 {
+            fail .InvalidFormat {
+                message: "shader_formats.tsv line ${i + 1}: expected 8 columns, got ${cols.len()}"
+            }
+        }
+        let code = cols[0]
+        if code.is_empty() || !seen.insert(code.clone()) {
+            fail .InvalidFormat {
+                message: "shader_formats.tsv line ${i + 1}: empty or duplicate format_code '$code'"
+            }
+        }
+        let id: shader_types.ShaderFormatId = match format_spec_by_code(code) {
+            .Some(spec) => spec.id
+            .None => .Unknown
+        }
+        out.push(ShaderFormatSpec {
+            id
+            code: cols[0].clone()
+            family: cols[1].clone()
+            extensions: cols[2].clone()
+            magic_signature: cols[3].clone()
+            header_layout: cols[4].clone()
+            inner_chunks_or_sections: cols[5].clone()
+            native_metal_pipeline: cols[6].clone()
+            status: cols[7].clone()
+        })
+    }
+    out
+}
+
+/// Atomically write the canonical `db/shader_formats.tsv` catalog to `tsv_path`
+/// and return the number of formats written (`15`).
+pub fn sync_shader_formats_tsv(tsv_path: str) -> u64 needs { std.sys.Fs } fails { CacheError } {
+    write_atomic_text(tsv_path, format_shader_formats_tsv())?
+    SHADER_FORMAT_COUNT
+}
+
+priv fn push_pad_right(mut b: std.text.Builder, text: str, width: u64) {
+    b.push_str(text)
+    if text.len() < width {
+        for _ in 0u64..(width - text.len()) {
+            b.push_byte(' ')
+        }
+    }
+}
+
+/// Format a human-readable catalog table matching `dxil_metal::formats::format_shader_catalog_table`.
+pub fn format_shader_catalog_table() -> str {
+    let b = std.text.Builder.with_capacity(8192)
+    let rule = "================================================================================"
+    b.push_str(rule)
+    b.push_byte('\n')
+    b.push_str("=== Standardized Shader File Formats & Native Metal Conversion Pipelines (")
+    b.push_u64(SHADER_FORMAT_COUNT)
+    b.push_str(") ===\n")
+    b.push_str(rule)
+    b.push_byte('\n')
+    for i in 0u64..SHADER_FORMAT_COUNT {
+        let s = SHADER_FORMAT_CATALOG[i]
+        let num = i + 1
+        b.push_str("  ")
+        if num < 10 { b.push_byte(' ') }
+        b.push_u64(num)
+        b.push_str(". ")
+        push_pad_right(mut b, s.code, 24)
+        b.push_str(" | ")
+        push_pad_right(mut b, s.family, 40)
+        b.push_str(" | Exts: ")
+        b.push_str(s.extensions)
+        b.push_byte('\n')
+        b.push_str("      Magic / Signature : ")
+        b.push_str(s.magic_signature)
+        b.push_byte('\n')
+        b.push_str("      Header Structure  : ")
+        b.push_str(s.header_layout)
+        b.push_byte('\n')
+        b.push_str("      Inner Chunks      : ")
+        b.push_str(s.inner_chunks_or_sections)
+        b.push_byte('\n')
+        b.push_str("      Metal Pipeline    : ")
+        b.push_str(s.native_metal_pipeline)
+        b.push_str(" [")
+        b.push_str(s.status)
+        b.push_str("]\n\n")
+    }
+    b.finish()
+}
+
+priv fn lowercase_extension(path: Option<str>) -> str {
+    let .Some(p) = path else { return "" }
+    let .Some(ext) = std.path.extension_view(p) else { return "" }
+    std.text.ascii_lower_str(ext.to_owned())
+}
+
+priv fn contains_fourcc(bytes: [u8], tag: [u8; 4]) -> bool {
+    if bytes.len() < 4 { return false }
+    let limit = bytes.len() - 3
+    for i in 0u64..limit {
+        if bytes[i] == tag[0]
+            && bytes[i + 1] == tag[1]
+            && bytes[i + 2] == tag[2]
+            && bytes[i + 3] == tag[3]
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_valid_spirv_header(bytes: [u8]) -> bool {
+    if bytes.len() < 20 || (bytes.len() & 3u64) != 0u64 {
+        return false
+    }
+    let w0 = (try port_bytes.read_u32_le(bytes, 0)).ok() ?? 0u32
+    let version: u32 = if w0 == SPIRV_MAGIC_LE {
+        (try port_bytes.read_u32_le(bytes, 4)).ok() ?? 1u32
+    } else if w0 == SPIRV_MAGIC_BE {
+        (try port_bytes.read_u32_be(bytes, 4)).ok() ?? 1u32
+    } else {
+        return false
+    }
+    let schema: u32 = if w0 == SPIRV_MAGIC_LE {
+        (try port_bytes.read_u32_le(bytes, 16)).ok() ?? 1u32
+    } else {
+        (try port_bytes.read_u32_be(bytes, 16)).ok() ?? 1u32
+    }
+    let major = (version >> 16) & 0xFFu32
+    (version & 0xFF00_00FFu32) == 0u32 && major >= 1u32 && schema == 0u32
+}
+
+priv fn utf8_prefix_end(bytes: [u8], max_len: u64) -> u64 {
+    if bytes.len() <= max_len { return bytes.len() }
+    let end = max_len
+    let backed: u64 = 0
+    while end > 0 && backed < 3 && (bytes[end] & 0xC0u8) == 0x80u8 {
+        end -= 1
+        backed += 1
+    }
+    end
+}
+
+/// Auto-detect the `ShaderFormatId` of a raw byte buffer from its magic bytes,
+/// container chunks, and optional file path extension.
+/// Recognition alone does not establish translation support or cache validity.
+pub fn detect_shader_format(path: Option<str>, bytes: [u8]) -> shader_types.ShaderFormatId {
+    let ext = lowercase_extension(path)
+
+    // 1. Translator cache entry (`.aw2s`).
+    if shader_types.entry_version(bytes).is_some()
+        || (bytes.len() >= 6 && shader_types.slice_eq(bytes[0..6], b"AW2SHC"))
+    {
+        return .TranslatorAw2sCache
+    }
+
+    // 2. Compiled Apple Metal Library (`MTLB`).
+    if bytes.len() >= 4 && shader_types.slice_eq(bytes[0..4], b"MTLB") {
+        return .MetalMetallib
+    }
+
+    // 3. DirectX `DXBC` container (`DXIL`, `SHEX`/`SHDR`, or `RTS0`).
+    if dxbc_core.Container.is_container(bytes) {
+        if (try dxbc_core.Container.parse(bytes)) is .Ok(c) {
+            if c.part(dxbc_core.FOURCC_DXIL).is_some() {
+                return .DxbcDxilSm6
+            }
+            if c.part(dxbc_core.FOURCC_SHEX).is_some() || c.part(dxbc_core.FOURCC_SHDR).is_some() {
+                return .DxbcFxcSm4_5
+            }
+            if c.part(dxbc_core.FOURCC_RTS0).is_some() {
+                return .DxbcRootSignature
+            }
+        }
+        return .Unknown
+    }
+
+    // 4. Direct3D 8/9 SM 1-3 token stream.
+    if shader_types.sm13_detect(bytes).is_some() {
+        return .D3dTokensSm1_3
+    }
+
+    // 5. Vulkan / OpenGL / OpenCL SPIR-V binary.
+    if has_valid_spirv_header(bytes) {
+        return .VulkanSpirvBinary
+    }
+
+    // 6. Bare DXIL program header or LLVM bitcode / wrapper.
+    if bytes.len() >= 24
+        && shader_types.slice_eq(bytes[8..12], b"DXIL")
+        && dxbc_core.ProgramInfo.parse(bytes).is_some()
+    {
+        return .DxilRawBitcode
+    }
+    if bytes.len() >= 4
+        && (shader_types.slice_eq(bytes[0..4], [0x42u8, 0x43u8, 0xC0u8, 0xDEu8])
+            || shader_types.slice_eq(bytes[0..4], [0xDEu8, 0xC0u8, 0x17u8, 0x0Bu8]))
+    {
+        if ext == "air" { return .MetalAirBitcode }
+        return .DxilRawBitcode
+    }
+
+    // 7. Windows PE executable / DLL (`MZ`).
+    if bytes.len() >= 64 && shader_types.slice_eq(bytes[0..2], b"MZ") {
+        return .PeEmbeddedContainer
+    }
+
+    // 8. Versioned RFX bundle (`.binrfx`).
+    if ext == "binrfx" {
+        return .BinrfxBundle
+    }
+    if bytes.len() >= 32 {
+        let v = (try port_bytes.read_u32_le(bytes, 0)).ok() ?? 0u32
+        if (v == 6u32 || v == 7u32) && contains_fourcc(bytes, b"DXBC") {
+            return .BinrfxBundle
+        }
+    }
+
+    // 9. Extension fallback.
+    if ext == "wgsl" { return .WgslSource }
+    if ext == "metal" || ext == "msl" { return .MetalMslSource }
+    if ext == "hlsl" || ext == "fx" || ext == "hlsli" || ext == "ush" || ext == "usf" {
+        return .HlslSource
+    }
+    if ext == "glsl"
+        || ext == "vert"
+        || ext == "frag"
+        || ext == "comp"
+        || ext == "geom"
+        || ext == "tesc"
+        || ext == "tese"
+    {
+        return .GlslSource
+    }
+    if ext == "spv" || ext == "spirv" { return .VulkanSpirvBinary }
+    if ext == "dxil" { return .DxbcDxilSm6 }
+    if ext == "dxbc" || ext == "fxo" { return .DxbcFxcSm4_5 }
+    if ext == "rts0" { return .DxbcRootSignature }
+    if ext == "aw2s" { return .TranslatorAw2sCache }
+    if ext == "metallib" { return .MetalMetallib }
+
+    // 10. UTF-8 source heuristics (bounded on a valid UTF-8 boundary).
+    let prefix_len = utf8_prefix_end(bytes, 4096)
+    if (try std.text.from_utf8_slice(bytes[0..prefix_len])) is .Ok(text) {
+        if text.contains("#include <metal_stdlib>") || text.contains("using namespace metal") {
+            return .MetalMslSource
+        }
+        if text.contains("@compute")
+            || text.contains("@vertex")
+            || text.contains("@fragment")
+            || text.contains("@workgroup_size")
+        {
+            return .WgslSource
+        }
+        if text.contains("#version ") && (text.contains("layout(") || text.contains("gl_Position")) {
+            return .GlslSource
+        }
+        if text.contains("SV_Position")
+            || text.contains("SV_Target")
+            || text.contains("[numthreads(")
+            || text.contains("StructuredBuffer<")
+        {
+            return .HlslSource
+        }
+    }
+
+    .Unknown
+}

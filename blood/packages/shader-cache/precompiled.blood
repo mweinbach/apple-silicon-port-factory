@@ -1,0 +1,825 @@
+namespace shader_cache
+
+/// Environment variable selecting an optional `port-shader-selection-v1` approval list.
+pub const ENV_SHADER_SELECTION: str = "PORT_SHADER_SELECTION"
+
+priv const ARCHIVE_CHUNK_BYTES: u64 = 1u64 << 20
+
+// ---- `ShaderSelection` (`port-shader-selection-v1`) persistence & verification ----
+
+/// Parse a `port-shader-selection-v1` document (delegates to `shader_types.ShaderSelection.parse`).
+pub fn parse_shader_selection(text: str) -> shader_types.ShaderSelection fails { CacheError } {
+    try { shader_types.ShaderSelection.parse(text)? } catch {
+        se => fail .InvalidFormat { message: se.message() }
+    }
+}
+
+/// Encode a `ShaderSelection` canonically (sorted, deduplicated `native <32-hex>` lines).
+pub fn encode_shader_selection(sel: shader_types.ShaderSelection) -> str {
+    sel.encode()
+}
+
+/// Load and parse a `port-shader-selection-v1` file via bounded no-follow read.
+pub fn load_shader_selection(path: str) -> shader_types.ShaderSelection needs { std.sys.Fs } fails { CacheError } {
+    let text = read_regular_text(path, MAX_SELECTION_BYTES)?
+    parse_shader_selection(text)?
+}
+
+/// Validate `sel.compiler` is a canonical `pf2-mixed-<32-hex>` namespace and atomically save `sel`.
+pub fn save_shader_selection(
+    path: str,
+    sel: shader_types.ShaderSelection,
+) needs { std.sys.Fs } fails { CacheError } {
+    if shader_types.CompilerPolicy.from_namespace(sel.compiler) != .Some(.PreferNative) {
+        fail .InvalidNamespace {
+            ns: sel.compiler.clone()
+            message: "shader selection requires a canonical pf2-mixed-<32-hex> compiler identity"
+        }
+    }
+    write_atomic_text(path, sel.encode())?
+}
+
+/// Verify that `sel` matches `policy` (`PreferNative`) and exact `compiler_ns`.
+pub fn verify_shader_selection(
+    sel: shader_types.ShaderSelection,
+    policy: shader_types.CompilerPolicy,
+    compiler_ns: str,
+) fails { CacheError } {
+    if policy != .PreferNative {
+        fail .PolicyViolation {
+            message: "PORT_SHADER_SELECTION requires PORT_SHADER_COMPILER=prefer-native"
+        }
+    }
+    if shader_types.CompilerPolicy.from_namespace(sel.compiler) != .Some(.PreferNative) {
+        fail .InvalidNamespace {
+            ns: sel.compiler.clone()
+            message: "missing exact mixed compiler identity in shader selection"
+        }
+    }
+    if sel.compiler != compiler_ns {
+        fail .PolicyViolation {
+            message: "shader selection targets ${sel.compiler}, this compiler is $compiler_ns"
+        }
+    }
+}
+
+/// Load and verify the `ShaderSelection` pointed to by `PORT_SHADER_SELECTION`, if set.
+pub fn load_shader_selection_from_env(
+    policy: shader_types.CompilerPolicy,
+    compiler_ns: str,
+) -> Option<shader_types.ShaderSelection> needs { std.sys.Env, std.sys.Fs } fails { CacheError } {
+    let .Some(file) = std.sys.Env.var(ENV_SHADER_SELECTION) else { return .None }
+    if policy != .PreferNative {
+        fail .PolicyViolation {
+            message: "PORT_SHADER_SELECTION requires PORT_SHADER_COMPILER=prefer-native"
+        }
+    }
+    if file.is_empty() {
+        fail .InvalidFormat { message: "PORT_SHADER_SELECTION path is empty" }
+    }
+    let sel = load_shader_selection(file)?
+    verify_shader_selection(sel, policy, compiler_ns)?
+    .Some(sel)
+}
+
+// ---- `precompiled.tsv` (`PrecompileIndex`) & sealed bundle inspection ----
+
+/// Format version of a `precompiled.tsv` inventory header.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PrecompileIndexVersion {
+    V1
+    V2
+}
+
+/// One indexed file record inside `precompiled.tsv`.
+@derive(Eq, Show)
+pub struct PrecompileEntry {
+    pub hash: shader_types.Hash128
+    pub size_bytes: u64
+    pub rel_path: str
+    /// Recorded producer tag (required for v2 `.aw2s` entries; `.None` for v1 or non-shader files).
+    pub producer: Option<shader_types.ShaderProducer>
+    /// Parsed 128-bit cache key when `rel_path` matches `<ns>/<xx>/<32-lower-hex>.aw2s`.
+    pub shader_key: Option<shader_types.Hash128>
+}
+
+/// Parsed sealed `precompiled.tsv` inventory (mirrors `dxil_metal::precompiled::Bundle` + rows).
+@derive(Eq, Show)
+pub struct PrecompileIndex {
+    pub version: PrecompileIndexVersion
+    pub bundle: pso_manifest.PrecompiledBundle
+    pub minimum_os: str
+    pub game_toml_hash: shader_types.Hash128
+    pub policy: shader_types.CompilerPolicy
+    pub platform: shader_types.ApplePlatform
+    pub entries: Vec<PrecompileEntry>
+    pub inventory_hash: shader_types.Hash128
+}
+
+/// Verification summary returned by `PrecompileIndex.verify_files`.
+@derive(Eq, Show)
+pub struct VerifiedPrecompile {
+    pub index: PrecompileIndex
+    pub producer_counts: Vec<ProducerCount>
+    pub verified_files: u64
+    pub total_bytes: u64
+}
+
+/// Candidate precompiled shader cache discovered under a root directory.
+@derive(Eq, Show)
+pub struct DiscoveredPrecompiled {
+    pub root: str
+    pub has_index: bool
+    pub ns: str
+    pub policy: shader_types.CompilerPolicy
+    pub platform: Option<shader_types.ApplePlatform>
+    pub entry_count: u64
+    pub error: Option<str>
+}
+
+/// True when `bytes` begins with the AppleDouble sidecar magic (`00 05 16 07`).
+pub fn is_apple_double_header(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && shader_types.slice_eq(bytes[0..4], [0x00u8, 0x05u8, 0x16u8, 0x07u8])
+}
+
+/// Compute the 1 MiB chunked `hash128` digest used by `precompiled.tsv` for `pipelines*.metallib`.
+pub fn compute_archive_chunk_digest(bytes: [u8]) -> shader_types.Hash128 {
+    let n = bytes.len()
+    let hashes = std.bytes.Bytes.new()
+    let off: u64 = 0
+    while off < n {
+        let rem = n - off
+        let take = if rem < ARCHIVE_CHUNK_BYTES { rem } else { ARCHIVE_CHUNK_BYTES }
+        let chunk_hash = shader_types.hash128(bytes[off..off + take])
+        chunk_hash.append_le(mut hashes)
+        off += take
+    }
+    shader_types.hash128(hashes.view_of())
+}
+
+/// True when `rel` names a native pipeline archive (`pipelines.metallib` or `pipelines-NNNN.metallib`).
+pub fn is_native_archive_rel(rel: str) -> bool {
+    if rel == pso_manifest.PRECOMPILED_NATIVE_ARCHIVE {
+        return true
+    }
+    if !rel.starts_with("pipelines-") || !rel.ends_with(".metallib") || rel.len() <= 19 {
+        return false
+    }
+    let digits: str = rel[10..rel.len() - 9]
+    let raw: [u8] = digits
+    if raw.len() != 4 { return false }
+    for i in 0u64..4u64 {
+        if !std.text.is_ascii_digit(raw[i]) { return false }
+    }
+    true
+}
+
+/// Verify Apple GPU family compatibility for a precompiled bundle
+/// (mirrors `dxil_metal::precompiled::check_family`).
+pub fn check_gpu_family(target: u32, host: u32, has_archives: bool) fails { CacheError } {
+    if target != 0u32 && (host < target || (has_archives && host != target)) {
+        let req = if has_archives { "binary archives require exactly" } else { "shaders require at least" }
+        let t_num = if target >= 1000u32 { target - 1000u32 } else { target }
+        let h_num = if host >= 1000u32 { host - 1000u32 } else { host }
+        fail .PolicyViolation {
+            message: "precompiled $req Apple$t_num, device selects Apple$h_num"
+        }
+    }
+}
+
+priv fn parse_u64_strict(s: str, label: str) -> u64 fails { CacheError } {
+    let raw: [u8] = s
+    if raw.is_empty() {
+        fail .InvalidFormat { message: "empty $label in precompiled index" }
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw[i]) {
+            fail .InvalidFormat { message: "invalid $label '$s' in precompiled index" }
+        }
+    }
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail .InvalidFormat { message: "invalid $label '$s' in precompiled index" }
+        std.Overflow { .. } => fail .InvalidFormat { message: "$label overflow '$s' in precompiled index" }
+    }
+}
+
+priv fn parse_u32_strict(s: str, label: str) -> u32 fails { CacheError } {
+    let v = parse_u64_strict(s, label)?
+    if v > std.u32.MAX.to_u64() {
+        fail .InvalidFormat { message: "$label overflow '$s' in precompiled index" }
+    }
+    v.to_u32()
+}
+
+priv fn parse_bool_strict(s: str, label: str) -> bool fails { CacheError } {
+    if s == "true" { return true }
+    if s == "false" { return false }
+    fail .InvalidFormat { message: "invalid $label '$s' in precompiled index" }
+}
+
+priv fn extract_shader_key(ns: str, rel: str) -> Option<shader_types.Hash128> {
+    let parts = rel.split("/")
+    if parts.len() != 3 { return .None }
+    if parts[0] != ns || !is_shard_dir_name(parts[1]) { return .None }
+    let leaf = parts[2]
+    if !leaf.ends_with(".aw2s") || leaf.len() != 37 { return .None }
+    let stem: str = leaf[0..32]
+    let .Ok(key) = try shader_types.Hash128.from_hex_lower(stem) else { return .None }
+    if key.shard_prefix() != parts[1] { return .None }
+    .Some(key)
+}
+
+/// Construct a canonical `PrecompileIndex` from validated fields, sorting `entries` by `rel_path`
+/// and computing `inventory_hash` over its encoded representation.
+pub fn PrecompileIndex.new(
+    version: PrecompileIndexVersion,
+    bundle: pso_manifest.PrecompiledBundle,
+    minimum_os: str,
+    game_toml_hash: shader_types.Hash128,
+    policy: shader_types.CompilerPolicy,
+    platform: shader_types.ApplePlatform,
+    entries: [PrecompileEntry],
+) -> PrecompileIndex fails { CacheError } {
+    validate_namespace(bundle.ns)?
+    let _ = try { shader_types.parse_os_version(minimum_os)? } catch {
+        se => fail .InvalidFormat { message: se.message() }
+    }
+    let sorted: Vec<PrecompileEntry> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        validate_relative_path(entries[i].rel_path)?
+        sorted.push(entries[i].clone())
+    }
+    sorted.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+    let idx = PrecompileIndex {
+        version
+        bundle: bundle.clone()
+        minimum_os: minimum_os.clone()
+        game_toml_hash
+        policy
+        platform
+        entries: sorted
+        inventory_hash: shader_types.Hash128.zero()
+    }
+    let encoded = idx.encode()
+    let raw: [u8] = encoded
+    idx.inventory_hash = shader_types.hash128(raw)
+    idx
+}
+
+/// Parse and strictly validate a `precompiled.tsv` document (v1 or v2).
+/// Rejects path traversal (`..`, absolute paths, `\`, `.`, `//`), duplicate paths or keys,
+/// self-references, unknown namespaces/platforms, and missing v2 producer tags.
+pub fn PrecompileIndex.parse(root: str, text: str) -> PrecompileIndex fails { CacheError } {
+    let lines = split_lines(text)
+    if lines.is_empty() {
+        fail .InvalidFormat { message: "empty precompiled shader index" }
+    }
+    let fields = split_tabs(lines[0])
+    let version: PrecompileIndexVersion = .V2
+    let policy: shader_types.CompilerPolicy = .Native
+    let platform: shader_types.ApplePlatform = .MacOS
+    if fields.len() == 8 && fields[0] == pso_manifest.PRECOMPILED_V1 {
+        version = .V1
+        if pso_manifest.namespace_policy(fields[1]) != .Some(.Msc) {
+            fail .InvalidFormat { message: "incompatible v1 precompiled shader namespace '${fields[1]}'" }
+        }
+        policy = .Msc
+        platform = .MacOS
+    } else if fields.len() == 10 && fields[0] == pso_manifest.PRECOMPILED_V2 {
+        version = .V2
+        let parsed_pol = try { shader_types.CompilerPolicy.parse(fields[8])? } catch {
+            se => fail .InvalidFormat { message: se.message() }
+        }
+        if shader_types.CompilerPolicy.from_namespace(fields[1]) != .Some(parsed_pol) {
+            fail .InvalidFormat { message: "v2 precompiled namespace '${fields[1]}' disagrees with policy '${fields[8]}'" }
+        }
+        let .Some(parsed_plat) = apple_platform_from_str(fields[9]) else {
+            fail .InvalidFormat { message: "unknown precompiled platform '${fields[9]}'" }
+        }
+        policy = parsed_pol
+        platform = parsed_plat
+    } else {
+        fail .InvalidFormat { message: "missing or incompatible precompiled shader index header" }
+    }
+    let ns = fields[1].clone()
+    validate_namespace(ns)?
+    let minimum_os = fields[2].clone()
+    let _ = try { shader_types.parse_os_version(minimum_os)? } catch {
+        se => fail .InvalidFormat { message: se.message() }
+    }
+    let gpu_family = parse_u32_strict(fields[3], "gpu_family")?
+    let moltenvk = parse_bool_strict(fields[4], "moltenvk")?
+    let requests = parse_u64_strict(fields[5], "requests")?
+    let recipes = parse_u64_strict(fields[6], "recipes")?
+    let game_toml_hash = try { shader_types.Hash128.from_hex_lower(fields[7])? } catch {
+        se => fail .InvalidFormat { message: "invalid game.toml hash: ${se.message()}" }
+    }
+
+    let seen_paths: Set<str> = Set.new()
+    let seen_keys: Set<shader_types.Hash128> = Set.new()
+    let entries: Vec<PrecompileEntry> = Vec.with_capacity(lines.len() - 1)
+    for i in 1u64..lines.len() {
+        let cols = split_tabs(lines[i])
+        if cols.len() != 3 && cols.len() != 4 {
+            fail .InvalidFormat {
+                message: "precompiled index line ${i + 1}: expected 3 or 4 columns, got ${cols.len()}"
+            }
+        }
+        let hash = try { shader_types.Hash128.from_hex_lower(cols[0])? } catch {
+            se => fail .InvalidFormat { message: "precompiled index line ${i + 1}: ${se.message()}" }
+        }
+        let size_bytes = parse_u64_strict(cols[1], "size")?
+        let rel_path = cols[2].clone()
+        validate_relative_path(rel_path)?
+        if rel_path == pso_manifest.PRECOMPILED_INDEX {
+            fail .InvalidFormat { message: "precompiled index cannot reference itself" }
+        }
+        if !seen_paths.insert(rel_path.clone()) {
+            fail .InvalidFormat { message: "duplicate entry '$rel_path' in precompiled index" }
+        }
+        let shader_key = extract_shader_key(ns, rel_path)
+        if shader_key is .Some(sk) && !seen_keys.insert(sk) {
+            fail .InvalidFormat { message: "duplicate shader key '${sk.to_hex()}' in precompiled index" }
+        }
+        let producer: Option<shader_types.ShaderProducer> = if cols.len() == 4 {
+            if version == .V1 {
+                fail .InvalidFormat { message: "precompiled index line ${i + 1}: v1 index forbids producer column" }
+            }
+            let .Some(p) = shader_producer_from_str(cols[3]) else {
+                fail .InvalidFormat { message: "precompiled index line ${i + 1}: unknown producer '${cols[3]}'" }
+            }
+            .Some(p)
+        } else {
+            .None
+        }
+        if version == .V2 {
+            if shader_key.is_some() && producer.is_none() {
+                fail .InvalidFormat { message: "precompiled index line ${i + 1}: missing producer for '$rel_path'" }
+            }
+            if shader_key.is_none() && producer.is_some() {
+                fail .InvalidFormat { message: "precompiled index line ${i + 1}: unexpected producer for '$rel_path'" }
+            }
+        }
+        entries.push(PrecompileEntry { hash, size_bytes, rel_path, producer, shader_key })
+    }
+
+    let raw_bytes: [u8] = text
+    PrecompileIndex {
+        version
+        bundle: pso_manifest.PrecompiledBundle {
+            root: root.clone()
+            ns
+            gpu_family
+            moltenvk
+            requests
+            recipes
+        }
+        minimum_os
+        game_toml_hash
+        policy
+        platform
+        entries
+        inventory_hash: shader_types.hash128(raw_bytes)
+    }
+}
+
+/// Serialize `idx` into canonical `precompiled.tsv` text (rows sorted by `rel_path`).
+pub fn PrecompileIndex.encode(idx: PrecompileIndex) -> str {
+    let b = std.text.Builder.with_capacity(256 + idx.entries.len() * 112)
+    b.push_str(if idx.version == .V2 { pso_manifest.PRECOMPILED_V2 } else { pso_manifest.PRECOMPILED_V1 })
+    b.push_byte('\t')
+    b.push_str(idx.bundle.ns)
+    b.push_byte('\t')
+    b.push_str(idx.minimum_os)
+    b.push_byte('\t')
+    b.push_u64(idx.bundle.gpu_family.to_u64())
+    b.push_byte('\t')
+    b.push_str(if idx.bundle.moltenvk { "true" } else { "false" })
+    b.push_byte('\t')
+    b.push_u64(idx.bundle.requests)
+    b.push_byte('\t')
+    b.push_u64(idx.bundle.recipes)
+    b.push_byte('\t')
+    b.push_str(idx.game_toml_hash.to_hex())
+    if idx.version == .V2 {
+        b.push_byte('\t')
+        b.push_str(idx.policy.as_str())
+        b.push_byte('\t')
+        b.push_str(idx.platform.as_str())
+    }
+    b.push_byte('\n')
+    let sorted = idx.entries.clone()
+    sorted.sort_by { a, b_ent => std.text.cmp(a.rel_path, b_ent.rel_path) }
+    for i in 0u64..sorted.len() {
+        let e = sorted[i]
+        b.push_str(e.hash.to_hex())
+        b.push_byte('\t')
+        b.push_u64(e.size_bytes)
+        b.push_byte('\t')
+        b.push_str(e.rel_path)
+        if idx.version == .V2 {
+            if e.producer is .Some(p) {
+                b.push_byte('\t')
+                b.push_str(p.as_str())
+            }
+        }
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Load and parse `<root>/precompiled.tsv` via bounded no-follow read.
+pub fn PrecompileIndex.load(root: str) -> PrecompileIndex needs { std.sys.Fs } fails { CacheError } {
+    let path = shader_types.join_path(root, pso_manifest.PRECOMPILED_INDEX)
+    let text = read_regular_text(path, MAX_INDEX_BYTES)?
+    PrecompileIndex.parse(root, text)?
+}
+
+/// Atomically write `<idx.bundle.root>/precompiled.tsv` and return its `hash128` digest.
+pub fn PrecompileIndex.save(idx: PrecompileIndex) -> shader_types.Hash128 needs { std.sys.Fs } fails { CacheError } {
+    let encoded = idx.encode()
+    let raw: [u8] = encoded
+    let path = shader_types.join_path(idx.bundle.root, pso_manifest.PRECOMPILED_INDEX)
+    write_atomic(path, raw)?
+    shader_types.hash128(raw)
+}
+
+/// Look up an indexed `.aw2s` entry by its 128-bit shader cache key.
+pub fn lookup_by_key(idx: PrecompileIndex, key: shader_types.Hash128) -> Option<PrecompileEntry> {
+    for i in 0u64..idx.entries.len() {
+        if idx.entries[i].shader_key == .Some(key) {
+            return .Some(idx.entries[i].clone())
+        }
+    }
+    .None
+}
+
+/// Look up an indexed entry by exact relative path (after rejecting traversal segments).
+pub fn PrecompileIndex.lookup_path(
+    idx: PrecompileIndex,
+    rel_path: str,
+) -> Option<PrecompileEntry> fails { CacheError } {
+    validate_relative_path(rel_path)?
+    for i in 0u64..idx.entries.len() {
+        if idx.entries[i].rel_path == rel_path {
+            return .Some(idx.entries[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn check_sealed_shader_producer(
+    idx: PrecompileIndex,
+    entry: PrecompileEntry,
+    shader: shader_types.CompiledShader,
+    minimum: [u16; 3],
+) fails { CacheError } {
+    if entry.producer is .Some(rec) && shader.producer != rec {
+        fail .ProducerMismatch {
+            key: shader.key
+            expected: rec
+            actual: shader.producer
+            message: "${entry.rel_path}: index records producer ${rec.as_str()}, entry stores ${shader.producer.as_str()}"
+        }
+    }
+    if shader.producer == .Naga && idx.policy != .Msc {
+        match shader.native_bindings {
+            .Some(.OpenGl(_)) => {
+                let meta = try { shader.validate_opengl_artifact()? } catch {
+                    se => fail .Corrupt { path: entry.rel_path.clone(), message: se.message() }
+                }
+                let .Some(build) = meta.build else {
+                    fail .Corrupt { path: entry.rel_path.clone(), message: "missing OpenGL build metadata" }
+                }
+                let target = try { shader_types.parse_target(build.target, .None)? } catch {
+                    se => fail .Corrupt { path: entry.rel_path.clone(), message: se.message() }
+                }
+                if build.ns != idx.bundle.ns
+                    || target.platform != idx.platform
+                    || target.min_os_major != minimum[0]
+                    || target.min_os_minor != minimum[1]
+                {
+                    fail .PolicyViolation {
+                        message: "${entry.rel_path}: naga OpenGL build disagrees with package namespace or deployment"
+                    }
+                }
+                return
+            }
+            .Some(.Raw { tag, .. })
+                if tag == shader_types.BINDING_TAG_VULKAN_V1
+                    || tag == shader_types.BINDING_TAG_VULKAN_V2
+                    || tag == shader_types.BINDING_TAG_VULKAN_PROGRAM_V1 =>
+            {
+                return
+            }
+            _ => {
+                fail .PolicyViolation {
+                    message: "${entry.rel_path}: naga artifact lacks OpenGL or Vulkan metadata"
+                }
+            }
+        }
+    }
+    if !idx.policy.accepts(shader.producer) {
+        fail .PolicyViolation {
+            message: "${entry.rel_path}: producer ${shader.producer.as_str()} is incompatible with ${idx.policy.as_str()}"
+        }
+    }
+    if shader.producer == .NativeSm13 {
+        let build = try { shader.sm13_build()? } catch {
+            se => fail .Corrupt { path: entry.rel_path.clone(), message: se.message() }
+        }
+        if build.ns != idx.bundle.ns
+            || build.target.platform != idx.platform
+            || build.target.min_os_major != minimum[0]
+            || build.target.min_os_minor != minimum[1]
+        {
+            fail .PolicyViolation {
+                message: "${entry.rel_path}: native-sm1-3 build disagrees with package namespace or deployment"
+            }
+        }
+    }
+}
+
+priv fn validate_indexed_mtlb(
+    version: PrecompileIndexVersion,
+    bytes: [u8],
+    platform: shader_types.ApplePlatform,
+    minimum: [u16; 3],
+    rel_path: str,
+) fails { CacheError } {
+    if version == .V2 {
+        if (try shader_types.validate_mtlb_header(bytes, platform, minimum)) is .Err(se) {
+            fail .InvalidLibrary { path: rel_path.clone(), message: "$rel_path: ${se.message()}" }
+        }
+    } else if bytes.len() < 4 || !shader_types.slice_eq(bytes[0..4], b"MTLB") {
+        fail .InvalidLibrary { path: rel_path.clone(), message: "$rel_path: missing Metal library magic" }
+    }
+}
+
+/// Look up `key` in `idx`, load its `.aw2s` file safely (rejecting traversal and symlinks),
+/// verify its byte length, `hash128`, embedded key, checksum, producer, policy, and optionally
+/// its `MTLB` header via `shader_types.validate_mtlb_header`.
+pub fn load_by_key(
+    idx: PrecompileIndex,
+    key: shader_types.Hash128,
+    verify_mtlb: bool,
+) -> Option<shader_types.CompiledShader> needs { std.sys.Fs } fails { CacheError } {
+    let .Some(entry) = lookup_by_key(idx, key) else { return .None }
+    let full_path = join_safe_relative(idx.bundle.root, entry.rel_path)?
+    let bytes = read_regular_bytes(full_path, MAX_CACHE_ENTRY_BYTES)?
+    if bytes.len() != entry.size_bytes {
+        fail .Corrupt {
+            path: full_path
+            message: "${entry.rel_path}: size mismatch (expected ${entry.size_bytes}, found ${bytes.len()})"
+        }
+    }
+    if shader_types.hash128(bytes) != entry.hash {
+        fail .Corrupt {
+            path: full_path
+            message: "${entry.rel_path}: content hash mismatch"
+        }
+    }
+    let shader = try { shader_types.decode_shader_entry(bytes, key)? } catch {
+        se => fail .Corrupt { path: full_path, message: "${entry.rel_path}: ${se.message()}" }
+    }
+    let minimum = try { shader_types.parse_os_version(idx.minimum_os)? } catch {
+        se => fail .InvalidFormat { message: se.message() }
+    }
+    check_sealed_shader_producer(idx, entry, shader, minimum)?
+    if verify_mtlb {
+        validate_indexed_mtlb(idx.version, shader.metallib, idx.platform, minimum, entry.rel_path)?
+    }
+    .Some(shader)
+}
+
+/// Verify every file listed in `idx` against its recorded size, digest, producer,
+/// `MTLB` header (or universal archive header), and `records.p2m` tail integrity.
+pub fn PrecompileIndex.verify_files(
+    idx: PrecompileIndex,
+    expected_platform: Option<shader_types.ApplePlatform>,
+) -> VerifiedPrecompile needs { std.sys.Fs } fails { CacheError } {
+    if expected_platform is .Some(want) && idx.platform != want {
+        fail .PolicyViolation {
+            message: "precompiled index targets ${idx.platform.as_str()}, expected ${want.as_str()}"
+        }
+    }
+    if !is_dir_nofollow(idx.bundle.root) {
+        fail .NotFound {
+            path: idx.bundle.root.clone()
+            message: "precompiled shader root is missing or not a directory: ${idx.bundle.root}"
+        }
+    }
+    let minimum = try { shader_types.parse_os_version(idx.minimum_os)? } catch {
+        se => fail .InvalidFormat { message: se.message() }
+    }
+    let producer_counts: Vec<ProducerCount> = []
+    let total_bytes: u64 = 0
+    for i in 0u64..idx.entries.len() {
+        let entry = idx.entries[i]
+        let full_path = join_safe_relative(idx.bundle.root, entry.rel_path)?
+        let bytes = read_regular_bytes(full_path, MAX_CACHE_ENTRY_BYTES)?
+        if bytes.len() != entry.size_bytes {
+            fail .Corrupt {
+                path: full_path
+                message: "${entry.rel_path}: size mismatch (expected ${entry.size_bytes}, found ${bytes.len()})"
+            }
+        }
+        total_bytes += bytes.len()
+        if is_native_archive_rel(entry.rel_path) {
+            if (try pso_manifest.validate_mtlb_archive_header(bytes, bytes.len())) is .Err(me) {
+                fail .InvalidLibrary { path: full_path, message: "${entry.rel_path}: ${me.message()}" }
+            }
+            if compute_archive_chunk_digest(bytes) != entry.hash {
+                fail .Corrupt { path: full_path, message: "${entry.rel_path}: archive chunk digest mismatch" }
+            }
+            continue
+        }
+        if shader_types.hash128(bytes) != entry.hash {
+            fail .Corrupt { path: full_path, message: "${entry.rel_path}: content hash mismatch" }
+        }
+        if entry.shader_key is .Some(key) {
+            let shader = try { shader_types.decode_shader_entry(bytes, key)? } catch {
+                se => fail .Corrupt { path: full_path, message: "${entry.rel_path}: ${se.message()}" }
+            }
+            check_sealed_shader_producer(idx, entry, shader, minimum)?
+            validate_indexed_mtlb(idx.version, shader.metallib, idx.platform, minimum, entry.rel_path)?
+            increment_producer(mut producer_counts, shader.producer)
+        } else if entry.rel_path == pso_manifest.precompiled_utility_library(false)
+            || entry.rel_path == pso_manifest.precompiled_utility_library(true)
+        {
+            validate_indexed_mtlb(idx.version, bytes, idx.platform, minimum, entry.rel_path)?
+        } else if entry.rel_path == "${pso_manifest.PRECOMPILED_RECIPES}/${pso_manifest.RECORDS_FILE}" {
+            let manifest = pso_manifest.PortablePsoManifest.from_bytes(
+                shader_types.join_path(idx.bundle.root, pso_manifest.PRECOMPILED_RECIPES),
+                bytes,
+            )
+            if !manifest.clean_tail {
+                fail .Corrupt { path: full_path, message: "${entry.rel_path}: incomplete pipeline manifest tail" }
+            }
+        } else if entry.rel_path == "manifest/${pso_manifest.SHADER_MANIFEST_RECORDS_FILE}" {
+            if (try pso_manifest.parse_shader_records_strict(bytes)) is .Err(me) {
+                fail .Corrupt { path: full_path, message: "${entry.rel_path}: ${me.message()}" }
+            }
+        } else if entry.rel_path.starts_with("fxc/") && entry.rel_path.ends_with(".dxil") {
+            if idx.policy == .Native {
+                fail .PolicyViolation {
+                    message: "${entry.rel_path}: DXBC reflection sidecar is forbidden in native policy"
+                }
+            }
+            let c = try { dxbc_core.Container.parse(bytes)? } catch {
+                de => fail .Corrupt { path: full_path, message: "${entry.rel_path}: ${de.message()}" }
+            }
+            if c.part(dxbc_core.FOURCC_DXIL).is_none()
+                || c.program().is_none()
+                || !dxbc_core.verify_checksum(bytes)
+            {
+                fail .Corrupt {
+                    path: full_path
+                    message: "${entry.rel_path}: incompatible or invalid DXBC reflection input"
+                }
+            }
+        }
+    }
+    sort_producer_counts(mut producer_counts)
+    VerifiedPrecompile {
+        index: idx.clone()
+        producer_counts
+        verified_files: idx.entries.len()
+        total_bytes
+    }
+}
+
+/// Safely open a `.metallib` file relative to `root`, validate its `MTLB` header against
+/// `(platform, minimum_os)`, and return its exported public function entries.
+pub fn inspect_metallib_file(
+    root: str,
+    rel_path: str,
+    platform: shader_types.ApplePlatform,
+    minimum_os: [u16; 3],
+) -> Vec<shader_types.MetalEntry> needs { std.sys.Fs } fails { CacheError } {
+    let full_path = join_safe_relative(root, rel_path)?
+    let bytes = read_regular_bytes(full_path, MAX_CACHE_ENTRY_BYTES)?
+    if (try shader_types.validate_mtlb_header(bytes, platform, minimum_os)) is .Err(se) {
+        fail .InvalidLibrary { path: full_path, message: "$rel_path: ${se.message()}" }
+    }
+    try { shader_types.metal_entries(bytes)? } catch {
+        se => fail .InvalidLibrary { path: full_path, message: "$rel_path: ${se.message()}" }
+    }
+}
+
+/// Discover indexed (`precompiled.tsv`) or loose namespace (`pf2-*`, `ir*`) precompiled
+/// shader directories across `roots`. Malformed or symlinked index files are reported
+/// honestly in `error` rather than silently skipped.
+pub fn discover_precompiled(roots: [str]) -> Vec<DiscoveredPrecompiled> needs { std.sys.Fs } {
+    let out: Vec<DiscoveredPrecompiled> = []
+    for ri in 0u64..roots.len() {
+        let root = roots[ri]
+        if root.is_empty() || !is_dir_nofollow(root) { continue }
+        let idx_file = shader_types.join_path(root, pso_manifest.PRECOMPILED_INDEX)
+        match (try std.sys.Fs.lstat(idx_file)) {
+            .Ok(st) if st.kind != .File => {
+                out.push(DiscoveredPrecompiled {
+                    root: root.clone()
+                    has_index: true
+                    ns: ""
+                    policy: .Native
+                    platform: .None
+                    entry_count: 0
+                    error: .Some("precompiled.tsv is not a regular file")
+                })
+                continue
+            }
+            .Ok(_) => {
+                match (try PrecompileIndex.load(root)) {
+                    .Ok(idx) => {
+                        out.push(DiscoveredPrecompiled {
+                            root: root.clone()
+                            has_index: true
+                            ns: idx.bundle.ns
+                            policy: idx.policy
+                            platform: .Some(idx.platform)
+                            entry_count: idx.entries.len()
+                            error: .None
+                        })
+                    }
+                    .Err(e) => {
+                        out.push(DiscoveredPrecompiled {
+                            root: root.clone()
+                            has_index: true
+                            ns: ""
+                            policy: .Native
+                            platform: .None
+                            entry_count: 0
+                            error: .Some(e.message())
+                        })
+                    }
+                }
+                continue
+            }
+            .Err(e) if !(e.kind is .NotFound) => {
+                out.push(DiscoveredPrecompiled {
+                    root: root.clone()
+                    has_index: true
+                    ns: ""
+                    policy: .Native
+                    platform: .None
+                    entry_count: 0
+                    error: .Some(io_to_cache_err(e, idx_file, "stat").message())
+                })
+                continue
+            }
+            .Err(_) => {}
+        }
+        let .Ok(entries) = try std.sys.Fs.list(root) else { continue }
+        let names: Vec<str> = []
+        for i in 0u64..entries.len() {
+            if entries[i].kind == .Dir {
+                names.push(entries[i].name.clone())
+            }
+        }
+        names.sort_by { a, b => std.text.cmp(a, b) }
+        for i in 0u64..names.len() {
+            let name = names[i]
+            let .Some(pol) = pso_manifest.namespace_policy(name) else { continue }
+            out.push(DiscoveredPrecompiled {
+                root: root.clone()
+                has_index: false
+                ns: name.clone()
+                policy: pol
+                platform: .None
+                entry_count: 0
+                error: .None
+            })
+        }
+    }
+    out
+}
+
+/// Build the standard fallback/discovery root list from `config`, optional `exe_dir`,
+/// and `std.sys.Env`, then invoke `discover_precompiled`.
+pub fn discover_precompiled_from_env(
+    config: shader_types.CacheConfig,
+    exe_dir: Option<str>,
+) -> Vec<DiscoveredPrecompiled> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = []
+    if config.disk_dir is .Some(d) && !d.is_empty() {
+        roots.push(d.clone())
+    }
+    let fallback_opt = std.sys.Env.var(pso_manifest.ENV_SHADER_CACHE_FALLBACK)
+    if fallback_opt is .Some(fb) && !fb.is_empty() {
+        if shader_types.is_fallback_disabled(fb) {
+            return discover_precompiled(roots)
+        }
+        roots.push(fb.clone())
+    }
+    if exe_dir is .Some(dir) && !dir.is_empty() {
+        roots.push(shader_types.join_path(dir, "ShaderCache"))
+        if std.path.parent_view(dir) is .Some(parent) && !parent.is_empty() {
+            roots.push(shader_types.join_path(parent.to_owned(), "Resources/ShaderCache"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        roots.push(shader_types.join_path(home, "Library/Caches/port-factory/shaders"))
+    }
+    discover_precompiled(roots)
+}

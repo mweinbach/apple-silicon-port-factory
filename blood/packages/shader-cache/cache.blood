@@ -1,0 +1,993 @@
+namespace shader_cache
+
+/// Kind of on-disk artifact encountered while scanning a Tier-1 shader cache namespace.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CacheEntryKind {
+    Shader
+    Failure
+    Metallib
+}
+
+/// One discovered entry in a `CacheScanReport`.
+@derive(Eq, Show)
+pub struct CacheScanEntry {
+    pub key: Option<shader_types.Hash128>
+    pub kind: CacheEntryKind
+    pub rel_path: str
+    pub size_bytes: u64
+    pub producer: Option<shader_types.ShaderProducer>
+    pub version: Option<u8>
+    pub valid: bool
+    pub error: Option<str>
+}
+
+/// Summary returned by `ShaderCache.scan`.
+@derive(Eq, Show)
+pub struct CacheScanReport {
+    pub ns: str
+    pub shader_entries: u64
+    pub failure_entries: u64
+    pub metallib_entries: u64
+    pub corrupt_entries: u64
+    pub total_bytes: u64
+    pub producer_counts: Vec<ProducerCount>
+    pub entries: Vec<CacheScanEntry>
+}
+
+/// Encode a `CompiledShader` as a `.aw2s` v3/v4 record (delegates to `shader_types.encode_aw2s`).
+pub fn encode_aw2s(shader: shader_types.CompiledShader) -> Vec<u8> {
+    shader_types.encode_aw2s(shader)
+}
+
+/// Decode a standalone `.aw2s` record, checking its embedded key, checksum, and `MTLB` exports.
+pub fn decode_aw2s(bytes: [u8]) -> shader_types.CompiledShader fails { shader_types.ShaderError } {
+    shader_types.decode_aw2s(bytes)?
+}
+
+/// Inspect a standalone `.aw2s` record without retaining its metallib payload.
+pub fn inspect_aw2s(bytes: [u8]) -> (shader_types.CachedShaderInfo, Vec<shader_types.MetalEntry>) fails { shader_types.ShaderError } {
+    shader_types.inspect_aw2s(bytes)?
+}
+
+/// Encode a `.aw2e` v3 negative-cache failure entry (delegates to `shader_types.encode_failure_entry`).
+pub fn encode_aw2e(key: shader_types.Hash128, err: shader_types.ShaderError) -> Vec<u8> {
+    shader_types.encode_failure_entry(key, err)
+}
+
+/// Decode and verify a `.aw2e` v3 negative-cache failure entry against `key`.
+pub fn decode_aw2e(bytes: [u8], key: shader_types.Hash128) -> shader_types.ShaderError fails { shader_types.ShaderError } {
+    shader_types.decode_failure_entry(bytes, key)?
+}
+
+/// True when `err` is a pure deterministic compilation failure safe to negative-cache.
+pub fn is_deterministic_error(err: shader_types.ShaderError) -> bool {
+    err is .Convert { .. } | .InvalidInput { .. } | .Unsupported { .. } | .StageMismatch { .. }
+}
+
+/// Resolve `shader_types.CacheConfig` from the injected `std.sys.Env` effect.
+pub fn cache_config_from_env(is_ios: bool) -> shader_types.CacheConfig needs { std.sys.Env } {
+    shader_types.CacheConfig.resolve_env(
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE),
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE_LEGACY),
+        std.sys.Env.var(shader_types.ENV_TRANSLATOR_HOME),
+        std.sys.Env.var(shader_types.ENV_DRIVE_C_LEGACY),
+        std.sys.Env.var("HOME"),
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE_MEM_MB),
+        is_ios,
+    )
+}
+
+/// Sanitize a raw converter fingerprint for use as a cache namespace directory name
+/// (`/` and `' '` become `_`), then verify it cannot traverse directories.
+pub fn sanitize_namespace(fingerprint: str) -> str fails { CacheError } {
+    let s1 = std.text.replace_ascii_byte(fingerprint, '/', '_')
+    let s2 = std.text.replace_ascii_byte(s1, ' ', '_')
+    validate_namespace(s2)?
+    s2
+}
+
+priv fn find_first_dir_with_prefix(root: str, prefix: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return .None }
+    let matches: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.name.starts_with(prefix) && ent.kind == .Dir {
+            matches.push(ent.name.clone())
+        }
+    }
+    if matches.is_empty() { return .None }
+    matches.sort_by { a, b => std.text.cmp(a, b) }
+    .Some(shader_types.join_path(root, matches[0]))
+}
+
+/// Resolve an existing compiler namespace subdirectory under `root`.
+/// `pf2-*` namespaces bind producer, ABI, and toolchain and therefore require an exact match;
+/// legacy `ir*` namespaces may fall back to a sibling sharing the version prefix.
+pub fn resolve_namespace_dir(root: str, ns: str) -> Option<str> needs { std.sys.Fs } fails { CacheError } {
+    validate_namespace(ns)?
+    let exact = shader_types.join_path(root, ns)
+    if is_dir_nofollow(exact) {
+        return .Some(exact)
+    }
+    if ns.starts_with("pf2-") {
+        return .None
+    }
+    let prefixes: Vec<str> = []
+    if (try std.text.rfind(ns, "-")) is .Ok(last_dash) && last_dash > 0 {
+        let p: str = ns[0..last_dash]
+        prefixes.push("$p-")
+    }
+    if ns.starts_with("ir") {
+        if (try ns.find("-")) is .Ok(first_dash) && first_dash > 0 {
+            let p: str = ns[0..first_dash]
+            let ver_dash = "$p-"
+            let dup = false
+            for i in 0u64..prefixes.len() {
+                if prefixes[i] == ver_dash { dup = true }
+            }
+            if !dup { prefixes.push(ver_dash) }
+        }
+    }
+    for i in 0u64..prefixes.len() {
+        if find_first_dir_with_prefix(root, prefixes[i]) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Relative sharded filename for `key` and extension (`<xx>/<32-lower-hex>.<ext>`).
+pub fn sharded_rel_path(key: shader_types.Hash128, ext: str) -> str {
+    "${key.shard_prefix()}/${key.to_hex()}.$ext"
+}
+
+/// Tier-1 compiler-specific memory + disk shader cache (`.aw2s`, `.aw2e`, `.metallib`).
+/// All disk operations declare `needs { std.sys.Fs }` for direct `MemFs` / `SystemFs` use.
+///
+/// Sealed caches are strictly read-only, never delete corrupt files, and enforce
+/// `policy` and producer preservation. Writable caches also refuse to silently swap
+/// a valid entry's recorded `ShaderProducer` on `store` (call `remove` explicitly or
+/// `set_preserve_producer(false)` to change producer in a non-sealed cache).
+pub struct ShaderCache {
+    priv config: shader_types.CacheConfig
+    priv ns: str
+    priv fallback_dir: Option<str>
+    priv fallback_ns: Option<str>
+    priv expected_policy: Option<shader_types.CompilerPolicy>
+    priv sealed: bool
+    priv preserve_producer: bool
+    priv remove_corrupt: bool
+    priv copy_on_fallback_hit: bool
+    priv memory: Map<shader_types.Hash128, shader_types.CompiledShader>
+    priv memory_bytes: u64
+    priv failed: Map<shader_types.Hash128, shader_types.ShaderError>
+    priv counters: shader_types.ShaderPipelineStats
+}
+
+/// Open a writable Tier-1 `ShaderCache` for `ns`. Rejects unsafe/traversal namespaces.
+pub fn ShaderCache.new(config: shader_types.CacheConfig, ns: str) -> ShaderCache fails { CacheError } {
+    validate_namespace(ns)?
+    ShaderCache {
+        config: config.clone()
+        ns: ns.clone()
+        fallback_dir: .None
+        fallback_ns: .None
+        expected_policy: .None
+        sealed: false
+        preserve_producer: true
+        remove_corrupt: false
+        copy_on_fallback_hit: true
+        memory: Map.new()
+        memory_bytes: 0
+        failed: Map.new()
+        counters: shader_types.ShaderPipelineStats.zero()
+    }
+}
+
+/// Open a writable Tier-1 `ShaderCache` with an optional read-only fallback namespace directory.
+pub fn ShaderCache.with_fallback(
+    config: shader_types.CacheConfig,
+    ns: str,
+    fallback_dir: Option<str>,
+    fallback_ns: Option<str>,
+) -> ShaderCache fails { CacheError } {
+    if fallback_ns is .Some(fns) {
+        validate_namespace(fns)?
+    }
+    let cache = ShaderCache.new(config, ns)?
+    cache.fallback_dir = fallback_dir.clone()
+    cache.fallback_ns = fallback_ns.clone()
+    cache
+}
+
+/// Open a strictly read-only, sealed Tier-1 `ShaderCache` enforcing `policy` and producer checks.
+pub fn ShaderCache.open_sealed(
+    config: shader_types.CacheConfig,
+    ns: str,
+    policy: shader_types.CompilerPolicy,
+) -> ShaderCache fails { CacheError } {
+    validate_namespace(ns)?
+    if pso_manifest.namespace_policy(ns) is .Some(ns_pol) && ns_pol != policy {
+        fail .PolicyViolation {
+            message: "namespace '$ns' has policy ${ns_pol.as_str()}, expected ${policy.as_str()}"
+        }
+    }
+    ShaderCache {
+        config: config.clone()
+        ns: ns.clone()
+        fallback_dir: .None
+        fallback_ns: .None
+        expected_policy: .Some(policy)
+        sealed: true
+        preserve_producer: true
+        remove_corrupt: false
+        copy_on_fallback_hit: false
+        memory: Map.new()
+        memory_bytes: 0
+        failed: Map.new()
+        counters: shader_types.ShaderPipelineStats.zero()
+    }
+}
+
+pub fn ShaderCache.config(c: ShaderCache) -> shader_types.CacheConfig {
+    c.config.clone()
+}
+
+pub fn ShaderCache.namespace_name(c: ShaderCache) -> str {
+    c.ns.clone()
+}
+
+pub fn ShaderCache.fallback_dir(c: ShaderCache) -> Option<str> {
+    c.fallback_dir.clone()
+}
+
+pub fn ShaderCache.fallback_namespace(c: ShaderCache) -> Option<str> {
+    c.fallback_ns.clone()
+}
+
+pub fn ShaderCache.is_sealed(c: ShaderCache) -> bool {
+    c.sealed
+}
+
+pub fn ShaderCache.policy(c: ShaderCache) -> Option<shader_types.CompilerPolicy> {
+    c.expected_policy
+}
+
+pub fn ShaderCache.memory_bytes(c: ShaderCache) -> u64 {
+    c.memory_bytes
+}
+
+pub fn ShaderCache.stats(c: ShaderCache) -> shader_types.ShaderPipelineStats {
+    c.counters.clone()
+}
+
+/// Attach or clear an expected `CompilerPolicy` (ignored if already sealed).
+pub fn ShaderCache.set_policy(mut c: ShaderCache, policy: Option<shader_types.CompilerPolicy>) fails { CacheError } {
+    if c.sealed {
+        fail .Sealed { message: "cannot change policy on a sealed shader cache" }
+    }
+    c.expected_policy = policy
+}
+
+/// Control whether `load` unlinks corrupt primary-disk entries (never active on sealed caches).
+pub fn ShaderCache.set_remove_corrupt(mut c: ShaderCache, enabled: bool) fails { CacheError } {
+    if c.sealed && enabled {
+        fail .Sealed { message: "cannot enable corrupt-entry deletion on a sealed shader cache" }
+    }
+    c.remove_corrupt = enabled
+}
+
+/// Control whether `store` forbids replacing a valid entry with a different `ShaderProducer`
+/// (always enforced on sealed caches).
+pub fn ShaderCache.set_preserve_producer(mut c: ShaderCache, enabled: bool) fails { CacheError } {
+    if c.sealed && !enabled {
+        fail .Sealed { message: "cannot disable producer preservation on a sealed shader cache" }
+    }
+    c.preserve_producer = enabled
+}
+
+/// Root directory for this cache's active namespace (`<disk_dir>/<ns>`).
+pub fn ShaderCache.namespace_dir(c: ShaderCache) -> Option<str> {
+    let .Some(root) = c.config.disk_dir else { return .None }
+    .Some(shader_types.join_path(root, c.ns))
+}
+
+priv fn primary_artifact_path(c: ShaderCache, key: shader_types.Hash128, ext: str) -> Option<str> {
+    let .Some(ns_dir) = c.namespace_dir() else { return .None }
+    .Some(shader_types.join_path(ns_dir, sharded_rel_path(key, ext)))
+}
+
+priv fn fallback_artifact_path(c: ShaderCache, key: shader_types.Hash128, ext: str) -> Option<str> {
+    let .Some(fb_dir) = c.fallback_dir else { return .None }
+    .Some(shader_types.join_path(fb_dir, sharded_rel_path(key, ext)))
+}
+
+/// Primary disk path for `key`'s `.aw2s` shader entry.
+pub fn ShaderCache.entry_path(c: ShaderCache, key: shader_types.Hash128) -> Option<str> {
+    primary_artifact_path(c, key, AW2S_EXT)
+}
+
+/// Primary disk path for `key`'s `.aw2e` negative-cache entry.
+pub fn ShaderCache.failure_path(c: ShaderCache, key: shader_types.Hash128) -> Option<str> {
+    primary_artifact_path(c, key, AW2E_EXT)
+}
+
+/// Primary disk path for `key`'s `.metallib` entry.
+pub fn ShaderCache.metallib_path(c: ShaderCache, key: shader_types.Hash128) -> Option<str> {
+    primary_artifact_path(c, key, METALLIB_EXT)
+}
+
+/// True when `key` is present in memory, primary disk, or fallback disk.
+pub fn ShaderCache.has_entry(c: ShaderCache, key: shader_types.Hash128) -> bool needs { std.sys.Fs } {
+    if c.memory.contains(key) { return true }
+    if c.entry_path(key) is .Some(p) && is_regular_file_nofollow(p) { return true }
+    if fallback_artifact_path(c, key, AW2S_EXT) is .Some(p) && is_regular_file_nofollow(p) {
+        return true
+    }
+    false
+}
+
+priv fn remove_from_memory(mut c: ShaderCache, key: shader_types.Hash128) -> bool {
+    if c.memory.remove(key) is .Some(old) {
+        let old_sz = old.metallib.len()
+        if old_sz <= c.memory_bytes {
+            c.memory_bytes -= old_sz
+        } else {
+            c.memory_bytes = 0
+        }
+        return true
+    }
+    false
+}
+
+priv fn put_in_memory(mut c: ShaderCache, move shader: shader_types.CompiledShader) {
+    let key = shader.key
+    let _ = remove_from_memory(mut c, key)
+    let sz = shader.metallib.len()
+    let limit = c.config.memory_limit_bytes
+    if sz <= limit && c.memory_bytes <= limit - sz {
+        c.memory_bytes += sz
+        c.memory.insert(key, move shader)
+    }
+}
+
+priv fn check_policy_accepts(c: ShaderCache, producer: shader_types.ShaderProducer) fails { CacheError } {
+    if c.expected_policy is .Some(pol) && !pol.accepts(producer) {
+        fail .PolicyViolation {
+            message: "producer ${producer.as_str()} is incompatible with ${pol.as_str()} policy"
+        }
+    }
+}
+
+priv fn remove_corrupt_file(mut c: ShaderCache, path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(rm_err) && !(rm_err.kind is .NotFound) {
+        c.counters.disk_errors += 1
+    }
+}
+
+priv fn decode_primary_or_cleanup(
+    mut c: ShaderCache,
+    path: str,
+    key: shader_types.Hash128,
+    allow_cleanup: bool,
+) -> Option<(shader_types.CompiledShader, Vec<u8>)> needs { std.sys.Fs } fails { CacheError } {
+    let raw = try {
+        read_regular_bytes(path, MAX_CACHE_ENTRY_BYTES)?
+    } catch {
+        CacheError.NotFound { .. } => return .None
+        e => {
+            c.counters.disk_errors += 1
+            fail e
+        }
+    }
+    let shader = try {
+        shader_types.decode_shader_entry(raw, key)?
+    } catch {
+        se => {
+            c.counters.disk_errors += 1
+            if allow_cleanup && !c.sealed && c.remove_corrupt {
+                remove_corrupt_file(mut c, path)
+            }
+            fail .Corrupt { path: path.clone(), message: "$path: ${se.message()}" }
+        }
+    }
+    if (try check_policy_accepts(c, shader.producer)) is .Err(pe) {
+        c.counters.disk_errors += 1
+        fail pe
+    }
+    c.counters.disk_bytes_read += raw.len()
+    c.counters.disk_hits += 1
+    .Some((shader, raw))
+}
+
+/// Load `key`'s `.aw2s` entry from memory, primary disk, or fallback disk.
+/// Returns `.None` on miss; returns `.Corrupt` or `.PolicyViolation` on invalid entries.
+pub fn ShaderCache.load(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+) -> Option<shader_types.CompiledShader> needs { std.sys.Fs } fails { CacheError } {
+    if c.memory.get_cloned(key) is .Some(hit) {
+        check_policy_accepts(c, hit.producer)?
+        c.counters.memory_hits += 1
+        return .Some(hit)
+    }
+    let primary = c.entry_path(key)
+    if primary is .Some(p) {
+        if decode_primary_or_cleanup(mut c, p, key, true)? is .Some((shader, _)) {
+            put_in_memory(mut c, shader.clone())
+            return .Some(shader)
+        }
+    }
+    if fallback_artifact_path(c, key, AW2S_EXT) is .Some(fb_path) {
+        if decode_primary_or_cleanup(mut c, fb_path, key, false)? is .Some((shader, raw)) {
+            if !c.sealed && c.copy_on_fallback_hit {
+                if primary is .Some(dst) && dst != fb_path && !is_regular_file_nofollow(dst) {
+                    // Copy original bytes verbatim so producer metadata and checksum never change.
+                    if (try write_atomic(dst, raw)) is .Ok(_) {
+                        c.counters.disk_bytes_written += raw.len()
+                    } else {
+                        c.counters.disk_errors += 1
+                    }
+                }
+            }
+            put_in_memory(mut c, shader.clone())
+            return .Some(shader)
+        }
+    }
+    .None
+}
+
+/// Load `key`'s `.aw2s` entry and verify it was produced by `expected_producer`.
+pub fn ShaderCache.load_with_producer(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+    expected_producer: shader_types.ShaderProducer,
+) -> Option<shader_types.CompiledShader> needs { std.sys.Fs } fails { CacheError } {
+    let .Some(shader) = c.load(key)? else { return .None }
+    if shader.producer != expected_producer {
+        fail .ProducerMismatch {
+            key
+            expected: expected_producer
+            actual: shader.producer
+            message: "shader ${key.to_hex()}: expected producer ${expected_producer.as_str()}, found ${shader.producer.as_str()}"
+        }
+    }
+    .Some(shader)
+}
+
+/// Load `key`'s `.aw2s` entry and verify its reflection, `MTLB` export table, optional
+/// producer, and optional `(platform, minimum_os)` deployment header.
+pub fn ShaderCache.load_verified(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+    expected_producer: Option<shader_types.ShaderProducer>,
+    target: Option<(shader_types.ApplePlatform, [u16; 3])>,
+) -> Option<shader_types.CompiledShader> needs { std.sys.Fs } fails { CacheError } {
+    let .Some(shader) = c.load(key)? else { return .None }
+    if expected_producer is .Some(exp) && shader.producer != exp {
+        fail .ProducerMismatch {
+            key
+            expected: exp
+            actual: shader.producer
+            message: "shader ${key.to_hex()}: expected producer ${exp.as_str()}, found ${shader.producer.as_str()}"
+        }
+    }
+    let path_label = c.entry_path(key) ?? "${key.to_hex()}.aw2s"
+    if (try shader_types.verify_shader_library(shader)) is .Err(se) {
+        fail .InvalidLibrary { path: path_label, message: se.message() }
+    }
+    if target is .Some((platform, min_os)) {
+        if (try shader_types.validate_mtlb_header(shader.metallib, platform, min_os)) is .Err(se) {
+            fail .InvalidLibrary { path: path_label, message: se.message() }
+        }
+    }
+    .Some(shader)
+}
+
+/// Load and verify a shader matching an exact `(shader_key, metallib_hash, device_registry_id)` key.
+pub fn ShaderCache.load_exact_library(
+    mut c: ShaderCache,
+    exact: shader_types.ExactLibraryKey,
+) -> Option<shader_types.CompiledShader> needs { std.sys.Fs } fails { CacheError } {
+    let .Some(shader) = c.load(exact.shader_key)? else { return .None }
+    if shader.exact_library_key(exact.device_registry_id) != exact {
+        let path_label = c.entry_path(exact.shader_key) ?? "${exact.shader_key.to_hex()}.aw2s"
+        fail .Corrupt {
+            path: path_label
+            message: "shader ${exact.shader_key.to_hex()}: metallib hash mismatch for ExactLibraryKey"
+        }
+    }
+    .Some(shader)
+}
+
+/// Inspect a cached `.aw2s` entry's verified metadata and `MTLB` exports without populating memory.
+pub fn ShaderCache.inspect(
+    c: ShaderCache,
+    key: shader_types.Hash128,
+) -> Option<(shader_types.CachedShaderInfo, Vec<shader_types.MetalEntry>)> needs { std.sys.Fs } fails { CacheError } {
+    let path: str = ""
+    let bytes: Vec<u8> = []
+    let found = false
+    if c.entry_path(key) is .Some(p) {
+        let maybe: Option<Vec<u8>> = try { .Some(read_regular_bytes(p, MAX_CACHE_ENTRY_BYTES)?) } catch {
+            CacheError.NotFound { .. } => .None
+            e => fail e
+        }
+        if maybe is .Some(b) {
+            path = p
+            bytes = b
+            found = true
+        }
+    }
+    if !found {
+        if fallback_artifact_path(c, key, AW2S_EXT) is .Some(fb) {
+            let maybe: Option<Vec<u8>> = try { .Some(read_regular_bytes(fb, MAX_CACHE_ENTRY_BYTES)?) } catch {
+                CacheError.NotFound { .. } => .None
+                e => fail e
+            }
+            if maybe is .Some(b) {
+                path = fb
+                bytes = b
+                found = true
+            }
+        }
+    }
+    if !found { return .None }
+    let (info, exports) = try {
+        inspect_aw2s(bytes)?
+    } catch {
+        se => fail .Corrupt { path: path.clone(), message: "$path: ${se.message()}" }
+    }
+    if info.key != key {
+        fail .Corrupt { path, message: "cache entry key mismatch: expected ${key.to_hex()}" }
+    }
+    .Some((info, exports))
+}
+
+priv fn existing_producer_for_key(
+    c: ShaderCache,
+    key: shader_types.Hash128,
+) -> Option<shader_types.ShaderProducer> needs { std.sys.Fs } {
+    if c.memory.get_view(key) is .Some(mem) {
+        return .Some(mem.producer)
+    }
+    let .Some(path) = c.entry_path(key) else { return .None }
+    let .Ok(raw) = try read_regular_bytes(path, MAX_CACHE_ENTRY_BYTES) else { return .None }
+    let .Ok(existing) = try shader_types.decode_shader_entry(raw, key) else { return .None }
+    .Some(existing.producer)
+}
+
+/// Atomically store `shader` in the cache (and bounded memory cache).
+/// Fails with `.Sealed` on sealed caches, `.PolicyViolation` when `policy` rejects
+/// `shader.producer`, and `.ProducerMismatch` when `preserve_producer` is active and an
+/// existing valid entry for `shader.key` carries a different producer.
+pub fn ShaderCache.store(
+    mut c: ShaderCache,
+    move shader: shader_types.CompiledShader,
+) needs { std.sys.Fs } fails { CacheError } {
+    if c.sealed {
+        fail .Sealed { message: "cannot store shader into a sealed cache" }
+    }
+    check_policy_accepts(c, shader.producer)?
+    if c.preserve_producer {
+        if existing_producer_for_key(c, shader.key) is .Some(prev) && prev != shader.producer {
+            fail .ProducerMismatch {
+                key: shader.key
+                expected: prev
+                actual: shader.producer
+                message: "refusing to silently replace producer ${prev.as_str()} with ${shader.producer.as_str()} for ${shader.key.to_hex()}"
+            }
+        }
+    }
+    let encoded = encode_aw2s(shader)
+    if c.entry_path(shader.key) is .Some(path) {
+        if (try write_atomic(path, encoded)) is .Err(e) {
+            c.counters.disk_errors += 1
+            fail e
+        }
+        c.counters.disk_bytes_written += encoded.len()
+    }
+    let _ = c.failed.remove(shader.key)
+    put_in_memory(mut c, move shader)
+}
+
+/// Load a negative-cache `.aw2e` entry for `key` from memory, fallback, or primary disk.
+pub fn ShaderCache.load_failure(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+) -> Option<shader_types.ShaderError> needs { std.sys.Fs } fails { CacheError } {
+    if c.failed.get_cloned(key) is .Some(err) {
+        c.counters.negative_hits += 1
+        return .Some(err)
+    }
+    let paths: Vec<(str, bool)> = []
+    if c.failure_path(key) is .Some(p) { paths.push((p, true)) }
+    if fallback_artifact_path(c, key, AW2E_EXT) is .Some(fb) { paths.push((fb, false)) }
+    for i in 0u64..paths.len() {
+        let (path, allow_cleanup) = paths[i]
+        let raw = try {
+            read_regular_bytes(path, MAX_FAILURE_ENTRY_BYTES)?
+        } catch {
+            CacheError.NotFound { .. } => continue
+            e => {
+                c.counters.disk_errors += 1
+                fail e
+            }
+        }
+        let decoded = try {
+            decode_aw2e(raw, key)?
+        } catch {
+            se => {
+                c.counters.disk_errors += 1
+                if allow_cleanup && !c.sealed && c.remove_corrupt {
+                    remove_corrupt_file(mut c, path)
+                }
+                fail .Corrupt { path: path.clone(), message: "$path: ${se.message()}" }
+            }
+        }
+        c.counters.disk_bytes_read += raw.len()
+        c.counters.negative_hits += 1
+        c.failed.insert(key, decoded.clone())
+        return .Some(decoded)
+    }
+    .None
+}
+
+/// Atomically persist a `.aw2e` negative-cache entry for `key`.
+pub fn ShaderCache.store_failure(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+    err: shader_types.ShaderError,
+) needs { std.sys.Fs } fails { CacheError } {
+    if c.sealed {
+        fail .Sealed { message: "cannot store failure entry into a sealed cache" }
+    }
+    let encoded = encode_aw2e(key, err)
+    if c.failure_path(key) is .Some(path) {
+        if (try write_atomic(path, encoded)) is .Err(e) {
+            c.counters.disk_errors += 1
+            fail e
+        }
+        c.counters.disk_bytes_written += encoded.len()
+    }
+    c.failed.insert(key, err.clone())
+}
+
+/// Persist a `.aw2e` entry only when `err` is deterministic. Returns `true` when stored.
+pub fn ShaderCache.record_failure_if_deterministic(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+    err: shader_types.ShaderError,
+) -> bool needs { std.sys.Fs } fails { CacheError } {
+    if !is_deterministic_error(err) {
+        return false
+    }
+    c.store_failure(key, err)?
+    true
+}
+
+/// Atomically store a validated `.metallib` entry for `key`.
+pub fn ShaderCache.store_metallib(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+    bytes: [u8],
+    platform: shader_types.ApplePlatform,
+    minimum_os: [u16; 3],
+) needs { std.sys.Fs } fails { CacheError } {
+    if c.sealed {
+        fail .Sealed { message: "cannot store metallib into a sealed cache" }
+    }
+    let .Some(path) = c.metallib_path(key) else {
+        fail .NoDiskDir { message: "disk cache disabled; cannot store metallib" }
+    }
+    if (try shader_types.validate_mtlb_header(bytes, platform, minimum_os)) is .Err(se) {
+        fail .InvalidLibrary { path, message: se.message() }
+    }
+    if (try write_atomic(path, bytes)) is .Err(e) {
+        c.counters.disk_errors += 1
+        fail e
+    }
+    c.counters.disk_bytes_written += bytes.len()
+}
+
+/// Load and validate a standalone `.metallib` entry for `key` from primary or fallback disk.
+pub fn ShaderCache.load_metallib(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+    platform: shader_types.ApplePlatform,
+    minimum_os: [u16; 3],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { CacheError } {
+    let paths: Vec<str> = []
+    if c.metallib_path(key) is .Some(p) { paths.push(p) }
+    if fallback_artifact_path(c, key, METALLIB_EXT) is .Some(fb) { paths.push(fb) }
+    for i in 0u64..paths.len() {
+        let path = paths[i]
+        let raw = try {
+            read_regular_bytes(path, MAX_CACHE_ENTRY_BYTES)?
+        } catch {
+            CacheError.NotFound { .. } => continue
+            e => {
+                c.counters.disk_errors += 1
+                fail e
+            }
+        }
+        if (try shader_types.validate_mtlb_header(raw, platform, minimum_os)) is .Err(se) {
+            c.counters.disk_errors += 1
+            fail .InvalidLibrary { path: path.clone(), message: se.message() }
+        }
+        c.counters.disk_bytes_read += raw.len()
+        c.counters.disk_hits += 1
+        return .Some(raw)
+    }
+    .None
+}
+
+priv fn remove_file_if_exists(path: str) -> bool needs { std.sys.Fs } fails { CacheError } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => true
+        .Err(e) if e.kind is .NotFound => false
+        .Err(e) => fail io_to_cache_err(e, path, "remove")
+    }
+}
+
+/// Remove `key` from memory and delete its primary-disk `.aw2s`, `.aw2e`, and `.metallib` files.
+/// Returns `true` if any entry was removed. Fails with `.Sealed` on sealed caches.
+pub fn ShaderCache.remove(
+    mut c: ShaderCache,
+    key: shader_types.Hash128,
+) -> bool needs { std.sys.Fs } fails { CacheError } {
+    if c.sealed {
+        fail .Sealed { message: "cannot remove entries from a sealed cache" }
+    }
+    let removed = remove_from_memory(mut c, key)
+    if c.failed.remove(key).is_some() {
+        removed = true
+    }
+    if c.entry_path(key) is .Some(p) && remove_file_if_exists(p)? { removed = true }
+    if c.failure_path(key) is .Some(p) && remove_file_if_exists(p)? { removed = true }
+    if c.metallib_path(key) is .Some(p) && remove_file_if_exists(p)? { removed = true }
+    removed
+}
+
+/// Drop all in-memory shaders and remembered failures without touching disk.
+pub fn ShaderCache.clear_memory(mut c: ShaderCache) {
+    c.memory = Map.new()
+    c.memory_bytes = 0
+    c.failed = Map.new()
+}
+
+priv fn artifact_kind_for_name(name: str) -> Option<(str, CacheEntryKind)> {
+    if name.ends_with(".aw2s") && name.len() > 5 {
+        return .Some((name[0..name.len() - 5].clone(), .Shader))
+    }
+    if name.ends_with(".aw2e") && name.len() > 5 {
+        return .Some((name[0..name.len() - 5].clone(), .Failure))
+    }
+    if name.ends_with(".metallib") && name.len() > 9 {
+        return .Some((name[0..name.len() - 9].clone(), .Metallib))
+    }
+    .None
+}
+
+/// Clear all in-memory entries and delete every `.aw2s`/`.aw2e`/`.metallib` file in this
+/// cache's active namespace directory (leaving sibling namespaces untouched).
+/// Returns the number of on-disk files deleted. Fails with `.Sealed` on sealed caches.
+pub fn ShaderCache.clear(mut c: ShaderCache) -> u64 needs { std.sys.Fs } fails { CacheError } {
+    if c.sealed {
+        fail .Sealed { message: "cannot clear a sealed shader cache" }
+    }
+    c.clear_memory()
+    let .Some(ns_dir) = c.namespace_dir() else { return 0 }
+    if !is_dir_nofollow(ns_dir) { return 0 }
+    let shards = try { std.sys.Fs.list(ns_dir)? } catch {
+        e => fail io_to_cache_err(e, ns_dir, "list")
+    }
+    let deleted: u64 = 0
+    for i in 0u64..shards.len() {
+        let shard = shards[i]
+        if shard.kind != .Dir || !is_shard_dir_name(shard.name) { continue }
+        let shard_path = shader_types.join_path(ns_dir, shard.name)
+        let files = try { std.sys.Fs.list(shard_path)? } catch {
+            e => fail io_to_cache_err(e, shard_path, "list")
+        }
+        for fi in 0u64..files.len() {
+            let f = files[fi]
+            if f.kind != .File || artifact_kind_for_name(f.name).is_none() { continue }
+            let fp = shader_types.join_path(shard_path, f.name)
+            if remove_file_if_exists(fp)? {
+                deleted += 1
+            }
+        }
+        if (try std.sys.Fs.remove(shard_path)) is .Err(rm_err)
+            && !(rm_err.kind is .NotFound | .NotEmpty)
+        {
+            c.counters.disk_errors += 1
+        }
+    }
+    deleted
+}
+
+/// Scan this cache's primary namespace directory in deterministic `rel_path` order.
+/// When `verify` is `true`, each `.aw2s`, `.aw2e`, and `.metallib` file is decoded/checked
+/// and corrupt entries are flagged in `report.entries` without deleting them.
+pub fn ShaderCache.scan(
+    c: ShaderCache,
+    verify: bool,
+) -> CacheScanReport needs { std.sys.Fs } fails { CacheError } {
+    let .Some(ns_dir) = c.namespace_dir() else {
+        fail .NoDiskDir { message: "disk cache disabled; cannot scan namespace '${c.ns}'" }
+    }
+    let report = CacheScanReport {
+        ns: c.ns.clone()
+        shader_entries: 0
+        failure_entries: 0
+        metallib_entries: 0
+        corrupt_entries: 0
+        total_bytes: 0
+        producer_counts: []
+        entries: []
+    }
+    if !is_dir_nofollow(ns_dir) {
+        return report
+    }
+    let shards = try { std.sys.Fs.list(ns_dir)? } catch {
+        e => fail io_to_cache_err(e, ns_dir, "list")
+    }
+    for si in 0u64..shards.len() {
+        let shard = shards[si]
+        if shard.kind != .Dir || !is_shard_dir_name(shard.name) { continue }
+        let shard_path = shader_types.join_path(ns_dir, shard.name)
+        let files = try { std.sys.Fs.list(shard_path)? } catch {
+            e => fail io_to_cache_err(e, shard_path, "list")
+        }
+        for fi in 0u64..files.len() {
+            let f = files[fi]
+            if f.kind != .File { continue }
+            let .Some((stem, kind)) = artifact_kind_for_name(f.name) else { continue }
+            let rel_path = "${shard.name}/${f.name}"
+            let full_path = shader_types.join_path(shard_path, f.name)
+            let st = try { std.sys.Fs.lstat(full_path)? } catch {
+                e => fail io_to_cache_err(e, full_path, "stat")
+            }
+            report.total_bytes += st.len
+            match kind {
+                .Shader => report.shader_entries += 1
+                .Failure => report.failure_entries += 1
+                .Metallib => report.metallib_entries += 1
+            }
+            let parsed_key = (try shader_types.Hash128.from_hex_lower(stem)).ok()
+            let valid = true
+            let err_msg: Option<str> = .None
+            let producer: Option<shader_types.ShaderProducer> = .None
+            let version: Option<u8> = .None
+            match parsed_key {
+                .None => {
+                    valid = false
+                    err_msg = .Some("filename stem is not a canonical 32-char lowercase hex key")
+                }
+                .Some(k) if k.shard_prefix() != shard.name => {
+                    valid = false
+                    err_msg = .Some("shard directory '${shard.name}' disagrees with key prefix '${k.shard_prefix()}'")
+                }
+                .Some(k) if verify => {
+                    let limit = if kind == .Failure { MAX_FAILURE_ENTRY_BYTES } else { MAX_CACHE_ENTRY_BYTES }
+                    match (try read_regular_bytes(full_path, limit)) {
+                        .Err(e) => {
+                            valid = false
+                            err_msg = .Some(e.message())
+                        }
+                        .Ok(raw) => {
+                            match kind {
+                                .Shader => {
+                                    version = shader_types.entry_version(raw)
+                                    match (try shader_types.decode_shader_entry(raw, k)) {
+                                        .Ok(sh) => {
+                                            producer = .Some(sh.producer)
+                                            increment_producer(mut report.producer_counts, sh.producer)
+                                        }
+                                        .Err(se) => {
+                                            valid = false
+                                            err_msg = .Some(se.message())
+                                        }
+                                    }
+                                }
+                                .Failure => {
+                                    if (try decode_aw2e(raw, k)) is .Err(se) {
+                                        valid = false
+                                        err_msg = .Some(se.message())
+                                    }
+                                }
+                                .Metallib => {
+                                    if raw.len() < 88 || !shader_types.slice_eq(raw[0..4], b"MTLB") {
+                                        valid = false
+                                        err_msg = .Some("missing or truncated MTLB header")
+                                    } else {
+                                        match shader_types.library_target(raw) {
+                                            .None => {
+                                                valid = false
+                                                err_msg = .Some("unknown MTLB platform tag")
+                                            }
+                                            .Some(lt) => {
+                                                let max_ver: [u16; 3] = [std.u16.MAX, std.u16.MAX, std.u16.MAX]
+                                                if (try shader_types.validate_mtlb_header(raw, lt.platform, max_ver)) is .Err(se) {
+                                                    valid = false
+                                                    err_msg = .Some(se.message())
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Some(_) => {}
+            }
+            if !valid {
+                report.corrupt_entries += 1
+            }
+            report.entries.push(CacheScanEntry {
+                key: parsed_key
+                kind
+                rel_path
+                size_bytes: st.len
+                producer
+                version
+                valid
+                error: err_msg
+            })
+        }
+    }
+    report.entries.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+    sort_producer_counts(mut report.producer_counts)
+    report
+}
+
+// ---- `pso_manifest` disk persistence helpers over `std.sys.Fs` ----
+
+/// Load `dir/records.p2m` using a bounded no-follow read and parse it via `pso_manifest`.
+pub fn read_pso_manifest_from_dir(dir: str) -> pso_manifest.PortablePsoManifest needs { std.sys.Fs } fails { CacheError } {
+    let path = shader_types.join_path(dir, pso_manifest.RECORDS_FILE)
+    let raw = read_regular_bytes(path, MAX_INDEX_BYTES)?
+    pso_manifest.PortablePsoManifest.from_bytes(dir, raw)
+}
+
+/// Strictly load `dir/records.aw2m`, rejecting any torn or corrupt tail.
+pub fn read_shader_manifest_strict(dir: str) -> Vec<pso_manifest.ShaderManifestEntry> needs { std.sys.Fs } fails { CacheError } {
+    let path = shader_types.join_path(dir, pso_manifest.SHADER_MANIFEST_RECORDS_FILE)
+    let raw = read_regular_bytes(path, MAX_INDEX_BYTES)?
+    try { pso_manifest.parse_shader_records_strict(raw)? } catch {
+        me => fail .Corrupt { path, message: me.message() }
+    }
+}
+
+/// Load and verify the `M4IX` `.idx` sidecar next to `archive_path` against its file size.
+pub fn read_archive_index(archive_path: str) -> pso_manifest.ArchiveIndex needs { std.sys.Fs } fails { CacheError } {
+    let st = try { std.sys.Fs.lstat(archive_path)? } catch {
+        e => fail io_to_cache_err(e, archive_path, "stat")
+    }
+    if st.kind != .File {
+        fail .InvalidFormat { message: "$archive_path: expected regular archive file" }
+    }
+    let sidecar = pso_manifest.idx_path(archive_path)
+    let raw = read_regular_bytes(sidecar, MAX_INDEX_BYTES)?
+    try { pso_manifest.decode_archive_index(raw, st.len)? } catch {
+        me => fail .Corrupt { path: sidecar, message: me.message() }
+    }
+}
+
+/// Atomically write the canonical `M4IX` `.idx` sidecar next to `archive_path`.
+pub fn write_archive_index(
+    archive_path: str,
+    keys: [pso_manifest.ExpectedCacheKey],
+    has_unkeyed: bool,
+) needs { std.sys.Fs } fails { CacheError } {
+    let st = try { std.sys.Fs.lstat(archive_path)? } catch {
+        e => fail io_to_cache_err(e, archive_path, "stat")
+    }
+    if st.kind != .File {
+        fail .InvalidFormat { message: "$archive_path: expected regular archive file" }
+    }
+    let encoded = pso_manifest.encode_archive_index(st.len, keys, has_unkeyed)
+    write_atomic(pso_manifest.idx_path(archive_path), encoded)?
+}
