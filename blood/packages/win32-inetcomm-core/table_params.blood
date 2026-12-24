@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/parameters.rs and
+// crates/win32-rt/src/misc/inetcomm/table.rs (with batch, enumeration,
+// metadata, stream) as internal backing for `IMimeBody` / `IMimePropertySet`
+// / `IMimeAllocator` (note: `MimeOleCreateHeaderTable` is exported solely by
+// sibling `win32_inetcomm_ext` slot `0x79`).
+// Upstream Wine 12.0-rc2 include/mimeole.idl and dlls/inetcomm/mimeole.c:
+// Copyright 2006-2007 Robert Shearman for CodeWeavers
+// Copyright 2007 Huw Davies for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// MIME field parameters, ordered header `Rows`, header-block parsing and
+/// serialization, property metadata (`GetPropInfo`/`SetPropInfo`), batch prop
+/// ops (`CopyProps`/`MoveProps`/`DeleteExcept`), `IMimeEnumHeaderRows` /
+/// `IMimeEnumProperties`, and `IMimeHeaderTable` (bound via `BindToObject`).
+namespace win32_inetcomm_core
+
+// ---------------------------------------------------------------------------
+// MIME field parameters (RFC 2045 §5.1 / RFC 2183 §2)
+// ---------------------------------------------------------------------------
+
+pub struct ParamPair {
+    pub name: str
+    pub value: str
+}
+
+priv fn split_param_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let comment: u64 = 0u64
+    let quoted = false
+    let escaped = false
+    let start: u64 = 0u64
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if escaped {
+            escaped = false
+        } else if b == 92u8 && (quoted || comment > 0u64) {
+            escaped = true
+        } else if b == 34u8 && comment == 0u64 {
+            quoted = !quoted
+        } else if !quoted && b == 40u8 {
+            comment += 1u64
+        } else if !quoted && b == 41u8 && comment > 0u64 {
+            comment -= 1u64
+        } else if b == 59u8 && !quoted && comment == 0u64 {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+pub fn param_primary(text: str) -> str {
+    let fs = split_param_fields(text)
+    if fs.len() == 0u64 { "" } else { trim_ascii_ws(fs[0u64].clone()) }
+}
+
+priv fn is_tspecial(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 64u8 || b == 44u8
+        || b == 59u8 || b == 58u8 || b == 92u8 || b == 34u8 || b == 47u8
+        || b == 91u8 || b == 93u8 || b == 63u8 || b == 61u8
+}
+
+pub fn param_is_token(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if !is_ascii_graphic(b) || is_tspecial(b) { return false }
+    }
+    true
+}
+
+priv fn parse_one_param(raw_field: str) -> Option<ParamPair> {
+    let field = without_comments(raw_field)
+    let .Some(eq) = str_find_byte(field, 61u8) else { return .None }
+    let name = trim_ascii_ws(field[0u64..eq].clone())
+    if !param_is_token(name) { return .None }
+    let data = trim_ascii_ws(field[(eq + 1u64)..field.len()].clone())
+    if data.len() >= 2u64 && data.byte(0u64) == 34u8 && data.byte(data.len() - 1u64) == 34u8 {
+        let inner = data[1u64..(data.len() - 1u64)].clone()
+        let val = std.text.with_capacity(inner.len())
+        let i: u64 = 0u64
+        while i < inner.len() {
+            let dec = std.text.decode_char(inner, i)
+            i += dec.len
+            if dec.c == 92u32 {
+                if i >= inner.len() { return .None }
+                let next = std.text.decode_char(inner, i)
+                i += next.len
+                std.text.push_scalar(mut val, next.c)
+            } else if dec.c == 34u32 || dec.c == 0u32 || dec.c == 13u32 || dec.c == 10u32 {
+                return .None
+            } else {
+                std.text.push_scalar(mut val, dec.c)
+            }
+        }
+        .Some(ParamPair { name, value: val })
+    } else if param_is_token(data) {
+        .Some(ParamPair { name, value: data })
+    } else {
+        .None
+    }
+}
+
+pub fn param_pairs(text: str) -> Vec<ParamPair> {
+    let fs = split_param_fields(text)
+    let out: Vec<ParamPair> = []
+    if fs.len() <= 1u64 { return out }
+    for i in 1u64..fs.len() {
+        if parse_one_param(fs[i].clone()) is .Some(p) {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+pub fn param_find(text: str, key: str) -> Option<str> {
+    let ps = param_pairs(text)
+    for i in 0u64..ps.len() {
+        if ascii_eq_ci(ps[i].name, key) {
+            return .Some(ps[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn params_free_array(count: u32, array_va: u64, free_array: u8) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let n = count.to_u64()
+    if n != 0u64 {
+        let .Some(bytes) = checked_mul64(n, MIMEPROP_PARAM_SIZE) else { return E_INVALIDARG }
+        if !writable_non_null(array_va, bytes) { return E_INVALIDARG }
+    }
+    for i in 0u64..n {
+        let off = array_va + i * MIMEPROP_PARAM_SIZE
+        let p0 = guest_rd_u64(off) ?? 0u64
+        if p0 != 0u64 {
+            host_cotask_free(p0)
+            let _ = guest_wr_u64(off, 0u64)
+        }
+        let p1 = guest_rd_u64(off + 8u64) ?? 0u64
+        if p1 != 0u64 {
+            host_cotask_free(p1)
+            let _ = guest_wr_u64(off + 8u64, 0u64)
+        }
+    }
+    if free_array != 0u8 { host_cotask_free(array_va) }
+    S_OK
+}
+
+pub fn params_get_for_body(
+    st: InetCommCoreState,
+    body_id: u32,
+    name_va: u64,
+    count_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if name_va == 0u64 || !writable_non_null(count_va, 4u64) || !writable_non_null(out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(count_va, 0u32)
+    let _ = guest_wr_u64(out_va, 0u64)
+    let name = match prop_header_name(st.schema, name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let text: str = match st.bodies.get_view(body_id) {
+        .Some(b) => match rows_first_plain(st.charsets, b.props.view_of(), name) {
+            .Ok(.Some(v)) => move v
+            .Ok(.None) => return MIME_E_NOT_FOUND
+            .Err(hr) => return hr
+        }
+        .None => return E_INVALIDARG
+    }
+    if !schema_has_parameters(st.schema, name) { return S_OK }
+    let fields = param_pairs(text)
+    if fields.len() == 0u64 { return S_OK }
+    if fields.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let .Some(arr_bytes) = checked_mul64(fields.len(), MIMEPROP_PARAM_SIZE) else { return E_OUTOFMEMORY }
+    let arr = match host_cotask_alloc(arr_bytes) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let _ = guest_zero(arr, arr_bytes)
+    for i in 0u64..fields.len() {
+        let pn = match alloc_cotask_ansi(fields[i].name.clone()) {
+            .Ok(p) => p
+            .Err(hr) => {
+                let _ = params_free_array(i.to_u32(), arr, 1u8)
+                return hr
+            }
+        }
+        let pv = match alloc_cotask_ansi(fields[i].value.clone()) {
+            .Ok(p) => p
+            .Err(hr) => {
+                host_cotask_free(pn)
+                let _ = params_free_array(i.to_u32(), arr, 1u8)
+                return hr
+            }
+        }
+        let _ = guest_wr_u64(arr + i * MIMEPROP_PARAM_SIZE, pn)
+        let _ = guest_wr_u64(arr + i * MIMEPROP_PARAM_SIZE + 8u64, pv)
+    }
+    let _ = guest_wr_u32(count_va, fields.len().to_u32())
+    let _ = guest_wr_u64(out_va, arr)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Ordered header Rows
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RowAttrs {
+    pub kind: u16
+    pub charset: u64 // 0 = inherit body charset
+    pub encoding: u32
+}
+
+pub fn row_attrs_default() -> RowAttrs {
+    RowAttrs { kind: VT_LPSTR, charset: 0u64, encoding: IET_BINARY }
+}
+
+pub struct HeaderRow {
+    pub handle: u64
+    pub number: u32
+    pub name: str
+    pub space: bool
+    pub is_wire: bool
+    pub wire_bytes: Vec<u8>
+    pub text_val: str
+    pub attrs: RowAttrs
+}
+
+priv fn row_clone(r: HeaderRow) -> HeaderRow {
+    HeaderRow {
+        handle: r.handle
+        number: r.number
+        name: r.name.clone()
+        space: r.space
+        is_wire: r.is_wire
+        wire_bytes: vec_clone_u8(r.wire_bytes)
+        text_val: r.text_val.clone()
+        attrs: r.attrs
+    }
+}
+
+pub fn rows_detached(mut st: InetCommCoreState, src: [HeaderRow]) -> Vec<HeaderRow> {
+    let out = Vec.with_capacity<HeaderRow>(src.len())
+    for i in 0u64..src.len() {
+        let r = row_clone(src[i])
+        r.handle = alloc_row_handle(mut st)
+        out.push(move r)
+    }
+    out
+}
+
+pub fn row_plain(cs: CharsetState, r: HeaderRow) -> Result<str, i32> needs { InetCommCoreHost } {
+    if r.is_wire {
+        decode_property_wire(cs, r.wire_bytes.view_of())
+    } else {
+        .Ok(r.text_val.clone())
+    }
+}
+
+pub fn row_wire(cs: CharsetState, r: HeaderRow, body_charset: u64, include_name: bool) -> Result<Vec<u8>, i32> needs { InetCommCoreHost } {
+    let out: Vec<u8> = []
+    if include_name {
+        vec_extend_str(mut out, r.name)
+        out.push(58u8) // ':'
+        if r.space { out.push(32u8) }
+    }
+    if r.is_wire {
+        vec_extend_slice(mut out, r.wire_bytes.view_of())
+    } else {
+        let eff_cs = if r.attrs.charset != 0u64 { r.attrs.charset } else { body_charset }
+        let enc = match encode_property_as(cs, r.text_val, eff_cs, r.attrs.encoding) {
+            .Ok(s) => move s
+            .Err(hr) => return .Err(hr)
+        }
+        vec_extend_str(mut out, enc)
+    }
+    .Ok(move out)
+}
+
+pub fn rows_first_plain(cs: CharsetState, rows: [HeaderRow], key: str) -> Result<Option<str>, i32> needs { InetCommCoreHost } {
+    for i in 0u64..rows.len() {
+        if ascii_eq_ci(rows[i].name, key) {
+            return match row_plain(cs, rows[i]) {
+                .Ok(s) => .Ok(.Some(move s))
+                .Err(hr) => .Err(hr)
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn rows_sort_by_number(mut rows: Vec<HeaderRow>) {
+    // Stable insertion sort by row.number.
+    let i: u64 = 1u64
+    while i < rows.len() {
+        let j = i
+        while j > 0u64 && rows[j - 1u64].number > rows[j].number {
+            let dummy = HeaderRow {
+                handle: 0u64, number: 0u32, name: "", space: true, is_wire: false,
+                wire_bytes: [], text_val: "", attrs: row_attrs_default()
+            }
+            let .Ok(tmp) = (try rows.replace(j, move dummy)) else { break }
+            let .Ok(prev) = (try rows.replace(j - 1u64, move tmp)) else { break }
+            let _ = (try rows.replace(j, move prev)).is_ok()
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn rows_put_typed(
+    mut rows: Vec<HeaderRow>,
+    new_handle: u64,
+    name: str,
+    value: str,
+    append: bool,
+    kind: u16,
+    number: u32,
+) {
+    if !append {
+        let found: i64 = -1i64
+        for i in 0u64..rows.len() {
+            if ascii_eq_ci(rows[i].name, name) {
+                found = i.cast_signed()
+                break
+            }
+        }
+        if found >= 0i64 {
+            let fi = found.cast_unsigned()
+            let out: Vec<HeaderRow> = []
+            for i in 0u64..rows.len() {
+                if i == fi {
+                    let r = row_clone(rows[i])
+                    r.is_wire = false
+                    r.wire_bytes = []
+                    r.text_val = value.clone()
+                    r.attrs.kind = kind
+                    out.push(move r)
+                } else if !ascii_eq_ci(rows[i].name, name) {
+                    out.push(row_clone(rows[i]))
+                }
+            }
+            rows = move out
+            return
+        }
+    }
+    let next_num: u32 = if number != 0u32 {
+        number
+    } else if rows.len() == 0u64 {
+        1u32
+    } else {
+        let last = rows[rows.len() - 1u64].number
+        if last == std.u32.MAX { std.u32.MAX } else { last + 1u32 }
+    }
+    let attrs = row_attrs_default()
+    attrs.kind = kind
+    rows.push(HeaderRow {
+        handle: new_handle
+        number: next_num
+        name: name.clone()
+        space: true
+        is_wire: false
+        wire_bytes: []
+        text_val: value.clone()
+        attrs
+    })
+    if number != 0u32 {
+        rows_sort_by_number(mut rows)
+    }
+}
+
+pub fn rows_remove_by_name(rows: [HeaderRow], name: str) -> (Vec<HeaderRow>, bool) {
+    let out: Vec<HeaderRow> = []
+    let removed = false
+    for i in 0u64..rows.len() {
+        if ascii_eq_ci(rows[i].name, name) {
+            removed = true
+        } else {
+            out.push(row_clone(rows[i]))
+        }
+    }
+    (move out, removed)
+}
+
+pub fn rows_find_handle(rows: [HeaderRow], handle: u64) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if rows[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Header wire validation, parsing, and serialization
+// ---------------------------------------------------------------------------
+
+priv fn valid_header_name_bytes(data: [u8]) -> Result<str, i32> {
+    if data.len() == 0u64 { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    for i in 0u64..data.len() {
+        let b = data[i]
+        if !is_ascii_graphic(b) || b == 58u8 { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    }
+    .Ok(latin1_to_str(data))
+}
+
+priv struct SplitHeaderRow {
+    name: str
+    space: bool
+    data: Vec<u8>
+}
+
+priv fn split_header_row(data: [u8]) -> Result<SplitHeaderRow, i32> {
+    let .Some(colon) = find_byte_from(data, 0u64, 58u8) else { return .Err(MIME_E_INVALID_HEADER_NAME) }
+    let name = match valid_header_name_bytes(data[0u64..colon]) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    let start = colon + 1u64
+    let space = start < data.len() && data[start] == 32u8
+    let dstart = if space { start + 1u64 } else { start }
+    let val: Vec<u8> = []
+    vec_extend_slice(mut val, data[dstart..data.len()])
+    .Ok(SplitHeaderRow { name, space, data: move val })
+}
+
+priv fn checked_header_value(data: [u8]) -> Result<(), i32> {
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b = data[i]
+        if b == 13u8 {
+            if i + 2u64 < data.len() && data[i + 1u64] == 10u8 && (data[i + 2u64] == 32u8 || data[i + 2u64] == 9u8) {
+                i += 2u64
+                continue
+            }
+            return .Err(E_INVALIDARG)
+        }
+        if b == 10u8 || b == 0u8 { return .Err(E_INVALIDARG) }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn parse_header_rows(mut st: InetCommCoreState, bytes: [u8]) -> Result<Vec<HeaderRow>, i32> {
+    let items: Vec<HeaderRow> = []
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        let nl = find_byte_from(bytes, pos, 10u8) ?? (bytes.len() - 1u64)
+        let line_end = nl + 1u64
+        let raw_end = if line_end >= pos + 2u64 && bytes[line_end - 2u64] == 13u8 && bytes[line_end - 1u64] == 10u8 {
+            line_end - 2u64
+        } else {
+            line_end
+        }
+        let line = bytes[pos..raw_end]
+        pos = line_end
+        if line.len() > 0u64 && (line[0u64] == 32u8 || line[0u64] == 9u8) {
+            if checked_header_value(line) is .Err(hr) { return .Err(hr) }
+            if items.len() == 0u64 { return .Err(MIME_E_INVALID_HEADER_NAME) }
+            let last_idx = items.len() - 1u64
+            let last = row_clone(items[last_idx])
+            if !last.is_wire { return .Err(MIME_E_INVALID_HEADER_NAME) }
+            last.wire_bytes.push(13u8)
+            last.wire_bytes.push(10u8)
+            vec_extend_slice(mut last.wire_bytes, line)
+            let _ = (try items.replace(last_idx, move last)).is_ok()
+        } else {
+            if items.len() >= MAX_HEADER_ROWS { return .Err(MIME_E_BUFFER_TOO_SMALL) }
+            let sr = match split_header_row(line) {
+                .Ok(v) => move v
+                .Err(hr) => return .Err(hr)
+            }
+            if checked_header_value(sr.data.view_of()) is .Err(hr) { return .Err(hr) }
+            let h = alloc_row_handle(mut st)
+            let num: u32 = if items.len() == 0u64 { 1u32 } else { items[items.len() - 1u64].number + 1u32 }
+            items.push(HeaderRow {
+                handle: h
+                number: num
+                name: sr.name
+                space: sr.space
+                is_wire: true
+                wire_bytes: move sr.data
+                text_val: ""
+                attrs: row_attrs_default()
+            })
+        }
+    }
+    .Ok(move items)
+}
+
+pub struct ReadHeadersResult {
+    pub rows: Vec<HeaderRow>
+    pub base: u64
+    pub header_size: u64
+}
+
+pub fn stream_read_headers(
+    mut st: InetCommCoreState,
+    stream: u64,
+) -> Result<ReadHeadersResult, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let seek_res = stream_seek(mut st, stream, 0i64, 1u32)
+    let base: u64 = match seek_res {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    let seekable = seek_res.is_ok()
+    let chunk_sz: u64 = if seekable { 4096u64 } else { 1u64 }
+    let .Some(buf) = scratch_alloc(mut st, chunk_sz + 8u64) else { return .Err(E_OUTOFMEMORY) }
+    let cnt_va = buf + chunk_sz
+    let bytes: Vec<u8> = []
+    while true {
+        let _ = guest_wr_u32(cnt_va, 0u32)
+        let hr = stream_call(mut st, stream, 3u32, [buf, chunk_sz, cnt_va])
+        if hr < 0 {
+            scratch_free(mut st, buf)
+            return .Err(hr)
+        }
+        let n = (guest_rd_u32(cnt_va) ?? 0u32).to_u64()
+        if n > chunk_sz {
+            scratch_free(mut st, buf)
+            return .Err(STG_E_READFAULT)
+        }
+        for i in 0u64..n {
+            if bytes.len() == DEFAULT_MAX_STR_LEN {
+                scratch_free(mut st, buf)
+                return .Err(MIME_E_BUFFER_TOO_SMALL)
+            }
+            let b = guest_rd_u8(buf + i) ?? 0u8
+            bytes.push(b)
+            let bl = bytes.len()
+            let done = (bl == 2u64 && bytes[0u64] == 13u8 && bytes[1u64] == 10u8)
+                || (bl >= 4u64 && bytes[bl - 4u64] == 13u8 && bytes[bl - 3u64] == 10u8 && bytes[bl - 2u64] == 13u8 && bytes[bl - 1u64] == 10u8)
+            if done {
+                if i + 1u64 != n {
+                    let back = (n - i - 1u64).cast_signed()
+                    if stream_seek(mut st, stream, -back, 1u32) is .Err(shr) {
+                        scratch_free(mut st, buf)
+                        return .Err(shr)
+                    }
+                }
+                scratch_free(mut st, buf)
+                let rows = match parse_header_rows(mut st, bytes.view_of()[0u64..(bl - 2u64)]) {
+                    .Ok(r) => move r
+                    .Err(phr) => return .Err(phr)
+                }
+                return .Ok(ReadHeadersResult { rows: move rows, base, header_size: bl })
+            }
+        }
+        if n == 0u64 || hr == S_FALSE {
+            break
+        }
+    }
+    scratch_free(mut st, buf)
+    let total = bytes.len()
+    let rows = match parse_header_rows(mut st, bytes.view_of()) {
+        .Ok(r) => move r
+        .Err(phr) => return .Err(phr)
+    }
+    .Ok(ReadHeadersResult { rows: move rows, base, header_size: total })
+}
+
+pub fn serialized_headers(cs: CharsetState, rows: [HeaderRow], body_charset: u64) -> Result<Vec<u8>, i32> needs { InetCommCoreHost } {
+    let out: Vec<u8> = []
+    for i in 0u64..rows.len() {
+        let data = match row_wire(cs, rows[i], body_charset, true) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        if out.len() + data.len() + 4u64 > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
+        vec_extend_slice(mut out, data.view_of())
+        out.push(13u8)
+        out.push(10u8)
+    }
+    out.push(13u8)
+    out.push(10u8)
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Property metadata (IMimePropertySet::GetPropInfo / SetPropInfo)
+// ---------------------------------------------------------------------------
+
+pub fn metadata_get(
+    mut st: InetCommCoreState,
+    body_id: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if name_va == 0u64 || !writable_non_null(out_va, MIMEPROPINFO_SIZE) { return E_INVALIDARG }
+    let name = match prop_header_name(st.schema, name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return if hr == MIME_E_INVALID_HEADER_NAME { MIME_E_NOT_FOUND } else { hr }
+    }
+    let found_idx: i64 = -1i64
+    let cnt: u32 = 0u32
+    let row_name: str = ""
+    let row_attrs = row_attrs_default()
+    let row_num: u32 = 0u32
+    let body_cs: u64 = 0u64
+    if st.bodies.get_view(body_id) is .Some(b) {
+        body_cs = b.charset
+        for i in 0u64..b.props.len() {
+            if ascii_eq_ci(b.props[i].name, name) {
+                if found_idx < 0i64 {
+                    found_idx = i.cast_signed()
+                    row_name = b.props[i].name.clone()
+                    row_attrs = b.props[i].attrs
+                    row_num = b.props[i].number
+                }
+                cnt += 1u32
+            }
+        }
+    } else {
+        return E_INVALIDARG
+    }
+    if found_idx < 0i64 { return MIME_E_NOT_FOUND }
+    let pair = match schema_definition(mut st.schema, row_name) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let mask = guest_rd_u32(out_va) ?? 0u32
+    if (mask & PIM_CHARSET) != 0u32 {
+        let cs = if row_attrs.charset != 0u64 { row_attrs.charset } else { body_cs }
+        let _ = guest_wr_u64(out_va + 8u64, cs)
+    }
+    if (mask & PIM_ENCODINGTYPE) != 0u32 { let _ = guest_wr_u32(out_va + 16u64, row_attrs.encoding) }
+    if (mask & PIM_ROWNUMBER) != 0u32 { let _ = guest_wr_u32(out_va + 20u64, row_num) }
+    if (mask & PIM_FLAGS) != 0u32 { let _ = guest_wr_u32(out_va + 24u64, pair.def.flags) }
+    if (mask & PIM_PROPID) != 0u32 { let _ = guest_wr_u32(out_va + 28u64, pair.id) }
+    if (mask & PIM_VALUES) != 0u32 { let _ = guest_wr_u32(out_va + 32u64, cnt) }
+    if (mask & PIM_VTDEFAULT) != 0u32 { let _ = guest_wr_u16(out_va + 36u64, pair.def.kind) }
+    if (mask & PIM_VTCURRENT) != 0u32 { let _ = guest_wr_u16(out_va + 38u64, row_attrs.kind) }
+    S_OK
+}
+
+pub fn metadata_set(
+    mut st: InetCommCoreState,
+    body_id: u32,
+    name_va: u64,
+    in_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if name_va == 0u64 || in_va == 0u64 || !readable(in_va, MIMEPROPINFO_SIZE) { return E_INVALIDARG }
+    let name = match prop_header_name(st.schema, name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let mask = guest_rd_u32(in_va) ?? 0u32
+    let allowed = PIM_CHARSET | PIM_ENCODINGTYPE | PIM_ROWNUMBER
+    if (mask & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 { return E_INVALIDARG }
+    let .Some(b) = st.bodies.remove(body_id) else { return E_INVALIDARG }
+    if b.membership != MEMBERSHIP_FREE {
+        st.bodies.insert(body_id, move b)
+        return STG_E_ACCESSDENIED
+    }
+    let found_idx: i64 = -1i64
+    for i in 0u64..b.props.len() {
+        if ascii_eq_ci(b.props[i].name, name) {
+            found_idx = i.cast_signed()
+            break
+        }
+    }
+    if found_idx < 0i64 {
+        st.bodies.insert(body_id, move b)
+        return MIME_E_NOT_FOUND
+    }
+    if mask == 0u32 {
+        st.bodies.insert(body_id, move b)
+        return S_OK
+    }
+    let fi = found_idx.cast_unsigned()
+    let row = row_clone(b.props[fi])
+    if (mask & (PIM_CHARSET | PIM_ENCODINGTYPE)) != 0u32 {
+        let attrs = row.attrs
+        if (mask & PIM_CHARSET) != 0u32 {
+            let cs = guest_rd_u64(in_va + 8u64) ?? 0u64
+            if cs != 0u64 && charset_get_info_val(st.charsets, cs).is_none() {
+                st.bodies.insert(body_id, move b)
+                return MIME_E_INVALID_HANDLE
+            }
+            attrs.charset = cs
+        }
+        if (mask & PIM_ENCODINGTYPE) != 0u32 {
+            let enc = guest_rd_u32(in_va + 16u64) ?? 0u32
+            if enc != IET_BINARY && enc != IET_RFC1522 {
+                st.bodies.insert(body_id, move b)
+                return E_INVALIDARG
+            }
+            attrs.encoding = enc
+        }
+        let plain = match row_plain(st.charsets, row) {
+            .Ok(s) => move s
+            .Err(hr) => {
+                st.bodies.insert(body_id, move b)
+                return hr
+            }
+        }
+        let eff_cs = if attrs.charset != 0u64 { attrs.charset } else { b.charset }
+        if encode_property_as(st.charsets, plain, eff_cs, attrs.encoding) is .Err(hr) {
+            st.bodies.insert(body_id, move b)
+            return hr
+        }
+        row.is_wire = false
+        row.wire_bytes = []
+        row.text_val = plain
+        row.attrs = attrs
+    }
+    let resort = false
+    if (mask & PIM_ROWNUMBER) != 0u32 {
+        row.number = guest_rd_u32(in_va + 20u64) ?? 0u32
+        resort = true
+    }
+    let _ = (try b.props.replace(fi, move row)).is_ok()
+    if resort { rows_sort_by_number(mut b.props) }
+    b.revision = wrapping_add_u64(b.revision, 1u64)
+    b.dirty = true
+    st.bodies.insert(body_id, move b)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Batch ops (CopyProps / MoveProps / DeleteExcept)
+// ---------------------------------------------------------------------------
+
+priv fn capture_selected_names(ps: PropSchemaState, count: u32, names_va: u64) -> Result<Set<str>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if (count == 0u32) != (names_va == 0u64) { return .Err(E_INVALIDARG) }
+    let out = Set.new<str>()
+    if count != 0u32 {
+        let .Some(bytes) = checked_mul64(count.to_u64(), 8u64) else { return .Err(E_INVALIDARG) }
+        if !readable(names_va, bytes) { return .Err(E_INVALIDARG) }
+        for i in 0u64..count.to_u64() {
+            let p = guest_rd_u64(names_va + i * 8u64) ?? 0u64
+            let nm = match prop_header_name(ps, p) {
+                .Ok(s) => move s
+                .Err(hr) => return .Err(hr)
+            }
+            let _ = out.insert(ascii_lower(nm))
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn batch_delete_except(
+    mut st: InetCommCoreState,
+    body_id: u32,
+    count: u32,
+    names_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let sel = match capture_selected_names(st.schema, count, names_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let .Some(b) = st.bodies.remove(body_id) else { return E_INVALIDARG }
+    if b.membership != MEMBERSHIP_FREE {
+        st.bodies.insert(body_id, move b)
+        return STG_E_ACCESSDENIED
+    }
+    let before = b.props.len()
+    let kept: Vec<HeaderRow> = []
+    for i in 0u64..b.props.len() {
+        let keep = count != 0u32 && sel.contains(ascii_lower(b.props[i].name.clone()))
+        if keep { kept.push(row_clone(b.props[i])) }
+    }
+    if kept.len() != before {
+        b.props = move kept
+        b.revision = wrapping_add_u64(b.revision, 1u64)
+        b.dirty = true
+    }
+    st.bodies.insert(body_id, move b)
+    S_OK
+}
+
+priv struct NameValPair {
+    name: str
+    value: str
+}
+
+pub fn batch_transfer(
+    mut st: InetCommCoreState,
+    body_id: u32,
+    this_va: u64,
+    count: u32,
+    names_va: u64,
+    dst_va: u64,
+    remove: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if dst_va == 0u64 { return E_INVALIDARG }
+    let sel = match capture_selected_names(st.schema, count, names_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if this_va == dst_va { return S_OK }
+    let rev: u64 = 0u64
+    let entries: Vec<NameValPair> = []
+    if st.bodies.get_view(body_id) is .Some(b) {
+        if remove && b.membership != MEMBERSHIP_FREE { return STG_E_ACCESSDENIED }
+        rev = b.revision
+        for i in 0u64..b.props.len() {
+            let matches = sel.is_empty() || sel.contains(ascii_lower(b.props[i].name.clone()))
+            if matches {
+                let text = match row_plain(st.charsets, b.props[i]) {
+                    .Ok(s) => move s
+                    .Err(hr) => return hr
+                }
+                entries.push(NameValPair { name: b.props[i].name.clone(), value: text })
+            }
+        }
+    } else {
+        return E_INVALIDARG
+    }
+    let sent = Set.new<str>()
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name.clone()
+        let val = entries[i].value.clone()
+        let first = sent.insert(ascii_lower(nm))
+        let nm_bytes = str_to_bytes_vec(nm)
+        nm_bytes.push(0u8)
+        let w_bytes = win32_rt_base.utf8_to_utf16le_z(val)
+        let .Some(sc) = scratch_alloc(mut st, PROPVARIANT_SIZE + nm_bytes.len() + w_bytes.len() + 8u64) else {
+            return E_OUTOFMEMORY
+        }
+        let pv_va = sc
+        let n_va = sc + PROPVARIANT_SIZE
+        let w_va = n_va + nm_bytes.len()
+        let _ = guest_write_slice(n_va, nm_bytes.view_of())
+        let _ = guest_write_slice(w_va, w_bytes.view_of())
+        let _ = write_pv_mini(pv_va, VT_LPWSTR, w_va, 0u64)
+        let slot: u32 = if first { 12u32 } else { 13u32 }
+        let hr = stream_call(mut st, dst_va, slot, [n_va, 0u64, pv_va])
+        scratch_free(mut st, sc)
+        if hr != S_OK { return hr }
+    }
+    if remove {
+        let .Some(b) = st.bodies.remove(body_id) else { return STG_E_REVERTED }
+        if b.revision != rev {
+            st.bodies.insert(body_id, move b)
+            return STG_E_REVERTED
+        }
+        let before = b.props.len()
+        let kept: Vec<HeaderRow> = []
+        for i in 0u64..b.props.len() {
+            let matches = sel.is_empty() || sel.contains(ascii_lower(b.props[i].name.clone()))
+            if !matches { kept.push(row_clone(b.props[i])) }
+        }
+        if kept.len() != before {
+            b.props = move kept
+            b.revision = wrapping_add_u64(b.revision, 1u64)
+            b.dirty = true
+        }
+        st.bodies.insert(body_id, move b)
+    }
+    S_OK
+}
+

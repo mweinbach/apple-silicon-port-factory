@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for S/MIME ESS ASN.1 DER codecs (12 exports) and MIME transfer /
+// RFC 2047 header codecs in win32_inetcomm_core (Wave W5 slot 0x78).
+// Derived from crates/win32-rt/src/misc/inetcomm/ess65.rs tests.
+// Upstream Wine 12.0-rc2 dlls/inetcomm/inetcomm.spec:
+// Copyright (C) 2006-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// ESS65 ASN.1 DER codec and MIME transfer-encoding tests for `win32_inetcomm_core`.
+namespace win32_inetcomm_core
+
+priv fn t_wr_blob(base: u64, off: u64, data_va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(base + off, len.to_u32())
+    let _ = guest_wr_u64(base + off + 8u64, data_va)
+}
+
+priv fn t_ess_encode_buf(
+    mut st: InetCommCoreState,
+    name: str,
+    src_va: u64,
+    flags: u32,
+    para_va: u64,
+) -> (u64, u32) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let pcb = t_alloc(mut st, 4u64)
+    if (flags & CRYPT_ENCODE_ALLOC_FLAG) != 0u32 {
+        let ppv = t_alloc(mut st, 8u64)
+        assert(t_call(mut st, name, [1u64, 0u64, src_va, flags.to_u64(), para_va, ppv, pcb]) == 1u64)
+        return (guest_rd_u64(ppv) ?? 0u64, guest_rd_u32(pcb) ?? 0u32)
+    }
+    assert(t_call(mut st, name, [1u64, 0u64, src_va, flags.to_u64(), para_va, 0u64, pcb]) == 1u64)
+    let need = guest_rd_u32(pcb) ?? 0u32
+    assert(need > 0u32)
+    let buf = t_alloc(mut st, need.to_u64())
+    assert(t_call(mut st, name, [1u64, 0u64, src_va, flags.to_u64(), para_va, buf, pcb]) == 1u64)
+    (buf, guest_rd_u32(pcb) ?? 0u32)
+}
+
+priv fn t_ess_decode_buf(
+    mut st: InetCommCoreState,
+    name: str,
+    der_va: u64,
+    der_len: u32,
+    flags: u32,
+    para_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let pcb = t_alloc(mut st, 4u64)
+    if (flags & CRYPT_DECODE_ALLOC_FLAG) != 0u32 {
+        let ppv = t_alloc(mut st, 8u64)
+        assert(t_call(mut st, name, [1u64, 0u64, der_va, der_len.to_u64(), flags.to_u64(), para_va, ppv, pcb]) == 1u64)
+        return guest_rd_u64(ppv) ?? 0u64
+    }
+    assert(t_call(mut st, name, [1u64, 0u64, der_va, der_len.to_u64(), flags.to_u64(), para_va, 0u64, pcb]) == 1u64)
+    let need = guest_rd_u32(pcb) ?? 0u32
+    let buf = t_alloc(mut st, need.to_u64())
+    assert(t_call(mut st, name, [1u64, 0u64, der_va, der_len.to_u64(), flags.to_u64(), para_va, buf, pcb]) == 1u64)
+    buf
+}
+
+test "inetcomm_ess_content_hint_receipt_and_allocators" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockInetCommHost(ctrl) } {
+            // 1. EssContentHint + sizing + ERROR_MORE_DATA + ALLOC_FLAG + custom para.
+            let hint = t_alloc(mut st, ESS_CONTENT_HINTS_SIZE)
+            let desc = t_wstr(mut st, "Report")
+            let oid = t_cstr(mut st, "1.2.840.113549.1.7.1")
+            let _ = guest_wr_u64(hint, desc)
+            let _ = guest_wr_u64(hint + 8u64, oid)
+            let (der_va, der_len) = t_ess_encode_buf(mut st, "EssContentHintEncodeEx", hint, 0u32, 0u64)
+
+            // Too-small caller buffer -> FALSE + ERROR_MORE_DATA.
+            let pcb_sm = t_alloc(mut st, 4u64)
+            let _ = guest_wr_u32(pcb_sm, 2u32)
+            let sm_buf = t_alloc(mut st, 8u64)
+            assert(t_call(mut st, "EssContentHintEncodeEx", [1u64, 0u64, hint, 0u64, 0u64, sm_buf, pcb_sm]) == 0u64)
+            assert(win32_rt_base.tls_get_last_error() == ERROR_MORE_DATA)
+            assert(guest_rd_u32(pcb_sm) == .Some(der_len))
+
+            // Decode with CRYPT_DECODE_ALLOC_FLAG + LocalAlloc.
+            let dec = t_ess_decode_buf(mut st, "EssContentHintDecodeEx", der_va, der_len, CRYPT_DECODE_ALLOC_FLAG, 0u64)
+            assert(t_rd_wstr(guest_rd_u64(dec) ?? 0u64) == "Report")
+            assert(t_rd_cstr(guest_rd_u64(dec + 8u64) ?? 0u64) == "1.2.840.113549.1.7.1")
+
+            // Custom CRYPT_ENCODE_PARA allocator & mismatched para rejection.
+            let para = t_alloc(mut st, 24u64)
+            let _ = guest_wr_u32(para, 24u32)
+            let _ = guest_wr_u64(para + 8u64, t_fn(TK_CUSTOM, 0u64))
+            let _ = guest_wr_u64(para + 16u64, t_fn(TK_CUSTOM, 1u64))
+            let (cder_va, cder_len) = t_ess_encode_buf(mut st, "EssContentHintEncodeEx", hint, CRYPT_ENCODE_ALLOC_FLAG, para)
+            assert(cder_va != 0u64 && cder_len == der_len)
+            assert(tc_rd(ctrl, TC_CUSTOM_ALLOC_CNT) == 1u64)
+
+            let bad_para = t_alloc(mut st, 24u64)
+            let _ = guest_wr_u32(bad_para, 24u32)
+            let _ = guest_wr_u64(bad_para + 8u64, t_fn(TK_CUSTOM, 0u64))
+            let _ = guest_wr_u64(bad_para + 16u64, 0u64)
+            let ppv = t_alloc(mut st, 8u64)
+            assert(t_call(mut st, "EssContentHintEncodeEx", [1u64, 0u64, hint, CRYPT_ENCODE_ALLOC_FLAG.to_u64(), bad_para, ppv, pcb_sm]) == 0u64)
+            assert(win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER)
+
+            // 2. EssReceipt with CRYPT_DECODE_NOCOPY_FLAG on originatorSignatureValue.
+            let rcpt = t_alloc(mut st, ESS_RECEIPT_SIZE)
+            let _ = guest_wr_u32(rcpt, 1u32)
+            let _ = guest_wr_u64(rcpt + 0x08u64, oid)
+            let cid = t_bytes(mut st, [0x10u8, 0x20u8, 0x30u8])
+            let sig = t_bytes(mut st, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+            t_wr_blob(rcpt, 0x10u64, cid, 3u64)
+            t_wr_blob(rcpt, 0x20u64, sig, 4u64)
+            let (r_der, r_len) = t_ess_encode_buf(mut st, "EssReceiptEncodeEx", rcpt, 0u32, 0u64)
+            let r_dec = t_ess_decode_buf(mut st, "EssReceiptDecodeEx", r_der, r_len, CRYPT_DECODE_NOCOPY_FLAG, 0u64)
+            assert(guest_rd_u32(r_dec) == .Some(1u32))
+            assert(guest_rd_u32(r_dec + 0x10u64) == .Some(3u32))
+            let sig_ptr = guest_rd_u64(r_dec + 0x28u64) ?? 0u64
+            assert(sig_ptr >= r_der && sig_ptr + 4u64 <= r_der + r_len.to_u64())
+            assert(guest_rd_u8(sig_ptr) == .Some(0xAAu8))
+
+            // 3. Invalid DER errors (EOD, BADTAG).
+            let pcb_err = t_alloc(mut st, 4u64)
+            assert(t_call(mut st, "EssReceiptDecodeEx", [1u64, 0u64, r_der, 0u64, 0u64, 0u64, 0u64, pcb_err]) == 0u64)
+            assert(win32_rt_base.tls_get_last_error() == CRYPT_E_ASN1_EOD)
+            let bad_tag = t_bytes(mut st, [0x04u8, 0x01u8, 0x00u8])
+            assert(t_call(mut st, "EssReceiptDecodeEx", [1u64, 0u64, bad_tag, 3u64, 0u64, 0u64, 0u64, pcb_err]) == 0u64)
+            assert(win32_rt_base.tls_get_last_error() == CRYPT_E_ASN1_BADTAG)
+        }
+        st.destroy()
+    }
+}
+
+test "inetcomm_ess_key_exch_ml_history_request_and_security_label" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
+        let ctrl = t_make_ctrl(mut st)
+        provide { MockInetCommHost(ctrl) } {
+            let issuer = t_bytes(mut st, [0x30u8, 0x00u8])
+            let serial_le = t_bytes(mut st, [0x34u8, 0x12u8]) // 0x1234 LE
+            let skid = t_bytes(mut st, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+            let .Some(ft) = systemtime_to_filetime_ticks(SimpleSystemTime {
+                year: 2025u16, month: 6u16, day_of_week: 0u16, day: 15u16,
+                hour: 12u16, minute: 30u16, second: 45u16, millis: 0u16,
+            }) else { assert(false); return }
+
+            // 1. EssKeyExchPreference: choice 1 (IssuerAndSerial), choice 2 (RecipientKeyId + date + other), choice 3 (SubjectAltKeyId).
+            let kep = t_alloc(mut st, ESS_KEY_EXCH_PREF_SIZE)
+            let _ = guest_wr_u32(kep, KEY_EXCH_CHOICE_ISSUER_SERIAL)
+            t_wr_blob(kep, 0x08u64, issuer, 2u64)
+            t_wr_blob(kep, 0x18u64, serial_le, 2u64)
+            let (k1_der, k1_len) = t_ess_encode_buf(mut st, "EssKeyExchPreferenceEncodeEx", kep, 0u32, 0u64)
+            let k1_dec = t_ess_decode_buf(mut st, "EssKeyExchPreferenceDecodeEx", k1_der, k1_len, 0u32, 0u64)
+            assert(guest_rd_u32(k1_dec) == .Some(KEY_EXCH_CHOICE_ISSUER_SERIAL))
+            let sp = guest_rd_u64(k1_dec + 0x20u64) ?? 0u64
+            assert(guest_rd_u8(sp) == .Some(0x34u8) && guest_rd_u8(sp + 1u64) == .Some(0x12u8))
+
+            let other = t_alloc(mut st, ESS_OTHER_KEY_ATTR_SIZE)
+            let _ = guest_wr_u64(other, t_cstr(mut st, "1.2.3.4"))
+            t_wr_blob(other, 0x08u64, t_bytes(mut st, [0x05u8, 0x00u8]), 2u64)
+            let kep2 = t_alloc(mut st, ESS_KEY_EXCH_PREF_SIZE)
+            let _ = guest_wr_u32(kep2, KEY_EXCH_CHOICE_RECIPIENT_KEY_ID)
+            t_wr_blob(kep2, 0x08u64, skid, 4u64)
+            let _ = guest_wr_u32(kep2 + 0x28u64, (ft & 0xFFFF_FFFFu64).to_u32())
+            let _ = guest_wr_u32(kep2 + 0x2Cu64, ((ft >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+            let _ = guest_wr_u64(kep2 + 0x30u64, other)
+            let (k2_der, k2_len) = t_ess_encode_buf(mut st, "EssKeyExchPreferenceEncodeEx", kep2, 0u32, 0u64)
+            let k2_dec = t_ess_decode_buf(mut st, "EssKeyExchPreferenceDecodeEx", k2_der, k2_len, 0u32, 0u64)
+            assert(guest_rd_u32(k2_dec) == .Some(KEY_EXCH_CHOICE_RECIPIENT_KEY_ID))
+            let lo2 = (guest_rd_u32(k2_dec + 0x28u64) ?? 0u32).to_u64()
+            let hi2 = (guest_rd_u32(k2_dec + 0x2Cu64) ?? 0u32).to_u64()
+            assert((lo2 | (hi2 << 32u64)) == ft)
+            assert(t_rd_cstr(guest_rd_u64(guest_rd_u64(k2_dec + 0x30u64) ?? 0u64) ?? 0u64) == "1.2.3.4")
+
+            let kep3 = t_alloc(mut st, ESS_KEY_EXCH_PREF_SIZE)
+            let _ = guest_wr_u32(kep3, KEY_EXCH_CHOICE_SUBJECT_ALT_KEY_ID)
+            t_wr_blob(kep3, 0x08u64, skid, 4u64)
+            let (k3_der, k3_len) = t_ess_encode_buf(mut st, "EssKeyExchPreferenceEncodeEx", kep3, 0u32, 0u64)
+            let k3_dec = t_ess_decode_buf(mut st, "EssKeyExchPreferenceDecodeEx", k3_der, k3_len, 0u32, 0u64)
+            assert(guest_rd_u32(k3_dec) == .Some(KEY_EXCH_CHOICE_SUBJECT_ALT_KEY_ID))
+
+            // 2. EssMLHistory (2 entries: SKID + none, IssuerAndSerial + insteadOf).
+            let mldata = t_alloc(mut st, ESS_ML_DATA_SIZE * 2u64)
+            let _ = guest_wr_u32(mldata, ML_ID_SUBJECT_KEY_ID)
+            t_wr_blob(mldata, 0x28u64, skid, 4u64)
+            let _ = guest_wr_u32(mldata + 0x38u64, (ft & 0xFFFF_FFFFu64).to_u32())
+            let _ = guest_wr_u32(mldata + 0x3Cu64, ((ft >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+            let _ = guest_wr_u32(mldata + 0x40u64, ML_POLICY_NONE)
+
+            let e1 = mldata + ESS_ML_DATA_SIZE
+            let _ = guest_wr_u32(e1, ML_ID_ISSUER_SERIAL)
+            t_wr_blob(e1, 0x08u64, serial_le, 2u64)
+            t_wr_blob(e1, 0x18u64, issuer, 2u64)
+            let _ = guest_wr_u32(e1 + 0x38u64, (ft & 0xFFFF_FFFFu64).to_u32())
+            let _ = guest_wr_u32(e1 + 0x3Cu64, ((ft >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+            let _ = guest_wr_u32(e1 + 0x40u64, ML_POLICY_INSTEAD_OF)
+            let gn_arr = t_alloc(mut st, ESS_BLOB_SIZE)
+            t_wr_blob(gn_arr, 0u64, issuer, 2u64)
+            let _ = guest_wr_u32(e1 + 0x44u64, 1u32)
+            let _ = guest_wr_u64(e1 + 0x48u64, gn_arr)
+
+            let mlh = t_alloc(mut st, ESS_ML_HISTORY_SIZE)
+            let _ = guest_wr_u32(mlh, 2u32)
+            let _ = guest_wr_u64(mlh + 0x08u64, mldata)
+            let (m_der, m_len) = t_ess_encode_buf(mut st, "EssMLHistoryEncodeEx", mlh, 0u32, 0u64)
+            let m_dec = t_ess_decode_buf(mut st, "EssMLHistoryDecodeEx", m_der, m_len, 0u32, 0u64)
+            assert(guest_rd_u32(m_dec) == .Some(2u32))
+            let rg_dec = guest_rd_u64(m_dec + 0x08u64) ?? 0u64
+            assert(guest_rd_u32(rg_dec + 0x40u64) == .Some(ML_POLICY_NONE))
+            assert(guest_rd_u32(rg_dec + ESS_ML_DATA_SIZE + 0x40u64) == .Some(ML_POLICY_INSTEAD_OF))
+            assert(guest_rd_u32(rg_dec + ESS_ML_DATA_SIZE + 0x44u64) == .Some(1u32))
+
+            // 3. EssReceiptRequest (tier & GeneralNames).
+            let rr = t_alloc(mut st, ESS_RECEIPT_REQUEST_SIZE)
+            t_wr_blob(rr, 0u64, skid, 4u64)
+            let _ = guest_wr_u32(rr + 0x10u64, 1u32) // firstTierRecipients
+            let _ = guest_wr_u32(rr + 0x20u64, 1u32)
+            let _ = guest_wr_u64(rr + 0x28u64, gn_arr)
+            let (rr_der, rr_len) = t_ess_encode_buf(mut st, "EssReceiptRequestEncodeEx", rr, 0u32, 0u64)
+            let rr_dec = t_ess_decode_buf(mut st, "EssReceiptRequestDecodeEx", rr_der, rr_len, 0u32, 0u64)
+            assert(guest_rd_u32(rr_dec + 0x10u64) == .Some(1u32))
+            assert(guest_rd_u32(rr_dec + 0x20u64) == .Some(1u32))
+
+            // 4. EssSecurityLabel (canonical DER SET tag order + category sort).
+            let cats = t_alloc(mut st, ESS_SECURITY_CATEGORY_SIZE * 2u64)
+            let _ = guest_wr_u64(cats, t_cstr(mut st, "1.2.3.9"))
+            t_wr_blob(cats, 0x08u64, t_bytes(mut st, [0x02u8, 0x01u8, 0x09u8]), 3u64)
+            let _ = guest_wr_u64(cats + ESS_SECURITY_CATEGORY_SIZE, t_cstr(mut st, "1.2.3.1"))
+            t_wr_blob(cats + ESS_SECURITY_CATEGORY_SIZE, 0x08u64, t_bytes(mut st, [0x02u8, 0x01u8, 0x01u8]), 3u64)
+            let sl = t_alloc(mut st, ESS_SECURITY_LABEL_SIZE)
+            let _ = guest_wr_u64(sl, t_cstr(mut st, "1.2.840.113549.1.9.16.2.2"))
+            let _ = guest_wr_u32(sl + 0x08u64, 1u32)
+            let _ = guest_wr_u32(sl + 0x0Cu64, 3u32) // confidential
+            let _ = guest_wr_u64(sl + 0x10u64, t_wstr(mut st, "CONF"))
+            let _ = guest_wr_u32(sl + 0x18u64, 2u32)
+            let _ = guest_wr_u64(sl + 0x20u64, cats)
+            let (s_der, s_len) = t_ess_encode_buf(mut st, "EssSecurityLabelEncodeEx", sl, 0u32, 0u64)
+            // First child tag inside SET (0x31) must be INTEGER (0x02) (canonical DER SET order).
+            assert(guest_rd_u8(s_der) == .Some(ASN1_SET))
+            assert(guest_rd_u8(s_der + 2u64) == .Some(ASN1_INTEGER))
+            let s_dec = t_ess_decode_buf(mut st, "EssSecurityLabelDecodeEx", s_der, s_len, 0u32, 0u64)
+            assert(t_rd_cstr(guest_rd_u64(s_dec) ?? 0u64) == "1.2.840.113549.1.9.16.2.2")
+            assert(guest_rd_u32(s_dec + 0x08u64) == .Some(1u32))
+            assert(guest_rd_u32(s_dec + 0x0Cu64) == .Some(3u32))
+            assert(t_rd_wstr(guest_rd_u64(s_dec + 0x10u64) ?? 0u64) == "CONF")
+            assert(guest_rd_u32(s_dec + 0x18u64) == .Some(2u32))
+            let dcats = guest_rd_u64(s_dec + 0x20u64) ?? 0u64
+            // Sorted lexicographically: 1.2.3.1 comes before 1.2.3.9.
+            assert(t_rd_cstr(guest_rd_u64(dcats) ?? 0u64) == "1.2.3.1")
+            assert(t_rd_cstr(guest_rd_u64(dcats + ESS_SECURITY_CATEGORY_SIZE) ?? 0u64) == "1.2.3.9")
+        }
+        st.destroy()
+    }
+}
+
+test "inetcomm_transfer_base64_qp_and_rfc2047" {
+    let b64 = std_base64_encode(str_to_bytes_vec("hello world").view_of())
+    assert(b64 == "aGVsbG8gd29ybGQ=")
+    let .Some(dec) = std_base64_decode(str_to_bytes_vec(b64).view_of()) else { assert(false); return }
+    assert(bytes_to_utf8_lossy(dec.view_of()) == "hello world")
+
+    let cs = charset_state_new()
+    provide { InetCommCoreHost.Unavailable } {
+        let .Ok(hdr) = decode_header_raw(cs, str_to_bytes_vec("=?UTF-8?B?Q2Fmw6k=?=").view_of(), 0u64) else {
+            assert(false)
+            return
+        }
+        assert(hdr.text == "Caf\u{00E9}")
+    }
+}

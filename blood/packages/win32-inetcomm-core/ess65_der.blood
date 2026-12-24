@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/ess65.rs (RFC 2634 / RFC 2633).
+// Upstream Wine 12.0-rc2 dlls/inetcomm/inetcomm.spec:
+// Copyright (C) 2006-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// S/MIME ESS (RFC 2634 / RFC 2633) ASN.1 DER primitives, single-buffer
+/// relocating `DecodeArena`, `CRYPT_{ENCODE,DECODE}_PARA` allocator handling,
+/// and `GeneralizedTime` <-> `FILETIME` conversion.
+namespace win32_inetcomm_core
+
+// ---------------------------------------------------------------------------
+// Guest memory & allocator helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct AllocPair {
+    pub alloc_fn: u64
+    pub free_fn: u64
+}
+
+pub fn ess_rd_u32(base: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u32(base + off) ?? 0u32
+}
+
+pub fn ess_rd_i32(base: u64, off: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    (guest_rd_u32(base + off) ?? 0u32).cast_signed()
+}
+
+pub fn ess_rd_u64(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(base + off) ?? 0u64
+}
+
+pub fn ess_rd_filetime(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let lo = (guest_rd_u32(base + off) ?? 0u32).to_u64()
+    let hi = (guest_rd_u32(base + off + 4u64) ?? 0u32).to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn ess_read_guest_bytes(ptr_addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if len == 0u64 { return .Ok([]) }
+    if len > MAX_ESS_ENCODED_BYTES || !readable(ptr_addr, len) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(v) = guest_read_vec(ptr_addr, len) else { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(move v)
+}
+
+pub fn ess_read_guest_blob(base: u64, off: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let cb = ess_rd_u32(base, off).to_u64()
+    let pb = ess_rd_u64(base, off + 8u64)
+    ess_read_guest_bytes(pb, cb)
+}
+
+pub fn ess_read_guest_cstr(ptr_addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if ptr_addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Ok(raw) = read_cstr_checked(ptr_addr, MAX_ESS_OID_STR_LEN) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(bytes_to_utf8_lossy(raw.view_of()))
+}
+
+pub fn ess_read_guest_wstr(ptr_addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if ptr_addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Ok(units) = read_wstr_units_checked(ptr_addr, MAX_ESS_WSTR_UNITS) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(units_to_utf8_lossy(units.view_of()))
+}
+
+priv fn ess_valid_cb(fn_va: u64) -> bool needs { InetCommCoreHost } {
+    fn_va != 0u64
+        && (decode_vtable_va(fn_va).is_some()
+            || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, fn_va).is_some()
+            || InetCommCoreHost.is_callable(fn_va))
+}
+
+pub fn ess_resolve_alloc_para(para: u64) -> Result<AllocPair, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if para == 0u64 {
+        return .Ok(AllocPair { alloc_fn: 0u64, free_fn: 0u64 })
+    }
+    if !readable(para, 4u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let cb_size = guest_rd_u32(para) ?? 0u32
+    let pfn_alloc: u64 = 0u64
+    let pfn_free: u64 = 0u64
+    if cb_size >= 16u32 {
+        if !readable(para, 16u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        pfn_alloc = guest_rd_u64(para + 8u64) ?? 0u64
+        if pfn_alloc != 0u64 && !ess_valid_cb(pfn_alloc) {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if cb_size >= 24u32 {
+        if !readable(para, 24u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        pfn_free = guest_rd_u64(para + 16u64) ?? 0u64
+        if pfn_free != 0u64 && !ess_valid_cb(pfn_free) {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if (pfn_alloc == 0u64) != (pfn_free == 0u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(AllocPair { alloc_fn: pfn_alloc, free_fn: pfn_free })
+}
+
+pub fn ess_guest_alloc(
+    mut st: InetCommCoreState,
+    pfn_alloc: u64,
+    size: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let count = if size == 0u64 { 1u64 } else { size }
+    if pfn_alloc != 0u64 {
+        match call_fn_raw(mut st, pfn_alloc, [count]) {
+            .Some(p) => .Ok(p)
+            .None => .Err(ERROR_CALL_NOT_IMPLEMENTED)
+        }
+    } else {
+        match InetCommCoreHost.local_alloc(count) {
+            .Handled(p) => .Ok(p)
+            .Unavailable => .Err(ERROR_CALL_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+pub fn ess_guest_free(
+    mut st: InetCommCoreState,
+    pfn_free: u64,
+    mem: u64,
+) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if mem == 0u64 { return }
+    if pfn_free != 0u64 {
+        let _ = call_fn_raw(mut st, pfn_free, [mem])
+    } else {
+        let _ = InetCommCoreHost.local_free(mem)
+    }
+}
+
+pub fn ess_fail_output(
+    dw_flags: u32,
+    alloc_flag: u32,
+    pv_out: u64,
+    pcb_out: u64,
+    code: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if (dw_flags & alloc_flag) != 0u32 && pv_out != 0u64 && writable(pv_out, 8u64) {
+        let _ = guest_wr_u64(pv_out, 0u64)
+    }
+    if pcb_out != 0u64 && writable(pcb_out, 4u64) {
+        let _ = guest_wr_u32(pcb_out, 0u32)
+    }
+    win32_rt_base.tls_set_last_error(code)
+    WIN32_FALSE
+}
+
+pub fn ess_finish_encode(
+    mut st: InetCommCoreState,
+    der: [u8],
+    dw_flags: u32,
+    p_encode_para: u64,
+    pv_encoded: u64,
+    pcb_encoded: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if der.len() > std.u32.MAX.to_u64() {
+        return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, CRYPT_E_ASN1_OVERFLOW)
+    }
+    let need = der.len().to_u32()
+    if (dw_flags & CRYPT_ENCODE_ALLOC_FLAG) != 0u32 {
+        if pv_encoded == 0u64 || !writable(pv_encoded, 8u64) {
+            return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, ERROR_INVALID_PARAMETER)
+        }
+        let pair = match ess_resolve_alloc_para(p_encode_para) {
+            .Ok(p) => p
+            .Err(e) => return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, e)
+        }
+        let mem = match ess_guest_alloc(mut st, pair.alloc_fn, der.len()) {
+            .Ok(p) => p
+            .Err(e) => return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, e)
+        }
+        if mem == 0u64 {
+            return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, E_OUTOFMEMORY_U32)
+        }
+        if !writable(mem, der.len()) || !writable(pv_encoded, 8u64) || !writable(pcb_encoded, 4u64) {
+            ess_guest_free(mut st, pair.free_fn, mem)
+            return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, ERROR_INVALID_PARAMETER)
+        }
+        if der.len() > 0u64 && !guest_write_slice(mem, der) {
+            ess_guest_free(mut st, pair.free_fn, mem)
+            return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, ERROR_INVALID_PARAMETER)
+        }
+        let _ = guest_wr_u64(pv_encoded, mem)
+        let _ = guest_wr_u32(pcb_encoded, need)
+        return WIN32_TRUE
+    }
+    if pv_encoded == 0u64 {
+        let _ = guest_wr_u32(pcb_encoded, need)
+        return WIN32_TRUE
+    }
+    let cap = guest_rd_u32(pcb_encoded) ?? 0u32
+    if cap < need {
+        let _ = guest_wr_u32(pcb_encoded, need)
+        win32_rt_base.tls_set_last_error(ERROR_MORE_DATA)
+        return WIN32_FALSE
+    }
+    if !writable(pv_encoded, der.len()) {
+        return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, ERROR_INVALID_PARAMETER)
+    }
+    if der.len() > 0u64 && !guest_write_slice(pv_encoded, der) {
+        return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(pcb_encoded, need)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Single-buffer relocating DecodeArena
+// ---------------------------------------------------------------------------
+
+pub struct DecodeArena {
+    pub buf: Vec<u8>
+    pub relocs: Vec<u64>
+    pub nocopy: bool
+    pub root_guest_addr: u64
+}
+
+pub fn arena_new(dw_flags: u32, root_guest_addr: u64) -> DecodeArena {
+    DecodeArena {
+        buf: Vec.with_capacity<u8>(256u64)
+        relocs: Vec.with_capacity<u64>(16u64)
+        nocopy: (dw_flags & CRYPT_DECODE_NOCOPY_FLAG) != 0u32
+        root_guest_addr
+    }
+}
+
+pub fn arena_alloc(mut a: DecodeArena, size: u64, align: u64) -> u64 {
+    let al = if align == 0u64 { 1u64 } else { align }
+    let rem = a.buf.len() % al
+    if rem != 0u64 {
+        let pad = al - rem
+        for _ in 0u64..pad {
+            a.buf.push(0u8)
+        }
+    }
+    let off = a.buf.len()
+    for _ in 0u64..size {
+        a.buf.push(0u8)
+    }
+    off
+}
+
+pub fn arena_push_bytes(mut a: DecodeArena, data: [u8], align: u64) -> Option<u64> {
+    if data.len() == 0u64 { return .None }
+    let off = arena_alloc(mut a, data.len(), align)
+    for i in 0u64..data.len() {
+        a.buf[off + i] = data[i]
+    }
+    .Some(off)
+}
+
+pub fn arena_push_cstr(mut a: DecodeArena, s: str) -> u64 {
+    let off = a.buf.len()
+    for i in 0u64..s.len() {
+        a.buf.push(s.byte(i))
+    }
+    a.buf.push(0u8)
+    off
+}
+
+pub fn arena_push_wstr(mut a: DecodeArena, s: str) -> u64 {
+    let units = str_to_utf16_units(s)
+    let off = arena_alloc(mut a, (units.len() + 1u64) * 2u64, 2u64)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        a.buf[off + i * 2u64] = (u & 0xFFu16).to_u8()
+        a.buf[off + i * 2u64 + 1u64] = (u >> 8u16).to_u8()
+    }
+    a.buf[off + units.len() * 2u64] = 0u8
+    a.buf[off + units.len() * 2u64 + 1u64] = 0u8
+    off
+}
+
+pub fn arena_wr_u32(mut a: DecodeArena, off: u64, v: u32) {
+    a.buf[off] = (v & 0xFFu32).to_u8()
+    a.buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    a.buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    a.buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn arena_wr_i32(mut a: DecodeArena, off: u64, v: i32) {
+    arena_wr_u32(mut a, off, v.cast_unsigned())
+}
+
+pub fn arena_wr_u64(mut a: DecodeArena, off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        a.buf[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+pub fn arena_wr_filetime(mut a: DecodeArena, off: u64, ft: u64) {
+    arena_wr_u32(mut a, off, (ft & 0xFFFF_FFFFu64).to_u32())
+    arena_wr_u32(mut a, off + 4u64, ((ft >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+pub fn arena_wr_ptr(mut a: DecodeArena, field_off: u64, target_off: Option<u64>) {
+    match target_off {
+        .Some(t) => {
+            arena_wr_u64(mut a, field_off, t)
+            a.relocs.push(field_off)
+        }
+        .None => arena_wr_u64(mut a, field_off, 0u64)
+    }
+}
+
+pub fn arena_wr_blob_copy(mut a: DecodeArena, blob_off: u64, data: [u8], align: u64) {
+    arena_wr_u32(mut a, blob_off, data.len().to_u32())
+    let ptr_off = arena_push_bytes(mut a, data, align)
+    arena_wr_ptr(mut a, blob_off + 8u64, ptr_off)
+}
+
+pub fn arena_wr_blob_maybe_nocopy(mut a: DecodeArena, blob_off: u64, data: [u8], root_offset: u64) {
+    arena_wr_u32(mut a, blob_off, data.len().to_u32())
+    if data.len() == 0u64 {
+        arena_wr_u64(mut a, blob_off + 8u64, 0u64)
+        return
+    }
+    if a.nocopy {
+        let gp = wrapping_add_u64(a.root_guest_addr, root_offset)
+        arena_wr_u64(mut a, blob_off + 8u64, gp)
+    } else {
+        let ptr_off = arena_push_bytes(mut a, data, 8u64)
+        arena_wr_ptr(mut a, blob_off + 8u64, ptr_off)
+    }
+}
+
+priv fn arena_rd_u64(buf: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (buf[off + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+priv fn arena_copy_relocated(a: DecodeArena, dst: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if a.buf.len() > 0u64 && !guest_write_slice(dst, a.buf.view_of()) {
+        return false
+    }
+    for i in 0u64..a.relocs.len() {
+        let field_off = a.relocs[i]
+        let rel = arena_rd_u64(a.buf.view_of(), field_off)
+        if !guest_wr_u64(wrapping_add_u64(dst, field_off), wrapping_add_u64(dst, rel)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn arena_finish(
+    mut st: InetCommCoreState,
+    a: DecodeArena,
+    dw_flags: u32,
+    p_decode_para: u64,
+    pv_struct_info: u64,
+    pcb_struct_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if a.buf.len() > std.u32.MAX.to_u64() {
+        return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, CRYPT_E_ASN1_OVERFLOW)
+    }
+    let need = a.buf.len().to_u32()
+    if (dw_flags & CRYPT_DECODE_ALLOC_FLAG) != 0u32 {
+        if pv_struct_info == 0u64 || !writable(pv_struct_info, 8u64) {
+            return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, ERROR_INVALID_PARAMETER)
+        }
+        let pair = match ess_resolve_alloc_para(p_decode_para) {
+            .Ok(p) => p
+            .Err(e) => return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, e)
+        }
+        let mem = match ess_guest_alloc(mut st, pair.alloc_fn, a.buf.len()) {
+            .Ok(p) => p
+            .Err(e) => return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, e)
+        }
+        if mem == 0u64 {
+            return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, E_OUTOFMEMORY_U32)
+        }
+        if !writable(mem, a.buf.len()) || !writable(pv_struct_info, 8u64) || !writable(pcb_struct_info, 4u64) {
+            ess_guest_free(mut st, pair.free_fn, mem)
+            return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, ERROR_INVALID_PARAMETER)
+        }
+        if !arena_copy_relocated(a, mem) {
+            ess_guest_free(mut st, pair.free_fn, mem)
+            return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, ERROR_INVALID_PARAMETER)
+        }
+        let _ = guest_wr_u64(pv_struct_info, mem)
+        let _ = guest_wr_u32(pcb_struct_info, need)
+        return WIN32_TRUE
+    }
+    if pv_struct_info == 0u64 {
+        let _ = guest_wr_u32(pcb_struct_info, need)
+        return WIN32_TRUE
+    }
+    let cap = guest_rd_u32(pcb_struct_info) ?? 0u32
+    if cap < need {
+        let _ = guest_wr_u32(pcb_struct_info, need)
+        win32_rt_base.tls_set_last_error(ERROR_MORE_DATA)
+        return WIN32_FALSE
+    }
+    if !writable(pv_struct_info, a.buf.len()) {
+        return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, ERROR_INVALID_PARAMETER)
+    }
+    if !arena_copy_relocated(a, pv_struct_info) {
+        return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(pcb_struct_info, need)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// ASN.1 DER TLV index-span parser & builder
+// ---------------------------------------------------------------------------
+
+/// Offset-addressed TLV referencing the root decoded buffer (`raw`).
+@derive(Copy, Eq, Show)
+pub struct DerSpan {
+    pub tag: u8
+    pub raw_start: u64
+    pub raw_end: u64
+    pub val_start: u64
+    pub val_end: u64
+}
+
+pub fn parse_der_tlv(root: [u8], pos: u64, end_limit: u64) -> Result<DerSpan, u32> {
+    if end_limit < pos || end_limit - pos < 2u64 {
+        return .Err(CRYPT_E_ASN1_EOD)
+    }
+    let tag = root[pos]
+    let lb = root[pos + 1u64]
+    let hdr: u64 = 2u64
+    let len: u64 = 0u64
+    if (lb & 0x80u8) == 0u8 {
+        len = lb.to_u64()
+    } else {
+        let n = (lb & 0x7Fu8).to_u64()
+        if n == 0u64 || n > 4u64 {
+            return .Err(CRYPT_E_ASN1_CORRUPT)
+        }
+        if end_limit - pos < 2u64 + n {
+            return .Err(CRYPT_E_ASN1_EOD)
+        }
+        let v: u64 = 0u64
+        for i in 0u64..n {
+            v = (v << 8u64) | root[pos + 2u64 + i].to_u64()
+        }
+        hdr = 2u64 + n
+        len = v
+    }
+    let .Some(total) = checked_add64(hdr, len) else { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    if total > end_limit - pos {
+        return .Err(CRYPT_E_ASN1_EOD)
+    }
+    .Ok(DerSpan {
+        tag
+        raw_start: pos
+        raw_end: pos + total
+        val_start: pos + hdr
+        val_end: pos + total
+    })
+}
+
+pub fn parse_der_children(root: [u8], start: u64, end_limit: u64) -> Result<Vec<DerSpan>, u32> {
+    let out: Vec<DerSpan> = []
+    let pos = start
+    while pos < end_limit {
+        if out.len() >= MAX_ESS_SEQ_ELEMENTS {
+            return .Err(CRYPT_E_ASN1_OVERFLOW)
+        }
+        let item = match parse_der_tlv(root, pos, end_limit) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        pos = item.raw_end
+        out.push(item)
+    }
+    .Ok(move out)
+}
+
+pub fn validate_open_type(raw: [u8]) -> Result<(), u32> {
+    if raw.len() == 0u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let item = match parse_der_tlv(raw, 0u64, raw.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if item.raw_end != raw.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    .Ok(())
+}
+
+pub fn der_tlv(tag: u8, val: [u8]) -> Vec<u8> {
+    let len = val.len()
+    let out = Vec.with_capacity<u8>(len + 6u64)
+    out.push(tag)
+    if len < 0x80u64 {
+        out.push(len.to_u8())
+    } else if len <= 0xFFu64 {
+        out.push(0x81u8)
+        out.push(len.to_u8())
+    } else if len <= 0xFFFFu64 {
+        out.push(0x82u8)
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    } else if len <= 0xFF_FFFFu64 {
+        out.push(0x83u8)
+        out.push(((len >> 16u64) & 0xFFu64).to_u8())
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    } else {
+        out.push(0x84u8)
+        out.push(((len >> 24u64) & 0xFFu64).to_u8())
+        out.push(((len >> 16u64) & 0xFFu64).to_u8())
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    }
+    vec_extend_slice(mut out, val)
+    out
+}
+
+pub fn slice_copy(root: [u8], start: u64, end_pos: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(end_pos - start)
+    for i in start..end_pos {
+        out.push(root[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// OID, integer, and GeneralizedTime DER codecs
+// ---------------------------------------------------------------------------
+
+priv fn encode_oid_subid(v_in: u64, mut out: Vec<u8>) {
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    let v = v_in
+    tmp[n] = (v & 0x7Fu64).to_u8()
+    n += 1u64
+    v = v >> 7u64
+    while v != 0u64 {
+        tmp[n] = ((v & 0x7Fu64).to_u8()) | 0x80u8
+        n += 1u64
+        v = v >> 7u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push(tmp[n])
+    }
+}
+
+pub fn encode_oid_body(oid: str) -> Result<Vec<u8>, u32> {
+    if oid.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let arcs: Vec<u32> = []
+    let parts = oid.split(".")
+    for i in 0u64..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+        for j in 0u64..part.len() {
+            if !is_ascii_digit(part.byte(j)) { return .Err(ERROR_INVALID_PARAMETER) }
+        }
+        let parsed_opt: Option<u64> = try std.num.parse_u64(part)
+        let .Some(v64) = parsed_opt else { return .Err(ERROR_INVALID_PARAMETER) }
+        if v64 > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_PARAMETER) }
+        arcs.push(v64.to_u32())
+        if arcs.len() > MAX_ESS_OID_ARCS { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    }
+    if arcs.len() < 2u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let a0 = arcs[0u64]
+    let a1 = arcs[1u64]
+    if a0 > 2u32 || (a0 < 2u32 && a1 >= 40u32) { return .Err(ERROR_INVALID_PARAMETER) }
+    let first = a0.to_u64() * 40u64 + a1.to_u64()
+    let body = Vec.with_capacity<u8>(arcs.len() * 2u64)
+    encode_oid_subid(first, mut body)
+    for i in 2u64..arcs.len() {
+        encode_oid_subid(arcs[i].to_u64(), mut body)
+    }
+    .Ok(move body)
+}
+
+pub fn decode_oid_body(val: [u8]) -> Result<str, u32> {
+    if val.len() == 0u64 || (val[val.len() - 1u64] & 0x80u8) != 0u8 {
+        return .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+    let arcs: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < val.len() {
+        if val[i] == 0x80u8 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        let sub: u64 = 0u64
+        while true {
+            let b = val[i]
+            i += 1u64
+            let .Some(shifted) = checked_mul64(sub, 128u64) else {
+                return .Err(CRYPT_E_ASN1_OVERFLOW)
+            }
+            sub = shifted | (b & 0x7Fu8).to_u64()
+            if (b & 0x80u8) == 0u8 { break }
+            if i >= val.len() { return .Err(CRYPT_E_ASN1_EOD) }
+        }
+        if arcs.is_empty() {
+            if sub < 40u64 {
+                arcs.push(0u64)
+                arcs.push(sub)
+            } else if sub < 80u64 {
+                arcs.push(1u64)
+                arcs.push(sub - 40u64)
+            } else {
+                arcs.push(2u64)
+                arcs.push(sub - 80u64)
+            }
+        } else {
+            arcs.push(sub)
+        }
+        if arcs.len() > MAX_ESS_OID_ARCS { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    }
+    if arcs.len() < 2u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let s = std.text.with_capacity(arcs.len() * 4u64)
+    for idx in 0u64..arcs.len() {
+        if idx > 0u64 { s.push(".") }
+        std.text.push_u64(mut s, arcs[idx])
+    }
+    .Ok(move s)
+}
+
+pub fn encode_i32_body(v: i32) -> Vec<u8> {
+    let u = v.cast_unsigned()
+    let bytes: [u8; 4] = [
+        ((u >> 24u32) & 0xFFu32).to_u8(),
+        ((u >> 16u32) & 0xFFu32).to_u8(),
+        ((u >> 8u32) & 0xFFu32).to_u8(),
+        (u & 0xFFu32).to_u8(),
+    ]
+    let start: u64 = 0u64
+    while start + 1u64 < 4u64 {
+        let cur = bytes[start]
+        let next = bytes[start + 1u64]
+        if (cur == 0x00u8 && (next & 0x80u8) == 0u8) || (cur == 0xFFu8 && (next & 0x80u8) != 0u8) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let out: Vec<u8> = []
+    for i in start..4u64 {
+        out.push(bytes[i])
+    }
+    out
+}
+
+pub fn decode_i32_body(val: [u8]) -> Result<i32, u32> {
+    if val.len() == 0u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if val.len() > 4u64 { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    let acc: u32 = if (val[0u64] & 0x80u8) != 0u8 { 0xFFFF_FFFFu32 } else { 0u32 }
+    for i in 0u64..val.len() {
+        acc = (acc << 8u32) | val[i].to_u32()
+    }
+    .Ok(acc.cast_signed())
+}
+
+pub fn encode_u32_body(v: u32) -> Vec<u8> {
+    let bytes: [u8; 4] = [
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    let start: u64 = 0u64
+    while start + 1u64 < 4u64 && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    let out = Vec.with_capacity<u8>(5u64)
+    if (bytes[start] & 0x80u8) != 0u8 {
+        out.push(0u8)
+    }
+    for i in start..4u64 {
+        out.push(bytes[i])
+    }
+    out
+}
+
+pub fn decode_u16_body(val: [u8]) -> Result<u16, u32> {
+    if val.len() == 0u64 || (val[0u64] & 0x80u8) != 0u8 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let acc: u64 = 0u64
+    for i in 0u64..val.len() {
+        acc = (acc << 8u64) | val[i].to_u64()
+        if acc > std.u16.MAX.to_u64() { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    }
+    .Ok(acc.to_u16())
+}
+
+pub fn encode_le_int_body(le: [u8]) -> Vec<u8> {
+    if le.len() == 0u64 { return [0u8] }
+    let be = Vec.with_capacity<u8>(le.len())
+    let i = le.len()
+    while i > 0u64 {
+        i -= 1u64
+        be.push(le[i])
+    }
+    let start: u64 = 0u64
+    while start + 1u64 < be.len() {
+        let cur = be[start]
+        let next = be[start + 1u64]
+        if (cur == 0x00u8 && (next & 0x80u8) == 0u8) || (cur == 0xFFu8 && (next & 0x80u8) != 0u8) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    if start == 0u64 { return be }
+    be.slice(start, be.len())
+}
+
+pub fn decode_le_int_body(val: [u8]) -> Result<Vec<u8>, u32> {
+    if val.len() == 0u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let out = Vec.with_capacity<u8>(val.len())
+    let i = val.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(val[i])
+    }
+    .Ok(move out)
+}
+
+priv fn parse_digits_span(val: [u8], start: u64, end_pos: u64) -> Option<u16> {
+    if start >= end_pos || end_pos > val.len() { return .None }
+    let v: u32 = 0u32
+    for i in start..end_pos {
+        let b = val[i]
+        if !is_ascii_digit(b) { return .None }
+        v = v * 10u32 + (b - 48u8).to_u32()
+    }
+    if v > std.u16.MAX.to_u32() { .None } else { .Some(v.to_u16()) }
+}
+
+pub fn filetime_to_gentime(ft: u64) -> Result<Vec<u8>, u32> {
+    let .Some(st) = filetime_ticks_to_systemtime(ft) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let s = std.text.with_capacity(15u64)
+    s.push(format_u32_padded(st.year.to_u32(), 4u64))
+    s.push(format_u32_padded(st.month.to_u32(), 2u64))
+    s.push(format_u32_padded(st.day.to_u32(), 2u64))
+    s.push(format_u32_padded(st.hour.to_u32(), 2u64))
+    s.push(format_u32_padded(st.minute.to_u32(), 2u64))
+    s.push(format_u32_padded(st.second.to_u32(), 2u64))
+    s.push("Z")
+    .Ok(str_to_bytes_vec(s))
+}
+
+pub fn gentime_to_filetime(val: [u8]) -> Result<u64, u32> {
+    if val.len() < 14u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(year) = parse_digits_span(val, 0u64, 4u64) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(month) = parse_digits_span(val, 4u64, 6u64) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(day) = parse_digits_span(val, 6u64, 8u64) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(hour) = parse_digits_span(val, 8u64, 10u64) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(minute) = parse_digits_span(val, 10u64, 12u64) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(second) = parse_digits_span(val, 12u64, 14u64) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if year < 1601u16 || month < 1u16 || month > 12u16 || day < 1u16 || day > 31u16
+        || hour > 23u16 || minute > 59u16 || second > 59u16
+    {
+        return .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+    let pos: u64 = 14u64
+    let millis: u16 = 0u16
+    if pos < val.len() && (val[pos] == 46u8 || val[pos] == 44u8) {
+        pos += 1u64
+        let frac_start = pos
+        while pos < val.len() && is_ascii_digit(val[pos]) {
+            pos += 1u64
+        }
+        let frac_len = pos - frac_start
+        if frac_len == 0u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        let d0 = (val[frac_start] - 48u8).to_u16()
+        let d1 = if frac_len > 1u64 { (val[frac_start + 1u64] - 48u8).to_u16() } else { 0u16 }
+        let d2 = if frac_len > 2u64 { (val[frac_start + 2u64] - 48u8).to_u16() } else { 0u16 }
+        millis = d0 * 100u16 + d1 * 10u16 + d2
+    }
+    let tz_sign: i32 = 0
+    let tz_minutes: u64 = 0u64
+    if pos < val.len() {
+        let tb = val[pos]
+        if tb == 90u8 { // 'Z'
+            if pos + 1u64 != val.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        } else if tb == 43u8 || tb == 45u8 { // '+' or '-'
+            tz_sign = if tb == 43u8 { 1 } else { -1 }
+            let rem_start = pos + 1u64
+            let rem_len = val.len() - rem_start
+            let th: u16 = 0u16
+            let tm: u16 = 0u16
+            if rem_len == 4u64 {
+                let .Some(h) = parse_digits_span(val, rem_start, rem_start + 2u64) else {
+                    return .Err(CRYPT_E_ASN1_CORRUPT)
+                }
+                let .Some(m) = parse_digits_span(val, rem_start + 2u64, rem_start + 4u64) else {
+                    return .Err(CRYPT_E_ASN1_CORRUPT)
+                }
+                th = h
+                tm = m
+            } else if rem_len == 2u64 {
+                let .Some(h) = parse_digits_span(val, rem_start, rem_start + 2u64) else {
+                    return .Err(CRYPT_E_ASN1_CORRUPT)
+                }
+                th = h
+            } else {
+                return .Err(CRYPT_E_ASN1_CORRUPT)
+            }
+            if th > 23u16 || tm > 59u16 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            tz_minutes = th.to_u64() * 60u64 + tm.to_u64()
+        } else {
+            return .Err(CRYPT_E_ASN1_CORRUPT)
+        }
+    }
+    let st = SimpleSystemTime {
+        year
+        month
+        day_of_week: 0u16
+        day
+        hour
+        minute
+        second
+        millis
+    }
+    let .Some(raw) = systemtime_to_filetime_ticks(st) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if tz_sign != 0 && tz_minutes != 0u64 {
+        let delta = tz_minutes * 60u64 * 10_000_000u64
+        if tz_sign > 0 {
+            let .Some(adj) = checked_sub64(raw, delta) else { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+            return .Ok(adj)
+        } else {
+            let .Some(adj) = checked_add64(raw, delta) else { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+            return .Ok(adj)
+        }
+    }
+    .Ok(raw)
+}

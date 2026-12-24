@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm.rs (sections 1-4) and
+// crates/win32-rt/src/misc/inetcomm/schema.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/inetcomm/{mimeintl,mimeole}.c and
+// include/mimeole.idl:
+// Copyright 2006-2007 Robert Shearman for CodeWeavers
+// Copyright 2007-2008 Huw Davies for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Built-in charset registry (`IMimeInternational`, 18 slots), `IMimeSecurity`
+/// (13 slots), `IMimeAllocator` (17 slots), and `IMimePropertySchema` (8 slots).
+namespace win32_inetcomm_core
+
+// ---------------------------------------------------------------------------
+// Built-in charset registry (17 entries)
+// ---------------------------------------------------------------------------
+
+pub struct BuiltinCharset {
+    pub name: str
+    pub cpi_windows: u32
+    pub cpi_internet: u32
+    pub max_char_size: u32
+}
+
+pub const BUILTIN_CHARSET_COUNT: u64 = 17u64
+
+pub fn builtin_charset_at(idx: u64) -> BuiltinCharset {
+    match idx {
+        0u64 => BuiltinCharset { name: "utf-8", cpi_windows: 1200u32, cpi_internet: 65001u32, max_char_size: 4u32 }
+        1u64 => BuiltinCharset { name: "iso-8859-1", cpi_windows: 1252u32, cpi_internet: 28591u32, max_char_size: 1u32 }
+        2u64 => BuiltinCharset { name: "us-ascii", cpi_windows: 1252u32, cpi_internet: 20127u32, max_char_size: 1u32 }
+        3u64 => BuiltinCharset { name: "windows-1252", cpi_windows: 1252u32, cpi_internet: 1252u32, max_char_size: 1u32 }
+        4u64 => BuiltinCharset { name: "windows-1250", cpi_windows: 1250u32, cpi_internet: 1250u32, max_char_size: 1u32 }
+        5u64 => BuiltinCharset { name: "windows-1251", cpi_windows: 1251u32, cpi_internet: 1251u32, max_char_size: 1u32 }
+        6u64 => BuiltinCharset { name: "iso-8859-2", cpi_windows: 1250u32, cpi_internet: 28592u32, max_char_size: 1u32 }
+        7u64 => BuiltinCharset { name: "iso-8859-15", cpi_windows: 1252u32, cpi_internet: 28605u32, max_char_size: 1u32 }
+        8u64 => BuiltinCharset { name: "koi8-r", cpi_windows: 1251u32, cpi_internet: 20866u32, max_char_size: 1u32 }
+        9u64 => BuiltinCharset { name: "shift_jis", cpi_windows: 932u32, cpi_internet: 932u32, max_char_size: 2u32 }
+        10u64 => BuiltinCharset { name: "iso-2022-jp", cpi_windows: 932u32, cpi_internet: 50220u32, max_char_size: 2u32 }
+        11u64 => BuiltinCharset { name: "euc-jp", cpi_windows: 932u32, cpi_internet: 51932u32, max_char_size: 2u32 }
+        12u64 => BuiltinCharset { name: "gb2312", cpi_windows: 936u32, cpi_internet: 936u32, max_char_size: 2u32 }
+        13u64 => BuiltinCharset { name: "big5", cpi_windows: 950u32, cpi_internet: 950u32, max_char_size: 2u32 }
+        14u64 => BuiltinCharset { name: "euc-kr", cpi_windows: 949u32, cpi_internet: 51949u32, max_char_size: 2u32 }
+        15u64 => BuiltinCharset { name: "utf-16", cpi_windows: 1200u32, cpi_internet: 1200u32, max_char_size: 2u32 }
+        _ => BuiltinCharset { name: "utf-16be", cpi_windows: 1200u32, cpi_internet: 1201u32, max_char_size: 2u32 }
+    }
+}
+
+priv fn builtin_charset_matches(idx: u64, lower: str) -> bool {
+    match idx {
+        0u64 => lower == "utf-8" || lower == "utf8" || lower == "unicode-1-1-utf-8" || lower == "cp65001"
+        1u64 => lower == "iso-8859-1" || lower == "latin1" || lower == "l1" || lower == "iso_8859-1" || lower == "iso8859-1"
+        2u64 => lower == "us-ascii" || lower == "ascii" || lower == "ansi_x3.4-1968" || lower == "us" || lower == "iso646-us"
+        3u64 => lower == "windows-1252" || lower == "x-ansi" || lower == "ansi" || lower == "cp1252"
+        4u64 => lower == "windows-1250" || lower == "x-cp1250" || lower == "cp1250"
+        5u64 => lower == "windows-1251" || lower == "x-cp1251" || lower == "cp1251"
+        6u64 => lower == "iso-8859-2" || lower == "latin2" || lower == "iso_8859-2"
+        7u64 => lower == "iso-8859-15" || lower == "latin9" || lower == "iso_8859-15"
+        8u64 => lower == "koi8-r" || lower == "cskoi8r"
+        9u64 => lower == "shift_jis" || lower == "sjis" || lower == "shift-jis" || lower == "x-sjis" || lower == "ms_kanji"
+        10u64 => lower == "iso-2022-jp" || lower == "csiso2022jp"
+        11u64 => lower == "euc-jp" || lower == "x-euc-jp"
+        12u64 => lower == "gb2312" || lower == "gbk" || lower == "gb_2312-80" || lower == "csgb2312"
+        13u64 => lower == "big5" || lower == "cn-big5" || lower == "csbig5"
+        14u64 => lower == "euc-kr" || lower == "ks_c_5601-1987" || lower == "korean"
+        15u64 => lower == "utf-16" || lower == "utf-16le" || lower == "unicode" || lower == "ucs-2"
+        16u64 => lower == "utf-16be" || lower == "unicodefffe"
+        _ => false
+    }
+}
+
+pub fn find_builtin_charset_by_internet(cp: u32) -> Option<u64> {
+    for i in 0u64..BUILTIN_CHARSET_COUNT {
+        if builtin_charset_at(i).cpi_internet == cp { return .Some(i) }
+    }
+    .None
+}
+
+pub struct CharsetEntry {
+    pub name: str
+    pub handle: u64
+    pub cpi_windows: u32
+    pub cpi_internet: u32
+}
+
+pub struct CharsetState {
+    pub entries: Vec<CharsetEntry>
+    pub next_handle: u64
+    pub default_handle: u64
+}
+
+pub fn charset_state_new() -> CharsetState {
+    let entries: Vec<CharsetEntry> = []
+    for i in 0u64..BUILTIN_CHARSET_COUNT {
+        let bc = builtin_charset_at(i)
+        entries.push(CharsetEntry {
+            name: bc.name
+            handle: i + 1u64
+            cpi_windows: bc.cpi_windows
+            cpi_internet: bc.cpi_internet
+        })
+    }
+    CharsetState { entries: move entries, next_handle: BUILTIN_CHARSET_COUNT + 1u64, default_handle: 1u64 }
+}
+
+pub fn charset_find_by_name(cs: CharsetState, name: str) -> Option<u64> {
+    let lower = ascii_lower(trim_ascii_ws(name))
+    for i in 0u64..BUILTIN_CHARSET_COUNT {
+        if builtin_charset_matches(i, lower) {
+            return .Some(cs.entries[i].handle)
+        }
+    }
+    for i in 0u64..cs.entries.len() {
+        if ascii_eq_ci(cs.entries[i].name, lower) {
+            return .Some(cs.entries[i].handle)
+        }
+    }
+    .None
+}
+
+pub fn charset_find_by_codepage(cs: CharsetState, cp: u32) -> Option<u64> {
+    for i in 0u64..cs.entries.len() {
+        if cs.entries[i].cpi_internet == cp { return .Some(cs.entries[i].handle) }
+    }
+    for i in 0u64..cs.entries.len() {
+        if cs.entries[i].cpi_windows == cp { return .Some(cs.entries[i].handle) }
+    }
+    .None
+}
+
+pub fn charset_get_info_val(cs: CharsetState, h: u64) -> Option<CharsetEntry> {
+    for i in 0u64..cs.entries.len() {
+        if cs.entries[i].handle == h {
+            return .Some(CharsetEntry {
+                name: cs.entries[i].name.clone()
+                handle: cs.entries[i].handle
+                cpi_windows: cs.entries[i].cpi_windows
+                cpi_internet: cs.entries[i].cpi_internet
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// IMimeInternational (18 vtable slots) + free-standing wrappers
+// ---------------------------------------------------------------------------
+
+pub fn internat_set_default_charset(mut st: InetCommCoreState, h: u64) -> i32 {
+    if h == 0u64 { return E_INVALIDARG }
+    if charset_get_info_val(st.charsets, h).is_none() { return MIME_E_INVALID_HANDLE }
+    st.charsets.default_handle = h
+    S_OK
+}
+
+pub fn internat_get_default_charset(st: InetCommCoreState, ph_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_va == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u64(ph_va, st.charsets.default_handle)
+    S_OK
+}
+
+pub fn internat_get_codepage_charset(
+    st: InetCommCoreState,
+    cp: u32,
+    cset_type: u32,
+    ph_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ph_va)
+    if cset_type != CHARSET_BODY && cset_type != CHARSET_HEADER && cset_type != CHARSET_WEB {
+        return MIME_E_INVALID_CHARSET_TYPE
+    }
+    let .Some(h) = charset_find_by_codepage(st.charsets, cp) else { return MIME_E_NOT_FOUND }
+    let _ = guest_wr_u64(ph_va, h)
+    S_OK
+}
+
+pub fn internat_find_charset(
+    st: InetCommCoreState,
+    name_va: u64,
+    ph_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if ph_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ph_va)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let name = match read_ansi_str_checked(name_va) {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+    let .Some(h) = charset_find_by_name(st.charsets, name) else { return MIME_E_NOT_FOUND }
+    let _ = guest_wr_u64(ph_va, h)
+    S_OK
+}
+
+pub fn internat_get_charset_info(
+    st: InetCommCoreState,
+    h: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 { return E_INVALIDARG }
+    let .Some(info) = charset_get_info_val(st.charsets, h) else { return MIME_E_INVALID_HANDLE }
+    let _ = guest_zero(info_va, INETCSETINFO_SIZE)
+    let _ = write_fixed_ascii(info_va, CCHMAX_CSET_NAME, info.name)
+    let _ = guest_wr_u64(info_va + 128u64, info.handle)
+    let _ = guest_wr_u32(info_va + 136u64, info.cpi_windows)
+    let _ = guest_wr_u32(info_va + 140u64, info.cpi_internet)
+    let _ = guest_wr_u32(info_va + 144u64, 0u32)
+    S_OK
+}
+
+pub fn internat_get_codepage_info(
+    cp: u32,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 { return E_INVALIDARG }
+    let found_idx: i64 = -1i64
+    for i in 0u64..BUILTIN_CHARSET_COUNT {
+        let bc = builtin_charset_at(i)
+        if bc.cpi_internet == cp || bc.cpi_windows == cp {
+            found_idx = i.cast_signed()
+            break
+        }
+    }
+    if found_idx < 0i64 { return MIME_E_NOT_FOUND }
+    let bc = builtin_charset_at(found_idx.cast_unsigned())
+    let _ = guest_zero(info_va, CODEPAGEINFO_SIZE)
+    let _ = guest_wr_u32(info_va + 0u64, 0x7Fu32) // dwMask
+    let _ = guest_wr_u32(info_va + 4u64, cp) // cpiCodePage
+    let _ = guest_wr_u32(info_va + 8u64, 1u32) // fIsValidCodePage
+    let _ = guest_wr_u32(info_va + 12u64, bc.max_char_size) // ulMaxCharSize
+    let _ = guest_wr_u32(info_va + 16u64, if bc.cpi_internet == cp { 1u32 } else { 0u32 }) // fInternetCP
+    let _ = guest_wr_u32(info_va + 20u64, bc.cpi_windows) // cpiFamily
+    let _ = write_fixed_ascii(info_va + 24u64, 128u64, bc.name)
+    let _ = write_fixed_ascii(info_va + 152u64, 128u64, bc.name)
+    let _ = write_fixed_ascii(info_va + 280u64, 128u64, bc.name)
+    let _ = write_fixed_ascii(info_va + 408u64, 128u64, bc.name)
+    let _ = write_fixed_ascii(info_va + 536u64, 128u64, "Courier New")
+    let _ = write_fixed_ascii(info_va + 664u64, 128u64, "Arial")
+    let _ = guest_wr_u32(info_va + 792u64, IET_8BIT)
+    let _ = guest_wr_u32(info_va + 796u64, IET_8BIT)
+    let _ = guest_wr_u32(info_va + 800u64, 0u32)
+    S_OK
+}
+
+priv fn internat_convert_buffer(
+    cpi_src: u32,
+    cpi_dst: u32,
+    p_in: u64,
+    p_out: u64,
+    pcb_read: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if p_in == 0u64 || p_out == 0u64 || pcb_read == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u32(pcb_read, 0u32)
+    let in_cb = (guest_rd_u32(p_in) ?? 0u32).to_u64()
+    let in_ptr = guest_rd_u64(p_in + 8u64) ?? 0u64
+    if in_cb > MAX_MESSAGE || (in_cb > 0u64 && !readable(in_ptr, in_cb)) { return E_INVALIDARG }
+    let src = if in_cb == 0u64 { [] } else { guest_read_vec(in_ptr, in_cb) ?? [] }
+    match InetCommCoreHost.mlang_convert(cpi_src, cpi_dst, src.view_of(), 0u32, true) {
+        .Unavailable => return E_NOTIMPL
+        .Handled { hr, dst_len, .. } => {
+            if hr != S_OK { return hr }
+            let alloc_sz = if dst_len == 0u32 { 1u64 } else { dst_len.to_u64() }
+            let out_buf = match host_cotask_alloc(alloc_sz) {
+                .Ok(p) => p
+                .Err(err_hr) => return err_hr
+            }
+            match InetCommCoreHost.mlang_convert(cpi_src, cpi_dst, src.view_of(), dst_len, false) {
+                .Unavailable => {
+                    host_cotask_free(out_buf)
+                    E_NOTIMPL
+                }
+                .Handled { hr: hr2, src_consumed, dst_len: dl2, data } => {
+                    if hr2 != S_OK {
+                        host_cotask_free(out_buf)
+                        return hr2
+                    }
+                    let copy_n = if dl2.to_u64() < data.len() { dl2.to_u64() } else { data.len() }
+                    let cap_n = if copy_n < alloc_sz { copy_n } else { alloc_sz }
+                    if cap_n > 0u64 {
+                        let _ = guest_write_slice(out_buf, data.view_of()[0u64..cap_n])
+                    }
+                    let _ = guest_wr_u32(pcb_read, src_consumed)
+                    let _ = guest_wr_u32(p_out, dl2)
+                    let _ = guest_wr_u64(p_out + 8u64, out_buf)
+                    S_OK
+                }
+            }
+        }
+    }
+}
+
+priv fn internat_mlang_convert(
+    cpi_src: u32,
+    cpi_dst: u32,
+    p_src: u64,
+    pn_src: u64,
+    p_dst: u64,
+    pn_dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if pn_src == 0u64 || pn_dst == 0u64 { return E_INVALIDARG }
+    let src_len_i = (guest_rd_u32(pn_src) ?? 0u32).cast_signed()
+    let dst_len_i = (guest_rd_u32(pn_dst) ?? 0u32).cast_signed()
+    let src_len = if src_len_i < 0 { 0u64 } else { src_len_i.cast_unsigned().to_u64() }
+    if src_len > MAX_MESSAGE || (src_len > 0u64 && !readable(p_src, src_len)) { return E_INVALIDARG }
+    let src = if src_len == 0u64 { [] } else { guest_read_vec(p_src, src_len) ?? [] }
+    let max_dst = if dst_len_i < 0 { 0u32 } else { dst_len_i.cast_unsigned() }
+    match InetCommCoreHost.mlang_convert(cpi_src, cpi_dst, src.view_of(), max_dst, p_dst == 0u64) {
+        .Unavailable => E_NOTIMPL
+        .Handled { hr, src_consumed, dst_len, data } => {
+            if p_dst != 0u64 && data.len() > 0u64 && writable(p_dst, data.len()) {
+                let _ = guest_write_slice(p_dst, data.view_of())
+            }
+            let _ = guest_wr_u32(pn_src, src_consumed)
+            let _ = guest_wr_u32(pn_dst, dst_len)
+            hr
+        }
+    }
+}
+
+priv fn dispatch_internat_slot(
+    mut st: InetCommCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    match slot {
+        0u32 => { // QueryInterface
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMIME_INTERNATIONAL {
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => 2u64
+        2u32 => 1u64
+        3u32 => hr_to_rax(internat_set_default_charset(mut st, a.rdx))
+        4u32 => hr_to_rax(internat_get_default_charset(st, a.rdx))
+        5u32 => hr_to_rax(internat_get_codepage_charset(st, a.u32(1u64), a.u32(2u64), a.r9))
+        6u32 => hr_to_rax(internat_find_charset(st, a.rdx, a.r8))
+        7u32 => hr_to_rax(internat_get_charset_info(st, a.rdx, a.r8))
+        8u32 => hr_to_rax(internat_get_codepage_info(a.u32(1u64), a.r8))
+        9u32 => match InetCommCoreHost.mlang_can_convert(a.u32(1u64), a.u32(2u64)) {
+            .Handled(hr) => hr_to_rax(hr)
+            .Unavailable => hr_to_rax(S_FALSE)
+        }
+        10u32 => hr_to_rax(internal_decode_header(st.charsets, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        11u32 => hr_to_rax(internal_encode_header(st.charsets, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        12u32 => hr_to_rax(internat_convert_buffer(a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64)))
+        13u32 => hr_to_rax(E_NOTIMPL)
+        14u32 => hr_to_rax(S_OK)
+        15u32 => hr_to_rax(internat_mlang_convert(a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        16u32 => {
+            write_null_out(a.arg(4u64))
+            hr_to_rax(E_NOTIMPL)
+        }
+        17u32 => {
+            write_null_out(a.arg(3u64))
+            hr_to_rax(E_NOTIMPL)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMimeSecurity (13 vtable slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct MimeSecurityObj {
+    pub base: u64
+    pub refs: u32
+    pub initialized: bool
+}
+
+priv fn dispatch_security_slot(
+    mut st: InetCommCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SECURITY) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMIME_SECURITY {
+                let .Some(obj) = st.securities.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs += 1u32
+                let b = obj.base
+                st.securities.insert(e.id, move obj)
+                let _ = guest_wr_u64(a.r8, b)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SECURITY) else { return 0u64 }
+            let .Some(obj) = st.securities.remove(e.id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs.to_u64()
+            st.securities.insert(e.id, move obj)
+            r
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SECURITY) else { return 0u64 }
+            let .Some(obj) = st.securities.remove(e.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_header(mut st, obj.base)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs.to_u64()
+            st.securities.insert(e.id, move obj)
+            r
+        }
+        3u32 => { // InitNew
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SECURITY) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.securities.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.initialized = true
+            st.securities.insert(e.id, move obj)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // CheckInit
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SECURITY) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(v) = st.securities.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if v.initialized { S_OK } else { MIME_E_NOT_INITIALIZED })
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMimeAllocator (17 vtable slots, inherits IMalloc)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_allocator_slot(
+    mut st: InetCommCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMALLOC || iid == IID_IMIME_ALLOCATOR {
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => 2u64
+        2u32 => 1u64
+        3u32 => match InetCommCoreHost.co_task_mem_alloc(a.rdx) {
+            .Handled(p) => p
+            .Unavailable => 0u64
+        }
+        4u32 => match InetCommCoreHost.co_task_mem_realloc(a.rdx, a.r8) {
+            .Handled(p) => p
+            .Unavailable => 0u64
+        }
+        5u32 => {
+            host_cotask_free(a.rdx)
+            0u64
+        }
+        6u32 => std.u64.MAX // GetSize
+        7u32 => i32_sext_rax(-1) // DidAlloc
+        8u32 => 0u64 // HeapMinimize
+        9u32 => hr_to_rax(params_free_array(a.u32(1u64), a.r8, a.u8(3u64)))
+        10u32 => hr_to_rax(alloc_free_address_list(a.rdx))
+        11u32 => hr_to_rax(alloc_free_address_props(a.rdx))
+        12u32 => { // ReleaseObjects
+            let cnt = a.u32(1u64).to_u64()
+            let arr = a.r8
+            let free_arr = a.u32(3u64) != 0u32
+            if arr != 0u64 {
+                for i in 0u64..cnt {
+                    let slot_va = arr + i * 8u64
+                    if !readable(slot_va, 8u64) { break }
+                    let p = guest_rd_u64(slot_va) ?? 0u64
+                    if p != 0u64 {
+                        com_release(mut st, p)
+                        let _ = guest_wr_u64(slot_va, 0u64)
+                    }
+                }
+                if free_arr { host_cotask_free(arr) }
+            }
+            hr_to_rax(S_OK)
+        }
+        13u32 => hr_to_rax(enum_free_rows(a.u32(1u64), a.r8, a.u8(3u64)))
+        14u32 => hr_to_rax(enum_free_properties(a.u32(1u64), a.r8, a.u8(3u64)))
+        15u32 => hr_to_rax(alloc_free_thumbprint(a.rdx))
+        16u32 => hr_to_rax(host_pv_clear(a.rdx))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMimePropertySchema (8 vtable slots) + builtin header/derived tables
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PropDefinition {
+    pub flags: u32
+    pub number: u32
+    pub kind: u16
+}
+
+priv fn prop_def_builtin(id: u32) -> PropDefinition {
+    let flags: u32 = match id {
+        6u32 | 8u32 | 10u32 | 11u32 | 14u32 | 16u32 | 25u32 | 29u32 | 61u32 => MPF_ADDRESS
+        18u32 | 22u32 => MPF_MIME | MPF_HASPARAMS
+        17u32 | 19u32 | 20u32 | 21u32 | 23u32 | 24u32 => MPF_MIME
+        _ => 0u32
+    }
+    PropDefinition { flags, number: 0u32, kind: VT_LPSTR }
+}
+
+priv fn prop_def_checked(flags: u32, number: u32, kind: u16) -> Result<PropDefinition, i32> {
+    if (flags & (0xFFFF_FFFFu32 ^ 0x3Fu32)) != 0u32 { return .Err(MIME_E_INVALID_PROP_FLAGS) }
+    if (flags & MPF_READONLY) != 0u32 { return .Err(E_NOTIMPL) }
+    let eff_kind: u16 = match kind {
+        0u16 => VT_LPSTR
+        30u16 | 31u16 | 19u16 | 3u16 => kind
+        _ => return .Err(E_INVALIDARG)
+    }
+    .Ok(PropDefinition { flags, number, kind: eff_kind })
+}
+
+pub struct PropSchemaState {
+    pub by_name: Map<str, u32>
+    pub by_id: Map<u32, str>
+    pub definitions: Map<u32, PropDefinition>
+    pub next_id: u32
+}
+
+priv fn insert_builtin_prop(mut ps: PropSchemaState, id: u32, name: str) {
+    ps.by_name.insert(ascii_lower(name), id)
+    ps.by_id.insert(id, name.clone())
+    ps.definitions.insert(id, prop_def_builtin(id))
+}
+
+pub fn prop_schema_state_new() -> PropSchemaState {
+    let ps = PropSchemaState {
+        by_name: Map.new()
+        by_id: Map.new()
+        definitions: Map.new()
+        next_id: 0x100u32
+    }
+    insert_builtin_prop(mut ps, 2u32, "X-Newsgroup")
+    insert_builtin_prop(mut ps, 3u32, "Newsgroups")
+    insert_builtin_prop(mut ps, 4u32, "References")
+    insert_builtin_prop(mut ps, 5u32, "Subject")
+    insert_builtin_prop(mut ps, 6u32, "From")
+    insert_builtin_prop(mut ps, 7u32, "Message-ID")
+    insert_builtin_prop(mut ps, 8u32, "Return-Path")
+    insert_builtin_prop(mut ps, 9u32, "Rr")
+    insert_builtin_prop(mut ps, 10u32, "Return-Receipt-To")
+    insert_builtin_prop(mut ps, 11u32, "Apparently-To")
+    insert_builtin_prop(mut ps, 12u32, "Date")
+    insert_builtin_prop(mut ps, 13u32, "Received")
+    insert_builtin_prop(mut ps, 14u32, "Reply-To")
+    insert_builtin_prop(mut ps, 15u32, "X-Mailer")
+    insert_builtin_prop(mut ps, 16u32, "Bcc")
+    insert_builtin_prop(mut ps, 17u32, "MIME-Version")
+    insert_builtin_prop(mut ps, 18u32, "Content-Type")
+    insert_builtin_prop(mut ps, 19u32, "Content-Transfer-Encoding")
+    insert_builtin_prop(mut ps, 20u32, "Content-ID")
+    insert_builtin_prop(mut ps, 21u32, "Content-Description")
+    insert_builtin_prop(mut ps, 22u32, "Content-Disposition")
+    insert_builtin_prop(mut ps, 23u32, "Content-Base")
+    insert_builtin_prop(mut ps, 24u32, "Content-Location")
+    insert_builtin_prop(mut ps, 25u32, "To")
+    insert_builtin_prop(mut ps, 26u32, "Path")
+    insert_builtin_prop(mut ps, 27u32, "Followup-To")
+    insert_builtin_prop(mut ps, 28u32, "Expires")
+    insert_builtin_prop(mut ps, 29u32, "Cc")
+    insert_builtin_prop(mut ps, 30u32, "Control")
+    insert_builtin_prop(mut ps, 31u32, "Distribution")
+    insert_builtin_prop(mut ps, 32u32, "Keywords")
+    insert_builtin_prop(mut ps, 33u32, "Summary")
+    insert_builtin_prop(mut ps, 34u32, "Approved")
+    insert_builtin_prop(mut ps, 35u32, "Lines")
+    insert_builtin_prop(mut ps, 36u32, "Xref")
+    insert_builtin_prop(mut ps, 37u32, "Organization")
+    insert_builtin_prop(mut ps, 38u32, "X-Newsreader")
+    insert_builtin_prop(mut ps, 39u32, "X-Priority")
+    insert_builtin_prop(mut ps, 40u32, "X-MSMail-Priority")
+    insert_builtin_prop(mut ps, 55u32, "Comment")
+    insert_builtin_prop(mut ps, 56u32, "Encoding")
+    insert_builtin_prop(mut ps, 57u32, "Encrypted")
+    insert_builtin_prop(mut ps, 58u32, "X-Offsets")
+    insert_builtin_prop(mut ps, 59u32, "X-Unsent")
+    insert_builtin_prop(mut ps, 60u32, "X-ArticleId")
+    insert_builtin_prop(mut ps, 61u32, "Sender")
+    insert_builtin_prop(mut ps, 73u32, "Disposition-Notification-To")
+    insert_builtin_prop(mut ps, 77u32, "In-Reply-To")
+    // Derived properties
+    insert_builtin_prop(mut ps, 41u32, "par:content-disposition:filename")
+    insert_builtin_prop(mut ps, 42u32, "par:content-type:boundary")
+    insert_builtin_prop(mut ps, 43u32, "par:content-type:charset")
+    insert_builtin_prop(mut ps, 44u32, "par:content-type:name")
+    insert_builtin_prop(mut ps, 47u32, "att:pri-content-type")
+    insert_builtin_prop(mut ps, 48u32, "att:sub-content-type")
+    insert_builtin_prop(mut ps, 74u32, "par:Content-Type:reply-type")
+    insert_builtin_prop(mut ps, 75u32, "par:Content-Type:format")
+    ps
+}
+
+priv fn schema_register_inner(mut ps: PropSchemaState, name: str, def: PropDefinition) -> Result<u32, i32> {
+    let lower = ascii_lower(name)
+    if ps.by_name.lookup(lower.clone()) is .Some(id) {
+        return .Ok(id)
+    }
+    let id = ps.next_id
+    if id > 0xFFFFu32 { return .Err(E_OUTOFMEMORY) }
+    ps.next_id += 1u32
+    ps.by_name.insert(lower, id)
+    ps.by_id.insert(id, name.clone())
+    ps.definitions.insert(id, def)
+    .Ok(id)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SchemaDefPair {
+    pub id: u32
+    pub def: PropDefinition
+}
+
+pub fn schema_definition(mut ps: PropSchemaState, name: str) -> Result<SchemaDefPair, i32> {
+    let id = match schema_register_inner(mut ps, name, prop_def_builtin(0u32)) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let def = ps.definitions.lookup(id) ?? prop_def_builtin(0u32)
+    .Ok(SchemaDefPair { id, def })
+}
+
+pub fn schema_has_parameters(ps: PropSchemaState, name: str) -> bool {
+    let .Some(id) = ps.by_name.lookup(ascii_lower(name)) else { return false }
+    let .Some(def) = ps.definitions.lookup(id) else { return false }
+    (def.flags & MPF_HASPARAMS) != 0u32
+}
+
+@derive(Copy)
+pub struct PropSchemaObj {
+    pub base: u64
+    pub refs: u32
+}
+
+priv fn schema_register_or_modify(
+    mut st: InetCommCoreState,
+    name_va: u64,
+    flags: u32,
+    row: u32,
+    kind: u16,
+    out_va: u64,
+    modify: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if name_va <= 0xFFFFu64 || (out_va != 0u64 && !writable(out_va, 4u64)) {
+        return E_INVALIDARG
+    }
+    let name = match prop_header_name(st.schema, name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let def = match prop_def_checked(flags, row, kind) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    if modify {
+        let .Some(id) = st.schema.by_name.lookup(ascii_lower(name)) else { return MIME_E_NOT_FOUND }
+        st.schema.definitions.insert(id, def)
+        return S_OK
+    }
+    let id = match schema_register_inner(mut st.schema, name, def) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if out_va != 0u64 {
+        let _ = guest_wr_u32(out_va, id)
+    }
+    S_OK
+}
+
+priv fn dispatch_schema_slot(
+    mut st: InetCommCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SCHEMA) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMIME_PROPERTY_SCHEMA {
+                let .Some(obj) = st.schema_objs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.refs += 1u32
+                let b = obj.base
+                st.schema_objs.insert(e.id, move obj)
+                let _ = guest_wr_u64(a.r8, b)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SCHEMA) else { return 0u64 }
+            let .Some(obj) = st.schema_objs.remove(e.id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs.to_u64()
+            st.schema_objs.insert(e.id, move obj)
+            r
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_SCHEMA) else { return 0u64 }
+            let .Some(obj) = st.schema_objs.remove(e.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_header(mut st, obj.base)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs.to_u64()
+            st.schema_objs.insert(e.id, move obj)
+            r
+        }
+        3u32 => { // RegisterProperty
+            if lookup_com(st, a.rcx, KIND_SCHEMA).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(schema_register_or_modify(mut st, a.rdx, a.u32(2u64), a.u32(3u64), a.u16(4u64), a.arg(5u64), false))
+        }
+        4u32 => { // ModifyProperty
+            if lookup_com(st, a.rcx, KIND_SCHEMA).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(schema_register_or_modify(mut st, a.rdx, a.u32(2u64), a.u32(3u64), a.u16(4u64), 0u64, true))
+        }
+        5u32 => { // GetPropertyId
+            if lookup_com(st, a.rcx, KIND_SCHEMA).is_none() || a.rdx == 0u64 || !writable_non_null(a.r8, 4u64) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let name = match prop_readable_name(st.schema, a.rdx) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let .Some(id) = st.schema.by_name.lookup(ascii_lower(name)) else { return hr_to_rax(MIME_E_NOT_FOUND) }
+            let _ = guest_wr_u32(a.r8, id)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetPropertyName
+            if lookup_com(st, a.rcx, KIND_SCHEMA).is_none() || !writable_non_null(a.r8, 8u64) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            write_null_out(a.r8)
+            let .Some(name) = st.schema.by_id.lookup(a.u32(1u64)) else { return hr_to_rax(MIME_E_NOT_FOUND) }
+            let p = match alloc_cotask_ansi(name) {
+                .Ok(v) => v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let _ = guest_wr_u64(a.r8, p)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

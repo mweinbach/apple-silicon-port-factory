@@ -1,0 +1,958 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/ess65.rs (RFC 2634 / RFC 2633).
+// Upstream Wine 12.0-rc2 dlls/inetcomm/inetcomm.spec:
+// Copyright (C) 2006-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// The 12 verified S/MIME ESS ASN.1 DER encode/decode exports of `inetcomm.dll`
+/// (ContentHint, KeyExchPreference, MLHistory, Receipt, ReceiptRequest,
+/// SecurityLabel). `EssSignCertificate{Decode,Encode}Ex` remain withheld stubs.
+namespace win32_inetcomm_core
+
+// ---------------------------------------------------------------------------
+// Sub-structure helpers
+// ---------------------------------------------------------------------------
+
+priv struct IssuerSerialDecoded {
+    pub issuer: DerSpan
+    pub serial_le: Vec<u8>
+}
+
+priv struct DecodedSecCat {
+    pub oid: str
+    pub inner: DerSpan
+}
+
+priv fn encode_issuer_and_serial(outer_tag: u8, issuer: [u8], serial_le: [u8]) -> Result<Vec<u8>, u32> {
+    if validate_open_type(issuer) is .Err(e) { return .Err(e) }
+    let serial_body = encode_le_int_body(serial_le)
+    let serial_der = der_tlv(ASN1_INTEGER, serial_body.view_of())
+    let body = Vec.with_capacity<u8>(issuer.len() + serial_der.len())
+    vec_extend_slice(mut body, issuer)
+    vec_extend_slice(mut body, serial_der.view_of())
+    .Ok(der_tlv(outer_tag, body.view_of()))
+}
+
+priv fn decode_issuer_and_serial(root: [u8], tlv: DerSpan) -> Result<IssuerSerialDecoded, u32> {
+    let kids = match parse_der_children(root, tlv.val_start, tlv.val_end) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if kids.len() != 2u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let issuer = kids[0u64]
+    let serial = kids[1u64]
+    if serial.tag != ASN1_INTEGER { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let sval = slice_copy(root, serial.val_start, serial.val_end)
+    let serial_le = match decode_le_int_body(sval.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(IssuerSerialDecoded { issuer, serial_le: move serial_le })
+}
+
+priv fn encode_open_type_seq(
+    outer_tag: u8,
+    count: u32,
+    rg_addr: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let n = count.to_u64()
+    if n > MAX_ESS_SEQ_ELEMENTS { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    if n == 0u64 { return .Ok(der_tlv(outer_tag, [])) }
+    let .Some(arr_bytes) = checked_mul64(n, ESS_BLOB_SIZE) else {
+        return .Err(CRYPT_E_ASN1_OVERFLOW)
+    }
+    if rg_addr == 0u64 || !readable(rg_addr, arr_bytes) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let body: Vec<u8> = []
+    for i in 0u64..n {
+        let blob = match ess_read_guest_blob(rg_addr, i * ESS_BLOB_SIZE) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if validate_open_type(blob.view_of()) is .Err(e) { return .Err(e) }
+        if body.len() + blob.len() > MAX_ESS_ENCODED_BYTES {
+            return .Err(CRYPT_E_ASN1_OVERFLOW)
+        }
+        vec_extend_slice(mut body, blob.view_of())
+    }
+    .Ok(der_tlv(outer_tag, body.view_of()))
+}
+
+priv fn decode_open_type_seq_into(
+    root: [u8],
+    tlv: DerSpan,
+    mut arena: DecodeArena,
+    count_field_off: u64,
+    ptr_field_off: u64,
+) -> Result<(), u32> {
+    let kids = match parse_der_children(root, tlv.val_start, tlv.val_end) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let n = kids.len()
+    arena_wr_u32(mut arena, count_field_off, n.to_u32())
+    if n == 0u64 {
+        arena_wr_ptr(mut arena, ptr_field_off, .None)
+        return .Ok(())
+    }
+    let arr_off = arena_alloc(mut arena, n * ESS_BLOB_SIZE, 8u64)
+    arena_wr_ptr(mut arena, ptr_field_off, .Some(arr_off))
+    for i in 0u64..n {
+        let item = kids[i]
+        let raw_item = slice_copy(root, item.raw_start, item.raw_end)
+        arena_wr_blob_maybe_nocopy(mut arena, arr_off + i * ESS_BLOB_SIZE, raw_item.view_of(), item.raw_start)
+    }
+    .Ok(())
+}
+
+priv fn read_decode_input(
+    pb_encoded: u64,
+    cb_encoded: u32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let len = cb_encoded.to_u64()
+    if pb_encoded == 0u64 || len == 0u64 || len > MAX_ESS_ENCODED_BYTES || !readable(pb_encoded, len) {
+        return .Err(if len == 0u64 { CRYPT_E_ASN1_EOD } else { ERROR_INVALID_PARAMETER })
+    }
+    let .Some(raw) = guest_read_vec(pb_encoded, len) else { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(move raw)
+}
+
+priv fn run_ess_decode(
+    mut st: InetCommCoreState,
+    kind: u32,
+    pb_encoded: u64,
+    cb_encoded: u32,
+    dw_flags: u32,
+    p_decode_para: u64,
+    pv_struct_info: u64,
+    pcb_struct_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if pcb_struct_info == 0u64 || !writable(pcb_struct_info, 4u64) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let raw = match read_decode_input(pb_encoded, cb_encoded) {
+        .Ok(v) => move v
+        .Err(e) => return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, e)
+    }
+    let arena = arena_new(dw_flags, pb_encoded)
+    let res: Result<(), u32> = match kind {
+        1u32 => decode_content_hint(raw.view_of(), mut arena)
+        2u32 => decode_key_exch_pref(raw.view_of(), mut arena)
+        3u32 => decode_ml_history(raw.view_of(), mut arena)
+        4u32 => decode_receipt(raw.view_of(), mut arena)
+        5u32 => decode_receipt_request(raw.view_of(), mut arena)
+        6u32 => decode_security_label(raw.view_of(), mut arena)
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+    match res {
+        .Ok(_) => arena_finish(mut st, arena, dw_flags, p_decode_para, pv_struct_info, pcb_struct_info)
+        .Err(e) => ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, e)
+    }
+}
+
+priv fn run_ess_encode(
+    mut st: InetCommCoreState,
+    kind: u32,
+    struct_size: u64,
+    pv_struct_info: u64,
+    dw_flags: u32,
+    p_encode_para: u64,
+    pv_encoded: u64,
+    pcb_encoded: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if pcb_encoded == 0u64 || !writable(pcb_encoded, 4u64) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if pv_struct_info == 0u64 || !readable(pv_struct_info, struct_size) {
+        return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, ERROR_INVALID_PARAMETER)
+    }
+    let res: Result<Vec<u8>, u32> = match kind {
+        1u32 => encode_content_hint(pv_struct_info)
+        2u32 => encode_key_exch_pref(pv_struct_info)
+        3u32 => encode_ml_history(pv_struct_info)
+        4u32 => encode_receipt(pv_struct_info)
+        5u32 => encode_receipt_request(pv_struct_info)
+        6u32 => encode_security_label(pv_struct_info)
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+    match res {
+        .Ok(der) => {
+            if der.len() > MAX_ESS_ENCODED_BYTES {
+                ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, CRYPT_E_ASN1_OVERFLOW)
+            } else {
+                ess_finish_encode(mut st, der.view_of(), dw_flags, p_encode_para, pv_encoded, pcb_encoded)
+            }
+        }
+        .Err(e) => ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. EssContentHint (PDU 1, RFC 2634 s2.9)
+// ---------------------------------------------------------------------------
+
+priv fn decode_content_hint(root: [u8], mut arena: DecodeArena) -> Result<(), u32> {
+    let seq = match parse_der_tlv(root, 0u64, root.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != ASN1_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let kids = match parse_der_children(root, seq.val_start, seq.val_end) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let desc_opt: Option<str> = .None
+    let oid_tlv = DerSpan { tag: 0u8, raw_start: 0u64, raw_end: 0u64, val_start: 0u64, val_end: 0u64 }
+    if kids.len() == 1u64 {
+        oid_tlv = kids[0u64]
+    } else if kids.len() == 2u64 {
+        let d = kids[0u64]
+        if d.tag != ASN1_UTF8_STRING { return .Err(CRYPT_E_ASN1_BADTAG) }
+        let dbytes = slice_copy(root, d.val_start, d.val_end)
+        let .Ok(txt) = (try std.text.from_utf8_slice(dbytes.view_of())) else {
+            return .Err(CRYPT_E_ASN1_CORRUPT)
+        }
+        desc_opt = .Some(move txt)
+        oid_tlv = kids[1u64]
+    } else {
+        return .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+    if oid_tlv.tag != ASN1_OID { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let obytes = slice_copy(root, oid_tlv.val_start, oid_tlv.val_end)
+    let oid_str = match decode_oid_body(obytes.view_of()) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let root_off = arena_alloc(mut arena, ESS_CONTENT_HINTS_SIZE, 8u64)
+    if desc_opt is .Some(desc) {
+        let off = arena_push_wstr(mut arena, desc)
+        arena_wr_ptr(mut arena, root_off, .Some(off))
+    }
+    let oid_off = arena_push_cstr(mut arena, oid_str)
+    arena_wr_ptr(mut arena, root_off + 0x08u64, .Some(oid_off))
+    .Ok(())
+}
+
+priv fn encode_content_hint(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let desc_ptr = ess_rd_u64(src, 0x00u64)
+    let oid_ptr = ess_rd_u64(src, 0x08u64)
+    let body: Vec<u8> = []
+    if desc_ptr != 0u64 {
+        let desc = match ess_read_guest_wstr(desc_ptr) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        let dbytes = str_to_bytes_vec(desc)
+        let dtlv = der_tlv(ASN1_UTF8_STRING, dbytes.view_of())
+        vec_extend_slice(mut body, dtlv.view_of())
+    }
+    let oid_str = match ess_read_guest_cstr(oid_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let oid_body = match encode_oid_body(oid_str) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let otlv = der_tlv(ASN1_OID, oid_body.view_of())
+    vec_extend_slice(mut body, otlv.view_of())
+    .Ok(der_tlv(ASN1_SEQUENCE, body.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// 2. EssKeyExchPreference (PDU 8, RFC 2633 s3.2.1)
+// ---------------------------------------------------------------------------
+
+priv fn decode_key_exch_pref(root: [u8], mut arena: DecodeArena) -> Result<(), u32> {
+    let top = match parse_der_tlv(root, 0u64, root.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let root_off = arena_alloc(mut arena, ESS_KEY_EXCH_PREF_SIZE, 8u64)
+    if top.tag == ASN1_CTX_CONS_0 {
+        let dec = match decode_issuer_and_serial(root, top) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        arena_wr_u32(mut arena, root_off, KEY_EXCH_CHOICE_ISSUER_SERIAL)
+        let iraw = slice_copy(root, dec.issuer.raw_start, dec.issuer.raw_end)
+        arena_wr_blob_maybe_nocopy(mut arena, root_off + 0x08u64, iraw.view_of(), dec.issuer.raw_start)
+        arena_wr_blob_copy(mut arena, root_off + 0x18u64, dec.serial_le.view_of(), 8u64)
+        .Ok(())
+    } else if top.tag == ASN1_CTX_CONS_1 {
+        let kids = match parse_der_children(root, top.val_start, top.val_end) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if kids.len() == 0u64 || kids.len() > 3u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        let skid = kids[0u64]
+        if skid.tag != ASN1_OCTET_STRING { return .Err(CRYPT_E_ASN1_BADTAG) }
+        arena_wr_u32(mut arena, root_off, KEY_EXCH_CHOICE_RECIPIENT_KEY_ID)
+        let sval = slice_copy(root, skid.val_start, skid.val_end)
+        arena_wr_blob_maybe_nocopy(mut arena, root_off + 0x08u64, sval.view_of(), skid.val_start)
+        let idx: u64 = 1u64
+        if idx < kids.len() && kids[idx].tag == ASN1_GENERALIZED_TIME {
+            let gt = slice_copy(root, kids[idx].val_start, kids[idx].val_end)
+            let ft = match gentime_to_filetime(gt.view_of()) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            arena_wr_filetime(mut arena, root_off + 0x28u64, ft)
+            idx += 1u64
+        }
+        if idx < kids.len() && kids[idx].tag == ASN1_SEQUENCE {
+            let okids = match parse_der_children(root, kids[idx].val_start, kids[idx].val_end) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            if okids.len() == 0u64 || okids.len() > 2u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            if okids[0u64].tag != ASN1_OID { return .Err(CRYPT_E_ASN1_BADTAG) }
+            let ob = slice_copy(root, okids[0u64].val_start, okids[0u64].val_end)
+            let oid_str = match decode_oid_body(ob.view_of()) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let other_off = arena_alloc(mut arena, ESS_OTHER_KEY_ATTR_SIZE, 8u64)
+            arena_wr_ptr(mut arena, root_off + 0x30u64, .Some(other_off))
+            let oid_off = arena_push_cstr(mut arena, oid_str)
+            arena_wr_ptr(mut arena, other_off, .Some(oid_off))
+            if okids.len() == 2u64 {
+                let araw = slice_copy(root, okids[1u64].raw_start, okids[1u64].raw_end)
+                arena_wr_blob_maybe_nocopy(mut arena, other_off + 0x08u64, araw.view_of(), okids[1u64].raw_start)
+            }
+            idx += 1u64
+        }
+        if idx != kids.len() { return .Err(CRYPT_E_ASN1_BADTAG) }
+        .Ok(())
+    } else if top.tag == ASN1_CTX_PRIM_2 {
+        arena_wr_u32(mut arena, root_off, KEY_EXCH_CHOICE_SUBJECT_ALT_KEY_ID)
+        let sval = slice_copy(root, top.val_start, top.val_end)
+        arena_wr_blob_maybe_nocopy(mut arena, root_off + 0x08u64, sval.view_of(), top.val_start)
+        .Ok(())
+    } else {
+        .Err(CRYPT_E_ASN1_BADTAG)
+    }
+}
+
+priv fn encode_key_exch_pref(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let choice = ess_rd_u32(src, 0x00u64)
+    if choice == KEY_EXCH_CHOICE_ISSUER_SERIAL {
+        let issuer = match ess_read_guest_blob(src, 0x08u64) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let serial_le = match ess_read_guest_blob(src, 0x18u64) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        encode_issuer_and_serial(ASN1_CTX_CONS_0, issuer.view_of(), serial_le.view_of())
+    } else if choice == KEY_EXCH_CHOICE_RECIPIENT_KEY_ID {
+        let skid = match ess_read_guest_blob(src, 0x08u64) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let date = ess_rd_filetime(src, 0x28u64)
+        let p_other = ess_rd_u64(src, 0x30u64)
+        let body = der_tlv(ASN1_OCTET_STRING, skid.view_of())
+        if date != 0u64 {
+            let gt = match filetime_to_gentime(date) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let gtlv = der_tlv(ASN1_GENERALIZED_TIME, gt.view_of())
+            vec_extend_slice(mut body, gtlv.view_of())
+        }
+        if p_other != 0u64 {
+            if !readable(p_other, ESS_OTHER_KEY_ATTR_SIZE) { return .Err(ERROR_INVALID_PARAMETER) }
+            let oid_str = match ess_read_guest_cstr(ess_rd_u64(p_other, 0x00u64)) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let oid_body = match encode_oid_body(oid_str) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let obody = der_tlv(ASN1_OID, oid_body.view_of())
+            let key_attr = match ess_read_guest_blob(p_other, 0x08u64) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            if key_attr.len() > 0u64 {
+                if validate_open_type(key_attr.view_of()) is .Err(e) { return .Err(e) }
+                vec_extend_slice(mut obody, key_attr.view_of())
+            }
+            let otlv = der_tlv(ASN1_SEQUENCE, obody.view_of())
+            vec_extend_slice(mut body, otlv.view_of())
+        }
+        .Ok(der_tlv(ASN1_CTX_CONS_1, body.view_of()))
+    } else if choice == KEY_EXCH_CHOICE_SUBJECT_ALT_KEY_ID {
+        let skid = match ess_read_guest_blob(src, 0x08u64) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        .Ok(der_tlv(ASN1_CTX_PRIM_2, skid.view_of()))
+    } else {
+        .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. EssMLHistory (PDU 4, RFC 2634 s4.4)
+// ---------------------------------------------------------------------------
+
+priv fn decode_ml_history(root: [u8], mut arena: DecodeArena) -> Result<(), u32> {
+    let seq = match parse_der_tlv(root, 0u64, root.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != ASN1_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let entries = match parse_der_children(root, seq.val_start, seq.val_end) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let root_off = arena_alloc(mut arena, ESS_ML_HISTORY_SIZE, 8u64)
+    arena_wr_u32(mut arena, root_off, entries.len().to_u32())
+    if entries.len() == 0u64 {
+        arena_wr_ptr(mut arena, root_off + 0x08u64, .None)
+        return .Ok(())
+    }
+    let arr_off = arena_alloc(mut arena, entries.len() * ESS_ML_DATA_SIZE, 8u64)
+    arena_wr_ptr(mut arena, root_off + 0x08u64, .Some(arr_off))
+    for i in 0u64..entries.len() {
+        let etlv = entries[i]
+        if etlv.tag != ASN1_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
+        let kids = match parse_der_children(root, etlv.val_start, etlv.val_end) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if kids.len() < 2u64 || kids.len() > 3u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        let eoff = arr_off + i * ESS_ML_DATA_SIZE
+        if kids[0u64].tag == ASN1_OCTET_STRING {
+            arena_wr_u32(mut arena, eoff, ML_ID_SUBJECT_KEY_ID)
+            let sval = slice_copy(root, kids[0u64].val_start, kids[0u64].val_end)
+            arena_wr_blob_maybe_nocopy(mut arena, eoff + 0x28u64, sval.view_of(), kids[0u64].val_start)
+        } else if kids[0u64].tag == ASN1_SEQUENCE {
+            let dec = match decode_issuer_and_serial(root, kids[0u64]) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            arena_wr_u32(mut arena, eoff, ML_ID_ISSUER_SERIAL)
+            arena_wr_blob_copy(mut arena, eoff + 0x08u64, dec.serial_le.view_of(), 8u64)
+            let iraw = slice_copy(root, dec.issuer.raw_start, dec.issuer.raw_end)
+            arena_wr_blob_maybe_nocopy(mut arena, eoff + 0x18u64, iraw.view_of(), dec.issuer.raw_start)
+        } else {
+            return .Err(CRYPT_E_ASN1_BADTAG)
+        }
+        if kids[1u64].tag != ASN1_GENERALIZED_TIME { return .Err(CRYPT_E_ASN1_BADTAG) }
+        let gt = slice_copy(root, kids[1u64].val_start, kids[1u64].val_end)
+        let ft = match gentime_to_filetime(gt.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        arena_wr_filetime(mut arena, eoff + 0x38u64, ft)
+        if kids.len() == 3u64 {
+            let pol = kids[2u64]
+            if pol.tag == ASN1_CTX_PRIM_0 {
+                if pol.val_end != pol.val_start { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                arena_wr_u32(mut arena, eoff + 0x40u64, ML_POLICY_NONE)
+            } else if pol.tag == ASN1_CTX_CONS_1 {
+                arena_wr_u32(mut arena, eoff + 0x40u64, ML_POLICY_INSTEAD_OF)
+                if decode_open_type_seq_into(root, pol, mut arena, eoff + 0x44u64, eoff + 0x48u64) is .Err(e) {
+                    return .Err(e)
+                }
+            } else if pol.tag == ASN1_CTX_CONS_2 {
+                arena_wr_u32(mut arena, eoff + 0x40u64, ML_POLICY_IN_ADDITION_TO)
+                if decode_open_type_seq_into(root, pol, mut arena, eoff + 0x44u64, eoff + 0x48u64) is .Err(e) {
+                    return .Err(e)
+                }
+            } else {
+                return .Err(CRYPT_E_ASN1_BADTAG)
+            }
+        } else {
+            arena_wr_u32(mut arena, eoff + 0x40u64, ML_POLICY_ABSENT)
+        }
+    }
+    .Ok(())
+}
+
+priv fn encode_ml_history(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let count = ess_rd_u32(src, 0x00u64).to_u64()
+    let rg_addr = ess_rd_u64(src, 0x08u64)
+    if count > MAX_ESS_SEQ_ELEMENTS { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    if count == 0u64 { return .Ok(der_tlv(ASN1_SEQUENCE, [])) }
+    let .Some(arr_bytes) = checked_mul64(count, ESS_ML_DATA_SIZE) else {
+        return .Err(CRYPT_E_ASN1_OVERFLOW)
+    }
+    if rg_addr == 0u64 || !readable(rg_addr, arr_bytes) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let seq_body: Vec<u8> = []
+    for i in 0u64..count {
+        let entry = rg_addr + i * ESS_ML_DATA_SIZE
+        let item_body: Vec<u8> = []
+        let ch = ess_rd_u32(entry, 0x00u64)
+        if ch == ML_ID_ISSUER_SERIAL {
+            let serial_le = match ess_read_guest_blob(entry, 0x08u64) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let issuer = match ess_read_guest_blob(entry, 0x18u64) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let enc = match encode_issuer_and_serial(ASN1_SEQUENCE, issuer.view_of(), serial_le.view_of()) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            vec_extend_slice(mut item_body, enc.view_of())
+        } else if ch == ML_ID_SUBJECT_KEY_ID {
+            let skid = match ess_read_guest_blob(entry, 0x28u64) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let stlv = der_tlv(ASN1_OCTET_STRING, skid.view_of())
+            vec_extend_slice(mut item_body, stlv.view_of())
+        } else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let expand_time = ess_rd_filetime(entry, 0x38u64)
+        let gt = match filetime_to_gentime(expand_time) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let gtlv = der_tlv(ASN1_GENERALIZED_TIME, gt.view_of())
+        vec_extend_slice(mut item_body, gtlv.view_of())
+        let pol = ess_rd_u32(entry, 0x40u64)
+        if pol == ML_POLICY_ABSENT {
+        } else if pol == ML_POLICY_NONE {
+            let ptlv = der_tlv(ASN1_CTX_PRIM_0, [])
+            vec_extend_slice(mut item_body, ptlv.view_of())
+        } else if pol == ML_POLICY_INSTEAD_OF {
+            let c_names = ess_rd_u32(entry, 0x44u64)
+            let rg_names = ess_rd_u64(entry, 0x48u64)
+            let ptlv = match encode_open_type_seq(ASN1_CTX_CONS_1, c_names, rg_names) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            vec_extend_slice(mut item_body, ptlv.view_of())
+        } else if pol == ML_POLICY_IN_ADDITION_TO {
+            let c_names = ess_rd_u32(entry, 0x44u64)
+            let rg_names = ess_rd_u64(entry, 0x48u64)
+            let ptlv = match encode_open_type_seq(ASN1_CTX_CONS_2, c_names, rg_names) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            vec_extend_slice(mut item_body, ptlv.view_of())
+        } else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if seq_body.len() + item_body.len() > MAX_ESS_ENCODED_BYTES {
+            return .Err(CRYPT_E_ASN1_OVERFLOW)
+        }
+        let wrapped = der_tlv(ASN1_SEQUENCE, item_body.view_of())
+        vec_extend_slice(mut seq_body, wrapped.view_of())
+    }
+    .Ok(der_tlv(ASN1_SEQUENCE, seq_body.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// 4. EssReceipt (PDU 0, RFC 2634 s2.7)
+// ---------------------------------------------------------------------------
+
+priv fn decode_receipt(root: [u8], mut arena: DecodeArena) -> Result<(), u32> {
+    let seq = match parse_der_tlv(root, 0u64, root.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != ASN1_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let kids = match parse_der_children(root, seq.val_start, seq.val_end) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if kids.len() != 4u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if kids[0u64].tag != ASN1_INTEGER
+        || kids[1u64].tag != ASN1_OID
+        || kids[2u64].tag != ASN1_OCTET_STRING
+        || kids[3u64].tag != ASN1_OCTET_STRING
+    {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let vb = slice_copy(root, kids[0u64].val_start, kids[0u64].val_end)
+    let version = match decode_i32_body(vb.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let ob = slice_copy(root, kids[1u64].val_start, kids[1u64].val_end)
+    let oid_str = match decode_oid_body(ob.view_of()) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let root_off = arena_alloc(mut arena, ESS_RECEIPT_SIZE, 8u64)
+    arena_wr_i32(mut arena, root_off, version)
+    let oid_off = arena_push_cstr(mut arena, oid_str)
+    arena_wr_ptr(mut arena, root_off + 0x08u64, .Some(oid_off))
+    let cid = slice_copy(root, kids[2u64].val_start, kids[2u64].val_end)
+    arena_wr_blob_copy(mut arena, root_off + 0x10u64, cid.view_of(), 1u64)
+    let sig = slice_copy(root, kids[3u64].val_start, kids[3u64].val_end)
+    arena_wr_blob_maybe_nocopy(mut arena, root_off + 0x20u64, sig.view_of(), kids[3u64].val_start)
+    .Ok(())
+}
+
+priv fn encode_receipt(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let version = ess_rd_i32(src, 0x00u64)
+    let oid_str = match ess_read_guest_cstr(ess_rd_u64(src, 0x08u64)) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let oid_body = match encode_oid_body(oid_str) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let cid = match ess_read_guest_blob(src, 0x10u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let orig_sig = match ess_read_guest_blob(src, 0x20u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let vbody = encode_i32_body(version)
+    let body = der_tlv(ASN1_INTEGER, vbody.view_of())
+    let otlv = der_tlv(ASN1_OID, oid_body.view_of())
+    let ctlv = der_tlv(ASN1_OCTET_STRING, cid.view_of())
+    let stlv = der_tlv(ASN1_OCTET_STRING, orig_sig.view_of())
+    vec_extend_slice(mut body, otlv.view_of())
+    vec_extend_slice(mut body, ctlv.view_of())
+    vec_extend_slice(mut body, stlv.view_of())
+    .Ok(der_tlv(ASN1_SEQUENCE, body.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// 5. EssReceiptRequest (PDU 7, RFC 2634 s2.8)
+// ---------------------------------------------------------------------------
+
+priv fn decode_receipt_request(root: [u8], mut arena: DecodeArena) -> Result<(), u32> {
+    let seq = match parse_der_tlv(root, 0u64, root.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if seq.tag != ASN1_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let kids = match parse_der_children(root, seq.val_start, seq.val_end) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if kids.len() != 3u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if kids[0u64].tag != ASN1_OCTET_STRING || kids[2u64].tag != ASN1_SEQUENCE {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let root_off = arena_alloc(mut arena, ESS_RECEIPT_REQUEST_SIZE, 8u64)
+    let cid = slice_copy(root, kids[0u64].val_start, kids[0u64].val_end)
+    arena_wr_blob_copy(mut arena, root_off, cid.view_of(), 1u64)
+    if kids[1u64].tag == ASN1_CTX_PRIM_0 {
+        let tb = slice_copy(root, kids[1u64].val_start, kids[1u64].val_end)
+        let tier = match decode_i32_body(tb.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        arena_wr_i32(mut arena, root_off + 0x10u64, tier)
+    } else if kids[1u64].tag == ASN1_CTX_CONS_1 {
+        if decode_open_type_seq_into(root, kids[1u64], mut arena, root_off + 0x14u64, root_off + 0x18u64) is .Err(e) {
+            return .Err(e)
+        }
+    } else {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    decode_open_type_seq_into(root, kids[2u64], mut arena, root_off + 0x20u64, root_off + 0x28u64)
+}
+
+priv fn encode_receipt_request(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let cid = match ess_read_guest_blob(src, 0x00u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let tier = ess_rd_i32(src, 0x10u64)
+    let c_from = ess_rd_u32(src, 0x14u64)
+    let rg_from = ess_rd_u64(src, 0x18u64)
+    let c_to = ess_rd_u32(src, 0x20u64)
+    let rg_to = ess_rd_u64(src, 0x28u64)
+    let body = der_tlv(ASN1_OCTET_STRING, cid.view_of())
+    if c_from == 0u32 {
+        let tbody = encode_i32_body(tier)
+        let ftlv = der_tlv(ASN1_CTX_PRIM_0, tbody.view_of())
+        vec_extend_slice(mut body, ftlv.view_of())
+    } else {
+        let ftlv = match encode_open_type_seq(ASN1_CTX_CONS_1, c_from, rg_from) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        vec_extend_slice(mut body, ftlv.view_of())
+    }
+    let ttlv = match encode_open_type_seq(ASN1_SEQUENCE, c_to, rg_to) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    vec_extend_slice(mut body, ttlv.view_of())
+    .Ok(der_tlv(ASN1_SEQUENCE, body.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// 6. EssSecurityLabel (PDU 9, RFC 2634 s3.2)
+// ---------------------------------------------------------------------------
+
+priv fn decode_security_label(root: [u8], mut arena: DecodeArena) -> Result<(), u32> {
+    let set_tlv = match parse_der_tlv(root, 0u64, root.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if set_tlv.tag != ASN1_SET { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let kids = match parse_der_children(root, set_tlv.val_start, set_tlv.val_end) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let policy_oid: Option<str> = .None
+    let classification: Option<u16> = .None
+    let privacy_mark: Option<str> = .None
+    let has_cats = false
+    let categories: Vec<DecodedSecCat> = []
+    for i in 0u64..kids.len() {
+        let item = kids[i]
+        if item.tag == ASN1_OID {
+            if policy_oid.is_some() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let ob = slice_copy(root, item.val_start, item.val_end)
+            let s = match decode_oid_body(ob.view_of()) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            policy_oid = .Some(move s)
+        } else if item.tag == ASN1_INTEGER {
+            if classification.is_some() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let ib = slice_copy(root, item.val_start, item.val_end)
+            let c = match decode_u16_body(ib.view_of()) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            classification = .Some(c)
+        } else if item.tag == ASN1_UTF8_STRING {
+            if privacy_mark.is_some() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let ub = slice_copy(root, item.val_start, item.val_end)
+            let .Ok(s) = (try std.text.from_utf8_slice(ub.view_of())) else {
+                return .Err(CRYPT_E_ASN1_CORRUPT)
+            }
+            privacy_mark = .Some(move s)
+        } else if item.tag == ASN1_PRINTABLE_STRING {
+            if privacy_mark.is_some() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let pb = slice_copy(root, item.val_start, item.val_end)
+            for j in 0u64..pb.len() {
+                if pb[j] == 0u8 || pb[j] >= 0x80u8 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            }
+            let .Ok(s) = (try std.text.from_utf8_slice(pb.view_of())) else {
+                return .Err(CRYPT_E_ASN1_CORRUPT)
+            }
+            privacy_mark = .Some(move s)
+        } else if item.tag == ASN1_SET {
+            if has_cats { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            has_cats = true
+            let cat_items = match parse_der_children(root, item.val_start, item.val_end) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            for j in 0u64..cat_items.len() {
+                let cat = cat_items[j]
+                if cat.tag != ASN1_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
+                let ck = match parse_der_children(root, cat.val_start, cat.val_end) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                if ck.len() != 2u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                if ck[0u64].tag != ASN1_CTX_PRIM_0 || ck[1u64].tag != ASN1_CTX_CONS_1 {
+                    return .Err(CRYPT_E_ASN1_BADTAG)
+                }
+                let cob = slice_copy(root, ck[0u64].val_start, ck[0u64].val_end)
+                let cat_oid = match decode_oid_body(cob.view_of()) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                let inner = match parse_der_tlv(root, ck[1u64].val_start, ck[1u64].val_end) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if inner.raw_end != ck[1u64].val_end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                categories.push(DecodedSecCat { oid: move cat_oid, inner })
+            }
+        } else {
+            return .Err(CRYPT_E_ASN1_BADTAG)
+        }
+    }
+    let .Some(poid) = policy_oid else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let root_off = arena_alloc(mut arena, ESS_SECURITY_LABEL_SIZE, 8u64)
+    let oid_off = arena_push_cstr(mut arena, poid)
+    arena_wr_ptr(mut arena, root_off, .Some(oid_off))
+    if classification is .Some(cls) {
+        arena_wr_i32(mut arena, root_off + 0x08u64, WIN32_TRUE)
+        arena_wr_u32(mut arena, root_off + 0x0Cu64, cls.to_u32())
+    }
+    if privacy_mark is .Some(mark) {
+        let mark_off = arena_push_wstr(mut arena, mark)
+        arena_wr_ptr(mut arena, root_off + 0x10u64, .Some(mark_off))
+    }
+    if has_cats {
+        arena_wr_u32(mut arena, root_off + 0x18u64, categories.len().to_u32())
+        if categories.len() > 0u64 {
+            let arr_off = arena_alloc(mut arena, categories.len() * ESS_SECURITY_CATEGORY_SIZE, 8u64)
+            arena_wr_ptr(mut arena, root_off + 0x20u64, .Some(arr_off))
+            for i in 0u64..categories.len() {
+                let coff = arr_off + i * ESS_SECURITY_CATEGORY_SIZE
+                let coid_off = arena_push_cstr(mut arena, categories[i].oid.clone())
+                arena_wr_ptr(mut arena, coff, .Some(coid_off))
+                let inn = categories[i].inner
+                let iraw = slice_copy(root, inn.raw_start, inn.raw_end)
+                arena_wr_blob_maybe_nocopy(mut arena, coff + 0x08u64, iraw.view_of(), inn.raw_start)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn sort_encoded_cats(mut items: Vec<Vec<u8>>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let ord = cmp_bytes_lex(items[j - 1u64].view_of(), items[j].view_of())
+            if ord == .Greater {
+                let a = vec_clone_u8(items[j - 1u64].clone())
+                let b = vec_clone_u8(items[j].clone())
+                items[j - 1u64] = move b
+                items[j] = move a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn encode_security_label(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let policy_oid = match ess_read_guest_cstr(ess_rd_u64(src, 0x00u64)) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let policy_body = match encode_oid_body(policy_oid) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let has_cls = ess_rd_i32(src, 0x08u64) != 0
+    let cls_val = ess_rd_u32(src, 0x0Cu64)
+    let mark_ptr = ess_rd_u64(src, 0x10u64)
+    let c_cats = ess_rd_u32(src, 0x18u64).to_u64()
+    let rg_cats = ess_rd_u64(src, 0x20u64)
+    if c_cats > MAX_ESS_SEQ_ELEMENTS { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+    // DER SET canonical tag order: INTEGER(0x02), OID(0x06), UTF8String(0x0C), SET(0x31).
+    let set_body: Vec<u8> = []
+    if has_cls {
+        if cls_val > std.u16.MAX.to_u32() { return .Err(CRYPT_E_ASN1_OVERFLOW) }
+        let cbody = encode_u32_body(cls_val)
+        let ctlv = der_tlv(ASN1_INTEGER, cbody.view_of())
+        vec_extend_slice(mut set_body, ctlv.view_of())
+    }
+    let ptlv = der_tlv(ASN1_OID, policy_body.view_of())
+    vec_extend_slice(mut set_body, ptlv.view_of())
+    if mark_ptr != 0u64 {
+        let mark = match ess_read_guest_wstr(mark_ptr) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        let mb = str_to_bytes_vec(mark)
+        let mtlv = der_tlv(ASN1_UTF8_STRING, mb.view_of())
+        vec_extend_slice(mut set_body, mtlv.view_of())
+    }
+    if c_cats > 0u64 {
+        let .Some(arr_bytes) = checked_mul64(c_cats, ESS_SECURITY_CATEGORY_SIZE) else {
+            return .Err(CRYPT_E_ASN1_OVERFLOW)
+        }
+        if rg_cats == 0u64 || !readable(rg_cats, arr_bytes) {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let encoded_cats: Vec<Vec<u8>> = []
+        let remaining = MAX_ESS_ENCODED_BYTES
+        for i in 0u64..c_cats {
+            let cat = rg_cats + i * ESS_SECURITY_CATEGORY_SIZE
+            let cat_oid = match ess_read_guest_cstr(ess_rd_u64(cat, 0x00u64)) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let cat_oid_body = match encode_oid_body(cat_oid) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let val_blob = match ess_read_guest_blob(cat, 0x08u64) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            if validate_open_type(val_blob.view_of()) is .Err(e) { return .Err(e) }
+            let cat_body = der_tlv(ASN1_CTX_PRIM_0, cat_oid_body.view_of())
+            let vtlv = der_tlv(ASN1_CTX_CONS_1, val_blob.view_of())
+            vec_extend_slice(mut cat_body, vtlv.view_of())
+            let encoded = der_tlv(ASN1_SEQUENCE, cat_body.view_of())
+            let .Some(rem_next) = checked_sub64(remaining, encoded.len()) else {
+                return .Err(CRYPT_E_ASN1_OVERFLOW)
+            }
+            remaining = rem_next
+            encoded_cats.push(move encoded)
+        }
+        sort_encoded_cats(mut encoded_cats)
+        let cats_body: Vec<u8> = []
+        for i in 0u64..encoded_cats.len() {
+            vec_extend_slice(mut cats_body, encoded_cats[i].view_of())
+        }
+        let cat_set = der_tlv(ASN1_SET, cats_body.view_of())
+        vec_extend_slice(mut set_body, cat_set.view_of())
+    }
+    .Ok(der_tlv(ASN1_SET, set_body.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points wired from dispatch.blood
+// ---------------------------------------------------------------------------
+
+pub fn api_ess_content_hint_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_decode(mut st, 1u32, pb, cb, fl, para, pv, pcb)
+}
+pub fn api_ess_content_hint_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_encode(mut st, 1u32, ESS_CONTENT_HINTS_SIZE, pv_in, fl, para, pv, pcb)
+}
+pub fn api_ess_key_exch_pref_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_decode(mut st, 2u32, pb, cb, fl, para, pv, pcb)
+}
+pub fn api_ess_key_exch_pref_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_encode(mut st, 2u32, ESS_KEY_EXCH_PREF_SIZE, pv_in, fl, para, pv, pcb)
+}
+pub fn api_ess_ml_history_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_decode(mut st, 3u32, pb, cb, fl, para, pv, pcb)
+}
+pub fn api_ess_ml_history_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_encode(mut st, 3u32, ESS_ML_HISTORY_SIZE, pv_in, fl, para, pv, pcb)
+}
+pub fn api_ess_receipt_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_decode(mut st, 4u32, pb, cb, fl, para, pv, pcb)
+}
+pub fn api_ess_receipt_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_encode(mut st, 4u32, ESS_RECEIPT_SIZE, pv_in, fl, para, pv, pcb)
+}
+pub fn api_ess_receipt_request_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_decode(mut st, 5u32, pb, cb, fl, para, pv, pcb)
+}
+pub fn api_ess_receipt_request_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_encode(mut st, 5u32, ESS_RECEIPT_REQUEST_SIZE, pv_in, fl, para, pv, pcb)
+}
+pub fn api_ess_security_label_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_decode(mut st, 6u32, pb, cb, fl, para, pv, pcb)
+}
+pub fn api_ess_security_label_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    run_ess_encode(mut st, 6u32, ESS_SECURITY_LABEL_SIZE, pv_in, fl, para, pv, pcb)
+}

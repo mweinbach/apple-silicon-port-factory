@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm.rs and core submodules
+// (data, dates, ess65, helpers, properties, range_list, schema, transports326).
+// Upstream Wine 11.23 / 12.0-rc2 dlls/inetcomm/ and include/{mimeole,imnxport}.idl:
+// Copyright 2006-2007 Robert Shearman for CodeWeavers
+// Copyright 2007-2008 Huw Davies for CodeWeavers
+// Copyright 2008 Hans Leidekker for CodeWeavers
+// Copyright 2017 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`InetCommCoreState`), dispatch band constants (Wave W5 slot
+/// `0x78`), `Win64Args`, `PROT_RW` COM vtable page & object-header slab
+/// allocation (with retired-VA quarantine), and idempotent `.destroy()`.
+namespace win32_inetcomm_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const INETCOMM_DLL: str = "inetcomm.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_7800_0000, 0xFFFF_4000_7900_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7800_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_7900_0000u64
+/// Number of primary `inetcomm.dll` local `.FnPtr` exports (`0..70`).
+pub const EXPORT_COUNT: u64 = 70u64
+/// Number of fixed ordinal aliases (`CreateRASTransport` = ordinal `8`).
+pub const ORDINAL_ALIAS_COUNT: u64 = 1u64
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (`0x1000` bytes = 256 slots per interface).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Per-interface VA spacing (`256 * 16 = 0x1000` bytes).
+pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
+/// Total COM vtable interfaces exposed by this package.
+pub const COM_VTABLE_IFACE_COUNT: u32 = 14u32
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+priv const RETIRED_HEADER_LIMIT: u64 = 4096u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+
+// COM vtable interface indices (`0..14`)
+pub const VT_INTERNAT: u32 = 0u32
+pub const VT_SECURITY: u32 = 1u32
+pub const VT_ALLOCATOR: u32 = 2u32
+pub const VT_SCHEMA: u32 = 3u32
+pub const VT_BODY: u32 = 4u32
+pub const VT_MESSAGE: u32 = 5u32
+pub const VT_HEADER_TABLE: u32 = 6u32
+pub const VT_ENUM: u32 = 7u32
+pub const VT_CLASS_FACTORY: u32 = 8u32
+pub const VT_RANGE_LIST: u32 = 9u32
+pub const VT_IMAP: u32 = 10u32
+pub const VT_NNTP: u32 = 11u32
+pub const VT_RAS: u32 = 12u32
+pub const VT_RAS_FACTORY: u32 = 13u32
+
+pub const VTABLE_SLOT_COUNTS: [u32; 14] = [
+    18u32 // 0: IMimeInternational
+    13u32 // 1: IMimeSecurity
+    17u32 // 2: IMimeAllocator
+    8u32  // 3: IMimePropertySchema
+    43u32 // 4: IMimeBody / IMimePropertySet
+    56u32 // 5: IMimeMessage / IMimeMessageTree
+    20u32 // 6: IMimeHeaderTable
+    8u32  // 7: IMimeEnumHeaderRows / IMimeEnumProperties
+    5u32  // 8: IClassFactory
+    22u32 // 9: IRangeList
+    51u32 // 10: IIMAPTransport3
+    35u32 // 11: INNTPTransport3
+    18u32 // 12: IRASTransport
+    5u32  // 13: IClassFactory (CLSID_IRASTransport)
+]
+
+// Concrete COM object owner kinds (dense `u32`, zero top-byte tag constants).
+pub const KIND_INTERNAT: u32 = 1u32
+pub const KIND_SECURITY: u32 = 2u32
+pub const KIND_ALLOCATOR: u32 = 3u32
+pub const KIND_SCHEMA: u32 = 4u32
+pub const KIND_BODY: u32 = 5u32
+pub const KIND_MESSAGE: u32 = 6u32
+pub const KIND_HEADER_TABLE: u32 = 7u32
+pub const KIND_ENUM: u32 = 8u32
+pub const KIND_CLASS_FACTORY: u32 = 9u32
+pub const KIND_RANGE_LIST: u32 = 10u32
+pub const KIND_IMAP: u32 = 11u32
+pub const KIND_NNTP: u32 = 12u32
+pub const KIND_RAS: u32 = 13u32
+pub const KIND_RAS_FACTORY: u32 = 14u32
+
+// ---------------------------------------------------------------------------
+// Public errors, stats, data-export descriptor, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum InetCommCoreError {
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct InetCommCoreDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer call frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+/// Decoded COM vtable dispatch target `(iface, slot)`.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Return the synthetic thunk VA for interface `iface` vtable `slot`.
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(COM_VTABLE_BASE + iface.to_u64() * COM_VTABLE_IFACE_STRIDE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic COM vtable thunk VA into `(iface, slot)`.
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return .None }
+    let rel = va - COM_VTABLE_BASE
+    if (rel & 0xFu64) != 0u64 { return .None }
+    let iface = (rel >> 12u64).to_u32()
+    let slot = ((rel & 0xFFFu64) >> 4u64).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+/// Map entry connecting any guest-visible COM object pointer VA to its owner.
+@derive(Copy, Eq, Show)
+pub struct ComEntry {
+    pub kind: u32
+    pub iface: u32
+    pub id: u32
+    pub base: u64
+    pub size: u64
+    pub expected_vtbl: u64
+}
+
+/// Caller-owned runtime state for `win32_inetcomm_core` (slot `0x78`).
+/// Zero process globals, zero new TLS slots; call `.destroy()` on teardown.
+pub struct InetCommCoreState {
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub vtbl_page_va: u64
+    pub vtbl_page_len: u64
+    pub vtbl_addrs: Vec<u64>
+    pub next_id: u32
+    pub next_mid_seq: u64
+    pub next_att_seq: u32
+    pub next_row_handle: u64
+    pub next_part_handle: u32
+    pub compat_mode: u32
+    pub internat_va: u64
+    pub allocator_va: u64
+    pub transport_leases: u64
+    pub ras_locks: u64
+    pub com_map: Map<u64, ComEntry>
+    pub com_spans: Map<u64, u64>
+    pub retired_headers: Vec<u64>
+    pub charsets: CharsetState
+    pub schema: PropSchemaState
+    pub securities: Map<u32, MimeSecurityObj>
+    pub schema_objs: Map<u32, PropSchemaObj>
+    pub bodies: Map<u32, MimeBodyObj>
+    pub messages: Map<u32, MimeMessageObj>
+    pub header_tables: Map<u32, HeaderTableObj>
+    pub enums: Map<u32, MimeEnumObj>
+    pub factories: Map<u32, ClassFactoryObj>
+    pub range_lists: Map<u32, RangeListObj>
+    pub imaps: Map<u32, ImapTransportObj>
+    pub nntps: Map<u32, NntpTransportObj>
+    pub rass: Map<u32, RasTransportObj>
+    pub ras_factories: Map<u32, RasFactoryObj>
+    pub buffers: Map<u32, Vec<u8>>
+    pub next_buf_id: u32
+}
+
+/// Allocate and initialize a fresh `InetCommCoreState`.
+pub fn InetCommCoreState.new() -> InetCommCoreState needs { port_guest_mem.GuestMemSys } fails { InetCommCoreError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    InetCommCoreState {
+        destroyed: false
+        heap: move heap
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        next_id: 1u32
+        next_mid_seq: 1u64
+        next_att_seq: 1u32
+        next_row_handle: 1u64
+        next_part_handle: ROOT_HBODY + 1u32
+        compat_mode: 0u32
+        internat_va: 0u64
+        allocator_va: 0u64
+        transport_leases: 0u64
+        ras_locks: 0u64
+        com_map: Map.new()
+        com_spans: Map.new()
+        retired_headers: []
+        charsets: charset_state_new()
+        schema: prop_schema_state_new()
+        securities: Map.new()
+        schema_objs: Map.new()
+        bodies: Map.new()
+        messages: Map.new()
+        header_tables: Map.new()
+        enums: Map.new()
+        factories: Map.new()
+        range_lists: Map.new()
+        imaps: Map.new()
+        nntps: Map.new()
+        rass: Map.new()
+        ras_factories: Map.new()
+        buffers: Map.new()
+        next_buf_id: 1u32
+    }
+}
+
+/// Free-standing constructor matching the uniform Wave W2–W5 leaf contract.
+pub fn new() -> InetCommCoreState needs { port_guest_mem.GuestMemSys } fails { InetCommCoreError } {
+    InetCommCoreState.new()?
+}
+
+/// Return `true` iff `.destroy()` has already been called.
+pub fn InetCommCoreState.is_destroyed(st: InetCommCoreState) -> bool {
+    st.destroyed
+}
+
+/// Unmap owned `PROT_RW` vtable pages and `GuestHeap` and clear all tables.
+/// Safe to call repeatedly.
+pub fn InetCommCoreState.destroy(mut st: InetCommCoreState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.com_map.clear()
+    st.com_spans.clear()
+    st.retired_headers.clear()
+    st.vtbl_addrs.clear()
+    st.securities.clear()
+    st.schema_objs.clear()
+    st.bodies.clear()
+    st.messages.clear()
+    st.header_tables.clear()
+    st.enums.clear()
+    st.factories.clear()
+    st.range_lists.clear()
+    st.imaps.clear()
+    st.nntps.clear()
+    st.rass.clear()
+    st.ras_factories.clear()
+    st.buffers.clear()
+    st.internat_va = 0u64
+    st.allocator_va = 0u64
+    st.transport_leases = 0u64
+    st.ras_locks = 0u64
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Host-aware teardown: releases retained external COM streams/callbacks
+/// (via `InetCommCoreHost.call_guest`) and then unmaps owned pages/heap.
+/// Safe to call repeatedly.
+pub fn InetCommCoreState.destroy_with_host(
+    mut st: InetCommCoreState,
+) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if st.destroyed { return }
+    let ext: Vec<u64> = []
+    let bkeys = st.bodies.keys_view()
+    let bks = Vec.with_capacity<u32>(bkeys.len())
+    for i in 0u64..bkeys.len() { bks.push(bkeys[i]) }
+    for i in 0u64..bks.len() {
+        if st.bodies.get_view(bks[i]) is .Some(b) {
+            if b.data is .Stream(va) {
+                if va != 0u64 && !st.com_map.contains(va) { ext.push(va) }
+            }
+        }
+    }
+    let ikeys = st.imaps.keys_view()
+    let iks = Vec.with_capacity<u32>(ikeys.len())
+    for i in 0u64..ikeys.len() { iks.push(ikeys[i]) }
+    for i in 0u64..iks.len() {
+        if st.imaps.get_view(iks[i]) is .Some(o) {
+            if o.callback != 0u64 && !st.com_map.contains(o.callback) { ext.push(o.callback) }
+        }
+    }
+    let nkeys = st.nntps.keys_view()
+    let nks = Vec.with_capacity<u32>(nkeys.len())
+    for i in 0u64..nkeys.len() { nks.push(nkeys[i]) }
+    for i in 0u64..nks.len() {
+        if st.nntps.get_view(nks[i]) is .Some(o) {
+            if o.callback != 0u64 && !st.com_map.contains(o.callback) { ext.push(o.callback) }
+        }
+    }
+    let rkeys = st.rass.keys_view()
+    let rks = Vec.with_capacity<u32>(rkeys.len())
+    for i in 0u64..rkeys.len() { rks.push(rkeys[i]) }
+    for i in 0u64..rks.len() {
+        if st.rass.get_view(rks[i]) is .Some(o) {
+            if o.callback != 0u64 && !st.com_map.contains(o.callback) { ext.push(o.callback) }
+        }
+    }
+    st.destroyed = true
+    st.com_map.clear()
+    st.com_spans.clear()
+    st.retired_headers.clear()
+    st.vtbl_addrs.clear()
+    st.securities.clear()
+    st.schema_objs.clear()
+    st.bodies.clear()
+    st.messages.clear()
+    st.header_tables.clear()
+    st.enums.clear()
+    st.factories.clear()
+    st.range_lists.clear()
+    st.imaps.clear()
+    st.nntps.clear()
+    st.rass.clear()
+    st.ras_factories.clear()
+    st.buffers.clear()
+    st.internat_va = 0u64
+    st.allocator_va = 0u64
+    st.transport_leases = 0u64
+    st.ras_locks = 0u64
+    for i in 0u64..ext.len() {
+        let va = ext[i]
+        if validated_com_method(va, 2u32) is .Ok(fn_va) {
+            if decode_vtable_va(fn_va).is_none() {
+                let _ = InetCommCoreHost.call_guest(fn_va, [va])
+            }
+        }
+    }
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Internal ID, vtable page, and COM object header helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_obj_id(mut st: InetCommCoreState) -> Option<u32> {
+    if st.next_id == std.u32.MAX { return .None }
+    let id = st.next_id
+    st.next_id += 1u32
+    .Some(id)
+}
+
+priv fn alloc_row_handle(mut st: InetCommCoreState) -> u64 {
+    let h = st.next_row_handle
+    st.next_row_handle += 1u64
+    h
+}
+
+priv fn alloc_part_handle(mut st: InetCommCoreState) -> Option<u32> {
+    if st.next_part_handle == std.u32.MAX { return .None }
+    let h = st.next_part_handle
+    st.next_part_handle += 1u32
+    .Some(h)
+}
+
+priv fn store_shared_buf(mut st: InetCommCoreState, move data: Vec<u8>) -> Option<u32> {
+    if st.next_buf_id == std.u32.MAX { return .None }
+    let id = st.next_buf_id
+    st.next_buf_id += 1u32
+    st.buffers.insert(id, move data)
+    .Some(id)
+}
+
+priv fn ensure_vtables(mut st: InetCommCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 { return true }
+    let total_slots: u64 = 0u64
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        total_slots += VTABLE_SLOT_COUNTS[i].to_u64()
+    }
+    let raw_bytes = total_slots * 8u64
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { DEFAULT_PAGE_SIZE } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(raw_bytes, page)) else { return false }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let addrs: Vec<u64> = []
+    let cursor = va
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        addrs.push(cursor)
+        let cnt = VTABLE_SLOT_COUNTS[i].to_u64()
+        for s in 0u64..cnt {
+            let thunk = COM_VTABLE_BASE + i * COM_VTABLE_IFACE_STRIDE + s * DISPATCH_STRIDE
+            if (try port_guest_mem.wr_u64(cursor + s * 8u64, thunk)).is_err() {
+                let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+                return false
+            }
+        }
+        cursor += cnt * 8u64
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = alloc_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+priv fn alloc_com_header(
+    mut st: InetCommCoreState,
+    kind: u32,
+    iface: u32,
+    id: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    if !ensure_vtables(mut st) { return .None }
+    let vptr = st.vtbl_addrs[iface.to_u64()]
+    let size = 16u64
+    let .Ok(base) = (try st.heap.alloc(0u32, size)) else { return .None }
+    if (try port_guest_mem.wr_u64(base, vptr)).is_err()
+        || (try port_guest_mem.wr_u64(base + 8u64, 0u64)).is_err() {
+        let _ = (try st.heap.free(base)).is_ok()
+        return .None
+    }
+    st.com_map.insert(base, ComEntry { kind, iface, id, base, size, expected_vtbl: vptr })
+    st.com_spans.insert(base, size)
+    .Some(base)
+}
+
+priv fn free_com_header(mut st: InetCommCoreState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 { return }
+    let _ = st.com_map.remove(base)
+    let _ = (try port_guest_mem.wr_u64(base, 0u64)).is_ok()
+    let _ = st.com_spans.remove(base)
+    if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
+        st.retired_headers.push(base)
+    } else {
+        let _ = (try st.heap.free(base)).is_ok()
+    }
+}
+
+priv fn lookup_com(st: InetCommCoreState, this_va: u64, expected_kind: u32) -> Option<ComEntry> {
+    if this_va == 0u64 { return .None }
+    let .Some(e) = st.com_map.lookup(this_va) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e)
+}
+
+/// Verified lookup for `PrivateComTable`-backed transport objects: confirms `this_va`
+/// is live, matches `expected_kind`, and still holds its untampered vtable pointer.
+priv fn lookup_com_checked(
+    st: InetCommCoreState,
+    this_va: u64,
+    expected_kind: u32,
+) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let .Some(e) = lookup_com(st, this_va, expected_kind) else { return .None }
+    if !readable(this_va, 8u64) { return .None }
+    let .Some(vt) = guest_rd_u64(this_va) else { return .None }
+    if vt != e.expected_vtbl { return .None }
+    .Some(e)
+}
+
+priv fn is_own_transport_va(st: InetCommCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if obj_va == 0u64 { return false }
+    if st.com_map.lookup(obj_va) is .Some(e) {
+        if e.kind == KIND_IMAP || e.kind == KIND_NNTP || e.kind == KIND_RAS || e.kind == KIND_RAS_FACTORY {
+            return true
+        }
+    }
+    if st.vtbl_page_va != 0u64 && readable(obj_va, 8u64) {
+        if guest_rd_u64(obj_va) is .Some(vt) {
+            if st.vtbl_addrs.len() > VT_RAS_FACTORY.to_u64() {
+                if vt == st.vtbl_addrs[VT_IMAP.to_u64()]
+                    || vt == st.vtbl_addrs[VT_NNTP.to_u64()]
+                    || vt == st.vtbl_addrs[VT_RAS.to_u64()]
+                    || vt == st.vtbl_addrs[VT_RAS_FACTORY.to_u64()] {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_own_com_va(st: InetCommCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if obj_va == 0u64 { return false }
+    if st.com_map.contains(obj_va) { return true }
+    if st.vtbl_page_va != 0u64 && readable(obj_va, 8u64) {
+        if guest_rd_u64(obj_va) is .Some(vt) {
+            if vt >= st.vtbl_page_va && vt < st.vtbl_page_va + st.vtbl_page_len {
+                return true
+            }
+        }
+    }
+    InetCommCoreHost.is_external_own_com_object(obj_va)
+}
+
+priv fn overlaps_own_com_header(st: InetCommCoreState, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return false }
+    if st.vtbl_page_va != 0u64 && spans_overlap(addr, len, st.vtbl_page_va, st.vtbl_page_len) {
+        return true
+    }
+    let keys = st.com_spans.keys_view()
+    for i in 0u64..keys.len() {
+        let base = keys[i]
+        if st.com_spans.lookup(base) is .Some(sz) {
+            if spans_overlap(addr, len, base, sz) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ensure_internat_singleton(mut st: InetCommCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.internat_va != 0u64 { return st.internat_va }
+    let va = alloc_com_header(mut st, KIND_INTERNAT, VT_INTERNAT, 0u32) ?? 0u64
+    st.internat_va = va
+    va
+}
+
+priv fn ensure_allocator_singleton(mut st: InetCommCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.allocator_va != 0u64 { return st.allocator_va }
+    let va = alloc_com_header(mut st, KIND_ALLOCATOR, VT_ALLOCATOR, 0u32) ?? 0u64
+    st.allocator_va = va
+    va
+}

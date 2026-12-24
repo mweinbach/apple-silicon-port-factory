@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm.rs and core submodules
+// (data, dates, ess65, helpers, properties, range_list, schema, transports326).
+// Upstream Wine 11.23 / 12.0-rc2 dlls/inetcomm/ and include/{mimeole,imnxport}.idl:
+// Copyright 2006-2007 Robert Shearman for CodeWeavers
+// Copyright 2007-2008 Huw Davies for CodeWeavers
+// Copyright 2008 Hans Leidekker for CodeWeavers
+// Copyright 2017 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// COM CLSIDs/IIDs, `HRESULT`s, Win32 error codes, ASN.1 DER tag bytes, struct
+/// sizes/offsets, flags, and bounded limits for `win32_inetcomm_core`.
+namespace win32_inetcomm_core
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / COM / MIME / IXP constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = -0x7FFF_0001 // 0x8000FFFF
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_ACCESSDENIED: i32 = -0x7FF8_FFFB // 0x80070005
+
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0 // 0x80040110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x80040111
+pub const OLE_E_BLANK: i32 = -0x7FFB_FFF9 // 0x80040007
+pub const HR_ARITHMETIC_OVERFLOW: i32 = -0x7FF8_FDEA // 0x80070216
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB // 0x80030005
+pub const STG_E_WRITEFAULT: i32 = -0x7FFC_FFE3 // 0x8003001D
+pub const STG_E_READFAULT: i32 = -0x7FFC_FFE2 // 0x8003001E
+pub const STG_E_REVERTED: i32 = -0x7FFC_FEFE // 0x80030102
+
+pub const IXP_E_NOT_CONNECTED: i32 = -0x7FF3_33FB // 0x800CCC05
+pub const IXP_E_NOT_INIT: i32 = -0x7FF3_33F4 // 0x800CCC0C
+pub const IXP_E_FAILED_TO_CONNECT: i32 = -0x7FF3_33F2 // 0x800CCC0E
+pub const IXP_S_RAS_NOT_NEEDED: i32 = 0x000C_CCC0
+pub const IXP_E_RAS_ERROR: i32 = -0x7FF3_333C // 0x800CCCC4
+pub const IXP_E_RAS_INVALID_CONNECTOID: i32 = -0x7FF3_333B // 0x800CCCC5
+pub const IMAP_E_NOT_CONNECTED: i32 = -0x7FF3_3322 // 0x800CCCDE
+pub const IMAP_S_FALLBACK_UTF7: i32 = 0x000C_CCE1
+
+pub const MIME_E_INVALID_ENCTYPE: i32 = -0x7FF3_31FD // 0x800CCE03
+pub const MIME_E_BOUNDARY_MISMATCH: i32 = -0x7FF3_31FC // 0x800CCE04
+pub const MIME_E_NO_DATA: i32 = -0x7FF3_31FB // 0x800CCE05
+pub const MIME_E_NOT_FOUND: i32 = -0x7FF3_31FB // 0x800CCE05
+pub const MIME_E_BUFFER_TOO_SMALL: i32 = -0x7FF3_31FA // 0x800CCE06
+pub const MIME_E_INVALID_ITEM_FLAGS: i32 = -0x7FF3_31F9 // 0x800CCE07
+pub const MIME_E_INVALID_HANDLE: i32 = -0x7FF3_31F7 // 0x800CCE09
+pub const MIME_E_CHARSET_TRANSLATE: i32 = -0x7FF3_31F6 // 0x800CCE0A
+pub const MIME_E_NOT_INITIALIZED: i32 = -0x7FF3_31F5 // 0x800CCE0B
+pub const MIME_E_INVALID_OPTION_ID: i32 = -0x7FF3_31E0 // 0x800CCE20
+pub const MIME_E_INVALID_HEADER_NAME: i32 = -0x7FF3_31DF // 0x800CCE21
+pub const MIME_E_INVALID_PROP_FLAGS: i32 = -0x7FF3_31DA // 0x800CCE26
+pub const MIME_E_INVALID_INET_DATE: i32 = -0x7FF3_31D3 // 0x800CCE2D
+pub const MIME_E_INVALID_BODYTYPE: i32 = -0x7FF3_31D2 // 0x800CCE2E
+pub const MIME_E_INVALID_CHARSET_TYPE: i32 = -0x7FF3_31CF // 0x800CCE31
+pub const MIME_E_INVALID_TEXT_TYPE: i32 = -0x7FF3_31C8 // 0x800CCE38
+
+// Win32 / CryptoAPI error codes
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const E_OUTOFMEMORY_U32: u32 = 0x8007_000Eu32
+pub const CRYPT_E_ASN1_CORRUPT: u32 = 0x8009_3101u32
+pub const CRYPT_E_ASN1_EOD: u32 = 0x8009_3102u32
+pub const CRYPT_E_ASN1_OVERFLOW: u32 = 0x8009_3107u32
+pub const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310Bu32
+
+// ---------------------------------------------------------------------------
+// Limits, sizes, encodings, and MIME flags
+// ---------------------------------------------------------------------------
+
+pub const GUID_SIZE: u64 = 16u64
+pub const PROPVARIANT_SIZE: u64 = 24u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 1024u64 * 1024u64
+pub const CCHMAX_CSET_NAME: u64 = 128u64
+pub const INETCSETINFO_SIZE: u64 = 152u64 // 128 + 8 + 4 + 4 + 4 + 4 pad
+pub const CODEPAGEINFO_SIZE: u64 = 804u64 // 6*4 + 6*128 + 3*4
+pub const BODYOFFSETS_SIZE: u64 = 16u64
+pub const RFC1522INFO_SIZE: u64 = 24u64 // 3*4 + 4 pad + 8
+pub const MIMEPROPINFO_SIZE: u64 = 40u64
+pub const HEADERROWINFO_SIZE: u64 = 16u64
+pub const ENUMHEADERROW_SIZE: u64 = 40u64 // 8 + 8 + 8 + 4 + 4 pad + 8
+pub const ENUMPROPERTY_SIZE: u64 = 24u64 // 8 + 8 + 4 + 4 pad
+pub const FINDHEADER_SIZE: u64 = 16u64 // 8 + 4 + 4 pad
+pub const FINDBODY_SIZE: u64 = 24u64 // 8 + 8 + 4 + 4 pad
+pub const MIMEPROP_PARAM_SIZE: u64 = 16u64
+pub const THUMBBLOB_SIZE: u64 = 16u64
+pub const ADDRESSPROPS_SIZE: u64 = 120u64
+pub const ADDRESSLIST_SIZE: u64 = 16u64
+pub const X509CERTRESULT_SIZE: u64 = 24u64
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_I4: u16 = 3u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+
+pub const CHARSET_BODY: u32 = 0u32
+pub const CHARSET_HEADER: u32 = 1u32
+pub const CHARSET_WEB: u32 = 2u32
+
+pub const IET_BINARY: u32 = 0u32
+pub const IET_BASE64: u32 = 1u32
+pub const IET_QP: u32 = 3u32
+pub const IET_7BIT: u32 = 4u32
+pub const IET_8BIT: u32 = 5u32
+pub const IET_INETCSET: u32 = 6u32
+pub const IET_UNICODE: u32 = 7u32
+pub const IET_RFC1522: u32 = 8u32
+pub const IET_CURRENT: u32 = 10u32
+pub const IET_UNKNOWN: u32 = 11u32
+
+pub const TXT_PLAIN: u32 = 1u32
+pub const TXT_HTML: u32 = 2u32
+
+pub const MPF_ADDRESS: u32 = 0x04u32
+pub const MPF_HASPARAMS: u32 = 0x08u32
+pub const MPF_MIME: u32 = 0x10u32
+pub const MPF_READONLY: u32 = 0x20u32
+
+pub const PDF_ENCODED: u32 = 1u32
+pub const PDF_NAMEINDATA: u32 = 2u32
+pub const PDF_NOCOMMENTS: u32 = 8u32
+pub const PDF_VECTOR: u32 = 32u32
+
+pub const HTF_NAMEINDATA: u32 = 1u32
+pub const HTF_ENUMHANDLESONLY: u32 = 2u32
+pub const EPF_NONAME: u32 = 1u32
+
+pub const PIM_CHARSET: u32 = 1u32
+pub const PIM_ENCODINGTYPE: u32 = 2u32
+pub const PIM_ROWNUMBER: u32 = 4u32
+pub const PIM_FLAGS: u32 = 8u32
+pub const PIM_PROPID: u32 = 16u32
+pub const PIM_VALUES: u32 = 32u32
+pub const PIM_VTDEFAULT: u32 = 64u32
+pub const PIM_VTCURRENT: u32 = 128u32
+
+pub const COMMIT_ONLYIFDIRTY: u32 = 1u32
+pub const MAX_MESSAGE: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_PARTS_DEPTH: u64 = 16u64
+pub const MAX_PARTS: u64 = 256u64
+pub const MAX_HEADER_BYTES: u64 = 2u64 * DEFAULT_MAX_STR_LEN
+pub const MAX_PART_ENTRIES: u64 = 16u64 * 1024u64
+pub const MAX_PART_SCAN: u64 = 4u64 * MAX_MESSAGE
+pub const MAX_HEADER_ROWS: u64 = 4096u64
+pub const ROOT_HBODY: u32 = 1u32
+
+pub const IBL_ROOT: u32 = 0u32
+pub const IBL_FIRST: u32 = 2u32
+pub const IBL_NEXT: u32 = 4u32
+
+pub const IAP_ADRTYPE: u32 = 0x0000_0004u32
+pub const IAP_FRIENDLY: u32 = 0x0000_0008u32
+pub const IAP_EMAIL: u32 = 0x0000_0020u32
+pub const IAP_ENCODING: u32 = 0x0000_0800u32
+pub const IAP_FRIENDLYW: u32 = 0x0000_2000u32
+pub const CERTIFICATE_OK: u32 = 0u32
+pub const CERTIFICATE_NOT_PRESENT: u32 = 1u32
+pub const X509_ASN_ENCODING: u32 = 0x0000_0001u32
+pub const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000u32
+pub const MAX_ADDRESSES: u64 = 4096u64
+
+pub const RL_RANGE_ERROR: u32 = 0xFFFF_FFFFu32
+pub const MAX_RANGE_INTERVALS: u64 = 1u64 << 20u64
+
+// Transport constants (`imnxport.idl`)
+pub const IXP_NNTP: u32 = 0u32
+pub const IXP_IMAP: u32 = 3u32
+pub const IXP_RAS: u32 = 4u32
+pub const IXP_DISCONNECTED: u32 = 8u32
+pub const IXP_IS_CONNECTED: u32 = 0u32
+pub const IXP_IS_BUSY: u32 = 1u32
+pub const IXP_IS_READY: u32 = 2u32
+pub const IXP_IS_AUTHENTICATED: u32 = 3u32
+pub const INETSERVER_SIZE: u64 = 0x518u64
+pub const INETSERVER_CONNECTOID_OFFSET: u64 = 0x400u64
+pub const INETSERVER_RASCONNTYPE_OFFSET: u64 = 0x500u64
+pub const CCHMAX_CONNECTOID: u64 = 0x100u64
+pub const RAS_CONNECT_RAS: u32 = 2u32
+pub const MAX_RAS_ERROR_STRING_BYTES: u32 = 1024u32
+pub const NNTPRESPONSE_SIZE: u64 = 0x60u64
+pub const CP_ACP: u32 = 0u32
+pub const CP_UNICODE_LE: u32 = 1200u32
+pub const IMAP_FLAG_UTF7_FALLBACK: u32 = 0x4u32
+pub const IMAP_FLAG_KEEP_CODEPAGE: u32 = 0x8u32
+pub const MAX_LIVE_TRANSPORTS: u64 = 1024u64
+pub const MAX_SEQNUM_TABLE: u64 = 1u64 << 20u64
+pub const MAX_LOG_PATH_UNITS: u64 = 4096u64
+pub const MAX_MAILBOX_UNITS: u64 = 16384u64
+
+pub const CB_ADDSTRING: u32 = 0x143u32
+pub const CB_RESETCONTENT: u32 = 0x14Bu32
+pub const CB_SETCURSEL: u32 = 0x14Eu32
+pub const CB_FINDSTRINGEXACT: u32 = 0x158u32
+
+// ESS ASN.1 DER constants
+pub const CRYPT_DECODE_NOCOPY_FLAG: u32 = 0x0000_0001u32
+pub const CRYPT_ENCODE_ALLOC_FLAG: u32 = 0x0000_8000u32
+pub const CRYPT_DECODE_ALLOC_FLAG: u32 = 0x0000_8000u32
+
+pub const ASN1_INTEGER: u8 = 0x02u8
+pub const ASN1_OCTET_STRING: u8 = 0x04u8
+pub const ASN1_OID: u8 = 0x06u8
+pub const ASN1_UTF8_STRING: u8 = 0x0Cu8
+pub const ASN1_PRINTABLE_STRING: u8 = 0x13u8
+pub const ASN1_GENERALIZED_TIME: u8 = 0x18u8
+pub const ASN1_SEQUENCE: u8 = 0x30u8
+pub const ASN1_SET: u8 = 0x31u8
+pub const ASN1_CTX_PRIM_0: u8 = 0x80u8
+pub const ASN1_CTX_PRIM_2: u8 = 0x82u8
+pub const ASN1_CTX_CONS_0: u8 = 0xA0u8
+pub const ASN1_CTX_CONS_1: u8 = 0xA1u8
+pub const ASN1_CTX_CONS_2: u8 = 0xA2u8
+
+pub const MAX_ESS_ENCODED_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_ESS_SEQ_ELEMENTS: u64 = 4096u64
+pub const MAX_ESS_OID_STR_LEN: u64 = 512u64
+pub const MAX_ESS_WSTR_UNITS: u64 = 32_768u64
+pub const MAX_ESS_OID_ARCS: u64 = 64u64
+
+pub const ESS_BLOB_SIZE: u64 = 0x10u64
+pub const ESS_CONTENT_HINTS_SIZE: u64 = 0x10u64
+pub const ESS_OTHER_KEY_ATTR_SIZE: u64 = 0x18u64
+pub const ESS_KEY_EXCH_PREF_SIZE: u64 = 0x38u64
+pub const ESS_ML_HISTORY_SIZE: u64 = 0x10u64
+pub const ESS_ML_DATA_SIZE: u64 = 0x50u64
+pub const ESS_RECEIPT_SIZE: u64 = 0x30u64
+pub const ESS_RECEIPT_REQUEST_SIZE: u64 = 0x30u64
+pub const ESS_SECURITY_CATEGORY_SIZE: u64 = 0x18u64
+pub const ESS_SECURITY_LABEL_SIZE: u64 = 0x28u64
+
+pub const KEY_EXCH_CHOICE_ISSUER_SERIAL: u32 = 1u32
+pub const KEY_EXCH_CHOICE_RECIPIENT_KEY_ID: u32 = 2u32
+pub const KEY_EXCH_CHOICE_SUBJECT_ALT_KEY_ID: u32 = 3u32
+pub const ML_ID_ISSUER_SERIAL: u32 = 1u32
+pub const ML_ID_SUBJECT_KEY_ID: u32 = 2u32
+pub const ML_POLICY_ABSENT: u32 = 0u32
+pub const ML_POLICY_NONE: u32 = 1u32
+pub const ML_POLICY_INSTEAD_OF: u32 = 2u32
+pub const ML_POLICY_IN_ADDITION_TO: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// GUID helpers & CLSIDs / IIDs
+// ---------------------------------------------------------------------------
+
+priv fn mk_guid(
+    d1: u32, d2: u16, d3: u16,
+    b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8,
+) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: [b0, b1, b2, b3, b4, b5, b6, b7] }
+}
+
+pub const GUID_ZERO: port_bytes.Guid = mk_guid(0u32, 0u16, 0u16, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8)
+
+pub const IID_IUNKNOWN: port_bytes.Guid = mk_guid(0x0000_0000u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_ICLASS_FACTORY: port_bytes.Guid = mk_guid(0x0000_0001u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IMALLOC: port_bytes.Guid = mk_guid(0x0000_0002u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_ISTREAM: port_bytes.Guid = mk_guid(0x0000_000Cu32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IPERSIST_STREAM: port_bytes.Guid = mk_guid(0x0000_0109u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IPERSIST: port_bytes.Guid = mk_guid(0x0000_010Cu32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IPERSIST_STREAM_INIT: port_bytes.Guid = mk_guid(0x7FD5_2380u32, 0x4E07u16, 0x101Bu16, 0xAEu8, 0x2Du8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Eu8, 0xC7u8, 0x13u8)
+
+pub const CLSID_IMIME_BODY: port_bytes.Guid = mk_guid(0xFD85_3CDBu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const CLSID_IMIME_MESSAGE_PARTS: port_bytes.Guid = mk_guid(0xFD85_3CDCu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const CLSID_IMIME_ALLOCATOR: port_bytes.Guid = mk_guid(0xFD85_3CDDu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const CLSID_IMIME_SECURITY: port_bytes.Guid = mk_guid(0xFD85_3CDEu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const CLSID_IVIRTUAL_STREAM: port_bytes.Guid = mk_guid(0xFD85_3CDFu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const CLSID_IMIME_MESSAGE: port_bytes.Guid = mk_guid(0xFD85_3CE3u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const CLSID_IRAS_TRANSPORT: port_bytes.Guid = mk_guid(0xFD85_3CE9u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const CLSID_IHASH_TABLE: port_bytes.Guid = mk_guid(0x6457_7982u32, 0x86D7u16, 0x11D1u16, 0xBDu8, 0xFCu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x10u8, 0x09u8)
+
+pub const IID_IMIME_INTERNATIONAL: port_bytes.Guid = mk_guid(0xC558_8349u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_SECURITY: port_bytes.Guid = mk_guid(0xC558_8353u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_PROPERTY_SCHEMA: port_bytes.Guid = mk_guid(0xFD85_3CECu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_HEADER_TABLE: port_bytes.Guid = mk_guid(0xFD85_3CD1u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_PROPERTY_SET: port_bytes.Guid = mk_guid(0xFD85_3CD3u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_BODY: port_bytes.Guid = mk_guid(0xC558_834Cu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_MESSAGE_TREE: port_bytes.Guid = mk_guid(0xFD85_3CD4u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_MESSAGE: port_bytes.Guid = mk_guid(0xFD85_3CD5u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_ALLOCATOR: port_bytes.Guid = mk_guid(0xC558_8351u32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_ENUM_HEADER_ROWS: port_bytes.Guid = mk_guid(0xC558_834Du32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IMIME_ENUM_PROPERTIES: port_bytes.Guid = mk_guid(0xFD85_3CEEu32, 0x7F86u16, 0x11D0u16, 0x82u8, 0x52u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IRANGE_LIST: port_bytes.Guid = mk_guid(0x8C43_8160u32, 0x4EF6u16, 0x11D0u16, 0x87u8, 0x4Fu8, 0x00u8, 0xAAu8, 0x00u8, 0x53u8, 0x0Eu8, 0xE9u8)
+
+pub const IID_IINTERNET_TRANSPORT: port_bytes.Guid = mk_guid(0x1F63_6C01u32, 0x364Eu16, 0x11D0u16, 0x81u8, 0xD3u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_IIMAP_TRANSPORT: port_bytes.Guid = mk_guid(0xE9E9_D8A8u32, 0x4EDDu16, 0x11D0u16, 0x87u8, 0x4Fu8, 0x00u8, 0xAAu8, 0x00u8, 0x53u8, 0x0Eu8, 0xE9u8)
+pub const IID_IIMAP_TRANSPORT2: port_bytes.Guid = mk_guid(0xDA82_83C0u32, 0x37C5u16, 0x11D2u16, 0xACu8, 0xD9u8, 0x00u8, 0x80u8, 0xC7u8, 0xB6u8, 0xE3u8, 0xC5u8)
+pub const IID_IIMAP_TRANSPORT3: port_bytes.Guid = mk_guid(0xCEE2_30C2u32, 0x70CDu16, 0x47BCu16, 0xAAu8, 0xB3u8, 0xC5u8, 0x9Du8, 0x68u8, 0xF9u8, 0x14u8, 0xBCu8)
+pub const IID_INNTP_TRANSPORT: port_bytes.Guid = mk_guid(0x0DF2_C7E5u32, 0x3435u16, 0x11D0u16, 0x81u8, 0xD0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_INNTP_TRANSPORT2: port_bytes.Guid = mk_guid(0x0DF2_C7EDu32, 0x3435u16, 0x11D0u16, 0x81u8, 0xD0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+pub const IID_INNTP_TRANSPORT3: port_bytes.Guid = mk_guid(0xDF83_50E6u32, 0x4B31u16, 0x4E08u16, 0x82u8, 0xD4u8, 0x65u8, 0xEDu8, 0xCAu8, 0xC6u8, 0x01u8, 0x7Cu8)
+pub const IID_IRAS_TRANSPORT: port_bytes.Guid = mk_guid(0x8A95_0001u32, 0x3CCFu16, 0x11D0u16, 0x81u8, 0xDFu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0x5Au8, 0xB4u8)
+
+/// Convert an `HRESULT` (`i32`) to its 32-bit zero-extended `RAX` value.
+pub fn hr_to_rax(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+
+/// Convert a signed 32-bit integer to its sign-extended `RAX` value.
+pub fn i32_sext_rax(v: i32) -> u64 { v.to_i64().cast_unsigned() }

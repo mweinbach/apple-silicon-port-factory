@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/inetcomm.rs
+// (Wave W5 slot 0x78, 70 inetcomm.dll exports + 14 internal COM vtables).
+// Copyright 2006-2007 Robert Shearman for CodeWeavers
+// Copyright 2007-2008 Huw Davies for CodeWeavers
+// Copyright 2008 Hans Leidekker for CodeWeavers
+// Copyright 2017 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 ABI dispatcher for all `70` `inetcomm.dll` exports and all `14`
+/// internal COM vtable interfaces (`[0xFFFF_4000_7800_0000, 0xFFFF_4000_7900_0000)`).
+namespace win32_inetcomm_core
+
+priv fn dispatch_export_id(
+    mut st: InetCommCoreState,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    match id {
+        0u32 => hr_to_rax(api_create_imap_transport2(mut st, a.rcx)) // CreateIMAPTransport
+        1u32 => hr_to_rax(api_create_imap_transport2(mut st, a.rcx)) // CreateIMAPTransport2
+        2u32 => hr_to_rax(api_create_nntp_transport(mut st, a.rcx)) // CreateNNTPTransport
+        3u32 => hr_to_rax(api_create_pop3_transport(a.rcx)) // CreatePOP3Transport
+        4u32 => hr_to_rax(api_create_ras_transport(mut st, a.rcx)) // CreateRASTransport (ord 8)
+        5u32 => hr_to_rax(api_create_range_list(mut st, a.rcx)) // CreateRangeList
+        6u32 => hr_to_rax(api_create_smtp_transport(a.rcx)) // CreateSMTPTransport
+        7u32 => hr_to_rax(api_dll_can_unload_now(st)) // DllCanUnloadNow
+        8u32 => hr_to_rax(api_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        9u32 => hr_to_rax(S_OK) // DllRegisterServer
+        10u32 => hr_to_rax(S_OK) // DllUnregisterServer
+        11u32 => api_ess_content_hint_decode(mut st, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).cast_unsigned().to_u64()
+        12u32 => api_ess_content_hint_encode(mut st, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).cast_unsigned().to_u64()
+        13u32 => api_ess_key_exch_pref_decode(mut st, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).cast_unsigned().to_u64()
+        14u32 => api_ess_key_exch_pref_encode(mut st, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).cast_unsigned().to_u64()
+        15u32 => api_ess_ml_history_decode(mut st, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).cast_unsigned().to_u64()
+        16u32 => api_ess_ml_history_encode(mut st, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).cast_unsigned().to_u64()
+        17u32 => api_ess_receipt_decode(mut st, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).cast_unsigned().to_u64()
+        18u32 => api_ess_receipt_encode(mut st, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).cast_unsigned().to_u64()
+        19u32 => api_ess_receipt_request_decode(mut st, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).cast_unsigned().to_u64()
+        20u32 => api_ess_receipt_request_encode(mut st, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).cast_unsigned().to_u64()
+        21u32 => api_ess_security_label_decode(mut st, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).cast_unsigned().to_u64()
+        22u32 => api_ess_security_label_encode(mut st, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).cast_unsigned().to_u64()
+        23u32 => 6u64 // GetDllMajorVersion
+        24u32 => hr_to_rax(api_mime_get_address_format_w(a.arg(4u64))) // MimeGetAddressFormatW
+        25u32 => hr_to_rax(api_mime_ole_clear_dirty_tree(mut st, a.rcx)) // MimeOleClearDirtyTree
+        26u32 => hr_to_rax(api_mime_ole_convert_enriched_to_html(mut st, a.u32(0u64), a.rdx, a.r8)) // MimeOleConvertEnrichedToHTML
+        27u32 => hr_to_rax(api_mime_ole_create_body(mut st, a.rcx)) // MimeOleCreateBody
+        28u32 => hr_to_rax(api_mime_ole_create_byte_stream(a.rcx)) // MimeOleCreateByteStream
+        29u32 => hr_to_rax(api_mime_ole_create_message(mut st, a.rcx, a.rdx)) // MimeOleCreateMessage
+        30u32 => hr_to_rax(api_mime_ole_create_property_set(mut st, a.rcx, a.rdx)) // MimeOleCreatePropertySet
+        31u32 => hr_to_rax(api_mime_ole_create_security(mut st, a.rcx)) // MimeOleCreateSecurity
+        32u32 => hr_to_rax(api_mime_ole_create_virtual_stream(a.rcx)) // MimeOleCreateVirtualStream
+        33u32 => hr_to_rax(api_mime_ole_filetime_to_inet_date(a.rcx, a.rdx, a.u32(2u64))) // MimeOleFileTimeToInetDate
+        34u32 => hr_to_rax(internat_find_charset(st, a.rcx, a.rdx)) // MimeOleFindCharset
+        35u32 => hr_to_rax(api_mime_ole_generate_mid(mut st, a.rcx, a.u32(1u64))) // MimeOleGenerateCID
+        36u32 => hr_to_rax(api_mime_ole_generate_file_name(mut st, a.rcx, a.rdx, a.r8, a.r9)) // MimeOleGenerateFileName
+        37u32 => hr_to_rax(api_mime_ole_generate_mid(mut st, a.rcx, a.u32(1u64))) // MimeOleGenerateMID
+        38u32 => hr_to_rax(api_mime_ole_get_allocator(mut st, a.rcx)) // MimeOleGetAllocator
+        39u32 => hr_to_rax(api_mime_ole_get_string_prop(mut st, a.rcx, .Some(a.rdx), a.r8, a.u32(3u64), VT_LPSTR, a.arg(4u64))) // MimeOleGetBodyPropA
+        40u32 => hr_to_rax(api_mime_ole_get_string_prop(mut st, a.rcx, .Some(a.rdx), a.r8, a.u32(3u64), VT_LPWSTR, a.arg(4u64))) // MimeOleGetBodyPropW
+        41u32 => hr_to_rax(api_mime_ole_get_certs_from_thumbprints(a.rcx, a.rdx, a.r8, a.u32(3u64))) // MimeOleGetCertsFromThumbprints
+        42u32 => hr_to_rax(internat_get_charset_info(st, a.rcx, a.rdx)) // MimeOleGetCharsetInfo
+        43u32 => hr_to_rax(internat_get_codepage_charset(st, a.u32(0u64), a.u32(1u64), a.r8)) // MimeOleGetCodePageCharset
+        44u32 => hr_to_rax(internat_get_codepage_info(a.u32(0u64), a.rdx)) // MimeOleGetCodePageInfo
+        45u32 => hr_to_rax(api_mime_ole_get_content_type_ext(a.rcx, a.rdx)) // MimeOleGetContentTypeExt
+        46u32 => hr_to_rax(internat_get_default_charset(st, a.rcx)) // MimeOleGetDefaultCharset
+        47u32 => hr_to_rax(api_mime_ole_get_ext_content_type(a.rcx, a.rdx)) // MimeOleGetExtContentType
+        48u32 => hr_to_rax(api_mime_ole_get_file_extension(a.rcx, a.rdx, a.u32(2u64))) // MimeOleGetFileExtension
+        49u32 => hr_to_rax(api_mime_ole_get_file_info_a(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))) // MimeOleGetFileInfo
+        50u32 => hr_to_rax(api_mime_ole_get_file_info_w(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))) // MimeOleGetFileInfoW
+        51u32 => hr_to_rax(api_mime_ole_get_internat(mut st, a.rcx)) // MimeOleGetInternat
+        52u32 => hr_to_rax(api_mime_ole_get_string_prop(mut st, a.rcx, .None, a.rdx, a.u32(2u64), VT_LPSTR, a.r9)) // MimeOleGetPropA
+        53u32 => hr_to_rax(api_mime_ole_get_string_prop(mut st, a.rcx, .None, a.rdx, a.u32(2u64), VT_LPWSTR, a.r9)) // MimeOleGetPropW
+        54u32 => hr_to_rax(api_mime_ole_get_property_schema(mut st, a.rcx)) // MimeOleGetPropertySchema
+        55u32 => hr_to_rax(api_mime_ole_get_related_section(mut st, a.rcx, a.u8(1u64), a.r8, a.r9)) // MimeOleGetRelatedSection
+        56u32 => hr_to_rax(api_mime_ole_inet_date_to_filetime(a.rcx, a.rdx)) // MimeOleInetDateToFileTime
+        57u32 => hr_to_rax(api_mime_ole_object_from_moniker(a.arg(4u64), a.arg(5u64))) // MimeOleObjectFromMoniker
+        58u32 => hr_to_rax(api_mime_ole_open_file_stream(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)) // MimeOleOpenFileStream
+        59u32 => hr_to_rax(api_mime_ole_parse_mhtml_url(a.rcx, a.rdx, a.r8)) // MimeOleParseMhtmlUrl
+        60u32 => hr_to_rax(api_mime_ole_parse_rfc822_address(a.u32(0u64), a.u32(1u64), a.r8, a.r9, false)) // MimeOleParseRfc822Address
+        61u32 => hr_to_rax(api_mime_ole_parse_rfc822_address(a.u32(0u64), a.u32(1u64), a.r8, a.r9, true)) // MimeOleParseRfc822AddressW
+        62u32 => hr_to_rax(api_mime_ole_set_string_prop(mut st, a.rcx, .Some(a.rdx), a.r8, a.u32(3u64), VT_LPSTR, a.arg(4u64))) // MimeOleSetBodyPropA
+        63u32 => hr_to_rax(api_mime_ole_set_string_prop(mut st, a.rcx, .Some(a.rdx), a.r8, a.u32(3u64), VT_LPWSTR, a.arg(4u64))) // MimeOleSetBodyPropW
+        64u32 => {
+            st.compat_mode = a.u32(0u64)
+            hr_to_rax(S_OK)
+        } // MimeOleSetCompatMode
+        65u32 => hr_to_rax(internat_set_default_charset(mut st, a.rcx)) // MimeOleSetDefaultCharset
+        66u32 => hr_to_rax(api_mime_ole_set_string_prop(mut st, a.rcx, .None, a.rdx, a.u32(2u64), VT_LPSTR, a.r9)) // MimeOleSetPropA
+        67u32 => hr_to_rax(api_mime_ole_set_string_prop(mut st, a.rcx, .None, a.rdx, a.u32(2u64), VT_LPWSTR, a.r9)) // MimeOleSetPropW
+        68u32 => hr_to_rax(api_mime_ole_strip_headers(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // MimeOleStripHeaders
+        69u32 => hr_to_rax(api_mime_ole_unescape_string_in_place(a.rcx)) // MimeOleUnEscapeStringInPlace
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch an internal COM vtable call `(iface, slot)`.
+pub fn dispatch_com_vtable(
+    mut st: InetCommCoreState,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if st.destroyed { return hr_to_rax(E_INVALIDARG) }
+    match iface {
+        0u32 => dispatch_internat_slot(mut st, slot, a)
+        1u32 => dispatch_security_slot(mut st, slot, a)
+        2u32 => dispatch_allocator_slot(mut st, slot, a)
+        3u32 => dispatch_schema_slot(mut st, slot, a)
+        4u32 => dispatch_body_slot(mut st, slot, a)
+        5u32 => dispatch_message_slot(mut st, slot, a)
+        6u32 => dispatch_header_table_slot(mut st, slot, a)
+        7u32 => dispatch_enum_slot(mut st, slot, a)
+        8u32 => dispatch_class_factory_slot(mut st, slot, a)
+        9u32 => dispatch_range_list_slot(mut st, slot, a)
+        10u32 => dispatch_imap_slot(mut st, slot, a)
+        11u32 => dispatch_nntp_slot(mut st, slot, a)
+        12u32 => dispatch_ras_slot(mut st, slot, a)
+        13u32 => dispatch_ras_factory_slot(mut st, slot, a)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch a primary export by dense ID (`0..70`) with active `InetCommCoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: InetCommCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_export_id(mut st, id, a))
+}
+
+/// Dispatch a primary export by dense ID (`0..70`) with `InetCommCoreHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: InetCommCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { InetCommCoreHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a primary export VA (relative to `base`/`stride`) or COM vtable token
+/// with active `InetCommCoreHost`. Returns `.None` when destroyed or out of band.
+pub fn dispatch_va_at_with_host(
+    mut st: InetCommCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return .Some(dispatch_export_id(mut st, id, a))
+    }
+    if decode_vtable_va(va) is .Some(target) {
+        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+/// Dispatch relative to `(base, stride)` with `InetCommCoreHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: InetCommCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { InetCommCoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic export VA or COM vtable token at default `(DISPATCH_BASE,
+/// DISPATCH_STRIDE)` with active `InetCommCoreHost`.
+pub fn dispatch_va_with_host(
+    mut st: InetCommCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic export VA or COM vtable token with `InetCommCoreHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: InetCommCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { InetCommCoreHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias matching `dispatch_token` in sibling Wave W2–W5 packages.
+pub fn dispatch_token(
+    mut st: InetCommCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Alias matching `dispatch_token_with_host` in sibling Wave W2–W5 packages.
+pub fn dispatch_token_with_host(
+    mut st: InetCommCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Dispatch a local export by exact case-sensitive symbol name with `.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: InetCommCoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+/// Dispatch from a `win32_abi_core.Context` snapshot with active `InetCommCoreHost`.
+pub fn dispatch_context_with_host(
+    mut st: InetCommCoreState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch from a `win32_abi_core.Context` snapshot with `InetCommCoreHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: InetCommCoreState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, Win64Args.from_context(ctx))
+}

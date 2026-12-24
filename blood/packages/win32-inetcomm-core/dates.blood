@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/dates.rs.
+// Upstream Wine 12.0-rc2 include/mimeole.idl:
+// Copyright 2007 Robert Shearman for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Pure Gregorian `FILETIME` <-> `SystemTime` conversion (1601-01-01 epoch)
+/// and RFC 5322 §§3.3/4.3 Internet message date parsing/formatting
+/// (`MimeOleInetDateToFileTime`, `MimeOleFileTimeToInetDate`).
+namespace win32_inetcomm_core
+
+priv const WEEK_NAMES: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTH_NAMES: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+]
+priv const TICKS_PER_SEC: u64 = 10_000_000u64
+priv const TICKS_PER_MS: u64 = 10_000u64
+priv const SECS_PER_DAY: u64 = 86_400u64
+// Days from 1970-01-01 to 1601-01-01 is -134774.
+priv const DAYS_1601_TO_1970: i64 = 134_774i64
+
+/// Calendar timestamp mirroring Windows `SYSTEMTIME`.
+@derive(Copy, Default, Eq, Show)
+pub struct SimpleSystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub millis: u16 = 0u16
+}
+
+priv fn is_leap_year(y: u16) -> bool {
+    let yr = y.to_u32()
+    ((yr % 4u32) == 0u32 && (yr % 100u32) != 0u32) || (yr % 400u32) == 0u32
+}
+
+priv fn days_in_month(y: u16, m: u16) -> u16 {
+    match m {
+        1u16 | 3u16 | 5u16 | 7u16 | 8u16 | 10u16 | 12u16 => 31u16
+        4u16 | 6u16 | 9u16 | 11u16 => 30u16
+        2u16 => if is_leap_year(y) { 29u16 } else { 28u16 }
+        _ => 0u16
+    }
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Convert a validated `SimpleSystemTime` (`year >= 1601`) to 100ns `FILETIME` ticks.
+pub fn systemtime_to_filetime_ticks(st: SimpleSystemTime) -> Option<u64> {
+    if st.year < 1601u16 || st.year > 30_827u16 { return .None }
+    if st.month < 1u16 || st.month > 12u16 { return .None }
+    let dim = days_in_month(st.year, st.month)
+    if st.day < 1u16 || st.day > dim { return .None }
+    if st.hour > 23u16 || st.minute > 59u16 || st.second > 59u16 || st.millis > 999u16 { return .None }
+    let days_since_1970 = days_from_civil(st.year.to_i64(), st.month.to_i64(), st.day.to_i64())
+    let days_since_1601 = days_since_1970 + DAYS_1601_TO_1970
+    if days_since_1601 < 0i64 { return .None }
+    let secs = days_since_1601.cast_unsigned() * SECS_PER_DAY
+        + st.hour.to_u64() * 3600u64
+        + st.minute.to_u64() * 60u64
+        + st.second.to_u64()
+    let .Some(t0) = checked_mul64(secs, TICKS_PER_SEC) else { return .None }
+    let .Some(total) = checked_add64(t0, st.millis.to_u64() * TICKS_PER_MS) else { return .None }
+    if total > std.i64.MAX.cast_unsigned() { return .None }
+    .Some(total)
+}
+
+/// Convert non-negative 100ns `FILETIME` ticks (`<= i64::MAX`) to `SimpleSystemTime`.
+pub fn filetime_ticks_to_systemtime(ticks: u64) -> Option<SimpleSystemTime> {
+    if ticks > std.i64.MAX.cast_unsigned() { return .None }
+    let total_secs = ticks / TICKS_PER_SEC
+    let rem_ticks = ticks % TICKS_PER_SEC
+    let millis = (rem_ticks / TICKS_PER_MS).to_u16()
+    let days_since_1601 = total_secs / SECS_PER_DAY
+    let day_secs = total_secs % SECS_PER_DAY
+    let hour = (day_secs / 3600u64).to_u16()
+    let minute = ((day_secs % 3600u64) / 60u64).to_u16()
+    let second = (day_secs % 60u64).to_u16()
+    // 1601-01-01 was Monday (1).
+    let dow = ((days_since_1601 + 1u64) % 7u64).to_u16()
+    let z = days_since_1601.cast_signed() - DAYS_1601_TO_1970 + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let fy = if m <= 2i64 { y + 1i64 } else { y }
+    if fy < 1601i64 || fy > 30_827i64 { return .None }
+    .Some(SimpleSystemTime {
+        year: fy.to_u16()
+        month: m.to_u16()
+        day_of_week: dow
+        day: d.to_u16()
+        hour
+        minute
+        second
+        millis
+    })
+}
+
+priv fn unfold_date(raw: [u8]) -> Option<str> {
+    let out = std.text.with_capacity(raw.len())
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 13u8 {
+            if i + 2u64 < raw.len() && raw[i + 1u64] == 10u8 && (raw[i + 2u64] == 32u8 || raw[i + 2u64] == 9u8) {
+                i += 2u64
+                continue
+            }
+            return .None
+        } else if b == 40u8 { // '('
+            if depth == 0u64 { std.text.push_byte(mut out, 32u8) }
+            depth += 1u64
+            i += 1u64
+        } else if b == 41u8 { // ')'
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            i += 1u64
+        } else if b == 92u8 && depth != 0u64 { // '\\'
+            if i + 1u64 >= raw.len() { return .None }
+            let nx = raw[i + 1u64]
+            if !((nx >= 0x20u8 && nx <= 0x7Eu8) || nx == 9u8) { return .None }
+            i += 2u64
+        } else if (b >= 0x20u8 && b <= 0x7Eu8) || b == 9u8 {
+            if depth == 0u64 { std.text.push_byte(mut out, b) }
+            i += 1u64
+        } else {
+            return .None
+        }
+    }
+    if depth == 0u64 { .Some(out) } else { .None }
+}
+
+priv fn parse_exact_digits_u16(text: str, width: u64) -> Option<u16> {
+    if text.len() != width { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..width {
+        let b = text.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        v = v * 10u32 + (b - 48u8).to_u32()
+        if v > 65535u32 { return .None }
+    }
+    .Some(v.to_u16())
+}
+
+priv fn parse_zone_offset(text: str) -> Option<i64> {
+    if text.len() == 5u64 && (text.byte(0u64) == 43u8 || text.byte(0u64) == 45u8) {
+        let .Some(hours) = parse_exact_digits_u16(text[1u64..3u64].clone(), 2u64) else { return .None }
+        let .Some(mins) = parse_exact_digits_u16(text[3u64..5u64].clone(), 2u64) else { return .None }
+        if mins > 59u16 { return .None }
+        let east = (hours.to_i64() * 60i64 + mins.to_i64()) * 60i64
+        return .Some(if text.byte(0u64) == 45u8 { -east } else { east })
+    }
+    let up = ascii_upper(text)
+    if up == "UT" || up == "GMT" || up == "UTC" { return .Some(0i64) }
+    if up == "EDT" { return .Some(-4i64 * 3600i64) }
+    if up == "EST" || up == "CDT" { return .Some(-5i64 * 3600i64) }
+    if up == "CST" || up == "MDT" { return .Some(-6i64 * 3600i64) }
+    if up == "MST" || up == "PDT" { return .Some(-7i64 * 3600i64) }
+    if up == "PST" { return .Some(-8i64 * 3600i64) }
+    if up.len() == 1u64 {
+        let b = up.byte(0u64)
+        if (b >= 65u8 && b <= 73u8) || (b >= 75u8 && b <= 90u8) {
+            return .Some(0i64)
+        }
+    }
+    .None
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 { i += 1u64 } else { break }
+        }
+        let start = i
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 { break }
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_inet_date_bytes(raw: [u8]) -> Option<u64> {
+    let .Some(normalized) = unfold_date(raw) else { return .None }
+    let has_weekday = false
+    let weekday: u16 = 0u16
+    let rest = normalized.clone()
+    if str_find_byte(normalized, 44u8) is .Some(comma) {
+        let head = trim_ascii_ws(normalized[0u64..comma].clone())
+        let found = for i in 0u64..7u64 {
+            if ascii_eq_ci(head, WEEK_NAMES[i]) {
+                weekday = i.to_u16()
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .None }
+        has_weekday = true
+        rest = normalized[(comma + 1u64)..normalized.len()].clone()
+    }
+    let fields = split_ascii_ws(rest)
+    if fields.len() != 5u64 { return .None }
+    let day_s = fields[0u64].clone()
+    if day_s.len() < 1u64 || day_s.len() > 2u64 { return .None }
+    let .Some(day) = parse_exact_digits_u16(day_s.clone(), day_s.len()) else { return .None }
+    let mon_s = fields[1u64].clone()
+    let month: u16 = 0u16
+    for i in 0u64..12u64 {
+        if ascii_eq_ci(mon_s, MONTH_NAMES[i]) {
+            month = (i + 1u64).to_u16()
+            break
+        }
+    }
+    if month == 0u16 { return .None }
+    let yr_s = fields[2u64].clone()
+    let .Some(yr_raw) = parse_exact_digits_u16(yr_s.clone(), yr_s.len()) else { return .None }
+    let year: u16 = match yr_s.len() {
+        2u64 => if yr_raw < 50u16 { 2000u16 + yr_raw } else { 1900u16 + yr_raw }
+        3u64 => 1900u16 + yr_raw
+        4u64 | 5u64 => if yr_raw >= 1601u16 { yr_raw } else { return .None }
+        _ => return .None
+    }
+    let time_parts = fields[3u64].split(":")
+    if time_parts.len() != 2u64 && time_parts.len() != 3u64 { return .None }
+    let .Some(hour) = parse_exact_digits_u16(time_parts[0u64].clone(), 2u64) else { return .None }
+    let .Some(minutes) = parse_exact_digits_u16(time_parts[1u64].clone(), 2u64) else { return .None }
+    let seconds: u16 = if time_parts.len() == 3u64 {
+        let .Some(s) = parse_exact_digits_u16(time_parts[2u64].clone(), 2u64) else { return .None }
+        s
+    } else {
+        0u16
+    }
+    if seconds > 60u16 { return .None }
+    let .Some(offset) = parse_zone_offset(fields[4u64].clone()) else { return .None }
+    let local = SimpleSystemTime {
+        year
+        month
+        day_of_week: 0u16
+        day
+        hour
+        minute: minutes
+        second: if seconds == 60u16 { 59u16 } else { seconds }
+        millis: 0u16
+    }
+    let .Some(ticks) = systemtime_to_filetime_ticks(local) else { return .None }
+    if has_weekday {
+        let .Some(check_st) = filetime_ticks_to_systemtime(ticks) else { return .None }
+        if check_st.day_of_week != weekday { return .None }
+    }
+    let leap_carry: i64 = if seconds == 60u16 { 1i64 } else { 0i64 }
+    let adjust_secs = leap_carry - offset
+    let ticks_i = ticks.cast_signed()
+    let delta = adjust_secs * TICKS_PER_SEC.cast_signed()
+    let .Ok(res_i) = try std.i64.checked_add(ticks_i, delta) else { return .None }
+    if res_i < 0i64 { return .None }
+    .Some(res_i.cast_unsigned())
+}
+
+/// `MimeOleInetDateToFileTime(LPCSTR lpszDate, LPFILETIME pftFileTime)`.
+pub fn api_mime_ole_inet_date_to_filetime(
+    date_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
+    let raw = match read_cstr_checked(date_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(v) => move v
+        .Err(_) => return E_INVALIDARG
+    }
+    let .Some(ticks) = parse_inet_date_bytes(raw.view_of()) else { return MIME_E_INVALID_INET_DATE }
+    let lo = (ticks & 0xFFFF_FFFFu64).to_u32()
+    let hi = (ticks >> 32u64).to_u32()
+    let _ = guest_wr_u32(out_va, lo)
+    let _ = guest_wr_u32(out_va + 4u64, hi)
+    S_OK
+}
+
+/// `MimeOleFileTimeToInetDate(LPFILETIME pftFileTime, LPSTR pszDate, ULONG cchMax)`.
+pub fn api_mime_ole_filetime_to_inet_date(
+    in_va: u64,
+    out_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if in_va == 0u64 || out_va == 0u64 || cap == 0u32 || !readable(in_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let lo = (guest_rd_u32(in_va) ?? 0u32).to_u64()
+    let hi = (guest_rd_u32(in_va + 4u64) ?? 0u32).to_u64()
+    let ticks = lo | (hi << 32u64)
+    let .Some(t) = filetime_ticks_to_systemtime(ticks) else { return E_INVALIDARG }
+    let wk = WEEK_NAMES[t.day_of_week.to_u64()]
+    let mo = MONTH_NAMES[(t.month - 1u16).to_u64()]
+    let ds = format_u32_padded(t.day.to_u32(), 2u64)
+    let ys = format_u32_padded(t.year.to_u32(), 4u64)
+    let hs = format_u32_padded(t.hour.to_u32(), 2u64)
+    let ms = format_u32_padded(t.minute.to_u32(), 2u64)
+    let ss = format_u32_padded(t.second.to_u32(), 2u64)
+    let text = "$wk, $ds $mo $ys $hs:$ms:$ss +0000"
+    let need = text.len() + 1u64
+    if need > cap.to_u64() { return MIME_E_BUFFER_TOO_SMALL }
+    if !writable(out_va, need) { return E_INVALIDARG }
+    let raw = str_to_bytes_vec(text)
+    if !guest_write_slice(out_va, raw.view_of()) || !guest_wr_u8(out_va + text.len(), 0u8) {
+        return E_INVALIDARG
+    }
+    S_OK
+}

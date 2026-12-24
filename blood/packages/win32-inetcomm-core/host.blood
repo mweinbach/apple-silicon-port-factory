@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm.rs and core submodules
+// (data, dates, ess65, helpers, properties, range_list, schema, transports326).
+// Upstream Wine 11.23 / 12.0-rc2 dlls/inetcomm/ and include/{mimeole,imnxport}.idl:
+// Copyright 2006-2007 Robert Shearman for CodeWeavers
+// Copyright 2007-2008 Huw Davies for CodeWeavers
+// Copyright 2008 Hans Leidekker for CodeWeavers
+// Copyright 2017 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled fail-closed host service (`InetCommCoreHost`, default
+/// `.Unavailable`) bridging `win32_inetcomm_core` to guest memory accessibility
+/// probes, guest COM/callback invocation, `ole32` `CoTaskMem*` and `IStream`
+/// factories, `LocalAlloc`/`LocalFree`, `PropVariantClear`, `mlang` / codepage
+/// transcoding, HKCR registry MIME lookup, `shcore!SHCreateStreamOnFileEx`,
+/// `crypt32!CertFindCertificateInStore`, `rasapi32` error/phonebook helpers,
+/// same-thread `ComboBox` `SendMessage{A,W}`, process ID, and sibling `0x79`
+/// class-factory delegation (`CLSID_IHashTable`, `CLSID_IMimeMessageParts`).
+namespace win32_inetcomm_core
+
+/// Result of a host pointer-returning allocator or lookup operation.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult { Handled(u64), Unavailable }
+
+/// Result of a host `HRESULT`-returning operation.
+@derive(Copy, Eq, Show)
+pub enum HostI32Result { Handled(i32), Unavailable }
+
+/// Result of a host `HRESULT` + out-pointer factory operation.
+@derive(Copy, Eq, Show)
+pub enum HostI32PtrResult { Handled { pub hr: i32, pub ptr: u64 }, Unavailable }
+
+/// Result of `mlang_convert_inet_string`.
+@derive(Eq, Show)
+pub enum HostConvertResult {
+    Handled { pub hr: i32, pub src_consumed: u32, pub dst_len: u32, pub data: Vec<u8> }
+    Unavailable
+}
+
+/// Result of `mb_to_wide` (`MultiByteToWideChar`).
+@derive(Eq, Show)
+pub enum HostMbToWideResult {
+    Ok(Vec<u16>)
+    Err
+    Unavailable
+}
+
+/// Result of `wide_to_mb` (`WideCharToMultiByte`).
+@derive(Eq, Show)
+pub enum HostWideToMbResult {
+    Ok { pub bytes: Vec<u8>, pub replaced: bool }
+    Err
+    Unavailable
+}
+
+/// Result of `ras_get_error_string_a`.
+@derive(Eq, Show)
+pub enum HostRasErrorResult {
+    Ok(Vec<u8>)
+    RasErr(u32)
+    Unavailable
+}
+
+/// Result of `ras_enum_entries_w` (phonebook entry names).
+@derive(Eq, Show)
+pub enum HostRasEntriesResult {
+    Ok(Vec<str>)
+    RasErr(u32)
+    Unavailable
+}
+
+/// Decoupled host hook for `win32_inetcomm_core`.
+///
+/// The default `InetCommCoreHost.Unavailable` layer fails closed on all
+/// external OS, OLE, VFS, registry, crypt32, RAS, UI, and sibling-slice calls.
+pub service InetCommCoreHost default InetCommCoreHost.Unavailable {
+    /// Probe whether `[addr, addr + len)` is accessible for read or write.
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Return `true` iff `fn_va` is a validated callable guest or host thunk.
+    fn is_callable(fn_va: u64) -> bool
+    /// Invoke a validated guest Win64 function pointer with `args`.
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    /// Current Win32 process ID (used to format `MimeOleGenerateMID` / `CID`).
+    fn current_pid() -> u32
+    /// Whether `obj_va` is an own COM object owned by a sibling slice (e.g. `0x79`).
+    fn is_external_own_com_object(obj_va: u64) -> bool
+
+    /// `ole32!CoTaskMemAlloc`.
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    /// `ole32!CoTaskMemRealloc`.
+    fn co_task_mem_realloc(ptr: u64, bytes: u64) -> HostPtrResult
+    /// `ole32!CoTaskMemFree`. Returns `true` if handled by the host.
+    fn co_task_mem_free(ptr: u64) -> bool
+    /// `ole32!PropVariantClear`.
+    fn prop_variant_clear(pv_va: u64) -> HostI32Result
+    /// `ole32!CreateStreamOnHGlobal(NULL, TRUE, &stm)` initialized with `initial`.
+    fn create_memory_stream(initial: [u8]) -> HostI32PtrResult
+
+    /// `kernel32!LocalAlloc(LMEM_FIXED, bytes)`.
+    fn local_alloc(bytes: u64) -> HostPtrResult
+    /// `kernel32!LocalFree(ptr)`.
+    fn local_free(ptr: u64) -> bool
+
+    /// `advapi32` HKCR `REG_SZ` lookup (`subkey`, `value_name`).
+    fn reg_query_hkcr_string(subkey: str, value_name: str) -> Option<str>
+    /// `shcore!SHCreateStreamOnFileEx(path, grf_mode, attrs, create, NULL, &stm)`.
+    fn sh_create_stream_on_file_ex(path: str, grf_mode: u32, attrs: u32, create: bool) -> HostI32PtrResult
+    /// Probe whether a guest VFS file exists (`CreateFileW(OPEN_EXISTING)`).
+    /// Returns `0` (`ERROR_SUCCESS`) if it exists, or a Win32 error code otherwise.
+    fn vfs_file_exists_err(path: str) -> u32
+
+    /// `crypt32!CertFindCertificateInStore(store, enc, 0, CERT_FIND_SHA1_HASH, &blob, NULL)`.
+    fn cert_find_sha1_in_store(store: u64, encoding: u32, sha1: [u8]) -> HostPtrResult
+
+    /// `mlang!IsConvertINetStringAvailable(src_cp, dst_cp)`.
+    fn mlang_can_convert(src_cp: u32, dst_cp: u32) -> HostI32Result
+    /// `mlang!ConvertINetString`.
+    fn mlang_convert(src_cp: u32, dst_cp: u32, src: [u8], max_dst: u32, size_only: bool) -> HostConvertResult
+    /// `kernel32!MultiByteToWideChar` (`err_invalid_chars` maps to `MB_ERR_INVALID_CHARS`).
+    fn mb_to_wide(cp: u32, err_invalid_chars: bool, src: [u8]) -> HostMbToWideResult
+    /// `kernel32!WideCharToMultiByte`.
+    fn wide_to_mb(cp: u32, units: [u16]) -> HostWideToMbResult
+
+    /// `rasapi32!RasGetErrorStringA(err_value, buf, cap)`.
+    fn ras_get_error_string_a(err_value: u32, cap: u32) -> HostRasErrorResult
+    /// `rasapi32!RasEnumEntriesW` (returns entry names from guest phonebook).
+    fn ras_enum_entries_w() -> HostRasEntriesResult
+    /// `0` = invalid/missing `HWND`, `1` = ordinary same-thread non-subclassed non-owner-draw `ComboBox`,
+    /// `2` = valid `HWND` but unsupported (wrong thread, non-system, subclassed, or owner-draw).
+    fn ras_combo_window_state(hwnd: u64) -> u32
+    /// `user32!SendMessageA(hwnd, msg, wparam, lparam)`.
+    fn send_message_a(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> Option<i64>
+    /// `user32!SendMessageW(hwnd, msg, wparam, lparam)`.
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> Option<i64>
+
+    /// Sibling `0x79` (`win32_inetcomm_ext`) factory for `CLSID_IHashTable` (uninitialized).
+    fn create_hash_table_uninit() -> HostI32PtrResult
+    /// Sibling `0x79` (`win32_inetcomm_ext`) factory for `CLSID_IMimeMessageParts`.
+    fn create_message_parts() -> HostI32PtrResult
+    /// Whether `win32_inetcomm_ext` owns a live `IMimeMessage` / `IMimeBody` (none currently).
+    fn sibling_in_use() -> bool
+}
+
+/// Fail-closed default layer for `InetCommCoreHost`.
+pub layer InetCommCoreHost.Unavailable: InetCommCoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn current_pid() -> u32 { 1u32 }
+    fn is_external_own_com_object(_obj_va: u64) -> bool { false }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_realloc(_ptr: u64, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn prop_variant_clear(_pv_va: u64) -> HostI32Result { .Unavailable }
+    fn create_memory_stream(_initial: [u8]) -> HostI32PtrResult { .Unavailable }
+
+    fn local_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn reg_query_hkcr_string(_subkey: str, _value_name: str) -> Option<str> { .None }
+    fn sh_create_stream_on_file_ex(_path: str, _grf_mode: u32, _attrs: u32, _create: bool) -> HostI32PtrResult { .Unavailable }
+    fn vfs_file_exists_err(_path: str) -> u32 { ERROR_FILE_NOT_FOUND }
+
+    fn cert_find_sha1_in_store(_store: u64, _encoding: u32, _sha1: [u8]) -> HostPtrResult { .Unavailable }
+
+    fn mlang_can_convert(_src_cp: u32, _dst_cp: u32) -> HostI32Result { .Unavailable }
+    fn mlang_convert(_src_cp: u32, _dst_cp: u32, _src: [u8], _max_dst: u32, _size_only: bool) -> HostConvertResult { .Unavailable }
+    fn mb_to_wide(_cp: u32, _err_invalid_chars: bool, _src: [u8]) -> HostMbToWideResult { .Unavailable }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> HostWideToMbResult { .Unavailable }
+
+    fn ras_get_error_string_a(_err_value: u32, _cap: u32) -> HostRasErrorResult { .Unavailable }
+    fn ras_enum_entries_w() -> HostRasEntriesResult { .Unavailable }
+    fn ras_combo_window_state(_hwnd: u64) -> u32 { 0u32 }
+    fn send_message_a(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> Option<i64> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> Option<i64> { .None }
+
+    fn create_hash_table_uninit() -> HostI32PtrResult { .Unavailable }
+    fn create_message_parts() -> HostI32PtrResult { .Unavailable }
+    fn sibling_in_use() -> bool { false }
+}

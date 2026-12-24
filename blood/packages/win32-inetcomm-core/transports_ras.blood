@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/transports326/ras629.rs and
+// crates/win32-rt/src/misc/inetcomm/transports326/ras_factory.rs.
+// Upstream Wine 12.0-rc2 include/imnxport.idl:
+// Copyright 2006 Robert Shearman for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local disconnected RAS transport (`IRASTransport`, 18 slots,
+/// `CreateRASTransport` = ordinal `8`) and its non-aggregating class factory
+/// (`CLSID_IRASTransport`, 5 slots).
+namespace win32_inetcomm_core
+
+@derive(Copy)
+pub struct RasTransportObj {
+    pub base: u64
+    pub refs: u32
+    pub callback: u64
+}
+
+@derive(Copy)
+pub struct RasFactoryObj {
+    pub base: u64
+    pub refs: u32
+}
+
+priv fn ras_interface_with_iid(
+    mut st: InetCommCoreState,
+    existing_va: u64,
+    requested: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    if !guest_wr_u64(out_va, 0u64) { return E_POINTER }
+    if requested != IID_IUNKNOWN && requested != IID_IINTERNET_TRANSPORT && requested != IID_IRAS_TRANSPORT {
+        return E_NOINTERFACE
+    }
+    if existing_va != 0u64 {
+        let .Some(e) = lookup_com_checked(st, existing_va, KIND_RAS) else { return E_INVALIDARG }
+        let .Some(obj) = st.rass.remove(e.id) else { return E_INVALIDARG }
+        obj.refs += 1u32
+        let b = obj.base
+        st.rass.insert(e.id, move obj)
+        let _ = guest_wr_u64(out_va, b)
+        return S_OK
+    }
+    if st.rass.len() >= MAX_LIVE_TRANSPORTS { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_RAS, VT_RAS, id) else { return E_OUTOFMEMORY }
+    st.rass.insert(id, RasTransportObj { base, refs: 1u32, callback: 0u64 })
+    st.transport_leases += 1u64
+    let _ = guest_wr_u64(out_va, base)
+    S_OK
+}
+
+priv fn ras_interface(
+    mut st: InetCommCoreState,
+    existing_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    // Snapshot iid before zeroing *out in case iid and out alias.
+    let parsed = read_guest_guid(iid_va)
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(requested) = parsed else { return E_POINTER }
+    ras_interface_with_iid(mut st, existing_va, requested, out_va)
+}
+
+/// `CreateRASTransport(IRASTransport **ppTransport)` (ordinal `8`).
+pub fn api_create_ras_transport(mut st: InetCommCoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    ras_interface_with_iid(mut st, 0u64, IID_IRAS_TRANSPORT, out_va)
+}
+
+priv fn ras_connectoid_is_empty(addr: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    for off in 0u64..CCHMAX_CONNECTOID {
+        let .Some(p) = checked_add64(addr, off) else { return .Err(E_POINTER) }
+        if !readable(p, 1u64) { return .Err(E_POINTER) }
+        let .Some(b) = guest_rd_u8(p) else { return .Err(E_POINTER) }
+        if b == 0u8 { return .Ok(true) }
+        if !(b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 0x0Bu8 || b == 0x0Cu8) {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn dispatch_ras_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if slot == 0u32 { return hr_to_rax(ras_interface(mut st, a.rcx, a.rdx, a.r8)) }
+    let .Some(e) = lookup_com_checked(st, a.rcx, KIND_RAS) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        if slot == 4u32 { return std.u32.MAX.to_u64() }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    let id = e.id
+    if slot == 1u32 {
+        let .Some(obj) = st.rass.remove(id) else { return 0u64 }
+        obj.refs += 1u32
+        let r = obj.refs.to_u64()
+        st.rass.insert(id, move obj)
+        return r
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.rass.remove(id) else { return 0u64 }
+        if obj.refs <= 1u32 {
+            let base = obj.base
+            let cb = obj.callback
+            free_com_header(mut st, base)
+            release_transport_callback(mut st, cb)
+            if st.transport_leases > 0u64 { st.transport_leases -= 1u64 }
+            return 0u64
+        }
+        obj.refs -= 1u32
+        let r = obj.refs.to_u64()
+        st.rass.insert(id, move obj)
+        return r
+    }
+    if slot == 4u32 { return IXP_RAS.to_u64() }
+    let hr = match slot {
+        3u32 => disconnected_get_server_info(st, a.rdx)
+        5u32 => { // IsState
+            let .Some(v) = st.rass.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.callback == 0u64 { return hr_to_rax(IXP_E_NOT_INIT) }
+            match a.u32(1u64) {
+                0u32 => S_FALSE
+                1u32 | 2u32 | 3u32 => IXP_E_NOT_CONNECTED
+                _ => S_FALSE
+            }
+        }
+        6u32 => E_NOTIMPL // InetServerFromAccount
+        7u32 => { // Connect (reads ONLY +0x500 rasconntype and, if == 2, +0x400 connectoid)
+            let base = a.rdx
+            if base == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(type_addr) = checked_add64(base, INETSERVER_RASCONNTYPE_OFFSET) else { return hr_to_rax(E_POINTER) }
+            if !readable(type_addr, 4u64) { return hr_to_rax(E_POINTER) }
+            let rtype = guest_rd_u32(type_addr) ?? 0u32
+            if rtype != RAS_CONNECT_RAS { return hr_to_rax(IXP_S_RAS_NOT_NEEDED) }
+            let .Some(conn_addr) = checked_add64(base, INETSERVER_CONNECTOID_OFFSET) else { return hr_to_rax(E_POINTER) }
+            match ras_connectoid_is_empty(conn_addr) {
+                .Ok(true) => return hr_to_rax(IXP_E_RAS_INVALID_CONNECTOID)
+                .Ok(false) => {}
+                .Err(err_hr) => return hr_to_rax(err_hr)
+            }
+            let .Some(v) = st.rass.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.callback == 0u64 { IXP_E_NOT_INIT } else { E_NOTIMPL }
+        }
+        8u32 => { // HandsOffCallback
+            let .Some(obj) = st.rass.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let old = obj.callback
+            obj.callback = 0u64
+            st.rass.insert(id, move obj)
+            if old != 0u64 { release_transport_callback(mut st, old); S_OK } else { S_FALSE }
+        }
+        9u32 | 10u32 => S_OK // Disconnect / DropConnection
+        11u32 => E_NOTIMPL // GetStatus
+        12u32 => { // InitNew
+            let new_cb = match retain_transport_callback(mut st, a.rdx) {
+                .Ok(v) => v
+                .Err(err_hr) => return hr_to_rax(err_hr)
+            }
+            let .Some(e2) = lookup_com_checked(st, a.rcx, KIND_RAS) else {
+                release_transport_callback(mut st, new_cb)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if e2.id != id {
+                release_transport_callback(mut st, new_cb)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let .Some(obj) = st.rass.remove(id) else {
+                release_transport_callback(mut st, new_cb)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let old = obj.callback
+            obj.callback = new_cb
+            st.rass.insert(id, move obj)
+            release_transport_callback(mut st, old)
+            S_OK
+        }
+        13u32 => { // GetCurrentConnectoid
+            let buf = a.rdx
+            let cch = a.u32(2u64).to_u64()
+            if buf == 0u64 || cch < CCHMAX_CONNECTOID { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, buf, cch) { return hr_to_rax(E_POINTER) }
+            IXP_E_NOT_CONNECTED
+        }
+        14u32 => { // GetRasErrorString
+            let err_val = a.u32(1u64)
+            let str_va = a.r8
+            let cch = a.u32(3u64)
+            let res_va = a.arg(4u64)
+            if res_va == 0u64 || err_val == 0u32 || str_va == 0u64 || cch <= 1u32 {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let cap = cch.to_u64()
+            if !writable_guest(st, str_va, cap) || !writable_guest(st, res_va, 4u64) {
+                return hr_to_rax(E_POINTER)
+            }
+            if spans_overlap(str_va, cap, res_va, 4u64) { return hr_to_rax(E_POINTER) }
+            let stage_cap = if cch < MAX_RAS_ERROR_STRING_BYTES { cch } else { MAX_RAS_ERROR_STRING_BYTES }
+            match InetCommCoreHost.ras_get_error_string_a(err_val, stage_cap) {
+                .Ok(raw) => {
+                    let nul = find_byte_from(raw.view_of(), 0u64, 0u8) ?? raw.len()
+                    if nul + 1u64 > stage_cap.to_u64() { return hr_to_rax(IXP_E_RAS_ERROR) }
+                    if nul > 0u64 && !guest_write_slice(str_va, raw.view_of()[0u64..nul]) { return hr_to_rax(E_POINTER) }
+                    if !guest_wr_u8(str_va + nul, 0u8) { return hr_to_rax(E_POINTER) }
+                    let _ = guest_wr_u32(res_va, ERROR_SUCCESS)
+                    S_OK
+                }
+                .RasErr(rc) => {
+                    let _ = guest_wr_u32(res_va, rc)
+                    IXP_E_RAS_ERROR
+                }
+                .Unavailable => E_NOTIMPL
+            }
+        }
+        15u32 => { // FillRasCombo
+            let hwnd = a.rdx
+            let update_only = a.u8(2u64) != 0u8
+            let err_out = a.r9
+            let wst = InetCommCoreHost.ras_combo_window_state(hwnd)
+            if wst == 0u32 { return hr_to_rax(E_INVALIDARG) }
+            if wst != 1u32 { return hr_to_rax(E_NOTIMPL) }
+            let err_ok = err_out != 0u64 && writable_guest(st, err_out, 4u64)
+            if !update_only {
+                if InetCommCoreHost.send_message_a(hwnd, CB_RESETCONTENT, 0u64, 0i64).is_none() {
+                    return hr_to_rax(E_NOTIMPL)
+                }
+                if InetCommCoreHost.ras_combo_window_state(hwnd) != 1u32 { return hr_to_rax(E_INVALIDARG) }
+            }
+            let names: Vec<str> = match InetCommCoreHost.ras_enum_entries_w() {
+                .Ok(list) => move list
+                .RasErr(rc) => {
+                    if err_out != 0u64 {
+                        if !err_ok { return hr_to_rax(E_POINTER) }
+                        let _ = guest_wr_u32(err_out, rc)
+                    }
+                    return hr_to_rax(IXP_E_RAS_ERROR)
+                }
+                .Unavailable => return hr_to_rax(E_NOTIMPL)
+            }
+            for i in 0u64..names.len() {
+                let wb = win32_rt_base.utf8_to_utf16le_z(names[i].clone())
+                let .Some(sc) = scratch_alloc(mut st, wb.len()) else { return hr_to_rax(E_OUTOFMEMORY) }
+                let _ = guest_write_slice(sc, wb.view_of())
+                if update_only {
+                    let found = InetCommCoreHost.send_message_w(hwnd, CB_FINDSTRINGEXACT, 0u64, sc.cast_signed()) ?? -1i64
+                    if InetCommCoreHost.ras_combo_window_state(hwnd) != 1u32 {
+                        scratch_free(mut st, sc)
+                        return hr_to_rax(E_INVALIDARG)
+                    }
+                    if found >= 0i64 {
+                        scratch_free(mut st, sc)
+                        continue
+                    }
+                }
+                let added = InetCommCoreHost.send_message_w(hwnd, CB_ADDSTRING, 0u64, sc.cast_signed()) ?? -1i64
+                scratch_free(mut st, sc)
+                if InetCommCoreHost.ras_combo_window_state(hwnd) != 1u32 { return hr_to_rax(E_INVALIDARG) }
+                if update_only && added >= 0i64 {
+                    let _ = InetCommCoreHost.send_message_a(hwnd, CB_SETCURSEL, added.cast_unsigned(), 0i64)
+                    if InetCommCoreHost.ras_combo_window_state(hwnd) != 1u32 { return hr_to_rax(E_INVALIDARG) }
+                }
+            }
+            S_OK
+        }
+        16u32 | 17u32 => E_NOTIMPL
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+// ---------------------------------------------------------------------------
+// CLSID_IRASTransport IClassFactory (5 slots, strictly non-aggregating)
+// ---------------------------------------------------------------------------
+
+priv fn ras_factory_interface(
+    mut st: InetCommCoreState,
+    existing_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    let parsed = read_guest_guid(iid_va)
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = parsed else { return E_POINTER }
+    if iid != IID_ICLASS_FACTORY && iid != IID_IUNKNOWN { return E_NOINTERFACE }
+    if existing_va != 0u64 {
+        let .Some(e) = lookup_com_checked(st, existing_va, KIND_RAS_FACTORY) else { return E_INVALIDARG }
+        let .Some(obj) = st.ras_factories.remove(e.id) else { return E_INVALIDARG }
+        obj.refs += 1u32
+        let b = obj.base
+        st.ras_factories.insert(e.id, move obj)
+        let _ = guest_wr_u64(out_va, b)
+        return S_OK
+    }
+    if st.ras_factories.len() >= MAX_LIVE_TRANSPORTS { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_RAS_FACTORY, VT_RAS_FACTORY, id) else { return E_OUTOFMEMORY }
+    st.ras_factories.insert(id, RasFactoryObj { base, refs: 1u32 })
+    st.transport_leases += 1u64
+    let _ = guest_wr_u64(out_va, base)
+    S_OK
+}
+
+pub fn ras_factory_get(mut st: InetCommCoreState, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    ras_factory_interface(mut st, 0u64, iid_va, out_va)
+}
+
+priv fn dispatch_ras_factory_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    match slot {
+        0u32 => hr_to_rax(ras_factory_interface(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => {
+            let .Some(e) = lookup_com_checked(st, a.rcx, KIND_RAS_FACTORY) else { return 0u64 }
+            let .Some(obj) = st.ras_factories.remove(e.id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs.to_u64()
+            st.ras_factories.insert(e.id, move obj)
+            r
+        }
+        2u32 => {
+            let .Some(e) = lookup_com_checked(st, a.rcx, KIND_RAS_FACTORY) else { return 0u64 }
+            let .Some(obj) = st.ras_factories.remove(e.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_header(mut st, obj.base)
+                if st.transport_leases > 0u64 { st.transport_leases -= 1u64 }
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs.to_u64()
+            st.ras_factories.insert(e.id, move obj)
+            r
+        }
+        3u32 => { // CreateInstance (non-aggregating even for IID_IUnknown)
+            if lookup_com_checked(st, a.rcx, KIND_RAS_FACTORY).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx != 0u64 {
+                if a.r9 == 0u64 || !writable_guest(st, a.r9, 8u64) { return hr_to_rax(E_POINTER) }
+                let _ = guest_wr_u64(a.r9, 0u64)
+                return hr_to_rax(CLASS_E_NOAGGREGATION)
+            }
+            hr_to_rax(ras_interface(mut st, 0u64, a.r8, a.r9))
+        }
+        4u32 => { // LockServer
+            if lookup_com_checked(st, a.rcx, KIND_RAS_FACTORY).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 {
+                let .Some(n) = checked_add64(st.ras_locks, 1u64) else { return hr_to_rax(E_FAIL) }
+                st.ras_locks = n
+                hr_to_rax(S_OK)
+            } else {
+                let .Some(n) = checked_sub64(st.ras_locks, 1u64) else { return hr_to_rax(E_FAIL) }
+                st.ras_locks = n
+                hr_to_rax(S_OK)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

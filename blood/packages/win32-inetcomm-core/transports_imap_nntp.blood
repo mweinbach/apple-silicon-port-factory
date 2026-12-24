@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/transports326.rs.
+// Upstream Wine 12.0-rc2 dlls/inetcomm/imaptransport.c and include/imnxport.idl:
+// Copyright 2006 Robert Shearman for CodeWeavers
+// Copyright 2008 Hans Leidekker for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local disconnected IMAP (`IIMAPTransport3`, 51 slots) and NNTP
+/// (`INNTPTransport3`, 35 slots) transport COM objects plus RFC 2060/3501
+/// modified UTF-7 codecs (`CreateIMAPTransport`, `CreateIMAPTransport2`,
+/// `CreateNNTPTransport`).
+namespace win32_inetcomm_core
+
+// ---------------------------------------------------------------------------
+// Shared callback retention & disconnected IInternetTransport helpers
+// ---------------------------------------------------------------------------
+
+pub fn retain_transport_callback(mut st: InetCommCoreState, ptr_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if ptr_va == 0u64 { return .Err(E_INVALIDARG) }
+    if is_own_transport_va(st, ptr_va) || overlaps_own_com_header(st, ptr_va, 8u64) {
+        return .Err(E_INVALIDARG)
+    }
+    let add_fn = match validated_com_method(ptr_va, 1u32) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if validated_com_method(ptr_va, 2u32) is .Err(hr) { return .Err(hr) }
+    let _ = call_fn_raw(mut st, add_fn, [ptr_va])
+    if validated_com_method(ptr_va, 1u32) is .Err(hr) {
+        if validated_com_method(ptr_va, 2u32) is .Ok(rel_fn) {
+            let _ = call_fn_raw(mut st, rel_fn, [ptr_va])
+        }
+        return .Err(hr)
+    }
+    if validated_com_method(ptr_va, 2u32) is .Err(hr) { return .Err(hr) }
+    .Ok(ptr_va)
+}
+
+pub fn release_transport_callback(mut st: InetCommCoreState, ptr_va: u64) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if ptr_va != 0u64 {
+        if validated_com_method(ptr_va, 2u32) is .Ok(rel_fn) {
+            let _ = call_fn_raw(mut st, rel_fn, [ptr_va])
+        }
+    }
+}
+
+pub fn disconnected_is_state(isstate: u32) -> i32 {
+    if isstate == IXP_IS_READY { S_OK } else { S_FALSE }
+}
+
+pub fn disconnected_get_server_info(st: InetCommCoreState, p_srv: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if p_srv == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, p_srv, INETSERVER_SIZE) { return E_POINTER }
+    let _ = guest_zero(p_srv, INETSERVER_SIZE)
+    S_OK
+}
+
+pub fn disconnected_inet_server_from_account(st: InetCommCoreState, p_acc: u64, p_srv: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if p_acc == 0u64 || p_srv == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, p_srv, INETSERVER_SIZE) { return E_POINTER }
+    let _ = guest_zero(p_srv, INETSERVER_SIZE)
+    E_NOTIMPL
+}
+
+pub fn disconnected_connect(initialized: bool, p_srv: u64) -> i32 needs { InetCommCoreHost } {
+    if p_srv == 0u64 { return E_INVALIDARG }
+    if !readable(p_srv, INETSERVER_SIZE) { return E_POINTER }
+    if !initialized { IXP_E_NOT_INIT } else { IXP_E_FAILED_TO_CONNECT }
+}
+
+priv fn check_optional_ansi_path(ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if ptr_va == 0u64 { return S_OK }
+    match read_cstr_transport(ptr_va, MAX_LOG_PATH_UNITS) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn check_optional_wide_path(ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if ptr_va == 0u64 { return S_OK }
+    match read_wstr_units_transport(ptr_va, MAX_LOG_PATH_UNITS) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2060 / RFC 3501 §5.1.3 Modified UTF-7 codec
+// ---------------------------------------------------------------------------
+
+priv const MOD_B64_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,"
+
+priv fn mod_b64_val(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 { .Some(b - 65u8) }
+    else if b >= 97u8 && b <= 122u8 { .Some(b - 71u8) }
+    else if b >= 48u8 && b <= 57u8 { .Some(b + 4u8) }
+    else if b == 43u8 { .Some(62u8) }
+    else if b == 44u8 { .Some(63u8) }
+    else { .None }
+}
+
+priv fn is_direct_imap_utf7(u: u16) -> bool {
+    u >= 0x20u16 && u <= 0x7Eu16 && u != 0x26u16
+}
+
+priv fn encode_modified_utf7(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u == 0x26u16 {
+            out.push(38u8)
+            out.push(45u8)
+            i += 1u64
+        } else if is_direct_imap_utf7(u) {
+            out.push(u.to_u8())
+            i += 1u64
+        } else {
+            let start = i
+            while i < units.len() && !is_direct_imap_utf7(units[i]) && units[i] != 0x26u16 {
+                i += 1u64
+            }
+            out.push(38u8)
+            let acc: u32 = 0u32
+            let bits: u32 = 0u32
+            for k in start..i {
+                let unit = units[k]
+                let hi = (unit >> 8u16).to_u32()
+                let lo = (unit & 0xFFu16).to_u32()
+                acc = (acc << 8u32) | hi
+                bits += 8u32
+                while bits >= 6u32 {
+                    bits -= 6u32
+                    out.push(MOD_B64_ALPHA.byte(((acc >> bits) & 0x3Fu32).to_u64()))
+                }
+                acc = (acc << 8u32) | lo
+                bits += 8u32
+                while bits >= 6u32 {
+                    bits -= 6u32
+                    out.push(MOD_B64_ALPHA.byte(((acc >> bits) & 0x3Fu32).to_u64()))
+                }
+            }
+            if bits > 0u32 {
+                out.push(MOD_B64_ALPHA.byte(((acc << (6u32 - bits)) & 0x3Fu32).to_u64()))
+            }
+            out.push(45u8)
+        }
+    }
+    out
+}
+
+priv fn decode_cp_fallback_latin1(cp: u32, raw: [u8]) -> Vec<u16> needs { InetCommCoreHost } {
+    if cp == 65001u32 {
+        return str_to_utf16_units(bytes_to_utf8_lossy(raw))
+    }
+    if cp == 28591u32 {
+        let out = Vec.with_capacity<u16>(raw.len())
+        for i in 0u64..raw.len() { out.push(raw[i].to_u16()) }
+        return out
+    }
+    match InetCommCoreHost.mb_to_wide(cp, false, raw) {
+        .Ok(units) => move units
+        _ => {
+            let out = Vec.with_capacity<u16>(raw.len())
+            for i in 0u64..raw.len() { out.push(raw[i].to_u16()) }
+            out
+        }
+    }
+}
+
+priv fn encode_cp_narrow(cp: u32, units: [u16]) -> Vec<u8> needs { InetCommCoreHost } {
+    if cp == 65001u32 {
+        return str_to_bytes_vec(units_to_utf8_lossy(units))
+    }
+    match InetCommCoreHost.wide_to_mb(cp, units) {
+        .Ok { bytes, .. } => move bytes
+        _ => {
+            let out = Vec.with_capacity<u8>(units.len())
+            for i in 0u64..units.len() {
+                let u = units[i]
+                out.push(if u <= 0xFFu16 { u.to_u8() } else { 63u8 })
+            }
+            out
+        }
+    }
+}
+
+priv fn decode_modified_utf7(bytes: [u8], code_page: u32) -> Result<Vec<u16>, i32> needs { InetCommCoreHost } {
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] != 38u8 {
+            let start = i
+            let all_ascii = true
+            while i < bytes.len() && bytes[i] != 38u8 {
+                if bytes[i] >= 0x80u8 { all_ascii = false }
+                i += 1u64
+            }
+            if all_ascii {
+                for k in start..i { out.push(bytes[k].to_u16()) }
+            } else {
+                let dec = decode_cp_fallback_latin1(code_page, bytes[start..i])
+                for k in 0u64..dec.len() { out.push(dec[k]) }
+            }
+            continue
+        }
+        i += 1u64
+        if i >= bytes.len() { return .Err(E_FAIL) }
+        if bytes[i] == 45u8 {
+            out.push(0x0026u16)
+            i += 1u64
+            continue
+        }
+        let sstart = i
+        while i < bytes.len() && bytes[i] != 45u8 {
+            if mod_b64_val(bytes[i]).is_none() { return .Err(E_FAIL) }
+            i += 1u64
+        }
+        if i >= bytes.len() || i == sstart { return .Err(E_FAIL) }
+        let send = i
+        i += 1u64
+        let acc: u32 = 0u32
+        let bits: u32 = 0u32
+        let dec_bytes: Vec<u8> = []
+        for k in sstart..send {
+            let .Some(v) = mod_b64_val(bytes[k]) else { return .Err(E_FAIL) }
+            acc = (acc << 6u32) | v.to_u32()
+            bits += 6u32
+            if bits >= 8u32 {
+                bits -= 8u32
+                dec_bytes.push(((acc >> bits) & 0xFFu32).to_u8())
+            }
+        }
+        let rem_mask = (1u32 << bits) - 1u32
+        if bits >= 6u32 || (acc & rem_mask) != 0u32 || dec_bytes.len() == 0u64 || (dec_bytes.len() % 2u64) != 0u64 {
+            return .Err(E_FAIL)
+        }
+        let p: u64 = 0u64
+        while p < dec_bytes.len() {
+            let u = (dec_bytes[p].to_u16() << 8u16) | dec_bytes[p + 1u64].to_u16()
+            out.push(u)
+            p += 2u64
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fallback_sign_extend_bytes(raw: [u8]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let s: u16 = if b >= 0x80u8 { 0xFF00u16 | b.to_u16() } else { b.to_u16() }
+        out.push(s)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// IMAP Transport (51 slots)
+// ---------------------------------------------------------------------------
+
+pub struct ImapTransportObj {
+    pub base: u64
+    pub refs: u32
+    pub initialized: bool
+    pub callback: u64
+    pub seq_to_uid: Vec<u32>
+    pub highest_msn: u32
+    pub transport_flags: u32
+    pub code_page: u32
+    pub option45: u32
+}
+
+pub fn api_create_imap_transport2(mut st: InetCommCoreState, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if pp_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, pp_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pp_va, 0u64)
+    if st.imaps.len() >= MAX_LIVE_TRANSPORTS { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_IMAP, VT_IMAP, id) else { return E_OUTOFMEMORY }
+    st.imaps.insert(id, ImapTransportObj {
+        base, refs: 1u32, initialized: false, callback: 0u64, seq_to_uid: [],
+        highest_msn: 0u32, transport_flags: 0u32, code_page: CP_ACP, option45: 0u32,
+    })
+    st.transport_leases += 1u64
+    let _ = guest_wr_u64(pp_va, base)
+    S_OK
+}
+
+priv fn imap_replace_callback(mut st: InetCommCoreState, this_va: u64, id: u32, p_cb: u64, mark_init: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let new_cb = match retain_transport_callback(mut st, p_cb) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(e) = lookup_com_checked(st, this_va, KIND_IMAP) else {
+        release_transport_callback(mut st, new_cb)
+        return E_INVALIDARG
+    }
+    if e.id != id {
+        release_transport_callback(mut st, new_cb)
+        return E_INVALIDARG
+    }
+    let .Some(obj) = st.imaps.remove(id) else {
+        release_transport_callback(mut st, new_cb)
+        return E_INVALIDARG
+    }
+    if mark_init { obj.initialized = true }
+    let old_cb = obj.callback
+    obj.callback = new_cb
+    st.imaps.insert(id, move obj)
+    release_transport_callback(mut st, old_cb)
+    S_OK
+}
+
+priv fn dispatch_imap_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let .Some(e) = lookup_com_checked(st, a.rcx, KIND_IMAP) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        if slot == 4u32 { return std.u32.MAX.to_u64() }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    let id = e.id
+    if slot == 0u32 {
+        if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+        if !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        let iid_opt = read_guest_guid(a.rdx)
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Some(iid) = iid_opt else { return hr_to_rax(E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IINTERNET_TRANSPORT || iid == IID_IIMAP_TRANSPORT
+            || iid == IID_IIMAP_TRANSPORT2 || iid == IID_IIMAP_TRANSPORT3 {
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.refs += 1u32
+            let b = obj.base
+            st.imaps.insert(id, move obj)
+            let _ = guest_wr_u64(a.r8, b)
+            return hr_to_rax(S_OK)
+        }
+        return hr_to_rax(E_NOINTERFACE)
+    }
+    if slot == 1u32 {
+        let .Some(obj) = st.imaps.remove(id) else { return 0u64 }
+        obj.refs += 1u32
+        let r = obj.refs.to_u64()
+        st.imaps.insert(id, move obj)
+        return r
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.imaps.remove(id) else { return 0u64 }
+        if obj.refs <= 1u32 {
+            let base = obj.base
+            let cb = obj.callback
+            free_com_header(mut st, base)
+            release_transport_callback(mut st, cb)
+            if st.transport_leases > 0u64 { st.transport_leases -= 1u64 }
+            return 0u64
+        }
+        obj.refs -= 1u32
+        let r = obj.refs.to_u64()
+        st.imaps.insert(id, move obj)
+        return r
+    }
+    if slot == 4u32 { return IXP_IMAP.to_u64() }
+    let hr = match slot {
+        3u32 => disconnected_get_server_info(st, a.rdx)
+        5u32 => disconnected_is_state(a.u32(1u64))
+        6u32 => disconnected_inet_server_from_account(st, a.rdx, a.r8)
+        7u32 => match st.imaps.get_view(id) {
+            .Some(v) => disconnected_connect(v.initialized, a.rdx)
+            .None => E_INVALIDARG
+        }
+        8u32 => { // HandsOffCallback
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let old = obj.callback
+            obj.callback = 0u64
+            st.imaps.insert(id, move obj)
+            if old != 0u64 { release_transport_callback(mut st, old); S_OK } else { S_FALSE }
+        }
+        9u32 => match st.imaps.get_view(id) {
+            .Some(v) => if !v.initialized { IXP_E_NOT_INIT } else { IXP_E_NOT_CONNECTED }
+            .None => E_INVALIDARG
+        }
+        10u32 => match st.imaps.get_view(id) {
+            .Some(v) => if !v.initialized { IXP_E_NOT_INIT } else { S_OK }
+            .None => E_INVALIDARG
+        }
+        11u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, IXP_DISCONNECTED)
+            S_OK
+        }
+        12u32 => {
+            let chr = check_optional_ansi_path(a.rdx)
+            if chr < 0 { chr } else { imap_replace_callback(mut st, a.rcx, id, a.r8, true) }
+        }
+        13u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            api_create_range_list(mut st, a.rdx)
+        }
+        14u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            IMAP_E_NOT_CONNECTED
+        }
+        15u32 | 16u32 | 17u32 | 18u32 | 19u32 | 20u32 | 21u32 | 22u32 | 23u32
+        | 24u32 | 25u32 | 26u32 | 27u32 | 28u32 | 29u32 | 30u32 | 31u32 | 40u32 => IMAP_E_NOT_CONNECTED
+        32u32 => { // ResizeMsgSeqNumTable
+            let sz = a.u32(1u64)
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let cur = obj.seq_to_uid.len().to_u32()
+            if sz == cur || sz < obj.highest_msn {
+                st.imaps.insert(id, move obj)
+                return hr_to_rax(S_OK)
+            }
+            if sz == 0u32 {
+                obj.seq_to_uid.clear()
+                obj.highest_msn = 0u32
+                st.imaps.insert(id, move obj)
+                return hr_to_rax(S_OK)
+            }
+            let target = sz.to_u64()
+            if target * 4u64 > std.u32.MAX.to_u64() {
+                st.imaps.insert(id, move obj)
+                return hr_to_rax(HR_ARITHMETIC_OVERFLOW)
+            }
+            if target > MAX_SEQNUM_TABLE {
+                obj.seq_to_uid.clear()
+                obj.highest_msn = 0u32
+                st.imaps.insert(id, move obj)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            if obj.seq_to_uid.len() < target {
+                obj.seq_to_uid.reserve(target - obj.seq_to_uid.len())
+                while obj.seq_to_uid.len() < target { obj.seq_to_uid.push(0u32) }
+            }
+            if obj.seq_to_uid.len() > target {
+                let shrunk = Vec.with_capacity<u32>(target)
+                for k in 0u64..target { shrunk.push(obj.seq_to_uid[k]) }
+                obj.seq_to_uid = move shrunk
+            }
+            st.imaps.insert(id, move obj)
+            S_OK
+        }
+        33u32 => { // UpdateSeqNumToUID
+            let msn = a.u32(1u64)
+            let uid = a.u32(2u64)
+            if msn == 0u32 || uid == 0u32 { return hr_to_rax(E_INVALIDARG) }
+            let need = msn.to_u64()
+            if need * 4u64 > std.u32.MAX.to_u64() { return hr_to_rax(HR_ARITHMETIC_OVERFLOW) }
+            if need > MAX_SEQNUM_TABLE { return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.seq_to_uid.len() < need {
+                obj.seq_to_uid.reserve(need - obj.seq_to_uid.len())
+                while obj.seq_to_uid.len() < need { obj.seq_to_uid.push(0u32) }
+            }
+            let _ = (try obj.seq_to_uid.replace(need - 1u64, uid)).is_ok()
+            if msn > obj.highest_msn { obj.highest_msn = msn }
+            st.imaps.insert(id, move obj)
+            S_OK
+        }
+        34u32 => { // RemoveSequenceNum
+            let del = a.u32(1u64)
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if del == 0u32 || del > obj.highest_msn || obj.highest_msn.to_u64() > obj.seq_to_uid.len() {
+                st.imaps.insert(id, move obj)
+                return hr_to_rax(E_FAIL)
+            }
+            let idx = (del - 1u32).to_u64()
+            let hi = obj.highest_msn.to_u64()
+            let k = idx
+            while k + 1u64 < hi {
+                let nxt = obj.seq_to_uid[k + 1u64]
+                let _ = (try obj.seq_to_uid.replace(k, nxt)).is_ok()
+                k += 1u64
+            }
+            obj.highest_msn -= 1u32
+            let _ = (try obj.seq_to_uid.replace(obj.highest_msn.to_u64(), 0u32)).is_ok()
+            st.imaps.insert(id, move obj)
+            S_OK
+        }
+        35u32 => { // MsgSeqNumToUID
+            let msn = a.u32(1u64)
+            if a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.r8, 4u64) { return hr_to_rax(E_POINTER) }
+            let .Some(v) = st.imaps.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if msn == 0u32 || msn > v.highest_msn {
+                let _ = guest_wr_u32(a.r8, 0u32)
+                return hr_to_rax(E_FAIL)
+            }
+            let idx = (msn - 1u32).to_u64()
+            let uid = if idx < v.seq_to_uid.len() { v.seq_to_uid[idx] } else { 0u32 }
+            let _ = guest_wr_u32(a.r8, uid)
+            if uid == 0u32 { OLE_E_BLANK } else { S_OK }
+        }
+        36u32 => { // GetMsgSeqNumToUIDArray
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.rdx, 8u64) || !writable_guest(st, a.r8, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let _ = guest_wr_u32(a.r8, 0u32)
+            let snap: Vec<u32> = match st.imaps.get_view(id) {
+                .Some(v) => {
+                    let n = if v.highest_msn.to_u64() < v.seq_to_uid.len() { v.highest_msn.to_u64() } else { v.seq_to_uid.len() }
+                    let out = Vec.with_capacity<u32>(n)
+                    for k in 0u64..n { out.push(v.seq_to_uid[k]) }
+                    move out
+                }
+                .None => return hr_to_rax(E_INVALIDARG)
+            }
+            if snap.len() == 0u64 { return hr_to_rax(S_OK) }
+            let buf = match host_cotask_alloc(snap.len() * 4u64) {
+                .Ok(p) => p
+                .Err(err_hr) => return hr_to_rax(err_hr)
+            }
+            for k in 0u64..snap.len() { let _ = guest_wr_u32(buf + k * 4u64, snap[k]) }
+            if !writable_guest(st, a.rdx, 8u64) || !writable_guest(st, a.r8, 4u64) {
+                host_cotask_free(buf)
+                return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u64(a.rdx, buf)
+            let _ = guest_wr_u32(a.r8, snap.len().to_u32())
+            S_OK
+        }
+        37u32 => { // GetHighestMsgSeqNum
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let .Some(v) = st.imaps.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, v.highest_msn)
+            S_OK
+        }
+        38u32 => { // ResetMsgSeqNumToUID
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.seq_to_uid.clear()
+            obj.highest_msn = 0u32
+            st.imaps.insert(id, move obj)
+            S_OK
+        }
+        39u32 => imap_replace_callback(mut st, a.rcx, id, a.rdx, false)
+        41u32 => { // SetTransportFlags
+            let flags = a.u32(1u64)
+            let cp = a.u32(2u64)
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if (flags & IMAP_FLAG_KEEP_CODEPAGE) == 0u32 { obj.code_page = cp }
+            obj.transport_flags = flags & (0xFFFF_FFFFu32 ^ IMAP_FLAG_KEEP_CODEPAGE)
+            st.imaps.insert(id, move obj)
+            S_OK
+        }
+        42u32 => imap_mailbox_to_utf7(st, a.rdx, a.r8, a.u32(3u64))
+        43u32 => imap_utf7_to_mailbox(st, id, a.rdx, a.r8, a.u32(3u64))
+        44u32 => E_NOTIMPL
+        45u32 => {
+            let .Some(obj) = st.imaps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.option45 = a.u32(1u64)
+            st.imaps.insert(id, move obj)
+            S_OK
+        }
+        46u32 => match st.imaps.get_view(id) {
+            .Some(v) => if !v.initialized { E_UNEXPECTED } else { E_NOTIMPL }
+            .None => E_INVALIDARG
+        }
+        47u32 => match st.imaps.get_view(id) {
+            .Some(v) => if !v.initialized { E_UNEXPECTED } else { S_OK }
+            .None => E_INVALIDARG
+        }
+        48u32 => imap_mailbox_to_utf7(st, a.rdx, a.r8, CP_UNICODE_LE)
+        49u32 => imap_utf7_to_mailbox(st, id, a.rdx, a.r8, CP_UNICODE_LE)
+        50u32 => {
+            let chr = check_optional_wide_path(a.rdx)
+            if chr < 0 { chr } else { imap_replace_callback(mut st, a.rcx, id, a.r8, true) }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn imap_mailbox_to_utf7(st: InetCommCoreState, src_va: u64, dst_va: u64, cp: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if dst_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, dst_va, 8u64) { return E_POINTER }
+    if src_va == 0u64 {
+        let _ = guest_wr_u64(dst_va, 0u64)
+        return E_INVALIDARG
+    }
+    let units: Vec<u16> = if cp == CP_UNICODE_LE {
+        match read_wstr_units_transport(src_va, MAX_MAILBOX_UNITS) {
+            .Ok(u) => move u
+            .Err(hr) => { let _ = guest_wr_u64(dst_va, 0u64); return hr }
+        }
+    } else {
+        let raw = match read_cstr_transport(src_va, MAX_MAILBOX_UNITS) {
+            .Ok(v) => move v
+            .Err(hr) => { let _ = guest_wr_u64(dst_va, 0u64); return hr }
+        }
+        decode_cp_fallback_latin1(cp, raw.view_of())
+    }
+    let _ = guest_wr_u64(dst_va, 0u64)
+    let encoded = encode_modified_utf7(units.view_of())
+    let out_p = match alloc_cotask_bytes_z(encoded.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !writable_guest(st, dst_va, 8u64) {
+        host_cotask_free(out_p)
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(dst_va, out_p)
+    S_OK
+}
+
+priv fn imap_utf7_to_mailbox(st: InetCommCoreState, id: u32, src_va: u64, dst_va: u64, cp: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if dst_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, dst_va, 8u64) { return E_POINTER }
+    if src_va == 0u64 {
+        let _ = guest_wr_u64(dst_va, 0u64)
+        return E_INVALIDARG
+    }
+    let raw = match read_cstr_transport(src_va, MAX_MAILBOX_UNITS) {
+        .Ok(v) => move v
+        .Err(hr) => { let _ = guest_wr_u64(dst_va, 0u64); return hr }
+    }
+    let _ = guest_wr_u64(dst_va, 0u64)
+    let (flags, state_cp) = match st.imaps.get_view(id) {
+        .Some(v) => (v.transport_flags, v.code_page)
+        .None => return E_INVALIDARG
+    }
+    let units: Vec<u16> = []
+    let ok_hr = S_OK
+    match decode_modified_utf7(raw.view_of(), state_cp) {
+        .Ok(u) => units = move u
+        .Err(hr) => {
+            if (flags & IMAP_FLAG_UTF7_FALLBACK) != 0u32 {
+                units = fallback_sign_extend_bytes(raw.view_of())
+                ok_hr = IMAP_S_FALLBACK_UTF7
+            } else {
+                return hr
+            }
+        }
+    }
+    let out_p: u64 = if cp == CP_UNICODE_LE {
+        match alloc_cotask_wide_units(units.view_of()) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    } else {
+        let narrow = encode_cp_narrow(cp, units.view_of())
+        match alloc_cotask_bytes_z(narrow.view_of()) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    }
+    if !writable_guest(st, dst_va, 8u64) {
+        host_cotask_free(out_p)
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(dst_va, out_p)
+    ok_hr
+}
+
+// ---------------------------------------------------------------------------
+// NNTP Transport (35 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NntpTransportObj {
+    pub base: u64
+    pub refs: u32
+    pub initialized: bool
+    pub callback: u64
+}
+
+pub fn api_create_nntp_transport(mut st: InetCommCoreState, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    if pp_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, pp_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pp_va, 0u64)
+    if st.nntps.len() >= MAX_LIVE_TRANSPORTS { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_NNTP, VT_NNTP, id) else { return E_OUTOFMEMORY }
+    st.nntps.insert(id, NntpTransportObj { base, refs: 1u32, initialized: false, callback: 0u64 })
+    st.transport_leases += 1u64
+    let _ = guest_wr_u64(pp_va, base)
+    S_OK
+}
+
+priv fn nntp_init_common(mut st: InetCommCoreState, this_va: u64, id: u32, p_cb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let new_cb = match retain_transport_callback(mut st, p_cb) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(e) = lookup_com_checked(st, this_va, KIND_NNTP) else {
+        release_transport_callback(mut st, new_cb)
+        return E_INVALIDARG
+    }
+    if e.id != id {
+        release_transport_callback(mut st, new_cb)
+        return E_INVALIDARG
+    }
+    let .Some(obj) = st.nntps.remove(id) else {
+        release_transport_callback(mut st, new_cb)
+        return E_INVALIDARG
+    }
+    obj.initialized = true
+    let old_cb = obj.callback
+    obj.callback = new_cb
+    st.nntps.insert(id, move obj)
+    release_transport_callback(mut st, old_cb)
+    S_OK
+}
+
+priv fn dispatch_nntp_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    let .Some(e) = lookup_com_checked(st, a.rcx, KIND_NNTP) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        if slot == 4u32 { return std.u32.MAX.to_u64() }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    let id = e.id
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        let iid_opt = read_guest_guid(a.rdx)
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Some(iid) = iid_opt else { return hr_to_rax(E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IINTERNET_TRANSPORT || iid == IID_INNTP_TRANSPORT
+            || iid == IID_INNTP_TRANSPORT2 || iid == IID_INNTP_TRANSPORT3 {
+            let .Some(obj) = st.nntps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.refs += 1u32
+            let b = obj.base
+            st.nntps.insert(id, move obj)
+            let _ = guest_wr_u64(a.r8, b)
+            return hr_to_rax(S_OK)
+        }
+        return hr_to_rax(E_NOINTERFACE)
+    }
+    if slot == 1u32 {
+        let .Some(obj) = st.nntps.remove(id) else { return 0u64 }
+        obj.refs += 1u32
+        let r = obj.refs.to_u64()
+        st.nntps.insert(id, move obj)
+        return r
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.nntps.remove(id) else { return 0u64 }
+        if obj.refs <= 1u32 {
+            let base = obj.base
+            let cb = obj.callback
+            free_com_header(mut st, base)
+            release_transport_callback(mut st, cb)
+            if st.transport_leases > 0u64 { st.transport_leases -= 1u64 }
+            return 0u64
+        }
+        obj.refs -= 1u32
+        let r = obj.refs.to_u64()
+        st.nntps.insert(id, move obj)
+        return r
+    }
+    if slot == 4u32 { return IXP_NNTP.to_u64() }
+    let hr = match slot {
+        3u32 => disconnected_get_server_info(st, a.rdx)
+        5u32 => disconnected_is_state(a.u32(1u64))
+        6u32 => disconnected_inet_server_from_account(st, a.rdx, a.r8)
+        7u32 => match st.nntps.get_view(id) {
+            .Some(v) => disconnected_connect(v.initialized, a.rdx)
+            .None => E_INVALIDARG
+        }
+        8u32 => {
+            let .Some(obj) = st.nntps.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let old = obj.callback
+            obj.callback = 0u64
+            st.nntps.insert(id, move obj)
+            if old != 0u64 { release_transport_callback(mut st, old); S_OK } else { S_FALSE }
+        }
+        9u32 => match st.nntps.get_view(id) {
+            .Some(v) => if !v.initialized { IXP_E_NOT_INIT } else { IXP_E_NOT_CONNECTED }
+            .None => E_INVALIDARG
+        }
+        10u32 => match st.nntps.get_view(id) {
+            .Some(v) => if !v.initialized { IXP_E_NOT_INIT } else { S_OK }
+            .None => E_INVALIDARG
+        }
+        11u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, IXP_DISCONNECTED)
+            S_OK
+        }
+        12u32 => {
+            let chr = check_optional_ansi_path(a.rdx)
+            if chr < 0 { chr } else { nntp_init_common(mut st, a.rcx, id, a.r8) }
+        }
+        13u32 | 14u32 | 15u32 | 16u32 | 17u32 | 18u32 | 19u32 | 20u32 | 21u32
+        | 22u32 | 23u32 | 24u32 | 25u32 | 26u32 | 27u32 | 28u32 | 29u32 => match st.nntps.get_view(id) {
+            .Some(v) => if !v.initialized || v.callback == 0u64 { IXP_E_NOT_INIT } else { IXP_E_NOT_CONNECTED }
+            .None => E_INVALIDARG
+        }
+        30u32 | 33u32 => { // ReleaseResponse / ReleaseResponse2
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if !writable_guest(st, a.rdx, NNTPRESPONSE_SIZE) { return hr_to_rax(E_POINTER) }
+            let .Some(snap) = guest_read_vec(a.rdx, NNTPRESPONSE_SIZE) else { return hr_to_rax(E_POINTER) }
+            let sbytes = snap.view_of()
+            let state_code = (try port_bytes.read_u32_le(sbytes, 0u64)).ok() ?? 0u32
+            let f_done = (try port_bytes.read_u32_le(sbytes, 4u64)).ok() ?? 0u32
+            if f_done == 0u32 { return hr_to_rax(S_FALSE) }
+            let p48 = (try port_bytes.read_u64_le(sbytes, 0x48u64)).ok() ?? 0u64
+            let p50 = (try port_bytes.read_u64_le(sbytes, 0x50u64)).ok() ?? 0u64
+            let p58 = (try port_bytes.read_u64_le(sbytes, 0x58u64)).ok() ?? 0u64
+            let has_unowned = match state_code {
+                5u32 | 6u32 | 7u32 | 9u32 | 10u32 | 11u32 => p48 != 0u64
+                8u32 => p50 != 0u64
+                12u32 | 13u32 | 14u32 | 19u32 => p48 != 0u64 || p50 != 0u64
+                18u32 => p58 != 0u64
+                _ => false
+            }
+            if has_unowned { E_INVALIDARG } else { S_OK }
+        }
+        31u32 => match st.nntps.get_view(id) {
+            .Some(v) => if !v.initialized { E_UNEXPECTED } else { E_NOTIMPL }
+            .None => E_INVALIDARG
+        }
+        32u32 => match st.nntps.get_view(id) {
+            .Some(v) => if !v.initialized { E_UNEXPECTED } else { S_OK }
+            .None => E_INVALIDARG
+        }
+        34u32 => {
+            let chr = check_optional_wide_path(a.rdx)
+            if chr < 0 { chr } else { nntp_init_common(mut st, a.rcx, id, a.r8) }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
