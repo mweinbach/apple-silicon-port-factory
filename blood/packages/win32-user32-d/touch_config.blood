@@ -1,0 +1,917 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/input/touch/{config,proximity,devices}.rs,
+// crates/win32-rt/src/misc/win32u/prop315.rs, and Wine 12.0-rc2
+// include/{winuser,hidusage}.h and dlls/user32/input.c.
+// Copyright 2015 Austin English, the Wine project authors, and
+// Port Factory contributors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Per-HWND touch/gesture registration, touch hit-testing proximity evaluation,
+/// and pointer device enumeration/properties/raw data/notifications.
+namespace win32_user32_d
+
+priv const GID_PAN: u32 = 4u32
+priv const GC_ALLGESTURES: u32 = 1u32
+priv const GESTURE_CONFIG_SIZE: u64 = 12u64
+priv const MAX_GESTURE_CONFIGS: u64 = 256u64
+
+priv const TOUCH_PROX_FARTHEST: u16 = 0x0FFFu16
+priv const TOUCH_HIT_SIZE: u64 = 48u64
+priv const TOUCH_EVAL_SIZE: u64 = 12u64
+
+priv const POINTER_DEVICE_INFO_SIZE: u64 = 1080u64
+priv const POINTER_DEVICE_PROP_SIZE: u64 = 28u64
+priv const POINTER_DEVICE_TYPE_TOUCH_PAD: u32 = 4u32
+
+pub const PDC_ARRIVAL: u64 = 1u64
+pub const PDC_REMOVAL: u64 = 2u64
+pub const PDC_MAPPING_CHANGE: u64 = 0x100u64
+pub const PDC_RESOLUTION: u64 = 0x200u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct GestureConfig {
+    pub id: u32 = 0u32
+    pub want: u32 = 0u32
+    pub block: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct WindowTouchChoices {
+    pub has_flags: bool
+    pub flags: u32
+    pub hit_testing: u32
+    pub gestures: Vec<GestureConfig>
+}
+
+pub fn WindowTouchChoices.default_new() -> WindowTouchChoices {
+    let gs: Vec<GestureConfig> = Vec.with_capacity(8u64)
+    for _ in 0u64..8u64 {
+        gs.push(GestureConfig {})
+    }
+    WindowTouchChoices {
+        has_flags: false
+        flags: 0u32
+        hit_testing: 0u32
+        gestures: move gs
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PointerSource {
+    pub handle: u64 = 0u64
+    pub kind: u32 = 0u32
+    pub cursor: u32 = 0u32
+    pub contacts: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PointerProperty {
+    pub min: i32 = 0i32
+    pub max: i32 = 0i32
+    pub physical_min: i32 = 0i32
+    pub physical_max: i32 = 0i32
+    pub unit: u32 = 0u32
+    pub exponent: u32 = 0u32
+    pub page: u16 = 0u16
+    pub usage: u16 = 0u16
+}
+
+@derive(Eq, Show)
+priv struct PointerDeviceRecord {
+    pub orientation: u32
+    pub handle: u64
+    pub kind: u32
+    pub monitor: u64
+    pub first_cursor: u32
+    pub contacts: u16
+    pub product: str
+}
+
+// ---------------------------------------------------------------------------
+// Touch registration & gesture config
+// ---------------------------------------------------------------------------
+
+pub fn touch_config_forget(mut state: User32DState, hwnd: u64) {
+    let _ = state.touch.configs.remove(hwnd)
+}
+
+pub fn touch_config_flags(state: User32DState, hwnd: u64) -> Option<u32> {
+    let .Some(c) = state.touch.configs.get_view(hwnd) else { return .None }
+    if c.has_flags { .Some(c.flags) } else { .None }
+}
+
+priv fn validate_touch_hwnd(hwnd: u64, owner: bool) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return .Err(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let tid = current_tid()
+    if tid != w.tid && (owner || !User32DHost.same_desktop(tid, w.tid)) {
+        return .Err(ERR_ACCESS_DENIED)
+    }
+    .Ok(hwnd)
+}
+
+priv fn ancestor_chain(start: u64, parents: bool) -> Vec<u64> needs { User32DHost } {
+    let ids: Vec<u64> = [start]
+    let cur = start
+    while parents && ids.len() < 64u64 {
+        let .Some(w) = User32DHost.window_info(cur) else { break }
+        if (w.style & WS_CHILD) == 0u32 || w.parent == 0u64 || ids.contains(w.parent) {
+            break
+        }
+        cur = w.parent
+        ids.push(cur)
+    }
+    ids
+}
+
+pub fn touch_hit_receiver(state: User32DState, hwnd: u64) -> Option<u64> needs { User32DHost } {
+    let chain = ancestor_chain(hwnd, true)
+    let receiver: Option<u64> = .None
+    for h in chain {
+        if state.touch.configs.get_view(h) is .Some(v) {
+            if v.hit_testing == 2u32 { return .None }
+            if v.hit_testing == 1u32 && receiver.is_none() {
+                receiver = .Some(h)
+            }
+        }
+    }
+    receiver
+}
+
+priv fn take_or_default_choices(mut state: User32DState, hwnd: u64) -> WindowTouchChoices {
+    match state.touch.configs.remove(hwnd) {
+        .Some(c) => c
+        .None => WindowTouchChoices.default_new()
+    }
+}
+
+pub fn api_register_touch_hit_testing_window(
+    mut state: User32DState,
+    hwnd: u64,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match validate_touch_hwnd(hwnd, true) {
+        .Ok(_) => {}
+        .Err(code) => return fail_bool(code)
+    }
+    if mode > 2u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let c = take_or_default_choices(mut state, hwnd)
+    c.hit_testing = mode
+    state.touch.configs.insert(hwnd, move c)
+    WIN32_TRUE
+}
+
+pub fn api_register_touch_window(
+    mut state: User32DState,
+    hwnd: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match validate_touch_hwnd(hwnd, true) {
+        .Ok(_) => {}
+        .Err(code) => return fail_bool(code)
+    }
+    if (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let c = take_or_default_choices(mut state, hwnd)
+    c.has_flags = true
+    c.flags = flags
+    state.touch.configs.insert(hwnd, move c)
+    WIN32_TRUE
+}
+
+pub fn api_unregister_touch_window(
+    mut state: User32DState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match validate_touch_hwnd(hwnd, true) {
+        .Ok(_) => {}
+        .Err(code) => return fail_bool(code)
+    }
+    if state.touch.configs.remove(hwnd) is .Some(c) {
+        c.has_flags = false
+        c.flags = 0u32
+        state.touch.configs.insert(hwnd, move c)
+    }
+    WIN32_TRUE
+}
+
+pub fn api_is_touch_window(
+    state: User32DState,
+    hwnd: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match validate_touch_hwnd(hwnd, false) {
+        .Ok(_) => {}
+        .Err(code) => return fail_bool(code)
+    }
+    let reg = touch_config_flags(state, hwnd)
+    if result_va != 0u64 {
+        if !guest_valid(result_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+        let _ = wr_u32(result_va, reg ?? 0u32)
+    }
+    bool_to_i32(reg.is_some())
+}
+
+priv fn gesture_mask(id: u32) -> Option<u32> {
+    match id {
+        GID_PAN => .Some(0x1Fu32)
+        0u32 | 3u32 | 5u32 | 6u32 | 7u32 => .Some(GC_ALLGESTURES)
+        _ => .None
+    }
+}
+
+priv fn capture_gesture_configs(
+    count: u64,
+    raw_va: u64,
+    writing: bool,
+) -> Result<Vec<GestureConfig>, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if count == 0u64 || count > MAX_GESTURE_CONFIGS || raw_va == 0u64 {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let bytes = count * GESTURE_CONFIG_SIZE
+    if !guest_valid(raw_va, bytes, false) || (writing && !guest_valid(raw_va, bytes, true)) {
+        return .Err(ERR_NOACCESS)
+    }
+    let seen = 0u32
+    let all: Vec<GestureConfig> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base = raw_va + (i * GESTURE_CONFIG_SIZE)
+        let entry = GestureConfig {
+            id: rd_u32(base) ?? 0u32
+            want: rd_u32(base + 4u64) ?? 0u32
+            block: rd_u32(base + 8u64) ?? 0u32
+        }
+        let .Some(allowed) = gesture_mask(entry.id) else {
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        let bit = 1u32 << entry.id
+        if (entry.id == 0u32 && count != 1u64) || (seen & bit) != 0u32 {
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        if !writing && (((entry.want | entry.block) & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || (entry.want & entry.block) != 0u32) {
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        seen |= bit
+        all.push(entry)
+    }
+    .Ok(move all)
+}
+
+pub fn api_set_gesture_config(
+    mut state: User32DState,
+    hwnd: u64,
+    reserved: u32,
+    count: u32,
+    input_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if reserved != 0u32 || size.to_u64() != GESTURE_CONFIG_SIZE {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    match validate_touch_hwnd(hwnd, true) {
+        .Ok(_) => {}
+        .Err(code) => return fail_bool(code)
+    }
+    let entries: Vec<GestureConfig> = []
+    match capture_gesture_configs(count.to_u64(), input_va, false) {
+        .Ok(v) => entries = move v
+        .Err(code) => return fail_bool(code)
+    }
+    let c = take_or_default_choices(mut state, hwnd)
+    if entries[0u64].id == 0u32 {
+        for i in 0u64..8u64 { c.gestures[i] = GestureConfig {} }
+    }
+    for item in entries {
+        c.gestures[item.id.to_u64()] = item
+    }
+    state.touch.configs.insert(hwnd, move c)
+    WIN32_TRUE
+}
+
+priv fn resolve_gesture(state: User32DState, ids: [u64], id: u32) -> GestureConfig {
+    let want = 0u32
+    let block = 0u32
+    for h in ids {
+        if state.touch.configs.get_view(h) is .Some(w) {
+            let current = w.gestures[id.to_u64()]
+            let global = w.gestures[0u64]
+            let undecided = (want | block) ^ 0xFFFF_FFFFu32
+            want |= current.want & undecided
+            block |= current.block & undecided
+            if id != 0u32 && ((want | block) & GC_ALLGESTURES) == 0u32 {
+                want |= global.want
+                block |= global.block
+            }
+        }
+    }
+    GestureConfig { id, want, block }
+}
+
+pub fn touch_pan_flags(state: User32DState, hwnd: u64) -> u32 needs { User32DHost } {
+    let chain = ancestor_chain(hwnd, true)
+    let flags = resolve_gesture(state, chain.view_of(), GID_PAN)
+    if (flags.block & GC_ALLGESTURES) != 0u32 { 0u32 } else { flags.want }
+}
+
+pub fn api_get_gesture_config(
+    state: User32DState,
+    hwnd: u64,
+    reserved: u32,
+    flags: u32,
+    count_va: u64,
+    output_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if reserved != 0u32 || (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 || size.to_u64() != GESTURE_CONFIG_SIZE {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    match validate_touch_hwnd(hwnd, false) {
+        .Ok(_) => {}
+        .Err(code) => return fail_bool(code)
+    }
+    let n = 0u64
+    match read_pointer_capacity(count_va) {
+        .Ok(v) => n = v.to_u64()
+        .Err(code) => return fail_bool(code)
+    }
+    let reqs: Vec<GestureConfig> = []
+    match capture_gesture_configs(n, output_va, true) {
+        .Ok(v) => reqs = move v
+        .Err(code) => return fail_bool(code)
+    }
+    let chain = ancestor_chain(hwnd, flags == 1u32)
+    for i in 0u64..reqs.len() {
+        let res = resolve_gesture(state, chain.view_of(), reqs[i].id)
+        let base = output_va + (i * GESTURE_CONFIG_SIZE)
+        let _ = wr_u32(base, res.id)
+        let _ = wr_u32(base + 4u64, res.want)
+        let _ = wr_u32(base + 8u64, res.block)
+    }
+    let _ = wr_u32(count_va, n.to_u32())
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Touch hit-testing proximity evaluation
+// ---------------------------------------------------------------------------
+
+priv fn f64_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = x
+    if g > 1.0 { g = x * 0.5 }
+    for _ in 0u64..64u64 {
+        let next = 0.5 * (g + (x / g))
+        if next == g { break }
+        g = next
+    }
+    g
+}
+
+priv fn f64_hypot(a: f64, b: f64) -> f64 {
+    let aa = if a < 0.0 { 0.0 - a } else { a }
+    let bb = if b < 0.0 { 0.0 - b } else { b }
+    let hi = if aa > bb { aa } else { bb }
+    let lo = if aa > bb { bb } else { aa }
+    if hi == 0.0 { return 0.0 }
+    let r = lo / hi
+    hi * f64_sqrt(1.0 + (r * r))
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn eval_proximity(rect: WinRect, point: WinPoint, bounds: WinRect, visible: WinRect) -> (u16, WinPoint) {
+    let .Some(bv) = bounds.intersect(visible) else {
+        return (TOUCH_PROX_FARTHEST, point)
+    }
+    let .Some(r) = bv.intersect(rect) else {
+        return (TOUCH_PROX_FARTHEST, point)
+    }
+    let adjusted = WinPoint {
+        x: clamp_i32(point.x, r.left, r.right - 1i32)
+        y: clamp_i32(point.y, r.top, r.bottom - 1i32)
+    }
+    if adjusted.x == point.x && adjusted.y == point.y {
+        return (0u16, adjusted)
+    }
+    let diag = f64_hypot(bounds.right.to_f64() - bounds.left.to_f64(), bounds.bottom.to_f64() - bounds.top.to_f64())
+    let dist = f64_hypot(adjusted.x.to_f64() - point.x.to_f64(), adjusted.y.to_f64() - point.y.to_f64())
+    if diag <= 0.0 {
+        return (TOUCH_PROX_FARTHEST - 1u16, adjusted)
+    }
+    let raw = ((dist * TOUCH_PROX_FARTHEST.to_f64()) / diag) + 0.5
+    let score = if raw < 1.0 {
+        1u16
+    } else if raw >= (TOUCH_PROX_FARTHEST - 1u16).to_f64() {
+        TOUCH_PROX_FARTHEST - 1u16
+    } else {
+        raw.to_u64().to_u16()
+    }
+    (score, adjusted)
+}
+
+pub fn api_evaluate_proximity_to_rect(
+    rect_va: u64,
+    input_va: u64,
+    output_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if rect_va == 0u64 || input_va == 0u64 || output_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !guest_valid(rect_va, 16u64, false)
+        || !guest_valid(input_va, TOUCH_HIT_SIZE, false)
+        || !guest_valid(output_va, TOUCH_EVAL_SIZE, true)
+    {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let rect = rd_rect(rect_va) ?? WinRect {}
+    let pt = rd_point(input_va + 4u64) ?? WinPoint {}
+    let bounds = rd_rect(input_va + 12u64) ?? WinRect {}
+    let visible = rd_rect(input_va + 28u64) ?? WinRect {}
+    let (score, adj) = eval_proximity(rect, pt, bounds, visible)
+    let _ = wr_u16(output_va, score)
+    let _ = wr_u16(output_va + 2u64, 0u16)
+    let _ = wr_point(output_va + 4u64, adj)
+    WIN32_TRUE
+}
+
+priv fn pack_delta24(a: i32, b: i32) -> Option<u64> {
+    let .Some(n) = checked_sub_i32(a, b) else { return .None }
+    if n < -0x80_0000i32 || n > 0x7F_FFFFi32 { return .None }
+    .Some(n.to_i64().cast_unsigned() & 0xFF_FFFFu64)
+}
+
+priv fn unpack_delta24(raw: u64) -> i32 {
+    let v = (raw & 0xFF_FFFFu64).to_i32()
+    if v >= 0x80_0000i32 { v - 0x0100_0000i32 } else { v }
+}
+
+pub fn api_pack_touch_hit_testing_proximity_evaluation(
+    input_va: u64,
+    proximity_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if input_va == 0u64 || proximity_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !guest_valid(input_va, TOUCH_HIT_SIZE, false) || !guest_valid(proximity_va, TOUCH_EVAL_SIZE, false) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    let score = rd_u16(proximity_va) ?? 0u16
+    if score > TOUCH_PROX_FARTHEST {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if score == TOUCH_PROX_FARTHEST {
+        return TOUCH_PROX_FARTHEST.to_u64()
+    }
+    let origin = rd_point(input_va + 4u64) ?? WinPoint {}
+    let adj = rd_point(proximity_va + 4u64) ?? WinPoint {}
+    let .Some(dx) = pack_delta24(adj.x, origin.x) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(dy) = pack_delta24(adj.y, origin.y) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    (dy << 40u64) | (dx << 16u64) | score.to_u64()
+}
+
+pub fn proximity_adjust(
+    state: User32DState,
+    touch: PointerTouchInfo,
+    id: u32,
+    target: u64,
+) -> Option<WinPoint> needs { User32DHost } {
+    let .Some(recipient) = touch_hit_receiver(state, target) else { return .None }
+    let pt = touch.pointer.pixel
+    let bounds = if (touch.mask & 1u32) != 0u32 {
+        touch.area
+    } else {
+        let .Some(rx) = checked_add_i32(pt.x, 1i32) else { return .None }
+        let .Some(ry) = checked_add_i32(pt.y, 1i32) else { return .None }
+        WinRect { left: pt.x, top: pt.y, right: rx, bottom: ry }
+    }
+    let .Some(wrect) = User32DHost.window_rect_screen(recipient) else { return .None }
+    let .Some(visible) = bounds.intersect(wrect) else { return .None }
+    let .Some(res) = User32DHost.on_pointer_touch_hit_test(recipient, id, pt, bounds, visible, touch.orientation) else {
+        return .None
+    }
+    if (res & 0xFFFFu64) >= TOUCH_PROX_FARTHEST.to_u64() { return .None }
+    let .Some(nx) = checked_add_i32(pt.x, unpack_delta24(res >> 16u64)) else { return .None }
+    let .Some(ny) = checked_add_i32(pt.y, unpack_delta24(res >> 40u64)) else { return .None }
+    if !visible.contains(nx, ny) || (nx == pt.x && ny == pt.y) { return .None }
+    let adj = WinPoint { x: nx, y: ny }
+    if User32DHost.window_from_point(adj) == target && User32DHost.window_exists(recipient) {
+        .Some(adj)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer device enumeration, properties, raw data, notifications
+// ---------------------------------------------------------------------------
+
+priv fn has_required_ptp_usages(usages: [HostPtpUsage]) -> bool {
+    let has_x = false
+    let has_y = false
+    let has_tip = false
+    let has_conf = false
+    let has_cid = false
+    let has_b1 = false
+    let has_b2 = false
+    let has_b3 = false
+    for u in usages {
+        if u.page == 0x01u16 && u.usage == 0x30u16 && u.logical_max > u.logical_min { has_x = true }
+        else if u.page == 0x01u16 && u.usage == 0x31u16 && u.logical_max > u.logical_min { has_y = true }
+        else if u.page == 0x0Du16 && u.usage == 0x42u16 { has_tip = true }
+        else if u.page == 0x0Du16 && u.usage == 0x47u16 { has_conf = true }
+        else if u.page == 0x0Du16 && u.usage == 0x51u16 { has_cid = true }
+        else if u.page == 0x09u16 && u.usage == 0x01u16 { has_b1 = true }
+        else if u.page == 0x09u16 && u.usage == 0x02u16 { has_b2 = true }
+        else if u.page == 0x09u16 && u.usage == 0x03u16 { has_b3 = true }
+    }
+    let buttons_ok = (has_b1 && !has_b2 && !has_b3) || (has_b2 && has_b3)
+    has_x && has_y && has_tip && has_conf && has_cid && buttons_ok
+}
+
+priv fn source_to_record(s: PointerSource, monitor: u64) -> PointerDeviceRecord {
+    let kind = if s.kind == PT_PEN { 2u32 } else { 3u32 }
+    let product: str = if s.kind == PT_PEN {
+        "Synthetic pen"
+    } else if s.handle == INVALID_HANDLE_U64 {
+        "Touch injection"
+    } else {
+        "Synthetic touch"
+    }
+    PointerDeviceRecord {
+        orientation: 0u32
+        handle: s.handle
+        kind
+        monitor
+        first_cursor: s.cursor
+        contacts: s.contacts
+        product
+    }
+}
+
+priv fn ptp_to_record(dev: HostPtpDevice) -> PointerDeviceRecord {
+    let contacts = if dev.max_contacts > 65535u32 { 65535u16 } else { dev.max_contacts.to_u16() }
+    PointerDeviceRecord {
+        orientation: 0u32
+        handle: dev.handle
+        kind: POINTER_DEVICE_TYPE_TOUCH_PAD
+        monitor: 0u64
+        first_cursor: dev.cursor
+        contacts
+        product: "Synthetic touchpad"
+    }
+}
+
+priv fn wr_device_record(va: u64, r: PointerDeviceRecord) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_zero(va, POINTER_DEVICE_INFO_SIZE)
+    let _ = wr_u32(va, r.orientation)
+    let _ = wr_u64(va + 8u64, r.handle)
+    let _ = wr_u32(va + 16u64, r.kind)
+    let _ = wr_u64(va + 24u64, r.monitor)
+    let _ = wr_u32(va + 32u64, r.first_cursor)
+    let _ = wr_u16(va + 36u64, r.contacts)
+    let _ = wr_wide_trunc(va + 38u64, 520u64, r.product)
+}
+
+priv fn rd_pointer_prop(va: u64) -> PointerProperty needs { port_guest_mem.GuestMemSys } {
+    PointerProperty {
+        min: rd_i32(va) ?? 0i32
+        max: rd_i32(va + 4u64) ?? 0i32
+        physical_min: rd_i32(va + 8u64) ?? 0i32
+        physical_max: rd_i32(va + 12u64) ?? 0i32
+        unit: rd_u32(va + 16u64) ?? 0u32
+        exponent: rd_u32(va + 20u64) ?? 0u32
+        page: rd_u16(va + 24u64) ?? 0u16
+        usage: rd_u16(va + 26u64) ?? 0u16
+    }
+}
+
+priv fn wr_pointer_prop(va: u64, p: PointerProperty) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_i32(va, p.min)
+    let _ = wr_i32(va + 4u64, p.max)
+    let _ = wr_i32(va + 8u64, p.physical_min)
+    let _ = wr_i32(va + 12u64, p.physical_max)
+    let _ = wr_u32(va + 16u64, p.unit)
+    let _ = wr_u32(va + 20u64, p.exponent)
+    let _ = wr_u16(va + 24u64, p.page)
+    let _ = wr_u16(va + 26u64, p.usage)
+}
+
+priv fn axis_prop(is_default: bool, usage: u16, first: i32, end: i32, dpi: u32) -> PointerProperty {
+    let lo = if is_default { first } else { 0i32 }
+    let raw_span = end.to_i64() - first.to_i64() - 1i64
+    let span = if raw_span < 0i64 { 0i64 } else { raw_span }
+    let hi64 = lo.to_i64() + span
+    let hi = if hi64 > std.i32.MAX.to_i64() { std.i32.MAX } else { hi64.to_i32() }
+    PointerProperty {
+        min: lo
+        max: hi
+        physical_min: 0i32
+        physical_max: himetric(span, dpi)
+        unit: 0x11u32
+        exponent: 0x0Du32
+        page: 1u16
+        usage
+    }
+}
+
+priv fn dig_prop(usage: u16, lo: i32, hi: i32) -> PointerProperty {
+    PointerProperty {
+        min: lo, max: hi, physical_min: 0i32, physical_max: 0i32,
+        unit: 0u32, exponent: 0u32, page: 0x0Du16, usage,
+    }
+}
+
+priv fn source_properties(s: PointerSource, screen: WinRect, dpi: u32) -> Vec<PointerProperty> {
+    let is_def = s.handle == INVALID_HANDLE_U64
+    let items: Vec<PointerProperty> = [
+        axis_prop(is_def, 0x30u16, screen.left, screen.right, dpi),
+        axis_prop(is_def, 0x31u16, screen.top, screen.bottom, dpi),
+        dig_prop(0x30u16, 0i32, 1024i32),
+        dig_prop(0x32u16, 0i32, 1i32),
+        dig_prop(0x42u16, 0i32, 1i32),
+    ]
+    if s.kind == PT_PEN {
+        items.push(dig_prop(0x3Du16, -90i32, 90i32))
+        items.push(dig_prop(0x3Eu16, -90i32, 90i32))
+        items.push(dig_prop(0x44u16, 0i32, 1i32))
+    }
+    items
+}
+
+priv fn ptp_properties(dev: HostPtpDevice) -> Vec<PointerProperty> {
+    let out: Vec<PointerProperty> = Vec.with_capacity(dev.usages.len())
+    for u in dev.usages {
+        out.push(PointerProperty {
+            min: u.logical_min
+            max: u.logical_max
+            physical_min: u.physical_min
+            physical_max: u.physical_max
+            unit: u.unit.to_u32()
+            exponent: u.exponent.to_u32()
+            page: u.page
+            usage: u.usage
+        })
+    }
+    out
+}
+
+priv fn check_count_out(
+    count_va: u64,
+    out_va: u64,
+    needed: u64,
+    stride: u64,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if count_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    if !guest_valid(count_va, 4u64, true) || (out_va != 0u64 && !guest_valid(count_va, 4u64, false)) {
+        return .Err(ERR_NOACCESS)
+    }
+    let need32 = needed.to_u32()
+    if out_va == 0u64 {
+        let _ = wr_u32(count_va, need32)
+        return .Ok(false)
+    }
+    let cap = (rd_u32(count_va) ?? 0u32).to_u64()
+    if cap < needed {
+        let _ = wr_u32(count_va, need32)
+        return .Err(ERR_INSUFFICIENT_BUFFER)
+    }
+    if needed > 0u64 {
+        let .Some(bytes) = checked_mul64(needed, stride) else { return .Err(ERR_INVALID_PARAMETER) }
+        if !guest_valid(out_va, bytes, true) { return .Err(ERR_NOACCESS) }
+    }
+    .Ok(true)
+}
+
+pub fn is_pointer_source(state: User32DState, handle: u64) -> bool needs { User32DHost } {
+    if touch_inject_source(state, handle).is_some() { return true }
+    if User32DHost.live_ptp_device(handle) is .Some(ptp) {
+        return has_required_ptp_usages(ptp.usages.view_of())
+    }
+    false
+}
+
+pub fn api_get_pointer_devices(
+    state: User32DState,
+    count_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let monitor = 0u64
+    if User32DHost.monitors() is .Some(ms) && ms.len() == 1u64 {
+        monitor = User32DHost.hmonitor_for_id(ms[0u64].id)
+    }
+    let infos: Vec<PointerDeviceRecord> = []
+    for s in touch_inject_sources(state) {
+        infos.push(source_to_record(s, monitor))
+    }
+    for ptp in User32DHost.live_ptp_devices() {
+        if has_required_ptp_usages(ptp.usages.view_of()) {
+            infos.push(ptp_to_record(ptp))
+        }
+    }
+    match check_count_out(count_va, out_va, infos.len(), POINTER_DEVICE_INFO_SIZE) {
+        .Ok(write_items) => {
+            if write_items {
+                for i in 0u64..infos.len() {
+                    wr_device_record(out_va + (i * POINTER_DEVICE_INFO_SIZE), infos[i])
+                }
+                let _ = wr_u32(count_va, infos.len().to_u32())
+            }
+            WIN32_TRUE
+        }
+        .Err(code) => fail_bool(code)
+    }
+}
+
+priv fn write_prop_list(
+    count_va: u64,
+    out_va: u64,
+    props: [PointerProperty],
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match check_count_out(count_va, out_va, props.len(), POINTER_DEVICE_PROP_SIZE) {
+        .Ok(write_items) => {
+            if write_items {
+                for i in 0u64..props.len() {
+                    wr_pointer_prop(out_va + (i * POINTER_DEVICE_PROP_SIZE), props[i])
+                }
+                let _ = wr_u32(count_va, props.len().to_u32())
+            }
+            WIN32_TRUE
+        }
+        .Err(code) => fail_bool(code)
+    }
+}
+
+pub fn api_get_pointer_device_properties(
+    state: User32DState,
+    device: u64,
+    count_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if touch_inject_source(state, device) is .Some(src) {
+        let .Some(screen) = User32DHost.virtual_screen() else {
+            return fail_bool(ERR_NO_DATA)
+        }
+        let props = source_properties(src, screen, User32DHost.system_dpi())
+        return write_prop_list(count_va, out_va, props.view_of())
+    }
+    if User32DHost.live_ptp_device(device) is .Some(ptp) && has_required_ptp_usages(ptp.usages.view_of()) {
+        let props = ptp_properties(ptp)
+        return write_prop_list(count_va, out_va, props.view_of())
+    }
+    fail_bool(ERR_INVALID_HANDLE)
+}
+
+priv fn raw_prop_value(c: PointerContact, prop: PointerProperty, screen: WinRect) -> Option<i32> {
+    let p = c.info()
+    let relative = p.source != INVALID_HANDLE_U64
+    if prop.page == 1u16 && prop.usage == 0x30u16 {
+        return checked_sub_i32(p.raw_pixel.x, if relative { screen.left } else { 0i32 })
+    }
+    if prop.page == 1u16 && prop.usage == 0x31u16 {
+        return checked_sub_i32(p.raw_pixel.y, if relative { screen.top } else { 0i32 })
+    }
+    if prop.page == 0x0Du16 {
+        if prop.usage == 0x30u16 {
+            return match c {
+                .Touch(t) => .Some(t.pressure.to_i32())
+                .Pen(pen) => .Some(pen.pressure.to_i32())
+            }
+        }
+        if prop.usage == 0x32u16 { return .Some(if (p.flags & POINTER_FLAG_INRANGE) != 0u32 { 1i32 } else { 0i32 }) }
+        if prop.usage == 0x42u16 { return .Some(if (p.flags & POINTER_FLAG_INCONTACT) != 0u32 { 1i32 } else { 0i32 }) }
+        if c is .Pen(pen) {
+            if prop.usage == 0x3Du16 { return .Some(pen.x_tilt) }
+            if prop.usage == 0x3Eu16 { return .Some(pen.y_tilt) }
+            if prop.usage == 0x44u16 { return .Some(if (pen.flags & 1u32) != 0u32 { 1i32 } else { 0i32 }) }
+        }
+    }
+    .None
+}
+
+pub fn api_get_raw_pointer_device_data(
+    state: User32DState,
+    id: u32,
+    history: u32,
+    count_u32: u32,
+    props_va: u64,
+    values_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if history == 0u32 || count_u32 == 0u32 || props_va == 0u64 || values_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let frame = PointerFrame {
+        target: 0u64, contacts: [], extra_flags: [], down_frame_ids: [],
+        input_start_qpc: 0u64, gen_msgs_qpc: 0u64, retrieve_qpc: 0u64,
+    }
+    match pointer_current_frame(state, id) {
+        .Ok((_, f)) => frame = move f
+        .Err(code) => return fail_bool(code)
+    }
+    let .Some(sel_idx) = frame.find_index(id) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let contact = frame.contacts[sel_idx]
+    let .Some(src) = touch_inject_source(state, contact.info().source) else {
+        return fail_bool(ERR_NO_DATA)
+    }
+    if history != 1u32 || src.kind != contact.info().kind {
+        return fail_bool(ERR_NO_DATA)
+    }
+    let .Some(screen) = User32DHost.virtual_screen() else {
+        return fail_bool(ERR_NO_DATA)
+    }
+    let supported = source_properties(src, screen, User32DHost.system_dpi())
+    let count = count_u32.to_u64()
+    if count > supported.len() {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !guest_valid(props_va, count * POINTER_DEVICE_PROP_SIZE, false)
+        || !guest_valid(values_va, count * 4u64, true)
+    {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let row: Vec<i32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let p = rd_pointer_prop(props_va + (i * POINTER_DEVICE_PROP_SIZE))
+        if !supported.contains(p) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let .Some(v) = raw_prop_value(contact, p, screen) else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        row.push(v)
+    }
+    for i in 0u64..count {
+        let _ = wr_i32(values_va + (i * 4u64), row[i])
+    }
+    WIN32_TRUE
+}
+
+pub fn api_register_pointer_device_notifications(
+    mut state: User32DState,
+    hwnd: u64,
+    range: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if !User32DHost.same_desktop(current_tid(), w.tid) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !User32DHost.window_has_queue(w.tid) || !User32DHost.window_exists(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    state.touch.recipients.insert(hwnd, range != WIN32_FALSE)
+    WIN32_TRUE
+}
+
+pub fn touch_devices_forget(mut state: User32DState, hwnd: u64) {
+    let _ = state.touch.recipients.remove(hwnd)
+}
+
+priv fn notify_pointer_devices(
+    mut state: User32DState,
+    handle: u64,
+    msg: u32,
+    change: u64,
+) needs { User32DHost } {
+    if state.touch.recipients.is_empty() { return }
+    let keys: Vec<u64> = []
+    for k in state.touch.recipients.keys_view() { keys.push(k) }
+    for hwnd in keys {
+        let want_range = state.touch.recipients.lookup(hwnd) ?? false
+        let .Some(w) = User32DHost.window_info(hwnd) else {
+            let _ = state.touch.recipients.remove(hwnd)
+            continue
+        }
+        if !User32DHost.window_has_queue(w.tid) {
+            let _ = state.touch.recipients.remove(hwnd)
+            continue
+        }
+        if msg == WM_POINTERDEVICECHANGE || want_range {
+            let _ = User32DHost.post_message(hwnd, msg, change, handle)
+        }
+    }
+}
+
+pub fn touch_devices_changed(mut state: User32DState, handle: u64, reason: u64) needs { User32DHost } {
+    notify_pointer_devices(mut state, handle, WM_POINTERDEVICECHANGE, reason)
+    User32DHost.on_pointer_device_change(handle, reason.to_u32())
+}
+
+priv fn touch_devices_range(mut state: User32DState, handle: u64, was_in: bool, is_in: bool) needs { User32DHost } {
+    if was_in != is_in {
+        let msg = if is_in { WM_POINTERDEVICEINRANGE } else { WM_POINTERDEVICEOUTOFRANGE }
+        notify_pointer_devices(mut state, handle, msg, 0u64)
+    }
+}

@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/input/generic309.rs and
+// crates/win32-rt/src/misc/hid/parse.rs.
+// Adapted from Wine 11.23/12.0-rc2 dlls/hidparse.sys/main.c.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local raw-only generic HID injection (`InitializeGenericHidInjection`,
+/// `InjectGenericHidInput`) and USB HID 1.11 report-descriptor parser for
+/// `win32_user32_d`.
+namespace win32_user32_d
+
+priv const GENERIC_HID_INFO_SIZE: u64 = 0x40u64
+priv const INFO_DESC_PTR_OFF: u64 = 0x20u64
+priv const INFO_DESC_LEN_OFF: u64 = 0x28u64
+priv const VENDOR_USAGE_PAGE_MIN: u16 = 0xFF00u16
+priv const VENDOR_USAGE_PAGE_MAX: u16 = 0xFFFFu16
+priv const HID_COLLECTION_APPLICATION: u32 = 0x01u32
+priv const MAX_GENERIC_HID_DEVICES: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub struct GenericHidDevice {
+    pub usage_page: u16
+    pub usage: u16
+    pub input_report_len: u16
+}
+
+pub struct GenericHidState {
+    pub next_id: u64
+    pub devices: Map<u64, GenericHidDevice>
+}
+
+pub fn GenericHidState.new() -> GenericHidState {
+    GenericHidState {
+        next_id: GENERIC_HID_DEV_BASE
+        devices: Map.new()
+    }
+}
+
+pub fn remove_generic_hid_device(mut state: GenericHidState, device: u64) -> bool {
+    if device == 0u64 { return false }
+    state.devices.remove(device).is_some()
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct HidGlobals {
+    pub usage_page: u16 = 0u16
+    pub report_size: u32 = 0u32
+    pub report_id: u8 = 0u8
+    pub report_count: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ParsedHidCaps {
+    pub usage_page: u16
+    pub usage: u16
+    pub input_report_len: u16
+    pub has_input_bits: bool
+    pub uses_report_ids: bool
+    pub has_zero_report_id_input: bool
+}
+
+priv fn validate_hid_structure(desc: [u8]) -> Result<(), u32> {
+    let n = desc.len()
+    if n == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let i: u64 = 0u64
+    let coll_depth: u64 = 0u64
+    let push_depth: u64 = 0u64
+    let tlc_count: u64 = 0u64
+    while i < n {
+        let prefix = desc[i]
+        i += 1u64
+        if prefix == 0xFEu8 {
+            if i + 2u64 > n { return .Err(ERR_INVALID_PARAMETER) }
+            let dlen = desc[i].to_u64()
+            if dlen > (n - i - 2u64) { return .Err(ERR_INVALID_PARAMETER) }
+            i += 2u64 + dlen
+            continue
+        }
+        let sbits = prefix & 3u8
+        let size: u64 = if sbits == 3u8 { 4u64 } else { sbits.to_u64() }
+        if i + size > n { return .Err(ERR_INVALID_PARAMETER) }
+        let val: u32 = 0u32
+        for k in 0u64..size {
+            val |= desc[i + k].to_u32() << (k * 8u64).to_u32()
+        }
+        i += size
+        let kind = (prefix >> 2u8) & 3u8
+        let tag = prefix >> 4u8
+        if kind == 0u8 {
+            if tag == 0x8u8 || tag == 0x9u8 || tag == 0xBu8 {
+                if coll_depth == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+            } else if tag == 0xAu8 {
+                if coll_depth == 0u64 {
+                    tlc_count += 1u64
+                    if val != HID_COLLECTION_APPLICATION { return .Err(ERR_INVALID_PARAMETER) }
+                }
+                coll_depth += 1u64
+            } else if tag == 0xCu8 {
+                if coll_depth == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+                coll_depth -= 1u64
+            } else {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+        } else if kind == 1u8 {
+            if tag == 0xAu8 {
+                if push_depth >= 64u64 { return .Err(ERR_NOT_SUPPORTED) }
+                push_depth += 1u64
+            } else if tag == 0xBu8 {
+                if push_depth == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+                push_depth -= 1u64
+            } else if tag >= 0xCu8 {
+                return .Err(ERR_NOT_SUPPORTED)
+            }
+        } else if kind != 2u8 {
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+    }
+    if coll_depth != 0u64 || push_depth != 0u64 || tlc_count == 0u64 {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if tlc_count > 1u64 { return .Err(ERR_NOT_SUPPORTED) }
+    .Ok(())
+}
+
+priv fn parse_hid_caps(desc: [u8]) -> Option<ParsedHidCaps> {
+    let g = HidGlobals { usage_page: 0u16, report_size: 0u32, report_id: 0u8, report_count: 0u32 }
+    let stack: Vec<HidGlobals> = []
+    let coll_depth: u64 = 0u64
+    let seen_tlc = false
+    let tlc_page: u16 = 0u16
+    let tlc_usage: u16 = 0u16
+    let has_first_usage = false
+    let first_page: u16 = 0u16
+    let first_usage: u16 = 0u16
+    let has_umin = false
+    let umin_page: u16 = 0u16
+    let umin_usage: u16 = 0u16
+    let uses_report_ids = false
+    let input_bits: Map<u8, u32> = Map.new()
+    let i: u64 = 0u64
+    let n = desc.len()
+    while i < n {
+        let prefix = desc[i]
+        i += 1u64
+        if prefix == 0xFEu8 {
+            let dlen = desc[i].to_u64()
+            i += 2u64 + dlen
+            continue
+        }
+        let sbits = prefix & 3u8
+        let size: u64 = if sbits == 3u8 { 4u64 } else { sbits.to_u64() }
+        let val: u32 = 0u32
+        for k in 0u64..size {
+            val |= desc[i + k].to_u32() << (k * 8u64).to_u32()
+        }
+        i += size
+        let kind = (prefix >> 2u8) & 3u8
+        let tag = prefix >> 4u8
+        if kind == 0u8 {
+            if tag == 0x8u8 {
+                let total = sat_mul_u32(g.report_size, g.report_count)
+                let cur = input_bits.lookup(g.report_id) ?? 0u32
+                let sum = cur.to_u64() + total.to_u64()
+                let clamped = if sum > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { sum.to_u32() }
+                input_bits.insert(g.report_id, clamped)
+            } else if tag == 0xAu8 {
+                let (p, u) = if has_first_usage {
+                    (if first_page == 0u16 { g.usage_page } else { first_page }, first_usage)
+                } else if has_umin {
+                    (if umin_page == 0u16 { g.usage_page } else { umin_page }, umin_usage)
+                } else {
+                    (g.usage_page, 0u16)
+                }
+                if coll_depth == 0u64 && !seen_tlc {
+                    seen_tlc = true
+                    tlc_page = p
+                    tlc_usage = u
+                }
+                coll_depth += 1u64
+            } else if tag == 0xCu8 {
+                if coll_depth == 0u64 { return .None }
+                coll_depth -= 1u64
+            }
+            has_first_usage = false
+            has_umin = false
+        } else if kind == 1u8 {
+            match tag {
+                0x0u8 => g.usage_page = (val & 0xFFFFu32).to_u16()
+                0x7u8 => {
+                    if val > 0xFFFFu32 { return .None }
+                    g.report_size = val
+                }
+                0x8u8 => {
+                    g.report_id = (val & 0xFFu32).to_u8()
+                    uses_report_ids = true
+                }
+                0x9u8 => {
+                    if val > 0xFFFFu32 { return .None }
+                    g.report_count = val
+                }
+                0xAu8 => stack.push(g)
+                0xBu8 => {
+                    let .Ok(popped) = (try stack.pop()) else { return .None }
+                    g = popped
+                }
+                _ => {}
+            }
+        } else if kind == 2u8 {
+            let sp = if size == 4u64 { ((val >> 16u32) & 0xFFFFu32).to_u16() } else { 0u16 }
+            let su = (val & 0xFFFFu32).to_u16()
+            if tag == 0x0u8 && !has_first_usage {
+                has_first_usage = true
+                first_page = sp
+                first_usage = su
+            } else if tag == 0x1u8 {
+                has_umin = true
+                umin_page = sp
+                umin_usage = su
+            }
+        }
+    }
+    let has_any = false
+    let has_input_bits = false
+    let longest_bytes: u64 = 0u64
+    let rkeys = input_bits.keys_view()
+    for ki in 0u64..rkeys.len() {
+        let bits = (input_bits.lookup(rkeys[ki]) ?? 0u32).to_u64()
+        has_any = true
+        if bits > 0u64 { has_input_bits = true }
+        let bytes = (bits + 7u64) / 8u64
+        if bytes > longest_bytes { longest_bytes = bytes }
+    }
+    let report_len: u16 = if has_any {
+        if longest_bytes + 1u64 > 0xFFFFu64 { return .None }
+        (longest_bytes + 1u64).to_u16()
+    } else {
+        0u16
+    }
+    .Some(ParsedHidCaps {
+        usage_page: tlc_page
+        usage: tlc_usage
+        input_report_len: report_len
+        has_input_bits
+        uses_report_ids
+        has_zero_report_id_input: input_bits.contains(0u8)
+    })
+}
+
+priv fn has_injection_capability() -> bool needs { User32DHost } {
+    if !User32DHost.on_interactive_station() { return false }
+    match User32DHost.is_app_container() {
+        .Some(is_ac) => !is_ac
+        .None => false
+    }
+}
+
+pub fn api_initialize_generic_hid_injection(
+    mut state: User32DState,
+    info_va: u64,
+    out_dev_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !has_injection_capability() { return fail_bool(ERR_ACCESS_DENIED) }
+    if (info_va & 3u64) != 0u64 || !guest_valid(info_va, GENERIC_HID_INFO_SIZE, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(raw) = rd_bytes(info_va, GENERIC_HID_INFO_SIZE) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    for i in 0u64..INFO_DESC_PTR_OFF {
+        if raw[i] != 0u8 { return fail_bool(ERR_NOT_SUPPORTED) }
+    }
+    for i in (INFO_DESC_LEN_OFF + 2u64)..GENERIC_HID_INFO_SIZE {
+        if raw[i] != 0u8 { return fail_bool(ERR_NOT_SUPPORTED) }
+    }
+    let desc_ptr = (try port_bytes.read_u64_le(raw, INFO_DESC_PTR_OFF)).ok() ?? 0u64
+    let desc_len = ((try port_bytes.read_u16_le(raw, INFO_DESC_LEN_OFF)).ok() ?? 0u16).to_u64()
+    if desc_len == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if (desc_ptr & 3u64) != 0u64 || !guest_valid(desc_ptr, desc_len, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(desc) = rd_bytes(desc_ptr, desc_len) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if validate_hid_structure(desc) is .Err(code) { return fail_bool(code) }
+    let .Some(caps) = parse_hid_caps(desc) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if caps.usage_page == 0u16 || caps.usage == 0u16 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if caps.input_report_len == 0u16 || !caps.has_input_bits { return fail_bool(ERR_INVALID_PARAMETER) }
+    if caps.uses_report_ids && caps.has_zero_report_id_input { return fail_bool(ERR_INVALID_PARAMETER) }
+    if caps.usage_page < VENDOR_USAGE_PAGE_MIN || caps.usage_page > VENDOR_USAGE_PAGE_MAX {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if out_dev_va == 0u64 || !guest_valid(out_dev_va, 8u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if state.generic_hid.devices.len() >= MAX_GENERIC_HID_DEVICES || state.generic_hid.next_id >= GENERIC_HID_DEV_LIMIT {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let id = state.generic_hid.next_id
+    state.generic_hid.next_id += 4u64
+    state.generic_hid.devices.insert(id, GenericHidDevice {
+        usage_page: caps.usage_page
+        usage: caps.usage
+        input_report_len: caps.input_report_len
+    })
+    if !wr_u64(out_dev_va, id) {
+        let _ = state.generic_hid.devices.remove(id)
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+pub fn api_inject_generic_hid_input(
+    mut state: User32DState,
+    device: u64,
+    report_va: u64,
+    report_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !User32DHost.on_interactive_station() { return fail_bool(ERR_ACCESS_DENIED) }
+    if report_size == 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if device == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    let .Some(dev) = state.generic_hid.devices.lookup(device) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if injection_blocked(state) { return fail_bool(ERR_ACCESS_DENIED) }
+    if report_size != dev.input_report_len.to_u32() { return fail_bool(ERR_INVALID_PARAMETER) }
+    let rlen = report_size.to_u64()
+    if (report_va & 3u64) != 0u64 || !guest_valid(report_va, rlen, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(payload) = rd_bytes(report_va, rlen) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    record_last_input(mut state, tick_ms())
+    User32DHost.deliver_synthetic_hid_raw(device, dev.usage_page, dev.usage, payload)
+    WIN32_TRUE
+}

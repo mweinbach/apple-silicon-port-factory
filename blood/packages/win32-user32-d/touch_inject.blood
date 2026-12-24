@@ -1,0 +1,1211 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/input/touch/{legacy,injection}.rs
+// and Wine 12.0-rc2 include/winuser.h and dlls/user32/input.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy `WM_TOUCH`/`WM_GESTURE` packet handles (`GetTouchInputInfo`,
+/// `CloseTouchInputHandle`, `GetGestureInfo`, `GetGestureExtraArgs`,
+/// `CloseGestureInfoHandle`, `#1502`, `#2506`) and guest touch/pen injection
+/// (`InitializeTouchInjection`, `InjectTouchInput`,
+/// `CreateSyntheticPointerDevice`, `DestroySyntheticPointerDevice`,
+/// `InjectSyntheticPointerInput`).
+namespace win32_user32_d
+
+priv const MAX_LEGACY_PACKETS: u64 = 10_000u64
+priv const MAX_TOUCH_FRAME_INPUTS: u64 = 4096u64
+priv const MAX_GESTURE_EXTRA_BYTES: u64 = 65_536u64
+priv const TOUCH_INPUT_SIZE: u64 = 48u64
+priv const GESTURE_INFO_SIZE: u64 = 56u64
+priv const GESTURE_ALLOC_OVERHEAD: u32 = 0x40u32
+priv const GESTURE_MAX_ID: u32 = 0x100u32
+priv const GESTURE_ALLOWED_FLAGS: u32 = 0x7u32
+
+priv const MAX_INJECT_CONTACTS: u64 = 256u64
+priv const MAX_INJECT_DEVICES: u64 = 64u64
+priv const SYNTHETIC_STRIDE: u64 = 152u64
+priv const POINTER_ID_SPACE: u32 = 0x7FFEu32
+priv const INFINITE_MS: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Default, Eq, Show)
+pub struct TouchInputRec {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub source: u64 = 0u64
+    pub id: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub mask: u32 = 0u32
+    pub time: u32 = 0u32
+    pub extra: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct GestureInfoRec {
+    pub size: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub id: u32 = 0u32
+    pub reserved: u32 = 0u32
+    pub target: u64 = 0u64
+    pub loc_x: i16 = 0i16
+    pub loc_y: i16 = 0i16
+    pub instance: u32 = 0u32
+    pub sequence: u32 = 0u32
+    pub padding: u32 = 0u32
+    pub args: u64 = 0u64
+    pub extra: u32 = 0u32
+    pub trailing: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct LegacyPacket {
+    pub hwnd: u64
+    pub tid: u32
+    pub is_touch: bool
+    pub touches: Vec<TouchInputRec>
+    pub gesture: GestureInfoRec
+    pub extra: Vec<u8>
+}
+
+priv fn packet_matches(p: LegacyPacket, msg: u32) -> bool {
+    (p.is_touch && msg == WM_TOUCH) || (!p.is_touch && msg == WM_GESTURE)
+}
+
+@derive(Copy, Eq, Show)
+pub enum InjectClock {
+    System
+    Milliseconds(u32)
+    Performance(u64)
+}
+
+priv fn clock_kind(c: InjectClock) -> u8 {
+    match c {
+        .System => 0u8
+        .Milliseconds(_) => 1u8
+        .Performance(_) => 2u8
+    }
+}
+
+@derive(Eq, Show)
+pub struct ActiveContact {
+    pub contact: PointerContact
+    pub down_frame_id: u32
+}
+
+@derive(Eq, Show)
+pub struct InjectDevice {
+    pub kind: u32
+    pub feedback_mode: u32
+    pub limit: u64
+    pub cursor: u32
+    pub revision: u64
+    pub clock: InjectClock
+    pub active: Map<u32, ActiveContact>
+}
+
+/// Owned state for touch registration, legacy packets, notifications, and injection.
+pub struct TouchState {
+    pub configs: Map<u64, WindowTouchChoices>
+    pub devices: Map<u64, InjectDevice>
+    pub next_device: u64
+    pub next_pointer_id: u32
+    pub display_epoch: u64
+    pub recipients: Map<u64, bool>
+    pub packets: Map<u64, LegacyPacket>
+    pub next_packet_handle: u64
+}
+
+pub fn TouchState.new() -> TouchState {
+    TouchState {
+        configs: Map.new()
+        devices: Map.new()
+        next_device: SYNTH_PTR_DEV_BASE
+        next_pointer_id: 0u32
+        display_epoch: 0u64
+        recipients: Map.new()
+        packets: Map.new()
+        next_packet_handle: LEGACY_PACKET_BASE
+    }
+}
+
+priv fn source_handle_for(id: u64) -> u64 {
+    if id == 0u64 { INVALID_HANDLE_U64 } else { id }
+}
+
+pub fn touch_inject_source(state: User32DState, handle: u64) -> Option<PointerSource> {
+    if handle == 0u64 { return .None }
+    let id = if handle == INVALID_HANDLE_U64 { 0u64 } else { handle }
+    let .Some(dev) = state.touch.devices.get_view(id) else { return .None }
+    .Some(PointerSource {
+        handle: source_handle_for(id)
+        kind: dev.kind
+        cursor: dev.cursor
+        contacts: dev.limit.to_u16()
+    })
+}
+
+pub fn touch_inject_sources(state: User32DState) -> Vec<PointerSource> {
+    let out: Vec<PointerSource> = []
+    for id in state.touch.devices.keys_view() {
+        if state.touch.devices.get_view(id) is .Some(dev) {
+            out.push(PointerSource {
+                handle: source_handle_for(id)
+                kind: dev.kind
+                cursor: dev.cursor
+                contacts: dev.limit.to_u16()
+            })
+        }
+    }
+    // Insertion sort by cursor (at most 65 devices).
+    for i in 1u64..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64].cursor > key.cursor {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    out
+}
+
+pub fn touch_display_changed(mut state: User32DState) needs { User32DHost } {
+    state.touch.display_epoch = wrap_add_u64(state.touch.display_epoch, 1u64)
+    let ids: Vec<u64> = []
+    for id in state.touch.devices.keys_view() { ids.push(id) }
+    for id in ids {
+        if state.touch.devices.remove(id) is .Some(dev) {
+            let had = !dev.active.is_empty()
+            dev.active = Map.new()
+            dev.revision = wrap_add_u64(dev.revision, 1u64)
+            state.touch.devices.insert(id, move dev)
+            let h = source_handle_for(id)
+            touch_devices_range(mut state, h, had, false)
+            touch_devices_changed(mut state, h, PDC_RESOLUTION)
+        }
+    }
+}
+
+pub fn touch_forget_window(mut state: User32DState, hwnd: u64) needs { User32DHost } {
+    let ids: Vec<u64> = []
+    for id in state.touch.devices.keys_view() { ids.push(id) }
+    for id in ids {
+        if state.touch.devices.remove(id) is .Some(dev) {
+            let before = dev.active.len()
+            let next_active: Map<u32, ActiveContact> = Map.new()
+            for cid in dev.active.keys_view() {
+                if dev.active.lookup(cid) is .Some(ac) {
+                    if ac.contact.info().target != hwnd {
+                        next_active.insert(cid, ac)
+                    }
+                }
+            }
+            let now_empty = next_active.is_empty()
+            let changed = next_active.len() != before
+            dev.active = move next_active
+            if changed { dev.revision = wrap_add_u64(dev.revision, 1u64) }
+            state.touch.devices.insert(id, move dev)
+            if changed {
+                touch_devices_range(mut state, source_handle_for(id), true, !now_empty)
+            }
+        }
+    }
+    touch_devices_forget(mut state, hwnd)
+    touch_config_forget(mut state, hwnd)
+    let pkeys: Vec<u64> = []
+    for k in state.touch.packets.keys_view() {
+        if state.touch.packets.get_view(k) is .Some(p) && p.hwnd == hwnd {
+            pkeys.push(k)
+        }
+    }
+    for k in pkeys { let _ = state.touch.packets.remove(k) }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy WM_TOUCH / WM_GESTURE packet handles
+// ---------------------------------------------------------------------------
+
+priv fn rd_touch_input_rec(va: u64) -> TouchInputRec needs { port_guest_mem.GuestMemSys } {
+    TouchInputRec {
+        x: rd_i32(va) ?? 0i32
+        y: rd_i32(va + 4u64) ?? 0i32
+        source: rd_u64(va + 8u64) ?? 0u64
+        id: rd_u32(va + 16u64) ?? 0u32
+        flags: rd_u32(va + 20u64) ?? 0u32
+        mask: rd_u32(va + 24u64) ?? 0u32
+        time: rd_u32(va + 28u64) ?? 0u32
+        extra: rd_u64(va + 32u64) ?? 0u64
+        width: rd_u32(va + 40u64) ?? 0u32
+        height: rd_u32(va + 44u64) ?? 0u32
+    }
+}
+
+priv fn wr_touch_input_rec(va: u64, t: TouchInputRec) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_i32(va, t.x)
+    let _ = wr_i32(va + 4u64, t.y)
+    let _ = wr_u64(va + 8u64, t.source)
+    let _ = wr_u32(va + 16u64, t.id)
+    let _ = wr_u32(va + 20u64, t.flags)
+    let _ = wr_u32(va + 24u64, t.mask)
+    let _ = wr_u32(va + 28u64, t.time)
+    let _ = wr_u64(va + 32u64, t.extra)
+    let _ = wr_u32(va + 40u64, t.width)
+    let _ = wr_u32(va + 44u64, t.height)
+}
+
+priv fn rd_gesture_info_rec(va: u64) -> GestureInfoRec needs { port_guest_mem.GuestMemSys } {
+    GestureInfoRec {
+        size: rd_u32(va) ?? 0u32
+        flags: rd_u32(va + 4u64) ?? 0u32
+        id: rd_u32(va + 8u64) ?? 0u32
+        reserved: rd_u32(va + 12u64) ?? 0u32
+        target: rd_u64(va + 16u64) ?? 0u64
+        loc_x: u16_to_i16(rd_u16(va + 24u64) ?? 0u16)
+        loc_y: u16_to_i16(rd_u16(va + 26u64) ?? 0u16)
+        instance: rd_u32(va + 28u64) ?? 0u32
+        sequence: rd_u32(va + 32u64) ?? 0u32
+        padding: rd_u32(va + 36u64) ?? 0u32
+        args: rd_u64(va + 40u64) ?? 0u64
+        extra: rd_u32(va + 48u64) ?? 0u32
+        trailing: rd_u32(va + 52u64) ?? 0u32
+    }
+}
+
+priv fn wr_gesture_info_rec(va: u64, g: GestureInfoRec) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(va, g.size)
+    let _ = wr_u32(va + 4u64, g.flags)
+    let _ = wr_u32(va + 8u64, g.id)
+    let _ = wr_u32(va + 12u64, g.reserved)
+    let _ = wr_u64(va + 16u64, g.target)
+    let _ = wr_u16(va + 24u64, i16_to_u16(g.loc_x))
+    let _ = wr_u16(va + 26u64, i16_to_u16(g.loc_y))
+    let _ = wr_u32(va + 28u64, g.instance)
+    let _ = wr_u32(va + 32u64, g.sequence)
+    let _ = wr_u32(va + 36u64, g.padding)
+    let _ = wr_u64(va + 40u64, g.args)
+    let _ = wr_u32(va + 48u64, g.extra)
+    let _ = wr_u32(va + 52u64, g.trailing)
+}
+
+priv fn alloc_packet_handle(mut ts: TouchState) -> u64 {
+    let h = ts.next_packet_handle
+    ts.next_packet_handle = wrap_add_u64(h, 4u64)
+    if ts.next_packet_handle == 0u64 { ts.next_packet_handle = LEGACY_PACKET_BASE }
+    h
+}
+
+priv fn read_packet(state: User32DState, handle: u64) -> Result<LegacyPacket, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let tid = current_tid()
+    let .Some(pv) = state.touch.packets.get_cloned(handle) else {
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    if pv.tid != tid { return .Err(ERR_ACCESS_DENIED) }
+    .Ok(move pv)
+}
+
+priv fn close_packet(
+    mut state: User32DState,
+    handle: u64,
+    msg: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let tid = current_tid()
+    let .Some(pv) = state.touch.packets.get_cloned(handle) else {
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    if !packet_matches(pv, msg) { return .Err(ERR_INVALID_HANDLE) }
+    if pv.tid != tid { return .Err(ERR_ACCESS_DENIED) }
+    let _ = state.touch.packets.remove(handle)
+    .Ok(())
+}
+
+pub fn api_get_touch_input_info(
+    state: User32DState,
+    handle: u64,
+    count: u32,
+    output_va: u64,
+    size: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if count == 0u32 || size.to_u64() != TOUCH_INPUT_SIZE || output_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let pkt = LegacyPacket { hwnd: 0u64, tid: 0u32, is_touch: false, touches: [], gesture: GestureInfoRec {}, extra: [] }
+    match read_packet(state, handle) {
+        .Ok(p) => pkt = move p
+        .Err(code) => return fail_bool(code)
+    }
+    if !pkt.is_touch { return fail_bool(ERR_INVALID_HANDLE) }
+    let n = if (count.to_u64()) < pkt.touches.len() { count.to_u64() } else { pkt.touches.len() }
+    let .Some(bytes) = checked_mul64(n, TOUCH_INPUT_SIZE) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(output_va, bytes, true) { return fail_bool(ERR_NOACCESS) }
+    for i in 0u64..n {
+        wr_touch_input_rec(output_va + (i * TOUCH_INPUT_SIZE), pkt.touches[i])
+    }
+    WIN32_TRUE
+}
+
+pub fn api_close_touch_input_handle(
+    mut state: User32DState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match close_packet(mut state, handle, WM_TOUCH) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}
+
+pub fn api_get_gesture_info(
+    state: User32DState,
+    handle: u64,
+    output_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if output_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(output_va, 4u64, false) { return fail_bool(ERR_NOACCESS) }
+    if (rd_u32(output_va) ?? 0u32).to_u64() != GESTURE_INFO_SIZE {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !guest_valid(output_va, GESTURE_INFO_SIZE, true) { return fail_bool(ERR_NOACCESS) }
+    let pkt = LegacyPacket { hwnd: 0u64, tid: 0u32, is_touch: false, touches: [], gesture: GestureInfoRec {}, extra: [] }
+    match read_packet(state, handle) {
+        .Ok(p) => pkt = move p
+        .Err(code) => return fail_bool(code)
+    }
+    if pkt.is_touch { return fail_bool(ERR_INVALID_HANDLE) }
+    wr_gesture_info_rec(output_va, pkt.gesture)
+    WIN32_TRUE
+}
+
+pub fn api_get_gesture_extra_args(
+    state: User32DState,
+    handle: u64,
+    count: u32,
+    args_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let pkt = LegacyPacket { hwnd: 0u64, tid: 0u32, is_touch: false, touches: [], gesture: GestureInfoRec {}, extra: [] }
+    match read_packet(state, handle) {
+        .Ok(p) => pkt = move p
+        .Err(code) => return fail_bool(code)
+    }
+    if pkt.is_touch { return fail_bool(ERR_INVALID_HANDLE) }
+    if pkt.extra.is_empty() && pkt.gesture.extra == 0u32 {
+        return if count == 0u32 { WIN32_TRUE } else { fail_bool(ERR_NO_DATA) }
+    }
+    if args_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if count.to_u64() < pkt.extra.len() { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    if !guest_valid(args_va, pkt.extra.len(), true) || !wr_bytes(args_va, pkt.extra.view_of()) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    WIN32_TRUE
+}
+
+pub fn api_close_gesture_info_handle(
+    mut state: User32DState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match close_packet(mut state, handle, WM_GESTURE) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}
+
+priv fn validate_same_thread_window(hwnd: u64) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if hwnd == 0u64 || hwnd == User32DHost.desktop_hwnd() {
+        return .Err(ERR_ACCESS_DENIED)
+    }
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return .Err(ERR_ACCESS_DENIED)
+    }
+    let tid = current_tid()
+    if w.destroying || w.tid != tid { return .Err(ERR_ACCESS_DENIED) }
+    .Ok((hwnd, tid))
+}
+
+priv fn retract_packet(mut state: User32DState, tid: u32, handle: u64, msg: u32) {
+    if state.touch.packets.get_cloned(handle) is .Some(p) {
+        if packet_matches(p, msg) && p.tid == tid {
+            let _ = state.touch.packets.remove(handle)
+        }
+    }
+}
+
+/// Ordinal `#1502` (`SendTouchFrame`, `-noname`).
+pub fn ord_send_touch_frame(
+    mut state: User32DState,
+    hwnd: u64,
+    count: u32,
+    inputs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let tid = 0u32
+    match validate_same_thread_window(hwnd) {
+        .Ok((_, t)) => tid = t
+        .Err(code) => return fail_bool(code)
+    }
+    let byte_len64 = count.to_u64() * TOUCH_INPUT_SIZE
+    if count == 0u32 || byte_len64 > std.u32.MAX.to_u64() || inputs_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if checked_add64(inputs_va, byte_len64).is_none() || !guest_valid(inputs_va, byte_len64, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if count.to_u64() > MAX_TOUCH_FRAME_INPUTS {
+        return fail_bool(ERR_OUTOFMEMORY)
+    }
+    let samples: Vec<TouchInputRec> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        samples.push(rd_touch_input_rec(inputs_va + (i * TOUCH_INPUT_SIZE)))
+    }
+    if state.touch.packets.len() >= MAX_LEGACY_PACKETS {
+        return fail_bool(ERR_NO_MORE_USER_HANDLES)
+    }
+    let h = alloc_packet_handle(mut state.touch)
+    state.touch.packets.insert(h, LegacyPacket {
+        hwnd, tid, is_touch: true, touches: move samples, gesture: GestureInfoRec {}, extra: [],
+    })
+    if User32DHost.send_message_timeout(hwnd, WM_TOUCH, count.to_u64(), h, 0u32, INFINITE_MS).is_none() {
+        retract_packet(mut state, tid, h, WM_TOUCH)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// Ordinal `#2506` (`SendGesture`, `-noname`).
+pub fn ord_send_gesture(
+    mut state: User32DState,
+    hwnd: u64,
+    gesture_info_va: u64,
+    extra_args_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let tid = 0u32
+    match validate_same_thread_window(hwnd) {
+        .Ok((_, t)) => tid = t
+        .Err(code) => return fail_bool(code)
+    }
+    if gesture_info_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if checked_add64(gesture_info_va, GESTURE_INFO_SIZE).is_none()
+        || !guest_valid(gesture_info_va, GESTURE_INFO_SIZE, false)
+    {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let info = rd_gesture_info_rec(gesture_info_va)
+    if info.target != hwnd
+        || info.id == 0u32
+        || info.id > GESTURE_MAX_ID
+        || (info.flags & (GESTURE_ALLOWED_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32
+        || ((info.extra == 0u32) != (extra_args_va == 0u64))
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if (info.extra.to_u64() + GESTURE_ALLOC_OVERHEAD.to_u64()) > std.u32.MAX.to_u64() {
+        return fail_bool(ERR_OUTOFMEMORY)
+    }
+    let extra: Vec<u8> = []
+    if info.extra != 0u32 {
+        let elen = info.extra.to_u64()
+        if checked_add64(extra_args_va, elen).is_none() || !guest_valid(extra_args_va, elen, false) {
+            return fail_bool(ERR_NOACCESS)
+        }
+        if elen > MAX_GESTURE_EXTRA_BYTES { return fail_bool(ERR_OUTOFMEMORY) }
+        let .Some(buf) = rd_bytes(extra_args_va, elen) else { return fail_bool(ERR_NOACCESS) }
+        extra = move buf
+    }
+    if state.touch.packets.len() >= MAX_LEGACY_PACKETS {
+        return fail_bool(ERR_NO_MORE_USER_HANDLES)
+    }
+    let h = alloc_packet_handle(mut state.touch)
+    state.touch.packets.insert(h, LegacyPacket {
+        hwnd, tid, is_touch: false, touches: [], gesture: info, extra: move extra,
+    })
+    if User32DHost.send_message_timeout(hwnd, WM_GESTURE, info.id.to_u64(), h, 0u32, INFINITE_MS).is_none() {
+        retract_packet(mut state, tid, h, WM_GESTURE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic pointer & touch injection
+// ---------------------------------------------------------------------------
+
+priv fn cursor_in_use(devices: Map<u64, InjectDevice>, base: u32) -> bool {
+    for id in devices.keys_view() {
+        if devices.get_view(id) is .Some(d) && d.cursor == base { return true }
+    }
+    false
+}
+
+priv fn create_inject_device(
+    mut state: User32DState,
+    kind: u32,
+    count: u32,
+    mode: u32,
+    synthetic: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if (kind != PT_TOUCH && kind != PT_PEN)
+        || mode < 1u32 || mode > 3u32
+        || count < 1u32 || count.to_u64() > MAX_INJECT_CONTACTS
+        || (kind == PT_PEN && count != 1u32)
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if mode == 2u32 { return .Err(ERR_NOT_SUPPORTED) }
+    if !User32DHost.on_interactive_station() { return .Err(ERR_ACCESS_DENIED) }
+    let id = 0u64
+    if synthetic {
+        if state.touch.devices.len() >= MAX_INJECT_DEVICES {
+            return .Err(ERR_NOT_ENOUGH_MEMORY)
+        }
+        id = state.touch.next_device
+        state.touch.next_device = wrap_add_u64(id, 4u64)
+        if state.touch.next_device == 0u64 { state.touch.next_device = SYNTH_PTR_DEV_BASE }
+    }
+    let cursor = 0u32
+    let revision = 1u64
+    let change = 0u64
+    if state.touch.devices.get_view(id) is .Some(old) {
+        if !old.active.is_empty() { return .Err(ERR_BUSY) }
+        cursor = old.cursor
+        revision = wrap_add_u64(old.revision, 1u64)
+        if old.limit != count.to_u64() { change = PDC_MAPPING_CHANGE }
+    } else {
+        let found = for i in 0u64..=MAX_INJECT_DEVICES {
+            let base = 2u32 + (i * MAX_INJECT_CONTACTS).to_u32()
+            if !cursor_in_use(state.touch.devices, base) {
+                cursor = base
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+        change = PDC_ARRIVAL
+    }
+    state.touch.devices.insert(id, InjectDevice {
+        kind
+        feedback_mode: mode
+        limit: count.to_u64()
+        cursor
+        revision
+        clock: .System
+        active: Map.new()
+    })
+    if change != 0u64 {
+        touch_devices_changed(mut state, source_handle_for(id), change)
+    }
+    .Ok(id)
+}
+
+pub fn api_initialize_touch_injection(
+    mut state: User32DState,
+    count: u32,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match create_inject_device(mut state, PT_TOUCH, count, mode, false) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}
+
+pub fn api_create_synthetic_pointer_device(
+    mut state: User32DState,
+    kind: u32,
+    count: u32,
+    mode: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match create_inject_device(mut state, kind, count, mode, true) {
+        .Ok(h) => h
+        .Err(code) => {
+            set_last_error(code)
+            0u64
+        }
+    }
+}
+
+pub fn api_destroy_synthetic_pointer_device(
+    mut state: User32DState,
+    device: u64,
+) needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if device != 0u64 {
+        if state.touch.devices.remove(device) is .Some(removed) {
+            touch_devices_range(mut state, device, !removed.active.is_empty(), false)
+            touch_devices_changed(mut state, device, PDC_REMOVAL)
+            User32DHost.on_pointer_device_removed(device)
+            return
+        }
+        if remove_generic_hid_device(mut state.generic_hid, device) {
+            return
+        }
+        if User32DHost.remove_ext_input_device(device) {
+            return
+        }
+    }
+    set_last_error(ERR_INVALID_HANDLE)
+}
+
+priv fn stamp_frame(first: PointerInfo, dev: InjectDevice) -> Result<(InjectClock, u32, u64), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let qpc = qpc_now()
+    let now = tick_ms()
+    let has_prev = !dev.active.is_empty()
+    let prev = dev.clock
+    let clk: InjectClock = .System
+    let out_time = now
+    let out_qpc = qpc
+    if first.time == 0u32 && first.performance == 0u64 {
+        clk = .System
+        out_time = now
+        out_qpc = qpc
+    } else if first.performance == 0u64 {
+        let t = first.time
+        if wrap_sub_u32(now, t).cast_signed() < 0i32 { return .Err(ERR_INVALID_PARAMETER) }
+        if has_prev {
+            if prev is .Milliseconds(old) {
+                if t == old { return .Err(ERR_NOT_READY) }
+                if wrap_sub_u32(t, old).cast_signed() < 0i32 { return .Err(ERR_INVALID_PARAMETER) }
+            }
+        }
+        let diff = wrap_sub_u32(now, t).to_u64()
+        clk = .Milliseconds(t)
+        out_time = t
+        out_qpc = sat_sub_u64(qpc, diff * 10_000u64)
+    } else if first.time == 0u32 {
+        let tick = first.performance
+        if tick > qpc { return .Err(ERR_INVALID_PARAMETER) }
+        if has_prev {
+            if prev is .Performance(old) {
+                if tick < old { return .Err(ERR_INVALID_PARAMETER) }
+                if (tick - old) < 1000u64 { return .Err(ERR_NOT_READY) }
+            }
+        }
+        let ms = (qpc - tick) / 10_000u64
+        clk = .Performance(tick)
+        out_time = wrap_sub_u32(now, low_u32(ms))
+        out_qpc = tick
+    } else {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if has_prev && clock_kind(prev) != clock_kind(clk) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    .Ok((clk, out_time, out_qpc))
+}
+
+priv fn capture_inject_samples(
+    dev_id: u64,
+    dev: InjectDevice,
+    count: u64,
+    raw_va: u64,
+    screen: WinRect,
+) -> Result<Vec<PointerContact>, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if count == 0u64 || count > dev.limit || raw_va == 0u64 {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let stride = if dev_id == 0u64 { POINTER_TOUCH_INFO_SIZE } else { SYNTHETIC_STRIDE }
+    let .Some(bytes) = checked_mul64(count, stride) else { return .Err(ERR_INVALID_PARAMETER) }
+    if !guest_valid(raw_va, bytes, false) { return .Err(ERR_NOACCESS) }
+    let ox = if dev_id != 0u64 { screen.left } else { 0i32 }
+    let oy = if dev_id != 0u64 { screen.top } else { 0i32 }
+    let samples: Vec<PointerContact> = Vec.with_capacity(count)
+    let seen: Set<u32> = Set.new()
+    for i in 0u64..count {
+        let ptr = raw_va + (i * stride)
+        if dev_id != 0u64 {
+            if (rd_u32(ptr) ?? 0u32) != dev.kind { return .Err(ERR_INVALID_PARAMETER) }
+            ptr += 8u64
+        }
+        let contact: PointerContact = if dev.kind == PT_TOUCH {
+            let t = rd_pointer_touch_info(ptr)
+            if t.flags != 0u32
+                || (t.mask & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32
+                || ((t.mask & 2u32) != 0u32 && t.orientation > 359u32)
+                || ((t.mask & 4u32) != 0u32 && t.pressure > 1024u32)
+            {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            let area = WinRect {}
+            if (t.mask & 1u32) != 0u32 {
+                if t.area.right <= t.area.left || t.area.bottom <= t.area.top {
+                    return .Err(ERR_INVALID_PARAMETER)
+                }
+                let .Some(al) = checked_add_i32(t.area.left, ox) else { return .Err(ERR_INVALID_PARAMETER) }
+                let .Some(at) = checked_add_i32(t.area.top, oy) else { return .Err(ERR_INVALID_PARAMETER) }
+                let .Some(ar) = checked_add_i32(t.area.right, ox) else { return .Err(ERR_INVALID_PARAMETER) }
+                let .Some(ab) = checked_add_i32(t.area.bottom, oy) else { return .Err(ERR_INVALID_PARAMETER) }
+                area = WinRect { left: al, top: at, right: ar, bottom: ab }
+            }
+            .Touch(PointerTouchInfo {
+                pointer: t.pointer
+                flags: t.flags
+                mask: t.mask
+                area
+                raw: area
+                orientation: if (t.mask & 2u32) == 0u32 { 90u32 } else { t.orientation }
+                pressure: if (t.mask & 4u32) == 0u32 { 512u32 } else { t.pressure }
+            })
+        } else {
+            let pen = rd_pointer_pen_info(ptr)
+            if (pen.flags & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32
+                || (pen.mask & (15u32 ^ 0xFFFF_FFFFu32)) != 0u32
+                || ((pen.mask & 1u32) != 0u32 && pen.pressure > 1024u32)
+                || ((pen.mask & 2u32) != 0u32 && pen.rotation > 359u32)
+                || ((pen.mask & 4u32) != 0u32 && (pen.x_tilt < -90i32 || pen.x_tilt > 90i32))
+                || ((pen.mask & 8u32) != 0u32 && (pen.y_tilt < -90i32 || pen.y_tilt > 90i32))
+            {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            .Pen(PointerPenInfo {
+                pointer: pen.pointer
+                flags: pen.flags
+                mask: pen.mask
+                pressure: if (pen.mask & 1u32) == 0u32 { 0u32 } else { pen.pressure }
+                rotation: if (pen.mask & 2u32) == 0u32 { 0u32 } else { pen.rotation }
+                x_tilt: if (pen.mask & 4u32) == 0u32 { 0i32 } else { pen.x_tilt }
+                y_tilt: if (pen.mask & 8u32) == 0u32 { 0i32 } else { pen.y_tilt }
+            })
+        }
+        let p = contact.info()
+        let .Some(px) = checked_add_i32(p.pixel.x, ox) else { return .Err(ERR_INVALID_PARAMETER) }
+        let .Some(py) = checked_add_i32(p.pixel.y, oy) else { return .Err(ERR_INVALID_PARAMETER) }
+        p.pixel = WinPoint { x: px, y: py }
+        if p.kind != dev.kind || !screen.contains(px, py) || !seen.insert(p.id) {
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        samples.push(contact.with_info(p))
+    }
+    for k in dev.active.keys_view() {
+        if !seen.contains(k) { return .Err(ERR_INVALID_PARAMETER) }
+    }
+    .Ok(move samples)
+}
+
+priv fn validate_transition(has_old: bool, old_flags: u32, flags: u32) -> bool {
+    let permitted = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON
+        | 0x20u32 | POINTER_FLAG_CONFIDENCE | POINTER_FLAG_CANCELED
+        | POINTER_FLAG_DOWN | POINTER_FLAG_UPDATE | POINTER_FLAG_UP
+    if (flags & (permitted ^ 0xFFFF_FFFFu32)) != 0u32 { return false }
+    let cd = POINTER_FLAG_CANCELED | POINTER_FLAG_DOWN
+    if (flags & cd) == cd { return false }
+    let was_down = has_old && (old_flags & POINTER_FLAG_INCONTACT) != 0u32
+    let in_range = (flags & POINTER_FLAG_INRANGE) != 0u32
+    let down = (flags & POINTER_FLAG_INCONTACT) != 0u32
+    match flags & (POINTER_FLAG_DOWN | POINTER_FLAG_UPDATE | POINTER_FLAG_UP) {
+        POINTER_FLAG_DOWN => !was_down && in_range && down
+        POINTER_FLAG_UPDATE => {
+            if (flags & POINTER_FLAG_CANCELED) != 0u32 {
+                has_old
+            } else {
+                (has_old || in_range) && was_down == down && (!down || in_range)
+            }
+        }
+        POINTER_FLAG_UP => was_down && !down
+        _ => false
+    }
+}
+
+priv fn alloc_pointer_id(mut ts: TouchState, mut used: Set<u32>) -> Result<u32, u32> {
+    for _ in 0u32..POINTER_ID_SPACE {
+        let cur = ts.next_pointer_id
+        ts.next_pointer_id = wrap_add_u32(cur, 1u32)
+        let id = (cur % POINTER_ID_SPACE) + 2u32
+        if used.insert(id) { return .Ok(id) }
+    }
+    .Err(ERR_NOT_ENOUGH_MEMORY)
+}
+
+priv fn pointer_win_msg(p: PointerInfo, msg: u32) -> WinMsg {
+    WinMsg {
+        hwnd: p.target
+        message: msg
+        wparam: (p.id | (p.flags << 16u32)).to_u64()
+        lparam: make_long_u64(p.pixel.x, p.pixel.y)
+        time: p.time
+        pt: p.pixel
+    }
+}
+
+priv fn make_gesture_packet(hwnd: u64, tid: u32, p: PointerInfo, id: u32, flags: u32) -> LegacyPacket {
+    LegacyPacket {
+        hwnd
+        tid
+        is_touch: false
+        touches: []
+        gesture: GestureInfoRec {
+            size: GESTURE_INFO_SIZE.to_u32()
+            flags
+            id
+            reserved: 0u32
+            target: p.target
+            loc_x: p.pixel.x.to_i16()
+            loc_y: p.pixel.y.to_i16()
+            instance: p.id
+            sequence: p.id
+            padding: 0u32
+            args: 0u64
+            extra: 0u32
+            trailing: 0u32
+        }
+        extra: []
+    }
+}
+
+priv fn prepare_legacy_for_target(
+    state: User32DState,
+    hwnd: u64,
+    tid: u32,
+    contacts: [PointerContact],
+    automatic: bool,
+) -> Option<(Vec<WinMsg>, Vec<LegacyPacket>)> needs { User32DHost } {
+    if contacts.is_empty() { return .None }
+    let first = contacts[0u64].info()
+    if first.kind != PT_TOUCH { return .None }
+    if touch_config_flags(state, hwnd) is .Some(tflags) {
+        let recs: Vec<TouchInputRec> = []
+        for c in contacts {
+            if c is .Touch(t) {
+                let p = t.pointer
+                if (p.flags & (POINTER_FLAG_INCONTACT | POINTER_FLAG_UP)) == 0u32 { continue }
+                let ev = match p.flags & (POINTER_FLAG_DOWN | POINTER_FLAG_UP) {
+                    POINTER_FLAG_DOWN => 2u32
+                    POINTER_FLAG_UP => 4u32
+                    _ => 1u32
+                }
+                if (p.flags & POINTER_FLAG_INRANGE) != 0u32 { ev |= 8u32 }
+                if (p.flags & POINTER_FLAG_PRIMARY) != 0u32 { ev |= 0x10u32 }
+                if (tflags & 1u32) != 0u32 { ev |= 0x20u32 }
+                let has_area = (t.mask & 1u32) != 0u32
+                let mask = (if automatic { 1u32 } else { 0u32 }) | (if has_area { 4u32 } else { 0u32 })
+                recs.push(TouchInputRec {
+                    x: sat_mul_i32(p.pixel.x, 100i32)
+                    y: sat_mul_i32(p.pixel.y, 100i32)
+                    source: p.source
+                    id: p.id
+                    flags: ev
+                    mask
+                    time: p.time
+                    extra: 0u64
+                    width: if has_area { sat_mul_u32(abs_diff_i32(t.area.right, t.area.left), 100u32) } else { 0u32 }
+                    height: if has_area { sat_mul_u32(abs_diff_i32(t.area.bottom, t.area.top), 100u32) } else { 0u32 }
+                })
+            }
+        }
+        let msgs: Vec<WinMsg> = []
+        let pkts: Vec<LegacyPacket> = []
+        if !recs.is_empty() {
+            msgs.push(WinMsg { hwnd, message: WM_TOUCH, wparam: recs.len(), lparam: 0u64, time: first.time, pt: first.pixel })
+            pkts.push(LegacyPacket { hwnd, tid, is_touch: true, touches: move recs, gesture: GestureInfoRec {}, extra: [] })
+        }
+        return .Some((move msgs, move pkts))
+    }
+    if contacts.len() != 1u64 || (touch_pan_flags(state, hwnd) & 6u32) == 0u32 {
+        return .None
+    }
+    let msgs: Vec<WinMsg> = []
+    let pkts: Vec<LegacyPacket> = []
+    let gm = WinMsg { hwnd, message: WM_GESTURE, wparam: 0u64, lparam: 0u64, time: first.time, pt: first.pixel }
+    if (first.flags & POINTER_FLAG_DOWN) != 0u32 {
+        msgs.push(gm)
+        pkts.push(make_gesture_packet(hwnd, tid, first, 1u32, 1u32))
+        msgs.push(gm)
+        pkts.push(make_gesture_packet(hwnd, tid, first, 4u32, 1u32))
+    } else if (first.flags & (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)) != 0u32 {
+        msgs.push(gm)
+        pkts.push(make_gesture_packet(hwnd, tid, first, 4u32, 4u32))
+        msgs.push(gm)
+        pkts.push(make_gesture_packet(hwnd, tid, first, 2u32, 4u32))
+    } else if (first.flags & POINTER_FLAG_INCONTACT) != 0u32 {
+        msgs.push(gm)
+        pkts.push(make_gesture_packet(hwnd, tid, first, 4u32, 0u32))
+    }
+    .Some((move msgs, move pkts))
+}
+
+priv struct TargetBatch {
+    pub hwnd: u64
+    pub tid: u32
+    pub contacts: Vec<PointerContact>
+    pub down_ids: Vec<u32>
+}
+
+priv fn inject_frame(
+    mut state: User32DState,
+    dev_id: u64,
+    raw_va: u64,
+    count: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if injection_blocked(state) || !User32DHost.on_interactive_station() {
+        return .Err(ERR_ACCESS_DENIED)
+    }
+    let .Some(dev) = state.touch.devices.get_cloned(dev_id) else {
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let used: Set<u32> = Set.new()
+    for did in state.touch.devices.keys_view() {
+        if state.touch.devices.get_view(did) is .Some(d) {
+            for cid in d.active.keys_view() {
+                if d.active.lookup(cid) is .Some(ac) { let _ = used.insert(ac.contact.info().id) }
+            }
+        }
+    }
+    let display_epoch = state.touch.display_epoch
+    let .Some(screen) = User32DHost.virtual_screen() else { return .Err(ERR_NOT_SUPPORTED) }
+    let samples: Vec<PointerContact> = []
+    match capture_inject_samples(dev_id, dev, count, raw_va, screen) {
+        .Ok(s) => samples = move s
+        .Err(code) => return .Err(code)
+    }
+    let clk: InjectClock = .System
+    let time = 0u32
+    let perf = 0u64
+    match stamp_frame(samples[0u64].info(), dev) {
+        .Ok((c, t, q)) => { clk = c; time = t; perf = q }
+        .Err(code) => return .Err(code)
+    }
+    let cancel = false
+    for s in samples {
+        let p = s.info()
+        let has_old = false
+        let old_flags = 0u32
+        let old_raw = WinPoint {}
+        if dev.active.lookup(p.id) is .Some(ac) {
+            has_old = true
+            old_flags = ac.contact.info().flags
+            old_raw = ac.contact.info().raw_pixel
+        }
+        if !validate_transition(has_old, old_flags, p.flags) {
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        if dev.kind == PT_TOUCH && (p.flags & POINTER_FLAG_UP) != 0u32 && has_old
+            && (old_raw.x != p.pixel.x || old_raw.y != p.pixel.y)
+        {
+            cancel = true
+        }
+    }
+    if cancel {
+        let ckeys: Vec<u32> = []
+        for k in dev.active.keys_view() { ckeys.push(k) }
+        ckeys.sort()
+        let cs: Vec<PointerContact> = Vec.with_capacity(ckeys.len())
+        for k in ckeys {
+            if dev.active.lookup(k) is .Some(ac) {
+                let p = ac.contact.info()
+                p.id = k
+                p.flags = POINTER_FLAG_CANCELED | (if (p.flags & POINTER_FLAG_INCONTACT) != 0u32 { POINTER_FLAG_UP } else { POINTER_FLAG_UPDATE })
+                cs.push(ac.contact.with_info(p))
+            }
+        }
+        samples = move cs
+    }
+    let frame_num = pointer_next_frame(mut state.pointer)
+    let start_qpc = qpc_now()
+    let primary = dev.active.is_empty()
+    let dpi = User32DHost.system_dpi()
+    let next_active: Map<u32, ActiveContact> = Map.new()
+    let prep_contacts: Vec<PointerContact> = Vec.with_capacity(samples.len())
+    let prep_downs: Vec<u32> = Vec.with_capacity(samples.len())
+    let shift_down = User32DHost.async_key_down(0x10u8) || User32DHost.async_key_down(0xA0u8) || User32DHost.async_key_down(0xA1u8)
+    let ctrl_down = User32DHost.async_key_down(0x11u8) || User32DHost.async_key_down(0xA2u8) || User32DHost.async_key_down(0xA3u8)
+    let keys_mask = (if shift_down { 4u32 } else { 0u32 }) | (if ctrl_down { 8u32 } else { 0u32 })
+    for s in samples {
+        let p = s.info()
+        if !cancel { p.raw_pixel = p.pixel }
+        let req_id = p.id
+        let old_opt = dev.active.lookup(req_id)
+        if old_opt is .Some(ac) {
+            let op = ac.contact.info()
+            if op.raw_pixel.x == p.raw_pixel.x && op.raw_pixel.y == p.raw_pixel.y {
+                p.pixel = op.pixel
+            }
+            p.target = op.target
+            p.id = op.id
+            p.flags |= op.flags & POINTER_FLAG_PRIMARY
+        } else {
+            let tgt = match User32DHost.pointer_redirect_target(dev.kind) {
+                .Some(h) => h
+                .None => User32DHost.window_from_point(p.pixel)
+            }
+            if !User32DHost.window_exists(tgt) { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+            p.target = tgt
+            match alloc_pointer_id(mut state.touch, mut used) {
+                .Ok(nid) => p.id = nid
+                .Err(code) => return .Err(code)
+            }
+            if s is .Touch(t) && (p.flags & POINTER_FLAG_DOWN) != 0u32 {
+                if proximity_adjust(state, t, p.id, tgt) is .Some(hit) {
+                    p.pixel = hit
+                }
+            }
+            p.flags |= POINTER_FLAG_NEW
+            if primary {
+                p.flags |= POINTER_FLAG_PRIMARY
+                primary = false
+            }
+        }
+        if (p.flags & POINTER_FLAG_INCONTACT) != 0u32 { p.flags |= POINTER_FLAG_FIRSTBUTTON }
+        p.flags |= POINTER_FLAG_CONFIDENCE
+        p.source = source_handle_for(dev_id)
+        p.frame = frame_num
+        p.time = time
+        p.performance = perf
+        p.history = 1u32
+        p.metric = WinPoint { x: himetric(p.pixel.x.to_i64() - screen.left.to_i64(), dpi), y: himetric(p.pixel.y.to_i64() - screen.top.to_i64(), dpi) }
+        p.raw_metric = WinPoint { x: himetric(p.raw_pixel.x.to_i64() - screen.left.to_i64(), dpi), y: himetric(p.raw_pixel.y.to_i64() - screen.top.to_i64(), dpi) }
+        p.input = 0i32
+        p.keys = keys_mask
+        p.change = match p.flags & (POINTER_FLAG_DOWN | POINTER_FLAG_UP) {
+            POINTER_FLAG_DOWN => 1u32
+            POINTER_FLAG_UP => 2u32
+            _ => 0u32
+        }
+        p.padding = 0u32
+        let updated_c = s.with_info(p)
+        let down_id = if (p.flags & POINTER_FLAG_DOWN) != 0u32 {
+            frame_num
+        } else if old_opt is .Some(ac) {
+            ac.down_frame_id
+        } else {
+            0u32
+        }
+        if (p.flags & (POINTER_FLAG_INRANGE | POINTER_FLAG_CANCELED)) == POINTER_FLAG_INRANGE {
+            let nd = if (p.flags & POINTER_FLAG_UP) != 0u32 { 0u32 } else { down_id }
+            next_active.insert(req_id, ActiveContact { contact: updated_c.clone(), down_frame_id: nd })
+        }
+        prep_contacts.push(updated_c)
+        prep_downs.push(down_id)
+    }
+    // Group by target HWND.
+    let target_order: Vec<u64> = []
+    for c in prep_contacts {
+        let th = c.info().target
+        if !target_order.contains(th) { target_order.push(th) }
+    }
+    let caller = current_tid()
+    let batches: Vec<TargetBatch> = []
+    for th in target_order {
+        let .Some(w) = User32DHost.window_info(th) else { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+        if w.destroying { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+        if !User32DHost.same_desktop(caller, w.tid) { return .Err(ERR_ACCESS_DENIED) }
+        if !User32DHost.window_has_queue(w.tid) { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+        let cs: Vec<PointerContact> = []
+        let ds: Vec<u32> = []
+        for i in 0u64..prep_contacts.len() {
+            if prep_contacts[i].info().target == th {
+                cs.push(prep_contacts[i].clone())
+                ds.push(prep_downs[i])
+            }
+        }
+        batches.push(TargetBatch { hwnd: th, tid: w.tid, contacts: move cs, down_ids: move ds })
+    }
+    // Revalidate device revision and display epoch after hit-testing callbacks.
+    let .Some(cur_dev) = state.touch.devices.get_view(dev_id) else { return .Err(ERR_INVALID_HANDLE) }
+    if cur_dev.revision != dev.revision || state.touch.display_epoch != display_epoch {
+        return .Err(ERR_BUSY)
+    }
+    let automatic = clk is .System
+    let batch_msgs: Vec<Vec<WinMsg>> = []
+    let batch_pkts: Vec<Vec<LegacyPacket>> = []
+    let total_pkts = 0u64
+    for b in batches {
+        if prepare_legacy_for_target(state, b.hwnd, b.tid, b.contacts.view_of(), automatic) is .Some((ms, ps)) {
+            total_pkts += ps.len()
+            batch_msgs.push(move ms)
+            batch_pkts.push(move ps)
+        } else {
+            let ms: Vec<WinMsg> = []
+            for c in b.contacts {
+                let p = c.info()
+                if (p.flags & POINTER_FLAG_NEW) != 0u32 { ms.push(pointer_win_msg(p, WM_POINTERENTER)) }
+                let ev = match p.flags & (POINTER_FLAG_DOWN | POINTER_FLAG_UP) {
+                    POINTER_FLAG_DOWN => WM_POINTERDOWN
+                    POINTER_FLAG_UP => WM_POINTERUP
+                    _ => WM_POINTERUPDATE
+                }
+                ms.push(pointer_win_msg(p, ev))
+                if (p.flags & (POINTER_FLAG_INRANGE | POINTER_FLAG_CANCELED)) != POINTER_FLAG_INRANGE {
+                    ms.push(pointer_win_msg(p, WM_POINTERLEAVE))
+                }
+            }
+            batch_msgs.push(move ms)
+            batch_pkts.push([])
+        }
+    }
+    if (state.touch.packets.len() + total_pkts) > MAX_LEGACY_PACKETS {
+        return .Err(ERR_NOT_ENOUGH_QUOTA)
+    }
+    // Commit device state and range notification.
+    let was_in = !dev.active.is_empty()
+    let is_in = !next_active.is_empty()
+    if state.touch.devices.remove(dev_id) is .Some(dmut) {
+        dmut.active = move next_active
+        dmut.clock = clk
+        dmut.revision = wrap_add_u64(dmut.revision, 1u64)
+        state.touch.devices.insert(dev_id, move dmut)
+    }
+    touch_devices_range(mut state, source_handle_for(dev_id), was_in, is_in)
+    let gen_qpc = qpc_now()
+    let delivered = false
+    for bi in 0u64..batches.len() {
+        let th = batches[bi].hwnd
+        let ttid = batches[bi].tid
+        let msgs = batch_msgs[bi]
+        let pkts = batch_pkts[bi]
+        let allocated_handles: Vec<(u64, u32)> = []
+        let updated_msgs: Vec<WinMsg> = Vec.with_capacity(msgs.len())
+        if !pkts.is_empty() {
+            for pi in 0u64..pkts.len() {
+                let h = alloc_packet_handle(mut state.touch)
+                let pm = msgs[pi]
+                allocated_handles.push((h, pm.message))
+                state.touch.packets.insert(h, pkts[pi].clone())
+                updated_msgs.push(WinMsg { hwnd: pm.hwnd, message: pm.message, wparam: pm.wparam, lparam: h, time: pm.time, pt: pm.pt })
+            }
+        } else {
+            for pm in msgs { updated_msgs.push(pm) }
+        }
+        if updated_msgs.is_empty() { continue }
+        let ef: Vec<u32> = Vec.with_capacity(batches[bi].contacts.len())
+        for _ in 0u64..batches[bi].contacts.len() { ef.push(0u32) }
+        let fh = pointer_store_frame(mut state.pointer, PointerFrame {
+            target: th
+            contacts: batches[bi].contacts.clone()
+            extra_flags: move ef
+            down_frame_ids: batches[bi].down_ids.clone()
+            input_start_qpc: start_qpc
+            gen_msgs_qpc: gen_qpc
+            retrieve_qpc: 0u64
+        })
+        if User32DHost.post_pointer_frame(th, ttid, updated_msgs.view_of(), fh) {
+            delivered = true
+        } else {
+            let _ = state.pointer.frames.remove(fh)
+            for ah in allocated_handles {
+                let _ = state.touch.packets.remove(ah.0)
+            }
+        }
+    }
+    if delivered {
+        record_last_input(mut state, time)
+    }
+    if cancel { .Err(ERR_INVALID_PARAMETER) } else { .Ok(()) }
+}
+
+pub fn api_inject_touch_input(
+    mut state: User32DState,
+    count: u32,
+    samples_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match inject_frame(mut state, 0u64, samples_va, count.to_u64()) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}
+
+pub fn api_inject_synthetic_pointer_input(
+    mut state: User32DState,
+    device: u64,
+    samples_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if device == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    match inject_frame(mut state, device, samples_va, count.to_u64()) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}

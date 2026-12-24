@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/window/{hit,paint}.rs and
+// Wine 12.0-rc2 dlls/user32/{win,sysparams}.c,
+// dlls/win32u/{window,sysparams,defwnd,dce}.c, and server/window.c.
+// Copyright 1993, 1994, 1995, 1996, 2001, 2004, 2005, 2008 Alexandre Julliard,
+// 1995, 1996, 1997, 1999 Alex Korobka, 2019 Zhiyi Zhang, 2021, 2022 Jacek Caban
+// for CodeWeavers, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Window child hit-testing, per-monitor DPI point conversion (`#2715`/`#2716`),
+/// window shape regions, and per-window update/redraw regions.
+namespace win32_user32_d
+
+priv const CWP_SKIPINVISIBLE: u32 = 1u32
+priv const CWP_SKIPDISABLED: u32 = 2u32
+priv const CWP_SKIPTRANSPARENT: u32 = 4u32
+
+priv const RDW_INVALIDATE: u32 = 0x0001u32
+priv const RDW_INTERNALPAINT: u32 = 0x0002u32
+priv const RDW_ERASE: u32 = 0x0004u32
+priv const RDW_VALIDATE: u32 = 0x0008u32
+priv const RDW_NOINTERNALPAINT: u32 = 0x0010u32
+priv const RDW_NOERASE: u32 = 0x0020u32
+priv const RDW_NOCHILDREN: u32 = 0x0040u32
+priv const RDW_ALLCHILDREN: u32 = 0x0080u32
+priv const RDW_UPDATENOW: u32 = 0x0100u32
+priv const RDW_ERASENOW: u32 = 0x0200u32
+priv const RDW_FRAME: u32 = 0x0400u32
+priv const RDW_NOFRAME: u32 = 0x0800u32
+
+/// Per-HWND dirty/erase/frame/internal paint state (client coordinates).
+@derive(Eq, Show)
+pub struct WindowPaintState {
+    pub dirty: RegionRects
+    pub erase: bool
+    pub delayed_erase: bool
+    pub frame: bool
+    pub internal: bool
+    pub sessions: Vec<RegionRects>
+}
+
+pub fn WindowPaintState.new() -> WindowPaintState {
+    WindowPaintState {
+        dirty: RegionRects.empty()
+        erase: false
+        delayed_erase: false
+        frame: false
+        internal: false
+        sessions: []
+    }
+}
+
+priv fn paint_pending(p: WindowPaintState) -> bool {
+    p.internal || p.frame || !p.dirty.rects.is_empty()
+}
+
+priv fn take_paint(mut state: User32DState, hwnd: u64) -> WindowPaintState {
+    match state.paint_windows.remove(hwnd) {
+        .Some(p) => p
+        .None => WindowPaintState.new()
+    }
+}
+
+priv fn get_paint(state: User32DState, hwnd: u64) -> WindowPaintState {
+    match state.paint_windows.get_cloned(hwnd) {
+        .Some(p) => p
+        .None => WindowPaintState.new()
+    }
+}
+
+priv fn put_paint(mut state: User32DState, hwnd: u64, move p: WindowPaintState) {
+    if !paint_pending(p) && !p.erase && !p.delayed_erase && p.sessions.is_empty() {
+        let _ = state.paint_windows.remove(hwnd)
+    } else {
+        state.paint_windows.insert(hwnd, move p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hit testing & DPI point conversion
+// ---------------------------------------------------------------------------
+
+pub fn api_child_window_from_point_ex(
+    parent: u64,
+    packed_pt: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let pt = unpack_point_u64(packed_pt)
+    let desktop = parent == User32DHost.desktop_hwnd()
+    let bounds = if desktop {
+        let .Some(vs) = User32DHost.virtual_screen() else { return 0u64 }
+        vs
+    } else {
+        let .Some((cw, ch)) = User32DHost.client_size(parent) else {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            return 0u64
+        }
+        WinRect { left: 0i32, top: 0i32, right: cw, bottom: ch }
+    }
+    if !bounds.contains(pt.x, pt.y) { return 0u64 }
+    let children = if desktop { User32DHost.top_level_windows() } else { User32DHost.children_of(parent) }
+    for h in children {
+        let .Some(w) = User32DHost.window_info(h) else { continue }
+        if w.rect.contains(pt.x, pt.y)
+            && ((flags & CWP_SKIPINVISIBLE) == 0u32 || w.visible)
+            && ((flags & CWP_SKIPDISABLED) == 0u32 || w.enabled)
+            && ((flags & CWP_SKIPTRANSPARENT) == 0u32 || (w.exstyle & WS_EX_TRANSPARENT) == 0u32)
+        {
+            return h
+        }
+    }
+    parent
+}
+
+pub fn api_child_window_from_point(parent: u64, packed_pt: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    api_child_window_from_point_ex(parent, packed_pt, 0u32)
+}
+
+pub fn api_real_child_window_from_point(parent: u64, packed_pt: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    api_child_window_from_point_ex(parent, packed_pt, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+}
+
+pub fn api_window_from_physical_point(packed_pt: u64) -> u64 needs { User32DHost } {
+    User32DHost.window_from_point(unpack_point_u64(packed_pt))
+}
+
+priv fn window_logical_dpi(hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if User32DHost.dpi_for_window(hwnd) is .Some(d) { return d }
+    if !User32DHost.desktop_handle_allowed(hwnd) { return 0u32 }
+    if hwnd == User32DHost.desktop_hwnd() { return User32DHost.system_dpi() }
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u32
+    }
+    if w.override_dpi != 0u32 { return w.override_dpi }
+    match w.dpi_context & 0xFu32 {
+        0u32 => 96u32
+        1u32 => User32DHost.system_dpi()
+        _ => User32DHost.monitor_dpi_for_window(hwnd) ?? User32DHost.system_dpi()
+    }
+}
+
+priv fn window_monitor_dpi(hwnd: u64) -> u32 needs { User32DHost } {
+    User32DHost.monitor_dpi_for_window(hwnd) ?? User32DHost.system_dpi()
+}
+
+priv fn map_dpi_point(pt: WinPoint, target: u32, source: u32) -> Option<WinPoint> {
+    let .Some(nx) = mul_div_i32(pt.x, target, source) else { return .None }
+    let .Some(ny) = mul_div_i32(pt.y, target, source) else { return .None }
+    .Some(WinPoint { x: nx, y: ny })
+}
+
+priv fn check_point_buf(pt_va: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !guest_valid(pt_va, 8u64, write) {
+        set_last_error(ERR_NOACCESS)
+        return false
+    }
+    true
+}
+
+priv fn check_rect_buf(rc_va: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !guest_valid(rc_va, 16u64, write) {
+        set_last_error(ERR_NOACCESS)
+        return false
+    }
+    true
+}
+
+pub fn api_per_monitor_dpi_point(
+    hwnd: u64,
+    out_va: u64,
+    to_physical: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(rect) = User32DHost.window_rect_screen(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if !check_point_buf(out_va, false) || !check_point_buf(out_va, true) { return WIN32_FALSE }
+    let logical_dpi = window_logical_dpi(hwnd)
+    let monitor_dpi = window_monitor_dpi(hwnd)
+    let tctx = User32DHost.thread_dpi_context() ?? 0u32
+    let caller_dpi = match tctx & 0xFu32 {
+        0u32 => 96u32
+        1u32 => User32DHost.system_dpi()
+        _ => monitor_dpi
+    }
+    let pt = rd_point(out_va) ?? WinPoint {}
+    let bounds = if to_physical { caller_dpi } else { monitor_dpi }
+    let .Some(bl) = mul_div_i32(rect.left, bounds, logical_dpi) else { return WIN32_FALSE }
+    let .Some(bt) = mul_div_i32(rect.top, bounds, logical_dpi) else { return WIN32_FALSE }
+    let .Some(br) = mul_div_i32(rect.right, bounds, logical_dpi) else { return WIN32_FALSE }
+    let .Some(bb) = mul_div_i32(rect.bottom, bounds, logical_dpi) else { return WIN32_FALSE }
+    if pt.x < bl || pt.y < bt || pt.x > br || pt.y > bb { return WIN32_FALSE }
+    let conv = if to_physical {
+        map_dpi_point(pt, monitor_dpi, logical_dpi)
+    } else {
+        map_dpi_point(pt, logical_dpi, monitor_dpi)
+    }
+    let .Some(c) = conv else { return WIN32_FALSE }
+    let _ = wr_point(out_va, c)
+    WIN32_TRUE
+}
+
+/// Ordinals `#2715` / `#2716` (`{LogicalToPhysical,PhysicalToLogical}DpiPointForWindow`).
+pub fn ord_dpi_point_for_window(
+    hwnd: u64,
+    out_va: u64,
+    to_physical: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !User32DHost.desktop_handle_allowed(hwnd) || (hwnd != User32DHost.desktop_hwnd() && !User32DHost.window_exists(hwnd)) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if !check_point_buf(out_va, false) || !check_point_buf(out_va, true) { return WIN32_FALSE }
+    let logical_dpi = window_logical_dpi(hwnd)
+    let monitor_dpi = window_monitor_dpi(hwnd)
+    let pt = rd_point(out_va) ?? WinPoint {}
+    let conv = if to_physical {
+        map_dpi_point(pt, monitor_dpi, logical_dpi)
+    } else {
+        map_dpi_point(pt, logical_dpi, monitor_dpi)
+    }
+    let .Some(c) = conv else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let _ = wr_point(out_va, c)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Window shape & update regions
+// ---------------------------------------------------------------------------
+
+priv fn require_window(hwnd: u64) -> Option<HostWindowInfo> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let w = User32DHost.window_info(hwnd)
+    if w.is_none() { set_last_error(ERR_INVALID_WINDOW_HANDLE) }
+    w
+}
+
+priv fn sync_paint_queue(state: User32DState, w: HostWindowInfo) needs { User32DHost } {
+    let p = get_paint(state, w.hwnd)
+    let pending = w.visible && !w.destroying && paint_pending(p)
+    User32DHost.queue_set_paint_pending(w.hwnd, pending)
+}
+
+priv fn mirror_region_for_window(w: HostWindowInfo, reg: RegionRects, outer: bool) -> Option<RegionRects> needs { port_guest_mem.GuestMemSys } {
+    if (w.exstyle & WS_EX_LAYOUTRTL) == 0u32 { return .Some(reg.clone()) }
+    let rect = if outer { w.rect } else { w.client }
+    let .Some(width) = checked_sub_i32(rect.right, rect.left) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .None
+    }
+    let res = reg.mirror(width)
+    if res.is_none() { set_last_error(ERR_INVALID_PARAMETER) }
+    res
+}
+
+priv fn client_region_for(state: User32DState, w: HostWindowInfo) -> Option<RegionRects> {
+    if w.minimized || w.client.right <= w.client.left || w.client.bottom <= w.client.top {
+        return .Some(RegionRects.empty())
+    }
+    let .Some(width) = checked_sub_i32(w.client.right, w.client.left) else { return .None }
+    let .Some(height) = checked_sub_i32(w.client.bottom, w.client.top) else { return .None }
+    let .Some(shape) = state.window_shapes.get_cloned(w.hwnd) else {
+        return .Some(RegionRects.from_rect(0i32, 0i32, width, height))
+    }
+    let .Some(x) = checked_sub_i32(w.client.left, w.rect.left) else { return .None }
+    let .Some(y) = checked_sub_i32(w.client.top, w.rect.top) else { return .None }
+    let .Some(xr) = checked_add_i32(x, width) else { return .None }
+    let .Some(yb) = checked_add_i32(y, height) else { return .None }
+    let client = RegionRects.from_rect(x, y, xr, yb)
+    let clipped = RegionRects.intersect(shape, client)
+    let .Some(nx) = checked_neg_i32(x) else { return .None }
+    let .Some(ny) = checked_neg_i32(y) else { return .None }
+    clipped.offset(nx, ny)
+}
+
+priv fn include_children(w: HostWindowInfo, flags: u32) -> bool {
+    (flags & RDW_NOCHILDREN) == 0u32
+        && !w.minimized
+        && ((w.style & WS_CLIPCHILDREN) == 0u32 || (flags & RDW_ALLCHILDREN) != 0u32)
+}
+
+priv fn shift_rect(r: WinRect, dx: i32) -> Option<WinRect> {
+    let .Some(nl) = checked_add_i32(r.left, dx) else { return .None }
+    let .Some(nr) = checked_add_i32(r.right, dx) else { return .None }
+    .Some(WinRect { left: nl, top: r.top, right: nr, bottom: r.bottom })
+}
+
+priv fn physical_child_rects(parent: u64, outer: WinRect, client: WinRect) -> Option<(WinRect, WinRect)> needs { User32DHost } {
+    let dx = User32DHost.child_layout_offset(parent, outer) ?? 0i32
+    let .Some(no) = shift_rect(outer, dx) else { return .None }
+    let .Some(nc) = shift_rect(client, dx) else { return .None }
+    .Some((no, nc))
+}
+
+priv fn update_tree(
+    mut state: User32DState,
+    w: HostWindowInfo,
+    has_input: bool,
+    input: RegionRects,
+    flags: u32,
+    depth: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if depth >= 64u64 { return false }
+    if !w.visible || w.message_only || w.destroying { return true }
+    let .Some(client) = client_region_for(state, w) else { return false }
+    let affected = if has_input { RegionRects.intersect(input, client) } else { move client }
+    let ps = take_paint(mut state, w.hwnd)
+    if (flags & RDW_INVALIDATE) != 0u32 {
+        if !affected.rects.is_empty() {
+            ps.dirty = RegionRects.union(ps.dirty, affected)
+            if (flags & RDW_ERASE) != 0u32 { ps.erase = true }
+            if (flags & RDW_FRAME) != 0u32 { ps.frame = true }
+        }
+    } else if (flags & RDW_VALIDATE) != 0u32 {
+        if !has_input {
+            ps.dirty = RegionRects.empty()
+        } else {
+            ps.dirty = RegionRects.subtract(ps.dirty, affected)
+        }
+        if ps.dirty.rects.is_empty() || (flags & RDW_NOERASE) != 0u32 {
+            ps.erase = false
+            ps.delayed_erase = false
+        }
+        if ps.dirty.rects.is_empty() || (flags & RDW_NOFRAME) != 0u32 {
+            ps.frame = false
+        }
+    }
+    if (flags & RDW_INTERNALPAINT) != 0u32 { ps.internal = true }
+    else if (flags & RDW_NOINTERNALPAINT) != 0u32 { ps.internal = false }
+    put_paint(mut state, w.hwnd, move ps)
+    sync_paint_queue(state, w)
+    if !include_children(w, flags) || affected.rects.is_empty() { return true }
+    let cflags = if (flags & RDW_INVALIDATE) != 0u32 { flags | RDW_FRAME | RDW_ERASE } else { flags }
+    for ch in User32DHost.children_of(w.hwnd) {
+        let .Some(cw) = User32DHost.window_info(ch) else { continue }
+        if !cw.visible { continue }
+        let .Some((pr, pc)) = physical_child_rects(w.hwnd, cw.rect, cw.client) else { return false }
+        let outer = RegionRects.from_rect(pr.left, pr.top, pr.right, pr.bottom)
+        let local = RegionRects.intersect(affected, outer)
+        if local.rects.is_empty() { continue }
+        let .Some(nx) = checked_neg_i32(pc.left) else { return false }
+        let .Some(ny) = checked_neg_i32(pc.top) else { return false }
+        let .Some(shifted) = local.offset(nx, ny) else { return false }
+        if !update_tree(mut state, cw, true, shifted, cflags, depth + 1u64) { return false }
+    }
+    true
+}
+
+priv fn crop_tree(mut state: User32DState, w: HostWindowInfo, visible: RegionRects, depth: u64) -> bool needs { User32DHost } {
+    if depth >= 64u64 { return false }
+    let ps = take_paint(mut state, w.hwnd)
+    let had = !ps.dirty.rects.is_empty()
+    if had {
+        ps.dirty = RegionRects.intersect(ps.dirty, visible)
+        if ps.dirty.rects.is_empty() {
+            ps.erase = false
+            ps.delayed_erase = false
+            ps.frame = false
+        }
+    }
+    put_paint(mut state, w.hwnd, move ps)
+    if had { sync_paint_queue(state, w) }
+    for ch in User32DHost.children_of(w.hwnd) {
+        let .Some(cw) = User32DHost.window_info(ch) else { continue }
+        let .Some((pr, pc)) = physical_child_rects(w.hwnd, cw.rect, cw.client) else { return false }
+        if !cw.visible || cw.minimized || cw.message_only {
+            if !crop_tree(mut state, cw, RegionRects.empty(), depth + 1u64) { return false }
+            continue
+        }
+        let outer = RegionRects.intersect(RegionRects.from_rect(pr.left, pr.top, pr.right, pr.bottom), visible)
+        if state.window_shapes.get_cloned(cw.hwnd) is .Some(sv) {
+            let .Some(ss) = sv.offset(pr.left, pr.top) else { return false }
+            outer = RegionRects.intersect(outer, ss)
+        }
+        let cbox = RegionRects.from_rect(pc.left, pc.top, pc.right, pc.bottom)
+        let local = RegionRects.intersect(outer, cbox)
+        let .Some(nx) = checked_neg_i32(pc.left) else { return false }
+        let .Some(ny) = checked_neg_i32(pc.top) else { return false }
+        let .Some(shifted) = local.offset(nx, ny) else { return false }
+        if !crop_tree(mut state, cw, shifted, depth + 1u64) { return false }
+    }
+    true
+}
+
+priv fn paint_region_query(
+    mut state: User32DState,
+    w: HostWindowInfo,
+    erase: bool,
+) -> Option<RegionRects> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let ps = take_paint(mut state, w.hwnd)
+    let frame = erase && ps.frame
+    if frame { ps.frame = false }
+    let erase_now = erase && ps.erase && !ps.dirty.rects.is_empty()
+    if erase { ps.erase = false }
+    let need_erase = ps.delayed_erase
+    let dirty_reg = ps.dirty.clone()
+    put_paint(mut state, w.hwnd, move ps)
+    if frame {
+        sync_paint_queue(state, w)
+        let _ = User32DHost.send_message(w.hwnd, WM_NCPAINT, 1u64, 0u64)
+        if !User32DHost.window_exists(w.hwnd) { return .None }
+    }
+    if erase_now {
+        let vis_rects = User32DHost.visible_window_region(w.hwnd, false)
+        let clip_res: Option<(u64, i32)> = if vis_rects is .Some(vr) {
+            let vis = RegionRects.from_list(move vr)
+            let clip = RegionRects.intersect(dirty_reg, vis)
+            if clip.rects.is_empty() {
+                User32DHost.gdi_set_paint_clip(w.hwnd, [])
+            } else {
+                User32DHost.gdi_set_paint_clip(w.hwnd, clip.rects.view_of())
+            }
+        } else {
+            .None
+        }
+        let .Some((hdc, clip_type)) = clip_res else {
+            let p2 = take_paint(mut state, w.hwnd)
+            p2.erase = true
+            put_paint(mut state, w.hwnd, move p2)
+            sync_paint_queue(state, w)
+            return .None
+        }
+        if clip_type == 0i32 {
+            let p2 = take_paint(mut state, w.hwnd)
+            p2.erase = true
+            put_paint(mut state, w.hwnd, move p2)
+            sync_paint_queue(state, w)
+            if hdc != 0u64 { set_last_error(ERR_INVALID_HANDLE) }
+            return .None
+        }
+        if clip_type != 1i32 {
+            let res = User32DHost.send_message(w.hwnd, WM_ERASEBKGND, hdc, 0u64) ?? 0u64
+            need_erase = res == 0u64
+            if !User32DHost.window_exists(w.hwnd) { return .None }
+        }
+        User32DHost.gdi_restore_paint_clip(w.hwnd, hdc, false, [])
+        let p2 = take_paint(mut state, w.hwnd)
+        if !p2.dirty.rects.is_empty() { p2.delayed_erase = need_erase }
+        put_paint(mut state, w.hwnd, move p2)
+    }
+    .Some(move dirty_reg)
+}
+
+priv fn paint_now(mut state: User32DState, w: HostWindowInfo, flags: u32, depth: u64) needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if depth >= 64u64 || !w.visible || w.message_only { return }
+    let ps = get_paint(state, w.hwnd)
+    let pending = paint_pending(ps)
+    let descend = include_children(w, flags)
+    if pending {
+        if (flags & RDW_UPDATENOW) != 0u32 {
+            let p2 = take_paint(mut state, w.hwnd)
+            let had_int = p2.internal
+            p2.internal = false
+            put_paint(mut state, w.hwnd, move p2)
+            if had_int { sync_paint_queue(state, w) }
+            let _ = User32DHost.send_message(w.hwnd, WM_PAINT, 0u64, 0u64)
+        } else {
+            let _ = paint_region_query(mut state, w, true)
+        }
+    }
+    if descend {
+        for ch in User32DHost.children_of(w.hwnd) {
+            if User32DHost.window_info(ch) is .Some(cw) {
+                paint_now(mut state, cw, flags, depth + 1u64)
+            }
+        }
+    }
+}
+
+pub fn api_set_window_rgn(
+    mut state: User32DState,
+    hwnd: u64,
+    hrgn: u64,
+    redraw: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = require_window(hwnd) else { return 0i32 }
+    if hrgn == 0u64 {
+        let _ = state.window_shapes.remove(hwnd)
+    } else {
+        let .Some(raw) = User32DHost.gdi_snapshot_region(hrgn) else {
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0i32
+        }
+        let reg = RegionRects.from_list(move raw)
+        let .Some(mirrored) = mirror_region_for_window(w, reg, true) else { return 0i32 }
+        if User32DHost.gdi_take_region(hrgn).is_none() {
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0i32
+        }
+        state.window_shapes.insert(hwnd, move mirrored)
+    }
+    let visible = client_region_for(state, w) ?? RegionRects.empty()
+    let is_vis = w.visible && !w.minimized && !w.message_only
+    if !is_vis {
+        let _ = state.paint_windows.remove(hwnd)
+        sync_paint_queue(state, w)
+    } else {
+        if !crop_tree(mut state, w, visible, 0u64) { set_last_error(ERR_NOT_ENOUGH_MEMORY) }
+        if redraw != WIN32_FALSE {
+            if !visible.rects.is_empty() {
+                if !update_tree(mut state, w, true, visible, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN, 0u64) {
+                    set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                }
+            } else if w.rect != w.client {
+                let ps = take_paint(mut state, hwnd)
+                ps.frame = true
+                put_paint(mut state, hwnd, move ps)
+                sync_paint_queue(state, w)
+            }
+        }
+    }
+    User32DHost.dce_refresh(hwnd)
+    User32DHost.set_window_pos_frame(hwnd, redraw != WIN32_FALSE)
+    WIN32_TRUE
+}
+
+pub fn api_get_window_rgn(state: User32DState, hwnd: u64, hrgn: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = require_window(hwnd) else { return 0i32 }
+    let .Some(sv) = state.window_shapes.get_cloned(hwnd) else { return 0i32 }
+    let .Some(shape) = mirror_region_for_window(w, sv, true) else { return 0i32 }
+    User32DHost.gdi_replace_region(hrgn, shape.rects.view_of())
+}
+
+pub fn api_get_window_rgn_box(state: User32DState, hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if out_va == 0u64 || !check_rect_buf(out_va, true) { return 0i32 }
+    let .Some(w) = require_window(hwnd) else { return 0i32 }
+    let .Some(sv) = state.window_shapes.get_cloned(hwnd) else { return 0i32 }
+    let .Some(shape) = mirror_region_for_window(w, sv, true) else { return 0i32 }
+    let _ = wr_rect(out_va, shape.extents)
+    shape.complexity()
+}
+
+pub fn api_redraw_window(
+    mut state: User32DState,
+    hwnd: u64,
+    rect_va: u64,
+    hrgn: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let has_input = false
+    let input = RegionRects.empty()
+    if hrgn != 0u64 {
+        let .Some(raw) = User32DHost.gdi_snapshot_region(hrgn) else {
+            return fail_bool(ERR_INVALID_HANDLE)
+        }
+        input = RegionRects.from_list(move raw)
+        has_input = true
+    } else if rect_va != 0u64 {
+        if !check_rect_buf(rect_va, false) { return WIN32_FALSE }
+        let r = rd_rect(rect_va) ?? WinRect {}
+        input = RegionRects.from_rect(r.left, r.top, r.right, r.bottom)
+        has_input = true
+    }
+    let desktop = hwnd == 0u64 || hwnd == User32DHost.desktop_hwnd()
+    let roots: Vec<u64> = []
+    if desktop {
+        if (flags & RDW_NOCHILDREN) != 0u32 { return WIN32_TRUE }
+        roots = User32DHost.top_level_windows()
+    } else {
+        if require_window(hwnd).is_none() { return WIN32_FALSE }
+        roots = [hwnd]
+    }
+    let mut_mask = RDW_INVALIDATE | RDW_VALIDATE | RDW_INTERNALPAINT | RDW_NOINTERNALPAINT
+    for root in roots {
+        let .Some(w) = User32DHost.window_info(root) else { continue }
+        if !User32DHost.is_window_visible(root) { continue }
+        if (flags & mut_mask) != 0u32 {
+            let local = input.clone()
+            if has_input {
+                if desktop {
+                    let .Some(shifted) = local.offset(sat_neg_i32(w.client.left), sat_neg_i32(w.client.top)) else {
+                        return fail_bool(ERR_INVALID_PARAMETER)
+                    }
+                    local = move shifted
+                } else {
+                    let .Some(mirrored) = mirror_region_for_window(w, local, false) else {
+                        return WIN32_FALSE
+                    }
+                    local = move mirrored
+                }
+            }
+            if !update_tree(mut state, w, has_input, local, flags, 0u64) {
+                return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+            }
+        }
+        if (flags & (RDW_UPDATENOW | RDW_ERASENOW)) != 0u32 {
+            if User32DHost.window_info(root) is .Some(w2) {
+                paint_now(mut state, w2, flags, 0u64)
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn api_invalidate_rgn(
+    mut state: User32DState,
+    hwnd: u64,
+    hrgn: u64,
+    erase: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let flags = RDW_INVALIDATE | (if erase != WIN32_FALSE { RDW_ERASE } else { 0u32 })
+    api_redraw_window(mut state, hwnd, 0u64, hrgn, flags)
+}
+
+pub fn api_validate_rgn(
+    mut state: User32DState,
+    hwnd: u64,
+    hrgn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    api_redraw_window(mut state, hwnd, 0u64, hrgn, RDW_VALIDATE)
+}
+
+pub fn api_validate_rect(
+    mut state: User32DState,
+    hwnd: u64,
+    rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if hwnd == 0u64 {
+        return api_redraw_window(
+            mut state,
+            0u64,
+            0u64,
+            0u64,
+            RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ERASENOW,
+        )
+    }
+    api_redraw_window(mut state, hwnd, rect_va, 0u64, RDW_VALIDATE)
+}
+
+pub fn api_update_window(mut state: User32DState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    api_redraw_window(mut state, hwnd, 0u64, 0u64, RDW_UPDATENOW | RDW_ALLCHILDREN)
+}
+
+pub fn api_get_update_rgn(
+    mut state: User32DState,
+    hwnd: u64,
+    hrgn: u64,
+    erase: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = require_window(hwnd) else { return 0i32 }
+    if User32DHost.gdi_snapshot_region(hrgn).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let .Some(reg) = paint_region_query(mut state, w, erase != WIN32_FALSE) else { return 0i32 }
+    let .Some(mirrored) = mirror_region_for_window(w, reg, false) else { return 0i32 }
+    User32DHost.gdi_replace_region(hrgn, mirrored.rects.view_of())
+}
+
+pub fn api_get_update_rect(
+    mut state: User32DState,
+    hwnd: u64,
+    out_va: u64,
+    erase: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    if out_va != 0u64 && !check_rect_buf(out_va, true) { return WIN32_FALSE }
+    let .Some(reg) = paint_region_query(mut state, w, erase != WIN32_FALSE) else { return WIN32_FALSE }
+    if out_va != 0u64 {
+        let .Some(mirrored) = mirror_region_for_window(w, reg, false) else { return WIN32_FALSE }
+        let rc = mirrored.extents
+        if !mirrored.rects.is_empty() {
+            let .Some(lp) = User32DHost.gdi_dp_to_lp_rect(hwnd, rc) else { return WIN32_FALSE }
+            rc = lp
+        }
+        if !check_rect_buf(out_va, true) { return WIN32_FALSE }
+        let _ = wr_rect(out_va, rc)
+    }
+    let ps = get_paint(state, hwnd)
+    bool_to_i32(!ps.dirty.rects.is_empty())
+}
+
+pub fn api_exclude_update_rgn(state: User32DState, hdc: u64, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(_) = require_window(hwnd) else { return 0i32 }
+    let .Some(dc_org) = User32DHost.gdi_get_dc_org(hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let .Some(origin) = User32DHost.client_origin_screen(hwnd) else { return 0i32 }
+    let dirty = get_paint(state, hwnd).dirty
+    let .Some(ox) = checked_sub_i32(origin.x, dc_org.x) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(oy) = checked_sub_i32(origin.y, dc_org.y) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(shifted) = dirty.offset(ox, oy) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let out = move shifted
+    if (User32DHost.gdi_get_layout(hdc) & 1u32) != 0u32 {
+        let .Some(width) = User32DHost.gdi_dc_layout_width(hdc) else {
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0i32
+        }
+        let .Some(mirrored) = out.mirror(width) else {
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0i32
+        }
+        out = move mirrored
+    }
+    User32DHost.gdi_exclude_clip_region(hdc, out.rects.view_of())
+}

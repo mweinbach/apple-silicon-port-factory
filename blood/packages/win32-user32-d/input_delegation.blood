@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/{input/delegation.rs,desktop400.rs,u_scale.rs}.
+// Adapted from Wine 12.0-rc2 dlls/user32/user32.spec and ReactOS
+// win32ss/user/user32/windows/input.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CliImmSetHotKey`, DPI private ordinals (`#2703..#2706`, `#2709`, `#2710`),
+/// `desktop400` (`#1550..#1552`, `#2001`, `#2002`), and `u_scale`
+/// (`#2553`, `#2557`, `#2558`, `#2560`, `#2565`, `#2635`, `#2700`, `#2707`,
+/// `#2712`, `#2713`, `#2714`) for `win32_user32_d`.
+namespace win32_user32_d
+
+priv const SETIMEHOTKEY_DELETE: u32 = 1u32
+priv const SETIMEHOTKEY_ADD: u32 = 2u32
+priv const IME_HOTKEY_DSWITCH_FIRST: u32 = 0x100u32
+priv const IME_HOTKEY_DSWITCH_LAST: u32 = 0x11Fu32
+
+priv const MAG_INPUT_TRANSFORM_WRAPPER_SIZE: u32 = 40u32
+priv const MAG_INPUT_TRANSFORM_PAYLOAD_SIZE: u64 = 36u64
+
+priv const DPI_PROCESS: u32 = 0x8000_0000u32
+priv const DPI_GDI_SCALED: u32 = 0x4000_0000u32
+priv const DPI_UNAWARE: u32 = (96u32 << 8u32) | 0x10u32
+priv const DPI_UNAWARE_GDISCALED: u32 = DPI_UNAWARE | DPI_GDI_SCALED
+priv const DPI_PER_MONITOR_V1: u32 = 0x12u32
+priv const DPI_PER_MONITOR_V2: u32 = 0x22u32
+priv const DPI_GDI_SCALED_MASK: u32 = DPI_GDI_SCALED | 0x0000_000Fu32
+priv const TO_UNICODE_PRESERVE_STATE: u32 = 0x0004u32
+priv const OBI_CHECKBOXES: u32 = 0x48u32
+
+// ---------------------------------------------------------------------------
+// `input/delegation.rs`
+// ---------------------------------------------------------------------------
+
+/// `user32!#2704` (`EnableChildWindowDpiMessage`, `-noname`).
+pub fn ord_enable_child_window_dpi_message(
+    mut state: User32DState,
+    hwnd: u64,
+    enabled: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let want = enabled != WIN32_FALSE
+    let rising = want && !state.child_dpi_msg.contains(hwnd)
+    if want {
+        let _ = state.child_dpi_msg.insert(hwnd)
+    } else {
+        let _ = state.child_dpi_msg.remove(hwnd)
+    }
+    if rising && (w.dpi_context & 0xFu32) == 2u32 && (w.style & WS_CHILD) == 0u32 && !w.message_only {
+        let dpi = (User32DHost.dpi_for_window(hwnd) ?? User32DHost.system_dpi()) & 0xFFFFu32
+        let wp = (dpi | (dpi << 16u32)).to_u64()
+        let _ = User32DHost.send_message(hwnd, WM_DPICHANGED, wp, 0u64)
+    }
+    1u64
+}
+
+/// `user32!#2705` (`IsChildWindowDpiMessageEnabled`, `-noname`).
+pub fn ord_is_child_window_dpi_message_enabled(
+    state: User32DState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if User32DHost.window_info(hwnd).is_none() {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    bool_to_i32(state.child_dpi_msg.contains(hwnd))
+}
+
+/// `user32!#2703` (`IsNonClientDpiScalingEnabled`, `-noname`).
+pub fn ord_is_non_client_dpi_scaling_enabled(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    bool_to_i32(w.nc_dpi_scaling)
+}
+
+/// `user32!#2706` (`IsWindowBroadcastingDpiToChildren`, `-noname`).
+pub fn ord_is_window_broadcasting_dpi_to_children(
+    state: User32DState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let b = (w.dpi_context & 0x7FFF_FFFFu32) == DPI_PER_MONITOR_V2 || state.child_dpi_msg.contains(hwnd)
+    bool_to_i32(b)
+}
+
+/// `user32!#2709` (`EnableWindowGDIScaledDpiMessage`, `-noname`).
+pub fn ord_enable_window_gdi_scaled_dpi_message(
+    mut state: User32DState,
+    hwnd: u64,
+    enabled: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if (w.dpi_context & DPI_GDI_SCALED) == 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if enabled != WIN32_FALSE {
+        let _ = state.gdi_scaled_dpi_msg.insert(hwnd)
+    } else {
+        let _ = state.gdi_scaled_dpi_msg.remove(hwnd)
+    }
+    WIN32_TRUE
+}
+
+/// `user32!#2710` (`IsWindowGDIScaledDpiMessageEnabled`, `-noname`).
+pub fn ord_is_window_gdi_scaled_dpi_message_enabled(
+    state: User32DState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if User32DHost.window_info(hwnd).is_none() {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    bool_to_i32(state.gdi_scaled_dpi_msg.contains(hwnd))
+}
+
+pub fn api_cli_imm_set_hot_key(
+    id: u32,
+    modifiers: u32,
+    vk: u32,
+    hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if vk == 0u32 {
+        return match User32DHost.imm_set_hot_key(id, modifiers, 0u32, hkl, SETIMEHOTKEY_DELETE) {
+            .Some(ok) => bool_to_i32(ok)
+            .None => fail_bool(ERR_NOT_SUPPORTED)
+        }
+    }
+    let direct = id >= IME_HOTKEY_DSWITCH_FIRST && id <= IME_HOTKEY_DSWITCH_LAST
+    if (direct && hkl == 0u64) || (!direct && hkl != 0u64) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    match User32DHost.imm_set_hot_key(id, modifiers, vk, hkl, SETIMEHOTKEY_ADD) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_NOT_SUPPORTED)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `desktop400.rs` (`#1550`, `#1551`, `#1552`, `#2001`, `#2002`)
+// ---------------------------------------------------------------------------
+
+priv fn desktop_range_ok(base: u64, offset: u64, len: u64, write: bool) -> bool needs { User32DHost } {
+    if base <= 0xFFFFu64 { return false }
+    if checked_add64(offset, len).is_none() { return false }
+    let .Some(addr) = checked_add64(base, offset) else { return false }
+    let .Some(end) = checked_add64(addr, len) else { return false }
+    if end > 0x7FFF_FFFF_FFFF_FFFFu64 { return false }
+    guest_valid(addr, len, write)
+}
+
+/// `user32!#1550` (`DwmGetRedirSurfaceUpdateId`, `-noname`).
+pub fn ord_dwm_get_redir_surface_update_id(
+    hwnd: u64,
+    out_uid_va: u64,
+    out_rev_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(info) = User32DHost.nt_hwnd_query_redir_update(hwnd) else {
+        if get_last_error() == ERR_SUCCESS { set_last_error(ERR_CALL_NOT_IMPLEMENTED) }
+        return WIN32_FALSE
+    }
+    if out_uid_va != 0u64 && out_rev_va != 0u64 {
+        if !desktop_range_ok(out_uid_va, 0u64, 8u64, true) || !desktop_range_ok(out_rev_va, 0u64, 8u64, true) {
+            return fail_bool(ERR_NOACCESS)
+        }
+        let _ = wr_u64(out_uid_va, info.update_id)
+        let _ = wr_u64(out_rev_va, info.revision)
+    }
+    WIN32_TRUE
+}
+
+/// `user32!#1551` (`DwmSetRedirSurfacePresentFlags`, `-noname`).
+pub fn ord_dwm_set_redir_surface_present_flags(
+    hwnd: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match User32DHost.nt_hwnd_set_redir_flags(hwnd, flags) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+/// `user32!#1552` (`DwmGetRedirSurfacePresentFlags`, `-noname`).
+pub fn ord_dwm_get_redir_surface_present_flags(
+    hwnd: u64,
+    out_flags_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(flags) = User32DHost.nt_hwnd_query_redir_flags(hwnd) else {
+        if get_last_error() == ERR_SUCCESS { set_last_error(ERR_CALL_NOT_IMPLEMENTED) }
+        return WIN32_FALSE
+    }
+    if out_flags_va != 0u64 {
+        if !desktop_range_ok(out_flags_va, 0u64, 4u64, true) {
+            return fail_bool(ERR_NOACCESS)
+        }
+        let _ = wr_u32(out_flags_va, flags)
+    }
+    WIN32_TRUE
+}
+
+/// `user32!#2001` (`SetMagnificationInputTransform`, `-noname`).
+pub fn ord_set_magnification_input_transform(transform_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if transform_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !desktop_range_ok(transform_va, 0u64, 4u64, false) { return fail_bool(ERR_NOACCESS) }
+    let cb = rd_u32(transform_va) ?? 0u32
+    if cb != MAG_INPUT_TRANSFORM_WRAPPER_SIZE { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !desktop_range_ok(transform_va, 4u64, MAG_INPUT_TRANSFORM_PAYLOAD_SIZE, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(payload) = rd_bytes(transform_va + 4u64, MAG_INPUT_TRANSFORM_PAYLOAD_SIZE) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    match User32DHost.nt_mag_set_input_transform(payload) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+/// `user32!#2002` (`GetMagnificationInputTransform`, `-noname`).
+pub fn ord_get_magnification_input_transform(transform_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if transform_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !desktop_range_ok(transform_va, 0u64, 4u64, false) { return fail_bool(ERR_NOACCESS) }
+    let cb = rd_u32(transform_va) ?? 0u32
+    if cb != MAG_INPUT_TRANSFORM_WRAPPER_SIZE { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(payload) = User32DHost.nt_mag_get_input_transform() else {
+        if get_last_error() == ERR_SUCCESS { set_last_error(ERR_CALL_NOT_IMPLEMENTED) }
+        return WIN32_FALSE
+    }
+    if payload.len() != MAG_INPUT_TRANSFORM_PAYLOAD_SIZE {
+        return fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+    }
+    if !desktop_range_ok(transform_va, 4u64, MAG_INPUT_TRANSFORM_PAYLOAD_SIZE, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let _ = wr_bytes(transform_va + 4u64, payload)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `u_scale.rs` (`#2553`, `#2557`, `#2558`, `#2560`, `#2565`, `#2635`,
+//               `#2700`, `#2707`, `#2712`, `#2713`, `#2714`)
+// ---------------------------------------------------------------------------
+
+priv fn normalize_dpi_context(context: i64, sys_dpi: u32) -> Option<u32> {
+    if context == -1i64 { return .Some(DPI_UNAWARE) }
+    if context == -2i64 { return .Some(((sys_dpi & 0x1FFu32) << 8u32) | 0x11u32) }
+    if context == -3i64 { return .Some(DPI_PER_MONITOR_V1) }
+    if context == -4i64 { return .Some(DPI_PER_MONITOR_V2) }
+    if context == -5i64 { return .Some(DPI_UNAWARE_GDISCALED) }
+    let u = context.cast_unsigned()
+    if u > 0xFFFF_FFFFu64 { return .None }
+    let raw = low_u32(u)
+    let unmasked = raw & (0xFFFF_FFFFu32 ^ DPI_PROCESS)
+    if unmasked == DPI_UNAWARE || unmasked == DPI_UNAWARE_GDISCALED
+        || unmasked == DPI_PER_MONITOR_V1 || unmasked == DPI_PER_MONITOR_V2
+    {
+        return .Some(raw)
+    }
+    if (unmasked & 0xFFFE_00FFu32) == 0x11u32 {
+        let d = (unmasked >> 8u32) & 0x1FFu32
+        if ((d >= 96u32 && d <= 480u32 && (d % 24u32) == 0u32) || d == sys_dpi) {
+            return .Some(raw)
+        }
+    }
+    .None
+}
+
+/// `user32!#2553` (`ToUnicodeExNonDestructive`, `-noname`).
+pub fn ord_to_unicode_ex_non_destructive(
+    mut state: User32DState,
+    hwnd: u64,
+    vk: u32,
+    scan: u32,
+    ks_va: u64,
+    buf_va: u64,
+    cap: i32,
+    flags: u32,
+    hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !User32DHost.desktop_handle_allowed(hwnd) { return 0i32 }
+    if hwnd != User32DHost.desktop_hwnd() && User32DHost.window_info(hwnd).is_none() {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if ks_va != 0u64 && !guest_valid(ks_va, 256u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return 0i32
+    }
+    if cap < 0i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if cap > 0i32 {
+        if buf_va == 0u64 {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0i32
+        }
+        let bytes = cap.to_u64() * 2u64
+        if !guest_valid(buf_va, bytes, true) {
+            set_last_error(ERR_NOACCESS)
+            return 0i32
+        }
+    }
+    let n = api_to_unicode_ex(mut state, vk, scan, ks_va, buf_va, cap, flags | TO_UNICODE_PRESERVE_STATE, hkl)
+    if n == 0i32 && cap > 0i32 && buf_va != 0u64 {
+        let _ = wr_u16(buf_va, 0u16)
+    }
+    n
+}
+
+/// `user32!#2557` (`TransformPoint`, `-noname`).
+pub fn ord_transform_point(
+    pt_va: u64,
+    from_ctx: i64,
+    to_ctx: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let sys_dpi = User32DHost.system_dpi()
+    let .Some(from_bits) = normalize_dpi_context(from_ctx, sys_dpi) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(to_bits) = normalize_dpi_context(to_ctx, sys_dpi) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let fd = (from_bits >> 8u32) & 0x1FFu32
+    let td = (to_bits >> 8u32) & 0x1FFu32
+    if fd == td { return WIN32_TRUE }
+    if pt_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(pt_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some(pt) = rd_point(pt_va) else { return fail_bool(ERR_NOACCESS) }
+    let out_pt: WinPoint = match User32DHost.nt_transform_point(pt, from_bits, to_bits) {
+        .Some(p) => p
+        .None => {
+            if fd == 0u32 || td == 0u32 { return fail_bool(ERR_CALL_NOT_IMPLEMENTED) }
+            let .Some(nx) = mul_div_i32(pt.x, td, fd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(ny) = mul_div_i32(pt.y, td, fd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            WinPoint { x: nx, y: ny }
+        }
+    }
+    let _ = wr_point(pt_va, out_pt)
+    WIN32_TRUE
+}
+
+/// `user32!#2558` (`TransformRect`, `-noname`).
+pub fn ord_transform_rect(
+    rect_va: u64,
+    from_ctx: i64,
+    to_ctx: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let sys_dpi = User32DHost.system_dpi()
+    let .Some(from_bits) = normalize_dpi_context(from_ctx, sys_dpi) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(to_bits) = normalize_dpi_context(to_ctx, sys_dpi) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let fd = (from_bits >> 8u32) & 0x1FFu32
+    let td = (to_bits >> 8u32) & 0x1FFu32
+    if fd == td { return WIN32_TRUE }
+    if rect_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(rect_va, 16u64, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some(r) = rd_rect(rect_va) else { return fail_bool(ERR_NOACCESS) }
+    let out_r: WinRect = match User32DHost.nt_transform_rect(r, from_bits, to_bits) {
+        .Some(nr) => nr
+        .None => {
+            if fd == 0u32 || td == 0u32 { return fail_bool(ERR_CALL_NOT_IMPLEMENTED) }
+            let .Some(nl) = mul_div_i32(r.left, td, fd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(nt) = mul_div_i32(r.top, td, fd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(nr) = mul_div_i32(r.right, td, fd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(nb) = mul_div_i32(r.bottom, td, fd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            WinRect { left: nl, top: nt, right: nr, bottom: nb }
+        }
+    }
+    let _ = wr_rect(rect_va, out_r)
+    WIN32_TRUE
+}
+
+/// `user32!#2560` (`GetHimetricScaleFactorFromPixelLocation`, `-noname`).
+pub fn ord_get_himetric_scale_factor_from_pixel_location(
+    mut state: User32DState,
+    arg1: u64,
+    _arg2: u64,
+    out_sx_va: u64,
+    out_sy_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if arg1 == 0u64 || out_sx_va == 0u64 || out_sy_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !guest_valid(out_sx_va, 4u64, true) || !guest_valid(out_sy_va, 4u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let ms = guest_monitors(mut state.monitors, false)
+    let single = ms.len() <= 1u64
+    let pm = ((User32DHost.thread_dpi_context() ?? 0u32) & 0xFu32) == 2u32
+    if single || pm {
+        let _ = wr_u32(out_sx_va, 1u32)
+        let _ = wr_u32(out_sy_va, 1u32)
+        return WIN32_TRUE
+    }
+    fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+}
+
+/// `user32!#2565` (`IsCurrentProcessGdiScaledX`, `-noname`).
+pub fn ord_is_current_process_gdi_scaled_x() -> i32 needs { User32DHost } {
+    let ctx = User32DHost.process_dpi_context() ?? 0u32
+    bool_to_i32((ctx & DPI_GDI_SCALED_MASK) == DPI_GDI_SCALED)
+}
+
+/// `user32!#2635` (`IsWindowGdiScaledX`, `-noname`).
+pub fn ord_is_window_gdi_scaled_x(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !User32DHost.desktop_handle_allowed(hwnd) { return WIN32_FALSE }
+    if hwnd == User32DHost.desktop_hwnd() { return WIN32_FALSE }
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    bool_to_i32((w.dpi_context & DPI_GDI_SCALED_MASK) == DPI_GDI_SCALED)
+}
+
+/// `user32!#2700` (`GetDialogBaseUnits96`, `-noname`).
+pub fn ord_get_dialog_base_units_96() -> u32 needs { User32DHost } {
+    let (cx, cy) = User32DHost.dialog_base_units_96() ?? (8i32, 16i32)
+    (cx.cast_unsigned() & 0xFFFFu32) | ((cy.cast_unsigned() & 0xFFFFu32) << 16u32)
+}
+
+/// `user32!#2707` (`GetWindowDPI`, `-noname`).
+pub fn ord_get_window_dpi(
+    state: User32DState,
+    hwnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !User32DHost.desktop_handle_allowed(hwnd) { return 0u32 }
+    if hwnd == User32DHost.desktop_hwnd() { return User32DHost.system_dpi() }
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let fixed_dpi = (w.dpi_context >> 8u32) & 0x1FFu32
+    if fixed_dpi != 0u32 { return fixed_dpi }
+    if (w.dpi_context & 0xF0u32) == 0x10u32 && !state.child_dpi_msg.contains(hwnd) {
+        return User32DHost.nt_get_dpi_for_current_process() ?? User32DHost.system_dpi()
+    }
+    if w.override_dpi != 0u32 { return w.override_dpi }
+    User32DHost.monitor_dpi_for_window(hwnd) ?? User32DHost.system_dpi()
+}
+
+/// `user32!#2712` (`GetRealWindowOwner`, `-noname`).
+pub fn ord_get_real_window_owner(hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !User32DHost.desktop_handle_allowed(hwnd) { return 0u32 }
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u32
+    }
+    if w.destroying {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u32
+    }
+    current_pid()
+}
+
+/// `user32!#2713` (`GetDpiForSession`, `-noname`).
+pub fn ord_get_dpi_for_session() -> u32 needs { User32DHost } {
+    User32DHost.system_dpi()
+}
+
+/// `user32!#2714` (`GetOemCheckboxSize`, `-noname`, returns packed `SIZE` in `RAX`).
+pub fn ord_get_oem_checkbox_size() -> u64 needs { User32DHost } {
+    let sz = User32DHost.nt_get_oem_bitmap_size(OBI_CHECKBOXES) ?? HostSize { cx: 0i32, cy: 0i32 }
+    (sz.cy.cast_unsigned().to_u64() << 32u64) | sz.cx.cast_unsigned().to_u64()
+}

@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/named_more.rs and input.rs
+// (`register_tooltip_dismiss`).
+// Primary public ABI sources: ReactOS win32ss/user/user32/ and Wine 12.0-rc2
+// dlls/user32/user32.spec.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// 13 named exports from `user32::named_more` (`DrawFrame`, `GetInputDesktop`,
+/// `LockWindowStation`, `UnlockWindowStation`, `MenuWindowProc{A,W}`,
+/// `SuppressWindowDisplayChange`, `IsWindowDisplayChangeSuppressed`,
+/// `RegisterForTooltipDismissNotification`, `RegisterCloakedNotification`,
+/// `SetCursorContents`, `ClientThreadSetup`, `UpdatePerUserSystemParameters`).
+namespace win32_user32_d
+
+priv const PATCOPY: u32 = 0x00F0_0021u32
+priv const PATINVERT: u32 = 0x005A_0049u32
+priv const MN_SETHMENU: u32 = 0x01E0u32
+priv const MN_GETHMENU: u32 = 0x01E1u32
+priv const MM_SETMENUHANDLE: u32 = WM_USER
+priv const MM_GETMENUHANDLE: u32 = WM_USER + 1u32
+priv const MA_NOACTIVATE: u64 = 3u64
+priv const COLOR_MENU: i32 = 4i32
+priv const HTCLIENT: u64 = 1u64
+priv const HTNOWHERE: u64 = 0u64
+priv const SMTO_ABORTIFHUNG: u32 = 2u32
+priv const TDF_REGISTER: u32 = 1u32
+priv const TDF_UNREGISTER: u32 = 2u32
+
+priv const SPI_SETBEEP: u32 = 0x0002u32
+priv const SPI_SETKEYBOARDSPEED: u32 = 0x000Bu32
+priv const SPI_SETSCREENSAVETIMEOUT: u32 = 0x000Fu32
+priv const SPI_SETSCREENSAVEACTIVE: u32 = 0x0011u32
+priv const SPI_SETKEYBOARDDELAY: u32 = 0x0017u32
+priv const SPI_SETDOUBLECLICKTIME: u32 = 0x0020u32
+priv const SPI_SETMOUSEBUTTONSWAP: u32 = 0x0021u32
+priv const SPI_SETDRAGFULLWINDOWS: u32 = 0x0025u32
+priv const SPI_SETWHEELSCROLLLINES: u32 = 0x0069u32
+priv const SPI_SETWHEELSCROLLCHARS: u32 = 0x006Du32
+priv const SPI_SETMOUSESPEED: u32 = 0x0071u32
+priv const SPI_SETFOREGROUNDLOCKTIMEOUT: u32 = 0x2001u32
+priv const SPI_SETFOREGROUNDFLASHCOUNT: u32 = 0x2005u32
+priv const SPI_SETCARETWIDTH: u32 = 0x2007u32
+
+priv const FRAME_BRUSH_COLORS: [u32; 12] = [
+    0x0000_0000u32, 0x0080_0000u32, 0x006A_240Au32, 0x0080_8080u32,
+    0x00B5_B5B5u32, 0x00C8_D0D4u32, 0x00D8_E9ECu32, 0x00FF_FFFFu32,
+    0x00C5_6A31u32, 0x00A5_6E3Au32, 0x0040_4040u32, 0x00E1_FFFFu32,
+]
+
+priv const FRAME_MAPPING_TABLE: [u8; 33] = [
+    5u8, 9u8, 2u8, 3u8, 5u8, 7u8, 0u8, 0u8, 0u8, 7u8, 5u8, 5u8, 3u8, 2u8, 7u8, 5u8, 3u8, 3u8, 0u8,
+    5u8, 7u8, 10u8, 5u8, 0u8, 11u8, 4u8, 1u8, 1u8, 3u8, 8u8, 6u8, 12u8, 7u8,
+]
+
+pub struct NamedMoreState {
+    pub brushes_init: bool
+    pub frame_brushes: [u64; 13]
+    pub menu_windows: Map<u64, u64>
+    pub cloaked_notify: Set<u64>
+    pub tooltip_dismiss: Set<u64>
+}
+
+pub fn NamedMoreState.new() -> NamedMoreState {
+    NamedMoreState {
+        brushes_init: false
+        frame_brushes: [0u64; 13]
+        menu_windows: Map.new()
+        cloaked_notify: Set.new()
+        tooltip_dismiss: Set.new()
+    }
+}
+
+priv fn ensure_frame_brushes(mut ns: NamedMoreState) needs { User32DHost } {
+    if ns.brushes_init { return }
+    let any = false
+    for i in 0u64..12u64 {
+        let h = User32DHost.gdi_create_solid_brush(FRAME_BRUSH_COLORS[i])
+        ns.frame_brushes[i] = h
+        if h != 0u64 { any = true }
+    }
+    let hp = User32DHost.gdi_create_hatch_brush_8x8()
+    ns.frame_brushes[12] = hp
+    if hp != 0u64 { any = true }
+    if any { ns.brushes_init = true }
+}
+
+priv fn prune_dead_menu_windows(mut map: Map<u64, u64>) needs { User32DHost } {
+    let keys = map.keys_view()
+    let dead: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        if !User32DHost.window_exists(keys[i]) { dead.push(keys[i]) }
+    }
+    for i in 0u64..dead.len() { let _ = map.remove(dead[i]) }
+}
+
+priv fn prune_dead_set(mut set: Set<u64>) needs { User32DHost } {
+    let items = set.items_view()
+    let dead: Vec<u64> = []
+    for i in 0u64..items.len() {
+        if !User32DHost.window_exists(items[i]) { dead.push(items[i]) }
+    }
+    for i in 0u64..dead.len() { let _ = set.remove(dead[i]) }
+}
+
+pub fn api_draw_frame(
+    mut state: User32DState,
+    hdc: u64,
+    rect_va: u64,
+    width: u32,
+    frame_type: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if hdc == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    if rect_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(rect_va, 16u64, false) { return fail_bool(ERR_NOACCESS) }
+    let .Some(r) = rd_rect(rect_va) else { return fail_bool(ERR_NOACCESS) }
+    let total_w = sat_sub_i32(r.right, r.left)
+    let total_h = sat_sub_i32(r.bottom, r.top)
+    if total_w <= 0i32 || total_h <= 0i32 { return WIN32_FALSE }
+    let rop = if (frame_type & 4u32) != 0u32 { PATINVERT } else { PATCOPY }
+    let raw_idx = (frame_type / 8u32).to_u64()
+    let tidx = if raw_idx >= 33u64 { 32u64 } else { raw_idx }
+    let bidx = FRAME_MAPPING_TABLE[tidx].to_u64()
+    ensure_frame_brushes(mut state.named)
+    let hbr = state.named.frame_brushes[bidx]
+    if hbr == 0u64 { return fail_bool(ERR_NOT_SUPPORTED) }
+    let stroke: i32 = if width.to_i64() > std.i32.MAX.to_i64() { std.i32.MAX } else { width.to_i32() }
+    if stroke == 0i32 {
+        return bool_to_i32(User32DHost.gdi_pat_blt_with_brush(hdc, hbr, r.left, r.top, 0i32, 0i32, rop) ?? false)
+    }
+    let h_top = if stroke < total_h { stroke } else { total_h }
+    let rem_h = total_h - h_top
+    let h_bot = if stroke < rem_h { stroke } else { rem_h }
+    let mid_h = rem_h - h_bot
+    let ok = User32DHost.gdi_pat_blt_with_brush(hdc, hbr, r.left, r.top, total_w, h_top, rop) ?? false
+    if !ok { return WIN32_FALSE }
+    if h_bot > 0i32 {
+        ok = ok && (User32DHost.gdi_pat_blt_with_brush(hdc, hbr, r.left, r.bottom - h_bot, total_w, h_bot, rop) ?? false)
+    }
+    if ok && mid_h > 0i32 {
+        let w_left = if stroke < total_w { stroke } else { total_w }
+        let rem_w = total_w - w_left
+        let w_right = if stroke < rem_w { stroke } else { rem_w }
+        ok = ok && (User32DHost.gdi_pat_blt_with_brush(hdc, hbr, r.left, r.top + h_top, w_left, mid_h, rop) ?? false)
+        if ok && w_right > 0i32 {
+            ok = ok && (User32DHost.gdi_pat_blt_with_brush(hdc, hbr, r.right - w_right, r.top + h_top, w_right, mid_h, rop) ?? false)
+        }
+    }
+    bool_to_i32(ok)
+}
+
+pub fn api_get_input_desktop() -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match User32DHost.nt_get_input_desktop() {
+        .Some(h) => h
+        .None => {
+            set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+            0u64
+        }
+    }
+}
+
+pub fn api_lock_window_station(hwinsta: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match User32DHost.set_station_lock(hwinsta, true) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_INVALID_HANDLE)
+    }
+}
+
+pub fn api_unlock_window_station(hwinsta: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match User32DHost.set_station_lock(hwinsta, false) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_INVALID_HANDLE)
+    }
+}
+
+pub fn api_menu_window_proc(
+    mut state: User32DState,
+    hwnd: u64,
+    menu_or_extra: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+    ansi: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !User32DHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if msg == WM_NCCREATE {
+        let attached: u64 = 0u64
+        // Win64 CREATESTRUCT.lpCreateParams is at offset 0 (size 80).
+        if lparam != 0u64 && guest_valid(lparam, 80u64, false) {
+            let param = rd_u64(lparam) ?? 0u64
+            if param != 0u64 && User32DHost.is_menu(param) { attached = param }
+        }
+        if attached == 0u64 && menu_or_extra != 0u64 && User32DHost.is_menu(menu_or_extra) {
+            attached = menu_or_extra
+        }
+        if attached != 0u64 {
+            prune_dead_menu_windows(mut state.named.menu_windows)
+            state.named.menu_windows.insert(hwnd, attached)
+        }
+        return User32DHost.def_window_proc(hwnd, msg, wparam, lparam, ansi)
+    }
+    if msg == WM_CREATE || msg == WM_CHAR || msg == WM_SYSCHAR { return 0u64 }
+    if msg == MN_SETHMENU || msg == MM_SETMENUHANDLE {
+        prune_dead_menu_windows(mut state.named.menu_windows)
+        if wparam == 0u64 {
+            let _ = state.named.menu_windows.remove(hwnd)
+            return 0u64
+        }
+        if !User32DHost.is_menu(wparam) {
+            set_last_error(ERR_INVALID_MENU_HANDLE)
+            return 0u64
+        }
+        state.named.menu_windows.insert(hwnd, wparam)
+        return 0u64
+    }
+    if msg == MN_GETHMENU || msg == MM_GETMENUHANDLE {
+        if state.named.menu_windows.lookup(hwnd) is .Some(m) {
+            if User32DHost.is_menu(m) { return m }
+            let _ = state.named.menu_windows.remove(hwnd)
+        }
+        if menu_or_extra != 0u64 && User32DHost.is_menu(menu_or_extra) { return menu_or_extra }
+        return 0u64
+    }
+    if msg == WM_MOUSEACTIVATE { return MA_NOACTIVATE }
+    if msg == WM_ERASEBKGND {
+        if wparam != 0u64 {
+            if User32DHost.client_size(hwnd) is .Some((cw, ch)) {
+                let hbr = User32DHost.get_sys_color_brush(COLOR_MENU)
+                if hbr != 0u64 {
+                    User32DHost.fill_rect(wparam, WinRect { left: 0i32, top: 0i32, right: cw, bottom: ch }, hbr)
+                }
+            }
+        }
+        return 1u64
+    }
+    if msg == WM_SETCURSOR {
+        let arrow = User32DHost.load_cursor_arrow()
+        if arrow != 0u64 { User32DHost.set_cursor(arrow) }
+        return 1u64
+    }
+    if msg == WM_NCHITTEST {
+        let x = u16_to_i16(low_u16(lparam)).to_i32()
+        let y = u16_to_i16(low_u16(lparam >> 16u64)).to_i32()
+        if User32DHost.window_rect_screen(hwnd) is .Some(rc) && rc.contains(x, y) {
+            return HTCLIENT
+        }
+        return HTNOWHERE
+    }
+    if msg == WM_DESTROY || msg == WM_NCDESTROY {
+        let _ = state.named.menu_windows.remove(hwnd)
+    }
+    User32DHost.def_window_proc(hwnd, msg, wparam, lparam, ansi)
+}
+
+pub fn api_suppress_window_display_change(
+    hwnd: u64,
+    suppress: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match User32DHost.nt_suppress_window_display_change(hwnd, suppress != WIN32_FALSE) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+pub fn api_is_window_display_change_suppressed(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match User32DHost.nt_is_window_display_change_suppressed(hwnd) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+pub fn api_register_for_tooltip_dismiss_notification(
+    mut state: User32DState,
+    hwnd: u64,
+    td_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !User32DHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if td_flags != TDF_REGISTER && td_flags != TDF_UNREGISTER { return fail_bool(ERR_INVALID_PARAMETER) }
+    prune_dead_set(mut state.named.tooltip_dismiss)
+    if td_flags == TDF_REGISTER {
+        let _ = state.named.tooltip_dismiss.insert(hwnd)
+    } else {
+        let _ = state.named.tooltip_dismiss.remove(hwnd)
+    }
+    WIN32_TRUE
+}
+
+pub fn api_register_cloaked_notification(
+    mut state: User32DState,
+    hwnd: u64,
+    register: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.tid != current_tid() { return fail_bool(ERR_ACCESS_DENIED) }
+    prune_dead_set(mut state.named.cloaked_notify)
+    if register != WIN32_FALSE {
+        let _ = state.named.cloaked_notify.insert(hwnd)
+    } else {
+        let _ = state.named.cloaked_notify.remove(hwnd)
+    }
+    WIN32_TRUE
+}
+
+pub fn api_set_cursor_contents(
+    handle: u64,
+    icon_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    match User32DHost.nt_set_cursor_contents(handle, icon_info_va) {
+        .Some(ok) => bool_to_i32(ok)
+        .None => fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+pub fn api_client_thread_setup() -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(ok) = User32DHost.ensure_gui_thread() else {
+        return fail_bool(ERR_CALL_NOT_IMPLEMENTED)
+    }
+    if !ok { return WIN32_FALSE }
+    bool_to_i32(User32DHost.current_thread_desktop() != 0u64)
+}
+
+priv fn reg_u32(subkey: str, name: str) -> Option<u32> needs { User32DHost } {
+    match User32DHost.reg_query_hkcu(subkey, name) {
+        .Some(.Dword(v)) => .Some(v)
+        .Some(.Sz(s)) => {
+            let trimmed = s.trim()
+            let parsed = (try std.num.parse_u64(trimmed)).ok()
+            if parsed is .Some(v) && v <= 0xFFFF_FFFFu64 { .Some(v.to_u32()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn reg_str(subkey: str, name: str) -> Option<str> needs { User32DHost } {
+    match User32DHost.reg_query_hkcu(subkey, name) {
+        .Some(.Sz(s)) => .Some(s.trim())
+        _ => .None
+    }
+}
+
+priv fn parse_rgb_triplet(s: str) -> Option<u32> {
+    let parts = s.split(" ")
+    let nums: Vec<u32> = []
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        let parsed: Option<u64> = try std.num.parse_u64(t)
+        let .Some(v) = parsed else { return .None }
+        if v > 255u64 { return .None }
+        nums.push(v.to_u32())
+        if nums.len() > 3u64 { return .None }
+    }
+    if nums.len() != 3u64 { return .None }
+    .Some(nums[0] | (nums[1] << 8u32) | (nums[2] << 16u32))
+}
+
+priv const COLOR_NAMES: [(str, i32); 25] = [
+    ("Scrollbar", 0i32), ("Background", 1i32), ("ActiveTitle", 2i32),
+    ("InactiveTitle", 3i32), ("Menu", 4i32), ("Window", 5i32),
+    ("WindowFrame", 6i32), ("MenuText", 7i32), ("WindowText", 8i32),
+    ("TitleText", 9i32), ("ActiveBorder", 10i32), ("InactiveBorder", 11i32),
+    ("AppWorkSpace", 12i32), ("Hilight", 13i32), ("HilightText", 14i32),
+    ("ButtonFace", 15i32), ("ButtonShadow", 16i32), ("GrayText", 17i32),
+    ("ButtonText", 18i32), ("InactiveTitleText", 19i32), ("ButtonHilight", 20i32),
+    ("ButtonDkShadow", 21i32), ("ButtonLight", 22i32), ("InfoText", 23i32),
+    ("InfoWindow", 24i32),
+]
+
+priv fn apply_per_user_registry_params() needs { User32DHost } {
+    let dk: str = "Control Panel\\Desktop"
+    if reg_u32(dk, "DragFullWindows") is .Some(v) { User32DHost.spi_set(SPI_SETDRAGFULLWINDOWS, if v != 0u32 { 1u32 } else { 0u32 }, 0u64) }
+    if reg_u32(dk, "ScreenSaveTimeOut") is .Some(v) { User32DHost.spi_set(SPI_SETSCREENSAVETIMEOUT, v, 0u64) }
+    if reg_u32(dk, "ScreenSaveActive") is .Some(v) { User32DHost.spi_set(SPI_SETSCREENSAVEACTIVE, if v != 0u32 { 1u32 } else { 0u32 }, 0u64) }
+    if reg_u32(dk, "WheelScrollLines") is .Some(v) { User32DHost.spi_set(SPI_SETWHEELSCROLLLINES, v, 0u64) }
+    if reg_u32(dk, "WheelScrollChars") is .Some(v) { User32DHost.spi_set(SPI_SETWHEELSCROLLCHARS, v, 0u64) }
+    if reg_u32(dk, "CaretWidth") is .Some(v) && v >= 1u32 { User32DHost.spi_set(SPI_SETCARETWIDTH, 0u32, v.to_u64()) }
+    if reg_u32(dk, "ForegroundLockTimeout") is .Some(v) { User32DHost.spi_set(SPI_SETFOREGROUNDLOCKTIMEOUT, 0u32, v.to_u64()) }
+    if reg_u32(dk, "ForegroundFlashCount") is .Some(v) { User32DHost.spi_set(SPI_SETFOREGROUNDFLASHCOUNT, 0u32, v.to_u64()) }
+
+    let kb: str = "Control Panel\\Keyboard"
+    if reg_u32(kb, "KeyboardDelay") is .Some(v) { User32DHost.spi_set(SPI_SETKEYBOARDDELAY, v, 0u64) }
+    if reg_u32(kb, "KeyboardSpeed") is .Some(v) { User32DHost.spi_set(SPI_SETKEYBOARDSPEED, v, 0u64) }
+
+    let ms: str = "Control Panel\\Mouse"
+    if reg_u32(ms, "DoubleClickSpeed") is .Some(v) { User32DHost.spi_set(SPI_SETDOUBLECLICKTIME, v, 0u64) }
+    if reg_u32(ms, "SwapMouseButtons") is .Some(v) { User32DHost.spi_set(SPI_SETMOUSEBUTTONSWAP, if v != 0u32 { 1u32 } else { 0u32 }, 0u64) }
+    if reg_u32(ms, "MouseSensitivity") is .Some(v) && v >= 1u32 && v <= 20u32 { User32DHost.spi_set(SPI_SETMOUSESPEED, 0u32, v.to_u64()) }
+
+    if reg_str("Control Panel\\Sound", "Beep") is .Some(s) {
+        let on = ascii_eq_ci(s, "yes") || s == "1"
+        let off = ascii_eq_ci(s, "no") || s == "0"
+        if on || off { User32DHost.spi_set(SPI_SETBEEP, if on { 1u32 } else { 0u32 }, 0u64) }
+    }
+
+    let indices: Vec<i32> = []
+    let values: Vec<u32> = []
+    for i in 0u64..25u64 {
+        let (cname, cidx) = COLOR_NAMES[i]
+        if reg_str("Control Panel\\Colors", cname) is .Some(raw) {
+            if parse_rgb_triplet(raw) is .Some(rgb) {
+                indices.push(cidx)
+                values.push(rgb)
+            }
+        }
+    }
+    if !indices.is_empty() {
+        User32DHost.set_sys_colors(indices, values)
+    }
+}
+
+pub fn api_update_per_user_system_parameters(
+    _reserved: u32,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let saved = get_last_error()
+    if enable != WIN32_FALSE {
+        apply_per_user_registry_params()
+        User32DHost.nt_update_per_user_imm_enabling()
+        let _ = User32DHost.send_message_timeout(HWND_BROADCAST_VAL, WM_SETTINGCHANGE, 0u64, 0u64, SMTO_ABORTIFHUNG, 1000u32)
+    }
+    set_last_error(saved)
+    WIN32_TRUE
+}

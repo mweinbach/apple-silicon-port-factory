@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ cross-module integration points
+// (window, message, cursor, misc, monitor, gdi32, advapi32, imm32, hid, win32u).
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled `User32DHost` service contract and honest fail-closed
+/// `.Unavailable` default layer for `win32_user32_d`.
+namespace win32_user32_d
+
+/// Snapshot of a window owned by the core window table.
+@derive(Default, Eq, Show)
+pub struct HostWindowInfo {
+    pub hwnd: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub parent: u64 = 0u64
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+    pub visible: bool = false
+    pub enabled: bool = false
+    pub minimized: bool = false
+    pub destroying: bool = false
+    pub message_only: bool = false
+    pub dpi_context: u32 = 0u32
+    pub override_dpi: u32 = 0u32
+    pub nc_dpi_scaling: bool = false
+    /// Window rectangle (screen coords for top-level, parent-client for child).
+    pub rect: WinRect = WinRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    /// Client rectangle in the same coordinate space as `rect`.
+    pub client: WinRect = WinRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+/// One advertised display mode returned by the host display backend.
+@derive(Copy, Default, Eq, Show)
+pub struct HostDisplayMode {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub refresh_num: u32 = 60u32
+    pub refresh_den: u32 = 1u32
+}
+
+pub fn HostDisplayMode.refresh_hz_rounded(m: HostDisplayMode) -> u32 {
+    if m.refresh_den == 0u32 { return 60u32 }
+    let r = (m.refresh_num.to_u64() + (m.refresh_den.to_u64() / 2u64)) / m.refresh_den.to_u64()
+    if r == 0u64 { 1u32 } else { r.to_u32() }
+}
+
+/// One physical display snapshot returned by the host display backend.
+@derive(Eq, Show)
+pub struct HostMonitor {
+    pub id: u32
+    pub primary: bool
+    pub rect: WinRect
+    pub work: WinRect
+    pub dpi: u32
+    pub refresh_hz: u32
+    pub refresh_num: u32
+    pub refresh_den: u32
+    pub modes: Vec<HostDisplayMode>
+}
+
+/// Primary display adapter identification for `EnumDisplayDevices`.
+@derive(Eq, Show)
+pub struct HostAdapterInfo {
+    pub name: str
+    pub pci_id: str
+}
+
+/// Raw HID device metadata for `GetRawInputDeviceInfo{A,W}`.
+@derive(Eq, Show)
+pub struct HostRawHidInfo {
+    pub path: str
+    pub vendor_id: u16
+    pub product_id: u16
+    pub version: u16
+    pub usage_page: u16
+    pub usage: u16
+    pub preparsed: Vec<u8>
+}
+
+/// One usage descriptor reported by a live synthetic precision touchpad.
+@derive(Copy, Default, Eq, Show)
+pub struct HostPtpUsage {
+    pub logical_min: i32 = 0i32
+    pub logical_max: i32 = 0i32
+    pub physical_min: i32 = 0i32
+    pub physical_max: i32 = 0i32
+    pub unit: u16 = 0u16
+    pub exponent: u16 = 0u16
+    pub page: u16 = 0u16
+    pub usage: u16 = 0u16
+}
+
+/// Live precision touchpad device descriptor reported by `win32u::ptp298`.
+@derive(Eq, Show)
+pub struct HostPtpDevice {
+    pub handle: u64
+    pub cursor: u32
+    pub max_contacts: u32
+    pub usages: Vec<HostPtpUsage>
+}
+
+/// Result of a host keyboard-layout `UCKeyTranslate` query.
+@derive(Eq, Show)
+pub enum HostKeyTranslate {
+    Unavailable
+    Empty
+    Chars { pub units: Vec<u16> }
+    DeadKey { pub units: Vec<u16> }
+}
+
+/// Result of querying a window's redirection surface update ID.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRedirUpdate {
+    pub update_id: u64 = 0u64
+    pub revision: u64 = 0u64
+}
+
+/// Registry value returned by `User32DHost.reg_query_hkcu`.
+@derive(Eq, Show)
+pub enum HostRegValue {
+    Dword(u32)
+    Sz(str)
+}
+
+/// 2D size returned by `User32DHost.nt_get_oem_bitmap_size`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSize {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+/// Result of `User32DHost.raw_device_kind`.
+@derive(Copy, Eq, Show)
+pub enum HostRawKind {
+    Mouse
+    Keyboard
+    Unknown
+}
+
+/// Cross-package host bridge for `win32_user32_d`.
+///
+/// Operations returning `Option` return `.None` when no host layer is wired
+/// (`.Unavailable`); callers fail closed rather than fabricating success.
+pub service User32DHost {
+    // --- Thread, process, clock, memory probe ---
+    fn current_tid() -> u32
+    fn current_pid() -> u32
+    fn tick_ms() -> Option<u32>
+    fn qpc_now() -> Option<u64>
+    /// Probe `[addr, addr + len)` accessibility (`.None` = no host probe installed).
+    fn mem_valid(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    // --- Window / desktop / station / message queries ---
+    fn desktop_hwnd() -> u64
+    fn desktop_handle_allowed(hwnd: u64) -> bool
+    fn window_info(hwnd: u64) -> Option<HostWindowInfo>
+    fn window_exists(hwnd: u64) -> bool
+    fn is_window_visible(hwnd: u64) -> bool
+    fn window_rect_screen(hwnd: u64) -> Option<WinRect>
+    fn client_origin_screen(hwnd: u64) -> Option<WinPoint>
+    fn client_size(hwnd: u64) -> Option<(i32, i32)>
+    fn children_of(hwnd: u64) -> Vec<u64>
+    fn top_level_windows() -> Vec<u64>
+    fn child_layout_offset(parent_hwnd: u64, child_rect: WinRect) -> Option<i32>
+    fn window_from_point(pt: WinPoint) -> u64
+    fn window_has_queue(tid: u32) -> bool
+    fn ensure_gui_thread() -> Option<bool>
+    fn current_thread_desktop() -> u64
+    fn same_desktop(tid_a: u32, tid_b: u32) -> bool
+    fn on_interactive_station() -> bool
+    fn set_station_lock(hwinsta: u64, locked: bool) -> Option<bool>
+    fn has_journal_record_hook() -> bool
+    fn acknowledge_attach(tid: u32)
+
+    // --- Activation, focus, capture, key state, raw input ---
+    fn active_window() -> u64
+    fn foreground_window() -> u64
+    fn focus_window() -> u64
+    fn capture_window() -> u64
+    fn set_active_window(hwnd: u64) -> Option<u64>
+    fn set_capture(hwnd: u64) -> Option<u64>
+    fn release_capture_if(hwnd: u64) -> bool
+    fn get_key_state(vk: i32) -> i16
+    fn async_key_down(vk: u8) -> bool
+    fn raw_device_kind(h_device: u64) -> HostRawKind
+    fn raw_hid_info(inst: u32) -> Option<HostRawHidInfo>
+    fn deliver_synthetic_hid_raw(device: u64, usage_page: u16, usage: u16, report: [u8])
+    fn remove_ext_input_device(device: u64) -> bool
+
+    // --- Messaging & system dispatch ---
+    fn send_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> Option<u64>
+    fn send_message_timeout(hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout_ms: u32) -> Option<u64>
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> bool
+    fn peek_message(hwnd: u64, min_msg: u32, max_msg: u32, remove: u32) -> Option<WinMsg>
+    fn post_quit_message(code: i32)
+    fn wait_input_message(timeout_ms: u32) -> bool
+    fn def_window_proc(hwnd: u64, msg: u32, wp: u64, lp: u64, ansi: bool) -> u64
+    fn queue_set_paint_pending(hwnd: u64, pending: bool)
+    fn set_window_pos_frame(hwnd: u64, redraw: bool)
+    fn broadcast_display_change(bpp: u32, width: i32, height: i32)
+    fn post_pointer_frame(hwnd: u64, tid: u32, msgs: [WinMsg], frame_id: u64) -> bool
+    fn pointer_redirect_target(kind: u32) -> Option<u64>
+    fn delegate_holds_frame(tid: u32, hwnd: u64, frame_id: u64) -> bool
+    fn on_pointer_device_change(handle: u64, reason: u32)
+    fn on_pointer_device_removed(handle: u64)
+    fn on_pointer_touch_hit_test(recipient: u64, pointer_id: u32, pt: WinPoint, bounds: WinRect, visible: WinRect, orientation: u32) -> Option<u64>
+
+    // --- Menu, cursor, metrics, SPI, registry, IME, codepage ---
+    fn is_menu(hmenu: u64) -> bool
+    fn get_sys_color_brush(index: i32) -> u64
+    fn set_sys_colors(indices: [i32], colors: [u32])
+    fn get_system_metrics(index: i32) -> Option<i32>
+    fn fill_rect(hdc: u64, rect: WinRect, hbr: u64)
+    fn load_cursor_arrow() -> u64
+    fn set_cursor(hcur: u64)
+    fn cursor_pos() -> WinPoint
+    fn spi_set(action: u32, ui_param: u32, pv_param: u64)
+    fn reg_query_hkcu(subkey: str, value_name: str) -> Option<HostRegValue>
+    fn imm_set_hot_key(id: u32, mods: u32, vk: u32, hkl: u64, action: u32) -> Option<bool>
+    fn imm_load_ime(hkl: u64) -> Option<bool>
+    fn imm_switch_layout(old_hkl: u64, new_hkl: u64) -> Option<bool>
+    fn imm_free_layout(hkl: u64) -> Option<bool>
+    fn get_oemcp() -> Option<u32>
+    fn oem_byte_to_wide(b: u8) -> Option<u16>
+    fn translate_host_key(mac: u16, shift: bool, caps: bool, option: bool, ctrl: bool, preserve: bool, dead_key: u32) -> (HostKeyTranslate, u32)
+    fn map_virtual_key_ex(code: u32, map_type: u32, hkl: u64) -> Option<u32>
+
+    // --- GDI regions, brushes, DC ---
+    fn gdi_create_solid_brush(color: u32) -> u64
+    fn gdi_create_hatch_brush_8x8() -> u64
+    fn gdi_pat_blt_with_brush(hdc: u64, hbr: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> Option<bool>
+    fn gdi_snapshot_region(hrgn: u64) -> Option<Vec<WinRect>>
+    fn gdi_take_region(hrgn: u64) -> Option<Vec<WinRect>>
+    fn gdi_replace_region(hrgn: u64, rects: [WinRect]) -> i32
+    fn gdi_get_dc_org(hdc: u64) -> Option<WinPoint>
+    fn gdi_get_layout(hdc: u64) -> u32
+    fn gdi_dc_layout_width(hdc: u64) -> Option<i32>
+    fn gdi_exclude_clip_region(hdc: u64, rects: [WinRect]) -> i32
+    fn gdi_dp_to_lp_rect(hwnd: u64, rect: WinRect) -> Option<WinRect>
+    fn gdi_set_paint_clip(hwnd: u64, rects: [WinRect]) -> Option<(u64, i32)>
+    fn gdi_restore_paint_clip(hwnd: u64, hdc: u64, has_prev: bool, prev: [WinRect])
+    fn visible_window_region(hwnd: u64, outer: bool) -> Option<Vec<WinRect>>
+    fn window_class_style(hwnd: u64) -> u32
+    fn dce_refresh(hwnd: u64)
+
+    // --- Display / DPI / monitors / PTP / security ---
+    fn system_dpi() -> u32
+    fn process_dpi_context() -> Option<u32>
+    fn thread_dpi_context() -> Option<u32>
+    fn dpi_for_window(hwnd: u64) -> Option<u32>
+    fn monitor_dpi_for_window(hwnd: u64) -> Option<u32>
+    fn dialog_base_units_96() -> Option<(i32, i32)>
+    fn virtual_screen() -> Option<WinRect>
+    fn monitors() -> Option<Vec<HostMonitor>>
+    fn primary_display_adapter() -> Option<HostAdapterInfo>
+    fn ccd_adapter_luid() -> u64
+    fn hmonitor_for_id(id: u32) -> u64
+    fn native_display_active() -> bool
+    fn live_ptp_devices() -> Vec<HostPtpDevice>
+    fn live_ptp_device(handle: u64) -> Option<HostPtpDevice>
+    fn is_app_container() -> Option<bool>
+
+    // --- `win32u` syscall hooks ---
+    fn nt_get_input_desktop() -> Option<u64>
+    fn nt_suppress_window_display_change(hwnd: u64, suppress: bool) -> Option<bool>
+    fn nt_is_window_display_change_suppressed(hwnd: u64) -> Option<bool>
+    fn nt_set_cursor_contents(handle: u64, icon_info_va: u64) -> Option<bool>
+    fn nt_update_per_user_imm_enabling()
+    fn nt_hwnd_query_redir_update(hwnd: u64) -> Option<HostRedirUpdate>
+    fn nt_hwnd_query_redir_flags(hwnd: u64) -> Option<u32>
+    fn nt_hwnd_set_redir_flags(hwnd: u64, flags: u32) -> Option<bool>
+    fn nt_mag_set_input_transform(payload36: [u8]) -> Option<bool>
+    fn nt_mag_get_input_transform() -> Option<Vec<u8>>
+    fn nt_transform_point(pt: WinPoint, from_bits: u32, to_bits: u32) -> Option<WinPoint>
+    fn nt_transform_rect(rect: WinRect, from_bits: u32, to_bits: u32) -> Option<WinRect>
+    fn nt_get_dpi_for_current_process() -> Option<u32>
+    fn nt_get_oem_bitmap_size(id: u32) -> Option<HostSize>
+}
+
+/// Honest fail-closed default layer when no host services are wired.
+pub layer User32DHost.Unavailable: User32DHost {
+    fn current_tid() -> u32 { 0u32 }
+    fn current_pid() -> u32 { 0u32 }
+    fn tick_ms() -> Option<u32> { .None }
+    fn qpc_now() -> Option<u64> { .None }
+    fn mem_valid(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+
+    fn desktop_hwnd() -> u64 { DESKTOP_HWND_VAL }
+    fn desktop_handle_allowed(_hwnd: u64) -> bool { true }
+    fn window_info(_hwnd: u64) -> Option<HostWindowInfo> { .None }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn is_window_visible(_hwnd: u64) -> bool { false }
+    fn window_rect_screen(_hwnd: u64) -> Option<WinRect> { .None }
+    fn client_origin_screen(_hwnd: u64) -> Option<WinPoint> { .None }
+    fn client_size(_hwnd: u64) -> Option<(i32, i32)> { .None }
+    fn children_of(_hwnd: u64) -> Vec<u64> { [] }
+    fn top_level_windows() -> Vec<u64> { [] }
+    fn child_layout_offset(_parent_hwnd: u64, _child_rect: WinRect) -> Option<i32> { .None }
+    fn window_from_point(_pt: WinPoint) -> u64 { 0u64 }
+    fn window_has_queue(_tid: u32) -> bool { false }
+    fn ensure_gui_thread() -> Option<bool> { .None }
+    fn current_thread_desktop() -> u64 { 0u64 }
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { false }
+    fn on_interactive_station() -> bool { false }
+    fn set_station_lock(_hwinsta: u64, _locked: bool) -> Option<bool> { .None }
+    fn has_journal_record_hook() -> bool { false }
+    fn acknowledge_attach(_tid: u32) {}
+
+    fn active_window() -> u64 { 0u64 }
+    fn foreground_window() -> u64 { 0u64 }
+    fn focus_window() -> u64 { 0u64 }
+    fn capture_window() -> u64 { 0u64 }
+    fn set_active_window(_hwnd: u64) -> Option<u64> { .None }
+    fn set_capture(_hwnd: u64) -> Option<u64> { .None }
+    fn release_capture_if(_hwnd: u64) -> bool { false }
+    fn get_key_state(_vk: i32) -> i16 { 0i16 }
+    fn async_key_down(_vk: u8) -> bool { false }
+    fn raw_device_kind(h_device: u64) -> HostRawKind {
+        if h_device == UGA_RAW_MOUSE_HANDLE || h_device == RUST_RAW_MOUSE_HANDLE {
+            .Mouse
+        } else if h_device == UGA_RAW_KEYBOARD_HANDLE || h_device == RUST_RAW_KEYBOARD_HANDLE {
+            .Keyboard
+        } else {
+            .Unknown
+        }
+    }
+    fn raw_hid_info(_inst: u32) -> Option<HostRawHidInfo> { .None }
+    fn deliver_synthetic_hid_raw(_device: u64, _usage_page: u16, _usage: u16, _report: [u8]) {}
+    fn remove_ext_input_device(_device: u64) -> bool { false }
+
+    fn send_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> Option<u64> { .None }
+    fn send_message_timeout(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _flags: u32, _timeout_ms: u32) -> Option<u64> { .None }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { false }
+    fn peek_message(_hwnd: u64, _min_msg: u32, _max_msg: u32, _remove: u32) -> Option<WinMsg> { .None }
+    fn post_quit_message(_code: i32) {}
+    fn wait_input_message(_timeout_ms: u32) -> bool { false }
+    fn def_window_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _ansi: bool) -> u64 { 0u64 }
+    fn queue_set_paint_pending(_hwnd: u64, _pending: bool) {}
+    fn set_window_pos_frame(_hwnd: u64, _redraw: bool) {}
+    fn broadcast_display_change(_bpp: u32, _width: i32, _height: i32) {}
+    fn post_pointer_frame(_hwnd: u64, _tid: u32, _msgs: [WinMsg], _frame_id: u64) -> bool { false }
+    fn pointer_redirect_target(_kind: u32) -> Option<u64> { .None }
+    fn delegate_holds_frame(_tid: u32, _hwnd: u64, _frame_id: u64) -> bool { false }
+    fn on_pointer_device_change(_handle: u64, _reason: u32) {}
+    fn on_pointer_device_removed(_handle: u64) {}
+    fn on_pointer_touch_hit_test(_recipient: u64, _pointer_id: u32, _pt: WinPoint, _bounds: WinRect, _visible: WinRect, _orientation: u32) -> Option<u64> { .None }
+
+    fn is_menu(_hmenu: u64) -> bool { false }
+    fn get_sys_color_brush(_index: i32) -> u64 { 0u64 }
+    fn set_sys_colors(_indices: [i32], _colors: [u32]) {}
+    fn get_system_metrics(_index: i32) -> Option<i32> { .None }
+    fn fill_rect(_hdc: u64, _rect: WinRect, _hbr: u64) {}
+    fn load_cursor_arrow() -> u64 { 0u64 }
+    fn set_cursor(_hcur: u64) {}
+    fn cursor_pos() -> WinPoint { WinPoint { x: 0i32, y: 0i32 } }
+    fn spi_set(_action: u32, _ui_param: u32, _pv_param: u64) {}
+    fn reg_query_hkcu(_subkey: str, _value_name: str) -> Option<HostRegValue> { .None }
+    fn imm_set_hot_key(_id: u32, _mods: u32, _vk: u32, _hkl: u64, _action: u32) -> Option<bool> { .None }
+    fn imm_load_ime(_hkl: u64) -> Option<bool> { .None }
+    fn imm_switch_layout(_old_hkl: u64, _new_hkl: u64) -> Option<bool> { .None }
+    fn imm_free_layout(_hkl: u64) -> Option<bool> { .None }
+    fn get_oemcp() -> Option<u32> { .None }
+    fn oem_byte_to_wide(_b: u8) -> Option<u16> { .None }
+    fn translate_host_key(_mac: u16, _shift: bool, _caps: bool, _option: bool, _ctrl: bool, _preserve: bool, dead_key: u32) -> (HostKeyTranslate, u32) {
+        (.Unavailable, dead_key)
+    }
+    fn map_virtual_key_ex(_code: u32, _map_type: u32, _hkl: u64) -> Option<u32> { .None }
+
+    fn gdi_create_solid_brush(_color: u32) -> u64 { 0u64 }
+    fn gdi_create_hatch_brush_8x8() -> u64 { 0u64 }
+    fn gdi_pat_blt_with_brush(_hdc: u64, _hbr: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> Option<bool> { .None }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<Vec<WinRect>> { .None }
+    fn gdi_take_region(_hrgn: u64) -> Option<Vec<WinRect>> { .None }
+    fn gdi_replace_region(_hrgn: u64, _rects: [WinRect]) -> i32 { 0i32 }
+    fn gdi_get_dc_org(_hdc: u64) -> Option<WinPoint> { .None }
+    fn gdi_get_layout(_hdc: u64) -> u32 { 0u32 }
+    fn gdi_dc_layout_width(_hdc: u64) -> Option<i32> { .None }
+    fn gdi_exclude_clip_region(_hdc: u64, _rects: [WinRect]) -> i32 { 0i32 }
+    fn gdi_dp_to_lp_rect(_hwnd: u64, _rect: WinRect) -> Option<WinRect> { .None }
+    fn gdi_set_paint_clip(_hwnd: u64, _rects: [WinRect]) -> Option<(u64, i32)> { .None }
+    fn gdi_restore_paint_clip(_hwnd: u64, _hdc: u64, _has_prev: bool, _prev: [WinRect]) {}
+    fn visible_window_region(_hwnd: u64, _outer: bool) -> Option<Vec<WinRect>> { .None }
+    fn window_class_style(_hwnd: u64) -> u32 { 0u32 }
+    fn dce_refresh(_hwnd: u64) {}
+
+    fn system_dpi() -> u32 { DEFAULT_DPI }
+    fn process_dpi_context() -> Option<u32> { .None }
+    fn thread_dpi_context() -> Option<u32> { .None }
+    fn dpi_for_window(_hwnd: u64) -> Option<u32> { .None }
+    fn monitor_dpi_for_window(_hwnd: u64) -> Option<u32> { .None }
+    fn dialog_base_units_96() -> Option<(i32, i32)> { .None }
+    fn virtual_screen() -> Option<WinRect> { .None }
+    fn monitors() -> Option<Vec<HostMonitor>> { .None }
+    fn primary_display_adapter() -> Option<HostAdapterInfo> { .None }
+    fn ccd_adapter_luid() -> u64 { 0x0000_063Au64 }
+    fn hmonitor_for_id(_id: u32) -> u64 { 0u64 }
+    fn native_display_active() -> bool { false }
+    fn live_ptp_devices() -> Vec<HostPtpDevice> { [] }
+    fn live_ptp_device(_handle: u64) -> Option<HostPtpDevice> { .None }
+    fn is_app_container() -> Option<bool> { .None }
+
+    fn nt_get_input_desktop() -> Option<u64> { .None }
+    fn nt_suppress_window_display_change(_hwnd: u64, _suppress: bool) -> Option<bool> { .None }
+    fn nt_is_window_display_change_suppressed(_hwnd: u64) -> Option<bool> { .None }
+    fn nt_set_cursor_contents(_handle: u64, _icon_info_va: u64) -> Option<bool> { .None }
+    fn nt_update_per_user_imm_enabling() {}
+    fn nt_hwnd_query_redir_update(_hwnd: u64) -> Option<HostRedirUpdate> { .None }
+    fn nt_hwnd_query_redir_flags(_hwnd: u64) -> Option<u32> { .None }
+    fn nt_hwnd_set_redir_flags(_hwnd: u64, _flags: u32) -> Option<bool> { .None }
+    fn nt_mag_set_input_transform(_payload36: [u8]) -> Option<bool> { .None }
+    fn nt_mag_get_input_transform() -> Option<Vec<u8>> { .None }
+    fn nt_transform_point(_pt: WinPoint, _from_bits: u32, _to_bits: u32) -> Option<WinPoint> { .None }
+    fn nt_transform_rect(_rect: WinRect, _from_bits: u32, _to_bits: u32) -> Option<WinRect> { .None }
+    fn nt_get_dpi_for_current_process() -> Option<u32> { .None }
+    fn nt_get_oem_bitmap_size(_id: u32) -> Option<HostSize> { .None }
+}

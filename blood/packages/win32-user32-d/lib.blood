@@ -1,0 +1,939 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ (input, monitor, named_more,
+// desktop400, u_scale, window/hit, window/paint) and Wine 12.0-rc2
+// include/winuser.h, dlls/user32/, and dlls/win32u/.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core constants, geometry/region types, Win64 argument envelope, unaligned-
+/// safe `port_guest_mem` (`align 1`) helpers, and caller-owned `User32DState`
+/// (with idempotent `.destroy()`) for `win32_user32_d` (slot `0x29`).
+namespace win32_user32_d
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const USER32_DLL: str = "user32.dll"
+/// Forward target DLL for `input.rs` `win32u` delegation re-exports.
+pub const WIN32U_DLL: str = "win32u.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_2900_0000..+0x100_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2900_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of named `FnPtr` exports in `[0, NAMED_EXPORT_COUNT)`.
+pub const NAMED_EXPORT_COUNT: u64 = 114u64
+/// Number of ordinal-only (`-noname`) `FnPtr` exports in `[114, 141)`.
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 27u64
+/// Total number of `FnPtr` exports dispatched by `win32_user32_d`.
+pub const EXPORT_COUNT: u64 = NAMED_EXPORT_COUNT + ORDINAL_ONLY_EXPORT_COUNT
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of direct `.Forward` exports targeting `win32u.dll`.
+pub const FORWARD_COUNT: u64 = 6u64
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Total fixed PE32+ ordinals bound (`27` ord-only + `5` named@ord `FnPtr` + `6` named@ord `Forward`).
+pub const FIXED_ORDINAL_COUNT: u64 = 38u64
+
+/// Offset from `RSP` to argument 4 in `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to argument 4 on raw Win64 callee entry (past return address + shadow space).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Win32 error, boolean, handle, and window constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_U64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const DESKTOP_HWND_VAL: u64 = 0x0001_0010u64
+pub const HWND_BROADCAST_VAL: u64 = 0xFFFFu64
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_OUTOFMEMORY: u32 = 14u32
+pub const ERR_NOT_READY: u32 = 21u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_BUSY: u32 = 170u32
+pub const ERR_NO_DATA: u32 = 232u32
+pub const ERR_INVALID_ADDRESS: u32 = 487u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const ERR_NO_MORE_USER_HANDLES: u32 = 1158u32
+pub const ERR_POINT_NOT_FOUND: u32 = 1171u32
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERR_INVALID_MENU_HANDLE: u32 = 1401u32
+pub const ERR_INVALID_KEYBOARD_HANDLE: u32 = 1457u32
+pub const ERR_INVALID_MONITOR_HANDLE: u32 = 1461u32
+pub const ERR_BAD_CONFIGURATION: u32 = 1610u32
+pub const ERR_NOT_ENOUGH_QUOTA: u32 = 1816u32
+
+pub const DEFAULT_HKL: u64 = 0x0409_0409u64
+pub const DEFAULT_DPI: u32 = 96u32
+
+/// Dense low-32 handle base values (top byte `0x00`, matching Rust `user32`).
+pub const SYNTH_PTR_DEV_BASE: u64 = 0x5A00_0000u64
+pub const LEGACY_PACKET_BASE: u64 = 0x5A10_0000u64
+pub const GENERIC_HID_DEV_BASE: u64 = 0x5C00_0000u64
+pub const GENERIC_HID_DEV_LIMIT: u64 = 0x5D00_0000u64
+
+/// Canonical raw-input pseudo-handles (matching `win32_user_gdi_advapi` and Rust `user32`).
+pub const UGA_RAW_MOUSE_HANDLE: u64 = 0x0001_0201u64
+pub const UGA_RAW_KEYBOARD_HANDLE: u64 = 0x0001_0202u64
+pub const RUST_RAW_MOUSE_HANDLE: u64 = 0x0001_0001u64
+pub const RUST_RAW_KEYBOARD_HANDLE: u64 = 0x0001_0002u64
+
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020u32
+pub const WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+
+pub const WM_CREATE: u32 = 0x0001u32
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_PAINT: u32 = 0x000Fu32
+pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_ERASEBKGND: u32 = 0x0014u32
+pub const WM_SETTINGCHANGE: u32 = 0x001Au32
+pub const WM_SETCURSOR: u32 = 0x0020u32
+pub const WM_MOUSEACTIVATE: u32 = 0x0021u32
+pub const WM_INPUTLANGCHANGE: u32 = 0x0051u32
+pub const WM_NCCREATE: u32 = 0x0081u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_NCHITTEST: u32 = 0x0084u32
+pub const WM_NCPAINT: u32 = 0x0085u32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_CHAR: u32 = 0x0102u32
+pub const WM_SYSKEYDOWN: u32 = 0x0104u32
+pub const WM_SYSCHAR: u32 = 0x0106u32
+pub const WM_GESTURE: u32 = 0x0119u32
+pub const WM_MOUSEFIRST: u32 = 0x0200u32
+pub const WM_MOUSEMOVE: u32 = 0x0200u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_MOUSELAST: u32 = 0x020Eu32
+pub const WM_POINTERDEVICECHANGE: u32 = 0x0238u32
+pub const WM_POINTERDEVICEINRANGE: u32 = 0x0239u32
+pub const WM_POINTERDEVICEOUTOFRANGE: u32 = 0x023Au32
+pub const WM_TOUCH: u32 = 0x0240u32
+pub const WM_POINTERUPDATE: u32 = 0x0245u32
+pub const WM_POINTERDOWN: u32 = 0x0246u32
+pub const WM_POINTERUP: u32 = 0x0247u32
+pub const WM_POINTERENTER: u32 = 0x0249u32
+pub const WM_POINTERLEAVE: u32 = 0x024Au32
+pub const WM_TOUCHHITTESTING: u32 = 0x024Du32
+pub const WM_DPICHANGED: u32 = 0x02E0u32
+pub const WM_CLOAKED_STATE_CHANGED: u32 = 0x0347u32
+pub const WM_USER: u32 = 0x0400u32
+
+pub const PT_POINTER: u32 = 1u32
+pub const PT_TOUCH: u32 = 2u32
+pub const PT_PEN: u32 = 3u32
+pub const PT_MOUSE: u32 = 4u32
+pub const PT_TOUCHPAD: u32 = 5u32
+
+pub const POINTER_FLAG_NEW: u32 = 0x0000_0001u32
+pub const POINTER_FLAG_INRANGE: u32 = 0x0000_0002u32
+pub const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004u32
+pub const POINTER_FLAG_FIRSTBUTTON: u32 = 0x0000_0010u32
+pub const POINTER_FLAG_PRIMARY: u32 = 0x0000_2000u32
+pub const POINTER_FLAG_CONFIDENCE: u32 = 0x0000_4000u32
+pub const POINTER_FLAG_CANCELED: u32 = 0x0000_8000u32
+pub const POINTER_FLAG_DOWN: u32 = 0x0001_0000u32
+pub const POINTER_FLAG_UPDATE: u32 = 0x0002_0000u32
+pub const POINTER_FLAG_UP: u32 = 0x0004_0000u32
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Basic Win32 geometry & message structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct WinPoint {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WinRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn WinRect.width(r: WinRect) -> i32 {
+    if r.right <= r.left { 0i32 } else { sat_sub_i32(r.right, r.left) }
+}
+
+pub fn WinRect.height(r: WinRect) -> i32 {
+    if r.bottom <= r.top { 0i32 } else { sat_sub_i32(r.bottom, r.top) }
+}
+
+pub fn WinRect.is_empty(r: WinRect) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+pub fn WinRect.contains(r: WinRect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn WinRect.intersect(a: WinRect, b: WinRect) -> Option<WinRect> {
+    let l = if a.left > b.left { a.left } else { b.left }
+    let t = if a.top > b.top { a.top } else { b.top }
+    let r = if a.right < b.right { a.right } else { b.right }
+    let bm = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    if l < r && t < bm {
+        .Some(WinRect { left: l, top: t, right: r, bottom: bm })
+    } else {
+        .None
+    }
+}
+
+pub fn WinRect.normalize(left: i32, top: i32, right: i32, bottom: i32) -> WinRect {
+    let l = if left <= right { left } else { right }
+    let r = if left <= right { right } else { left }
+    let t = if top <= bottom { top } else { bottom }
+    let bm = if top <= bottom { bottom } else { top }
+    WinRect { left: l, top: t, right: r, bottom: bm }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WinMsg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: u64 = 0u64
+    pub time: u32 = 0u32
+    pub pt: WinPoint = WinPoint { x: 0i32, y: 0i32 }
+}
+
+/// Disjoint-band rectangle region data mirroring `gdi32::RegionData`.
+@derive(Default, Eq, Show)
+pub struct RegionRects {
+    pub rects: Vec<WinRect> = []
+    pub extents: WinRect = WinRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+pub fn RegionRects.empty() -> RegionRects {
+    RegionRects { rects: [], extents: WinRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 } }
+}
+
+pub fn RegionRects.from_rect(left: i32, top: i32, right: i32, bottom: i32) -> RegionRects {
+    let r = WinRect.normalize(left, top, right, bottom)
+    if r.is_empty() { return RegionRects.empty() }
+    RegionRects { rects: [r], extents: r }
+}
+
+pub fn RegionRects.from_list(move raw: Vec<WinRect>) -> RegionRects {
+    let out: Vec<WinRect> = []
+    let has = false
+    let l = 0i32
+    let t = 0i32
+    let r = 0i32
+    let b = 0i32
+    for item in raw {
+        let nr = WinRect.normalize(item.left, item.top, item.right, item.bottom)
+        if nr.is_empty() { continue }
+        if !has {
+            l = nr.left
+            t = nr.top
+            r = nr.right
+            b = nr.bottom
+            has = true
+        } else {
+            if nr.left < l { l = nr.left }
+            if nr.top < t { t = nr.top }
+            if nr.right > r { r = nr.right }
+            if nr.bottom > b { b = nr.bottom }
+        }
+        out.push(nr)
+    }
+    if !has { return RegionRects.empty() }
+    RegionRects { rects: move out, extents: WinRect { left: l, top: t, right: r, bottom: b } }
+}
+
+pub fn RegionRects.complexity(reg: RegionRects) -> i32 {
+    if reg.rects.is_empty() {
+        1i32 // NULLREGION
+    } else if reg.rects.len() == 1u64 {
+        2i32 // SIMPLEREGION
+    } else {
+        3i32 // COMPLEXREGION
+    }
+}
+
+pub fn RegionRects.offset(reg: RegionRects, dx: i32, dy: i32) -> Option<RegionRects> {
+    if reg.rects.is_empty() { return .Some(RegionRects.empty()) }
+    if checked_add_i32(reg.extents.left, dx).is_none()
+        || checked_add_i32(reg.extents.right, dx).is_none()
+        || checked_add_i32(reg.extents.top, dy).is_none()
+        || checked_add_i32(reg.extents.bottom, dy).is_none()
+    {
+        return .None
+    }
+    let out: Vec<WinRect> = []
+    for r in reg.rects {
+        let .Some(nl) = checked_add_i32(r.left, dx) else { return .None }
+        let .Some(nt) = checked_add_i32(r.top, dy) else { return .None }
+        let .Some(nr) = checked_add_i32(r.right, dx) else { return .None }
+        let .Some(nb) = checked_add_i32(r.bottom, dy) else { return .None }
+        out.push(WinRect { left: nl, top: nt, right: nr, bottom: nb })
+    }
+    .Some(RegionRects.from_list(move out))
+}
+
+pub fn RegionRects.mirror(reg: RegionRects, width: i32) -> Option<RegionRects> {
+    if reg.rects.is_empty() { return .Some(RegionRects.empty()) }
+    let out: Vec<WinRect> = []
+    for r in reg.rects {
+        let .Some(nl) = checked_sub_i32(width, r.right) else { return .None }
+        let .Some(nr) = checked_sub_i32(width, r.left) else { return .None }
+        out.push(WinRect { left: nl, top: r.top, right: nr, bottom: r.bottom })
+    }
+    .Some(RegionRects.from_list(move out))
+}
+
+priv fn subtract_one(a: WinRect, b: WinRect, mut out: Vec<WinRect>) {
+    let .Some(c) = a.intersect(b) else {
+        out.push(a)
+        return
+    }
+    if a.top < c.top {
+        out.push(WinRect { left: a.left, top: a.top, right: a.right, bottom: c.top })
+    }
+    if c.bottom < a.bottom {
+        out.push(WinRect { left: a.left, top: c.bottom, right: a.right, bottom: a.bottom })
+    }
+    if a.left < c.left {
+        out.push(WinRect { left: a.left, top: c.top, right: c.left, bottom: c.bottom })
+    }
+    if c.right < a.right {
+        out.push(WinRect { left: c.right, top: c.top, right: a.right, bottom: c.bottom })
+    }
+}
+
+pub fn RegionRects.intersect(a: RegionRects, b: RegionRects) -> RegionRects {
+    if a.rects.is_empty() || b.rects.is_empty() { return RegionRects.empty() }
+    let out: Vec<WinRect> = []
+    for ra in a.rects {
+        for rb in b.rects {
+            if ra.intersect(rb) is .Some(c) {
+                out.push(c)
+            }
+        }
+    }
+    RegionRects.from_list(move out)
+}
+
+pub fn RegionRects.subtract(a: RegionRects, b: RegionRects) -> RegionRects {
+    if a.rects.is_empty() || b.rects.is_empty() { return a.clone() }
+    let cur = a.rects.clone()
+    for rb in b.rects {
+        let next: Vec<WinRect> = []
+        for ra in cur {
+            subtract_one(ra, rb, mut next)
+            if next.len() > 4096u64 {
+                return RegionRects.from_list(move next)
+            }
+        }
+        cur = move next
+        if cur.is_empty() { break }
+    }
+    RegionRects.from_list(move cur)
+}
+
+pub fn RegionRects.union(a: RegionRects, b: RegionRects) -> RegionRects {
+    if a.rects.is_empty() { return b.clone() }
+    if b.rects.is_empty() { return a.clone() }
+    let diff = RegionRects.subtract(b, a)
+    let out = a.rects.clone()
+    for r in diff.rects {
+        out.push(r)
+        if out.len() >= 4096u64 { break }
+    }
+    RegionRects.from_list(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Checked / saturating / wrapping integer helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn u32_to_rax(v: u32) -> u64 { v.to_u64() }
+pub fn i16_to_rax(v: i16) -> u64 { v.to_i32().cast_unsigned().to_u64() }
+pub fn bool_to_i32(b: bool) -> i32 { if b { WIN32_TRUE } else { WIN32_FALSE } }
+
+pub fn u16_to_i16(v: u16) -> i16 {
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+pub fn i16_to_u16(v: i16) -> u16 {
+    if v < 0i16 { (v.to_i32() + 65536i32).to_u16() } else { v.to_u16() }
+}
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s < std.i32.MIN.to_i64() || s > std.i32.MAX.to_i64() { .None } else { .Some(s.to_i32()) }
+}
+
+pub fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() - b.to_i64()
+    if s < std.i32.MIN.to_i64() || s > std.i32.MAX.to_i64() { .None } else { .Some(s.to_i32()) }
+}
+
+pub fn checked_neg_i32(a: i32) -> Option<i32> {
+    checked_sub_i32(0i32, a)
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if s < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { s.to_i32() }
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    if s > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if s < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { s.to_i32() }
+}
+
+pub fn sat_neg_i32(a: i32) -> i32 {
+    sat_sub_i32(0i32, a)
+}
+
+pub fn sat_mul_i32(a: i32, b: i32) -> i32 {
+    let p = a.to_i64() * b.to_i64()
+    if p > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if p < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { p.to_i32() }
+}
+
+pub fn sat_mul_u32(a: u32, b: u32) -> u32 {
+    let p = a.to_u64() * b.to_u64()
+    if p > std.u32.MAX.to_u64() { std.u32.MAX } else { p.to_u32() }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn abs_diff_i32(a: i32, b: i32) -> u32 {
+    let d = a.to_i64() - b.to_i64()
+    if d < 0i64 { (0i64 - d).to_u32() } else { d.to_u32() }
+}
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+pub fn mul_div_i32(x: i32, target: u32, source: u32) -> Option<i32> {
+    if source == 0u32 || target == 0u32 { return .None }
+    let product = x.to_i64() * target.to_i64()
+    let half = (source / 2u32).to_i64()
+    let rounded = if product < 0i64 { product - half } else { product + half }
+    let q = rounded / source.to_i64()
+    if q < std.i32.MIN.to_i64() || q > std.i32.MAX.to_i64() { .None } else { .Some(q.to_i32()) }
+}
+
+pub fn make_long_u64(lo: i32, hi: i32) -> u64 {
+    let l = (lo.cast_unsigned() & 0xFFFFu32).to_u64()
+    let h = (hi.cast_unsigned() & 0xFFFFu32).to_u64()
+    let packed = (l | (h << 16u64)).to_u32().cast_signed()
+    packed.to_i64().cast_unsigned()
+}
+
+pub fn unpack_point_u64(packed: u64) -> WinPoint {
+    WinPoint {
+        x: low_u32(packed).cast_signed()
+        y: low_u32(packed >> 32u64).cast_signed()
+    }
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = std.text.ascii_lower(a.byte(i))
+        let cb = std.text.ascii_lower(b.byte(i))
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn push_hex_u32_upper(mut s: str, v: u32) {
+    let hex: str = "0123456789ABCDEF"
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((v.to_u64() >> shift) & 0xFu64)
+        s.push(hex[nib..(nib + 1u64)])
+        i += 1u64
+    }
+}
+
+pub fn push_dec_pad4(mut s: str, v: u64) {
+    if v < 10u64 { s.push("000") }
+    else if v < 100u64 { s.push("00") }
+    else if v < 1000u64 { s.push("0") }
+    std.text.push_u64(mut s, v)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument envelope
+// ---------------------------------------------------------------------------
+
+/// Win64 integer register snapshot plus the guest VA of argument 4 (5th arg).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct from an `x86_interp.InterpStop.HostCall` frame (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct from raw Win64 callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Alias for `from_callee_entry` (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args.from_callee_entry(rcx, rdx, r8, r9, rsp)
+}
+
+/// Construct with an explicit guest VA for argument 4 (`index == 4`).
+pub fn Win64Args.from_stack_va(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct from a `win32_abi_core.Context` (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_callee_entry(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.stack_args_va == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(va) = checked_add64(a.stack_args_va, slot) else { return .None }
+            rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// LastError, TID/PID, monotonic clock, and unaligned guest memory (`align 1`)
+// ---------------------------------------------------------------------------
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN32_FALSE
+}
+
+pub fn current_tid() -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let host_tid = User32DHost.current_tid()
+    if host_tid != 0u32 { return host_tid }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 && teb_va <= std.u64.MAX - win32_abi_core.TEB_CLIENT_ID_THREAD {
+        if rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(v) && v != 0u64 {
+            let low = low_u32(v)
+            if low != 0u32 { return low }
+        }
+    }
+    let tid = low_u32(port_guest_mem.thr_self_id())
+    if tid == 0u32 { 1u32 } else { tid }
+}
+
+pub fn current_pid() -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let host_pid = User32DHost.current_pid()
+    if host_pid != 0u32 { return host_pid }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 && teb_va <= std.u64.MAX - win32_abi_core.TEB_CLIENT_ID_PROCESS {
+        if rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(v) && v != 0u64 {
+            let low = low_u32(v)
+            if low != 0u32 { return low }
+        }
+    }
+    1u32
+}
+
+@overflow(wrap)
+pub fn tick_ms() -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if User32DHost.tick_ms() is .Some(t) { return t }
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0u64 { return 0u32 }
+    let ticks = port_guest_mem.cntvct()
+    let secs = ticks / freq
+    let rem = ticks % freq
+    let sub_ms = if freq <= 0x0010_0000_0000_0000u64 {
+        (rem * 1000u64) / freq
+    } else {
+        rem / (freq / 1000u64)
+    }
+    low_u32((secs * 1000u64) + sub_ms)
+}
+
+pub fn qpc_now() -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if User32DHost.qpc_now() is .Some(q) { return q }
+    port_guest_mem.cntvct()
+}
+
+pub fn span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    addr != 0u64 && checked_add64(addr, len).is_some()
+}
+
+pub fn guest_valid(addr: u64, len: u64, write: bool) -> bool needs { User32DHost } {
+    if len == 0u64 { return addr != 0u64 }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
+    match User32DHost.mem_valid(addr, len, write) {
+        .Some(ok) => ok
+        .None => true
+    }
+}
+
+pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if rd_u32(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+}
+
+pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !span_ok(addr, len) { return .None }
+    let buf = std.bytes.Bytes.zeroed(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.slice_mut(0u64, len), len)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if !span_ok(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+pub fn wr_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !span_ok(addr, len) { return false }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+pub fn rd_point(addr: u64) -> Option<WinPoint> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    .Some(WinPoint {
+        x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+    })
+}
+
+pub fn wr_point(addr: u64, p: WinPoint) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, p.x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, p.y.cast_unsigned())
+    true
+}
+
+pub fn rd_rect(addr: u64) -> Option<WinRect> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 16u64) { return .None }
+    .Some(WinRect {
+        left: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        top: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+        right: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).cast_signed()
+        bottom: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).cast_signed()
+    })
+}
+
+pub fn wr_rect(addr: u64, r: WinRect) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 16u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, r.left.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, r.top.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, r.right.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, r.bottom.cast_unsigned())
+    true
+}
+
+pub fn rd_guest_text(addr: u64, ansi: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if addr == 0u64 || max_units == 0u64 { return .None }
+    if ansi {
+        let out = std.bytes.Bytes.new()
+        for i in 0u64..max_units {
+            let .Some(va) = checked_add64(addr, i) else { return .None }
+            if !guest_valid(va, 1u64, false) { return .None }
+            let b = port_guest_mem.GuestMemSys.rd_u8(va)
+            if b == 0u8 {
+                return (try std.bytes.Bytes.into_str(move out)).ok()
+            }
+            out.push_byte(b)
+        }
+        return .None
+    }
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let .Some(va) = checked_add64(addr, i * 2u64) else { return .None }
+        if !guest_valid(va, 2u64, false) { return .None }
+        let u = port_guest_mem.GuestMemSys.rd_u16(va)
+        if u == 0u16 {
+            return (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+        }
+        raw.push_u16_le(u)
+    }
+    .None
+}
+
+/// Write UTF-8 `text` as NUL-terminated UTF-16LE into `cap` code units.
+/// Returns `(written_units_excluding_nul, truncated)`.
+pub fn wr_wide_trunc(dst: u64, cap: u64, text: str) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return (0u64, !text.is_empty()) }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let limit = cap - 1u64
+    let truncated = units.len() > limit
+    let n = if truncated { limit } else { units.len() }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u16(dst + (i * 2u64), units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dst + (n * 2u64), 0u16)
+    (n, truncated)
+}
+
+/// Write UTF-8 `text` as zero-padded UTF-16LE into `cap` code units (always NUL-terminated).
+pub fn wr_wide_fixed(dst: u64, cap: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let _ = wr_zero(dst, cap * 2u64)
+    let _ = wr_wide_trunc(dst, cap, text)
+}
+
+/// Write UTF-8 `text` as NUL-terminated ANSI/UTF-8 into `cap` bytes (truncating on UTF-8 boundary).
+pub fn wr_ansi_trunc(dst: u64, cap: u64, text: str) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return (0u64, !text.is_empty()) }
+    let limit = cap - 1u64
+    let truncated = text.len() > limit
+    let n = if truncated { text.floor_char_boundary(limit) } else { text.len() }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u8(dst + i, text.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(dst + n, 0u8)
+    (n, truncated)
+}
+
+pub fn wr_ansi_fixed(dst: u64, cap: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let _ = wr_zero(dst, cap)
+    let _ = wr_ansi_trunc(dst, cap, text)
+}
+
+// ---------------------------------------------------------------------------
+// Owned package state (`User32DState`) — zero TLS/global slots
+// ---------------------------------------------------------------------------
+
+/// Caller-owned mutable runtime state for all `win32_user32_d` subsystems.
+pub struct User32DState {
+    pub destroyed: bool
+    pub layouts: LayoutState
+    pub groups: InputGroupState
+    pub foreground_locked: bool
+    pub foreground_allowed_pid: u32
+    pub dead_key: u32
+    pub force_numpad: bool
+    pub last_input_has: bool
+    pub last_input_tick: u32
+    pub initial_input_has: bool
+    pub initial_input_tick: u32
+    pub pointer: PointerState
+    pub touch: TouchState
+    pub generic_hid: GenericHidState
+    pub monitors: MonitorState
+    pub named: NamedMoreState
+    pub paint_windows: Map<u64, WindowPaintState>
+    pub window_shapes: Map<u64, RegionRects>
+    pub child_dpi_msg: Set<u64>
+    pub gdi_scaled_dpi_msg: Set<u64>
+    pub mouse_in_pointer_win: Set<u64>
+}
+
+/// Construct a fresh `User32DState`.
+pub fn User32DState.new() -> User32DState {
+    User32DState {
+        destroyed: false
+        layouts: LayoutState.new()
+        groups: InputGroupState.new()
+        foreground_locked: false
+        foreground_allowed_pid: 0u32
+        dead_key: 0u32
+        force_numpad: false
+        last_input_has: false
+        last_input_tick: 0u32
+        initial_input_has: false
+        initial_input_tick: 0u32
+        pointer: PointerState.new()
+        touch: TouchState.new()
+        generic_hid: GenericHidState.new()
+        monitors: MonitorState.new()
+        named: NamedMoreState.new()
+        paint_windows: Map.new()
+        window_shapes: Map.new()
+        child_dpi_msg: Set.new()
+        gdi_scaled_dpi_msg: Set.new()
+        mouse_in_pointer_win: Set.new()
+    }
+}
+
+/// Free-function constructor matching the uniform W2 package contract.
+pub fn new() -> User32DState {
+    User32DState.new()
+}
+
+/// Idempotently release all owned state inside `state`. Subsequent dispatch
+/// calls on a destroyed `User32DState` return `.None`.
+pub fn User32DState.destroy(mut state: User32DState) {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.layouts = LayoutState.empty()
+    state.groups = InputGroupState.new()
+    state.foreground_locked = false
+    state.foreground_allowed_pid = 0u32
+    state.dead_key = 0u32
+    state.force_numpad = false
+    state.last_input_has = false
+    state.last_input_tick = 0u32
+    state.initial_input_has = false
+    state.initial_input_tick = 0u32
+    state.pointer = PointerState.new()
+    state.touch = TouchState.new()
+    state.generic_hid = GenericHidState.new()
+    state.monitors = MonitorState.new()
+    state.named = NamedMoreState.new()
+    state.paint_windows = Map.new()
+    state.window_shapes = Map.new()
+    state.child_dpi_msg = Set.new()
+    state.gdi_scaled_dpi_msg = Set.new()
+    state.mouse_in_pointer_win = Set.new()
+}
+
+/// Record a guest input timestamp for `GetLastInputInfo`.
+pub fn record_last_input(mut state: User32DState, time: u32) {
+    state.last_input_has = true
+    state.last_input_tick = time
+}

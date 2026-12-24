@@ -1,0 +1,1078 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/input.rs and
+// input/{layout,groups,foreground}.rs. Adapted from Wine 11.23/12.0-rc2
+// dlls/user32/{input,misc}.c, dlls/win32u/{input,rawinput,window}.c, and
+// server/queue.c.
+// Copyright 1993 Bob Amstadt, David Metcalfe, 1993, 1994, 2002 Alexandre
+// Julliard, 1996 Albrecht Kleine, 1997 David Faure, 1998 Morten Welinder and
+// Ulrich Weigand, 2002 Bill Medland, 2003 Dmitry Timoshkov, 2012 Henri
+// Verbeet, 2018 Zebediah Figura for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Keyboard layouts, translation, activation/capture/drag-detect, raw input
+/// device info/buffer, `GetLastInputInfo`, `LockSetForegroundWindow`, and
+/// per-input-group thread attachment for `win32_user32_d`.
+namespace win32_user32_d
+
+priv const KLF_ACTIVATE: u32 = 0x0001u32
+priv const KLF_SUBSTITUTE_OK: u32 = 0x0002u32
+priv const KLF_REORDER: u32 = 0x0008u32
+priv const KLF_NOTELLSHELL: u32 = 0x0080u32
+priv const KLF_SETFORPROCESS: u32 = 0x0100u32
+
+priv const RIDI_PREPARSEDDATA: u32 = 0x2000_0005u32
+priv const RIDI_DEVICENAME: u32 = 0x2000_0007u32
+priv const RIDI_DEVICEINFO: u32 = 0x2000_000Bu32
+priv const RIM_TYPEMOUSE: u32 = 0u32
+priv const RIM_TYPEKEYBOARD: u32 = 1u32
+priv const RIM_TYPEHID: u32 = 2u32
+
+priv const FAKE_MOUSE_PATH: str = "\\\\?\\HID#VID_05AC&PID_0001#Mouse#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"
+priv const FAKE_KEYBOARD_PATH: str = "\\\\?\\HID#VID_05AC&PID_0002#Keyboard#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+
+priv const ASFW_ANY: u32 = 0xFFFF_FFFFu32
+priv const SM_CXDRAG: i32 = 68i32
+priv const SM_CYDRAG: i32 = 69i32
+priv const PM_REMOVE: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Keyboard layout state (`input/layout.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct LayoutState {
+    pub order: Vec<u64>
+    pub active: Map<u32, u64>
+    pub pending: Map<u32, (u64, u64)>
+    pub retiring: Set<u64>
+}
+
+pub fn LayoutState.new() -> LayoutState {
+    LayoutState {
+        order: [DEFAULT_HKL]
+        active: Map.new()
+        pending: Map.new()
+        retiring: Set.new()
+    }
+}
+
+pub fn LayoutState.empty() -> LayoutState {
+    LayoutState {
+        order: []
+        active: Map.new()
+        pending: Map.new()
+        retiring: Set.new()
+    }
+}
+
+priv fn layout_current_tid(ls: LayoutState, tid: u32) -> u64 {
+    ls.active.lookup(tid) ?? DEFAULT_HKL
+}
+
+priv fn layout_contains(order: [u64], hkl: u64) -> Option<u64> {
+    for i in 0u64..order.len() {
+        if order[i] == hkl { return .Some(i) }
+    }
+    .None
+}
+
+priv fn layout_in_use(ls: LayoutState, hkl: u64) -> bool {
+    if hkl == DEFAULT_HKL { return true }
+    let akeys = ls.active.keys_view()
+    for i in 0u64..akeys.len() {
+        if ls.active.lookup(akeys[i]) == .Some(hkl) { return true }
+    }
+    let pkeys = ls.pending.keys_view()
+    for i in 0u64..pkeys.len() {
+        if ls.pending.lookup(pkeys[i]) is .Some((a, b)) {
+            if a == hkl || b == hkl { return true }
+        }
+    }
+    false
+}
+
+priv fn canonical_hkl(value: u64) -> Option<u64> {
+    let raw = low_u32(value)
+    let zext = raw.to_u64()
+    let sext = raw.cast_signed().to_i64().cast_unsigned()
+    if value == zext || value == sext { .Some(zext) } else { .None }
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some((b - 0x30u8).to_u64()) }
+    if b >= 0x41u8 && b <= 0x46u8 { return .Some((b - 0x41u8 + 10u8).to_u64()) }
+    if b >= 0x61u8 && b <= 0x66u8 { return .Some((b - 0x61u8 + 10u8).to_u64()) }
+    .None
+}
+
+priv fn parse_klid(s: str) -> Option<u64> {
+    if s.len() != 8u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0u64..8u64 {
+        let .Some(d) = hex_digit(s.byte(i)) else { return .None }
+        val = (val << 4u64) | d
+    }
+    if val == 0x0409u64 || val == DEFAULT_HKL { return .Some(DEFAULT_HKL) }
+    if (val >> 28u64) == 0xEu64 && (val & 0xFFFFu64) != 0u64 { return .Some(val) }
+    .None
+}
+
+priv fn layout_substitution(key: str) -> Option<str> needs { User32DHost } {
+    if User32DHost.reg_query_hkcu("Keyboard Layout\\Substitutes", key) is .Some(.Sz(v)) {
+        if v.len() == 8u64 { return .Some(v) }
+    }
+    .None
+}
+
+priv fn rotate_order_front(mut order: Vec<u64>, idx: u64) {
+    let n = order.len()
+    if n <= 1u64 || idx == 0u64 || idx >= n { return }
+    let next: Vec<u64> = []
+    for i in idx..n { next.push(order[i]) }
+    for i in 0u64..idx { next.push(order[i]) }
+    order = move next
+}
+
+priv fn rotate_order_prefix_right(mut order: Vec<u64>, idx: u64) {
+    let n = order.len()
+    if n <= 1u64 || idx == 0u64 || idx >= n { return }
+    let chosen = order[idx]
+    let next: Vec<u64> = [chosen]
+    for i in 0u64..idx { next.push(order[i]) }
+    for i in (idx + 1u64)..n { next.push(order[i]) }
+    order = move next
+}
+
+pub fn api_get_keyboard_layout(state: User32DState, tid: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let target = if tid == 0u32 { current_tid() } else { tid }
+    layout_current_tid(state.layouts, target)
+}
+
+pub fn api_get_keyboard_layout_list(
+    state: User32DState,
+    count: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if count < 0i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let total = state.layouts.order.len()
+    if count == 0i32 || out_va == 0u64 {
+        return total.to_i32()
+    }
+    let cap = count.to_u64()
+    let n = if total < cap { total } else { cap }
+    if !guest_valid(out_va, n * 8u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    for i in 0u64..n {
+        let _ = wr_u64(out_va + (i * 8u64), state.layouts.order[i])
+    }
+    n.to_i32()
+}
+
+pub fn api_get_keyboard_layout_name(
+    state: User32DState,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let need = if wide { 18u64 } else { 9u64 }
+    if !guest_valid(out_va, need, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let value = api_get_keyboard_layout(state, 0u32)
+    let klid = if value == DEFAULT_HKL { 0x0409u32 } else { low_u32(value) }
+    let text: str = ""
+    push_hex_u32_upper(mut text, klid)
+    if wide {
+        let _ = wr_wide_trunc(out_va, 9u64, text)
+    } else {
+        let _ = wr_ansi_trunc(out_va, 9u64, text)
+    }
+    WIN32_TRUE
+}
+
+pub fn api_activate_keyboard_layout(
+    mut state: User32DState,
+    layout: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ (KLF_REORDER | KLF_SETFORPROCESS))) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let tid = current_tid()
+    let .Some(canon) = canonical_hkl(layout) else {
+        set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
+        return 0u64
+    }
+    let old = layout_current_tid(state.layouts, tid)
+    let n = state.layouts.order.len()
+    let .Some(cur_idx) = layout_contains(state.layouts.order, old) else {
+        set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
+        return 0u64
+    }
+    let next: u64 = if canon == 0u64 {
+        state.layouts.order[(cur_idx + n - 1u64) % n]
+    } else if canon == 1u64 {
+        state.layouts.order[(cur_idx + 1u64) % n]
+    } else if layout_contains(state.layouts.order, canon).is_some() {
+        canon
+    } else {
+        set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
+        return 0u64
+    }
+    if state.layouts.retiring.contains(next) {
+        set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
+        return 0u64
+    }
+    if state.layouts.pending.contains(tid) {
+        set_last_error(ERR_BUSY)
+        return 0u64
+    }
+    state.layouts.pending.insert(tid, (old, next))
+    state.layouts.active.insert(tid, next)
+    let ok = if old == next {
+        true
+    } else {
+        User32DHost.imm_switch_layout(old, next) ?? false
+    }
+    let _ = state.layouts.pending.remove(tid)
+    if !ok {
+        state.layouts.active.insert(tid, old)
+        set_last_error(ERR_BUSY)
+        return 0u64
+    }
+    if layout_contains(state.layouts.order, next) is .Some(ni) {
+        if (flags & KLF_REORDER) != 0u32 {
+            rotate_order_prefix_right(mut state.layouts.order, ni)
+        } else {
+            rotate_order_front(mut state.layouts.order, ni)
+        }
+    }
+    if old != next {
+        let foc = User32DHost.focus_window()
+        let act = User32DHost.active_window()
+        let target: u64 = if foc != 0u64 && User32DHost.window_info(foc) is .Some(w) && w.tid == tid {
+            foc
+        } else if act != 0u64 && User32DHost.window_info(act) is .Some(w) && w.tid == tid {
+            act
+        } else {
+            0u64
+        }
+        if target != 0u64 {
+            let _ = User32DHost.send_message(target, WM_INPUTLANGCHANGE, 1u64, next)
+        }
+    }
+    old
+}
+
+pub fn api_load_keyboard_layout(
+    mut state: User32DState,
+    name_va: u64,
+    ansi: bool,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(raw_val) = rd_guest_text(name_va, ansi, 9u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let allowed = KLF_ACTIVATE | KLF_SUBSTITUTE_OK | KLF_REORDER | KLF_NOTELLSHELL | KLF_SETFORPROCESS
+    if (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let value = if (flags & KLF_SUBSTITUTE_OK) != 0u32 {
+        layout_substitution(raw_val) ?? raw_val
+    } else {
+        raw_val
+    }
+    let .Some(hkl) = parse_klid(value) else {
+        set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
+        return 0u64
+    }
+    if hkl != DEFAULT_HKL {
+        let loaded = User32DHost.imm_load_ime(hkl) ?? false
+        if !loaded {
+            set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
+            return 0u64
+        }
+    }
+    if state.layouts.retiring.contains(hkl) {
+        set_last_error(ERR_BUSY)
+        return 0u64
+    }
+    if layout_contains(state.layouts.order, hkl).is_none() {
+        state.layouts.order.push(hkl)
+    }
+    if (flags & (KLF_ACTIVATE | KLF_REORDER)) != 0u32 {
+        if api_activate_keyboard_layout(mut state, hkl, flags & KLF_REORDER) == 0u64 {
+            return 0u64
+        }
+    }
+    hkl
+}
+
+pub fn api_load_keyboard_layout_ex(
+    mut state: User32DState,
+    previous: u64,
+    name_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if previous == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    api_load_keyboard_layout(mut state, name_va, false, flags)
+}
+
+pub fn api_unload_keyboard_layout(
+    mut state: User32DState,
+    layout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(hkl) = canonical_hkl(layout) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if layout_contains(state.layouts.order, hkl).is_none() {
+        return fail_bool(ERR_INVALID_KEYBOARD_HANDLE)
+    }
+    if layout_in_use(state.layouts, hkl) || !state.layouts.retiring.insert(hkl) {
+        return fail_bool(ERR_BUSY)
+    }
+    let ok = User32DHost.imm_free_layout(hkl) ?? false
+    if ok {
+        let kept: Vec<u64> = []
+        for i in 0u64..state.layouts.order.len() {
+            if state.layouts.order[i] != hkl { kept.push(state.layouts.order[i]) }
+        }
+        state.layouts.order = move kept
+    }
+    let _ = state.layouts.retiring.remove(hkl)
+    bool_to_i32(ok)
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard translation & key names (`input.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn wr_utf16_result(chars: [u16], buf_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cap < 1i32 || buf_va == 0u64 || chars.is_empty() { return 0i32 }
+    let cap_u = cap.to_u64()
+    let n = if chars.len() < cap_u { chars.len() } else { cap_u }
+    for i in 0u64..n {
+        let _ = wr_u16(buf_va + (i * 2u64), chars[i])
+    }
+    if n < cap_u {
+        let _ = wr_u16(buf_va + (n * 2u64), 0u16)
+    }
+    n.to_i32()
+}
+
+priv fn forced_numpad_char(enabled: bool, vk: u32, scan: u32) -> Option<u16> {
+    if !enabled || (scan & 0x0100u32) != 0u32 { return .None }
+    let sc = scan & 0xFFu32
+    if vk == 0x2Du32 && sc == 0x52u32 { return .Some(0x30u16) }
+    if vk == 0x23u32 && sc == 0x4Fu32 { return .Some(0x31u16) }
+    if vk == 0x28u32 && sc == 0x50u32 { return .Some(0x32u16) }
+    if vk == 0x22u32 && sc == 0x51u32 { return .Some(0x33u16) }
+    if vk == 0x25u32 && sc == 0x4Bu32 { return .Some(0x34u16) }
+    if vk == 0x0Cu32 && sc == 0x4Cu32 { return .Some(0x35u16) }
+    if vk == 0x27u32 && sc == 0x4Du32 { return .Some(0x36u16) }
+    if vk == 0x24u32 && sc == 0x47u32 { return .Some(0x37u16) }
+    if vk == 0x26u32 && sc == 0x48u32 { return .Some(0x38u16) }
+    if vk == 0x21u32 && sc == 0x49u32 { return .Some(0x39u16) }
+    if vk == 0x2Eu32 && sc == 0x53u32 { return .Some(0x2Eu16) }
+    .None
+}
+
+pub fn api_to_unicode_ex(
+    mut state: User32DState,
+    vk: u32,
+    scan: u32,
+    key_state_va: u64,
+    buf_va: u64,
+    cap: i32,
+    flags: u32,
+    _hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if (scan & 0x8000u32) != 0u32 { return 0i32 }
+    if forced_numpad_char(state.force_numpad, vk, scan) is .Some(ch) {
+        return wr_utf16_result([ch], buf_va, cap)
+    }
+    if !is_character_vk(vk) { return 0i32 }
+    let shift = false
+    let caps = false
+    let ctrl = false
+    let alt = false
+    if key_state_va != 0u64 && guest_valid(key_state_va, 256u64, false) {
+        if rd_bytes(key_state_va, 256u64) is .Some(ks) {
+            shift = ((ks[VK_SHIFT.to_u64()] | ks[VK_LSHIFT.to_u64()] | ks[VK_RSHIFT.to_u64()]) & 0x80u8) != 0u8
+            caps = (ks[VK_CAPITAL.to_u64()] & 1u8) != 0u8
+            ctrl = ((ks[VK_CONTROL.to_u64()] | ks[VK_LCONTROL.to_u64()] | ks[VK_RCONTROL.to_u64()]) & 0x80u8) != 0u8
+            alt = ((ks[VK_MENU.to_u64()] | ks[VK_LMENU.to_u64()] | ks[VK_RMENU.to_u64()]) & 0x80u8) != 0u8
+        }
+    }
+    let preserve = (flags & 0x0004u32) != 0u32
+    let eff_ctrl = ctrl && !alt
+    if vk_to_mac(vk, scan) is .Some(mac) {
+        let (outcome, next_dead) = User32DHost.translate_host_key(mac, shift, caps, alt, eff_ctrl, preserve, state.dead_key)
+        state.dead_key = next_dead
+        match outcome {
+            .Chars { units } => {
+                let norm = normalize_macos_chars(vk, units)
+                return wr_utf16_result(norm, buf_va, cap)
+            }
+            .DeadKey { units } => {
+                let norm = normalize_macos_chars(vk, units)
+                let _ = wr_utf16_result(norm, buf_va, cap)
+                return -1i32
+            }
+            .Empty => return 0i32
+            .Unavailable => {}
+        }
+    }
+    let .Some(ch) = us_char(vk, shift, caps) else { return 0i32 }
+    let lo = ch | 0x20u16
+    let final_ch = if eff_ctrl && lo >= 0x61u16 && lo <= 0x7Au16 { lo - 0x61u16 + 1u16 } else { ch }
+    wr_utf16_result([final_ch], buf_va, cap)
+}
+
+pub fn api_to_ascii_ex(
+    mut state: User32DState,
+    vk: u32,
+    scan: u32,
+    key_state_va: u64,
+    out_va: u64,
+    flags: u32,
+    hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if out_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if (scan & 0x8000u32) != 0u32 { return 0i32 }
+    if forced_numpad_char(state.force_numpad, vk, scan) is .Some(ch) {
+        let _ = wr_u8(out_va, (ch & 0xFFu16).to_u8())
+        return 1i32
+    }
+    if !is_character_vk(vk) { return 0i32 }
+    let shift = false
+    let caps = false
+    let ctrl = false
+    let alt = false
+    if key_state_va != 0u64 && guest_valid(key_state_va, 256u64, false) {
+        if rd_bytes(key_state_va, 256u64) is .Some(ks) {
+            shift = ((ks[VK_SHIFT.to_u64()] | ks[VK_LSHIFT.to_u64()] | ks[VK_RSHIFT.to_u64()]) & 0x80u8) != 0u8
+            caps = (ks[VK_CAPITAL.to_u64()] & 1u8) != 0u8
+            ctrl = ((ks[VK_CONTROL.to_u64()] | ks[VK_LCONTROL.to_u64()] | ks[VK_RCONTROL.to_u64()]) & 0x80u8) != 0u8
+            alt = ((ks[VK_MENU.to_u64()] | ks[VK_LMENU.to_u64()] | ks[VK_RMENU.to_u64()]) & 0x80u8) != 0u8
+        }
+    }
+    let preserve = (flags & 0x0004u32) != 0u32
+    let eff_ctrl = ctrl && !alt
+    let units: Vec<u16> = []
+    let result: i32 = 0i32
+    let resolved = false
+    let _ = hkl
+    if vk_to_mac(vk, scan) is .Some(mac) {
+        let (outcome, next_dead) = User32DHost.translate_host_key(mac, shift, caps, alt, eff_ctrl, preserve, state.dead_key)
+        state.dead_key = next_dead
+        match outcome {
+            .Chars { units: raw } => {
+                units = normalize_macos_chars(vk, raw)
+                result = if units.len() > 2u64 { 2i32 } else { units.len().to_i32() }
+                resolved = true
+            }
+            .DeadKey { units: raw } => {
+                units = normalize_macos_chars(vk, raw)
+                result = -1i32
+                resolved = true
+            }
+            .Empty => {
+                result = 0i32
+                resolved = true
+            }
+            .Unavailable => {}
+        }
+    }
+    if !resolved {
+        let .Some(ch) = us_char(vk, shift, caps) else { return 0i32 }
+        let lo = ch | 0x20u16
+        let fc = if eff_ctrl && lo >= 0x61u16 && lo <= 0x7Au16 { lo - 0x61u16 + 1u16 } else { ch }
+        units = [fc]
+        result = 1i32
+    }
+    if result != 0i32 {
+        let n: u64 = if result < 0i32 { 1u64 } else { result.to_u64() }
+        let raw_u16 = std.bytes.Bytes.new()
+        let take = if n < units.len() { n } else { units.len() }
+        for i in 0u64..take { raw_u16.push_u16_le(units[i]) }
+        let text = (try win32_rt_base.utf16le_to_utf8_lossy(raw_u16.view_of())).ok() ?? ""
+        if text.len() <= 2u64 {
+            for i in 0u64..text.len() {
+                let _ = wr_u8(out_va + i, text.byte(i))
+            }
+        } else {
+            set_last_error(ERR_INSUFFICIENT_BUFFER)
+        }
+    }
+    result
+}
+
+pub fn api_get_kb_code_page() -> u32 needs { User32DHost } {
+    User32DHost.get_oemcp() ?? 437u32
+}
+
+pub fn api_get_keyboard_type(state: User32DState, kind: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let hkl = api_get_keyboard_layout(state, 0u32)
+    let japanese = low_u16(hkl) == 0x0411u16
+    if kind == 0i32 { return if japanese { 7i32 } else { 4i32 } }
+    if kind == 1i32 && japanese {
+        let m0 = User32DHost.map_virtual_key_ex(0xE2u32, 0u32, hkl) ?? map_virtual_key_us(0xE2u32, 0u32)
+        let m1 = User32DHost.map_virtual_key_ex(0x73u32, 1u32, hkl) ?? map_virtual_key_us(0x73u32, 1u32)
+        if m0 == 0x73u32 && m1 == 0xE2u32 { return 2i32 }
+    }
+    if kind == 2i32 { return 12i32 }
+    0i32
+}
+
+pub fn api_oem_key_scan(oem: u16) -> u32 needs { User32DHost } {
+    let b = (oem & 0xFFu16).to_u8()
+    let unit: u16 = match User32DHost.oem_byte_to_wide(b) {
+        .Some(u) => u
+        .None => if b < 0x80u8 { b.to_u16() } else { 0xFFFDu16 }
+    }
+    let key = i16_to_u16(vk_key_scan_w(unit))
+    if key == 0xFFFFu16 { return 0xFFFF_FFFFu32 }
+    let vk = (key & 0xFFu16).to_u32()
+    let scan = User32DHost.map_virtual_key_ex(vk, MAPVK_VK_TO_VSC, 0u64) ?? map_virtual_key_us(vk, MAPVK_VK_TO_VSC)
+    if scan == 0u32 { return 0xFFFF_FFFFu32 }
+    ((key.to_u32() & 0xFF00u32) << 8u32) | scan
+}
+
+pub fn api_get_key_name_text_w(
+    state: User32DState,
+    lparam: i32,
+    buf_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if buf_va == 0u64 || cap <= 0i32 { return 0i32 }
+    let lp = lparam.cast_unsigned()
+    let scan = (lp >> 16u32) & 0xFFu32
+    let ext = ((lp >> 24u32) & 1u32) != 0u32
+    let dont_care = ((lp >> 25u32) & 1u32) != 0u32
+    if scan == 0u32 {
+        let _ = wr_u16(buf_va, 0u16)
+        set_last_error(ERR_SUCCESS)
+        return 0i32
+    }
+    let name: str = match key_name_us(scan, ext, dont_care) {
+        .Some(s) => s
+        .None => {
+            let layout = api_get_keyboard_layout(state, 0u32)
+            let vk = User32DHost.map_virtual_key_ex(scan, MAPVK_VSC_TO_VK, layout) ?? map_virtual_key_us(scan, MAPVK_VSC_TO_VK)
+            let ch = ((User32DHost.map_virtual_key_ex(vk, MAPVK_VK_TO_CHAR, layout) ?? map_virtual_key_us(vk, MAPVK_VK_TO_CHAR)) & 0xFFFFu32).to_u16()
+            if ch == 0u16 {
+                let _ = wr_u16(buf_va, 0u16)
+                set_last_error(ERR_SUCCESS)
+                return 0i32
+            }
+            let raw = std.bytes.Bytes.new()
+            raw.push_u16_le(ch)
+            (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+        }
+    }
+    let (written, truncated) = wr_wide_trunc(buf_va, cap.to_u64(), name)
+    set_last_error(if truncated { ERR_INSUFFICIENT_BUFFER } else { ERR_SUCCESS })
+    written.to_i32()
+}
+
+pub fn api_get_key_name_text_a(
+    state: User32DState,
+    lparam: i32,
+    buf_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if buf_va == 0u64 || cap <= 0i32 { return 0i32 }
+    let lp = lparam.cast_unsigned()
+    let scan = (lp >> 16u32) & 0xFFu32
+    let ext = ((lp >> 24u32) & 1u32) != 0u32
+    let dont_care = ((lp >> 25u32) & 1u32) != 0u32
+    if scan == 0u32 {
+        let _ = wr_u8(buf_va, 0u8)
+        set_last_error(ERR_SUCCESS)
+        return 0i32
+    }
+    let units: Vec<u16> = match key_name_us(scan, ext, dont_care) {
+        .Some(s) => win32_rt_base.utf8_to_utf16_units(s)
+        .None => {
+            let layout = api_get_keyboard_layout(state, 0u32)
+            let vk = User32DHost.map_virtual_key_ex(scan, MAPVK_VSC_TO_VK, layout) ?? map_virtual_key_us(scan, MAPVK_VSC_TO_VK)
+            let ch = ((User32DHost.map_virtual_key_ex(vk, MAPVK_VK_TO_CHAR, layout) ?? map_virtual_key_us(vk, MAPVK_VK_TO_CHAR)) & 0xFFFFu32).to_u16()
+            if ch == 0u16 {
+                let _ = wr_u8(buf_va, 0u8)
+                set_last_error(ERR_SUCCESS)
+                return 0i32
+            }
+            [ch]
+        }
+    }
+    let max_chars = (cap - 1i32).to_u64()
+    let truncated = units.len() > max_chars
+    let n = if truncated { max_chars } else { units.len() }
+    for i in 0u64..n {
+        let _ = wr_u8(buf_va + i, wch_to_cp1252(units[i]))
+    }
+    let _ = wr_u8(buf_va + n, 0u8)
+    set_last_error(if truncated { ERR_INSUFFICIENT_BUFFER } else { ERR_SUCCESS })
+    n.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Activation, capture, DragDetect, raw input, GetLastInputInfo (`input.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn api_set_active_window(hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let old = User32DHost.active_window()
+    if hwnd == 0u64 { return old }
+    match User32DHost.set_active_window(hwnd) {
+        .Some(prev) => prev
+        .None => {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            0u64
+        }
+    }
+}
+
+pub fn api_get_capture(state: User32DState) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let h = User32DHost.capture_window()
+    if h == 0u64 { return 0u64 }
+    let tid = current_tid()
+    if User32DHost.window_info(h) is .Some(w) {
+        if groups_same(state.groups, tid, w.tid) { return h }
+    }
+    0u64
+}
+
+pub fn api_drag_detect(hwnd: u64, packed: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if User32DHost.get_key_state(VK_LBUTTON.to_i32()) >= 0i16 {
+        return WIN32_FALSE
+    }
+    let tid = current_tid()
+    let .Some(w) = User32DHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.tid != tid { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let x = low_i32(packed).to_i64()
+    let y = low_i32(packed >> 32u64).to_i64()
+    let width = (User32DHost.get_system_metrics(SM_CXDRAG) ?? 4i32).to_i64()
+    let height = (User32DHost.get_system_metrics(SM_CYDRAG) ?? 4i32).to_i64()
+    let _ = User32DHost.set_capture(hwnd)
+    let result = WIN32_FALSE
+    let steps: u32 = 0u32
+    while steps < 4096u32 {
+        steps += 1u32
+        if User32DHost.capture_window() != hwnd || !User32DHost.window_exists(hwnd) { break }
+        if User32DHost.async_key_down(VK_ESCAPE) { break }
+        if User32DHost.peek_message(0u64, WM_KEYDOWN, WM_SYSKEYDOWN, 0u32) is .Some(km) {
+            if km.message == WM_QUIT || ((km.message == WM_KEYDOWN || km.message == WM_SYSKEYDOWN) && km.wparam == VK_ESCAPE.to_u64()) {
+                break
+            }
+        }
+        if User32DHost.capture_window() != hwnd { break }
+        let .Some(m) = User32DHost.peek_message(0u64, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE) else {
+            if User32DHost.capture_window() != hwnd { break }
+            if !User32DHost.wait_input_message(50u32) { break }
+            continue
+        }
+        if m.message == WM_QUIT {
+            User32DHost.post_quit_message(low_i32(m.wparam))
+            break
+        }
+        if User32DHost.capture_window() != hwnd || m.message == WM_LBUTTONUP { break }
+        if m.message == WM_MOUSEMOVE {
+            let mx = u16_to_i16(low_u16(m.lparam)).to_i64()
+            let my = u16_to_i16(low_u16(m.lparam >> 16u64)).to_i64()
+            let dx = mx - x
+            let dy = my - y
+            if dx < (0i64 - width) || dx >= width || dy < (0i64 - height) || dy >= height {
+                result = WIN32_TRUE
+                break
+            }
+        }
+    }
+    let _ = User32DHost.release_capture_if(hwnd)
+    result
+}
+
+priv fn hid_inst_from_raw_handle(h: u64) -> Option<u32> {
+    if (h >> 32u64) == 1u64 && low_u32(h) != 0u32 { .Some(low_u32(h)) } else { .None }
+}
+
+pub fn api_get_raw_input_device_info(
+    h_device: u64,
+    cmd: u32,
+    data_va: u64,
+    pcb_size_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if pcb_size_va == 0u64 {
+        set_last_error(ERR_NOACCESS)
+        return 0xFFFF_FFFFu32
+    }
+    if cmd != RIDI_PREPARSEDDATA && cmd != RIDI_DEVICENAME && cmd != RIDI_DEVICEINFO {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0xFFFF_FFFFu32
+    }
+    if !guest_valid(pcb_size_va, 4u64, true) {
+        set_last_error(ERR_NOACCESS)
+        return 0xFFFF_FFFFu32
+    }
+    let kind = User32DHost.raw_device_kind(h_device)
+    let is_mouse = kind is .Mouse
+    let is_kbd = kind is .Keyboard
+    let hid_opt: Option<HostRawHidInfo> = if !is_mouse && !is_kbd {
+        match hid_inst_from_raw_handle(h_device) {
+            .Some(inst) => User32DHost.raw_hid_info(inst)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if !is_mouse && !is_kbd && hid_opt.is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0xFFFF_FFFFu32
+    }
+    let cap = (rd_u32(pcb_size_va) ?? 0u32).to_u64()
+    if cmd == RIDI_DEVICENAME {
+        let name: str = if is_mouse {
+            FAKE_MOUSE_PATH
+        } else if is_kbd {
+            FAKE_KEYBOARD_PATH
+        } else {
+            let .Some(hd) = hid_opt else { return 0xFFFF_FFFFu32 }
+            hd.path.clone()
+        }
+        let need: u64 = if wide {
+            win32_rt_base.utf16_code_unit_len(name) + 1u64
+        } else {
+            name.len() + 1u64
+        }
+        let _ = wr_u32(pcb_size_va, need.to_u32())
+        if data_va == 0u64 { return 0u32 }
+        if cap < need {
+            set_last_error(ERR_INSUFFICIENT_BUFFER)
+            return 0xFFFF_FFFFu32
+        }
+        let byte_len = if wide { need * 2u64 } else { need }
+        if !guest_valid(data_va, byte_len, true) {
+            set_last_error(ERR_NOACCESS)
+            return 0xFFFF_FFFFu32
+        }
+        if wide {
+            let _ = wr_wide_trunc(data_va, cap, name)
+        } else {
+            let _ = wr_ansi_trunc(data_va, cap, name)
+        }
+        return need.to_u32()
+    }
+    if cmd == RIDI_DEVICEINFO {
+        let size: u64 = 32u64
+        let _ = wr_u32(pcb_size_va, 32u32)
+        if data_va == 0u64 { return 0u32 }
+        if cap < size {
+            set_last_error(ERR_INSUFFICIENT_BUFFER)
+            return 0xFFFF_FFFFu32
+        }
+        if !guest_valid(data_va, size, true) {
+            set_last_error(ERR_NOACCESS)
+            return 0xFFFF_FFFFu32
+        }
+        let _ = wr_zero(data_va, size)
+        let _ = wr_u32(data_va, 32u32)
+        if is_mouse {
+            let _ = wr_u32(data_va + 4u64, RIM_TYPEMOUSE)
+            let _ = wr_u32(data_va + 8u64, 1u32)
+            let _ = wr_u32(data_va + 12u64, 5u32)
+            let _ = wr_u32(data_va + 16u64, 1000u32)
+            let _ = wr_u32(data_va + 20u64, 1u32)
+        } else if is_kbd {
+            let _ = wr_u32(data_va + 4u64, RIM_TYPEKEYBOARD)
+            let _ = wr_u32(data_va + 8u64, 4u32)
+            let _ = wr_u32(data_va + 16u64, 1u32)
+            let _ = wr_u32(data_va + 20u64, 12u32)
+            let _ = wr_u32(data_va + 24u64, 3u32)
+            let _ = wr_u32(data_va + 28u64, 104u32)
+        } else if hid_opt is .Some(hd) {
+            let _ = wr_u32(data_va + 4u64, RIM_TYPEHID)
+            let _ = wr_u32(data_va + 8u64, hd.vendor_id.to_u32())
+            let _ = wr_u32(data_va + 12u64, hd.product_id.to_u32())
+            let _ = wr_u32(data_va + 16u64, hd.version.to_u32())
+            let _ = wr_u16(data_va + 20u64, hd.usage_page)
+            let _ = wr_u16(data_va + 22u64, hd.usage)
+        }
+        return 32u32
+    }
+    if hid_opt is .Some(hd) {
+        let need = hd.preparsed.len()
+        let _ = wr_u32(pcb_size_va, need.to_u32())
+        if data_va == 0u64 { return 0u32 }
+        if cap < need {
+            set_last_error(ERR_INSUFFICIENT_BUFFER)
+            return 0xFFFF_FFFFu32
+        }
+        if need > 0u64 {
+            if !guest_valid(data_va, need, true) {
+                set_last_error(ERR_NOACCESS)
+                return 0xFFFF_FFFFu32
+            }
+            let _ = wr_bytes(data_va, hd.preparsed)
+        }
+        return need.to_u32()
+    }
+    let _ = wr_u32(pcb_size_va, 0u32)
+    0u32
+}
+
+pub fn api_get_raw_input_buffer(
+    _data_va: u64,
+    pcb_size_va: u64,
+    _header_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if pcb_size_va != 0u64 && guest_valid(pcb_size_va, 4u64, true) {
+        let _ = wr_u32(pcb_size_va, 0u32)
+    }
+    0u32
+}
+
+pub fn api_get_last_input_info(
+    mut state: User32DState,
+    plii_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if plii_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(plii_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
+    let cb = rd_u32(plii_va) ?? 0u32
+    if cb != 8u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let dw_time = if state.last_input_has {
+        state.last_input_tick
+    } else {
+        if !state.initial_input_has {
+            state.initial_input_tick = tick_ms()
+            state.initial_input_has = true
+        }
+        state.initial_input_tick
+    }
+    let _ = wr_u32(plii_va + 4u64, dw_time)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Foreground lock (`input/foreground.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn api_lock_set_foreground_window(
+    mut state: User32DState,
+    code: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if code == 1u32 {
+        if User32DHost.foreground_window() == 0u64 {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        state.foreground_locked = true
+        state.foreground_allowed_pid = 0u32
+        return WIN32_TRUE
+    }
+    if code == 2u32 {
+        if !state.foreground_locked {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        state.foreground_locked = false
+        let _ = ASFW_ANY
+        return WIN32_TRUE
+    }
+    fail_bool(ERR_INVALID_PARAMETER)
+}
+
+// ---------------------------------------------------------------------------
+// Per-input-group thread attachment (`input/groups.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct GroupSelection {
+    pub active_hwnd: u64 = 0u64
+    pub active_owner: u32 = 0u32
+    pub focus_hwnd: u64 = 0u64
+    pub focus_owner: u32 = 0u32
+}
+
+pub struct InputGroupState {
+    pub owner: Map<u32, u32>
+    pub sel: Map<u32, GroupSelection>
+    /// Packed sorted pair `(min(a,b) << 32) | max(a,b)` -> refcount.
+    pub links: Map<u64, u32>
+    pub no_merge: Set<u32>
+    pub block_owner: u32
+}
+
+pub fn InputGroupState.new() -> InputGroupState {
+    InputGroupState {
+        owner: Map.new()
+        sel: Map.new()
+        links: Map.new()
+        no_merge: Set.new()
+        block_owner: 0u32
+    }
+}
+
+priv fn pack_pair(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn group_root(g: InputGroupState, tid: u32) -> u32 {
+    g.owner.lookup(tid) ?? tid
+}
+
+pub fn groups_same(g: InputGroupState, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    group_root(g, a) == group_root(g, b)
+}
+
+pub fn injection_blocked(state: User32DState) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    state.groups.block_owner != 0u32 && state.groups.block_owner != current_tid()
+}
+
+priv fn group_split(mut g: InputGroupState, old_root: u32) {
+    let pending: Vec<u32> = []
+    let okeys = g.owner.keys_view()
+    for i in 0u64..okeys.len() {
+        let id = okeys[i]
+        if g.owner.lookup(id) == .Some(old_root) { pending.push(id) }
+    }
+    let prev = g.sel.remove(old_root) ?? GroupSelection { active_hwnd: 0u64, active_owner: 0u32, focus_hwnd: 0u64, focus_owner: 0u32 }
+    let visited: Set<u32> = Set.new()
+    let lkeys = g.links.keys_view()
+    let edges: Vec<(u32, u32)> = []
+    for i in 0u64..lkeys.len() {
+        let k = lkeys[i]
+        edges.push((low_u32(k >> 32u64), low_u32(k)))
+    }
+    for pi in 0u64..pending.len() {
+        let seed = pending[pi]
+        if visited.contains(seed) { continue }
+        let stack: Vec<u32> = [seed]
+        let _ = visited.insert(seed)
+        let st = GroupSelection { active_hwnd: 0u64, active_owner: 0u32, focus_hwnd: 0u64, focus_owner: 0u32 }
+        while !stack.is_empty() {
+            let id = (try stack.pop()).ok() ?? 0u32
+            g.owner.insert(id, seed)
+            if prev.active_owner == id {
+                st.active_hwnd = prev.active_hwnd
+                st.active_owner = prev.active_owner
+            }
+            if prev.focus_owner == id {
+                st.focus_hwnd = prev.focus_hwnd
+                st.focus_owner = prev.focus_owner
+            }
+            for ei in 0u64..edges.len() {
+                let (ea, eb) = edges[ei]
+                let other = if ea == id { eb } else if eb == id { ea } else { 0u32 }
+                if other != 0u32 && !visited.contains(other) {
+                    let _ = visited.insert(other)
+                    stack.push(other)
+                }
+            }
+        }
+        g.sel.insert(seed, st)
+    }
+}
+
+pub fn api_attach_thread_input(
+    mut state: User32DState,
+    from: u32,
+    to: u32,
+    attach: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if from == 0u32 || to == 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if from == to || User32DHost.has_journal_record_hook() { return fail_bool(ERR_ACCESS_DENIED) }
+    let caller = current_tid()
+    if caller == from || caller == to {
+        let _ = User32DHost.ensure_gui_thread()
+    }
+    if !User32DHost.same_desktop(from, to) { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !User32DHost.window_has_queue(from) || !User32DHost.window_has_queue(to) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let pair = pack_pair(from, to)
+    if attach != WIN32_FALSE {
+        if state.groups.no_merge.contains(from) || state.groups.no_merge.contains(to) {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        let refs = state.groups.links.lookup(pair) ?? 0u32
+        if refs == 0xFFFF_FFFFu32 { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+        state.groups.links.insert(pair, refs + 1u32)
+        let src = group_root(state.groups, from)
+        let dst = group_root(state.groups, to)
+        state.groups.owner.insert(from, src)
+        state.groups.owner.insert(to, dst)
+        if src != dst {
+            let okeys = state.groups.owner.keys_view()
+            let to_update: Vec<u32> = []
+            for i in 0u64..okeys.len() {
+                if state.groups.owner.lookup(okeys[i]) == .Some(src) { to_update.push(okeys[i]) }
+            }
+            for i in 0u64..to_update.len() { state.groups.owner.insert(to_update[i], dst) }
+            let prev = state.groups.sel.remove(src) ?? GroupSelection { active_hwnd: 0u64, active_owner: 0u32, focus_hwnd: 0u64, focus_owner: 0u32 }
+            let cur = state.groups.sel.lookup(dst) ?? GroupSelection { active_hwnd: 0u64, active_owner: 0u32, focus_hwnd: 0u64, focus_owner: 0u32 }
+            if cur.active_hwnd == 0u64 { state.groups.sel.insert(dst, prev) }
+        }
+        return WIN32_TRUE
+    }
+    let .Some(count) = state.groups.links.lookup(pair) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if count <= 1u32 {
+        let _ = state.groups.links.remove(pair)
+        let old = group_root(state.groups, from)
+        group_split(mut state.groups, old)
+    } else {
+        state.groups.links.insert(pair, count - 1u32)
+    }
+    WIN32_TRUE
+}
+
+pub fn api_block_input(mut state: User32DState, block: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !(User32DHost.ensure_gui_thread() ?? false) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let tid = current_tid()
+    if block != WIN32_FALSE {
+        if state.groups.block_owner == 0u32 {
+            state.groups.block_owner = tid
+            return WIN32_TRUE
+        }
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if state.groups.block_owner == tid {
+        state.groups.block_owner = 0u32
+        return WIN32_TRUE
+    }
+    fail_bool(ERR_ACCESS_DENIED)
+}
+
+pub fn api_is_thread_message_queue_attached(
+    state: User32DState,
+    tid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let caller = current_tid()
+    User32DHost.acknowledge_attach(caller)
+    let target = if tid == 0u32 { caller } else { tid }
+    let lkeys = state.groups.links.keys_view()
+    for i in 0u64..lkeys.len() {
+        let k = lkeys[i]
+        if low_u32(k >> 32u64) == target || low_u32(k) == target { return WIN32_TRUE }
+    }
+    WIN32_FALSE
+}

@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/keymap.rs and input.rs.
+// Adapted from Wine 11.23/12.0-rc2 dlls/win32u/input.c, dlls/user32/input.c,
+// and include/kbd.h.
+// Copyright 1993 Bob Amstadt, 1996 Albrecht Kleine, 1997 David Faure,
+// 1998 Morten Welinder and Ulrich Weigand, 2000-2002 Alexandre Julliard,
+// 2001 Eric Pouech, 2012 Henri Verbeet, 2018 Zebediah Figura for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// US-layout Set-1 scancode, virtual-key, CP-1252, `VkKeyScan`, and
+/// `GetKeyNameText` lookup helpers for `win32_user32_d`.
+namespace win32_user32_d
+
+pub const VK_LBUTTON: u8 = 0x01u8
+pub const VK_CANCEL: u8 = 0x03u8
+pub const VK_BACK: u8 = 0x08u8
+pub const VK_TAB: u8 = 0x09u8
+pub const VK_RETURN: u8 = 0x0Du8
+pub const VK_SHIFT: u8 = 0x10u8
+pub const VK_CONTROL: u8 = 0x11u8
+pub const VK_MENU: u8 = 0x12u8
+pub const VK_PAUSE: u8 = 0x13u8
+pub const VK_CAPITAL: u8 = 0x14u8
+pub const VK_ESCAPE: u8 = 0x1Bu8
+pub const VK_NUMLOCK: u8 = 0x90u8
+pub const VK_LSHIFT: u8 = 0xA0u8
+pub const VK_RSHIFT: u8 = 0xA1u8
+pub const VK_LCONTROL: u8 = 0xA2u8
+pub const VK_RCONTROL: u8 = 0xA3u8
+pub const VK_LMENU: u8 = 0xA4u8
+pub const VK_RMENU: u8 = 0xA5u8
+
+pub const MAPVK_VK_TO_VSC: u32 = 0u32
+pub const MAPVK_VSC_TO_VK: u32 = 1u32
+pub const MAPVK_VK_TO_CHAR: u32 = 2u32
+pub const MAPVK_VSC_TO_VK_EX: u32 = 3u32
+pub const MAPVK_VK_TO_VSC_EX: u32 = 4u32
+
+priv const WCH_NONE: u16 = 0xF000u16
+
+/// Base Set-1 scancode (`0x00..=0x7E`) -> virtual key (`0` = unmapped).
+priv const VSC_TO_VK: [u8; 127] = [
+    0x00u8, 0x1Bu8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8,
+    0x37u8, 0x38u8, 0x39u8, 0x30u8, 0xBDu8, 0xBBu8, 0x08u8, 0x09u8,
+    0x51u8, 0x57u8, 0x45u8, 0x52u8, 0x54u8, 0x59u8, 0x55u8, 0x49u8,
+    0x4Fu8, 0x50u8, 0xDBu8, 0xDDu8, 0x0Du8, 0xA2u8, 0x41u8, 0x53u8,
+    0x44u8, 0x46u8, 0x47u8, 0x48u8, 0x4Au8, 0x4Bu8, 0x4Cu8, 0xBAu8,
+    0xDEu8, 0xC0u8, 0xA0u8, 0xDCu8, 0x5Au8, 0x58u8, 0x43u8, 0x56u8,
+    0x42u8, 0x4Eu8, 0x4Du8, 0xBCu8, 0xBEu8, 0xBFu8, 0xA1u8, 0x6Au8,
+    0xA4u8, 0x20u8, 0x14u8, 0x70u8, 0x71u8, 0x72u8, 0x73u8, 0x74u8,
+    0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x90u8, 0x91u8, 0x24u8,
+    0x26u8, 0x21u8, 0x6Du8, 0x25u8, 0x0Cu8, 0x27u8, 0x6Bu8, 0x23u8,
+    0x28u8, 0x22u8, 0x2Du8, 0x2Eu8, 0x2Cu8, 0x00u8, 0xE2u8, 0x7Au8,
+    0x7Bu8, 0x0Cu8, 0xEEu8, 0xF1u8, 0xEAu8, 0xF9u8, 0xF5u8, 0xF3u8,
+    0x00u8, 0x00u8, 0xFBu8, 0x2Fu8, 0x7Cu8, 0x7Du8, 0x7Eu8, 0x7Fu8,
+    0x80u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0xEDu8,
+    0x00u8, 0xE9u8, 0x00u8, 0xC1u8, 0x00u8, 0x00u8, 0x87u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0xEBu8, 0x09u8, 0x00u8, 0xC2u8,
+]
+
+priv fn vsc_e0_to_vk(sc: u8) -> u8 {
+    match sc {
+        0x10u8 => 0xB1u8
+        0x19u8 => 0xB0u8
+        0x1Cu8 => 0x0Du8
+        0x1Du8 => 0xA3u8
+        0x20u8 => 0xADu8
+        0x21u8 => 0xB7u8
+        0x22u8 => 0xB3u8
+        0x24u8 => 0xB2u8
+        0x2Eu8 => 0xAEu8
+        0x30u8 => 0xAFu8
+        0x32u8 => 0xACu8
+        0x35u8 => 0x6Fu8
+        0x37u8 => 0x2Cu8
+        0x38u8 => 0xA5u8
+        0x46u8 => 0x03u8
+        0x47u8 => 0x24u8
+        0x48u8 => 0x26u8
+        0x49u8 => 0x21u8
+        0x4Bu8 => 0x25u8
+        0x4Du8 => 0x27u8
+        0x4Fu8 => 0x23u8
+        0x50u8 => 0x28u8
+        0x51u8 => 0x22u8
+        0x52u8 => 0x2Du8
+        0x53u8 => 0x2Eu8
+        0x5Bu8 => 0x5Bu8
+        0x5Cu8 => 0x5Cu8
+        0x5Du8 => 0x5Du8
+        0x5Fu8 => 0x5Fu8
+        0x65u8 => 0xAAu8
+        0x66u8 => 0xABu8
+        0x67u8 => 0xA8u8
+        0x68u8 => 0xA9u8
+        0x69u8 => 0xA7u8
+        0x6Au8 => 0xA6u8
+        0x6Bu8 => 0xB6u8
+        0x6Cu8 => 0xB4u8
+        0x6Du8 => 0xB5u8
+        _ => 0u8
+    }
+}
+
+priv fn vsc2vk_at(idx: u32) -> u8 {
+    if idx < 127u32 { return VSC_TO_VK[idx.to_u64()] }
+    if idx >= 0x100u32 && idx < 0x200u32 { return vsc_e0_to_vk((idx - 0x100u32).to_u8()) }
+    if idx == 0x21Du32 { return VK_PAUSE }
+    0u8
+}
+
+/// Convert a CP-1252 byte to a Unicode BMP `WCHAR`.
+pub fn cp1252_to_wch(b: u8) -> u16 {
+    if b < 0x80u8 || b >= 0xA0u8 { return b.to_u16() }
+    match b {
+        0x80u8 => 0x20ACu16
+        0x82u8 => 0x201Au16
+        0x83u8 => 0x0192u16
+        0x84u8 => 0x201Eu16
+        0x85u8 => 0x2026u16
+        0x86u8 => 0x2020u16
+        0x87u8 => 0x2021u16
+        0x88u8 => 0x02C6u16
+        0x89u8 => 0x2030u16
+        0x8Au8 => 0x0160u16
+        0x8Bu8 => 0x2039u16
+        0x8Cu8 => 0x0152u16
+        0x8Eu8 => 0x017Du16
+        0x91u8 => 0x2018u16
+        0x92u8 => 0x2019u16
+        0x93u8 => 0x201Cu16
+        0x94u8 => 0x201Du16
+        0x95u8 => 0x2022u16
+        0x96u8 => 0x2013u16
+        0x97u8 => 0x2014u16
+        0x98u8 => 0x02DCu16
+        0x99u8 => 0x2122u16
+        0x9Au8 => 0x0161u16
+        0x9Bu8 => 0x203Au16
+        0x9Cu8 => 0x0153u16
+        0x9Eu8 => 0x017Eu16
+        0x9Fu8 => 0x0178u16
+        _ => b.to_u16()
+    }
+}
+
+/// Convert a Unicode BMP `WCHAR` to CP-1252 (`'?'` if unmapped).
+pub fn wch_to_cp1252(wch: u16) -> u8 {
+    if wch <= 0x007Fu16 || (wch >= 0x00A0u16 && wch <= 0x00FFu16) {
+        return (wch & 0xFFu16).to_u8()
+    }
+    match wch {
+        0x20ACu16 => 0x80u8
+        0x201Au16 => 0x82u8
+        0x0192u16 => 0x83u8
+        0x201Eu16 => 0x84u8
+        0x2026u16 => 0x85u8
+        0x2020u16 => 0x86u8
+        0x2021u16 => 0x87u8
+        0x02C6u16 => 0x88u8
+        0x2030u16 => 0x89u8
+        0x0160u16 => 0x8Au8
+        0x2039u16 => 0x8Bu8
+        0x0152u16 => 0x8Cu8
+        0x017Du16 => 0x8Eu8
+        0x2018u16 => 0x91u8
+        0x2019u16 => 0x92u8
+        0x201Cu16 => 0x93u8
+        0x201Du16 => 0x94u8
+        0x2022u16 => 0x95u8
+        0x2013u16 => 0x96u8
+        0x2014u16 => 0x97u8
+        0x02DCu16 => 0x98u8
+        0x2122u16 => 0x99u8
+        0x0161u16 => 0x9Au8
+        0x203Au16 => 0x9Bu8
+        0x0153u16 => 0x9Cu8
+        0x017Eu16 => 0x9Eu8
+        0x0178u16 => 0x9Fu8
+        _ => 0x3Fu8
+    }
+}
+
+pub fn is_character_vk(vk: u32) -> bool {
+    let b = (vk & 0xFFu32).to_u8()
+    if b >= 0x41u8 && b <= 0x5Au8 { return true }
+    if b >= 0x30u8 && b <= 0x39u8 { return true }
+    if b >= 0x60u8 && b <= 0x6Fu8 { return true }
+    if b >= 0xBAu8 && b <= 0xC1u8 { return true }
+    if b >= 0xDBu8 && b <= 0xDFu8 { return true }
+    b == 0x20u8 || b == VK_RETURN || b == VK_TAB || b == VK_BACK || b == VK_ESCAPE || b == 0x92u8 || b == 0xE2u8
+}
+
+priv fn us_char(vk: u32, shift: bool, caps: bool) -> Option<u16> {
+    let b = (vk & 0xFFu32).to_u8()
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        let upper = shift != caps
+        return .Some(if upper { b.to_u16() } else { (b + 32u8).to_u16() })
+    }
+    if b >= 0x30u8 && b <= 0x39u8 {
+        if shift {
+            let shifted: [u8; 10] = [0x29u8, 0x21u8, 0x40u8, 0x23u8, 0x24u8, 0x25u8, 0x5Eu8, 0x26u8, 0x2Au8, 0x28u8]
+            return .Some(shifted[(b - 0x30u8).to_u64()].to_u16())
+        }
+        return .Some(b.to_u16())
+    }
+    if b >= 0x60u8 && b <= 0x69u8 { return .Some((0x30u8 + (b - 0x60u8)).to_u16()) }
+    match b {
+        0x20u8 => .Some(0x20u16)
+        0x0Du8 => .Some(0x0Du16)
+        0x09u8 => .Some(0x09u16)
+        0x08u8 => .Some(0x08u16)
+        0x1Bu8 => .Some(0x1Bu16)
+        0xBAu8 => .Some(if shift { 0x3Au16 } else { 0x3Bu16 })
+        0xBBu8 => .Some(if shift { 0x2Bu16 } else { 0x3Du16 })
+        0xBCu8 => .Some(if shift { 0x3Cu16 } else { 0x2Cu16 })
+        0xBDu8 => .Some(if shift { 0x5Fu16 } else { 0x2Du16 })
+        0xBEu8 => .Some(if shift { 0x3Eu16 } else { 0x2Eu16 })
+        0xBFu8 => .Some(if shift { 0x3Fu16 } else { 0x2Fu16 })
+        0xC0u8 => .Some(if shift { 0x7Eu16 } else { 0x60u16 })
+        0xDBu8 => .Some(if shift { 0x7Bu16 } else { 0x5Bu16 })
+        0xDCu8 => .Some(if shift { 0x7Cu16 } else { 0x5Cu16 })
+        0xDDu8 => .Some(if shift { 0x7Du16 } else { 0x5Du16 })
+        0xDEu8 => .Some(if shift { 0x22u16 } else { 0x27u16 })
+        0x6Au8 => .Some(0x2Au16)
+        0x6Bu8 => .Some(0x2Bu16)
+        0x6Du8 => .Some(0x2Du16)
+        0x6Eu8 => .Some(0x2Eu16)
+        0x6Fu8 => .Some(0x2Fu16)
+        _ => .None
+    }
+}
+
+pub fn map_virtual_key_us(code: u32, ty: u32) -> u32 {
+    if ty == MAPVK_VK_TO_VSC || ty == MAPVK_VK_TO_VSC_EX {
+        if code >= 0x100u32 || code == 0u32 { return 0u32 }
+        let target: u8 = match code.to_u8() {
+            0x10u8 => VK_LSHIFT
+            0x11u8 => VK_LCONTROL
+            0x12u8 => VK_LMENU
+            0x60u8 => 0x2Du8
+            0x61u8 => 0x23u8
+            0x62u8 => 0x28u8
+            0x63u8 => 0x22u8
+            0x64u8 => 0x25u8
+            0x65u8 => 0x0Cu8
+            0x66u8 => 0x27u8
+            0x67u8 => 0x24u8
+            0x68u8 => 0x26u8
+            0x69u8 => 0x21u8
+            0x6Eu8 => 0x2Eu8
+            v => v
+        }
+        let found: u32 = 0x300u32
+        for i in 0u32..0x300u32 {
+            if vsc2vk_at(i) == target {
+                found = i
+                break
+            }
+        }
+        if found >= 0x300u32 { return 0u32 }
+        if ty == MAPVK_VK_TO_VSC {
+            return if found >= 0x200u32 { 0u32 } else { found & 0xFFu32 }
+        }
+        return if found >= 0x100u32 { found + 0xDF00u32 } else { found }
+    }
+    if ty == MAPVK_VSC_TO_VK || ty == MAPVK_VSC_TO_VK_EX {
+        let hi = code & 0xFF00u32
+        let idx = if hi == 0xE000u32 || hi == 0xE100u32 {
+            code - 0xDF00u32
+        } else if code < 0x100u32 {
+            code
+        } else {
+            return 0u32
+        }
+        let vk = vsc2vk_at(idx)
+        if ty == MAPVK_VSC_TO_VK {
+            if vk == VK_LSHIFT || vk == VK_RSHIFT { return VK_SHIFT.to_u32() }
+            if vk == VK_LCONTROL || vk == VK_RCONTROL { return VK_CONTROL.to_u32() }
+            if vk == VK_LMENU || vk == VK_RMENU { return VK_MENU.to_u32() }
+        }
+        return vk.to_u32()
+    }
+    if ty == MAPVK_VK_TO_CHAR {
+        if code >= 0x100u32 { return 0u32 }
+        let b = code.to_u8()
+        if (b >= 0x21u8 && b <= 0x2Fu8) || (b >= 0x70u8 && b <= 0x87u8) { return 0u32 }
+        if b >= 0x41u8 && b <= 0x5Au8 { return code }
+        if b == VK_CANCEL { return 0x03u32 }
+        if b == 0xE2u8 { return 0x5Cu32 }
+        if us_char(code, false, false) is .Some(c) {
+            if c >= 0x61u16 && c <= 0x7Au16 { return (c - 32u16).to_u32() }
+            return c.to_u32()
+        }
+        return 0u32
+    }
+    0u32
+}
+
+/// US-layout `kVK_*` keycode table `(mac, scan, ext, vk)` for `ToUnicode` / `VkKeyScan`.
+@derive(Copy, Eq, Show)
+pub struct KeyMacEntry {
+    pub mac: u16
+    pub scan: u8
+    pub ext: bool
+    pub vk: u8
+    pub vk_lr: u8
+}
+
+priv const CHAR_KEY_MAC: [(u16, u8, u8); 47] = [
+    (0x00u16, 0x1Eu8, 0x41u8), (0x01u16, 0x1Fu8, 0x53u8), (0x02u16, 0x20u8, 0x44u8),
+    (0x03u16, 0x21u8, 0x46u8), (0x04u16, 0x23u8, 0x48u8), (0x05u16, 0x22u8, 0x47u8),
+    (0x06u16, 0x2Cu8, 0x5Au8), (0x07u16, 0x2Du8, 0x58u8), (0x08u16, 0x2Eu8, 0x43u8),
+    (0x09u16, 0x2Fu8, 0x56u8), (0x0Au16, 0x56u8, 0xE2u8), (0x0Bu16, 0x30u8, 0x42u8),
+    (0x0Cu16, 0x10u8, 0x51u8), (0x0Du16, 0x11u8, 0x57u8), (0x0Eu16, 0x12u8, 0x45u8),
+    (0x0Fu16, 0x13u8, 0x52u8), (0x10u16, 0x15u8, 0x59u8), (0x11u16, 0x14u8, 0x54u8),
+    (0x12u16, 0x02u8, 0x31u8), (0x13u16, 0x03u8, 0x32u8), (0x14u16, 0x04u8, 0x33u8),
+    (0x15u16, 0x05u8, 0x34u8), (0x16u16, 0x07u8, 0x36u8), (0x17u16, 0x06u8, 0x35u8),
+    (0x18u16, 0x0Du8, 0xBBu8), (0x19u16, 0x0Au8, 0x39u8), (0x1Au16, 0x08u8, 0x37u8),
+    (0x1Bu16, 0x0Cu8, 0xBDu8), (0x1Cu16, 0x09u8, 0x38u8), (0x1Du16, 0x0Bu8, 0x30u8),
+    (0x1Eu16, 0x1Bu8, 0xDDu8), (0x1Fu16, 0x18u8, 0x4Fu8), (0x20u16, 0x16u8, 0x55u8),
+    (0x21u16, 0x1Au8, 0xDBu8), (0x22u16, 0x17u8, 0x49u8), (0x23u16, 0x19u8, 0x50u8),
+    (0x24u16, 0x1Cu8, 0x0Du8), (0x25u16, 0x26u8, 0x4Cu8), (0x26u16, 0x24u8, 0x4Au8),
+    (0x27u16, 0x28u8, 0xDEu8), (0x28u16, 0x25u8, 0x4Bu8), (0x29u16, 0x27u8, 0xBAu8),
+    (0x2Au16, 0x2Bu8, 0xDCu8), (0x2Bu16, 0x33u8, 0xBCu8), (0x2Cu16, 0x35u8, 0xBFu8),
+    (0x2Du16, 0x31u8, 0x4Eu8), (0x2Eu16, 0x32u8, 0x4Du8),
+]
+
+priv const EXTRA_KEY_MAC: [(u16, u8, bool, u8); 25] = [
+    (0x2Fu16, 0x34u8, false, 0xBEu8), (0x30u16, 0x0Fu8, false, 0x09u8),
+    (0x31u16, 0x39u8, false, 0x20u8), (0x32u16, 0x29u8, false, 0xC0u8),
+    (0x33u16, 0x0Eu8, false, 0x08u8), (0x35u16, 0x01u8, false, 0x1Bu8),
+    (0x41u16, 0x53u8, false, 0x6Eu8), (0x43u16, 0x37u8, false, 0x6Au8),
+    (0x45u16, 0x4Eu8, false, 0x6Bu8), (0x4Bu16, 0x35u8, true, 0x6Fu8),
+    (0x4Cu16, 0x1Cu8, true, 0x0Du8), (0x4Eu16, 0x4Au8, false, 0x6Du8),
+    (0x51u16, 0x59u8, false, 0x92u8), (0x52u16, 0x52u8, false, 0x60u8),
+    (0x53u16, 0x4Fu8, false, 0x61u8), (0x54u16, 0x50u8, false, 0x62u8),
+    (0x55u16, 0x51u8, false, 0x63u8), (0x56u16, 0x4Bu8, false, 0x64u8),
+    (0x57u16, 0x4Cu8, false, 0x65u8), (0x58u16, 0x4Du8, false, 0x66u8),
+    (0x59u16, 0x47u8, false, 0x67u8), (0x5Bu16, 0x48u8, false, 0x68u8),
+    (0x5Cu16, 0x49u8, false, 0x69u8), (0x5Eu16, 0x73u8, false, 0xC1u8),
+    (0x5Fu16, 0x7Eu8, false, 0x6Cu8),
+]
+
+pub fn vk_to_mac(vk: u32, scan: u32) -> Option<u16> {
+    let vb = (vk & 0xFFu32).to_u8()
+    for i in 0u64..47u64 {
+        let (mac, _, kv) = CHAR_KEY_MAC[i]
+        if kv == vb { return .Some(mac) }
+    }
+    for i in 0u64..25u64 {
+        let (mac, _, _, kv) = EXTRA_KEY_MAC[i]
+        if kv == vb { return .Some(mac) }
+    }
+    let sc = (scan & 0xFFu32).to_u8()
+    if sc == 0u8 { return .None }
+    let ext = (scan & 0xFF00u32) == 0xE000u32
+    for i in 0u64..47u64 {
+        let (mac, ks, _) = CHAR_KEY_MAC[i]
+        if ks == sc && !ext { return .Some(mac) }
+    }
+    for i in 0u64..25u64 {
+        let (mac, ks, ke, _) = EXTRA_KEY_MAC[i]
+        if ks == sc && ke == ext { return .Some(mac) }
+    }
+    for i in 0u64..47u64 {
+        let (mac, ks, _) = CHAR_KEY_MAC[i]
+        if ks == sc { return .Some(mac) }
+    }
+    .None
+}
+
+pub fn normalize_macos_chars(vk: u32, raw: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in raw {
+        if c >= 0xF700u16 && c <= 0xF8FFu16 { continue }
+        if c == 0x03u16 { out.push(0x0Du16) }
+        else if c == 0x19u16 { out.push(0x09u16) }
+        else if c == 0x7Fu16 && vk == VK_BACK.to_u32() { out.push(0x08u16) }
+        else { out.push(c) }
+    }
+    out
+}
+
+/// Wine 11.23 US layout `vk_to_wchars*` table: `(vk, base, shift, ctrl, shift_ctrl)`.
+priv const VK_TO_WCHARS_US: [(u8, u16, u16, u16, u16); 68] = [
+    (0xDBu8, 0x5Bu16, 0x7Bu16, 0x001Bu16, WCH_NONE),
+    (0xDDu8, 0x5Du16, 0x7Du16, 0x001Du16, WCH_NONE),
+    (0xDCu8, 0x5Cu16, 0x7Cu16, 0x001Cu16, WCH_NONE),
+    (0xE2u8, 0x5Cu16, 0x7Cu16, 0x001Cu16, WCH_NONE),
+    (0x08u8, 0x08u16, 0x08u16, 0x007Fu16, WCH_NONE),
+    (0x1Bu8, 0x1Bu16, 0x1Bu16, 0x001Bu16, WCH_NONE),
+    (0x0Du8, 0x0Du16, 0x0Du16, 0x000Au16, WCH_NONE),
+    (0x20u8, 0x20u16, 0x20u16, 0x0020u16, WCH_NONE),
+    (0x03u8, 0x03u16, 0x03u16, 0x0003u16, WCH_NONE),
+    (0x32u8, 0x32u16, 0x40u16, WCH_NONE, 0x0000u16),
+    (0x36u8, 0x36u16, 0x5Eu16, WCH_NONE, 0x001Eu16),
+    (0xBDu8, 0x2Du16, 0x5Fu16, WCH_NONE, 0x001Fu16),
+    (0xC0u8, 0x60u16, 0x7Eu16, WCH_NONE, WCH_NONE),
+    (0x31u8, 0x31u16, 0x21u16, WCH_NONE, WCH_NONE),
+    (0x33u8, 0x33u16, 0x23u16, WCH_NONE, WCH_NONE),
+    (0x34u8, 0x34u16, 0x24u16, WCH_NONE, WCH_NONE),
+    (0x35u8, 0x35u16, 0x25u16, WCH_NONE, WCH_NONE),
+    (0x37u8, 0x37u16, 0x26u16, WCH_NONE, WCH_NONE),
+    (0x38u8, 0x38u16, 0x2Au16, WCH_NONE, WCH_NONE),
+    (0x39u8, 0x39u16, 0x28u16, WCH_NONE, WCH_NONE),
+    (0x30u8, 0x30u16, 0x29u16, WCH_NONE, WCH_NONE),
+    (0xBBu8, 0x3Du16, 0x2Bu16, WCH_NONE, WCH_NONE),
+    (0x51u8, 0x71u16, 0x51u16, WCH_NONE, WCH_NONE),
+    (0x57u8, 0x77u16, 0x57u16, WCH_NONE, WCH_NONE),
+    (0x45u8, 0x65u16, 0x45u16, WCH_NONE, WCH_NONE),
+    (0x52u8, 0x72u16, 0x52u16, WCH_NONE, WCH_NONE),
+    (0x54u8, 0x74u16, 0x54u16, WCH_NONE, WCH_NONE),
+    (0x59u8, 0x79u16, 0x59u16, WCH_NONE, WCH_NONE),
+    (0x55u8, 0x75u16, 0x55u16, WCH_NONE, WCH_NONE),
+    (0x49u8, 0x69u16, 0x49u16, WCH_NONE, WCH_NONE),
+    (0x4Fu8, 0x6Fu16, 0x4Fu16, WCH_NONE, WCH_NONE),
+    (0x50u8, 0x70u16, 0x50u16, WCH_NONE, WCH_NONE),
+    (0x41u8, 0x61u16, 0x41u16, WCH_NONE, WCH_NONE),
+    (0x53u8, 0x73u16, 0x53u16, WCH_NONE, WCH_NONE),
+    (0x44u8, 0x64u16, 0x44u16, WCH_NONE, WCH_NONE),
+    (0x46u8, 0x66u16, 0x46u16, WCH_NONE, WCH_NONE),
+    (0x47u8, 0x67u16, 0x47u16, WCH_NONE, WCH_NONE),
+    (0x48u8, 0x68u16, 0x48u16, WCH_NONE, WCH_NONE),
+    (0x4Au8, 0x6Au16, 0x4Au16, WCH_NONE, WCH_NONE),
+    (0x4Bu8, 0x6Bu16, 0x4Bu16, WCH_NONE, WCH_NONE),
+    (0x4Cu8, 0x6Cu16, 0x4Cu16, WCH_NONE, WCH_NONE),
+    (0xBAu8, 0x3Bu16, 0x3Au16, WCH_NONE, WCH_NONE),
+    (0xDEu8, 0x27u16, 0x22u16, WCH_NONE, WCH_NONE),
+    (0x5Au8, 0x7Au16, 0x5Au16, WCH_NONE, WCH_NONE),
+    (0x58u8, 0x78u16, 0x58u16, WCH_NONE, WCH_NONE),
+    (0x43u8, 0x63u16, 0x43u16, WCH_NONE, WCH_NONE),
+    (0x56u8, 0x76u16, 0x56u16, WCH_NONE, WCH_NONE),
+    (0x42u8, 0x62u16, 0x42u16, WCH_NONE, WCH_NONE),
+    (0x4Eu8, 0x6Eu16, 0x4Eu16, WCH_NONE, WCH_NONE),
+    (0x4Du8, 0x6Du16, 0x4Du16, WCH_NONE, WCH_NONE),
+    (0xBCu8, 0x2Cu16, 0x3Cu16, WCH_NONE, WCH_NONE),
+    (0xBEu8, 0x2Eu16, 0x3Eu16, WCH_NONE, WCH_NONE),
+    (0xBFu8, 0x2Fu16, 0x3Fu16, WCH_NONE, WCH_NONE),
+    (0x6Eu8, 0x2Eu16, 0x2Eu16, WCH_NONE, WCH_NONE),
+    (0x09u8, 0x09u16, 0x09u16, WCH_NONE, WCH_NONE),
+    (0x6Bu8, 0x2Bu16, 0x2Bu16, WCH_NONE, WCH_NONE),
+    (0x6Fu8, 0x2Fu16, 0x2Fu16, WCH_NONE, WCH_NONE),
+    (0x6Au8, 0x2Au16, 0x2Au16, WCH_NONE, WCH_NONE),
+    (0x6Du8, 0x2Du16, 0x2Du16, WCH_NONE, WCH_NONE),
+    (0x60u8, 0x30u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x61u8, 0x31u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x62u8, 0x32u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x63u8, 0x33u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x64u8, 0x34u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x65u8, 0x35u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x66u8, 0x36u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x67u8, 0x37u16, WCH_NONE, WCH_NONE, WCH_NONE),
+    (0x68u8, 0x38u16, WCH_NONE, WCH_NONE, WCH_NONE),
+]
+
+priv fn probe_host_vk_key_scan(wch: u16) -> Option<i16> needs { User32DHost } {
+    if wch < 0x0020u16 || wch == 0x007Fu16 { return .None }
+    let combos: [(bool, bool, u16); 4] = [
+        (false, false, 0x00u16),
+        (true, false, 0x01u16),
+        (false, true, 0x06u16),
+        (true, true, 0x07u16),
+    ]
+    let available = true
+    for ci in 0u64..4u64 {
+        let (shift, opt, mod_bits) = combos[ci]
+        for ki in 0u64..47u64 {
+            let (mac, _, kv) = CHAR_KEY_MAC[ki]
+            let (res, _) = User32DHost.translate_host_key(mac, shift, false, opt, false, true, 0u32)
+            match res {
+                .Chars { units } => {
+                    if units.len() == 1u64 && units[0] == wch {
+                        return .Some(u16_to_i16((mod_bits << 8u16) | kv.to_u16()))
+                    }
+                }
+                .Unavailable => {
+                    available = false
+                    break
+                }
+                _ => {}
+            }
+        }
+        if !available { break }
+        for ki in 0u64..6u64 {
+            let (mac, _, _, kv) = EXTRA_KEY_MAC[ki]
+            let (res, _) = User32DHost.translate_host_key(mac, shift, false, opt, false, true, 0u32)
+            match res {
+                .Chars { units } => {
+                    if units.len() == 1u64 && units[0] == wch {
+                        return .Some(u16_to_i16((mod_bits << 8u16) | kv.to_u16()))
+                    }
+                }
+                .Unavailable => {
+                    available = false
+                    break
+                }
+                _ => {}
+            }
+        }
+        if !available { break }
+    }
+    if available && wch >= 0x0080u16 { return .Some(-1i16) }
+    .None
+}
+
+pub fn vk_key_scan_w(wch: u16) -> i16 needs { User32DHost } {
+    if wch == 0x001Bu16 { return VK_ESCAPE.to_i16() }
+    if probe_host_vk_key_scan(wch) is .Some(found) { return found }
+    if wch == 0x39u16 { return 0x39i16 }
+    for i in 0u64..68u64 {
+        let (vk, c0, c1, c2, c3) = VK_TO_WCHARS_US[i]
+        if c0 != WCH_NONE && c0 == wch { return vk.to_i16() }
+        if c1 != WCH_NONE && c1 == wch { return u16_to_i16(0x0100u16 | vk.to_u16()) }
+        if c2 != WCH_NONE && c2 == wch { return u16_to_i16(0x0200u16 | vk.to_u16()) }
+        if c3 != WCH_NONE && c3 == wch { return u16_to_i16(0x0300u16 | vk.to_u16()) }
+    }
+    if wch >= 0x0001u16 && wch <= 0x001Au16 {
+        return u16_to_i16(0x0200u16 | (0x41u16 + wch - 1u16))
+    }
+    -1i16
+}
+
+priv fn key_name_us_base(scan: u32, dont_care: bool) -> Option<str> {
+    match scan {
+        0x01u32 => .Some("Esc")
+        0x0Eu32 => .Some("Backspace")
+        0x0Fu32 => .Some("Tab")
+        0x1Cu32 => .Some("Enter")
+        0x1Du32 => .Some("Ctrl")
+        0x2Au32 => .Some("Shift")
+        0x36u32 => .Some(if dont_care { "Shift" } else { "Right Shift" })
+        0x37u32 => .Some("Num *")
+        0x38u32 => .Some("Alt")
+        0x39u32 => .Some("Space")
+        0x3Au32 => .Some("Caps Lock")
+        0x3Bu32 => .Some("F1")
+        0x3Cu32 => .Some("F2")
+        0x3Du32 => .Some("F3")
+        0x3Eu32 => .Some("F4")
+        0x3Fu32 => .Some("F5")
+        0x40u32 => .Some("F6")
+        0x41u32 => .Some("F7")
+        0x42u32 => .Some("F8")
+        0x43u32 => .Some("F9")
+        0x44u32 => .Some("F10")
+        0x45u32 => .Some("Pause")
+        0x46u32 => .Some("Scroll Lock")
+        0x47u32 => .Some("Num 7")
+        0x48u32 => .Some("Num 8")
+        0x49u32 => .Some("Num 9")
+        0x4Au32 => .Some("Num -")
+        0x4Bu32 => .Some("Num 4")
+        0x4Cu32 => .Some("Num 5")
+        0x4Du32 => .Some("Num 6")
+        0x4Eu32 => .Some("Num +")
+        0x4Fu32 => .Some("Num 1")
+        0x50u32 => .Some("Num 2")
+        0x51u32 => .Some("Num 3")
+        0x52u32 => .Some("Num 0")
+        0x53u32 => .Some("Num Del")
+        0x54u32 => .Some("Sys Req")
+        0x57u32 => .Some("F11")
+        0x58u32 => .Some("F12")
+        0x59u32 => .Some("Num =")
+        0x64u32 | 0x7Cu32 => .Some("F13")
+        0x65u32 | 0x7Du32 => .Some("F14")
+        0x66u32 | 0x7Eu32 => .Some("F15")
+        0x67u32 | 0x7Fu32 => .Some("F16")
+        0x68u32 | 0x80u32 => .Some("F17")
+        0x69u32 | 0x81u32 => .Some("F18")
+        0x6Au32 | 0x82u32 => .Some("F19")
+        0x6Bu32 | 0x83u32 => .Some("F20")
+        0x6Cu32 | 0x84u32 => .Some("F21")
+        0x6Du32 | 0x85u32 => .Some("F22")
+        0x6Eu32 | 0x86u32 => .Some("F23")
+        0x6Fu32 | 0x87u32 => .Some("F24")
+        _ => .None
+    }
+}
+
+priv fn key_name_us_ext(scan: u32, dont_care: bool) -> Option<str> {
+    match scan {
+        0x1Cu32 => .Some("Num Enter")
+        0x1Du32 => .Some(if dont_care { "Ctrl" } else { "Right Ctrl" })
+        0x35u32 => .Some("Num /")
+        0x37u32 => .Some("Prnt Scrn")
+        0x38u32 => .Some(if dont_care { "Alt" } else { "Right Alt" })
+        0x45u32 => .Some("Num Lock")
+        0x46u32 => .Some("Break")
+        0x47u32 => .Some("Home")
+        0x48u32 => .Some("Up")
+        0x49u32 => .Some("Page Up")
+        0x4Bu32 => .Some("Left")
+        0x4Du32 => .Some("Right")
+        0x4Fu32 => .Some("End")
+        0x50u32 => .Some("Down")
+        0x51u32 => .Some("Page Down")
+        0x52u32 => .Some("Insert")
+        0x53u32 => .Some("Delete")
+        0x54u32 => .Some("<00>")
+        0x56u32 => .Some("Help")
+        0x5Bu32 => .Some("Left Windows")
+        0x5Cu32 => .Some("Right Windows")
+        0x5Du32 => .Some("Application")
+        _ => .None
+    }
+}
+
+priv fn key_name_us(scan: u32, ext: bool, dont_care: bool) -> Option<str> {
+    if ext { key_name_us_ext(scan, dont_care) } else { key_name_us_base(scan, dont_care) }
+}

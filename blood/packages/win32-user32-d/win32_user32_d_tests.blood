@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ unit tests for slot 0x29.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests covering the `win32_user32_d` uniform contract, registry
+/// ordinals/forwards, idempotent `.destroy()`, `.Unavailable` fail-closed
+/// semantics, Win64 stack-arg offsets, unaligned guest memory, and functional
+/// behavior across all subsystems (with both `.Unavailable` and a mock host).
+namespace win32_user32_d
+
+priv const PROT_RW: u32 = 3u32
+
+priv fn make_test_window(hwnd: u64, tid: u32) -> HostWindowInfo {
+    HostWindowInfo {
+        hwnd
+        tid
+        parent: 0u64
+        style: WS_VISIBLE
+        exstyle: 0u32
+        visible: true
+        enabled: true
+        minimized: false
+        destroying: false
+        message_only: false
+        dpi_context: 0x12u32
+        override_dpi: 0u32
+        nc_dpi_scaling: true
+        rect: WinRect { left: 100i32, top: 100i32, right: 500i32, bottom: 400i32 }
+        client: WinRect { left: 100i32, top: 100i32, right: 500i32, bottom: 400i32 }
+    }
+}
+
+priv fn make_test_monitor() -> HostMonitor {
+    HostMonitor {
+        id: 757u32
+        primary: true
+        rect: WinRect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1080i32 }
+        work: WinRect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1040i32 }
+        dpi: 96u32
+        refresh_hz: 60u32
+        refresh_num: 60u32
+        refresh_den: 1u32
+        modes: [
+            HostDisplayMode { width: 1920u32, height: 1080u32, refresh_num: 60u32, refresh_den: 1u32 },
+            HostDisplayMode { width: 1280u32, height: 720u32, refresh_num: 60u32, refresh_den: 1u32 },
+        ]
+    }
+}
+
+priv layer MockHost: User32DHost {
+    fn current_tid() -> u32 { 42u32 }
+    fn current_pid() -> u32 { 1000u32 }
+    fn tick_ms() -> Option<u32> { .Some(5000u32) }
+    fn qpc_now() -> Option<u64> { .Some(50_000_000u64) }
+    fn mem_valid(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+
+    fn desktop_hwnd() -> u64 { DESKTOP_HWND_VAL }
+    fn desktop_handle_allowed(_hwnd: u64) -> bool { true }
+    fn window_info(hwnd: u64) -> Option<HostWindowInfo> {
+        if hwnd == 0x2001u64 { return .Some(make_test_window(0x2001u64, 42u32)) }
+        if hwnd == 0x2002u64 {
+            let w = make_test_window(0x2002u64, 42u32)
+            w.parent = 0x2001u64
+            w.style = WS_VISIBLE | WS_CHILD
+            w.rect = WinRect { left: 10i32, top: 10i32, right: 110i32, bottom: 110i32 }
+            w.client = WinRect { left: 10i32, top: 10i32, right: 110i32, bottom: 110i32 }
+            return .Some(w)
+        }
+        if hwnd == 0x2003u64 {
+            let w = make_test_window(0x2003u64, 99u32)
+            w.dpi_context = 0x10u32
+            return .Some(w)
+        }
+        .None
+    }
+    fn window_exists(hwnd: u64) -> bool { hwnd == 0x2001u64 || hwnd == 0x2002u64 || hwnd == 0x2003u64 }
+    fn is_window_visible(hwnd: u64) -> bool { hwnd == 0x2001u64 || hwnd == 0x2002u64 || hwnd == 0x2003u64 }
+    fn window_rect_screen(hwnd: u64) -> Option<WinRect> {
+        if hwnd == 0x2001u64 { return .Some(WinRect { left: 100i32, top: 100i32, right: 500i32, bottom: 400i32 }) }
+        if hwnd == 0x2003u64 { return .Some(WinRect { left: 0i32, top: 0i32, right: 200i32, bottom: 200i32 }) }
+        .None
+    }
+    fn client_origin_screen(hwnd: u64) -> Option<WinPoint> {
+        if hwnd == 0x2001u64 { .Some(WinPoint { x: 100i32, y: 100i32 }) } else { .None }
+    }
+    fn client_size(hwnd: u64) -> Option<(i32, i32)> {
+        if hwnd == 0x2001u64 { .Some((400i32, 300i32)) } else { .None }
+    }
+    fn children_of(hwnd: u64) -> Vec<u64> { if hwnd == 0x2001u64 { [0x2002u64] } else { [] } }
+    fn top_level_windows() -> Vec<u64> { [0x2001u64] }
+    fn child_layout_offset(_parent_hwnd: u64, _child_rect: WinRect) -> Option<i32> { .Some(0i32) }
+    fn window_from_point(pt: WinPoint) -> u64 {
+        if pt.x >= 100i32 && pt.x < 500i32 && pt.y >= 100i32 && pt.y < 400i32 { 0x2001u64 } else { DESKTOP_HWND_VAL }
+    }
+    fn window_has_queue(tid: u32) -> bool { tid == 42u32 || tid == 99u32 }
+    fn ensure_gui_thread() -> Option<bool> { .Some(true) }
+    fn current_thread_desktop() -> u64 { 0x3001u64 }
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { true }
+    fn on_interactive_station() -> bool { true }
+    fn set_station_lock(_hwinsta: u64, _locked: bool) -> Option<bool> { .Some(true) }
+    fn has_journal_record_hook() -> bool { false }
+    fn acknowledge_attach(_tid: u32) {}
+
+    fn active_window() -> u64 { 0x2001u64 }
+    fn foreground_window() -> u64 { 0x2001u64 }
+    fn focus_window() -> u64 { 0x2001u64 }
+    fn capture_window() -> u64 { 0x2001u64 }
+    fn set_active_window(_hwnd: u64) -> Option<u64> { .Some(0x2001u64) }
+    fn set_capture(_hwnd: u64) -> Option<u64> { .Some(0u64) }
+    fn release_capture_if(_hwnd: u64) -> bool { true }
+    fn get_key_state(_vk: i32) -> i16 { 0i16 }
+    fn async_key_down(_vk: u8) -> bool { false }
+    fn raw_device_kind(h_device: u64) -> HostRawKind {
+        if h_device == UGA_RAW_MOUSE_HANDLE { .Mouse }
+        else if h_device == UGA_RAW_KEYBOARD_HANDLE { .Keyboard }
+        else { .Unknown }
+    }
+    fn raw_hid_info(_inst: u32) -> Option<HostRawHidInfo> { .None }
+    fn deliver_synthetic_hid_raw(_device: u64, _usage_page: u16, _usage: u16, _report: [u8]) {}
+    fn remove_ext_input_device(_device: u64) -> bool { false }
+
+    fn send_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> Option<u64> { .Some(1u64) }
+    fn send_message_timeout(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _flags: u32, _timeout_ms: u32) -> Option<u64> { .Some(1u64) }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { true }
+    fn peek_message(_hwnd: u64, _min_msg: u32, _max_msg: u32, _remove: u32) -> Option<WinMsg> { .None }
+    fn post_quit_message(_code: i32) {}
+    fn wait_input_message(_timeout_ms: u32) -> bool { false }
+    fn def_window_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _ansi: bool) -> u64 { 0u64 }
+    fn queue_set_paint_pending(_hwnd: u64, _pending: bool) {}
+    fn set_window_pos_frame(_hwnd: u64, _redraw: bool) {}
+    fn broadcast_display_change(_bpp: u32, _width: i32, _height: i32) {}
+    fn post_pointer_frame(_hwnd: u64, _tid: u32, _msgs: [WinMsg], _frame_id: u64) -> bool { true }
+    fn pointer_redirect_target(_kind: u32) -> Option<u64> { .None }
+    fn delegate_holds_frame(_tid: u32, _hwnd: u64, _frame_id: u64) -> bool { false }
+    fn on_pointer_device_change(_handle: u64, _reason: u32) {}
+    fn on_pointer_device_removed(_handle: u64) {}
+    fn on_pointer_touch_hit_test(_recipient: u64, _pointer_id: u32, _pt: WinPoint, _bounds: WinRect, _visible: WinRect, _orientation: u32) -> Option<u64> { .None }
+
+    fn is_menu(_hmenu: u64) -> bool { false }
+    fn get_sys_color_brush(_index: i32) -> u64 { 0u64 }
+    fn set_sys_colors(_indices: [i32], _colors: [u32]) {}
+    fn get_system_metrics(_index: i32) -> Option<i32> { .Some(4i32) }
+    fn fill_rect(_hdc: u64, _rect: WinRect, _hbr: u64) {}
+    fn load_cursor_arrow() -> u64 { 0u64 }
+    fn set_cursor(_hcur: u64) {}
+    fn cursor_pos() -> WinPoint { WinPoint { x: 150i32, y: 150i32 } }
+    fn spi_set(_action: u32, _ui_param: u32, _pv_param: u64) {}
+    fn reg_query_hkcu(_subkey: str, _value_name: str) -> Option<HostRegValue> { .None }
+    fn imm_set_hot_key(_id: u32, _mods: u32, _vk: u32, _hkl: u64, _action: u32) -> Option<bool> { .Some(true) }
+    fn imm_load_ime(_hkl: u64) -> Option<bool> { .Some(true) }
+    fn imm_switch_layout(_old_hkl: u64, _new_hkl: u64) -> Option<bool> { .Some(true) }
+    fn imm_free_layout(_hkl: u64) -> Option<bool> { .Some(true) }
+    fn get_oemcp() -> Option<u32> { .Some(437u32) }
+    fn oem_byte_to_wide(b: u8) -> Option<u16> { .Some(cp1252_to_wch(b)) }
+    fn translate_host_key(_mac: u16, _shift: bool, _caps: bool, _option: bool, _ctrl: bool, _preserve: bool, dead_key: u32) -> (HostKeyTranslate, u32) {
+        (.Unavailable, dead_key)
+    }
+    fn map_virtual_key_ex(code: u32, map_type: u32, _hkl: u64) -> Option<u32> { .Some(map_virtual_key_us(code, map_type)) }
+
+    fn gdi_create_solid_brush(_color: u32) -> u64 { 0x4001u64 }
+    fn gdi_create_hatch_brush_8x8() -> u64 { 0x4002u64 }
+    fn gdi_pat_blt_with_brush(_hdc: u64, _hbr: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> Option<bool> { .Some(true) }
+    fn gdi_snapshot_region(hrgn: u64) -> Option<Vec<WinRect>> {
+        if hrgn == 0x5001u64 { .Some([WinRect { left: 0i32, top: 0i32, right: 50i32, bottom: 50i32 }]) }
+        else if hrgn == 0x5002u64 { .Some([]) }
+        else { .None }
+    }
+    fn gdi_take_region(hrgn: u64) -> Option<Vec<WinRect>> {
+        if hrgn == 0x5001u64 { .Some([WinRect { left: 0i32, top: 0i32, right: 50i32, bottom: 50i32 }]) } else { .None }
+    }
+    fn gdi_replace_region(hrgn: u64, rects: [WinRect]) -> i32 {
+        if hrgn == 0x5002u64 {
+            if rects.is_empty() { 1i32 } else if rects.len() == 1u64 { 2i32 } else { 3i32 }
+        } else {
+            0i32
+        }
+    }
+    fn gdi_get_dc_org(hdc: u64) -> Option<WinPoint> {
+        if hdc == 0x6001u64 { .Some(WinPoint { x: 100i32, y: 100i32 }) } else { .None }
+    }
+    fn gdi_get_layout(_hdc: u64) -> u32 { 0u32 }
+    fn gdi_dc_layout_width(_hdc: u64) -> Option<i32> { .Some(400i32) }
+    fn gdi_exclude_clip_region(hdc: u64, _rects: [WinRect]) -> i32 { if hdc == 0x6001u64 { 2i32 } else { 0i32 } }
+    fn gdi_dp_to_lp_rect(_hwnd: u64, rect: WinRect) -> Option<WinRect> { .Some(rect) }
+    fn gdi_set_paint_clip(_hwnd: u64, _rects: [WinRect]) -> Option<(u64, i32)> { .Some((0x6001u64, 2i32)) }
+    fn gdi_restore_paint_clip(_hwnd: u64, _hdc: u64, _has_prev: bool, _prev: [WinRect]) {}
+    fn visible_window_region(_hwnd: u64, _outer: bool) -> Option<Vec<WinRect>> {
+        .Some([WinRect { left: 0i32, top: 0i32, right: 400i32, bottom: 300i32 }])
+    }
+    fn window_class_style(_hwnd: u64) -> u32 { 0u32 }
+    fn dce_refresh(_hwnd: u64) {}
+
+    fn system_dpi() -> u32 { 96u32 }
+    fn process_dpi_context() -> Option<u32> { .Some(0x12u32) }
+    fn thread_dpi_context() -> Option<u32> { .Some(0x10u32) }
+    fn dpi_for_window(hwnd: u64) -> Option<u32> {
+        if hwnd == 0x2003u64 { .Some(96u32) } else { .Some(192u32) }
+    }
+    fn monitor_dpi_for_window(_hwnd: u64) -> Option<u32> { .Some(192u32) }
+    fn dialog_base_units_96() -> Option<(i32, i32)> { .Some((8i32, 16i32)) }
+    fn virtual_screen() -> Option<WinRect> { .Some(WinRect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1080i32 }) }
+    fn monitors() -> Option<Vec<HostMonitor>> { .Some([make_test_monitor()]) }
+    fn primary_display_adapter() -> Option<HostAdapterInfo> {
+        .Some(HostAdapterInfo { name: "Virtual Display Adapter", pci_id: "PCI\\VEN_106B&DEV_0001" })
+    }
+    fn ccd_adapter_luid() -> u64 { 0x0000_063Au64 }
+    fn hmonitor_for_id(id: u32) -> u64 { if id == 757u32 { 0x1000_0010u64 } else { 0u64 } }
+    fn native_display_active() -> bool { false }
+    fn live_ptp_devices() -> Vec<HostPtpDevice> { [] }
+    fn live_ptp_device(_handle: u64) -> Option<HostPtpDevice> { .None }
+    fn is_app_container() -> Option<bool> { .Some(false) }
+
+    fn nt_get_input_desktop() -> Option<u64> { .Some(0x3001u64) }
+    fn nt_suppress_window_display_change(_hwnd: u64, _suppress: bool) -> Option<bool> { .Some(true) }
+    fn nt_is_window_display_change_suppressed(_hwnd: u64) -> Option<bool> { .Some(false) }
+    fn nt_set_cursor_contents(_handle: u64, _icon_info_va: u64) -> Option<bool> { .Some(true) }
+    fn nt_update_per_user_imm_enabling() {}
+    fn nt_hwnd_query_redir_update(_hwnd: u64) -> Option<HostRedirUpdate> { .Some(HostRedirUpdate { update_id: 7u64, revision: 3u64 }) }
+    fn nt_hwnd_query_redir_flags(_hwnd: u64) -> Option<u32> { .Some(1u32) }
+    fn nt_hwnd_set_redir_flags(_hwnd: u64, _flags: u32) -> Option<bool> { .Some(true) }
+    fn nt_mag_set_input_transform(_payload36: [u8]) -> Option<bool> { .Some(true) }
+    fn nt_mag_get_input_transform() -> Option<Vec<u8>> { .None }
+    fn nt_transform_point(pt: WinPoint, _from_bits: u32, _to_bits: u32) -> Option<WinPoint> { .Some(WinPoint { x: pt.x * 2i32, y: pt.y * 2i32 }) }
+    fn nt_transform_rect(rect: WinRect, _from_bits: u32, _to_bits: u32) -> Option<WinRect> { .Some(rect) }
+    fn nt_get_dpi_for_current_process() -> Option<u32> { .Some(192u32) }
+    fn nt_get_oem_bitmap_size(_id: u32) -> Option<HostSize> { .Some(HostSize { cx: 13i32, cy: 13i32 }) }
+}
+
+test "contract_and_registry_registration" {
+    assert(DISPATCH_BASE == 0xFFFF_4000_2900_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(NAMED_EXPORT_COUNT == 114u64)
+    assert(ORDINAL_ONLY_EXPORT_COUNT == 27u64)
+    assert(EXPORT_COUNT == 141u64)
+    assert(FORWARD_COUNT == 6u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(FIXED_ORDINAL_COUNT == 38u64)
+    assert(DISPATCH_END == 0xFFFF_4000_2900_08D0u64)
+
+    // Verify ASCII sort of EXPORT_NAMES and ordinal count.
+    let ord_count = FORWARD_COUNT
+    for i in 0u64..EXPORT_COUNT {
+        if i < NAMED_EXPORT_COUNT {
+            assert(export_name_by_id(i).is_some())
+            assert(!is_ordinal_only(i))
+        } else {
+            assert(export_name_by_id(i).is_none())
+            assert(is_ordinal_only(i))
+            assert(ordinal_for_id(i).is_some())
+        }
+        if ordinal_for_id(i).is_some() { ord_count += 1u64 }
+        let va = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert(export_id_from_va(va) == .Some(i))
+        assert(export_id_from_va(va + 1u64).is_none())
+    }
+    assert(ord_count == 38u64)
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(export_name_by_id(EXPORT_COUNT).is_none())
+    assert(ordinal_for_id(EXPORT_COUNT).is_none())
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let registered = register_exports(mut reg)
+    assert(registered == 147u64)
+    // 114 named + 32 fn ordinals + 6 fwd names + 6 fwd ordinals = 158 keys.
+    assert(reg.builtin_count() == 158u64)
+    // Verify named@ord shares the exact FnPtr VA.
+    let .Ok(t_name) = (try reg.resolve_name("user32.dll", "IsThreadMessageQueueAttached")) else { assert(false) }
+    let .Ok(t_ord) = (try reg.resolve_ordinal("user32.dll", 2528u16)) else { assert(false) }
+    assert(t_name == t_ord)
+    // Verify ordinal-only is registered strictly by .Ordinal, never .Name("#N").
+    assert(reg.contains_direct("user32.dll", .Ordinal(1502u16)))
+    assert(!reg.contains_direct("user32.dll", .Name("#1502")))
+    assert(reg.contains_direct("user32.dll", .Ordinal(2716u16)))
+    assert(!reg.contains_direct("user32.dll", .Name("#2716")))
+    // Verify win32u.dll forwards resolve through both .Name and .Ordinal.
+    reg.register_export("win32u.dll", .Name("NtUserDelegateInput"), .FnPtr(0xABCD_0000u64))
+    let .Ok(fn_fwd) = (try reg.resolve_name("user32.dll", "DelegateInput")) else { assert(false) }
+    let .Ok(fo_fwd) = (try reg.resolve_ordinal("user32.dll", 2503u16)) else { assert(false) }
+    assert(fn_fwd == .FnPtr(0xABCD_0000u64))
+    assert(fo_fwd == .FnPtr(0xABCD_0000u64))
+    assert(reg.contains_direct("user32.dll", .Name("ShellHandwritingHandleDelegatedInput")))
+    assert(reg.contains_direct("user32.dll", .Ordinal(2802u16)))
+
+    // Error paths on register_exports_at.
+    assert((try register_exports_at(mut reg, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err())
+    assert((try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err())
+}
+
+test "destroy_idempotent_and_unavailable_fail_closed" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(!st.destroyed)
+        let args = Win64Args {}
+        // Under .Unavailable, interactive-station / host-backed calls fail closed.
+        assert(dispatch_by_name(mut st, "GetInputDesktop", args) == .Some(0u64))
+        assert(dispatch_by_name(mut st, "InitializeTouchInjection", Win64Args { rcx: 2u64, rdx: 1u64 }) == .Some(0u64))
+        assert(dispatch_by_name(mut st, "SetActiveWindow", Win64Args { rcx: 0x2001u64 }) == .Some(0u64))
+        assert(dispatch_by_name(mut st, "ClientThreadSetup", args) == .Some(0u64))
+        assert(dispatch_by_name(mut st, "GetKeyboardLayout", args) == .Some(DEFAULT_HKL))
+        assert(dispatch_va(mut st, DISPATCH_END, args).is_none())
+        st.destroy()
+        assert(st.destroyed)
+        assert(dispatch_by_name(mut st, "GetKeyboardLayout", args).is_none())
+        assert(dispatch_va(mut st, DISPATCH_BASE, args).is_none())
+        // Idempotent second destroy.
+        st.destroy()
+        assert(st.destroyed)
+    }
+}
+
+test "win64_args_offsets_and_keyboard_apis" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, PROT_RW, false)?
+        assert(page != 0u64)
+        defer { let _ = try port_guest_mem.vm_free(page, 4096u64) }
+
+        let _ = wr_u64(page + 0x20u64, 0xAAAA_0001u64)
+        let _ = wr_u64(page + 0x28u64, 0xBBBB_0002u64)
+        let hc = Win64Args.from_host_call(1u64, 2u64, 3u64, 4u64, page)
+        let ce = Win64Args.from_callee_entry(1u64, 2u64, 3u64, 4u64, page)
+        assert(hc.arg(4u64) == 0xAAAA_0001u64)
+        assert(ce.arg(4u64) == 0xBBBB_0002u64)
+        assert(hc.arg(5u64) == 0xBBBB_0002u64)
+
+        let st = User32DState.new()
+        provide { MockHost } {
+            // GetKeyboardLayoutNameW at unaligned address +1.
+            let name_va = page + 0x101u64
+            assert(api_get_keyboard_layout_name(st, name_va, true) == WIN32_TRUE)
+            assert(rd_u16(name_va) == .Some(0x0030u16))
+            assert(rd_u16(name_va + 14u64) == .Some(0x0039u16))
+            assert(rd_u16(name_va + 16u64) == .Some(0u16))
+
+            // VkKeyScanW('A') -> VK_A (0x41) | SHIFT (0x0100).
+            assert(vk_key_scan_w(0x0041u16) == 0x0141i16)
+            assert(vk_key_scan_w(0x0061u16) == 0x0041i16)
+
+            // AttachThreadInput + IsThreadMessageQueueAttached.
+            assert(api_is_thread_message_queue_attached(st, 99u32) == WIN32_FALSE)
+            assert(api_attach_thread_input(mut st, 42u32, 99u32, WIN32_TRUE) == WIN32_TRUE)
+            assert(api_is_thread_message_queue_attached(st, 99u32) == WIN32_TRUE)
+            assert(api_attach_thread_input(mut st, 42u32, 99u32, WIN32_FALSE) == WIN32_TRUE)
+            assert(api_is_thread_message_queue_attached(st, 99u32) == WIN32_FALSE)
+        }
+    }
+}
+
+test "pointer_touch_and_proximity_apis" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, PROT_RW, false)?
+        assert(page != 0u64)
+        defer { let _ = try port_guest_mem.vm_free(page, 4096u64) }
+
+        let st = User32DState.new()
+        provide { MockHost } {
+            // EnableMouseInPointer once-per-process latch.
+            assert(api_is_mouse_in_pointer_enabled(st) == WIN32_FALSE)
+            assert(api_enable_mouse_in_pointer(mut st, WIN32_TRUE) == WIN32_TRUE)
+            assert(api_enable_mouse_in_pointer(mut st, WIN32_TRUE) == WIN32_TRUE)
+            assert(api_enable_mouse_in_pointer(mut st, WIN32_FALSE) == WIN32_FALSE)
+            assert(get_last_error() == ERR_ACCESS_DENIED)
+
+            // GetMouseMovePointsEx unaligned + padding preservation.
+            pointer_record_move(mut st, WinPoint { x: 10i32, y: 20i32 }, 100u32, 0x1111u64, false, WinPoint {})
+            pointer_record_move(mut st, WinPoint { x: -3i32, y: 32i32 }, 101u32, 0x2222u64, false, WinPoint {})
+            let q_va = page + 0x201u64
+            let _ = wr_u32(q_va, 65533u32)
+            let _ = wr_u32(q_va + 4u64, 32u32)
+            let _ = wr_u32(q_va + 8u64, 0u32)
+            let _ = wr_u32(q_va + 12u64, 0xCDCD_CDCDu32)
+            assert(api_get_mouse_move_points_ex(st, 24u32, q_va, q_va, 1i32, 1u32) == 1i32)
+            assert(rd_u32(q_va + 12u64) == .Some(0xCDCD_CDCDu32))
+            assert(rd_u64(q_va + 16u64) == .Some(0x2222u64))
+
+            // EvaluateProximityToRect & PackTouchHitTestingProximityEvaluation.
+            let hit_va = page + 0x301u64
+            let rc_va = page + 0x341u64
+            let ev_va = page + 0x361u64
+            let _ = wr_u32(hit_va, 100u32)
+            let _ = wr_point(hit_va + 4u64, WinPoint { x: 200i32, y: 200i32 })
+            let _ = wr_rect(hit_va + 12u64, WinRect { left: 190i32, top: 190i32, right: 210i32, bottom: 210i32 })
+            let _ = wr_rect(hit_va + 28u64, WinRect { left: 190i32, top: 190i32, right: 210i32, bottom: 210i32 })
+            let _ = wr_rect(rc_va, WinRect { left: 195i32, top: 195i32, right: 205i32, bottom: 205i32 })
+            assert(api_evaluate_proximity_to_rect(rc_va, hit_va, ev_va) == WIN32_TRUE)
+            assert(rd_u16(ev_va) == .Some(0u16))
+            assert(api_pack_touch_hit_testing_proximity_evaluation(hit_va, ev_va) == 0u64)
+
+            // RegisterTouchWindow + synthetic pointer device + properties + injection.
+            let dev = api_create_synthetic_pointer_device(mut st, PT_PEN, 1u32, 3u32)
+            assert(dev == SYNTH_PTR_DEV_BASE)
+            let cnt_va = page + 0x381u64
+            assert(api_get_pointer_devices(st, cnt_va, 0u64) == WIN32_TRUE)
+            assert(rd_u32(cnt_va) == .Some(1u32))
+            let pti_va = page + 0x401u64
+            let _ = wr_zero(pti_va, 152u64)
+            let _ = wr_u32(pti_va, PT_PEN)
+            let _ = wr_u32(pti_va + 8u64, PT_PEN)
+            let _ = wr_u32(pti_va + 20u64, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)
+            let _ = wr_point(pti_va + 40u64, WinPoint { x: 150i32, y: 150i32 })
+            assert(api_inject_synthetic_pointer_input(mut st, dev, pti_va, 1u32) == WIN32_TRUE)
+            assert(st.pointer.frames.len() == 1u64)
+            touch_accept_frame(mut st, 1u64)
+            let pt_va = page + 0x501u64
+            assert(api_get_pointer_type(st, 2u32, pt_va) == WIN32_TRUE)
+            assert(rd_u32(pt_va) == .Some(PT_PEN))
+            api_destroy_synthetic_pointer_device(mut st, dev)
+            assert(!is_pointer_source(st, dev))
+
+            // #1502 SendTouchFrame.
+            let ti_va = page + 0x521u64
+            let _ = wr_zero(ti_va, 48u64)
+            let _ = wr_i32(ti_va, 1000i32)
+            let _ = wr_i32(ti_va + 4u64, 2000i32)
+            assert(ord_send_touch_frame(mut st, 0x2001u64, 1u32, ti_va) == WIN32_TRUE)
+            let out_ti = page + 0x561u64
+            assert(api_get_touch_input_info(st, LEGACY_PACKET_BASE, 1u32, out_ti, 48i32) == WIN32_TRUE)
+            assert(rd_i32(out_ti) == .Some(1000i32))
+            assert(api_close_touch_input_handle(mut st, LEGACY_PACKET_BASE) == WIN32_TRUE)
+        }
+    }
+}
+
+test "monitor_and_window_hit_paint_apis" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, PROT_RW, false)?
+        assert(page != 0u64)
+        defer { let _ = try port_guest_mem.vm_free(page, 4096u64) }
+
+        let st = User32DState.new()
+        provide { MockHost } {
+            // EnumDisplaySettingsW current + SetDisplayConfig.
+            let dm_va = page + 0x101u64
+            let _ = wr_zero(dm_va, 220u64)
+            let _ = wr_u16(dm_va + 68u64, 220u16)
+            assert(api_enum_display_settings(mut st, 0u64, 0xFFFF_FFFFu32, dm_va, true) == WIN32_TRUE)
+            assert(rd_u32(dm_va + 172u64) == .Some(1920u32))
+            assert(rd_u32(dm_va + 176u64) == .Some(1080u32))
+
+            let p_va = page + 0x201u64
+            let m_va = page + 0x261u64
+            let _ = wr_zero(p_va, 72u64)
+            let _ = wr_zero(m_va, 64u64)
+            let _ = wr_u64(p_va, 0x0000_063Au64)
+            let _ = wr_u64(p_va + 20u64, 0x0000_063Au64)
+            let _ = wr_u32(p_va + 12u64, 0u32)
+            let _ = wr_u32(p_va + 32u64, 0xFFFF_FFFFu32)
+            let _ = wr_u32(p_va + 40u64, 1u32)
+            let _ = wr_u32(p_va + 44u64, 1u32)
+            let _ = wr_u32(p_va + 68u64, 1u32)
+            let _ = wr_u32(m_va, 1u32)
+            let _ = wr_u64(m_va + 8u64, 0x0000_063Au64)
+            let _ = wr_u32(m_va + 16u64, 1280u32)
+            let _ = wr_u32(m_va + 20u64, 720u32)
+            let _ = wr_u32(m_va + 24u64, 4u32)
+            assert(api_set_display_config(mut st, 1u32, p_va, 1u32, m_va, 0xA0u32) == 0i32)
+            assert(api_enum_display_settings(mut st, 0u64, 0xFFFF_FFFFu32, dm_va, true) == WIN32_TRUE)
+            assert(rd_u32(dm_va + 172u64) == .Some(1280u32))
+            assert(api_set_display_config(mut st, 0u32, 0u64, 0u32, 0u64, 0x8Fu32) == 0i32)
+            assert(!st.monitors.has_session)
+
+            // ChildWindowFromPoint & DPI conversion.
+            let packed = (20u64) | (20u64 << 32u64)
+            assert(api_child_window_from_point(0x2001u64, packed) == 0x2002u64)
+            let pt_va = page + 0x301u64
+            let _ = wr_point(pt_va, WinPoint { x: 10i32, y: 20i32 })
+            assert(api_per_monitor_dpi_point(0x2003u64, pt_va, true) == WIN32_TRUE)
+            assert(rd_point(pt_va) == .Some(WinPoint { x: 20i32, y: 40i32 }))
+            assert(api_per_monitor_dpi_point(0x2003u64, pt_va, false) == WIN32_TRUE)
+            assert(rd_point(pt_va) == .Some(WinPoint { x: 10i32, y: 20i32 }))
+
+            // SetWindowRgn / GetWindowRgnBox / RedrawWindow / GetUpdateRect / ValidateRect.
+            assert(api_set_window_rgn(mut st, 0x2001u64, 0x5001u64, WIN32_TRUE) == WIN32_TRUE)
+            let box_va = page + 0x321u64
+            assert(api_get_window_rgn_box(st, 0x2001u64, box_va) == 2i32)
+            assert(rd_rect(box_va) == .Some(WinRect { left: 0i32, top: 0i32, right: 50i32, bottom: 50i32 }))
+            assert(api_get_update_rect(mut st, 0x2001u64, box_va, WIN32_FALSE) == WIN32_TRUE)
+            assert(api_validate_rect(mut st, 0x2001u64, 0u64) == WIN32_TRUE)
+            assert(api_get_update_rect(mut st, 0x2001u64, box_va, WIN32_FALSE) == WIN32_FALSE)
+        }
+    }
+}
+
+test "dispatch_extended_subsystems" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, PROT_RW, false)?
+        assert(page != 0u64)
+        defer { let _ = try port_guest_mem.vm_free(page, 4096u64) }
+
+        let st = User32DState.new()
+        provide { MockHost } {
+            // ToUnicodeEx / ToAsciiEx / GetKeyNameTextW / OemKeyScan.
+            let ks_va = page + 0x100u64
+            let _ = wr_zero(ks_va, 256u64)
+            let buf_va = page + 0x201u64
+            assert(api_to_unicode_ex(mut st, 0x41u32, 0x1Eu32, ks_va, buf_va, 4i32, 0u32, DEFAULT_HKL) == 1i32)
+            assert(rd_u16(buf_va) == .Some(0x0061u16))
+            assert(api_to_ascii_ex(mut st, 0x41u32, 0x1Eu32, ks_va, buf_va, 0u32, DEFAULT_HKL) == 1i32)
+            assert(api_get_key_name_text_w(st, 0x001E_0000i32, buf_va, 16i32) >= 1i32)
+            assert(api_oem_key_scan(0x61u16) != 0xFFFF_FFFFu32)
+
+            // GetLastInputInfo / LockSetForegroundWindow / BlockInput / RawInput.
+            let lii_va = page + 0x241u64
+            let _ = wr_u32(lii_va, 8u32)
+            assert(api_get_last_input_info(mut st, lii_va) == WIN32_TRUE)
+            assert(api_lock_set_foreground_window(mut st, 1u32) == WIN32_TRUE)
+            assert(api_lock_set_foreground_window(mut st, 2u32) == WIN32_TRUE)
+            assert(api_block_input(mut st, WIN32_TRUE) == WIN32_TRUE)
+            assert(api_block_input(mut st, WIN32_FALSE) == WIN32_TRUE)
+            let pcb_va = page + 0x251u64
+            let _ = wr_u32(pcb_va, 0u32)
+            assert(api_get_raw_input_device_info(UGA_RAW_MOUSE_HANDLE, 0x2000_000Bu32, 0u64, pcb_va, true) == 0u32)
+
+            // RegisterTouchWindow / SetGestureConfig / GetGestureConfig / SendGesture.
+            assert(api_register_touch_window(mut st, 0x2001u64, 1u32) == WIN32_TRUE)
+            let fl_va = page + 0x261u64
+            assert(api_is_touch_window(st, 0x2001u64, fl_va) == WIN32_TRUE)
+            assert(rd_u32(fl_va) == .Some(1u32))
+            assert(api_unregister_touch_window(mut st, 0x2001u64) == WIN32_TRUE)
+            let gc_va = page + 0x271u64
+            let _ = wr_u32(gc_va, 4u32)
+            let _ = wr_u32(gc_va + 4u64, 0x06u32)
+            let _ = wr_u32(gc_va + 8u64, 0u32)
+            assert(api_set_gesture_config(mut st, 0x2001u64, 0u32, 1u32, gc_va, 12u32) == WIN32_TRUE)
+            let _ = wr_u32(gc_va + 4u64, 0u32)
+            let _ = wr_u32(fl_va, 1u32)
+            assert(api_get_gesture_config(st, 0x2001u64, 0u32, 0u32, fl_va, gc_va, 12u32) == WIN32_TRUE)
+            assert(rd_u32(gc_va + 4u64) == .Some(0x06u32))
+
+            let gi_va = page + 0x301u64
+            let _ = wr_zero(gi_va, 56u64)
+            let _ = wr_u32(gi_va, 56u32)
+            let _ = wr_u32(gi_va + 4u64, 1u32)
+            let _ = wr_u32(gi_va + 8u64, 4u32)
+            let _ = wr_u64(gi_va + 16u64, 0x2001u64)
+            assert(ord_send_gesture(mut st, 0x2001u64, gi_va, 0u64) == WIN32_TRUE)
+            let out_gi = page + 0x351u64
+            let _ = wr_u32(out_gi, 56u32)
+            assert(api_get_gesture_info(st, LEGACY_PACKET_BASE, out_gi) == WIN32_TRUE)
+            assert(api_get_gesture_extra_args(st, LEGACY_PACKET_BASE, 0u32, 0u64) == WIN32_TRUE)
+            assert(api_close_gesture_info_handle(mut st, LEGACY_PACKET_BASE) == WIN32_TRUE)
+
+            // EnumDisplayDevicesW & ChangeDisplaySettingsW.
+            let dd_va = page + 0x401u64
+            let _ = wr_u32(dd_va, 840u32)
+            assert(api_enum_display_devices(mut st, 0u64, 0u32, dd_va, 0u32, true) == WIN32_TRUE)
+            assert(api_change_display_settings_ex(mut st, 0u64, 0u64, 0u64, 0u32, true) == 0i32)
+
+            // Named more & delegation ordinals via dispatch_by_id_with_host.
+            assert(dispatch_by_id_with_host(mut st, 30u64, Win64Args {}) == .Some(0x3001u64))
+            assert(dispatch_by_id_with_host(mut st, 89u64, Win64Args { rcx: 0x2001u64, rdx: 1u64 }) == .Some(1u64))
+            assert(dispatch_by_id_with_host(mut st, 128u64, Win64Args {}) == .Some(0x0010_0008u64))
+            assert(dispatch_by_id_with_host(mut st, 129u64, Win64Args { rcx: 0x2001u64 }) == .Some(1u64))
+            assert(dispatch_by_id_with_host(mut st, 136u64, Win64Args { rcx: 0x2001u64 }) == .Some(1000u64))
+            assert(dispatch_by_id_with_host(mut st, 137u64, Win64Args {}) == .Some(96u64))
+            assert(dispatch_by_id_with_host(mut st, 138u64, Win64Args {}) == .Some(0x0000_000D_0000_000Du64))
+            assert(dispatch_by_id_with_host(mut st, 127u64, Win64Args { rcx: 0x2001u64, rdx: 1u64 }) == .Some(1u64))
+            assert(st.mouse_in_pointer_win.contains(0x2001u64))
+            assert(api_initialize_generic_hid_injection(mut st, 0u64, 0u64) == WIN32_FALSE)
+        }
+    }
+}
