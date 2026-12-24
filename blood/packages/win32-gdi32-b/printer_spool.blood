@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Print-processor spool cursor, page DEVMODE lifetimes, `ResetDC{A,W}`, and
+// `GdiConvertToDevmodeW`.
+// Ported from crates/win32-rt/src/misc/gdi32/{print/spool_file.rs,printer.rs}.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/dc.c and include/wingdi.h.
+// Copyright 1993, 1994 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1999 Huw D M Davies, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+priv const CCHDEVICENAME: u64 = 32u64
+priv const CCHFORMNAME: u64 = 32u64
+priv const DEVMODEA_SIZE: u64 = 156u64
+priv const DEVMODEW_SIZE: u64 = 220u64
+priv const DM_A_FIELDS: u64 = 40u64
+priv const DM_A_FORM: u64 = 70u64
+priv const DM_A_AFTER: u64 = 102u64
+priv const DM_W_FORM: u64 = 102u64
+priv const DM_W_AFTER: u64 = 166u64
+priv const DM_FORMNAME: u32 = 0x0001_0000u32
+priv const SPOOL_MODE_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct SpoolMode {
+    pub last_page: u32
+    pub guest_va: u64
+    pub len: u64
+}
+
+pub struct SpoolSource {
+    pub printer_handle: u64
+    pub position: i64
+    pub stopped: bool
+    pub allocated: u64
+    pub modes: Vec<SpoolMode>
+}
+
+priv fn devmode_w_total_size(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 72u64 { return .None }
+    let .Some(sz) = sl_u16_le(bytes, 68u64) else { return .None }
+    let .Some(extra) = sl_u16_le(bytes, 70u64) else { return .None }
+    let s = sz.to_u64()
+    if s < 72u64 || s > DEVMODEW_SIZE { return .None }
+    .Some(s + extra.to_u64())
+}
+
+pub fn gdi_get_spool_file_handle(mut s: Gdi32BState, printer: u64, devmode: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(devmode, 72u64) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(hdr) = rd_bytes(devmode, 72u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(n) = devmode_w_total_size(hdr.view_of()) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(data) = rd_bytes(devmode, n) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let expected = if printer == 0u64 {
+        ""
+    } else {
+        let .Some(p_str) = read_terminated_path(printer, false) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        move p_str
+    }
+    let .Some(doc_name) = read_terminated_path(name, false) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let printer_h = match Gdi32BHost.spool_open_job_source(doc_name, expected) {
+        .Ok(h) => h
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let .Some(alloc) = guest_vm_alloc_zero(mut s, n) else {
+        Gdi32BHost.spool_close_printer(printer_h)
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = wr_bytes(alloc.va, data.view_of())
+    let modes: Vec<SpoolMode> = [SpoolMode { last_page: 0u32, guest_va: alloc.va, len: n }]
+    let token = alloc_tagged_handle(mut s, HSPOOLFILE_TAG)
+    s.spool_sources.insert(token, SpoolSource {
+        printer_handle: printer_h
+        position: 0i64
+        stopped: false
+        allocated: n
+        modes: move modes
+    })
+    token
+}
+
+pub fn gdi_delete_spool_file_handle(mut s: Gdi32BState, file: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(src) = s.spool_sources.remove(file) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let err = get_last_error()
+    for i in 0u64..src.modes.len() {
+        guest_vm_free(mut s, src.modes[i].guest_va)
+    }
+    Gdi32BHost.spool_close_printer(src.printer_handle)
+    set_last_error(err)
+    1i32
+}
+
+priv fn spool_skip(mut src: SpoolSource, count: u32) -> bool needs { Gdi32BHost } {
+    let .Ok(next) = try std.i64.checked_add(src.position, count.to_i64()) else { return false }
+    let .Some(pos) = Gdi32BHost.spool_seek(src.printer_handle, count.to_i64()) else { return false }
+    if pos != next { return false }
+    src.position = pos
+    true
+}
+
+priv fn spool_next_record(mut s: Gdi32BState, mut src: SpoolSource) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(hdr) = Gdi32BHost.spool_read(src.printer_handle, 8u32) else { return false }
+    if hdr.len() != 8u64 { return false }
+    src.position += 8i64
+    let .Some(id) = sl_u32_le(hdr.view_of(), 0u64) else { return false }
+    let .Some(size) = sl_u32_le(hdr.view_of(), 4u64) else { return false }
+    if id == 0x10000u32 {
+        return src.position == 8i64 && size >= 16u32 && spool_skip(mut src, size - 8u32)
+    }
+    if id == EMRI_DEVMODE {
+        let sz = size.to_u64()
+        if sz < 72u64 || sz > (65535u64 + DEVMODEW_SIZE) || src.allocated + sz > SPOOL_MODE_LIMIT {
+            return false
+        }
+        let .Some(bytes) = Gdi32BHost.spool_read(src.printer_handle, size) else { return false }
+        if bytes.len() != sz { return false }
+        src.position += sz.cast_signed()
+        if devmode_w_total_size(bytes.view_of()) != .Some(sz) { return false }
+        let page = src.modes[src.modes.len() - 1u64].last_page
+        let cnt = src.modes.len()
+        if cnt >= 2u64 && src.modes[cnt - 2u64].last_page == page {
+            if (try src.modes.pop()) is .Ok(old) {
+                src.allocated -= old.len
+                guest_vm_free(mut s, old.guest_va)
+            }
+        }
+        let .Some(alloc) = guest_vm_alloc_zero(mut s, sz) else { return false }
+        let _ = wr_bytes(alloc.va, bytes.view_of())
+        src.allocated += sz
+        src.modes.push(SpoolMode { last_page: page, guest_va: alloc.va, len: sz })
+        return true
+    }
+    if !spool_skip(mut src, size) { return false }
+    if id == 1u32 || id == 9u32 || id == 10u32 || id == 11u32 || id == 13u32 || id == 14u32 {
+        let idx = src.modes.len() - 1u64
+        if src.modes[idx].last_page < 0xFFFF_FFFFu32 {
+            src.modes[idx].last_page += 1u32
+        }
+    }
+    true
+}
+
+pub fn gdi_get_devmode_for_page(mut s: Gdi32BState, file: u64, page: u32, current: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if (current != 0u64 && !span_ok(current, 8u64)) || (previous != 0u64 && !span_ok(previous, 8u64)) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(src) = s.spool_sources.remove(file) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let cur_src = move src
+    let ok = true
+    while !cur_src.modes.is_empty() && cur_src.modes[cur_src.modes.len() - 1u64].last_page < page {
+        if cur_src.stopped || !spool_next_record(mut s, mut cur_src) {
+            cur_src.stopped = true
+            ok = false
+            break
+        }
+    }
+    if !ok || cur_src.modes.is_empty() {
+        s.spool_sources.insert(file, move cur_src)
+        set_last_error(ERR_INVALID_DATA)
+        return 0i32
+    }
+    let idx: u64 = 0u64
+    while idx < cur_src.modes.len() && cur_src.modes[idx].last_page < page { idx += 1u64 }
+    let a_va = cur_src.modes[idx].guest_va
+    let b_va = if idx > 0u64 && cur_src.modes[idx - 1u64].last_page == page - 1u32 {
+        cur_src.modes[idx - 1u64].guest_va
+    } else {
+        a_va
+    }
+    s.spool_sources.insert(file, move cur_src)
+    if current != 0u64 { let _ = wr_u64(current, a_va) }
+    if previous != 0u64 { let _ = wr_u64(previous, b_va) }
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// `ResetDC{A,W}` and `GdiConvertToDevmodeW` (`printer.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn decode_fixed_ansi_name(src: [u8], off: u64, len: u64) -> Option<Vec<u16>> needs { Gdi32BHost } {
+    let end: u64 = 0u64
+    while end < len && src[off + end] != 0u8 { end += 1u64 }
+    let .Some(sub) = sl_copy(src, off, end) else { return .None }
+    cp_decode_to_utf16(0u32, sub.view_of(), true).ok()
+}
+
+priv fn convert_devmode_a_bytes(src: [u8], size: u64, extra: u64) -> Option<Vec<u8>> needs { Gdi32BHost } {
+    if size < DM_A_FIELDS || size + extra > src.len() { return .None }
+    let size_w = size + CCHDEVICENAME + (if size >= DM_A_AFTER { CCHFORMNAME } else { 0u64 })
+    let .Some(device) = decode_fixed_ansi_name(src, 0u64, CCHDEVICENAME) else { return .None }
+    let has_form = size >= DM_A_AFTER && ((sl_u32_le(src, DM_A_FIELDS) ?? 0u32) & DM_FORMNAME) != 0u32
+    let form = if has_form {
+        let .Some(f) = decode_fixed_ansi_name(src, DM_A_FORM, CCHFORMNAME) else { return .None }
+        move f
+    } else {
+        []
+    }
+    let out = vec_zeroed(size_w + extra)
+    let dn = if device.len() < CCHDEVICENAME { device.len() } else { CCHDEVICENAME }
+    for i in 0u64..dn { vec_put_u16_le(mut out, i * 2u64, device[i]) }
+    let mid_end = if size >= DM_A_AFTER { DM_A_FORM } else { size }
+    for i in CCHDEVICENAME..mid_end { out[64u64 + (i - CCHDEVICENAME)] = src[i] }
+    if size >= DM_A_AFTER {
+        let fn_len = if form.len() < CCHFORMNAME { form.len() } else { CCHFORMNAME }
+        for i in 0u64..fn_len { vec_put_u16_le(mut out, DM_W_FORM + i * 2u64, form[i]) }
+        for i in DM_A_AFTER..size { out[DM_W_AFTER + (i - DM_A_AFTER)] = src[i] }
+    }
+    for i in 0u64..extra { out[size_w + i] = src[size + i] }
+    vec_put_u16_le(mut out, 68u64, size_w.to_u16())
+    .Some(move out)
+}
+
+pub fn gdi_convert_to_devmode_w(input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(input, DM_A_FIELDS) { return 0u64 }
+    let .Some(raw_size) = rd_u16(input + 36u64) else { return 0u64 }
+    let .Some(raw_extra) = rd_u16(input + 38u64) else { return 0u64 }
+    let size = if raw_size.to_u64() < DEVMODEA_SIZE { raw_size.to_u64() } else { DEVMODEA_SIZE }
+    let extra = raw_extra.to_u64()
+    if size < DM_A_FIELDS { return 0u64 }
+    let .Some(src) = rd_bytes(input, size + extra) else { return 0u64 }
+    let .Some(out) = convert_devmode_a_bytes(src.view_of(), size, extra) else { return 0u64 }
+    let dst = Gdi32BHost.heap_alloc_zeroed(out.len())
+    if dst == 0u64 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let _ = wr_bytes(dst, out.view_of())
+    dst
+}
+
+priv fn read_guest_devmode_w(ptr: u64, wide: bool) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let at = if wide { 68u64 } else { 36u64 }
+    if !span_ok(ptr, at + 8u64) { return .None }
+    let .Some(sz_u16) = rd_u16(ptr + at) else { return .None }
+    let sz = sz_u16.to_u64()
+    if wide {
+        if sz < 72u64 || sz > DEVMODEW_SIZE { return .None }
+        let .Some(raw) = rd_bytes(ptr, sz) else { return .None }
+        let out = vec_zeroed(DEVMODEW_SIZE)
+        for i in 0u64..sz { out[i] = raw[i] }
+        return .Some(move out)
+    }
+    if sz < DM_A_FIELDS || sz > DEVMODEA_SIZE { return .None }
+    let .Some(raw) = rd_bytes(ptr, sz) else { return .None }
+    let .Some(conv) = convert_devmode_a_bytes(raw.view_of(), sz, 0u64) else { return .None }
+    let out = vec_zeroed(DEVMODEW_SIZE)
+    let n = if conv.len() < DEVMODEW_SIZE { conv.len() } else { DEVMODEW_SIZE }
+    for i in 0u64..n { out[i] = conv[i] }
+    .Some(move out)
+}
+
+priv fn reset_dc_impl(mut s: Gdi32BState, hdc: u64, mode: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    if s.meta_dcs.contains(hdc) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if s.print_jobs.get_view(hdc) is .Some(job) && job.in_page {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !dc.has_printer {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let res = if mode == 0u64 {
+        Gdi32BHost.dc_reset_printer_mode(hdc, [], true)
+    } else {
+        let .Some(dm_w) = read_guest_devmode_w(mode, wide) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        Gdi32BHost.dc_reset_printer_mode(hdc, dm_w.view_of(), false)
+    }
+    match res {
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+        .Ok(()) => {}
+    }
+    let _ = s.paths.remove(hdc)
+    let _ = s.paths_saved.remove(hdc)
+    let _ = s.dc_icm.remove(hdc)
+    let _ = s.dc_icm_saved.remove(hdc)
+    if lookup_dc_snapshot(s, hdc) is .Some(fresh) {
+        print_reset_mode(mut s, hdc, fresh)
+    }
+    hdc
+}
+
+pub fn gdi_reset_dc_a(mut s: Gdi32BState, hdc: u64, mode: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    reset_dc_impl(mut s, hdc, mode, false)
+}
+
+pub fn gdi_reset_dc_w(mut s: Gdi32BState, hdc: u64, mode: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    reset_dc_impl(mut s, hdc, mode, true)
+}

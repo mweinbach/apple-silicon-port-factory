@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Enhanced metafile (`HENHMETAFILE`) handles, validation, record access, and
+// in-process clipboard server metafile conversions.
+// Ported from crates/win32-rt/src/misc/gdi32/{emf.rs,emf/server.rs}.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/enhmetafile.c.
+// Copyright 1998 Douglas Ridgway, 1999 Huw D M Davies.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+pub const EMF_MIN_HEADER: u64 = 88u64
+pub const EMF_SIG: u32 = 0x464D_4520u32
+priv const SRV_TAG_EMF: u32 = 0x5845_464Du32 // "XEFM"
+priv const SRV_TAG_MFP: u32 = 0x5F50_464Du32 // "_PFM"
+priv const PICTURE_SIZE: u64 = 24u64
+
+pub struct ServerMetaFile {
+    pub kind: u32
+    pub mm: u32
+    pub x_ext: u32
+    pub y_ext: u32
+    pub stream: Vec<u8>
+}
+
+pub fn emf_fail(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if code != 0u32 { set_last_error(code) }
+    0u64
+}
+
+priv fn emf_declared_len(bytes: [u8]) -> Result<u64, u32> {
+    if bytes.len() < EMF_MIN_HEADER { return .Err(ERR_INVALID_DATA) }
+    if (sl_u32_le(bytes, 0u64) ?? 0u32) != 1u32 { return .Err(ERR_INVALID_DATA) }
+    let len = (sl_u32_le(bytes, 48u64) ?? 0u32).to_u64()
+    let sig = sl_u32_le(bytes, 40u64) ?? 0u32
+    // Preserve LastError on bad signature or non-DWORD-aligned nBytes.
+    if sig != EMF_SIG || (len & 3u64) != 0u64 { return .Err(0u32) }
+    let size = (sl_u32_le(bytes, 4u64) ?? 0u32).to_u64()
+    let handles = ((sl_u32_le(bytes, 56u64) ?? 0u32) & 0xFFFFu32).to_u16()
+    if len < EMF_MIN_HEADER || len > META_MAX_BYTES || size < EMF_MIN_HEADER || size > len || (size & 3u64) != 0u64 || handles == 0u16 {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let count = (sl_u32_le(bytes, 60u64) ?? 0u32).to_u64()
+    let offset = (sl_u32_le(bytes, 64u64) ?? 0u32).to_u64()
+    if count != 0u64 && (offset < EMF_MIN_HEADER || (offset & 1u64) != 0u64 || offset > size || count > (size - offset) / 2u64) {
+        return .Err(ERR_INVALID_DATA)
+    }
+    .Ok(len)
+}
+
+/// Validate an EMF stream (header-only or framed through `EMR_EOF`).
+pub fn validated_emf_len(bytes: [u8]) -> Result<u64, u32> {
+    let len = match emf_declared_len(bytes) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if len > bytes.len() { return .Err(ERR_INVALID_DATA) }
+    let offset = (sl_u32_le(bytes, 4u64) ?? 0u32).to_u64()
+    if offset == len { return .Ok(len) }
+    let n_records = sl_u32_le(bytes, 52u64) ?? 0u32
+    let n: u32 = 1u32
+    while offset < len {
+        if len - offset < 8u64 { return .Err(ERR_INVALID_DATA) }
+        let kind = sl_u32_le(bytes, offset) ?? 0u32
+        let size = (sl_u32_le(bytes, offset + 4u64) ?? 0u32).to_u64()
+        if kind <= 1u32 || size < 8u64 || (size & 3u64) != 0u64 || size > len - offset {
+            return .Err(ERR_INVALID_DATA)
+        }
+        let rec_off = offset
+        offset += size
+        n = std.u32.wrapping_add(n, 1u32)
+        if kind == 14u32 {
+            if size < 20u64 || offset != len || n != n_records { return .Err(ERR_INVALID_DATA) }
+            let count = (sl_u32_le(bytes, rec_off + 8u64) ?? 0u32).to_u64()
+            let pal = (sl_u32_le(bytes, rec_off + 12u64) ?? 0u32).to_u64()
+            if count != 0u64 && (pal < 16u64 || (pal & 3u64) != 0u64 || pal > size - 4u64 || count > (size - 4u64 - pal) / 4u64) {
+                return .Err(ERR_INVALID_DATA)
+            }
+            return .Ok(len)
+        }
+        if kind == 70u32 {
+            let cb = (sl_u32_le(bytes, rec_off + 8u64) ?? 0u32).to_u64()
+            if size < 12u64 || cb > size - 12u64 { return .Err(ERR_INVALID_DATA) }
+        }
+    }
+    .Err(ERR_INVALID_DATA)
+}
+
+pub fn emf_get_bits_clone(s: Gdi32BState, hmf: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if s.emfs.get_view(hmf) is .Some(b) { return .Some(b.to_owned()) }
+    let _ = emf_fail(ERR_INVALID_HANDLE)
+    .None
+}
+
+pub fn emf_publish(mut s: Gdi32BState, move bytes: Vec<u8>) -> u64 {
+    let h = alloc_tagged_handle(mut s, HENHMETAFILE_TAG)
+    s.emfs.insert(h, move bytes)
+    h
+}
+
+pub fn emf_create_validated(mut s: Gdi32BState, move bytes: Vec<u8>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match validated_emf_len(bytes.view_of()) {
+        .Ok(n) => {
+            if n == bytes.len() { emf_publish(mut s, move bytes) } else { emf_fail(ERR_INVALID_DATA) }
+        }
+        .Err(e) => emf_fail(e)
+    }
+}
+
+pub fn emf_output_bytes(bytes: [u8], off: u64, avail: u64, count: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return avail.to_u32() }
+    let n = if count.to_u64() < avail { count.to_u64() } else { avail }
+    if n == 0u64 { return 0u32 }
+    if !span_ok(dst, n) {
+        let _ = emf_fail(ERR_NOACCESS)
+        return 0u32
+    }
+    if off == 0u64 {
+        let _ = wr_bytes_prefix(dst, bytes, n)
+    } else {
+        let .Some(sub) = sl_copy(bytes, off, n) else {
+            let _ = emf_fail(ERR_NOT_ENOUGH_MEMORY)
+            return 0u32
+        }
+        let _ = wr_bytes(dst, sub.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn gdi_set_enh_meta_file_bits(mut s: Gdi32BState, size: u32, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = size.to_u64()
+    if n < EMF_MIN_HEADER || n > META_MAX_BYTES { return emf_fail(ERR_INVALID_DATA) }
+    let .Some(bytes) = rd_bytes(src, n) else { return emf_fail(ERR_NOACCESS) }
+    match validated_emf_len(bytes.view_of()) {
+        .Ok(valid_len) => {
+            if valid_len == bytes.len() {
+                emf_publish(mut s, move bytes)
+            } else {
+                let .Some(sub) = sl_copy(bytes.view_of(), 0u64, valid_len) else { return emf_fail(ERR_NOT_ENOUGH_MEMORY) }
+                emf_publish(mut s, move sub)
+            }
+        }
+        .Err(e) => emf_fail(e)
+    }
+}
+
+pub fn gdi_get_enh_meta_file_bits(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = s.emfs.get_view(hmf) else {
+        let _ = emf_fail(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    emf_output_bytes(bits.view_of(), 0u64, bits.len(), size, dst)
+}
+
+pub fn gdi_get_enh_meta_file_header(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = s.emfs.get_view(hmf) else {
+        let _ = emf_fail(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let hdr_len = (sl_u32_le(bits.view_of(), 4u64) ?? 0u32).to_u64()
+    emf_output_bytes(bits.view_of(), 0u64, hdr_len, size, dst)
+}
+
+priv fn emf_desc_span(bits: [u8]) -> (u64, u64) {
+    let count = (sl_u32_le(bits, 60u64) ?? 0u32).to_u64()
+    if count == 0u64 { return (0u64, 0u64) }
+    let offset = (sl_u32_le(bits, 64u64) ?? 0u32).to_u64()
+    (offset, count * 2u64)
+}
+
+pub fn gdi_get_enh_meta_file_description_w(s: Gdi32BState, hmf: u64, chars: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = s.emfs.get_view(hmf) else {
+        let _ = emf_fail(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let (off, byte_len) = emf_desc_span(bits.view_of())
+    if chars == 0u32 || dst == 0u64 { return (byte_len / 2u64).to_u32() }
+    let max_bytes = if chars > 0x7FFF_FFFFu32 { 0xFFFF_FFFEu32 } else { chars * 2u32 }
+    emf_output_bytes(bits.view_of(), off, byte_len, max_bytes, dst) / 2u32
+}
+
+pub fn gdi_get_enh_meta_file_description_a(s: Gdi32BState, hmf: u64, chars: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(bits) = emf_get_bits_clone(s, hmf) else { return 0u32 }
+    let (off, byte_len) = emf_desc_span(bits.view_of())
+    if byte_len == 0u64 { return 0u32 }
+    let .Some(raw) = sl_copy(bits.view_of(), off, byte_len) else { return 0u32 }
+    let wide = utf16_le_bytes_to_units(raw.view_of())
+    let ansi = match cp_encode_from_utf16(0u32, wide.view_of()) {
+        .Ok(pair) => move pair.0
+        .Err(e) => {
+            let _ = emf_fail(e)
+            return 0u32
+        }
+    }
+    if chars == 0u32 { return ansi.len().to_u32() }
+    emf_output_bytes(ansi.view_of(), 0u64, ansi.len(), chars, dst)
+}
+
+pub fn gdi_get_enh_meta_file_palette_entries(s: Gdi32BState, hmf: u64, count: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = s.emfs.get_view(hmf) else {
+        let _ = emf_fail(ERR_INVALID_HANDLE)
+        return GDI_ERROR
+    }
+    let b = bits.view_of()
+    let advertised = sl_u32_le(b, 68u64) ?? 0u32
+    if advertised == 0u32 || dst == 0u64 { return advertised }
+    let at = (sl_u32_le(b, 4u64) ?? 0u32).to_u64()
+    while at < b.len() {
+        let kind = sl_u32_le(b, at) ?? 0u32
+        let size = (sl_u32_le(b, at + 4u64) ?? 0u32).to_u64()
+        if kind == 14u32 {
+            let eof_cnt = sl_u32_le(b, at + 8u64) ?? 0u32
+            if advertised != eof_cnt { break }
+            let n = if count < advertised { count } else { advertised }
+            let pal_off = (sl_u32_le(b, at + 12u64) ?? 0u32).to_u64()
+            if n == 0u32 { return 0u32 }
+            if emf_output_bytes(b, at + pal_off, n.to_u64() * 4u64, n * 4u32, dst) == n * 4u32 {
+                return n
+            }
+            return GDI_ERROR
+        }
+        if size == 0u64 { break }
+        at += size
+    }
+    let _ = emf_fail(ERR_INVALID_DATA)
+    GDI_ERROR
+}
+
+pub fn gdi_get_enh_meta_file_pixel_format(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = s.emfs.get_view(hmf) else {
+        let _ = emf_fail(ERR_INVALID_HANDLE)
+        return GDI_ERROR
+    }
+    let b = bits.view_of()
+    let hdr_len = (sl_u32_le(b, 4u64) ?? 0u32).to_u64()
+    if hdr_len < 100u64 { return 0u32 }
+    if (sl_u32_le(b, 60u64) ?? 0u32) != 0u32 && (sl_u32_le(b, 64u64) ?? 0u32) < 100u32 { return 0u32 }
+    let len = sl_u32_le(b, 88u64) ?? 0u32
+    if len == 0u32 { return 0u32 }
+    let at = (sl_u32_le(b, 92u64) ?? 0u32).to_u64()
+    if at < 100u64 || at > hdr_len || len.to_u64() > hdr_len - at {
+        let _ = emf_fail(ERR_INVALID_DATA)
+        return GDI_ERROR
+    }
+    if size >= len && dst != 0u64 {
+        if emf_output_bytes(b, at, len.to_u64(), len, dst) != len { return GDI_ERROR }
+    }
+    len
+}
+
+pub fn gdi_delete_enh_meta_file(mut s: Gdi32BState, hmf: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s.emfs.remove(hmf).is_none() {
+        let _ = emf_fail(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    1i32
+}
+
+priv fn emf_load_impl(mut s: Gdi32BState, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(path) = read_terminated_path(name, ansi) else { return emf_fail(ERR_INVALID_PARAMETER) }
+    let file = match Gdi32BHost.fs_read_file(path, META_MAX_BYTES) {
+        .Ok(f) => move f
+        .Err(code) => return emf_fail(code)
+    }
+    let len = match emf_declared_len(file.bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return emf_fail(e)
+    }
+    if file.bytes.len() < len { return emf_fail(ERR_INVALID_DATA) }
+    if file.bytes.len() == len {
+        emf_create_validated(mut s, move file.bytes)
+    } else {
+        let .Some(sub) = sl_copy(file.bytes.view_of(), 0u64, len) else { return emf_fail(ERR_NOT_ENOUGH_MEMORY) }
+        emf_create_validated(mut s, move sub)
+    }
+}
+
+priv fn emf_copy_impl(mut s: Gdi32BState, hmf: u64, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(bytes) = emf_get_bits_clone(s, hmf) else { return 0u64 }
+    if name != 0u64 {
+        let .Some(path) = read_terminated_path(name, ansi) else { return emf_fail(ERR_INVALID_PARAMETER) }
+        let err = Gdi32BHost.fs_write_file(path, bytes.view_of(), false)
+        if err != 0u32 { return emf_fail(err) }
+    }
+    emf_publish(mut s, move bytes)
+}
+
+pub fn gdi_get_enh_meta_file_a(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    emf_load_impl(mut s, name, true)
+}
+
+pub fn gdi_get_enh_meta_file_w(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    emf_load_impl(mut s, name, false)
+}
+
+pub fn gdi_copy_enh_meta_file_a(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    emf_copy_impl(mut s, hmf, name, true)
+}
+
+pub fn gdi_copy_enh_meta_file_w(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    emf_copy_impl(mut s, hmf, name, false)
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard server metafile conversions (`emf/server.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn store_server_mf(mut s: Gdi32BState, kind: u32, move stream: Vec<u8>, mm: u32, x_ext: u32, y_ext: u32) -> u64 {
+    let h = alloc_tagged_handle(mut s, HSERVERMF_TAG)
+    s.server_mfs.insert(h, ServerMetaFile { kind, mm, x_ext, y_ext, stream: move stream })
+    h
+}
+
+pub fn gdi_convert_enh_meta_file(mut s: Gdi32BState, hemf: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(stream) = emf_get_bits_clone(s, hemf) else { return 0u64 }
+    store_server_mf(mut s, SRV_TAG_EMF, move stream, 0u32, 0u32, 0u32)
+}
+
+pub fn gdi_convert_meta_file_pict(mut s: Gdi32BState, picture: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if Gdi32BHost.global_size(picture) < PICTURE_SIZE { return emf_fail(ERR_INVALID_PARAMETER) }
+    let p = Gdi32BHost.global_lock(picture)
+    if p == 0u64 { return 0u64 }
+    if !span_ok(p, PICTURE_SIZE) {
+        Gdi32BHost.global_unlock(picture)
+        return emf_fail(ERR_NOACCESS)
+    }
+    let mm = rd_u32(p) ?? 0u32
+    let x_ext = rd_u32(p + 4u64) ?? 0u32
+    let y_ext = rd_u32(p + 8u64) ?? 0u32
+    let file = rd_u64(p + 16u64) ?? 0u64
+    Gdi32BHost.global_unlock(picture)
+    let .Some(stream) = wmf_get_bits_clone(s, file) else { return 0u64 }
+    store_server_mf(mut s, SRV_TAG_MFP, move stream, mm, x_ext, y_ext)
+}
+
+pub fn gdi_create_local_enh_meta_file(mut s: Gdi32BState, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let (kind, mm, x_ext, y_ext, stream) = match s.server_mfs.get_view(handle) {
+        .Some(d) => (d.kind, d.mm, d.x_ext, d.y_ext, d.stream.clone())
+        .None => return emf_fail(ERR_INVALID_HANDLE)
+    }
+    if kind == SRV_TAG_EMF {
+        return emf_create_validated(mut s, move stream)
+    }
+    set_win_meta_file_from_bytes(mut s, move stream, 0u64, mm.cast_signed(), x_ext.cast_signed(), y_ext.cast_signed())
+}
+
+pub fn gdi_create_local_meta_file_pict(mut s: Gdi32BState, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let (kind, mm, x_ext, y_ext, stream) = match s.server_mfs.get_view(handle) {
+        .Some(d) => (d.kind, d.mm, d.x_ext, d.y_ext, d.stream.clone())
+        .None => return emf_fail(ERR_INVALID_HANDLE)
+    }
+    let (file, out_mm, out_x, out_y) = if kind == SRV_TAG_EMF {
+        let valid_n = match validated_emf_len(stream.view_of()) {
+            .Ok(n) => n
+            .Err(e) => return emf_fail(e)
+        }
+        if valid_n != stream.len() { return emf_fail(ERR_INVALID_DATA) }
+        let b = stream.view_of()
+        let px_w = sl_i32_le(b, 72u64) ?? 0i32
+        let px_h = sl_i32_le(b, 76u64) ?? 0i32
+        let mm_w = sl_i32_le(b, 80u64) ?? 0i32
+        let mm_h = sl_i32_le(b, 84u64) ?? 0i32
+        let .Ok(ex) = try std.i32.checked_sub(sl_i32_le(b, 32u64) ?? 0i32, sl_i32_le(b, 24u64) ?? 0i32) else { return emf_fail(ERR_INVALID_DATA) }
+        let .Ok(ey) = try std.i32.checked_sub(sl_i32_le(b, 36u64) ?? 0i32, sl_i32_le(b, 28u64) ?? 0i32) else { return emf_fail(ERR_INVALID_DATA) }
+        let wmf_bytes = match emf_to_wmf_serialize(b, true, 8i32, px_w, px_h, mm_w, mm_h, 1i32) {
+            .Ok(w) => move w
+            .Err(e) => return emf_fail(e)
+        }
+        (wmf_create_validated(mut s, move wmf_bytes), 8u32, ex.cast_unsigned(), ey.cast_unsigned())
+    } else {
+        (wmf_create_validated(mut s, move stream), mm, x_ext, y_ext)
+    }
+    if file == 0u64 { return 0u64 }
+    let picture = Gdi32BHost.global_alloc_zeroed(0x0042u32, PICTURE_SIZE)
+    let p = if picture == 0u64 { 0u64 } else { Gdi32BHost.global_lock(picture) }
+    if p == 0u64 {
+        if picture != 0u64 { Gdi32BHost.global_free(picture) }
+        let _ = gdi_delete_meta_file(mut s, file)
+        return emf_fail(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let _ = wr_u32(p, out_mm)
+    let _ = wr_u32(p + 4u64, out_x)
+    let _ = wr_u32(p + 8u64, out_y)
+    let _ = wr_u64(p + 16u64, file)
+    Gdi32BHost.global_unlock(picture)
+    picture
+}

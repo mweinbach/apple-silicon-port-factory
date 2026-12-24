@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled `Gdi32BHost` service contract and fail-closed `.Unavailable`
+// default layer for `win32_gdi32_b`. All cross-package DC/object, platform
+// font/stroke, guest callback, VFS, heap, spooler, ICM/mscms, codepage,
+// WMF-to-EMF, and ICU/Uniscribe operations route through this service so
+// `win32_gdi32_b` remains strictly `caps: []` with `ffi: Ffi { symbols: [] }`.
+
+namespace win32_gdi32_b
+
+// ---------------------------------------------------------------------------
+// GDI32 dispatch operation codes for cross-package WMF/EMF playback
+// ---------------------------------------------------------------------------
+
+pub const GDI_OP_SET_BK_COLOR: u32 = 1u32
+pub const GDI_OP_SET_BK_MODE: u32 = 2u32
+pub const GDI_OP_SET_MAP_MODE: u32 = 3u32
+pub const GDI_OP_SET_ROP2: u32 = 4u32
+pub const GDI_OP_SET_REL_ABS: u32 = 5u32
+pub const GDI_OP_SET_POLY_FILL_MODE: u32 = 6u32
+pub const GDI_OP_SET_STRETCH_BLT_MODE: u32 = 7u32
+pub const GDI_OP_SET_TEXT_COLOR: u32 = 8u32
+pub const GDI_OP_SET_WINDOW_ORG_EX: u32 = 9u32
+pub const GDI_OP_SET_WINDOW_EXT_EX: u32 = 10u32
+pub const GDI_OP_SET_VIEWPORT_ORG_EX: u32 = 11u32
+pub const GDI_OP_SET_VIEWPORT_EXT_EX: u32 = 12u32
+pub const GDI_OP_OFFSET_WINDOW_ORG_EX: u32 = 13u32
+pub const GDI_OP_SCALE_WINDOW_EXT_EX: u32 = 14u32
+pub const GDI_OP_OFFSET_VIEWPORT_ORG_EX: u32 = 15u32
+pub const GDI_OP_SCALE_VIEWPORT_EXT_EX: u32 = 16u32
+pub const GDI_OP_LINE_TO: u32 = 17u32
+pub const GDI_OP_MOVE_TO_EX: u32 = 18u32
+pub const GDI_OP_EXCLUDE_CLIP_RECT: u32 = 19u32
+pub const GDI_OP_INTERSECT_CLIP_RECT: u32 = 20u32
+pub const GDI_OP_ARC: u32 = 21u32
+pub const GDI_OP_ELLIPSE: u32 = 22u32
+pub const GDI_OP_FLOOD_FILL: u32 = 23u32
+pub const GDI_OP_RECTANGLE: u32 = 24u32
+pub const GDI_OP_ROUND_RECT: u32 = 25u32
+pub const GDI_OP_PAT_BLT: u32 = 26u32
+pub const GDI_OP_SET_PIXEL: u32 = 27u32
+pub const GDI_OP_OFFSET_CLIP_RGN: u32 = 28u32
+pub const GDI_OP_FILL_RGN: u32 = 29u32
+pub const GDI_OP_FRAME_RGN: u32 = 30u32
+pub const GDI_OP_INVERT_RGN: u32 = 31u32
+pub const GDI_OP_PAINT_RGN: u32 = 32u32
+pub const GDI_OP_SET_TEXT_ALIGN: u32 = 33u32
+pub const GDI_OP_CHORD: u32 = 34u32
+pub const GDI_OP_PIE: u32 = 35u32
+pub const GDI_OP_SET_MAPPER_FLAGS: u32 = 36u32
+pub const GDI_OP_SELECT_PALETTE: u32 = 37u32
+pub const GDI_OP_REALIZE_PALETTE: u32 = 38u32
+pub const GDI_OP_EXT_FLOOD_FILL: u32 = 39u32
+pub const GDI_OP_CREATE_PALETTE: u32 = 40u32
+pub const GDI_OP_CREATE_PEN: u32 = 41u32
+pub const GDI_OP_CREATE_PEN_INDIRECT: u32 = 42u32
+pub const GDI_OP_CREATE_FONT_INDIRECT_A: u32 = 43u32
+pub const GDI_OP_CREATE_SOLID_BRUSH: u32 = 44u32
+pub const GDI_OP_CREATE_HATCH_BRUSH: u32 = 45u32
+pub const GDI_OP_CREATE_BRUSH_INDIRECT: u32 = 46u32
+pub const GDI_OP_CREATE_DIB_PATTERN_BRUSH_PT: u32 = 47u32
+pub const GDI_OP_EXT_CREATE_PEN: u32 = 48u32
+pub const GDI_OP_SET_PALETTE_ENTRIES: u32 = 49u32
+pub const GDI_OP_RESIZE_PALETTE: u32 = 50u32
+pub const GDI_OP_SET_BRUSH_ORG_EX: u32 = 51u32
+pub const GDI_OP_SET_COLOR_ADJUSTMENT: u32 = 52u32
+pub const GDI_OP_SET_META_RGN: u32 = 53u32
+pub const GDI_OP_SET_GRAPHICS_MODE: u32 = 54u32
+pub const GDI_OP_SET_LAYOUT: u32 = 55u32
+pub const GDI_OP_SET_WORLD_TRANSFORM: u32 = 56u32
+pub const GDI_OP_MODIFY_WORLD_TRANSFORM: u32 = 57u32
+pub const GDI_OP_SET_ARC_DIRECTION: u32 = 58u32
+pub const GDI_OP_SET_MITER_LIMIT: u32 = 59u32
+pub const GDI_OP_ANGLE_ARC: u32 = 60u32
+pub const GDI_OP_ARC_TO: u32 = 61u32
+pub const GDI_OP_POLYGON: u32 = 62u32
+pub const GDI_OP_POLYLINE: u32 = 63u32
+pub const GDI_OP_POLY_POLYGON: u32 = 64u32
+pub const GDI_OP_POLY_POLYLINE: u32 = 65u32
+pub const GDI_OP_POLY_BEZIER: u32 = 66u32
+pub const GDI_OP_POLY_BEZIER_TO: u32 = 67u32
+pub const GDI_OP_POLYLINE_TO: u32 = 68u32
+pub const GDI_OP_TEXT_OUT_A: u32 = 69u32
+pub const GDI_OP_SET_DIBITS_TO_DEVICE: u32 = 70u32
+pub const GDI_OP_STRETCH_DIBITS: u32 = 71u32
+pub const GDI_OP_BIT_BLT_DIB: u32 = 72u32
+pub const GDI_OP_STRETCH_BLT_DIB: u32 = 73u32
+pub const GDI_OP_ALPHA_BLEND_DIB: u32 = 74u32
+pub const GDI_OP_TRANSPARENT_BLT_DIB: u32 = 75u32
+pub const GDI_OP_GRADIENT_FILL: u32 = 76u32
+
+// ---------------------------------------------------------------------------
+// Host exchange structs
+// ---------------------------------------------------------------------------
+
+/// 2D affine matrix (`a, b, c, d, tx, ty`) matching CoreGraphics `CGAffineTransform`.
+@derive(Copy, Default, Eq, Show)
+pub struct Affine2D {
+    pub a_bits: u64 = 0x3FF0_0000_0000_0000u64
+    pub b_bits: u64 = 0u64
+    pub c_bits: u64 = 0u64
+    pub d_bits: u64 = 0x3FF0_0000_0000_0000u64
+    pub tx_bits: u64 = 0u64
+    pub ty_bits: u64 = 0u64
+}
+
+pub fn Affine2D.from_f64(a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64) -> Affine2D {
+    Affine2D {
+        a_bits: a.to_bits()
+        b_bits: b.to_bits()
+        c_bits: c.to_bits()
+        d_bits: d.to_bits()
+        tx_bits: tx.to_bits()
+        ty_bits: ty.to_bits()
+    }
+}
+
+/// Vector outline element matching `CGPathElementType` (`0`=move, `1`=line, `2`=quad, `3`=cubic, `4`=close).
+@derive(Copy, Default, Eq, Show)
+pub struct PathSeg {
+    pub kind: i32 = 0i32
+    pub x0_bits: u64 = 0u64
+    pub y0_bits: u64 = 0u64
+    pub x1_bits: u64 = 0u64
+    pub y1_bits: u64 = 0u64
+    pub x2_bits: u64 = 0u64
+    pub y2_bits: u64 = 0u64
+}
+
+/// File contents plus Windows FILETIME last-write timestamp returned by `Gdi32BHost.fs_read_file`.
+@derive(Eq, Show)
+pub struct HostFileBytes {
+    pub bytes: Vec<u8>
+    pub write_time: u64
+}
+
+/// Metadata for one pen selected into a host DC (for `WidenPath`).
+@derive(Copy, Default, Eq, Show)
+pub struct PenInfo {
+    pub extended: bool = false
+    pub geometric: bool = false
+    pub style: u32 = 0u32
+    pub width: i32 = 1i32
+}
+
+/// Serialized brush/pen/font payload for `Recorder.select`.
+@derive(Eq, Show)
+pub enum HostGdiObj {
+    Brush { pub style: u32, pub color: u32, pub hatch: u32 }
+    /// 16-byte serialized `LOGPEN`.
+    Pen { pub bytes: Vec<u8> }
+    /// 92-byte serialized `LOGFONTW`.
+    Font { pub logfont_w: Vec<u8> }
+}
+
+/// Single member face extracted by `Gdi32BHost.font_parse_resource`.
+@derive(Eq, Show)
+pub struct HostResourceMember {
+    pub family: str
+    pub full_name: str
+    pub postscript_name: str
+    pub italic: bool
+    pub weight: i32
+    pub offset: u32
+}
+
+/// Parsed font resource returned by `Gdi32BHost.font_parse_resource`.
+@derive(Eq, Show)
+pub struct HostFontResource {
+    pub host_token: u64
+    pub members: Vec<HostResourceMember>
+}
+
+/// Physical font metrics and names returned by `Gdi32BHost.font_face_info`.
+@derive(Eq, Show)
+pub struct HostFaceInfo {
+    pub size_px_bits: u64
+    pub units_per_em: u32
+    pub ascent_bits: u64
+    pub descent_bits: u64
+    pub leading_bits: u64
+    pub slant_angle_bits: u64
+    pub cap_height_bits: u64
+    pub x_height_bits: u64
+    pub underline_thickness_bits: u64
+    pub underline_pos_bits: u64
+    pub symbolic_traits: u32
+    /// `1` = OpenType PS, `2` = OpenType TT, `3` = TrueType, `4` = PostScript, `5` = bitmap.
+    pub format: i32
+    pub glyph_count: u32
+    pub linked: bool
+    pub family: str
+    pub full_name: str
+    pub style: str
+    pub unique_name: str
+}
+
+/// Per-glyph bounding box and horizontal/vertical advance (in `f64` bit patterns).
+@derive(Copy, Default, Eq, Show)
+pub struct HostGlyphMetric {
+    pub bx_bits: u64 = 0u64
+    pub by_bits: u64 = 0u64
+    pub bw_bits: u64 = 0u64
+    pub bh_bits: u64 = 0u64
+    pub adv_x_bits: u64 = 0u64
+    pub adv_y_bits: u64 = 0u64
+}
+
+/// Backing SFNT/TTC file descriptor for a realized font face.
+@derive(Eq, Show)
+pub struct HostFontFileInfo {
+    pub host_file_id: u64
+    pub path: str
+    pub write_time: u64
+    pub length: u32
+    pub offset: u32
+    pub index: u16
+}
+
+/// One system font face candidate returned by `Gdi32BHost.font_enum_system_faces`.
+/// Caller closes `host_face_id` via `font_close_face`.
+@derive(Eq, Show)
+pub struct HostSystemFace {
+    pub family_lower: str
+    pub regular: bool
+    pub host_face_id: u64
+}
+
+/// Visual bidi item returned by `Gdi32BHost.icu_bidi_visual_order`.
+@derive(Copy, Default, Eq, Show)
+pub struct BidiItem {
+    pub logical_index: u64 = 0u64
+    pub rtl: bool = false
+}
+
+/// OpenType placement layout returned by `Gdi32BHost.usp10_placement_layout`.
+@derive(Eq, Show)
+pub struct PlacementLayout {
+    pub glyphs: Vec<u16>
+    pub indices: Vec<u64>
+    pub kern: Vec<i32>
+    pub marks: Vec<bool>
+}
+
+/// Positioned glyph run for `Gdi32BHost.font_rasterize_text`.
+@derive(Copy, Default, Eq, Show)
+pub struct PositionedGlyph {
+    pub glyph: u16 = 0u16
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Positioned text run for `Gdi32BHost.font_rasterize_text`.
+@derive(Eq, Show)
+pub struct PositionedRun {
+    pub text: str
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// Packed arguments passed to `Gdi32BHost.gdi_call`.
+@derive(Default, Eq, Show)
+pub struct GdiCallArgs {
+    pub a0: i64 = 0i64
+    pub a1: i64 = 0i64
+    pub a2: i64 = 0i64
+    pub a3: i64 = 0i64
+    pub a4: i64 = 0i64
+    pub a5: i64 = 0i64
+    pub a6: i64 = 0i64
+    pub a7: i64 = 0i64
+    pub a8: i64 = 0i64
+    pub a9: i64 = 0i64
+    pub a10: i64 = 0i64
+    pub a11: i64 = 0i64
+    pub u0: u64 = 0u64
+    pub u1: u64 = 0u64
+    pub u2: u64 = 0u64
+    pub u3: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// `Gdi32BHost` service contract
+// ---------------------------------------------------------------------------
+
+/// Decoupled host interface for cross-package GDI/DC, font/stroke, callback,
+/// VFS, heap, spooler, ICM/mscms, codepage, WMF-to-EMF, and ICU/Uniscribe ops.
+/// Defaults to `Gdi32BHost.Unavailable` (fail-closed; never fabricates success).
+pub service Gdi32BHost default Gdi32BHost.Unavailable {
+    // --- DC and GDI object table queries / mutations ---
+    fn get_object_type(h: u64) -> u32
+    fn is_stock_object(h: u64) -> bool
+    fn stock_index(h: u64) -> Option<u32>
+    fn get_stock_object(idx: i32) -> u64
+    fn dc_snapshot(hdc: u64) -> Option<DcSnapshot>
+    fn dc_resolve_font(hdc: u64) -> Option<FontData>
+    fn font_data_by_handle(hfont: u64) -> Option<FontData>
+    fn dc_set_current_pos(hdc: u64, x: i32, y: i32) -> bool
+    fn dc_set_char_extra(hdc: u64, extra: i32) -> Option<i32>
+    fn dc_set_text_justification(hdc: u64, break_extra: i32, break_rem: i32) -> bool
+    fn dc_pen_info(hdc: u64) -> Option<PenInfo>
+    fn dc_object_serialize(h: u64) -> Option<HostGdiObj>
+    fn get_device_caps(hdc: u64, index: i32) -> i32
+    fn get_text_metrics_w(hdc: u64) -> Option<TextMetricW>
+    fn get_current_object(hdc: u64, obj_type: u32) -> u64
+    fn save_dc(hdc: u64) -> i32
+    fn restore_dc(hdc: u64, level: i32) -> bool
+    fn select_object(hdc: u64, h: u64) -> u64
+    fn delete_object(h: u64) -> bool
+    fn create_font_indirect_w(lf92: [u8]) -> u64
+    fn font_set_design(hfont: u64, design: [i32]) -> bool
+    fn create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> u64
+    fn get_clip_rgn(hdc: u64, hrgn: u64) -> i32
+    fn ext_select_clip_rgn(hdc: u64, hrgn: u64, mode: i32) -> i32
+    fn ext_create_region(data: [u8]) -> u64
+    fn create_region_from_rects(rects: [GdiRect]) -> u64
+    fn create_region_from_contours(contours: [Vec<GdiPoint>], winding: bool) -> u64
+    fn render_path(hdc: u64, contours: [Vec<GdiPoint>], closed: [bool], fill: bool, stroke: bool) -> bool
+    fn stroke_expand_path(contours: [Vec<GdiPoint>], closed: [bool], width_bits: u64, cap: i32, join: i32, miter_bits: u64) -> Option<Vec<PathSeg>>
+    fn dc_opaque_fill_rect(hdc: u64, l: i32, t: i32, r: i32, b: i32, colorref: u32) -> bool
+    fn dc_reset_printer_mode(hdc: u64, devmode_w: [u8], use_defaults: bool) -> Result<(), u32>
+    fn gdi_call(hdc: u64, op: u32, args: GdiCallArgs, bytes_a: [u8], bytes_b: [u8]) -> Option<u64>
+    fn gdi_call_xform(hdc: u64, op: u32, xf: XForm, mode: u32) -> Option<u64>
+    fn gdi_call_dib_blt(hdc: u64, op: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32, usage: u32, bg: u32, xf: XForm, info: [u8], bits: [u8]) -> Option<u64>
+
+    // --- Guest callback invocation ---
+    fn valid_callback(addr: u64) -> bool
+    fn call_guest5(addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
+
+    // --- Virtual filesystem ---
+    fn fs_read_file(path: str, max_bytes: u64) -> Result<HostFileBytes, u32>
+    fn fs_write_file(path: str, bytes: [u8], create_new: bool) -> u32
+    fn fs_file_exists(path: str) -> bool
+    fn fs_to_absolute(path: str) -> str
+    fn fs_is_valid_vfs_path(path: str) -> bool
+    fn fs_is_device_name(path: str) -> bool
+    fn fs_is_unc_path(path: str) -> bool
+    fn windows_dir() -> str
+    fn system_dir() -> str
+
+    // --- Guest heap and GlobalAlloc ---
+    fn heap_alloc_zeroed(size: u64) -> u64
+    fn global_alloc_zeroed(flags: u32, size: u64) -> u64
+    fn global_free(h: u64)
+    fn global_size(h: u64) -> u64
+    fn global_lock(h: u64) -> u64
+    fn global_unlock(h: u64)
+
+    // --- Codepage / NLS ---
+    fn get_acp() -> u32
+    fn get_oemcp() -> u32
+    fn is_dbcs_lead_byte(cp: u32, b: u8) -> bool
+    fn mb_to_wide(cp: u32, bytes: [u8], strict: bool) -> Option<Vec<u16>>
+    fn wide_to_mb(cp: u32, units: [u16]) -> Option<(Vec<u8>, bool)>
+    fn display_dpi() -> i32
+
+    // --- WMF -> EMF fallback conversion (non-WMFC) ---
+    fn wmf_to_emf(wmf_bytes: [u8], dev_w: i32, dev_h: i32, mm_w: i32, mm_h: i32, mode: i32, x: i32, y: i32) -> Result<Vec<u8>, u32>
+
+    // --- Virtual print spooler (winspool.drv) ---
+    fn spool_has_drivers() -> bool
+    fn spool_open_printer(name: str, datatype: str, devmode_w: [u8], access: u32) -> Option<u64>
+    fn spool_open_job_source(doc_name: str, expected_printer: str) -> Result<u64, u32>
+    fn spool_close_printer(h: u64)
+    fn spool_start_doc(h: u64, title: str, datatype: str) -> u32
+    fn spool_start_page(h: u64) -> bool
+    fn spool_write(h: u64, bytes: [u8]) -> bool
+    fn spool_read(h: u64, len: u32) -> Option<Vec<u8>>
+    fn spool_seek(h: u64, delta: i64) -> Option<i64>
+    fn spool_end_page(h: u64) -> bool
+    fn spool_end_doc(h: u64, abort: bool) -> bool
+    fn spool_queue_matches_driver(queue_name: str, driver_name: str) -> bool
+    fn spool_wait_message(ms: u32)
+
+    // --- ICM / mscms ---
+    fn icm_load_profile(path: str) -> Option<Vec<u8>>
+    fn icm_standard_srgb_profile() -> Option<str>
+    fn icm_mapper_create(header17: [u32], profile: [u8]) -> Option<u64>
+    fn icm_mapper_between(src_profile: [u8], dst_profile: [u8]) -> Option<u64>
+    fn icm_mapper_release(id: u64)
+    fn icm_mapper_in_gamut(id: u64, colorref: u32) -> bool
+    fn icm_device_has_profile(device: str) -> bool
+    fn icm_register_cmm(cmm: u32, dll: str) -> bool
+    fn icm_unregister_cmm(cmm: u32) -> bool
+    fn icm_update_legacy(profile: str, command: u32) -> bool
+
+    // --- Platform physical font faces & rasterization ---
+    fn has_truetype_rasterizer() -> bool
+    fn font_parse_resource(bytes: [u8]) -> Option<HostFontResource>
+    fn font_release_resource(host_token: u64)
+    fn font_open_resource_face(host_token: u64, index: u64, size_px_bits: u64) -> Option<u64>
+    fn font_open_face(font: FontData) -> Option<u64>
+    fn font_close_face(face: u64)
+    fn font_face_info(face: u64) -> Option<HostFaceInfo>
+    fn font_face_table(face: u64, tag_be: u32) -> Option<Vec<u8>>
+    fn font_face_coverage(face: u64) -> Option<Vec<u8>>
+    fn font_face_glyphs(face: u64, units: [u16]) -> Option<Vec<u16>>
+    fn font_face_metrics(face: u64, glyphs: [u16]) -> Option<Vec<HostGlyphMetric>>
+    fn font_face_file(face: u64, collection: bool) -> Option<HostFontFileInfo>
+    fn font_file_read_at(host_file_id: u64, offset: u64, len: u64) -> Option<Vec<u8>>
+    fn font_file_close(host_file_id: u64)
+    fn font_face_glyph_path(face: u64, glyph: u16, xform: Affine2D) -> Option<Vec<PathSeg>>
+    fn font_face_render_glyph_gray(face: u64, glyph: u16, xform: Affine2D, width: u32, height: u32, tx_bits: u64, ty_bits: u64, antialias: bool) -> Option<Vec<u8>>
+    fn font_enum_system_faces(requested_lower: str) -> Option<Vec<HostSystemFace>>
+    fn font_rasterize_text(hdc: u64, font: FontData, runs: [PositionedRun], glyphs: [PositionedGlyph], clip_l: i32, clip_t: i32, clip_r: i32, clip_b: i32, colorref: u32) -> bool
+
+    // --- ICU / Uniscribe layout ---
+    fn icu_bidi_visual_order(units: [u16], paragraph_rtl: bool) -> Option<Vec<BidiItem>>
+    fn icu_char_direction(ch: u16) -> i32
+    fn icu_char_mirror(ch: u16) -> u16
+    fn usp10_arabic_shape(units: [u16], idx: u64, ch: u16, link_before: bool, link_after: bool) -> u16
+    fn usp10_placement_layout(hdc: u64, height: i32, units: [u16], glyphs: [u16], ligate_max: Option<u16>, gpos: bool) -> Option<PlacementLayout>
+    fn usp10_is_zero_width(ch: u16) -> bool
+}
+
+/// Honest fail-closed default `Gdi32BHost` layer when no host layer is wired.
+pub layer Gdi32BHost.Unavailable: Gdi32BHost {
+    fn get_object_type(_h: u64) -> u32 { 0u32 }
+    fn is_stock_object(_h: u64) -> bool { false }
+    fn stock_index(_h: u64) -> Option<u32> { .None }
+    fn get_stock_object(_idx: i32) -> u64 { 0u64 }
+    fn dc_snapshot(_hdc: u64) -> Option<DcSnapshot> { .None }
+    fn dc_resolve_font(_hdc: u64) -> Option<FontData> { .None }
+    fn font_data_by_handle(_hfont: u64) -> Option<FontData> { .None }
+    fn dc_set_current_pos(_hdc: u64, _x: i32, _y: i32) -> bool { false }
+    fn dc_set_char_extra(_hdc: u64, _extra: i32) -> Option<i32> { .None }
+    fn dc_set_text_justification(_hdc: u64, _be: i32, _br: i32) -> bool { false }
+    fn dc_pen_info(_hdc: u64) -> Option<PenInfo> { .None }
+    fn dc_object_serialize(_h: u64) -> Option<HostGdiObj> { .None }
+    fn get_device_caps(_hdc: u64, _index: i32) -> i32 { 0i32 }
+    fn get_text_metrics_w(_hdc: u64) -> Option<TextMetricW> { .None }
+    fn get_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn save_dc(_hdc: u64) -> i32 { 0i32 }
+    fn restore_dc(_hdc: u64, _level: i32) -> bool { false }
+    fn select_object(_hdc: u64, _h: u64) -> u64 { 0u64 }
+    fn delete_object(_h: u64) -> bool { false }
+    fn create_font_indirect_w(_lf92: [u8]) -> u64 { 0u64 }
+    fn font_set_design(_hfont: u64, _design: [i32]) -> bool { false }
+    fn create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0u64 }
+    fn get_clip_rgn(_hdc: u64, _hrgn: u64) -> i32 { -1i32 }
+    fn ext_select_clip_rgn(_hdc: u64, _hrgn: u64, _mode: i32) -> i32 { 0i32 }
+    fn ext_create_region(_data: [u8]) -> u64 { 0u64 }
+    fn create_region_from_rects(_rects: [GdiRect]) -> u64 { 0u64 }
+    fn create_region_from_contours(_contours: [Vec<GdiPoint>], _winding: bool) -> u64 { 0u64 }
+    fn render_path(_hdc: u64, _contours: [Vec<GdiPoint>], _closed: [bool], _fill: bool, _stroke: bool) -> bool { false }
+    fn stroke_expand_path(_contours: [Vec<GdiPoint>], _closed: [bool], _width_bits: u64, _cap: i32, _join: i32, _miter_bits: u64) -> Option<Vec<PathSeg>> { .None }
+    fn dc_opaque_fill_rect(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _colorref: u32) -> bool { false }
+    fn dc_reset_printer_mode(_hdc: u64, _devmode_w: [u8], _use_defaults: bool) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn gdi_call(_hdc: u64, _op: u32, _args: GdiCallArgs, _bytes_a: [u8], _bytes_b: [u8]) -> Option<u64> { .None }
+    fn gdi_call_xform(_hdc: u64, _op: u32, _xf: XForm, _mode: u32) -> Option<u64> { .None }
+    fn gdi_call_dib_blt(_hdc: u64, _op: u32, _x: i32, _y: i32, _w: i32, _h: i32, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _rop: u32, _usage: u32, _bg: u32, _xf: XForm, _info: [u8], _bits: [u8]) -> Option<u64> { .None }
+
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn call_guest5(_addr: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 { 0u64 }
+
+    fn fs_read_file(_path: str, _max_bytes: u64) -> Result<HostFileBytes, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn fs_write_file(_path: str, _bytes: [u8], _create_new: bool) -> u32 { ERR_NOT_SUPPORTED }
+    fn fs_file_exists(_path: str) -> bool { false }
+    fn fs_to_absolute(path: str) -> str { path.clone() }
+    fn fs_is_valid_vfs_path(_path: str) -> bool { false }
+    fn fs_is_device_name(_path: str) -> bool { false }
+    fn fs_is_unc_path(path: str) -> bool { path.starts_with("\\\\") || path.starts_with("//") }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+
+    fn heap_alloc_zeroed(_size: u64) -> u64 { 0u64 }
+    fn global_alloc_zeroed(_flags: u32, _size: u64) -> u64 { 0u64 }
+    fn global_free(_h: u64) {}
+    fn global_size(_h: u64) -> u64 { 0u64 }
+    fn global_lock(_h: u64) -> u64 { 0u64 }
+    fn global_unlock(_h: u64) {}
+
+    fn get_acp() -> u32 { 65001u32 }
+    fn get_oemcp() -> u32 { 437u32 }
+    fn is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn mb_to_wide(_cp: u32, _bytes: [u8], _strict: bool) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Option<(Vec<u8>, bool)> { .None }
+    fn display_dpi() -> i32 { 96i32 }
+
+    fn wmf_to_emf(_wmf_bytes: [u8], _dev_w: i32, _dev_h: i32, _mm_w: i32, _mm_h: i32, _mode: i32, _x: i32, _y: i32) -> Result<Vec<u8>, u32> { .Err(ERR_NOT_SUPPORTED) }
+
+    fn spool_has_drivers() -> bool { false }
+    fn spool_open_printer(_name: str, _datatype: str, _devmode_w: [u8], _access: u32) -> Option<u64> { .None }
+    fn spool_open_job_source(_doc_name: str, _expected_printer: str) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn spool_close_printer(_h: u64) {}
+    fn spool_start_doc(_h: u64, _title: str, _datatype: str) -> u32 { 0u32 }
+    fn spool_start_page(_h: u64) -> bool { false }
+    fn spool_write(_h: u64, _bytes: [u8]) -> bool { false }
+    fn spool_read(_h: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn spool_seek(_h: u64, _delta: i64) -> Option<i64> { .None }
+    fn spool_end_page(_h: u64) -> bool { false }
+    fn spool_end_doc(_h: u64, _abort: bool) -> bool { false }
+    fn spool_queue_matches_driver(_queue_name: str, _driver_name: str) -> bool { false }
+    fn spool_wait_message(_ms: u32) {}
+
+    fn icm_load_profile(_path: str) -> Option<Vec<u8>> { .None }
+    fn icm_standard_srgb_profile() -> Option<str> { .None }
+    fn icm_mapper_create(_header17: [u32], _profile: [u8]) -> Option<u64> { .None }
+    fn icm_mapper_between(_src_profile: [u8], _dst_profile: [u8]) -> Option<u64> { .None }
+    fn icm_mapper_release(_id: u64) {}
+    fn icm_mapper_in_gamut(_id: u64, _colorref: u32) -> bool { false }
+    fn icm_device_has_profile(_device: str) -> bool { false }
+    fn icm_register_cmm(_cmm: u32, _dll: str) -> bool { false }
+    fn icm_unregister_cmm(_cmm: u32) -> bool { false }
+    fn icm_update_legacy(_profile: str, _command: u32) -> bool { false }
+
+    fn has_truetype_rasterizer() -> bool { false }
+    fn font_parse_resource(_bytes: [u8]) -> Option<HostFontResource> { .None }
+    fn font_release_resource(_host_token: u64) {}
+    fn font_open_resource_face(_host_token: u64, _index: u64, _size_px_bits: u64) -> Option<u64> { .None }
+    fn font_open_face(_font: FontData) -> Option<u64> { .None }
+    fn font_close_face(_face: u64) {}
+    fn font_face_info(_face: u64) -> Option<HostFaceInfo> { .None }
+    fn font_face_table(_face: u64, _tag_be: u32) -> Option<Vec<u8>> { .None }
+    fn font_face_coverage(_face: u64) -> Option<Vec<u8>> { .None }
+    fn font_face_glyphs(_face: u64, _units: [u16]) -> Option<Vec<u16>> { .None }
+    fn font_face_metrics(_face: u64, _glyphs: [u16]) -> Option<Vec<HostGlyphMetric>> { .None }
+    fn font_face_file(_face: u64, _collection: bool) -> Option<HostFontFileInfo> { .None }
+    fn font_file_read_at(_host_file_id: u64, _offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn font_file_close(_host_file_id: u64) {}
+    fn font_face_glyph_path(_face: u64, _glyph: u16, _xform: Affine2D) -> Option<Vec<PathSeg>> { .None }
+    fn font_face_render_glyph_gray(_face: u64, _glyph: u16, _xform: Affine2D, _width: u32, _height: u32, _tx_bits: u64, _ty_bits: u64, _antialias: bool) -> Option<Vec<u8>> { .None }
+    fn font_enum_system_faces(_requested_lower: str) -> Option<Vec<HostSystemFace>> { .None }
+    fn font_rasterize_text(_hdc: u64, _font: FontData, _runs: [PositionedRun], _glyphs: [PositionedGlyph], _clip_l: i32, _clip_t: i32, _clip_r: i32, _clip_b: i32, _colorref: u32) -> bool { false }
+
+    fn icu_bidi_visual_order(_units: [u16], _paragraph_rtl: bool) -> Option<Vec<BidiItem>> { .None }
+    fn icu_char_direction(_ch: u16) -> i32 { 0i32 }
+    fn icu_char_mirror(ch: u16) -> u16 { ch }
+    fn usp10_arabic_shape(_units: [u16], _idx: u64, ch: u16, _link_before: bool, _link_after: bool) -> u16 { ch }
+    fn usp10_placement_layout(_hdc: u64, _height: i32, _units: [u16], _glyphs: [u16], _ligate_max: Option<u16>, _gpos: bool) -> Option<PlacementLayout> { .None }
+    fn usp10_is_zero_width(_ch: u16) -> bool { false }
+}

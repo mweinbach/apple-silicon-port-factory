@@ -1,0 +1,1144 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Enhanced metafile rendering, coordinate mapping, and enumeration.
+// Ported from crates/win32-rt/src/misc/gdi32/emf/{play.rs,play/mapping.rs,play/render.rs}.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/enhmetafile.c.
+// Copyright 1998 Douglas Ridgway, 1999 Huw D M Davies.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+@derive(Default, Show)
+pub struct EmfMapping {
+    pub map_mode: i32 = 1i32
+    pub wnd_org_x: i32 = 0i32
+    pub wnd_org_y: i32 = 0i32
+    pub wnd_ext_x: i32 = 1i32
+    pub wnd_ext_y: i32 = 1i32
+    pub vport_org_x: i32 = 0i32
+    pub vport_org_y: i32 = 0i32
+    pub vport_ext_x: i32 = 1i32
+    pub vport_ext_y: i32 = 1i32
+    pub world: XForm = XForm { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+    pub initial: XForm = XForm { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+    pub dev_w: i32 = 1i32
+    pub dev_h: i32 = 1i32
+    pub mm_w: i32 = 1i32
+    pub mm_h: i32 = 1i32
+}
+
+@derive(Show)
+pub struct EmfSavedLevel {
+    pub level: i32
+    pub mapping: EmfMapping
+}
+
+priv fn emf_mapping_clone(m: EmfMapping) -> EmfMapping {
+    EmfMapping {
+        map_mode: m.map_mode
+        wnd_org_x: m.wnd_org_x
+        wnd_org_y: m.wnd_org_y
+        wnd_ext_x: m.wnd_ext_x
+        wnd_ext_y: m.wnd_ext_y
+        vport_org_x: m.vport_org_x
+        vport_org_y: m.vport_org_y
+        vport_ext_x: m.vport_ext_x
+        vport_ext_y: m.vport_ext_y
+        world: m.world
+        initial: m.initial
+        dev_w: m.dev_w
+        dev_h: m.dev_h
+        mm_w: m.mm_w
+        mm_h: m.mm_h
+    }
+}
+
+pub struct EmfFrame {
+    pub table: u64
+    pub count: u64
+    pub hdc: u64
+    pub record_ptr: u64
+    pub record_len: u64
+    pub owned: Vec<u64>
+    pub mapping: EmfMapping
+    pub saved: Vec<EmfSavedLevel>
+}
+
+priv fn emf_complete(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(()) => 1i32
+        .Err(code) => {
+            let _ = emf_fail(code)
+            0i32
+        }
+    }
+}
+
+priv fn er_u(r: [u8], at: u64) -> Result<u32, u32> {
+    match sl_u32_le(r, at) { .Some(v) => .Ok(v), .None => .Err(ERR_INVALID_DATA) }
+}
+
+priv fn er_i(r: [u8], at: u64) -> Result<i32, u32> {
+    match sl_i32_le(r, at) { .Some(v) => .Ok(v), .None => .Err(ERR_INVALID_DATA) }
+}
+
+priv fn er_f(r: [u8], at: u64) -> Result<f32, u32> {
+    let bits = match er_u(r, at) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let v = std.f32.from_bits(bits)
+    if f32_is_finite(v) { .Ok(v) } else { .Err(ERR_INVALID_DATA) }
+}
+
+priv fn er_matrix(r: [u8], at: u64) -> Result<XForm, u32> {
+    .Ok(XForm {
+        m11: match er_f(r, at) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        m12: match er_f(r, at + 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        m21: match er_f(r, at + 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        m22: match er_f(r, at + 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        dx: match er_f(r, at + 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        dy: match er_f(r, at + 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    })
+}
+
+priv fn emf_find_frame(s: Gdi32BState, table: u64, hdc: u64) -> Option<u64> {
+    let i = s.emf_frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.emf_frames[i].table == table && s.emf_frames[i].hdc == hdc { return .Some(i) }
+    }
+    .None
+}
+
+priv fn emf_bounded(s: Gdi32BState, table: u64, count: u64, hdc: u64, ptr: u64, bytes: u64) -> bool {
+    let .Some(end) = checked_add64(ptr, bytes) else { return false }
+    let .Some(stop) = checked_add64(table, count * 8u64) else { return false }
+    for i in 0u64..s.emf_frames.len() {
+        let ft = s.emf_frames[i].table
+        let flim = ft + s.emf_frames[i].count * 8u64
+        let rp = s.emf_frames[i].record_ptr
+        let rlast = rp + s.emf_frames[i].record_len
+        if table < flim && stop > ft {
+            if table != ft || stop > flim || hdc != s.emf_frames[i].hdc { return false }
+        }
+        if ptr < rlast && end > rp && (ptr < rp || end > rlast) { return false }
+        if (table < rlast && stop > rp) || (ptr < flim && end > ft) { return false }
+    }
+    true
+}
+
+priv fn emf_slot_addr(table: u64, count: u64, id: u32) -> Result<u64, u32> {
+    if id == 0u32 || id.to_u64() >= count { return .Err(ERR_INVALID_DATA) }
+    .Ok(table + id.to_u64() * 8u64)
+}
+
+priv fn emf_table_object(s: Gdi32BState, table: u64, count: u64, id: u32) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let h = if (id & 0x8000_0000u32) != 0u32 {
+        Gdi32BHost.get_stock_object((id & 0x7FFF_FFFFu32).to_i32())
+    } else {
+        let addr = match emf_slot_addr(table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        rd_u64(addr) ?? 0u64
+    }
+    if h == 0u64 || lookup_object_type(s, h) == 0u32 { return .Err(ERR_INVALID_DATA) }
+    .Ok(h)
+}
+
+priv fn emf_table_create_store(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32, handle: Option<u64>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let addr = match emf_slot_addr(table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if (rd_u64(addr) ?? 0u64) != 0u64 {
+        if handle is .Some(h) && h != 0u64 { let _ = Gdi32BHost.delete_object(h) }
+        return .Err(ERR_INVALID_DATA)
+    }
+    if emf_find_frame(s, table, hdc) is .Some(fi) {
+        if s.emf_frames[fi].owned.len() >= 65535u64 {
+            if handle is .Some(h) && h != 0u64 { let _ = Gdi32BHost.delete_object(h) }
+            return .Err(ERR_NOT_ENOUGH_MEMORY)
+        }
+    }
+    let .Some(h) = handle else { return .Err(ERR_NOT_SUPPORTED) }
+    if h == 0u64 { return .Err(0u32) }
+    let _ = wr_u64(addr, h)
+    if emf_find_frame(s, table, hdc) is .Some(fi) {
+        if !wmf_owned_contains(s.emf_frames[fi].owned.view_of(), h) {
+            s.emf_frames[fi].owned.push(h)
+        }
+    }
+    .Ok(())
+}
+
+priv fn emf_table_precheck_slot(s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let addr = match emf_slot_addr(table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if (rd_u64(addr) ?? 0u64) != 0u64 { return .Err(ERR_INVALID_DATA) }
+    if emf_find_frame(s, table, hdc) is .Some(fi) {
+        if s.emf_frames[fi].owned.len() >= 65535u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    }
+    .Ok(())
+}
+
+priv fn emf_table_delete(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let addr = match emf_slot_addr(table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let h = rd_u64(addr) ?? 0u64
+    if h == 0u64 { return .Err(ERR_INVALID_DATA) }
+    if emf_find_frame(s, table, hdc) is .Some(fi) {
+        if !wmf_owned_contains(s.emf_frames[fi].owned.view_of(), h) { return .Err(ERR_INVALID_DATA) }
+    }
+    if !Gdi32BHost.delete_object(h) { return .Err(0u32) }
+    let _ = wr_u64(addr, 0u64)
+    if emf_find_frame(s, table, hdc) is .Some(fi) {
+        wmf_owned_remove(mut s.emf_frames[fi].owned, h)
+    }
+    .Ok(())
+}
+
+priv fn emf_mapping_new(s: Gdi32BState, hdc: u64, header: [u8], target: Option<GdiRect>) -> Result<EmfMapping, u32> needs { Gdi32BHost } {
+    let m = EmfMapping {}
+    let .Some(dest) = target else { return .Ok(m) }
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return .Err(ERR_INVALID_HANDLE) }
+    m.dev_w = dc.dev_w
+    m.dev_h = dc.dev_h
+    m.mm_w = dc.mm_w
+    m.mm_h = dc.mm_h
+    m.initial = dc.w2v
+    let l = (match er_i(header, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_f64()
+    let t = (match er_i(header, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_f64()
+    let w = (match er_i(header, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_f64() - l
+    let h = (match er_i(header, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_f64() - t
+    if w != 0.0 && h != 0.0 {
+        let rx = (dest.right - dest.left).to_f64() / w
+        let ry = (dest.bottom - dest.top).to_f64() / h
+        let px = match er_i(header, 72u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let py = match er_i(header, 76u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let mx = match er_i(header, 80u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let my = match er_i(header, 84u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if px <= 0i32 || py <= 0i32 || mx <= 0i32 || my <= 0i32 { return .Err(ERR_INVALID_DATA) }
+        let rxf = XForm {
+            m11: (100.0 * rx * mx.to_f64() / px.to_f64()).to_f32()
+            m12: 0.0f32
+            m21: 0.0f32
+            m22: (100.0 * ry * my.to_f64() / py.to_f64()).to_f32()
+            dx: (dest.left.to_f64() - rx * l).to_f32()
+            dy: (dest.top.to_f64() - ry * t).to_f32()
+        }
+        let .Some(comb) = xform_combine(rxf, m.initial) else { return .Err(ERR_INVALID_DATA) }
+        m.initial = comb
+    }
+    .Ok(m)
+}
+
+priv fn emf_mapping_setup(s: Gdi32BState, m: EmfMapping, hdc: u64) -> Result<(), u32> needs { Gdi32BHost } {
+    if lookup_object_type(s, hdc) == OBJ_METADC {
+        return if m.initial.is_identity() { .Ok(()) } else { .Err(ERR_NOT_SUPPORTED) }
+    }
+    let ok = (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_GRAPHICS_MODE, GdiCallArgs { a0: GM_ADVANCED.to_i64() }, [], []) ?? 0u64) != 0u64
+        && ((Gdi32BHost.gdi_call(hdc, GDI_OP_SET_LAYOUT, GdiCallArgs { u0: 0u64 }, [], []) ?? 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64
+        && (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_MAP_MODE, GdiCallArgs { a0: MM_TEXT.to_i64() }, [], []) ?? 0u64) != 0u64
+        && (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_WINDOW_ORG_EX, GdiCallArgs {}, [], []) ?? 0u64) != 0u64
+        && (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_VIEWPORT_ORG_EX, GdiCallArgs {}, [], []) ?? 0u64) != 0u64
+        && (Gdi32BHost.gdi_call_xform(hdc, GDI_OP_SET_WORLD_TRANSFORM, m.initial, 0u32) ?? 0u64) != 0u64
+        && ((Gdi32BHost.gdi_call(hdc, GDI_OP_SET_TEXT_COLOR, GdiCallArgs { u0: 0u64 }, [], []) ?? 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64
+        && ((Gdi32BHost.gdi_call(hdc, GDI_OP_SET_BK_COLOR, GdiCallArgs { u0: 0x00FF_FFFFu64 }, [], []) ?? 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64
+        && ((Gdi32BHost.gdi_call(hdc, GDI_OP_SET_TEXT_ALIGN, GdiCallArgs { u0: 0u64 }, [], []) ?? 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64
+        && (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_ROP2, GdiCallArgs { a0: 13i64 }, [], []) ?? 0u64) != 0u64
+        && (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_ARC_DIRECTION, GdiCallArgs { a0: 1i64 }, [], []) ?? 0u64) != 0u64
+        && (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_POLY_FILL_MODE, GdiCallArgs { a0: 1i64 }, [], []) ?? 0u64) != 0u64
+        && (Gdi32BHost.gdi_call(hdc, GDI_OP_SET_STRETCH_BLT_MODE, GdiCallArgs { a0: 1i64 }, [], []) ?? 0u64) != 0u64
+    if ok { .Ok(()) } else { .Err(0u32) }
+}
+
+priv fn emf_mapping_update(m: EmfMapping, kind: u32, r: [u8]) -> Result<(EmfMapping, XForm), u32> {
+    let dc = DcSnapshot {
+        map_mode: m.map_mode
+        wnd_org_x: m.wnd_org_x
+        wnd_org_y: m.wnd_org_y
+        wnd_ext_x: m.wnd_ext_x
+        wnd_ext_y: m.wnd_ext_y
+        vport_org_x: m.vport_org_x
+        vport_org_y: m.vport_org_y
+        vport_ext_x: m.vport_ext_x
+        vport_ext_y: m.vport_ext_y
+        world: m.world
+    }
+    let a = match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if kind == 17u32 {
+        if (dc.map_mode != a || (a != 7i32 && a != 8i32)) && !dc_apply_map_mode(mut dc, a, m.dev_w, m.dev_h, m.mm_w, m.mm_h) {
+            return .Err(ERR_INVALID_DATA)
+        }
+    } else if kind == 10u32 {
+        dc.wnd_org_x = a
+        dc.wnd_org_y = match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else if kind == 12u32 {
+        dc.vport_org_x = a
+        dc.vport_org_y = match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else if kind == 9u32 || kind == 11u32 || kind == 31u32 || kind == 32u32 {
+        let b = match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let ex_out = a
+        let ey_out = b
+        if kind == 31u32 || kind == 32u32 {
+            let c = match er_i(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let d = match er_i(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if a == 0i32 || b == 0i32 || c == 0i32 || d == 0i32 { return .Err(ERR_INVALID_DATA) }
+            let bx = if kind == 31u32 { dc.vport_ext_x } else { dc.wnd_ext_x }
+            let by = if kind == 31u32 { dc.vport_ext_y } else { dc.wnd_ext_y }
+            let nx = bx.to_i64() * a.to_i64() / b.to_i64()
+            let ny = by.to_i64() * c.to_i64() / d.to_i64()
+            if nx < -2147483648i64 || nx > 2147483647i64 || ny < -2147483648i64 || ny > 2147483647i64 {
+                return .Err(ERR_INVALID_DATA)
+            }
+            ex_out = if nx == 0i64 { 1i32 } else { nx.to_i32() }
+            ey_out = if ny == 0i64 { 1i32 } else { ny.to_i32() }
+        }
+        if dc.map_mode == 7i32 || dc.map_mode == 8i32 {
+            if ex_out == 0i32 || ey_out == 0i32 { return .Err(ERR_INVALID_DATA) }
+            if kind == 9u32 || kind == 32u32 {
+                dc.wnd_ext_x = ex_out
+                dc.wnd_ext_y = ey_out
+            } else {
+                dc.vport_ext_x = ex_out
+                dc.vport_ext_y = ey_out
+            }
+            if dc.map_mode == 7i32 {
+                dc_fix_isotropic(mut dc, m.dev_w, m.dev_h, m.mm_w, m.mm_h)
+            }
+        }
+    } else if kind == 35u32 {
+        dc.world = match er_matrix(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else if kind == 36u32 {
+        let x = match er_matrix(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let mode = match er_u(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        dc.world = if mode == MWT_IDENTITY {
+            XForm.identity()
+        } else if mode == MWT_LEFTMULTIPLY {
+            let .Some(c) = xform_combine(x, dc.world) else { return .Err(ERR_INVALID_DATA) }
+            c
+        } else if mode == MWT_RIGHTMULTIPLY {
+            let .Some(c) = xform_combine(dc.world, x) else { return .Err(ERR_INVALID_DATA) }
+            c
+        } else if mode == MWT_SET {
+            x
+        } else {
+            return .Err(ERR_INVALID_DATA)
+        }
+    } else {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let page_x = dc.page_to_device()
+    let .Some(p1) = xform_combine(dc.world, page_x) else { return .Err(ERR_INVALID_DATA) }
+    let .Some(comb) = xform_combine(p1, m.initial) else { return .Err(ERR_INVALID_DATA) }
+    let next = EmfMapping {
+        map_mode: dc.map_mode
+        wnd_org_x: dc.wnd_org_x
+        wnd_org_y: dc.wnd_org_y
+        wnd_ext_x: dc.wnd_ext_x
+        wnd_ext_y: dc.wnd_ext_y
+        vport_org_x: dc.vport_org_x
+        vport_org_y: dc.vport_org_y
+        vport_ext_x: dc.vport_ext_x
+        vport_ext_y: dc.vport_ext_y
+        world: dc.world
+        initial: m.initial
+        dev_w: m.dev_w
+        dev_h: m.dev_h
+        mm_w: m.mm_w
+        mm_h: m.mm_h
+    }
+    .Ok((next, comb))
+}
+
+priv fn emf_play_mapping(mut s: Gdi32BState, table: u64, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { Gdi32BHost } {
+    if emf_find_frame(s, table, hdc) is .Some(fi) {
+        let cur = emf_mapping_clone(s.emf_frames[fi].mapping)
+        let upd = match emf_mapping_update(cur, kind, r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let res = Gdi32BHost.gdi_call_xform(hdc, GDI_OP_SET_WORLD_TRANSFORM, upd.1, 0u32)
+        if res.is_none() { return .Err(ERR_NOT_SUPPORTED) }
+        if (res ?? 0u64) == 0u64 { return .Err(0u32) }
+        s.emf_frames[fi].mapping = upd.0
+        return .Ok(())
+    }
+    if kind == 35u32 {
+        let xf = match er_matrix(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let res = Gdi32BHost.gdi_call_xform(hdc, GDI_OP_SET_WORLD_TRANSFORM, xf, 0u32)
+        return if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
+    }
+    if kind == 36u32 {
+        let xf = match er_matrix(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let mode = match er_u(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let res = Gdi32BHost.gdi_call_xform(hdc, GDI_OP_MODIFY_WORLD_TRANSFORM, xf, mode)
+        return if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
+    }
+    let x = match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let gop = match kind {
+        9u32 => GDI_OP_SET_WINDOW_EXT_EX
+        10u32 => GDI_OP_SET_WINDOW_ORG_EX
+        11u32 => GDI_OP_SET_VIEWPORT_EXT_EX
+        12u32 => GDI_OP_SET_VIEWPORT_ORG_EX
+        17u32 => GDI_OP_SET_MAP_MODE
+        31u32 => GDI_OP_SCALE_VIEWPORT_EXT_EX
+        32u32 => GDI_OP_SCALE_WINDOW_EXT_EX
+        _ => return .Err(ERR_INVALID_DATA)
+    }
+    let args = GdiCallArgs { a0: x.to_i64() }
+    if kind != 17u32 {
+        args.a1 = (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+    }
+    if kind == 31u32 || kind == 32u32 {
+        args.a2 = (match er_i(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+        args.a3 = (match er_i(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+    }
+    let res = Gdi32BHost.gdi_call(hdc, gop, args, [], [])
+    if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
+}
+
+priv fn emf_play_poly(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let short = kind >= 85u32
+    let op = if kind >= 85u32 && kind <= 91u32 { kind - 83u32 } else if kind == 92u32 { 56u32 } else { kind }
+    let is_multi = op == 7u32 || op == 8u32
+    let pieces = if is_multi { (match er_u(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64() } else { 0u64 }
+    let total = (match er_u(r, if is_multi { 28u64 } else { 24u64 }) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    if total == 0u64 || total > 1_048_576u64 || pieces > total { return .Err(ERR_INVALID_DATA) }
+    let counts_bytes: Vec<u8> = []
+    let start = 28u64
+    if is_multi {
+        if pieces == 0u64 || 32u64 + pieces * 4u64 > r.len() { return .Err(ERR_INVALID_DATA) }
+        let sum = 0u64
+        for i in 0u64..pieces {
+            let c = sl_u32_le(r, 32u64 + i * 4u64) ?? 0u32
+            sum += c.to_u64()
+            vec_push_u32_le(mut counts_bytes, c)
+        }
+        if sum != total { return .Err(ERR_INVALID_DATA) }
+        start = 32u64 + pieces * 4u64
+    }
+    let stride = if short { 4u64 } else { 8u64 }
+    let .Some(pts_end) = checked_add64(start, total * stride) else { return .Err(ERR_INVALID_DATA) }
+    if pts_end > r.len() { return .Err(ERR_INVALID_DATA) }
+    let pts: Vec<u8> = Vec.with_capacity(total * 8u64)
+    for i in 0u64..total {
+        let p_off = start + i * stride
+        let (x, y) = if short {
+            ((sl_i16_le(r, p_off) ?? 0i16).to_i32(), (sl_i16_le(r, p_off + 2u64) ?? 0i16).to_i32())
+        } else {
+            (sl_i32_le(r, p_off) ?? 0i32, sl_i32_le(r, p_off + 4u64) ?? 0i32)
+        }
+        vec_push_i32_le(mut pts, x)
+        vec_push_i32_le(mut pts, y)
+    }
+    if op == 56u32 {
+        let .Some(ty_end) = checked_add64(pts_end, total) else { return .Err(ERR_INVALID_DATA) }
+        if ty_end > r.len() { return .Err(ERR_INVALID_DATA) }
+        let .Some(ty_bytes) = sl_copy(r, pts_end, total) else { return .Err(ERR_INVALID_DATA) }
+        let .Some(buf) = guest_vm_alloc_zero(mut s, pts.len() + total) else { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+        let _ = wr_bytes(buf.va, pts.view_of())
+        let _ = wr_bytes(buf.va + pts.len(), ty_bytes.view_of())
+        let ok = gdi_poly_draw(mut s, hdc, buf.va, buf.va + pts.len(), total.to_u32())
+        guest_vm_free(mut s, buf.va)
+        return if ok != 0i32 { .Ok(()) } else { .Err(0u32) }
+    }
+    let gop = match op {
+        2u32 => GDI_OP_POLY_BEZIER
+        3u32 => GDI_OP_POLYGON
+        4u32 => GDI_OP_POLYLINE
+        5u32 => GDI_OP_POLY_BEZIER_TO
+        6u32 => GDI_OP_POLYLINE_TO
+        7u32 => GDI_OP_POLY_POLYLINE
+        8u32 => GDI_OP_POLY_POLYGON
+        _ => return .Err(ERR_INVALID_DATA)
+    }
+    let args = GdiCallArgs { a0: total.cast_signed(), a1: pieces.cast_signed() }
+    let res = Gdi32BHost.gdi_call(hdc, gop, args, pts.view_of(), counts_bytes.view_of())
+    if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
+}
+
+priv fn emf_play_text(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let wide = kind == 84u32 || kind == 97u32
+    let poly = kind == 96u32 || kind == 97u32
+    let fields = if poly { 40u64 } else { 36u64 }
+    let count = if poly { (match er_u(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64() } else { 1u64 }
+    if count > 16384u64 || fields + count * 40u64 > r.len() { return .Err(ERR_INVALID_DATA) }
+    let min_off = fields + count * 40u64
+    for i in 0u64..count {
+        let at = fields + 40u64 * i
+        let x = match er_i(r, at) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let y = match er_i(r, at + 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let n = (match er_u(r, at + 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        let start = (match er_u(r, at + 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        let flags = match er_u(r, at + 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let dx_off = (match er_u(r, at + 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        if n > 1_048_576u64 || (n != 0u64 && start < min_off) { return .Err(ERR_INVALID_DATA) }
+        let elem = if wide || (flags & 16u32) != 0u32 { 2u64 } else { 1u64 }
+        let str_bytes = n * elem
+        let .Some(s_data) = sl_copy(r, start, str_bytes) else { return .Err(ERR_INVALID_DATA) }
+        let dx_bytes: Vec<u8> = if dx_off == 0u64 {
+            []
+        } else {
+            if dx_off < min_off { return .Err(ERR_INVALID_DATA) }
+            let dx_len = n * (if (flags & 0x2000u32) != 0u32 { 8u64 } else { 4u64 })
+            let .Some(db) = sl_copy(r, dx_off, dx_len) else { return .Err(ERR_INVALID_DATA) }
+            move db
+        }
+        let .Some(rc_bytes) = sl_copy(r, at + 20u64, 16u64) else { return .Err(ERR_INVALID_DATA) }
+        let .Some(buf) = guest_vm_alloc_zero(mut s, 16u64 + str_bytes + 4u64 + dx_bytes.len()) else { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+        let _ = wr_bytes(buf.va, rc_bytes.view_of())
+        let txt_va = buf.va + 16u64
+        if str_bytes > 0u64 { let _ = wr_bytes(txt_va, s_data.view_of()) }
+        let dx_va = if dx_bytes.len() > 0u64 {
+            let dv = txt_va + ((str_bytes + 3u64) & (3u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+            let _ = wr_bytes(dv, dx_bytes.view_of())
+            dv
+        } else {
+            0u64
+        }
+        let ok = if wide {
+            gdi_ext_text_out_w(mut s, hdc, x, y, flags, buf.va, if str_bytes > 0u64 { txt_va } else { 0u64 }, n.to_u32(), dx_va)
+        } else {
+            gdi_ext_text_out_a(mut s, hdc, x, y, flags, buf.va, if str_bytes > 0u64 { txt_va } else { 0u64 }, n.to_u32(), dx_va)
+        }
+        guest_vm_free(mut s, buf.va)
+        if ok == 0i32 { return .Err(0u32) }
+    }
+    .Ok(())
+}
+
+priv fn emf_play_region(s: Gdi32BState, table: u64, count: u64, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let (at, n) = if kind == 75u32 {
+        (16u64, match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    } else {
+        (
+            if kind == 71u32 { 32u64 } else if kind == 72u32 { 40u64 } else { 28u64 },
+            match er_u(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+        )
+    }
+    let brush = if kind == 71u32 || kind == 72u32 {
+        let bid = match er_u(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match emf_table_object(s, table, count, bid) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else {
+        0u64
+    }
+    let w = if kind == 72u32 { match er_i(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) } } else { 0i32 }
+    let h = if kind == 72u32 { match er_i(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) } } else { 0i32 }
+    let mode = if kind == 75u32 { match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) } } else { 0i32 }
+    if kind == 75u32 && n == 0u32 {
+        return if Gdi32BHost.ext_select_clip_rgn(hdc, 0u64, mode) != 0i32 { .Ok(()) } else { .Err(0u32) }
+    }
+    if n < 32u32 { return .Err(ERR_INVALID_DATA) }
+    let .Some(data) = sl_copy(r, at, n.to_u64()) else { return .Err(ERR_INVALID_DATA) }
+    let rgn = Gdi32BHost.ext_create_region(data.view_of())
+    if rgn == 0u64 { return .Err(0u32) }
+    let ok = if kind == 71u32 {
+        (Gdi32BHost.gdi_call(hdc, GDI_OP_FILL_RGN, GdiCallArgs { u0: rgn, u1: brush }, [], []) ?? 0u64) != 0u64
+    } else if kind == 72u32 {
+        (Gdi32BHost.gdi_call(hdc, GDI_OP_FRAME_RGN, GdiCallArgs { a0: w.to_i64(), a1: h.to_i64(), u0: rgn, u1: brush }, [], []) ?? 0u64) != 0u64
+    } else if kind == 73u32 {
+        (Gdi32BHost.gdi_call(hdc, GDI_OP_INVERT_RGN, GdiCallArgs { u0: rgn }, [], []) ?? 0u64) != 0u64
+    } else if kind == 74u32 {
+        (Gdi32BHost.gdi_call(hdc, GDI_OP_PAINT_RGN, GdiCallArgs { u0: rgn }, [], []) ?? 0u64) != 0u64
+    } else {
+        Gdi32BHost.ext_select_clip_rgn(hdc, rgn, mode) != 0i32
+    }
+    let err = get_last_error()
+    let _ = Gdi32BHost.delete_object(rgn)
+    set_last_error(err)
+    if ok { .Ok(()) } else { .Err(0u32) }
+}
+
+priv fn emf_play_dib(hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { Gdi32BHost } {
+    let info_off = (match er_u(r, 48u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    let info_sz = (match er_u(r, 52u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    let bits_off = (match er_u(r, 56u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    let bits_sz = (match er_u(r, 60u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    let usage = match er_u(r, 64u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let first = if kind == 80u32 { 76u64 } else { 80u64 }
+    if info_off < first || bits_off < first || info_sz < 12u64 || bits_sz == 0u64 { return .Err(ERR_INVALID_DATA) }
+    let .Some(bmi) = sl_copy(r, info_off, info_sz) else { return .Err(ERR_INVALID_DATA) }
+    let .Some(px) = sl_copy(r, bits_off, bits_sz) else { return .Err(ERR_INVALID_DATA) }
+    let scans: Option<u32> = if kind == 80u32 { .Some(match er_u(r, 72u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) } else { .None }
+    if !dib_transfer_range_ok(bmi.view_of(), usage, bits_sz, scans) { return .Err(ERR_INVALID_DATA) }
+    let res = if kind == 80u32 {
+        let args = GdiCallArgs {
+            a0: (match er_i(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a1: (match er_i(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a2: (match er_u(r, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a3: (match er_u(r, 44u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a4: (match er_i(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a5: (match er_i(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a6: (match er_u(r, 68u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a7: (match er_u(r, 72u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            u0: usage.to_u64()
+        }
+        Gdi32BHost.gdi_call(hdc, GDI_OP_SET_DIBITS_TO_DEVICE, args, bmi.view_of(), px.view_of())
+    } else {
+        let args = GdiCallArgs {
+            a0: (match er_i(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a1: (match er_i(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a2: (match er_i(r, 72u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a3: (match er_i(r, 76u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a4: (match er_i(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a5: (match er_i(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a6: (match er_i(r, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            a7: (match er_i(r, 44u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            u0: usage.to_u64()
+            u1: (match er_u(r, 68u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        }
+        Gdi32BHost.gdi_call(hdc, GDI_OP_STRETCH_DIBITS, args, bmi.view_of(), px.view_of())
+    }
+    let .Some(rv) = res else { return .Err(ERR_NOT_SUPPORTED) }
+    let lo = (rv & 0xFFFF_FFFFu64).to_u32()
+    if lo != 0u32 && lo != 0xFFFF_FFFFu32 { .Ok(()) } else { .Err(0u32) }
+}
+
+priv fn emf_play_bitmap(hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { Gdi32BHost } {
+    let fixed = if kind == 76u32 { 100u64 } else { 108u64 }
+    let x = match er_i(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let y = match er_i(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let w = match er_i(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let h = match er_i(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let op = match er_u(r, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let sx = match er_i(r, 44u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let sy = match er_i(r, 48u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (sw, sh) = if kind == 76u32 {
+        (w, h)
+    } else {
+        (
+            match er_i(r, 100u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match er_i(r, 104u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+        )
+    }
+    let xf = match er_matrix(r, 52u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let bg = match er_u(r, 76u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let usage = match er_u(r, 80u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let off_info = (match er_u(r, 84u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    let cb_info = (match er_u(r, 88u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    let off_bits = (match er_u(r, 92u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    let cb_bits = (match er_u(r, 96u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+    if off_info < fixed || off_bits < fixed || cb_info < 12u64 || cb_bits == 0u64 { return .Err(ERR_INVALID_DATA) }
+    let .Some(info) = sl_copy(r, off_info, cb_info) else { return .Err(ERR_INVALID_DATA) }
+    let .Some(bits) = sl_copy(r, off_bits, cb_bits) else { return .Err(ERR_INVALID_DATA) }
+    let .Some(lay) = dib_layout_parse(info.view_of(), usage, false) else { return .Err(ERR_INVALID_DATA) }
+    let .Some(need) = checked_mul64(lay.stride, lay.height) else { return .Err(ERR_INVALID_DATA) }
+    if need > cb_bits || need > META_MAX_BYTES { return .Err(ERR_INVALID_DATA) }
+    let gop = if kind == 76u32 { GDI_OP_BIT_BLT_DIB } else if kind == 77u32 { GDI_OP_STRETCH_BLT_DIB } else if kind == 114u32 { GDI_OP_ALPHA_BLEND_DIB } else { GDI_OP_TRANSPARENT_BLT_DIB }
+    let res = Gdi32BHost.gdi_call_dib_blt(hdc, gop, x, y, w, h, sx, sy, sw, sh, op, usage, bg, xf, info.view_of(), bits.view_of())
+    if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
+}
+
+priv fn emf_play_apply_hi(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    match kind {
+        53u32 => {
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                u0: (match er_u(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+                u1: (match er_u(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_EXT_FLOOD_FILL, args, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        54u32 => {
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_LINE_TO, args, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        55u32 | 45u32 | 46u32 | 47u32 => {
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a2: (match er_i(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a3: (match er_i(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a4: (match er_i(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a5: (match er_i(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a6: (match er_i(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a7: (match er_i(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            }
+            let gop = if kind == 45u32 { GDI_OP_ARC } else if kind == 46u32 { GDI_OP_CHORD } else if kind == 47u32 { GDI_OP_PIE } else { GDI_OP_ARC_TO }
+            let rv = Gdi32BHost.gdi_call(hdc, gop, args, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        57u32 => {
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SET_ARC_DIRECTION, GdiCallArgs { a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64() }, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        58u32 => {
+            let f = match er_f(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SET_MITER_LIMIT, GdiCallArgs { u0: f.to_bits().to_u64() }, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        59u32 => if gdi_begin_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        60u32 => if gdi_end_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        61u32 => if gdi_close_figure(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        62u32 => if gdi_fill_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        63u32 => if gdi_stroke_and_fill_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        64u32 => if gdi_stroke_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        65u32 => if gdi_flatten_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        66u32 => if gdi_widen_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        67u32 => {
+            let mode = match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if gdi_select_clip_path(mut s, hdc, mode) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        }
+        68u32 => if gdi_abort_path(mut s, hdc) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        70u32 => {
+            let n = match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let .Some(data) = sl_copy(r, 12u64, n.to_u64()) else { return .Err(ERR_INVALID_DATA) }
+            if lookup_object_type(s, hdc) == OBJ_ENHMETADC || gdi_is_meta_print_dc(s, hdc) != 0i32 {
+                if s.record_emf_write(hdc, 70u32, [n], data.view_of(), 0i32, 0i32, -1i32, -1i32) { .Ok(()) } else { .Err(0u32) }
+            } else {
+                .Ok(())
+            }
+        }
+        71u32 | 72u32 | 73u32 | 74u32 | 75u32 => emf_play_region(s, table, count, hdc, kind, r)
+        76u32 | 77u32 | 114u32 | 116u32 => {
+            if kind == 76u32 {
+                let rop = match er_u(r, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                if is_pattern_only_rop(rop) {
+                    if r.len() < 100u64 { return .Err(ERR_INVALID_DATA) }
+                    let args = GdiCallArgs {
+                        a0: (match er_i(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                        a1: (match er_i(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                        a2: (match er_i(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                        a3: (match er_i(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                        u0: rop.to_u64()
+                    }
+                    let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_PAT_BLT, args, [], [])
+                    return wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+                }
+            }
+            emf_play_bitmap(hdc, kind, r)
+        }
+        80u32 | 81u32 => emf_play_dib(hdc, kind, r)
+        82u32 => {
+            let id = match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let .Some(lf) = sl_copy(r, 12u64, 92u64) else { return .Err(ERR_INVALID_DATA) }
+            if emf_table_precheck_slot(s, table, count, hdc, id) is .Err(e) { return .Err(e) }
+            let h = Gdi32BHost.create_font_indirect_w(lf.view_of())
+            emf_table_create_store(mut s, table, count, hdc, id, .Some(h))
+        }
+        83u32 | 84u32 | 96u32 | 97u32 => emf_play_text(mut s, hdc, kind, r)
+        95u32 => {
+            let id = match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let style = match er_u(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let width = match er_u(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let brush = match er_u(r, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let color = match er_u(r, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let hatch = match er_u(r, 44u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let n = match er_u(r, 48u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if brush > 2u32 || (match er_u(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) != 0u32
+                || (match er_u(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) != 0u32 {
+                return .Err(ERR_NOT_SUPPORTED)
+            }
+            let .Some(styles) = sl_copy(r, 52u64, n.to_u64() * 4u64) else { return .Err(ERR_INVALID_DATA) }
+            if emf_table_precheck_slot(s, table, count, hdc, id) is .Err(e) { return .Err(e) }
+            let lb: Vec<u8> = Vec.with_capacity(16u64)
+            vec_push_u32_le(mut lb, brush)
+            vec_push_u32_le(mut lb, color)
+            vec_push_u32_le(mut lb, hatch)
+            vec_push_u32_le(mut lb, 0u32)
+            let args = GdiCallArgs { u0: style.to_u64(), u1: width.to_u64(), u2: n.to_u64() }
+            let h = Gdi32BHost.gdi_call(hdc, GDI_OP_EXT_CREATE_PEN, args, lb.view_of(), styles.view_of())
+            emf_table_create_store(mut s, table, count, hdc, id, h)
+        }
+        98u32 => {
+            let mode = match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if gdi_set_icm_mode(mut s, hdc, mode) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        }
+        105u32 | 106u32 => {
+            let code = match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let n = match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if n < 0i32 { return .Err(ERR_INVALID_DATA) }
+            let .Some(data) = sl_copy(r, 16u64, n.to_u64()) else { return .Err(ERR_INVALID_DATA) }
+            let .Some(buf) = guest_vm_alloc_zero(mut s, if data.is_empty() { 1u64 } else { data.len() }) else { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+            if !data.is_empty() { let _ = wr_bytes(buf.va, data.view_of()) }
+            let ok = if kind == 105u32 {
+                gdi_draw_escape(mut s, hdc, code, n, buf.va) > 0i32
+            } else {
+                gdi_ext_escape(mut s, hdc, code, n, buf.va, 0i32, 0u64) > 0i32
+            }
+            guest_vm_free(mut s, buf.va)
+            if ok { .Ok(()) } else { .Err(0u32) }
+        }
+        115u32 => {
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SET_LAYOUT, GdiCallArgs { u0: (match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64() }, [], [])
+            wmf_call_req(rv, ((rv ?? 0u64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64)
+        }
+        118u32 => {
+            let n = match er_u(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let items = match er_u(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let mode = match er_u(r, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let vsz = n.to_u64() * 16u64
+            let msz = items.to_u64() * (if mode == 2u32 { 12u64 } else { 8u64 })
+            let .Some(verts) = sl_copy(r, 36u64, vsz) else { return .Err(ERR_INVALID_DATA) }
+            let .Some(mesh) = sl_copy(r, 36u64 + vsz, msz) else { return .Err(ERR_INVALID_DATA) }
+            let args = GdiCallArgs { u0: n.to_u64(), u1: items.to_u64(), u2: mode.to_u64() }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_GRADIENT_FILL, args, verts.view_of(), mesh.view_of())
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        120u32 => {
+            let ex = match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let br = match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if gdi_set_text_justification(mut s, hdc, ex, br) != 0i32 { .Ok(()) } else { .Err(0u32) }
+        }
+        _ => .Err(ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn emf_play_apply(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let kind = match er_u(r, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if kind == 1u32 { return if r.len() >= 88u64 { .Ok(()) } else { .Err(ERR_INVALID_DATA) } }
+    if kind == 14u32 { return if r.len() >= 20u64 { .Ok(()) } else { .Err(ERR_INVALID_DATA) } }
+    if (kind >= 2u32 && kind <= 8u32) || kind == 56u32 || (kind >= 85u32 && kind <= 92u32) {
+        return emf_play_poly(mut s, hdc, kind, r)
+    }
+    if (kind >= 9u32 && kind <= 12u32) || kind == 17u32 || kind == 31u32 || kind == 32u32 || kind == 35u32 || kind == 36u32 {
+        return emf_play_mapping(mut s, table, hdc, kind, r)
+    }
+    if kind >= 45u32 && kind != 48u32 && kind != 49u32 && kind != 50u32 && kind != 51u32 && kind != 52u32 {
+        return emf_play_apply_hi(mut s, table, count, hdc, kind, r)
+    }
+    match kind {
+        13u32 | 26u32 | 27u32 => {
+            let gop = if kind == 13u32 { GDI_OP_SET_BRUSH_ORG_EX } else if kind == 26u32 { GDI_OP_OFFSET_CLIP_RGN } else { GDI_OP_MOVE_TO_EX }
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, gop, args, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        15u32 => {
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                u0: (match er_u(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SET_PIXEL, args, [], [])
+            wmf_call_req(rv, ((rv ?? 0u64) & 0xFFFF_FFFFu64) != CLR_INVALID.to_u64())
+        }
+        16u32 | 22u32 | 24u32 | 25u32 => {
+            let gop = match kind {
+                16u32 => GDI_OP_SET_MAPPER_FLAGS
+                22u32 => GDI_OP_SET_TEXT_ALIGN
+                24u32 => GDI_OP_SET_TEXT_COLOR
+                _ => GDI_OP_SET_BK_COLOR
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, gop, GdiCallArgs { u0: (match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64() }, [], [])
+            wmf_call_req(rv, ((rv ?? 0u64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64)
+        }
+        18u32 | 19u32 | 20u32 | 21u32 => {
+            let gop = match kind {
+                18u32 => GDI_OP_SET_BK_MODE
+                19u32 => GDI_OP_SET_POLY_FILL_MODE
+                20u32 => GDI_OP_SET_ROP2
+                _ => GDI_OP_SET_STRETCH_BLT_MODE
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, gop, GdiCallArgs { a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64() }, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        23u32 => {
+            let .Some(adj) = sl_copy(r, 8u64, 24u64) else { return .Err(ERR_INVALID_DATA) }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SET_COLOR_ADJUSTMENT, GdiCallArgs {}, adj.view_of(), [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        28u32 => {
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SET_META_RGN, GdiCallArgs {}, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        29u32 | 30u32 | 42u32 | 43u32 => {
+            let gop = match kind {
+                29u32 => GDI_OP_EXCLUDE_CLIP_RECT
+                30u32 => GDI_OP_INTERSECT_CLIP_RECT
+                42u32 => GDI_OP_ELLIPSE
+                _ => GDI_OP_RECTANGLE
+            }
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a2: (match er_i(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a3: (match er_i(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, gop, args, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        33u32 => {
+            if emf_find_frame(s, table, hdc) is .Some(fi) {
+                if s.emf_frames[fi].saved.len() >= 256u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+            }
+            let level = Gdi32BHost.save_dc(hdc)
+            if level <= 0i32 { return .Err(0u32) }
+            if emf_find_frame(s, table, hdc) is .Some(fi) {
+                let m = emf_mapping_clone(s.emf_frames[fi].mapping)
+                s.emf_frames[fi].saved.push(EmfSavedLevel { level, mapping: m })
+            }
+            .Ok(())
+        }
+        34u32 => {
+            let which = match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let actual = which
+            let trunc_idx: Option<u64> = .None
+            if emf_find_frame(s, table, hdc) is .Some(fi) {
+                let len = s.emf_frames[fi].saved.len()
+                let idx = if which < 0i32 {
+                    let mag = i32_uabs(which).to_u64()
+                    if mag > len { return .Err(ERR_INVALID_DATA) }
+                    len - mag
+                } else {
+                    if which == 0i32 { return .Err(ERR_INVALID_DATA) }
+                    (which - 1i32).to_u64()
+                }
+                if idx >= len { return .Err(ERR_INVALID_DATA) }
+                actual = s.emf_frames[fi].saved[idx].level
+                trunc_idx = .Some(idx)
+            }
+            if !Gdi32BHost.restore_dc(hdc, actual) { return .Err(0u32) }
+            if trunc_idx is .Some(idx) {
+                if emf_find_frame(s, table, hdc) is .Some(fi) {
+                    s.emf_frames[fi].mapping = emf_mapping_clone(s.emf_frames[fi].saved[idx].mapping)
+                    while s.emf_frames[fi].saved.len() > idx { let _ = (try s.emf_frames[fi].saved.pop()).is_ok() }
+                }
+            }
+            .Ok(())
+        }
+        37u32 => {
+            let id = match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let h = match emf_table_object(s, table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let ty = lookup_object_type(s, h)
+            if ty != OBJ_PEN && ty != OBJ_BRUSH && ty != OBJ_FONT && ty != OBJ_EXTPEN { return .Err(ERR_INVALID_DATA) }
+            if Gdi32BHost.select_object(hdc, h) != 0u64 { .Ok(()) } else { .Err(0u32) }
+        }
+        38u32 => {
+            let id = match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let .Some(pen) = sl_copy(r, 12u64, 16u64) else { return .Err(ERR_INVALID_DATA) }
+            if emf_table_precheck_slot(s, table, count, hdc, id) is .Err(e) { return .Err(e) }
+            let h = Gdi32BHost.gdi_call(hdc, GDI_OP_CREATE_PEN_INDIRECT, GdiCallArgs {}, pen.view_of(), [])
+            emf_table_create_store(mut s, table, count, hdc, id, h)
+        }
+        39u32 => {
+            let id = match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let b0 = match er_u(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let b1 = match er_u(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let b2 = match er_u(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if b0 > 2u32 { return .Err(ERR_NOT_SUPPORTED) }
+            if emf_table_precheck_slot(s, table, count, hdc, id) is .Err(e) { return .Err(e) }
+            let lb: Vec<u8> = Vec.with_capacity(16u64)
+            vec_push_u32_le(mut lb, b0)
+            vec_push_u32_le(mut lb, b1)
+            vec_push_u32_le(mut lb, b2)
+            vec_push_u32_le(mut lb, 0u32)
+            let h = Gdi32BHost.gdi_call(hdc, GDI_OP_CREATE_BRUSH_INDIRECT, GdiCallArgs {}, lb.view_of(), [])
+            emf_table_create_store(mut s, table, count, hdc, id, h)
+        }
+        40u32 => emf_table_delete(mut s, table, count, hdc, match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) })
+        41u32 => {
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                u0: (match er_u(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+                u1: (match er_f(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_bits().to_u64()
+                u2: (match er_f(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_bits().to_u64()
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_ANGLE_ARC, args, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        44u32 => {
+            let args = GdiCallArgs {
+                a0: (match er_i(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a1: (match er_i(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a2: (match er_i(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a3: (match er_i(r, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a4: (match er_i(r, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+                a5: (match er_i(r, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_i64()
+            }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_ROUND_RECT, args, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        48u32 => {
+            let h = match emf_table_object(s, table, count, match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SELECT_PALETTE, GdiCallArgs { a0: 0i64, u0: h }, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        49u32 => {
+            let id = match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let n = ((match er_u(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) >> 16u32).to_u64()
+            let .Some(pal) = sl_copy(r, 12u64, 4u64 + n * 4u64) else { return .Err(ERR_INVALID_DATA) }
+            if emf_table_precheck_slot(s, table, count, hdc, id) is .Err(e) { return .Err(e) }
+            let h = Gdi32BHost.gdi_call(hdc, GDI_OP_CREATE_PALETTE, GdiCallArgs {}, pal.view_of(), [])
+            emf_table_create_store(mut s, table, count, hdc, id, h)
+        }
+        50u32 => {
+            let h = match emf_table_object(s, table, count, match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let start = match er_u(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let n = match er_u(r, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let .Some(entries) = sl_copy(r, 20u64, n.to_u64() * 4u64) else { return .Err(ERR_INVALID_DATA) }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_SET_PALETTE_ENTRIES, GdiCallArgs { u0: h, u1: start.to_u64(), u2: n.to_u64() }, entries.view_of(), [])
+            wmf_call_req(rv, ((rv ?? 0u64) & 0xFFFF_FFFFu64) == n.to_u64())
+        }
+        51u32 => {
+            let h = match emf_table_object(s, table, count, match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let n = match er_u(r, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_RESIZE_PALETTE, GdiCallArgs { u0: h, u1: n.to_u64() }, [], [])
+            wmf_call_req(rv, (rv ?? 0u64) != 0u64)
+        }
+        52u32 => {
+            let rv = Gdi32BHost.gdi_call(hdc, GDI_OP_REALIZE_PALETTE, GdiCallArgs {}, [], [])
+            wmf_call_req(rv, ((rv ?? 0u64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64)
+        }
+        _ => .Err(ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn emf_enumerate_impl(mut s: Gdi32BState, hdc: u64, hmf: u64, has_cb: bool, cb: u64, data: i64, rect: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(bits) = emf_get_bits_clone(s, hmf) else { return .Err(ERR_INVALID_HANDLE) }
+    if s.emf_frames.len() >= 64u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    if has_cb && !Gdi32BHost.valid_callback(cb) { return .Err(ERR_INVALID_PARAMETER) }
+    if hdc == 0u64 && !has_cb { return .Err(ERR_INVALID_HANDLE) }
+    if playback_enter(mut s, hdc) is .Err(e) { return .Err(e) }
+    let target: Option<GdiRect> = if hdc != 0u64 {
+        let .Some(rc) = rd_rect(rect) else {
+            playback_leave(mut s, hdc)
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        .Some(rc)
+    } else {
+        .None
+    }
+    let mapping = match emf_mapping_new(s, hdc, bits.view_of(), target) {
+        .Ok(m) => m
+        .Err(e) => {
+            playback_leave(mut s, hdc)
+            return .Err(e)
+        }
+    }
+    let count = ((sl_u32_le(bits.view_of(), 56u64) ?? 1u32) & 0xFFFFu32).to_u64()
+    let eff_cnt = if count < 1u64 { 1u64 } else { count }
+    let .Some(tbl) = guest_vm_alloc_zero(mut s, eff_cnt * 8u64) else {
+        playback_leave(mut s, hdc)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let table_va = tbl.va
+    let _ = wr_u64(table_va, hmf)
+    let saved = 0i32
+    if hdc != 0u64 {
+        let level = Gdi32BHost.save_dc(hdc)
+        if level <= 0i32 {
+            guest_vm_free(mut s, table_va)
+            playback_leave(mut s, hdc)
+            return .Err(0u32)
+        }
+        if emf_mapping_setup(s, mapping, hdc) is .Err(e) {
+            let _ = Gdi32BHost.restore_dc(hdc, level)
+            guest_vm_free(mut s, table_va)
+            playback_leave(mut s, hdc)
+            return .Err(e)
+        }
+        saved = level
+    }
+    s.emf_frames.push(EmfFrame {
+        table: table_va
+        count
+        hdc
+        record_ptr: 0u64
+        record_len: 0u64
+        owned: []
+        mapping
+        saved: []
+    })
+    let result: Result<(), u32> = .Ok(())
+    let off = 0u64
+    let total = bits.len()
+    while off < total {
+        if total - off < 8u64 {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        let size = (sl_u32_le(bits.view_of(), off + 4u64) ?? 0u32).to_u64()
+        if size < 8u64 || size > total - off {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        let .Some(rec) = sl_copy(bits.view_of(), off, size) else {
+            result = .Err(ERR_NOT_ENOUGH_MEMORY)
+            break
+        }
+        if has_cb {
+            if !Gdi32BHost.valid_callback(cb) {
+                result = .Err(ERR_INVALID_PARAMETER)
+                break
+            }
+            let .Some(scr) = guest_vm_alloc_zero(mut s, size) else {
+                result = .Err(ERR_NOT_ENOUGH_MEMORY)
+                break
+            }
+            let _ = wr_bytes(scr.va, rec.view_of())
+            if emf_find_frame(s, table_va, hdc) is .Some(fi) {
+                s.emf_frames[fi].record_ptr = scr.va
+                s.emf_frames[fi].record_len = size
+            }
+            let rc = (Gdi32BHost.call_guest5(cb, hdc, table_va, scr.va, count, data.cast_unsigned()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if emf_find_frame(s, table_va, hdc) is .Some(fi) {
+                s.emf_frames[fi].record_ptr = 0u64
+                s.emf_frames[fi].record_len = 0u64
+            }
+            guest_vm_free(mut s, scr.va)
+            if rc == 0i32 {
+                result = .Err(0u32)
+                break
+            }
+        } else if emf_play_apply(mut s, table_va, count, hdc, rec.view_of()) is .Err(e) {
+            result = .Err(e)
+            break
+        }
+        if playback_is_cancelled(s, hdc) {
+            result = .Err(ERR_OPERATION_ABORTED)
+            break
+        }
+        off += size
+    }
+    let last = get_last_error()
+    if (try s.emf_frames.pop()) is .Ok(finished) {
+        if saved > 0i32 && !Gdi32BHost.restore_dc(hdc, saved) && result.is_ok() {
+            result = .Err(ERR_INVALID_HANDLE)
+        }
+        for i in 0u64..finished.owned.len() {
+            let _ = Gdi32BHost.delete_object(finished.owned[i])
+        }
+    }
+    guest_vm_free(mut s, table_va)
+    playback_leave(mut s, hdc)
+    set_last_error(last)
+    result
+}
+
+pub fn gdi_enum_enh_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, cb: u64, data: i64, rect: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    emf_complete(emf_enumerate_impl(mut s, hdc, hmf, true, cb, data, rect))
+}
+
+pub fn gdi_play_enh_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, rect: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    emf_complete(emf_enumerate_impl(mut s, hdc, hmf, false, 0u64, 0i64, rect))
+}
+
+pub fn gdi_play_enh_meta_file_record(mut s: Gdi32BState, hdc: u64, handles: u64, record: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if hdc == 0u64 { return emf_complete(.Err(ERR_INVALID_HANDLE)) }
+    if playback_enter(mut s, hdc) is .Err(e) { return emf_complete(.Err(e)) }
+    let cnt = count.to_u64()
+    if count > 65535u32 || (cnt != 0u64 && !span_ok(handles, cnt * 8u64)) {
+        playback_leave(mut s, hdc)
+        return emf_complete(.Err(ERR_INVALID_PARAMETER))
+    }
+    if !emf_bounded(s, handles, cnt, hdc, record, 8u64) || !span_ok(record, 8u64) {
+        playback_leave(mut s, hdc)
+        return emf_complete(.Err(ERR_INVALID_PARAMETER))
+    }
+    let size = (rd_u32(record + 4u64) ?? 0u32).to_u64()
+    if size < 8u64 || size > META_MAX_BYTES || (size & 3u64) != 0u64
+        || !emf_bounded(s, handles, cnt, hdc, record, size) || !span_ok(record, size) {
+        playback_leave(mut s, hdc)
+        return emf_complete(.Err(ERR_INVALID_DATA))
+    }
+    let .Some(copy) = rd_bytes(record, size) else {
+        playback_leave(mut s, hdc)
+        return emf_complete(.Err(ERR_NOACCESS))
+    }
+    if (sl_u32_le(copy.view_of(), 4u64) ?? 0u32).to_u64() != size {
+        playback_leave(mut s, hdc)
+        return emf_complete(.Err(ERR_INVALID_DATA))
+    }
+    let res = emf_play_apply(mut s, handles, cnt, hdc, copy.view_of())
+    playback_leave(mut s, hdc)
+    emf_complete(res)
+}

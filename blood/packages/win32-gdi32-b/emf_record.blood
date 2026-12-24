@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Recording DCs (`CreateEnhMetaFile`, `CreateMetaFile`, `Close*`, `GdiComment`)
+// and EMF stream/object/text/raster serialization.
+// Ported from crates/win32-rt/src/misc/gdi32/emf/{record.rs,record/objects.rs,record/text.rs}.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/{emfdc,metadc}.c.
+// Copyright 1993, 1994, 1996, 2016 Alexandre Julliard, 1999 Huw D M Davies,
+// 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+priv const EMF_REC_HEADER: u64 = 108u64
+
+pub struct EmfRecorder {
+    pub kind: u32 // 4 = OBJ_METADC (classic), 12 = OBJ_ENHMETADC, 3 = print page
+    pub output_path: str
+    pub device_w: i32
+    pub device_h: i32
+    pub mm_w: i32
+    pub mm_h: i32
+    pub frame: Option<GdiRect>
+    pub bytes: Vec<u8>
+    pub records: u32
+    pub objects: Map<u64, u32>
+    pub colors: Map<u64, u32>
+    pub palette: Vec<u32>
+    pub palette_seen: Set<u32>
+    pub bl: i32
+    pub bt: i32
+    pub br: i32
+    pub bb: i32
+}
+
+pub struct MetaDc {
+    pub recorder: EmfRecorder
+    pub has_printer: bool
+    pub print_queue: str
+    pub graphics_mode: i32
+    pub map_mode: i32
+    pub poly_fill: i32
+    pub rop2: i32
+    pub stretch_blt_mode: i32
+    pub bk_mode: i32
+    pub bk_color: u32
+    pub text_color: u32
+    pub text_align: u32
+    pub arc_direction: i32
+    pub layout: u32
+    pub layout_width: i32
+    pub mapper_flags: u32
+    pub char_extra: i32
+    pub break_extra: i32
+    pub break_rem: i32
+    pub cur_x: i32
+    pub cur_y: i32
+    pub wnd_org_x: i32
+    pub wnd_org_y: i32
+    pub wnd_ext_x: i32
+    pub wnd_ext_y: i32
+    pub vport_org_x: i32
+    pub vport_org_y: i32
+    pub vport_ext_x: i32
+    pub vport_ext_y: i32
+    pub w2v: XForm
+    pub v2w: XForm
+    pub v2w_valid: bool
+    pub world: XForm
+    pub miter_limit: f32
+    pub font_handle: u64
+    pub pen_handle: u64
+    pub brush_handle: u64
+    pub palette_handle: u64
+    pub saved_depth: u32
+    pub lifetime_gen: u64
+}
+
+pub fn emf_recorder_new(
+    dev_w: i32,
+    dev_h: i32,
+    mm_w: i32,
+    mm_h: i32,
+    kind: u32,
+    output_path: str,
+    frame: Option<GdiRect>,
+    description: [u16],
+) -> EmfRecorder {
+    let dw = if dev_w < 1i32 { 1i32 } else { dev_w }
+    let dh = if dev_h < 1i32 { 1i32 } else { dev_h }
+    let mw = if mm_w < 1i32 { 1i32 } else { mm_w }
+    let mh = if mm_h < 1i32 { 1i32 } else { mm_h }
+    let desc_bytes = (description.len() * 2u64 + 3u64) & (3u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    let size = EMF_REC_HEADER + desc_bytes
+    let bytes = vec_zeroed(size)
+    vec_put_u32_le(mut bytes, 0u64, 1u32)
+    vec_put_u32_le(mut bytes, 4u64, size.to_u32())
+    vec_put_u32_le(mut bytes, 40u64, EMF_SIG)
+    vec_put_u32_le(mut bytes, 44u64, 0x10000u32)
+    vec_put_u32_le(mut bytes, 60u64, description.len().to_u32())
+    vec_put_u32_le(mut bytes, 64u64, if description.is_empty() { 0u32 } else { EMF_REC_HEADER.to_u32() })
+    vec_put_u32_le(mut bytes, 72u64, dw.cast_unsigned())
+    vec_put_u32_le(mut bytes, 76u64, dh.cast_unsigned())
+    vec_put_u32_le(mut bytes, 80u64, mw.cast_unsigned())
+    vec_put_u32_le(mut bytes, 84u64, mh.cast_unsigned())
+    vec_put_u32_le(mut bytes, 100u64, std.i32.saturating_mul(mw, 1000i32).cast_unsigned())
+    vec_put_u32_le(mut bytes, 104u64, std.i32.saturating_mul(mh, 1000i32).cast_unsigned())
+    for i in 0u64..description.len() {
+        vec_put_u16_le(mut bytes, EMF_REC_HEADER + i * 2u64, description[i])
+    }
+    EmfRecorder {
+        kind
+        output_path: output_path.clone()
+        device_w: dw
+        device_h: dh
+        mm_w: mw
+        mm_h: mh
+        frame
+        bytes: move bytes
+        records: 1u32
+        objects: Map.new()
+        colors: Map.new()
+        palette: []
+        palette_seen: Set.new()
+        bl: 0i32
+        bt: 0i32
+        br: -1i32
+        bb: -1i32
+    }
+}
+
+priv fn rec_add(mut r: EmfRecorder, kind: u32, fields: [u32], data: [u8]) -> Result<(), u32> {
+    let aligned = (data.len() + 3u64) & (3u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    let size = 8u64 + fields.len() * 4u64 + aligned
+    if size > META_MAX_BYTES - r.bytes.len() { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    vec_push_u32_le(mut r.bytes, kind)
+    vec_push_u32_le(mut r.bytes, size.to_u32())
+    for i in 0u64..fields.len() { vec_push_u32_le(mut r.bytes, fields[i]) }
+    vec_push_slice(mut r.bytes, data)
+    vec_push_zeros(mut r.bytes, aligned - data.len())
+    r.records += 1u32
+    .Ok(())
+}
+
+priv fn rec_include(mut r: EmfRecorder, l: i32, t: i32, ri: i32, b: i32) {
+    if l > ri || t > b { return }
+    if r.bl > r.br || r.bt > r.bb {
+        r.bl = l
+        r.bt = t
+        r.br = ri
+        r.bb = b
+    } else {
+        if l < r.bl { r.bl = l }
+        if t < r.bt { r.bt = t }
+        if ri > r.br { r.br = ri }
+        if b > r.bb { r.bb = b }
+    }
+}
+
+priv fn rec_next_id(r: EmfRecorder) -> Result<u32, u32> {
+    let idx = r.objects.len() + r.colors.len() + 1u64
+    if idx >= 65535u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    .Ok(idx.to_u32())
+}
+
+pub fn recorder_select_object(mut r: EmfRecorder, handle: u64) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let id = if Gdi32BHost.stock_index(handle) is .Some(stock) {
+        stock | 0x8000_0000u32
+    } else if r.objects.lookup(handle) is .Some(existing) {
+        existing
+    } else {
+        let new_id = match rec_next_id(r) {
+            .Ok(v) => v
+            .Err(e) => {
+                set_last_error(e)
+                return false
+            }
+        }
+        let .Some(obj) = Gdi32BHost.dc_object_serialize(handle) else {
+            set_last_error(ERR_NOT_SUPPORTED)
+            return false
+        }
+        let res = match move obj {
+            .Brush { style, color, hatch } => rec_add(mut r, 39u32, [new_id, style, color, hatch], [])
+            .Pen { bytes } => rec_add(mut r, 38u32, [new_id], bytes.view_of())
+            .Font { logfont_w } => {
+                let data = vec_zeroed(320u64)
+                let n = if logfont_w.len() < 92u64 { logfont_w.len() } else { 92u64 }
+                for i in 0u64..n { data[i] = logfont_w[i] }
+                rec_add(mut r, 82u32, [new_id], data.view_of())
+            }
+        }
+        if res is .Err(e) {
+            set_last_error(e)
+            return false
+        }
+        r.objects.insert(handle, new_id)
+        new_id
+    }
+    if rec_add(mut r, 37u32, [id], []) is .Err(e) {
+        set_last_error(e)
+        return false
+    }
+    true
+}
+
+pub fn recorder_select_color(mut r: EmfRecorder, stock: u32, color: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let key = (stock.to_u64() << 32u64) | color.to_u64()
+    let id = if r.colors.lookup(key) is .Some(existing) {
+        existing
+    } else {
+        let new_id = match rec_next_id(r) {
+            .Ok(v) => v
+            .Err(e) => { set_last_error(e)
+                return false }
+        }
+        let res: Result<(), u32> = if stock == DC_BRUSH {
+            rec_add(mut r, 39u32, [new_id, 0u32, color, 0u32], [])
+        } else if stock == DC_PEN {
+            rec_add(mut r, 38u32, [new_id, 0u32, 1u32, 0u32, color], [])
+        } else {
+            .Err(ERR_INVALID_PARAMETER)
+        }
+        if res is .Err(e) {
+            set_last_error(e)
+            return false
+        }
+        r.colors.insert(key, new_id)
+        new_id
+    }
+    if rec_add(mut r, 37u32, [id], []) is .Err(e) {
+        set_last_error(e)
+        return false
+    }
+    true
+}
+
+pub fn recorder_write_raw(
+    mut r: EmfRecorder,
+    kind: u32,
+    fields: [u32],
+    data: [u8],
+    bl: i32,
+    bt: i32,
+    br: i32,
+    bb: i32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if r.kind == 4u32 && (kind == 56u32 || (kind >= 59u32 && kind <= 68u32) || kind == 75u32) {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return false
+    }
+    if rec_add(mut r, kind, fields, data) is .Err(e) {
+        set_last_error(e)
+        return false
+    }
+    rec_include(mut r, bl, bt, br, bb)
+    true
+}
+
+pub fn recorder_attr(mut r: EmfRecorder, kind: u32, fields: [u32]) -> bool needs { port_guest_mem.GuestMemSys } {
+    recorder_write_raw(mut r, kind, fields, [], 0i32, 0i32, -1i32, -1i32)
+}
+
+pub fn recorder_write_text(
+    mut s: Gdi32BState,
+    hdc: u64,
+    dc: DcSnapshot,
+    origin: GdiPoint,
+    flags: u32,
+    rectangle: Option<GdiRect>,
+    units: [u16],
+    positions: [GdiPoint],
+    height: i32,
+    ascent: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(rec_kind) = lookup_recorder_kind(s, hdc) else { return true }
+    let pdy = 0x2000u32
+    if positions.len() != units.len() + 1u64 || (rec_kind == 4u32 && (flags & (pdy | 0x10u32)) != 0u32) {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return false
+    }
+    let recording_path = dc_is_recording_path(s, hdc)
+    let bl = std.i32.MAX
+    let bt = std.i32.MAX
+    let br = std.i32.MIN
+    let bb = std.i32.MIN
+    if !recording_path {
+        if positions.len() > 1u64 {
+            let total = positions[positions.len() - 1u64]
+            let frac = match dc.text_align & 6u32 {
+                2u32 => 1i32
+                6u32 => 2i32
+                _ => 0i32
+            }
+            let ox = if (dc.text_align & 1u32) != 0u32 { dc.cur_x } else { origin.x }
+            let oy = if (dc.text_align & 1u32) != 0u32 { dc.cur_y } else { origin.y }
+            if frac != 0i32 {
+                ox = std.i32.saturating_sub(ox, total.x / frac)
+                oy = std.i32.saturating_sub(oy, total.y / frac)
+            }
+            let voff = match dc.text_align & 24u32 {
+                8u32 => height
+                24u32 => ascent
+                _ => 0i32
+            }
+            oy = std.i32.saturating_sub(oy, voff)
+            for i in 0u64..positions.len() {
+                let px = std.i32.saturating_add(ox, positions[i].x)
+                let py = std.i32.saturating_add(oy, positions[i].y)
+                let p0 = dc.device_point(GdiPoint { x: px, y: py })
+                let p1 = dc.device_point(GdiPoint { x: px, y: std.i32.saturating_add(py, height) })
+                if p0.x < bl { bl = p0.x }
+                if p0.y < bt { bt = p0.y }
+                if p0.x > br { br = p0.x }
+                if p0.y > bb { bb = p0.y }
+                if p1.x < bl { bl = p1.x }
+                if p1.y < bt { bt = p1.y }
+                if p1.x > br { br = p1.x }
+                if p1.y > bb { bb = p1.y }
+            }
+        }
+        if rectangle is .Some(rect) {
+            let a = dc.device_edge(GdiPoint { x: rect.left, y: rect.top })
+            let b = dc.device_edge(GdiPoint { x: rect.right, y: rect.bottom })
+            let rl = if a.x < b.x { a.x } else { b.x }
+            let rt = if a.y < b.y { a.y } else { b.y }
+            let rr = std.i32.saturating_sub(if a.x > b.x { a.x } else { b.x }, 1i32)
+            let rb = std.i32.saturating_sub(if a.y > b.y { a.y } else { b.y }, 1i32)
+            if (flags & 4u32) != 0u32 {
+                if rl > bl { bl = rl }
+                if rt > bt { bt = rt }
+                if rr < br { br = rr }
+                if rb < bb { bb = rb }
+            }
+            if (flags & 2u32) != 0u32 {
+                if rl < bl { bl = rl }
+                if rt < bt { bt = rt }
+                if rr > br { br = rr }
+                if rb > bb { bb = rb }
+            }
+        }
+    }
+    if recording_path || bl > br || bt > bb {
+        bl = 0i32
+        bt = 0i32
+        br = -1i32
+        bb = -1i32
+    }
+    let aligned_units = (units.len() * 2u64 + 3u64) & (3u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    let data: Vec<u8> = Vec.with_capacity(aligned_units + units.len() * 8u64)
+    for i in 0u64..units.len() { vec_push_u16_le(mut data, units[i]) }
+    vec_push_zeros(mut data, aligned_units - units.len() * 2u64)
+    for i in 0u64..units.len() {
+        vec_push_i32_le(mut data, std.i32.saturating_sub(positions[i + 1u64].x, positions[i].x))
+        if (flags & pdy) != 0u32 {
+            vec_push_i32_le(mut data, std.i32.saturating_sub(positions[i + 1u64].y, positions[i].y))
+        }
+    }
+    let sx_bits = if dc.graphics_mode == GM_COMPATIBLE && dc.wnd_ext_x != 0i32 && dc.dev_w != 0i32 {
+        (100.0 * dc.mm_w.to_f64() / dc.dev_w.to_f64() * dc.vport_ext_x.to_f64() / dc.wnd_ext_x.to_f64()).to_f32().to_bits()
+    } else {
+        0u32
+    }
+    let sy_bits = if dc.graphics_mode == GM_COMPATIBLE && dc.wnd_ext_y != 0i32 && dc.dev_h != 0i32 {
+        (100.0 * dc.mm_h.to_f64() / dc.dev_h.to_f64() * dc.vport_ext_y.to_f64() / dc.wnd_ext_y.to_f64()).to_f32().to_bits()
+    } else {
+        0u32
+    }
+    let (rl, rt, rr, rb) = match rectangle {
+        .Some(rect) => (rect.left, rect.top, rect.right, rect.bottom)
+        .None => (0i32, 0i32, -1i32, -1i32)
+    }
+    let eff_flags = if rectangle.is_some() { flags } else { flags & (6u32 ^ 0xFFFF_FFFFu32) }
+    let fields = [
+        bl.cast_unsigned(), bt.cast_unsigned(), br.cast_unsigned(), bb.cast_unsigned(),
+        dc.graphics_mode.cast_unsigned(), sx_bits, sy_bits,
+        origin.x.cast_unsigned(), origin.y.cast_unsigned(),
+        units.len().to_u32(), 76u32, eff_flags,
+        rl.cast_unsigned(), rt.cast_unsigned(), rr.cast_unsigned(), rb.cast_unsigned(),
+        (76u64 + aligned_units).to_u32(),
+    ]
+    s.record_emf_write(hdc, 84u32, fields, data.view_of(), bl, bt, br, bb)
+}
+
+pub fn emf_recorder_finish(mut r: EmfRecorder) -> Result<Vec<u8>, u32> needs { Gdi32BHost } {
+    if r.bytes.is_empty() { return .Err(ERR_INVALID_HANDLE) }
+    let entries = r.palette.len()
+    let eof: Vec<u32> = Vec.with_capacity(entries + 3u64)
+    eof.push(entries.to_u32())
+    eof.push(16u32)
+    for i in 0u64..entries { eof.push(r.palette[i]) }
+    eof.push((20u64 + 4u64 * entries).to_u32())
+    if rec_add(mut r, 14u32, eof.view_of(), []) is .Err(e) { return .Err(e) }
+    let bytes = std.mem.take(mut r.bytes)
+    let len = bytes.len()
+    vec_put_u32_le(mut bytes, 48u64, len.to_u32())
+    vec_put_u32_le(mut bytes, 52u64, r.records)
+    vec_put_u32_le(mut bytes, 56u64, (r.objects.len() + r.colors.len() + 1u64).to_u32())
+    vec_put_u32_le(mut bytes, 68u64, entries.to_u32())
+    let bcoords = [r.bl, r.bt, r.br, r.bb]
+    for i in 0u64..4u64 {
+        let c = bcoords[i]
+        let frame_v = match r.frame {
+            .Some(fr) => {
+                if i == 0u64 { fr.left } else if i == 1u64 { fr.top } else if i == 2u64 { fr.right } else { fr.bottom }
+            }
+            .None => {
+                let mm = if (i & 1u64) == 0u64 { r.mm_w } else { r.mm_h }
+                let dev = if (i & 1u64) == 0u64 { r.device_w } else { r.device_h }
+                let u = c.to_i64() * mm.to_i64() * 100i64 / dev.to_i64()
+                i64_clamp_i32(u)
+            }
+        }
+        vec_put_u32_le(mut bytes, 8u64 + i * 4u64, c.cast_unsigned())
+        vec_put_u32_le(mut bytes, 24u64 + i * 4u64, frame_v.cast_unsigned())
+    }
+    if r.kind == 4u32 {
+        return emf_to_wmf_serialize(bytes.view_of(), false, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32)
+    }
+    .Ok(move bytes)
+}
+
+priv fn create_meta_dc_impl(
+    mut s: Gdi32BState,
+    reference: u64,
+    filename: u64,
+    rect: u64,
+    desc: u64,
+    ansi: bool,
+    kind: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let dev_w = 1920i32
+    let dev_h = 1080i32
+    let mm_w = 508i32
+    let mm_h = 286i32
+    let has_printer = false
+    let print_queue = ""
+    if reference != 0u64 {
+        let .Some(src) = lookup_dc_snapshot(s, reference) else { return emf_fail(ERR_INVALID_HANDLE) }
+        dev_w = src.dev_w
+        dev_h = src.dev_h
+        mm_w = src.mm_w
+        mm_h = src.mm_h
+        has_printer = src.has_printer
+        print_queue = src.print_queue.clone()
+    }
+    let frame: Option<GdiRect> = if rect == 0u64 {
+        .None
+    } else {
+        let .Some(fr) = rd_rect(rect) else { return emf_fail(ERR_NOACCESS) }
+        .Some(fr)
+    }
+    let description: Vec<u16> = if desc == 0u64 {
+        []
+    } else {
+        let .Some(d) = terminated_wide(desc, ansi, 2u64) else { return emf_fail(ERR_INVALID_PARAMETER) }
+        let out = move d
+        out.push(0u16)
+        move out
+    }
+    let out_path = if filename == 0u64 {
+        ""
+    } else {
+        let .Some(p) = read_terminated_path(filename, ansi) else { return emf_fail(ERR_INVALID_PARAMETER) }
+        let err = Gdi32BHost.fs_write_file(p, [], false)
+        if err != 0u32 { return emf_fail(err) }
+        move p
+    }
+    let rec = emf_recorder_new(dev_w, dev_h, mm_w, mm_h, kind, out_path, frame, description.view_of())
+    let tag = if kind == 4u32 { HMETADC_TAG } else { HENHMETADC_TAG }
+    let h = alloc_tagged_handle(mut s, tag)
+    let gen = s.next_id
+    s.meta_dcs.insert(h, MetaDc {
+        recorder: move rec
+        has_printer
+        print_queue: move print_queue
+        graphics_mode: GM_COMPATIBLE
+        map_mode: MM_TEXT
+        poly_fill: 1i32
+        rop2: 13i32
+        stretch_blt_mode: 1i32
+        bk_mode: 2i32
+        bk_color: 0x00FF_FFFFu32
+        text_color: 0u32
+        text_align: 0u32
+        arc_direction: 1i32
+        layout: 0u32
+        layout_width: 0i32
+        mapper_flags: 0u32
+        char_extra: 0i32
+        break_extra: 0i32
+        break_rem: 0i32
+        cur_x: 0i32
+        cur_y: 0i32
+        wnd_org_x: 0i32
+        wnd_org_y: 0i32
+        wnd_ext_x: 1i32
+        wnd_ext_y: 1i32
+        vport_org_x: 0i32
+        vport_org_y: 0i32
+        vport_ext_x: 1i32
+        vport_ext_y: 1i32
+        w2v: XForm.identity()
+        v2w: XForm.identity()
+        v2w_valid: true
+        world: XForm.identity()
+        miter_limit: 10.0f32
+        font_handle: 0u64
+        pen_handle: 0u64
+        brush_handle: 0u64
+        palette_handle: 0u64
+        saved_depth: 0u32
+        lifetime_gen: gen
+    })
+    h
+}
+
+priv fn close_meta_dc_impl(mut s: Gdi32BState, hdc: u64, kind: u32) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(mdc) = s.meta_dcs.remove(hdc) else { return emf_fail(ERR_INVALID_HANDLE) }
+    if mdc.recorder.kind != kind {
+        s.meta_dcs.insert(hdc, move mdc)
+        return emf_fail(ERR_INVALID_HANDLE)
+    }
+    let m = move mdc
+    let _ = s.paths.remove(hdc)
+    let _ = s.paths_saved.remove(hdc)
+    let _ = s.dc_icm.remove(hdc)
+    let _ = s.dc_icm_saved.remove(hdc)
+    if m.saved_depth != 0u32 {
+        let neg = std.u32.wrapping_sub(0u32, m.saved_depth)
+        if !recorder_attr(mut m.recorder, 34u32, [neg]) { return 0u64 }
+    }
+    let out_path = m.recorder.output_path.clone()
+    let bytes = match emf_recorder_finish(mut m.recorder) {
+        .Ok(b) => move b
+        .Err(e) => return emf_fail(e)
+    }
+    if !out_path.is_empty() {
+        let err = Gdi32BHost.fs_write_file(out_path, bytes.view_of(), false)
+        if err != 0u32 { return emf_fail(err) }
+    }
+    if kind == 4u32 {
+        wmf_create_validated(mut s, move bytes)
+    } else {
+        emf_create_validated(mut s, move bytes)
+    }
+}
+
+pub fn gdi_create_enh_meta_file_w(mut s: Gdi32BState, reference: u64, filename: u64, rect: u64, desc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_meta_dc_impl(mut s, reference, filename, rect, desc, false, OBJ_ENHMETADC)
+}
+
+pub fn gdi_create_enh_meta_file_a(mut s: Gdi32BState, reference: u64, filename: u64, rect: u64, desc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_meta_dc_impl(mut s, reference, filename, rect, desc, true, OBJ_ENHMETADC)
+}
+
+pub fn gdi_create_meta_file_w(mut s: Gdi32BState, filename: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_meta_dc_impl(mut s, 0u64, filename, 0u64, 0u64, false, OBJ_METADC)
+}
+
+pub fn gdi_create_meta_file_a(mut s: Gdi32BState, filename: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_meta_dc_impl(mut s, 0u64, filename, 0u64, 0u64, true, OBJ_METADC)
+}
+
+pub fn gdi_close_enh_meta_file(mut s: Gdi32BState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    close_meta_dc_impl(mut s, hdc, OBJ_ENHMETADC)
+}
+
+pub fn gdi_close_meta_file(mut s: Gdi32BState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    close_meta_dc_impl(mut s, hdc, OBJ_METADC)
+}
+
+pub fn gdi_comment(mut s: Gdi32BState, hdc: u64, bytes: u32, buffer: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let size = bytes.to_u64()
+    if size > META_MAX_BYTES {
+        let _ = emf_fail(ERR_NOT_ENOUGH_MEMORY)
+        return 0i32
+    }
+    let data = if size == 0u64 {
+        []
+    } else {
+        let .Some(raw) = rd_bytes(buffer, size) else {
+            let _ = emf_fail(ERR_NOACCESS)
+            return 0i32
+        }
+        move raw
+    }
+    let .Some(rk) = lookup_recorder_kind(s, hdc) else { return 0i32 }
+    if rk == 4u32 { return 0i32 }
+    if s.record_emf_write(hdc, 70u32, [bytes], data.view_of(), 0i32, 0i32, -1i32, -1i32) { 1i32 } else { 0i32 }
+}

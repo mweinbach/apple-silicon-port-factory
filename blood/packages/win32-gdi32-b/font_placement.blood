@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Bidirectional layout and `GetCharacterPlacementA`/`GetCharacterPlacementW`.
+// Ported from crates/win32-rt/src/misc/gdi32/font_extensions.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/text.c and dlls/win32u/font.c.
+// Copyright 1993 Alexandre Julliard, 1997 Alex Korobka,
+// 2002,2003 Shachar Shemesh, 2007 Maarten Lankhorst,
+// 2010 CodeWeavers, Aric Stewart, 2001 Huw D M Davies and
+// 2006 Dmitry Timoshkov for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+// ---------------------------------------------------------------------------
+// Bidirectional layout and `GetCharacterPlacement`
+// ---------------------------------------------------------------------------
+
+priv const GCP_DBCS: u32 = 1u32
+priv const GCP_REORDER: u32 = 2u32
+priv const GCP_USEKERNING: u32 = 8u32
+priv const GCP_GLYPHSHAPE: u32 = 0x10u32
+priv const GCP_LIGATE: u32 = 0x20u32
+priv const GCP_DIACRITIC: u32 = 0x100u32
+priv const GCP_JUSTIFY: u32 = 0x10000u32
+priv const GCP_CLASSIN: u32 = 0x80000u32
+priv const GCP_MAXEXTENT: u32 = 0x100000u32
+priv const GCP_DISPLAYZWG: u32 = 0x400000u32
+priv const GCP_SYMSWAPOFF: u32 = 0x800000u32
+priv const GCP_NUMERICOVERRIDE: u32 = 0x1000000u32
+priv const GCP_NEUTRALOVERRIDE: u32 = 0x2000000u32
+priv const GCP_NUMERICSLATIN: u32 = 0x4000000u32
+priv const GCP_NUMERICSLOCAL: u32 = 0x8000000u32
+priv const GCP_SUPPORTED: u32 = GCP_DBCS | GCP_REORDER | GCP_USEKERNING | GCP_GLYPHSHAPE | GCP_LIGATE | GCP_DIACRITIC | GCP_JUSTIFY | GCP_CLASSIN | GCP_MAXEXTENT | GCP_DISPLAYZWG | GCP_SYMSWAPOFF | GCP_NUMERICOVERRIDE | GCP_NEUTRALOVERRIDE | GCP_NUMERICSLATIN | GCP_NUMERICSLOCAL
+
+@derive(Copy, Default, Eq, Show)
+pub struct BidiOrderOpts {
+    pub reorder: bool = false
+    pub paragraph_rtl: bool = false
+}
+
+pub fn font_visual_order(units: [u16], opts: BidiOrderOpts) -> Option<Vec<BidiItem>> needs { Gdi32BHost } {
+    if !opts.reorder || units.is_empty() {
+        let out: Vec<BidiItem> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() {
+            out.push(BidiItem { logical_index: i, rtl: false })
+        }
+        return .Some(move out)
+    }
+    let .Some(items) = Gdi32BHost.icu_bidi_visual_order(units, opts.paragraph_rtl) else { return .None }
+    if items.len() != units.len() { return .None }
+    for i in 0u64..items.len() {
+        if items[i].logical_index >= units.len() { return .None }
+    }
+    .Some(move items)
+}
+
+priv fn placement_class(unit: u16, rtl: bool) -> u8 needs { Gdi32BHost } {
+    match Gdi32BHost.icu_char_direction(unit) {
+        1i32 => 2u8
+        13i32 => 3u8
+        5i32 => 5u8
+        2i32 => 6u8
+        0i32 => 1u8
+        _ => if rtl { 2u8 } else { 1u8 }
+    }
+}
+
+priv fn placement_order(units: [u16], preset: [u8], flags: u32, rtl: bool) -> Option<Vec<BidiItem>> needs { Gdi32BHost } {
+    if (flags & GCP_REORDER) == 0u32 {
+        return font_visual_order(units, BidiOrderOpts { reorder: false, paragraph_rtl: rtl })
+    }
+    let boundary: u8 = if !preset.is_empty() { preset[0u64] } else { 0u8 }
+    let proxy: Vec<u16> = Vec.with_capacity(units.len() + 2u64)
+    if (boundary & 0xC0u8) != 0u8 {
+        proxy.push(if (boundary & 0x40u8) != 0u8 { 0x05D0u16 } else { 0x0041u16 })
+    }
+    let start = proxy.len()
+    let dir_ch: u16 = if rtl { 0x05D0u16 } else { 0x0041u16 }
+    for i in 0u64..units.len() {
+        let unit = units[i]
+        let forced = (if i < preset.len() { preset[i] } else { 0u8 }) & 15u8
+        let c: u16 = match forced {
+            1u8 => 0x0041u16
+            2u8 => 0x05D0u16
+            3u8 => 0x0628u16
+            4u8 => 0x0021u16
+            5u8 => 0x0661u16
+            6u8 => 0x0031u16
+            7u8 => 0x0024u16
+            8u8 => 0x002Bu16
+            9u8 => 0x002Cu16
+            _ => {
+                let d = Gdi32BHost.icu_char_direction(unit)
+                if (d == 2i32 || d == 5i32) && (flags & GCP_NUMERICOVERRIDE) != 0u32 {
+                    dir_ch
+                } else if (d == 3i32 || d == 4i32 || (d >= 6i32 && d <= 10i32)) && (flags & GCP_NEUTRALOVERRIDE) != 0u32 {
+                    dir_ch
+                } else {
+                    unit
+                }
+            }
+        }
+        proxy.push(if is_surrogate(unit) { unit } else { c })
+    }
+    if (boundary & 0x30u8) != 0u8 {
+        proxy.push(if (boundary & 0x10u8) != 0u8 { 0x05D0u16 } else { 0x0041u16 })
+    }
+    if proxy.len() > std.i32.MAX.to_u64() { return .None }
+    let .Some(raw) = font_visual_order(proxy.view_of(), BidiOrderOpts { reorder: true, paragraph_rtl: rtl }) else { return .None }
+    let out: Vec<BidiItem> = Vec.with_capacity(units.len())
+    let end = start + units.len()
+    for i in 0u64..raw.len() {
+        let it = raw[i]
+        if it.logical_index >= start && it.logical_index < end {
+            out.push(BidiItem { logical_index: it.logical_index - start, rtl: it.rtl })
+        }
+    }
+    .Some(move out)
+}
+
+priv fn map_digits(mut units: Vec<u16>, charset: u8, flags: u32) {
+    if (flags & (GCP_NUMERICSLATIN | GCP_NUMERICSLOCAL)) == 0u32 { return }
+    let has_thai = false
+    let has_ext_ar = false
+    let has_ar = false
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u >= 0x0E00u16 && u <= 0x0E7Fu16 { has_thai = true }
+        if u >= 0x06F0u16 && u <= 0x06F9u16 { has_ext_ar = true }
+        if u >= 0x0600u16 && u <= 0x06FFu16 { has_ar = true }
+    }
+    let base: u16 = if (flags & GCP_NUMERICSLATIN) != 0u32 {
+        0x0030u16
+    } else if charset == 222u8 || has_thai {
+        0x0E50u16
+    } else if has_ext_ar {
+        0x06F0u16
+    } else if charset == 178u8 || has_ar {
+        0x0660u16
+    } else {
+        return
+    }
+    for i in 0u64..units.len() {
+        let ch = units[i]
+        if ch >= 0x0030u16 && ch <= 0x0039u16 {
+            units[i] = base + (ch - 0x0030u16)
+        } else if ch >= 0x0660u16 && ch <= 0x0669u16 {
+            units[i] = base + (ch - 0x0660u16)
+        } else if ch >= 0x06F0u16 && ch <= 0x06F9u16 {
+            units[i] = base + (ch - 0x06F0u16)
+        } else if ch >= 0x0E50u16 && ch <= 0x0E59u16 {
+            units[i] = base + (ch - 0x0E50u16)
+        }
+    }
+}
+
+priv struct PlacementClusters {
+    pub bound_char: Vec<u64>
+    pub bound_glyph: Vec<u64>
+    pub owner: Vec<u64>
+}
+
+priv fn placement_clusters_new(indices: [u64], glyphs: u64) -> Option<PlacementClusters> {
+    if indices.is_empty() != (glyphs == 0u64) { return .None }
+    if !indices.is_empty() {
+        if indices[0u64] != 0u64 || indices[indices.len() - 1u64] >= glyphs { return .None }
+        for i in 1u64..indices.len() {
+            if indices[i] < indices[i - 1u64] { return .None }
+        }
+    }
+    let bc: Vec<u64> = []
+    let bg: Vec<u64> = []
+    let owner: Vec<u64> = Vec.filled(glyphs, 0u64)
+    let filled: u64 = 0u64
+    for i in 0u64..indices.len() {
+        let g = indices[i]
+        if i == 0u64 || indices[i - 1u64] != g {
+            let cur_owner = if bc.is_empty() { 0u64 } else { bc.len() - 1u64 }
+            for k in filled..g { owner[k] = cur_owner }
+            filled = g
+            bc.push(i)
+            bg.push(g)
+        }
+    }
+    let last_owner = if bc.is_empty() { 0u64 } else { bc.len() - 1u64 }
+    for k in filled..glyphs { owner[k] = last_owner }
+    bc.push(indices.len())
+    bg.push(glyphs)
+    .Some(PlacementClusters { bound_char: move bc, bound_glyph: move bg, owner: move owner })
+}
+
+priv fn placement_clusters_fit(c: PlacementClusters, fitted: u64, capacity: u64) -> (u64, u64) {
+    let end: u64 = 0u64
+    while end <= fitted && c.bound_char[end] <= capacity && c.bound_glyph[end] <= capacity {
+        end += 1u64
+    }
+    let idx = if end > 0u64 { end - 1u64 } else { 0u64 }
+    (c.bound_char[idx], c.bound_glyph[idx])
+}
+
+priv fn character_placement_impl(
+    s: Gdi32BState,
+    hdc: u64,
+    input: u64,
+    count: i32,
+    max_extent: i32,
+    result: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if count == 0i32 { return 0u32 }
+    if count < 0i32 {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    let c = count.to_u64()
+    let .Some(in_bytes) = checked_mul64(c, if wide { 2u64 } else { 1u64 }) else {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if !guest_buf_ok(input, in_bytes) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if result != 0u64 {
+        if !span_ok(result, 64u64) {
+            let _ = font_bad_param()
+            return 0u32
+        }
+        let .Some(sz) = rd_u32(result) else {
+            let _ = font_bad_param()
+            return 0u32
+        }
+        if sz != 64u32 {
+            let _ = font_bad_param()
+            return 0u32
+        }
+    }
+    if ((flags & GCP_JUSTIFY) != 0u32 && (flags & GCP_MAXEXTENT) == 0u32)
+        || ((flags & (GCP_NUMERICSLATIN | GCP_NUMERICSLOCAL)) == (GCP_NUMERICSLATIN | GCP_NUMERICSLOCAL)) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if (flags & GCP_SUPPORTED) != flags {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let .Some(lay) = selected_layout(s, hdc) else { return 0u32 }
+    let font = move lay.font
+    let extra = lay.extra
+    let spacing = lay.spacing
+    let paragraph_rtl = (lay.dc.text_align & 0x100u32) != 0u32
+    let cp = font_code_page(font.charset)
+    let units: Vec<u16> = if wide {
+        let u: Vec<u16> = Vec.with_capacity(c)
+        for i in 0u64..c {
+            let .Some(v) = rd_u16(input + i * 2u64) else {
+                let _ = font_bad_param()
+                return 0u32
+            }
+            u.push(v)
+        }
+        move u
+    } else {
+        let .Some(raw) = rd_bytes(input, c) else {
+            let _ = font_bad_param()
+            return 0u32
+        }
+        match font_decode_text(cp, raw.view_of()) {
+            .Ok(u) => move u
+            .Err(e) => {
+                set_last_error(e)
+                return 0u32
+            }
+        }
+    }
+    if units.is_empty() || units.len() > std.i32.MAX.to_u64() { return 0u32 }
+    let r_output = 0u64
+    let r_order = 0u64
+    let r_dx = 0u64
+    let r_caret = 0u64
+    let r_classes = 0u64
+    let r_glyphs = 0u64
+    let r_count = 0u64
+    let preset: Vec<u8> = []
+    let links = 0u16
+    if result != 0u64 {
+        r_output = rd_u64(result + 8u64) ?? 0u64
+        r_order = rd_u64(result + 16u64) ?? 0u64
+        r_dx = rd_u64(result + 24u64) ?? 0u64
+        r_caret = rd_u64(result + 32u64) ?? 0u64
+        r_classes = rd_u64(result + 40u64) ?? 0u64
+        r_glyphs = rd_u64(result + 48u64) ?? 0u64
+        r_count = (rd_u32(result + 56u64) ?? 0u32).to_u64()
+        if (flags & GCP_CLASSIN) != 0u32 && r_classes != 0u64 {
+            let plen = if units.len() < r_count { units.len() } else { r_count }
+            if !guest_buf_ok(r_classes, plen) {
+                let _ = font_bad_param()
+                return 0u32
+            }
+            for i in 0u64..plen {
+                let .Some(cl) = rd_u8(r_classes + i) else {
+                    let _ = font_bad_param()
+                    return 0u32
+                }
+                if (cl & 15u8) > 9u8 || (i > 0u64 && (cl & 0xF0u8) != 0u8) || (cl & 0xC0u8) == 0xC0u8 || (cl & 0x30u8) == 0x30u8 {
+                    let _ = font_bad_param()
+                    return 0u32
+                }
+                preset.push(cl)
+            }
+        }
+        if (flags & (GCP_GLYPHSHAPE | GCP_LIGATE)) != 0u32 && r_glyphs != 0u64 && r_count != 0u64 {
+            let .Some(lk) = rd_u16(r_glyphs) else {
+                let _ = font_bad_param()
+                return 0u32
+            }
+            links = lk
+        }
+    }
+    map_digits(mut units, font.charset, flags)
+    let .Some(order_init) = placement_order(units.view_of(), preset.view_of(), flags, paragraph_rtl) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let order = move order_init
+    if (flags & GCP_SYMSWAPOFF) == 0u32 {
+        for i in 0u64..order.len() {
+            if order[i].rtl {
+                let li = order[i].logical_index
+                units[li] = Gdi32BHost.icu_char_mirror(units[li])
+            }
+        }
+    }
+    let codes = units.clone()
+    if (flags & GCP_GLYPHSHAPE) != 0u32 {
+        let lb = (links & 0x8000u16) != 0u16
+        let la = (links & 0x4000u16) != 0u16
+        for i in 0u64..codes.len() {
+            codes[i] = Gdi32BHost.usp10_arabic_shape(units.view_of(), i, codes[i], lb, la)
+        }
+    }
+    let .Some(init_glyphs) = font_glyphs(font, codes.view_of()) else { return 0u32 }
+    let pairs: Map<u32, i32> = Map.new()
+    if (flags & GCP_USEKERNING) != 0u32 {
+        let .Some(face) = Gdi32BHost.font_open_face(font) else { return 0u32 }
+        let kp_opt = font_kerning_pairs(face, .None)
+        Gdi32BHost.font_close_face(face)
+        if kp_opt is .Some(kps) {
+            for i in 0u64..kps.len() {
+                let key = (kps[i].first.to_u32() << 16u32) | kps[i].second.to_u32()
+                if !pairs.contains(key) { pairs.insert(key, kps[i].amount) }
+            }
+        }
+    }
+    let ligate: Option<u16> = if (flags & GCP_LIGATE) != 0u32 { .Some(links & 0x3FFFu16) } else { .None }
+    let gpos = (flags & GCP_USEKERNING) != 0u32 && pairs.len() == 0u64
+    let height = font_height(font)
+    let .Some(pl) = Gdi32BHost.usp10_placement_layout(hdc, height, units.view_of(), init_glyphs.view_of(), ligate, gpos) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let glyphs = move pl.glyphs
+    let indices = move pl.indices
+    let kern = move pl.kern
+    let marks = move pl.marks
+    if kern.len() != glyphs.len() || marks.len() != glyphs.len() {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    let .Some(clusters) = placement_clusters_new(indices.view_of(), glyphs.len()) else {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    let n_clusters = clusters.bound_char.len() - 1u64
+    let hidden: Vec<bool> = Vec.with_capacity(n_clusters)
+    let show_zwg = (flags & GCP_DISPLAYZWG) != 0u32
+    for ci in 0u64..n_clusters {
+        let ui = clusters.bound_char[ci]
+        let gi = clusters.bound_glyph[ci]
+        let is_hid = !show_zwg && !marks[gi] && Gdi32BHost.usp10_is_zero_width(units[ui])
+        hidden.push(is_hid)
+    }
+    let .Some(face) = Gdi32BHost.font_open_face(font) else { return 0u32 }
+    let advances: Vec<i32> = Vec.with_capacity(glyphs.len())
+    for _ in 0u64..glyphs.len() { advances.push(0i32) }
+    let adv_ok = true
+    let start: u64 = 0u64
+    let chunk: Vec<u16> = Vec.with_capacity(1024u64)
+    let keep_diac = (flags & GCP_DIACRITIC) != 0u32
+    while start < glyphs.len() {
+        let rem = glyphs.len() - start
+        let n = if rem < 1024u64 { rem } else { 1024u64 }
+        chunk.clear()
+        for i in 0u64..n { chunk.push(glyphs[start + i]) }
+        match Gdi32BHost.font_face_metrics(face, chunk.view_of()) {
+            .Some(ms) => {
+                if ms.len() != n {
+                    adv_ok = false
+                    break
+                }
+                for i in 0u64..n {
+                    let g = start + i
+                    let ow = clusters.owner[g]
+                    if hidden[ow] || (marks[g] && !keep_diac) { continue }
+                    let src_u = clusters.bound_char[ow]
+                    let first_g = clusters.bound_glyph[ow]
+                    let adj = if units[src_u] == 32u16 && g == first_g { break_spacing_advance(mut spacing) } else { 0i32 }
+                    let w = f64_round_i32(std.f64.from_bits(ms[i].adv_x_bits))
+                    advances[g] = std.i32.saturating_add(std.i32.saturating_add(w, extra), adj)
+                }
+            }
+            .None => {
+                adv_ok = false
+                break
+            }
+        }
+        start += n
+    }
+    Gdi32BHost.font_close_face(face)
+    if !adv_ok { return 0u32 }
+    for g in 0u64..kern.len() {
+        if hidden[clusters.owner[g]] || (g + 1u64 < glyphs.len() && hidden[clusters.owner[g + 1u64]]) {
+            kern[g] = 0i32
+        }
+    }
+    for ci in 1u64..clusters.bound_char.len() {
+        let unit = clusters.bound_char[ci]
+        let first = clusters.bound_glyph[ci]
+        if first < glyphs.len() && first > 0u64 && !hidden[clusters.owner[first]] && !hidden[clusters.owner[first - 1u64]] {
+            let key = (units[unit - 1u64].to_u32() << 16u32) | units[unit].to_u32()
+            if pairs.lookup(key) is .Some(kv) {
+                kern[first - 1u64] = kv
+            }
+        }
+    }
+    let fitted: u64 = 0u64
+    let width = 0i32
+    let use_max = (flags & GCP_MAXEXTENT) != 0u32
+    for ci in 0u64..n_clusters {
+        let first = clusters.bound_glyph[ci]
+        let end = clusters.bound_glyph[ci + 1u64]
+        let next_w = width
+        for g in first..end {
+            let delta = if g == 0u64 { 0i32 } else { kern[g - 1u64] }
+            next_w = std.i32.saturating_add(std.i32.saturating_add(next_w, advances[g]), delta)
+        }
+        if use_max && next_w > max_extent { break }
+        let g0 = if first > 1u64 { first } else { 1u64 }
+        for g in g0..end {
+            advances[g - 1u64] = std.i32.saturating_add(advances[g - 1u64], kern[g - 1u64])
+        }
+        width = next_w
+        fitted += 1u64
+    }
+    let fit = clusters.bound_char[fitted]
+    let visible: u64 = 0u64
+    for ci in 0u64..fitted {
+        if !hidden[ci] { visible += 1u64 }
+    }
+    if (flags & GCP_JUSTIFY) != 0u32 && visible != 0u64 {
+        let spaces: u64 = 0u64
+        for ci in 0u64..fitted {
+            if units[clusters.bound_char[ci]] == 32u16 { spaces += 1u64 }
+        }
+        let slots = if spaces != 0u64 { spaces } else { visible }
+        let diff = max_extent.to_i64() - width.to_i64()
+        let used = 0i64
+        let assigned = 0i64
+        for ci in 0u64..fitted {
+            if !hidden[ci] && (spaces == 0u64 || units[clusters.bound_char[ci]] == 32u16) {
+                used += 1i64
+                let target = diff * used / slots.to_i64()
+                let g = clusters.bound_glyph[ci + 1u64] - 1u64
+                advances[g] = std.i32.saturating_add(advances[g], i64_clamp_i32(target - assigned))
+                assigned = target
+            }
+        }
+        width = max_extent
+    }
+    let extent = (width.cast_unsigned() & 0xFFFFu32) | (height.cast_unsigned() << 16u32)
+    if result == 0u64 { return extent }
+    let (n, ng) = placement_clusters_fit(clusters, fitted, r_count)
+    let written: u64 = 0u64
+    for g in 0u64..ng {
+        if !hidden[clusters.owner[g]] { written += 1u64 }
+    }
+    let order_available = written == ng || r_glyphs == 0u64
+    if n != units.len() {
+        let pref_u: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n { pref_u.push(units[i]) }
+        let .Some(pref_o) = placement_order(pref_u.view_of(), preset.view_of(), flags, paragraph_rtl) else {
+            set_last_error(ERR_NOT_SUPPORTED)
+            return 0u32
+        }
+        order = move pref_o
+    }
+    let visual: Vec<u16> = Vec.with_capacity(order.len())
+    for i in 0u64..order.len() { visual.push(units[order[i].logical_index]) }
+    let out_bytes: Vec<u8> = if !wide && r_output != 0u64 {
+        match font_encode_text(cp, visual.view_of()) {
+            .Ok(bs) => {
+                if bs.len() > c {
+                    let _ = font_bad_param()
+                    return 0u32
+                }
+                move bs
+            }
+            .Err(_) => {
+                let _ = font_bad_param()
+                return 0u32
+            }
+        }
+    } else {
+        []
+    }
+    if r_output != 0u64 && !guest_buf_ok(r_output, if wide { n * 2u64 } else { out_bytes.len() }) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if order_available && r_order != 0u64 && !guest_buf_ok(r_order, n * 4u64) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if r_dx != 0u64 && !guest_buf_ok(r_dx, written * 4u64) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if r_caret != 0u64 && !guest_buf_ok(r_caret, n * 4u64) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if r_classes != 0u64 && !guest_buf_ok(r_classes, n) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if r_glyphs != 0u64 && !guest_buf_ok(r_glyphs, written * 2u64) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if r_output != 0u64 && n != 0u64 {
+        if wide {
+            for i in 0u64..n { let _ = wr_u16(r_output + i * 2u64, visual[i]) }
+        } else {
+            let _ = wr_bytes(r_output, out_bytes.view_of())
+        }
+    }
+    let pen = 0i32
+    let seen_flag: Vec<bool> = Vec.with_capacity(ng)
+    let seen_idx: Vec<u32> = Vec.with_capacity(ng)
+    let seen_caret: Vec<i32> = Vec.with_capacity(ng)
+    for _ in 0u64..ng {
+        seen_flag.push(false)
+        seen_idx.push(0u32)
+        seen_caret.push(0i32)
+    }
+    let next_glyph = 0u32
+    for j in 0u64..order.len() {
+        let i = order[j].logical_index
+        let rtl = order[j].rtl
+        let g = indices[i]
+        let vis_idx = 0u32
+        let caret = 0i32
+        if seen_flag[g] {
+            vis_idx = seen_idx[g]
+            caret = seen_caret[g]
+        } else {
+            let idx0 = next_glyph
+            let ow = clusters.owner[g]
+            if hidden[ow] {
+                vis_idx = idx0
+                caret = pen
+            } else {
+                let end = clusters.bound_glyph[ow + 1u64]
+                let before = pen
+                let span = end - g
+                for step in 0u64..span {
+                    let src = if rtl { end - step - 1u64 } else { g + step }
+                    if r_dx != 0u64 { let _ = wr_i32(r_dx + next_glyph.to_u64() * 4u64, advances[src]) }
+                    if r_glyphs != 0u64 { let _ = wr_u16(r_glyphs + next_glyph.to_u64() * 2u64, glyphs[src]) }
+                    pen = std.i32.saturating_add(pen, advances[src])
+                    next_glyph += 1u32
+                }
+                vis_idx = idx0
+                caret = if rtl { pen } else { before }
+            }
+            seen_flag[g] = true
+            seen_idx[g] = vis_idx
+            seen_caret[g] = caret
+        }
+        if order_available && r_order != 0u64 {
+            let _ = wr_u32(r_order + i * 4u64, if r_glyphs == 0u64 { j.to_u32() } else { vis_idx })
+        }
+        if r_caret != 0u64 {
+            let _ = wr_i32(r_caret + i * 4u64, caret)
+        }
+        if r_classes != 0u64 {
+            let code: u8 = if i < preset.len() { preset[i] } else { 0u8 }
+            let out_c = if (code & 15u8) != 0u8 { code } else { code | placement_class(units[i], rtl) }
+            let _ = wr_u8(r_classes + i, out_c)
+        }
+    }
+    if !order_available {
+        let _ = wr_u64(result + 16u64, 0u64)
+    }
+    let _ = wr_u32(result + 56u64, next_glyph)
+    let _ = wr_u32(result + 60u64, fit.to_u32())
+    extent
+}
+
+pub fn gdi_get_character_placement_w(
+    s: Gdi32BState,
+    hdc: u64,
+    input: u64,
+    count: i32,
+    max_extent: i32,
+    result: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    character_placement_impl(s, hdc, input, count, max_extent, result, flags, true)
+}
+
+pub fn gdi_get_character_placement_a(
+    s: Gdi32BState,
+    hdc: u64,
+    input: u64,
+    count: i32,
+    max_extent: i32,
+    result: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    character_placement_impl(s, hdc, input, count, max_extent, result, flags, false)
+}

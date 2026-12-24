@@ -1,0 +1,955 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Font resource registration, tracking, network font unloading, realization
+// file queries, enumeration filter, and `.FOT` NE container generation/parsing.
+// Ported from crates/win32-rt/src/misc/gdi32/{font_extensions.rs,font_extensions/tracking.rs}.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/text.c and dlls/win32u/{font,freetype}.c.
+// Copyright 1993 Alexandre Julliard, 1997 Alex Korobka,
+// 2002,2003 Shachar Shemesh, 2007 Maarten Lankhorst,
+// 2010 CodeWeavers, Aric Stewart, 2001 Huw D M Davies and
+// 2006 Dmitry Timoshkov for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+pub const FR_PRIVATE: u32 = 0x10u32
+pub const FR_NOT_ENUM: u32 = 0x20u32
+pub const FE_FILTER_TRUETYPE: u32 = 0x0000_0001u32
+pub const FONTDIR_SIZE: u64 = 251u64
+pub const FONTDIR_FACE: u64 = 118u64
+
+@derive(Eq, Show)
+pub struct ResourceFace {
+    pub names_lower: Vec<str>
+    pub italic: bool
+    pub weight: i32
+    pub offset: u32
+}
+
+pub struct FontResource {
+    pub host_token: u64
+    pub bytes: Vec<u8>
+    pub members: Vec<ResourceFace>
+    pub flags: u32
+    pub path: str
+    pub write_time: u64
+}
+
+pub struct FontRealization {
+    pub sequence: u32
+    pub res_token: u64
+    pub face_index: u16
+    pub host_file_id: u64
+    pub path: str
+    pub write_time: u64
+    pub length: u32
+    pub offset: u32
+}
+
+/// Validate SFNT/TTC directory offsets and return the offset of each member face.
+pub fn sfnt_offsets(data: [u8]) -> Option<Vec<u32>> {
+    if data.len() < 4u64 { return .None }
+    let is_ttcf = sl_eq_u32_4(data, 0u64, 116u8, 116u8, 99u8, 102u8)
+    let offsets: Vec<u32> = if is_ttcf {
+        let .Some(members_u) = sl_u32_be(data, 8u64) else { return .None }
+        let members = members_u.to_u64()
+        if members < 1u64 || members > 65536u64 || data.len() < 12u64 + 4u64 * members {
+            return .None
+        }
+        let v: Vec<u32> = Vec.with_capacity(members)
+        for i in 0u64..members {
+            let .Some(o) = sl_u32_be(data, 12u64 + 4u64 * i) else { return .None }
+            v.push(o)
+        }
+        move v
+    } else {
+        [0u32]
+    }
+    let seen: Set<u64> = Set.new()
+    for oi in 0u64..offsets.len() {
+        let start = offsets[oi].to_u64()
+        if !seen.insert(start) { return .None }
+        let ok_sig = sl_eq_u32_4(data, start, 79u8, 84u8, 84u8, 79u8)
+            || sl_eq_u32_4(data, start, 116u8, 114u8, 117u8, 101u8)
+            || sl_eq_u32_4(data, start, 0u8, 1u8, 0u8, 0u8)
+        if !ok_sig { return .None }
+        let .Some(count_u) = sl_u16_be(data, start + 4u64) else { return .None }
+        let count = count_u.to_u64()
+        if count == 0u64 { return .None }
+        let .Some(dir_start) = checked_add64(start, 12u64) else { return .None }
+        let .Some(dir_end) = checked_add64(dir_start, count * 16u64) else { return .None }
+        if dir_end > data.len() { return .None }
+        for ti in 0u64..count {
+            let toff = dir_start + ti * 16u64
+            let .Some(first_u) = sl_u32_be(data, toff + 8u64) else { return .None }
+            let .Some(len_u) = sl_u32_be(data, toff + 12u64) else { return .None }
+            let .Some(tend) = checked_add64(first_u.to_u64(), len_u.to_u64()) else { return .None }
+            if tend > data.len() { return .None }
+        }
+    }
+    .Some(move offsets)
+}
+
+@derive(Eq, Show)
+pub struct FotTarget {
+    pub path: str
+    pub hidden: bool
+}
+
+/// Parse a legacy `.FOT` segment-free NE container and extract its target font path and hidden flag.
+pub fn fot_target(data: [u8]) -> Option<FotTarget> {
+    if data.len() < 64u64 || data[0u64] != 77u8 || data[1u64] != 90u8 { return .None }
+    let .Some(ne_u) = sl_u32_le(data, 0x3Cu64) else { return .None }
+    let ne = ne_u.to_u64()
+    if ne < 64u64 { return .None }
+    let .Some(ne_end2) = checked_add64(ne, 2u64) else { return .None }
+    if ne_end2 > data.len() || data[ne] != 78u8 || data[ne + 1u64] != 69u8 { return .None }
+    let .Some(seg_cnt) = sl_u16_le(data, ne + 0x1Cu64) else { return .None }
+    if seg_cnt != 0u16 { return .None }
+    let .Some(res_off) = sl_u16_le(data, ne + 0x24u64) else { return .None }
+    let .Some(end_off) = sl_u16_le(data, ne + 0x26u64) else { return .None }
+    let .Some(resources) = checked_add64(ne, res_off.to_u64()) else { return .None }
+    let .Some(end) = checked_add64(ne, end_off.to_u64()) else { return .None }
+    let .Some(shift_u) = sl_u16_le(data, resources) else { return .None }
+    let shift = shift_u.to_u64()
+    if shift > 31u64 || resources < ne + 64u64 || end > data.len() { return .None }
+    let cursor = resources + 2u64
+    let name: Option<str> = .None
+    let hidden: Option<bool> = .None
+    while cursor + 2u64 <= end {
+        let .Some(kind) = sl_u16_le(data, cursor) else { return .None }
+        if kind == 0u16 { break }
+        let .Some(count_u) = sl_u16_le(data, cursor + 2u64) else { return .None }
+        let count = count_u.to_u64()
+        let next = cursor + 8u64 + 12u64 * count
+        if count == 0u64 || next > end { return .None }
+        if kind == 0x8007u16 || kind == 0x80CCu16 {
+            let .Some(at_u) = sl_u16_le(data, cursor + 8u64) else { return .None }
+            let .Some(len_u) = sl_u16_le(data, cursor + 10u64) else { return .None }
+            let at = at_u.to_u64() << shift
+            let length = len_u.to_u64() << shift
+            let .Some(eend) = checked_add64(at, length) else { return .None }
+            if eend > data.len() { return .None }
+            if kind == 0x8007u16 {
+                if length <= 70u64 { return .None }
+                hidden = .Some((data[at + 70u64] & 0x80u8) != 0u8)
+            } else {
+                let nul: i64 = -1i64
+                for i in 0u64..length {
+                    if data[at + i] == 0u8 {
+                        nul = i.to_i64()
+                        break
+                    }
+                }
+                if nul <= 0i64 { return .None }
+                let .Some(raw) = sl_copy(data, at, nul.to_u64()) else { return .None }
+                let .Ok(file) = try std.text.from_utf8(raw) else { return .None }
+                if file.is_empty() || file.contains("|") { return .None }
+                name = .Some(move file)
+            }
+        }
+        cursor = next
+    }
+    let .Some(p) = name else { return .None }
+    let .Some(h) = hidden else { return .None }
+    .Some(FotTarget { path: move p, hidden: h })
+}
+
+/// Build a 251-byte packed `FONTDIR` record for a scalable TrueType face.
+pub fn font_directory(data: [u8], hidden: bool) -> Option<(Vec<u8>, u64)> needs { Gdi32BHost } {
+    let .Some(parsed) = Gdi32BHost.font_parse_resource(data) else { return .None }
+    if parsed.members.is_empty() {
+        Gdi32BHost.font_release_resource(parsed.host_token)
+        return .None
+    }
+    let face_opt = Gdi32BHost.font_open_resource_face(parsed.host_token, 0u64, 100.0f64.to_bits())
+    let res: Option<(Vec<u8>, u64)> = match face_opt {
+        .Some(face) => {
+            let tag_glyf = make_tag_be(103u8, 108u8, 121u8, 102u8)
+            let out: Option<(Vec<u8>, u64)> = if Gdi32BHost.font_face_table(face, tag_glyf).is_some() {
+                match font_enum_data_from_face(face, 72i32) {
+                    .Some(ef) => {
+                        if (ef.tm.pitch_and_family & 4u8) == 0u8 {
+                            .None
+                        } else {
+                            let cs = DEFAULT_CHARSET
+                            for i in 0u64..CHARSET_COUNT {
+                                if (ef.signature[4u64] & CHARSETS[i].csb_bit) != 0u32 {
+                                    cs = CHARSETS[i].charset
+                                    break
+                                }
+                            }
+                            let tm = ef.tm
+                            tm.charset = cs
+                            let dir = vec_zeroed(FONTDIR_SIZE)
+                            vec_put_u16_le(mut dir, 0u64, 1u16)
+                            vec_put_u16_le(mut dir, 4u64, 0x200u16)
+                            vec_put_i32_le(mut dir, 6u64, (FONTDIR_FACE + 31u64).to_i32())
+                            let label = "Wine fontdir"
+                            for i in 0u64..label.len() { dir[10u64 + i] = label.byte(i) }
+                            vec_put_u16_le(mut dir, 70u64, if hidden { 0x4083u16 } else { 0x4003u16 })
+                            vec_put_u16_le(mut dir, 72u64, (ef.metrics[1u64] & 0xFFFFu32).to_u16())
+                            vec_put_u16_le(mut dir, 74u64, 72u16)
+                            vec_put_u16_le(mut dir, 76u64, 72u16)
+                            vec_put_u16_le(mut dir, 78u64, (tm.ascent & 0xFFFFi32).to_u16())
+                            vec_put_u16_le(mut dir, 80u64, (tm.internal_leading & 0xFFFFi32).to_u16())
+                            vec_put_u16_le(mut dir, 82u64, (tm.external_leading & 0xFFFFi32).to_u16())
+                            dir[84u64] = tm.italic
+                            dir[85u64] = tm.underlined
+                            dir[86u64] = tm.struck_out
+                            vec_put_u16_le(mut dir, 87u64, (tm.weight & 0xFFFFi32).to_u16())
+                            dir[89u64] = tm.charset
+                            vec_put_u16_le(mut dir, 92u64, (tm.height & 0xFFFFi32).to_u16())
+                            dir[94u64] = tm.pitch_and_family
+                            vec_put_u16_le(mut dir, 95u64, (tm.ave_char_width & 0xFFFFi32).to_u16())
+                            vec_put_u16_le(mut dir, 97u64, (tm.max_char_width & 0xFFFFi32).to_u16())
+                            dir[99u64] = (tm.first_char & 0xFFu16).to_u8()
+                            dir[100u64] = (tm.last_char & 0xFFu16).to_u8()
+                            dir[101u64] = (tm.default_char & 0xFFu16).to_u8()
+                            dir[102u64] = (tm.break_char & 0xFFu16).to_u8()
+                            vec_put_i32_le(mut dir, 109u64, FONTDIR_FACE.to_i32())
+                            let at = FONTDIR_FACE
+                            let ok_n = for ni in 0u64..3u64 {
+                                let nm = if ni == 0u64 { ef.family } else if ni == 1u64 { ef.full_name } else { ef.style }
+                                write_fixed_font_name(mut dir, at, 32u64, nm, false)
+                                let found = for k in at..FONTDIR_SIZE {
+                                    if dir[k] == 0u8 {
+                                        at = k + 1u64
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !found { break false }
+                            } else {
+                                true
+                            }
+                            if ok_n { .Some((move dir, at)) } else { .None }
+                        }
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            Gdi32BHost.font_close_face(face)
+            move out
+        }
+        .None => .None
+    }
+    Gdi32BHost.font_release_resource(parsed.host_token)
+    move res
+}
+
+/// Build a segment-free NE `.FOT` resource container around a 251-byte `FONTDIR`.
+pub fn fot_bytes(filename: str, directory: [u8]) -> Option<Vec<u8>> {
+    if directory.len() != FONTDIR_SIZE { return .None }
+    let last_start: u64 = 0u64
+    for i in 0u64..filename.len() {
+        let b = filename.byte(i)
+        if b == 92u8 || b == 47u8 { last_start = i + 1u64 }
+    }
+    let last_len = filename.len() - last_start
+    let stem_len = last_len
+    for i in 0u64..last_len {
+        if filename.byte(last_start + i) == 46u8 {
+            stem_len = i
+            break
+        }
+    }
+    if stem_len == 0u64 || last_len >= 255u64 || filename.len() >= 65535u64 { return .None }
+    // Second NUL-terminated string in `directory[FONTDIR_FACE..]`.
+    let nul0: i64 = -1i64
+    for i in FONTDIR_FACE..FONTDIR_SIZE {
+        if directory[i] == 0u8 {
+            nul0 = i.to_i64()
+            break
+        }
+    }
+    if nul0 < 0i64 { return .None }
+    let f_start = nul0.to_u64() + 1u64
+    let nul1: i64 = -1i64
+    for i in f_start..FONTDIR_SIZE {
+        if directory[i] == 0u8 {
+            nul1 = i.to_i64()
+            break
+        }
+    }
+    if nul1 < 0i64 { return .None }
+    let face_len = nul1.to_u64() - f_start
+    let nonres_len_body = 8u64 + face_len
+    if nonres_len_body > 255u64 { return .None }
+    let ne: u64 = 128u64
+    let resources = ne + 64u64
+    let resident = resources + 52u64
+    let import = resident + 6u64 + stem_len
+    let entry = import + 2u64 + last_len
+    let nonres_off = entry + 4u64
+    let nonres_len = 4u64 + nonres_len_body
+    let name_start = ((nonres_off + nonres_len + 15u64) / 16u64) * 16u64
+    let name_len = ((filename.len() + 1u64 + 15u64) / 16u64) * 16u64
+    let dir_start = name_start + name_len
+    let dir_len = ((FONTDIR_SIZE + 15u64) / 16u64) * 16u64
+    let out = vec_zeroed(dir_start + dir_len)
+    out[0u64] = 77u8
+    out[1u64] = 90u8
+    vec_put_i32_le(mut out, 0x3Cu64, ne.to_i32())
+    let banner = "This is a TrueType resource file"
+    for i in 0u64..banner.len() { out[64u64 + i] = banner.byte(i) }
+    out[ne] = 78u8
+    out[ne + 1u64] = 69u8
+    out[ne + 2u64] = 5u8
+    out[ne + 3u64] = 1u8
+    vec_put_u16_le(mut out, ne + 4u64, (entry - ne).to_u16())
+    vec_put_u16_le(mut out, ne + 6u64, 2u16)
+    vec_put_u16_le(mut out, ne + 0x0Cu64, 0x8000u16)
+    vec_put_u16_le(mut out, ne + 0x20u64, nonres_len.to_u16())
+    vec_put_u16_le(mut out, ne + 0x22u64, 64u16)
+    vec_put_u16_le(mut out, ne + 0x24u64, (resources - ne).to_u16())
+    vec_put_u16_le(mut out, ne + 0x26u64, (resident - ne).to_u16())
+    vec_put_u16_le(mut out, ne + 0x28u64, (import - ne).to_u16())
+    vec_put_u16_le(mut out, ne + 0x2Au64, (import - ne).to_u16())
+    vec_put_u16_le(mut out, ne + 0x32u64, 4u16)
+    vec_put_u16_le(mut out, ne + 0x34u64, 2u16)
+    vec_put_u16_le(mut out, ne + 0x36u64, 2u16)
+    vec_put_u16_le(mut out, ne + 0x3Eu64, 0x300u16)
+    vec_put_i32_le(mut out, ne + 0x2Cu64, nonres_off.to_i32())
+    vec_put_u16_le(mut out, resources, 4u16)
+    vec_put_u16_le(mut out, resources + 2u64, 0x8007u16)
+    vec_put_u16_le(mut out, resources + 4u64, 1u16)
+    vec_put_u16_le(mut out, resources + 10u64, (dir_start / 16u64).to_u16())
+    vec_put_u16_le(mut out, resources + 12u64, (dir_len / 16u64).to_u16())
+    vec_put_u16_le(mut out, resources + 14u64, 0x0C50u16)
+    vec_put_u16_le(mut out, resources + 16u64, 44u16)
+    vec_put_u16_le(mut out, resources + 22u64, 0x80CCu16)
+    vec_put_u16_le(mut out, resources + 24u64, 1u16)
+    vec_put_u16_le(mut out, resources + 30u64, (name_start / 16u64).to_u16())
+    vec_put_u16_le(mut out, resources + 32u64, (name_len / 16u64).to_u16())
+    vec_put_u16_le(mut out, resources + 34u64, 0x0C50u16)
+    vec_put_u16_le(mut out, resources + 36u64, 0x8001u16)
+    out[resources + 44u64] = 7u8
+    let fdir = "FONTDIR"
+    for i in 0u64..7u64 { out[resources + 45u64 + i] = fdir.byte(i) }
+    out[resident] = stem_len.to_u8()
+    for i in 0u64..stem_len { out[resident + 1u64 + i] = filename.byte(last_start + i) }
+    out[import] = (last_len + 1u64).to_u8()
+    for i in 0u64..last_len { out[import + 1u64 + i] = filename.byte(last_start + i) }
+    out[nonres_off] = nonres_len_body.to_u8()
+    let fprefix = "FONTRES:"
+    for i in 0u64..8u64 { out[nonres_off + 1u64 + i] = fprefix.byte(i) }
+    for i in 0u64..face_len { out[nonres_off + 9u64 + i] = directory[f_start + i] }
+    for i in 0u64..filename.len() { out[name_start + i] = filename.byte(i) }
+    for i in 0u64..FONTDIR_SIZE { out[dir_start + i] = directory[i] }
+    .Some(move out)
+}
+
+priv fn read_font_file(path: str) -> Option<HostFileBytes> needs { Gdi32BHost } {
+    let limit = 0xFFFF_FFFEu64
+    let .Ok(fb) = Gdi32BHost.fs_read_file(path, limit) else { return .None }
+    if fb.bytes.len() < 12u64 || fb.bytes.len() > limit { return .None }
+    .Some(move fb)
+}
+
+priv fn add_resource_inner(mut s: Gdi32BState, move bytes: Vec<u8>, flags: u32, path: str, write_time: u64) -> Option<i32> needs { Gdi32BHost } {
+    let .Some(_) = sfnt_offsets(bytes.view_of()) else { return .None }
+    let .Some(parsed) = Gdi32BHost.font_parse_resource(bytes.view_of()) else { return .None }
+    let count = parsed.members.len()
+    if count == 0u64 || count > 0x7FFF_FFFFu64 {
+        Gdi32BHost.font_release_resource(parsed.host_token)
+        return .None
+    }
+    let members: Vec<ResourceFace> = Vec.with_capacity(count)
+    for m in move parsed.members {
+        members.push(ResourceFace {
+            names_lower: [ascii_to_lower(m.family), ascii_to_lower(m.full_name), ascii_to_lower(m.postscript_name)]
+            italic: m.italic
+            weight: m.weight
+            offset: m.offset
+        })
+    }
+    let tok = alloc_tagged_handle(mut s, HFONTRES_TAG)
+    s.font_resources.insert(tok, FontResource {
+        host_token: parsed.host_token
+        bytes: move bytes
+        members: move members
+        flags
+        path: path.clone()
+        write_time
+    })
+    s.font_res_order.push(tok)
+    s.font_table_cookie = std.u64.wrapping_add(s.font_table_cookie, 1u64)
+    .Some(count.to_i32())
+}
+
+priv fn remove_token_from_order(mut s: Gdi32BState, tok: u64) {
+    let next: Vec<u64> = Vec.with_capacity(s.font_res_order.len())
+    for i in 0u64..s.font_res_order.len() {
+        if s.font_res_order[i] != tok { next.push(s.font_res_order[i]) }
+    }
+    s.font_res_order = move next
+}
+
+priv fn remove_file_resource(mut s: Gdi32BState, path: str, flags: u32) -> Option<i32> needs { Gdi32BHost } {
+    let i = s.font_res_order.len()
+    while i > 0u64 {
+        i -= 1u64
+        let tok = s.font_res_order[i]
+        let hit = if s.font_resources.get_view(tok) is .Some(res) {
+            !res.path.is_empty() && res.flags == flags && ascii_eq_ci(res.path, path)
+        } else {
+            false
+        }
+        if hit {
+            if s.font_resources.remove(tok) is .Some(res) {
+                if res.host_token != 0u64 { Gdi32BHost.font_release_resource(res.host_token) }
+            }
+            remove_token_from_order(mut s, tok)
+            s.font_table_cookie = std.u64.wrapping_add(s.font_table_cookie, 1u64)
+            return .Some(1i32)
+        }
+    }
+    .None
+}
+
+priv fn try_direct_resource(mut s: Gdi32BState, path: str, flags: u32, add: bool) -> Option<i32> needs { Gdi32BHost } {
+    if add {
+        let .Some(fb) = read_font_file(path) else { return .None }
+        add_resource_inner(mut s, move fb.bytes, flags, path, fb.write_time)
+    } else {
+        remove_file_resource(mut s, path, flags)
+    }
+}
+
+priv fn try_path_or_fot(mut s: Gdi32BState, path: str, flags: u32, add: bool) -> Option<i32> needs { Gdi32BHost } {
+    if Gdi32BHost.fs_read_file(path, 2u64) is .Ok(hdr) {
+        if hdr.bytes.len() >= 2u64 && hdr.bytes[0u64] == 77u8 && hdr.bytes[1u64] == 90u8 {
+            let .Some(img) = read_font_file(path) else { return .None }
+            let .Some(ft) = fot_target(img.bytes.view_of()) else { return .None }
+            let eff_flags = if ft.hidden { flags | FR_PRIVATE | FR_NOT_ENUM } else { flags }
+            let abs = Gdi32BHost.fs_to_absolute(ft.path)
+            if try_direct_resource(mut s, abs, eff_flags, add) is .Some(n) { return .Some(n) }
+            if !str_contains_any_sep(ft.path) {
+                let p1 = "${Gdi32BHost.windows_dir()}\\Fonts\\${ft.path}"
+                if try_direct_resource(mut s, p1, eff_flags, add) is .Some(n) { return .Some(n) }
+                let p2 = "${Gdi32BHost.system_dir()}\\${ft.path}"
+                return try_direct_resource(mut s, p2, eff_flags, add)
+            }
+            return .None
+        }
+    }
+    try_direct_resource(mut s, path, flags, add)
+}
+
+priv fn read_resource_name(addr: u64, max: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let units: Vec<u16> = []
+    let raw: Vec<u8> = []
+    for i in 0u64..max {
+        if wide {
+            let .Some(p) = checked_add64(addr, i * 2u64) else { return .None }
+            let .Some(u) = rd_u16(p) else { return .None }
+            if u == 0u16 { return utf16_units_to_utf8_strict(units.view_of()) }
+            units.push(u)
+        } else {
+            let .Some(p) = checked_add64(addr, i) else { return .None }
+            let .Some(b) = rd_u8(p) else { return .None }
+            if b == 0u8 {
+                let .Ok(w) = cp_decode_to_utf16(0u32, raw.view_of(), false) else { return .None }
+                return utf16_units_to_utf8_strict(w.view_of())
+            }
+            raw.push(b)
+        }
+    }
+    .None
+}
+
+priv fn file_resource_impl(mut s: Gdi32BState, name: str, flags: u32, reserved: u64, add: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if name.is_empty() || reserved != 0u64 || (flags & (FR_PRIVATE | FR_NOT_ENUM)) != flags {
+        return font_bad_param()
+    }
+    if name.contains("|") {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    let abs = Gdi32BHost.fs_to_absolute(name)
+    if try_path_or_fot(mut s, abs, flags, add) is .Some(n) { return n }
+    if !str_contains_any_sep(name) {
+        let p1 = "${Gdi32BHost.windows_dir()}\\Fonts\\${name}"
+        if try_path_or_fot(mut s, p1, flags, add) is .Some(n) { return n }
+        let p2 = "${Gdi32BHost.system_dir()}\\${name}"
+        if try_path_or_fot(mut s, p2, flags, add) is .Some(n) { return n }
+    }
+    0i32
+}
+
+pub fn gdi_add_font_resource_ex_w(mut s: Gdi32BState, name: u64, flags: u32, reserved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(nm) = read_resource_name(name, 32768u64, true) else { return font_bad_param() }
+    file_resource_impl(mut s, nm, flags, reserved, true)
+}
+
+pub fn gdi_add_font_resource_ex_a(mut s: Gdi32BState, name: u64, flags: u32, reserved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(nm) = read_resource_name(name, 32768u64, false) else { return font_bad_param() }
+    file_resource_impl(mut s, nm, flags, reserved, true)
+}
+
+pub fn gdi_add_font_resource_w(mut s: Gdi32BState, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    gdi_add_font_resource_ex_w(mut s, name, 0u32, 0u64)
+}
+
+pub fn gdi_add_font_resource_a(mut s: Gdi32BState, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    gdi_add_font_resource_ex_a(mut s, name, 0u32, 0u64)
+}
+
+pub fn gdi_remove_font_resource_ex_w(mut s: Gdi32BState, name: u64, flags: u32, reserved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(nm) = read_resource_name(name, 32768u64, true) else { return font_bad_param() }
+    file_resource_impl(mut s, nm, flags, reserved, false)
+}
+
+pub fn gdi_remove_font_resource_ex_a(mut s: Gdi32BState, name: u64, flags: u32, reserved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(nm) = read_resource_name(name, 32768u64, false) else { return font_bad_param() }
+    file_resource_impl(mut s, nm, flags, reserved, false)
+}
+
+pub fn gdi_remove_font_resource_w(mut s: Gdi32BState, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    gdi_remove_font_resource_ex_w(mut s, name, 0u32, 0u64)
+}
+
+pub fn gdi_remove_font_resource_a(mut s: Gdi32BState, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    gdi_remove_font_resource_ex_a(mut s, name, 0u32, 0u64)
+}
+
+pub fn gdi_add_font_resource_tracking(mut s: Gdi32BState, path: u64, option: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if option != 0i32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    gdi_add_font_resource_ex_a(mut s, path, 0u32, 0u64)
+}
+
+pub fn gdi_remove_font_resource_tracking(mut s: Gdi32BState, path: u64, option: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if option != 0i32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    gdi_remove_font_resource_ex_a(mut s, path, 0u32, 0u64)
+}
+
+pub fn gdi_unload_network_fonts(mut s: Gdi32BState, option: u32) needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if option != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return
+    }
+    let keep: Vec<u64> = []
+    let drop_toks: Vec<u64> = []
+    for i in 0u64..s.font_res_order.len() {
+        let tok = s.font_res_order[i]
+        let is_unc = if s.font_resources.get_view(tok) is .Some(res) {
+            Gdi32BHost.fs_is_unc_path(res.path)
+        } else {
+            false
+        }
+        if is_unc { drop_toks.push(tok) } else { keep.push(tok) }
+    }
+    s.font_res_order = move keep
+    for tok in drop_toks {
+        if s.font_resources.remove(tok) is .Some(res) {
+            if res.host_token != 0u64 { Gdi32BHost.font_release_resource(res.host_token) }
+        }
+    }
+}
+
+priv fn find_resource_token_by_path(s: Gdi32BState, path: str) -> Option<u64> {
+    let i = s.font_res_order.len()
+    while i > 0u64 {
+        i -= 1u64
+        let tok = s.font_res_order[i]
+        if s.font_resources.get_view(tok) is .Some(res) {
+            if !res.path.is_empty() && ascii_eq_ci(res.path, path) {
+                return .Some(tok)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_resource_token_or_fot(s: Gdi32BState, path: str) -> Option<u64> needs { Gdi32BHost } {
+    if Gdi32BHost.fs_read_file(path, 2u64) is .Ok(hdr) {
+        if hdr.bytes.len() >= 2u64 && hdr.bytes[0u64] == 77u8 && hdr.bytes[1u64] == 90u8 {
+            let .Some(img) = read_font_file(path) else { return .None }
+            let .Some(ft) = fot_target(img.bytes.view_of()) else { return .None }
+            if find_resource_token_by_path(s, Gdi32BHost.fs_to_absolute(ft.path)) is .Some(t) { return .Some(t) }
+            if !str_contains_any_sep(ft.path) {
+                if find_resource_token_by_path(s, "${Gdi32BHost.windows_dir()}\\Fonts\\${ft.path}") is .Some(t) { return .Some(t) }
+                return find_resource_token_by_path(s, "${Gdi32BHost.system_dir()}\\${ft.path}")
+            }
+            return .None
+        }
+    }
+    find_resource_token_by_path(s, path)
+}
+
+pub fn gdi_get_font_resource_info_w(s: Gdi32BState, file: u64, size: u64, out: u64, kind: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if kind > 4u32 || !span_ok(size, 4u64) { return font_bad_param() }
+    let .Some(cap_u) = rd_u32(size) else { return font_bad_param() }
+    let cap = cap_u.to_u64()
+    if cap != 0u64 && out == 0u64 { return font_bad_param() }
+    let .Some(name) = read_resource_name(file, 32768u64, true) else { return font_bad_param() }
+    if name.is_empty() || name.contains("|") { return font_bad_param() }
+    let tok_opt = find_resource_token_or_fot(s, Gdi32BHost.fs_to_absolute(name))
+    if tok_opt.is_none() && !str_contains_any_sep(name) {
+        tok_opt = find_resource_token_or_fot(s, "${Gdi32BHost.windows_dir()}\\Fonts\\${name}")
+        if tok_opt.is_none() {
+            tok_opt = find_resource_token_or_fot(s, "${Gdi32BHost.system_dir()}\\${name}")
+        }
+    }
+    let .Some(tok) = tok_opt else { return 0i32 }
+    let .Some(res) = s.font_resources.get_view(tok) else { return 0i32 }
+    let count = res.members.len()
+    let bytes: Vec<u8> = if kind == 0u32 {
+        let v: Vec<u8> = []
+        vec_push_u32_le(mut v, count.to_u32())
+        move v
+    } else if kind == 4u32 {
+        win32_rt_base.utf8_to_utf16le_z(res.path)
+    } else {
+        let dpi_raw = Gdi32BHost.display_dpi()
+        let dpi = if dpi_raw < 96i32 { 96i32 } else { dpi_raw }
+        let desc: Vec<str> = []
+        let logfonts: Vec<u8> = []
+        let all_tt = true
+        let ok = for idx in 0u64..count {
+            let .Some(fh) = Gdi32BHost.font_open_resource_face(res.host_token, idx, 32.0f64.to_bits()) else {
+                break false
+            }
+            let ef_opt = font_enum_data_from_face(fh, dpi)
+            Gdi32BHost.font_close_face(fh)
+            let .Some(ef) = ef_opt else {
+                break false
+            }
+            if kind == 1u32 {
+                desc.push(ef.full_name.clone())
+            } else if kind == 2u32 {
+                let cs = DEFAULT_CHARSET
+                for ci in 0u64..CHARSET_COUNT {
+                    if (ef.signature[4u64] & CHARSETS[ci].csb_bit) != 0u32 {
+                        cs = CHARSETS[ci].charset
+                        break
+                    }
+                }
+                let rec = enum_face_build_record(ef, cs, 0u16, true)
+                for bi in 0u64..92u64 { logfonts.push(rec.log[bi]) }
+            } else if kind == 3u32 {
+                if (ef.kind & 4u32) == 0u32 { all_tt = false }
+            }
+        } else {
+            true
+        }
+        if !ok { return 0i32 }
+        if kind == 1u32 {
+            let joined = std.text.join(desc, " & ")
+            let v = win32_rt_base.utf8_to_utf16le_z(joined)
+            vec_push_u16_le(mut v, 0u16)
+            move v
+        } else if kind == 2u32 {
+            move logfonts
+        } else {
+            let v: Vec<u8> = []
+            vec_push_u32_le(mut v, if all_tt { 1u32 } else { 0u32 })
+            move v
+        }
+    }
+    if bytes.len() > 0xFFFF_FFFFu64 { return 0i32 }
+    let req = bytes.len().to_u32()
+    if cap != 0u64 {
+        if cap < bytes.len() {
+            let _ = wr_u32(size, req)
+            set_last_error(ERR_INSUFFICIENT_BUFFER)
+            return 0i32
+        }
+        if !span_ok(out, bytes.len()) { return font_bad_param() }
+        if !wr_bytes(out, bytes.view_of()) { return font_bad_param() }
+    }
+    let _ = wr_u32(size, req)
+    1i32
+}
+
+pub fn font_resource_table_data(
+    s: Gdi32BState,
+    res_token: u64,
+    face_index: u64,
+    collection: bool,
+    offset: u32,
+    dst: u64,
+    length: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(res) = s.font_resources.get_view(res_token) else { return .None }
+    let rb = res.bytes.view_of()
+    if collection && !sl_eq_u32_4(rb, 0u64, 116u8, 116u8, 99u8, 102u8) { return .None }
+    if !collection && face_index >= res.members.len() { return .None }
+    let base = if collection { 0u64 } else { res.members[face_index].offset.to_u64() }
+    let .Some(start) = checked_add64(base, offset.to_u64()) else { return .None }
+    if start > rb.len() { return .None }
+    let avail = rb.len() - start
+    if avail > 0xFFFF_FFFFu64 { return .None }
+    if dst == 0u64 || length == 0u32 { return .Some(avail.to_u32()) }
+    let copy = if length.to_u64() < avail { length.to_u64() } else { avail }
+    if !span_ok(dst, copy) { return .None }
+    for i in 0u64..copy {
+        if !wr_u8(dst + i, rb[start + i]) { return .None }
+    }
+    .Some(copy.to_u32())
+}
+
+pub fn host_file_table_data(
+    fi: HostFontFileInfo,
+    offset: u32,
+    dst: u64,
+    length: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(start) = checked_add64(fi.offset.to_u64(), offset.to_u64()) else { return .None }
+    if start > fi.length.to_u64() { return .None }
+    let avail = fi.length.to_u64() - start
+    if dst == 0u64 || length == 0u32 { return .Some(avail.to_u32()) }
+    let copy = if length.to_u64() < avail { length.to_u64() } else { avail }
+    if !span_ok(dst, copy) { return .None }
+    let done: u64 = 0u64
+    while done < copy {
+        let rem = copy - done
+        let n = if rem < 8192u64 { rem } else { 8192u64 }
+        let .Some(chunk) = Gdi32BHost.font_file_read_at(fi.host_file_id, start + done, n) else { return .None }
+        if chunk.len() != n { return .None }
+        if !wr_bytes(dst + done, chunk.view_of()) { return .None }
+        done += n
+    }
+    .Some(copy.to_u32())
+}
+
+pub fn gdi_get_font_file_data(
+    s: Gdi32BState,
+    instance: u32,
+    index: u32,
+    offset: u64,
+    out: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if index != 0u32 { return font_bad_param() }
+    let .Some(rz) = s.font_realizations.get_view(instance) else { return font_bad_param() }
+    if size == 0u64 || out == 0u64 {
+        set_last_error(ERR_NOACCESS)
+        return 0i32
+    }
+    let .Some(end) = checked_add64(offset, size) else { return font_bad_param() }
+    if end > rz.length.to_u64() || !span_ok(out, size) { return font_bad_param() }
+    if rz.res_token != 0u64 {
+        let .Some(res) = s.font_resources.get_view(rz.res_token) else { return font_bad_param() }
+        if end > res.bytes.len() { return font_bad_param() }
+        for i in 0u64..size {
+            if !wr_u8(out + i, res.bytes[offset + i]) { return font_bad_param() }
+        }
+        return 1i32
+    }
+    let done: u64 = 0u64
+    while done < size {
+        let rem = size - done
+        let n = if rem < 8192u64 { rem } else { 8192u64 }
+        let .Some(chunk) = Gdi32BHost.font_file_read_at(rz.host_file_id, offset + done, n) else { return font_bad_param() }
+        if chunk.len() != n || !wr_bytes(out + done, chunk.view_of()) { return font_bad_param() }
+        done += n
+    }
+    1i32
+}
+
+pub fn gdi_get_font_file_info(
+    s: Gdi32BState,
+    instance: u32,
+    index: u32,
+    out: u64,
+    size: u64,
+    needed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if needed != 0u64 && !span_ok(needed, 8u64) { return font_bad_param() }
+    if index != 0u32 {
+        if needed != 0u64 { let _ = wr_u64(needed, 0u64) }
+        return font_bad_param()
+    }
+    let .Some(rz) = s.font_realizations.get_view(instance) else {
+        if needed != 0u64 { let _ = wr_u64(needed, 0u64) }
+        return font_bad_param()
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(rz.path)
+    let required = 24u64 + units.len() * 2u64
+    if needed != 0u64 { let _ = wr_u64(needed, required) }
+    if size < required {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    if !span_ok(out, required) { return font_bad_param() }
+    let _ = wr_u64(out, rz.write_time)
+    let _ = wr_u64(out + 8u64, rz.length.to_u64())
+    for i in 0u64..units.len() {
+        let _ = wr_u16(out + 16u64 + i * 2u64, units[i])
+    }
+    let _ = wr_u16(out + 16u64 + units.len() * 2u64, 0u16)
+    1i32
+}
+
+priv fn realize_dc(mut s: Gdi32BState, hdc: u64) -> Option<[u32; 5]> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return .None
+    }
+    let handle = dc.font_handle
+    if handle == 0u64 || handle > 0xFFFF_FFFFu64 { return .None }
+    let id = handle.to_u32()
+    if s.font_realizations.get_view(id) is .Some(rz) {
+        return .Some([3u32, rz.sequence, id, 1u32, rz.face_index.to_u32()])
+    }
+    let .Some(font) = resolve_dc_font(s, hdc, dc) else { return .None }
+    let rz = if font.private_res_token != 0u64 {
+        let .Some(res) = s.font_resources.get_view(font.private_res_token) else { return .None }
+        if font.private_face_index >= res.members.len() || res.bytes.len() > 0xFFFF_FFFFu64 { return .None }
+        let seq = s.next_realization_seq
+        s.next_realization_seq = std.u32.wrapping_add(seq, 1u32)
+        FontRealization {
+            sequence: seq
+            res_token: font.private_res_token
+            face_index: font.private_face_index.to_u16()
+            host_file_id: 0u64
+            path: res.path.clone()
+            write_time: res.write_time
+            length: res.bytes.len().to_u32()
+            offset: res.members[font.private_face_index].offset
+        }
+    } else {
+        let .Some(face) = Gdi32BHost.font_open_face(font) else { return .None }
+        let fi_opt = Gdi32BHost.font_face_file(face, false)
+        Gdi32BHost.font_close_face(face)
+        let .Some(fi) = fi_opt else { return .None }
+        let seq = s.next_realization_seq
+        s.next_realization_seq = std.u32.wrapping_add(seq, 1u32)
+        FontRealization {
+            sequence: seq
+            res_token: 0u64
+            face_index: fi.index
+            host_file_id: fi.host_file_id
+            path: move fi.path
+            write_time: fi.write_time
+            length: fi.length
+            offset: fi.offset
+        }
+    }
+    let out = [3u32, rz.sequence, id, 1u32, rz.face_index.to_u32()]
+    s.font_realizations.insert(id, move rz)
+    .Some(out)
+}
+
+pub fn gdi_get_font_realization_info(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(info, 4u64) { return font_bad_param() }
+    let .Some(sz) = rd_u32(info) else { return font_bad_param() }
+    if (sz != 16u32 && sz != 24u32) || !span_ok(info, sz.to_u64()) { return font_bad_param() }
+    let .Some(fields) = realize_dc(mut s, hdc) else { return 0i32 }
+    let words: u64 = (sz.to_u64() - 4u64) / 4u64
+    for i in 0u64..words {
+        let _ = wr_u32(info + 4u64 + i * 4u64, fields[i])
+    }
+    1i32
+}
+
+pub fn gdi_realization_info(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(info, 12u64) { return font_bad_param() }
+    let .Some(fields) = realize_dc(mut s, hdc) else { return 0i32 }
+    let _ = wr_u32(info, fields[0u64])
+    let _ = wr_u32(info + 4u64, fields[1u64])
+    let _ = wr_u32(info + 8u64, fields[2u64])
+    1i32
+}
+
+pub fn gdi_set_font_enumeration(mut s: Gdi32BState, ul_type: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (ul_type & FE_FILTER_TRUETYPE) != ul_type {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return GDI_ERROR
+    }
+    let prev = s.font_enum_filter
+    s.font_enum_filter = ul_type
+    prev
+}
+
+priv fn create_scalable_impl(hidden: u32, output: u64, font: u64, base_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dest) = read_resource_name(output, 32768u64, wide) else { return font_bad_param() }
+    let .Some(name) = read_resource_name(font, 32768u64, wide) else { return font_bad_param() }
+    let base = if base_va == 0u64 {
+        ""
+    } else {
+        let .Some(b) = read_resource_name(base_va, 32768u64, wide) else { return font_bad_param() }
+        move b
+    }
+    if dest.is_empty() || name.is_empty() || Gdi32BHost.fs_is_device_name(dest) || !Gdi32BHost.fs_is_valid_vfs_path(dest) {
+        return font_bad_param()
+    }
+    let filename = if base.is_empty() {
+        name.clone()
+    } else {
+        let p = "${base}\\${name}"
+        if win32_rt_base.utf8_to_utf16_units(p).len() >= 260u64 { return font_bad_param() }
+        move p
+    }
+    let .Some(fb) = read_font_file(filename) else { return font_bad_param() }
+    let .Some(dir_pair) = font_directory(fb.bytes.view_of(), hidden != 0u32) else { return font_bad_param() }
+    let (dir, _) = move dir_pair
+    let .Some(image) = fot_bytes(name, dir.view_of()) else { return font_bad_param() }
+    let err = Gdi32BHost.fs_write_file(dest, image.view_of(), true)
+    if err != 0u32 {
+        set_last_error(err)
+        return 0i32
+    }
+    1i32
+}
+
+pub fn gdi_create_scalable_font_resource_w(hidden: u32, output: u64, font: u64, base: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_scalable_impl(hidden, output, font, base, true)
+}
+
+pub fn gdi_create_scalable_font_resource_a(hidden: u32, output: u64, font: u64, base: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_scalable_impl(hidden, output, font, base, false)
+}
+
+/// Cross-package helper: look up the best matching registered font resource for
+/// `CreateFontIndirectW` (`(res_token, face_index, host_token)`).
+pub fn Gdi32BState.bind_font_resource(s: Gdi32BState, face: str, weight_in: i32, italic: bool) -> Option<(u64, u64, u64)> {
+    if s.font_res_order.is_empty() || face.is_empty() { return .None }
+    let req = ascii_to_lower(face)
+    let weight = if weight_in == 0i32 { 400i32 } else { weight_in }
+    let found = false
+    let best_pub = true
+    let best_ital_diff = true
+    let best_w_diff = 0xFFFF_FFFFu32
+    let best_tok = 0u64
+    let best_idx = 0u64
+    let best_htok = 0u64
+    let oi = s.font_res_order.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let tok = s.font_res_order[oi]
+        if s.font_resources.get_view(tok) is .Some(res) {
+            let is_pub = (res.flags & FR_PRIVATE) == 0u32
+            for mi in 0u64..res.members.len() {
+                let mem = res.members[mi]
+                if !mem.names_lower.contains(req) { continue }
+                let ital_diff = mem.italic != italic
+                let w_diff = i32_uabs(std.i32.saturating_sub(mem.weight, weight))
+                let better = !found
+                    || (!is_pub && best_pub)
+                    || (is_pub == best_pub && !ital_diff && best_ital_diff)
+                    || (is_pub == best_pub && ital_diff == best_ital_diff && w_diff < best_w_diff)
+                if better {
+                    found = true
+                    best_pub = is_pub
+                    best_ital_diff = ital_diff
+                    best_w_diff = w_diff
+                    best_tok = tok
+                    best_idx = mi
+                    best_htok = res.host_token
+                }
+            }
+        }
+    }
+    if found { .Some((best_tok, best_idx, best_htok)) } else { .None }
+}

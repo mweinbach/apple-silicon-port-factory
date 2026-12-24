@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Win16 record serialization and EMF <-> WMF conversion (`SetWinMetaFileBits`,
+// `GetWinMetaFileBits`), including embedded checksummed `WMFC` extraction.
+// Ported from crates/win32-rt/src/misc/gdi32/emf/{convert.rs,convert/text.rs}
+// and `embedded` from crates/win32-rt/src/misc/gdiplus/metafile/wmf.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/{metafile,enhmetafile,metadc}.c.
+// Copyright 1994 David W. Metcalfe, 1996 Niels de Carpentier, Albrecht Kleine
+// and Huw Davies, 1998 Douglas Ridgway, 1999 Huw D M Davies,
+// 1993, 1994, 1996 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+// Extract an original EMF embedded inside checksummed `META_ESCAPE` / `WMFC`
+// chunks at the start of a validated raw WMF. Returns `.None` if absent or
+// checksum/framing mismatches (caller falls back to `Gdi32BHost.wmf_to_emf`).
+priv fn extract_embedded_wmfc(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < 62u64 { return .None }
+    if !sl_eq_u32_4(file, 22u64, 0x26u8, 0x06u8, 15u8, 0u8) { return .None }
+    if !sl_eq_u32_4(file, 28u64, 87u8, 77u8, 70u8, 67u8) { return .None } // "WMFC"
+    if wmf_checksum16(file) != 0u16 { return .None }
+    let .Some(total_u32) = sl_u32_le(file, 58u64) else { return .None }
+    let .Some(chunks) = sl_u32_le(file, 46u64) else { return .None }
+    let total = total_u32.to_u64()
+    if total < 108u64 || total > file.len() || total > META_MAX_BYTES || chunks == 0u32 || chunks.to_u64() > file.len() / 44u64 {
+        return .None
+    }
+    let data: Vec<u8> = Vec.with_capacity(total)
+    let left = chunks
+    let off = WMF_HEADER
+    while off < file.len() && left > 0u32 {
+        let .Some(words) = sl_u32_le(file, off) else { return .None }
+        let .Some(func) = sl_u16_le(file, off + 4u64) else { return .None }
+        if func != 0x0626u16 { return .None }
+        let rec_len = words.to_u64() * 2u64
+        if rec_len < 10u64 || rec_len > file.len() - off { return .None }
+        let p_off = off + 6u64
+        let p_len = rec_len - 6u64
+        let .Some(esc) = sl_u16_le(file, p_off) else { return .None }
+        let .Some(cn_u16) = sl_u16_le(file, p_off + 2u64) else { return .None }
+        let cn = cn_u16.to_u64()
+        let padded = (cn + 1u64) & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        if esc != 15u16 || p_len != 4u64 + padded || cn < 34u64 { return .None }
+        let c_off = p_off + 4u64
+        if !sl_eq_u32_4(file, c_off, 87u8, 77u8, 70u8, 67u8)
+            || (sl_u32_le(file, c_off + 4u64) ?? 0u32) != 1u32
+            || (sl_u32_le(file, c_off + 8u64) ?? 0u32) != 0x10000u32
+            || (sl_u32_le(file, c_off + 14u64) ?? 1u32) != 0u32
+            || (sl_u32_le(file, c_off + 18u64) ?? 0u32) != chunks
+            || (sl_u32_le(file, c_off + 30u64) ?? 0u32).to_u64() != total {
+            return .None
+        }
+        let sz = (sl_u32_le(file, c_off + 22u64) ?? 0u32).to_u64()
+        let rem = (sl_u32_le(file, c_off + 26u64) ?? 0u32).to_u64()
+        if sz == 0u64 || sz != cn - 34u64 || sz > total - data.len() || rem != total - data.len() - sz {
+            return .None
+        }
+        for i in 0u64..sz { data.push(file[c_off + 34u64 + i]) }
+        left -= 1u32
+        off += rec_len
+    }
+    if left != 0u32 || data.len() != total { return .None }
+    if (sl_u32_le(data.view_of(), 48u64) ?? 0u32).to_u64() != total { return .None }
+    if validated_emf_len(data.view_of()) is .Ok(vn) && vn == total {
+        return .Some(move data)
+    }
+    .None
+}
+
+pub fn set_win_meta_file_from_bytes(
+    mut s: Gdi32BState,
+    move owned: Vec<u8>,
+    reference: u64,
+    mode: i32,
+    px: i32,
+    py: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if reference != 0u64 {
+        let ty = lookup_object_type(s, reference)
+        if ty != OBJ_DC && ty != OBJ_MEMDC && ty != OBJ_ENHMETADC {
+            return emf_fail(ERR_INVALID_HANDLE)
+        }
+    }
+    let .Some(len) = validated_wmf_len(owned.view_of()) else { return emf_fail(ERR_INVALID_DATA) }
+    let trimmed = if owned.len() == len {
+        move owned
+    } else {
+        let .Some(sub) = sl_copy(owned.view_of(), 0u64, len) else { return emf_fail(ERR_NOT_ENOUGH_MEMORY) }
+        move sub
+    }
+    if extract_embedded_wmfc(trimmed.view_of()) is .Some(emf_bytes) {
+        return emf_create_validated(mut s, move emf_bytes)
+    }
+    let dev_w = Gdi32BHost.get_device_caps(reference, 8i32)
+    let dev_h = Gdi32BHost.get_device_caps(reference, 10i32)
+    let mm_w = Gdi32BHost.get_device_caps(reference, 4i32)
+    let mm_h = Gdi32BHost.get_device_caps(reference, 6i32)
+    if reference != 0u64 && dev_w == 0i32 {
+        if lookup_dc_snapshot(s, reference) is .Some(dc) {
+            dev_w = dc.dev_w
+            dev_h = dc.dev_h
+            mm_w = dc.mm_w
+            mm_h = dc.mm_h
+        }
+    }
+    match Gdi32BHost.wmf_to_emf(trimmed.view_of(), dev_w, dev_h, mm_w, mm_h, mode, px, py) {
+        .Ok(data) => emf_create_validated(mut s, data.clone())
+        .Err(2u32) => emf_fail(ERR_INVALID_PARAMETER)
+        .Err(3u32) => emf_fail(ERR_NOT_ENOUGH_MEMORY)
+        .Err(6u32) => emf_fail(ERR_NOT_SUPPORTED)
+        .Err(code) => emf_fail(code)
+    }
+}
+
+pub fn gdi_set_win_meta_file_bits(mut s: Gdi32BState, size: u32, src: u64, reference: u64, picture: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if reference != 0u64 {
+        let ty = lookup_object_type(s, reference)
+        if ty != OBJ_DC && ty != OBJ_MEMDC && ty != OBJ_ENHMETADC {
+            return emf_fail(ERR_INVALID_HANDLE)
+        }
+    }
+    let mode = 8i32
+    let px = 0i32
+    let py = 0i32
+    if picture != 0u64 {
+        if !span_ok(picture, 12u64) { return emf_fail(ERR_NOACCESS) }
+        mode = rd_i32(picture) ?? 0i32
+        px = rd_i32(picture + 4u64) ?? 0i32
+        py = rd_i32(picture + 8u64) ?? 0i32
+    }
+    let n = size.to_u64()
+    if n < 24u64 || n > META_MAX_BYTES || (n & 1u64) != 0u64 { return emf_fail(ERR_INVALID_DATA) }
+    let .Some(owned) = rd_bytes(src, n) else { return emf_fail(ERR_NOACCESS) }
+    set_win_meta_file_from_bytes(mut s, move owned, reference, mode, px, py)
+}
+
+// ---------------------------------------------------------------------------
+// EMF -> WMF serializer (`Writer`)
+// ---------------------------------------------------------------------------
+
+priv struct WmfWriter {
+    bytes: Vec<u8>
+    max_record: u32
+    handles: Map<u32, u16>
+    font_pages: Map<u32, u32>
+    page: u32
+    saved_pages: Vec<u32>
+    free: Vec<u16>
+    total: u16
+    slots: u16
+}
+
+priv fn conv_signed(v: u32) -> Result<u16, u32> {
+    let i = v.cast_signed()
+    if i < -32768i32 || i > 32767i32 { return .Err(ERR_NOT_SUPPORTED) }
+    .Ok(i16_to_u16(i.to_i16()))
+}
+
+priv fn conv_word(v: u32) -> Result<u16, u32> {
+    if v > 65535u32 { return .Err(ERR_NOT_SUPPORTED) }
+    .Ok(v.to_u16())
+}
+
+priv fn wmf_checksum16(bytes: [u8]) -> u16 {
+    let sum = 0u16
+    let pairs = bytes.len() / 2u64
+    for i in 0u64..pairs {
+        let w = bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8u16)
+        sum = std.u16.wrapping_add(sum, w)
+    }
+    sum
+}
+
+priv fn ww_emit(mut w: WmfWriter, op: u16, fields: [u16], tail: [u8]) -> Result<(), u32> {
+    let padded_tail = (tail.len() + 1u64) & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    let n = 6u64 + fields.len() * 2u64 + padded_tail
+    if n > META_MAX_BYTES - w.bytes.len() { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let words = (n / 2u64).to_u32()
+    if words > w.max_record { w.max_record = words }
+    vec_push_u32_le(mut w.bytes, words)
+    vec_push_u16_le(mut w.bytes, op)
+    for i in 0u64..fields.len() { vec_push_u16_le(mut w.bytes, fields[i]) }
+    vec_push_slice(mut w.bytes, tail)
+    if (tail.len() & 1u64) != 0u64 { w.bytes.push(0u8) }
+    .Ok(())
+}
+
+priv fn ww_comment(mut w: WmfWriter, bytes: [u8]) -> Result<(), u32> {
+    if bytes.len() > 65535u64 { return .Err(ERR_NOT_SUPPORTED) }
+    ww_emit(mut w, 0x0626u16, [15u16, bytes.len().to_u16()], bytes)
+}
+
+priv fn ww_embed(mut w: WmfWriter, bits: [u8]) -> Result<(), u32> {
+    let chunk: u64 = 8192u64
+    let count = ((bits.len() + chunk - 1u64) / chunk).to_u32()
+    let remaining = bits.len().to_u32()
+    let off = 0u64
+    while off < bits.len() {
+        let sz = if bits.len() - off < chunk { bits.len() - off } else { chunk }
+        let sz32 = sz.to_u32()
+        remaining -= sz32
+        let comment: Vec<u8> = Vec.with_capacity(34u64 + sz)
+        comment.push(87u8)
+        comment.push(77u8)
+        comment.push(70u8)
+        comment.push(67u8)
+        vec_push_u32_le(mut comment, 1u32)
+        vec_push_u32_le(mut comment, 0x10000u32)
+        vec_push_u16_le(mut comment, 0u16)
+        vec_push_u32_le(mut comment, 0u32)
+        vec_push_u32_le(mut comment, count)
+        vec_push_u32_le(mut comment, sz32)
+        vec_push_u32_le(mut comment, remaining)
+        vec_push_u32_le(mut comment, bits.len().to_u32())
+        for i in 0u64..sz { comment.push(bits[off + i]) }
+        if ww_comment(mut w, comment.view_of()) is .Err(e) { return .Err(e) }
+        off += sz
+    }
+    .Ok(())
+}
+
+priv fn ww_pop_min_free(mut w: WmfWriter) -> Option<u16> {
+    if w.free.is_empty() { return .None }
+    let best_i = 0u64
+    for i in 1u64..w.free.len() {
+        if w.free[i] < w.free[best_i] { best_i = i }
+    }
+    let val = w.free[best_i]
+    let last = w.free.len() - 1u64
+    w.free[best_i] = w.free[last]
+    let _ = (try w.free.pop()).is_ok()
+    .Some(val)
+}
+
+priv fn ww_reserve_id(mut w: WmfWriter, id: u32) -> Result<(), u32> {
+    if id == 0u32 || (id < 0x8000_0000u32 && id >= w.slots.to_u32()) || w.handles.contains(id) {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let slot = match ww_pop_min_free(mut w) {
+        .Some(i) => i
+        .None => {
+            if w.total == 65535u16 { return .Err(ERR_NOT_SUPPORTED) }
+            let n = w.total
+            w.total += 1u16
+            n
+        }
+    }
+    w.handles.insert(id, slot)
+    .Ok(())
+}
+
+priv fn conv_encode_strict(cp: u32, units: [u16]) -> Result<Vec<u8>, u32> needs { Gdi32BHost } {
+    let pair = match cp_encode_from_utf16(cp, units) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    if pair.1 { return .Err(ERR_NOT_SUPPORTED) }
+    .Ok(move pair.0)
+}
+
+priv fn ww_font(mut w: WmfWriter, id: u32, font: [u8]) -> Result<(), u32> needs { Gdi32BHost } {
+    let f0 = match conv_signed(sl_u32_le(font, 0u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let f1 = match conv_signed(sl_u32_le(font, 4u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let f2 = match conv_signed(sl_u32_le(font, 8u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let f3 = match conv_signed(sl_u32_le(font, 12u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let f4 = match conv_signed(sl_u32_le(font, 16u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let data = vec_zeroed(40u64)
+    for i in 0u64..8u64 { data[i] = font[20u64 + i] }
+    let face_units: Vec<u16> = []
+    for i in 0u64..32u64 {
+        let u = sl_u16_le(font, 28u64 + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        face_units.push(u)
+    }
+    let bytes = match conv_encode_strict(0u32, face_units.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if bytes.len() > 31u64 { return .Err(ERR_NOT_SUPPORTED) }
+    for i in 0u64..bytes.len() { data[8u64 + i] = bytes[i] }
+    w.font_pages.insert(id, font_code_page(font[23u64]))
+    ww_emit(mut w, 0x02FBu16, [f0, f1, f2, f3, f4], data.view_of())
+}
+
+priv fn ww_text(mut w: WmfWriter, kind: u32, rec: [u8]) -> Result<(), u32> needs { Gdi32BHost } {
+    if rec.len() < 76u64 { return .Err(ERR_INVALID_DATA) }
+    let n = (sl_u32_le(rec, 44u64) ?? 0u32).to_u64()
+    let start = (sl_u32_le(rec, 48u64) ?? 0u32).to_u64()
+    let flags = match conv_word(sl_u32_le(rec, 52u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let advances = (sl_u32_le(rec, 72u64) ?? 0u32).to_u64()
+    if (flags & 16u16) != 0u16 || n > 65535u64 { return .Err(ERR_NOT_SUPPORTED) }
+    if (n > 0u64 && start < 76u64) || (advances != 0u64 && advances < 76u64) { return .Err(ERR_INVALID_DATA) }
+    let stride = if (flags & 0x2000u16) != 0u16 { 2u64 } else { 1u64 }
+    let width = if kind == 84u32 { 2u64 } else { 1u64 }
+    let .Some(raw) = sl_copy(rec, start, width * n) else { return .Err(ERR_INVALID_DATA) }
+    let (data, spans) = if kind == 84u32 {
+        let wide = utf16_le_bytes_to_units(raw.view_of())
+        let enc = match conv_encode_strict(w.page, wide.view_of()) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        let blk = match ansi_block_decode(w.page, enc.view_of(), advances != 0u64) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        if blk.units.len() != wide.len() { return .Err(ERR_NOT_SUPPORTED) }
+        for i in 0u64..wide.len() {
+            if blk.units[i] != wide[i] { return .Err(ERR_NOT_SUPPORTED) }
+        }
+        (move enc, move blk.spans)
+    } else {
+        let empty_sp: Vec<u8> = []
+        (move raw, move empty_sp)
+    }
+    if data.len() > 65535u64 { return .Err(ERR_NOT_SUPPORTED) }
+    let fields: Vec<u16> = []
+    fields.push(match conv_signed(sl_u32_le(rec, 40u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    fields.push(match conv_signed(sl_u32_le(rec, 36u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    fields.push(data.len().to_u16())
+    fields.push(flags)
+    if (flags & 6u16) != 0u16 {
+        fields.push(match conv_signed(sl_u32_le(rec, 56u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) })
+        fields.push(match conv_signed(sl_u32_le(rec, 60u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) })
+        fields.push(match conv_signed(sl_u32_le(rec, 64u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) })
+        fields.push(match conv_signed(sl_u32_le(rec, 68u64) ?? 0u32) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    }
+    if (data.len() & 1u64) != 0u64 { data.push(0u8) }
+    if advances != 0u64 {
+        let .Some(dx_end) = checked_add64(advances, n * stride * 4u64) else { return .Err(ERR_INVALID_DATA) }
+        if dx_end > rec.len() { return .Err(ERR_INVALID_DATA) }
+        let p0 = 0i32
+        let p1 = 0i32
+        for i in 0u64..n {
+            let base = advances + i * stride * 4u64
+            let .Ok(np0) = try std.i32.checked_add(p0, sl_i32_le(rec, base) ?? 0i32) else { return .Err(ERR_NOT_SUPPORTED) }
+            p0 = np0
+            if stride == 2u64 {
+                let .Ok(np1) = try std.i32.checked_add(p1, sl_i32_le(rec, base + 4u64) ?? 0i32) else { return .Err(ERR_NOT_SUPPORTED) }
+                p1 = np1
+            }
+            let bcnt = if i < spans.len() { spans[i].to_u64() } else { 1u64 }
+            if bcnt == 0u64 { continue }
+            let w0 = match conv_signed(p0.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            vec_push_u16_le(mut data, w0)
+            if stride == 2u64 {
+                let w1 = match conv_signed(p1.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                vec_push_u16_le(mut data, w1)
+            }
+            vec_push_zeros(mut data, 2u64 * stride * (bcnt - 1u64))
+            p0 = 0i32
+            p1 = 0i32
+        }
+    }
+    ww_emit(mut w, 0x0A32u16, fields.view_of(), data.view_of())
+}
+
+priv fn ww_select(mut w: WmfWriter, id: u32) -> Result<(), u32> needs { Gdi32BHost } {
+    if id >= 0x8000_0000u32 && !w.handles.contains(id) {
+        if ww_reserve_id(mut w, id) is .Err(e) { return .Err(e) }
+        let idx = id & 0x7FFF_FFFFu32
+        if stock_brush_spec(idx) is .Some(bs) {
+            let st = match conv_word(bs.0) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let col = bs.1
+            if ww_emit(mut w, 0x02FCu16, [st, (col & 0xFFFFu32).to_u16(), (col >> 16u32).to_u16(), 0u16], []) is .Err(e) { return .Err(e) }
+        } else if stock_pen_spec(idx) is .Some(ps) {
+            let st = match conv_word(ps.0) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let wd = match conv_signed(ps.1.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let col = ps.2
+            if ww_emit(mut w, 0x02FAu16, [st, wd, 0u16, (col & 0xFFFFu32).to_u16(), (col >> 16u32).to_u16()], []) is .Err(e) { return .Err(e) }
+        } else if stock_font_data(idx) is .Some(fd) {
+            let lf = serialize_logfont_w(fd)
+            if ww_font(mut w, id, lf.view_of()) is .Err(e) { return .Err(e) }
+        } else {
+            return .Err(ERR_NOT_SUPPORTED)
+        }
+    }
+    if w.font_pages.lookup(id) is .Some(pg) { w.page = pg }
+    let .Some(slot) = w.handles.lookup(id) else { return .Err(ERR_INVALID_DATA) }
+    ww_emit(mut w, 0x012Du16, [slot], [])
+}
+
+priv fn ww_rec_u(rec: [u8], at: u64) -> Result<u32, u32> {
+    match sl_u32_le(rec, at) { .Some(v) => .Ok(v), .None => .Err(ERR_INVALID_DATA) }
+}
+
+priv fn ww_rec_coord(rec: [u8], at: u64) -> Result<u16, u32> {
+    match ww_rec_u(rec, at) { .Ok(v) => conv_signed(v), .Err(e) => .Err(e) }
+}
+
+priv fn ww_command(mut w: WmfWriter, kind: u32, rec: [u8]) -> Result<(), u32> needs { Gdi32BHost } {
+    if kind == 3u32 || kind == 4u32 || kind == 86u32 || kind == 87u32 {
+        let n = match conv_word(match ww_rec_u(rec, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if n < 2u16 { return .Err(ERR_INVALID_DATA) }
+        let op = if kind == 3u32 || kind == 86u32 { 0x0324u16 } else { 0x0325u16 }
+        if kind >= 86u32 {
+            let .Some(tail) = sl_copy(rec, 28u64, 4u64 * n.to_u64()) else { return .Err(ERR_INVALID_DATA) }
+            return ww_emit(mut w, op, [n], tail.view_of())
+        }
+        let pts: Vec<u16> = Vec.with_capacity(1u64 + 2u64 * n.to_u64())
+        pts.push(n)
+        for i in 0u64..(2u64 * n.to_u64()) {
+            pts.push(match ww_rec_coord(rec, 28u64 + 4u64 * i) { .Ok(v) => v, .Err(e) => return .Err(e) })
+        }
+        return ww_emit(mut w, op, pts.view_of(), [])
+    }
+    if (kind >= 9u32 && kind <= 12u32) || kind == 26u32 || kind == 27u32 || kind == 54u32 || kind == 120u32 {
+        let op = match kind {
+            9u32 => 0x020Cu16
+            10u32 => 0x020Bu16
+            11u32 => 0x020Eu16
+            12u32 => 0x020Du16
+            26u32 => 0x0220u16
+            27u32 => 0x0214u16
+            54u32 => 0x0213u16
+            _ => 0x020Au16
+        }
+        let c1 = match ww_rec_coord(rec, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let c0 = match ww_rec_coord(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return ww_emit(mut w, op, [c1, c0], [])
+    }
+    if kind == 15u32 {
+        let color = match ww_rec_u(rec, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let c1 = match ww_rec_coord(rec, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let c0 = match ww_rec_coord(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return ww_emit(mut w, 0x041Fu16, [(color & 0xFFFFu32).to_u16(), (color >> 16u32).to_u16(), c1, c0], [])
+    }
+    if kind == 16u32 || kind == 24u32 || kind == 25u32 {
+        let v = match ww_rec_u(rec, 8u64) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let op = if kind == 16u32 { 0x0231u16 } else if kind == 24u32 { 0x0209u16 } else { 0x0201u16 }
+        return ww_emit(mut w, op, [(v & 0xFFFFu32).to_u16(), (v >> 16u32).to_u16()], [])
+    }
+    if (kind >= 17u32 && kind <= 22u32) || kind == 34u32 || kind == 115u32 {
+        let raw = match ww_rec_u(rec, 8u64) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        if kind == 34u32 {
+            let level = raw.cast_signed()
+            if level >= 0i32 { return .Err(ERR_INVALID_DATA) }
+            let mag = i32_uabs(level).to_u64()
+            if mag > w.saved_pages.len() { return .Err(ERR_INVALID_DATA) }
+            let idx = w.saved_pages.len() - mag
+            w.page = w.saved_pages[idx]
+            while w.saved_pages.len() > idx { let _ = (try w.saved_pages.pop()).is_ok() }
+        }
+        let op = match kind {
+            17u32 => 0x0103u16
+            18u32 => 0x0102u16
+            19u32 => 0x0106u16
+            20u32 => 0x0104u16
+            21u32 => 0x0107u16
+            22u32 => 0x012Eu16
+            34u32 => 0x0127u16
+            _ => 0x0149u16
+        }
+        let val = if kind == 34u32 {
+            match conv_signed(raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            match conv_word(raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        return ww_emit(mut w, op, [val], [])
+    }
+    if (kind >= 29u32 && kind <= 32u32) || (kind >= 42u32 && kind <= 47u32) {
+        let (op, n) = match kind {
+            29u32 => (0x0415u16, 4u64)
+            30u32 => (0x0416u16, 4u64)
+            31u32 => (0x0412u16, 4u64)
+            32u32 => (0x0410u16, 4u64)
+            42u32 => (0x0418u16, 4u64)
+            43u32 => (0x041Bu16, 4u64)
+            44u32 => (0x061Cu16, 6u64)
+            45u32 => (0x0817u16, 8u64)
+            46u32 => (0x0830u16, 8u64)
+            _ => (0x081Au16, 8u64)
+        }
+        let params: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            params.push(match ww_rec_coord(rec, 8u64 + (n - 1u64 - i) * 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) })
+        }
+        return ww_emit(mut w, op, params.view_of(), [])
+    }
+    if kind == 33u32 {
+        w.saved_pages.push(w.page)
+        return ww_emit(mut w, 0x001Eu16, [], [])
+    }
+    if kind == 37u32 { return ww_select(mut w, match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) }
+    if kind == 38u32 || kind == 39u32 {
+        let id = match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ww_reserve_id(mut w, id) is .Err(e) { return .Err(e) }
+        let style = match conv_word(match ww_rec_u(rec, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if kind == 38u32 {
+            let color = match ww_rec_u(rec, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let wx = match ww_rec_coord(rec, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let wy = match ww_rec_coord(rec, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return ww_emit(mut w, 0x02FAu16, [style, wx, wy, (color & 0xFFFFu32).to_u16(), (color >> 16u32).to_u16()], [])
+        }
+        if style > 2u16 { return .Err(ERR_NOT_SUPPORTED) }
+        let color = match ww_rec_u(rec, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let hatch = match conv_word(match ww_rec_u(rec, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return ww_emit(mut w, 0x02FCu16, [style, (color & 0xFFFFu32).to_u16(), (color >> 16u32).to_u16(), hatch], [])
+    }
+    if kind == 40u32 {
+        let id = match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if id >= 0x8000_0000u32 { return .Err(ERR_INVALID_DATA) }
+        let .Some(slot) = w.handles.remove(id) else { return .Err(ERR_INVALID_DATA) }
+        let _ = w.font_pages.remove(id)
+        w.free.push(slot)
+        return ww_emit(mut w, 0x01F0u16, [slot], [])
+    }
+    if kind == 48u32 {
+        let id = match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if id == (0x8000_0000u32 | DEFAULT_PALETTE) && !w.handles.contains(id) {
+            if ww_reserve_id(mut w, id) is .Err(e) { return .Err(e) }
+            let data: Vec<u8> = Vec.with_capacity(80u64)
+            for i in 0u64..20u64 { vec_push_u32_le(mut data, STOCK_PALETTE[i]) }
+            if ww_emit(mut w, 0x00F7u16, [0x300u16, 20u16], data.view_of()) is .Err(e) { return .Err(e) }
+        }
+        let .Some(slot) = w.handles.lookup(id) else { return .Err(ERR_INVALID_DATA) }
+        return ww_emit(mut w, 0x0234u16, [0u16, slot], [])
+    }
+    if kind == 49u32 {
+        let id = match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ww_reserve_id(mut w, id) is .Err(e) { return .Err(e) }
+        let n = ((match ww_rec_u(rec, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) >> 16u32).to_u64()
+        let .Some(tail) = sl_copy(rec, 12u64, 4u64 + 4u64 * n) else { return .Err(ERR_INVALID_DATA) }
+        return ww_emit(mut w, 0x00F7u16, [], tail.view_of())
+    }
+    if kind == 52u32 { return ww_emit(mut w, 0x0035u16, [], []) }
+    if kind == 53u32 {
+        let color = match ww_rec_u(rec, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let ft = match conv_word(match ww_rec_u(rec, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let c1 = match ww_rec_coord(rec, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let c0 = match ww_rec_coord(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return ww_emit(mut w, 0x0548u16, [ft, (color & 0xFFFFu32).to_u16(), (color >> 16u32).to_u16(), c1, c0], [])
+    }
+    if kind == 82u32 {
+        let id = match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ww_reserve_id(mut w, id) is .Err(e) { return .Err(e) }
+        let .Some(lf) = sl_copy(rec, 12u64, 92u64) else { return .Err(ERR_INVALID_DATA) }
+        return ww_font(mut w, id, lf.view_of())
+    }
+    if kind == 83u32 || kind == 84u32 { return ww_text(mut w, kind, rec) }
+    if kind == 106u32 {
+        let esc = match conv_word(match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let n = match conv_word(match ww_rec_u(rec, 12u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(tail) = sl_copy(rec, 16u64, n.to_u64()) else { return .Err(ERR_INVALID_DATA) }
+        return ww_emit(mut w, 0x0626u16, [esc, n], tail.view_of())
+    }
+    if kind == 70u32 {
+        let n = (match ww_rec_u(rec, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        let .Some(data) = sl_copy(rec, 12u64, n) else { return .Err(ERR_INVALID_DATA) }
+        let dv = data.view_of()
+        if sl_eq_u32_4(dv, 0u64, 69u8, 77u8, 70u8, 43u8) { return .Ok(()) }
+        if n >= 8u64 && sl_eq_u32_4(dv, 0u64, 71u8, 68u8, 73u8, 67u8) && sl_eq_u32_4(dv, 4u64, 1u8, 0u8, 0u8, 0x80u8) {
+            return .Ok(())
+        }
+        return ww_comment(mut w, dv)
+    }
+    if kind == 76u32 {
+        let rop = match ww_rec_u(rec, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !is_pattern_only_rop(rop) { return .Err(ERR_NOT_SUPPORTED) }
+        if rec.len() < 100u64 { return .Err(ERR_INVALID_DATA) }
+        return ww_emit(mut w, 0x061Du16, [
+            (rop & 0xFFFFu32).to_u16(),
+            (rop >> 16u32).to_u16(),
+            match ww_rec_coord(rec, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+        ], [])
+    }
+    if kind == 80u32 || kind == 81u32 {
+        let bmi = (match ww_rec_u(rec, 48u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        let bmlen = (match ww_rec_u(rec, 52u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        let bits = (match ww_rec_u(rec, 56u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        let n = (match ww_rec_u(rec, 60u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+        let usage = match ww_rec_u(rec, 64u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rop = match ww_rec_u(rec, 68u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let fixed = if kind == 80u32 { 76u64 } else { 80u64 }
+        if bmi < fixed || bits < fixed || bmlen < 12u64 || n == 0u64 || bmlen + n > META_MAX_BYTES {
+            return .Err(ERR_INVALID_DATA)
+        }
+        let .Some(info) = sl_copy(rec, bmi, bmlen) else { return .Err(ERR_INVALID_DATA) }
+        let .Some(px) = sl_copy(rec, bits, n) else { return .Err(ERR_INVALID_DATA) }
+        let .Some(lay) = dib_layout_parse(info.view_of(), usage, false) else { return .Err(ERR_NOT_SUPPORTED) }
+        let rows = if kind == 80u32 {
+            let sc = (match ww_rec_u(rec, 72u64) { .Ok(v) => v, .Err(e) => return .Err(e) }).to_u64()
+            if sc < lay.height { sc } else { lay.height }
+        } else {
+            lay.height
+        }
+        let .Some(need) = checked_mul64(rows, lay.stride) else { return .Err(ERR_INVALID_DATA) }
+        if rows == 0u64 || need > n { return .Err(ERR_INVALID_DATA) }
+        let pixels: Vec<u8> = Vec.with_capacity(lay.info_len + n)
+        for i in 0u64..lay.info_len { pixels.push(info[i]) }
+        vec_push_slice(mut pixels, px.view_of())
+        let uw = match conv_word(usage) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if kind == 80u32 {
+            return ww_emit(mut w, 0x0D33u16, [
+                uw,
+                match conv_word(match ww_rec_u(rec, 72u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) },
+                match conv_word(rop) { .Ok(v) => v, .Err(e) => return .Err(e) },
+                match ww_rec_coord(rec, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+                match ww_rec_coord(rec, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+                match conv_word(match ww_rec_u(rec, 44u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) },
+                match conv_word(match ww_rec_u(rec, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) { .Ok(v) => v, .Err(e) => return .Err(e) },
+                match ww_rec_coord(rec, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+                match ww_rec_coord(rec, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ], pixels.view_of())
+        }
+        return ww_emit(mut w, 0x0F43u16, [
+            (rop & 0xFFFFu32).to_u16(),
+            (rop >> 16u32).to_u16(),
+            uw,
+            match ww_rec_coord(rec, 44u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 36u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 32u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 76u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 72u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 28u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+            match ww_rec_coord(rec, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) },
+        ], pixels.view_of())
+    }
+    .Err(ERR_NOT_SUPPORTED)
+}
+
+priv fn ww_mapping_axis(f0: i64, f2: i64, px: i32, mm: i32, mode: i32, axis: i32) -> Result<(i32, i32), u32> {
+    let den = mm.to_i64() * 100i64
+    if px <= 0i32 || den <= 0i64 { return .Err(ERR_INVALID_DATA) }
+    let ext = match muldiv_i64_i32_i64(f2 - f0, px, den) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let org = if mode == 1i32 || mode == 7i32 || mode == 8i32 {
+        match muldiv_i64_i32_i64(f0, px, den) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else if mode >= 2i32 && mode <= 6i32 {
+        let v = if axis == 0i32 { f0 } else { -f0 }
+        let p = match mode {
+            2i32 => match muldiv_i64_i32_i64(v, 1i32, 10i64) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            3i32 => {
+                let adj = v + (if axis == 0i32 && v < 0i64 { 1i64 } else { 0i64 })
+                if adj < -2147483648i64 || adj > 2147483647i64 { return .Err(ERR_NOT_SUPPORTED) }
+                adj.to_i32()
+            }
+            4i32 => match muldiv_i64_i32_i64(v, 10i32, 254i64) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            5i32 => match muldiv_i64_i32_i64(v, 100i32, 254i64) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            _ => match muldiv_i64_i32_i64(v, 1440i32, 2540i64) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        }
+        let .Ok(pa) = try std.i32.checked_add(p, axis) else { return .Err(ERR_NOT_SUPPORTED) }
+        pa
+    } else {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    .Ok((org, ext))
+}
+
+priv fn wrap_placeable(raw: [u8], b0: i32, b1: i32, b2: i32, b3: i32, dpi: u16) -> Result<Vec<u8>, u32> {
+    let file: Vec<u8> = Vec.with_capacity(raw.len() + 22u64)
+    vec_push_u32_le(mut file, 0x9AC6_CDD7u32)
+    vec_push_u16_le(mut file, 0u16)
+    vec_push_u16_le(mut file, match conv_signed(b0.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    vec_push_u16_le(mut file, match conv_signed(b1.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    vec_push_u16_le(mut file, match conv_signed(b2.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    vec_push_u16_le(mut file, match conv_signed(b3.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) })
+    vec_push_u16_le(mut file, dpi)
+    vec_push_u32_le(mut file, 0u32)
+    let xor_sum = 0u16
+    for i in 0u64..10u64 {
+        let w = file[i * 2u64].to_u16() | (file[i * 2u64 + 1u64].to_u16() << 8u16)
+        xor_sum = xor_sum ^ w
+    }
+    vec_push_u16_le(mut file, xor_sum)
+    vec_push_slice(mut file, raw)
+    .Ok(move file)
+}
+
+pub fn emf_to_wmf_serialize(
+    bits: [u8],
+    has_map: bool,
+    mode: i32,
+    dev_w: i32,
+    dev_h: i32,
+    mm_w: i32,
+    mm_h: i32,
+    flags: i32,
+) -> Result<Vec<u8>, u32> needs { Gdi32BHost } {
+    let slots = ((sl_u32_le(bits, 56u64) ?? 0u32) & 0xFFFFu32).to_u16()
+    let w = WmfWriter {
+        bytes: vec_zeroed(18u64)
+        max_record: 0u32
+        handles: Map.new()
+        font_pages: Map.new()
+        page: Gdi32BHost.get_acp()
+        saved_pages: []
+        free: []
+        total: 0u16
+        slots
+    }
+    let embedded = (flags & 1i32) != 0i32
+    if embedded {
+        if ww_embed(mut w, bits) is .Err(e) { return .Err(e) }
+    }
+    let make_place = false
+    let pb0 = 0i32
+    let pb1 = 0i32
+    let pb2 = 0i32
+    let pb3 = 0i32
+    let p_dpi = 96u16
+    if has_map {
+        let f0 = (sl_i32_le(bits, 24u64) ?? 0i32).to_i64()
+        let f1 = (sl_i32_le(bits, 28u64) ?? 0i32).to_i64()
+        let f2 = (sl_i32_le(bits, 32u64) ?? 0i32).to_i64()
+        let f3 = (sl_i32_le(bits, 36u64) ?? 0i32).to_i64()
+        let ax0 = match ww_mapping_axis(f0, f2, dev_w, mm_w, mode, 0i32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let ax1 = match ww_mapping_axis(f1, f3, dev_h, mm_h, mode, 1i32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ww_emit(mut w, 0x0103u16, [i16_to_u16(mode.to_i16())], []) is .Err(e) { return .Err(e) }
+        let oy = match conv_signed(ax1.0.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let ox = match conv_signed(ax0.0.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ww_emit(mut w, 0x020Bu16, [oy, ox], []) is .Err(e) { return .Err(e) }
+        if ax0.1 != 0i32 && ax1.1 != 0i32 {
+            let ey = match conv_signed(ax1.1.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let ex = match conv_signed(ax0.1.cast_unsigned()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if ww_emit(mut w, 0x020Cu16, [ey, ex], []) is .Err(e) { return .Err(e) }
+        }
+        if (flags & 2i32) != 0i32 {
+            make_place = true
+            pb0 = ax0.0
+            pb1 = ax1.0
+            pb2 = std.i32.saturating_add(ax0.0, ax0.1)
+            pb3 = std.i32.saturating_add(ax1.0, ax1.1)
+            p_dpi = match mode {
+                2i32 => 254u16
+                3i32 => 2540u16
+                4i32 => 100u16
+                5i32 => 1000u16
+                6i32 => 1440u16
+                _ => {
+                    let r = std.f64.round(dev_w.to_f64() * 25.4 / mm_w.to_f64())
+                    if r < 1.0 { 1u16 } else if r > 65535.0 { 65535u16 } else { r.to_u16() }
+                }
+            }
+        }
+    }
+    let off = (sl_u32_le(bits, 4u64) ?? 0u32).to_u64()
+    if off > bits.len() { return .Err(ERR_INVALID_DATA) }
+    while true {
+        if bits.len() - off < 8u64 { return .Err(ERR_INVALID_DATA) }
+        let kind = sl_u32_le(bits, off) ?? 0u32
+        let size = (sl_u32_le(bits, off + 4u64) ?? 0u32).to_u64()
+        if size < 8u64 || (size & 3u64) != 0u64 || size > bits.len() - off { return .Err(ERR_INVALID_DATA) }
+        if kind == 14u32 { break }
+        let .Some(rec) = sl_copy(bits, off, size) else { return .Err(ERR_INVALID_DATA) }
+        if ww_command(mut w, kind, rec.view_of()) is .Err(e) { return .Err(e) }
+        off += size
+    }
+    if ww_emit(mut w, 0u16, [], []) is .Err(e) { return .Err(e) }
+    let words = (w.bytes.len() / 2u64).to_u32()
+    w.bytes[0u64] = 1u8
+    w.bytes[1u64] = 0u8
+    w.bytes[2u64] = 9u8
+    w.bytes[3u64] = 0u8
+    w.bytes[4u64] = 0u8
+    w.bytes[5u64] = 3u8
+    vec_put_u32_le(mut w.bytes, 6u64, words)
+    vec_put_u16_le(mut w.bytes, 10u64, w.total)
+    vec_put_u32_le(mut w.bytes, 12u64, w.max_record)
+    if embedded && w.bytes.len() >= 42u64 {
+        let sum = wmf_checksum16(w.bytes.view_of())
+        vec_put_u16_le(mut w.bytes, 40u64, std.u16.wrapping_neg(sum))
+    }
+    if make_place {
+        return wrap_placeable(w.bytes.view_of(), pb0, pb1, pb2, pb3, p_dpi)
+    }
+    .Ok(move w.bytes)
+}
+
+pub fn gdi_get_win_meta_file_bits(s: Gdi32BState, hemf: u64, size: u32, dst: u64, mode: i32, reference: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let ty = lookup_object_type(s, reference)
+    if ty != OBJ_DC && ty != OBJ_MEMDC && ty != OBJ_ENHMETADC {
+        let _ = emf_fail(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(bits) = emf_get_bits_clone(s, hemf) else { return 0u32 }
+    let dev_w = Gdi32BHost.get_device_caps(reference, 8i32)
+    let dev_h = Gdi32BHost.get_device_caps(reference, 10i32)
+    let mm_w = Gdi32BHost.get_device_caps(reference, 4i32)
+    let mm_h = Gdi32BHost.get_device_caps(reference, 6i32)
+    if dev_w == 0i32 {
+        if lookup_dc_snapshot(s, reference) is .Some(dc) {
+            dev_w = dc.dev_w
+            dev_h = dc.dev_h
+            mm_w = dc.mm_w
+            mm_h = dc.mm_h
+        }
+    }
+    match emf_to_wmf_serialize(bits.view_of(), true, mode, dev_w, dev_h, mm_w, mm_h, 1i32) {
+        .Ok(bytes) => emf_output_bytes(bytes.view_of(), 0u64, bytes.len(), size, dst)
+        .Err(e) => {
+            let _ = emf_fail(e)
+            0u32
+        }
+    }
+}

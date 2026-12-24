@@ -1,0 +1,900 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_gdi32_b` covering the 170-export dispatch contract,
+// fail-closed `Gdi32BHost.Unavailable`, ICM, paths, WMF, EMF (storage,
+// recording, `WMFC` conversion, server handles), print/printer spooling,
+// text measurement/`ExtTextOut`, and font metrics/outlines/placement/resources.
+
+namespace win32_gdi32_b
+
+priv const MOCK_DC: u64 = 0x1000_0001u64
+priv const MOCK_FONT: u64 = 0x0000_1234u64
+priv const MOCK_FACE: u64 = 0x0000_0010u64
+priv const MOCK_FILE_ID: u64 = 0x0000_0020u64
+priv const MOCK_RES_TOK: u64 = 0x0000_0030u64
+priv const MOCK_HEAP_SIZE: u64 = 1024u64
+
+priv fn test_alloc(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = eff * pages
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn test_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+}
+
+priv fn put_be16(mut v: Vec<u8>, off: u64, val: u16) {
+    v[off] = ((val >> 8u16) & 0xFFu16).to_u8()
+    v[off + 1u64] = (val & 0xFFu16).to_u8()
+}
+
+priv fn put_be32(mut v: Vec<u8>, off: u64, val: u32) {
+    v[off] = ((val >> 24u32) & 0xFFu32).to_u8()
+    v[off + 1u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = (val & 0xFFu32).to_u8()
+}
+
+priv fn mock_minimal_sfnt() -> Vec<u8> {
+    // 1-table SFNT ('head' at offset 28, length 4).
+    let v = vec_zeroed(32u64)
+    v[0u64] = 0u8
+    v[1u64] = 1u8
+    v[2u64] = 0u8
+    v[3u64] = 0u8
+    put_be16(mut v, 4u64, 1u16)
+    v[12u64] = 104u8
+    v[13u64] = 101u8
+    v[14u64] = 97u8
+    v[15u64] = 100u8
+    put_be32(mut v, 20u64, 28u32)
+    put_be32(mut v, 24u64, 4u32)
+    v[28u64] = 0xDEu8
+    v[29u64] = 0xADu8
+    v[30u64] = 0xBEu8
+    v[31u64] = 0xEFu8
+    move v
+}
+
+priv fn mock_os2() -> Vec<u8> {
+    let v = vec_zeroed(96u64)
+    put_be16(mut v, 0u64, 4u16)      // version
+    put_be16(mut v, 2u64, 600u16)    // xAvgCharWidth
+    put_be16(mut v, 4u64, 400u16)    // usWeightClass
+    put_be16(mut v, 8u64, 0x0002u16) // fsType
+    put_be16(mut v, 10u64, 650u16)   // sub x size
+    put_be16(mut v, 12u64, 600u16)   // sub y size
+    put_be16(mut v, 16u64, 140u16)   // sub y offset
+    put_be16(mut v, 20u64, 600u16)   // sup y size
+    put_be16(mut v, 24u64, 480u16)   // sup y offset
+    put_be16(mut v, 26u64, 50u16)    // yStrikeoutSize
+    put_be16(mut v, 28u64, 250u16)   // yStrikeoutPosition
+    v[32u64] = 2u8
+    v[33u64] = 11u8
+    put_be32(mut v, 42u64, 1u32)     // ulUnicodeRange1
+    put_be16(mut v, 62u64, 0x0040u16) // fsSelection regular
+    put_be16(mut v, 64u64, 32u16)    // firstChar
+    put_be16(mut v, 66u64, 126u16)   // lastChar
+    put_be16(mut v, 68u64, 800u16)   // sTypoAscender
+    put_be16(mut v, 70u64, i16_to_u16(-200i16)) // sTypoDescender
+    put_be16(mut v, 72u64, 100u16)   // sTypoLineGap
+    put_be32(mut v, 78u64, 1u32)     // ulCodePageRange1 (Latin-1)
+    put_be16(mut v, 86u64, 500u16)   // sxHeight
+    put_be16(mut v, 88u64, 700u16)   // sCapHeight
+    move v
+}
+
+priv fn mock_head() -> Vec<u8> {
+    let v = vec_zeroed(54u64)
+    put_be16(mut v, 18u64, 1000u16)
+    put_be16(mut v, 36u64, i16_to_u16(-100i16))
+    put_be16(mut v, 38u64, i16_to_u16(-200i16))
+    put_be16(mut v, 40u64, 1100u16)
+    put_be16(mut v, 42u64, 900u16)
+    put_be16(mut v, 46u64, 8u16)
+    move v
+}
+
+priv fn mock_hhea() -> Vec<u8> {
+    let v = vec_zeroed(36u64)
+    put_be16(mut v, 4u64, 800u16)
+    put_be16(mut v, 6u64, i16_to_u16(-200i16))
+    put_be16(mut v, 8u64, 100u16)
+    put_be16(mut v, 10u64, 1000u16)
+    put_be16(mut v, 12u64, 100u16) // minLSB
+    put_be16(mut v, 14u64, 50u16)  // minRSB
+    put_be16(mut v, 18u64, 1u16)   // caretSlopeRise
+    put_be16(mut v, 20u64, 0u16)   // caretSlopeRun
+    move v
+}
+
+priv fn mock_post() -> Vec<u8> {
+    let v = vec_zeroed(32u64)
+    put_be32(mut v, 4u64, 0u32)
+    put_be16(mut v, 8u64, i16_to_u16(-100i16))
+    put_be16(mut v, 10u64, 50u16)
+    move v
+}
+
+priv fn mock_kern() -> Vec<u8> {
+    // OpenType format 0 horizontal subtable, 1 pair: (65 'A', 86 'V') -> -128.
+    [
+        0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 20u8, 0u8, 1u8,
+        0u8, 1u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 65u8, 0u8, 86u8, 0xFFu8, 0x80u8,
+    ]
+}
+
+priv fn mock_fvar() -> Vec<u8> {
+    let v = vec_zeroed(36u64)
+    put_be32(mut v, 0u64, 0x0001_0000u32)
+    put_be16(mut v, 4u64, 16u16)
+    put_be16(mut v, 8u64, 1u16)
+    put_be16(mut v, 10u64, 20u16)
+    put_be32(mut v, 16u64, make_tag_be(119u8, 103u8, 104u8, 116u8)) // 'wght'
+    put_be32(mut v, 20u64, 100u32 << 16u32)
+    put_be32(mut v, 24u64, 400u32 << 16u32)
+    put_be32(mut v, 28u64, 900u32 << 16u32)
+    move v
+}
+
+priv fn mock_valid_wmf() -> Vec<u8> {
+    // 18-byte header + 6-byte EOF record = 24 bytes (12 words, max_rec = 3 words).
+    let v: Vec<u8> = []
+    vec_push_u16_le(mut v, 1u16)  // mtType = memory
+    vec_push_u16_le(mut v, 9u16)  // mtHeaderSize = 9 words
+    vec_push_u16_le(mut v, 0x0300u16)
+    vec_push_u32_le(mut v, 12u32) // mtSize = 12 words
+    vec_push_u16_le(mut v, 0u16)  // mtNoObjects
+    vec_push_u32_le(mut v, 3u32)  // mtMaxRecord
+    vec_push_u16_le(mut v, 0u16)  // mtNoParameters
+    vec_push_u32_le(mut v, 3u32)  // EOF rdSize
+    vec_push_u16_le(mut v, 0u16)  // EOF rdFunction
+    move v
+}
+
+priv layer MockHost(heap_va: u64): Gdi32BHost {
+    fn get_object_type(h: u64) -> u32 {
+        if h == MOCK_DC { OBJ_MEMDC } else if h == MOCK_FONT { OBJ_FONT } else { 0u32 }
+    }
+    fn is_stock_object(_h: u64) -> bool { false }
+    fn stock_index(_h: u64) -> Option<u32> { .None }
+    fn get_stock_object(_idx: i32) -> u64 { 0u64 }
+    fn dc_snapshot(hdc: u64) -> Option<DcSnapshot> {
+        if hdc != MOCK_DC { return .None }
+        .Some(DcSnapshot {
+            font_handle: MOCK_FONT
+            bitmap_handle: 0x2000_0001u64
+            bitmap_valid_write: true
+            bitmap_w: 256i32
+            bitmap_h: 128i32
+            dev_w: 256i32
+            dev_h: 128i32
+            mm_w: 68i32
+            mm_h: 34i32
+        })
+    }
+    fn dc_resolve_font(hdc: u64) -> Option<FontData> {
+        if hdc != MOCK_DC { return .None }
+        .Some(FontData { height: -16i32, charset: 0u8, face: "MockSans" })
+    }
+    fn font_data_by_handle(hfont: u64) -> Option<FontData> {
+        if hfont != MOCK_FONT { return .None }
+        .Some(FontData { height: -16i32, charset: 0u8, face: "MockSans" })
+    }
+    fn dc_set_current_pos(hdc: u64, _x: i32, _y: i32) -> bool { hdc == MOCK_DC }
+    fn dc_set_char_extra(hdc: u64, _extra: i32) -> Option<i32> {
+        if hdc == MOCK_DC { .Some(0i32) } else { .None }
+    }
+    fn dc_set_text_justification(hdc: u64, _be: i32, _br: i32) -> bool { hdc == MOCK_DC }
+    fn dc_pen_info(_hdc: u64) -> Option<PenInfo> { .None }
+    fn dc_object_serialize(_h: u64) -> Option<HostGdiObj> { .None }
+    fn get_device_caps(hdc: u64, index: i32) -> i32 {
+        if hdc == MOCK_DC && (index == 88i32 || index == 90i32) { 96i32 } else { 0i32 }
+    }
+    fn get_text_metrics_w(hdc: u64) -> Option<TextMetricW> {
+        if hdc != MOCK_DC { return .None }
+        .Some(TextMetricW { height: 16i32, ascent: 13i32, descent: 3i32, ave_char_width: 10i32, max_char_width: 16i32, digitized_aspect_x: 96i32, digitized_aspect_y: 96i32, charset: 0u8 })
+    }
+    fn get_current_object(hdc: u64, obj_type: u32) -> u64 {
+        if hdc == MOCK_DC && obj_type == OBJ_FONT { MOCK_FONT } else { 0u64 }
+    }
+    fn save_dc(hdc: u64) -> i32 { if hdc == MOCK_DC { 1i32 } else { 0i32 } }
+    fn restore_dc(hdc: u64, _level: i32) -> bool { hdc == MOCK_DC }
+    fn select_object(_hdc: u64, _h: u64) -> u64 { 0u64 }
+    fn delete_object(_h: u64) -> bool { true }
+    fn create_font_indirect_w(lf92: [u8]) -> u64 { if lf92.len() == 92u64 { MOCK_FONT } else { 0u64 } }
+    fn font_set_design(hfont: u64, _design: [i32]) -> bool { hfont == MOCK_FONT }
+    fn create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0x3000_0001u64 }
+    fn get_clip_rgn(_hdc: u64, _hrgn: u64) -> i32 { 0i32 }
+    fn ext_select_clip_rgn(_hdc: u64, _hrgn: u64, _mode: i32) -> i32 { 2i32 }
+    fn ext_create_region(_data: [u8]) -> u64 { 0u64 }
+    fn create_region_from_rects(_rects: [GdiRect]) -> u64 { 0x3000_0002u64 }
+    fn create_region_from_contours(_contours: [Vec<GdiPoint>], _winding: bool) -> u64 { 0x3000_0003u64 }
+    fn render_path(_hdc: u64, _contours: [Vec<GdiPoint>], _closed: [bool], _fill: bool, _stroke: bool) -> bool { true }
+    fn stroke_expand_path(_contours: [Vec<GdiPoint>], _closed: [bool], _width_bits: u64, _cap: i32, _join: i32, _miter_bits: u64) -> Option<Vec<PathSeg>> { .None }
+    fn dc_opaque_fill_rect(hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _colorref: u32) -> bool { hdc == MOCK_DC }
+    fn dc_reset_printer_mode(_hdc: u64, _devmode_w: [u8], _use_defaults: bool) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn gdi_call(_hdc: u64, _op: u32, _args: GdiCallArgs, _bytes_a: [u8], _bytes_b: [u8]) -> Option<u64> { .None }
+    fn gdi_call_xform(_hdc: u64, _op: u32, _xf: XForm, _mode: u32) -> Option<u64> { .None }
+    fn gdi_call_dib_blt(_hdc: u64, _op: u32, _x: i32, _y: i32, _w: i32, _h: i32, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _rop: u32, _usage: u32, _bg: u32, _xf: XForm, _info: [u8], _bits: [u8]) -> Option<u64> { .None }
+
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn call_guest5(_addr: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 { 0u64 }
+
+    fn fs_read_file(path: str, max_bytes: u64) -> Result<HostFileBytes, u32> {
+        if path.ends_with("mock.ttf") {
+            let b = mock_minimal_sfnt()
+            let n = if max_bytes < b.len() { max_bytes } else { b.len() }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n { out.push(b[i]) }
+            return .Ok(HostFileBytes { bytes: move out, write_time: 123456u64 })
+        }
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+    fn fs_write_file(_path: str, _bytes: [u8], _create_new: bool) -> u32 { ERR_NOT_SUPPORTED }
+    fn fs_file_exists(path: str) -> bool { path.ends_with("mock.ttf") }
+    fn fs_to_absolute(path: str) -> str { path.clone() }
+    fn fs_is_valid_vfs_path(_path: str) -> bool { false }
+    fn fs_is_device_name(_path: str) -> bool { false }
+    fn fs_is_unc_path(path: str) -> bool { path.starts_with("\\\\") || path.starts_with("//") }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+
+    fn heap_alloc_zeroed(size: u64) -> u64 { if size <= MOCK_HEAP_SIZE { heap_va } else { 0u64 } }
+    fn global_alloc_zeroed(_flags: u32, _size: u64) -> u64 { 0u64 }
+    fn global_free(_h: u64) {}
+    fn global_size(_h: u64) -> u64 { 0u64 }
+    fn global_lock(_h: u64) -> u64 { 0u64 }
+    fn global_unlock(_h: u64) {}
+
+    fn get_acp() -> u32 { 65001u32 }
+    fn get_oemcp() -> u32 { 437u32 }
+    fn is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn mb_to_wide(_cp: u32, _bytes: [u8], _strict: bool) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Option<(Vec<u8>, bool)> { .None }
+    fn display_dpi() -> i32 { 96i32 }
+
+    fn wmf_to_emf(_wmf_bytes: [u8], _dev_w: i32, _dev_h: i32, _mm_w: i32, _mm_h: i32, _mode: i32, _x: i32, _y: i32) -> Result<Vec<u8>, u32> { .Err(ERR_NOT_SUPPORTED) }
+
+    fn spool_has_drivers() -> bool { false }
+    fn spool_open_printer(_name: str, _datatype: str, _devmode_w: [u8], _access: u32) -> Option<u64> { .None }
+    fn spool_open_job_source(_doc_name: str, _expected_printer: str) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn spool_close_printer(_h: u64) {}
+    fn spool_start_doc(_h: u64, _title: str, _datatype: str) -> u32 { 0u32 }
+    fn spool_start_page(_h: u64) -> bool { false }
+    fn spool_write(_h: u64, _bytes: [u8]) -> bool { false }
+    fn spool_read(_h: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn spool_seek(_h: u64, _delta: i64) -> Option<i64> { .None }
+    fn spool_end_page(_h: u64) -> bool { false }
+    fn spool_end_doc(_h: u64, _abort: bool) -> bool { false }
+    fn spool_queue_matches_driver(_queue_name: str, _driver_name: str) -> bool { false }
+    fn spool_wait_message(_ms: u32) {}
+
+    fn icm_load_profile(_path: str) -> Option<Vec<u8>> { .None }
+    fn icm_standard_srgb_profile() -> Option<str> { .Some("sRGB Color Space Profile.icm") }
+    fn icm_mapper_create(_header17: [u32], _profile: [u8]) -> Option<u64> { .None }
+    fn icm_mapper_between(_src_profile: [u8], _dst_profile: [u8]) -> Option<u64> { .None }
+    fn icm_mapper_release(_id: u64) {}
+    fn icm_mapper_in_gamut(_id: u64, _colorref: u32) -> bool { false }
+    fn icm_device_has_profile(_device: str) -> bool { false }
+    fn icm_register_cmm(_cmm: u32, _dll: str) -> bool { false }
+    fn icm_unregister_cmm(_cmm: u32) -> bool { false }
+    fn icm_update_legacy(_profile: str, _command: u32) -> bool { false }
+
+    fn has_truetype_rasterizer() -> bool { true }
+    fn font_parse_resource(_bytes: [u8]) -> Option<HostFontResource> {
+        .Some(HostFontResource {
+            host_token: MOCK_RES_TOK
+            members: [HostResourceMember {
+                family: "MockSans"
+                full_name: "MockSans Regular"
+                postscript_name: "MockSans-Regular"
+                italic: false
+                weight: 400i32
+                offset: 0u32
+            }]
+        })
+    }
+    fn font_release_resource(_host_token: u64) {}
+    fn font_open_resource_face(host_token: u64, index: u64, _size_px_bits: u64) -> Option<u64> {
+        if host_token == MOCK_RES_TOK && index == 0u64 { .Some(MOCK_FACE) } else { .None }
+    }
+    fn font_open_face(_font: FontData) -> Option<u64> { .Some(MOCK_FACE) }
+    fn font_close_face(_face: u64) {}
+    fn font_face_info(face: u64) -> Option<HostFaceInfo> {
+        if face != MOCK_FACE { return .None }
+        .Some(HostFaceInfo {
+            size_px_bits: 16.0f64.to_bits()
+            units_per_em: 1000u32
+            ascent_bits: 13.0f64.to_bits()
+            descent_bits: 3.0f64.to_bits()
+            leading_bits: 0.0f64.to_bits()
+            slant_angle_bits: 0.0f64.to_bits()
+            cap_height_bits: 11.0f64.to_bits()
+            x_height_bits: 8.0f64.to_bits()
+            underline_thickness_bits: 1.0f64.to_bits()
+            underline_pos_bits: (-2.0f64).to_bits()
+            symbolic_traits: 0u32
+            format: 3i32
+            glyph_count: 256u32
+            linked: true
+            family: "MockSans"
+            full_name: "MockSans Regular"
+            style: "Regular"
+            unique_name: "MockSans-1.0"
+        })
+    }
+    fn font_face_table(face: u64, tag_be: u32) -> Option<Vec<u8>> {
+        if face != MOCK_FACE { return .None }
+        if tag_be == make_tag_be(79u8, 83u8, 47u8, 50u8) { return .Some(mock_os2()) }
+        if tag_be == make_tag_be(104u8, 101u8, 97u8, 100u8) { return .Some(mock_head()) }
+        if tag_be == make_tag_be(104u8, 104u8, 101u8, 97u8) { return .Some(mock_hhea()) }
+        if tag_be == make_tag_be(112u8, 111u8, 115u8, 116u8) { return .Some(mock_post()) }
+        if tag_be == make_tag_be(107u8, 101u8, 114u8, 110u8) { return .Some(mock_kern()) }
+        if tag_be == make_tag_be(102u8, 118u8, 97u8, 114u8) { return .Some(mock_fvar()) }
+        if tag_be == make_tag_be(103u8, 108u8, 121u8, 102u8) { return .Some([0u8, 0u8, 0u8, 0u8]) }
+        .None
+    }
+    fn font_face_coverage(face: u64) -> Option<Vec<u8>> {
+        if face != MOCK_FACE { return .None }
+        let bits = vec_zeroed(8192u64)
+        bits[8u64] = 0b0000_0111u8 // 64, 65, 66 ('@', 'A', 'B')
+        bits[0xD800u64 / 8u64] = 0x01u8 // surrogate must be skipped
+        .Some(move bits)
+    }
+    fn font_face_glyphs(face: u64, units: [u16]) -> Option<Vec<u16>> {
+        if face != MOCK_FACE { return .None }
+        let out: Vec<u16> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() {
+            let u = units[i]
+            out.push(if u >= 32u16 && u < 127u16 { u } else { 0u16 })
+        }
+        .Some(move out)
+    }
+    fn font_face_metrics(face: u64, glyphs: [u16]) -> Option<Vec<HostGlyphMetric>> {
+        if face != MOCK_FACE { return .None }
+        let out: Vec<HostGlyphMetric> = Vec.with_capacity(glyphs.len())
+        for _ in 0u64..glyphs.len() {
+            out.push(HostGlyphMetric {
+                bx_bits: 1.0f64.to_bits()
+                by_bits: 0.0f64.to_bits()
+                bw_bits: 8.0f64.to_bits()
+                bh_bits: 12.0f64.to_bits()
+                adv_x_bits: 10.0f64.to_bits()
+                adv_y_bits: 0.0f64.to_bits()
+            })
+        }
+        .Some(move out)
+    }
+    fn font_face_file(face: u64, collection: bool) -> Option<HostFontFileInfo> {
+        if face != MOCK_FACE || collection { return .None }
+        .Some(HostFontFileInfo {
+            host_file_id: MOCK_FILE_ID
+            path: "C:\\Fonts\\mock.ttf"
+            write_time: 777u64
+            length: 32u32
+            offset: 0u32
+            index: 0u16
+        })
+    }
+    fn font_file_read_at(host_file_id: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if host_file_id != MOCK_FILE_ID { return .None }
+        let b = mock_minimal_sfnt()
+        if offset + len > b.len() { return .None }
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in 0u64..len { out.push(b[offset + i]) }
+        .Some(move out)
+    }
+    fn font_file_close(_host_file_id: u64) {}
+    fn font_face_glyph_path(face: u64, glyph: u16, _xform: Affine2D) -> Option<Vec<PathSeg>> {
+        if face != MOCK_FACE || glyph == 0u16 || glyph == 32u16 { return .None }
+        .Some([
+            PathSeg { kind: 0i32, x0_bits: 1.0f64.to_bits(), y0_bits: 0.0f64.to_bits() },
+            PathSeg { kind: 1i32, x0_bits: 9.0f64.to_bits(), y0_bits: 0.0f64.to_bits() },
+            PathSeg { kind: 2i32, x0_bits: 9.0f64.to_bits(), y0_bits: 6.0f64.to_bits(), x1_bits: 5.0f64.to_bits(), y1_bits: 12.0f64.to_bits() },
+            PathSeg { kind: 4i32 },
+        ])
+    }
+    fn font_face_render_glyph_gray(_face: u64, _glyph: u16, _xform: Affine2D, width: u32, height: u32, _tx_bits: u64, _ty_bits: u64, _antialias: bool) -> Option<Vec<u8>> {
+        let pitch = ((width.to_u64() + 3u64) / 4u64) * 4u64
+        let v = vec_zeroed(height.to_u64() * pitch)
+        if !v.is_empty() { v[0u64] = 255u8 }
+        .Some(move v)
+    }
+    fn font_enum_system_faces(_requested_lower: str) -> Option<Vec<HostSystemFace>> { .Some([]) }
+    fn font_rasterize_text(hdc: u64, _font: FontData, _runs: [PositionedRun], _glyphs: [PositionedGlyph], _clip_l: i32, _clip_t: i32, _clip_r: i32, _clip_b: i32, _colorref: u32) -> bool {
+        hdc == MOCK_DC
+    }
+
+    fn icu_bidi_visual_order(_units: [u16], _paragraph_rtl: bool) -> Option<Vec<BidiItem>> { .None }
+    fn icu_char_direction(_ch: u16) -> i32 { 0i32 }
+    fn icu_char_mirror(ch: u16) -> u16 { ch }
+    fn usp10_arabic_shape(_units: [u16], _idx: u64, ch: u16, _link_before: bool, _link_after: bool) -> u16 { ch }
+    fn usp10_placement_layout(_hdc: u64, _height: i32, units: [u16], glyphs: [u16], _ligate_max: Option<u16>, _gpos: bool) -> Option<PlacementLayout> {
+        let gs: Vec<u16> = Vec.with_capacity(glyphs.len())
+        let idx: Vec<u64> = Vec.with_capacity(units.len())
+        let kern: Vec<i32> = Vec.with_capacity(glyphs.len())
+        let marks: Vec<bool> = Vec.with_capacity(glyphs.len())
+        for i in 0u64..glyphs.len() {
+            gs.push(glyphs[i])
+            kern.push(0i32)
+            marks.push(false)
+        }
+        for i in 0u64..units.len() { idx.push(i) }
+        .Some(PlacementLayout { glyphs: move gs, indices: move idx, kern: move kern, marks: move marks })
+    }
+    fn usp10_is_zero_width(ch: u16) -> bool { ch == 0x200Cu16 }
+}
+
+test "win32_gdi32_b dispatch catalog, registration, and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_0500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 170u64
+    assert DISPATCH_END == DISPATCH_BASE + 170u64 * 16u64
+    assert DATA_EXPORT_COUNT == 0u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 170u64
+    assert reg.builtin_count() == 170u64
+    let prev = ""
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i) else {
+            assert false
+            return
+        }
+        if i > 0u64 { assert prev < nm }
+        prev = nm.clone()
+        assert export_id_by_name(nm) == .Some(i)
+        let .Some(tok) = export_token(i) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 8u64)
+        assert export_id_from_va(tok) == .Some(i)
+        assert reg.resolve_name(GDI32_DLL, nm)? == .FnPtr(tok)
+    }
+    assert export_name_by_id(170u64).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = Gdi32BState.new()
+        assert !s.is_destroyed()
+        assert s.tracked_vm_count() == 0u64
+        let .Some(_) = guest_vm_alloc_zero(mut s, 64u64) else {
+            assert false
+            return
+        }
+        assert s.tracked_vm_count() == 1u64
+        s.destroy()
+        assert s.is_destroyed()
+        assert s.tracked_vm_count() == 0u64
+        // Idempotent second destroy.
+        s.destroy()
+        assert dispatch_token(mut s, DISPATCH_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "win32_gdi32_b TranslateCharsetInfo, GetRasterizerCaps, SetFontEnumeration" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (va, len) = test_alloc(1u64)
+        let s = Gdi32BState.new()
+        // Null src for ANSI_CHARSET (0) with TCI_SRCCHARSET (1) succeeds.
+        let r = dispatch_by_name(mut s, "TranslateCharsetInfo", Win64Args.from_regs(0u64, va + 1u64, 1u64, 0u64, 0u64))
+        assert r == .Some(1u64)
+        assert rd_u32(va + 1u64) == .Some(0u32)
+        assert rd_u32(va + 5u64) == .Some(1252u32)
+        assert rd_u32(va + 25u64) == .Some(1u32)
+        // TCI_SRCCODEPAGE (2) for Shift-JIS 932 -> charset 128.
+        assert gdi_translate_charset_info(932u64, va + 64u64, 2u32) == 1i32
+        assert rd_u32(va + 64u64) == .Some(128u32)
+        // TCI_SRCFONTSIG (3) reads DWORD from src.
+        let _ = wr_u32(va + 128u64, 1u32 << 31u32)
+        assert gdi_translate_charset_info(va + 128u64, va + 140u64, 3u32) == 1i32
+        assert rd_u32(va + 140u64) == .Some(2u32)
+        assert rd_u32(va + 144u64) == .Some(42u32)
+
+        // Under Unavailable, GetRasterizerCaps honestly reports 0 flags.
+        assert dispatch_by_name(mut s, "GetRasterizerCaps", Win64Args.from_regs(va + 200u64, 6u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+        assert rd_u16(va + 200u64) == .Some(6u16)
+        assert rd_u16(va + 202u64) == .Some(0u16)
+        // Under MockHost, reports TT_AVAILABLE | TT_ENABLED (3).
+        provide { MockHost(va + 1024u64) } {
+            assert gdi_get_rasterizer_caps(va + 200u64, 6u32) == 1i32
+            assert rd_u16(va + 202u64) == .Some(3u16)
+        }
+        assert gdi_set_font_enumeration(mut s, FE_FILTER_TRUETYPE) == 0u32
+        assert gdi_set_font_enumeration(mut s, 0u32) == FE_FILTER_TRUETYPE
+        assert gdi_set_font_enumeration(mut s, 2u32) == GDI_ERROR
+        assert get_last_error() == ERR_INVALID_PARAMETER
+        s.destroy()
+        test_free(va, len)
+    }
+}
+
+test "win32_gdi32_b ICM color spaces and default handle protection" {
+    provide { port_guest_mem.GuestMemSys, Gdi32BHost.Unavailable } {
+        let (va, len) = test_alloc(1u64)
+        let s = Gdi32BState.new()
+        assert s.object_type_of(DEFAULT_COLORSPACE_HANDLE) == OBJ_COLORSPACE
+        assert gdi_delete_color_space(mut s, DEFAULT_COLORSPACE_HANDLE) == 0i32
+        // Build valid LOGCOLORSPACEA (328 bytes) at odd offset va + 1.
+        let src = va + 1u64
+        let _ = wr_u32(src, 0x5053_4F43u32)      // LCS_SIGNATURE 'PSOC'
+        let _ = wr_u32(src + 4u64, 0x400u32)     // version
+        let _ = wr_u32(src + 8u64, 328u32)       // size
+        let _ = wr_u32(src + 12u64, 0x7352_4742u32) // 'sRGB'
+        let _ = wr_u32(src + 16u64, 1u32)        // intent
+        let hcs = gdi_create_color_space_a(mut s, src)
+        assert hcs != 0u64
+        assert has_tag(hcs, HCOLORSPACE_TAG)
+        assert s.object_type_of(hcs) == OBJ_COLORSPACE
+        // Too-short buffer rejected.
+        assert gdi_get_log_color_space_w(s, hcs, va + 513u64, 100u32) == 0i32
+        assert gdi_get_log_color_space_w(s, hcs, va + 513u64, 588u32) == 1i32
+        assert rd_u32(va + 513u64 + 8u64) == .Some(588u32)
+        // Select on MockHost DC.
+        provide { MockHost(va + 2048u64) } {
+            assert gdi_get_color_space(s, MOCK_DC) == DEFAULT_COLORSPACE_HANDLE
+            assert gdi_set_color_space(mut s, MOCK_DC, hcs) == DEFAULT_COLORSPACE_HANDLE
+            assert gdi_get_color_space(s, MOCK_DC) == hcs
+            assert gdi_set_icm_mode(mut s, MOCK_DC, 3i32) == 1i32 // ICM_QUERY -> ICM_OFF
+            assert gdi_set_color_space(mut s, MOCK_DC, DEFAULT_COLORSPACE_HANDLE) == hcs
+        }
+        assert gdi_delete_color_space(mut s, hcs) == 1i32
+        assert gdi_delete_color_space(mut s, hcs) == 0i32
+        // UpdateICMRegKey rejects nonzero reserved.
+        assert dispatch_by_name(mut s, "UpdateICMRegKey", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        s.destroy()
+        test_free(va, len)
+    }
+}
+
+test "win32_gdi32_b paths: BeginPath, PolyDraw, FlattenPath, save/restore, WidenPath" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (va, len) = test_alloc(2u64)
+        let s = Gdi32BState.new()
+        provide { MockHost(va + 4096u64) } {
+            assert gdi_begin_path(mut s, MOCK_DC) == 1i32
+            assert dc_is_recording_path(s, MOCK_DC)
+            // MoveTo (0,0), BezierTo (0,100), (100,100), (100,0) at odd offset.
+            let pts = va + 1u64
+            let _ = wr_point(pts, GdiPoint { x: 0i32, y: 0i32 })
+            let _ = wr_point(pts + 8u64, GdiPoint { x: 0i32, y: 100i32 })
+            let _ = wr_point(pts + 16u64, GdiPoint { x: 100i32, y: 100i32 })
+            let _ = wr_point(pts + 24u64, GdiPoint { x: 100i32, y: 0i32 })
+            let tys = va + 65u64
+            let _ = wr_u8(tys, PT_MOVETO)
+            let _ = wr_u8(tys + 1u64, PT_BEZIERTO)
+            let _ = wr_u8(tys + 2u64, PT_BEZIERTO)
+            let _ = wr_u8(tys + 3u64, PT_BEZIERTO)
+            assert gdi_poly_draw(mut s, MOCK_DC, pts, tys, 4u32) == 1i32
+            assert gdi_close_figure(mut s, MOCK_DC) == 1i32
+            assert gdi_end_path(mut s, MOCK_DC) == 1i32
+            assert gdi_get_path(s, MOCK_DC, 0u64, 0u64, 0i32) == 4i32
+            s.on_dc_saved(MOCK_DC)
+            assert gdi_flatten_path(mut s, MOCK_DC) == 1i32
+            let flat_n = gdi_get_path(s, MOCK_DC, 0u64, 0u64, 0i32)
+            assert flat_n > 4i32
+            // WidenPath fails closed without stroke expander / pen info.
+            assert gdi_widen_path(mut s, MOCK_DC) == 0i32
+            // Restore back to pre-flatten path (4 points).
+            s.on_dc_restored(MOCK_DC, 0u64)
+            assert gdi_get_path(s, MOCK_DC, 0u64, 0u64, 0i32) == 4i32
+            assert gdi_abort_path(mut s, MOCK_DC) == 1i32
+            assert gdi_get_path(s, MOCK_DC, 0u64, 0u64, 0i32) == -1i32
+        }
+        s.destroy()
+        test_free(va, len)
+    }
+}
+
+test "win32_gdi32_b WMF, EMF recording, WMFC round-trip, and server metafile" {
+    provide { port_guest_mem.GuestMemSys, Gdi32BHost.Unavailable } {
+        let (va, len) = test_alloc(4u64)
+        let s = Gdi32BState.new()
+        // WMF create/get/copy/delete.
+        let wmf = mock_valid_wmf()
+        assert wr_bytes(va + 1u64, wmf.view_of())
+        let hmf = gdi_set_meta_file_bits_ex(mut s, wmf.len().to_u32(), va + 1u64)
+        assert hmf != 0u64
+        assert has_tag(hmf, HMETAFILE_TAG)
+        assert s.object_type_of(hmf) == OBJ_METAFILE
+        assert gdi_get_meta_file_bits_ex(s, hmf, 0u32, 0u64) == wmf.len().to_u32()
+        assert gdi_get_meta_file_bits_ex(s, hmf, 64u32, va + 129u64) == wmf.len().to_u32()
+        let hmf2 = gdi_copy_meta_file_w(mut s, hmf, 0u64)
+        assert hmf2 != 0u64 && hmf2 != hmf
+        assert gdi_delete_meta_file(mut s, hmf) == 1i32
+        assert gdi_delete_meta_file(mut s, hmf2) == 1i32
+        // Invalid WMF rejected.
+        assert gdi_set_meta_file_bits_ex(mut s, 4u32, va + 1u64) == 0u64
+
+        // EMF recording with double-NUL description and comment.
+        let desc = "App\0Title\0\0"
+        let desc_u = win32_rt_base.utf8_to_utf16_units(desc)
+        for i in 0u64..desc_u.len() { let _ = wr_u16(va + 256u64 + i * 2u64, desc_u[i]) }
+        let _ = wr_rect(va + 320u64, GdiRect { left: 0i32, top: 0i32, right: 1000i32, bottom: 500i32 })
+        let edc = gdi_create_enh_meta_file_w(mut s, 0u64, 0u64, va + 320u64, va + 256u64)
+        assert edc != 0u64
+        assert gdi_is_meta_file_dc(s, edc) == 1i32
+        assert gdi_is_play_metafile_dc(s, edc) == 0i32
+        assert s.object_type_of(edc) == OBJ_ENHMETADC
+        // MetaDc char_extra & justification.
+        assert gdi_set_text_character_extra(mut s, edc, 3i32) == 0i32
+        assert gdi_get_text_character_extra(s, edc) == 3i32
+        assert gdi_set_text_justification(mut s, edc, 10i32, 2i32) == 1i32
+        let _ = wr_u32(va + 400u64, 0x1234_5678u32)
+        assert gdi_comment(mut s, edc, 4u32, va + 400u64) == 1i32
+        let hemf = gdi_close_enh_meta_file(mut s, edc)
+        assert hemf != 0u64
+        assert has_tag(hemf, HENHMETAFILE_TAG)
+        assert gdi_get_enh_meta_file_header(s, hemf, 0u32, 0u64) >= 88u32
+        assert gdi_get_enh_meta_file_description_w(s, hemf, 0u32, 0u64) == desc_u.len().to_u32()
+        // SetEnhMetaFileBits bad signature preserves LastError.
+        set_last_error(42u32)
+        let _ = wr_u32(va + 500u64, 1u32)
+        assert gdi_set_enh_meta_file_bits(mut s, 88u32, va + 500u64) == 0u64
+        assert get_last_error() == 42u32
+        // GetWinMetaFileBits requires a valid reference DC; verify WMFC round-trip with MockHost.
+        assert gdi_get_win_meta_file_bits(s, hemf, 0u32, 0u64, MM_ANISOTROPIC, 0u64) == 0u32
+        assert get_last_error() == ERR_INVALID_HANDLE
+        let hemf_rt = 0u64
+        provide { MockHost(va + 8192u64) } {
+            let wlen = gdi_get_win_meta_file_bits(s, hemf, 0u32, 0u64, MM_ANISOTROPIC, MOCK_DC)
+            assert wlen > 0u32 && wlen < 3072u32
+            assert gdi_get_win_meta_file_bits(s, hemf, wlen, va + 1024u64, MM_ANISOTROPIC, MOCK_DC) == wlen
+            hemf_rt = gdi_set_win_meta_file_bits(mut s, wlen, va + 1024u64, 0u64, 0u64)
+        }
+        assert hemf_rt != 0u64
+        assert gdi_get_enh_meta_file_description_w(s, hemf_rt, 0u32, 0u64) == desc_u.len().to_u32()
+        // Server metafile round-trip.
+        let srv = gdi_convert_enh_meta_file(mut s, hemf)
+        assert has_tag(srv, HSERVERMF_TAG)
+        let loc = gdi_create_local_enh_meta_file(mut s, srv)
+        assert loc != 0u64 && loc != hemf
+        assert gdi_delete_enh_meta_file(mut s, hemf) == 1i32
+        assert gdi_delete_enh_meta_file(mut s, hemf_rt) == 1i32
+        assert gdi_delete_enh_meta_file(mut s, loc) == 1i32
+
+        // 16-bit WMF recording DC rejects BeginPath & GdiComment.
+        let mdc = gdi_create_meta_file_w(mut s, 0u64)
+        assert mdc != 0u64
+        assert s.object_type_of(mdc) == OBJ_METADC
+        assert gdi_begin_path(mut s, mdc) == 0i32
+        assert get_last_error() == ERR_NOT_SUPPORTED
+        assert gdi_comment(mut s, mdc, 4u32, va + 400u64) == 0i32
+        let wmf_h = gdi_close_meta_file(mut s, mdc)
+        assert wmf_h != 0u64
+        assert gdi_delete_meta_file(mut s, wmf_h) == 1i32
+
+        // Print spool init fail-closed + GdiConvertToDevmodeW.
+        assert gdi_init_spool() == 0u32
+        assert get_last_error() == ERR_UNKNOWN_PRINTER_DRIVER
+        assert gdi_get_spool_message(0u64, 0u32, 0u64, 0u32) == 0u32
+        let dma = va + 4096u64
+        let _ = wr_bytes(dma, "MockPrn")
+        let _ = wr_u16(dma + 36u64, 156u16) // dmSize
+        let _ = wr_u16(dma + 38u64, 0u16)   // dmDriverExtra
+        let _ = wr_u32(dma + 40u64, 1u32)   // dmFields
+        provide { MockHost(va + 8192u64) } {
+            let dmw = gdi_convert_to_devmode_w(dma)
+            assert dmw == va + 8192u64
+            assert rd_u16(dmw) == .Some(77u16) // 'M'
+            assert rd_u16(dmw + 68u64) == .Some(220u16)
+        }
+        s.destroy()
+        test_free(va, len)
+    }
+}
+
+test "win32_gdi32_b text, font metrics, outlines, placement, and resources" {
+    provide { port_guest_mem.GuestMemSys, Gdi32BHost.Unavailable } {
+        let (va, len) = test_alloc(4u64)
+        let s = Gdi32BState.new()
+        provide { MockHost(va + 12288u64) } {
+            // GetTextFaceW includes NUL; GetTextFaceA excludes NUL.
+            assert gdi_get_text_face_w(s, MOCK_DC, 0i32, 0u64) == 9i32
+            assert gdi_get_text_face_w(s, MOCK_DC, 32i32, va) == 9i32
+            assert gdi_get_text_face_a(s, MOCK_DC, 0i32, 0u64) == 9i32
+            assert gdi_get_text_face_a(s, MOCK_DC, 32i32, va + 64u64) == 8i32
+            assert gdi_get_code_page(s, MOCK_DC) == 1252u32
+            assert gdi_font_is_linked(s, MOCK_DC) == 1i32
+
+            // Char widths & ABC widths.
+            assert gdi_get_char_width32_w(s, MOCK_DC, 65u32, 66u32, va + 128u64) == 1i32
+            assert rd_i32(va + 128u64) == .Some(10i32)
+            assert rd_i32(va + 132u64) == .Some(10i32)
+            assert gdi_get_char_abc_widths_w(s, MOCK_DC, 65u32, 65u32, va + 160u64) == 1i32
+            assert rd_i32(va + 160u64) == .Some(1i32)
+            assert rd_i32(va + 164u64) == .Some(8i32)
+            assert rd_i32(va + 168u64) == .Some(1i32)
+            assert gdi_get_char_width_info(s, MOCK_DC, va + 192u64) == 1i32
+
+            // Glyph indices with GGI_MARK_NONEXISTING_GLYPHS and count == -1 for A.
+            let _ = wr_u16(va + 220u64, 65u16)
+            let _ = wr_u16(va + 222u64, 0x0391u16)
+            assert gdi_get_glyph_indices_w(s, MOCK_DC, va + 220u64, 2i32, va + 224u64, 1u32) == 2u32
+            assert rd_u16(va + 224u64) == .Some(65u16)
+            assert rd_u16(va + 226u64) == .Some(0xFFFFu16)
+            let _ = wr_bytes(va + 240u64, "AB\0")
+            assert gdi_get_glyph_indices_a(s, MOCK_DC, va + 240u64, -1i32, va + 248u64, 0u32) == 2u32
+
+            // Text extent.
+            assert gdi_get_text_extent_ex_point_a(s, MOCK_DC, va + 240u64, 2i32, 15i32, va + 260u64, va + 264u64, va + 280u64) == 1i32
+            assert rd_i32(va + 260u64) == .Some(1i32)
+            assert rd_i32(va + 264u64) == .Some(10i32)
+            assert rd_i32(va + 268u64) == .Some(20i32)
+            assert rd_i32(va + 280u64) == .Some(20i32)
+            assert rd_i32(va + 284u64) == .Some(16i32)
+
+            // Unicode ranges skips surrogate bit.
+            let rsz = gdi_get_font_unicode_ranges(s, MOCK_DC, 0u64)
+            assert rsz == 20u32
+            assert gdi_get_font_unicode_ranges(s, MOCK_DC, va + 300u64) == 20u32
+            assert rd_u32(va + 308u64) == .Some(3u32)
+            assert rd_u32(va + 312u64) == .Some(1u32)
+            assert rd_u16(va + 316u64) == .Some(64u16)
+            assert rd_u16(va + 318u64) == .Some(3u16)
+
+            // Kerning pairs & font language info.
+            assert gdi_get_kerning_pairs_w(s, MOCK_DC, 0u32, 0u64) == 1u32
+            assert gdi_get_kerning_pairs_w(s, MOCK_DC, 1u32, va + 340u64) == 1u32
+            assert rd_u16(va + 340u64) == .Some(65u16)
+            assert rd_u16(va + 342u64) == .Some(86u16)
+            assert (gdi_get_font_language_info(s, MOCK_DC) & 8u32) != 0u32
+
+            // Outline text metrics (full W + truncated A clears absent string offsets).
+            let ow = gdi_get_outline_text_metrics_w(s, MOCK_DC, 0u32, 0u64)
+            assert ow > 232u32
+            assert gdi_get_outline_text_metrics_w(s, MOCK_DC, ow, va + 400u64) == ow
+            assert rd_u32(va + 400u64) == .Some(ow)
+            let oa = gdi_get_outline_text_metrics_a(s, MOCK_DC, 0u32, 0u64)
+            assert oa > 232u32
+            assert gdi_get_outline_text_metrics_a(s, MOCK_DC, 232u32, va + 800u64) == 232u32
+            assert rd_u32(va + 800u64) == .Some(232u32)
+            assert rd_u64(va + 800u64 + 200u64) == .Some(0u64)
+
+            // GetETM (52 bytes, twips = 240 for 16px @ 96dpi) + Escape(256).
+            assert gdi_get_etm(s, MOCK_DC, va + 1201u64) == 1i32
+            assert rd_u16(va + 1201u64) == .Some(52u16)
+            assert rd_u16(va + 1203u64) == .Some(240u16)
+            assert gdi_escape(mut s, MOCK_DC, 256i32, 0i32, 0u64, va + 1300u64) == 1i32
+
+            // GetGlyphOutlineW (modes 0, 1, 2, 3) + null MAT2 preserves LastError.
+            set_last_error(77u32)
+            assert gdi_get_glyph_outline_w(s, MOCK_DC, 65u32, 0u32, va + 1400u64, 0u32, 0u64, 0u64, false) == GDI_ERROR
+            assert get_last_error() == 77u32
+            let mat = va + 1440u64
+            let _ = wr_i32(mat, 65536i32)
+            let _ = wr_i32(mat + 12u64, 65536i32)
+            assert gdi_get_glyph_outline_w(s, MOCK_DC, 65u32, 0u32, va + 1400u64, 0u32, 0u64, mat, false) == 1u32
+            assert rd_u32(va + 1400u64) == .Some(8u32)
+            assert rd_u32(va + 1404u64) == .Some(12u32)
+            let n_nat = gdi_get_glyph_outline_w(s, MOCK_DC, 65u32, 2u32, va + 1400u64, 0u32, 0u64, mat, false)
+            let n_bez = gdi_get_glyph_outline_w(s, MOCK_DC, 65u32, 3u32, va + 1400u64, 0u32, 0u64, mat, false)
+            assert n_nat > 16u32 && n_bez > n_nat
+            let n_bmp = gdi_get_glyph_outline_w(s, MOCK_DC, 65u32, 1u32, va + 1400u64, 0u32, 0u64, mat, false)
+            assert n_bmp == 48u32
+            assert gdi_get_glyph_outline_w(s, MOCK_DC, 65u32, 1u32, va + 1400u64, n_bmp, va + 1500u64, mat, false) == n_bmp
+            assert rd_u8(va + 1500u64) == .Some(0x80u8)
+
+            // GetCharacterPlacementW.
+            let gcp = va + 1600u64
+            let _ = wr_u32(gcp, 64u32)
+            let _ = wr_u64(gcp + 24u64, va + 1700u64)
+            let _ = wr_u64(gcp + 48u64, va + 1764u64)
+            let _ = wr_u32(gcp + 56u64, 8u32)
+            let _ = wr_u16(va + 1800u64, 65u16)
+            let _ = wr_u16(va + 1802u64, 66u16)
+            let ext = gdi_get_character_placement_w(s, MOCK_DC, va + 1800u64, 2i32, 0i32, gcp, 0u32)
+            assert (ext & 0xFFFFu32) == 20u32
+            assert (ext >> 16u32) == 16u32
+            assert rd_u32(gcp + 56u64) == .Some(2u32)
+            assert rd_i32(va + 1700u64) == .Some(10i32)
+            assert rd_u16(va + 1764u64) == .Some(65u16)
+
+            // ExtTextOutW rasterization & path recording + PolyTextOutW.
+            assert gdi_ext_text_out_w(mut s, MOCK_DC, 0i32, 0i32, 0u32, 0u64, va + 1800u64, 2u32, 0u64) == 1i32
+            assert gdi_begin_path(mut s, MOCK_DC) == 1i32
+            assert gdi_ext_text_out_w(mut s, MOCK_DC, 0i32, 0i32, 0u32, 0u64, va + 1800u64, 1u32, 0u64) == 1i32
+            assert gdi_end_path(mut s, MOCK_DC) == 1i32
+            // OPAQUE bk_mode adds 4-corner cell rect + 5-point glyph contour = 9.
+            assert gdi_get_path(s, MOCK_DC, 0u64, 0u64, 0i32) == 9i32
+            assert gdi_abort_path(mut s, MOCK_DC) == 1i32
+            // CreateFontIndirectExW: 0 axes succeeds, valid wght=700 succeeds, out-of-range fails.
+            let elf = va + 3200u64
+            let _ = wr_u32(elf + 352u64, 0u32)
+            assert gdi_create_font_indirect_ex_w(mut s, elf) == MOCK_FONT
+            let _ = wr_u32(elf + 352u64, 1u32)
+            let _ = wr_i32(elf + 356u64, 700i32)
+            assert gdi_create_font_indirect_ex_w(mut s, elf) == MOCK_FONT
+            let _ = wr_i32(elf + 356u64, 2000i32)
+            assert gdi_create_font_indirect_ex_w(mut s, elf) == 0u64
+            assert get_last_error() == ERR_NOT_SUPPORTED
+            let pt = va + 1900u64
+            let _ = wr_u32(pt + 8u64, 2u32)
+            let _ = wr_u64(pt + 16u64, va + 1800u64)
+            assert gdi_poly_text_out_w(mut s, MOCK_DC, pt, 1i32) == 1i32
+
+            // Font realization & file info/data + on_font_deleted.
+            let ri = va + 2000u64
+            let _ = wr_u32(ri, 24u32)
+            assert gdi_get_font_realization_info(mut s, MOCK_DC, ri) == 1i32
+            let inst = rd_u32(ri + 12u64) ?? 0u32
+            assert inst == MOCK_FONT.to_u32()
+            assert gdi_get_font_file_info(s, inst, 0u32, va + 2100u64, 256u64, va + 2048u64) == 1i32
+            assert rd_u64(va + 2100u64) == .Some(777u64)
+            assert rd_u64(va + 2108u64) == .Some(32u64)
+            assert gdi_get_font_file_data(s, inst, 0u32, 28u64, va + 2400u64, 4u64) == 1i32
+            assert rd_u8(va + 2400u64) == .Some(0xDEu8)
+            s.on_font_deleted(MOCK_FONT)
+            assert gdi_get_font_file_data(s, inst, 0u32, 0u64, va + 2400u64, 4u64) == 0i32
+
+            // AddFontResource / GetFontResourceInfoW / RemoveFontResource / UnloadNetworkFonts.
+            let p_loc = "C:\\Fonts\\mock.ttf\0"
+            let p_unc = "\\\\server\\share\\mock.ttf\0"
+            let _ = wr_bytes(va + 2500u64, p_loc)
+            let _ = wr_bytes(va + 2600u64, p_unc)
+            assert gdi_add_font_resource_a(mut s, va + 2500u64) == 1i32
+            assert gdi_add_font_resource_a(mut s, va + 2600u64) == 1i32
+            assert s.font_resources.len() == 2u64
+            let _ = wr_bytes(va + 2700u64, win32_rt_base.utf8_to_utf16le_z("C:\\Fonts\\mock.ttf").view_of())
+            let _ = wr_u32(va + 2800u64, 0u32)
+            assert gdi_get_font_resource_info_w(s, va + 2700u64, va + 2800u64, 0u64, 0u32) == 1i32
+            assert rd_u32(va + 2800u64) == .Some(4u32)
+            assert gdi_get_font_resource_info_w(s, va + 2700u64, va + 2800u64, va + 2804u64, 0u32) == 1i32
+            assert rd_u32(va + 2804u64) == .Some(1u32)
+            gdi_unload_network_fonts(mut s, 1u32)
+            assert get_last_error() == ERR_NOT_SUPPORTED
+            assert s.font_resources.len() == 2u64
+            gdi_unload_network_fonts(mut s, 0u32)
+            assert s.font_resources.len() == 1u64
+            assert gdi_remove_font_resource_a(mut s, va + 2500u64) == 1i32
+            assert s.font_resources.len() == 0u64
+        }
+
+        // Pure helpers: kern_list_spans, sfnt_offsets, fot_bytes/fot_target, design_axes_valid.
+        let kt = mock_kern()
+        assert kern_list_spans(kt.view_of()).is_some()
+        let kt_short = sl_copy(kt.view_of(), 0u64, 22u64) ?? []
+        assert kern_list_spans(kt_short.view_of()).is_none()
+        let sfnt = mock_minimal_sfnt()
+        assert sfnt_offsets(sfnt.view_of()).is_some()
+        let fvar = mock_fvar()
+        assert design_axes_valid(fvar.view_of(), [700i32])
+        assert !design_axes_valid(fvar.view_of(), [1500i32])
+        let dir = vec_zeroed(FONTDIR_SIZE)
+        let _ = wr_u8(va + 3000u64, 0u8)
+        dir[70u64] = 0x83u8
+        let fam_b = "MockSans"
+        for i in 0u64..fam_b.len() { dir[FONTDIR_FACE + i] = fam_b.byte(i) }
+        let full_b = "MockSans Regular"
+        for i in 0u64..full_b.len() { dir[FONTDIR_FACE + 9u64 + i] = full_b.byte(i) }
+        let .Some(fot) = fot_bytes("C:\\Fonts\\mock.ttf", dir.view_of()) else {
+            assert false
+            return
+        }
+        let .Some(ft) = fot_target(fot.view_of()) else {
+            assert false
+            return
+        }
+        assert ft.path == "C:\\Fonts\\mock.ttf"
+        assert ft.hidden
+
+        s.destroy_with_host()
+        test_free(va, len)
+    }
+}

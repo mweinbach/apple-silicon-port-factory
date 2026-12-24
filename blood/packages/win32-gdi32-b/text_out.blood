@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// `ExtTextOutA`/`ExtTextOutW` layout, bidi glyph reordering, path recording,
+// EMF recording, and rasterization delegation.
+// Ported from crates/win32-rt/src/misc/gdi32/text.rs.
+// Semantics adapted from Wine 12.0-rc2 dlls/gdi32/text.c and dlls/win32u/font.c.
+// Copyright 1993 Alexandre Julliard, 1997 Alex Korobka,
+// 2002-2003 Shachar Shemesh, 2007 Maarten Lankhorst,
+// 2010 CodeWeavers, Aric Stewart.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+priv fn device_rect(dc: DcSnapshot, r: GdiRect) -> GdiRect {
+    let a = dc.device_edge(GdiPoint { x: r.left, y: r.top })
+    let b = dc.device_edge(GdiPoint { x: r.right, y: r.bottom })
+    GdiRect {
+        left: if a.x < b.x { a.x } else { b.x }
+        top: if a.y < b.y { a.y } else { b.y }
+        right: if a.x > b.x { a.x } else { b.x }
+        bottom: if a.y > b.y { a.y } else { b.y }
+    }
+}
+
+priv fn rect_intersect(a: GdiRect, b: GdiRect) -> GdiRect {
+    GdiRect {
+        left: if a.left > b.left { a.left } else { b.left }
+        top: if a.top > b.top { a.top } else { b.top }
+        right: if a.right < b.right { a.right } else { b.right }
+        bottom: if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    }
+}
+
+priv fn is_bidi_trigger(u: u16) -> bool {
+    (u >= 0x0590u16 && u <= 0x08FFu16)
+        || u == 0x200Eu16 || u == 0x200Fu16
+        || (u >= 0x202Au16 && u <= 0x202Eu16)
+        || (u >= 0x2066u16 && u <= 0x2069u16)
+        || (u >= 0xFB1Du16 && u <= 0xFDFFu16)
+        || (u >= 0xFE70u16 && u <= 0xFEFCu16)
+}
+
+priv fn units_have_bidi(units: [u16]) -> bool {
+    for i in 0u64..units.len() {
+        if is_bidi_trigger(units[i]) { return true }
+    }
+    false
+}
+
+priv struct BidiGlyphResult {
+    pub glyphs: Vec<u16>
+    pub deltas: Vec<i32>
+}
+
+priv fn bidi_glyphs(
+    font: FontData,
+    units: [u16],
+    has_dx: bool,
+    dx_vals: [i32],
+    options: u32,
+    rtl: bool,
+) -> Option<BidiGlyphResult> needs { Gdi32BHost } {
+    let reorder = (options & ETO_IGNORELANGUAGE) == 0u32
+    let .Some(order) = font_visual_order(units, BidiOrderOpts { reorder, paragraph_rtl: rtl }) else { return .None }
+    let visual: Vec<u16> = Vec.with_capacity(units.len())
+    for k in 0u64..order.len() {
+        let item = order[k]
+        let ch = units[item.logical_index]
+        if reorder {
+            ch = Gdi32BHost.usp10_arabic_shape(units, item.logical_index, ch, false, false)
+            if item.rtl {
+                ch = Gdi32BHost.icu_char_mirror(ch)
+            }
+        }
+        visual.push(ch)
+    }
+    let .Some(glyphs) = font_glyphs(font, visual.view_of()) else { return .None }
+    let stride: u64 = if (options & ETO_PDY) != 0u32 { 2u64 } else { 1u64 }
+    let out_glyphs: Vec<u16> = Vec.with_capacity(glyphs.len())
+    let deltas: Vec<i32> = []
+    let src: u64 = 0u64
+    while src < order.len() {
+        let paired = is_high_surrogate(visual[src])
+            && src + 1u64 < visual.len()
+            && is_low_surrogate(visual[src + 1u64])
+        out_glyphs.push(glyphs[src])
+        if has_dx {
+            let li0 = order[src].logical_index
+            for axis in 0u64..stride {
+                let step = dx_vals[li0 * stride + axis]
+                if paired {
+                    let li1 = order[src + 1u64].logical_index
+                    step = std.i32.saturating_add(step, dx_vals[li1 * stride + axis])
+                }
+                deltas.push(step)
+            }
+        }
+        src += if paired { 2u64 } else { 1u64 }
+    }
+    .Some(BidiGlyphResult { glyphs: move out_glyphs, deltas: move deltas })
+}
+
+priv fn measure_text_positions_into(
+    font: FontData,
+    raw_units: [u16],
+    extra: i32,
+    mut spacing: BreakSpacing,
+    scale_x: f64,
+    mut positions: Vec<GdiPoint>,
+) -> bool needs { Gdi32BHost } {
+    let .Some(face) = Gdi32BHost.font_open_face(font) else { return false }
+    let width = 0i32
+    let at: u64 = 0u64
+    let ok = true
+    let norm: Vec<u16> = Vec.with_capacity(1024u64)
+    while at < raw_units.len() {
+        let rem = raw_units.len() - at
+        let n = if rem < 1024u64 { rem } else { 1024u64 }
+        if at + n < raw_units.len() && is_high_surrogate(raw_units[at + n - 1u64]) {
+            n -= 1u64
+        }
+        norm.clear()
+        let i: u64 = 0u64
+        while i < n {
+            let u = raw_units[at + i]
+            if is_high_surrogate(u) && i + 1u64 < n && is_low_surrogate(raw_units[at + i + 1u64]) {
+                norm.push(u)
+                norm.push(raw_units[at + i + 1u64])
+                i += 2u64
+            } else if is_surrogate(u) {
+                norm.push(0xFFFDu16)
+                i += 1u64
+            } else {
+                norm.push(u)
+                i += 1u64
+            }
+        }
+        let .Some(glyphs) = Gdi32BHost.font_face_glyphs(face, norm.view_of()) else {
+            ok = false
+            break
+        }
+        let .Some(ms) = Gdi32BHost.font_face_metrics(face, glyphs.view_of()) else {
+            ok = false
+            break
+        }
+        if ms.len() != norm.len() {
+            ok = false
+            break
+        }
+        let idx: u64 = 0u64
+        while idx < norm.len() {
+            let ch = norm[idx]
+            let length: u64 = if is_high_surrogate(ch) && idx + 1u64 < norm.len() { 2u64 } else { 1u64 }
+            let adv = f64_round_i32(scale_advance(std.f64.from_bits(ms[idx].adv_x_bits), scale_x))
+            width = std.i32.saturating_add(std.i32.saturating_add(width, adv), extra)
+            if ch == 32u16 {
+                width = std.i32.saturating_add(width, break_spacing_advance(mut spacing))
+            }
+            for _ in 0u64..length {
+                positions.push(GdiPoint { x: width, y: 0i32 })
+            }
+            idx += length
+        }
+        at += n
+    }
+    Gdi32BHost.font_close_face(face)
+    ok
+}
+
+priv fn ext_text_out_record(
+    mut s: Gdi32BState,
+    hdc: u64,
+    dc: DcSnapshot,
+    font: FontData,
+    x: i32,
+    y: i32,
+    options: u32,
+    indexed: bool,
+    requested: Option<GdiRect>,
+    units: [u16],
+    logical: [GdiPoint],
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !dc_has_recorder(s, hdc) { return true }
+    let height = font_height(font)
+    let ascent = if (dc.text_align & 24u32) == 24u32 {
+        let .Some(a) = font_selected_ascent(font) else { return false }
+        a
+    } else {
+        0i32
+    }
+    let flags = if indexed { options | ETO_GLYPH_INDEX } else { options }
+    recorder_write_text(mut s, hdc, dc, GdiPoint { x, y }, flags, requested, units, logical, height, ascent)
+}
+
+pub fn ext_text_out_w_inner(
+    mut s: Gdi32BState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    options: u32,
+    rect: u64,
+    move in_units: Vec<u16>,
+    has_dx: bool,
+    move in_dx: Vec<i32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
+    let dc = move lay.dc
+    let font = move lay.font
+    let recording_path = dc_is_recording_path(s, hdc)
+    let has_bm = dc.bitmap_handle != 0u64 && !recording_path
+    if has_bm && !dc.bitmap_valid_write {
+        return 0i32
+    }
+    let has_rec = dc_has_recorder(s, hdc)
+    if has_rec && (options & ETO_PDY) != 0u32 && !has_dx {
+        return text_bad_param()
+    }
+    let requested: Option<GdiRect> = if (options & (ETO_OPAQUE | ETO_CLIPPED)) != 0u32 && rect != 0u64 {
+        let .Some(r) = rd_rect(rect) else { return text_bad_param() }
+        .Some(r)
+    } else {
+        .None
+    }
+    let clip = GdiRect {
+        left: 0i32
+        top: 0i32
+        right: if has_bm { dc.bitmap_w } else { 0i32 }
+        bottom: if has_bm { dc.bitmap_h } else { 0i32 }
+    }
+    if dc.has_clip {
+        clip = rect_intersect(clip, dc.clip_extents)
+    }
+    if requested is .Some(req) {
+        let r = rect_intersect(clip, device_rect(dc, req))
+        if (options & ETO_OPAQUE) != 0u32 && has_bm && r.left < r.right && r.top < r.bottom {
+            if !Gdi32BHost.dc_opaque_fill_rect(hdc, r.left, r.top, r.right, r.bottom, dc.bk_color) {
+                return 0i32
+            }
+        }
+        if (options & ETO_CLIPPED) != 0u32 {
+            clip = r
+        }
+    }
+    if in_units.is_empty() {
+        let empty_u: Vec<u16> = []
+        let zpos = [GdiPoint { x: 0i32, y: 0i32 }]
+        let ok = recorder_write_text(mut s, hdc, dc, GdiPoint { x, y }, options, requested, empty_u.view_of(), zpos, 0i32, 0i32)
+        return if ok { 1i32 } else { 0i32 }
+    }
+    let units = move in_units
+    let dx_vals = move in_dx
+    let indexed = (options & ETO_GLYPH_INDEX) != 0u32
+    let rtl = (((dc.text_align & 0x100u32) != 0u32) || ((options & ETO_RTLREADING) != 0u32)) != dc.rtl()
+    if !indexed && (rtl || units_have_bidi(units.view_of())) {
+        match bidi_glyphs(font, units.view_of(), has_dx, dx_vals.view_of(), options, rtl) {
+            .Some(br) => {
+                units = move br.glyphs
+                indexed = true
+                if has_dx {
+                    dx_vals = move br.deltas
+                }
+            }
+            .None => {
+                set_last_error(ERR_NOT_SUPPORTED)
+                return 0i32
+            }
+        }
+    }
+    let positions: Vec<GdiPoint> = Vec.with_capacity(units.len() + 1u64)
+    positions.push(GdiPoint { x: 0i32, y: 0i32 })
+    let spacing = break_spacing_new(dc)
+    if has_dx {
+        let pdy = (options & ETO_PDY) != 0u32
+        let stride: u64 = if pdy { 2u64 } else { 1u64 }
+        for i in 0u64..units.len() {
+            let p = positions[i]
+            let dx0 = dx_vals[i * stride]
+            let dy0 = if pdy { dx_vals[i * stride + 1u64] } else { 0i32 }
+            positions.push(GdiPoint {
+                x: std.i32.saturating_add(std.i32.saturating_add(p.x, dx0), dc.char_extra)
+                y: std.i32.saturating_add(p.y, dy0)
+            })
+        }
+    } else if indexed {
+        let .Some(advs) = glyph_advances_rounded(font, units.view_of()) else { return 0i32 }
+        let sp_g = break_spacing_glyph(spacing, font)
+        for i in 0u64..advs.len() {
+            let adv = advs[i]
+            if sp_g is .Some(sg) && units[i] == sg {
+                adv = std.i32.saturating_add(adv, break_spacing_advance(mut spacing))
+            }
+            let p = positions[i]
+            positions.push(GdiPoint {
+                x: std.i32.saturating_add(std.i32.saturating_add(p.x, adv), dc.char_extra)
+                y: 0i32
+            })
+        }
+    } else {
+        if !measure_text_positions_into(font, units.view_of(), dc.char_extra, mut spacing, dc.font_scale_x.to_f64(), mut positions) {
+            return 0i32
+        }
+    }
+    let logical: Vec<GdiPoint> = if has_rec { positions.clone() } else { [] }
+    let nx = 0.0
+    let ny = 1.0
+    if recording_path && (font.escapement % 3600i32) != 0i32 {
+        let rad = ((font.escapement % 3600i32).to_f64() / 10.0) * std.f64.PI / 180.0
+        let (sv, cv) = std.f64.sin_cos(rad)
+        nx = sv
+        ny = cv
+        for p in mut positions {
+            let px = p.x.to_f64()
+            let py = p.y.to_f64()
+            p = GdiPoint {
+                x: gdi_round(px * cv + py * sv)
+                y: gdi_round(py * cv - px * sv)
+            }
+        }
+    }
+    let compatible = dc.graphics_mode == GM_COMPATIBLE && dc.v2w_valid
+    let reflect_x = compatible && dc.w2v.m11 < 0.0f32
+    let reflect_y = compatible && dc.w2v.m22 < 0.0f32
+    if reflect_x {
+        nx = -nx
+        for p in mut positions {
+            p.x = i32_neg_sat(p.x)
+        }
+    }
+    if reflect_y {
+        ny = -ny
+        for p in mut positions {
+            p.y = i32_neg_sat(p.y)
+        }
+    }
+    let delta = positions[positions.len() - 1u64]
+    let update = (dc.text_align & 1u32) != 0u32
+    let align = dc.text_align & 6u32
+    if dc.rtl() && align != 6u32 {
+        align = align ^ 2u32
+    }
+    let ox = if update { dc.cur_x } else { x }
+    let oy = if update { dc.cur_y } else { y }
+    let next: Option<GdiPoint> = if align == 2u32 {
+        ox = std.i32.saturating_sub(ox, delta.x)
+        oy = std.i32.saturating_sub(oy, delta.y)
+        if update { .Some(GdiPoint { x: ox, y: oy }) } else { .None }
+    } else if align == 6u32 {
+        ox = std.i32.saturating_sub(ox, delta.x / 2i32)
+        oy = std.i32.saturating_sub(oy, delta.y / 2i32)
+        .None
+    } else if update {
+        .Some(GdiPoint {
+            x: std.i32.saturating_add(ox, delta.x)
+            y: std.i32.saturating_add(oy, delta.y)
+        })
+    } else {
+        .None
+    }
+    let origin = GdiPoint { x: ox, y: oy }
+    if recording_path {
+        let .Ok(tp) = font_text_path(dc, font, origin, positions.view_of(), units.view_of(), indexed, nx, ny) else {
+            return 0i32
+        }
+        if !ext_text_out_record(mut s, hdc, dc, font, x, y, options, indexed, requested, units.view_of(), logical.view_of()) {
+            return 0i32
+        }
+        if !s.append_device_path(hdc, tp.points.view_of(), tp.types.view_of()) {
+            return 0i32
+        }
+        if next is .Some(np) {
+            set_dc_current_pos(mut s, hdc, np.x, np.y)
+            s.path_move_to(hdc, dc.w2v, np)
+        }
+        return 1i32
+    }
+    if !ext_text_out_record(mut s, hdc, dc, font, x, y, options, indexed, requested, units.view_of(), logical.view_of()) {
+        return 0i32
+    }
+    if next is .Some(np) {
+        set_dc_current_pos(mut s, hdc, np.x, np.y)
+    }
+    if !has_bm { return 1i32 }
+    if clip.left >= clip.right || clip.top >= clip.bottom { return 1i32 }
+    let height = font_height(font)
+    let .Some(ascent) = font_selected_ascent(font) else { return 0i32 }
+    let voff = match dc.text_align & 24u32 {
+        8u32 => height
+        24u32 => ascent
+        _ => 0i32
+    }
+    let draw_oy = if reflect_y {
+        std.i32.saturating_add(origin.y, voff)
+    } else {
+        std.i32.saturating_sub(origin.y, voff)
+    }
+    if dc.bk_mode == 2i32 {
+        let br = GdiRect {
+            left: origin.x
+            top: draw_oy
+            right: std.i32.saturating_add(origin.x, delta.x)
+            bottom: if reflect_y {
+                std.i32.saturating_sub(draw_oy, height)
+            } else {
+                std.i32.saturating_add(draw_oy, height)
+            }
+        }
+        let r = rect_intersect(clip, device_rect(dc, br))
+        if r.left < r.right && r.top < r.bottom {
+            if !Gdi32BHost.dc_opaque_fill_rect(hdc, r.left, r.top, r.right, r.bottom, dc.bk_color) {
+                return 0i32
+            }
+        }
+    }
+    let runs: Vec<PositionedRun> = []
+    let glyphs_out: Vec<PositionedGlyph> = []
+    let min_y = clip.bottom
+    let max_y = clip.top
+    if indexed {
+        for i in 0u64..units.len() {
+            let p = dc.device_point(GdiPoint {
+                x: std.i32.saturating_add(origin.x, positions[i].x)
+                y: std.i32.saturating_add(draw_oy, positions[i].y)
+            })
+            let lo = std.i32.saturating_sub(p.y, 4i32)
+            let hi = std.i32.saturating_add(std.i32.saturating_add(p.y, height), 4i32)
+            if lo < min_y { min_y = lo }
+            if hi > max_y { max_y = hi }
+            glyphs_out.push(PositionedGlyph { glyph: units[i], x: p.x, y: p.y })
+        }
+    } else if !has_dx && dc.char_extra == 0i32 && !break_spacing_active(spacing) {
+        let p = dc.device_point(GdiPoint {
+            x: std.i32.saturating_add(origin.x, positions[0u64].x)
+            y: std.i32.saturating_add(draw_oy, positions[0u64].y)
+        })
+        let lo = std.i32.saturating_sub(p.y, 4i32)
+        let hi = std.i32.saturating_add(std.i32.saturating_add(p.y, height), 4i32)
+        if lo < min_y { min_y = lo }
+        if hi > max_y { max_y = hi }
+        runs.push(PositionedRun {
+            text: utf16_units_to_utf8_lossy(units.view_of())
+            x: p.x
+            y: p.y
+            width: delta.x
+            height
+        })
+    } else {
+        let i: u64 = 0u64
+        while i < units.len() {
+            let paired = is_high_surrogate(units[i])
+                && i + 1u64 < units.len()
+                && is_low_surrogate(units[i + 1u64])
+            let step: u64 = if paired { 2u64 } else { 1u64 }
+            let p = dc.device_point(GdiPoint {
+                x: std.i32.saturating_add(origin.x, positions[i].x)
+                y: std.i32.saturating_add(draw_oy, positions[i].y)
+            })
+            let lo = std.i32.saturating_sub(p.y, 4i32)
+            let hi = std.i32.saturating_add(std.i32.saturating_add(p.y, height), 4i32)
+            if lo < min_y { min_y = lo }
+            if hi > max_y { max_y = hi }
+            let seg: Vec<u16> = Vec.with_capacity(step)
+            for k in 0u64..step { seg.push(units[i + k]) }
+            runs.push(PositionedRun {
+                text: utf16_units_to_utf8_lossy(seg.view_of())
+                x: p.x
+                y: p.y
+                width: 0i32
+                height
+            })
+            i += step
+        }
+    }
+    if min_y < clip.top { min_y = clip.top }
+    if max_y > clip.bottom { max_y = clip.bottom }
+    if min_y >= max_y { return 1i32 }
+    if Gdi32BHost.font_rasterize_text(hdc, font, runs.view_of(), glyphs_out.view_of(), clip.left, min_y, clip.right, max_y, dc.text_color) {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+pub fn gdi_ext_text_out_w(
+    mut s: Gdi32BState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    options: u32,
+    rect: u64,
+    text: u64,
+    count: u32,
+    dx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if count > MAX_EXT_TEXT { return text_bad_param() }
+    let c = count.to_u64()
+    if !guest_buf_ok(text, c * 2u64) { return text_bad_param() }
+    let stride: u64 = if (options & ETO_PDY) != 0u32 { 2u64 } else { 1u64 }
+    let adv_count = c * stride
+    if dx != 0u64 && !guest_buf_ok(dx, adv_count * 4u64) { return text_bad_param() }
+    if rect != 0u64 && (options & (ETO_OPAQUE | ETO_CLIPPED)) != 0u32 && !span_ok(rect, 16u64) {
+        return text_bad_param()
+    }
+    let units: Vec<u16> = Vec.with_capacity(c)
+    for i in 0u64..c {
+        let .Some(u) = rd_u16(text + i * 2u64) else { return text_bad_param() }
+        units.push(u)
+    }
+    let dx_vals: Vec<i32> = if dx != 0u64 {
+        let v: Vec<i32> = Vec.with_capacity(adv_count)
+        for i in 0u64..adv_count {
+            let .Some(d) = rd_i32(dx + i * 4u64) else { return text_bad_param() }
+            v.push(d)
+        }
+        move v
+    } else {
+        []
+    }
+    ext_text_out_w_inner(mut s, hdc, x, y, options, rect, move units, dx != 0u64, move dx_vals)
+}
+
+pub fn gdi_ext_text_out_a(
+    mut s: Gdi32BState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    options: u32,
+    rect: u64,
+    text: u64,
+    count: u32,
+    dx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if (options & ETO_GLYPH_INDEX) != 0u32 {
+        return gdi_ext_text_out_w(mut s, hdc, x, y, options, rect, text, count, dx)
+    }
+    if count > MAX_EXT_TEXT || !guest_buf_ok(text, count.to_u64()) {
+        return text_bad_param()
+    }
+    if count == 0u32 {
+        return gdi_ext_text_out_w(mut s, hdc, x, y, options, rect, 0u64, 0u32, dx)
+    }
+    let c = count.to_u64()
+    let stride: u64 = if (options & ETO_PDY) != 0u32 { 2u64 } else { 1u64 }
+    if dx != 0u64 && !guest_buf_ok(dx, stride * c * 4u64) {
+        return text_bad_param()
+    }
+    let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
+    let .Some(raw) = rd_bytes(text, c) else { return text_bad_param() }
+    let cp = font_code_page(lay.font.charset)
+    let blk = match ansi_block_decode(cp, raw.view_of(), dx != 0u64) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return 0i32
+        }
+    }
+    let dx_vals: Vec<i32> = if dx != 0u64 {
+        if !blk.spans.is_empty() {
+            let adv: Vec<i32> = Vec.with_capacity(blk.spans.len() * stride)
+            let cursor: u64 = 0u64
+            for si in 0u64..blk.spans.len() {
+                let span = blk.spans[si].to_u64()
+                for axis in 0u64..stride {
+                    let sum = 0i32
+                    for i in cursor..(cursor + span) {
+                        let .Some(d) = rd_i32(dx + (i * stride + axis) * 4u64) else { return text_bad_param() }
+                        sum = std.i32.saturating_add(sum, d)
+                    }
+                    adv.push(sum)
+                }
+                cursor += span
+            }
+            move adv
+        } else {
+            let adv: Vec<i32> = Vec.with_capacity(c * stride)
+            for i in 0u64..(c * stride) {
+                let .Some(d) = rd_i32(dx + i * 4u64) else { return text_bad_param() }
+                adv.push(d)
+            }
+            move adv
+        }
+    } else {
+        []
+    }
+    ext_text_out_w_inner(mut s, hdc, x, y, options, rect, move blk.units, dx != 0u64, move dx_vals)
+}

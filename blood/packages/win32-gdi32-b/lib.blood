@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Core state (`Gdi32BState`), `0xA5` handle tags, Win64 ABI argument helpers,
+// unaligned-safe `port_guest_mem` (`align 1`) accessors, shared geometry and
+// DC snapshot structs, codepage helpers, and DIB layout parser.
+// Ported from crates/win32-rt/src/misc/gdi32.rs, gdi32/dib.rs, gdi32/palette.rs,
+// and gdi32/dc_ext.rs. Adapted from Wine 12.0-rc2 dlls/gdi32/{dc,objects}.c and
+// dlls/win32u/{dc,bitmap,dib}.c.
+// Copyright 1993, 1994, 1995 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1998, 1999 Huw D M Davies, 1999 Alex Korobka, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+/// Package ABI contract version for `win32_gdi32_b`.
+pub const ABI_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Exclusive top-byte `0xA5` handle tags (subdivided by distinct 32-bit prefix)
+// ---------------------------------------------------------------------------
+
+pub const HCOLORSPACE_TAG: u64 = 0xA543_5350_0000_0000u64 // "CSP"
+pub const HMETAFILE_TAG: u64 = 0xA557_4D46_0000_0000u64   // "WMF"
+pub const HENHMETAFILE_TAG: u64 = 0xA545_4D46_0000_0000u64 // "EMF"
+pub const HMETADC_TAG: u64 = 0xA54D_4443_0000_0000u64     // "MDC" (OBJ_METADC = 4)
+pub const HENHMETADC_TAG: u64 = 0xA545_4443_0000_0000u64  // "EDC" (OBJ_ENHMETADC = 12)
+pub const HSERVERMF_TAG: u64 = 0xA553_4D46_0000_0000u64   // "SMF"
+pub const HSPOOLFILE_TAG: u64 = 0xA553_5046_0000_0000u64  // "SPF"
+pub const HFONTRES_TAG: u64 = 0xA546_5245_0000_0000u64    // "FRE"
+
+pub const TAG_PREFIX_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+pub const DEFAULT_COLORSPACE_HANDLE: u64 = 0xA543_5350_0000_0001u64
+
+// ---------------------------------------------------------------------------
+// Common Win32 error codes and GDI constants
+// ---------------------------------------------------------------------------
+
+pub const ERR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_INVALID_DATA: u32 = 13u32
+pub const ERR_WRITE_FAULT: u32 = 29u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_OPERATION_ABORTED: u32 = 995u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const ERR_CAN_NOT_COMPLETE: u32 = 1003u32
+pub const ERR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERR_NOT_FOUND: u32 = 1168u32
+pub const ERR_UNKNOWN_PRINTER_DRIVER: u32 = 1797u32
+pub const ERR_INVALID_PROFILE: u32 = 2011u32
+
+pub const GDI_ERROR: u32 = 0xFFFF_FFFFu32
+pub const CLR_INVALID: u32 = 0xFFFF_FFFFu32
+pub const RGN_ERROR: i32 = 0i32
+pub const RGN_COPY: i32 = 5i32
+
+pub const OBJ_PEN: u32 = 1u32
+pub const OBJ_BRUSH: u32 = 2u32
+pub const OBJ_DC: u32 = 3u32
+pub const OBJ_METADC: u32 = 4u32
+pub const OBJ_PAL: u32 = 5u32
+pub const OBJ_FONT: u32 = 6u32
+pub const OBJ_BITMAP: u32 = 7u32
+pub const OBJ_REGION: u32 = 8u32
+pub const OBJ_METAFILE: u32 = 9u32
+pub const OBJ_MEMDC: u32 = 10u32
+pub const OBJ_EXTPEN: u32 = 11u32
+pub const OBJ_ENHMETADC: u32 = 12u32
+pub const OBJ_ENHMETAFILE: u32 = 13u32
+pub const OBJ_COLORSPACE: u32 = 14u32
+
+pub const GM_COMPATIBLE: i32 = 1i32
+pub const GM_ADVANCED: i32 = 2i32
+pub const MM_TEXT: i32 = 1i32
+pub const MM_LOMETRIC: i32 = 2i32
+pub const MM_HIMETRIC: i32 = 3i32
+pub const MM_LOENGLISH: i32 = 4i32
+pub const MM_HIENGLISH: i32 = 5i32
+pub const MM_TWIPS: i32 = 6i32
+pub const MM_ISOTROPIC: i32 = 7i32
+pub const MM_ANISOTROPIC: i32 = 8i32
+
+pub const MWT_IDENTITY: u32 = 1u32
+pub const MWT_LEFTMULTIPLY: u32 = 2u32
+pub const MWT_RIGHTMULTIPLY: u32 = 3u32
+pub const MWT_SET: u32 = 4u32
+
+pub const BS_SOLID: u32 = 0u32
+pub const BS_NULL: u32 = 1u32
+pub const PS_SOLID: u32 = 0u32
+pub const PS_NULL: u32 = 5u32
+
+pub const WHITE_BRUSH: u32 = 0u32
+pub const LTGRAY_BRUSH: u32 = 1u32
+pub const GRAY_BRUSH: u32 = 2u32
+pub const DKGRAY_BRUSH: u32 = 3u32
+pub const BLACK_BRUSH: u32 = 4u32
+pub const NULL_BRUSH: u32 = 5u32
+pub const WHITE_PEN: u32 = 6u32
+pub const BLACK_PEN: u32 = 7u32
+pub const NULL_PEN: u32 = 8u32
+pub const OEM_FIXED_FONT: u32 = 10u32
+pub const ANSI_FIXED_FONT: u32 = 11u32
+pub const ANSI_VAR_FONT: u32 = 12u32
+pub const SYSTEM_FONT: u32 = 13u32
+pub const DEVICE_DEFAULT_FONT: u32 = 14u32
+pub const DEFAULT_PALETTE: u32 = 15u32
+pub const SYSTEM_FIXED_FONT: u32 = 16u32
+pub const DEFAULT_GUI_FONT: u32 = 17u32
+pub const DC_BRUSH: u32 = 18u32
+pub const DC_PEN: u32 = 19u32
+pub const DEFAULT_COLORSPACE_STOCK: u32 = 21u32
+
+pub const META_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const WIN64_STACK_ARG_BASE: u64 = 0x28u64
+
+pub const STOCK_PALETTE: [u32; 20] = [
+    0x000000u32, 0x000080u32, 0x008000u32, 0x008080u32,
+    0x800000u32, 0x800080u32, 0x808000u32, 0xc0c0c0u32,
+    0xc0dcc0u32, 0xf0caa6u32, 0xf0fbffu32, 0xa4a0a0u32,
+    0x808080u32, 0x0000ffu32, 0x00ff00u32, 0x00ffffu32,
+    0xff0000u32, 0xff00ffu32, 0xffff00u32, 0xffffffu32,
+]
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, transform, font, and DC snapshot structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct GdiPoint {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct GdiRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+@derive(Copy, Default, Show)
+pub struct XForm {
+    pub m11: f32 = 1.0f32
+    pub m12: f32 = 0.0f32
+    pub m21: f32 = 0.0f32
+    pub m22: f32 = 1.0f32
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+}
+
+pub fn XForm.identity() -> XForm {
+    XForm { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+}
+
+pub fn XForm.is_identity(x: XForm) -> bool {
+    x.m11 == 1.0f32 && x.m12 == 0.0f32 && x.m21 == 0.0f32 && x.m22 == 1.0f32 && x.dx == 0.0f32 && x.dy == 0.0f32
+}
+
+pub fn xform_combine(a: XForm, b: XForm) -> Option<XForm> {
+    let m11 = a.m11.to_f64() * b.m11.to_f64() + a.m12.to_f64() * b.m21.to_f64()
+    let m12 = a.m11.to_f64() * b.m12.to_f64() + a.m12.to_f64() * b.m22.to_f64()
+    let m21 = a.m21.to_f64() * b.m11.to_f64() + a.m22.to_f64() * b.m21.to_f64()
+    let m22 = a.m21.to_f64() * b.m12.to_f64() + a.m22.to_f64() * b.m22.to_f64()
+    let dx = a.dx.to_f64() * b.m11.to_f64() + a.dy.to_f64() * b.m21.to_f64() + b.dx.to_f64()
+    let dy = a.dx.to_f64() * b.m12.to_f64() + a.dy.to_f64() * b.m22.to_f64() + b.dy.to_f64()
+    if !std.f64.is_finite(m11) || !std.f64.is_finite(m12) || !std.f64.is_finite(m21)
+        || !std.f64.is_finite(m22) || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) {
+        return .None
+    }
+    .Some(XForm {
+        m11: m11.to_f32()
+        m12: m12.to_f32()
+        m21: m21.to_f32()
+        m22: m22.to_f32()
+        dx: dx.to_f32()
+        dy: dy.to_f32()
+    })
+}
+
+pub fn xform_map_point(x: XForm, p: GdiPoint) -> GdiPoint {
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    let nx = px * x.m11.to_f64() + py * x.m21.to_f64() + x.dx.to_f64()
+    let ny = px * x.m12.to_f64() + py * x.m22.to_f64() + x.dy.to_f64()
+    GdiPoint { x: gdi_round(nx), y: gdi_round(ny) }
+}
+
+pub fn xform_invert(x: XForm) -> Option<XForm> {
+    let a = x.m11.to_f64()
+    let b = x.m12.to_f64()
+    let c = x.m21.to_f64()
+    let d = x.m22.to_f64()
+    let det = a * d - b * c
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-18 {
+        return .None
+    }
+    let inv = 1.0 / det
+    let m11 = d * inv
+    let m12 = -b * inv
+    let m21 = -c * inv
+    let m22 = a * inv
+    let dx = -(x.dx.to_f64() * m11 + x.dy.to_f64() * m21)
+    let dy = -(x.dx.to_f64() * m12 + x.dy.to_f64() * m22)
+    .Some(XForm {
+        m11: m11.to_f32(), m12: m12.to_f32(),
+        m21: m21.to_f32(), m22: m22.to_f32(),
+        dx: dx.to_f32(), dy: dy.to_f32(),
+    })
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TextMetricW {
+    pub height: i32 = 0i32
+    pub ascent: i32 = 0i32
+    pub descent: i32 = 0i32
+    pub internal_leading: i32 = 0i32
+    pub external_leading: i32 = 0i32
+    pub ave_char_width: i32 = 0i32
+    pub max_char_width: i32 = 0i32
+    pub weight: i32 = 400i32
+    pub overhang: i32 = 0i32
+    pub digitized_aspect_x: i32 = 96i32
+    pub digitized_aspect_y: i32 = 96i32
+    pub first_char: u16 = 32u16
+    pub last_char: u16 = 255u16
+    pub default_char: u16 = 0x1fu16
+    pub break_char: u16 = 32u16
+    pub italic: u8 = 0u8
+    pub underlined: u8 = 0u8
+    pub struck_out: u8 = 0u8
+    pub pitch_and_family: u8 = 0u8
+    pub charset: u8 = 1u8
+}
+
+@derive(Eq, Show)
+pub struct FontData {
+    pub height: i32 = 16i32
+    pub width: i32 = 0i32
+    pub escapement: i32 = 0i32
+    pub orientation: i32 = 0i32
+    pub weight: i32 = 400i32
+    pub italic: u8 = 0u8
+    pub underline: u8 = 0u8
+    pub strike_out: u8 = 0u8
+    pub charset: u8 = 1u8
+    pub out_precision: u8 = 0u8
+    pub clip_precision: u8 = 0u8
+    pub quality: u8 = 0u8
+    pub pitch_and_family: u8 = 0u8
+    pub face: str = "System"
+    pub design: Vec<i32> = []
+    /// Optional registered `FontResource` token (`0` if not bound to a registered resource).
+    pub private_res_token: u64 = 0u64
+    pub private_face_index: u64 = 0u64
+    /// Optional opaque host resource token corresponding to `private_res_token`.
+    pub private_host_token: u64 = 0u64
+}
+
+pub fn FontData.clone_data(f: FontData) -> FontData {
+    FontData {
+        height: f.height, width: f.width, escapement: f.escapement, orientation: f.orientation,
+        weight: f.weight, italic: f.italic, underline: f.underline, strike_out: f.strike_out,
+        charset: f.charset, out_precision: f.out_precision, clip_precision: f.clip_precision,
+        quality: f.quality, pitch_and_family: f.pitch_and_family, face: f.face.clone(),
+        design: f.design.clone(), private_res_token: f.private_res_token,
+        private_face_index: f.private_face_index, private_host_token: f.private_host_token,
+    }
+}
+
+pub fn font_height(f: FontData) -> i32 {
+    if f.height == 0i32 { return 16i32 }
+    i32_abs_sat(f.height)
+}
+
+@derive(Show)
+pub struct DcSnapshot {
+    pub is_info_dc: bool = false
+    pub has_printer: bool = false
+    pub print_queue: str = ""
+    pub devmode_current: Vec<u8> = []
+    pub devmode_defaults: Vec<u8> = []
+    pub dev_w: i32 = 1920i32
+    pub dev_h: i32 = 1080i32
+    pub mm_w: i32 = 508i32
+    pub mm_h: i32 = 286i32
+    pub graphics_mode: i32 = 1i32
+    pub map_mode: i32 = 1i32
+    pub poly_fill: i32 = 1i32
+    pub rop2: i32 = 13i32
+    pub stretch_blt_mode: i32 = 1i32
+    pub bk_mode: i32 = 2i32
+    pub bk_color: u32 = 0x00FF_FFFFu32
+    pub text_color: u32 = 0u32
+    pub text_align: u32 = 0u32
+    pub arc_direction: i32 = 1i32
+    pub layout: u32 = 0u32
+    pub layout_width: i32 = 0i32
+    pub mapper_flags: u32 = 0u32
+    pub char_extra: i32 = 0i32
+    pub break_extra: i32 = 0i32
+    pub break_rem: i32 = 0i32
+    pub cur_x: i32 = 0i32
+    pub cur_y: i32 = 0i32
+    pub wnd_org_x: i32 = 0i32
+    pub wnd_org_y: i32 = 0i32
+    pub wnd_ext_x: i32 = 1i32
+    pub wnd_ext_y: i32 = 1i32
+    pub vport_org_x: i32 = 0i32
+    pub vport_org_y: i32 = 0i32
+    pub vport_ext_x: i32 = 1i32
+    pub vport_ext_y: i32 = 1i32
+    pub w2v: XForm = XForm { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+    pub v2w: XForm = XForm { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+    pub v2w_valid: bool = true
+    pub world: XForm = XForm { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+    pub miter_limit: f32 = 10.0f32
+    pub font_handle: u64 = 0u64
+    pub pen_handle: u64 = 0u64
+    pub brush_handle: u64 = 0u64
+    pub palette_handle: u64 = 0u64
+    pub bitmap_handle: u64 = 0u64
+    pub bitmap_valid_write: bool = false
+    pub bitmap_w: i32 = 0i32
+    pub bitmap_h: i32 = 0i32
+    pub has_clip: bool = false
+    pub clip_extents: GdiRect = GdiRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub font_scale_x: f32 = 1.0f32
+    pub font_scale_y: f32 = 1.0f32
+    pub saved_depth: u32 = 0u32
+    /// Monotonic handle lifetime generation (used by `ColorMatchToTarget` proof validity).
+    pub lifetime_gen: u64 = 1u64
+}
+
+pub fn DcSnapshot.rtl(dc: DcSnapshot) -> bool {
+    (dc.layout & 1u32) != 0u32
+}
+
+pub fn DcSnapshot.device_point(dc: DcSnapshot, p: GdiPoint) -> GdiPoint {
+    xform_map_point(dc.w2v, p)
+}
+
+pub fn DcSnapshot.device_edge(dc: DcSnapshot, p: GdiPoint) -> GdiPoint {
+    xform_map_point(dc.w2v, p)
+}
+
+pub fn DcSnapshot.page_to_device(dc: DcSnapshot) -> XForm {
+    let sx = if dc.wnd_ext_x != 0i32 { dc.vport_ext_x.to_f64() / dc.wnd_ext_x.to_f64() } else { 1.0 }
+    let sy = if dc.wnd_ext_y != 0i32 { dc.vport_ext_y.to_f64() / dc.wnd_ext_y.to_f64() } else { 1.0 }
+    let dx = dc.vport_org_x.to_f64() - dc.wnd_org_x.to_f64() * sx
+    let dy = dc.vport_org_y.to_f64() - dc.wnd_org_y.to_f64() * sy
+    XForm {
+        m11: sx.to_f32(), m12: 0.0f32, m21: 0.0f32, m22: sy.to_f32(),
+        dx: dx.to_f32(), dy: dy.to_f32(),
+    }
+}
+
+pub fn dc_apply_map_mode(mut dc: DcSnapshot, mode: i32, dw: i32, dh: i32, mw: i32, mh: i32) -> bool {
+    if mw <= 0i32 || mh <= 0i32 { return false }
+    match mode {
+        1i32 => {
+            dc.wnd_ext_x = 1i32
+            dc.wnd_ext_y = 1i32
+            dc.vport_ext_x = 1i32
+            dc.vport_ext_y = 1i32
+        }
+        2i32 => {
+            dc.wnd_ext_x = mw * 10i32
+            dc.wnd_ext_y = mh * 10i32
+            dc.vport_ext_x = dw
+            dc.vport_ext_y = -dh
+        }
+        3i32 => {
+            dc.wnd_ext_x = mw * 100i32
+            dc.wnd_ext_y = mh * 100i32
+            dc.vport_ext_x = dw
+            dc.vport_ext_y = -dh
+        }
+        4i32 => {
+            dc.wnd_ext_x = gdi_muldiv(mw, 1000i32, 254i32)
+            dc.wnd_ext_y = gdi_muldiv(mh, 1000i32, 254i32)
+            dc.vport_ext_x = dw
+            dc.vport_ext_y = -dh
+        }
+        5i32 => {
+            dc.wnd_ext_x = gdi_muldiv(mw, 10000i32, 254i32)
+            dc.wnd_ext_y = gdi_muldiv(mh, 10000i32, 254i32)
+            dc.vport_ext_x = dw
+            dc.vport_ext_y = -dh
+        }
+        6i32 => {
+            dc.wnd_ext_x = gdi_muldiv(mw, 14400i32, 254i32)
+            dc.wnd_ext_y = gdi_muldiv(mh, 14400i32, 254i32)
+            dc.vport_ext_x = dw
+            dc.vport_ext_y = -dh
+        }
+        7i32 => {
+            dc.wnd_ext_x = mw * 10i32
+            dc.wnd_ext_y = mh * 10i32
+            dc.vport_ext_x = dw
+            dc.vport_ext_y = -dh
+        }
+        8i32 => {}
+        _ => return false
+    }
+    dc.map_mode = mode
+    true
+}
+
+pub fn dc_fix_isotropic(mut dc: DcSnapshot, dw: i32, dh: i32, mw: i32, mh: i32) {
+    if dw <= 0i32 || dh <= 0i32 || mw <= 0i32 || mh <= 0i32 { return }
+    if dc.wnd_ext_x == 0i32 || dc.wnd_ext_y == 0i32 || dc.vport_ext_x == 0i32 || dc.vport_ext_y == 0i32 { return }
+    let xdim = std.f64.abs(dc.vport_ext_x.to_f64() * mw.to_f64() / (dw.to_f64() * dc.wnd_ext_x.to_f64()))
+    let ydim = std.f64.abs(dc.vport_ext_y.to_f64() * mh.to_f64() / (dh.to_f64() * dc.wnd_ext_y.to_f64()))
+    if xdim > ydim {
+        let sign = if dc.vport_ext_x < 0i32 { -1.0 } else { 1.0 }
+        let v = gdi_round(std.f64.abs(dc.vport_ext_y.to_f64() * mw.to_f64() / (dh.to_f64() * dc.wnd_ext_y.to_f64()) * dw.to_f64() / mh.to_f64() * dc.wnd_ext_x.to_f64()) * sign)
+        if v != 0i32 { dc.vport_ext_x = v }
+    } else if ydim > xdim {
+        let sign = if dc.vport_ext_y < 0i32 { -1.0 } else { 1.0 }
+        let v = gdi_round(std.f64.abs(dc.vport_ext_x.to_f64() * mh.to_f64() / (dw.to_f64() * dc.wnd_ext_x.to_f64()) * dh.to_f64() / mw.to_f64() * dc.wnd_ext_y.to_f64()) * sign)
+        if v != 0i32 { dc.vport_ext_y = v }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch guest-page allocator (unmapped on explicit free or `.destroy()`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct GuestAlloc {
+    pub va: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+pub fn guest_vm_alloc_zero(mut s: Gdi32BState, bytes: u64) -> Option<GuestAlloc> needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return .None }
+    let need = if bytes == 0u64 { 1u64 } else { bytes }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { 4096u64 } else { ps }
+    let .Some(len) = align_up64(need, eff_ps) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    s.tracked_vm.insert(base, len)
+    .Some(GuestAlloc { va: base, len })
+}
+
+pub fn guest_vm_free(mut s: Gdi32BState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    if s.tracked_vm.remove(va) is .Some(len) {
+        let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned `Gdi32BState` (zero TLS, zero process-global slots)
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state for all 6 `win32_gdi32_b` subsystems. Call `destroy()`
+/// to release all tracked guest VM mappings (idempotent).
+pub struct Gdi32BState {
+    pub destroyed: bool
+    pub next_id: u64
+    pub next_realization_seq: u32
+    pub tracked_vm: Map<u64, u64>
+
+    // ICM color spaces and per-DC ICM state
+    pub color_spaces: Map<u64, ColorSpace>
+    pub dc_icm: Map<u64, IcmDcState>
+    pub dc_icm_saved: Map<u64, Vec<IcmDcState>>
+
+    // Per-DC device-space paths
+    pub paths: Map<u64, PathData>
+    pub paths_saved: Map<u64, Vec<Option<PathData>>>
+
+    // WMF / EMF / Server metafile storage and recording DCs
+    pub wmfs: Map<u64, Vec<u8>>
+    pub emfs: Map<u64, Vec<u8>>
+    pub server_mfs: Map<u64, ServerMetaFile>
+    pub meta_dcs: Map<u64, MetaDc>
+
+    // Active WMF / EMF playback frames (replaces Rust thread_local! FRAMES)
+    pub wmf_frames: Vec<WmfFrame>
+    pub emf_frames: Vec<EmfFrame>
+    /// Active playback cancellation flag per DC (present while playing).
+    pub playing_dcs: Map<u64, PlayCancel>
+
+    // Print jobs, per-DC print metadata, and spool file cursors
+    pub print_jobs: Map<u64, PrintJob>
+    pub print_dcs: Map<u64, PrintDcState>
+    pub spool_sources: Map<u64, SpoolSource>
+
+    // Font resource registrations, realizations, and global filter/cookie
+    pub font_resources: Map<u64, FontResource>
+    pub font_res_order: Vec<u64>
+    pub font_realizations: Map<u32, FontRealization>
+    pub font_table_cookie: u64
+    pub font_enum_filter: u32
+    pub eudc_enabled: bool
+}
+
+/// Construct a fresh, empty `Gdi32BState`.
+pub fn Gdi32BState.new() -> Gdi32BState {
+    Gdi32BState {
+        destroyed: false
+        next_id: 2u64
+        next_realization_seq: 1u32
+        tracked_vm: Map.new()
+        color_spaces: Map.new()
+        dc_icm: Map.new()
+        dc_icm_saved: Map.new()
+        paths: Map.new()
+        paths_saved: Map.new()
+        wmfs: Map.new()
+        emfs: Map.new()
+        server_mfs: Map.new()
+        meta_dcs: Map.new()
+        wmf_frames: []
+        emf_frames: []
+        playing_dcs: Map.new()
+        print_jobs: Map.new()
+        print_dcs: Map.new()
+        spool_sources: Map.new()
+        font_resources: Map.new()
+        font_res_order: []
+        font_realizations: Map.new()
+        font_table_cookie: 1u64
+        font_enum_filter: 0u32
+        eudc_enabled: true
+    }
+}
+
+/// True iff `destroy()` has been called.
+pub fn Gdi32BState.is_destroyed(s: Gdi32BState) -> bool {
+    s.destroyed
+}
+
+/// Return the number of currently tracked guest VM mappings owned by `s`.
+pub fn Gdi32BState.tracked_vm_count(s: Gdi32BState) -> u64 {
+    s.tracked_vm.len()
+}
+
+/// Unmap all guest VM allocations and clear all tables. Safe to call repeatedly.
+pub fn Gdi32BState.destroy(mut s: Gdi32BState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    let keys: Vec<u64> = []
+    for k in s.tracked_vm.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if s.tracked_vm.remove(k) is .Some(len) {
+            if k != 0u64 && len != 0u64 {
+                let _ = port_guest_mem.GuestMemSys.vm_free(k, len)
+            }
+        }
+    }
+    s.tracked_vm = Map.new()
+    s.color_spaces = Map.new()
+    s.dc_icm = Map.new()
+    s.dc_icm_saved = Map.new()
+    s.paths = Map.new()
+    s.paths_saved = Map.new()
+    s.wmfs = Map.new()
+    s.emfs = Map.new()
+    s.server_mfs = Map.new()
+    s.meta_dcs = Map.new()
+    s.wmf_frames = []
+    s.emf_frames = []
+    s.playing_dcs = Map.new()
+    s.print_jobs = Map.new()
+    s.print_dcs = Map.new()
+    s.spool_sources = Map.new()
+    s.font_resources = Map.new()
+    s.font_res_order = []
+    s.font_realizations = Map.new()
+}
+
+/// Release all host-backed resources (printers, font faces, ICM mappers) and destroy `s`.
+pub fn Gdi32BState.destroy_with_host(mut s: Gdi32BState) needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if s.destroyed { return }
+    let job_keys: Vec<u64> = []
+    for k in s.print_jobs.keys_view() { job_keys.push(k) }
+    for k in job_keys {
+        if s.print_jobs.remove(k) is .Some(job) {
+            if job.live { let _ = Gdi32BHost.spool_end_doc(job.printer_handle, true) }
+            Gdi32BHost.spool_close_printer(job.printer_handle)
+        }
+    }
+    let sp_keys: Vec<u64> = []
+    for k in s.spool_sources.keys_view() { sp_keys.push(k) }
+    for k in sp_keys {
+        if s.spool_sources.remove(k) is .Some(src) {
+            Gdi32BHost.spool_close_printer(src.printer_handle)
+        }
+    }
+    let fr_keys: Vec<u64> = []
+    for k in s.font_resources.keys_view() { fr_keys.push(k) }
+    for k in fr_keys {
+        if s.font_resources.remove(k) is .Some(res) {
+            if res.host_token != 0u64 { Gdi32BHost.font_release_resource(res.host_token) }
+        }
+    }
+    let rz_keys: Vec<u32> = []
+    for k in s.font_realizations.keys_view() { rz_keys.push(k) }
+    for k in rz_keys {
+        if s.font_realizations.remove(k) is .Some(rz) {
+            if rz.host_file_id != 0u64 { Gdi32BHost.font_file_close(rz.host_file_id) }
+        }
+    }
+    let icm_keys: Vec<u64> = []
+    for k in s.dc_icm.keys_view() { icm_keys.push(k) }
+    for k in icm_keys {
+        if s.dc_icm.remove(k) is .Some(st) {
+            icm_release_state_mappers(st)
+        }
+    }
+    s.destroy()
+}
+
+pub fn alloc_tagged_handle(mut s: Gdi32BState, tag: u64) -> u64 {
+    let id = s.next_id
+    s.next_id = std.u64.wrapping_add(id, 4u64)
+    if (s.next_id & 0xFFFF_FFFFu64) < 4u64 {
+        s.next_id = 4u64
+    }
+    tag | (id & 0xFFFF_FFFFu64)
+}
+
+pub fn has_tag(h: u64, tag: u64) -> bool {
+    (h & TAG_PREFIX_MASK) == tag
+}
+
+/// True iff `h` is a live handle owned by `win32_gdi32_b`.
+pub fn Gdi32BState.is_owned_handle(s: Gdi32BState, h: u64) -> bool {
+    if h == DEFAULT_COLORSPACE_HANDLE { return true }
+    if s.color_spaces.contains(h) { return true }
+    if s.wmfs.contains(h) { return true }
+    if s.emfs.contains(h) { return true }
+    if s.server_mfs.contains(h) { return true }
+    if s.meta_dcs.contains(h) { return true }
+    if s.spool_sources.contains(h) { return true }
+    s.font_resources.contains(h)
+}
+
+/// Return the Win32 `OBJ_*` code for a handle owned by `win32_gdi32_b`, or `0`.
+pub fn Gdi32BState.object_type_of(s: Gdi32BState, h: u64) -> u32 {
+    if h == DEFAULT_COLORSPACE_HANDLE || s.color_spaces.contains(h) { return OBJ_COLORSPACE }
+    if s.wmfs.contains(h) { return OBJ_METAFILE }
+    if s.emfs.contains(h) { return OBJ_ENHMETAFILE }
+    if s.meta_dcs.get_view(h) is .Some(mdc) { return mdc.recorder.kind }
+    0u32
+}
+
+/// Attempt to delete a `win32_gdi32_b`-owned handle (`DeleteObject` routing hook).
+/// Returns `.Some(true)` if deleted, `.Some(false)` if owned and non-deletable
+/// (e.g. default color space or in-use), or `.None` if not owned.
+pub fn Gdi32BState.try_delete_object(mut s: Gdi32BState, h: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    if h == DEFAULT_COLORSPACE_HANDLE || s.color_spaces.contains(h) {
+        return .Some(gdi_delete_color_space(mut s, h) != 0i32)
+    }
+    if s.wmfs.contains(h) {
+        return .Some(gdi_delete_meta_file(mut s, h) != 0i32)
+    }
+    if s.emfs.contains(h) {
+        return .Some(gdi_delete_enh_meta_file(mut s, h) != 0i32)
+    }
+    if s.server_mfs.remove(h).is_some() {
+        return .Some(true)
+    }
+    .None
+}
+
+/// Cross-package lifecycle hook when a host DC is deleted (`DeleteDC`).
+pub fn Gdi32BState.on_dc_deleted(mut s: Gdi32BState, hdc: u64) needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let _ = s.paths.remove(hdc)
+    let _ = s.paths_saved.remove(hdc)
+    let _ = s.playing_dcs.remove(hdc)
+    if s.dc_icm.remove(hdc) is .Some(st) { icm_release_state_mappers(st) }
+    if s.dc_icm_saved.remove(hdc) is .Some(stack) {
+        for st in stack { icm_release_state_mappers(st) }
+    }
+    if s.print_jobs.remove(hdc) is .Some(job) {
+        if job.live { let _ = Gdi32BHost.spool_end_doc(job.printer_handle, true) }
+        Gdi32BHost.spool_close_printer(job.printer_handle)
+    }
+    let _ = s.print_dcs.remove(hdc)
+    let _ = s.meta_dcs.remove(hdc)
+}
+
+/// Cross-package lifecycle hook when a host DC saves state (`SaveDC`).
+pub fn Gdi32BState.on_dc_saved(mut s: Gdi32BState, hdc: u64) {
+    let p_clone: Option<PathData> = if s.paths.get_view(hdc) is .Some(p) { .Some(clone_path_data(p)) } else { .None }
+    let p_stack = s.paths_saved.remove(hdc) ?? []
+    p_stack.push(move p_clone)
+    s.paths_saved.insert(hdc, move p_stack)
+    let i_clone = if s.dc_icm.get_view(hdc) is .Some(icm) { icm_clone_state(icm) } else { icm_default_state() }
+    let i_stack = s.dc_icm_saved.remove(hdc) ?? []
+    i_stack.push(move i_clone)
+    s.dc_icm_saved.insert(hdc, move i_stack)
+    if s.meta_dcs.remove(hdc) is .Some(mdc) {
+        let m = move mdc
+        m.saved_depth += 1u32
+        s.meta_dcs.insert(hdc, move m)
+    }
+}
+
+/// Cross-package lifecycle hook when a host DC restores to `target_depth` (0-based stack length).
+pub fn Gdi32BState.on_dc_restored(mut s: Gdi32BState, hdc: u64, target_depth: u64) {
+    if s.paths_saved.remove(hdc) is .Some(stack) {
+        let st = move stack
+        if target_depth < st.len() {
+            let chosen = st.get_cloned(target_depth) ?? .None
+            while st.len() > target_depth { let _ = (try st.pop()).is_ok() }
+            match move chosen {
+                .Some(p) => s.paths.insert(hdc, move p)
+                .None => { let _ = s.paths.remove(hdc) }
+            }
+        }
+        s.paths_saved.insert(hdc, move st)
+    }
+    if s.dc_icm_saved.remove(hdc) is .Some(stack) {
+        let st = move stack
+        if target_depth < st.len() {
+            let chosen = if st.get_view(target_depth) is .Some(v) { icm_clone_state(v) } else { icm_default_state() }
+            while st.len() > target_depth { let _ = (try st.pop()).is_ok() }
+            s.dc_icm.insert(hdc, move chosen)
+        }
+        s.dc_icm_saved.insert(hdc, move st)
+    }
+}
+
+/// Cross-package lifecycle hook when an `HFONT` is deleted.
+pub fn Gdi32BState.on_font_deleted(mut s: Gdi32BState, hfont: u64) needs { Gdi32BHost } {
+    if hfont <= 0xFFFF_FFFFu64 {
+        if s.font_realizations.remove(hfont.to_u32()) is .Some(rz) {
+            if rz.host_file_id != 0u64 { Gdi32BHost.font_file_close(rz.host_file_id) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_BASE, slot) else { return .None }
+            let .Some(addr) = checked_add64(a.rsp, off) else { return .None }
+            rd_u64(addr)
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Stock brush/pen/font helpers (for EMF->WMF conversion and metafile DC)
+// ---------------------------------------------------------------------------
+
+pub fn serialize_logfont_w(f: FontData) -> Vec<u8> {
+    let out = vec_zeroed(92u64)
+    vec_put_i32_le(mut out, 0u64, f.height)
+    vec_put_i32_le(mut out, 4u64, f.width)
+    vec_put_i32_le(mut out, 8u64, f.escapement)
+    vec_put_i32_le(mut out, 12u64, f.orientation)
+    vec_put_i32_le(mut out, 16u64, f.weight)
+    out[20u64] = f.italic
+    out[21u64] = f.underline
+    out[22u64] = f.strike_out
+    out[23u64] = f.charset
+    out[24u64] = f.out_precision
+    out[25u64] = f.clip_precision
+    out[26u64] = f.quality
+    out[27u64] = f.pitch_and_family
+    let units = win32_rt_base.utf8_to_utf16_units(f.face)
+    let n = if units.len() < 31u64 { units.len() } else { 31u64 }
+    for i in 0u64..n {
+        vec_put_u16_le(mut out, 28u64 + i * 2u64, units[i])
+    }
+    move out
+}
+
+pub fn stock_brush_spec(idx: u32) -> Option<(u32, u32)> {
+    match idx {
+        0u32 | 18u32 => .Some((BS_SOLID, 0x00FF_FFFFu32))
+        1u32 => .Some((BS_SOLID, 0x00C0_C0C0u32))
+        2u32 => .Some((BS_SOLID, 0x0080_8080u32))
+        3u32 => .Some((BS_SOLID, 0x0040_4040u32))
+        4u32 => .Some((BS_SOLID, 0u32))
+        5u32 => .Some((BS_NULL, 0u32))
+        _ => .None
+    }
+}
+
+pub fn stock_pen_spec(idx: u32) -> Option<(u32, i32, u32)> {
+    match idx {
+        6u32 => .Some((PS_SOLID, 1i32, 0x00FF_FFFFu32))
+        7u32 | 19u32 => .Some((PS_SOLID, 1i32, 0u32))
+        8u32 => .Some((PS_NULL, 0i32, 0u32))
+        _ => .None
+    }
+}
+
+pub fn stock_font_data(idx: u32) -> Option<FontData> {
+    let (h, pf, face) = match idx {
+        10u32 => (12i32, 1u8, "Terminal")
+        11u32 => (12i32, 1u8, "Courier")
+        12u32 => (12i32, 2u8, "MS Sans Serif")
+        13u32 | 14u32 => (16i32, 2u8, "System")
+        16u32 => (16i32, 1u8, "Fixedsys")
+        17u32 => (12i32, 2u8, "Segoe UI")
+        _ => return .None
+    }
+    .Some(FontData { height: h, pitch_and_family: pf, face: face.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Unified DC lookup (owned recording `MetaDc` or host `Gdi32BHost.dc_snapshot`)
+// ---------------------------------------------------------------------------
+
+pub fn lookup_dc_snapshot(s: Gdi32BState, hdc: u64) -> Option<DcSnapshot> needs { Gdi32BHost } {
+    if hdc == 0u64 { return .None }
+    if s.meta_dcs.get_view(hdc) is .Some(mdc) {
+        return .Some(DcSnapshot {
+            is_info_dc: false
+            has_printer: mdc.has_printer
+            print_queue: mdc.print_queue.clone()
+            devmode_current: []
+            devmode_defaults: []
+            dev_w: mdc.recorder.device_w
+            dev_h: mdc.recorder.device_h
+            mm_w: mdc.recorder.mm_w
+            mm_h: mdc.recorder.mm_h
+            graphics_mode: mdc.graphics_mode
+            map_mode: mdc.map_mode
+            poly_fill: mdc.poly_fill
+            rop2: mdc.rop2
+            stretch_blt_mode: mdc.stretch_blt_mode
+            bk_mode: mdc.bk_mode
+            bk_color: mdc.bk_color
+            text_color: mdc.text_color
+            text_align: mdc.text_align
+            arc_direction: mdc.arc_direction
+            layout: mdc.layout
+            layout_width: mdc.layout_width
+            mapper_flags: mdc.mapper_flags
+            char_extra: mdc.char_extra
+            break_extra: mdc.break_extra
+            break_rem: mdc.break_rem
+            cur_x: mdc.cur_x
+            cur_y: mdc.cur_y
+            wnd_org_x: mdc.wnd_org_x
+            wnd_org_y: mdc.wnd_org_y
+            wnd_ext_x: mdc.wnd_ext_x
+            wnd_ext_y: mdc.wnd_ext_y
+            vport_org_x: mdc.vport_org_x
+            vport_org_y: mdc.vport_org_y
+            vport_ext_x: mdc.vport_ext_x
+            vport_ext_y: mdc.vport_ext_y
+            w2v: mdc.w2v
+            v2w: mdc.v2w
+            v2w_valid: mdc.v2w_valid
+            world: mdc.world
+            miter_limit: mdc.miter_limit
+            font_handle: mdc.font_handle
+            pen_handle: mdc.pen_handle
+            brush_handle: mdc.brush_handle
+            palette_handle: mdc.palette_handle
+            bitmap_handle: 0u64
+            bitmap_valid_write: false
+            bitmap_w: 0i32
+            bitmap_h: 0i32
+            has_clip: false
+            clip_extents: GdiRect {}
+            font_scale_x: 1.0f32
+            font_scale_y: 1.0f32
+            saved_depth: mdc.saved_depth
+            lifetime_gen: mdc.lifetime_gen
+        })
+    }
+    Gdi32BHost.dc_snapshot(hdc)
+}
+
+pub fn lookup_object_type(s: Gdi32BState, h: u64) -> u32 needs { Gdi32BHost } {
+    let own = s.object_type_of(h)
+    if own != 0u32 { return own }
+    Gdi32BHost.get_object_type(h)
+}
+
+pub fn dc_has_recorder(s: Gdi32BState, hdc: u64) -> bool {
+    s.meta_dcs.contains(hdc) || s.print_jobs.contains(hdc)
+}
+
+/// Write an EMF attribute record into `hdc`'s active metafile or print-page recorder.
+pub fn Gdi32BState.record_emf_attr(mut s: Gdi32BState, hdc: u64, kind: u32, fields: [u32]) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let empty = [0i32, 0i32, -1i32, -1i32]
+    s.record_emf_write(hdc, kind, fields, [], empty[0u64], empty[1u64], empty[2u64], empty[3u64])
+}
+
+/// Write an EMF record with payload and bounds into `hdc`'s active metafile or print-page recorder.
+pub fn Gdi32BState.record_emf_write(
+    mut s: Gdi32BState,
+    hdc: u64,
+    kind: u32,
+    fields: [u32],
+    data: [u8],
+    bl: i32,
+    bt: i32,
+    br: i32,
+    bb: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if s.meta_dcs.remove(hdc) is .Some(mdc) {
+        let m = move mdc
+        let ok = recorder_write_raw(mut m.recorder, kind, fields, data, bl, bt, br, bb)
+        s.meta_dcs.insert(hdc, move m)
+        return ok
+    }
+    if s.print_jobs.remove(hdc) is .Some(job) {
+        let j = move job
+        let ok = print_job_record_write(mut j, kind, fields, data, bl, bt, br, bb)
+        s.print_jobs.insert(hdc, move j)
+        return ok
+    }
+    true
+}
+
+pub fn lookup_recorder_kind(s: Gdi32BState, hdc: u64) -> Option<u32> {
+    if s.meta_dcs.get_view(hdc) is .Some(mdc) { return .Some(mdc.recorder.kind) }
+    if s.print_jobs.contains(hdc) { return .Some(3u32) }
+    .None
+}
+
+/// Read-only view of an `HMETAFILE`'s raw bytes (cross-package helper).
+pub fn Gdi32BState.metafile_bits_of(s: Gdi32BState, hmf: u64) -> Option<Vec<u8>> {
+    if s.wmfs.get_view(hmf) is .Some(b) { .Some(b.to_owned()) } else { .None }
+}
+
+/// Read-only view of an `HENHMETAFILE`'s raw bytes (cross-package helper).
+pub fn Gdi32BState.enh_metafile_bits_of(s: Gdi32BState, hmf: u64) -> Option<Vec<u8>> {
+    if s.emfs.get_view(hmf) is .Some(b) { .Some(b.to_owned()) } else { .None }
+}

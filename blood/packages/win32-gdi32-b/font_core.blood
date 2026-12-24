@@ -1,0 +1,1317 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI fonts, charset translation, metrics, ABC widths, kerning pairs,
+// outline text metrics, and extended text metrics (`EXTTEXTMETRIC`).
+// Ported from crates/win32-rt/src/misc/gdi32/{font_extensions.rs,font_extensions/etm.rs}.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/text.c and dlls/win32u/{font,freetype}.c.
+// Copyright 1993 Alexandre Julliard, 1997 Alex Korobka,
+// 2002,2003 Shachar Shemesh, 2007 Maarten Lankhorst,
+// 2010 CodeWeavers, Aric Stewart, 2001 Huw D M Davies and
+// 2006 Dmitry Timoshkov for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+pub const DEFAULT_CHARSET: u8 = 1u8
+pub const SYMBOL_CHARSET: u8 = 2u8
+pub const OEM_CHARSET: u8 = 255u8
+priv const ABC_INT: u32 = 1u32
+priv const ABC_INDICES: u32 = 2u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct CharsetEntry {
+    pub charset: u8 = 0u8
+    pub code_page: u32 = 0u32
+    pub csb_bit: u32 = 0u32
+}
+
+pub const CHARSET_COUNT: u64 = 17u64
+
+pub const CHARSETS: [CharsetEntry; 17] = [
+    CharsetEntry { charset: 0u8, code_page: 1252u32, csb_bit: 1u32 },
+    CharsetEntry { charset: 238u8, code_page: 1250u32, csb_bit: 1u32 << 1u32 },
+    CharsetEntry { charset: 204u8, code_page: 1251u32, csb_bit: 1u32 << 2u32 },
+    CharsetEntry { charset: 161u8, code_page: 1253u32, csb_bit: 1u32 << 3u32 },
+    CharsetEntry { charset: 162u8, code_page: 1254u32, csb_bit: 1u32 << 4u32 },
+    CharsetEntry { charset: 177u8, code_page: 1255u32, csb_bit: 1u32 << 5u32 },
+    CharsetEntry { charset: 178u8, code_page: 1256u32, csb_bit: 1u32 << 6u32 },
+    CharsetEntry { charset: 186u8, code_page: 1257u32, csb_bit: 1u32 << 7u32 },
+    CharsetEntry { charset: 163u8, code_page: 1258u32, csb_bit: 1u32 << 8u32 },
+    CharsetEntry { charset: 222u8, code_page: 874u32, csb_bit: 1u32 << 16u32 },
+    CharsetEntry { charset: 128u8, code_page: 932u32, csb_bit: 1u32 << 17u32 },
+    CharsetEntry { charset: 134u8, code_page: 936u32, csb_bit: 1u32 << 18u32 },
+    CharsetEntry { charset: 129u8, code_page: 949u32, csb_bit: 1u32 << 19u32 },
+    CharsetEntry { charset: 136u8, code_page: 950u32, csb_bit: 1u32 << 20u32 },
+    CharsetEntry { charset: 130u8, code_page: 1361u32, csb_bit: 1u32 << 21u32 },
+    CharsetEntry { charset: 254u8, code_page: 65001u32, csb_bit: 1u32 << 26u32 },
+    CharsetEntry { charset: 2u8, code_page: 42u32, csb_bit: 1u32 << 31u32 },
+]
+
+pub fn font_bad_param() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERR_INVALID_PARAMETER)
+    0i32
+}
+
+pub fn gdi_translate_charset_info(src: u64, info: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let value = if flags == 1u32 || flags == 2u32 {
+        (src & 0xFFFF_FFFFu64).to_u32()
+    } else if flags == 3u32 {
+        let .Some(v) = rd_u32(src) else { return 0i32 }
+        v
+    } else {
+        return 0i32
+    }
+    let found: Option<CharsetEntry> = .None
+    for i in 0u64..CHARSET_COUNT {
+        let e = CHARSETS[i]
+        let hit = if flags == 1u32 {
+            value == e.charset.to_u32()
+        } else if flags == 2u32 {
+            value == e.code_page
+        } else {
+            (value & e.csb_bit) != 0u32
+        }
+        if hit {
+            found = .Some(e)
+            break
+        }
+    }
+    let .Some(entry) = found else { return 0i32 }
+    if !span_ok(info, 32u64) {
+        return font_bad_param()
+    }
+    let _ = wr_u32(info, entry.charset.to_u32())
+    let _ = wr_u32(info + 4u64, entry.code_page)
+    let _ = wr_u32(info + 8u64, 0u32)
+    let _ = wr_u32(info + 12u64, 0u32)
+    let _ = wr_u32(info + 16u64, 0u32)
+    let _ = wr_u32(info + 20u64, 0u32)
+    let _ = wr_u32(info + 24u64, entry.csb_bit)
+    let _ = wr_u32(info + 28u64, 0u32)
+    1i32
+}
+
+pub fn font_code_page(charset: u8) -> u32 needs { Gdi32BHost } {
+    if charset == DEFAULT_CHARSET { return Gdi32BHost.get_acp() }
+    if charset == OEM_CHARSET { return Gdi32BHost.get_oemcp() }
+    for i in 0u64..CHARSET_COUNT {
+        if CHARSETS[i].charset == charset {
+            return CHARSETS[i].code_page
+        }
+    }
+    0u32
+}
+
+pub fn font_decode_text(cp: u32, bytes: [u8]) -> Result<Vec<u16>, u32> needs { Gdi32BHost } {
+    if cp == 42u32 {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() {
+            let b = bytes[i]
+            out.push(if b < 32u8 { b.to_u16() } else { 0xF000u16 | b.to_u16() })
+        }
+        return .Ok(move out)
+    }
+    if cp == 1252u32 {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() {
+            out.push(cp1252_byte_to_u16(bytes[i]))
+        }
+        return .Ok(move out)
+    }
+    cp_decode_to_utf16(cp, bytes, false)
+}
+
+pub fn font_encode_text(cp: u32, units: [u16]) -> Result<Vec<u8>, u32> needs { Gdi32BHost } {
+    match cp_encode_from_utf16(cp, units) {
+        .Ok(pair) => {
+            let (raw, _) = move pair
+            .Ok(move raw)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn gdi_get_code_page(s: Gdi32BState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return 0u32 }
+    font_code_page(lay.font.charset)
+}
+
+pub fn font_face_signature(face: u64) -> [u32; 6] needs { Gdi32BHost } {
+    let fs: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let tag_os2 = make_tag_be(79u8, 83u8, 47u8, 50u8)
+    let .Some(table) = Gdi32BHost.font_face_table(face, tag_os2) else { return fs }
+    let tb = table.view_of()
+    for i in 0u64..4u64 {
+        fs[i] = sl_u32_be(tb, 42u64 + i * 4u64) ?? 0u32
+    }
+    if sl_u16_be(tb, 0u64) is .Some(ver) && ver >= 1u16 {
+        fs[4u64] = sl_u32_be(tb, 78u64) ?? 0u32
+        fs[5u64] = sl_u32_be(tb, 82u64) ?? 0u32
+    }
+    fs
+}
+
+pub fn gdi_get_text_charset_info(s: Gdi32BState, hdc: u64, fs: u64, _flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return DEFAULT_CHARSET.to_u32() }
+    if fs != 0u64 {
+        if !span_ok(fs, 24u64) {
+            let _ = font_bad_param()
+            return DEFAULT_CHARSET.to_u32()
+        }
+        let sig: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        if lay.font.charset != DEFAULT_CHARSET {
+            if Gdi32BHost.font_open_face(lay.font) is .Some(face) {
+                sig = font_face_signature(face)
+                Gdi32BHost.font_close_face(face)
+            }
+        }
+        for i in 0u64..6u64 {
+            let _ = wr_u32(fs + i * 4u64, sig[i])
+        }
+    }
+    lay.font.charset.to_u32()
+}
+
+pub fn gdi_get_rasterizer_caps(status: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if size < 6u32 || !span_ok(status, 6u64) {
+        return font_bad_param()
+    }
+    let flags: u16 = if Gdi32BHost.has_truetype_rasterizer() { 3u16 } else { 0u16 }
+    let _ = wr_u16(status, 6u16)
+    let _ = wr_u16(status + 2u64, flags)
+    let _ = wr_u16(status + 4u64, 0u16)
+    1i32
+}
+
+priv fn create_font_ex_impl(mut _s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let vector: u64 = if wide { 348u64 } else { 188u64 }
+    if !span_ok(input, vector + 72u64) {
+        let _ = font_bad_param()
+        return 0u64
+    }
+    let .Some(axes) = rd_u32(input + vector + 4u64) else {
+        let _ = font_bad_param()
+        return 0u64
+    }
+    if axes > 16u32 {
+        let _ = font_bad_param()
+        return 0u64
+    }
+    let lf92 = if wide {
+        let .Some(b) = rd_bytes(input, 92u64) else {
+            let _ = font_bad_param()
+            return 0u64
+        }
+        move b
+    } else {
+        let lf = vec_zeroed(92u64)
+        for i in 0u64..28u64 {
+            let .Some(b) = rd_u8(input + i) else {
+                let _ = font_bad_param()
+                return 0u64
+            }
+            lf[i] = b
+        }
+        let face_raw: Vec<u8> = []
+        for i in 0u64..32u64 {
+            let .Some(b) = rd_u8(input + 28u64 + i) else {
+                let _ = font_bad_param()
+                return 0u64
+            }
+            if b == 0u8 { break }
+            face_raw.push(b)
+        }
+        let .Ok(units) = cp_decode_to_utf16(0u32, face_raw.view_of(), false) else {
+            let _ = font_bad_param()
+            return 0u64
+        }
+        let n = if units.len() < 32u64 { units.len() } else { 32u64 }
+        for i in 0u64..n {
+            vec_put_u16_le(mut lf, 28u64 + i * 2u64, units[i])
+        }
+        move lf
+    }
+    let handle = Gdi32BHost.create_font_indirect_w(lf92.view_of())
+    if handle == 0u64 || axes == 0u32 {
+        return handle
+    }
+    let .Some(selected) = Gdi32BHost.font_data_by_handle(handle) else {
+        let _ = Gdi32BHost.delete_object(handle)
+        return 0u64
+    }
+    let design: Vec<i32> = Vec.with_capacity(axes.to_u64())
+    for i in 0u64..axes.to_u64() {
+        let .Some(v) = rd_i32(input + vector + 8u64 + 4u64 * i) else {
+            let _ = Gdi32BHost.delete_object(handle)
+            return 0u64
+        }
+        design.push(v)
+    }
+    selected.design = design.clone()
+    if Gdi32BHost.font_open_face(selected) is .Some(face) {
+        let ok_axes = font_validate_design_axes(face, design.view_of())
+        Gdi32BHost.font_close_face(face)
+        if ok_axes && Gdi32BHost.font_set_design(handle, design.view_of()) {
+            return handle
+        }
+    }
+    let _ = Gdi32BHost.delete_object(handle)
+    set_last_error(ERR_NOT_SUPPORTED)
+    0u64
+}
+
+pub fn font_validate_design_axes(face: u64, requested: [i32]) -> bool needs { Gdi32BHost } {
+    let tag_fvar = make_tag_be(102u8, 118u8, 97u8, 114u8)
+    let .Some(table) = Gdi32BHost.font_face_table(face, tag_fvar) else { return false }
+    design_axes_valid(table.view_of(), requested)
+}
+
+pub fn design_axes_valid(table: [u8], requested: [i32]) -> bool {
+    let .Some(ver) = sl_u32_be(table, 0u64) else { return false }
+    let .Some(start_u) = sl_u16_be(table, 4u64) else { return false }
+    let .Some(count_u) = sl_u16_be(table, 8u64) else { return false }
+    let .Some(stride_u) = sl_u16_be(table, 10u64) else { return false }
+    let start = start_u.to_u64()
+    let count = count_u.to_u64()
+    let stride = stride_u.to_u64()
+    if ver != 0x0001_0000u32 || start < 16u64 || count != requested.len() || count < 1u64 || count > 16u64 || stride < 20u64 {
+        return false
+    }
+    let .Some(span) = checked_mul64(stride, count) else { return false }
+    let .Some(end) = checked_add64(start, span) else { return false }
+    if end > table.len() { return false }
+    let seen: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let off = start + i * stride
+        let .Some(tag) = sl_u32_be(table, off) else { return false }
+        let .Some(min_u) = sl_u32_be(table, off + 4u64) else { return false }
+        let .Some(def_u) = sl_u32_be(table, off + 8u64) else { return false }
+        let .Some(max_u) = sl_u32_be(table, off + 12u64) else { return false }
+        let mn = min_u.cast_signed()
+        let df = def_u.cast_signed()
+        let mx = max_u.cast_signed()
+        let rv = requested[i].to_i64() * 65536i64
+        if rv < -2147483648i64 || rv > 2147483647i64 { return false }
+        let fx = rv.to_i32()
+        if df < mn || df > mx || fx < mn || fx > mx { return false }
+        for k in 0u64..seen.len() {
+            if seen[k] == tag { return false }
+        }
+        seen.push(tag)
+    }
+    true
+}
+
+pub fn gdi_create_font_indirect_ex_a(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_font_ex_impl(mut s, input, false)
+}
+
+pub fn gdi_create_font_indirect_ex_w(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_font_ex_impl(mut s, input, true)
+}
+
+pub fn gdi_get_aspect_ratio_filter_ex(s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(out, 8u64) { return font_bad_param() }
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let cx = 0i32
+    let cy = 0i32
+    if (dc.mapper_flags & 1u32) != 0u32 {
+        let .Some(tm) = Gdi32BHost.get_text_metrics_w(hdc) else { return 0i32 }
+        cx = tm.digitized_aspect_x
+        cy = tm.digitized_aspect_y
+    }
+    let _ = wr_i32(out, cx)
+    let _ = wr_i32(out + 4u64, cy)
+    1i32
+}
+
+pub fn gdi_set_text_justification(mut s: Gdi32BState, hdc: u64, extra: i32, breaks: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    match s.meta_dcs.remove(hdc) {
+        .Some(mdc) => {
+            let m = move mdc
+            let divisor = m.wnd_ext_x.to_i64()
+            if divisor == 0i64 {
+                s.meta_dcs.insert(hdc, move m)
+                return font_bad_param()
+            }
+            let raw = (extra.to_i64() * m.vport_ext_x.to_i64() + divisor / 2i64) / divisor
+            let mag = if raw < 0i64 { -raw } else { raw }
+            let n = if mag > 2147483647i64 { std.i32.MAX } else { mag.to_i32() }
+            if breaks != 0i32 {
+                if n == std.i32.MIN && breaks == -1i32 {
+                    m.break_extra = std.i32.MAX
+                    m.break_rem = 0i32
+                } else {
+                    m.break_extra = n / breaks
+                    m.break_rem = n % breaks
+                }
+            } else {
+                m.break_extra = 0i32
+                m.break_rem = 0i32
+            }
+            s.meta_dcs.insert(hdc, move m)
+            return 1i32
+        }
+        .None => {}
+    }
+    let .Some(dc) = Gdi32BHost.dc_snapshot(hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let divisor = dc.wnd_ext_x.to_i64()
+    if divisor == 0i64 { return font_bad_param() }
+    let raw = (extra.to_i64() * dc.vport_ext_x.to_i64() + divisor / 2i64) / divisor
+    let mag = if raw < 0i64 { -raw } else { raw }
+    let n = if mag > 2147483647i64 { std.i32.MAX } else { mag.to_i32() }
+    let (be, br) = if breaks != 0i32 {
+        (n / breaks, n % breaks)
+    } else {
+        (0i32, 0i32)
+    }
+    if Gdi32BHost.dc_set_text_justification(hdc, be, br) { 1i32 } else { 0i32 }
+}
+
+priv fn poly_text_out_impl(mut s: Gdi32BState, hdc: u64, records: u64, count: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if count < 0i32 { return font_bad_param() }
+    let c = count.to_u64()
+    let .Some(total) = checked_mul64(c, 56u64) else { return font_bad_param() }
+    if !guest_buf_ok(records, total) { return font_bad_param() }
+    for i in 0u64..c {
+        let base = records + i * 56u64
+        let .Some(rx) = rd_i32(base) else { return font_bad_param() }
+        let .Some(ry) = rd_i32(base + 4u64) else { return font_bad_param() }
+        let .Some(rn) = rd_u32(base + 8u64) else { return font_bad_param() }
+        let .Some(rtext) = rd_u64(base + 16u64) else { return font_bad_param() }
+        let .Some(rflags) = rd_u32(base + 24u64) else { return font_bad_param() }
+        let .Some(rdx) = rd_u64(base + 48u64) else { return font_bad_param() }
+        let rect_va = base + 28u64
+        let ok = if wide {
+            gdi_ext_text_out_w(mut s, hdc, rx, ry, rflags, rect_va, rtext, rn, rdx)
+        } else {
+            gdi_ext_text_out_a(mut s, hdc, rx, ry, rflags, rect_va, rtext, rn, rdx)
+        }
+        if ok == 0i32 { return 0i32 }
+    }
+    1i32
+}
+
+pub fn gdi_poly_text_out_a(mut s: Gdi32BState, hdc: u64, records: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    poly_text_out_impl(mut s, hdc, records, count, false)
+}
+
+pub fn gdi_poly_text_out_w(mut s: Gdi32BState, hdc: u64, records: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    poly_text_out_impl(mut s, hdc, records, count, true)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct FontScale {
+    pub pixels: i32 = 16i32
+    pub units: i32 = 1000i32
+}
+
+pub fn font_scale_logical(sc: FontScale, design: i16) -> i32 {
+    gdi_muldiv(design.to_i32(), sc.pixels, sc.units)
+}
+
+pub fn font_scale_kern(sc: FontScale, design: i16) -> i32 {
+    let scaled = design.to_i64() * sc.pixels.to_i64()
+    let bias = (sc.units / 2i32).to_i64() + sc.pixels.to_i64()
+    let sign = if scaled < 0i64 { -1i64 } else if scaled > 0i64 { 1i64 } else { 0i64 }
+    let q = (scaled + bias * sign) / sc.units.to_i64()
+    i64_clamp_i32(q)
+}
+
+pub fn font_scale_from_info(info: HostFaceInfo) -> Option<FontScale> {
+    let px = f64_round_i32(std.f64.from_bits(info.size_px_bits))
+    let upm = info.units_per_em.cast_signed()
+    if px > 0i32 && upm > 0i32 { .Some(FontScale { pixels: px, units: upm }) } else { .None }
+}
+
+pub fn font_face_ascent_from_info(info: HostFaceInfo, height: i32) -> i32 {
+    let a = f64_round_i32(std.f64.from_bits(info.ascent_bits))
+    let hi = if height > 1i32 { height } else { 1i32 }
+    if a < 1i32 { 1i32 } else if a > hi { hi } else { a }
+}
+
+pub fn font_selected_ascent(font: FontData) -> Option<i32> needs { Gdi32BHost } {
+    let .Some(face) = Gdi32BHost.font_open_face(font) else { return .None }
+    let res = match Gdi32BHost.font_face_info(face) {
+        .Some(info) => .Some(font_face_ascent_from_info(info, font_height(font)))
+        .None => .None
+    }
+    Gdi32BHost.font_close_face(face)
+    res
+}
+
+pub fn tag_le_to_be(tag_le: u32) -> u32 {
+    let b0 = tag_le & 0xFFu32
+    let b1 = (tag_le >> 8u32) & 0xFFu32
+    let b2 = (tag_le >> 16u32) & 0xFFu32
+    let b3 = (tag_le >> 24u32) & 0xFFu32
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+pub fn gdi_get_font_data(
+    s: Gdi32BState,
+    hdc: u64,
+    table: u32,
+    offset: u32,
+    buffer: u64,
+    length: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return GDI_ERROR }
+    let tag_be = tag_le_to_be(table)
+    let is_ttcf = tag_be == make_tag_be(116u8, 116u8, 99u8, 102u8)
+    let is_whole = table == 0u32 || is_ttcf
+    if is_whole && lay.font.private_res_token != 0u64 {
+        return font_resource_table_data(s, lay.font.private_res_token, lay.font.private_face_index, is_ttcf, offset, buffer, length) ?? GDI_ERROR
+    }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return GDI_ERROR }
+    let res: u32 = if is_whole {
+        match Gdi32BHost.font_face_file(face, is_ttcf) {
+            .Some(fi) => {
+                let r = host_file_table_data(fi, offset, buffer, length) ?? GDI_ERROR
+                if fi.host_file_id != 0u64 { Gdi32BHost.font_file_close(fi.host_file_id) }
+                r
+            }
+            .None => GDI_ERROR
+        }
+    } else {
+        match Gdi32BHost.font_face_table(face, tag_be) {
+            .Some(data) => {
+                let off = offset.to_u64()
+                if off > data.len() {
+                    GDI_ERROR
+                } else {
+                    let avail = data.len() - off
+                    if avail > 0xFFFF_FFFFu64 {
+                        GDI_ERROR
+                    } else if buffer == 0u64 || length == 0u32 {
+                        avail.to_u32()
+                    } else {
+                        let copy = if length.to_u64() < avail { length.to_u64() } else { avail }
+                        if !span_ok(buffer, copy) {
+                            GDI_ERROR
+                        } else {
+                            let ok = for i in 0u64..copy {
+                                if !wr_u8(buffer + i, data[off + i]) { break false }
+                            } else {
+                                true
+                            }
+                            if ok { copy.to_u32() } else { GDI_ERROR }
+                        }
+                    }
+                }
+            }
+            .None => GDI_ERROR
+        }
+    }
+    Gdi32BHost.font_close_face(face)
+    res
+}
+
+pub fn gdi_get_font_unicode_ranges(s: Gdi32BState, hdc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return 0u32 }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0u32 }
+    let bits_opt = Gdi32BHost.font_face_coverage(face)
+    Gdi32BHost.font_close_face(face)
+    let .Some(bits) = bits_opt else { return 0u32 }
+    if bits.len() < 8192u64 { return 0u32 }
+    let starts: Vec<u16> = []
+    let counts: Vec<u16> = []
+    let total = 0u32
+    for byte in 0u64..8192u64 {
+        let set = bits[byte]
+        while set != 0u8 {
+            let tz = std.u8.trailing_zeros(set).to_u64()
+            let code = (byte * 8u64 + tz).to_u16()
+            set = set & (set - 1u8)
+            if is_surrogate(code) { continue }
+            total += 1u32
+            let merged = false
+            if !starts.is_empty() {
+                let li = starts.len() - 1u64
+                let st = starts[li]
+                let ct = counts[li]
+                if ct != 0xFFFFu16 && (st.to_u32() + ct.to_u32()) == code.to_u32() {
+                    counts[li] = ct + 1u16
+                    merged = true
+                }
+            }
+            if !merged {
+                starts.push(code)
+                counts.push(1u16)
+            }
+        }
+    }
+    let size = 16u64 + 4u64 * starts.len()
+    if out != 0u64 {
+        if !span_ok(out, size) {
+            let _ = font_bad_param()
+            return 0u32
+        }
+        let _ = wr_u32(out, size.to_u32())
+        let _ = wr_u32(out + 4u64, 0u32)
+        let _ = wr_u32(out + 8u64, total)
+        let _ = wr_u32(out + 12u64, starts.len().to_u32())
+        for i in 0u64..starts.len() {
+            let _ = wr_u16(out + 16u64 + i * 4u64, starts[i])
+            let _ = wr_u16(out + 18u64 + i * 4u64, counts[i])
+        }
+    }
+    size.to_u32()
+}
+
+pub fn font_ansi_range(cp: u32, first: u32, last: u32) -> Option<Vec<u16>> needs { Gdi32BHost } {
+    let dbcs = is_dbcs_cp(cp)
+    if first > last || last > 65535u32 || (first ^ last) > 255u32 || (!dbcs && last > 255u32) {
+        return .None
+    }
+    let count = (last - first + 1u32).to_u64()
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let c = first + i.to_u32()
+        let u: u16 = if cp == 1252u32 {
+            cp1252_byte_to_u16((c & 0xFFu32).to_u8())
+        } else if cp == 42u32 {
+            if c < 32u32 { c.to_u16() } else { 0xF000u16 | c.to_u16() }
+        } else if c < 0x80u32 {
+            c.to_u16()
+        } else if c <= 255u32 && Gdi32BHost.is_dbcs_lead_byte(cp, c.to_u8()) {
+            0x1Fu16
+        } else if c > 255u32 {
+            let pair = [((c >> 8u32) & 0xFFu32).to_u8(), (c & 0xFFu32).to_u8()]
+            let .Ok(dec) = cp_decode_to_utf16(cp, pair, false) else { return .None }
+            if dec.len() == 1u64 { dec[0u64] } else { 0x1Fu16 }
+        } else {
+            let one = [(c & 0xFFu32).to_u8()]
+            let .Ok(dec) = cp_decode_to_utf16(cp, one, false) else { return .None }
+            if dec.len() == 1u64 { dec[0u64] } else { 0x1Fu16 }
+        }
+        units.push(u)
+    }
+    .Some(move units)
+}
+
+priv fn char_abc_widths_impl(
+    s: Gdi32BState,
+    hdc: u64,
+    first: u32,
+    last: u32,
+    chars_slice: Option<[u16]>,
+    chars_guest: u64,
+    flags: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
+    let indexed = (flags & ABC_INDICES) != 0u32
+    let has_chars = chars_slice.is_some() || chars_guest != 0u64
+    let count: u32 = if indexed || has_chars {
+        last
+    } else if first <= last && last <= 0xFFFFu32 {
+        last - first + 1u32
+    } else {
+        return font_bad_param()
+    }
+    if (flags & (ABC_INT | ABC_INDICES)) != flags || out == 0u64 || count > std.i32.MAX.cast_unsigned() {
+        return font_bad_param()
+    }
+    let .Some(out_bytes) = checked_mul64(count.to_u64(), 12u64) else { return font_bad_param() }
+    if !guest_buf_ok(out, out_bytes) { return font_bad_param() }
+    if !has_chars && std.u32.saturating_add(first, count) > 65536u32 {
+        return font_bad_param()
+    }
+    if chars_guest != 0u64 {
+        let .Some(in_bytes) = checked_mul64(count.to_u64(), 2u64) else { return font_bad_param() }
+        if !guest_buf_ok(chars_guest, in_bytes) { return font_bad_param() }
+    }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0i32 }
+    let total = count.to_u64()
+    let start: u64 = 0u64
+    let ok = true
+    let block: Vec<u16> = Vec.with_capacity(1024u64)
+    let want_int = (flags & ABC_INT) != 0u32
+    while start < total {
+        let rem = total - start
+        let n = if rem < 1024u64 { rem } else { 1024u64 }
+        block.clear()
+        match chars_slice {
+            .Some(sl) => {
+                for i in 0u64..n { block.push(sl[start + i]) }
+            }
+            .None => {
+                if chars_guest != 0u64 {
+                    for i in 0u64..n {
+                        let .Some(u) = rd_u16(chars_guest + (start + i) * 2u64) else {
+                            ok = false
+                            break
+                        }
+                        block.push(u)
+                    }
+                    if !ok { break }
+                } else {
+                    for i in 0u64..n {
+                        block.push(((first.to_u64() + start + i) & 0xFFFFu64).to_u16())
+                    }
+                }
+            }
+        }
+        let glyphs = if indexed {
+            block.clone()
+        } else {
+            match Gdi32BHost.font_face_glyphs(face, block.view_of()) {
+                .Some(gs) => move gs
+                .None => {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if glyphs.len() != n {
+            ok = false
+            break
+        }
+        match Gdi32BHost.font_face_metrics(face, glyphs.view_of()) {
+            .Some(ms) => {
+                if ms.len() != n {
+                    ok = false
+                    break
+                }
+                for i in 0u64..n {
+                    let m = ms[i]
+                    let bx = std.f64.from_bits(m.bx_bits)
+                    let bw = std.f64.from_bits(m.bw_bits)
+                    let adv = std.f64.from_bits(m.adv_x_bits)
+                    let a = std.f64.to_i32_sat(std.f64.floor(bx))
+                    let right = std.f64.to_i32_sat(std.f64.ceil(bx + bw))
+                    let b_raw = std.i32.saturating_sub(right, a)
+                    let b = if b_raw < 1i32 { 1i32 } else { b_raw }
+                    let adv_r = f64_round_i32(adv).to_i64()
+                    let c = i64_clamp_i32(adv_r - a.to_i64() - b.to_i64())
+                    let dst = out + (start + i) * 12u64
+                    if want_int {
+                        let _ = wr_i32(dst, a)
+                        let _ = wr_i32(dst + 4u64, b)
+                        let _ = wr_i32(dst + 8u64, c)
+                    } else {
+                        let _ = wr_u32(dst, a.to_f64().to_f32().to_bits())
+                        let _ = wr_u32(dst + 4u64, b.to_f64().to_f32().to_bits())
+                        let _ = wr_u32(dst + 8u64, c.to_f64().to_f32().to_bits())
+                    }
+                }
+            }
+            .None => {
+                ok = false
+                break
+            }
+        }
+        start += n
+    }
+    Gdi32BHost.font_close_face(face)
+    if ok { 1i32 } else { 0i32 }
+}
+
+priv fn ansi_abc_impl(s: Gdi32BState, hdc: u64, first: u32, last: u32, flags: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
+    let .Some(chars) = font_ansi_range(font_code_page(lay.font.charset), first, last) else {
+        return font_bad_param()
+    }
+    char_abc_widths_impl(s, hdc, 0u32, chars.len().to_u32(), .Some(chars.view_of()), 0u64, flags, out)
+}
+
+pub fn gdi_get_char_abc_widths_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    ansi_abc_impl(s, hdc, first, last, ABC_INT, out)
+}
+
+pub fn gdi_get_char_abc_widths_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    char_abc_widths_impl(s, hdc, first, last, .None, 0u64, ABC_INT, out)
+}
+
+pub fn gdi_get_char_abc_widths_float_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    ansi_abc_impl(s, hdc, first, last, 0u32, out)
+}
+
+pub fn gdi_get_char_abc_widths_float_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    char_abc_widths_impl(s, hdc, first, last, .None, 0u64, 0u32, out)
+}
+
+pub fn gdi_get_char_abc_widths_i(s: Gdi32BState, hdc: u64, first: u32, count: u32, glyphs: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    char_abc_widths_impl(s, hdc, first, count, .None, glyphs, ABC_INT | ABC_INDICES, out)
+}
+
+pub fn gdi_get_char_width_info(s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(info, 12u64) { return font_bad_param() }
+    let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0i32 }
+    let tag_hhea = make_tag_be(104u8, 104u8, 101u8, 97u8)
+    let ok = false
+    if Gdi32BHost.font_face_table(face, tag_hhea) is .Some(hhea) {
+        if Gdi32BHost.font_face_info(face) is .Some(fi) {
+            if font_scale_from_info(fi) is .Some(sc) {
+                let hb = hhea.view_of()
+                if sl_u16_be(hb, 12u64) is .Some(left) && sl_u16_be(hb, 14u64) is .Some(right) {
+                    let _ = wr_i32(info, font_scale_logical(sc, u16_to_i16(left)))
+                    let _ = wr_i32(info + 4u64, font_scale_logical(sc, u16_to_i16(right)))
+                    let _ = wr_i32(info + 8u64, 0i32)
+                    ok = true
+                }
+            }
+        }
+    }
+    Gdi32BHost.font_close_face(face)
+    if ok { 1i32 } else { 0i32 }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct KernSpan {
+    pub offset: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+pub fn kern_list_spans(table: [u8]) -> Option<Vec<KernSpan>> {
+    let .Some(ver0) = sl_u16_be(table, 0u64) else { return .None }
+    let (apple, count, pos) = if ver0 == 0u16 {
+        let .Some(c) = sl_u16_be(table, 2u64) else { return .None }
+        (false, c.to_u64(), 4u64)
+    } else if ver0 == 1u16 {
+        let .Some(v32) = sl_u32_be(table, 0u64) else { return .None }
+        if v32 != 0x0001_0000u32 { return .None }
+        let .Some(c) = sl_u32_be(table, 4u64) else { return .None }
+        (true, c.to_u64(), 8u64)
+    } else {
+        return .None
+    }
+    if pos > table.len() { return .None }
+    let spans: Vec<KernSpan> = []
+    for _ in 0u64..count {
+        let .Some(flags) = sl_u16_be(table, pos + 4u64) else { return .None }
+        let (size, header, horiz) = if apple {
+            let .Some(sz) = sl_u32_be(table, pos) else { return .None }
+            (sz.to_u64(), 8u64, flags == 0u16)
+        } else {
+            let .Some(sz) = sl_u16_be(table, pos + 2u64) else { return .None }
+            (sz.to_u64(), 6u64, (flags & (0xFFFFu16 ^ 8u16)) == 1u16)
+        }
+        if size < header { return .None }
+        let .Some(next) = checked_add64(pos, size) else { return .None }
+        if next > table.len() { return .None }
+        let data_off = pos + header
+        let data_len = size - header
+        if horiz {
+            if data_len < 2u64 { return .None }
+            let .Some(n_u) = sl_u16_be(table, data_off) else { return .None }
+            let n = n_u.to_u64()
+            if n != 0u64 {
+                let bytes = n * 6u64
+                if 8u64 + bytes > data_len { return .None }
+                spans.push(KernSpan { offset: data_off + 8u64, len: bytes })
+            }
+        }
+        pos = next
+    }
+    .Some(move spans)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct KernPair {
+    pub first: u16 = 0u16
+    pub second: u16 = 0u16
+    pub amount: i32 = 0i32
+}
+
+pub fn font_kerning_pairs(face: u64, ansi_cp: Option<u32>) -> Option<Vec<KernPair>> needs { Gdi32BHost } {
+    let tag_kern = make_tag_be(107u8, 101u8, 114u8, 110u8)
+    let .Some(table) = Gdi32BHost.font_face_table(face, tag_kern) else { return .None }
+    let tb = table.view_of()
+    let .Some(spans) = kern_list_spans(tb) else { return .None }
+    if spans.is_empty() { return .None }
+    let .Some(fi) = Gdi32BHost.font_face_info(face) else { return .None }
+    let .Some(sc) = font_scale_from_info(fi) else { return .None }
+    let units: Vec<u16> = match ansi_cp {
+        .Some(cp) => {
+            let .Some(u) = font_ansi_range(cp, 0u32, 255u32) else { return .None }
+            move u
+        }
+        .None => {
+            let u: Vec<u16> = Vec.with_capacity(65536u64)
+            for c in 0u64..65536u64 {
+                let cu = c.to_u16()
+                if !is_surrogate(cu) { u.push(cu) }
+            }
+            move u
+        }
+    }
+    let .Some(glyphs) = Gdi32BHost.font_face_glyphs(face, units.view_of()) else { return .None }
+    if glyphs.len() != units.len() { return .None }
+    let reverse: Map<u16, u16> = Map.new()
+    let is_ansi = ansi_cp.is_some()
+    for i in 0u64..glyphs.len() {
+        let g = glyphs[i]
+        if g == 0u16 { continue }
+        let code: u16 = if is_ansi {
+            let u = units[i]
+            if u == 0xFFFDu16 || u == 0x001Fu16 || i == 63u64 { continue }
+            i.to_u16()
+        } else {
+            units[i]
+        }
+        if !reverse.contains(g) {
+            reverse.insert(g, code)
+        }
+    }
+    let pairs: Vec<KernPair> = []
+    for si in 0u64..spans.len() {
+        let sp = spans[si]
+        let off = sp.offset
+        let end = sp.offset + sp.len
+        while off < end {
+            let .Some(g0) = sl_u16_be(tb, off) else { return .None }
+            let .Some(g1) = sl_u16_be(tb, off + 2u64) else { return .None }
+            let .Some(val) = sl_u16_be(tb, off + 4u64) else { return .None }
+            if reverse.lookup(g0) is .Some(c0) && reverse.lookup(g1) is .Some(c1) {
+                pairs.push(KernPair { first: c0, second: c1, amount: font_scale_kern(sc, u16_to_i16(val)) })
+            }
+            off += 6u64
+        }
+    }
+    .Some(move pairs)
+}
+
+priv fn get_kerning_impl(s: Gdi32BState, hdc: u64, count: u32, out: u64, ansi: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if count == 0u32 && out != 0u64 {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    let .Some(lay) = selected_layout(s, hdc) else { return 0u32 }
+    let cp_opt: Option<u32> = if ansi { .Some(font_code_page(lay.font.charset)) } else { .None }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0u32 }
+    let pairs_opt = font_kerning_pairs(face, cp_opt)
+    Gdi32BHost.font_close_face(face)
+    let .Some(pairs) = pairs_opt else { return 0u32 }
+    if out == 0u64 { return pairs.len().to_u32() }
+    let n = if pairs.len() < count.to_u64() { pairs.len() } else { count.to_u64() }
+    let .Some(bytes) = checked_mul64(n, 8u64) else {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if !guest_buf_ok(out, bytes) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    for i in 0u64..n {
+        let p = pairs[i]
+        let dst = out + i * 8u64
+        let _ = wr_u16(dst, p.first)
+        let _ = wr_u16(dst + 2u64, p.second)
+        let _ = wr_i32(dst + 4u64, p.amount)
+    }
+    n.to_u32()
+}
+
+pub fn gdi_get_kerning_pairs_w(s: Gdi32BState, hdc: u64, count: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    get_kerning_impl(s, hdc, count, out, false)
+}
+
+pub fn gdi_get_kerning_pairs_a(s: Gdi32BState, hdc: u64, count: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    get_kerning_impl(s, hdc, count, out, true)
+}
+
+pub fn gdi_font_is_linked(s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0i32 }
+    let linked = if Gdi32BHost.font_face_info(face) is .Some(fi) { fi.linked } else { false }
+    Gdi32BHost.font_close_face(face)
+    if linked { 1i32 } else { 0i32 }
+}
+
+pub fn gdi_get_font_language_info(s: Gdi32BState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return GDI_ERROR }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return GDI_ERROR }
+    let scripts = if lay.font.charset == DEFAULT_CHARSET {
+        0u32
+    } else {
+        font_face_signature(face)[4u64]
+    }
+    let result = 0u32
+    if (scripts & 0x003E_0000u32) != 0u32 { result = result | 1u32 }
+    if (scripts & 0x60u32) != 0u32 && (lay.dc.text_align & 0x100u32) != 0u32 { result = result | 2u32 }
+    let tag_kern = make_tag_be(107u8, 101u8, 114u8, 110u8)
+    if Gdi32BHost.font_face_table(face, tag_kern) is .Some(kt) {
+        if kern_list_spans(kt.view_of()) is .Some(sp) && !sp.is_empty() {
+            result = result | 8u32
+        }
+    }
+    if (scripts & 0x40u32) != 0u32 { result = result | 16u32 }
+    Gdi32BHost.font_close_face(face)
+    result
+}
+
+pub fn write_text_metrics_at(mut out: Vec<u8>, off: u64, tm: TextMetricW, wide: bool) {
+    vec_put_i32_le(mut out, off + 0u64, tm.height)
+    vec_put_i32_le(mut out, off + 4u64, tm.ascent)
+    vec_put_i32_le(mut out, off + 8u64, tm.descent)
+    vec_put_i32_le(mut out, off + 12u64, tm.internal_leading)
+    vec_put_i32_le(mut out, off + 16u64, tm.external_leading)
+    vec_put_i32_le(mut out, off + 20u64, tm.ave_char_width)
+    vec_put_i32_le(mut out, off + 24u64, tm.max_char_width)
+    vec_put_i32_le(mut out, off + 28u64, tm.weight)
+    vec_put_i32_le(mut out, off + 32u64, tm.overhang)
+    vec_put_i32_le(mut out, off + 36u64, tm.digitized_aspect_x)
+    vec_put_i32_le(mut out, off + 40u64, tm.digitized_aspect_y)
+    let flags_off: u64 = if wide {
+        vec_put_u16_le(mut out, off + 44u64, tm.first_char)
+        vec_put_u16_le(mut out, off + 46u64, tm.last_char)
+        vec_put_u16_le(mut out, off + 48u64, tm.default_char)
+        vec_put_u16_le(mut out, off + 50u64, tm.break_char)
+        52u64
+    } else {
+        out[off + 44u64] = (if tm.first_char < 255u16 { tm.first_char } else { 255u16 }).to_u8()
+        out[off + 45u64] = (if tm.last_char < 255u16 { tm.last_char } else { 255u16 }).to_u8()
+        out[off + 46u64] = (if tm.default_char < 255u16 { tm.default_char } else { 255u16 }).to_u8()
+        out[off + 47u64] = (if tm.break_char < 255u16 { tm.break_char } else { 255u16 }).to_u8()
+        48u64
+    }
+    out[off + flags_off + 0u64] = tm.italic
+    out[off + flags_off + 1u64] = tm.underlined
+    out[off + flags_off + 2u64] = tm.struck_out
+    out[off + flags_off + 3u64] = tm.pitch_and_family
+    out[off + flags_off + 4u64] = tm.charset
+}
+
+priv fn build_outline_text_metrics(face: u64, tm: TextMetricW, wide: bool) -> Option<Vec<u8>> needs { Gdi32BHost } {
+    let .Some(head_v) = Gdi32BHost.font_face_table(face, make_tag_be(104u8, 101u8, 97u8, 100u8)) else { return .None }
+    let .Some(hhea_v) = Gdi32BHost.font_face_table(face, make_tag_be(104u8, 104u8, 101u8, 97u8)) else { return .None }
+    let .Some(os2_v) = Gdi32BHost.font_face_table(face, make_tag_be(79u8, 83u8, 47u8, 50u8)) else { return .None }
+    let .Some(fi) = Gdi32BHost.font_face_info(face) else { return .None }
+    let .Some(sc) = font_scale_from_info(fi) else { return .None }
+    let head = head_v.view_of()
+    let hhea = hhea_v.view_of()
+    let os2 = os2_v.view_of()
+    if os2.len() < 74u64 || head.len() < 48u64 || hhea.len() < 22u64 { return .None }
+    let out = vec_zeroed(232u64)
+    write_text_metrics_at(mut out, 4u64, tm, wide)
+    let base: u64 = if wide { 76u64 } else { 72u64 }
+    for i in 0u64..10u64 {
+        out[base - 11u64 + i] = os2[32u64 + i]
+    }
+    let fields: [i32; 19] = [
+        (sl_u16_be(os2, 62u64) ?? 0u16).to_i32(),
+        ((sl_u16_be(os2, 8u64) ?? 0u16) & 0x030Eu16).to_i32(),
+        u16_to_i16(sl_u16_be(hhea, 18u64) ?? 0u16).to_i32(),
+        u16_to_i16(sl_u16_be(hhea, 20u64) ?? 0u16).to_i32(),
+        f64_round_i32(std.f64.from_bits(fi.slant_angle_bits) * 10.0),
+        sc.units,
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(os2, 68u64) ?? 0u16)),
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(os2, 70u64) ?? 0u16)),
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(os2, 72u64) ?? 0u16)),
+        f64_round_i32(std.f64.from_bits(fi.cap_height_bits)),
+        f64_round_i32(std.f64.from_bits(fi.x_height_bits)),
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(head, 36u64) ?? 0u16)),
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(head, 42u64) ?? 0u16)),
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(head, 40u64) ?? 0u16)),
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(head, 38u64) ?? 0u16)),
+        tm.ascent,
+        i32_neg_sat(tm.descent),
+        font_scale_logical(sc, u16_to_i16(sl_u16_be(hhea, 8u64) ?? 0u16)),
+        (sl_u16_be(head, 46u64) ?? 0u16).to_i32(),
+    ]
+    for i in 0u64..19u64 {
+        vec_put_i32_le(mut out, base + i * 4u64, fields[i])
+    }
+    for i in 0u64..10u64 {
+        let .Some(v) = sl_u16_be(os2, 10u64 + 2u64 * i) else { return .None }
+        vec_put_i32_le(mut out, base + 76u64 + 4u64 * i, font_scale_logical(sc, u16_to_i16(v)))
+    }
+    vec_put_i32_le(mut out, base + 116u64, f64_round_i32(std.f64.from_bits(fi.underline_thickness_bits)))
+    vec_put_i32_le(mut out, base + 120u64, f64_round_i32(std.f64.from_bits(fi.underline_pos_bits)))
+    let order: [u64; 4] = if wide { [0u64, 2u64, 1u64, 3u64] } else { [0u64, 1u64, 2u64, 3u64] }
+    for k in 0u64..4u64 {
+        let idx = order[k]
+        let nm = if idx == 0u64 { fi.family } else if idx == 1u64 { fi.full_name } else if idx == 2u64 { fi.style } else { fi.unique_name }
+        vec_put_u64_le(mut out, 200u64 + idx * 8u64, out.len())
+        if wide {
+            let units = win32_rt_base.utf8_to_utf16_units(nm)
+            for ui in 0u64..units.len() {
+                vec_push_u16_le(mut out, units[ui])
+            }
+            vec_push_u16_le(mut out, 0u16)
+        } else {
+            for bi in 0u64..nm.len() {
+                out.push(nm.byte(bi))
+            }
+            out.push(0u8)
+        }
+    }
+    if out.len() > 0xFFFF_FFFFu64 { return .None }
+    vec_put_u32_le(mut out, 0u64, out.len().to_u32())
+    .Some(move out)
+}
+
+priv fn outline_metrics_impl(s: Gdi32BState, hdc: u64, size: u32, out: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(lay) = selected_layout(s, hdc) else { return 0u32 }
+    let .Some(tm) = Gdi32BHost.get_text_metrics_w(hdc) else { return 0u32 }
+    let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0u32 }
+    let data_opt = build_outline_text_metrics(face, tm, wide)
+    Gdi32BHost.font_close_face(face)
+    let .Some(data) = data_opt else { return 0u32 }
+    if out == 0u64 { return data.len().to_u32() }
+    let copied = if data.len() < size.to_u64() { data.len() } else { size.to_u64() }
+    if !guest_buf_ok(out, copied) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    if !wide && copied < data.len() {
+        vec_put_u32_le(mut data, 0u64, copied.to_u32())
+        let slots: [u64; 4] = [200u64, 208u64, 216u64, 224u64]
+        for k in 0u64..4u64 {
+            let at = slots[k]
+            let off = (data[at].to_u64())
+                | (data[at + 1u64].to_u64() << 8u64)
+                | (data[at + 2u64].to_u64() << 16u64)
+                | (data[at + 3u64].to_u64() << 24u64)
+                | (data[at + 4u64].to_u64() << 32u64)
+                | (data[at + 5u64].to_u64() << 40u64)
+                | (data[at + 6u64].to_u64() << 48u64)
+                | (data[at + 7u64].to_u64() << 56u64)
+            if off >= copied {
+                vec_put_u64_le(mut data, at, 0u64)
+            }
+        }
+    }
+    if !wr_bytes_prefix(out, data.view_of(), copied) {
+        let _ = font_bad_param()
+        return 0u32
+    }
+    copied.to_u32()
+}
+
+pub fn gdi_get_outline_text_metrics_a(s: Gdi32BState, hdc: u64, size: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    outline_metrics_impl(s, hdc, size, out, false)
+}
+
+pub fn gdi_get_outline_text_metrics_w(s: Gdi32BState, hdc: u64, size: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    outline_metrics_impl(s, hdc, size, out, true)
+}
+
+priv fn i16_clamp_i32(v: i32) -> i16 {
+    if v < -32768i32 { -32768i16 } else if v > 32767i32 { 32767i16 } else { v.to_i16() }
+}
+
+priv fn i16_try_i32(v: i32) -> Option<i16> {
+    if v < -32768i32 || v > 32767i32 { .None } else { .Some(v.to_i16()) }
+}
+
+priv fn i16_sat_add(a: i16, b: i16) -> i16 {
+    i16_clamp_i32(a.to_i32() + b.to_i32())
+}
+
+priv fn i16_sat_mul(a: i16, b: i16) -> i16 {
+    i16_clamp_i32(a.to_i32() * b.to_i32())
+}
+
+priv fn f64_round_i16(v: f64) -> i16 {
+    i16_clamp_i32(f64_round_i32(v))
+}
+
+priv fn etm_metrics(font: FontData, dpi: i32) -> Option<[i16; 26]> needs { Gdi32BHost } {
+    if dpi <= 0i32 { return .None }
+    let .Some(face) = Gdi32BHost.font_open_face(font) else { return .None }
+    let res = etm_metrics_face(face, dpi)
+    Gdi32BHost.font_close_face(face)
+    res
+}
+
+priv fn etm_metrics_face(face: u64, dpi: i32) -> Option<[i16; 26]> needs { Gdi32BHost } {
+    let .Some(fi) = Gdi32BHost.font_face_info(face) else { return .None }
+    let .Some(sc) = font_scale_from_info(fi) else { return .None }
+    let .Some(os2_v) = Gdi32BHost.font_face_table(face, make_tag_be(79u8, 83u8, 47u8, 50u8)) else { return .None }
+    let .Some(post_v) = Gdi32BHost.font_face_table(face, make_tag_be(112u8, 111u8, 115u8, 116u8)) else { return .None }
+    let os2 = os2_v.view_of()
+    let post = post_v.view_of()
+    let probe = [72u16, 120u16, 100u16, 112u16]
+    let .Some(gs) = Gdi32BHost.font_face_glyphs(face, probe) else { return .None }
+    if gs.len() != 4u64 { return .None }
+    let .Some(ms) = Gdi32BHost.font_face_metrics(face, gs.view_of()) else { return .None }
+    if ms.len() != 4u64 { return .None }
+    let ratio = sc.units.to_f64() / sc.pixels.to_f64()
+    let top0 = f64_round_i16((std.f64.from_bits(ms[0u64].by_bits) + std.f64.from_bits(ms[0u64].bh_bits)) * ratio)
+    let top1 = f64_round_i16((std.f64.from_bits(ms[1u64].by_bits) + std.f64.from_bits(ms[1u64].bh_bits)) * ratio)
+    let top2 = f64_round_i16((std.f64.from_bits(ms[2u64].by_bits) + std.f64.from_bits(ms[2u64].bh_bits)) * ratio)
+    let desc3 = f64_round_i16(-std.f64.from_bits(ms[3u64].by_bits) * ratio)
+    let cap_h = if sl_u16_be(os2, 88u64) is .Some(v) && u16_to_i16(v) > 0i16 { u16_to_i16(v) } else { top0 }
+    let x_h = if sl_u16_be(os2, 86u64) is .Some(v) && u16_to_i16(v) > 0i16 { u16_to_i16(v) } else { top1 }
+    let .Some(twips) = i16_try_i32(gdi_muldiv(sc.pixels, 1440i32, dpi)) else { return .None }
+    let .Some(px16) = i16_try_i32(sc.pixels) else { return .None }
+    let .Some(upm16) = i16_try_i32(sc.units) else { return .None }
+    let .Some(angle_u) = sl_u32_be(post, 4u64) else { return .None }
+    let .Some(ul_u) = sl_u16_be(post, 8u64) else { return .None }
+    let .Some(th_u) = sl_u16_be(post, 10u64) else { return .None }
+    let .Some(strike_u) = sl_u16_be(os2, 28u64) else { return .None }
+    let .Some(sw_u) = sl_u16_be(os2, 26u64) else { return .None }
+    let .Some(d24_u) = sl_u16_be(os2, 24u64) else { return .None }
+    let .Some(d16_u) = sl_u16_be(os2, 16u64) else { return .None }
+    let .Some(d20_u) = sl_u16_be(os2, 20u64) else { return .None }
+    let .Some(d12_u) = sl_u16_be(os2, 12u64) else { return .None }
+    let underline = i16_neg_sat(u16_to_i16(ul_u))
+    let thickness = i16_abs_sat(u16_to_i16(th_u))
+    let strike = u16_to_i16(strike_u)
+    let sw = u16_to_i16(sw_u)
+    let angle = f64_round_i16(-angle_u.cast_signed().to_f64() * 10.0 / 65536.0)
+    let pcount = match font_kerning_pairs(face, .None) {
+        .Some(ps) => {
+            let c = if ps.len() < 65535u64 { ps.len() } else { 65535u64 }
+            u16_to_i16(c.to_u16())
+        }
+        .None => 0i16
+    }
+    .Some([
+        52i16, twips, 0i16, px16, 1i16, 32767i16, upm16,
+        cap_h, x_h, top2, desc3, angle,
+        i16_neg_sat(u16_to_i16(d24_u)), u16_to_i16(d16_u), u16_to_i16(d20_u), u16_to_i16(d12_u),
+        underline, thickness, underline,
+        i16_sat_add(underline, i16_sat_mul(thickness, 2i16)),
+        thickness, thickness,
+        i16_sat_add(strike, sw / 2i16), sw,
+        pcount, 0i16,
+    ])
+}
+
+pub fn gdi_get_etm(s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(out, 52u64) { return font_bad_param() }
+    let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
+    let dpi = Gdi32BHost.get_device_caps(hdc, 90i32)
+    if etm_metrics(lay.font, dpi) is .Some(vals) {
+        for i in 0u64..26u64 {
+            let _ = wr_i16(out + i * 2u64, vals[i])
+        }
+        return 1i32
+    }
+    set_last_error(ERR_NOT_SUPPORTED)
+    0i32
+}
+
+/// Build `EnumFace` metadata for a host font handle at `dpi`.
+pub fn font_enum_data_from_face(face: u64, dpi: i32) -> Option<EnumFace> needs { Gdi32BHost } {
+    let .Some(fi) = Gdi32BHost.font_face_info(face) else { return .None }
+    let .Some(sc) = font_scale_from_info(fi) else { return .None }
+    if fi.format == 5i32 { return .None }
+    let italic = (fi.symbolic_traits & 1u32) != 0u32
+    let bold = (fi.symbolic_traits & 2u32) != 0u32
+    let mono = (fi.symbolic_traits & (1u32 << 10u32)) != 0u32
+    let postscript = fi.format == 1i32 || fi.format == 4i32
+    let style_bits = if !bold && !italic {
+        0x40u32
+    } else {
+        ((if bold { 1u32 } else { 0u32 }) << 5u32) | (if italic { 1u32 } else { 0u32 })
+    }
+    let fmt_bits = if fi.format == 1i32 { 0x20000u32 } else if fi.format == 2i32 { 0x40000u32 } else { 0u32 }
+    let flags = style_bits | fmt_bits
+    let .Some(hhea_v) = Gdi32BHost.font_face_table(face, make_tag_be(104u8, 104u8, 101u8, 97u8)) else { return .None }
+    let os2_v = Gdi32BHost.font_face_table(face, make_tag_be(79u8, 83u8, 47u8, 50u8)) ?? []
+    let hhea = hhea_v.view_of()
+    let os2 = os2_v.view_of()
+    let ascent = f64_round_i32(std.f64.from_bits(fi.ascent_bits))
+    let descent = f64_round_i32(std.f64.from_bits(fi.descent_bits))
+    let height = std.i32.saturating_add(ascent, descent)
+    if height <= 0i32 { return .None }
+    let cell_height = gdi_muldiv(height, sc.units, sc.pixels)
+    let avg_os2 = if sl_u16_be(os2, 2u64) is .Some(v) { i16_abs_sat(u16_to_i16(v)).to_i32() } else { 0i32 }
+    let average = if avg_os2 > 0i32 {
+        avg_os2
+    } else {
+        let xq = [120u16]
+        let .Some(gs) = Gdi32BHost.font_face_glyphs(face, xq) else { return .None }
+        if gs.is_empty() { return .None }
+        let .Some(ms) = Gdi32BHost.font_face_metrics(face, gs.view_of()) else { return .None }
+        if ms.is_empty() { return .None }
+        let adv = std.f64.from_bits(ms[0u64].adv_x_bits)
+        f64_round_i32(adv * sc.units.to_f64() / sc.pixels.to_f64())
+    }
+    let .Some(max_w_u) = sl_u16_be(hhea, 10u64) else { return .None }
+    let max_width = max_w_u.to_i32()
+    let fam: u8 = if os2.len() > 32u64 {
+        let p0 = os2[32u64]
+        if p0 == 2u8 && mono {
+            0x30u8
+        } else if p0 == 2u8 && os2.len() > 33u64 {
+            let p1 = os2[33u64]
+            if p1 >= 2u8 && p1 <= 10u8 { 0x10u8 } else if p1 >= 11u8 && p1 <= 15u8 { 0x20u8 } else { 0u8 }
+        } else if p0 == 3u8 {
+            0x40u8
+        } else if p0 == 4u8 || p0 == 5u8 {
+            0x50u8
+        } else {
+            0u8
+        }
+    } else {
+        0u8
+    }
+    let pitch = (if !mono { 1u8 } else { 0u8 }) | 2u8 | (if postscript { 8u8 } else { 4u8 })
+    let weight = if sl_u16_be(os2, 4u64) is .Some(w) && w > 0u16 {
+        w.to_i32()
+    } else if bold {
+        700i32
+    } else {
+        400i32
+    }
+    let (first_c, last_c) = if sl_u16_be(os2, 64u64) is .Some(fc) && sl_u16_be(os2, 66u64) is .Some(lc) {
+        (fc, lc)
+    } else {
+        let .Some(bits) = Gdi32BHost.font_face_coverage(face) else { return .None }
+        if bits.len() < 8192u64 { return .None }
+        let fb: i64 = -1i64
+        let lb: i64 = -1i64
+        for i in 0u64..8192u64 {
+            if bits[i] != 0u8 {
+                if fb < 0i64 { fb = i.to_i64() }
+                lb = i.to_i64()
+            }
+        }
+        if fb < 0i64 || lb < 0i64 { return .None }
+        let fu = fb.to_u64()
+        let lu = lb.to_u64()
+        (
+            (fu * 8u64 + std.u8.trailing_zeros(bits[fu]).to_u64()).to_u16(),
+            (lu * 8u64 + 7u64 - std.u8.leading_zeros(bits[lu]).to_u64()).to_u16(),
+        )
+    }
+    let int_lead = std.i32.saturating_sub(height, sc.pixels)
+    let ave_w = gdi_muldiv(average, sc.pixels, sc.units)
+    let def_c = if sl_u16_be(os2, 90u64) is .Some(c) && c != 0u16 { c } else { 0x1Fu16 }
+    let brk_c = if sl_u16_be(os2, 92u64) is .Some(c) && c != 0u16 { c } else { 0x20u16 }
+    let tm = TextMetricW {
+        height
+        ascent
+        descent
+        internal_leading: if int_lead < 0i32 { 0i32 } else { int_lead }
+        external_leading: f64_round_i32(std.f64.from_bits(fi.leading_bits))
+        ave_char_width: if ave_w < 1i32 { 1i32 } else { ave_w }
+        max_char_width: gdi_muldiv(max_width, sc.pixels, sc.units)
+        weight
+        overhang: 0i32
+        digitized_aspect_x: dpi
+        digitized_aspect_y: dpi
+        first_char: first_c
+        last_char: last_c
+        default_char: def_c
+        break_char: brk_c
+        italic: if italic { 1u8 } else { 0u8 }
+        underlined: 0u8
+        struck_out: 0u8
+        pitch_and_family: fam | pitch
+        charset: DEFAULT_CHARSET
+    }
+    let sig = font_face_signature(face)
+    .Some(EnumFace {
+        family: fi.family
+        full_name: fi.full_name
+        style: fi.style
+        unique_name: fi.unique_name
+        tm
+        signature: sig
+        metrics: [flags, sc.units.cast_unsigned(), cell_height.cast_unsigned(), average.cast_unsigned()]
+        kind: if postscript { 2u32 } else { 4u32 }
+    })
+}

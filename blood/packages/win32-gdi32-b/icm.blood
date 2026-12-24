@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI color context lookup, output lengths, callback conventions, and legacy
+// `UpdateICMRegKey` dispatch.
+// Ported from crates/win32-rt/src/misc/gdi32/{icm,icm_registry}.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/icm.c, include/wingdi.h.
+// Copyright 2004 Marcus Meissner, 2008 Hans Leidekker.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+priv const LCS_SIGNATURE: u32 = 0x5053_4F43u32 // "PSOC" big-endian
+priv const LCS_VERSION: u32 = 0x400u32
+priv const LCS_CALIBRATED_RGB: u32 = 0x0000_0000u32
+priv const LCS_SRGB: u32 = 0x7352_4742u32 // 'sRGB'
+priv const LCS_WINDOWS_COLOR_SPACE: u32 = 0x5769_6E20u32 // 'Win '
+priv const ICC_SIGNATURE: u32 = 0x6163_7370u32 // "acsp"
+priv const LOG_CS_A: u64 = 328u64
+priv const LOG_CS_W: u64 = 588u64
+priv const ICM_OFF: i32 = 1i32
+priv const ICM_ON: i32 = 2i32
+priv const ICM_QUERY: i32 = 3i32
+priv const CS_ENABLE: u32 = 1u32
+priv const CS_DISABLE: u32 = 2u32
+priv const CS_DELETE_TRANSFORM: u32 = 3u32
+
+/// `LOGCOLORSPACE` header (17 `u32` words) and UTF-16 profile filename.
+pub struct ColorSpace {
+    pub header: Vec<u32>
+    pub name: Vec<u16>
+}
+
+pub struct IcmProfile {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct IcmProof {
+    pub target: u64
+    pub space: u64
+    pub target_gen: u64
+    pub device_mapper: u64
+    pub preview_mapper: u64
+    pub active: bool
+}
+
+pub struct IcmDcState {
+    pub space: u64
+    pub profile: Option<IcmProfile>
+    pub mapper: u64
+    pub proof: Option<IcmProof>
+}
+
+pub fn icm_default_state() -> IcmDcState {
+    IcmDcState {
+        space: DEFAULT_COLORSPACE_HANDLE
+        profile: .None
+        mapper: 0u64
+        proof: .None
+    }
+}
+
+pub fn icm_clone_profile(p: IcmProfile) -> IcmProfile {
+    IcmProfile { path: p.path.clone(), data: p.data.clone() }
+}
+
+pub fn icm_clone_state(st: IcmDcState) -> IcmDcState {
+    let prof: Option<IcmProfile> = if st.profile is .Some(p) { .Some(icm_clone_profile(p)) } else { .None }
+    IcmDcState { space: st.space, profile: move prof, mapper: st.mapper, proof: st.proof }
+}
+
+pub fn icm_release_state_mappers(st: IcmDcState) needs { Gdi32BHost } {
+    if st.mapper != 0u64 { Gdi32BHost.icm_mapper_release(st.mapper) }
+    if st.proof is .Some(pr) {
+        if pr.device_mapper != 0u64 { Gdi32BHost.icm_mapper_release(pr.device_mapper) }
+        if pr.preview_mapper != 0u64 { Gdi32BHost.icm_mapper_release(pr.preview_mapper) }
+    }
+}
+
+priv fn default_rgb_space() -> ColorSpace {
+    let header: Vec<u32> = Vec.with_capacity(17u64)
+    header.push(LCS_SIGNATURE)
+    header.push(LCS_VERSION)
+    header.push(LOG_CS_W.to_u32())
+    header.push(LCS_SRGB)
+    header.push(4u32)
+    for _ in 5u64..17u64 { header.push(0u32) }
+    ColorSpace { header: move header, name: [] }
+}
+
+priv fn clone_color_space(cs: ColorSpace) -> ColorSpace {
+    ColorSpace { header: cs.header.clone(), name: cs.name.clone() }
+}
+
+priv fn color_space_valid(cs: ColorSpace) -> bool {
+    if cs.header.len() != 17u64 { return false }
+    if cs.header[0u64] != LCS_SIGNATURE || cs.header[1u64] != LCS_VERSION { return false }
+    let intent = cs.header[4u64]
+    if intent != 1u32 && intent != 2u32 && intent != 4u32 && intent != 8u32 { return false }
+    let cs_type = cs.header[3u64]
+    if cs_type == LCS_SRGB || cs_type == LCS_WINDOWS_COLOR_SPACE { return true }
+    if cs_type == LCS_CALIBRATED_RGB {
+        if !cs.name.is_empty() { return false }
+        let v: Vec<f64> = Vec.with_capacity(9u64)
+        for i in 0u64..9u64 {
+            v.push(cs.header[5u64 + i].cast_signed().to_f64() / 1073741824.0)
+        }
+        let det = v[0u64] * (v[4u64] * v[8u64] - v[5u64] * v[7u64])
+            - v[1u64] * (v[3u64] * v[8u64] - v[5u64] * v[6u64])
+            + v[2u64] * (v[3u64] * v[7u64] - v[4u64] * v[6u64])
+        if std.f64.abs(det) <= 1e-10 { return false }
+        return cs.header[14u64] > 0u32 && cs.header[15u64] > 0u32 && cs.header[16u64] > 0u32
+    }
+    false
+}
+
+priv fn lookup_color_space(s: Gdi32BState, handle: u64) -> Option<ColorSpace> {
+    if handle == DEFAULT_COLORSPACE_HANDLE { return .Some(default_rgb_space()) }
+    if s.color_spaces.get_view(handle) is .Some(cs) { return .Some(clone_color_space(cs)) }
+    .None
+}
+
+priv fn is_valid_icc_profile(data: [u8]) -> bool {
+    if data.len() < 128u64 || data.len() > (64u64 * 1024u64 * 1024u64) { return false }
+    let .Some(sz) = sl_u32_be(data, 0u64) else { return false }
+    if sz.to_u64() < 128u64 || sz.to_u64() > data.len() { return false }
+    let .Some(sig) = sl_u32_be(data, 36u64) else { return false }
+    sig == ICC_SIGNATURE
+}
+
+priv fn create_color_space_impl(mut s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let size = if wide { LOG_CS_W } else { LOG_CS_A }
+    if !span_ok(input, size) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let header: Vec<u32> = Vec.with_capacity(17u64)
+    for i in 0u64..17u64 {
+        let .Some(w) = rd_u32(input + i * 4u64) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        header.push(w)
+    }
+    if header[2u64].to_u64() != size {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    header[2u64] = LOG_CS_W.to_u32()
+    let raw = input + 68u64
+    let name: Vec<u16> = []
+    if wide {
+        let found = for i in 0u64..260u64 {
+            let .Some(u) = rd_u16(raw + i * 2u64) else {
+                set_last_error(ERR_INVALID_PARAMETER)
+                return 0u64
+            }
+            if u == 0u16 { break true }
+            name.push(u)
+        } else {
+            false
+        }
+        if !found {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+    } else {
+        let bytes: Vec<u8> = []
+        let found = for i in 0u64..260u64 {
+            let .Some(b) = rd_u8(raw + i) else {
+                set_last_error(ERR_INVALID_PARAMETER)
+                return 0u64
+            }
+            if b == 0u8 { break true }
+            bytes.push(b)
+        } else {
+            false
+        }
+        if !found {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let .Ok(units) = cp_decode_to_utf16(0u32, bytes.view_of(), true) else { return 0u64 }
+        name = move units
+    }
+    let cs = ColorSpace { header: move header, name: move name }
+    if !color_space_valid(cs) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let handle = alloc_tagged_handle(mut s, HCOLORSPACE_TAG)
+    s.color_spaces.insert(handle, move cs)
+    handle
+}
+
+pub fn gdi_create_color_space_a(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_color_space_impl(mut s, input, false)
+}
+
+pub fn gdi_create_color_space_w(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    create_color_space_impl(mut s, input, true)
+}
+
+priv fn get_log_color_space_impl(s: Gdi32BState, handle: u64, output: u64, capacity: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let size = if wide { LOG_CS_W } else { LOG_CS_A }
+    if capacity.to_u64() < size {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    if !span_ok(output, size) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(cs) = lookup_color_space(s, handle) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let buf = vec_zeroed(size)
+    for i in 0u64..17u64 {
+        let v = if i == 2u64 { size.to_u32() } else { cs.header[i] }
+        vec_put_u32_le(mut buf, i * 4u64, v)
+    }
+    if wide {
+        let n = if cs.name.len() < 259u64 { cs.name.len() } else { 259u64 }
+        for i in 0u64..n {
+            vec_put_u16_le(mut buf, 68u64 + i * 2u64, cs.name[i])
+        }
+    } else {
+        let .Ok(pair) = cp_encode_from_utf16(0u32, cs.name.view_of()) else { return 0i32 }
+        let ansi = move pair.0
+        if ansi.len() >= 260u64 { return 0i32 }
+        for i in 0u64..ansi.len() {
+            buf[68u64 + i] = ansi[i]
+        }
+    }
+    if !wr_bytes(output, buf.view_of()) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    1i32
+}
+
+pub fn gdi_get_log_color_space_a(s: Gdi32BState, handle: u64, output: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    get_log_color_space_impl(s, handle, output, size, false)
+}
+
+pub fn gdi_get_log_color_space_w(s: Gdi32BState, handle: u64, output: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    get_log_color_space_impl(s, handle, output, size, true)
+}
+
+pub fn gdi_delete_color_space(mut s: Gdi32BState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !s.color_spaces.contains(handle) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    for k in s.dc_icm.keys_view() {
+        if s.dc_icm.get_view(k) is .Some(st) && st.space == handle { return 0i32 }
+    }
+    for k in s.dc_icm_saved.keys_view() {
+        if s.dc_icm_saved.get_view(k) is .Some(stack) {
+            for i in 0u64..stack.len() {
+                if stack[i].space == handle { return 0i32 }
+            }
+        }
+    }
+    let dc_keys: Vec<u64> = []
+    for k in s.dc_icm.keys_view() { dc_keys.push(k) }
+    for k in dc_keys {
+        if s.dc_icm.remove(k) is .Some(st) {
+            let cur = move st
+            if cur.proof is .Some(pr) && pr.space == handle { cur.proof = .None }
+            s.dc_icm.insert(k, move cur)
+        }
+    }
+    let sv_keys: Vec<u64> = []
+    for k in s.dc_icm_saved.keys_view() { sv_keys.push(k) }
+    for k in sv_keys {
+        if s.dc_icm_saved.remove(k) is .Some(stack) {
+            let st = move stack
+            for i in 0u64..st.len() {
+                if st[i].proof is .Some(pr) && pr.space == handle { st[i].proof = .None }
+            }
+            s.dc_icm_saved.insert(k, move st)
+        }
+    }
+    let _ = s.color_spaces.remove(handle)
+    1i32
+}
+
+priv fn dc_icm_or_default(s: Gdi32BState, hdc: u64) -> IcmDcState {
+    if s.dc_icm.get_view(hdc) is .Some(st) { icm_clone_state(st) } else { icm_default_state() }
+}
+
+pub fn gdi_get_color_space(s: Gdi32BState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    if s.dc_icm.get_view(hdc) is .Some(st) { st.space } else { DEFAULT_COLORSPACE_HANDLE }
+}
+
+priv fn open_icm_profile(path: str) -> Option<IcmProfile> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(data) = Gdi32BHost.icm_load_profile(path) else {
+        set_last_error(ERR_FILE_NOT_FOUND)
+        return .None
+    }
+    if !is_valid_icc_profile(data.view_of())
+        || !sl_eq_u32_4(data.view_of(), 16u64, 82u8, 71u8, 66u8, 32u8)
+        || !sl_eq_u32_4(data.view_of(), 20u64, 88u8, 89u8, 90u8, 32u8) {
+        set_last_error(ERR_INVALID_PROFILE)
+        return .None
+    }
+    .Some(IcmProfile { path: path.clone(), data: move data })
+}
+
+priv fn standard_icm_profile() -> Option<IcmProfile> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(path) = Gdi32BHost.icm_standard_srgb_profile() else { return .None }
+    open_icm_profile(path)
+}
+
+priv fn profile_for_dc(s: Gdi32BState, hdc: u64) -> Option<IcmProfile> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return .None
+    }
+    if s.dc_icm.get_view(hdc) is .Some(st) {
+        if st.profile is .Some(p) { return .Some(icm_clone_profile(p)) }
+    }
+    standard_icm_profile()
+}
+
+priv fn get_icm_profile_impl(s: Gdi32BState, hdc: u64, size_ptr: u64, output: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(size_ptr, 4u64) { return 0i32 }
+    let .Some(profile) = profile_for_dc(s, hdc) else { return 0i32 }
+    let units = win32_rt_base.utf8_to_utf16_units(profile.path)
+    units.push(0u16)
+    let (bytes, needed) = if wide {
+        (utf16_units_to_le_bytes(units.view_of()), units.len())
+    } else {
+        let .Ok(pair) = cp_encode_from_utf16(0u32, units.view_of()) else { return 0i32 }
+        let ansi = move pair.0
+        let n = ansi.len()
+        (move ansi, n)
+    }
+    let .Some(cap) = rd_u32(size_ptr) else { return 0i32 }
+    let _ = wr_u32(size_ptr, needed.to_u32())
+    if cap.to_u64() < needed || output == 0u64 {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    if !wr_bytes(output, bytes.view_of()) { return 0i32 }
+    1i32
+}
+
+pub fn gdi_get_icm_profile_a(s: Gdi32BState, hdc: u64, size: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    get_icm_profile_impl(s, hdc, size, name, false)
+}
+
+pub fn gdi_get_icm_profile_w(s: Gdi32BState, hdc: u64, size: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    get_icm_profile_impl(s, hdc, size, name, true)
+}
+
+priv fn enum_icm_profiles_impl(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if callback == 0u64 { return -1i32 }
+    let .Some(profile) = profile_for_dc(s, hdc) else { return -1i32 }
+    let units = win32_rt_base.utf8_to_utf16_units(profile.path)
+    units.push(0u16)
+    let payload = if wide {
+        utf16_units_to_le_bytes(units.view_of())
+    } else {
+        let .Ok(pair) = cp_encode_from_utf16(0u32, units.view_of()) else { return -1i32 }
+        move pair.0
+    }
+    if !Gdi32BHost.valid_callback(callback) { return -1i32 }
+    let .Some(buf) = guest_vm_alloc_zero(mut s, payload.len()) else { return -1i32 }
+    let _ = wr_bytes(buf.va, payload.view_of())
+    let rc = (Gdi32BHost.call_guest5(callback, buf.va, param.cast_unsigned(), 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    guest_vm_free(mut s, buf.va)
+    rc
+}
+
+pub fn gdi_enum_icm_profiles_a(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    enum_icm_profiles_impl(mut s, hdc, callback, param, false)
+}
+
+pub fn gdi_enum_icm_profiles_w(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    enum_icm_profiles_impl(mut s, hdc, callback, param, true)
+}
+
+priv fn make_mapper(cs: ColorSpace, profile: IcmProfile) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(id) = Gdi32BHost.icm_mapper_create(cs.header.view_of(), profile.data.view_of()) else {
+        set_last_error(ERR_INVALID_PROFILE)
+        return .None
+    }
+    .Some(id)
+}
+
+pub fn gdi_set_color_space(mut s: Gdi32BState, hdc: u64, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(cs) = lookup_color_space(s, handle) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    let st = dc_icm_or_default(s, hdc)
+    if st.mapper != 0u64 {
+        let .Some(prof) = st.profile else { return 0u64 }
+        let .Some(next) = make_mapper(cs, icm_clone_profile(prof)) else { return 0u64 }
+        st.mapper = next
+    }
+    let prev = st.space
+    st.space = handle
+    s.dc_icm.insert(hdc, move st)
+    prev
+}
+
+priv fn set_icm_profile_impl(mut s: Gdi32BState, hdc: u64, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if name == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let .Some(path) = read_context_name(name, wide) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if path.is_empty() || win32_rt_base.utf16_code_unit_len(path) >= 260u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(profile) = open_icm_profile(path) else { return 0i32 }
+    let st = dc_icm_or_default(s, hdc)
+    let .Some(cs) = lookup_color_space(s, st.space) else { return 0i32 }
+    let .Some(transform) = make_mapper(cs, icm_clone_profile(profile)) else { return 0i32 }
+    if st.mapper != 0u64 { st.mapper = transform }
+    st.profile = .Some(move profile)
+    s.dc_icm.insert(hdc, move st)
+    1i32
+}
+
+pub fn gdi_set_icm_profile_a(mut s: Gdi32BState, hdc: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    set_icm_profile_impl(mut s, hdc, name, false)
+}
+
+pub fn gdi_set_icm_profile_w(mut s: Gdi32BState, hdc: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    set_icm_profile_impl(mut s, hdc, name, true)
+}
+
+pub fn gdi_set_icm_mode(mut s: Gdi32BState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    if mode == ICM_QUERY {
+        let on = if s.dc_icm.get_view(hdc) is .Some(st) { st.mapper != 0u64 } else { false }
+        return if on { ICM_ON } else { ICM_OFF }
+    }
+    if mode == ICM_OFF {
+        let st = dc_icm_or_default(s, hdc)
+        st.proof = .None
+        st.mapper = 0u64
+        s.dc_icm.insert(hdc, move st)
+        return ICM_OFF
+    }
+    if mode == ICM_ON {
+        let .Some(fallback) = profile_for_dc(s, hdc) else { return 0i32 }
+        let st = dc_icm_or_default(s, hdc)
+        let .Some(cs) = lookup_color_space(s, st.space) else { return 0i32 }
+        let prof = match st.profile {
+            .Some(p) => icm_clone_profile(p)
+            .None => icm_clone_profile(fallback)
+        }
+        let .Some(transform) = make_mapper(cs, icm_clone_profile(prof)) else { return 0i32 }
+        st.profile = .Some(move prof)
+        st.mapper = transform
+        s.dc_icm.insert(hdc, move st)
+        return ICM_ON
+    }
+    set_last_error(ERR_INVALID_PARAMETER)
+    0i32
+}
+
+priv fn active_proof_for(st: IcmDcState, s: Gdi32BState) -> Option<IcmProof> needs { Gdi32BHost } {
+    let .Some(pr) = st.proof else { return .None }
+    if !pr.active { return .None }
+    let .Some(dst) = lookup_dc_snapshot(s, pr.target) else { return .None }
+    if dst.lifetime_gen != pr.target_gen { return .None }
+    .Some(pr)
+}
+
+pub fn gdi_check_colors_in_gamut(mut s: Gdi32BState, hdc: u64, triples: u64, result: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let n = count.to_u64()
+    if n == 0u64 || n > (1u64 << 24u64) || !span_ok(triples, n * 3u64) || !span_ok(result, n) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(fallback) = profile_for_dc(s, hdc) else { return 0i32 }
+    let st = dc_icm_or_default(s, hdc)
+    let temp = false
+    let mapper_id = if active_proof_for(icm_clone_state(st), s) is .Some(pr) {
+        pr.device_mapper
+    } else if st.mapper != 0u64 {
+        st.mapper
+    } else {
+        let .Some(cs) = lookup_color_space(s, st.space) else { return 0i32 }
+        let prof = if st.profile is .Some(p) { icm_clone_profile(p) } else { move fallback }
+        let .Some(m) = make_mapper(cs, prof) else { return 0i32 }
+        temp = true
+        m
+    }
+    let .Some(raw) = rd_bytes(triples, n * 3u64) else {
+        if temp { Gdi32BHost.icm_mapper_release(mapper_id) }
+        return 0i32
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let b = raw[i * 3u64]
+        let g = raw[i * 3u64 + 1u64]
+        let r = raw[i * 3u64 + 2u64]
+        let color = r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32)
+        out.push(if Gdi32BHost.icm_mapper_in_gamut(mapper_id, color) { 0u8 } else { 255u8 })
+    }
+    if temp { Gdi32BHost.icm_mapper_release(mapper_id) }
+    let _ = s
+    if !wr_bytes(result, out.view_of()) { return 0i32 }
+    1i32
+}
+
+pub fn gdi_color_match_to_target(mut s: Gdi32BState, hdc: u64, target: u64, action: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if hdc == target || (action != CS_ENABLE && action != CS_DISABLE && action != CS_DELETE_TRANSFORM) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(_) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let .Some(dst_snap) = lookup_dc_snapshot(s, target) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let src_st = dc_icm_or_default(s, hdc)
+    let dst_st = dc_icm_or_default(s, target)
+    if src_st.mapper == 0u64 || dst_st.mapper == 0u64 { return 0i32 }
+    if action == CS_ENABLE {
+        if active_proof_for(icm_clone_state(dst_st), s).is_some() { return 0i32 }
+        if active_proof_for(icm_clone_state(src_st), s) is .Some(existing) {
+            return if existing.target == target { 1i32 } else { 0i32 }
+        }
+        let keys: Vec<u64> = []
+        for k in s.dc_icm.keys_view() { keys.push(k) }
+        for k in keys {
+            let other = dc_icm_or_default(s, k)
+            if active_proof_for(other, s) is .Some(pr) && pr.target == hdc { return 0i32 }
+        }
+        let .Some(source_prof) = src_st.profile else { return 0i32 }
+        let .Some(dest_prof) = dst_st.profile else { return 0i32 }
+        let .Some(cs) = lookup_color_space(s, src_st.space) else { return 0i32 }
+        let .Some(dev_m) = make_mapper(cs, icm_clone_profile(dest_prof)) else { return 0i32 }
+        let .Some(prev_m) = Gdi32BHost.icm_mapper_between(dest_prof.data.view_of(), source_prof.data.view_of()) else {
+            Gdi32BHost.icm_mapper_release(dev_m)
+            set_last_error(ERR_INVALID_PROFILE)
+            return 0i32
+        }
+        let updated = dc_icm_or_default(s, hdc)
+        updated.proof = .Some(IcmProof {
+            target
+            space: updated.space
+            target_gen: dst_snap.lifetime_gen
+            device_mapper: dev_m
+            preview_mapper: prev_m
+            active: true
+        })
+        s.dc_icm.insert(hdc, move updated)
+        return 1i32
+    }
+    let updated = dc_icm_or_default(s, hdc)
+    let .Some(prev) = updated.proof else { return 0i32 }
+    if prev.target != target { return 0i32 }
+    if action == CS_DISABLE {
+        updated.proof = .Some(IcmProof {
+            target: prev.target
+            space: prev.space
+            target_gen: prev.target_gen
+            device_mapper: prev.device_mapper
+            preview_mapper: prev.preview_mapper
+            active: false
+        })
+    } else {
+        updated.proof = .None
+    }
+    s.dc_icm.insert(hdc, move updated)
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `UpdateICMRegKey{,A,W}` (`icm_registry.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn icm_device_name_from_devmode(input: u64, ansi: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let offset = if ansi { 36u64 } else { 68u64 }
+    if !span_ok(input, offset + 2u64) { return .None }
+    let .Some(dm_size) = rd_u16(input + offset) else { return .None }
+    if dm_size.to_u64() < offset + 2u64 { return .None }
+    let units = if ansi {
+        let .Some(raw) = rd_bytes(input, 32u64) else { return .None }
+        let len: u64 = 0u64
+        while len < 32u64 && raw[len] != 0u8 { len += 1u64 }
+        let .Some(prefix) = sl_copy(raw.view_of(), 0u64, len) else { return .None }
+        let .Ok(u) = cp_decode_to_utf16(0u32, prefix.view_of(), true) else { return .None }
+        move u
+    } else {
+        let out: Vec<u16> = []
+        for i in 0u64..32u64 {
+            let .Some(w) = rd_u16(input + i * 2u64) else { return .None }
+            if w == 0u16 { break }
+            out.push(w)
+        }
+        move out
+    }
+    let .Some(name) = utf16_units_to_utf8_strict(units.view_of()) else { return .None }
+    if name.is_empty() { .None } else { .Some(move name) }
+}
+
+priv fn update_icm_reg_key_impl(reserved: u32, id: u64, file: u64, command: u32, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if reserved != 0u32 || command < 1u32 || command > 7u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if command == 7u32 {
+        let .Some(device) = icm_device_name_from_devmode(file, ansi) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0i32
+        }
+        return if Gdi32BHost.icm_device_has_profile(device) { 1i32 } else { 0i32 }
+    }
+    let cmm = if command == 5u32 || command == 6u32 {
+        let .Some(val) = rd_u32(id) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0i32
+        }
+        if command == 6u32 {
+            return if Gdi32BHost.icm_unregister_cmm(val) { 1i32 } else { 0i32 }
+        }
+        val
+    } else {
+        0u32
+    }
+    let .Some(profile) = read_terminated_path(file, ansi) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if command == 5u32 {
+        return if Gdi32BHost.icm_register_cmm(cmm, profile) { 1i32 } else { 0i32 }
+    }
+    if Gdi32BHost.icm_update_legacy(profile, command) { 1i32 } else { 0i32 }
+}
+
+pub fn gdi_update_icm_reg_key_a(reserved: u32, id: u64, name: u64, command: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    update_icm_reg_key_impl(reserved, id, name, command, true)
+}
+
+pub fn gdi_update_icm_reg_key_w(reserved: u32, id: u64, name: u64, command: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    update_icm_reg_key_impl(reserved, id, name, command, false)
+}

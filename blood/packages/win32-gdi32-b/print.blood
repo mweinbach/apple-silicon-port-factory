@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI print jobs for the virtual spooler and printer escape dispatch.
+// Ported from crates/win32-rt/src/misc/gdi32/{print.rs,print/escape.rs}.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/{dc,emfdc}.c and dlls/win32u/printdrv.c.
+// Copyright 1993, 1994, 2016 Alexandre Julliard, 1996 John Harvey,
+// 1997 Bertho A. Stultiens, 1998 Andreas Mohr, 1998, 1999 Huw D M Davies,
+// 1999 Klaas van Gend, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+priv const SP_ERROR: i32 = -1i32
+pub const EMRI_DEVMODE: u32 = 3u32
+priv const EMRI_METAFILE_DATA: u32 = 12u32
+priv const EMRI_METAFILE_EXT: u32 = 13u32
+priv const ESC_QUERY: i32 = 8i32
+priv const ESC_GETEXTENDEDTEXTMETRICS: i32 = 256i32
+priv const ESC_PASSTHROUGH: i32 = 19i32
+priv const ESC_POSTSCRIPT_DATA: i32 = 37i32
+priv const ESC_POSTSCRIPT_PASSTHROUGH: i32 = 4115i32
+
+/// Active print job for a printer DC, holding the current NT EMF 1.003 page recorder.
+pub struct PrintJob {
+    pub printer_handle: u64
+    pub live: bool
+    pub in_page: bool
+    pub changed_mode: bool
+    pub band: bool
+    pub recorder: EmfRecorder
+}
+
+/// Per-DC print metadata independent of an active job.
+@derive(Copy, Default, Eq, Show)
+pub struct PrintDcState {
+    pub abort_proc: u64 = 0u64
+    pub print_aborted: bool = false
+    pub starting: bool = false
+    pub start_cancelled: bool = false
+}
+
+priv fn sp_failed(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    SP_ERROR
+}
+
+priv fn spool_append_words(mut bytes: Vec<u8>, words: [u32]) {
+    for i in 0u64..words.len() { vec_push_u32_le(mut bytes, words[i]) }
+}
+
+priv fn job_start_page_inner(mut job: PrintJob, explicit: bool) -> bool needs { Gdi32BHost } {
+    if job.in_page { return !explicit }
+    if !job.live || !Gdi32BHost.spool_start_page(job.printer_handle) { return false }
+    job.in_page = true
+    true
+}
+
+pub fn print_job_record_write(
+    mut job: PrintJob,
+    kind: u32,
+    fields: [u32],
+    data: [u8],
+    bl: i32, bt: i32, br: i32, bb: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let drawing = (kind >= 2u32 && kind <= 8u32) || kind == 15u32
+        || (kind >= 41u32 && kind <= 47u32) || (kind >= 53u32 && kind <= 56u32)
+        || (kind >= 62u32 && kind <= 64u32) || (kind >= 70u32 && kind <= 97u32)
+        || kind == 105u32 || kind == 106u32 || kind == 114u32 || kind == 116u32 || kind == 118u32
+    if drawing && !job_start_page_inner(mut job, false) { return false }
+    recorder_write_raw(mut job.recorder, kind, fields, data, bl, bt, br, bb)
+}
+
+priv fn job_finish_page(mut job: PrintJob, devmode_w: [u8], bytes: [u8]) -> bool needs { Gdi32BHost } {
+    let write_mode = job.changed_mode
+    job.changed_mode = false
+    let header: Vec<u8> = []
+    spool_append_words(mut header, [EMRI_METAFILE_DATA, bytes.len().to_u32()])
+    if !Gdi32BHost.spool_write(job.printer_handle, header.view_of())
+        || !Gdi32BHost.spool_write(job.printer_handle, bytes) {
+        return false
+    }
+    let size = 8u64 + bytes.len()
+    if write_mode {
+        if devmode_w.len() < 72u64 { return false }
+        let .Some(dm_size) = sl_u16_le(devmode_w, 68u64) else { return false }
+        let .Some(dm_extra) = sl_u16_le(devmode_w, 70u64) else { return false }
+        if dm_extra != 0u16 || dm_size.to_u64() > devmode_w.len() || dm_size.to_u64() > 220u64 {
+            return false
+        }
+        let .Some(payload) = sl_copy(devmode_w, 0u64, dm_size.to_u64()) else { return false }
+        header.clear()
+        spool_append_words(mut header, [EMRI_DEVMODE, payload.len().to_u32()])
+        if !Gdi32BHost.spool_write(job.printer_handle, header.view_of())
+            || !Gdi32BHost.spool_write(job.printer_handle, payload.view_of()) {
+            return false
+        }
+        size += 8u64 + payload.len()
+    }
+    header.clear()
+    spool_append_words(mut header, [EMRI_METAFILE_EXT, 8u32])
+    vec_push_u64_le(mut header, size)
+    if !Gdi32BHost.spool_write(job.printer_handle, header.view_of())
+        || !Gdi32BHost.spool_end_page(job.printer_handle) {
+        return false
+    }
+    job.band = false
+    job.in_page = false
+    true
+}
+
+priv fn make_page_recorder(dc: DcSnapshot, use_defaults: bool) -> Option<EmfRecorder> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let rec = emf_recorder_new(dc.dev_w, dc.dev_h, dc.mm_w, dc.mm_h, 3u32, "", .None, [])
+    if use_defaults { return .Some(move rec) }
+    let handles = [dc.pen_handle, dc.brush_handle, dc.font_handle]
+    for i in 0u64..3u64 {
+        if handles[i] != 0u64 && !recorder_select_object(mut rec, handles[i]) { return .None }
+    }
+    if (dc.cur_x != 0i32 || dc.cur_y != 0i32) && !recorder_attr(mut rec, 27u32, [dc.cur_x.cast_unsigned(), dc.cur_y.cast_unsigned()]) {
+        return .None
+    }
+    if dc.bk_color != 0x00FF_FFFFu32 && !recorder_attr(mut rec, 25u32, [dc.bk_color]) { return .None }
+    if dc.bk_mode != 2i32 && !recorder_attr(mut rec, 18u32, [dc.bk_mode.cast_unsigned()]) { return .None }
+    if dc.map_mode != 1i32 && !recorder_attr(mut rec, 17u32, [dc.map_mode.cast_unsigned()]) { return .None }
+    if dc.poly_fill != 1i32 && !recorder_attr(mut rec, 19u32, [dc.poly_fill.cast_unsigned()]) { return .None }
+    if dc.rop2 != 13i32 && !recorder_attr(mut rec, 20u32, [dc.rop2.cast_unsigned()]) { return .None }
+    if dc.stretch_blt_mode != 1i32 && !recorder_attr(mut rec, 21u32, [dc.stretch_blt_mode.cast_unsigned()]) { return .None }
+    if dc.text_align != 0u32 && !recorder_attr(mut rec, 22u32, [dc.text_align]) { return .None }
+    if dc.text_color != 0u32 && !recorder_attr(mut rec, 24u32, [dc.text_color]) { return .None }
+    if dc.arc_direction != 1i32 && !recorder_attr(mut rec, 57u32, [dc.arc_direction.cast_unsigned()]) { return .None }
+    if (dc.wnd_org_x != 0i32 || dc.wnd_org_y != 0i32) && !recorder_attr(mut rec, 10u32, [dc.wnd_org_x.cast_unsigned(), dc.wnd_org_y.cast_unsigned()]) { return .None }
+    if (dc.vport_org_x != 0i32 || dc.vport_org_y != 0i32) && !recorder_attr(mut rec, 12u32, [dc.vport_org_x.cast_unsigned(), dc.vport_org_y.cast_unsigned()]) { return .None }
+    if (dc.wnd_ext_x != 1i32 || dc.wnd_ext_y != 1i32) && !recorder_attr(mut rec, 9u32, [dc.wnd_ext_x.cast_unsigned(), dc.wnd_ext_y.cast_unsigned()]) { return .None }
+    if (dc.vport_ext_x != 1i32 || dc.vport_ext_y != 1i32) && !recorder_attr(mut rec, 11u32, [dc.vport_ext_x.cast_unsigned(), dc.vport_ext_y.cast_unsigned()]) { return .None }
+    if !dc.world.is_identity() {
+        let xf = [
+            dc.world.m11.to_bits(), dc.world.m12.to_bits(),
+            dc.world.m21.to_bits(), dc.world.m22.to_bits(),
+            dc.world.dx.to_bits(), dc.world.dy.to_bits(),
+        ]
+        if !recorder_attr(mut rec, 35u32, xf) { return .None }
+    }
+    .Some(move rec)
+}
+
+pub fn print_reset_mode(mut s: Gdi32BState, hdc: u64, dc: DcSnapshot) needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if s.print_jobs.remove(hdc) is .Some(job) {
+        let j = move job
+        j.changed_mode = true
+        if make_page_recorder(dc, true) is .Some(rec) {
+            j.recorder = move rec
+        }
+        s.print_jobs.insert(hdc, move j)
+    }
+}
+
+priv fn read_docinfo_field(info: u64, size: u64, at: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if size < at + 8u64 { return .Ok([]) }
+    let .Some(p) = rd_u64(info + at) else { return .Err(ERR_INVALID_PARAMETER) }
+    if p == 0u64 { return .Ok([]) }
+    let .Some(units) = terminated_wide(p, ansi, 1u64) else { return .Err(ERR_INVALID_PARAMETER) }
+    .Ok(move units)
+}
+
+priv fn read_doc_name(info: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if info == 0u64 { return .Ok([]) }
+    let .Some(sz_u32) = rd_u32(info) else { return .Err(ERR_INVALID_PARAMETER) }
+    let size = sz_u32.to_u64()
+    let check_len = if size < 40u64 { size } else { 40u64 }
+    if size < 24u64 || !span_ok(info, check_len) { return .Err(ERR_INVALID_PARAMETER) }
+    let title = match read_docinfo_field(info, size, 8u64, ansi) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let output = match read_docinfo_field(info, size, 16u64, ansi) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if output.len() > 1u64 { return .Err(ERR_NOT_SUPPORTED) }
+    let _dt = match read_docinfo_field(info, size, 24u64, ansi) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(move title)
+}
+
+priv fn start_doc_impl(mut s: Gdi32BState, hdc: u64, info: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let title = match read_doc_name(info, ansi) {
+        .Ok(v) => move v
+        .Err(e) => return sp_failed(e)
+    }
+    if lookup_dc_snapshot(s, hdc).is_none() { return sp_failed(ERR_INVALID_HANDLE) }
+    let pdc = s.print_dcs.lookup(hdc) ?? PrintDcState {}
+    if pdc.starting || s.print_jobs.contains(hdc) { return SP_ERROR }
+    pdc.starting = true
+    pdc.start_cancelled = false
+    let cb = pdc.abort_proc
+    s.print_dcs.insert(hdc, pdc)
+    if cb != 0u64 {
+        if !Gdi32BHost.valid_callback(cb) {
+            let p2 = s.print_dcs.lookup(hdc) ?? PrintDcState {}
+            p2.starting = false
+            s.print_dcs.insert(hdc, p2)
+            return sp_failed(ERR_INVALID_PARAMETER)
+        }
+        let rc = (Gdi32BHost.call_guest5(cb, hdc, 0u64, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let p2 = s.print_dcs.lookup(hdc) ?? PrintDcState {}
+        p2.starting = false
+        if rc == 0i32 {
+            p2.print_aborted = true
+            s.print_dcs.insert(hdc, p2)
+            return 0i32
+        }
+        s.print_dcs.insert(hdc, p2)
+    } else {
+        let p2 = s.print_dcs.lookup(hdc) ?? PrintDcState {}
+        p2.starting = false
+        s.print_dcs.insert(hdc, p2)
+    }
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return sp_failed(ERR_INVALID_HANDLE) }
+    let p_after = s.print_dcs.lookup(hdc) ?? PrintDcState {}
+    if p_after.start_cancelled {
+        p_after.print_aborted = true
+        p_after.start_cancelled = false
+        s.print_dcs.insert(hdc, p_after)
+        return sp_failed(ERR_OPERATION_ABORTED)
+    }
+    if dc.is_info_dc || !dc.has_printer || dc.print_queue.is_empty() {
+        return sp_failed(ERR_NOT_SUPPORTED)
+    }
+    if s.meta_dcs.contains(hdc) || s.print_jobs.contains(hdc) { return SP_ERROR }
+    let .Some(printer_h) = Gdi32BHost.spool_open_printer(dc.print_queue, "NT EMF 1.003", dc.devmode_current.view_of(), 8u32) else {
+        return SP_ERROR
+    }
+    let title_str = if title.len() > 1u64 {
+        let body: Vec<u16> = Vec.with_capacity(title.len() - 1u64)
+        for i in 0u64..(title.len() - 1u64) { body.push(title[i]) }
+        utf16_units_to_utf8_lossy(body.view_of())
+    } else {
+        ""
+    }
+    let job_id = Gdi32BHost.spool_start_doc(printer_h, title_str, "NT EMF 1.003")
+    if job_id == 0u32 {
+        Gdi32BHost.spool_close_printer(printer_h)
+        return SP_ERROR
+    }
+    let hdr: Vec<u8> = Vec.with_capacity(16u64 + title.len() * 2u64)
+    let off = if title.is_empty() { 0u32 } else { 16u32 }
+    spool_append_words(mut hdr, [0x10000u32, 16u32 + (title.len() * 2u64).to_u32(), off, 0u32])
+    for i in 0u64..title.len() { vec_push_u16_le(mut hdr, title[i]) }
+    if !Gdi32BHost.spool_write(printer_h, hdr.view_of()) {
+        let _ = Gdi32BHost.spool_end_doc(printer_h, true)
+        Gdi32BHost.spool_close_printer(printer_h)
+        return SP_ERROR
+    }
+    let .Some(rec) = make_page_recorder(dc, false) else {
+        let _ = Gdi32BHost.spool_end_doc(printer_h, true)
+        Gdi32BHost.spool_close_printer(printer_h)
+        return SP_ERROR
+    }
+    p_after.print_aborted = false
+    s.print_dcs.insert(hdc, p_after)
+    s.print_jobs.insert(hdc, PrintJob {
+        printer_handle: printer_h
+        live: true
+        in_page: false
+        changed_mode: false
+        band: false
+        recorder: move rec
+    })
+    job_id.cast_signed()
+}
+
+pub fn gdi_start_doc_w(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    start_doc_impl(mut s, hdc, info, false)
+}
+
+pub fn gdi_start_doc_a(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    start_doc_impl(mut s, hdc, info, true)
+}
+
+pub fn gdi_set_abort_proc(mut s: Gdi32BState, hdc: u64, callback: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let pdc = s.print_dcs.lookup(hdc) ?? PrintDcState {}
+    pdc.abort_proc = callback
+    s.print_dcs.insert(hdc, pdc)
+    1i32
+}
+
+pub fn gdi_is_meta_print_dc(s: Gdi32BState, hdc: u64) -> i32 {
+    if s.print_jobs.contains(hdc) { 1i32 } else { 0i32 }
+}
+
+pub fn gdi_start_page(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return SP_ERROR
+    }
+    let .Some(job) = s.print_jobs.remove(hdc) else { return SP_ERROR }
+    let j = move job
+    let ok = job_start_page_inner(mut j, true)
+    s.print_jobs.insert(hdc, move j)
+    if ok { 1i32 } else { SP_ERROR }
+}
+
+priv fn finish_print_impl(mut s: Gdi32BState, hdc: u64, document: bool, abort: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return sp_failed(ERR_INVALID_HANDLE) }
+    let .Some(job) = s.print_jobs.remove(hdc) else { return SP_ERROR }
+    let j = move job
+    let ok = true
+    if !abort && j.in_page {
+        match emf_recorder_finish(mut j.recorder) {
+            .Ok(bytes) => ok = job_finish_page(mut j, dc.devmode_current.view_of(), bytes.view_of())
+            .Err(e) => {
+                set_last_error(e)
+                ok = false
+            }
+        }
+    } else if !document {
+        s.print_jobs.insert(hdc, move j)
+        return SP_ERROR
+    }
+    if ok && !document {
+        let .Some(next_rec) = make_page_recorder(dc, false) else {
+            if j.live { let _ = Gdi32BHost.spool_end_doc(j.printer_handle, true) }
+            Gdi32BHost.spool_close_printer(j.printer_handle)
+            return SP_ERROR
+        }
+        j.recorder = move next_rec
+        s.print_jobs.insert(hdc, move j)
+        return 1i32
+    }
+    if document && ok {
+        ok = Gdi32BHost.spool_end_doc(j.printer_handle, abort)
+        if ok { j.live = false }
+    }
+    if j.live { let _ = Gdi32BHost.spool_end_doc(j.printer_handle, true) }
+    Gdi32BHost.spool_close_printer(j.printer_handle)
+    if document && ok {
+        let pdc = s.print_dcs.lookup(hdc) ?? PrintDcState {}
+        pdc.print_aborted = abort
+        s.print_dcs.insert(hdc, pdc)
+    }
+    if ok { 1i32 } else { SP_ERROR }
+}
+
+pub fn gdi_end_page(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    finish_print_impl(mut s, hdc, false, false)
+}
+
+pub fn gdi_end_doc(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    finish_print_impl(mut s, hdc, true, false)
+}
+
+pub fn gdi_abort_doc(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    finish_print_impl(mut s, hdc, true, true)
+}
+
+pub fn gdi_cancel_dc(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let signalled = false
+    if s.playing_dcs.remove(hdc) is .Some(pc) {
+        let p = pc
+        if p.depth > 0u32 {
+            p.cancelled = true
+            signalled = true
+        }
+        s.playing_dcs.insert(hdc, p)
+    }
+    if s.print_dcs.lookup(hdc) is .Some(pdc) {
+        if pdc.starting {
+            let p = pdc
+            p.start_cancelled = true
+            s.print_dcs.insert(hdc, p)
+            signalled = true
+        }
+    }
+    if !signalled { set_last_error(ERR_NOT_FOUND) }
+    if signalled { 1i32 } else { 0i32 }
+}
+
+pub fn gdi_init_spool() -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !Gdi32BHost.spool_has_drivers() {
+        set_last_error(ERR_UNKNOWN_PRINTER_DRIVER)
+        return 0u32
+    }
+    1u32
+}
+
+pub fn gdi_get_spool_message(_first: u64, _first_size: u32, _second: u64, _second_size: u32) -> u32 needs { Gdi32BHost } {
+    Gdi32BHost.spool_wait_message(500u32)
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Printer escape dispatch (`print/escape.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn escape_query_code(size: i32, input: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if size >= 4i32 { return rd_i32(input) }
+    if size >= 2i32 && size < 4i32 {
+        if rd_u16(input) is .Some(w) { return .Some(w.to_i32()) }
+    }
+    .None
+}
+
+priv fn escape_start_doc(mut s: Gdi32BState, hdc: u64, n: i32, input: u64, doc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if n < 0i32 || n >= 32768i32 { return sp_failed(ERR_INVALID_PARAMETER) }
+    let w0: u64 = 40u64
+    let w2: u64 = 0u64
+    let w3: u64 = 0u64
+    let w4: u64 = 0u64
+    if doc != 0u64 {
+        if !span_ok(doc, 40u64) { return sp_failed(ERR_INVALID_PARAMETER) }
+        w0 = rd_u64(doc) ?? 0u64
+        w2 = rd_u64(doc + 16u64) ?? 0u64
+        w3 = rd_u64(doc + 24u64) ?? 0u64
+        w4 = rd_u64(doc + 32u64) ?? 0u64
+    }
+    let name_len = if input == 0u64 { 0u64 } else { n.to_u64() }
+    let .Some(scratch) = guest_vm_alloc_zero(mut s, 40u64 + name_len + 1u64) else {
+        return sp_failed(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let name_va = 0u64
+    if input != 0u64 {
+        let .Some(raw) = rd_bytes(input, name_len) else {
+            guest_vm_free(mut s, scratch.va)
+            return sp_failed(ERR_INVALID_PARAMETER)
+        }
+        name_va = scratch.va + 40u64
+        let _ = wr_bytes(name_va, raw.view_of())
+        let _ = wr_u8(name_va + name_len, 0u8)
+    }
+    let _ = wr_u64(scratch.va, w0)
+    let _ = wr_u64(scratch.va + 8u64, name_va)
+    let _ = wr_u64(scratch.va + 16u64, w2)
+    let _ = wr_u64(scratch.va + 24u64, w3)
+    let _ = wr_u64(scratch.va + 32u64, w4)
+    let job = gdi_start_doc_a(mut s, hdc, scratch.va)
+    guest_vm_free(mut s, scratch.va)
+    if job > 0i32 { gdi_start_page(mut s, hdc) } else { job }
+}
+
+priv fn escape_next_band(mut s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(out, 16u64) { return 0i32 }
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return 0i32 }
+    let .Some(job) = s.print_jobs.remove(hdc) else { return 0i32 }
+    let j = move job
+    if !job_start_page_inner(mut j, false) {
+        s.print_jobs.insert(hdc, move j)
+        return 0i32
+    }
+    let last = j.band
+    j.band = !last
+    s.print_jobs.insert(hdc, move j)
+    let rect = if last { GdiRect {} } else { GdiRect { left: 0i32, top: 0i32, right: dc.dev_w, bottom: dc.dev_h } }
+    let _ = wr_rect(out, rect)
+    if last { gdi_end_page(mut s, hdc) } else { 1i32 }
+}
+
+priv fn record_escape(mut s: Gdi32BState, hdc: u64, kind: u32, escape: i32, count: i32, input: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if count < 0i32 || count.to_u64() > META_MAX_BYTES || (count != 0i32 && !span_ok(input, count.to_u64())) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(rec_kind) = lookup_recorder_kind(s, hdc) else { return 0i32 }
+    if rec_kind == 4u32 && (kind != 106u32 || count > 65535i32 || escape < 0i32 || escape > 65535i32) {
+        return 0i32
+    }
+    let data = if count == 0i32 {
+        []
+    } else {
+        let .Some(raw) = rd_bytes(input, count.to_u64()) else { return 0i32 }
+        move raw
+    }
+    let payload = if escape == ESC_PASSTHROUGH || escape == ESC_POSTSCRIPT_PASSTHROUGH {
+        if count < 2i32 { return 0i32 }
+        let .Some(w) = sl_u16_le(data.view_of(), 0u64) else { return 0i32 }
+        if w.to_i32() > count - 2i32 { return 0i32 }
+        count - 2i32
+    } else {
+        count
+    }
+    if !s.record_emf_write(hdc, kind, [escape.cast_unsigned(), count.cast_unsigned()], data.view_of(), 0i32, 0i32, -1i32, -1i32) {
+        return 0i32
+    }
+    if rec_kind == 4u32 { 1i32 } else if payload > 1i32 { payload } else { 1i32 }
+}
+
+pub fn gdi_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if escape == 1i32 { return gdi_end_page(mut s, hdc) }
+    if escape == 2i32 { return gdi_abort_doc(mut s, hdc) }
+    if escape == 3i32 { return escape_next_band(mut s, hdc, out) }
+    if escape == ESC_GETEXTENDEDTEXTMETRICS { return gdi_get_etm(s, hdc, out) }
+    if escape == ESC_QUERY {
+        let .Some(code) = escape_query_code(count, input) else { return 0i32 }
+        if code == 1i32 || code == 2i32 || (code >= 8i32 && code <= 14i32) || code == ESC_GETEXTENDEDTEXTMETRICS {
+            return 1i32
+        }
+        return gdi_ext_escape(mut s, hdc, ESC_QUERY, count, input, 0i32, out)
+    }
+    if escape == 9i32 { return gdi_set_abort_proc(mut s, hdc, input) }
+    if escape == 10i32 { return escape_start_doc(mut s, hdc, count, input, out) }
+    if escape == 11i32 { return gdi_end_doc(mut s, hdc) }
+    if escape >= 12i32 && escape <= 14i32 {
+        if !span_ok(out, 8u64) { return 0i32 }
+        let idx = 110i32 + 2i32 * (escape - 12i32)
+        let _ = wr_point(out, GdiPoint {
+            x: Gdi32BHost.get_device_caps(hdc, idx)
+            y: Gdi32BHost.get_device_caps(hdc, idx + 1i32)
+        })
+        return 1i32
+    }
+    if escape == ESC_PASSTHROUGH || escape == ESC_POSTSCRIPT_PASSTHROUGH {
+        let .Some(w) = rd_u16(input) else { return 0i32 }
+        return gdi_ext_escape(mut s, hdc, escape, w.to_i32() + 2i32, input, 0i32, 0u64)
+    }
+    gdi_ext_escape(mut s, hdc, escape, count, input, 0i32, out)
+}
+
+pub fn gdi_ext_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64, output_size: i32, _out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if escape == ESC_QUERY {
+        let .Some(code) = escape_query_code(count, input) else { return 0i32 }
+        let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return 0i32 }
+        let supported = code == ESC_PASSTHROUGH || code == ESC_POSTSCRIPT_PASSTHROUGH || code == ESC_POSTSCRIPT_DATA
+        return if supported && (!dc.print_queue.is_empty() || dc_has_recorder(s, hdc)) { 1i32 } else { 0i32 }
+    }
+    if output_size != 0i32 { return 0i32 }
+    record_escape(mut s, hdc, 106u32, escape, count, input)
+}
+
+pub fn gdi_draw_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    record_escape(mut s, hdc, 105u32, escape, count, input)
+}
+
+pub fn gdi_named_escape(mut s: Gdi32BState, hdc: u64, driver: u64, escape: i32, count: i32, input: u64, output_size: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if driver == 0u64 { return gdi_ext_escape(mut s, hdc, escape, count, input, output_size, out) }
+    let .Some(drv_units) = terminated_wide(driver, false, 1u64) else { return 0i32 }
+    let body: Vec<u16> = Vec.with_capacity(if drv_units.len() > 0u64 { drv_units.len() - 1u64 } else { 0u64 })
+    if drv_units.len() > 0u64 {
+        for i in 0u64..(drv_units.len() - 1u64) { body.push(drv_units[i]) }
+    }
+    let name = utf16_units_to_utf8_lossy(body.view_of())
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return 0i32 }
+    if !dc.print_queue.is_empty() && Gdi32BHost.spool_queue_matches_driver(dc.print_queue, name) {
+        return gdi_ext_escape(mut s, hdc, escape, count, input, output_size, out)
+    }
+    0i32
+}

@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Device-space path recording, GDI figure semantics, cubic Bezier flattening,
+// `PolyDraw`, and `WidenPath` stroke-expansion delegation.
+// Ported from crates/win32-rt/src/misc/gdi32/{path.rs,path/stroke.rs} and
+// `paint::cubic` from crates/win32-rt/src/misc/gdi32/paint.rs.
+// Adapted from Wine 12.0-rc2 dlls/win32u/{path,painting}.c.
+// Copyright 1997-1998 Martin Boehme, 1999 Huw D M Davies,
+// 2005 Dmitry Timoshkov, 2011 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+pub const PT_CLOSEFIGURE: u8 = 1u8
+pub const PT_LINETO: u8 = 2u8
+pub const PT_BEZIERTO: u8 = 4u8
+pub const PT_MOVETO: u8 = 6u8
+pub const PATH_MAX_RECORDS: u64 = 1u64 << 20u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct PathRecord {
+    pub point: GdiPoint
+    pub kind: u8
+}
+
+pub struct PathData {
+    pub open: bool
+    pub cursor: GdiPoint
+    pub new_stroke: bool
+    pub records: Vec<PathRecord>
+}
+
+pub fn PathData.new(cursor: GdiPoint) -> PathData {
+    PathData { open: true, cursor, new_stroke: true, records: [] }
+}
+
+pub fn clone_path_data(p: PathData) -> PathData {
+    PathData { open: p.open, cursor: p.cursor, new_stroke: p.new_stroke, records: p.records.clone() }
+}
+
+pub fn path_reserve(p: PathData, count: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if count > PATH_MAX_RECORDS - p.records.len() {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return false
+    }
+    true
+}
+
+priv fn path_start_stroke(mut p: PathData) {
+    let need_move = if p.new_stroke || p.records.is_empty() {
+        true
+    } else {
+        let last = p.records[p.records.len() - 1u64]
+        (last.kind & PT_CLOSEFIGURE) != 0u8 || last.point != p.cursor
+    }
+    if need_move {
+        p.records.push(PathRecord { point: p.cursor, kind: PT_MOVETO })
+    }
+    p.new_stroke = false
+}
+
+priv fn path_close(mut p: PathData) {
+    if !p.records.is_empty() {
+        let idx = p.records.len() - 1u64
+        p.records[idx].kind = p.records[idx].kind | PT_CLOSEFIGURE
+    }
+}
+
+priv fn bend_metric(ux: f64, uy: f64, vx: f64, vy: f64, wx: f64, wy: f64) -> f64 {
+    let bx = std.f64.abs(ux - 2.0 * vx + wx)
+    let by = std.f64.abs(uy - 2.0 * vy + wy)
+    if bx > by { bx } else { by }
+}
+
+priv fn flatten_cubic(
+    mut out: Vec<GdiPoint>,
+    ax: f64, ay: f64,
+    bx: f64, by: f64,
+    cx: f64, cy: f64,
+    dx: f64, dy: f64,
+    depth: u32,
+) -> bool {
+    let b1 = bend_metric(ax, ay, bx, by, cx, cy)
+    let b2 = bend_metric(bx, by, cx, cy, dx, dy)
+    let bmax = if b1 > b2 { b1 } else { b2 }
+    if depth == 0u32 || bmax <= 0.75 {
+        if out.len() >= PATH_MAX_RECORDS { return false }
+        out.push(GdiPoint { x: gdi_round(dx), y: gdi_round(dy) })
+        return true
+    }
+    let abx = (ax + bx) * 0.5
+    let aby = (ay + by) * 0.5
+    let bcx = (bx + cx) * 0.5
+    let bcy = (by + cy) * 0.5
+    let cdx = (cx + dx) * 0.5
+    let cdy = (cy + dy) * 0.5
+    let abcx = (abx + bcx) * 0.5
+    let abcy = (aby + bcy) * 0.5
+    let bcdx = (bcx + cdx) * 0.5
+    let bcdy = (bcy + cdy) * 0.5
+    let sx = (abcx + bcdx) * 0.5
+    let sy = (abcy + bcdy) * 0.5
+    if !flatten_cubic(mut out, ax, ay, abx, aby, abcx, abcy, sx, sy, depth - 1u32) { return false }
+    flatten_cubic(mut out, sx, sy, bcdx, bcdy, cdx, cdy, dx, dy, depth - 1u32)
+}
+
+pub fn path_flattened(p: PathData) -> Option<PathData> needs { port_guest_mem.GuestMemSys } {
+    let result = PathData.new(p.cursor)
+    result.open = false
+    let i: u64 = 0u64
+    let n = p.records.len()
+    let curve: Vec<GdiPoint> = []
+    while i < n {
+        let r = p.records[i]
+        if r.kind == PT_BEZIERTO {
+            if result.records.is_empty() || i + 2u64 >= n { return .None }
+            let start = result.records[result.records.len() - 1u64].point
+            let ctrl = p.records[i + 1u64]
+            let end = p.records[i + 2u64]
+            curve.clear()
+            if !flatten_cubic(
+                mut curve,
+                start.x.to_f64(), start.y.to_f64(),
+                r.point.x.to_f64(), r.point.y.to_f64(),
+                ctrl.point.x.to_f64(), ctrl.point.y.to_f64(),
+                end.point.x.to_f64(), end.point.y.to_f64(),
+                12u32,
+            ) {
+                return .None
+            }
+            if !path_reserve(result, curve.len()) { return .None }
+            for k in 0u64..curve.len() {
+                result.records.push(PathRecord { point: curve[k], kind: PT_LINETO })
+            }
+            if (end.kind & PT_CLOSEFIGURE) != 0u8 { path_close(mut result) }
+            i += 3u64
+        } else {
+            if !path_reserve(result, 1u64) { return .None }
+            result.records.push(r)
+            i += 1u64
+        }
+    }
+    .Some(move result)
+}
+
+pub struct PathContours {
+    pub figures: Vec<Vec<GdiPoint>>
+    pub closed: Vec<bool>
+}
+
+pub fn path_contours(p: PathData) -> Option<PathContours> needs { port_guest_mem.GuestMemSys } {
+    let .Some(flat) = path_flattened(p) else { return .None }
+    let figures: Vec<Vec<GdiPoint>> = []
+    let closed: Vec<bool> = []
+    for i in 0u64..flat.records.len() {
+        let r = flat.records[i]
+        if r.kind == PT_MOVETO {
+            figures.push([])
+            closed.push(false)
+        }
+        if figures.is_empty() { return .None }
+        let idx = figures.len() - 1u64
+        figures[idx].push(r.point)
+        if (r.kind & PT_CLOSEFIGURE) != 0u8 { closed[idx] = true }
+    }
+    .Some(PathContours { figures: move figures, closed: move closed })
+}
+
+priv fn path_apply_poly_draw(mut p: PathData, records: [PathRecord]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !path_reserve(p, records.len() * 2u64) { return false }
+    let first = p.cursor
+    let rev = p.records.len()
+    while rev > 0u64 {
+        rev -= 1u64
+        if p.records[rev].kind == PT_MOVETO {
+            first = p.records[rev].point
+            break
+        }
+    }
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        if rec.kind == PT_MOVETO {
+            p.new_stroke = true
+            p.cursor = rec.point
+            first = rec.point
+        } else {
+            let before = p.records.len()
+            path_start_stroke(mut p)
+            if p.records.len() != before { first = p.cursor }
+            p.records.push(rec)
+            p.cursor = if (rec.kind & PT_CLOSEFIGURE) != 0u8 { first } else { rec.point }
+        }
+    }
+    true
+}
+
+priv fn contours_bounds(c: PathContours) -> (i32, i32, i32, i32) {
+    let any = false
+    let l = 0i32
+    let t = 0i32
+    let r = -1i32
+    let b = -1i32
+    for i in 0u64..c.figures.len() {
+        for j in 0u64..c.figures[i].len() {
+            let pt = c.figures[i][j]
+            if !any {
+                any = true
+                l = pt.x
+                r = pt.x
+                t = pt.y
+                b = pt.y
+            } else {
+                if pt.x < l { l = pt.x }
+                if pt.x > r { r = pt.x }
+                if pt.y < t { t = pt.y }
+                if pt.y > b { b = pt.y }
+            }
+        }
+    }
+    (l, t, r, b)
+}
+
+pub fn dc_is_recording_path(s: Gdi32BState, hdc: u64) -> bool {
+    if s.paths.get_view(hdc) is .Some(p) { p.open } else { false }
+}
+
+/// Append pre-validated device-space glyph contours to an open path bracket.
+pub fn Gdi32BState.append_device_path(mut s: Gdi32BState, hdc: u64, points: [GdiPoint], types: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !dc_is_recording_path(s, hdc) { return false }
+    if points.len() != types.len() || points.len() > PATH_MAX_RECORDS { return false }
+    let first = true
+    let i: u64 = 0u64
+    let n = types.len()
+    while i < n {
+        let ty = types[i]
+        if first && ty != PT_MOVETO { return false }
+        if ty == PT_MOVETO || ty == PT_LINETO || ty == 3u8 {
+            i += 1u64
+        } else if ty == PT_BEZIERTO && i + 2u64 < n && types[i + 1u64] == PT_BEZIERTO && (types[i + 2u64] & (PT_CLOSEFIGURE ^ 0xFFu8)) == PT_BEZIERTO {
+            i += 3u64
+        } else {
+            return false
+        }
+        first = (types[i - 1u64] & PT_CLOSEFIGURE) != 0u8
+    }
+    let .Some(p) = s.paths.remove(hdc) else { return false }
+    let cur = move p
+    if !path_reserve(cur, points.len()) {
+        s.paths.insert(hdc, move cur)
+        return false
+    }
+    for k in 0u64..n {
+        cur.records.push(PathRecord { point: points[k], kind: types[k] })
+    }
+    s.paths.insert(hdc, move cur)
+    true
+}
+
+/// Update open path cursor when `current_pos` changes to `logical`.
+pub fn Gdi32BState.path_move_to(mut s: Gdi32BState, hdc: u64, w2v: XForm, logical: GdiPoint) {
+    if !dc_is_recording_path(s, hdc) { return }
+    if s.paths.remove(hdc) is .Some(p) {
+        let cur = move p
+        cur.cursor = xform_map_point(w2v, logical)
+        cur.new_stroke = true
+        s.paths.insert(hdc, move cur)
+    }
+}
+
+priv fn no_path_err() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERR_CAN_NOT_COMPLETE)
+    0i32
+}
+
+pub fn gdi_begin_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    if !s.record_emf_attr(hdc, 59u32, []) { return 0i32 }
+    if !dc_is_recording_path(s, hdc) {
+        let cur = dc.device_point(GdiPoint { x: dc.cur_x, y: dc.cur_y })
+        s.paths.insert(hdc, PathData.new(cur))
+    }
+    1i32
+}
+
+pub fn gdi_end_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    if !dc_is_recording_path(s, hdc) { return no_path_err() }
+    if !s.record_emf_attr(hdc, 60u32, []) { return 0i32 }
+    let .Some(p) = s.paths.remove(hdc) else { return no_path_err() }
+    let cur = move p
+    cur.open = false
+    s.paths.insert(hdc, move cur)
+    1i32
+}
+
+pub fn gdi_abort_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    if !s.record_emf_attr(hdc, 68u32, []) { return 0i32 }
+    let _ = s.paths.remove(hdc)
+    1i32
+}
+
+pub fn gdi_close_figure(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    if !dc_is_recording_path(s, hdc) { return no_path_err() }
+    if !s.record_emf_attr(hdc, 61u32, []) { return 0i32 }
+    let .Some(p) = s.paths.remove(hdc) else { return no_path_err() }
+    let cur = move p
+    path_close(mut cur)
+    s.paths.insert(hdc, move cur)
+    1i32
+}
+
+pub fn gdi_get_path(s: Gdi32BState, hdc: u64, points: u64, types: u64, size: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return -1i32
+    }
+    let .Some(p_view) = s.paths.get_view(hdc) else {
+        set_last_error(ERR_CAN_NOT_COMPLETE)
+        return -1i32
+    }
+    if p_view.open {
+        set_last_error(ERR_CAN_NOT_COMPLETE)
+        return -1i32
+    }
+    let n = p_view.records.len()
+    if size == 0i32 { return n.to_i32() }
+    if size < n.to_i32() || !guest_buf_ok(points, n * 8u64) || !guest_buf_ok(types, n) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return -1i32
+    }
+    if !dc.v2w_valid {
+        set_last_error(ERR_CAN_NOT_COMPLETE)
+        return -1i32
+    }
+    for i in 0u64..n {
+        let r = p_view.records[i]
+        let lp = xform_map_point(dc.v2w, r.point)
+        let _ = wr_point(points + i * 8u64, lp)
+        let _ = wr_u8(types + i, r.kind)
+    }
+    n.to_i32()
+}
+
+pub fn gdi_flatten_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let .Some(p) = s.paths.get_view(hdc) else { return no_path_err() }
+    if p.open { return no_path_err() }
+    let .Some(flat) = path_flattened(clone_path_data(p)) else { return 0i32 }
+    if !s.record_emf_attr(hdc, 65u32, []) { return 0i32 }
+    s.paths.insert(hdc, move flat)
+    1i32
+}
+
+pub fn gdi_path_to_region(mut s: Gdi32BState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(p) = s.paths.remove(hdc) else {
+        set_last_error(ERR_CAN_NOT_COMPLETE)
+        return 0u64
+    }
+    if p.open {
+        s.paths.insert(hdc, move p)
+        set_last_error(ERR_CAN_NOT_COMPLETE)
+        return 0u64
+    }
+    if p.records.is_empty() { return 0u64 }
+    let .Some(c) = path_contours(p) else { return 0u64 }
+    let hrgn = Gdi32BHost.create_region_from_contours(c.figures.view_of(), dc.poly_fill == 2i32)
+    if hrgn == 0u64 && get_last_error() == 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+    }
+    hrgn
+}
+
+pub fn gdi_select_clip_path(mut s: Gdi32BState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    if mode < 1i32 || mode > 5i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if dc_has_recorder(s, hdc) {
+        let .Some(p) = s.paths.remove(hdc) else { return no_path_err() }
+        if p.open {
+            s.paths.insert(hdc, move p)
+            return no_path_err()
+        }
+        let fields = [mode.cast_unsigned()]
+        if !s.record_emf_attr(hdc, 67u32, fields) { return 0i32 }
+        return 1i32
+    }
+    let hrgn = gdi_path_to_region(mut s, hdc)
+    if hrgn == 0u64 { return 0i32 }
+    let res = Gdi32BHost.ext_select_clip_rgn(hdc, hrgn, mode)
+    let _ = Gdi32BHost.delete_object(hrgn)
+    if res != RGN_ERROR { 1i32 } else { 0i32 }
+}
+
+priv fn draw_path_impl(mut s: Gdi32BState, hdc: u64, fill: bool, stroke: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if lookup_dc_snapshot(s, hdc).is_none() {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let .Some(p_view) = s.paths.get_view(hdc) else { return no_path_err() }
+    if p_view.open { return no_path_err() }
+    let p_copy = clone_path_data(p_view)
+    let .Some(c) = path_contours(p_copy) else { return 0i32 }
+    if dc_has_recorder(s, hdc) {
+        let (bl, bt, br, bb) = contours_bounds(c)
+        let kind = if !stroke { 62u32 } else if fill { 63u32 } else { 64u32 }
+        let fields = [bl.cast_unsigned(), bt.cast_unsigned(), br.cast_unsigned(), bb.cast_unsigned()]
+        if !s.record_emf_write(hdc, kind, fields, [], bl, bt, br, bb) { return 0i32 }
+    } else if !Gdi32BHost.render_path(hdc, c.figures.view_of(), c.closed.view_of(), fill, stroke) {
+        if get_last_error() == 0u32 { set_last_error(ERR_NOT_SUPPORTED) }
+        return 0i32
+    }
+    let _ = s.paths.remove(hdc)
+    1i32
+}
+
+pub fn gdi_fill_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    draw_path_impl(mut s, hdc, true, false)
+}
+
+pub fn gdi_stroke_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    draw_path_impl(mut s, hdc, false, true)
+}
+
+pub fn gdi_stroke_and_fill_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    draw_path_impl(mut s, hdc, true, true)
+}
+
+pub fn set_dc_current_pos(mut s: Gdi32BState, hdc: u64, x: i32, y: i32) needs { Gdi32BHost } {
+    if s.meta_dcs.remove(hdc) is .Some(mdc) {
+        let m = move mdc
+        m.cur_x = x
+        m.cur_y = y
+        s.meta_dcs.insert(hdc, move m)
+        return
+    }
+    let _ = Gdi32BHost.dc_set_current_pos(hdc, x, y)
+}
+
+pub fn gdi_poly_draw(mut s: Gdi32BState, hdc: u64, points: u64, types: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let n = count.to_u64()
+    if n > PATH_MAX_RECORDS / 2u64 || !guest_buf_ok(points, n * 8u64) || !guest_buf_ok(types, n) {
+        return 0i32
+    }
+    let records: Vec<PathRecord> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(pt) = rd_point(points + i * 8u64) else { return 0i32 }
+        let .Some(ty) = rd_u8(types + i) else { return 0i32 }
+        records.push(PathRecord { point: pt, kind: ty })
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let k = records[i].kind
+        if k == PT_MOVETO || k == PT_LINETO || k == 3u8 {
+            i += 1u64
+        } else if k == PT_BEZIERTO && i + 2u64 < n && records[i + 1u64].kind == PT_BEZIERTO && (records[i + 2u64].kind & (PT_CLOSEFIGURE ^ 0xFFu8)) == PT_BEZIERTO {
+            i += 3u64
+        } else {
+            return 0i32
+        }
+    }
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return 0i32 }
+    if n == 0u64 { return 1i32 }
+    let last = records[n - 1u64].point
+    let recording = dc_is_recording_path(s, hdc)
+    if dc_has_recorder(s, hdc) {
+        let (bl, bt, br, bb) = if recording {
+            (0i32, 0i32, -1i32, -1i32)
+        } else {
+            let start = if records[0u64].kind != PT_MOVETO {
+                dc.device_point(GdiPoint { x: dc.cur_x, y: dc.cur_y })
+            } else {
+                dc.device_point(records[0u64].point)
+            }
+            let ll = start.x
+            let rr = start.x
+            let tt = start.y
+            let bbb = start.y
+            for k in 0u64..n {
+                let dp = dc.device_point(records[k].point)
+                if dp.x < ll { ll = dp.x }
+                if dp.x > rr { rr = dp.x }
+                if dp.y < tt { tt = dp.y }
+                if dp.y > bbb { bbb = dp.y }
+            }
+            (ll, tt, rr, bbb)
+        }
+        let fields: Vec<u32> = Vec.with_capacity(5u64 + 2u64 * n)
+        let kinds: Vec<u8> = Vec.with_capacity(n)
+        fields.push(bl.cast_unsigned())
+        fields.push(bt.cast_unsigned())
+        fields.push(br.cast_unsigned())
+        fields.push(bb.cast_unsigned())
+        fields.push(count)
+        for k in 0u64..n {
+            fields.push(records[k].point.x.cast_unsigned())
+            fields.push(records[k].point.y.cast_unsigned())
+            kinds.push(records[k].kind)
+        }
+        if !s.record_emf_write(hdc, 56u32, fields.view_of(), kinds.view_of(), bl, bt, br, bb) {
+            return 0i32
+        }
+        if !recording {
+            set_dc_current_pos(mut s, hdc, last.x, last.y)
+            return 1i32
+        }
+    }
+    for k in 0u64..n {
+        records[k].point = dc.device_point(records[k].point)
+    }
+    if recording {
+        let .Some(p) = s.paths.remove(hdc) else { return 0i32 }
+        let cur = move p
+        let ok = path_apply_poly_draw(mut cur, records.view_of())
+        s.paths.insert(hdc, move cur)
+        if !ok { return 0i32 }
+        set_dc_current_pos(mut s, hdc, last.x, last.y)
+        return 1i32
+    }
+    let tmp = PathData.new(dc.device_point(GdiPoint { x: dc.cur_x, y: dc.cur_y }))
+    if !path_apply_poly_draw(mut tmp, records.view_of()) { return 0i32 }
+    let .Some(c) = path_contours(tmp) else { return 0i32 }
+    if !Gdi32BHost.render_path(hdc, c.figures.view_of(), c.closed.view_of(), false, true) {
+        return 0i32
+    }
+    set_dc_current_pos(mut s, hdc, last.x, last.y)
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// `WidenPath` (`path/stroke.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn collector_add(mut out: PathData, x: f64, y: f64, kind: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || std.f64.abs(x) >= 2147483647.0 || std.f64.abs(y) >= 2147483647.0 {
+        return false
+    }
+    if !path_reserve(out, 1u64) { return false }
+    out.records.push(PathRecord { point: GdiPoint { x: gdi_round(x), y: gdi_round(y) }, kind })
+    true
+}
+
+pub fn gdi_widen_path(mut s: Gdi32BState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let .Some(p_view) = s.paths.get_view(hdc) else { return no_path_err() }
+    if p_view.open { return no_path_err() }
+    let .Some(pen) = Gdi32BHost.dc_pen_info(hdc) else { return no_path_err() }
+    if pen.extended && !pen.geometric { return no_path_err() }
+    let .Some(c) = path_contours(clone_path_data(p_view)) else { return no_path_err() }
+    let total_pts: u64 = 0u64
+    let max_pts = PATH_MAX_RECORDS / 16u64
+    for i in 0u64..c.figures.len() {
+        let .Some(next) = checked_add64(total_pts, c.figures[i].len()) else { return no_path_err() }
+        if next > max_pts { return no_path_err() }
+        total_pts = next
+        for j in 0u64..c.figures[i].len() {
+            let pt = c.figures[i][j]
+            if i32_uabs(pt.x) > (1u32 << 26u32) || i32_uabs(pt.y) > (1u32 << 26u32) {
+                return no_path_err()
+            }
+        }
+    }
+    let width = if pen.width < 1i32 { 1i32 } else { pen.width }
+    if width > (1i32 << 20i32) { return no_path_err() }
+    let cap = match pen.style & 0x300u32 {
+        0x100u32 => 2i32
+        0x200u32 => 0i32
+        _ => 1i32
+    }
+    let join = match pen.style & 0x3000u32 {
+        0x1000u32 => 2i32
+        0x2000u32 => 0i32
+        _ => 1i32
+    }
+    let miter = if dc.miter_limit.to_f64() < 1.0 { 1.0 } else { dc.miter_limit.to_f64() }
+    let .Some(segs) = Gdi32BHost.stroke_expand_path(
+        c.figures.view_of(),
+        c.closed.view_of(),
+        width.to_f64().to_bits(),
+        cap,
+        join,
+        miter.to_bits(),
+    ) else { return no_path_err() }
+    let out = PathData.new(dc.device_point(GdiPoint { x: dc.cur_x, y: dc.cur_y }))
+    out.open = false
+    let prev_x = 0.0
+    let prev_y = 0.0
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        let x0 = std.f64.from_bits(seg.x0_bits)
+        let y0 = std.f64.from_bits(seg.y0_bits)
+        if seg.kind == 0i32 {
+            if !collector_add(mut out, x0, y0, PT_MOVETO) { return no_path_err() }
+            prev_x = x0
+            prev_y = y0
+        } else if seg.kind == 1i32 {
+            if !collector_add(mut out, x0, y0, PT_LINETO) { return no_path_err() }
+            prev_x = x0
+            prev_y = y0
+        } else if seg.kind == 2i32 {
+            let ex = std.f64.from_bits(seg.x1_bits)
+            let ey = std.f64.from_bits(seg.y1_bits)
+            let c1x = (prev_x + 2.0 * x0) / 3.0
+            let c1y = (prev_y + 2.0 * y0) / 3.0
+            let c2x = (ex + 2.0 * x0) / 3.0
+            let c2y = (ey + 2.0 * y0) / 3.0
+            if !collector_add(mut out, c1x, c1y, PT_BEZIERTO) { return no_path_err() }
+            if !collector_add(mut out, c2x, c2y, PT_BEZIERTO) { return no_path_err() }
+            if !collector_add(mut out, ex, ey, PT_BEZIERTO) { return no_path_err() }
+            prev_x = ex
+            prev_y = ey
+        } else if seg.kind == 3i32 {
+            let x1 = std.f64.from_bits(seg.x1_bits)
+            let y1 = std.f64.from_bits(seg.y1_bits)
+            let x2 = std.f64.from_bits(seg.x2_bits)
+            let y2 = std.f64.from_bits(seg.y2_bits)
+            if !collector_add(mut out, x0, y0, PT_BEZIERTO) { return no_path_err() }
+            if !collector_add(mut out, x1, y1, PT_BEZIERTO) { return no_path_err() }
+            if !collector_add(mut out, x2, y2, PT_BEZIERTO) { return no_path_err() }
+            prev_x = x2
+            prev_y = y2
+        } else if seg.kind == 4i32 {
+            if out.records.is_empty() { return no_path_err() }
+            if out.records[out.records.len() - 1u64].kind == PT_MOVETO {
+                let _ = (try out.records.pop()).is_ok()
+            } else {
+                path_close(mut out)
+            }
+        } else {
+            return no_path_err()
+        }
+    }
+    if !s.record_emf_attr(hdc, 66u32, []) { return 0i32 }
+    s.paths.insert(hdc, move out)
+    1i32
+}

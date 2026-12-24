@@ -1,0 +1,880 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Font family enumeration, glyph outlines and text path recording, and
+// bidirectional `GetCharacterPlacement` layout.
+// Ported from crates/win32-rt/src/misc/gdi32/font_extensions.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/{text.c,gdi32.rc,resource.h} and
+// dlls/win32u/{font,freetype,path}.c.
+// Copyright 1993 Alexandre Julliard, 1997 Alex Korobka,
+// 1997-1998 Martin Boehme, 1999, 2001 Huw D M Davies,
+// 2001, 2005, 2006 Dmitry Timoshkov, 2002-2003 Shachar Shemesh,
+// 2007 Maarten Lankhorst, 2010 CodeWeavers, Aric Stewart, 2011 Akihiro Sagawa.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdi32_b
+
+pub struct EnumFace {
+    pub family: str
+    pub full_name: str
+    pub style: str
+    pub unique_name: str
+    pub tm: TextMetricW
+    pub signature: [u32; 6]
+    pub metrics: [u32; 4]
+    pub kind: u32
+}
+
+pub struct EnumRecord {
+    pub kind: u32
+    /// 348-byte `ENUMLOGFONTEXW` (ANSI uses leading 188 bytes).
+    pub log: Vec<u8>
+    /// 100-byte `NEWTEXTMETRICEXW`.
+    pub metrics: Vec<u8>
+}
+
+pub fn font_script_name(index: u16) -> str {
+    match index {
+        0u16 => "Western"
+        1u16 => "Central European"
+        2u16 => "Cyrillic"
+        3u16 => "Greek"
+        4u16 => "Turkish"
+        5u16 => "Hebrew"
+        6u16 => "Arabic"
+        7u16 => "Baltic"
+        8u16 => "Vietnamese"
+        16u16 => "Thai"
+        17u16 => "Japanese"
+        18u16 => "CHINESE_GB2312"
+        19u16 => "Hangul"
+        20u16 => "CHINESE_BIG5"
+        21u16 => "Hangul(Johab)"
+        31u16 => "Symbol"
+        32u16 => "OEM/DOS"
+        33u16 => "Other"
+        _ => ""
+    }
+}
+
+pub fn write_fixed_font_name(mut out: Vec<u8>, off: u64, cap: u64, name: str, wide: bool) {
+    let used: u64 = 0u64
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(name)
+        let i: u64 = 0u64
+        while i < units.len() {
+            let paired = is_high_surrogate(units[i])
+                && i + 1u64 < units.len()
+                && is_low_surrogate(units[i + 1u64])
+            let step: u64 = if paired { 2u64 } else { 1u64 }
+            let bytes = step * 2u64
+            if used + bytes + 2u64 > cap { break }
+            for k in 0u64..step {
+                vec_put_u16_le(mut out, off + used, units[i + k])
+                used += 2u64
+            }
+            i += step
+        }
+    } else {
+        if cap == 0u64 { return }
+        let limit = cap - 1u64
+        let n = if name.len() < limit { name.len() } else { limit }
+        n = name.floor_char_boundary(n)
+        for i in 0u64..n {
+            out[off + i] = name.byte(i)
+        }
+    }
+}
+
+pub fn enum_face_build_record(f: EnumFace, charset: u8, script: u16, wide: bool) -> EnumRecord {
+    let log = vec_zeroed(348u64)
+    let metrics = vec_zeroed(100u64)
+    let tm = f.tm
+    tm.charset = charset
+    vec_put_i32_le(mut log, 0u64, tm.height)
+    vec_put_i32_le(mut log, 4u64, tm.ave_char_width)
+    vec_put_i32_le(mut log, 16u64, tm.weight)
+    log[20u64] = tm.italic
+    log[21u64] = tm.underlined
+    log[22u64] = tm.struck_out
+    log[23u64] = charset
+    log[24u64] = 3u8
+    log[25u64] = 2u8
+    log[26u64] = 1u8
+    log[27u64] = (tm.pitch_and_family & 0xF1u8) + 1u8
+    let (full, style, lang, end, ext) = if wide {
+        (92u64, 220u64, 284u64, 348u64, 60u64)
+    } else {
+        (60u64, 124u64, 156u64, 188u64, 56u64)
+    }
+    write_fixed_font_name(mut log, 28u64, full - 28u64, f.family, wide)
+    write_fixed_font_name(mut log, full, style - full, f.full_name, wide)
+    write_fixed_font_name(mut log, style, lang - style, f.style, wide)
+    write_fixed_font_name(mut log, lang, end - lang, font_script_name(script), wide)
+    write_text_metrics_at(mut metrics, 0u64, tm, wide)
+    for i in 0u64..4u64 {
+        vec_put_u32_le(mut metrics, ext + i * 4u64, f.metrics[i])
+    }
+    for i in 0u64..6u64 {
+        vec_put_u32_le(mut metrics, ext + (4u64 + i) * 4u64, f.signature[i])
+    }
+    EnumRecord { kind: f.kind, log: move log, metrics: move metrics }
+}
+
+priv fn read_bounded_font_name(addr: u64, count: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    let raw: Vec<u8> = []
+    for i in 0u64..count {
+        if wide {
+            let .Some(p) = checked_add64(addr, i * 2u64) else { return .None }
+            let .Some(u) = rd_u16(p) else { return .None }
+            if u == 0u16 { break }
+            units.push(u)
+        } else {
+            let .Some(p) = checked_add64(addr, i) else { return .None }
+            let .Some(b) = rd_u8(p) else { return .None }
+            if b == 0u8 { break }
+            raw.push(b)
+        }
+    }
+    if wide {
+        .Some(utf16_units_to_utf8_lossy(units.view_of()))
+    } else {
+        let w = utf8_lossy_to_utf16_units(raw.view_of())
+        .Some(utf16_units_to_utf8_lossy(w.view_of()))
+    }
+}
+
+priv struct EnumCandidate {
+    pub family_lower: str
+    pub regular: bool
+    pub seq: u64
+    pub host_face_id: u64
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn enum_fonts_impl(
+    mut s: Gdi32BState,
+    hdc: u64,
+    filter: u64,
+    callback: u64,
+    param: i64,
+    wide: bool,
+    extended: bool,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if callback == 0u64 || flags != 0u32 {
+        return font_bad_param()
+    }
+    let charset = DEFAULT_CHARSET
+    let family = ""
+    if filter != 0u64 {
+        let name_va = if extended {
+            let need: u64 = if wide { 92u64 } else { 60u64 }
+            if !span_ok(filter, need) { return font_bad_param() }
+            let .Some(cs) = rd_u8(filter + 23u64) else { return font_bad_param() }
+            charset = cs
+            filter + 28u64
+        } else {
+            filter
+        }
+        let .Some(val) = read_bounded_font_name(name_va, 31u64, wide) else {
+            return font_bad_param()
+        }
+        if !extended && val.is_empty() {
+            return 1i32
+        }
+        family = move val
+    }
+    let .Some(tm) = Gdi32BHost.get_text_metrics_w(hdc) else { return 0i32 }
+    let dpi = tm.digitized_aspect_x
+    let acp = Gdi32BHost.get_acp()
+    let ordered: Vec<CharsetEntry> = Vec.with_capacity(CHARSET_COUNT)
+    if acp != 874u32 && acp != 1255u32 && acp != 1256u32 {
+        for i in 0u64..CHARSET_COUNT {
+            if CHARSETS[i].code_page == acp { ordered.push(CHARSETS[i]) }
+        }
+        for i in 0u64..CHARSET_COUNT {
+            if CHARSETS[i].code_page != acp { ordered.push(CHARSETS[i]) }
+        }
+    } else {
+        for i in 0u64..CHARSET_COUNT { ordered.push(CHARSETS[i]) }
+    }
+    let .Some(sys_faces) = Gdi32BHost.font_enum_system_faces(ascii_to_lower(family)) else {
+        return 0i32
+    }
+    let req_lower = ascii_to_lower(family)
+    let candidates: Vec<EnumCandidate> = []
+    let seq: u64 = 0u64
+    let seen_paths: Set<str> = Set.new()
+    let oi = s.font_res_order.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let tok = s.font_res_order[oi]
+        if s.font_resources.get_view(tok) is .Some(res) {
+            if (res.flags & FR_NOT_ENUM) != 0u32 { continue }
+            let pl = ascii_to_lower(res.path)
+            if !seen_paths.insert(move pl) { continue }
+            for mi in 0u64..res.members.len() {
+                let mem = res.members[mi]
+                if !req_lower.is_empty() && !mem.names_lower.contains(req_lower) { continue }
+                if Gdi32BHost.font_open_resource_face(res.host_token, mi, 32.0f64.to_bits()) is .Some(fh) {
+                    let regular = !mem.italic && mem.weight == 400i32
+                    let fl = if !mem.names_lower.is_empty() { mem.names_lower[0u64].clone() } else { "" }
+                    candidates.push(EnumCandidate { family_lower: move fl, regular, seq, host_face_id: fh })
+                    seq += 1u64
+                }
+            }
+        }
+    }
+    for sf in move sys_faces {
+        candidates.push(EnumCandidate {
+            family_lower: move sf.family_lower
+            regular: sf.regular
+            seq
+            host_face_id: sf.host_face_id
+        })
+        seq += 1u64
+    }
+    candidates.sort_by { a, b =>
+        let c = cmp_str_asc(a.family_lower, b.family_lower)
+        if c != .Equal {
+            c
+        } else if a.regular != b.regular {
+            if a.regular { .Less } else { .Greater }
+        } else if a.seq < b.seq {
+            .Less
+        } else if a.seq > b.seq {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let .Some(scratch) = guest_vm_alloc_zero(mut s, 448u64) else {
+        for c in candidates { Gdi32BHost.font_close_face(c.host_face_id) }
+        return 0i32
+    }
+    let ret = 1i32
+    let stopped = false
+    let emitted_family = false
+    let prev_family = ""
+    let filter_tt = (s.font_enum_filter & FE_FILTER_TRUETYPE) != 0u32
+    let cs_target = charset.to_u32()
+    for ci in 0u64..candidates.len() {
+        let fh = candidates[ci].host_face_id
+        let fam = candidates[ci].family_lower
+        if stopped {
+            Gdi32BHost.font_close_face(fh)
+            continue
+        }
+        if ci == 0u64 || fam != prev_family {
+            emitted_family = false
+            prev_family = fam.clone()
+        }
+        if req_lower.is_empty() && emitted_family {
+            Gdi32BHost.font_close_face(fh)
+            continue
+        }
+        let ef_opt = font_enum_data_from_face(fh, dpi)
+        Gdi32BHost.font_close_face(fh)
+        let .Some(ef) = ef_opt else { continue }
+        if filter_tt && (ef.kind & 4u32) == 0u32 { continue }
+        let bits = ef.signature[4u64]
+        let recognized = false
+        for oi2 in 0u64..ordered.len() {
+            let ce = ordered[oi2]
+            if (bits & ce.csb_bit) == 0u32 { continue }
+            recognized = true
+            if cs_target == DEFAULT_CHARSET.to_u32() || cs_target == ce.charset.to_u32() {
+                let rec = enum_face_build_record(ef, ce.charset, std.u32.trailing_zeros(ce.csb_bit).to_u16(), wide)
+                let _ = wr_bytes(scratch.va, rec.log.view_of())
+                let _ = wr_bytes(scratch.va + 348u64, rec.metrics.view_of())
+                ret = (Gdi32BHost.call_guest5(callback, scratch.va, scratch.va + 348u64, rec.kind.to_u64(), param.cast_unsigned(), 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                if ret == 0i32 {
+                    stopped = true
+                    break
+                }
+            }
+        }
+        if !stopped && !recognized {
+            let (cs, sc) = if bits == 0u32 { (OEM_CHARSET, 32u16) } else { (DEFAULT_CHARSET, 33u16) }
+            if cs_target == DEFAULT_CHARSET.to_u32() || cs_target == cs.to_u32() {
+                let rec = enum_face_build_record(ef, cs, sc, wide)
+                let _ = wr_bytes(scratch.va, rec.log.view_of())
+                let _ = wr_bytes(scratch.va + 348u64, rec.metrics.view_of())
+                ret = (Gdi32BHost.call_guest5(callback, scratch.va, scratch.va + 348u64, rec.kind.to_u64(), param.cast_unsigned(), 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                if ret == 0i32 { stopped = true }
+            }
+        }
+        emitted_family = true
+    }
+    guest_vm_free(mut s, scratch.va)
+    ret
+}
+
+pub fn gdi_enum_font_families_ex_w(mut s: Gdi32BState, hdc: u64, logfont: u64, callback: u64, param: i64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    enum_fonts_impl(mut s, hdc, logfont, callback, param, true, true, flags)
+}
+
+pub fn gdi_enum_font_families_ex_a(mut s: Gdi32BState, hdc: u64, logfont: u64, callback: u64, param: i64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    enum_fonts_impl(mut s, hdc, logfont, callback, param, false, true, flags)
+}
+
+pub fn gdi_enum_font_families_w(mut s: Gdi32BState, hdc: u64, family: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    enum_fonts_impl(mut s, hdc, family, callback, param, true, false, 0u32)
+}
+
+pub fn gdi_enum_font_families_a(mut s: Gdi32BState, hdc: u64, family: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    enum_fonts_impl(mut s, hdc, family, callback, param, false, false, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Glyph outlines and text paths
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct GlyphMetrics {
+    pub width: u32 = 1u32
+    pub height: u32 = 1u32
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub cell_x: i16 = 0i16
+    pub cell_y: i16 = 0i16
+}
+
+priv fn glyph_metrics_new(bx: f64, by: f64, bw: f64, bh: f64, adv: f64, a: f64, b: f64, c: f64, d: f64) -> Option<GlyphMetrics> {
+    let left = std.f64.INFINITY
+    let right = std.f64.NEG_INFINITY
+    let bottom = std.f64.INFINITY
+    let top = std.f64.NEG_INFINITY
+    let xs = [bx, bx + bw]
+    let ys = [by, by + bh]
+    for xi in 0u64..2u64 {
+        for yi in 0u64..2u64 {
+            let u = a * xs[xi] + c * ys[yi]
+            let v = b * xs[xi] + d * ys[yi]
+            if !std.f64.is_finite(u) || !std.f64.is_finite(v) || std.f64.abs(u) > 2147483647.0 || std.f64.abs(v) > 2147483647.0 {
+                return .None
+            }
+            let fu = std.f64.floor(u)
+            let cu = std.f64.ceil(u)
+            let fv = std.f64.floor(v)
+            let cv = std.f64.ceil(v)
+            if fu < left { left = fu }
+            if cu > right { right = cu }
+            if fv < bottom { bottom = fv }
+            if cv > top { top = cv }
+        }
+    }
+    let cx = f64_round_i32(a * adv)
+    let cy = f64_round_i32(-b * adv)
+    if cx < -32768i32 || cx > 32767i32 || cy < -32768i32 || cy > 32767i32 { return .None }
+    let w = right - left
+    let h = top - bottom
+    .Some(GlyphMetrics {
+        width: std.f64.to_u32_sat(if w < 1.0 { 1.0 } else { w })
+        height: std.f64.to_u32_sat(if h < 1.0 { 1.0 } else { h })
+        left: std.f64.to_i32_sat(left)
+        top: std.f64.to_i32_sat(top)
+        cell_x: cx.to_i16()
+        cell_y: cy.to_i16()
+    })
+}
+
+priv fn wr_glyph_metrics(addr: u64, gm: GlyphMetrics) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 20u64) { return false }
+    let _ = wr_u32(addr, gm.width)
+    let _ = wr_u32(addr + 4u64, gm.height)
+    let _ = wr_i32(addr + 8u64, gm.left)
+    let _ = wr_i32(addr + 12u64, gm.top)
+    let _ = wr_i16(addr + 16u64, gm.cell_x)
+    let _ = wr_i16(addr + 18u64, gm.cell_y)
+    true
+}
+
+pub struct TextPathData {
+    pub points: Vec<GdiPoint>
+    pub types: Vec<u8>
+}
+
+priv struct GlyphPath {
+    pub points: Vec<GdiPoint>
+    pub types: Vec<u8>
+    pub cur_x: f64
+    pub cur_y: f64
+    pub start: Option<u64>
+}
+
+priv fn glyph_path_point(mut gp: GlyphPath, px: f64, py: f64, kind: u8) -> Result<(), u32> {
+    if gp.points.len() >= PATH_MAX_RECORDS {
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || px < -2147483648.0 || px > 2147483647.0 || py < -2147483648.0 || py > 2147483647.0 {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    gp.cur_x = px
+    gp.cur_y = py
+    gp.points.push(GdiPoint { x: gdi_round(px), y: gdi_round(py) })
+    gp.types.push(kind)
+    .Ok(())
+}
+
+priv fn glyph_path_close(mut gp: GlyphPath) {
+    if gp.start is .Some(st) {
+        gp.start = .None
+        if st + 1u64 == gp.points.len() {
+            let _ = (try gp.points.pop()).is_ok()
+            let _ = (try gp.types.pop()).is_ok()
+        } else if !gp.types.is_empty() {
+            let li = gp.types.len() - 1u64
+            gp.types[li] = gp.types[li] | PT_CLOSEFIGURE
+        }
+    }
+}
+
+priv fn glyph_path_push(mut gp: GlyphPath, seg: PathSeg) -> Result<(), u32> {
+    let x0 = std.f64.from_bits(seg.x0_bits)
+    let y0 = std.f64.from_bits(seg.y0_bits)
+    if seg.kind == 0i32 {
+        glyph_path_close(mut gp)
+        gp.start = .Some(gp.points.len())
+        return glyph_path_point(mut gp, x0, y0, PT_MOVETO)
+    }
+    if seg.kind == 4i32 {
+        glyph_path_close(mut gp)
+        return .Ok(())
+    }
+    if gp.start.is_none() { return .Err(ERR_NOT_SUPPORTED) }
+    if seg.kind == 1i32 {
+        return glyph_path_point(mut gp, x0, y0, PT_LINETO)
+    }
+    if seg.kind == 2i32 {
+        let ex = std.f64.from_bits(seg.x1_bits)
+        let ey = std.f64.from_bits(seg.y1_bits)
+        let c1x = (gp.cur_x + 2.0 * x0) / 3.0
+        let c1y = (gp.cur_y + 2.0 * y0) / 3.0
+        let c2x = (ex + 2.0 * x0) / 3.0
+        let c2y = (ey + 2.0 * y0) / 3.0
+        match glyph_path_point(mut gp, c1x, c1y, PT_BEZIERTO) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        match glyph_path_point(mut gp, c2x, c2y, PT_BEZIERTO) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        return glyph_path_point(mut gp, ex, ey, PT_BEZIERTO)
+    }
+    if seg.kind == 3i32 {
+        let x1 = std.f64.from_bits(seg.x1_bits)
+        let y1 = std.f64.from_bits(seg.y1_bits)
+        let x2 = std.f64.from_bits(seg.x2_bits)
+        let y2 = std.f64.from_bits(seg.y2_bits)
+        match glyph_path_point(mut gp, x0, y0, PT_BEZIERTO) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        match glyph_path_point(mut gp, x1, y1, PT_BEZIERTO) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        return glyph_path_point(mut gp, x2, y2, PT_BEZIERTO)
+    }
+    .Err(ERR_NOT_SUPPORTED)
+}
+
+priv fn glyph_transform(font: FontData, world: XForm, graphics: i32, m0: i32, m1: i32, m2: i32, m3: i32) -> (f64, f64, f64, f64) {
+    let a = m0.to_f64() / 65536.0
+    let b = m1.to_f64() / 65536.0
+    let c = m2.to_f64() / 65536.0
+    let d = m3.to_f64() / 65536.0
+    let angle = if graphics == GM_COMPATIBLE { font.escapement } else { font.orientation }
+    let rad = ((angle % 3600i32).to_f64() / 10.0) * std.f64.PI / 180.0
+    let (sv, cv) = std.f64.sin_cos(rad)
+    let sx = if graphics == GM_COMPATIBLE { std.f64.abs(world.m11.to_f64()) } else { world.m11.to_f64() }
+    let sy = if graphics == GM_COMPATIBLE { std.f64.abs(world.m22.to_f64()) } else { world.m22.to_f64() }
+    let u0 = sx * cv - world.m21.to_f64() * sv
+    let v0 = sy * sv - world.m12.to_f64() * cv
+    let xx = a * u0 + c * v0
+    let xy = b * u0 + d * v0
+    let u1 = sx * (-sv) - world.m21.to_f64() * cv
+    let v1 = sy * cv - world.m12.to_f64() * (-sv)
+    let yx = a * u1 + c * v1
+    let yy = b * u1 + d * v1
+    (xx, xy, yx, yy)
+}
+
+pub fn font_text_path(
+    dc: DcSnapshot,
+    font: FontData,
+    origin: GdiPoint,
+    positions: [GdiPoint],
+    units: [u16],
+    indexed: bool,
+    nx: f64,
+    ny: f64,
+) -> Result<TextPathData, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(face) = Gdi32BHost.font_open_face(font) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    let .Some(fi) = Gdi32BHost.font_face_info(face) else {
+        Gdi32BHost.font_close_face(face)
+        set_last_error(ERR_NOT_SUPPORTED)
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    let glyphs = if indexed {
+        let g: Vec<u16> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() { g.push(units[i]) }
+        move g
+    } else {
+        match Gdi32BHost.font_face_glyphs(face, units) {
+            .Some(g) => move g
+            .None => {
+                Gdi32BHost.font_close_face(face)
+                set_last_error(ERR_NOT_SUPPORTED)
+                return .Err(ERR_NOT_SUPPORTED)
+            }
+        }
+    }
+    let height = font_height(font)
+    let ascent = font_face_ascent_from_info(fi, height)
+    let offset = match dc.text_align & 24u32 {
+        8u32 => ascent - height
+        24u32 => 0i32
+        _ => ascent
+    }
+    let (xx, xy, yx, yy) = glyph_transform(font, dc.w2v, dc.graphics_mode, 65536i32, 0i32, 0i32, 65536i32)
+    if !std.f64.is_finite(xx) || !std.f64.is_finite(xy) || !std.f64.is_finite(yx) || !std.f64.is_finite(yy) {
+        Gdi32BHost.font_close_face(face)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let gp = GlyphPath { points: [], types: [], cur_x: 0.0, cur_y: 0.0, start: .None }
+    let i: u64 = 0u64
+    let err: u32 = 0u32
+    while i < units.len() {
+        let paired = !indexed && is_high_surrogate(units[i]) && i + 1u64 < units.len() && is_low_surrogate(units[i + 1u64])
+        let end = i + (if paired { 2u64 } else { 1u64 })
+        if dc.bk_mode == 2i32 {
+            let top = offset - ascent
+            let bottom = top + height
+            let pi = positions[i]
+            let pe = positions[end]
+            let c0 = dc.device_point(GdiPoint { x: std.i32.saturating_add(std.i32.saturating_add(origin.x, pi.x), gdi_round(nx * top.to_f64())), y: std.i32.saturating_add(std.i32.saturating_add(origin.y, pi.y), gdi_round(ny * top.to_f64())) })
+            let c1 = dc.device_point(GdiPoint { x: std.i32.saturating_add(std.i32.saturating_add(origin.x, pi.x), gdi_round(nx * bottom.to_f64())), y: std.i32.saturating_add(std.i32.saturating_add(origin.y, pi.y), gdi_round(ny * bottom.to_f64())) })
+            let c2 = dc.device_point(GdiPoint { x: std.i32.saturating_add(std.i32.saturating_add(origin.x, pe.x), gdi_round(nx * bottom.to_f64())), y: std.i32.saturating_add(std.i32.saturating_add(origin.y, pe.y), gdi_round(ny * bottom.to_f64())) })
+            let c3 = dc.device_point(GdiPoint { x: std.i32.saturating_add(std.i32.saturating_add(origin.x, pe.x), gdi_round(nx * top.to_f64())), y: std.i32.saturating_add(std.i32.saturating_add(origin.y, pe.y), gdi_round(ny * top.to_f64())) })
+            let corners = [c0, c1, c2, c3]
+            for ci in 0u64..4u64 {
+                let seg = PathSeg { kind: if ci == 0u64 { 0i32 } else { 1i32 }, x0_bits: corners[ci].x.to_f64().to_bits(), y0_bits: corners[ci].y.to_f64().to_bits() }
+                if glyph_path_push(mut gp, seg) is .Err(e) {
+                    err = e
+                    break
+                }
+            }
+            if err != 0u32 { break }
+            glyph_path_close(mut gp)
+        }
+        let g = glyphs[i]
+        if g.to_u32() >= fi.glyph_count {
+            err = ERR_INVALID_PARAMETER
+            break
+        }
+        let pi = positions[i]
+        let p = dc.device_point(GdiPoint {
+            x: std.i32.saturating_add(std.i32.saturating_add(origin.x, pi.x), gdi_round(nx * offset.to_f64()))
+            y: std.i32.saturating_add(std.i32.saturating_add(origin.y, pi.y), gdi_round(ny * offset.to_f64()))
+        })
+        let xf = Affine2D.from_f64(xx, -xy, yx, -yy, p.x.to_f64(), p.y.to_f64())
+        let segs_opt = Gdi32BHost.font_face_glyph_path(face, g, xf)
+        let has_segs = if segs_opt is .Some(sv) { !sv.is_empty() } else { false }
+        if has_segs {
+            if segs_opt is .Some(sv) {
+                for si in 0u64..sv.len() {
+                    if glyph_path_push(mut gp, sv[si]) is .Err(e) {
+                        err = e
+                        break
+                    }
+                }
+            }
+            if err != 0u32 { break }
+            glyph_path_close(mut gp)
+        } else {
+            let gq = [g]
+            if Gdi32BHost.font_face_metrics(face, gq) is .Some(ms) && !ms.is_empty() {
+                if std.f64.from_bits(ms[0u64].bw_bits) > 0.0 && std.f64.from_bits(ms[0u64].bh_bits) > 0.0 {
+                    err = ERR_NOT_SUPPORTED
+                    break
+                }
+            }
+        }
+        i = end
+    }
+    Gdi32BHost.font_close_face(face)
+    if err != 0u32 {
+        set_last_error(err)
+        return .Err(err)
+    }
+    .Ok(TextPathData { points: move gp.points, types: move gp.types })
+}
+
+priv struct Contours {
+    pub data: Vec<u8>
+    pub start: Option<u64>
+    pub cur_x: f64
+    pub cur_y: f64
+    pub bezier: bool
+}
+
+priv fn contours_point(mut c: Contours, px: f64, py: f64) -> bool {
+    let rx = std.f64.round(px * 65536.0)
+    let ry = std.f64.round(py * 65536.0)
+    if !std.f64.is_finite(rx) || !std.f64.is_finite(ry) || rx < -2147483648.0 || rx > 2147483647.0 || ry < -2147483648.0 || ry > 2147483647.0 {
+        return false
+    }
+    vec_push_i32_le(mut c.data, std.f64.to_i32_sat(rx))
+    vec_push_i32_le(mut c.data, std.f64.to_i32_sat(ry))
+    c.cur_x = px
+    c.cur_y = py
+    true
+}
+
+priv fn contours_close(mut c: Contours) -> bool {
+    if c.start is .Some(st) {
+        c.start = .None
+        let len = c.data.len() - st
+        if len > 0xFFFF_FFFFu64 { return false }
+        if len == 16u64 {
+            while c.data.len() > st { let _ = (try c.data.pop()).is_ok() }
+        } else {
+            vec_put_u32_le(mut c.data, st, len.to_u32())
+        }
+    }
+    true
+}
+
+priv fn contours_push(mut c: Contours, seg: PathSeg) -> bool {
+    let x0 = std.f64.from_bits(seg.x0_bits)
+    let y0 = std.f64.from_bits(seg.y0_bits)
+    if seg.kind == 0i32 {
+        if !contours_close(mut c) { return false }
+        c.start = .Some(c.data.len())
+        vec_push_u32_le(mut c.data, 0u32)
+        vec_push_u32_le(mut c.data, 24u32)
+        return contours_point(mut c, x0, y0)
+    }
+    if seg.kind == 4i32 {
+        return contours_close(mut c)
+    }
+    if c.start.is_none() { return false }
+    if seg.kind == 1i32 {
+        vec_push_u16_le(mut c.data, 1u16)
+        vec_push_u16_le(mut c.data, 1u16)
+        return contours_point(mut c, x0, y0)
+    }
+    if seg.kind == 2i32 {
+        let ex = std.f64.from_bits(seg.x1_bits)
+        let ey = std.f64.from_bits(seg.y1_bits)
+        if c.bezier {
+            let c1x = (c.cur_x + 2.0 * x0) / 3.0
+            let c1y = (c.cur_y + 2.0 * y0) / 3.0
+            let c2x = (ex + 2.0 * x0) / 3.0
+            let c2y = (ey + 2.0 * y0) / 3.0
+            vec_push_u16_le(mut c.data, 3u16)
+            vec_push_u16_le(mut c.data, 3u16)
+            return contours_point(mut c, c1x, c1y) && contours_point(mut c, c2x, c2y) && contours_point(mut c, ex, ey)
+        }
+        vec_push_u16_le(mut c.data, 2u16)
+        vec_push_u16_le(mut c.data, 2u16)
+        return contours_point(mut c, x0, y0) && contours_point(mut c, ex, ey)
+    }
+    if seg.kind == 3i32 {
+        let x1 = std.f64.from_bits(seg.x1_bits)
+        let y1 = std.f64.from_bits(seg.y1_bits)
+        let x2 = std.f64.from_bits(seg.x2_bits)
+        let y2 = std.f64.from_bits(seg.y2_bits)
+        vec_push_u16_le(mut c.data, 3u16)
+        vec_push_u16_le(mut c.data, 3u16)
+        return contours_point(mut c, x0, y0) && contours_point(mut c, x1, y1) && contours_point(mut c, x2, y2)
+    }
+    false
+}
+
+priv fn draw_glyph_bitmap(
+    face: u64,
+    glyph: u16,
+    xf: Affine2D,
+    gm: GlyphMetrics,
+    mode: u32,
+    out: u64,
+    size: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let w = gm.width.to_u64()
+    let h = gm.height.to_u64()
+    let mono = mode == 1u32
+    let pitch = if mono { ((w + 31u64) / 32u64) * 4u64 } else { ((w + 3u64) / 4u64) * 4u64 }
+    let .Some(needed_u64) = checked_mul64(h, pitch) else { return .None }
+    if needed_u64 > 0xFFFF_FFFFu64 { return .None }
+    let needed = needed_u64.to_u32()
+    if out == 0u64 || size == 0u32 { return .Some(needed) }
+    if size < needed || !span_ok(out, needed_u64) { return .None }
+    let gray_pitch = ((w + 3u64) / 4u64) * 4u64
+    let .Some(glen) = checked_mul64(h, gray_pitch) else { return .None }
+    if glen > 256u64 * 1024u64 * 1024u64 { return .None }
+    let tx = -(gm.left.to_f64())
+    let ty = h.to_f64() - gm.top.to_f64()
+    let .Some(mask) = Gdi32BHost.font_face_render_glyph_gray(face, glyph, xf, gm.width, gm.height, tx.to_bits(), ty.to_bits(), !mono) else {
+        return .None
+    }
+    if mask.len() != glen { return .None }
+    if mono {
+        let packed = vec_zeroed(needed_u64)
+        for y in 0u64..h {
+            for x in 0u64..w {
+                if mask[y * gray_pitch + x] >= 128u8 {
+                    let bi = y * pitch + x / 8u64
+                    packed[bi] = packed[bi] | (0x80u8 >> (x % 8u64).to_u8())
+                }
+            }
+        }
+        if !wr_bytes(out, packed.view_of()) { return .None }
+    } else {
+        let max_v: u16 = 1u16 << ((mode - 3u32) * 2u32).to_u16()
+        let scaled: Vec<u8> = Vec.with_capacity(glen)
+        for i in 0u64..glen {
+            scaled.push(((mask[i].to_u16() * max_v + 127u16) / 255u16).to_u8())
+        }
+        if !wr_bytes(out, scaled.view_of()) { return .None }
+    }
+    .Some(needed)
+}
+
+pub fn gdi_get_glyph_outline_w(
+    s: Gdi32BState,
+    hdc: u64,
+    code: u32,
+    format: u32,
+    metrics: u64,
+    size: u32,
+    buffer: u64,
+    matrix: u64,
+    ignore_rotation: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if !span_ok(matrix, 16u64) || !span_ok(metrics, 20u64) { return GDI_ERROR }
+    let .Some(lay) = selected_layout(s, hdc) else { return GDI_ERROR }
+    let font = move lay.font
+    if ignore_rotation {
+        font.escapement = 0i32
+        font.orientation = 0i32
+    }
+    let .Some(m0) = rd_i32(matrix) else { return GDI_ERROR }
+    let .Some(m1) = rd_i32(matrix + 4u64) else { return GDI_ERROR }
+    let .Some(m2) = rd_i32(matrix + 8u64) else { return GDI_ERROR }
+    let .Some(m3) = rd_i32(matrix + 12u64) else { return GDI_ERROR }
+    let (a, b, c, d) = glyph_transform(font, lay.dc.w2v, lay.dc.graphics_mode, m0, m1, m2, m3)
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(c) || !std.f64.is_finite(d) {
+        return GDI_ERROR
+    }
+    let .Some(face) = Gdi32BHost.font_open_face(font) else { return GDI_ERROR }
+    let res = glyph_outline_face(face, (code & 0xFFFFu32).to_u16(), format, a, b, c, d, metrics, size, buffer)
+    Gdi32BHost.font_close_face(face)
+    res
+}
+
+priv fn glyph_outline_face(
+    face: u64,
+    code: u16,
+    format: u32,
+    a: f64, b: f64, c: f64, d: f64,
+    metrics: u64,
+    size: u32,
+    buffer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    let .Some(fi) = Gdi32BHost.font_face_info(face) else { return GDI_ERROR }
+    let glyph: u16 = if (format & 0x80u32) != 0u32 {
+        code
+    } else {
+        let cq = [code]
+        let .Some(gs) = Gdi32BHost.font_face_glyphs(face, cq) else { return GDI_ERROR }
+        if gs.is_empty() { return GDI_ERROR }
+        gs[0u64]
+    }
+    if glyph.to_u32() >= fi.glyph_count { return GDI_ERROR }
+    let mode = format & (0xFFFF_FFFFu32 ^ 0x180u32)
+    if mode > 6u32 { return GDI_ERROR }
+    let gq = [glyph]
+    let .Some(ms) = Gdi32BHost.font_face_metrics(face, gq) else { return GDI_ERROR }
+    if ms.is_empty() { return GDI_ERROR }
+    let m = ms[0u64]
+    let bx = std.f64.from_bits(m.bx_bits)
+    let by = std.f64.from_bits(m.by_bits)
+    let bw = std.f64.from_bits(m.bw_bits)
+    let bh = std.f64.from_bits(m.bh_bits)
+    let adv = std.f64.from_bits(m.adv_x_bits)
+    let .Some(gm) = glyph_metrics_new(bx, by, bw, bh, adv, a, b, c, d) else { return GDI_ERROR }
+    if mode == 0u32 {
+        let _ = wr_glyph_metrics(metrics, gm)
+        return 1u32
+    }
+    let xf = Affine2D.from_f64(a, b, c, d, 0.0, 0.0)
+    let segs_opt = Gdi32BHost.font_face_glyph_path(face, glyph, xf)
+    let empty = if segs_opt is .Some(sv) { sv.is_empty() } else { true }
+    if empty {
+        if (bw > 0.0 && bh > 0.0) || (buffer != 0u64 && size != 0u32) {
+            return GDI_ERROR
+        }
+        let _ = wr_glyph_metrics(metrics, gm)
+        return 0u32
+    }
+    let .Some(segs) = segs_opt else { return GDI_ERROR }
+    if mode == 2u32 || mode == 3u32 {
+        let ct = Contours { data: [], start: .None, cur_x: 0.0, cur_y: 0.0, bezier: mode == 3u32 }
+        for si in 0u64..segs.len() {
+            if !contours_push(mut ct, segs[si]) { return GDI_ERROR }
+        }
+        if !contours_close(mut ct) || ct.data.len() > 0xFFFF_FFFFu64 { return GDI_ERROR }
+        let n = ct.data.len().to_u32()
+        if buffer != 0u64 && size != 0u32 {
+            if n == 0u32 || n > size || !span_ok(buffer, ct.data.len()) { return GDI_ERROR }
+            if !wr_bytes(buffer, ct.data.view_of()) { return GDI_ERROR }
+        }
+        let _ = wr_glyph_metrics(metrics, gm)
+        return n
+    }
+    let .Some(n) = draw_glyph_bitmap(face, glyph, xf, gm, mode, buffer, size) else { return GDI_ERROR }
+    let _ = wr_glyph_metrics(metrics, gm)
+    n
+}
+
+pub fn gdi_get_glyph_outline_a(
+    s: Gdi32BState,
+    hdc: u64,
+    code_in: u32,
+    format: u32,
+    metrics: u64,
+    size: u32,
+    buffer: u64,
+    matrix: u64,
+    ignore_rotation: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+    if matrix == 0u64 { return GDI_ERROR }
+    let code = if (format & 0x80u32) == 0u32 {
+        let cp = gdi_get_code_page(s, hdc)
+        let lead = Gdi32BHost.is_dbcs_lead_byte(cp, ((code_in >> 8u32) & 0xFFu32).to_u8())
+        let c = code_in & (if lead { 0xFFFFu32 } else { 0xFFu32 })
+        let .Some(chars) = font_ansi_range(cp, c, c) else { return GDI_ERROR }
+        chars[0u64].to_u32()
+    } else {
+        code_in
+    }
+    gdi_get_glyph_outline_w(s, hdc, code, format, metrics, size, buffer, matrix, ignore_rotation)
+}
