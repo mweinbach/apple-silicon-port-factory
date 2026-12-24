@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/opencl.rs and
+// crates/win32-rt/src/misc/opencl/{extended,cpu_fallback/commands}.rs.
+// OpenCL 1.2 constants and ABI follow the Khronos OpenCL 1.2 specification (Apache-2.0).
+
+/// OpenCL 1.2 constants, owned CPU fallback runtime state (`ClCpuState`), and
+/// shared validation / info-serialization helpers for `opencl.dll`.
+///
+/// All opaque OpenCL handles use dense `u32` identifiers (top byte `0x00`);
+/// zero top-byte tag constants are defined.
+namespace win32_vulkan_compute_ext
+
+// ---------------------------------------------------------------------------
+// OpenCL 1.2 status codes
+// ---------------------------------------------------------------------------
+
+pub const CL_SUCCESS: i32 = 0
+pub const CL_DEVICE_NOT_FOUND: i32 = -1
+pub const CL_COMPILER_NOT_AVAILABLE: i32 = -3
+pub const CL_OUT_OF_HOST_MEMORY: i32 = -6
+pub const CL_PROFILING_INFO_NOT_AVAILABLE: i32 = -7
+pub const CL_MEM_COPY_OVERLAP: i32 = -8
+pub const CL_BUILD_PROGRAM_FAILURE: i32 = -11
+pub const CL_MISALIGNED_SUB_BUFFER_OFFSET: i32 = -13
+pub const CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST: i32 = -14
+pub const CL_LINKER_NOT_AVAILABLE: i32 = -16
+pub const CL_INVALID_VALUE: i32 = -30
+pub const CL_INVALID_DEVICE_TYPE: i32 = -31
+pub const CL_INVALID_PLATFORM: i32 = -32
+pub const CL_INVALID_DEVICE: i32 = -33
+pub const CL_INVALID_CONTEXT: i32 = -34
+pub const CL_INVALID_QUEUE_PROPERTIES: i32 = -35
+pub const CL_INVALID_COMMAND_QUEUE: i32 = -36
+pub const CL_INVALID_HOST_PTR: i32 = -37
+pub const CL_INVALID_MEM_OBJECT: i32 = -38
+pub const CL_INVALID_IMAGE_FORMAT_DESCRIPTOR: i32 = -39
+pub const CL_INVALID_SAMPLER: i32 = -41
+pub const CL_INVALID_BINARY: i32 = -42
+pub const CL_INVALID_PROGRAM: i32 = -44
+pub const CL_INVALID_PROGRAM_EXECUTABLE: i32 = -45
+pub const CL_INVALID_KERNEL_NAME: i32 = -46
+pub const CL_INVALID_KERNEL: i32 = -48
+pub const CL_INVALID_EVENT_WAIT_LIST: i32 = -57
+pub const CL_INVALID_EVENT: i32 = -58
+pub const CL_INVALID_OPERATION: i32 = -59
+pub const CL_INVALID_GL_OBJECT: i32 = -60
+pub const CL_INVALID_BUFFER_SIZE: i32 = -61
+pub const CL_INVALID_MIP_LEVEL: i32 = -62
+pub const CL_INVALID_PROPERTY: i32 = -64
+pub const CL_INVALID_IMAGE_DESCRIPTOR: i32 = -65
+
+pub const CL_FALSE: u32 = 0
+pub const CL_TRUE: u32 = 1
+
+// Dense `u32`-range opaque CPU platform and root device IDs (top byte `0x00`).
+pub const CL_CPU_PLATFORM_ID: u64 = 0x10
+pub const CL_CPU_DEVICE_ID: u64 = 0x20
+priv const CL_FIRST_OBJECT_ID: u32 = 0x100
+
+// cl_platform_info
+pub const CL_PLATFORM_PROFILE: u32 = 0x0900
+pub const CL_PLATFORM_VERSION: u32 = 0x0901
+pub const CL_PLATFORM_NAME: u32 = 0x0902
+pub const CL_PLATFORM_VENDOR: u32 = 0x0903
+pub const CL_PLATFORM_EXTENSIONS: u32 = 0x0904
+
+// cl_device_type
+pub const CL_DEVICE_TYPE_DEFAULT: u64 = 1u64 << 0
+pub const CL_DEVICE_TYPE_CPU: u64 = 1u64 << 1
+pub const CL_DEVICE_TYPE_GPU: u64 = 1u64 << 2
+pub const CL_DEVICE_TYPE_ACCELERATOR: u64 = 1u64 << 3
+pub const CL_DEVICE_TYPE_CUSTOM: u64 = 1u64 << 4
+pub const CL_DEVICE_TYPE_ALL: u64 = 0xFFFF_FFFF
+
+// cl_device_info
+pub const CL_DEVICE_TYPE: u32 = 0x1000
+pub const CL_DEVICE_VENDOR_ID: u32 = 0x1001
+pub const CL_DEVICE_MAX_COMPUTE_UNITS: u32 = 0x1002
+pub const CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS: u32 = 0x1003
+pub const CL_DEVICE_MAX_WORK_GROUP_SIZE: u32 = 0x1004
+pub const CL_DEVICE_MAX_WORK_ITEM_SIZES: u32 = 0x1005
+pub const CL_DEVICE_PREFERRED_VECTOR_WIDTH_CHAR: u32 = 0x1006
+pub const CL_DEVICE_PREFERRED_VECTOR_WIDTH_SHORT: u32 = 0x1007
+pub const CL_DEVICE_PREFERRED_VECTOR_WIDTH_INT: u32 = 0x1008
+pub const CL_DEVICE_PREFERRED_VECTOR_WIDTH_LONG: u32 = 0x1009
+pub const CL_DEVICE_PREFERRED_VECTOR_WIDTH_FLOAT: u32 = 0x100A
+pub const CL_DEVICE_PREFERRED_VECTOR_WIDTH_DOUBLE: u32 = 0x100B
+pub const CL_DEVICE_MAX_CLOCK_FREQUENCY: u32 = 0x100C
+pub const CL_DEVICE_ADDRESS_BITS: u32 = 0x100D
+pub const CL_DEVICE_MAX_READ_IMAGE_ARGS: u32 = 0x100E
+pub const CL_DEVICE_MAX_WRITE_IMAGE_ARGS: u32 = 0x100F
+pub const CL_DEVICE_MAX_MEM_ALLOC_SIZE: u32 = 0x1010
+pub const CL_DEVICE_IMAGE2D_MAX_WIDTH: u32 = 0x1011
+pub const CL_DEVICE_IMAGE2D_MAX_HEIGHT: u32 = 0x1012
+pub const CL_DEVICE_IMAGE3D_MAX_WIDTH: u32 = 0x1013
+pub const CL_DEVICE_IMAGE3D_MAX_HEIGHT: u32 = 0x1014
+pub const CL_DEVICE_IMAGE3D_MAX_DEPTH: u32 = 0x1015
+pub const CL_DEVICE_IMAGE_SUPPORT: u32 = 0x1016
+pub const CL_DEVICE_MAX_PARAMETER_SIZE: u32 = 0x1017
+pub const CL_DEVICE_MAX_SAMPLERS: u32 = 0x1018
+pub const CL_DEVICE_MEM_BASE_ADDR_ALIGN: u32 = 0x1019
+pub const CL_DEVICE_MIN_DATA_TYPE_ALIGN_SIZE: u32 = 0x101A
+pub const CL_DEVICE_SINGLE_FP_CONFIG: u32 = 0x101B
+pub const CL_DEVICE_GLOBAL_MEM_CACHE_TYPE: u32 = 0x101C
+pub const CL_DEVICE_GLOBAL_MEM_CACHELINE_SIZE: u32 = 0x101D
+pub const CL_DEVICE_GLOBAL_MEM_CACHE_SIZE: u32 = 0x101E
+pub const CL_DEVICE_GLOBAL_MEM_SIZE: u32 = 0x101F
+pub const CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE: u32 = 0x1020
+pub const CL_DEVICE_MAX_CONSTANT_ARGS: u32 = 0x1021
+pub const CL_DEVICE_LOCAL_MEM_TYPE: u32 = 0x1022
+pub const CL_DEVICE_LOCAL_MEM_SIZE: u32 = 0x1023
+pub const CL_DEVICE_ERROR_CORRECTION_SUPPORT: u32 = 0x1024
+pub const CL_DEVICE_PROFILING_TIMER_RESOLUTION: u32 = 0x1025
+pub const CL_DEVICE_ENDIAN_LITTLE: u32 = 0x1026
+pub const CL_DEVICE_AVAILABLE: u32 = 0x1027
+pub const CL_DEVICE_COMPILER_AVAILABLE: u32 = 0x1028
+pub const CL_DEVICE_EXECUTION_CAPABILITIES: u32 = 0x1029
+pub const CL_DEVICE_QUEUE_PROPERTIES: u32 = 0x102A
+pub const CL_DEVICE_NAME: u32 = 0x102B
+pub const CL_DEVICE_VENDOR: u32 = 0x102C
+pub const CL_DRIVER_VERSION: u32 = 0x102D
+pub const CL_DEVICE_PROFILE: u32 = 0x102E
+pub const CL_DEVICE_VERSION: u32 = 0x102F
+pub const CL_DEVICE_EXTENSIONS: u32 = 0x1030
+pub const CL_DEVICE_PLATFORM: u32 = 0x1031
+pub const CL_DEVICE_DOUBLE_FP_CONFIG: u32 = 0x1032
+pub const CL_DEVICE_PREFERRED_VECTOR_WIDTH_HALF: u32 = 0x1034
+pub const CL_DEVICE_HOST_UNIFIED_MEMORY: u32 = 0x1035
+pub const CL_DEVICE_NATIVE_VECTOR_WIDTH_CHAR: u32 = 0x1036
+pub const CL_DEVICE_NATIVE_VECTOR_WIDTH_SHORT: u32 = 0x1037
+pub const CL_DEVICE_NATIVE_VECTOR_WIDTH_INT: u32 = 0x1038
+pub const CL_DEVICE_NATIVE_VECTOR_WIDTH_LONG: u32 = 0x1039
+pub const CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT: u32 = 0x103A
+pub const CL_DEVICE_NATIVE_VECTOR_WIDTH_DOUBLE: u32 = 0x103B
+pub const CL_DEVICE_NATIVE_VECTOR_WIDTH_HALF: u32 = 0x103C
+pub const CL_DEVICE_OPENCL_C_VERSION: u32 = 0x103D
+pub const CL_DEVICE_LINKER_AVAILABLE: u32 = 0x103E
+pub const CL_DEVICE_BUILT_IN_KERNELS: u32 = 0x103F
+pub const CL_DEVICE_IMAGE_MAX_BUFFER_SIZE: u32 = 0x1040
+pub const CL_DEVICE_IMAGE_MAX_ARRAY_SIZE: u32 = 0x1041
+pub const CL_DEVICE_PARENT_DEVICE: u32 = 0x1042
+pub const CL_DEVICE_PARTITION_MAX_SUB_DEVICES: u32 = 0x1043
+pub const CL_DEVICE_PARTITION_PROPERTIES: u32 = 0x1044
+pub const CL_DEVICE_PARTITION_AFFINITY_DOMAIN: u32 = 0x1045
+pub const CL_DEVICE_PARTITION_TYPE: u32 = 0x1046
+pub const CL_DEVICE_REFERENCE_COUNT: u32 = 0x1047
+pub const CL_DEVICE_PREFERRED_INTEROP_USER_SYNC: u32 = 0x1048
+pub const CL_DEVICE_PRINTF_BUFFER_SIZE: u32 = 0x1049
+
+priv const CL_FP_CONFIG_DEFAULT: u64 = 0x3Fu64
+priv const CL_READ_WRITE_CACHE: u32 = 0x2
+priv const CL_GLOBAL_MEM_TYPE: u32 = 0x2
+priv const CL_EXEC_NATIVE_KERNEL: u64 = 1u64 << 1
+pub const CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE: u64 = 1u64 << 0
+pub const CL_QUEUE_PROFILING_ENABLE: u64 = 1u64 << 1
+
+// cl_context_properties
+pub const CL_CONTEXT_PLATFORM: u64 = 0x1084
+pub const CL_CONTEXT_INTEROP_USER_SYNC: u64 = 0x1085
+
+// cl_mem_flags
+pub const CL_MEM_READ_WRITE: u64 = 1u64 << 0
+pub const CL_MEM_WRITE_ONLY: u64 = 1u64 << 1
+pub const CL_MEM_READ_ONLY: u64 = 1u64 << 2
+pub const CL_MEM_USE_HOST_PTR: u64 = 1u64 << 3
+pub const CL_MEM_ALLOC_HOST_PTR: u64 = 1u64 << 4
+pub const CL_MEM_COPY_HOST_PTR: u64 = 1u64 << 5
+pub const CL_MEM_HOST_WRITE_ONLY: u64 = 1u64 << 7
+pub const CL_MEM_HOST_READ_ONLY: u64 = 1u64 << 8
+pub const CL_MEM_HOST_NO_ACCESS: u64 = 1u64 << 9
+
+priv const CL_MEM_RW_MASK: u64 = CL_MEM_READ_WRITE | CL_MEM_WRITE_ONLY | CL_MEM_READ_ONLY
+priv const CL_MEM_STORAGE_MASK: u64 = CL_MEM_USE_HOST_PTR | CL_MEM_ALLOC_HOST_PTR | CL_MEM_COPY_HOST_PTR
+priv const CL_MEM_HOST_MASK: u64 = CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_NO_ACCESS
+priv const CL_MEM_ALL_MASK: u64 = CL_MEM_RW_MASK | CL_MEM_STORAGE_MASK | CL_MEM_HOST_MASK
+
+pub const CL_MAP_READ: u64 = 1u64 << 0
+pub const CL_MAP_WRITE: u64 = 1u64 << 1
+pub const CL_MAP_WRITE_INVALIDATE_REGION: u64 = 1u64 << 2
+
+pub const CL_BUFFER_CREATE_TYPE_REGION: u32 = 0x1220
+priv const CL_SUB_BUFFER_ALIGN: u64 = 128
+
+// cl_program_build_info & status
+pub const CL_PROGRAM_BUILD_STATUS: u32 = 0x1181
+pub const CL_PROGRAM_BUILD_OPTIONS: u32 = 0x1182
+pub const CL_PROGRAM_BUILD_LOG: u32 = 0x1183
+pub const CL_PROGRAM_BINARY_TYPE: u32 = 0x1184
+pub const CL_PROGRAM_BINARY_TYPE_NONE: u32 = 0x0
+pub const CL_BUILD_SUCCESS: i32 = 0
+pub const CL_BUILD_NONE: i32 = -1
+pub const CL_BUILD_ERROR: i32 = -2
+
+// cl_command_type
+priv const CL_CMD_NATIVE_KERNEL: u32 = 0x11F2
+priv const CL_CMD_READ_BUFFER: u32 = 0x11F3
+priv const CL_CMD_WRITE_BUFFER: u32 = 0x11F4
+priv const CL_CMD_COPY_BUFFER: u32 = 0x11F5
+priv const CL_CMD_MAP_BUFFER: u32 = 0x11FB
+priv const CL_CMD_UNMAP_MEM_OBJECT: u32 = 0x11FD
+priv const CL_CMD_MARKER: u32 = 0x11FE
+priv const CL_CMD_READ_BUFFER_RECT: u32 = 0x1201
+priv const CL_CMD_WRITE_BUFFER_RECT: u32 = 0x1202
+priv const CL_CMD_COPY_BUFFER_RECT: u32 = 0x1203
+priv const CL_CMD_USER: u32 = 0x1204
+priv const CL_CMD_BARRIER: u32 = 0x1205
+priv const CL_CMD_MIGRATE_MEM_OBJECTS: u32 = 0x1206
+priv const CL_CMD_FILL_BUFFER: u32 = 0x1207
+
+// command execution status
+pub const CL_COMPLETE: i32 = 0
+pub const CL_RUNNING: i32 = 1
+pub const CL_SUBMITTED: i32 = 2
+pub const CL_QUEUED: i32 = 3
+
+priv const CL_PLATFORM_NAME_STR: str = "PortFactory CPU OpenCL 1.2"
+priv const CL_PLATFORM_VENDOR_STR: str = "PortFactory"
+priv const CL_PLATFORM_VERSION_STR: str = "OpenCL 1.2 PortFactory"
+priv const CL_PLATFORM_PROFILE_STR: str = "FULL_PROFILE"
+priv const CL_DEVICE_VERSION_STR: str = "OpenCL 1.2 CPU"
+priv const CL_DEVICE_OPENCL_C_VERSION_STR: str = "OpenCL C 1.2 "
+priv const CL_DRIVER_VERSION_STR: str = "1.2"
+priv const CL_BUILD_UNSUPPORTED_LOG: str = "PortFactory CPU OpenCL 1.2 does not provide an OpenCL C compiler on this target; kernel compilation is unsupported.\n"
+
+priv const CL_MAX_ARRAY_LEN: u32 = 1u32 << 20
+priv const CL_MAX_SOURCE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const CL_IMAGE_DESC_SIZE: u64 = 72
+priv const CL_IMAGE_FORMAT_SIZE: u64 = 8
+priv const CL_I64_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// CPU fallback runtime types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ClObjKind {
+    Context
+    Device
+    Queue
+    Mem
+    Image
+    Program
+    Kernel
+    Event
+    Profile
+    Sampler
+}
+
+priv fn cl_kind_error(kind: ClObjKind) -> i32 {
+    match kind {
+        .Context => CL_INVALID_CONTEXT
+        .Device => CL_INVALID_DEVICE
+        .Queue => CL_INVALID_COMMAND_QUEUE
+        .Mem | .Image => CL_INVALID_MEM_OBJECT
+        .Program => CL_INVALID_PROGRAM
+        .Kernel => CL_INVALID_KERNEL
+        .Event | .Profile => CL_INVALID_EVENT
+        .Sampler => CL_INVALID_SAMPLER
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ClCallback {
+    target: u64
+    data: u64
+    trigger: i32
+}
+
+priv struct ClContext {
+    properties: Vec<u64>
+    ref_count: u32
+}
+
+priv struct ClEvent {
+    ref_count: u32
+    context: u64
+    queue: u64
+    command_type: u32
+    status: i32
+    has_times: bool
+    t_queued: u64
+    t_submit: u64
+    t_start: u64
+    t_end: u64
+    callbacks: Vec<ClCallback>
+}
+
+priv struct ClBuffer {
+    flags: u64
+    parent: u64
+    offset: u64
+    size: u64
+    ref_count: u32
+    context: u64
+    data_va: u64
+    alloc_len: u64
+    maps: Vec<u64>
+    destructors: Vec<ClCallback>
+}
+
+priv struct ClProgram {
+    ref_count: u32
+    context: u64
+    source: Vec<u8>
+    build_status: i32
+    build_options: str
+    build_log: str
+}
+
+priv enum ClWork {
+    Noop
+    Fill { dst_va: u64, size: u64, pattern: Vec<u8> }
+    CopyRect {
+        src_base: u64
+        src_start: u64
+        src_row: u64
+        src_slice: u64
+        dst_base: u64
+        dst_start: u64
+        dst_row: u64
+        dst_slice: u64
+        width: u64
+        height: u64
+        depth: u64
+    }
+    NativeKernel { proc_va: u64, args_va: u64, args_alloc_len: u64 }
+}
+
+priv struct ClPending {
+    event: u64
+    dependencies: Vec<u64>
+    buffers: Vec<u64>
+    work: ClWork
+}
+
+priv struct ClQueue {
+    properties: u64
+    running: bool
+    head_seq: u64
+    tail_seq: u64
+    pending: Map<u64, ClPending>
+    ref_count: u32
+    context: u64
+}
+
+priv struct ClCpuState {
+    next_id: u32
+    origin_init: bool
+    origin_ticks: u64
+    fallback_ns: u64
+    contexts: Map<u64, ClContext>
+    queues: Map<u64, ClQueue>
+    buffers: Map<u64, ClBuffer>
+    programs: Map<u64, ClProgram>
+    events: Map<u64, ClEvent>
+}
+
+priv fn cl_cpu_state_new() -> ClCpuState {
+    ClCpuState {
+        next_id: CL_FIRST_OBJECT_ID
+        origin_init: false
+        origin_ticks: 0u64
+        fallback_ns: 1u64
+        contexts: Map.new()
+        queues: Map.new()
+        buffers: Map.new()
+        programs: Map.new()
+        events: Map.new()
+    }
+}
+
+priv fn cl_free_work(work: ClWork) needs { port_guest_mem.GuestMemSys } {
+    match work {
+        .NativeKernel { args_va, args_alloc_len, .. } => {
+            free_rw_pages(args_va, args_alloc_len)
+        }
+        _ => {}
+    }
+}
+
+priv fn cl_cpu_state_destroy(mut cl: ClCpuState) needs { port_guest_mem.GuestMemSys } {
+    for q in cl.queues.values_view() {
+        for p in q.pending.values_view() {
+            match p.work {
+                .NativeKernel { args_va, args_alloc_len, .. } => {
+                    free_rw_pages(args_va, args_alloc_len)
+                }
+                _ => {}
+            }
+        }
+    }
+    for b in cl.buffers.values_view() {
+        if b.parent == 0u64 && b.alloc_len != 0u64 {
+            free_rw_pages(b.data_va, b.alloc_len)
+        }
+    }
+    cl.contexts = Map.new()
+    cl.queues = Map.new()
+    cl.buffers = Map.new()
+    cl.programs = Map.new()
+    cl.events = Map.new()
+    cl.next_id = CL_FIRST_OBJECT_ID
+}
+
+priv fn cl_id_in_use(cl: ClCpuState, h: u64) -> bool {
+    h == 0u64
+        || h == CL_CPU_PLATFORM_ID
+        || h == CL_CPU_DEVICE_ID
+        || cl.contexts.contains(h)
+        || cl.queues.contains(h)
+        || cl.buffers.contains(h)
+        || cl.programs.contains(h)
+        || cl.events.contains(h)
+}
+
+priv fn cl_alloc_handle(mut cl: ClCpuState) -> Option<u64> {
+    let start = if cl.next_id < CL_FIRST_OBJECT_ID { CL_FIRST_OBJECT_ID } else { cl.next_id }
+    let cur = start
+    loop {
+        let h = cur.to_u64()
+        if !cl_id_in_use(cl, h) {
+            cl.next_id = if cur == std.u32.MAX { CL_FIRST_OBJECT_ID } else { cur + 1u32 }
+            return .Some(h)
+        }
+        cur = if cur == std.u32.MAX { CL_FIRST_OBJECT_ID } else { cur + 1u32 }
+        if cur == start {
+            return .None
+        }
+    }
+}
+
+priv fn cl_now_ns(mut cl: ClCpuState) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let host_ns = VulkanComputeExtHost.monotonic_ns()
+    if host_ns != 0u64 {
+        return host_ns
+    }
+    let frq = port_guest_mem.cntfrq()
+    if frq != 0u64 {
+        let ticks = port_guest_mem.cntvct_ordered()
+        if !cl.origin_init {
+            cl.origin_init = true
+            cl.origin_ticks = ticks
+        }
+        let delta = if ticks >= cl.origin_ticks { ticks - cl.origin_ticks } else { 0u64 }
+        let secs = delta / frq
+        let rem = delta % frq
+        let ns_rem = match checked_mul(rem, 1_000_000_000u64) {
+            .Some(v) => v / frq
+            .None => 0u64
+        }
+        let ns_sec = checked_mul(secs, 1_000_000_000u64) ?? std.u64.MAX
+        let out = checked_add(ns_sec, ns_rem) ?? std.u64.MAX
+        if out >= cl.fallback_ns {
+            cl.fallback_ns = out + 1u64
+            return out
+        }
+    }
+    let out = cl.fallback_ns
+    if cl.fallback_ns < std.u64.MAX {
+        cl.fallback_ns += 1u64
+    }
+    out
+}
+
+priv fn cl_max_alloc(cfg: VulkanComputeExtConfig) -> u64 needs { VulkanComputeExtHost } {
+    let q = effective_mem_bytes(cfg) / 4u64
+    let floor = 256u64 * 1024u64 * 1024u64
+    if q < floor { floor } else { q }
+}
+
+// ---------------------------------------------------------------------------
+// Shared OpenCL validation and info-serialization helpers
+// ---------------------------------------------------------------------------
+
+priv fn cl_fail_ptr(err_va: u64, code: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_opt_i32(err_va, code)
+    0u64
+}
+
+priv fn cl_readable(addr: u64, count: u64, elem_size: u64) -> bool needs { VulkanComputeExtHost } {
+    if addr == 0u64 {
+        return false
+    }
+    let .Some(bytes) = checked_mul(count, elem_size) else { return false }
+    if bytes > CL_I64_MAX_U64 {
+        return false
+    }
+    VulkanComputeExtHost.is_accessible(addr, bytes, false)
+}
+
+priv fn cl_writable(addr: u64, count: u64, elem_size: u64) -> bool needs { VulkanComputeExtHost } {
+    if addr == 0u64 {
+        return false
+    }
+    let .Some(bytes) = checked_mul(count, elem_size) else { return false }
+    if bytes > CL_I64_MAX_U64 {
+        return false
+    }
+    VulkanComputeExtHost.is_accessible(addr, bytes, true)
+}
+
+priv fn cl_write_info_bytes(
+    data: [u8],
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if param_va != 0u64 {
+        if param_size < data.len() {
+            return CL_INVALID_VALUE
+        }
+        wr_bytes(param_va, data)
+    }
+    wr_opt_u64(size_ret_va, data.len())
+    CL_SUCCESS
+}
+
+priv fn cl_write_info_cstr(
+    text: str,
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let need = raw.len() + 1u64
+    if param_va != 0u64 {
+        if param_size < need {
+            return CL_INVALID_VALUE
+        }
+        wr_bytes(param_va, raw.view_of())
+        wr_u8(param_va + raw.len(), 0u8)
+    }
+    wr_opt_u64(size_ret_va, need)
+    CL_SUCCESS
+}
+
+priv fn cl_write_info_u32(
+    val: u32,
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if param_va != 0u64 {
+        if param_size < 4u64 {
+            return CL_INVALID_VALUE
+        }
+        wr_u32(param_va, val)
+    }
+    wr_opt_u64(size_ret_va, 4u64)
+    CL_SUCCESS
+}
+
+priv fn cl_write_info_i32(
+    val: i32,
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cl_write_info_u32(val.cast_unsigned(), param_size, param_va, size_ret_va)
+}
+
+priv fn cl_write_info_u64(
+    val: u64,
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if param_va != 0u64 {
+        if param_size < 8u64 {
+            return CL_INVALID_VALUE
+        }
+        wr_u64(param_va, val)
+    }
+    wr_opt_u64(size_ret_va, 8u64)
+    CL_SUCCESS
+}
+
+priv fn cl_read_u64_array(
+    ptr: u64,
+    n: u32,
+    invalid: i32,
+) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if n == 0u32 && ptr == 0u64 {
+        return .Ok([])
+    }
+    if n == 0u32 || n > CL_MAX_ARRAY_LEN || !cl_readable(ptr, n.to_u64(), 8u64) {
+        return .Err(invalid)
+    }
+    let out: Vec<u64> = Vec.with_capacity(n.to_u64())
+    for i in 0u64..n.to_u64() {
+        out.push(rd_u64(ptr + i * 8u64))
+    }
+    .Ok(move out)
+}
+
+priv fn cl_read_handles(
+    n: u32,
+    ptr: u64,
+    invalid: i32,
+) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let list = match cl_read_u64_array(ptr, n, invalid) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..list.len() {
+        if list[i] == 0u64 {
+            return .Err(invalid)
+        }
+    }
+    .Ok(move list)
+}
+
+priv fn cl_read_triple(
+    ptr: u64,
+) -> Result<[u64; 3], i32> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if !cl_readable(ptr, 3u64, 8u64) {
+        return .Err(CL_INVALID_VALUE)
+    }
+    .Ok([rd_u64(ptr), rd_u64(ptr + 8u64), rd_u64(ptr + 16u64)])
+}
+
+priv fn cl_read_context_properties(
+    props_va: u64,
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys } {
+    if props_va == 0u64 {
+        return .None
+    }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < 128u64 {
+        let .Some(kva) = checked_elem_va(props_va, i, 8u64) else { break }
+        let key = rd_u64(kva)
+        out.push(key)
+        if key == 0u64 {
+            return .Some(move out)
+        }
+        let .Some(vva) = checked_elem_va(props_va, i + 1u64, 8u64) else { break }
+        out.push(rd_u64(vva))
+        i += 2u64
+    }
+    if out.is_empty() || out[out.len() - 1u64] != 0u64 {
+        out.push(0u64)
+    }
+    .Some(move out)
+}
+
+priv fn cl_validate_device_type(device_type: u64) -> Result<bool, i32> {
+    let valid_mask = CL_DEVICE_TYPE_DEFAULT
+        | CL_DEVICE_TYPE_CPU
+        | CL_DEVICE_TYPE_GPU
+        | CL_DEVICE_TYPE_ACCELERATOR
+        | CL_DEVICE_TYPE_CUSTOM
+    if device_type == 0u64
+        || (device_type != CL_DEVICE_TYPE_ALL && (device_type & (std.u64.MAX ^ valid_mask)) != 0u64)
+    {
+        return .Err(CL_INVALID_DEVICE_TYPE)
+    }
+    let matches = device_type == CL_DEVICE_TYPE_ALL
+        || (device_type & (CL_DEVICE_TYPE_CPU | CL_DEVICE_TYPE_DEFAULT)) != 0u64
+    .Ok(matches)
+}
+
+priv fn cl_host_access_ok(flags: u64, read: bool, write: bool) -> bool {
+    if (flags & CL_MEM_HOST_NO_ACCESS) != 0u64 {
+        return false
+    }
+    if read && (flags & CL_MEM_HOST_WRITE_ONLY) != 0u64 {
+        return false
+    }
+    if write && (flags & CL_MEM_HOST_READ_ONLY) != 0u64 {
+        return false
+    }
+    true
+}
+
+priv fn cl_valid_notification(target: u64, data: u64) -> bool needs { VulkanComputeExtHost } {
+    if target == 0u64 {
+        data == 0u64
+    } else {
+        VulkanComputeExtHost.is_callable(target)
+    }
+}
+
+priv fn cl_is_pow2(v: u64) -> bool {
+    v != 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+priv fn cl_exists(cl: ClCpuState, kind: ClObjKind, handle: u64) -> bool {
+    match kind {
+        .Context => cl.contexts.contains(handle)
+        .Queue => cl.queues.contains(handle)
+        .Event | .Profile => cl.events.contains(handle)
+        .Mem => cl.buffers.contains(handle)
+        .Program => cl.programs.contains(handle)
+        .Device => handle == CL_CPU_DEVICE_ID
+        _ => false
+    }
+}

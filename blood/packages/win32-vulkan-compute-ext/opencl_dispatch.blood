@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/opencl/extended/{images,objects}.rs.
+// OpenCL 1.2 ABI follows the Khronos OpenCL 1.2 specification (Apache-2.0).
+
+/// OpenCL 1.2 image/sampler/GL-interop validation paths, extension lookup,
+/// native-forwarding arity table, and the 98-arm `opencl.dll` dispatcher.
+namespace win32_vulkan_compute_ext
+
+// ---------------------------------------------------------------------------
+// Images, samplers, GL interop, and extension lookup
+// ---------------------------------------------------------------------------
+
+priv fn cl_image_queue_err(cl: ClCpuState, queue: u64) -> i32 {
+    if cl_exists(cl, .Queue, queue) { CL_INVALID_MEM_OBJECT } else { CL_INVALID_COMMAND_QUEUE }
+}
+
+priv fn cl_get_supported_image_formats(
+    cl: ClCpuState,
+    ctx: u64,
+    flags: u64,
+    kind: u32,
+    n: u32,
+    formats_va: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 { return CL_INVALID_CONTEXT }
+    if (n == 0u32 && formats_va != 0u64)
+        || (formats_va == 0u64 && count_va == 0u64)
+        || kind < 0x10F1u32 || kind > 0x10F6u32
+    {
+        return CL_INVALID_VALUE
+    }
+    if !cl_exists(cl, .Context, ctx) { return CL_INVALID_CONTEXT }
+    if (flags & (std.u64.MAX ^ 0x3BFu64)) != 0u64
+        || popcount_u64(flags & 7u64) > 1u32
+        || popcount_u64(flags & 0x380u64) > 1u32
+        || ((flags & 8u64) != 0u64 && (flags & 0x30u64) != 0u64)
+    {
+        return CL_INVALID_VALUE
+    }
+    wr_opt_u32(count_va, 0u32)
+    CL_SUCCESS
+}
+
+priv fn cl_create_image(
+    cl: ClCpuState,
+    ctx: u64,
+    format_va: u64,
+    desc_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
+    if !cl_readable(format_va, 1u64, CL_IMAGE_FORMAT_SIZE) {
+        return cl_fail_ptr(err_va, CL_INVALID_IMAGE_FORMAT_DESCRIPTOR)
+    }
+    if !cl_readable(desc_va, 1u64, CL_IMAGE_DESC_SIZE) {
+        return cl_fail_ptr(err_va, CL_INVALID_IMAGE_DESCRIPTOR)
+    }
+    let kind = rd_u32(desc_va)
+    if kind < 0x10F1u32 || kind > 0x10F6u32 {
+        return cl_fail_ptr(err_va, CL_INVALID_IMAGE_DESCRIPTOR)
+    }
+    let code = if cl_exists(cl, .Context, ctx) { CL_INVALID_OPERATION } else { CL_INVALID_CONTEXT }
+    cl_fail_ptr(err_va, code)
+}
+
+priv fn cl_create_image_legacy(
+    cl: ClCpuState,
+    ctx: u64,
+    format_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
+    if !cl_readable(format_va, 1u64, CL_IMAGE_FORMAT_SIZE) {
+        return cl_fail_ptr(err_va, CL_INVALID_IMAGE_FORMAT_DESCRIPTOR)
+    }
+    let code = if cl_exists(cl, .Context, ctx) { CL_INVALID_OPERATION } else { CL_INVALID_CONTEXT }
+    cl_fail_ptr(err_va, code)
+}
+
+priv fn cl_create_sampler(
+    cl: ClCpuState,
+    ctx: u64,
+    normalized: u32,
+    address: u32,
+    filter: u32,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
+    if normalized > 1u32
+        || address < 0x1130u32 || address > 0x1134u32
+        || (filter != 0x1140u32 && filter != 0x1141u32)
+        || (normalized == 0u32 && (address == 0x1133u32 || address == 0x1134u32))
+    {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let code = if cl_exists(cl, .Context, ctx) { CL_INVALID_OPERATION } else { CL_INVALID_CONTEXT }
+    cl_fail_ptr(err_va, code)
+}
+
+priv fn cl_gl_unshared(
+    ctx: u64,
+    flags: u64,
+    name: u32,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
+    if (flags & (std.u64.MAX ^ 7u64)) != 0u64 || popcount_u64(flags) > 1u32 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    if name == 0u32 { return cl_fail_ptr(err_va, CL_INVALID_GL_OBJECT) }
+    cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+}
+
+priv fn cl_gl_texture(
+    ctx: u64,
+    flags: u64,
+    target: u32,
+    level: i32,
+    name: u32,
+    err_va: u64,
+    dim: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
+    let is_cube = target >= 0x8515u32 && target <= 0x851Au32
+    let allowed = match dim {
+        2u32 => target == 0x0DE1u32 || target == 0x84F5u32 || is_cube
+        3u32 => target == 0x806Fu32
+        _ => target == 0x0DE0u32 || target == 0x0DE1u32 || target == 0x806Fu32
+            || target == 0x84F5u32 || is_cube || target == 0x8C18u32
+            || target == 0x8C1Au32 || target == 0x8C2Au32
+    }
+    if !allowed { return cl_fail_ptr(err_va, CL_INVALID_VALUE) }
+    if level < 0i32 || ((target == 0x84F5u32 || target == 0x8C2Au32) && level != 0i32) {
+        return cl_fail_ptr(err_va, CL_INVALID_MIP_LEVEL)
+    }
+    cl_gl_unshared(ctx, flags, name, err_va)
+}
+
+priv fn cl_gl_transfer(
+    mut cl: ClCpuState,
+    queue: u64,
+    count: u32,
+    mems_va: u64,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
+    if count == 0u32 && mems_va == 0u64 {
+        return cl_marker(mut cl, queue, false, n, wait_va, out_va)
+    }
+    let objects = match cl_read_handles(count, mems_va, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if cl_read_handles(n, wait_va, CL_INVALID_EVENT_WAIT_LIST) is .Err(e) {
+        return e
+    }
+    let .Some(q) = cl.queues.get_view(queue) else { return CL_INVALID_COMMAND_QUEUE }
+    let ctx = q.context
+    for i in 0u64..objects.len() {
+        let .Some(b) = cl.buffers.get_view(objects[i]) else { return CL_INVALID_MEM_OBJECT }
+        if b.context != ctx { return CL_INVALID_CONTEXT }
+    }
+    CL_INVALID_GL_OBJECT
+}
+
+priv fn cl_get_ext_fn_addr(
+    base: u64,
+    stride: u64,
+    platform: u64,
+    require_platform: bool,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if (require_platform && platform == 0u64) || name_va == 0u64 {
+        return 0u64
+    }
+    let .Some(name) = read_cstr_strict(name_va) else { return 0u64 }
+    if name != "clSetMemObjectDestructorAPPLE" {
+        return 0u64
+    }
+    if VulkanComputeExtHost.cl_native_available()
+        && VulkanComputeExtHost.cl_has_apple_destructor_ext(platform)
+    {
+        // Slot 93 in sorted `OPENCL_EXPORT_NAMES` is `clSetMemObjectDestructorCallback`.
+        let slot = OPENCL_SLOT_BASE.to_u64() + 93u64
+        return checked_elem_va(base, slot, stride) ?? 0u64
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher for local OpenCL slots `0..98` (sorted `OPENCL_EXPORT_NAMES`)
+// ---------------------------------------------------------------------------
+
+priv fn cl_arg_count(local_id: u32) -> u64 {
+    match local_id {
+        95u32 => 0u64
+        24u32 | 50u32 | 51u32 | 58u32 | 74u32 | 75u32 | 76u32 | 77u32 | 78u32 | 79u32
+        | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 89u32
+        | 96u32 => 1u64
+        22u32 | 35u32 | 59u32 | 94u32 | 97u32 => 2u64
+        14u32 | 46u32 | 60u32 | 67u32 | 93u32 => 3u64
+        3u32 | 6u32 | 7u32 | 15u32 | 36u32 | 25u32 | 90u32 | 91u32 | 92u32 => 4u64
+        2u32 | 5u32 | 17u32 | 18u32 | 19u32 | 20u32 | 21u32 | 44u32 | 52u32
+        | 53u32 | 54u32 | 55u32 | 56u32 | 57u32 | 61u32 | 62u32 | 64u32 | 66u32 | 68u32 | 70u32
+        | 71u32 => 5u64
+        0u32 | 4u32 | 8u32 | 9u32 | 10u32 | 11u32 | 23u32 | 43u32 | 45u32 | 63u32 | 65u32
+        | 69u32 | 72u32 => 6u64
+        16u32 | 37u32 => 7u64
+        12u32 | 32u32 => 8u64
+        1u32 | 26u32 | 28u32 | 29u32 | 30u32 | 31u32 | 38u32 | 40u32 | 47u32 | 73u32 => 9u64
+        13u32 | 33u32 | 39u32 => 10u64
+        42u32 | 49u32 => 11u64
+        34u32 => 12u64
+        27u32 => 13u64
+        41u32 | 48u32 => 14u64
+        _ => 0u64
+    }
+}
+
+priv fn cl_pack_args(a: Win64Args, count: u64) -> ClCallArgs needs { port_guest_mem.GuestMemSys } {
+    let buf: [u64; 14] = [0u64; 14]
+    for i in 0u64..count {
+        buf[i] = a.arg(i)
+    }
+    ClCallArgs { a: buf }
+}
+
+priv fn dispatch_opencl(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    local_id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if VulkanComputeExtHost.cl_native_available()
+        && local_id != 58u32
+        && local_id != 59u32
+        && local_id.to_u64() < OPENCL_EXPORT_COUNT
+    {
+        let name = OPENCL_EXPORT_NAMES[local_id.to_u64()]
+        let packed = cl_pack_args(a, cl_arg_count(local_id))
+        if VulkanComputeExtHost.cl_native_dispatch(name, packed) is .Some(rax) {
+            return rax
+        }
+    }
+    match local_id {
+        0u32 => ret_i32(cl_build_program(mut state.cl, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        1u32 => ret_i32(cl_compile_program(state.cl, a.rcx, a.u32(1u64), a.r8, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))
+        2u32 => cl_create_buffer(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+        3u32 => cl_create_command_queue(mut state.cl, a.rcx, a.rdx, a.r8, a.r9)
+        4u32 => cl_create_context(mut state.cl, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64))
+        5u32 => cl_create_context_from_type(mut state.cl, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+        6u32 => cl_gl_unshared(a.rcx, a.rdx, a.u32(2u64), a.r9)
+        7u32 => cl_gl_unshared(a.rcx, a.rdx, a.u32(2u64), a.r9)
+        8u32 => cl_gl_texture(a.rcx, a.rdx, a.u32(2u64), a.i32(3u64), a.u32(4u64), a.arg(5u64), 0u32)
+        9u32 => cl_gl_texture(a.rcx, a.rdx, a.u32(2u64), a.i32(3u64), a.u32(4u64), a.arg(5u64), 2u32)
+        10u32 => cl_gl_texture(a.rcx, a.rdx, a.u32(2u64), a.i32(3u64), a.u32(4u64), a.arg(5u64), 3u32)
+        11u32 => cl_create_image(state.cl, a.rcx, a.r8, a.r9, a.arg(5u64))
+        12u32 => cl_create_image_legacy(state.cl, a.rcx, a.r8, a.arg(7u64))
+        13u32 => cl_create_image_legacy(state.cl, a.rcx, a.r8, a.arg(9u64))
+        14u32 => cl_create_kernel(state.cl, a.rcx, a.rdx, a.r8)
+        15u32 => ret_i32(cl_create_kernels_in_program(state.cl, a.rcx))
+        16u32 => cl_create_program_with_binary(state.cl, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))
+        17u32 => cl_create_program_with_builtin_kernels(state.cl, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))
+        18u32 => cl_create_program_with_source(mut state.cl, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))
+        19u32 => cl_create_sampler(state.cl, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64))
+        20u32 => cl_create_sub_buffer(mut state.cl, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))
+        21u32 => ret_i32(cl_create_sub_devices(a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))
+        22u32 => cl_create_user_event(mut state.cl, a.rcx, a.rdx)
+        23u32 => ret_i32(cl_gl_transfer(mut state.cl, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64)))
+        24u32 => {
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else { ret_i32(cl_marker(mut state.cl, a.rcx, true, 0u32, 0u64, 0u64)) }
+        }
+        25u32 => {
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else { ret_i32(cl_marker(mut state.cl, a.rcx, true, a.u32(1u64), a.r8, a.r9)) }
+        }
+        26u32 => { // clEnqueueCopyBuffer
+            if a.rdx == 0u64 || a.r8 == 0u64 {
+                ret_i32(CL_INVALID_MEM_OBJECT)
+            } else {
+                ret_i32(cl_enqueue_rect(
+                    mut state.cl, a.rcx, a.rdx, a.r8, 0u64, false,
+                    [a.r9, 0u64, 0u64], [a.arg(4u64), 0u64, 0u64], [a.arg(5u64), 1u64, 1u64],
+                    0u64, 0u64, 0u64, 0u64, CL_CMD_COPY_BUFFER, a.u32(6u64), a.arg(7u64), a.arg(8u64),
+                ))
+            }
+        }
+        27u32 => ret_i32(cl_enqueue_buffer_rect_entry(
+            mut state.cl, a.rcx, a.rdx, a.r8, 0u64, 0u32, a.r9, a.arg(4u64), a.arg(5u64),
+            a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+            CL_CMD_COPY_BUFFER_RECT, a.u32(10u64), a.arg(11u64), a.arg(12u64),
+        ))
+        28u32 => { // clEnqueueCopyBufferToImage
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 || a.r8 == 0u64 { ret_i32(CL_INVALID_MEM_OBJECT) }
+            else if cl_read_triple(a.arg(4u64)).is_err() || cl_read_triple(a.arg(5u64)).is_err() { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(cl_image_queue_err(state.cl, a.rcx)) }
+        }
+        29u32 => { // clEnqueueCopyImage
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 || a.r8 == 0u64 { ret_i32(CL_INVALID_MEM_OBJECT) }
+            else if cl_read_triple(a.r9).is_err() || cl_read_triple(a.arg(4u64)).is_err() || cl_read_triple(a.arg(5u64)).is_err() { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(cl_image_queue_err(state.cl, a.rcx)) }
+        }
+        30u32 => { // clEnqueueCopyImageToBuffer
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 || a.r8 == 0u64 { ret_i32(CL_INVALID_MEM_OBJECT) }
+            else if cl_read_triple(a.r9).is_err() || cl_read_triple(a.arg(4u64)).is_err() { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(cl_image_queue_err(state.cl, a.rcx)) }
+        }
+        31u32 => ret_i32(cl_enqueue_fill_buffer(mut state.cl, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64)))
+        32u32 => { // clEnqueueFillImage
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 { ret_i32(CL_INVALID_MEM_OBJECT) }
+            else if !cl_readable(a.r8, 16u64, 1u64) || cl_read_triple(a.r9).is_err() || cl_read_triple(a.arg(4u64)).is_err() { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(cl_image_queue_err(state.cl, a.rcx)) }
+        }
+        33u32 => cl_enqueue_map_buffer(mut state.cl, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64))
+        34u32 => { // clEnqueueMapImage
+            let err_va = a.arg(11u64)
+            if a.rcx == 0u64 { cl_fail_ptr(err_va, CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 { cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT) }
+            else if a.arg(6u64) == 0u64 || cl_read_triple(a.arg(4u64)).is_err() || cl_read_triple(a.arg(5u64)).is_err() { cl_fail_ptr(err_va, CL_INVALID_VALUE) }
+            else { cl_fail_ptr(err_va, cl_image_queue_err(state.cl, a.rcx)) }
+        }
+        35u32 => { // clEnqueueMarker
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(cl_marker(mut state.cl, a.rcx, false, 0u32, 0u64, a.rdx)) }
+        }
+        36u32 => { // clEnqueueMarkerWithWaitList
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else { ret_i32(cl_marker(mut state.cl, a.rcx, false, a.u32(1u64), a.r8, a.r9)) }
+        }
+        37u32 => ret_i32(cl_enqueue_migrate_mem_objects(mut state.cl, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64)))
+        38u32 => { // clEnqueueNDRangeKernel
+            ret_i32(if cl_exists(state.cl, .Queue, a.rcx) { CL_INVALID_KERNEL } else { CL_INVALID_COMMAND_QUEUE })
+        }
+        39u32 => ret_i32(cl_enqueue_native_kernel(mut state.cl, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64), a.arg(9u64)))
+        40u32 => { // clEnqueueReadBuffer
+            if a.rdx == 0u64 {
+                ret_i32(CL_INVALID_MEM_OBJECT)
+            } else {
+                ret_i32(cl_enqueue_rect(
+                    mut state.cl, a.rcx, a.rdx, 0u64, a.arg(5u64), a.u32(2u64) != 0u32,
+                    [a.r9, 0u64, 0u64], [0u64, 0u64, 0u64], [a.arg(4u64), 1u64, 1u64],
+                    0u64, 0u64, 0u64, 0u64, CL_CMD_READ_BUFFER, a.u32(6u64), a.arg(7u64), a.arg(8u64),
+                ))
+            }
+        }
+        41u32 => ret_i32(cl_enqueue_buffer_rect_entry(
+            mut state.cl, a.rcx, a.rdx, 0u64, a.arg(10u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+            a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+            CL_CMD_READ_BUFFER_RECT, a.u32(11u64), a.arg(12u64), a.arg(13u64),
+        ))
+        42u32 => { // clEnqueueReadImage
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 { ret_i32(CL_INVALID_MEM_OBJECT) }
+            else if a.arg(7u64) == 0u64 || cl_read_triple(a.r9).is_err() || cl_read_triple(a.arg(4u64)).is_err() { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(cl_image_queue_err(state.cl, a.rcx)) }
+        }
+        43u32 => ret_i32(cl_gl_transfer(mut state.cl, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64)))
+        44u32 => { // clEnqueueTask
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 { ret_i32(CL_INVALID_KERNEL) }
+            else { ret_i32(if cl_exists(state.cl, .Queue, a.rcx) { CL_INVALID_KERNEL } else { CL_INVALID_COMMAND_QUEUE }) }
+        }
+        45u32 => ret_i32(cl_enqueue_unmap_mem_object(mut state.cl, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64)))
+        46u32 => { // clEnqueueWaitForEvents
+            if a.rcx == 0u64 {
+                ret_i32(CL_INVALID_COMMAND_QUEUE)
+            } else if a.u32(1u64) == 0u32 || a.r8 == 0u64 {
+                ret_i32(CL_INVALID_VALUE)
+            } else {
+                let rc = cl_marker(mut state.cl, a.rcx, true, a.u32(1u64), a.r8, 0u64)
+                ret_i32(if rc == CL_INVALID_EVENT_WAIT_LIST { CL_INVALID_EVENT } else { rc })
+            }
+        }
+        47u32 => { // clEnqueueWriteBuffer
+            if a.rdx == 0u64 {
+                ret_i32(CL_INVALID_MEM_OBJECT)
+            } else {
+                ret_i32(cl_enqueue_rect(
+                    mut state.cl, a.rcx, 0u64, a.rdx, a.arg(5u64), a.u32(2u64) != 0u32,
+                    [0u64, 0u64, 0u64], [a.r9, 0u64, 0u64], [a.arg(4u64), 1u64, 1u64],
+                    0u64, 0u64, 0u64, 0u64, CL_CMD_WRITE_BUFFER, a.u32(6u64), a.arg(7u64), a.arg(8u64),
+                ))
+            }
+        }
+        48u32 => ret_i32(cl_enqueue_buffer_rect_entry( // clEnqueueWriteBufferRect (host is src, buf is dst)
+            mut state.cl, a.rcx, 0u64, a.rdx, a.arg(10u64), a.u32(2u64), a.arg(4u64), a.r9, a.arg(5u64),
+            a.arg(8u64), a.arg(9u64), a.arg(6u64), a.arg(7u64),
+            CL_CMD_WRITE_BUFFER_RECT, a.u32(11u64), a.arg(12u64), a.arg(13u64),
+        ))
+        49u32 => { // clEnqueueWriteImage
+            if a.rcx == 0u64 { ret_i32(CL_INVALID_COMMAND_QUEUE) }
+            else if a.rdx == 0u64 { ret_i32(CL_INVALID_MEM_OBJECT) }
+            else if a.arg(7u64) == 0u64 || cl_read_triple(a.r9).is_err() || cl_read_triple(a.arg(4u64)).is_err() { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(cl_image_queue_err(state.cl, a.rcx)) }
+        }
+        50u32 => ret_i32(cl_finish(mut state.cl, a.rcx))
+        51u32 => ret_i32(if cl_exists(state.cl, .Queue, a.rcx) { CL_SUCCESS } else { CL_INVALID_COMMAND_QUEUE })
+        52u32 => ret_i32(cl_get_object_info(state.cl, .Queue, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        53u32 => ret_i32(cl_get_object_info(state.cl, .Context, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        54u32 => ret_i32(cl_get_device_ids(a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))
+        55u32 => ret_i32(cl_get_device_info(state.config, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        56u32 => ret_i32(cl_get_object_info(state.cl, .Event, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        57u32 => ret_i32(cl_get_object_info(state.cl, .Profile, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        58u32 => cl_get_ext_fn_addr(base, stride, 0u64, false, a.rcx)
+        59u32 => cl_get_ext_fn_addr(base, stride, a.rcx, true, a.rdx)
+        60u32 => { // clGetGLObjectInfo
+            ret_i32(if cl_exists(state.cl, .Mem, a.rcx) { CL_INVALID_GL_OBJECT } else { CL_INVALID_MEM_OBJECT })
+        }
+        61u32 => { // clGetGLTextureInfo
+            let p = a.u32(1u64)
+            if p != 0x2004u32 && p != 0x2005u32 { ret_i32(CL_INVALID_VALUE) }
+            else { ret_i32(if cl_exists(state.cl, .Mem, a.rcx) { CL_INVALID_GL_OBJECT } else { CL_INVALID_MEM_OBJECT }) }
+        }
+        62u32 => ret_i32(CL_INVALID_MEM_OBJECT) // clGetImageInfo
+        63u32 => ret_i32(CL_INVALID_KERNEL) // clGetKernelArgInfo
+        64u32 => ret_i32(CL_INVALID_KERNEL) // clGetKernelInfo
+        65u32 => ret_i32(CL_INVALID_KERNEL) // clGetKernelWorkGroupInfo
+        66u32 => ret_i32(cl_get_object_info(state.cl, .Mem, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        67u32 => ret_i32(cl_get_platform_ids(a.u32(0u64), a.rdx, a.r8))
+        68u32 => ret_i32(cl_get_platform_info(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        69u32 => ret_i32(cl_get_program_build_info(state.cl, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64)))
+        70u32 => ret_i32(cl_get_object_info(state.cl, .Program, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        71u32 => ret_i32(CL_INVALID_SAMPLER) // clGetSamplerInfo
+        72u32 => ret_i32(cl_get_supported_image_formats(state.cl, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64)))
+        73u32 => cl_link_program(state.cl, a.rcx, a.u32(1u64), a.r8, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))
+        74u32 => ret_i32(cl_release_command_queue(mut state.cl, a.rcx))
+        75u32 => ret_i32(cl_release_context(mut state.cl, a.rcx))
+        76u32 => ret_i32(cl_retain_object(mut state.cl, .Device, a.rcx)) // clReleaseDevice (root permanent)
+        77u32 => ret_i32(cl_release_event(mut state.cl, a.rcx))
+        78u32 => ret_i32(CL_INVALID_KERNEL) // clReleaseKernel
+        79u32 => ret_i32(cl_release_mem_object(mut state.cl, a.rcx))
+        80u32 => ret_i32(cl_release_program(mut state.cl, a.rcx))
+        81u32 => ret_i32(CL_INVALID_SAMPLER) // clReleaseSampler
+        82u32 => ret_i32(cl_retain_object(mut state.cl, .Queue, a.rcx))
+        83u32 => ret_i32(cl_retain_context(mut state.cl, a.rcx))
+        84u32 => ret_i32(cl_retain_object(mut state.cl, .Device, a.rcx))
+        85u32 => ret_i32(cl_retain_object(mut state.cl, .Event, a.rcx))
+        86u32 => ret_i32(CL_INVALID_KERNEL) // clRetainKernel
+        87u32 => ret_i32(cl_retain_object(mut state.cl, .Mem, a.rcx))
+        88u32 => ret_i32(cl_retain_object(mut state.cl, .Program, a.rcx))
+        89u32 => ret_i32(CL_INVALID_SAMPLER) // clRetainSampler
+        90u32 => ret_i32(cl_set_command_queue_property(mut state.cl, a.rcx, a.rdx, a.u32(2u64), a.r9))
+        91u32 => ret_i32(cl_set_event_callback(mut state.cl, a.rcx, a.i32(1u64), a.r8, a.r9))
+        92u32 => ret_i32(CL_INVALID_KERNEL) // clSetKernelArg
+        93u32 => ret_i32(cl_set_mem_destructor_callback(mut state.cl, a.rcx, a.rdx, a.r8))
+        94u32 => ret_i32(cl_set_user_event_status(mut state.cl, a.rcx, a.i32(1u64)))
+        95u32 => ret_i32(cl_unload_platform_compiler(CL_CPU_PLATFORM_ID))
+        96u32 => ret_i32(cl_unload_platform_compiler(a.rcx))
+        97u32 => ret_i32(cl_wait_for_events(mut state.cl, a.u32(0u64), a.rdx))
+        _ => ret_i32(CL_INVALID_OPERATION)
+    }
+}

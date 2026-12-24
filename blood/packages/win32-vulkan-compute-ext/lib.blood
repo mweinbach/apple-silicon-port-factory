@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/{vulkan_1,opencl,nvcuda}.rs.
+// Vulkan command declarations follow the Khronos Vulkan registry
+// (Copyright 2015-2026 The Khronos Group Inc., Apache-2.0 OR MIT).
+
+/// Core constants, Win64 ABI frames, decoupled `VulkanComputeExtHost` service,
+/// owned `VulkanComputeExtState` lifecycle, and unaligned-safe guest-memory
+/// helpers for `win32_vulkan_compute_ext` (Wave W5 slot `0x71`).
+///
+/// Zero new `port_guest_mem` TLS or process-global slots are claimed.
+/// Zero top-byte handle tag constants are defined; all opaque local handles use
+/// dense `u32` identifiers (top byte `0x00`).
+namespace win32_vulkan_compute_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1
+
+/// Lowercase DLL name for Vulkan (canonicalizes to `vulkan_1.dll` in `DllRegistry`,
+/// matching `win32_vulkan.VULKAN_DLL` and `win32_winevulkan.VULKAN_DLL`).
+pub const VULKAN_DLL: str = "vulkan-1.dll"
+/// Canonical lowercase DLL name for OpenCL 1.2.
+pub const OPENCL_DLL: str = "opencl.dll"
+/// Canonical lowercase DLL name for the NVIDIA CUDA Driver API shim.
+pub const NVCUDA_DLL: str = "nvcuda.dll"
+
+/// Reserved Wave W5 slot `0x71` synthetic dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7100_0000
+/// Exclusive upper limit of the 16 MiB slot `0x71` dispatch band.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_7200_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Concrete `FnPtr` export count for `vulkan-1.dll`.
+pub const VULKAN_EXPORT_COUNT: u64 = 58
+/// `.Forward` alias count for `vulkan-1.dll` targeting canonical `win32_vulkan` exports.
+pub const VULKAN_FORWARD_COUNT: u64 = 22
+/// Concrete `FnPtr` export count for `opencl.dll`.
+pub const OPENCL_EXPORT_COUNT: u64 = 98
+/// Concrete `FnPtr` export count for `nvcuda.dll`.
+pub const NVCUDA_EXPORT_COUNT: u64 = 28
+
+/// First dense slot ID for `vulkan-1.dll` concrete exports (`0..58`).
+pub const VULKAN_SLOT_BASE: u32 = 0
+/// First dense slot ID for `opencl.dll` concrete exports (`58..156`).
+pub const OPENCL_SLOT_BASE: u32 = 58
+/// First dense slot ID for `nvcuda.dll` concrete exports (`156..184`).
+pub const NVCUDA_SLOT_BASE: u32 = 156
+
+/// Total concrete `FnPtr` exports in `[DISPATCH_BASE, DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = VULKAN_EXPORT_COUNT + OPENCL_EXPORT_COUNT + NVCUDA_EXPORT_COUNT
+/// Total `.Forward` entries registered by `register_exports`.
+pub const FORWARD_COUNT: u64 = VULKAN_FORWARD_COUNT
+/// Total `DllRegistry` entries (`FnPtr` + `Forward`) registered by `register_exports`.
+pub const TOTAL_REGISTRY_ENTRIES: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of `DataPtr` exports exposed by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0
+/// Exclusive upper bound of the populated default dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+priv const MAX_GUEST_CSTR_BYTES: u64 = 65_536
+priv const DEFAULT_HOST_CPUS: u32 = 4
+priv const DEFAULT_HOST_MEM_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+priv const GUEST_PAGE_SIZE: u64 = 4096
+
+// ---------------------------------------------------------------------------
+// ABI frame, result, and error types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Error returned when `VulkanComputeExtHost.call_guest` cannot invoke a guest target.
+@derive(Copy, Eq, Show)
+pub enum HostCallbackError {
+    Unavailable
+    InvalidTarget
+    Failed
+}
+
+/// Status returned by host-forwarded Vulkan commands that have no `VkResult`
+/// return value or support a maintenance5/6 fallback when unavailable.
+@derive(Copy, Eq, Show)
+pub enum VkHostCallStatus {
+    /// Handled by the host/driver.
+    Handled
+    /// No Vulkan backend/driver is currently loaded.
+    NoDriver
+    /// The active driver does not expose this entry point (eligible for lowering).
+    ExtensionNotPresent
+    /// Invalid handle or argument rejected by the host.
+    InvalidArgument
+}
+
+/// Win64 integer/pointer/scalar-float argument frame (`56` bytes, matching `win32_vulkan`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+    pub xmm0: u32 = 0
+    pub xmm1: u32 = 0
+    pub xmm2: u32 = 0
+    pub xmm3: u32 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` integer register state (`[rsp + 0x20 + k*8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u32, xmm1: 0u32, xmm2: 0u32, xmm3: 0u32 }
+}
+
+/// Construct `Win64Args` from `HostCall` integer + low-32-bit XMM register state.
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u32,
+    xmm1: u32,
+    xmm2: u32,
+    xmm3: u32,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Read the 0-based Win64 integer/pointer argument (`0..3` from `rcx..r9`,
+/// `4 + k` from `[rsp + 0x20 + k*8]`). Returns `0` on null `rsp` or overflow.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 {
+                return 0u64
+            }
+            let .Some(k_off) = checked_mul(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(disp) = checked_add(WIN64_STACK_ARG_OFFSET, k_off) else { return 0u64 }
+            let .Some(va) = checked_add(a.rsp, disp) else { return 0u64 }
+            rd_u64(va)
+        }
+    }
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument as `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of the 0-based Win64 argument as `u16`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Win64 scalar XMM register argument frame (`32` bytes; retained for uniform
+/// `dispatch_va_xmm` contract — none of the 184 exports take float arguments).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+}
+
+/// Uniform dispatch result carrying `rax` and optional scalar `xmm0` return bits.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+}
+
+/// Descriptor for an exported global variable (`data_exports` is currently empty).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Staged `VkDisplayPlaneCapabilitiesKHR` payload (`17 * u32 = 68` bytes, non-`Copy`).
+@derive(Eq, Show)
+pub struct VkDisplayPlaneCaps {
+    pub words: [u32; 17]
+}
+
+/// Zero-initialized `VkDisplayPlaneCaps`.
+pub fn VkDisplayPlaneCaps.zero() -> VkDisplayPlaneCaps {
+    VkDisplayPlaneCaps { words: [0u32; 17] }
+}
+
+/// Fixed-capacity Win64 argument pack for optional native OpenCL forwarding
+/// (`14 * u64 = 112` bytes, non-`Copy`; covers `clEnqueueReadBufferRect`'s 14 args).
+@derive(Eq, Show)
+pub struct ClCallArgs {
+    pub a: [u64; 14]
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled host hook service (default `.Unavailable`, fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Optional host hook decoupling `win32_vulkan_compute_ext` from the concrete
+/// Vulkan backend, optional native OpenCL runtime, guest callback dispatcher,
+/// memory-accessibility probe, and host hardware/clock queries.
+///
+/// The default `.Unavailable` layer fails closed without fabricating GPU
+/// execution: Vulkan calls report no driver (`VK_ERROR_INCOMPATIBLE_DRIVER` /
+/// `.NoDriver` / `0`), native OpenCL reports disabled (activating the pure
+/// Blood `PortFactory CPU OpenCL 1.2` runtime), and guest callbacks fail with
+/// `.Unavailable` (`is_callable` returns `false`).
+pub service VulkanComputeExtHost default VulkanComputeExtHost.Unavailable {
+    // -- Vulkan backend hooks --
+    /// Return `true` when an underlying Vulkan driver/backend is active.
+    fn vk_is_available() -> bool
+    /// Return the instance-level Vulkan API version (`0` when unavailable;
+    /// Vulkan SC 1.0 sets variant `1` in bits `31..29`).
+    fn vk_instance_version() -> u32
+    /// Return `true` when `device` is a live `VkDevice` handle owned by the backend.
+    fn vk_is_valid_device(device: u64) -> bool
+    /// Forward a `void` command-buffer entry point (`cmd` plus up to 6 integer/ptr args).
+    fn vk_cmd_call(
+        name: str,
+        cmd: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) -> VkHostCallStatus
+    /// Maintenance6 fallback target: `vkCmdBindDescriptorSets`.
+    fn vk_cmd_bind_descriptor_sets(
+        cmd: u64,
+        bind_point: u32,
+        layout: u64,
+        first_set: u32,
+        set_count: u32,
+        sets_va: u64,
+        dyn_count: u32,
+        dyn_offsets_va: u64,
+    ) -> VkHostCallStatus
+    /// Maintenance5 fallback target: `vkCmdBindIndexBuffer`.
+    fn vk_cmd_bind_index_buffer(
+        cmd: u64,
+        buffer: u64,
+        offset: u64,
+        index_type: u32,
+    ) -> VkHostCallStatus
+    /// Maintenance6 fallback target: `vkCmdPushConstants`.
+    fn vk_cmd_push_constants(
+        cmd: u64,
+        layout: u64,
+        stages: u32,
+        offset: u32,
+        size: u32,
+        values_va: u64,
+    ) -> VkHostCallStatus
+    /// Maintenance6 fallback target: `vkCmdPushDescriptorSet` / `KHR`.
+    fn vk_cmd_push_descriptor_set(
+        cmd: u64,
+        bind_point: u32,
+        layout: u64,
+        set_idx: u32,
+        count: u32,
+        writes_va: u64,
+    ) -> VkHostCallStatus
+    /// Maintenance6 fallback target: `vkCmdPushDescriptorSetWithTemplate`.
+    fn vk_cmd_push_descriptor_set_with_template(
+        cmd: u64,
+        tmpl: u64,
+        layout: u64,
+        set_idx: u32,
+        data_va: u64,
+    ) -> VkHostCallStatus
+    /// Forward a `VkResult`-returning entry point (`obj` plus up to 4 integer/ptr args).
+    fn vk_result_call(name: str, obj: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32
+    /// Forward a `void` device/physical-device entry point (`obj` plus up to 6 args).
+    fn vk_void_call(
+        name: str,
+        obj: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) -> VkHostCallStatus
+    /// Forward a `u64`-returning device query (e.g. opaque capture address).
+    fn vk_u64_call(name: str, obj: u64, a1: u64) -> u64
+    /// Forward a single-handle creation call with sanitized allocator (`(status, handle)`).
+    fn vk_create_handle(name: str, obj: u64, a1: u64, info_va: u64) -> (i32, u64)
+    /// Forward a `u32`-counted enumeration (`(status, written_or_total)`).
+    /// When `has_items` is `false`, `capacity` is `0` and `items_va` is `0`.
+    fn vk_enumerate_u32(
+        name: str,
+        obj: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        capacity: u32,
+        has_items: bool,
+        items_va: u64,
+    ) -> (i32, u32)
+    /// Forward a `VkResult`-returning single-`u32` query (`(status, value)`).
+    fn vk_get_u32(name: str, obj: u64, a1: u64) -> (i32, u32)
+    /// Forward a `VkExtent2D` query (`(status, width, height)`).
+    fn vk_get_extent2d(name: str, obj: u64, info_va: u64) -> (VkHostCallStatus, u32, u32)
+    /// Forward `vkGetDisplayPlaneCapabilitiesKHR`.
+    fn vk_get_display_plane_caps(
+        physical: u64,
+        mode: u64,
+        plane: u32,
+    ) -> (i32, VkDisplayPlaneCaps)
+    /// Forward Vulkan SC 1.0 `vkGetFaultData` (`(status, unrecorded, count)`).
+    fn vk_get_fault_data(
+        device: u64,
+        behavior: u32,
+        capacity: u32,
+        has_faults: bool,
+        faults_va: u64,
+    ) -> (i32, u32, u32)
+    /// Notify the host to sync a surface's backing layer prior to swapchain creation.
+    fn vk_sync_surface_layer(surface: u64)
+    /// Notify the host to record a newly created shared swapchain handle.
+    fn vk_remember_swapchain(device: u64, swapchain: u64, info_va: u64)
+    /// Optional driver-owned override for `vkCreatePrivateDataSlot` (`.None` uses local slots).
+    fn vk_private_data_create(device: u64, info_va: u64) -> Option<(i32, u64)>
+    /// Optional driver-owned override for `vkDestroyPrivateDataSlot` (`false` uses local slots).
+    fn vk_private_data_destroy(device: u64, slot: u64) -> bool
+    /// Optional driver-owned override for `vkSetPrivateData` (`.None` uses local slots).
+    fn vk_private_data_set(
+        device: u64,
+        obj_type: u32,
+        obj_handle: u64,
+        slot: u64,
+        data: u64,
+    ) -> Option<i32>
+    /// Optional driver-owned override for `vkGetPrivateData` (`.None` uses local slots).
+    fn vk_private_data_get(
+        device: u64,
+        obj_type: u32,
+        obj_handle: u64,
+        slot: u64,
+    ) -> Option<u64>
+
+    // -- OpenCL / guest runtime hooks --
+    /// Return `true` when an external native OpenCL 1.2 backend handles calls.
+    /// Host adapters implementing `cl_native_dispatch` must stage unaligned guest
+    /// pointers and must never pass raw Win64 guest function pointers to native callbacks.
+    fn cl_native_available() -> bool
+    /// Forward an OpenCL 1.2 call to the external native backend when available.
+    fn cl_native_dispatch(name: str, args: ClCallArgs) -> Option<u64>
+    /// Return `true` when the native OpenCL backend exposes `cl_APPLE_SetMemObjectDestructor`
+    /// on `platform` (`0` means the default platform).
+    fn cl_has_apple_destructor_ext(platform: u64) -> bool
+    /// Return `true` iff `va` is a valid callable Win64 guest code address.
+    fn is_callable(va: u64) -> bool
+    /// Return `true` iff `[addr, addr + len)` is safely accessible (`write` = writable).
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Invoke a Win64 guest callback `(rcx, rdx, r8, r9) -> rax`.
+    fn call_guest(
+        fn_va: u64,
+        rcx: u64,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
+    ) -> u64 fails { HostCallbackError }
+    /// Return host logical CPU count (`0` falls back to `config` or `4`).
+    fn cpu_count() -> u32
+    /// Return total host RAM in bytes (`0` falls back to `config` or `4 GiB`).
+    fn total_memory_bytes() -> u64
+    /// Return monotonic timestamp in nanoseconds (`0` falls back to `cntvct`/`cntfrq`).
+    fn monotonic_ns() -> u64
+}
+
+/// Fail-closed default `VulkanComputeExtHost` layer.
+pub layer VulkanComputeExtHost.Unavailable: VulkanComputeExtHost {
+    fn vk_is_available() -> bool { false }
+    fn vk_instance_version() -> u32 { 0u32 }
+    fn vk_is_valid_device(_device: u64) -> bool { false }
+    fn vk_cmd_call(
+        _name: str,
+        _cmd: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+    ) -> VkHostCallStatus {
+        .NoDriver
+    }
+    fn vk_cmd_bind_descriptor_sets(
+        _cmd: u64,
+        _bind_point: u32,
+        _layout: u64,
+        _first_set: u32,
+        _set_count: u32,
+        _sets_va: u64,
+        _dyn_count: u32,
+        _dyn_offsets_va: u64,
+    ) -> VkHostCallStatus {
+        .NoDriver
+    }
+    fn vk_cmd_bind_index_buffer(
+        _cmd: u64,
+        _buffer: u64,
+        _offset: u64,
+        _index_type: u32,
+    ) -> VkHostCallStatus {
+        .NoDriver
+    }
+    fn vk_cmd_push_constants(
+        _cmd: u64,
+        _layout: u64,
+        _stages: u32,
+        _offset: u32,
+        _size: u32,
+        _values_va: u64,
+    ) -> VkHostCallStatus {
+        .NoDriver
+    }
+    fn vk_cmd_push_descriptor_set(
+        _cmd: u64,
+        _bind_point: u32,
+        _layout: u64,
+        _set_idx: u32,
+        _count: u32,
+        _writes_va: u64,
+    ) -> VkHostCallStatus {
+        .NoDriver
+    }
+    fn vk_cmd_push_descriptor_set_with_template(
+        _cmd: u64,
+        _tmpl: u64,
+        _layout: u64,
+        _set_idx: u32,
+        _data_va: u64,
+    ) -> VkHostCallStatus {
+        .NoDriver
+    }
+    fn vk_result_call(_name: str, _obj: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> i32 {
+        VK_ERROR_INCOMPATIBLE_DRIVER
+    }
+    fn vk_void_call(
+        _name: str,
+        _obj: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+    ) -> VkHostCallStatus {
+        .NoDriver
+    }
+    fn vk_u64_call(_name: str, _obj: u64, _a1: u64) -> u64 { 0u64 }
+    fn vk_create_handle(_name: str, _obj: u64, _a1: u64, _info_va: u64) -> (i32, u64) {
+        (VK_ERROR_INCOMPATIBLE_DRIVER, 0u64)
+    }
+    fn vk_enumerate_u32(
+        _name: str,
+        _obj: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _capacity: u32,
+        _has_items: bool,
+        _items_va: u64,
+    ) -> (i32, u32) {
+        (VK_ERROR_INCOMPATIBLE_DRIVER, 0u32)
+    }
+    fn vk_get_u32(_name: str, _obj: u64, _a1: u64) -> (i32, u32) {
+        (VK_ERROR_INCOMPATIBLE_DRIVER, 0u32)
+    }
+    fn vk_get_extent2d(_name: str, _obj: u64, _info_va: u64) -> (VkHostCallStatus, u32, u32) {
+        (.NoDriver, 0u32, 0u32)
+    }
+    fn vk_get_display_plane_caps(
+        _physical: u64,
+        _mode: u64,
+        _plane: u32,
+    ) -> (i32, VkDisplayPlaneCaps) {
+        (VK_ERROR_INCOMPATIBLE_DRIVER, VkDisplayPlaneCaps.zero())
+    }
+    fn vk_get_fault_data(
+        _device: u64,
+        _behavior: u32,
+        _capacity: u32,
+        _has_faults: bool,
+        _faults_va: u64,
+    ) -> (i32, u32, u32) {
+        (VK_ERROR_INCOMPATIBLE_DRIVER, 0u32, 0u32)
+    }
+    fn vk_sync_surface_layer(_surface: u64) {}
+    fn vk_remember_swapchain(_device: u64, _swapchain: u64, _info_va: u64) {}
+    fn vk_private_data_create(_device: u64, _info_va: u64) -> Option<(i32, u64)> { .None }
+    fn vk_private_data_destroy(_device: u64, _slot: u64) -> bool { false }
+    fn vk_private_data_set(
+        _device: u64,
+        _obj_type: u32,
+        _obj_handle: u64,
+        _slot: u64,
+        _data: u64,
+    ) -> Option<i32> {
+        .None
+    }
+    fn vk_private_data_get(
+        _device: u64,
+        _obj_type: u32,
+        _obj_handle: u64,
+        _slot: u64,
+    ) -> Option<u64> {
+        .None
+    }
+
+    fn cl_native_available() -> bool { false }
+    fn cl_native_dispatch(_name: str, _args: ClCallArgs) -> Option<u64> { .None }
+    fn cl_has_apple_destructor_ext(_platform: u64) -> bool { false }
+    fn is_callable(_va: u64) -> bool { false }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        guest_range_ok(addr, len)
+    }
+    fn call_guest(
+        _fn_va: u64,
+        _rcx: u64,
+        _rdx: u64,
+        _r8: u64,
+        _r9: u64,
+    ) -> u64 fails { HostCallbackError } {
+        fail .Unavailable
+    }
+    fn cpu_count() -> u32 { 0u32 }
+    fn total_memory_bytes() -> u64 { 0u64 }
+    fn monotonic_ns() -> u64 { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and owned state container
+// ---------------------------------------------------------------------------
+
+/// Optional hardware reporting defaults used when `VulkanComputeExtHost` returns `0`.
+@derive(Copy, Default, Eq, Show)
+pub struct VulkanComputeExtConfig {
+    pub cpu_count: u32 = 0
+    pub total_memory_bytes: u64 = 0
+}
+
+/// Owned, global-free runtime state for `win32_vulkan_compute_ext`.
+pub struct VulkanComputeExtState {
+    priv destroyed: bool
+    priv config: VulkanComputeExtConfig
+    priv vk: VkExtState
+    priv cl: ClCpuState
+    priv cuda: CudaState
+}
+
+/// Construct a new `VulkanComputeExtState` with default hardware fallback settings.
+/// Performs no VM allocations until guest APIs request backing buffers or error strings.
+pub fn VulkanComputeExtState.new() -> VulkanComputeExtState {
+    VulkanComputeExtState.with_config(VulkanComputeExtConfig {})
+}
+
+/// Construct a new `VulkanComputeExtState` with explicit hardware reporting defaults.
+pub fn VulkanComputeExtState.with_config(
+    config: VulkanComputeExtConfig,
+) -> VulkanComputeExtState {
+    VulkanComputeExtState {
+        destroyed: false
+        config
+        vk: vk_ext_state_new()
+        cl: cl_cpu_state_new()
+        cuda: cuda_state_new()
+    }
+}
+
+/// Return `true` after `VulkanComputeExtState.destroy()` has run.
+pub fn VulkanComputeExtState.is_destroyed(state: VulkanComputeExtState) -> bool {
+    state.destroyed
+}
+
+/// Release all locally stored Vulkan private-data slots owned by `device`.
+/// Call from the host when `vkDestroyDevice(device, ...)` completes.
+pub fn VulkanComputeExtState.forget_vk_device(
+    mut state: VulkanComputeExtState,
+    device: u64,
+) {
+    if state.destroyed {
+        return
+    }
+    vk_forget_device(mut state.vk, device)
+}
+
+/// Dispose of all owned `PROT_RW` mappings and tables in `state`. Idempotent.
+/// Does not invoke guest callbacks during teardown.
+pub fn VulkanComputeExtState.destroy(
+    mut state: VulkanComputeExtState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    vk_ext_state_clear(mut state.vk)
+    cl_cpu_state_destroy(mut state.cl)
+    cuda_state_destroy(mut state.cuda)
+}
+
+/// Return all exported global `DataPtr` descriptors (empty for this package).
+pub fn data_exports(_state: VulkanComputeExtState) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic and unaligned-safe guest-memory helpers (`align 1`)
+// ---------------------------------------------------------------------------
+
+priv fn ret_i32(code: i32) -> u64 {
+    code.cast_unsigned().to_u64()
+}
+
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
+    match (try port_bytes.checked_add_u64(a, b)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    match (try port_bytes.checked_mul_u64(a, b)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_elem_va(base: u64, index: u64, stride: u64) -> Option<u64> {
+    if base == 0u64 {
+        return .None
+    }
+    let .Some(off) = checked_mul(index, stride) else { return .None }
+    checked_add(base, off)
+}
+
+priv fn guest_range_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    checked_add(addr, len).is_some()
+}
+
+priv fn align_up_page(len: u64) -> Option<u64> {
+    match (try port_bytes.align_up_u64(len, GUEST_PAGE_SIZE)) {
+        .Ok(v) => if v == 0u64 { .Some(GUEST_PAGE_SIZE) } else { .Some(v) }
+        .Err(_) => .None
+    }
+}
+
+priv fn rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.rd_u8(addr)) {
+        .Ok(v) => v
+        .Err(_) => 0u8
+    }
+}
+
+priv fn rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.rd_u32(addr)) {
+        .Ok(v) => v
+        .Err(_) => 0u32
+    }
+}
+
+priv fn rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.rd_u64(addr)) {
+        .Ok(v) => v
+        .Err(_) => 0u64
+    }
+}
+
+priv fn wr_u8(addr: u64, val: u8) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u8(addr, val)).is_ok()
+}
+
+priv fn wr_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u32(addr, val)).is_ok()
+}
+
+priv fn wr_u64(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u64(addr, val)).is_ok()
+}
+
+priv fn wr_opt_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        wr_u32(addr, val)
+    }
+}
+
+priv fn wr_opt_i32(addr: u64, val: i32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        wr_u32(addr, val.cast_unsigned())
+    }
+}
+
+priv fn wr_opt_u64(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        wr_u64(addr, val)
+    }
+}
+
+priv fn wr_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || src.len() == 0u64 {
+        return
+    }
+    let _ = (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+priv fn read_cstr_bytes_bounded(
+    addr: u64,
+    max_len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..max_len {
+        let .Some(va) = checked_add(addr, i) else { return .None }
+        let b = rd_u8(va)
+        if b == 0u8 {
+            return .Some(move out)
+        }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn read_cstr_strict(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = read_cstr_bytes_bounded(addr, MAX_GUEST_CSTR_BYTES) else { return .None }
+    match (try std.text.from_utf8(raw)) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_cstr_lossy(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 {
+        return ""
+    }
+    let raw = match read_cstr_bytes_bounded(addr, MAX_GUEST_CSTR_BYTES) {
+        .Some(v) => move v
+        .None => return ""
+    }
+    match (try std.text.from_utf8(raw)) {
+        .Ok(s) => s
+        .Err(_) => {
+            let b = std.bytes.Bytes.with_capacity(raw.len())
+            for i in 0u64..raw.len() {
+                let c = raw[i]
+                if c < 0x80u8 {
+                    b.push_byte(c)
+                } else {
+                    b.push_byte('?')
+                }
+            }
+            match (try b.to_str()) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+priv fn alloc_rw_pages(size: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if size == 0u64 {
+        return .None
+    }
+    let .Some(alloc_len) = align_up_page(size) else { return .None }
+    match (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => {
+            let _ = (try port_guest_mem.zero(va, alloc_len)).is_ok()
+            .Some((va, alloc_len))
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn free_rw_pages(va: u64, alloc_len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && alloc_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+    }
+}
+
+priv fn invoke_guest_callback(
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if fn_va == 0u64 || !VulkanComputeExtHost.is_callable(fn_va) {
+        return
+    }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let _ = (try VulkanComputeExtHost.call_guest(fn_va, a0, a1, a2, 0u64)).is_ok()
+    win32_rt_base.tls_set_last_error(saved_err)
+}
+
+priv fn invoke_guest_callback_direct(
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if fn_va == 0u64 {
+        return
+    }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let _ = (try VulkanComputeExtHost.call_guest(fn_va, a0, a1, 0u64, 0u64)).is_ok()
+    win32_rt_base.tls_set_last_error(saved_err)
+}
+
+priv fn cmp_ascii(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    for i in 0u64..lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+    }
+    if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+}
+
+priv fn bsearch_str(table: [str], needle: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_ascii(table[mid], needle)
+        if c == 0i32 {
+            return .Some(mid)
+        }
+        if c < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn popcount_u64(v: u64) -> u32 {
+    let x = v
+    let n: u32 = 0
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        n += 1u32
+    }
+    n
+}
+
+priv fn effective_cpu_count(cfg: VulkanComputeExtConfig) -> u32 needs { VulkanComputeExtHost } {
+    let h = VulkanComputeExtHost.cpu_count()
+    if h != 0u32 { return h }
+    if cfg.cpu_count != 0u32 { return cfg.cpu_count }
+    DEFAULT_HOST_CPUS
+}
+
+priv fn effective_mem_bytes(cfg: VulkanComputeExtConfig) -> u64 needs { VulkanComputeExtHost } {
+    let h = VulkanComputeExtHost.total_memory_bytes()
+    if h != 0u64 { return h }
+    if cfg.total_memory_bytes != 0u64 { return cfg.total_memory_bytes }
+    DEFAULT_HOST_MEM_BYTES
+}

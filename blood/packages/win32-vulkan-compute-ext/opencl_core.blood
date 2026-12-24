@@ -1,0 +1,994 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/opencl.rs and
+// crates/win32-rt/src/misc/opencl/{cpu_fallback/commands/info,extended/objects,extended/programs}.rs.
+// OpenCL 1.2 ABI follows the Khronos OpenCL 1.2 specification (Apache-2.0).
+
+/// OpenCL 1.2 CPU fallback platform, device, context, command queue, lifetime,
+/// object-info, program, and kernel entry points for `opencl.dll`.
+namespace win32_vulkan_compute_ext
+
+// ---------------------------------------------------------------------------
+// Platform & device discovery / queries
+// ---------------------------------------------------------------------------
+
+priv fn cl_get_platform_ids(
+    num_entries: u32,
+    platforms_va: u64,
+    num_platforms_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (num_entries == 0u32 && platforms_va != 0u64)
+        || (platforms_va == 0u64 && num_platforms_va == 0u64)
+    {
+        return CL_INVALID_VALUE
+    }
+    wr_opt_u32(num_platforms_va, 1u32)
+    if platforms_va != 0u64 {
+        wr_u64(platforms_va, CL_CPU_PLATFORM_ID)
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_get_platform_info(
+    platform: u64,
+    param_name: u32,
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if platform != 0u64 && platform != CL_CPU_PLATFORM_ID {
+        return CL_INVALID_PLATFORM
+    }
+    let text = match param_name {
+        CL_PLATFORM_PROFILE => CL_PLATFORM_PROFILE_STR
+        CL_PLATFORM_VERSION => CL_PLATFORM_VERSION_STR
+        CL_PLATFORM_NAME => CL_PLATFORM_NAME_STR
+        CL_PLATFORM_VENDOR => CL_PLATFORM_VENDOR_STR
+        CL_PLATFORM_EXTENSIONS => ""
+        _ => return CL_INVALID_VALUE
+    }
+    cl_write_info_cstr(text, param_size, param_va, size_ret_va)
+}
+
+priv fn cl_get_device_ids(
+    platform: u64,
+    device_type: u64,
+    num_entries: u32,
+    devices_va: u64,
+    num_devices_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if platform != 0u64 && platform != CL_CPU_PLATFORM_ID {
+        return CL_INVALID_PLATFORM
+    }
+    if (num_entries == 0u32 && devices_va != 0u64)
+        || (devices_va == 0u64 && num_devices_va == 0u64)
+    {
+        return CL_INVALID_VALUE
+    }
+    let matches = match cl_validate_device_type(device_type) {
+        .Ok(m) => m
+        .Err(e) => return e
+    }
+    if !matches {
+        wr_opt_u32(num_devices_va, 0u32)
+        return CL_DEVICE_NOT_FOUND
+    }
+    wr_opt_u32(num_devices_va, 1u32)
+    if devices_va != 0u64 {
+        wr_u64(devices_va, CL_CPU_DEVICE_ID)
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_get_device_info(
+    cfg: VulkanComputeExtConfig,
+    device: u64,
+    param_name: u32,
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if device != CL_CPU_DEVICE_ID {
+        return CL_INVALID_DEVICE
+    }
+    let cores = effective_cpu_count(cfg)
+    let global_mem = effective_mem_bytes(cfg)
+    let max_alloc = cl_max_alloc(cfg)
+    match param_name {
+        CL_DEVICE_TYPE => cl_write_info_u64(
+            CL_DEVICE_TYPE_CPU | CL_DEVICE_TYPE_DEFAULT, param_size, param_va, size_ret_va,
+        )
+        CL_DEVICE_VENDOR_ID => cl_write_info_u32(0x106Bu32, param_size, param_va, size_ret_va)
+        CL_DEVICE_MAX_COMPUTE_UNITS => cl_write_info_u32(cores, param_size, param_va, size_ret_va)
+        CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS => cl_write_info_u32(3u32, param_size, param_va, size_ret_va)
+        CL_DEVICE_MAX_WORK_GROUP_SIZE => cl_write_info_u64(1024u64, param_size, param_va, size_ret_va)
+        CL_DEVICE_MAX_WORK_ITEM_SIZES => {
+            if param_va != 0u64 {
+                if param_size < 24u64 {
+                    return CL_INVALID_VALUE
+                }
+                wr_u64(param_va, 1024u64)
+                wr_u64(param_va + 8u64, 1024u64)
+                wr_u64(param_va + 16u64, 1024u64)
+            }
+            wr_opt_u64(size_ret_va, 24u64)
+            CL_SUCCESS
+        }
+        CL_DEVICE_PREFERRED_VECTOR_WIDTH_CHAR | CL_DEVICE_NATIVE_VECTOR_WIDTH_CHAR => {
+            cl_write_info_u32(16u32, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_PREFERRED_VECTOR_WIDTH_SHORT | CL_DEVICE_NATIVE_VECTOR_WIDTH_SHORT => {
+            cl_write_info_u32(8u32, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_PREFERRED_VECTOR_WIDTH_INT
+        | CL_DEVICE_NATIVE_VECTOR_WIDTH_INT
+        | CL_DEVICE_PREFERRED_VECTOR_WIDTH_FLOAT
+        | CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT => {
+            cl_write_info_u32(4u32, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_PREFERRED_VECTOR_WIDTH_LONG
+        | CL_DEVICE_NATIVE_VECTOR_WIDTH_LONG
+        | CL_DEVICE_PREFERRED_VECTOR_WIDTH_DOUBLE
+        | CL_DEVICE_NATIVE_VECTOR_WIDTH_DOUBLE => {
+            cl_write_info_u32(2u32, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_PREFERRED_VECTOR_WIDTH_HALF
+        | CL_DEVICE_NATIVE_VECTOR_WIDTH_HALF
+        | CL_DEVICE_MAX_READ_IMAGE_ARGS
+        | CL_DEVICE_MAX_WRITE_IMAGE_ARGS
+        | CL_DEVICE_MAX_SAMPLERS
+        | CL_DEVICE_PARTITION_MAX_SUB_DEVICES => {
+            cl_write_info_u32(0u32, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_MAX_CLOCK_FREQUENCY => cl_write_info_u32(3000u32, param_size, param_va, size_ret_va)
+        CL_DEVICE_ADDRESS_BITS => cl_write_info_u32(64u32, param_size, param_va, size_ret_va)
+        CL_DEVICE_IMAGE2D_MAX_WIDTH
+        | CL_DEVICE_IMAGE2D_MAX_HEIGHT
+        | CL_DEVICE_IMAGE3D_MAX_WIDTH
+        | CL_DEVICE_IMAGE3D_MAX_HEIGHT
+        | CL_DEVICE_IMAGE3D_MAX_DEPTH
+        | CL_DEVICE_IMAGE_MAX_BUFFER_SIZE
+        | CL_DEVICE_IMAGE_MAX_ARRAY_SIZE
+        | CL_DEVICE_PARENT_DEVICE
+        | CL_DEVICE_PARTITION_PROPERTIES
+        | CL_DEVICE_PARTITION_AFFINITY_DOMAIN
+        | CL_DEVICE_PARTITION_TYPE => {
+            cl_write_info_u64(0u64, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_IMAGE_SUPPORT
+        | CL_DEVICE_ERROR_CORRECTION_SUPPORT
+        | CL_DEVICE_COMPILER_AVAILABLE
+        | CL_DEVICE_LINKER_AVAILABLE => {
+            cl_write_info_u32(CL_FALSE, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_MAX_MEM_ALLOC_SIZE => cl_write_info_u64(max_alloc, param_size, param_va, size_ret_va)
+        CL_DEVICE_MAX_PARAMETER_SIZE => cl_write_info_u64(1024u64, param_size, param_va, size_ret_va)
+        CL_DEVICE_MEM_BASE_ADDR_ALIGN => cl_write_info_u32(1024u32, param_size, param_va, size_ret_va)
+        CL_DEVICE_MIN_DATA_TYPE_ALIGN_SIZE => cl_write_info_u32(128u32, param_size, param_va, size_ret_va)
+        CL_DEVICE_SINGLE_FP_CONFIG | CL_DEVICE_DOUBLE_FP_CONFIG => {
+            cl_write_info_u64(CL_FP_CONFIG_DEFAULT, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_GLOBAL_MEM_CACHE_TYPE => {
+            cl_write_info_u32(CL_READ_WRITE_CACHE, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_GLOBAL_MEM_CACHELINE_SIZE => cl_write_info_u32(128u32, param_size, param_va, size_ret_va)
+        CL_DEVICE_GLOBAL_MEM_CACHE_SIZE => {
+            cl_write_info_u64(4u64 * 1024u64 * 1024u64, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_GLOBAL_MEM_SIZE => cl_write_info_u64(global_mem, param_size, param_va, size_ret_va)
+        CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE => {
+            cl_write_info_u64(64u64 * 1024u64, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_MAX_CONSTANT_ARGS => cl_write_info_u32(8u32, param_size, param_va, size_ret_va)
+        CL_DEVICE_LOCAL_MEM_TYPE => cl_write_info_u32(CL_GLOBAL_MEM_TYPE, param_size, param_va, size_ret_va)
+        CL_DEVICE_LOCAL_MEM_SIZE => cl_write_info_u64(32u64 * 1024u64, param_size, param_va, size_ret_va)
+        CL_DEVICE_HOST_UNIFIED_MEMORY
+        | CL_DEVICE_ENDIAN_LITTLE
+        | CL_DEVICE_AVAILABLE
+        | CL_DEVICE_REFERENCE_COUNT
+        | CL_DEVICE_PREFERRED_INTEROP_USER_SYNC => {
+            cl_write_info_u32(CL_TRUE, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_PROFILING_TIMER_RESOLUTION => cl_write_info_u64(1u64, param_size, param_va, size_ret_va)
+        CL_DEVICE_EXECUTION_CAPABILITIES => {
+            cl_write_info_u64(CL_EXEC_NATIVE_KERNEL, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_QUEUE_PROPERTIES => {
+            cl_write_info_u64(CL_QUEUE_PROFILING_ENABLE, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_PLATFORM => cl_write_info_u64(CL_CPU_PLATFORM_ID, param_size, param_va, size_ret_va)
+        CL_DEVICE_PRINTF_BUFFER_SIZE => {
+            cl_write_info_u64(1024u64 * 1024u64, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_NAME => cl_write_info_cstr(CL_PLATFORM_NAME_STR, param_size, param_va, size_ret_va)
+        CL_DEVICE_VENDOR => cl_write_info_cstr(CL_PLATFORM_VENDOR_STR, param_size, param_va, size_ret_va)
+        CL_DRIVER_VERSION => cl_write_info_cstr(CL_DRIVER_VERSION_STR, param_size, param_va, size_ret_va)
+        CL_DEVICE_PROFILE => cl_write_info_cstr(CL_PLATFORM_PROFILE_STR, param_size, param_va, size_ret_va)
+        CL_DEVICE_VERSION => cl_write_info_cstr(CL_DEVICE_VERSION_STR, param_size, param_va, size_ret_va)
+        CL_DEVICE_OPENCL_C_VERSION => {
+            cl_write_info_cstr(CL_DEVICE_OPENCL_C_VERSION_STR, param_size, param_va, size_ret_va)
+        }
+        CL_DEVICE_EXTENSIONS | CL_DEVICE_BUILT_IN_KERNELS => {
+            cl_write_info_cstr("", param_size, param_va, size_ret_va)
+        }
+        _ => CL_INVALID_VALUE
+    }
+}
+
+priv fn cl_create_sub_devices(
+    device: u64,
+    props_va: u64,
+    num: u32,
+    devices_va: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if device == 0u64 {
+        return CL_INVALID_DEVICE
+    }
+    if (devices_va == 0u64 && count_va == 0u64)
+        || (devices_va != 0u64 && num == 0u32)
+        || !cl_readable(props_va, 3u64, 8u64)
+    {
+        return CL_INVALID_VALUE
+    }
+    let mode = rd_u64(props_va)
+    if mode < 0x1086u64 || mode > 0x1088u64 {
+        return CL_INVALID_VALUE
+    }
+    let len: u64 = 1
+    let terminated = for i in 1u64..4096u64 {
+        let .Some(pva) = checked_elem_va(props_va, i, 8u64) else { return CL_INVALID_VALUE }
+        if !VulkanComputeExtHost.is_accessible(pva, 8u64, false) {
+            return CL_INVALID_VALUE
+        }
+        let v = rd_u64(pva)
+        len += 1u64
+        if v == 0u64 {
+            if mode == 0x1087u64 {
+                let .Some(eva) = checked_elem_va(props_va, i + 1u64, 8u64) else {
+                    return CL_INVALID_VALUE
+                }
+                if !VulkanComputeExtHost.is_accessible(eva, 8u64, false) || rd_u64(eva) != 0u64 {
+                    return CL_INVALID_VALUE
+                }
+                len += 1u64
+            }
+            break true
+        }
+        if i > 1u64 && mode != 0x1087u64 {
+            return CL_INVALID_VALUE
+        }
+    } else {
+        false
+    }
+    if !terminated || len < 3u64 {
+        return CL_INVALID_VALUE
+    }
+    if device != CL_CPU_DEVICE_ID {
+        return CL_INVALID_DEVICE
+    }
+    CL_INVALID_VALUE // CPU device advertises an empty partition-properties list.
+}
+
+// ---------------------------------------------------------------------------
+// Contexts, command queues, and reference counting
+// ---------------------------------------------------------------------------
+
+priv fn cl_validate_props_vec(props: [u64]) -> i32 {
+    let i: u64 = 0
+    let seen_platform = false
+    let seen_interop = false
+    while i < props.len() {
+        let key = props[i]
+        if key == 0u64 {
+            return CL_SUCCESS
+        }
+        if i + 1u64 >= props.len() {
+            return CL_INVALID_PROPERTY
+        }
+        let val = props[i + 1u64]
+        if key == CL_CONTEXT_PLATFORM {
+            if seen_platform {
+                return CL_INVALID_PROPERTY
+            }
+            seen_platform = true
+            if val != 0u64 && val != CL_CPU_PLATFORM_ID {
+                return CL_INVALID_PLATFORM
+            }
+        } else if key == CL_CONTEXT_INTEROP_USER_SYNC {
+            if seen_interop {
+                return CL_INVALID_PROPERTY
+            }
+            seen_interop = true
+        } else {
+            return CL_INVALID_PROPERTY
+        }
+        i += 2u64
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_create_context(
+    mut cl: ClCpuState,
+    props_va: u64,
+    num_devices: u32,
+    devices_va: u64,
+    pfn_notify: u64,
+    user_data: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if num_devices == 0u32 || devices_va == 0u64 || (pfn_notify == 0u64 && user_data != 0u64) {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let props: Vec<u64> = cl_read_context_properties(props_va) ?? []
+    let prop_rc = cl_validate_props_vec(props.view_of())
+    if prop_rc != CL_SUCCESS {
+        return cl_fail_ptr(err_va, prop_rc)
+    }
+    for i in 0u64..num_devices.to_u64() {
+        let .Some(dva) = checked_elem_va(devices_va, i, 8u64) else {
+            return cl_fail_ptr(err_va, CL_INVALID_DEVICE)
+        }
+        if rd_u64(dva) != CL_CPU_DEVICE_ID {
+            return cl_fail_ptr(err_va, CL_INVALID_DEVICE)
+        }
+    }
+    let .Some(h) = cl_alloc_handle(mut cl) else {
+        return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+    }
+    cl.contexts.insert(h, ClContext { properties: move props, ref_count: 1u32 })
+    wr_opt_i32(err_va, CL_SUCCESS)
+    h
+}
+
+priv fn cl_create_context_from_type(
+    mut cl: ClCpuState,
+    props_va: u64,
+    device_type: u64,
+    pfn_notify: u64,
+    user_data: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if pfn_notify == 0u64 && user_data != 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let props: Vec<u64> = cl_read_context_properties(props_va) ?? []
+    let prop_rc = cl_validate_props_vec(props.view_of())
+    if prop_rc != CL_SUCCESS {
+        return cl_fail_ptr(err_va, prop_rc)
+    }
+    match cl_validate_device_type(device_type) {
+        .Ok(true) => {}
+        .Ok(false) => return cl_fail_ptr(err_va, CL_DEVICE_NOT_FOUND)
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    let .Some(h) = cl_alloc_handle(mut cl) else {
+        return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+    }
+    cl.contexts.insert(h, ClContext { properties: move props, ref_count: 1u32 })
+    wr_opt_i32(err_va, CL_SUCCESS)
+    h
+}
+
+priv fn cl_retain_context(mut cl: ClCpuState, ctx: u64) -> i32 {
+    let .Some(c) = cl.contexts.remove(ctx) else { return CL_INVALID_CONTEXT }
+    if c.ref_count < std.u32.MAX {
+        c.ref_count += 1u32
+    }
+    cl.contexts.insert(ctx, move c)
+    CL_SUCCESS
+}
+
+priv fn cl_release_context_ref(mut cl: ClCpuState, ctx: u64) {
+    let .Some(c) = cl.contexts.remove(ctx) else { return }
+    if c.ref_count > 1u32 {
+        c.ref_count -= 1u32
+        cl.contexts.insert(ctx, move c)
+    }
+}
+
+priv fn cl_release_context(mut cl: ClCpuState, ctx: u64) -> i32 {
+    let .Some(c) = cl.contexts.remove(ctx) else { return CL_INVALID_CONTEXT }
+    if c.ref_count > 1u32 {
+        c.ref_count -= 1u32
+        cl.contexts.insert(ctx, move c)
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_create_command_queue(
+    mut cl: ClCpuState,
+    ctx: u64,
+    device: u64,
+    properties: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let valid_props = CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE | CL_QUEUE_PROFILING_ENABLE
+    if (properties & (std.u64.MAX ^ valid_props)) != 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    if (properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_QUEUE_PROPERTIES)
+    }
+    if device != CL_CPU_DEVICE_ID {
+        return cl_fail_ptr(err_va, CL_INVALID_DEVICE)
+    }
+    if !cl.contexts.contains(ctx) {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    let .Some(h) = cl_alloc_handle(mut cl) else {
+        return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+    }
+    let _ = cl_retain_context(mut cl, ctx)
+    cl.queues.insert(h, ClQueue {
+        properties
+        running: false
+        head_seq: 0u64
+        tail_seq: 0u64
+        pending: Map.new()
+        ref_count: 1u32
+        context: ctx
+    })
+    wr_opt_i32(err_va, CL_SUCCESS)
+    h
+}
+
+priv fn cl_release_command_queue(
+    mut cl: ClCpuState,
+    queue: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = cl.queues.remove(queue) else { return CL_INVALID_COMMAND_QUEUE }
+    if q.ref_count > 1u32 {
+        q.ref_count -= 1u32
+        cl.queues.insert(queue, move q)
+    } else {
+        let ctx = q.context
+        for p in q.pending.values_view() {
+            match p.work {
+                .NativeKernel { args_va, args_alloc_len, .. } => {
+                    free_rw_pages(args_va, args_alloc_len)
+                }
+                _ => {}
+            }
+        }
+        cl_release_context_ref(mut cl, ctx)
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_set_command_queue_property(
+    mut cl: ClCpuState,
+    queue: u64,
+    flags: u64,
+    enable: u32,
+    old_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = cl.queues.remove(queue) else { return CL_INVALID_COMMAND_QUEUE }
+    let valid = CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE
+    if (flags & (std.u64.MAX ^ valid)) != 0u64 {
+        cl.queues.insert(queue, move q)
+        return CL_INVALID_VALUE
+    }
+    if (flags & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0u64 {
+        cl.queues.insert(queue, move q)
+        return CL_INVALID_QUEUE_PROPERTIES
+    }
+    wr_opt_u64(old_va, q.properties)
+    if enable != 0u32 {
+        q.properties = q.properties | flags
+    } else {
+        q.properties = q.properties & (std.u64.MAX ^ flags)
+    }
+    cl.queues.insert(queue, move q)
+    CL_SUCCESS
+}
+
+priv fn cl_retain_object(mut cl: ClCpuState, kind: ClObjKind, handle: u64) -> i32 {
+    if handle == 0u64 {
+        return cl_kind_error(kind)
+    }
+    match kind {
+        .Device => if handle == CL_CPU_DEVICE_ID { CL_SUCCESS } else { CL_INVALID_DEVICE }
+        .Queue => {
+            let .Some(q) = cl.queues.remove(handle) else { return CL_INVALID_COMMAND_QUEUE }
+            if q.ref_count == std.u32.MAX {
+                cl.queues.insert(handle, move q)
+                return CL_OUT_OF_HOST_MEMORY
+            }
+            q.ref_count += 1u32
+            cl.queues.insert(handle, move q)
+            CL_SUCCESS
+        }
+        .Event => {
+            let .Some(e) = cl.events.remove(handle) else { return CL_INVALID_EVENT }
+            if e.ref_count == std.u32.MAX {
+                cl.events.insert(handle, move e)
+                return CL_OUT_OF_HOST_MEMORY
+            }
+            e.ref_count += 1u32
+            cl.events.insert(handle, move e)
+            CL_SUCCESS
+        }
+        .Mem => {
+            let .Some(b) = cl.buffers.remove(handle) else { return CL_INVALID_MEM_OBJECT }
+            if b.ref_count == std.u32.MAX {
+                cl.buffers.insert(handle, move b)
+                return CL_OUT_OF_HOST_MEMORY
+            }
+            b.ref_count += 1u32
+            cl.buffers.insert(handle, move b)
+            CL_SUCCESS
+        }
+        .Program => {
+            let .Some(p) = cl.programs.remove(handle) else { return CL_INVALID_PROGRAM }
+            if p.ref_count == std.u32.MAX {
+                cl.programs.insert(handle, move p)
+                return CL_OUT_OF_HOST_MEMORY
+            }
+            p.ref_count += 1u32
+            cl.programs.insert(handle, move p)
+            CL_SUCCESS
+        }
+        _ => cl_kind_error(kind)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object info queries
+// ---------------------------------------------------------------------------
+
+priv fn cl_get_object_info(
+    cl: ClCpuState,
+    kind: ClObjKind,
+    handle: u64,
+    name: u32,
+    size: u64,
+    data_va: u64,
+    actual_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 {
+        return cl_kind_error(kind)
+    }
+    match kind {
+        .Context => {
+            let .Some(c) = cl.contexts.get_view(handle) else { return CL_INVALID_CONTEXT }
+            match name {
+                0x1080u32 => cl_write_info_u32(c.ref_count, size, data_va, actual_va)
+                0x1081u32 => cl_write_info_u64(CL_CPU_DEVICE_ID, size, data_va, actual_va)
+                0x1082u32 => {
+                    let need = c.properties.len() * 8u64
+                    if data_va != 0u64 {
+                        if size < need {
+                            return CL_INVALID_VALUE
+                        }
+                        for i in 0u64..c.properties.len() {
+                            wr_u64(data_va + i * 8u64, c.properties[i])
+                        }
+                    }
+                    wr_opt_u64(actual_va, need)
+                    CL_SUCCESS
+                }
+                0x1083u32 => cl_write_info_u32(1u32, size, data_va, actual_va)
+                _ => CL_INVALID_VALUE
+            }
+        }
+        .Queue => {
+            let .Some(q) = cl.queues.get_view(handle) else { return CL_INVALID_COMMAND_QUEUE }
+            match name {
+                0x1090u32 => cl_write_info_u64(q.context, size, data_va, actual_va)
+                0x1091u32 => cl_write_info_u64(CL_CPU_DEVICE_ID, size, data_va, actual_va)
+                0x1092u32 => cl_write_info_u32(q.ref_count, size, data_va, actual_va)
+                0x1093u32 => cl_write_info_u64(q.properties, size, data_va, actual_va)
+                _ => CL_INVALID_VALUE
+            }
+        }
+        .Mem => {
+            let .Some(b) = cl.buffers.get_view(handle) else { return CL_INVALID_MEM_OBJECT }
+            match name {
+                0x1100u32 => cl_write_info_u32(0x10F0u32, size, data_va, actual_va)
+                0x1101u32 => cl_write_info_u64(b.flags, size, data_va, actual_va)
+                0x1102u32 => cl_write_info_u64(b.size, size, data_va, actual_va)
+                0x1103u32 => {
+                    let hp = if (b.flags & CL_MEM_USE_HOST_PTR) != 0u64 { b.data_va } else { 0u64 }
+                    cl_write_info_u64(hp, size, data_va, actual_va)
+                }
+                0x1104u32 => cl_write_info_u32(b.maps.len().to_u32(), size, data_va, actual_va)
+                0x1105u32 => cl_write_info_u32(b.ref_count, size, data_va, actual_va)
+                0x1106u32 => cl_write_info_u64(b.context, size, data_va, actual_va)
+                0x1107u32 => cl_write_info_u64(b.parent, size, data_va, actual_va)
+                0x1108u32 => cl_write_info_u64(b.offset, size, data_va, actual_va)
+                _ => CL_INVALID_VALUE
+            }
+        }
+        .Program => {
+            let .Some(p) = cl.programs.get_view(handle) else { return CL_INVALID_PROGRAM }
+            match name {
+                0x1160u32 => cl_write_info_u32(p.ref_count, size, data_va, actual_va)
+                0x1161u32 => cl_write_info_u64(p.context, size, data_va, actual_va)
+                0x1162u32 => cl_write_info_u32(1u32, size, data_va, actual_va)
+                0x1163u32 => cl_write_info_u64(CL_CPU_DEVICE_ID, size, data_va, actual_va)
+                0x1164u32 => cl_write_info_bytes(p.source.view_of(), size, data_va, actual_va)
+                0x1165u32 => cl_write_info_u64(0u64, size, data_va, actual_va)
+                0x1166u32 => {
+                    // Single pointer slot for the 1 root device; leave target untouched.
+                    if data_va != 0u64 && size < 8u64 {
+                        return CL_INVALID_VALUE
+                    }
+                    wr_opt_u64(actual_va, 8u64)
+                    CL_SUCCESS
+                }
+                0x1167u32 | 0x1168u32 => CL_INVALID_PROGRAM_EXECUTABLE
+                _ => CL_INVALID_VALUE
+            }
+        }
+        .Event => {
+            let .Some(e) = cl.events.get_view(handle) else { return CL_INVALID_EVENT }
+            match name {
+                0x11D0u32 => cl_write_info_u64(e.queue, size, data_va, actual_va)
+                0x11D1u32 => cl_write_info_u32(e.command_type, size, data_va, actual_va)
+                0x11D2u32 => cl_write_info_u32(e.ref_count, size, data_va, actual_va)
+                0x11D3u32 => cl_write_info_i32(e.status, size, data_va, actual_va)
+                0x11D4u32 => cl_write_info_u64(e.context, size, data_va, actual_va)
+                _ => CL_INVALID_VALUE
+            }
+        }
+        .Profile => {
+            let .Some(e) = cl.events.get_view(handle) else { return CL_INVALID_EVENT }
+            if name < 0x1280u32 || name > 0x1283u32 {
+                return CL_INVALID_VALUE
+            }
+            if !e.has_times || e.status != CL_COMPLETE {
+                return CL_PROFILING_INFO_NOT_AVAILABLE
+            }
+            let ts = match name {
+                0x1280u32 => e.t_queued
+                0x1281u32 => e.t_submit
+                0x1282u32 => e.t_start
+                _ => e.t_end
+            }
+            cl_write_info_u64(ts, size, data_va, actual_va)
+        }
+        _ => cl_kind_error(kind)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Programs & kernels (honest compiler-unavailable semantics on CPU fallback)
+// ---------------------------------------------------------------------------
+
+priv fn cl_create_program_with_source(
+    mut cl: ClCpuState,
+    ctx: u64,
+    count: u32,
+    strings_va: u64,
+    lengths_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if count == 0u32 || strings_va == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let source: Vec<u8> = []
+    for i in 0u64..count.to_u64() {
+        let .Some(sva) = checked_elem_va(strings_va, i, 8u64) else {
+            return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+        }
+        let s_ptr = rd_u64(sva)
+        if s_ptr == 0u64 {
+            return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+        }
+        let explicit_len: u64 = if lengths_va == 0u64 {
+            0u64
+        } else {
+            let .Some(lva) = checked_elem_va(lengths_va, i, 8u64) else {
+                return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+            }
+            rd_u64(lva)
+        }
+        let rem = CL_MAX_SOURCE_BYTES - source.len()
+        if explicit_len == 0u64 {
+            let .Some(chunk) = read_cstr_bytes_bounded(s_ptr, rem) else {
+                return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+            }
+            for j in 0u64..chunk.len() {
+                source.push(chunk[j])
+            }
+        } else {
+            if explicit_len >= rem || !guest_range_ok(s_ptr, explicit_len) {
+                return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+            }
+            for j in 0u64..explicit_len {
+                source.push(rd_u8(s_ptr + j))
+            }
+        }
+    }
+    if !cl.contexts.contains(ctx) {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    let .Some(h) = cl_alloc_handle(mut cl) else {
+        return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+    }
+    source.push(0u8)
+    let _ = cl_retain_context(mut cl, ctx)
+    cl.programs.insert(h, ClProgram {
+        ref_count: 1u32
+        context: ctx
+        source: move source
+        build_status: CL_BUILD_NONE
+        build_options: ""
+        build_log: ""
+    })
+    wr_opt_i32(err_va, CL_SUCCESS)
+    h
+}
+
+priv fn cl_build_program(
+    mut cl: ClCpuState,
+    program: u64,
+    num_devices: u32,
+    device_list_va: u64,
+    options_va: u64,
+    pfn_notify: u64,
+    user_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if (num_devices > 0u32 && device_list_va == 0u64)
+        || (num_devices == 0u32 && device_list_va != 0u64)
+        || (pfn_notify == 0u64 && user_data != 0u64)
+    {
+        return CL_INVALID_VALUE
+    }
+    for i in 0u64..num_devices.to_u64() {
+        let .Some(dva) = checked_elem_va(device_list_va, i, 8u64) else {
+            return CL_INVALID_DEVICE
+        }
+        if rd_u64(dva) != CL_CPU_DEVICE_ID {
+            return CL_INVALID_DEVICE
+        }
+    }
+    let opts = read_cstr_lossy(options_va)
+    let .Some(p) = cl.programs.remove(program) else { return CL_INVALID_PROGRAM }
+    p.build_options = move opts
+    p.build_status = CL_BUILD_ERROR
+    p.build_log = CL_BUILD_UNSUPPORTED_LOG.clone()
+    cl.programs.insert(program, move p)
+    if pfn_notify != 0u64 {
+        invoke_guest_callback_direct(pfn_notify, program, user_data)
+    }
+    CL_BUILD_PROGRAM_FAILURE
+}
+
+priv fn cl_get_program_build_info(
+    cl: ClCpuState,
+    program: u64,
+    device: u64,
+    param_name: u32,
+    param_size: u64,
+    param_va: u64,
+    size_ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if device != CL_CPU_DEVICE_ID {
+        return CL_INVALID_DEVICE
+    }
+    let .Some(p) = cl.programs.get_view(program) else { return CL_INVALID_PROGRAM }
+    match param_name {
+        CL_PROGRAM_BUILD_STATUS => cl_write_info_i32(p.build_status, param_size, param_va, size_ret_va)
+        CL_PROGRAM_BUILD_OPTIONS => cl_write_info_cstr(p.build_options, param_size, param_va, size_ret_va)
+        CL_PROGRAM_BUILD_LOG => cl_write_info_cstr(p.build_log, param_size, param_va, size_ret_va)
+        CL_PROGRAM_BINARY_TYPE => {
+            cl_write_info_u32(CL_PROGRAM_BINARY_TYPE_NONE, param_size, param_va, size_ret_va)
+        }
+        _ => CL_INVALID_VALUE
+    }
+}
+
+priv fn cl_release_program(mut cl: ClCpuState, program: u64) -> i32 {
+    let .Some(p) = cl.programs.remove(program) else { return CL_INVALID_PROGRAM }
+    if p.ref_count > 1u32 {
+        p.ref_count -= 1u32
+        cl.programs.insert(program, move p)
+    } else {
+        cl_release_context_ref(mut cl, p.context)
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_create_program_with_binary(
+    cl: ClCpuState,
+    ctx: u64,
+    n: u32,
+    devices_va: u64,
+    lengths_va: u64,
+    binaries_va: u64,
+    status_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if ctx == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    if n == 0u32 || devices_va == 0u64 || lengths_va == 0u64 || binaries_va == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let devs = match cl_read_handles(n, devices_va, CL_INVALID_DEVICE) {
+        .Ok(v) => move v
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    let lens = match cl_read_u64_array(lengths_va, n, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    let bins = match cl_read_u64_array(binaries_va, n, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    for i in 0u64..n.to_u64() {
+        if lens[i] == 0u64 || !cl_readable(bins[i], lens[i], 1u64) {
+            return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+        }
+    }
+    if status_va != 0u64 && !cl_writable(status_va, n.to_u64(), 4u64) {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    if !cl_exists(cl, .Context, ctx) {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    for i in 0u64..devs.len() {
+        if devs[i] != CL_CPU_DEVICE_ID {
+            return cl_fail_ptr(err_va, CL_INVALID_DEVICE)
+        }
+    }
+    if status_va != 0u64 {
+        for i in 0u64..n.to_u64() {
+            wr_u32(status_va + i * 4u64, CL_INVALID_BINARY.cast_unsigned())
+        }
+    }
+    cl_fail_ptr(err_va, CL_INVALID_BINARY)
+}
+
+priv fn cl_create_program_with_builtin_kernels(
+    cl: ClCpuState,
+    ctx: u64,
+    n: u32,
+    devices_va: u64,
+    names_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if ctx == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    if n == 0u32 || devices_va == 0u64 || !cl_readable(names_va, 1u64, 1u64) || rd_u8(names_va) == 0u8 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let devs = match cl_read_handles(n, devices_va, CL_INVALID_DEVICE) {
+        .Ok(v) => move v
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    if !cl_exists(cl, .Context, ctx) {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    for i in 0u64..devs.len() {
+        if devs[i] != CL_CPU_DEVICE_ID {
+            return cl_fail_ptr(err_va, CL_INVALID_DEVICE)
+        }
+    }
+    cl_fail_ptr(err_va, CL_INVALID_VALUE)
+}
+
+priv fn cl_compile_program(
+    cl: ClCpuState,
+    program: u64,
+    n: u32,
+    devices_va: u64,
+    hdr_count: u32,
+    headers_va: u64,
+    names_va: u64,
+    notify: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if program == 0u64 {
+        return CL_INVALID_PROGRAM
+    }
+    if !cl_valid_notification(notify, data) {
+        return CL_INVALID_VALUE
+    }
+    let devs = match cl_read_handles(n, devices_va, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let hdrs = match cl_read_handles(hdr_count, headers_va, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let names = match cl_read_u64_array(names_va, hdr_count, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    for i in 0u64..names.len() {
+        if names[i] == 0u64 {
+            return CL_INVALID_VALUE
+        }
+    }
+    if !cl_exists(cl, .Program, program) {
+        return CL_INVALID_PROGRAM
+    }
+    for i in 0u64..hdrs.len() {
+        if !cl_exists(cl, .Program, hdrs[i]) {
+            return CL_INVALID_PROGRAM
+        }
+    }
+    for i in 0u64..devs.len() {
+        if devs[i] != CL_CPU_DEVICE_ID {
+            return CL_INVALID_DEVICE
+        }
+    }
+    CL_COMPILER_NOT_AVAILABLE
+}
+
+priv fn cl_link_program(
+    cl: ClCpuState,
+    ctx: u64,
+    n: u32,
+    devices_va: u64,
+    count: u32,
+    inputs_va: u64,
+    notify: u64,
+    data: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if ctx == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    if !cl_valid_notification(notify, data) || count == 0u32 || inputs_va == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let devs = match cl_read_handles(n, devices_va, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    let inputs = match cl_read_handles(count, inputs_va, CL_INVALID_PROGRAM) {
+        .Ok(v) => move v
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    if !cl_exists(cl, .Context, ctx) {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    for i in 0u64..inputs.len() {
+        if !cl_exists(cl, .Program, inputs[i]) {
+            return cl_fail_ptr(err_va, CL_INVALID_PROGRAM)
+        }
+    }
+    for i in 0u64..devs.len() {
+        if devs[i] != CL_CPU_DEVICE_ID {
+            return cl_fail_ptr(err_va, CL_INVALID_DEVICE)
+        }
+    }
+    cl_fail_ptr(err_va, CL_LINKER_NOT_AVAILABLE)
+}
+
+priv fn cl_create_kernel(
+    cl: ClCpuState,
+    program: u64,
+    name_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let .Some(p) = cl.programs.get_view(program) else {
+        return cl_fail_ptr(err_va, CL_INVALID_PROGRAM)
+    }
+    let code = if p.build_status == CL_BUILD_SUCCESS {
+        CL_INVALID_KERNEL_NAME
+    } else {
+        CL_INVALID_PROGRAM_EXECUTABLE
+    }
+    cl_fail_ptr(err_va, code)
+}
+
+priv fn cl_create_kernels_in_program(cl: ClCpuState, program: u64) -> i32 {
+    if program == 0u64 || !cl_exists(cl, .Program, program) {
+        return CL_INVALID_PROGRAM
+    }
+    CL_INVALID_PROGRAM_EXECUTABLE
+}
+
+priv fn cl_unload_platform_compiler(platform: u64) -> i32 {
+    if platform == CL_CPU_PLATFORM_ID { CL_SUCCESS } else { CL_INVALID_PLATFORM }
+}

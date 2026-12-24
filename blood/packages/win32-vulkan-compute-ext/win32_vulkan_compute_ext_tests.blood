@@ -1,0 +1,982 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/{nvcuda,opencl,vulkan_1}.rs tests.
+
+/// Unit tests for `win32_vulkan_compute_ext` (Wave W5 slot `0x71`).
+namespace win32_vulkan_compute_ext
+
+// ---------------------------------------------------------------------------
+// Test helpers & mock `VulkanComputeExtHost` backed by caller-owned `PROT_RW`
+// ---------------------------------------------------------------------------
+
+// Mock layout in `state_va` (4096 bytes):
+//   +0x00: u32 vk_available
+//   +0x04: u32 vk_version
+//   +0x08: u64 vk_valid_device
+//   +0x10: u32 vk_cmd_mode (0 = NoDriver, 1 = ExtensionNotPresent, 2 = Handled)
+//   +0x14: u32 vk_enum_status (i32 bits)
+//   +0x18: u32 vk_enum_cap_seen
+//   +0x1C: u32 vk_enum_ret_count
+//   +0x20: u32 vk_enum_has_items
+//   +0x24: u32 cl_native_apple_ext
+//   +0x28: u32 vk_bind_calls
+//   +0x2C: u32 vk_bind_points_mask
+//   +0x30: u64 vk_last_index_buf
+//   +0x38: u32 vk_last_pc_size
+//   +0x3C: u32 vk_last_stipple_pattern
+//   +0x40: u32 vk_push_set_mask
+//   +0x44: u32 vk_push_tmpl_calls
+//   +0x48: u32 cb_count
+//   +0x4C: u32 _pad
+//   +0x50: 8 * (u64 fn_va, u64 a0, u64 a1, u64 a2) = 256 bytes (up to +0x150)
+//   +0x150: u64 vk_u64_ret
+//   +0x158: u64 vk_last_stipple_factor
+//   +0x160: u64 native_kernel_patched_ptr_seen
+//   +0x168: u32 cb_clobber_last_error
+
+priv layer MockHost(sv: u64): VulkanComputeExtHost needs { port_guest_mem.GuestMemSys } {
+    fn vk_is_available() -> bool { rd_u32(sv + 0x00u64) != 0u32 }
+    fn vk_instance_version() -> u32 { rd_u32(sv + 0x04u64) }
+    fn vk_is_valid_device(device: u64) -> bool {
+        let valid = rd_u64(sv + 0x08u64)
+        valid != 0u64 && device == valid
+    }
+    fn vk_cmd_call(
+        name: str,
+        _cmd: u64,
+        a1: u64,
+        a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+    ) -> VkHostCallStatus {
+        if name == "vkCmdSetLineStipple" {
+            wr_u64(sv + 0x158u64, a1)
+            wr_u32(sv + 0x3Cu64, (a2 & 0xFFFF_FFFFu64).to_u32())
+            return .Handled
+        }
+        match rd_u32(sv + 0x10u64) {
+            1u32 => .ExtensionNotPresent
+            2u32 => .Handled
+            _ => .NoDriver
+        }
+    }
+    fn vk_cmd_bind_descriptor_sets(
+        _cmd: u64,
+        bind_point: u32,
+        _layout: u64,
+        _first_set: u32,
+        _set_count: u32,
+        _sets_va: u64,
+        _dyn_count: u32,
+        _dyn_offsets_va: u64,
+    ) -> VkHostCallStatus {
+        wr_u32(sv + 0x28u64, rd_u32(sv + 0x28u64) + 1u32)
+        if bind_point < 8u32 {
+            wr_u32(sv + 0x2Cu64, rd_u32(sv + 0x2Cu64) | (1u32 << bind_point))
+        }
+        .Handled
+    }
+    fn vk_cmd_bind_index_buffer(
+        _cmd: u64,
+        buffer: u64,
+        _offset: u64,
+        _index_type: u32,
+    ) -> VkHostCallStatus {
+        wr_u64(sv + 0x30u64, buffer)
+        .Handled
+    }
+    fn vk_cmd_push_constants(
+        _cmd: u64,
+        _layout: u64,
+        _stages: u32,
+        _offset: u32,
+        size: u32,
+        _values_va: u64,
+    ) -> VkHostCallStatus {
+        wr_u32(sv + 0x38u64, size)
+        .Handled
+    }
+    fn vk_cmd_push_descriptor_set(
+        _cmd: u64,
+        bind_point: u32,
+        _layout: u64,
+        _set_idx: u32,
+        _count: u32,
+        _writes_va: u64,
+    ) -> VkHostCallStatus {
+        if bind_point < 8u32 {
+            wr_u32(sv + 0x40u64, rd_u32(sv + 0x40u64) | (1u32 << bind_point))
+        }
+        .Handled
+    }
+    fn vk_cmd_push_descriptor_set_with_template(
+        _cmd: u64,
+        _tmpl: u64,
+        _layout: u64,
+        _set_idx: u32,
+        _data_va: u64,
+    ) -> VkHostCallStatus {
+        wr_u32(sv + 0x44u64, rd_u32(sv + 0x44u64) + 1u32)
+        .Handled
+    }
+    fn vk_result_call(_name: str, _obj: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> i32 {
+        VK_SUCCESS
+    }
+    fn vk_void_call(
+        _name: str,
+        _obj: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+    ) -> VkHostCallStatus {
+        .Handled
+    }
+    fn vk_u64_call(_name: str, _obj: u64, _a1: u64) -> u64 { rd_u64(sv + 0x150u64) }
+    fn vk_create_handle(_name: str, _obj: u64, _a1: u64, _info_va: u64) -> (i32, u64) {
+        (VK_SUCCESS, 0xCAFE_1234u64)
+    }
+    fn vk_enumerate_u32(
+        _name: str,
+        _obj: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        capacity: u32,
+        has_items: bool,
+        _items_va: u64,
+    ) -> (i32, u32) {
+        wr_u32(sv + 0x18u64, capacity)
+        wr_u32(sv + 0x20u64, if has_items { 1u32 } else { 0u32 })
+        (rd_u32(sv + 0x14u64).cast_signed(), rd_u32(sv + 0x1Cu64))
+    }
+    fn vk_get_u32(_name: str, _obj: u64, _a1: u64) -> (i32, u32) { (VK_SUCCESS, 0x5u32) }
+    fn vk_get_extent2d(_name: str, _obj: u64, _info_va: u64) -> (VkHostCallStatus, u32, u32) {
+        (.Handled, 16u32, 32u32)
+    }
+    fn vk_get_display_plane_caps(
+        _physical: u64,
+        _mode: u64,
+        _plane: u32,
+    ) -> (i32, VkDisplayPlaneCaps) {
+        let c = VkDisplayPlaneCaps.zero()
+        c.words[0] = 7u32
+        c.words[16] = 99u32
+        (VK_SUCCESS, move c)
+    }
+    fn vk_get_fault_data(
+        _device: u64,
+        _behavior: u32,
+        _capacity: u32,
+        _has_faults: bool,
+        _faults_va: u64,
+    ) -> (i32, u32, u32) {
+        (VK_SUCCESS, 2u32, 3u32)
+    }
+    fn vk_sync_surface_layer(_surface: u64) {}
+    fn vk_remember_swapchain(_device: u64, _swapchain: u64, _info_va: u64) {}
+    fn vk_private_data_create(_device: u64, _info_va: u64) -> Option<(i32, u64)> { .None }
+    fn vk_private_data_destroy(_device: u64, _slot: u64) -> bool { false }
+    fn vk_private_data_set(
+        _device: u64,
+        _obj_type: u32,
+        _obj_handle: u64,
+        _slot: u64,
+        _data: u64,
+    ) -> Option<i32> {
+        .None
+    }
+    fn vk_private_data_get(
+        _device: u64,
+        _obj_type: u32,
+        _obj_handle: u64,
+        _slot: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn cl_native_available() -> bool { rd_u32(sv + 0x24u64) != 0u32 }
+    fn cl_native_dispatch(_name: str, _args: ClCallArgs) -> Option<u64> { .None }
+    fn cl_has_apple_destructor_ext(_platform: u64) -> bool { rd_u32(sv + 0x24u64) != 0u32 }
+    fn is_callable(va: u64) -> bool { va != 0u64 }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { guest_range_ok(addr, len) }
+    fn call_guest(
+        fn_va: u64,
+        rcx: u64,
+        rdx: u64,
+        r8: u64,
+        _r9: u64,
+    ) -> u64 fails { HostCallbackError } {
+        let idx = rd_u32(sv + 0x48u64).to_u64()
+        if idx < 8u64 {
+            let slot = sv + 0x50u64 + idx * 32u64
+            wr_u64(slot, fn_va)
+            wr_u64(slot + 8u64, rcx)
+            wr_u64(slot + 16u64, rdx)
+            wr_u64(slot + 24u64, r8)
+        }
+        wr_u32(sv + 0x48u64, (idx + 1u64).to_u32())
+        if fn_va == 0x2222_0000u64 && rcx != 0u64 {
+            wr_u64(sv + 0x160u64, rd_u64(rcx))
+            let patched = rd_u64(rcx)
+            if patched != 0u64 {
+                wr_u32(patched, rd_u32(patched) + 42u32)
+            }
+        }
+        if rd_u32(sv + 0x168u64) != 0u32 {
+            win32_rt_base.tls_set_last_error(0xBEEFu32)
+        }
+        0u64
+    }
+    fn cpu_count() -> u32 { 8u32 }
+    fn total_memory_bytes() -> u64 { 8u64 * 1024u64 * 1024u64 * 1024u64 }
+    fn monotonic_ns() -> u64 { 0u64 }
+}
+
+priv fn write_guest_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    wr_bytes(va, raw.view_of())
+    wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn make_stack_args(
+    rsp: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(rsp + 0x20u64, a4)
+    wr_u64(rsp + 0x28u64, a5)
+    wr_u64(rsp + 0x30u64, a6)
+    wr_u64(rsp + 0x38u64, a7)
+    wr_u64(rsp + 0x40u64, a8)
+    wr_u64(rsp + 0x48u64, a9)
+}
+
+priv fn call_export(
+    mut st: VulkanComputeExtState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let .Some(id) = export_id_by_name(dll, name) else { return 0xDEAD_DEADu64 }
+    let va = export_va(id)
+    dispatch_token_with_host(mut st, va, a) ?? 0xDEAD_DEADu64
+}
+
+priv fn as_i32(rax: u64) -> i32 {
+    (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Export tables, sorting, band bounds, and `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+test "export tables are strictly sorted and fit within slot 0x71 band" {
+    assert DISPATCH_BASE == 0xFFFF_4000_7100_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 184u64
+    assert FORWARD_COUNT == 22u64
+    assert TOTAL_REGISTRY_ENTRIES == 206u64
+    assert DISPATCH_END < DISPATCH_LIMIT
+
+    for i in 1u64..VULKAN_EXPORT_COUNT {
+        assert cmp_ascii(VULKAN_EXPORT_NAMES[i - 1u64], VULKAN_EXPORT_NAMES[i]) < 0i32
+    }
+    for i in 1u64..VULKAN_FORWARD_COUNT {
+        assert cmp_ascii(VULKAN_FORWARD_NAMES[i - 1u64].0, VULKAN_FORWARD_NAMES[i].0) < 0i32
+    }
+    for i in 1u64..OPENCL_EXPORT_COUNT {
+        assert cmp_ascii(OPENCL_EXPORT_NAMES[i - 1u64], OPENCL_EXPORT_NAMES[i]) < 0i32
+    }
+    for i in 1u64..NVCUDA_EXPORT_COUNT {
+        assert cmp_ascii(NVCUDA_EXPORT_NAMES[i - 1u64], NVCUDA_EXPORT_NAMES[i]) < 0i32
+    }
+    // Verify no overlap between concrete Vulkan exports and Vulkan forward aliases.
+    for i in 0u64..VULKAN_FORWARD_COUNT {
+        assert bsearch_str(VULKAN_EXPORT_NAMES, VULKAN_FORWARD_NAMES[i].0).is_none()
+    }
+    // Verify round-trip across all 184 dense slots.
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else { assert false; break }
+        let .Some(dll) = export_dll_by_id(id) else { assert false; break }
+        assert export_id_by_name(dll, name) == .Some(id)
+        let va = export_va(id)
+        assert is_dispatch_va(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va + 1u64).is_none()
+    }
+    assert export_name_by_id(184u32).is_none()
+    assert export_dll_by_id(184u32).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    // `clSetMemObjectDestructorCallback` must stay at local index 93.
+    assert OPENCL_EXPORT_NAMES[93] == "clSetMemObjectDestructorCallback"
+    // Case-insensitive & alias DLL lookup for Vulkan.
+    assert export_id_by_name("vulkan_1.dll", "NvLL_VK_Initialize") == .Some(4u32)
+    assert export_id_by_name("nvlowlatencyvk.dll", "NvLL_VK_Initialize") == .Some(4u32)
+}
+
+test "register exports populates 206 entries skips existing concrete and resolves forwards" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg.builtin_count() == 0u64
+
+    // Pre-register a sentinel concrete `win32-vulkan` canonical export and one collision check.
+    let sentinel_va = 0xFFFF_564B_3100_0770u64
+    reg.register_export("vulkan-1.dll", .Name("vkCmdBeginRendering"), .FnPtr(sentinel_va))
+    let existing_va = 0xFFFF_564B_3100_00F0u64
+    reg.register_export("vulkan-1.dll", .Name("vkCmdClearAttachments"), .FnPtr(existing_va))
+    register_exports(mut reg)
+
+    // Pre-existing concrete entry is preserved.
+    assert (try reg.resolve_name("vulkan-1.dll", "vkCmdClearAttachments")) == .Ok(.FnPtr(existing_va))
+    // Forward resolves through canonical `win32-vulkan` export (and via `vulkan_1.dll` / `winevulkan.dll`).
+    assert (try reg.resolve_name("vulkan_1.dll", "vkCmdBeginRenderingKHR")) == .Ok(.FnPtr(sentinel_va))
+    reg.register_forward("winevulkan.dll", .Name("vkCmdBeginRenderingKHR"), "vulkan-1.dll", .Name("vkCmdBeginRenderingKHR"))
+    assert (try reg.resolve_name("winevulkan.dll", "vkCmdBeginRenderingKHR")) == .Ok(.FnPtr(sentinel_va))
+    // `nvlowlatencyvk.dll` alias resolves through `vulkan_1.dll`.
+    assert (try reg.resolve_name("nvlowlatencyvk.dll", "NvLL_VK_Initialize")) is .Ok(.FnPtr(_))
+    // Fresh registry counts all 206 entries exactly.
+    let fresh = win32_abi_core.DllRegistry.new()
+    register_exports(mut fresh)
+    assert fresh.builtin_count() == 206u64
+    assert (try fresh.resolve_name("opencl.dll", "clGetPlatformIDs")) is .Ok(.FnPtr(_))
+    assert (try fresh.resolve_name("nvcuda.dll", "cuInit")) is .Ok(.FnPtr(_))
+}
+
+// ---------------------------------------------------------------------------
+// 2. `nvcuda.dll` (28 exports)
+// ---------------------------------------------------------------------------
+
+test "nvcuda resolves procs aliases error strings and reports no device honestly" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(page) = alloc_rw_pages(4096u64) else { assert false; return }
+        defer free_rw_pages(page.0, page.1)
+        let st = VulkanComputeExtState.new()
+        assert data_exports(st).is_empty()
+
+        provide { VulkanComputeExtHost.Unavailable } {
+            assert call_export(mut st, NVCUDA_DLL, "cuInit", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == CUDA_ERROR_NO_DEVICE.to_u64()
+            assert call_export(mut st, NVCUDA_DLL, "cuInit", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) == CUDA_ERROR_INVALID_VALUE.to_u64()
+
+            let ver_va = page.0 + 1u64 // intentionally unaligned
+            assert call_export(mut st, NVCUDA_DLL, "cuDriverGetVersion", Win64Args.from_host_call(ver_va, 0u64, 0u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+            assert rd_u32(ver_va).cast_signed() == CUDA_DRIVER_VERSION
+            assert call_export(mut st, NVCUDA_DLL, "cuDriverGetVersion", Win64Args {}) == CUDA_ERROR_INVALID_VALUE.to_u64()
+
+            let cnt_va = page.0 + 9u64
+            wr_u32(cnt_va, 77u32)
+            assert call_export(mut st, NVCUDA_DLL, "cuDeviceGetCount", Win64Args.from_host_call(cnt_va, 0u64, 0u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+            assert rd_u32(cnt_va) == 0u32
+
+            assert call_export(mut st, NVCUDA_DLL, "cuDeviceGet", Win64Args.from_host_call(cnt_va, 0u64, 0u64, 0u64, 0u64)) == CUDA_ERROR_NO_DEVICE.to_u64()
+            assert rd_u32(cnt_va).cast_signed() == -1i32
+
+            let luid_va = page.0 + 0x20u64
+            let mask_va = page.0 + 0x31u64
+            wr_u64(luid_va, 0xFFFF_FFFF_FFFF_FFFFu64)
+            wr_u32(mask_va, 0xFFFF_FFFFu32)
+            assert call_export(mut st, NVCUDA_DLL, "cuDeviceGetLuid", Win64Args.from_host_call(luid_va, mask_va, 0u64, 0u64, 0u64)) == CUDA_ERROR_NO_DEVICE.to_u64()
+            assert rd_u64(luid_va) == 0u64
+            assert rd_u32(mask_va) == 0u32
+
+            // `cuGetProcAddress` resolves all 28 exports + 6 unversioned aliases.
+            let name_va = page.0 + 0x100u64
+            let pfn_va = page.0 + 0x203u64
+            for i in 0u64..NVCUDA_EXPORT_COUNT {
+                write_guest_cstr(name_va, NVCUDA_EXPORT_NAMES[i])
+                wr_u64(pfn_va, 0u64)
+                assert call_export(mut st, NVCUDA_DLL, "cuGetProcAddress", Win64Args.from_host_call(name_va, pfn_va, 12060u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+                assert rd_u64(pfn_va) == export_va(NVCUDA_SLOT_BASE + i.to_u32())
+            }
+            write_guest_cstr(name_va, "cuCtxCreate")
+            assert call_export(mut st, NVCUDA_DLL, "cuGetProcAddress", Win64Args.from_host_call(name_va, pfn_va, 12060u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+            assert rd_u64(pfn_va) == export_va(NVCUDA_SLOT_BASE)
+            write_guest_cstr(name_va, "cuDoesNotExist")
+            assert call_export(mut st, NVCUDA_DLL, "cuGetProcAddress", Win64Args.from_host_call(name_va, pfn_va, 12060u64, 0u64, 0u64)) == CUDA_ERROR_NOT_FOUND.to_u64()
+            assert rd_u64(pfn_va) == 0u64
+
+            // `cuGetErrorName` / `cuGetErrorString` materialize valid guest C strings (and cache them).
+            let out_va = page.0 + 0x221u64
+            assert call_export(mut st, NVCUDA_DLL, "cuGetErrorName", Win64Args.from_host_call(CUDA_ERROR_NO_DEVICE.to_u64(), out_va, 0u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+            let s_va = rd_u64(out_va)
+            assert read_cstr_strict(s_va) == .Some("CUDA_ERROR_NO_DEVICE")
+            assert call_export(mut st, NVCUDA_DLL, "cuGetErrorName", Win64Args.from_host_call(CUDA_ERROR_NO_DEVICE.to_u64(), out_va, 0u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+            assert rd_u64(out_va) == s_va
+            assert call_export(mut st, NVCUDA_DLL, "cuGetErrorString", Win64Args.from_host_call(CUDA_SUCCESS.to_u64(), out_va, 0u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+            assert read_cstr_strict(rd_u64(out_va)) == .Some("no error")
+            assert call_export(mut st, NVCUDA_DLL, "cuGetErrorName", Win64Args.from_host_call(12345u64, out_va, 0u64, 0u64, 0u64)) == CUDA_ERROR_INVALID_VALUE.to_u64()
+            assert rd_u64(out_va) == 0u64
+
+            // External semaphore async: 0 succeeds, >0 reports NO_DEVICE.
+            assert call_export(mut st, NVCUDA_DLL, "cuSignalExternalSemaphoresAsync", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == CUDA_SUCCESS.to_u64()
+            assert call_export(mut st, NVCUDA_DLL, "cuWaitExternalSemaphoresAsync", Win64Args.from_host_call(0u64, 0u64, 1u64, 0u64, 0u64)) == CUDA_ERROR_NO_DEVICE.to_u64()
+        }
+
+        // `dispatch_va_xmm` works on integer slots and `destroy` is idempotent.
+        let .Some(init_id) = export_id_by_name(NVCUDA_DLL, "cuInit") else { assert false; return }
+        let .Some(xres) = dispatch_va_xmm(mut st, DISPATCH_BASE, DISPATCH_STRIDE, export_va(init_id), Win64Args {}, Win64XmmArgs {}) else {
+            assert false
+            return
+        }
+        assert xres.rax == CUDA_ERROR_NO_DEVICE.to_u64() && !xres.returns_xmm0
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_token(mut st, export_va(init_id), Win64Args {}).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `vulkan-1.dll` extended handlers (NvLL, private data, maint5/6, display, SC)
+// ---------------------------------------------------------------------------
+
+test "vulkan nvll private data maintenance lowering display and sc validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(mock_pg) = alloc_rw_pages(4096u64) else { assert false; return }
+        defer free_rw_pages(mock_pg.0, mock_pg.1)
+        let .Some(buf_pg) = alloc_rw_pages(4096u64) else { assert false; return }
+        defer free_rw_pages(buf_pg.0, buf_pg.1)
+        let sv = mock_pg.0
+        let bp = buf_pg.0
+        let rsp = bp + 0x800u64
+        let st = VulkanComputeExtState.new()
+        defer st.destroy()
+
+        // Default `.Unavailable`: NvLL returns -3, InitLowLatencyDevice zeroes semaphore, private data fails closed.
+        let sem_va = bp + 1u64
+        wr_u64(sem_va, 0x1234u64)
+        provide { VulkanComputeExtHost.Unavailable } {
+            assert as_i32(call_export(mut st, VULKAN_DLL, "NvLL_VK_Initialize", Win64Args {})) == NVLL_VK_NO_IMPLEMENTATION
+            assert as_i32(call_export(mut st, VULKAN_DLL, "NvLL_VK_InitLowLatencyDevice", Win64Args.from_host_call(0x10u64, sem_va, 0u64, 0u64, 0u64))) == NVLL_VK_NO_IMPLEMENTATION
+            assert rd_u64(sem_va) == 0u64
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreatePrivateDataSlot", Win64Args.from_host_call(0x10u64, bp + 0x20u64, 0u64, sem_va, 0u64))) == VK_ERROR_INCOMPATIBLE_DRIVER
+            // Sparse memory requirements writes 0 when driver unavailable.
+            let cnt_va = bp + 0x10u64
+            wr_u32(cnt_va, 99u32)
+            let _ = call_export(mut st, VULKAN_DLL, "vkGetDeviceImageSparseMemoryRequirements", Win64Args.from_host_call(0x10u64, bp + 0x20u64, cnt_va, 0u64, 0u64))
+            assert rd_u32(cnt_va) == 0u32
+            assert call_export(mut st, VULKAN_DLL, "vkGetBufferOpaqueCaptureAddress", Win64Args.from_host_call(0x10u64, bp + 0x20u64, 0u64, 0u64, 0u64)) == 0u64
+        }
+
+        // Enable MockHost with Vulkan 1.3 and maintenance5/6 fallback (`.ExtensionNotPresent`).
+        let dev = 0x5555_0001u64
+        wr_u32(sv + 0x00u64, 1u32)
+        wr_u32(sv + 0x04u64, (1u32 << 22u32) | (3u32 << 12u32))
+        wr_u64(sv + 0x08u64, dev)
+        wr_u32(sv + 0x10u64, 1u32)
+        wr_u64(sv + 0x150u64, 0xABCD_EF01u64)
+
+        provide { MockHost(sv) } {
+            // Private data slot lifecycle (wrong sType rejected, valid slot set/get/default-0/forget).
+            let ci = bp + 0x41u64 // unaligned
+            let slot_out = bp + 0x73u64
+            let val_out = bp + 0x85u64
+            wr_u32(ci, 1_000_295_000u32) // wrong sType (features, not slot create info)
+            wr_u64(ci + 8u64, 0u64)
+            wr_u32(ci + 16u64, 0u32)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreatePrivateDataSlot", Win64Args.from_host_call(dev, ci, 0u64, slot_out, 0u64))) == VK_ERROR_INITIALIZATION_FAILED
+            wr_u32(ci, VK_STYPE_PRIVATE_DATA_SLOT_CREATE_INFO)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreatePrivateDataSlot", Win64Args.from_host_call(dev, ci, 0u64, slot_out, 0u64))) == VK_SUCCESS
+            let slot = rd_u64(slot_out)
+            assert slot != 0u64
+            wr_u64(val_out, 0x9999u64)
+            make_stack_args(rsp, val_out, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = call_export(mut st, VULKAN_DLL, "vkGetPrivateData", Win64Args.from_host_call(dev, 9u64, 0x777u64, slot, rsp))
+            assert rd_u64(val_out) == 0u64
+            make_stack_args(rsp, 0x1122_3344_5566_7788u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkSetPrivateData", Win64Args.from_host_call(dev, 9u64, 0x777u64, slot, rsp))) == VK_SUCCESS
+            make_stack_args(rsp, val_out, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = call_export(mut st, VULKAN_DLL, "vkGetPrivateData", Win64Args.from_host_call(dev, 9u64, 0x777u64, slot, rsp))
+            assert rd_u64(val_out) == 0x1122_3344_5566_7788u64
+            st.forget_vk_device(dev)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkSetPrivateData", Win64Args.from_host_call(dev, 9u64, 0x777u64, slot, rsp))) == VK_ERROR_INITIALIZATION_FAILED
+
+            // Maintenance6 `vkCmdBindDescriptorSets2`: graphics + compute -> both bind points; invalid RT bit -> none.
+            let bs = bp + 0x100u64
+            wr_u32(bs, VK_STYPE_BIND_DESCRIPTOR_SETS_INFO)
+            wr_u64(bs + 8u64, 0u64)
+            wr_u32(bs + 16u64, 0x31u32) // graphics + compute
+            wr_u64(bs + 24u64, 0x9001u64)
+            wr_u32(bs + 32u64, 0u32)
+            wr_u32(bs + 36u64, 0u32)
+            wr_u64(bs + 40u64, 0u64)
+            wr_u32(bs + 48u64, 0u32)
+            wr_u64(bs + 56u64, 0u64)
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdBindDescriptorSets2", Win64Args.from_host_call(0xCCu64, bs, 0u64, 0u64, 0u64))
+            assert rd_u32(sv + 0x28u64) == 2u32 && rd_u32(sv + 0x2Cu64) == 3u32
+            wr_u32(bs + 16u64, 0x101u32) // unhandled RT stage -> rejected cleanly
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdBindDescriptorSets2", Win64Args.from_host_call(0xCCu64, bs, 0u64, 0u64, 0u64))
+            assert rd_u32(sv + 0x28u64) == 2u32
+            wr_u32(bs + 16u64, 1u32)
+            wr_u64(bs + 8u64, 0x999u64) // non-null pNext -> rejected cleanly
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdBindDescriptorSets2", Win64Args.from_host_call(0xCCu64, bs, 0u64, 0u64, 0u64))
+            assert rd_u32(sv + 0x28u64) == 2u32
+
+            // Maintenance5 `vkCmdBindIndexBuffer2`: only `VK_WHOLE_SIZE` lowers.
+            make_stack_args(rsp, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdBindIndexBuffer2", Win64Args.from_host_call(0xCCu64, 0x444u64, 8u64, 12u64, rsp))
+            assert rd_u64(sv + 0x30u64) == 0u64
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdBindIndexBuffer2", Win64Args.from_host_call(0xCCu64, 0x444u64, 8u64, std.u64.MAX, rsp))
+            assert rd_u64(sv + 0x30u64) == 0x444u64
+
+            // `vkCmdPushConstants2` unaligned struct + alignment check.
+            let pc = bp + 0x201u64
+            wr_u32(pc, VK_STYPE_PUSH_CONSTANTS_INFO)
+            wr_u64(pc + 8u64, 0u64)
+            wr_u64(pc + 16u64, 0x9001u64)
+            wr_u32(pc + 24u64, 0x21u32)
+            wr_u32(pc + 28u64, 4u32)
+            wr_u32(pc + 32u64, 8u32)
+            wr_u64(pc + 40u64, bp + 0x300u64)
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdPushConstants2", Win64Args.from_host_call(0xCCu64, pc, 0u64, 0u64, 0u64))
+            assert rd_u32(sv + 0x38u64) == 8u32
+
+            // `vkCmdSetLineStipple` masks pattern to 16 bits and enforces factor `1..=256`.
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdSetLineStipple", Win64Args.from_host_call(0xCCu64, 256u64, 0xDEAD_FE01u64, 0u64, 0u64))
+            assert rd_u64(sv + 0x158u64) == 256u64 && rd_u32(sv + 0x3Cu64) == 0xFE01u32
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdSetLineStipple", Win64Args.from_host_call(0xCCu64, 257u64, 0x1234u64, 0u64, 0u64))
+            assert rd_u32(sv + 0x3Cu64) == 0xFE01u32
+
+            // Count-only enumeration never reads `*count`; error preserves `*count`.
+            let cva = bp + 0x301u64
+            wr_u32(cva, 0x5555_5555u32)
+            wr_u32(sv + 0x14u64, VK_SUCCESS.cast_unsigned())
+            wr_u32(sv + 0x1Cu64, 4u32)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkGetPhysicalDeviceDisplayPropertiesKHR", Win64Args.from_host_call(0x11u64, cva, 0u64, 0u64, 0u64))) == VK_SUCCESS
+            assert rd_u32(sv + 0x18u64) == 0u32 && rd_u32(sv + 0x20u64) == 0u32 && rd_u32(cva) == 4u32
+            wr_u32(sv + 0x14u64, VK_ERROR_INITIALIZATION_FAILED.cast_unsigned())
+            wr_u32(sv + 0x1Cu64, 0u32)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkGetPhysicalDeviceDisplayPropertiesKHR", Win64Args.from_host_call(0x11u64, cva, bp + 0x320u64, 0u64, 0u64))) == VK_ERROR_INITIALIZATION_FAILED
+            assert rd_u32(cva) == 4u32
+
+            // Vulkan SC `vkGetFaultData` rejects Vulkan 1.3 and accepts SC 1.0 variant.
+            let miss_va = bp + 0x340u64
+            let fcnt_va = bp + 0x344u64
+            make_stack_args(rsp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkGetFaultData", Win64Args.from_host_call(dev, 1u64, miss_va, fcnt_va, rsp))) == VK_ERROR_INITIALIZATION_FAILED
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkGetFaultData", Win64Args.from_host_call(dev, 0u64, miss_va, fcnt_va, rsp))) == VK_ERROR_INCOMPATIBLE_DRIVER
+            wr_u32(sv + 0x04u64, (1u32 << 29u32) | (1u32 << 22u32))
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkGetFaultData", Win64Args.from_host_call(dev, 0u64, miss_va, fcnt_va, rsp))) == VK_SUCCESS
+            assert rd_u32(miss_va) == 2u32 && rd_u32(fcnt_va) == 3u32
+
+            // Opaque capture address & rendering area granularity.
+            assert call_export(mut st, VULKAN_DLL, "vkGetBufferOpaqueCaptureAddress", Win64Args.from_host_call(dev, bp + 0x20u64, 0u64, 0u64, 0u64)) == 0xABCD_EF01u64
+            let ext_va = bp + 0x351u64
+            let _ = call_export(mut st, VULKAN_DLL, "vkGetRenderingAreaGranularity", Win64Args.from_host_call(dev, bp + 0x20u64, ext_va, 0u64, 0u64))
+            assert rd_u32(ext_va) == 16u32 && rd_u32(ext_va + 4u64) == 32u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `opencl.dll` CPU fallback runtime (buffers, rects, events, callbacks, GL)
+// ---------------------------------------------------------------------------
+
+test "opencl cpu fallback platform buffers rects events profiling and callbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(mock_pg) = alloc_rw_pages(4096u64) else { assert false; return }
+        defer free_rw_pages(mock_pg.0, mock_pg.1)
+        let .Some(pg) = alloc_rw_pages(8192u64) else { assert false; return }
+        defer free_rw_pages(pg.0, pg.1)
+        let sv = mock_pg.0
+        let bp = pg.0
+        let rsp = bp + 0x1000u64
+        let st = VulkanComputeExtState.new()
+        defer st.destroy()
+
+        // Under `.Unavailable`, `clSetEventCallback` and `clEnqueueNativeKernel` reject callbacks honestly.
+        provide { VulkanComputeExtHost.Unavailable } {
+            let np_va = bp + 1u64
+            let plat_va = bp + 11u64
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetPlatformIDs", Win64Args.from_host_call(0u64, 0u64, np_va, 0u64, 0u64))) == CL_SUCCESS
+            assert rd_u32(np_va) == 1u32
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetPlatformIDs", Win64Args.from_host_call(1u64, plat_va, 0u64, 0u64, 0u64))) == CL_SUCCESS
+            let plat = rd_u64(plat_va)
+            assert plat == CL_CPU_PLATFORM_ID
+            // Extension address returns 0 on CPU fallback.
+            let ext_str = bp + 0x20u64
+            write_guest_cstr(ext_str, "clSetMemObjectDestructorAPPLE")
+            assert call_export(mut st, OPENCL_DLL, "clGetExtensionFunctionAddress", Win64Args.from_host_call(ext_str, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        }
+
+        provide { MockHost(sv) } {
+            let err_va = bp + 0x41u64
+            let dev_va = bp + 0x51u64
+            let cnt_va = bp + 0x61u64
+            make_stack_args(rsp, cnt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetDeviceIDs", Win64Args.from_host_call(CL_CPU_PLATFORM_ID, CL_DEVICE_TYPE_GPU, 0u64, 0u64, rsp))) == CL_DEVICE_NOT_FOUND
+            assert rd_u32(cnt_va) == 0u32
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetDeviceIDs", Win64Args.from_host_call(CL_CPU_PLATFORM_ID, CL_DEVICE_TYPE_CPU, 1u64, dev_va, rsp))) == CL_SUCCESS
+            let dev = rd_u64(dev_va)
+            assert dev == CL_CPU_DEVICE_ID
+
+            // Platform name & device compiler/image flags.
+            let info_va = bp + 0x100u64
+            let info_len = bp + 0x181u64
+            make_stack_args(rsp, info_len, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetPlatformInfo", Win64Args.from_host_call(CL_CPU_PLATFORM_ID, CL_PLATFORM_NAME.to_u64(), 64u64, info_va, rsp))) == CL_SUCCESS
+            assert read_cstr_strict(info_va) == .Some("PortFactory CPU OpenCL 1.2")
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetDeviceInfo", Win64Args.from_host_call(dev, CL_DEVICE_COMPILER_AVAILABLE.to_u64(), 4u64, info_va, rsp))) == CL_SUCCESS
+            assert rd_u32(info_va) == CL_FALSE
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetDeviceInfo", Win64Args.from_host_call(dev, CL_DEVICE_IMAGE_SUPPORT.to_u64(), 4u64, info_va, rsp))) == CL_SUCCESS
+            assert rd_u32(info_va) == CL_FALSE
+
+            // Context + profiling command queue.
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let ctx = call_export(mut st, OPENCL_DLL, "clCreateContextFromType", Win64Args.from_host_call(0u64, CL_DEVICE_TYPE_DEFAULT, 0u64, 0u64, rsp))
+            assert ctx != 0u64 && rd_u32(err_va).cast_signed() == CL_SUCCESS
+            let q = call_export(mut st, OPENCL_DLL, "clCreateCommandQueue", Win64Args.from_host_call(ctx, dev, CL_QUEUE_PROFILING_ENABLE, err_va, 0u64))
+            assert q != 0u64 && rd_u32(err_va).cast_signed() == CL_SUCCESS
+
+            // Buffer create, fill, copy, overlap, sub-buffer, map/unmap, read.
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let buf_a = call_export(mut st, OPENCL_DLL, "clCreateBuffer", Win64Args.from_host_call(ctx, CL_MEM_READ_WRITE, 256u64, 0u64, rsp))
+            let buf_b = call_export(mut st, OPENCL_DLL, "clCreateBuffer", Win64Args.from_host_call(ctx, CL_MEM_READ_WRITE, 256u64, 0u64, rsp))
+            assert buf_a != 0u64 && buf_b != 0u64
+            let pat_va = bp + 0x200u64
+            wr_u32(pat_va, 0x1122_3344u32)
+            let ev_va = bp + 0x210u64
+            make_stack_args(rsp, 0u64, 16u64, 0u64, 0u64, ev_va, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueFillBuffer", Win64Args.from_host_call(q, buf_a, pat_va, 4u64, rsp))) == CL_SUCCESS
+            let ev_fill = rd_u64(ev_va)
+            // Profiling timestamps exist and are non-decreasing.
+            let t0_va = bp + 0x220u64
+            let t3_va = bp + 0x228u64
+            make_stack_args(rsp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetEventProfilingInfo", Win64Args.from_host_call(ev_fill, 0x1280u64, 8u64, t0_va, rsp))) == CL_SUCCESS
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetEventProfilingInfo", Win64Args.from_host_call(ev_fill, 0x1283u64, 8u64, t3_va, rsp))) == CL_SUCCESS
+            assert rd_u64(t3_va) >= rd_u64(t0_va)
+
+            // Overlapping self-copy fails with `CL_MEM_COPY_OVERLAP`.
+            make_stack_args(rsp, 4u64, 8u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueCopyBuffer", Win64Args.from_host_call(q, buf_a, buf_a, 0u64, rsp))) == CL_MEM_COPY_OVERLAP
+
+            // Sub-buffer alignment check (`128` bytes) + valid sub-buffer at offset 128.
+            let reg_va = bp + 0x240u64
+            wr_u64(reg_va, 64u64)
+            wr_u64(reg_va + 8u64, 32u64)
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert call_export(mut st, OPENCL_DLL, "clCreateSubBuffer", Win64Args.from_host_call(buf_a, 0u64, CL_BUFFER_CREATE_TYPE_REGION.to_u64(), reg_va, rsp)) == 0u64
+            assert rd_u32(err_va).cast_signed() == CL_MISALIGNED_SUB_BUFFER_OFFSET
+            wr_u64(reg_va, 128u64)
+            let sub = call_export(mut st, OPENCL_DLL, "clCreateSubBuffer", Win64Args.from_host_call(buf_a, 0u64, CL_BUFFER_CREATE_TYPE_REGION.to_u64(), reg_va, rsp))
+            assert sub != 0u64 && rd_u32(err_va).cast_signed() == CL_SUCCESS
+
+            // Map/unmap and read back via `clEnqueueCopyBuffer` + `clEnqueueReadBuffer`.
+            make_stack_args(rsp, 0u64, 16u64, 0u64, 0u64, 0u64, err_va)
+            let mapped = call_export(mut st, OPENCL_DLL, "clEnqueueMapBuffer", Win64Args.from_host_call(q, buf_a, CL_TRUE.to_u64(), CL_MAP_WRITE, rsp))
+            assert mapped != 0u64 && rd_u32(mapped) == 0x1122_3344u32
+            wr_u32(mapped, 100u32)
+            make_stack_args(rsp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueUnmapMemObject", Win64Args.from_host_call(q, buf_a, mapped, 0u64, rsp))) == CL_SUCCESS
+
+            // Native kernel behind a pending user event + LIFO destructor callbacks + `LastError` preservation.
+            let uev = call_export(mut st, OPENCL_DLL, "clCreateUserEvent", Win64Args.from_host_call(ctx, err_va, 0u64, 0u64, 0u64))
+            assert uev != 0u64
+            let nk_args = bp + 0x300u64
+            wr_u64(nk_args, 0u64)
+            let mems_arr = bp + 0x320u64
+            wr_u64(mems_arr, buf_a)
+            let locs_arr = bp + 0x330u64
+            wr_u64(locs_arr, nk_args)
+            let wl_va = bp + 0x340u64
+            wr_u64(wl_va, uev)
+            let nk_ev_va = bp + 0x350u64
+            make_stack_args(rsp, 1u64, mems_arr, locs_arr, 1u64, wl_va, nk_ev_va)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueNativeKernel", Win64Args.from_host_call(q, 0x2222_0000u64, nk_args, 8u64, rsp))) == CL_SUCCESS
+            // While `uev` is unsignaled, native kernel has not run and `clWaitForEvents` fails honestly without deadlock.
+            assert rd_u32(sv + 0x48u64) == 0u32
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clWaitForEvents", Win64Args.from_host_call(1u64, wl_va, 0u64, 0u64, 0u64))) == CL_INVALID_OPERATION
+
+            win32_rt_base.tls_set_last_error(0x1357u32)
+            wr_u32(sv + 0x168u64, 1u32)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetUserEventStatus", Win64Args.from_host_call(uev, CL_COMPLETE.to_u64(), 0u64, 0u64, 0u64))) == CL_SUCCESS
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetUserEventStatus", Win64Args.from_host_call(uev, CL_COMPLETE.to_u64(), 0u64, 0u64, 0u64))) == CL_INVALID_OPERATION
+            assert rd_u32(sv + 0x48u64) == 1u32
+            assert rd_u64(sv + 0x160u64) == mapped
+            assert win32_rt_base.tls_get_last_error() == 0x1357u32
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clFinish", Win64Args.from_host_call(q, 0u64, 0u64, 0u64, 0u64))) == CL_SUCCESS
+
+            // Read back `buf_a[0]` -> `100 + 42 == 142`.
+            let out_u32 = bp + 0x360u64
+            make_stack_args(rsp, 4u64, out_u32, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueReadBuffer", Win64Args.from_host_call(q, buf_a, CL_TRUE.to_u64(), 0u64, rsp))) == CL_SUCCESS
+            assert rd_u32(out_u32) == 142u32
+
+            // Failed user event propagates `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST`.
+            let fev = call_export(mut st, OPENCL_DLL, "clCreateUserEvent", Win64Args.from_host_call(ctx, err_va, 0u64, 0u64, 0u64))
+            wr_u64(wl_va, fev)
+            let mev_va = bp + 0x370u64
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueMarkerWithWaitList", Win64Args.from_host_call(q, 1u64, wl_va, mev_va, 0u64))) == CL_SUCCESS
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetUserEventStatus", Win64Args.from_host_call(fev, ret_i32(-5i32), 0u64, 0u64, 0u64))) == CL_SUCCESS
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clWaitForEvents", Win64Args.from_host_call(1u64, mev_va, 0u64, 0u64, 0u64))) == CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST
+
+            // Program build fails honestly with log + notify callback; images & GL interop reject cleanly.
+            let src_va = bp + 0x400u64
+            write_guest_cstr(src_va, "__kernel void k() {}")
+            let srcs_va = bp + 0x440u64
+            wr_u64(srcs_va, src_va)
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let prog = call_export(mut st, OPENCL_DLL, "clCreateProgramWithSource", Win64Args.from_host_call(ctx, 1u64, srcs_va, 0u64, rsp))
+            assert prog != 0u64
+            make_stack_args(rsp, 0x3333_0000u64, 0x77u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clBuildProgram", Win64Args.from_host_call(prog, 1u64, dev_va, 0u64, rsp))) == CL_BUILD_PROGRAM_FAILURE
+            assert call_export(mut st, OPENCL_DLL, "clCreateKernel", Win64Args.from_host_call(prog, src_va, err_va, 0u64, 0u64)) == 0u64
+            assert rd_u32(err_va).cast_signed() == CL_INVALID_PROGRAM_EXECUTABLE
+            make_stack_args(rsp, 0u64, cnt_va, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetSupportedImageFormats", Win64Args.from_host_call(ctx, CL_MEM_READ_ONLY, 0x10F1u64, 0u64, rsp))) == CL_SUCCESS
+            assert rd_u32(cnt_va) == 0u32
+            make_stack_args(rsp, 1u64, err_va, 0u64, 0u64, 0u64, 0u64)
+            assert call_export(mut st, OPENCL_DLL, "clCreateFromGLTexture", Win64Args.from_host_call(ctx, CL_MEM_READ_ONLY, 0x0DE1u64, ret_i32(-1i32), rsp)) == 0u64
+            assert rd_u32(err_va).cast_signed() == CL_INVALID_MIP_LEVEL
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetGLObjectInfo", Win64Args.from_host_call(buf_a, 0u64, 0u64, 0u64, 0u64))) == CL_INVALID_GL_OBJECT
+            make_stack_args(rsp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueAcquireGLObjects", Win64Args.from_host_call(q, 0u64, 0u64, 0u64, rsp))) == CL_SUCCESS
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clUnloadCompiler", Win64Args {})) == CL_SUCCESS
+
+            // LIFO destructor callbacks on `buf_b`.
+            wr_u32(sv + 0x48u64, 0u32)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetMemObjectDestructorCallback", Win64Args.from_host_call(buf_b, 0x4444_0001u64, 1u64, 0u64, 0u64))) == CL_SUCCESS
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetMemObjectDestructorCallback", Win64Args.from_host_call(buf_b, 0x4444_0002u64, 2u64, 0u64, 0u64))) == CL_SUCCESS
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clReleaseMemObject", Win64Args.from_host_call(buf_b, 0u64, 0u64, 0u64, 0u64))) == CL_SUCCESS
+            assert rd_u32(sv + 0x48u64) == 2u32
+            assert rd_u64(sv + 0x50u64 + 16u64) == 2u64
+            assert rd_u64(sv + 0x50u64 + 48u64) == 1u64
+
+            // Native Apple destructor extension resolves to synthetic VA of `clSetMemObjectDestructorCallback`.
+            wr_u32(sv + 0x24u64, 1u32)
+            let ext_str = bp + 0x500u64
+            write_guest_cstr(ext_str, "clSetMemObjectDestructorAPPLE")
+            let expected_ext = export_va(OPENCL_SLOT_BASE + 93u32)
+            assert call_export(mut st, OPENCL_DLL, "clGetExtensionFunctionAddress", Win64Args.from_host_call(ext_str, 0u64, 0u64, 0u64, 0u64)) == expected_ext
+            assert call_export(mut st, OPENCL_DLL, "clGetExtensionFunctionAddressForPlatform", Win64Args.from_host_call(0u64, ext_str, 0u64, 0u64, 0u64)) == 0u64
+            wr_u32(sv + 0x24u64, 0u32)
+
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseEvent", Win64Args.from_host_call(ev_fill, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseEvent", Win64Args.from_host_call(rd_u64(nk_ev_va), 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseEvent", Win64Args.from_host_call(uev, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseEvent", Win64Args.from_host_call(fev, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseEvent", Win64Args.from_host_call(rd_u64(mev_va), 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseProgram", Win64Args.from_host_call(prog, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseMemObject", Win64Args.from_host_call(sub, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseMemObject", Win64Args.from_host_call(buf_a, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseCommandQueue", Win64Args.from_host_call(q, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_export(mut st, OPENCL_DLL, "clReleaseContext", Win64Args.from_host_call(ctx, 0u64, 0u64, 0u64, 0u64))
+            assert st.cl.contexts.len() == 0u64 && st.cl.buffers.len() == 0u64 && st.cl.queues.len() == 0u64 && st.cl.events.len() == 0u64
+        }
+    }
+}
+
+test "opencl pitched rect copy supports disjoint rows and rejects overlapping rows" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(pg) = alloc_rw_pages(4096u64) else { assert false; return }
+        defer free_rw_pages(pg.0, pg.1)
+        let bp = pg.0
+        let rsp = bp + 0x800u64
+        let err_va = bp + 0x10u64
+        let st = VulkanComputeExtState.new()
+        defer st.destroy()
+
+        provide { VulkanComputeExtHost.Unavailable } {
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let ctx = call_export(mut st, OPENCL_DLL, "clCreateContextFromType", Win64Args.from_host_call(0u64, CL_DEVICE_TYPE_CPU, 0u64, 0u64, rsp))
+            let q = call_export(mut st, OPENCL_DLL, "clCreateCommandQueue", Win64Args.from_host_call(ctx, CL_CPU_DEVICE_ID, 0u64, err_va, 0u64))
+            let buf = call_export(mut st, OPENCL_DLL, "clCreateBuffer", Win64Args.from_host_call(ctx, CL_MEM_READ_WRITE, 64u64, 0u64, rsp))
+            let host_va = bp + 0x100u64
+            // Row pitch 8, copy 2x2 from (0,0) to (4,0) -> overlapping envelopes [0..10) & [4..14) but disjoint rows!
+            wr_u8(host_va + 0u64, 1u8)
+            wr_u8(host_va + 1u64, 2u8)
+            wr_u8(host_va + 8u64, 3u8)
+            wr_u8(host_va + 9u64, 4u8)
+            make_stack_args(rsp, 16u64, host_va, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueWriteBuffer", Win64Args.from_host_call(q, buf, CL_TRUE.to_u64(), 0u64, rsp))) == CL_SUCCESS
+
+            let so = bp + 0x200u64
+            let doff = bp + 0x220u64
+            let reg = bp + 0x240u64
+            wr_u64(so, 0u64)
+            wr_u64(so + 8u64, 0u64)
+            wr_u64(so + 16u64, 0u64)
+            wr_u64(doff, 4u64)
+            wr_u64(doff + 8u64, 0u64)
+            wr_u64(doff + 16u64, 0u64)
+            wr_u64(reg, 2u64)
+            wr_u64(reg + 8u64, 2u64)
+            wr_u64(reg + 16u64, 1u64)
+            wr_u64(rsp + 0x20u64, doff)
+            wr_u64(rsp + 0x28u64, reg)
+            wr_u64(rsp + 0x30u64, 8u64)
+            wr_u64(rsp + 0x38u64, 0u64)
+            wr_u64(rsp + 0x40u64, 8u64)
+            wr_u64(rsp + 0x48u64, 0u64)
+            wr_u64(rsp + 0x50u64, 0u64)
+            wr_u64(rsp + 0x58u64, 0u64)
+            wr_u64(rsp + 0x60u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueCopyBufferRect", Win64Args.from_host_call(q, buf, buf, so, rsp))) == CL_SUCCESS
+
+            let out_va = bp + 0x300u64
+            make_stack_args(rsp, 16u64, out_va, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueReadBuffer", Win64Args.from_host_call(q, buf, CL_TRUE.to_u64(), 0u64, rsp))) == CL_SUCCESS
+            assert rd_u8(out_va + 4u64) == 1u8 && rd_u8(out_va + 5u64) == 2u8
+            assert rd_u8(out_va + 12u64) == 3u8 && rd_u8(out_va + 13u64) == 4u8
+
+            // Shift dst_x to 1 -> actual row overlap -> `CL_MEM_COPY_OVERLAP`.
+            wr_u64(doff, 1u64)
+            wr_u64(rsp + 0x20u64, doff)
+            wr_u64(rsp + 0x28u64, reg)
+            wr_u64(rsp + 0x30u64, 8u64)
+            wr_u64(rsp + 0x38u64, 0u64)
+            wr_u64(rsp + 0x40u64, 8u64)
+            wr_u64(rsp + 0x48u64, 0u64)
+            wr_u64(rsp + 0x50u64, 0u64)
+            wr_u64(rsp + 0x58u64, 0u64)
+            wr_u64(rsp + 0x60u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clEnqueueCopyBufferRect", Win64Args.from_host_call(q, buf, buf, so, rsp))) == CL_MEM_COPY_OVERLAP
+        }
+    }
+}
+
+test "vulkan display swapchain push descriptor2 and opencl extended edge cases" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(mock_pg) = alloc_rw_pages(4096u64) else { assert false; return }
+        defer free_rw_pages(mock_pg.0, mock_pg.1)
+        let .Some(pg) = alloc_rw_pages(4096u64) else { assert false; return }
+        defer free_rw_pages(pg.0, pg.1)
+        let sv = mock_pg.0
+        let bp = pg.0
+        let rsp = bp + 0x800u64
+        let st = VulkanComputeExtState.new()
+        defer st.destroy()
+
+        wr_u32(sv + 0x00u64, 1u32)
+        wr_u32(sv + 0x04u64, (1u32 << 22u32) | (3u32 << 12u32))
+        wr_u32(sv + 0x10u64, 1u32)
+
+        provide { MockHost(sv) } {
+            // `vkCmdPushDescriptorSet2` (compute-only -> bit 1) & `vkCmdPushDescriptorSetWithTemplate2`.
+            let ps = bp + 0x10u64
+            wr_u32(ps, VK_STYPE_PUSH_DESCRIPTOR_SET_INFO)
+            wr_u64(ps + 8u64, 0u64)
+            wr_u32(ps + 16u64, 0x20u32)
+            wr_u64(ps + 24u64, 0x9001u64)
+            wr_u32(ps + 32u64, 1u32)
+            wr_u32(ps + 36u64, 1u32)
+            wr_u64(ps + 40u64, bp + 0x200u64)
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdPushDescriptorSet2", Win64Args.from_host_call(0xCCu64, ps, 0u64, 0u64, 0u64))
+            assert rd_u32(sv + 0x40u64) == 2u32
+
+            let pt = bp + 0x60u64
+            wr_u32(pt, VK_STYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO)
+            wr_u64(pt + 8u64, 0u64)
+            wr_u64(pt + 16u64, 17u64)
+            wr_u64(pt + 24u64, 0x9001u64)
+            wr_u32(pt + 32u64, 2u32)
+            wr_u64(pt + 40u64, bp + 0x200u64)
+            let _ = call_export(mut st, VULKAN_DLL, "vkCmdPushDescriptorSetWithTemplate2", Win64Args.from_host_call(0xCCu64, pt, 0u64, 0u64, 0u64))
+            assert rd_u32(sv + 0x44u64) == 1u32
+
+            // Display mode, display plane surface, shared swapchains, and 17-word plane caps.
+            let ci = bp + 0x100u64
+            let out_h = bp + 0x181u64
+            wr_u32(ci, VK_STYPE_DISPLAY_MODE_CREATE_INFO_KHR)
+            make_stack_args(rsp, out_h, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreateDisplayModeKHR", Win64Args.from_host_call(1u64, 2u64, ci, 0x99u64, rsp))) == VK_SUCCESS
+            assert rd_u64(out_h) == 0xCAFE_1234u64
+            wr_u32(ci, VK_STYPE_DISPLAY_SURFACE_CREATE_INFO_KHR)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreateDisplayPlaneSurfaceKHR", Win64Args.from_host_call(1u64, ci, 0x99u64, out_h, 0u64))) == VK_SUCCESS
+            let caps_va = bp + 0x201u64
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkGetDisplayPlaneCapabilitiesKHR", Win64Args.from_host_call(1u64, 2u64, 0u64, caps_va, 0u64))) == VK_SUCCESS
+            assert rd_u32(caps_va) == 7u32 && rd_u32(caps_va + 64u64) == 99u32
+            let sc_ci = bp + 0x300u64
+            wr_u32(sc_ci, VK_STYPE_SWAPCHAIN_CREATE_INFO_KHR)
+            wr_u64(sc_ci + 24u64, 0u64) // null surface rejected
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreateSharedSwapchainsKHR", Win64Args.from_host_call(1u64, 1u64, sc_ci, 0u64, rsp))) == VK_ERROR_INITIALIZATION_FAILED
+            wr_u64(sc_ci + 24u64, 0x55u64)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreateSharedSwapchainsKHR", Win64Args.from_host_call(1u64, 1u64, sc_ci, 0u64, rsp))) == VK_SUCCESS
+
+            // OpenCL arity check, `clSetCommandQueueProperty`, `clCreateSubDevices`, programs, images, event callbacks, map rollback.
+            assert cl_arg_count(45u32) == 6u64 && cl_arg_count(64u32) == 5u64
+            let err_va = bp + 0x400u64
+            let props_va = bp + 0x410u64
+            wr_u64(props_va, CL_CONTEXT_PLATFORM)
+            wr_u64(props_va + 8u64, CL_CPU_PLATFORM_ID)
+            wr_u64(props_va + 16u64, 0u64)
+            let dev_va = bp + 0x430u64
+            wr_u64(dev_va, CL_CPU_DEVICE_ID)
+            make_stack_args(rsp, 0u64, err_va, 0u64, 0u64, 0u64, 0u64)
+            let ctx = call_export(mut st, OPENCL_DLL, "clCreateContext", Win64Args.from_host_call(props_va, 1u64, dev_va, 0u64, rsp))
+            assert ctx != 0u64
+            let len_va = bp + 0x440u64
+            make_stack_args(rsp, len_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetContextInfo", Win64Args.from_host_call(ctx, 0x1082u64, 0u64, 0u64, rsp))) == CL_SUCCESS
+            assert rd_u64(len_va) == 24u64
+            let q = call_export(mut st, OPENCL_DLL, "clCreateCommandQueue", Win64Args.from_host_call(ctx, CL_CPU_DEVICE_ID, 0u64, err_va, 0u64))
+            let old_va = bp + 0x450u64
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetCommandQueueProperty", Win64Args.from_host_call(q, CL_QUEUE_PROFILING_ENABLE, 1u64, old_va, 0u64))) == CL_SUCCESS
+            assert rd_u64(old_va) == 0u64
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetCommandQueueProperty", Win64Args.from_host_call(q, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, 1u64, old_va, 0u64))) == CL_INVALID_QUEUE_PROPERTIES
+
+            // `clCreateSubDevices` with by-counts missing second trailing 0 vs valid -> both `CL_INVALID_VALUE`.
+            let subp = bp + 0x460u64
+            wr_u64(subp, 0x1087u64)
+            wr_u64(subp + 8u64, 2u64)
+            wr_u64(subp + 16u64, 0u64)
+            wr_u64(subp + 24u64, 0u64)
+            make_stack_args(rsp, len_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clCreateSubDevices", Win64Args.from_host_call(CL_CPU_DEVICE_ID, subp, 0u64, 0u64, rsp))) == CL_INVALID_VALUE
+
+            // `clCompileProgram` / `clLinkProgram` / `clCreateImage` / `clCreateSampler`.
+            let src_va = bp + 0x490u64
+            write_guest_cstr(src_va, "void f(){}")
+            let srcs_va = bp + 0x4B0u64
+            wr_u64(srcs_va, src_va)
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let prog = call_export(mut st, OPENCL_DLL, "clCreateProgramWithSource", Win64Args.from_host_call(ctx, 1u64, srcs_va, 0u64, rsp))
+            make_stack_args(rsp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clCompileProgram", Win64Args.from_host_call(prog, 1u64, dev_va, 0u64, rsp))) == CL_COMPILER_NOT_AVAILABLE
+            let in_va = bp + 0x4C0u64
+            wr_u64(in_va, prog)
+            make_stack_args(rsp, 1u64, in_va, 0u64, 0u64, err_va, 0u64)
+            assert call_export(mut st, OPENCL_DLL, "clLinkProgram", Win64Args.from_host_call(ctx, 1u64, dev_va, 0u64, rsp)) == 0u64
+            assert rd_u32(err_va).cast_signed() == CL_LINKER_NOT_AVAILABLE
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert call_export(mut st, OPENCL_DLL, "clCreateSampler", Win64Args.from_host_call(ctx, 1u64, 0x1131u64, 0x1140u64, rsp)) == 0u64
+            assert rd_u32(err_va).cast_signed() == CL_INVALID_OPERATION
+
+            // `clSetEventCallback` (deferred + immediate) & `clEnqueueMapBuffer` rollback on failed wait.
+            let uev = call_export(mut st, OPENCL_DLL, "clCreateUserEvent", Win64Args.from_host_call(ctx, err_va, 0u64, 0u64, 0u64))
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetEventCallback", Win64Args.from_host_call(uev, 0u64, 0x5555_0001u64, 0xAu64, 0u64))) == CL_SUCCESS
+            assert rd_u32(sv + 0x48u64) == 0u32
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetUserEventStatus", Win64Args.from_host_call(uev, ret_i32(-2i32), 0u64, 0u64, 0u64))) == CL_SUCCESS
+            assert rd_u32(sv + 0x48u64) == 1u32
+            // Already-complete/failed event fires immediately.
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clSetEventCallback", Win64Args.from_host_call(uev, 0u64, 0x5555_0002u64, 0xBu64, 0u64))) == CL_SUCCESS
+            assert rd_u32(sv + 0x48u64) == 2u32
+            let host_buf = bp + 0x500u64
+            wr_u32(host_buf, 0xCAFEu32)
+            make_stack_args(rsp, err_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let buf = call_export(mut st, OPENCL_DLL, "clCreateBuffer", Win64Args.from_host_call(ctx, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR, 16u64, host_buf, rsp))
+            let wl = bp + 0x520u64
+            wr_u64(wl, uev)
+            make_stack_args(rsp, 0u64, 16u64, 1u64, wl, 0u64, err_va)
+            assert call_export(mut st, OPENCL_DLL, "clEnqueueMapBuffer", Win64Args.from_host_call(q, buf, 1u64, CL_MAP_READ, rsp)) == 0u64
+            assert rd_u32(err_va).cast_signed() == CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST
+            // Map count stayed 0 (rolled back / never leaked).
+            make_stack_args(rsp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let mc_va = bp + 0x530u64
+            assert as_i32(call_export(mut st, OPENCL_DLL, "clGetMemObjectInfo", Win64Args.from_host_call(buf, 0x1104u64, 4u64, mc_va, rsp))) == CL_SUCCESS
+            assert rd_u32(mc_va) == 0u32
+        }
+    }
+}

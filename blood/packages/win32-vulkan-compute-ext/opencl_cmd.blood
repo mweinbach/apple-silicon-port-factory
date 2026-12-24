@@ -1,0 +1,1168 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/opencl/cpu_fallback/{commands,commands/buffers}.rs
+// and crates/win32-rt/src/misc/opencl/extended/{buffers,images,objects}.rs.
+// OpenCL 1.2 ABI follows the Khronos OpenCL 1.2 specification (Apache-2.0).
+
+/// OpenCL 1.2 CPU fallback command queue scheduler, event lifecycle, host-memory
+/// buffer operations (including sub-buffers, mapping, fill, migrate, pitched 3D
+/// rect transfers, and native guest kernels) for `opencl.dll`.
+///
+/// Single-owner blocking note: `VulkanComputeExtState` is exclusively borrowed
+/// during dispatch. `clWaitForEvents`, `clFinish`, and blocking enqueues drain
+/// all runnable queued commands first; if a required event remains pending
+/// (for example an unsignaled user event), they fail honestly with
+/// `CL_INVALID_OPERATION` rather than spinning or deadlocking.
+namespace win32_vulkan_compute_ext
+
+// ---------------------------------------------------------------------------
+// Event, buffer, and queue scheduler
+// ---------------------------------------------------------------------------
+
+priv fn cl_release_event(
+    mut cl: ClCpuState,
+    event: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = cl.events.remove(event) else { return CL_INVALID_EVENT }
+    if e.ref_count > 1u32 {
+        e.ref_count -= 1u32
+        cl.events.insert(event, move e)
+    } else if e.queue == 0u64 {
+        cl_release_context_ref(mut cl, e.context)
+    } else {
+        let _ = cl_release_command_queue(mut cl, e.queue)
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_release_mem_object(
+    mut cl: ClCpuState,
+    mem: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let .Some(b) = cl.buffers.remove(mem) else { return CL_INVALID_MEM_OBJECT }
+    if b.ref_count > 1u32 {
+        b.ref_count -= 1u32
+        cl.buffers.insert(mem, move b)
+        return CL_SUCCESS
+    }
+    let dtors = move b.destructors
+    let parent = b.parent
+    let ctx = b.context
+    let data_va = b.data_va
+    let alloc_len = b.alloc_len
+    let n = dtors.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let cb = dtors[i]
+        invoke_guest_callback(cb.target, mem, cb.data, 0u64)
+    }
+    if parent == 0u64 && alloc_len != 0u64 {
+        free_rw_pages(data_va, alloc_len)
+    }
+    if parent != 0u64 {
+        let _ = cl_release_mem_object(mut cl, parent)
+    }
+    cl_release_context_ref(mut cl, ctx)
+    CL_SUCCESS
+}
+
+priv fn cl_fire_event_callbacks(
+    event_id: u64,
+    status: i32,
+    cbs: [ClCallback],
+) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let st_u64 = status.cast_unsigned().to_u64()
+    for i in 0u64..cbs.len() {
+        let cb = cbs[i]
+        invoke_guest_callback(cb.target, event_id, st_u64, cb.data)
+    }
+}
+
+priv fn cl_transition_event(
+    mut cl: ClCpuState,
+    event_id: u64,
+    status: i32,
+) -> Vec<ClCallback> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let .Some(e) = cl.events.remove(event_id) else { return [] }
+    e.status = status
+    let need_ts = e.has_times
+    cl.events.insert(event_id, move e)
+    let ts: u64 = if need_ts { cl_now_ns(mut cl) } else { 0u64 }
+    let .Some(e2) = cl.events.remove(event_id) else { return [] }
+    if e2.has_times {
+        let clamped = if status < CL_COMPLETE { CL_COMPLETE } else { status }
+        match clamped {
+            3i32 => e2.t_queued = ts
+            2i32 => e2.t_submit = ts
+            1i32 => e2.t_start = ts
+            _ => e2.t_end = ts
+        }
+    }
+    let ready: Vec<ClCallback> = []
+    let kept: Vec<ClCallback> = []
+    for cb in e2.callbacks {
+        if status <= cb.trigger {
+            ready.push(cb)
+        } else {
+            kept.push(cb)
+        }
+    }
+    e2.callbacks = move kept
+    cl.events.insert(event_id, move e2)
+    ready
+}
+
+priv fn cl_exec_work(
+    work: ClWork,
+) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    match work {
+        .Noop => {}
+        .Fill { dst_va, size, pattern } => {
+            let plen = pattern.len()
+            if plen != 0u64 {
+                let off: u64 = 0
+                while off + plen <= size {
+                    wr_bytes(dst_va + off, pattern.view_of())
+                    off += plen
+                }
+            }
+        }
+        .CopyRect {
+            src_base,
+            src_start,
+            src_row,
+            src_slice,
+            dst_base,
+            dst_start,
+            dst_row,
+            dst_slice,
+            width,
+            height,
+            depth,
+        } => {
+            for z in 0u64..depth {
+                for y in 0u64..height {
+                    let s = src_base + src_start + z * src_slice + y * src_row
+                    let d = dst_base + dst_start + z * dst_slice + y * dst_row
+                    let _ = (try port_guest_mem.move_bytes(d, s, width)).is_ok()
+                }
+            }
+        }
+        .NativeKernel { proc_va, args_va, args_alloc_len } => {
+            invoke_guest_callback(proc_va, args_va, 0u64, 0u64)
+            free_rw_pages(args_va, args_alloc_len)
+        }
+    }
+}
+
+priv fn cl_find_runnable_queue(cl: ClCpuState) -> Option<(u64, bool)> {
+    let qids: Vec<u64> = []
+    for k in cl.queues.keys_view() {
+        qids.push(k)
+    }
+    for qid in qids {
+        let .Some(q) = cl.queues.get_view(qid) else { continue }
+        if q.running || q.head_seq == q.tail_seq {
+            continue
+        }
+        let .Some(front) = q.pending.get_view(q.head_seq) else { continue }
+        let any_failed = false
+        let all_done = true
+        for i in 0u64..front.dependencies.len() {
+            let dep = front.dependencies[i]
+            let st = match cl.events.get_view(dep) {
+                .Some(e) => e.status
+                .None => CL_COMPLETE
+            }
+            if st < CL_COMPLETE {
+                any_failed = true
+                break
+            }
+            if st != CL_COMPLETE {
+                all_done = false
+            }
+        }
+        if any_failed {
+            return .Some((qid, true))
+        }
+        if all_done {
+            return .Some((qid, false))
+        }
+    }
+    .None
+}
+
+priv fn cl_drain(
+    mut cl: ClCpuState,
+) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    loop {
+        let .Some(found) = cl_find_runnable_queue(cl) else { return }
+        let qid = found.0
+        let failed = found.1
+        let .Some(q) = cl.queues.remove(qid) else { return }
+        let seq = q.head_seq
+        let .Some(job) = q.pending.remove(seq) else {
+            cl.queues.insert(qid, move q)
+            return
+        }
+        q.head_seq += 1u64
+        q.running = true
+        cl.queues.insert(qid, move q)
+        for dep in job.dependencies {
+            let _ = cl_release_event(mut cl, dep)
+        }
+        let final_status: i32 = if failed {
+            cl_free_work(job.work)
+            CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST
+        } else {
+            let cb_sub = cl_transition_event(mut cl, job.event, CL_SUBMITTED)
+            cl_fire_event_callbacks(job.event, CL_SUBMITTED, cb_sub.view_of())
+            let cb_run = cl_transition_event(mut cl, job.event, CL_RUNNING)
+            cl_fire_event_callbacks(job.event, CL_RUNNING, cb_run.view_of())
+            cl_exec_work(job.work)
+            CL_COMPLETE
+        }
+        match cl.queues.remove(qid) {
+            .Some(q2) => {
+                q2.running = false
+                cl.queues.insert(qid, move q2)
+            }
+            .None => {}
+        }
+        let cb_done = cl_transition_event(mut cl, job.event, final_status)
+        cl_fire_event_callbacks(job.event, final_status, cb_done.view_of())
+        for mem in job.buffers {
+            let _ = cl_release_mem_object(mut cl, mem)
+        }
+        let _ = cl_release_event(mut cl, job.event)
+    }
+}
+
+priv fn cl_validate_wait_list(
+    cl: ClCpuState,
+    context: u64,
+    n: u32,
+    list_va: u64,
+    blocking: bool,
+) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let waits = match cl_read_handles(n, list_va, CL_INVALID_EVENT_WAIT_LIST) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..waits.len() {
+        let .Some(e) = cl.events.get_view(waits[i]) else {
+            return .Err(CL_INVALID_EVENT_WAIT_LIST)
+        }
+        if e.context != context {
+            return .Err(CL_INVALID_CONTEXT)
+        }
+        if blocking && e.status < CL_COMPLETE {
+            return .Err(CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST)
+        }
+    }
+    .Ok(move waits)
+}
+
+priv fn cl_enqueue_validated(
+    mut cl: ClCpuState,
+    queue: u64,
+    context: u64,
+    profile: bool,
+    command: u32,
+    move deps: Vec<u64>,
+    move bufs: Vec<u64>,
+    move work: ClWork,
+    blocking: bool,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let .Some(ev_id) = cl_alloc_handle(mut cl) else {
+        cl_free_work(work)
+        return CL_OUT_OF_HOST_MEMORY
+    }
+    let ts: u64 = if profile { cl_now_ns(mut cl) } else { 0u64 }
+    for i in 0u64..deps.len() {
+        let _ = cl_retain_object(mut cl, .Event, deps[i])
+    }
+    for i in 0u64..bufs.len() {
+        let _ = cl_retain_object(mut cl, .Mem, bufs[i])
+    }
+    let extra_out: u32 = if out_va != 0u64 { 1u32 } else { 0u32 }
+    let extra_blk: u32 = if blocking { 1u32 } else { 0u32 }
+    cl.events.insert(ev_id, ClEvent {
+        ref_count: 1u32 + extra_out + extra_blk
+        context
+        queue
+        command_type: command
+        status: CL_QUEUED
+        has_times: profile
+        t_queued: ts
+        t_submit: 0u64
+        t_start: 0u64
+        t_end: 0u64
+        callbacks: []
+    })
+    let .Some(q) = cl.queues.remove(queue) else {
+        cl_free_work(work)
+        return CL_INVALID_COMMAND_QUEUE
+    }
+    q.ref_count += 1u32
+    let seq = q.tail_seq
+    q.tail_seq += 1u64
+    q.pending.insert(seq, ClPending {
+        event: ev_id
+        dependencies: move deps
+        buffers: move bufs
+        work: move work
+    })
+    cl.queues.insert(queue, move q)
+    if !blocking {
+        wr_opt_u64(out_va, ev_id)
+    }
+    cl_drain(mut cl)
+    if blocking {
+        let rc = cl_check_events_done(cl, [ev_id])
+        let _ = cl_release_event(mut cl, ev_id)
+        if rc == CL_SUCCESS {
+            wr_opt_u64(out_va, ev_id)
+        } else if out_va != 0u64 {
+            let _ = cl_release_event(mut cl, ev_id)
+        }
+        rc
+    } else {
+        CL_SUCCESS
+    }
+}
+
+priv fn cl_check_events_done(cl: ClCpuState, events: [u64]) -> i32 {
+    let ctx: u64 = 0
+    let have_ctx = false
+    let pending = false
+    let failed = false
+    for i in 0u64..events.len() {
+        let .Some(e) = cl.events.get_view(events[i]) else { return CL_INVALID_EVENT }
+        if have_ctx && e.context != ctx {
+            return CL_INVALID_CONTEXT
+        }
+        have_ctx = true
+        ctx = e.context
+        if e.status > CL_COMPLETE {
+            pending = true
+        } else if e.status < CL_COMPLETE {
+            failed = true
+        }
+    }
+    if pending {
+        return CL_INVALID_OPERATION
+    }
+    if failed {
+        CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST
+    } else {
+        CL_SUCCESS
+    }
+}
+
+priv fn cl_wait_for_events(
+    mut cl: ClCpuState,
+    n: u32,
+    list_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if n == 0u32 || list_va == 0u64 {
+        return CL_INVALID_VALUE
+    }
+    let events = match cl_read_handles(n, list_va, CL_INVALID_EVENT) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    cl_drain(mut cl)
+    cl_check_events_done(cl, events.view_of())
+}
+
+priv fn cl_finish(
+    mut cl: ClCpuState,
+    queue: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    cl_drain(mut cl)
+    let .Some(q) = cl.queues.get_view(queue) else { return CL_INVALID_COMMAND_QUEUE }
+    if !q.running && q.head_seq == q.tail_seq {
+        CL_SUCCESS
+    } else {
+        CL_INVALID_OPERATION
+    }
+}
+
+priv fn cl_marker(
+    mut cl: ClCpuState,
+    queue: u64,
+    barrier: bool,
+    n: u32,
+    list_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let (ctx, profile) = match cl.queues.get_view(queue) {
+        .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
+        .None => return CL_INVALID_COMMAND_QUEUE
+    }
+    let deps = match cl_validate_wait_list(cl, ctx, n, list_va, false) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let cmd = if barrier { CL_CMD_BARRIER } else { CL_CMD_MARKER }
+    cl_enqueue_validated(mut cl, queue, ctx, profile, cmd, move deps, [], .Noop, false, out_va)
+}
+
+priv fn cl_create_user_event(
+    mut cl: ClCpuState,
+    ctx: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 || !cl.contexts.contains(ctx) {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    let .Some(id) = cl_alloc_handle(mut cl) else {
+        return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+    }
+    let _ = cl_retain_context(mut cl, ctx)
+    cl.events.insert(id, ClEvent {
+        ref_count: 1u32
+        context: ctx
+        queue: 0u64
+        command_type: CL_CMD_USER
+        status: CL_SUBMITTED
+        has_times: false
+        t_queued: 0u64
+        t_submit: 0u64
+        t_start: 0u64
+        t_end: 0u64
+        callbacks: []
+    })
+    wr_opt_i32(err_va, CL_SUCCESS)
+    id
+}
+
+priv fn cl_set_user_event_status(
+    mut cl: ClCpuState,
+    event: u64,
+    status: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if event == 0u64 {
+        return CL_INVALID_EVENT
+    }
+    if status > CL_COMPLETE {
+        return CL_INVALID_VALUE
+    }
+    let .Some(e) = cl.events.remove(event) else { return CL_INVALID_EVENT }
+    if e.command_type != CL_CMD_USER {
+        cl.events.insert(event, move e)
+        return CL_INVALID_EVENT
+    }
+    if e.status != CL_SUBMITTED {
+        cl.events.insert(event, move e)
+        return CL_INVALID_OPERATION
+    }
+    e.ref_count += 1u32
+    cl.events.insert(event, move e)
+    let cbs = cl_transition_event(mut cl, event, status)
+    cl_fire_event_callbacks(event, status, cbs.view_of())
+    let _ = cl_release_event(mut cl, event)
+    cl_drain(mut cl)
+    CL_SUCCESS
+}
+
+priv fn cl_set_event_callback(
+    mut cl: ClCpuState,
+    event: u64,
+    trigger: i32,
+    target: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if event == 0u64 {
+        return CL_INVALID_EVENT
+    }
+    if trigger < 0i32 || trigger > 2i32 || !VulkanComputeExtHost.is_callable(target) {
+        return CL_INVALID_VALUE
+    }
+    let .Some(e) = cl.events.remove(event) else { return CL_INVALID_EVENT }
+    if e.status <= trigger {
+        let st = e.status
+        cl.events.insert(event, move e)
+        invoke_guest_callback(target, event, st.cast_unsigned().to_u64(), data)
+    } else {
+        e.callbacks.push(ClCallback { target, data, trigger })
+        cl.events.insert(event, move e)
+    }
+    CL_SUCCESS
+}
+
+priv fn cl_set_mem_destructor_callback(
+    mut cl: ClCpuState,
+    mem: u64,
+    target: u64,
+    data: u64,
+) -> i32 needs { VulkanComputeExtHost } {
+    if mem == 0u64 {
+        return CL_INVALID_MEM_OBJECT
+    }
+    if !VulkanComputeExtHost.is_callable(target) {
+        return CL_INVALID_VALUE
+    }
+    let .Some(b) = cl.buffers.remove(mem) else { return CL_INVALID_MEM_OBJECT }
+    b.destructors.push(ClCallback { target, data, trigger: 0i32 })
+    cl.buffers.insert(mem, move b)
+    CL_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Buffers, sub-buffers, map/unmap, fill, migrate, pitched rects, native kernel
+// ---------------------------------------------------------------------------
+
+priv fn cl_create_buffer(
+    mut state: VulkanComputeExtState,
+    ctx: u64,
+    flags: u64,
+    size: u64,
+    host_ptr: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if (flags & (std.u64.MAX ^ CL_MEM_ALL_MASK)) != 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    if size == 0u64 || size > CL_I64_MAX_U64 {
+        return cl_fail_ptr(err_va, CL_INVALID_BUFFER_SIZE)
+    }
+    let rw_bits = flags & CL_MEM_RW_MASK
+    if popcount_u64(rw_bits) > 1u32 || popcount_u64(flags & CL_MEM_HOST_MASK) > 1u32 {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let use_host = (flags & CL_MEM_USE_HOST_PTR) != 0u64
+    let alloc_host = (flags & CL_MEM_ALLOC_HOST_PTR) != 0u64
+    let copy_host = (flags & CL_MEM_COPY_HOST_PTR) != 0u64
+    if use_host && (alloc_host || copy_host) {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    if (use_host || copy_host) != (host_ptr != 0u64) {
+        return cl_fail_ptr(err_va, CL_INVALID_HOST_PTR)
+    }
+    if (use_host || copy_host) && !guest_range_ok(host_ptr, size) {
+        return cl_fail_ptr(err_va, CL_INVALID_HOST_PTR)
+    }
+    if !state.cl.contexts.contains(ctx) {
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    let data_va: u64 = 0
+    let alloc_len: u64 = 0
+    if use_host {
+        data_va = host_ptr
+    } else {
+        let cap = effective_mem_bytes(state.config) / 4u64
+        if size > cap {
+            return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+        }
+        let .Some(slab) = alloc_rw_pages(size) else {
+            return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+        }
+        data_va = slab.0
+        alloc_len = slab.1
+        if copy_host {
+            let _ = (try port_guest_mem.copy(data_va, host_ptr, size)).is_ok()
+        }
+    }
+    let .Some(h) = cl_alloc_handle(mut state.cl) else {
+        if alloc_len != 0u64 {
+            free_rw_pages(data_va, alloc_len)
+        }
+        return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+    }
+    let _ = cl_retain_context(mut state.cl, ctx)
+    let stored_flags = if rw_bits == 0u64 { flags | CL_MEM_READ_WRITE } else { flags }
+    state.cl.buffers.insert(h, ClBuffer {
+        flags: stored_flags
+        parent: 0u64
+        offset: 0u64
+        size
+        ref_count: 1u32
+        context: ctx
+        data_va
+        alloc_len
+        maps: []
+        destructors: []
+    })
+    wr_opt_i32(err_va, CL_SUCCESS)
+    h
+}
+
+priv fn cl_create_sub_buffer(
+    mut cl: ClCpuState,
+    mem: u64,
+    raw_flags: u64,
+    kind: u32,
+    info_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if mem == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT)
+    }
+    if kind != CL_BUFFER_CREATE_TYPE_REGION || !cl_readable(info_va, 2u64, 8u64) {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let offset = rd_u64(info_va)
+    let size = rd_u64(info_va + 8u64)
+    let .Some(b) = cl.buffers.get_view(mem) else {
+        return cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT)
+    }
+    if b.parent != 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT)
+    }
+    if size == 0u64 {
+        return cl_fail_ptr(err_va, CL_INVALID_BUFFER_SIZE)
+    }
+    let bf = b.flags
+    let invalid_access = ((bf & CL_MEM_READ_ONLY) != 0u64
+            && (raw_flags & (CL_MEM_READ_WRITE | CL_MEM_WRITE_ONLY)) != 0u64)
+        || ((bf & CL_MEM_WRITE_ONLY) != 0u64
+            && (raw_flags & (CL_MEM_READ_WRITE | CL_MEM_READ_ONLY)) != 0u64)
+        || ((bf & CL_MEM_HOST_NO_ACCESS) != 0u64
+            && (raw_flags & (CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_WRITE_ONLY)) != 0u64)
+        || ((bf & CL_MEM_HOST_READ_ONLY) != 0u64
+            && (raw_flags & CL_MEM_HOST_WRITE_ONLY) != 0u64)
+        || ((bf & CL_MEM_HOST_WRITE_ONLY) != 0u64
+            && (raw_flags & CL_MEM_HOST_READ_ONLY) != 0u64)
+    let end_ok = match checked_add(offset, size) {
+        .Some(e) => e <= b.size
+        .None => false
+    }
+    if (raw_flags & (std.u64.MAX ^ (CL_MEM_RW_MASK | CL_MEM_HOST_MASK))) != 0u64
+        || invalid_access
+        || popcount_u64(raw_flags & CL_MEM_RW_MASK) > 1u32
+        || popcount_u64(raw_flags & CL_MEM_HOST_MASK) > 1u32
+        || !end_ok
+    {
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    if (offset % CL_SUB_BUFFER_ALIGN) != 0u64 {
+        return cl_fail_ptr(err_va, CL_MISALIGNED_SUB_BUFFER_OFFSET)
+    }
+    let flags = raw_flags | (bf & CL_MEM_STORAGE_MASK)
+    if (flags & CL_MEM_RW_MASK) == 0u64 {
+        flags = flags | (bf & CL_MEM_RW_MASK)
+    }
+    if (flags & CL_MEM_HOST_MASK) == 0u64 {
+        flags = flags | (bf & CL_MEM_HOST_MASK)
+    }
+    let ctx = b.context
+    let data_va = b.data_va + offset
+    let .Some(id) = cl_alloc_handle(mut cl) else {
+        return cl_fail_ptr(err_va, CL_OUT_OF_HOST_MEMORY)
+    }
+    let _ = cl_retain_object(mut cl, .Mem, mem)
+    let _ = cl_retain_context(mut cl, ctx)
+    cl.buffers.insert(id, ClBuffer {
+        flags
+        parent: mem
+        offset
+        size
+        ref_count: 1u32
+        context: ctx
+        data_va
+        alloc_len: 0u64
+        maps: []
+        destructors: []
+    })
+    wr_opt_i32(err_va, CL_SUCCESS)
+    id
+}
+
+@derive(Copy, Eq)
+priv struct ClRect {
+    start: u64
+    row: u64
+    slice: u64
+    end: u64
+}
+
+priv fn cl_rect_new(origin: [u64; 3], extent: [u64; 3], row_in: u64, slice_in: u64) -> Option<ClRect> {
+    let width = extent[0]
+    let height = extent[1]
+    let depth = extent[2]
+    let row = if row_in == 0u64 { width } else { row_in }
+    if width == 0u64 || height == 0u64 || depth == 0u64 || row < width {
+        return .None
+    }
+    let .Some(rows) = checked_mul(row, height) else { return .None }
+    let slice = if slice_in == 0u64 { rows } else { slice_in }
+    if slice < rows || (slice % row) != 0u64 {
+        return .None
+    }
+    let .Some(yo) = checked_mul(origin[1], row) else { return .None }
+    let .Some(zo) = checked_mul(origin[2], slice) else { return .None }
+    let .Some(s0) = checked_add(origin[0], yo) else { return .None }
+    let .Some(start) = checked_add(s0, zo) else { return .None }
+    let .Some(ds) = checked_mul(depth - 1u64, slice) else { return .None }
+    let .Some(hr) = checked_mul(height - 1u64, row) else { return .None }
+    let .Some(e0) = checked_add(start, ds) else { return .None }
+    let .Some(e1) = checked_add(e0, hr) else { return .None }
+    let .Some(end) = checked_add(e1, width) else { return .None }
+    if end > CL_I64_MAX_U64 {
+        return .None
+    }
+    .Some(ClRect { start, row, slice, end })
+}
+
+priv fn cl_rects_overlap(
+    from: u64,
+    a: ClRect,
+    to: u64,
+    b: ClRect,
+    width: u64,
+    height: u64,
+    depth: u64,
+) -> bool {
+    if !(from + a.start < to + b.end && to + b.start < from + a.end) {
+        return false
+    }
+    let lz: u64 = 0
+    let ly: u64 = 0
+    let rz: u64 = 0
+    let ry: u64 = 0
+    while lz < depth && rz < depth {
+        let x = from + a.start + lz * a.slice + ly * a.row
+        let y = to + b.start + rz * b.slice + ry * b.row
+        if x + width <= y {
+            ly += 1u64
+            if ly == height {
+                ly = 0u64
+                lz += 1u64
+            }
+        } else if y + width <= x {
+            ry += 1u64
+            if ry == height {
+                ry = 0u64
+                rz += 1u64
+            }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cl_enqueue_rect(
+    mut cl: ClCpuState,
+    queue: u64,
+    src_id: u64,
+    dst_id: u64,
+    host: u64,
+    blocking: bool,
+    src_origin: [u64; 3],
+    dst_origin: [u64; 3],
+    extent: [u64; 3],
+    src_row: u64,
+    src_slice: u64,
+    dst_row: u64,
+    dst_slice: u64,
+    command: u32,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let (ctx, profile) = match cl.queues.get_view(queue) {
+        .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
+        .None => return CL_INVALID_COMMAND_QUEUE
+    }
+    let deps = match cl_validate_wait_list(cl, ctx, n, wait_va, blocking) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let bufs: Vec<u64> = []
+    if src_id != 0u64 {
+        let .Some(m) = cl.buffers.get_view(src_id) else { return CL_INVALID_MEM_OBJECT }
+        if m.context != ctx { return CL_INVALID_CONTEXT }
+        bufs.push(src_id)
+    }
+    if dst_id != 0u64 {
+        let .Some(m) = cl.buffers.get_view(dst_id) else { return CL_INVALID_MEM_OBJECT }
+        if m.context != ctx { return CL_INVALID_CONTEXT }
+        bufs.push(dst_id)
+    }
+    let .Some(a) = cl_rect_new(src_origin, extent, src_row, src_slice) else {
+        return CL_INVALID_VALUE
+    }
+    let .Some(b) = cl_rect_new(dst_origin, extent, dst_row, dst_slice) else {
+        return CL_INVALID_VALUE
+    }
+    if src_id == dst_id && src_id != 0u64 && (a.row != b.row || a.slice != b.slice) {
+        return CL_INVALID_VALUE
+    }
+    let from: u64 = if src_id == 0u64 {
+        if host == 0u64 || checked_add(host, a.end).is_none()
+            || !VulkanComputeExtHost.is_accessible(host + a.start, a.end - a.start, false)
+        {
+            return CL_INVALID_VALUE
+        }
+        host
+    } else {
+        let .Some(m) = cl.buffers.get_view(src_id) else { return CL_INVALID_MEM_OBJECT }
+        if a.end > m.size { return CL_INVALID_VALUE }
+        if host != 0u64 && !cl_host_access_ok(m.flags, true, false) { return CL_INVALID_OPERATION }
+        m.data_va
+    }
+    let to: u64 = if dst_id == 0u64 {
+        if host == 0u64 || checked_add(host, b.end).is_none()
+            || !VulkanComputeExtHost.is_accessible(host + b.start, b.end - b.start, true)
+        {
+            return CL_INVALID_VALUE
+        }
+        host
+    } else {
+        let .Some(m) = cl.buffers.get_view(dst_id) else { return CL_INVALID_MEM_OBJECT }
+        if b.end > m.size { return CL_INVALID_VALUE }
+        if host != 0u64 && !cl_host_access_ok(m.flags, false, true) { return CL_INVALID_OPERATION }
+        m.data_va
+    }
+    if host == 0u64 && cl_rects_overlap(from, a, to, b, extent[0], extent[1], extent[2]) {
+        return CL_MEM_COPY_OVERLAP
+    }
+    let work = ClWork.CopyRect {
+        src_base: from
+        src_start: a.start
+        src_row: a.row
+        src_slice: a.slice
+        dst_base: to
+        dst_start: b.start
+        dst_row: b.row
+        dst_slice: b.slice
+        width: extent[0]
+        height: extent[1]
+        depth: extent[2]
+    }
+    cl_enqueue_validated(mut cl, queue, ctx, profile, command, move deps, move bufs, move work, blocking, out_va)
+}
+
+priv fn cl_enqueue_fill_buffer(
+    mut cl: ClCpuState,
+    queue: u64,
+    mem: u64,
+    pattern_va: u64,
+    plen: u64,
+    offset: u64,
+    size: u64,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
+    if mem == 0u64 { return CL_INVALID_MEM_OBJECT }
+    if !cl_is_pow2(plen) || plen > 128u64 || size == 0u64
+        || (offset % plen) != 0u64 || (size % plen) != 0u64
+        || !cl_readable(pattern_va, plen, 1u64)
+    {
+        return CL_INVALID_VALUE
+    }
+    let (ctx, profile) = match cl.queues.get_view(queue) {
+        .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
+        .None => return CL_INVALID_COMMAND_QUEUE
+    }
+    let deps = match cl_validate_wait_list(cl, ctx, n, wait_va, false) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let .Some(b) = cl.buffers.get_view(mem) else { return CL_INVALID_MEM_OBJECT }
+    if b.context != ctx { return CL_INVALID_CONTEXT }
+    let end_ok = match checked_add(offset, size) {
+        .Some(e) => e <= b.size
+        .None => false
+    }
+    if !end_ok { return CL_INVALID_VALUE }
+    let dst_va = b.data_va + offset
+    let pat: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0u64..plen {
+        pat.push(rd_u8(pattern_va + i))
+    }
+    let work = ClWork.Fill { dst_va, size, pattern: move pat }
+    cl_enqueue_validated(mut cl, queue, ctx, profile, CL_CMD_FILL_BUFFER, move deps, [mem], move work, false, out_va)
+}
+
+priv fn cl_enqueue_map_buffer(
+    mut cl: ClCpuState,
+    queue: u64,
+    mem: u64,
+    blocking: u32,
+    flags: u64,
+    offset: u64,
+    size: u64,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+    err_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if queue == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_COMMAND_QUEUE) }
+    if mem == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT) }
+    if size == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_VALUE) }
+    let (ctx, profile) = match cl.queues.get_view(queue) {
+        .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
+        .None => return cl_fail_ptr(err_va, CL_INVALID_COMMAND_QUEUE)
+    }
+    let deps = match cl_validate_wait_list(cl, ctx, n, wait_va, blocking != 0u32) {
+        .Ok(v) => move v
+        .Err(e) => return cl_fail_ptr(err_va, e)
+    }
+    let valid_map = CL_MAP_READ | CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION
+    let .Some(b) = cl.buffers.remove(mem) else { return cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT) }
+    if b.context != ctx {
+        cl.buffers.insert(mem, move b)
+        return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
+    }
+    let end_ok = match checked_add(offset, size) {
+        .Some(e) => e <= b.size
+        .None => false
+    }
+    if flags == 0u64
+        || (flags & (std.u64.MAX ^ valid_map)) != 0u64
+        || ((flags & CL_MAP_WRITE_INVALIDATE_REGION) != 0u64 && flags != CL_MAP_WRITE_INVALIDATE_REGION)
+        || !end_ok
+    {
+        cl.buffers.insert(mem, move b)
+        return cl_fail_ptr(err_va, CL_INVALID_VALUE)
+    }
+    let want_r = (flags & CL_MAP_READ) != 0u64
+    let want_w = (flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) != 0u64
+    if !cl_host_access_ok(b.flags, want_r, want_w) {
+        cl.buffers.insert(mem, move b)
+        return cl_fail_ptr(err_va, CL_INVALID_OPERATION)
+    }
+    let mapped = b.data_va + offset
+    b.maps.push(mapped)
+    b.ref_count += 1u32
+    cl.buffers.insert(mem, move b)
+    let rc = cl_enqueue_validated(
+        mut cl, queue, ctx, profile, CL_CMD_MAP_BUFFER, move deps, [mem], .Noop, blocking != 0u32, out_va,
+    )
+    if rc != CL_SUCCESS {
+        match cl.buffers.remove(mem) {
+            .Some(bm) => {
+                let removed = false
+                let kept: Vec<u64> = []
+                let i = bm.maps.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if !removed && bm.maps[i] == mapped {
+                        removed = true
+                    } else {
+                        kept.push(bm.maps[i])
+                    }
+                }
+                bm.maps = move kept
+                cl.buffers.insert(mem, move bm)
+            }
+            .None => {}
+        }
+        let _ = cl_release_mem_object(mut cl, mem)
+        return cl_fail_ptr(err_va, rc)
+    }
+    wr_opt_i32(err_va, CL_SUCCESS)
+    mapped
+}
+
+priv fn cl_enqueue_unmap_mem_object(
+    mut cl: ClCpuState,
+    queue: u64,
+    mem: u64,
+    ptr: u64,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
+    if mem == 0u64 { return CL_INVALID_MEM_OBJECT }
+    if ptr == 0u64 { return CL_INVALID_VALUE }
+    let (ctx, profile) = match cl.queues.get_view(queue) {
+        .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
+        .None => return CL_INVALID_COMMAND_QUEUE
+    }
+    let deps = match cl_validate_wait_list(cl, ctx, n, wait_va, false) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let .Some(b) = cl.buffers.remove(mem) else { return CL_INVALID_MEM_OBJECT }
+    if b.context != ctx {
+        cl.buffers.insert(mem, move b)
+        return CL_INVALID_CONTEXT
+    }
+    let found = false
+    let kept: Vec<u64> = []
+    for p in b.maps {
+        if !found && p == ptr {
+            found = true
+        } else {
+            kept.push(p)
+        }
+    }
+    if !found {
+        b.maps = move kept
+        cl.buffers.insert(mem, move b)
+        return CL_INVALID_VALUE
+    }
+    b.maps = move kept
+    // The command holds its own retained reference until completion.
+    b.ref_count -= 1u32
+    cl.buffers.insert(mem, move b)
+    cl_enqueue_validated(mut cl, queue, ctx, profile, CL_CMD_UNMAP_MEM_OBJECT, move deps, [mem], .Noop, false, out_va)
+}
+
+priv fn cl_enqueue_migrate_mem_objects(
+    mut cl: ClCpuState,
+    queue: u64,
+    count: u32,
+    objects_va: u64,
+    flags: u64,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
+    if count == 0u32 || (flags & (std.u64.MAX ^ 3u64)) != 0u64 { return CL_INVALID_VALUE }
+    let mems = match cl_read_handles(count, objects_va, CL_INVALID_MEM_OBJECT) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let (ctx, profile) = match cl.queues.get_view(queue) {
+        .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
+        .None => return CL_INVALID_COMMAND_QUEUE
+    }
+    let deps = match cl_validate_wait_list(cl, ctx, n, wait_va, false) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    for i in 0u64..mems.len() {
+        let .Some(b) = cl.buffers.get_view(mems[i]) else { return CL_INVALID_MEM_OBJECT }
+        if b.context != ctx { return CL_INVALID_CONTEXT }
+    }
+    cl_enqueue_validated(mut cl, queue, ctx, profile, CL_CMD_MIGRATE_MEM_OBJECTS, move deps, move mems, .Noop, false, out_va)
+}
+
+priv fn cl_enqueue_native_kernel(
+    mut cl: ClCpuState,
+    queue: u64,
+    target: u64,
+    args_va: u64,
+    size: u64,
+    count: u32,
+    mems_va: u64,
+    locs_va: u64,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
+    if !VulkanComputeExtHost.is_callable(target)
+        || ((args_va == 0u64) != (size == 0u64))
+        || (size == 0u64 && count != 0u32)
+        || (size != 0u64 && !cl_readable(args_va, size, 1u64))
+    {
+        return CL_INVALID_VALUE
+    }
+    let mems = match cl_read_u64_array(mems_va, count, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let locs = match cl_read_u64_array(locs_va, count, CL_INVALID_VALUE) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(locs.len())
+    for i in 0u64..locs.len() {
+        let loc = locs[i]
+        if loc < args_va {
+            return CL_INVALID_VALUE
+        }
+        let off = loc - args_va
+        let end_ok = match checked_add(off, 8u64) {
+            .Some(e) => e <= size
+            .None => false
+        }
+        if !end_ok {
+            return CL_INVALID_VALUE
+        }
+        offsets.push(off)
+    }
+    let (ctx, profile) = match cl.queues.get_view(queue) {
+        .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
+        .None => return CL_INVALID_COMMAND_QUEUE
+    }
+    let deps = match cl_validate_wait_list(cl, ctx, n, wait_va, false) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let retained: Vec<u64> = []
+    let patched_addrs: Vec<u64> = Vec.with_capacity(mems.len())
+    for i in 0u64..mems.len() {
+        let m = mems[i]
+        if m == 0u64 {
+            patched_addrs.push(0u64)
+        } else {
+            let .Some(b) = cl.buffers.get_view(m) else { return CL_INVALID_MEM_OBJECT }
+            if b.context != ctx { return CL_INVALID_CONTEXT }
+            retained.push(m)
+            patched_addrs.push(b.data_va)
+        }
+    }
+    let copy_va: u64 = 0
+    let copy_len: u64 = 0
+    if size > 0u64 {
+        let .Some(slab) = alloc_rw_pages(size) else { return CL_OUT_OF_HOST_MEMORY }
+        copy_va = slab.0
+        copy_len = slab.1
+        let _ = (try port_guest_mem.copy(copy_va, args_va, size)).is_ok()
+        for i in 0u64..offsets.len() {
+            wr_u64(copy_va + offsets[i], patched_addrs[i])
+        }
+    }
+    let work = ClWork.NativeKernel { proc_va: target, args_va: copy_va, args_alloc_len: copy_len }
+    cl_enqueue_validated(mut cl, queue, ctx, profile, CL_CMD_NATIVE_KERNEL, move deps, move retained, move work, false, out_va)
+}
+
+priv fn cl_enqueue_buffer_rect_entry(
+    mut cl: ClCpuState,
+    queue: u64,
+    src_id: u64,
+    dst_id: u64,
+    host: u64,
+    blocking: u32,
+    o0_va: u64,
+    o1_va: u64,
+    reg_va: u64,
+    r0: u64,
+    s0: u64,
+    r1: u64,
+    s1: u64,
+    command: u32,
+    n: u32,
+    wait_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
+    if (command == CL_CMD_READ_BUFFER_RECT && src_id == 0u64)
+        || (command == CL_CMD_WRITE_BUFFER_RECT && dst_id == 0u64)
+        || (command == CL_CMD_COPY_BUFFER_RECT && (src_id == 0u64 || dst_id == 0u64))
+    {
+        return CL_INVALID_MEM_OBJECT
+    }
+    if command != CL_CMD_COPY_BUFFER_RECT && host == 0u64 {
+        return CL_INVALID_VALUE
+    }
+    let o0 = match cl_read_triple(o0_va) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let o1 = match cl_read_triple(o1_va) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let shape = match cl_read_triple(reg_va) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    cl_enqueue_rect(
+        mut cl, queue, src_id, dst_id, host, blocking != 0u32,
+        o0, o1, shape, r0, s0, r1, s1, command, n, wait_va, out_va,
+    )
+}

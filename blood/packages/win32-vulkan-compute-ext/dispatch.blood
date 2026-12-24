@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/misc/{vulkan_1,opencl,nvcuda}.rs.
+// Vulkan command names follow the Khronos Vulkan registry
+// (Copyright 2015-2026 The Khronos Group Inc., Apache-2.0 OR MIT);
+// OpenCL 1.2 names follow the Khronos OpenCL 1.2 specification (Apache-2.0).
+
+/// Static ASCII-sorted export tables, `DllRegistry` registration (skipping any
+/// already-concrete direct entry so `win32_vulkan` is never overwritten), slot
+/// lookup helpers, and uniform Win64 ABI dispatch for `win32_vulkan_compute_ext`
+/// (`58` Vulkan `FnPtr` + `22` Vulkan `.Forward` + `98` OpenCL `FnPtr` + `28`
+/// NVCUDA `FnPtr` = `206` total `DllRegistry` entries).
+namespace win32_vulkan_compute_ext
+
+/// ASCII-sorted concrete `vulkan-1.dll` exports (`58` slots: `0..58`).
+pub const VULKAN_EXPORT_NAMES: [str; 58] = [
+    "NvLL_VK_DestroyLowLatencyDevice"
+    "NvLL_VK_GetLatency"
+    "NvLL_VK_GetSleepStatus"
+    "NvLL_VK_InitLowLatencyDevice"
+    "NvLL_VK_Initialize"
+    "NvLL_VK_NotifyOutOfBandQueue"
+    "NvLL_VK_SetLatencyMarker"
+    "NvLL_VK_SetSleepMode"
+    "NvLL_VK_Sleep"
+    "NvLL_VK_Unload"
+    "vkCmdBindDescriptorSets2"
+    "vkCmdBindIndexBuffer2"
+    "vkCmdClearAttachments"
+    "vkCmdDispatchBase"
+    "vkCmdDrawIndexedIndirectCount"
+    "vkCmdDrawIndirectCount"
+    "vkCmdPushConstants2"
+    "vkCmdPushDescriptorSet2"
+    "vkCmdPushDescriptorSetWithTemplate"
+    "vkCmdPushDescriptorSetWithTemplate2"
+    "vkCmdSetLineStipple"
+    "vkCmdSetRenderingAttachmentLocations"
+    "vkCmdSetRenderingInputAttachmentIndices"
+    "vkCopyImageToImage"
+    "vkCopyImageToMemory"
+    "vkCopyMemoryToImage"
+    "vkCreateDisplayModeKHR"
+    "vkCreateDisplayPlaneSurfaceKHR"
+    "vkCreatePrivateDataSlot"
+    "vkCreateSharedSwapchainsKHR"
+    "vkDestroyPrivateDataSlot"
+    "vkGetBufferOpaqueCaptureAddress"
+    "vkGetBufferOpaqueCaptureAddressKHR"
+    "vkGetCommandPoolMemoryConsumption"
+    "vkGetDeviceGroupPresentCapabilitiesKHR"
+    "vkGetDeviceGroupSurfacePresentModesKHR"
+    "vkGetDeviceImageSparseMemoryRequirements"
+    "vkGetDeviceImageSparseMemoryRequirementsKHR"
+    "vkGetDeviceImageSubresourceLayout"
+    "vkGetDeviceMemoryOpaqueCaptureAddress"
+    "vkGetDeviceMemoryOpaqueCaptureAddressKHR"
+    "vkGetDisplayModePropertiesKHR"
+    "vkGetDisplayPlaneCapabilitiesKHR"
+    "vkGetDisplayPlaneSupportedDisplaysKHR"
+    "vkGetFaultData"
+    "vkGetImageSubresourceLayout2"
+    "vkGetPhysicalDeviceDisplayPlanePropertiesKHR"
+    "vkGetPhysicalDeviceDisplayPropertiesKHR"
+    "vkGetPhysicalDeviceExternalBufferProperties"
+    "vkGetPhysicalDeviceExternalFenceProperties"
+    "vkGetPhysicalDeviceExternalSemaphoreProperties"
+    "vkGetPhysicalDevicePresentRectanglesKHR"
+    "vkGetPhysicalDeviceSparseImageFormatProperties"
+    "vkGetPhysicalDeviceSparseImageFormatProperties2"
+    "vkGetPrivateData"
+    "vkGetRenderingAreaGranularity"
+    "vkSetPrivateData"
+    "vkTransitionImageLayout"
+]
+
+/// ASCII-sorted ABI-identical `vulkan-1.dll` `.Forward` aliases (`22` entries)
+/// targeting canonical `FnPtr` exports already registered by `win32_vulkan`.
+pub const VULKAN_FORWARD_NAMES: [(str, str); 22] = [
+    ("vkCmdBeginRenderingKHR", "vkCmdBeginRendering")
+    ("vkCmdBlitImage2KHR", "vkCmdBlitImage2")
+    ("vkCmdCopyBuffer2KHR", "vkCmdCopyBuffer2")
+    ("vkCmdCopyBufferToImage2KHR", "vkCmdCopyBufferToImage2")
+    ("vkCmdCopyImage2KHR", "vkCmdCopyImage2")
+    ("vkCmdCopyImageToBuffer2KHR", "vkCmdCopyImageToBuffer2")
+    ("vkCmdEndRenderingKHR", "vkCmdEndRendering")
+    ("vkCmdPipelineBarrier2KHR", "vkCmdPipelineBarrier2")
+    ("vkCmdPushDescriptorSet", "vkCmdPushDescriptorSetKHR")
+    ("vkCmdResetEvent2KHR", "vkCmdResetEvent2")
+    ("vkCmdResolveImage2KHR", "vkCmdResolveImage2")
+    ("vkCmdSetEvent2KHR", "vkCmdSetEvent2")
+    ("vkCmdWaitEvents2KHR", "vkCmdWaitEvents2")
+    ("vkCmdWriteTimestamp2KHR", "vkCmdWriteTimestamp2")
+    ("vkGetBufferDeviceAddressEXT", "vkGetBufferDeviceAddress")
+    ("vkGetBufferDeviceAddressKHR", "vkGetBufferDeviceAddress")
+    ("vkGetDeviceBufferMemoryRequirementsKHR", "vkGetDeviceBufferMemoryRequirements")
+    ("vkGetDeviceImageMemoryRequirementsKHR", "vkGetDeviceImageMemoryRequirements")
+    ("vkGetSemaphoreCounterValueKHR", "vkGetSemaphoreCounterValue")
+    ("vkQueueSubmit2KHR", "vkQueueSubmit2")
+    ("vkSignalSemaphoreKHR", "vkSignalSemaphore")
+    ("vkWaitSemaphoresKHR", "vkWaitSemaphores")
+]
+
+/// ASCII-sorted `opencl.dll` exports (`98` slots: `58..156`).
+pub const OPENCL_EXPORT_NAMES: [str; 98] = [
+    "clBuildProgram"
+    "clCompileProgram"
+    "clCreateBuffer"
+    "clCreateCommandQueue"
+    "clCreateContext"
+    "clCreateContextFromType"
+    "clCreateFromGLBuffer"
+    "clCreateFromGLRenderbuffer"
+    "clCreateFromGLTexture"
+    "clCreateFromGLTexture2D"
+    "clCreateFromGLTexture3D"
+    "clCreateImage"
+    "clCreateImage2D"
+    "clCreateImage3D"
+    "clCreateKernel"
+    "clCreateKernelsInProgram"
+    "clCreateProgramWithBinary"
+    "clCreateProgramWithBuiltInKernels"
+    "clCreateProgramWithSource"
+    "clCreateSampler"
+    "clCreateSubBuffer"
+    "clCreateSubDevices"
+    "clCreateUserEvent"
+    "clEnqueueAcquireGLObjects"
+    "clEnqueueBarrier"
+    "clEnqueueBarrierWithWaitList"
+    "clEnqueueCopyBuffer"
+    "clEnqueueCopyBufferRect"
+    "clEnqueueCopyBufferToImage"
+    "clEnqueueCopyImage"
+    "clEnqueueCopyImageToBuffer"
+    "clEnqueueFillBuffer"
+    "clEnqueueFillImage"
+    "clEnqueueMapBuffer"
+    "clEnqueueMapImage"
+    "clEnqueueMarker"
+    "clEnqueueMarkerWithWaitList"
+    "clEnqueueMigrateMemObjects"
+    "clEnqueueNDRangeKernel"
+    "clEnqueueNativeKernel"
+    "clEnqueueReadBuffer"
+    "clEnqueueReadBufferRect"
+    "clEnqueueReadImage"
+    "clEnqueueReleaseGLObjects"
+    "clEnqueueTask"
+    "clEnqueueUnmapMemObject"
+    "clEnqueueWaitForEvents"
+    "clEnqueueWriteBuffer"
+    "clEnqueueWriteBufferRect"
+    "clEnqueueWriteImage"
+    "clFinish"
+    "clFlush"
+    "clGetCommandQueueInfo"
+    "clGetContextInfo"
+    "clGetDeviceIDs"
+    "clGetDeviceInfo"
+    "clGetEventInfo"
+    "clGetEventProfilingInfo"
+    "clGetExtensionFunctionAddress"
+    "clGetExtensionFunctionAddressForPlatform"
+    "clGetGLObjectInfo"
+    "clGetGLTextureInfo"
+    "clGetImageInfo"
+    "clGetKernelArgInfo"
+    "clGetKernelInfo"
+    "clGetKernelWorkGroupInfo"
+    "clGetMemObjectInfo"
+    "clGetPlatformIDs"
+    "clGetPlatformInfo"
+    "clGetProgramBuildInfo"
+    "clGetProgramInfo"
+    "clGetSamplerInfo"
+    "clGetSupportedImageFormats"
+    "clLinkProgram"
+    "clReleaseCommandQueue"
+    "clReleaseContext"
+    "clReleaseDevice"
+    "clReleaseEvent"
+    "clReleaseKernel"
+    "clReleaseMemObject"
+    "clReleaseProgram"
+    "clReleaseSampler"
+    "clRetainCommandQueue"
+    "clRetainContext"
+    "clRetainDevice"
+    "clRetainEvent"
+    "clRetainKernel"
+    "clRetainMemObject"
+    "clRetainProgram"
+    "clRetainSampler"
+    "clSetCommandQueueProperty"
+    "clSetEventCallback"
+    "clSetKernelArg"
+    "clSetMemObjectDestructorCallback"
+    "clSetUserEventStatus"
+    "clUnloadCompiler"
+    "clUnloadPlatformCompiler"
+    "clWaitForEvents"
+]
+
+/// ASCII-sorted `nvcuda.dll` exports (`28` slots: `156..184`).
+pub const NVCUDA_EXPORT_NAMES: [str; 28] = [
+    "cuCtxCreate_v2"
+    "cuCtxDestroy_v2"
+    "cuCtxGetCurrent"
+    "cuCtxPopCurrent_v2"
+    "cuCtxPushCurrent_v2"
+    "cuDestroyExternalMemory"
+    "cuDestroyExternalSemaphore"
+    "cuDeviceGet"
+    "cuDeviceGetAttribute"
+    "cuDeviceGetCount"
+    "cuDeviceGetLuid"
+    "cuDriverGetVersion"
+    "cuExternalMemoryGetMappedMipmappedArray"
+    "cuGetErrorName"
+    "cuGetErrorString"
+    "cuGetProcAddress"
+    "cuImportExternalMemory"
+    "cuImportExternalSemaphore"
+    "cuInit"
+    "cuMemcpy2DAsync_v2"
+    "cuMipmappedArrayDestroy"
+    "cuMipmappedArrayGetLevel"
+    "cuSignalExternalSemaphoresAsync"
+    "cuStreamCreate"
+    "cuStreamDestroy_v2"
+    "cuSurfObjectCreate"
+    "cuSurfObjectDestroy"
+    "cuWaitExternalSemaphoresAsync"
+]
+
+// ---------------------------------------------------------------------------
+// Slot / VA lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_va(id: u32) -> u64 {
+    DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+/// Return the exported symbol name for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i < VULKAN_EXPORT_COUNT {
+        return .Some(VULKAN_EXPORT_NAMES[i])
+    }
+    let cl_i = i - VULKAN_EXPORT_COUNT
+    if cl_i < OPENCL_EXPORT_COUNT {
+        return .Some(OPENCL_EXPORT_NAMES[cl_i])
+    }
+    let cu_i = cl_i - OPENCL_EXPORT_COUNT
+    if cu_i < NVCUDA_EXPORT_COUNT {
+        return .Some(NVCUDA_EXPORT_NAMES[cu_i])
+    }
+    .None
+}
+
+/// Return the lowercase registration DLL name for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i < VULKAN_EXPORT_COUNT { return .Some(VULKAN_DLL) }
+    if i < VULKAN_EXPORT_COUNT + OPENCL_EXPORT_COUNT { return .Some(OPENCL_DLL) }
+    if i < EXPORT_COUNT { return .Some(NVCUDA_DLL) }
+    .None
+}
+
+/// Look up the dense slot ID (`0..EXPORT_COUNT`) for `(dll, name)`.
+/// Accepts `"vulkan-1.dll"`, `"vulkan_1.dll"`, and `"nvlowlatencyvk.dll"` (case-insensitive).
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    if std.text.eq_ignore_ascii_case(dll, VULKAN_DLL)
+        || std.text.eq_ignore_ascii_case(dll, "vulkan_1.dll")
+        || std.text.eq_ignore_ascii_case(dll, "nvlowlatencyvk.dll")
+    {
+        if bsearch_str(VULKAN_EXPORT_NAMES, name) is .Some(i) {
+            return .Some(VULKAN_SLOT_BASE + i.to_u32())
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, OPENCL_DLL) {
+        if bsearch_str(OPENCL_EXPORT_NAMES, name) is .Some(i) {
+            return .Some(OPENCL_SLOT_BASE + i.to_u32())
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, NVCUDA_DLL) {
+        if bsearch_str(NVCUDA_EXPORT_NAMES, name) is .Some(i) {
+            return .Some(NVCUDA_SLOT_BASE + i.to_u32())
+        }
+        return .None
+    }
+    .None
+}
+
+/// Decode a synthetic dispatch VA relative to `(base, stride)` into a dense slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base {
+        return .None
+    }
+    let off = va - base
+    if (off % stride) != 0u64 {
+        return .None
+    }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` is a valid default-band slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn reg_has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    if !reg.contains_direct(dll, .Name(name.clone())) {
+        return false
+    }
+    match (try reg.resolve_detailed(dll, .Name(name.clone()))) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) || r.target is .DataPtr(_))
+        _ => false
+    }
+}
+
+/// Register all `184` `FnPtr` exports and `22` `vulkan-1.dll` `.Forward` aliases
+/// at default `(DISPATCH_BASE, DISPATCH_STRIDE)`, skipping any `(dll, name)`
+/// already concretely registered in `reg`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Validate `(base, stride)` atomically and register all `184` `FnPtr` exports
+/// and `22` `vulkan-1.dll` `.Forward` aliases, skipping any `(dll, name)`
+/// already concretely registered in `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let .Some(span) = checked_mul(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..VULKAN_EXPORT_COUNT {
+        let name = VULKAN_EXPORT_NAMES[i]
+        if !reg_has_direct_concrete(reg, VULKAN_DLL, name) {
+            reg.register_export(VULKAN_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+        }
+    }
+    for i in 0u64..VULKAN_FORWARD_COUNT {
+        let pair = VULKAN_FORWARD_NAMES[i]
+        if !reg_has_direct_concrete(reg, VULKAN_DLL, pair.0) {
+            reg.register_forward(VULKAN_DLL, .Name(pair.0.clone()), VULKAN_DLL, .Name(pair.1.clone()))
+        }
+    }
+    for i in 0u64..OPENCL_EXPORT_COUNT {
+        let name = OPENCL_EXPORT_NAMES[i]
+        if !reg_has_direct_concrete(reg, OPENCL_DLL, name) {
+            let slot = OPENCL_SLOT_BASE.to_u64() + i
+            reg.register_export(OPENCL_DLL, .Name(name.clone()), .FnPtr(base + slot * stride))
+        }
+    }
+    for i in 0u64..NVCUDA_EXPORT_COUNT {
+        let name = NVCUDA_EXPORT_NAMES[i]
+        if !reg_has_direct_concrete(reg, NVCUDA_DLL, name) {
+            let slot = NVCUDA_SLOT_BASE.to_u64() + i
+            reg.register_export(NVCUDA_DLL, .Name(name.clone()), .FnPtr(base + slot * stride))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uniform Win64 ABI dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense slot `id` (`0..EXPORT_COUNT`) with active `VulkanComputeExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    if state.destroyed {
+        return .None
+    }
+    if id < OPENCL_SLOT_BASE {
+        return .Some(dispatch_vulkan(mut state, id - VULKAN_SLOT_BASE, a))
+    }
+    if id < NVCUDA_SLOT_BASE {
+        return .Some(dispatch_opencl(mut state, base, stride, id - OPENCL_SLOT_BASE, a))
+    }
+    if id.to_u64() < EXPORT_COUNT {
+        return .Some(dispatch_nvcuda(mut state, base, stride, id - NVCUDA_SLOT_BASE, a))
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `VulkanComputeExtHost`.
+pub fn dispatch_va_with_host(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, base, stride, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `VulkanComputeExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { VulkanComputeExtHost.Unavailable } {
+        dispatch_va_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` returning `DispatchResult`
+/// with active `VulkanComputeExtHost` (none of the 184 exports return in `XMM0`).
+pub fn dispatch_va_xmm_with_host(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    _xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    let .Some(rax) = dispatch_va_with_host(mut state, base, stride, va, a) else { return .None }
+    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` returning `DispatchResult`
+/// using `VulkanComputeExtHost.Unavailable`.
+pub fn dispatch_va_xmm(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { VulkanComputeExtHost.Unavailable } {
+        dispatch_va_xmm_with_host(mut state, base, stride, va, a, xmm)
+    }
+}
+
+/// Dispatch a default-band synthetic token with active `VulkanComputeExtHost`.
+pub fn dispatch_token_with_host(
+    mut state: VulkanComputeExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band synthetic token using `VulkanComputeExtHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: VulkanComputeExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
