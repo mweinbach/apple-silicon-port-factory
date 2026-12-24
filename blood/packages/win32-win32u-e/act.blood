@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/act298.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Activation-object lifecycle, configuration, and foreground-redirection
+/// syscalls (`act298`).
+namespace win32_win32u_e
+
+priv const AO_STATE_ACTIVATABLE: u32 = 0x1u32
+priv const AO_STATE_NO_SYSTEM_ACTIVATION: u32 = 0x2u32
+priv const AO_STATE_FOREGROUND: u32 = 0x4u32
+priv const DEFAULT_ACTIVATION_GROUP_ID: u32 = 1u32
+priv const AOSCR_SYSTEM: u32 = 0u32
+priv const AOSCR_INPUT: u32 = 1u32
+priv const AOCB_DEFAULT: u32 = 0u32
+priv const AOCB_NO_ACTIVATION_EVENTS: u32 = 1u32
+priv const WM_NCACTIVATE: u32 = 0x0086u32
+priv const WM_ACTIVATE: u32 = 0x0006u32
+priv const WA_INACTIVE: u64 = 0u64
+priv const MAX_ACTIVATION_OBJECTS: u64 = 4096u64
+priv const MAX_ANCESTOR_DEPTH: u64 = 64u64
+priv const MAX_AO_TRANSITION_DEPTH: u32 = 8u32
+
+@derive(Copy, Eq, Show)
+priv enum AoTransition {
+    None
+    Activate { target_luid: u64, target_hwnd: u64, target_gen: u64, target_tid: u32, quiet: bool }
+    Zap { old_hwnd: u64, old_gen: u64, old_tid: u32, send_messages: bool }
+}
+
+priv fn ao_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !valid_buffer(va, 8u64, false) { return .None }
+    rd_u64(va)
+}
+
+priv fn ao_live_window(hwnd: u64, expected_gen: u64, expected_tid: u32) -> Option<WindowInfo> needs { Win32uEHost } {
+    let w = Win32uEHost.window_info(hwnd)?
+    if w.generation != expected_gen || w.tid != expected_tid || w.destroying {
+        return .None
+    }
+    .Some(w)
+}
+
+priv fn ao_top_level_of(hwnd: u64) -> u64 needs { Win32uEHost } {
+    let cur = hwnd
+    for _ in 0u64..MAX_ANCESTOR_DEPTH {
+        let .Some(w) = Win32uEHost.window_info(cur) else { return 0u64 }
+        if w.destroying || w.message_only { return 0u64 }
+        if (w.style & WS_CHILD) == 0u32 { return cur }
+        cur = w.parent
+    }
+    0u64
+}
+
+priv fn ao_is_process_foreground(state: Win32uEState, pid: u32) -> bool {
+    if state.ao_foreground == 0u64 { return false }
+    if state.ao_objects.lookup(state.ao_foreground) is .Some(obj) {
+        return obj.owner_pid == pid
+    }
+    false
+}
+
+priv fn ao_set_foreground(
+    mut state: Win32uEState,
+    initial_luid: u64,
+    reason: u32,
+    behavior: u32,
+) -> Result<AoTransition, u32> {
+    let target_luid = initial_luid
+    if state.ao_objects.lookup(initial_luid) is .Some(src) {
+        if src.redirection_luid != 0u64 {
+            if state.ao_objects.contains(src.redirection_luid) {
+                target_luid = src.redirection_luid
+            } else {
+                let updated = ActivationObject {
+                    hwnd: src.hwnd
+                    owner_gen: src.owner_gen
+                    owner_tid: src.owner_tid
+                    owner_pid: src.owner_pid
+                    cookie: src.cookie
+                    ao_state: src.ao_state
+                    redirection_luid: 0u64
+                }
+                state.ao_objects.insert(initial_luid, updated)
+            }
+        }
+    }
+    let .Some(target) = state.ao_objects.lookup(target_luid) else {
+        return .Err(ERR_NOT_FOUND)
+    }
+    if (target.ao_state & AO_STATE_FOREGROUND) != 0u32
+        || (reason == AOSCR_INPUT && (target.ao_state & AO_STATE_NO_SYSTEM_ACTIVATION) != 0u32)
+        || (target.ao_state & AO_STATE_ACTIVATABLE) == 0u32
+    {
+        return .Err(ERR_INVALID_STATE)
+    }
+    if state.ao_foreground != 0u64 {
+        if state.ao_objects.lookup(state.ao_foreground) is .Some(prev) {
+            state.ao_objects.insert(state.ao_foreground, ActivationObject {
+                hwnd: prev.hwnd
+                owner_gen: prev.owner_gen
+                owner_tid: prev.owner_tid
+                owner_pid: prev.owner_pid
+                cookie: prev.cookie
+                ao_state: prev.ao_state & (AO_STATE_FOREGROUND ^ 0xFFFF_FFFFu32)
+                redirection_luid: prev.redirection_luid
+            })
+        }
+    }
+    let .Some(t2) = state.ao_objects.lookup(target_luid) else {
+        return .Err(ERR_NOT_FOUND)
+    }
+    state.ao_objects.insert(target_luid, ActivationObject {
+        hwnd: t2.hwnd
+        owner_gen: t2.owner_gen
+        owner_tid: t2.owner_tid
+        owner_pid: t2.owner_pid
+        cookie: t2.cookie
+        ao_state: t2.ao_state | AO_STATE_FOREGROUND
+        redirection_luid: t2.redirection_luid
+    })
+    state.ao_foreground = target_luid
+    .Ok(.Activate {
+        target_luid
+        target_hwnd: t2.hwnd
+        target_gen: t2.owner_gen
+        target_tid: t2.owner_tid
+        quiet: behavior == AOCB_NO_ACTIVATION_EVENTS
+    })
+}
+
+priv fn ao_zap_foreground(mut state: Win32uEState, send_messages: bool) -> AoTransition {
+    let old_luid = state.ao_foreground
+    state.ao_foreground = 0u64
+    if old_luid == 0u64 { return .None }
+    let .Some(old) = state.ao_objects.lookup(old_luid) else { return .None }
+    state.ao_objects.insert(old_luid, ActivationObject {
+        hwnd: old.hwnd
+        owner_gen: old.owner_gen
+        owner_tid: old.owner_tid
+        owner_pid: old.owner_pid
+        cookie: old.cookie
+        ao_state: old.ao_state & (AO_STATE_FOREGROUND ^ 0xFFFF_FFFFu32)
+        redirection_luid: old.redirection_luid
+    })
+    .Zap { old_hwnd: old.hwnd, old_gen: old.owner_gen, old_tid: old.owner_tid, send_messages }
+}
+
+priv fn ao_apply_transition(
+    mut state: Win32uEState,
+    tr: AoTransition,
+) needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let saved_err = get_last_error()
+    match tr {
+        .None => {}
+        .Activate { target_luid, target_hwnd, target_gen, target_tid, quiet } => {
+            Win32uEHost.clip_cursor_clear()
+            if !quiet && state.ao_transition_depth < MAX_AO_TRANSITION_DEPTH {
+                state.ao_transition_depth += 1u32
+                if ao_live_window(target_hwnd, target_gen, target_tid).is_some() {
+                    let top = ao_top_level_of(target_hwnd)
+                    if top != 0u64 {
+                        if Win32uEHost.window_info(top) is .Some(tw) {
+                            let top_gen = tw.generation
+                            let top_tid = tw.tid
+                            if state.ao_foreground == target_luid
+                                && ao_live_window(target_hwnd, target_gen, target_tid).is_some()
+                                && ao_live_window(top, top_gen, top_tid).is_some()
+                            {
+                                Win32uEHost.set_active_window(top, false)
+                                if ao_live_window(top, top_gen, top_tid).is_none()
+                                    && (Win32uEHost.get_active_window() == top || Win32uEHost.get_focus_window() == top)
+                                {
+                                    Win32uEHost.zap_active_and_focus()
+                                    Win32uEHost.cursor_update_state()
+                                } else if state.ao_foreground != target_luid && Win32uEHost.get_focus_window() == top {
+                                    let cur_active = Win32uEHost.get_active_window()
+                                    if cur_active != top {
+                                        Win32uEHost.set_focus_window(cur_active)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                state.ao_transition_depth = sat_sub_u32(state.ao_transition_depth, 1u32)
+            }
+        }
+        .Zap { old_hwnd, old_gen, old_tid, send_messages } => {
+            Win32uEHost.clip_cursor_clear()
+            if send_messages && state.ao_transition_depth < MAX_AO_TRANSITION_DEPTH {
+                state.ao_transition_depth += 1u32
+                if ao_live_window(old_hwnd, old_gen, old_tid).is_some() {
+                    let old_top = ao_top_level_of(old_hwnd)
+                    if old_top != 0u64 && Win32uEHost.get_active_window() == old_top {
+                        if Win32uEHost.window_info(old_top) is .Some(tw) {
+                            let top_gen = tw.generation
+                            let top_tid = tw.tid
+                            if state.ao_foreground == 0u64
+                                && Win32uEHost.get_active_window() == old_top
+                                && ao_live_window(old_top, top_gen, top_tid).is_some()
+                            {
+                                Win32uEHost.zap_active_and_focus()
+                                if ao_live_window(old_top, top_gen, top_tid).is_some() {
+                                    let _ = Win32uEHost.send_message(old_top, WM_NCACTIVATE, 0u64, 0i64)
+                                }
+                                if Win32uEHost.get_active_window() == 0u64
+                                    && state.ao_foreground == 0u64
+                                    && ao_live_window(old_top, top_gen, top_tid).is_some()
+                                {
+                                    let _ = Win32uEHost.send_message(old_top, WM_ACTIVATE, WA_INACTIVE, 0i64)
+                                }
+                                if Win32uEHost.get_active_window() == 0u64 && Win32uEHost.get_focus_window() == old_top {
+                                    Win32uEHost.set_focus_window(0u64)
+                                }
+                                Win32uEHost.cursor_update_state()
+                            }
+                        }
+                    }
+                }
+                state.ao_transition_depth = sat_sub_u32(state.ao_transition_depth, 1u32)
+            }
+        }
+    }
+    set_last_error(saved_err)
+}
+
+pub fn retire_activation_thread(mut state: Win32uEState, tid: u32) needs { Win32uEHost } {
+    if state.destroyed || tid == 0u32 { return }
+    let zapped = false
+    if state.ao_foreground != 0u64 {
+        if state.ao_objects.lookup(state.ao_foreground) is .Some(fg) {
+            if fg.owner_tid == tid {
+                state.ao_foreground = 0u64
+                zapped = true
+            }
+        }
+    }
+    let keys = clone_u64_vec(state.ao_objects.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.ao_objects.lookup(k) is .Some(o) {
+            if o.owner_tid == tid { let _ = state.ao_objects.remove(k) }
+        }
+    }
+    if zapped { Win32uEHost.clip_cursor_clear() }
+}
+
+pub fn retire_activation_window(mut state: Win32uEState, hwnd: u64) needs { Win32uEHost } {
+    if state.destroyed || hwnd == 0u64 { return }
+    let zapped = false
+    if state.ao_foreground != 0u64 {
+        if state.ao_objects.lookup(state.ao_foreground) is .Some(fg) {
+            if fg.hwnd == hwnd {
+                state.ao_foreground = 0u64
+                zapped = true
+            }
+        }
+    }
+    let keys = clone_u64_vec(state.ao_objects.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.ao_objects.lookup(k) is .Some(o) {
+            if o.hwnd == hwnd { let _ = state.ao_objects.remove(k) }
+        }
+    }
+    if zapped { Win32uEHost.clip_cursor_clear() }
+}
+
+/// `NtUserCreateActivationObject(HWND hwnd, const u64 *cookie, LUID *out_luid) -> BOOL`.
+priv fn fn_create_activation_object(
+    mut state: Win32uEState,
+    hwnd: u64,
+    cookie_va: u64,
+    out_luid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if hwnd == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(cookie_val) = ao_read_u64(cookie_va) else { return fail_bool(ERR_NOACCESS) }
+    if hwnd == Win32uEHost.desktop_hwnd() || !Win32uEHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let tid = current_tid()
+    let .Some(win) = Win32uEHost.window_info(hwnd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if win.tid != tid || win.destroying { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(out_luid_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
+
+    let saved_err = get_last_error()
+    let raw_luid = Win32uEHost.allocate_luid() ?? 0u64
+    set_last_error(saved_err)
+    if raw_luid == 0u64 { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+
+    if state.ao_objects.len() >= MAX_ACTIVATION_OBJECTS {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let .Some(live) = Win32uEHost.window_info(hwnd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if live.generation != win.generation || live.destroying { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !wr_u64(out_luid_va, raw_luid) { return fail_bool(ERR_NOACCESS) }
+
+    state.ao_objects.insert(raw_luid, ActivationObject {
+        hwnd
+        owner_gen: win.generation
+        owner_tid: tid
+        owner_pid: current_pid()
+        cookie: cookie_val
+        ao_state: AO_STATE_ACTIVATABLE
+        redirection_luid: 0u64
+    })
+    WIN_TRUE
+}
+
+/// `NtUserConfigureActivationObject(const LUID *p_luid, u32 reason, u32 behavior, u32 mask, u32 value) -> BOOL`.
+priv fn fn_configure_activation_object(
+    mut state: Win32uEState,
+    p_luid_va: u64,
+    reason: u32,
+    behavior: u32,
+    mask: u32,
+    value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(luid) = ao_read_u64(p_luid_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if reason == AOSCR_SYSTEM {
+        if behavior == AOCB_DEFAULT {
+            // Allowed directly.
+        } else if behavior == AOCB_NO_ACTIVATION_EVENTS {
+            let pid = current_pid()
+            let .Some(obj) = state.ao_objects.lookup(luid) else {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if obj.owner_pid != pid { return fail_bool(ERR_ACCESS_DENIED) }
+            if ao_live_window(obj.hwnd, obj.owner_gen, obj.owner_tid).is_none() {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+        } else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+    } else if reason == AOSCR_INPUT {
+        return fail_bool(ERR_ACCESS_DENIED)
+    } else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+
+    let .Some(obj) = state.ao_objects.lookup(luid) else { return fail_bool(ERR_NOT_FOUND) }
+    if behavior == AOCB_NO_ACTIVATION_EVENTS && !ao_is_process_foreground(state, current_pid()) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let old_state = obj.ao_state
+    let desired = (old_state & (mask ^ 0xFFFF_FFFFu32)) | (value & mask)
+    let diff = desired ^ old_state
+    let low_diff = diff & (AO_STATE_ACTIVATABLE | AO_STATE_NO_SYSTEM_ACTIVATION)
+    if low_diff != 0u32 {
+        state.ao_objects.insert(luid, ActivationObject {
+            hwnd: obj.hwnd
+            owner_gen: obj.owner_gen
+            owner_tid: obj.owner_tid
+            owner_pid: obj.owner_pid
+            cookie: obj.cookie
+            ao_state: old_state ^ low_diff
+            redirection_luid: obj.redirection_luid
+        })
+    }
+    let tr: AoTransition = if (diff & AO_STATE_FOREGROUND) == 0u32 {
+        .None
+    } else if (old_state & AO_STATE_FOREGROUND) == 0u32 {
+        match ao_set_foreground(mut state, luid, reason, behavior) {
+            .Ok(t) => t
+            .Err(code) => { return fail_bool(code) }
+        }
+    } else {
+        ao_zap_foreground(mut state, behavior != AOCB_NO_ACTIVATION_EVENTS)
+    }
+    ao_apply_transition(mut state, tr)
+    WIN_TRUE
+}
+
+/// `NtUserDestroyActivationObject(const LUID *p_luid) -> BOOL`.
+priv fn fn_destroy_activation_object(
+    mut state: Win32uEState,
+    p_luid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(luid) = ao_read_u64(p_luid_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let tid = current_tid()
+    let .Some(obj) = state.ao_objects.lookup(luid) else {
+        return WIN_TRUE
+    }
+    if obj.owner_tid != tid { return fail_bool(ERR_ACCESS_DENIED) }
+    let tr: AoTransition = if (obj.ao_state & AO_STATE_FOREGROUND) != 0u32 {
+        ao_zap_foreground(mut state, true)
+    } else {
+        .None
+    }
+    let _ = state.ao_objects.remove(luid)
+    ao_apply_transition(mut state, tr)
+    WIN_TRUE
+}
+
+/// `NtUserSetForegroundRedirectionForActivationObject(const LUID *p_src, const LUID *p_dst) -> BOOL`.
+priv fn fn_set_foreground_redirection_for_ao(
+    mut state: Win32uEState,
+    p_src_va: u64,
+    p_dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(src_luid) = ao_read_u64(p_src_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(dst_luid) = ao_read_u64(p_dst_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(src) = state.ao_objects.lookup(src_luid) else { return fail_bool(ERR_NOT_FOUND) }
+
+    let tr: AoTransition = if dst_luid == 0u64 {
+        state.ao_objects.insert(src_luid, ActivationObject {
+            hwnd: src.hwnd
+            owner_gen: src.owner_gen
+            owner_tid: src.owner_tid
+            owner_pid: src.owner_pid
+            cookie: src.cookie
+            ao_state: src.ao_state
+            redirection_luid: 0u64
+        })
+        .None
+    } else {
+        let .Some(dst) = state.ao_objects.lookup(dst_luid) else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        state.ao_objects.insert(src_luid, ActivationObject {
+            hwnd: src.hwnd
+            owner_gen: src.owner_gen
+            owner_tid: src.owner_tid
+            owner_pid: src.owner_pid
+            cookie: src.cookie
+            ao_state: src.ao_state
+            redirection_luid: dst_luid
+        })
+        if (src.ao_state & AO_STATE_FOREGROUND) != 0u32 && (dst.ao_state & AO_STATE_ACTIVATABLE) != 0u32 {
+            ao_set_foreground(mut state, dst_luid, AOSCR_SYSTEM, AOCB_DEFAULT).ok() ?? .None
+        } else {
+            .None
+        }
+    }
+    ao_apply_transition(mut state, tr)
+    WIN_TRUE
+}
+
+/// `NtUserQueryActivationObject(const LUID *p_luid, ActivationObjectInformation *out) -> BOOL`.
+priv fn fn_query_activation_object(
+    state: Win32uEState,
+    p_luid_va: u64,
+    out_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(luid) = ao_read_u64(p_luid_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(obj) = state.ao_objects.lookup(luid) else { return fail_bool(ERR_NOT_FOUND) }
+    if !valid_buffer(out_info_va, 16u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let buf = Vec.zeroed_u8(16u64)
+    put_le_u64(mut buf.view_of_mut(), 0u64, obj.cookie)
+    put_le_u32(mut buf.view_of_mut(), 8u64, obj.ao_state)
+    put_le_u32(mut buf.view_of_mut(), 12u64, DEFAULT_ACTIVATION_GROUP_ID)
+    if !wr_bytes(out_info_va, buf.view_of()) { return fail_bool(ERR_INVALID_PARAMETER) }
+    WIN_TRUE
+}

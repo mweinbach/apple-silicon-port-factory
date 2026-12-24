@@ -1,0 +1,1024 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/flip110.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local FlipManager (`NtFlipObject*`) syscalls (`flip110`, 15 exports),
+/// property-set capture/serialization, refcounted pool buffers, and lifecycle hooks.
+namespace win32_win32u_e
+
+priv const FLIP_CONSUMER_ACCESS: u32 = 0x0000_0001u32
+priv const FLIP_PRODUCER_ACCESS: u32 = 0x0000_0002u32
+priv const FLIP_CREATE_ACCESS: u32 = 0x000F_0000u32
+
+priv const FLIP_PROPERTY_ITEM_SIZE: u64 = 32u64
+priv const FLIP_PROPERTY_HEADER_SIZE: u32 = 20u32
+priv const DEFAULT_MAX_BACKCHANNEL_QUEUE_DEPTH: u32 = 0x400u32
+priv const MAX_PROPERTY_SET_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_BACKCHANNEL_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv const GUID_PRESENT_STATISTICS_TYPE: [u8; 16] = [
+    0x6Fu8, 0xB2u8, 0x1Fu8, 0xC6u8, 0x68u8, 0xE9u8, 0x5Eu8, 0x4Cu8,
+    0x9Bu8, 0xAAu8, 0xE6u8, 0x4Du8, 0x8Cu8, 0x43u8, 0x62u8, 0xA8u8,
+]
+
+priv const GUID_FLIP_CONTENT_HCOMPSURF: [u8; 16] = [
+    0x10u8, 0x68u8, 0xC9u8, 0x13u8, 0xE9u8, 0x4Fu8, 0x62u8, 0x47u8,
+    0x9Du8, 0x34u8, 0x5Bu8, 0x7Bu8, 0x5Au8, 0x28u8, 0xA5u8, 0xC4u8,
+]
+
+// ---------------------------------------------------------------------------
+// FlipPropertySet helpers
+// ---------------------------------------------------------------------------
+
+priv fn propset_find_bytes(ps: FlipPropertySet, guid: [u8; 16], expected_len: u64) -> Option<Vec<u8>> {
+    for i in 0u64..ps.items.len() {
+        if bytes16_eq(ps.items[i].guid, guid) && ps.items[i].data.len() == expected_len {
+            return .Some(clone_u8_vec(ps.items[i].data.view_of()))
+        }
+    }
+    .None
+}
+
+priv fn propset_serialize(ps: FlipPropertySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ps.serialized_size.to_u64())
+    for i in 0u64..ps.items.len() {
+        let g = ps.items[i].guid
+        for k in 0u64..16u64 { out.push_byte(g[k]) }
+        out.push_u32_le(mask_u32(ps.items[i].data.len()))
+        out.push_bytes(ps.items[i].data.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn flip_read_bytes(va: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if len == 0u64 { return .Ok([]) }
+    if !valid_io(va, len, false) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(b) = rd_bytes(va, len) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    .Ok(move b)
+}
+
+priv fn flip_read_u64(va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(v) = read_guest_u64_io(va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    .Ok(v)
+}
+
+priv fn flip_write_bytes(va: u64, src: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if src.len() == 0u64 { return .Ok(()) }
+    if !valid_io(va, src.len(), true) { return .Err(STATUS_ACCESS_VIOLATION) }
+    if !wr_bytes(va, src) { return .Err(STATUS_ACCESS_VIOLATION) }
+    .Ok(())
+}
+
+priv fn flip_write_u32(va: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let b = Vec.zeroed_u8(4u64)
+    put_le_u32(mut b.view_of_mut(), 0u64, v)
+    flip_write_bytes(va, b.view_of())
+}
+
+priv fn flip_write_u64(va: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let b = Vec.zeroed_u8(8u64)
+    put_le_u64(mut b.view_of_mut(), 0u64, v)
+    flip_write_bytes(va, b.view_of())
+}
+
+priv fn capture_property_set(
+    count: u32,
+    items_va: u64,
+) -> Result<Option<FlipPropertySet>, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if count == 0u32 { return .Ok(.None) }
+    if items_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(arr_bytes_32) = checked_mul32(count, 32u32) else { return .Err(STATUS_INTEGER_OVERFLOW) }
+    let arr_bytes = arr_bytes_32.to_u64()
+    if arr_bytes > MAX_PROPERTY_SET_BYTES { return .Err(STATUS_NO_MEMORY) }
+    let raw = match flip_read_bytes(items_va, arr_bytes) {
+        .Ok(b) => move b
+        .Err(st) => { return .Err(st) }
+    }
+    let total_payload: u32 = 0u32
+    let serialized_size: u32 = 0u32
+    let guids = Vec.with_capacity<[u8; 16]>(count.to_u64())
+    let sizes = Vec.with_capacity<u64>(count.to_u64())
+    let ptrs = Vec.with_capacity<u64>(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let base = i * FLIP_PROPERTY_ITEM_SIZE
+        let g = slice_to_bytes16(raw.view_of(), base)
+        let sz = le_u32(raw.view_of(), base + 16u64)
+        let dptr = le_u64(raw.view_of(), base + 24u64)
+        if sz == 0u32 || dptr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+        let .Some(np) = checked_add32(total_payload, sz) else { return .Err(STATUS_INTEGER_OVERFLOW) }
+        total_payload = np
+        let .Some(sh) = checked_add32(serialized_size, FLIP_PROPERTY_HEADER_SIZE) else { return .Err(STATUS_INTEGER_OVERFLOW) }
+        let .Some(ns) = checked_add32(sh, sz) else { return .Err(STATUS_INTEGER_OVERFLOW) }
+        serialized_size = ns
+        guids.push(g)
+        sizes.push(sz.to_u64())
+        ptrs.push(dptr)
+    }
+    if total_payload.to_u64() > MAX_PROPERTY_SET_BYTES { return .Err(STATUS_NO_MEMORY) }
+    let entries = Vec.with_capacity<FlipPropertyEntry>(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let data = match flip_read_bytes(ptrs[i], sizes[i]) {
+            .Ok(b) => move b
+            .Err(st) => { return .Err(st) }
+        }
+        entries.push(FlipPropertyEntry { guid: guids[i], data: move data })
+    }
+    .Ok(.Some(FlipPropertySet { items: move entries, serialized_size }))
+}
+
+priv fn stats_type_bit(stats_type: u32) -> Option<u8> {
+    match stats_type {
+        1u32 => .Some(1u8)
+        2u32 => .Some(2u8)
+        3u32 => .Some(4u8)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refcounted PoolBufferObj, ContentResource & FlipManager helpers
+// ---------------------------------------------------------------------------
+
+priv fn flip_buf_add_ref(mut state: Win32uEState, buf_obj_id: u64) {
+    if buf_obj_id == 0u64 { return }
+    let .Some(buf) = state.flip_buffers.remove(buf_obj_id) else { return }
+    let updated = PoolBufferObj {
+        ref_count: sat_add_u32(buf.ref_count, 1u32)
+        shared_resource_ref: buf.shared_resource_ref
+        adapter_luid: buf.adapter_luid
+        properties: move buf.properties
+        available_event_id: buf.available_event_id
+        usage_refs: buf.usage_refs
+    }
+    state.flip_buffers.insert(buf_obj_id, move updated)
+}
+
+priv fn flip_buf_release(mut state: Win32uEState, buf_obj_id: u64) needs { Win32uEHost } {
+    if buf_obj_id == 0u64 { return }
+    let .Some(buf) = state.flip_buffers.remove(buf_obj_id) else { return }
+    if buf.ref_count <= 1u32 {
+        Win32uEHost.event_release(buf.available_event_id)
+        if buf.shared_resource_ref != 0u64 { Win32uEHost.kmt_release_object(buf.shared_resource_ref) }
+        return
+    }
+    let updated = PoolBufferObj {
+        ref_count: buf.ref_count - 1u32
+        shared_resource_ref: buf.shared_resource_ref
+        adapter_luid: buf.adapter_luid
+        properties: move buf.properties
+        available_event_id: buf.available_event_id
+        usage_refs: buf.usage_refs
+    }
+    state.flip_buffers.insert(buf_obj_id, move updated)
+}
+
+priv fn flip_buf_usage_refs(state: Win32uEState, buf_obj_id: u64) -> u32 {
+    if state.flip_buffers.get_view(buf_obj_id) is .Some(b) { b.usage_refs } else { 0u32 }
+}
+
+priv fn flip_buf_add_usage(mut state: Win32uEState, buf_obj_id: u64) needs { Win32uEHost } {
+    if buf_obj_id == 0u64 { return }
+    let .Some(buf) = state.flip_buffers.remove(buf_obj_id) else { return }
+    if buf.usage_refs == 0u32 {
+        Win32uEHost.event_reset(buf.available_event_id)
+    }
+    let updated = PoolBufferObj {
+        ref_count: buf.ref_count
+        shared_resource_ref: buf.shared_resource_ref
+        adapter_luid: buf.adapter_luid
+        properties: move buf.properties
+        available_event_id: buf.available_event_id
+        usage_refs: sat_add_u32(buf.usage_refs, 1u32)
+    }
+    state.flip_buffers.insert(buf_obj_id, move updated)
+}
+
+priv fn flip_buf_remove_usage(mut state: Win32uEState, buf_obj_id: u64) needs { Win32uEHost } {
+    if buf_obj_id == 0u64 { return }
+    let .Some(buf) = state.flip_buffers.remove(buf_obj_id) else { return }
+    let next_refs = if buf.usage_refs == 0u32 {
+        0u32
+    } else {
+        let nr = buf.usage_refs - 1u32
+        if nr == 0u32 { Win32uEHost.event_set(buf.available_event_id) }
+        nr
+    }
+    let updated = PoolBufferObj {
+        ref_count: buf.ref_count
+        shared_resource_ref: buf.shared_resource_ref
+        adapter_luid: buf.adapter_luid
+        properties: move buf.properties
+        available_event_id: buf.available_event_id
+        usage_refs: next_refs
+    }
+    state.flip_buffers.insert(buf_obj_id, move updated)
+}
+
+priv fn release_content_surface(c: ContentResource) needs { Win32uEHost } {
+    if c.has_comp_surface_id {
+        Win32uEHost.surface_unbind_inactive_by_id(c.comp_surface_id)
+    }
+    if c.comp_surface_ref != 0u64 {
+        Win32uEHost.surface_release(c.comp_surface_ref)
+    }
+}
+
+priv fn release_flip_manager_host_refs(mgr: FlipManager) needs { Win32uEHost } {
+    let ckeys = clone_u64_vec(mgr.contents.keys_view())
+    for i in 0u64..ckeys.len() {
+        if mgr.contents.get_view(ckeys[i]) is .Some(c) {
+            if c.has_comp_surface_id { Win32uEHost.surface_unbind_inactive_by_id(c.comp_surface_id) }
+            if c.comp_surface_ref != 0u64 { Win32uEHost.surface_release(c.comp_surface_ref) }
+        }
+    }
+    Win32uEHost.event_release(mgr.consumer_event_id)
+    Win32uEHost.event_release(mgr.producer_event_id)
+    Win32uEHost.event_release(mgr.lost_event_id)
+    if mgr.shared_sync_ref != 0u64 { Win32uEHost.kmt_release_object(mgr.shared_sync_ref) }
+}
+
+priv fn flip_release_buffer_map(mut state: Win32uEState, bmap: Map<u64, u64>) needs { Win32uEHost } {
+    let keys = clone_u64_vec(bmap.keys_view())
+    for i in 0u64..keys.len() {
+        if bmap.lookup(keys[i]) is .Some(obj_id) {
+            flip_buf_release(mut state, obj_id)
+        }
+    }
+}
+
+priv fn flip_update_drop(mut state: Win32uEState, upd: FlipUpdate) needs { Win32uEHost } {
+    for i in 0u64..upd.used.len() {
+        let u = upd.used[i]
+        flip_buf_remove_usage(mut state, u.buf_obj)
+        flip_buf_release(mut state, u.buf_obj)
+    }
+    flip_release_buffer_map(mut state, upd.buffers)
+}
+
+priv fn flip_drop_staged(mut state: Win32uEState, mut mgr: FlipManager) needs { Win32uEHost } {
+    if std.mem.take(mut mgr.staged) is .Some(u) {
+        flip_update_drop(mut state, u)
+    }
+    mgr.staged_revision = 0u64
+}
+
+priv fn flip_disconnect_presents(mut state: Win32uEState, mut mgr: FlipManager) needs { Win32uEHost } {
+    let pkeys = clone_u64_vec(mgr.present_contents.keys_view())
+    for i in 0u64..pkeys.len() {
+        if mgr.present_contents.lookup(pkeys[i]) is .Some(cv) {
+            if cv.bound_buf_obj != 0u64 {
+                flip_buf_remove_usage(mut state, cv.bound_buf_obj)
+            }
+        }
+    }
+    flip_drop_staged(mut state, mut mgr)
+    if std.mem.take(mut mgr.waiting) is .Some(w) { flip_update_drop(mut state, w) }
+    if std.mem.take(mut mgr.active) is .Some(a) { flip_update_drop(mut state, a) }
+    let old_ready = std.mem.take(mut mgr.ready)
+    for i in 0u64..old_ready.len() { flip_update_drop(mut state, old_ready[i]) }
+    let old_pbufs = std.mem.take(mut mgr.present_buffers)
+    flip_release_buffer_map(mut state, old_pbufs)
+    mgr.present_contents = Map.new()
+    mgr.target_qpc = 0u64
+    mgr.epoch = alloc_seq_id(mut state)
+}
+
+priv fn flip_disconnect_producer(mut state: Win32uEState, mut mgr: FlipManager) needs { Win32uEHost } {
+    let ckeys = clone_u64_vec(mgr.contents.keys_view())
+    for i in 0u64..ckeys.len() {
+        if mgr.contents.remove(ckeys[i]) is .Some(c) {
+            if c.bound_buf_obj != 0u64 {
+                flip_buf_remove_usage(mut state, c.bound_buf_obj)
+                flip_buf_release(mut state, c.bound_buf_obj)
+            }
+            release_content_surface(c)
+        }
+    }
+    let old_pb = std.mem.take(mut mgr.pool_buffers)
+    flip_release_buffer_map(mut state, old_pb)
+    mgr.backchannel_queue = []
+    flip_drop_staged(mut state, mut mgr)
+    Win32uEHost.event_reset(mgr.producer_event_id)
+    mgr.producer_connected = false
+}
+
+priv fn flip_disconnect_consumer(mut state: Win32uEState, mut mgr: FlipManager, force_dwm: bool) needs { Win32uEHost } {
+    if !force_dwm && mgr.consumer == .DwmBound { return }
+    flip_disconnect_presents(mut state, mut mgr)
+    Win32uEHost.event_reset(mgr.consumer_event_id)
+    mgr.consumer = .Disconnected
+}
+
+priv fn flip_mgr_put(mut state: Win32uEState, mgr_id: u64, move mgr: FlipManager) needs { Win32uEHost } {
+    if mgr.ref_count == 0u32 {
+        flip_disconnect_consumer(mut state, mut mgr, true)
+        flip_disconnect_producer(mut state, mut mgr)
+        release_flip_manager_host_refs(mgr)
+        return
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+}
+
+priv fn resolve_flip_handle(
+    state: Win32uEState,
+    handle: u64,
+    desired_access: u32,
+) -> Result<u64, u32> needs { Win32uEHost } {
+    if is_pseudo_or_null_handle(handle) { return .Err(STATUS_INVALID_HANDLE) }
+    let .Some(entry_id) = Win32uEHost.handle_get_flip_entry(handle) else {
+        if Win32uEHost.handle_is_known(handle) { return .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    let .Some(entry) = state.flip_handles.lookup(entry_id) else {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    if (entry.access & desired_access) != desired_access {
+        return .Err(STATUS_ACCESS_DENIED)
+    }
+    .Ok(entry.manager_id)
+}
+
+/// Notify that an existing flip handle was duplicated (`DuplicateHandle`).
+pub fn flip_on_handle_open(mut state: Win32uEState, entry_id: u64) {
+    if state.destroyed { return }
+    let .Some(entry) = state.flip_handles.lookup(entry_id) else { return }
+    let .Some(mgr) = state.flip_managers.remove(entry.manager_id) else { return }
+    let mut_ref = sat_add_u32(mgr.ref_count, 1u32)
+    let mut_open = sat_add_u64(mgr.open_handles, 1u64)
+    let mut_cons = if (entry.access & FLIP_CONSUMER_ACCESS) != 0u32 {
+        sat_add_u64(mgr.consumer_handles, 1u64)
+    } else {
+        mgr.consumer_handles
+    }
+    mgr.ref_count = mut_ref
+    mgr.open_handles = mut_open
+    mgr.consumer_handles = mut_cons
+    state.flip_managers.insert(entry.manager_id, move mgr)
+}
+
+/// Notify that one alias of a flip handle entry was closed (`CloseHandle`).
+pub fn flip_on_handle_close(mut state: Win32uEState, entry_id: u64) needs { Win32uEHost } {
+    if state.destroyed { return }
+    let .Some(entry) = state.flip_handles.lookup(entry_id) else { return }
+    let mgr_id = entry.manager_id
+    let is_cons = (entry.access & FLIP_CONSUMER_ACCESS) != 0u32
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return }
+    if is_cons && mgr.consumer_handles > 0u64 {
+        mgr.consumer_handles -= 1u64
+        if mgr.consumer_handles == 0u64 && mgr.consumer == .DwmBound {
+            flip_disconnect_presents(mut state, mut mgr)
+            Win32uEHost.event_reset(mgr.consumer_event_id)
+        }
+    }
+    if mgr.open_handles > 0u64 {
+        mgr.open_handles -= 1u64
+        if mgr.open_handles == 0u64 {
+            flip_disconnect_consumer(mut state, mut mgr, true)
+            flip_disconnect_producer(mut state, mut mgr)
+        }
+    }
+    if mgr.ref_count > 0u32 { mgr.ref_count -= 1u32 }
+    flip_mgr_put(mut state, mgr_id, move mgr)
+}
+
+/// Remove a flip handle entry once its last kernel-handle alias is gone.
+pub fn flip_forget_handle_entry(mut state: Win32uEState, entry_id: u64) {
+    let _ = state.flip_handles.remove(entry_id)
+}
+
+/// Update `CDWMBackchannelManager::max_queue_depth` (`flip152` hook).
+pub fn flip_set_max_backchannel_queue_depth(
+    mut state: Win32uEState,
+    flip_h: u64,
+    max_depth: u32,
+) -> u32 needs { Win32uEHost } {
+    if state.destroyed || flip_h == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    mgr.max_backchannel_queue_depth = max_depth
+    state.flip_managers.insert(mgr_id, move mgr)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 15 NtFlipObject* exports
+// ---------------------------------------------------------------------------
+
+priv fn fn_flip_create(
+    mut state: Win32uEState,
+    shared_sync: u64,
+    out_h_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_h_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let sync_ref: u64 = 0u64
+    if shared_sync != 0u64 {
+        if is_pseudo_or_null_handle(shared_sync) { return STATUS_INVALID_HANDLE }
+        match Win32uEHost.kmt_resolve_object(shared_sync, .SharedSync) {
+            .Ok(r) => { sync_ref = r }
+            .Err(st) => { return st }
+        }
+    }
+    let .Some(ev_cons) = Win32uEHost.event_create(true, false) else {
+        if sync_ref != 0u64 { Win32uEHost.kmt_release_object(sync_ref) }
+        return STATUS_NO_MEMORY
+    }
+    let .Some(ev_prod) = Win32uEHost.event_create(true, false) else {
+        Win32uEHost.event_release(ev_cons)
+        if sync_ref != 0u64 { Win32uEHost.kmt_release_object(sync_ref) }
+        return STATUS_NO_MEMORY
+    }
+    let .Some(ev_lost) = Win32uEHost.event_create(true, false) else {
+        Win32uEHost.event_release(ev_prod)
+        Win32uEHost.event_release(ev_cons)
+        if sync_ref != 0u64 { Win32uEHost.kmt_release_object(sync_ref) }
+        return STATUS_NO_MEMORY
+    }
+    let mgr_id = alloc_seq_id(mut state)
+    let entry_id = alloc_seq_id(mut state)
+    let epoch = alloc_seq_id(mut state)
+    let .Some(h) = Win32uEHost.handle_alloc_flip(entry_id, false) else {
+        Win32uEHost.event_release(ev_lost)
+        Win32uEHost.event_release(ev_prod)
+        Win32uEHost.event_release(ev_cons)
+        if sync_ref != 0u64 { Win32uEHost.kmt_release_object(sync_ref) }
+        return STATUS_NO_MEMORY
+    }
+    if flip_write_u64(out_h_va, h) is .Err(st) {
+        Win32uEHost.close_handle(h)
+        Win32uEHost.event_release(ev_lost)
+        Win32uEHost.event_release(ev_prod)
+        Win32uEHost.event_release(ev_cons)
+        if sync_ref != 0u64 { Win32uEHost.kmt_release_object(sync_ref) }
+        return st
+    }
+    state.flip_handles.insert(entry_id, FlipHandleEntry { manager_id: mgr_id, access: FLIP_CREATE_ACCESS })
+    state.flip_managers.insert(mgr_id, FlipManager {
+        ref_count: 1u32
+        open_handles: 1u64
+        consumer_handles: 0u64
+        consumer_event_id: ev_cons
+        producer_event_id: ev_prod
+        lost_event_id: ev_lost
+        shared_sync_ref: sync_ref
+        producer_connected: false
+        consumer: .Disconnected
+        pool_buffers: Map.new()
+        contents: Map.new()
+        enabled_present_stats_mask: 0u8
+        max_backchannel_queue_depth: DEFAULT_MAX_BACKCHANNEL_QUEUE_DEPTH
+        backchannel_queue: []
+        epoch
+        staged_revision: 0u64
+        staged: .None
+        target_qpc: 0u64
+        submitted: 0u64
+        waiting: .None
+        ready: []
+        active: .None
+        present_buffers: Map.new()
+        present_contents: Map.new()
+    })
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_open(
+    mut state: Win32uEState,
+    flip_h: u64,
+    is_producer: u32,
+    out_ep_va: u64,
+    out_ev_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || out_ep_va == 0u64 || out_ev_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, flip_h, 0u32) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let producer = is_producer != 0u32
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = flip_open_inner(mut state, mgr_id, mut mgr, producer, out_ep_va, out_ev_va)
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn flip_open_inner(
+    mut state: Win32uEState,
+    mgr_id: u64,
+    mut mgr: FlipManager,
+    producer: bool,
+    out_ep_va: u64,
+    out_ev_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !producer && mgr.consumer == .DwmBound { return STATUS_ACCESS_DENIED }
+    if !valid_io(out_ep_va, 8u64, true) || !valid_io(out_ev_va, 8u64, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if abs_diff_u64(out_ep_va, out_ev_va) < 8u64 { return STATUS_INVALID_PARAMETER }
+    let ep_access = if producer { FLIP_PRODUCER_ACCESS } else { FLIP_CONSUMER_ACCESS }
+    let ev_id = if producer { mgr.producer_event_id } else { mgr.consumer_event_id }
+    let entry_id = alloc_seq_id(mut state)
+    let .Some(ep_h) = Win32uEHost.handle_alloc_flip(entry_id, !producer) else { return STATUS_NO_MEMORY }
+    let .Some(ev_h) = Win32uEHost.event_dup_handle(ev_id) else {
+        Win32uEHost.close_handle(ep_h)
+        return STATUS_NO_MEMORY
+    }
+    if flip_write_u64(out_ev_va, ev_h) is .Err(st) {
+        Win32uEHost.close_handle(ev_h)
+        Win32uEHost.close_handle(ep_h)
+        return st
+    }
+    if flip_write_u64(out_ep_va, ep_h) is .Err(st) {
+        Win32uEHost.close_handle(ev_h)
+        Win32uEHost.close_handle(ep_h)
+        return st
+    }
+    state.flip_handles.insert(entry_id, FlipHandleEntry { manager_id: mgr_id, access: ep_access })
+    mgr.ref_count = sat_add_u32(mgr.ref_count, 1u32)
+    mgr.open_handles = sat_add_u64(mgr.open_handles, 1u64)
+    if producer {
+        mgr.producer_connected = true
+    } else {
+        mgr.consumer_handles = sat_add_u64(mgr.consumer_handles, 1u64)
+        mgr.consumer = .Connected
+    }
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_disconnect_endpoint(
+    mut state: Win32uEState,
+    flip_h: u64,
+    is_producer: u32,
+) -> u32 needs { Win32uEHost } {
+    if flip_h == 0u64 { return STATUS_INVALID_PARAMETER }
+    let producer = is_producer != 0u32
+    let req = if producer { FLIP_PRODUCER_ACCESS } else { FLIP_CONSUMER_ACCESS }
+    let mgr_id = match resolve_flip_handle(state, flip_h, req) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    if producer {
+        flip_disconnect_producer(mut state, mut mgr)
+    } else {
+        flip_disconnect_consumer(mut state, mut mgr, false)
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_query_endpoint_connected(
+    state: Win32uEState,
+    flip_h: u64,
+    is_producer: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || out_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, flip_h, 0u32) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.get_view(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let conn = if is_producer != 0u32 { mgr.producer_connected } else { mgr.consumer != .Disconnected }
+    match flip_write_u32(out_va, if conn { 1u32 } else { 0u32 }) {
+        .Ok(()) => STATUS_SUCCESS
+        .Err(st) => st
+    }
+}
+
+priv fn fn_flip_query_lost_event(
+    state: Win32uEState,
+    flip_h: u64,
+    out_ev_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || out_ev_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, flip_h, 0u32) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.get_view(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let ev_id = mgr.lost_event_id
+    let .Some(ev_h) = Win32uEHost.event_dup_handle(ev_id) else { return STATUS_NO_MEMORY }
+    if flip_write_u64(out_ev_va, ev_h) is .Err(st) {
+        Win32uEHost.close_handle(ev_h)
+        return st
+    }
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_add_pool_buffer(
+    mut state: Win32uEState,
+    flip_h: u64,
+    bid_va: u64,
+    shared_res: u64,
+    luid_va: u64,
+    prop_count: u32,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || bid_va == 0u64 || shared_res == 0u64 || luid_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let luid = match flip_read_u64(luid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let props = match capture_property_set(prop_count, props_va) {
+        .Ok(p) => move p
+        .Err(st) => { return st }
+    }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = if mgr.pool_buffers.contains(bid) {
+        STATUS_INVALID_PARAMETER
+    } else if is_pseudo_or_null_handle(shared_res) {
+        STATUS_INVALID_HANDLE
+    } else {
+        match Win32uEHost.kmt_resolve_object(shared_res, .SharedResource) {
+            .Err(es) => es
+            .Ok(res_ref) => {
+                if Win32uEHost.event_create(true, true) is .Some(avail_ev) {
+                    let buf_obj_id = alloc_seq_id(mut state)
+                    state.flip_buffers.insert(buf_obj_id, PoolBufferObj {
+                        ref_count: 1u32
+                        shared_resource_ref: res_ref
+                        adapter_luid: luid
+                        properties: move props
+                        available_event_id: avail_ev
+                        usage_refs: 0u32
+                    })
+                    mgr.pool_buffers.insert(bid, buf_obj_id)
+                    flip_drop_staged(mut state, mut mgr)
+                    STATUS_SUCCESS
+                } else {
+                    Win32uEHost.kmt_release_object(res_ref)
+                    STATUS_NO_MEMORY
+                }
+            }
+        }
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn fn_flip_remove_pool_buffer(
+    mut state: Win32uEState,
+    flip_h: u64,
+    bid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || bid_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = if mgr.pool_buffers.remove(bid) is .Some(rem_id) {
+        let ckeys = clone_u64_vec(mgr.contents.keys_view())
+        for i in 0u64..ckeys.len() {
+            let ck = ckeys[i]
+            let is_bound = if mgr.contents.get_view(ck) is .Some(c) { c.bound_buf_obj == rem_id } else { false }
+            if is_bound {
+                if mgr.contents.remove(ck) is .Some(c) {
+                    c.bound_buf_obj = 0u64
+                    c.binding_id = 0u64
+                    c.bound_properties = .None
+                    mgr.contents.insert(ck, move c)
+                    flip_buf_remove_usage(mut state, rem_id)
+                    flip_buf_release(mut state, rem_id)
+                }
+            }
+        }
+        flip_buf_release(mut state, rem_id)
+        flip_drop_staged(mut state, mut mgr)
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn fn_flip_query_buffer_available_event(
+    state: Win32uEState,
+    flip_h: u64,
+    bid_va: u64,
+    out_ev_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || bid_va == 0u64 || out_ev_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.get_view(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let .Some(buf_obj_id) = mgr.pool_buffers.lookup(bid) else { return STATUS_INVALID_PARAMETER }
+    let .Some(buf) = state.flip_buffers.get_view(buf_obj_id) else { return STATUS_INVALID_PARAMETER }
+    let .Some(ev_h) = Win32uEHost.event_dup_handle(buf.available_event_id) else { return STATUS_NO_MEMORY }
+    if flip_write_u64(out_ev_va, ev_h) is .Err(st) {
+        Win32uEHost.close_handle(ev_h)
+        return st
+    }
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_add_content(
+    mut state: Win32uEState,
+    flip_h: u64,
+    cid_va: u64,
+    prop_count: u32,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || cid_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let cid = match flip_read_u64(cid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let props = match capture_property_set(prop_count, props_va) {
+        .Ok(p) => move p
+        .Err(st) => { return st }
+    }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = flip_add_content_inner(mut state, mut mgr, cid, move props)
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn flip_add_content_inner(
+    mut state: Win32uEState,
+    mut mgr: FlipManager,
+    cid: u64,
+    move props: Option<FlipPropertySet>,
+) -> u32 needs { Win32uEHost } {
+    if mgr.contents.contains(cid) { return STATUS_INVALID_PARAMETER }
+    let h_surf: u64 = 0u64
+    if props is .Some(ps) {
+        if propset_find_bytes(ps, GUID_FLIP_CONTENT_HCOMPSURF, 8u64) is .Some(raw) {
+            h_surf = le_u64(raw.view_of(), 0u64)
+        }
+    }
+    let bind_dwm = false
+    let has_sid = false
+    let sid: u64 = 0u64
+    let sref: u64 = 0u64
+    if h_surf != 0u64 {
+        if is_pseudo_or_null_handle(h_surf) { return STATUS_INVALID_HANDLE }
+        let (luid, sr) = match Win32uEHost.surface_resolve(h_surf, COMPOSITIONOBJECT_WRITE) {
+            .Ok(pair) => pair
+            .Err(st) => { return st }
+        }
+        if Win32uEHost.surface_has_active_binding(luid) {
+            if sr != 0u64 { Win32uEHost.surface_release(sr) }
+            return STATUS_INVALID_PARAMETER
+        }
+        if mgr.consumer == .Connected {
+            if sr != 0u64 { Win32uEHost.surface_release(sr) }
+            return STATUS_ACCESS_DENIED
+        }
+        bind_dwm = true
+        has_sid = true
+        sid = luid
+        sref = sr
+    }
+    if bind_dwm { mgr.consumer = .DwmBound }
+    let gen = alloc_seq_id(mut state)
+    mgr.contents.insert(cid, ContentResource {
+        generation: gen
+        properties: move props
+        comp_surface_ref: sref
+        has_comp_surface_id: has_sid
+        comp_surface_id: sid
+        bound_buf_obj: 0u64
+        binding_id: 0u64
+        bound_properties: .None
+    })
+    flip_drop_staged(mut state, mut mgr)
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_remove_content(
+    mut state: Win32uEState,
+    flip_h: u64,
+    cid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || cid_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let cid = match flip_read_u64(cid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = if mgr.contents.remove(cid) is .Some(rem) {
+        if rem.bound_buf_obj != 0u64 {
+            flip_buf_remove_usage(mut state, rem.bound_buf_obj)
+            flip_buf_release(mut state, rem.bound_buf_obj)
+        }
+        release_content_surface(rem)
+        flip_drop_staged(mut state, mut mgr)
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn fn_flip_set_content(
+    mut state: Win32uEState,
+    flip_h: u64,
+    cid_va: u64,
+    bid_va: u64,
+    prop_count: u32,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || cid_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let cid = match flip_read_u64(cid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let bid = if bid_va == 0u64 {
+        0u64
+    } else {
+        match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    }
+    let props: Option<FlipPropertySet> = if prop_count != 0u32 {
+        match capture_property_set(prop_count, props_va) {
+            .Ok(p) => move p
+            .Err(st) => { return st }
+        }
+    } else {
+        .None
+    }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = flip_set_content_inner(mut state, mut mgr, cid, bid, move props)
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn flip_set_content_inner(
+    mut state: Win32uEState,
+    mut mgr: FlipManager,
+    cid: u64,
+    bid: u64,
+    move props: Option<FlipPropertySet>,
+) -> u32 needs { Win32uEHost } {
+    if !mgr.contents.contains(cid) { return STATUS_INVALID_PARAMETER }
+    let new_buf_obj = mgr.pool_buffers.lookup(bid) ?? 0u64
+    if mgr.consumer != .DwmBound {
+        if new_buf_obj == 0u64 { return STATUS_INVALID_PARAMETER }
+        if flip_buf_usage_refs(state, new_buf_obj) > 0u32 { return STATUS_INVALID_PARAMETER }
+    }
+    let .Some(c) = mgr.contents.remove(cid) else { return STATUS_INVALID_PARAMETER }
+    let old_buf_obj = c.bound_buf_obj
+    let changed = old_buf_obj != new_buf_obj
+    if !changed && c.bound_properties.is_none() && props.is_none() {
+        mgr.contents.insert(cid, move c)
+        return STATUS_SUCCESS
+    }
+    if changed {
+        if new_buf_obj != 0u64 {
+            if flip_buf_usage_refs(state, new_buf_obj) == 0xFFFF_FFFFu32 {
+                mgr.contents.insert(cid, move c)
+                return STATUS_INTEGER_OVERFLOW
+            }
+            flip_buf_add_usage(mut state, new_buf_obj)
+            flip_buf_add_ref(mut state, new_buf_obj)
+        }
+        if old_buf_obj != 0u64 {
+            flip_buf_remove_usage(mut state, old_buf_obj)
+            flip_buf_release(mut state, old_buf_obj)
+        }
+        c.bound_buf_obj = new_buf_obj
+    }
+    c.bound_properties = move props
+    c.binding_id = alloc_seq_id(mut state)
+    mgr.contents.insert(cid, move c)
+    flip_drop_staged(mut state, mut mgr)
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_enable_present_statistics_type(
+    mut state: Win32uEState,
+    flip_h: u64,
+    stats_type: u32,
+    enable: u32,
+) -> u32 needs { Win32uEHost } {
+    if flip_h == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(bit) = stats_type_bit(stats_type) else { return STATUS_INVALID_PARAMETER }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    if enable != 0u32 {
+        mgr.enabled_present_stats_mask = mgr.enabled_present_stats_mask | bit
+    } else {
+        mgr.enabled_present_stats_mask = mgr.enabled_present_stats_mask & (bit ^ 0xFFu8)
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_consumer_post_message(
+    mut state: Win32uEState,
+    flip_h: u64,
+    prop_count: u32,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || prop_count == 0u32 || props_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let msg = match capture_property_set(prop_count, props_va) {
+        .Ok(.Some(m)) => move m
+        .Ok(.None) => { return STATUS_INVALID_PARAMETER }
+        .Err(st) => { return st }
+    }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_CONSUMER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(raw_kind) = propset_find_bytes(msg, GUID_PRESENT_STATISTICS_TYPE, 4u64) else {
+        return STATUS_SUCCESS
+    }
+    let kind = le_u32(raw_kind.view_of(), 0u64)
+    let .Some(bit) = stats_type_bit(kind) else { return STATUS_SUCCESS }
+
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = if (mgr.enabled_present_stats_mask & bit) == 0u8
+        || mgr.backchannel_queue.len() >= mgr.max_backchannel_queue_depth.to_u64()
+    {
+        STATUS_SUCCESS
+    } else {
+        let queued: u64 = 0u64
+        for i in 0u64..mgr.backchannel_queue.len() {
+            queued += mgr.backchannel_queue[i].serialized_size.to_u64()
+        }
+        if queued + msg.serialized_size.to_u64() > MAX_BACKCHANNEL_BYTES {
+            STATUS_NO_MEMORY
+        } else {
+            if mgr.backchannel_queue.is_empty() {
+                Win32uEHost.event_set(mgr.producer_event_id)
+            }
+            mgr.backchannel_queue.push(move msg)
+            STATUS_SUCCESS
+        }
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn fn_flip_query_next_message_to_producer(
+    state: Win32uEState,
+    flip_h: u64,
+    out_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || out_size_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.get_view(mgr_id) else { return STATUS_INVALID_HANDLE }
+    if mgr.backchannel_queue.is_empty() { return STATUS_UNSUCCESSFUL }
+    let sz = mgr.backchannel_queue[0u64].serialized_size
+    match flip_write_u32(out_size_va, sz) {
+        .Ok(()) => STATUS_SUCCESS
+        .Err(st) => st
+    }
+}
+
+priv fn fn_flip_read_next_message_to_producer(
+    mut state: Win32uEState,
+    flip_h: u64,
+    buf_size: u32,
+    out_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if flip_h == 0u64 || buf_size == 0u32 || out_buf_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    if mgr.backchannel_queue.is_empty() {
+        state.flip_managers.insert(mgr_id, move mgr)
+        return STATUS_UNSUCCESSFUL
+    }
+    let .Ok(msg) = try mgr.backchannel_queue.remove(0u64) else {
+        state.flip_managers.insert(mgr_id, move mgr)
+        return STATUS_UNSUCCESSFUL
+    }
+    if mgr.backchannel_queue.is_empty() {
+        Win32uEHost.event_reset(mgr.producer_event_id)
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    if buf_size != msg.serialized_size { return STATUS_INVALID_PARAMETER }
+    let wire = propset_serialize(msg)
+    match flip_write_bytes(out_buf_va, wire.view_of()) {
+        .Ok(()) => STATUS_SUCCESS
+        .Err(st) => st
+    }
+}

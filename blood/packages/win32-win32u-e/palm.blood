@@ -1,0 +1,1100 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/palm294.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Palm-rejection delay-zone syscalls (`palm294`, 2 exports), the
+/// `DelayZonePalmRejection` state machine, and exported helper functions for
+/// `user32` private ordinals `#2640`, `#2641`, `#2645`.
+namespace win32_win32u_e
+
+priv const MAX_DELAY_ZONES: u64 = 4096u64
+priv const MAX_BUFFERED_FRAMES: u64 = 256u64
+priv const MAX_SUPPRESSED_CONTACTS: u64 = 1024u64
+priv const MAX_WOKEN_TIDS: u64 = 256u64
+priv const DELAY_THRESHOLD_NS: u64 = 175u64 * 1_000_000u64
+priv const EXTENSION_SIZE_DIPS: u32 = 250u32
+priv const DISABLE_TIME_THRESHOLD_MS: u64 = 60_000u64
+priv const MONITOR_DEFAULTTONULL: u32 = 0u32
+priv const SM_MENUDROPALIGNMENT: i32 = 40i32
+priv const HANDEDNESS_MASK_BOTH: u32 = 0x3u32
+
+priv const PALM_PF_NEW: u32 = 0x0000_0001u32
+priv const PALM_PF_INRANGE: u32 = 0x0000_0002u32
+priv const PALM_PF_CANCELED: u32 = 0x0000_8000u32
+priv const PALM_PF_DOWN: u32 = 0x0001_0000u32
+priv const PALM_PF_UP: u32 = 0x0004_0000u32
+
+priv const SLOT_IUNKNOWN_QI: u64 = 0u64
+priv const SLOT_IUNKNOWN_RELEASE: u64 = 2u64
+priv const SLOT_IVISUAL_GET_INPUT_SINK: u64 = 9u64
+priv const SLOT_IVISUAL_SET_INPUT_SINK: u64 = 10u64
+
+priv const IID_IVISUAL_BYTES: [u8; 16] = [
+    0x2Du8, 0x20u8, 0x7Eu8, 0x11u8, 0x59u8, 0xA8u8, 0x89u8, 0x4Cu8,
+    0x87u8, 0x3Bu8, 0xC2u8, 0xAAu8, 0x56u8, 0x67u8, 0x88u8, 0xE3u8,
+]
+
+priv const IID_IVISUAL_INTERNAL_BYTES: [u8; 16] = [
+    0xC0u8, 0x9Cu8, 0x17u8, 0x92u8, 0x1Fu8, 0xAEu8, 0xBCu8, 0x48u8,
+    0xA3u8, 0x54u8, 0x8Fu8, 0x7Au8, 0x88u8, 0x00u8, 0xF2u8, 0xFBu8,
+]
+
+// ---------------------------------------------------------------------------
+// Transform, timing & hit testing
+// ---------------------------------------------------------------------------
+
+priv fn palm_qpc_elapsed_ms(start_qpc: u64, now_qpc: u64) -> u64 needs { Win32uEHost } {
+    let delta = sat_sub_u64(now_qpc, start_qpc)
+    let freq = max_u64(Win32uEHost.qpc_freq(), 1u64)
+    scale_u64_1000_div(delta, freq)
+}
+
+pub fn convert_3d_to_2d_matrix(m: [f32; 16]) -> Option<[f32; 6]> {
+    if m[3u64] != 0.0f32 || m[7u64] != 0.0f32 || m[11u64] != 0.0f32
+        || m[15u64] == 0.0f32 || std.f32.is_nan(m[15u64])
+    {
+        return .None
+    }
+    let w = m[15u64]
+    .Some([
+        m[0u64] / w, m[1u64] / w,
+        m[4u64] / w, m[5u64] / w,
+        m[12u64] / w, m[13u64] / w,
+    ])
+}
+
+pub fn palm_transform_rect(r: Rect, mat: [f32; 6]) -> Rect {
+    let l = r.left.to_f32()
+    let t = r.top.to_f32()
+    let ri = r.right.to_f32()
+    let b = r.bottom.to_f32()
+    Rect.new(
+        f32_trunc_to_i32(l * mat[0u64] + t * mat[2u64] + mat[4u64]),
+        f32_trunc_to_i32(l * mat[1u64] + t * mat[3u64] + mat[5u64]),
+        f32_trunc_to_i32(ri * mat[0u64] + b * mat[2u64] + mat[4u64]),
+        f32_trunc_to_i32(ri * mat[1u64] + b * mat[3u64] + mat[5u64]),
+    )
+}
+
+priv fn palm_rect_in_screen_space(sink_ref: u64, rect: Rect) -> Rect needs { Win32uEHost } {
+    let xform = if sink_ref != 0u64 {
+        Win32uEHost.sink_screen_transform(sink_ref)
+    } else {
+        [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+    }
+    let mat2d = convert_3d_to_2d_matrix(xform) ?? [1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    palm_transform_rect(rect, mat2d)
+}
+
+priv fn palm_is_process_foreground(pid: u32) -> bool needs { Win32uEHost } {
+    let fg = Win32uEHost.get_foreground_window()
+    if fg == 0u64 { return false }
+    let (tid, fg_pid) = Win32uEHost.window_get_thread_pid(fg)
+    tid != 0u32 && fg_pid == pid
+}
+
+priv fn palm_hit_test_zone(zone: DelayZoneEntry, pt: Point) -> bool needs { Win32uEHost } {
+    let handedness: u32 = if Win32uEHost.get_system_metrics(SM_MENUDROPALIGNMENT) != 0i32 { 1u32 } else { 0u32 }
+    if (zone.handedness_mask & (1u32 << handedness)) == 0u32 { return false }
+    if zone.foreground_pid != 0u32 && !palm_is_process_foreground(zone.foreground_pid) { return false }
+    let zs = palm_rect_in_screen_space(zone.input_sink_ref, zone.rect)
+    if zone.viewport_sink_ref != 0u64 {
+        let vs = palm_rect_in_screen_space(zone.viewport_sink_ref, zone.viewport_rect)
+        if !rect_intersects(zs, vs) { return false }
+    }
+    let hmon = Win32uEHost.monitor_from_point(Point.new(zs.left, zs.top), MONITOR_DEFAULTTONULL)
+    let ext_px: i32 = if hmon != 0u64 {
+        let dpi = Win32uEHost.monitor_dpi(hmon) ?? 96u32
+        mul_div_round(zone.extension_size_dips.cast_signed(), dpi.cast_signed(), 96i32)
+    } else {
+        0i32
+    }
+    let ex_l = if handedness == 0u32 { sat_sub_i32(zs.left, ext_px) } else { zs.left }
+    let ex_t = if handedness == 0u32 { sat_sub_i32(zs.top, ext_px) } else { zs.top }
+    let ex_r = if handedness == 0u32 { zs.right } else { sat_add_i32(zs.right, ext_px) }
+    let ex_b = sat_add_i32(zs.bottom, ext_px)
+    point_in_rect(pt, Rect.new(ex_l, ex_t, ex_r, ex_b))
+}
+
+priv fn palm_alloc_id(mut state: Win32uEState) -> u32 {
+    loop {
+        let id = state.palm_next_id
+        let nxt = wrap_add_u32(id, 1u32)
+        state.palm_next_id = if nxt == 0u32 { 1u32 } else { nxt }
+        if id != 0u32 {
+            let exists = for i in 0u64..state.palm_zones.len() {
+                if state.palm_zones[i].id == id { break true }
+            } else {
+                false
+            }
+            if !exists { return id }
+        }
+    }
+}
+
+priv fn palm_finish_dispatch_transition(mut state: Win32uEState) {
+    state.palm_has_deadline = false
+    state.palm_deadline_ns = 0u64
+    state.palm_has_woken_deadline = false
+    state.palm_woken_deadline_ns = 0u64
+    state.palm_woken_tids = Set.new()
+    if state.palm_active_touch == 0u32 && state.palm_active_pen == 0u32 {
+        state.palm_locked_touch_dev = 0u64
+        state.palm_locked_pen_dev = 0u64
+        state.palm_state = .Idle
+    } else {
+        state.palm_state = .PassThrough
+    }
+}
+
+priv fn palm_drain_if_expired(
+    mut state: Win32uEState,
+    now_ns: u64,
+    mut pending: PendingPalmWork,
+) {
+    if state.palm_has_deadline && now_ns >= state.palm_deadline_ns {
+        let old = std.mem.take(mut state.palm_buffered)
+        for i in 0u64..old.len() {
+            pending.to_dispatch.push(old[i].frame_token)
+        }
+        palm_finish_dispatch_transition(mut state)
+    }
+}
+
+priv fn palm_collect_wakes(
+    mut state: Win32uEState,
+    deadline_ns: u64,
+    new_targets: [PalmTargetRef],
+    caller_tid: u32,
+    mut out: Vec<u32>,
+) {
+    let earlier = !state.palm_has_woken_deadline || deadline_ns < state.palm_woken_deadline_ns
+    if earlier {
+        state.palm_has_woken_deadline = true
+        state.palm_woken_deadline_ns = deadline_ns
+        state.palm_woken_tids = Set.new()
+        for i in 0u64..state.palm_buffered.len() {
+            let ts = state.palm_buffered[i].targets.view_of()
+            for j in 0u64..ts.len() {
+                let tid = ts[j].tid
+                if tid == caller_tid || state.palm_woken_tids.len() >= MAX_WOKEN_TIDS { continue }
+                if state.palm_woken_tids.insert(tid) { out.push(tid) }
+            }
+        }
+    }
+    for j in 0u64..new_targets.len() {
+        let tid = new_targets[j].tid
+        if tid == caller_tid || state.palm_woken_tids.len() >= MAX_WOKEN_TIDS { continue }
+        if state.palm_woken_tids.insert(tid) { out.push(tid) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public state-machine hooks for `user32::input::touch::injection`
+// ---------------------------------------------------------------------------
+
+pub fn is_palm_contact_suppressed(state: Win32uEState, device: u64, pointer_id: u32) -> bool {
+    !state.destroyed && state.palm_suppressed.contains(DeviceContactKey { device, pointer_id })
+}
+
+pub fn any_palm_contact_suppressed(state: Win32uEState, device: u64, ids: [u32]) -> bool {
+    if state.destroyed { return false }
+    for i in 0u64..ids.len() {
+        if state.palm_suppressed.contains(DeviceContactKey { device, pointer_id: ids[i] }) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn next_palm_delay_deadline_ms(state: Win32uEState) -> Option<u32> needs { Win32uEHost } {
+    if state.destroyed || !state.palm_has_deadline { return .None }
+    let now = Win32uEHost.monotonic_ns()
+    if now >= state.palm_deadline_ns { return .Some(0u32) }
+    let rem = state.palm_deadline_ns - now
+    let ms = sat_add_u64(rem, 999_999u64) / 1_000_000u64
+    let capped = min_u64(ms, 0xFFFF_FFFEu64)
+    .Some(capped.to_u32())
+}
+
+pub fn flush_expired_delay_zones(mut state: Win32uEState) -> PendingPalmWork needs { Win32uEHost } {
+    let pending = PendingPalmWork.empty()
+    if state.destroyed || !state.palm_has_deadline { return move pending }
+    let now = Win32uEHost.monotonic_ns()
+    if now < state.palm_deadline_ns { return move pending }
+    palm_drain_if_expired(mut state, now, mut pending)
+    move pending
+}
+
+pub fn palm_on_thread_exit(mut state: Win32uEState, tid: u32) -> PendingPalmWork needs { Win32uEHost } {
+    let pending = PendingPalmWork.empty()
+    if state.destroyed || tid == 0u32 { return move pending }
+    let _ = state.palm_woken_tids.remove(tid)
+    let i: u64 = 0u64
+    while i < state.palm_zones.len() {
+        if state.palm_zones[i].owner_tid == tid {
+            match (try state.palm_zones.remove(i)).ok() {
+                .Some(z) => {
+                    if z.input_sink_ref != 0u64 { Win32uEHost.sink_release_ref(z.input_sink_ref) }
+                    if z.viewport_sink_ref != 0u64 { Win32uEHost.sink_release_ref(z.viewport_sink_ref) }
+                }
+                .None => { i += 1u64 }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < state.palm_buffered.len() {
+        let removed_any = false
+        let j: u64 = 0u64
+        while j < state.palm_buffered[bi].targets.len() {
+            if state.palm_buffered[bi].targets[j].tid == tid {
+                let _ = (try state.palm_buffered[bi].targets.remove(j)).is_ok()
+                removed_any = true
+            } else {
+                j += 1u64
+            }
+        }
+        if removed_any && state.palm_buffered[bi].targets.is_empty() {
+            match (try state.palm_buffered.remove(bi)).ok() {
+                .Some(dead) => pending.to_drop.push(dead.frame_token)
+                .None => { bi += 1u64 }
+            }
+        } else {
+            bi += 1u64
+        }
+    }
+    if state.palm_buffered.is_empty() && state.palm_state == .Delaying {
+        palm_finish_dispatch_transition(mut state)
+    }
+    move pending
+}
+
+priv fn palm_remove_suppressed_device(mut state: Win32uEState, device: u64) {
+    let items = state.palm_suppressed.items_view()
+    let keep = Vec.new<DeviceContactKey>()
+    for i in 0u64..items.len() {
+        if items[i].device != device { keep.push(items[i]) }
+    }
+    let next = Set.new<DeviceContactKey>()
+    for i in 0u64..keep.len() { let _ = next.insert(keep[i]) }
+    state.palm_suppressed = move next
+}
+
+pub fn palm_retire_device(mut state: Win32uEState, device: u64) -> PendingPalmWork {
+    let pending = PendingPalmWork.empty()
+    if state.destroyed || device == 0u64 { return move pending }
+    palm_remove_suppressed_device(mut state, device)
+    let i: u64 = 0u64
+    while i < state.palm_buffered.len() {
+        if state.palm_buffered[i].device == device {
+            match (try state.palm_buffered.remove(i)).ok() {
+                .Some(dead) => pending.to_drop.push(dead.frame_token)
+                .None => { i += 1u64 }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if state.palm_locked_touch_dev == device {
+        state.palm_active_touch = 0u32
+        state.palm_locked_touch_dev = 0u64
+        if state.palm_buffered.is_empty() && state.palm_state == .Delaying {
+            palm_finish_dispatch_transition(mut state)
+        } else if state.palm_active_pen == 0u32 && state.palm_buffered.is_empty() {
+            state.palm_locked_pen_dev = 0u64
+            state.palm_state = .Idle
+        }
+    }
+    if state.palm_locked_pen_dev == device {
+        state.palm_active_pen = 0u32
+        state.palm_locked_pen_dev = 0u64
+        if state.palm_active_touch == 0u32 && state.palm_buffered.is_empty() {
+            state.palm_locked_touch_dev = 0u64
+            state.palm_state = .Idle
+        }
+    }
+    move pending
+}
+
+/// Per-device dropped contact summary supplied to `palm_on_window_destroyed`.
+@derive(Eq, Show)
+pub struct DroppedPalmContacts {
+    pub device: u64
+    pub is_pen: bool
+    pub device_empty: bool
+    pub pointer_ids: Vec<u32>
+}
+
+priv fn u32_vec_without(src: [u32], drop_ids: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(src.len())
+    for i in 0u64..src.len() {
+        let v = src[i]
+        let found = for j in 0u64..drop_ids.len() {
+            if drop_ids[j] == v { break true }
+        } else {
+            false
+        }
+        if !found { out.push(v) }
+    }
+    move out
+}
+
+/// Window-destruction hook matching `palm294::on_window_destroyed`.
+pub fn palm_on_window_destroyed(
+    mut state: Win32uEState,
+    hwnd: u64,
+    dropped_contacts: [DroppedPalmContacts],
+) -> PendingPalmWork {
+    let pending = PendingPalmWork.empty()
+    if state.destroyed { return move pending }
+    for di in 0u64..dropped_contacts.len() {
+        let dc = dropped_contacts[di]
+        if dc.device == 0u64 { continue }
+        for pi in 0u64..dc.pointer_ids.len() {
+            let _ = state.palm_suppressed.remove(DeviceContactKey { device: dc.device, pointer_id: dc.pointer_ids[pi] })
+        }
+        let n_drop = if dc.pointer_ids.len() > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dc.pointer_ids.len().to_u32() }
+        if dc.is_pen {
+            if state.palm_locked_pen_dev == dc.device {
+                if dc.device_empty {
+                    state.palm_active_pen = 0u32
+                } else {
+                    state.palm_active_pen = sat_sub_u32(state.palm_active_pen, n_drop)
+                }
+            }
+        } else if state.palm_locked_touch_dev == dc.device {
+            if dc.device_empty {
+                state.palm_active_touch = 0u32
+            } else {
+                state.palm_active_touch = sat_sub_u32(state.palm_active_touch, n_drop)
+            }
+        }
+    }
+    if hwnd != 0u64 {
+        let bi: u64 = 0u64
+        while bi < state.palm_buffered.len() {
+            let removed_any = false
+            let j: u64 = 0u64
+            while j < state.palm_buffered[bi].targets.len() {
+                if state.palm_buffered[bi].targets[j].hwnd == hwnd {
+                    let _ = (try state.palm_buffered[bi].targets.remove(j)).is_ok()
+                    removed_any = true
+                } else {
+                    j += 1u64
+                }
+            }
+            if removed_any && state.palm_buffered[bi].targets.is_empty() {
+                match (try state.palm_buffered.remove(bi)).ok() {
+                    .Some(dead) => pending.to_drop.push(dead.frame_token)
+                    .None => { bi += 1u64 }
+                }
+            } else {
+                bi += 1u64
+            }
+        }
+    }
+    for di in 0u64..dropped_contacts.len() {
+        let dc = dropped_contacts[di]
+        if !dc.is_pen && !dc.pointer_ids.is_empty() {
+            for bi in 0u64..state.palm_buffered.len() {
+                if state.palm_buffered[bi].device == dc.device {
+                    state.palm_buffered[bi].contact_ids = u32_vec_without(state.palm_buffered[bi].contact_ids.view_of(), dc.pointer_ids.view_of())
+                    state.palm_buffered[bi].in_zone_down_ids = u32_vec_without(state.palm_buffered[bi].in_zone_down_ids.view_of(), dc.pointer_ids.view_of())
+                    state.palm_buffered[bi].ended_ids = u32_vec_without(state.palm_buffered[bi].ended_ids.view_of(), dc.pointer_ids.view_of())
+                }
+            }
+        }
+    }
+    if state.palm_buffered.is_empty() && state.palm_state == .Delaying {
+        palm_finish_dispatch_transition(mut state)
+    } else if state.palm_active_touch == 0u32 && state.palm_active_pen == 0u32 && state.palm_buffered.is_empty() {
+        state.palm_locked_touch_dev = 0u64
+        state.palm_locked_pen_dev = 0u64
+        state.palm_state = .Idle
+    }
+    move pending
+}
+
+pub fn palm_on_display_changed(mut state: Win32uEState) -> PendingPalmWork {
+    let pending = PendingPalmWork.empty()
+    let old = std.mem.take(mut state.palm_buffered)
+    for i in 0u64..old.len() { pending.to_drop.push(old[i].frame_token) }
+    state.palm_suppressed = Set.new()
+    state.palm_active_touch = 0u32
+    state.palm_active_pen = 0u32
+    state.palm_locked_touch_dev = 0u64
+    state.palm_locked_pen_dev = 0u64
+    state.palm_has_deadline = false
+    state.palm_deadline_ns = 0u64
+    state.palm_has_woken_deadline = false
+    state.palm_woken_deadline_ns = 0u64
+    state.palm_woken_tids = Set.new()
+    state.palm_state = .Idle
+    move pending
+}
+
+pub fn palm_evaluate_frame(
+    state: Win32uEState,
+    is_pen: bool,
+    contacts: [PalmContact],
+) -> FrameEval needs { Win32uEHost } {
+    let any_down = for i in 0u64..contacts.len() {
+        if (contacts[i].flags & PALM_PF_DOWN) != 0u32 { break true }
+    } else {
+        false
+    }
+    let check_zones = !is_pen && any_down && state.palm_pen_recent && !state.palm_zones.is_empty()
+    let in_zone_ids = Vec.new<u32>()
+    let any_in = false
+    let any_out = false
+    if !is_pen {
+        for i in 0u64..contacts.len() {
+            let c = contacts[i]
+            if (c.flags & PALM_PF_DOWN) != 0u32 {
+                let hit = false
+                if check_zones {
+                    for zi in 0u64..state.palm_zones.len() {
+                        if palm_hit_test_zone(state.palm_zones[zi], c.pixel) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                if hit {
+                    any_in = true
+                    in_zone_ids.push(c.pointer_id)
+                } else {
+                    any_out = true
+                }
+            }
+        }
+    }
+    FrameEval {
+        any_contact_in_zone: any_in
+        any_contact_outside_zone: any_out
+        in_zone_down_ids: move in_zone_ids
+        now_qpc: Win32uEHost.qpc_now()
+        now_ns: Win32uEHost.monotonic_ns()
+    }
+}
+
+pub fn palm_plan_pointer_frame(
+    state: Win32uEState,
+    device: u64,
+    is_pen: bool,
+    contacts: [PalmContact],
+    eval: FrameEval,
+) -> FramePlan needs { Win32uEHost } {
+    if contacts.is_empty() { return .Suppressed }
+    if is_pen { return .DispatchNow }
+    if state.palm_locked_touch_dev != 0u64 && state.palm_locked_touch_dev != device {
+        return .DispatchNow
+    }
+    let all_supp = true
+    let any_canceled = false
+    for i in 0u64..contacts.len() {
+        let c = contacts[i]
+        if !state.palm_suppressed.contains(DeviceContactKey { device, pointer_id: c.pointer_id }) {
+            all_supp = false
+        }
+        if (c.flags & PALM_PF_CANCELED) != 0u32 { any_canceled = true }
+    }
+    if all_supp { return .Suppressed }
+    let pen_recent = state.palm_pen_recent
+        && palm_qpc_elapsed_ms(state.palm_last_pen_qpc, eval.now_qpc) <= DISABLE_TIME_THRESHOLD_MS
+    let eff: PalmRejectState = match state.palm_state {
+        .Delaying => {
+            if state.palm_has_deadline && eval.now_ns >= state.palm_deadline_ns {
+                if state.palm_active_touch == 0u32 && state.palm_active_pen == 0u32 {
+                    .Idle
+                } else {
+                    .PassThrough
+                }
+            } else {
+                .Delaying
+            }
+        }
+        other => other
+    }
+    match eff {
+        .Idle => {
+            if pen_recent && eval.any_contact_in_zone && !eval.any_contact_outside_zone
+                && !any_canceled && state.palm_buffered.len() < MAX_BUFFERED_FRAMES
+            {
+                .Buffer
+            } else {
+                .DispatchNow
+            }
+        }
+        .Delaying => {
+            if eval.any_contact_outside_zone || any_canceled || state.palm_buffered.len() >= MAX_BUFFERED_FRAMES {
+                .DispatchNow
+            } else {
+                .Buffer
+            }
+        }
+        .PassThrough => .DispatchNow
+    }
+}
+
+pub fn palm_commit_dispatch_now(
+    mut state: Win32uEState,
+    device: u64,
+    is_pen: bool,
+    contacts: [PalmContact],
+    eval: FrameEval,
+) -> PendingPalmWork needs { Win32uEHost } {
+    let pending = PendingPalmWork.empty()
+    palm_drain_if_expired(mut state, eval.now_ns, mut pending)
+    if is_pen {
+        if state.palm_locked_pen_dev == 0u64 { state.palm_locked_pen_dev = device }
+        if state.palm_locked_pen_dev == device {
+            state.palm_last_pen_qpc = eval.now_qpc
+            state.palm_pen_recent = true
+            let pen_entered = false
+            for i in 0u64..contacts.len() {
+                let c = contacts[i]
+                if (c.flags & PALM_PF_NEW) != 0u32 {
+                    if state.palm_active_pen == 0u32 { pen_entered = true }
+                    state.palm_active_pen = sat_add_u32(state.palm_active_pen, 1u32)
+                } else if (c.flags & PALM_PF_INRANGE) == 0u32 || (c.flags & PALM_PF_CANCELED) != 0u32 {
+                    state.palm_active_pen = sat_sub_u32(state.palm_active_pen, 1u32)
+                }
+            }
+            match state.palm_state {
+                .Idle => {
+                    if pen_entered {
+                        state.palm_state = .PassThrough
+                    } else if state.palm_active_pen == 0u32 && state.palm_active_touch == 0u32 {
+                        state.palm_locked_pen_dev = 0u64
+                        state.palm_locked_touch_dev = 0u64
+                    }
+                }
+                .Delaying => {
+                    if pen_entered {
+                        state.palm_has_deadline = false
+                        state.palm_has_woken_deadline = false
+                        state.palm_woken_tids = Set.new()
+                        let buffered = std.mem.take(mut state.palm_buffered)
+                        for i in 0u64..buffered.len() {
+                            let dev = buffered[i].device
+                            let iz = buffered[i].in_zone_down_ids.view_of()
+                            for j in 0u64..iz.len() {
+                                if state.palm_suppressed.len() < MAX_SUPPRESSED_CONTACTS {
+                                    let _ = state.palm_suppressed.insert(DeviceContactKey { device: dev, pointer_id: iz[j] })
+                                }
+                            }
+                        }
+                        let ended_keys = Vec.new<DeviceContactKey>()
+                        for i in 0u64..buffered.len() {
+                            let dev = buffered[i].device
+                            let cids = buffered[i].contact_ids.view_of()
+                            let all_s = !cids.is_empty()
+                            for j in 0u64..cids.len() {
+                                if !state.palm_suppressed.contains(DeviceContactKey { device: dev, pointer_id: cids[j] }) {
+                                    all_s = false
+                                    break
+                                }
+                            }
+                            let eids = buffered[i].ended_ids.view_of()
+                            for j in 0u64..eids.len() {
+                                ended_keys.push(DeviceContactKey { device: dev, pointer_id: eids[j] })
+                            }
+                            if all_s {
+                                pending.to_drop.push(buffered[i].frame_token)
+                            } else {
+                                pending.to_dispatch.push(buffered[i].frame_token)
+                            }
+                        }
+                        for i in 0u64..ended_keys.len() {
+                            let _ = state.palm_suppressed.remove(ended_keys[i])
+                        }
+                        palm_finish_dispatch_transition(mut state)
+                    }
+                }
+                .PassThrough => {
+                    if state.palm_active_pen == 0u32 && state.palm_active_touch == 0u32 {
+                        state.palm_locked_pen_dev = 0u64
+                        state.palm_locked_touch_dev = 0u64
+                        state.palm_state = .Idle
+                    }
+                }
+            }
+        }
+        return move pending
+    }
+
+    if state.palm_locked_touch_dev == 0u64 { state.palm_locked_touch_dev = device }
+    if state.palm_locked_touch_dev == device {
+        for i in 0u64..contacts.len() {
+            let c = contacts[i]
+            if (c.flags & PALM_PF_DOWN) != 0u32 {
+                state.palm_active_touch = sat_add_u32(state.palm_active_touch, 1u32)
+            } else if (c.flags & (PALM_PF_UP | PALM_PF_CANCELED)) != 0u32 {
+                state.palm_active_touch = sat_sub_u32(state.palm_active_touch, 1u32)
+                let _ = state.palm_suppressed.remove(DeviceContactKey { device, pointer_id: c.pointer_id })
+            }
+        }
+        if state.palm_pen_recent && palm_qpc_elapsed_ms(state.palm_last_pen_qpc, eval.now_qpc) > DISABLE_TIME_THRESHOLD_MS {
+            state.palm_pen_recent = false
+        }
+        match state.palm_state {
+            .Delaying => {
+                let old = std.mem.take(mut state.palm_buffered)
+                for i in 0u64..old.len() { pending.to_dispatch.push(old[i].frame_token) }
+                palm_finish_dispatch_transition(mut state)
+            }
+            _ => {
+                if state.palm_active_pen == 0u32 && state.palm_active_touch == 0u32 {
+                    state.palm_locked_pen_dev = 0u64
+                    state.palm_locked_touch_dev = 0u64
+                    state.palm_state = .Idle
+                } else {
+                    state.palm_state = .PassThrough
+                }
+            }
+        }
+    }
+    move pending
+}
+
+pub fn palm_commit_buffered(
+    mut state: Win32uEState,
+    device: u64,
+    contacts: [PalmContact],
+    eval: FrameEval,
+    target_hwnds: [u64],
+    target_tids: [u32],
+    frame_token: u64,
+) -> PendingPalmWork needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let caller_tid = current_tid()
+    let pending = PendingPalmWork.empty()
+    palm_drain_if_expired(mut state, eval.now_ns, mut pending)
+    if state.palm_locked_touch_dev == 0u64 { state.palm_locked_touch_dev = device }
+    if state.palm_locked_touch_dev != device {
+        pending.to_dispatch.push(frame_token)
+        return move pending
+    }
+    let any_canceled = false
+    let ended_ids = Vec.new<u32>()
+    let contact_ids = Vec.with_capacity<u32>(contacts.len())
+    for i in 0u64..contacts.len() {
+        let c = contacts[i]
+        contact_ids.push(c.pointer_id)
+        if (c.flags & PALM_PF_DOWN) != 0u32 {
+            state.palm_active_touch = sat_add_u32(state.palm_active_touch, 1u32)
+        } else if (c.flags & (PALM_PF_UP | PALM_PF_CANCELED)) != 0u32 {
+            state.palm_active_touch = sat_sub_u32(state.palm_active_touch, 1u32)
+            let _ = state.palm_suppressed.remove(DeviceContactKey { device, pointer_id: c.pointer_id })
+            ended_ids.push(c.pointer_id)
+        }
+        if (c.flags & PALM_PF_CANCELED) != 0u32 { any_canceled = true }
+    }
+    if state.palm_pen_recent && palm_qpc_elapsed_ms(state.palm_last_pen_qpc, eval.now_qpc) > DISABLE_TIME_THRESHOLD_MS {
+        state.palm_pen_recent = false
+    }
+    let tcnt = min_u64(target_hwnds.len(), target_tids.len())
+    let targets = Vec.with_capacity<PalmTargetRef>(tcnt)
+    for i in 0u64..tcnt { targets.push(PalmTargetRef { hwnd: target_hwnds[i], tid: target_tids[i] }) }
+
+    match state.palm_state {
+        .Idle => {
+            if state.palm_pen_recent && eval.any_contact_in_zone && !eval.any_contact_outside_zone
+                && !any_canceled && state.palm_buffered.len() < MAX_BUFFERED_FRAMES
+            {
+                let dl = sat_add_u64(eval.now_ns, DELAY_THRESHOLD_NS)
+                state.palm_has_deadline = true
+                state.palm_deadline_ns = dl
+                state.palm_state = .Delaying
+                palm_collect_wakes(mut state, dl, targets.view_of(), caller_tid, mut pending.tids_to_wake)
+                state.palm_buffered.push(BufferedTouchFrame {
+                    device
+                    contact_ids: move contact_ids
+                    in_zone_down_ids: clone_u32_vec(eval.in_zone_down_ids.view_of())
+                    ended_ids: move ended_ids
+                    targets: move targets
+                    frame_token
+                })
+            } else {
+                if state.palm_active_touch == 0u32 && state.palm_active_pen == 0u32 {
+                    state.palm_locked_touch_dev = 0u64
+                    state.palm_locked_pen_dev = 0u64
+                    state.palm_state = .Idle
+                } else {
+                    state.palm_state = .PassThrough
+                }
+                pending.to_dispatch.push(frame_token)
+            }
+        }
+        .Delaying => {
+            if eval.any_contact_outside_zone || any_canceled || state.palm_buffered.len() >= MAX_BUFFERED_FRAMES {
+                let old = std.mem.take(mut state.palm_buffered)
+                for i in 0u64..old.len() { pending.to_dispatch.push(old[i].frame_token) }
+                palm_finish_dispatch_transition(mut state)
+                pending.to_dispatch.push(frame_token)
+            } else {
+                if state.palm_has_deadline {
+                    let dl = state.palm_deadline_ns
+                    palm_collect_wakes(mut state, dl, targets.view_of(), caller_tid, mut pending.tids_to_wake)
+                }
+                state.palm_buffered.push(BufferedTouchFrame {
+                    device
+                    contact_ids: move contact_ids
+                    in_zone_down_ids: clone_u32_vec(eval.in_zone_down_ids.view_of())
+                    ended_ids: move ended_ids
+                    targets: move targets
+                    frame_token
+                })
+            }
+        }
+        .PassThrough => {
+            if state.palm_active_pen == 0u32 && state.palm_active_touch == 0u32 {
+                state.palm_locked_pen_dev = 0u64
+                state.palm_locked_touch_dev = 0u64
+                state.palm_state = .Idle
+            }
+            pending.to_dispatch.push(frame_token)
+        }
+    }
+    move pending
+}
+
+pub fn palm_commit_suppressed(
+    mut state: Win32uEState,
+    device: u64,
+    contacts: [PalmContact],
+    eval: FrameEval,
+) -> PendingPalmWork {
+    let pending = PendingPalmWork.empty()
+    palm_drain_if_expired(mut state, eval.now_ns, mut pending)
+    if state.palm_locked_touch_dev == device {
+        for i in 0u64..contacts.len() {
+            let c = contacts[i]
+            if (c.flags & PALM_PF_DOWN) != 0u32 {
+                state.palm_active_touch = sat_add_u32(state.palm_active_touch, 1u32)
+            } else if (c.flags & (PALM_PF_UP | PALM_PF_CANCELED)) != 0u32 {
+                state.palm_active_touch = sat_sub_u32(state.palm_active_touch, 1u32)
+                let _ = state.palm_suppressed.remove(DeviceContactKey { device, pointer_id: c.pointer_id })
+            }
+        }
+        if state.palm_state == .PassThrough && state.palm_active_pen == 0u32 && state.palm_active_touch == 0u32 {
+            state.palm_locked_pen_dev = 0u64
+            state.palm_locked_touch_dev = 0u64
+            state.palm_state = .Idle
+        }
+    }
+    move pending
+}
+
+// ---------------------------------------------------------------------------
+// 2 win32u exports + exported COM helper wrappers for user32 #2640/#2641/#2645
+// ---------------------------------------------------------------------------
+
+priv fn fn_create_palm_rejection_delay_zone(
+    mut state: Win32uEState,
+    input_sink: u64,
+    rect_va: u64,
+    viewport_sink: u64,
+    viewport_rect_va: u64,
+    foreground_only: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(zone_rect) = read_guest_rect_io(rect_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let vp_rect = if viewport_sink != 0u64 {
+        let .Some(r) = read_guest_rect_io(viewport_rect_va) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        r
+    } else {
+        Rect {}
+    }
+    let sink_ref: u64 = 0u64
+    if input_sink != 0u64 {
+        match Win32uEHost.sink_resolve_handle(input_sink) {
+            .Ok(r) => { sink_ref = r }
+            .Err(_) => { return 0u32 }
+        }
+    }
+    let vp_ref: u64 = 0u64
+    if viewport_sink != 0u64 {
+        match Win32uEHost.sink_resolve_handle(viewport_sink) {
+            .Ok(r) => { vp_ref = r }
+            .Err(_) => {
+                if sink_ref != 0u64 { Win32uEHost.sink_release_ref(sink_ref) }
+                return 0u32
+            }
+        }
+    }
+    if state.palm_zones.len() >= MAX_DELAY_ZONES {
+        if sink_ref != 0u64 { Win32uEHost.sink_release_ref(sink_ref) }
+        if vp_ref != 0u64 { Win32uEHost.sink_release_ref(vp_ref) }
+        return 0u32
+    }
+    let owner_tid = current_tid()
+    let fg_pid = if foreground_only != WIN_FALSE { current_pid() } else { 0u32 }
+    let id = palm_alloc_id(mut state)
+    let entry = DelayZoneEntry {
+        id
+        owner_tid
+        rect: zone_rect
+        viewport_rect: vp_rect
+        foreground_pid: fg_pid
+        input_sink_ref: sink_ref
+        viewport_sink_ref: vp_ref
+        extension_size_dips: EXTENSION_SIZE_DIPS
+        handedness_mask: HANDEDNESS_MASK_BOTH
+    }
+    let next_zones = Vec.with_capacity<DelayZoneEntry>(state.palm_zones.len() + 1u64)
+    next_zones.push(move entry)
+    let old_zones = std.mem.take(mut state.palm_zones)
+    for i in 0u64..old_zones.len() {
+        let z = old_zones[i]
+        next_zones.push(DelayZoneEntry {
+            id: z.id
+            owner_tid: z.owner_tid
+            rect: z.rect
+            viewport_rect: z.viewport_rect
+            foreground_pid: z.foreground_pid
+            input_sink_ref: z.input_sink_ref
+            viewport_sink_ref: z.viewport_sink_ref
+            extension_size_dips: z.extension_size_dips
+            handedness_mask: z.handedness_mask
+        })
+    }
+    state.palm_zones = move next_zones
+    id
+}
+
+priv fn fn_destroy_palm_rejection_delay_zone(
+    mut state: Win32uEState,
+    zone_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let tid = current_tid()
+    for i in 0u64..state.palm_zones.len() {
+        if state.palm_zones[i].id == zone_id {
+            if state.palm_zones[i].owner_tid != tid { return WIN_FALSE }
+            let .Ok(z) = try state.palm_zones.remove(i) else { return WIN_FALSE }
+            if z.input_sink_ref != 0u64 { Win32uEHost.sink_release_ref(z.input_sink_ref) }
+            if z.viewport_sink_ref != 0u64 { Win32uEHost.sink_release_ref(z.viewport_sink_ref) }
+            return WIN_TRUE
+        }
+    }
+    WIN_FALSE
+}
+
+priv fn palm_qi_interface(
+    mut state: Win32uEState,
+    obj_va: u64,
+    iid: [u8; 16],
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let qi_fn = match Win32uEHost.com_vtable_method(obj_va, SLOT_IUNKNOWN_QI) {
+        .Ok(f) => f
+        .Err(hr) => { return .Err(hr) }
+    }
+    let iid_va = scratch_bytes(mut state, iid)
+    let out_va = scratch_alloc(mut state, 8u64, true)
+    if iid_va == 0u64 || out_va == 0u64 {
+        scratch_free(mut state, iid_va)
+        scratch_free(mut state, out_va)
+        return .Err(E_FAIL_U32)
+    }
+    let hr = mask_i32(Win32uEHost.call_guest3(qi_fn, obj_va, iid_va, out_va))
+    let out_ptr = rd_u64(out_va) ?? 0u64
+    scratch_free(mut state, iid_va)
+    scratch_free(mut state, out_va)
+    if hr < 0i32 { return .Err(hr.cast_unsigned()) }
+    if out_ptr == 0u64 { return .Err(E_POINTER_U32) }
+    if Win32uEHost.com_vtable_method(out_ptr, SLOT_IUNKNOWN_RELEASE) is .Err(eh) {
+        return .Err(eh)
+    }
+    .Ok(out_ptr)
+}
+
+priv fn palm_release_interface(obj_va: u64) needs { Win32uEHost } {
+    if obj_va != 0u64 {
+        if Win32uEHost.com_vtable_method(obj_va, SLOT_IUNKNOWN_RELEASE) is .Ok(rf) {
+            let _ = Win32uEHost.call_guest3(rf, obj_va, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn palm_add_input_sink_to_visual(
+    mut state: Win32uEState,
+    vi_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let get_fn = match Win32uEHost.com_vtable_method(vi_va, SLOT_IVISUAL_GET_INPUT_SINK) {
+        .Ok(f) => f
+        .Err(hr) => { return .Err(hr) }
+    }
+    let sink_va = scratch_alloc(mut state, 8u64, true)
+    if sink_va == 0u64 { return .Err(E_FAIL_U32) }
+    let hr = mask_i32(Win32uEHost.call_guest3(get_fn, vi_va, sink_va, 0u64))
+    let sink = rd_u64(sink_va) ?? 0u64
+    if hr < 0i32 {
+        scratch_free(mut state, sink_va)
+        return .Err(hr.cast_unsigned())
+    }
+    if sink != 0u64 {
+        scratch_free(mut state, sink_va)
+        return .Ok(sink)
+    }
+    let created = match Win32uEHost.sink_create_v1() {
+        .Ok(h) => h
+        .Err(st) => {
+            scratch_free(mut state, sink_va)
+            return .Err(st | 0x1000_0000u32)
+        }
+    }
+    let set_fn = match Win32uEHost.com_vtable_method(vi_va, SLOT_IVISUAL_SET_INPUT_SINK) {
+        .Ok(f) => f
+        .Err(e) => {
+            Win32uEHost.close_handle(created)
+            scratch_free(mut state, sink_va)
+            return .Err(e)
+        }
+    }
+    let hr2 = mask_i32(Win32uEHost.call_guest3(set_fn, vi_va, created, 0u64))
+    Win32uEHost.close_handle(created)
+    if hr2 < 0i32 {
+        scratch_free(mut state, sink_va)
+        return .Err(hr2.cast_unsigned())
+    }
+    let get_fn2 = match Win32uEHost.com_vtable_method(vi_va, SLOT_IVISUAL_GET_INPUT_SINK) {
+        .Ok(f) => f
+        .Err(e) => {
+            scratch_free(mut state, sink_va)
+            return .Err(e)
+        }
+    }
+    let _ = wr_u64(sink_va, 0u64)
+    let hr3 = mask_i32(Win32uEHost.call_guest3(get_fn2, vi_va, sink_va, 0u64))
+    let sink2 = rd_u64(sink_va) ?? 0u64
+    scratch_free(mut state, sink_va)
+    if hr3 < 0i32 { return .Err(hr3.cast_unsigned()) }
+    .Ok(sink2)
+}
+
+priv fn create_palm_zone_internal(
+    mut state: Win32uEState,
+    vi_va: u64,
+    rect_va: u64,
+    vp_vi_va: u64,
+    vp_rect_va: u64,
+    fg_only: i32,
+    out_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_id_va != 0u64 && !write_guest_u32_io(out_id_va, 0u32) { return E_POINTER_U32 }
+    if vi_va == 0u64 || rect_va == 0u64 || out_id_va == 0u64 { return E_INVALIDARG_U32 }
+    let sink = match palm_add_input_sink_to_visual(mut state, vi_va) {
+        .Ok(h) => h
+        .Err(hr) => { return hr }
+    }
+    let vp_sink = if vp_vi_va != 0u64 {
+        match palm_add_input_sink_to_visual(mut state, vp_vi_va) {
+            .Ok(h) => h
+            .Err(hr) => { return hr }
+        }
+    } else {
+        0u64
+    }
+    let id = fn_create_palm_rejection_delay_zone(mut state, sink, rect_va, vp_sink, vp_rect_va, fg_only)
+    if id == 0u32 { return E_FAIL_U32 }
+    if !write_guest_u32_io(out_id_va, id) {
+        let _ = fn_destroy_palm_rejection_delay_zone(mut state, id)
+        return E_POINTER_U32
+    }
+    S_OK_U32
+}
+
+/// Exported helper for `user32!#2640` (`CreatePalmRejectionDelayZone`).
+pub fn helper_create_palm_rejection_delay_zone(
+    mut state: Win32uEState,
+    visual_va: u64,
+    rect_va: u64,
+    fg_only: i32,
+    out_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_id_va != 0u64 && !write_guest_u32_io(out_id_va, 0u32) { return E_POINTER_U32 }
+    if visual_va == 0u64 || out_id_va == 0u64 || rect_va == 0u64 { return E_INVALIDARG_U32 }
+    let iv = match palm_qi_interface(mut state, visual_va, IID_IVISUAL_BYTES) { .Ok(p) => p, .Err(hr) => { return hr } }
+    let ivi = match palm_qi_interface(mut state, iv, IID_IVISUAL_INTERNAL_BYTES) {
+        .Ok(p) => p
+        .Err(hr) => {
+            palm_release_interface(iv)
+            return hr
+        }
+    }
+    let hr = create_palm_zone_internal(mut state, ivi, rect_va, 0u64, 0u64, fg_only, out_id_va)
+    palm_release_interface(ivi)
+    palm_release_interface(iv)
+    hr
+}
+
+/// Exported helper for `user32!#2641` (`CreatePalmRejectionDelayZoneWithViewportClipping`).
+pub fn helper_create_palm_rejection_delay_zone_vp(
+    mut state: Win32uEState,
+    visual_va: u64,
+    rect_va: u64,
+    vp_visual_va: u64,
+    vp_rect_va: u64,
+    fg_only: i32,
+    out_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_id_va != 0u64 && !write_guest_u32_io(out_id_va, 0u32) { return E_POINTER_U32 }
+    if visual_va == 0u64 || rect_va == 0u64 || vp_visual_va == 0u64 || vp_rect_va == 0u64 || out_id_va == 0u64 {
+        return E_INVALIDARG_U32
+    }
+    let iv = match palm_qi_interface(mut state, visual_va, IID_IVISUAL_BYTES) { .Ok(p) => p, .Err(hr) => { return hr } }
+    let vp_iv = match palm_qi_interface(mut state, vp_visual_va, IID_IVISUAL_BYTES) {
+        .Ok(p) => p
+        .Err(hr) => {
+            palm_release_interface(iv)
+            return hr
+        }
+    }
+    let ivi = match palm_qi_interface(mut state, iv, IID_IVISUAL_INTERNAL_BYTES) {
+        .Ok(p) => p
+        .Err(hr) => {
+            palm_release_interface(vp_iv)
+            palm_release_interface(iv)
+            return hr
+        }
+    }
+    let vp_ivi = match palm_qi_interface(mut state, vp_iv, IID_IVISUAL_INTERNAL_BYTES) {
+        .Ok(p) => p
+        .Err(hr) => {
+            palm_release_interface(ivi)
+            palm_release_interface(vp_iv)
+            palm_release_interface(iv)
+            return hr
+        }
+    }
+    let hr = create_palm_zone_internal(mut state, ivi, rect_va, vp_ivi, vp_rect_va, fg_only, out_id_va)
+    palm_release_interface(vp_ivi)
+    palm_release_interface(ivi)
+    palm_release_interface(vp_iv)
+    palm_release_interface(iv)
+    hr
+}
+
+/// Exported helper for `user32!#2645` (`DestroyPalmRejectionDelayZone`).
+pub fn helper_destroy_palm_rejection_delay_zone(
+    mut state: Win32uEState,
+    zone_id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if fn_destroy_palm_rejection_delay_zone(mut state, zone_id) != WIN_FALSE { S_OK_U32 } else { E_FAIL_U32 }
+}

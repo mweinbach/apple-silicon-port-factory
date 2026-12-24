@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{iam284,ink323}.rs and
+// Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// IAM / Shell Window Management (`iam284`) and ink feedback cursor-hide
+/// (`ink323`).
+namespace win32_win32u_e
+
+// ---------------------------------------------------------------------------
+// iam284.rs
+// ---------------------------------------------------------------------------
+
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const SWMB_VALID_VALUE_MASK_19041: u32 = 0x1000_00FFu32
+priv const SWMB_WINDOW_GROUPING: u32 = 0x80u32
+priv const SWMB_SIZING: u32 = 0x40u32
+priv const SWMB_DISABLE_SIZING: u32 = 0x08u32
+priv const SWMB_SUPPORTED_BITS: u32 = 0xC8u32
+priv const MAX_IAM_THREADS: u64 = 65536u64
+
+priv fn iam_clear_callout(mut state: Win32uEState) needs { Win32uEHost } {
+    state.iam_callout_gen = wrap_add_u64(state.iam_callout_gen, 1u64)
+    state.iam_callout_hwnd = 0u64
+    state.iam_swm_behavior = 0u32
+    Win32uEHost.iam_notify_cleanup_empty_groups()
+}
+
+priv fn iam_cleanup(mut state: Win32uEState) needs { Win32uEHost } {
+    state.iam_threads = Map.new()
+    state.iam_owner_tid = 0u32
+    state.iam_key_available = false
+    state.iam_key = 0u64
+    state.iam_shell_hwnd = 0u64
+    Win32uEHost.iam_notify_cleanup_filters()
+    Win32uEHost.iam_notify_clear_fallback()
+    iam_clear_callout(mut state)
+}
+
+priv fn iam_is_granted_inner(state: Win32uEState, tid: u32) -> bool {
+    if state.iam_shell_hwnd == 0u64 || state.iam_owner_tid == 0u32 { return false }
+    if state.iam_threads.lookup(tid) is .Some(g) {
+        return g == state.iam_desktop_gen
+    }
+    false
+}
+
+priv fn swm_window_behavior_access(state: Win32uEState, tid: u32) -> bool {
+    iam_is_granted_inner(state, tid)
+        || (state.iam_callout_hwnd != 0u64 && state.iam_owner_tid != 0u32 && state.iam_owner_tid == tid)
+}
+
+priv fn generate_iam_key() -> Option<u64> needs { Win32uEHost } {
+    for _ in 0u64..16u64 {
+        let .Some(k) = Win32uEHost.random_u64() else { return .None }
+        if k != 0u64 { return .Some(k) }
+    }
+    .None
+}
+
+/// Lifecycle hook invoked from `SetShellWindowEx` after publishing a new shell window.
+pub fn iam_on_shell_window_set(
+    mut state: Win32uEState,
+    shell: WindowInfo,
+) needs { Win32uEHost } {
+    if state.destroyed { return }
+    let desk = Win32uEHost.desktop_hwnd()
+    let eligible = shell.hwnd != 0u64
+        && shell.hwnd != desk
+        && !shell.destroying
+        && !shell.message_only
+        && (shell.style & WS_CHILD) == 0u32
+        && (shell.parent == 0u64 || shell.parent == desk)
+        && shell.owner == 0u64
+        && !shell.topmost
+    iam_cleanup(mut state)
+    if eligible {
+        if generate_iam_key() is .Some(key) {
+            let nxt = wrap_add_u64(state.iam_desktop_gen, 1u64)
+            state.iam_desktop_gen = if nxt == 0u64 { 1u64 } else { nxt }
+            state.iam_shell_hwnd = shell.hwnd
+            state.iam_key = key
+            state.iam_key_available = true
+        }
+    }
+}
+
+pub fn retire_iam_window(mut state: Win32uEState, hwnd: u64) needs { Win32uEHost } {
+    if state.destroyed || hwnd == 0u64 { return }
+    if state.iam_shell_hwnd == hwnd {
+        iam_cleanup(mut state)
+    } else if state.iam_callout_hwnd == hwnd {
+        iam_clear_callout(mut state)
+    }
+    Win32uEHost.iam_notify_window_destroyed(hwnd)
+}
+
+pub fn retire_iam_thread(mut state: Win32uEState, tid: u32) needs { Win32uEHost } {
+    if state.destroyed || tid == 0u32 { return }
+    let _ = state.iam_threads.remove(tid)
+    if state.iam_owner_tid == tid {
+        Win32uEHost.iam_notify_cleanup_filters()
+        Win32uEHost.iam_notify_clear_fallback()
+        state.iam_owner_tid = 0u32
+        state.iam_threads = Map.new()
+        iam_clear_callout(mut state)
+    }
+}
+
+pub fn has_iam_owner(state: Win32uEState) -> bool { !state.destroyed && state.iam_owner_tid != 0u32 }
+pub fn iam_is_granted(state: Win32uEState, tid: u32) -> bool { !state.destroyed && iam_is_granted_inner(state, tid) }
+pub fn iam_is_owner(state: Win32uEState, tid: u32) -> bool { !state.destroyed && state.iam_owner_tid != 0u32 && state.iam_owner_tid == tid }
+pub fn iam_has_callout(state: Win32uEState) -> bool { !state.destroyed && state.iam_callout_hwnd != 0u64 }
+pub fn iam_behavior_enabled(state: Win32uEState, mask: u32) -> bool { !state.destroyed && state.iam_callout_hwnd != 0u64 && (state.iam_swm_behavior & mask) != 0u32 }
+pub fn iam_grouping_active(state: Win32uEState) -> bool { iam_behavior_enabled(state, SWMB_WINDOW_GROUPING) }
+pub fn iam_desktop_gen(state: Win32uEState) -> u64 { state.iam_desktop_gen }
+pub fn iam_callout_hwnd(state: Win32uEState) -> u64 { state.iam_callout_hwnd }
+pub fn iam_callout_generation(state: Win32uEState) -> u64 { state.iam_callout_gen }
+
+pub fn iam_same_track_callout_active(
+    state: Win32uEState,
+    caller_tid: u32,
+    desktop_gen: u64,
+    callout_hwnd: u64,
+    callout_gen: u64,
+    required_mask: u32,
+) -> bool {
+    !state.destroyed
+        && state.iam_desktop_gen == desktop_gen
+        && iam_is_granted_inner(state, caller_tid)
+        && state.iam_callout_hwnd != 0u64
+        && state.iam_callout_hwnd == callout_hwnd
+        && state.iam_callout_gen == callout_gen
+        && (state.iam_swm_behavior & required_mask) == required_mask
+}
+
+pub fn iam_custom_dock_grant_valid(
+    state: Win32uEState,
+    registrar_tid: u32,
+    desktop_gen: u64,
+    callout_gen: u64,
+) -> bool {
+    !state.destroyed
+        && state.iam_desktop_gen == desktop_gen
+        && state.iam_callout_gen == callout_gen
+        && iam_is_granted_inner(state, registrar_tid)
+}
+
+pub fn iam_sizing_callout(
+    state: Win32uEState,
+    tid: u32,
+) -> Option<(u64, u64, bool)> {
+    if state.destroyed { return .None }
+    if state.iam_callout_hwnd != 0u64
+        && (state.iam_swm_behavior & (SWMB_SIZING | SWMB_DISABLE_SIZING)) == SWMB_SIZING
+    {
+        return .Some((state.iam_callout_hwnd, state.iam_callout_gen, iam_is_granted_inner(state, tid)))
+    }
+    .None
+}
+
+/// `NtUserAcquireIAMKey(u64 *key_out) -> BOOL`.
+priv fn fn_acquire_iam_key(
+    mut state: Win32uEState,
+    key_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let cur_shell = Win32uEHost.window_get_shell()
+    if state.iam_shell_hwnd == 0u64
+        || state.iam_shell_hwnd != cur_shell
+        || state.iam_owner_tid != 0u32
+        || !state.iam_key_available
+    {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    // ProbeForWrite(out, 8, 4): fault returns FALSE without changing LastError or consuming key.
+    if key_out_va == 0u64 || (key_out_va & 3u64) != 0u64 || !write_guest_u64_io(key_out_va, state.iam_key) {
+        return WIN_FALSE
+    }
+    state.iam_key_available = false
+    state.iam_owner_tid = current_tid()
+    WIN_TRUE
+}
+
+/// `NtUserEnableIAMAccess(const u64 *key_in, BOOL enable) -> BOOL`.
+priv fn fn_enable_iam_access(
+    mut state: Win32uEState,
+    key_in_va: u64,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(supplied_key) = read_guest_u64_io(key_in_va) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let cur_shell = Win32uEHost.window_get_shell()
+    if state.iam_shell_hwnd == 0u64
+        || state.iam_shell_hwnd != cur_shell
+        || state.iam_owner_tid == 0u32
+        || supplied_key != state.iam_key
+    {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let tid = current_tid()
+    if enable != WIN_FALSE {
+        if !state.iam_threads.contains(tid) && state.iam_threads.len() >= MAX_IAM_THREADS {
+            return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+        }
+        state.iam_threads.insert(tid, state.iam_desktop_gen)
+        return WIN_TRUE
+    }
+    if state.iam_threads.remove(tid).is_some() {
+        WIN_TRUE
+    } else {
+        // Retail returns FALSE preserving LastError when disabling an ungranted thread.
+        WIN_FALSE
+    }
+}
+
+/// `NtUserRegisterWindowArrangementCallout(HWND hwnd, BOOL register) -> BOOL`.
+priv fn fn_register_window_arrangement_callout(
+    mut state: Win32uEState,
+    hwnd: u64,
+    register: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let desk = Win32uEHost.desktop_hwnd()
+    let is_desk = hwnd == desk
+    let w_tid: u32 = 0u32
+    let is_msg_only = false
+    let dpi_awareness: i32 = -1i32
+    if !is_desk {
+        let .Some(w) = Win32uEHost.window_info(hwnd) else {
+            return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        }
+        w_tid = w.tid
+        is_msg_only = w.message_only
+        dpi_awareness = Win32uEHost.get_window_dpi_awareness(hwnd)
+    }
+    if !Win32uEHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let tid = current_tid()
+    if !iam_is_granted_inner(state, tid) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if register == WIN_FALSE {
+        if state.iam_callout_hwnd == 0u64 { return WIN_TRUE }
+        if state.iam_callout_hwnd != hwnd || is_desk || w_tid != tid {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        iam_clear_callout(mut state)
+        return WIN_TRUE
+    }
+    if state.iam_callout_hwnd != 0u64 {
+        return fail_bool(ERR_ALREADY_REGISTERED)
+    }
+    if is_desk || w_tid != tid || state.iam_owner_tid != tid {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !is_msg_only || dpi_awareness != 2i32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    state.iam_callout_gen = wrap_add_u64(state.iam_callout_gen, 1u64)
+    state.iam_callout_hwnd = hwnd
+    WIN_TRUE
+}
+
+/// `NtUserEnableShellWindowManagementBehavior(u32 mask, u32 flags) -> BOOL`.
+priv fn fn_enable_shell_window_management_behavior(
+    mut state: Win32uEState,
+    mask: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let tid = current_tid()
+    if !iam_is_granted_inner(state, tid) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if (flags & (SWMB_VALID_VALUE_MASK_19041 ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let old = state.iam_swm_behavior
+    let next = (old & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
+    if (next & (SWMB_SUPPORTED_BITS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if next != 0u32 && state.iam_callout_hwnd == 0u64 {
+        state.iam_swm_behavior = 0u32
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    let changed = old ^ next
+    state.iam_swm_behavior = next
+    if (changed & SWMB_WINDOW_GROUPING) != 0u32 {
+        Win32uEHost.iam_notify_set_grouping(state.iam_callout_hwnd != 0u64 && (next & SWMB_WINDOW_GROUPING) != 0u32)
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// ink323.rs — NtUserProcessInkFeedbackCommand
+// ---------------------------------------------------------------------------
+
+priv const IFC_SUPERWET_INK_STOP: u32 = 2u32
+priv const IFC_HIDE_INK_CURSOR_START: u32 = 3u32
+priv const IFC_HIDE_INK_CURSOR_STOP: u32 = 4u32
+priv const IFC_COMMAND_MAX_EXCLUSIVE: u32 = 5u32
+priv const PT_PEN_KIND: u32 = 3u32
+priv const INK_PF_INRANGE: u32 = 0x0000_0002u32
+priv const INK_PF_CANCELED: u32 = 0x0000_8000u32
+priv const INK_PF_UP: u32 = 0x0004_0000u32
+
+priv fn ink_pen_same(a: ActivePen, b: ActivePen) -> bool {
+    a.source == b.source && a.target == b.target && a.owner_gen == b.owner_gen && a.owner_tid == b.owner_tid
+}
+
+priv fn ink_owner_is_live(pen: ActivePen) -> Option<WindowInfo> needs { Win32uEHost } {
+    let w = Win32uEHost.window_info(pen.target)?
+    if w.hwnd != pen.target || w.generation != pen.owner_gen || w.destroying || w.message_only {
+        return .None
+    }
+    .Some(w)
+}
+
+pub fn is_pen_cursor_force_hidden(state: Win32uEState) -> bool {
+    !state.destroyed && !state.ink_active_commands.is_empty()
+}
+
+priv fn clone_u16_keys(src: [u16]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn ink_on_pointer_frame(
+    mut state: Win32uEState,
+    contacts: [VisualContact],
+) needs { Win32uEHost } {
+    if state.destroyed || contacts.is_empty() { return }
+    for i in 0u64..contacts.len() {
+        let c = contacts[i]
+        if wrap_sub_u32(c.pointer_id, 2u32) > 0xFFFDu32 { continue }
+        let id = (c.pointer_id & 0xFFFFu32).to_u16()
+        let ended = (c.flags & (INK_PF_UP | INK_PF_CANCELED)) != 0u32 || (c.flags & INK_PF_INRANGE) == 0u32
+        if c.kind != PT_PEN_KIND || ended {
+            let _ = state.ink_active_pens.remove(id)
+            let _ = state.ink_active_commands.remove(id)
+            continue
+        }
+        if Win32uEHost.window_info(c.target) is .Some(w) {
+            if !w.destroying && !w.message_only {
+                let pen = ActivePen {
+                    source: c.source
+                    target: c.target
+                    owner_gen: w.generation
+                    owner_tid: w.tid
+                }
+                let keep = if state.ink_active_pens.lookup(id) is .Some(old) {
+                    old.source == pen.source && old.target == pen.target && old.owner_gen == pen.owner_gen
+                } else {
+                    false
+                }
+                if !keep {
+                    let _ = state.ink_active_commands.remove(id)
+                    state.ink_active_pens.insert(id, pen)
+                }
+                continue
+            }
+        }
+        let _ = state.ink_active_pens.remove(id)
+        let _ = state.ink_active_commands.remove(id)
+    }
+}
+
+pub fn ink_on_device_removed(mut state: Win32uEState, source: u64) {
+    if state.destroyed { return }
+    let pkeys = clone_u16_keys(state.ink_active_pens.keys_view())
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if state.ink_active_pens.lookup(k) is .Some(p) {
+            if p.source == source { let _ = state.ink_active_pens.remove(k) }
+        }
+    }
+    let ckeys = clone_u16_keys(state.ink_active_commands.keys_view())
+    for i in 0u64..ckeys.len() {
+        let k = ckeys[i]
+        if state.ink_active_commands.lookup(k) is .Some(p) {
+            if p.source == source { let _ = state.ink_active_commands.remove(k) }
+        }
+    }
+}
+
+pub fn ink_on_window_destroyed(mut state: Win32uEState, hwnd: u64) {
+    if state.destroyed { return }
+    let pkeys = clone_u16_keys(state.ink_active_pens.keys_view())
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if state.ink_active_pens.lookup(k) is .Some(p) {
+            if p.target == hwnd { let _ = state.ink_active_pens.remove(k) }
+        }
+    }
+    let ckeys = clone_u16_keys(state.ink_active_commands.keys_view())
+    for i in 0u64..ckeys.len() {
+        let k = ckeys[i]
+        if state.ink_active_commands.lookup(k) is .Some(p) {
+            if p.target == hwnd { let _ = state.ink_active_commands.remove(k) }
+        }
+    }
+}
+
+pub fn ink_on_display_changed(mut state: Win32uEState) {
+    state.ink_active_pens = Map.new()
+    state.ink_active_commands = Map.new()
+}
+
+pub fn ink_on_thread_exit(mut state: Win32uEState, tid: u32) {
+    if state.destroyed || tid == 0u32 { return }
+    let pkeys = clone_u16_keys(state.ink_active_pens.keys_view())
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if state.ink_active_pens.lookup(k) is .Some(p) {
+            if p.owner_tid == tid { let _ = state.ink_active_pens.remove(k) }
+        }
+    }
+    let ckeys = clone_u16_keys(state.ink_active_commands.keys_view())
+    for i in 0u64..ckeys.len() {
+        let k = ckeys[i]
+        if state.ink_active_commands.lookup(k) is .Some(p) {
+            if p.owner_tid == tid { let _ = state.ink_active_commands.remove(k) }
+        }
+    }
+}
+
+/// `NtUserProcessInkFeedbackCommand(u32 cmd, const u8 *buf, u32 size) -> BOOL`.
+priv fn fn_process_ink_feedback_command(
+    mut state: Win32uEState,
+    cmd: u32,
+    buf_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if size == 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_io(buf_va, size.to_u64(), false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let payload_opt: Option<u32> = if size == 4u32 {
+        let .Some(v) = rd_u32(buf_va) else { return fail_bool(ERR_NOACCESS) }
+        .Some(v)
+    } else {
+        .None
+    }
+    if cmd >= IFC_COMMAND_MAX_EXCLUSIVE {
+        return WIN_FALSE
+    }
+    match cmd {
+        3u32 => {
+            let .Some(pointer_id) = payload_opt else { return WIN_FALSE }
+            if wrap_sub_u32(pointer_id, 2u32) > 0xFFFDu32 { return WIN_FALSE }
+            let id = (pointer_id & 0xFFFFu32).to_u16()
+            let caller_tid = current_tid()
+            let .Some(pen) = state.ink_active_pens.lookup(id) else { return WIN_FALSE }
+            let live_w = ink_owner_is_live(pen)
+            let dev_live = Win32uEHost.is_touch_or_pen_source(pen.source)
+            if live_w.is_none() || !dev_live {
+                if state.ink_active_pens.lookup(id) is .Some(cur) {
+                    if ink_pen_same(cur, pen) {
+                        let _ = state.ink_active_pens.remove(id)
+                        let _ = state.ink_active_commands.remove(id)
+                    }
+                }
+                return WIN_FALSE
+            }
+            let .Some(win) = live_w else { return WIN_FALSE }
+            if win.tid != caller_tid { return WIN_FALSE }
+            let still_same = if state.ink_active_pens.lookup(id) is .Some(cur) {
+                ink_pen_same(cur, pen)
+            } else {
+                false
+            }
+            if !still_same || state.ink_active_commands.contains(id) {
+                return WIN_FALSE
+            }
+            state.ink_active_commands.insert(id, pen)
+            WIN_TRUE
+        }
+        4u32 => {
+            if payload_opt is .Some(pointer_id) {
+                if wrap_sub_u32(pointer_id, 2u32) <= 0xFFFDu32 {
+                    let id = (pointer_id & 0xFFFFu32).to_u16()
+                    let _ = state.ink_active_commands.remove(id)
+                }
+            }
+            WIN_TRUE
+        }
+        2u32 => WIN_TRUE
+        _ => WIN_FALSE
+    }
+}

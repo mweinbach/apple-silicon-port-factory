@@ -1,0 +1,1395 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ unit tests
+// (act298, cap171, container453, desktop298, dpi63, flip110, frame68, gdi66,
+// gdi_more, iam284, ink323, menu73, ntuser_a, palm294, policy286, prop315,
+// ptp298, surf74, text166, wait152) and Wine 12.0-rc2 dlls/win32u/tests/.
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Comprehensive unit tests for `win32_win32u_e` (`win32u.dll` slot `0x54`).
+namespace win32_win32u_e
+
+// Scratch-memory layout for `MockHost` (inside a 64 KiB `GuestHeap` block).
+priv const T_SCRATCH_SZ: u64 = 65536u64
+priv const T_SC_TID: u64 = 0u64
+priv const T_SC_PID: u64 = 8u64
+priv const T_SC_TICK: u64 = 16u64
+priv const T_SC_MONO_NS: u64 = 24u64
+priv const T_SC_QPC: u64 = 32u64
+priv const T_SC_RAND: u64 = 40u64
+priv const T_SC_FAIL_RAND: u64 = 48u64
+priv const T_SC_LUID_SEQ: u64 = 56u64
+priv const T_SC_HAS_CAP: u64 = 64u64
+priv const T_SC_FG_HWND: u64 = 72u64
+priv const T_SC_ACTIVE_HWND: u64 = 80u64
+priv const T_SC_SHELL_HWND: u64 = 88u64
+priv const T_SC_INTERACTIVE: u64 = 96u64
+priv const T_SC_EV_SEQ: u64 = 104u64
+priv const T_SC_FAIL_EV: u64 = 112u64
+priv const T_SC_EV_SET: u64 = 120u64
+priv const T_SC_EV_RESET: u64 = 128u64
+priv const T_SC_EV_REL: u64 = 136u64
+priv const T_SC_KMT_REL: u64 = 144u64
+priv const T_SC_SEC_REL: u64 = 152u64
+priv const T_SC_SEC_WRITTEN: u64 = 160u64
+priv const T_SC_SEC_CAP: u64 = 168u64
+priv const T_SC_LAST_CAP_ID: u64 = 176u64
+priv const T_SC_ICONS_OK: u64 = 184u64
+priv const T_SC_SEND_CNT: u64 = 192u64
+priv const T_SC_POST_CNT: u64 = 200u64
+priv const T_SC_WAKE_CNT: u64 = 208u64
+priv const T_SC_INJ_MOUSE: u64 = 216u64
+priv const T_SC_INJ_WHEEL: u64 = 224u64
+priv const T_SC_INJ_KBD: u64 = 232u64
+priv const T_SC_PUB_PTP: u64 = 240u64
+priv const T_SC_LAST_SET_TEXT: u64 = 248u64
+priv const T_SC_FILTER_OFF: u64 = 256u64
+priv const T_SC_UIACCESS: u64 = 264u64
+priv const T_SC_COLOR_XF: u64 = 272u64
+priv const T_SC_THUMB_PUB: u64 = 280u64
+priv const T_SC_THUMB_REM: u64 = 288u64
+priv const T_SC_DWM_ON: u64 = 296u64
+priv const T_SC_DENY_ADDR: u64 = 304u64
+priv const T_SC_GLOBAL_LEN: u64 = 312u64
+priv const T_SC_DL_MODE: u64 = 320u64
+priv const T_SC_DL_TOK: u64 = 328u64
+priv const T_SC_PTP_REG_LIVE: u64 = 336u64
+priv const T_SC_EXT_MOUSE: u64 = 344u64
+priv const T_SC_REG_AAP: u64 = 352u64
+priv const T_SC_REG_ERR: u64 = 360u64
+priv const T_SC_TEXT_OK: u64 = 368u64
+priv const T_SC_SINK_REL: u64 = 376u64
+priv const T_SC_FRAME_SEQ: u64 = 384u64
+priv const T_SC_FONT_CNT: u64 = 392u64
+priv const T_SC_KUSER_VA: u64 = 400u64
+priv const T_SC_WAIT_ATTACH: u64 = 408u64
+priv const T_SC_FILL_CNT: u64 = 416u64
+priv const T_SC_GROUPING: u64 = 424u64
+priv const T_SC_DPI_SYS: u64 = 432u64
+priv const T_SC_CURSOR_X: u64 = 440u64
+priv const T_SC_CURSOR_Y: u64 = 448u64
+priv const T_SC_W1_MIN_X: u64 = 456u64
+priv const T_SC_W1_MIN_Y: u64 = 464u64
+priv const T_SC_CLOSED_MASK: u64 = 472u64
+priv const T_SC_SPI_CALLS: u64 = 480u64
+priv const T_SC_LAST_EV_ID: u64 = 488u64
+priv const T_SC_SURF_REL: u64 = 496u64
+priv const T_SC_FONT_XFORM_OK: u64 = 504u64
+priv const T_SC_HAS_PROP_VAL: u64 = 512u64
+priv const T_SC_LAST_WHEEL_DATA: u64 = 520u64
+priv const T_SC_LAST_WHEEL_HORIZ: u64 = 528u64
+
+// Data slices inside scratch block.
+priv const T_GLOBAL_OFF: u64 = 2048u64
+priv const T_DIB_OFF: u64 = 4096u64
+priv const T_SEC_OFF: u64 = 8192u64
+priv const T_KUSER_OFF: u64 = 12288u64
+priv const T_WORK_OFF: u64 = 16384u64
+
+// Mock handle ranges (top byte strictly 0x00; zero `*_TAG` constants).
+priv const T_HWND_1: u64 = 0x1001u64
+priv const T_HWND_2: u64 = 0x1002u64
+priv const T_HWND_3: u64 = 0x1003u64
+priv const T_HWND_CHILD: u64 = 0x1004u64
+priv const T_HWND_MSG: u64 = 0x1005u64
+priv const T_HMON_1: u64 = 0x2001u64
+priv const T_HDC_1: u64 = 0x3001u64
+priv const T_HBRUSH_1: u64 = 0x4001u64
+priv const T_HCUR_1: u64 = 0x5001u64
+priv const T_HBM_MASK: u64 = 0x6001u64
+priv const T_HBM_COLOR: u64 = 0x6002u64
+priv const T_HBM_DIB: u64 = 0x6003u64
+priv const T_HEV_CAP: u64 = 0x7001u64
+priv const T_HSEC_CAP: u64 = 0x7002u64
+priv const T_HGLOBAL_1: u64 = 0x8001u64
+priv const T_HSINK_1: u64 = 0x9001u64
+priv const T_HSURF_1: u64 = 0xA001u64
+priv const T_HKMT_SYNC: u64 = 0xB001u64
+priv const T_HKMT_RES1: u64 = 0xB002u64
+priv const T_HKMT_RES2: u64 = 0xB003u64
+priv const T_HDEV_PTP: u64 = 0xC001u64
+priv const T_HDEV_PEN: u64 = 0xC002u64
+priv const T_HFLIP_BASE: u64 = 0x1_0000u64
+priv const T_HTOK_BASE: u64 = 0x2_0000u64
+priv const T_HEV_DUP_BASE: u64 = 0x3_0000u64
+
+priv fn t_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rd_u64(sc + off) ?? 0u64
+}
+
+priv fn t_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u64(sc + off, v)
+}
+
+priv fn t_inc(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = t_rd(sc, off) + 1u64
+    t_wr(sc, off, n)
+    n
+}
+
+priv fn t_init_sc(sc: u64) needs { port_guest_mem.GuestMemSys } {
+    t_wr(sc, T_SC_TID, 101u64)
+    t_wr(sc, T_SC_PID, 1000u64)
+    t_wr(sc, T_SC_TICK, 5000u64)
+    t_wr(sc, T_SC_MONO_NS, 1_000_000_000u64)
+    t_wr(sc, T_SC_QPC, 100_000_000u64)
+    t_wr(sc, T_SC_RAND, 0xCAFE_BABE_1234_5678u64)
+    t_wr(sc, T_SC_INTERACTIVE, 1u64)
+    t_wr(sc, T_SC_HAS_CAP, 1u64)
+    t_wr(sc, T_SC_DWM_ON, 1u64)
+    t_wr(sc, T_SC_SEC_CAP, 4096u64)
+    t_wr(sc, T_SC_TEXT_OK, 1u64)
+    t_wr(sc, T_SC_FONT_CNT, 2u64)
+    t_wr(sc, T_SC_DPI_SYS, 144u64)
+    t_wr(sc, T_SC_FONT_XFORM_OK, 1u64)
+    t_wr(sc, T_SC_PTP_REG_LIVE, 1u64)
+    t_wr(sc, T_SC_W1_MIN_X, 100u64)
+    t_wr(sc, T_SC_W1_MIN_Y, 200u64)
+}
+
+priv fn t_make_win(sc: u64, hwnd: u64) -> Option<WindowInfo> needs { port_guest_mem.GuestMemSys } {
+    let tok = t_rd(sc, T_SC_DL_TOK)
+    match hwnd {
+        0x1001u64 => .Some(WindowInfo {
+            hwnd: T_HWND_1
+            generation: 1u64
+            tid: 101u32
+            pid: 1000u32
+            style: 0x10CF_0000u32
+            window_band: 2u32
+            client: Rect.new(0i32, 0i32, 800i32, 600i32)
+            visible: true
+            has_touchpad_registration: tok != 0u64
+            touchpad_reg_token: tok
+        })
+        0x1002u64 => .Some(WindowInfo {
+            hwnd: T_HWND_2
+            generation: 2u64
+            tid: 101u32
+            pid: 1000u32
+            style: 0x10CF_0000u32
+            window_band: 1u32
+            client: Rect.new(0i32, 0i32, 400i32, 300i32)
+            visible: true
+        })
+        0x1003u64 => .Some(WindowInfo {
+            hwnd: T_HWND_3
+            generation: 3u64
+            tid: 102u32
+            pid: 1000u32
+            style: 0x10CF_0000u32
+            window_band: 1u32
+            client: Rect.new(0i32, 0i32, 320i32, 240i32)
+            visible: true
+        })
+        0x1004u64 => .Some(WindowInfo {
+            hwnd: T_HWND_CHILD
+            generation: 4u64
+            tid: 101u32
+            pid: 1000u32
+            parent: T_HWND_1
+            style: 0x5000_0000u32
+            window_band: 1u32
+            client: Rect.new(0i32, 0i32, 100i32, 50i32)
+            visible: true
+        })
+        0x1005u64 => .Some(WindowInfo {
+            hwnd: T_HWND_MSG
+            generation: 5u64
+            tid: 101u32
+            pid: 1000u32
+            message_only: true
+        })
+        _ => .None
+    }
+}
+
+priv fn t_call(
+    mut state: Win32uEState,
+    name: str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_s(
+    mut state: Win32uEState,
+    name: str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    stack_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_by_id_with_host(mut state, id, Win64Args.from_regs(a0, a1, a2, a3, stack_va)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_ptp_usages() -> Vec<UsageProperties> {
+    let u = Vec.new<UsageProperties>()
+    u.push(UsageProperties { page: 0x01u16, usage: 0x30u16, logical_minimum: 0i32, logical_maximum: 1000i32 })
+    u.push(UsageProperties { page: 0x01u16, usage: 0x31u16, logical_minimum: 0i32, logical_maximum: 600i32 })
+    u.push(UsageProperties { page: 0x0Du16, usage: 0x42u16, logical_minimum: 0i32, logical_maximum: 1i32 })
+    u.push(UsageProperties { page: 0x0Du16, usage: 0x47u16, logical_minimum: 0i32, logical_maximum: 1i32 })
+    u.push(UsageProperties { page: 0x0Du16, usage: 0x51u16, logical_minimum: 0i32, logical_maximum: 4i32 })
+    u.push(UsageProperties { page: 0x0Du16, usage: 0x54u16, logical_minimum: 0i32, logical_maximum: 5i32 })
+    u.push(UsageProperties { page: 0x0Du16, usage: 0x55u16, logical_minimum: 5i32, logical_maximum: 5i32 })
+    u.push(UsageProperties { page: 0x09u16, usage: 0x01u16, logical_minimum: 0i32, logical_maximum: 1i32 })
+    move u
+}
+
+priv layer MockHost(sc: u64): Win32uEHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        let deny = t_rd(sc, T_SC_DENY_ADDR)
+        if deny != 0u64 && ranges_overlap(addr, len, deny, 16u64) { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn current_tid() -> u32 { (t_rd(sc, T_SC_TID) & 0xFFFF_FFFFu64).to_u32() }
+    fn current_pid() -> u32 { (t_rd(sc, T_SC_PID) & 0xFFFF_FFFFu64).to_u32() }
+    fn tick_count_ms() -> u32 { (t_rd(sc, T_SC_TICK) & 0xFFFF_FFFFu64).to_u32() }
+    fn monotonic_ns() -> u64 { t_rd(sc, T_SC_MONO_NS) }
+    fn qpc_now() -> u64 { t_rd(sc, T_SC_QPC) }
+    fn qpc_freq() -> u64 { 10_000_000u64 }
+    fn random_u64() -> Option<u64> {
+        if t_rd(sc, T_SC_FAIL_RAND) != 0u64 { return .None }
+        let v = t_rd(sc, T_SC_RAND)
+        t_wr(sc, T_SC_RAND, v + 0x101u64)
+        .Some(v)
+    }
+    fn allocate_luid() -> Option<u64> { .Some(t_inc(sc, T_SC_LUID_SEQ)) }
+    fn ntstatus_to_dos_error(status: u32) -> u32 {
+        match status {
+            0u32 => 0u32
+            0xC000_0005u32 => ERR_NOACCESS
+            0xC000_0008u32 => ERR_INVALID_HANDLE
+            0xC000_000Du32 => ERR_INVALID_PARAMETER
+            0xC000_0017u32 => ERR_NOT_ENOUGH_MEMORY
+            0xC000_0022u32 => ERR_ACCESS_DENIED
+            _ => ERR_GEN_FAILURE
+        }
+    }
+    fn kuser_shared_data_va() -> u64 { t_rd(sc, T_SC_KUSER_VA) }
+    fn has_capability(_cap_name: str) -> bool { t_rd(sc, T_SC_HAS_CAP) != 0u64 }
+
+    fn desktop_hwnd() -> u64 { DEFAULT_DESKTOP_HWND }
+    fn window_exists(hwnd: u64) -> bool { t_make_win(sc, hwnd).is_some() }
+    fn window_info(hwnd: u64) -> Option<WindowInfo> { t_make_win(sc, hwnd) }
+    fn is_top_level_window(hwnd: u64) -> bool {
+        hwnd == T_HWND_1 || hwnd == T_HWND_2 || hwnd == T_HWND_3
+    }
+    fn top_level_windows() -> Vec<u64> { [T_HWND_1, T_HWND_2, T_HWND_3] }
+    fn message_only_windows() -> Vec<u64> { [] }
+    fn window_children(hwnd: u64) -> Vec<u64> {
+        if hwnd == T_HWND_1 { [T_HWND_CHILD] } else { [] }
+    }
+    fn window_get_ancestor(hwnd: u64, _ga_flag: u32) -> u64 {
+        if hwnd == T_HWND_CHILD { T_HWND_1 } else if is_top_level_window_mock(hwnd) { hwnd } else { 0u64 }
+    }
+    fn window_get_parent(hwnd: u64) -> u64 {
+        if hwnd == T_HWND_CHILD { T_HWND_1 } else { 0u64 }
+    }
+    fn window_get_thread_pid(hwnd: u64) -> (u32, u32) {
+        if t_make_win(sc, hwnd) is .Some(w) { (w.tid, w.pid) } else { (0u32, 0u32) }
+    }
+    fn window_rect_screen(hwnd: u64) -> Option<Rect> {
+        if hwnd == T_HWND_1 { .Some(Rect.new(10i32, 20i32, 810i32, 620i32)) }
+        else if hwnd == T_HWND_2 { .Some(Rect.new(50i32, 50i32, 450i32, 350i32)) }
+        else if hwnd == T_HWND_3 { .Some(Rect.new(0i32, 0i32, 320i32, 240i32)) }
+        else { .None }
+    }
+    fn window_client_rect(hwnd: u64) -> Option<Rect> {
+        if t_make_win(sc, hwnd) is .Some(w) { .Some(w.client) } else { .None }
+    }
+    fn window_min_pos(hwnd: u64) -> Option<Point> {
+        if hwnd == T_HWND_1 {
+            .Some(Point.new(t_rd(sc, T_SC_W1_MIN_X).to_u32().cast_signed(), t_rd(sc, T_SC_W1_MIN_Y).to_u32().cast_signed()))
+        } else {
+            .None
+        }
+    }
+    fn window_get_prop_w(hwnd: u64, _name_va: u64) -> u64 {
+        if hwnd == T_HWND_1 { t_rd(sc, T_SC_HAS_PROP_VAL) } else { 0u64 }
+    }
+    fn window_set_internal_text(_hwnd: u64, units: [u16]) { t_wr(sc, T_SC_LAST_SET_TEXT, units.len()) }
+    fn window_get_class_long_ptr_w(hwnd: u64, index: i32) -> u64 {
+        if hwnd == T_HWND_1 && index == -14i32 { 0x5555u64 } else { 0u64 }
+    }
+    fn window_from_point(_pt: Point) -> u64 { T_HWND_1 }
+    fn window_screen_to_client(_hwnd: u64, pt: Point) -> Point { pt }
+    fn window_effective_child_enabled(_hwnd: u64) -> bool { true }
+    fn window_get_shell() -> u64 { t_rd(sc, T_SC_SHELL_HWND) }
+    fn window_set_filter_disabled(disabled: bool) { t_wr(sc, T_SC_FILTER_OFF, if disabled { 1u64 } else { 0u64 }) }
+    fn window_set_uiaccess_zorder(enabled: bool) { t_wr(sc, T_SC_UIACCESS, if enabled { 1u64 } else { 0u64 }) }
+    fn window_ghost_from_hung(hwnd: u64) -> u64 { if hwnd == T_HWND_2 { 0x1999u64 } else { 0u64 } }
+    fn window_get_dc(hwnd: u64) -> u64 { if hwnd == 0u64 || hwnd == T_HWND_1 { T_HDC_1 } else { 0u64 } }
+    fn window_release_dc(_hwnd: u64, _hdc: u64) -> i32 { 1i32 }
+    fn job_allows_session_handle(_hwnd: u64) -> bool { true }
+    fn on_interactive_station() -> bool { t_rd(sc, T_SC_INTERACTIVE) != 0u64 }
+    fn on_input_desktop() -> bool { t_rd(sc, T_SC_INTERACTIVE) != 0u64 }
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { true }
+    fn get_thread_desktop(_tid: u32) -> u64 { 0xDE50u64 }
+    fn on_default_desktop(_hwnd: u64) -> bool { true }
+    fn queue_exists_with_owner(tid: u32) -> bool { tid == 101u32 || tid == 102u32 }
+    fn set_wait_for_queue_attach(enabled: bool) -> bool {
+        let prev = t_rd(sc, T_SC_WAIT_ATTACH) != 0u64
+        t_wr(sc, T_SC_WAIT_ATTACH, if enabled { 1u64 } else { 0u64 })
+        prev
+    }
+    fn wake_queue(_tid: u32) { let _ = t_inc(sc, T_SC_WAKE_CNT) }
+
+    fn send_message(_hwnd: u64, msg: u32, _wp: u64, _lp: i64) -> i64 {
+        let _ = t_inc(sc, T_SC_SEND_CNT)
+        if msg == 0x0133u32 { T_HBRUSH_1.cast_signed() } else { 0i64 }
+    }
+    fn send_message_timeout_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _flags: u32, _timeout_ms: u32) -> i64 {
+        let _ = t_inc(sc, T_SC_SEND_CNT)
+        1i64
+    }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i32 {
+        let _ = t_inc(sc, T_SC_POST_CNT)
+        1i32
+    }
+    fn get_message_pos() -> u32 { 0x0020_0010u32 }
+    fn get_async_key_state(_vk: i32) -> i16 { 0i16 }
+    fn get_foreground_window() -> u64 { t_rd(sc, T_SC_FG_HWND) }
+    fn get_active_window() -> u64 { t_rd(sc, T_SC_ACTIVE_HWND) }
+    fn get_focus_window() -> u64 { t_rd(sc, T_SC_ACTIVE_HWND) }
+    fn get_capture_window() -> u64 { 0u64 }
+    fn set_active_window(hwnd: u64, _mouse: bool) {
+        t_wr(sc, T_SC_FG_HWND, hwnd)
+        t_wr(sc, T_SC_ACTIVE_HWND, hwnd)
+    }
+    fn set_focus_window(_hwnd: u64) {}
+    fn zap_active_and_focus() {
+        t_wr(sc, T_SC_FG_HWND, 0u64)
+        t_wr(sc, T_SC_ACTIVE_HWND, 0u64)
+    }
+    fn clip_cursor_clear() {}
+    fn cursor_update_state() {}
+    fn get_menu_index(menu: u64, submenu: u64) -> u32 {
+        if menu == t_menu_1() && submenu == t_menu_2() { 2u32 } else { 0xFFFF_FFFFu32 }
+    }
+    fn get_current_input_message_source(out_va: u64) -> i32 {
+        if !wr_u32(out_va, 2u32) || !wr_u32(out_va + 4u64, 1u32) { return WIN_FALSE }
+        WIN_TRUE
+    }
+    fn get_gesture_extra_args(handle: u64) -> GestureExtraResult {
+        if handle == 0x777u64 { .Found { info_extra: 4u32, extra: [1u8, 2u8, 3u8, 4u8] } }
+        else { .Err { win32_code: ERR_INVALID_HANDLE } }
+    }
+    fn get_pointer_devices() -> Vec<HostPointerDevice> {
+        let raw = Vec.zeroed_u8(1080u64)
+        put_le_u64(mut raw.view_of_mut(), 8u64, T_HDEV_PEN)
+        put_le_u32(mut raw.view_of_mut(), 16u64, 2u32)
+        put_le_u32(mut raw.view_of_mut(), 20u64, 2u32)
+        [HostPointerDevice { handle: T_HDEV_PEN, orientation: 1u32, kind: 2u32, first_cursor: 7u32, raw_1080: move raw }]
+    }
+    fn get_pointer_info(pointer_id: u32) -> Option<HostPointerInfo> {
+        if pointer_id == 5u32 { .Some(HostPointerInfo { kind: 3u32, source: T_HDEV_PEN, history: 2u32 }) }
+        else { .None }
+    }
+    fn get_pointer_device_rects(device: u64) -> Option<(Rect, Rect)> {
+        if device == T_HDEV_PEN { .Some((Rect.new(0i32, 0i32, 1000i32, 600i32), Rect.new(0i32, 0i32, 1920i32, 1080i32))) }
+        else { .None }
+    }
+    fn discard_pointer_frame(pointer_id: u32) -> i32 { if pointer_id == 5u32 { WIN_TRUE } else { WIN_FALSE } }
+    fn is_touch_or_pen_source(handle: u64) -> bool { handle == T_HDEV_PEN }
+    fn resolve_raw_input_device_exists(_handle: u64) -> bool { false }
+    fn external_mouse_present() -> bool { t_rd(sc, T_SC_EXT_MOUSE) != 0u64 }
+    fn hid_devices() -> Vec<HostHidDevice> { [] }
+    fn inject_mouse(_dx: i32, _dy: i32, _data: u32, _flags: u32, _time: u32, _extra: u64) -> bool {
+        let _ = t_inc(sc, T_SC_INJ_MOUSE)
+        true
+    }
+    fn inject_keyboard(_vk: u16, _scan: u16, _flags: u32, _time: u32, _extra: u64) -> bool {
+        let _ = t_inc(sc, T_SC_INJ_KBD)
+        true
+    }
+    fn inject_touchpad_wheel(data: u32, horizontal: bool) -> bool {
+        let _ = t_inc(sc, T_SC_INJ_WHEEL)
+        t_wr(sc, T_SC_LAST_WHEEL_DATA, data.to_u64())
+        t_wr(sc, T_SC_LAST_WHEEL_HORIZ, if horizontal { 1u64 } else { 0u64 })
+        true
+    }
+    fn registered_touchpad_window(hwnd: u64) -> Option<WindowInfo> {
+        if hwnd == T_HWND_1 && t_rd(sc, T_SC_DL_TOK) != 0u64 { t_make_win(sc, T_HWND_1) } else { .None }
+    }
+    fn is_touchpad_reg_live(token: u64) -> bool {
+        token != 0u64 && token == t_rd(sc, T_SC_DL_TOK) && t_rd(sc, T_SC_PTP_REG_LIVE) != 0u64
+    }
+    fn next_pointer_frame_id() -> u32 { (t_inc(sc, T_SC_FRAME_SEQ) & 0xFFFF_FFFFu64).to_u32() }
+    fn himetric(val: i64, dpi: u32) -> i32 {
+        let d = if dpi == 0u32 { 96i32 } else { dpi.cast_signed() }
+        mul_div_round(clamp_i64(val, -2147483648i64, 2147483647i64).to_i32(), 2540i32, d)
+    }
+    fn lookup_current_downlevel(pointer_id: u32) -> DownlevelFrameLookup {
+        let mode = t_rd(sc, T_SC_DL_MODE)
+        if pointer_id == 9u32 && mode == 1u64 {
+            .Touchpad { source: T_HDEV_PTP, source_gen: 1u64, reg_token: t_rd(sc, T_SC_DL_TOK) }
+        } else if mode == 2u64 {
+            .WrongKind
+        } else if mode == 3u64 {
+            .Denied
+        } else {
+            .NoFrame
+        }
+    }
+    fn publish_touchpad_frame(
+        _target_hwnd: u64, _reg_token: u64, _device_id: u64, _device_gen: u64,
+        _frame_id: u32, _now_ms: u32, _keys_state: u32, _start_qpc: u64,
+        _samples: [TouchpadContactSample],
+    ) -> bool {
+        let _ = t_inc(sc, T_SC_PUB_PTP)
+        true
+    }
+
+    fn cursor_raw_state() -> RawCursorState { RawCursorState {} }
+    fn cursor_pos() -> Point {
+        Point.new(t_rd(sc, T_SC_CURSOR_X).to_u32().cast_signed(), t_rd(sc, T_SC_CURSOR_Y).to_u32().cast_signed())
+    }
+    fn cursor_is_suppressed() -> bool { false }
+    fn cursor_effective(raw: u64, _visible: bool) -> u64 { raw }
+    fn cursor_duplication() -> Option<DuplicationCursor> { .None }
+    fn cursor_icon_frame(_handle: u64) -> Option<IconFrameData> { .None }
+    fn cursor_is_valid(handle: u64) -> bool { handle == T_HCUR_1 }
+    fn cursor_dimensions(handle: u64) -> Option<(u32, u32)> {
+        if handle == T_HCUR_1 { .Some((16u32, 16u32)) } else { .None }
+    }
+    fn cursor_get_icon_info(_handle: u64) -> Option<HostIconInfo> { .None }
+    fn icons_reserve(_is_icon: bool) -> u64 { T_HCUR_1 }
+    fn icons_step(_handle: u64, _step: u32) -> u64 { 0u64 }
+    fn icons_is_animation_frame(_handle: u64) -> bool { false }
+    fn icons_install(
+        _hcur: u64, _has_mod: bool, _mod_units: [u16], _res_is_int: bool, _res_int: u16,
+        _res_units: [u16], _flags: u32, _steps: u32, _frames: [CursorInstallFrame],
+        _delay: u32, _sequence: [u32], _rates: [u32], _resource_key: u64,
+        _is_icon: bool, _is_acon_frame: bool,
+    ) -> Result<(), u32> {
+        let _ = t_inc(sc, T_SC_ICONS_OK)
+        .Ok(())
+    }
+
+    fn system_dpi() -> u32 { (t_rd(sc, T_SC_DPI_SYS) & 0xFFFF_FFFFu64).to_u32() }
+    fn get_dpi_for_system() -> u32 { (t_rd(sc, T_SC_DPI_SYS) & 0xFFFF_FFFFu64).to_u32() }
+    fn get_system_dpi_for_process() -> u32 { (t_rd(sc, T_SC_DPI_SYS) & 0xFFFF_FFFFu64).to_u32() }
+    fn get_dpi_for_window(hwnd: u64) -> u32 { if hwnd == T_HWND_1 { 144u32 } else { 96u32 } }
+    fn get_window_dpi_awareness(_hwnd: u64) -> i32 { 2i32 }
+    fn get_process_dpi_awareness() -> i32 { 2i32 }
+    fn get_system_metrics(sm: i32) -> i32 {
+        match sm {
+            57i32 => 160i32
+            58i32 => 28i32
+            _ => 16i32
+        }
+    }
+    fn get_system_metrics_for_dpi(_sm: i32, dpi: u32) -> i32 { mul_div_round(16i32, dpi.cast_signed(), 96i32) }
+    fn nc_caption_height_96() -> i32 { 23i32 }
+    fn get_sys_color(idx: i32) -> u32 { 0x0011_2200u32 + idx.cast_unsigned() }
+    fn get_sys_color_brush(idx: i32) -> u64 { 0x4100u64 + idx.cast_unsigned().to_u64() }
+    fn virtual_screen() -> Rect { Rect.new(0i32, 0i32, 1920i32, 1080i32) }
+    fn ccd_adapter_luid() -> u64 { 0x0000_0000_0001_0002u64 }
+    fn display_monitors() -> Vec<DisplayMonitor> {
+        [DisplayMonitor { id: 0u64, primary: true, dpi: 144u32, bounds: Rect.new(0i32, 0i32, 1920i32, 1080i32), work: Rect.new(0i32, 0i32, 1920i32, 1040i32) }]
+    }
+    fn hmonitor_for_id(id: u64) -> u64 { if id == 0u64 { T_HMON_1 } else { 0u64 } }
+    fn monitor_from_point(_pt: Point, _flags: u32) -> u64 { T_HMON_1 }
+    fn monitor_from_window(hwnd: u64, _flags: u32) -> u64 { if hwnd == T_HWND_1 { T_HMON_1 } else { 0u64 } }
+    fn monitor_info(hmon: u64) -> Option<DisplayMonitor> {
+        if hmon == T_HMON_1 {
+            .Some(DisplayMonitor { id: 0u64, primary: true, dpi: 144u32, bounds: Rect.new(0i32, 0i32, 1920i32, 1080i32), work: Rect.new(0i32, 0i32, 1920i32, 1040i32) })
+        } else {
+            .None
+        }
+    }
+    fn monitor_dpi(hmon: u64) -> Option<u32> { if hmon == T_HMON_1 { .Some(144u32) } else { .None } }
+    fn primary_monitor() -> DisplayMonitor {
+        DisplayMonitor { id: 0u64, primary: true, dpi: 144u32, bounds: Rect.new(0i32, 0i32, 1920i32, 1080i32), work: Rect.new(0i32, 0i32, 1920i32, 1040i32) }
+    }
+    fn work_area_for_window(_hwnd: u64) -> Rect { Rect.new(0i32, 0i32, 1920i32, 1040i32) }
+    fn get_display_auto_rotation_prefs() -> Option<u32> { .Some(3u32) }
+
+    fn gdi_set_font_xform_bits(hdc: u64, _dwx: u32, _dwy: u32) -> i32 {
+        if hdc == T_HDC_1 && t_rd(sc, T_SC_FONT_XFORM_OK) != 0u64 { WIN_TRUE } else { WIN_FALSE }
+    }
+    fn gdi_get_object_type(h: u64) -> u32 {
+        if h == T_HBRUSH_1 { 2u32 } else if h == T_HDC_1 { 3u32 } else { 0u32 }
+    }
+    fn gdi_bitmap_info(hbm: u64) -> Option<(i32, i32, u16)> {
+        if hbm == T_HBM_MASK { .Some((16i32, 16i32, 1u16)) }
+        else if hbm == T_HBM_COLOR { .Some((16i32, 16i32, 32u16)) }
+        else { .None }
+    }
+    fn gdi_get_bitmap_bits(_hbm: u64, len: u64) -> Option<Vec<u8>> { .Some(Vec.zeroed_u8(len)) }
+    fn gdi_create_bitmap(_w: i32, _h: i32, _planes: u32, _bpp: u32, _bits: [u8]) -> u64 { 0x6099u64 }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0x3002u64 }
+    fn gdi_delete_dc(_hdc: u64) -> i32 { 1i32 }
+    fn gdi_delete_object(_h: u64) -> i32 { 1i32 }
+    fn gdi_select_object(_hdc: u64, h: u64) -> u64 { if h != 0u64 { 0x6010u64 } else { 0u64 } }
+    fn gdi_get_stock_object(_idx: i32) -> u64 { if t_rd(sc, T_SC_TEXT_OK) != 0u64 { 0x6020u64 } else { 0u64 } }
+    fn gdi_check_text_metrics(_hdc: u64) -> bool { t_rd(sc, T_SC_TEXT_OK) != 0u64 }
+    fn gdi_create_dib_section(_hdc: u64, _bmi_va: u64, out_bits_va: u64) -> u64 {
+        let _ = wr_u64(out_bits_va, sc + T_DIB_OFF)
+        T_HBM_DIB
+    }
+    fn gdi_bit_blt(_dst: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32) -> i32 { 1i32 }
+    fn gdi_set_text_color(_hdc: u64, _color: u32) -> u32 { 0u32 }
+    fn gdi_set_bk_color(_hdc: u64, _color: u32) -> u32 { 0u32 }
+    fn gdi_get_clip_box(_hdc: u64) -> Option<(i32, Rect)> { .Some((2i32, Rect.new(0i32, 0i32, 800i32, 600i32))) }
+    fn gdi_set_brush_org_ex(_hdc: u64, _x: i32, _y: i32) -> Option<Point> { .Some(Point.new(0i32, 0i32)) }
+    fn gdi_fill_rect(_hdc: u64, _r: Rect, _brush: u64) -> i32 {
+        let _ = t_inc(sc, T_SC_FILL_CNT)
+        1i32
+    }
+    fn gdi_registered_fonts() -> Vec<RegisteredFontInfo> {
+        let n = t_rd(sc, T_SC_FONT_CNT)
+        let out = Vec.new<RegisteredFontInfo>()
+        if n >= 1u64 { out.push(RegisteredFontInfo { is_memory: false, path: "C:\\Windows\\Fonts\\arial.ttf" }) }
+        if n >= 2u64 { out.push(RegisteredFontInfo { is_memory: false, path: "C:\\Windows\\Fonts\\ARIAL.TTF" }) }
+        out.push(RegisteredFontInfo { is_memory: true, path: "mem" })
+        move out
+    }
+    fn gdi_add_initial_fonts() -> bool { t_rd(sc, T_SC_TEXT_OK) != 0u64 }
+    fn gdi_discover_session_font(_spec: str) -> bool { true }
+    fn dxva2_get_physical_monitor(hmon: u64) -> Result<u64, u32> {
+        if hmon == T_HMON_1 { .Ok(0xD001u64) } else { .Err(ERR_INVALID_HANDLE) }
+    }
+    fn dxva2_destroy_physical_monitor(_hpm: u64) {}
+
+    fn dwm_composition_enabled() -> bool { t_rd(sc, T_SC_DWM_ON) != 0u64 }
+    fn dwm_get_window_attribute_u32(_hwnd: u64, attr: u32) -> Result<u32, u32> {
+        if attr == 1u32 { .Ok(1u32) } else if attr == 14u32 { .Ok(0u32) } else { .Err(E_FAIL_U32) }
+    }
+    fn dwm_get_accent(hwnd: u64) -> Option<[u32; 4]> {
+        if hwnd == T_HWND_1 { .Some([3u32, 0u32, 0x8011_2233u32, 0u32]) } else { .None }
+    }
+    fn dwm_video_overlay_active(hwnd: u64) -> bool { hwnd == T_HWND_1 }
+    fn dwm_source_on_live_monitor(_src: Rect) -> bool { true }
+    fn dwm_valid_thumb_region(_dst: Rect) -> bool { true }
+    fn dwm_remove_desktop_thumbnail(_hwnd: u64) -> Result<(), DesktopThumbError> {
+        let _ = t_inc(sc, T_SC_THUMB_REM)
+        .Ok(())
+    }
+    fn dwm_publish_desktop_thumbnail(_hwnd: u64, _dst: Rect, _src: Rect, _opacity: u8) -> Result<(), DesktopThumbError> {
+        let _ = t_inc(sc, T_SC_THUMB_PUB)
+        .Ok(())
+    }
+    fn mag_set_desktop_color(_matrix_25: [f32; 25]) { let _ = t_inc(sc, T_SC_COLOR_XF) }
+    fn mag_desktop_color_matrix_5x4() -> Option<[f32; 20]> { .None }
+    fn software_cursor_enabled() -> bool { false }
+    fn compose_desktop_overlays_bgra(_x: i32, _y: i32, _w: u32, _h: u32, _buf_va: u64) {}
+    fn dcomp_channel_frame_id(channel: u32, batch_id: u32) -> Option<u64> {
+        if channel == 1u32 && batch_id == 42u32 { .Some(99u64) } else { .None }
+    }
+    fn dcomp_channel_batch_id(channel: u32) -> Option<u32> {
+        if channel == 1u32 { .Some(42u32) } else { .None }
+    }
+    fn dcomp_has_channel_visual(channel: u32, visual: u32) -> bool { channel == 1u32 && visual == 7u32 }
+    fn dcomp_queue_visual_capture(_channel: u32, capture_id: u64) -> u32 {
+        t_wr(sc, T_SC_LAST_CAP_ID, capture_id)
+        STATUS_SUCCESS
+    }
+    fn sink_resolve_handle(h: u64) -> Result<u64, u32> {
+        if h == T_HSINK_1 { .Ok(77u64) } else { .Err(STATUS_INVALID_HANDLE) }
+    }
+    fn sink_release_ref(_ref_id: u64) { let _ = t_inc(sc, T_SC_SINK_REL) }
+    fn sink_screen_transform(_ref_id: u64) -> [f32; 16] {
+        [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            10.0f32, 20.0f32, 0.0f32, 1.0f32,
+        ]
+    }
+    fn sink_create_v1() -> Result<u64, u32> { .Ok(T_HSINK_1) }
+
+    fn iam_notify_cleanup_filters() {}
+    fn iam_notify_clear_fallback() {}
+    fn iam_notify_cleanup_empty_groups() {}
+    fn iam_notify_window_destroyed(_hwnd: u64) {}
+    fn iam_notify_set_grouping(enabled: bool) { t_wr(sc, T_SC_GROUPING, if enabled { 1u64 } else { 0u64 }) }
+
+    fn open_process(_desired_access: u32, pid: u32) -> u64 { if pid == 1000u32 { 0xE001u64 } else { 0u64 } }
+    fn inspect_process_handle(h: u64, _required_access: u32) -> ProcessHandleStatus {
+        if h == CURRENT_PROCESS_HANDLE { .CurrentSelf }
+        else if h == 0xE001u64 { .SelfGranted }
+        else { .Invalid }
+    }
+    fn check_token_not_app_container() -> Result<(), u32> { .Ok(()) }
+    fn open_existing_file_read(_wide_z_va: u64) -> u64 { 0xF001u64 }
+    fn close_handle(_h: u64) {}
+    fn resolve_event_handle(h: u64, _required_access: u32) -> Result<u64, u32> {
+        if h == T_HEV_CAP { .Ok(900u64) } else { .Err(STATUS_INVALID_HANDLE) }
+    }
+    fn event_create(_manual_reset: bool, _initial_state: bool) -> Option<u64> {
+        if t_rd(sc, T_SC_FAIL_EV) != 0u64 { return .None }
+        let id = t_inc(sc, T_SC_EV_SEQ)
+        .Some(id)
+    }
+    fn event_set(event_id: u64) {
+        let _ = t_inc(sc, T_SC_EV_SET)
+        t_wr(sc, T_SC_LAST_EV_ID, event_id)
+    }
+    fn event_reset(_event_id: u64) { let _ = t_inc(sc, T_SC_EV_RESET) }
+    fn event_release(_event_id: u64) { let _ = t_inc(sc, T_SC_EV_REL) }
+    fn event_dup_handle(event_id: u64) -> Option<u64> { .Some(T_HEV_DUP_BASE + event_id) }
+    fn resolve_section_handle(h: u64) -> Result<(u64, u64), u32> {
+        if h == T_HSEC_CAP { .Ok((901u64, t_rd(sc, T_SC_SEC_CAP))) } else { .Err(STATUS_INVALID_HANDLE) }
+    }
+    fn section_write(_section_ref: u64, data: [u8]) -> bool {
+        if data.len() > t_rd(sc, T_SC_SEC_CAP) { return false }
+        let _ = wr_bytes(sc + T_SEC_OFF, data)
+        t_wr(sc, T_SC_SEC_WRITTEN, data.len())
+        true
+    }
+    fn section_release(_section_ref: u64) { let _ = t_inc(sc, T_SC_SEC_REL) }
+    fn handle_alloc_flip(entry_id: u64, _is_consumer: bool) -> Option<u64> { .Some(T_HFLIP_BASE + entry_id) }
+    fn handle_alloc_flip_token(token_id: u64) -> Option<u64> { .Some(T_HTOK_BASE + token_id) }
+    fn handle_get_flip_entry(h: u64) -> Option<u64> {
+        if h > T_HFLIP_BASE && h < T_HTOK_BASE {
+            let id = h - T_HFLIP_BASE
+            let mask = t_rd(sc, T_SC_CLOSED_MASK)
+            if id < 64u64 && ((mask >> id) & 1u64) != 0u64 { return .None }
+            .Some(id)
+        } else {
+            .None
+        }
+    }
+    fn handle_get_flip_token(h: u64) -> Option<u64> {
+        if h > T_HTOK_BASE && h < T_HEV_DUP_BASE { .Some(h - T_HTOK_BASE) } else { .None }
+    }
+    fn handle_is_known(h: u64) -> bool {
+        (h > T_HFLIP_BASE && h < T_HEV_DUP_BASE) || h == T_HEV_CAP || h == T_HSEC_CAP || h == T_HSURF_1
+    }
+    fn kmt_resolve_object(h: u64, kind: KmtObjKind) -> Result<u64, u32> {
+        match kind {
+            .SharedSync => if h == T_HKMT_SYNC { .Ok(501u64) } else { .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+            .SharedResource => if h == T_HKMT_RES1 { .Ok(502u64) } else if h == T_HKMT_RES2 { .Ok(503u64) } else { .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+        }
+    }
+    fn kmt_release_object(_ref_id: u64) { let _ = t_inc(sc, T_SC_KMT_REL) }
+    fn kmt_check_flip_resource(ref_id: u64, adapter_luid: u64) -> u32 {
+        if (ref_id == 502u64 || ref_id == 503u64) && adapter_luid != 0xDEADu64 { STATUS_SUCCESS }
+        else { STATUS_INVALID_PARAMETER }
+    }
+    fn kmt_insert_resource_handle(ref_id: u64) -> Option<u64> { .Some(0x4_0000u64 + ref_id) }
+    fn surface_resolve(h: u64, _required_access: u32) -> Result<(u64, u64), u32> {
+        if h == T_HSURF_1 { .Ok((0xAA01u64, 601u64)) } else { .Err(STATUS_INVALID_HANDLE) }
+    }
+    fn surface_release(_ref_id: u64) { let _ = t_inc(sc, T_SC_SURF_REL) }
+    fn surface_has_active_binding(_luid: u64) -> bool { false }
+    fn surface_unbind_inactive_by_id(_luid: u64) {}
+    fn global_alloc(_flags: u32, len: u64) -> u64 {
+        if len > 2000u64 { return 0u64 }
+        t_wr(sc, T_SC_GLOBAL_LEN, len)
+        T_HGLOBAL_1
+    }
+    fn global_free(_h: u64) { t_wr(sc, T_SC_GLOBAL_LEN, 0u64) }
+    fn global_lock(h: u64) -> u64 { if h == T_HGLOBAL_1 { sc + T_GLOBAL_OFF } else { 0u64 } }
+    fn global_unlock(_h: u64) {}
+    fn global_size(h: u64) -> u64 { if h == T_HGLOBAL_1 { t_rd(sc, T_SC_GLOBAL_LEN) } else { 0u64 } }
+    fn is_global_handle(h: u64) -> bool { h == T_HGLOBAL_1 }
+
+    fn reg_read_dword(_hkcu: bool, _subkey: str, name: str) -> Result<Option<u32>, u32> {
+        if t_rd(sc, T_SC_REG_ERR) != 0u64 { return .Err(ERR_ACCESS_DENIED) }
+        if name == "AAPThreshold" {
+            let v = t_rd(sc, T_SC_REG_AAP)
+            if v != 0u64 { return .Ok(.Some((v - 1u64).to_u32())) } // 1..5 encodes 0..4
+        }
+        .Ok(.None)
+    }
+    fn reg_write_dwords(_hkcu: bool, _subkey: str, _entries: [(str, u32)]) -> Result<(), u32> {
+        if t_rd(sc, T_SC_REG_ERR) != 0u64 { return .Err(ERR_ACCESS_DENIED) }
+        .Ok(())
+    }
+    fn reg_list_font_values(_hkcu: bool, _subkey: str) -> Vec<Vec<u8>> { [] }
+    fn acp_to_utf8(_bytes: [u8]) -> Option<str> { .Some("arial.ttf") }
+    fn com_vtable_method(_obj_va: u64, _slot: u64) -> Result<u64, u32> { .Err(E_FAIL_U32) }
+    fn call_guest3(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64) -> u64 { E_FAIL_U32.to_u64() }
+    fn spi_touchpad_w(_action: u32, _uparam: u32, _pv_va: u64, _winini: u32) -> i32 {
+        let _ = t_inc(sc, T_SC_SPI_CALLS)
+        WIN_TRUE
+    }
+}
+
+priv fn is_top_level_window_mock(hwnd: u64) -> bool {
+    hwnd == T_HWND_1 || hwnd == T_HWND_2 || hwnd == T_HWND_3
+}
+
+priv fn t_menu_1() -> u64 { 0x5101u64 }
+priv fn t_menu_2() -> u64 { 0x5102u64 }
+
+// ---------------------------------------------------------------------------
+// 1. Contract, catalog, registration, overlap preservation & destroy
+// ---------------------------------------------------------------------------
+
+test "win32u_e contract catalog registration and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_5400_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 95u64
+        assert FIXED_ORDINAL_COUNT == 0u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert FORWARD_EXPORT_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + (95u64 * 16u64)
+        assert BAND_END == DISPATCH_BASE + 0x0100_0000u64
+
+        for i in 1u64..EXPORT_COUNT {
+            assert EXPORT_NAMES[i - 1u64] < EXPORT_NAMES[i]
+        }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+        // Pre-seed one 0-hop FnPtr (must stay), one DataPtr (must stay), one WineStub (must upgrade).
+        let keep_fn_va = 0xFFFF_1000_0000_1234u64
+        let keep_data_va = 0xFFFF_1000_0000_5678u64
+        reg.register_export(WIN32U_DLL, .Name("NtFlipObjectCreate"), .FnPtr(keep_fn_va))
+        reg.register_export(WIN32U_DLL, .Name("NtUserGetCIMSSM"), .DataPtr(keep_data_va))
+        reg.register_export(
+            WIN32U_DLL,
+            .Name("NtUserGetGestureExtArgs"),
+            .WineStub { module: WIN32U_DLL, key: .Name("NtUserGetGestureExtArgs"), syscall: true },
+        )
+
+        let written = register_exports(mut reg)
+        assert written == 93u64
+        assert register_exports(mut reg) == 0u64
+
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            assert ordinal_for_id(id).is_none()
+            let .Some(nm) = export_name_by_id(id) else {
+                assert false
+                return
+            }
+            assert export_id_by_name(nm) == .Some(id)
+            let .Some(tok) = export_token(id) else {
+                assert false
+                return
+            }
+            assert is_dispatch_va(tok)
+            assert !is_dispatch_va(tok + 1u64)
+            assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+            let .Ok(res) = try reg.resolve_detailed(WIN32U_DLL, .Name(nm.clone())) else {
+                assert false
+                return
+            }
+            if nm == "NtFlipObjectCreate" {
+                assert res.target == .FnPtr(keep_fn_va)
+            } else if nm == "NtUserGetCIMSSM" {
+                assert res.target == .DataPtr(keep_data_va)
+            } else {
+                assert res.target == .FnPtr(tok)
+            }
+        }
+        assert export_name_by_id(95u32).is_none()
+        assert export_id_by_name("NtDoesNotExist").is_none()
+        assert export_token(95u32).is_none()
+        assert !is_dispatch_va(DISPATCH_END)
+
+        let st = Win32uEState.new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        // Fail-closed smoke check across all 95 exports with zero args under Unavailable.
+        for i in 0u64..EXPORT_COUNT {
+            assert dispatch_by_id(mut st, i.to_u32(), Win64Args {}).is_some()
+        }
+        assert dispatch_by_id(mut st, 95u32, Win64Args {}).is_none()
+        assert dispatch_by_name(mut st, "NtDoesNotExist", Win64Args {}).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_by_id(mut st, 0u32, Win64Args {}).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_token(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_by_name(mut st, "NtFlipObjectCreate", Win64Args {}).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Activation objects, IAM, policy, ink, frame68, surf74, desktop, wait, container
+// ---------------------------------------------------------------------------
+
+test "win32u_e activation objects iam policy and ink lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
+            assert false
+            return
+        }
+        defer { let _ = (try th.destroy()).is_ok() }
+        let .Ok(sc) = try th.alloc(win32_rt_base.HEAP_ZERO_MEMORY, T_SCRATCH_SZ) else {
+            assert false
+            return
+        }
+        t_init_sc(sc)
+        let w = sc + T_WORK_OFF
+        let st = Win32uEState.new()
+        provide { MockHost(sc) } {
+            defer { st.destroy_with_host() }
+            // Activation objects: create, query, configure foreground, redirect, destroy.
+            let _ = wr_u64(w, 0x1122_3344_5566_7788u64)
+            let _ = wr_u64(w + 8u64, 0x99AAu64)
+            assert t_call(mut st, "NtUserCreateActivationObject", T_HWND_1, w, w + 16u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserCreateActivationObject", T_HWND_2, w + 8u64, w + 24u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserQueryActivationObject", w + 16u64, w + 32u64, 0u64, 0u64) == 1u64
+            assert rd_u64(w + 32u64) == .Some(0x1122_3344_5566_7788u64)
+            assert rd_u32(w + 40u64) == .Some(1u32)
+            assert rd_u32(w + 44u64) == .Some(1u32)
+            // Configure AO 1 foreground (AOSCR_INPUT=1 denied; AOSCR_SYSTEM=0 allowed).
+            let _ = wr_u64(w + 64u64, 0x5u64)
+            assert t_call_s(mut st, "NtUserConfigureActivationObject", w + 16u64, 1u64, 0u64, 0x5u64, w + 64u64) == 0u64
+            assert t_call_s(mut st, "NtUserConfigureActivationObject", w + 16u64, 0u64, 0u64, 0x5u64, w + 64u64) == 1u64
+            assert t_call(mut st, "NtUserQueryActivationObject", w + 16u64, w + 32u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 40u64) == .Some(0x5u32)
+            assert t_rd(sc, T_SC_FG_HWND) == T_HWND_1
+            // Redirect AO 1 -> AO 2.
+            assert t_call(mut st, "NtUserSetForegroundRedirectionForActivationObject", w + 16u64, w + 24u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserQueryActivationObject", w + 24u64, w + 32u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 40u64) == .Some(0x5u32)
+            // Destroy AO 2 & retire AO 1 via window destruction.
+            assert t_call(mut st, "NtUserDestroyActivationObject", w + 24u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserQueryActivationObject", w + 24u64, w + 32u64, 0u64, 0u64) == 0u64
+            on_window_destroyed(mut st, T_HWND_1)
+            assert t_call(mut st, "NtUserQueryActivationObject", w + 16u64, w + 32u64, 0u64, 0u64) == 0u64
+
+            // IAM: fail-closed when random unavailable.
+            let .Some(sh) = t_make_win(sc, T_HWND_1) else { return }
+            t_wr(sc, T_SC_SHELL_HWND, T_HWND_1)
+            t_wr(sc, T_SC_FAIL_RAND, 1u64)
+            iam_on_shell_window_set(mut st, sh)
+            assert iam_desktop_gen(st) == 0u64
+            assert t_call(mut st, "NtUserAcquireIAMKey", w + 104u64, 0u64, 0u64, 0u64) == 0u64
+            t_wr(sc, T_SC_FAIL_RAND, 0u64)
+            iam_on_shell_window_set(mut st, sh)
+            assert iam_desktop_gen(st) == 1u64
+            assert !has_iam_owner(st)
+            // Misaligned key_out preserves single-use key; aligned consumes it.
+            assert t_call(mut st, "NtUserAcquireIAMKey", w + 101u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtUserAcquireIAMKey", w + 104u64, 0u64, 0u64, 0u64) == 1u64
+            let .Some(key) = rd_u64(w + 104u64) else { return }
+            assert key == 0xCAFE_BABE_1234_5678u64
+            assert t_call(mut st, "NtUserAcquireIAMKey", w + 104u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtUserEnableIAMAccess", w + 104u64, 1u64, 0u64, 0u64) == 1u64
+            assert has_iam_owner(st)
+            assert iam_is_granted(st, 101u32)
+            assert t_call(mut st, "NtUserRegisterWindowArrangementCallout", T_HWND_1, 1u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtUserRegisterWindowArrangementCallout", T_HWND_MSG, 1u64, 0u64, 0u64) == 1u64
+            assert iam_has_callout(st)
+            assert t_call(mut st, "NtUserEnableShellWindowManagementBehavior", 0xC8u64, 0xC0u64, 0u64, 0u64) == 1u64
+            assert iam_grouping_active(st)
+            assert t_rd(sc, T_SC_GROUPING) == 1u64
+            // Policy: per-window SWM behavior.
+            assert t_call(mut st, "NtUserEnableWindowShellWindowManagementBehavior", T_HWND_2, 0x6u64, 0x2u64, 0u64) == 1u64
+            assert delegate_move_size_to_shell(st, T_HWND_2, 0u64)
+            assert !delegate_move_size_to_shell(st, T_HWND_2, 1u64)
+
+            // Ink feedback: pen frame + hide/stop cursor.
+            let c = VisualContact { pointer_id: 5u32, source: T_HDEV_PEN, kind: 3u32, target: T_HWND_1, flags: 2u32 }
+            ink_on_pointer_frame(mut st, [c])
+            let _ = wr_u32(w + 120u64, 5u32)
+            assert t_call(mut st, "NtUserProcessInkFeedbackCommand", 3u64, w + 120u64, 4u64, 0u64) == 1u64
+            assert is_pen_cursor_force_hidden(st)
+            assert t_call(mut st, "NtUserProcessInkFeedbackCommand", 4u64, w + 120u64, 4u64, 0u64) == 1u64
+            assert !is_pen_cursor_force_hidden(st)
+            assert t_call(mut st, "NtUserProcessInkFeedbackCommand", 3u64, w + 120u64, 0u64, 0u64) == 0u64
+        }
+    }
+}
+
+test "win32u_e misc small dpi gdi text capture and cursor" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
+            assert false
+            return
+        }
+        defer { let _ = (try th.destroy()).is_ok() }
+        let .Ok(sc) = try th.alloc(win32_rt_base.HEAP_ZERO_MEMORY, T_SCRATCH_SZ) else {
+            assert false
+            return
+        }
+        t_init_sc(sc)
+        let w = sc + T_WORK_OFF
+        let st = Win32uEState.new()
+        provide { MockHost(sc) } {
+            defer { st.destroy_with_host() }
+            // gdi_more & wait152.
+            assert t_call(mut st, "NtGdiSetFontXform", T_HDC_1, 0x3F80_0000u64, 0x3F80_0000u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserSetWaitForQueueAttach", 1u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtUserSetWaitForQueueAttach", 0u64, 0u64, 0u64, 0u64) == 1u64
+
+            // frame68 BatchHistory + syscall.
+            let bh = BatchHistory.new()
+            assert !bh.has_pending()
+            bh.enqueue()
+            assert bh.has_pending()
+            bh.confirm(10u32, 777u64)
+            assert bh.lookup(10u32) == 777u64
+            assert bh.confirmed(10u32) == .Some(777u64)
+            assert t_call(mut st, "NtDCompositionGetFrameIdFromBatchId", 1u64, 42u64, w, 0u64) == 0u64
+            assert rd_u64(w) == .Some(99u64)
+
+            // surf74.
+            assert t_call(mut st, "NtValidateCompositionSurfaceHandle", T_HSURF_1, w + 8u64, 0u64, 0u64) == 0u64
+            assert rd_u64(w + 8u64) == .Some(0xAA01u64)
+            surf_notify_frame(mut st, 0xAA01u64)
+            t_wr(sc, T_SC_TICK, 5050u64)
+            surf_notify_frame(mut st, 0xAA01u64)
+            t_wr(sc, T_SC_TICK, 5100u64)
+            assert t_call(mut st, "NtQueryCompositionSurfaceFrameRate", T_HSURF_1, w + 16u64, 0u64, 0u64) == 0u64
+            assert (rd_u32(w + 16u64) ?? 0u32) > 0u32
+            surf_forget_rate(mut st, 0xAA01u64)
+
+            // desktop298.
+            let _ = wr_u32(w + 32u64, 0u32)
+            let _ = wr_u32(w + 36u64, 0u32)
+            let _ = wr_u32(w + 40u64, 100u32)
+            let _ = wr_u32(w + 44u64, 100u32)
+            let _ = wr_u64(w + 64u64, 0u64)
+            assert t_call_s(mut st, "NtUserUpdateDefaultDesktopThumbnail", T_HWND_1, w + 32u64, w + 32u64, 255u64, w + 64u64) == 1u64
+            assert t_rd(sc, T_SC_THUMB_PUB) == 1u64
+            let _ = wr_u64(w + 64u64, 0x0020_0000u64)
+            assert t_call_s(mut st, "NtUserUpdateDefaultDesktopThumbnail", T_HWND_1, w + 32u64, w + 32u64, 0u64, w + 64u64) == 1u64
+            assert t_rd(sc, T_SC_THUMB_REM) == 1u64
+
+            // container453 (requires live shell window).
+            t_wr(sc, T_SC_SHELL_HWND, T_HWND_1)
+            assert t_call(mut st, "NtUserRegisterShellPTPListener", T_HWND_1, 1u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserRegisterShellPTPListener", T_HWND_1, 1u64, 0u64, 0u64) == 0u64
+            assert resolve_shell_ptp_target(st, 3u64).is_some()
+            assert resolve_shell_ptp_target(st, 2u64).is_none()
+            assert t_call(mut st, "NtUserRegisterShellPTPListener", T_HWND_1, 0u64, 0u64, 0u64) == 1u64
+            assert resolve_shell_ptp_target(st, 3u64).is_none()
+
+            // dpi63, gdi66, text166.
+            assert t_call(mut st, "NtUserScaleSystemMetricForDPIWithoutCache", 0u64, 144u64, 0u64, 0u64) == 24u64
+            assert (t_call(mut st, "NtUserGetActiveProcessesDpis", 0u64, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64) != 0u64
+            assert t_call(mut st, "NtGdiGetCurrentDpiInfo", T_HMON_1, w + 128u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtUserGetCurrentDpiInfoForWindow", T_HWND_1, w + 256u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtGdiGetPhysicalMonitorFromTarget", 0x0001_0002u64, 0u64, w + 384u64, 0u64) == 0u64
+            assert rd_u64(w + 384u64) == .Some(0xD001u64)
+            let _ = wr_u32(w + 400u64, 0u32)
+            let _ = wr_u32(w + 404u64, 0u32)
+            let _ = wr_u64(w + 416u64, w + 404u64)
+            assert t_call_s(mut st, "NtGdiGetProcessSessionFonts", CURRENT_PROCESS_HANDLE, 0u64, w + 400u64, 0u64, w + 416u64) == STATUS_SUCCESS.to_u64()
+            assert rd_u32(w + 400u64) == .Some(1u32)
+            assert t_call(mut st, "NtGdiWaitForTextReady", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserLW_LoadFonts", 0u64, 0u64, 0u64, 0u64) == 1u64
+
+            // cap171 & menu73.
+            assert calc_capture_bitmap_layout(4u32, 4u32, 87u32) == .Some((16u64, 64u64))
+            assert calc_capture_bitmap_layout(0u32, 4u32, 87u32).is_none()
+            let dst = Vec.zeroed_u8(4u64)
+            encode_bgra_to_format([10u8, 20u8, 30u8, 255u8], 1u64, 1u64, 28u32, 4u64, mut dst.view_of_mut())
+            assert dst[0u64] == 30u8 && dst[1u64] == 20u8 && dst[2u64] == 10u8 && dst[3u64] == 255u8
+            assert t_call(mut st, "NtUserSetDesktopColorTransform", w + 512u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_rd(sc, T_SC_COLOR_XF) == 1u64
+            let _ = wr_u64(w + 640u64, 2u64)
+            let _ = wr_u64(w + 648u64, 87u64)
+            let _ = wr_u64(w + 656u64, T_HEV_CAP)
+            let _ = wr_u64(w + 664u64, T_HSEC_CAP)
+            assert t_call_s(mut st, "NtDesktopCaptureBits", 0u64, 0u64, 0u64, 2u64, w + 640u64) == 0u64
+            assert t_rd(sc, T_SC_SEC_WRITTEN) == 16u64
+            // NtVisualCaptureBits (9 args).
+            let _ = wr_u64(w + 704u64, 2u64)
+            let _ = wr_u64(w + 712u64, 2u64)
+            let _ = wr_u64(w + 720u64, 87u64)
+            let _ = wr_u64(w + 728u64, T_HEV_CAP)
+            let _ = wr_u64(w + 736u64, T_HSEC_CAP)
+            assert t_call_s(mut st, "NtVisualCaptureBits", 1u64, 7u64, 0u64, 0u64, w + 704u64) == 0u64
+            let cid = t_rd(sc, T_SC_LAST_CAP_ID)
+            assert cid != 0u64
+            cap_complete_visual_capture(mut st, cid)
+            assert t_rd(sc, T_SC_LAST_EV_ID) == 900u64
+            // menu73 static cursor install.
+            let cd = w + 800u64
+            let _ = wr_u32(cd + 0x10u64, 1u32) // RT_CURSOR
+            let _ = wr_u64(cd + 0x20u64, T_HBM_MASK)
+            let _ = wr_u64(cd + 0x28u64, T_HBM_COLOR)
+            let _ = wr_u32(cd + 0x54u64, 16u32)
+            let _ = wr_u32(cd + 0x58u64, 16u32)
+            let _ = wr_u64(w + 1000u64, 96u64)
+            let us_mod = w + 752u64
+            let _ = wr_u64(us_mod, 0u64)
+            let _ = wr_u64(us_mod + 8u64, 0u64)
+            let us_empty = w + 768u64
+            let _ = wr_u64(us_empty, 0u64)
+            let _ = wr_u64(us_empty + 8u64, 1u64) // MAKEINTRESOURCEW(1)
+            assert t_call_s(mut st, "NtUserSetCursorIconDataEx", T_HCUR_1, us_mod, us_empty, cd, w + 1000u64) == 1u64
+            assert t_rd(sc, T_SC_ICONS_OK) == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. FlipManager endpoints, pool/content, backchannel & present pipeline
+// ---------------------------------------------------------------------------
+
+test "win32u_e flip manager endpoints backchannel and present pipeline" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
+            assert false
+            return
+        }
+        defer { let _ = (try th.destroy()).is_ok() }
+        let .Ok(sc) = try th.alloc(win32_rt_base.HEAP_ZERO_MEMORY, T_SCRATCH_SZ) else {
+            assert false
+            return
+        }
+        t_init_sc(sc)
+        let w = sc + T_WORK_OFF
+        let st = Win32uEState.new()
+        provide { MockHost(sc) } {
+            // Create, open producer & consumer.
+            assert t_call(mut st, "NtFlipObjectCreate", T_HKMT_SYNC, w, 0u64, 0u64) == 0u64
+            let .Some(h_root) = rd_u64(w) else { return }
+            assert t_call(mut st, "NtFlipObjectOpen", h_root, 1u64, w + 8u64, w + 16u64) == 0u64
+            let .Some(h_prod) = rd_u64(w + 8u64) else { return }
+            assert t_call(mut st, "NtFlipObjectOpen", h_root, 0u64, w + 24u64, w + 32u64) == 0u64
+            let .Some(h_cons) = rd_u64(w + 24u64) else { return }
+            assert t_call(mut st, "NtFlipObjectQueryEndpointConnected", h_prod, 0u64, w + 40u64, 0u64) == 0u64
+            assert rd_u32(w + 40u64) == .Some(1u32)
+            assert t_call(mut st, "NtFlipObjectQueryLostEvent", h_prod, w + 48u64, 0u64, 0u64) == 0u64
+            assert (rd_u64(w + 48u64) ?? 0u64) > T_HEV_DUP_BASE
+
+            // Pool buffer & content + enable stats.
+            let _ = wr_u64(w + 64u64, 10u64) // bid
+            let _ = wr_u64(w + 72u64, 0x100u64) // adapter luid
+            let _ = wr_u64(w + 80u64, 0u64)
+            let _ = wr_u64(w + 88u64, 0u64)
+            assert t_call_s(mut st, "NtFlipObjectAddPoolBuffer", h_prod, w + 64u64, T_HKMT_RES1, w + 72u64, w + 80u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectQueryBufferAvailableEvent", h_prod, w + 64u64, w + 96u64, 0u64) == 0u64
+            let _ = wr_u64(w + 104u64, 20u64) // cid
+            assert t_call(mut st, "NtFlipObjectAddContent", h_prod, w + 104u64, 0u64, 0u64) == 0u64
+            let _ = wr_u64(w + 112u64, 0u64)
+            assert t_call_s(mut st, "NtFlipObjectSetContent", h_prod, w + 104u64, w + 64u64, 0u64, w + 112u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectEnablePresentStatisticsType", h_prod, 0u64, 1u64, 0u64) == STATUS_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "NtFlipObjectEnablePresentStatisticsType", h_prod, 1u64, 1u64, 0u64) == 0u64
+
+            // Backchannel message FIFO (1 property item: GUID_PRESENT_STATISTICS_TYPE + kind=1u32).
+            let _ = wr_u32(w + 160u64, 1u32)
+            let item = w + 192u64
+            let _ = wr_bytes(item, GUID_PRESENT_STATISTICS_TYPE)
+            let _ = wr_u32(item + 16u64, 4u32)
+            let _ = wr_u64(item + 24u64, w + 160u64)
+            assert flip_set_max_backchannel_queue_depth(mut st, h_cons, 4u32) == STATUS_ACCESS_DENIED
+            assert flip_set_max_backchannel_queue_depth(mut st, h_prod, 4u32) == 0u32
+            assert t_call(mut st, "NtFlipObjectConsumerPostMessage", h_cons, 1u64, item, 0u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectQueryNextMessageToProducer", h_prod, w + 256u64, 0u64, 0u64) == 0u64
+            let .Some(msg_sz) = rd_u32(w + 256u64) else { return }
+            assert msg_sz == 24u32
+            assert t_call(mut st, "NtFlipObjectReadNextMessageToProducer", h_prod, msg_sz.to_u64(), w + 288u64, 0u64) == 0u64
+
+            // Present token -> mark pending -> complete -> begin/acquire/query/adjust/end.
+            let _ = wr_u64(w + 352u64, 0u64) // qpc (must be 0 for local non-DwmBound consumer)
+            let _ = wr_u64(w + 384u64, 0u64) // count
+            let _ = wr_u64(w + 392u64, 0u64) // props
+            let _ = wr_u64(w + 400u64, w + 360u64) // out token
+            let _ = wr_u64(w + 408u64, w + 368u64) // out present_id
+            assert t_call_s(mut st, "NtTokenManagerCreateFlipObjectTokenHandle", h_prod, w + 352u64, 1u64, 0u64, w + 384u64) == 0u64
+            let .Some(h_tok) = rd_u64(w + 360u64) else { return }
+            assert rd_u64(w + 368u64) == .Some(1u64)
+            assert flip_mark_pending(mut st, h_tok, 0xAA01u64) is .Err(_)
+            let .Ok(pid) = flip_mark_pending(mut st, h_tok, 0x100u64) else {
+                assert false
+                return
+            }
+            assert !flip_pending_retired(st, pid)
+            flip_pending_complete(mut st, pid)
+            assert flip_pending_retired(st, pid)
+
+            assert t_call(mut st, "NtFlipObjectConsumerBeginProcessPresent", h_cons, w + 432u64, w + 436u64, 0u64) == 0u64
+            let cbytes = rd_u32(w + 432u64) ?? 0u32
+            let pbytes = rd_u32(w + 436u64) ?? 0u32
+            assert cbytes > 0u32
+            let _ = wr_u64(w + 448u64, w + 1024u64)
+            assert t_call_s(mut st, "NtFlipObjectConsumerAcquirePresent", h_cons, cbytes.to_u64(), pbytes.to_u64(), w + 512u64, w + 448u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectConsumerQueryBufferInfo", h_cons, w + 64u64, w + 464u64, w + 472u64) == 0u64
+            assert (rd_u64(w + 472u64) ?? 0u64) == 0x4_0000u64 + 502u64
+            assert t_call(mut st, "NtFlipObjectConsumerAdjustUsageReference", h_cons, w + 64u64, 1u64, 0u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectConsumerEndProcessPresent", h_cons, 0u64, 0u64, 0u64) == 0u64
+
+            // Return token, present cancel, remove content/buffer, disconnect & cleanup.
+            assert t_call(mut st, "NtTokenManagerCreateFlipObjectReturnTokenHandle", h_cons, w + 64u64, w + 480u64, 0u64) == 0u64
+            let .Some(h_rtok) = rd_u64(w + 480u64) else { return }
+            flip_on_token_close(mut st, h_rtok - T_HTOK_BASE)
+            flip_on_token_close(mut st, h_tok - T_HTOK_BASE)
+            assert t_call(mut st, "NtFlipObjectPresentCancel", h_prod, w + 352u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectRemoveContent", h_prod, w + 104u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectRemovePoolBuffer", h_prod, w + 64u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtFlipObjectDisconnectEndpoint", h_prod, 1u64, 0u64, 0u64) == 0u64
+            flip_on_handle_close(mut st, h_prod - T_HFLIP_BASE)
+            flip_on_handle_close(mut st, h_cons - T_HFLIP_BASE)
+            flip_on_handle_close(mut st, h_root - T_HFLIP_BASE)
+            st.destroy_with_host()
+            assert t_rd(sc, T_SC_KMT_REL) >= 2u64
+            assert t_rd(sc, T_SC_EV_REL) >= 4u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. PTP, prop315, downlevel touchpad & palm rejection delay zones
+// ---------------------------------------------------------------------------
+
+test "win32u_e ptp config props downlevel and palm delay zones" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
+            assert false
+            return
+        }
+        defer { let _ = (try th.destroy()).is_ok() }
+        let .Ok(sc) = try th.alloc(win32_rt_base.HEAP_ZERO_MEMORY, T_SCRATCH_SZ) else {
+            assert false
+            return
+        }
+        t_init_sc(sc)
+        let w = sc + T_WORK_OFF
+        let st = Win32uEState.new()
+        provide { MockHost(sc) } {
+            defer { st.destroy_with_host() }
+            // PTP device registration & sorting.
+            let usages = t_ptp_usages()
+            assert has_required_ptp_usages(usages.view_of())
+            ptp_on_input_device_added(mut st, T_HDEV_PTP, 0x0Du16, 0x05u16, usages.view_of(), 1u64)
+            ptp_on_input_device_added(mut st, T_HDEV_PTP + 1u64, 0x0Du16, 0x05u16, usages.view_of(), 1u64)
+            let devs = live_ptp_devices(st)
+            assert devs.len() == 2u64
+            assert devs[0u64].cursor < devs[1u64].cursor
+
+            // Enable/disable, V0 get/set, V1 SPI get/set.
+            assert t_call(mut st, "NtUserEnableTouchPad", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserEnableTouchPad", 1u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserGetPrecisionTouchPadConfiguration", w, 0u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w) == .Some(0u32)
+            assert ((rd_u32(w + 12u64) ?? 0u32) & 1u32) == 1u32
+            let _ = wr_u32(w + 16u64, 15u32) // cursor_speed
+            assert t_call(mut st, "NtUserSetPrecisionTouchPadConfiguration", w, 0u64, 0u64, 0u64) == 1u64
+            let _ = wr_u32(w + 64u64, 1u32) // V1 version
+            assert spi_get_touchpad_parameters(mut st, 0x2Cu32, w + 64u64) == 1i32
+            assert spi_set_touchpad_parameters(mut st, 0x2Cu32, w + 64u64, 0u32) == 1i32
+            assert helper_get_ptp_config_spi(w + 64u64) == 1i32
+            assert helper_set_ptp_config_spi(w + 64u64) == 1i32
+            assert t_rd(sc, T_SC_SPI_CALLS) == 2u64
+
+            // Extended pointer device property 0..=7.
+            for pid in 0u32..8u32 {
+                let _ = wr_u32(w + 128u64, pid)
+                assert t_call(mut st, "NtUserGetExtendedPointerDeviceProperty", T_HDEV_PTP, w + 128u64, 0u64, 0u64) == 1u64
+            }
+            let _ = wr_u32(w + 128u64, 99u32)
+            assert t_call(mut st, "NtUserGetExtendedPointerDeviceProperty", T_HDEV_PTP, w + 128u64, 0u64, 0u64) == 0u64
+
+            // Feature report response + input report + downlevel touchpad.
+            let _ = wr_u32(w + 160u64, 0x000Du32 | (0x0055u32 << 16u32))
+            let _ = wr_u32(w + 164u64, 5u32)
+            assert t_call(mut st, "NtUserSetFeatureReportResponse", T_HDEV_PTP, w + 160u64, 1u64, 0u64) == 1u64
+            t_wr(sc, T_SC_DL_TOK, 0x77u64)
+            let frame: Vec<InputInjectionValue> = [
+                InputInjectionValue { page: 0x0Du16, usage: 0x54u16, value: 1i32, index: 0u16 }
+                InputInjectionValue { page: 0x0Du16, usage: 0x51u16, value: 0i32, index: 0u16 }
+                InputInjectionValue { page: 0x0Du16, usage: 0x42u16, value: 1i32, index: 0u16 }
+                InputInjectionValue { page: 0x0Du16, usage: 0x47u16, value: 1i32, index: 0u16 }
+                InputInjectionValue { page: 0x01u16, usage: 0x30u16, value: 500i32, index: 0u16 }
+                InputInjectionValue { page: 0x01u16, usage: 0x31u16, value: 300i32, index: 0u16 }
+            ]
+            assert ptp_on_input_device_report(mut st, T_HDEV_PTP, 1u64, 0x0Du16, 0x05u16, frame.view_of())
+            assert t_rd(sc, T_SC_PUB_PTP) >= 1u64
+            t_wr(sc, T_SC_DL_MODE, 1u64)
+            let _ = wr_u32(w + 192u64, 1u32) // vscroll
+            let _ = wr_u32(w + 196u64, 120u32)
+            assert t_call(mut st, "NtUserDownlevelTouchpad", 9u64, w + 192u64, 0u64, 0u64) == 1u64
+            assert t_rd(sc, T_SC_INJ_WHEEL) >= 1u64
+            assert filter_touchpad_wheel(mut st, 120i16) == .Some(120i16)
+            ptp_on_input_device_removed(mut st, T_HDEV_PTP + 1u64)
+            ptp_on_input_device_removed(mut st, T_HDEV_PTP)
+            assert live_ptp_devices(st).is_empty()
+
+            // Palm rejection delay zones.
+            let _ = wr_u32(w + 256u64, 0u32)
+            let _ = wr_u32(w + 260u64, 0u32)
+            let _ = wr_u32(w + 264u64, 200u32)
+            let _ = wr_u32(w + 268u64, 200u32)
+            let _ = wr_u64(w + 288u64, 0u64)
+            let zid = t_call_s(mut st, "NtUserCreatePalmRejectionDelayZone", T_HSINK_1, w + 256u64, 0u64, 0u64, w + 288u64)
+            assert zid != 0u64
+            let mat = convert_3d_to_2d_matrix([
+                1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                10.0f32, 20.0f32, 0.0f32, 1.0f32,
+            ])
+            assert mat is .Some(_)
+            // Record recent pen activity then evaluate touch inside zone.
+            let pen_c: Vec<PalmContact> = [PalmContact { pointer_id: 1u32, flags: 0x0001_0002u32, pixel: Point.new(50i32, 50i32) }]
+            let ev_p = palm_evaluate_frame(st, true, pen_c.view_of())
+            let _ = palm_commit_dispatch_now(mut st, T_HDEV_PEN, true, pen_c.view_of(), ev_p)
+            let pen_up: Vec<PalmContact> = [PalmContact { pointer_id: 1u32, flags: 0x0004_0000u32, pixel: Point.new(50i32, 50i32) }]
+            let ev_pu = palm_evaluate_frame(st, true, pen_up.view_of())
+            let _ = palm_commit_dispatch_now(mut st, T_HDEV_PEN, true, pen_up.view_of(), ev_pu)
+
+            let tc: Vec<PalmContact> = [PalmContact { pointer_id: 2u32, flags: 0x0001_0002u32, pixel: Point.new(50i32, 50i32) }]
+            let ev_t = palm_evaluate_frame(st, false, tc.view_of())
+            assert ev_t.any_contact_in_zone
+            assert palm_plan_pointer_frame(st, 0xC009u64, false, tc.view_of(), ev_t) == .Buffer
+            let _ = palm_commit_buffered(mut st, 0xC009u64, tc.view_of(), ev_t, [T_HWND_1], [101u32], 4242u64)
+            assert next_palm_delay_deadline_ms(st).is_some()
+            // Advance past 175 ms threshold -> flush dispatches frame 4242.
+            t_wr(sc, T_SC_MONO_NS, 1_300_000_000u64)
+            let flushed = flush_expired_delay_zones(mut st)
+            assert flushed.has_dispatch()
+            assert flushed.to_dispatch.len() == 1u64
+            assert flushed.to_dispatch[0u64] == 4242u64
+            // Window-destroy hook drops matching buffered frame cleanly.
+            let dropped = palm_on_window_destroyed(mut st, T_HWND_1, [DroppedPalmContacts { device: 0xC009u64, is_pen: false, device_empty: true, pointer_ids: [2u32] }])
+            assert dropped.to_dispatch.is_empty()
+            assert t_call(mut st, "NtUserDestroyPalmRejectionDelayZone", zid, 0u64, 0u64, 0u64) == 1u64
+            assert t_rd(sc, T_SC_SINK_REL) >= 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ntuser_a (all 34 exports)
+// ---------------------------------------------------------------------------
+
+test "win32u_e ntuser_a exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
+            assert false
+            return
+        }
+        defer { let _ = (try th.destroy()).is_ok() }
+        let .Ok(sc) = try th.alloc(win32_rt_base.HEAP_ZERO_MEMORY, T_SCRATCH_SZ) else {
+            assert false
+            return
+        }
+        t_init_sc(sc)
+        let w = sc + T_WORK_OFF
+        let st = Win32uEState.new()
+        provide { MockHost(sc) } {
+            defer { st.destroy_with_host() }
+            // CalculatePopupWindowPosition.
+            let _ = wr_u32(w, 100u32)
+            let _ = wr_u32(w + 4u64, 100u32)
+            let _ = wr_u32(w + 8u64, 200u32)
+            let _ = wr_u32(w + 12u64, 150u32)
+            let _ = wr_u64(w + 64u64, w + 16u64)
+            assert t_call_s(mut st, "NtUserCalculatePopupWindowPosition", w, w + 8u64, 0u64, 0u64, w + 64u64) == 1u64
+            assert rd_u32(w + 16u64) == .Some(100u32)
+            assert rd_u32(w + 24u64) == .Some(300u32)
+
+            assert t_call(mut st, "NtUserGetTopLevelWindow", T_HWND_CHILD, 0u64, 0u64, 0u64) == T_HWND_1
+            assert t_call(mut st, "NtUserGetWindowProcessHandle", T_HWND_1, 0x1000u64, 0u64, 0u64) == 0xE001u64
+            assert t_call(mut st, "NtUserGetWindowBand", T_HWND_1, w + 80u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 80u64) == .Some(2u32)
+            assert t_call(mut st, "NtUserGetWindowMinimizeRect", T_HWND_1, w + 96u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 96u64) == .Some(100u32)
+            assert rd_u32(w + 104u64) == .Some(260u32)
+
+            // GetWindowCompositionAttribute (selector 19 accent).
+            let _ = wr_u32(w + 128u64, 19u32)
+            let _ = wr_u64(w + 136u64, w + 160u64)
+            let _ = wr_u32(w + 144u64, 16u32)
+            assert t_call(mut st, "NtUserGetWindowCompositionAttribute", T_HWND_1, w + 128u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 160u64) == .Some(3u32)
+
+            assert t_call(mut st, "NtUserDisableProcessWindowFiltering", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_rd(sc, T_SC_FILTER_OFF) == 1u64
+            t_wr(sc, T_SC_KUSER_VA, sc + T_KUSER_OFF)
+            assert t_call(mut st, "NtUserSetProcessUIAccessZorder", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_rd(sc, T_SC_UIACCESS) == 1u64
+
+            // GetProp2 (UNICODE_STRING) & DefSetText (LARGE_STRING).
+            let _ = wr_bytes(w + 192u64, win32_rt_base.utf8_to_utf16le_z("Hi").view_of())
+            let _ = wr_u32(w + 208u64, 4u32 | (6u32 << 16u32))
+            let _ = wr_u64(w + 216u64, w + 192u64)
+            let _ = wr_u32(w + 224u64, 4u32)
+            let _ = wr_u32(w + 228u64, 6u32)
+            let _ = wr_u64(w + 232u64, w + 192u64)
+            t_wr(sc, T_SC_HAS_PROP_VAL, 0x1234u64)
+            assert t_call(mut st, "NtUserGetProp2", T_HWND_1, w + 208u64, 0u64, 0u64) == 0x1234u64
+            assert t_call(mut st, "NtUserDefSetText", T_HWND_1, w + 224u64, 0u64, 0u64) == 1u64
+            assert t_rd(sc, T_SC_LAST_SET_TEXT) == 2u64
+
+            assert t_call(mut st, "NtUserGetClassIcoCur", T_HWND_1, 0xFFFF_FFFF_FFFF_FFF2u64, 0u64, 0u64) == 0x5555u64
+            assert t_call(mut st, "NtUserGetControlColor", T_HWND_1, T_HWND_CHILD, T_HDC_1, 0x0133u64) == T_HBRUSH_1
+            assert t_call(mut st, "NtUserGetControlBrush", T_HWND_CHILD, T_HDC_1, 0x0133u64, 0u64) == T_HBRUSH_1
+            assert t_call(mut st, "NtUserFillWindow", T_HWND_1, T_HWND_1, T_HDC_1, T_HBRUSH_1) == 1u64
+            assert t_rd(sc, T_SC_FILL_CNT) >= 1u64
+            assert t_call(mut st, "NtUserGetMenuIndex", t_menu_1(), t_menu_2(), 0u64, 0u64) == 2u64
+            assert t_call(mut st, "NtUserCreateEmptyCursorObject", 0u64, 0u64, 0u64, 0u64) == T_HCUR_1
+
+            // ConvertMemHandle & CreateLocalMemHandle.
+            let _ = wr_bytes(w + 240u64, [11u8, 22u8, 33u8, 44u8])
+            let hg = t_call(mut st, "NtUserConvertMemHandle", w + 240u64, 4u64, 0u64, 0u64)
+            assert hg == T_HGLOBAL_1
+            assert t_call(mut st, "NtUserCreateLocalMemHandle", hg, w + 256u64, 4u64, w + 272u64) == 0u64
+            assert rd_u32(w + 256u64) == rd_u32(w + 240u64)
+
+            assert t_call(mut st, "NtUserGetDpiForCurrentProcess", 0u64, 0u64, 0u64, 0u64) == 144u64
+            assert t_call(mut st, "NtUserGetDisplayAutoRotationPreferencesByProcessId", 1000u64, w + 280u64, w + 284u64, 0u64) == 1u64
+            assert rd_u32(w + 280u64) == .Some(3u32)
+
+            // Set/GetSystemContentRects.
+            let _ = wr_u32(w + 304u64, 1u32)
+            let _ = wr_u32(w + 308u64, 2u32)
+            let _ = wr_u32(w + 312u64, 3u32)
+            let _ = wr_u32(w + 316u64, 4u32)
+            assert t_call(mut st, "NtUserSetSystemContentRects", 1u64, w + 304u64, 0u64, 0u64) == 1u64
+            let _ = wr_u32(w + 320u64, 1u32)
+            assert t_call(mut st, "NtUserGetSystemContentRects", w + 320u64, w + 336u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 348u64) == .Some(4u32)
+
+            assert t_call(mut st, "NtUserGetInputDesktop", 0u64, 0u64, 0u64, 0u64) == 0xDE50u64
+            assert t_call(mut st, "NtUserGetUnpredictedMessagePos", 0u64, 0u64, 0u64, 0u64) == 0x0020_0010u64
+
+            // Pointer device queries, ghost window, CIMSSM, GestureExtArgs.
+            assert t_call(mut st, "NtUserGetPointerDevice", T_HDEV_PEN, w + 512u64, 0u64, 0u64) == 1u64
+            let _ = wr_u32(w + 1700u64, 2u32)
+            assert t_call(mut st, "NtUserGetPointerDeviceCursors", T_HDEV_PEN, w + 1700u64, w + 1712u64, 0u64) == 1u64
+            assert rd_u32(w + 1712u64) == .Some(7u32)
+            assert t_call(mut st, "NtUserGetPointerCursorId", 5u64, w + 1744u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 1744u64) == .Some(7u32)
+            assert t_call(mut st, "NtUserGetPointerInputTransform", 5u64, 1u64, w + 1760u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserGetPhysicalDeviceRect", T_HDEV_PEN, w + 1840u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 1848u64) == .Some(1000u32)
+            assert t_call(mut st, "NtUserGetPointerDeviceOrientation", T_HDEV_PEN, w + 1860u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 1860u64) == .Some(1u32)
+            assert t_call(mut st, "NtUserDiscardPointerFrameMessages", 5u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "NtUserGhostWindowFromHungWindow", T_HWND_2, 0u64, 0u64, 0u64) == 0x1999u64
+            assert t_call(mut st, "NtUserGetCIMSSM", w + 1872u64, 0u64, 0u64, 0u64) == 1u64
+            assert rd_u32(w + 1872u64) == .Some(2u32)
+            assert t_call(mut st, "NtUserGetGestureExtArgs", 0x777u64, 4u64, w + 1888u64, 0u64) == 1u64
+            assert rd_u32(w + 1888u64) == .Some(0x0403_0201u32)
+        }
+    }
+}

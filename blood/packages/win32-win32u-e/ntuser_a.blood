@@ -1,0 +1,906 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntuser_a.rs,
+// crates/win32-rt/src/user32/message/input_state.rs,
+// crates/win32-rt/src/user32/input/touch/legacy.rs, and Wine 12.0-rc2
+// dlls/win32u/win32u.spec & include/winuser.h (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// All 34 `ntuser_a` exports (`32` `extern "win64"` syscalls plus the 2
+/// `user32` re-exports `NtUserGetCIMSSM` and `NtUserGetGestureExtArgs`).
+namespace win32_win32u_e
+
+priv const GMEM_MOVEABLE_ZERO: u32 = 0x0042u32
+priv const OBJ_BRUSH: u32 = 2u32
+priv const OBJ_DC: u32 = 3u32
+priv const OBJ_MEMDC: u32 = 10u32
+priv const WM_CTLCOLORMSGBOX: u32 = 0x0132u32
+priv const WM_CTLCOLORSTATIC: u32 = 0x0138u32
+priv const CTLCOLOR_EDIT: u32 = 1u32
+priv const CTLCOLOR_LISTBOX: u32 = 2u32
+priv const CTLCOLOR_SCROLLBAR: u32 = 5u32
+priv const CTLCOLOR_MAX: u64 = 7u64
+
+priv const COLOR_SCROLLBAR: i32 = 0i32
+priv const COLOR_WINDOW: i32 = 5i32
+priv const COLOR_WINDOWTEXT: i32 = 8i32
+priv const COLOR_3DFACE: i32 = 15i32
+priv const COLOR_3DHILIGHT: i32 = 20i32
+
+priv const CS_PARENTDC: u32 = 0x0080u32
+priv const SM_CXMINIMIZED: i32 = 57i32
+priv const SM_CYMINIMIZED: i32 = 58i32
+priv const ZBID_DESKTOP: u32 = 1u32
+
+priv const TPM_CENTERALIGN: u32 = 0x0004u32
+priv const TPM_RIGHTALIGN: u32 = 0x0008u32
+priv const TPM_VCENTERALIGN: u32 = 0x0010u32
+priv const TPM_BOTTOMALIGN: u32 = 0x0020u32
+priv const TPM_VERTICAL: u32 = 0x0040u32
+priv const TPM_LAYOUTRTL: u32 = 0x8000u32
+priv const TPM_WORKAREA: u32 = 0x0001_0000u32
+
+priv const PT_MOUSE_KIND: u32 = 4u32
+priv const POINTER_DEVICE_TYPE_EXTERNAL_PEN: u32 = 2u32
+priv const POINTER_DEVICE_CURSOR_TYPE_TIP: u32 = 1u32
+priv const POINTER_DEVICE_CURSOR_TYPE_ERASER: u32 = 2u32
+priv const POINTER_DEVICE_INFO_SIZE: u64 = 1080u64
+priv const INPUT_TRANSFORM_SIZE: u64 = 64u64
+priv const MAX_CLIP_MEM: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_DEF_TEXT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_SYSTEM_CONTENT_RECTS: u64 = 4u64
+priv const RECT_SIZE: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Popup positioning, hierarchy, attributes, properties & text
+// ---------------------------------------------------------------------------
+
+priv fn clamp_axis(pos: i32, len: i32, lo: i32, hi: i32) -> i32 {
+    let max_pos = sat_sub_i32(hi, len)
+    if max_pos < lo { lo } else { clamp_i32(pos, lo, max_pos) }
+}
+
+priv fn popup_cand(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect.new(x, y, sat_add_i32(x, w), sat_add_i32(y, h))
+}
+
+priv fn rect_fits_in(r: Rect, bounds: Rect) -> bool {
+    r.left >= bounds.left && r.top >= bounds.top && r.right <= bounds.right && r.bottom <= bounds.bottom
+}
+
+priv fn try_popup_horiz(c0: i32, c1: i32, y: i32, w: i32, h: i32, bounds: Rect, ex: Rect) -> Option<Rect> {
+    let cy = clamp_axis(y, h, bounds.top, bounds.bottom)
+    let r0 = popup_cand(c0, cy, w, h)
+    if rect_fits_in(r0, bounds) && !rect_intersects(r0, ex) { return .Some(r0) }
+    let r1 = popup_cand(c1, cy, w, h)
+    if rect_fits_in(r1, bounds) && !rect_intersects(r1, ex) { return .Some(r1) }
+    .None
+}
+
+priv fn try_popup_vert(c0: i32, c1: i32, x: i32, w: i32, h: i32, bounds: Rect, ex: Rect) -> Option<Rect> {
+    let cx = clamp_axis(x, w, bounds.left, bounds.right)
+    let r0 = popup_cand(cx, c0, w, h)
+    if rect_fits_in(r0, bounds) && !rect_intersects(r0, ex) { return .Some(r0) }
+    let r1 = popup_cand(cx, c1, w, h)
+    if rect_fits_in(r1, bounds) && !rect_intersects(r1, ex) { return .Some(r1) }
+    .None
+}
+
+priv fn fn_calculate_popup_window_position(
+    mut _state: Win32uEState,
+    anchor_va: u64,
+    size_va: u64,
+    flags: u32,
+    exclude_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if anchor_va == 0u64 || size_va == 0u64 || out_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_buffer(anchor_va, 8u64, false)
+        || !valid_buffer(size_va, 8u64, false)
+        || !valid_buffer(out_va, 16u64, true)
+    {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let has_excl = false
+    let ex = Rect {}
+    if exclude_va != 0u64 {
+        if !valid_buffer(exclude_va, 16u64, false) { return fail_bool(ERR_NOACCESS) }
+        let .Some(er) = rd_rect_unchecked(exclude_va) else { return fail_bool(ERR_NOACCESS) }
+        if rect_non_empty(er) {
+            has_excl = true
+            ex = er
+        }
+    }
+    let .Some(ab) = rd_bytes(anchor_va, 8u64) else { return fail_bool(ERR_NOACCESS) }
+    let .Some(sb) = rd_bytes(size_va, 8u64) else { return fail_bool(ERR_NOACCESS) }
+    let pt = Point.new(le_i32(ab.view_of(), 0u64), le_i32(ab.view_of(), 4u64))
+    let cx = le_i32(sb.view_of(), 0u64)
+    let cy = le_i32(sb.view_of(), 4u64)
+    if cx < 0i32 || cy < 0i32 { return fail_bool(ERR_INVALID_PARAMETER) }
+
+    let hmon = Win32uEHost.monitor_from_point(pt, MONITOR_DEFAULTTONEAREST)
+    let mon_rect = Rect {}
+    let work_rect = Rect {}
+    if hmon != 0u64 && Win32uEHost.monitor_info(hmon) is .Some(mi) {
+        mon_rect = mi.bounds
+        work_rect = mi.work
+    } else {
+        let pm = Win32uEHost.primary_monitor()
+        mon_rect = pm.bounds
+        work_rect = pm.work
+    }
+    let bounds = if (flags & TPM_WORKAREA) != 0u32 || point_in_rect(pt, work_rect) {
+        work_rect
+    } else {
+        mon_rect
+    }
+
+    let rtl = (flags & TPM_LAYOUTRTL) != 0u32
+    let h_align = flags & (TPM_CENTERALIGN | TPM_RIGHTALIGN)
+    let x = if h_align == TPM_CENTERALIGN {
+        sat_sub_i32(pt.x, cx / 2i32)
+    } else if h_align == TPM_RIGHTALIGN {
+        if rtl { pt.x } else { sat_sub_i32(pt.x, cx) }
+    } else {
+        if rtl { sat_sub_i32(pt.x, cx) } else { pt.x }
+    }
+    let v_align = flags & (TPM_VCENTERALIGN | TPM_BOTTOMALIGN)
+    let y = if v_align == TPM_VCENTERALIGN {
+        sat_sub_i32(pt.y, cy / 2i32)
+    } else if v_align == TPM_BOTTOMALIGN {
+        sat_sub_i32(pt.y, cy)
+    } else {
+        pt.y
+    }
+
+    let rect = popup_cand(x, y, cx, cy)
+    if has_excl && rect_intersects(rect, ex) {
+        let flip_h = (h_align == TPM_RIGHTALIGN && !rtl) || (h_align == 0u32 && rtl)
+        let hc0 = if flip_h { sat_sub_i32(ex.left, cx) } else { ex.right }
+        let hc1 = if flip_h { ex.right } else { sat_sub_i32(ex.left, cx) }
+        let vc0 = if v_align == TPM_BOTTOMALIGN { sat_sub_i32(ex.top, cy) } else { ex.bottom }
+        let vc1 = if v_align == TPM_BOTTOMALIGN { ex.bottom } else { sat_sub_i32(ex.top, cy) }
+        let chosen: Option<Rect> = if (flags & TPM_VERTICAL) != 0u32 {
+            match try_popup_vert(vc0, vc1, x, cx, cy, bounds, ex) {
+                .Some(c) => .Some(c)
+                .None => try_popup_horiz(hc0, hc1, y, cx, cy, bounds, ex)
+            }
+        } else {
+            match try_popup_horiz(hc0, hc1, y, cx, cy, bounds, ex) {
+                .Some(c) => .Some(c)
+                .None => try_popup_vert(vc0, vc1, x, cx, cy, bounds, ex)
+            }
+        }
+        if chosen is .Some(c) {
+            if !wr_rect(out_va, c) { return fail_bool(ERR_NOACCESS) }
+            return WIN_TRUE
+        }
+    }
+    let fx = clamp_axis(x, cx, bounds.left, bounds.right)
+    let fy = clamp_axis(y, cy, bounds.top, bounds.bottom)
+    if !wr_rect(out_va, popup_cand(fx, fy, cx, cy)) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_get_top_level_window(hwnd: u64) -> u64 needs { Win32uEHost } {
+    Win32uEHost.window_get_ancestor(hwnd, 2u32)
+}
+
+priv fn fn_get_window_process_handle(hwnd: u64, desired_access: u32) -> u64 needs { Win32uEHost } {
+    let (tid, pid) = Win32uEHost.window_get_thread_pid(hwnd)
+    if tid == 0u32 { return 0u64 }
+    Win32uEHost.open_process(desired_access, pid)
+}
+
+priv fn fn_get_window_composition_attribute(
+    hwnd: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if data_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(data_va, 24u64, false) { return fail_bool(ERR_NOACCESS) }
+    let .Some(raw) = rd_bytes(data_va, 24u64) else { return fail_bool(ERR_NOACCESS) }
+    let selector = le_u32(raw.view_of(), 0u64)
+    let req_data = le_u64(raw.view_of(), 8u64)
+    let req_bytes = le_u32(raw.view_of(), 16u64)
+    if req_data == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+
+    if selector == 14u32 {
+        if !Win32uEHost.window_exists(hwnd) || !Win32uEHost.is_top_level_window(hwnd) {
+            return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        }
+        if req_bytes < 4u32 { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+        if !valid_buffer(req_data, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+        let active = ret_bool(Win32uEHost.dwm_video_overlay_active(hwnd)).cast_unsigned()
+        if !wr_u32(req_data, active) { return fail_bool(ERR_NOACCESS) }
+        return WIN_TRUE
+    }
+    if selector == 19u32 && req_bytes == 16u32 {
+        let .Some(wi) = Win32uEHost.window_info(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+        if wi.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+        if wi.native { return fail_bool(ERR_NOT_SUPPORTED) }
+        if !valid_buffer(req_data, 16u64, true) { return fail_bool(ERR_NOACCESS) }
+        let .Some(acc) = Win32uEHost.dwm_get_accent(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+        let buf = Vec.zeroed_u8(16u64)
+        for i in 0u64..4u64 { put_le_u32(mut buf.view_of_mut(), i * 4u64, acc[i]) }
+        if !wr_bytes(req_data, buf.view_of()) { return fail_bool(ERR_NOACCESS) }
+        return WIN_TRUE
+    }
+    let dwm_attr: u32 = match selector {
+        1u32 => 1u32
+        2u32 => 2u32
+        6u32 => 6u32
+        18u32 => 14u32
+        26u32 => 20u32
+        _ => { return fail_bool(ERR_NOT_SUPPORTED) }
+    }
+    if req_bytes < 4u32 { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    if !valid_buffer(req_data, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let val = match Win32uEHost.dwm_get_window_attribute_u32(hwnd, dwm_attr) {
+        .Ok(v) => v
+        .Err(hr) => {
+            return fail_bool(if hr == E_INVALIDARG_U32 { ERR_INVALID_PARAMETER } else { ERR_INVALID_WINDOW_HANDLE })
+        }
+    }
+    if !wr_u32(req_data, val) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_disable_process_window_filtering() -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    Win32uEHost.window_set_filter_disabled(true)
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        let off = teb + win32_abi_core.TEB_WIN32_CLIENT_FLAGS
+        if rd_u64(off) is .Some(flags) {
+            let _ = wr_u64(off, flags | 4u64)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_set_process_uiaccess_zorder() -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let shared = Win32uEHost.kuser_shared_data_va()
+    if shared != 0u64 {
+        if checked_add64(shared, 0x2F0u64) is .Some(addr) {
+            if read_io_exact(addr, 4u64) is .Some(raw) {
+                if (le_u32(raw.view_of(), 0u64) & 2u32) == 0u32 {
+                    Win32uEHost.window_set_uiaccess_zorder(true)
+                }
+            }
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_get_window_band(hwnd: u64, band_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let value: u32 = if hwnd == Win32uEHost.desktop_hwnd() {
+        ZBID_DESKTOP
+    } else if Win32uEHost.window_info(hwnd) is .Some(w) {
+        w.window_band
+    } else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if band_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let raw = Vec.zeroed_u8(4u64)
+    put_le_u32(mut raw.view_of_mut(), 0u64, value)
+    if !write_io_exact(band_va, raw.view_of()) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_get_window_minimize_rect(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(out_va, 16u64, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some(mp) = Win32uEHost.window_min_pos(hwnd) else { return WIN_FALSE }
+    let w = max_i32(Win32uEHost.get_system_metrics(SM_CXMINIMIZED), 1i32)
+    let h = max_i32(Win32uEHost.get_system_metrics(SM_CYMINIMIZED), 1i32)
+    let x = mp.x
+    let y = mp.y
+    if mp.x == -1i32 || mp.y == -1i32 || mp.x <= -30000i32 || mp.y <= -30000i32 {
+        let work = Win32uEHost.work_area_for_window(hwnd)
+        x = work.left
+        y = sat_sub_i32(work.bottom, h)
+    }
+    if !wr_rect(out_va, Rect.new(x, y, sat_add_i32(x, w), sat_add_i32(y, h))) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_get_prop2(
+    mut state: Win32uEState,
+    hwnd: u64,
+    string_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if string_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Ok(opt_w) = read_unicode_string(string_va) else {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    let .Some(units) = opt_w else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if units.len() <= 1u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let va = scratch_wide_z(mut state, units.view_of())
+    if va == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let res = Win32uEHost.window_get_prop_w(hwnd, va)
+    scratch_free(mut state, va)
+    res
+}
+
+priv fn fn_def_set_text(hwnd: u64, text_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if text_va == 0u64 {
+        Win32uEHost.window_set_internal_text(hwnd, [])
+        return WIN_TRUE
+    }
+    if !valid_buffer(text_va, 16u64, false) { return fail_bool(ERR_NOACCESS) }
+    let .Some(raw) = rd_bytes(text_va, 16u64) else { return fail_bool(ERR_NOACCESS) }
+    let length = le_u32(raw.view_of(), 0u64)
+    let max_and_ansi = le_u32(raw.view_of(), 4u64)
+    let buf_va = le_u64(raw.view_of(), 8u64)
+    let max_len = max_and_ansi & 0x7FFF_FFFFu32
+    let is_ansi = (max_and_ansi >> 31u32) != 0u32
+    if length == 0u32 {
+        Win32uEHost.window_set_internal_text(hwnd, [])
+        return WIN_TRUE
+    }
+    if buf_va == 0u64 || (max_len != 0u32 && length > max_len) || length.to_u64() > MAX_DEF_TEXT_BYTES {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_buffer(buf_va, length.to_u64(), false) { return fail_bool(ERR_NOACCESS) }
+    if is_ansi {
+        let .Some(bytes) = rd_bytes(buf_va, length.to_u64()) else { return fail_bool(ERR_NOACCESS) }
+        let n = bytes.len()
+        if n > 0u64 && bytes[n - 1u64] == 0u8 { n -= 1u64 }
+        let trimmed = clone_u8_vec(bytes[0u64..n])
+        let units = if Win32uEHost.acp_to_utf8(trimmed.view_of()) is .Some(s) {
+            win32_rt_base.utf8_to_utf16_units(s)
+        } else {
+            let u = Vec.with_capacity<u16>(n)
+            for i in 0u64..n { u.push(trimmed[i].to_u16()) }
+            move u
+        }
+        Win32uEHost.window_set_internal_text(hwnd, units.view_of())
+        return WIN_TRUE
+    }
+    if (length % 2u32) != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(bytes) = rd_bytes(buf_va, length.to_u64()) else { return fail_bool(ERR_NOACCESS) }
+    let cnt = length.to_u64() / 2u64
+    let units = Vec.with_capacity<u16>(cnt)
+    for i in 0u64..cnt { units.push(le_u16(bytes.view_of(), i * 2u64)) }
+    if units.len() > 0u64 && units[units.len() - 1u64] == 0u16 {
+        let _ = (try units.pop()).is_ok()
+    }
+    Win32uEHost.window_set_internal_text(hwnd, units.view_of())
+    WIN_TRUE
+}
+
+priv fn fn_get_class_ico_cur(hwnd: u64, index: u32) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let idx = index.cast_signed()
+    if idx != -12i32 && idx != -14i32 && idx != -34i32 {
+        set_last_error(ERR_INVALID_INDEX)
+        return 0u64
+    }
+    Win32uEHost.window_get_class_long_ptr_w(hwnd, idx)
+}
+
+// ---------------------------------------------------------------------------
+// Control colors, window fill, menu index & cursor object reservation
+// ---------------------------------------------------------------------------
+
+priv fn default_control_color(hdc: u64, ctl_type: u32) -> u64 needs { Win32uEHost } {
+    if ctl_type == CTLCOLOR_SCROLLBAR {
+        let _ = Win32uEHost.gdi_set_text_color(hdc, Win32uEHost.get_sys_color(COLOR_3DFACE))
+        let _ = Win32uEHost.gdi_set_bk_color(hdc, Win32uEHost.get_sys_color(COLOR_3DHILIGHT))
+        return Win32uEHost.get_sys_color_brush(COLOR_SCROLLBAR)
+    }
+    let _ = Win32uEHost.gdi_set_text_color(hdc, Win32uEHost.get_sys_color(COLOR_WINDOWTEXT))
+    if ctl_type == CTLCOLOR_EDIT || ctl_type == CTLCOLOR_LISTBOX {
+        let _ = Win32uEHost.gdi_set_bk_color(hdc, Win32uEHost.get_sys_color(COLOR_WINDOW))
+        Win32uEHost.get_sys_color_brush(COLOR_WINDOW)
+    } else {
+        let _ = Win32uEHost.gdi_set_bk_color(hdc, Win32uEHost.get_sys_color(COLOR_3DFACE))
+        Win32uEHost.get_sys_color_brush(COLOR_3DFACE)
+    }
+}
+
+priv fn fn_get_control_color(parent: u64, hwnd: u64, hdc: u64, ctl_msg: u32) -> u64 needs { Win32uEHost } {
+    if hdc == 0u64 || ctl_msg < WM_CTLCOLORMSGBOX || ctl_msg > WM_CTLCOLORSTATIC || !Win32uEHost.window_exists(hwnd) {
+        return 0u64
+    }
+    let target = if parent == 0u64 {
+        hwnd
+    } else if parent == Win32uEHost.desktop_hwnd() {
+        return default_control_color(hdc, ctl_msg - WM_CTLCOLORMSGBOX)
+    } else if Win32uEHost.window_exists(parent) {
+        parent
+    } else {
+        return 0u64
+    }
+    let brush = Win32uEHost.send_message(target, ctl_msg, hdc, hwnd.cast_signed()).cast_unsigned()
+    if brush != 0u64 && Win32uEHost.gdi_get_object_type(brush) == OBJ_BRUSH {
+        return brush
+    }
+    default_control_color(hdc, ctl_msg - WM_CTLCOLORMSGBOX)
+}
+
+priv fn fn_get_control_brush(hwnd: u64, hdc: u64, ctl_msg: u32) -> u64 needs { Win32uEHost } {
+    if hdc == 0u64 || ctl_msg < WM_CTLCOLORMSGBOX || ctl_msg > WM_CTLCOLORSTATIC || !Win32uEHost.window_exists(hwnd) {
+        return 0u64
+    }
+    let parent = Win32uEHost.window_get_parent(hwnd)
+    fn_get_control_color(parent, hwnd, hdc, ctl_msg)
+}
+
+priv fn fn_fill_window(
+    mut _state: Win32uEState,
+    brush_hwnd: u64,
+    hwnd: u64,
+    hdc: u64,
+    brush: u64,
+) -> i32 needs { Win32uEHost } {
+    let ot = Win32uEHost.gdi_get_object_type(hdc)
+    if hdc == 0u64 || (ot != OBJ_DC && ot != OBJ_MEMDC) { return WIN_FALSE }
+    let .Some(w) = Win32uEHost.window_info(hwnd) else { return WIN_FALSE }
+    let desk = Win32uEHost.desktop_hwnd()
+    let parent = if brush_hwnd == 0u64 {
+        hwnd
+    } else if brush_hwnd != desk && !Win32uEHost.window_exists(brush_hwnd) {
+        return WIN_FALSE
+    } else {
+        brush_hwnd
+    }
+    let .Some((clip_type, clip)) = Win32uEHost.gdi_get_clip_box(hdc) else { return WIN_FALSE }
+    if clip_type <= 1i32 { return WIN_FALSE }
+    let fill_rect = clip
+    if (w.class_style & CS_PARENTDC) != 0u32 {
+        let .Some(client) = Win32uEHost.window_client_rect(hwnd) else { return WIN_FALSE }
+        fill_rect = Rect.new(
+            max_i32(fill_rect.left, client.left),
+            max_i32(fill_rect.top, client.top),
+            min_i32(fill_rect.right, client.right),
+            min_i32(fill_rect.bottom, client.bottom),
+        )
+        if !rect_non_empty(fill_rect) { return WIN_FALSE }
+    }
+    let org_x: i32 = 0i32
+    let org_y: i32 = 0i32
+    if parent != desk {
+        if Win32uEHost.window_info(parent) is .Some(pw) {
+            org_x = sat_sub_i32(pw.client.left, w.client.left)
+            org_y = sat_sub_i32(pw.client.top, w.client.top)
+        }
+    }
+    let old_org = Win32uEHost.gdi_set_brush_org_ex(hdc, org_x, org_y) ?? Point {}
+    let resolved = if brush < CTLCOLOR_MAX {
+        fn_get_control_color(parent, hwnd, hdc, WM_CTLCOLORMSGBOX + mask_u32(brush))
+    } else {
+        brush
+    }
+    let filled = resolved != 0u64 && Win32uEHost.gdi_fill_rect(hdc, fill_rect, resolved) != 0i32
+    let _ = Win32uEHost.gdi_set_brush_org_ex(hdc, old_org.x, old_org.y)
+    ret_bool(filled)
+}
+
+priv fn fn_get_menu_index(menu: u64, submenu: u64) -> u32 needs { Win32uEHost } {
+    Win32uEHost.get_menu_index(menu, submenu)
+}
+
+priv fn fn_create_empty_cursor_object(_animated: i32) -> u64 needs { Win32uEHost } {
+    Win32uEHost.icons_reserve(false)
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard memory handles
+// ---------------------------------------------------------------------------
+
+priv fn fn_convert_mem_handle(
+    data_va: u64,
+    length: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let len = length.to_u64()
+    if len > MAX_CLIP_MEM {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if len > 0u64 {
+        if data_va == 0u64 {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        if !valid_buffer(data_va, len, false) {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+    }
+    let h = Win32uEHost.global_alloc(GMEM_MOVEABLE_ZERO, len)
+    if h == 0u64 { return 0u64 }
+    if len > 0u64 {
+        let dst = Win32uEHost.global_lock(h)
+        if dst == 0u64 {
+            Win32uEHost.global_free(h)
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let .Some(src) = rd_bytes(data_va, len) else {
+            Win32uEHost.global_unlock(h)
+            Win32uEHost.global_free(h)
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+        let ok = wr_bytes(dst, src.view_of())
+        Win32uEHost.global_unlock(h)
+        if !ok {
+            Win32uEHost.global_free(h)
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+    }
+    h
+}
+
+priv fn fn_create_local_mem_handle(
+    handle: u64,
+    buf_va: u64,
+    size: u32,
+    needed_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let saved_err = get_last_error()
+    let st = create_local_mem_inner(handle, buf_va, size, needed_va)
+    set_last_error(saved_err)
+    st
+}
+
+priv fn create_local_mem_inner(
+    handle: u64,
+    buf_va: u64,
+    size: u32,
+    needed_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if handle == 0u64 || !Win32uEHost.is_global_handle(handle) { return STATUS_INVALID_HANDLE }
+    let total = Win32uEHost.global_size(handle)
+    if total > 0xFFFF_FFFFu64 { return STATUS_INVALID_PARAMETER }
+    let total_u32 = total.to_u32()
+    if needed_va != 0u64 {
+        if !valid_buffer(needed_va, 4u64, true) || !wr_u32(needed_va, total_u32) {
+            return STATUS_ACCESS_VIOLATION
+        }
+    }
+    let cap = size.to_u64()
+    if buf_va == 0u64 {
+        if cap > 0u64 { return STATUS_ACCESS_VIOLATION }
+        return if total == 0u64 { STATUS_SUCCESS } else { STATUS_BUFFER_TOO_SMALL }
+    }
+    let copy_len = min_u64(cap, total)
+    if copy_len > 0u64 {
+        if !valid_buffer(buf_va, copy_len, true) { return STATUS_ACCESS_VIOLATION }
+        let src = Win32uEHost.global_lock(handle)
+        if src == 0u64 { return STATUS_INVALID_HANDLE }
+        let data_opt = rd_bytes(src, copy_len)
+        Win32uEHost.global_unlock(handle)
+        let .Some(data) = data_opt else { return STATUS_ACCESS_VIOLATION }
+        if !wr_bytes(buf_va, data.view_of()) { return STATUS_ACCESS_VIOLATION }
+    }
+    if cap < total { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS }
+}
+
+// ---------------------------------------------------------------------------
+// DPI, auto-rotation, system content rects, desktop & message pos
+// ---------------------------------------------------------------------------
+
+priv fn fn_get_dpi_for_current_process() -> u32 needs { Win32uEHost } {
+    if Win32uEHost.get_process_dpi_awareness() == 0i32 {
+        96u32
+    } else {
+        Win32uEHost.system_dpi()
+    }
+}
+
+priv fn fn_get_display_auto_rotation_prefs_by_pid(
+    pid: u32,
+    orient_va: u64,
+    rot_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if pid == 0u32 || orient_va == 0u64 || rot_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_buffer(orient_va, 4u64, true) || !valid_buffer(rot_va, 4u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let my_pid = current_pid()
+    if my_pid == 0u32 || pid != my_pid {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let .Some(pref) = Win32uEHost.get_display_auto_rotation_prefs() else {
+        return WIN_FALSE
+    }
+    if !wr_u32(orient_va, pref) || !wr_u32(rot_va, 0u32) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_set_system_content_rects(
+    mut state: Win32uEState,
+    count: u32,
+    rects_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.has_capability("windowManagementSystem") {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if count == 0u32 || count.to_u64() > MAX_SYSTEM_CONTENT_RECTS || rects_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if (rects_va & 3u64) != 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let n = count.to_u64()
+    let .Some(raw) = read_io_exact(rects_va, n * RECT_SIZE) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    for i in 0u64..n {
+        let off = i * RECT_SIZE
+        state.system_content_rects[i] = Rect.new(
+            le_i32(raw.view_of(), off),
+            le_i32(raw.view_of(), off + 4u64),
+            le_i32(raw.view_of(), off + 8u64),
+            le_i32(raw.view_of(), off + 12u64),
+        )
+    }
+    state.system_content_rect_count = count
+    WIN_TRUE
+}
+
+priv fn fn_get_system_content_rects(
+    state: Win32uEState,
+    count_va: u64,
+    rects_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if count_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if rects_va == 0u64 {
+        let raw = Vec.zeroed_u8(4u64)
+        put_le_u32(mut raw.view_of_mut(), 0u64, state.system_content_rect_count)
+        if !write_io_exact(count_va, raw.view_of()) { return fail_bool(ERR_INVALID_PARAMETER) }
+        return WIN_TRUE
+    }
+    let .Some(cap_raw) = read_io_exact(count_va, 4u64) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let cap = le_u32(cap_raw.view_of(), 0u64)
+    if cap > 0u32 {
+        if (rects_va & 3u64) != 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+        let .Some(probe_len) = checked_mul64(cap.to_u64(), RECT_SIZE) else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        if rects_va <= 0xFFFFu64 || !valid_io(rects_va, probe_len, true) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+    }
+    let actual = state.system_content_rect_count
+    let act_raw = Vec.zeroed_u8(4u64)
+    put_le_u32(mut act_raw.view_of_mut(), 0u64, actual)
+    if !write_io_exact(count_va, act_raw.view_of()) { return fail_bool(ERR_INVALID_PARAMETER) }
+    if cap < actual { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    let copy_n = actual.to_u64()
+    if copy_n > 0u64 {
+        let out = Vec.zeroed_u8(copy_n * RECT_SIZE)
+        for i in 0u64..copy_n {
+            let r = state.system_content_rects[i]
+            let off = i * RECT_SIZE
+            put_le_u32(mut out.view_of_mut(), off, r.left.cast_unsigned())
+            put_le_u32(mut out.view_of_mut(), off + 4u64, r.top.cast_unsigned())
+            put_le_u32(mut out.view_of_mut(), off + 8u64, r.right.cast_unsigned())
+            put_le_u32(mut out.view_of_mut(), off + 12u64, r.bottom.cast_unsigned())
+        }
+        if !write_io_exact(rects_va, out.view_of()) { return fail_bool(ERR_INVALID_PARAMETER) }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_get_input_desktop() -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.on_interactive_station() {
+        set_last_error(ERR_ACCESS_DENIED)
+        return 0u64
+    }
+    Win32uEHost.get_thread_desktop(0u32)
+}
+
+priv fn fn_get_unpredicted_message_pos() -> u32 needs { Win32uEHost } {
+    Win32uEHost.get_message_pos()
+}
+
+// ---------------------------------------------------------------------------
+// Pointer devices, cursors, transforms, frame discard, ghost & re-exports
+// ---------------------------------------------------------------------------
+
+priv fn find_pointer_device(handle: u64) -> Option<HostPointerDevice> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if handle == 0u64 { return .None }
+    let saved = get_last_error()
+    let devs = Win32uEHost.get_pointer_devices()
+    set_last_error(saved)
+    let found_idx: i64 = -1i64
+    for i in 0u64..devs.len() {
+        if devs[i].handle == handle {
+            found_idx = i.cast_signed()
+            break
+        }
+    }
+    if found_idx < 0i64 { return .None }
+    let idx = found_idx.cast_unsigned()
+    .Some(HostPointerDevice {
+        handle: devs[idx].handle
+        orientation: devs[idx].orientation
+        kind: devs[idx].kind
+        first_cursor: devs[idx].first_cursor
+        raw_1080: clone_u8_vec(devs[idx].raw_1080.view_of())
+    })
+}
+
+priv fn fn_get_pointer_device(device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(out_va, POINTER_DEVICE_INFO_SIZE, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some(info) = find_pointer_device(device) else { return fail_bool(ERR_INVALID_HANDLE) }
+    let buf = Vec.zeroed_u8(POINTER_DEVICE_INFO_SIZE)
+    let copy_n = min_u64(info.raw_1080.len(), POINTER_DEVICE_INFO_SIZE)
+    for i in 0u64..copy_n { buf[i] = info.raw_1080[i] }
+    if copy_n < POINTER_DEVICE_INFO_SIZE {
+        put_le_u32(mut buf.view_of_mut(), 0u64, info.orientation)
+        put_le_u64(mut buf.view_of_mut(), 8u64, info.handle)
+        put_le_u32(mut buf.view_of_mut(), 16u64, info.kind)
+        put_le_u32(mut buf.view_of_mut(), 32u64, info.first_cursor)
+    }
+    if !wr_bytes(out_va, buf.view_of()) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_get_pointer_device_cursors(
+    device: u64,
+    count_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let .Some(info) = find_pointer_device(device) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if count_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(count_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let is_ext_pen = info.kind == POINTER_DEVICE_TYPE_EXTERNAL_PEN
+    let needed: u32 = if is_ext_pen { 2u32 } else { 1u32 }
+    if out_va != 0u64 {
+        let .Some(cap) = rd_u32(count_va) else { return fail_bool(ERR_NOACCESS) }
+        if cap < needed {
+            let _ = wr_u32(count_va, needed)
+            return fail_bool(ERR_INSUFFICIENT_BUFFER)
+        }
+        let bytes = needed.to_u64() * 8u64
+        if !valid_buffer(out_va, bytes, true) { return fail_bool(ERR_NOACCESS) }
+        let buf = Vec.zeroed_u8(bytes)
+        put_le_u32(mut buf.view_of_mut(), 0u64, info.first_cursor)
+        put_le_u32(mut buf.view_of_mut(), 4u64, POINTER_DEVICE_CURSOR_TYPE_TIP)
+        if is_ext_pen {
+            put_le_u32(mut buf.view_of_mut(), 8u64, wrap_add_u32(info.first_cursor, 1u32))
+            put_le_u32(mut buf.view_of_mut(), 12u64, POINTER_DEVICE_CURSOR_TYPE_ERASER)
+        }
+        if !wr_bytes(out_va, buf.view_of()) { return fail_bool(ERR_NOACCESS) }
+    }
+    if !wr_u32(count_va, needed) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_get_pointer_cursor_id(pointer_id: u32, cursor_id_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if cursor_id_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(cursor_id_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some(pi) = Win32uEHost.get_pointer_info(pointer_id) else { return WIN_FALSE }
+    let id: u32 = if pi.kind == PT_MOUSE_KIND {
+        0u32
+    } else if find_pointer_device(pi.source) is .Some(d) {
+        d.first_cursor
+    } else {
+        0u32
+    }
+    if !wr_u32(cursor_id_va, id) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_get_pointer_input_transform(
+    pointer_id: u32,
+    history_count: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if history_count == 0u32 || out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(bytes) = checked_mul64(history_count.to_u64(), INPUT_TRANSFORM_SIZE) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_buffer(out_va, bytes, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some(pi) = Win32uEHost.get_pointer_info(pointer_id) else { return WIN_FALSE }
+    let avail = max_u32(pi.history, 1u32)
+    if history_count > avail { return fail_bool(ERR_INVALID_PARAMETER) }
+    let ident = Vec.zeroed_u8(INPUT_TRANSFORM_SIZE)
+    let one_bits = std.f32.to_bits(1.0f32)
+    put_le_u32(mut ident.view_of_mut(), 0u64, one_bits)
+    put_le_u32(mut ident.view_of_mut(), 20u64, one_bits)
+    put_le_u32(mut ident.view_of_mut(), 40u64, one_bits)
+    put_le_u32(mut ident.view_of_mut(), 60u64, one_bits)
+    for i in 0u64..history_count.to_u64() {
+        if !wr_bytes(out_va + i * INPUT_TRANSFORM_SIZE, ident.view_of()) {
+            return fail_bool(ERR_NOACCESS)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_get_physical_device_rect(device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(out_va, 16u64, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some((dev_rect, _disp_rect)) = Win32uEHost.get_pointer_device_rects(device) else {
+        return WIN_FALSE
+    }
+    if !wr_rect(out_va, dev_rect) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_get_pointer_device_orientation(device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_buffer(out_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let .Some(info) = find_pointer_device(device) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if !wr_u32(out_va, info.orientation) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_discard_pointer_frame_messages(id: u32) -> i32 needs { Win32uEHost } {
+    Win32uEHost.discard_pointer_frame(id)
+}
+
+priv fn fn_ghost_window_from_hung_window(hwnd: u64) -> u64 needs { Win32uEHost } {
+    Win32uEHost.window_ghost_from_hung(hwnd)
+}
+
+/// `NtUserGetCIMSSM` (re-export of `user32!GetCurrentInputMessageSource`).
+priv fn fn_get_cimssm(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_va == 0u64 || !valid_buffer(out_va, 8u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    Win32uEHost.get_current_input_message_source(out_va)
+}
+
+/// `NtUserGetGestureExtArgs` (re-export of `user32!GetGestureExtraArgs`).
+priv fn fn_get_gesture_ext_args(
+    handle: u64,
+    count: u32,
+    args_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    match Win32uEHost.get_gesture_extra_args(handle) {
+        .Err { win32_code } => fail_bool(win32_code)
+        .Found { info_extra, extra } => {
+            if extra.is_empty() && info_extra == 0u32 {
+                return if count == 0u32 { WIN_TRUE } else { fail_bool(ERR_NO_DATA) }
+            }
+            if args_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            if count.to_u64() < extra.len() { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+            if !valid_buffer(args_va, extra.len(), true) || !wr_bytes(args_va, extra.view_of()) {
+                return fail_bool(ERR_INVALID_ADDRESS)
+            }
+            WIN_TRUE
+        }
+    }
+}

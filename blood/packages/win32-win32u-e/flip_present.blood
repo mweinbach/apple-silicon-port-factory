@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/flip110/present472.rs and
+// Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local FlipManager presentations (`flip110/present472`, 8 exports) plus
+/// KMT pending-token hooks (`flip_mark_pending`, `flip_pending_complete`,
+/// `flip_pending_drop`, `flip_pending_retired`, `flip_on_token_close`).
+namespace win32_win32u_e
+
+priv const MAX_FLIP_READY_QUEUE: u64 = 32u64
+priv const MAX_FLIP_READY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn flip_local_consumer(mgr: FlipManager) -> bool {
+    match mgr.consumer {
+        .Disconnected => false
+        .Connected => true
+        .DwmBound => mgr.consumer_handles != 0u64
+    }
+}
+
+priv fn flip_outputs_ok(a: u64, n: u64, b: u64, m: u64) -> Result<(), u32> needs { Win32uEHost } {
+    if (n != 0u64 && a == 0u64) || (m != 0u64 && b == 0u64) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if ranges_overlap(a, n, b, m) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if (n != 0u64 && !valid_io(a, n, true)) || (m != 0u64 && !valid_io(b, m, true)) {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    .Ok(())
+}
+
+priv fn flip_append_cmd(
+    mut out: Vec<u8>,
+    cmd_kind: u32,
+    id: u64,
+    has_bid: bool,
+    bid: u64,
+    props: Option<view FlipPropertySet>,
+) -> Result<(), u32> {
+    let plen: u64 = if props is .Some(p) { p.serialized_size.to_u64() } else { 0u64 }
+    let header: u64 = if cmd_kind <= 1u32 {
+        16u64
+    } else if cmd_kind <= 3u32 {
+        24u64
+    } else {
+        32u64
+    }
+    let size = header + plen
+    if out.len() + size > MAX_PROPERTY_SET_BYTES { return .Err(STATUS_NO_MEMORY) }
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.push_u64_le(cmd_kind.to_u64())
+    b.push_u64_le(id)
+    if has_bid { b.push_u64_le(bid) }
+    if cmd_kind >= 2u32 {
+        b.push_u64_le(plen)
+        if props is .Some(p) {
+            for i in 0u64..p.items.len() {
+                let g = p.items[i].guid
+                for k in 0u64..16u64 { b.push_byte(g[k]) }
+                b.push_u32_le(mask_u32(p.items[i].data.len()))
+                b.push_bytes(p.items[i].data.view_of())
+            }
+        }
+    }
+    let bv = b.view_of()
+    for i in 0u64..bv.len() { out.push(bv[i]) }
+    .Ok(())
+}
+
+priv fn flip_clone_buf_map(m: Map<u64, u64>) -> Map<u64, u64> {
+    let out = Map.new<u64, u64>()
+    let keys = clone_u64_vec(m.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.lookup(k) is .Some(v) { out.insert(k, v) }
+    }
+    move out
+}
+
+priv fn flip_clone_cv_map(m: Map<u64, ContentVersion>) -> Map<u64, ContentVersion> {
+    let out = Map.new<u64, ContentVersion>()
+    let keys = clone_u64_vec(m.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.lookup(k) is .Some(v) { out.insert(k, v) }
+    }
+    move out
+}
+
+priv fn flip_snapshot(
+    mut state: Win32uEState,
+    mgr: FlipManager,
+    target_qpc: u64,
+    discardable: bool,
+    move properties: Vec<u8>,
+) -> Result<FlipUpdate, u32> needs { Win32uEHost } {
+    if mgr.pool_buffers.len() > 4096u64 || mgr.contents.len() > 4096u64 {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let has_tail = !mgr.ready.is_empty()
+    let prev_bufs = if has_tail {
+        flip_clone_buf_map(mgr.ready[mgr.ready.len() - 1u64].buffers)
+    } else {
+        flip_clone_buf_map(mgr.present_buffers)
+    }
+    let prev_contents = if has_tail {
+        flip_clone_cv_map(mgr.ready[mgr.ready.len() - 1u64].contents)
+    } else {
+        flip_clone_cv_map(mgr.present_contents)
+    }
+
+    let commands = Vec.new<u8>()
+    let out_bufs = Map.new<u64, u64>()
+    let out_contents = Map.new<u64, ContentVersion>()
+    let out_used = Vec.new<UsedBinding>()
+    let obj_to_bid = Map.new<u64, u64>()
+
+    let pb_keys = clone_u64_vec(prev_bufs.keys_view())
+    for i in 0u64..pb_keys.len() {
+        let id = pb_keys[i]
+        let old_obj = prev_bufs.lookup(id) ?? 0u64
+        if (mgr.pool_buffers.lookup(id) ?? 0u64) != old_obj {
+            if flip_append_cmd(mut commands, 0u32, id, false, 0u64, .None) is .Err(st) {
+                return .Err(st)
+            }
+        }
+    }
+    let pc_keys = clone_u64_vec(prev_contents.keys_view())
+    for i in 0u64..pc_keys.len() {
+        let id = pc_keys[i]
+        let old_gen = if prev_contents.lookup(id) is .Some(v) { v.generation } else { 0u64 }
+        let cur_gen = if mgr.contents.get_view(id) is .Some(c) { c.generation } else { 0u64 }
+        if cur_gen == 0u64 || cur_gen != old_gen {
+            if flip_append_cmd(mut commands, 1u32, id, false, 0u64, .None) is .Err(st) {
+                return .Err(st)
+            }
+        }
+    }
+
+    let cb_keys = clone_u64_vec(mgr.pool_buffers.keys_view())
+    for i in 0u64..cb_keys.len() {
+        let id = cb_keys[i]
+        let buf_obj = mgr.pool_buffers.lookup(id) ?? 0u64
+        let .Some(bv) = state.flip_buffers.get_view(buf_obj) else {
+            flip_release_buffer_map(mut state, out_bufs)
+            return .Err(STATUS_INVALID_HANDLE)
+        }
+        let chk = Win32uEHost.kmt_check_flip_resource(bv.shared_resource_ref, bv.adapter_luid)
+        if chk != STATUS_SUCCESS {
+            flip_release_buffer_map(mut state, out_bufs)
+            return .Err(chk)
+        }
+        let same = (prev_bufs.lookup(id) ?? 0u64) == buf_obj
+        if !same {
+            let app_res = match bv.properties {
+                .Some(p) => flip_append_cmd(mut commands, 2u32, id, false, 0u64, .Some(p))
+                .None => flip_append_cmd(mut commands, 2u32, id, false, 0u64, .None)
+            }
+            if app_res is .Err(st) {
+                flip_release_buffer_map(mut state, out_bufs)
+                return .Err(st)
+            }
+        }
+        obj_to_bid.insert(buf_obj, id)
+        flip_buf_add_ref(mut state, buf_obj)
+        out_bufs.insert(id, buf_obj)
+    }
+
+    let cc_keys = clone_u64_vec(mgr.contents.keys_view())
+    for i in 0u64..cc_keys.len() {
+        let id = cc_keys[i]
+        let .Some(c) = mgr.contents.get_view(id) else { continue }
+        let old_gen = if prev_contents.lookup(id) is .Some(v) { v.generation } else { 0u64 }
+        if old_gen == 0u64 || old_gen != c.generation {
+            let app_res = match c.properties {
+                .Some(p) => flip_append_cmd(mut commands, 3u32, id, false, 0u64, .Some(p))
+                .None => flip_append_cmd(mut commands, 3u32, id, false, 0u64, .None)
+            }
+            if app_res is .Err(st) {
+                flip_release_buffer_map(mut state, out_bufs)
+                return .Err(st)
+            }
+        }
+        let bound_bid: u64 = 0u64
+        let bound_obj: u64 = 0u64
+        if c.bound_buf_obj != 0u64 {
+            let .Some(bid) = obj_to_bid.lookup(c.bound_buf_obj) else {
+                flip_release_buffer_map(mut state, out_bufs)
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            bound_bid = bid
+            bound_obj = c.bound_buf_obj
+        }
+        out_contents.insert(id, ContentVersion {
+            generation: c.generation
+            binding_id: c.binding_id
+            bound_bid
+            bound_buf_obj: bound_obj
+            has_surface: c.has_comp_surface_id
+            surface_luid: c.comp_surface_id
+            has_delta: false
+            delta_start: 0u64
+            delta_end: 0u64
+        })
+    }
+
+    let out_discardable = discardable && commands.is_empty()
+
+    for i in 0u64..cc_keys.len() {
+        let id = cc_keys[i]
+        let .Some(c) = mgr.contents.get_view(id) else { continue }
+        let old_binding = if prev_contents.lookup(id) is .Some(v) {
+            if v.generation == c.generation { v.binding_id } else { 0u64 }
+        } else {
+            0u64
+        }
+        if old_binding == c.binding_id { continue }
+        let start = commands.len()
+        if c.bound_buf_obj != 0u64 {
+            let .Some(bid) = obj_to_bid.lookup(c.bound_buf_obj) else {
+                flip_update_drop(mut state, FlipUpdate { discardable: out_discardable, target_qpc, commands: move commands, properties: move properties, buffers: move out_bufs, contents: move out_contents, used: move out_used })
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let app_res = match c.bound_properties {
+                .Some(p) => flip_append_cmd(mut commands, 4u32, id, true, bid, .Some(p))
+                .None => flip_append_cmd(mut commands, 4u32, id, true, bid, .None)
+            }
+            if app_res is .Err(st) {
+                flip_update_drop(mut state, FlipUpdate { discardable: out_discardable, target_qpc, commands: move commands, properties: move properties, buffers: move out_bufs, contents: move out_contents, used: move out_used })
+                return .Err(st)
+            }
+            if flip_buf_usage_refs(state, c.bound_buf_obj) == 0xFFFF_FFFFu32 {
+                flip_update_drop(mut state, FlipUpdate { discardable: out_discardable, target_qpc, commands: move commands, properties: move properties, buffers: move out_bufs, contents: move out_contents, used: move out_used })
+                return .Err(STATUS_INTEGER_OVERFLOW)
+            }
+            flip_buf_add_usage(mut state, c.bound_buf_obj)
+            flip_buf_add_ref(mut state, c.bound_buf_obj)
+            out_used.push(UsedBinding { cid: id, bid, buf_obj: c.bound_buf_obj })
+        } else {
+            if flip_append_cmd(mut commands, 4u32, id, true, 0u64, .None) is .Err(st) {
+                flip_update_drop(mut state, FlipUpdate { discardable: out_discardable, target_qpc, commands: move commands, properties: move properties, buffers: move out_bufs, contents: move out_contents, used: move out_used })
+                return .Err(st)
+            }
+        }
+        if out_contents.lookup(id) is .Some(cv) {
+            out_contents.insert(id, ContentVersion {
+                generation: cv.generation
+                binding_id: cv.binding_id
+                bound_bid: cv.bound_bid
+                bound_buf_obj: cv.bound_buf_obj
+                has_surface: cv.has_surface
+                surface_luid: cv.surface_luid
+                has_delta: true
+                delta_start: start
+                delta_end: commands.len()
+            })
+        }
+    }
+
+    if has_tail {
+        let tail_idx = mgr.ready.len() - 1u64
+        if mgr.ready[tail_idx].discardable && mgr.ready[tail_idx].target_qpc == target_qpc {
+            let carry: u64 = 0u64
+            let tkeys = clone_u64_vec(mgr.ready[tail_idx].contents.keys_view())
+            for i in 0u64..tkeys.len() {
+                let cid = tkeys[i]
+                if mgr.ready[tail_idx].contents.lookup(cid) is .Some(old) {
+                    if old.has_delta {
+                        if out_contents.lookup(cid) is .Some(cur) {
+                            if !cur.has_delta && cur.generation == old.generation {
+                                carry += old.delta_end - old.delta_start
+                            }
+                        }
+                    }
+                }
+            }
+            if commands.len() + carry > MAX_PROPERTY_SET_BYTES {
+                flip_update_drop(mut state, FlipUpdate { discardable: out_discardable, target_qpc, commands: move commands, properties: move properties, buffers: move out_bufs, contents: move out_contents, used: move out_used })
+                return .Err(STATUS_NO_MEMORY)
+            }
+        }
+    }
+
+    .Ok(FlipUpdate {
+        discardable: out_discardable
+        target_qpc
+        commands: move commands
+        properties: move properties
+        buffers: move out_bufs
+        contents: move out_contents
+        used: move out_used
+    })
+}
+
+priv fn flip_inherit_bindings(
+    mut state: Win32uEState,
+    mut upd: FlipUpdate,
+    mut tail: FlipUpdate,
+    base: Map<u64, ContentVersion>,
+) needs { Win32uEHost } {
+    // 1. Suppress unbind deltas that undo the discarded tail against an already-unbound base.
+    loop {
+        let found = false
+        let rstart: u64 = 0u64
+        let rend: u64 = 0u64
+        let ukeys = clone_u64_vec(upd.contents.keys_view())
+        for i in 0u64..ukeys.len() {
+            let cid = ukeys[i]
+            let .Some(cur) = upd.contents.lookup(cid) else { continue }
+            if !cur.has_delta || cur.bound_buf_obj != 0u64 { continue }
+            let .Some(old) = tail.contents.lookup(cid) else { continue }
+            let .Some(prev) = base.lookup(cid) else { continue }
+            if old.generation != cur.generation || prev.generation != cur.generation || !old.has_delta || prev.bound_buf_obj != 0u64 {
+                continue
+            }
+            rstart = cur.delta_start
+            rend = cur.delta_end
+            upd.contents.insert(cid, ContentVersion {
+                generation: cur.generation
+                binding_id: cur.binding_id
+                bound_bid: cur.bound_bid
+                bound_buf_obj: cur.bound_buf_obj
+                has_surface: cur.has_surface
+                surface_luid: cur.surface_luid
+                has_delta: false
+                delta_start: 0u64
+                delta_end: 0u64
+            })
+            found = true
+            break
+        }
+        if !found { break }
+        let dlen = rend - rstart
+        let next_cmds = Vec.with_capacity<u8>(upd.commands.len() - dlen)
+        for k in 0u64..rstart { next_cmds.push(upd.commands[k]) }
+        for k in rend..upd.commands.len() { next_cmds.push(upd.commands[k]) }
+        upd.commands = move next_cmds
+        for i in 0u64..ukeys.len() {
+            let cid = ukeys[i]
+            if upd.contents.lookup(cid) is .Some(cv) {
+                if cv.has_delta && cv.delta_start >= rend {
+                    upd.contents.insert(cid, ContentVersion {
+                        generation: cv.generation
+                        binding_id: cv.binding_id
+                        bound_bid: cv.bound_bid
+                        bound_buf_obj: cv.bound_buf_obj
+                        has_surface: cv.has_surface
+                        surface_luid: cv.surface_luid
+                        has_delta: true
+                        delta_start: cv.delta_start - dlen
+                        delta_end: cv.delta_end - dlen
+                    })
+                }
+            }
+        }
+    }
+
+    // 2. Carry forward surviving deltas from the discarded tail.
+    let ukeys2 = clone_u64_vec(upd.contents.keys_view())
+    for i in 0u64..ukeys2.len() {
+        let cid = ukeys2[i]
+        let .Some(cur) = upd.contents.lookup(cid) else { continue }
+        if cur.has_delta { continue }
+        let .Some(old) = tail.contents.lookup(cid) else { continue }
+        if old.generation != cur.generation || (old.bound_buf_obj != 0u64) != (cur.bound_buf_obj != 0u64) {
+            continue
+        }
+        if old.has_delta {
+            let start = upd.commands.len()
+            for k in old.delta_start..old.delta_end {
+                upd.commands.push(tail.commands[k])
+            }
+            upd.contents.insert(cid, ContentVersion {
+                generation: cur.generation
+                binding_id: cur.binding_id
+                bound_bid: cur.bound_bid
+                bound_buf_obj: cur.bound_buf_obj
+                has_surface: cur.has_surface
+                surface_luid: cur.surface_luid
+                has_delta: true
+                delta_start: start
+                delta_end: upd.commands.len()
+            })
+        }
+    }
+
+    // 3. Transfer unchanged usage-ref holds directly so availability does not pulse.
+    let tused = std.mem.take(mut tail.used)
+    for i in 0u64..tused.len() {
+        let u = tused[i]
+        let a_bid = if upd.contents.lookup(u.cid) is .Some(c) { c.binding_id } else { 0u64 }
+        let b_bid = if tail.contents.lookup(u.cid) is .Some(c) { c.binding_id } else { 0u64 }
+        if a_bid != 0u64 && a_bid == b_bid {
+            upd.used.push(u)
+        } else {
+            flip_buf_remove_usage(mut state, u.buf_obj)
+            flip_buf_release(mut state, u.buf_obj)
+        }
+    }
+    let tbufs = std.mem.take(mut tail.buffers)
+    flip_release_buffer_map(mut state, tbufs)
+}
+
+priv fn flip_clear_producer_bindings(mut state: Win32uEState, mut mgr: FlipManager) needs { Win32uEHost } {
+    let ckeys = clone_u64_vec(mgr.contents.keys_view())
+    for i in 0u64..ckeys.len() {
+        let ck = ckeys[i]
+        if mgr.contents.remove(ck) is .Some(c) {
+            if c.bound_buf_obj != 0u64 {
+                flip_buf_remove_usage(mut state, c.bound_buf_obj)
+                flip_buf_release(mut state, c.bound_buf_obj)
+                c.bound_buf_obj = 0u64
+            }
+            c.binding_id = 0u64
+            c.bound_properties = .None
+            mgr.contents.insert(ck, move c)
+        }
+    }
+}
+
+priv fn flip_adjust_consumer_usage(
+    mut state: Win32uEState,
+    mgr: FlipManager,
+    bid: u64,
+    add: bool,
+) -> u32 needs { Win32uEHost } {
+    let .Some(buf_obj) = mgr.present_buffers.lookup(bid) else { return STATUS_INVALID_PARAMETER }
+    if add {
+        if flip_buf_usage_refs(state, buf_obj) == 0xFFFF_FFFFu32 { return STATUS_INTEGER_OVERFLOW }
+        flip_buf_add_usage(mut state, buf_obj)
+    } else {
+        flip_buf_remove_usage(mut state, buf_obj)
+    }
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Token & KMT lifecycle hooks
+// ---------------------------------------------------------------------------
+
+/// Notify that a flip token handle's last alias was closed (`CloseHandle`).
+pub fn flip_on_token_close(mut state: Win32uEState, token_id: u64) needs { Win32uEHost } {
+    if state.destroyed { return }
+    let .Some(tok) = state.flip_tokens.remove(token_id) else { return }
+    let .Some(mgr) = state.flip_managers.remove(tok.manager_id) else { return }
+    if tok.action is .Present { revision, .. } {
+        if mgr.staged.is_some() && mgr.staged_revision == revision {
+            flip_drop_staged(mut state, mut mgr)
+        }
+    }
+    if mgr.ref_count > 0u32 { mgr.ref_count -= 1u32 }
+    flip_mgr_put(mut state, tok.manager_id, move mgr)
+}
+
+/// Submit a flip token handle into KMT pending execution. Returns `pending_id`.
+pub fn flip_mark_pending(
+    mut state: Win32uEState,
+    token_h: u64,
+    luid: u64,
+) -> Result<u64, u32> needs { Win32uEHost } {
+    if state.destroyed || is_pseudo_or_null_handle(token_h) { return .Err(STATUS_INVALID_HANDLE) }
+    let .Some(token_id) = Win32uEHost.handle_get_flip_token(token_h) else {
+        if Win32uEHost.handle_is_known(token_h) { return .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    let .Some(tok) = state.flip_tokens.lookup(token_id) else { return .Err(STATUS_INVALID_HANDLE) }
+    if tok.action is .None { return .Err(STATUS_UNSUCCESSFUL) }
+    let .Some(mgr) = state.flip_managers.remove(tok.manager_id) else { return .Err(STATUS_INVALID_HANDLE) }
+    let res = flip_mark_pending_inner(mut state, tok, mut mgr, luid)
+    state.flip_managers.insert(tok.manager_id, move mgr)
+    let pending_id = match res {
+        .Ok(pid) => pid
+        .Err(st) => { return .Err(st) }
+    }
+    state.flip_tokens.insert(token_id, FlipToken {
+        manager_id: tok.manager_id
+        epoch: tok.epoch
+        action: .None
+    })
+    .Ok(pending_id)
+}
+
+priv fn flip_mark_pending_inner(
+    mut state: Win32uEState,
+    tok: FlipToken,
+    mut mgr: FlipManager,
+    luid: u64,
+) -> Result<u64, u32> needs { Win32uEHost } {
+    match tok.action {
+        .None => { return .Err(STATUS_UNSUCCESSFUL) }
+        .Present { revision, id, keep } => {
+            if tok.epoch != mgr.epoch || !flip_local_consumer(mgr) {
+                return .Err(STATUS_UNSUCCESSFUL)
+            }
+            if mgr.staged.is_none()
+                || mgr.staged_revision != revision
+                || mgr.submitted == std.u64.MAX
+                || (mgr.submitted + 1u64) != id
+                || mgr.waiting.is_some()
+            {
+                return .Err(STATUS_UNSUCCESSFUL)
+            }
+            let .Some(staged_v) = mgr.staged else { return .Err(STATUS_UNSUCCESSFUL) }
+            let sb_keys = clone_u64_vec(staged_v.buffers.keys_view())
+            for i in 0u64..sb_keys.len() {
+                let buf_obj = staged_v.buffers.lookup(sb_keys[i]) ?? 0u64
+                let .Some(bv) = state.flip_buffers.get_view(buf_obj) else { return .Err(STATUS_INVALID_HANDLE) }
+                if bv.adapter_luid != luid { return .Err(STATUS_INVALID_PARAMETER) }
+                let chk = Win32uEHost.kmt_check_flip_resource(bv.shared_resource_ref, luid)
+                if chk != STATUS_SUCCESS { return .Err(chk) }
+            }
+            let total_bytes = staged_v.commands.len() + staged_v.properties.len()
+            for i in 0u64..mgr.ready.len() {
+                total_bytes += mgr.ready[i].commands.len() + mgr.ready[i].properties.len()
+            }
+            if mgr.ready.len() >= MAX_FLIP_READY_QUEUE || total_bytes > MAX_FLIP_READY_BYTES {
+                return .Err(STATUS_NO_MEMORY)
+            }
+            mgr.waiting = std.mem.take(mut mgr.staged)
+            mgr.staged_revision = 0u64
+            mgr.submitted = id
+            if !keep { flip_clear_producer_bindings(mut state, mut mgr) }
+        }
+        .Return { .. } => {}
+    }
+    mgr.ref_count = sat_add_u32(mgr.ref_count, 1u32)
+    let pid = alloc_seq_id(mut state)
+    state.flip_pending.insert(pid, PendingFlip {
+        manager_id: tok.manager_id
+        epoch: tok.epoch
+        action: tok.action
+    })
+    .Ok(pid)
+}
+
+pub fn flip_pending_retired(state: Win32uEState, pending_id: u64) -> bool {
+    let .Some(pf) = state.flip_pending.lookup(pending_id) else { return true }
+    if pf.action is .Return { .. } { return false }
+    let .Some(mgr) = state.flip_managers.get_view(pf.manager_id) else { return true }
+    pf.epoch != mgr.epoch
+}
+
+pub fn flip_pending_complete(mut state: Win32uEState, pending_id: u64) needs { Win32uEHost } {
+    if state.destroyed { return }
+    let .Some(pf) = state.flip_pending.remove(pending_id) else { return }
+    let .Some(mgr) = state.flip_managers.remove(pf.manager_id) else { return }
+    let is_ret = match pf.action {
+        .Return { .. } => false
+        _ => pf.epoch != mgr.epoch
+    }
+    if !is_ret {
+        match pf.action {
+            .Present { .. } => {
+                if std.mem.take(mut mgr.waiting) is .Some(upd) {
+                    let rlen = mgr.ready.len()
+                    let should_merge = rlen > 0u64
+                        && mgr.ready[rlen - 1u64].discardable
+                        && mgr.ready[rlen - 1u64].target_qpc == upd.target_qpc
+                    if should_merge {
+                        match (try mgr.ready.pop()).ok() {
+                            .Some(t) => {
+                                let base = if !mgr.ready.is_empty() {
+                                    flip_clone_cv_map(mgr.ready[mgr.ready.len() - 1u64].contents)
+                                } else {
+                                    flip_clone_cv_map(mgr.present_contents)
+                                }
+                                flip_inherit_bindings(mut state, mut upd, mut t, base)
+                            }
+                            .None => {}
+                        }
+                    }
+                    mgr.ready.push(move upd)
+                    Win32uEHost.event_set(mgr.consumer_event_id)
+                }
+            }
+            .Return { bid } => {
+                let _ = flip_adjust_consumer_usage(mut state, mgr, bid, false)
+            }
+            .None => {}
+        }
+    }
+    if mgr.ref_count > 0u32 { mgr.ref_count -= 1u32 }
+    flip_mgr_put(mut state, pf.manager_id, move mgr)
+}
+
+pub fn flip_pending_drop(mut state: Win32uEState, pending_id: u64) needs { Win32uEHost } {
+    if state.destroyed { return }
+    let .Some(pf) = state.flip_pending.remove(pending_id) else { return }
+    let .Some(mgr) = state.flip_managers.remove(pf.manager_id) else { return }
+    if pf.action is .Present { id, .. } {
+        if pf.epoch == mgr.epoch && mgr.submitted == id {
+            if std.mem.take(mut mgr.waiting) is .Some(w) { flip_update_drop(mut state, w) }
+        }
+    }
+    if mgr.ref_count > 0u32 { mgr.ref_count -= 1u32 }
+    flip_mgr_put(mut state, pf.manager_id, move mgr)
+}
+
+// ---------------------------------------------------------------------------
+// 8 present472 exports
+// ---------------------------------------------------------------------------
+
+priv fn fn_tm_create_flip_token_handle(
+    mut state: Win32uEState,
+    h: u64,
+    qpc_va: u64,
+    keep: i32,
+    discardable: i32,
+    count: u32,
+    props_va: u64,
+    out_va: u64,
+    pid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let requested = if qpc_va == 0u64 {
+        0u64
+    } else {
+        match flip_read_u64(qpc_va) { .Ok(v) => v, .Err(st) => { return st } }
+    }
+    let props_bytes = match capture_property_set(count, props_va) {
+        .Ok(.Some(ps)) => propset_serialize(ps)
+        .Ok(.None) => []
+        .Err(st) => { return st }
+    }
+    let pid_len = if pid_va == 0u64 { 0u64 } else { 8u64 }
+    if flip_outputs_ok(out_va, 8u64, pid_va, pid_len) is .Err(st) { return st }
+
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = create_flip_token_inner(mut state, mgr_id, mut mgr, requested, keep != 0i32, discardable != 0i32, move props_bytes, out_va, pid_va)
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn create_flip_token_inner(
+    mut state: Win32uEState,
+    mgr_id: u64,
+    mut mgr: FlipManager,
+    requested: u64,
+    keep: bool,
+    discardable: bool,
+    move props_bytes: Vec<u8>,
+    out_va: u64,
+    pid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !mgr.producer_connected || !flip_local_consumer(mgr) { return STATUS_NOT_SUPPORTED }
+    let target = if requested == 0u64 {
+        mgr.target_qpc
+    } else if mgr.consumer == .DwmBound && requested >= mgr.target_qpc {
+        requested
+    } else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if mgr.waiting.is_some() || mgr.staged.is_some() { return STATUS_UNSUCCESSFUL }
+    let .Some(id) = checked_add64(mgr.submitted, 1u64) else { return STATUS_INTEGER_OVERFLOW }
+    let update = match flip_snapshot(mut state, mgr, target, discardable, move props_bytes) {
+        .Ok(u) => move u
+        .Err(st) => { return st }
+    }
+    let pid_len = if pid_va == 0u64 { 0u64 } else { 8u64 }
+    if flip_outputs_ok(out_va, 8u64, pid_va, pid_len) is .Err(st) {
+        flip_update_drop(mut state, update)
+        return st
+    }
+    if pid_va != 0u64 {
+        if flip_write_u64(pid_va, id) is .Err(st) {
+            flip_update_drop(mut state, update)
+            return st
+        }
+    }
+    let token_id = alloc_seq_id(mut state)
+    let .Some(th) = Win32uEHost.handle_alloc_flip_token(token_id) else {
+        flip_update_drop(mut state, update)
+        return STATUS_NO_MEMORY
+    }
+    if flip_write_u64(out_va, th) is .Err(st) {
+        Win32uEHost.close_handle(th)
+        flip_update_drop(mut state, update)
+        return st
+    }
+    let rev = alloc_seq_id(mut state)
+    state.flip_tokens.insert(token_id, FlipToken {
+        manager_id: mgr_id
+        epoch: mgr.epoch
+        action: .Present { revision: rev, id, keep }
+    })
+    mgr.ref_count = sat_add_u32(mgr.ref_count, 1u32)
+    mgr.target_qpc = target
+    mgr.staged_revision = rev
+    mgr.staged = .Some(move update)
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_present_cancel(
+    mut state: Win32uEState,
+    h: u64,
+    qpc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_PRODUCER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let target = if qpc_va == 0u64 {
+        0u64
+    } else {
+        match flip_read_u64(qpc_va) { .Ok(v) => v, .Err(st) => { return st } }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = if !mgr.producer_connected || !flip_local_consumer(mgr) {
+        STATUS_NOT_SUPPORTED
+    } else {
+        mgr.target_qpc = target
+        STATUS_SUCCESS
+    }
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn fn_tm_create_flip_return_token_handle(
+    mut state: Win32uEState,
+    h: u64,
+    bid_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if bid_va == 0u64 || out_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    if flip_outputs_ok(out_va, 8u64, 0u64, 0u64) is .Err(st) { return st }
+    let token_id = alloc_seq_id(mut state)
+    let .Some(th) = Win32uEHost.handle_alloc_flip_token(token_id) else { return STATUS_NO_MEMORY }
+    if flip_write_u64(out_va, th) is .Err(st) {
+        Win32uEHost.close_handle(th)
+        return st
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else {
+        Win32uEHost.close_handle(th)
+        return STATUS_INVALID_HANDLE
+    }
+    mgr.ref_count = sat_add_u32(mgr.ref_count, 1u32)
+    state.flip_managers.insert(mgr_id, move mgr)
+    state.flip_tokens.insert(token_id, FlipToken {
+        manager_id: mgr_id
+        epoch: 0u64
+        action: .Return { bid }
+    })
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_consumer_begin_process_present(
+    mut state: Win32uEState,
+    h: u64,
+    bytes_va: u64,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if h == 0u64 { return STATUS_INVALID_PARAMETER }
+    if flip_outputs_ok(bytes_va, 4u64, props_va, 4u64) is .Err(st) { return st }
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = begin_process_present_inner(mut state, mut mgr, bytes_va, props_va)
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}
+
+priv fn begin_process_present_inner(
+    mut state: Win32uEState,
+    mut mgr: FlipManager,
+    bytes_va: u64,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if mgr.active.is_some() || mgr.ready.is_empty() { return STATUS_UNSUCCESSFUL }
+    let added = Map.new<u64, u32>()
+    let fkeys = clone_u64_vec(mgr.ready[0u64].contents.keys_view())
+    for i in 0u64..fkeys.len() {
+        let cid = fkeys[i]
+        let .Some(next) = mgr.ready[0u64].contents.lookup(cid) else { continue }
+        if next.bound_buf_obj == 0u64 { continue }
+        let same = if mgr.present_contents.lookup(cid) is .Some(old) {
+            old.generation == next.generation && old.bound_buf_obj == next.bound_buf_obj
+        } else {
+            false
+        }
+        if !same {
+            let cur = added.lookup(next.bound_bid) ?? 0u32
+            added.insert(next.bound_bid, cur + 1u32)
+        }
+    }
+    let akeys = clone_u64_vec(added.keys_view())
+    for i in 0u64..akeys.len() {
+        let bid = akeys[i]
+        let inc = added.lookup(bid) ?? 0u32
+        let buf_obj = mgr.ready[0u64].buffers.lookup(bid) ?? 0u64
+        if checked_add32(flip_buf_usage_refs(state, buf_obj), inc).is_none() {
+            return STATUS_INTEGER_OVERFLOW
+        }
+    }
+    let cmd_len = mask_u32(mgr.ready[0u64].commands.len())
+    let prop_len = mask_u32(mgr.ready[0u64].properties.len())
+    if flip_write_u32(bytes_va, cmd_len) is .Err(st) { return st }
+    if flip_write_u32(props_va, prop_len) is .Err(st) { return st }
+
+    let .Ok(upd) = try mgr.ready.remove(0u64) else { return STATUS_UNSUCCESSFUL }
+    for i in 0u64..fkeys.len() {
+        if upd.contents.lookup(fkeys[i]) is .Some(cv) {
+            if cv.has_delta && cv.has_surface {
+                surf_notify_frame(mut state, cv.surface_luid)
+            }
+        }
+    }
+    let pkeys = clone_u64_vec(mgr.present_contents.keys_view())
+    for i in 0u64..pkeys.len() {
+        let cid = pkeys[i]
+        let .Some(old) = mgr.present_contents.lookup(cid) else { continue }
+        if old.bound_buf_obj == 0u64 { continue }
+        let still = if upd.contents.lookup(cid) is .Some(next) {
+            old.generation == next.generation && old.bound_buf_obj == next.bound_buf_obj
+        } else {
+            false
+        }
+        if !still {
+            flip_buf_remove_usage(mut state, old.bound_buf_obj)
+        }
+    }
+    let old_pbufs = std.mem.take(mut mgr.present_buffers)
+    mgr.present_buffers = std.mem.take(mut upd.buffers)
+    mgr.present_contents = std.mem.take(mut upd.contents)
+    for i in 0u64..akeys.len() {
+        let bid = akeys[i]
+        let inc = added.lookup(bid) ?? 0u32
+        let buf_obj = mgr.present_buffers.lookup(bid) ?? 0u64
+        for _ in 0u64..inc.to_u64() { flip_buf_add_usage(mut state, buf_obj) }
+    }
+    flip_release_buffer_map(mut state, old_pbufs)
+    mgr.active = .Some(move upd)
+    if mgr.ready.is_empty() {
+        Win32uEHost.event_reset(mgr.consumer_event_id)
+    }
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_consumer_acquire_present(
+    state: Win32uEState,
+    h: u64,
+    bytes: u32,
+    props: u32,
+    cmds_va: u64,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if (bytes > 0u32 && cmds_va == 0u64) || (props > 0u32 && props_va == 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.get_view(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let .Some(upd) = mgr.active else { return STATUS_UNSUCCESSFUL }
+    if bytes.to_u64() != upd.commands.len() || props.to_u64() != upd.properties.len() {
+        return STATUS_INVALID_PARAMETER
+    }
+    if flip_outputs_ok(cmds_va, bytes.to_u64(), props_va, props.to_u64()) is .Err(st) { return st }
+    if flip_write_bytes(cmds_va, upd.commands.view_of()) is .Err(st) { return st }
+    match flip_write_bytes(props_va, upd.properties.view_of()) {
+        .Ok(()) => STATUS_SUCCESS
+        .Err(st) => st
+    }
+}
+
+priv fn fn_flip_consumer_end_process_present(
+    mut state: Win32uEState,
+    h: u64,
+) -> u32 needs { Win32uEHost } {
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    if std.mem.take(mut mgr.active) is .Some(a) { flip_update_drop(mut state, a) }
+    state.flip_managers.insert(mgr_id, move mgr)
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_consumer_query_buffer_info(
+    state: Win32uEState,
+    h: u64,
+    bid_va: u64,
+    luid_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if h == 0u64 || bid_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if flip_outputs_ok(luid_va, 8u64, out_va, 8u64) is .Err(st) { return st }
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let .Some(mgr) = state.flip_managers.get_view(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let .Some(buf_obj) = mgr.present_buffers.lookup(bid) else { return STATUS_INVALID_PARAMETER }
+    let .Some(bv) = state.flip_buffers.get_view(buf_obj) else { return STATUS_INVALID_PARAMETER }
+    let chk = Win32uEHost.kmt_check_flip_resource(bv.shared_resource_ref, bv.adapter_luid)
+    if chk != STATUS_SUCCESS { return chk }
+    if flip_write_u64(luid_va, bv.adapter_luid) is .Err(st) { return st }
+    let .Some(rh) = Win32uEHost.kmt_insert_resource_handle(bv.shared_resource_ref) else {
+        return STATUS_NO_MEMORY
+    }
+    if flip_write_u64(out_va, rh) is .Err(st) {
+        Win32uEHost.close_handle(rh)
+        return st
+    }
+    STATUS_SUCCESS
+}
+
+priv fn fn_flip_consumer_adjust_usage_reference(
+    mut state: Win32uEState,
+    h: u64,
+    bid_va: u64,
+    add: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if h == 0u64 || bid_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
+    let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(mgr) = state.flip_managers.remove(mgr_id) else { return STATUS_INVALID_HANDLE }
+    let st = flip_adjust_consumer_usage(mut state, mgr, bid, add != 0u32)
+    state.flip_managers.insert(mgr_id, move mgr)
+    st
+}

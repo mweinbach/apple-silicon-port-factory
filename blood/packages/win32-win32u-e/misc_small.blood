@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{gdi_more,wait152,frame68,
+// policy286,surf74,desktop298,container453}.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Small self-contained `win32u.dll` part-E modules:
+/// `gdi_more`, `wait152`, `frame68`, `policy286`, `surf74`, `desktop298`,
+/// and `container453`.
+namespace win32_win32u_e
+
+// ---------------------------------------------------------------------------
+// gdi_more.rs — NtGdiSetFontXform
+// ---------------------------------------------------------------------------
+
+/// `NtGdiSetFontXform(HDC hdc, DWORD dwxScale, DWORD dwyScale) -> BOOL`.
+priv fn fn_gdi_set_font_xform(hdc: u64, dwx_scale: u32, dwy_scale: u32) -> i32 needs { Win32uEHost } {
+    Win32uEHost.gdi_set_font_xform_bits(hdc, dwx_scale, dwy_scale)
+}
+
+// ---------------------------------------------------------------------------
+// wait152.rs — NtUserSetWaitForQueueAttach
+// ---------------------------------------------------------------------------
+
+/// `NtUserSetWaitForQueueAttach(BOOL wait) -> BOOL`.
+/// Strictly accepts `0` or `1`; any other value returns `FALSE` without
+/// altering `LastError` or thread queue state.
+priv fn fn_set_wait_for_queue_attach(wait: i32) -> i32 needs { Win32uEHost } {
+    if wait != WIN_FALSE && wait != WIN_TRUE {
+        return WIN_FALSE
+    }
+    ret_bool(Win32uEHost.set_wait_for_queue_attach(wait != WIN_FALSE))
+}
+
+// ---------------------------------------------------------------------------
+// frame68.rs — BatchHistory & NtDCompositionGetFrameIdFromBatchId
+// ---------------------------------------------------------------------------
+
+pub const BATCH_FRAME_RING_LEN: u64 = 128u64
+
+pub fn BatchHistory.new() -> BatchHistory {
+    let slots = Vec.with_capacity<BatchFrameSlot>(BATCH_FRAME_RING_LEN)
+    for _ in 0u64..BATCH_FRAME_RING_LEN {
+        slots.push(BatchFrameSlot {})
+    }
+    BatchHistory { slots: move slots, pending: 0u64 }
+}
+
+pub fn BatchHistory.has_pending(h: BatchHistory) -> bool {
+    h.pending != 0u64
+}
+
+pub fn BatchHistory.enqueue(mut h: BatchHistory) {
+    let nxt = h.pending + 1u64
+    h.pending = if nxt > BATCH_FRAME_RING_LEN { BATCH_FRAME_RING_LEN } else { nxt }
+}
+
+pub fn BatchHistory.confirm(mut h: BatchHistory, start_batch_id: u32, frame_id: u64) {
+    let count = h.pending
+    h.pending = 0u64
+    let batch_id = start_batch_id
+    for _ in 0u64..count {
+        let idx = batch_id.to_u64() & (BATCH_FRAME_RING_LEN - 1u64)
+        h.slots[idx] = BatchFrameSlot { batch_id, frame_id }
+        batch_id = if batch_id == 1u32 { 0xFFFF_FFFFu32 } else { wrap_sub_u32(batch_id, 1u32) }
+    }
+}
+
+pub fn BatchHistory.lookup(h: BatchHistory, start_batch_id: u32) -> u64 {
+    let batch_id = start_batch_id
+    if batch_id == 0u32 { return 0u64 }
+    for _ in 0u64..BATCH_FRAME_RING_LEN {
+        let slot = h.slots[batch_id.to_u64() & (BATCH_FRAME_RING_LEN - 1u64)]
+        if slot.batch_id != batch_id { return 0u64 }
+        if slot.frame_id != 0u64 { return slot.frame_id }
+        if batch_id <= 1u32 { return 0u64 }
+        batch_id -= 1u32
+    }
+    0u64
+}
+
+pub fn BatchHistory.confirmed(h: BatchHistory, batch_id: u32) -> Option<u64> {
+    if batch_id == 0u32 { return .None }
+    let slot = h.slots[batch_id.to_u64() & (BATCH_FRAME_RING_LEN - 1u64)]
+    if slot.batch_id == batch_id && slot.frame_id != 0u64 {
+        .Some(slot.frame_id)
+    } else {
+        .None
+    }
+}
+
+/// `NtDCompositionGetFrameIdFromBatchId(ULONG channel, ULONG batch_id, UINT64 *frame_id) -> NTSTATUS`.
+priv fn fn_dcomp_get_frame_id_from_batch_id(
+    channel: u32,
+    batch_id: u32,
+    frame_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if frame_id_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(fid) = Win32uEHost.dcomp_channel_frame_id(channel, batch_id) else {
+        return STATUS_ACCESS_DENIED
+    }
+    if !write_guest_u64_io(frame_id_va, fid) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if fid != 0u64 { STATUS_SUCCESS } else { STATUS_NOT_FOUND }
+}
+
+// ---------------------------------------------------------------------------
+// policy286.rs — NtUserEnableWindowShellWindowManagementBehavior
+// ---------------------------------------------------------------------------
+
+priv const WINDOW_SWM_BEHAVIOR_MASK: u32 = 0x7u32
+priv const WINDOW_SWM_DELEGATE_MOVE: u32 = 0x2u32
+priv const WINDOW_SWM_DELEGATE_SIZE: u32 = 0x4u32
+priv const WINDOW_SWM_SUPPORTED_MASK: u32 = 0x6u32
+priv const MAX_WINDOW_SWM_ENTRIES: u64 = 65536u64
+priv const WM_LBUTTONUP: u32 = 0x0202u32
+
+pub fn policy_on_window_destroyed(mut state: Win32uEState, hwnd: u64) {
+    let _ = state.window_swm_behavior.remove(hwnd)
+}
+
+/// Consumer hook matching `win32kfull!DelegateMoveSizeToShell(pwnd, cmd)`.
+pub fn delegate_move_size_to_shell(
+    state: Win32uEState,
+    hwnd: u64,
+    edge: u64,
+) -> bool needs { Win32uEHost } {
+    if state.destroyed { return false }
+    let required_bit = if edge == 0u64 {
+        WINDOW_SWM_DELEGATE_MOVE
+    } else if edge >= 1u64 && edge <= 8u64 {
+        WINDOW_SWM_DELEGATE_SIZE
+    } else {
+        return false
+    }
+    let cur = state.window_swm_behavior.lookup(hwnd) ?? 0u32
+    if (cur & required_bit) != required_bit {
+        return false
+    }
+    let pos = Win32uEHost.get_message_pos()
+    let px = u16_to_i16((pos & 0xFFFFu32).to_u16()).to_i32()
+    let py = u16_to_i16(((pos >> 16u32) & 0xFFFFu32).to_u16()).to_i32()
+    let client_pt = Win32uEHost.window_screen_to_client(hwnd, Point.new(px, py))
+    let _ = Win32uEHost.post_message(hwnd, WM_LBUTTONUP, 0u64, make_long(client_pt.x, client_pt.y))
+    true
+}
+
+priv fn update_window_swm_behavior(
+    mut state: Win32uEState,
+    hwnd: u64,
+    mask: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let tid = current_tid()
+    if !swm_window_behavior_access(state, tid) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let effective = mask & WINDOW_SWM_BEHAVIOR_MASK
+    let old = state.window_swm_behavior.lookup(hwnd) ?? 0u32
+    let next = (old & (effective ^ 0xFFFF_FFFFu32)) | (flags & effective)
+    if (next & (WINDOW_SWM_SUPPORTED_MASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if next == 0u32 {
+        let _ = state.window_swm_behavior.remove(hwnd)
+    } else {
+        if old == 0u32 && state.window_swm_behavior.len() >= MAX_WINDOW_SWM_ENTRIES {
+            return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+        }
+        state.window_swm_behavior.insert(hwnd, next)
+    }
+    WIN_TRUE
+}
+
+/// `NtUserEnableWindowShellWindowManagementBehavior(HWND hwnd, u32 mask, u32 flags) -> BOOL`.
+priv fn fn_enable_window_shell_window_management_behavior(
+    mut state: Win32uEState,
+    hwnd: u64,
+    mask: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if hwnd == Win32uEHost.desktop_hwnd() {
+        return update_window_swm_behavior(mut state, hwnd, mask, flags)
+    }
+    let .Some(info) = Win32uEHost.window_info(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if info.destroying {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    update_window_swm_behavior(mut state, hwnd, mask, flags)
+}
+
+// ---------------------------------------------------------------------------
+// surf74.rs — PresentRate, NtQueryCompositionSurfaceFrameRate, NtValidateCompositionSurfaceHandle
+// ---------------------------------------------------------------------------
+
+priv fn present_rate_notify(r: PresentRate, now: u32) -> PresentRate {
+    let s0 = r.s0
+    let c0 = r.c0
+    let s1 = r.s1
+    let c1 = r.c1
+    let free: i32 = -1i32
+    if s0 == 0u32 || now < s0 || (now - s0) > 1000u32 {
+        s0 = 0u32
+        c0 = 0u32
+        free = 0i32
+    } else if (now - s0) <= 500u32 {
+        return PresentRate { s0, c0: wrap_add_u32(c0, 1u32), s1, c1 }
+    }
+    if s1 == 0u32 || now < s1 || (now - s1) > 1000u32 {
+        s1 = 0u32
+        c1 = 0u32
+        if free < 0i32 { free = 1i32 }
+    } else if (now - s1) <= 500u32 {
+        return PresentRate { s0, c0, s1, c1: wrap_add_u32(c1, 1u32) }
+    }
+    if free == 0i32 {
+        s0 = now
+        c0 = 1u32
+    } else if free == 1i32 {
+        s1 = now
+        c1 = 1u32
+    }
+    PresentRate { s0, c0, s1, c1 }
+}
+
+priv fn present_rate_fps(r: PresentRate, now: u32) -> u32 {
+    let earliest = now
+    let frames: u32 = 0u32
+    if r.s0 != 0u32 && now >= r.s0 && (now - r.s0) <= 1000u32 {
+        if r.s0 < earliest { earliest = r.s0 }
+        frames = wrap_add_u32(frames, r.c0)
+    }
+    if r.s1 != 0u32 && now >= r.s1 && (now - r.s1) <= 1000u32 {
+        if r.s1 < earliest { earliest = r.s1 }
+        frames = wrap_add_u32(frames, r.c1)
+    }
+    let span = now - earliest
+    if span == 0u32 { return 0u32 }
+    wrap_mul_u32(frames, 1000u32) / span
+}
+
+/// Record a composition-surface frame notification (called by `flip_present` and sibling callers).
+pub fn surf_notify_frame(mut state: Win32uEState, surface_luid: u64) needs { Win32uEHost } {
+    if state.destroyed || surface_luid == 0u64 { return }
+    let now = Win32uEHost.tick_count_ms()
+    let cur = state.surface_rates.lookup(surface_luid) ?? PresentRate {}
+    state.surface_rates.insert(surface_luid, present_rate_notify(cur, now))
+}
+
+/// Forget per-surface rate tracking when a composition surface is destroyed.
+pub fn surf_forget_rate(mut state: Win32uEState, surface_luid: u64) {
+    let _ = state.surface_rates.remove(surface_luid)
+}
+
+/// `NtQueryCompositionSurfaceFrameRate(HANDLE surface, PULONG fps) -> NTSTATUS`.
+priv fn fn_query_composition_surface_frame_rate(
+    state: Win32uEState,
+    surface: u64,
+    fps_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if fps_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let value: u32 = 0u32
+    let st: u32 = if is_pseudo_or_null_handle(surface) {
+        STATUS_INVALID_HANDLE
+    } else {
+        match Win32uEHost.surface_resolve(surface, COMPOSITIONOBJECT_READ) {
+            .Ok((luid, surf_ref)) => {
+                let rate = state.surface_rates.lookup(luid) ?? PresentRate {}
+                value = present_rate_fps(rate, Win32uEHost.tick_count_ms())
+                if surf_ref != 0u64 { Win32uEHost.surface_release(surf_ref) }
+                STATUS_SUCCESS
+            }
+            .Err(err_st) => err_st
+        }
+    }
+    if !write_guest_u32_io(fps_va, value) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    st
+}
+
+/// `NtValidateCompositionSurfaceHandle(HANDLE surface, PLUID luid) -> NTSTATUS`.
+priv fn fn_validate_composition_surface_handle(
+    surface: u64,
+    luid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let out_luid: u64 = 0u64
+    let st: u32 = if is_pseudo_or_null_handle(surface) {
+        STATUS_INVALID_HANDLE
+    } else {
+        match Win32uEHost.surface_resolve(surface, COMPOSITIONOBJECT_READ) {
+            .Ok((luid, surf_ref)) => {
+                out_luid = luid
+                if surf_ref != 0u64 { Win32uEHost.surface_release(surf_ref) }
+                STATUS_SUCCESS
+            }
+            .Err(err_st) => err_st
+        }
+    }
+    if luid_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !write_guest_u64_io(luid_va, out_luid) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// desktop298.rs — NtUserUpdateDefaultDesktopThumbnail
+// ---------------------------------------------------------------------------
+
+priv const DWM_DESKTOP_THUMBNAIL_REMOVE: u32 = 0x0020_0000u32
+
+priv fn map_thumb_error(e: DesktopThumbError) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let code = match e {
+        .InvalidWindow => ERR_INVALID_WINDOW_HANDLE
+        .InvalidHandle => ERR_INVALID_HANDLE
+        .NotSupported => ERR_NOT_SUPPORTED
+        .OutOfMemory => ERR_OUTOFMEMORY
+    }
+    fail_bool(code)
+}
+
+/// `NtUserUpdateDefaultDesktopThumbnail(HWND hwnd, const RECT *dst, const RECT *src, u8 opacity, u32 flags) -> BOOL`.
+priv fn fn_update_default_desktop_thumbnail(
+    hwnd: u64,
+    dst_va: u64,
+    src_va: u64,
+    opacity: u8,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let desk = Win32uEHost.desktop_hwnd()
+    let has_target = false
+    let is_desktop = false
+    let target_native = false
+    if hwnd != 0u64 {
+        has_target = true
+        if hwnd == desk {
+            is_desktop = true
+        } else {
+            let .Some(info) = Win32uEHost.window_info(hwnd) else {
+                return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+            }
+            if info.destroying {
+                return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+            }
+            target_native = info.native
+        }
+    }
+    // Fault preserves LastError per retail __try movups; __except(1) { return 0; }.
+    let .Some(dst) = read_guest_rect_io(dst_va) else { return WIN_FALSE }
+    let .Some(src) = read_guest_rect_io(src_va) else { return WIN_FALSE }
+
+    if has_target {
+        if is_desktop {
+            return fail_bool(ERR_INVALID_HANDLE)
+        }
+        if !Win32uEHost.is_top_level_window(hwnd) || !Win32uEHost.dwm_composition_enabled() {
+            return fail_bool(ERR_INVALID_HANDLE)
+        }
+    }
+    if !Win32uEHost.on_default_desktop(if has_target { hwnd } else { 0u64 }) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !Win32uEHost.dwm_composition_enabled() {
+        return fail_bool(ERR_GEN_FAILURE)
+    }
+    if (flags & (DWM_DESKTOP_THUMBNAIL_REMOVE ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if !has_target {
+        if (flags & DWM_DESKTOP_THUMBNAIL_REMOVE) == 0u32
+            && (!Win32uEHost.dwm_source_on_live_monitor(src) || !Win32uEHost.dwm_valid_thumb_region(dst))
+        {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        return WIN_TRUE
+    }
+    if target_native {
+        return map_thumb_error(.NotSupported)
+    }
+    if (flags & DWM_DESKTOP_THUMBNAIL_REMOVE) != 0u32 {
+        return match Win32uEHost.dwm_remove_desktop_thumbnail(hwnd) {
+            .Ok(()) => WIN_TRUE
+            .Err(e) => map_thumb_error(e)
+        }
+    }
+    if !Win32uEHost.dwm_source_on_live_monitor(src) || !Win32uEHost.dwm_valid_thumb_region(dst) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    match Win32uEHost.dwm_publish_desktop_thumbnail(hwnd, dst, src, opacity) {
+        .Ok(()) => WIN_TRUE
+        .Err(e) => map_thumb_error(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// container453.rs — NtUserRegisterShellPTPListener
+// ---------------------------------------------------------------------------
+
+priv fn live_shell_window_info() -> Option<WindowInfo> needs { Win32uEHost } {
+    if !Win32uEHost.on_interactive_station() { return .None }
+    let hwnd = Win32uEHost.window_get_shell()
+    if hwnd == 0u64 || hwnd == Win32uEHost.desktop_hwnd() { return .None }
+    let info = Win32uEHost.window_info(hwnd)?
+    if info.destroying { return .None }
+    .Some(info)
+}
+
+priv fn snapshot_active_shell_listener(state: Win32uEState) -> Option<(WindowInfo, u64)> needs { Win32uEHost } {
+    let shell = live_shell_window_info()?
+    let .Some(entry) = state.shell_ptp_listener else { return .None }
+    let entry_copy = entry
+    if shell.hwnd != entry_copy.shell_hwnd || shell.generation != entry_copy.shell_gen {
+        return .None
+    }
+    let live = Win32uEHost.window_info(entry_copy.hwnd)?
+    if live.generation != entry_copy.window_gen || live.destroying {
+        return .None
+    }
+    .Some((live, entry_copy.grant_id))
+}
+
+/// True for 3- and 4-finger Precision Touchpad shell gestures.
+pub fn is_shell_ptp_gesture_count(contact_count: u64) -> bool {
+    contact_count == 3u64 || contact_count == 4u64
+}
+
+/// True iff `grant_id` matches the currently live Shell PTP listener grant.
+pub fn is_shell_ptp_grant_live(state: Win32uEState, grant_id: u64) -> bool {
+    !state.destroyed && grant_id != 0u64 && state.live_shell_grant_id == grant_id
+}
+
+/// Return the live shell PTP grant ID iff `(hwnd, gen)` is currently registered.
+pub fn container_listener_grant_for(
+    state: Win32uEState,
+    hwnd: u64,
+    gen: u64,
+) -> Option<u64> needs { Win32uEHost } {
+    if state.destroyed { return .None }
+    let (active, grant_id) = snapshot_active_shell_listener(state)?
+    if active.hwnd == hwnd && active.generation == gen { .Some(grant_id) } else { .None }
+}
+
+/// Resolve the active Shell PTP listener for a 3- or 4-finger gesture.
+pub fn resolve_shell_ptp_target(
+    state: Win32uEState,
+    contact_count: u64,
+) -> Option<(WindowInfo, u64)> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if state.destroyed || !is_shell_ptp_gesture_count(contact_count) { return .None }
+    let (w, grant_id) = snapshot_active_shell_listener(state)?
+    if !Win32uEHost.same_desktop(current_tid(), w.tid)
+        || w.message_only
+        || !Win32uEHost.window_effective_child_enabled(w.hwnd)
+    {
+        return .None
+    }
+    if !Win32uEHost.queue_exists_with_owner(w.tid) { return .None }
+    .Some((w, grant_id))
+}
+
+priv fn clear_shell_ptp_listener(mut state: Win32uEState) {
+    state.shell_ptp_listener = .None
+    state.live_shell_grant_id = 0u64
+}
+
+pub fn container_on_window_destroyed(mut state: Win32uEState, hwnd: u64) {
+    if hwnd == 0u64 { return }
+    let should_clear = if state.shell_ptp_listener is .Some(l) {
+        l.hwnd == hwnd || l.shell_hwnd == hwnd
+    } else {
+        false
+    }
+    if should_clear { clear_shell_ptp_listener(mut state) }
+}
+
+pub fn container_on_thread_exit(mut state: Win32uEState, tid: u32) {
+    if tid == 0u32 { return }
+    let should_clear = if state.shell_ptp_listener is .Some(l) {
+        l.tid == tid || l.shell_tid == tid
+    } else {
+        false
+    }
+    if should_clear { clear_shell_ptp_listener(mut state) }
+}
+
+/// `NtUserRegisterShellPTPListener(HWND hwnd, BOOL f_register) -> BOOL`.
+priv fn fn_register_shell_ptp_listener(
+    mut state: Win32uEState,
+    hwnd: u64,
+    f_register: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if hwnd == 0u64 {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let desk = Win32uEHost.desktop_hwnd()
+    let is_desk = hwnd == desk
+    let target_opt: Option<WindowInfo> = if is_desk {
+        .None
+    } else {
+        let .Some(w) = Win32uEHost.window_info(hwnd) else {
+            return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        }
+        .Some(w)
+    }
+    let .Some(shell) = live_shell_window_info() else {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let .Some(w) = target_opt else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let caller_tid = current_tid()
+    if !Win32uEHost.job_allows_session_handle(hwnd) || !Win32uEHost.same_desktop(caller_tid, w.tid) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let is_register = f_register != WIN_FALSE
+    if is_register && w.destroying {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !is_register {
+        let matches_cur = if state.shell_ptp_listener is .Some(l) { l.hwnd == hwnd } else { false }
+        if matches_cur { clear_shell_ptp_listener(mut state) }
+        return WIN_TRUE
+    }
+    if state.shell_ptp_listener.is_some() {
+        return WIN_FALSE
+    }
+    let grant_id = alloc_seq_id(mut state)
+    state.live_shell_grant_id = grant_id
+    state.shell_ptp_listener = .Some(ShellPtpListener {
+        hwnd
+        window_gen: w.generation
+        tid: w.tid
+        grant_id
+        shell_hwnd: shell.hwnd
+        shell_gen: shell.generation
+        shell_tid: shell.tid
+    })
+    WIN_TRUE
+}

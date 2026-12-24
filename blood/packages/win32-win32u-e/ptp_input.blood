@@ -1,0 +1,843 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{ptp298.rs,ptp298/downlevel.rs}
+// and Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Precision Touchpad HID frame routing (`ptp_on_input_device_report`) and
+/// `NtUserDownlevelTouchpad` (`ptp298/downlevel`).
+namespace win32_win32u_e
+
+priv const VK_SHIFT: i32 = 0x10i32
+priv const VK_CONTROL_I32: i32 = 0x11i32
+priv const VK_CONTROL_U16: u16 = 0x11u16
+priv const VK_LCONTROL: u16 = 0xA2u16
+priv const MK_SHIFT: u32 = 0x0004u32
+priv const MK_CONTROL: u32 = 0x0008u32
+priv const KEYEVENTF_KEYUP: u32 = 0x0002u32
+priv const MOUSEEVENTF_MOVE: u32 = 0x0001u32
+priv const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002u32
+priv const MOUSEEVENTF_LEFTUP: u32 = 0x0004u32
+priv const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008u32
+priv const MOUSEEVENTF_RIGHTUP: u32 = 0x0010u32
+priv const WHEEL_DELTA: i16 = 120i16
+
+priv const PTP_PF_NEW: u32 = 0x0000_0001u32
+priv const PTP_PF_INRANGE: u32 = 0x0000_0002u32
+priv const PTP_PF_INCONTACT: u32 = 0x0000_0004u32
+priv const PTP_PF_FIRSTBUTTON: u32 = 0x0000_0010u32
+priv const PTP_PF_PRIMARY: u32 = 0x0000_2000u32
+priv const PTP_PF_CONFIDENCE: u32 = 0x0000_4000u32
+priv const PTP_PF_CANCELED: u32 = 0x0000_8000u32
+priv const PTP_PF_DOWN: u32 = 0x0001_0000u32
+priv const PTP_PF_UPDATE: u32 = 0x0002_0000u32
+priv const PTP_PF_UP: u32 = 0x0004_0000u32
+
+priv const POINTER_CHANGE_NONE: u32 = 0u32
+priv const POINTER_CHANGE_FIRSTBUTTON_DOWN: u32 = 1u32
+priv const POINTER_CHANGE_FIRSTBUTTON_UP: u32 = 2u32
+
+priv const MAX_DOWNLEVEL_CACHE_THREADS: u64 = 512u64
+priv const MAX_DOWNLEVEL_DEPTH: u32 = 8u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct RichSlot {
+    idx: u16 = 0u16
+    has_x: bool = false
+    x: i32 = 0i32
+    has_y: bool = false
+    y: i32 = 0i32
+    has_tip: bool = false
+    tip: bool = false
+    has_conf: bool = false
+    conf: bool = false
+    has_cid: bool = false
+    cid: u32 = 0u32
+    has_pressure: bool = false
+    pressure: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LiftedSlot {
+    id: u32 = 0u32
+    has_x: bool = false
+    x: i32 = 0i32
+    has_y: bool = false
+    y: i32 = 0i32
+    canceled: bool = false
+}
+
+priv struct ParsedPtpFrame {
+    contacts: Vec<ContactPoint>
+    pressures: Vec<Option<u32>>
+    lifted: Vec<LiftedSlot>
+    button: Option<bool>
+}
+
+@derive(Copy, Eq, Show)
+priv enum PtpAction {
+    Move { dx: i32, dy: i32 }
+    LeftClick
+    RightClick
+    ButtonDown { right: bool }
+    ButtonUp { right: bool }
+    Wheel { delta: i16, horizontal: bool }
+    Zoom { delta: i16 }
+}
+
+priv fn parse_ptp_frame_rich(values: [InputInjectionValue], max_contacts: u64) -> ParsedPtpFrame {
+    let limit = if max_contacts < 1u64 { 1u64 } else { min_u64(max_contacts, MAX_PTP_CONTACTS.to_u64()) }
+    let slots = Map.new<u16, RichSlot>()
+    let button: Option<bool> = .None
+    let vlen = min_u64(values.len(), MAX_FRAME_VALUES)
+    for i in 0u64..vlen {
+        let v = values[i]
+        if v.page == HID_PAGE_BUTTON && v.usage == HID_USAGE_BUTTON_1 {
+            button = .Some(v.value != 0i32)
+            continue
+        }
+        let s = slots.lookup(v.index) ?? RichSlot { idx: v.index }
+        let hit = true
+        if v.page == HID_PAGE_GENERIC_DESKTOP && v.usage == HID_USAGE_X {
+            s.has_x = true
+            s.x = v.value
+        } else if v.page == HID_PAGE_GENERIC_DESKTOP && v.usage == HID_USAGE_Y {
+            s.has_y = true
+            s.y = v.value
+        } else if v.page == HID_PAGE_DIGITIZER && v.usage == HID_USAGE_TIP_SWITCH {
+            s.has_tip = true
+            s.tip = v.value != 0i32
+        } else if v.page == HID_PAGE_DIGITIZER && v.usage == HID_USAGE_CONFIDENCE {
+            s.has_conf = true
+            s.conf = v.value != 0i32
+        } else if v.page == HID_PAGE_DIGITIZER && v.usage == HID_USAGE_CONTACT_ID {
+            s.has_cid = true
+            s.cid = v.value.cast_unsigned()
+        } else if v.page == HID_PAGE_DIGITIZER && v.usage == HID_USAGE_TIP_PRESSURE {
+            s.has_pressure = true
+            s.pressure = v.value
+        } else {
+            hit = false
+        }
+        if hit { slots.insert(v.index, s) }
+    }
+    let keys = clone_u16_vec(slots.keys_view())
+    keys.sort()
+    let contacts = Vec.with_capacity<ContactPoint>(limit)
+    let pressures = Vec.with_capacity<Option<u32>>(limit)
+    let lifted = Vec.new<LiftedSlot>()
+    for i in 0u64..keys.len() {
+        let .Some(s) = slots.lookup(keys[i]) else { continue }
+        let hid_id = if s.has_cid { s.cid } else { s.idx.to_u32() }
+        if (s.has_tip && !s.tip) || (s.has_conf && !s.conf) {
+            lifted.push(LiftedSlot {
+                id: hid_id, has_x: s.has_x, x: s.x, has_y: s.has_y, y: s.y,
+                canceled: s.has_conf && !s.conf,
+            })
+            continue
+        }
+        if contacts.len() >= limit { continue }
+        if s.has_tip || s.has_x || s.has_y {
+            let dup = for j in 0u64..contacts.len() {
+                if contacts[j].id == hid_id { break true }
+            } else {
+                false
+            }
+            if dup { continue }
+            contacts.push(ContactPoint { id: hid_id, x: if s.has_x { s.x } else { 0i32 }, y: if s.has_y { s.y } else { 0i32 } })
+            if s.has_pressure {
+                pressures.push(.Some(max_i32(s.pressure, 0i32).cast_unsigned()))
+            } else {
+                pressures.push(.None)
+            }
+        }
+    }
+    ParsedPtpFrame { contacts: move contacts, pressures: move pressures, lifted: move lifted, button }
+}
+
+priv fn current_key_modifiers() -> u32 needs { Win32uEHost } {
+    let mods: u32 = 0u32
+    if (Win32uEHost.get_async_key_state(VK_SHIFT).to_i32() & 0x8000i32) != 0i32 { mods = mods | MK_SHIFT }
+    if (Win32uEHost.get_async_key_state(VK_CONTROL_I32).to_i32() & 0x8000i32) != 0i32 { mods = mods | MK_CONTROL }
+    mods
+}
+
+priv fn verify_ptp_target(move w: WindowInfo, reg_token: u64, is_shell: bool) -> Option<(WindowInfo, u64, bool)> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if !Win32uEHost.same_desktop(current_tid(), w.tid) { return .None }
+    if !Win32uEHost.queue_exists_with_owner(w.tid) { return .None }
+    .Some((move w, reg_token, is_shell))
+}
+
+priv fn validate_latched_target(
+    state: Win32uEState,
+    hwnd: u64,
+    gen: u64,
+    reg_token: u64,
+    is_shell: bool,
+) -> Option<(WindowInfo, u64, bool)> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let live = Win32uEHost.window_info(hwnd)?
+    if live.generation != gen || live.destroying || live.message_only { return .None }
+    if !ptp_reg_token_is_live(state, reg_token, is_shell) { return .None }
+    if !Win32uEHost.window_effective_child_enabled(live.hwnd) { return .None }
+    verify_ptp_target(move live, reg_token, is_shell)
+}
+
+priv fn try_registered_window(hwnd: u64) -> Option<(WindowInfo, u64, bool)> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let target = Win32uEHost.registered_touchpad_window(hwnd)?
+    if !target.has_touchpad_registration || target.touchpad_reg_token == 0u64 { return .None }
+    let tok = target.touchpad_reg_token
+    verify_ptp_target(move target, tok, false)
+}
+
+priv fn resolve_registered_ptp_target(
+    state: Win32uEState,
+    count: u64,
+) -> Option<(WindowInfo, u64, bool)> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if resolve_shell_ptp_target(state, count) is .Some((sw, grant_id)) {
+        return .Some((sw, grant_id, true))
+    }
+    let cap = Win32uEHost.get_capture_window()
+    if cap != 0u64 { return try_registered_window(cap) }
+    let under = Win32uEHost.window_from_point(Win32uEHost.cursor_pos())
+    if under != 0u64 && under != Win32uEHost.desktop_hwnd() { return try_registered_window(under) }
+    let focus = Win32uEHost.get_focus_window()
+    if focus != 0u64 {
+        if try_registered_window(focus) is .Some(t) { return .Some(t) }
+    }
+    let active = Win32uEHost.get_active_window()
+    if active != 0u64 {
+        if try_registered_window(active) is .Some(t) { return .Some(t) }
+    }
+    .None
+}
+
+priv fn allocate_ptp_pointer_id(mut state: Win32uEState) -> Option<u32> {
+    let dkeys = clone_u64_vec(state.ptp_devices.keys_view())
+    for _ in 0u64..0x8000u64 {
+        let cand = state.ptp_next_pointer_id
+        state.ptp_next_pointer_id = if cand >= 0xFFFFu32 { 0x8000u32 } else { cand + 1u32 }
+        let in_use = false
+        for i in 0u64..dkeys.len() {
+            if state.ptp_devices.get_view(dkeys[i]) is .Some(d) {
+                if d.session is .Some(s) {
+                    for j in 0u64..s.active.len() {
+                        if s.active[j].pointer_id == cand {
+                            in_use = true
+                            break
+                        }
+                    }
+                }
+            }
+            if in_use { break }
+        }
+        if !in_use { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn aap_window_ns(sens: u32) -> u64 {
+    let ms: u64 = match sens {
+        0u32 => 0u64
+        1u32 => 150u64
+        2u32 => 300u64
+        3u32 => 500u64
+        _ => 800u64
+    }
+    ms * 1_000_000u64
+}
+
+priv fn scale_cursor_delta(delta: i32, cursor_speed: u32) -> i32 {
+    if delta == 0i32 { return 0i32 }
+    let speed = clamp_u32(cursor_speed, 1u32, 20u32).to_i64()
+    let num = delta.to_i64() * speed
+    let rounded = if num >= 0i64 { (num + 5i64) / 10i64 } else { (num - 5i64) / 10i64 }
+    let out = if rounded == 0i64 { if delta > 0i32 { 1i64 } else { -1i64 } } else { rounded }
+    clamp_i64(out, -2147483648i64, 2147483647i64).to_i32()
+}
+
+priv fn in_right_click_zone(pt: ContactPoint, bounds: SurfaceBounds, cfg: CanonicalPtpConfig) -> bool {
+    if (cfg.settings & V1_SET_RIGHT_CLICK_ZONE) == 0u32 { return false }
+    let span_x = max_i64(bounds.max_x.to_i64() - bounds.min_x.to_i64(), 1i64)
+    let span_y = max_i64(bounds.max_y.to_i64() - bounds.min_y.to_i64(), 1i64)
+    let rel_x = clamp_i64(pt.x.to_i64() - bounds.min_x.to_i64(), 0i64, span_x)
+    let rel_y = clamp_i64(pt.y.to_i64() - bounds.min_y.to_i64(), 0i64, span_y)
+    let x_pct = (rel_x * 100i64) / span_x
+    let y_pct = (rel_y * 100i64) / span_y
+    let w_pct = if cfg.right_click_zone_width == 0u32 { 50i64 } else { min_u32(cfg.right_click_zone_width, 100u32).to_i64() }
+    let h_pct = if cfg.right_click_zone_height == 0u32 { 25i64 } else { min_u32(cfg.right_click_zone_height, 100u32).to_i64() }
+    x_pct >= (100i64 - w_pct) && y_pct >= (100i64 - h_pct)
+}
+
+priv fn contact_dist(a: ContactPoint, b: ContactPoint) -> i64 {
+    abs_i64_u64(a.x.to_i64() - b.x.to_i64()).cast_signed() + abs_i64_u64(a.y.to_i64() - b.y.to_i64()).cast_signed()
+}
+
+priv fn dispatch_ptp_action(act: PtpAction) needs { Win32uEHost } {
+    match act {
+        .Move { dx, dy } => { let _ = Win32uEHost.inject_mouse(dx, dy, 0u32, MOUSEEVENTF_MOVE, 0u32, 0u64) }
+        .LeftClick => {
+            let _ = Win32uEHost.inject_mouse(0i32, 0i32, 0u32, MOUSEEVENTF_LEFTDOWN, 0u32, 0u64)
+            let _ = Win32uEHost.inject_mouse(0i32, 0i32, 0u32, MOUSEEVENTF_LEFTUP, 0u32, 0u64)
+        }
+        .RightClick => {
+            let _ = Win32uEHost.inject_mouse(0i32, 0i32, 0u32, MOUSEEVENTF_RIGHTDOWN, 0u32, 0u64)
+            let _ = Win32uEHost.inject_mouse(0i32, 0i32, 0u32, MOUSEEVENTF_RIGHTUP, 0u32, 0u64)
+        }
+        .ButtonDown { right } => {
+            let fl = if right { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_LEFTDOWN }
+            let _ = Win32uEHost.inject_mouse(0i32, 0i32, 0u32, fl, 0u32, 0u64)
+        }
+        .ButtonUp { right } => {
+            let fl = if right { MOUSEEVENTF_RIGHTUP } else { MOUSEEVENTF_LEFTUP }
+            let _ = Win32uEHost.inject_mouse(0i32, 0i32, 0u32, fl, 0u32, 0u64)
+        }
+        .Wheel { delta, horizontal } => {
+            let data = (delta.to_i32() & 0xFFFFi32).cast_unsigned()
+            let _ = Win32uEHost.inject_touchpad_wheel(data, horizontal)
+        }
+        .Zoom { delta } => {
+            let ctrl_down = (Win32uEHost.get_async_key_state(VK_CONTROL_I32).to_i32() & 0x8000i32) != 0i32
+            let pushed = if !ctrl_down { Win32uEHost.inject_keyboard(VK_CONTROL_U16, 0u16, 0u32, 0u32, 0u64) } else { false }
+            let data = (delta.to_i32() & 0xFFFFi32).cast_unsigned()
+            let _ = Win32uEHost.inject_touchpad_wheel(data, false)
+            if pushed { let _ = Win32uEHost.inject_keyboard(VK_CONTROL_U16, 0u16, KEYEVENTF_KEYUP, 0u32, 0u64) }
+        }
+    }
+}
+
+priv fn step_touchpad_session(
+    mut state: Win32uEState,
+    device_id: u64,
+    target: WindowInfo,
+    reg_token: u64,
+    is_shell: bool,
+    contacts: [ContactPoint],
+    pressures: [Option<u32>],
+    lifted: [LiftedSlot],
+    button_opt: Option<bool>,
+    cursor_pt: Point,
+    dpi: u32,
+) -> (u32, Vec<TouchpadContactSample>) needs { Win32uEHost } {
+    let need_new: u64 = contacts.len()
+    if state.ptp_devices.get_view(device_id) is .Some(dev) {
+        if dev.session is .Some(s) {
+            if s.reg_token == reg_token && s.is_shell_grant == is_shell {
+                let cnt: u64 = 0u64
+                for i in 0u64..contacts.len() {
+                    let found = for j in 0u64..s.active.len() {
+                        if s.active[j].hid_id == contacts[i].id { break true }
+                    } else {
+                        false
+                    }
+                    if !found { cnt += 1u64 }
+                }
+                need_new = cnt
+            }
+        }
+    }
+    let fresh = Vec.with_capacity<u32>(need_new)
+    for _ in 0u64..need_new {
+        if allocate_ptp_pointer_id(mut state) is .Some(pid) { fresh.push(pid) } else { break }
+    }
+    let fresh_idx: u64 = 0u64
+
+    let .Some(dev) = state.ptp_devices.remove(device_id) else { return (0u32, []) }
+    dev.tracker = tracker_new()
+    let frame_id = Win32uEHost.next_pointer_frame_id()
+    let sess = match std.mem.take(mut dev.session) {
+        .Some(s) => {
+            if s.reg_token == reg_token && s.is_shell_grant == is_shell {
+                move s
+            } else {
+                PtpPointerSession {
+                    target_hwnd: target.hwnd, target_gen: target.generation,
+                    reg_token, is_shell_grant: is_shell, active: [],
+                    has_primary: false, primary_hid_id: 0u32, button_down: false,
+                }
+            }
+        }
+        .None => PtpPointerSession {
+            target_hwnd: target.hwnd, target_gen: target.generation,
+            reg_token, is_shell_grant: is_shell, active: [],
+            has_primary: false, primary_hid_id: 0u32, button_down: false,
+        }
+    }
+    if button_opt is .Some(btn) { sess.button_down = btn }
+    let samples = Vec.new<TouchpadContactSample>()
+    let next_active = Vec.with_capacity<PtpActiveContact>(contacts.len())
+
+    // 1. UP / CANCELED for lifted contacts.
+    for i in 0u64..sess.active.len() {
+        let old = sess.active[i]
+        let still = for j in 0u64..contacts.len() {
+            if contacts[j].id == old.hid_id { break true }
+        } else {
+            false
+        }
+        if still { continue }
+        let lx = old.last_x
+        let ly = old.last_y
+        let canceled = false
+        for j in 0u64..lifted.len() {
+            if lifted[j].id == old.hid_id {
+                if lifted[j].has_x { lx = lifted[j].x }
+                if lifted[j].has_y { ly = lifted[j].y }
+                canceled = lifted[j].canceled
+                break
+            }
+        }
+        let flags = PTP_PF_UP | (if canceled { PTP_PF_CANCELED } else { PTP_PF_CONFIDENCE })
+        if sess.has_primary && sess.primary_hid_id == old.hid_id {
+            flags = flags | PTP_PF_PRIMARY
+            sess.has_primary = false
+            sess.primary_hid_id = 0u32
+        }
+        let metric = Point.new(Win32uEHost.himetric(lx.to_i64(), dpi), Win32uEHost.himetric(ly.to_i64(), dpi))
+        samples.push(TouchpadContactSample {
+            pointer_id: old.pointer_id, down_frame_id: old.down_frame_id,
+            flags, change: POINTER_CHANGE_FIRSTBUTTON_UP,
+            pixel: cursor_pt, raw_pixel: Point.new(lx, ly),
+            metric, raw_metric: metric, has_pressure: false, pressure: 0u32,
+        })
+    }
+
+    // 2. UPDATE / DOWN for active contacts.
+    for i in 0u64..contacts.len() {
+        let c = contacts[i]
+        let has_p = false
+        let p_val: u32 = 0u32
+        if i < pressures.len() {
+            if pressures[i] is .Some(pv) {
+                has_p = true
+                p_val = pv
+            }
+        }
+        let metric = Point.new(Win32uEHost.himetric(c.x.to_i64(), dpi), Win32uEHost.himetric(c.y.to_i64(), dpi))
+        let found_idx: i64 = -1i64
+        for j in 0u64..sess.active.len() {
+            if sess.active[j].hid_id == c.id {
+                found_idx = j.cast_signed()
+                break
+            }
+        }
+        if found_idx >= 0i64 {
+            let old = sess.active[found_idx.cast_unsigned()]
+            let flags = PTP_PF_INRANGE | PTP_PF_INCONTACT | PTP_PF_CONFIDENCE | PTP_PF_UPDATE
+            if sess.has_primary && sess.primary_hid_id == c.id { flags = flags | PTP_PF_PRIMARY }
+            if sess.button_down { flags = flags | PTP_PF_FIRSTBUTTON }
+            samples.push(TouchpadContactSample {
+                pointer_id: old.pointer_id, down_frame_id: old.down_frame_id,
+                flags, change: POINTER_CHANGE_NONE,
+                pixel: cursor_pt, raw_pixel: Point.new(c.x, c.y),
+                metric, raw_metric: metric, has_pressure: has_p, pressure: p_val,
+            })
+            next_active.push(PtpActiveContact {
+                hid_id: c.id, pointer_id: old.pointer_id, down_frame_id: old.down_frame_id,
+                last_x: c.x, last_y: c.y,
+            })
+        } else {
+            if fresh_idx >= fresh.len() { continue }
+            let pid = fresh[fresh_idx]
+            fresh_idx += 1u64
+            let is_prim = !sess.has_primary && sess.active.is_empty() && next_active.is_empty()
+            if is_prim {
+                sess.has_primary = true
+                sess.primary_hid_id = c.id
+            }
+            let flags = PTP_PF_NEW | PTP_PF_INRANGE | PTP_PF_INCONTACT | PTP_PF_CONFIDENCE | PTP_PF_DOWN
+            if is_prim { flags = flags | PTP_PF_PRIMARY }
+            if sess.button_down { flags = flags | PTP_PF_FIRSTBUTTON }
+            samples.push(TouchpadContactSample {
+                pointer_id: pid, down_frame_id: frame_id,
+                flags, change: POINTER_CHANGE_FIRSTBUTTON_DOWN,
+                pixel: cursor_pt, raw_pixel: Point.new(c.x, c.y),
+                metric, raw_metric: metric, has_pressure: has_p, pressure: p_val,
+            })
+            next_active.push(PtpActiveContact {
+                hid_id: c.id, pointer_id: pid, down_frame_id: frame_id,
+                last_x: c.x, last_y: c.y,
+            })
+        }
+    }
+    sess.active = move next_active
+    if !sess.active.is_empty() { dev.session = .Some(move sess) }
+    state.ptp_devices.insert(device_id, move dev)
+    (frame_id, move samples)
+}
+
+priv fn step_legacy_tracker(
+    mut tr: GestureTracker,
+    bounds: SurfaceBounds,
+    cfg: CanonicalPtpConfig,
+    aap_active: bool,
+    contacts: [ContactPoint],
+    button_opt: Option<bool>,
+) -> Vec<PtpAction> {
+    let out = Vec.new<PtpAction>()
+    if button_opt is .Some(btn_down) {
+        if btn_down && !tr.button_down {
+            let is_right = false
+            if contacts.len() <= 1u64 {
+                if !contacts.is_empty() {
+                    is_right = in_right_click_zone(contacts[0u64], bounds, cfg)
+                } else if !tr.active_contacts.is_empty() {
+                    is_right = in_right_click_zone(tr.active_contacts[0u64], bounds, cfg)
+                }
+            }
+            tr.button_down = true
+            tr.button_is_right = is_right
+            tr.button_pressed_in_stroke = true
+            out.push(.ButtonDown { right: is_right })
+        } else if !btn_down && tr.button_down {
+            let was_right = tr.button_is_right
+            tr.button_down = false
+            tr.button_is_right = false
+            out.push(.ButtonUp { right: was_right })
+        }
+    }
+    if contacts.is_empty() {
+        if !tr.active_contacts.is_empty() {
+            if !tr.moved && !tr.button_pressed_in_stroke && !tr.aap_suppressed_stroke {
+                if tr.max_contacts_in_stroke == 1u64 && (cfg.settings & V1_SET_TAP_ENABLED) != 0u32 {
+                    out.push(.LeftClick)
+                } else if tr.max_contacts_in_stroke == 2u64 && (cfg.settings & V1_SET_TWO_FINGER_TAP) != 0u32 {
+                    out.push(.RightClick)
+                }
+            }
+            tr.active_contacts = []
+            tr.stroke_origin = []
+            tr.max_contacts_in_stroke = 0u64
+            tr.moved = false
+            tr.button_pressed_in_stroke = false
+            tr.aap_suppressed_stroke = false
+        }
+        return move out
+    }
+    if tr.active_contacts.is_empty() {
+        tr.stroke_origin = clone_contact_vec(contacts)
+        tr.max_contacts_in_stroke = contacts.len()
+        tr.moved = false
+        tr.aap_suppressed_stroke = aap_active
+    } else {
+        if contacts.len() > tr.max_contacts_in_stroke {
+            tr.max_contacts_in_stroke = contacts.len()
+            if tr.stroke_origin.len() < contacts.len() {
+                tr.stroke_origin = clone_contact_vec(contacts)
+            }
+        }
+        if contacts.len() == 1u64 && tr.active_contacts.len() == 1u64 {
+            let prev = tr.active_contacts[0u64]
+            let curr = contacts[0u64]
+            if prev.id == curr.id {
+                let dx = sat_sub_i32(curr.x, prev.x)
+                let dy = sat_sub_i32(curr.y, prev.y)
+                let orig = if !tr.stroke_origin.is_empty() { tr.stroke_origin[0u64] } else { curr }
+                for j in 0u64..tr.stroke_origin.len() {
+                    if tr.stroke_origin[j].id == curr.id {
+                        orig = tr.stroke_origin[j]
+                        break
+                    }
+                }
+                if max_u32(abs_diff_i32(curr.x, orig.x), abs_diff_i32(curr.y, orig.y)) >= 4u32 {
+                    tr.moved = true
+                }
+                if (dx != 0i32 || dy != 0i32) && !tr.aap_suppressed_stroke {
+                    out.push(.Move { dx: scale_cursor_delta(dx, cfg.cursor_speed), dy: scale_cursor_delta(dy, cfg.cursor_speed) })
+                }
+            }
+        } else if contacts.len() == 2u64 && tr.active_contacts.len() == 2u64 {
+            let c0 = contacts[0u64]
+            let c1 = contacts[1u64]
+            let p0 = tr.active_contacts[0u64]
+            let p1 = tr.active_contacts[1u64]
+            for j in 0u64..tr.active_contacts.len() {
+                if tr.active_contacts[j].id == c0.id { p0 = tr.active_contacts[j] }
+                if tr.active_contacts[j].id == c1.id { p1 = tr.active_contacts[j] }
+            }
+            let cdx = ((c0.x.to_i64() - p0.x.to_i64()) + (c1.x.to_i64() - p1.x.to_i64())) / 2i64
+            let cdy = ((c0.y.to_i64() - p0.y.to_i64()) + (c1.y.to_i64() - p1.y.to_i64())) / 2i64
+            let dd = contact_dist(c0, c1) - contact_dist(p0, p1)
+            let abs_dd = abs_i64_u64(dd)
+            let abs_dx = abs_i64_u64(cdx)
+            let abs_dy = abs_i64_u64(cdy)
+            let pan_mag = max_u64(abs_dx, abs_dy)
+            if abs_dd >= 20u64 && abs_dd > sat_add_u64(pan_mag, pan_mag) {
+                tr.moved = true
+                if (cfg.settings & V1_SET_ZOOM_ENABLED) != 0u32 && !tr.aap_suppressed_stroke {
+                    out.push(.Zoom { delta: if dd > 0i64 { WHEEL_DELTA } else { sat_neg_i16(WHEEL_DELTA) } })
+                }
+            } else if pan_mag >= 10u64 {
+                tr.moved = true
+                if (cfg.settings & V1_SET_PAN_ENABLED) != 0u32 && !tr.aap_suppressed_stroke {
+                    let rev = (cfg.settings & V1_SET_SCROLL_DIRECTION) != 0u32
+                    let horiz = abs_dy < abs_dx
+                    let nat = if !horiz {
+                        if cdy > 0i64 { sat_neg_i16(WHEEL_DELTA) } else { WHEEL_DELTA }
+                    } else {
+                        if cdx > 0i64 { WHEEL_DELTA } else { sat_neg_i16(WHEEL_DELTA) }
+                    }
+                    out.push(.Wheel { delta: if rev { sat_neg_i16(nat) } else { nat }, horizontal: horiz })
+                }
+            }
+        }
+    }
+    tr.active_contacts = clone_contact_vec(contacts)
+    move out
+}
+
+pub fn ptp_on_input_device_report(
+    mut state: Win32uEState,
+    device_id: u64,
+    live_gen: u64,
+    page: u16,
+    ca_usage: u16,
+    values: [InputInjectionValue],
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if state.destroyed { return false }
+    if page != HID_PAGE_DIGITIZER || ca_usage != HID_USAGE_TOUCH_PAD { return true }
+    if device_id == 0u64 || live_gen == 0u64 { return false }
+    ptp_ensure_registry_loaded(mut state)
+    let topo = ptp_query_topology(mut state)
+    let parsed = parse_ptp_frame_rich(values, MAX_PTP_CONTACTS.to_u64())
+
+    let has_latched = false
+    let l_hwnd: u64 = 0u64
+    let l_gen: u64 = 0u64
+    let l_tok: u64 = 0u64
+    let l_shell = false
+    let contact_limit: u64 = 1u64
+    if state.ptp_devices.get_view(device_id) is .Some(dev) {
+        if dev.live_gen != live_gen { return false }
+        contact_limit = clamp_u32(dev.max_contacts, 1u32, MAX_PTP_CONTACTS).to_u64()
+        if dev.session is .Some(s) {
+            has_latched = true
+            l_hwnd = s.target_hwnd
+            l_gen = s.target_gen
+            l_tok = s.reg_token
+            l_shell = s.is_shell_grant
+        }
+    } else {
+        return false
+    }
+    while parsed.contacts.len() > contact_limit { let _ = (try parsed.contacts.pop()).is_ok() }
+    while parsed.pressures.len() > contact_limit { let _ = (try parsed.pressures.pop()).is_ok() }
+
+    let latched: Option<(WindowInfo, u64, bool)> = if has_latched {
+        validate_latched_target(state, l_hwnd, l_gen, l_tok, l_shell)
+    } else {
+        .None
+    }
+    let latched_invalidated = has_latched && latched.is_none()
+    let resolved: Option<(WindowInfo, u64, bool)> = match latched {
+        .Some(t) => .Some(t)
+        .None => if parsed.contacts.is_empty() { .None } else { resolve_registered_ptp_target(state, parsed.contacts.len()) }
+    }
+    let cursor_pt = Win32uEHost.cursor_pos()
+    let keys_state = current_key_modifiers()
+    let dpi = Win32uEHost.system_dpi()
+    let now_ms = Win32uEHost.tick_count_ms()
+    let start_qpc = Win32uEHost.qpc_now()
+
+    let cfg = state.ptp_config
+    let active = ptp_is_active(state, topo.external_mouse_present)
+    let win_ns = aap_window_ns(cfg.sensitivity_level)
+    let aap_active = state.ptp_has_last_key && win_ns > 0u64
+        && sat_sub_u64(Win32uEHost.monotonic_ns(), state.ptp_last_key_ns) < win_ns
+
+    let .Some(dev) = state.ptp_devices.remove(device_id) else { return false }
+    if dev.live_gen != live_gen { return false }
+    dev.received_input_report = true
+    if !state.ptp_enabled || !active || !dev.enabled || !has_required_ptp_usages(dev.usages.view_of()) {
+        dev.tracker = tracker_new()
+        dev.session = .None
+        state.ptp_devices.insert(device_id, move dev)
+        return false
+    }
+    if clamp_u32(dev.max_contacts, 1u32, MAX_PTP_CONTACTS).to_u64() != contact_limit {
+        state.ptp_devices.insert(device_id, move dev)
+        return false
+    }
+    state.ptp_devices.insert(device_id, move dev)
+
+    if resolved is .Some((target_w, reg_token, is_shell)) {
+        if !ptp_reg_token_is_live(state, reg_token, is_shell) { return false }
+        let (frame_id, samples) = step_touchpad_session(
+            mut state, device_id, target_w, reg_token, is_shell,
+            parsed.contacts.view_of(), parsed.pressures.view_of(), parsed.lifted.view_of(),
+            parsed.button, cursor_pt, dpi,
+        )
+        if !samples.is_empty() {
+            let saved = get_last_error()
+            let pub_ok = Win32uEHost.publish_touchpad_frame(
+                target_w.hwnd, reg_token, device_id, live_gen, frame_id,
+                now_ms, keys_state, start_qpc, samples.view_of(),
+            )
+            set_last_error(saved)
+            if !pub_ok { return false }
+        }
+        return true
+    }
+
+    let .Some(dev2) = state.ptp_devices.remove(device_id) else { return false }
+    if latched_invalidated || dev2.session.is_some() {
+        dev2.session = .None
+        dev2.tracker = tracker_new()
+    }
+    let actions = if latched_invalidated && parsed.contacts.is_empty() && parsed.button.is_none() {
+        []
+    } else {
+        step_legacy_tracker(mut dev2.tracker, dev2.bounds, cfg, aap_active, parsed.contacts.view_of(), parsed.button)
+    }
+    state.ptp_devices.insert(device_id, move dev2)
+    let saved = get_last_error()
+    for i in 0u64..actions.len() { dispatch_ptp_action(actions[i]) }
+    set_last_error(saved)
+    true
+}
+
+pub fn forget_downlevel_thread(mut state: Win32uEState, tid: u32) {
+    if state.destroyed || tid == 0u32 { return }
+    let _ = state.ptp_downlevel_cache.remove(tid)
+}
+
+pub fn ptp_on_window_destroyed(mut state: Win32uEState, hwnd: u64) {
+    if state.destroyed || hwnd == 0u64 { return }
+    let keys = clone_u64_vec(state.ptp_devices.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let match_h = if state.ptp_devices.get_view(k) is .Some(d) {
+            if d.session is .Some(s) { s.target_hwnd == hwnd } else { false }
+        } else {
+            false
+        }
+        if match_h {
+            if state.ptp_devices.remove(k) is .Some(dev) {
+                dev.session = .None
+                state.ptp_devices.insert(k, move dev)
+            }
+        }
+    }
+}
+
+pub fn ptp_on_window_touchpad_unregistered(mut state: Win32uEState, hwnd: u64) needs { Win32uEHost } {
+    if state.destroyed { return }
+    let keys = clone_u64_vec(state.ptp_devices.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let should_clear = if state.ptp_devices.get_view(k) is .Some(d) {
+            if d.session is .Some(s) {
+                s.target_hwnd == hwnd && !ptp_reg_token_is_live(state, s.reg_token, s.is_shell_grant)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if should_clear {
+            if state.ptp_devices.remove(k) is .Some(dev) {
+                dev.session = .None
+                state.ptp_devices.insert(k, move dev)
+            }
+        }
+    }
+}
+
+/// `NtUserDownlevelTouchpad(u32 pointer_id, const u8 *input) -> BOOL`.
+priv fn fn_downlevel_touchpad(
+    mut state: Win32uEState,
+    pointer_id: u32,
+    input_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if pointer_id < 2u32 || pointer_id > 0xFFFFu32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(raw) = read_io_exact(input_va, 8u64) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let action = le_u32(raw.view_of(), 0u64)
+    let value = le_i32(raw.view_of(), 4u64)
+    if action > 2u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !Win32uEHost.on_interactive_station() { return fail_bool(ERR_ACCESS_DENIED) }
+    if state.ptp_downlevel_depth >= MAX_DOWNLEVEL_DEPTH { return fail_bool(ERR_ACCESS_DENIED) }
+    state.ptp_downlevel_depth += 1u32
+    let rc = downlevel_touchpad_inner(mut state, pointer_id, action, value)
+    state.ptp_downlevel_depth = sat_sub_u32(state.ptp_downlevel_depth, 1u32)
+    rc
+}
+
+priv fn downlevel_touchpad_inner(
+    mut state: Win32uEState,
+    pointer_id: u32,
+    action: u32,
+    value: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let tid = current_tid()
+    ptp_prune_dead_cache(mut state)
+    let dev_id: u64 = 0u64
+    let dev_gen: u64 = 0u64
+    let reg_tok: u64 = 0u64
+    let is_shell = false
+    match Win32uEHost.lookup_current_downlevel(pointer_id) {
+        .WrongKind => { return fail_bool(ERR_INVALID_PARAMETER) }
+        .Denied => { return fail_bool(ERR_ACCESS_DENIED) }
+        .Touchpad { source, source_gen, reg_token } => {
+            if source == 0u64 || source_gen == 0u64 { return fail_bool(ERR_ACCESS_DENIED) }
+            let .Some(dev) = state.ptp_devices.get_view(source) else { return fail_bool(ERR_ACCESS_DENIED) }
+            if dev.live_gen != source_gen || !has_required_ptp_usages(dev.usages.view_of()) {
+                return fail_bool(ERR_ACCESS_DENIED)
+            }
+            dev_id = source
+            dev_gen = source_gen
+            reg_tok = reg_token
+            is_shell = is_shell_ptp_grant_live(state, reg_token)
+        }
+        .NoFrame => {
+            let .Some(entry) = state.ptp_downlevel_cache.lookup(tid) else { return fail_bool(ERR_ACCESS_DENIED) }
+            if entry.pointer_id != pointer_id || entry.device_id == 0u64 || entry.live_gen == 0u64 {
+                return fail_bool(ERR_ACCESS_DENIED)
+            }
+            let live_ok = if state.ptp_devices.get_view(entry.device_id) is .Some(dev) {
+                dev.live_gen == entry.live_gen && has_required_ptp_usages(dev.usages.view_of())
+            } else {
+                false
+            }
+            if !live_ok {
+                let _ = state.ptp_downlevel_cache.remove(tid)
+                return fail_bool(ERR_ACCESS_DENIED)
+            }
+            dev_id = entry.device_id
+            dev_gen = entry.live_gen
+            reg_tok = entry.reg_token
+            is_shell = entry.is_shell_grant
+        }
+    }
+    if !ptp_reg_token_is_live(state, reg_tok, is_shell) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let saved_err = get_last_error()
+    let dispatched = if action == 0u32 {
+        Win32uEHost.inject_touchpad_wheel((value & 0xFFFFi32).cast_unsigned(), false)
+    } else if action == 1u32 {
+        Win32uEHost.inject_touchpad_wheel((value & 0xFFFFi32).cast_unsigned(), true)
+    } else {
+        let fl = if value != 0i32 { 0u32 } else { KEYEVENTF_KEYUP }
+        Win32uEHost.inject_keyboard(VK_LCONTROL, 0u16, fl, 0u32, 0u64)
+    }
+    if !dispatched {
+        if get_last_error() == saved_err { set_last_error(ERR_ACCESS_DENIED) }
+        return WIN_FALSE
+    }
+    ptp_prune_dead_cache(mut state)
+    let still_live = if state.ptp_devices.get_view(dev_id) is .Some(d) { d.live_gen == dev_gen } else { false }
+    if still_live && ptp_reg_token_is_live(state, reg_tok, is_shell)
+        && (state.ptp_downlevel_cache.contains(tid) || state.ptp_downlevel_cache.len() < MAX_DOWNLEVEL_CACHE_THREADS)
+    {
+        state.ptp_downlevel_cache.insert(tid, DownlevelCacheEntry {
+            pointer_id, device_id: dev_id, live_gen: dev_gen, reg_token: reg_tok, is_shell_grant: is_shell,
+        })
+    }
+    set_last_error(saved_err)
+    WIN_TRUE
+}

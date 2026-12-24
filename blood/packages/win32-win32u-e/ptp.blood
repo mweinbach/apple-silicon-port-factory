@@ -1,0 +1,868 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{ptp298,prop315}.rs and
+// Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Precision Touchpad configuration (`ptp298`, 4 exports + SPI handlers +
+/// device lifecycle) and extended pointer device properties (`prop315`, 1 export).
+namespace win32_win32u_e
+
+priv const SPIF_UPDATEINIFILE: u32 = 0x0001u32
+priv const SPIF_SENDCHANGE: u32 = 0x0002u32
+priv const WM_SETTINGCHANGE: u32 = 0x001Au32
+priv const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+
+priv const PTP_V0_SIZE: u64 = 0x18u64
+priv const PTP_V1_SIZE: u64 = 0x2Cu64
+priv const EXT_PROP_SIZE: u64 = 20u64
+
+priv const REG_PTP_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad"
+priv const REG_PTP_STATUS_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad\\Status"
+
+priv const V1_STATUS_TOUCHPAD_PRESENT: u32 = 1u32 << 0u32
+priv const V1_STATUS_LEGACY_PRESENT: u32 = 1u32 << 1u32
+priv const V1_STATUS_EXTERNAL_MOUSE_PRESENT: u32 = 1u32 << 2u32
+priv const V1_STATUS_TOUCHPAD_ENABLED: u32 = 1u32 << 3u32
+priv const V1_STATUS_TOUCHPAD_ACTIVE: u32 = 1u32 << 4u32
+priv const V1_STATUS_FEEDBACK_SUPPORTED: u32 = 1u32 << 5u32
+priv const V1_STATUS_CLICK_FORCE_SUPPORTED: u32 = 1u32 << 6u32
+
+priv const V1_SET_ALLOW_WITH_MOUSE: u32 = 1u32 << 0u32
+priv const V1_SET_FEEDBACK_ENABLED: u32 = 1u32 << 1u32
+priv const V1_SET_TAP_ENABLED: u32 = 1u32 << 2u32
+priv const V1_SET_TAP_AND_DRAG: u32 = 1u32 << 3u32
+priv const V1_SET_TWO_FINGER_TAP: u32 = 1u32 << 4u32
+priv const V1_SET_RIGHT_CLICK_ZONE: u32 = 1u32 << 5u32
+priv const V1_SET_HONOR_MOUSE_ACCEL: u32 = 1u32 << 6u32
+priv const V1_SET_PAN_ENABLED: u32 = 1u32 << 7u32
+priv const V1_SET_ZOOM_ENABLED: u32 = 1u32 << 8u32
+priv const V1_SET_SCROLL_DIRECTION: u32 = 1u32 << 9u32
+priv const V1_SET_WRITABLE_MASK: u32 = 0x0000_03FFu32
+
+priv const V0_F0_TOUCHPAD_ENABLED: u32 = 1u32 << 0u32
+priv const V0_F0_SCROLL_DIRECTION: u32 = 1u32 << 3u32
+priv const V0_F0_LEGACY_PRESENT: u32 = 1u32 << 4u32
+priv const V0_F0_TOUCHPAD_PRESENT: u32 = 1u32 << 6u32
+priv const V0_F0_PAN_ENABLED: u32 = 1u32 << 7u32
+priv const V0_F0_ZOOM_ENABLED: u32 = 1u32 << 8u32
+priv const V0_F0_TAP_ENABLED: u32 = 1u32 << 9u32
+priv const V0_F0_TWO_FINGER_TAP: u32 = 1u32 << 10u32
+
+priv const V0_F1_ALLOW_WITH_MOUSE: u32 = 1u32 << 0u32
+priv const V0_F1_RIGHT_CLICK_ZONE: u32 = 1u32 << 1u32
+priv const V0_F1_TAP_AND_DRAG: u32 = 1u32 << 2u32
+priv const V0_F1_TOUCHPAD_ACTIVE: u32 = 1u32 << 3u32
+priv const V0_F1_EXTERNAL_MOUSE_PRESENT: u32 = 1u32 << 4u32
+priv const V0_F1_FOUR_PLUS_CONTACTS: u32 = 1u32 << 5u32
+priv const V0_F1_HONOR_MOUSE_ACCEL: u32 = 1u32 << 6u32
+priv const V0_F1_FEEDBACK_SUPPORTED: u32 = 1u32 << 7u32
+priv const V0_F1_FEEDBACK_ENABLED: u32 = 1u32 << 24u32
+priv const V0_F1_CLICK_FORCE_SUPPORTED: u32 = 1u32 << 25u32
+
+priv const HID_PAGE_GENERIC_DESKTOP: u16 = 0x01u16
+priv const HID_USAGE_X: u16 = 0x30u16
+priv const HID_USAGE_Y: u16 = 0x31u16
+priv const HID_PAGE_BUTTON: u16 = 0x09u16
+priv const HID_USAGE_BUTTON_1: u16 = 0x01u16
+priv const HID_USAGE_BUTTON_2: u16 = 0x02u16
+priv const HID_USAGE_BUTTON_3: u16 = 0x03u16
+priv const HID_PAGE_DIGITIZER: u16 = 0x0Du16
+priv const HID_USAGE_TOUCH_PAD: u16 = 0x05u16
+priv const HID_USAGE_TIP_PRESSURE: u16 = 0x30u16
+priv const HID_USAGE_TIP_SWITCH: u16 = 0x42u16
+priv const HID_USAGE_CONFIDENCE: u16 = 0x47u16
+priv const HID_USAGE_CONTACT_ID: u16 = 0x51u16
+priv const HID_USAGE_CONTACT_COUNT: u16 = 0x54u16
+priv const HID_USAGE_CONTACT_COUNT_MAX: u16 = 0x55u16
+priv const HID_PAGE_HAPTICS: u16 = 0x0Eu16
+
+priv const MAX_PTP_DEVICES: u64 = 64u64
+priv const MAX_PTP_CONTACTS: u32 = 5u32
+priv const MAX_FEATURE_REPORT_VALUES: u32 = 7u32
+priv const INPUT_INJECTION_VALUE_SIZE: u64 = 12u64
+priv const MAX_DEVICE_USAGES: u64 = 256u64
+priv const MAX_FRAME_VALUES: u64 = 256u64
+priv const MAX_BROADCAST_DEPTH: u32 = 4u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct DeviceTopology {
+    touchpad_present: bool = false
+    legacy_present: bool = false
+    max_supported_contacts: u32 = 0u32
+    feedback_supported: bool = false
+    click_force_supported: bool = false
+    external_mouse_present: bool = false
+}
+
+priv fn tracker_new() -> GestureTracker {
+    GestureTracker {
+        active_contacts: []
+        stroke_origin: []
+        max_contacts_in_stroke: 0u64
+        moved: false
+        button_down: false
+        button_is_right: false
+        button_pressed_in_stroke: false
+        aap_suppressed_stroke: false
+    }
+}
+
+priv fn ptp_is_active(state: Win32uEState, external_mouse_present: bool) -> bool {
+    (state.ptp_config.settings & V1_SET_ALLOW_WITH_MOUSE) != 0u32 || !external_mouse_present
+}
+
+priv fn ptp_reset_all_sessions(mut state: Win32uEState, set_enabled: bool, enabled_val: bool) {
+    let keys = clone_u64_vec(state.ptp_devices.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.ptp_devices.remove(k) is .Some(dev) {
+            if set_enabled { dev.enabled = enabled_val }
+            if !set_enabled || !enabled_val {
+                dev.tracker = tracker_new()
+                dev.session = .None
+            }
+            state.ptp_devices.insert(k, move dev)
+        }
+    }
+}
+
+priv fn ptp_reg_token_is_live(state: Win32uEState, token: u64, is_shell: bool) -> bool needs { Win32uEHost } {
+    if token == 0u64 { return false }
+    if is_shell {
+        is_shell_ptp_grant_live(state, token)
+    } else {
+        Win32uEHost.is_touchpad_reg_live(token) || is_shell_ptp_grant_live(state, token)
+    }
+}
+
+priv fn ptp_prune_dead_cache(mut state: Win32uEState) needs { Win32uEHost } {
+    let tkeys = state.ptp_downlevel_cache.keys_view()
+    let copy_keys = clone_u32_vec(tkeys)
+    for i in 0u64..copy_keys.len() {
+        let tid = copy_keys[i]
+        if state.ptp_downlevel_cache.lookup(tid) is .Some(entry) {
+            let dev_ok = if state.ptp_devices.get_view(entry.device_id) is .Some(d) {
+                d.live_gen == entry.live_gen
+            } else {
+                false
+            }
+            if !dev_ok || !ptp_reg_token_is_live(state, entry.reg_token, entry.is_shell_grant) {
+                let _ = state.ptp_downlevel_cache.remove(tid)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prop315.rs — has_required_ptp_usages & NtUserGetExtendedPointerDeviceProperty
+// ---------------------------------------------------------------------------
+
+pub fn has_required_ptp_usages(usages: [UsageProperties]) -> bool {
+    let has_x = false
+    let has_y = false
+    let has_tip = false
+    let has_conf = false
+    let has_cid = false
+    let has_b1 = false
+    let has_b2 = false
+    let has_b3 = false
+    for i in 0u64..usages.len() {
+        let u = usages[i]
+        if u.page == HID_PAGE_GENERIC_DESKTOP && u.usage == HID_USAGE_X && u.logical_maximum > u.logical_minimum {
+            has_x = true
+        } else if u.page == HID_PAGE_GENERIC_DESKTOP && u.usage == HID_USAGE_Y && u.logical_maximum > u.logical_minimum {
+            has_y = true
+        } else if u.page == HID_PAGE_DIGITIZER && u.usage == HID_USAGE_TIP_SWITCH {
+            has_tip = true
+        } else if u.page == HID_PAGE_DIGITIZER && u.usage == HID_USAGE_CONFIDENCE {
+            has_conf = true
+        } else if u.page == HID_PAGE_DIGITIZER && u.usage == HID_USAGE_CONTACT_ID {
+            has_cid = true
+        } else if u.page == HID_PAGE_BUTTON && u.usage == HID_USAGE_BUTTON_1 {
+            has_b1 = true
+        } else if u.page == HID_PAGE_BUTTON && u.usage == HID_USAGE_BUTTON_2 {
+            has_b2 = true
+        } else if u.page == HID_PAGE_BUTTON && u.usage == HID_USAGE_BUTTON_3 {
+            has_b3 = true
+        }
+    }
+    let buttons_ok = (has_b1 && !has_b2 && !has_b3) || (has_b2 && has_b3)
+    has_x && has_y && has_tip && has_conf && has_cid && buttons_ok
+}
+
+priv fn apply_extended_property(id: u32, ext: PtpExtendedProperties, mut raw: [u8]) -> bool {
+    match id {
+        0u32 => {
+            for i in 0u64..4u64 { put_le_u32(mut raw, 4u64 + i * 4u64, ext.curtain[i].cast_unsigned()) }
+            true
+        }
+        1u32 => {
+            for i in 0u64..4u64 { put_le_u32(mut raw, 4u64 + i * 4u64, ext.super_curtain[i].cast_unsigned()) }
+            true
+        }
+        2u32 => {
+            put_le_u32(mut raw, 4u64, ext.rcz_width)
+            put_le_u32(mut raw, 8u64, ext.rcz_height)
+            true
+        }
+        3u32 => {
+            put_le_u32(mut raw, 4u64, if ext.aap_enabled != 0u32 { 1u32 } else { 0u32 })
+            true
+        }
+        4u32 => {
+            for i in 0u64..16u64 { raw[4u64 + i] = ext.prop4[i] }
+            true
+        }
+        5u32 => {
+            for i in 0u64..16u64 { raw[4u64 + i] = ext.prop5[i] }
+            true
+        }
+        6u32 => {
+            for i in 0u64..16u64 { raw[4u64 + i] = ext.prop6[i] }
+            true
+        }
+        7u32 => {
+            put_le_u32(mut raw, 4u64, ext.gesture_only)
+            true
+        }
+        _ => false
+    }
+}
+
+/// `NtUserGetExtendedPointerDeviceProperty(HANDLE device, u8 *property) -> BOOL`.
+priv fn fn_get_extended_pointer_device_property(
+    mut state: Win32uEState,
+    device: u64,
+    prop_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let _ = state.destroyed
+    if prop_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if device == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    if state.ptp_devices.get_view(device) is .Some(dev) {
+        if !has_required_ptp_usages(dev.usages.view_of()) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let .Some(buf) = read_io_exact(prop_va, EXT_PROP_SIZE) else {
+            return fail_bool(ERR_NOACCESS)
+        }
+        let id = le_u32(buf.view_of(), 0u64)
+        if !apply_extended_property(id, dev.extended, mut buf.view_of_mut()) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        if !write_io_exact(prop_va, buf.view_of()) {
+            return fail_bool(ERR_NOACCESS)
+        }
+        return WIN_TRUE
+    }
+    if Win32uEHost.is_touch_or_pen_source(device) {
+        if read_io_exact(prop_va, EXT_PROP_SIZE).is_none() {
+            return fail_bool(ERR_NOACCESS)
+        }
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if Win32uEHost.resolve_raw_input_device_exists(device) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    fail_bool(ERR_INVALID_HANDLE)
+}
+
+// ---------------------------------------------------------------------------
+// Registry load/persist & V0/V1 codecs
+// ---------------------------------------------------------------------------
+
+priv fn ptp_read_dw(sub: str, name: str, mut hive_err: bool) -> Option<u32> needs { Win32uEHost } {
+    match Win32uEHost.reg_read_dword(true, sub, name) {
+        .Ok(v) => v
+        .Err(code) => {
+            if code != ERR_INVALID_DATA { hive_err = true }
+            .None
+        }
+    }
+}
+
+priv fn ptp_ensure_registry_loaded(mut state: Win32uEState) needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if state.ptp_registry_loaded { return }
+    let saved_err = get_last_error()
+    let hive_err = false
+    let reg_en = ptp_read_dw(REG_PTP_STATUS_SUBKEY, "Enabled", mut hive_err)
+    let aap = ptp_read_dw(REG_PTP_SUBKEY, "AAPThreshold", mut hive_err)
+    let speed = ptp_read_dw(REG_PTP_SUBKEY, "CursorSpeed", mut hive_err)
+    let fb_int = ptp_read_dw(REG_PTP_SUBKEY, "FeedbackIntensity", mut hive_err)
+    let cf_sens = ptp_read_dw(REG_PTP_SUBKEY, "ClickForceSensitivity", mut hive_err)
+    let rc_w = ptp_read_dw(REG_PTP_SUBKEY, "RightClickZoneWidth", mut hive_err)
+    let rc_h = ptp_read_dw(REG_PTP_SUBKEY, "RightClickZoneHeight", mut hive_err)
+
+    let bnames: [str; 10] = [
+        "LeaveOnWithMouse", "FeedbackEnabled", "TapsEnabled", "TapAndDrag",
+        "TwoFingerTapEnabled", "RightClickZoneEnabled", "HonorMouseAccelSetting",
+        "PanEnabled", "ZoomEnabled", "ScrollDirection",
+    ]
+    let bbits: [u32; 10] = [
+        V1_SET_ALLOW_WITH_MOUSE, V1_SET_FEEDBACK_ENABLED, V1_SET_TAP_ENABLED, V1_SET_TAP_AND_DRAG,
+        V1_SET_TWO_FINGER_TAP, V1_SET_RIGHT_CLICK_ZONE, V1_SET_HONOR_MOUSE_ACCEL,
+        V1_SET_PAN_ENABLED, V1_SET_ZOOM_ENABLED, V1_SET_SCROLL_DIRECTION,
+    ]
+    let cfg = state.ptp_config
+    let settings = cfg.settings
+    for i in 0u64..10u64 {
+        if ptp_read_dw(REG_PTP_SUBKEY, bnames[i], mut hive_err) is .Some(v) {
+            if v != 0u32 { settings = settings | bbits[i] } else { settings = settings & (bbits[i] ^ 0xFFFF_FFFFu32) }
+        }
+    }
+    set_last_error(saved_err)
+
+    if reg_en is .Some(en) {
+        let on = en != 0u32
+        state.ptp_enabled = on
+        ptp_reset_all_sessions(mut state, true, on)
+    }
+    state.ptp_config = CanonicalPtpConfig {
+        settings
+        sensitivity_level: if aap is .Some(v) && v <= 4u32 { v } else { cfg.sensitivity_level }
+        cursor_speed: if speed is .Some(v) && v >= 1u32 && v <= 20u32 { v } else { cfg.cursor_speed }
+        feedback_intensity: if fb_int is .Some(v) && v <= 100u32 { v } else { cfg.feedback_intensity }
+        click_force_sensitivity: if cf_sens is .Some(v) && v <= 100u32 { v } else { cfg.click_force_sensitivity }
+        right_click_zone_width: if rc_w is .Some(v) && v <= 100u32 { v } else { cfg.right_click_zone_width }
+        right_click_zone_height: if rc_h is .Some(v) && v <= 100u32 { v } else { cfg.right_click_zone_height }
+    }
+    if !hive_err { state.ptp_registry_loaded = true }
+}
+
+priv fn ptp_persist_config(cfg: CanonicalPtpConfig) -> Result<(), u32> needs { Win32uEHost } {
+    let entries: [(str, u32); 16] = [
+        ("AAPThreshold", cfg.sensitivity_level),
+        ("CursorSpeed", cfg.cursor_speed),
+        ("FeedbackIntensity", cfg.feedback_intensity),
+        ("ClickForceSensitivity", cfg.click_force_sensitivity),
+        ("LeaveOnWithMouse", if (cfg.settings & V1_SET_ALLOW_WITH_MOUSE) != 0u32 { 1u32 } else { 0u32 }),
+        ("FeedbackEnabled", if (cfg.settings & V1_SET_FEEDBACK_ENABLED) != 0u32 { 1u32 } else { 0u32 }),
+        ("TapsEnabled", if (cfg.settings & V1_SET_TAP_ENABLED) != 0u32 { 1u32 } else { 0u32 }),
+        ("TapAndDrag", if (cfg.settings & V1_SET_TAP_AND_DRAG) != 0u32 { 1u32 } else { 0u32 }),
+        ("TwoFingerTapEnabled", if (cfg.settings & V1_SET_TWO_FINGER_TAP) != 0u32 { 1u32 } else { 0u32 }),
+        ("RightClickZoneEnabled", if (cfg.settings & V1_SET_RIGHT_CLICK_ZONE) != 0u32 { 1u32 } else { 0u32 }),
+        ("HonorMouseAccelSetting", if (cfg.settings & V1_SET_HONOR_MOUSE_ACCEL) != 0u32 { 1u32 } else { 0u32 }),
+        ("PanEnabled", if (cfg.settings & V1_SET_PAN_ENABLED) != 0u32 { 1u32 } else { 0u32 }),
+        ("ZoomEnabled", if (cfg.settings & V1_SET_ZOOM_ENABLED) != 0u32 { 1u32 } else { 0u32 }),
+        ("ScrollDirection", if (cfg.settings & V1_SET_SCROLL_DIRECTION) != 0u32 { 1u32 } else { 0u32 }),
+        ("RightClickZoneWidth", cfg.right_click_zone_width),
+        ("RightClickZoneHeight", cfg.right_click_zone_height),
+    ]
+    Win32uEHost.reg_write_dwords(true, REG_PTP_SUBKEY, entries)
+}
+
+priv fn ptp_query_topology(mut state: Win32uEState) -> DeviceTopology needs { Win32uEHost } {
+    ptp_prune_dead_cache(mut state)
+    let hids = Win32uEHost.hid_devices()
+    let present = false
+    let max_c: u32 = 0u32
+    let fb = false
+    let cf = false
+    for i in 0u64..hids.len() {
+        let d = hids[i]
+        if d.connected && d.usage_page == HID_PAGE_DIGITIZER && d.usage == HID_USAGE_TOUCH_PAD {
+            present = true
+            max_c = max_u32(max_c, MAX_PTP_CONTACTS)
+        }
+    }
+    let ext_mouse = Win32uEHost.external_mouse_present()
+    let keys = clone_u64_vec(state.ptp_devices.keys_view())
+    for i in 0u64..keys.len() {
+        if state.ptp_devices.get_view(keys[i]) is .Some(dev) {
+            if !has_required_ptp_usages(dev.usages.view_of()) { continue }
+            present = true
+            max_c = max_u32(max_c, dev.max_contacts)
+            if dev.feedback_supported { fb = true }
+            if dev.click_force_supported { cf = true }
+        }
+    }
+    DeviceTopology {
+        touchpad_present: present
+        legacy_present: false
+        max_supported_contacts: max_c
+        feedback_supported: fb
+        click_force_supported: cf
+        external_mouse_present: ext_mouse
+    }
+}
+
+priv fn ptp_encode_v1(state: Win32uEState, topo: DeviceTopology) -> Vec<u8> {
+    let status: u32 = 0u32
+    if topo.touchpad_present { status = status | V1_STATUS_TOUCHPAD_PRESENT }
+    if topo.legacy_present { status = status | V1_STATUS_LEGACY_PRESENT }
+    if topo.external_mouse_present { status = status | V1_STATUS_EXTERNAL_MOUSE_PRESENT }
+    if state.ptp_enabled { status = status | V1_STATUS_TOUCHPAD_ENABLED }
+    if ptp_is_active(state, topo.external_mouse_present) { status = status | V1_STATUS_TOUCHPAD_ACTIVE }
+    if topo.feedback_supported { status = status | V1_STATUS_FEEDBACK_SUPPORTED }
+    if topo.click_force_supported { status = status | V1_STATUS_CLICK_FORCE_SUPPORTED }
+    let cfg = state.ptp_config
+    let sens = if cfg.sensitivity_level == 4u32 && topo.legacy_present && !topo.touchpad_present {
+        3u32
+    } else {
+        cfg.sensitivity_level
+    }
+    let out = Vec.zeroed_u8(PTP_V1_SIZE)
+    put_le_u32(mut out.view_of_mut(), 0x00u64, 1u32)
+    put_le_u32(mut out.view_of_mut(), 0x04u64, topo.max_supported_contacts)
+    put_le_u32(mut out.view_of_mut(), 0x08u64, state.ptp_legacy_features)
+    put_le_u32(mut out.view_of_mut(), 0x0Cu64, status)
+    put_le_u32(mut out.view_of_mut(), 0x10u64, cfg.settings & V1_SET_WRITABLE_MASK)
+    put_le_u32(mut out.view_of_mut(), 0x14u64, sens)
+    put_le_u32(mut out.view_of_mut(), 0x18u64, cfg.cursor_speed)
+    put_le_u32(mut out.view_of_mut(), 0x1Cu64, cfg.feedback_intensity)
+    put_le_u32(mut out.view_of_mut(), 0x20u64, cfg.click_force_sensitivity)
+    put_le_u32(mut out.view_of_mut(), 0x24u64, cfg.right_click_zone_width)
+    put_le_u32(mut out.view_of_mut(), 0x28u64, cfg.right_click_zone_height)
+    move out
+}
+
+priv fn ptp_encode_v0(state: Win32uEState, topo: DeviceTopology) -> Vec<u8> {
+    let cfg = state.ptp_config
+    let active = ptp_is_active(state, topo.external_mouse_present)
+    let sens = if cfg.sensitivity_level == 4u32 && topo.legacy_present && !topo.touchpad_present {
+        3u32
+    } else {
+        cfg.sensitivity_level
+    }
+    let f0: u32 = 0u32
+    if state.ptp_enabled { f0 = f0 | V0_F0_TOUCHPAD_ENABLED }
+    if (cfg.settings & V1_SET_SCROLL_DIRECTION) != 0u32 { f0 = f0 | V0_F0_SCROLL_DIRECTION }
+    if topo.legacy_present { f0 = f0 | V0_F0_LEGACY_PRESENT }
+    if topo.touchpad_present { f0 = f0 | V0_F0_TOUCHPAD_PRESENT }
+    if (cfg.settings & V1_SET_PAN_ENABLED) != 0u32 { f0 = f0 | V0_F0_PAN_ENABLED }
+    if (cfg.settings & V1_SET_ZOOM_ENABLED) != 0u32 { f0 = f0 | V0_F0_ZOOM_ENABLED }
+    if (cfg.settings & V1_SET_TAP_ENABLED) != 0u32 { f0 = f0 | V0_F0_TAP_ENABLED }
+    if (cfg.settings & V1_SET_TWO_FINGER_TAP) != 0u32 { f0 = f0 | V0_F0_TWO_FINGER_TAP }
+
+    let f1: u32 = 0u32
+    if (cfg.settings & V1_SET_ALLOW_WITH_MOUSE) != 0u32 { f1 = f1 | V0_F1_ALLOW_WITH_MOUSE }
+    if (cfg.settings & V1_SET_RIGHT_CLICK_ZONE) != 0u32 { f1 = f1 | V0_F1_RIGHT_CLICK_ZONE }
+    if (cfg.settings & V1_SET_TAP_AND_DRAG) != 0u32 { f1 = f1 | V0_F1_TAP_AND_DRAG }
+    if active { f1 = f1 | V0_F1_TOUCHPAD_ACTIVE }
+    if topo.external_mouse_present { f1 = f1 | V0_F1_EXTERNAL_MOUSE_PRESENT }
+    if topo.max_supported_contacts >= 4u32 { f1 = f1 | V0_F1_FOUR_PLUS_CONTACTS }
+    if (cfg.settings & V1_SET_HONOR_MOUSE_ACCEL) != 0u32 { f1 = f1 | V0_F1_HONOR_MOUSE_ACCEL }
+    if topo.feedback_supported { f1 = f1 | V0_F1_FEEDBACK_SUPPORTED }
+    f1 = f1 | ((cfg.feedback_intensity & 0xFFu32) << 8u32)
+    f1 = f1 | ((cfg.click_force_sensitivity & 0xFFu32) << 16u32)
+    if (cfg.settings & V1_SET_FEEDBACK_ENABLED) != 0u32 { f1 = f1 | V0_F1_FEEDBACK_ENABLED }
+    if topo.click_force_supported { f1 = f1 | V0_F1_CLICK_FORCE_SUPPORTED }
+
+    let out = Vec.zeroed_u8(PTP_V0_SIZE)
+    put_le_u32(mut out.view_of_mut(), 0x00u64, 0u32)
+    put_le_u32(mut out.view_of_mut(), 0x04u64, state.ptp_legacy_features)
+    put_le_u32(mut out.view_of_mut(), 0x08u64, sens)
+    put_le_u32(mut out.view_of_mut(), 0x0Cu64, f0)
+    put_le_u32(mut out.view_of_mut(), 0x10u64, cfg.cursor_speed)
+    put_le_u32(mut out.view_of_mut(), 0x14u64, f1)
+    move out
+}
+
+priv fn ptp_apply_v0(cur: CanonicalPtpConfig, raw: [u8]) -> CanonicalPtpConfig {
+    let sens = le_u32(raw, 0x08u64)
+    let f0 = le_u32(raw, 0x0Cu64)
+    let speed = le_u32(raw, 0x10u64)
+    let f1 = le_u32(raw, 0x14u64)
+    let fb_int = u8_to_i8_i32(raw[0x15u64]).cast_unsigned()
+    let cf_sens = u8_to_i8_i32(raw[0x16u64]).cast_unsigned()
+    let settings: u32 = 0u32
+    if (f1 & V0_F1_ALLOW_WITH_MOUSE) != 0u32 { settings = settings | V1_SET_ALLOW_WITH_MOUSE }
+    if (f1 & V0_F1_FEEDBACK_ENABLED) != 0u32 { settings = settings | V1_SET_FEEDBACK_ENABLED }
+    if (f0 & V0_F0_TAP_ENABLED) != 0u32 { settings = settings | V1_SET_TAP_ENABLED }
+    if (f1 & V0_F1_TAP_AND_DRAG) != 0u32 { settings = settings | V1_SET_TAP_AND_DRAG }
+    if (f0 & V0_F0_TWO_FINGER_TAP) != 0u32 { settings = settings | V1_SET_TWO_FINGER_TAP }
+    if (f1 & V0_F1_RIGHT_CLICK_ZONE) != 0u32 { settings = settings | V1_SET_RIGHT_CLICK_ZONE }
+    if (f1 & V0_F1_HONOR_MOUSE_ACCEL) != 0u32 { settings = settings | V1_SET_HONOR_MOUSE_ACCEL }
+    if (f0 & V0_F0_PAN_ENABLED) != 0u32 { settings = settings | V1_SET_PAN_ENABLED }
+    if (f0 & V0_F0_ZOOM_ENABLED) != 0u32 { settings = settings | V1_SET_ZOOM_ENABLED }
+    if (f0 & V0_F0_SCROLL_DIRECTION) != 0u32 { settings = settings | V1_SET_SCROLL_DIRECTION }
+    CanonicalPtpConfig {
+        settings
+        sensitivity_level: if sens <= 4u32 { sens } else { cur.sensitivity_level }
+        cursor_speed: if speed >= 1u32 && speed <= 20u32 { speed } else { cur.cursor_speed }
+        feedback_intensity: if fb_int <= 100u32 { fb_int } else { cur.feedback_intensity }
+        click_force_sensitivity: if cf_sens <= 100u32 { cf_sens } else { cur.click_force_sensitivity }
+        right_click_zone_width: cur.right_click_zone_width
+        right_click_zone_height: cur.right_click_zone_height
+    }
+}
+
+priv fn ptp_apply_v1(cur: CanonicalPtpConfig, raw: [u8]) -> CanonicalPtpConfig {
+    let settings = le_u32(raw, 0x10u64) & V1_SET_WRITABLE_MASK
+    let sens = le_u32(raw, 0x14u64)
+    let speed = le_u32(raw, 0x18u64)
+    let fb_int = le_u32(raw, 0x1Cu64)
+    let cf_sens = le_u32(raw, 0x20u64)
+    let rc_w = le_u32(raw, 0x24u64)
+    let rc_h = le_u32(raw, 0x28u64)
+    CanonicalPtpConfig {
+        settings
+        sensitivity_level: if sens <= 4u32 { sens } else { cur.sensitivity_level }
+        cursor_speed: if speed >= 1u32 && speed <= 20u32 { speed } else { cur.cursor_speed }
+        feedback_intensity: if fb_int <= 100u32 { fb_int } else { cur.feedback_intensity }
+        click_force_sensitivity: if cf_sens <= 100u32 { cf_sens } else { cur.click_force_sensitivity }
+        right_click_zone_width: if rc_w <= 100u32 { rc_w } else { cur.right_click_zone_width }
+        right_click_zone_height: if rc_h <= 100u32 { rc_h } else { cur.right_click_zone_height }
+    }
+}
+
+priv fn broadcast_touchpad_setting_change(mut state: Win32uEState) needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if state.ptp_broadcast_depth >= MAX_BROADCAST_DEPTH { return }
+    state.ptp_broadcast_depth += 1u32
+    let hwnds = Win32uEHost.top_level_windows()
+    let gens = Vec.with_capacity<u64>(hwnds.len())
+    for i in 0u64..hwnds.len() {
+        let g = if Win32uEHost.window_info(hwnds[i]) is .Some(w) { w.generation } else { 0u64 }
+        gens.push(g)
+    }
+    let saved_err = get_last_error()
+    for i in 0u64..hwnds.len() {
+        let h = hwnds[i]
+        let g = gens[i]
+        if g == 0u64 { continue }
+        let .Some(w) = Win32uEHost.window_info(h) else { continue }
+        if w.hwnd != h || w.generation != g || w.destroying || w.message_only { continue }
+        let _ = Win32uEHost.send_message_timeout_w(h, WM_SETTINGCHANGE, SPI_SETTOUCHPADPARAMETERS.to_u64(), 0i64, SMTO_ABORTIFHUNG, 5000u32)
+    }
+    set_last_error(saved_err)
+    state.ptp_broadcast_depth = sat_sub_u32(state.ptp_broadcast_depth, 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// 4 win32u exports + SPI handlers + user32 #2548/#2549 helpers
+// ---------------------------------------------------------------------------
+
+priv fn fn_enable_touchpad(
+    mut state: Win32uEState,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    ptp_ensure_registry_loaded(mut state)
+    let enabled = enable != WIN_FALSE
+    let entries: [(str, u32); 1] = [("Enabled", if enabled { 1u32 } else { 0u32 })]
+    let saved = get_last_error()
+    let res = Win32uEHost.reg_write_dwords(true, REG_PTP_STATUS_SUBKEY, entries)
+    set_last_error(saved)
+    if res is .Err(rc) { return fail_bool(rc) }
+    ptp_prune_dead_cache(mut state)
+    state.ptp_enabled = enabled
+    ptp_reset_all_sessions(mut state, true, enabled)
+    WIN_TRUE
+}
+
+priv fn fn_get_ptp_configuration(
+    mut state: Win32uEState,
+    config_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if (config_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
+    let .Some(vb) = read_io_exact(config_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
+    if le_u32(vb.view_of(), 0u64) != 0u32 { return fail_bool(ERR_CALL_NOT_IMPLEMENTED) }
+    ptp_ensure_registry_loaded(mut state)
+    let topo = ptp_query_topology(mut state)
+    let enc = ptp_encode_v0(state, topo)
+    if !write_io_exact(config_va, enc.view_of()) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_set_ptp_configuration(
+    mut state: Win32uEState,
+    config_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if (config_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
+    let .Some(vb) = read_io_exact(config_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
+    let ver = le_u32(vb.view_of(), 0u64)
+    if ver != 0u32 { return fail_bool(ERR_CALL_NOT_IMPLEMENTED) }
+    let .Some(raw) = read_io_exact(config_va, PTP_V0_SIZE) else { return fail_bool(ERR_NOACCESS) }
+    if le_u32(raw.view_of(), 0u64) != ver { return fail_bool(ERR_CALL_NOT_IMPLEMENTED) }
+    ptp_ensure_registry_loaded(mut state)
+    let next_cfg = ptp_apply_v0(state.ptp_config, raw.view_of())
+    let saved = get_last_error()
+    let res = ptp_persist_config(next_cfg)
+    set_last_error(saved)
+    if res is .Err(rc) { return fail_bool(rc) }
+    let topo = ptp_query_topology(mut state)
+    state.ptp_config = next_cfg
+    if !ptp_is_active(state, topo.external_mouse_present) {
+        ptp_reset_all_sessions(mut state, false, false)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_set_feature_report_response(
+    mut state: Win32uEState,
+    device: u64,
+    values_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if count == 0u32 || count > MAX_FEATURE_REPORT_VALUES {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !Win32uEHost.on_interactive_station() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if (values_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
+    let byte_len = count.to_u64() * INPUT_INJECTION_VALUE_SIZE
+    let .Some(raw) = read_io_exact(values_va, byte_len) else { return fail_bool(ERR_NOACCESS) }
+    let has_next = false
+    let next_max: u32 = 0u32
+    for i in 0u64..count.to_u64() {
+        let off = i * INPUT_INJECTION_VALUE_SIZE
+        let page = le_u16(raw.view_of(), off)
+        let usage = le_u16(raw.view_of(), off + 2u64)
+        let val = le_i32(raw.view_of(), off + 4u64)
+        if page != HID_PAGE_DIGITIZER || usage != HID_USAGE_CONTACT_COUNT_MAX {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        if val < 1i32 || val > MAX_PTP_CONTACTS.cast_signed() {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        has_next = true
+        next_max = val.cast_unsigned()
+    }
+    if device == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    ptp_prune_dead_cache(mut state)
+    let .Some(dev) = state.ptp_devices.remove(device) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !has_required_ptp_usages(dev.usages.view_of()) || dev.received_input_report {
+        state.ptp_devices.insert(device, move dev)
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if has_next { dev.max_contacts = next_max }
+    state.ptp_devices.insert(device, move dev)
+    WIN_TRUE
+}
+
+pub fn spi_get_touchpad_parameters(
+    mut state: Win32uEState,
+    uparam: u32,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if (pv_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
+    let .Some(vb) = read_io_exact(pv_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
+    let ver = le_u32(vb.view_of(), 0u64)
+    let expected: u32 = if ver == 0u32 {
+        PTP_V0_SIZE.to_u32()
+    } else if ver == 1u32 {
+        PTP_V1_SIZE.to_u32()
+    } else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if uparam != expected { return fail_bool(ERR_INVALID_PARAMETER) }
+    ptp_ensure_registry_loaded(mut state)
+    let topo = ptp_query_topology(mut state)
+    let enc = if ver == 0u32 { ptp_encode_v0(state, topo) } else { ptp_encode_v1(state, topo) }
+    if !write_io_exact(pv_va, enc.view_of()) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+pub fn spi_set_touchpad_parameters(
+    mut state: Win32uEState,
+    uparam: u32,
+    pv_va: u64,
+    winini: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if (pv_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
+    let .Some(vb) = read_io_exact(pv_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
+    let ver = le_u32(vb.view_of(), 0u64)
+    let expected: u32 = if ver == 0u32 {
+        PTP_V0_SIZE.to_u32()
+    } else if ver == 1u32 {
+        PTP_V1_SIZE.to_u32()
+    } else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if uparam != expected { return fail_bool(ERR_INVALID_PARAMETER) }
+    ptp_ensure_registry_loaded(mut state)
+    let .Some(raw) = read_io_exact(pv_va, expected.to_u64()) else { return fail_bool(ERR_NOACCESS) }
+    if le_u32(raw.view_of(), 0u64) != ver { return fail_bool(ERR_INVALID_PARAMETER) }
+    let next_cfg = if ver == 0u32 {
+        ptp_apply_v0(state.ptp_config, raw.view_of())
+    } else {
+        ptp_apply_v1(state.ptp_config, raw.view_of())
+    }
+    if (winini & SPIF_UPDATEINIFILE) != 0u32 {
+        let saved = get_last_error()
+        let res = ptp_persist_config(next_cfg)
+        set_last_error(saved)
+        if res is .Err(rc) { return fail_bool(rc) }
+    }
+    let topo = ptp_query_topology(mut state)
+    state.ptp_config = next_cfg
+    if !ptp_is_active(state, topo.external_mouse_present) {
+        ptp_reset_all_sessions(mut state, false, false)
+    }
+    if (winini & SPIF_SENDCHANGE) != 0u32 {
+        broadcast_touchpad_setting_change(mut state)
+    }
+    WIN_TRUE
+}
+
+pub fn helper_get_ptp_config_spi(config_va: u64) -> i32 needs { Win32uEHost } {
+    Win32uEHost.spi_touchpad_w(SPI_GETTOUCHPADPARAMETERS, PTP_V1_SIZE.to_u32(), config_va, 0u32)
+}
+
+pub fn helper_set_ptp_config_spi(config_va: u64) -> i32 needs { Win32uEHost } {
+    Win32uEHost.spi_touchpad_w(SPI_SETTOUCHPADPARAMETERS, PTP_V1_SIZE.to_u32(), config_va, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+}
+
+// ---------------------------------------------------------------------------
+// Device lifecycle & wheel filter
+// ---------------------------------------------------------------------------
+
+pub fn ptp_on_input_device_added(
+    mut state: Win32uEState,
+    device_id: u64,
+    page: u16,
+    ca_usage: u16,
+    usages: [UsageProperties],
+    live_gen: u64,
+) {
+    if state.destroyed || page != HID_PAGE_DIGITIZER || ca_usage != HID_USAGE_TOUCH_PAD || device_id == 0u64 || live_gen == 0u64 {
+        return
+    }
+    let min_x: i32 = 0i32
+    let max_x: i32 = 1000i32
+    let min_y: i32 = 0i32
+    let max_y: i32 = 1000i32
+    let max_c: u32 = MAX_PTP_CONTACTS
+    let saw_max = false
+    let fb = false
+    let cf = false
+    let limit = min_u64(usages.len(), MAX_DEVICE_USAGES)
+    for i in 0u64..limit {
+        let u = usages[i]
+        if u.page == HID_PAGE_GENERIC_DESKTOP && u.usage == HID_USAGE_X && u.logical_maximum > u.logical_minimum {
+            min_x = u.logical_minimum
+            max_x = u.logical_maximum
+        } else if u.page == HID_PAGE_GENERIC_DESKTOP && u.usage == HID_USAGE_Y && u.logical_maximum > u.logical_minimum {
+            min_y = u.logical_minimum
+            max_y = u.logical_maximum
+        } else if u.page == HID_PAGE_DIGITIZER && u.usage == HID_USAGE_CONTACT_COUNT_MAX && u.logical_maximum > 0i32 {
+            max_c = clamp_u32(u.logical_maximum.cast_unsigned(), 1u32, MAX_PTP_CONTACTS)
+            saw_max = true
+        } else if u.page == HID_PAGE_DIGITIZER && u.usage == HID_USAGE_CONTACT_COUNT && !saw_max && u.logical_maximum > 0i32 {
+            max_c = clamp_u32(u.logical_maximum.cast_unsigned(), 1u32, MAX_PTP_CONTACTS)
+        } else if u.page == HID_PAGE_HAPTICS {
+            fb = true
+        } else if u.page == HID_PAGE_DIGITIZER && u.usage == HID_USAGE_TIP_PRESSURE {
+            cf = true
+        }
+    }
+    if state.ptp_devices.len() >= MAX_PTP_DEVICES && !state.ptp_devices.contains(device_id) {
+        return
+    }
+    let cursor_found = false
+    let cursor_id: u32 = 0u32
+    let dkeys = clone_u64_vec(state.ptp_devices.keys_view())
+    for idx in 0u64..MAX_PTP_DEVICES {
+        let cand = 0x8000u32 + (idx.to_u32() * MAX_PTP_CONTACTS)
+        let taken = for j in 0u64..dkeys.len() {
+            if state.ptp_devices.get_view(dkeys[j]) is .Some(d) {
+                if d.cursor == cand { break true }
+            }
+        } else {
+            false
+        }
+        if !taken {
+            cursor_id = cand
+            cursor_found = true
+            break
+        }
+    }
+    if !cursor_found { return }
+    let enabled = state.ptp_enabled
+    state.ptp_devices.insert(device_id, GuestPtpDevice {
+        live_gen
+        usages: clone_usage_vec(usages)
+        cursor: cursor_id
+        extended: PtpExtendedProperties.default_ide()
+        max_contacts: max_c
+        bounds: SurfaceBounds { min_x, max_x, min_y, max_y }
+        feedback_supported: fb
+        click_force_supported: cf
+        enabled
+        received_input_report: false
+        tracker: tracker_new()
+        session: .None
+    })
+}
+
+pub fn ptp_on_input_device_removed(mut state: Win32uEState, device_id: u64) needs { Win32uEHost } {
+    if state.destroyed || device_id == 0u64 { return }
+    let _ = state.ptp_devices.remove(device_id)
+    let tkeys = clone_u32_vec(state.ptp_downlevel_cache.keys_view())
+    for i in 0u64..tkeys.len() {
+        let tid = tkeys[i]
+        if state.ptp_downlevel_cache.lookup(tid) is .Some(e) {
+            if e.device_id == device_id { let _ = state.ptp_downlevel_cache.remove(tid) }
+        }
+    }
+    ptp_prune_dead_cache(mut state)
+}
+
+pub fn ptp_on_guest_key_activity(mut state: Win32uEState, vk: u16) needs { Win32uEHost } {
+    if state.destroyed { return }
+    if (vk >= 0x10u16 && vk <= 0x12u16) || vk == 0x5Bu16 || vk == 0x5Cu16 || (vk >= 0xA0u16 && vk <= 0xA5u16) {
+        return
+    }
+    state.ptp_has_last_key = true
+    state.ptp_last_key_ns = Win32uEHost.monotonic_ns()
+}
+
+pub fn filter_touchpad_wheel(mut state: Win32uEState, delta: i16) -> Option<i16> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if state.destroyed || delta == 0i16 { return .None }
+    ptp_ensure_registry_loaded(mut state)
+    let topo = ptp_query_topology(mut state)
+    if !state.ptp_enabled || !ptp_is_active(state, topo.external_mouse_present) { return .None }
+    if (state.ptp_config.settings & V1_SET_PAN_ENABLED) == 0u32 { return .None }
+    if (state.ptp_config.settings & V1_SET_SCROLL_DIRECTION) != 0u32 {
+        .Some(sat_neg_i16(delta))
+    } else {
+        .Some(delta)
+    }
+}
+
+pub fn live_ptp_device(state: Win32uEState, handle: u64) -> Option<LivePtpDevice> {
+    let .Some(dev) = state.ptp_devices.get_view(handle) else { return .None }
+    .Some(LivePtpDevice {
+        handle
+        live_gen: dev.live_gen
+        usages: clone_usage_vec(dev.usages.view_of())
+        cursor: dev.cursor
+        max_contacts: dev.max_contacts
+        extended: PtpExtendedProperties {
+            curtain: dev.extended.curtain
+            super_curtain: dev.extended.super_curtain
+            rcz_width: dev.extended.rcz_width
+            rcz_height: dev.extended.rcz_height
+            aap_enabled: dev.extended.aap_enabled
+            prop4: dev.extended.prop4
+            prop5: dev.extended.prop5
+            prop6: dev.extended.prop6
+            gesture_only: dev.extended.gesture_only
+        }
+    })
+}
+
+pub fn live_ptp_devices(state: Win32uEState) -> Vec<LivePtpDevice> {
+    let keys = clone_u64_vec(state.ptp_devices.keys_view())
+    let out = Vec.with_capacity<LivePtpDevice>(keys.len())
+    for i in 0u64..keys.len() {
+        match live_ptp_device(state, keys[i]) {
+            .Some(d) => out.push(move d)
+            .None => {}
+        }
+    }
+    out.sort_by { a, b =>
+        if a.cursor < b.cursor {
+            .Less
+        } else if a.cursor > b.cursor {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    move out
+}

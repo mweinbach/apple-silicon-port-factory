@@ -1,0 +1,922 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs and Wine 12.0-rc2
+// dlls/win32u/ (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Win32uEState`), dispatch-band constants (`0xFFFF_4000_5400_0000`),
+/// Win32/NTSTATUS constants, `Win64Args` ABI reader, and shared value types for
+/// `win32_win32u_e` (`win32u.dll` slot `0x54`, `95` exports).
+namespace win32_win32u_e
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WIN32U_DLL: str = "win32u.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_5400_0000..0xFFFF_4000_5500_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5400_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `win32u.dll` part-E `FnPtr` export slots (`0..95`).
+pub const EXPORT_COUNT: u64 = 95u64
+/// Number of fixed PE32+ ordinals owned by this package (`0`).
+pub const FIXED_ORDINAL_COUNT: u64 = 0u64
+/// Number of `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports owned by this package (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Pseudo-handles & desktop sentinel.
+pub const DEFAULT_DESKTOP_HWND: u64 = 0x0001_0010u64
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const INVALID_HANDLE_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, HRESULTs, error codes & NTSTATUS codes
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = 0i32
+pub const WIN_TRUE: i32 = 1i32
+
+pub const S_OK_U32: u32 = 0u32
+pub const E_POINTER_U32: u32 = 0x8000_4003u32
+pub const E_FAIL_U32: u32 = 0x8000_4005u32
+pub const E_INVALIDARG_U32: u32 = 0x8007_0057u32
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_INVALID_DATA: u32 = 13u32
+pub const ERR_OUTOFMEMORY: u32 = 14u32
+pub const ERR_GEN_FAILURE: u32 = 31u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_NO_DATA: u32 = 232u32
+pub const ERR_INVALID_ADDRESS: u32 = 487u32
+pub const ERR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const ERR_INVALID_FLAGS: u32 = 1004u32
+pub const ERR_NOT_FOUND: u32 = 1168u32
+pub const ERR_ALREADY_REGISTERED: u32 = 1242u32
+pub const ERR_INTERNAL_ERROR: u32 = 1359u32
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERR_INVALID_CURSOR_HANDLE: u32 = 1402u32
+pub const ERR_INVALID_INDEX: u32 = 1413u32
+pub const ERR_INVALID_STATE: u32 = 5023u32
+
+pub const STATUS_SUCCESS: u32 = 0x0000_0000u32
+pub const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005u32
+pub const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001u32
+pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005u32
+pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008u32
+pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32
+pub const STATUS_NO_MEMORY: u32 = 0xC000_0017u32
+pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022u32
+pub const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023u32
+pub const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024u32
+pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034u32
+pub const STATUS_INTEGER_OVERFLOW: u32 = 0xC000_0095u32
+pub const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BBu32
+pub const STATUS_INTERNAL_ERROR: u32 = 0xC000_00E5u32
+pub const STATUS_NOT_FOUND: u32 = 0xC000_0225u32
+pub const STATUS_GRAPHICS_INVALID_VIDPN_TARGET: u32 = 0xC01E_0333u32
+
+/// `COMPOSITIONOBJECT_READ` / `COMPOSITIONOBJECT_WRITE` access rights.
+pub const COMPOSITIONOBJECT_READ: u32 = 0x0001u32
+pub const COMPOSITIONOBJECT_WRITE: u32 = 0x0002u32
+
+/// `SystemParametersInfoW` touchpad action codes.
+pub const SPI_GETTOUCHPADPARAMETERS: u32 = 0x00AEu32
+pub const SPI_SETTOUCHPADPARAMETERS: u32 = 0x00AFu32
+
+// ---------------------------------------------------------------------------
+// Registration error & Win64Args
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Geometry & shared public data structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+pub fn Point.new(x: i32, y: i32) -> Point {
+    Point { x, y }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.width(r: Rect) -> i32 { sat_sub_i32(r.right, r.left) }
+pub fn Rect.height(r: Rect) -> i32 { sat_sub_i32(r.bottom, r.top) }
+
+@derive(Copy, Default, Eq, Show)
+pub struct VisualContact {
+    pub pointer_id: u32 = 0u32
+    pub source: u64 = 0u64
+    pub kind: u32 = 0u32
+    pub target: u64 = 0u64
+    pub pixel: Point = Point { x: 0i32, y: 0i32 }
+    pub flags: u32 = 0u32
+    pub barrel: bool = false
+    pub feedback_mode: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct UsageProperties {
+    pub level: u16 = 0u16
+    pub page: u16 = 0u16
+    pub usage: u16 = 0u16
+    pub logical_minimum: i32 = 0i32
+    pub logical_maximum: i32 = 0i32
+    pub unit: u16 = 0u16
+    pub exponent: u16 = 0u16
+    pub count: u8 = 0u8
+    pub physical_minimum: i32 = 0i32
+    pub physical_maximum: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct InputInjectionValue {
+    pub page: u16 = 0u16
+    pub usage: u16 = 0u16
+    pub value: i32 = 0i32
+    pub index: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TouchpadContactSample {
+    pub pointer_id: u32 = 0u32
+    pub down_frame_id: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub change: u32 = 0u32
+    pub pixel: Point = Point { x: 0i32, y: 0i32 }
+    pub raw_pixel: Point = Point { x: 0i32, y: 0i32 }
+    pub metric: Point = Point { x: 0i32, y: 0i32 }
+    pub raw_metric: Point = Point { x: 0i32, y: 0i32 }
+    pub has_pressure: bool = false
+    pub pressure: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PalmContact {
+    pub pointer_id: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub pixel: Point = Point { x: 0i32, y: 0i32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FramePlan {
+    DispatchNow
+    Buffer
+    Suppressed
+}
+
+@derive(Eq, Show)
+pub struct FrameEval {
+    pub any_contact_in_zone: bool
+    pub any_contact_outside_zone: bool
+    pub in_zone_down_ids: Vec<u32>
+    pub now_qpc: u64
+    pub now_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct PendingPalmWork {
+    pub to_dispatch: Vec<u64>
+    pub to_drop: Vec<u64>
+    pub tids_to_wake: Vec<u32>
+}
+
+pub fn PendingPalmWork.empty() -> PendingPalmWork {
+    PendingPalmWork { to_dispatch: [], to_drop: [], tids_to_wake: [] }
+}
+
+pub fn PendingPalmWork.has_dispatch(w: PendingPalmWork) -> bool {
+    !w.to_dispatch.is_empty()
+}
+
+/// Hardware properties populated on synthetic PTP device creation (`ptp298`/`prop315`).
+@derive(Eq, Show)
+pub struct PtpExtendedProperties {
+    pub curtain: [i32; 4]
+    pub super_curtain: [i32; 4]
+    pub rcz_width: u32
+    pub rcz_height: u32
+    pub aap_enabled: u32
+    pub prop4: [u8; 16]
+    pub prop5: [u8; 16]
+    pub prop6: [u8; 16]
+    pub gesture_only: u32
+}
+
+pub fn PtpExtendedProperties.default_ide() -> PtpExtendedProperties {
+    PtpExtendedProperties {
+        curtain: [0i32, 0i32, 0i32, 0i32]
+        super_curtain: [0i32, 0i32, 0i32, 0i32]
+        rcz_width: 50u32
+        rcz_height: 25u32
+        aap_enabled: 0u32
+        prop4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        prop5: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        prop6: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        gesture_only: 0u32
+    }
+}
+
+pub struct LivePtpDevice {
+    pub handle: u64
+    pub live_gen: u64
+    pub usages: Vec<UsageProperties>
+    pub cursor: u32
+    pub max_contacts: u32
+    pub extended: PtpExtendedProperties
+}
+
+// ---------------------------------------------------------------------------
+// Internal subsystem state structs owned by `Win32uEState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct PresentRate {
+    pub s0: u32 = 0u32
+    pub c0: u32 = 0u32
+    pub s1: u32 = 0u32
+    pub c1: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct BatchFrameSlot {
+    pub batch_id: u32 = 0u32
+    pub frame_id: u64 = 0u64
+}
+
+pub struct BatchHistory {
+    pub slots: Vec<BatchFrameSlot>
+    pub pending: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ShellPtpListener {
+    hwnd: u64
+    window_gen: u64
+    tid: u32
+    grant_id: u64
+    shell_hwnd: u64
+    shell_gen: u64
+    shell_tid: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum TextInitPhase {
+    Uninitialized
+    Initializing { owner_tid: u32 }
+    Ready
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActivePen {
+    source: u64
+    target: u64
+    owner_gen: u64
+    owner_tid: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingVisualCapture {
+    width: u32
+    height: u32
+    format: u32
+    event_id: u64
+    section_ref: u64
+    section_size: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActivationObject {
+    hwnd: u64
+    owner_gen: u64
+    owner_tid: u32
+    owner_pid: u32
+    cookie: u64
+    ao_state: u32
+    redirection_luid: u64
+}
+
+priv struct FlipPropertyEntry {
+    guid: [u8; 16]
+    data: Vec<u8>
+}
+
+priv struct FlipPropertySet {
+    items: Vec<FlipPropertyEntry>
+    serialized_size: u32
+}
+
+priv struct PoolBufferObj {
+    ref_count: u32
+    shared_resource_ref: u64
+    adapter_luid: u64
+    properties: Option<FlipPropertySet>
+    available_event_id: u64
+    usage_refs: u32
+}
+
+priv struct ContentResource {
+    generation: u64
+    properties: Option<FlipPropertySet>
+    comp_surface_ref: u64
+    has_comp_surface_id: bool
+    comp_surface_id: u64
+    bound_buf_obj: u64
+    binding_id: u64
+    bound_properties: Option<FlipPropertySet>
+}
+
+@derive(Copy, Eq, Show)
+priv enum ConsumerState {
+    Disconnected
+    Connected
+    DwmBound
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ContentVersion {
+    generation: u64 = 0u64
+    binding_id: u64 = 0u64
+    bound_bid: u64 = 0u64
+    bound_buf_obj: u64 = 0u64
+    has_surface: bool = false
+    surface_luid: u64 = 0u64
+    has_delta: bool = false
+    delta_start: u64 = 0u64
+    delta_end: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct UsedBinding {
+    cid: u64 = 0u64
+    bid: u64 = 0u64
+    buf_obj: u64 = 0u64
+}
+
+priv struct FlipUpdate {
+    discardable: bool
+    target_qpc: u64
+    commands: Vec<u8>
+    properties: Vec<u8>
+    buffers: Map<u64, u64>
+    contents: Map<u64, ContentVersion>
+    used: Vec<UsedBinding>
+}
+
+priv struct FlipManager {
+    ref_count: u32
+    open_handles: u64
+    consumer_handles: u64
+    consumer_event_id: u64
+    producer_event_id: u64
+    lost_event_id: u64
+    shared_sync_ref: u64
+    producer_connected: bool
+    consumer: ConsumerState
+    pool_buffers: Map<u64, u64>
+    contents: Map<u64, ContentResource>
+    enabled_present_stats_mask: u8
+    max_backchannel_queue_depth: u32
+    backchannel_queue: Vec<FlipPropertySet>
+    // Presents (`present472`)
+    epoch: u64
+    staged_revision: u64
+    staged: Option<FlipUpdate>
+    target_qpc: u64
+    submitted: u64
+    waiting: Option<FlipUpdate>
+    ready: Vec<FlipUpdate>
+    active: Option<FlipUpdate>
+    present_buffers: Map<u64, u64>
+    present_contents: Map<u64, ContentVersion>
+}
+
+@derive(Copy, Eq, Show)
+priv struct FlipHandleEntry {
+    manager_id: u64
+    access: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum FlipTokenAction {
+    None
+    Present { revision: u64, id: u64, keep: bool }
+    Return { bid: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct FlipToken {
+    manager_id: u64
+    epoch: u64
+    action: FlipTokenAction
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingFlip {
+    manager_id: u64
+    epoch: u64
+    action: FlipTokenAction
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct DeviceContactKey {
+    device: u64
+    pointer_id: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum PalmRejectState {
+    Idle
+    Delaying
+    PassThrough
+}
+
+@derive(Eq, Show)
+priv struct DelayZoneEntry {
+    id: u32
+    owner_tid: u32
+    rect: Rect
+    viewport_rect: Rect
+    foreground_pid: u32
+    input_sink_ref: u64
+    viewport_sink_ref: u64
+    extension_size_dips: u32
+    handedness_mask: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PalmTargetRef {
+    hwnd: u64 = 0u64
+    tid: u32 = 0u32
+}
+
+priv struct BufferedTouchFrame {
+    device: u64
+    contact_ids: Vec<u32>
+    in_zone_down_ids: Vec<u32>
+    ended_ids: Vec<u32>
+    targets: Vec<PalmTargetRef>
+    frame_token: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CanonicalPtpConfig {
+    settings: u32
+    sensitivity_level: u32
+    cursor_speed: u32
+    feedback_intensity: u32
+    click_force_sensitivity: u32
+    right_click_zone_width: u32
+    right_click_zone_height: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SurfaceBounds {
+    min_x: i32 = 0i32
+    max_x: i32 = 1000i32
+    min_y: i32 = 0i32
+    max_y: i32 = 1000i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ContactPoint {
+    pub id: u32 = 0u32
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+priv struct GestureTracker {
+    active_contacts: Vec<ContactPoint>
+    stroke_origin: Vec<ContactPoint>
+    max_contacts_in_stroke: u64
+    moved: bool
+    button_down: bool
+    button_is_right: bool
+    button_pressed_in_stroke: bool
+    aap_suppressed_stroke: bool
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PtpActiveContact {
+    hid_id: u32 = 0u32
+    pointer_id: u32 = 0u32
+    down_frame_id: u32 = 0u32
+    last_x: i32 = 0i32
+    last_y: i32 = 0i32
+}
+
+priv struct PtpPointerSession {
+    target_hwnd: u64
+    target_gen: u64
+    reg_token: u64
+    is_shell_grant: bool
+    active: Vec<PtpActiveContact>
+    has_primary: bool
+    primary_hid_id: u32
+    button_down: bool
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DownlevelCacheEntry {
+    pointer_id: u32 = 0u32
+    device_id: u64 = 0u64
+    live_gen: u64 = 0u64
+    reg_token: u64 = 0u64
+    is_shell_grant: bool = false
+}
+
+priv struct GuestPtpDevice {
+    live_gen: u64
+    usages: Vec<UsageProperties>
+    cursor: u32
+    extended: PtpExtendedProperties
+    max_contacts: u32
+    bounds: SurfaceBounds
+    feedback_supported: bool
+    click_force_supported: bool
+    enabled: bool
+    received_input_report: bool
+    tracker: GestureTracker
+    session: Option<PtpPointerSession>
+}
+
+// ---------------------------------------------------------------------------
+// Root owned package state
+// ---------------------------------------------------------------------------
+
+/// Owned state for `win32_win32u_e` (zero global/TLS slots added).
+pub struct Win32uEState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv next_token_id: u64
+    // policy286
+    priv window_swm_behavior: Map<u64, u32>
+    // surf74 (keyed by surface LUID)
+    priv surface_rates: Map<u64, PresentRate>
+    // container453
+    priv shell_ptp_listener: Option<ShellPtpListener>
+    priv live_shell_grant_id: u64
+    // text166
+    priv text_phase: TextInitPhase
+    priv text_rasterizer_ready: bool
+    priv text_permanent_loaded: bool
+    // iam284
+    priv iam_desktop_gen: u64
+    priv iam_shell_hwnd: u64
+    priv iam_key: u64
+    priv iam_key_available: bool
+    priv iam_owner_tid: u32
+    priv iam_threads: Map<u32, u64>
+    priv iam_callout_hwnd: u64
+    priv iam_callout_gen: u64
+    priv iam_swm_behavior: u32
+    // ink323
+    priv ink_active_pens: Map<u16, ActivePen>
+    priv ink_active_commands: Map<u16, ActivePen>
+    // cap171
+    priv pending_captures: Map<u64, PendingVisualCapture>
+    // act298
+    priv ao_objects: Map<u64, ActivationObject>
+    priv ao_foreground: u64
+    priv ao_transition_depth: u32
+    // ntuser_a
+    priv system_content_rects: [Rect; 4]
+    priv system_content_rect_count: u32
+    // flip110 + present472
+    priv flip_managers: Map<u64, FlipManager>
+    priv flip_buffers: Map<u64, PoolBufferObj>
+    priv flip_handles: Map<u64, FlipHandleEntry>
+    priv flip_tokens: Map<u64, FlipToken>
+    priv flip_pending: Map<u64, PendingFlip>
+    // palm294
+    priv palm_next_id: u32
+    priv palm_zones: Vec<DelayZoneEntry>
+    priv palm_pen_recent: bool
+    priv palm_last_pen_qpc: u64
+    priv palm_state: PalmRejectState
+    priv palm_has_deadline: bool
+    priv palm_deadline_ns: u64
+    priv palm_has_woken_deadline: bool
+    priv palm_woken_deadline_ns: u64
+    priv palm_woken_tids: Set<u32>
+    priv palm_locked_touch_dev: u64
+    priv palm_locked_pen_dev: u64
+    priv palm_active_touch: u32
+    priv palm_active_pen: u32
+    priv palm_buffered: Vec<BufferedTouchFrame>
+    priv palm_suppressed: Set<DeviceContactKey>
+    // ptp298 + downlevel
+    priv ptp_registry_loaded: bool
+    priv ptp_enabled: bool
+    priv ptp_legacy_features: u32
+    priv ptp_config: CanonicalPtpConfig
+    priv ptp_devices: Map<u64, GuestPtpDevice>
+    priv ptp_downlevel_cache: Map<u32, DownlevelCacheEntry>
+    priv ptp_next_pointer_id: u32
+    priv ptp_has_last_key: bool
+    priv ptp_last_key_ns: u64
+    priv ptp_broadcast_depth: u32
+    priv ptp_downlevel_depth: u32
+}
+
+priv fn alloc_seq_id(mut state: Win32uEState) -> u64 {
+    let id = state.next_token_id
+    let nxt = wrap_add_u64(id, 1u64)
+    state.next_token_id = if nxt == 0u64 { 1u64 } else { nxt }
+    id
+}
+
+/// Construct a fresh, empty `Win32uEState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32uEState.new() -> Win32uEState {
+    Win32uEState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, empty `Win32uEState` bound to an explicit `(base, stride)`.
+pub fn Win32uEState.with_dispatch(base: u64, stride: u64) -> Win32uEState {
+    Win32uEState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        next_token_id: 1u64
+        window_swm_behavior: Map.new()
+        surface_rates: Map.new()
+        shell_ptp_listener: .None
+        live_shell_grant_id: 0u64
+        text_phase: .Uninitialized
+        text_rasterizer_ready: false
+        text_permanent_loaded: false
+        iam_desktop_gen: 0u64
+        iam_shell_hwnd: 0u64
+        iam_key: 0u64
+        iam_key_available: false
+        iam_owner_tid: 0u32
+        iam_threads: Map.new()
+        iam_callout_hwnd: 0u64
+        iam_callout_gen: 0u64
+        iam_swm_behavior: 0u32
+        ink_active_pens: Map.new()
+        ink_active_commands: Map.new()
+        pending_captures: Map.new()
+        ao_objects: Map.new()
+        ao_foreground: 0u64
+        ao_transition_depth: 0u32
+        system_content_rects: [Rect {}, Rect {}, Rect {}, Rect {}]
+        system_content_rect_count: 0u32
+        flip_managers: Map.new()
+        flip_buffers: Map.new()
+        flip_handles: Map.new()
+        flip_tokens: Map.new()
+        flip_pending: Map.new()
+        palm_next_id: 1u32
+        palm_zones: []
+        palm_pen_recent: false
+        palm_last_pen_qpc: 0u64
+        palm_state: .Idle
+        palm_has_deadline: false
+        palm_deadline_ns: 0u64
+        palm_has_woken_deadline: false
+        palm_woken_deadline_ns: 0u64
+        palm_woken_tids: Set.new()
+        palm_locked_touch_dev: 0u64
+        palm_locked_pen_dev: 0u64
+        palm_active_touch: 0u32
+        palm_active_pen: 0u32
+        palm_buffered: []
+        palm_suppressed: Set.new()
+        ptp_registry_loaded: false
+        ptp_enabled: true
+        ptp_legacy_features: 0u32
+        ptp_config: CanonicalPtpConfig {
+            settings: 0x0000_01BFu32
+            sensitivity_level: 2u32
+            cursor_speed: 10u32
+            feedback_intensity: 50u32
+            click_force_sensitivity: 50u32
+            right_click_zone_width: 0u32
+            right_click_zone_height: 0u32
+        }
+        ptp_devices: Map.new()
+        ptp_downlevel_cache: Map.new()
+        ptp_next_pointer_id: 0x8000u32
+        ptp_has_last_key: false
+        ptp_last_key_ns: 0u64
+        ptp_broadcast_depth: 0u32
+        ptp_downlevel_depth: 0u32
+    }
+}
+
+pub fn Win32uEState.is_destroyed(state: Win32uEState) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables, retained host references, and the lazy guest
+/// scratch heap owned by `state` (idempotent).
+pub fn Win32uEState.destroy_with_host(mut state: Win32uEState) needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if state.destroyed { return }
+    state.destroyed = true
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    // Release retained pending visual captures.
+    let cap_keys = clone_u64_vec(state.pending_captures.keys_view())
+    for i in 0u64..cap_keys.len() {
+        if state.pending_captures.remove(cap_keys[i]) is .Some(cap) {
+            Win32uEHost.event_release(cap.event_id)
+            Win32uEHost.section_release(cap.section_ref)
+        }
+    }
+    // Release retained flip managers and pool buffers.
+    let mgr_keys = clone_u64_vec(state.flip_managers.keys_view())
+    for i in 0u64..mgr_keys.len() {
+        if state.flip_managers.remove(mgr_keys[i]) is .Some(mgr) {
+            release_flip_manager_host_refs(mgr)
+        }
+    }
+    let buf_keys = clone_u64_vec(state.flip_buffers.keys_view())
+    for i in 0u64..buf_keys.len() {
+        if state.flip_buffers.remove(buf_keys[i]) is .Some(buf) {
+            Win32uEHost.event_release(buf.available_event_id)
+            if buf.shared_resource_ref != 0u64 {
+                Win32uEHost.kmt_release_object(buf.shared_resource_ref)
+            }
+        }
+    }
+    // Release retained palm-rejection input sink refs.
+    for i in 0u64..state.palm_zones.len() {
+        let ir = state.palm_zones[i].input_sink_ref
+        let vr = state.palm_zones[i].viewport_sink_ref
+        if ir != 0u64 { Win32uEHost.sink_release_ref(ir) }
+        if vr != 0u64 { Win32uEHost.sink_release_ref(vr) }
+    }
+    state.window_swm_behavior = Map.new()
+    state.surface_rates = Map.new()
+    state.shell_ptp_listener = .None
+    state.live_shell_grant_id = 0u64
+    state.text_phase = .Uninitialized
+    state.text_rasterizer_ready = false
+    state.text_permanent_loaded = false
+    state.iam_shell_hwnd = 0u64
+    state.iam_key = 0u64
+    state.iam_key_available = false
+    state.iam_owner_tid = 0u32
+    state.iam_threads = Map.new()
+    state.iam_callout_hwnd = 0u64
+    state.iam_swm_behavior = 0u32
+    state.ink_active_pens = Map.new()
+    state.ink_active_commands = Map.new()
+    state.pending_captures = Map.new()
+    state.ao_objects = Map.new()
+    state.ao_foreground = 0u64
+    state.system_content_rect_count = 0u32
+    state.flip_managers = Map.new()
+    state.flip_buffers = Map.new()
+    state.flip_handles = Map.new()
+    state.flip_tokens = Map.new()
+    state.flip_pending = Map.new()
+    state.palm_zones = []
+    state.palm_buffered = []
+    state.palm_suppressed = Set.new()
+    state.palm_woken_tids = Set.new()
+    state.palm_state = .Idle
+    state.palm_has_deadline = false
+    state.palm_has_woken_deadline = false
+    state.ptp_devices = Map.new()
+    state.ptp_downlevel_cache = Map.new()
+}
+
+/// Release all owned state under `Win32uEHost.Unavailable` (idempotent).
+pub fn Win32uEState.destroy(mut state: Win32uEState) needs { port_guest_mem.GuestMemSys } {
+    provide { Win32uEHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Aggregate window-destruction notification forwarding to all submodules.
+pub fn on_window_destroyed(mut state: Win32uEState, hwnd: u64) needs { Win32uEHost } {
+    if state.destroyed || hwnd == 0u64 { return }
+    retire_iam_window(mut state, hwnd)
+    policy_on_window_destroyed(mut state, hwnd)
+    container_on_window_destroyed(mut state, hwnd)
+    ink_on_window_destroyed(mut state, hwnd)
+    retire_activation_window(mut state, hwnd)
+    ptp_on_window_destroyed(mut state, hwnd)
+}
+
+/// Aggregate thread-exit notification forwarding to all submodules.
+/// Returns `PendingPalmWork` for any retired buffered palm frames.
+pub fn on_thread_exit(mut state: Win32uEState, tid: u32) -> PendingPalmWork needs { Win32uEHost } {
+    if state.destroyed || tid == 0u32 { return PendingPalmWork.empty() }
+    retire_iam_thread(mut state, tid)
+    container_on_thread_exit(mut state, tid)
+    ink_on_thread_exit(mut state, tid)
+    retire_activation_thread(mut state, tid)
+    forget_downlevel_thread(mut state, tid)
+    palm_on_thread_exit(mut state, tid)
+}
+
+/// Aggregate display-mode-change notification.
+pub fn on_display_changed(mut state: Win32uEState) -> PendingPalmWork {
+    if state.destroyed { return PendingPalmWork.empty() }
+    ink_on_display_changed(mut state)
+    palm_on_display_changed(mut state)
+}
