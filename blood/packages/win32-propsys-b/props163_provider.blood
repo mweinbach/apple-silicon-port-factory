@@ -1,0 +1,1122 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/props163.rs (lines 2050–3290).
+// Verified retail x64 propsys.dll ordinal #400 PSCreatePropertyProvider
+// (CPropertyProvider, RVA 0x2e6a0, 9 interfaces + FTM). (LGPL-2.1-or-later.)
+
+/// Ordinal `#400` (`PSCreatePropertyProvider`) and the 9-face
+/// `CPropertyProvider` COM object.
+namespace win32_propsys_b
+
+priv const PP_FACE_COUNT: u64 = 9u64
+
+@derive(Copy)
+priv struct PropProviderObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    base_va: u64
+    delegate_va: u64
+    cache_va: u64
+    ftm_va: u64
+}
+
+priv fn pp_pin(mut state: PropsysBState, id: u32) -> bool {
+    let .Some(o) = state.prop_providers.remove(id) else { return false }
+    if o.retired {
+        state.prop_providers.insert(id, move o)
+        return false
+    }
+    o.pins += 1u32
+    state.prop_providers.insert(id, move o)
+    true
+}
+
+priv fn pp_unpin(
+    mut state: PropsysBState,
+    id: u32,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.prop_providers.remove(id) else { return }
+    if o.pins > 0u32 { o.pins -= 1u32 }
+    if o.retired && o.pins == 0u32 {
+        let del = o.delegate_va
+        let cache = o.cache_va
+        let ftm = o.ftm_va
+        let base = o.base_va
+        if del != 0u64 { safe_release_raw(mut state, del) }
+        if cache != 0u64 { safe_release_raw(mut state, cache) }
+        if ftm != 0u64 { safe_release_raw(mut state, ftm) }
+        heap_free_raw(mut state, base)
+        return
+    }
+    state.prop_providers.insert(id, move o)
+}
+
+priv fn pp_add_ref(mut state: PropsysBState, id: u32) -> u32 {
+    let .Some(o) = state.prop_providers.remove(id) else { return 0u32 }
+    if o.retired {
+        state.prop_providers.insert(id, move o)
+        return 0u32
+    }
+    if o.refs < 0xFFFF_FFFFu32 { o.refs += 1u32 }
+    let r = o.refs
+    state.prop_providers.insert(id, move o)
+    r
+}
+
+priv fn pp_release(
+    mut state: PropsysBState,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.prop_providers.remove(id) else { return 0u32 }
+    if o.retired {
+        state.prop_providers.insert(id, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.prop_providers.insert(id, move o)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    if state.live_prop_providers > 0u64 { state.live_prop_providers -= 1u64 }
+    let base = o.base_va
+    let free_now = o.pins == 0u32
+    detach_com_faces(mut state, base, PP_FACE_COUNT)
+    if !free_now {
+        state.prop_providers.insert(id, move o)
+        return 0u32
+    }
+    let del = o.delegate_va
+    let cache = o.cache_va
+    let ftm = o.ftm_va
+    if del != 0u64 { safe_release_raw(mut state, del) }
+    if cache != 0u64 { safe_release_raw(mut state, cache) }
+    if ftm != 0u64 { safe_release_raw(mut state, ftm) }
+    heap_free_raw(mut state, base)
+    0u32
+}
+
+priv fn pp_snapshot(state: PropsysBState, id: u32) -> Result<(u64, u64, u64), i32> {
+    let .Some(o) = state.prop_providers.get_view(id) else { return .Err(E_INVALIDARG) }
+    if o.retired { return .Err(E_INVALIDARG) }
+    .Ok((o.base_va, o.delegate_va, o.cache_va))
+}
+
+priv fn pp_is_retired(state: PropsysBState, id: u32) -> bool {
+    match state.prop_providers.get_view(id) {
+        .Some(o) => o.retired
+        .None => true
+    }
+}
+
+priv fn pp_get_or_create_ftm(
+    mut state: PropsysBState,
+    id: u32,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.prop_providers.get_view(id) else { return .Err(E_INVALIDARG) }
+    if o.retired { return .Err(E_INVALIDARG) }
+    let base = o.base_va
+    if o.ftm_va != 0u64 { return .Ok((base, o.ftm_va)) }
+    let r = PropsysBHost.co_create_free_threaded_marshaler(base)
+    if r.hr < 0i32 { return .Err(r.hr) }
+    if r.ptr == 0u64 || p163_method_target(state, r.ptr, 2u64).is_none() {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let discard: u64 = 0u64
+    let chosen: u64 = 0u64
+    if state.prop_providers.remove(id) is .Some(o0) {
+        let o2 = o0
+        if o2.ftm_va != 0u64 {
+            chosen = o2.ftm_va
+            discard = r.ptr
+        } else if o2.retired {
+            discard = r.ptr
+        } else {
+            o2.ftm_va = r.ptr
+            chosen = r.ptr
+        }
+        state.prop_providers.insert(id, o2)
+    } else {
+        discard = r.ptr
+    }
+    if discard != 0u64 { safe_release_raw(mut state, discard) }
+    if chosen == 0u64 { .Err(E_INVALIDARG) } else { .Ok((base, chosen)) }
+}
+
+priv fn pp_qi_iid(
+    mut state: PropsysBState,
+    id: u32,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if iid == IID_IMARSHAL {
+        let (_, ftm_va) = match pp_get_or_create_ftm(mut state, id) {
+            .Ok(t) => t
+            .Err(hr) => return hr
+        }
+        if pp_add_ref(mut state, id) == 0u32 { return E_INVALIDARG }
+        let qres = p163_qi(mut state, ftm_va, iid)
+        let _ = pp_release(mut state, id)
+        return match qres {
+            .Err(hr) => hr
+            .Ok(iface) => {
+                if !p163_writable(ppv_va, 8u64) {
+                    safe_release_raw(mut state, iface)
+                    E_POINTER
+                } else {
+                    guest_wr_u64(ppv_va, iface)
+                    S_OK
+                }
+            }
+        }
+    }
+    let face: u64 = if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_STORE || iid == IID_IPROPERTY_PROVIDER {
+        0u64
+    } else if iid == IID_INAMED_PROPERTY_STORE {
+        1u64
+    } else if iid == IID_IPROPERTY_STORE_INIT {
+        2u64
+    } else if iid == IID_IOBJECT_PROVIDER {
+        3u64
+    } else if iid == IID_IPROPERTY_STORE_CAPABILITIES {
+        4u64
+    } else if iid == IID_IPROPERTY_STORE_WITH_DIAGNOSTIC {
+        5u64
+    } else if iid == IID_IOBJECT_WITH_CLASS_IDENTITY {
+        6u64
+    } else if iid == IID_IINITIALIZE_WITH_DELEGATE {
+        7u64
+    } else if iid == IID_ISET_FILE_CHANGE_SOURCE_INFO {
+        8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Ok((base, _, _)) = pp_snapshot(state, id) else { return E_INVALIDARG }
+    if pp_add_ref(mut state, id) == 0u32 { return E_INVALIDARG }
+    guest_wr_u64(ppv_va, base + face * 8u64)
+    S_OK
+}
+
+priv fn pp_iunknown(
+    mut state: PropsysBState,
+    slot: u64,
+    face: u32,
+    this_va: u64,
+    a1: u64,
+    a2: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if slot == 0u64 {
+        if !p163_writable(a2, 8u64) { return .Some(hr_ret(E_POINTER)) }
+        guest_wr_u64(a2, 0u64)
+        let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, face) else {
+            return .Some(hr_ret(E_INVALIDARG))
+        }
+        let .Some(iid) = read_guid_checked(a1) else { return .Some(hr_ret(E_INVALIDARG)) }
+        if !pp_pin(mut state, id) { return .Some(hr_ret(E_INVALIDARG)) }
+        let hr = pp_qi_iid(mut state, id, iid, a2)
+        pp_unpin(mut state, id)
+        return .Some(hr_ret(hr))
+    }
+    if slot == 1u64 {
+        let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, face) else { return .Some(0u64) }
+        return .Some(pp_add_ref(mut state, id).to_u64())
+    }
+    if slot == 2u64 {
+        let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, face) else { return .Some(0u64) }
+        return .Some(pp_release(mut state, id).to_u64())
+    }
+    .None
+}
+
+priv fn clear_untrusted_pv(
+    mut state: PropsysBState,
+    pv_va: u64,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if validate_propvariant(state, pv_va, 0u32).is_ok() {
+        safe_pv_clear_va(mut state, pv_va)
+    } else {
+        pv_init(pv_va)
+    }
+}
+
+priv fn pp_get_value_internal(
+    mut state: PropsysBState,
+    id: u32,
+    key: PropertyKey,
+    pv_out_va: u64,
+    f_append: i32,
+    ppsz_path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !cb_enter(mut state) { return E_FAIL }
+    let (_, del_va, cache_va) = match pp_snapshot(state, id) {
+        .Ok(t) => t
+        .Err(hr) => {
+            cb_leave(mut state)
+            return hr
+        }
+    }
+    // Scratch: +0 key (20B), +24 local pv (24B), +48 aux (8B).
+    let sc = match scratch_alloc(mut state, 56u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            cb_leave(mut state)
+            return hr
+        }
+    }
+    write_pkey(sc, key)
+    let local_va = sc + 24u64
+    let aux_va = sc + 48u64
+    let from_cache = false
+    let path_str: Option<str> = .None
+
+    if ppsz_path_va == 0u64 && cache_va != 0u64 {
+        if p163_method_target(state, cache_va, 9u64) is .Some(fn_va) {
+            guest_wr_u32(aux_va, 0u32)
+            if call_fn_raw(mut state, fn_va, cache_va, sc, local_va, aux_va, 0u64, 0u64) is .Some(raw_chr) {
+                let chr = u32_to_hr(raw_chr)
+                let st_val = guest_rd_u32(aux_va)
+                if chr == S_OK && st_val == PSC_NORMAL {
+                    if validate_propvariant(state, local_va, 0u32) is .Err(vhr) {
+                        heap_free_raw(mut state, sc)
+                        cb_leave(mut state)
+                        return vhr
+                    }
+                    from_cache = true
+                } else {
+                    clear_untrusted_pv(mut state, local_va)
+                }
+            }
+        }
+    }
+
+    let hr: i32 = S_OK
+    if !from_cache {
+        if del_va == 0u64 {
+            heap_free_raw(mut state, sc)
+            cb_leave(mut state)
+            return E_INVALIDARG
+        }
+        if ppsz_path_va != 0u64 {
+            let diag_ok = false
+            if p163_qi(mut state, del_va, IID_IPROPERTY_STORE_WITH_DIAGNOSTIC) is .Ok(diag_va) {
+                if p163_method_target(state, diag_va, 3u64) is .Some(fn_va) {
+                    guest_wr_u64(aux_va, 0u64)
+                    let fapp_u = f_append.cast_unsigned().to_u64()
+                    if call_fn_raw(mut state, fn_va, diag_va, sc, local_va, fapp_u, aux_va, 0u64) is .Some(raw_dhr) {
+                        let dhr = u32_to_hr(raw_dhr)
+                        let raw_path = guest_rd_u64(aux_va) ?? 0u64
+                        if dhr >= 0i32 {
+                            if validate_propvariant(state, local_va, 0u32) is .Err(vhr) {
+                                if raw_path != 0u64 { task_free(mut state, raw_path) }
+                                safe_release_raw(mut state, diag_va)
+                                heap_free_raw(mut state, sc)
+                                cb_leave(mut state)
+                                return vhr
+                            }
+                            diag_ok = true
+                            hr = dhr
+                            if raw_path != 0u64 {
+                                if read_bounded_wide(raw_path, MAX_WCHARS) is .Ok(u) {
+                                    path_str = .Some(units_to_str_lossy(u))
+                                }
+                                task_free(mut state, raw_path)
+                            }
+                        } else {
+                            clear_untrusted_pv(mut state, local_va)
+                            if raw_path != 0u64 { task_free(mut state, raw_path) }
+                        }
+                    }
+                }
+                safe_release_raw(mut state, diag_va)
+            }
+            if !diag_ok {
+                hr = p163_call_slot(mut state, del_va, 5u64, sc, local_va, 0u64, 0u64, 0u64)
+                if hr < 0i32 {
+                    clear_untrusted_pv(mut state, local_va)
+                    heap_free_raw(mut state, sc)
+                    cb_leave(mut state)
+                    return hr
+                }
+                if validate_propvariant(state, local_va, 0u32) is .Err(vhr) {
+                    heap_free_raw(mut state, sc)
+                    cb_leave(mut state)
+                    return vhr
+                }
+                if pv_vt(local_va) != VT_EMPTY {
+                    if p163_qi(mut state, del_va, IID_IOBJECT_WITH_CLASS_IDENTITY) is .Ok(cid_va) {
+                        guest_wr_u64(aux_va, 0u64)
+                        if p163_call_slot(mut state, cid_va, 3u64, aux_va, 0u64, 0u64, 0u64, 0u64) >= 0i32 {
+                            let raw_id = guest_rd_u64(aux_va) ?? 0u64
+                            if raw_id != 0u64 {
+                                if read_bounded_wide(raw_id, MAX_WCHARS) is .Ok(u) {
+                                    path_str = .Some(units_to_str_lossy(u))
+                                }
+                                task_free(mut state, raw_id)
+                            }
+                        }
+                        safe_release_raw(mut state, cid_va)
+                    }
+                }
+            }
+        } else {
+            hr = p163_call_slot(mut state, del_va, 5u64, sc, local_va, 0u64, 0u64, 0u64)
+            if hr < 0i32 {
+                clear_untrusted_pv(mut state, local_va)
+                heap_free_raw(mut state, sc)
+                cb_leave(mut state)
+                return hr
+            }
+            if validate_propvariant(state, local_va, 0u32) is .Err(vhr) {
+                heap_free_raw(mut state, sc)
+                cb_leave(mut state)
+                return vhr
+            }
+        }
+    }
+
+    let vt = pv_vt(local_va)
+    if vt == VT_NULL {
+        safe_pv_clear_va(mut state, local_va)
+    } else if vt != VT_EMPTY && key.fmtid != PSGUID_FOLDER_COLUMNID {
+        let dr = PropsysBHost.ps_get_property_description(key, IID_IPROPERTY_DESCRIPTION)
+        if dr.hr >= 0i32 && p163_method_target(state, dr.ptr, 2u64).is_some() {
+            let chr = p163_call_slot(mut state, dr.ptr, 21u64, local_va, 0u64, 0u64, 0u64, 0u64)
+            safe_release_raw(mut state, dr.ptr)
+            if chr < 0i32 {
+                safe_pv_clear_va(mut state, local_va)
+                if chr == E_OUTOFMEMORY {
+                    heap_free_raw(mut state, sc)
+                    cb_leave(mut state)
+                    return E_OUTOFMEMORY
+                }
+                hr = INPLACE_S_TRUNCATED
+            } else {
+                hr = chr
+            }
+        }
+    }
+
+    if hr >= 0i32 && !from_cache && ppsz_path_va == 0u64 && !pp_is_retired(state, id) && cache_va != 0u64 {
+        let _ = p163_call_slot(mut state, cache_va, 6u64, sc, local_va, 0u64, 0u64, 0u64)
+    }
+
+    let path_mem: u64 = 0u64
+    if ppsz_path_va != 0u64 && pv_vt(local_va) != VT_EMPTY {
+        let final_path: str = if f_append != 0i32 {
+            match path_str {
+                .Some(ex) => if ex.is_empty() { "PropertyProvider" } else { "$ex\\PropertyProvider" }
+                .None => "PropertyProvider"
+            }
+        } else {
+            match path_str {
+                .Some(ex) => ex.clone()
+                .None => ""
+            }
+        }
+        let units = win32_rt_base.utf8_to_utf16_units(final_path)
+        if units.len() > MAX_WCHARS {
+            safe_pv_clear_va(mut state, local_va)
+            heap_free_raw(mut state, sc)
+            cb_leave(mut state)
+            return E_OUTOFMEMORY
+        }
+        if !units.is_empty() {
+            path_mem = task_alloc_wide_units(mut state, units)
+            if path_mem == 0u64 {
+                safe_pv_clear_va(mut state, local_va)
+                heap_free_raw(mut state, sc)
+                cb_leave(mut state)
+                return E_OUTOFMEMORY
+            }
+        }
+    }
+
+    let pv_ok = p163_writable(pv_out_va, 24u64)
+    let path_ok = ppsz_path_va == 0u64 || p163_writable(ppsz_path_va, 8u64)
+    if !pv_ok || !path_ok {
+        if path_mem != 0u64 { task_free(mut state, path_mem) }
+        safe_pv_clear_va(mut state, local_va)
+        heap_free_raw(mut state, sc)
+        cb_leave(mut state)
+        return E_POINTER
+    }
+    if path_mem != 0u64 { guest_wr_u64(ppsz_path_va, path_mem) }
+    guest_copy(pv_out_va, local_va, 24u64)
+    heap_free_raw(mut state, sc)
+    cb_leave(mut state)
+    hr
+}
+
+priv fn pp_query_delegate_iface(
+    mut state: PropsysBState,
+    id: u32,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let (_, del_va, _) = match pp_snapshot(state, id) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    if del_va == 0u64 { return .Err(E_NOINTERFACE) }
+    p163_qi(mut state, del_va, iid)
+}
+
+priv fn dispatch_pp_prov(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if pp_iunknown(mut state, slot, 0u32, this_va, a1, a2) is .Some(v) { return v }
+    match slot {
+        3u64 => {
+            if !p163_writable(a1, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a1, 0u32)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 0u32) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match pp_snapshot(state, id) {
+                .Err(e) => e
+                .Ok((_, 0u64, _)) => E_INVALIDARG
+                .Ok((_, del, _)) => {
+                    match scratch_alloc(mut state, 4u64) {
+                        .Err(e) => e
+                        .Ok(sc) => {
+                            let h = p163_call_slot(mut state, del, 3u64, sc, 0u64, 0u64, 0u64, 0u64)
+                            let c = guest_rd_u32(sc)
+                            heap_free_raw(mut state, sc)
+                            if h >= 0i32 {
+                                if !p163_writable(a1, 4u64) { E_POINTER } else { guest_wr_u32(a1, c); h }
+                            } else { h }
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        4u64 => {
+            if !p163_writable(a2, 20u64) { return hr_ret(E_POINTER) }
+            write_pkey(a2, PropertyKey.zero())
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 0u32) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let idx = low_u32(a1).to_u64()
+            let hr = match pp_snapshot(state, id) {
+                .Err(e) => e
+                .Ok((_, 0u64, _)) => E_INVALIDARG
+                .Ok((_, del, _)) => {
+                    match scratch_alloc(mut state, 20u64) {
+                        .Err(e) => e
+                        .Ok(sc) => {
+                            let h = p163_call_slot(mut state, del, 4u64, idx, sc, 0u64, 0u64, 0u64)
+                            let pk = read_pkey_opt(sc) ?? PropertyKey.zero()
+                            heap_free_raw(mut state, sc)
+                            if h >= 0i32 {
+                                if !p163_writable(a2, 20u64) { E_POINTER } else { write_pkey(a2, pk); h }
+                            } else { h }
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        5u64 => {
+            if !p163_writable(a2, 24u64) { return hr_ret(E_POINTER) }
+            pv_init(a2)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 0u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            let hr = pp_get_value_internal(mut state, id, pk, a2, 0i32, 0u64)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        6u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 0u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = pp_set_value_impl(mut state, id, pk, a2)
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        7u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 0u32) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match pp_snapshot(state, id) {
+                .Err(e) => e
+                .Ok((_, 0u64, _)) => E_INVALIDARG
+                .Ok((_, del, _)) => p163_call_slot(mut state, del, 7u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        8u64 => {
+            if !p163_writable(a3, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a3, 0u64)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 0u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_checked(a2) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(e) => { pp_unpin(mut state, id); return hr_ret(e) }
+            }
+            let ghr = pp_get_value_internal(mut state, id, pk, sc, 0i32, 0u64)
+            let hr = if ghr < 0i32 { ghr } else { create_value_object_for_key(mut state, sc, pk, iid, a3) }
+            safe_pv_clear_va(mut state, sc)
+            heap_free_raw(mut state, sc)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn pp_set_value_impl(
+    mut state: PropsysBState,
+    id: u32,
+    pk: PropertyKey,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let copied = match safe_pv_copy_raw(mut state, pv_va) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let sc = match scratch_alloc(mut state, 48u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            safe_pv_clear_bytes(mut state, copied)
+            return hr
+        }
+    }
+    write_pkey(sc, pk)
+    let owned_va = sc + 24u64
+    pv_write_raw(owned_va, copied)
+
+    let (_, del_va, cache_va) = match pp_snapshot(state, id) {
+        .Ok(t) => t
+        .Err(hr) => {
+            safe_pv_clear_va(mut state, owned_va)
+            heap_free_raw(mut state, sc)
+            return hr
+        }
+    }
+    if del_va == 0u64 {
+        safe_pv_clear_va(mut state, owned_va)
+        heap_free_raw(mut state, sc)
+        return E_INVALIDARG
+    }
+    if p163_method_target(state, del_va, 6u64).is_none() {
+        safe_pv_clear_va(mut state, owned_va)
+        heap_free_raw(mut state, sc)
+        return E_POINTER
+    }
+    let truncated = false
+    let dr = PropsysBHost.ps_get_property_description(pk, IID_IPROPERTY_DESCRIPTION)
+    if dr.hr >= 0i32 && p163_method_target(state, dr.ptr, 2u64).is_some() {
+        let is_canon = p163_call_slot(mut state, dr.ptr, 23u64, owned_va, 0u64, 0u64, 0u64, 0u64)
+        if is_canon == S_FALSE {
+            let chr = p163_call_slot(mut state, dr.ptr, 21u64, owned_va, 0u64, 0u64, 0u64, 0u64)
+            if chr < 0i32 {
+                safe_release_raw(mut state, dr.ptr)
+                safe_pv_clear_va(mut state, owned_va)
+                heap_free_raw(mut state, sc)
+                return chr
+            }
+            if chr == INPLACE_S_TRUNCATED { truncated = true }
+        } else if is_canon != S_OK && pv_vt(owned_va) != VT_EMPTY {
+            safe_release_raw(mut state, dr.ptr)
+            safe_pv_clear_va(mut state, owned_va)
+            heap_free_raw(mut state, sc)
+            return TYPE_E_TYPEMISMATCH
+        }
+        safe_release_raw(mut state, dr.ptr)
+    }
+    let hr = p163_call_slot(mut state, del_va, 6u64, sc, owned_va, 0u64, 0u64, 0u64)
+    if hr >= 0i32 && !pp_is_retired(state, id) && cache_va != 0u64 {
+        let _ = p163_call_slot(mut state, cache_va, 6u64, sc, owned_va, 0u64, 0u64, 0u64)
+    }
+    safe_pv_clear_va(mut state, owned_va)
+    heap_free_raw(mut state, sc)
+    if hr >= 0i32 && truncated { INPLACE_S_TRUNCATED } else { hr }
+}
+
+priv fn dispatch_pp_named(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if pp_iunknown(mut state, slot, 1u32, this_va, a1, a2) is .Some(v) { return v }
+    match slot {
+        3u64 => {
+            if !p163_writable(a2, 24u64) { return hr_ret(E_POINTER) }
+            pv_init(a2)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 1u32) else { return hr_ret(E_INVALIDARG) }
+            let units = match read_bounded_wide(a1, MAX_WCHARS) {
+                .Ok(u) => move u
+                .Err(hr) => return hr_ret(hr)
+            }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match scratch_wstr_z(mut state, units) {
+                .Err(e) => e
+                .Ok(wva) => {
+                    let r = match pp_query_delegate_iface(mut state, id, IID_INAMED_PROPERTY_STORE) {
+                        .Err(e) => e
+                        .Ok(named) => {
+                            let h = match scratch_alloc(mut state, 24u64) {
+                                .Err(e) => e
+                                .Ok(local_va) => {
+                                    let ch = p163_call_slot(mut state, named, 3u64, wva, local_va, 0u64, 0u64, 0u64)
+                                    let res = if ch < 0i32 {
+                                        clear_untrusted_pv(mut state, local_va)
+                                        ch
+                                    } else if validate_propvariant(state, local_va, 0u32) is .Err(vhr) {
+                                        vhr
+                                    } else if !p163_writable(a2, 24u64) {
+                                        safe_pv_clear_va(mut state, local_va)
+                                        E_POINTER
+                                    } else {
+                                        guest_copy(a2, local_va, 24u64)
+                                        ch
+                                    }
+                                    heap_free_raw(mut state, local_va)
+                                    res
+                                }
+                            }
+                            safe_release_raw(mut state, named)
+                            h
+                        }
+                    }
+                    heap_free_raw(mut state, wva)
+                    r
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        4u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 1u32) else { return hr_ret(E_INVALIDARG) }
+            let units = match read_bounded_wide(a1, MAX_WCHARS) {
+                .Ok(u) => move u
+                .Err(hr) => return hr_ret(hr)
+            }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match safe_pv_copy_raw(mut state, a2) {
+                .Err(e) => e
+                .Ok(copied) => {
+                    match scratch_wstr_z(mut state, units) {
+                        .Err(e) => { safe_pv_clear_bytes(mut state, copied); e }
+                        .Ok(wva) => {
+                            let r = match scratch_alloc(mut state, 24u64) {
+                                .Err(e) => { safe_pv_clear_bytes(mut state, copied); e }
+                                .Ok(pva) => {
+                                    pv_write_raw(pva, copied)
+                                    let h = match pp_query_delegate_iface(mut state, id, IID_INAMED_PROPERTY_STORE) {
+                                        .Err(e) => e
+                                        .Ok(named) => {
+                                            let ch = p163_call_slot(mut state, named, 4u64, wva, pva, 0u64, 0u64, 0u64)
+                                            safe_release_raw(mut state, named)
+                                            ch
+                                        }
+                                    }
+                                    safe_pv_clear_va(mut state, pva)
+                                    heap_free_raw(mut state, pva)
+                                    h
+                                }
+                            }
+                            heap_free_raw(mut state, wva)
+                            r
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        5u64 => {
+            if !p163_writable(a1, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a1, 0u32)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 1u32) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match pp_query_delegate_iface(mut state, id, IID_INAMED_PROPERTY_STORE) {
+                .Err(e) => e
+                .Ok(named) => {
+                    let h = match scratch_alloc(mut state, 4u64) {
+                        .Err(e) => e
+                        .Ok(sc) => {
+                            let ch = p163_call_slot(mut state, named, 5u64, sc, 0u64, 0u64, 0u64, 0u64)
+                            let c = guest_rd_u32(sc)
+                            heap_free_raw(mut state, sc)
+                            if ch >= 0i32 {
+                                if !p163_writable(a1, 4u64) { E_POINTER } else { guest_wr_u32(a1, c); ch }
+                            } else { ch }
+                        }
+                    }
+                    safe_release_raw(mut state, named)
+                    h
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        6u64 => {
+            if !p163_writable(a2, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a2, 0u64)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 1u32) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let idx = low_u32(a1).to_u64()
+            let hr = match pp_query_delegate_iface(mut state, id, IID_INAMED_PROPERTY_STORE) {
+                .Err(e) => e
+                .Ok(named) => {
+                    let h = match scratch_alloc(mut state, 8u64) {
+                        .Err(e) => e
+                        .Ok(sc) => {
+                            let ch = p163_call_slot(mut state, named, 6u64, idx, sc, 0u64, 0u64, 0u64)
+                            let nm = guest_rd_u64(sc) ?? 0u64
+                            heap_free_raw(mut state, sc)
+                            if ch >= 0i32 {
+                                if !p163_writable(a2, 8u64) {
+                                    if nm != 0u64 { PropsysBHost.sys_free_string(nm) }
+                                    E_POINTER
+                                } else {
+                                    guest_wr_u64(a2, nm)
+                                    ch
+                                }
+                            } else { ch }
+                        }
+                    }
+                    safe_release_raw(mut state, named)
+                    h
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_pp_aux(
+    mut state: PropsysBState,
+    face: u32,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if pp_iunknown(mut state, slot, face, this_va, a1, a2) is .Some(v) { return v }
+    match face {
+        2u32 => {
+            // IPropertyStoreInit::SetCache
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 2u32) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let .Ok((base, _, _)) = pp_snapshot(state, id) else {
+                cb_leave(mut state)
+                pp_unpin(mut state, id)
+                return hr_ret(E_INVALIDARG)
+            }
+            let next_cache: u64 = if a1 == 0u64 {
+                0u64
+            } else {
+                if owns_iface_range(base, PP_FACE_COUNT, a1) {
+                    cb_leave(mut state)
+                    pp_unpin(mut state, id)
+                    return hr_ret(E_INVALIDARG)
+                }
+                let .Some(r) = p163_retain(mut state, a1) else {
+                    cb_leave(mut state)
+                    pp_unpin(mut state, id)
+                    return hr_ret(E_INVALIDARG)
+                }
+                r
+            }
+            let (hr, drop_va) = match state.prop_providers.remove(id) {
+                .Some(o0) => {
+                    let o = o0
+                    if o.retired {
+                        state.prop_providers.insert(id, o)
+                        (E_INVALIDARG, next_cache)
+                    } else {
+                        let old = o.cache_va
+                        o.cache_va = next_cache
+                        state.prop_providers.insert(id, o)
+                        (S_OK, old)
+                    }
+                }
+                .None => (E_INVALIDARG, next_cache)
+            }
+            if drop_va != 0u64 { safe_release_raw(mut state, drop_va) }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        3u32 => {
+            // IObjectProvider::QueryObject
+            if !p163_writable(a3, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a3, 0u64)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 3u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj_id) = read_guid_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_checked(a2) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match pp_query_delegate_iface(mut state, id, IID_IOBJECT_PROVIDER) {
+                .Err(e) => e
+                .Ok(prov) => {
+                    let h = match scratch_alloc(mut state, 40u64) {
+                        .Err(e) => e
+                        .Ok(sc) => {
+                            write_guid(sc, obj_id)
+                            write_guid(sc + 16u64, iid)
+                            let ch = p163_call_slot(mut state, prov, 3u64, sc, sc + 16u64, sc + 32u64, 0u64, 0u64)
+                            let out_raw = guest_rd_u64(sc + 32u64) ?? 0u64
+                            heap_free_raw(mut state, sc)
+                            if ch >= 0i32 {
+                                if !p163_writable(a3, 8u64) {
+                                    if out_raw != 0u64 { safe_release_raw(mut state, out_raw) }
+                                    E_POINTER
+                                } else {
+                                    guest_wr_u64(a3, out_raw)
+                                    ch
+                                }
+                            } else { ch }
+                        }
+                    }
+                    safe_release_raw(mut state, prov)
+                    h
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        4u32 => {
+            // IPropertyStoreCapabilities::IsPropertyWritable
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 4u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match pp_query_delegate_iface(mut state, id, IID_IPROPERTY_STORE_CAPABILITIES) {
+                .Err(_) => S_OK
+                .Ok(caps) => {
+                    let h = match scratch_alloc(mut state, 20u64) {
+                        .Err(_) => S_FALSE
+                        .Ok(kva) => {
+                            write_pkey(kva, pk)
+                            let ch = p163_call_slot(mut state, caps, 3u64, kva, 0u64, 0u64, 0u64, 0u64)
+                            heap_free_raw(mut state, kva)
+                            if ch == S_OK { S_OK } else { S_FALSE }
+                        }
+                    }
+                    safe_release_raw(mut state, caps)
+                    h
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        5u32 => {
+            // IPropertyStoreWithDiagnostic
+            if slot == 3u64 {
+                if !p163_writable(a4, 8u64) { return hr_ret(E_INVALIDARG) }
+                if !p163_writable(a2, 24u64) {
+                    guest_wr_u64(a4, 0u64)
+                    return hr_ret(E_POINTER)
+                }
+                if ranges_overlap(a2, 24u64, a4, 8u64) { return hr_ret(E_INVALIDARG) }
+                guest_wr_u64(a4, 0u64)
+                pv_init(a2)
+                let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 5u32) else { return hr_ret(E_INVALIDARG) }
+                let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+                if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+                let hr = pp_get_value_internal(mut state, id, pk, a2, low_u32(a3).cast_signed(), a4)
+                pp_unpin(mut state, id)
+                return hr_ret(hr)
+            }
+            if slot == 4u64 {
+                if lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 5u32).is_none() { return hr_ret(E_INVALIDARG) }
+                if p163_writable(a2, 24u64) { pv_init(a2) }
+                if p163_writable(a4, 8u64) { guest_wr_u64(a4, 0u64) }
+                return hr_ret(E_NOTIMPL)
+            }
+            hr_ret(E_NOTIMPL)
+        }
+        6u32 => {
+            // IObjectWithClassIdentity::GetClassIdentity
+            if !p163_writable(a1, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a1, 0u64)
+            if lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 6u32).is_none() { return hr_ret(E_INVALIDARG) }
+            let mem = task_alloc_wide_str(mut state, "PropertyProvider")
+            if mem == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(a1, mem)
+            hr_ret(S_OK)
+        }
+        7u32 => {
+            // IInitializeWithDelegate::Initialize
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 7u32) else { return hr_ret(E_INVALIDARG) }
+            let .Ok((base, _, _)) = pp_snapshot(state, id) else { return hr_ret(E_INVALIDARG) }
+            if owns_iface_range(base, PP_FACE_COUNT, a1) { return hr_ret(E_INVALIDARG) }
+            if p163_method_target(state, a1, 0u64).is_none() { return hr_ret(E_INVALIDARG) }
+            if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match p163_qi(mut state, a1, IID_IPROPERTY_STORE) {
+                .Err(e) => e
+                .Ok(store) => {
+                    if owns_iface_range(base, PP_FACE_COUNT, store) {
+                        safe_release_raw(mut state, store)
+                        E_INVALIDARG
+                    } else {
+                        let (rhr, drop_va) = match state.prop_providers.remove(id) {
+                            .Some(o0) => {
+                                let o = o0
+                                if o.retired {
+                                    state.prop_providers.insert(id, o)
+                                    (E_INVALIDARG, store)
+                                } else {
+                                    let old = o.delegate_va
+                                    o.delegate_va = store
+                                    state.prop_providers.insert(id, o)
+                                    (S_OK, old)
+                                }
+                            }
+                            .None => (E_INVALIDARG, store)
+                        }
+                        if drop_va != 0u64 { safe_release_raw(mut state, drop_va) }
+                        rhr
+                    }
+                }
+            }
+            cb_leave(mut state)
+            pp_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        8u32 => {
+            // ISetFileChangeSourceInfo
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_PROVIDER, 8u32) else {
+                if slot == 4u64 && p163_writable(a1, 4u64) { guest_wr_u32(a1, 0u32) }
+                if slot == 4u64 && !p163_writable(a1, 4u64) { return hr_ret(E_POINTER) }
+                return hr_ret(E_INVALIDARG)
+            }
+            if slot == 3u64 {
+                if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+                if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+                let hr = match pp_query_delegate_iface(mut state, id, IID_ISET_FILE_CHANGE_SOURCE_INFO) {
+                    .Err(e) => e
+                    .Ok(iface) => {
+                        let h = p163_call_slot(mut state, iface, 3u64, low_u32(a1).to_u64(), 0u64, 0u64, 0u64, 0u64)
+                        safe_release_raw(mut state, iface)
+                        h
+                    }
+                }
+                cb_leave(mut state)
+                pp_unpin(mut state, id)
+                return hr_ret(hr)
+            }
+            if slot == 4u64 {
+                if !p163_writable(a1, 4u64) { return hr_ret(E_POINTER) }
+                guest_wr_u32(a1, 0u32)
+                if !pp_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+                if !cb_enter(mut state) { pp_unpin(mut state, id); return hr_ret(E_FAIL) }
+                let hr = match pp_query_delegate_iface(mut state, id, IID_ISET_FILE_CHANGE_SOURCE_INFO) {
+                    .Err(e) => e
+                    .Ok(iface) => {
+                        let h = match scratch_alloc(mut state, 4u64) {
+                            .Err(e) => e
+                            .Ok(sc) => {
+                                let ch = p163_call_slot(mut state, iface, 4u64, sc, 0u64, 0u64, 0u64, 0u64)
+                                let v = guest_rd_u32(sc)
+                                heap_free_raw(mut state, sc)
+                                if ch >= 0i32 {
+                                    if !p163_writable(a1, 4u64) { E_POINTER } else { guest_wr_u32(a1, v); ch }
+                                } else { ch }
+                            }
+                        }
+                        safe_release_raw(mut state, iface)
+                        h
+                    }
+                }
+                cb_leave(mut state)
+                pp_unpin(mut state, id)
+                return hr_ret(hr)
+            }
+            hr_ret(E_NOTIMPL)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn propsys_ordinal_400_iid(
+    mut state: PropsysBState,
+    punk_delegate: u64,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if p163_method_target(state, punk_delegate, 0u64).is_none() { return E_INVALIDARG }
+    if !cb_enter(mut state) { return E_FAIL }
+    let store = match p163_qi(mut state, punk_delegate, IID_IPROPERTY_STORE) {
+        .Ok(s) => s
+        .Err(hr) => {
+            cb_leave(mut state)
+            return hr
+        }
+    }
+    cb_leave(mut state)
+    if !p163_writable(ppv_va, 8u64) {
+        safe_release_raw(mut state, store)
+        return E_POINTER
+    }
+    if state.live_prop_providers >= MAX_LIVE_OBJECTS {
+        safe_release_raw(mut state, store)
+        return E_OUTOFMEMORY
+    }
+    let id = alloc_id(mut state)
+    let vtbls = [
+        VT_PP_PROV_BASE, VT_PP_NAMED_BASE, VT_PP_INIT_BASE,
+        VT_PP_OBJPROV_BASE, VT_PP_CAPS_BASE, VT_PP_DIAG_BASE,
+        VT_PP_CLASSID_BASE, VT_PP_DELEGATE_BASE, VT_PP_USN_BASE,
+    ]
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_PROP_PROVIDER, id, vtbls) else {
+        safe_release_raw(mut state, store)
+        return E_OUTOFMEMORY
+    }
+    state.live_prop_providers += 1u64
+    state.prop_providers.insert(id, PropProviderObj {
+        refs: 1u32
+        pins: 0u32
+        retired: false
+        base_va
+        delegate_va: store
+        cache_va: 0u64
+        ftm_va: 0u64
+    })
+    let hr = pp_qi_iid(mut state, id, iid, ppv_va)
+    let _ = pp_release(mut state, id)
+    hr
+}
+
+/// `#400`: `HRESULT PSCreatePropertyProvider(IUnknown *punkDelegate, REFIID riid, void **ppv)`
+pub fn propsys_ordinal_400(
+    mut state: PropsysBState,
+    punk_delegate: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !p163_writable(ppv_va, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = read_guid_checked(riid_va) else { return E_INVALIDARG }
+    propsys_ordinal_400_iid(mut state, punk_delegate, iid, ppv_va)
+}

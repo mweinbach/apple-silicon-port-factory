@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Mock `PropsysBHost` layer and in-guest COM/BSTR/SAFEARRAY fixtures for `win32_propsys_b` tests.
+// Upstream: crates/win32-rt/src/misc/propsys/ test contracts.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_propsys_b
+
+priv const T_SLAB_BYTES: u64 = 262_144u64
+priv const T_ARENA_START: u64 = 0x1_0000u64
+
+// Offsets inside the `cfg_va` 256 KiB test slab.
+priv const CFG_CURSOR: u64 = 0x0000u64
+priv const CFG_APT_ID: u64 = 0x0008u64
+priv const CFG_ALLOC_MODE: u64 = 0x0010u64 // 0=bump, 1=OOM(.Some(0)), 2=fallback(.None)
+priv const CFG_FREE_COUNT: u64 = 0x0018u64
+priv const CFG_DESC_TYPE_FLAGS: u64 = 0x0020u64
+priv const CFG_DESC_AGG_TYPE: u64 = 0x0028u64
+priv const CFG_DESC_VAR_TYPE: u64 = 0x0030u64
+priv const CFG_DESC_COUNT: u64 = 0x0038u64
+priv const CFG_FTM_VA: u64 = 0x0050u64
+priv const CFG_FACTORY_CALLS: u64 = 0x0058u64
+priv const CFG_COMMIT_COUNT: u64 = 0x0060u64
+priv const CFG_NDR_CALLED: u64 = 0x0068u64
+priv const CFG_ENUM_DENY_PID: u64 = 0x0070u64
+priv const CFG_STREAM_OBJ: u64 = 0x0078u64
+priv const CFG_DESC_CANON: u64 = 0x0080u64
+priv const CFG_DESC_BY_KEY: u64 = 0x0090u64
+priv const CFG_FAC_S0: u64 = 0x0098u64
+priv const CFG_FAC_S1: u64 = 0x00A0u64
+priv const CFG_FAC_HR0: u64 = 0x00A8u64
+priv const CFG_FAC_HR1: u64 = 0x00B0u64
+priv const CFG_OBJ_PROV: u64 = 0x00B8u64
+priv const CFG_PDL_LOG_LEN: u64 = 0x00C8u64
+priv const CFG_PDL_LOG_BASE: u64 = 0x0200u64 // 32 * 8B (mask: u32, flags: u32)
+priv const CFG_VTBL_STORE: u64 = 0x0400u64   // 10 slots
+priv const CFG_VTBL_NAMED: u64 = 0x0480u64   // 8 slots
+priv const CFG_VTBL_CAPS: u64 = 0x04E0u64    // 4 slots
+priv const CFG_VTBL_OPROV: u64 = 0x0520u64   // 4 slots
+priv const CFG_VTBL_CID: u64 = 0x0560u64     // 4 slots
+priv const CFG_VTBL_DESC: u64 = 0x0600u64    // 25 slots
+priv const CFG_VTBL_FAC: u64 = 0x0700u64     // 4 slots
+priv const CFG_VTBL_FTM: u64 = 0x0740u64     // 4 slots
+priv const CFG_VTBL_STM: u64 = 0x0780u64     // 4 slots
+priv const CFG_VTBL_SIA: u64 = 0x07C0u64     // 10 slots
+priv const CFG_VTBL_SI2: u64 = 0x0840u64     // 10 slots
+
+// Synthetic mock function VAs (top byte 0x00, well outside slot 0x5E).
+priv const MFN_STORE_QI: u64 = 0x0000_0000_3000_0000u64
+priv const MFN_STORE_ADDREF: u64 = 0x0000_0000_3000_0010u64
+priv const MFN_STORE_RELEASE: u64 = 0x0000_0000_3000_0020u64
+priv const MFN_STORE_COUNT: u64 = 0x0000_0000_3000_0030u64
+priv const MFN_STORE_AT: u64 = 0x0000_0000_3000_0040u64
+priv const MFN_STORE_GET: u64 = 0x0000_0000_3000_0050u64
+priv const MFN_STORE_SET: u64 = 0x0000_0000_3000_0060u64
+priv const MFN_STORE_COMMIT: u64 = 0x0000_0000_3000_0070u64
+priv const MFN_NAMED_QI: u64 = 0x0000_0000_3000_0100u64
+priv const MFN_NAMED_ADDREF: u64 = 0x0000_0000_3000_0110u64
+priv const MFN_NAMED_RELEASE: u64 = 0x0000_0000_3000_0120u64
+priv const MFN_NAMED_GET: u64 = 0x0000_0000_3000_0130u64
+priv const MFN_NAMED_SET: u64 = 0x0000_0000_3000_0140u64
+priv const MFN_NAMED_COUNT: u64 = 0x0000_0000_3000_0150u64
+priv const MFN_NAMED_AT: u64 = 0x0000_0000_3000_0160u64
+priv const MFN_CAPS_QI: u64 = 0x0000_0000_3000_0200u64
+priv const MFN_CAPS_ADDREF: u64 = 0x0000_0000_3000_0210u64
+priv const MFN_CAPS_RELEASE: u64 = 0x0000_0000_3000_0220u64
+priv const MFN_CAPS_WRITABLE: u64 = 0x0000_0000_3000_0230u64
+priv const MFN_OPROV_QI: u64 = 0x0000_0000_3000_0240u64
+priv const MFN_OPROV_ADDREF: u64 = 0x0000_0000_3000_0250u64
+priv const MFN_OPROV_RELEASE: u64 = 0x0000_0000_3000_0260u64
+priv const MFN_OPROV_QUERY: u64 = 0x0000_0000_3000_0270u64
+priv const MFN_CID_QI: u64 = 0x0000_0000_3000_0280u64
+priv const MFN_CID_ADDREF: u64 = 0x0000_0000_3000_0290u64
+priv const MFN_CID_RELEASE: u64 = 0x0000_0000_3000_02A0u64
+priv const MFN_CID_GET: u64 = 0x0000_0000_3000_02B0u64
+priv const MFN_SIMPLE_QI: u64 = 0x0000_0000_3000_0300u64
+priv const MFN_SIMPLE_ADDREF: u64 = 0x0000_0000_3000_0310u64
+priv const MFN_SIMPLE_RELEASE: u64 = 0x0000_0000_3000_0320u64
+priv const MFN_DESC_KEY: u64 = 0x0000_0000_3000_0400u64
+priv const MFN_DESC_VT: u64 = 0x0000_0000_3000_0410u64
+priv const MFN_DESC_TFLAGS: u64 = 0x0000_0000_3000_0420u64
+priv const MFN_DESC_VFLAGS: u64 = 0x0000_0000_3000_0430u64
+priv const MFN_DESC_AGG: u64 = 0x0000_0000_3000_0440u64
+priv const MFN_DESC_COERCE: u64 = 0x0000_0000_3000_0450u64
+priv const MFN_DESC_ISCANON: u64 = 0x0000_0000_3000_0460u64
+priv const MFN_FAC_GET: u64 = 0x0000_0000_3000_0500u64
+priv const MFN_FTM_QI: u64 = 0x0000_0000_3000_0520u64
+priv const MFN_SIA_COUNT: u64 = 0x0000_0000_3000_0540u64
+priv const MFN_SIA_AT: u64 = 0x0000_0000_3000_0550u64
+priv const MFN_SI2_GETSTORE: u64 = 0x0000_0000_3000_0560u64
+priv const MFN_NOTIMPL: u64 = 0x0000_0000_3000_05F0u64
+
+priv const MST_NAMED_OFF: u64 = 0x320u64
+priv const MST_CAPS_OFF: u64 = 0x470u64
+priv const MST_OPROV_OFF: u64 = 0x478u64
+priv const MST_CID_OFF: u64 = 0x480u64
+priv const MST_SIZE: u64 = 0x490u64
+
+priv const T_FMT_A: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1111_2222u32, data2: 0x3333u16, data3: 0x4444u16
+    data4: [0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8]
+}
+priv const T_FMT_B: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAAAA_BBBBu32, data2: 0xCCCCu16, data3: 0xDDDDu16
+    data4: [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+}
+priv const T_FMT_C: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2222_3333u32, data2: 0x4444u16, data3: 0x5555u16
+    data4: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8]
+}
+
+priv fn t_bump(cfg_va: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(cfg_va + CFG_CURSOR)
+    let aligned = (cur + 7u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 7u64)
+    let req = if size == 0u64 { 8u64 } else { size }
+    if aligned + req > cfg_va + T_SLAB_BYTES { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(cfg_va + CFG_CURSOR, aligned + req)
+    guest_zero(aligned, req)
+    aligned
+}
+
+priv fn t_str_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c <= 0xFFFFu32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x1_0000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn t_alloc_wstr(cfg_va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u = t_str_units(s)
+    let p = t_bump(cfg_va, (u.len() + 1u64) * 2u64)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..u.len() { guest_wr_u16(p + i * 2u64, u[i]) }
+    guest_wr_u16(p + u.len() * 2u64, 0u16)
+    p
+}
+
+priv fn t_alloc_bstr_units(cfg_va: u64, u: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_bump(cfg_va, 4u64 + (u.len() + 1u64) * 2u64)
+    if p == 0u64 { return 0u64 }
+    guest_wr_u32(p, (u.len() * 2u64).to_u32())
+    for i in 0u64..u.len() { guest_wr_u16(p + 4u64 + i * 2u64, u[i]) }
+    guest_wr_u16(p + 4u64 + u.len() * 2u64, 0u16)
+    p + 4u64
+}
+
+priv fn t_alloc_bstr_len(cfg_va: u64, units_va: u64, len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = len.to_u64()
+    let p = t_bump(cfg_va, 4u64 + (n + 1u64) * 2u64)
+    if p == 0u64 { return 0u64 }
+    guest_wr_u32(p, len * 2u32)
+    if units_va != 0u64 {
+        for i in 0u64..n { guest_wr_u16(p + 4u64 + i * 2u64, guest_rd_u16(units_va + i * 2u64)) }
+    }
+    guest_wr_u16(p + 4u64 + n * 2u64, 0u16)
+    p + 4u64
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = t_str_units(s)
+    for i in 0u64..u.len() { guest_wr_u16(va + i * 2u64, u[i]) }
+    guest_wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn t_rd_str(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    let u: Vec<u16> = []
+    let cur = va
+    for _ in 0u64..4096u64 {
+        let ch = guest_rd_u16(cur)
+        if ch == 0u16 { break }
+        u.push(ch)
+        cur += 2u64
+    }
+    units_to_str_lossy(u)
+}
+
+priv fn t_rd_guid(va: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    let raw = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(va, mut raw, 16u64)
+    port_bytes.Guid.from_le_bytes(raw)
+}
+
+priv fn t_rd_pkey(va: u64) -> PropertyKey needs { port_guest_mem.GuestMemSys } {
+    PropertyKey { fmtid: t_rd_guid(va), pid: guest_rd_u32(va + 16u64) }
+}
+
+priv fn t_hr(v: Option<u64>) -> i32 {
+    ((v ?? 0u64) & LOW_U32_MASK).to_u32().cast_signed()
+}
+
+priv fn t_va_of(name: str) -> u64 {
+    let id = export_id_by_name(name) ?? 0xFFFF_FFFFu32
+    DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+priv fn t_com(
+    mut state: PropsysBState,
+    obj: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    com_call_slot(mut state, obj, slot, a1, a2, a3, a4, a5)
+}
+
+priv fn t_qi_ok(
+    mut state: PropsysBState,
+    cfg_va: u64,
+    obj: u64,
+    iid: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let r = t_qi(mut state, cfg_va, obj, iid)
+    assert r.is_ok()
+    r.ok() ?? 0u64
+}
+
+priv fn t_qi(
+    mut state: PropsysBState,
+    cfg_va: u64,
+    obj: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let buf = t_bump(cfg_va, 24u64)
+    write_guid(buf, iid)
+    let hr = com_call_slot(mut state, obj, 0u64, buf, buf + 16u64, 0u64, 0u64, 0u64)
+    let p = guest_rd_u64(buf + 16u64) ?? 0u64
+    if hr < 0i32 { .Err(hr) } else { .Ok(p) }
+}
+
+priv fn t_new_slab() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cfg = port_guest_mem.GuestMemSys.vm_alloc(0u64, T_SLAB_BYTES, port_guest_mem.PROT_RW, 0i32)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_CURSOR, cfg + T_ARENA_START)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_APT_ID, 1u64)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_DESC_VAR_TYPE, VT_UI4.to_u64())
+
+    // IPropertyStore vtbl
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 0u64, MFN_STORE_QI)
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 8u64, MFN_STORE_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 16u64, MFN_STORE_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 24u64, MFN_STORE_COUNT)
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 32u64, MFN_STORE_AT)
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 40u64, MFN_STORE_GET)
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 48u64, MFN_STORE_SET)
+    guest_wr_u64(cfg + CFG_VTBL_STORE + 56u64, MFN_STORE_COMMIT)
+    // INamedPropertyStore vtbl
+    guest_wr_u64(cfg + CFG_VTBL_NAMED + 0u64, MFN_NAMED_QI)
+    guest_wr_u64(cfg + CFG_VTBL_NAMED + 8u64, MFN_NAMED_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_NAMED + 16u64, MFN_NAMED_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_NAMED + 24u64, MFN_NAMED_GET)
+    guest_wr_u64(cfg + CFG_VTBL_NAMED + 32u64, MFN_NAMED_SET)
+    guest_wr_u64(cfg + CFG_VTBL_NAMED + 40u64, MFN_NAMED_COUNT)
+    guest_wr_u64(cfg + CFG_VTBL_NAMED + 48u64, MFN_NAMED_AT)
+    // IPropertyStoreCapabilities vtbl
+    guest_wr_u64(cfg + CFG_VTBL_CAPS + 0u64, MFN_CAPS_QI)
+    guest_wr_u64(cfg + CFG_VTBL_CAPS + 8u64, MFN_CAPS_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_CAPS + 16u64, MFN_CAPS_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_CAPS + 24u64, MFN_CAPS_WRITABLE)
+    // IObjectProvider vtbl
+    guest_wr_u64(cfg + CFG_VTBL_OPROV + 0u64, MFN_OPROV_QI)
+    guest_wr_u64(cfg + CFG_VTBL_OPROV + 8u64, MFN_OPROV_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_OPROV + 16u64, MFN_OPROV_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_OPROV + 24u64, MFN_OPROV_QUERY)
+    // IObjectWithClassIdentity vtbl
+    guest_wr_u64(cfg + CFG_VTBL_CID + 0u64, MFN_CID_QI)
+    guest_wr_u64(cfg + CFG_VTBL_CID + 8u64, MFN_CID_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_CID + 16u64, MFN_CID_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_CID + 24u64, MFN_CID_GET)
+    // IPropertyDescription vtbl (25 slots)
+    for i in 0u64..25u64 { guest_wr_u64(cfg + CFG_VTBL_DESC + i * 8u64, MFN_NOTIMPL) }
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 0u64, MFN_SIMPLE_QI)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 8u64, MFN_SIMPLE_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 16u64, MFN_SIMPLE_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 24u64, MFN_DESC_KEY)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 40u64, MFN_DESC_VT)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 64u64, MFN_DESC_TFLAGS)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 72u64, MFN_DESC_VFLAGS)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 144u64, MFN_DESC_AGG)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 168u64, MFN_DESC_COERCE)
+    guest_wr_u64(cfg + CFG_VTBL_DESC + 184u64, MFN_DESC_ISCANON)
+    // IDelayedPropertyStoreFactory vtbl (inherits IPropertyStoreFactory; slot 5 = GetDelayedPropertyStore)
+    guest_wr_u64(cfg + CFG_VTBL_FAC + 0u64, MFN_SIMPLE_QI)
+    guest_wr_u64(cfg + CFG_VTBL_FAC + 8u64, MFN_SIMPLE_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_FAC + 16u64, MFN_SIMPLE_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_FAC + 24u64, MFN_NOTIMPL)
+    guest_wr_u64(cfg + CFG_VTBL_FAC + 32u64, MFN_NOTIMPL)
+    guest_wr_u64(cfg + CFG_VTBL_FAC + 40u64, MFN_FAC_GET)
+    // FTM vtbl
+    guest_wr_u64(cfg + CFG_VTBL_FTM + 0u64, MFN_FTM_QI)
+    guest_wr_u64(cfg + CFG_VTBL_FTM + 8u64, MFN_SIMPLE_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_FTM + 16u64, MFN_SIMPLE_RELEASE)
+    // Stream vtbl
+    guest_wr_u64(cfg + CFG_VTBL_STM + 0u64, MFN_SIMPLE_QI)
+    guest_wr_u64(cfg + CFG_VTBL_STM + 8u64, MFN_SIMPLE_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_STM + 16u64, MFN_SIMPLE_RELEASE)
+    // IShellItemArray vtbl (10 slots)
+    for i in 0u64..10u64 { guest_wr_u64(cfg + CFG_VTBL_SIA + i * 8u64, MFN_NOTIMPL) }
+    guest_wr_u64(cfg + CFG_VTBL_SIA + 0u64, MFN_SIMPLE_QI)
+    guest_wr_u64(cfg + CFG_VTBL_SIA + 8u64, MFN_SIMPLE_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_SIA + 16u64, MFN_SIMPLE_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_SIA + 56u64, MFN_SIA_COUNT)
+    guest_wr_u64(cfg + CFG_VTBL_SIA + 64u64, MFN_SIA_AT)
+    // IShellItem2 vtbl (10 slots)
+    for i in 0u64..10u64 { guest_wr_u64(cfg + CFG_VTBL_SI2 + i * 8u64, MFN_NOTIMPL) }
+    guest_wr_u64(cfg + CFG_VTBL_SI2 + 0u64, MFN_SIMPLE_QI)
+    guest_wr_u64(cfg + CFG_VTBL_SI2 + 8u64, MFN_SIMPLE_ADDREF)
+    guest_wr_u64(cfg + CFG_VTBL_SI2 + 16u64, MFN_SIMPLE_RELEASE)
+    guest_wr_u64(cfg + CFG_VTBL_SI2 + 64u64, MFN_SI2_GETSTORE)
+
+    let stm = t_bump(cfg, 16u64)
+    guest_wr_u64(stm, cfg + CFG_VTBL_STM)
+    guest_wr_u32(stm + 8u64, 1u32)
+    guest_wr_u64(cfg + CFG_STREAM_OBJ, stm)
+
+    let ftm = t_bump(cfg, 16u64)
+    guest_wr_u64(ftm, cfg + CFG_VTBL_FTM)
+    guest_wr_u32(ftm + 8u64, 1u32)
+    guest_wr_u64(cfg + CFG_FTM_VA, ftm)
+    cfg
+}
+
+priv fn t_free_slab(cfg_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.vm_free(cfg_va, T_SLAB_BYTES)
+}
+
+priv fn t_new_store(cfg_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let s = t_bump(cfg_va, MST_SIZE)
+    guest_wr_u64(s, cfg_va + CFG_VTBL_STORE)
+    guest_wr_u32(s + 8u64, 1u32)
+    guest_wr_u32(s + 0x10u64, flags)
+    guest_wr_u64(s + MST_NAMED_OFF, cfg_va + CFG_VTBL_NAMED)
+    guest_wr_u64(s + MST_CAPS_OFF, cfg_va + CFG_VTBL_CAPS)
+    guest_wr_u64(s + MST_OPROV_OFF, cfg_va + CFG_VTBL_OPROV)
+    guest_wr_u64(s + MST_CID_OFF, cfg_va + CFG_VTBL_CID)
+    s
+}
+
+priv fn t_new_desc(
+    cfg_va: u64,
+    key: PropertyKey,
+    tflags: u32,
+    vflags: u32,
+    agg: u32,
+    vt: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let d = t_bump(cfg_va, 64u64)
+    guest_wr_u64(d, cfg_va + CFG_VTBL_DESC)
+    guest_wr_u32(d + 8u64, 1u32)
+    guest_wr_u32(d + 12u64, vflags)
+    write_pkey(d + 16u64, key)
+    guest_wr_u32(d + 36u64, tflags)
+    guest_wr_u32(d + 40u64, agg)
+    guest_wr_u16(d + 44u64, vt)
+    d
+}
+
+priv fn t_store_set_raw(store: u64, key: PropertyKey, pv_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let cnt = guest_rd_u32(store + 12u64).to_u64()
+    let is_empty = pv_vt(pv_va) == VT_EMPTY
+    for i in 0u64..cnt {
+        let e = store + 0x20u64 + i * 48u64
+        if t_rd_pkey(e) == key {
+            if is_empty {
+                let last = store + 0x20u64 + (cnt - 1u64) * 48u64
+                if i + 1u64 < cnt { guest_copy(e, last, 48u64) }
+                guest_zero(last, 48u64)
+                guest_wr_u32(store + 12u64, (cnt - 1u64).to_u32())
+            } else {
+                guest_copy(e + 24u64, pv_va, 24u64)
+            }
+            return
+        }
+    }
+    if !is_empty && cnt < 16u64 {
+        let e = store + 0x20u64 + cnt * 48u64
+        write_pkey(e, key)
+        guest_copy(e + 24u64, pv_va, 24u64)
+        guest_wr_u32(store + 12u64, (cnt + 1u64).to_u32())
+    }
+}
+
+priv fn t_store_put_u32(store: u64, key: PropertyKey, val: u32) needs { port_guest_mem.GuestMemSys } {
+    let cnt = guest_rd_u32(store + 12u64).to_u64()
+    for i in 0u64..cnt {
+        let e = store + 0x20u64 + i * 48u64
+        if t_rd_pkey(e) == key {
+            pv_init(e + 24u64)
+            pv_set_vt(e + 24u64, VT_UI4)
+            guest_wr_u32(e + 32u64, val)
+            return
+        }
+    }
+    if cnt < 16u64 {
+        let e = store + 0x20u64 + cnt * 48u64
+        write_pkey(e, key)
+        pv_init(e + 24u64)
+        pv_set_vt(e + 24u64, VT_UI4)
+        guest_wr_u32(e + 32u64, val)
+        guest_wr_u32(store + 12u64, (cnt + 1u64).to_u32())
+    }
+}
+
+priv fn t_store_put_named_u32(cfg_va: u64, store: u64, name: str, val: u32) needs { port_guest_mem.GuestMemSys } {
+    let cnt = guest_rd_u32(store + 0x328u64).to_u64()
+    if cnt >= 8u64 { return }
+    let e = store + 0x330u64 + cnt * 40u64
+    let b = t_alloc_bstr_units(cfg_va, t_str_units(name))
+    guest_wr_u64(e, b)
+    pv_init(e + 8u64)
+    pv_set_vt(e + 8u64, VT_UI4)
+    guest_wr_u32(e + 16u64, val)
+    guest_wr_u32(store + 0x328u64, (cnt + 1u64).to_u32())
+}
+
+priv fn t_store_qi(base: u64, riid: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let g = t_rd_guid(riid)
+    let flags = guest_rd_u32(base + 0x10u64)
+    let target: u64 = if g == IID_IUNKNOWN || g == IID_IPROPERTY_STORE || g == IID_IPROPERTY_PROVIDER {
+        base
+    } else if g == IID_INAMED_PROPERTY_STORE && (flags & 0x10u32) != 0u32 {
+        base + MST_NAMED_OFF
+    } else if g == IID_IPROPERTY_STORE_CAPABILITIES {
+        base + MST_CAPS_OFF
+    } else if g == IID_IOBJECT_PROVIDER {
+        base + MST_OPROV_OFF
+    } else if g == IID_IOBJECT_WITH_CLASS_IDENTITY && (flags & 0x04u32) != 0u32 {
+        base + MST_CID_OFF
+    } else {
+        0u64
+    }
+    if target == 0u64 {
+        if out != 0u64 { guest_wr_u64(out, 0u64) }
+        return hr_ret(E_NOINTERFACE)
+    }
+    let r = guest_rd_u32(base + 8u64) + 1u32
+    guest_wr_u32(base + 8u64, r)
+    guest_wr_u64(out, target)
+    0u64
+}
+
+priv fn t_store_base(fn_va: u64, a0: u64) -> u64 {
+    if fn_va >= MFN_NAMED_QI && fn_va <= MFN_NAMED_AT { a0 - MST_NAMED_OFF }
+    else if fn_va >= MFN_CAPS_QI && fn_va <= MFN_CAPS_WRITABLE { a0 - MST_CAPS_OFF }
+    else if fn_va >= MFN_OPROV_QI && fn_va <= MFN_OPROV_QUERY { a0 - MST_OPROV_OFF }
+    else if fn_va >= MFN_CID_QI && fn_va <= MFN_CID_GET { a0 - MST_CID_OFF }
+    else { a0 }
+}
+
+priv fn t_pv_dup(cfg_va: u64, dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_copy(dst, src, 24u64)
+    let vt = pv_vt(src)
+    if vt == VT_BSTR {
+        let b = guest_rd_u64(src + 8u64) ?? 0u64
+        if b != 0u64 {
+            let blen = guest_rd_u32(b - 4u64) / 2u32
+            guest_wr_u64(dst + 8u64, t_alloc_bstr_len(cfg_va, b, blen))
+        }
+    } else if vt == VT_LPWSTR {
+        let s = guest_rd_u64(src + 8u64) ?? 0u64
+        if s != 0u64 {
+            guest_wr_u64(dst + 8u64, t_alloc_wstr(cfg_va, t_rd_str(s)))
+        }
+    } else if (vt & VT_VECTOR) != 0u16 && (vt & VT_TYPEMASK) == VT_UI4 {
+        let cnt = guest_rd_u32(src + 8u64).to_u64()
+        let p = guest_rd_u64(src + 16u64) ?? 0u64
+        if cnt > 0u64 && p != 0u64 {
+            let np = t_bump(cfg_va, cnt * 4u64)
+            guest_copy(np, p, cnt * 4u64)
+            guest_wr_u64(dst + 16u64, np)
+        }
+    } else if (vt & VT_VECTOR) != 0u16 && (vt & VT_TYPEMASK) == VT_LPWSTR {
+        let cnt = guest_rd_u32(src + 8u64).to_u64()
+        let p = guest_rd_u64(src + 16u64) ?? 0u64
+        if cnt > 0u64 && p != 0u64 {
+            let np = t_bump(cfg_va, cnt * 8u64)
+            for i in 0u64..cnt {
+                let s = guest_rd_u64(p + i * 8u64) ?? 0u64
+                guest_wr_u64(np + i * 8u64, if s == 0u64 { 0u64 } else { t_alloc_wstr(cfg_va, t_rd_str(s)) })
+            }
+            guest_wr_u64(dst + 16u64, np)
+        }
+    }
+    S_OK
+}
+
+priv fn t_sa_elem_size(vt: u16) -> u32 {
+    match vt {
+        VT_I1 | VT_UI1 => 1u32
+        VT_I2 | VT_UI2 | VT_BOOL => 2u32
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => 4u32
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_BSTR | VT_UNKNOWN | VT_DISPATCH => 8u32
+        VT_DECIMAL => 16u32
+        VT_VARIANT => 24u32
+        _ => 0u32
+    }
+}
+
+priv layer TestPropsysBHost(cfg_va: u64): PropsysBHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, _len: u64, _write: bool) -> Option<bool> {
+        .Some(addr >= 0x1_0000u64 && addr != 0xDEAD_BEEFu64)
+    }
+    fn heap_block_size(_p: u64) -> Option<u64> { .None }
+    fn is_code_ptr(addr: u64) -> Option<bool> {
+        .Some(addr >= 0x1_0000u64 && addr != 0xBAD_C0DEu64)
+    }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == MFN_NOTIMPL { return .Some(hr_ret(E_NOTIMPL)) }
+        if fn_va == MFN_STORE_QI || fn_va == MFN_NAMED_QI || fn_va == MFN_CAPS_QI
+            || fn_va == MFN_OPROV_QI || fn_va == MFN_CID_QI
+        {
+            return .Some(t_store_qi(t_store_base(fn_va, a0), a1, a2))
+        }
+        if fn_va == MFN_STORE_ADDREF || fn_va == MFN_NAMED_ADDREF || fn_va == MFN_CAPS_ADDREF
+            || fn_va == MFN_OPROV_ADDREF || fn_va == MFN_CID_ADDREF
+        {
+            let b = t_store_base(fn_va, a0)
+            let r = guest_rd_u32(b + 8u64) + 1u32
+            guest_wr_u32(b + 8u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == MFN_STORE_RELEASE || fn_va == MFN_NAMED_RELEASE || fn_va == MFN_CAPS_RELEASE
+            || fn_va == MFN_OPROV_RELEASE || fn_va == MFN_CID_RELEASE
+        {
+            let b = t_store_base(fn_va, a0)
+            let cur = guest_rd_u32(b + 8u64)
+            let r = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+            guest_wr_u32(b + 8u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == MFN_STORE_COUNT {
+            guest_wr_u32(a1, guest_rd_u32(a0 + 12u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_STORE_AT {
+            let idx = low_u32(a1).to_u64()
+            let cnt = guest_rd_u32(a0 + 12u64).to_u64()
+            if idx >= cnt { return .Some(hr_ret(E_INVALIDARG)) }
+            write_pkey(a2, t_rd_pkey(a0 + 0x20u64 + idx * 48u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_STORE_GET {
+            let pk = t_rd_pkey(a1)
+            pv_init(a2)
+            let cnt = guest_rd_u32(a0 + 12u64).to_u64()
+            for i in 0u64..cnt {
+                let e = a0 + 0x20u64 + i * 48u64
+                if t_rd_pkey(e) == pk {
+                    let _ = t_pv_dup(cfg_va, a2, e + 24u64)
+                    return .Some(0u64)
+                }
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MFN_STORE_SET {
+            if (guest_rd_u32(a0 + 0x10u64) & 2u32) != 0u32 { return .Some(hr_ret(E_ACCESSDENIED)) }
+            t_store_set_raw(a0, t_rd_pkey(a1), a2)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_STORE_COMMIT {
+            let cc = guest_rd_u64(cfg_va + CFG_COMMIT_COUNT) ?? 0u64
+            guest_wr_u64(cfg_va + CFG_COMMIT_COUNT, cc + 1u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_NAMED_GET {
+            let b = a0 - MST_NAMED_OFF
+            let want = t_str_units(t_rd_str(a1))
+            pv_init(a2)
+            let cnt = guest_rd_u32(b + 0x328u64).to_u64()
+            for i in 0u64..cnt {
+                let e = b + 0x330u64 + i * 40u64
+                let nb = guest_rd_u64(e) ?? 0u64
+                let nu = read_wide_slice(nb, (guest_rd_u32(nb - 4u64) / 2u32).to_u64())
+                if units_eq_ascii_ci(nu, want) {
+                    let _ = t_pv_dup(cfg_va, a2, e + 8u64)
+                    return .Some(0u64)
+                }
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MFN_NAMED_COUNT {
+            let b = a0 - MST_NAMED_OFF
+            guest_wr_u32(a1, guest_rd_u32(b + 0x328u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_NAMED_AT {
+            let b = a0 - MST_NAMED_OFF
+            let idx = low_u32(a1).to_u64()
+            let cnt = guest_rd_u32(b + 0x328u64).to_u64()
+            if idx >= cnt { return .Some(hr_ret(E_INVALIDARG)) }
+            let nb = guest_rd_u64(b + 0x330u64 + idx * 40u64) ?? 0u64
+            guest_wr_u64(a2, t_alloc_bstr_len(cfg_va, nb, guest_rd_u32(nb - 4u64) / 2u32))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_CAPS_WRITABLE {
+            let b = a0 - MST_CAPS_OFF
+            let ro = (guest_rd_u32(b + 0x10u64) & 1u32) != 0u32
+            return .Some(hr_ret(if ro { S_FALSE } else { S_OK }))
+        }
+        if fn_va == MFN_OPROV_QUERY {
+            let tgt = guest_rd_u64(cfg_va + CFG_OBJ_PROV) ?? 0u64
+            if tgt == 0u64 { return .Some(hr_ret(E_NOINTERFACE)) }
+            guest_wr_u64(a3, tgt)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_CID_GET {
+            guest_wr_u64(a1, t_alloc_wstr(cfg_va, "MockStore"))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SIMPLE_QI {
+            let r = guest_rd_u32(a0 + 8u64) + 1u32
+            guest_wr_u32(a0 + 8u64, r)
+            guest_wr_u64(a2, a0)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SIMPLE_ADDREF {
+            let r = guest_rd_u32(a0 + 8u64) + 1u32
+            guest_wr_u32(a0 + 8u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == MFN_SIMPLE_RELEASE {
+            let cur = guest_rd_u32(a0 + 8u64)
+            let r = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+            guest_wr_u32(a0 + 8u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == MFN_DESC_KEY {
+            write_pkey(a1, t_rd_pkey(a0 + 16u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_DESC_VT {
+            guest_wr_u16(a1, guest_rd_u16(a0 + 44u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_DESC_TFLAGS {
+            guest_wr_u32(a2, guest_rd_u32(a0 + 36u64) & low_u32(a1))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_DESC_VFLAGS {
+            guest_wr_u32(a1, guest_rd_u32(a0 + 12u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_DESC_AGG {
+            guest_wr_u32(a1, guest_rd_u32(a0 + 40u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_DESC_ISCANON {
+            let en = (guest_rd_u64(cfg_va + CFG_DESC_CANON) ?? 0u64) != 0u64
+            let bad = en && pv_vt(a1) == VT_UI4 && guest_rd_u32(a1 + 8u64) == 99u32
+            return .Some(hr_ret(if bad { S_FALSE } else { S_OK }))
+        }
+        if fn_va == MFN_DESC_COERCE {
+            let en = (guest_rd_u64(cfg_va + CFG_DESC_CANON) ?? 0u64) != 0u64
+            if en && pv_vt(a1) == VT_UI4 && guest_rd_u32(a1 + 8u64) == 99u32 {
+                guest_wr_u32(a1 + 8u64, 100u32)
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MFN_FAC_GET {
+            let calls = (guest_rd_u64(cfg_va + CFG_FACTORY_CALLS) ?? 0u64) + 1u64
+            guest_wr_u64(cfg_va + CFG_FACTORY_CALLS, calls)
+            let sid = low_u32(a2)
+            let (st_va, hr_u) = if sid == 10u32 {
+                (guest_rd_u64(cfg_va + CFG_FAC_S0) ?? 0u64, guest_rd_u64(cfg_va + CFG_FAC_HR0) ?? 0u64)
+            } else {
+                (guest_rd_u64(cfg_va + CFG_FAC_S1) ?? 0u64, guest_rd_u64(cfg_va + CFG_FAC_HR1) ?? 0u64)
+            }
+            if hr_u != 0u64 { return .Some(hr_u) }
+            if st_va != 0u64 {
+                let r = guest_rd_u32(st_va + 8u64) + 1u32
+                guest_wr_u32(st_va + 8u64, r)
+            }
+            guest_wr_u64(a4, st_va)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_FTM_QI {
+            if t_rd_guid(a1) == IID_IMARSHAL {
+                guest_wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_SIA_COUNT {
+            guest_wr_u32(a1, guest_rd_u32(a0 + 12u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SIA_AT {
+            let idx = low_u32(a1).to_u64()
+            let item = guest_rd_u64(a0 + 16u64 + idx * 8u64) ?? 0u64
+            guest_wr_u64(a2, item)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SI2_GETSTORE {
+            let st_va = guest_rd_u64(a0 + 16u64) ?? 0u64
+            if st_va == 0u64 { return .Some(hr_ret(E_NOINTERFACE)) }
+            let r = guest_rd_u32(st_va + 8u64) + 1u32
+            guest_wr_u32(st_va + 8u64, r)
+            guest_wr_u64(a3, st_va)
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn task_alloc(bytes: u64) -> Option<u64> {
+        let mode = guest_rd_u64(cfg_va + CFG_ALLOC_MODE) ?? 0u64
+        if mode == 2u64 { return .None }
+        if mode == 1u64 { return .Some(0u64) }
+        .Some(t_bump(cfg_va, bytes))
+    }
+    fn task_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return false }
+        let c = (guest_rd_u64(cfg_va + CFG_FREE_COUNT) ?? 0u64) + 1u64
+        guest_wr_u64(cfg_va + CFG_FREE_COUNT, c)
+        ptr >= cfg_va && ptr < cfg_va + T_SLAB_BYTES
+    }
+    fn sys_alloc_string_len(units_va: u64, len: u32) -> u64 {
+        t_alloc_bstr_len(cfg_va, units_va, len)
+    }
+    fn sys_free_string(_b: u64) {}
+    fn safe_array_create(vt: u16, dims: u32, rgsabound_va: u64) -> u64 {
+        let esz = t_sa_elem_size(vt)
+        if esz == 0u32 || dims == 0u32 { return 0u64 }
+        let total: u64 = 1u64
+        for i in 0u64..dims.to_u64() {
+            total *= guest_rd_u32(rgsabound_va + i * 8u64).to_u64()
+        }
+        let psa = t_bump(cfg_va, 24u64 + dims.to_u64() * 8u64)
+        let data = if total == 0u64 { 0u64 } else { t_bump(cfg_va, total * esz.to_u64()) }
+        guest_wr_u16(psa, dims.to_u16())
+        guest_wr_u32(psa + 4u64, esz)
+        guest_wr_u16(psa + 12u64, vt)
+        guest_wr_u64(psa + 16u64, data)
+        for i in 0u64..dims.to_u64() {
+            // Win32 SafeArrayCreate stores rgsabound reversed (right-to-left) inside SAFEARRAY.
+            let rev = dims.to_u64() - 1u64 - i
+            guest_copy(psa + 24u64 + rev * 8u64, rgsabound_va + i * 8u64, 8u64)
+        }
+        psa
+    }
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> u64 {
+        let esz = t_sa_elem_size(vt)
+        if esz == 0u32 { return 0u64 }
+        let psa = t_bump(cfg_va, 32u64)
+        let data = if count == 0u32 { 0u64 } else { t_bump(cfg_va, count.to_u64() * esz.to_u64()) }
+        guest_wr_u16(psa, 1u16)
+        guest_wr_u32(psa + 4u64, esz)
+        guest_wr_u16(psa + 12u64, vt)
+        guest_wr_u64(psa + 16u64, data)
+        guest_wr_u32(psa + 24u64, count)
+        guest_wr_u32(psa + 28u64, lbound.cast_unsigned())
+        psa
+    }
+    fn safe_array_destroy(_psa: u64) -> i32 { S_OK }
+    fn safe_array_get_dim(psa: u64) -> u32 { guest_rd_u16(psa).to_u32() }
+    fn safe_array_get_elemsize(psa: u64) -> u32 { guest_rd_u32(psa + 4u64) }
+    fn safe_array_get_vartype(psa: u64) -> HostU16Result {
+        HostU16Result { hr: S_OK, value: guest_rd_u16(psa + 12u64) }
+    }
+    fn safe_array_access_data(psa: u64) -> HostPtrResult {
+        HostPtrResult { hr: S_OK, ptr: guest_rd_u64(psa + 16u64) ?? 0u64 }
+    }
+    fn safe_array_unaccess_data(_psa: u64) -> i32 { S_OK }
+    fn variant_copy(dst_va: u64, src_va: u64) -> i32 { t_pv_dup(cfg_va, dst_va, src_va) }
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> i32 {
+        let vt = pv_vt(src_va)
+        if (vt & VT_BYREF) != 0u16 {
+            let base = vt & VT_TYPEMASK
+            let p = guest_rd_u64(src_va + 8u64) ?? 0u64
+            pv_init(dst_va)
+            pv_set_vt(dst_va, base)
+            if base == VT_I4 || base == VT_UI4 {
+                guest_wr_u32(dst_va + 8u64, guest_rd_u32(p))
+            }
+            return S_OK
+        }
+        t_pv_dup(cfg_va, dst_va, src_va)
+    }
+    fn variant_clear(var_va: u64) -> i32 { pv_init(var_va); S_OK }
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> Option<i32> { .Some(t_pv_dup(cfg_va, dst_va, src_va)) }
+    fn prop_variant_clear(_pv: u64) -> Option<i32> { .None }
+    fn prop_variant_change_type(dst_va: u64, src_va: u64, _f: i32, vt: u16) -> i32 {
+        let svt = pv_vt(src_va)
+        pv_init(dst_va)
+        if svt == vt { return t_pv_dup(cfg_va, dst_va, src_va) }
+        if (svt == VT_UI4 || svt == VT_I4) && (vt == VT_UI4 || vt == VT_I4) {
+            pv_set_vt(dst_va, vt)
+            guest_wr_u32(dst_va + 8u64, guest_rd_u32(src_va + 8u64))
+            return S_OK
+        }
+        DISP_E_TYPEMISMATCH
+    }
+    fn prop_variant_compare_ex(pv1_va: u64, pv2_va: u64, _u: i32, _f: i32) -> Option<i32> {
+        let v1 = pv_vt(pv1_va)
+        let v2 = pv_vt(pv2_va)
+        if v1 == VT_UI4 && v2 == VT_UI4 {
+            let a = guest_rd_u32(pv1_va + 8u64)
+            let b = guest_rd_u32(pv2_va + 8u64)
+            return .Some(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 })
+        }
+        .None
+    }
+    fn prop_variant_to_bstr(pv_va: u64) -> HostPtrResult {
+        let vt = pv_vt(pv_va)
+        if vt == VT_UI4 {
+            let s = std.text.show(guest_rd_u32(pv_va + 8u64))
+            return HostPtrResult { hr: S_OK, ptr: t_alloc_bstr_units(cfg_va, t_str_units(s)) }
+        }
+        if vt == VT_LPWSTR {
+            let s = t_rd_str(guest_rd_u64(pv_va + 8u64) ?? 0u64)
+            return HostPtrResult { hr: S_OK, ptr: t_alloc_bstr_units(cfg_va, t_str_units(s)) }
+        }
+        HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn prop_variant_to_string_alloc(pv_va: u64) -> HostPtrResult {
+        let vt = pv_vt(pv_va)
+        if vt == VT_UI4 {
+            let s = std.text.show(guest_rd_u32(pv_va + 8u64))
+            return HostPtrResult { hr: S_OK, ptr: t_alloc_wstr(cfg_va, s) }
+        }
+        if vt == VT_LPWSTR {
+            return HostPtrResult { hr: S_OK, ptr: t_alloc_wstr(cfg_va, t_rd_str(guest_rd_u64(pv_va + 8u64) ?? 0u64)) }
+        }
+        HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn init_variant_from_file_time(ft_va: u64, var_va: u64) -> i32 {
+        let ft = guest_rd_u64(ft_va) ?? 0u64
+        if ft == 0xFFFF_FFFF_FFFF_FFFFu64 { return E_INVALIDARG }
+        pv_init(var_va)
+        pv_set_vt(var_va, VT_DATE)
+        guest_wr_u64(var_va + 8u64, ft / 1000u64)
+        S_OK
+    }
+    fn init_prop_variant_from_string_vector(_p: u64, _c: u32, _o: u64) -> Option<i32> { .None }
+    fn current_apartment_id() -> Option<u64> {
+        let id = guest_rd_u64(cfg_va + CFG_APT_ID) ?? 0u64
+        if id == 0u64 { .None } else { .Some(id) }
+    }
+    fn sh_create_mem_stream(_d: u64, _l: u32) -> u64 { guest_rd_u64(cfg_va + CFG_STREAM_OBJ) ?? 0u64 }
+    fn co_create_free_threaded_marshaler(_o: u64) -> HostPtrResult {
+        let p = guest_rd_u64(cfg_va + CFG_FTM_VA) ?? 0u64
+        if p == 0u64 { HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 } } else { HostPtrResult { hr: S_OK, ptr: p } }
+    }
+    fn ndr_dll_get_class_object(_c: u64, _i: u64, out_va: u64, _f: u64, _p: u64, fac: u64) -> i32 {
+        guest_wr_u64(cfg_va + CFG_NDR_CALLED, fac)
+        if out_va != 0u64 { guest_wr_u64(out_va, fac) }
+        S_OK
+    }
+    fn ps_create_property_store_from_object(punk: u64, _m: u32, iid: port_bytes.Guid) -> HostPtrResult {
+        if punk == 0u64 { return HostPtrResult { hr: E_POINTER, ptr: 0u64 } }
+        let buf = t_bump(cfg_va, 24u64)
+        write_guid(buf, iid)
+        let hr = t_store_qi(punk, buf, buf + 16u64)
+        let ptr = guest_rd_u64(buf + 16u64) ?? 0u64
+        HostPtrResult { hr: u32_to_hr(hr), ptr }
+    }
+    fn ps_get_property_description(key: PropertyKey, _i: port_bytes.Guid) -> HostPtrResult {
+        let existing = guest_rd_u64(cfg_va + CFG_DESC_BY_KEY) ?? 0u64
+        if existing != 0u64 {
+            let r = guest_rd_u32(existing + 8u64) + 1u32
+            guest_wr_u32(existing + 8u64, r)
+            return HostPtrResult { hr: S_OK, ptr: existing }
+        }
+        let tf = low_u32(guest_rd_u64(cfg_va + CFG_DESC_TYPE_FLAGS) ?? 0u64)
+        let ag = low_u32(guest_rd_u64(cfg_va + CFG_DESC_AGG_TYPE) ?? 0u64)
+        let vt = low_u32(guest_rd_u64(cfg_va + CFG_DESC_VAR_TYPE) ?? 0u64).to_u16()
+        HostPtrResult { hr: S_OK, ptr: t_new_desc(cfg_va, key, tf, 0u32, ag, vt) }
+    }
+    fn ps_create_propdesc_by_name_masked(name: str, mask: u32, flags: u32, _i: port_bytes.Guid) -> HostPtrResult {
+        if name == "System.Missing" { return HostPtrResult { hr: TYPE_E_ELEMENTNOTFOUND, ptr: 0u64 } }
+        let idx = guest_rd_u64(cfg_va + CFG_DESC_COUNT) ?? 0u64
+        guest_wr_u64(cfg_va + CFG_DESC_COUNT, idx + 1u64)
+        let ll = guest_rd_u64(cfg_va + CFG_PDL_LOG_LEN) ?? 0u64
+        if ll < 32u64 {
+            guest_wr_u32(cfg_va + CFG_PDL_LOG_BASE + ll * 8u64, mask)
+            guest_wr_u32(cfg_va + CFG_PDL_LOG_BASE + ll * 8u64 + 4u64, flags)
+            guest_wr_u64(cfg_va + CFG_PDL_LOG_LEN, ll + 1u64)
+        }
+        let pk = PropertyKey { fmtid: T_FMT_A, pid: 100u32 + idx.to_u32() }
+        HostPtrResult { hr: S_OK, ptr: t_new_desc(cfg_va, pk, 0u32, flags & mask, 0u32, VT_LPWSTR) }
+    }
+    fn ps_create_propdesc_by_key_masked(
+        key: PropertyKey, cur: Option<u32>, mask: u32, flags: u32, _i: port_bytes.Guid,
+    ) -> HostPtrResult {
+        let ll = guest_rd_u64(cfg_va + CFG_PDL_LOG_LEN) ?? 0u64
+        if ll < 32u64 {
+            guest_wr_u32(cfg_va + CFG_PDL_LOG_BASE + ll * 8u64, mask)
+            guest_wr_u32(cfg_va + CFG_PDL_LOG_BASE + ll * 8u64 + 4u64, flags)
+            guest_wr_u64(cfg_va + CFG_PDL_LOG_LEN, ll + 1u64)
+        }
+        let base_vf = cur ?? 0u32
+        let vf = (base_vf & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
+        HostPtrResult { hr: S_OK, ptr: t_new_desc(cfg_va, key, 0u32, vf, 0u32, VT_UI4) }
+    }
+    fn get_acp() -> u32 { 65001u32 }
+    fn get_user_default_lcid() -> u32 { 0x0409u32 }
+    fn compare_string_w(_l: u32, _f: u32, _a: [u16], _b: [u16]) -> Option<i32> { .None }
+    fn decode_ansi(bytes: [u8]) -> Result<Vec<u16>, i32> {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+        .Ok(move out)
+    }
+    fn canonical_enum_has_text(_k: PropertyKey, units: [u16]) -> Result<bool, i32> {
+        let s = units_to_str_lossy(units)
+        .Ok(s == "alpha" || s == "beta")
+    }
+    fn canonical_enum_has_pv(key: PropertyKey, pv_va: u64) -> Result<bool, i32> {
+        let deny = low_u32(guest_rd_u64(cfg_va + CFG_ENUM_DENY_PID) ?? 0u64)
+        if deny != 0u32 && key.pid == deny { return .Ok(false) }
+        .Ok(pv_vt(pv_va) == VT_UI4 && guest_rd_u32(pv_va + 8u64) == 7u32)
+    }
+}

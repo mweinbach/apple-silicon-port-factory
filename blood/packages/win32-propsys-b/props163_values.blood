@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/props163.rs (lines 1100–2050).
+// Verified retail x64 propsys.dll CPropertyValue & CMultipleValues COM objects
+// and PROPVARIANT element extraction/packing helpers. (LGPL-2.1-or-later.)
+
+/// `CPropertyValue`, `CMultipleValues`, `extract_pv_elements`, `pack_pv_elements`,
+/// stable bottom-up merge sort for `PvCell` IDs, and `create_value_object_for_key`.
+namespace win32_propsys_b
+
+@derive(Copy)
+priv struct PropValueObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    base_va: u64
+    key: PropertyKey
+    val_cell: u32
+}
+
+priv struct MultiValuesObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    base_va: u64
+    version: u64
+    key: PropertyKey
+    items: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// Element extraction, packing, and stable sorting
+// ---------------------------------------------------------------------------
+
+priv fn extract_pv_elements(
+    mut state: PropsysBState,
+    src_va: u64,
+) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if validate_propvariant(state, src_va, 0u32) is .Err(hr) { return .Err(hr) }
+    let vt = pv_vt(src_va)
+    if vt == VT_EMPTY || vt == VT_NULL { return .Ok([]) }
+    if (vt & VT_VECTOR) != 0u16 {
+        let base = vt & VT_TYPEMASK
+        let count = guest_rd_u32(src_va + 8u64).to_u64()
+        if count == 0u64 { return .Ok([]) }
+        if count > MAX_MULTI_VALUES { return .Err(E_OUTOFMEMORY) }
+        let stride = match coll_width(base) {
+            .Ok(w) => w
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(bytes) = checked_mul64(count, stride) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+        let data = guest_rd_u64(src_va + 16u64) ?? 0u64
+        if !p163_readable(data, bytes) { return .Err(E_POINTER) }
+        let tmp = match scratch_alloc(mut state, 24u64) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        let out: Vec<u32> = Vec.with_capacity(count)
+        let err_hr: i32 = S_OK
+        for i in 0u64..count {
+            let elem_ptr = data + i * stride
+            let copy_src = if base == VT_VARIANT {
+                elem_ptr
+            } else {
+                pv_init(tmp)
+                pv_set_vt(tmp, base)
+                if base == VT_CLSID {
+                    guest_wr_u64(tmp + 8u64, elem_ptr)
+                } else {
+                    guest_copy(tmp + 8u64, elem_ptr, stride)
+                }
+                tmp
+            }
+            match safe_pv_copy_raw(mut state, copy_src) {
+                .Ok(raw) => out.push(pv_cell_new(mut state, raw))
+                .Err(hr) => {
+                    err_hr = hr
+                    break
+                }
+            }
+        }
+        heap_free_raw(mut state, tmp)
+        if err_hr < 0i32 {
+            pv_cell_release_all(mut state, out)
+            return .Err(err_hr)
+        }
+        return .Ok(move out)
+    }
+    match safe_pv_copy_raw(mut state, src_va) {
+        .Ok(raw) => .Ok([pv_cell_new(mut state, raw)])
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn pack_pv_elements(
+    mut state: PropsysBState,
+    items: [u32],
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if items.is_empty() { return .Ok([0u8; 24]) }
+    if items.len() > MAX_MULTI_VALUES { return .Err(E_OUTOFMEMORY) }
+    let .Some(first_raw) = pv_cell_bytes(state, items[0u64]) else { return .Err(E_INVALIDARG) }
+    let first_vt = pv_raw_vt(first_raw)
+    if (first_vt & (VT_TYPEMASK ^ 0xFFFFu16)) != 0u16 {
+        if items.len() == 1u64 {
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            pv_write_raw(sc, first_raw)
+            let res = safe_pv_copy_raw(mut state, sc)
+            heap_free_raw(mut state, sc)
+            return res
+        }
+        return .Err(E_INVALIDARG)
+    }
+    let base = first_vt
+    if base == VT_LPWSTR {
+        let ptrs_va = match scratch_alloc(mut state, items.len() * 8u64) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        for i in 0u64..items.len() {
+            let .Some(raw) = pv_cell_bytes(state, items[i]) else {
+                heap_free_raw(mut state, ptrs_va)
+                return .Err(E_INVALIDARG)
+            }
+            if pv_raw_vt(raw) != VT_LPWSTR {
+                heap_free_raw(mut state, ptrs_va)
+                return .Err(E_INVALIDARG)
+            }
+            guest_wr_u64(ptrs_va + i * 8u64, pv_raw_u64(raw, 8u64))
+        }
+        let dst = match scratch_alloc(mut state, 24u64) {
+            .Ok(p) => p
+            .Err(hr) => {
+                heap_free_raw(mut state, ptrs_va)
+                return .Err(hr)
+            }
+        }
+        let hr = host_init_pv_string_vector(mut state, ptrs_va, items.len().to_u32(), dst)
+        let raw_out = pv_read_raw(dst)
+        heap_free_raw(mut state, dst)
+        heap_free_raw(mut state, ptrs_va)
+        return if hr < 0i32 { .Err(hr) } else { .Ok(raw_out) }
+    }
+    let scalar_packable = base == VT_I1 || base == VT_UI1 || base == VT_I2 || base == VT_UI2
+        || base == VT_I4 || base == VT_UI4 || base == VT_I8 || base == VT_UI8
+        || base == VT_R4 || base == VT_R8 || base == VT_BOOL || base == VT_DATE || base == VT_FILETIME
+    if !scalar_packable {
+        if items.len() == 1u64 {
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            pv_write_raw(sc, first_raw)
+            let res = safe_pv_copy_raw(mut state, sc)
+            heap_free_raw(mut state, sc)
+            return res
+        }
+        return .Err(E_INVALIDARG)
+    }
+    let stride = match coll_width(base) {
+        .Ok(w) => w
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(bytes) = checked_mul64(items.len(), stride) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    let alloc_sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let mem = task_alloc(mut state, alloc_sz)
+    if mem == 0u64 { return .Err(E_OUTOFMEMORY) }
+    for i in 0u64..items.len() {
+        let .Some(raw) = pv_cell_bytes(state, items[i]) else {
+            task_free(mut state, mem)
+            return .Err(E_INVALIDARG)
+        }
+        if pv_raw_vt(raw) != base {
+            task_free(mut state, mem)
+            return .Err(E_INVALIDARG)
+        }
+        for k in 0u64..stride {
+            guest_wr_u8(mem + i * stride + k, raw[8u64 + k])
+        }
+    }
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            task_free(mut state, mem)
+            return .Err(hr)
+        }
+    }
+    pv_set_vt(sc, VT_VECTOR | base)
+    guest_wr_u32(sc + 8u64, items.len().to_u32())
+    guest_wr_u64(sc + 16u64, mem)
+    let raw_out = pv_read_raw(sc)
+    heap_free_raw(mut state, sc)
+    .Ok(raw_out)
+}
+
+priv fn cells_equal_ci(
+    mut state: PropsysBState,
+    a_id: u32,
+    b_id: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(a) = pv_cell_bytes(state, a_id) else { return false }
+    let .Some(b) = pv_cell_bytes(state, b_id) else { return false }
+    safe_pv_compare_raw(mut state, a, b, 0i32, PVCF_USESTRCMPI) == 0i32
+}
+
+priv fn cell_total_cmp(
+    mut state: PropsysBState,
+    a_id: u32,
+    b_id: u32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let a = pv_cell_bytes(state, a_id) ?? [0u8; 24]
+    let b = pv_cell_bytes(state, b_id) ?? [0u8; 24]
+    safe_pv_total_cmp_raw(mut state, a, b, flags)
+}
+
+/// Stable iterative bottom-up merge sort over `PvCell` IDs.
+priv fn sort_pv_cells_stable(
+    mut state: PropsysBState,
+    move items: Vec<u32>,
+    flags: i32,
+) -> Vec<u32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let n = items.len()
+    if n <= 1u64 { return move items }
+    let width: u64 = 1u64
+    let cur = move items
+    while width < n {
+        let next: Vec<u32> = Vec.with_capacity(n)
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                if cell_total_cmp(mut state, cur[i], cur[j], flags) <= 0i32 {
+                    next.push(cur[i])
+                    i += 1u64
+                } else {
+                    next.push(cur[j])
+                    j += 1u64
+                }
+            }
+            while i < mid {
+                next.push(cur[i])
+                i += 1u64
+            }
+            while j < right {
+                next.push(cur[j])
+                j += 1u64
+            }
+            left = right
+        }
+        cur = move next
+        width *= 2u64
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// CPropertyValue
+// ---------------------------------------------------------------------------
+
+priv fn pval_pin(mut state: PropsysBState, id: u32) -> bool {
+    let .Some(o) = state.prop_values.remove(id) else { return false }
+    if o.retired {
+        state.prop_values.insert(id, move o)
+        return false
+    }
+    o.pins += 1u32
+    state.prop_values.insert(id, move o)
+    true
+}
+
+priv fn pval_unpin(mut state: PropsysBState, id: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = state.prop_values.remove(id) else { return }
+    if o.pins > 0u32 { o.pins -= 1u32 }
+    if o.retired && o.pins == 0u32 {
+        heap_free_raw(mut state, o.base_va)
+        return
+    }
+    state.prop_values.insert(id, move o)
+}
+
+priv fn pval_add_ref(mut state: PropsysBState, id: u32) -> u32 {
+    let .Some(o) = state.prop_values.remove(id) else { return 0u32 }
+    if o.retired {
+        state.prop_values.insert(id, move o)
+        return 0u32
+    }
+    if o.refs < 0xFFFF_FFFFu32 { o.refs += 1u32 }
+    let r = o.refs
+    state.prop_values.insert(id, move o)
+    r
+}
+
+priv fn pval_release(
+    mut state: PropsysBState,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.prop_values.remove(id) else { return 0u32 }
+    if o.retired {
+        state.prop_values.insert(id, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.prop_values.insert(id, move o)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    if state.live_prop_values > 0u64 { state.live_prop_values -= 1u64 }
+    let cell = o.val_cell
+    o.val_cell = 0u32
+    let base = o.base_va
+    let free_now = o.pins == 0u32
+    detach_com_faces(mut state, base, 1u64)
+    if !free_now { state.prop_values.insert(id, move o) }
+    pv_cell_release(mut state, cell)
+    if free_now { heap_free_raw(mut state, base) }
+    0u32
+}
+
+priv fn pval_qi_iid(
+    mut state: PropsysBState,
+    id: u32,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_VALUE && iid != IID_IPROPERTY_VALUE_IMPL {
+        return E_NOINTERFACE
+    }
+    let .Some(base) = (match state.prop_values.get_view(id) {
+        .Some(o) => if o.retired { .None } else { .Some(o.base_va) }
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if pval_add_ref(mut state, id) == 0u32 { return E_INVALIDARG }
+    guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+priv fn dispatch_prop_value(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    match slot {
+        0u64 => {
+            if !p163_writable(a2, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a2, 0u64)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_VALUE, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(iid) = read_guid_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(pval_qi_iid(mut state, id, iid, a2))
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_VALUE, 0u32) else { return 0u64 }
+            pval_add_ref(mut state, id).to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_VALUE, 0u32) else { return 0u64 }
+            pval_release(mut state, id).to_u64()
+        }
+        3u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_VALUE, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            let .Some(o) = state.prop_values.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if o.retired {
+                state.prop_values.insert(id, move o)
+                return hr_ret(E_INVALIDARG)
+            }
+            o.key = pk
+            state.prop_values.insert(id, move o)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if !p163_writable(a1, 20u64) { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_VALUE, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.prop_values.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if o.retired { return hr_ret(E_INVALIDARG) }
+            write_pkey(a1, o.key)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if !p163_writable(a1, 24u64) { return hr_ret(E_POINTER) }
+            pv_init(a1)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_VALUE, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !pval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                pval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let cell = match state.prop_values.get_view(id) {
+                .Some(o) => if o.retired { 0xFFFF_FFFFu32 } else { pv_cell_retain(mut state, o.val_cell) }
+                .None => 0xFFFF_FFFFu32
+            }
+            let hr = if cell == 0xFFFF_FFFFu32 {
+                E_INVALIDARG
+            } else if cell == 0u32 {
+                S_OK
+            } else {
+                let raw = pv_cell_bytes(state, cell) ?? [0u8; 24]
+                let sc = match scratch_alloc(mut state, 24u64) {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        pv_cell_release(mut state, cell)
+                        cb_leave(mut state)
+                        pval_unpin(mut state, id)
+                        return hr_ret(e)
+                    }
+                }
+                pv_write_raw(sc, raw)
+                let cr = safe_pv_copy_raw(mut state, sc)
+                heap_free_raw(mut state, sc)
+                pv_cell_release(mut state, cell)
+                match cr {
+                    .Err(e) => e
+                    .Ok(copied) => {
+                        if !p163_writable(a1, 24u64) {
+                            safe_pv_clear_bytes(mut state, copied)
+                            E_POINTER
+                        } else {
+                            pv_write_raw(a1, copied)
+                            S_OK
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            pval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        6u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_PROP_VALUE, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !pval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                pval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let hr = match safe_pv_copy_raw(mut state, a1) {
+                .Err(e) => e
+                .Ok(copied) => {
+                    let new_cell = pv_cell_new(mut state, copied)
+                    let (rhr, drop_cell) = match state.prop_values.remove(id) {
+                        .Some(o0) => {
+                            let o = o0
+                            if o.retired {
+                                state.prop_values.insert(id, o)
+                                (E_INVALIDARG, new_cell)
+                            } else {
+                                let old = o.val_cell
+                                o.val_cell = new_cell
+                                state.prop_values.insert(id, o)
+                                (S_OK, old)
+                            }
+                        }
+                        .None => (E_INVALIDARG, new_cell)
+                    }
+                    pv_cell_release(mut state, drop_cell)
+                    rhr
+                }
+            }
+            cb_leave(mut state)
+            pval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn create_property_value_obj(
+    mut state: PropsysBState,
+    pv_va: u64,
+    key: PropertyKey,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.live_prop_values >= MAX_LIVE_OBJECTS { return E_OUTOFMEMORY }
+    let copied = match safe_pv_copy_raw(mut state, pv_va) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    if state.live_prop_values >= MAX_LIVE_OBJECTS {
+        safe_pv_clear_bytes(mut state, copied)
+        return E_OUTOFMEMORY
+    }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_PROP_VALUE, id, [VT_PVAL_BASE]) else {
+        safe_pv_clear_bytes(mut state, copied)
+        return E_OUTOFMEMORY
+    }
+    let cell = pv_cell_new(mut state, copied)
+    state.live_prop_values += 1u64
+    state.prop_values.insert(id, PropValueObj {
+        refs: 1u32
+        pins: 0u32
+        retired: false
+        base_va
+        key
+        val_cell: cell
+    })
+    let hr = pval_qi_iid(mut state, id, iid, ppv_va)
+    let _ = pval_release(mut state, id)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// CMultipleValues
+// ---------------------------------------------------------------------------
+
+priv fn mval_pin(mut state: PropsysBState, id: u32) -> bool {
+    let .Some(o) = state.multi_values.remove(id) else { return false }
+    if o.retired {
+        state.multi_values.insert(id, move o)
+        return false
+    }
+    o.pins += 1u32
+    state.multi_values.insert(id, move o)
+    true
+}
+
+priv fn mval_unpin(mut state: PropsysBState, id: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = state.multi_values.remove(id) else { return }
+    if o.pins > 0u32 { o.pins -= 1u32 }
+    if o.retired && o.pins == 0u32 {
+        heap_free_raw(mut state, o.base_va)
+        return
+    }
+    state.multi_values.insert(id, move o)
+}
+
+priv fn mval_add_ref(mut state: PropsysBState, id: u32) -> u32 {
+    let .Some(o) = state.multi_values.remove(id) else { return 0u32 }
+    if o.retired {
+        state.multi_values.insert(id, move o)
+        return 0u32
+    }
+    if o.refs < 0xFFFF_FFFFu32 { o.refs += 1u32 }
+    let r = o.refs
+    state.multi_values.insert(id, move o)
+    r
+}
+
+priv fn mval_release(
+    mut state: PropsysBState,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.multi_values.remove(id) else { return 0u32 }
+    if o.retired {
+        state.multi_values.insert(id, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.multi_values.insert(id, move o)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    if state.live_multi_values > 0u64 { state.live_multi_values -= 1u64 }
+    let items = std.mem.take(mut o.items)
+    let base = o.base_va
+    let free_now = o.pins == 0u32
+    detach_com_faces(mut state, base, 1u64)
+    if !free_now { state.multi_values.insert(id, move o) }
+    pv_cell_release_all(mut state, items)
+    if free_now { heap_free_raw(mut state, base) }
+    0u32
+}
+
+priv fn mval_qi_iid(
+    mut state: PropsysBState,
+    id: u32,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_VALUE && iid != IID_IPROPERTY_VALUE_IMPL
+        && iid != IID_IMULTIPLE_VALUES
+    {
+        return E_NOINTERFACE
+    }
+    let .Some(base) = (match state.multi_values.get_view(id) {
+        .Some(o) => if o.retired { .None } else { .Some(o.base_va) }
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if mval_add_ref(mut state, id) == 0u32 { return E_INVALIDARG }
+    guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+priv fn mval_snapshot(mut state: PropsysBState, id: u32) -> Option<(Vec<u32>, u64)> {
+    let raw_ids: Vec<u32> = []
+    let ver: u64 = 0u64
+    let ok = false
+    if state.multi_values.get_view(id) is .Some(o) {
+        if !o.retired {
+            ver = o.version
+            for i in 0u64..o.items.len() { raw_ids.push(o.items[i]) }
+            ok = true
+        }
+    }
+    if !ok { return .None }
+    let retained = pv_cell_retain_all(mut state, raw_ids)
+    .Some((move retained, ver))
+}
+
+priv fn mval_merge_elements(
+    mut state: PropsysBState,
+    id: u32,
+    insert_at: Option<u64>,
+    move elems: Vec<u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    for _ in 0u32..MAX_OPTIMISTIC_RETRIES {
+        let .Some((next, ver)) = mval_snapshot(mut state, id) else {
+            pv_cell_release_all(mut state, elems)
+            return E_INVALIDARG
+        }
+        let pos = match insert_at {
+            .Some(idx) => {
+                if idx > next.len() {
+                    pv_cell_release_all(mut state, next)
+                    pv_cell_release_all(mut state, elems)
+                    return E_INVALIDARG
+                }
+                idx
+            }
+            .None => next.len()
+        }
+        for i in 0u64..elems.len() {
+            let elem = elems[i]
+            let exists = for j in 0u64..next.len() {
+                if cells_equal_ci(mut state, next[j], elem) { break true }
+            } else {
+                false
+            }
+            if !exists {
+                if next.len() >= MAX_MULTI_VALUES {
+                    pv_cell_release_all(mut state, next)
+                    pv_cell_release_all(mut state, elems)
+                    return E_OUTOFMEMORY
+                }
+                let r = pv_cell_retain(mut state, elem)
+                let rebuilt: Vec<u32> = Vec.with_capacity(next.len() + 1u64)
+                for k in 0u64..pos { rebuilt.push(next[k]) }
+                rebuilt.push(r)
+                for k in pos..next.len() { rebuilt.push(next[k]) }
+                next = move rebuilt
+                pos += 1u64
+            }
+        }
+        let committed: u32 = 0u32 // 0=retry, 1=ok, 2=retired
+        let to_drop: Vec<u32> = []
+        if state.multi_values.remove(id) is .Some(o) {
+            if o.retired {
+                committed = 2u32
+                to_drop = move next
+                state.multi_values.insert(id, move o)
+            } else if o.version == ver {
+                o.version = wrap_add_u64(o.version, 1u64)
+                to_drop = std.mem.replace(mut o.items, move next)
+                committed = 1u32
+                state.multi_values.insert(id, move o)
+            } else {
+                to_drop = move next
+                state.multi_values.insert(id, move o)
+            }
+        } else {
+            committed = 2u32
+            to_drop = move next
+        }
+        pv_cell_release_all(mut state, to_drop)
+        if committed == 1u32 {
+            pv_cell_release_all(mut state, elems)
+            return S_OK
+        }
+        if committed == 2u32 {
+            pv_cell_release_all(mut state, elems)
+            return E_INVALIDARG
+        }
+    }
+    pv_cell_release_all(mut state, elems)
+    E_FAIL
+}
+
+priv fn dispatch_multi_values(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    match slot {
+        0u64 => {
+            if !p163_writable(a2, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a2, 0u64)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(iid) = read_guid_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(mval_qi_iid(mut state, id, iid, a2))
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else { return 0u64 }
+            mval_add_ref(mut state, id).to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else { return 0u64 }
+            mval_release(mut state, id).to_u64()
+        }
+        3u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            let .Some(o) = state.multi_values.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if o.retired {
+                state.multi_values.insert(id, move o)
+                return hr_ret(E_INVALIDARG)
+            }
+            o.key = pk
+            state.multi_values.insert(id, move o)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if !p163_writable(a1, 20u64) { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.multi_values.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if o.retired { return hr_ret(E_INVALIDARG) }
+            write_pkey(a1, o.key)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if !p163_writable(a1, 24u64) { return hr_ret(E_POINTER) }
+            pv_init(a1)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !mval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                mval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let hr = match mval_snapshot(mut state, id) {
+                .None => E_INVALIDARG
+                .Some((snap, _)) => {
+                    let pr = pack_pv_elements(mut state, snap)
+                    pv_cell_release_all(mut state, snap)
+                    match pr {
+                        .Err(e) => e
+                        .Ok(packed) => {
+                            if !p163_writable(a1, 24u64) {
+                                safe_pv_clear_bytes(mut state, packed)
+                                E_POINTER
+                            } else {
+                                pv_write_raw(a1, packed)
+                                S_OK
+                            }
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            mval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        6u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !mval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                mval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let hr = match extract_pv_elements(mut state, a1) {
+                .Err(e) => e
+                .Ok(elems) => {
+                    let (rhr, drop_ids) = match state.multi_values.remove(id) {
+                        .Some(o) => {
+                            if o.retired {
+                                state.multi_values.insert(id, move o)
+                                (E_INVALIDARG, move elems)
+                            } else {
+                                o.version = wrap_add_u64(o.version, 1u64)
+                                let old = std.mem.replace(mut o.items, move elems)
+                                state.multi_values.insert(id, move o)
+                                (S_OK, move old)
+                            }
+                        }
+                        .None => (E_INVALIDARG, move elems)
+                    }
+                    pv_cell_release_all(mut state, drop_ids)
+                    rhr
+                }
+            }
+            cb_leave(mut state)
+            mval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        7u64 => {
+            // HasValue(pv, pfHas)
+            if !p163_writable(a2, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a2, 0u32)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !mval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                mval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let hr = match safe_pv_copy_raw(mut state, a1) {
+                .Err(e) => e
+                .Ok(nraw) => {
+                    let needle = pv_cell_new(mut state, nraw)
+                    match mval_snapshot(mut state, id) {
+                        .None => {
+                            pv_cell_release(mut state, needle)
+                            E_INVALIDARG
+                        }
+                        .Some((snap, _)) => {
+                            let found = for i in 0u64..snap.len() {
+                                if cells_equal_ci(mut state, snap[i], needle) { break true }
+                            } else {
+                                false
+                            }
+                            pv_cell_release_all(mut state, snap)
+                            pv_cell_release(mut state, needle)
+                            if !p163_writable(a2, 4u64) {
+                                E_POINTER
+                            } else {
+                                guest_wr_u32(a2, if found { 1u32 } else { 0u32 })
+                                S_OK
+                            }
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            mval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        8u64 => {
+            // InsertValue(index, pv)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let idx = low_u32(a1).cast_signed()
+            if idx < 0i32 { return hr_ret(E_INVALIDARG) }
+            if !mval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                mval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let hr = match extract_pv_elements(mut state, a2) {
+                .Err(e) => e
+                .Ok(elems) => mval_merge_elements(mut state, id, .Some(idx.to_i64().cast_unsigned()), move elems)
+            }
+            cb_leave(mut state)
+            mval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        9u64 => {
+            // AppendValue(pv)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !mval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                mval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let hr = match extract_pv_elements(mut state, a1) {
+                .Err(e) => e
+                .Ok(elems) => mval_merge_elements(mut state, id, .None, move elems)
+            }
+            cb_leave(mut state)
+            mval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        10u64 => {
+            // DeleteValue(pv)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !mval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                mval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let hr = match safe_pv_copy_raw(mut state, a1) {
+                .Err(e) => e
+                .Ok(nraw) => {
+                    let needle = pv_cell_new(mut state, nraw)
+                    match mval_snapshot(mut state, id) {
+                        .None => {
+                            pv_cell_release(mut state, needle)
+                            E_INVALIDARG
+                        }
+                        .Some((snap, _)) => {
+                            let target: u32 = 0u32
+                            for i in 0u64..snap.len() {
+                                if cells_equal_ci(mut state, snap[i], needle) {
+                                    target = pv_cell_retain(mut state, snap[i])
+                                    break
+                                }
+                            }
+                            pv_cell_release_all(mut state, snap)
+                            pv_cell_release(mut state, needle)
+                            if target != 0u32 {
+                                let removed_cell: u32 = 0u32
+                                if state.multi_values.remove(id) is .Some(o) {
+                                    if !o.retired {
+                                        let kept: Vec<u32> = Vec.with_capacity(o.items.len())
+                                        let done = false
+                                        for i in 0u64..o.items.len() {
+                                            if !done && o.items[i] == target {
+                                                removed_cell = o.items[i]
+                                                done = true
+                                                o.version = wrap_add_u64(o.version, 1u64)
+                                            } else {
+                                                kept.push(o.items[i])
+                                            }
+                                        }
+                                        o.items = move kept
+                                    }
+                                    state.multi_values.insert(id, move o)
+                                }
+                                pv_cell_release(mut state, removed_cell)
+                                pv_cell_release(mut state, target)
+                            }
+                            S_OK
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            mval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        11u64 => {
+            // GetValueAt(index, pv)
+            if !p163_writable(a2, 24u64) { return hr_ret(E_POINTER) }
+            pv_init(a2)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let idx = low_u32(a1).cast_signed()
+            if idx < 0i32 { return hr_ret(E_INVALIDARG) }
+            if !mval_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) {
+                mval_unpin(mut state, id)
+                return hr_ret(E_FAIL)
+            }
+            let cell = match state.multi_values.get_view(id) {
+                .Some(o) => {
+                    let ui = idx.to_i64().cast_unsigned()
+                    if o.retired || ui >= o.items.len() { 0u32 } else { pv_cell_retain(mut state, o.items[ui]) }
+                }
+                .None => 0u32
+            }
+            let hr = if cell == 0u32 {
+                E_INVALIDARG
+            } else {
+                let raw = pv_cell_bytes(state, cell) ?? [0u8; 24]
+                let sc = match scratch_alloc(mut state, 24u64) {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        pv_cell_release(mut state, cell)
+                        cb_leave(mut state)
+                        mval_unpin(mut state, id)
+                        return hr_ret(e)
+                    }
+                }
+                pv_write_raw(sc, raw)
+                let cr = safe_pv_copy_raw(mut state, sc)
+                heap_free_raw(mut state, sc)
+                pv_cell_release(mut state, cell)
+                match cr {
+                    .Err(e) => e
+                    .Ok(copied) => {
+                        if !p163_writable(a2, 24u64) {
+                            safe_pv_clear_bytes(mut state, copied)
+                            E_POINTER
+                        } else {
+                            pv_write_raw(a2, copied)
+                            S_OK
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            mval_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        12u64 => {
+            if !p163_writable(a1, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTI_VALUES, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.multi_values.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if o.retired { return hr_ret(E_INVALIDARG) }
+            guest_wr_u32(a1, o.items.len().to_u32())
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn create_multiple_values_obj(
+    mut state: PropsysBState,
+    move items: Vec<u32>,
+    key: PropertyKey,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.live_multi_values >= MAX_LIVE_OBJECTS {
+        pv_cell_release_all(mut state, items)
+        return E_OUTOFMEMORY
+    }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_MULTI_VALUES, id, [VT_MVAL_BASE]) else {
+        pv_cell_release_all(mut state, items)
+        return E_OUTOFMEMORY
+    }
+    state.live_multi_values += 1u64
+    state.multi_values.insert(id, MultiValuesObj {
+        refs: 1u32
+        pins: 0u32
+        retired: false
+        base_va
+        version: 0u64
+        key
+        items: move items
+    })
+    let hr = mval_qi_iid(mut state, id, iid, ppv_va)
+    let _ = mval_release(mut state, id)
+    hr
+}
+
+priv fn create_value_object_for_key(
+    mut state: PropsysBState,
+    pv_va: u64,
+    key: PropertyKey,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let is_multi = false
+    let dr = PropsysBHost.ps_get_property_description(key, IID_IPROPERTY_DESCRIPTION)
+    if dr.hr >= 0i32 && p163_method_target(state, dr.ptr, 2u64).is_some() {
+        let fva = heap_alloc_zero(mut state, 4u64)
+        if fva != 0u64 {
+            let chr = p163_call_slot(mut state, dr.ptr, 8u64, PDTF_MULTIPLEVALUES.to_u64(), fva, 0u64, 0u64, 0u64)
+            if chr >= 0i32 && (guest_rd_u32(fva) & PDTF_MULTIPLEVALUES) != 0u32 {
+                is_multi = true
+            }
+            heap_free_raw(mut state, fva)
+        }
+        safe_release_raw(mut state, dr.ptr)
+    }
+    let out_sc = match scratch_alloc(mut state, 8u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let hr = if is_multi {
+        match extract_pv_elements(mut state, pv_va) {
+            .Ok(elems) => create_multiple_values_obj(mut state, move elems, key, iid, out_sc)
+            .Err(ehr) => ehr
+        }
+    } else {
+        create_property_value_obj(mut state, pv_va, key, iid, out_sc)
+    }
+    let out_raw = guest_rd_u64(out_sc) ?? 0u64
+    heap_free_raw(mut state, out_sc)
+    if hr < 0i32 { return hr }
+    if !p163_writable(ppv_va, 8u64) {
+        if out_raw != 0u64 { safe_release_raw(mut state, out_raw) }
+        return E_POINTER
+    }
+    guest_wr_u64(ppv_va, out_raw)
+    hr
+}

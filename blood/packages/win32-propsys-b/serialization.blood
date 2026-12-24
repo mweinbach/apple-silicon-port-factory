@@ -1,0 +1,863 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/serialization.rs and
+// serialization/array.rs. Microsoft [MS-OLEPS] §§2.14.3–2.15 TypedPropertyValue,
+// ArrayDimension, and ArrayHeader with CP_WINUNICODE. Cross-checked against
+// Wine 12.0-rc2 dlls/ole32/stg_prop.c and include/oaidl.idl (LGPL-2.1-or-later).
+// Copyright 1999 Francis Beaudet, Sylvain St-Germain, Thuy Nguyen,
+// 2002 Ove Kaaven, 2005 Juan Lang, 2005-2006 Mike McCormack.
+
+/// `StgSerializePropVariant`, `StgDeserializePropVariant`, and cross-slice
+/// `encode_property` / `decode_property` helpers for `[MS-OLEPS]` packets.
+namespace win32_propsys_b
+
+priv fn ser_checked_size(count: u64, stride: u64) -> Result<u64, i32> {
+    let .Some(n) = checked_mul64(count, stride) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    if n > U32_MAX_U64 { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    .Ok(n)
+}
+
+priv fn ser_width(t: u16) -> Result<u64, i32> {
+    match t {
+        VT_I1 | VT_UI1 => .Ok(1u64)
+        VT_I2 | VT_UI2 | VT_BOOL => .Ok(2u64)
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => .Ok(4u64)
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME => .Ok(8u64)
+        VT_CLSID => .Ok(16u64)
+        _ => .Err(DISP_E_BADVARTYPE)
+    }
+}
+
+priv fn ser_array_stride(t: u16) -> Result<u64, i32> {
+    match t {
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_BOOL | VT_I4 | VT_UI4 | VT_R4 | VT_R8
+        | VT_CY | VT_DATE | VT_ERROR | VT_INT | VT_UINT => ser_width(t)
+        VT_BSTR => .Ok(8u64)
+        VT_DECIMAL => .Ok(16u64)
+        VT_VARIANT => .Ok(24u64)
+        _ => .Err(DISP_E_BADVARTYPE)
+    }
+}
+
+priv fn ser_dimension(count: u64, elements: u32, lower: i32) -> Result<u64, i32> {
+    if elements > 0u32 {
+        let hi = lower.to_i64() + elements.to_u64().cast_signed() - 1i64
+        if hi > 0x7FFF_FFFFi64 { return .Err(HRESULT_INVALID_DATA) }
+    }
+    ser_checked_size(count, elements.to_u64())
+}
+
+priv fn ser_automation_type(vt: u16) -> bool {
+    vt != VT_VARIANT
+        && (vt & (VT_TYPEMASK ^ 0xFFFFu16)) != VT_VECTOR
+        && (vt & VT_TYPEMASK) != VT_CLSID
+        && validate_variant_type(vt) == S_OK
+}
+
+priv fn ser_check_type(vt: u16) -> Result<(), i32> {
+    if vt == VT_EMPTY || vt == VT_NULL || vt == VT_DECIMAL || vt == VT_INT || vt == VT_UINT
+        || vt == VT_BLOB || vt == VT_BLOB_OBJECT
+    {
+        return .Ok(())
+    }
+    if vt == VT_VARIANT || vt == VT_VOID { return .Err(DISP_E_BADVARTYPE) }
+    if (vt & (VT_TYPEMASK ^ 0xFFFFu16)) == VT_ARRAY {
+        return match ser_array_stride(vt & VT_TYPEMASK) {
+            .Ok(_) => .Ok(())
+            .Err(hr) => .Err(hr)
+        }
+    }
+    if (vt & ((VT_VECTOR | VT_TYPEMASK) ^ 0xFFFFu16)) != 0u16 { return .Err(DISP_E_BADVARTYPE) }
+    let t = vt & VT_TYPEMASK
+    if t == VT_INT || t == VT_UINT { return .Err(DISP_E_BADVARTYPE) }
+    if t == VT_LPWSTR || t == VT_BSTR || t == VT_LPSTR || t == VT_VARIANT || t == VT_CF {
+        return .Ok(())
+    }
+    if ((t >= 66u16 && t <= 69u16) || t == 73u16) && (vt & VT_VECTOR) == 0u16 {
+        return .Err(E_NOTIMPL)
+    }
+    match ser_width(t) {
+        .Ok(_) => .Ok(())
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn ser_check_fixed(t: u16, buf: [u8], start: u64, len: u64) -> Result<(), i32> {
+    if t == VT_DECIMAL {
+        let off: u64 = 0u64
+        while off + 16u64 <= len {
+            let p = start + off
+            if buf[p] != 0u8 || buf[p + 1u64] != 0u8 || buf[p + 2u64] > 28u8
+                || (buf[p + 3u64] != 0u8 && buf[p + 3u64] != 128u8)
+            {
+                return .Err(HRESULT_INVALID_DATA)
+            }
+            off += 16u64
+        }
+    } else if t == VT_BOOL {
+        let off: u64 = 0u64
+        while off + 2u64 <= len {
+            let b0 = buf[start + off]
+            let b1 = buf[start + off + 1u64]
+            if !((b0 == 0u8 && b1 == 0u8) || (b0 == 0xFFu8 && b1 == 0xFFu8)) {
+                return .Err(HRESULT_INVALID_DATA)
+            }
+            off += 2u64
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Packet encoder
+// ---------------------------------------------------------------------------
+
+priv fn pkt_put(mut pkt: std.bytes.Bytes, data: [u8]) -> Result<(), i32> {
+    if data.len() > U32_MAX_U64 - pkt.len() { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    pkt.push_bytes(data)
+    .Ok(())
+}
+
+priv fn pkt_dword(mut pkt: std.bytes.Bytes, n: u32) -> Result<(), i32> {
+    if 4u64 > U32_MAX_U64 - pkt.len() { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    pkt.push_u32_le(n)
+    .Ok(())
+}
+
+priv fn pkt_pad(mut pkt: std.bytes.Bytes, len: u64) -> Result<(), i32> {
+    let rem = (4u64 - (len % 4u64)) % 4u64
+    if rem == 0u64 { return .Ok(()) }
+    if rem > U32_MAX_U64 - pkt.len() { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    for _ in 0u64..rem { pkt.push_byte(0u8) }
+    .Ok(())
+}
+
+priv fn pkt_raw(mut pkt: std.bytes.Bytes, at_va: u64, len: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if len == 0u64 { return .Ok(()) }
+    if at_va == 0u64 { return .Err(E_INVALIDARG) }
+    if !readable_ptr(at_va, len) { return .Err(E_POINTER) }
+    if len > U32_MAX_U64 - pkt.len() { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let n = if rem > 4096u64 { 4096u64 } else { rem }
+        port_guest_mem.GuestMemSys.read_into(at_va + off, mut tmp, n)
+        for i in 0u64..n { pkt.push_byte(tmp[i]) }
+        off += n
+    }
+    .Ok(())
+}
+
+priv fn pkt_string(mut pkt: std.bytes.Bytes, t: u16, s_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if s_va == 0u64 { return pkt_dword(mut pkt, 0u32) }
+    if t == VT_BSTR {
+        let n = bstr_byte_len(s_va).to_u64()
+        if (n % 2u64) != 0u64 { return .Err(E_INVALIDARG) }
+        let units = n / 2u64
+        let .Ok(bytes) = ser_checked_size(units + 1u64, 2u64) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+        if pkt_dword(mut pkt, bytes.to_u32()) is .Err(hr) { return .Err(hr) }
+        if pkt_raw(mut pkt, s_va, bytes - 2u64) is .Err(hr) { return .Err(hr) }
+        if pkt_put(mut pkt, [0u8, 0u8]) is .Err(hr) { return .Err(hr) }
+        return pkt_pad(mut pkt, bytes)
+    }
+    if t == VT_LPSTR {
+        let raw_c = read_cstr_bytes(s_va)
+        let utf8 = match (try std.text.from_utf8_slice(raw_c)).ok() {
+            .Some(s) => move s
+            .None => return .Err(E_INVALIDARG)
+        }
+        let wide = win32_rt_base.utf8_to_utf16_units(utf8)
+        let .Ok(bytes) = ser_checked_size(wide.len() + 1u64, 2u64) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+        if pkt_dword(mut pkt, bytes.to_u32()) is .Err(hr) { return .Err(hr) }
+        let wb = units_to_le_bytes(wide)
+        if pkt_put(mut pkt, wb) is .Err(hr) { return .Err(hr) }
+        if pkt_put(mut pkt, [0u8, 0u8]) is .Err(hr) { return .Err(hr) }
+        return pkt_pad(mut pkt, bytes)
+    }
+    let units = read_wide_units_unbounded(s_va)
+    let .Ok(bytes) = ser_checked_size(units.len() + 1u64, 2u64) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+    if pkt_dword(mut pkt, (units.len() + 1u64).to_u32()) is .Err(hr) { return .Err(hr) }
+    if pkt_raw(mut pkt, s_va, bytes - 2u64) is .Err(hr) { return .Err(hr) }
+    if pkt_put(mut pkt, [0u8, 0u8]) is .Err(hr) { return .Err(hr) }
+    pkt_pad(mut pkt, bytes)
+}
+
+priv fn pkt_clipboard(mut pkt: std.bytes.Bytes, clip_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !readable_ptr(clip_va, 16u64) { return .Err(E_POINTER) }
+    let sz = guest_rd_u32(clip_va)
+    if sz < 4u32 { return .Err(E_INVALIDARG) }
+    let n = (sz - 4u32).to_u64()
+    if pkt_raw(mut pkt, clip_va, 8u64) is .Err(hr) { return .Err(hr) }
+    let payload = guest_rd_u64(clip_va + 8u64) ?? 0u64
+    if pkt_raw(mut pkt, payload, n) is .Err(hr) { return .Err(hr) }
+    pkt_pad(mut pkt, n)
+}
+
+priv fn pkt_array_items(
+    mut pkt: std.bytes.Bytes,
+    t: u16,
+    data_va: u64,
+    bytes: u64,
+    depth: u8,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if data_va == 0u64 { return .Err(E_INVALIDARG) }
+    if t == VT_BSTR {
+        let i: u64 = 0u64
+        while i < bytes {
+            let s = guest_rd_u64(data_va + i) ?? 0u64
+            if pkt_string(mut pkt, VT_BSTR, s) is .Err(hr) { return .Err(hr) }
+            i += 8u64
+        }
+        return .Ok(())
+    }
+    if t == VT_VARIANT {
+        let i: u64 = 0u64
+        while i < bytes {
+            if !readable_ptr(data_va + i, 24u64) { return .Err(E_POINTER) }
+            if !ser_automation_type(pv_vt(data_va + i)) { return .Err(DISP_E_BADVARTYPE) }
+            if pkt_value(mut pkt, data_va + i, depth + 1u8) is .Err(hr) { return .Err(hr) }
+            i += 24u64
+        }
+        return .Ok(())
+    }
+    let start = pkt.len()
+    if pkt_raw(mut pkt, data_va, bytes) is .Err(hr) { return .Err(hr) }
+    if ser_check_fixed(t, pkt.view_of(), start, bytes) is .Err(hr) { return .Err(hr) }
+    pkt_pad(mut pkt, bytes)
+}
+
+priv fn pkt_array(
+    mut pkt: std.bytes.Bytes,
+    t: u16,
+    psa: u64,
+    depth: u8,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let w = match ser_array_stride(t) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if psa == 0u64 || PropsysBHost.safe_array_get_elemsize(psa).to_u64() != w {
+        return .Err(E_INVALIDARG)
+    }
+    let actual = PropsysBHost.safe_array_get_vartype(psa)
+    if actual.hr == S_OK && t != actual.value { return .Err(E_INVALIDARG) }
+    let dims = PropsysBHost.safe_array_get_dim(psa).to_u64()
+    if dims < 1u64 || dims > MAX_DIMS { return .Err(E_INVALIDARG) }
+    if pkt_dword(mut pkt, t.to_u32()) is .Err(hr) { return .Err(hr) }
+    if pkt_dword(mut pkt, dims.to_u32()) is .Err(hr) { return .Err(hr) }
+    let count: u64 = 1u64
+    for i in 0u64..dims {
+        let bound = psa + 24u64 + 8u64 * i
+        if !readable_ptr(bound, 8u64) { return .Err(E_POINTER) }
+        let elems = guest_rd_u32(bound)
+        let lower_u = guest_rd_u32(bound + 4u64)
+        count = match ser_dimension(count, elems, lower_u.cast_signed()) {
+            .Ok(c) => c
+            .Err(hr) => return .Err(hr)
+        }
+        if pkt_dword(mut pkt, elems) is .Err(hr) { return .Err(hr) }
+        if pkt_dword(mut pkt, lower_u) is .Err(hr) { return .Err(hr) }
+    }
+    let bytes = match ser_checked_size(count, w) {
+        .Ok(b) => b
+        .Err(hr) => return .Err(hr)
+    }
+    if bytes == 0u64 { return .Ok(()) }
+    let acc = PropsysBHost.safe_array_access_data(psa)
+    if acc.hr < 0i32 { return .Err(acc.hr) }
+    let res = pkt_array_items(mut pkt, t, acc.ptr, bytes, depth)
+    let unlock = PropsysBHost.safe_array_unaccess_data(psa)
+    if res is .Err(hr) { return .Err(hr) }
+    if unlock < 0i32 { return .Err(unlock) }
+    .Ok(())
+}
+
+priv fn pkt_value(
+    mut pkt: std.bytes.Bytes,
+    pv_va: u64,
+    depth: u8,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if depth > MAX_NESTING || pv_va == 0u64 { return .Err(E_INVALIDARG) }
+    if !readable_ptr(pv_va, 24u64) { return .Err(E_POINTER) }
+    let vt = pv_vt(pv_va)
+    if ser_check_type(vt) is .Err(hr) { return .Err(hr) }
+    if pkt_dword(mut pkt, vt.to_u32()) is .Err(hr) { return .Err(hr) }
+    let value_va = pv_va + 8u64
+    if vt == VT_EMPTY || vt == VT_NULL { return .Ok(()) }
+    if vt == VT_DECIMAL {
+        let scale = guest_rd_u8(pv_va + 2u64)
+        let sign = guest_rd_u8(pv_va + 3u64)
+        if scale > 28u8 || (sign != 0u8 && sign != 128u8) { return .Err(E_INVALIDARG) }
+        if pkt_put(mut pkt, [0u8, 0u8]) is .Err(hr) { return .Err(hr) }
+        return pkt_raw(mut pkt, pv_va + 2u64, 14u64)
+    }
+    if vt == VT_BLOB || vt == VT_BLOB_OBJECT {
+        let len = guest_rd_u32(value_va)
+        if pkt_dword(mut pkt, len) is .Err(hr) { return .Err(hr) }
+        let data = guest_rd_u64(pv_va + 16u64) ?? 0u64
+        if pkt_raw(mut pkt, data, len.to_u64()) is .Err(hr) { return .Err(hr) }
+        return pkt_pad(mut pkt, len.to_u64())
+    }
+    let t = vt & VT_TYPEMASK
+    if (vt & VT_ARRAY) != 0u16 {
+        let psa = guest_rd_u64(value_va) ?? 0u64
+        return pkt_array(mut pkt, t, psa, depth)
+    }
+    let (count, data) = if (vt & VT_VECTOR) != 0u16 {
+        let len = guest_rd_u32(value_va)
+        if pkt_dword(mut pkt, len) is .Err(hr) { return .Err(hr) }
+        (len.to_u64(), guest_rd_u64(pv_va + 16u64) ?? 0u64)
+    } else if t == VT_CLSID || t == VT_CF {
+        (1u64, guest_rd_u64(value_va) ?? 0u64)
+    } else {
+        (1u64, value_va)
+    }
+    if count == 0u64 { return .Ok(()) }
+    if data == 0u64 { return .Err(E_INVALIDARG) }
+    if t == VT_CF {
+        if ser_checked_size(count, 16u64) is .Err(hr) { return .Err(hr) }
+        for i in 0u64..count {
+            if pkt_clipboard(mut pkt, data + i * 16u64) is .Err(hr) { return .Err(hr) }
+        }
+        return .Ok(())
+    }
+    if t == VT_LPWSTR || t == VT_BSTR || t == VT_LPSTR {
+        if ser_checked_size(count, 8u64) is .Err(hr) { return .Err(hr) }
+        for i in 0u64..count {
+            let s = guest_rd_u64(data + i * 8u64) ?? 0u64
+            if pkt_string(mut pkt, t, s) is .Err(hr) { return .Err(hr) }
+        }
+        return .Ok(())
+    }
+    if t == VT_VARIANT {
+        if ser_checked_size(count, 24u64) is .Err(hr) { return .Err(hr) }
+        for i in 0u64..count {
+            if pkt_value(mut pkt, data + i * 24u64, depth + 1u8) is .Err(hr) { return .Err(hr) }
+        }
+        return .Ok(())
+    }
+    let w = match ser_width(t) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let len = match ser_checked_size(count, w) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let start = pkt.len()
+    if pkt_raw(mut pkt, data, len) is .Err(hr) { return .Err(hr) }
+    if ser_check_fixed(t, pkt.view_of(), start, len) is .Err(hr) { return .Err(hr) }
+    pkt_pad(mut pkt, len)
+}
+
+/// Cross-slice helper encoding a Win64 `PROPVARIANT` into `[MS-OLEPS]` bytes.
+pub fn encode_property(value_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if value_va == 0u64 { return .Err(E_POINTER) }
+    let pkt = std.bytes.Bytes.new()
+    if pkt_value(mut pkt, value_va, 0u8) is .Err(hr) { return .Err(hr) }
+    .Ok(std.bytes.Bytes.into_vec(move pkt))
+}
+
+// ---------------------------------------------------------------------------
+// Packet decoder
+// ---------------------------------------------------------------------------
+
+priv struct PacketCursor {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn cur_rem(c: PacketCursor) -> u64 {
+    c.data.len() - c.pos
+}
+
+priv fn cur_take(mut c: PacketCursor, n: u64) -> Result<u64, i32> {
+    if n > cur_rem(c) { return .Err(HRESULT_INVALID_DATA) }
+    let start = c.pos
+    c.pos += n
+    .Ok(start)
+}
+
+priv fn cur_dword(mut c: PacketCursor) -> Result<u32, i32> {
+    let start = match cur_take(mut c, 4u64) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(std.bytes.load_u32_le(c.data, start))
+}
+
+priv fn cur_padded(mut c: PacketCursor, len: u64) -> Result<u64, i32> {
+    let start = match cur_take(mut c, len) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let pad = (4u64 - (len % 4u64)) % 4u64
+    if pad > 0u64 {
+        let pstart = match cur_take(mut c, pad) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        for i in 0u64..pad {
+            if c.data[pstart + i] != 0u8 { return .Err(HRESULT_INVALID_DATA) }
+        }
+    }
+    .Ok(start)
+}
+
+priv fn ser_alloc(mut state: PropsysBState, n: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if n == 0u64 { return .Ok(0u64) }
+    let p = task_alloc(mut state, n)
+    if p == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(p) }
+}
+
+priv fn ser_dup_slice(
+    mut state: PropsysBState,
+    data: [u8],
+    start: u64,
+    len: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let p = match ser_alloc(mut state, len) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if len > 0u64 {
+        let sub = data[start..start + len]
+        guest_write_bytes(p, sub)
+    }
+    .Ok(p)
+}
+
+priv fn cur_string(
+    mut state: PropsysBState,
+    mut c: PacketCursor,
+    t: u16,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let n = match cur_dword(mut c) {
+        .Ok(v) => v.to_u64()
+        .Err(hr) => return .Err(hr)
+    }
+    if n == 0u64 { return .Ok(0u64) }
+    let len = if t == VT_LPWSTR {
+        match ser_checked_size(n, 2u64) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        n
+    }
+    let start = match cur_padded(mut c, len) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    if (len % 2u64) != 0u64 || c.data[start + len - 2u64] != 0u8 || c.data[start + len - 1u64] != 0u8 {
+        return .Err(HRESULT_INVALID_DATA)
+    }
+    if t == VT_BSTR {
+        let sc = match scratch_alloc(mut state, len) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        let sub = c.data[start..start + len]
+        guest_write_bytes(sc, sub)
+        let s = PropsysBHost.sys_alloc_string_len(sc, (len / 2u64 - 1u64).to_u32())
+        heap_free_raw(mut state, sc)
+        if s == 0u64 { return .Err(E_OUTOFMEMORY) }
+        return .Ok(s)
+    }
+    if t == VT_LPSTR {
+        let sub = c.data[start..start + len]
+        let s = match (try win32_rt_base.utf16le_to_utf8(sub)).ok() {
+            .Some(v) => move v
+            .None => return .Err(HRESULT_INVALID_DATA)
+        }
+        let raw: [u8] = s
+        return ser_dup_slice(mut state, raw, 0u64, raw.len())
+    }
+    ser_dup_slice(mut state, c.data, start, len)
+}
+
+priv fn cur_array_items(
+    mut state: PropsysBState,
+    mut c: PacketCursor,
+    t: u16,
+    data_va: u64,
+    bytes: u64,
+    depth: u8,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if bytes == 0u64 { return .Ok(()) }
+    if data_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    if t == VT_BSTR {
+        let i: u64 = 0u64
+        while i < bytes {
+            let s = match cur_string(mut state, mut c, VT_BSTR) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            guest_wr_u64(data_va + i, s)
+            i += 8u64
+        }
+        return .Ok(())
+    }
+    if t == VT_VARIANT {
+        let sc = match scratch_alloc(mut state, 24u64) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        let res: Result<(), i32> = .Ok(())
+        let i: u64 = 0u64
+        while i < bytes {
+            pv_init(sc)
+            if cur_value(mut state, mut c, sc, depth + 1u8) is .Err(hr) {
+                let _ = host_pv_clear(mut state, sc)
+                res = .Err(hr)
+                break
+            }
+            if !ser_automation_type(pv_vt(sc)) {
+                let _ = host_pv_clear(mut state, sc)
+                res = .Err(HRESULT_INVALID_DATA)
+                break
+            }
+            guest_copy(data_va + i, sc, 24u64)
+            pv_init(sc)
+            i += 24u64
+        }
+        heap_free_raw(mut state, sc)
+        return res
+    }
+    let start = match cur_padded(mut c, bytes) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    if ser_check_fixed(t, c.data, start, bytes) is .Err(hr) { return .Err(hr) }
+    let sub = c.data[start..start + bytes]
+    guest_write_bytes(data_va, sub)
+    .Ok(())
+}
+
+priv fn cur_array(
+    mut state: PropsysBState,
+    mut c: PacketCursor,
+    t: u16,
+    out_va: u64,
+    depth: u8,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let elem_vt = match cur_dword(mut c) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if elem_vt != t.to_u32() { return .Err(HRESULT_INVALID_DATA) }
+    let dims = match cur_dword(mut c) {
+        .Ok(v) => v.to_u64()
+        .Err(hr) => return .Err(hr)
+    }
+    if dims < 1u64 || dims > MAX_DIMS { return .Err(HRESULT_INVALID_DATA) }
+    let bounds: [u32; 62] = [0u32; 62]
+    let count: u64 = 1u64
+    for i in 0u64..dims {
+        let elems = match cur_dword(mut c) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let lower = match cur_dword(mut c) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        count = match ser_dimension(count, elems, lower.cast_signed()) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let rev = dims - 1u64 - i
+        bounds[rev * 2u64] = elems
+        bounds[rev * 2u64 + 1u64] = lower
+    }
+    let w = match ser_array_stride(t) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let bytes = match ser_checked_size(count, w) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let minimum = if t == VT_VARIANT || t == VT_BSTR {
+        match ser_checked_size(count, 4u64) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        bytes
+    }
+    if minimum > cur_rem(c) { return .Err(HRESULT_INVALID_DATA) }
+    let bva = match scratch_alloc(mut state, dims * 8u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    for i in 0u64..dims {
+        guest_wr_u32(bva + i * 8u64, bounds[i * 2u64])
+        guest_wr_u32(bva + i * 8u64 + 4u64, bounds[i * 2u64 + 1u64])
+    }
+    let psa = PropsysBHost.safe_array_create(t, dims.to_u32(), bva)
+    heap_free_raw(mut state, bva)
+    let data = match safe_array_begin(psa) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let fill_hr = match cur_array_items(mut state, mut c, t, data, bytes, depth) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+    let hr = safe_array_finish(psa, t, out_va, fill_hr)
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+priv fn cur_value(
+    mut state: PropsysBState,
+    mut c: PacketCursor,
+    out_va: u64,
+    depth: u8,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if depth > MAX_NESTING { return .Err(HRESULT_INVALID_DATA) }
+    let vt_u32 = match cur_dword(mut c) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if vt_u32 > 0xFFFFu32 { return .Err(HRESULT_INVALID_DATA) }
+    let vt = vt_u32.to_u16()
+    if ser_check_type(vt) is .Err(hr) { return .Err(hr) }
+    pv_init(out_va)
+    pv_set_vt(out_va, vt)
+    let value_va = out_va + 8u64
+    let ptr_va = out_va + 16u64
+    if vt == VT_EMPTY || vt == VT_NULL { return .Ok(()) }
+    if vt == VT_DECIMAL {
+        let start = match cur_take(mut c, 16u64) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        if c.data[start] != 0u8 || c.data[start + 1u64] != 0u8 || c.data[start + 2u64] > 28u8
+            || (c.data[start + 3u64] != 0u8 && c.data[start + 3u64] != 128u8)
+        {
+            return .Err(HRESULT_INVALID_DATA)
+        }
+        let sub = c.data[start + 2u64..start + 16u64]
+        guest_write_bytes(out_va + 2u64, sub)
+        return .Ok(())
+    }
+    if vt == VT_BLOB || vt == VT_BLOB_OBJECT {
+        let n = match cur_dword(mut c) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let start = match cur_padded(mut c, n.to_u64()) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        let dup = match ser_dup_slice(mut state, c.data, start, n.to_u64()) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        guest_wr_u64(ptr_va, dup)
+        guest_wr_u32(value_va, n)
+        return .Ok(())
+    }
+    if vt == VT_CLSID {
+        let start = match cur_take(mut c, 16u64) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        let dup = match ser_dup_slice(mut state, c.data, start, 16u64) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        guest_wr_u64(value_va, dup)
+        return .Ok(())
+    }
+    let t = vt & VT_TYPEMASK
+    if (vt & VT_ARRAY) != 0u16 {
+        return cur_array(mut state, mut c, t, out_va, depth)
+    }
+    let is_vec = (vt & VT_VECTOR) != 0u16
+    let count: u64 = if is_vec {
+        match cur_dword(mut c) {
+            .Ok(v) => v.to_u64()
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        1u64
+    }
+    if t == VT_CF {
+        if count > cur_rem(c) / 8u64 { return .Err(HRESULT_INVALID_DATA) }
+        let bytes = match ser_checked_size(count, 16u64) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let clips = match ser_alloc(mut state, bytes) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        if bytes != 0u64 { guest_zero(clips, bytes) }
+        if is_vec { guest_wr_u64(ptr_va, clips) } else { guest_wr_u64(value_va, clips) }
+        for i in 0u64..count {
+            let n = match cur_dword(mut c) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            if n < 4u32 { return .Err(HRESULT_INVALID_DATA) }
+            let plen = (n - 4u32).to_u64()
+            let fmt = match cur_dword(mut c) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            let pstart = match cur_padded(mut c, plen) {
+                .Ok(s) => s
+                .Err(hr) => return .Err(hr)
+            }
+            let payload = match ser_dup_slice(mut state, c.data, pstart, plen) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            let clip = clips + i * 16u64
+            guest_wr_u32(clip, n)
+            guest_wr_u32(clip + 4u64, fmt)
+            guest_wr_u64(clip + 8u64, payload)
+            if is_vec { guest_wr_u32(value_va, (i + 1u64).to_u32()) }
+        }
+        return .Ok(())
+    }
+    if t == VT_LPWSTR || t == VT_LPSTR || t == VT_BSTR || t == VT_VARIANT {
+        if count > cur_rem(c) / 4u64 { return .Err(HRESULT_INVALID_DATA) }
+        let stride: u64 = if t == VT_VARIANT { 24u64 } else { 8u64 }
+        let data = if is_vec {
+            let bytes = match ser_checked_size(count, stride) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            let d = match ser_alloc(mut state, bytes) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            guest_wr_u64(ptr_va, d)
+            d
+        } else {
+            value_va
+        }
+        for i in 0u64..count {
+            let dst = data + i * stride
+            if t == VT_VARIANT {
+                if cur_value(mut state, mut c, dst, depth + 1u8) is .Err(hr) {
+                    let _ = host_pv_clear(mut state, dst)
+                    return .Err(hr)
+                }
+            } else {
+                let s = match cur_string(mut state, mut c, t) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Err(hr)
+                }
+                guest_wr_u64(dst, s)
+            }
+            if is_vec { guest_wr_u32(value_va, (i + 1u64).to_u32()) }
+        }
+        return .Ok(())
+    }
+    let w = match ser_width(t) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let bytes = match ser_checked_size(count, w) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let start = match cur_padded(mut c, bytes) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    if ser_check_fixed(t, c.data, start, bytes) is .Err(hr) { return .Err(hr) }
+    if is_vec {
+        let dup = match ser_dup_slice(mut state, c.data, start, bytes) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        guest_wr_u64(ptr_va, dup)
+        guest_wr_u32(value_va, count.to_u32())
+    } else if bytes > 0u64 {
+        let sub = c.data[start..start + bytes]
+        guest_write_bytes(value_va, sub)
+    }
+    .Ok(())
+}
+
+/// Cross-slice helper decoding `[MS-OLEPS]` bytes into a Win64 `PROPVARIANT`,
+/// returning the number of bytes consumed on success.
+pub fn decode_property(
+    mut state: PropsysBState,
+    bytes: [u8],
+    out_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 { return .Err(E_POINTER) }
+    let copy: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() { copy.push(bytes[i]) }
+    let cursor = PacketCursor { data: move copy, pos: 0u64 }
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let res = cur_value(mut state, mut cursor, sc, 0u8)
+    let consumed = cursor.pos
+    match res {
+        .Ok(()) => {
+            guest_copy(out_va, sc, 24u64)
+            pv_init(sc)
+            heap_free_raw(mut state, sc)
+            .Ok(consumed)
+        }
+        .Err(hr) => {
+            let _ = host_pv_clear(mut state, sc)
+            heap_free_raw(mut state, sc)
+            .Err(hr)
+        }
+    }
+}
+
+/// `HRESULT StgSerializePropVariant(const PROPVARIANT *ppropvar, SERIALIZEDPROPERTYVALUE **ppProp, ULONG *pcb)`
+pub fn stg_serialize_prop_variant(
+    mut state: PropsysBState,
+    value_va: u64,
+    out_va: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 || count_va == 0u64 { return E_POINTER }
+    if !writable_ptr(out_va, 8u64) || !writable_ptr(count_va, 4u64) { return E_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    guest_wr_u32(count_va, 0u32)
+    let bytes = match encode_property(value_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    match ser_dup_slice(mut state, bytes, 0u64, bytes.len()) {
+        .Ok(p) => {
+            guest_wr_u64(out_va, p)
+            guest_wr_u32(count_va, bytes.len().to_u32())
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `HRESULT StgDeserializePropVariant(const SERIALIZEDPROPERTYVALUE *pprop, ULONG cbMax, PROPVARIANT *ppropvar)`
+pub fn stg_deserialize_prop_variant(
+    mut state: PropsysBState,
+    bytes_va: u64,
+    capacity: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 || !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    if bytes_va == 0u64 { return E_POINTER }
+    let cap = capacity.to_u64()
+    if cap > 0u64 && !readable_ptr(bytes_va, cap) { return E_POINTER }
+    if cap > MAX_BLOB_LEN { return E_OUTOFMEMORY }
+    let data = guest_read_bytes(bytes_va, cap)
+    match decode_property(mut state, data, out_va) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}

@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/{adapter,multiplex,props163,
+// proxy,structured}.rs (Wine 12.0-rc2 LGPL-2.1-or-later; see per-module
+// upstream copyright notices).
+
+/// Owned `PropsysBState` container, sealed `PROT_READ` synthetic COM vtable
+/// page, object-face directory, refcounted `PROPVARIANT` cell pool, and
+/// idempotent `.destroy()` / `.destroy_with_host()` lifecycle for `win32_propsys_b`.
+///
+/// Zero process globals, zero new `port_guest_mem` TLS or global slots, and
+/// zero `*_TAG: u64` top-byte constants. Every guest-visible COM interface
+/// pointer maps through `PropsysBState.objects` by exact guest VA.
+namespace win32_propsys_b
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+    face: u32
+}
+
+/// Refcounted 24-byte owned `PROPVARIANT` cell replacing `Arc<OwnedPropVariant>`
+/// and `Arc<SafePropVariant>` across reentrant guest COM callbacks.
+@derive(Copy, Eq, Show)
+priv struct PvCell {
+    refs: u32
+    raw: [u8; 24]
+}
+
+/// Owned, global-free state backing all 95 `propsys.dll` exports and synthetic
+/// COM objects in `win32_propsys_b`. Call `.destroy()` (or `.destroy_with_host()`)
+/// when finished; both are idempotent.
+pub struct PropsysBState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv proxy_factory_va: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv next_id: u32
+    priv call_depth: u32
+    priv cb_depth: u32
+    priv objects: Map<u64, ComFace>
+    priv local_allocs: Set<u64>
+    priv pv_cells: Map<u32, PvCell>
+    // COM object stores (keyed by dense non-zero `u32` ID).
+    priv from_sets: Map<u32, FromSetsObj>
+    priv adapter_models: Map<u32, AdapterModelObj>
+    priv adapter_sections: Map<u32, AdapterSectionObj>
+    priv adapters: Map<u32, AdapterObj>
+    priv adapter_views: Map<u32, AdapterViewObj>
+    priv adapter_enum_data: Map<u32, AdapterEnumData>
+    priv adapter_enums: Map<u32, AdapterEnumObj>
+    priv multiplexes: Map<u32, MultiplexObj>
+    priv prop_values: Map<u32, PropValueObj>
+    priv multi_values: Map<u32, MultiValuesObj>
+    priv prop_providers: Map<u32, PropProviderObj>
+    priv agg_providers: Map<u32, AggProviderObj>
+    priv desc_lists: Map<u32, DescListObj>
+    priv live_prop_values: u64
+    priv live_multi_values: u64
+    priv live_prop_providers: u64
+    priv live_agg_providers: u64
+    priv live_desc_lists: u64
+    priv destroyed: bool
+}
+
+/// Construct a `PropsysBState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn PropsysBState.new() -> PropsysBState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    PropsysBState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `PropsysBState` whose sealed COM vtables embed dispatch tokens
+/// rooted at `(dispatch_base, dispatch_stride)`.
+pub fn PropsysBState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> PropsysBState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 {
+        fail .NullDispatchBase
+    }
+    if dispatch_stride == 0u64 {
+        fail .ZeroDispatchStride
+    }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for i in 0u64..VTABLE_SLOT_COUNT {
+            let token = dispatch_base + (VTABLE_BASE_INDEX + i) * dispatch_stride
+            port_guest_mem.wr_u64(page_va + i * 8u64, token)?
+        }
+        // NULL-terminated ProxyFileInfo* list for GetProxyDllInfo / NdrDllGetClassObject.
+        port_guest_mem.wr_u64(page_va + STATIC_OFF_PROXY_FILES, 0u64)?
+        let clsid_bytes = PROXY_CLSID.to_le_bytes()
+        for i in 0u64..16u64 {
+            port_guest_mem.wr_u8(page_va + STATIC_OFF_PROXY_CLSID + i, clsid_bytes[i])?
+        }
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    // Mutable 32-byte CStdPSFactoryBuffer storage lives on the RW GuestHeap (strict W^X).
+    let proxy_factory_va = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 32u64)).ok() ?? 0u64
+    if proxy_factory_va == 0u64 {
+        let _ = (try heap.destroy()).is_ok()
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Heap(.OutOfMemory)
+    }
+
+    PropsysBState {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        proxy_factory_va
+        heap: move heap
+        next_id: 1u32
+        call_depth: 0u32
+        cb_depth: 0u32
+        objects: Map.new()
+        local_allocs: Set.new()
+        pv_cells: Map.new()
+        from_sets: Map.new()
+        adapter_models: Map.new()
+        adapter_sections: Map.new()
+        adapters: Map.new()
+        adapter_views: Map.new()
+        adapter_enum_data: Map.new()
+        adapter_enums: Map.new()
+        multiplexes: Map.new()
+        prop_values: Map.new()
+        multi_values: Map.new()
+        prop_providers: Map.new()
+        agg_providers: Map.new()
+        desc_lists: Map.new()
+        live_prop_values: 0u64
+        live_multi_values: 0u64
+        live_prop_providers: 0u64
+        live_agg_providers: 0u64
+        live_desc_lists: 0u64
+        destroyed: false
+    }
+}
+
+/// Return `true` after `destroy()` or `destroy_with_host()` has run.
+pub fn PropsysBState.is_destroyed(state: PropsysBState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently registered guest-visible COM interface face VAs.
+pub fn PropsysBState.live_face_count(state: PropsysBState) -> u64 {
+    state.objects.len()
+}
+
+/// Return the number of currently live refcounted `PROPVARIANT` cells.
+pub fn PropsysBState.live_pv_cell_count(state: PropsysBState) -> u64 {
+    state.pv_cells.len()
+}
+
+/// Free a pointer if it came from the local `PropsysBState.heap` fallback used
+/// when `PropsysBHost.task_alloc` returned `.None`. Wire from `CoTaskMemFree`
+/// if fallback allocations can escape. Returns `true` if owned and freed.
+pub fn try_free_alloc(mut state: PropsysBState, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 { return false }
+    if state.local_allocs.remove(ptr) {
+        heap_free_raw(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Release all held external COM pointers and owned `PROPVARIANT` cells using
+/// `PropsysBHost`, then unmap the sealed static vtable page and destroy the
+/// owned `GuestHeap`. Idempotent.
+pub fn PropsysBState.destroy_with_host(
+    mut state: PropsysBState,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.destroyed { return }
+    let release_ptrs: Vec<u64> = []
+    let pv_raws: Vec<[u8; 24]> = []
+
+    for v in state.pv_cells.values_view() {
+        pv_raws.push(v.raw)
+    }
+    state.pv_cells.clear()
+
+    for m in state.adapter_models.values_view() {
+        if m.source_va != 0u64 { release_ptrs.push(m.source_va) }
+    }
+    for fs in state.from_sets.values_view() {
+        if fs.source_va != 0u64 { release_ptrs.push(fs.source_va) }
+    }
+    for mx in state.multiplexes.values_view() {
+        if mx.factory_va != 0u64 { release_ptrs.push(mx.factory_va) }
+        for i in 0u64..mx.sources.len() {
+            if mx.sources[i].store_va != 0u64 { release_ptrs.push(mx.sources[i].store_va) }
+        }
+    }
+    for pp in state.prop_providers.values_view() {
+        if pp.delegate_va != 0u64 { release_ptrs.push(pp.delegate_va) }
+        if pp.cache_va != 0u64 { release_ptrs.push(pp.cache_va) }
+        if pp.ftm_va != 0u64 { release_ptrs.push(pp.ftm_va) }
+    }
+    for agg in state.agg_providers.values_view() {
+        for i in 0u64..agg.stores.len() {
+            if agg.stores[i] != 0u64 { release_ptrs.push(agg.stores[i]) }
+        }
+        if agg.ftm_va != 0u64 { release_ptrs.push(agg.ftm_va) }
+    }
+    for pdl in state.desc_lists.values_view() {
+        for i in 0u64..pdl.items.len() {
+            if pdl.items[i] != 0u64 { release_ptrs.push(pdl.items[i]) }
+        }
+    }
+
+    // Mark tables empty before invoking external release callbacks so no callback can re-enter.
+    state.objects.clear()
+    state.from_sets.clear()
+    state.adapter_models.clear()
+    state.adapter_sections.clear()
+    state.adapters.clear()
+    state.adapter_views.clear()
+    state.adapter_enum_data.clear()
+    state.adapter_enums.clear()
+    state.multiplexes.clear()
+    state.prop_values.clear()
+    state.multi_values.clear()
+    state.prop_providers.clear()
+    state.agg_providers.clear()
+    state.desc_lists.clear()
+    state.live_prop_values = 0u64
+    state.live_multi_values = 0u64
+    state.live_prop_providers = 0u64
+    state.live_agg_providers = 0u64
+    state.live_desc_lists = 0u64
+
+    for i in 0u64..pv_raws.len() {
+        safe_pv_clear_bytes(mut state, pv_raws[i])
+    }
+    for i in 0u64..release_ptrs.len() {
+        safe_release_raw(mut state, release_ptrs[i])
+    }
+    state.destroy()
+}
+
+/// Unmap the sealed static vtable page and owned `GuestHeap`, clearing all
+/// tracked COM objects and tables without invoking external callbacks. Idempotent.
+pub fn PropsysBState.destroy(mut state: PropsysBState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.objects.clear()
+    state.local_allocs.clear()
+    state.pv_cells.clear()
+    state.from_sets.clear()
+    state.adapter_models.clear()
+    state.adapter_sections.clear()
+    state.adapters.clear()
+    state.adapter_views.clear()
+    state.adapter_enum_data.clear()
+    state.adapter_enums.clear()
+    state.multiplexes.clear()
+    state.prop_values.clear()
+    state.multi_values.clear()
+    state.prop_providers.clear()
+    state.agg_providers.clear()
+    state.desc_lists.clear()
+    state.live_prop_values = 0u64
+    state.live_multi_values = 0u64
+    state.live_prop_providers = 0u64
+    state.live_agg_providers = 0u64
+    state.live_desc_lists = 0u64
+    state.proxy_factory_va = 0u64
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+priv fn alloc_id(mut state: PropsysBState) -> u32 {
+    let id = state.next_id
+    state.next_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn vtbl_va(state: PropsysBState, base: u64) -> u64 {
+    state.static_page_va + base * 8u64
+}
+
+priv fn proxy_files_va(state: PropsysBState) -> u64 {
+    state.static_page_va + STATIC_OFF_PROXY_FILES
+}
+
+priv fn proxy_clsid_va(state: PropsysBState) -> u64 {
+    state.static_page_va + STATIC_OFF_PROXY_CLSID
+}
+
+priv fn heap_alloc_zero(mut state: PropsysBState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz)).ok() ?? 0u64
+}
+
+priv fn heap_free_raw(mut state: PropsysBState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if !state.destroyed && ptr != 0u64 {
+        let _ = (try state.heap.free(ptr)).is_ok()
+    }
+}
+
+priv fn alloc_com_faces(
+    mut state: PropsysBState,
+    kind: u32,
+    id: u32,
+    vtbl_bases: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = vtbl_bases.len()
+    if n == 0u64 { return .None }
+    let base_va = heap_alloc_zero(mut state, n * 8u64)
+    if base_va == 0u64 { return .None }
+    for i in 0u64..n {
+        let face_va = base_va + i * 8u64
+        port_guest_mem.GuestMemSys.wr_u64(face_va, vtbl_va(state, vtbl_bases[i]))
+        state.objects.insert(face_va, ComFace { kind, id, face: i.to_u32() })
+    }
+    .Some(base_va)
+}
+
+priv fn detach_com_faces(mut state: PropsysBState, base_va: u64, face_count: u64) {
+    if base_va == 0u64 { return }
+    for i in 0u64..face_count {
+        let _ = state.objects.remove(base_va + i * 8u64)
+    }
+}
+
+priv fn free_com_faces(
+    mut state: PropsysBState,
+    base_va: u64,
+    face_count: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return }
+    detach_com_faces(mut state, base_va, face_count)
+    heap_free_raw(mut state, base_va)
+}
+
+priv fn lookup_face(state: PropsysBState, this_va: u64, kind: u32) -> Option<ComFace> {
+    if this_va == 0u64 { return .None }
+    let .Some(f) = state.objects.lookup(this_va) else { return .None }
+    if f.kind != kind { return .None }
+    .Some(f)
+}
+
+priv fn lookup_face_exact(state: PropsysBState, this_va: u64, kind: u32, face: u32) -> Option<u32> {
+    let .Some(f) = lookup_face(state, this_va, kind) else { return .None }
+    if f.face != face { return .None }
+    .Some(f.id)
+}
+
+priv fn owns_iface_range(base_va: u64, face_count: u64, ptr_va: u64) -> bool {
+    if base_va == 0u64 || ptr_va < base_va { return false }
+    let delta = ptr_va - base_va
+    (delta % 8u64) == 0u64 && (delta / 8u64) < face_count
+}
+
+// ---------------------------------------------------------------------------
+// Refcounted `PROPVARIANT` cell pool
+// ---------------------------------------------------------------------------
+
+priv fn pv_cell_new(mut state: PropsysBState, raw: [u8; 24]) -> u32 {
+    let id = alloc_id(mut state)
+    state.pv_cells.insert(id, PvCell { refs: 1u32, raw })
+    id
+}
+
+priv fn pv_cell_retain(mut state: PropsysBState, id: u32) -> u32 {
+    if id == 0u32 { return 0u32 }
+    let .Some(c) = state.pv_cells.lookup(id) else { return 0u32 }
+    let next = if c.refs == 0xFFFF_FFFFu32 { 0xFFFF_FFFFu32 } else { c.refs + 1u32 }
+    state.pv_cells.insert(id, PvCell { refs: next, raw: c.raw })
+    id
+}
+
+priv fn pv_cell_retain_all(mut state: PropsysBState, ids: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        out.push(pv_cell_retain(mut state, ids[i]))
+    }
+    out
+}
+
+priv fn pv_cell_bytes(state: PropsysBState, id: u32) -> Option<[u8; 24]> {
+    let .Some(c) = state.pv_cells.lookup(id) else { return .None }
+    .Some(c.raw)
+}
+
+priv fn pv_cell_release(
+    mut state: PropsysBState,
+    id: u32,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if id == 0u32 { return }
+    let .Some(c) = state.pv_cells.remove(id) else { return }
+    if c.refs > 1u32 {
+        state.pv_cells.insert(id, PvCell { refs: c.refs - 1u32, raw: c.raw })
+        return
+    }
+    safe_pv_clear_bytes(mut state, c.raw)
+}
+
+priv fn pv_cell_release_all(
+    mut state: PropsysBState,
+    ids: [u32],
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    for i in 0u64..ids.len() {
+        pv_cell_release(mut state, ids[i])
+    }
+}

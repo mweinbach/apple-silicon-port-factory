@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys.rs (EXTRA_EXPORTS / ORDINALS)
+// and Wine 12.0-rc2 dlls/propsys/propsys.spec (LGPL-2.1-or-later).
+// Copyright 2008 James Hawkins for CodeWeavers, 2009 Maarten Lankhorst,
+// 2012 Vincent Povirk for CodeWeavers, 2026 Alistair Leslie-Hughes.
+
+/// Export table registration and Win64 ABI dispatch for all `95` `propsys.dll`
+/// exports (`92` ASCII-sorted named + `3` ordinal-only `#400`, `#415`, `#416`;
+/// `4` fixed ordinals total incl. `GetProxyDllInfo@3`) and `205` synthetic COM
+/// vtable slots in `win32_propsys_b` (Wave W4 slot `0x5E`).
+///
+/// Split authoritatively per board `#765` (`sha256_12 = 1e22dd5419ea`).
+/// Every `match` has `<= 60` arms. All exports and vtable slots use integer or
+/// pointer arguments and returns only (max 6 args; zero XMM).
+namespace win32_propsys_b
+
+/// Canonical ASCII-sorted named `propsys.dll` exports (`0..NAMED_EXPORT_COUNT`).
+pub const EXPORT_NAMES: [str; 92] = [
+    "GetProxyDllInfo",
+    "InitPropVariantFromBooleanVector",
+    "InitPropVariantFromDoubleVector",
+    "InitPropVariantFromFileTimeVector",
+    "InitPropVariantFromInt16Vector",
+    "InitPropVariantFromInt32Vector",
+    "InitPropVariantFromInt64Vector",
+    "InitPropVariantFromPropVariantVectorElem",
+    "InitPropVariantFromStringAsVector",
+    "InitPropVariantFromUInt16Vector",
+    "InitPropVariantFromUInt32Vector",
+    "InitPropVariantFromUInt64Vector",
+    "InitPropVariantVectorFromPropVariant",
+    "InitVariantFromBooleanArray",
+    "InitVariantFromDoubleArray",
+    "InitVariantFromFileTimeArray",
+    "InitVariantFromInt16Array",
+    "InitVariantFromInt32Array",
+    "InitVariantFromInt64Array",
+    "InitVariantFromStringArray",
+    "InitVariantFromUInt16Array",
+    "InitVariantFromUInt32Array",
+    "InitVariantFromUInt64Array",
+    "InitVariantFromVariantArrayElem",
+    "PSCreateAdapterFromPropertyStore",
+    "PSCreateDelayedMultiplexPropertyStore",
+    "PSCreateMultiplexPropertyStore",
+    "PSCreatePropertyStoreFromPropertySetStorage",
+    "PropVariantGetBooleanElem",
+    "PropVariantGetDoubleElem",
+    "PropVariantGetElementCount",
+    "PropVariantGetFileTimeElem",
+    "PropVariantGetInt16Elem",
+    "PropVariantGetInt32Elem",
+    "PropVariantGetInt64Elem",
+    "PropVariantGetStringElem",
+    "PropVariantGetUInt16Elem",
+    "PropVariantGetUInt32Elem",
+    "PropVariantGetUInt64Elem",
+    "PropVariantToBooleanVector",
+    "PropVariantToBooleanVectorAlloc",
+    "PropVariantToDoubleVector",
+    "PropVariantToDoubleVectorAlloc",
+    "PropVariantToFileTimeVector",
+    "PropVariantToFileTimeVectorAlloc",
+    "PropVariantToInt16Vector",
+    "PropVariantToInt16VectorAlloc",
+    "PropVariantToInt32Vector",
+    "PropVariantToInt32VectorAlloc",
+    "PropVariantToInt64Vector",
+    "PropVariantToInt64VectorAlloc",
+    "PropVariantToStringVector",
+    "PropVariantToStringVectorAlloc",
+    "PropVariantToUInt16Vector",
+    "PropVariantToUInt16VectorAlloc",
+    "PropVariantToUInt32Vector",
+    "PropVariantToUInt32VectorAlloc",
+    "PropVariantToUInt64Vector",
+    "PropVariantToUInt64VectorAlloc",
+    "PropVariantToVariant",
+    "StgDeserializePropVariant",
+    "StgSerializePropVariant",
+    "VariantGetBooleanElem",
+    "VariantGetDoubleElem",
+    "VariantGetElementCount",
+    "VariantGetInt16Elem",
+    "VariantGetInt32Elem",
+    "VariantGetInt64Elem",
+    "VariantGetStringElem",
+    "VariantGetUInt16Elem",
+    "VariantGetUInt32Elem",
+    "VariantGetUInt64Elem",
+    "VariantToBooleanArray",
+    "VariantToBooleanArrayAlloc",
+    "VariantToBuffer",
+    "VariantToDoubleArray",
+    "VariantToDoubleArrayAlloc",
+    "VariantToInt16Array",
+    "VariantToInt16ArrayAlloc",
+    "VariantToInt32Array",
+    "VariantToInt32ArrayAlloc",
+    "VariantToInt64Array",
+    "VariantToInt64ArrayAlloc",
+    "VariantToPropVariant",
+    "VariantToStringArray",
+    "VariantToStringArrayAlloc",
+    "VariantToUInt16Array",
+    "VariantToUInt16ArrayAlloc",
+    "VariantToUInt32Array",
+    "VariantToUInt32ArrayAlloc",
+    "VariantToUInt64Array",
+    "VariantToUInt64ArrayAlloc",
+]
+
+/// Return the exact `propsys.dll` export name for slot ID `0..EXPORT_COUNT`.
+/// Returns `.None` for the 3 ordinal-only exports (`92..95`: `#400`, `#415`, `#416`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= NAMED_EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up a slot ID (`0..NAMED_EXPORT_COUNT`) by exact case-sensitive name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for slot ID `0..EXPORT_COUNT` (from `wine-12`
+/// `propsys.spec` and `propsys.rs::ORDINALS`).
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    match id {
+        ID_GET_PROXY_DLL_INFO => .Some(3u16)
+        ID_ORDINAL_400 => .Some(400u16)
+        ID_ORDINAL_415 => .Some(415u16)
+        ID_ORDINAL_416 => .Some(416u16)
+        _ => .None
+    }
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: PropsysBState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for slot ID `0..EXPORT_COUNT`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export slot ID from synthetic VA `va` at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a primary export slot ID from default-band synthetic VA `va`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from `va` at `(base, stride)`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from default-band `va`.
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Return `true` iff `va` is a default-band primary export token.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` is a default-band synthetic COM vtable slot token.
+pub fn is_vtable_va(va: u64) -> bool {
+    vtable_slot_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` is any default-band export or COM vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || is_vtable_va(va)
+}
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    let .Ok(res) = (try reg.resolve_detailed(PROPSYS_DLL, key)) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) | .DataPtr(_) => true
+        _ => false
+    }
+}
+
+/// Validate `(base, stride)` and register all `95` `propsys.dll` exports into `reg`
+/// (`92` `.Name` + `4` `.Ordinal` = `96` registry keys; `GetProxyDllInfo@3` shares
+/// its `FnPtr` VA; ordinal-only `#400`/`#415`/`#416` are bound strictly via
+/// `.Ordinal(N)` and never `.Name("#N")`). Preserves existing 0-hop `.FnPtr`/`.DataPtr`
+/// entries while upgrading `.WineStub`/`.Forward`. Returns the number of inserted keys.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let inserted: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let va = base + i * stride
+        if export_name_by_id(id) is .Some(name) {
+            if !has_direct_concrete(reg, .Name(name.clone())) {
+                reg.register_export(PROPSYS_DLL, .Name(name), .FnPtr(va))
+                inserted += 1u64
+            }
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            if !has_direct_concrete(reg, .Ordinal(ord)) {
+                reg.register_export(PROPSYS_DLL, .Ordinal(ord), .FnPtr(va))
+                inserted += 1u64
+            }
+        }
+    }
+    inserted
+}
+
+/// Register all `95` `propsys.dll` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Returns the number of inserted registry keys (`96` on a clean registry).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Primary export dispatch (split into two <= 50-arm matches)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_id_part0(
+    mut state: PropsysBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    match id {
+        0u32 => { get_proxy_dll_info(state, a.rcx, a.rdx); .Some(0u64) }
+        1u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_BOOL, a.r8)))
+        2u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_R8, a.r8)))
+        3u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_FILETIME, a.r8)))
+        4u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_I2, a.r8)))
+        5u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_I4, a.r8)))
+        6u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_I8, a.r8)))
+        7u32 => .Some(hr_ret(init_element(mut state, a.rcx, FORM_PROPERTY, low_u32(a.rdx), a.r8)))
+        8u32 => .Some(hr_ret(init_prop_variant_from_string_as_vector(mut state, a.rcx, a.rdx)))
+        9u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_UI2, a.r8)))
+        10u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_UI4, a.r8)))
+        11u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_UI8, a.r8)))
+        12u32 => .Some(hr_ret(init_prop_variant_vector_from_prop_variant(mut state, a.rcx, a.rdx)))
+        13u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_BOOL, a.r8)))
+        14u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_R8, a.r8)))
+        15u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_DATE, a.r8)))
+        16u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_I2, a.r8)))
+        17u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_I4, a.r8)))
+        18u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_I8, a.r8)))
+        19u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_BSTR, a.r8)))
+        20u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_UI2, a.r8)))
+        21u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_UI4, a.r8)))
+        22u32 => .Some(hr_ret(coll_init_array(mut state, a.rcx, low_u32(a.rdx), VT_UI8, a.r8)))
+        23u32 => .Some(hr_ret(init_element(mut state, a.rcx, FORM_AUTOMATION, low_u32(a.rdx), a.r8)))
+        24u32 => .Some(hr_ret(ps_create_adapter_from_property_store(mut state, a.rcx, a.rdx, a.r8)))
+        25u32 => .Some(hr_ret(ps_create_delayed_multiplex_property_store(
+            mut state, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64),
+        )))
+        26u32 => .Some(hr_ret(ps_create_multiplex_property_store(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        27u32 => .Some(hr_ret(ps_create_property_store_from_property_set_storage(
+            mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9,
+        )))
+        28u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_BOOL, low_u32(a.rdx), a.r8)))
+        29u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_R8, low_u32(a.rdx), a.r8)))
+        30u32 => .Some(element_count(a.rcx, FORM_PROPERTY).to_u64())
+        31u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_FILETIME, low_u32(a.rdx), a.r8)))
+        32u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_I2, low_u32(a.rdx), a.r8)))
+        33u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_I4, low_u32(a.rdx), a.r8)))
+        34u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_I8, low_u32(a.rdx), a.r8)))
+        35u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_LPWSTR, low_u32(a.rdx), a.r8)))
+        36u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_UI2, low_u32(a.rdx), a.r8)))
+        37u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_UI4, low_u32(a.rdx), a.r8)))
+        38u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_PROPERTY, VT_UI8, low_u32(a.rdx), a.r8)))
+        39u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_BOOL, a.rdx, low_u32(a.r8), a.r9)))
+        40u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_BOOL, 4u32, a.rdx, a.r8)))
+        41u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_R8, a.rdx, low_u32(a.r8), a.r9)))
+        42u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_R8, 8u32, a.rdx, a.r8)))
+        43u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_FILETIME, a.rdx, low_u32(a.r8), a.r9)))
+        44u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_FILETIME, 8u32, a.rdx, a.r8)))
+        45u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_I2, a.rdx, low_u32(a.r8), a.r9)))
+        46u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_I2, 2u32, a.rdx, a.r8)))
+        47u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_I4, a.rdx, low_u32(a.r8), a.r9)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_id_part1(
+    mut state: PropsysBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    match id {
+        48u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_I4, 4u32, a.rdx, a.r8)))
+        49u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_I8, a.rdx, low_u32(a.r8), a.r9)))
+        50u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_I8, 8u32, a.rdx, a.r8)))
+        51u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_LPWSTR, a.rdx, low_u32(a.r8), a.r9)))
+        52u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_LPWSTR, 8u32, a.rdx, a.r8)))
+        53u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_UI2, a.rdx, low_u32(a.r8), a.r9)))
+        54u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_UI2, 2u32, a.rdx, a.r8)))
+        55u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_UI4, a.rdx, low_u32(a.r8), a.r9)))
+        56u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_UI4, 4u32, a.rdx, a.r8)))
+        57u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_UI8, a.rdx, low_u32(a.r8), a.r9)))
+        58u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_UI8, 8u32, a.rdx, a.r8)))
+        59u32 => .Some(hr_ret(prop_variant_to_variant(mut state, a.rcx, a.rdx)))
+        60u32 => .Some(hr_ret(stg_deserialize_prop_variant(mut state, a.rcx, low_u32(a.rdx), a.r8)))
+        61u32 => .Some(hr_ret(stg_serialize_prop_variant(mut state, a.rcx, a.rdx, a.r8)))
+        62u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_BOOL, low_u32(a.rdx), a.r8)))
+        63u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_R8, low_u32(a.rdx), a.r8)))
+        64u32 => .Some(element_count(a.rcx, FORM_AUTOMATION).to_u64())
+        65u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_I2, low_u32(a.rdx), a.r8)))
+        66u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_I4, low_u32(a.rdx), a.r8)))
+        67u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_I8, low_u32(a.rdx), a.r8)))
+        68u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_BSTR, low_u32(a.rdx), a.r8)))
+        69u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_UI2, low_u32(a.rdx), a.r8)))
+        70u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_UI4, low_u32(a.rdx), a.r8)))
+        71u32 => .Some(hr_ret(coll_get_elem(mut state, a.rcx, FORM_AUTOMATION, VT_UI8, low_u32(a.rdx), a.r8)))
+        72u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_BOOL, a.rdx, low_u32(a.r8), a.r9)))
+        73u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_BOOL, 4u32, a.rdx, a.r8)))
+        74u32 => .Some(hr_ret(variant_to_buffer(a.rcx, a.rdx, low_u32(a.r8))))
+        75u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_R8, a.rdx, low_u32(a.r8), a.r9)))
+        76u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_R8, 8u32, a.rdx, a.r8)))
+        77u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_I2, a.rdx, low_u32(a.r8), a.r9)))
+        78u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_I2, 2u32, a.rdx, a.r8)))
+        79u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_I4, a.rdx, low_u32(a.r8), a.r9)))
+        80u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_I4, 4u32, a.rdx, a.r8)))
+        81u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_I8, a.rdx, low_u32(a.r8), a.r9)))
+        82u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_I8, 8u32, a.rdx, a.r8)))
+        83u32 => .Some(hr_ret(variant_to_prop_variant(a.rcx, a.rdx)))
+        84u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_BSTR, a.rdx, low_u32(a.r8), a.r9)))
+        85u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_BSTR, 8u32, a.rdx, a.r8)))
+        86u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_UI2, a.rdx, low_u32(a.r8), a.r9)))
+        87u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_UI2, 2u32, a.rdx, a.r8)))
+        88u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_UI4, a.rdx, low_u32(a.r8), a.r9)))
+        89u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_UI4, 4u32, a.rdx, a.r8)))
+        90u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_AUTOMATION, VT_UI8, a.rdx, low_u32(a.r8), a.r9)))
+        91u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_AUTOMATION, VT_UI8, 8u32, a.rdx, a.r8)))
+        92u32 => .Some(hr_ret(propsys_ordinal_400(mut state, a.rcx, a.rdx, a.r8)))
+        93u32 => .Some(hr_ret(propsys_ordinal_415(mut state, a.rcx, a.rdx)))
+        94u32 => .Some(hr_ret(propsys_ordinal_416(mut state, a.rcx, a.rdx)))
+        _ => .None
+    }
+}
+
+/// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `PropsysBHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: PropsysBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.destroyed { return .None }
+    if id < 48u32 { dispatch_id_part0(mut state, id, a) }
+    else if id.to_u64() < EXPORT_COUNT { dispatch_id_part1(mut state, id, a) }
+    else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic COM vtable dispatch (205 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_vtable_slot_args(
+    mut state: PropsysBState,
+    vslot: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.destroyed { return .None }
+    let s = vslot.to_u64()
+    if s < VT_ADP_STORE_BASE { return .Some(dispatch_from_sets(mut state, s - VT_SETS_STORE_BASE, a0, a1, a2)) }
+    if s < VT_ADP_SETS_BASE { return .Some(dispatch_adp_store(mut state, s - VT_ADP_STORE_BASE, a0, a1, a2)) }
+    if s < VT_ADP_CAPS_BASE { return .Some(dispatch_adp_sets(mut state, s - VT_ADP_SETS_BASE, a0, a1, a2, a3, a4, a5)) }
+    if s < VT_ADP_PROV_BASE { return .Some(dispatch_adp_caps(mut state, s - VT_ADP_CAPS_BASE, a0, a1, a2)) }
+    if s < VT_ADP_VIEW_BASE { return .Some(dispatch_adp_prov(mut state, s - VT_ADP_PROV_BASE, a0, a1, a2, a3)) }
+    if s < VT_ADP_ENUM_BASE { return .Some(dispatch_adp_view(mut state, s - VT_ADP_VIEW_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_MUX_STORE_BASE { return .Some(dispatch_adp_enum(mut state, s - VT_ADP_ENUM_BASE, a0, a1, a2, a3)) }
+    if s < VT_MUX_NAMED_BASE { return .Some(dispatch_mux_store(mut state, s - VT_MUX_STORE_BASE, a0, a1, a2)) }
+    if s < VT_MUX_CAPS_BASE { return .Some(dispatch_mux_named(mut state, s - VT_MUX_NAMED_BASE, a0, a1, a2)) }
+    if s < VT_MUX_PROV_BASE { return .Some(dispatch_mux_caps(mut state, s - VT_MUX_CAPS_BASE, a0, a1, a2)) }
+    if s < VT_PVAL_BASE { return .Some(dispatch_mux_prov(mut state, s - VT_MUX_PROV_BASE, a0, a1, a2, a3)) }
+    if s < VT_MVAL_BASE { return .Some(dispatch_prop_value(mut state, s - VT_PVAL_BASE, a0, a1, a2)) }
+    if s < VT_PP_PROV_BASE { return .Some(dispatch_multi_values(mut state, s - VT_MVAL_BASE, a0, a1, a2)) }
+    if s < VT_PP_NAMED_BASE { return .Some(dispatch_pp_prov(mut state, s - VT_PP_PROV_BASE, a0, a1, a2, a3)) }
+    if s < VT_PP_INIT_BASE { return .Some(dispatch_pp_named(mut state, s - VT_PP_NAMED_BASE, a0, a1, a2)) }
+    if s < VT_PP_OBJPROV_BASE { return .Some(dispatch_pp_aux(mut state, 2u32, s - VT_PP_INIT_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_PP_CAPS_BASE { return .Some(dispatch_pp_aux(mut state, 3u32, s - VT_PP_OBJPROV_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_PP_DIAG_BASE { return .Some(dispatch_pp_aux(mut state, 4u32, s - VT_PP_CAPS_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_PP_CLASSID_BASE { return .Some(dispatch_pp_aux(mut state, 5u32, s - VT_PP_DIAG_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_PP_DELEGATE_BASE { return .Some(dispatch_pp_aux(mut state, 6u32, s - VT_PP_CLASSID_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_PP_USN_BASE { return .Some(dispatch_pp_aux(mut state, 7u32, s - VT_PP_DELEGATE_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_AGG_PROV_BASE { return .Some(dispatch_pp_aux(mut state, 8u32, s - VT_PP_USN_BASE, a0, a1, a2, a3, a4)) }
+    if s < VT_AGG_CAPS_BASE { return .Some(dispatch_agg_prov(mut state, s - VT_AGG_PROV_BASE, a0, a1, a2, a3)) }
+    if s < VT_AGG_CONT_BASE { return .Some(dispatch_agg_aux(mut state, 1u32, s - VT_AGG_CAPS_BASE, a0, a1, a2, a3)) }
+    if s < VT_AGG_INIT_STORES_BASE { return .Some(dispatch_agg_aux(mut state, 2u32, s - VT_AGG_CONT_BASE, a0, a1, a2, a3)) }
+    if s < VT_AGG_INIT_ITEMS_BASE { return .Some(dispatch_agg_aux(mut state, 3u32, s - VT_AGG_INIT_STORES_BASE, a0, a1, a2, a3)) }
+    if s < VT_AGG_CLASSID_BASE { return .Some(dispatch_agg_aux(mut state, 4u32, s - VT_AGG_INIT_ITEMS_BASE, a0, a1, a2, a3)) }
+    if s < VT_PDL_LIST_BASE { return .Some(dispatch_agg_aux(mut state, 5u32, s - VT_AGG_CLASSID_BASE, a0, a1, a2, a3)) }
+    if s < VT_PDL_INIT_BASE { return .Some(dispatch_pdl_list_init(mut state, 0u32, s - VT_PDL_LIST_BASE, a0, a1, a2, a3)) }
+    if s < VT_PDL_KS_BASE { return .Some(dispatch_pdl_list_init(mut state, 1u32, s - VT_PDL_INIT_BASE, a0, a1, a2, a3)) }
+    if s < VT_PDL_SET_BASE { return .Some(dispatch_pdl_ks_set_enum(mut state, 2u32, s - VT_PDL_KS_BASE, a0, a1, a2, a3)) }
+    if s < VT_PDL_ENUM_BASE { return .Some(dispatch_pdl_ks_set_enum(mut state, 3u32, s - VT_PDL_SET_BASE, a0, a1, a2, a3)) }
+    if s < VTABLE_SLOT_COUNT { return .Some(dispatch_pdl_ks_set_enum(mut state, 4u32, s - VT_PDL_ENUM_BASE, a0, a1, a2, a3)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Uniform VA dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch an export or synthetic COM vtable VA relative to `(base, stride)`
+/// with active `PropsysBHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: PropsysBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot_args(
+            mut state, vslot,
+            a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64),
+        )
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot_args(
+                mut state, vslot,
+                a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64),
+            )
+        }
+    }
+    .None
+}
+
+/// Dispatch an export or synthetic COM vtable VA at `(base, stride)` using
+/// fail-closed `PropsysBHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: PropsysBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { PropsysBHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch an export or synthetic COM vtable VA in the default band with active `PropsysBHost`.
+pub fn dispatch_va_with_host(
+    mut state: PropsysBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export or synthetic COM vtable VA in the default band using
+/// fail-closed `PropsysBHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: PropsysBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { PropsysBHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: PropsysBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: PropsysBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name using `PropsysBHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: PropsysBState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    dispatch_va(mut state, va, a)
+}

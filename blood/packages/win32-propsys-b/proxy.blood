@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/proxy.rs.
+// Adapted from Wine 12.0-rc2 dlls/propsys/{propsys_store.idl,Makefile.in},
+// include/rpcproxy.h and dlls/rpcrt4/cpsf.c (LGPL-2.1-or-later).
+// Copyright 2026 Alistair Leslie-Hughes, 2001 Ove Kaaven and TransGaming Technologies.
+
+/// `GetProxyDllInfo` (ordinal 3) and `proxy_class_object` helper for `propsys.dll`.
+///
+/// The NULL-terminated `ProxyFileInfo*` list and `PROXY_CLSID` reside on the
+/// sealed `PROT_READ` static page of `PropsysBState`, while the mutable 32-byte
+/// `CStdPSFactoryBuffer` resides on `PropsysBState.heap` (strict W^X, zero globals).
+namespace win32_propsys_b
+
+/// `void GetProxyDllInfo(const ProxyFileInfo ***aProxyFileList, const CLSID **pClsid)`
+/// (exported both by name and at fixed ordinal `3`).
+pub fn get_proxy_dll_info(
+    state: PropsysBState,
+    files_out_va: u64,
+    clsid_out_va: u64,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.destroyed { return }
+    if writable_ptr(files_out_va, 8u64) {
+        guest_wr_u64(files_out_va, proxy_files_va(state))
+    }
+    if writable_ptr(clsid_out_va, 8u64) {
+        guest_wr_u64(clsid_out_va, proxy_clsid_va(state))
+    }
+}
+
+/// Companion helper invoked by `DllGetClassObject` (in `win32-propsys-core`)
+/// when `rclsid == PROXY_CLSID`. Delegates to `PropsysBHost.ndr_dll_get_class_object`
+/// using the exact same `ProxyFileInfo*` list, `PROXY_CLSID`, and `CStdPSFactoryBuffer`.
+pub fn proxy_class_object(
+    state: PropsysBState,
+    clsid_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { PropsysBHost } {
+    if state.destroyed || state.proxy_factory_va == 0u64 { return E_UNEXPECTED }
+    PropsysBHost.ndr_dll_get_class_object(
+        clsid_va,
+        iid_va,
+        out_va,
+        proxy_files_va(state),
+        proxy_clsid_va(state),
+        state.proxy_factory_va,
+    )
+}

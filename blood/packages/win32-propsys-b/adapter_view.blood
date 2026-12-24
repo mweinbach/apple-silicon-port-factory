@@ -1,0 +1,865 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/adapter/{section,stats}.rs.
+// Direct-mode IPropertyStorage, IEnumSTATPROPSETSTG, and IEnumSTATPROPSTG.
+// Adapted from Wine 12.0-rc2 include/propidl.idl and dlls/ole32/stg_prop.c
+// (LGPL-2.1-or-later). Copyright 1999 Francis Beaudet, Sylvain St-Germain,
+// Thuy Nguyen, 2002 Ove Kaaven, 2004 Francois Gouget, 2005 Juan Lang,
+// 2005-2006 Mike McCormack.
+
+/// Direct-mode `IPropertyStorage` (`AdapterView`) and shared snapshot
+/// `IEnumSTATPROPSETSTG` / `IEnumSTATPROPSTG` (`AdapterEnum`) objects for
+/// `PSCreateAdapterFromPropertyStore`.
+namespace win32_propsys_b
+
+@derive(Copy)
+priv struct AdapterViewObj {
+    refs: u32
+    base_va: u64
+    model_id: u32
+    section_id: u32
+    access_id: u32
+    mode: u32
+}
+
+priv struct StatPropEntry {
+    pid: u32
+    vt: u16
+    name: Option<Vec<u16>>
+}
+
+priv struct AdapterEnumData {
+    refs: u32
+    is_sets: bool
+    sets: Vec<[u8; 64]>
+    props: Vec<StatPropEntry>
+}
+
+@derive(Copy)
+priv struct AdapterEnumObj {
+    refs: u32
+    base_va: u64
+    data_id: u32
+    cursor: u64
+}
+
+priv enum PropSpec {
+    Id(u32)
+    Name(Vec<u16>)
+}
+
+// ---------------------------------------------------------------------------
+// IEnumSTATPROPSETSTG / IEnumSTATPROPSTG
+// ---------------------------------------------------------------------------
+
+priv fn adp_enum_data_retain(mut state: PropsysBState, did: u32) {
+    if state.adapter_enum_data.remove(did) is .Some(d) {
+        d.refs += 1u32
+        state.adapter_enum_data.insert(did, move d)
+    }
+}
+
+priv fn adp_enum_data_release(mut state: PropsysBState, did: u32) {
+    let .Some(d) = state.adapter_enum_data.remove(did) else { return }
+    if d.refs > 1u32 {
+        d.refs -= 1u32
+        state.adapter_enum_data.insert(did, move d)
+    }
+}
+
+priv fn adp_enum_new(
+    mut state: PropsysBState,
+    data_id: u32,
+    cursor: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 || !writable_ptr(out_va, 8u64) { return E_POINTER }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ADAPTER_ENUM, id, [VT_ADP_ENUM_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    adp_enum_data_retain(mut state, data_id)
+    state.adapter_enums.insert(id, AdapterEnumObj { refs: 1u32, base_va, data_id, cursor })
+    guest_wr_u64(out_va, base_va)
+    S_OK
+}
+
+priv fn adp_enum_create_sets(
+    mut state: PropsysBState,
+    move sets: Vec<[u8; 64]>,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let did = alloc_id(mut state)
+    state.adapter_enum_data.insert(did, AdapterEnumData {
+        refs: 1u32
+        is_sets: true
+        sets: move sets
+        props: []
+    })
+    let hr = adp_enum_new(mut state, did, 0u64, out_va)
+    adp_enum_data_release(mut state, did)
+    hr
+}
+
+priv fn adp_enum_create_props(
+    mut state: PropsysBState,
+    move props: Vec<StatPropEntry>,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let did = alloc_id(mut state)
+    state.adapter_enum_data.insert(did, AdapterEnumData {
+        refs: 1u32
+        is_sets: false
+        sets: []
+        props: move props
+    })
+    let hr = adp_enum_new(mut state, did, 0u64, out_va)
+    adp_enum_data_release(mut state, did)
+    hr
+}
+
+priv fn dispatch_adp_enum(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(f) = lookup_face(state, this_va, KIND_ADAPTER_ENUM) else { return hr_ret(E_INVALIDARG) }
+    let id = f.id
+    match slot {
+        0u64 => {
+            write_null_out(a2)
+            if a2 == 0u64 || !writable_ptr(a2, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            let .Some(e) = state.adapter_enums.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let base = e.base_va
+            let did = e.data_id
+            let want_iid = match state.adapter_enum_data.get_view(did) {
+                .Some(d) => if d.is_sets { IID_IENUM_STATPROPSETSTG } else { IID_IENUM_STATPROPSTG }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            if iid != IID_IUNKNOWN && iid != want_iid { return hr_ret(E_NOINTERFACE) }
+            if state.adapter_enums.remove(id) is .Some(eo0) {
+                let eo = eo0
+                eo.refs += 1u32
+                state.adapter_enums.insert(id, eo)
+            }
+            guest_wr_u64(a2, base)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(eo) = state.adapter_enums.remove(id) else { return 0u64 }
+            eo.refs += 1u32
+            let r = eo.refs
+            state.adapter_enums.insert(id, move eo)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(eo) = state.adapter_enums.remove(id) else { return 0u64 }
+            if eo.refs > 1u32 {
+                eo.refs -= 1u32
+                let r = eo.refs
+                state.adapter_enums.insert(id, move eo)
+                return r.to_u64()
+            }
+            free_com_faces(mut state, eo.base_va, 1u64)
+            adp_enum_data_release(mut state, eo.data_id)
+            0u64
+        }
+        3u64 => {
+            // Next(count, out, fetched)
+            let count = low_u32(a1).to_u64()
+            if a3 != 0u64 {
+                if !writable_ptr(a3, 4u64) { return hr_ret(E_POINTER) }
+                guest_wr_u32(a3, 0u32)
+            } else if count != 1u64 {
+                return hr_ret(E_POINTER)
+            }
+            if count != 0u64 && a2 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(eo) = state.adapter_enums.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let cursor = eo.cursor
+            let did = eo.data_id
+            let (is_sets, total) = match state.adapter_enum_data.get_view(did) {
+                .Some(d) => (d.is_sets, if d.is_sets { d.sets.len() } else { d.props.len() })
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let avail = total - cursor
+            let n = if count < avail { count } else { avail }
+            if n != 0u64 {
+                if is_sets {
+                    let batch: Vec<[u8; 64]> = []
+                    if state.adapter_enum_data.get_view(did) is .Some(d) {
+                        for i in 0u64..n { batch.push(d.sets[cursor + i]) }
+                    }
+                    for i in 0u64..n { guest_write_bytes(a2 + i * 64u64, batch[i]) }
+                } else {
+                    let batch: Vec<StatPropEntry> = []
+                    if state.adapter_enum_data.get_view(did) is .Some(d) {
+                        for i in 0u64..n {
+                            let p = d.props[cursor + i]
+                            let nc: Option<Vec<u16>> = match p.name {
+                                .Some(u) => .Some(u.clone())
+                                .None => .None
+                            }
+                            batch.push(StatPropEntry { pid: p.pid, vt: p.vt, name: move nc })
+                        }
+                    }
+                    for i in 0u64..n {
+                        let stat = a2 + i * 16u64
+                        let text_va: u64 = if batch[i].name is .Some(u) {
+                            let t = task_alloc_wide_units(mut state, u)
+                            if t == 0u64 {
+                                for j in 0u64..i {
+                                    let prev = guest_rd_u64(a2 + j * 16u64) ?? 0u64
+                                    task_free(mut state, prev)
+                                    guest_wr_u64(a2 + j * 16u64, 0u64)
+                                }
+                                return hr_ret(E_OUTOFMEMORY)
+                            }
+                            t
+                        } else {
+                            0u64
+                        }
+                        guest_wr_u64(stat, text_va)
+                        guest_wr_u32(stat + 8u64, batch[i].pid)
+                        guest_wr_u32(stat + 12u64, batch[i].vt.to_u32())
+                    }
+                }
+                if state.adapter_enums.remove(id) is .Some(e0) {
+                    let e2 = e0
+                    e2.cursor = cursor + n
+                    state.adapter_enums.insert(id, e2)
+                }
+            }
+            if a3 != 0u64 { guest_wr_u32(a3, n.to_u32()) }
+            hr_ret(if n == count { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let count = low_u32(a1).to_u64()
+            let .Some(eo) = state.adapter_enums.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let total = match state.adapter_enum_data.get_view(eo.data_id) {
+                .Some(d) => if d.is_sets { d.sets.len() } else { d.props.len() }
+                .None => 0u64
+            }
+            let avail = total - eo.cursor
+            let n = if count < avail { count } else { avail }
+            eo.cursor += n
+            state.adapter_enums.insert(id, move eo)
+            hr_ret(if n == count { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            if state.adapter_enums.remove(id) is .Some(eo0) {
+                let eo = eo0
+                eo.cursor = 0u64
+                state.adapter_enums.insert(id, eo)
+            }
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            let .Some(eo) = state.adapter_enums.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let did = eo.data_id
+            let cursor = eo.cursor
+            hr_ret(adp_enum_new(mut state, did, cursor, a1))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyStorage (AdapterView)
+// ---------------------------------------------------------------------------
+
+priv fn adp_sec_find_name_id(
+    state: PropsysBState,
+    sec_id: u32,
+    needle: [u16],
+) -> Option<u32> needs { PropsysBHost } {
+    let .Some(s) = state.adapter_sections.get_view(sec_id) else { return .None }
+    let case_sens = (s.flags & PROPSETFLAG_CASE_SENSITIVE) != 0u32
+    let locale = s.locale
+    for i in 0u64..s.names.len() {
+        let entry = s.names[i]
+        let eq = if case_sens {
+            units_eq(entry.units, needle)
+        } else {
+            match PropsysBHost.compare_string_w(locale, 1u32, needle, entry.units) {
+                .Some(c) => c == 2i32
+                .None => units_eq_ascii_ci(needle, entry.units)
+            }
+        }
+        if eq { return .Some(entry.id) }
+    }
+    .None
+}
+
+priv fn adp_sec_find_id_name(state: PropsysBState, sec_id: u32, pid: u32) -> Option<Vec<u16>> {
+    let .Some(s) = state.adapter_sections.get_view(sec_id) else { return .None }
+    for i in 0u64..s.names.len() {
+        if s.names[i].id == pid { return .Some(s.names[i].units.clone()) }
+    }
+    .None
+}
+
+priv fn adp_sec_assign_name(
+    mut state: PropsysBState,
+    sec_id: u32,
+    pid: u32,
+    move units: Vec<u16>,
+) needs { PropsysBHost } {
+    let prev = adp_sec_find_name_id(state, sec_id, units)
+    if state.adapter_sections.remove(sec_id) is .Some(s) {
+        let kept: Vec<AdpNameEntry> = []
+        for i in 0u64..s.names.len() {
+            let e = s.names[i]
+            let is_prev = if prev is .Some(p) { e.id == p } else { false }
+            if e.id != pid && !is_prev {
+                kept.push(AdpNameEntry { id: e.id, units: e.units.clone() })
+            }
+        }
+        kept.push(AdpNameEntry { id: pid, units: move units })
+        s.names = move kept
+        state.adapter_sections.insert(sec_id, move s)
+    }
+}
+
+priv fn read_propspec(spec_va: u64) -> Result<PropSpec, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !readable_ptr(spec_va, 16u64) { return .Err(E_INVALIDARG) }
+    let kind = guest_rd_u32(spec_va)
+    if kind == 1u32 {
+        return .Ok(.Id(guest_rd_u32(spec_va + 8u64)))
+    }
+    if kind == 0u32 {
+        let name_va = guest_rd_u64(spec_va + 8u64) ?? 0u64
+        return match read_wide_units_opt(name_va) {
+            .Some(u) => .Ok(.Name(move u))
+            .None => .Err(E_INVALIDARG)
+        }
+    }
+    .Err(STG_E_INVALIDPARAMETER)
+}
+
+priv fn propspec_resolve_id(
+    state: PropsysBState,
+    sec_id: u32,
+    spec: PropSpec,
+) -> Option<u32> needs { PropsysBHost } {
+    match spec {
+        .Id(pid) => .Some(pid)
+        .Name(u) => adp_sec_find_name_id(state, sec_id, u)
+    }
+}
+
+priv fn adp_view_check(state: PropsysBState, vid: u32, write: bool) -> Result<(u32, u32, port_bytes.Guid), i32> {
+    let .Some(v) = state.adapter_views.get_view(vid) else { return .Err(E_INVALIDARG) }
+    let .Some(s) = state.adapter_sections.get_view(v.section_id) else { return .Err(STG_E_REVERTED) }
+    if !s.live { return .Err(STG_E_REVERTED) }
+    let mode = v.mode & 3u32
+    if (write && mode == 0u32) || (!write && mode == 1u32) {
+        return .Err(STG_E_ACCESSDENIED)
+    }
+    .Ok((v.model_id, v.section_id, s.fmtid))
+}
+
+priv fn adp_view_flush(
+    mut state: PropsysBState,
+    mid: u32,
+    sid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let unbuf = match state.adapter_sections.get_view(sid) {
+        .Some(s) => (s.flags & PROPSETFLAG_UNBUFFERED) != 0u32
+        .None => false
+    }
+    if unbuf { adp_model_commit(mut state, mid) } else { S_OK }
+}
+
+priv fn adp_view_next_id(
+    mut state: PropsysBState,
+    mid: u32,
+    sid: u32,
+    fmtid: port_bytes.Guid,
+    first: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !adp_ordinary(first) { return .Err(STG_E_INVALIDPARAMETER) }
+    let keys = match adp_model_keys(mut state, mid, .Some(fmtid)) {
+        .Ok(k) => move k
+        .Err(hr) => return .Err(hr)
+    }
+    let highest: u32 = 1u32
+    for i in 0u64..keys.len() {
+        if keys[i].key.pid > highest { highest = keys[i].key.pid }
+    }
+    if state.adapter_sections.get_view(sid) is .Some(s) {
+        for i in 0u64..s.names.len() {
+            if s.names[i].id > highest { highest = s.names[i].id }
+        }
+    }
+    let cand = highest + 1u32
+    let chosen = if first > cand { first } else { cand }
+    if adp_ordinary(chosen) { .Ok(chosen) } else { .Err(STG_E_INVALIDPARAMETER) }
+}
+
+priv fn adp_view_open(
+    mut state: PropsysBState,
+    model_id: u32,
+    section_id: u32,
+    mode: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let access_id = match adp_sec_acquire(mut state, section_id, mode) {
+        .Ok(a) => a
+        .Err(hr) => return hr
+    }
+    let vid = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ADAPTER_VIEW, vid, [VT_ADP_VIEW_BASE]) else {
+        if state.adapter_sections.remove(section_id) is .Some(s) {
+            let kept: Vec<AdpAccessEntry> = []
+            for i in 0u64..s.opens.len() {
+                if s.opens[i].access_id != access_id { kept.push(s.opens[i]) }
+            }
+            s.opens = move kept
+            state.adapter_sections.insert(section_id, move s)
+        }
+        return E_OUTOFMEMORY
+    }
+    adp_model_retain(mut state, model_id)
+    adp_sec_retain(mut state, section_id)
+    state.adapter_views.insert(vid, AdapterViewObj {
+        refs: 1u32
+        base_va
+        model_id
+        section_id
+        access_id
+        mode
+    })
+    guest_wr_u64(out_va, base_va)
+    S_OK
+}
+
+priv fn adp_view_write_one(
+    mut state: PropsysBState,
+    mid: u32,
+    sid: u32,
+    fmtid: port_bytes.Guid,
+    spec_va: u64,
+    pv_va: u64,
+    first: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let spec = match read_propspec(spec_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let existing = propspec_resolve_id(state, sid, spec)
+    let pid = match existing {
+        .Some(p) => p
+        .None => match adp_view_next_id(mut state, mid, sid, fmtid, first) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    }
+    if pid == PID_ILLEGAL { return S_OK }
+    if pid == PID_CODEPAGE || pid == PID_LOCALE {
+        let keys = match adp_model_keys(mut state, mid, .Some(fmtid)) {
+            .Ok(k) => move k
+            .Err(hr) => return hr
+        }
+        if !keys.is_empty() { return STG_E_INVALIDPARAMETER }
+        let vt = pv_vt(pv_va)
+        if state.adapter_sections.remove(sid) is .Some(s) {
+            let hr = if pid == PID_CODEPAGE && vt == VT_I2 {
+                s.codepage = guest_rd_u16(pv_va + 8u64)
+                if s.codepage == 1200u16 {
+                    s.flags = s.flags & (PROPSETFLAG_ANSI ^ 0xFFFF_FFFFu32)
+                } else {
+                    s.flags = s.flags | PROPSETFLAG_ANSI
+                }
+                S_OK
+            } else if pid == PID_LOCALE && vt == VT_I4 {
+                s.locale = guest_rd_u32(pv_va + 8u64)
+                S_OK
+            } else {
+                STG_E_INVALIDPARAMETER
+            }
+            state.adapter_sections.insert(sid, move s)
+            return hr
+        }
+        return STG_E_REVERTED
+    }
+    if adp_ordinary(pid) {
+        let vt = pv_vt(pv_va)
+        if vt >= 66u16 && vt <= 69u16 { return STG_E_INVALIDPARAMETER }
+        let hr = adp_model_set(mut state, mid, PropertyKey { fmtid, pid }, pv_va)
+        if hr < 0i32 { return hr }
+        if existing.is_none() {
+            if move spec is .Name(units) {
+                adp_sec_assign_name(mut state, sid, pid, move units)
+            }
+        }
+        return S_OK
+    }
+    STG_E_INVALIDPARAMETER
+}
+
+priv fn dispatch_adp_view(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(f) = lookup_face(state, this_va, KIND_ADAPTER_VIEW) else { return hr_ret(E_INVALIDARG) }
+    let vid = f.id
+    match slot {
+        0u64 => {
+            write_null_out(a2)
+            if a2 == 0u64 || !writable_ptr(a2, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_STORAGE { return hr_ret(E_NOINTERFACE) }
+            let .Some(v) = state.adapter_views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            v.refs += 1u32
+            let base = v.base_va
+            state.adapter_views.insert(vid, move v)
+            guest_wr_u64(a2, base)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(v) = state.adapter_views.remove(vid) else { return 0u64 }
+            v.refs += 1u32
+            let r = v.refs
+            state.adapter_views.insert(vid, move v)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(v) = state.adapter_views.remove(vid) else { return 0u64 }
+            if v.refs > 1u32 {
+                v.refs -= 1u32
+                let r = v.refs
+                state.adapter_views.insert(vid, move v)
+                return r.to_u64()
+            }
+            free_com_faces(mut state, v.base_va, 1u64)
+            if state.adapter_sections.remove(v.section_id) is .Some(s) {
+                let kept: Vec<AdpAccessEntry> = []
+                for i in 0u64..s.opens.len() {
+                    if s.opens[i].access_id != v.access_id { kept.push(s.opens[i]) }
+                }
+                s.opens = move kept
+                state.adapter_sections.insert(v.section_id, move s)
+            }
+            adp_sec_release(mut state, v.section_id)
+            adp_model_release(mut state, v.model_id)
+            0u64
+        }
+        3u64 => {
+            // ReadMultiple(n, specs, out)
+            let n = low_u32(a1).to_u64()
+            if n == 0u64 { return hr_ret(S_FALSE) }
+            if a2 == 0u64 || a3 == 0u64 { return hr_ret(E_INVALIDARG) }
+            let (mid, sid, fmtid) = match adp_view_check(state, vid, false) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => return hr_ret(hr)
+            }
+            adp_model_retain(mut state, mid)
+            adp_sec_retain(mut state, sid)
+            let found = false
+            let res: i32 = S_OK
+            let init_done: u64 = 0u64
+            for i in 0u64..n {
+                let pv = a3 + i * 24u64
+                pv_init(pv)
+                let spec = match read_propspec(a2 + i * 16u64) {
+                    .Ok(s) => move s
+                    .Err(hr) => {
+                        res = hr
+                        break
+                    }
+                }
+                if propspec_resolve_id(state, sid, spec) is .Some(pid) {
+                    if pid == PID_CODEPAGE {
+                        if state.adapter_sections.get_view(sid) is .Some(s) {
+                            pv_set_vt(pv, VT_I2)
+                            guest_wr_u16(pv + 8u64, s.codepage)
+                            found = true
+                        }
+                    } else if pid == PID_LOCALE {
+                        if state.adapter_sections.get_view(sid) is .Some(s) {
+                            pv_set_vt(pv, VT_I4)
+                            guest_wr_u32(pv + 8u64, s.locale)
+                            found = true
+                        }
+                    } else if adp_ordinary(pid) {
+                        let hr = adp_model_get(mut state, mid, PropertyKey { fmtid, pid }, sc)
+                        if hr < 0i32 {
+                            res = hr
+                            break
+                        }
+                        if pv_vt(sc) != VT_EMPTY {
+                            guest_copy(pv, sc, 24u64)
+                            pv_init(sc)
+                            found = true
+                        }
+                    }
+                }
+                init_done = i + 1u64
+            }
+            heap_free_raw(mut state, sc)
+            if res < 0i32 {
+                clear_pv_array(mut state, a3, init_done.to_u32())
+            }
+            adp_sec_release(mut state, sid)
+            adp_model_release(mut state, mid)
+            hr_ret(if res < 0i32 { res } else if found { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            // WriteMultiple(n, specs, values, first)
+            let n = low_u32(a1).to_u64()
+            if n != 0u64 && (a2 == 0u64 || a3 == 0u64) { return hr_ret(E_INVALIDARG) }
+            let (mid, sid, fmtid) = match adp_view_check(state, vid, true) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            adp_model_retain(mut state, mid)
+            adp_sec_retain(mut state, sid)
+            let first = low_u32(a4)
+            let res: i32 = S_OK
+            for i in 0u64..n {
+                let hr = adp_view_write_one(mut state, mid, sid, fmtid, a2 + i * 16u64, a3 + i * 24u64, first)
+                if hr < 0i32 { res = hr; break }
+            }
+            let out_hr = if res < 0i32 { res } else { adp_view_flush(mut state, mid, sid) }
+            adp_sec_release(mut state, sid)
+            adp_model_release(mut state, mid)
+            hr_ret(out_hr)
+        }
+        5u64 => {
+            // DeleteMultiple(n, specs)
+            let n = low_u32(a1).to_u64()
+            if n != 0u64 && a2 == 0u64 { return hr_ret(E_INVALIDARG) }
+            let (mid, sid, fmtid) = match adp_view_check(state, vid, true) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            let sc = match scratch_alloc(mut state, 48u64) {
+                .Ok(p) => p
+                .Err(hr) => return hr_ret(hr)
+            }
+            adp_model_retain(mut state, mid)
+            adp_sec_retain(mut state, sid)
+            let res: i32 = S_OK
+            for i in 0u64..n {
+                let spec = match read_propspec(a2 + i * 16u64) {
+                    .Ok(s) => move s
+                    .Err(hr) => { res = hr; break }
+                }
+                if propspec_resolve_id(state, sid, spec) is .Some(pid) {
+                    if !adp_ordinary(pid) { res = STG_E_INVALIDPARAMETER; break }
+                    let key = PropertyKey { fmtid, pid }
+                    let ghr = adp_model_get(mut state, mid, key, sc)
+                    if ghr < 0i32 { res = ghr; break }
+                    let vt = pv_vt(sc)
+                    let _ = host_pv_clear(mut state, sc)
+                    if vt != VT_EMPTY {
+                        let shr = adp_model_set(mut state, mid, key, sc + 24u64)
+                        if shr < 0i32 { res = shr; break }
+                    }
+                }
+            }
+            heap_free_raw(mut state, sc)
+            let out_hr = if res < 0i32 { res } else { adp_view_flush(mut state, mid, sid) }
+            adp_sec_release(mut state, sid)
+            adp_model_release(mut state, mid)
+            hr_ret(out_hr)
+        }
+        6u64 => {
+            // ReadPropertyNames(n, ids, names)
+            let n = low_u32(a1).to_u64()
+            if n != 0u64 && (a2 == 0u64 || a3 == 0u64) { return hr_ret(E_INVALIDARG) }
+            let (_, sid, _) = match adp_view_check(state, vid, false) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            let found = false
+            for i in 0u64..n {
+                let pid = guest_rd_u32(a2 + i * 4u64)
+                let ptr: u64 = if adp_sec_find_id_name(state, sid, pid) is .Some(u) {
+                    let p = task_alloc_wide_units(mut state, u)
+                    if p == 0u64 {
+                        for j in 0u64..i {
+                            let prev = guest_rd_u64(a3 + j * 8u64) ?? 0u64
+                            task_free(mut state, prev)
+                            guest_wr_u64(a3 + j * 8u64, 0u64)
+                        }
+                        return hr_ret(E_OUTOFMEMORY)
+                    }
+                    found = true
+                    p
+                } else {
+                    0u64
+                }
+                guest_wr_u64(a3 + i * 8u64, ptr)
+            }
+            hr_ret(if found { S_OK } else { S_FALSE })
+        }
+        7u64 => {
+            // WritePropertyNames(n, ids, names)
+            let n = low_u32(a1).to_u64()
+            if n != 0u64 && (a2 == 0u64 || a3 == 0u64) { return hr_ret(E_INVALIDARG) }
+            let (mid, sid, _) = match adp_view_check(state, vid, true) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            for i in 0u64..n {
+                let pid = guest_rd_u32(a2 + i * 4u64)
+                if pid == PID_ILLEGAL { continue }
+                if !adp_ordinary(pid) { return hr_ret(STG_E_INVALIDPARAMETER) }
+                let nva = guest_rd_u64(a3 + i * 8u64) ?? 0u64
+                let .Some(u) = read_wide_units_opt(nva) else { return hr_ret(E_INVALIDARG) }
+                adp_sec_assign_name(mut state, sid, pid, move u)
+            }
+            adp_model_retain(mut state, mid)
+            adp_sec_retain(mut state, sid)
+            let out_hr = adp_view_flush(mut state, mid, sid)
+            adp_sec_release(mut state, sid)
+            adp_model_release(mut state, mid)
+            hr_ret(out_hr)
+        }
+        8u64 => {
+            // DeletePropertyNames(n, ids)
+            let n = low_u32(a1).to_u64()
+            if n != 0u64 && a2 == 0u64 { return hr_ret(E_INVALIDARG) }
+            let (mid, sid, _) = match adp_view_check(state, vid, true) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            for i in 0u64..n {
+                let pid = guest_rd_u32(a2 + i * 4u64)
+                if pid == 0u32 {
+                    if n != 1u64 { return hr_ret(STG_E_INVALIDPARAMETER) }
+                    if state.adapter_sections.remove(sid) is .Some(s) {
+                        s.names.clear()
+                        state.adapter_sections.insert(sid, move s)
+                    }
+                } else if state.adapter_sections.remove(sid) is .Some(s) {
+                    let kept: Vec<AdpNameEntry> = []
+                    for j in 0u64..s.names.len() {
+                        if s.names[j].id != pid {
+                            kept.push(AdpNameEntry { id: s.names[j].id, units: s.names[j].units.clone() })
+                        }
+                    }
+                    s.names = move kept
+                    state.adapter_sections.insert(sid, move s)
+                }
+            }
+            adp_model_retain(mut state, mid)
+            adp_sec_retain(mut state, sid)
+            let out_hr = adp_view_flush(mut state, mid, sid)
+            adp_sec_release(mut state, sid)
+            adp_model_release(mut state, mid)
+            hr_ret(out_hr)
+        }
+        9u64 => {
+            // Commit(flags)
+            let .Some(v) = state.adapter_views.get_view(vid) else { return hr_ret(E_INVALIDARG) }
+            let mid = v.model_id
+            let sid = v.section_id
+            let live = match state.adapter_sections.get_view(sid) {
+                .Some(s) => s.live
+                .None => false
+            }
+            if !live { return hr_ret(STG_E_REVERTED) }
+            if (low_u32(a1) & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return hr_ret(STG_E_INVALIDFLAG) }
+            adp_model_retain(mut state, mid)
+            let out_hr = adp_model_commit(mut state, mid)
+            adp_model_release(mut state, mid)
+            hr_ret(out_hr)
+        }
+        10u64 => {
+            // Revert()
+            let .Some(v) = state.adapter_views.get_view(vid) else { return hr_ret(E_INVALIDARG) }
+            let live = match state.adapter_sections.get_view(v.section_id) {
+                .Some(s) => s.live
+                .None => false
+            }
+            hr_ret(if live { S_OK } else { STG_E_REVERTED })
+        }
+        11u64 => {
+            // Enum(out)
+            write_null_out(a1)
+            if a1 == 0u64 || !writable_ptr(a1, 8u64) { return hr_ret(E_POINTER) }
+            let (mid, sid, fmtid) = match adp_view_check(state, vid, false) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            adp_model_retain(mut state, mid)
+            adp_sec_retain(mut state, sid)
+            let out_hr = match adp_model_keys(mut state, mid, .Some(fmtid)) {
+                .Err(e) => e
+                .Ok(keys) => {
+                    let props: Vec<StatPropEntry> = []
+                    for i in 0u64..keys.len() {
+                        let pid = keys[i].key.pid
+                        let name = adp_sec_find_id_name(state, sid, pid)
+                        props.push(StatPropEntry { pid, vt: keys[i].vt, name: move name })
+                    }
+                    adp_enum_create_props(mut state, move props, a1)
+                }
+            }
+            adp_sec_release(mut state, sid)
+            adp_model_release(mut state, mid)
+            hr_ret(out_hr)
+        }
+        12u64 => {
+            // SetTimes(creation, access, modified)
+            let (_, sid, _) = match adp_view_check(state, vid, true) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            if state.adapter_sections.remove(sid) is .Some(s) {
+                if a3 != 0u64 && readable_ptr(a3, 8u64) {
+                    port_guest_mem.GuestMemSys.read_into(a3, mut s.mtime, 8u64)
+                }
+                if a1 != 0u64 && readable_ptr(a1, 8u64) {
+                    port_guest_mem.GuestMemSys.read_into(a1, mut s.ctime, 8u64)
+                }
+                if a2 != 0u64 && readable_ptr(a2, 8u64) {
+                    port_guest_mem.GuestMemSys.read_into(a2, mut s.atime, 8u64)
+                }
+                state.adapter_sections.insert(sid, move s)
+            }
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            // SetClass(class)
+            let .Some(cls) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            let (mid, sid, _) = match adp_view_check(state, vid, true) {
+                .Ok(t) => t
+                .Err(e) => return hr_ret(e)
+            }
+            if state.adapter_sections.remove(sid) is .Some(s) {
+                s.class_id = cls
+                state.adapter_sections.insert(sid, move s)
+            }
+            adp_model_retain(mut state, mid)
+            adp_sec_retain(mut state, sid)
+            let out_hr = adp_view_flush(mut state, mid, sid)
+            adp_sec_release(mut state, sid)
+            adp_model_release(mut state, mid)
+            hr_ret(out_hr)
+        }
+        14u64 => {
+            // Stat(out)
+            if a1 == 0u64 || !writable_ptr(a1, 64u64) { return hr_ret(E_POINTER) }
+            let .Some(v) = state.adapter_views.get_view(vid) else { return hr_ret(E_INVALIDARG) }
+            let sid = v.section_id
+            let live = match state.adapter_sections.get_view(sid) {
+                .Some(s) => s.live
+                .None => false
+            }
+            if !live { return hr_ret(STG_E_REVERTED) }
+            if adp_sec_stat(state, sid) is .Some(st) {
+                guest_write_bytes(a1, st)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

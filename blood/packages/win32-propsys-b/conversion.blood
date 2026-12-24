@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/conversion.rs.
+// Adapted from Wine 12.0-rc2 dlls/propsys/propvar.c (LGPL-2.1-or-later),
+// Copyright 2008 James Hawkins for CodeWeavers, and Microsoft propvarutil.h
+// conversion tables for stream, FILETIME, vector, and Automation types.
+
+/// `PropVariantToVariant` and `VariantToPropVariant` implementations plus
+/// shared `SAFEARRAY` lock/publish helpers used by `collections` and
+/// `serialization`.
+namespace win32_propsys_b
+
+priv fn safe_array_begin(
+    psa: u64,
+) -> Result<u64, i32> needs { PropsysBHost } {
+    if psa == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = PropsysBHost.safe_array_access_data(psa)
+    if r.hr < 0i32 {
+        let _ = PropsysBHost.safe_array_destroy(psa)
+        return .Err(r.hr)
+    }
+    .Ok(r.ptr)
+}
+
+priv fn safe_array_finish(
+    psa: u64,
+    vt: u16,
+    out_va: u64,
+    fill_hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let unlock = PropsysBHost.safe_array_unaccess_data(psa)
+    let hr = if fill_hr >= 0i32 { unlock } else { fill_hr }
+    if hr < 0i32 {
+        let _ = PropsysBHost.safe_array_destroy(psa)
+        return hr
+    }
+    guest_wr_u64(out_va + 8u64, psa)
+    pv_set_vt(out_va, VT_ARRAY | vt)
+    S_OK
+}
+
+priv fn convert_vector_to_variant(
+    mut state: PropsysBState,
+    value_va: u64,
+    out_va: u64,
+    depth: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let source = pv_vt(value_va) & VT_TYPEMASK
+    let count = guest_rd_u32(value_va + 8u64)
+    let data = guest_rd_u64(value_va + 16u64) ?? 0u64
+    if count != 0u32 && data == 0u64 { return E_INVALIDARG }
+    let (dest, stride) = match source {
+        VT_LPSTR | VT_LPWSTR | VT_BSTR => (VT_BSTR, 8u32)
+        VT_CLSID => (VT_BSTR, 16u32)
+        VT_FILETIME => (VT_DATE, 8u32)
+        VT_VARIANT => (VT_VARIANT, 24u32)
+        VT_UI1 | VT_I1 => (source, 1u32)
+        VT_I2 | VT_UI2 | VT_BOOL => (source, 2u32)
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR => (source, 4u32)
+        VT_I8 | VT_UI8 | VT_R8 | VT_DATE | VT_CY => (source, 8u32)
+        _ => return E_INVALIDARG
+    }
+    let .Some(bytes) = checked_mul32(count, stride) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let psa = PropsysBHost.safe_array_create_vector(dest, 0i32, count)
+    let target = match safe_array_begin(psa) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let fill_hr = if count == 0u32 {
+        S_OK
+    } else if target == 0u64 {
+        E_OUTOFMEMORY
+    } else if dest != VT_VARIANT && dest != VT_BSTR && source != VT_FILETIME {
+        guest_copy(target, data, bytes.to_u64())
+        S_OK
+    } else {
+        convert_vector_items(mut state, source, count.to_u64(), stride.to_u64(), data, target, depth)
+    }
+    safe_array_finish(psa, dest, out_va, fill_hr)
+}
+
+priv fn convert_vector_items(
+    mut state: PropsysBState,
+    source: u16,
+    count: u64,
+    stride: u64,
+    data: u64,
+    target: u64,
+    depth: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let res: i32 = S_OK
+    for i in 0u64..count {
+        let src = data + i * stride
+        let hr = if source == VT_VARIANT {
+            pv_to_variant_inner(mut state, src, target + i * 24u64, depth + 1u32)
+        } else if source == VT_FILETIME {
+            pv_init(sc)
+            let h = PropsysBHost.init_variant_from_file_time(src, sc)
+            if h >= 0i32 {
+                guest_copy(target + i * 8u64, sc + 8u64, 8u64)
+            }
+            h
+        } else if source == VT_BSTR {
+            let s = guest_rd_u64(src) ?? 0u64
+            if s == 0u64 {
+                S_OK
+            } else {
+                let copy = PropsysBHost.sys_alloc_string_len(s, bstr_len(s))
+                if copy == 0u64 {
+                    E_OUTOFMEMORY
+                } else {
+                    guest_wr_u64(target + i * 8u64, copy)
+                    S_OK
+                }
+            }
+        } else {
+            pv_init(sc)
+            pv_set_vt(sc, source)
+            let p = if source == VT_CLSID { src } else { guest_rd_u64(src) ?? 0u64 }
+            guest_wr_u64(sc + 8u64, p)
+            let br = PropsysBHost.prop_variant_to_bstr(sc)
+            if br.hr >= 0i32 {
+                guest_wr_u64(target + i * 8u64, br.ptr)
+            }
+            br.hr
+        }
+        if hr < 0i32 {
+            res = hr
+            break
+        }
+    }
+    heap_free_raw(mut state, sc)
+    res
+}
+
+priv fn pv_to_variant_inner(
+    mut state: PropsysBState,
+    value_va: u64,
+    out_va: u64,
+    depth: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if value_va == 0u64 || out_va == 0u64 || value_va == out_va { return E_INVALIDARG }
+    if !readable_ptr(value_va, 24u64) || !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    if depth > 16u32 { return E_INVALIDARG }
+    let vt = pv_vt(value_va)
+    match vt {
+        VT_LPSTR | VT_LPWSTR | VT_CLSID => {
+            let br = PropsysBHost.prop_variant_to_bstr(value_va)
+            if br.hr >= 0i32 {
+                guest_wr_u64(out_va + 8u64, br.ptr)
+                pv_set_vt(out_va, VT_BSTR)
+            }
+            br.hr
+        }
+        VT_FILETIME => PropsysBHost.init_variant_from_file_time(value_va + 8u64, out_va)
+        VT_STREAM | VT_BLOB => {
+            let stream = if vt == VT_BLOB {
+                let n = guest_rd_u32(value_va + 8u64)
+                let data = guest_rd_u64(value_va + 16u64) ?? 0u64
+                if n != 0u32 && data == 0u64 { return E_INVALIDARG }
+                let ptr = PropsysBHost.sh_create_mem_stream(data, n)
+                if ptr == 0u64 { return E_OUTOFMEMORY }
+                ptr
+            } else {
+                let ptr = guest_rd_u64(value_va + 8u64) ?? 0u64
+                if ptr == 0u64 { return E_INVALIDARG }
+                com_add_ref(mut state, ptr)
+                ptr
+            }
+            guest_wr_u64(out_va + 8u64, stream)
+            pv_set_vt(out_va, VT_UNKNOWN)
+            S_OK
+        }
+        _ => {
+            if (vt & (VT_TYPEMASK ^ 0xFFFFu16)) == VT_VECTOR {
+                convert_vector_to_variant(mut state, value_va, out_va, depth)
+            } else if validate_variant_type(vt) == S_OK && vt != VT_VARIANT {
+                PropsysBHost.variant_copy(out_va, value_va)
+            } else {
+                E_INVALIDARG
+            }
+        }
+    }
+}
+
+/// `HRESULT PropVariantToVariant(const PROPVARIANT *pPropVar, VARIANT *pVar)`
+pub fn prop_variant_to_variant(
+    mut state: PropsysBState,
+    propvar_va: u64,
+    var_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    pv_to_variant_inner(mut state, propvar_va, var_va, 0u32)
+}
+
+/// `HRESULT VariantToPropVariant(const VARIANT *pVar, PROPVARIANT *pPropVar)`
+pub fn variant_to_prop_variant(
+    var_va: u64,
+    propvar_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if var_va == 0u64 || propvar_va == 0u64 || var_va == propvar_va { return E_INVALIDARG }
+    if !readable_ptr(var_va, 24u64) || !writable_ptr(propvar_va, 24u64) { return E_POINTER }
+    let vt = pv_vt(var_va)
+    if vt == 0xFFFFu16 { return TYPE_E_TYPEMISMATCH }
+    if validate_variant_type(vt) < 0i32 || (vt & VT_TYPEMASK) == VT_CLSID {
+        return DISP_E_BADVARTYPE
+    }
+    pv_init(propvar_va)
+    let base = vt & VT_TYPEMASK
+    let is_excluded_byref = (vt & (VT_TYPEMASK ^ 0xFFFFu16)) == VT_BYREF
+        && (base == VT_DATE || base == VT_BSTR || base == VT_UNKNOWN)
+    if is_excluded_byref || base == VT_RECORD || vt == VT_VARIANT {
+        return TYPE_E_TYPEMISMATCH
+    }
+    let hr = PropsysBHost.variant_copy_ind(propvar_va, var_va)
+    if hr >= 0i32 && (pv_vt(propvar_va) & VT_TYPEMASK) == VT_RECORD {
+        let _ = PropsysBHost.variant_clear(propvar_va)
+        return TYPE_E_TYPEMISMATCH
+    }
+    hr
+}

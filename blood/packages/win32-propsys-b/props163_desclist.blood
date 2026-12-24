@@ -1,0 +1,962 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/props163.rs (lines 4270–5514).
+// Verified retail x64 propsys.dll ordinal #416 PSCreatePropertyDescriptionList
+// (CPropertyDescriptionList, RVA 0x5dda0, 5 interfaces). (LGPL-2.1-or-later.)
+
+/// Ordinal `#416` (`PSCreatePropertyDescriptionList`) and the 5-face
+/// `CPropertyDescriptionList` COM object (`IPropertyDescriptionList`,
+/// `IPropertyDescriptionListInit`, `IPropertyKeyStore`,
+/// `ISetPropertyDescriptionList`, `IEnumUnknown`).
+namespace win32_propsys_b
+
+priv const PDL_FACE_COUNT: u64 = 5u64
+
+priv struct DescListObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    base_va: u64
+    items: Vec<u64>
+    cursor: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct OverrideElem {
+    key: PropertyKey
+    mask: u32
+    flags: u32
+}
+
+priv fn pdl_pin(mut state: PropsysBState, id: u32) -> bool {
+    let .Some(o) = state.desc_lists.remove(id) else { return false }
+    if o.retired {
+        state.desc_lists.insert(id, move o)
+        return false
+    }
+    o.pins += 1u32
+    state.desc_lists.insert(id, move o)
+    true
+}
+
+priv fn pdl_unpin(
+    mut state: PropsysBState,
+    id: u32,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.desc_lists.remove(id) else { return }
+    if o.pins > 0u32 { o.pins -= 1u32 }
+    if o.retired && o.pins == 0u32 {
+        let items = std.mem.take(mut o.items)
+        let base = o.base_va
+        for i in 0u64..items.len() { safe_release_raw(mut state, items[i]) }
+        heap_free_raw(mut state, base)
+        return
+    }
+    state.desc_lists.insert(id, move o)
+}
+
+priv fn pdl_add_ref(mut state: PropsysBState, id: u32) -> u32 {
+    let .Some(o) = state.desc_lists.remove(id) else { return 0u32 }
+    if o.retired {
+        state.desc_lists.insert(id, move o)
+        return 0u32
+    }
+    if o.refs < 0xFFFF_FFFFu32 { o.refs += 1u32 }
+    let r = o.refs
+    state.desc_lists.insert(id, move o)
+    r
+}
+
+priv fn pdl_release(
+    mut state: PropsysBState,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.desc_lists.remove(id) else { return 0u32 }
+    if o.retired {
+        state.desc_lists.insert(id, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.desc_lists.insert(id, move o)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    o.cursor = 0u64
+    if state.live_desc_lists > 0u64 { state.live_desc_lists -= 1u64 }
+    let base = o.base_va
+    let free_now = o.pins == 0u32
+    detach_com_faces(mut state, base, PDL_FACE_COUNT)
+    if !free_now {
+        state.desc_lists.insert(id, move o)
+        return 0u32
+    }
+    let items = std.mem.take(mut o.items)
+    for i in 0u64..items.len() { safe_release_raw(mut state, items[i]) }
+    heap_free_raw(mut state, base)
+    0u32
+}
+
+priv fn pdl_release_vec(
+    mut state: PropsysBState,
+    items: [u64],
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    for i in 0u64..items.len() { safe_release_raw(mut state, items[i]) }
+}
+
+priv fn pdl_get_desc_key(
+    mut state: PropsysBState,
+    desc_va: u64,
+) -> Result<PropertyKey, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let kva = match scratch_alloc(mut state, 20u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = p163_call_slot(mut state, desc_va, 3u64, kva, 0u64, 0u64, 0u64, 0u64)
+    let pk = read_pkey_opt(kva) ?? PropertyKey.zero()
+    heap_free_raw(mut state, kva)
+    if hr < 0i32 { .Err(hr) } else { .Ok(pk) }
+}
+
+priv fn is_valid_i32_decimal(s: str) -> bool {
+    if s.is_empty() { return false }
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    let .Some(v) = parsed else { return false }
+    v >= -2_147_483_648i64 && v <= 2_147_483_647i64
+}
+
+priv fn pdl_parse_proplist_string(
+    mut state: PropsysBState,
+    text: str,
+) -> Result<(Vec<u64>, bool), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !str_starts_with_ascii_ci(text, "prop:") { return .Err(E_FAIL) }
+    let rest_all = text[5u64..text.len()].clone()
+    let parts = rest_all.split(";")
+    let out: Vec<u64> = []
+    let truncated = false
+    for pi in 0u64..parts.len() {
+        let raw_entry = parts[pi]
+        if raw_entry.is_empty() { continue }
+        let pos: u64 = 0u64
+        let elen = raw_entry.len()
+        let mask: u32 = 0u32
+        let flags: u32 = 0u32
+        let neg_star = false
+        let plus_flag = false
+        while pos < elen {
+            let b = raw_entry.byte(pos)
+            match b {
+                '|' => { flags = flags | 0x0001u32; mask = mask | 0x0001u32; pos += 1u64 }
+                '/' => { flags = flags | 0x0002u32; mask = mask | 0x0002u32; pos += 1u64 }
+                '^' => { flags = flags | 0x0004u32; mask = mask | 0x0004u32; pos += 1u64 }
+                '#' => { flags = flags | 0x0008u32; mask = mask | 0x0008u32; pos += 1u64 }
+                '-' => { flags = flags | 0x0010u32; mask = mask | 0x0010u32; pos += 1u64 }
+                '*' => { neg_star = true; pos += 1u64 }
+                '+' => { plus_flag = true; pos += 1u64 }
+                '0' => { flags = flags | 0x01C0u32; mask = mask | 0x01C0u32; pos += 1u64 }
+                '1' => { flags = flags | 0x0180u32; mask = mask | 0x0180u32; pos += 1u64 }
+                '2' => { flags = flags | 0x0100u32; mask = mask | 0x0100u32; pos += 1u64 }
+                '3' => { flags = flags | 0x0800u32; mask = mask | 0x0800u32; pos += 1u64 }
+                '~' => { flags = flags | 0x0200u32; mask = mask | 0x0200u32; pos += 1u64 }
+                '!' => { flags = flags | 0x1000u32; mask = mask | 0x1000u32; pos += 1u64 }
+                '(' => {
+                    let close: u64 = pos + 1u64
+                    let found_close = false
+                    while close < elen {
+                        if raw_entry.byte(close) == ')' {
+                            found_close = true
+                            break
+                        }
+                        close += 1u64
+                    }
+                    if !found_close { break }
+                    let num_part = raw_entry[pos + 1u64..close]
+                    if !is_valid_i32_decimal(num_part) { break }
+                    pos = close + 1u64
+                }
+                _ => break
+            }
+        }
+        if neg_star {
+            flags = flags | 0x0020u32
+            mask = mask | 0x0020u32
+        }
+        if plus_flag {
+            // Retail '+' sets mask bit 0x10 without setting flag bit 0x10 (clears PDVF_SORTDESCENDING).
+            mask = mask | 0x0010u32
+        }
+        let name = raw_entry[pos..elen].trim()
+        if name.is_empty() { continue }
+        let r = PropsysBHost.ps_create_propdesc_by_name_masked(name, mask, flags, IID_IPROPERTY_DESCRIPTION)
+        if r.hr == TYPE_E_ELEMENTNOTFOUND {
+            truncated = true
+        } else if r.hr < 0i32 {
+            pdl_release_vec(mut state, out)
+            return .Err(r.hr)
+        } else if p163_method_target(state, r.ptr, 2u64).is_none() {
+            pdl_release_vec(mut state, out)
+            return .Err(E_NOINTERFACE)
+        } else {
+            if out.len() >= MAX_DESC_LIST {
+                safe_release_raw(mut state, r.ptr)
+                pdl_release_vec(mut state, out)
+                return .Err(E_OUTOFMEMORY)
+            }
+            out.push(r.ptr)
+        }
+    }
+    .Ok((move out, truncated))
+}
+
+priv fn pdl_qi_iid(
+    mut state: PropsysBState,
+    id: u32,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let face: u64 = if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_DESCRIPTION_LIST {
+        0u64
+    } else if iid == IID_IPROPERTY_DESCRIPTION_LIST_INIT {
+        1u64
+    } else if iid == IID_IPROPERTY_KEY_STORE {
+        2u64
+    } else if iid == IID_ISET_PROPERTY_DESCRIPTION_LIST {
+        3u64
+    } else if iid == IID_IENUM_UNKNOWN {
+        4u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(base) = (match state.desc_lists.get_view(id) {
+        .Some(o) => if o.retired { .None } else { .Some(o.base_va) }
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if pdl_add_ref(mut state, id) == 0u32 { return E_INVALIDARG }
+    guest_wr_u64(ppv_va, base + face * 8u64)
+    S_OK
+}
+
+priv fn pdl_iunknown(
+    mut state: PropsysBState,
+    slot: u64,
+    face: u32,
+    this_va: u64,
+    a1: u64,
+    a2: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if slot == 0u64 {
+        if !p163_writable(a2, 8u64) { return .Some(hr_ret(E_POINTER)) }
+        guest_wr_u64(a2, 0u64)
+        let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, face) else {
+            return .Some(hr_ret(E_INVALIDARG))
+        }
+        let .Some(iid) = read_guid_checked(a1) else { return .Some(hr_ret(E_INVALIDARG)) }
+        return .Some(hr_ret(pdl_qi_iid(mut state, id, iid, a2)))
+    }
+    if slot == 1u64 {
+        let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, face) else { return .Some(0u64) }
+        return .Some(pdl_add_ref(mut state, id).to_u64())
+    }
+    if slot == 2u64 {
+        let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, face) else { return .Some(0u64) }
+        return .Some(pdl_release(mut state, id).to_u64())
+    }
+    .None
+}
+
+priv fn pdl_replace_items(
+    mut state: PropsysBState,
+    id: u32,
+    move next_items: Vec<u64>,
+    ok_hr: i32,
+    reset_cursor: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let (res, drop_items) = match state.desc_lists.remove(id) {
+        .Some(o) => {
+            if o.retired {
+                state.desc_lists.insert(id, move o)
+                (E_INVALIDARG, move next_items)
+            } else {
+                let old = std.mem.replace(mut o.items, move next_items)
+                if reset_cursor {
+                    o.cursor = 0u64
+                } else if o.cursor > o.items.len() {
+                    o.cursor = o.items.len()
+                }
+                state.desc_lists.insert(id, move o)
+                (ok_hr, move old)
+            }
+        }
+        .None => (E_INVALIDARG, move next_items)
+    }
+    pdl_release_vec(mut state, drop_items)
+    res
+}
+
+priv fn pdl_append_item(
+    mut state: PropsysBState,
+    id: u32,
+    item_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let (res, drop_va) = match state.desc_lists.remove(id) {
+        .Some(o) => {
+            let r = if o.retired {
+                (E_INVALIDARG, item_va)
+            } else if o.items.len() >= MAX_DESC_LIST {
+                (E_OUTOFMEMORY, item_va)
+            } else {
+                o.items.push(item_va)
+                (S_OK, 0u64)
+            }
+            state.desc_lists.insert(id, move o)
+            r
+        }
+        .None => (E_INVALIDARG, item_va)
+    }
+    if drop_va != 0u64 { safe_release_raw(mut state, drop_va) }
+    res
+}
+
+priv fn pdl_snapshot_retained(
+    mut state: PropsysBState,
+    id: u32,
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let raw: Vec<u64> = []
+    if state.desc_lists.get_view(id) is .Some(o) {
+        if o.retired { return .None }
+        for i in 0u64..o.items.len() { raw.push(o.items[i]) }
+    } else {
+        return .None
+    }
+    let out: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let _ = p163_retain(mut state, raw[i])
+        out.push(raw[i])
+    }
+    .Some(move out)
+}
+
+priv fn pdl_create_registered(
+    mut state: PropsysBState,
+    move items: Vec<u64>,
+    cursor: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.live_desc_lists >= MAX_LIVE_OBJECTS {
+        pdl_release_vec(mut state, items)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let id = alloc_id(mut state)
+    let vtbls = [VT_PDL_LIST_BASE, VT_PDL_INIT_BASE, VT_PDL_KS_BASE, VT_PDL_SET_BASE, VT_PDL_ENUM_BASE]
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_DESC_LIST, id, vtbls) else {
+        pdl_release_vec(mut state, items)
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.live_desc_lists += 1u64
+    state.desc_lists.insert(id, DescListObj {
+        refs: 1u32
+        pins: 0u32
+        retired: false
+        base_va
+        items: move items
+        cursor
+    })
+    .Ok(id)
+}
+
+priv fn pdl_init_from_shell_items(
+    mut state: PropsysBState,
+    this_va: u64,
+    psia: u64,
+    pkey_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 1u32) else { return E_INVALIDARG }
+    if p163_method_target(state, psia, 7u64).is_none() || p163_method_target(state, psia, 8u64).is_none() {
+        return E_INVALIDARG
+    }
+    let .Some(pk) = read_pkey_checked(pkey_va) else { return E_INVALIDARG }
+    if !pdl_pin(mut state, id) { return E_INVALIDARG }
+    if !cb_enter(mut state) { pdl_unpin(mut state, id); return E_FAIL }
+    // +0 key (20), +24 aux (8).
+    let sc = match scratch_alloc(mut state, 32u64) {
+        .Ok(p) => p
+        .Err(hr) => { cb_leave(mut state); pdl_unpin(mut state, id); return hr }
+    }
+    write_pkey(sc, pk)
+    let hr = p163_call_slot(mut state, psia, 7u64, sc + 24u64, 0u64, 0u64, 0u64, 0u64)
+    let count = guest_rd_u32(sc + 24u64).to_u64()
+    if hr < 0i32 || count > MAX_DESC_LIST {
+        heap_free_raw(mut state, sc)
+        cb_leave(mut state)
+        pdl_unpin(mut state, id)
+        return if hr < 0i32 { hr } else { E_OUTOFMEMORY }
+    }
+    let result: Vec<u64> = []
+    let err_hr: i32 = S_OK
+    for i in 0u64..count {
+        guest_wr_u64(sc + 24u64, 0u64)
+        let ihr = p163_call_slot(mut state, psia, 8u64, i, sc + 24u64, 0u64, 0u64, 0u64)
+        let item = guest_rd_u64(sc + 24u64) ?? 0u64
+        if ihr < 0i32 || p163_method_target(state, item, 2u64).is_none() {
+            err_hr = if ihr < 0i32 { ihr } else { E_FAIL }
+            break
+        }
+        let si2 = match p163_qi(mut state, item, IID_ISHELL_ITEM2) {
+            .Ok(s) => s
+            .Err(e) => { safe_release_raw(mut state, item); err_hr = e; break }
+        }
+        safe_release_raw(mut state, item)
+        guest_wr_u64(sc + 24u64, 0u64)
+        let shr = p163_call_slot(mut state, si2, 17u64, sc, sc + 24u64, 0u64, 0u64, 0u64)
+        safe_release_raw(mut state, si2)
+        let raw_str = guest_rd_u64(sc + 24u64) ?? 0u64
+        if shr < 0i32 {
+            if raw_str != 0u64 { task_free(mut state, raw_str) }
+            err_hr = shr
+            break
+        }
+        if raw_str == 0u64 {
+            err_hr = E_FAIL
+            break
+        }
+        let units = match read_bounded_wide(raw_str, MAX_WCHARS) {
+            .Ok(u) => { task_free(mut state, raw_str); move u }
+            .Err(e) => { task_free(mut state, raw_str); err_hr = e; break }
+        }
+        let text = units_to_str_lossy(units)
+        let (parsed, _) = match pdl_parse_proplist_string(mut state, text) {
+            .Ok(v) => move v
+            .Err(e) => { err_hr = e; break }
+        }
+        if i == 0u64 {
+            result = move parsed
+        } else {
+            let next_keys: Vec<PropertyKey> = []
+            for j in 0u64..parsed.len() {
+                if pdl_get_desc_key(mut state, parsed[j]) is .Ok(k) { next_keys.push(k) }
+            }
+            pdl_release_vec(mut state, parsed)
+            let filtered: Vec<u64> = []
+            for j in 0u64..result.len() {
+                let ex = result[j]
+                guest_wr_u32(sc + 24u64, 0u32)
+                let is_group = p163_call_slot(mut state, ex, 8u64, PDTF_ISGROUP.to_u64(), sc + 24u64, 0u64, 0u64, 0u64) >= 0i32
+                    && (guest_rd_u32(sc + 24u64) & PDTF_ISGROUP) != 0u32
+                if is_group {
+                    filtered.push(ex)
+                } else if pdl_get_desc_key(mut state, ex) is .Ok(ek) {
+                    if pkey_list_contains(next_keys, ek) {
+                        filtered.push(ex)
+                    } else {
+                        safe_release_raw(mut state, ex)
+                    }
+                } else {
+                    safe_release_raw(mut state, ex)
+                }
+            }
+            result = move filtered
+        }
+    }
+    heap_free_raw(mut state, sc)
+    let res = if err_hr < 0i32 {
+        pdl_release_vec(mut state, result)
+        err_hr
+    } else {
+        pdl_replace_items(mut state, id, move result, S_OK, true)
+    }
+    cb_leave(mut state)
+    pdl_unpin(mut state, id)
+    res
+}
+
+priv fn dispatch_pdl_list_init(
+    mut state: PropsysBState,
+    face: u32,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if pdl_iunknown(mut state, slot, face, this_va, a1, a2) is .Some(v) { return v }
+    if face == 0u32 {
+        if slot == 3u64 {
+            if !p163_writable(a1, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 0u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(o) = state.desc_lists.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if o.retired { return hr_ret(E_INVALIDARG) }
+            guest_wr_u32(a1, o.items.len().to_u32())
+            return hr_ret(S_OK)
+        }
+        if slot == 4u64 {
+            if !p163_writable(a3, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a3, 0u64)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 0u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_checked(a2) else { return hr_ret(E_INVALIDARG) }
+            if !pdl_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pdl_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let idx = low_u32(a1).to_u64()
+            let (found_hr, desc) = match state.desc_lists.get_view(id) {
+                .Some(o) => {
+                    if o.retired { (E_INVALIDARG, 0u64) }
+                    else if idx >= o.items.len() { (TYPE_E_OUTOFBOUNDS, 0u64) }
+                    else { (S_OK, o.items[idx]) }
+                }
+                .None => (E_INVALIDARG, 0u64)
+            }
+            let hr = if found_hr < 0i32 {
+                found_hr
+            } else {
+                match p163_qi(mut state, desc, iid) {
+                    .Err(e) => e
+                    .Ok(iface) => {
+                        if !p163_writable(a3, 8u64) {
+                            safe_release_raw(mut state, iface)
+                            E_POINTER
+                        } else {
+                            guest_wr_u64(a3, iface)
+                            S_OK
+                        }
+                    }
+                }
+            }
+            cb_leave(mut state)
+            pdl_unpin(mut state, id)
+            return hr_ret(hr)
+        }
+        return hr_ret(E_NOTIMPL)
+    }
+    match slot {
+        3u64 => hr_ret(pdl_init_from_shell_items(mut state, this_va, a1, a2))
+        4u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 1u32) else { return hr_ret(E_INVALIDARG) }
+            let units = match read_bounded_wide(a1, MAX_WCHARS) {
+                .Ok(u) => move u
+                .Err(hr) => return hr_ret(hr)
+            }
+            let text = units_to_str_lossy(units)
+            if !pdl_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pdl_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let out_hr = match pdl_parse_proplist_string(mut state, text) {
+                .Err(hr) => hr
+                .Ok((items, truncated)) => {
+                    let ok_hr = if truncated { INPLACE_S_TRUNCATED } else { S_OK }
+                    pdl_replace_items(mut state, id, move items, ok_hr, true)
+                }
+            }
+            cb_leave(mut state)
+            pdl_unpin(mut state, id)
+            hr_ret(out_hr)
+        }
+        5u64 => {
+            // InitFromKeys(pks)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 1u32) else { return hr_ret(E_INVALIDARG) }
+            if p163_method_target(state, a1, 3u64).is_none() || p163_method_target(state, a1, 4u64).is_none() {
+                return hr_ret(E_INVALIDARG)
+            }
+            if !pdl_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pdl_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => { cb_leave(mut state); pdl_unpin(mut state, id); return hr_ret(hr) }
+            }
+            let hr = p163_call_slot(mut state, a1, 3u64, sc, 0u64, 0u64, 0u64, 0u64)
+            let cnt_i = guest_rd_u32(sc).cast_signed()
+            if hr < 0i32 || cnt_i < 0i32 || cnt_i.to_i64().cast_unsigned() > MAX_DESC_LIST {
+                heap_free_raw(mut state, sc)
+                cb_leave(mut state)
+                pdl_unpin(mut state, id)
+                return hr_ret(if hr < 0i32 { hr } else if cnt_i < 0i32 { E_INVALIDARG } else { E_OUTOFMEMORY })
+            }
+            let count = cnt_i.to_i64().cast_unsigned()
+            let new_items: Vec<u64> = Vec.with_capacity(count)
+            let err_hr: i32 = S_OK
+            for i in 0u64..count {
+                guest_zero(sc, 20u64)
+                let ghr = p163_call_slot(mut state, a1, 4u64, i, sc, 0u64, 0u64, 0u64)
+                if ghr < 0i32 { err_hr = ghr; break }
+                let pk = read_pkey_opt(sc) ?? PropertyKey.zero()
+                let r = PropsysBHost.ps_create_propdesc_by_key_masked(pk, .None, 0x1C0u32, 0x100u32, IID_IPROPERTY_DESCRIPTION)
+                if r.hr < 0i32 { err_hr = r.hr; break }
+                if p163_method_target(state, r.ptr, 2u64).is_none() { err_hr = E_NOINTERFACE; break }
+                new_items.push(r.ptr)
+            }
+            heap_free_raw(mut state, sc)
+            let res = if err_hr < 0i32 {
+                pdl_release_vec(mut state, new_items)
+                err_hr
+            } else {
+                pdl_replace_items(mut state, id, move new_items, S_OK, true)
+            }
+            cb_leave(mut state)
+            pdl_unpin(mut state, id)
+            hr_ret(res)
+        }
+        6u64 => {
+            // AddProperty(desc)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 1u32) else { return hr_ret(E_INVALIDARG) }
+            let base = match state.desc_lists.get_view(id) {
+                .Some(o) => if o.retired { return hr_ret(E_INVALIDARG) } else { o.base_va }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            if owns_iface_range(base, PDL_FACE_COUNT, a1) { return hr_ret(E_INVALIDARG) }
+            if !pdl_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            if !cb_enter(mut state) { pdl_unpin(mut state, id); return hr_ret(E_FAIL) }
+            let hr = match p163_retain(mut state, a1) {
+                .None => E_INVALIDARG
+                .Some(owned) => pdl_append_item(mut state, id, owned)
+            }
+            cb_leave(mut state)
+            pdl_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        7u64 => {
+            // AddKeyAndFlags(pkey, flags)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 1u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+            let flags = low_u32(a2)
+            let view_val = if (flags & 0x100u32) != 0u32 {
+                0x800u32
+            } else if (flags & 0x10u32) != 0u32 {
+                0x1C0u32
+            } else {
+                0x100u32 | ((flags ^ 0xFFFF_FFFFu32) & 0x80u32)
+            }
+            let r = PropsysBHost.ps_create_propdesc_by_key_masked(pk, .None, 0x9C0u32, view_val, IID_IPROPERTY_DESCRIPTION)
+            if r.hr < 0i32 { return hr_ret(r.hr) }
+            if p163_method_target(state, r.ptr, 2u64).is_none() { return hr_ret(E_NOINTERFACE) }
+            hr_ret(pdl_append_item(mut state, id, r.ptr))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_pdl_ks_set_enum(
+    mut state: PropsysBState,
+    face: u32,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if pdl_iunknown(mut state, slot, face, this_va, a1, a2) is .Some(v) { return v }
+    if face == 2u32 {
+        return match slot {
+            3u64 => {
+                if !p163_writable(a1, 4u64) { return hr_ret(E_POINTER) }
+                let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 2u32) else { return hr_ret(E_INVALIDARG) }
+                let .Some(o) = state.desc_lists.get_view(id) else { return hr_ret(E_INVALIDARG) }
+                if o.retired { return hr_ret(E_INVALIDARG) }
+                guest_wr_u32(a1, o.items.len().to_u32())
+                hr_ret(S_OK)
+            }
+            4u64 => {
+                if !p163_writable(a2, 20u64) { return hr_ret(E_POINTER) }
+                write_pkey(a2, PropertyKey.zero())
+                let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 2u32) else { return hr_ret(E_INVALIDARG) }
+                let idx = low_u32(a1).cast_signed()
+                if idx < 0i32 { return hr_ret(TYPE_E_OUTOFBOUNDS) }
+                if !pdl_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+                if !cb_enter(mut state) { pdl_unpin(mut state, id); return hr_ret(E_FAIL) }
+                let ui = idx.to_i64().cast_unsigned()
+                let (fhr, desc) = match state.desc_lists.get_view(id) {
+                    .Some(o) => {
+                        if o.retired { (E_INVALIDARG, 0u64) }
+                        else if ui >= o.items.len() { (TYPE_E_OUTOFBOUNDS, 0u64) }
+                        else { (S_OK, o.items[ui]) }
+                    }
+                    .None => (E_INVALIDARG, 0u64)
+                }
+                let hr = if fhr < 0i32 {
+                    fhr
+                } else {
+                    match pdl_get_desc_key(mut state, desc) {
+                        .Err(e) => e
+                        .Ok(pk) => if !p163_writable(a2, 20u64) { E_POINTER } else { write_pkey(a2, pk); S_OK }
+                    }
+                }
+                cb_leave(mut state)
+                pdl_unpin(mut state, id)
+                hr_ret(hr)
+            }
+            5u64 => {
+                let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 2u32) else { return hr_ret(E_INVALIDARG) }
+                let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+                let r = PropsysBHost.ps_create_propdesc_by_key_masked(pk, .None, 0x1C0u32, 0x100u32, IID_IPROPERTY_DESCRIPTION)
+                if r.hr < 0i32 { return hr_ret(r.hr) }
+                if p163_method_target(state, r.ptr, 2u64).is_none() { return hr_ret(E_NOINTERFACE) }
+                hr_ret(pdl_append_item(mut state, id, r.ptr))
+            }
+            6u64 => {
+                if lookup_face_exact(state, this_va, KIND_DESC_LIST, 2u32).is_none() { return hr_ret(E_INVALIDARG) }
+                hr_ret(E_NOTIMPL)
+            }
+            7u64 | 8u64 => {
+                let is_remove = slot == 8u64
+                let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 2u32) else { return hr_ret(E_INVALIDARG) }
+                let .Some(pk) = read_pkey_checked(a1) else { return hr_ret(E_INVALIDARG) }
+                if !pdl_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+                if !cb_enter(mut state) { pdl_unpin(mut state, id); return hr_ret(E_FAIL) }
+                let hr = match pdl_snapshot_retained(mut state, id) {
+                    .None => E_INVALIDARG
+                    .Some(snap) => {
+                        let target: u64 = 0u64
+                        for i in 0u64..snap.len() {
+                            if pdl_get_desc_key(mut state, snap[i]) is .Ok(k) {
+                                if k == pk {
+                                    target = snap[i]
+                                    break
+                                }
+                            }
+                        }
+                        if is_remove && target != 0u64 {
+                            let drop_va: u64 = 0u64
+                            if state.desc_lists.remove(id) is .Some(o) {
+                                if !o.retired {
+                                    let kept: Vec<u64> = Vec.with_capacity(o.items.len())
+                                    let done = false
+                                    for i in 0u64..o.items.len() {
+                                        if !done && o.items[i] == target {
+                                            drop_va = o.items[i]
+                                            done = true
+                                        } else {
+                                            kept.push(o.items[i])
+                                        }
+                                    }
+                                    o.items = move kept
+                                    if o.cursor > o.items.len() { o.cursor = o.items.len() }
+                                }
+                                state.desc_lists.insert(id, move o)
+                            }
+                            if drop_va != 0u64 { safe_release_raw(mut state, drop_va) }
+                        }
+                        pdl_release_vec(mut state, snap)
+                        if is_remove { S_OK } else if target != 0u64 { S_OK } else { S_FALSE }
+                    }
+                }
+                cb_leave(mut state)
+                pdl_unpin(mut state, id)
+                hr_ret(hr)
+            }
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    if face == 3u32 {
+        return hr_ret(pdl_override_with(mut state, this_va, a1, low_u32(a2)))
+    }
+    match slot {
+        3u64 => hr_ret(pdl_enum_next(mut state, this_va, low_u32(a1), a2, a3))
+        4u64 => {
+            if lookup_face_exact(state, this_va, KIND_DESC_LIST, 4u32).is_none() { return hr_ret(E_INVALIDARG) }
+            hr_ret(E_NOTIMPL)
+        }
+        5u64 => {
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 4u32) else { return hr_ret(E_INVALIDARG) }
+            let .Some(o) = state.desc_lists.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if o.retired {
+                state.desc_lists.insert(id, move o)
+                return hr_ret(E_INVALIDARG)
+            }
+            o.cursor = 0u64
+            state.desc_lists.insert(id, move o)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if !p163_writable(a1, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a1, 0u64)
+            let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 4u32) else { return hr_ret(E_INVALIDARG) }
+            let cursor = match state.desc_lists.get_view(id) {
+                .Some(o) => if o.retired { return hr_ret(E_INVALIDARG) } else { o.cursor }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let .Some(items) = pdl_snapshot_retained(mut state, id) else { return hr_ret(E_INVALIDARG) }
+            let cid = match pdl_create_registered(mut state, move items, cursor) {
+                .Ok(v) => v
+                .Err(hr) => return hr_ret(hr)
+            }
+            let hr = pdl_qi_iid(mut state, cid, IID_IENUM_UNKNOWN, a1)
+            let _ = pdl_release(mut state, cid)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn pdl_override_with(
+    mut state: PropsysBState,
+    this_va: u64,
+    elems_va: u64,
+    count_u32: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 3u32) else { return E_INVALIDARG }
+    if count_u32 == 0u32 { return S_OK }
+    let count = count_u32.to_u64()
+    if count > MAX_DESC_LIST { return E_OUTOFMEMORY }
+    let .Some(bytes) = checked_mul64(count, 16u64) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    if !p163_readable(elems_va, bytes) { return E_INVALIDARG }
+    if !pdl_pin(mut state, id) { return E_INVALIDARG }
+    if !cb_enter(mut state) { pdl_unpin(mut state, id); return E_FAIL }
+    let overrides: Vec<OverrideElem> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let entry = elems_va + i * 16u64
+        let pk_ptr = guest_rd_u64(entry) ?? 0u64
+        let .Some(pk) = read_pkey_checked(pk_ptr) else {
+            cb_leave(mut state)
+            pdl_unpin(mut state, id)
+            return E_INVALIDARG
+        }
+        overrides.push(OverrideElem {
+            key: pk
+            mask: guest_rd_u32(entry + 8u64)
+            flags: guest_rd_u32(entry + 12u64)
+        })
+    }
+    let .Some(items) = pdl_snapshot_retained(mut state, id) else {
+        cb_leave(mut state)
+        pdl_unpin(mut state, id)
+        return E_INVALIDARG
+    }
+    let keys: Vec<Option<PropertyKey>> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        keys.push(pdl_get_desc_key(mut state, items[i]).ok())
+    }
+    let fva = heap_alloc_zero(mut state, 4u64)
+    let out_idx: u64 = 0u64
+    for oi in 0u64..overrides.len() {
+        if out_idx >= items.len() { break }
+        let ov = overrides[oi]
+        let found: Option<u64> = .None
+        for j in out_idx..items.len() {
+            if keys[j] is .Some(k) {
+                if k == ov.key {
+                    found = .Some(j)
+                    break
+                }
+            }
+        }
+        if found is .Some(fidx) {
+            let item = items[fidx]
+            let key_opt = keys[fidx]
+            if ov.mask != 0u32 {
+                let cur_override: Option<u32> = if fva != 0u64 {
+                    guest_wr_u32(fva, 0u32)
+                    if p163_call_slot(mut state, item, 9u64, fva, 0u64, 0u64, 0u64, 0u64) >= 0i32 {
+                        .Some(guest_rd_u32(fva))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                let r = PropsysBHost.ps_create_propdesc_by_key_masked(
+                    ov.key, cur_override, ov.mask, ov.flags, IID_IPROPERTY_DESCRIPTION,
+                )
+                if r.hr >= 0i32 && p163_method_target(state, r.ptr, 2u64).is_some() {
+                    safe_release_raw(mut state, item)
+                    item = r.ptr
+                }
+            }
+            // Move item & key_opt from fidx down to out_idx preserving relative order.
+            let k = fidx
+            while k > out_idx {
+                items[k] = items[k - 1u64]
+                keys[k] = keys[k - 1u64]
+                k -= 1u64
+            }
+            items[out_idx] = item
+            keys[out_idx] = key_opt
+            out_idx += 1u64
+        }
+    }
+    heap_free_raw(mut state, fva)
+    let res = pdl_replace_items(mut state, id, move items, S_OK, false)
+    cb_leave(mut state)
+    pdl_unpin(mut state, id)
+    res
+}
+
+priv fn pdl_enum_next(
+    mut state: PropsysBState,
+    this_va: u64,
+    celt_u32: u32,
+    rgelt_va: u64,
+    fetched_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if fetched_va != 0u64 {
+        if !p163_writable(fetched_va, 4u64) { return E_POINTER }
+        guest_wr_u32(fetched_va, 0u32)
+    }
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 4u32) else { return E_INVALIDARG }
+    if celt_u32 == 0u32 { return E_INVALIDARG }
+    let celt = celt_u32.to_u64()
+    if celt > MAX_DESC_LIST { return E_OUTOFMEMORY }
+    if celt > 1u64 && fetched_va == 0u64 { return E_INVALIDARG }
+    let .Some(bytes) = checked_mul64(celt, 8u64) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    if !p163_writable(rgelt_va, bytes) { return E_POINTER }
+    if fetched_va != 0u64 && ranges_overlap(rgelt_va, bytes, fetched_va, 4u64) { return E_INVALIDARG }
+    for i in 0u64..celt { guest_wr_u64(rgelt_va + i * 8u64, 0u64) }
+    if !pdl_pin(mut state, id) { return E_INVALIDARG }
+    if !cb_enter(mut state) { pdl_unpin(mut state, id); return E_FAIL }
+
+    let start_cursor: u64 = 0u64
+    let batch: Vec<u64> = []
+    let retired = false
+    if state.desc_lists.remove(id) is .Some(o) {
+        if o.retired {
+            retired = true
+        } else {
+            start_cursor = o.cursor
+            let avail = if o.items.len() > start_cursor { o.items.len() - start_cursor } else { 0u64 }
+            let take = if avail < celt { avail } else { celt }
+            for i in 0u64..take { batch.push(o.items[start_cursor + i]) }
+            o.cursor = start_cursor + take
+        }
+        state.desc_lists.insert(id, move o)
+    } else {
+        retired = true
+    }
+    if retired {
+        cb_leave(mut state)
+        pdl_unpin(mut state, id)
+        return E_INVALIDARG
+    }
+    let end_cursor = start_cursor + batch.len()
+    let retained: Vec<u64> = Vec.with_capacity(batch.len())
+    let fail = for i in 0u64..batch.len() {
+        match p163_retain(mut state, batch[i]) {
+            .Some(r) => retained.push(r)
+            .None => break true
+        }
+    } else {
+        false
+    }
+    if fail || !p163_writable(rgelt_va, bytes) || (fetched_va != 0u64 && !p163_writable(fetched_va, 4u64)) {
+        pdl_release_vec(mut state, retained)
+        if state.desc_lists.remove(id) is .Some(o) {
+            if !o.retired && o.cursor == end_cursor { o.cursor = start_cursor }
+            state.desc_lists.insert(id, move o)
+        }
+        cb_leave(mut state)
+        pdl_unpin(mut state, id)
+        return E_POINTER
+    }
+    let fetched = retained.len()
+    for i in 0u64..fetched { guest_wr_u64(rgelt_va + i * 8u64, retained[i]) }
+    if fetched_va != 0u64 { guest_wr_u32(fetched_va, fetched.to_u32()) }
+    cb_leave(mut state)
+    pdl_unpin(mut state, id)
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+/// `#416`: `HRESULT PSCreatePropertyDescriptionList(REFIID riid, void **ppv)`
+pub fn propsys_ordinal_416(
+    mut state: PropsysBState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !p163_writable(ppv_va, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = read_guid_checked(riid_va) else { return E_INVALIDARG }
+    let id = match pdl_create_registered(mut state, [], 0u64) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let hr = pdl_qi_iid(mut state, id, iid, ppv_va)
+    let _ = pdl_release(mut state, id)
+    hr
+}

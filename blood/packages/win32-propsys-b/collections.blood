@@ -1,0 +1,885 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/collections.rs.
+// Adapted from Wine 12.0-rc2 dlls/propsys/{propsys.spec,propvar.c,tests/propsys.c}
+// (Copyright 2008 James Hawkins for CodeWeavers) and include/propidl.idl
+// (LGPL-2.1-or-later). Wine tests copyright 2006 Paul Vriens, 2010 Andrew Nguyen,
+// 2012 Vincent Povirk.
+
+/// Win64 `PROPVARIANT` vector and `VARIANT` `SAFEARRAY` collection helpers
+/// covering all 83 `collections.rs` exports plus cross-slice helpers
+/// (`collections_single`, `collections_change_type`, `collections_compare`,
+/// `collections_format_collection`).
+namespace win32_propsys_b
+
+priv const FORM_PROPERTY: u32 = 0u32
+priv const FORM_AUTOMATION: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+priv struct ValuesView {
+    vt: u16
+    stride: u64
+    count: u32
+    data: u64
+    array: u64
+}
+
+priv fn coll_width(vt: u16) -> Result<u64, i32> {
+    match vt {
+        VT_I1 | VT_UI1 => .Ok(1u64)
+        VT_I2 | VT_UI2 | VT_BOOL => .Ok(2u64)
+        VT_I4 | VT_UI4 | VT_R4 => .Ok(4u64)
+        VT_I8 | VT_UI8 | VT_R8 | VT_DATE | VT_FILETIME | VT_LPSTR | VT_LPWSTR | VT_BSTR => .Ok(8u64)
+        VT_CLSID => .Ok(16u64)
+        VT_VARIANT => .Ok(24u64)
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn array_count(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if psa == 0u64 || PropsysBHost.safe_array_get_dim(psa) != 1u32 { return 0u32 }
+    if !readable_ptr(psa + 24u64, 4u64) { return 0u32 }
+    guest_rd_u32(psa + 24u64)
+}
+
+priv fn element_count(value_va: u64, form: u32) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if value_va == 0u64 || !readable_ptr(value_va, 24u64) { return 0u32 }
+    let vt = pv_vt(value_va)
+    if vt == VT_EMPTY || vt == VT_NULL { return 0u32 }
+    let kind = vt & (VT_TYPEMASK ^ 0xFFFFu16)
+    if kind == VT_VECTOR && form == FORM_PROPERTY {
+        guest_rd_u32(value_va + 8u64)
+    } else if kind == VT_ARRAY {
+        array_count(guest_rd_u64(value_va + 8u64) ?? 0u64)
+    } else if kind == 0u16 {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+priv fn values_unlock(v: ValuesView) needs { PropsysBHost } {
+    if v.array != 0u64 {
+        let _ = PropsysBHost.safe_array_unaccess_data(v.array)
+    }
+}
+
+priv fn values_read(
+    value_va: u64,
+    form: u32,
+    expected: u16,
+    scalar_allowed: bool,
+) -> Result<ValuesView, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if value_va == 0u64 { return .Err(E_INVALIDARG) }
+    if !readable_ptr(value_va, 24u64) { return .Err(E_POINTER) }
+    let vt = pv_vt(value_va)
+    let base = vt & VT_TYPEMASK
+    if base != expected && !(expected == VT_LPWSTR && base == VT_BSTR) {
+        return .Err(E_INVALIDARG)
+    }
+    if form == FORM_AUTOMATION && (base == VT_LPSTR || base == VT_LPWSTR || base == VT_CLSID || base == VT_FILETIME) {
+        return .Err(E_INVALIDARG)
+    }
+    let size = match coll_width(base) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let v = ValuesView { vt: base, stride: size, count: 1u32, data: value_va + 8u64, array: 0u64 }
+    let kind = vt & (VT_TYPEMASK ^ 0xFFFFu16)
+    if kind == 0u16 && scalar_allowed {
+        if base == VT_CLSID {
+            v.data = guest_rd_u64(value_va + 8u64) ?? 0u64
+        }
+    } else if kind == VT_VECTOR && form == FORM_PROPERTY {
+        v.count = guest_rd_u32(value_va + 8u64)
+        v.data = guest_rd_u64(value_va + 16u64) ?? 0u64
+    } else if kind == VT_ARRAY && base != VT_LPWSTR && base != VT_LPSTR && base != VT_FILETIME && base != VT_CLSID {
+        let arr = guest_rd_u64(value_va + 8u64) ?? 0u64
+        if arr == 0u64
+            || PropsysBHost.safe_array_get_dim(arr) != 1u32
+            || PropsysBHost.safe_array_get_elemsize(arr).to_u64() != size
+        {
+            return .Err(E_INVALIDARG)
+        }
+        let decl = PropsysBHost.safe_array_get_vartype(arr)
+        if decl.hr == S_OK && decl.value != base {
+            return .Err(E_INVALIDARG)
+        }
+        let acc = PropsysBHost.safe_array_access_data(arr)
+        if acc.hr < 0i32 { return .Err(acc.hr) }
+        v.array = arr
+        v.data = acc.ptr
+        v.count = array_count(arr)
+    } else {
+        return .Err(E_INVALIDARG)
+    }
+    if v.count != 0u32 && v.data == 0u64 {
+        values_unlock(v)
+        return .Err(E_INVALIDARG)
+    }
+    if checked_mul32(v.count, size.to_u32()).is_none() {
+        values_unlock(v)
+        return .Err(HRESULT_ARITHMETIC_OVERFLOW)
+    }
+    .Ok(v)
+}
+
+priv fn values_at(
+    v: ValuesView,
+    index: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if index >= v.count { return .Err(E_INVALIDARG) }
+    let idx: u64 = if v.vt == VT_BSTR && v.array != 0u64 {
+        if !readable_ptr(v.array + 28u64, 4u64) { return .Err(E_POINTER) }
+        let lower = guest_rd_u32(v.array + 28u64).cast_signed().to_i64()
+        let offset = index.cast_signed().to_i64() - lower
+        if offset < 0i64 || offset >= v.count.to_u64().cast_signed() {
+            return .Err(DISP_E_BADINDEX)
+        }
+        offset.cast_unsigned()
+    } else {
+        index.to_u64()
+    }
+    .Ok(v.data + idx * v.stride)
+}
+
+priv fn unpack_values(
+    mut state: PropsysBState,
+    vt: u16,
+    data_va: u64,
+    count: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if count == 0u32 { return S_OK }
+    if out_va == 0u64 { return E_INVALIDARG }
+    let n = count.to_u64()
+    if vt == VT_BOOL {
+        for i in 0u64..n {
+            let flag = guest_rd_u16(data_va + i * 2u64)
+            let b: u32 = if flag != 0u16 { 1u32 } else { 0u32 }
+            guest_wr_u32(out_va + i * 4u64, b)
+        }
+        return S_OK
+    }
+    if vt == VT_BSTR || vt == VT_LPWSTR {
+        for i in 0u64..n {
+            let src = guest_rd_u64(data_va + i * 8u64) ?? 0u64
+            let units = read_wide_units_unbounded(src)
+            let text = task_alloc_wide_units(mut state, units)
+            if text == 0u64 {
+                for j in 0u64..i {
+                    let slot = out_va + j * 8u64
+                    let prev = guest_rd_u64(slot) ?? 0u64
+                    task_free(mut state, prev)
+                    guest_wr_u64(slot, 0u64)
+                }
+                return E_OUTOFMEMORY
+            }
+            guest_wr_u64(out_va + i * 8u64, text)
+        }
+        return S_OK
+    }
+    let .Ok(size) = coll_width(vt) else { return E_INVALIDARG }
+    guest_copy(out_va, data_va, n * size)
+    S_OK
+}
+
+priv fn coll_get_elem(
+    mut state: PropsysBState,
+    value_va: u64,
+    form: u32,
+    vt: u16,
+    index: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if vt == VT_LPWSTR || vt == VT_BSTR {
+        write_null_out(out_va)
+    }
+    let v = match values_read(value_va, form, vt, true) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let hr = match values_at(v, index) {
+        .Ok(src) => unpack_values(mut state, v.vt, src, 1u32, out_va)
+        .Err(e) => e
+    }
+    values_unlock(v)
+    hr
+}
+
+priv fn coll_extract(
+    mut state: PropsysBState,
+    value_va: u64,
+    form: u32,
+    vt: u16,
+    out_va: u64,
+    capacity: u32,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if count_va == 0u64 { return E_INVALIDARG }
+    if !writable_ptr(count_va, 4u64) { return E_POINTER }
+    guest_wr_u32(count_va, 0u32)
+    let v = match values_read(value_va, form, vt, false) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let hr = if v.count > capacity {
+        TYPE_E_BUFFERTOOSMALL
+    } else {
+        let uhr = unpack_values(mut state, v.vt, v.data, v.count, out_va)
+        if uhr >= 0i32 {
+            guest_wr_u32(count_va, v.count)
+        }
+        uhr
+    }
+    values_unlock(v)
+    hr
+}
+
+priv fn coll_extract_alloc(
+    mut state: PropsysBState,
+    value_va: u64,
+    form: u32,
+    vt: u16,
+    out_elem_size: u32,
+    out_va: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    write_null_out(out_va)
+    if count_va == 0u64 { return E_INVALIDARG }
+    if !writable_ptr(count_va, 4u64) { return E_POINTER }
+    guest_wr_u32(count_va, 0u32)
+    if out_va == 0u64 { return E_INVALIDARG }
+    let v = match values_read(value_va, form, vt, false) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let hr = match checked_mul32(v.count, out_elem_size) {
+        .None => HRESULT_ARITHMETIC_OVERFLOW
+        .Some(bytes) => {
+            let alloc_sz: u64 = if bytes == 0u32 { 1u64 } else { bytes.to_u64() }
+            let buf = task_alloc(mut state, alloc_sz)
+            if buf == 0u64 {
+                E_OUTOFMEMORY
+            } else {
+                let uhr = unpack_values(mut state, v.vt, v.data, v.count, buf)
+                if uhr < 0i32 {
+                    task_free(mut state, buf)
+                    uhr
+                } else {
+                    guest_wr_u64(out_va, buf)
+                    guest_wr_u32(count_va, v.count)
+                    S_OK
+                }
+            }
+        }
+    }
+    values_unlock(v)
+    hr
+}
+
+/// `HRESULT VariantToBuffer(REFVARIANT varIn, void *pv, UINT cb)`
+pub fn variant_to_buffer(
+    value_va: u64,
+    out_va: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if bytes != 0u32 && out_va == 0u64 { return E_INVALIDARG }
+    let v = match values_read(value_va, FORM_AUTOMATION, VT_UI1, false) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let hr = if bytes > v.count {
+        E_FAIL
+    } else {
+        if bytes > 0u32 { guest_copy(out_va, v.data, bytes.to_u64()) }
+        S_OK
+    }
+    values_unlock(v)
+    hr
+}
+
+priv fn scalar_copy(
+    mut state: PropsysBState,
+    vt: u16,
+    item_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if vt == VT_VARIANT {
+        let inner = pv_vt(item_va)
+        if inner == VT_VARIANT || (inner & (VT_BYREF | VT_ARRAY | VT_VECTOR | VT_RESERVED)) != 0u16 {
+            return DISP_E_TYPEMISMATCH
+        }
+        return host_pv_copy(mut state, out_va, item_va)
+    }
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    pv_set_vt(sc, vt)
+    let hr = if vt == VT_CLSID {
+        guest_wr_u64(sc + 8u64, item_va)
+        host_pv_copy(mut state, out_va, sc)
+    } else {
+        match coll_width(vt) {
+            .Ok(n) => {
+                guest_copy(sc + 8u64, item_va, n)
+                host_pv_copy(mut state, out_va, sc)
+            }
+            .Err(_) => DISP_E_BADVARTYPE
+        }
+    }
+    heap_free_raw(mut state, sc)
+    hr
+}
+
+priv fn init_element(
+    mut state: PropsysBState,
+    value_va: u64,
+    form: u32,
+    index: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 || value_va == out_va { return E_INVALIDARG }
+    if !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    if value_va == 0u64 { return E_INVALIDARG }
+    if !readable_ptr(value_va, 24u64) { return E_POINTER }
+    let full_vt = pv_vt(value_va)
+    if full_vt == VT_VARIANT { return E_INVALIDARG }
+    let vt = full_vt & VT_TYPEMASK
+    let v = match values_read(value_va, form, vt, true) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let hr = match values_at(v, index) {
+        .Err(e) => e
+        .Ok(src) => init_element_copy(mut state, vt, form, src, out_va)
+    }
+    values_unlock(v)
+    hr
+}
+
+priv fn init_element_copy(
+    mut state: PropsysBState,
+    vt: u16,
+    form: u32,
+    src_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if vt == VT_VARIANT && form == FORM_AUTOMATION {
+        return PropsysBHost.variant_copy(out_va, src_va)
+    }
+    if vt == VT_VARIANT || vt == VT_CLSID || vt == VT_LPSTR {
+        return scalar_copy(mut state, vt, src_va, out_va)
+    }
+    if vt == VT_BSTR {
+        let text = guest_rd_u64(src_va) ?? 0u64
+        let bstr = PropsysBHost.sys_alloc_string_len(text, bstr_len(text))
+        if bstr == 0u64 { return E_OUTOFMEMORY }
+        guest_wr_u64(out_va + 8u64, bstr)
+        pv_set_vt(out_va, vt)
+        return S_OK
+    }
+    if vt == VT_LPWSTR {
+        let hr = unpack_values(mut state, vt, src_va, 1u32, out_va + 8u64)
+        if hr < 0i32 { return hr }
+        pv_set_vt(out_va, vt)
+        return S_OK
+    }
+    let .Ok(size) = coll_width(vt) else { return E_INVALIDARG }
+    guest_copy(out_va + 8u64, src_va, size)
+    pv_set_vt(out_va, vt)
+    S_OK
+}
+
+priv fn pack_values(
+    mut state: PropsysBState,
+    vt: u16,
+    src_va: u64,
+    count: u32,
+    data_va: u64,
+    bytes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if count == 0u32 { return S_OK }
+    if data_va == 0u64 { return E_OUTOFMEMORY }
+    if src_va == 0u64 {
+        guest_zero(data_va, bytes)
+        return S_OK
+    }
+    let n = count.to_u64()
+    if vt == VT_BOOL {
+        for i in 0u64..n {
+            let flag = guest_rd_u32(src_va + i * 4u64).cast_signed()
+            let vb: u16 = if flag == FALSE { 0u16 } else { 0xFFFFu16 }
+            guest_wr_u16(data_va + i * 2u64, vb)
+        }
+        return S_OK
+    }
+    if vt == VT_BSTR {
+        for i in 0u64..n {
+            let text = guest_rd_u64(src_va + i * 8u64) ?? 0u64
+            let bstr = if text == 0u64 {
+                PropsysBHost.sys_alloc_string_len(0u64, 0u32)
+            } else {
+                let units = read_wide_units_unbounded(text)
+                if units.len() > U32_MAX_U64 { return E_OUTOFMEMORY }
+                PropsysBHost.sys_alloc_string_len(text, units.len().to_u32())
+            }
+            if bstr == 0u64 { return E_OUTOFMEMORY }
+            guest_wr_u64(data_va + i * 8u64, bstr)
+        }
+        return S_OK
+    }
+    if vt == VT_DATE {
+        let sc = match scratch_alloc(mut state, 24u64) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        let res: i32 = S_OK
+        for i in 0u64..n {
+            pv_init(sc)
+            let hr = PropsysBHost.init_variant_from_file_time(src_va + i * 8u64, sc)
+            if hr < 0i32 {
+                res = hr
+                break
+            }
+            guest_copy(data_va + i * 8u64, sc + 8u64, 8u64)
+        }
+        heap_free_raw(mut state, sc)
+        return res
+    }
+    guest_copy(data_va, src_va, bytes)
+    S_OK
+}
+
+priv fn coll_init_array(
+    mut state: PropsysBState,
+    src_va: u64,
+    count: u32,
+    vt: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    if count != 0u32 && src_va == 0u64 { return E_INVALIDARG }
+    let .Ok(size) = coll_width(vt) else { return E_INVALIDARG }
+    let .Some(bytes) = checked_mul32(count, size.to_u32()) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let psa = PropsysBHost.safe_array_create_vector(vt, 0i32, count)
+    let data = match safe_array_begin(psa) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let fill_hr = pack_values(mut state, vt, src_va, count, data, bytes.to_u64())
+    safe_array_finish(psa, vt, out_va, fill_hr)
+}
+
+priv fn coll_init_vector(
+    mut state: PropsysBState,
+    src_va: u64,
+    count: u32,
+    vt: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    let .Ok(size) = coll_width(vt) else { return E_INVALIDARG }
+    let .Some(bytes) = checked_mul32(count, size.to_u32()) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let alloc_sz: u64 = if bytes == 0u32 { 1u64 } else { bytes.to_u64() }
+    let data = task_alloc(mut state, alloc_sz)
+    if data == 0u64 { return E_OUTOFMEMORY }
+    let hr = if vt == VT_DATE {
+        if bytes != 0u32 {
+            if src_va == 0u64 {
+                guest_zero(data, bytes.to_u64())
+            } else {
+                guest_copy(data, src_va, bytes.to_u64())
+            }
+        }
+        S_OK
+    } else {
+        pack_values(mut state, vt, src_va, count, data, bytes.to_u64())
+    }
+    if hr < 0i32 {
+        task_free(mut state, data)
+        return hr
+    }
+    guest_wr_u32(out_va + 8u64, count)
+    guest_wr_u64(out_va + 16u64, data)
+    pv_set_vt(out_va, VT_VECTOR | vt)
+    S_OK
+}
+
+/// `HRESULT InitPropVariantFromStringAsVector(PCWSTR psz, PROPVARIANT *ppropvar)`
+pub fn init_prop_variant_from_string_as_vector(
+    mut state: PropsysBState,
+    src_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    let units = read_wide_units_unbounded(src_va)
+    if units.is_empty() { return S_OK }
+    units.push(0u16)
+    let start: u64 = 0u64
+    let spans: Vec<(u64, u64)> = []
+    for sep in 0u64..units.len() {
+        let ch = units[sep]
+        if ch != 0x003Bu16 && ch != 0u16 { continue }
+        let s = start
+        let e = sep
+        while s < e && is_unicode_whitespace_u16(units[s]) { s += 1u64 }
+        while s < e && is_unicode_whitespace_u16(units[e - 1u64]) { e -= 1u64 }
+        if s < e {
+            units[e] = 0u16
+            spans.push((s, e))
+        }
+        start = sep + 1u64
+    }
+    if spans.is_empty() { return S_OK }
+    if spans.len() > U32_MAX_U64 { return HRESULT_ARITHMETIC_OVERFLOW }
+    let text_bytes = units.len() * 2u64
+    let ptrs_bytes = spans.len() * 8u64
+    let text_va = match scratch_alloc(mut state, text_bytes) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let ptrs_va = match scratch_alloc(mut state, ptrs_bytes) {
+        .Ok(p) => p
+        .Err(hr) => {
+            heap_free_raw(mut state, text_va)
+            return hr
+        }
+    }
+    let raw = units_to_le_bytes(units)
+    guest_write_bytes(text_va, raw)
+    for i in 0u64..spans.len() {
+        let (s, _) = spans[i]
+        guest_wr_u64(ptrs_va + i * 8u64, text_va + s * 2u64)
+    }
+    let hr = host_init_pv_string_vector(mut state, ptrs_va, spans.len().to_u32(), out_va)
+    heap_free_raw(mut state, ptrs_va)
+    heap_free_raw(mut state, text_va)
+    hr
+}
+
+/// `HRESULT InitPropVariantVectorFromPropVariant(REFPROPVARIANT propvarSingle, PROPVARIANT *ppropvarVector)`
+pub fn init_prop_variant_vector_from_prop_variant(
+    mut state: PropsysBState,
+    value_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if out_va == 0u64 || value_va == out_va { return E_INVALIDARG }
+    if !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    if value_va == 0u64 { return E_INVALIDARG }
+    if !readable_ptr(value_va, 24u64) { return E_POINTER }
+    let vt = pv_vt(value_va)
+    match vt {
+        VT_LPWSTR | VT_BSTR => {
+            let s = guest_rd_u64(value_va + 8u64) ?? 0u64
+            init_prop_variant_from_string_as_vector(mut state, s, out_va)
+        }
+        VT_BOOL => {
+            let sc = match scratch_alloc(mut state, 4u64) {
+                .Ok(p) => p
+                .Err(hr) => return hr
+            }
+            let flag = guest_rd_u16(value_va + 8u64)
+            guest_wr_u32(sc, if flag != 0u16 { 1u32 } else { 0u32 })
+            let hr = coll_init_vector(mut state, sc, 1u32, VT_BOOL, out_va)
+            heap_free_raw(mut state, sc)
+            hr
+        }
+        VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_R8 | VT_DATE | VT_FILETIME => {
+            coll_init_vector(mut state, value_va + 8u64, 1u32, vt, out_va)
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+/// Cross-slice helper matching `collections::single`: extract the sole scalar
+/// element of a 1-element `VT_VECTOR` or `VT_ARRAY` into a 24-byte `PROPVARIANT`.
+pub fn collections_single(
+    mut state: PropsysBState,
+    value_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if value_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    if !readable_ptr(value_va, 24u64) || !writable_ptr(out_va, 24u64) { return E_POINTER }
+    pv_init(out_va)
+    let base = pv_vt(value_va) & VT_TYPEMASK
+    let v = match values_read(value_va, FORM_PROPERTY, base, false) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let hr = if v.count != 1u32 {
+        TYPE_E_TYPEMISMATCH
+    } else {
+        scalar_copy(mut state, base, v.data, out_va)
+    }
+    values_unlock(v)
+    hr
+}
+
+/// Cross-slice helper matching `collections::change_type` for `PropVariantChangeType`.
+pub fn collections_change_type(
+    mut state: PropsysBState,
+    src_va: u64,
+    flags: i32,
+    target: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let source = pv_vt(src_va)
+    let source_base = source & VT_TYPEMASK
+    let result_base = target & VT_TYPEMASK
+    let target_form = target & (VT_TYPEMASK ^ 0xFFFFu16)
+    let bad_arr_res = target_form == VT_ARRAY
+        && (result_base == VT_LPSTR || result_base == VT_LPWSTR || result_base == VT_CLSID || result_base == VT_FILETIME)
+    let bad_arr_src = (source & (VT_TYPEMASK ^ 0xFFFFu16)) == VT_ARRAY
+        && (source_base == VT_LPSTR || source_base == VT_LPWSTR || source_base == VT_CLSID || source_base == VT_FILETIME)
+    if (target_form != 0u16 && target_form != VT_VECTOR && target_form != VT_ARRAY) || bad_arr_res || bad_arr_src {
+        return DISP_E_BADVARTYPE
+    }
+    if target_form == 0u16 {
+        let sc = match scratch_alloc(mut state, 24u64) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        let shr = collections_single(mut state, src_va, sc)
+        let hr = if shr < 0i32 {
+            shr
+        } else {
+            PropsysBHost.prop_variant_change_type(out_va, sc, flags, target)
+        }
+        let _ = host_pv_clear(mut state, sc)
+        heap_free_raw(mut state, sc)
+        return hr
+    }
+    let src_kind = source & (VT_TYPEMASK ^ 0xFFFFu16)
+    let src_vals: Option<ValuesView> = if src_kind == 0u16 {
+        .None
+    } else if src_kind == VT_ARRAY || src_kind == VT_VECTOR {
+        match values_read(src_va, FORM_PROPERTY, source_base, false) {
+            .Ok(v) => .Some(v)
+            .Err(hr) => return hr
+        }
+    } else {
+        return DISP_E_BADVARTYPE
+    }
+    let hr = change_type_body(mut state, src_va, src_vals, source_base, flags, target_form, result_base, out_va)
+    if src_vals is .Some(v) { values_unlock(v) }
+    hr
+}
+
+priv fn change_type_body(
+    mut state: PropsysBState,
+    src_va: u64,
+    src_vals: Option<ValuesView>,
+    source_base: u16,
+    flags: i32,
+    target_form: u16,
+    result_base: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let count: u32 = match src_vals {
+        .Some(v) => v.count
+        .None => 1u32
+    }
+    let .Ok(n) = coll_width(result_base) else { return DISP_E_BADVARTYPE }
+    let .Some(bytes) = checked_mul32(count, n.to_u32()) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let data = if bytes == 0u32 { 0u64 } else { task_alloc(mut state, bytes.to_u64()) }
+    if bytes != 0u32 && data == 0u64 { return E_OUTOFMEMORY }
+
+    // 3 scratch PROPVARIANT slots: pending (0), current (24), tmp (48).
+    let sc = match scratch_alloc(mut state, 72u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            task_free(mut state, data)
+            return hr
+        }
+    }
+    let pending = sc
+    let current = sc + 24u64
+    let tmp = sc + 48u64
+    pv_set_vt(pending, VT_VECTOR | result_base)
+    guest_wr_u64(pending + 16u64, data)
+
+    let res: i32 = S_OK
+    for idx in 0u64..count.to_u64() {
+        pv_init(current)
+        let scalar_va = if src_vals is .Some(v) {
+            let item = v.data + idx * v.stride
+            let shr = scalar_copy(mut state, source_base, item, current)
+            if shr < 0i32 {
+                res = shr
+                break
+            }
+            current
+        } else {
+            src_va
+        }
+        let slot = data + idx * n
+        if result_base == VT_VARIANT {
+            let chr = host_pv_copy(mut state, slot, scalar_va)
+            let _ = host_pv_clear(mut state, current)
+            if chr < 0i32 {
+                res = chr
+                break
+            }
+        } else {
+            pv_init(tmp)
+            let chr = PropsysBHost.prop_variant_change_type(tmp, scalar_va, flags, result_base)
+            let _ = host_pv_clear(mut state, current)
+            if chr < 0i32 {
+                let _ = host_pv_clear(mut state, tmp)
+                res = chr
+                break
+            }
+            if result_base == VT_CLSID {
+                let ptr = guest_rd_u64(tmp + 8u64) ?? 0u64
+                if ptr == 0u64 {
+                    let _ = host_pv_clear(mut state, tmp)
+                    res = E_INVALIDARG
+                    break
+                }
+                guest_copy(slot, ptr, 16u64)
+                let _ = host_pv_clear(mut state, tmp)
+            } else {
+                guest_copy(slot, tmp + 8u64, n)
+                pv_init(tmp)
+            }
+        }
+        guest_wr_u32(pending + 8u64, (idx + 1u64).to_u32())
+    }
+    if res >= 0i32 {
+        if target_form == VT_ARRAY {
+            res = pv_to_variant_inner(mut state, pending, out_va, 0u32)
+        } else {
+            guest_copy(out_va, pending, 24u64)
+            pv_init(pending)
+        }
+    }
+    let _ = host_pv_clear(mut state, pending)
+    heap_free_raw(mut state, sc)
+    res
+}
+
+/// Cross-slice helper matching `collections::compare` for `PropVariantCompareEx`.
+pub fn collections_compare(
+    mut state: PropsysBState,
+    left_va: u64,
+    right_va: u64,
+    unit: i32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let base = pv_vt(left_va) & VT_TYPEMASK
+    let .Ok(a) = values_read(left_va, FORM_PROPERTY, base, false) else { return -1i32 }
+    let b = match values_read(right_va, FORM_PROPERTY, base, false) {
+        .Ok(r) => r
+        .Err(_) => {
+            values_unlock(a)
+            return -1i32
+        }
+    }
+    let sc = heap_alloc_zero(mut state, 48u64)
+    if sc == 0u64 {
+        values_unlock(b)
+        values_unlock(a)
+        return -1i32
+    }
+    let first = sc
+    let second = sc + 24u64
+    let n = if a.count < b.count { a.count.to_u64() } else { b.count.to_u64() }
+    let res: i32 = 0i32
+    let decided = for i in 0u64..n {
+        pv_init(first)
+        pv_init(second)
+        let h1 = scalar_copy(mut state, a.vt, a.data + i * a.stride, first)
+        let h2 = if h1 >= 0i32 { scalar_copy(mut state, b.vt, b.data + i * b.stride, second) } else { h1 }
+        if h1 < 0i32 || h2 < 0i32 {
+            let _ = host_pv_clear(mut state, first)
+            let _ = host_pv_clear(mut state, second)
+            res = -1i32
+            break true
+        }
+        let ord = PropsysBHost.prop_variant_compare_ex(first, second, unit, flags) ?? -1i32
+        let _ = host_pv_clear(mut state, first)
+        let _ = host_pv_clear(mut state, second)
+        if ord != 0i32 {
+            res = ord
+            break true
+        }
+    } else {
+        false
+    }
+    heap_free_raw(mut state, sc)
+    if !decided {
+        res = if a.count < b.count { -1i32 } else if a.count > b.count { 1i32 } else { 0i32 }
+    }
+    values_unlock(b)
+    values_unlock(a)
+    res
+}
+
+/// Cross-slice helper matching `collections::format_collection` (`"; "` joined).
+pub fn collections_format_collection(
+    mut state: PropsysBState,
+    value_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let base = pv_vt(value_va) & VT_TYPEMASK
+    let v = match values_read(value_va, FORM_PROPERTY, base, false) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            values_unlock(v)
+            return hr
+        }
+    }
+    pv_set_vt(sc, base)
+    let units: Vec<u16> = []
+    let res: i32 = S_OK
+    for idx in 0u64..v.count.to_u64() {
+        let item = v.data + idx * v.stride
+        let input = if base == VT_VARIANT {
+            let ivt = pv_vt(item)
+            if (ivt & (VT_TYPEMASK ^ 0xFFFFu16)) != 0u16 || ivt == VT_VARIANT {
+                res = DISP_E_TYPEMISMATCH
+                break
+            }
+            item
+        } else if base == VT_CLSID {
+            guest_wr_u64(sc + 8u64, item)
+            sc
+        } else {
+            guest_copy(sc + 8u64, item, v.stride)
+            sc
+        }
+        let sr = PropsysBHost.prop_variant_to_string_alloc(input)
+        if sr.hr < 0i32 {
+            res = sr.hr
+            break
+        }
+        if idx != 0u64 {
+            units.push(0x003Bu16)
+            units.push(0x0020u16)
+        }
+        let part = read_wide_units_unbounded(sr.ptr)
+        for j in 0u64..part.len() { units.push(part[j]) }
+        task_free(mut state, sr.ptr)
+    }
+    heap_free_raw(mut state, sc)
+    values_unlock(v)
+    if res < 0i32 { return res }
+    let text = task_alloc_wide_units(mut state, units)
+    if text == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_u64(out_va, text)
+    S_OK
+}

@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/structured.rs.
+// Based on the Windows propsys.h contract and Wine 12.0-rc2 include/propidl.idl
+// (Copyright 2002 Ove Kaaven, 2004 Francois Gouget, 2005 Juan Lang) and
+// dlls/propsys/tests/propsys.c (Copyright 2006 Paul Vriens, 2010 Andrew Nguyen,
+// 2012 Vincent Povirk). (LGPL-2.1-or-later.)
+
+/// `PSCreatePropertyStoreFromPropertySetStorage` and the `IPropertyStore`
+/// wrapper over `IPropertySetStorage` (`FromSets`).
+namespace win32_propsys_b
+
+@derive(Copy, Eq, Show)
+priv struct PendingProp {
+    key: PropertyKey
+    cell_id: u32
+}
+
+priv struct FromSetsObj {
+    refs: u32
+    pins: u32
+    retired: bool
+    base_va: u64
+    source_va: u64
+    mode: u32
+    pending: Vec<PendingProp>
+    committing: bool
+}
+
+priv fn fs_pin(mut state: PropsysBState, id: u32) -> bool {
+    let .Some(o) = state.from_sets.remove(id) else { return false }
+    if o.retired {
+        state.from_sets.insert(id, move o)
+        return false
+    }
+    o.pins += 1u32
+    state.from_sets.insert(id, move o)
+    true
+}
+
+priv fn fs_unpin(
+    mut state: PropsysBState,
+    id: u32,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.from_sets.remove(id) else { return }
+    if o.pins > 0u32 { o.pins -= 1u32 }
+    if o.retired && o.pins == 0u32 {
+        let src = o.source_va
+        let pending_ids: Vec<u32> = Vec.with_capacity(o.pending.len())
+        for i in 0u64..o.pending.len() { pending_ids.push(o.pending[i].cell_id) }
+        let base = o.base_va
+        pv_cell_release_all(mut state, pending_ids)
+        if src != 0u64 { com_release(mut state, src) }
+        heap_free_raw(mut state, base)
+        return
+    }
+    state.from_sets.insert(id, move o)
+}
+
+priv fn fs_add_ref_id(mut state: PropsysBState, id: u32) -> u32 {
+    let .Some(o) = state.from_sets.remove(id) else { return 0u32 }
+    if o.retired {
+        state.from_sets.insert(id, move o)
+        return 0u32
+    }
+    if o.refs < 0xFFFF_FFFFu32 { o.refs += 1u32 }
+    let r = o.refs
+    state.from_sets.insert(id, move o)
+    r
+}
+
+priv fn fs_release_id(
+    mut state: PropsysBState,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(o) = state.from_sets.remove(id) else { return 0u32 }
+    if o.retired {
+        state.from_sets.insert(id, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.from_sets.insert(id, move o)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    let pending_ids: Vec<u32> = Vec.with_capacity(o.pending.len())
+    for i in 0u64..o.pending.len() { pending_ids.push(o.pending[i].cell_id) }
+    o.pending.clear()
+    let base = o.base_va
+    let free_now = o.pins == 0u32
+    detach_com_faces(mut state, base, 1u64)
+    if !free_now {
+        state.from_sets.insert(id, move o)
+        pv_cell_release_all(mut state, pending_ids)
+        return 0u32
+    }
+    let src = o.source_va
+    pv_cell_release_all(mut state, pending_ids)
+    if src != 0u64 { com_release(mut state, src) }
+    heap_free_raw(mut state, base)
+    0u32
+}
+
+priv fn fs_get_source(state: PropsysBState, id: u32) -> Option<u64> {
+    let .Some(o) = state.from_sets.get_view(id) else { return .None }
+    if o.retired || o.source_va == 0u64 { return .None }
+    .Some(o.source_va)
+}
+
+priv fn fs_enumerator(
+    mut state: PropsysBState,
+    source_va: u64,
+    slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let sc = match scratch_alloc(mut state, 8u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = com_call_slot(mut state, source_va, slot, sc, 0u64, 0u64, 0u64, 0u64)
+    let ptr = guest_rd_u64(sc) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if ptr == 0u64 { return .Err(E_FAIL) }
+    .Ok(ptr)
+}
+
+priv fn fs_enum_next(
+    mut state: PropsysBState,
+    enum_va: u64,
+    stat_va: u64,
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let fva = match scratch_alloc(mut state, 4u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = com_call_slot(mut state, enum_va, 3u64, 1u64, stat_va, fva, 0u64, 0u64)
+    let fetched = guest_rd_u32(fva)
+    heap_free_raw(mut state, fva)
+    if hr < 0i32 { return .Err(hr) }
+    if hr == S_FALSE && fetched == 0u32 { return .Ok(false) }
+    if fetched == 1u32 { return .Ok(true) }
+    .Err(STG_E_INVALIDHEADER)
+}
+
+priv fn fs_open_set(
+    mut state: PropsysBState,
+    sets_va: u64,
+    fmtid: port_bytes.Guid,
+    write: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    write_guid(sc, fmtid)
+    let flags = STGM_SHARE_EXCLUSIVE | if write { STGM_READWRITE } else { 0u32 }
+    let hr = com_call_slot(mut state, sets_va, 4u64, sc, flags.to_u64(), sc + 16u64, 0u64, 0u64)
+    let ptr = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if ptr == 0u64 { return .Err(E_FAIL) }
+    .Ok(ptr)
+}
+
+priv fn fs_create_set(
+    mut state: PropsysBState,
+    sets_va: u64,
+    fmtid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    write_guid(sc, fmtid)
+    let flags = (STGM_SHARE_EXCLUSIVE | STGM_READWRITE).to_u64()
+    let hr = com_call_slot(mut state, sets_va, 3u64, sc, 0u64, 0u64, flags, sc + 16u64)
+    let ptr = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if ptr == 0u64 { return .Err(E_FAIL) }
+    .Ok(ptr)
+}
+
+priv fn fs_collect_keys(
+    mut state: PropsysBState,
+    id: u32,
+) -> Result<Vec<PropertyKey>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(source_va) = fs_get_source(state, id) else { return .Err(E_INVALIDARG) }
+    let sets_va = match fs_enumerator(mut state, source_va, 6u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let set_buf = match scratch_alloc(mut state, 64u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_release(mut state, sets_va)
+            return .Err(hr)
+        }
+    }
+    let stat_buf = match scratch_alloc(mut state, 16u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            heap_free_raw(mut state, set_buf)
+            com_release(mut state, sets_va)
+            return .Err(hr)
+        }
+    }
+    let keys: Vec<PropertyKey> = []
+    let formats: Vec<port_bytes.Guid> = []
+    let ids: Vec<PropertyKey> = []
+    let err_hr: i32 = S_OK
+    loop {
+        guest_zero(set_buf, 64u64)
+        let more = match fs_enum_next(mut state, sets_va, set_buf) {
+            .Ok(b) => b
+            .Err(hr) => {
+                err_hr = hr
+                break
+            }
+        }
+        if !more { break }
+        let .Some(fmtid) = read_guid_opt(set_buf) else {
+            err_hr = E_POINTER
+            break
+        }
+        if guid_list_contains(formats, fmtid) {
+            err_hr = STG_E_INVALIDHEADER
+            break
+        }
+        formats.push(fmtid)
+        let stg_va = match fs_open_set(mut state, source_va, fmtid, false) {
+            .Ok(p) => p
+            .Err(hr) => {
+                err_hr = hr
+                break
+            }
+        }
+        let props_va = match fs_enumerator(mut state, stg_va, 11u64) {
+            .Ok(p) => p
+            .Err(hr) => {
+                com_release(mut state, stg_va)
+                err_hr = hr
+                break
+            }
+        }
+        loop {
+            guest_zero(stat_buf, 16u64)
+            let pmore = match fs_enum_next(mut state, props_va, stat_buf) {
+                .Ok(b) => b
+                .Err(hr) => {
+                    err_hr = hr
+                    break
+                }
+            }
+            if !pmore { break }
+            let name_va = guest_rd_u64(stat_buf) ?? 0u64
+            if name_va != 0u64 { task_free(mut state, name_va) }
+            let pid = guest_rd_u32(stat_buf + 8u64)
+            let key = PropertyKey { fmtid, pid }
+            if pkey_list_contains(ids, key) {
+                err_hr = STG_E_INVALIDHEADER
+                break
+            }
+            ids.push(key)
+            if pid >= 2u32 && pid < PID_LOCALE {
+                keys.push(key)
+            }
+        }
+        com_release(mut state, props_va)
+        com_release(mut state, stg_va)
+        if err_hr < 0i32 { break }
+    }
+    heap_free_raw(mut state, stat_buf)
+    heap_free_raw(mut state, set_buf)
+    com_release(mut state, sets_va)
+    if err_hr < 0i32 { return .Err(err_hr) }
+
+    let pending: Vec<PendingProp> = match state.from_sets.get_view(id) {
+        .Some(o) => {
+            let snap: Vec<PendingProp> = Vec.with_capacity(o.pending.len())
+            for i in 0u64..o.pending.len() { snap.push(o.pending[i]) }
+            move snap
+        }
+        .None => []
+    }
+    for i in 0u64..pending.len() {
+        let entry = pending[i]
+        let vt = match pv_cell_bytes(state, entry.cell_id) {
+            .Some(raw) => pv_raw_vt(raw)
+            .None => VT_EMPTY
+        }
+        if vt == VT_EMPTY {
+            let kept: Vec<PropertyKey> = []
+            for j in 0u64..keys.len() {
+                if keys[j] != entry.key { kept.push(keys[j]) }
+            }
+            keys = move kept
+        } else if !pkey_list_contains(ids, entry.key) {
+            ids.push(entry.key)
+            keys.push(entry.key)
+        }
+    }
+    .Ok(move keys)
+}
+
+priv fn fs_get_value_impl(
+    mut state: PropsysBState,
+    id: u32,
+    key: PropertyKey,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    pv_init(out_va)
+    let pending_cell: u32 = 0u32
+    if state.from_sets.get_view(id) is .Some(o) {
+        for i in 0u64..o.pending.len() {
+            if o.pending[i].key == key {
+                pending_cell = o.pending[i].cell_id
+                break
+            }
+        }
+    }
+    if pending_cell != 0u32 {
+        let .Some(raw) = pv_cell_bytes(state, pending_cell) else { return S_OK }
+        let sc = match scratch_alloc(mut state, 24u64) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        pv_write_raw(sc, raw)
+        let hr = host_pv_copy(mut state, out_va, sc)
+        heap_free_raw(mut state, sc)
+        return hr
+    }
+    let .Some(source_va) = fs_get_source(state, id) else { return E_INVALIDARG }
+    let stg_va = match fs_open_set(mut state, source_va, key.fmtid, false) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if hr == STG_E_FILENOTFOUND || hr == TYPE_E_ELEMENTNOTFOUND { return S_OK }
+            return hr
+        }
+    }
+    let sc = match scratch_alloc(mut state, 40u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_release(mut state, stg_va)
+            return hr
+        }
+    }
+    // PROPSPEC { ulKind = PRSPEC_PROPID (1), propid = key.pid } at +0 (16B); PROPVARIANT at +16 (24B).
+    guest_wr_u64(sc, 1u64)
+    guest_wr_u64(sc + 8u64, key.pid.to_u64())
+    let hr = com_call_slot(mut state, stg_va, 3u64, 1u64, sc, sc + 16u64, 0u64, 0u64)
+    com_release(mut state, stg_va)
+    if hr < 0i32 {
+        let _ = host_pv_clear(mut state, sc + 16u64)
+        heap_free_raw(mut state, sc)
+        return hr
+    }
+    guest_copy(out_va, sc + 16u64, 24u64)
+    heap_free_raw(mut state, sc)
+    S_OK
+}
+
+priv fn fs_commit_set(
+    mut state: PropsysBState,
+    source_va: u64,
+    fmtid: port_bytes.Guid,
+    snapshot: [PendingProp],
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let write_pids: Vec<u32> = []
+    let write_cells: Vec<u32> = []
+    let del_pids: Vec<u32> = []
+    for i in 0u64..snapshot.len() {
+        let entry = snapshot[i]
+        if entry.key.fmtid != fmtid { continue }
+        let vt = match pv_cell_bytes(state, entry.cell_id) {
+            .Some(raw) => pv_raw_vt(raw)
+            .None => VT_EMPTY
+        }
+        if vt == VT_EMPTY {
+            del_pids.push(entry.key.pid)
+        } else {
+            write_pids.push(entry.key.pid)
+            write_cells.push(entry.cell_id)
+        }
+    }
+    let stg_va = match fs_open_set(mut state, source_va, fmtid, true) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if hr == STG_E_FILENOTFOUND && write_pids.is_empty() { return S_OK }
+            if hr == STG_E_FILENOTFOUND {
+                match fs_create_set(mut state, source_va, fmtid) {
+                    .Ok(cp) => cp
+                    .Err(chr) => return chr
+                }
+            } else {
+                return hr
+            }
+        }
+    }
+    if !write_pids.is_empty() {
+        let wn = write_pids.len()
+        let specs_va = match scratch_alloc(mut state, wn * 16u64) {
+            .Ok(p) => p
+            .Err(hr) => {
+                com_release(mut state, stg_va)
+                return hr
+            }
+        }
+        let vals_va = match scratch_alloc(mut state, wn * 24u64) {
+            .Ok(p) => p
+            .Err(hr) => {
+                heap_free_raw(mut state, specs_va)
+                com_release(mut state, stg_va)
+                return hr
+            }
+        }
+        for i in 0u64..wn {
+            guest_wr_u64(specs_va + i * 16u64, 1u64)
+            guest_wr_u64(specs_va + i * 16u64 + 8u64, write_pids[i].to_u64())
+            if pv_cell_bytes(state, write_cells[i]) is .Some(raw) {
+                pv_write_raw(vals_va + i * 24u64, raw)
+            }
+        }
+        let hr = com_call_slot(mut state, stg_va, 4u64, wn, specs_va, vals_va, 2u64, 0u64)
+        heap_free_raw(mut state, vals_va)
+        heap_free_raw(mut state, specs_va)
+        if hr < 0i32 {
+            com_release(mut state, stg_va)
+            return hr
+        }
+    }
+    if !del_pids.is_empty() {
+        let dn = del_pids.len()
+        let specs_va = match scratch_alloc(mut state, dn * 16u64) {
+            .Ok(p) => p
+            .Err(hr) => {
+                com_release(mut state, stg_va)
+                return hr
+            }
+        }
+        for i in 0u64..dn {
+            guest_wr_u64(specs_va + i * 16u64, 1u64)
+            guest_wr_u64(specs_va + i * 16u64 + 8u64, del_pids[i].to_u64())
+        }
+        let hr = com_call_slot(mut state, stg_va, 5u64, dn, specs_va, 0u64, 0u64, 0u64)
+        heap_free_raw(mut state, specs_va)
+        if hr < 0i32 {
+            com_release(mut state, stg_va)
+            return hr
+        }
+    }
+    let chr = com_call_slot(mut state, stg_va, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    com_release(mut state, stg_va)
+    if chr < 0i32 { chr } else { S_OK }
+}
+
+priv fn fs_commit_all(
+    mut state: PropsysBState,
+    id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(source_va) = fs_get_source(state, id) else { return E_INVALIDARG }
+    let snapshot: Vec<PendingProp> = []
+    if state.from_sets.get_view(id) is .Some(o) {
+        for i in 0u64..o.pending.len() { snapshot.push(o.pending[i]) }
+    }
+    for i in 0u64..snapshot.len() {
+        let _ = pv_cell_retain(mut state, snapshot[i].cell_id)
+    }
+    let done: Vec<port_bytes.Guid> = []
+    let res: i32 = S_OK
+    for i in 0u64..snapshot.len() {
+        let fmtid = snapshot[i].key.fmtid
+        if guid_list_contains(done, fmtid) { continue }
+        done.push(fmtid)
+        let hr = fs_commit_set(mut state, source_va, fmtid, snapshot)
+        if hr < 0i32 {
+            res = hr
+            break
+        }
+        let drop_cells: Vec<u32> = []
+        if state.from_sets.remove(id) is .Some(o) {
+            let kept: Vec<PendingProp> = []
+            for j in 0u64..o.pending.len() {
+                let p = o.pending[j]
+                let matched = false
+                if p.key.fmtid == fmtid {
+                    for k in 0u64..snapshot.len() {
+                        if snapshot[k].key == p.key && snapshot[k].cell_id == p.cell_id {
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                if matched { drop_cells.push(p.cell_id) } else { kept.push(p) }
+            }
+            o.pending = move kept
+            state.from_sets.insert(id, move o)
+        }
+        pv_cell_release_all(mut state, drop_cells)
+    }
+    for i in 0u64..snapshot.len() {
+        pv_cell_release(mut state, snapshot[i].cell_id)
+    }
+    res
+}
+
+priv fn fs_qi(
+    mut state: PropsysBState,
+    id: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    write_null_out(out_va)
+    if out_va == 0u64 || !writable_ptr(out_va, 8u64) { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_STORE { return E_NOINTERFACE }
+    let .Some(base) = (match state.from_sets.get_view(id) {
+        .Some(o) => if o.retired { .None } else { .Some(o.base_va) }
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if fs_add_ref_id(mut state, id) == 0u32 { return E_INVALIDARG }
+    guest_wr_u64(out_va, base)
+    S_OK
+}
+
+priv fn dispatch_from_sets(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(f) = lookup_face(state, this_va, KIND_FROM_SETS) else { return hr_ret(E_INVALIDARG) }
+    let id = f.id
+    match slot {
+        0u64 => hr_ret(fs_qi(mut state, id, a1, a2))
+        1u64 => fs_add_ref_id(mut state, id).to_u64()
+        2u64 => fs_release_id(mut state, id).to_u64()
+        3u64 => {
+            if a1 == 0u64 || !writable_ptr(a1, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a1, 0u32)
+            if !fs_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            let hr = match fs_collect_keys(mut state, id) {
+                .Ok(keys) => {
+                    if keys.len() > U32_MAX_U64 {
+                        HRESULT_ARITHMETIC_OVERFLOW
+                    } else {
+                        guest_wr_u32(a1, keys.len().to_u32())
+                        S_OK
+                    }
+                }
+                .Err(e) => e
+            }
+            fs_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        4u64 => {
+            if a2 == 0u64 || !writable_ptr(a2, 20u64) { return hr_ret(E_POINTER) }
+            if !fs_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            let idx = low_u32(a1).to_u64()
+            let hr = match fs_collect_keys(mut state, id) {
+                .Ok(keys) => {
+                    if idx < keys.len() {
+                        write_pkey(a2, keys[idx])
+                        S_OK
+                    } else {
+                        E_INVALIDARG
+                    }
+                }
+                .Err(e) => e
+            }
+            fs_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        5u64 => {
+            if a2 == 0u64 || !writable_ptr(a2, 24u64) { return hr_ret(E_POINTER) }
+            let .Some(pk) = read_pkey_opt(a1) else { return hr_ret(E_POINTER) }
+            if !fs_pin(mut state, id) { return hr_ret(E_INVALIDARG) }
+            let hr = fs_get_value_impl(mut state, id, pk, a2)
+            fs_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        6u64 => {
+            let .Some(pk) = read_pkey_opt(a1) else { return hr_ret(E_POINTER) }
+            if a2 == 0u64 || !readable_ptr(a2, 24u64) { return hr_ret(E_POINTER) }
+            let mode: u32 = match state.from_sets.get_view(id) {
+                .Some(o) => if o.retired { return hr_ret(E_INVALIDARG) } else { o.mode }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            if mode != 0u32 { return hr_ret(STG_E_ACCESSDENIED) }
+            if (pv_vt(a2) & VT_BYREF) != 0u16 || pk.pid < 2u32 || pk.pid >= PID_LOCALE {
+                return hr_ret(E_INVALIDARG)
+            }
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => return hr_ret(hr)
+            }
+            let chr = host_pv_copy(mut state, sc, a2)
+            if chr < 0i32 {
+                heap_free_raw(mut state, sc)
+                return hr_ret(chr)
+            }
+            let raw = pv_read_raw(sc)
+            heap_free_raw(mut state, sc)
+            let new_cell = pv_cell_new(mut state, raw)
+            let old_cell: u32 = 0u32
+            if state.from_sets.remove(id) is .Some(o) {
+                if o.retired {
+                    state.from_sets.insert(id, move o)
+                    pv_cell_release(mut state, new_cell)
+                    return hr_ret(E_INVALIDARG)
+                }
+                let replaced = for i in 0u64..o.pending.len() {
+                    if o.pending[i].key == pk {
+                        old_cell = o.pending[i].cell_id
+                        o.pending[i] = PendingProp { key: pk, cell_id: new_cell }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced { o.pending.push(PendingProp { key: pk, cell_id: new_cell }) }
+                state.from_sets.insert(id, move o)
+            } else {
+                pv_cell_release(mut state, new_cell)
+                return hr_ret(E_INVALIDARG)
+            }
+            pv_cell_release(mut state, old_cell)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            let start_hr: i32 = match state.from_sets.remove(id) {
+                .Some(o) => {
+                    let h = if o.retired {
+                        E_INVALIDARG
+                    } else if o.mode != 0u32 {
+                        STG_E_ACCESSDENIED
+                    } else if o.committing {
+                        E_FAIL
+                    } else {
+                        o.committing = true
+                        o.pins += 1u32
+                        S_OK
+                    }
+                    state.from_sets.insert(id, move o)
+                    h
+                }
+                .None => E_INVALIDARG
+            }
+            if start_hr < 0i32 { return hr_ret(start_hr) }
+            let hr = fs_commit_all(mut state, id)
+            if state.from_sets.remove(id) is .Some(o) {
+                o.committing = false
+                state.from_sets.insert(id, move o)
+            }
+            fs_unpin(mut state, id)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+/// `HRESULT PSCreatePropertyStoreFromPropertySetStorage(IPropertySetStorage *, DWORD, REFIID, void **)`
+pub fn ps_create_property_store_from_property_set_storage(
+    mut state: PropsysBState,
+    storage_va: u64,
+    mode: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    write_null_out(out_va)
+    if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
+    let .Some(source_va) = com_retain(mut state, storage_va) else { return E_POINTER }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_FROM_SETS, id, [VT_SETS_STORE_BASE]) else {
+        com_release(mut state, source_va)
+        return E_OUTOFMEMORY
+    }
+    state.from_sets.insert(id, FromSetsObj {
+        refs: 1u32
+        pins: 0u32
+        retired: false
+        base_va
+        source_va
+        mode
+        pending: []
+        committing: false
+    })
+    let hr = fs_qi(mut state, id, riid_va, out_va)
+    let _ = fs_release_id(mut state, id)
+    hr
+}

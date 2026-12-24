@@ -1,0 +1,702 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/adapter.rs.
+// Windows PSCreateAdapterFromPropertyStore and the direct-mode property set
+// interfaces described by Wine 12.0-rc2 include/propidl.idl and
+// dlls/ole32/stg_prop.c (LGPL-2.1-or-later). Copyright 1999 Francis Beaudet,
+// Sylvain St-Germain, Thuy Nguyen, 2002 Ove Kaaven, 2004 Francois Gouget,
+// 2005 Juan Lang, 2005-2006 Mike McCormack.
+
+/// `PSCreateAdapterFromPropertyStore`, shared `AdapterModel` / `AdapterSection`
+/// state, and the 4-face `Adapter` COM object (`IPropertyStore`,
+/// `IPropertySetStorage`, `IPropertyStoreCapabilities`, `IObjectProvider`).
+namespace win32_propsys_b
+
+priv fn adp_ordinary(id: u32) -> bool {
+    id >= 2u32 && id < PID_LOCALE
+}
+
+priv struct AdpNameEntry {
+    id: u32
+    units: Vec<u16>
+}
+
+@derive(Copy, Eq, Show)
+priv struct AdpAccessEntry {
+    access_id: u32
+    mode: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct AdpKeyVt {
+    key: PropertyKey
+    vt: u16
+}
+
+priv struct AdapterSectionObj {
+    refs: u32
+    fmtid: port_bytes.Guid
+    live: bool
+    class_id: port_bytes.Guid
+    flags: u32
+    mtime: [u8; 8]
+    ctime: [u8; 8]
+    atime: [u8; 8]
+    codepage: u16
+    locale: u32
+    names: Vec<AdpNameEntry>
+    opens: Vec<AdpAccessEntry>
+}
+
+priv struct AdapterModelObj {
+    refs: u32
+    source_va: u64
+    section_ids: Vec<u32>
+}
+
+@derive(Copy)
+priv struct AdapterObj {
+    refs: u32
+    base_va: u64
+    model_id: u32
+}
+
+priv fn access_denies(a_mode: u32, b_mode: u32) -> bool {
+    match a_mode & 0x70u32 {
+        0x10u32 => true
+        0x20u32 => (b_mode & 3u32) != 0u32
+        0x30u32 => (b_mode & 3u32) != 1u32
+        _ => false
+    }
+}
+
+priv fn adp_sec_retain(mut state: PropsysBState, sec_id: u32) {
+    if state.adapter_sections.remove(sec_id) is .Some(s) {
+        s.refs += 1u32
+        state.adapter_sections.insert(sec_id, move s)
+    }
+}
+
+priv fn adp_sec_release(mut state: PropsysBState, sec_id: u32) {
+    let .Some(s) = state.adapter_sections.remove(sec_id) else { return }
+    if s.refs > 1u32 {
+        s.refs -= 1u32
+        state.adapter_sections.insert(sec_id, move s)
+    }
+}
+
+priv fn adp_model_retain(mut state: PropsysBState, model_id: u32) {
+    if state.adapter_models.remove(model_id) is .Some(m) {
+        m.refs += 1u32
+        state.adapter_models.insert(model_id, move m)
+    }
+}
+
+priv fn adp_model_release(
+    mut state: PropsysBState,
+    model_id: u32,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(m) = state.adapter_models.remove(model_id) else { return }
+    if m.refs > 1u32 {
+        m.refs -= 1u32
+        state.adapter_models.insert(model_id, move m)
+        return
+    }
+    for i in 0u64..m.section_ids.len() { adp_sec_release(mut state, m.section_ids[i]) }
+    if m.source_va != 0u64 { com_release(mut state, m.source_va) }
+}
+
+priv fn adp_sec_acquire(mut state: PropsysBState, sec_id: u32, mode: u32) -> Result<u32, i32> {
+    let aid = alloc_id(mut state)
+    let .Some(s) = state.adapter_sections.remove(sec_id) else { return .Err(STG_E_REVERTED) }
+    if !s.live {
+        state.adapter_sections.insert(sec_id, move s)
+        return .Err(STG_E_REVERTED)
+    }
+    for i in 0u64..s.opens.len() {
+        let old = s.opens[i].mode
+        if access_denies(old, mode) || access_denies(mode, old) {
+            state.adapter_sections.insert(sec_id, move s)
+            return .Err(STG_E_SHAREVIOLATION)
+        }
+    }
+    s.opens.push(AdpAccessEntry { access_id: aid, mode })
+    state.adapter_sections.insert(sec_id, move s)
+    .Ok(aid)
+}
+
+priv fn adp_sec_stat(state: PropsysBState, sec_id: u32) -> Option<[u8; 64]> {
+    let .Some(s) = state.adapter_sections.get_view(sec_id) else { return .None }
+    let out: [u8; 64] = [0u8; 64]
+    let fb = s.fmtid.to_le_bytes()
+    let cb = s.class_id.to_le_bytes()
+    for i in 0u64..16u64 {
+        out[i] = fb[i]
+        out[16u64 + i] = cb[i]
+    }
+    out[32u64] = (s.flags & 0xFFu32).to_u8()
+    out[33u64] = ((s.flags >> 8u32) & 0xFFu32).to_u8()
+    out[34u64] = ((s.flags >> 16u32) & 0xFFu32).to_u8()
+    out[35u64] = ((s.flags >> 24u32) & 0xFFu32).to_u8()
+    for i in 0u64..8u64 {
+        out[36u64 + i] = s.mtime[i]
+        out[44u64 + i] = s.ctime[i]
+        out[52u64 + i] = s.atime[i]
+    }
+    out[60u64] = 0xFFu8
+    out[61u64] = 0xFFu8
+    out[62u64] = 0xFFu8
+    out[63u64] = 0xFFu8
+    .Some(out)
+}
+
+priv fn adp_model_source(state: PropsysBState, model_id: u32) -> Option<u64> {
+    match state.adapter_models.get_view(model_id) {
+        .Some(m) => if m.source_va == 0u64 { .None } else { .Some(m.source_va) }
+        .None => .None
+    }
+}
+
+priv fn adp_model_get(
+    mut state: PropsysBState,
+    model_id: u32,
+    key: PropertyKey,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(src) = adp_model_source(state, model_id) else { return E_INVALIDARG }
+    let kva = match scratch_alloc(mut state, 20u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    write_pkey(kva, key)
+    pv_init(out_va)
+    let hr = com_call_slot(mut state, src, 5u64, kva, out_va, 0u64, 0u64, 0u64)
+    heap_free_raw(mut state, kva)
+    if hr < 0i32 {
+        let _ = host_pv_clear(mut state, out_va)
+    }
+    hr
+}
+
+priv fn adp_model_set(
+    mut state: PropsysBState,
+    model_id: u32,
+    key: PropertyKey,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(src) = adp_model_source(state, model_id) else { return E_INVALIDARG }
+    let kva = match scratch_alloc(mut state, 20u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    write_pkey(kva, key)
+    let hr = com_call_slot(mut state, src, 6u64, kva, val_va, 0u64, 0u64, 0u64)
+    heap_free_raw(mut state, kva)
+    hr
+}
+
+priv fn adp_model_commit(
+    mut state: PropsysBState,
+    model_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(src) = adp_model_source(state, model_id) else { return E_INVALIDARG }
+    com_call_slot(mut state, src, 7u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn adp_model_keys(
+    mut state: PropsysBState,
+    model_id: u32,
+    fmt: Option<port_bytes.Guid>,
+) -> Result<Vec<AdpKeyVt>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(src) = adp_model_source(state, model_id) else { return .Err(E_INVALIDARG) }
+    // +0: u32 count / PropertyKey (20B); +24: PROPVARIANT (24B).
+    let sc = match scratch_alloc(mut state, 48u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = com_call_slot(mut state, src, 3u64, sc, 0u64, 0u64, 0u64, 0u64)
+    if hr < 0i32 {
+        heap_free_raw(mut state, sc)
+        return .Err(hr)
+    }
+    let n = guest_rd_u32(sc).to_u64()
+    let keys: Vec<AdpKeyVt> = []
+    let seen: Vec<PropertyKey> = []
+    let err_hr: i32 = S_OK
+    for i in 0u64..n {
+        guest_zero(sc, 20u64)
+        let ghr = com_call_slot(mut state, src, 4u64, i, sc, 0u64, 0u64, 0u64)
+        if ghr < 0i32 {
+            err_hr = ghr
+            break
+        }
+        let .Some(key) = read_pkey_opt(sc) else { continue }
+        if !adp_ordinary(key.pid) { continue }
+        if fmt is .Some(id) {
+            if id != key.fmtid { continue }
+        }
+        if pkey_list_contains(seen, key) { continue }
+        seen.push(key)
+        let vhr = adp_model_get(mut state, model_id, key, sc + 24u64)
+        if vhr < 0i32 {
+            err_hr = vhr
+            break
+        }
+        let vt = pv_vt(sc + 24u64)
+        let _ = host_pv_clear(mut state, sc + 24u64)
+        if vt != VT_EMPTY {
+            keys.push(AdpKeyVt { key, vt })
+        }
+    }
+    heap_free_raw(mut state, sc)
+    if err_hr < 0i32 { .Err(err_hr) } else { .Ok(move keys) }
+}
+
+priv fn adp_model_remember(
+    mut state: PropsysBState,
+    model_id: u32,
+    fmtid: port_bytes.Guid,
+    class_id: port_bytes.Guid,
+    flags: u32,
+) -> u32 needs { PropsysBHost } {
+    if state.adapter_models.get_view(model_id) is .Some(m) {
+        for i in 0u64..m.section_ids.len() {
+            let sid = m.section_ids[i]
+            if state.adapter_sections.get_view(sid) is .Some(s) {
+                if s.fmtid == fmtid { return sid }
+            }
+        }
+    }
+    let codepage: u16 = if (flags & PROPSETFLAG_ANSI) != 0u32 {
+        (PropsysBHost.get_acp() & 0xFFFFu32).to_u16()
+    } else {
+        1200u16
+    }
+    let locale = PropsysBHost.get_user_default_lcid()
+    let sid = alloc_id(mut state)
+    state.adapter_sections.insert(sid, AdapterSectionObj {
+        refs: 1u32
+        fmtid
+        live: true
+        class_id
+        flags
+        mtime: [0u8; 8]
+        ctime: [0u8; 8]
+        atime: [0u8; 8]
+        codepage
+        locale
+        names: []
+        opens: []
+    })
+    if state.adapter_models.remove(model_id) is .Some(m) {
+        m.section_ids.push(sid)
+        state.adapter_models.insert(model_id, move m)
+    }
+    sid
+}
+
+priv fn adp_model_find(
+    mut state: PropsysBState,
+    model_id: u32,
+    fmtid: port_bytes.Guid,
+) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if state.adapter_models.get_view(model_id) is .Some(m) {
+        for i in 0u64..m.section_ids.len() {
+            let sid = m.section_ids[i]
+            if state.adapter_sections.get_view(sid) is .Some(s) {
+                if s.fmtid == fmtid { return .Ok(.Some(sid)) }
+            }
+        }
+    }
+    let keys = match adp_model_keys(mut state, model_id, .Some(fmtid)) {
+        .Ok(k) => move k
+        .Err(hr) => return .Err(hr)
+    }
+    if keys.is_empty() { return .Ok(.None) }
+    .Ok(.Some(adp_model_remember(mut state, model_id, fmtid, port_bytes.Guid.nil(), 0u32)))
+}
+
+priv fn adp_model_remove_sec(
+    mut state: PropsysBState,
+    model_id: u32,
+    sec_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(fmtid) = (match state.adapter_sections.get_view(sec_id) {
+        .Some(s) => .Some(s.fmtid)
+        .None => .None
+    }) else { return STG_E_FILENOTFOUND }
+    let keys = match adp_model_keys(mut state, model_id, .Some(fmtid)) {
+        .Ok(k) => move k
+        .Err(hr) => return hr
+    }
+    let empty_va = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let err_hr: i32 = S_OK
+    for i in 0u64..keys.len() {
+        let hr = adp_model_set(mut state, model_id, keys[i].key, empty_va)
+        if hr < 0i32 {
+            err_hr = hr
+            break
+        }
+    }
+    heap_free_raw(mut state, empty_va)
+    if err_hr < 0i32 { return err_hr }
+    if state.adapter_sections.remove(sec_id) is .Some(s) {
+        s.live = false
+        state.adapter_sections.insert(sec_id, move s)
+    }
+    let removed = false
+    if state.adapter_models.remove(model_id) is .Some(m) {
+        let kept: Vec<u32> = []
+        for i in 0u64..m.section_ids.len() {
+            if m.section_ids[i] == sec_id { removed = true } else { kept.push(m.section_ids[i]) }
+        }
+        m.section_ids = move kept
+        state.adapter_models.insert(model_id, move m)
+    }
+    if removed { adp_sec_release(mut state, sec_id) }
+    S_OK
+}
+
+priv fn adp_add_ref(mut state: PropsysBState, id: u32) -> u32 {
+    let .Some(a) = state.adapters.remove(id) else { return 0u32 }
+    if a.refs < 0xFFFF_FFFFu32 { a.refs += 1u32 }
+    let r = a.refs
+    state.adapters.insert(id, move a)
+    r
+}
+
+priv fn adp_release(
+    mut state: PropsysBState,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(a) = state.adapters.remove(id) else { return 0u32 }
+    if a.refs > 1u32 {
+        a.refs -= 1u32
+        let r = a.refs
+        state.adapters.insert(id, move a)
+        return r
+    }
+    free_com_faces(mut state, a.base_va, 4u64)
+    adp_model_release(mut state, a.model_id)
+    0u32
+}
+
+priv fn adp_qi(
+    mut state: PropsysBState,
+    id: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    write_null_out(out_va)
+    if out_va == 0u64 || !writable_ptr(out_va, 8u64) { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    let face: u64 = if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_STORE {
+        0u64
+    } else if iid == IID_IPROPERTY_SET_STORAGE {
+        1u64
+    } else if iid == IID_IPROPERTY_STORE_CAPABILITIES {
+        2u64
+    } else if iid == IID_IOBJECT_PROVIDER {
+        3u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(base) = (match state.adapters.get_view(id) {
+        .Some(a) => .Some(a.base_va)
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if adp_add_ref(mut state, id) == 0u32 { return E_INVALIDARG }
+    guest_wr_u64(out_va, base + face * 8u64)
+    S_OK
+}
+
+priv fn adp_model_id_of(state: PropsysBState, id: u32) -> Option<u32> {
+    match state.adapters.get_view(id) {
+        .Some(a) => .Some(a.model_id)
+        .None => .None
+    }
+}
+
+priv fn adp_valid_mode(mode: u32, create: bool) -> bool {
+    let allowed = 0x73u32 | if create { STGM_CREATE } else { 0u32 }
+    (mode & (allowed ^ 0xFFFF_FFFFu32)) == 0u32 && (mode & 3u32) != 3u32 && (mode & 0x70u32) <= 0x40u32
+}
+
+priv fn dispatch_adp_store(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_ADAPTER, 0u32) else {
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(adp_qi(mut state, id, a1, a2))
+        1u64 => adp_add_ref(mut state, id).to_u64()
+        2u64 => adp_release(mut state, id).to_u64()
+        3u64 => {
+            if a1 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(src) = adp_model_source(state, mid) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = com_call_slot(mut state, src, 3u64, a1, 0u64, 0u64, 0u64, 0u64)
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        4u64 => {
+            if a2 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(src) = adp_model_source(state, mid) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = com_call_slot(mut state, src, 4u64, low_u32(a1).to_u64(), a2, 0u64, 0u64, 0u64)
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        5u64 => {
+            if a1 == 0u64 || a2 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(src) = adp_model_source(state, mid) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = com_call_slot(mut state, src, 5u64, a1, a2, 0u64, 0u64, 0u64)
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        6u64 => {
+            if a1 == 0u64 || a2 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(pk) = read_pkey_opt(a1) else { return hr_ret(E_POINTER) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = adp_model_set(mut state, mid, pk, a2)
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        7u64 => {
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = adp_model_commit(mut state, mid)
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_adp_sets(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_ADAPTER, 1u32) else {
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(adp_qi(mut state, id, a1, a2))
+        1u64 => adp_add_ref(mut state, id).to_u64()
+        2u64 => adp_release(mut state, id).to_u64()
+        3u64 => {
+            // Create(fmt, class, flags, mode, out)
+            write_null_out(a5)
+            if a5 == 0u64 || !writable_ptr(a5, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(fmt) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            let flags = low_u32(a3)
+            let mode = low_u32(a4)
+            let allowed_flags = PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE
+            if (flags & (allowed_flags ^ 0xFFFF_FFFFu32)) != 0u32 || !adp_valid_mode(mode, true) {
+                return hr_ret(STG_E_INVALIDFLAG)
+            }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = match adp_model_find(mut state, mid, fmt) {
+                .Err(e) => e
+                .Ok(.Some(existing)) => {
+                    if (mode & STGM_CREATE) == 0u32 {
+                        STG_E_FILEALREADYEXISTS
+                    } else {
+                        let rhr = adp_model_remove_sec(mut state, mid, existing)
+                        if rhr < 0i32 {
+                            rhr
+                        } else {
+                            let cls = read_guid_opt(a2) ?? port_bytes.Guid.nil()
+                            let sid = adp_model_remember(mut state, mid, fmt, cls, flags)
+                            adp_view_open(mut state, mid, sid, mode, a5)
+                        }
+                    }
+                }
+                .Ok(.None) => {
+                    let cls = read_guid_opt(a2) ?? port_bytes.Guid.nil()
+                    let sid = adp_model_remember(mut state, mid, fmt, cls, flags)
+                    adp_view_open(mut state, mid, sid, mode, a5)
+                }
+            }
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        4u64 => {
+            // Open(fmt, mode, out)
+            write_null_out(a3)
+            if a3 == 0u64 || !writable_ptr(a3, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(fmt) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            let mode = low_u32(a2)
+            if !adp_valid_mode(mode, false) { return hr_ret(STG_E_INVALIDFLAG) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = match adp_model_find(mut state, mid, fmt) {
+                .Ok(.Some(sid)) => adp_view_open(mut state, mid, sid, mode, a3)
+                .Ok(.None) => STG_E_FILENOTFOUND
+                .Err(e) => e
+            }
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        5u64 => {
+            // Delete(fmt)
+            let .Some(fmt) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = match adp_model_find(mut state, mid, fmt) {
+                .Ok(.Some(sid)) => adp_model_remove_sec(mut state, mid, sid)
+                .Ok(.None) => STG_E_FILENOTFOUND
+                .Err(e) => e
+            }
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        6u64 => {
+            // Enum(out)
+            write_null_out(a1)
+            if a1 == 0u64 || !writable_ptr(a1, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = match adp_model_keys(mut state, mid, .None) {
+                .Err(e) => e
+                .Ok(keys) => {
+                    let seen: Vec<port_bytes.Guid> = []
+                    let stats: Vec<[u8; 64]> = []
+                    for i in 0u64..keys.len() {
+                        let fid = keys[i].key.fmtid
+                        if !guid_list_contains(seen, fid) {
+                            seen.push(fid)
+                            let sid = adp_model_remember(mut state, mid, fid, port_bytes.Guid.nil(), 0u32)
+                            if adp_sec_stat(state, sid) is .Some(st) { stats.push(st) }
+                        }
+                    }
+                    let sids: Vec<u32> = match state.adapter_models.get_view(mid) {
+                        .Some(m) => {
+                            let v: Vec<u32> = Vec.with_capacity(m.section_ids.len())
+                            for i in 0u64..m.section_ids.len() { v.push(m.section_ids[i]) }
+                            move v
+                        }
+                        .None => []
+                    }
+                    for i in 0u64..sids.len() {
+                        if state.adapter_sections.get_view(sids[i]) is .Some(s) {
+                            if !guid_list_contains(seen, s.fmtid) {
+                                seen.push(s.fmtid)
+                                if adp_sec_stat(state, sids[i]) is .Some(st) { stats.push(st) }
+                            }
+                        }
+                    }
+                    adp_enum_create_sets(mut state, move stats, a1)
+                }
+            }
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_adp_caps(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_ADAPTER, 2u32) else {
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(adp_qi(mut state, id, a1, a2))
+        1u64 => adp_add_ref(mut state, id).to_u64()
+        2u64 => adp_release(mut state, id).to_u64()
+        3u64 => {
+            if a1 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(src) = adp_model_source(state, mid) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = match com_qi(mut state, src, IID_IPROPERTY_STORE_CAPABILITIES) {
+                .Ok(caps) => {
+                    let h = com_call_slot(mut state, caps, 3u64, a1, 0u64, 0u64, 0u64, 0u64)
+                    com_release(mut state, caps)
+                    h
+                }
+                .Err(e) => if e == E_NOINTERFACE { S_OK } else { e }
+            }
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_adp_prov(
+    mut state: PropsysBState,
+    slot: u64,
+    this_va: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_ADAPTER, 3u32) else {
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(adp_qi(mut state, id, a1, a2))
+        1u64 => adp_add_ref(mut state, id).to_u64()
+        2u64 => adp_release(mut state, id).to_u64()
+        3u64 => {
+            write_null_out(a3)
+            if a1 == 0u64 || a2 == 0u64 || a3 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(mid) = adp_model_id_of(state, id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(src) = adp_model_source(state, mid) else { return hr_ret(E_INVALIDARG) }
+            adp_model_retain(mut state, mid)
+            let hr = match com_qi(mut state, src, IID_IOBJECT_PROVIDER) {
+                .Ok(prov) => {
+                    let h = com_call_slot(mut state, prov, 3u64, a1, a2, a3, 0u64, 0u64)
+                    com_release(mut state, prov)
+                    h
+                }
+                .Err(e) => e
+            }
+            adp_model_release(mut state, mid)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+/// `HRESULT PSCreateAdapterFromPropertyStore(IPropertyStore *, REFIID, void **)`
+pub fn ps_create_adapter_from_property_store(
+    mut state: PropsysBState,
+    source_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    write_null_out(out_va)
+    if riid_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    let .Some(retained) = com_retain(mut state, source_va) else { return E_POINTER }
+    let mid = alloc_id(mut state)
+    state.adapter_models.insert(mid, AdapterModelObj {
+        refs: 1u32
+        source_va: retained
+        section_ids: []
+    })
+    let id = alloc_id(mut state)
+    let vtbls = [VT_ADP_STORE_BASE, VT_ADP_SETS_BASE, VT_ADP_CAPS_BASE, VT_ADP_PROV_BASE]
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ADAPTER, id, vtbls) else {
+        adp_model_release(mut state, mid)
+        return E_OUTOFMEMORY
+    }
+    state.adapters.insert(id, AdapterObj { refs: 1u32, base_va, model_id: mid })
+    let hr = adp_qi(mut state, id, riid_va, out_va)
+    let _ = adp_release(mut state, id)
+    hr
+}

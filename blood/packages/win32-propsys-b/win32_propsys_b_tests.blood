@@ -1,0 +1,977 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_propsys_b` (Wave W4 slot `0x5E`).
+// Upstream: crates/win32-rt/src/misc/propsys/ test contracts.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_propsys_b
+
+test "propsys_b dispatch contract, registration, ordinals, and destroy idempotency" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_5E00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert NAMED_EXPORT_COUNT == 92u64
+    assert ORDINAL_ONLY_EXPORT_COUNT == 3u64
+    assert EXPORT_COUNT == 95u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert EXPORT_DISPATCH_END == 0xFFFF_4000_5E00_05F0u64
+    assert VTABLE_BASE_INDEX == 0x100u64
+    assert VTABLE_SLOT_COUNT == 205u64
+    assert DISPATCH_END == 0xFFFF_4000_5E00_1CD0u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+
+    assert STRSAFE_E_INSUFFICIENT_BUFFER.cast_unsigned() == 0x8007_007Au32
+    assert HRESULT_INVALID_DATA.cast_unsigned() == 0x8007_000Du32
+    assert DISP_E_TYPEMISMATCH.cast_unsigned() == 0x8002_0005u32
+    assert DISP_E_BADVARTYPE.cast_unsigned() == 0x8002_0008u32
+    assert DISP_E_BADINDEX.cast_unsigned() == 0x8002_000Bu32
+    assert TYPE_E_BUFFERTOOSMALL.cast_unsigned() == 0x8002_8016u32
+    assert TYPE_E_ELEMENTNOTFOUND.cast_unsigned() == 0x8002_802Bu32
+    assert TYPE_E_TYPEMISMATCH.cast_unsigned() == 0x8002_8CA0u32
+    assert STG_E_FILENOTFOUND.cast_unsigned() == 0x8003_0002u32
+    assert STG_E_ACCESSDENIED.cast_unsigned() == 0x8003_0005u32
+    assert STG_E_SHAREVIOLATION.cast_unsigned() == 0x8003_0020u32
+    assert STG_E_FILEALREADYEXISTS.cast_unsigned() == 0x8003_0050u32
+    assert STG_E_INVALIDPARAMETER.cast_unsigned() == 0x8003_0057u32
+    assert STG_E_INVALIDHEADER.cast_unsigned() == 0x8003_00FBu32
+    assert STG_E_INVALIDFLAG.cast_unsigned() == 0x8003_00FFu32
+    assert STG_E_REVERTED.cast_unsigned() == 0x8003_0102u32
+
+    // 92 sorted unique named exports + 3 ordinal-only slots.
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        let nm = export_name_by_id(i.to_u32()) ?? ""
+        assert !nm.is_empty()
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        if i > 0u64 {
+            let prev = export_name_by_id((i - 1u64).to_u32()) ?? ""
+            assert prev < nm
+        }
+    }
+    assert export_name_by_id(ID_GET_PROXY_DLL_INFO) == .Some("GetProxyDllInfo")
+    assert export_name_by_id(ID_ORDINAL_400).is_none()
+    assert export_name_by_id(ID_ORDINAL_415).is_none()
+    assert export_name_by_id(ID_ORDINAL_416).is_none()
+    assert export_name_by_id(95u32).is_none()
+    assert export_id_by_name("#400").is_none()
+    assert export_id_by_name("InitPropVariantFromString").is_none() // in win32-system-misc
+    assert export_id_by_name("PSCreateMemoryPropertyStore").is_none()
+
+    // Exact 4 fixed ordinals.
+    assert ordinal_for_id(ID_GET_PROXY_DLL_INFO) == .Some(3u16)
+    assert ordinal_for_id(ID_ORDINAL_400) == .Some(400u16)
+    assert ordinal_for_id(ID_ORDINAL_415) == .Some(415u16)
+    assert ordinal_for_id(ID_ORDINAL_416) == .Some(416u16)
+    assert ordinal_for_id(1u32).is_none()
+
+    // Address predicates.
+    assert is_export_va(DISPATCH_BASE)
+    assert is_export_va(EXPORT_DISPATCH_END - 16u64)
+    assert !is_export_va(EXPORT_DISPATCH_END)
+    assert !is_export_va(DISPATCH_BASE + 1u64)
+    assert is_vtable_va(VTABLE_BASE)
+    assert is_vtable_va(DISPATCH_END - 16u64)
+    assert !is_vtable_va(DISPATCH_END)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(VTABLE_BASE)
+    assert !is_dispatch_va(0x1234u64)
+
+    // Register validation & 96 keys (92 .Name + 4 .Ordinal).
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+    // Pre-seed a concrete FnPtr (must stay) and a WineStub (must upgrade).
+    reg.register_export(PROPSYS_DLL, .Name("VariantToBuffer"), .FnPtr(0x0000_0000_00AA_0000u64))
+    reg.register_export(PROPSYS_DLL, .Ordinal(400u16), .WineStub { module: PROPSYS_DLL, key: .Ordinal(400u16), syscall: false })
+    let inserted = register_exports(mut reg)
+    assert inserted == 95u64 // 96 minus the preserved VariantToBuffer
+    assert reg.resolve_name(PROPSYS_DLL, "VariantToBuffer")? == .FnPtr(0x0000_0000_00AA_0000u64)
+    assert reg.resolve_name(PROPSYS_DLL, "GetProxyDllInfo")? == .FnPtr(DISPATCH_BASE)
+    assert reg.resolve_ordinal(PROPSYS_DLL, 3u16)? == .FnPtr(DISPATCH_BASE)
+    assert reg.resolve_ordinal(PROPSYS_DLL, 400u16)? == .FnPtr(DISPATCH_BASE + 92u64 * 16u64)
+    assert reg.resolve_ordinal(PROPSYS_DLL, 415u16)? == .FnPtr(DISPATCH_BASE + 93u64 * 16u64)
+    assert reg.resolve_ordinal(PROPSYS_DLL, 416u16)? == .FnPtr(DISPATCH_BASE + 94u64 * 16u64)
+    assert (try reg.resolve_name(PROPSYS_DLL, "#400")).is_err()
+
+    let clean = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut clean) == 96u64
+
+    // Zero overlap with the 13 win32-system-misc exports.
+    let existing = [
+        "InitPropVariantFromString", "InitPropVariantFromUInt32", "PSCreateMemoryPropertyStore",
+        "PSGetPropertyKeyFromName", "PSPropertyKeyFromString", "PSStringFromPropertyKey",
+        "PropVariantToBoolean", "PropVariantToInt32", "PropVariantToInt64",
+        "PropVariantToString", "PropVariantToStringAlloc", "PropVariantToUInt32", "PropVariantToUInt64",
+    ]
+    for i in 0u64..existing.len() {
+        assert export_id_by_name(existing[i]).is_none()
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        assert (try PropsysBState.with_dispatch_base(0u64, 16u64)).is_err()
+        assert (try PropsysBState.with_dispatch_base(0x1000u64, 0u64)).is_err()
+        let state = PropsysBState.new()?
+        assert !state.is_destroyed()
+        assert state.live_face_count() == 0u64
+        assert state.live_pv_cell_count() == 0u64
+        assert data_exports(state).is_empty()
+        assert dispatch_va(mut state, DISPATCH_BASE + 1u64, Win64Args {}).is_none()
+        assert dispatch_va(mut state, DISPATCH_END, Win64Args {}).is_none()
+        state.destroy()
+        assert state.is_destroyed()
+        assert dispatch_va(mut state, DISPATCH_BASE, Win64Args {}).is_none()
+        state.destroy()
+        assert state.is_destroyed()
+    }
+}
+
+test "propsys_b fail-closed Unavailable, proxy, and fallback try_free_alloc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let state = PropsysBState.new()?
+        // Unaligned GetProxyDllInfo outputs under default Unavailable layer.
+        let out_files = t_bump(cfg, 32u64) + 3u64
+        let out_clsid = out_files + 10u64
+        assert dispatch_va(mut state, t_va_of("GetProxyDllInfo"), Win64Args { rcx: out_files, rdx: out_clsid }) == .Some(0u64)
+        let files_va = guest_rd_u64(out_files) ?? 0u64
+        let clsid_va = guest_rd_u64(out_clsid) ?? 0u64
+        assert files_va != 0u64 && clsid_va != 0u64
+        assert (guest_rd_u64(files_va) ?? 1u64) == 0u64
+        assert t_rd_guid(clsid_va) == PROXY_CLSID
+
+        // Fail-closed multiplex & proxy_class_object under Unavailable.
+        let riid = t_bump(cfg, 24u64)
+        write_guid(riid, IID_IPROPERTY_STORE)
+        let hr_mux = t_hr(dispatch_by_name(
+            mut state, "PSCreateMultiplexPropertyStore",
+            Win64Args { rcx: riid, rdx: 1u64, r8: riid, r9: riid + 16u64 },
+        ))
+        assert hr_mux == CO_E_NOTINITIALIZED
+        let st_args = t_bump(cfg, 16u64)
+        guest_wr_u64(st_args, riid)
+        guest_wr_u64(st_args + 8u64, riid + 16u64)
+        let hr_dmux = t_hr(dispatch_by_name(
+            mut state, "PSCreateDelayedMultiplexPropertyStore",
+            Win64Args { rcx: 0u64, rdx: riid, r8: riid, r9: 1u64, stack_args_va: st_args },
+        ))
+        assert hr_dmux == CO_E_NOTINITIALIZED
+
+        provide { PropsysBHost.Unavailable } {
+            assert proxy_class_object(state, riid, riid, riid + 16u64) == E_NOTIMPL
+            // Local heap fallback via InitPropVariantFromInt32Vector.
+            let src = t_bump(cfg, 8u64)
+            guest_wr_u32(src, 42u32)
+            let pv = t_bump(cfg, 24u64)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("InitPropVariantFromInt32Vector"), Win64Args { rcx: src, rdx: 1u64, r8: pv })) == S_OK
+            let buf = guest_rd_u64(pv + 16u64) ?? 0u64
+            assert buf != 0u64
+            assert !try_free_alloc(mut state, src)
+            assert try_free_alloc(mut state, buf)
+            assert !try_free_alloc(mut state, buf) // double-free safe
+        }
+
+        // Wired proxy_class_object & explicit OOM (.Some(0)) with no fallback.
+        provide { TestPropsysBHost(cfg) } {
+            assert proxy_class_object(state, riid, riid, riid + 16u64) == S_OK
+            assert (guest_rd_u64(cfg + CFG_NDR_CALLED) ?? 0u64) != 0u64
+            guest_wr_u64(cfg + CFG_ALLOC_MODE, 1u64)
+            let src = t_bump(cfg, 8u64)
+            let pv = t_bump(cfg, 24u64)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("InitPropVariantFromInt32Vector"), Win64Args { rcx: src, rdx: 1u64, r8: pv })) == E_OUTOFMEMORY
+            assert pv_vt(pv) == VT_EMPTY
+            guest_wr_u64(cfg + CFG_ALLOC_MODE, 0u64)
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+
+test "propsys_b serialization roundtrips and malformed input rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let state = PropsysBState.new()?
+        provide { TestPropsysBHost(cfg) } {
+            // Unaligned buffers throughout.
+            let pv_in = t_bump(cfg, 32u64) + 1u64
+            let pv_out = t_bump(cfg, 32u64) + 5u64
+            let ppbuf = t_bump(cfg, 16u64) + 3u64
+            let pcb = t_bump(cfg, 16u64) + 1u64
+            let ser_va = t_va_of("StgSerializePropVariant")
+            let deser_va = t_va_of("StgDeserializePropVariant")
+
+            // Scalar VT_I4
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_I4)
+            guest_wr_u32(pv_in + 8u64, (-12345i32).cast_unsigned())
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == S_OK
+            let pbuf = guest_rd_u64(ppbuf) ?? 0u64
+            let cb = guest_rd_u32(pcb)
+            assert cb == 8u32
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: pbuf, rdx: cb.to_u64(), r8: pv_out })) == S_OK
+            assert pv_vt(pv_out) == VT_I4 && guest_rd_u32(pv_out + 8u64).cast_signed() == -12345i32
+
+            // Truncated input -> HRESULT_INVALID_DATA
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: pbuf, rdx: 6u64, r8: pv_out })) == HRESULT_INVALID_DATA
+
+            // VT_BOOL valid (-1) & invalid non-zero padding in blob
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_BOOL)
+            guest_wr_u16(pv_in + 8u64, 0xFFFFu16)
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == S_OK
+            let bbuf = guest_rd_u64(ppbuf) ?? 0u64
+            let bcb = guest_rd_u32(pcb)
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: bbuf, rdx: bcb.to_u64(), r8: pv_out })) == S_OK
+            assert pv_vt(pv_out) == VT_BOOL && guest_rd_u16(pv_out + 8u64) == 0xFFFFu16
+            guest_wr_u16(bbuf + 4u64, 2u16)
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: bbuf, rdx: bcb.to_u64(), r8: pv_out })) == HRESULT_INVALID_DATA
+
+            // VT_BLOB with padding & trailing non-zero padding check
+            let blob = t_bump(cfg, 8u64)
+            guest_wr_u8(blob, 0xAAu8)
+            guest_wr_u8(blob + 1u8.to_u64(), 0xBBu8)
+            guest_wr_u8(blob + 2u64, 0xCCu8)
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_BLOB)
+            guest_wr_u32(pv_in + 8u64, 3u32)
+            guest_wr_u64(pv_in + 16u64, blob)
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == S_OK
+            let sbuf = guest_rd_u64(ppbuf) ?? 0u64
+            let scb = guest_rd_u32(pcb)
+            assert scb == 12u32 // 4 type + 4 len + 3 data + 1 pad
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: sbuf, rdx: scb.to_u64(), r8: pv_out })) == S_OK
+            assert pv_vt(pv_out) == VT_BLOB && guest_rd_u32(pv_out + 8u64) == 3u32
+            guest_wr_u8(sbuf + 11u64, 0x7Fu8) // corrupt padding byte
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: sbuf, rdx: scb.to_u64(), r8: pv_out })) == HRESULT_INVALID_DATA
+
+            // VT_LPWSTR roundtrip & lone surrogate rejection
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_LPWSTR)
+            guest_wr_u64(pv_in + 8u64, t_alloc_wstr(cfg, "hello"))
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == S_OK
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: guest_rd_u64(ppbuf) ?? 0u64, rdx: guest_rd_u32(pcb).to_u64(), r8: pv_out })) == S_OK
+            assert pv_vt(pv_out) == VT_LPWSTR && t_rd_str(guest_rd_u64(pv_out + 8u64) ?? 0u64) == "hello"
+
+            // VT_BSTR with embedded NUL (len 5: 'a', 0, 'b', 0, 'c')
+            let emb = [0x61u16, 0u16, 0x62u16, 0u16, 0x63u16]
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_BSTR)
+            guest_wr_u64(pv_in + 8u64, t_alloc_bstr_units(cfg, emb))
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == S_OK
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: guest_rd_u64(ppbuf) ?? 0u64, rdx: guest_rd_u32(pcb).to_u64(), r8: pv_out })) == S_OK
+            assert pv_vt(pv_out) == VT_BSTR
+            let ob = guest_rd_u64(pv_out + 8u64) ?? 0u64
+            assert guest_rd_u32(ob - 4u64) == 10u32 && guest_rd_u16(ob + 4u64) == 0x62u16
+
+            // VT_LPSTR roundtrip & invalid UTF-8 rejection
+            let cstr = t_bump(cfg, 8u64)
+            guest_wr_u8(cstr, 'o')
+            guest_wr_u8(cstr + 1u64, 'k')
+            guest_wr_u8(cstr + 2u64, 0u8)
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_LPSTR)
+            guest_wr_u64(pv_in + 8u64, cstr)
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == S_OK
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: guest_rd_u64(ppbuf) ?? 0u64, rdx: guest_rd_u32(pcb).to_u64(), r8: pv_out })) == S_OK
+            assert pv_vt(pv_out) == VT_LPSTR
+
+            // Multi-dim VT_ARRAY | VT_I4 (2x3 with bounds reversed in wire format)
+            let bounds = t_bump(cfg, 16u64)
+            guest_wr_u32(bounds, 2u32)
+            guest_wr_u32(bounds + 4u64, 1u32)
+            guest_wr_u32(bounds + 8u64, 3u32)
+            guest_wr_u32(bounds + 12u64, (-2i32).cast_unsigned())
+            let psa = PropsysBHost.safe_array_create(VT_I4, 2u32, bounds)
+            let pdata = PropsysBHost.safe_array_access_data(psa).ptr
+            for i in 0u64..6u64 { guest_wr_u32(pdata + i * 4u64, (i + 10u64).to_u32()) }
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_ARRAY | VT_I4)
+            guest_wr_u64(pv_in + 8u64, psa)
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == S_OK
+            assert t_hr(dispatch_va_with_host(mut state, deser_va, Win64Args { rcx: guest_rd_u64(ppbuf) ?? 0u64, rdx: guest_rd_u32(pcb).to_u64(), r8: pv_out })) == S_OK
+            assert pv_vt(pv_out) == (VT_ARRAY | VT_I4)
+            let opsa = guest_rd_u64(pv_out + 8u64) ?? 0u64
+            assert guest_rd_u16(opsa) == 2u16
+            // SafeArray stores rgsabound reversed: index 0 is dim1 (3, -2), index 1 is dim0 (2, 1).
+            assert guest_rd_u32(opsa + 24u64) == 3u32 && guest_rd_u32(opsa + 28u64).cast_signed() == -2i32
+            assert guest_rd_u32(opsa + 32u64) == 2u32 && guest_rd_u32(opsa + 36u64) == 1u32
+
+            // VT_STREAM -> E_NOTIMPL; bad ptr -> E_POINTER
+            pv_init(pv_in)
+            pv_set_vt(pv_in, VT_STREAM)
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: pv_in, rdx: ppbuf, r8: pcb })) == E_NOTIMPL
+            assert t_hr(dispatch_va_with_host(mut state, ser_va, Win64Args { rcx: 0u64, rdx: ppbuf, r8: pcb })) == E_POINTER
+
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+
+test "propsys_b collections and conversion helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let state = PropsysBState.new()?
+        provide { TestPropsysBHost(cfg) } {
+            let pv = t_bump(cfg, 24u64)
+            let pv2 = t_bump(cfg, 24u64)
+            let out_cnt = t_bump(cfg, 4u64)
+            // Boolean vector roundtrip (BOOL <-> VARIANT_BOOL)
+            let bools = t_bump(cfg, 12u64)
+            guest_wr_u32(bools, 0u32)
+            guest_wr_u32(bools + 4u64, 1u32)
+            guest_wr_u32(bools + 8u64, 5u32)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("InitPropVariantFromBooleanVector"), Win64Args { rcx: bools, rdx: 3u64, r8: pv })) == S_OK
+            assert pv_vt(pv) == (VT_VECTOR | VT_BOOL)
+            assert dispatch_va_with_host(mut state, t_va_of("PropVariantGetElementCount"), Win64Args { rcx: pv }) == .Some(3u64)
+            let out_b = t_bump(cfg, 12u64)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("PropVariantToBooleanVector"), Win64Args { rcx: pv, rdx: out_b, r8: 2u64, r9: out_cnt })) == TYPE_E_BUFFERTOOSMALL
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("PropVariantToBooleanVector"), Win64Args { rcx: pv, rdx: out_b, r8: 3u64, r9: out_cnt })) == S_OK
+            assert guest_rd_u32(out_b) == 0u32 && guest_rd_u32(out_b + 4u64) == 1u32 && guest_rd_u32(out_b + 8u64) == 1u32
+            assert guest_rd_u32(out_cnt) == 3u32
+
+            // InitPropVariantFromStringAsVector with Unicode whitespace (U+3000, U+00A0) & lone surrogate
+            let ws = t_bump(cfg, 64u64)
+            let seq = [0x3000u16, 0x61u16, 0x00A0u16, 0x3Bu16, 0x20u16, 0x3Bu16, 0xD800u16, 0u16]
+            for i in 0u64..seq.len() { guest_wr_u16(ws + i * 2u64, seq[i]) }
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("InitPropVariantFromStringAsVector"), Win64Args { rcx: ws, rdx: pv2 })) == S_OK
+            assert pv_vt(pv2) == (VT_VECTOR | VT_LPWSTR) && guest_rd_u32(pv2 + 8u64) == 2u32
+            let arr = guest_rd_u64(pv2 + 16u64) ?? 0u64
+            let s0 = guest_rd_u64(arr) ?? 0u64
+            let s1 = guest_rd_u64(arr + 8u64) ?? 0u64
+            assert guest_rd_u16(s0) == 0x61u16 && guest_rd_u16(s0 + 2u64) == 0u16
+            assert guest_rd_u16(s1) == 0xD800u16 && guest_rd_u16(s1 + 2u64) == 0u16
+
+            // Empty string -> VT_EMPTY
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("InitPropVariantFromStringAsVector"), Win64Args { rcx: t_alloc_wstr(cfg, " ; "), rdx: pv2 })) == S_OK
+            assert pv_vt(pv2) == VT_EMPTY
+
+            // InitPropVariantVectorFromPropVariant & collections_single & format_collection
+            pv_init(pv)
+            pv_set_vt(pv, VT_UI4)
+            guest_wr_u32(pv + 8u64, 77u32)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("InitPropVariantVectorFromPropVariant"), Win64Args { rcx: pv, rdx: pv2 })) == S_OK
+            assert pv_vt(pv2) == (VT_VECTOR | VT_UI4)
+            let single = t_bump(cfg, 24u64)
+            assert collections_single(mut state, pv2, single) == S_OK
+            assert pv_vt(single) == VT_UI4 && guest_rd_u32(single + 8u64) == 77u32
+
+            // SAFEARRAY with non-zero lower bound (lbound=1, count=2):
+            // Wine/Rust checks index < cElements first (E_INVALIDARG), then absolute index - lbound (DISP_E_BADINDEX).
+            let psa = PropsysBHost.safe_array_create_vector(VT_BSTR, 1i32, 2u32)
+            let pd = PropsysBHost.safe_array_access_data(psa).ptr
+            guest_wr_u64(pd, t_alloc_bstr_units(cfg, t_str_units("one")))
+            guest_wr_u64(pd + 8u64, t_alloc_bstr_units(cfg, t_str_units("two")))
+            pv_init(pv)
+            pv_set_vt(pv, VT_ARRAY | VT_BSTR)
+            guest_wr_u64(pv + 8u64, psa)
+            let out_s = t_bump(cfg, 8u64)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("VariantGetStringElem"), Win64Args { rcx: pv, rdx: 0u64, r8: out_s })) == DISP_E_BADINDEX
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("VariantGetStringElem"), Win64Args { rcx: pv, rdx: 1u64, r8: out_s })) == S_OK
+            assert t_rd_str(guest_rd_u64(out_s) ?? 0u64) == "one"
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("VariantGetStringElem"), Win64Args { rcx: pv, rdx: 2u64, r8: out_s })) == E_INVALIDARG
+
+            // VariantToBuffer (VT_ARRAY | VT_UI1)
+            let bsa = PropsysBHost.safe_array_create_vector(VT_UI1, 0i32, 4u32)
+            let bd = PropsysBHost.safe_array_access_data(bsa).ptr
+            guest_wr_u32(bd, 0x1122_3344u32)
+            pv_init(pv)
+            pv_set_vt(pv, VT_ARRAY | VT_UI1)
+            guest_wr_u64(pv + 8u64, bsa)
+            let dst = t_bump(cfg, 4u64)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("VariantToBuffer"), Win64Args { rcx: pv, rdx: dst, r8: 4u64 })) == S_OK
+            assert guest_rd_u32(dst) == 0x1122_3344u32
+
+            // collections_change_type, collections_compare, collections_format_collection
+            let u4 = t_bump(cfg, 8u64)
+            guest_wr_u32(u4, 3u32)
+            guest_wr_u32(u4 + 4u64, 9u32)
+            assert t_hr(dispatch_va_with_host(mut state, t_va_of("InitPropVariantFromUInt32Vector"), Win64Args { rcx: u4, rdx: 2u64, r8: pv })) == S_OK
+            let conv = t_bump(cfg, 24u64)
+            assert collections_change_type(mut state, pv, 0i32, VT_VECTOR | VT_I4, conv) == S_OK
+            assert pv_vt(conv) == (VT_VECTOR | VT_I4)
+            assert collections_compare(mut state, pv, pv, 0i32, 0i32) == 0i32
+            assert collections_format_collection(mut state, pv, out_s) == S_OK
+            assert t_rd_str(guest_rd_u64(out_s) ?? 0u64) == "3; 9"
+
+            // Conversion: PropVariantToVariant & VariantToPropVariant
+            let p2v = t_va_of("PropVariantToVariant")
+            let v2p = t_va_of("VariantToPropVariant")
+            assert t_hr(dispatch_va_with_host(mut state, p2v, Win64Args { rcx: pv, rdx: pv })) == E_INVALIDARG
+            assert t_hr(dispatch_va_with_host(mut state, p2v, Win64Args { rcx: pv, rdx: pv2 })) == S_OK
+            assert pv_vt(pv2) == (VT_ARRAY | VT_UI4)
+            pv_init(pv)
+            pv_set_vt(pv, VT_BLOB)
+            guest_wr_u32(pv + 8u64, 2u32)
+            guest_wr_u64(pv + 16u64, dst)
+            assert t_hr(dispatch_va_with_host(mut state, p2v, Win64Args { rcx: pv, rdx: pv2 })) == S_OK
+            assert pv_vt(pv2) == VT_UNKNOWN
+            // VT_BYREF|VT_I4 allowed; VT_BYREF|VT_BSTR rejected; VT_CLSID DISP_E_BADVARTYPE; 0xFFFF TYPE_E_TYPEMISMATCH
+            pv_init(pv)
+            pv_set_vt(pv, VT_BYREF | VT_I4)
+            guest_wr_u64(pv + 8u64, u4)
+            assert t_hr(dispatch_va_with_host(mut state, v2p, Win64Args { rcx: pv, rdx: pv2 })) == S_OK
+            assert pv_vt(pv2) == VT_I4 && guest_rd_u32(pv2 + 8u64) == 3u32
+            pv_set_vt(pv, VT_BYREF | VT_BSTR)
+            assert t_hr(dispatch_va_with_host(mut state, v2p, Win64Args { rcx: pv, rdx: pv2 })) == TYPE_E_TYPEMISMATCH
+            pv_set_vt(pv, VT_CLSID)
+            assert t_hr(dispatch_va_with_host(mut state, v2p, Win64Args { rcx: pv, rdx: pv2 })) == DISP_E_BADVARTYPE
+            pv_set_vt(pv, 0xFFFFu16)
+            assert t_hr(dispatch_va_with_host(mut state, v2p, Win64Args { rcx: pv, rdx: pv2 })) == TYPE_E_TYPEMISMATCH
+
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+
+test "propsys_b canonical check and coerce" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let state = PropsysBState.new()?
+        provide { TestPropsysBHost(cfg) } {
+            let pk = PropertyKey { fmtid: T_FMT_A, pid: 2u32 }
+            let tree_desc = CanonicalDesc {
+                key: pk, vt: VT_VECTOR | VT_LPWSTR, accepts_any: false, is_tree: true, has_enumeration: false,
+            }
+            let pv = t_bump(cfg, 24u64)
+            assert t_hr(dispatch_va_with_host(
+                mut state, t_va_of("InitPropVariantFromStringAsVector"),
+                Win64Args { rcx: t_alloc_wstr(cfg, "a; a/b; a/b"), rdx: pv },
+            )) == S_OK
+            assert canonical_check(mut state, tree_desc, pv) == S_FALSE
+            assert canonical_coerce(mut state, .Ok(tree_desc), pv) == S_OK
+            assert pv_vt(pv) == (VT_VECTOR | VT_LPWSTR) && guest_rd_u32(pv + 8u64) == 1u32
+            let arr = guest_rd_u64(pv + 16u64) ?? 0u64
+            assert t_rd_str(guest_rd_u64(arr) ?? 0u64) == "a/b"
+            assert canonical_check(mut state, tree_desc, pv) == S_OK
+
+            // Sentinel VT_FILETIME < TICKS_IN_DAY cleared.
+            let ft_desc = CanonicalDesc { key: pk, vt: VT_FILETIME, accepts_any: false, is_tree: false, has_enumeration: false }
+            pv_init(pv)
+            pv_set_vt(pv, VT_FILETIME)
+            guest_wr_u64(pv + 8u64, TICKS_IN_DAY - 1u64)
+            assert canonical_coerce(mut state, .Ok(ft_desc), pv) == S_OK
+            assert pv_vt(pv) == VT_EMPTY
+
+            // Error desc clears value_va.
+            pv_set_vt(pv, VT_UI4)
+            guest_wr_u32(pv + 8u64, 9u32)
+            assert canonical_coerce(mut state, .Err(E_FAIL), pv) == E_FAIL
+            assert pv_vt(pv) == VT_EMPTY
+
+            // Enum filtering.
+            let en_desc = CanonicalDesc {
+                key: pk, vt: VT_VECTOR | VT_LPWSTR, accepts_any: false, is_tree: false, has_enumeration: true,
+            }
+            assert t_hr(dispatch_va_with_host(
+                mut state, t_va_of("InitPropVariantFromStringAsVector"),
+                Win64Args { rcx: t_alloc_wstr(cfg, "alpha; bogus; beta"), rdx: pv },
+            )) == S_OK
+            assert canonical_coerce(mut state, .Ok(en_desc), pv) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 2u32
+
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+
+test "propsys_b adapter and structured property store roundtrip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let state = PropsysBState.new()?
+        provide { TestPropsysBHost(cfg) } {
+            let backing = t_new_store(cfg, 0u32)
+            let k1 = PropertyKey { fmtid: T_FMT_A, pid: 10u32 }
+            t_store_put_u32(backing, k1, 111u32)
+
+            let riid = t_bump(cfg, 24u64)
+            write_guid(riid, IID_IPROPERTY_SET_STORAGE)
+            let out = riid + 16u64
+            assert t_hr(dispatch_va_with_host(
+                mut state, t_va_of("PSCreateAdapterFromPropertyStore"),
+                Win64Args { rcx: backing, rdx: riid, r8: out },
+            )) == S_OK
+            let sets = guest_rd_u64(out) ?? 0u64
+            assert sets != 0u64
+
+            // QI all 4 faces & release extras.
+            let f_store = t_qi_ok(mut state, cfg, sets, IID_IPROPERTY_STORE)
+            let f_caps = t_qi_ok(mut state, cfg, sets, IID_IPROPERTY_STORE_CAPABILITIES)
+            let f_prov = t_qi_ok(mut state, cfg, sets, IID_IOBJECT_PROVIDER)
+            assert t_com(mut state, f_caps, 3u64, t_bump(cfg, 20u64), 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_com(mut state, f_store, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, f_caps, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, f_prov, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Open existing set & test share violation.
+            let fmt_a = t_bump(cfg, 16u64)
+            write_guid(fmt_a, T_FMT_A)
+            let out_stg = t_bump(cfg, 16u64)
+            assert t_com(mut state, sets, 4u64, fmt_a, (STGM_READWRITE | STGM_SHARE_EXCLUSIVE).to_u64(), out_stg, 0u64, 0u64) == S_OK
+            let stg = guest_rd_u64(out_stg) ?? 0u64
+            assert t_com(mut state, sets, 4u64, fmt_a, (STGM_READWRITE | STGM_SHARE_EXCLUSIVE).to_u64(), out_stg + 8u64, 0u64, 0u64) == STG_E_SHAREVIOLATION
+
+            // ReadMultiple & WriteMultiple (named + ID) & ReadPropertyNames & Stat & SetTimes
+            let spec = t_bump(cfg, 16u64)
+            let pv = t_bump(cfg, 24u64)
+            guest_wr_u32(spec, 1u32) // PRSPEC_PROPID
+            guest_wr_u64(spec + 8u64, 10u64)
+            assert t_com(mut state, stg, 3u64, 1u64, spec, pv, 0u64, 0u64) == S_OK
+            assert pv_vt(pv) == VT_UI4 && guest_rd_u32(pv + 8u64) == 111u32
+
+            let name_va = t_alloc_wstr(cfg, "MyProp")
+            guest_wr_u32(spec, 0u32) // PRSPEC_LPWSTR
+            guest_wr_u64(spec + 8u64, name_va)
+            pv_init(pv)
+            pv_set_vt(pv, VT_UI4)
+            guest_wr_u32(pv + 8u64, 222u32)
+            assert t_com(mut state, stg, 4u64, 1u64, spec, pv, 20u64, 0u64) == S_OK
+            let stat = t_bump(cfg, 64u64)
+            assert t_com(mut state, stg, 14u64, stat, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_rd_guid(stat) == T_FMT_A
+
+            // Enum properties -> Clone/Next/Reset
+            let out_en = t_bump(cfg, 16u64)
+            assert t_com(mut state, stg, 11u64, out_en, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let en = guest_rd_u64(out_en) ?? 0u64
+            let sp = t_bump(cfg, 16u64)
+            let fetched = t_bump(cfg, 4u64)
+            assert t_com(mut state, en, 3u64, 1u64, sp, fetched, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(fetched) == 1u32
+            assert t_com(mut state, en, 6u64, out_en + 8u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let en2 = guest_rd_u64(out_en + 8u64) ?? 0u64
+            assert t_com(mut state, en2, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_com(mut state, en2, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, en, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Release stg so FromSets can open it, then test PSCreatePropertyStoreFromPropertySetStorage.
+            let _ = t_com(mut state, stg, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            write_guid(riid, IID_IPROPERTY_STORE)
+            assert t_hr(dispatch_va_with_host(
+                mut state, t_va_of("PSCreatePropertyStoreFromPropertySetStorage"),
+                Win64Args { rcx: sets, rdx: 0u64, r8: riid, r9: out },
+            )) == S_OK
+            let fs = guest_rd_u64(out) ?? 0u64
+            // Non-zero mode rejects SetValue/Commit with STG_E_ACCESSDENIED.
+            assert t_hr(dispatch_va_with_host(
+                mut state, t_va_of("PSCreatePropertyStoreFromPropertySetStorage"),
+                Win64Args { rcx: sets, rdx: STGM_READWRITE.to_u64(), r8: riid, r9: out },
+            )) == S_OK
+            let fs_ro = guest_rd_u64(out) ?? 0u64
+            let kro = t_bump(cfg, 20u64)
+            write_pkey(kro, PropertyKey { fmtid: T_FMT_B, pid: 2u32 })
+            pv_init(pv)
+            assert t_com(mut state, fs_ro, 6u64, kro, pv, 0u64, 0u64, 0u64) == STG_E_ACCESSDENIED
+            let _ = t_com(mut state, fs_ro, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let cnt = t_bump(cfg, 4u64)
+            assert t_com(mut state, fs, 3u64, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 2u32
+            // Stage a pending property and Commit.
+            let k2 = t_bump(cfg, 20u64)
+            write_pkey(k2, PropertyKey { fmtid: T_FMT_B, pid: 3u32 })
+            pv_init(pv)
+            pv_set_vt(pv, VT_UI4)
+            guest_wr_u32(pv + 8u64, 333u32)
+            assert t_com(mut state, fs, 6u64, k2, pv, 0u64, 0u64, 0u64) == S_OK
+            assert t_com(mut state, fs, 7u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            pv_init(pv)
+            assert t_com(mut state, fs, 5u64, k2, pv, 0u64, 0u64, 0u64) == S_OK
+            assert pv_vt(pv) == VT_UI4 && guest_rd_u32(pv + 8u64) == 333u32
+
+            // Delete set -> open view gets STG_E_REVERTED.
+            assert t_com(mut state, sets, 4u64, fmt_a, (STGM_READWRITE | STGM_SHARE_EXCLUSIVE).to_u64(), out_stg, 0u64, 0u64) == S_OK
+            let stg2 = guest_rd_u64(out_stg) ?? 0u64
+            assert t_com(mut state, sets, 5u64, fmt_a, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_com(mut state, stg2, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64) == STG_E_REVERTED
+            let _ = t_com(mut state, stg2, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, fs, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, sets, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert state.live_face_count() == 0u64
+
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+
+test "propsys_b multiplex and delayed multiplex property stores" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let state = PropsysBState.new()?
+        provide { TestPropsysBHost(cfg) } {
+            let s0 = t_new_store(cfg, 0x10u32) // named enabled
+            let s1 = t_new_store(cfg, 0x11u32) // named + read-only cap
+            let k1 = PropertyKey { fmtid: T_FMT_A, pid: 2u32 }
+            let k2 = PropertyKey { fmtid: T_FMT_A, pid: 3u32 }
+            t_store_put_u32(s0, k1, 10u32)
+            t_store_put_u32(s1, k1, 20u32)
+            t_store_put_u32(s1, k2, 30u32)
+            t_store_put_named_u32(cfg, s0, "Tag", 1u32)
+            t_store_put_named_u32(cfg, s1, "tag", 2u32)
+            t_store_put_named_u32(cfg, s1, "Other", 3u32)
+
+            let arr = t_bump(cfg, 16u64)
+            guest_wr_u64(arr, s0)
+            guest_wr_u64(arr + 8u64, s1)
+            let riid = t_bump(cfg, 24u64)
+            write_guid(riid, IID_IPROPERTY_STORE)
+            let out = riid + 16u64
+            assert t_hr(dispatch_va_with_host(
+                mut state, t_va_of("PSCreateMultiplexPropertyStore"),
+                Win64Args { rcx: arr, rdx: 2u64, r8: riid, r9: out },
+            )) == S_OK
+            let mx = guest_rd_u64(out) ?? 0u64
+
+            // First-wins GetValue, deduplicated GetCount, read-only SetValue.
+            let kva = t_bump(cfg, 20u64)
+            let pv = t_bump(cfg, 24u64)
+            write_pkey(kva, k1)
+            assert t_com(mut state, mx, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 10u32
+            assert t_com(mut state, mx, 6u64, kva, pv, 0u64, 0u64, 0u64) == STG_E_ACCESSDENIED
+            let cnt = t_bump(cfg, 4u64)
+            assert t_com(mut state, mx, 3u64, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 2u32
+
+            // INamedPropertyStore case-insensitive dedup (Tag + Other = 2).
+            let ns = t_qi_ok(mut state, cfg, mx, IID_INAMED_PROPERTY_STORE)
+            assert t_com(mut state, ns, 5u64, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 2u32
+            let _ = t_com(mut state, ns, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, mx, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Delayed multiplex: factory returns E_NOTIMPL on id 10, s1 on id 20.
+            let fac = t_bump(cfg, 16u64)
+            guest_wr_u64(fac, cfg + CFG_VTBL_FAC)
+            guest_wr_u32(fac + 8u64, 1u32)
+            guest_wr_u64(cfg + CFG_FAC_HR0, hr_ret(E_NOTIMPL))
+            guest_wr_u64(cfg + CFG_FAC_S1, s1)
+            let ids = t_bump(cfg, 8u64)
+            guest_wr_u32(ids, 10u32)
+            guest_wr_u32(ids + 4u64, 20u32)
+            let st_args = t_bump(cfg, 16u64)
+            guest_wr_u64(st_args, riid)
+            guest_wr_u64(st_args + 8u64, out)
+            assert t_hr(dispatch_va_with_host(
+                mut state, t_va_of("PSCreateDelayedMultiplexPropertyStore"),
+                Win64Args { rcx: GPS_BESTEFFORT.to_u64(), rdx: fac, r8: ids, r9: 2u64, stack_args_va: st_args },
+            )) == S_OK
+            let dmx = guest_rd_u64(out) ?? 0u64
+            assert (guest_rd_u64(cfg + CFG_FACTORY_CALLS) ?? 0u64) == 0u64
+            write_pkey(kva, k2)
+            assert t_com(mut state, dmx, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 30u32
+            assert (guest_rd_u64(cfg + CFG_FACTORY_CALLS) ?? 0u64) == 2u64
+            // Succeeded store (id 20) is cached; failed id 10 (E_NOTIMPL) is retried -> 3 calls total (not 4).
+            assert t_com(mut state, dmx, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u64(cfg + CFG_FACTORY_CALLS) ?? 0u64) == 3u64
+            let _ = t_com(mut state, dmx, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert state.live_face_count() == 0u64
+
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+
+test "propsys_b ordinal #400, #415, #416, and custom dispatch base" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let cbase = 0xFFFF_4000_5E80_0000u64
+        let state = PropsysBState.with_dispatch_base(cbase, 16u64)?
+        provide { TestPropsysBHost(cfg) } {
+            let k1 = PropertyKey { fmtid: T_FMT_A, pid: 5u32 }
+            let kva = t_bump(cfg, 20u64)
+            write_pkey(kva, k1)
+            let pv = t_bump(cfg, 24u64)
+            let riid = t_bump(cfg, 24u64)
+            let out = riid + 16u64
+
+            // #400 CPropertyProvider with canonicalization + diagnostic + FTM + CPropertyValue/CMultipleValues.
+            let del = t_new_store(cfg, 0x04u32) // class identity
+            t_store_put_u32(del, k1, 99u32)
+            guest_wr_u64(cfg + CFG_DESC_CANON, 1u64)
+            write_guid(riid, IID_IPROPERTY_PROVIDER)
+            assert t_hr(dispatch_va_at_with_host(
+                mut state, cbase, 16u64, cbase + 92u64 * 16u64,
+                Win64Args { rcx: del, rdx: riid, r8: out },
+            )) == S_OK
+            let pp = guest_rd_u64(out) ?? 0u64
+            assert t_com(mut state, pp, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert pv_vt(pv) == VT_UI4 && guest_rd_u32(pv + 8u64) == 100u32
+
+            // GetValueObject -> CPropertyValue
+            let pvid = t_bump(cfg, 16u64)
+            write_guid(pvid, IID_IPROPERTY_VALUE)
+            let out_vo = t_bump(cfg, 8u64)
+            assert t_com(mut state, pp, 8u64, kva, pvid, out_vo, 0u64, 0u64) == S_OK
+            let pvo = guest_rd_u64(out_vo) ?? 0u64
+            pv_init(pv)
+            assert t_com(mut state, pvo, 5u64, pv, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 100u32
+            let _ = t_com(mut state, pvo, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Self-cycle rejection on IInitializeWithDelegate & IMarshal FTM QI.
+            let iwd = t_qi_ok(mut state, cfg, pp, IID_IINITIALIZE_WITH_DELEGATE)
+            assert t_com(mut state, iwd, 3u64, pp, 0u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            let _ = t_com(mut state, iwd, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert t_qi(mut state, cfg, pp, IID_IMARSHAL).is_ok()
+            guest_wr_u64(cfg + CFG_DESC_CANON, 0u64)
+
+            // CMultipleValues via GetValueObject on multi-value key.
+            let svec = t_bump(cfg, 24u64)
+            let nums = t_bump(cfg, 8u64)
+            guest_wr_u32(nums, 4u32)
+            guest_wr_u32(nums + 4u64, 8u32)
+            assert t_hr(dispatch_va_at_with_host(
+                mut state, cbase, 16u64, cbase + (export_id_by_name("InitPropVariantFromUInt32Vector") ?? 0u32).to_u64() * 16u64,
+                Win64Args { rcx: nums, rdx: 2u64, r8: svec },
+            )) == S_OK
+            t_store_set_raw(del, k1, svec)
+            guest_wr_u64(cfg + CFG_DESC_TYPE_FLAGS, PDTF_MULTIPLEVALUES.to_u64())
+            write_guid(pvid, IID_IMULTIPLE_VALUES)
+            assert t_com(mut state, pp, 8u64, kva, pvid, out_vo, 0u64, 0u64) == S_OK
+            let mvo = guest_rd_u64(out_vo) ?? 0u64
+            let cnt = t_bump(cfg, 4u64)
+            assert t_com(mut state, mvo, 12u64, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 2u32
+            // AppendValue(12), HasValue(8), DeleteValue(4), GetValueAt(0) -> 8, GetCount -> 2.
+            pv_init(pv)
+            pv_set_vt(pv, VT_UI4)
+            guest_wr_u32(pv + 8u64, 12u32)
+            assert t_com(mut state, mvo, 9u64, pv, 0u64, 0u64, 0u64, 0u64) == S_OK
+            guest_wr_u32(pv + 8u64, 8u32)
+            assert t_com(mut state, mvo, 7u64, pv, cnt, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 1u32
+            guest_wr_u32(pv + 8u64, 4u32)
+            assert t_com(mut state, mvo, 10u64, pv, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_com(mut state, mvo, 12u64, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 2u32
+            pv_init(pv)
+            assert t_com(mut state, mvo, 11u64, 0u64, pv, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 8u32
+            let _ = t_com(mut state, mvo, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, pp, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            guest_wr_u64(cfg + CFG_DESC_TYPE_FLAGS, 0u64)
+
+            // #415 CAggregatePropertyProvider: SUM (2), AVERAGE (3), UNION (5), MAX (6), MIN (7).
+            write_guid(riid, IID_IPROPERTY_PROVIDER)
+            assert t_hr(dispatch_va_at_with_host(
+                mut state, cbase, 16u64, cbase + 93u64 * 16u64,
+                Win64Args { rcx: riid, rdx: out },
+            )) == S_OK
+            let agg = guest_rd_u64(out) ?? 0u64
+            let init_st = t_qi_ok(mut state, cfg, agg, IID_IINITIALIZE_WITH_PROPERTY_STORES)
+            let st_a = t_new_store(cfg, 0u32)
+            let st_b = t_new_store(cfg, 0u32)
+            t_store_put_u32(st_a, k1, 10u32)
+            t_store_put_u32(st_b, k1, 30u32)
+            assert t_com(mut state, init_st, 3u64, st_a, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_com(mut state, init_st, 3u64, st_b, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_com(mut state, init_st, 3u64, agg, 0u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            let _ = t_com(mut state, init_st, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            guest_wr_u64(cfg + CFG_DESC_AGG_TYPE, 2u64) // SUM
+            assert t_com(mut state, agg, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 40u32
+            guest_wr_u64(cfg + CFG_DESC_AGG_TYPE, 3u64) // AVERAGE
+            assert t_com(mut state, agg, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 20u32
+            guest_wr_u64(cfg + CFG_DESC_AGG_TYPE, 6u64) // MAX
+            assert t_com(mut state, agg, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 30u32
+            guest_wr_u64(cfg + CFG_DESC_AGG_TYPE, 7u64) // MIN
+            assert t_com(mut state, agg, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(pv + 8u64) == 10u32
+            guest_wr_u64(cfg + CFG_DESC_AGG_TYPE, 5u64) // UNION
+            assert t_com(mut state, agg, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert pv_vt(pv) == (VT_VECTOR | VT_UI4) && guest_rd_u32(pv + 8u64) == 2u32
+            let _ = t_com(mut state, agg, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // #416 CPropertyDescriptionList: prop: prefix parser + IPropertyKeyStore + IEnumUnknown + AddKeyAndFlags.
+            write_guid(riid, IID_IPROPERTY_DESCRIPTION_LIST)
+            assert t_hr(dispatch_va_at_with_host(
+                mut state, cbase, 16u64, cbase + 94u64 * 16u64,
+                Win64Args { rcx: riid, rdx: out },
+            )) == S_OK
+            let pdl = guest_rd_u64(out) ?? 0u64
+            let pinit = t_qi_ok(mut state, cfg, pdl, IID_IPROPERTY_DESCRIPTION_LIST_INIT)
+            assert t_com(mut state, pinit, 4u64, t_alloc_wstr(cfg, "bad:list"), 0u64, 0u64, 0u64, 0u64) == E_FAIL
+            assert t_com(
+                mut state, pinit, 4u64,
+                t_alloc_wstr(cfg, "prop:System.Title;*System.Author;System.Missing;-System.Size"),
+                0u64, 0u64, 0u64, 0u64,
+            ) == INPLACE_S_TRUNCATED
+            assert t_com(mut state, pdl, 3u64, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 3u32
+            // AddKeyAndFlags retail translation (0x100 -> 0x800, 0x10 -> 0x1C0, else 0x100 | (~flags & 0x80)).
+            guest_wr_u64(cfg + CFG_PDL_LOG_LEN, 0u64)
+            let k3 = t_bump(cfg, 20u64)
+            write_pkey(k3, PropertyKey { fmtid: T_FMT_C, pid: 1u32 })
+            assert t_com(mut state, pinit, 7u64, k3, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cfg + CFG_PDL_LOG_BASE + 4u64) == 0x180u32
+            let k4 = t_bump(cfg, 20u64)
+            write_pkey(k4, PropertyKey { fmtid: T_FMT_C, pid: 2u32 })
+            assert t_com(mut state, pinit, 7u64, k4, 0x100u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cfg + CFG_PDL_LOG_BASE + 12u64) == 0x800u32
+            let k5 = t_bump(cfg, 20u64)
+            write_pkey(k5, PropertyKey { fmtid: T_FMT_C, pid: 3u32 })
+            assert t_com(mut state, pinit, 7u64, k5, 0x10u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cfg + CFG_PDL_LOG_BASE + 20u64) == 0x1C0u32
+            let pks = t_qi_ok(mut state, cfg, pdl, IID_IPROPERTY_KEY_STORE)
+            assert t_com(mut state, pks, 7u64, k3, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_com(mut state, pks, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let en = t_qi_ok(mut state, cfg, pdl, IID_IENUM_UNKNOWN)
+            let elts = t_bump(cfg, 32u64)
+            assert t_com(mut state, en, 3u64, 2u64, elts, cnt, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 2u32
+            assert t_com(mut state, en, 4u64, 1u64, 0u64, 0u64, 0u64, 0u64) == E_NOTIMPL
+            assert t_com(mut state, en, 6u64, out, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let en_cl = guest_rd_u64(out) ?? 0u64
+            let _ = t_com(mut state, en_cl, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert t_com(mut state, en, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_com(mut state, en, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, pinit, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, pdl, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert state.live_face_count() == 0u64
+            assert state.live_pv_cell_count() == 0u64
+
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+
+test "propsys_b extended agg daterange, item array init, diag path, and adapter delete/codepage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_new_slab()
+        let state = PropsysBState.new()?
+        provide { TestPropsysBHost(cfg) } {
+            let k1 = PropertyKey { fmtid: T_FMT_A, pid: 9u32 }
+            let kva = t_bump(cfg, 20u64)
+            write_pkey(kva, k1)
+            let pv = t_bump(cfg, 24u64)
+            let riid = t_bump(cfg, 24u64)
+            let out = riid + 16u64
+
+            // #400 diagnostic GetValueAndPath & GetClassIdentity
+            let del = t_new_store(cfg, 0x04u32)
+            t_store_put_u32(del, k1, 55u32)
+            write_guid(riid, IID_IPROPERTY_PROVIDER)
+            assert propsys_ordinal_400(mut state, del, riid, out) == S_OK
+            let pp = guest_rd_u64(out) ?? 0u64
+            let diag = t_qi_ok(mut state, cfg, pp, IID_IPROPERTY_STORE_WITH_DIAGNOSTIC)
+            let out_path = t_bump(cfg, 8u64)
+            assert t_com(mut state, diag, 3u64, kva, pv, 0u64, out_path, 0u64) == S_OK
+            assert pv_vt(pv) == VT_UI4 && guest_rd_u32(pv + 8u64) == 55u32
+            let cid = t_qi_ok(mut state, cfg, pp, IID_IOBJECT_WITH_CLASS_IDENTITY)
+            assert t_com(mut state, cid, 3u64, out_path, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert !t_rd_str(guest_rd_u64(out_path) ?? 0u64).is_empty()
+            let _ = t_com(mut state, cid, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, diag, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, pp, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // #415 IInitializeWithItemArrayAndGpsFlags + PDAT_FIRST (1) + PDAT_DATERANGE (4)
+            let sa = t_new_store(cfg, 0u32)
+            let sb = t_new_store(cfg, 0u32)
+            pv_init(pv)
+            pv_set_vt(pv, VT_FILETIME)
+            guest_wr_u64(pv + 8u64, TICKS_IN_DAY * 10u64)
+            t_store_set_raw(sa, k1, pv)
+            guest_wr_u64(pv + 8u64, TICKS_IN_DAY * 20u64)
+            t_store_set_raw(sb, k1, pv)
+            let si0 = t_bump(cfg, 24u64)
+            let si1 = t_bump(cfg, 24u64)
+            guest_wr_u64(si0, cfg + CFG_VTBL_SI2)
+            guest_wr_u32(si0 + 8u64, 1u32)
+            guest_wr_u64(si0 + 16u64, sa)
+            guest_wr_u64(si1, cfg + CFG_VTBL_SI2)
+            guest_wr_u32(si1 + 8u64, 1u32)
+            guest_wr_u64(si1 + 16u64, sb)
+            let sia = t_bump(cfg, 32u64)
+            guest_wr_u64(sia, cfg + CFG_VTBL_SIA)
+            guest_wr_u32(sia + 8u64, 1u32)
+            guest_wr_u32(sia + 12u64, 2u32)
+            guest_wr_u64(sia + 16u64, si0)
+            guest_wr_u64(sia + 24u64, si1)
+            write_guid(riid, IID_IPROPERTY_PROVIDER)
+            assert propsys_ordinal_415(mut state, riid, out) == S_OK
+            let agg = guest_rd_u64(out) ?? 0u64
+            let init_ia = t_qi_ok(mut state, cfg, agg, IID_IINITIALIZE_WITH_ITEM_ARRAY_AND_GPS_FLAGS)
+            assert t_com(mut state, init_ia, 3u64, sia, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_com(mut state, init_ia, 3u64, sia, 0u64, 0u64, 0u64, 0u64) == E_UNEXPECTED
+            let _ = t_com(mut state, init_ia, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            guest_wr_u64(cfg + CFG_DESC_VAR_TYPE, VT_FILETIME.to_u64())
+            guest_wr_u64(cfg + CFG_DESC_AGG_TYPE, 1u64) // FIRST
+            assert t_com(mut state, agg, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u64(pv + 8u64) ?? 0u64) == TICKS_IN_DAY * 10u64
+            guest_wr_u64(cfg + CFG_DESC_AGG_TYPE, 4u64) // DATERANGE
+            assert t_com(mut state, agg, 5u64, kva, pv, 0u64, 0u64, 0u64) == S_OK
+            assert pv_vt(pv) == (VT_VECTOR | VT_FILETIME) && guest_rd_u32(pv + 8u64) == 2u32
+            let _ = t_com(mut state, agg, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // #416 InitFromKeys + OverrideWith
+            write_guid(riid, IID_IPROPERTY_DESCRIPTION_LIST)
+            assert propsys_ordinal_416(mut state, riid, out) == S_OK
+            let l1 = guest_rd_u64(out) ?? 0u64
+            assert propsys_ordinal_416(mut state, riid, out) == S_OK
+            let l2 = guest_rd_u64(out) ?? 0u64
+            let pinit1 = t_qi_ok(mut state, cfg, l1, IID_IPROPERTY_DESCRIPTION_LIST_INIT)
+            assert t_com(mut state, pinit1, 7u64, kva, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let pks1 = t_qi_ok(mut state, cfg, l1, IID_IPROPERTY_KEY_STORE)
+            let pinit2 = t_qi_ok(mut state, cfg, l2, IID_IPROPERTY_DESCRIPTION_LIST_INIT)
+            assert t_com(mut state, pinit2, 5u64, pks1, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let cnt = t_bump(cfg, 4u64)
+            assert t_com(mut state, l2, 3u64, cnt, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(cnt) == 1u32
+            let setl = t_qi_ok(mut state, cfg, l2, IID_ISET_PROPERTY_DESCRIPTION_LIST)
+            assert t_com(mut state, setl, 3u64, l1, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_com(mut state, setl, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, pinit2, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, pks1, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, pinit1, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, l2, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, l1, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Adapter: PID_CODEPAGE (empty-only) + SetTimes + DeleteMultiple
+            let backing = t_new_store(cfg, 0u32)
+            write_guid(riid, IID_IPROPERTY_SET_STORAGE)
+            assert ps_create_adapter_from_property_store(mut state, backing, riid, out) == S_OK
+            let sets = guest_rd_u64(out) ?? 0u64
+            let fmt = t_bump(cfg, 16u64)
+            write_guid(fmt, T_FMT_C)
+            assert t_com(mut state, sets, 3u64, fmt, 0u64, 0u64, (STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE).to_u64(), out) == S_OK
+            let stg = guest_rd_u64(out) ?? 0u64
+            let spec = t_bump(cfg, 16u64)
+            guest_wr_u32(spec, 1u32)
+            guest_wr_u64(spec + 8u64, PID_CODEPAGE.to_u64())
+            pv_init(pv)
+            pv_set_vt(pv, VT_I2)
+            guest_wr_u16(pv + 8u64, 1200u16)
+            assert t_com(mut state, stg, 4u64, 1u64, spec, pv, 2u64, 0u64) == S_OK
+            guest_wr_u64(spec + 8u64, 7u64)
+            pv_set_vt(pv, VT_UI4)
+            guest_wr_u32(pv + 8u64, 123u32)
+            assert t_com(mut state, stg, 4u64, 1u64, spec, pv, 2u64, 0u64) == S_OK
+            // PID_CODEPAGE rejected once non-empty.
+            guest_wr_u64(spec + 8u64, PID_CODEPAGE.to_u64())
+            pv_set_vt(pv, VT_I2)
+            assert t_com(mut state, stg, 4u64, 1u64, spec, pv, 2u64, 0u64) == STG_E_INVALIDPARAMETER
+            // SetTimes & DeleteMultiple
+            let ft = t_bump(cfg, 8u64)
+            guest_wr_u64(ft, 999u64)
+            assert t_com(mut state, stg, 12u64, ft, 0u64, 0u64, 0u64, 0u64) == S_OK
+            guest_wr_u64(spec + 8u64, 7u64)
+            assert t_com(mut state, stg, 5u64, 1u64, spec, 0u64, 0u64, 0u64) == S_OK
+            assert t_com(mut state, stg, 3u64, 1u64, spec, pv, 0u64, 0u64) == S_FALSE
+            let _ = t_com(mut state, stg, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut state, sets, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert state.live_face_count() == 0u64
+            assert state.live_pv_cell_count() == 0u64
+
+            state.destroy_with_host()
+        }
+        t_free_slab(cfg)
+    }
+}
+

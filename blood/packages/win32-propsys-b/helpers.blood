@@ -1,0 +1,1327 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys.rs and propsys/props163.rs.
+// Adapted from Wine 12.0-rc2 dlls/propsys/ and include/{propidl,propsys}.idl
+// (LGPL-2.1-or-later). Copyright 2008 James Hawkins for CodeWeavers,
+// 2009 Maarten Lankhorst, 2012 Vincent Povirk for CodeWeavers.
+
+/// Shared unaligned-safe guest memory, checked arithmetic, allocator, BSTR,
+/// UTF-16/UTF-8, GUID/`PROPERTYKEY`, `PROPVARIANT` validation/copy/clear/compare,
+/// scratch allocation, and self-dispatching COM invocation helpers.
+namespace win32_propsys_b
+
+// ---------------------------------------------------------------------------
+// Checked & wrapping arithmetic
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_mul_u32(a, b)).ok()
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+priv fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    let a_end = sat_add64(a, a_len)
+    let b_end = sat_add64(b, b_len)
+    a < b_end && b < a_end
+}
+
+@overflow(wrap)
+priv fn wrap_add_u8(a: u8, b: u8) -> u8 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u16(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn low_u32(v: u64) -> u32 { (v & LOW_U32_MASK).to_u32() }
+
+priv fn hr_ret(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+
+priv fn u32_to_hr(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+priv fn valid_span_raw(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { PropsysBHost } {
+    if len == 0u64 { return true }
+    if !valid_span_raw(addr, len) { return false }
+    if PropsysBHost.probe_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn readable_ptr(addr: u64, len: u64) -> bool needs { PropsysBHost } {
+    addr != 0u64 && can_access(addr, len, false)
+}
+
+priv fn writable_ptr(addr: u64, len: u64) -> bool needs { PropsysBHost } {
+    addr != 0u64 && can_access(addr, len, true)
+}
+
+/// Strict `props163.rs` readable check: rejects `len == 0`, overflow, and `<= 0xFFFF`.
+priv fn p163_readable(addr: u64, len: u64) -> bool needs { PropsysBHost } {
+    len > 0u64 && addr > 0xFFFFu64 && checked_add64(addr, len).is_some() && can_access(addr, len, false)
+}
+
+/// Strict `props163.rs` writable check: rejects `len == 0`, overflow, and `<= 0xFFFF`.
+priv fn p163_writable(addr: u64, len: u64) -> bool needs { PropsysBHost } {
+    len > 0u64 && addr > 0xFFFFu64 && checked_add64(addr, len).is_some() && can_access(addr, len, true)
+}
+
+priv fn guest_rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(addr)
+}
+
+priv fn guest_rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(addr)
+}
+
+priv fn guest_rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !valid_span_raw(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+
+priv fn guest_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 && valid_span_raw(addr, len) {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+}
+
+priv fn guest_copy(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(dst, src, len)
+    }
+}
+
+priv fn guest_read_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return [] }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let n = if rem > 4096u64 { 4096u64 } else { rem }
+        port_guest_mem.GuestMemSys.read_into(addr + off, mut tmp, n)
+        for i in 0u64..n {
+            out.push_byte(tmp[i])
+        }
+        off += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn guest_write_bytes(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, data, n)
+    }
+}
+
+priv fn write_null_out(out_va: u64) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if writable_ptr(out_va, 8u64) {
+        guest_wr_u64(out_va, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GUID, PROPERTYKEY, and 24-byte PROPVARIANT helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_guid_opt(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !readable_ptr(addr, 16u64) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+priv fn read_guid_checked(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !p163_readable(addr, 16u64) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+priv fn write_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 16u64)
+}
+
+priv fn read_pkey_opt(addr: u64) -> Option<PropertyKey> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !readable_ptr(addr, 20u64) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    let pid = guest_rd_u32(addr + 16u64)
+    .Some(PropertyKey { fmtid: port_bytes.Guid.from_le_bytes(raw), pid })
+}
+
+priv fn read_pkey_checked(addr: u64) -> Option<PropertyKey> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !p163_readable(addr, 20u64) { return .None }
+    read_pkey_opt(addr)
+}
+
+priv fn write_pkey(addr: u64, pk: PropertyKey) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        write_guid(addr, pk.fmtid)
+        guest_wr_u32(addr + 16u64, pk.pid)
+    }
+}
+
+priv fn pv_init(pv_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if pv_va != 0u64 { guest_zero(pv_va, 24u64) }
+}
+
+priv fn pv_vt(pv_va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u16(pv_va)
+}
+
+priv fn pv_set_vt(pv_va: u64, vt: u16) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u16(pv_va, vt)
+}
+
+priv fn pv_read_raw(pv_va: u64) -> [u8; 24] needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 24] = [0u8; 24]
+    port_guest_mem.GuestMemSys.read_into(pv_va, mut raw, 24u64)
+    raw
+}
+
+priv fn pv_write_raw(pv_va: u64, raw: [u8; 24]) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.write_from(pv_va, raw, 24u64)
+}
+
+priv fn pv_raw_vt(raw: [u8; 24]) -> u16 {
+    std.bytes.load_u16_le(raw, 0u64)
+}
+
+priv fn pv_raw_u64(raw: [u8; 24], off: u64) -> u64 {
+    std.bytes.load_u64_le(raw, off)
+}
+
+// ---------------------------------------------------------------------------
+// Task allocator, scratch guest heap, and string helpers
+// ---------------------------------------------------------------------------
+
+priv fn task_alloc(
+    mut state: PropsysBState,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if PropsysBHost.task_alloc(bytes) is .Some(p) {
+        return p
+    }
+    let local = heap_alloc_zero(mut state, bytes)
+    if local != 0u64 {
+        let _ = state.local_allocs.insert(local)
+    }
+    local
+}
+
+priv fn task_free(
+    mut state: PropsysBState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if ptr == 0u64 { return }
+    if state.local_allocs.remove(ptr) {
+        heap_free_raw(mut state, ptr)
+        return
+    }
+    let _ = PropsysBHost.task_free(ptr)
+}
+
+priv fn task_alloc_wide_units(
+    mut state: PropsysBState,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(total) = checked_mul64(units.len() + 1u64, 2u64) else { return 0u64 }
+    let p = task_alloc(mut state, total)
+    if p == 0u64 { return 0u64 }
+    let b = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    b.push_u16_le(0u16)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    guest_write_bytes(p, raw)
+    p
+}
+
+priv fn task_alloc_wide_str(
+    mut state: PropsysBState,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    task_alloc_wide_units(mut state, units)
+}
+
+priv fn scratch_alloc(
+    mut state: PropsysBState,
+    bytes: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let p = heap_alloc_zero(mut state, bytes)
+    if p == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(p) }
+}
+
+priv fn scratch_wstr_z(
+    mut state: PropsysBState,
+    units: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(total) = checked_mul64(units.len() + 1u64, 2u64) else { return .Err(E_OUTOFMEMORY) }
+    let p = heap_alloc_zero(mut state, total)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let b = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    b.push_u16_le(0u16)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    guest_write_bytes(p, raw)
+    .Ok(p)
+}
+
+priv fn bstr_byte_len(bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if bstr < 4u64 || !readable_ptr(bstr - 4u64, 4u64) { return 0u32 }
+    guest_rd_u32(bstr - 4u64)
+}
+
+priv fn bstr_len(bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    bstr_byte_len(bstr) / 2u32
+}
+
+priv fn read_wide_units_unbounded(addr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if addr == 0u64 { return [] }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < MAX_BLOB_LEN / 2u64 {
+        let .Some(cur) = checked_add64(addr, i * 2u64) else { break }
+        if !can_access(cur, 2u64, false) { break }
+        let u = guest_rd_u16(cur)
+        if u == 0u16 { break }
+        out.push(u)
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_wide_units_opt(addr: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < MAX_BLOB_LEN / 2u64 {
+        let .Some(cur) = checked_add64(addr, i * 2u64) else { return .None }
+        if !can_access(cur, 2u64, false) { return .None }
+        let u = guest_rd_u16(cur)
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn read_wide_slice(addr: u64, count: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(guest_rd_u16(addr + i * 2u64))
+    }
+    out
+}
+
+priv fn read_cstr_bytes(addr: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if addr == 0u64 { return [] }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < MAX_BLOB_LEN {
+        let .Some(cur) = checked_add64(addr, i) else { break }
+        if !can_access(cur, 1u64, false) { break }
+        let b = guest_rd_u8(cur)
+        if b == 0u8 { break }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_bounded_wide(
+    addr: u64,
+    max_units: u64,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if addr == 0u64 { return .Err(E_INVALIDARG) }
+    if addr <= 0xFFFFu64 { return .Err(E_POINTER) }
+    let limit = PropsysBHost.heap_block_size(addr) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i <= max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(E_POINTER) }
+        let .Some(end_off) = checked_add64(off, 2u64) else { return .Err(E_POINTER) }
+        if end_off > limit { return .Err(E_POINTER) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(E_POINTER) }
+        if checked_add64(cur, 2u64).is_none() || !can_access(cur, 2u64, false) {
+            return .Err(E_POINTER)
+        }
+        let ch = guest_rd_u16(cur)
+        if ch == 0u16 { return .Ok(move out) }
+        if i == max_units { return .Err(STRSAFE_E_INSUFFICIENT_BUFFER) }
+        out.push(ch)
+        i += 1u64
+    }
+    .Err(STRSAFE_E_INSUFFICIENT_BUFFER)
+}
+
+priv fn validate_bounded_ansi(
+    addr: u64,
+    max_bytes: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if addr == 0u64 { return .Ok(()) }
+    if addr <= 0xFFFFu64 { return .Err(E_POINTER) }
+    let limit = PropsysBHost.heap_block_size(addr) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    let i: u64 = 0u64
+    while i <= max_bytes {
+        let .Some(end_off) = checked_add64(i, 1u64) else { return .Err(E_POINTER) }
+        if end_off > limit { return .Err(E_POINTER) }
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(E_POINTER) }
+        if checked_add64(cur, 1u64).is_none() || !can_access(cur, 1u64, false) {
+            return .Err(E_POINTER)
+        }
+        if guest_rd_u8(cur) == 0u8 { return .Ok(()) }
+        if i == max_bytes { return .Err(STRSAFE_E_INSUFFICIENT_BUFFER) }
+        i += 1u64
+    }
+    .Err(STRSAFE_E_INSUFFICIENT_BUFFER)
+}
+
+priv fn validate_bstr(addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if addr == 0u64 { return .Ok(()) }
+    if addr < 0x10003u64 { return .Err(E_POINTER) }
+    let len_addr = addr - 4u64
+    if !p163_readable(len_addr, 4u64) { return .Err(E_POINTER) }
+    let blen = guest_rd_u32(len_addr).to_u64()
+    if blen > MAX_WCHARS * 2u64 { return .Err(E_OUTOFMEMORY) }
+    let .Some(total) = checked_add64(blen, 2u64) else { return .Err(E_OUTOFMEMORY) }
+    if !p163_readable(addr, total) { return .Err(E_POINTER) }
+    .Ok(())
+}
+
+priv fn units_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn units_to_str_lossy(units: [u16]) -> str {
+    let raw = units_to_le_bytes(units)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw)).ok() ?? ""
+}
+
+priv fn units_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ascii_upper_u16(c: u16) -> u16 {
+    if c >= 0x61u16 && c <= 0x7Au16 { c - 32u16 } else { c }
+}
+
+priv fn ascii_upper_u8(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn units_eq_ascii_ci(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_upper_u16(a[i]) != ascii_upper_u16(b[i]) { return false }
+    }
+    true
+}
+
+priv fn str_starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if ascii_upper_u8(s.byte(i)) != ascii_upper_u8(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+/// Exact BMP Unicode `White_Space` predicate matching Rust `char::is_whitespace`.
+priv fn is_unicode_whitespace_u16(w: u16) -> bool {
+    if w == 0x0020u16 || (w >= 0x0009u16 && w <= 0x000Du16) { return true }
+    if w < 0x0085u16 { return false }
+    w == 0x0085u16
+        || w == 0x00A0u16
+        || w == 0x1680u16
+        || (w >= 0x2000u16 && w <= 0x200Au16)
+        || w == 0x2028u16
+        || w == 0x2029u16
+        || w == 0x202Fu16
+        || w == 0x205Fu16
+        || w == 0x3000u16
+}
+
+priv fn validate_variant_type(vt: u16) -> i32 {
+    let extra = vt & (VT_VECTOR | VT_ARRAY | VT_BYREF | VT_RESERVED)
+    let base = vt & VT_TYPEMASK
+    if (extra & (VT_VECTOR | VT_RESERVED)) == 0u16
+        && (base < VT_VOID || base == VT_RECORD || base == VT_CLSID)
+        && !((extra & (VT_BYREF | VT_ARRAY)) != 0u16 && base <= VT_NULL)
+        && base != 15u16
+    {
+        S_OK
+    } else {
+        DISP_E_BADVARTYPE
+    }
+}
+
+priv fn pkey_list_contains(list: [PropertyKey], pk: PropertyKey) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == pk { return true }
+    }
+    false
+}
+
+priv fn guid_list_contains(list: [port_bytes.Guid], g: port_bytes.Guid) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == g { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Outbound / self-dispatch COM invocation
+// ---------------------------------------------------------------------------
+
+priv fn com_method_target_inner(
+    state: PropsysBState,
+    obj_va: u64,
+    slot: u64,
+    strict: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let ok_obj = if strict { p163_readable(obj_va, 8u64) } else { readable_ptr(obj_va, 8u64) }
+    if !ok_obj { return .None }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    if vtbl == 0u64 { return .None }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(entry) = checked_add64(vtbl, off) else { return .None }
+    let ok_ent = if strict { p163_readable(entry, 8u64) } else { readable_ptr(entry, 8u64) }
+    if !ok_ent { return .None }
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(entry)
+    if fn_va == 0u64 { return .None }
+    if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, fn_va).is_some() {
+        return .Some(fn_va)
+    }
+    if PropsysBHost.is_code_ptr(fn_va) is .Some(false) {
+        return .None
+    }
+    .Some(fn_va)
+}
+
+priv fn com_method_target(
+    state: PropsysBState,
+    obj_va: u64,
+    slot: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    com_method_target_inner(state, obj_va, slot, false)
+}
+
+priv fn p163_method_target(
+    state: PropsysBState,
+    obj_va: u64,
+    slot: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    com_method_target_inner(state, obj_va, slot, true)
+}
+
+priv fn call_fn_raw(
+    mut state: PropsysBState,
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if fn_va == 0u64 || state.call_depth >= MAX_CALL_DEPTH { return .None }
+    state.call_depth += 1u32
+    let res = if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, fn_va) is .Some(vslot) {
+        dispatch_vtable_slot_args(mut state, vslot, a0, a1, a2, a3, a4, a5)
+    } else {
+        PropsysBHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, 0u64, 0u64)
+    }
+    state.call_depth -= 1u32
+    res
+}
+
+priv fn com_call_slot(
+    mut state: PropsysBState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(fn_va) = com_method_target(state, obj_va, slot) else { return E_POINTER }
+    match call_fn_raw(mut state, fn_va, obj_va, a1, a2, a3, a4, a5) {
+        .Some(v) => u32_to_hr(v)
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn p163_call_slot(
+    mut state: PropsysBState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(fn_va) = p163_method_target(state, obj_va, slot) else { return E_POINTER }
+    match call_fn_raw(mut state, fn_va, obj_va, a1, a2, a3, a4, a5) {
+        .Some(v) => u32_to_hr(v)
+        .None => E_POINTER
+    }
+}
+
+priv fn com_add_ref(mut state: PropsysBState, obj_va: u64) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if obj_va == 0u64 { return }
+    if com_method_target(state, obj_va, 1u64) is .Some(fn_va) {
+        let _ = call_fn_raw(mut state, fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn com_release(mut state: PropsysBState, obj_va: u64) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if obj_va == 0u64 { return }
+    if com_method_target(state, obj_va, 2u64) is .Some(fn_va) {
+        let _ = call_fn_raw(mut state, fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+pub fn safe_release_raw(mut state: PropsysBState, obj_va: u64) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if obj_va <= 0xFFFFu64 { return }
+    if p163_method_target(state, obj_va, 2u64) is .Some(fn_va) {
+        let _ = call_fn_raw(mut state, fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn com_retain(mut state: PropsysBState, obj_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if obj_va == 0u64 { return .None }
+    let .Some(add_fn) = com_method_target(state, obj_va, 1u64) else { return .None }
+    if com_method_target(state, obj_va, 2u64).is_none() { return .None }
+    let _ = call_fn_raw(mut state, add_fn, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Some(obj_va)
+}
+
+priv fn p163_retain(mut state: PropsysBState, obj_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(add_fn) = p163_method_target(state, obj_va, 1u64) else { return .None }
+    if p163_method_target(state, obj_va, 2u64).is_none() { return .None }
+    let _ = call_fn_raw(mut state, add_fn, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Some(obj_va)
+}
+
+priv fn com_qi(
+    mut state: PropsysBState,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(qi_fn) = com_method_target(state, obj_va, 0u64) else { return .Err(E_POINTER) }
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    write_guid(sc, iid)
+    let hr = match call_fn_raw(mut state, qi_fn, obj_va, sc, sc + 16u64, 0u64, 0u64, 0u64) {
+        .Some(v) => u32_to_hr(v)
+        .None => E_NOTIMPL
+    }
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+priv fn p163_qi(
+    mut state: PropsysBState,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let .Some(qi_fn) = p163_method_target(state, obj_va, 0u64) else { return .Err(E_POINTER) }
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    write_guid(sc, iid)
+    let hr = match call_fn_raw(mut state, qi_fn, obj_va, sc, sc + 16u64, 0u64, 0u64, 0u64) {
+        .Some(v) => u32_to_hr(v)
+        .None => E_POINTER
+    }
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if p163_method_target(state, out, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// PROPVARIANT clear / copy / local-fallback / validation / compare / math
+// ---------------------------------------------------------------------------
+
+priv fn host_pv_clear(
+    mut state: PropsysBState,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if pv_va == 0u64 { return S_OK }
+    if PropsysBHost.prop_variant_clear(pv_va) is .Some(hr) {
+        return hr
+    }
+    let vt = pv_vt(pv_va)
+    match vt {
+        VT_EMPTY | VT_NULL | VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4
+        | VT_I8 | VT_UI8 | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_BOOL | VT_ERROR
+        | VT_DECIMAL | VT_INT | VT_UINT | VT_FILETIME => {
+            pv_init(pv_va)
+            S_OK
+        }
+        VT_LPSTR | VT_LPWSTR | VT_CLSID => {
+            let p = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_init(pv_va)
+            task_free(mut state, p)
+            S_OK
+        }
+        VT_BSTR => {
+            let p = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_init(pv_va)
+            if p != 0u64 { PropsysBHost.sys_free_string(p) }
+            S_OK
+        }
+        VT_BLOB | VT_BLOB_OBJECT => {
+            let p = guest_rd_u64(pv_va + 16u64) ?? 0u64
+            pv_init(pv_va)
+            task_free(mut state, p)
+            S_OK
+        }
+        VT_CF => {
+            let clip = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_init(pv_va)
+            if clip != 0u64 {
+                if readable_ptr(clip + 8u64, 8u64) {
+                    let payload = guest_rd_u64(clip + 8u64) ?? 0u64
+                    task_free(mut state, payload)
+                }
+                task_free(mut state, clip)
+            }
+            S_OK
+        }
+        _ => {
+            if (vt & VT_ARRAY) != 0u16 {
+                let psa = guest_rd_u64(pv_va + 8u64) ?? 0u64
+                pv_init(pv_va)
+                if psa != 0u64 { let _ = PropsysBHost.safe_array_destroy(psa) }
+                return S_OK
+            }
+            if (vt & VT_VECTOR) != 0u16 {
+                let base = vt & VT_TYPEMASK
+                let count = guest_rd_u32(pv_va + 8u64).to_u64()
+                let data = guest_rd_u64(pv_va + 16u64) ?? 0u64
+                pv_init(pv_va)
+                if data != 0u64 {
+                    if base == VT_LPSTR || base == VT_LPWSTR {
+                        for i in 0u64..count {
+                            let s = guest_rd_u64(data + i * 8u64) ?? 0u64
+                            task_free(mut state, s)
+                        }
+                    } else if base == VT_BSTR {
+                        for i in 0u64..count {
+                            let s = guest_rd_u64(data + i * 8u64) ?? 0u64
+                            if s != 0u64 { PropsysBHost.sys_free_string(s) }
+                        }
+                    } else if base == VT_CF {
+                        for i in 0u64..count {
+                            let payload = guest_rd_u64(data + i * 16u64 + 8u64) ?? 0u64
+                            task_free(mut state, payload)
+                        }
+                    } else if base == VT_VARIANT {
+                        for i in 0u64..count {
+                            let _ = host_pv_clear(mut state, data + i * 24u64)
+                        }
+                    }
+                    task_free(mut state, data)
+                }
+                return S_OK
+            }
+            pv_init(pv_va)
+            E_NOTIMPL
+        }
+    }
+}
+
+priv fn clear_pv_array(
+    mut state: PropsysBState,
+    pvs_va: u64,
+    count: u32,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    for i in 0u64..count.to_u64() {
+        let _ = host_pv_clear(mut state, pvs_va + i * 24u64)
+    }
+}
+
+priv fn safe_pv_clear_va(
+    mut state: PropsysBState,
+    pv_va: u64,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let vt = pv_vt(pv_va)
+    match vt {
+        VT_UNKNOWN | VT_DISPATCH | VT_STREAM | VT_STORAGE | VT_STREAMED_OBJECT | VT_STORED_OBJECT => {
+            let obj = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_init(pv_va)
+            if obj != 0u64 { safe_release_raw(mut state, obj) }
+        }
+        VT_VERSIONED_STREAM => {
+            let vs = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_init(pv_va)
+            if vs != 0u64 && p163_readable(vs, 24u64) {
+                let pstm = guest_rd_u64(vs + 16u64) ?? 0u64
+                if pstm != 0u64 { safe_release_raw(mut state, pstm) }
+                task_free(mut state, vs)
+            }
+        }
+        _ => {
+            if (vt & VT_VECTOR) != 0u16 && ((vt & VT_TYPEMASK) == VT_UNKNOWN || (vt & VT_TYPEMASK) == VT_DISPATCH) {
+                let count = guest_rd_u32(pv_va + 8u64).to_u64()
+                let arr = guest_rd_u64(pv_va + 16u64) ?? 0u64
+                pv_init(pv_va)
+                if arr != 0u64 {
+                    if checked_mul64(count, 8u64) is .Some(bytes) {
+                        if count <= MAX_MULTI_VALUES && p163_readable(arr, bytes) {
+                            for i in 0u64..count {
+                                let obj = guest_rd_u64(arr + i * 8u64) ?? 0u64
+                                if obj != 0u64 { safe_release_raw(mut state, obj) }
+                            }
+                        }
+                    }
+                    task_free(mut state, arr)
+                }
+            } else {
+                let _ = host_pv_clear(mut state, pv_va)
+            }
+        }
+    }
+}
+
+priv fn safe_pv_clear_bytes(
+    mut state: PropsysBState,
+    raw: [u8; 24],
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if pv_raw_vt(raw) == VT_EMPTY { return }
+    let sc = heap_alloc_zero(mut state, 24u64)
+    if sc == 0u64 { return }
+    pv_write_raw(sc, raw)
+    safe_pv_clear_va(mut state, sc)
+    heap_free_raw(mut state, sc)
+}
+
+priv fn host_pv_copy(
+    mut state: PropsysBState,
+    dst_va: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if PropsysBHost.prop_variant_copy(dst_va, src_va) is .Some(hr) {
+        return hr
+    }
+    let _ = state
+    let vt = pv_vt(src_va)
+    match vt {
+        VT_EMPTY | VT_NULL | VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4
+        | VT_I8 | VT_UI8 | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_BOOL | VT_ERROR
+        | VT_DECIMAL | VT_INT | VT_UINT | VT_FILETIME => {
+            guest_copy(dst_va, src_va, 24u64)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn host_init_pv_string_vector(
+    mut state: PropsysBState,
+    ptrs_va: u64,
+    count: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if PropsysBHost.init_prop_variant_from_string_vector(ptrs_va, count, out_va) is .Some(hr) {
+        return hr
+    }
+    if out_va == 0u64 { return E_INVALIDARG }
+    pv_init(out_va)
+    let n = count.to_u64()
+    if n != 0u64 && ptrs_va == 0u64 { return E_INVALIDARG }
+    let .Some(bytes) = checked_mul64(n, 8u64) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let arr = if bytes == 0u64 { 0u64 } else { task_alloc(mut state, bytes) }
+    if bytes != 0u64 && arr == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..n {
+        let s_va = guest_rd_u64(ptrs_va + i * 8u64) ?? 0u64
+        let units = read_wide_units_unbounded(s_va)
+        let dup = task_alloc_wide_units(mut state, units)
+        if dup == 0u64 {
+            for j in 0u64..i {
+                let prev = guest_rd_u64(arr + j * 8u64) ?? 0u64
+                task_free(mut state, prev)
+            }
+            task_free(mut state, arr)
+            return E_OUTOFMEMORY
+        }
+        guest_wr_u64(arr + i * 8u64, dup)
+    }
+    guest_wr_u32(out_va + 8u64, count)
+    guest_wr_u64(out_va + 16u64, arr)
+    pv_set_vt(out_va, VT_VECTOR | VT_LPWSTR)
+    S_OK
+}
+
+priv fn validate_propvariant(
+    state: PropsysBState,
+    src: u64,
+    depth: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if depth >= MAX_PV_DEPTH || !p163_readable(src, 24u64) { return .Err(E_INVALIDARG) }
+    let vt = pv_vt(src)
+    if (vt & (VT_BYREF | VT_RESERVED)) != 0u16 { return .Err(E_INVALIDARG) }
+    if (vt & VT_VECTOR) != 0u16 && (vt & VT_ARRAY) != 0u16 { return .Err(E_INVALIDARG) }
+
+    if (vt & VT_VECTOR) != 0u16 {
+        let base = vt & VT_TYPEMASK
+        let count = guest_rd_u32(src + 8u64).to_u64()
+        let data = guest_rd_u64(src + 16u64) ?? 0u64
+        if count == 0u64 { return .Ok(()) }
+        if data == 0u64 { return .Err(E_INVALIDARG) }
+        let (elem_sz, max_count) = match base {
+            VT_I1 | VT_UI1 => (1u64, MAX_BLOB_BYTES)
+            VT_I2 | VT_UI2 | VT_BOOL => (2u64, MAX_MULTI_VALUES)
+            VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => (4u64, MAX_MULTI_VALUES)
+            VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME | VT_BSTR | VT_LPSTR
+            | VT_LPWSTR | VT_UNKNOWN | VT_DISPATCH => (8u64, MAX_MULTI_VALUES)
+            VT_DECIMAL | VT_CLSID | VT_CF | VT_BSTR_BLOB => (16u64, MAX_MULTI_VALUES)
+            VT_VARIANT => (24u64, MAX_MULTI_VALUES)
+            _ => return .Err(E_INVALIDARG)
+        }
+        if count > max_count { return .Err(E_OUTOFMEMORY) }
+        let .Some(bytes) = checked_mul64(count, elem_sz) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+        if !p163_readable(data, bytes) { return .Err(E_POINTER) }
+        if base == VT_LPWSTR {
+            for i in 0u64..count {
+                let s = guest_rd_u64(data + i * 8u64) ?? 0u64
+                if s != 0u64 { let _ = read_bounded_wide(s, MAX_WCHARS) ? }
+            }
+        } else if base == VT_LPSTR {
+            for i in 0u64..count {
+                let s = guest_rd_u64(data + i * 8u64) ?? 0u64
+                if validate_bounded_ansi(s, MAX_WCHARS) is .Err(hr) { return .Err(hr) }
+            }
+        } else if base == VT_BSTR {
+            for i in 0u64..count {
+                let s = guest_rd_u64(data + i * 8u64) ?? 0u64
+                if validate_bstr(s) is .Err(hr) { return .Err(hr) }
+            }
+        } else if base == VT_UNKNOWN || base == VT_DISPATCH {
+            for i in 0u64..count {
+                let obj = guest_rd_u64(data + i * 8u64) ?? 0u64
+                if obj != 0u64 && !p163_com_has_addref_release(state, obj) { return .Err(E_INVALIDARG) }
+            }
+        } else if base == VT_VARIANT {
+            for i in 0u64..count {
+                if validate_propvariant(state, data + i * 24u64, depth + 1u32) is .Err(hr) { return .Err(hr) }
+            }
+        } else if base == VT_CF || base == VT_BSTR_BLOB {
+            for i in 0u64..count {
+                let entry = data + i * 16u64
+                let cb = guest_rd_u32(entry).to_u64()
+                let ptr = guest_rd_u64(entry + 8u64) ?? 0u64
+                let payload = if base == VT_CF {
+                    if cb < 4u64 { return .Err(E_INVALIDARG) }
+                    cb - 4u64
+                } else {
+                    cb
+                }
+                if payload > MAX_BLOB_BYTES { return .Err(E_OUTOFMEMORY) }
+                if payload > 0u64 && !p163_readable(ptr, payload) { return .Err(E_POINTER) }
+            }
+        }
+        return .Ok(())
+    }
+
+    if (vt & VT_ARRAY) != 0u16 {
+        let psa = guest_rd_u64(src + 8u64) ?? 0u64
+        if psa == 0u64 { return .Ok(()) }
+        if !p163_readable(psa, 32u64) { return .Err(E_POINTER) }
+        let dims = guest_rd_u16(psa).to_u64()
+        if dims == 0u64 || dims > 16u64 { return .Err(E_INVALIDARG) }
+        let cb_elems = guest_rd_u32(psa + 4u64).to_u64()
+        if cb_elems == 0u64 || cb_elems > 64u64 { return .Err(E_INVALIDARG) }
+        let .Some(dim_bytes) = checked_mul64(dims, 8u64) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+        let .Some(hdr_bytes) = checked_add64(24u64, dim_bytes) else { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
+        if !p163_readable(psa, hdr_bytes) { return .Err(E_POINTER) }
+        let total_elems: u64 = 1u64
+        for d in 0u64..dims {
+            let cnt = guest_rd_u32(psa + 24u64 + d * 8u64).to_u64()
+            let .Some(next) = checked_mul64(total_elems, cnt) else { return .Err(E_OUTOFMEMORY) }
+            total_elems = next
+            if total_elems > MAX_MULTI_VALUES { return .Err(E_OUTOFMEMORY) }
+        }
+        let .Some(total_bytes) = checked_mul64(total_elems, cb_elems) else { return .Err(E_OUTOFMEMORY) }
+        if total_bytes > MAX_BLOB_BYTES { return .Err(E_OUTOFMEMORY) }
+        let pv_data = guest_rd_u64(psa + 16u64) ?? 0u64
+        if total_bytes > 0u64 && !p163_readable(pv_data, total_bytes) { return .Err(E_POINTER) }
+        return .Ok(())
+    }
+
+    match vt {
+        VT_EMPTY | VT_NULL | VT_I2 | VT_I4 | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_ERROR
+        | VT_BOOL | VT_DECIMAL | VT_I1 | VT_UI1 | VT_UI2 | VT_UI4 | VT_I8 | VT_UI8 | VT_INT
+        | VT_UINT | VT_FILETIME => .Ok(())
+        VT_LPWSTR => {
+            let s = guest_rd_u64(src + 8u64) ?? 0u64
+            if s != 0u64 { let _ = read_bounded_wide(s, MAX_WCHARS) ? }
+            .Ok(())
+        }
+        VT_LPSTR => validate_bounded_ansi(guest_rd_u64(src + 8u64) ?? 0u64, MAX_WCHARS)
+        VT_BSTR => validate_bstr(guest_rd_u64(src + 8u64) ?? 0u64)
+        VT_CLSID => {
+            let p = guest_rd_u64(src + 8u64) ?? 0u64
+            if p != 0u64 && !p163_readable(p, 16u64) { return .Err(E_POINTER) }
+            .Ok(())
+        }
+        VT_BLOB | VT_BLOB_OBJECT | VT_BSTR_BLOB => {
+            let cb = guest_rd_u32(src + 8u64).to_u64()
+            let data = guest_rd_u64(src + 16u64) ?? 0u64
+            if cb > MAX_BLOB_BYTES { return .Err(E_OUTOFMEMORY) }
+            if cb > 0u64 && !p163_readable(data, cb) { return .Err(E_POINTER) }
+            .Ok(())
+        }
+        VT_CF => {
+            let clip = guest_rd_u64(src + 8u64) ?? 0u64
+            if clip != 0u64 {
+                if !p163_readable(clip, 16u64) { return .Err(E_POINTER) }
+                let cb = guest_rd_u32(clip).to_u64()
+                if cb < 4u64 { return .Err(E_INVALIDARG) }
+                let payload = cb - 4u64
+                if payload > MAX_BLOB_BYTES { return .Err(E_OUTOFMEMORY) }
+                let data = guest_rd_u64(clip + 8u64) ?? 0u64
+                if payload > 0u64 && !p163_readable(data, payload) { return .Err(E_POINTER) }
+            }
+            .Ok(())
+        }
+        VT_UNKNOWN | VT_DISPATCH | VT_STREAM | VT_STORAGE | VT_STREAMED_OBJECT | VT_STORED_OBJECT => {
+            let obj = guest_rd_u64(src + 8u64) ?? 0u64
+            if obj != 0u64 && !p163_com_has_addref_release(state, obj) { return .Err(E_INVALIDARG) }
+            .Ok(())
+        }
+        VT_VERSIONED_STREAM => {
+            let vs = guest_rd_u64(src + 8u64) ?? 0u64
+            if vs != 0u64 {
+                if !p163_readable(vs, 24u64) { return .Err(E_POINTER) }
+                let pstm = guest_rd_u64(vs + 16u64) ?? 0u64
+                if pstm != 0u64 && !p163_com_has_addref_release(state, pstm) { return .Err(E_INVALIDARG) }
+            }
+            .Ok(())
+        }
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn p163_com_has_addref_release(
+    state: PropsysBState,
+    obj: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if !p163_readable(obj, 8u64) { return false }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    if vtbl == 0u64 || !p163_readable(vtbl, 24u64) { return false }
+    let f1 = port_guest_mem.GuestMemSys.rd_u64(vtbl + 8u64)
+    let f2 = port_guest_mem.GuestMemSys.rd_u64(vtbl + 16u64)
+    if f1 == 0u64 || f2 == 0u64 { return false }
+    let b = state.dispatch_base
+    let s = state.dispatch_stride
+    if vtable_slot_from_va_at(b, s, f1).is_none() && PropsysBHost.is_code_ptr(f1) is .Some(false) { return false }
+    if vtable_slot_from_va_at(b, s, f2).is_none() && PropsysBHost.is_code_ptr(f2) is .Some(false) { return false }
+    true
+}
+
+priv fn safe_pv_copy_raw(
+    mut state: PropsysBState,
+    src_va: u64,
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    if validate_propvariant(state, src_va, 0u32) is .Err(hr) { return .Err(hr) }
+    let vt = pv_vt(src_va)
+    match vt {
+        VT_UNKNOWN | VT_DISPATCH | VT_STREAM | VT_STORAGE | VT_STREAMED_OBJECT | VT_STORED_OBJECT => {
+            let obj = guest_rd_u64(src_va + 8u64) ?? 0u64
+            let retained = if obj == 0u64 {
+                0u64
+            } else {
+                let .Some(r) = p163_retain(mut state, obj) else { return .Err(E_INVALIDARG) }
+                r
+            }
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => {
+                    if retained != 0u64 { safe_release_raw(mut state, retained) }
+                    return .Err(hr)
+                }
+            }
+            pv_set_vt(sc, vt)
+            guest_wr_u64(sc + 8u64, retained)
+            let raw = pv_read_raw(sc)
+            heap_free_raw(mut state, sc)
+            .Ok(raw)
+        }
+        _ => {
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            let hr = host_pv_copy(mut state, sc, src_va)
+            if hr < 0i32 {
+                heap_free_raw(mut state, sc)
+                return .Err(hr)
+            }
+            let raw = pv_read_raw(sc)
+            heap_free_raw(mut state, sc)
+            .Ok(raw)
+        }
+    }
+}
+
+priv fn safe_pv_compare_va(
+    a_va: u64,
+    b_va: u64,
+    unit: i32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let vt1 = pv_vt(a_va)
+    let vt2 = pv_vt(b_va)
+    if vt1 == VT_CLSID || vt2 == VT_CLSID {
+        if vt1 != VT_CLSID || vt2 != VT_CLSID {
+            return if vt1 < vt2 { -1i32 } else { 1i32 }
+        }
+        let p1 = guest_rd_u64(a_va + 8u64) ?? 0u64
+        let p2 = guest_rd_u64(b_va + 8u64) ?? 0u64
+        if p1 == 0u64 && p2 == 0u64 { return 0i32 }
+        if p1 == 0u64 { return -1i32 }
+        if p2 == 0u64 { return 1i32 }
+        if !p163_readable(p1, 16u64) || !p163_readable(p2, 16u64) { return -1i32 }
+        let c = port_guest_mem.GuestMemSys.cmp(p1, p2, 16u64)
+        return if c < 0i32 { -1i32 } else if c > 0i32 { 1i32 } else { 0i32 }
+    }
+    if PropsysBHost.prop_variant_compare_ex(a_va, b_va, unit, flags) is .Some(ord) {
+        return ord
+    }
+    // Fail-closed: never fabricate equality when host comparison is unavailable.
+    if vt1 == VT_EMPTY && vt2 == VT_EMPTY { return 0i32 }
+    -1i32
+}
+
+priv fn safe_pv_compare_raw(
+    mut state: PropsysBState,
+    a: [u8; 24],
+    b: [u8; 24],
+    unit: i32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let sc = heap_alloc_zero(mut state, 48u64)
+    if sc == 0u64 { return -1i32 }
+    pv_write_raw(sc, a)
+    pv_write_raw(sc + 24u64, b)
+    let r = safe_pv_compare_va(sc, sc + 24u64, unit, flags)
+    heap_free_raw(mut state, sc)
+    r
+}
+
+priv fn f32_total_key(bits: u32) -> u32 {
+    if (bits & 0x8000_0000u32) != 0u32 { bits ^ 0xFFFF_FFFFu32 } else { bits ^ 0x8000_0000u32 }
+}
+
+priv fn f64_total_key(bits: u64) -> u64 {
+    if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        bits ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        bits ^ 0x8000_0000_0000_0000u64
+    }
+}
+
+priv fn is_str_vt(vt: u16) -> bool {
+    vt == VT_LPWSTR || vt == VT_LPSTR || vt == VT_BSTR
+}
+
+priv fn safe_pv_total_cmp_raw(
+    mut state: PropsysBState,
+    a: [u8; 24],
+    b: [u8; 24],
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    let vt1 = pv_raw_vt(a)
+    let vt2 = pv_raw_vt(b)
+    let empty1 = vt1 == VT_EMPTY || vt1 == VT_NULL
+    let empty2 = vt2 == VT_EMPTY || vt2 == VT_NULL
+    if empty1 && empty2 { return 0i32 }
+    if empty1 { return if (flags & PVCF_TREATEMPTYASGREATERTHAN) != 0i32 { 1i32 } else { -1i32 } }
+    if empty2 { return if (flags & PVCF_TREATEMPTYASGREATERTHAN) != 0i32 { -1i32 } else { 1i32 } }
+    if is_str_vt(vt1) && is_str_vt(vt2) {
+        let c = safe_pv_compare_raw(mut state, a, b, 0i32, flags)
+        return if c < 0i32 { -1i32 } else if c > 0i32 { 1i32 } else { 0i32 }
+    }
+    if vt1 != vt2 { return if vt1 < vt2 { -1i32 } else { 1i32 } }
+    if vt1 == VT_R4 {
+        let ka = f32_total_key(std.bytes.load_u32_le(a, 8u64))
+        let kb = f32_total_key(std.bytes.load_u32_le(b, 8u64))
+        return if ka < kb { -1i32 } else if ka > kb { 1i32 } else { 0i32 }
+    }
+    if vt1 == VT_R8 {
+        let ka = f64_total_key(std.bytes.load_u64_le(a, 8u64))
+        let kb = f64_total_key(std.bytes.load_u64_le(b, 8u64))
+        return if ka < kb { -1i32 } else if ka > kb { 1i32 } else { 0i32 }
+    }
+    match vt1 {
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_BOOL
+        | VT_DATE | VT_FILETIME | VT_CLSID => {
+            let c = safe_pv_compare_raw(mut state, a, b, 0i32, flags)
+            if c < 0i32 { -1i32 } else if c > 0i32 { 1i32 } else { 0i32 }
+        }
+        _ => {
+            for i in 0u64..24u64 {
+                if a[i] != b[i] { return if a[i] < b[i] { -1i32 } else { 1i32 } }
+            }
+            0i32
+        }
+    }
+}
+
+priv fn pv_add_va(acc_va: u64, rhs_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let vt = pv_vt(acc_va)
+    if vt != pv_vt(rhs_va) { return E_INVALIDARG }
+    match vt {
+        VT_I1 | VT_UI1 => {
+            guest_wr_u8(acc_va + 8u64, wrap_add_u8(guest_rd_u8(acc_va + 8u64), guest_rd_u8(rhs_va + 8u64)))
+            S_OK
+        }
+        VT_I2 | VT_UI2 => {
+            guest_wr_u16(acc_va + 8u64, wrap_add_u16(guest_rd_u16(acc_va + 8u64), guest_rd_u16(rhs_va + 8u64)))
+            S_OK
+        }
+        VT_I4 | VT_UI4 | VT_INT | VT_UINT => {
+            guest_wr_u32(acc_va + 8u64, wrap_add_u32(guest_rd_u32(acc_va + 8u64), guest_rd_u32(rhs_va + 8u64)))
+            S_OK
+        }
+        VT_I8 | VT_UI8 => {
+            let a = guest_rd_u64(acc_va + 8u64) ?? 0u64
+            let b = guest_rd_u64(rhs_va + 8u64) ?? 0u64
+            guest_wr_u64(acc_va + 8u64, wrap_add_u64(a, b))
+            S_OK
+        }
+        VT_R4 => {
+            let a = std.f32.from_bits(guest_rd_u32(acc_va + 8u64))
+            let b = std.f32.from_bits(guest_rd_u32(rhs_va + 8u64))
+            guest_wr_u32(acc_va + 8u64, std.f32.to_bits(a + b))
+            S_OK
+        }
+        VT_R8 => {
+            let a = std.f64.from_bits(guest_rd_u64(acc_va + 8u64) ?? 0u64)
+            let b = std.f64.from_bits(guest_rd_u64(rhs_va + 8u64) ?? 0u64)
+            guest_wr_u64(acc_va + 8u64, std.f64.to_bits(a + b))
+            S_OK
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn pv_div_va(acc_va: u64, divisor: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if divisor == 0u32 { return E_INVALIDARG }
+    let di = divisor.to_u64().cast_signed()
+    let du = divisor.to_u64()
+    match pv_vt(acc_va) {
+        VT_EMPTY => S_OK
+        VT_I1 => {
+            let b = guest_rd_u8(acc_va + 8u64).to_i64()
+            let a = if b >= 128i64 { b - 256i64 } else { b }
+            let q = (a / di).cast_unsigned() & 0xFFu64
+            guest_wr_u8(acc_va + 8u64, q.to_u8())
+            S_OK
+        }
+        VT_UI1 => {
+            guest_wr_u8(acc_va + 8u64, (guest_rd_u8(acc_va + 8u64).to_u64() / du).to_u8())
+            S_OK
+        }
+        VT_I2 => {
+            let w = guest_rd_u16(acc_va + 8u64).to_i64()
+            let a = if w >= 32768i64 { w - 65536i64 } else { w }
+            let q = (a / di).cast_unsigned() & 0xFFFFu64
+            guest_wr_u16(acc_va + 8u64, q.to_u16())
+            S_OK
+        }
+        VT_UI2 => {
+            guest_wr_u16(acc_va + 8u64, (guest_rd_u16(acc_va + 8u64).to_u64() / du).to_u16())
+            S_OK
+        }
+        VT_I4 | VT_INT => {
+            let a = guest_rd_u32(acc_va + 8u64).cast_signed().to_i64()
+            guest_wr_u32(acc_va + 8u64, (a / di).to_i32().cast_unsigned())
+            S_OK
+        }
+        VT_UI4 | VT_UINT => {
+            guest_wr_u32(acc_va + 8u64, (guest_rd_u32(acc_va + 8u64).to_u64() / du).to_u32())
+            S_OK
+        }
+        VT_I8 => {
+            let a = (guest_rd_u64(acc_va + 8u64) ?? 0u64).cast_signed()
+            guest_wr_u64(acc_va + 8u64, (a / di).cast_unsigned())
+            S_OK
+        }
+        VT_UI8 => {
+            let a = guest_rd_u64(acc_va + 8u64) ?? 0u64
+            guest_wr_u64(acc_va + 8u64, a / du)
+            S_OK
+        }
+        VT_R4 => {
+            let a = std.f32.from_bits(guest_rd_u32(acc_va + 8u64))
+            guest_wr_u32(acc_va + 8u64, std.f32.to_bits(a / du.to_f32()))
+            S_OK
+        }
+        VT_R8 => {
+            let a = std.f64.from_bits(guest_rd_u64(acc_va + 8u64) ?? 0u64)
+            guest_wr_u64(acc_va + 8u64, std.f64.to_bits(a / du.to_f64()))
+            S_OK
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn cb_enter(mut state: PropsysBState) -> bool {
+    if state.cb_depth >= MAX_CALLBACK_DEPTH { return false }
+    state.cb_depth += 1u32
+    true
+}
+
+priv fn cb_leave(mut state: PropsysBState) {
+    if state.cb_depth > 0u32 { state.cb_depth -= 1u32 }
+}
