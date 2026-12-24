@@ -1143,6 +1143,61 @@ priv fn exec_int_detail(
                 write_op(mut cpu, insn, 0, bits, std.u64.MAX ^ a, next_ip, ctx)?
             }
         }
+        .Movdiri => {
+            if insn.op_count < 2u8 || insn.op(0).kind != .Mem || insn.op(1).kind != .Reg {
+                return .None
+            }
+            let bits = op_bits(insn, 1)
+            if bits != 32u32 && bits != 64u32 {
+                return .None
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            let val = cpu.read_gpr(insn.op(1).reg) & width_mask(bits)
+            write_mem(addr, bits, val, ctx.tso)?
+        }
+        .Movdir64b => {
+            if insn.op_count < 2u8 || insn.op(0).kind != .Reg || !insn.op(0).reg.is_gpr() || insn.op(1).kind != .Mem {
+                return .None
+            }
+            let dst = cpu.read_gpr(insn.op(0).reg)
+            // Intel SDM: destination address (`ES:[r64/r32]`) must be 64-byte aligned (`#GP(0)`).
+            if (dst & 63u64) != 0u64 {
+                cpu.rip = cur_ip
+                return .Some(.GeneralProtection { rip: cur_ip })
+            }
+            let src = op_addr(cpu, insn, 1, next_ip, ctx)
+            if dst == 0u64 || src == 0u64 {
+                fail .NullAddress
+            }
+            if dst > std.u64.MAX - 63u64 || src > std.u64.MAX - 63u64 {
+                fail .Fault
+            }
+            let buf: [u8; 64] = [0u8; 64]
+            port_guest_mem.GuestMemSys.read_into(src, mut buf, 64u64)
+            if ctx.tso {
+                port_guest_mem.fence(.Acquire)
+                port_guest_mem.fence(.Release)
+            }
+            port_guest_mem.GuestMemSys.write_from(dst, buf, 64u64)
+        }
+        .Aadd | .Aand | .Aor | .Axor => {
+            if insn.op_count < 2u8 || insn.op(0).kind != .Mem || insn.op(1).kind != .Reg {
+                return .None
+            }
+            let bits = op_bits(insn, 1)
+            if bits != 32u32 && bits != 64u32 {
+                return .None
+            }
+            let rmw_op: port_guest_mem.RmwOp = match mn {
+                .Aadd => .Add
+                .Aand => .And
+                .Aor => .Or
+                _ => .Xor
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            let val = cpu.read_gpr(insn.op(1).reg) & width_mask(bits)
+            let _ = atomic_rmw(addr, bits, rmw_op, val)?
+        }
         .Xadd => {
             let bits = op_bits(insn, 0)
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
@@ -1442,6 +1497,12 @@ priv fn exec_int_detail(
         .Rdfsbase | .Rdgsbase | .Wrfsbase | .Wrgsbase => {
             // `FSGSBASE` (CPUID leaf 7/0 EBX[0]) is unadvertised and `Cpu` has no
             // mutable `fs_base`/`gs_base` register slots: raise `#UD` per Intel SDM.
+            cpu.rip = cur_ip
+            return .Some(.Ud2 { rip: cur_ip })
+        }
+        .Xbegin | .Xabort | .Clzero => {
+            // RTM (`CPUID 7/0 EBX[11] = 0`) and `CLZERO` (`CPUID 0x8000_0008 EBX[0] = 0`)
+            // are unadvertised (matching Rust runtime): raise `#UD`.
             cpu.rip = cur_ip
             return .Some(.Ud2 { rip: cur_ip })
         }

@@ -156,7 +156,11 @@ pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
         .Vzeroupper | .Vzeroall | .Vstmxcsr | .Vldmxcsr => .Some(.State)
 
         .Andn | .Bextr | .Blsi | .Blsmsk | .Blsr | .Tzcnt | .Lzcnt | .Popcnt | .Movbe
-        | .Bzhi | .Mulx | .Pdep | .Pext | .Rorx | .Sarx | .Shrx | .Shlx => .Some(.Bmi)
+        | .Bzhi | .Mulx | .Pdep | .Pext | .Rorx | .Sarx | .Shrx | .Shlx
+        | .Cmpoxadd | .Cmpnoxadd | .Cmpbxadd | .Cmpnbxadd
+        | .Cmpzxadd | .Cmpnzxadd | .Cmpbexadd | .Cmpnbexadd
+        | .Cmpsxadd | .Cmpnsxadd | .Cmppxadd | .Cmpnpxadd
+        | .Cmplxadd | .Cmpnlxadd | .Cmplexadd | .Cmpnlexadd => .Some(.Bmi)
 
         .Vfmadd132ss | .Vfmadd213ss | .Vfmadd231ss
         | .Vfmadd132sd | .Vfmadd213sd | .Vfmadd231sd
@@ -179,7 +183,10 @@ pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
         | .Vfmsubadd132ps | .Vfmsubadd213ps | .Vfmsubadd231ps
         | .Vfmsubadd132pd | .Vfmsubadd213pd | .Vfmsubadd231pd => .Some(.Fma3)
 
-        .Vcvtph2ps | .Vcvtps2ph => .Some(.F16c)
+        .Vcvtph2ps | .Vcvtps2ph
+        | .Vbcstnebf162ps | .Vbcstnesh2ps
+        | .Vcvtneebf162ps | .Vcvtneeph2ps | .Vcvtneobf162ps | .Vcvtneoph2ps
+        | .Vcvtneps2bf16 => .Some(.F16c)
 
         .Vmovaps | .Vmovapd | .Vmovups | .Vmovupd | .Vmovdqa | .Vmovdqu
         | .Vmovntdq | .Vmovntdqa | .Vmovntps | .Vmovntpd | .Vlddqu
@@ -227,6 +234,9 @@ pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
         | .Vpmullw | .Vpmulhw | .Vpmulhuw | .Vpmulld
         | .Vpmuludq | .Vpmuldq | .Vpmulhrsw | .Vpmaddwd | .Vpmaddubsw
         | .Vpdpbusd | .Vpdpbusds | .Vpdpwssd | .Vpdpwssds
+        | .Vpmadd52luq | .Vpmadd52huq
+        | .Vpdpbssd | .Vpdpbssds | .Vpdpbsud | .Vpdpbsuds | .Vpdpbuud | .Vpdpbuuds
+        | .Vpdpwsud | .Vpdpwsuds | .Vpdpwusd | .Vpdpwusds | .Vpdpwuud | .Vpdpwuuds
         | .Vpand | .Vpandn | .Vpor | .Vpxor
         | .Vpsllw | .Vpslld | .Vpsllq | .Vpsrlw | .Vpsrld | .Vpsrlq
         | .Vpsraw | .Vpsrad | .Vpsraq
@@ -254,7 +264,10 @@ pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
         | .Vpcmpestri | .Vpcmpestri64 | .Vpcmpestrm | .Vpcmpestrm64 | .Vpcmpistri | .Vpcmpistrm => .Some(.Sse42)
 
         .Aesenc | .Aesenclast | .Aesdec | .Aesdeclast | .Aesimc | .Aeskeygenassist
-        | .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vaesimc | .Vaeskeygenassist => .Some(.AesNi)
+        | .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vaesimc | .Vaeskeygenassist
+        | .Vsha512rnds2 | .Vsha512msg1 | .Vsha512msg2
+        | .Vsm3msg1 | .Vsm3msg2 | .Vsm3rnds2
+        | .Vsm4key4 | .Vsm4rnds4 => .Some(.AesNi)
 
         .Pclmulqdq | .Vpclmulqdq => .Some(.Pclmul)
 
@@ -413,6 +426,9 @@ pub fn step_avx_with(
         return .Unimplemented
     }
     let next_ip = insn.next_ip()
+    if exec_vex_ext(mut cpu, insn, next_ip, cfg) is .Some(res) {
+        return res
+    }
     match family {
         .State => {
             if insn.mnemonic == .Vzeroupper {

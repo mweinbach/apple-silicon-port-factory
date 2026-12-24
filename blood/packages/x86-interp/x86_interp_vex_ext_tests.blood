@@ -1,0 +1,184 @@
+/// End-to-end `x86_decode_ext` -> `x86_interp.step_detail` tests for all 45 newly
+/// implemented VEX mnemonics plus the rare Legacy ops (`movdiri`, `movdir64b`,
+/// `aadd`/`aand`/`aor`/`axor`, `xbegin`/`xabort`/`clzero`), including `zmm_hi`
+/// zeroing and alignment/`#UD` fault fidelity.
+namespace x86_interp
+
+priv fn vex_hex_nib(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 97u8 && c <= 102u8 {
+        c - 87u8
+    } else if c >= 65u8 && c <= 70u8 {
+        c - 55u8
+    } else {
+        0xFFu8
+    }
+}
+
+priv fn dec_ext_at(hex: str, rip: u64) -> x86_ir.DecodedInsn {
+    let bytes: Vec<u8> = []
+    let hi: u8 = 0xFFu8
+    for i in 0u64..hex.len() {
+        let n = vex_hex_nib(hex.byte(i))
+        if n == 0xFFu8 { continue }
+        if hi == 0xFFu8 {
+            hi = n
+        } else {
+            bytes.push((hi << 4) | n)
+            hi = 0xFFu8
+        }
+    }
+    assert hi == 0xFFu8
+    match move x86_decode_ext.decode_ir(bytes.view_of(), rip) {
+        .Ok(ins) => ins
+        .Err(_) => {
+            assert false
+            x86_ir.DecodedInsn.invalid(rip)
+        }
+    }
+}
+
+test "interp dispatch all 45 new VEX mnemonics and zmm_hi sync" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        let ctx = InterpCtx.default()
+        let cpu = x86_cpu.Cpu.new()
+        let x87 = x86_cpu.X87State.new()
+        let avx512 = x86_avx512.Avx512State.new()
+        let mem = base + 0x103u64
+        for i in 0u64..64u64 {
+            port_guest_mem.wr_u8(mem + i, (i & 0xFFu64).to_u8())?
+        }
+
+        let cases: [str; 45] = [
+            // IFMA (2)
+            "c4 e2 e9 b4 cb", "c4 e2 ed b5 cb",
+            // VNNI-INT8 (6)
+            "c4 e2 6b 50 cb", "c4 e2 6f 51 cb", "c4 e2 6a 50 cb",
+            "c4 e2 6e 51 cb", "c4 e2 68 50 cb", "c4 e2 6c 51 cb",
+            // VNNI-INT16 (6)
+            "c4 e2 6a d2 cb", "c4 e2 6e d3 cb", "c4 e2 69 d2 cb",
+            "c4 e2 6d d3 cb", "c4 e2 68 d2 cb", "c4 e2 6c d3 cb",
+            // NE-CONVERT (7)
+            "c4 e2 7a b1 08", "c4 e2 7d b1 08", "c4 e2 7a b0 08",
+            "c4 e2 7d b0 08", "c4 e2 7b b0 08", "c4 e2 7c b0 08",
+            "c4 e2 7e 72 ca",
+            // CMPccXADD (16)
+            "c4 e2 71 e0 18", "c4 e2 71 e1 18", "c4 e2 71 e2 18", "c4 e2 71 e3 18",
+            "c4 e2 71 e4 18", "c4 e2 71 e5 18", "c4 e2 71 e6 18", "c4 e2 71 e7 18",
+            "c4 e2 71 e8 18", "c4 e2 71 e9 18", "c4 e2 71 ea 18", "c4 e2 71 eb 18",
+            "c4 e2 71 ec 18", "c4 e2 71 ed 18", "c4 e2 71 ee 18", "c4 e2 71 ef 18",
+            // SHA512 (3)
+            "c4 e2 6f cb cb", "c4 e2 7f cc ca", "c4 e2 7f cd ca",
+            // SM3 (3)
+            "c4 e2 68 da cb", "c4 e2 69 da cb", "c4 e3 69 de cb 00",
+            // SM4 (2)
+            "c4 e2 6a da cb", "c4 e2 6f da cb",
+        ]
+        for i in 0u64..45u64 {
+            let rip = TEST_BASE_IP + i * 16u64
+            let ins = dec_ext_at(cases[i], rip)
+            cpu.write_gpr(.RAX, mem)
+            cpu.write_gpr(.RBX, 1u64)
+            cpu.write_gpr(.RCX, 2u64)
+            cpu.jx.zmm_hi_dirty = 1u16 << 1
+            let stop = step_detail_with_ext(mut cpu, mut x87, mut avx512, ins, ctx) { _ => false }?
+            assert stop == .Step
+            assert cpu.rip == ins.next_ip()
+            // `CMPccXADD` (indices 21..37) writes memory + GPR, so `zmm_hi_dirty` bit 1 stays set;
+            // all 29 vector-writing ops clear bit 1.
+            if i >= 21u64 && i < 37u64 {
+                assert (cpu.jx.zmm_hi_dirty & (1u16 << 1)) != 0u16
+            } else {
+                assert (cpu.jx.zmm_hi_dirty & (1u16 << 1)) == 0u16
+            }
+        }
+    }
+}
+
+test "interp rare legacy movdiri movdir64b rao-int and xbegin xabort clzero" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        let ctx = InterpCtx.default()
+        let cpu = x86_cpu.Cpu.new()
+        cpu.cf = true
+        cpu.zf = true
+        cpu.sf = false
+        cpu.of = true
+        let saved_flags = cpu.rflags()
+
+        // `movdiri` 32-bit and 64-bit (unaligned allowed, flags preserved).
+        let ua = base + 0x13u64
+        cpu.write_gpr(.RAX, ua)
+        cpu.write_gpr(.RBX, 0x1122_3344_5566_7788u64)
+        let mdi32 = dec_ext_at("0f 38 f9 18", TEST_BASE_IP)
+        assert step_detail(mut cpu, mdi32, ctx)? == .Step
+        assert port_guest_mem.rd_u32(ua)? == 0x5566_7788u32
+        assert cpu.rflags() == saved_flags
+
+        let mdi64 = dec_ext_at("48 0f 38 f9 18", TEST_BASE_IP)
+        assert step_detail(mut cpu, mdi64, ctx)? == .Step
+        assert port_guest_mem.rd_u64(ua)? == 0x1122_3344_5566_7788u64
+        assert cpu.rflags() == saved_flags
+
+        // `movdir64b rax, [rbx]`: aligned 64B dst, unaligned src succeeds; misaligned dst -> `#GP`.
+        let src = base + 0x85u64
+        let dst = (base + 0x1FFu64) & (std.u64.MAX ^ 63u64)
+        for i in 0u64..64u64 {
+            port_guest_mem.wr_u8(src + i, (0xA0u64 + i).to_u8())?
+            port_guest_mem.wr_u8(dst + i, 0u8)?
+        }
+        let md64 = dec_ext_at("66 0f 38 f8 03", TEST_BASE_IP)
+        cpu.write_gpr(.RAX, dst + 32u64)
+        cpu.write_gpr(.RBX, src)
+        assert step_detail(mut cpu, md64, ctx)? == .GeneralProtection { rip: TEST_BASE_IP }
+        assert port_guest_mem.rd_u8(dst + 32u64)? == 0u8
+
+        cpu.write_gpr(.RAX, dst)
+        assert step_detail(mut cpu, md64, ctx)? == .Step
+        for i in 0u64..64u64 {
+            assert port_guest_mem.rd_u8(dst + i)? == (0xA0u64 + i).to_u8()
+        }
+        assert cpu.rflags() == saved_flags
+
+        // Null address check on `movdir64b`.
+        cpu.write_gpr(.RAX, dst)
+        cpu.write_gpr(.RBX, 0u64)
+        assert (try step_detail(mut cpu, md64, ctx)) == .Err(.NullAddress)
+
+        // RAO-INT `aadd`/`aand`/`aor`/`axor` (32/64, flags untouched).
+        let rs = base + 0x280u64
+        port_guest_mem.wr_u32(rs, 0x10u32)?
+        cpu.write_gpr(.RAX, rs)
+        cpu.write_gpr(.RBX, 0x25u64)
+        assert step_detail(mut cpu, dec_ext_at("0f 38 fc 18", TEST_BASE_IP), ctx)? == .Step // aadd 32
+        assert port_guest_mem.rd_u32(rs)? == 0x35u32
+
+        cpu.write_gpr(.RBX, 0x0Fu64)
+        assert step_detail(mut cpu, dec_ext_at("66 0f 38 fc 18", TEST_BASE_IP), ctx)? == .Step // aand 32
+        assert port_guest_mem.rd_u32(rs)? == 0x05u32
+
+        port_guest_mem.wr_u64(rs, 0x0100_0000_0000_0005u64)?
+        cpu.write_gpr(.RBX, 0x00F0_0000_0000_00A0u64)
+        assert step_detail(mut cpu, dec_ext_at("f2 48 0f 38 fc 18", TEST_BASE_IP), ctx)? == .Step // aor 64
+        assert port_guest_mem.rd_u64(rs)? == 0x01F0_0000_0000_00A5u64
+
+        cpu.write_gpr(.RBX, 0x0000_00FFu64)
+        assert step_detail(mut cpu, dec_ext_at("f3 0f 38 fc 18", TEST_BASE_IP), ctx)? == .Step // axor 32
+        assert port_guest_mem.rd_u32(rs)? == 0x5Au32
+
+        port_guest_mem.wr_u64(rs, 100u64)?
+        cpu.write_gpr(.RBX, 0x1_0000_0000u64)
+        assert step_detail(mut cpu, dec_ext_at("48 0f 38 fc 18", TEST_BASE_IP), ctx)? == .Step // aadd 64
+        assert port_guest_mem.rd_u64(rs)? == 0x1_0000_0064u64
+        assert cpu.rflags() == saved_flags
+
+        // `xbegin`, `xabort`, `clzero` -> `.Ud2` (unadvertised).
+        assert step_detail(mut cpu, dec_ext_at("c7 f8 10 00 00 00", TEST_BASE_IP), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, dec_ext_at("c6 f8 7f", TEST_BASE_IP), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, dec_ext_at("0f 01 fc", TEST_BASE_IP), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+    }
+}

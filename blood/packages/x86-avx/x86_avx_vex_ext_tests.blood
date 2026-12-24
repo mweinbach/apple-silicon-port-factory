@@ -1,0 +1,608 @@
+/// End-to-end tests decoding real x86-64 machine code via `x86_decode_ext.decode_ir`
+/// for all 45 newly supported VEX mnemonics in `x86_avx`:
+/// - VEX-IFMA (2), VEX-VNNI-INT8 (6), VEX-VNNI-INT16 (6), VEX-NE-CONVERT (7),
+///   CMPccXADD (16), SHA-512 (3, incl. full FIPS 180-4 `"abc"` with algebraically
+///   derived IV/K constants), SM3 (3, incl. full GB/T 32905 `"abc"`), and
+///   SM4 (2, incl. full GB/T 32907 32-round key expansion & encryption + 256-bit dual lane).
+namespace x86_avx
+
+priv fn hex_nib(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 97u8 && c <= 102u8 {
+        c - 87u8
+    } else if c >= 65u8 && c <= 70u8 {
+        c - 55u8
+    } else {
+        0xFFu8
+    }
+}
+
+priv fn dec_vex(hex: str) -> x86_ir.DecodedInsn {
+    let bytes: Vec<u8> = []
+    let hi: u8 = 0xFFu8
+    for i in 0u64..hex.len() {
+        let n = hex_nib(hex.byte(i))
+        if n == 0xFFu8 { continue }
+        if hi == 0xFFu8 {
+            hi = n
+        } else {
+            bytes.push((hi << 4) | n)
+            hi = 0xFFu8
+        }
+    }
+    assert hi == 0xFFu8
+    match move x86_decode_ext.decode_ir(bytes.view_of(), TEST_IP) {
+        .Ok(ins) => ins
+        .Err(_) => {
+            assert false
+            x86_ir.DecodedInsn.invalid(TEST_IP)
+        }
+    }
+}
+
+priv fn u32x4(a: u32, b: u32, c: u32, d: u32) -> Xmm {
+    Xmm.new(a.to_u64() | (b.to_u64() << 32), c.to_u64() | (d.to_u64() << 32))
+}
+
+priv fn u8_rep(b: u8) -> u64 {
+    let v = b.to_u64()
+    v | (v << 8) | (v << 16) | (v << 24) | (v << 32) | (v << 40) | (v << 48) | (v << 56)
+}
+
+priv fn u16_rep(w: u16) -> u64 {
+    let v = w.to_u64()
+    v | (v << 16) | (v << 32) | (v << 48)
+}
+
+// -----------------------------------------------------------------------------
+// Pure-integer algebraic FIPS 180-4 SHA-512 IV / K derivation (no constant table)
+// -----------------------------------------------------------------------------
+
+priv fn is_prime_u64(n: u64) -> bool {
+    if n < 2u64 { return false }
+    let d: u64 = 2u64
+    while d * d <= n {
+        if (n % d) == 0u64 { return false }
+        d += 1u64
+    }
+    true
+}
+
+priv fn mul_2x2_to_4(a: (u64, u64), b: (u64, u64)) -> [u64; 4] {
+    let (a0, a1) = a
+    let (b0, b1) = b
+    let p00 = std.u64.mul_wide(a0, b0)
+    let p01 = std.u64.mul_wide(a0, b1)
+    let p10 = std.u64.mul_wide(a1, b0)
+    let p11 = std.u64.mul_wide(a1, b1)
+    let (s1a, c1a) = std.u64.carrying_add(p00.hi, p01.lo, false)
+    let (s1b, c1b) = std.u64.carrying_add(s1a, p10.lo, false)
+    let carry1 = (if c1a { 1u64 } else { 0u64 }) + (if c1b { 1u64 } else { 0u64 })
+    let (s2a, c2a) = std.u64.carrying_add(p01.hi, p10.hi, false)
+    let (s2b, c2b) = std.u64.carrying_add(s2a, p11.lo, false)
+    let (s2c, c2c) = std.u64.carrying_add(s2b, carry1, false)
+    let carry2 = (if c2a { 1u64 } else { 0u64 }) + (if c2b { 1u64 } else { 0u64 }) + (if c2c { 1u64 } else { 0u64 })
+    let s3 = p11.hi + carry2
+    [p00.lo, s1b, s2c, s3]
+}
+
+priv fn le_2x1_cube_le_p(q: u64, ip: u64, p: u64) -> bool {
+    // Test whether `(ip * 2^64 + q)^3 <= p * 2^192`.
+    let sq = mul_2x2_to_4((q, ip), (q, ip))
+    // `sq` fits in 3 limbs (since `ip < 8`, `x < 8 * 2^64`, `sq < 64 * 2^128`).
+    let m0 = std.u64.mul_wide(sq[0], q)
+    let m1a = std.u64.mul_wide(sq[1], q)
+    let m1b = std.u64.mul_wide(sq[0], ip)
+    let m2a = std.u64.mul_wide(sq[2], q)
+    let m2b = std.u64.mul_wide(sq[1], ip)
+    let m3 = std.u64.mul_wide(sq[2], ip)
+    let (l1a, k1a) = std.u64.carrying_add(m0.hi, m1a.lo, false)
+    let (l1, k1b) = std.u64.carrying_add(l1a, m1b.lo, false)
+    let c1 = (if k1a { 1u64 } else { 0u64 }) + (if k1b { 1u64 } else { 0u64 })
+    let (l2a, k2a) = std.u64.carrying_add(m1a.hi, m1b.hi, false)
+    let (l2b, k2b) = std.u64.carrying_add(l2a, m2a.lo, false)
+    let (l2c, k2c) = std.u64.carrying_add(l2b, m2b.lo, false)
+    let (l2, k2d) = std.u64.carrying_add(l2c, c1, false)
+    let c2 = (if k2a { 1u64 } else { 0u64 }) + (if k2b { 1u64 } else { 0u64 })
+        + (if k2c { 1u64 } else { 0u64 }) + (if k2d { 1u64 } else { 0u64 })
+    let l3 = m2a.hi + m2b.hi + m3.lo + c2
+    let l4 = m3.hi
+    if l4 != 0u64 { return false }
+    if l3 < p { return true }
+    if l3 > p { return false }
+    m0.lo == 0u64 && l1 == 0u64 && l2 == 0u64
+}
+
+priv fn frac_sqrt64(p: u64) -> u64 {
+    let ip: u64 = 1u64
+    while (ip + 1u64) * (ip + 1u64) <= p { ip += 1u64 }
+    let q: u64 = 0u64
+    let b: u64 = 64u64
+    while b > 0u64 {
+        b -= 1u64
+        let cand = q | (1u64 << b)
+        let sq = mul_2x2_to_4((cand, ip), (cand, ip))
+        if sq[3] == 0u64 && (sq[2] < p || (sq[2] == p && sq[1] == 0u64 && sq[0] == 0u64)) {
+            q = cand
+        }
+    }
+    q
+}
+
+priv fn frac_cbrt64(p: u64) -> u64 {
+    let ip: u64 = 1u64
+    while (ip + 1u64) * (ip + 1u64) * (ip + 1u64) <= p { ip += 1u64 }
+    let q: u64 = 0u64
+    let b: u64 = 64u64
+    while b > 0u64 {
+        b -= 1u64
+        let cand = q | (1u64 << b)
+        if le_2x1_cube_le_p(cand, ip, p) {
+            q = cand
+        }
+    }
+    q
+}
+
+test "vex ifma vpmadd52luq vpmadd52huq 128 256 and evex rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+        let m52 = 0x000F_FFFF_FFFF_FFFFu64
+        // Pollute upper bits above bit 51 on sources and upper 128 on dst for zero-upper test.
+        write_ymm(mut cpu, 1u8, Ymm.new(10u64, 0xFFFF_FFFF_FFFF_FFF0u64, 0xDEAD_BEEFu64, 0xCAFE_BABEu64))
+        write_ymm(mut cpu, 2u8, Ymm.new((1u64 << 40) | 3u64 | (0xFFFu64 << 52), m52, 0u64, 0u64))
+        write_ymm(mut cpu, 3u8, Ymm.new((1u64 << 40) | 5u64 | (0xAAAu64 << 52), m52, 0u64, 0u64))
+
+        // `vpmadd52luq xmm1, xmm2, xmm3`:
+        // lane0: ((2^40+3)*(2^40+5)) mod 2^52 = 8*2^40 + 15 -> + 10 = 8*2^40 + 25
+        // lane1: (2^52-1)^2 mod 2^52 = 1 -> + 0xFFFF_FFFF_FFFF_FFF0 = 0xFFFF_FFFF_FFFF_FFF1
+        assert step_avx(mut cpu, dec_vex("c4 e2 e9 b4 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.new((8u64 << 40) + 25u64, 0xFFFF_FFFF_FFFF_FFF1u64, 0u64, 0u64)
+
+        // `vpmadd52huq xmm1, xmm2, xmm3`:
+        // lane0: (2^80 + 8*2^40 + 15) >> 52 = 2^28
+        // lane1: ((2^52-1)^2) >> 52 = 2^52 - 2 -> wraps 64-bit accumulator (no 52-bit mask on sum)
+        write_ymm(mut cpu, 1u8, Ymm.new(7u64, 0xFFFF_FFFF_FFFF_FFFFu64, 0x1111u64, 0x2222u64))
+        assert step_avx(mut cpu, dec_vex("c4 e2 e9 b5 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.new((1u64 << 28) + 7u64, m52 - 2u64, 0u64, 0u64)
+
+        // 256-bit `vpmadd52huq ymm1, ymm2, ymm3` + unaligned memory `vpmadd52luq ymm1, ymm2, [rax]`
+        write_ymm(mut cpu, 1u8, Ymm.new(1u64, 2u64, 3u64, 4u64))
+        write_ymm(mut cpu, 2u8, Ymm.new(1u64 << 51, m52, 7u64, 1u64 << 30))
+        write_ymm(mut cpu, 3u8, Ymm.new(1u64 << 51, m52, 9u64, 1u64 << 30))
+        assert step_avx(mut cpu, dec_vex("c4 e2 ed b5 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.new(1u64 + (1u64 << 50), 2u64 + (m52 - 1u64), 3u64, 4u64 + (1u64 << 8))
+
+        let ua = base + 3u64
+        port_guest_mem.wr_u64(ua, 11u64)?
+        port_guest_mem.wr_u64(ua + 8u64, 2u64)?
+        port_guest_mem.wr_u64(ua + 16u64, 5u64)?
+        port_guest_mem.wr_u64(ua + 24u64, 3u64)?
+        cpu.write_gpr(.RAX, ua)
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, 100u64, 0u64))
+        write_ymm(mut cpu, 2u8, Ymm.new(4u64, 6u64, 7u64, 1u64 << 51))
+        assert step_avx(mut cpu, dec_vex("c4 e2 ed b4 08")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.new(44u64, 12u64, 135u64, 1u64 << 51)
+
+        // EVEX encoding must return `.Unimplemented` from `x86_avx`.
+        assert step_avx(mut cpu, dec_vex("62 f2 ed 08 b4 cb")) == .Unimplemented
+    }
+}
+
+test "vex vnni int8 and int16 all 12 mnemonics incl saturation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let zero_hi = 0xDEADu64
+        // INT8: a = 0x80 (-128 / 128), b = 0xFF (-1 / 255)
+        write_ymm(mut cpu, 2u8, Ymm.new(u8_rep(0x80u8), u8_rep(0x80u8), u8_rep(0xFFu8), u8_rep(0xFFu8)))
+        write_ymm(mut cpu, 3u8, Ymm.new(u8_rep(0xFFu8), u8_rep(0x80u8), u8_rep(0xFFu8), u8_rep(0x01u8)))
+
+        // `vpdpbssd` 128: (-128)*(-1)*4 = +512; (-128)*(-128)*4 = +65536
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, zero_hi, zero_hi))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6b 50 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(512u32, 512u32, 65536u32, 65536u32))
+
+        // `vpdpbssds` 256: signed saturation at +0x7FFF_FFFF and -0x8000_0000
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(u32x4(0x7FFF_FF00u32, 0u32, 0u32, 0u32), u32x4(0u32, 0u32, 0x8000_0002u32, 0u32)))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6f 51 cb")) == .Handled
+        let r_bssds = read_ymm(cpu, 1u8)
+        assert r_bssds.lo_xmm() == u32x4(0x7FFF_FFFFu32, 512u32, 65536u32, 65536u32)
+        // upper lane2: (-1)*(1)*4 = -4; 0x8000_0002 - 4 -> saturates to 0x8000_0000
+        assert r_bssds.hi_xmm() == u32x4(4u32, 4u32, 0x8000_0000u32, 0xFFFF_FFFCu32)
+
+        // `vpdpbsud` 128: (-128)*255*4 = -130560; (-128)*128*4 = -65536
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, zero_hi, zero_hi))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6a 50 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(0xFFFE_0200u32, 0xFFFE_0200u32, 0xFFFF_0000u32, 0xFFFF_0000u32))
+
+        // `vpdpbsuds` 256: saturates negative to 0x8000_0000
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(u32x4(0x8000_1000u32, 0u32, 0u32, 0u32), u32x4(0u32, 0u32, 0u32, 0u32)))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6e 51 cb")) == .Handled
+        assert (read_ymm(cpu, 1u8).w0 & 0xFFFF_FFFFu64) == 0x8000_0000u64
+
+        // `vpdpbuud` 128: 128*255*4 = 130560; 128*128*4 = 65536
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, zero_hi, zero_hi))
+        assert step_avx(mut cpu, dec_vex("c4 e2 68 50 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(130560u32, 130560u32, 65536u32, 65536u32))
+
+        // `vpdpbuuds` 256: Intel SDM UNSIGNED_DWORD_SATURATE (0xFFFF_0000 + 130560 -> 0xFFFF_FFFF; 0x8000_0000 + 130560 stays 0x8001_FE00)
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(u32x4(0xFFFF_0000u32, 0x8000_0000u32, 0u32, 0u32), Xmm.zero()))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6c 51 cb")) == .Handled
+        assert read_ymm(cpu, 1u8).lo_xmm() == u32x4(0xFFFF_FFFFu32, 0x8001_FE00u32, 65536u32, 65536u32)
+
+        // INT16: a = 0x8000 (-32768 / 32768), b = 0xFFFF (-1 / 65535)
+        write_ymm(mut cpu, 2u8, Ymm.new(u16_rep(0x8000u16), u16_rep(0xFFFFu16), u16_rep(0xFFFFu16), u16_rep(0x0002u16)))
+        write_ymm(mut cpu, 3u8, Ymm.new(u16_rep(0x0001u16), u16_rep(0xFFFFu16), u16_rep(0xFFFFu16), u16_rep(0xFFFFu16)))
+
+        // `vpdpwsud` 128: (-32768)*1*2 = -65536; (-1)*65535*2 = -131070
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, zero_hi, zero_hi))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6a d2 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(0xFFFF_0000u32, 0xFFFF_0000u32, 0xFFFE_0002u32, 0xFFFE_0002u32))
+
+        // `vpdpwsuds` 256: signed sat underflow
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(u32x4(0x8000_0001u32, 0u32, 0u32, 0u32), Xmm.zero()))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6e d3 cb")) == .Handled
+        assert (read_ymm(cpu, 1u8).w0 & 0xFFFF_FFFFu64) == 0x8000_0000u64
+
+        // `vpdpwusd` 128: 32768*1*2 = +65536; 65535*(-1)*2 = -131070
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, zero_hi, zero_hi))
+        assert step_avx(mut cpu, dec_vex("c4 e2 69 d2 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(65536u32, 65536u32, 0xFFFE_0002u32, 0xFFFE_0002u32))
+
+        // `vpdpwusds` 256: signed sat overflow on lane 0, underflow on lane 2
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(u32x4(0x7FFF_F000u32, 0u32, 0x8000_0010u32, 0u32), Xmm.zero()))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6d d3 cb")) == .Handled
+        assert read_ymm(cpu, 1u8).lo_xmm() == u32x4(0x7FFF_FFFFu32, 65536u32, 0x8000_0000u32, 0xFFFE_0002u32)
+
+        // `vpdpwuud` 128: 32768*1*2 = 65536; 65535*65535*2 = 8589672450 -> low 32 = 0xFFFC_0002
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, zero_hi, zero_hi))
+        assert step_avx(mut cpu, dec_vex("c4 e2 68 d2 cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(65536u32, 65536u32, 0xFFFC_0002u32, 0xFFFC_0002u32))
+
+        // `vpdpwuuds` 256: Intel SDM UNSIGNED_DWORD_SATURATE (65535*65535*2 -> 0xFFFF_FFFF; 0x8000_0000 + 65536 = 0x8001_0000)
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(u32x4(0x8000_0000u32, 0u32, 0u32, 0u32), Xmm.zero()))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6c d3 cb")) == .Handled
+        assert read_ymm(cpu, 1u8).lo_xmm() == u32x4(0x8001_0000u32, 65536u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+    }
+}
+
+test "vex ne-convert all 7 mnemonics RNE DAZ NaN and mxcsr invariance" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+        let mx_rtz_daz = x86_cpu.MXCSR_DEFAULT | (3u32 << 13) | (1u32 << 6) | (1u32 << 15)
+        cpu.set_mxcsr(mx_rtz_daz)
+        let ua = base + 1u64
+        cpu.write_gpr(.RAX, ua)
+
+        // Store 16 u16 values (mix of BF16/FP16 normals, subnormals, SNaN):
+        // [0]=0x3C00 (fp16 1.0), [1]=0x3F80 (bf16 1.0), [2]=0x0001 (fp16 subnormal 2^-24), [3]=0x0001 (bf16 subnormal -> raw<<16),
+        // [4]=0x7C01 (fp16 SNaN -> quieted 0x7FC0_2000), [5]=0x7F81 (bf16 SNaN -> raw 0x7F81_0000), [6]=0xC000 (fp16 -2.0), [7]=0xBF00 (bf16 -0.5)
+        let vals: [u16; 16] = [
+            0x3C00u16, 0x3F80u16, 0x0001u16, 0x0001u16,
+            0x7C01u16, 0x7F81u16, 0xC000u16, 0xBF00u16,
+            0x3800u16, 0x4000u16, 0x8000u16, 0x8000u16,
+            0x7C00u16, 0x7F80u16, 0xFC00u16, 0xFF80u16,
+        ]
+        for i in 0u64..16u64 {
+            port_guest_mem.wr_u16(ua + i * 2u64, vals[i])?
+        }
+
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, 0xBEEFu64, 0xBEEFu64))
+        assert step_avx(mut cpu, dec_vex("c4 e2 7a b1 08")) == .Handled // vbcstnebf162ps xmm1, [rax]
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(0x3C00_0000u32, 0x3C00_0000u32, 0x3C00_0000u32, 0x3C00_0000u32))
+
+        assert step_avx(mut cpu, dec_vex("c4 e2 7d b1 08")) == .Handled // vbcstnesh2ps ymm1, [rax]
+        let one_x = u32x4(0x3F80_0000u32, 0x3F80_0000u32, 0x3F80_0000u32, 0x3F80_0000u32)
+        assert read_ymm(cpu, 1u8) == Ymm.from_xmm(one_x, one_x)
+
+        assert step_avx(mut cpu, dec_vex("c4 e2 7a b0 08")) == .Handled // vcvtneebf162ps xmm1, [rax]
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(0x3C00_0000u32, 0x0001_0000u32, 0x7C01_0000u32, 0xC000_0000u32))
+
+        assert step_avx(mut cpu, dec_vex("c4 e2 7b b0 08")) == .Handled // vcvtneobf162ps xmm1, [rax]
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(u32x4(0x3F80_0000u32, 0x0001_0000u32, 0x7F81_0000u32, 0xBF00_0000u32))
+
+        assert step_avx(mut cpu, dec_vex("c4 e2 7d b0 08")) == .Handled // vcvtneeph2ps ymm1, [rax]
+        let eph = read_ymm(cpu, 1u8)
+        assert eph.lo_xmm() == u32x4(0x3F80_0000u32, 0x3380_0000u32, 0x7FC0_2000u32, 0xC000_0000u32)
+        assert eph.hi_xmm() == u32x4(0x3F00_0000u32, 0x8000_0000u32, 0x7F80_0000u32, 0xFF80_0000u32)
+
+        assert step_avx(mut cpu, dec_vex("c4 e2 78 b0 08")) == .Handled // vcvtneoph2ps xmm1, [rax]
+        assert read_ymm(cpu, 1u8).hi_xmm() == Xmm.zero()
+
+        // `vcvtneps2bf16` (128 reg, 256 reg, 128 mem, 256 mem): ties-to-even even under MXCSR RTZ!
+        // 0x3F80_8000 (even tie -> 0x3F80), 0x3F81_8000 (odd tie -> 0x3F82),
+        // 0x0000_0001 (subnormal -> +0.0 = 0x0000), 0x807F_FFFF (neg subnormal -> -0.0 = 0x8000),
+        // 0x7F80_0001 (SNaN -> 0x7FC0), 0x7F7F_FFFF (overflow -> +Inf 0x7F80),
+        // 0xFF80_0000 (-Inf -> 0xFF80), 0x3F80_8001 (above tie -> 0x3F81)
+        let src_y = Ymm.from_xmm(
+            u32x4(0x3F80_8000u32, 0x3F81_8000u32, 0x0000_0001u32, 0x807F_FFFFu32),
+            u32x4(0x7F80_0001u32, 0x7F7F_FFFFu32, 0xFF80_0000u32, 0x3F80_8001u32),
+        )
+        write_ymm(mut cpu, 2u8, src_y)
+        write_ymm(mut cpu, 1u8, Ymm.new(0xFFFFu64, 0xFFFFu64, 0xFFFFu64, 0xFFFFu64))
+        assert step_avx(mut cpu, dec_vex("c4 e2 7a 72 ca")) == .Handled // 128-bit src
+        assert read_ymm(cpu, 1u8) == Ymm.new(0x8000_0000_3F82_3F80u64, 0u64, 0u64, 0u64)
+
+        write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, 0xFFFFu64, 0xFFFFu64))
+        assert step_avx(mut cpu, dec_vex("c4 e2 7e 72 ca")) == .Handled // 256-bit src
+        assert read_ymm(cpu, 1u8) == Ymm.new(0x8000_0000_3F82_3F80u64, 0x3F81_FF80_7F80_7FC0u64, 0u64, 0u64)
+
+        // Memory source forms (`c4 e2 7a 72 08` and `c4 e2 7e 72 08`)
+        let ma = base + 0x105u64
+        port_guest_mem.wr_u64(ma, src_y.w0)?
+        port_guest_mem.wr_u64(ma + 8u64, src_y.w1)?
+        port_guest_mem.wr_u64(ma + 16u64, src_y.w2)?
+        port_guest_mem.wr_u64(ma + 24u64, src_y.w3)?
+        cpu.write_gpr(.RAX, ma)
+        assert step_avx(mut cpu, dec_vex("c4 e2 7a 72 08")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.new(0x8000_0000_3F82_3F80u64, 0u64, 0u64, 0u64)
+        assert step_avx(mut cpu, dec_vex("c4 e2 7e 72 08")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.new(0x8000_0000_3F82_3F80u64, 0x3F81_FF80_7F80_7FC0u64, 0u64, 0u64)
+
+        // MXCSR must be completely untouched (zero exception flags raised even on SNaN/overflow).
+        assert cpu.mxcsr() == mx_rtz_daz
+        // EVEX `vcvtneps2bf16` must be rejected.
+        assert step_avx(mut cpu, dec_vex("62 f2 7e 08 72 ca")) == .Unimplemented
+    }
+}
+
+test "vex cmpccxadd all 16 predicates 32 64 flags zero-ext and null fault" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let slot = base + 0x40u64
+        // `c4 e2 71 e<cc> 18` -> `cmp<cc>xadd dword ptr [rax], ebx, ecx`
+        // `m = 10`, `ebx = 20`: `10 - 20 = -10 (0xFFFF_FFF6, low byte 0xF6 popcount=6 -> PF=1)`,
+        // `CF=1, ZF=0, SF=1, OF=0, PF=1`.
+        // Expected taken mask for cc 0..15:
+        // O=0, NO=1, B=1, NB=0, Z=0, NZ=1, BE=1, NBE=0, S=1, NS=0, P=1, NP=0, L=1, NL=0, LE=1, NLE=0
+        let want: [bool; 16] = [
+            false, true, true, false, false, true, true, false,
+            true, false, true, false, true, false, true, false,
+        ]
+        for cc in 0u64..16u64 {
+            port_guest_mem.wr_u32(slot, 10u32)?
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RAX, slot)
+            cpu.write_gpr(.RBX, 0xDEAD_0000_0000_0014u64) // ebx = 20, upper 32 dirty
+            cpu.write_gpr(.RCX, 7u64)
+            let code: [u8; 5] = [0xC4u8, 0xE2u8, 0x71u8, (0xE0u64 + cc).to_u8(), 0x18u8]
+            let .Ok(ins) = (move x86_decode_ext.decode_ir(code, TEST_IP)) else { assert false; return }
+            assert step_avx(mut cpu, ins) == .Handled
+            assert cpu.cf && !cpu.zf && cpu.sf && !cpu.of && cpu.pf()
+            // `ebx` ALWAYS receives original memory `10`, zero-extended to 64 bits.
+            assert cpu.read_gpr(.RBX) == 10u64
+            let mem_after = port_guest_mem.rd_u32(slot)?
+            assert mem_after == (if want[cc] { 17u32 } else { 10u32 })
+        }
+
+        // Also test overflow `OF=1`: `m = 0x7FFF_FFFF`, `ebx = 0xFFFF_FFFF (-1)` -> `diff = 0x8000_0000` (`OF=1, SF=1, CF=1, ZF=0`).
+        port_guest_mem.wr_u32(slot, 0x7FFF_FFFFu32)?
+        let co = x86_cpu.Cpu.new()
+        co.write_gpr(.RAX, slot)
+        co.write_gpr(.RBX, 0xFFFF_FFFFu64)
+        co.write_gpr(.RCX, 2u64)
+        assert step_avx(mut co, dec_vex("c4 e2 71 e0 18")) == .Handled // cmpoxadd
+        assert co.of && co.sf && co.cf && !co.zf
+        assert co.read_gpr(.RBX) == 0x7FFF_FFFFu64
+        assert port_guest_mem.rd_u32(slot)? == 0x8000_0001u32 // wrapping add; flags remain from CMP
+
+        // 64-bit `cmpzxadd qword ptr [rax], rbx, rcx` (`c4 e2 f1 e4 18`), plus unaligned address and null fault.
+        let ua = base + 0x43u64
+        port_guest_mem.wr_u64(ua, 0x0123_4567_89AB_CDEFu64)?
+        let c64 = x86_cpu.Cpu.new()
+        c64.write_gpr(.RAX, ua)
+        c64.write_gpr(.RBX, 0x0123_4567_89AB_CDEFu64)
+        c64.write_gpr(.RCX, 0x100u64)
+        assert step_avx(mut c64, dec_vex("c4 e2 f1 e4 18")) == .Handled
+        assert c64.zf && !c64.cf && !c64.sf && !c64.of && c64.pf()
+        assert c64.read_gpr(.RBX) == 0x0123_4567_89AB_CDEFu64
+        assert port_guest_mem.rd_u64(ua)? == 0x0123_4567_89AB_CDEFu64 + 0x100u64
+
+        // Null address must leave `cpu` untouched.
+        c64.write_gpr(.RAX, 0u64)
+        c64.write_gpr(.RBX, 0x5555u64)
+        c64.cf = true
+        assert step_avx(mut c64, dec_vex("c4 e2 f1 e4 18")) == .Fault(.NullAddress)
+        assert c64.read_gpr(.RBX) == 0x5555u64 && c64.cf
+    }
+}
+
+test "vex sha512 sm3 sm4 full standard test vectors" {
+    provide { port_guest_mem.GuestMemSys } {
+        run_vex_crypto_vectors()?
+    }
+}
+
+@overflow(wrap)
+priv fn run_vex_crypto_vectors() needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+
+        // 1. SM4 algebraic S-box sanity + full GB/T 32907 32-round encryption (128-bit & 256-bit dual lane).
+        assert sm4_sbox(0x00u8) == 0xD6u8
+        assert sm4_sbox(0x01u8) == 0x90u8
+        assert sm4_sbox(0x02u8) == 0xE9u8
+        assert sm4_sbox(0x03u8) == 0xFEu8
+        assert sm4_sbox(0xFFu8) == 0x48u8
+
+        let mk = u32x4(0x0123_4567u32, 0x89AB_CDEFu32, 0xFEDC_BA98u32, 0x7654_3210u32)
+        let fk = u32x4(0xA3B1_BAC6u32, 0x56AA_3350u32, 0x677D_9197u32, 0xB270_22DCu32)
+        let kst = Xmm.new(mk.lo ^ fk.lo, mk.hi ^ fk.hi)
+        let rk: [Xmm; 8] = [Xmm.zero(); 8]
+        let ins_sm4key = dec_vex("c4 e2 6a da cb")
+        let ins_sm4rnd = dec_vex("c4 e2 6b da cb")
+        for g in 0u64..8u64 {
+            let ck = Xmm.zero()
+            for r in 0u64..4u64 {
+                let idx = g * 4u64 + r
+                let b0 = ((idx * 4u64 + 0u64) * 7u64) & 0xFFu64
+                let b1 = ((idx * 4u64 + 1u64) * 7u64) & 0xFFu64
+                let b2 = ((idx * 4u64 + 2u64) * 7u64) & 0xFFu64
+                let b3 = ((idx * 4u64 + 3u64) * 7u64) & 0xFFu64
+                let w = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).to_u32()
+                ck = xmm_set_u32(ck, r, w)
+            }
+            write_ymm(mut cpu, 2u8, Ymm.from_lo(kst))
+            write_ymm(mut cpu, 3u8, Ymm.from_lo(ck))
+            write_ymm(mut cpu, 1u8, Ymm.new(0u64, 0u64, 0xBEEFu64, 0xBEEFu64))
+            assert step_avx(mut cpu, ins_sm4key) == .Handled
+            let out = read_ymm(cpu, 1u8)
+            assert out.hi_xmm() == Xmm.zero()
+            kst = out.lo_xmm()
+            rk[g] = kst
+        }
+        let st = mk
+        for g in 0u64..8u64 {
+            write_ymm(mut cpu, 2u8, Ymm.from_lo(st))
+            write_ymm(mut cpu, 3u8, Ymm.from_lo(rk[g]))
+            assert step_avx(mut cpu, ins_sm4rnd) == .Handled
+            st = read_xmm(cpu, 1u8)
+        }
+        // Reverse final 4 words: X35, X34, X33, X32 -> 681edf34 d206965e 86b3e94f 536e4246
+        assert xmm_get_u32(st, 3u64) == 0x681E_DF34u32
+        assert xmm_get_u32(st, 2u64) == 0xD206_965Eu32
+        assert xmm_get_u32(st, 1u64) == 0x86B3_E94Fu32
+        assert xmm_get_u32(st, 0u64) == 0x536E_4246u32
+
+        // 256-bit dual-lane `vsm4key4` / `vsm4rnds4` + memory operand check
+        write_ymm(mut cpu, 2u8, Ymm.from_xmm(Xmm.new(mk.lo ^ fk.lo, mk.hi ^ fk.hi), Xmm.new(mk.lo ^ fk.lo, mk.hi ^ fk.hi)))
+        let ck0 = u32x4(0x0007_0E15u32, 0x1C23_2A31u32, 0x383F_464Du32, 0x545B_6269u32)
+        write_ymm(mut cpu, 3u8, Ymm.from_xmm(ck0, ck0))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6e da cb")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_xmm(rk[0], rk[0])
+        write_ymm(mut cpu, 2u8, Ymm.from_xmm(mk, mk))
+        write_ymm(mut cpu, 3u8, Ymm.from_xmm(rk[0], rk[0]))
+        assert step_avx(mut cpu, dec_vex("c4 e2 6f da cb")) == .Handled
+        let r256 = read_ymm(cpu, 1u8)
+        assert r256.lo_xmm() == r256.hi_xmm()
+        let ma = base + 0x203u64
+        port_guest_mem.wr_u64(ma, rk[0].lo)?
+        port_guest_mem.wr_u64(ma + 8u64, rk[0].hi)?
+        cpu.write_gpr(.RAX, ma)
+        assert step_avx(mut cpu, dec_vex("c4 e2 6b da 08")) == .Handled
+        assert read_ymm(cpu, 1u8) == Ymm.from_lo(r256.lo_xmm())
+
+        // 2. Full GB/T 32905 SM3("abc") using `vsm3msg1`, `vsm3msg2`, `vsm3rnds2`.
+        let w: [u32; 68] = [0u32; 68]
+        w[0] = 0x6162_6380u32
+        w[15] = 24u32
+        let ins_sm3m1 = dec_vex("c4 e2 68 da cb")
+        let ins_sm3m2 = dec_vex("c4 e2 69 da cb")
+        let j: u64 = 16u64
+        while j < 68u64 {
+            write_ymm(mut cpu, 1u8, Ymm.new(
+                u32x4(w[j - 9u64], w[j - 8u64], w[j - 7u64], w[j - 6u64]).lo,
+                u32x4(w[j - 9u64], w[j - 8u64], w[j - 7u64], w[j - 6u64]).hi,
+                0xBEEFu64, 0xBEEFu64,
+            ))
+            write_xmm_vex(mut cpu, 2u8, u32x4(w[j - 3u64], w[j - 2u64], w[j - 1u64], 0u32))
+            write_xmm_vex(mut cpu, 3u8, u32x4(w[j - 16u64], w[j - 15u64], w[j - 14u64], w[j - 13u64]))
+            assert step_avx(mut cpu, ins_sm3m1) == .Handled
+            assert read_ymm(cpu, 1u8).hi_xmm() == Xmm.zero()
+            write_xmm_vex(mut cpu, 2u8, u32x4(w[j - 13u64], w[j - 12u64], w[j - 11u64], w[j - 10u64]))
+            write_xmm_vex(mut cpu, 3u8, u32x4(w[j - 6u64], w[j - 5u64], w[j - 4u64], w[j - 3u64]))
+            assert step_avx(mut cpu, ins_sm3m2) == .Handled
+            let nw = read_xmm(cpu, 1u8)
+            w[j] = xmm_get_u32(nw, 0u64)
+            w[j + 1u64] = xmm_get_u32(nw, 1u64)
+            w[j + 2u64] = xmm_get_u32(nw, 2u64)
+            w[j + 3u64] = xmm_get_u32(nw, 3u64)
+            j += 4u64
+        }
+        let iv3: [u32; 8] = [
+            0x7380_166Fu32, 0x4914_B2B9u32, 0x1724_42D7u32, 0xDA8A_0600u32,
+            0xA96F_30BCu32, 0x1631_38AAu32, 0xE38D_EE4Du32, 0xB0FB_0E4Eu32,
+        ]
+        let abef = u32x4(iv3[5], iv3[4], iv3[1], iv3[0])
+        let cdgh = u32x4(vex_rotl32(iv3[7], 13u32), vex_rotl32(iv3[6], 13u32), vex_rotl32(iv3[3], 23u32), vex_rotl32(iv3[2], 23u32))
+        let r_sm3: u64 = 0u64
+        while r_sm3 < 64u64 {
+            write_xmm_vex(mut cpu, 1u8, cdgh)
+            write_xmm_vex(mut cpu, 2u8, abef)
+            write_xmm_vex(mut cpu, 3u8, u32x4(w[r_sm3], w[r_sm3 + 1u64], w[r_sm3 + 4u64], w[r_sm3 + 5u64]))
+            let enc: [u8; 6] = [0xC4u8, 0xE3u8, 0x69u8, 0xDEu8, 0xCBu8, r_sm3.to_u8()]
+            let .Ok(ins) = (move x86_decode_ext.decode_ir(enc, TEST_IP)) else { assert false; return }
+            assert step_avx(mut cpu, ins) == .Handled
+            cdgh = abef
+            abef = read_xmm(cpu, 1u8)
+            r_sm3 += 2u64
+        }
+        assert (xmm_get_u32(abef, 3u64) ^ iv3[0]) == 0x66C7_F0F4u32
+        assert (xmm_get_u32(abef, 2u64) ^ iv3[1]) == 0x62EE_EDD9u32
+        assert (vex_rotl32(xmm_get_u32(cdgh, 3u64), 9u32) ^ iv3[2]) == 0xD1F2_D46Bu32
+        assert (vex_rotl32(xmm_get_u32(cdgh, 2u64), 9u32) ^ iv3[3]) == 0xDC10_E4E2u32
+        assert (xmm_get_u32(abef, 1u64) ^ iv3[4]) == 0x4167_C487u32
+        assert (xmm_get_u32(abef, 0u64) ^ iv3[5]) == 0x5CF2_F7A2u32
+        assert (vex_rotl32(xmm_get_u32(cdgh, 1u64), 19u32) ^ iv3[6]) == 0x297D_A02Bu32
+        assert (vex_rotl32(xmm_get_u32(cdgh, 0u64), 19u32) ^ iv3[7]) == 0x8F4B_A8E0u32
+
+        // 3. Full FIPS 180-4 SHA-512("abc") using `vsha512msg1`, `vsha512msg2`, `vsha512rnds2`.
+        let primes: [u64; 80] = [0u64; 80]
+        let pi: u64 = 0u64
+        let cand: u64 = 2u64
+        while pi < 80u64 {
+            if is_prime_u64(cand) {
+                primes[pi] = cand
+                pi += 1u64
+            }
+            cand += 1u64
+        }
+        let iv5: [u64; 8] = [0u64; 8]
+        for i in 0u64..8u64 { iv5[i] = frac_sqrt64(primes[i]) }
+        let k5: [u64; 80] = [0u64; 80]
+        for i in 0u64..80u64 { k5[i] = frac_cbrt64(primes[i]) }
+
+        let w5: [u64; 80] = [0u64; 80]
+        w5[0] = 0x6162_6380_0000_0000u64
+        w5[15] = 24u64
+        let ins_s1 = dec_vex("c4 e2 7f cc ca")
+        let ins_s2 = dec_vex("c4 e2 7f cd ca")
+        let ins_sr = dec_vex("c4 e2 6f cb cb")
+        let t: u64 = 16u64
+        while t < 80u64 {
+            write_ymm(mut cpu, 1u8, Ymm.new(w5[t - 16u64], w5[t - 15u64], w5[t - 14u64], w5[t - 13u64]))
+            write_xmm_vex(mut cpu, 2u8, Xmm.new(w5[t - 12u64], 0u64))
+            assert step_avx(mut cpu, ins_s1) == .Handled
+            let p1 = read_ymm(cpu, 1u8)
+            write_ymm(mut cpu, 1u8, Ymm.new(
+                p1.w0 + w5[t - 7u64], p1.w1 + w5[t - 6u64], p1.w2 + w5[t - 5u64], p1.w3 + w5[t - 4u64],
+            ))
+            write_ymm(mut cpu, 2u8, Ymm.new(w5[t - 4u64], w5[t - 3u64], w5[t - 2u64], w5[t - 1u64]))
+            assert step_avx(mut cpu, ins_s2) == .Handled
+            let nw = read_ymm(cpu, 1u8)
+            w5[t] = nw.w0
+            w5[t + 1u64] = nw.w1
+            w5[t + 2u64] = nw.w2
+            w5[t + 3u64] = nw.w3
+            t += 4u64
+        }
+        let s_abef = Ymm.new(iv5[5], iv5[4], iv5[1], iv5[0])
+        let s_cdgh = Ymm.new(iv5[7], iv5[6], iv5[3], iv5[2])
+        let r5: u64 = 0u64
+        while r5 < 80u64 {
+            write_ymm(mut cpu, 1u8, s_cdgh)
+            write_ymm(mut cpu, 2u8, s_abef)
+            write_xmm_vex(mut cpu, 3u8, Xmm.new(w5[r5] + k5[r5], w5[r5 + 1u64] + k5[r5 + 1u64]))
+            assert step_avx(mut cpu, ins_sr) == .Handled
+            s_cdgh = s_abef
+            s_abef = read_ymm(cpu, 1u8)
+            r5 += 2u64
+        }
+        assert (s_abef.w3 + iv5[0]) == 0xDDAF_35A1_9361_7ABAu64
+        assert (s_abef.w2 + iv5[1]) == 0xCC41_7349_AE20_4131u64
+        assert (s_cdgh.w3 + iv5[2]) == 0x12E6_FA4E_89A9_7EA2u64
+        assert (s_cdgh.w2 + iv5[3]) == 0x0A9E_EEE6_4B55_D39Au64
+        assert (s_abef.w1 + iv5[4]) == 0x2192_992A_274F_C1A8u64
+        assert (s_abef.w0 + iv5[5]) == 0x36BA_3C23_A3FE_EBBDu64
+        assert (s_cdgh.w1 + iv5[6]) == 0x454D_4423_643C_E80Eu64
+        assert (s_cdgh.w0 + iv5[7]) == 0x2A9A_C94F_A54C_A49Fu64
+    }
+}

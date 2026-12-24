@@ -1,6 +1,6 @@
 /// Opt-in, strictly data-only loop-kernel optimizer stacked on `FastBlockCache`.
 ///
-/// Recognizes 12 exact single-entry, self-looping `FastOp` basic-block kernels
+/// Recognizes 34 exact single-entry, self-looping `FastOp` basic-block kernels
 /// (zero `K_GENERIC`, zero interior host hooks, `count <= 24`) and stores each
 /// compiled 64-byte `LoopPlan` in a bounded 4,096-entry (256 KiB) plan table with
 /// second-chance clock eviction and strict epoch synchronization against
@@ -37,7 +37,7 @@ pub const LOOP_PLAN_SIZE_BYTES: u64 = 64u64
 pub const LOOP_MAX_BLK_INSNS: u8 = 24u8
 
 /// Total number of recognized active loop kernels (excluding `LoopKind.None`).
-pub const LOOP_KERNEL_COUNT: u8 = 12u8
+pub const LOOP_KERNEL_COUNT: u8 = 34u8
 
 priv const LOOP_PLAN_NONE: u16 = 0xFFFFu16
 priv const LOOP_PLAN_UNOPT: u16 = 0xFFFEu16
@@ -60,6 +60,28 @@ priv const LK_LINKED_LIST_CHASE: u8 = 9u8
 priv const LK_HASH_BYTES: u8 = 10u8
 priv const LK_FLOAT_SUM: u8 = 11u8
 priv const LK_DOT_PRODUCT: u8 = 12u8
+priv const LK_COPY_REVERSE: u8 = 13u8
+priv const LK_MEM_CMP_LOOP: u8 = 14u8
+priv const LK_BOUNDED_SCAN: u8 = 15u8
+priv const LK_COUNT_EQ: u8 = 16u8
+priv const LK_POPCNT_BUF: u8 = 17u8
+priv const LK_BITSCAN_BUF: u8 = 18u8
+priv const LK_DOT_INT: u8 = 19u8
+priv const LK_INPLACE_MEM_ALU: u8 = 20u8
+priv const LK_BIT_REDUCE_MEM: u8 = 21u8
+priv const LK_BINARY_MEM_OP: u8 = 22u8
+priv const LK_UNARY_MEM_OP: u8 = 23u8
+priv const LK_SHIFT_MEM: u8 = 24u8
+priv const LK_WIDEN_COPY: u8 = 25u8
+priv const LK_NARROW_COPY: u8 = 26u8
+priv const LK_STRIDED_SUM: u8 = 27u8
+priv const LK_FILL_IOTA: u8 = 28u8
+priv const LK_LINEAR_RECURRENCE: u8 = 29u8
+priv const LK_SCALE_FLOAT: u8 = 30u8
+priv const LK_ADD_FLOAT: u8 = 31u8
+priv const LK_SAXPY_FLOAT: u8 = 32u8
+priv const LK_ASCII_CASE: u8 = 33u8
+priv const LK_VEC_FILL_COPY: u8 = 34u8
 
 // `LoopPlan.scale` bit layout.
 priv const SC_MASK0: u8 = 3u8
@@ -101,6 +123,28 @@ pub enum LoopKind {
     HashBytes
     FloatSum
     DotProduct
+    CopyReverse
+    MemCmpLoop
+    BoundedScan
+    CountEq
+    PopcntBuf
+    BitscanBuf
+    DotInt
+    InplaceMemAlu
+    BitReduceMem
+    BinaryMemOp
+    UnaryMemOp
+    ShiftMem
+    WidenCopy
+    NarrowCopy
+    StridedSum
+    FillIota
+    LinearRecurrence
+    ScaleFloat
+    AddFloat
+    SaxpyFloat
+    AsciiCase
+    VecFillCopy
 }
 
 /// Convert a compact `u8` tag into `LoopKind`.
@@ -118,6 +162,28 @@ pub fn LoopKind.from_u8(tag: u8) -> LoopKind {
         LK_HASH_BYTES => .HashBytes
         LK_FLOAT_SUM => .FloatSum
         LK_DOT_PRODUCT => .DotProduct
+        LK_COPY_REVERSE => .CopyReverse
+        LK_MEM_CMP_LOOP => .MemCmpLoop
+        LK_BOUNDED_SCAN => .BoundedScan
+        LK_COUNT_EQ => .CountEq
+        LK_POPCNT_BUF => .PopcntBuf
+        LK_BITSCAN_BUF => .BitscanBuf
+        LK_DOT_INT => .DotInt
+        LK_INPLACE_MEM_ALU => .InplaceMemAlu
+        LK_BIT_REDUCE_MEM => .BitReduceMem
+        LK_BINARY_MEM_OP => .BinaryMemOp
+        LK_UNARY_MEM_OP => .UnaryMemOp
+        LK_SHIFT_MEM => .ShiftMem
+        LK_WIDEN_COPY => .WidenCopy
+        LK_NARROW_COPY => .NarrowCopy
+        LK_STRIDED_SUM => .StridedSum
+        LK_FILL_IOTA => .FillIota
+        LK_LINEAR_RECURRENCE => .LinearRecurrence
+        LK_SCALE_FLOAT => .ScaleFloat
+        LK_ADD_FLOAT => .AddFloat
+        LK_SAXPY_FLOAT => .SaxpyFloat
+        LK_ASCII_CASE => .AsciiCase
+        LK_VEC_FILL_COPY => .VecFillCopy
         _ => .None
     }
 }
@@ -138,6 +204,28 @@ pub fn LoopKind.to_u8(kind: LoopKind) -> u8 {
         .HashBytes => LK_HASH_BYTES
         .FloatSum => LK_FLOAT_SUM
         .DotProduct => LK_DOT_PRODUCT
+        .CopyReverse => LK_COPY_REVERSE
+        .MemCmpLoop => LK_MEM_CMP_LOOP
+        .BoundedScan => LK_BOUNDED_SCAN
+        .CountEq => LK_COUNT_EQ
+        .PopcntBuf => LK_POPCNT_BUF
+        .BitscanBuf => LK_BITSCAN_BUF
+        .DotInt => LK_DOT_INT
+        .InplaceMemAlu => LK_INPLACE_MEM_ALU
+        .BitReduceMem => LK_BIT_REDUCE_MEM
+        .BinaryMemOp => LK_BINARY_MEM_OP
+        .UnaryMemOp => LK_UNARY_MEM_OP
+        .ShiftMem => LK_SHIFT_MEM
+        .WidenCopy => LK_WIDEN_COPY
+        .NarrowCopy => LK_NARROW_COPY
+        .StridedSum => LK_STRIDED_SUM
+        .FillIota => LK_FILL_IOTA
+        .LinearRecurrence => LK_LINEAR_RECURRENCE
+        .ScaleFloat => LK_SCALE_FLOAT
+        .AddFloat => LK_ADD_FLOAT
+        .SaxpyFloat => LK_SAXPY_FLOAT
+        .AsciiCase => LK_ASCII_CASE
+        .VecFillCopy => LK_VEC_FILL_COPY
     }
 }
 
@@ -471,7 +559,7 @@ priv fn is_fused_kind(k: u8) -> bool {
 }
 
 priv fn is_ctrl_kind(k: u8) -> bool {
-    k >= K_JCC && k <= K_RET_IMM
+    (k >= K_JCC && k <= K_RET_IMM) || k == K_LOOP
 }
 
 priv fn op_modifies_flags(op: FastOp) -> bool {
@@ -482,11 +570,20 @@ priv fn op_modifies_flags(op: FastOp) -> bool {
     if k == K_UCOMISS || k == K_UCOMISD || is_fused_kind(k) {
         return true
     }
+    if (k >= K_BSF_RR && k <= K_IDIV) || (k >= K_AND_RM && k <= K_FLAG_OP)
+        || k == K_VTEST || k == K_STRING
+    {
+        return true
+    }
+    if k == K_BMI_R {
+        let bk = op.sub & 0x0Fu8
+        return bk <= BMI_BZHI
+    }
     false
 }
 
 /// Return the single GPR modified by `op`, or `FAST_REG_NONE` if none.
-/// Returns `0xFE` when an op modifies `RSP` implicitly or is disallowed in matching.
+/// Returns `0xFE` when an op modifies multiple/implicit GPRs or is disallowed in matching.
 priv fn op_written_gpr(op: FastOp) -> u8 {
     match op.kind {
         K_MOV_RR | K_MOV_RI | K_MOV_RM | K_MOVZX_RR | K_MOVZX_RM
@@ -496,8 +593,18 @@ priv fn op_written_gpr(op: FastOp) -> u8 {
         | K_AND_RR | K_AND_RI | K_OR_RR | K_OR_RI | K_XOR_RR | K_XOR_RI
         | K_INC_R | K_DEC_R | K_NEG_R | K_NOT_R
         | K_SHL_RI | K_SHL_RC | K_SHR_RI | K_SHR_RC | K_SAR_RI | K_SAR_RC
-        | K_IMUL_RR | K_IMUL_RRI | K_CMOV_RR | K_CMOV_RM | K_SETCC_R => op.dst
-        K_PUSH_R | K_PUSH_I | K_POP_R | K_CALL_REL | K_CALL_IND | K_RET | K_RET_IMM => 0xFEu8
+        | K_IMUL_RR | K_IMUL_RRI | K_CMOV_RR | K_CMOV_RM | K_SETCC_R
+        | K_BSF_RR | K_BSF_RM | K_BSR_RR | K_BSR_RM
+        | K_TZCNT_RR | K_TZCNT_RM | K_LZCNT_RR | K_LZCNT_RM
+        | K_POPCNT_RR | K_POPCNT_RM | K_BIT_RR | K_BIT_RI
+        | K_ROL_RI | K_ROL_RC | K_ROR_RI | K_ROR_RC | K_SHLD_R | K_SHRD_R
+        | K_BSWAP_R | K_MOVBE_RM | K_AND_RM | K_OR_RM | K_XOR_RM
+        | K_MOVD_GX | K_CVTF2I | K_MOVMSK | K_PEXTR => op.dst
+        K_BMI_R => if (op.sub & 0x0Fu8) == BMI_MULX { 0xFEu8 } else { op.dst }
+        K_PUSH_R | K_PUSH_I | K_POP_R | K_PUSH_M | K_POP_M
+        | K_CALL_REL | K_CALL_IND | K_RET | K_RET_IMM
+        | K_XCHG_RR | K_MUL1 | K_IMUL1 | K_DIV | K_IDIV
+        | K_LEAVE | K_FLAG_OP | K_SEXT_ACC | K_STRING => 0xFEu8
         _ => FAST_REG_NONE
     }
 }
@@ -926,14 +1033,17 @@ priv fn match_counted_plan(
     lops: [FastOp; 24],
     n: u64,
 ) -> Option<LoopPlan> {
-    if n < 2u64 || n > 10u64 {
+    if n < 2u64 || n > 12u64 {
         return .None
     }
     let term = lops[n - 1u64]
     let cmp_pos = n - 1u64
     let is_flag_only = false
+    let is_kloop = false
     let cmp_op = term
-    if term.kind == K_JCC {
+    if term.kind == K_LOOP && term.sub == 0u8 {
+        is_kloop = true
+    } else if term.kind == K_JCC {
         // Either unfused `cmp/test` + `jcc` or flag-only `dec/inc/sub/add` + `jcc`.
         let prev = lops[n - 2u64]
         if prev.kind == K_CMP_RR || prev.kind == K_CMP_RI || prev.kind == K_TEST_RR {
@@ -974,7 +1084,7 @@ priv fn match_counted_plan(
             }
         }
     }
-    if nsteps == 0u64 {
+    if nsteps == 0u64 && !is_kloop {
         return .None
     }
 
@@ -992,7 +1102,20 @@ priv fn match_counted_plan(
         sub_exit: false
     }
     let cnt_si: u64 = 0xFFu64
-    if is_flag_only {
+    if is_kloop {
+        if wcount[x86_cpu.GPR_RCX] != 0u8 {
+            return .None
+        }
+        // `loop` itself decrements `RCX`/`ECX`, so mark it modified to prevent
+        // downstream matchers from treating `RCX` as a loop-invariant operand.
+        wcount[x86_cpu.GPR_RCX] = 1u8
+        tail.r_cnt = x86_cpu.GPR_RCX.to_u8()
+        tail.cnt_w = if (term.flags & FAST_FLAG_ADDR32) != 0u16 { FAST_W32 } else { FAST_W64 }
+        tail.step = -1i32
+        tail.step_pos = (n - 1u64).to_u8()
+        tail.bound_imm = 0u64
+        tail.cc = 5u8
+    } else if is_flag_only {
         // Find the last flag-modifying instruction before `K_JCC`; it must be a counter step.
         let last_fw: u64 = 0xFFu64
         let k = cmp_pos
@@ -1582,7 +1705,7 @@ priv fn match_counted_plan(
         }
     }
 
-    .None
+    match_counted_ext(blk, gen, lops, tail, tail_pf, osteps, nosteps, bops, bpos, nb, wcount)
 }
 
 priv fn finish_two_mem(
@@ -1685,7 +1808,8 @@ priv fn compile_loop_plan(bc: FastBlockCache, blk: BlkEntry) -> LoopPlan {
         return LoopPlan.empty()
     }
     let last = lops[n - 1u64]
-    if !(last.kind == K_JCC || is_fused_kind(last.kind)) || last.aux != blk.rip {
+    let ok_term = last.kind == K_JCC || is_fused_kind(last.kind) || (last.kind == K_LOOP && last.sub <= 2u8)
+    if !ok_term || last.aux != blk.rip {
         return LoopPlan.empty()
     }
     let gen = bc.gen
@@ -1693,6 +1817,9 @@ priv fn compile_loop_plan(bc: FastBlockCache, blk: BlkEntry) -> LoopPlan {
         return p
     }
     if try_match_scan_eq_ne(blk, gen, lops, n) is .Some(p) {
+        return p
+    }
+    if try_match_memcmp_and_bounded(blk, gen, lops, n) is .Some(p) {
         return p
     }
     if match_counted_plan(blk, gen, lops, n) is .Some(p) {
@@ -2095,7 +2222,11 @@ priv fn exec_loop_plan(
         return (done, false)
     }
 
-    // All remaining 10 kernels are counted bottom-tested loops.
+    if p.kind == LK_MEM_CMP_LOOP || p.kind == LK_BOUNDED_SCAN {
+        return exec_memcmp_or_bounded(p, mut cpu, max_run, tso, gs_base)
+    }
+
+    // All remaining counted kernels are bottom-tested loops.
     let .Some(trips) = compute_counted_trips(p, cpu) else {
         return (0u64, false)
     }
@@ -2527,7 +2658,7 @@ priv fn exec_loop_plan(
             }
             (done, false)
         }
-        _ => (0u64, true)
+        _ => exec_counted_ext(p, mut cpu, run, wc, cw, elem, tso, gs_base)
     }
 }
 
@@ -2573,4 +2704,2044 @@ priv fn try_exec_fast_loop(
     bc.plans_compiled += 1u64
     let max_iters = rem_budget / blk.count.to_u64()
     exec_loop_plan(plan, mut cpu, max_iters, tso, gs_base)
+}
+
+// ---------------------------------------------------------------------------
+// Extended loop-kernel helpers, matchers, and executors (kernels 13..=34)
+// ---------------------------------------------------------------------------
+
+priv fn no_flag_write_between(lops: [FastOp; 24], lo_excl: u64, hi_excl: u64) -> bool {
+    let k = lo_excl + 1u64
+    while k < hi_excl {
+        if op_modifies_flags(lops[k]) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn same_mem_op(a: FastOp, b: FastOp) -> bool {
+    let m = FAST_FLAG_SCALE_MASK | FAST_FLAG_GS_SEG | FAST_FLAG_ADDR32 | FAST_FLAG_RIP_REL
+    a.src == b.src && a.idx == b.idx && a.disp_or_imm == b.disp_or_imm && (a.flags & m) == (b.flags & m)
+}
+
+priv fn pack_one_scale(bm: BoundMem) -> u8 {
+    (bm.sc & SC_MASK0) | (if bm.gs { SC_GS0 } else { 0u8 }) | (if bm.indexed { SC_IDX0 } else { 0u8 })
+}
+
+priv fn pack_one_pf(tail_pf: u8, bm: BoundMem) -> u8 {
+    tail_pf | (if bm.pre_step { PF_PRE_STEP0 } else { 0u8 }) | (if bm.sep_step_idx != 0xFFu8 { PF_STEP_PTR0 } else { 0u8 })
+}
+
+priv fn finish_one_mem(
+    blk: BlkEntry,
+    gen: u32,
+    kind: u8,
+    wc: u8,
+    sub: u8,
+    r_acc: u8,
+    r_tmp: u8,
+    tail: CountedTail,
+    tail_pf: u8,
+    bm: BoundMem,
+) -> LoopPlan {
+    let p = base_plan(blk, gen, kind)
+    p.wcc = make_wcc(wc, tail.cnt_w, tail.cc)
+    p.sub = sub
+    p.r_acc = r_acc
+    p.r_tmp = r_tmp
+    p.r_cnt = tail.r_cnt
+    p.r_lim = tail.r_lim
+    p.r_ptr0 = bm.ptr_reg
+    p.disp0 = bm.disp
+    p.step0 = tail.step
+    p.imm0 = tail.bound_imm
+    p.scale = pack_one_scale(bm)
+    p.pflags = pack_one_pf(tail_pf, bm)
+    p
+}
+
+priv fn bind_rev_mem(
+    op: FastOp,
+    op_pos: u8,
+    elem: u64,
+    r_cnt: u8,
+    cnt_w: u8,
+    cnt_step: i32,
+    cnt_pos: u8,
+    steps: [StepInfo; 4],
+    nsteps: u64,
+) -> Option<BoundMem> {
+    if (op.flags & FAST_FLAG_ADDR32) != 0u16 {
+        return .None
+    }
+    let gs = (op.flags & FAST_FLAG_GS_SEG) != 0u16
+    let sc = ((op.flags & FAST_FLAG_SCALE_MASK) >> FAST_FLAG_SCALE_SHIFT).to_u8()
+    let neg_elem = 0i64 - elem.cast_signed()
+    if op.idx != FAST_REG_NONE {
+        if op.idx != r_cnt || op.src == r_cnt || (cnt_w != FAST_W64 && cnt_w != FAST_W32) || cnt_step >= 0i32 {
+            return .None
+        }
+        let u = (0i64 - cnt_step.to_i64()).cast_unsigned()
+        if (u << sc.to_u64()) != elem {
+            return .None
+        }
+        if op.src != FAST_REG_NONE && find_step_for_reg(steps, nsteps, op.src) != 0xFFu8 {
+            return .None
+        }
+        return .Some(BoundMem {
+            ptr_reg: op.src
+            disp: op.disp_or_imm
+            sc
+            gs
+            indexed: true
+            pre_step: cnt_pos < op_pos
+            sep_step_idx: 0xFFu8
+        })
+    }
+    if op.src == FAST_REG_NONE || (op.flags & FAST_FLAG_RIP_REL) != 0u16 {
+        return .None
+    }
+    if op.src == r_cnt {
+        if cnt_w != FAST_W64 || cnt_step.to_i64() != neg_elem {
+            return .None
+        }
+        return .Some(BoundMem {
+            ptr_reg: op.src
+            disp: op.disp_or_imm
+            sc: 0u8
+            gs
+            indexed: false
+            pre_step: cnt_pos < op_pos
+            sep_step_idx: 0xFFu8
+        })
+    }
+    let si = find_step_for_reg(steps, nsteps, op.src)
+    if si == 0xFFu8 {
+        return .None
+    }
+    let st = steps[si.to_u64()]
+    if st.wc != FAST_W64 || st.step.to_i64() != neg_elem {
+        return .None
+    }
+    .Some(BoundMem {
+        ptr_reg: op.src
+        disp: op.disp_or_imm
+        sc: 0u8
+        gs
+        indexed: false
+        pre_step: st.pos < op_pos
+        sep_step_idx: si
+    })
+}
+
+@overflow(wrap)
+priv fn resolve_stream_addr_rev(
+    cpu: x86_cpu.Cpu,
+    ptr_reg: u8,
+    disp: u64,
+    sc: u8,
+    gs: bool,
+    indexed: bool,
+    pre_step: bool,
+    elem: u64,
+    r_cnt: u8,
+    cnt_w: u8,
+    cnt_step: i32,
+    gs_base: u64,
+    mut max_iters: u64,
+) -> Option<u64> {
+    let base: u64 = 0u64
+    if indexed {
+        if cnt_w == FAST_W32 && (cpu.gpr[r_cnt.to_u64()] >> 32u64) != 0u64 {
+            return .None
+        }
+        let v0 = fast_rget(cpu, r_cnt, cnt_w)
+        let u = (0i64 - cnt_step.to_i64()).cast_unsigned()
+        if u == 0u64 { return .None }
+        let i0 = v0
+        if pre_step {
+            if u > v0 { return .None }
+            i0 = v0 - u
+        }
+        let max_nw = i0 / u
+        if max_iters > max_nw { max_iters = max_nw }
+        if ptr_reg != FAST_REG_NONE { base = cpu.gpr[ptr_reg.to_u64()] }
+        base += i0 << sc.to_u64()
+    } else {
+        let pv = cpu.gpr[ptr_reg.to_u64()]
+        if pre_step {
+            if elem > pv { return .None }
+            base = pv - elem
+        } else {
+            base = pv
+        }
+        let max_nw = base / elem
+        if max_iters > max_nw { max_iters = max_nw }
+    }
+    let ea = base + disp + (if gs { gs_base } else { 0u64 })
+    if ea < LOOP_PAGE_BYTES || ea >= LOOP_HIGH_GUARD {
+        return .None
+    }
+    .Some(ea)
+}
+
+priv fn page_chunk_elems_rev(addr: u64, rem: u64, elem: u64, max_bytes: u64) -> u64 {
+    if addr < LOOP_PAGE_BYTES || addr >= LOOP_HIGH_GUARD || rem == 0u64 {
+        return 0u64
+    }
+    let off = addr & LOOP_PAGE_MASK
+    if off + elem > LOOP_PAGE_BYTES {
+        return 0u64
+    }
+    let avail = (off / elem) + 1u64
+    let cap = max_bytes / elem
+    loop_min_u64(rem, loop_min_u64(avail, cap))
+}
+
+@overflow(wrap)
+priv fn loop_eval_pred(v: u64, target: u64, bits: u32, cc: u8, is_test: bool) -> bool {
+    let mask = x86_interp.width_mask(bits)
+    let sign = x86_interp.width_sign_bit(bits)
+    let uv = v & mask
+    let ut = target & mask
+    let res: u64 = 0u64
+    let cf = false
+    let of = false
+    if is_test {
+        res = uv & ut
+    } else {
+        res = (uv - ut) & mask
+        cf = uv < ut
+        of = ((uv ^ ut) & (uv ^ res) & sign) != 0u64
+    }
+    let zf = res == 0u64
+    let sf = (res & sign) != 0u64
+    let pf = ((res & 0xFFu64).to_u8().popcount() & 1u8) == 0u8
+    match cc & 0x0Fu8 {
+        0u8 => of
+        1u8 => !of
+        2u8 => cf
+        3u8 => !cf
+        4u8 => zf
+        5u8 => !zf
+        6u8 => cf || zf
+        7u8 => !cf && !zf
+        8u8 => sf
+        9u8 => !sf
+        10u8 => pf
+        11u8 => !pf
+        12u8 => sf != of
+        13u8 => sf == of
+        14u8 => zf || (sf != of)
+        _ => !zf && (sf == of)
+    }
+}
+
+priv fn match_stream_step_ptr(op: FastOp, pos: u8, elem: u64, steps: [StepInfo; 4], nsteps: u64) -> Option<BoundMem> {
+    bind_contig_mem(op, pos, elem, FAST_REG_NONE, FAST_W64, 0i32, 0xFFu8, steps, nsteps)
+}
+
+/// 14. `MemCmpLoop` & 15. `BoundedScan` (`loope`/`loopne` or two-buffer `je`).
+priv fn try_match_memcmp_and_bounded(
+    blk: BlkEntry,
+    gen: u32,
+    lops: [FastOp; 24],
+    n: u64,
+) -> Option<LoopPlan> {
+    if n < 3u64 || n > 10u64 {
+        return .None
+    }
+    let term = lops[n - 1u64]
+    let is_bounded = false
+    let want_eq = true
+    let rcx_w = FAST_W64
+    let cmp_pos: u64 = 0xFFu64
+    if term.kind == K_LOOP && (term.sub == 1u8 || term.sub == 2u8) {
+        is_bounded = true
+        want_eq = term.sub == 1u8
+        rcx_w = if (term.flags & FAST_FLAG_ADDR32) != 0u16 { FAST_W32 } else { FAST_W64 }
+        let k = n - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            if op_modifies_flags(lops[k]) {
+                cmp_pos = k
+                break
+            }
+        }
+    } else if term.kind == K_JCC && term.cc() == 4u8 {
+        let k = n - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            if op_modifies_flags(lops[k]) {
+                cmp_pos = k
+                break
+            }
+        }
+    } else if (term.kind == K_CMPJ_RR || term.kind == K_CMPJ_RM) && term.cc() == 4u8 {
+        cmp_pos = n - 1u64
+    } else {
+        return .None
+    }
+    if cmp_pos == 0xFFu64 {
+        return .None
+    }
+    let cmp_op = lops[cmp_pos]
+    let ck = cmp_op.kind
+    if ck != K_CMP_RR && ck != K_CMP_RI && ck != K_CMP_RM && ck != K_TEST_RR && ck != K_TEST_RI
+        && ck != K_CMPJ_RR && ck != K_CMPJ_RM
+    {
+        return .None
+    }
+
+    let rcx_reg = x86_cpu.GPR_RCX.to_u8()
+    let steps: [StepInfo; 4] = [StepInfo { reg: FAST_REG_NONE, wc: 0u8, skind: 0u8, pos: 0u8, step: 0i32 }; 4]
+    let nsteps: u64 = 0u64
+    let loads: [u64; 2] = [0xFFu64; 2]
+    let nloads: u64 = 0u64
+    let written_mask: u16 = 0u16
+    for i in 0u64..(n - 1u64) {
+        if i == cmp_pos { continue }
+        let op = lops[i]
+        let wg = op_written_gpr(op)
+        if wg == 0xFEu8 || (is_bounded && wg == rcx_reg) {
+            return .None
+        }
+        if wg != FAST_REG_NONE {
+            let bit = 1u16 << wg.to_u16()
+            if (written_mask & bit) != 0u16 { return .None }
+            written_mask |= bit
+        }
+        if (op.kind == K_MOV_RM || op.kind == K_MOVZX_RM) && nloads < 2u64 {
+            loads[nloads] = i
+            nloads += 1u64
+        } else if nsteps < 2u64 && match_step_op(op, i.to_u8()) is .Some(st) {
+            steps[nsteps] = st
+            nsteps += 1u64
+        } else {
+            return .None
+        }
+    }
+
+    // 14. MemCmpLoop (two memory streams compared for equality/inequality).
+    let is_mc_1 = nloads == 1u64 && (ck == K_CMP_RM || ck == K_CMPJ_RM)
+        && lops[loads[0u64]].kind == K_MOV_RM && lops[loads[0u64]].sub == cmp_op.sub
+        && lops[loads[0u64]].dst == cmp_op.dst && loads[0u64] < cmp_pos
+    let is_mc_2 = nloads == 2u64 && (ck == K_CMP_RR || ck == K_CMPJ_RR)
+        && lops[loads[0u64]].kind == K_MOV_RM && lops[loads[1u64]].kind == K_MOV_RM
+        && lops[loads[0u64]].sub == cmp_op.sub && lops[loads[1u64]].sub == cmp_op.sub
+        && lops[loads[0u64]].dst != lops[loads[1u64]].dst
+        && loads[0u64] < cmp_pos && loads[1u64] < cmp_pos
+        && ((cmp_op.dst == lops[loads[0u64]].dst && cmp_op.src == lops[loads[1u64]].dst)
+            || (cmp_op.dst == lops[loads[1u64]].dst && cmp_op.src == lops[loads[0u64]].dst))
+    if (is_mc_1 || is_mc_2) && nsteps == 2u64 {
+        let m0 = lops[loads[0u64]]
+        let m0_pos = loads[0u64].to_u8()
+        let m1 = if is_mc_1 { cmp_op } else { lops[loads[1u64]] }
+        let m1_pos = if is_mc_1 { cmp_pos.to_u8() } else { loads[1u64].to_u8() }
+        let wc = cmp_op.sub
+        let elem = elem_bytes_of(wc)
+        let t0 = m0.dst
+        let t1 = if is_mc_2 { lops[loads[1u64]].dst } else { FAST_REG_NONE }
+        if match_stream_step_ptr(m0, m0_pos, elem, steps, nsteps) is .Some(bm0)
+            && match_stream_step_ptr(m1, m1_pos, elem, steps, nsteps) is .Some(bm1)
+        {
+            if bm0.sep_step_idx != 0xFFu8 && bm1.sep_step_idx != 0xFFu8 && bm0.sep_step_idx != bm1.sep_step_idx
+                && !reg_conflicts(t0, bm0.ptr_reg, bm1.ptr_reg, if is_bounded { rcx_reg } else { FAST_REG_NONE })
+                && !reg_conflicts(t1, bm0.ptr_reg, bm1.ptr_reg, if is_bounded { rcx_reg } else { FAST_REG_NONE })
+            {
+                let p = base_plan(blk, gen, LK_MEM_CMP_LOOP)
+                p.wcc = make_wcc(wc, rcx_w, if want_eq { 4u8 } else { 5u8 })
+                p.sub = (if want_eq { 0u8 } else { 1u8 }) | (if is_bounded { 2u8 } else { 0u8 })
+                p.r_cnt = if is_bounded { rcx_reg } else { FAST_REG_NONE }
+                p.step0 = -1i32
+                p.r_ptr0 = bm0.ptr_reg
+                p.r_ptr1 = bm1.ptr_reg
+                p.disp0 = bm0.disp
+                p.disp1 = bm1.disp
+                p.scale = (if bm0.gs { SC_GS0 } else { 0u8 }) | (if bm1.gs { SC_GS1 } else { 0u8 })
+                p.pflags = PF_STEP_PTR0 | PF_STEP_PTR1
+                    | (if bm0.pre_step { PF_PRE_STEP0 } else { 0u8 })
+                    | (if bm1.pre_step { PF_PRE_STEP1 } else { 0u8 })
+                return .Some(p)
+            }
+        }
+    }
+
+    // 15. BoundedScan (`strnlen`/`memchr`/`wmemchr` terminated by `loope`/`loopne`).
+    if !is_bounded || nsteps != 1u64 || nloads > 1u64 {
+        return .None
+    }
+    let mem_op = FastOp.empty()
+    let mem_pos: u8 = 0u8
+    let width: u8 = 0u8
+    let cmp_w: u8 = 0u8
+    let r_tmp = FAST_REG_NONE
+    let r_acc = FAST_REG_NONE
+    let target_imm: u64 = 0u64
+    let is_test = false
+    if ck == K_CMP_RM {
+        if nloads != 0u64 { return .None }
+        mem_op = cmp_op
+        mem_pos = cmp_pos.to_u8()
+        width = cmp_op.sub
+        cmp_w = cmp_op.sub
+        r_acc = cmp_op.dst
+    } else {
+        if nloads != 1u64 || loads[0u64] >= cmp_pos { return .None }
+        let ld = lops[loads[0u64]]
+        mem_op = ld
+        mem_pos = loads[0u64].to_u8()
+        r_tmp = ld.dst
+        let ld_dw = if ld.kind == K_MOVZX_RM { ld.sub & 3u8 } else { ld.sub }
+        width = if ld.kind == K_MOVZX_RM { (ld.sub >> 2u8) & 3u8 } else { ld.sub }
+        if ld.kind == K_MOV_RM && cmp_op.sub != width { return .None }
+        if ld.kind == K_MOVZX_RM && cmp_op.sub != width && cmp_op.sub != ld_dw { return .None }
+        cmp_w = cmp_op.sub
+        match ck {
+            K_CMP_RI => {
+                if cmp_op.dst != r_tmp { return .None }
+                target_imm = cmp_op.disp_or_imm
+            }
+            K_CMP_RR => {
+                if cmp_op.dst == r_tmp { r_acc = cmp_op.src }
+                else if cmp_op.src == r_tmp { r_acc = cmp_op.dst }
+                else { return .None }
+            }
+            K_TEST_RR => {
+                if cmp_op.dst != r_tmp || cmp_op.src != r_tmp { return .None }
+                target_imm = 0u64
+            }
+            K_TEST_RI => {
+                if cmp_op.dst != r_tmp { return .None }
+                target_imm = cmp_op.disp_or_imm
+                is_test = true
+            }
+            _ => return .None
+        }
+    }
+    if r_acc != FAST_REG_NONE && ((written_mask & (1u16 << r_acc.to_u16())) != 0u16 || r_acc == rcx_reg) {
+        return .None
+    }
+    let elem = elem_bytes_of(width)
+    let st = steps[0u64]
+    if bind_contig_mem(mem_op, mem_pos, elem, st.reg, st.wc, st.step, st.pos, steps, nsteps) is .Some(bm) {
+        if bm.sep_step_idx != 0xFFu8 || !fits_i16(st.step) { return .None }
+        if reg_conflicts(r_tmp, st.reg, bm.ptr_reg, rcx_reg) { return .None }
+        if reg_conflicts(r_acc, st.reg, bm.ptr_reg, rcx_reg) { return .None }
+        if bm.ptr_reg == rcx_reg { return .None }
+        let p = base_plan(blk, gen, LK_BOUNDED_SCAN)
+        p.wcc = make_wcc(width, rcx_w, if want_eq { 4u8 } else { 5u8 })
+        p.sub = (if is_test { 1u8 } else { 0u8 }) | ((cmp_w & 3u8) << 2u8) | ((st.wc & 3u8) << 4u8)
+        p.r_cnt = rcx_reg
+        p.r_lim = st.reg
+        p.step1 = st.step.to_i16()
+        p.r_ptr0 = bm.ptr_reg
+        p.r_acc = r_acc
+        p.r_tmp = r_tmp
+        p.disp0 = bm.disp
+        p.imm0 = target_imm
+        p.scale = pack_one_scale(bm)
+        p.pflags = if bm.pre_step { PF_PRE_STEP0 } else { 0u8 }
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn match_counted_ext(
+    blk: BlkEntry,
+    gen: u32,
+    lops: [FastOp; 24],
+    tail: CountedTail,
+    tail_pf: u8,
+    osteps: [StepInfo; 4],
+    nosteps: u64,
+    bops: [FastOp; 8],
+    bpos: [u8; 8],
+    nb: u64,
+    wcount: [u8; 16],
+) -> Option<LoopPlan> {
+    if nb == 0u64 {
+        return .None
+    }
+    let b0 = bops[0u64]
+
+    // 13. CopyReverse (`mov t, [src]; mov [dst], t` stepping backward by `-elem`).
+    if nb == 2u64 && nosteps <= 2u64
+        && b0.kind == K_MOV_RM && bops[1u64].kind == K_MOV_MR
+        && b0.sub == bops[1u64].sub && b0.dst == bops[1u64].dst
+    {
+        let elem = elem_bytes_of(b0.sub)
+        if !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_rev_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_rev_mem(bops[1u64], bpos[1u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            if finish_two_mem(blk, gen, LK_COPY_REVERSE, b0.sub, 0u8, b0.dst, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+
+    // 20. InplaceMemAlu (`add/sub [mem], reg`).
+    if nb == 1u64 && nosteps <= 1u64 && (b0.kind == K_ADD_MR || b0.kind == K_SUB_MR) {
+        let elem = elem_bytes_of(b0.sub)
+        if wcount[b0.dst.to_u64()] == 0u8
+            && bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm)
+        {
+            let used: u64 = if bm.sep_step_idx != 0xFFu8 { 1u64 } else { 0u64 }
+            if used == nosteps {
+                let sub: u8 = if b0.kind == K_ADD_MR { 0u8 } else { 1u8 }
+                return .Some(finish_one_mem(blk, gen, LK_INPLACE_MEM_ALU, b0.sub, sub, b0.dst, FAST_REG_NONE, tail, tail_pf, bm))
+            }
+        }
+    }
+
+    // 21. BitReduceMem (direct `and/or/xor acc, [mem]`).
+    if nb == 1u64 && nosteps <= 1u64 && (b0.kind == K_AND_RM || b0.kind == K_OR_RM || b0.kind == K_XOR_RM) {
+        let elem = elem_bytes_of(b0.sub)
+        if !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm)
+        {
+            let used: u64 = if bm.sep_step_idx != 0xFFu8 { 1u64 } else { 0u64 }
+            if used == nosteps && b0.dst != bm.ptr_reg {
+                let sub: u8 = match b0.kind {
+                    K_AND_RM => 0u8
+                    K_OR_RM => 1u8
+                    _ => 2u8
+                }
+                return .Some(finish_one_mem(blk, gen, LK_BIT_REDUCE_MEM, b0.sub, sub, b0.dst, FAST_REG_NONE, tail, tail_pf, bm))
+            }
+        }
+    }
+
+    // 28. FillIota (`mov [dst], r_val` where `r_val` is `r_cnt` or a stepped aux GPR).
+    if nb == 1u64 && nosteps <= 2u64 && b0.kind == K_MOV_MR && wcount[b0.dst.to_u64()] == 1u8 {
+        let elem = elem_bytes_of(b0.sub)
+        if bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm) {
+            let si_mem = bm.sep_step_idx
+            let used_mem: u64 = if si_mem != 0xFFu8 { 1u64 } else { 0u64 }
+            if b0.dst == tail.r_cnt && used_mem == nosteps {
+                let pre = tail.step_pos < bpos[0u64]
+                let sub = 1u8 | (if pre { 2u8 } else { 0u8 }) | ((tail.cnt_w & 3u8) << 2u8)
+                return .Some(finish_one_mem(blk, gen, LK_FILL_IOTA, b0.sub, sub, FAST_REG_NONE, FAST_REG_NONE, tail, tail_pf, bm))
+            }
+            let si_val = find_step_for_reg(osteps, nosteps, b0.dst)
+            if si_val != 0xFFu8 && si_val != si_mem && used_mem + 1u64 == nosteps {
+                let vst = osteps[si_val.to_u64()]
+                if !reg_conflicts(vst.reg, tail.r_cnt, tail.r_lim, bm.ptr_reg) {
+                    let pre = vst.pos < bpos[0u64]
+                    let sub = (if pre { 2u8 } else { 0u8 }) | ((vst.wc & 3u8) << 2u8)
+                    let p = finish_one_mem(blk, gen, LK_FILL_IOTA, b0.sub, sub, vst.reg, FAST_REG_NONE, tail, tail_pf, bm)
+                    p.imm1 = vst.step
+                    return .Some(p)
+                }
+            }
+        }
+    }
+
+    // 34. VecFillCopy (unaligned 128-bit `movups`/`movdqu` and 128/256-bit `vmov*` fill or copy).
+    let is_vec_mem_ok = (b0.kind == K_MOVUPS || b0.kind == K_MOVDQU)
+        || (b0.kind == K_VMOV && (b0.flags & FAST_FLAG_ALIGNED) == 0u16)
+    if is_vec_mem_ok && nb == 1u64 && nosteps <= 1u64 && b0.sub == FAST_SSE_MR {
+        let is_vex = b0.kind == K_VMOV && (b0.flags & FAST_FLAG_VEX) != 0u16
+        let is_256 = is_vex && (b0.flags & FAST_FLAG_V256) != 0u16
+        let elem: u64 = if is_256 { 32u64 } else { 16u64 }
+        if bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm) {
+            let used: u64 = if bm.sep_step_idx != 0xFFu8 { 1u64 } else { 0u64 }
+            if used == nosteps {
+                let sub = (if is_vex { 1u8 } else { 0u8 }) | (if is_256 { 2u8 } else { 0u8 })
+                return .Some(finish_one_mem(blk, gen, LK_VEC_FILL_COPY, FAST_W64, sub, b0.dst, FAST_REG_NONE, tail, tail_pf, bm))
+            }
+        }
+    }
+    if is_vec_mem_ok && nb == 2u64 && nosteps <= 2u64 && b0.sub == FAST_SSE_RM && bops[1u64].sub == FAST_SSE_MR {
+        let st = bops[1u64]
+        let st_ok = (st.kind == K_MOVUPS || st.kind == K_MOVDQU)
+            || (st.kind == K_VMOV && (st.flags & FAST_FLAG_ALIGNED) == 0u16)
+        let ld_vex = b0.kind == K_VMOV && (b0.flags & FAST_FLAG_VEX) != 0u16
+        let st_vex = st.kind == K_VMOV && (st.flags & FAST_FLAG_VEX) != 0u16
+        let ld_256 = ld_vex && (b0.flags & FAST_FLAG_V256) != 0u16
+        let st_256 = st_vex && (st.flags & FAST_FLAG_V256) != 0u16
+        if st_ok && ld_256 == st_256 && b0.dst == st.dst {
+            let elem: u64 = if ld_256 { 32u64 } else { 16u64 }
+            if bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+                && bind_contig_mem(st, bpos[1u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+            {
+                let sub = 4u8 | (if ld_vex || st_vex { 1u8 } else { 0u8 }) | (if ld_256 { 2u8 } else { 0u8 })
+                if finish_two_mem(blk, gen, LK_VEC_FILL_COPY, FAST_W64, sub, FAST_REG_NONE, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                    let plan = p
+                    plan.r_tmp = b0.dst
+                    return .Some(plan)
+                }
+            }
+        }
+    }
+
+    // 17. PopcntBuf & 18. BitscanBuf (`popcnt/tzcnt/lzcnt t, [mem]; add acc, t` or `mov + rr + add`).
+    if (nb == 2u64 || nb == 3u64) && nosteps <= 1u64 {
+        let bsk: u8 = 0u8
+        let mem_op = b0
+        let mem_pos = bpos[0u64]
+        let t_reg = FAST_REG_NONE
+        let t_reg2 = FAST_REG_NONE
+        let res_w: u8 = 0u8
+        let add_op = FastOp.empty()
+        let ok_bs = false
+        if nb == 2u64 && (b0.kind == K_POPCNT_RM || b0.kind == K_TZCNT_RM || b0.kind == K_LZCNT_RM)
+            && bops[1u64].kind == K_ADD_RR && bops[1u64].src == b0.dst && bops[1u64].dst != b0.dst
+        {
+            bsk = b0.kind
+            t_reg = b0.dst
+            res_w = b0.sub
+            add_op = bops[1u64]
+            ok_bs = true
+        } else if nb == 3u64 && b0.kind == K_MOV_RM
+            && (bops[1u64].kind == K_POPCNT_RR || bops[1u64].kind == K_TZCNT_RR || bops[1u64].kind == K_LZCNT_RR)
+            && bops[1u64].sub == b0.sub && bops[1u64].src == b0.dst
+            && bops[2u64].kind == K_ADD_RR && bops[2u64].src == bops[1u64].dst && bops[2u64].dst != bops[1u64].dst
+        {
+            bsk = bops[1u64].kind
+            t_reg = b0.dst
+            t_reg2 = bops[1u64].dst
+            res_w = b0.sub
+            add_op = bops[2u64]
+            ok_bs = true
+        }
+        let ok_w = ok_bs && res_w != FAST_W8 && (add_op.sub == res_w || (res_w == FAST_W32 && add_op.sub == FAST_W64))
+        if ok_w
+            && !reg_conflicts(t_reg, tail.r_cnt, tail.r_lim, add_op.dst)
+            && !reg_conflicts(t_reg2, tail.r_cnt, tail.r_lim, add_op.dst)
+            && !reg_conflicts(add_op.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(mem_op, mem_pos, elem_bytes_of(res_w), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm)
+        {
+            let used: u64 = if bm.sep_step_idx != 0xFFu8 { 1u64 } else { 0u64 }
+            if used == nosteps && t_reg != bm.ptr_reg && t_reg2 != bm.ptr_reg && add_op.dst != bm.ptr_reg {
+                let is_pop = bsk == K_POPCNT_RM || bsk == K_POPCNT_RR
+                let is_lz = bsk == K_LZCNT_RM || bsk == K_LZCNT_RR
+                let kind = if is_pop { LK_POPCNT_BUF } else { LK_BITSCAN_BUF }
+                let sub = (if is_lz { 1u8 } else { 0u8 }) | ((add_op.sub & 3u8) << 1u8)
+                return .Some(finish_one_mem(blk, gen, kind, res_w, sub, add_op.dst, t_reg, tail, tail_pf, bm))
+            }
+        }
+    }
+
+    // 23a. UnaryMemOp (`movbe t, [src]; mov [dst], t` or `mov t, [src]; movbe [dst], t`).
+    if nb == 2u64 && nosteps <= 2u64
+        && ((b0.kind == K_MOVBE_RM && bops[1u64].kind == K_MOV_MR) || (b0.kind == K_MOV_RM && bops[1u64].kind == K_MOVBE_MR))
+        && b0.sub == bops[1u64].sub && b0.dst == bops[1u64].dst && b0.sub != FAST_W8
+    {
+        let elem = elem_bytes_of(b0.sub)
+        if !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_contig_mem(bops[1u64], bpos[1u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            if finish_two_mem(blk, gen, LK_UNARY_MEM_OP, b0.sub, 3u8, b0.dst, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+
+    // 25. WidenCopy (`movzx/movsx t, [src]; mov [dst], t`, `src_elem < dst_elem`).
+    if nb == 2u64 && nosteps <= 2u64
+        && (b0.kind == K_MOVZX_RM || b0.kind == K_MOVSX_RM) && bops[1u64].kind == K_MOV_MR
+        && b0.dst == bops[1u64].dst
+    {
+        let swc = (b0.sub >> 2u8) & 3u8
+        let ldwc = b0.sub & 3u8
+        let dwc = bops[1u64].sub
+        let ok_w = swc < dwc && (dwc <= ldwc || (b0.kind == K_MOVZX_RM && ldwc == FAST_W32 && dwc == FAST_W64))
+        if ok_w && !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(b0, bpos[0u64], elem_bytes_of(swc), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_contig_mem(bops[1u64], bpos[1u64], elem_bytes_of(dwc), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            let sub = (dwc & 3u8) | (if b0.kind == K_MOVSX_RM { 4u8 } else { 0u8 })
+            if finish_two_mem(blk, gen, LK_WIDEN_COPY, swc, sub, b0.dst, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+
+    // 26. NarrowCopy (`mov t, [src]; mov [dst], t_lo`, `src_elem > dst_elem`).
+    if nb == 2u64 && nosteps <= 2u64
+        && b0.kind == K_MOV_RM && bops[1u64].kind == K_MOV_MR
+        && b0.dst == bops[1u64].dst && b0.sub > bops[1u64].sub
+    {
+        let swc = b0.sub
+        let dwc = bops[1u64].sub
+        if !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(b0, bpos[0u64], elem_bytes_of(swc), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_contig_mem(bops[1u64], bpos[1u64], elem_bytes_of(dwc), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            if finish_two_mem(blk, gen, LK_NARROW_COPY, swc, dwc & 3u8, b0.dst, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+
+    // 27. StridedSum (`add/sub/xor/or/and acc, [ptr+disp]` or `mov/movzx/movsx + alu` with constant stride `i16`).
+    if (nb == 1u64 || nb == 2u64) && nosteps <= 1u64 {
+        let aop: u8 = 0xFFu8
+        let mem_op = b0
+        let mem_pos = bpos[0u64]
+        let mem_w: u8 = 0u8
+        let acc_w: u8 = 0u8
+        let ext_m: u8 = 0u8
+        let r_acc = FAST_REG_NONE
+        let r_tmp = FAST_REG_NONE
+        if nb == 1u64 {
+            aop = match b0.kind {
+                K_ADD_RM => 0u8
+                K_SUB_RM => 1u8
+                K_XOR_RM => 2u8
+                K_OR_RM => 3u8
+                K_AND_RM => 4u8
+                _ => 0xFFu8
+            }
+            mem_w = b0.sub
+            acc_w = b0.sub
+            r_acc = b0.dst
+        } else if b0.kind == K_MOV_RM || b0.kind == K_MOVZX_RM || b0.kind == K_MOVSX_RM {
+            let alu = bops[1u64]
+            let ak: u8 = match alu.kind {
+                K_ADD_RR => 0u8
+                K_SUB_RR => 1u8
+                K_XOR_RR => 2u8
+                K_OR_RR => 3u8
+                K_AND_RR => 4u8
+                _ => 0xFFu8
+            }
+            if ak != 0xFFu8 && alu.src == b0.dst && alu.dst != b0.dst {
+                let ldw = if b0.kind == K_MOV_RM { b0.sub } else { b0.sub & 3u8 }
+                mem_w = if b0.kind == K_MOV_RM { b0.sub } else { (b0.sub >> 2u8) & 3u8 }
+                let ok_w = ldw == alu.sub || (ldw == FAST_W32 && alu.sub == FAST_W64 && b0.kind != K_MOVSX_RM)
+                if ok_w {
+                    aop = ak
+                    acc_w = alu.sub
+                    ext_m = if b0.kind == K_MOVSX_RM { 2u8 } else if b0.kind == K_MOVZX_RM { 1u8 } else { 0u8 }
+                    r_tmp = b0.dst
+                    r_acc = alu.dst
+                }
+            }
+        }
+        if aop != 0xFFu8 && mem_op.idx == FAST_REG_NONE && mem_op.src != FAST_REG_NONE
+            && (mem_op.flags & (FAST_FLAG_ADDR32 | FAST_FLAG_RIP_REL)) == 0u16
+            && !reg_conflicts(r_acc, tail.r_cnt, tail.r_lim, mem_op.src)
+            && !reg_conflicts(r_tmp, tail.r_cnt, tail.r_lim, mem_op.src)
+        {
+            let stride: i32 = 0i32
+            let pre = false
+            let sep = false
+            let ok_st = false
+            if mem_op.src == tail.r_cnt && nosteps == 0u64 && tail.cnt_w == FAST_W64 && fits_i16(tail.step) {
+                stride = tail.step
+                pre = tail.step_pos < mem_pos
+                ok_st = true
+            } else if nosteps == 1u64 && osteps[0u64].reg == mem_op.src && osteps[0u64].wc == FAST_W64 && fits_i16(osteps[0u64].step) {
+                stride = osteps[0u64].step
+                pre = osteps[0u64].pos < mem_pos
+                sep = true
+                ok_st = true
+            }
+            if ok_st && stride != 0i32 {
+                let p = base_plan(blk, gen, LK_STRIDED_SUM)
+                p.wcc = make_wcc(mem_w, tail.cnt_w, tail.cc)
+                p.sub = aop | ((acc_w & 3u8) << 3u8) | ((ext_m & 3u8) << 5u8)
+                p.r_acc = r_acc
+                p.r_tmp = r_tmp
+                p.r_cnt = tail.r_cnt
+                p.r_lim = tail.r_lim
+                p.r_ptr0 = mem_op.src
+                p.disp0 = mem_op.disp_or_imm
+                p.step0 = tail.step
+                p.step1 = stride.to_i16()
+                p.imm0 = tail.bound_imm
+                p.scale = if (mem_op.flags & FAST_FLAG_GS_SEG) != 0u16 { SC_GS0 } else { 0u8 }
+                p.pflags = tail_pf | (if pre { PF_PRE_STEP0 } else { 0u8 }) | (if sep { PF_STEP_PTR0 } else { 0u8 })
+                return .Some(p)
+            }
+        }
+    }
+
+    // 29. LinearRecurrence (`imul acc, k` optionally paired with `add/sub/xor acc, c`).
+    if (nb == 1u64 || nb == 2u64) && nosteps == 0u64 {
+        let mul_op = FastOp.empty()
+        let add_op = FastOp.empty()
+        let has_add = false
+        let add_first = false
+        let ok_lr = false
+        if nb == 1u64 && (b0.kind == K_IMUL_RR || b0.kind == K_IMUL_RRI) {
+            mul_op = b0
+            ok_lr = true
+        } else if nb == 2u64 {
+            let b1 = bops[1u64]
+            if (b0.kind == K_IMUL_RR || b0.kind == K_IMUL_RRI)
+                && (b1.kind == K_ADD_RR || b1.kind == K_ADD_RI || b1.kind == K_SUB_RR || b1.kind == K_SUB_RI || b1.kind == K_XOR_RR || b1.kind == K_XOR_RI)
+                && b0.dst == b1.dst && b0.sub == b1.sub
+            {
+                mul_op = b0
+                add_op = b1
+                has_add = true
+                ok_lr = true
+            } else if (b1.kind == K_IMUL_RR || b1.kind == K_IMUL_RRI)
+                && (b0.kind == K_ADD_RR || b0.kind == K_ADD_RI || b0.kind == K_SUB_RR || b0.kind == K_SUB_RI || b0.kind == K_XOR_RR || b0.kind == K_XOR_RI)
+                && b0.dst == b1.dst && b0.sub == b1.sub
+            {
+                mul_op = b1
+                add_op = b0
+                has_add = true
+                add_first = true
+                ok_lr = true
+            }
+        }
+        if ok_lr && !reg_conflicts(mul_op.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && (mul_op.kind == K_IMUL_RR || mul_op.src == mul_op.dst)
+        {
+            let rk = FAST_REG_NONE
+            let kv: u64 = 0u64
+            let ok_k = false
+            if mul_op.kind == K_IMUL_RR {
+                if wcount[mul_op.src.to_u64()] == 0u8 && mul_op.src != mul_op.dst {
+                    rk = mul_op.src
+                    ok_k = true
+                }
+            } else {
+                kv = mul_op.disp_or_imm
+                ok_k = true
+            }
+            let rc = FAST_REG_NONE
+            let cv: u64 = 0u64
+            let aop: u8 = 0u8
+            let ok_c = !has_add
+            if has_add {
+                aop = match add_op.kind {
+                    K_ADD_RR | K_ADD_RI => 1u8
+                    K_SUB_RR | K_SUB_RI => 2u8
+                    _ => 3u8
+                }
+                if add_op.kind == K_ADD_RR || add_op.kind == K_SUB_RR || add_op.kind == K_XOR_RR {
+                    if wcount[add_op.src.to_u64()] == 0u8 && add_op.src != mul_op.dst {
+                        rc = add_op.src
+                        ok_c = true
+                    }
+                } else {
+                    cv = add_op.disp_or_imm
+                    ok_c = true
+                }
+            }
+            if ok_k && ok_c {
+                let p = base_plan(blk, gen, LK_LINEAR_RECURRENCE)
+                p.wcc = make_wcc(mul_op.sub, tail.cnt_w, tail.cc)
+                p.sub = if !has_add { 0u8 } else if add_first { aop + 3u8 } else { aop }
+                p.r_acc = mul_op.dst
+                p.r_ptr0 = rk
+                p.r_ptr1 = rc
+                p.disp0 = cv
+                p.disp1 = kv
+                p.r_cnt = tail.r_cnt
+                p.r_lim = tail.r_lim
+                p.step0 = tail.step
+                p.imm0 = tail.bound_imm
+                p.pflags = tail_pf
+                return .Some(p)
+            }
+        }
+    }
+
+    // 23b. UnaryMemOp (`mov t, [src]; neg/not/bswap t; mov [dst], t`).
+    if nb == 3u64 && nosteps <= 2u64
+        && b0.kind == K_MOV_RM && bops[2u64].kind == K_MOV_MR
+        && b0.sub == bops[2u64].sub && b0.dst == bops[2u64].dst
+        && bops[1u64].dst == b0.dst && bops[1u64].sub == b0.sub
+    {
+        let uop: u8 = match bops[1u64].kind {
+            K_NEG_R => 0u8
+            K_NOT_R => 1u8
+            K_BSWAP_R => if b0.sub == FAST_W32 || b0.sub == FAST_W64 { 2u8 } else { 0xFFu8 }
+            _ => 0xFFu8
+        }
+        if uop != 0xFFu8 && !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(b0, bpos[0u64], elem_bytes_of(b0.sub), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_contig_mem(bops[2u64], bpos[2u64], elem_bytes_of(b0.sub), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            if finish_two_mem(blk, gen, LK_UNARY_MEM_OP, b0.sub, uop, b0.dst, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+
+    // 24. ShiftMem (`mov t, [src]; shl/shr/sar/rol/ror t, imm; mov [dst], t`).
+    if nb == 3u64 && nosteps <= 2u64
+        && b0.kind == K_MOV_RM && bops[2u64].kind == K_MOV_MR
+        && b0.sub == bops[2u64].sub && b0.dst == bops[2u64].dst
+        && bops[1u64].dst == b0.dst && bops[1u64].sub == b0.sub
+    {
+        let sop: u8 = match bops[1u64].kind {
+            K_SHL_RI => 0u8
+            K_SHR_RI => 1u8
+            K_SAR_RI => 2u8
+            K_ROL_RI => 3u8
+            K_ROR_RI => 4u8
+            _ => 0xFFu8
+        }
+        if sop != 0xFFu8 && !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(b0, bpos[0u64], elem_bytes_of(b0.sub), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_contig_mem(bops[2u64], bpos[2u64], elem_bytes_of(b0.sub), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            let cnt = (bops[1u64].disp_or_imm & 63u64).to_i32()
+            if finish_two_mem(blk, gen, LK_SHIFT_MEM, b0.sub, sop, b0.dst, FAST_REG_NONE, cnt, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+
+    // 22. BinaryMemOp (`a[i] op= b[i]` via `mov t, [a]; op t, [b]; mov [a], t` or `mov u, [b]; op t, u`).
+    if (nb == 3u64 || nb == 4u64) && nosteps <= 2u64 && b0.kind == K_MOV_RM {
+        let st = bops[nb - 1u64]
+        if st.kind == K_MOV_MR && st.sub == b0.sub && st.dst == b0.dst && same_mem_op(b0, st) {
+            let bop: u8 = 0xFFu8
+            let mb = FastOp.empty()
+            let mb_pos: u8 = 0u8
+            let u_reg = FAST_REG_NONE
+            if nb == 3u64 {
+                let mid = bops[1u64]
+                if mid.dst == b0.dst && mid.sub == b0.sub {
+                    bop = match mid.kind {
+                        K_XOR_RM => 0u8
+                        K_ADD_RM => 1u8
+                        K_SUB_RM => 2u8
+                        K_OR_RM => 3u8
+                        K_AND_RM => 4u8
+                        _ => 0xFFu8
+                    }
+                    mb = mid
+                    mb_pos = bpos[1u64]
+                }
+            } else if bops[1u64].kind == K_MOV_RM && bops[1u64].sub == b0.sub && bops[1u64].dst != b0.dst {
+                let alu = bops[2u64]
+                if alu.dst == b0.dst && alu.src == bops[1u64].dst && alu.sub == b0.sub {
+                    bop = match alu.kind {
+                        K_XOR_RR => 0u8
+                        K_ADD_RR => 1u8
+                        K_SUB_RR => 2u8
+                        K_OR_RR => 3u8
+                        K_AND_RR => 4u8
+                        _ => 0xFFu8
+                    }
+                    mb = bops[1u64]
+                    mb_pos = bpos[1u64]
+                    u_reg = mb.dst
+                }
+            }
+            if bop != 0xFFu8
+                && !reg_conflicts(b0.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+                && !reg_conflicts(u_reg, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+                && bind_contig_mem(b0, bpos[0u64], elem_bytes_of(b0.sub), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+                && bind_contig_mem(st, bpos[nb - 1u64], elem_bytes_of(b0.sub), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm_st)
+                && bind_contig_mem(mb, mb_pos, elem_bytes_of(b0.sub), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+            {
+                if bm0.pre_step == bm_st.pre_step && u_reg != bm0.ptr_reg && u_reg != bm1.ptr_reg {
+                    if finish_two_mem(blk, gen, LK_BINARY_MEM_OP, b0.sub, bop, b0.dst, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                        return .Some(p)
+                    }
+                }
+            }
+        }
+    }
+
+    // 30. ScaleFloat & 31. AddFloat (`movss/sd t, [a]; op t, k/[b]; movss/sd [dst], t`).
+    if nb == 3u64 && nosteps <= 2u64
+        && (b0.kind == K_MOVSS || b0.kind == K_MOVSD) && b0.sub == FAST_SSE_RM
+        && bops[2u64].kind == b0.kind && bops[2u64].sub == FAST_SSE_MR && bops[2u64].dst == b0.dst
+    {
+        let is_sd = b0.kind == K_MOVSD
+        let mid = bops[1u64]
+        let fop: u8 = if is_sd {
+            match mid.kind { K_ADDSD => 0u8, K_SUBSD => 1u8, K_MULSD => 2u8, K_DIVSD => 3u8, _ => 0xFFu8 }
+        } else {
+            match mid.kind { K_ADDSS => 0u8, K_SUBSS => 1u8, K_MULSS => 2u8, K_DIVSS => 3u8, _ => 0xFFu8 }
+        }
+        let wc = if is_sd { FAST_W64 } else { FAST_W32 }
+        let elem = elem_bytes_of(wc)
+        let sub = fop | (if is_sd { 4u8 } else { 0u8 })
+        if fop != 0xFFu8 && mid.dst == b0.dst {
+            if mid.sub == FAST_SSE_RR && mid.src != b0.dst {
+                if bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+                    && bind_contig_mem(bops[2u64], bpos[2u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+                {
+                    if finish_two_mem(blk, gen, LK_SCALE_FLOAT, wc, sub, FAST_REG_NONE, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                        let plan = p
+                        plan.r_tmp = b0.dst
+                        plan.r_acc = mid.src
+                        return .Some(plan)
+                    }
+                }
+            } else if mid.sub == FAST_SSE_RM && same_mem_op(b0, bops[2u64]) {
+                if bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+                    && bind_contig_mem(bops[2u64], bpos[2u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm_st)
+                    && bind_contig_mem(mid, bpos[1u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+                {
+                    if bm0.pre_step == bm_st.pre_step {
+                        if finish_two_mem(blk, gen, LK_ADD_FLOAT, wc, sub, FAST_REG_NONE, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                            let plan = p
+                            plan.r_tmp = b0.dst
+                            return .Some(plan)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 32. SaxpyFloat (`movss/sd t, [x]; mulss/sd t, alpha; addss/subss t, [y]; movss/sd [y], t`).
+    if nb == 4u64 && nosteps <= 2u64
+        && (b0.kind == K_MOVSS || b0.kind == K_MOVSD) && b0.sub == FAST_SSE_RM
+        && bops[3u64].kind == b0.kind && bops[3u64].sub == FAST_SSE_MR && bops[3u64].dst == b0.dst
+    {
+        let is_sd = b0.kind == K_MOVSD
+        let ml = bops[1u64]
+        let ad = bops[2u64]
+        let ok_ml = ml.sub == FAST_SSE_RR && ml.dst == b0.dst && ml.src != b0.dst
+            && ((is_sd && ml.kind == K_MULSD) || (!is_sd && ml.kind == K_MULSS))
+        let is_sub = (is_sd && ad.kind == K_SUBSD) || (!is_sd && ad.kind == K_SUBSS)
+        let is_add = (is_sd && ad.kind == K_ADDSD) || (!is_sd && ad.kind == K_ADDSS)
+        if ok_ml && ad.sub == FAST_SSE_RM && ad.dst == b0.dst && (is_add || is_sub) && same_mem_op(ad, bops[3u64]) {
+            let wc = if is_sd { FAST_W64 } else { FAST_W32 }
+            let elem = elem_bytes_of(wc)
+            if bind_contig_mem(b0, bpos[0u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+                && bind_contig_mem(ad, bpos[2u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+                && bind_contig_mem(bops[3u64], bpos[3u64], elem, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm_st)
+            {
+                if bm1.pre_step == bm_st.pre_step {
+                    let sub = (if is_sd { 1u8 } else { 0u8 }) | (if is_sub { 2u8 } else { 0u8 })
+                    if finish_two_mem(blk, gen, LK_SAXPY_FLOAT, wc, sub, FAST_REG_NONE, FAST_REG_NONE, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                        let plan = p
+                        plan.r_tmp = b0.dst
+                        plan.r_acc = ml.src
+                        return .Some(plan)
+                    }
+                }
+            }
+        }
+    }
+
+    // 19. DotInt (`mov/movzx/movsx t, [a]; mov/movzx/movsx u, [b]; imul t, u; add acc, t`).
+    if nb == 4u64 && nosteps <= 2u64
+        && (b0.kind == K_MOV_RM || b0.kind == K_MOVZX_RM || b0.kind == K_MOVSX_RM)
+        && bops[1u64].kind == b0.kind && bops[1u64].sub == b0.sub
+        && bops[2u64].kind == K_IMUL_RR && bops[3u64].kind == K_ADD_RR
+    {
+        let ld0 = b0
+        let ld1 = bops[1u64]
+        let ml = bops[2u64]
+        let ad = bops[3u64]
+        let t0 = ld0.dst
+        let t1 = ld1.dst
+        let mw = if ld0.kind == K_MOV_RM { ld0.sub } else { (ld0.sub >> 2u8) & 3u8 }
+        let lw = if ld0.kind == K_MOV_RM { ld0.sub } else { ld0.sub & 3u8 }
+        let ok_regs = t0 != t1 && ((ml.dst == t0 && ml.src == t1) || (ml.dst == t1 && ml.src == t0))
+            && ad.src == ml.dst && ad.dst != t0 && ad.dst != t1
+        if ok_regs && ml.sub == lw && ad.sub == lw
+            && !reg_conflicts(t0, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && !reg_conflicts(t1, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && !reg_conflicts(ad.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(ld0, bpos[0u64], elem_bytes_of(mw), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_contig_mem(ld1, bpos[1u64], elem_bytes_of(mw), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            if t1 != bm0.ptr_reg && t1 != bm1.ptr_reg {
+                let ext: u8 = if ld0.kind == K_MOVSX_RM { 2u8 } else if ld0.kind == K_MOVZX_RM { 1u8 } else { 0u8 }
+                let sub = (lw & 3u8) | (ext << 2u8)
+                if finish_two_mem(blk, gen, LK_DOT_INT, mw, sub, t0, ad.dst, 0i32, tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                    return .Some(p)
+                }
+            }
+        }
+    }
+
+    // 16. CountEq (`[mov/movzx t, [m];] cmp/test; setCC b; [movzx w, b;] add acc, w/b`).
+    if nb >= 3u64 && nb <= 5u64 && nosteps <= 1u64 {
+        let has_ld = b0.kind == K_MOV_RM || b0.kind == K_MOVZX_RM
+        let ci: u64 = if has_ld { 1u64 } else { 0u64 }
+        let rem = nb - ci
+        if rem == 3u64 || rem == 4u64 {
+            let co = bops[ci]
+            let so = bops[ci + 1u64]
+            let has_mz = rem == 4u64
+            let ao = bops[nb - 1u64]
+            if so.kind == K_SETCC_R && ao.kind == K_ADD_RR && no_flag_write_between(lops, bpos[ci].to_u64(), bpos[ci + 1u64].to_u64()) {
+                let ok_chain = false
+                let mz_dst = FAST_REG_NONE
+                if has_mz {
+                    let mz = bops[ci + 2u64]
+                    let mdw = mz.sub & 3u8
+                    if mz.kind == K_MOVZX_RR && ((mz.sub >> 2u8) & 3u8) == FAST_W8 && mz.src == so.dst
+                        && ao.src == mz.dst && ao.dst != mz.dst && ao.dst != so.dst
+                        && (ao.sub == mdw || (mdw == FAST_W32 && ao.sub == FAST_W64))
+                    {
+                        mz_dst = mz.dst
+                        ok_chain = true
+                    }
+                } else if ao.src == so.dst && ao.dst != so.dst && ao.sub == FAST_W8 {
+                    ok_chain = true
+                }
+                if ok_chain {
+                    let mem_op = if has_ld { b0 } else { co }
+                    let mem_pos = if has_ld { bpos[0u64] } else { bpos[ci] }
+                    let mw: u8 = 0u8
+                    let cw_cmp: u8 = co.sub
+                    let t_ld = if has_ld { b0.dst } else { FAST_REG_NONE }
+                    let r_tgt = FAST_REG_NONE
+                    let imm_tgt: u64 = 0u64
+                    let is_test = false
+                    let ncc: u8 = 0xFFu8
+                    let raw_cc = so.cc()
+                    if !has_ld && co.kind == K_CMP_RM {
+                        mw = co.sub
+                        r_tgt = co.dst
+                        ncc = swap_cc(raw_cc)
+                    } else if has_ld {
+                        mw = if b0.kind == K_MOV_RM { b0.sub } else { (b0.sub >> 2u8) & 3u8 }
+                        let ldw = if b0.kind == K_MOV_RM { b0.sub } else { b0.sub & 3u8 }
+                        let ok_cw = if b0.kind == K_MOV_RM { cw_cmp == mw } else { cw_cmp == mw || cw_cmp == ldw }
+                        if ok_cw {
+                            match co.kind {
+                                K_CMP_RI => if co.dst == t_ld { imm_tgt = co.disp_or_imm; ncc = raw_cc }
+                                K_CMP_RR => {
+                                    if co.dst == t_ld { r_tgt = co.src; ncc = raw_cc }
+                                    else if co.src == t_ld { r_tgt = co.dst; ncc = swap_cc(raw_cc) }
+                                }
+                                K_TEST_RI => if co.dst == t_ld { imm_tgt = co.disp_or_imm; is_test = true; ncc = raw_cc }
+                                K_TEST_RR => {
+                                    if co.dst == t_ld && co.src == t_ld {
+                                        imm_tgt = x86_interp.width_mask(fast_width_bits(cw_cmp))
+                                        is_test = true
+                                        ncc = raw_cc
+                                    } else if co.dst == t_ld {
+                                        r_tgt = co.src
+                                        is_test = true
+                                        ncc = raw_cc
+                                    } else if co.src == t_ld {
+                                        r_tgt = co.dst
+                                        is_test = true
+                                        ncc = raw_cc
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let acc = ao.dst
+                    let ok_tgt = r_tgt == FAST_REG_NONE || (wcount[r_tgt.to_u64()] == 0u8 && r_tgt != acc && r_tgt != t_ld && r_tgt != so.dst && r_tgt != mz_dst)
+                    if ncc != 0xFFu8 && ok_tgt
+                        && !reg_conflicts(acc, tail.r_cnt, tail.r_lim, t_ld)
+                        && !reg_conflicts(t_ld, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+                        && !reg_conflicts(so.dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+                        && !reg_conflicts(mz_dst, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+                        && bind_contig_mem(mem_op, mem_pos, elem_bytes_of(mw), tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm)
+                    {
+                        let used: u64 = if bm.sep_step_idx != 0xFFu8 { 1u64 } else { 0u64 }
+                        if used == nosteps && acc != bm.ptr_reg && t_ld != bm.ptr_reg && so.dst != bm.ptr_reg && mz_dst != bm.ptr_reg {
+                            let sub = (ncc & 0x0Fu8) | (if is_test { 16u8 } else { 0u8 }) | ((ao.sub & 3u8) << 5u8)
+                            let p = finish_one_mem(blk, gen, LK_COUNT_EQ, mw, sub, acc, r_tgt, tail, tail_pf, bm)
+                            p.disp1 = imm_tgt
+                            p.step1 = cw_cmp.to_i16()
+                            return .Some(p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 33. AsciiCase (`movzx c, byte [src]; lea d, [c - lo]; cmp d, span; lea u, [c + delta]; cmovb/be c, u; mov [dst], c_lo`).
+    if nb == 6u64 && nosteps <= 2u64
+        && b0.kind == K_MOVZX_RM && ((b0.sub >> 2u8) & 3u8) == FAST_W8
+        && bops[1u64].kind == K_LEA && bops[2u64].kind == K_CMP_RI
+        && bops[3u64].kind == K_LEA && bops[4u64].kind == K_CMOV_RR
+        && bops[5u64].kind == K_MOV_MR && bops[5u64].sub == FAST_W8
+    {
+        let cw_r = b0.sub & 3u8
+        let l1 = bops[1u64]
+        let cp = bops[2u64]
+        let l2 = bops[3u64]
+        let cm = bops[4u64]
+        let st = bops[5u64]
+        let rc = b0.dst
+        let rd = l1.dst
+        let ru = l2.dst
+        let bad_lea = FAST_FLAG_RIP_REL | FAST_FLAG_GS_SEG | FAST_FLAG_ADDR32
+        let ok_shape = (cw_r == FAST_W32 || cw_r == FAST_W64)
+            && l1.sub == cw_r && l1.src == rc && l1.idx == FAST_REG_NONE && (l1.flags & bad_lea) == 0u16
+            && cp.sub == cw_r && cp.dst == rd && cp.disp_or_imm <= 0xFFu64
+            && l2.sub == cw_r && l2.src == rc && l2.idx == FAST_REG_NONE && (l2.flags & bad_lea) == 0u16
+            && cm.sub == cw_r && cm.dst == rc && cm.src == ru && (cm.cc() == 2u8 || cm.cc() == 6u8)
+            && st.dst == rc && rc != rd && rc != ru && rd != ru
+            && no_flag_write_between(lops, bpos[2u64].to_u64(), bpos[4u64].to_u64())
+        let lo_neg = 0i64 - l1.disp_or_imm.cast_signed()
+        let delta = l2.disp_or_imm.cast_signed()
+        if ok_shape && lo_neg >= 0i64 && lo_neg <= 255i64 && delta >= -128i64 && delta <= 127i64
+            && !reg_conflicts(rc, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && !reg_conflicts(rd, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && !reg_conflicts(ru, tail.r_cnt, tail.r_lim, FAST_REG_NONE)
+            && bind_contig_mem(b0, bpos[0u64], 1u64, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm0)
+            && bind_contig_mem(st, bpos[5u64], 1u64, tail.r_cnt, tail.cnt_w, tail.step, tail.step_pos, osteps, nosteps) is .Some(bm1)
+        {
+            if rd != bm0.ptr_reg && rd != bm1.ptr_reg && ru != bm0.ptr_reg && ru != bm1.ptr_reg {
+                let packed = (lo_neg & 0xFFi64)
+                    | ((cp.disp_or_imm.cast_signed() & 0xFFi64) << 8)
+                    | ((delta & 0xFFi64) << 16)
+                let sub: u8 = if cm.cc() == 2u8 { 1u8 } else { 0u8 }
+                if finish_two_mem(blk, gen, LK_ASCII_CASE, FAST_W8, sub, rc, FAST_REG_NONE, packed.to_i32(), tail, tail_pf, bm0, bm1, nosteps) is .Some(p) {
+                    return .Some(p)
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+@overflow(wrap)
+priv fn exec_memcmp_or_bounded(
+    p: LoopPlan,
+    mut cpu: x86_cpu.Cpu,
+    max_run: u64,
+    tso: bool,
+    gs_base: u64,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    let wc = plan_width(p)
+    let elem = elem_bytes_of(wc)
+    let limit = max_run
+    let is_bounded = p.r_cnt != FAST_REG_NONE
+    let cw = plan_cnt_w(p)
+    if is_bounded {
+        let bits = fast_width_bits(cw)
+        let mask = x86_interp.width_mask(bits)
+        let v0 = fast_rget(cpu, p.r_cnt, cw)
+        let .Some(trips) = trips_ne(v0, 0u64, bits, mask, -1i32) else { return (0u64, false) }
+        if trips <= 1u64 { return (0u64, false) }
+        limit = loop_min_u64(limit, trips - 1u64)
+        if limit == 0u64 { return (0u64, false) }
+    }
+
+    if p.kind == LK_MEM_CMP_LOOP {
+        let .Some(a0) = resolve_stream_addr(
+            cpu, p.r_ptr0, p.disp0, 0u8, (p.scale & SC_GS0) != 0u8, false,
+            (p.pflags & PF_PRE_STEP0) != 0u8, elem, FAST_REG_NONE, FAST_W64, 0i32, gs_base, mut limit,
+        ) else { return (0u64, false) }
+        let .Some(a1) = resolve_stream_addr(
+            cpu, p.r_ptr1, p.disp1, 0u8, (p.scale & SC_GS1) != 0u8, false,
+            (p.pflags & PF_PRE_STEP1) != 0u8, elem, FAST_REG_NONE, FAST_W64, 0i32, gs_base, mut limit,
+        ) else { return (0u64, false) }
+        let want_eq = (p.sub & 1u8) == 0u8
+        let b0: [u8; 256] = [0u8; 256]
+        let b1: [u8; 256] = [0u8; 256]
+        let done: u64 = 0u64
+        let stop = false
+        while done < limit && !stop {
+            let c0 = page_chunk_elems(a0, limit - done, elem, LOOP_CHUNK_BYTES)
+            let c1 = page_chunk_elems(a1, limit - done, elem, LOOP_CHUNK_BYTES)
+            let chunk = loop_min_u64(c0, c1)
+            if chunk == 0u64 { break }
+            let nbytes = chunk * elem
+            port_guest_mem.GuestMemSys.read_into(a0, mut b0, nbytes)
+            port_guest_mem.GuestMemSys.read_into(a1, mut b1, nbytes)
+            tso_after_read(tso)
+            let j: u64 = 0u64
+            while j < chunk {
+                let off = j * elem
+                let eq = buf_rd_le(b0, off, elem) == buf_rd_le(b1, off, elem)
+                if eq != want_eq {
+                    done += j
+                    stop = true
+                    break
+                }
+                j += 1u64
+            }
+            if !stop {
+                done += chunk
+                a0 += nbytes
+                a1 += nbytes
+            }
+        }
+        if done > 0u64 {
+            let db = done * elem
+            fast_rset(mut cpu, p.r_ptr0, FAST_W64, cpu.gpr[p.r_ptr0.to_u64()] + db)
+            fast_rset(mut cpu, p.r_ptr1, FAST_W64, cpu.gpr[p.r_ptr1.to_u64()] + db)
+            if is_bounded {
+                let cv = fast_rget(cpu, p.r_cnt, cw)
+                fast_rset(mut cpu, p.r_cnt, cw, cv - done)
+            }
+        }
+        return (done, false)
+    }
+
+    // LK_BOUNDED_SCAN
+    let drv_w = (p.sub >> 4u8) & 3u8
+    let drv_step = p.step1.to_i32()
+    let .Some(addr) = resolve_stream_addr(
+        cpu, p.r_ptr0, p.disp0, p.scale & SC_MASK0,
+        (p.scale & SC_GS0) != 0u8, (p.scale & SC_IDX0) != 0u8,
+        (p.pflags & PF_PRE_STEP0) != 0u8, elem,
+        p.r_lim, drv_w, drv_step, gs_base, mut limit,
+    ) else { return (0u64, false) }
+    let cmp_w = (p.sub >> 2u8) & 3u8
+    let is_test = (p.sub & 1u8) != 0u8
+    let want_eq = plan_cc(p) == 4u8
+    let target = if p.r_acc != FAST_REG_NONE { fast_rget(cpu, p.r_acc, cmp_w) } else { p.imm0 }
+    let buf: [u8; 256] = [0u8; 256]
+    let done: u64 = 0u64
+    let stop = false
+    while done < limit && !stop {
+        let chunk = page_chunk_elems(addr, limit - done, elem, LOOP_CHUNK_BYTES)
+        if chunk == 0u64 { break }
+        let nbytes = chunk * elem
+        port_guest_mem.GuestMemSys.read_into(addr, mut buf, nbytes)
+        tso_after_read(tso)
+        let j: u64 = 0u64
+        while j < chunk {
+            let v = buf_rd_le(buf, j * elem, elem)
+            let eq = if is_test { (v & target) == 0u64 } else { v == target }
+            if eq != want_eq {
+                done += j
+                stop = true
+                break
+            }
+            j += 1u64
+        }
+        if !stop {
+            done += chunk
+            addr += nbytes
+        }
+    }
+    if done > 0u64 {
+        let dv = fast_rget(cpu, p.r_lim, drv_w)
+        fast_rset(mut cpu, p.r_lim, drv_w, dv + done * drv_step.to_i64().cast_unsigned())
+        let cv = fast_rget(cpu, p.r_cnt, cw)
+        fast_rset(mut cpu, p.r_cnt, cw, cv - done)
+    }
+    (done, false)
+}
+
+@overflow(wrap)
+priv fn commit_counted_two_elem(mut cpu: x86_cpu.Cpu, p: LoopPlan, done: u64, e0: u64, e1: u64) {
+    if done == 0u64 { return }
+    let cw = plan_cnt_w(p)
+    let cur_cnt = fast_rget(cpu, p.r_cnt, cw)
+    fast_rset(mut cpu, p.r_cnt, cw, cur_cnt + done * p.step0.to_i64().cast_unsigned())
+    if (p.pflags & PF_STEP_PTR0) != 0u8 {
+        let r = p.r_ptr0
+        fast_rset(mut cpu, r, FAST_W64, cpu.gpr[r.to_u64()] + done * e0)
+    }
+    if (p.pflags & PF_STEP_PTR1) != 0u8 {
+        let r = p.r_ptr1
+        fast_rset(mut cpu, r, FAST_W64, cpu.gpr[r.to_u64()] + done * e1)
+    }
+}
+
+priv fn check_two_nonoverlap(src: u64, dst: u64, run: u64, e0: u64, e1: u64, allow_eq: bool) -> bool {
+    if run == 0u64 { return false }
+    let t0 = std.u64.mul_wide(run, e0)
+    let t1 = std.u64.mul_wide(run, e1)
+    if t0.hi != 0u64 || t1.hi != 0u64 || t0.lo > LOOP_HIGH_GUARD || t1.lo > LOOP_HIGH_GUARD {
+        return false
+    }
+    if src > LOOP_HIGH_GUARD - t0.lo || dst > LOOP_HIGH_GUARD - t1.lo {
+        return false
+    }
+    if allow_eq && src == dst && e0 == e1 {
+        return true
+    }
+    !ranges_overlap(src, t0.lo, dst, t1.lo)
+}
+
+@overflow(wrap)
+priv fn apply_shift_op(v_raw: u64, bits: u32, sop: u8, cnt_raw: u32) -> u64 {
+    let mask = x86_interp.width_mask(bits)
+    let v = v_raw & mask
+    let b = bits.to_u64()
+    if sop == 3u8 || sop == 4u8 {
+        let r = (cnt_raw.to_u64()) % b
+        if r == 0u64 { return v }
+        if sop == 3u8 { return ((v << r) | (v >> (b - r))) & mask }
+        return ((v >> r) | (v << (b - r))) & mask
+    }
+    let c = (cnt_raw.to_u64()) & (if bits == 64u32 { 63u64 } else { 31u64 })
+    if c == 0u64 { return v }
+    if c >= b {
+        if sop == 2u8 && (v & x86_interp.width_sign_bit(bits)) != 0u64 { return mask }
+        return 0u64
+    }
+    match sop {
+        0u8 => (v << c) & mask
+        1u8 => v >> c
+        _ => {
+            let out = v >> c
+            if (v & x86_interp.width_sign_bit(bits)) != 0u64 {
+                (out | (mask << (b - c))) & mask
+            } else {
+                out
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn exec_counted_ext(
+    p: LoopPlan,
+    mut cpu: x86_cpu.Cpu,
+    run_in: u64,
+    wc: u8,
+    cw: u8,
+    elem: u64,
+    tso: bool,
+    gs_base: u64,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    let run = run_in
+    let sc0 = p.scale & SC_MASK0
+    let gs0 = (p.scale & SC_GS0) != 0u8
+    let idx0 = (p.scale & SC_IDX0) != 0u8
+    let pre0 = (p.pflags & PF_PRE_STEP0) != 0u8
+    let sc1 = (p.scale >> SC_SHIFT1) & SC_MASK0
+    let gs1 = (p.scale & SC_GS1) != 0u8
+    let idx1 = (p.scale & SC_IDX1) != 0u8
+    let pre1 = (p.pflags & PF_PRE_STEP1) != 0u8
+
+    match p.kind {
+        LK_COPY_REVERSE => {
+            let .Some(src) = resolve_stream_addr_rev(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(dst) = resolve_stream_addr_rev(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if run == 0u64 || src == dst { return (0u64, src == dst) }
+            let tw = std.u64.mul_wide(run, elem)
+            let span = (run - 1u64) * elem
+            if tw.hi != 0u64 || tw.lo > LOOP_HIGH_GUARD || src < span || dst < span { return (0u64, true) }
+            let smin = src - span
+            let dmin = dst - span
+            if smin < LOOP_PAGE_BYTES || dmin < LOOP_PAGE_BYTES || smin > LOOP_HIGH_GUARD - tw.lo || dmin > LOOP_HIGH_GUARD - tw.lo {
+                return (0u64, true)
+            }
+            if ranges_overlap(smin, tw.lo, dmin, tw.lo) { return (0u64, true) }
+            let done: u64 = 0u64
+            while done < run {
+                let cs = page_chunk_elems_rev(src, run - done, elem, LOOP_PAGE_BYTES)
+                let cd = page_chunk_elems_rev(dst, run - done, elem, LOOP_PAGE_BYTES)
+                let chunk = loop_min_u64(cs, cd)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                let back = (chunk - 1u64) * elem
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.copy(dst - back, src - back, nbytes)
+                tso_after_read(tso)
+                src -= nbytes
+                dst -= nbytes
+                done += chunk
+            }
+            if done > 0u64 {
+                let neg_e = 0u64 - elem
+                commit_counted_two_elem(mut cpu, p, done, neg_e, neg_e)
+            }
+            (done, false)
+        }
+        LK_INPLACE_MEM_ALU => {
+            let .Some(addr) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let kv = fast_rget(cpu, p.r_acc, wc)
+            let is_sub = p.sub == 1u8
+            let buf: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let chunk = page_chunk_elems(addr, run - done, elem, LOOP_CHUNK_BYTES)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(addr, mut buf, nbytes)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let off = j * elem
+                    let v = buf_rd_le(buf, off, elem)
+                    buf_wr_le(mut buf, off, elem, if is_sub { v - kv } else { v + kv })
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(addr, buf, nbytes)
+                addr += nbytes
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, elem)
+            (done, false)
+        }
+        LK_BIT_REDUCE_MEM => {
+            let .Some(addr) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let acc = fast_rget(cpu, p.r_acc, wc)
+            let buf: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let chunk = page_chunk_elems(addr, run - done, elem, LOOP_CHUNK_BYTES)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(addr, mut buf, nbytes)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let v = buf_rd_le(buf, j * elem, elem)
+                    match p.sub {
+                        0u8 => acc &= v
+                        1u8 => acc |= v
+                        _ => acc ^= v
+                    }
+                }
+                addr += nbytes
+                done += chunk
+            }
+            if done > 0u64 {
+                fast_rset(mut cpu, p.r_acc, wc, acc)
+                commit_counted_regs(mut cpu, p, done, elem)
+            }
+            (done, false)
+        }
+        LK_POPCNT_BUF | LK_BITSCAN_BUF => {
+            let .Some(addr) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let acc_w = (p.sub >> 1u8) & 3u8
+            let is_lz = (p.sub & 1u8) != 0u8
+            let is_pop = p.kind == LK_POPCNT_BUF
+            let bits = fast_width_bits(wc)
+            let acc = fast_rget(cpu, p.r_acc, acc_w)
+            let buf: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let chunk = page_chunk_elems(addr, run - done, elem, LOOP_CHUNK_BYTES)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(addr, mut buf, nbytes)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let v = buf_rd_le(buf, j * elem, elem)
+                    let r: u64 = if is_pop {
+                        v.popcount()
+                    } else if is_lz {
+                        match wc {
+                            FAST_W16 => v.to_u16().leading_zeros().to_u64()
+                            FAST_W32 => v.to_u32().leading_zeros().to_u64()
+                            _ => v.leading_zeros()
+                        }
+                    } else if v == 0u64 {
+                        bits.to_u64()
+                    } else {
+                        v.trailing_zeros()
+                    }
+                    acc += r
+                }
+                addr += nbytes
+                done += chunk
+            }
+            if done > 0u64 {
+                fast_rset(mut cpu, p.r_acc, acc_w, acc)
+                commit_counted_regs(mut cpu, p, done, elem)
+            }
+            (done, false)
+        }
+        LK_COUNT_EQ => {
+            let .Some(addr) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let cc = p.sub & 0x0Fu8
+            let is_test = (p.sub & 16u8) != 0u8
+            let acc_w = (p.sub >> 5u8) & 3u8
+            let cmp_w = (p.step1.to_u8()) & 3u8
+            let cmp_bits = fast_width_bits(cmp_w)
+            let tgt = if p.r_tmp != FAST_REG_NONE { fast_rget(cpu, p.r_tmp, cmp_w) } else { p.disp1 }
+            let acc = fast_rget(cpu, p.r_acc, acc_w)
+            let buf: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let chunk = page_chunk_elems(addr, run - done, elem, LOOP_CHUNK_BYTES)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(addr, mut buf, nbytes)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let v = buf_rd_le(buf, j * elem, elem)
+                    if loop_eval_pred(v, tgt, cmp_bits, cc, is_test) {
+                        acc += 1u64
+                    }
+                }
+                addr += nbytes
+                done += chunk
+            }
+            if done > 0u64 {
+                fast_rset(mut cpu, p.r_acc, acc_w, acc)
+                commit_counted_regs(mut cpu, p, done, elem)
+            }
+            (done, false)
+        }
+        LK_DOT_INT => {
+            let .Some(a0) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(a1) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let acc_w = p.sub & 3u8
+            let ext = (p.sub >> 2u8) & 3u8
+            let mbits = fast_width_bits(wc)
+            let acc = fast_rget(cpu, p.r_acc, acc_w)
+            let b0: [u8; 256] = [0u8; 256]
+            let b1: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let c0 = page_chunk_elems(a0, run - done, elem, LOOP_CHUNK_BYTES)
+                let c1 = page_chunk_elems(a1, run - done, elem, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(c0, c1)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(a0, mut b0, nbytes)
+                port_guest_mem.GuestMemSys.read_into(a1, mut b1, nbytes)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let off = j * elem
+                    let r0 = buf_rd_le(b0, off, elem)
+                    let r1 = buf_rd_le(b1, off, elem)
+                    let v0 = if ext == 2u8 { x86_interp.sign_extend(r0, mbits) } else { r0 }
+                    let v1 = if ext == 2u8 { x86_interp.sign_extend(r1, mbits) } else { r1 }
+                    acc += v0 * v1
+                }
+                a0 += nbytes
+                a1 += nbytes
+                done += chunk
+            }
+            if done > 0u64 {
+                fast_rset(mut cpu, p.r_acc, acc_w, acc)
+                commit_counted_regs(mut cpu, p, done, elem)
+            }
+            (done, false)
+        }
+        LK_BINARY_MEM_OP => {
+            let .Some(a0) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(a1) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if !check_two_nonoverlap(a0, a1, run, elem, elem, true) { return (0u64, true) }
+            let b0: [u8; 256] = [0u8; 256]
+            let b1: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let c0 = page_chunk_elems(a0, run - done, elem, LOOP_CHUNK_BYTES)
+                let c1 = page_chunk_elems(a1, run - done, elem, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(c0, c1)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(a0, mut b0, nbytes)
+                port_guest_mem.GuestMemSys.read_into(a1, mut b1, nbytes)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let off = j * elem
+                    let x = buf_rd_le(b0, off, elem)
+                    let y = buf_rd_le(b1, off, elem)
+                    let out = match p.sub {
+                        0u8 => x ^ y
+                        1u8 => x + y
+                        2u8 => x - y
+                        3u8 => x | y
+                        _ => x & y
+                    }
+                    buf_wr_le(mut b0, off, elem, out)
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(a0, b0, nbytes)
+                a0 += nbytes
+                a1 += nbytes
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, elem)
+            (done, false)
+        }
+        LK_UNARY_MEM_OP | LK_SHIFT_MEM => {
+            let .Some(src) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(dst) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if !check_two_nonoverlap(src, dst, run, elem, elem, true) { return (0u64, true) }
+            let is_shift = p.kind == LK_SHIFT_MEM
+            let bits = fast_width_bits(wc)
+            let cnt = p.imm1.to_u32()
+            let buf: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let cs = page_chunk_elems(src, run - done, elem, LOOP_CHUNK_BYTES)
+                let cd = page_chunk_elems(dst, run - done, elem, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(cs, cd)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(src, mut buf, nbytes)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let off = j * elem
+                    let v = buf_rd_le(buf, off, elem)
+                    let out = if is_shift {
+                        apply_shift_op(v, bits, p.sub, cnt)
+                    } else {
+                        match p.sub {
+                            0u8 => 0u64 - v
+                            1u8 => std.u64.MAX ^ v
+                            _ => match wc {
+                                FAST_W16 => v.to_u16().swap_bytes().to_u64()
+                                FAST_W32 => v.to_u32().swap_bytes().to_u64()
+                                _ => v.swap_bytes()
+                            }
+                        }
+                    }
+                    buf_wr_le(mut buf, off, elem, out)
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(dst, buf, nbytes)
+                src += nbytes
+                dst += nbytes
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, elem)
+            (done, false)
+        }
+        LK_WIDEN_COPY | LK_NARROW_COPY => {
+            let dwc = p.sub & 3u8
+            let de = elem_bytes_of(dwc)
+            let .Some(src) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(dst) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, de, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if !check_two_nonoverlap(src, dst, run, elem, de, false) { return (0u64, true) }
+            let is_sext = p.kind == LK_WIDEN_COPY && (p.sub & 4u8) != 0u8
+            let sbits = fast_width_bits(wc)
+            let sb: [u8; 256] = [0u8; 256]
+            let db: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let cs = page_chunk_elems(src, run - done, elem, LOOP_CHUNK_BYTES)
+                let cd = page_chunk_elems(dst, run - done, de, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(cs, cd)
+                if chunk == 0u64 { break }
+                port_guest_mem.GuestMemSys.read_into(src, mut sb, chunk * elem)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let raw = buf_rd_le(sb, j * elem, elem)
+                    let v = if is_sext { x86_interp.sign_extend(raw, sbits) } else { raw }
+                    buf_wr_le(mut db, j * de, de, v)
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(dst, db, chunk * de)
+                src += chunk * elem
+                dst += chunk * de
+                done += chunk
+            }
+            commit_counted_two_elem(mut cpu, p, done, elem, de)
+            (done, false)
+        }
+        LK_STRIDED_SUM => {
+            let stride = p.step1.to_i64()
+            let pv = cpu.gpr[p.r_ptr0.to_u64()]
+            let su = stride.cast_unsigned()
+            let base = if pre0 { pv + su } else { pv }
+            let addr = base + p.disp0 + (if gs0 { gs_base } else { 0u64 })
+            if addr < LOOP_PAGE_BYTES || addr >= LOOP_HIGH_GUARD || (addr & LOOP_PAGE_MASK) + elem > LOOP_PAGE_BYTES {
+                return (0u64, false)
+            }
+            let page_mask = std.u64.MAX ^ LOOP_PAGE_MASK
+            let page = addr & page_mask
+            let aop = p.sub & 7u8
+            let acc_w = (p.sub >> 3u8) & 3u8
+            let ext_m = (p.sub >> 5u8) & 3u8
+            let mbits = fast_width_bits(wc)
+            let acc = fast_rget(cpu, p.r_acc, acc_w)
+            let done: u64 = 0u64
+            while done < run {
+                if addr < LOOP_PAGE_BYTES || addr >= LOOP_HIGH_GUARD || (addr & page_mask) != page || (addr & LOOP_PAGE_MASK) + elem > LOOP_PAGE_BYTES {
+                    break
+                }
+                let raw: u64 = match wc {
+                    FAST_W8 => port_guest_mem.GuestMemSys.rd_u8(addr).to_u64()
+                    FAST_W16 => port_guest_mem.GuestMemSys.rd_u16(addr).to_u64()
+                    FAST_W32 => port_guest_mem.GuestMemSys.rd_u32(addr).to_u64()
+                    _ => port_guest_mem.GuestMemSys.rd_u64(addr)
+                }
+                let v = if ext_m == 2u8 { x86_interp.sign_extend(raw, mbits) } else { raw }
+                match aop {
+                    0u8 => acc += v
+                    1u8 => acc -= v
+                    2u8 => acc ^= v
+                    3u8 => acc |= v
+                    _ => acc &= v
+                }
+                done += 1u64
+                if stride < 0i64 && addr < (0i64 - stride).cast_unsigned() { break }
+                if stride > 0i64 && addr > std.u64.MAX - su { break }
+                addr += su
+            }
+            if done > 0u64 {
+                tso_after_read(tso)
+                fast_rset(mut cpu, p.r_acc, acc_w, acc)
+                commit_counted_two_elem(mut cpu, p, done, su, 0u64)
+            }
+            (done, false)
+        }
+        LK_FILL_IOTA => {
+            let .Some(addr) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let val_is_cnt = (p.sub & 1u8) != 0u8
+            let val_pre = (p.sub & 2u8) != 0u8
+            let val_w = (p.sub >> 2u8) & 3u8
+            let orig = if val_is_cnt { fast_rget(cpu, p.r_cnt, val_w) } else { fast_rget(cpu, p.r_acc, val_w) }
+            let vstep = if val_is_cnt { p.step0.to_i64().cast_unsigned() } else { p.imm1.to_i64().cast_unsigned() }
+            let val = if val_pre { orig + vstep } else { orig }
+            let pat: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let chunk = page_chunk_elems(addr, run - done, elem, LOOP_CHUNK_BYTES)
+                if chunk == 0u64 { break }
+                for j in 0u64..chunk {
+                    buf_wr_le(mut pat, j * elem, elem, val)
+                    val += vstep
+                }
+                let nbytes = chunk * elem
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(addr, pat, nbytes)
+                addr += nbytes
+                done += chunk
+            }
+            if done > 0u64 {
+                if !val_is_cnt {
+                    fast_rset(mut cpu, p.r_acc, val_w, orig + done * vstep)
+                }
+                commit_counted_regs(mut cpu, p, done, elem)
+            }
+            (done, false)
+        }
+        LK_LINEAR_RECURRENCE => {
+            let acc = fast_rget(cpu, p.r_acc, wc)
+            let k = if p.r_ptr0 != FAST_REG_NONE { fast_rget(cpu, p.r_ptr0, wc) } else { p.disp1 }
+            let c = if p.r_ptr1 != FAST_REG_NONE { fast_rget(cpu, p.r_ptr1, wc) } else { p.disp0 }
+            let m = p.sub
+            let i: u64 = 0u64
+            while i < run {
+                match m {
+                    0u8 => acc *= k
+                    1u8 => acc = acc * k + c
+                    2u8 => acc = acc * k - c
+                    3u8 => acc = (acc * k) ^ c
+                    4u8 => acc = (acc + c) * k
+                    5u8 => acc = (acc - c) * k
+                    _ => acc = (acc ^ c) * k
+                }
+                i += 1u64
+            }
+            fast_rset(mut cpu, p.r_acc, wc, acc)
+            commit_counted_regs(mut cpu, p, run, 1u64)
+            (run, false)
+        }
+        LK_SCALE_FLOAT => {
+            if cpu.jx.mxcsr != x86_cpu.MXCSR_DEFAULT { return (0u64, true) }
+            let .Some(src) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(dst) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if !check_two_nonoverlap(src, dst, run, elem, elem, true) { return (0u64, true) }
+            let fop = p.sub & 3u8
+            let is_sd = (p.sub & 4u8) != 0u8
+            let (k_lo, _) = cpu.xmm_get(p.r_acc)
+            let k32 = std.f32.from_bits(k_lo.to_u32())
+            let k64 = std.f64.from_bits(k_lo)
+            let buf: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let cs = page_chunk_elems(src, run - done, elem, LOOP_CHUNK_BYTES)
+                let cd = page_chunk_elems(dst, run - done, elem, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(cs, cd)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(src, mut buf, nbytes)
+                tso_after_read(tso)
+                if is_sd {
+                    for j in 0u64..chunk {
+                        let off = j * 8u64
+                        let r = x86_cpu.sse_arith64(fop, std.f64.from_bits(buf_rd_le(buf, off, 8u64)), k64)
+                        buf_wr_le(mut buf, off, 8u64, std.f64.to_bits(r))
+                    }
+                } else {
+                    for j in 0u64..chunk {
+                        let off = j * 4u64
+                        let r = x86_cpu.sse_arith32(fop, std.f32.from_bits(buf_rd_le(buf, off, 4u64).to_u32()), k32)
+                        buf_wr_le(mut buf, off, 4u64, std.f32.to_bits(r).to_u64())
+                    }
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(dst, buf, nbytes)
+                src += nbytes
+                dst += nbytes
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, elem)
+            (done, false)
+        }
+        LK_ADD_FLOAT => {
+            if cpu.jx.mxcsr != x86_cpu.MXCSR_DEFAULT { return (0u64, true) }
+            let .Some(a0) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(a1) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if !check_two_nonoverlap(a0, a1, run, elem, elem, true) { return (0u64, true) }
+            let fop = p.sub & 3u8
+            let is_sd = (p.sub & 4u8) != 0u8
+            let b0: [u8; 256] = [0u8; 256]
+            let b1: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let c0 = page_chunk_elems(a0, run - done, elem, LOOP_CHUNK_BYTES)
+                let c1 = page_chunk_elems(a1, run - done, elem, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(c0, c1)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(a0, mut b0, nbytes)
+                port_guest_mem.GuestMemSys.read_into(a1, mut b1, nbytes)
+                tso_after_read(tso)
+                if is_sd {
+                    for j in 0u64..chunk {
+                        let off = j * 8u64
+                        let r = x86_cpu.sse_arith64(fop, std.f64.from_bits(buf_rd_le(b0, off, 8u64)), std.f64.from_bits(buf_rd_le(b1, off, 8u64)))
+                        buf_wr_le(mut b0, off, 8u64, std.f64.to_bits(r))
+                    }
+                } else {
+                    for j in 0u64..chunk {
+                        let off = j * 4u64
+                        let r = x86_cpu.sse_arith32(fop, std.f32.from_bits(buf_rd_le(b0, off, 4u64).to_u32()), std.f32.from_bits(buf_rd_le(b1, off, 4u64).to_u32()))
+                        buf_wr_le(mut b0, off, 4u64, std.f32.to_bits(r).to_u64())
+                    }
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(a0, b0, nbytes)
+                a0 += nbytes
+                a1 += nbytes
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, elem)
+            (done, false)
+        }
+        LK_SAXPY_FLOAT => {
+            if cpu.jx.mxcsr != x86_cpu.MXCSR_DEFAULT { return (0u64, true) }
+            let .Some(ax) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(ay) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, elem, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if !check_two_nonoverlap(ax, ay, run, elem, elem, true) { return (0u64, true) }
+            let is_sd = (p.sub & 1u8) != 0u8
+            let add_op: u8 = if (p.sub & 2u8) != 0u8 { 1u8 } else { 0u8 }
+            let (k_lo, _) = cpu.xmm_get(p.r_acc)
+            let a32 = std.f32.from_bits(k_lo.to_u32())
+            let a64 = std.f64.from_bits(k_lo)
+            let bx: [u8; 256] = [0u8; 256]
+            let by: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let cx = page_chunk_elems(ax, run - done, elem, LOOP_CHUNK_BYTES)
+                let cy = page_chunk_elems(ay, run - done, elem, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(cx, cy)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * elem
+                port_guest_mem.GuestMemSys.read_into(ax, mut bx, nbytes)
+                port_guest_mem.GuestMemSys.read_into(ay, mut by, nbytes)
+                tso_after_read(tso)
+                if is_sd {
+                    for j in 0u64..chunk {
+                        let off = j * 8u64
+                        let pr = x86_cpu.sse_arith64(2u8, std.f64.from_bits(buf_rd_le(bx, off, 8u64)), a64)
+                        let r = x86_cpu.sse_arith64(add_op, pr, std.f64.from_bits(buf_rd_le(by, off, 8u64)))
+                        buf_wr_le(mut by, off, 8u64, std.f64.to_bits(r))
+                    }
+                } else {
+                    for j in 0u64..chunk {
+                        let off = j * 4u64
+                        let pr = x86_cpu.sse_arith32(2u8, std.f32.from_bits(buf_rd_le(bx, off, 4u64).to_u32()), a32)
+                        let r = x86_cpu.sse_arith32(add_op, pr, std.f32.from_bits(buf_rd_le(by, off, 4u64).to_u32()))
+                        buf_wr_le(mut by, off, 4u64, std.f32.to_bits(r).to_u64())
+                    }
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(ay, by, nbytes)
+                ax += nbytes
+                ay += nbytes
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, elem)
+            (done, false)
+        }
+        LK_ASCII_CASE => {
+            let .Some(src) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, 1u64, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(dst) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, 1u64, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if !check_two_nonoverlap(src, dst, run, 1u64, 1u64, true) { return (0u64, true) }
+            let lo = (p.imm1 & 0xFFi32).to_u32()
+            let span = ((p.imm1 >> 8) & 0xFFi32).to_u32()
+            let delta = ((p.imm1 >> 16) & 0xFFi32).to_i8().to_i32()
+            let is_lt = (p.sub & 1u8) != 0u8
+            let buf: [u8; 256] = [0u8; 256]
+            let done: u64 = 0u64
+            while done < run {
+                let cs = page_chunk_elems(src, run - done, 1u64, LOOP_CHUNK_BYTES)
+                let cd = page_chunk_elems(dst, run - done, 1u64, LOOP_CHUNK_BYTES)
+                let chunk = loop_min_u64(cs, cd)
+                if chunk == 0u64 { break }
+                port_guest_mem.GuestMemSys.read_into(src, mut buf, chunk)
+                tso_after_read(tso)
+                for j in 0u64..chunk {
+                    let c = buf[j].to_u32()
+                    let d = c - lo
+                    let hit = if is_lt { d < span } else { d <= span }
+                    if hit {
+                        buf[j] = ((c.cast_signed() + delta) & 0xFFi32).to_u8()
+                    }
+                }
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.write_from(dst, buf, chunk)
+                src += chunk
+                dst += chunk
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, 1u64)
+            (done, false)
+        }
+        LK_VEC_FILL_COPY => {
+            let is_vex = (p.sub & 1u8) != 0u8
+            if is_vex && cpu.jx.zmm_hi_dirty != 0u16 {
+                return (0u64, true)
+            }
+            let is_256 = (p.sub & 2u8) != 0u8
+            let is_copy = (p.sub & 4u8) != 0u8
+            let ve: u64 = if is_256 { 32u64 } else { 16u64 }
+            if !is_copy {
+                let .Some(dst) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, ve, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+                let (w0, w1, w2, w3) = if is_256 {
+                    cpu.ymm_get(p.r_acc)
+                } else {
+                    let (lo, hi) = cpu.xmm_get(p.r_acc)
+                    (lo, hi, 0u64, 0u64)
+                }
+                let pat: [u8; 256] = [0u8; 256]
+                let off: u64 = 0u64
+                while off < LOOP_CHUNK_BYTES {
+                    buf_wr_le(mut pat, off, 8u64, w0)
+                    buf_wr_le(mut pat, off + 8u64, 8u64, w1)
+                    if is_256 {
+                        buf_wr_le(mut pat, off + 16u64, 8u64, w2)
+                        buf_wr_le(mut pat, off + 24u64, 8u64, w3)
+                    }
+                    off += ve
+                }
+                let done: u64 = 0u64
+                while done < run {
+                    let chunk = page_chunk_elems(dst, run - done, ve, LOOP_CHUNK_BYTES)
+                    if chunk == 0u64 { break }
+                    let nbytes = chunk * ve
+                    tso_before_write(tso)
+                    port_guest_mem.GuestMemSys.write_from(dst, pat, nbytes)
+                    dst += nbytes
+                    done += chunk
+                }
+                commit_counted_regs(mut cpu, p, done, ve)
+                return (done, false)
+            }
+            let .Some(src) = resolve_stream_addr(cpu, p.r_ptr0, p.disp0, sc0, gs0, idx0, pre0, ve, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            let .Some(dst) = resolve_stream_addr(cpu, p.r_ptr1, p.disp1, sc1, gs1, idx1, pre1, ve, p.r_cnt, cw, p.step0, gs_base, mut run) else { return (0u64, false) }
+            if src == dst || !check_two_nonoverlap(src, dst, run, ve, ve, false) { return (0u64, true) }
+            let done: u64 = 0u64
+            while done < run {
+                let cs = page_chunk_elems(src, run - done, ve, LOOP_PAGE_BYTES)
+                let cd = page_chunk_elems(dst, run - done, ve, LOOP_PAGE_BYTES)
+                let chunk = loop_min_u64(cs, cd)
+                if chunk == 0u64 { break }
+                let nbytes = chunk * ve
+                tso_before_write(tso)
+                port_guest_mem.GuestMemSys.copy(dst, src, nbytes)
+                tso_after_read(tso)
+                src += nbytes
+                dst += nbytes
+                done += chunk
+            }
+            commit_counted_regs(mut cpu, p, done, ve)
+            (done, false)
+        }
+        _ => (0u64, true)
+    }
 }
