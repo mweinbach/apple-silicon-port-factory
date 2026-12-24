@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/{custom_cp,ui_list,property_names}.rs,
+// crates/win32-rt/src/misc/coml2.rs, and Wine 12.0-rc2 dlls/ntdll/{locale.c,locale_private.h},
+// include/winternl.h, and ReactOS dll/ntdll/rtl/uilist.c.
+// Copyright (C) 2000, 2004, 2019, 2022 Alexandre Julliard and the Wine project.
+
+/// Caller-supplied NLS code-page tables (5 exports), `RtlConvertUiListToApiList`
+/// (1 export), and OLE 5-bit property-set name GUID codecs (2 exports).
+namespace win32_ntdll_core
+
+// CpTableInfo (64 B):
+//   code_page@0:u16, max_char_size@2:u16, default_char@4:u16, uni_default_char@6:u16,
+//   trans_default_char@8:u16, trans_uni_default_char@10:u16, dbcs@12:u16,
+//   lead_byte@14:[u8;12], pad@26:[u8;6], multi_byte@32:u64, wide_char@40:u64,
+//   dbcs_ranges@48:u64, dbcs_offsets@56:u64
+priv const CP_TABLE_SIZE: u64 = 64u64
+priv const NLS_TABLE_SIZE: u64 = 144u64
+
+@derive(Copy, Eq, Show)
+priv struct CpTable {
+    code_page: u16
+    max_char_size: u16
+    default_char: u16
+    uni_default_char: u16
+    trans_default_char: u16
+    trans_uni_default_char: u16
+    dbcs: u16
+    lead_byte: [u8; 12]
+    multi_byte: u64
+    wide_char: u64
+    dbcs_ranges: u64
+    dbcs_offsets: u64
+}
+
+priv fn write_cp_table(out: u64, t: CpTable) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u16(out, t.code_page)
+    let _ = wr_u16(out + 2u64, t.max_char_size)
+    let _ = wr_u16(out + 4u64, t.default_char)
+    let _ = wr_u16(out + 6u64, t.uni_default_char)
+    let _ = wr_u16(out + 8u64, t.trans_default_char)
+    let _ = wr_u16(out + 10u64, t.trans_uni_default_char)
+    let _ = wr_u16(out + 12u64, t.dbcs)
+    let _ = wr_bytes(out + 14u64, t.lead_byte)
+    let _ = zero_bytes(out + 26u64, 6u64)
+    let _ = wr_u64(out + 32u64, t.multi_byte)
+    let _ = wr_u64(out + 40u64, t.wide_char)
+    let _ = wr_u64(out + 48u64, t.dbcs_ranges)
+    let _ = wr_u64(out + 56u64, t.dbcs_offsets)
+}
+
+@overflow(wrap)
+priv fn parse_code_page(file: u64) -> Option<CpTable> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if file == 0u64 || !mem_readable(file, 4u64) { return .None }
+    let .Some(cp) = rd_u16(file + 2u64) else { return .None }
+    let zeros: [u8; 12] = [0u8; 12]
+    if cp == 65001u16 {
+        return .Some(CpTable {
+            code_page: cp
+            max_char_size: 4u16
+            default_char: 0x3Fu16
+            uni_default_char: 0xFFFDu16
+            trans_default_char: 0x3Fu16
+            trans_uni_default_char: 0x3Fu16
+            dbcs: 0u16
+            lead_byte: zeros
+            multi_byte: 0u64
+            wide_char: 0u64
+            dbcs_ranges: 0u64
+            dbcs_offsets: 0u64
+        })
+    }
+    let .Some(hw16) = rd_u16(file) else { return .None }
+    let header_words = hw16.to_u64()
+    if header_words < 13u64 || !mem_readable(file, (header_words + 259u64) * 2u64) {
+        return .None
+    }
+    let block = file + header_words * 2u64
+    let wide_offset = (rd_u16(block) ?? 0u16).to_u64()
+    let multi_byte = block + 2u64
+    let glyphs = (rd_u16(multi_byte + 256u64 * 2u64) ?? 0u16) != 0u16
+    let dbcs_ranges = multi_byte + (if glyphs { 513u64 } else { 257u64 }) * 2u64
+    if glyphs && !mem_readable(dbcs_ranges, 2u64) { return .None }
+    let dbcs = (rd_u16(dbcs_ranges) ?? 0u16) != 0u16
+    let lead: [u8; 12] = [0u8; 12]
+    if rd_bytes(file + 14u64, 12u64) is .Some(lb) {
+        for i in 0u64..12u64 { lead[i] = lb[i] }
+    }
+    .Some(CpTable {
+        code_page: cp
+        max_char_size: rd_u16(file + 4u64) ?? 0u16
+        default_char: rd_u16(file + 6u64) ?? 0u16
+        uni_default_char: rd_u16(file + 8u64) ?? 0u16
+        trans_default_char: rd_u16(file + 10u64) ?? 0u16
+        trans_uni_default_char: rd_u16(file + 12u64) ?? 0u16
+        dbcs: if dbcs { 1u16 } else { 0u16 }
+        lead_byte: lead
+        multi_byte
+        wide_char: multi_byte + wide_offset * 2u64
+        dbcs_ranges
+        dbcs_offsets: if dbcs { dbcs_ranges + 2u64 } else { 0u64 }
+    })
+}
+
+pub fn rtl_init_code_page_table(file: u64, out: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if out != 0u64 && mem_writable(out, CP_TABLE_SIZE) {
+        if parse_code_page(file) is .Some(t) {
+            write_cp_table(out, t)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn rtl_init_nls_tables(ansi_va: u64, oem_va: u64, case_va: u64, out: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if out == 0u64 || case_va == 0u64 || !mem_writable(out, NLS_TABLE_SIZE) || !mem_readable(case_va, 4u64) {
+        return
+    }
+    let .Some(ansi) = parse_code_page(ansi_va) else { return }
+    let .Some(oem) = parse_code_page(oem_va) else { return }
+    let upper = case_va + 4u64
+    let upper_len = (rd_u16(case_va + 2u64) ?? 0u16).to_u64()
+    write_cp_table(out, oem)
+    write_cp_table(out + CP_TABLE_SIZE, ansi)
+    let _ = wr_u64(out + 128u64, upper)
+    let _ = wr_u64(out + 136u64, upper + upper_len * 2u64)
+}
+
+pub fn rtl_custom_cp_to_unicode_n(
+    info: u64,
+    dst: u64,
+    capacity: u32,
+    written: u64,
+    src: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if info == 0u64 || (dst == 0u64 && capacity != 0u32) || (src == 0u64 && bytes != 0u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let read = 0u64
+    let units = 0u64
+    let limit = (capacity / 2u32).to_u64()
+    let total = bytes.to_u64()
+    if limit != 0u64 && total != 0u64 {
+        let single = rd_u64(info + 32u64) ?? 0u64
+        let offsets = rd_u64(info + 56u64) ?? 0u64
+        if single == 0u64 { return STATUS_INVALID_PARAMETER }
+        while read < total && units < limit {
+            let first = (rd_u8(src + read) ?? 0u8).to_u64()
+            read += 1u64
+            let offset = if offsets != 0u64 && read < total {
+                (rd_u16(offsets + first * 2u64) ?? 0u16).to_u64()
+            } else {
+                0u64
+            }
+            let unit = if offset != 0u64 {
+                let second = (rd_u8(src + read) ?? 0u8).to_u64()
+                read += 1u64
+                rd_u16(offsets + (offset + second) * 2u64) ?? 0u16
+            } else {
+                rd_u16(single + first * 2u64) ?? 0u16
+            }
+            let _ = wr_u16(dst + units * 2u64, unit)
+            units += 1u64
+        }
+    }
+    if written != 0u64 {
+        let _ = wr_u32(written, (units * 2u64).to_u32())
+    }
+    STATUS_SUCCESS
+}
+
+priv fn ascii_upper_u16(u: u16) -> u16 {
+    if u >= 0x61u16 && u <= 0x7Au16 { u - 0x20u16 } else { u }
+}
+
+priv fn nls_upper(unit: u16) -> u16 needs { NtdllCoreHost } {
+    if (unit >= 0x1F80u16 && unit <= 0x1F87u16)
+        || (unit >= 0x1F90u16 && unit <= 0x1F97u16)
+        || (unit >= 0x1FA0u16 && unit <= 0x1FA7u16)
+    {
+        return unit + 8u16
+    }
+    if unit == 0x1FB3u16 || unit == 0x1FC3u16 || unit == 0x1FF3u16 { return unit + 9u16 }
+    if unit == 0x0277u16 { return 0xA7DDu16 }
+    if unit == 0x027Cu16 { return 0xA7E2u16 }
+    if unit == 0xAB4Bu16 || unit == 0xAB4Cu16 { return unit + 0x21u16 }
+    if unit < 0x80u16 { return ascii_upper_u16(unit) }
+    if NtdllCoreHost.nls_case_unit(unit, true) is .Some(up) {
+        if up == unit { return up }
+        if NtdllCoreHost.nls_case_unit(up, false) is .Some(lo) && lo == unit {
+            return up
+        }
+        return unit
+    }
+    unit
+}
+
+priv fn encode_custom_cp(
+    info: u64,
+    dst: u64,
+    capacity: u32,
+    written: u64,
+    src: u64,
+    bytes: u32,
+    upper: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if info == 0u64 || (dst == 0u64 && capacity != 0u32) || (src == 0u64 && bytes != 0u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let used = 0u64
+    let cap = capacity.to_u64()
+    let units = (bytes / 2u32).to_u64()
+    if cap != 0u64 && units != 0u64 {
+        let table = rd_u64(info + 40u64) ?? 0u64
+        let dbcs = (rd_u16(info + 12u64) ?? 0u16) != 0u16
+        if table == 0u64 { return STATUS_INVALID_PARAMETER }
+        for i in 0u64..units {
+            if used == cap { break }
+            let unit = rd_u16(src + i * 2u64) ?? 0u16
+            let idx = (if upper { nls_upper(unit) } else { unit }).to_u64()
+            let mapping = if dbcs {
+                rd_u16(table + idx * 2u64) ?? 0u16
+            } else {
+                (rd_u8(table + idx) ?? 0u8).to_u16()
+            }
+            if mapping > 0xFFu16 {
+                if cap - used < 2u64 { break }
+                let _ = wr_u8(dst + used, ((mapping >> 8u16) & 0xFFu16).to_u8())
+                used += 1u64
+            }
+            let _ = wr_u8(dst + used, (mapping & 0xFFu16).to_u8())
+            used += 1u64
+        }
+    }
+    if written != 0u64 {
+        let _ = wr_u32(written, used.to_u32())
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_unicode_to_custom_cp_n(info: u64, dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    encode_custom_cp(info, dst, cap, written, src, bytes, false)
+}
+
+pub fn rtl_upcase_unicode_to_custom_cp_n(info: u64, dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    encode_custom_cp(info, dst, cap, written, src, bytes, true)
+}
+
+// ---------------------------------------------------------------------------
+// RtlConvertUiListToApiList (`ui_list.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn is_ui_sep(ch: u16, space_sep: bool) -> bool {
+    ch == 0x2Cu16 || ch == 0x3Bu16 || ch == 0x09u16 || (space_sep && ch == 0x20u16)
+}
+
+priv fn is_ui_trim(ch: u16) -> bool {
+    ch == 0x20u16 || ch == 0x09u16
+}
+
+priv fn flush_ui_item(mut item: Vec<u16>, mut dest: Vec<u16>) {
+    while !item.is_empty() && is_ui_trim(item[item.len() - 1u64]) {
+        let _ = (try item.pop()).is_ok()
+    }
+    let start = 0u64
+    while start < item.len() && is_ui_trim(item[start]) {
+        start += 1u64
+    }
+    if start < item.len() {
+        if !dest.is_empty() { dest.push(0x2Cu16) }
+        for i in start..item.len() {
+            dest.push(item[i])
+        }
+    }
+    item.clear()
+}
+
+pub fn rtl_convert_ui_list_to_api_list(
+    mut st: NtdllCoreState,
+    ui_list: u64,
+    api_list: u64,
+    space_as_separator: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ui_list == 0u64 || api_list == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !mem_readable(ui_list, 16u64) || !mem_writable(api_list, 16u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let in_len = rd_u16(ui_list) ?? 0u16
+    let in_max = rd_u16(ui_list + 2u64) ?? 0u16
+    let in_buf = rd_u64(ui_list + 8u64) ?? 0u64
+    if (in_len & 1u16) != 0u16 || (in_max & 1u16) != 0u16 || in_len > in_max {
+        return STATUS_INVALID_PARAMETER
+    }
+    if in_len == 0u16 {
+        let _ = zero_bytes(api_list, 16u64)
+        return STATUS_SUCCESS
+    }
+    if in_buf == 0u64 { return STATUS_INVALID_PARAMETER }
+    let byte_len = in_len.to_u64()
+    if !mem_readable(in_buf, byte_len) { return STATUS_ACCESS_VIOLATION }
+    let .Some(raw) = rd_bytes(in_buf, byte_len) else { return STATUS_ACCESS_VIOLATION }
+    let space_sep = space_as_separator != 0u8
+    let out_units: Vec<u16> = []
+    let item: Vec<u16> = []
+    let n = byte_len / 2u64
+    for i in 0u64..n {
+        let ch = raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8u16)
+        if ch == 0u16 { break }
+        if is_ui_sep(ch, space_sep) {
+            flush_ui_item(mut item, mut out_units)
+        } else {
+            item.push(ch)
+        }
+    }
+    flush_ui_item(mut item, mut out_units)
+    if out_units.is_empty() {
+        let _ = zero_bytes(api_list, 16u64)
+        return STATUS_SUCCESS
+    }
+    let out_bytes = out_units.len() * 2u64
+    let alloc_bytes = out_bytes + 2u64
+    if alloc_bytes > std.u16.MAX.to_u64() { return STATUS_NO_MEMORY }
+    let buf = alloc_guest_heap(mut st, alloc_bytes, false)
+    if buf == 0u64 { return STATUS_NO_MEMORY }
+    for i in 0u64..out_units.len() {
+        let _ = wr_u16(buf + i * 2u64, out_units[i])
+    }
+    let _ = wr_u16(buf + out_bytes, 0u16)
+    let _ = wr_u16(api_list, out_bytes.to_u16())
+    let _ = wr_u16(api_list + 2u64, alloc_bytes.to_u16())
+    let _ = wr_u32(api_list + 4u64, 0u32)
+    let _ = wr_u64(api_list + 8u64, buf)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// RtlGuidToPropertySetName / RtlPropertySetNameToGuid (`property_names.rs` + `coml2.rs`)
+// ---------------------------------------------------------------------------
+
+priv const PROP_MAX_NAME: u64 = 27u64
+priv const FMT_MAP: [u8; 32] = [
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+    'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5',
+]
+// f29f85e0-4ff9-1068-ab91-08002b27b3d9
+priv const FMTID_SUMMARY_INFO: [u8; 16] = [
+    0xE0u8, 0x85u8, 0x9Fu8, 0xF2u8, 0xF9u8, 0x4Fu8, 0x68u8, 0x10u8,
+    0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8,
+]
+// d5cdd502-2e9c-101b-9397-08002b2cf9ae
+priv const FMTID_DOC_SUMMARY_INFO: [u8; 16] = [
+    0x02u8, 0xD5u8, 0xCDu8, 0xD5u8, 0x9Cu8, 0x2Eu8, 0x1Bu8, 0x10u8,
+    0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8,
+]
+// d5cdd505-2e9c-101b-9397-08002b2cf9ae
+priv const FMTID_USER_DEFINED_PROPS: [u8; 16] = [
+    0x05u8, 0xD5u8, 0xCDu8, 0xD5u8, 0x9Cu8, 0x2Eu8, 0x1Bu8, 0x10u8,
+    0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8,
+]
+
+priv fn eq_bytes16(a: [u8], b: [u8; 16]) -> bool {
+    if a.len() != 16u64 { return false }
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn write_ascii_wide_z(dst: u64, prefix: u16, s: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u16(dst, prefix)
+    for i in 0u64..s.len() {
+        let _ = wr_u16(dst + (i + 1u64) * 2u64, s.byte(i).to_u16())
+    }
+    let _ = wr_u16(dst + (s.len() + 1u64) * 2u64, 0u16)
+    (s.len() + 1u64).to_u32()
+}
+
+pub fn rtl_guid_to_property_set_name(id_va: u64, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if id_va == 0u64 || name_va == 0u64 { return 0u32 }
+    let .Some(bytes) = rd_bytes(id_va, 16u64) else { return 0u32 }
+    if eq_bytes16(bytes.view_of(), FMTID_SUMMARY_INFO) {
+        return write_ascii_wide_z(name_va, 5u16, "SummaryInformation")
+    }
+    if eq_bytes16(bytes.view_of(), FMTID_DOC_SUMMARY_INFO) || eq_bytes16(bytes.view_of(), FMTID_USER_DEFINED_PROPS) {
+        return write_ascii_wide_z(name_va, 5u16, "DocumentSummaryInformation")
+    }
+    let out: [u16; 32] = [0u16; 32]
+    out[0u64] = 5u16
+    let pos = 1u64
+    let idx = 0u64
+    let bits_remaining = 8u32
+    while idx < 16u64 {
+        let val = (bytes[idx] >> (8u32 - bits_remaining).to_u8()).to_u32()
+        if bits_remaining >= 5u32 {
+            let ch = FMT_MAP[(val & 0x1Fu32).to_u64()]
+            if bits_remaining == 8u32 && ch >= 'a' && ch <= 'z' {
+                ch = ch - 32u8
+            }
+            out[pos] = ch.to_u16()
+            pos += 1u64
+            bits_remaining -= 5u32
+            if bits_remaining == 0u32 {
+                idx += 1u64
+                bits_remaining = 8u32
+            }
+        } else {
+            idx += 1u64
+            if idx < 16u64 {
+                val = val | (bytes[idx].to_u32() << bits_remaining)
+            }
+            out[pos] = FMT_MAP[(val & 0x1Fu32).to_u64()].to_u16()
+            pos += 1u64
+            bits_remaining += 3u32
+        }
+    }
+    out[pos] = 0u16
+    for i in 0u64..(pos + 1u64) {
+        let _ = wr_u16(name_va + i * 2u64, out[i])
+    }
+    pos.to_u32()
+}
+
+priv fn eq_units_ascii_ci(units: [u16], prefix: u16, s: str) -> bool {
+    if units.len() != s.len() + 1u64 { return false }
+    if units[0u64] != prefix { return false }
+    for i in 0u64..s.len() {
+        let u = units[i + 1u64]
+        let b = s.byte(i).to_u16()
+        let lu = if u >= 0x41u16 && u <= 0x5Au16 { u + 0x20u16 } else { u }
+        let lb = if b >= 0x41u16 && b <= 0x5Au16 { b + 0x20u16 } else { b }
+        if lu != lb { return false }
+    }
+    true
+}
+
+pub fn rtl_property_set_name_to_guid(count: u32, name_va: u64, id_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let len = count.to_u64()
+    if name_va == 0u64 || id_va == 0u64 || len == 0u64 || len > PROP_MAX_NAME {
+        return STATUS_INVALID_PARAMETER
+    }
+    let units: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let .Some(u) = rd_u16(name_va + i * 2u64) else { return STATUS_INVALID_PARAMETER }
+        units.push(u)
+    }
+    if units[0u64] != 5u16 { return STATUS_INVALID_PARAMETER }
+    for i in 0u64..len {
+        if units[i] == 0u16 { return STATUS_INVALID_PARAMETER }
+    }
+    if eq_units_ascii_ci(units.view_of(), 5u16, "DocumentSummaryInformation") {
+        let _ = wr_bytes(id_va, FMTID_DOC_SUMMARY_INFO)
+        return STATUS_SUCCESS
+    }
+    if eq_units_ascii_ci(units.view_of(), 5u16, "SummaryInformation") {
+        let _ = wr_bytes(id_va, FMTID_SUMMARY_INFO)
+        return STATUS_SUCCESS
+    }
+    if len < 27u64 { return STATUS_INVALID_PARAMETER }
+    let bytes: [u8; 16] = [0u8; 16]
+    let byte_idx = 0u64
+    let started = false
+    let str_idx = 0u64
+    let bits = 0u32
+    while bits < 128u32 {
+        let bits_used = bits % 8u32
+        if bits_used == 0u32 {
+            if started { byte_idx += 1u64 } else { started = true }
+        }
+        str_idx += 1u64
+        if str_idx >= len { return STATUS_INVALID_PARAMETER }
+        let ch = units[str_idx]
+        let val = if ch >= 0x41u16 && ch <= 0x5Au16 {
+            (ch - 0x41u16).to_u32()
+        } else if ch >= 0x61u16 && ch <= 0x7Au16 {
+            (ch - 0x61u16).to_u32()
+        } else if ch >= 0x30u16 && ch <= 0x35u16 {
+            (ch - 0x30u16).to_u32() + 26u32
+        } else {
+            return STATUS_INVALID_PARAMETER
+        }
+        bytes[byte_idx] = bytes[byte_idx] | ((val << bits_used) & 0xFFu32).to_u8()
+        let bits_stored = if 8u32 - bits_used < 5u32 { 8u32 - bits_used } else { 5u32 }
+        if bits_stored < 5u32 {
+            let rem = val >> (8u32 - bits_used)
+            if bits + bits_stored == 128u32 {
+                if rem != 0u32 { return STATUS_INVALID_PARAMETER }
+                break
+            }
+            byte_idx += 1u64
+            bytes[byte_idx] = bytes[byte_idx] | (rem & 0xFFu32).to_u8()
+        }
+        bits += 5u32
+    }
+    let _ = wr_bytes(id_va, bytes)
+    STATUS_SUCCESS
+}

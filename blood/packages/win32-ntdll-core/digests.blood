@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/digests.rs and Wine 12.0-rc2
+// dlls/ntdll/crypt.c.
+// Copyright 2001 Nikos Mavroyanopoulos, 2004 Hans Leidekker and Filip Navara.
+// Based on public domain code by Steve Reid (SHA-1) and Colin Plumb (MD4 and MD5).
+
+/// Caller-owned `A_SHA` (SHA-1), `MD4`, and `MD5` streaming contexts.
+///
+/// Preserves the exact unaligned NT struct layouts (`ShaCtx` 116 B, `Md4Ctx`
+/// 104 B, `Md5Ctx` 104 B) so guests may inspect or copy partially consumed
+/// contexts. All 64-byte compression rounds are delegated through
+/// `NtdllCoreHost` (`sha1_compress`, `md4_compress`, `md5_compress`) — zero
+/// `std.crypto` and zero hand-rolled cryptographic compression here. Under
+/// `NtdllCoreHost.Unavailable`, block compression fails closed without writing
+/// a fabricated digest.
+namespace win32_ntdll_core
+
+// ShaCtx (116 bytes): reserved[6]@0, state[5]@24, bytes[2]@44 (high, low), buffer[64]@52
+priv const SHA_OFF_STATE: u64 = 24u64
+priv const SHA_OFF_BYTES: u64 = 44u64
+priv const SHA_OFF_BUFFER: u64 = 52u64
+
+// Md4Ctx (104 bytes): state[4]@0, bits[2]@16 (low, high), buffer[64]@24, digest[16]@88
+priv const MD4_OFF_STATE: u64 = 0u64
+priv const MD4_OFF_BITS: u64 = 16u64
+priv const MD4_OFF_BUFFER: u64 = 24u64
+priv const MD4_OFF_DIGEST: u64 = 88u64
+
+// Md5Ctx (104 bytes): bits:u64@0, state[4]@8, buffer[64]@24, digest[16]@88
+priv const MD5_OFF_BITS: u64 = 0u64
+priv const MD5_OFF_STATE: u64 = 8u64
+priv const MD5_OFF_BUFFER: u64 = 24u64
+priv const MD5_OFF_DIGEST: u64 = 88u64
+
+priv fn write_be32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 4] = [
+        ((v >> 24u32) & 0xFFu32).to_u8()
+        ((v >> 16u32) & 0xFFu32).to_u8()
+        ((v >> 8u32) & 0xFFu32).to_u8()
+        (v & 0xFFu32).to_u8()
+    ]
+    let _ = wr_bytes(va, b)
+}
+
+priv fn u64_to_be_bytes(v: u64) -> [u8; 8] {
+    [
+        ((v >> 56u64) & 0xFFu64).to_u8()
+        ((v >> 48u64) & 0xFFu64).to_u8()
+        ((v >> 40u64) & 0xFFu64).to_u8()
+        ((v >> 32u64) & 0xFFu64).to_u8()
+        ((v >> 24u64) & 0xFFu64).to_u8()
+        ((v >> 16u64) & 0xFFu64).to_u8()
+        ((v >> 8u64) & 0xFFu64).to_u8()
+        (v & 0xFFu64).to_u8()
+    ]
+}
+
+priv fn u64_to_le_bytes(v: u64) -> [u8; 8] {
+    [
+        (v & 0xFFu64).to_u8()
+        ((v >> 8u64) & 0xFFu64).to_u8()
+        ((v >> 16u64) & 0xFFu64).to_u8()
+        ((v >> 24u64) & 0xFFu64).to_u8()
+        ((v >> 32u64) & 0xFFu64).to_u8()
+        ((v >> 40u64) & 0xFFu64).to_u8()
+        ((v >> 48u64) & 0xFFu64).to_u8()
+        ((v >> 56u64) & 0xFFu64).to_u8()
+    ]
+}
+
+priv fn make_padding(used: u64, bit_len: [u8; 8]) -> Vec<u8> {
+    let pad = if used < 56u64 { 56u64 - used } else { 120u64 - used }
+    let out: Vec<u8> = Vec.with_capacity(pad + 8u64)
+    out.push(0x80u8)
+    for _ in 1u64..pad {
+        out.push(0u8)
+    }
+    for i in 0u64..8u64 {
+        out.push(bit_len[i])
+    }
+    move out
+}
+
+priv fn load_block_prefix(buf_va: u64, used: u64) -> [u8; 64] needs { port_guest_mem.GuestMemSys } {
+    let block: [u8; 64] = [0u8; 64]
+    if used > 0u64 {
+        if rd_bytes(buf_va, used) is .Some(pre) {
+            for i in 0u64..used {
+                block[i] = pre[i]
+            }
+        }
+    }
+    block
+}
+
+priv fn sha_absorb_guest(
+    buf_va: u64,
+    init_used: u64,
+    src_va: u64,
+    init_len: u64,
+    mut state: [u32; 5],
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let used = init_used
+    let len = init_len
+    let src = src_va
+    if len < 64u64 - used {
+        return copy_bytes(buf_va + used, src, len)
+    }
+    let block = load_block_prefix(buf_va, used)
+    while len >= 64u64 - used {
+        let take = 64u64 - used
+        let .Some(chunk) = rd_bytes(src, take) else { return false }
+        for i in 0u64..take {
+            block[used + i] = chunk[i]
+        }
+        let .Some(res) = NtdllCoreHost.sha1_compress(state, block) else { return false }
+        state = res.state
+        block = res.schedule
+        src += take
+        len -= take
+        used = 0u64
+    }
+    if len > 0u64 {
+        let .Some(tail) = rd_bytes(src, len) else { return false }
+        for i in 0u64..len {
+            block[i] = tail[i]
+        }
+    }
+    wr_bytes(buf_va, block)
+}
+
+priv fn sha_absorb_slice(
+    buf_va: u64,
+    init_used: u64,
+    data: [u8],
+    mut state: [u32; 5],
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let used = init_used
+    let len = data.len()
+    let pos = 0u64
+    if len < 64u64 - used {
+        return wr_bytes(buf_va + used, data)
+    }
+    let block = load_block_prefix(buf_va, used)
+    while len >= 64u64 - used {
+        let take = 64u64 - used
+        for i in 0u64..take {
+            block[used + i] = data[pos + i]
+        }
+        let .Some(res) = NtdllCoreHost.sha1_compress(state, block) else { return false }
+        state = res.state
+        block = res.schedule
+        pos += take
+        len -= take
+        used = 0u64
+    }
+    for i in 0u64..len {
+        block[i] = data[pos + i]
+    }
+    wr_bytes(buf_va, block)
+}
+
+pub fn a_sha_init(ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 { return }
+    let _ = wr_u32(ctx + SHA_OFF_STATE, 0x6745_2301u32)
+    let _ = wr_u32(ctx + SHA_OFF_STATE + 4u64, 0xEFCD_AB89u32)
+    let _ = wr_u32(ctx + SHA_OFF_STATE + 8u64, 0x98BA_DCFEu32)
+    let _ = wr_u32(ctx + SHA_OFF_STATE + 12u64, 0x1032_5476u32)
+    let _ = wr_u32(ctx + SHA_OFF_STATE + 16u64, 0xC3D2_E1F0u32)
+    let _ = wr_u32(ctx + SHA_OFF_BYTES, 0u32)
+    let _ = wr_u32(ctx + SHA_OFF_BYTES + 4u64, 0u32)
+}
+
+@overflow(wrap)
+pub fn a_sha_update(ctx: u64, buf: u64, len: u32) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ctx == 0u64 || buf == 0u64 || len == 0u32 { return }
+    let .Some(high) = rd_u32(ctx + SHA_OFF_BYTES) else { return }
+    let .Some(low) = rd_u32(ctx + SHA_OFF_BYTES + 4u64) else { return }
+    let new_low = low + len
+    let carry: u32 = if new_low < low { 1u32 } else { 0u32 }
+    // Wine also adds the top three bits of each input length to the high word.
+    let new_high = high + (len >> 29u32) + carry
+    let state: [u32; 5] = [
+        rd_u32(ctx + SHA_OFF_STATE) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 4u64) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 8u64) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 12u64) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 16u64) ?? 0u32
+    ]
+    if !sha_absorb_guest(ctx + SHA_OFF_BUFFER, (low & 63u32).to_u64(), buf, len.to_u64(), mut state) {
+        return
+    }
+    let _ = wr_u32(ctx + SHA_OFF_BYTES, new_high)
+    let _ = wr_u32(ctx + SHA_OFF_BYTES + 4u64, new_low)
+    for i in 0u64..5u64 {
+        let _ = wr_u32(ctx + SHA_OFF_STATE + i * 4u64, state[i])
+    }
+}
+
+@overflow(wrap)
+pub fn a_sha_final(ctx: u64, result: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ctx == 0u64 || result == 0u64 { return }
+    let .Some(high) = rd_u32(ctx + SHA_OFF_BYTES) else { return }
+    let .Some(low) = rd_u32(ctx + SHA_OFF_BYTES + 4u64) else { return }
+    let total_bytes = (high.to_u64() << 32u64) | low.to_u64()
+    let state: [u32; 5] = [
+        rd_u32(ctx + SHA_OFF_STATE) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 4u64) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 8u64) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 12u64) ?? 0u32
+        rd_u32(ctx + SHA_OFF_STATE + 16u64) ?? 0u32
+    ]
+    let pad = make_padding((low & 63u32).to_u64(), u64_to_be_bytes(total_bytes << 3u64))
+    if !sha_absorb_slice(ctx + SHA_OFF_BUFFER, (low & 63u32).to_u64(), pad.view_of(), mut state) {
+        return
+    }
+    for i in 0u64..5u64 {
+        write_be32(result + i * 4u64, state[i])
+    }
+    a_sha_init(ctx)
+}
+
+priv fn md_absorb_guest(
+    is_md5: bool,
+    buf_va: u64,
+    init_used: u64,
+    src_va: u64,
+    init_len: u64,
+    mut state: [u32; 4],
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let used = init_used
+    let len = init_len
+    let src = src_va
+    if len < 64u64 - used {
+        return copy_bytes(buf_va + used, src, len)
+    }
+    let block = load_block_prefix(buf_va, used)
+    while len >= 64u64 - used {
+        let take = 64u64 - used
+        let .Some(chunk) = rd_bytes(src, take) else { return false }
+        for i in 0u64..take {
+            block[used + i] = chunk[i]
+        }
+        let next = if is_md5 {
+            NtdllCoreHost.md5_compress(state, block)
+        } else {
+            NtdllCoreHost.md4_compress(state, block)
+        }
+        let .Some(ns) = next else { return false }
+        state = ns
+        src += take
+        len -= take
+        used = 0u64
+    }
+    if len > 0u64 {
+        let .Some(tail) = rd_bytes(src, len) else { return false }
+        for i in 0u64..len {
+            block[i] = tail[i]
+        }
+    }
+    wr_bytes(buf_va, block)
+}
+
+priv fn md_absorb_slice(
+    is_md5: bool,
+    buf_va: u64,
+    init_used: u64,
+    data: [u8],
+    mut state: [u32; 4],
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let used = init_used
+    let len = data.len()
+    let pos = 0u64
+    if len < 64u64 - used {
+        return wr_bytes(buf_va + used, data)
+    }
+    let block = load_block_prefix(buf_va, used)
+    while len >= 64u64 - used {
+        let take = 64u64 - used
+        for i in 0u64..take {
+            block[used + i] = data[pos + i]
+        }
+        let next = if is_md5 {
+            NtdllCoreHost.md5_compress(state, block)
+        } else {
+            NtdllCoreHost.md4_compress(state, block)
+        }
+        let .Some(ns) = next else { return false }
+        state = ns
+        pos += take
+        len -= take
+        used = 0u64
+    }
+    for i in 0u64..len {
+        block[i] = data[pos + i]
+    }
+    wr_bytes(buf_va, block)
+}
+
+priv fn write_md_iv(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(va, 0x6745_2301u32)
+    let _ = wr_u32(va + 4u64, 0xEFCD_AB89u32)
+    let _ = wr_u32(va + 8u64, 0x98BA_DCFEu32)
+    let _ = wr_u32(va + 12u64, 0x1032_5476u32)
+}
+
+priv fn read_md_state(va: u64) -> [u32; 4] needs { port_guest_mem.GuestMemSys } {
+    [
+        rd_u32(va) ?? 0u32
+        rd_u32(va + 4u64) ?? 0u32
+        rd_u32(va + 8u64) ?? 0u32
+        rd_u32(va + 12u64) ?? 0u32
+    ]
+}
+
+priv fn write_md_state(va: u64, st: [u32; 4]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..4u64 {
+        let _ = wr_u32(va + i * 4u64, st[i])
+    }
+}
+
+pub fn md4_init(ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 { return }
+    write_md_iv(ctx + MD4_OFF_STATE)
+    let _ = wr_u32(ctx + MD4_OFF_BITS, 0u32)
+    let _ = wr_u32(ctx + MD4_OFF_BITS + 4u64, 0u32)
+}
+
+@overflow(wrap)
+pub fn md4_update(ctx: u64, buf: u64, len: u32) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ctx == 0u64 || buf == 0u64 || len == 0u32 { return }
+    let .Some(low) = rd_u32(ctx + MD4_OFF_BITS) else { return }
+    let .Some(high) = rd_u32(ctx + MD4_OFF_BITS + 4u64) else { return }
+    let count = (high.to_u64() << 32u64) | low.to_u64()
+    let new_count = count + (len.to_u64() << 3u64)
+    let state = read_md_state(ctx + MD4_OFF_STATE)
+    if !md_absorb_guest(false, ctx + MD4_OFF_BUFFER, ((low >> 3u32) & 63u32).to_u64(), buf, len.to_u64(), mut state) {
+        return
+    }
+    let _ = wr_u32(ctx + MD4_OFF_BITS, low_u32(new_count))
+    let _ = wr_u32(ctx + MD4_OFF_BITS + 4u64, low_u32(new_count >> 32u64))
+    write_md_state(ctx + MD4_OFF_STATE, state)
+}
+
+pub fn md4_final(ctx: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ctx == 0u64 { return }
+    let .Some(low) = rd_u32(ctx + MD4_OFF_BITS) else { return }
+    let .Some(high) = rd_u32(ctx + MD4_OFF_BITS + 4u64) else { return }
+    let count = (high.to_u64() << 32u64) | low.to_u64()
+    let state = read_md_state(ctx + MD4_OFF_STATE)
+    let pad = make_padding(((low >> 3u32) & 63u32).to_u64(), u64_to_le_bytes(count))
+    if !md_absorb_slice(false, ctx + MD4_OFF_BUFFER, ((low >> 3u32) & 63u32).to_u64(), pad.view_of(), mut state) {
+        return
+    }
+    write_md_state(ctx + MD4_OFF_STATE, state)
+    write_md_state(ctx + MD4_OFF_DIGEST, state)
+}
+
+pub fn md5_init(ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    if ctx == 0u64 { return }
+    let _ = wr_u64(ctx + MD5_OFF_BITS, 0u64)
+    write_md_iv(ctx + MD5_OFF_STATE)
+}
+
+@overflow(wrap)
+pub fn md5_update(ctx: u64, data: u64, len: u32) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ctx == 0u64 || data == 0u64 || len == 0u32 { return }
+    let .Some(count) = rd_u64(ctx + MD5_OFF_BITS) else { return }
+    let new_count = count + (len.to_u64() << 3u64)
+    let state = read_md_state(ctx + MD5_OFF_STATE)
+    if !md_absorb_guest(true, ctx + MD5_OFF_BUFFER, (count >> 3u64) & 63u64, data, len.to_u64(), mut state) {
+        return
+    }
+    let _ = wr_u64(ctx + MD5_OFF_BITS, new_count)
+    write_md_state(ctx + MD5_OFF_STATE, state)
+}
+
+pub fn md5_final(ctx: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ctx == 0u64 { return }
+    let .Some(count) = rd_u64(ctx + MD5_OFF_BITS) else { return }
+    let state = read_md_state(ctx + MD5_OFF_STATE)
+    let pad = make_padding((count >> 3u64) & 63u64, u64_to_le_bytes(count))
+    if !md_absorb_slice(true, ctx + MD5_OFF_BUFFER, (count >> 3u64) & 63u64, pad.view_of(), mut state) {
+        return
+    }
+    write_md_state(ctx + MD5_OFF_STATE, state)
+    write_md_state(ctx + MD5_OFF_DIGEST, state)
+}

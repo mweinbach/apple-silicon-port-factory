@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/{io_cancel,scatter}.rs and Wine 12.0-rc2
+// dlls/ntdll/unix/file.c, server/{async,change}.c, dlls/ntdll/threadpool.c,
+// and include/winternl.h.
+// Copyright 1993 Erik Bos, 1996-2004 Alexandre Julliard, 2003 Eric Pouech,
+// 2006 Mike McCormack, 2006 Robert Shearman, 2014-2016 Sebastian Lackner
+// and Wine contributors.
+
+/// Native I/O cancellation, directory change notifications (`io_cancel.rs`,
+/// 4 exports), scatter/gather file I/O, flush, and I/O completion callbacks
+/// (`scatter.rs`, 5 exports).
+namespace win32_ntdll_core
+
+priv const FILE_NOTIFY_ALL: u32 = 0x0000_017Fu32
+
+priv fn write_iosb(iosb: u64, status: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !wr_u64(iosb + 8u64, info) || !wr_u32(iosb, status.cast_unsigned()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+priv fn cancel_file_io(handle: u64, io_tag: u64, io_status: u64, cur_thread_only: bool) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !mem_writable(io_status, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let status = NtdllCoreHost.cancel_io_file(handle, io_tag != 0u64, io_tag, cur_thread_only)
+    if status == STATUS_INVALID_HANDLE || status == STATUS_OBJECT_TYPE_MISMATCH {
+        return status
+    }
+    write_iosb(io_status, status, 0u64)
+}
+
+pub fn nt_cancel_io_file(handle: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    cancel_file_io(handle, 0u64, io_status, true)
+}
+
+pub fn nt_cancel_io_file_ex(handle: u64, io_tag: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    cancel_file_io(handle, io_tag, io_status, false)
+}
+
+pub fn nt_cancel_synchronous_io_file(thread: u64, io_tag: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !mem_writable(io_status, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let .Some(tid) = NtdllCoreHost.thread_tid_from_handle(thread) else {
+        if thread == win32_abi_core.CURRENT_PROCESS_HANDLE || NtdllCoreHost.is_known_handle(thread) {
+            return STATUS_OBJECT_TYPE_MISMATCH
+        }
+        return STATUS_INVALID_HANDLE
+    }
+    let ok = NtdllCoreHost.cancel_sync_io(tid, io_tag != 0u64, io_tag)
+    write_iosb(io_status, if ok { STATUS_SUCCESS } else { STATUS_NOT_FOUND }, 0u64)
+}
+
+priv fn validate_opt_event_no_reset(event: u64) -> i32 needs { NtdllCoreHost } {
+    if event == 0u64 { return STATUS_SUCCESS }
+    if NtdllCoreHost.handle_type_is_event(event) { return STATUS_SUCCESS }
+    if event == win32_abi_core.CURRENT_PROCESS_HANDLE
+        || event == win32_abi_core.CURRENT_THREAD_HANDLE
+        || NtdllCoreHost.is_known_handle(event)
+    {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    STATUS_INVALID_HANDLE
+}
+
+pub fn validate_opt_event_reset(event: u64) -> i32 needs { NtdllCoreHost } {
+    if event == 0u64 { return STATUS_SUCCESS }
+    if NtdllCoreHost.handle_type_is_event(event) {
+        let _ = NtdllCoreHost.event_reset(event)
+        return STATUS_SUCCESS
+    }
+    if NtdllCoreHost.is_known_handle(event) { STATUS_OBJECT_TYPE_MISMATCH } else { STATUS_INVALID_HANDLE }
+}
+
+pub fn nt_notify_change_directory_file(
+    handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    iosb: u64,
+    buffer: u64,
+    buffer_size: u32,
+    filter: u32,
+    watch_tree: u8,
+) -> i32 needs { NtdllCoreHost } {
+    if !mem_writable(iosb, 16u64) { return STATUS_ACCESS_VIOLATION }
+    if filter == 0u32 || (filter & (std.u32.MAX ^ FILE_NOTIFY_ALL)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if buffer_size != 0u32 && !mem_writable(buffer, buffer_size.to_u64()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if apc_routine != 0u64 {
+        if !NtdllCoreHost.has_guest_dispatcher() { return STATUS_NOT_SUPPORTED }
+        if !NtdllCoreHost.is_valid_guest_callback(apc_routine) { return STATUS_INVALID_PARAMETER }
+    }
+    let ev_st = validate_opt_event_no_reset(event)
+    if ev_st != STATUS_SUCCESS { return ev_st }
+    NtdllCoreHost.notify_change_directory(handle, event, apc_routine, apc_context, iosb, buffer, buffer_size, filter, watch_tree != 0u8)
+}
+
+// ---------------------------------------------------------------------------
+// Scatter/gather, completion callback, and flush (`scatter.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn transfer_scatter_gather(
+    is_read: bool,
+    handle: u64,
+    event: u64,
+    apc: u64,
+    context: u64,
+    iosb: u64,
+    segments: u64,
+    length: u32,
+    offset_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !is_read && (length % 4096u32) != 0u32 { return STATUS_INVALID_PARAMETER }
+    if iosb == 0u64 || !mem_writable(iosb, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let .Some(finfo) = NtdllCoreHost.file_info_for_handle(handle) else {
+        return if NtdllCoreHost.is_known_handle(handle) { STATUS_OBJECT_TYPE_MISMATCH } else { STATUS_INVALID_HANDLE }
+    }
+    if apc != 0u64 || !finfo.has_host_path { return STATUS_NOT_SUPPORTED }
+    if offset_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !mem_readable(offset_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    let .Some(off_raw) = rd_u64(offset_va) else { return STATUS_ACCESS_VIOLATION }
+    let off_i = off_raw.cast_signed()
+    if off_i < 0i64 { return STATUS_INVALID_PARAMETER }
+    let position = off_i.cast_unsigned()
+    let clean_ev = event & (std.u64.MAX ^ 1u64)
+    let ev_st = validate_opt_event_reset(clean_ev)
+    if ev_st != STATUS_SUCCESS { return ev_st }
+    let res = match NtdllCoreHost.scatter_gather_io(handle, is_read, segments, length, position) {
+        .Ok(r) => r
+        .Err(e) => return e
+    }
+    if !is_read && res.status != 0u32 { return res.status.cast_signed() }
+    NtdllCoreHost.complete_native_file_io(handle, clean_ev, iosb, context, res.status, res.transferred, !is_read)
+    if is_read { STATUS_PENDING } else { STATUS_SUCCESS }
+}
+
+pub fn nt_read_file_scatter(f: u64, ev: u64, apc: u64, ctx: u64, iosb: u64, segs: u64, len: u32, off: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    transfer_scatter_gather(true, f, ev, apc, ctx, iosb, segs, len, off)
+}
+
+pub fn nt_write_file_gather(f: u64, ev: u64, apc: u64, ctx: u64, iosb: u64, segs: u64, len: u32, off: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    transfer_scatter_gather(false, f, ev, apc, ctx, iosb, segs, len, off)
+}
+
+pub fn check_completion_file(handle: u64) -> i32 needs { NtdllCoreHost } {
+    let .Some(finfo) = NtdllCoreHost.file_info_for_handle(handle) else {
+        return if NtdllCoreHost.is_known_handle(handle) { STATUS_OBJECT_TYPE_MISMATCH } else { STATUS_INVALID_HANDLE }
+    }
+    if !finfo.is_disk_file || !finfo.has_host_path { return STATUS_NOT_SUPPORTED }
+    if !finfo.overlapped { return STATUS_INVALID_PARAMETER }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_set_io_completion_callback(handle: u64, callback: u64, flags: u32) -> i32 needs { NtdllCoreHost } {
+    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let st = check_completion_file(handle)
+    if st != STATUS_SUCCESS { return st }
+    let err = NtdllCoreHost.bind_file_io_callback(handle, callback, flags)
+    if err == 0i32 { STATUS_SUCCESS } else { win32_file_err_to_ntstatus(err.cast_unsigned()) }
+}
+
+pub fn nt_flush_buffers_file_ex(handle: u64, flags: u32, params: u64, size: u32, iosb: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if params != 0u64 || size != 0u32 { return STATUS_INVALID_PARAMETER }
+    let data_only = if flags == 0u32 {
+        false
+    } else if flags == 4u32 {
+        true
+    } else if flags >= 1u32 && flags <= 3u32 {
+        return STATUS_NOT_SUPPORTED
+    } else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !mem_writable(iosb, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let .Some(finfo) = NtdllCoreHost.file_info_for_handle(handle) else {
+        return if NtdllCoreHost.is_known_handle(handle) { STATUS_OBJECT_TYPE_MISMATCH } else { STATUS_INVALID_HANDLE }
+    }
+    if !finfo.is_disk_file || !finfo.has_host_path || finfo.win_path.is_empty() {
+        return STATUS_NOT_SUPPORTED
+    }
+    if NtdllCoreHost.is_protected_file_handle(handle) { return STATUS_ACCESS_DENIED }
+    let code = NtdllCoreHost.flush_regular_file(handle, data_only)
+    let status = match code {
+        0u32 => STATUS_SUCCESS
+        5u32 => return STATUS_ACCESS_DENIED
+        6u32 => return STATUS_INVALID_HANDLE
+        8u32 => STATUS_NO_MEMORY
+        112u32 => STATUS_DISK_FULL
+        _ => win32_file_err_to_ntstatus(code)
+    }
+    write_iosb(iosb, status, 0u64)
+}

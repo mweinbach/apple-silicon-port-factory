@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/raise.rs and Wine 12.0-rc2
+// dlls/ntdll/{exception,signal_x86_64,unix/server}.c.
+// Copyright 1998, 1999, 2005 Alexandre Julliard and 1999 Turchanov Sergey.
+
+/// Guest exception entry points and caller context handling (`raise.rs`,
+/// 10 exports): `RtlIsEcCode`, `__chkstk`, `DbgBreakPoint`,
+/// `DbgUserBreakPoint`, `RtlRaiseException`, `RtlRaiseStatus`,
+/// `KiRaiseUserExceptionDispatcher`, `NtContinueEx`, `NtTestAlert`, `RtlAssert`.
+namespace win32_ntdll_core
+
+/// Win64 `CONTEXT` size (1232 bytes = `0x4D0`).
+priv const WIN64_CONTEXT_SIZE: u64 = 1232u64
+
+pub fn rtl_is_ec_code(_address: u64) -> u8 { 0u8 }
+
+/// Win64 `__chkstk` entry point taking the probe size in `RAX` (not `RCX`),
+/// returning `RAX` unchanged after checking against the host stack limit.
+pub fn dispatch_chkstk_with_host(size_rax: u64, rsp: u64) -> u64 needs { NtdllCoreHost } {
+    if rsp != 0u64 {
+        let limit = NtdllCoreHost.chkstk_limit(rsp) ?? 0x10000u64
+        if rsp < size_rax || rsp - size_rax < limit {
+            let empty: [u64; 0] = []
+            NtdllCoreHost.raise_export_exception("__chkstk", STATUS_STACK_OVERFLOW.cast_unsigned(), EXCEPTION_NONCONTINUABLE, empty)
+        }
+    }
+    size_rax
+}
+
+pub fn dbg_break_point() needs { NtdllCoreHost } {
+    let empty: [u64; 0] = []
+    NtdllCoreHost.raise_export_exception("DbgBreakPoint", STATUS_BREAKPOINT.cast_unsigned(), 0u32, empty)
+}
+
+pub fn dbg_user_break_point() needs { NtdllCoreHost } {
+    let empty: [u64; 0] = []
+    NtdllCoreHost.raise_export_exception("DbgUserBreakPoint", STATUS_BREAKPOINT.cast_unsigned(), 0u32, empty)
+}
+
+pub fn rtl_raise_exception(rec_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if rec_va == 0u64 || !mem_readable(rec_va, 28u64) || !mem_writable(rec_va + 16u64, 8u64) {
+        let params: [u64; 2] = [1u64, checked_add64(rec_va, 16u64) ?? 0u64]
+        NtdllCoreHost.raise_export_exception("RtlRaiseException", STATUS_ACCESS_VIOLATION.cast_unsigned(), 0u32, params)
+        return
+    }
+    let n_raw = rd_u32(rec_va + 24u64) ?? 0u32
+    let n = if n_raw > 15u32 { 15u32 } else { n_raw }
+    if n != 0u32 && !mem_readable(rec_va + 32u64, n.to_u64() * 8u64) {
+        let params: [u64; 2] = [0u64, checked_add64(rec_va, 32u64) ?? 0u64]
+        NtdllCoreHost.raise_export_exception("RtlRaiseException", STATUS_ACCESS_VIOLATION.cast_unsigned(), 0u32, params)
+        return
+    }
+    NtdllCoreHost.raise_rtl_exception(rec_va)
+}
+
+pub fn rtl_raise_status(status: u32) needs { NtdllCoreHost } {
+    NtdllCoreHost.raise_rtl_status(status)
+}
+
+pub fn ki_raise_user_exception_dispatcher() -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let code = teb_read_u32(TEB_EXCEPTION_CODE)
+    NtdllCoreHost.raise_user_exception_code(code)
+    code.to_u64()
+}
+
+pub fn nt_continue_ex(context: u64, args: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if context == 0u64 { return STATUS_INVALID_PARAMETER }
+    let alert = if args <= 0xFFu64 {
+        args != 0u64
+    } else {
+        if !mem_readable(args, 8u64) { return STATUS_ACCESS_VIOLATION }
+        let flags = rd_u32(args + 4u64) ?? 0u32
+        (flags & 1u32) != 0u32
+    }
+    if !mem_readable(context, WIN64_CONTEXT_SIZE) { return STATUS_ACCESS_VIOLATION }
+    if alert && NtdllCoreHost.has_pending_apc() {
+        NtdllCoreHost.run_pending_apcs()
+    }
+    NtdllCoreHost.continue_context(context, alert)
+}
+
+pub fn nt_test_alert() -> i32 needs { NtdllCoreHost } {
+    if NtdllCoreHost.has_pending_apc() {
+        NtdllCoreHost.run_pending_apcs()
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_assert(assertion: u64, file: u64, line: u32, message: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let f = read_cstr_bounded(file, 4096u64) ?? "<unreadable>"
+    let a = read_cstr_bounded(assertion, 4096u64) ?? "<unreadable>"
+    let m = read_cstr_bounded(message, 4096u64) ?? "<unreadable>"
+    NtdllCoreHost.log_error("RtlAssert $f:$line: $a $m")
+}

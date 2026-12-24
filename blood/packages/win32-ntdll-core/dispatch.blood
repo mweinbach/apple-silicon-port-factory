@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and crates/win32-rt/src/ntdll/*.rs
+// (Wine 12.0-rc2 dlls/ntdll/, Copyright 1993-2026 the Wine project authors).
+
+/// Win64 ABI dispatcher for `win32_ntdll_core` (slot `0x1C`, `234` canonical
+/// dense `.FnPtr` slots split into 3 bands of `<= 80` match arms each).
+///
+/// Note on `__chkstk` (slot `223`): the Windows x64 ABI passes the probe size
+/// in `RAX` rather than `RCX` and expects `RAX` preserved. `port-runner` should
+/// call `dispatch_chkstk_with_host(rax, rsp)` directly when trapping slot
+/// `EXP_CHKSTK`; `dispatch_band_2` forwards `a.rcx` with `rsp = 0` only as a
+/// generic fallback when invoked through the standard 4-register entry point.
+namespace win32_ntdll_core
+
+priv fn dispatch_band_0(
+    mut st: NtdllCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    match id {
+        0u32 => { // A_SHAFinal
+            a_sha_final(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        1u32 => { // A_SHAInit
+            a_sha_init(a.rcx)
+            .Some(0u64)
+        }
+        2u32 => { // A_SHAUpdate
+            a_sha_update(a.rcx, a.rdx, a.u32(2u64))
+            .Some(0u64)
+        }
+        3u32 => .Some(csr_allocate_capture_buffer(mut st, a.u32(0u64), a.u32(1u64))) // CsrAllocateCaptureBuffer
+        4u32 => .Some(csr_allocate_capture_pointer(st, a.rcx, a.u32(1u64), a.r8)) // CsrAllocateCapturePointer
+        5u32 => .Some(csr_allocate_message_pointer(st, a.rcx, a.u32(1u64), a.r8).to_u64()) // CsrAllocateMessagePointer
+        6u32 => { // CsrCaptureMessageBuffer
+            csr_capture_message_buffer(st, a.rcx, a.rdx, a.u32(2u64), a.r9)
+            .Some(0u64)
+        }
+        7u32 => { // CsrCaptureMessageString
+            csr_capture_message_string(st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64))
+            .Some(0u64)
+        }
+        8u32 => .Some(csr_capture_timeout(a.u32(0u64), a.rdx)) // CsrCaptureTimeout
+        9u32 => { // CsrFreeCaptureBuffer
+            csr_free_capture_buffer(mut st, a.rcx)
+            .Some(0u64)
+        }
+        10u32 => { // CsrProbeForRead
+            csr_probe_memory("CsrProbeForRead", a.rcx, a.u32(1u64), a.u32(2u64), false)
+            .Some(0u64)
+        }
+        11u32 => { // CsrProbeForWrite
+            csr_probe_memory("CsrProbeForWrite", a.rcx, a.u32(1u64), a.u32(2u64), true)
+            .Some(0u64)
+        }
+        12u32 => { // DbgBreakPoint
+            dbg_break_point()
+            .Some(0u64)
+        }
+        13u32 => .Some(nt_u64(dbg_ui_connect_to_dbg(mut st))) // DbgUiConnectToDbg
+        14u32 => .Some(nt_u64(dbg_ui_continue(st, a.rcx, a.i32(1u64)))) // DbgUiContinue
+        15u32 => .Some(nt_u64(dbg_ui_convert_state_change_structure(a.rcx, a.rdx))) // DbgUiConvertStateChangeStructure
+        16u32 => .Some(nt_u64(dbg_ui_debug_active_process(st, a.rcx))) // DbgUiDebugActiveProcess
+        17u32 => .Some(dbg_ui_get_thread_debug_object()) // DbgUiGetThreadDebugObject
+        18u32 => .Some(nt_u64(dbg_ui_issue_remote_breakin(a.rcx))) // DbgUiIssueRemoteBreakin
+        19u32 => { // DbgUiRemoteBreakin
+            dbg_ui_remote_breakin()
+            .Some(0u64)
+        }
+        20u32 => { // DbgUiSetThreadDebugObject
+            dbg_ui_set_thread_debug_object(a.rcx)
+            .Some(0u64)
+        }
+        21u32 => .Some(nt_u64(dbg_ui_stop_debugging(st, a.rcx))) // DbgUiStopDebugging
+        22u32 => .Some(nt_u64(dbg_ui_wait_state_change(st, a.rcx, a.rdx))) // DbgUiWaitStateChange
+        23u32 => { // DbgUserBreakPoint
+            dbg_user_break_point()
+            .Some(0u64)
+        }
+        24u32 => .Some(ki_raise_user_exception_dispatcher()) // KiRaiseUserExceptionDispatcher
+        25u32 => { // KiUserApcDispatcher
+            NtdllCoreHost.log_warn("ntdll!KiUserApcDispatcher called directly")
+            .Some(0u64)
+        }
+        26u32 => { // KiUserCallbackDispatcher
+            NtdllCoreHost.log_warn("ntdll!KiUserCallbackDispatcher called directly")
+            .Some(0u64)
+        }
+        27u32 => { // LdrInitializeThunk
+            NtdllCoreHost.log_warn("ntdll!LdrInitializeThunk called directly")
+            .Some(0u64)
+        }
+        28u32 => .Some(nt_u64(ldr_lock_loader_lock(a.u32(0u64), a.rdx, a.r8))) // LdrLockLoaderLock
+        29u32 => .Some(nt_u64(STATUS_SUCCESS)) // LdrUnlockLoaderLock
+        30u32 => { // MD4Final
+            md4_final(a.rcx)
+            .Some(0u64)
+        }
+        31u32 => { // MD4Init
+            md4_init(a.rcx)
+            .Some(0u64)
+        }
+        32u32 => { // MD4Update
+            md4_update(a.rcx, a.rdx, a.u32(2u64))
+            .Some(0u64)
+        }
+        33u32 => { // MD5Final
+            md5_final(a.rcx)
+            .Some(0u64)
+        }
+        34u32 => { // MD5Init
+            md5_init(a.rcx)
+            .Some(0u64)
+        }
+        35u32 => { // MD5Update
+            md5_update(a.rcx, a.rdx, a.u32(2u64))
+            .Some(0u64)
+        }
+        36u32 => .Some(nt_u64(nt_access_check( // NtAccessCheck
+            a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        )))
+        37u32 => .Some(nt_u64(nt_allocate_virtual_memory_ex( // NtAllocateVirtualMemoryEx
+            a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.u32(6u64),
+        )))
+        38u32 => .Some(nt_u64(nt_apphelp_cache_control(mut st, a.u32(0u64), a.rdx))) // NtApphelpCacheControl
+        39u32 => .Some(nt_u64(nt_are_mapped_files_the_same(a.rcx, a.rdx))) // NtAreMappedFilesTheSame
+        40u32 => .Some(nt_u64(nt_cancel_io_file(a.rcx, a.rdx))) // NtCancelIoFile
+        41u32 => .Some(nt_u64(nt_cancel_io_file_ex(a.rcx, a.rdx, a.r8))) // NtCancelIoFileEx
+        42u32 => .Some(nt_u64(nt_cancel_synchronous_io_file(a.rcx, a.rdx, a.r8))) // NtCancelSynchronousIoFile
+        43u32 => .Some(nt_u64(NtdllCoreHost.compare_objects(a.rcx, a.rdx))) // NtCompareObjects
+        44u32 => .Some(nt_u64(nt_continue(a.rcx, a.u8(1u64)))) // NtContinue
+        45u32 => .Some(nt_u64(nt_continue_ex(a.rcx, a.rdx))) // NtContinueEx
+        46u32 => .Some(nt_u64(nt_create_debug_object(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64)))) // NtCreateDebugObject
+        47u32 => .Some(nt_u64(nt_create_thread_ex( // NtCreateThreadEx
+            a.rcx, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(8u64), a.arg(9u64),
+        )))
+        48u32 => .Some(nt_current_teb()) // NtCurrentTeb
+        49u32 => .Some(nt_u64(nt_debug_active_process(st, a.rcx, a.rdx))) // NtDebugActiveProcess
+        50u32 => .Some(nt_u64(nt_debug_continue(st, a.rcx, a.rdx, a.i32(2u64)))) // NtDebugContinue
+        51u32 => .Some(nt_u64(nt_device_io_control_file( // NtDeviceIoControlFile
+            a.rcx, a.rdx, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64), a.u32(9u64),
+        )))
+        52u32 => .Some(nt_u64(nt_flush_buffers_file_ex(a.rcx, 0u32, 0u64, 0u32, a.rdx))) // NtFlushBuffersFile
+        53u32 => .Some(nt_u64(nt_flush_buffers_file_ex(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64)))) // NtFlushBuffersFileEx
+        54u32 => .Some(nt_u64(nt_flush_instruction_cache(a.rcx, a.rdx, a.r8))) // NtFlushInstructionCache
+        55u32 => .Some(nt_u64(nt_flush_process_write_buffers())) // NtFlushProcessWriteBuffers
+        56u32 => .Some(nt_u64(nt_flush_virtual_memory(a.rcx, a.rdx, a.r8, a.r9))) // NtFlushVirtualMemory
+        57u32 => .Some(nt_u64(nt_get_context_thread(a.rcx, a.rdx))) // NtGetContextThread
+        58u32 => .Some(nt_u64(nt_get_next_thread(a.rcx, a.rdx, a.arg(5u64)))) // NtGetNextThread
+        59u32 => .Some(nt_u64(nt_change_virtual_memory_lock(a.rcx, a.rdx, a.r8, a.u32(3u64), true))) // NtLockVirtualMemory
+        60u32 => .Some(nt_u64(nt_notify_change_directory_file( // NtNotifyChangeDirectoryFile
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64), a.u8(8u64),
+        )))
+        61u32 => .Some(nt_u64(nt_open_key(a.rcx, a.u32(1u64), a.r8))) // NtOpenKey
+        62u32 => .Some(nt_u64(nt_open_section(a.rcx, a.u32(1u64), a.r8))) // NtOpenSection
+        63u32 => .Some(nt_u64(nt_open_thread(a.rcx, a.u32(1u64), a.r8, a.r9))) // NtOpenThread
+        64u32 => .Some(nt_u64(nt_privilege_check(a.rcx, a.rdx, a.r8))) // NtPrivilegeCheck
+        65u32 => .Some(nt_u64(nt_query_attributes_file(a.rcx, a.rdx, false))) // NtQueryAttributesFile
+        66u32 => .Some(nt_u64(nt_query_default_locale(a.u8(0u64), a.rdx))) // NtQueryDefaultLocale
+        67u32 => .Some(nt_u64(nt_query_default_ui_language(a.rcx))) // NtQueryDefaultUILanguage
+        68u32 => .Some(nt_u64(nt_query_attributes_file(a.rcx, a.rdx, true))) // NtQueryFullAttributesFile
+        69u32 => .Some(nt_u64(nt_query_install_ui_language(a.rcx))) // NtQueryInstallUILanguage
+        70u32 => .Some(nt_u64(nt_query_object(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64)))) // NtQueryObject
+        71u32 => .Some(nt_u64(nt_query_section(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))) // NtQuerySection
+        72u32 => .Some(nt_u64(nt_query_system_information_ex( // NtQuerySystemInformationEx
+            a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64),
+        )))
+        73u32 => .Some(nt_u64(nt_query_timer_resolution(st, a.rcx, a.rdx, a.r8))) // NtQueryTimerResolution
+        74u32 => .Some(nt_u64(nt_raise_exception(a.rcx, a.rdx, a.u8(2u64)))) // NtRaiseException
+        75u32 => .Some(nt_u64(nt_read_file_scatter( // NtReadFileScatter
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64),
+        )))
+        76u32 => .Some(nt_u64(nt_read_virtual_memory(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // NtReadVirtualMemory
+        77u32 => .Some(nt_u64(nt_remove_io_completion(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // NtRemoveIoCompletion
+        78u32 => .Some(nt_u64(nt_remove_process_debug(st, a.rcx, a.rdx))) // NtRemoveProcessDebug
+        79u32 => .Some(nt_u64(nt_set_context_thread(a.rcx, a.rdx))) // NtSetContextThread
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: NtdllCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    match id {
+        80u32 => .Some(nt_u64(nt_set_information_debug_object( // NtSetInformationDebugObject
+            mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64),
+        )))
+        81u32 => .Some(nt_u64(nt_set_information_virtual_memory( // NtSetInformationVirtualMemory
+            a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.u32(5u64),
+        )))
+        82u32 => .Some(nt_u64(nt_set_timer_resolution(mut st, a.u32(0u64), a.u8(1u64), a.r8))) // NtSetTimerResolution
+        83u32 => .Some(nt_u64(nt_system_debug_control( // NtSystemDebugControl
+            a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64),
+        )))
+        84u32 => .Some(nt_u64(nt_test_alert())) // NtTestAlert
+        85u32 => .Some(nt_u64(nt_trace_event(a.rcx, a.u32(1u64), a.u32(2u64), a.r9))) // NtTraceEvent
+        86u32 => .Some(nt_u64(nt_change_virtual_memory_lock(a.rcx, a.rdx, a.r8, a.u32(3u64), false))) // NtUnlockVirtualMemory
+        87u32 => .Some(nt_u64(nt_wait_for_debug_event(st, a.rcx, a.u8(1u64), a.r8, a.r9))) // NtWaitForDebugEvent
+        88u32 => .Some(nt_u64(nt_wait_for_multiple_objects32( // NtWaitForMultipleObjects32
+            a.u32(0u64), a.rdx, a.u32(2u64), a.u8(3u64), a.arg(4u64),
+        )))
+        89u32 => .Some(nt_u64(nt_write_file_gather( // NtWriteFileGather
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64),
+        )))
+        90u32 => .Some(nt_u64(nt_write_virtual_memory(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // NtWriteVirtualMemory
+        91u32 => .Some(nt_u64(rtl_add_access_allowed_ace_ex(a.rcx, a.u32(1u64), 0u32, a.u32(2u64), a.r9))) // RtlAddAccessAllowedAce
+        92u32 => .Some(nt_u64(rtl_add_access_allowed_ace_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64)))) // RtlAddAccessAllowedAceEx
+        93u32 => .Some(nt_u64(rtl_add_access_allowed_object_ace( // RtlAddAccessAllowedObjectAce
+            a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        94u32 => .Some(nt_u64(rtl_add_access_denied_ace_ex(a.rcx, a.u32(1u64), 0u32, a.u32(2u64), a.r9))) // RtlAddAccessDeniedAce
+        95u32 => .Some(nt_u64(rtl_add_access_denied_ace_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64)))) // RtlAddAccessDeniedAceEx
+        96u32 => .Some(nt_u64(rtl_add_access_denied_object_ace( // RtlAddAccessDeniedObjectAce
+            a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        97u32 => .Some(nt_u64(rtl_add_ace(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.u32(4u64)))) // RtlAddAce
+        98u32 => .Some(nt_u64(rtl_add_audit_access_ace_ex( // RtlAddAuditAccessAce
+            a.rcx, a.u32(1u64), 0u32, a.u32(2u64), a.r9, a.u8(4u64), a.u8(5u64),
+        )))
+        99u32 => .Some(nt_u64(rtl_add_audit_access_ace_ex( // RtlAddAuditAccessAceEx
+            a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.u8(5u64), a.u8(6u64),
+        )))
+        100u32 => .Some(nt_u64(rtl_add_audit_access_object_ace( // RtlAddAuditAccessObjectAce
+            a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u8(7u64), a.u8(8u64),
+        )))
+        101u32 => .Some(nt_u64(rtl_add_mandatory_ace( // RtlAddMandatoryAce
+            a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.u32(4u64), a.arg(5u64),
+        )))
+        102u32 => .Some(nt_u64(rtl_add_process_trust_label_ace( // RtlAddProcessTrustLabelAce
+            a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.u8(4u64), a.u32(5u64),
+        )))
+        103u32 => .Some(NtdllCoreHost.add_vch(a.u32(0u64), a.rdx)) // RtlAddVectoredContinueHandler
+        104u32 => .Some(NtdllCoreHost.add_veh(a.u32(0u64), a.rdx)) // RtlAddVectoredExceptionHandler
+        105u32 => .Some(rtl_allocate_handle(mut st, a.rcx, a.rdx)) // RtlAllocateHandle
+        106u32 => .Some(1u64) // RtlAreLongPathsEnabled
+        107u32 => { // RtlAssert
+            rtl_assert(a.rcx, a.rdx, a.u32(2u64), a.r9)
+            .Some(0u64)
+        }
+        108u32 => .Some(rtl_compact_heap(a.rcx, a.u32(1u64)).to_u64()) // RtlCompactHeap
+        109u32 => .Some(rtl_compare_memory(a.rcx, a.rdx, a.r8)) // RtlCompareMemory
+        110u32 => .Some(rtl_compare_memory_ulong(a.rcx, a.rdx, a.u32(2u64))) // RtlCompareMemoryUlong
+        111u32 => .Some(rtl_convert_device_family_info_to_string(a.rcx, a.rdx, a.r8, a.r9).to_u64()) // RtlConvertDeviceFamilyInfoToString
+        112u32 => .Some(nt_u64(rtl_convert_ui_list_to_api_list(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlConvertUiListToApiList
+        113u32 => { // RtlCopyMemory (and RtlCopyMemoryNonTemporal alias)
+            rtl_move_memory(a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        114u32 => .Some(nt_u64(rtl_create_acl(a.rcx, a.u32(1u64), a.u32(2u64)))) // RtlCreateAcl
+        115u32 => .Some(nt_u64(rtl_create_and_set_sd( // RtlCreateAndSetSD
+            mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64),
+        )))
+        116u32 => .Some(nt_u64(rtl_create_user_security_object( // RtlCreateUserSecurityObject
+            mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u8(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        117u32 => .Some(nt_u64(rtl_custom_cp_to_unicode_n( // RtlCustomCPToUnicodeN
+            a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.u32(5u64),
+        )))
+        118u32 => .Some(rtl_delete(a.rcx)) // RtlDelete
+        119u32 => .Some(nt_u64(rtl_delete_ace(a.rcx, a.u32(1u64)))) // RtlDeleteAce
+        120u32 => .Some(rtl_delete_element_generic_table(a.rcx, a.rdx).to_u64()) // RtlDeleteElementGenericTable
+        121u32 => { // RtlDeleteNoSplay
+            rtl_delete_no_splay(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        122u32 => .Some(rtl_deregister_secure_memory_cache_callback(mut st, a.rcx).to_u64()) // RtlDeregisterSecureMemoryCacheCallback
+        123u32 => .Some(nt_u64(rtl_destroy_handle_table(mut st, a.rcx))) // RtlDestroyHandleTable
+        124u32 => .Some(rtl_dispatch_exception(a.rcx, a.rdx).to_u64()) // RtlDispatchException
+        125u32 => .Some(if NtdllCoreHost.is_shutting_down() { 1u64 } else { 0u64 }) // RtlDllShutdownInProgress
+        126u32 => .Some(nt_u64(rtl_enum_process_heaps(a.rcx, a.rdx))) // RtlEnumProcessHeaps
+        127u32 => .Some(rtl_enumerate_generic_table(a.rcx, a.u8(1u64))) // RtlEnumerateGenericTable
+        128u32 => .Some(rtl_enumerate_generic_table_without_splaying(a.rcx, a.rdx)) // RtlEnumerateGenericTableWithoutSplaying
+        129u32 => .Some(nt_u64(rtl_extend_heap(a.rcx, a.u32(1u64), a.r8, a.r9))) // RtlExtendHeap
+        130u32 => { // RtlFillMemory
+            rtl_fill_memory(a.rcx, a.rdx, a.u8(2u64))
+            .Some(0u64)
+        }
+        131u32 => { // RtlFillMemoryUlong
+            rtl_fill_memory_ulong(a.rcx, a.u32(1u64), a.u32(2u64))
+            .Some(0u64)
+        }
+        132u32 => { // RtlFinalReleaseOutOfProcessMemoryStream
+            rtl_final_release_out_of_process_memory_stream(a.rcx)
+            .Some(0u64)
+        }
+        133u32 => .Some(rtl_first_free_ace(a.rcx, a.rdx).to_u64()) // RtlFirstFreeAce
+        134u32 => .Some(rtl_flush_secure_memory_cache(st, a.rcx, a.rdx).to_u64()) // RtlFlushSecureMemoryCache
+        135u32 => .Some(nt_u64(rtl_format_current_user_key_path(mut st, a.rcx))) // RtlFormatCurrentUserKeyPath
+        136u32 => .Some(rtl_free_handle(a.rcx, a.rdx).to_u64()) // RtlFreeHandle
+        137u32 => { // RtlFreeUnicodeString
+            rtl_free_unicode_string(mut st, a.rcx)
+            .Some(0u64)
+        }
+        138u32 => .Some(rtl_gen_random(a.rcx, a.u32(1u64)).to_u64()) // RtlGenRandom
+        139u32 => .Some(nt_u64(rtl_get_ace(a.rcx, a.u32(1u64), a.r8))) // RtlGetAce
+        140u32 => .Some(rtl_get_current_peb()) // RtlGetCurrentPeb
+        141u32 => .Some(rtl_get_current_transaction()) // RtlGetCurrentTransaction
+        142u32 => .Some(rtl_get_element_generic_table(a.rcx, a.u32(1u64))) // RtlGetElementGenericTable
+        143u32 => { // RtlGetNtVersionNumbers
+            rtl_get_nt_version_numbers(a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        144u32 => .Some(rtl_get_user_info_heap(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)).to_u64()) // RtlGetUserInfoHeap
+        145u32 => .Some(rtl_guid_to_property_set_name(a.rcx, a.rdx).to_u64()) // RtlGuidToPropertySetName
+        146u32 => { // RtlInitCodePageTable
+            rtl_init_code_page_table(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        147u32 => { // RtlInitNlsTables
+            rtl_init_nls_tables(a.rcx, a.rdx, a.r8, a.r9)
+            .Some(0u64)
+        }
+        148u32 => { // RtlInitializeGenericTable
+            rtl_initialize_generic_table(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            .Some(0u64)
+        }
+        149u32 => { // RtlInitializeHandleTable
+            rtl_initialize_handle_table(a.u32(0u64), a.u32(1u64), a.r8)
+            .Some(0u64)
+        }
+        150u32 => .Some(rtl_insert_element_generic_table(a.rcx, a.rdx, a.u32(2u64), a.r9)) // RtlInsertElementGenericTable
+        151u32 => .Some(rtl_install_function_table_callback( // RtlInstallFunctionTableCallback
+            a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64),
+        ).to_u64())
+        152u32 => .Some(rtl_is_ec_code(a.rcx).to_u64()) // RtlIsEcCode
+        153u32 => .Some(rtl_is_generic_table_empty(a.rcx).to_u64()) // RtlIsGenericTableEmpty
+        154u32 => .Some(if NtdllCoreHost.processor_feature(a.u32(0u64)) { 1u64 } else { 0u64 }) // RtlIsProcessorFeaturePresent
+        155u32 => .Some(rtl_is_valid_handle(a.rcx, a.rdx).to_u64()) // RtlIsValidHandle
+        156u32 => .Some(rtl_is_valid_index_handle(a.rcx, a.u32(1u64), a.r8).to_u64()) // RtlIsValidIndexHandle
+        157u32 => .Some(rtl_lock_heap(a.rcx).to_u64()) // RtlLockHeap
+        158u32 => .Some(rtl_lookup_element_generic_table(a.rcx, a.rdx)) // RtlLookupElementGenericTable
+        159u32 => { // RtlMoveMemory
+            rtl_move_memory(a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_2(
+    mut st: NtdllCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    match id {
+        160u32 => .Some(nt_u64(rtl_new_security_granted_access( // RtlNewSecurityGrantedAccess
+            mut st, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        161u32 => .Some(rtl_number_generic_table_elements(a.rcx).to_u64()) // RtlNumberGenericTableElements
+        162u32 => .Some(nt_u64(rtl_open_current_user(a.u32(0u64), a.rdx))) // RtlOpenCurrentUser
+        163u32 => .Some(nt_u64(rtl_property_set_name_to_guid(a.u32(0u64), a.rdx, a.r8))) // RtlPropertySetNameToGuid
+        164u32 => { // RtlProtectHeap
+            rtl_protect_heap(a.rcx, a.u8(1u64))
+            .Some(0u64)
+        }
+        165u32 => .Some(nt_u64(rtl_query_heap_information(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))) // RtlQueryHeapInformation
+        166u32 => .Some(nt_u64(rtl_query_information_acl(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64)))) // RtlQueryInformationAcl
+        167u32 => .Some(nt_u64(rtl_query_interface_memory_stream(a.rcx, a.rdx, a.r8))) // RtlQueryInterfaceMemoryStream
+        168u32 => .Some(nt_u64(rtl_query_performance_counter(a.rcx))) // RtlQueryPerformanceCounter
+        169u32 => .Some(nt_u64(rtl_query_performance_frequency(a.rcx))) // RtlQueryPerformanceFrequency
+        170u32 => .Some(nt_u64(rtl_query_process_back_trace_information(st, a.rcx))) // RtlQueryProcessBackTraceInformation
+        171u32 => { // RtlRaiseException
+            rtl_raise_exception(a.rcx)
+            .Some(0u64)
+        }
+        172u32 => { // RtlRaiseStatus
+            rtl_raise_status(a.u32(0u64))
+            .Some(0u64)
+        }
+        173u32 => .Some(rtl_random_ex(mut st, a.rcx).to_u64()) // RtlRandom
+        174u32 => .Some(rtl_random_ex(mut st, a.rcx).to_u64()) // RtlRandomEx
+        175u32 => .Some(nt_u64(rtl_read_memory_stream(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9))) // RtlReadMemoryStream
+        176u32 => .Some(nt_u64(rtl_read_out_of_process_memory_stream(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9))) // RtlReadOutOfProcessMemoryStream
+        177u32 => .Some(rtl_real_predecessor(a.rcx)) // RtlRealPredecessor
+        178u32 => .Some(rtl_real_successor(a.rcx)) // RtlRealSuccessor
+        179u32 => .Some(nt_u64(rtl_register_secure_memory_cache_callback(mut st, a.rcx))) // RtlRegisterSecureMemoryCacheCallback
+        180u32 => .Some(rtl_release_memory_stream(st, a.rcx).to_u64()) // RtlReleaseMemoryStream
+        181u32 => .Some(NtdllCoreHost.remove_vch(a.rcx).to_u64()) // RtlRemoveVectoredContinueHandler
+        182u32 => .Some(NtdllCoreHost.remove_veh(a.rcx).to_u64()) // RtlRemoveVectoredExceptionHandler
+        183u32 => { // RtlRunDecodeUnicodeString
+            rtl_run_decode_unicode_string(a.u8(0u64), a.rdx)
+            .Some(0u64)
+        }
+        184u32 => { // RtlRunEncodeUnicodeString
+            rtl_run_encode_unicode_string(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        185u32 => .Some(rtl_set_current_transaction(a.rcx).to_u64()) // RtlSetCurrentTransaction
+        186u32 => .Some(nt_u64(rtl_set_heap_information(a.rcx, a.u32(1u64), a.r8, a.r9))) // RtlSetHeapInformation
+        187u32 => .Some(nt_u64(rtl_set_information_acl(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64)))) // RtlSetInformationAcl
+        188u32 => .Some(nt_u64(rtl_set_io_completion_callback(a.rcx, a.rdx, a.u32(2u64)))) // RtlSetIoCompletionCallback
+        189u32 => { // RtlSetUnhandledExceptionFilter
+            NtdllCoreHost.set_unhandled_exception_filter(a.rcx)
+            .Some(0u64)
+        }
+        190u32 => .Some(rtl_set_user_flags_heap(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.u32(4u64)).to_u64()) // RtlSetUserFlagsHeap
+        191u32 => .Some(rtl_set_user_value_heap(a.rcx, a.u32(1u64), a.r8, a.r9).to_u64()) // RtlSetUserValueHeap
+        192u32 => .Some(rtl_splay(a.rcx)) // RtlSplay
+        193u32 => .Some(rtl_subtree_predecessor(a.rcx)) // RtlSubtreePredecessor
+        194u32 => .Some(rtl_subtree_successor(a.rcx)) // RtlSubtreeSuccessor
+        195u32 => .Some(nt_u64(rtl_unicode_to_custom_cp_n( // RtlUnicodeToCustomCPN
+            a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.u32(5u64),
+        )))
+        196u32 => .Some(rtl_unlock_heap(a.rcx).to_u64()) // RtlUnlockHeap
+        197u32 => .Some(nt_u64(rtl_upcase_unicode_to_custom_cp_n( // RtlUpcaseUnicodeToCustomCPN
+            a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.u32(5u64),
+        )))
+        198u32 => { // RtlUserThreadStart
+            NtdllCoreHost.run_user_thread_start(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        199u32 => .Some(rtl_valid_acl(a.rcx).to_u64()) // RtlValidAcl
+        200u32 => .Some(rtl_validate_process_heaps().to_u64()) // RtlValidateProcessHeaps
+        201u32 => .Some(nt_u64(rtl_verify_version_info(a.rcx, a.u32(1u64), a.r8))) // RtlVerifyVersionInfo
+        202u32 => .Some(nt_u64(rtl_walk_heap(a.rcx, a.rdx))) // RtlWalkHeap
+        203u32 => .Some(IMAGE_FILE_MACHINE_AMD64.to_u64()) // RtlWow64GetCurrentMachine
+        204u32 => .Some(nt_u64(rtl_wow64_get_process_machines(a.rcx, a.rdx, a.r8))) // RtlWow64GetProcessMachines
+        205u32 => .Some(nt_u64(rtl_wow64_get_shared_info_process(a.rcx, a.rdx))) // RtlWow64GetSharedInfoProcess
+        206u32 => .Some(nt_u64(rtl_wow64_get_thread_context(a.rcx, a.rdx))) // RtlWow64GetThreadContext
+        207u32 => .Some(nt_u64(rtl_wow64_is_wow_guest_machine_supported(a.u16(0u64), a.rdx))) // RtlWow64IsWowGuestMachineSupported
+        208u32 => { // RtlZeroMemory
+            rtl_zero_memory(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        209u32 => .Some(nt_u64(tp_alloc_cleanup_group(a.rcx))) // TpAllocCleanupGroup
+        210u32 => .Some(nt_u64(tp_alloc_io_completion(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // TpAllocIoCompletion
+        211u32 => .Some(nt_u64(tp_alloc_pool(a.rcx, a.rdx))) // TpAllocPool
+        212u32 => .Some(nt_u64(tp_alloc_timer(a.rcx, a.rdx, a.r8, a.r9))) // TpAllocTimer
+        213u32 => .Some(nt_u64(tp_alloc_wait(a.rcx, a.rdx, a.r8, a.r9))) // TpAllocWait
+        214u32 => .Some(nt_u64(tp_alloc_work(a.rcx, a.rdx, a.r8, a.r9))) // TpAllocWork
+        215u32 => .Some(nt_u64(NtdllCoreHost.tp_callback_may_run_long(a.rcx))) // TpCallbackMayRunLong
+        216u32 => .Some(nt_u64(NtdllCoreHost.tp_pool_stack_info(a.rcx, a.rdx, false))) // TpQueryPoolStackInformation
+        217u32 => .Some(nt_u64(tp_set_pool_min_threads(a.rcx, a.u32(1u64)))) // TpSetPoolMinThreads
+        218u32 => .Some(nt_u64(NtdllCoreHost.tp_pool_stack_info(a.rcx, a.rdx, true))) // TpSetPoolStackInformation
+        219u32 => { // TpSetTimer
+            let _ = tp_set_timer_ex(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64))
+            .Some(0u64)
+        }
+        220u32 => .Some(nt_u64(tp_set_timer_ex(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64)))) // TpSetTimerEx
+        221u32 => { // TpSetWait
+            tp_set_wait(a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        222u32 => .Some(nt_u64(tp_simple_try_post(a.rcx, a.rdx, a.r8))) // TpSimpleTryPost
+        223u32 => .Some(dispatch_chkstk_with_host(a.rcx, 0u64)) // __chkstk (prefer dispatch_chkstk_with_host(rax, rsp))
+        224u32 => .Some(crt_lfind(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // _lfind
+        225u32 => .Some(nt_u64(crt_makepath_s( // _makepath_s
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), false,
+        )))
+        226u32 => { // _splitpath
+            crt_splitpath(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            .Some(0u64)
+        }
+        227u32 => .Some(nt_u64(crt_splitpath_s( // _splitpath_s
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), false,
+        )))
+        228u32 => .Some(nt_u64(crt_makepath_s( // _wmakepath_s
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), true,
+        )))
+        229u32 => .Some(nt_u64(crt_splitpath_s( // _wsplitpath_s
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), true,
+        )))
+        230u32 => .Some(crt_bsearch(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false, 0u64)) // bsearch
+        231u32 => .Some(crt_bsearch(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true, a.arg(5u64))) // bsearch_s
+        232u32 => { // qsort
+            crt_qsort(a.rcx, a.rdx, a.r8, a.r9, false, 0u64)
+            .Some(0u64)
+        }
+        233u32 => { // qsort_s
+            crt_qsort(a.rcx, a.rdx, a.r8, a.r9, true, a.arg(4u64))
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch dense slot `id` (`0..EXPORT_COUNT`) using the active `NtdllCoreHost`.
+/// Returns `.None` once `state.destroy()` has been called or when `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: NtdllCoreState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if state.destroyed { return .None }
+    if id < 80u32 {
+        dispatch_band_0(mut state, id, args)
+    } else if id < 160u32 {
+        dispatch_band_1(mut state, id, args)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_band_2(mut state, id, args)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch dense slot `id` (`0..EXPORT_COUNT`) with the default fail-closed host.
+pub fn dispatch_by_id(
+    mut state: NtdllCoreState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllCoreHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, args)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with the active `NtdllCoreHost`.
+pub fn dispatch_va_with_host(
+    mut state: NtdllCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, args)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with the default fail-closed host.
+pub fn dispatch_va(
+    mut state: NtdllCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllCoreHost.Unavailable } {
+        dispatch_va_with_host(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch a synthetic token at default `(DISPATCH_BASE, DISPATCH_STRIDE)` with the active host.
+pub fn dispatch_token_with_host(
+    mut state: NtdllCoreState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
+}
+
+/// Dispatch a synthetic token at default `(DISPATCH_BASE, DISPATCH_STRIDE)` with the default host.
+pub fn dispatch_token(
+    mut state: NtdllCoreState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
+}
+
+/// Dispatch an export by exact case-sensitive name (or paired alias) with the default host.
+pub fn dispatch_by_name(
+    mut state: NtdllCoreState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, args)
+}

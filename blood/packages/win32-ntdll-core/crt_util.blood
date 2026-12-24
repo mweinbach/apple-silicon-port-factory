@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/crt_util.rs and Wine 12.0-rc2
+// dlls/ntdll/{string,wcstring,misc}.c, ntdll.spec and include/msvcrt/stdlib.h.
+// Copyright 2000 Alexandre Julliard, Jon Griffiths, Juergen Schmied,
+// 2003 Thomas Mertes, 2010 Marcus Meissner.
+
+/// Lexical DOS path utilities and comparator-driven NTDLL CRT operations:
+/// `_splitpath`, `_splitpath_s`, `_wsplitpath_s`, `_makepath_s`,
+/// `_wmakepath_s`, `_lfind`, `bsearch`, `bsearch_s`, `qsort`, `qsort_s`.
+namespace win32_ntdll_core
+
+priv const CRT_EINVAL: i32 = 22i32
+priv const CRT_ERANGE: i32 = 34i32
+priv const MAX_ISIZE: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+priv fn read_unit(base: u64, idx: u64, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        rd_u16(base + idx * 2u64) ?? 0u16
+    } else {
+        (rd_u8(base + idx) ?? 0u8).to_u16()
+    }
+}
+
+priv fn write_unit(base: u64, idx: u64, val: u16, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let _ = wr_u16(base + idx * 2u64, val)
+    } else {
+        let _ = wr_u8(base + idx, (val & 0xFFu16).to_u8())
+    }
+}
+
+priv fn clear_parts(parts: [(u64, u64); 4], wide: bool) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..4u64 {
+        if parts[i].0 != 0u64 {
+            write_unit(parts[i].0, 0u64, 0u16, wide)
+        }
+    }
+}
+
+priv fn split_impl(input: u64, parts: [(u64, u64); 4], wide: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if input == 0u64 { return CRT_EINVAL }
+    for i in 0u64..4u64 {
+        if (parts[i].0 == 0u64) != (parts[i].1 == 0u64) {
+            return CRT_EINVAL
+        }
+    }
+    let unit_size = if wide { 2u64 } else { 1u64 }
+    let max_units = MAX_ISIZE / unit_size
+    let drive = if read_unit(input, 0u64, wide) != 0u16 && read_unit(input, 1u64, wide) == 0x3Au16 {
+        2u64
+    } else {
+        0u64
+    }
+    let file = drive
+    let dot: Option<u64> = .None
+    let len = drive
+    while true {
+        let ch = read_unit(input, len, wide)
+        if ch == 0u16 { break }
+        if ch == 0x2Fu16 || ch == 0x5Cu16 {
+            file = len + 1u64
+            dot = .None
+        } else if ch == 0x2Eu16 {
+            dot = .Some(len)
+        }
+        len += 1u64
+        if len >= max_units {
+            clear_parts(parts, wide)
+            return CRT_ERANGE
+        }
+    }
+    let ext = dot ?? len
+    let starts: [u64; 4] = [0u64, drive, file, ext]
+    let ends: [u64; 4] = [drive, file, ext, len]
+    for i in 0u64..4u64 {
+        let dst = parts[i].0
+        let cap = parts[i].1
+        if dst == 0u64 { continue }
+        let span_len = ends[i] - starts[i]
+        if span_len >= cap {
+            clear_parts(parts, wide)
+            return CRT_ERANGE
+        }
+        if span_len > 0u64 {
+            let _ = copy_bytes(dst, input + starts[i] * unit_size, span_len * unit_size)
+        }
+        write_unit(dst, span_len, 0u16, wide)
+    }
+    0i32
+}
+
+pub fn crt_splitpath(input: u64, drive: u64, dir: u64, name: u64, ext: u64) needs { port_guest_mem.GuestMemSys } {
+    let parts: [(u64, u64); 4] = [
+        (drive, if drive == 0u64 { 0u64 } else { 3u64 })
+        (dir, if dir == 0u64 { 0u64 } else { 256u64 })
+        (name, if name == 0u64 { 0u64 } else { 256u64 })
+        (ext, if ext == 0u64 { 0u64 } else { 256u64 })
+    ]
+    let _ = split_impl(input, parts, false)
+}
+
+pub fn crt_splitpath_s(
+    input: u64,
+    drive: u64,
+    drive_size: u64,
+    dir: u64,
+    dir_size: u64,
+    name: u64,
+    name_size: u64,
+    ext: u64,
+    ext_size: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let parts: [(u64, u64); 4] = [
+        (drive, drive_size)
+        (dir, dir_size)
+        (name, name_size)
+        (ext, ext_size)
+    ]
+    split_impl(input, parts, wide)
+}
+
+priv fn make_impl(out: u64, size: u64, drive: u64, dir: u64, name: u64, ext: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || size == 0u64 { return CRT_EINVAL }
+    let unit_size = if wide { 2u64 } else { 1u64 }
+    let max_units = MAX_ISIZE / unit_size
+    let clamped = if size < max_units { size } else { max_units }
+    let limit = clamped - 1u64
+    let used = 0u64
+    if drive != 0u64 && read_unit(drive, 0u64, wide) != 0u16 {
+        if limit < 2u64 {
+            write_unit(out, 0u64, 0u16, wide)
+            return CRT_ERANGE
+        }
+        write_unit(out, 0u64, read_unit(drive, 0u64, wide), wide)
+        write_unit(out, 1u64, 0x3Au16, wide)
+        used = 2u64
+    }
+    let srcs: [u64; 3] = [dir, name, ext]
+    for i in 0u64..3u64 {
+        let src = srcs[i]
+        if src == 0u64 || read_unit(src, 0u64, wide) == 0u16 { continue }
+        if used == limit {
+            write_unit(out, 0u64, 0u16, wide)
+            return CRT_ERANGE
+        }
+        let period = i == 2u64 && read_unit(src, 0u64, wide) != 0x2Eu16
+        let room = limit - used - (if period { 1u64 } else { 0u64 })
+        let count = 0u64
+        while count < room && read_unit(src, count, wide) != 0u16 {
+            count += 1u64
+        }
+        let truncated = read_unit(src, count, wide) != 0u16
+        let last_ch = if count != 0u64 { read_unit(src, count - 1u64, wide) } else { 0u16 }
+        let separator = i == 0u64 && count != 0u64 && last_ch != 0x2Fu16 && last_ch != 0x5Cu16
+        if period {
+            write_unit(out, used, 0x2Eu16, wide)
+            used += 1u64
+        }
+        if count > 0u64 {
+            let _ = copy_bytes(out + used * unit_size, src, count * unit_size)
+            used += count
+        }
+        if truncated {
+            write_unit(out, 0u64, 0u16, wide)
+            return CRT_ERANGE
+        }
+        if separator {
+            if used == limit {
+                write_unit(out, 0u64, 0u16, wide)
+                return CRT_ERANGE
+            }
+            write_unit(out, used, 0x5Cu16, wide)
+            used += 1u64
+        }
+    }
+    write_unit(out, used, 0u16, wide)
+    0i32
+}
+
+pub fn crt_makepath_s(out: u64, size: u64, drive: u64, dir: u64, name: u64, ext: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    make_impl(out, size, drive, dir, name, ext, wide)
+}
+
+@derive(Copy, Eq, Show)
+priv struct CmpSpec {
+    address: u64
+    has_ctx: bool
+    context: u64
+}
+
+priv fn call_cmp(cmp: CmpSpec, a: u64, b: u64) -> Option<i32> needs { NtdllCoreHost } {
+    let raw = if cmp.has_ctx {
+        (try NtdllCoreHost.call_guest4(cmp.address, cmp.context, a, b, 0u64)).ok()
+    } else {
+        (try NtdllCoreHost.call_guest4(cmp.address, a, b, 0u64, 0u64)).ok()
+    }
+    if raw is .Some(v) { .Some(low_u32(v).cast_signed()) } else { .None }
+}
+
+priv fn valid_array(base: u64, count: u64, size: u64) -> bool {
+    if base == 0u64 { return false }
+    let .Some(bytes) = checked_mul64(count, size) else { return false }
+    bytes <= MAX_ISIZE && checked_add64(base, bytes).is_some()
+}
+
+pub fn crt_lfind(key: u64, base: u64, count_va: u64, size: u64, compare: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if count_va == 0u64 || compare == 0u64 { return 0u64 }
+    let .Some(n32) = rd_u32(count_va) else { return 0u64 }
+    let n = n32.to_u64()
+    if !valid_array(base, n, size) { return 0u64 }
+    let cmp = CmpSpec { address: compare, has_ctx: false, context: 0u64 }
+    for i in 0u64..n {
+        let elem = base + i * size
+        let .Some(ord) = call_cmp(cmp, key, elem) else { return 0u64 }
+        if ord == 0i32 { return elem }
+    }
+    0u64
+}
+
+pub fn crt_bsearch(key: u64, base: u64, count: u64, size: u64, compare: u64, has_ctx: bool, ctx: u64) -> u64 needs { NtdllCoreHost } {
+    if size == 0u64 || compare == 0u64 || !valid_array(base, count, size) { return 0u64 }
+    let cmp = CmpSpec { address: compare, has_ctx, context: ctx }
+    let first = 0u64
+    let end = count
+    while first < end {
+        let mid = first + (end - first - 1u64) / 2u64
+        let elem = base + mid * size
+        let .Some(ord) = call_cmp(cmp, key, elem) else { return 0u64 }
+        if ord == 0i32 {
+            return elem
+        } else if ord < 0i32 {
+            end = mid
+        } else {
+            first = mid + 1u64
+        }
+    }
+    0u64
+}
+
+priv fn swap_elems(base: u64, size: u64, i: u64, j: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if i == j { return true }
+    let pa = base + i * size
+    let pb = base + j * size
+    let done = 0u64
+    while done < size {
+        let rem = size - done
+        let chunk = if rem < 256u64 { rem } else { 256u64 }
+        let .Some(ba) = rd_bytes(pa + done, chunk) else { return false }
+        let .Some(bb) = rd_bytes(pb + done, chunk) else { return false }
+        if !wr_bytes(pa + done, bb.view_of()) || !wr_bytes(pb + done, ba.view_of()) {
+            return false
+        }
+        done += chunk
+    }
+    true
+}
+
+priv fn sort_cmp(base: u64, size: u64, cmp: CmpSpec, i: u64, j: u64) -> Option<i32> needs { NtdllCoreHost } {
+    call_cmp(cmp, base + i * size, base + j * size)
+}
+
+priv fn qsort_range(base: u64, size: u64, cmp: CmpSpec, init_first: u64, init_last: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let first = init_first
+    let last = init_last
+    while last >= first && last - first >= 8u64 {
+        let pivot = first + (last - first + 1u64) / 2u64
+        let pairs: [(u64, u64); 3] = [(first, pivot), (first, last), (pivot, last)]
+        for k in 0u64..3u64 {
+            let a = pairs[k].0
+            let b = pairs[k].1
+            let .Some(o) = sort_cmp(base, size, cmp, a, b) else { return false }
+            if o > 0i32 {
+                if !swap_elems(base, size, a, b) { return false }
+            }
+        }
+        let lo = first + 1u64
+        let hi = last - 1u64
+        while true {
+            while lo <= hi {
+                if lo == pivot {
+                    lo += 1u64
+                } else {
+                    let .Some(o) = sort_cmp(base, size, cmp, lo, pivot) else { return false }
+                    if o <= 0i32 { lo += 1u64 } else { break }
+                }
+            }
+            while hi > first && hi != pivot {
+                let .Some(o) = sort_cmp(base, size, cmp, hi, pivot) else { return false }
+                if o > 0i32 { hi -= 1u64 } else { break }
+            }
+            if hi < lo { break }
+            if !swap_elems(base, size, lo, hi) { return false }
+            if hi == pivot { pivot = lo }
+            lo += 1u64
+            if hi == 0u64 { break }
+            hi -= 1u64
+        }
+        while hi > first {
+            if hi == pivot {
+                hi -= 1u64
+            } else {
+                let .Some(o) = sort_cmp(base, size, cmp, hi, pivot) else { return false }
+                if o == 0i32 { hi -= 1u64 } else { break }
+            }
+        }
+        let left_len = if hi >= first { hi - first } else { 0u64 }
+        let right_len = if last >= lo { last - lo } else { 0u64 }
+        if left_len >= right_len {
+            if lo < last {
+                if !qsort_range(base, size, cmp, lo, last) { return false }
+            }
+            last = hi
+        } else {
+            if first < hi {
+                if !qsort_range(base, size, cmp, first, hi) { return false }
+            }
+            first = lo
+        }
+    }
+    if last <= first { return true }
+    let end = last
+    while end > first {
+        let largest = first
+        let i = first + 1u64
+        while i <= end {
+            let .Some(o) = sort_cmp(base, size, cmp, i, largest) else { return false }
+            if o > 0i32 { largest = i }
+            i += 1u64
+        }
+        if !swap_elems(base, size, largest, end) { return false }
+        end -= 1u64
+    }
+    true
+}
+
+pub fn crt_qsort(base: u64, count: u64, size: u64, compare: u64, has_ctx: bool, ctx: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if count < 2u64 || size == 0u64 || compare == 0u64 || !valid_array(base, count, size) { return }
+    let cmp = CmpSpec { address: compare, has_ctx, context: ctx }
+    let _ = qsort_range(base, size, cmp, 0u64, count - 1u64)
+}

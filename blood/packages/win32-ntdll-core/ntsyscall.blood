@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntsyscall.rs (Windows 10 22H2 Build 19045
+// x64 SSDT; Wine 12.0-rc2 dlls/ntdll/ntdll.spec, Copyright 1993-2026 the Wine
+// project authors; System Informer PHNT).
+
+/// Windows 10 22H2 (Build 19045) x64 System Service Descriptor Table (SSDT)
+/// constants, 16-byte `ntdll.dll` syscall stub encoder, and direct `syscall`
+/// (`0F 05`) dispatcher.
+///
+/// The 23 syscalls owned by `win32_ntdll_core` (slot `0x1C`) dispatch directly
+/// with zero extra round-trip; the remaining 37 table entries owned by
+/// `win32-ntdll` or sibling slices delegate to
+/// `NtdllCoreHost.dispatch_external_syscall`. Unknown SSNs are recorded once
+/// in `NtdllCoreState.unhandled_ssns_seen` and return `STATUS_NOT_IMPLEMENTED`.
+namespace win32_ntdll_core
+
+// ---------------------------------------------------------------------------
+// Canonical Windows 10 22H2 (Build 19045) x64 SSNs
+// ---------------------------------------------------------------------------
+
+pub const SSN_NT_ACCESS_CHECK: u32 = 0x0000u32
+pub const SSN_NT_WORKER_FACTORY_WORKER_READY: u32 = 0x0001u32
+pub const SSN_NT_WAIT_FOR_SINGLE_OBJECT: u32 = 0x0004u32
+pub const SSN_NT_CALLBACK_RETURN: u32 = 0x0005u32
+pub const SSN_NT_READ_FILE: u32 = 0x0006u32
+pub const SSN_NT_DEVICE_IO_CONTROL_FILE: u32 = 0x0007u32
+pub const SSN_NT_WRITE_FILE: u32 = 0x0008u32
+pub const SSN_NT_REMOVE_IO_COMPLETION: u32 = 0x0009u32
+pub const SSN_NT_RELEASE_SEMAPHORE: u32 = 0x000Au32
+pub const SSN_NT_REPLY_WAIT_RECEIVE_PORT: u32 = 0x000Bu32
+pub const SSN_NT_SET_INFORMATION_THREAD: u32 = 0x000Du32
+pub const SSN_NT_SET_EVENT: u32 = 0x000Eu32
+pub const SSN_NT_CLOSE: u32 = 0x000Fu32
+pub const SSN_NT_QUERY_OBJECT: u32 = 0x0010u32
+pub const SSN_NT_DUPLICATE_OBJECT_ALT: u32 = SSN_NT_QUERY_OBJECT
+pub const SSN_NT_QUERY_INFORMATION_FILE: u32 = 0x0011u32
+pub const SSN_NT_OPEN_KEY: u32 = 0x0012u32
+pub const SSN_NT_ALLOCATE_VIRTUAL_MEMORY: u32 = 0x0018u32
+pub const SSN_NT_QUERY_INFORMATION_PROCESS: u32 = 0x0019u32
+pub const SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32: u32 = 0x001Au32
+pub const SSN_NT_SET_INFORMATION_PROCESS: u32 = 0x001Cu32
+pub const SSN_NT_FREE_VIRTUAL_MEMORY: u32 = 0x001Eu32
+pub const SSN_NT_QUERY_VIRTUAL_MEMORY: u32 = 0x0023u32
+pub const SSN_NT_QUERY_INFORMATION_THREAD: u32 = 0x0025u32
+pub const SSN_NT_OPEN_PROCESS: u32 = 0x0026u32
+pub const SSN_NT_SET_INFORMATION_FILE: u32 = 0x0027u32
+pub const SSN_NT_MAP_VIEW_OF_SECTION: u32 = 0x0028u32
+pub const SSN_NT_UNMAP_VIEW_OF_SECTION: u32 = 0x002Au32
+pub const SSN_NT_TERMINATE_PROCESS: u32 = 0x002Cu32
+pub const SSN_NT_QUERY_PERFORMANCE_COUNTER: u32 = 0x0031u32
+pub const SSN_NT_OPEN_FILE: u32 = 0x0033u32
+pub const SSN_NT_DELAY_EXECUTION: u32 = 0x0034u32
+pub const SSN_NT_QUERY_DIRECTORY_FILE: u32 = 0x0035u32
+pub const SSN_NT_QUERY_SYSTEM_INFORMATION: u32 = 0x0036u32
+pub const SSN_NT_OPEN_SECTION: u32 = 0x0037u32
+pub const SSN_NT_WRITE_VIRTUAL_MEMORY: u32 = 0x003Au32
+pub const SSN_NT_DUPLICATE_OBJECT: u32 = 0x003Cu32
+pub const SSN_NT_QUERY_ATTRIBUTES_FILE: u32 = 0x003Du32
+pub const SSN_NT_CLEAR_EVENT: u32 = 0x003Eu32
+pub const SSN_NT_READ_VIRTUAL_MEMORY: u32 = 0x003Fu32
+pub const SSN_NT_CONTINUE: u32 = 0x0043u32
+pub const SSN_NT_YIELD_EXECUTION: u32 = 0x0046u32
+pub const SSN_NT_CREATE_EVENT: u32 = 0x0048u32
+pub const SSN_NT_CREATE_SECTION: u32 = 0x004Au32
+pub const SSN_NT_PROTECT_VIRTUAL_MEMORY: u32 = 0x0050u32
+pub const SSN_NT_QUERY_SECTION: u32 = 0x0051u32
+pub const SSN_NT_CREATE_FILE: u32 = 0x0055u32
+pub const SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS: u32 = 0x005Bu32
+pub const SSN_NT_ALLOCATE_VIRTUAL_MEMORY_EX: u32 = 0x0076u32
+pub const SSN_NT_COMMIT_TRANSACTION: u32 = 0x0099u32
+pub const SSN_NT_CREATE_THREAD_EX: u32 = 0x00C2u32
+pub const SSN_NT_CREATE_TIMER: u32 = 0x00C3u32
+pub const SSN_NT_CREATE_TRANSACTION: u32 = 0x00C7u32
+pub const SSN_NT_FLUSH_INSTRUCTION_CACHE: u32 = 0x00E9u32
+pub const SSN_NT_GET_CONTEXT_THREAD: u32 = 0x00F3u32
+pub const SSN_NT_GET_NEXT_THREAD: u32 = 0x00F9u32
+pub const SSN_NT_IMPERSONATE_ANONYMOUS_TOKEN: u32 = 0x00FDu32
+pub const SSN_NT_OPEN_THREAD: u32 = 0x012Fu32
+pub const SSN_NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = 0x0147u32
+pub const SSN_NT_QUERY_TIMER_RESOLUTION: u32 = 0x0163u32
+pub const SSN_NT_RAISE_EXCEPTION: u32 = 0x0168u32
+pub const SSN_NT_SET_CONTEXT_THREAD: u32 = 0x018Du32
+pub const SSN_NT_SET_TIMER_RESOLUTION: u32 = 0x01B2u32
+
+/// Number of wired entries in `SYSCALL_TABLE`.
+pub const SYSCALL_TABLE_COUNT: u64 = 60u64
+
+/// Metadata entry for a Windows 10 22H2 x64 syscall.
+@derive(Eq, Show)
+pub struct SyscallDesc {
+    pub ssn: u32
+    pub name: str
+    pub arg_count: u8
+}
+
+/// All 60 syscalls wired into `dispatch_nt_syscall`, sorted strictly by SSN.
+pub const SYSCALL_TABLE: [(u32, str, u8); 60] = [
+    (SSN_NT_ACCESS_CHECK, "NtAccessCheck", 8u8),
+    (SSN_NT_WAIT_FOR_SINGLE_OBJECT, "NtWaitForSingleObject", 3u8),
+    (SSN_NT_CALLBACK_RETURN, "NtCallbackReturn", 3u8),
+    (SSN_NT_READ_FILE, "NtReadFile", 9u8),
+    (SSN_NT_DEVICE_IO_CONTROL_FILE, "NtDeviceIoControlFile", 10u8),
+    (SSN_NT_WRITE_FILE, "NtWriteFile", 9u8),
+    (SSN_NT_REMOVE_IO_COMPLETION, "NtRemoveIoCompletion", 5u8),
+    (SSN_NT_RELEASE_SEMAPHORE, "NtReleaseSemaphore", 3u8),
+    (SSN_NT_REPLY_WAIT_RECEIVE_PORT, "NtReplyWaitReceivePort", 4u8),
+    (SSN_NT_SET_INFORMATION_THREAD, "NtSetInformationThread", 4u8),
+    (SSN_NT_SET_EVENT, "NtSetEvent", 2u8),
+    (SSN_NT_CLOSE, "NtClose", 1u8),
+    (SSN_NT_QUERY_OBJECT, "NtQueryObject", 5u8),
+    (SSN_NT_QUERY_INFORMATION_FILE, "NtQueryInformationFile", 5u8),
+    (SSN_NT_OPEN_KEY, "NtOpenKey", 3u8),
+    (SSN_NT_ALLOCATE_VIRTUAL_MEMORY, "NtAllocateVirtualMemory", 6u8),
+    (SSN_NT_QUERY_INFORMATION_PROCESS, "NtQueryInformationProcess", 5u8),
+    (SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32, "NtWaitForMultipleObjects32", 5u8),
+    (SSN_NT_SET_INFORMATION_PROCESS, "NtSetInformationProcess", 4u8),
+    (SSN_NT_FREE_VIRTUAL_MEMORY, "NtFreeVirtualMemory", 4u8),
+    (SSN_NT_QUERY_VIRTUAL_MEMORY, "NtQueryVirtualMemory", 6u8),
+    (SSN_NT_QUERY_INFORMATION_THREAD, "NtQueryInformationThread", 5u8),
+    (SSN_NT_OPEN_PROCESS, "NtOpenProcess", 4u8),
+    (SSN_NT_SET_INFORMATION_FILE, "NtSetInformationFile", 5u8),
+    (SSN_NT_MAP_VIEW_OF_SECTION, "NtMapViewOfSection", 10u8),
+    (SSN_NT_UNMAP_VIEW_OF_SECTION, "NtUnmapViewOfSection", 2u8),
+    (SSN_NT_TERMINATE_PROCESS, "NtTerminateProcess", 2u8),
+    (SSN_NT_QUERY_PERFORMANCE_COUNTER, "NtQueryPerformanceCounter", 2u8),
+    (SSN_NT_OPEN_FILE, "NtOpenFile", 6u8),
+    (SSN_NT_DELAY_EXECUTION, "NtDelayExecution", 2u8),
+    (SSN_NT_QUERY_DIRECTORY_FILE, "NtQueryDirectoryFile", 11u8),
+    (SSN_NT_QUERY_SYSTEM_INFORMATION, "NtQuerySystemInformation", 4u8),
+    (SSN_NT_OPEN_SECTION, "NtOpenSection", 3u8),
+    (SSN_NT_WRITE_VIRTUAL_MEMORY, "NtWriteVirtualMemory", 5u8),
+    (SSN_NT_DUPLICATE_OBJECT, "NtDuplicateObject", 7u8),
+    (SSN_NT_QUERY_ATTRIBUTES_FILE, "NtQueryAttributesFile", 2u8),
+    (SSN_NT_CLEAR_EVENT, "NtClearEvent", 1u8),
+    (SSN_NT_READ_VIRTUAL_MEMORY, "NtReadVirtualMemory", 5u8),
+    (SSN_NT_CONTINUE, "NtContinue", 2u8),
+    (SSN_NT_YIELD_EXECUTION, "NtYieldExecution", 0u8),
+    (SSN_NT_CREATE_EVENT, "NtCreateEvent", 5u8),
+    (SSN_NT_CREATE_SECTION, "NtCreateSection", 7u8),
+    (SSN_NT_PROTECT_VIRTUAL_MEMORY, "NtProtectVirtualMemory", 5u8),
+    (SSN_NT_QUERY_SECTION, "NtQuerySection", 5u8),
+    (SSN_NT_CREATE_FILE, "NtCreateFile", 11u8),
+    (SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS, "NtWaitForMultipleObjects", 5u8),
+    (SSN_NT_ALLOCATE_VIRTUAL_MEMORY_EX, "NtAllocateVirtualMemoryEx", 7u8),
+    (SSN_NT_COMMIT_TRANSACTION, "NtCommitTransaction", 2u8),
+    (SSN_NT_CREATE_THREAD_EX, "NtCreateThreadEx", 11u8),
+    (SSN_NT_CREATE_TIMER, "NtCreateTimer", 4u8),
+    (SSN_NT_CREATE_TRANSACTION, "NtCreateTransaction", 10u8),
+    (SSN_NT_FLUSH_INSTRUCTION_CACHE, "NtFlushInstructionCache", 3u8),
+    (SSN_NT_GET_CONTEXT_THREAD, "NtGetContextThread", 2u8),
+    (SSN_NT_GET_NEXT_THREAD, "NtGetNextThread", 6u8),
+    (SSN_NT_OPEN_THREAD, "NtOpenThread", 4u8),
+    (SSN_NT_QUERY_FULL_ATTRIBUTES_FILE, "NtQueryFullAttributesFile", 2u8),
+    (SSN_NT_QUERY_TIMER_RESOLUTION, "NtQueryTimerResolution", 3u8),
+    (SSN_NT_RAISE_EXCEPTION, "NtRaiseException", 3u8),
+    (SSN_NT_SET_CONTEXT_THREAD, "NtSetContextThread", 2u8),
+    (SSN_NT_SET_TIMER_RESOLUTION, "NtSetTimerResolution", 3u8),
+]
+
+/// Look up a syscall descriptor by Windows 10 22H2 SSN.
+pub fn lookup_by_ssn(ssn: u32) -> Option<SyscallDesc> {
+    for i in 0u64..SYSCALL_TABLE_COUNT {
+        let entry = SYSCALL_TABLE[i]
+        if entry.0 == ssn {
+            return .Some(SyscallDesc { ssn: entry.0, name: entry.1.clone(), arg_count: entry.2 })
+        }
+    }
+    .None
+}
+
+/// Look up the Windows 10 22H2 SSN for an `Nt*` or `Zw*` export name.
+pub fn lookup_ssn_by_name(name: str) -> Option<u32> {
+    if name.len() <= 2u64 { return .None }
+    let b0 = name.byte(0u64)
+    let b1 = name.byte(1u64)
+    let is_nt = b0 == 'N' && b1 == 't'
+    let is_zw = b0 == 'Z' && b1 == 'w'
+    if !is_nt && !is_zw { return .None }
+    let suffix = name[2u64..name.len()]
+    for i in 0u64..SYSCALL_TABLE_COUNT {
+        let entry = SYSCALL_TABLE[i]
+        if entry.1.len() == name.len() && entry.1[2u64..entry.1.len()] == suffix {
+            return .Some(entry.0)
+        }
+    }
+    .None
+}
+
+/// Return the canonical 16-byte Windows x64 `ntdll.dll` syscall stub:
+/// `4C 8B D1 B8 <ssn:u32> 0F 05 C3 0F 1F 44 00 00`.
+pub fn encode_ntdll_syscall_stub(ssn: u32) -> [u8; 16] {
+    [
+        0x4Cu8, 0x8Bu8, 0xD1u8,
+        0xB8u8,
+        (ssn & 0xFFu32).to_u8(),
+        ((ssn >> 8u32) & 0xFFu32).to_u8(),
+        ((ssn >> 16u32) & 0xFFu32).to_u8(),
+        ((ssn >> 24u32) & 0xFFu32).to_u8(),
+        0x0Fu8, 0x05u8,
+        0xC3u8,
+        0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8,
+    ]
+}
+
+/// Return verified Win10 22H2 (19045) SSNs for the 23 `Nt*` exports owned by `win32_ntdll_core`.
+pub fn core_win10_ssns() -> Map<str, u32> {
+    let m: Map<str, u32> = Map.with_capacity(23u64)
+    m.insert("NtAccessCheck", SSN_NT_ACCESS_CHECK)
+    m.insert("NtDeviceIoControlFile", SSN_NT_DEVICE_IO_CONTROL_FILE)
+    m.insert("NtRemoveIoCompletion", SSN_NT_REMOVE_IO_COMPLETION)
+    m.insert("NtQueryObject", SSN_NT_QUERY_OBJECT)
+    m.insert("NtOpenKey", SSN_NT_OPEN_KEY)
+    m.insert("NtWaitForMultipleObjects32", SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32)
+    m.insert("NtOpenSection", SSN_NT_OPEN_SECTION)
+    m.insert("NtWriteVirtualMemory", SSN_NT_WRITE_VIRTUAL_MEMORY)
+    m.insert("NtQueryAttributesFile", SSN_NT_QUERY_ATTRIBUTES_FILE)
+    m.insert("NtReadVirtualMemory", SSN_NT_READ_VIRTUAL_MEMORY)
+    m.insert("NtContinue", SSN_NT_CONTINUE)
+    m.insert("NtQuerySection", SSN_NT_QUERY_SECTION)
+    m.insert("NtAllocateVirtualMemoryEx", SSN_NT_ALLOCATE_VIRTUAL_MEMORY_EX)
+    m.insert("NtCreateThreadEx", SSN_NT_CREATE_THREAD_EX)
+    m.insert("NtFlushInstructionCache", SSN_NT_FLUSH_INSTRUCTION_CACHE)
+    m.insert("NtGetContextThread", SSN_NT_GET_CONTEXT_THREAD)
+    m.insert("NtGetNextThread", SSN_NT_GET_NEXT_THREAD)
+    m.insert("NtOpenThread", SSN_NT_OPEN_THREAD)
+    m.insert("NtQueryFullAttributesFile", SSN_NT_QUERY_FULL_ATTRIBUTES_FILE)
+    m.insert("NtQueryTimerResolution", SSN_NT_QUERY_TIMER_RESOLUTION)
+    m.insert("NtRaiseException", SSN_NT_RAISE_EXCEPTION)
+    m.insert("NtSetContextThread", SSN_NT_SET_CONTEXT_THREAD)
+    m.insert("NtSetTimerResolution", SSN_NT_SET_TIMER_RESOLUTION)
+    move m
+}
+
+/// Return all 60 Win10 22H2 (19045) SSNs in `SYSCALL_TABLE`.
+pub fn all_win10_ssns() -> Map<str, u32> {
+    let m: Map<str, u32> = Map.with_capacity(SYSCALL_TABLE_COUNT)
+    for i in 0u64..SYSCALL_TABLE_COUNT {
+        let entry = SYSCALL_TABLE[i]
+        m.insert(entry.1.clone(), entry.0)
+    }
+    move m
+}
+
+/// Diagnostic name for recognized but unimplemented Win10 22H2 SSNs.
+pub fn known_unimplemented_name(ssn: u32) -> Option<str> {
+    match ssn {
+        SSN_NT_WORKER_FACTORY_WORKER_READY => .Some("NtWorkerFactoryWorkerReady")
+        SSN_NT_IMPERSONATE_ANONYMOUS_TOKEN => .Some("NtImpersonateAnonymousToken")
+        _ => .None
+    }
+}
+
+priv fn syscall_stack_arg(rsp: u64, index_from_5th: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rsp < 0x1000u64 { return 0u64 }
+    let .Some(scaled) = checked_mul64(index_from_5th, 8u64) else { return 0u64 }
+    let .Some(off) = checked_add64(scaled, 0x28u64) else { return 0u64 }
+    let .Some(addr) = checked_add64(rsp, off) else { return 0u64 }
+    rd_u64(addr) ?? 0u64
+}
+
+priv fn warn_unhandled_ssn_once(mut st: NtdllCoreState, ssn: u32) needs { NtdllCoreHost } {
+    if st.unhandled_ssns_seen.insert(ssn) {
+        let nm = known_unimplemented_name(ssn) ?? "unknown"
+        NtdllCoreHost.log_warn("ntsyscall: unhandled direct syscall $nm (SSN=$ssn) -> STATUS_NOT_IMPLEMENTED")
+    }
+}
+
+/// Dispatch a direct `x86-64` `syscall` (`0F 05`) using the Windows x64 ABI
+/// (`EAX = ssn`, `R10 = arg0`, `RDX = arg1`, `R8 = arg2`, `R9 = arg3`,
+/// `[RSP + 0x28 + 8*i] = arg(4 + i)`).
+pub fn dispatch_nt_syscall(
+    mut st: NtdllCoreState,
+    ssn: u32,
+    r10: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if st.destroyed { return STATUS_NOT_IMPLEMENTED }
+    match ssn {
+        SSN_NT_ACCESS_CHECK => nt_access_check(
+            r10, rdx, low_u32(r8), r9,
+            syscall_stack_arg(rsp, 0u64),
+            syscall_stack_arg(rsp, 1u64),
+            syscall_stack_arg(rsp, 2u64),
+            syscall_stack_arg(rsp, 3u64),
+        )
+        SSN_NT_DEVICE_IO_CONTROL_FILE => nt_device_io_control_file(
+            r10, rdx,
+            syscall_stack_arg(rsp, 0u64),
+            low_u32(syscall_stack_arg(rsp, 1u64)),
+            syscall_stack_arg(rsp, 2u64),
+            low_u32(syscall_stack_arg(rsp, 3u64)),
+            syscall_stack_arg(rsp, 4u64),
+            low_u32(syscall_stack_arg(rsp, 5u64)),
+        )
+        SSN_NT_REMOVE_IO_COMPLETION => nt_remove_io_completion(
+            r10, rdx, r8, r9, syscall_stack_arg(rsp, 0u64),
+        )
+        SSN_NT_QUERY_OBJECT => nt_query_object(
+            st, r10, low_u32(rdx), r8, low_u32(r9), syscall_stack_arg(rsp, 0u64),
+        )
+        SSN_NT_OPEN_KEY => nt_open_key(r10, low_u32(rdx), r8)
+        SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32 => nt_wait_for_multiple_objects32(
+            low_u32(r10), rdx, low_u32(r8), low_u8(r9), syscall_stack_arg(rsp, 0u64),
+        )
+        SSN_NT_OPEN_SECTION => nt_open_section(r10, low_u32(rdx), r8)
+        SSN_NT_WRITE_VIRTUAL_MEMORY => nt_write_virtual_memory(
+            r10, rdx, r8, r9, syscall_stack_arg(rsp, 0u64),
+        )
+        SSN_NT_QUERY_ATTRIBUTES_FILE => nt_query_attributes_file(r10, rdx, false)
+        SSN_NT_READ_VIRTUAL_MEMORY => nt_read_virtual_memory(
+            r10, rdx, r8, r9, syscall_stack_arg(rsp, 0u64),
+        )
+        SSN_NT_CONTINUE => nt_continue(r10, low_u8(rdx))
+        SSN_NT_QUERY_SECTION => nt_query_section(
+            r10, low_u32(rdx), r8, r9, syscall_stack_arg(rsp, 0u64),
+        )
+        SSN_NT_ALLOCATE_VIRTUAL_MEMORY_EX => nt_allocate_virtual_memory_ex(
+            r10, rdx, r8, low_u32(r9),
+            low_u32(syscall_stack_arg(rsp, 0u64)),
+            syscall_stack_arg(rsp, 1u64),
+            low_u32(syscall_stack_arg(rsp, 2u64)),
+        )
+        SSN_NT_CREATE_THREAD_EX => nt_create_thread_ex(
+            r10, r9,
+            syscall_stack_arg(rsp, 0u64),
+            syscall_stack_arg(rsp, 1u64),
+            low_u32(syscall_stack_arg(rsp, 2u64)),
+            syscall_stack_arg(rsp, 4u64),
+            syscall_stack_arg(rsp, 5u64),
+        )
+        SSN_NT_FLUSH_INSTRUCTION_CACHE => nt_flush_instruction_cache(r10, rdx, r8)
+        SSN_NT_GET_CONTEXT_THREAD => nt_get_context_thread(r10, rdx)
+        SSN_NT_GET_NEXT_THREAD => nt_get_next_thread(
+            r10, rdx, syscall_stack_arg(rsp, 1u64),
+        )
+        SSN_NT_OPEN_THREAD => nt_open_thread(r10, low_u32(rdx), r8, r9)
+        SSN_NT_QUERY_FULL_ATTRIBUTES_FILE => nt_query_attributes_file(r10, rdx, true)
+        SSN_NT_QUERY_TIMER_RESOLUTION => nt_query_timer_resolution(st, r10, rdx, r8)
+        SSN_NT_RAISE_EXCEPTION => nt_raise_exception(r10, rdx, low_u8(r8))
+        SSN_NT_SET_CONTEXT_THREAD => nt_set_context_thread(r10, rdx)
+        SSN_NT_SET_TIMER_RESOLUTION => nt_set_timer_resolution(mut st, low_u32(r10), low_u8(rdx), r8)
+        _ => {
+            if lookup_by_ssn(ssn).is_some() {
+                NtdllCoreHost.dispatch_external_syscall(ssn, r10, rdx, r8, r9, rsp)
+            } else {
+                warn_unhandled_ssn_once(mut st, ssn)
+                STATUS_NOT_IMPLEMENTED
+            }
+        }
+    }
+}

@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll.rs, crates/win32-rt/src/unwind.rs,
+// and crates/win32-rt/src/kernel32/appcompat_cache.rs; Wine 12.0-rc2 dlls/ntdll/,
+// ReactOS ntoskrnl/ps/apphelp.c, and System Informer PHNT (ntwmi.h).
+// Copyright 1996-2026 the Wine project authors and ReactOS contributors.
+
+/// Inline `ntdll.rs` threads, context, VEH/VCH, files, IOCP, objects, keys,
+/// sections, `NtWaitForMultipleObjects32`, `NtTraceEvent`,
+/// `RtlInstallFunctionTableCallback`, and `NtApphelpCacheControl`.
+namespace win32_ntdll_core
+
+priv const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+priv const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+priv const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+priv const HKEY_USERS: u64 = 0x8000_0003u64
+priv const WOW64_CONTEXT_SIZE: u32 = 0x02CCu32
+priv const SHIM_CACHE_MAX_ENTRIES: u64 = 512u64
+
+pub fn nt_trace_event(logger: u64, flags: u32, size: u32, fields: u64) -> i32 needs { NtdllCoreHost } {
+    if flags != 0x100u32 { return STATUS_NOT_SUPPORTED }
+    match NtdllCoreHost.trace_classic_header(logger, fields, size) {
+        0u32 => STATUS_SUCCESS
+        6u32 => STATUS_INVALID_HANDLE
+        8u32 => STATUS_NO_MEMORY
+        234u32 => STATUS_BUFFER_OVERFLOW
+        _ => STATUS_INVALID_PARAMETER
+    }
+}
+
+pub fn nt_get_context_thread(thread: u64, ctx: u64) -> i32 needs { NtdllCoreHost } {
+    if ctx == 0u64 { return STATUS_INVALID_PARAMETER }
+    NtdllCoreHost.get_thread_context(thread, ctx)
+}
+
+pub fn nt_set_context_thread(thread: u64, ctx: u64) -> i32 needs { NtdllCoreHost } {
+    if ctx == 0u64 { return STATUS_INVALID_PARAMETER }
+    NtdllCoreHost.set_thread_context(thread, ctx)
+}
+
+pub fn rtl_wow64_get_thread_context(thread: u64, ctx: u64) -> i32 needs { NtdllCoreHost } {
+    NtdllCoreHost.query_thread_wow64_context(thread, ctx, WOW64_CONTEXT_SIZE)
+}
+
+pub fn nt_open_thread(out_handle: u64, _access: u32, obj_attr: u64, client_id: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if out_handle == 0u64 { return STATUS_INVALID_PARAMETER }
+    if client_id == 0u64 {
+        let _ = wr_u64(out_handle, 0u64)
+        return STATUS_INVALID_PARAMETER
+    }
+    let pid = low_u32(rd_u64(client_id) ?? 0u64)
+    let tid = low_u32(rd_u64(client_id + 8u64) ?? 0u64)
+    if tid == 0u32 || (pid != 0u32 && pid != NtdllCoreHost.current_pid()) {
+        let _ = wr_u64(out_handle, 0u64)
+        return STATUS_INVALID_CID
+    }
+    let inherit = (object_attributes_flags(obj_attr) & OBJ_INHERIT) != 0u32
+    let .Some(h) = NtdllCoreHost.open_thread_by_tid(tid, inherit) else {
+        let _ = wr_u64(out_handle, 0u64)
+        return STATUS_INVALID_CID
+    }
+    let _ = wr_u64(out_handle, h)
+    STATUS_SUCCESS
+}
+
+pub fn nt_continue(ctx: u64, test_alert: u8) -> i32 needs { NtdllCoreHost } {
+    if ctx == 0u64 { return STATUS_INVALID_PARAMETER }
+    let alert = test_alert != 0u8
+    if alert && NtdllCoreHost.has_pending_apc() {
+        NtdllCoreHost.run_pending_apcs()
+    }
+    NtdllCoreHost.continue_context(ctx, alert)
+}
+
+pub fn nt_create_thread_ex(
+    thread_handle: u64,
+    process_handle: u64,
+    start_routine: u64,
+    argument: u64,
+    create_flags: u32,
+    stack_size: u64,
+    max_stack_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if thread_handle == 0u64 || start_routine == 0u64 { return STATUS_INVALID_PARAMETER }
+    if process_handle != 0u64 && process_handle != win32_abi_core.CURRENT_PROCESS_HANDLE {
+        return STATUS_ACCESS_DENIED
+    }
+    let suspended = (create_flags & 1u32) != 0u32
+    let stack = if max_stack_size > stack_size { max_stack_size } else { stack_size }
+    let .Some(h) = NtdllCoreHost.create_thread(stack, start_routine, argument, suspended) else {
+        return STATUS_NO_MEMORY
+    }
+    let _ = wr_u64(thread_handle, h)
+    STATUS_SUCCESS
+}
+
+pub fn nt_get_next_thread(process_handle: u64, thread_handle: u64, new_thread_handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if new_thread_handle == 0u64 { return STATUS_INVALID_PARAMETER }
+    if process_handle != 0u64 && process_handle != win32_abi_core.CURRENT_PROCESS_HANDLE {
+        return STATUS_ACCESS_DENIED
+    }
+    let res = NtdllCoreHost.next_thread_handle_out(thread_handle)
+    if res.0 == STATUS_SUCCESS {
+        let _ = wr_u64(new_thread_handle, res.1)
+    } else if res.0 == STATUS_NO_MORE_ENTRIES {
+        let _ = wr_u64(new_thread_handle, 0u64)
+    }
+    res.0
+}
+
+pub fn rtl_dispatch_exception(rec: u64, ctx: u64) -> u8 needs { NtdllCoreHost } {
+    if rec == 0u64 || ctx == 0u64 { return 0u8 }
+    if NtdllCoreHost.dispatch_veh(rec, ctx) { 1u8 } else { 0u8 }
+}
+
+pub fn nt_raise_exception(rec: u64, ctx: u64, first_chance: u8) -> i32 needs { NtdllCoreHost } {
+    if rec == 0u64 || ctx == 0u64 { return STATUS_INVALID_PARAMETER }
+    NtdllCoreHost.raise_exception_ctx(rec, ctx, first_chance != 0u8)
+}
+
+priv fn trim_trailing_backslash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '\\' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn resolve_nt_file_path(obj_attr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if obj_attr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let root_dir = rd_u64(obj_attr + 8u64) ?? 0u64
+    let name_ptr = rd_u64(obj_attr + 16u64) ?? 0u64
+    if name_ptr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let raw = match read_unicode_string_opt(name_ptr) {
+        .Ok(.Some(s)) => move s
+        _ => return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if root_dir != 0u64 {
+        let .Some(root_info) = NtdllCoreHost.resolve_root_dir_path(root_dir) else {
+            return .Err(STATUS_INVALID_HANDLE)
+        }
+        if !raw.is_empty() && raw.byte(0u64) == '\\' { return .Err(STATUS_OBJECT_NAME_INVALID) }
+        if raw.is_empty() { return .Ok(root_info.0) }
+        if !root_info.1 { return .Err(STATUS_NOT_A_DIRECTORY) }
+        let out = trim_trailing_backslash(root_info.0)
+        out.push("\\")
+        out.push(raw)
+        return .Ok(move out)
+    }
+    if raw.is_empty() { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    .Ok(nt_path_to_win32(raw))
+}
+
+pub fn nt_query_attributes_file(obj_attr: u64, file_info: u64, full: bool) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if obj_attr == 0u64 || file_info == 0u64 { return STATUS_INVALID_PARAMETER }
+    let win_path = match resolve_nt_file_path(obj_attr) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    let info = match NtdllCoreHost.query_file_attributes(win_path) {
+        .Ok(v) => v
+        .Err(e) => return win32_file_err_to_ntstatus(e)
+    }
+    if full {
+        let alloc = (info.size + 4095u64) & (std.u64.MAX ^ 4095u64)
+        let _ = zero_bytes(file_info, 56u64)
+        let _ = wr_u64(file_info, info.creation)
+        let _ = wr_u64(file_info + 8u64, info.access)
+        let _ = wr_u64(file_info + 16u64, info.write)
+        let _ = wr_u64(file_info + 24u64, info.write)
+        let _ = wr_u64(file_info + 32u64, alloc)
+        let _ = wr_u64(file_info + 40u64, info.size)
+        let _ = wr_u32(file_info + 48u64, info.attrs)
+    } else {
+        let _ = zero_bytes(file_info, 40u64)
+        let _ = wr_u64(file_info, info.creation)
+        let _ = wr_u64(file_info + 8u64, info.access)
+        let _ = wr_u64(file_info + 16u64, info.write)
+        let _ = wr_u64(file_info + 24u64, info.write)
+        let _ = wr_u32(file_info + 32u64, info.attrs)
+    }
+    STATUS_SUCCESS
+}
+
+pub fn nt_remove_io_completion(handle: u64, key_ctx: u64, apc_ctx: u64, iosb: u64, timeout: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if iosb == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !mem_writable(iosb, 16u64)
+        || (key_ctx != 0u64 && !mem_writable(key_ctx, 8u64))
+        || (apc_ctx != 0u64 && !mem_writable(apc_ctx, 8u64))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let to = match checked_timeout(timeout) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let pkt = NtdllCoreHost.iocp_dequeue(handle, to.0, to.1)
+    if pkt.status != STATUS_SUCCESS { return pkt.status }
+    if key_ctx != 0u64 { let _ = wr_u64(key_ctx, pkt.key) }
+    if apc_ctx != 0u64 { let _ = wr_u64(apc_ctx, pkt.apc_context) }
+    let _ = wr_u64(iosb, pkt.internal_status)
+    let _ = wr_u64(iosb + 8u64, pkt.bytes)
+    STATUS_SUCCESS
+}
+
+pub fn nt_device_io_control_file(
+    file_h: u64,
+    event: u64,
+    iosb: u64,
+    ioctl: u32,
+    in_buf: u64,
+    in_len: u32,
+    out_buf: u64,
+    out_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if iosb == 0u64 { return STATUS_INVALID_PARAMETER }
+    let ev_st = validate_opt_event_reset(event)
+    if ev_st != STATUS_SUCCESS { return ev_st }
+    let res = NtdllCoreHost.device_io_control(file_h, ioctl, in_buf, in_len, out_buf, out_len)
+    let st = if res.ok {
+        if event != 0u64 { let _ = NtdllCoreHost.event_set(event) }
+        STATUS_SUCCESS
+    } else {
+        let mapped = win32_file_err_to_ntstatus(res.win32_err)
+        if mapped == STATUS_BUFFER_OVERFLOW && event != 0u64 {
+            let _ = NtdllCoreHost.event_set(event)
+        }
+        mapped
+    }
+    let _ = wr_u32(iosb, st.cast_unsigned())
+    let _ = wr_u64(iosb + 8u64, res.returned.to_u64())
+    st
+}
+
+pub fn nt_query_object(st: NtdllCoreState, handle: u64, class: u32, out: u64, len: u32, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ret != 0u64 {
+        if !mem_writable(ret, 4u64) { return STATUS_ACCESS_VIOLATION }
+        let _ = wr_u32(ret, 0u32)
+    }
+    let info = if handle == win32_abi_core.CURRENT_PROCESS_HANDLE {
+        ObjectQueryInfo { type_name: "Process", object_name: .None, flags: 0u32, granted_access: 0x001F_FFFFu32, handle_count: 1u32, pointer_count: 1u32, has_type_mapping: false, pool_type: 0u32, generic_mapping: [0u32; 4], valid_access: 0x001F_FFFFu32 }
+    } else if handle == win32_abi_core.CURRENT_THREAD_HANDLE {
+        ObjectQueryInfo { type_name: "Thread", object_name: .None, flags: 0u32, granted_access: 0x001F_FFFFu32, handle_count: 1u32, pointer_count: 1u32, has_type_mapping: false, pool_type: 0u32, generic_mapping: [0u32; 4], valid_access: 0x001F_FFFFu32 }
+    } else if is_debug_object_handle(handle) && st.debug_objects.lookup(handle) is .Some(dbg) {
+        let fl = if dbg.inherit { HANDLE_FLAG_INHERIT } else { 0u32 }
+        ObjectQueryInfo { type_name: "DebugObject", object_name: .None, flags: fl, granted_access: dbg.access, handle_count: 1u32, pointer_count: 1u32, has_type_mapping: false, pool_type: 0u32, generic_mapping: [0u32; 4], valid_access: 0x001F_000Fu32 }
+    } else {
+        let .Some(q) = NtdllCoreHost.query_object_info(handle) else { return STATUS_INVALID_HANDLE }
+        move q
+    }
+    if class == 0u32 {
+        if ret != 0u64 { let _ = wr_u32(ret, 56u32) }
+        if len < 56u32 { return STATUS_INFO_LENGTH_MISMATCH }
+        if !mem_writable(out, 56u64) { return STATUS_ACCESS_VIOLATION }
+        let name_len = match info.object_name {
+            .Some(s) => 16u64 + (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+            .None => 16u64
+        }
+        let type_len = 104u64 + (win32_rt_base.utf16_code_unit_len(info.type_name) + 1u64) * 2u64
+        let attrs = if (info.flags & HANDLE_FLAG_INHERIT) != 0u32 { OBJ_INHERIT } else { 0u32 }
+        let _ = zero_bytes(out, 56u64)
+        let _ = wr_u32(out, attrs)
+        let _ = wr_u32(out + 4u64, info.granted_access)
+        let _ = wr_u32(out + 8u64, info.handle_count)
+        let _ = wr_u32(out + 12u64, info.pointer_count)
+        let _ = wr_u32(out + 36u64, name_len.to_u32())
+        let _ = wr_u32(out + 40u64, type_len.to_u32())
+        return STATUS_SUCCESS
+    }
+    if class == 1u32 {
+        let wide_z: Vec<u8> = match info.object_name {
+            .Some(s) => win32_rt_base.utf8_to_utf16le_z(s)
+            .None => []
+        }
+        let needed = 16u64 + wide_z.len()
+        if ret != 0u64 { let _ = wr_u32(ret, needed.to_u32()) }
+        if len.to_u64() < needed { return STATUS_INFO_LENGTH_MISMATCH }
+        if !mem_writable(out, needed) { return STATUS_ACCESS_VIOLATION }
+        let _ = zero_bytes(out, needed)
+        if !wide_z.is_empty() {
+            let buf_ptr = out + 16u64
+            let _ = wr_u16(out, (wide_z.len() - 2u64).to_u16())
+            let _ = wr_u16(out + 2u64, wide_z.len().to_u16())
+            let _ = wr_u64(out + 8u64, buf_ptr)
+            let _ = wr_bytes(buf_ptr, wide_z.view_of())
+        }
+        return STATUS_SUCCESS
+    }
+    if class == 2u32 {
+        let wide_z = win32_rt_base.utf8_to_utf16le_z(info.type_name)
+        let needed = 104u64 + wide_z.len()
+        if ret != 0u64 { let _ = wr_u32(ret, needed.to_u32()) }
+        if len.to_u64() < needed { return STATUS_INFO_LENGTH_MISMATCH }
+        if !mem_writable(out, needed) { return STATUS_ACCESS_VIOLATION }
+        let _ = zero_bytes(out, needed)
+        let buf_ptr = out + 104u64
+        let _ = wr_u16(out, (wide_z.len() - 2u64).to_u16())
+        let _ = wr_u16(out + 2u64, wide_z.len().to_u16())
+        let _ = wr_u64(out + 8u64, buf_ptr)
+        if info.has_type_mapping {
+            let _ = wr_u32(out + 64u64, info.pool_type)
+            for i in 0u64..4u64 { let _ = wr_u32(out + 68u64 + i * 4u64, info.generic_mapping[i]) }
+            let _ = wr_u32(out + 84u64, info.valid_access)
+        } else {
+            let _ = wr_u32(out + 84u64, info.valid_access)
+        }
+        let _ = wr_bytes(buf_ptr, wide_z.view_of())
+        return STATUS_SUCCESS
+    }
+    if class == 4u32 {
+        if ret != 0u64 { let _ = wr_u32(ret, 2u32) }
+        if len != 2u32 { return STATUS_INFO_LENGTH_MISMATCH }
+        if !mem_writable(out, 2u64) { return STATUS_ACCESS_VIOLATION }
+        let _ = wr_u8(out, if (info.flags & HANDLE_FLAG_INHERIT) != 0u32 { 1u8 } else { 0u8 })
+        let _ = wr_u8(out + 1u64, if (info.flags & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0u32 { 1u8 } else { 0u8 })
+        return STATUS_SUCCESS
+    }
+    STATUS_INVALID_INFO_CLASS
+}
+
+pub fn nt_open_key(key_handle: u64, access: u32, obj_attr: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if key_handle == 0u64 { return STATUS_ACCESS_VIOLATION }
+    let _ = wr_u64(key_handle, 0u64)
+    if obj_attr == 0u64 { return STATUS_INVALID_PARAMETER }
+    let root_dir = rd_u64(obj_attr + 8u64) ?? 0u64
+    let name_ptr = rd_u64(obj_attr + 16u64) ?? 0u64
+    let raw = match read_unicode_string_opt(name_ptr) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => return STATUS_INVALID_PARAMETER
+        .Err(e) => return e
+    }
+    let attrs = object_attributes_flags(obj_attr)
+    let res = if root_dir != 0u64 {
+        if !raw.is_empty() && raw.byte(0u64) == '\\' { return STATUS_OBJECT_NAME_INVALID }
+        NtdllCoreHost.reg_open_key(root_dir, raw, access)
+    } else {
+        let lower = ascii_lower_str(raw)
+        let trimmed = trim_trailing_backslash(lower)
+        let p_mach = "\\registry\\machine\\"
+        let p_user = "\\registry\\user\\"
+        let p_cls = "\\registry\\classes\\"
+        if trimmed == "\\registry\\machine" {
+            NtdllCoreHost.reg_open_key(HKEY_LOCAL_MACHINE, "", access)
+        } else if lower.starts_with(p_mach) {
+            NtdllCoreHost.reg_open_key(HKEY_LOCAL_MACHINE, raw[p_mach.len()..raw.len()].clone(), access)
+        } else if trimmed == "\\registry\\user" {
+            NtdllCoreHost.reg_open_key(HKEY_USERS, "", access)
+        } else if lower.starts_with(p_user) {
+            let rest = raw[p_user.len()..raw.len()].clone()
+            let r1 = NtdllCoreHost.reg_open_key(HKEY_USERS, rest, access)
+            if r1.0 == 2u32 {
+                let tail = if (try rest.find("\\")).ok() is .Some(pos) {
+                    rest[pos + 1u64..rest.len()].clone()
+                } else {
+                    ""
+                }
+                NtdllCoreHost.reg_open_key(HKEY_CURRENT_USER, tail, access)
+            } else {
+                r1
+            }
+        } else if trimmed == "\\registry\\classes" {
+            NtdllCoreHost.reg_open_key(HKEY_CLASSES_ROOT, "", access)
+        } else if lower.starts_with(p_cls) {
+            NtdllCoreHost.reg_open_key(HKEY_CLASSES_ROOT, raw[p_cls.len()..raw.len()].clone(), access)
+        } else if raw.is_empty() || raw.byte(0u64) != '\\' {
+            return STATUS_OBJECT_NAME_INVALID
+        } else {
+            return STATUS_OBJECT_PATH_NOT_FOUND
+        }
+    }
+    if res.0 == 0u32 {
+        let _ = wr_u64(key_handle, res.1)
+        if (attrs & OBJ_INHERIT) != 0u32 {
+            let _ = NtdllCoreHost.set_handle_inherit(res.1, true)
+        }
+        return STATUS_SUCCESS
+    }
+    match res.0 {
+        2u32 => STATUS_OBJECT_NAME_NOT_FOUND
+        3u32 => STATUS_OBJECT_PATH_NOT_FOUND
+        5u32 => STATUS_ACCESS_DENIED
+        6u32 => STATUS_INVALID_HANDLE
+        87u32 => STATUS_INVALID_PARAMETER
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+pub fn nt_open_section(section_handle: u64, access: u32, obj_attr: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if section_handle == 0u64 { return STATUS_INVALID_PARAMETER }
+    let _ = wr_u64(section_handle, 0u64)
+    if obj_attr == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(name) = object_attributes_name(obj_attr) else { return STATUS_OBJECT_NAME_INVALID }
+    let inherit = (object_attributes_flags(obj_attr) & OBJ_INHERIT) != 0u32
+    let res = NtdllCoreHost.open_named_section(name, access, inherit)
+    if res.0 == STATUS_SUCCESS {
+        let _ = wr_u64(section_handle, res.1)
+    }
+    res.0
+}
+
+pub fn nt_query_section(handle: u64, class: u32, out: u64, len: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if NtdllCoreHost.passive_query_section(handle, class, out, len, ret) is .Some(st) { return st }
+    if ret != 0u64 { let _ = wr_u64(ret, 0u64) }
+    if class == 0u32 {
+        if len < 24u64 {
+            if ret != 0u64 { let _ = wr_u64(ret, 24u64) }
+            return STATUS_INFO_LENGTH_MISMATCH
+        }
+        if out == 0u64 { return STATUS_ACCESS_VIOLATION }
+        let .Some(info) = NtdllCoreHost.query_section_info(handle) else {
+            return if NtdllCoreHost.is_known_handle(handle) { STATUS_OBJECT_TYPE_MISMATCH } else { STATUS_INVALID_HANDLE }
+        }
+        if (info.access & 1u32) == 0u32 { return STATUS_ACCESS_DENIED }
+        let _ = zero_bytes(out, 24u64)
+        let _ = wr_u32(out + 8u64, info.attributes)
+        let _ = wr_u64(out + 16u64, info.size)
+        if ret != 0u64 { let _ = wr_u64(ret, 24u64) }
+        return STATUS_SUCCESS
+    }
+    if class == 1u32 {
+        if len < 64u64 {
+            if ret != 0u64 { let _ = wr_u64(ret, 64u64) }
+            return STATUS_INFO_LENGTH_MISMATCH
+        }
+        if out == 0u64 { return STATUS_ACCESS_VIOLATION }
+        let .Some(info) = NtdllCoreHost.query_section_info(handle) else {
+            return if NtdllCoreHost.is_known_handle(handle) { STATUS_OBJECT_TYPE_MISMATCH } else { STATUS_INVALID_HANDLE }
+        }
+        if (info.access & 1u32) == 0u32 { return STATUS_ACCESS_DENIED }
+        return STATUS_SECTION_NOT_IMAGE
+    }
+    STATUS_INVALID_INFO_CLASS
+}
+
+pub fn nt_wait_for_multiple_objects32(count: u32, handles32: u64, wait_type: u32, alertable: u8, timeout: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if count == 0u32 || count > 64u32 || handles32 == 0u64 || wait_type > 1u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !mem_readable(handles32, count.to_u64() * 4u64) || (timeout != 0u64 && !mem_readable(timeout, 8u64)) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let converted: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let h32 = (rd_u32(handles32 + i * 4u64) ?? 0u32).cast_signed()
+        converted.push(h32.to_i64().cast_unsigned())
+    }
+    NtdllCoreHost.wait_multiple_objects(converted.view_of(), wait_type, alertable != 0u8, timeout)
+}
+
+pub fn rtl_install_function_table_callback(table_id: u64, base: u64, len: u32, cb: u64, ctx: u64) -> u8 needs { NtdllCoreHost } {
+    if (table_id & 3u64) != 3u64 || len == 0u32 || cb == 0u64 || checked_add64(base, len.to_u64()).is_none() {
+        return 0u8
+    }
+    if !NtdllCoreHost.is_valid_guest_callback(cb) { return 0u8 }
+    if NtdllCoreHost.install_function_table_callback(table_id, base, len, cb, ctx) { 1u8 } else { 0u8 }
+}
+
+// ---------------------------------------------------------------------------
+// NtApphelpCacheControl (`appcompat_cache.rs`, NT 5.2 service classes)
+// ---------------------------------------------------------------------------
+
+priv fn normalize_shim_path(raw_in: str) -> Option<(str, str)> {
+    let end = raw_in.len()
+    while end > 0u64 && raw_in.byte(end - 1u64) == 0u8 { end -= 1u64 }
+    if end == 0u64 { return .None }
+    let sliced = raw_in[0u64..end].clone()
+    let raw = sliced.replace("/", "\\")
+    let dos = if raw.len() >= 6u64
+        && raw.byte(0u64) == '\\'
+        && raw.byte(1u64) == '?'
+        && raw.byte(2u64) == '?'
+        && raw.byte(3u64) == '\\'
+        && ((raw.byte(4u64) >= 'A' && raw.byte(4u64) <= 'Z') || (raw.byte(4u64) >= 'a' && raw.byte(4u64) <= 'z'))
+        && raw.byte(5u64) == ':'
+    {
+        raw[4u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    .Some((ascii_upper_str(dos), move raw))
+}
+
+priv fn read_apphelp_req(service_data: u64) -> Result<(str, str, u64), i32> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if service_data == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if !mem_readable(service_data, 24u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let length = (rd_u16(service_data) ?? 0u16).to_u64()
+    let max_len = (rd_u16(service_data + 2u64) ?? 0u16).to_u64()
+    let buf = rd_u64(service_data + 8u64) ?? 0u64
+    let handle = rd_u64(service_data + 16u64) ?? 0u64
+    if length == 0u64 || (length & 1u64) != 0u64 || length > max_len || length > 65_534u64 || buf == 0u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let .Some(bytes) = rd_bytes_checked(buf, length) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(text) = (try win32_rt_base.utf16le_to_utf8_lossy(bytes.view_of())).ok() else { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(norm) = normalize_shim_path(text) else { return .Err(STATUS_INVALID_PARAMETER) }
+    .Ok((norm.0, norm.1, handle))
+}
+
+priv fn apphelp_find_idx(st: NtdllCoreState, key: str) -> Option<u64> {
+    for i in 0u64..st.appcompat_entries.len() {
+        if st.appcompat_entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn apphelp_remove_idx(mut st: NtdllCoreState, idx: u64) -> AppcompatEntry {
+    let target = AppcompatEntry {
+        key: st.appcompat_entries[idx].key.clone()
+        display_path: st.appcompat_entries[idx].display_path.clone()
+        has_stamp: st.appcompat_entries[idx].has_stamp
+        stamp: st.appcompat_entries[idx].stamp
+    }
+    let next: Vec<AppcompatEntry> = Vec.with_capacity(st.appcompat_entries.len() - 1u64)
+    for i in 0u64..st.appcompat_entries.len() {
+        if i != idx {
+            next.push(AppcompatEntry {
+                key: st.appcompat_entries[i].key.clone()
+                display_path: st.appcompat_entries[i].display_path.clone()
+                has_stamp: st.appcompat_entries[i].has_stamp
+                stamp: st.appcompat_entries[i].stamp
+            })
+        }
+    }
+    st.appcompat_entries = move next
+    move target
+}
+
+pub fn nt_apphelp_cache_control(mut st: NtdllCoreState, service: u32, service_data: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if service == 0u32 {
+        let req = match read_apphelp_req(service_data) { .Ok(r) => r, .Err(e) => return e }
+        let .Some(pos) = apphelp_find_idx(st, req.0) else { return STATUS_NOT_FOUND }
+        if req.2 == win32_abi_core.INVALID_HANDLE_VALUE {
+            let e = apphelp_remove_idx(mut st, pos)
+            st.appcompat_entries.push(move e)
+            return STATUS_SUCCESS
+        }
+        let stamp = match NtdllCoreHost.query_file_stamp(req.2) { .Ok(s) => s, .Err(e) => return e }
+        let e = apphelp_remove_idx(mut st, pos)
+        if e.has_stamp && e.stamp == stamp {
+            st.appcompat_entries.push(move e)
+            return STATUS_SUCCESS
+        }
+        return STATUS_NOT_FOUND
+    }
+    if service == 1u32 {
+        let req = match read_apphelp_req(service_data) { .Ok(r) => r, .Err(e) => return e }
+        let .Some(pos) = apphelp_find_idx(st, req.0) else { return STATUS_NOT_FOUND }
+        let _ = apphelp_remove_idx(mut st, pos)
+        return STATUS_SUCCESS
+    }
+    if service == 2u32 {
+        let req = match read_apphelp_req(service_data) { .Ok(r) => r, .Err(e) => return e }
+        let has_stamp = req.2 != win32_abi_core.INVALID_HANDLE_VALUE
+        let stamp = if has_stamp {
+            match NtdllCoreHost.query_file_stamp(req.2) { .Ok(s) => s, .Err(e) => return e }
+        } else {
+            FileStamp { last_write_time: 0u64, file_size: 0u64 }
+        }
+        if apphelp_find_idx(st, req.0) is .Some(pos) {
+            let _ = apphelp_remove_idx(mut st, pos)
+        } else if st.appcompat_entries.len() >= SHIM_CACHE_MAX_ENTRIES {
+            let _ = apphelp_remove_idx(mut st, 0u64)
+        }
+        st.appcompat_entries.push(AppcompatEntry { key: req.0, display_path: req.1, has_stamp, stamp })
+        return STATUS_SUCCESS
+    }
+    if service == 3u32 {
+        st.appcompat_entries = []
+        st.appcompat_epoch += 1u64
+        return STATUS_SUCCESS
+    }
+    if service == 4u32 {
+        st.appcompat_dump_count += 1u64
+        return STATUS_SUCCESS
+    }
+    if service == 0x100u32 || service == 0x101u32 {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    STATUS_INVALID_PARAMETER
+}
+
+/// Flush the owned AppCompat cache (for cross-package `BaseFlushAppcompatCache` wiring).
+pub fn flush_appcompat_cache(mut st: NtdllCoreState) {
+    st.appcompat_entries = []
+    st.appcompat_epoch += 1u64
+}

@@ -1,0 +1,1184 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_ntdll_core` (Wave W2 slot `0x1C`).
+
+namespace win32_ntdll_core
+
+// Sentinel guest callback addresses intercepted by `TestHost.call_guest4`.
+priv const CB_CMP_I32: u64 = 0x1111_0001u64
+priv const CB_CMP_I32_CTX: u64 = 0x1111_0002u64
+priv const CB_GT_CMP: u64 = 0x1111_0003u64
+priv const CB_GT_ALLOC: u64 = 0x1111_0004u64
+priv const CB_GT_FREE: u64 = 0x1111_0005u64
+priv const CB_SECURE_FLUSH: u64 = 0x1111_0006u64
+priv const CB_MS_RELEASE: u64 = 0x1111_0007u64
+
+// Offsets inside the test host's 256-byte guest control block `ctrl`.
+priv const CTRL_HEAP_CUR: u64 = 0x00u64
+priv const CTRL_HEAP_END: u64 = 0x08u64
+priv const CTRL_SHA_CALLS: u64 = 0x10u64
+priv const CTRL_MD4_CALLS: u64 = 0x18u64
+priv const CTRL_MD5_CALLS: u64 = 0x20u64
+priv const CTRL_RAISED_CODE: u64 = 0x28u64
+priv const CTRL_EXT_SSN: u64 = 0x30u64
+priv const CTRL_EXT_R10: u64 = 0x38u64
+priv const CTRL_SECURE_CALLS: u64 = 0x40u64
+priv const CTRL_MS_RELEASED: u64 = 0x48u64
+priv const CTRL_WARN_COUNT: u64 = 0x50u64
+priv const CTRL_BT_OWNER: u64 = 0x58u64
+priv const CTRL_BT_BYTES: u64 = 0x60u64
+priv const CTRL_ALLOW_ACCESS: u64 = 0x68u64
+
+priv fn t_align_page(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let need = if len == 0u64 { eff } else { len }
+    align_up64(need, eff) ?? eff
+}
+
+priv fn t_alloc(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = t_align_page(len)
+    let base = (try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert base != 0u64
+    assert zero_bytes(base, sz)
+    base
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let _ = (try port_guest_mem.vm_free(va, t_align_page(len))).is_ok()
+}
+
+priv fn t_bump_u64(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    if ctrl == 0u64 { return }
+    let cur = rd_u64(ctrl + off) ?? 0u64
+    let _ = wr_u64(ctrl + off, cur + 1u64)
+}
+
+priv fn t_put_ascii_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        let _ = wr_u8(va + i, s.byte(i))
+    }
+    let _ = wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_get_ascii_z(va: u64, max: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    for i in 0u64..max {
+        let b = rd_u8(va + i) ?? 0u8
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn t_put_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        let _ = wr_u16(va + i * 2u64, s.byte(i).to_u16())
+    }
+    let _ = wr_u16(va + s.len() * 2u64, 0u16)
+}
+
+priv fn t_get_wide_z(va: u64, max: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    for i in 0u64..max {
+        let u = rd_u16(va + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        out.push((u & 0xFFu16).to_u8())
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn t_call(
+    mut st: NtdllCoreState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    let a = Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
+    let .Some(res) = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a) else {
+        assert false
+        return 0u64
+    }
+    res
+}
+
+priv fn t_call_stack(
+    mut st: NtdllCoreState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    stack_va: u64,
+    extra: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    for i in 0u64..extra.len() {
+        let _ = wr_u64(stack_va + i * 8u64, extra[i])
+    }
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let a = Win64Args.from_regs(rcx, rdx, r8, r9, stack_va)
+    let .Some(res) = dispatch_by_id_with_host(mut st, id, a) else {
+        assert false
+        return 0u64
+    }
+    res
+}
+
+priv fn t_status(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+priv fn t_mix_u32(state: u32, block: [u8; 64], lane: u64) -> u32 {
+    let acc = state ^ 0x9E37_79B9u32 ^ lane.to_u32()
+    for i in 0u64..64u64 {
+        let rot = ((i + lane) & 31u64).to_u32()
+        let v = block[i].to_u32()
+        let shifted = if rot == 0u32 { v } else { (v << rot) | (v >> (32u32 - rot)) }
+        acc = acc ^ shifted
+    }
+    acc
+}
+
+/// Deterministic in-memory mock layer keyed by a guest control block `ctrl`.
+priv layer TestHost(ctrl: u64): NtdllCoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _w: bool) -> bool {
+        if ctrl == 0u64 || (rd_u64(ctrl + CTRL_ALLOW_ACCESS) ?? 0u64) == 0u64 { return false }
+        addr >= 0x10000u64 && checked_add64(addr, len).is_some()
+    }
+    fn is_valid_guest_callback(addr: u64) -> bool {
+        addr >= CB_CMP_I32 && addr <= CB_MS_RELEASE
+    }
+    fn is_guest_code_frame(pc: u64) -> bool { pc >= 0x1_0000_0000u64 }
+    fn protect_output_accessible(oa: u64, ol: u64, _ra: u64, _rl: u64, _p: u32) -> bool {
+        oa >= 0x10000u64 && checked_add64(oa, ol).is_some()
+    }
+
+    fn has_guest_dispatcher() -> bool { true }
+    fn call_guest4(target: u64, rcx: u64, rdx: u64, r8: u64, _r9: u64) -> u64 fails { HostError } {
+        if target == CB_CMP_I32 {
+            let a = (rd_u32(rcx) ?? 0u32).cast_signed()
+            let b = (rd_u32(rdx) ?? 0u32).cast_signed()
+            let d = if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+            return d.cast_unsigned().to_u64()
+        }
+        if target == CB_CMP_I32_CTX {
+            let desc = (rd_u32(rcx) ?? 0u32) != 0u32
+            let a = (rd_u32(rdx) ?? 0u32).cast_signed()
+            let b = (rd_u32(r8) ?? 0u32).cast_signed()
+            let d = if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+            let out = if desc { -d } else { d }
+            return out.cast_unsigned().to_u64()
+        }
+        if target == CB_GT_CMP {
+            let a = (rd_u32(rdx) ?? 0u32).cast_signed()
+            let b = (rd_u32(r8) ?? 0u32).cast_signed()
+            // GenericLessThan=0, GenericGreaterThan=1, GenericEqual=2
+            return if a < b { 0u64 } else if a > b { 1u64 } else { 2u64 }
+        }
+        if target == CB_GT_ALLOC {
+            let want = align_up64(low_u32(rdx).to_u64(), 8u64) ?? 0u64
+            let cur = rd_u64(ctrl + CTRL_HEAP_CUR) ?? 0u64
+            let end = rd_u64(ctrl + CTRL_HEAP_END) ?? 0u64
+            if cur == 0u64 || want == 0u64 || cur + want > end { return 0u64 }
+            let _ = wr_u64(ctrl + CTRL_HEAP_CUR, cur + want)
+            let _ = zero_bytes(cur, want)
+            return cur
+        }
+        if target == CB_GT_FREE { return 0u64 }
+        if target == CB_SECURE_FLUSH {
+            t_bump_u64(ctrl, CTRL_SECURE_CALLS)
+            return 1u64
+        }
+        if target == CB_MS_RELEASE {
+            let _ = wr_u64(ctrl + CTRL_MS_RELEASED, rcx)
+            return 0u64
+        }
+        fail .InvalidParameter
+    }
+
+    fn current_pid() -> u32 { 4242u32 }
+    fn current_tid() -> u32 { 777u32 }
+    fn num_cpus() -> u32 { 4u32 }
+    fn now_filetime() -> u64 { 0x01DB_0000_0000_0000u64 }
+    fn qpc_counter() -> Option<i64> { .Some(123_456i64) }
+    fn qpc_frequency() -> Option<i64> { .Some(10_000_000i64) }
+    fn processor_feature(f: u32) -> bool { f == 6u32 }
+    fn verify_version_info(_v: u64, _tm: u32, _cm: u64) -> (bool, u32) { (true, 0u32) }
+    fn is_shutting_down() -> bool { false }
+    fn user_default_lcid() -> u32 { 0x0409u32 }
+    fn system_default_lcid() -> u32 { 0x0409u32 }
+    fn user_default_ui_lang() -> u16 { 0x0409u16 }
+    fn idle_processor_cycles() -> Option<Vec<u64>> { .None }
+    fn build_lpi_ex(_rel: u32) -> Option<Vec<u8>> { .None }
+    fn build_cpu_set_info(_p: u64, _o: u64, _l: u32) -> (bool, u32) { (false, 0u32) }
+    fn is_known_handle(_h: u64) -> bool { false }
+    fn is_child_process_handle(_h: u64) -> bool { false }
+    fn is_self_process_handle(h: u64) -> bool { h == win32_abi_core.CURRENT_PROCESS_HANDLE }
+    fn handle_type_is_event(_h: u64) -> bool { false }
+    fn handle_type_is_thread(h: u64) -> bool { h == win32_abi_core.CURRENT_THREAD_HANDLE }
+    fn thread_tid_from_handle(_h: u64) -> Option<u32> { .None }
+    fn compare_objects(_a: u64, _b: u64) -> i32 { STATUS_INVALID_HANDLE }
+    fn close_handle(_h: u64) -> i32 { STATUS_SUCCESS }
+    fn set_handle_inherit(_h: u64, _i: bool) -> bool { true }
+    fn is_current_guest_worker() -> bool { false }
+    fn exit_current_thread(_c: u32) {}
+    fn open_thread_by_tid(_t: u32, _i: bool) -> Option<u64> { .None }
+    fn create_thread(_s: u64, _st: u64, _p: u64, _su: bool) -> Option<u64> { .None }
+    fn next_thread_handle_out(_c: u64) -> (i32, u64) { (STATUS_NO_MORE_ENTRIES, 0u64) }
+    fn run_user_thread_start(_st: u64, _p: u64) {}
+    fn query_thread_teb_base(_h: u64) -> u64 { 0u64 }
+    fn query_thread_wow64_context(_h: u64, _c: u64, _s: u32) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn query_process_wow64_peb32(_p: u64) -> (i32, u64) { (STATUS_SUCCESS, 0u64) }
+    fn wait_debug_event_ms(_h: u64, _a: bool, _ht: bool, _t: i64) -> i32 { STATUS_TIMEOUT }
+    fn wait_multiple_objects(_hs: [u64], _wt: u32, _a: bool, _t: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn has_pending_apc() -> bool { false }
+    fn run_pending_apcs() {}
+
+    fn check_vm_process(p: u64) -> i32 {
+        if p == win32_abi_core.CURRENT_PROCESS_HANDLE { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
+    }
+    fn vm_alloc_extended(_p: u64, _b: u64, _s: u64, _at: u32, _pp: u32, _ep: u64, _ec: u32) -> VmRangeResult {
+        VmRangeResult { status: STATUS_NOT_IMPLEMENTED, base: 0u64, size: 0u64 }
+    }
+    fn vm_lock_unlock(_b: u64, _s: u64, _f: u32, _l: bool) -> VmRangeResult {
+        VmRangeResult { status: STATUS_NOT_IMPLEMENTED, base: 0u64, size: 0u64 }
+    }
+    fn vm_flush(_b: u64, _s: u64) -> VmRangeResult {
+        VmRangeResult { status: STATUS_NOT_IMPLEMENTED, base: 0u64, size: 0u64 }
+    }
+    fn vm_prefetch(_p: u64, _c: u64, _e: u64, _f: u32) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn vm_reserve_or_commit(_addr: u64, _size: u64, _commit: bool) -> Option<u64> { .None }
+    fn vm_release(_a: u64) -> bool { true }
+    fn flush_instruction_cache(_p: u64, _b: u64, _l: u64) {}
+    fn flush_process_write_buffers() -> bool { true }
+    fn registered_view_pair(_f: u64, _s: u64) -> (MappedViewInfo, MappedViewInfo) {
+        let e = MappedViewInfo { present: false, base: 0u64, kind: 0u32 }
+        (e, e)
+    }
+    fn mapped_image_identity(_b: u64) -> Option<ViewIdentity> { .None }
+    fn mapped_file_identity(_b: u64) -> Option<ViewIdentity> { .None }
+    fn passive_read_snapshot(_p: u64, _b: u64, _buf: u64, _s: u64, _o: u64) -> Option<i32> { .None }
+    fn passive_query_section(_h: u64, _c: u32, _buf: u64, _l: u64, _o: u64) -> Option<i32> { .None }
+    fn open_named_section(_n: str, _a: u32, _i: bool) -> (i32, u64) { (STATUS_OBJECT_NAME_NOT_FOUND, 0u64) }
+    fn query_section_info(_h: u64) -> Option<SectionInfo> { .None }
+
+    fn resolve_root_dir_path(_h: u64) -> Option<(str, bool)> { .None }
+    fn query_file_attributes(_p: str) -> Result<FileAttrInfo, u32> { .Err(2u32) }
+    fn query_file_stamp(h: u64) -> Result<FileStamp, i32> {
+        if h == 0x5555u64 { .Ok(FileStamp { last_write_time: 100u64, file_size: 2048u64 }) }
+        else { .Err(STATUS_INVALID_HANDLE) }
+    }
+    fn iocp_dequeue(_h: u64, _ht: bool, _t: i64) -> IocpPacket {
+        IocpPacket { status: STATUS_INVALID_HANDLE, key: 0u64, apc_context: 0u64, internal_status: 0u64, bytes: 0u64 }
+    }
+    fn device_io_control(_h: u64, _io: u32, _ib: u64, _il: u32, _ob: u64, _ol: u32) -> DevIoResult {
+        DevIoResult { ok: false, win32_err: 6u32, returned: 0u32 }
+    }
+    fn event_reset(_h: u64) -> bool { false }
+    fn event_set(_h: u64) -> bool { false }
+    fn query_object_info(_h: u64) -> Option<ObjectQueryInfo> { .None }
+    fn cancel_io_file(_h: u64, _ht: bool, _t: u64, _c: bool) -> i32 { STATUS_INVALID_HANDLE }
+    fn cancel_sync_io(_t: u32, _ht: bool, _tag: u64) -> bool { false }
+    fn notify_change_directory(_h: u64, _e: u64, _a: u64, _ac: u64, _io: u64, _b: u64, _bs: u32, _f: u32, _w: bool) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn file_info_for_handle(_h: u64) -> Option<HandleFileInfo> { .None }
+    fn is_protected_file_handle(_h: u64) -> bool { false }
+    fn scatter_gather_io(_h: u64, _r: bool, _s: u64, _l: u32, _p: u64) -> Result<ScatterGatherResult, i32> { .Err(STATUS_NOT_IMPLEMENTED) }
+    fn complete_native_file_io(_h: u64, _e: u64, _io: u64, _c: u64, _st: u32, _tr: u64, _sk: bool) {}
+    fn bind_file_io_callback(_h: u64, _cb: u64, _f: u32) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn flush_regular_file(_h: u64, _d: bool) -> u32 { 50u32 }
+
+    fn process_heap() -> u64 { 0x0001_0000u64 }
+    fn heap_alloc(_s: u64, _z: bool) -> u64 { 0u64 }
+    fn heap_free(_p: u64) {}
+    fn heap_compact(_h: u64, _f: u32) -> u64 { 0u64 }
+    fn heap_list() -> Vec<u64> { [] }
+    fn heap_lock(_h: u64) -> bool { false }
+    fn heap_unlock(_h: u64) -> bool { false }
+    fn heap_validate(_h: u64, _f: u32, _p: u64) -> bool { false }
+    fn heap_walk(_h: u64, _p: u64) -> HeapWalkResult {
+        HeapWalkResult { status: STATUS_INVALID_HANDLE, block: 0u64, size: 0u64, overhead: 0u8 }
+    }
+    fn heap_compatibility(_h: u64) -> Option<HeapCompatInfo> { .None }
+    fn heap_user_info_get(_h: u64, _f: u32, _p: u64) -> Option<HeapUserInfo> { .None }
+    fn heap_user_value_set(_h: u64, _f: u32, _p: u64, _v: u64) -> bool { false }
+    fn heap_user_flags_set(_h: u64, _f: u32, _p: u64, _c: u32, _s: u32) -> bool { false }
+    fn heap_extend(_h: u64, _f: u32, _b: u64, _s: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn heap_protect(_h: u64, _r: bool) {}
+
+    fn tp_pin_pool(_p: u64) -> bool { false }
+    fn tp_pin_cleanup_group(_g: u64) -> bool { false }
+    fn tp_create_pool(_r: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_pool(_p: u64) {}
+    fn tp_set_pool_min_threads(_p: u64, _m: u32) -> i32 { 0i32 }
+    fn tp_pool_stack_info(_p: u64, _i: u64, _s: bool) -> i32 { STATUS_NOT_SUPPORTED }
+    fn tp_callback_may_run_long(_i: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn tp_create_native_io(_f: u64, _cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_io(_io: u64) {}
+    fn tp_create_work(_cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_work(_w: u64) {}
+    fn tp_try_submit_simple(_cb: u64, _c: u64, _e: u64) -> (bool, u32) { (false, 50u32) }
+    fn tp_create_timer(_cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_timer(_t: u64) {}
+    fn tp_set_timer_ex(_t: u64, _hd: bool, _d: i64, _p: u32, _w: u32) -> i32 { 0i32 }
+    fn tp_create_wait(_cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_wait(_w: u64) {}
+    fn tp_set_wait(_w: u64, _h: u64, _hd: bool, _d: i64) {}
+    fn tp_create_cleanup_group() -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_cleanup_group(_g: u64) {}
+
+    fn get_thread_context(_t: u64, _c: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn set_thread_context(_t: u64, _c: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn set_unhandled_exception_filter(_h: u64) {}
+    fn add_veh(_f: u32, _h: u64) -> u64 { 0u64 }
+    fn remove_veh(_h: u64) -> u32 { 0u32 }
+    fn add_vch(_f: u32, _h: u64) -> u64 { 0u64 }
+    fn remove_vch(_h: u64) -> u32 { 0u32 }
+    fn dispatch_veh(_r: u64, _c: u64) -> bool { false }
+    fn continue_context(_c: u64, _a: bool) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn raise_exception_ctx(_r: u64, _c: u64, _fc: bool) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn raise_export_exception(_n: str, code: u32, _f: u32, _p: [u64]) {
+        if ctrl != 0u64 { let _ = wr_u64(ctrl + CTRL_RAISED_CODE, code.to_u64()) }
+    }
+    fn raise_rtl_exception(_r: u64) {}
+    fn raise_rtl_status(s: u32) {
+        if ctrl != 0u64 { let _ = wr_u64(ctrl + CTRL_RAISED_CODE, s.to_u64()) }
+    }
+    fn raise_user_exception_code(c: u32) {
+        if ctrl != 0u64 { let _ = wr_u64(ctrl + CTRL_RAISED_CODE, c.to_u64()) }
+    }
+    fn chkstk_limit(_rsp: u64) -> Option<u64> { .Some(0x0010_0000u64) }
+    fn install_function_table_callback(_id: u64, _b: u64, _l: u32, _cb: u64, _ctx: u64) -> bool { true }
+    fn resolve_ntdll_export(_n: str) -> Option<u64> { .None }
+
+    fn reg_open_key(_h: u64, _s: str, _sam: u32) -> (u32, u64) { (2u32, 0u64) }
+    fn reg_open_current_user(_sam: u32) -> (u32, u64) { (50u32, 0u64) }
+    fn token_user_sid() -> Option<Vec<u8>> {
+        // S-1-5-21-1-2-3 (rev=1, sub_count=4, auth=5, subs=[21,1,2,3])
+        let sid: Vec<u8> = [
+            1u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8,
+            21u8, 0u8, 0u8, 0u8,
+            1u8, 0u8, 0u8, 0u8,
+            2u8, 0u8, 0u8, 0u8,
+            3u8, 0u8, 0u8, 0u8,
+        ]
+        .Some(move sid)
+    }
+    fn token_modified_id(_t: u64) -> u32 { 6u32 }
+    fn privilege_check(_t: u64, _ps: u64, _g: u64) -> u32 { 50u32 }
+    fn access_check(_d: u64, _t: u64, _des: u32, _m: u64, _p: u64, _l: u64, _g: u64, _dec: u64) -> u32 { 50u32 }
+    fn new_security_object(_c: u64, _d: bool, _t: u64, _gm: u64) -> (i32, u64) { (STATUS_NOT_SUPPORTED, 0u64) }
+    fn trace_classic_header(_l: u64, _f: u64, _s: u32) -> u32 { 6u32 }
+    fn nls_case_unit(_u: u16, _up: bool) -> Option<u16> { .None }
+    fn debug_buffer_lookup_owner(_b: u64) -> Option<u64> {
+        let owner = rd_u64(ctrl + CTRL_BT_OWNER) ?? 0u64
+        if owner == 0u64 { .None } else { .Some(owner) }
+    }
+    fn debug_buffer_publish_backtraces(_b: u64, _o: u64, _p: u64, data: [u8]) -> i32 {
+        let _ = wr_u64(ctrl + CTRL_BT_BYTES, data.len())
+        STATUS_SUCCESS
+    }
+
+    fn sha1_compress(state: [u32; 5], block: [u8; 64]) -> Option<Sha1BlockOut> {
+        t_bump_u64(ctrl, CTRL_SHA_CALLS)
+        let ns: [u32; 5] = [
+            t_mix_u32(state[0u64], block, 0u64)
+            t_mix_u32(state[1u64], block, 1u64)
+            t_mix_u32(state[2u64], block, 2u64)
+            t_mix_u32(state[3u64], block, 3u64)
+            t_mix_u32(state[4u64], block, 4u64)
+        ]
+        .Some(Sha1BlockOut { state: ns, schedule: block })
+    }
+    fn md4_compress(state: [u32; 4], block: [u8; 64]) -> Option<[u32; 4]> {
+        t_bump_u64(ctrl, CTRL_MD4_CALLS)
+        .Some([
+            t_mix_u32(state[0u64], block, 10u64)
+            t_mix_u32(state[1u64], block, 11u64)
+            t_mix_u32(state[2u64], block, 12u64)
+            t_mix_u32(state[3u64], block, 13u64)
+        ])
+    }
+    fn md5_compress(state: [u32; 4], block: [u8; 64]) -> Option<[u32; 4]> {
+        t_bump_u64(ctrl, CTRL_MD5_CALLS)
+        .Some([
+            t_mix_u32(state[0u64], block, 20u64)
+            t_mix_u32(state[1u64], block, 21u64)
+            t_mix_u32(state[2u64], block, 22u64)
+            t_mix_u32(state[3u64], block, 23u64)
+        ])
+    }
+
+    fn dispatch_external_syscall(ssn: u32, r10: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64) -> i32 {
+        let _ = wr_u64(ctrl + CTRL_EXT_SSN, ssn.to_u64())
+        let _ = wr_u64(ctrl + CTRL_EXT_R10, r10)
+        0x1234i32
+    }
+
+    fn log_warn(_m: str) { t_bump_u64(ctrl, CTRL_WARN_COUNT) }
+    fn log_error(_m: str) {}
+}
+
+priv fn t_make_ctrl() -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ctrl = t_alloc(4096u64)
+    let heap = t_alloc(16_384u64)
+    let _ = wr_u64(ctrl + CTRL_HEAP_CUR, heap)
+    let _ = wr_u64(ctrl + CTRL_HEAP_END, heap + 16_384u64)
+    let _ = wr_u64(ctrl + CTRL_ALLOW_ACCESS, 1u64)
+    (ctrl, heap)
+}
+
+test "registration_and_data_exports_contract" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_1C00_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 234u64
+        assert FORWARD_COUNT == 49u64
+        assert DATA_EXPORT_COUNT == 5u64
+        assert ZW_ALIAS_COUNT == 54u64
+        assert OTHER_ALIAS_COUNT == 1u64
+        assert DISPATCH_END == DISPATCH_BASE + 234u64 * 16u64
+        assert DISPATCH_END <= BAND_END
+        assert export_name_by_id(EXP_RTL_COPY_MEMORY) == .Some("RtlCopyMemory")
+        assert export_name_by_id(EXP_RTL_FINAL_RELEASE_OOP_MEM_STREAM) == .Some("RtlFinalReleaseOutOfProcessMemoryStream")
+        assert export_name_by_id(EXP_CHKSTK) == .Some("__chkstk")
+        assert export_id_by_name("ZwCurrentTeb") == .None
+        assert export_id_by_name("RtlCopyMemoryNonTemporal") == .Some(EXP_RTL_COPY_MEMORY)
+        assert export_id_by_name("ZwContinue") == export_id_by_name("NtContinue")
+
+        for i in 0u64..EXPORT_COUNT {
+            let nm = EXPORT_NAMES[i]
+            if i > 0u64 {
+                assert EXPORT_NAMES[i - 1u64] < nm
+            }
+            assert export_id_by_name(nm) == .Some(i.to_u32())
+            let tok = export_token(i.to_u32()) ?? 0u64
+            assert is_dispatch_va(tok)
+            assert !is_dispatch_va(tok + 1u64)
+            assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+        }
+        assert export_name_by_id(234u32) == .None
+        assert export_token(234u32) == .None
+        assert !is_dispatch_va(DISPATCH_END)
+        assert forward_exports().len() == 49u64
+
+        let bad_reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).err() == .Some(.NullBase)
+        assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+        assert (try register_exports_at(mut bad_reg, std.u64.MAX, 16u64)).err() == .Some(.AddressOverflow)
+
+        let st = new()?
+        let reg = win32_abi_core.DllRegistry.new()
+        let total = register_exports_with_state(mut reg, st)?
+        assert total == 343u64
+        assert reg.builtin_count() == 343u64
+        assert !reg.contains_direct(NTDLL_DLL, .Name("ZwCurrentTeb"))
+
+        let nt_cont = reg.resolve_name(NTDLL_DLL, "NtContinue")?
+        let zw_cont = reg.resolve_name(NTDLL_DLL, "ZwContinue")?
+        assert nt_cont == zw_cont
+        assert reg.resolve_name(NTDLL_DLL, "RtlCopyMemoryNonTemporal")? == reg.resolve_name(NTDLL_DLL, "RtlCopyMemory")?
+
+        // Pre-existing direct entry prevents `register_forwards` from overwriting.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        reg2.register_export(NTDLL_DLL, .Name("EtwEventWrite"), .FnPtr(0x1234u64))
+        assert register_forwards(mut reg2) == 48u64
+
+        let datas = data_exports(st)
+        assert datas.len() == 5u64
+        assert datas[0u64].name == "LdrSystemDllInitBlock" && rd_u64(datas[0u64].va) == .Some(0xF0u64)
+        assert datas[1u64].name == "NlsAnsiCodePage" && rd_u32(datas[1u64].va) == .Some(1252u32)
+        assert datas[2u64].name == "NlsMbCodePageTag" && rd_u8(datas[2u64].va) == .Some(0u8)
+        assert datas[3u64].name == "NlsMbOemCodePageTag" && rd_u8(datas[3u64].va) == .Some(0u8)
+        assert datas[4u64].name == "_fltused" && rd_u32(datas[4u64].va) == .Some(0x9875u32)
+        set_nls_code_pages(mut st, 932u32, 1u8, 1u8)
+        assert rd_u32(datas[1u64].va) == .Some(932u32)
+        assert rd_u8(datas[2u64].va) == .Some(1u8)
+        assert rd_u8(datas[3u64].va) == .Some(1u8)
+
+        let a0 = Win64Args.default()
+        assert dispatch_by_name(mut st, "RtlAreLongPathsEnabled", a0) == .Some(1u64)
+        assert dispatch_by_name(mut st, "RtlIsEcCode", a0) == .Some(0u64)
+        assert dispatch_by_name(mut st, "RtlWow64GetCurrentMachine", a0) == .Some(0x8664u64)
+        assert dispatch_by_name(mut st, "LdrUnlockLoaderLock", a0) == .Some(0u64)
+
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert dispatch_by_name(mut st, "RtlAreLongPathsEnabled", a0) == .None
+        provide { NtdllCoreHost.Unavailable } {
+            assert dispatch_nt_syscall(mut st, SSN_NT_QUERY_TIMER_RESOLUTION, 0u64, 0u64, 0u64, 0u64, 0u64) == STATUS_NOT_IMPLEMENTED
+        }
+    }
+}
+
+test "unavailable_host_fails_closed_including_digests" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        let buf = t_alloc(4096u64)
+        let a = Win64Args.from_regs(buf, 0u64, buf + 64u64, 0u64, 0u64)
+        assert t_status(dispatch_by_name(mut st, "NtOpenKey", a) ?? 0u64) != STATUS_SUCCESS
+        assert t_status(dispatch_by_name(mut st, "NtOpenSection", a) ?? 0u64) != STATUS_SUCCESS
+        assert t_status(dispatch_by_name(mut st, "NtCompareObjects", a) ?? 0u64) == STATUS_INVALID_HANDLE
+        assert t_status(dispatch_by_name(mut st, "TpAllocPool", a) ?? 0u64) != STATUS_SUCCESS
+
+        // Digests must not overwrite sentinel output bytes under `.Unavailable`.
+        let ctx = buf + 128u64
+        let out = buf + 512u64
+        let _ = (try port_guest_mem.fill(out, 0xCCu8, 64u64)).is_ok()
+        provide { NtdllCoreHost.Unavailable } {
+            a_sha_init(ctx)
+            a_sha_update(ctx, buf, 4u32)
+            a_sha_final(ctx, out)
+            assert rd_u8(out) == .Some(0xCCu8)
+
+            let md4 = buf + 700u64
+            let _ = (try port_guest_mem.fill(md4, 0xCCu8, 104u64)).is_ok()
+            md4_init(md4)
+            md4_update(md4, buf, 4u32)
+            md4_final(md4)
+            assert rd_u8(md4 + 88u64) == .Some(0xCCu8)
+
+            let md5 = buf + 900u64
+            let _ = (try port_guest_mem.fill(md5, 0xCCu8, 104u64)).is_ok()
+            md5_init(md5)
+            md5_update(md5, buf, 4u32)
+            md5_final(md5)
+            assert rd_u8(md5 + 88u64) == .Some(0xCCu8)
+        }
+
+        t_free(buf, 4096u64)
+        st.destroy()
+    }
+}
+
+test "digests_layout_copyability_and_host_compression" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(4096u64)
+        let st = new()?
+        for i in 0u64..80u64 { let _ = wr_u8(buf + i, (i & 0xFFu64).to_u8()) }
+
+        provide { TestHost(ctrl) } {
+            let c1 = buf + 128u64
+            let c2 = buf + 301u64 // intentionally odd-aligned
+            let d1 = buf + 512u64
+            let d2 = buf + 545u64
+            a_sha_init(c1)
+            assert rd_u32(c1 + 24u64) == .Some(0x6745_2301u32)
+            a_sha_update(c1, buf, 70u32)
+            assert (rd_u64(ctrl + CTRL_SHA_CALLS) ?? 0u64) == 1u64
+            assert copy_bytes(c2, c1, 116u64)
+            a_sha_update(c1, buf + 70u64, 10u32)
+            a_sha_update(c2, buf + 70u64, 10u32)
+            a_sha_final(c1, d1)
+            a_sha_final(c2, d2)
+            assert rtl_compare_memory(d1, d2, 20u64) == 20u64
+            // `A_SHAFinal` resets H0..H4.
+            assert rd_u32(c1 + 24u64) == .Some(0x6745_2301u32)
+
+            let m4 = buf + 700u64
+            md4_init(m4)
+            assert rd_u32(m4) == .Some(0x6745_2301u32)
+            md4_update(m4, buf, 70u32)
+            md4_final(m4)
+            assert (rd_u64(ctrl + CTRL_MD4_CALLS) ?? 0u64) >= 2u64
+
+            let m5 = buf + 900u64
+            md5_init(m5)
+            assert rd_u32(m5 + 8u64) == .Some(0x6745_2301u32)
+            md5_update(m5, buf, 70u32)
+            md5_final(m5)
+            assert (rd_u64(ctrl + CTRL_MD5_CALLS) ?? 0u64) >= 2u64
+        }
+
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "crt_util_paths_search_and_sort" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(8192u64)
+        let stk = buf + 4096u64
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            let inp = buf + 16u64
+            let drv = buf + 128u64
+            let dir = buf + 256u64
+            let nam = buf + 512u64
+            let ext = buf + 768u64
+            t_put_ascii_z(inp, "C:\\dir\\sub\\file.txt")
+            let rc = t_call_stack(mut st, "_splitpath_s", inp, drv, 8u64, dir, stk, [64u64, nam, 64u64, ext, 32u64])
+            assert rc == 0u64
+            assert t_get_ascii_z(drv, 8u64) == "C:"
+            assert t_get_ascii_z(dir, 64u64) == "\\dir\\sub\\"
+            assert t_get_ascii_z(nam, 64u64) == "file"
+            assert t_get_ascii_z(ext, 32u64) == ".txt"
+
+            // Truncation returns ERANGE (34) and clears output.
+            let rc_small = t_call_stack(mut st, "_splitpath_s", inp, drv, 2u64, dir, stk, [64u64, nam, 64u64, ext, 32u64])
+            assert rc_small == 34u64
+            assert rd_u8(drv) == .Some(0u8)
+
+            let made = buf + 900u64
+            let mrc = t_call_stack(mut st, "_makepath_s", made, 128u64, drv + 32u64, dir, stk, [nam, ext])
+            assert mrc == 0u64
+
+            // Odd-aligned wide split.
+            let winp = buf + 1101u64
+            let wnam = buf + 1301u64
+            t_put_wide_z(winp, "D:\\app\\run.exe")
+            let wrc = t_call_stack(mut st, "_wsplitpath_s", winp, 0u64, 0u64, 0u64, stk, [0u64, wnam, 32u64, 0u64, 0u64])
+            assert wrc == 0u64
+            assert t_get_wide_z(wnam, 32u64) == "run"
+
+            // qsort ascending, bsearch, _lfind, qsort_s descending.
+            let arr = buf + 2000u64
+            let vals: [i32; 5] = [40i32, -3i32, 12i32, 7i32, 0i32]
+            for i in 0u64..5u64 { let _ = wr_u32(arr + i * 4u64, vals[i].cast_unsigned()) }
+            let _ = t_call(mut st, "qsort", arr, 5u64, 4u64, CB_CMP_I32)
+            assert (rd_u32(arr) ?? 0u32).cast_signed() == -3i32
+            assert (rd_u32(arr + 4u64) ?? 0u32).cast_signed() == 0i32
+            assert (rd_u32(arr + 8u64) ?? 0u32).cast_signed() == 7i32
+            assert (rd_u32(arr + 12u64) ?? 0u32).cast_signed() == 12i32
+            assert (rd_u32(arr + 16u64) ?? 0u32).cast_signed() == 40i32
+
+            let key = buf + 2100u64
+            let _ = wr_u32(key, 12u32)
+            assert t_call_stack(mut st, "bsearch", key, arr, 5u64, 4u64, stk, [CB_CMP_I32]) == arr + 12u64
+            let cnt = buf + 2108u64
+            let _ = wr_u32(cnt, 5u32)
+            assert t_call_stack(mut st, "_lfind", key, arr, cnt, 4u64, stk, [CB_CMP_I32]) == arr + 12u64
+
+            let ctx_va = buf + 2116u64
+            let _ = wr_u32(ctx_va, 1u32)
+            let _ = t_call_stack(mut st, "qsort_s", arr, 5u64, 4u64, CB_CMP_I32_CTX, stk, [ctx_va])
+            assert (rd_u32(arr) ?? 0u32).cast_signed() == 40i32
+            assert (rd_u32(arr + 16u64) ?? 0u32).cast_signed() == -3i32
+            assert t_call_stack(mut st, "bsearch_s", key, arr, 5u64, 4u64, stk, [CB_CMP_I32_CTX, ctx_va]) == arr + 4u64
+        }
+
+        st.destroy()
+        t_free(buf, 8192u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "property_names_and_ui_list" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(4096u64)
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            // Generic GUID 5-bit round-trip.
+            let g_in = buf + 16u64
+            let g_out = buf + 48u64
+            let nm = buf + 128u64
+            let raw: [u8; 16] = [
+                0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8,
+                0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+            ]
+            assert wr_bytes(g_in, raw)
+            let n = rtl_guid_to_property_set_name(g_in, nm)
+            assert n == 27u32
+            assert rd_u16(nm) == .Some(5u16)
+            assert rtl_property_set_name_to_guid(n, nm, g_out) == STATUS_SUCCESS
+            assert rtl_compare_memory(g_in, g_out, 16u64) == 16u64
+
+            // FMTID_UserDefinedProperties -> "\x05DocumentSummaryInformation".
+            let udp: [u8; 16] = [
+                0x05u8, 0xD5u8, 0xCDu8, 0xD5u8, 0x9Cu8, 0x2Eu8, 0x1Bu8, 0x10u8,
+                0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8,
+            ]
+            assert wr_bytes(g_in, udp)
+            let un = rtl_guid_to_property_set_name(g_in, nm)
+            assert un == 27u32
+            assert t_get_wide_z(nm + 2u64, 32u64) == "DocumentSummaryInformation"
+        }
+
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "debug_objects_and_teb_helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let teb = t_alloc(8192u64)
+        let buf = t_alloc(4096u64)
+        let saved_teb = win32_rt_base.tls_get_teb()
+        let fake_peb = buf + 2048u64
+        let _ = wr_u64(teb + win32_abi_core.TEB_PEB, fake_peb)
+        win32_rt_base.tls_set_teb(teb)
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            assert t_call(mut st, "NtCurrentTeb", 0u64, 0u64, 0u64, 0u64) == teb
+            assert t_call(mut st, "RtlGetCurrentPeb", 0u64, 0u64, 0u64, 0u64) == fake_peb
+
+            let h_out = buf + 16u64
+            assert nt_create_debug_object(mut st, h_out, 0x001F_000Fu32, 0u64, 1u32) == STATUS_SUCCESS
+            let h = rd_u64(h_out) ?? 0u64
+            assert is_debug_object_handle(h)
+            assert (h >> 56u64) == 0u64
+            assert debug_object_granted_access(st, h) == .Some(0x001F_000Fu32)
+
+            let flag_in = buf + 32u64
+            let ret_len = buf + 40u64
+            let _ = wr_u32(flag_in, 0u32)
+            assert nt_set_information_debug_object(mut st, h, 1u32, flag_in, 2u32, ret_len) == STATUS_INFO_LENGTH_MISMATCH
+            assert rd_u32(ret_len) == .Some(4u32)
+            assert nt_set_information_debug_object(mut st, h, 1u32, flag_in, 4u32, ret_len) == STATUS_SUCCESS
+            assert rd_u32(ret_len) == .Some(0u32)
+
+            assert nt_query_object(st, h, 0u32, buf + 128u64, 56u32, ret_len) == STATUS_SUCCESS
+            assert rd_u32(buf + 132u64) == .Some(0x001F_000Fu32)
+
+            assert dbg_ui_connect_to_dbg(mut st) == STATUS_SUCCESS
+            let th = dbg_ui_get_thread_debug_object()
+            assert is_debug_object_handle(th)
+            assert dbg_ui_connect_to_dbg(mut st) == STATUS_SUCCESS
+            assert dbg_ui_get_thread_debug_object() == th
+
+            // DbgUiConvertStateChangeStructure: DbgExitThreadStateChange (4 -> 4).
+            let sc = buf + 256u64
+            let ev = buf + 512u64
+            let _ = wr_u32(sc, 4u32)
+            let _ = wr_u64(sc + 8u64, 100u64)
+            let _ = wr_u64(sc + 16u64, 200u64)
+            let _ = wr_u32(sc + 24u64, 0x55u32)
+            assert dbg_ui_convert_state_change_structure(sc, ev) == STATUS_SUCCESS
+            assert rd_u32(ev) == .Some(4u32)
+            assert rd_u32(ev + 4u64) == .Some(100u32)
+            assert rd_u32(ev + 8u64) == .Some(200u32)
+
+            assert try_close_debug_object(mut st, h)
+            assert !try_close_debug_object(mut st, h)
+            assert try_close_debug_object(mut st, th)
+            dbg_ui_set_thread_debug_object(0u64)
+
+            assert rtl_get_current_transaction() == 0u64
+            assert rtl_set_current_transaction(0xABCDu64) == 1u32
+            assert rtl_get_current_transaction() == 0xABCDu64
+        }
+
+        win32_rt_base.tls_set_teb(saved_teb)
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(teb, 8192u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "extra_local_csr_encode_cache_bt_and_mem_stream" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(4096u64)
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            let cb = csr_allocate_capture_buffer(mut st, 2u32, 64u32)
+            assert cb != 0u64
+            let cap_ptr = buf + 16u64
+            let src = buf + 32u64
+            assert wr_bytes(src, [1u8, 2u8, 3u8, 4u8])
+            csr_capture_message_buffer(st, cb, src, 4u32, cap_ptr)
+            let dst = rd_u64(cap_ptr) ?? 0u64
+            assert dst != 0u64 && rtl_compare_memory(src, dst, 4u64) == 4u64
+            let tout = buf + 48u64
+            assert csr_capture_timeout(5u32, tout) == tout
+            assert (rd_u64(tout) ?? 0u64).cast_signed() == -50_000i64
+            assert csr_capture_timeout(0xFFFF_FFFFu32, tout) == 0u64
+            csr_free_capture_buffer(mut st, cb)
+
+            // RtlRunEncode/DecodeUnicodeString round-trip.
+            let sbuf = buf + 128u64
+            let us = buf + 160u64
+            let seed_va = buf + 180u64
+            assert wr_bytes(sbuf, [0x41u8, 0x00u8, 0x42u8, 0x00u8, 0x43u8, 0x00u8])
+            let _ = wr_u16(us, 6u16)
+            let _ = wr_u16(us + 2u64, 6u16)
+            let _ = wr_u64(us + 8u64, sbuf)
+            let _ = wr_u8(seed_va, 0x5Au8)
+            rtl_run_encode_unicode_string(seed_va, us)
+            assert rd_u8(sbuf) != .Some(0x41u8)
+            rtl_run_decode_unicode_string(0x5Au8, us)
+            assert rd_u8(sbuf) == .Some(0x41u8) && rd_u8(sbuf + 4u64) == .Some(0x43u8)
+
+            // Secure memory cache callbacks.
+            assert rtl_register_secure_memory_cache_callback(mut st, CB_SECURE_FLUSH) == STATUS_SUCCESS
+            assert rtl_flush_secure_memory_cache(st, 0x20000u64, 4096u64) == 1u8
+            assert (rd_u64(ctrl + CTRL_SECURE_CALLS) ?? 0u64) == 1u64
+            assert rtl_deregister_secure_memory_cache_callback(mut st, CB_SECURE_FLUSH) == 1u8
+            assert rtl_flush_secure_memory_cache(st, 0x20000u64, 4096u64) == 0u8
+
+            // Backtrace recording & query.
+            let f1: [u64; 2] = [0x1_0000_1000u64, 0x1_0000_2000u64]
+            let f2: [u64; 1] = [0x1_0000_3000u64]
+            let i1 = record_guest_backtrace(mut st, f1)
+            let i1b = record_guest_backtrace(mut st, f1)
+            let i2 = record_guest_backtrace(mut st, f2)
+            assert i1 == 1u16 && i1b == 1u16 && i2 == 2u16
+            assert rtl_query_process_back_trace_information(st, buf + 200u64) != STATUS_SUCCESS
+            let _ = wr_u64(ctrl + CTRL_BT_OWNER, 0x9999u64)
+            assert rtl_query_process_back_trace_information(st, buf + 200u64) == STATUS_SUCCESS
+            assert (rd_u64(ctrl + CTRL_BT_BYTES) ?? 0u64) > 0u64
+
+            // RTL_MEMORY_STREAM.
+            let ms = buf + 300u64
+            let payload = buf + 400u64
+            assert wr_bytes(payload, [10u8, 20u8, 30u8, 40u8])
+            let _ = wr_u32(ms + 8u64, 1u32)
+            let _ = wr_u64(ms + 16u64, payload)
+            let _ = wr_u64(ms + 24u64, payload)
+            let _ = wr_u64(ms + 32u64, payload + 4u64)
+            let _ = wr_u64(ms + 40u64, CB_MS_RELEASE)
+            let iid = buf + 432u64
+            let _ = wr_bytes(iid, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8])
+            let qi_out = buf + 456u64
+            assert rtl_query_interface_memory_stream(ms, iid, qi_out) == 0i32
+            assert rd_u64(qi_out) == .Some(ms)
+            let rbuf = buf + 480u64
+            let rlen = buf + 496u64
+            assert rtl_read_memory_stream(mut st, ms, rbuf, 2u32, rlen) == 0i32
+            assert rd_u32(rlen) == .Some(2u32)
+            assert rd_u8(rbuf) == .Some(10u8) && rd_u8(rbuf + 1u64) == .Some(20u8)
+            assert rtl_release_memory_stream(st, ms) == 1u32
+            assert rtl_release_memory_stream(st, ms) == 0u32
+            assert (rd_u64(ctrl + CTRL_MS_RELEASED) ?? 0u64) == ms
+        }
+
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "trees_and_handle_table" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(4096u64)
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            let tbl = buf + 16u64
+            let val = buf + 128u64
+            let is_new = buf + 136u64
+            rtl_initialize_generic_table(tbl, CB_GT_CMP, CB_GT_ALLOC, CB_GT_FREE, 0u64)
+            assert rtl_is_generic_table_empty(tbl) == 1u8
+
+            let items: [i32; 4] = [30i32, 10i32, 20i32, 10i32]
+            for i in 0u64..4u64 {
+                let _ = wr_u32(val, items[i].cast_unsigned())
+                let p = rtl_insert_element_generic_table(tbl, val, 4u32, is_new)
+                assert p != 0u64
+                if i == 3u64 { assert rd_u8(is_new) == .Some(0u8) }
+                else { assert rd_u8(is_new) == .Some(1u8) }
+            }
+            assert rtl_number_generic_table_elements(tbl) == 3u32
+            assert rtl_is_generic_table_empty(tbl) == 0u8
+
+            let _ = wr_u32(val, 20u32)
+            let found = rtl_lookup_element_generic_table(tbl, val)
+            assert found != 0u64 && rd_u32(found) == .Some(20u32)
+
+            // RtlGetElementGenericTable indexes insertion order (30, 10, 20).
+            assert rd_u32(rtl_get_element_generic_table(tbl, 0u32)) == .Some(30u32)
+            assert rd_u32(rtl_get_element_generic_table(tbl, 1u32)) == .Some(10u32)
+            assert rd_u32(rtl_get_element_generic_table(tbl, 2u32)) == .Some(20u32)
+            assert rtl_get_element_generic_table(tbl, 3u32) == 0u64
+
+            // RtlEnumerateGenericTableWithoutSplaying iterates sorted order (10, 20, 30).
+            let rk = buf + 160u64
+            let _ = wr_u64(rk, 0u64)
+            assert rd_u32(rtl_enumerate_generic_table_without_splaying(tbl, rk)) == .Some(10u32)
+            assert rd_u32(rtl_enumerate_generic_table_without_splaying(tbl, rk)) == .Some(20u32)
+            assert rd_u32(rtl_enumerate_generic_table_without_splaying(tbl, rk)) == .Some(30u32)
+            assert rtl_enumerate_generic_table_without_splaying(tbl, rk) == 0u64
+
+            assert rtl_delete_element_generic_table(tbl, val) == 1u8
+            assert rtl_delete_element_generic_table(tbl, val) == 0u8
+            assert rtl_number_generic_table_elements(tbl) == 2u32
+
+            // Handle table.
+            let ht = buf + 256u64
+            let idx_va = buf + 320u64
+            let out_h = buf + 328u64
+            rtl_initialize_handle_table(16u32, 16u32, ht)
+            let h1 = rtl_allocate_handle(mut st, ht, idx_va)
+            assert h1 != 0u64
+            let i1 = rd_u32(idx_va) ?? 99u32
+            // Caller marks `RTL_HANDLE_ALLOCATED` (bit 0) per Windows/Wine `RtlAllocateHandle` contract.
+            assert rtl_is_valid_handle(ht, h1) == 0u8
+            let _ = wr_u8(h1, 1u8)
+            assert rtl_is_valid_handle(ht, h1) == 1u8
+            assert rtl_is_valid_index_handle(ht, i1, out_h) == 1u8
+            assert rd_u64(out_h) == .Some(h1)
+            assert rtl_free_handle(ht, h1) == 1u8
+            assert rtl_is_valid_handle(ht, h1) == 0u8
+            assert rtl_destroy_handle_table(mut st, ht) == STATUS_SUCCESS
+        }
+
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "rtl_acl_security_ext_and_user_security" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(4096u64)
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            let acl = buf + 16u64
+            let sid = buf + 512u64
+            let sid_bytes: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+            assert wr_bytes(sid, sid_bytes)
+
+            assert rtl_create_acl(acl, 256u32, 2u32) == STATUS_SUCCESS
+            assert rtl_valid_acl(acl) == 1u8
+            assert rtl_add_access_allowed_ace_ex(acl, 2u32, 0u32, 0x1000u32, sid) == STATUS_SUCCESS
+            assert rtl_add_access_denied_ace_ex(acl, 2u32, 0u32, 0x2000u32, sid) == STATUS_SUCCESS
+            assert rtl_add_mandatory_ace(acl, 2u32, 0u32, 1u32, 0x11u32, sid) == STATUS_SUCCESS
+            assert rtl_add_process_trust_label_ace(acl, 2u32, 0u32, sid, 0x14u8, 0u32) == STATUS_SUCCESS
+
+            let info = buf + 600u64
+            assert rtl_query_information_acl(acl, info, 12u32, 2u32) == STATUS_SUCCESS
+            assert rd_u32(info) == .Some(4u32)
+            let ace_ptr = buf + 624u64
+            assert rtl_get_ace(acl, 1u32, ace_ptr) == STATUS_SUCCESS
+            assert rd_u64(ace_ptr) != .Some(0u64)
+            assert rtl_delete_ace(acl, 1u32) == STATUS_SUCCESS
+            assert rtl_query_information_acl(acl, info, 12u32, 2u32) == STATUS_SUCCESS
+            assert rd_u32(info) == .Some(3u32)
+
+            // RtlCreateAndSetSD with owner & group SID on fallback heap.
+            let sd_out = buf + 640u64
+            assert rtl_create_and_set_sd(mut st, 0u64, 0u32, sid, sid, sd_out) == STATUS_SUCCESS
+            let sd = rd_u64(sd_out) ?? 0u64
+            assert sd != 0u64 && is_fallback_heap_ptr(st, sd)
+            assert rd_u8(sd) == .Some(1u8)
+            free_guest_heap(mut st, sd)
+            assert !is_fallback_heap_ptr(st, sd)
+
+            // RtlFormatCurrentUserKeyPath.
+            let us = buf + 700u64
+            assert rtl_format_current_user_key_path(mut st, us) == STATUS_SUCCESS
+            let sptr = rd_u64(us + 8u64) ?? 0u64
+            assert t_get_wide_z(sptr, 128u64) == "\\Registry\\User\\S-1-5-21-1-2-3"
+            rtl_free_unicode_string(mut st, us)
+            assert rd_u64(us + 8u64) == .Some(0u64)
+        }
+
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "memory_rtl_appcompat_and_chkstk" {
+    provide { port_guest_mem.GuestMemSys } {
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(4096u64)
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            let maj = buf + 16u64
+            let min = buf + 20u64
+            let bld = buf + 24u64
+            rtl_get_nt_version_numbers(maj, min, bld)
+            assert rd_u32(maj) == .Some(10u32)
+            assert rd_u32(min) == .Some(0u32)
+            assert rd_u32(bld) == .Some(0xF000_0000u32 | 19045u32)
+
+            let arr = buf + 64u64
+            rtl_fill_memory_ulong(arr, 16u32, 0xCAFE_BABEu32)
+            assert t_call(mut st, "RtlCompareMemoryUlong", arr, 16u64, 0xCAFE_BABEu64, 0u64) == 16u64
+            let _ = wr_u32(arr + 8u64, 0u32)
+            assert t_call(mut st, "RtlCompareMemoryUlong", arr, 16u64, 0xCAFE_BABEu64, 0u64) == 8u64
+
+            // Overlapping move.
+            let mv = buf + 128u64
+            assert wr_bytes(mv, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+            rtl_move_memory(mv + 2u64, mv, 4u64)
+            assert rd_u8(mv + 2u64) == .Some(1u8) && rd_u8(mv + 5u64) == .Some(4u8)
+
+            // Random.
+            let seed_va = buf + 160u64
+            let _ = wr_u32(seed_va, 12345u32)
+            let r1 = rtl_random_ex(mut st, seed_va)
+            assert rd_u32(seed_va) == .Some(r1)
+            let rbuf = buf + 176u64
+            assert rtl_gen_random(rbuf, 32u32) == 1u8
+
+            // Timer resolution & loader lock.
+            let tmin = buf + 220u64
+            let tmax = buf + 224u64
+            let tcur = buf + 228u64
+            assert nt_set_timer_resolution(mut st, 10_000u32, 1u8, tcur) == STATUS_SUCCESS
+            assert rd_u32(tcur) == .Some(10_000u32)
+            assert nt_query_timer_resolution(st, tmin, tmax, tcur) == STATUS_SUCCESS
+            assert rd_u32(tcur) == .Some(10_000u32)
+            let disp = buf + 232u64
+            let cookie = buf + 240u64
+            assert ldr_lock_loader_lock(0u32, disp, cookie) == STATUS_SUCCESS
+            assert rd_u64(cookie) != .Some(0u64)
+
+            // NtApphelpCacheControl update -> lookup -> remove -> flush.
+            let req = buf + 300u64
+            let pbuf = buf + 360u64
+            t_put_wide_z(pbuf, "\\??\\C:/Games/app.exe")
+            let _ = wr_u16(req, 42u16)
+            let _ = wr_u16(req + 2u64, 44u16)
+            let _ = wr_u64(req + 8u64, pbuf)
+            let _ = wr_u64(req + 16u64, 0x5555u64)
+            assert nt_apphelp_cache_control(mut st, 2u32, req) == STATUS_SUCCESS
+            t_put_wide_z(pbuf, "c:\\games\\APP.EXE")
+            let _ = wr_u16(req, 32u16)
+            assert nt_apphelp_cache_control(mut st, 0u32, req) == STATUS_SUCCESS
+            assert nt_apphelp_cache_control(mut st, 4u32, 0u64) == STATUS_SUCCESS
+            assert st.appcompat_dump_count == 1u64
+            assert nt_apphelp_cache_control(mut st, 1u32, req) == STATUS_SUCCESS
+            assert nt_apphelp_cache_control(mut st, 0u32, req) == STATUS_NOT_FOUND
+            assert nt_apphelp_cache_control(mut st, 2u32, req) == STATUS_SUCCESS
+            assert nt_apphelp_cache_control(mut st, 3u32, 0u64) == STATUS_SUCCESS
+            assert st.appcompat_epoch == 1u64
+            assert nt_apphelp_cache_control(mut st, 0u32, req) == STATUS_NOT_FOUND
+
+            // __chkstk bounds check.
+            assert dispatch_chkstk_with_host(0x1000u64, 0x0020_0000u64) == 0x1000u64
+            assert (rd_u64(ctrl + CTRL_RAISED_CODE) ?? 0u64) == 0u64
+            assert dispatch_chkstk_with_host(0x0015_0000u64, 0x0020_0000u64) == 0x0015_0000u64
+            assert (rd_u64(ctrl + CTRL_RAISED_CODE) ?? 0u64) == STATUS_STACK_OVERFLOW.cast_unsigned().to_u64()
+        }
+
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}
+
+test "ntsyscall_table_stubs_and_dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert SYSCALL_TABLE_COUNT == 60u64
+        let seen_names: Set<str> = Set.new()
+        for i in 0u64..SYSCALL_TABLE_COUNT {
+            let e = SYSCALL_TABLE[i]
+            if i > 0u64 { assert SYSCALL_TABLE[i - 1u64].0 < e.0 }
+            assert seen_names.insert(e.1.clone())
+            assert e.1.starts_with("Nt")
+            assert lookup_ssn_by_name(e.1) == .Some(e.0)
+            let .Some(zw) = zw_alias_for_name(e.1) else {
+                assert false
+                return
+            }
+            assert lookup_ssn_by_name(zw) == .Some(e.0)
+            let .Some(d) = lookup_by_ssn(e.0) else {
+                assert false
+                return
+            }
+            assert d.name == e.1 && d.arg_count == e.2
+        }
+        assert lookup_ssn_by_name("") == .None
+        assert lookup_ssn_by_name("Nt") == .None
+        assert lookup_ssn_by_name("Zw") == .None
+        assert lookup_ssn_by_name("NtCurrentTeb") == .None
+        assert lookup_ssn_by_name("RtlGetVersion") == .None
+
+        let core_ssns = core_win10_ssns()
+        assert core_ssns.len() == 23u64
+        for nm in core_ssns.keys_view() {
+            assert export_id_by_name(nm).is_some()
+        }
+        assert all_win10_ssns().len() == 60u64
+        assert known_unimplemented_name(SSN_NT_WORKER_FACTORY_WORKER_READY) == .Some("NtWorkerFactoryWorkerReady")
+        assert known_unimplemented_name(0x7FFFu32) == .None
+
+        let stub = encode_ntdll_syscall_stub(SSN_NT_QUERY_TIMER_RESOLUTION)
+        assert stub[0u64] == 0x4Cu8 && stub[1u64] == 0x8Bu8 && stub[2u64] == 0xD1u8
+        assert stub[3u64] == 0xB8u8 && stub[4u64] == 0x63u8 && stub[5u64] == 0x01u8 && stub[6u64] == 0u8 && stub[7u64] == 0u8
+        assert stub[8u64] == 0x0Fu8 && stub[9u64] == 0x05u8 && stub[10u64] == 0xC3u8
+
+        let pair = t_make_ctrl()
+        let ctrl = pair.0
+        let heap = pair.1
+        let buf = t_alloc(4096u64)
+        let st = new()?
+
+        provide { TestHost(ctrl) } {
+            // Local syscall.
+            assert dispatch_nt_syscall(mut st, SSN_NT_QUERY_TIMER_RESOLUTION, buf, buf + 4u64, buf + 8u64, 0u64, 0u64) == STATUS_SUCCESS
+            assert rd_u32(buf + 8u64) == .Some(156_250u32)
+
+            // Local syscall reading 5th arg from unaligned `[rsp + 0x28]`.
+            let src = buf + 64u64
+            let dst = buf + 80u64
+            let out_n = buf + 96u64
+            let rsp = buf + 201u64 // odd-aligned
+            assert wr_bytes(src, [7u8, 8u8, 9u8, 10u8])
+            let _ = wr_u64(rsp + 0x28u64, out_n)
+            assert dispatch_nt_syscall(
+                mut st, SSN_NT_READ_VIRTUAL_MEMORY, win32_abi_core.CURRENT_PROCESS_HANDLE, src, dst, 4u64, rsp,
+            ) == STATUS_SUCCESS
+            assert rd_u64(out_n) == .Some(4u64)
+            assert rtl_compare_memory(src, dst, 4u64) == 4u64
+
+            // External syscall delegates to host.
+            assert dispatch_nt_syscall(mut st, SSN_NT_CLOSE, 0xCAFEu64, 0u64, 0u64, 0u64, 0u64) == 0x1234i32
+            assert rd_u64(ctrl + CTRL_EXT_SSN) == .Some(SSN_NT_CLOSE.to_u64())
+            assert rd_u64(ctrl + CTRL_EXT_R10) == .Some(0xCAFEu64)
+
+            // Unknown SSN warns once and returns STATUS_NOT_IMPLEMENTED.
+            assert dispatch_nt_syscall(mut st, 0x7FFFu32, 0u64, 0u64, 0u64, 0u64, 0u64) == STATUS_NOT_IMPLEMENTED
+            assert dispatch_nt_syscall(mut st, 0x7FFFu32, 0u64, 0u64, 0u64, 0u64, 0u64) == STATUS_NOT_IMPLEMENTED
+            assert (rd_u64(ctrl + CTRL_WARN_COUNT) ?? 0u64) == 1u64
+        }
+
+        st.destroy()
+        t_free(buf, 4096u64)
+        t_free(heap, 16_384u64)
+        t_free(ctrl, 4096u64)
+    }
+}

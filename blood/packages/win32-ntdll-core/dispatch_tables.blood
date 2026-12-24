@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and crates/win32-rt/src/ntdll/*.rs
+// (Wine 12.0-rc2 dlls/ntdll/ntdll.spec, Copyright 1993-2026 the Wine project
+// authors).
+
+/// Canonical export catalog (`234` dense `.FnPtr` slots), `54` shared-`.FnPtr`
+/// `Zw*` aliases (`8` in `db/win32_apis.tsv` + `46` extra, excluding
+/// `NtCurrentTeb`), `RtlCopyMemoryNonTemporal` -> `RtlCopyMemory` alias,
+/// `49` pure cycle-free `.Forward` specs, and `DllRegistry` registration
+/// helpers for `win32_ntdll_core` (Wave W2 slot `0x1C`).
+namespace win32_ntdll_core
+
+/// Key dense slot constants referenced internally or by `port-runner`.
+pub const EXP_RTL_COPY_MEMORY: u32 = 113u32
+pub const EXP_RTL_FINAL_RELEASE_OOP_MEM_STREAM: u32 = 132u32
+pub const EXP_CHKSTK: u32 = 223u32
+
+/// Number of `Zw*` aliases paired with `Nt*` exports in `EXPORT_NAMES`
+/// (`8` in `db/win32_apis.tsv` + `46` extra non-TSV; excludes `NtCurrentTeb`).
+pub const ZW_ALIAS_COUNT: u64 = 54u64
+/// Number of non-`Zw*` shared-`.FnPtr` aliases (`RtlCopyMemoryNonTemporal`).
+pub const OTHER_ALIAS_COUNT: u64 = 1u64
+
+/// Canonical sorted `ntdll.dll` export names indexed by dense slot `0..234`.
+pub const EXPORT_NAMES: [str; 234] = [
+    "A_SHAFinal",
+    "A_SHAInit",
+    "A_SHAUpdate",
+    "CsrAllocateCaptureBuffer",
+    "CsrAllocateCapturePointer",
+    "CsrAllocateMessagePointer",
+    "CsrCaptureMessageBuffer",
+    "CsrCaptureMessageString",
+    "CsrCaptureTimeout",
+    "CsrFreeCaptureBuffer",
+    "CsrProbeForRead",
+    "CsrProbeForWrite",
+    "DbgBreakPoint",
+    "DbgUiConnectToDbg",
+    "DbgUiContinue",
+    "DbgUiConvertStateChangeStructure",
+    "DbgUiDebugActiveProcess",
+    "DbgUiGetThreadDebugObject",
+    "DbgUiIssueRemoteBreakin",
+    "DbgUiRemoteBreakin",
+    "DbgUiSetThreadDebugObject",
+    "DbgUiStopDebugging",
+    "DbgUiWaitStateChange",
+    "DbgUserBreakPoint",
+    "KiRaiseUserExceptionDispatcher",
+    "KiUserApcDispatcher",
+    "KiUserCallbackDispatcher",
+    "LdrInitializeThunk",
+    "LdrLockLoaderLock",
+    "LdrUnlockLoaderLock",
+    "MD4Final",
+    "MD4Init",
+    "MD4Update",
+    "MD5Final",
+    "MD5Init",
+    "MD5Update",
+    "NtAccessCheck",
+    "NtAllocateVirtualMemoryEx",
+    "NtApphelpCacheControl",
+    "NtAreMappedFilesTheSame",
+    "NtCancelIoFile",
+    "NtCancelIoFileEx",
+    "NtCancelSynchronousIoFile",
+    "NtCompareObjects",
+    "NtContinue",
+    "NtContinueEx",
+    "NtCreateDebugObject",
+    "NtCreateThreadEx",
+    "NtCurrentTeb",
+    "NtDebugActiveProcess",
+    "NtDebugContinue",
+    "NtDeviceIoControlFile",
+    "NtFlushBuffersFile",
+    "NtFlushBuffersFileEx",
+    "NtFlushInstructionCache",
+    "NtFlushProcessWriteBuffers",
+    "NtFlushVirtualMemory",
+    "NtGetContextThread",
+    "NtGetNextThread",
+    "NtLockVirtualMemory",
+    "NtNotifyChangeDirectoryFile",
+    "NtOpenKey",
+    "NtOpenSection",
+    "NtOpenThread",
+    "NtPrivilegeCheck",
+    "NtQueryAttributesFile",
+    "NtQueryDefaultLocale",
+    "NtQueryDefaultUILanguage",
+    "NtQueryFullAttributesFile",
+    "NtQueryInstallUILanguage",
+    "NtQueryObject",
+    "NtQuerySection",
+    "NtQuerySystemInformationEx",
+    "NtQueryTimerResolution",
+    "NtRaiseException",
+    "NtReadFileScatter",
+    "NtReadVirtualMemory",
+    "NtRemoveIoCompletion",
+    "NtRemoveProcessDebug",
+    "NtSetContextThread",
+    "NtSetInformationDebugObject",
+    "NtSetInformationVirtualMemory",
+    "NtSetTimerResolution",
+    "NtSystemDebugControl",
+    "NtTestAlert",
+    "NtTraceEvent",
+    "NtUnlockVirtualMemory",
+    "NtWaitForDebugEvent",
+    "NtWaitForMultipleObjects32",
+    "NtWriteFileGather",
+    "NtWriteVirtualMemory",
+    "RtlAddAccessAllowedAce",
+    "RtlAddAccessAllowedAceEx",
+    "RtlAddAccessAllowedObjectAce",
+    "RtlAddAccessDeniedAce",
+    "RtlAddAccessDeniedAceEx",
+    "RtlAddAccessDeniedObjectAce",
+    "RtlAddAce",
+    "RtlAddAuditAccessAce",
+    "RtlAddAuditAccessAceEx",
+    "RtlAddAuditAccessObjectAce",
+    "RtlAddMandatoryAce",
+    "RtlAddProcessTrustLabelAce",
+    "RtlAddVectoredContinueHandler",
+    "RtlAddVectoredExceptionHandler",
+    "RtlAllocateHandle",
+    "RtlAreLongPathsEnabled",
+    "RtlAssert",
+    "RtlCompactHeap",
+    "RtlCompareMemory",
+    "RtlCompareMemoryUlong",
+    "RtlConvertDeviceFamilyInfoToString",
+    "RtlConvertUiListToApiList",
+    "RtlCopyMemory",
+    "RtlCreateAcl",
+    "RtlCreateAndSetSD",
+    "RtlCreateUserSecurityObject",
+    "RtlCustomCPToUnicodeN",
+    "RtlDelete",
+    "RtlDeleteAce",
+    "RtlDeleteElementGenericTable",
+    "RtlDeleteNoSplay",
+    "RtlDeregisterSecureMemoryCacheCallback",
+    "RtlDestroyHandleTable",
+    "RtlDispatchException",
+    "RtlDllShutdownInProgress",
+    "RtlEnumProcessHeaps",
+    "RtlEnumerateGenericTable",
+    "RtlEnumerateGenericTableWithoutSplaying",
+    "RtlExtendHeap",
+    "RtlFillMemory",
+    "RtlFillMemoryUlong",
+    "RtlFinalReleaseOutOfProcessMemoryStream",
+    "RtlFirstFreeAce",
+    "RtlFlushSecureMemoryCache",
+    "RtlFormatCurrentUserKeyPath",
+    "RtlFreeHandle",
+    "RtlFreeUnicodeString",
+    "RtlGenRandom",
+    "RtlGetAce",
+    "RtlGetCurrentPeb",
+    "RtlGetCurrentTransaction",
+    "RtlGetElementGenericTable",
+    "RtlGetNtVersionNumbers",
+    "RtlGetUserInfoHeap",
+    "RtlGuidToPropertySetName",
+    "RtlInitCodePageTable",
+    "RtlInitNlsTables",
+    "RtlInitializeGenericTable",
+    "RtlInitializeHandleTable",
+    "RtlInsertElementGenericTable",
+    "RtlInstallFunctionTableCallback",
+    "RtlIsEcCode",
+    "RtlIsGenericTableEmpty",
+    "RtlIsProcessorFeaturePresent",
+    "RtlIsValidHandle",
+    "RtlIsValidIndexHandle",
+    "RtlLockHeap",
+    "RtlLookupElementGenericTable",
+    "RtlMoveMemory",
+    "RtlNewSecurityGrantedAccess",
+    "RtlNumberGenericTableElements",
+    "RtlOpenCurrentUser",
+    "RtlPropertySetNameToGuid",
+    "RtlProtectHeap",
+    "RtlQueryHeapInformation",
+    "RtlQueryInformationAcl",
+    "RtlQueryInterfaceMemoryStream",
+    "RtlQueryPerformanceCounter",
+    "RtlQueryPerformanceFrequency",
+    "RtlQueryProcessBackTraceInformation",
+    "RtlRaiseException",
+    "RtlRaiseStatus",
+    "RtlRandom",
+    "RtlRandomEx",
+    "RtlReadMemoryStream",
+    "RtlReadOutOfProcessMemoryStream",
+    "RtlRealPredecessor",
+    "RtlRealSuccessor",
+    "RtlRegisterSecureMemoryCacheCallback",
+    "RtlReleaseMemoryStream",
+    "RtlRemoveVectoredContinueHandler",
+    "RtlRemoveVectoredExceptionHandler",
+    "RtlRunDecodeUnicodeString",
+    "RtlRunEncodeUnicodeString",
+    "RtlSetCurrentTransaction",
+    "RtlSetHeapInformation",
+    "RtlSetInformationAcl",
+    "RtlSetIoCompletionCallback",
+    "RtlSetUnhandledExceptionFilter",
+    "RtlSetUserFlagsHeap",
+    "RtlSetUserValueHeap",
+    "RtlSplay",
+    "RtlSubtreePredecessor",
+    "RtlSubtreeSuccessor",
+    "RtlUnicodeToCustomCPN",
+    "RtlUnlockHeap",
+    "RtlUpcaseUnicodeToCustomCPN",
+    "RtlUserThreadStart",
+    "RtlValidAcl",
+    "RtlValidateProcessHeaps",
+    "RtlVerifyVersionInfo",
+    "RtlWalkHeap",
+    "RtlWow64GetCurrentMachine",
+    "RtlWow64GetProcessMachines",
+    "RtlWow64GetSharedInfoProcess",
+    "RtlWow64GetThreadContext",
+    "RtlWow64IsWowGuestMachineSupported",
+    "RtlZeroMemory",
+    "TpAllocCleanupGroup",
+    "TpAllocIoCompletion",
+    "TpAllocPool",
+    "TpAllocTimer",
+    "TpAllocWait",
+    "TpAllocWork",
+    "TpCallbackMayRunLong",
+    "TpQueryPoolStackInformation",
+    "TpSetPoolMinThreads",
+    "TpSetPoolStackInformation",
+    "TpSetTimer",
+    "TpSetTimerEx",
+    "TpSetWait",
+    "TpSimpleTryPost",
+    "__chkstk",
+    "_lfind",
+    "_makepath_s",
+    "_splitpath",
+    "_splitpath_s",
+    "_wmakepath_s",
+    "_wsplitpath_s",
+    "bsearch",
+    "bsearch_s",
+    "qsort",
+    "qsort_s",
+]
+
+/// 49 pure cycle-free `.Forward` specs `(ntdll_name, target_dll, target_name)`.
+pub const FORWARD_SPECS: [(str, str, str); 49] = [
+    ("EtwEventActivityIdControl", "advapi32.dll", "EventActivityIdControl"),
+    ("EtwEventEnabled", "advapi32.dll", "EventEnabled"),
+    ("EtwEventProviderEnabled", "advapi32.dll", "EventProviderEnabled"),
+    ("EtwEventRegister", "advapi32.dll", "EventRegister"),
+    ("EtwEventSetInformation", "advapi32.dll", "EventSetInformation"),
+    ("EtwEventUnregister", "advapi32.dll", "EventUnregister"),
+    ("EtwEventWrite", "advapi32.dll", "EventWrite"),
+    ("EtwEventWriteEx", "advapi32.dll", "EventWriteEx"),
+    ("EtwEventWriteString", "advapi32.dll", "EventWriteString"),
+    ("EtwEventWriteTransfer", "advapi32.dll", "EventWriteTransfer"),
+    ("EtwGetTraceEnableFlags", "advapi32.dll", "GetTraceEnableFlags"),
+    ("EtwGetTraceEnableLevel", "advapi32.dll", "GetTraceEnableLevel"),
+    ("EtwGetTraceLoggerHandle", "advapi32.dll", "GetTraceLoggerHandle"),
+    ("EtwLogTraceEvent", "advapi32.dll", "TraceEvent"),
+    ("EtwRegisterTraceGuidsA", "advapi32.dll", "RegisterTraceGuidsA"),
+    ("EtwRegisterTraceGuidsW", "advapi32.dll", "RegisterTraceGuidsW"),
+    ("EtwTraceMessage", "advapi32.dll", "TraceMessage"),
+    ("EtwTraceMessageVa", "advapi32.dll", "TraceMessageVa"),
+    ("EtwUnregisterTraceGuids", "advapi32.dll", "UnregisterTraceGuids"),
+    ("RtlGetNativeSystemInformation", "ntdll.dll", "NtQuerySystemInformation"),
+    ("TpCallbackLeaveCriticalSectionOnCompletion", "kernel32.dll", "LeaveCriticalSectionWhenCallbackReturns"),
+    ("TpCallbackReleaseMutexOnCompletion", "kernel32.dll", "ReleaseMutexWhenCallbackReturns"),
+    ("TpCallbackReleaseSemaphoreOnCompletion", "kernel32.dll", "ReleaseSemaphoreWhenCallbackReturns"),
+    ("TpCallbackSetEventOnCompletion", "kernel32.dll", "SetEventWhenCallbackReturns"),
+    ("TpCallbackUnloadDllOnCompletion", "kernel32.dll", "FreeLibraryWhenCallbackReturns"),
+    ("TpCancelAsyncIoOperation", "kernel32.dll", "CancelThreadpoolIo"),
+    ("TpDisassociateCallback", "kernel32.dll", "DisassociateCurrentThreadFromCallback"),
+    ("TpIsTimerSet", "kernel32.dll", "IsThreadpoolTimerSet"),
+    ("TpPostWork", "kernel32.dll", "SubmitThreadpoolWork"),
+    ("TpReleaseCleanupGroup", "kernel32.dll", "CloseThreadpoolCleanupGroup"),
+    ("TpReleaseCleanupGroupMembers", "kernel32.dll", "CloseThreadpoolCleanupGroupMembers"),
+    ("TpReleaseIoCompletion", "kernel32.dll", "CloseThreadpoolIo"),
+    ("TpReleasePool", "kernel32.dll", "CloseThreadpool"),
+    ("TpReleaseTimer", "kernel32.dll", "CloseThreadpoolTimer"),
+    ("TpReleaseWait", "kernel32.dll", "CloseThreadpoolWait"),
+    ("TpReleaseWork", "kernel32.dll", "CloseThreadpoolWork"),
+    ("TpSetPoolMaxThreads", "kernel32.dll", "SetThreadpoolThreadMaximum"),
+    ("TpStartAsyncIoOperation", "kernel32.dll", "StartThreadpoolIo"),
+    ("TpWaitForIoCompletion", "kernel32.dll", "WaitForThreadpoolIoCallbacks"),
+    ("TpWaitForTimer", "kernel32.dll", "WaitForThreadpoolTimerCallbacks"),
+    ("TpWaitForWait", "kernel32.dll", "WaitForThreadpoolWaitCallbacks"),
+    ("TpWaitForWork", "kernel32.dll", "WaitForThreadpoolWorkCallbacks"),
+    ("_local_unwind", "ucrtbase.dll", "_local_unwind"),
+    ("_setjmp", "vcruntime140.dll", "__intrinsic_setjmp"),
+    ("_setjmpex", "vcruntime140.dll", "__intrinsic_setjmpex"),
+    ("longjmp", "vcruntime140.dll", "longjmp"),
+    ("memcmp", "vcruntime140.dll", "memcmp"),
+    ("memset", "vcruntime140.dll", "memset"),
+    ("wcsncat", "ucrtbase.dll", "wcsncat"),
+]
+
+/// Return the matching `Zw*` alias for an `Nt[A-Z]*` export name, excluding
+/// the user-mode helper `NtCurrentTeb` (which has no `Zw*` alias).
+pub fn zw_alias_for_name(name: str) -> Option<str> {
+    if name.len() <= 2u64 || name == "NtCurrentTeb" { return .None }
+    if name.byte(0u64) != 'N' || name.byte(1u64) != 't' { return .None }
+    let b2 = name.byte(2u64)
+    if b2 < 'A' || b2 > 'Z' { return .None }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    out.push_byte('Z')
+    out.push_byte('w')
+    out.push_str_range(name, 2u64, name.len() - 2u64)
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+/// Return the canonical symbol name for dense dispatch slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up dense dispatch slot `id` (`0..EXPORT_COUNT`) for a canonical name,
+/// its matching `Zw*` alias (excluding `ZwCurrentTeb`), or `RtlCopyMemoryNonTemporal`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    if name == "RtlCopyMemoryNonTemporal" {
+        return .Some(EXP_RTL_COPY_MEMORY)
+    }
+    let is_zw = name.len() > 2u64
+        && name != "ZwCurrentTeb"
+        && name.byte(0u64) == 'Z'
+        && name.byte(1u64) == 'w'
+        && name.byte(2u64) >= 'A'
+        && name.byte(2u64) <= 'Z'
+    for i in 0u64..EXPORT_COUNT {
+        let cand = EXPORT_NAMES[i]
+        if cand == name {
+            return .Some(i.to_u32())
+        }
+        if is_zw
+            && cand.len() == name.len()
+            && cand.byte(0u64) == 'N'
+            && cand.byte(1u64) == 't'
+            && cand[2u64..cand.len()] == name[2u64..name.len()]
+        {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Map a synthetic VA rooted at `(base, stride)` back to its dense slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` lies on a valid aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Return the 49 pure `.Forward` export descriptors as owned `ForwardExport` records.
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out: Vec<ForwardExport> = Vec.with_capacity(FORWARD_COUNT)
+    for i in 0u64..FORWARD_COUNT {
+        let f = FORWARD_SPECS[i]
+        out.push(ForwardExport {
+            name: f.0.clone()
+            target_dll: f.1.clone()
+            target_name: f.2.clone()
+        })
+    }
+    move out
+}
+
+/// Register the 49 pure `.Forward` entries on `ntdll.dll` (skipping names that
+/// already have a direct builtin registration). Returns the count inserted.
+pub fn register_forwards(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    let added: u64 = 0u64
+    for i in 0u64..FORWARD_COUNT {
+        let f = FORWARD_SPECS[i]
+        if !reg.contains_direct(NTDLL_DLL, .Name(f.0.clone())) {
+            reg.register_forward(NTDLL_DLL, .Name(f.0.clone()), f.1, .Name(f.2.clone()))
+            added += 1u64
+        }
+    }
+    added
+}
+
+/// Register the 5 `.DataPtr` exports backed by `st` on `ntdll.dll`.
+/// Returns the count inserted (`5` on a live state, `0` once destroyed).
+pub fn register_data_exports(mut reg: win32_abi_core.DllRegistry, st: NtdllCoreState) -> u64 {
+    let items = data_exports(st)
+    let added: u64 = 0u64
+    for i in 0u64..items.len() {
+        let d = items[i]
+        reg.register_export(NTDLL_DLL, .Name(d.name.clone()), .DataPtr(d.va))
+        added += 1u64
+    }
+    added
+}
+
+/// Register all `234` canonical `.FnPtr` exports at `(base, stride)`, plus `54`
+/// `Zw*` aliases and `RtlCopyMemoryNonTemporal` sharing their paired `.FnPtr`
+/// VAs, plus `49` `.Forward` entries (total `338` entries on a clean registry;
+/// does not register the `5` stateful `.DataPtr` exports — call
+/// `register_data_exports` or `register_exports_with_state` for those).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let added: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        let va = base + i * stride
+        reg.register_export(NTDLL_DLL, .Name(name.clone()), .FnPtr(va))
+        added += 1u64
+        if zw_alias_for_name(name) is .Some(zw) {
+            reg.register_export(NTDLL_DLL, .Name(move zw), .FnPtr(va))
+            added += 1u64
+        }
+    }
+    let copy_va = base + EXP_RTL_COPY_MEMORY.to_u64() * stride
+    reg.register_export(NTDLL_DLL, .Name("RtlCopyMemoryNonTemporal"), .FnPtr(copy_va))
+    added += 1u64
+    added += register_forwards(mut reg)
+    added
+}
+
+/// Register all `234` canonical `.FnPtr` exports, `54` `Zw*` aliases,
+/// `RtlCopyMemoryNonTemporal`, and `49` `.Forward`s at default
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)` (`338` total on a clean registry).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+/// Register all `.FnPtr`, alias, `.Forward`, and `.DataPtr` exports using `st`'s
+/// configured `(dispatch_base, dispatch_stride)` (`343` total on a clean registry).
+pub fn register_exports_with_state(
+    mut reg: win32_abi_core.DllRegistry,
+    st: NtdllCoreState,
+) -> u64 fails { RegisterError } {
+    let fns = register_exports_at(mut reg, st.dispatch_base, st.dispatch_stride)?
+    let datas = register_data_exports(mut reg, st)
+    fns + datas
+}

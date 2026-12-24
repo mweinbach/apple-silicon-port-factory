@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/debug_objects.rs and Wine 12.0-rc2
+// dlls/ntdll/{process,unix/sync}.c, include/winternl.h.
+// Copyright 1996-1998 Marcus Meissner and 2018 Alexandre Julliard.
+
+/// Local debugger object lifetimes, empty waits, `DbgUi*` TEB accessors, and
+/// `DbgUiConvertStateChangeStructure` (17 exports).
+namespace win32_ntdll_core
+
+priv const DEBUG_ALL_ACCESS: u32 = 0x001F_000Fu32
+
+priv fn lookup_debug(st: NtdllCoreState, handle: u64, right: u32) -> Result<DebugObjectEntry, i32> needs { NtdllCoreHost } {
+    if is_debug_object_handle(handle) {
+        if st.debug_objects.lookup(handle) is .Some(e) {
+            if (e.access & right) != right { return .Err(STATUS_ACCESS_DENIED) }
+            return .Ok(e)
+        }
+    }
+    if NtdllCoreHost.is_known_handle(handle) {
+        .Err(STATUS_OBJECT_TYPE_MISMATCH)
+    } else {
+        .Err(STATUS_INVALID_HANDLE)
+    }
+}
+
+pub fn nt_create_debug_object(
+    mut st: NtdllCoreState,
+    output: u64,
+    access: u32,
+    attributes: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !mem_writable(output, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if (flags & (std.u32.MAX ^ 1u32)) != 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Ok(parsed) = parse_object_attributes(attributes) else {
+        return match parse_object_attributes(attributes) {
+            .Err(e) => e
+            .Ok(_) => STATUS_INVALID_PARAMETER
+        }
+    }
+    if parsed.1 { return STATUS_NOT_SUPPORTED }
+    let grant = access & DEBUG_ALL_ACCESS
+    if (access & 0x1200_0000u32) != 0u32 { grant = DEBUG_ALL_ACCESS }
+    if (access & 0x8000_0000u32) != 0u32 { grant = grant | 0x0002_0001u32 }
+    if (access & 0x4000_0000u32) != 0u32 { grant = grant | 0x0002_000Eu32 }
+    if (access & 0x2000_0000u32) != 0u32 { grant = grant | 0x0012_0000u32 }
+    let id = st.next_id
+    st.next_id += 1u64
+    let handle = DEBUG_OBJECT_HANDLE_PREFIX | (id & 0xFFFF_FFFFu64)
+    st.debug_objects.insert(handle, DebugObjectEntry {
+        access: grant
+        kill_on_close: flags != 0u32
+        inherit: (parsed.0 & OBJ_INHERIT) != 0u32
+    })
+    if !wr_u64(output, handle) {
+        let _ = st.debug_objects.remove(handle)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn nt_set_information_debug_object(
+    mut st: NtdllCoreState,
+    handle: u64,
+    class: u32,
+    input: u64,
+    bytes: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if class != 1u32 { return STATUS_INVALID_PARAMETER }
+    if returned != 0u64 && !mem_writable(returned, 4u64) { return STATUS_ACCESS_VIOLATION }
+    if bytes != 4u32 {
+        if returned != 0u64 { let _ = wr_u32(returned, 4u32) }
+        return STATUS_INFO_LENGTH_MISMATCH
+    }
+    if !mem_readable(input, 4u64) { return STATUS_ACCESS_VIOLATION }
+    let .Some(flags) = rd_u32(input) else { return STATUS_ACCESS_VIOLATION }
+    if (flags & (std.u32.MAX ^ 1u32)) != 0u32 { return STATUS_INVALID_PARAMETER }
+    let entry = match lookup_debug(st, handle, 4u32) {
+        .Ok(e) => e
+        .Err(err) => return err
+    }
+    entry.kill_on_close = flags != 0u32
+    st.debug_objects.insert(handle, entry)
+    if returned != 0u64 { let _ = wr_u32(returned, 0u32) }
+    STATUS_SUCCESS
+}
+
+pub fn nt_wait_for_debug_event(
+    st: NtdllCoreState,
+    handle: u64,
+    alertable: u8,
+    timeout: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let entry = match lookup_debug(st, handle, 1u32) {
+        .Ok(e) => e
+        .Err(err) => return err
+    }
+    let to = match checked_timeout(timeout) {
+        .Ok(v) => v
+        .Err(err) => return err
+    }
+    if !mem_writable(state_va, 184u64) { return STATUS_ACCESS_VIOLATION }
+    if (entry.access & 0x0010_0000u32) == 0u32 { return STATUS_ACCESS_DENIED }
+    NtdllCoreHost.wait_debug_event_ms(handle, alertable != 0u8, to.0, to.1)
+}
+
+pub fn nt_debug_continue(
+    st: NtdllCoreState,
+    handle: u64,
+    client: u64,
+    status: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let su = status.cast_unsigned()
+    if su != 0x8001_0001u32 && su != 0x0001_0001u32 && su != 0x0001_0002u32 && su != 0x4001_0001u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if lookup_debug(st, handle, 1u32) is .Err(err) { return err }
+    if !mem_readable(client, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let pid = rd_u64(client) ?? 0u64
+    let tid = rd_u64(client + 8u64) ?? 0u64
+    if pid != NtdllCoreHost.current_pid().to_u64() || tid == 0u64 {
+        return STATUS_INVALID_CID
+    }
+    STATUS_PORT_NOT_SET
+}
+
+pub fn nt_debug_active_process(st: NtdllCoreState, process: u64, handle: u64) -> i32 needs { NtdllCoreHost } {
+    if !NtdllCoreHost.is_self_process_handle(process) && !NtdllCoreHost.is_known_handle(process) {
+        return STATUS_INVALID_HANDLE
+    }
+    if lookup_debug(st, handle, 2u32) is .Err(err) { return err }
+    STATUS_ACCESS_DENIED
+}
+
+pub fn nt_remove_process_debug(st: NtdllCoreState, process: u64, handle: u64) -> i32 needs { NtdllCoreHost } {
+    if !NtdllCoreHost.is_self_process_handle(process) && !NtdllCoreHost.is_known_handle(process) {
+        return STATUS_INVALID_HANDLE
+    }
+    if lookup_debug(st, handle, 2u32) is .Err(err) { return err }
+    STATUS_PORT_NOT_SET
+}
+
+pub fn nt_system_debug_control(
+    _cmd: u32,
+    input: u64,
+    in_bytes: u32,
+    output: u64,
+    out_bytes: u32,
+    _returned: u64,
+) -> i32 {
+    if (input == 0u64 && in_bytes != 0u32) || (output == 0u64 && out_bytes != 0u32) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_DEBUGGER_INACTIVE
+}
+
+pub fn dbg_ui_get_thread_debug_object() -> u64 needs { port_guest_mem.GuestMemSys } {
+    teb_read_u64(TEB_DBG_SS_RESERVED_1)
+}
+
+pub fn dbg_ui_set_thread_debug_object(object: u64) needs { port_guest_mem.GuestMemSys } {
+    teb_write_u64(TEB_DBG_SS_RESERVED_1, object)
+}
+
+pub fn dbg_ui_connect_to_dbg(mut st: NtdllCoreState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dbg_ui_get_thread_debug_object() != 0u64 { return STATUS_SUCCESS }
+    let id = st.next_id
+    st.next_id += 1u64
+    let handle = DEBUG_OBJECT_HANDLE_PREFIX | (id & 0xFFFF_FFFFu64)
+    st.debug_objects.insert(handle, DebugObjectEntry {
+        access: DEBUG_ALL_ACCESS
+        kill_on_close: true
+        inherit: false
+    })
+    dbg_ui_set_thread_debug_object(handle)
+    STATUS_SUCCESS
+}
+
+pub fn dbg_ui_continue(st: NtdllCoreState, client: u64, status: i32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    nt_debug_continue(st, dbg_ui_get_thread_debug_object(), client, status)
+}
+
+pub fn dbg_ui_wait_state_change(st: NtdllCoreState, state_va: u64, timeout: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    nt_wait_for_debug_event(st, dbg_ui_get_thread_debug_object(), 1u8, timeout, state_va)
+}
+
+pub fn dbg_ui_debug_active_process(st: NtdllCoreState, process: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    nt_debug_active_process(st, process, dbg_ui_get_thread_debug_object())
+}
+
+pub fn dbg_ui_stop_debugging(st: NtdllCoreState, process: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    nt_remove_process_debug(st, process, dbg_ui_get_thread_debug_object())
+}
+
+pub fn dbg_ui_issue_remote_breakin(process: u64) -> i32 needs { NtdllCoreHost } {
+    if !NtdllCoreHost.is_self_process_handle(process) && !NtdllCoreHost.is_known_handle(process) {
+        return STATUS_INVALID_HANDLE
+    }
+    STATUS_ACCESS_DENIED
+}
+
+pub fn dbg_ui_remote_breakin() needs { NtdllCoreHost } {
+    if NtdllCoreHost.is_current_guest_worker() {
+        NtdllCoreHost.exit_current_thread(0u32)
+    } else {
+        NtdllCoreHost.log_warn("DbgUiRemoteBreakin outside a guest worker")
+    }
+}
+
+pub fn le_u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn le_u64_at(b: [u8], at: u64) -> u64 {
+    le_u32_at(b, at).to_u64() | (le_u32_at(b, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn put_le32_arr(mut dst: [u8; 12], at: u64, v: u32) {
+    dst[at] = (v & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_le64_data(mut dst: [u8; 160], at: u64, v: u64) {
+    for i in 0u64..8u64 {
+        dst[at + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn copy_slice_data(mut dst: [u8; 160], dst_off: u64, src: [u8], src_off: u64, count: u64) {
+    for i in 0u64..count {
+        dst[dst_off + i] = src[src_off + i]
+    }
+}
+
+pub fn dbg_ui_convert_state_change_structure(state_va: u64, event_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !mem_readable(state_va, 184u64) { return STATUS_ACCESS_VIOLATION }
+    let .Some(record) = rd_bytes(state_va, 184u64) else { return STATUS_ACCESS_VIOLATION }
+    let rv = record.view_of()
+    let kind_in = le_u32_at(rv, 0u64)
+    let info_off = 24u64
+    let data: [u8; 160] = [0u8; 160]
+    let kind = 0u32
+    let count = 0u64
+    if kind_in == 2u32 {
+        copy_slice_data(mut data, 0u64, rv, info_off, 8u64)
+        let tb = NtdllCoreHost.query_thread_teb_base(le_u64_at(rv, info_off))
+        put_le64_data(mut data, 8u64, tb)
+        copy_slice_data(mut data, 16u64, rv, info_off + 16u64, 8u64)
+        kind = 2u32
+        count = 24u64
+    } else if kind_in == 3u32 {
+        copy_slice_data(mut data, 0u64, rv, info_off + 24u64, 8u64)
+        copy_slice_data(mut data, 8u64, rv, info_off, 16u64)
+        copy_slice_data(mut data, 24u64, rv, info_off + 32u64, 16u64)
+        let tb = NtdllCoreHost.query_thread_teb_base(le_u64_at(rv, info_off + 8u64))
+        put_le64_data(mut data, 40u64, tb)
+        copy_slice_data(mut data, 48u64, rv, info_off + 56u64, 8u64)
+        data[64u64] = 1u8
+        kind = 3u32
+        count = 66u64
+    } else if kind_in == 4u32 || kind_in == 5u32 {
+        copy_slice_data(mut data, 0u64, rv, info_off, 4u64)
+        kind = kind_in
+        count = 4u64
+    } else if kind_in >= 6u32 && kind_in <= 8u32 {
+        let code = le_u32_at(rv, info_off)
+        let nparams = le_u32_at(rv, info_off + 24u64)
+        if (code == 0x4001_0006u32 || code == 0x4001_000Au32) && nparams >= 2u32 {
+            copy_slice_data(mut data, 0u64, rv, info_off + 40u64, 8u64)
+            data[8u64] = if code == 0x4001_000Au32 { 1u8 } else { 0u8 }
+            copy_slice_data(mut data, 10u64, rv, info_off + 32u64, 2u64)
+            kind = 8u32
+            count = 12u64
+        } else if code == 0x4001_0007u32 && nparams >= 2u32 {
+            copy_slice_data(mut data, 0u64, rv, info_off + 32u64, 4u64)
+            copy_slice_data(mut data, 4u64, rv, info_off + 40u64, 4u64)
+            kind = 9u32
+            count = 8u64
+        } else {
+            copy_slice_data(mut data, 0u64, rv, info_off, 156u64)
+            kind = 1u32
+            count = 156u64
+        }
+    } else if kind_in == 9u32 {
+        copy_slice_data(mut data, 0u64, rv, info_off, 32u64)
+        data[32u64] = 1u8
+        kind = 6u32
+        count = 34u64
+    } else if kind_in == 10u32 {
+        copy_slice_data(mut data, 0u64, rv, info_off, 8u64)
+        kind = 7u32
+        count = 8u64
+    } else {
+        return STATUS_UNSUCCESSFUL
+    }
+    if !mem_writable(event_va, 176u64) { return STATUS_ACCESS_VIOLATION }
+    let header: [u8; 12] = [0u8; 12]
+    put_le32_arr(mut header, 0u64, kind)
+    put_le32_arr(mut header, 4u64, le_u32_at(rv, 8u64))
+    put_le32_arr(mut header, 8u64, le_u32_at(rv, 16u64))
+    let payload: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count { payload.push(data[i]) }
+    if !wr_bytes(event_va + 16u64, payload.view_of()) || !wr_bytes(event_va, header) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}

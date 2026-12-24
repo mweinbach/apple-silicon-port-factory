@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/system.rs and Wine 12.0-rc2
+// dlls/ntdll/{process,rtl,exception}.c, unix/{env,system,virtual}.c,
+// server/mapping.c, and include/{winnt,winternl}.h.
+// Copyright 1996-1998 Marcus Meissner, 1996-1999, 2002, 2018, 2020 Alexandre Julliard,
+// 1999 Alex Korobka, 2003 Thomas Mertes, 2003 Eric Pouech,
+// 2025 Zhiyi Zhang for CodeWeavers and the Wine project authors.
+
+/// System, locale, VM lock/flush/prefetch, mapped-view comparison, WoW64
+/// machine queries, TEB transaction handle, and `NtQuerySystemInformationEx`
+/// (18 exports; skips existing `Nt{Get,Reset}WriteWatch`).
+namespace win32_ntdll_core
+
+priv const ARCH_KERNEL: u32 = 1u32 << 16u32
+priv const ARCH_USER: u32 = 1u32 << 17u32
+priv const ARCH_NATIVE: u32 = 1u32 << 18u32
+priv const ARCH_PROCESS: u32 = 1u32 << 19u32
+
+priv fn out_u32(target: u64, value: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !mem_writable(target, 4u64) { return STATUS_ACCESS_VIOLATION }
+    let _ = wr_u32(target, value)
+    STATUS_SUCCESS
+}
+
+priv fn out_u16(target: u64, value: u16) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !mem_writable(target, 2u64) { return STATUS_ACCESS_VIOLATION }
+    let _ = wr_u16(target, value)
+    STATUS_SUCCESS
+}
+
+priv fn out_u8(target: u64, value: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if !mem_writable(target, 1u64) { return STATUS_ACCESS_VIOLATION }
+    let _ = wr_u8(target, value)
+    STATUS_SUCCESS
+}
+
+priv fn opt_wr_u32(target: u64, value: u32) needs { port_guest_mem.GuestMemSys } {
+    if target != 0u64 { let _ = wr_u32(target, value) }
+}
+
+priv fn opt_wr_u16(target: u64, value: u16) needs { port_guest_mem.GuestMemSys } {
+    if target != 0u64 { let _ = wr_u16(target, value) }
+}
+
+pub fn nt_query_default_locale(user: u8, locale: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let v = if user != 0u8 { NtdllCoreHost.user_default_lcid() } else { NtdllCoreHost.system_default_lcid() }
+    out_u32(locale, v)
+}
+
+pub fn nt_query_default_ui_language(language: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    out_u16(language, NtdllCoreHost.user_default_ui_lang())
+}
+
+pub fn nt_query_install_ui_language(language: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    out_u16(language, (NtdllCoreHost.system_default_lcid() & 0xFFFFu32).to_u16())
+}
+
+pub fn nt_flush_process_write_buffers() -> i32 needs { NtdllCoreHost } {
+    if NtdllCoreHost.flush_process_write_buffers() { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+}
+
+/// Validate and read both in/out `(BaseAddress, RegionSize)` words before a VM
+/// call, honoring optional `new_protect` overlap checks.
+pub fn read_vm_range_inout(base_va: u64, size_va: u64, has_prot: bool, new_prot: u32) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if base_va == 0u64 || size_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if !mem_readable(base_va, 8u64) || !mem_readable(size_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(req_addr) = rd_u64(base_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(req_size) = rd_u64(size_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let outs: [u64; 2] = [base_va, size_va]
+    for i in 0u64..2u64 {
+        let ok = if has_prot && req_addr != 0u64 {
+            NtdllCoreHost.protect_output_accessible(outs[i], 8u64, req_addr, req_size, new_prot)
+        } else {
+            mem_writable(outs[i], 8u64)
+        }
+        if !ok { return .Err(STATUS_ACCESS_VIOLATION) }
+    }
+    .Ok((req_addr, req_size))
+}
+
+pub fn finish_vm_range_inout(base_va: u64, size_va: u64, res: VmRangeResult) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if res.status != STATUS_SUCCESS { return res.status }
+    if !wr_u64(base_va, res.base) || !wr_u64(size_va, res.size) { return STATUS_ACCESS_VIOLATION }
+    STATUS_SUCCESS
+}
+
+pub fn nt_change_virtual_memory_lock(process: u64, addr_va: u64, size_va: u64, flags: u32, lock: bool) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let pst = NtdllCoreHost.check_vm_process(process)
+    if pst != STATUS_SUCCESS { return pst }
+    let pair = match read_vm_range_inout(addr_va, size_va, false, 0u32) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let res = NtdllCoreHost.vm_lock_unlock(pair.0, pair.1, flags, lock)
+    finish_vm_range_inout(addr_va, size_va, res)
+}
+
+pub fn nt_are_mapped_files_the_same(first: u64, second: u64) -> i32 needs { NtdllCoreHost } {
+    let pair = NtdllCoreHost.registered_view_pair(first, second)
+    let v1 = pair.0
+    let v2 = pair.1
+    if !v1.present || !v2.present { return STATUS_INVALID_ADDRESS }
+    if v1.kind == MEM_PRIVATE || v2.kind == MEM_PRIVATE { return STATUS_CONFLICTING_ADDRESSES }
+    if v1.base == v2.base { return STATUS_SUCCESS }
+    if v1.kind != MEM_IMAGE { return STATUS_NOT_SAME_DEVICE }
+    let id1 = NtdllCoreHost.mapped_image_identity(v1.base)
+    let id2: Option<ViewIdentity> = if v2.kind == MEM_IMAGE {
+        NtdllCoreHost.mapped_image_identity(v2.base)
+    } else if v2.kind == MEM_MAPPED {
+        NtdllCoreHost.mapped_file_identity(v2.base)
+    } else {
+        .None
+    }
+    let pair2 = NtdllCoreHost.registered_view_pair(first, second)
+    if pair2.0 != v1 || pair2.1 != v2 { return STATUS_INVALID_ADDRESS }
+    if id1 is .Some(a) && id2 is .Some(b) && a == b {
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_SAME_DEVICE
+    }
+}
+
+pub fn nt_flush_virtual_memory(process: u64, addr_va: u64, size_va: u64, iosb: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let pst = NtdllCoreHost.check_vm_process(process)
+    if pst != STATUS_SUCCESS { return pst }
+    if iosb != 0u64 { return STATUS_NOT_SUPPORTED }
+    let pair = match read_vm_range_inout(addr_va, size_va, false, 0u32) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let res = NtdllCoreHost.vm_flush(pair.0, pair.1)
+    finish_vm_range_inout(addr_va, size_va, res)
+}
+
+pub fn nt_set_information_virtual_memory(process: u64, class: u32, count: u64, entries: u64, info: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if class == 0u32 {
+        if info == 0u64 { return STATUS_INVALID_PARAMETER_5 }
+        if size != 4u32 { return STATUS_INVALID_PARAMETER_6 }
+        if count == 0u64 { return STATUS_INVALID_PARAMETER_3 }
+        if !mem_readable(info, 4u64) { return STATUS_ACCESS_VIOLATION }
+        let flags = rd_u32(info) ?? 0u32
+        return NtdllCoreHost.vm_prefetch(process, count, entries, flags)
+    }
+    if class == 3u32 { return STATUS_NOT_SUPPORTED }
+    STATUS_INVALID_PARAMETER_2
+}
+
+pub fn rtl_get_current_transaction() -> u64 needs { port_guest_mem.GuestMemSys } {
+    teb_read_u64(TEB_CURRENT_TRANSACTION)
+}
+
+pub fn rtl_set_current_transaction(handle: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if handle == win32_abi_core.INVALID_HANDLE_VALUE { return 0u32 }
+    teb_write_u64(TEB_CURRENT_TRANSACTION, handle)
+    1u32
+}
+
+pub fn rtl_convert_device_family_info_to_string(family_sz_va: u64, form_sz_va: u64, family: u64, form: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let fam_str = "Windows.Desktop"
+    let frm_str = "Unknown"
+    let fam_bytes = (fam_str.len() + 1u64) * 2u64
+    let frm_bytes = (frm_str.len() + 1u64) * 2u64
+    if !mem_writable(family_sz_va, 4u64) || !mem_writable(form_sz_va, 4u64) {
+        return STATUS_INVALID_PARAMETER.cast_unsigned()
+    }
+    let cur_fam = (rd_u32(family_sz_va) ?? 0u32).to_u64()
+    let cur_frm = (rd_u32(form_sz_va) ?? 0u32).to_u64()
+    if cur_fam < fam_bytes || cur_frm < frm_bytes {
+        let _ = wr_u32(family_sz_va, fam_bytes.to_u32())
+        let _ = wr_u32(form_sz_va, frm_bytes.to_u32())
+        return STATUS_BUFFER_TOO_SMALL.cast_unsigned()
+    }
+    if family == 0u64 || form == 0u64 { return STATUS_INVALID_PARAMETER.cast_unsigned() }
+    if !mem_writable(family, fam_bytes) || !mem_writable(form, frm_bytes) {
+        return STATUS_ACCESS_VIOLATION.cast_unsigned()
+    }
+    for i in 0u64..fam_str.len() { let _ = wr_u16(family + i * 2u64, fam_str.byte(i).to_u16()) }
+    let _ = wr_u16(family + fam_str.len() * 2u64, 0u16)
+    for i in 0u64..frm_str.len() { let _ = wr_u16(form + i * 2u64, frm_str.byte(i).to_u16()) }
+    let _ = wr_u16(form + frm_str.len() * 2u64, 0u16)
+    0u32
+}
+
+priv fn supported_architectures(handle: u64) -> Result<[u32; 2], i32> needs { NtdllCoreHost } {
+    if handle != 0u64 && !NtdllCoreHost.is_self_process_handle(handle) && !NtdllCoreHost.is_child_process_handle(handle) {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    let flags = ARCH_KERNEL | ARCH_USER | ARCH_NATIVE | (if handle == 0u64 { 0u32 } else { ARCH_PROCESS })
+    .Ok([IMAGE_FILE_MACHINE_AMD64.to_u32() | flags, 0u32])
+}
+
+pub fn rtl_wow64_get_process_machines(process: u64, current_va: u64, native_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let machines = match supported_architectures(process) {
+        .Ok(m) => m
+        .Err(e) => return e
+    }
+    if (current_va != 0u64 && !mem_writable(current_va, 2u64)) || (native_va != 0u64 && !mem_writable(native_va, 2u64)) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let guest = 0u16
+    let system = 0u16
+    for i in 0u64..2u64 {
+        let entry = machines[i]
+        if (entry & ARCH_NATIVE) != 0u32 {
+            system = (entry & 0xFFFFu32).to_u16()
+        } else if (entry & ARCH_PROCESS) != 0u32 {
+            guest = (entry & 0xFFFFu32).to_u16()
+        }
+    }
+    opt_wr_u16(current_va, guest)
+    opt_wr_u16(native_va, system)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_wow64_is_wow_guest_machine_supported(machine: u16, supported_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let machines = match supported_architectures(0u64) {
+        .Ok(m) => m
+        .Err(e) => return e
+    }
+    let is_guest = false
+    for i in 0u64..2u64 {
+        let e = machines[i]
+        if (e & (ARCH_NATIVE | ARCH_USER)) == ARCH_USER && (e & 0xFFFFu32).to_u16() == machine {
+            is_guest = true
+        }
+    }
+    out_u8(supported_va, if is_guest { 1u8 } else { 0u8 })
+}
+
+pub fn rtl_wow64_get_shared_info_process(process: u64, is_wow64_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    let res = NtdllCoreHost.query_process_wow64_peb32(process)
+    if res.0 != STATUS_SUCCESS { return res.0 }
+    if res.1 != 0u64 { return STATUS_NOT_SUPPORTED }
+    out_u8(is_wow64_va, 0u8)
+}
+
+pub fn nt_query_system_information_ex(class: u32, query: u64, query_len: u32, out: u64, len: u32, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if ret != 0u64 && !mem_writable(ret, 4u64) { return STATUS_ACCESS_VIOLATION }
+    if class == 83u32 {
+        if query == 0u64 || query_len < 2u32 { return STATUS_INVALID_PARAMETER }
+        if !mem_readable(query, 2u64) { return STATUS_ACCESS_VIOLATION }
+        let grp = rd_u16(query) ?? 1u16
+        if grp != 0u16 { return STATUS_INVALID_PARAMETER }
+        let count = NtdllCoreHost.num_cpus()
+        let needed = count * 8u32
+        opt_wr_u32(ret, needed)
+        if len < needed { return STATUS_BUFFER_TOO_SMALL }
+        if !mem_writable(out, needed.to_u64()) { return STATUS_ACCESS_VIOLATION }
+        let .Some(cycles) = NtdllCoreHost.idle_processor_cycles() else { return STATUS_UNSUCCESSFUL }
+        if cycles.len() != count.to_u64() { return STATUS_UNSUCCESSFUL }
+        for i in 0u64..cycles.len() {
+            let _ = wr_u64(out + i * 8u64, cycles[i])
+        }
+        return STATUS_SUCCESS
+    }
+    if class == 107u32 {
+        if query == 0u64 || query_len < 4u32 {
+            opt_wr_u32(ret, 0u32)
+            return STATUS_INVALID_PARAMETER
+        }
+        if !mem_readable(query, 4u64) {
+            opt_wr_u32(ret, 0u32)
+            return STATUS_ACCESS_VIOLATION
+        }
+        let rel = rd_u32(query) ?? 0xFFFF_FFFFu32
+        if rel > 4u32 && rel != 0xFFFFu32 {
+            opt_wr_u32(ret, 0u32)
+            return if rel >= 5u32 && rel <= 7u32 { STATUS_UNSUCCESSFUL } else { STATUS_INVALID_PARAMETER }
+        }
+        let .Some(records) = NtdllCoreHost.build_lpi_ex(rel) else { return STATUS_UNSUCCESSFUL }
+        opt_wr_u32(ret, records.len().to_u32())
+        let bytes = 0u64
+        while bytes + 8u64 <= records.len() {
+            let sz = le_u32_at(records.view_of(), bytes + 4u64).to_u64()
+            if sz < 8u64 || sz > records.len() - bytes { return STATUS_UNSUCCESSFUL }
+            if bytes + sz > len.to_u64() { break }
+            bytes += sz
+        }
+        if bytes > 0u64 {
+            if !mem_writable(out, bytes) { return STATUS_ACCESS_VIOLATION }
+            let _ = wr_bytes(out, records.view_of()[0u64..bytes])
+        }
+        return if bytes < records.len() { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_SUCCESS }
+    }
+    if class == 175u32 {
+        if query == 0u64 || query_len < 8u32 { return STATUS_INVALID_PARAMETER }
+        if !mem_readable(query, 8u64) { return STATUS_ACCESS_VIOLATION }
+        let handle = rd_u64(query) ?? 0u64
+        if handle != 0u64 && !NtdllCoreHost.is_self_process_handle(handle) {
+            return if NtdllCoreHost.is_child_process_handle(handle) { STATUS_NOT_SUPPORTED } else { STATUS_INVALID_HANDLE }
+        }
+        let needed = NtdllCoreHost.num_cpus() * 32u32
+        if len < needed {
+            opt_wr_u32(ret, needed)
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        if !mem_writable(out, needed.to_u64()) { return STATUS_ACCESS_VIOLATION }
+        let saved = win32_rt_base.tls_get_last_error()
+        let res = NtdllCoreHost.build_cpu_set_info(handle, out, len)
+        win32_rt_base.tls_set_last_error(saved)
+        if res.0 && res.1 == needed {
+            opt_wr_u32(ret, res.1)
+            return STATUS_SUCCESS
+        }
+        return STATUS_UNSUCCESSFUL
+    }
+    if class == 181u32 || class == 230u32 {
+        if query == 0u64 || query_len < 8u32 { return STATUS_INVALID_PARAMETER }
+        if !mem_readable(query, 8u64) { return STATUS_ACCESS_VIOLATION }
+        let handle = rd_u64(query) ?? 0u64
+        let list = match supported_architectures(handle) {
+            .Ok(m) => m
+            .Err(e) => return e
+        }
+        opt_wr_u32(ret, 8u32)
+        if len < 8u32 { return STATUS_BUFFER_TOO_SMALL }
+        if !mem_writable(out, 8u64) { return STATUS_ACCESS_VIOLATION }
+        let _ = wr_u32(out, list[0u64])
+        let _ = wr_u32(out + 4u64, list[1u64])
+        return STATUS_SUCCESS
+    }
+    opt_wr_u32(ret, 0u32)
+    STATUS_INVALID_INFO_CLASS
+}
