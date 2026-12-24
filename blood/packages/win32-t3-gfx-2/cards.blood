@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/cards.rs`.
+// Derived from Wine `dlls/cards/` (cards.spec, cards.c).
+// Copyright (C) 2004 Sami Nopanen.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `cards.dll`: Windows Solitaire / FreeCell playing-card rendering library
+/// (`cdtInit`, `cdtDraw`, `cdtDrawExt`, `cdtAnimate`, `cdtTerm`) with procedural
+/// 71x96 playing-card DIBs rendered via `Gfx2Host` GDI hooks.
+namespace win32_t3_gfx_2
+
+pub const CARD_WIDTH: i32 = 71
+pub const CARD_HEIGHT: i32 = 96
+
+pub const CARD_SUIT_CLUBS: i32 = 0
+pub const CARD_SUIT_DIAMONDS: i32 = 1
+pub const CARD_SUIT_HEARTS: i32 = 2
+pub const CARD_SUIT_SPADES: i32 = 3
+
+pub const CARD_FREE_MASK: i32 = 52
+pub const CARD_BACK_CROSSHATCH: i32 = 53
+pub const CARD_BACK_WEAVE1: i32 = 54
+pub const CARD_BACK_WEAVE2: i32 = 55
+pub const CARD_BACK_ROBOT: i32 = 56
+pub const CARD_BACK_FLOWERS: i32 = 57
+pub const CARD_BACK_VINE1: i32 = 58
+pub const CARD_BACK_VINE2: i32 = 59
+pub const CARD_BACK_FISH1: i32 = 60
+pub const CARD_BACK_FISH2: i32 = 61
+pub const CARD_BACK_SHELLS: i32 = 62
+pub const CARD_BACK_CASTLE: i32 = 63
+pub const CARD_BACK_ISLAND: i32 = 64
+pub const CARD_BACK_CARDHAND: i32 = 65
+pub const CARD_BACK_UNUSED: i32 = 66
+pub const CARD_BACK_THE_X: i32 = 67
+pub const CARD_BACK_THE_O: i32 = 68
+pub const CARD_MAX: i32 = 68
+
+pub const MODE_FACEUP: i32 = 0
+pub const MODE_FACEDOWN: i32 = 1
+pub const MODE_HILITE: i32 = 2
+pub const MODE_GHOST: i32 = 3
+pub const MODE_REMOVE: i32 = 4
+pub const MODE_INVISIBLEGHOST: i32 = 5
+pub const MODE_DECKX: i32 = 6
+pub const MODE_DECKO: i32 = 7
+
+pub const MODEFLAG_DONT_ROUND_CORNERS_U32: u32 = 0x8000_0000
+
+priv const GDI_SRCCOPY: u32 = 0x00CC_0020
+priv const GDI_NOTSRCCOPY: u32 = 0x0033_0008
+priv const GDI_SRCAND: u32 = 0x0088_00C6
+priv const GDI_PATCOPY: u32 = 0x00F0_0021
+priv const GDI_RGN_AND: i32 = 1
+priv const GDI_RGN_OR: i32 = 2
+
+priv fn card_set_px(mut buf: Vec<u8>, w: u64, h: u64, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    if x < 0i32 || y < 0i32 { return }
+    let xu = x.cast_unsigned().to_u64()
+    let yu = y.cast_unsigned().to_u64()
+    if xu >= w || yu >= h { return }
+    let off = (yu * w + xu) * 4u64
+    buf[off] = b
+    buf[off + 1u64] = g
+    buf[off + 2u64] = r
+    buf[off + 3u64] = 0xFFu8
+}
+
+priv fn card_rect_fill(
+    mut buf: Vec<u8>,
+    w: u64,
+    h: u64,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            card_set_px(mut buf, w, h, x, y, r, g, b)
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn card_border(
+    mut buf: Vec<u8>,
+    w: u64,
+    h: u64,
+    bgr: (u8, u8, u8),
+    bdr: (u8, u8, u8),
+) {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    card_rect_fill(mut buf, w, h, 0i32, 0i32, wi, hi, bgr.0, bgr.1, bgr.2)
+    let x = 0i32
+    while x < wi {
+        card_set_px(mut buf, w, h, x, 0i32, bdr.0, bdr.1, bdr.2)
+        card_set_px(mut buf, w, h, x, hi - 1i32, bdr.0, bdr.1, bdr.2)
+        x += 1i32
+    }
+    let y = 0i32
+    while y < hi {
+        card_set_px(mut buf, w, h, 0i32, y, bdr.0, bdr.1, bdr.2)
+        card_set_px(mut buf, w, h, wi - 1i32, y, bdr.0, bdr.1, bdr.2)
+        y += 1i32
+    }
+}
+
+priv fn card_suit_pip(
+    mut buf: Vec<u8>,
+    w: u64,
+    h: u64,
+    cx: i32,
+    cy: i32,
+    suit: i32,
+    rgb: (u8, u8, u8),
+) {
+    let pat: [u8; 7] = match suit {
+        CARD_SUIT_DIAMONDS => [0x08u8, 0x1Cu8, 0x3Eu8, 0x7Fu8, 0x3Eu8, 0x1Cu8, 0x08u8]
+        CARD_SUIT_HEARTS => [0x36u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x3Eu8, 0x1Cu8, 0x08u8]
+        CARD_SUIT_SPADES => [0x08u8, 0x1Cu8, 0x3Eu8, 0x7Fu8, 0x7Fu8, 0x36u8, 0x1Cu8]
+        _ => [0x1Cu8, 0x1Cu8, 0x7Fu8, 0x7Fu8, 0x6Bu8, 0x08u8, 0x1Cu8]
+    }
+    for dy in 0u64..7u64 {
+        let bits = pat[dy]
+        for dx in 0u64..7u64 {
+            let mask = (1u32 << (6u64 - dx).to_u32()).to_u8()
+            if (bits & mask) != 0u8 {
+                card_set_px(mut buf, w, h, cx - 3i32 + dx.to_i32(), cy - 3i32 + dy.to_i32(), rgb.0, rgb.1, rgb.2)
+            }
+        }
+    }
+}
+
+priv fn render_card_pixels(index: i32, w: u64, h: u64, anim_frame: i32) -> Vec<u8> {
+    let buf = Vec.zeroed_u8(w * h * 4u64)
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    if index >= 0i32 && index < 52i32 {
+        let suit = index & 3i32
+        let face = index >> 2i32
+        let rgb = if suit == CARD_SUIT_DIAMONDS || suit == CARD_SUIT_HEARTS {
+            (0xCCu8, 0x10u8, 0x10u8)
+        } else {
+            (0x10u8, 0x10u8, 0x10u8)
+        }
+        card_border(mut buf, w, h, (0xFFu8, 0xFFu8, 0xFFu8), (0u8, 0u8, 0u8))
+        card_suit_pip(mut buf, w, h, 9i32, 12i32, suit, rgb)
+        card_suit_pip(mut buf, w, h, wi - 10i32, hi - 13i32, suit, rgb)
+        if face >= 10i32 {
+            card_rect_fill(mut buf, w, h, 16i32, 18i32, wi - 16i32, hi - 18i32, 0xF5u8, 0xECu8, 0xD0u8)
+            card_suit_pip(mut buf, w, h, wi / 2i32, hi / 2i32, suit, rgb)
+            card_suit_pip(mut buf, w, h, wi / 2i32, hi / 2i32 - 14i32, suit, rgb)
+            card_suit_pip(mut buf, w, h, wi / 2i32, hi / 2i32 + 14i32, suit, rgb)
+        } else {
+            let count = if face + 1i32 > 10i32 { 10i32 } else { face + 1i32 }
+            let i = 0i32
+            while i < count {
+                let col = if count <= 3i32 { 1i32 } else { i % 2i32 }
+                let rows = if count <= 3i32 { count } else { (count + 1i32) / 2i32 }
+                let row = if count <= 3i32 { i } else { i / 2i32 }
+                let px = if count <= 3i32 {
+                    wi / 2i32
+                } else if col == 0i32 {
+                    24i32
+                } else {
+                    wi - 25i32
+                }
+                let denom = if rows * 2i32 < 1i32 { 1i32 } else { rows * 2i32 }
+                let py = 20i32 + ((hi - 40i32) * (row * 2i32 + 1i32)) / denom
+                card_suit_pip(mut buf, w, h, px, py, suit, rgb)
+                i += 1i32
+            }
+        }
+        return move buf
+    }
+    if index == CARD_FREE_MASK {
+        card_rect_fill(mut buf, w, h, 0i32, 0i32, wi, hi, 0xFFu8, 0xFFu8, 0xFFu8)
+        let x = 2i32
+        while x < wi - 2i32 {
+            if (x & 3i32) < 2i32 {
+                card_set_px(mut buf, w, h, x, 1i32, 0u8, 0u8, 0u8)
+                card_set_px(mut buf, w, h, x, hi - 2i32, 0u8, 0u8, 0u8)
+            }
+            x += 1i32
+        }
+        let y = 2i32
+        while y < hi - 2i32 {
+            if (y & 3i32) < 2i32 {
+                card_set_px(mut buf, w, h, 1i32, y, 0u8, 0u8, 0u8)
+                card_set_px(mut buf, w, h, wi - 2i32, y, 0u8, 0u8, 0u8)
+            }
+            y += 1i32
+        }
+        return move buf
+    }
+    if index == CARD_BACK_THE_X {
+        card_border(mut buf, w, h, (0xF0u8, 0xF0u8, 0xF0u8), (0u8, 0u8, 0u8))
+        let span = if wi - 24i32 < 1i32 { 1i32 } else { wi - 24i32 }
+        let i = 12i32
+        while i < wi - 12i32 {
+            let y1 = 16i32 + ((i - 12i32) * (hi - 32i32)) / span
+            let y2 = hi - 16i32 - ((i - 12i32) * (hi - 32i32)) / span
+            let d = -2i32
+            while d <= 2i32 {
+                card_set_px(mut buf, w, h, i, y1 + d, 0xCCu8, 0x10u8, 0x10u8)
+                card_set_px(mut buf, w, h, i, y2 + d, 0xCCu8, 0x10u8, 0x10u8)
+                d += 1i32
+            }
+            i += 1i32
+        }
+        return move buf
+    }
+    if index == CARD_BACK_THE_O {
+        card_border(mut buf, w, h, (0xF0u8, 0xF0u8, 0xF0u8), (0u8, 0u8, 0u8))
+        let cx = wi / 2i32
+        let cy = hi / 2i32
+        let y = 16i32
+        while y < hi - 16i32 {
+            let x = 12i32
+            while x < wi - 12i32 {
+                let dx = x - cx
+                let dy = y - cy
+                let r2 = dx * dx + dy * dy
+                if r2 >= 324i32 && r2 <= 576i32 {
+                    card_set_px(mut buf, w, h, x, y, 0x10u8, 0x80u8, 0x10u8)
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        return move buf
+    }
+    // Card backs 53..=66
+    let back_id = if index > CARD_BACK_CROSSHATCH {
+        (index - CARD_BACK_CROSSHATCH).cast_unsigned().to_u64()
+    } else {
+        0u64
+    }
+    let palette: [(u8, u8, u8); 7] = [
+        (0x18u8, 0x4Cu8, 0x9Cu8)
+        (0x9Cu8, 0x18u8, 0x24u8)
+        (0x1Cu8, 0x6Eu8, 0x3Cu8)
+        (0x52u8, 0x36u8, 0x82u8)
+        (0x1Au8, 0x6Au8, 0x7Au8)
+        (0x8Au8, 0x52u8, 0x18u8)
+        (0x30u8, 0x38u8, 0x50u8)
+    ]
+    let base = palette[back_id % 7u64]
+    let ar = std.u8.saturating_add(base.0, 0x40u8)
+    let ag = std.u8.saturating_add(base.1, 0x40u8)
+    let ab = std.u8.saturating_add(base.2, 0x40u8)
+    card_border(mut buf, w, h, (0xFFu8, 0xFFu8, 0xFFu8), (0u8, 0u8, 0u8))
+    card_rect_fill(mut buf, w, h, 4i32, 4i32, wi - 4i32, hi - 4i32, base.0, base.1, base.2)
+    let phase = ((anim_frame % 4i32) + 4i32) % 4i32
+    let y = 6i32
+    while y < hi - 6i32 {
+        let x = 6i32
+        while x < wi - 6i32 {
+            let pat = ((x + y + phase) & 3i32) == 0i32 || ((x - y - phase) & 3i32) == 0i32
+            if pat {
+                card_set_px(mut buf, w, h, x, y, ar, ag, ab)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    move buf
+}
+
+priv fn make_topdown_bmi32(w: i32, h: i32) -> [u8; 40] {
+    let bmi = [0u8; 40]
+    let _ = (try port_bytes.write_u32_le(mut bmi, 0u64, 40u32)).is_ok()
+    let _ = (try port_bytes.write_u32_le(mut bmi, 4u64, w.cast_unsigned())).is_ok()
+    let _ = (try port_bytes.write_u32_le(mut bmi, 8u64, (-h).cast_unsigned())).is_ok()
+    let _ = (try port_bytes.write_u16_le(mut bmi, 12u64, 1u16)).is_ok()
+    let _ = (try port_bytes.write_u16_le(mut bmi, 14u64, 32u16)).is_ok()
+    bmi
+}
+
+priv fn create_card_bitmap(
+    index: i32,
+    w: i32,
+    h: i32,
+    anim_frame: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if w <= 0i32 || h <= 0i32 { return 0u64 }
+    let bmi = make_topdown_bmi32(w, h)
+    let .Some(res) = Gfx2Host.gdi_create_dib_section(0u64, bmi, 0u32) else { return 0u64 }
+    if res.hbitmap == 0u64 || res.bits_va == 0u64 {
+        if res.hbitmap != 0u64 {
+            let _ = Gfx2Host.gdi_delete_object(res.hbitmap)
+        }
+        return 0u64
+    }
+    let pixels = render_card_pixels(index, w.cast_unsigned().to_u64(), h.cast_unsigned().to_u64(), anim_frame)
+    if !guest_wr_bytes(res.bits_va, pixels.view_of()) {
+        let _ = Gfx2Host.gdi_delete_object(res.hbitmap)
+        return 0u64
+    }
+    res.hbitmap
+}
+
+priv fn cards_do_blt(
+    hdc: u64,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+    card_w: i32,
+    card_h: i32,
+    mem_dc: u64,
+    rop: u32,
+) -> bool needs { Gfx2Host } {
+    if dx == card_w && dy == card_h {
+        Gfx2Host.gdi_bit_blt(hdc, x, y, card_w, card_h, mem_dc, 0i32, 0i32, rop)
+    } else {
+        Gfx2Host.gdi_stretch_blt(hdc, x, y, dx, dy, mem_dc, 0i32, 0i32, card_w, card_h, rop)
+    }
+}
+
+pub fn cards_init(
+    mut st: Gfx2State,
+    width_va: u64,
+    height_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if width_va == 0u64 || height_va == 0u64 {
+        return win32_abi_core.FALSE
+    }
+    cards_term(mut st)
+    let bitmaps = [0u64; 69]
+    for i in 0u64..69u64 {
+        let hbmp = create_card_bitmap(i.to_i32(), CARD_WIDTH, CARD_HEIGHT, 0i32)
+        if hbmp == 0u64 {
+            for j in 0u64..i {
+                if bitmaps[j] != 0u64 {
+                    let _ = Gfx2Host.gdi_delete_object(bitmaps[j])
+                }
+            }
+            return win32_abi_core.FALSE
+        }
+        bitmaps[i] = hbmp
+    }
+    st.cards_initialized = true
+    st.cards_width = CARD_WIDTH
+    st.cards_height = CARD_HEIGHT
+    st.cards_bitmaps = bitmaps
+    let _ = guest_wr_i32(width_va, CARD_WIDTH)
+    let _ = guest_wr_i32(height_va, CARD_HEIGHT)
+    win32_abi_core.TRUE
+}
+
+pub fn cards_draw_ext(
+    st: Gfx2State,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+    card_in: i32,
+    mode_in: i32,
+    color: u32,
+) -> i32 needs { Gfx2Host } {
+    if hdc == 0u64 || dx <= 0i32 || dy <= 0i32 || !st.cards_initialized {
+        return win32_abi_core.FALSE
+    }
+    let card_w = st.cards_width
+    let card_h = st.cards_height
+    let mode_u = mode_in.cast_unsigned()
+    let round_corners = (mode_u & MODEFLAG_DONT_ROUND_CORNERS_U32) == 0u32 && dx == card_w && dy == card_h
+    let mode = (mode_u & (MODEFLAG_DONT_ROUND_CORNERS_U32 ^ 0xFFFF_FFFFu32)).cast_signed()
+    let card = card_in
+    if card < 0i32 || card > CARD_MAX || mode < MODE_FACEUP || mode > MODE_DECKO {
+        return win32_abi_core.FALSE
+    }
+    let rop = GDI_SRCCOPY
+    let erase = false
+    let draw = true
+    match mode {
+        MODE_FACEUP | MODE_FACEDOWN => {}
+        MODE_HILITE => rop = GDI_NOTSRCCOPY
+        MODE_GHOST => {
+            card = CARD_FREE_MASK
+            erase = true
+            rop = GDI_SRCAND
+        }
+        MODE_REMOVE => {
+            erase = true
+            draw = false
+        }
+        MODE_INVISIBLEGHOST => {
+            card = CARD_FREE_MASK
+            rop = GDI_SRCAND
+        }
+        MODE_DECKX => card = CARD_BACK_THE_X
+        MODE_DECKO => card = CARD_BACK_THE_O
+        _ => return win32_abi_core.FALSE
+    }
+    let mem_dc = Gfx2Host.gdi_create_compatible_dc(hdc)
+    if mem_dc == 0u64 {
+        return win32_abi_core.FALSE
+    }
+    if erase {
+        let hbr = Gfx2Host.gdi_create_solid_brush(color)
+        if hbr != 0u64 {
+            let old_br = Gfx2Host.gdi_select_object(hdc, hbr)
+            let _ = Gfx2Host.gdi_pat_blt(hdc, x, y, dx, dy, GDI_PATCOPY)
+            let _ = Gfx2Host.gdi_select_object(hdc, old_br)
+            let _ = Gfx2Host.gdi_delete_object(hbr)
+        }
+    }
+    let ok = true
+    if draw {
+        let hcard = st.cards_bitmaps[card.cast_unsigned().to_u64()]
+        if hcard == 0u64 {
+            let _ = Gfx2Host.gdi_delete_dc(mem_dc)
+            return win32_abi_core.FALSE
+        }
+        let old_bmp = Gfx2Host.gdi_select_object(mem_dc, hcard)
+        if old_bmp == 0u64 {
+            let _ = Gfx2Host.gdi_delete_dc(mem_dc)
+            return win32_abi_core.FALSE
+        }
+        let _ = Gfx2Host.gdi_set_bk_color(hdc, color)
+        if round_corners {
+            let saved = Gfx2Host.gdi_create_rect_rgn(0i32, 0i32, 0i32, 0i32)
+            let line = Gfx2Host.gdi_create_rect_rgn(x + 2i32, y, x + dx - 2i32, y + 1i32)
+            let clip = Gfx2Host.gdi_create_rect_rgn(x, y + 2i32, x + dx, y + dy - 2i32)
+            let _ = Gfx2Host.gdi_combine_rgn(clip, clip, line, GDI_RGN_OR)
+            let _ = Gfx2Host.gdi_set_rect_rgn(line, x + 1i32, y + 1i32, x + dx - 1i32, y + 2i32)
+            let _ = Gfx2Host.gdi_combine_rgn(clip, clip, line, GDI_RGN_OR)
+            let _ = Gfx2Host.gdi_set_rect_rgn(line, x + 1i32, y + dy - 2i32, x + dx - 1i32, y + dy - 1i32)
+            let _ = Gfx2Host.gdi_combine_rgn(clip, clip, line, GDI_RGN_OR)
+            let _ = Gfx2Host.gdi_set_rect_rgn(line, x + 2i32, y + dy - 1i32, x + dx - 2i32, y + dy)
+            let _ = Gfx2Host.gdi_combine_rgn(clip, clip, line, GDI_RGN_OR)
+            let _ = Gfx2Host.gdi_delete_object(line)
+            if Gfx2Host.gdi_get_clip_rgn(hdc, saved) != 1i32 {
+                let _ = Gfx2Host.gdi_delete_object(saved)
+                saved = 0u64
+            }
+            let _ = Gfx2Host.gdi_ext_select_clip_rgn(hdc, clip, GDI_RGN_AND)
+            let _ = Gfx2Host.gdi_delete_object(clip)
+            ok = cards_do_blt(hdc, x, y, dx, dy, card_w, card_h, mem_dc, rop)
+            let _ = Gfx2Host.gdi_select_clip_rgn(hdc, saved)
+            if saved != 0u64 {
+                let _ = Gfx2Host.gdi_delete_object(saved)
+            }
+        } else {
+            ok = cards_do_blt(hdc, x, y, dx, dy, card_w, card_h, mem_dc, rop)
+        }
+        let _ = Gfx2Host.gdi_select_object(mem_dc, old_bmp)
+    }
+    let _ = Gfx2Host.gdi_delete_dc(mem_dc)
+    if ok { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+}
+
+pub fn cards_draw(
+    st: Gfx2State,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    card: i32,
+    mode: i32,
+    color: u32,
+) -> i32 needs { Gfx2Host } {
+    cards_draw_ext(st, hdc, x, y, st.cards_width, st.cards_height, card, mode, color)
+}
+
+pub fn cards_animate(
+    st: Gfx2State,
+    hdc: u64,
+    cardback: i32,
+    x: i32,
+    y: i32,
+    frame: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if hdc == 0u64 || frame < 0i32 || !st.cards_initialized {
+        return win32_abi_core.FALSE
+    }
+    let max_frames = match cardback {
+        CARD_BACK_ROBOT | CARD_BACK_ISLAND | CARD_BACK_CARDHAND => 4i32
+        CARD_BACK_CASTLE => 2i32
+        _ => return win32_abi_core.FALSE
+    }
+    if frame >= max_frames {
+        return win32_abi_core.FALSE
+    }
+    let w = st.cards_width
+    let h = st.cards_height
+    let hbmp = create_card_bitmap(cardback, w, h, frame)
+    if hbmp == 0u64 {
+        return win32_abi_core.FALSE
+    }
+    let mem_dc = Gfx2Host.gdi_create_compatible_dc(hdc)
+    if mem_dc == 0u64 {
+        let _ = Gfx2Host.gdi_delete_object(hbmp)
+        return win32_abi_core.FALSE
+    }
+    let old = Gfx2Host.gdi_select_object(mem_dc, hbmp)
+    let ok = Gfx2Host.gdi_bit_blt(hdc, x, y, w, h, mem_dc, 0i32, 0i32, GDI_SRCCOPY)
+    let _ = Gfx2Host.gdi_select_object(mem_dc, old)
+    let _ = Gfx2Host.gdi_delete_dc(mem_dc)
+    let _ = Gfx2Host.gdi_delete_object(hbmp)
+    if ok { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+}
+
+pub fn cards_term(mut st: Gfx2State) needs { Gfx2Host } {
+    st.cards_initialized = false
+    for i in 0u64..69u64 {
+        let hbmp = st.cards_bitmaps[i]
+        st.cards_bitmaps[i] = 0u64
+        if hbmp != 0u64 {
+            let _ = Gfx2Host.gdi_delete_object(hbmp)
+        }
+    }
+}

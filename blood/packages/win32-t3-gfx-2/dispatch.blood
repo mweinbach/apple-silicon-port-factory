@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Win64 ABI dispatch for all 472 `win32_t3_gfx_2` exports (5 bands <= 96 arms
+// each) plus the 157-slot synthetic COM vtable sub-band.
+// XMM arguments `0..4` are read from `xmm0..xmm3` via `Win64Args.f32_arg`/`f64_arg`;
+// arguments `>= 4` (including floats) are read from `[rsp + 0x20 + (i - 4) * 8]`.
+// The 17 float-returning `dx8vb.dll` exports set `returns_xmm0 = true` and `xmm0`.
+// Ported from `crates/win32-rt/src/misc/`.
+// Derived from Wine `dlls/{cards,d3dim700,dx8vb,glu32,graphicscapture,opengl32,wing32}/`.
+// Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+// Copyright (c) 1999 Lionel Ulmer, 2001 Marcus Meissner, 2004 Sami Nopanen,
+// 2005 Raphael Junqueira, 2007 Dmitry Timoshkov, 2017 Alexandre Julliard,
+// 2017 Fabian Maurer, and 2023 Mohamad Al-Jaf.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+namespace win32_t3_gfx_2
+
+priv fn ok_void(_u: ()) -> Option<DispatchResult> {
+    .Some(ret_void())
+}
+
+priv fn gl_write_opt_f32(out_va: u64, v: Option<f32>) needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 && v is .Some(x) { let _ = guest_wr_f32(out_va, x) }
+}
+
+priv fn gl_write_opt_i32_round(out_va: u64, v: Option<f32>) needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 && v is .Some(x) { let _ = guest_wr_i32(out_va, std.f32.to_i32_sat(std.f32.round(x))) }
+}
+
+priv fn dispatch_band_0(
+    mut st: Gfx2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    match id {
+        0u64 => .Some(ret_i32(cards_animate(st, a.rcx, a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64)))) // cards.dll!cdtAnimate
+        1u64 => .Some(ret_i32(cards_draw(st, a.rcx, a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64), a.u32_arg(5u64)))) // cards.dll!cdtDraw
+        2u64 => .Some(ret_i32(cards_draw_ext(st, a.rcx, a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64), a.i32_arg(5u64), a.i32_arg(6u64), a.u32_arg(7u64)))) // cards.dll!cdtDrawExt
+        3u64 => .Some(ret_i32(cards_init(mut st, a.rcx, a.rdx))) // cards.dll!cdtInit
+        4u64 => ok_void(cards_term(mut st)) // cards.dll!cdtTerm
+        5u64 => .Some(ret_hr(d3dim_create_texture(mut st, a.rcx, a.u32_arg(1u64)))) // d3dim700.dll!CreateTexture
+        6u64 => .Some(ret_hr(DD_OK)) // d3dim700.dll!D3DBreakVBLock
+        7u64 => ok_void(d3dim_free(a.rcx)) // d3dim700.dll!D3DFree
+        8u64 => .Some(ret_hr(d3dim_malloc(a.rcx, a.rdx))) // d3dim700.dll!D3DMalloc
+        9u64 => .Some(ret_hr(d3dim_realloc(a.rcx, a.rdx))) // d3dim700.dll!D3DRealloc
+        10u64 => .Some(ret_hr(DD_OK)) // d3dim700.dll!D3DTextureUpdate
+        11u64 => .Some(ret_hr(d3dim_destroy_texture(mut st, a.rcx))) // d3dim700.dll!DestroyTexture
+        12u64 => .Some(ret_hr(d3dim_direct3d_create(a.rcx, a.rdx, a.r8))) // d3dim700.dll!Direct3DCreate
+        13u64 => .Some(ret_hr(d3dim_direct3d_create_device(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // d3dim700.dll!Direct3DCreateDevice
+        14u64 => .Some(ret_hr(DD_OK)) // d3dim700.dll!Direct3D_HALCleanUp
+        15u64 => .Some(ret_hr(DD_OK)) // d3dim700.dll!FlushD3DDevices
+        16u64 => .Some(ret_hr(d3dim_get_lod(st, a.rcx, a.rdx))) // d3dim700.dll!GetLOD
+        17u64 => .Some(ret_hr(d3dim_get_priority(st, a.rcx, a.rdx))) // d3dim700.dll!GetPriority
+        18u64 => .Some(ret_hr(DD_OK)) // d3dim700.dll!PaletteAssociateNotify
+        19u64 => .Some(ret_hr(DD_OK)) // d3dim700.dll!PaletteUpdateNotify
+        20u64 => .Some(ret_hr(d3dim_set_lod(mut st, a.rcx, a.u32_arg(1u64)))) // d3dim700.dll!SetLOD
+        21u64 => .Some(ret_hr(d3dim_set_priority(mut st, a.rcx, a.u32_arg(1u64)))) // d3dim700.dll!SetPriority
+        22u64 => .Some(ret_hr(DD_OK)) // d3dim700.dll!SurfaceFlipNotify
+        23u64 => .Some(ret_hr(dx8_vb_get_data(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64)))) // dx8vb.dll!D3DIndexBuffer8GetData
+        24u64 => .Some(ret_hr(dx8_vb_set_data(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64)))) // dx8vb.dll!D3DIndexBuffer8SetData
+        25u64 => .Some(ret_hr(dx8_vb_get_data(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64)))) // dx8vb.dll!D3DVertexBuffer8GetData
+        26u64 => .Some(ret_hr(dx8_vb_set_data(a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64)))) // dx8vb.dll!D3DVertexBuffer8SetData
+        27u64 => .Some(ret_hr(dx8_mesh_buf_unimpl(a.rcx, a.arg(4u64)))) // dx8vb.dll!D3DXMeshIndexBuffer8GetData
+        28u64 => .Some(ret_hr(dx8_mesh_buf_unimpl(a.rcx, a.arg(4u64)))) // dx8vb.dll!D3DXMeshIndexBuffer8SetData
+        29u64 => .Some(ret_hr(dx8_mesh_buf_unimpl(a.rcx, a.arg(4u64)))) // dx8vb.dll!D3DXMeshVertexBuffer8GetData
+        30u64 => .Some(ret_hr(dx8_mesh_buf_unimpl(a.rcx, a.arg(4u64)))) // dx8vb.dll!D3DXMeshVertexBuffer8SetData
+        31u64 => .Some(ret_hr(dx8_copy_memory(a.rcx, a.rdx, a.u32_arg(2u64)))) // dx8vb.dll!DXCopyMemory
+        32u64 => .Some(ret_hr(dx8_lock_array8(a.rcx, a.rdx))) // dx8vb.dll!DXLockArray8
+        33u64 => .Some(ret_hr(dx8_unlock_array8(a.rcx))) // dx8vb.dll!DXUnlockArray8
+        34u64 => .Some(ret_hr(dx8_dll_can_unload_now(st))) // dx8vb.dll!DllCanUnloadNow
+        35u64 => .Some(ret_hr(dx8_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // dx8vb.dll!DllGetClassObject
+        36u64 => .Some(ret_hr(win32_abi_core.S_OK)) // dx8vb.dll!DllRegisterServer
+        37u64 => .Some(ret_hr(win32_abi_core.S_OK)) // dx8vb.dll!DllUnregisterServer
+        38u64 => .Some(ret_hr(dx8_vb_add_data_to_buffer(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9))) // dx8vb.dll!VB_AddDataToBuffer
+        39u64 => .Some(ret_hr(dx8_vb_add_string_to_buffer(mut st, a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_AddStringToBuffer
+        40u64 => .Some(ret_u32(vb_d3d_color_argb(a.i32_arg(0u64), a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64)))) // dx8vb.dll!VB_D3DColorARGB
+        41u64 => .Some(ret_u32(vb_d3d_color_make(a.f32_arg(0u64), a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DColorMake
+        42u64 => .Some(ret_u32(vb_d3d_color_rgba(a.i32_arg(0u64), a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64)))) // dx8vb.dll!VB_D3DColorRGBA
+        43u64 => .Some(ret_u32(vb_d3d_color_xrgb(a.i32_arg(0u64), a.i32_arg(1u64), a.i32_arg(2u64)))) // dx8vb.dll!VB_D3DColorXRGB
+        44u64 => .Some(ret_u64(vb_d3dx_color_add(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXColorAdd
+        45u64 => .Some(ret_u64(vb_d3dx_color_adjust_contrast(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXColorAdjustContrast
+        46u64 => .Some(ret_u64(vb_d3dx_color_adjust_saturation(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXColorAdjustSaturation
+        47u64 => .Some(ret_u64(vb_d3dx_color_lerp(a.rcx, a.rdx, a.r8, a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXColorLerp
+        48u64 => .Some(ret_u64(vb_d3dx_color_modulate(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXColorModulate
+        49u64 => .Some(ret_u64(vb_d3dx_color_negative(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXColorNegative
+        50u64 => .Some(ret_u64(vb_d3dx_color_scale(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXColorScale
+        51u64 => .Some(ret_u64(vb_d3dx_color_subtract(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXColorSubtract
+        52u64 => .Some(ret_u64(vb_d3dx_matrix_affine(a.rcx, a.f32_arg(1u64), a.r8, a.r9, a.arg(4u64)))) // dx8vb.dll!VB_D3DXMatrixAffineTransformation
+        53u64 => .Some(ret_u64(vb_d3dx_matrix_identity(a.rcx))) // dx8vb.dll!VB_D3DXMatrixIdentity
+        54u64 => .Some(ret_u64(vb_d3dx_matrix_inverse(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXMatrixInverse
+        55u64 => .Some(ret_i32(vb_d3dx_matrix_is_identity(a.rcx))) // dx8vb.dll!VB_D3DXMatrixIsIdentity
+        56u64 => .Some(ret_u64(vb_d3dx_matrix_look_at(a.rcx, a.rdx, a.r8, a.r9, false))) // dx8vb.dll!VB_D3DXMatrixLookAtLH
+        57u64 => .Some(ret_u64(vb_d3dx_matrix_look_at(a.rcx, a.rdx, a.r8, a.r9, true))) // dx8vb.dll!VB_D3DXMatrixLookAtRH
+        58u64 => .Some(ret_u64(vb_d3dx_matrix_multiply(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXMatrixMultiply
+        59u64 => .Some(ret_u64(vb_d3dx_matrix_ortho(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), false))) // dx8vb.dll!VB_D3DXMatrixOrthoLH
+        60u64 => .Some(ret_u64(vb_d3dx_matrix_ortho_off(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), a.f32_arg(5u64), a.f32_arg(6u64), false))) // dx8vb.dll!VB_D3DXMatrixOrthoOffCenterLH
+        61u64 => .Some(ret_u64(vb_d3dx_matrix_ortho_off(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), a.f32_arg(5u64), a.f32_arg(6u64), true))) // dx8vb.dll!VB_D3DXMatrixOrthoOffCenterRH
+        62u64 => .Some(ret_u64(vb_d3dx_matrix_ortho(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), true))) // dx8vb.dll!VB_D3DXMatrixOrthoRH
+        63u64 => .Some(ret_u64(vb_d3dx_matrix_persp_fov(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), false))) // dx8vb.dll!VB_D3DXMatrixPerspectiveFovLH
+        64u64 => .Some(ret_u64(vb_d3dx_matrix_persp_fov(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), true))) // dx8vb.dll!VB_D3DXMatrixPerspectiveFovRH
+        65u64 => .Some(ret_u64(vb_d3dx_matrix_persp(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), false))) // dx8vb.dll!VB_D3DXMatrixPerspectiveLH
+        66u64 => .Some(ret_u64(vb_d3dx_matrix_persp_off(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), a.f32_arg(5u64), a.f32_arg(6u64), false))) // dx8vb.dll!VB_D3DXMatrixPerspectiveOffCenterLH
+        67u64 => .Some(ret_u64(vb_d3dx_matrix_persp_off(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), a.f32_arg(5u64), a.f32_arg(6u64), true))) // dx8vb.dll!VB_D3DXMatrixPerspectiveOffCenterRH
+        68u64 => .Some(ret_u64(vb_d3dx_matrix_persp(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64), a.f32_arg(4u64), true))) // dx8vb.dll!VB_D3DXMatrixPerspectiveRH
+        69u64 => .Some(ret_u64(vb_d3dx_matrix_reflect(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXMatrixReflect
+        70u64 => .Some(ret_u64(vb_d3dx_matrix_rot_axis(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXMatrixRotationAxis
+        71u64 => .Some(ret_u64(vb_d3dx_matrix_rot_quat(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXMatrixRotationQuaternion
+        72u64 => .Some(ret_u64(vb_d3dx_matrix_rot_x(a.rcx, a.f32_arg(1u64)))) // dx8vb.dll!VB_D3DXMatrixRotationX
+        73u64 => .Some(ret_u64(vb_d3dx_matrix_rot_y(a.rcx, a.f32_arg(1u64)))) // dx8vb.dll!VB_D3DXMatrixRotationY
+        74u64 => .Some(ret_u64(vb_d3dx_matrix_rot_ypr(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXMatrixRotationYawPitchRoll
+        75u64 => .Some(ret_u64(vb_d3dx_matrix_rot_z(a.rcx, a.f32_arg(1u64)))) // dx8vb.dll!VB_D3DXMatrixRotationZ
+        76u64 => .Some(ret_u64(vb_d3dx_matrix_scaling(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXMatrixScaling
+        77u64 => .Some(ret_u64(vb_d3dx_matrix_shadow(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXMatrixShadow
+        78u64 => .Some(ret_u64(vb_d3dx_matrix_transformation(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // dx8vb.dll!VB_D3DXMatrixTransformation
+        79u64 => .Some(ret_u64(vb_d3dx_matrix_translation(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXMatrixTranslation
+        80u64 => .Some(ret_u64(vb_d3dx_matrix_transpose(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXMatrixTranspose
+        81u64 => .Some(ret_f32(vb_d3dx_matrix_det(a.rcx))) // dx8vb.dll!VB_D3DXMatrixfDeterminant
+        82u64 => .Some(ret_f32(vb_d3dx_plane_dot(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXPlaneDot
+        83u64 => .Some(ret_f32(vb_d3dx_plane_dot_coord(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXPlaneDotCoord
+        84u64 => .Some(ret_f32(vb_d3dx_plane_dot_normal(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXPlaneDotNormal
+        85u64 => .Some(ret_u64(vb_d3dx_plane_from_point_normal(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXPlaneFromPointNormal
+        86u64 => .Some(ret_u64(vb_d3dx_plane_from_points(a.rcx, a.rdx, a.r8, a.r9))) // dx8vb.dll!VB_D3DXPlaneFromPoints
+        87u64 => .Some(ret_u64(vb_d3dx_plane_intersect_line(a.rcx, a.rdx, a.r8, a.r9))) // dx8vb.dll!VB_D3DXPlaneIntersectLine
+        88u64 => .Some(ret_u64(vb_d3dx_plane_normalize(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXPlaneNormalize
+        89u64 => .Some(ret_u64(vb_d3dx_plane_transform(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXPlaneTransform
+        90u64 => .Some(ret_u64(vb_d3dx_quat_barycentric(a.rcx, a.rdx, a.r8, a.r9, a.f32_arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXQuaternionBaryCentric
+        91u64 => .Some(ret_u64(vb_d3dx_quat_conjugate(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXQuaternionConjugate
+        92u64 => .Some(ret_f32(vb_d3dx_vec4_dot(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXQuaternionDot
+        93u64 => .Some(ret_u64(vb_d3dx_quat_exp(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXQuaternionExp
+        94u64 => .Some(ret_u64(vb_d3dx_quat_identity(a.rcx))) // dx8vb.dll!VB_D3DXQuaternionIdentity
+        95u64 => .Some(ret_u64(vb_d3dx_quat_inverse(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXQuaternionInverse
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: Gfx2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    match id {
+        96u64 => .Some(ret_i32(vb_d3dx_quat_is_identity(a.rcx))) // dx8vb.dll!VB_D3DXQuaternionIsIdentity
+        97u64 => .Some(ret_f32(vb_d3dx_vec4_length(a.rcx))) // dx8vb.dll!VB_D3DXQuaternionLength
+        98u64 => .Some(ret_f32(vb_d3dx_vec4_length_sq(a.rcx))) // dx8vb.dll!VB_D3DXQuaternionLengthSq
+        99u64 => .Some(ret_u64(vb_d3dx_quat_ln(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXQuaternionLn
+        100u64 => .Some(ret_u64(vb_d3dx_quat_multiply(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXQuaternionMultiply
+        101u64 => .Some(ret_u64(vb_d3dx_vec4_normalize(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXQuaternionNormalize
+        102u64 => .Some(ret_u64(vb_d3dx_quat_rot_axis(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXQuaternionRotationAxis
+        103u64 => .Some(ret_u64(vb_d3dx_quat_rot_matrix(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXQuaternionRotationMatrix
+        104u64 => .Some(ret_u64(vb_d3dx_quat_rot_ypr(a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXQuaternionRotationYawPitchRoll
+        105u64 => .Some(ret_u64(vb_d3dx_quat_slerp(a.rcx, a.rdx, a.r8, a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXQuaternionSlerp
+        106u64 => .Some(ret_u64(vb_d3dx_quat_squad(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXQuaternionSquad
+        107u64 => ok_void(vb_d3dx_quat_to_axis_angle(a.rcx, a.rdx, a.r8)) // dx8vb.dll!VB_D3DXQuaternionToAxisAngle
+        108u64 => .Some(ret_u64(vb_d3dx_vec2_add(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec2Add
+        109u64 => .Some(ret_u64(vb_d3dx_vec2_barycentric(a.rcx, a.rdx, a.r8, a.r9, a.f32_arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec2BaryCentric
+        110u64 => .Some(ret_f32(vb_d3dx_vec2_ccw(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXVec2CCW
+        111u64 => .Some(ret_u64(vb_d3dx_vec2_catmull_rom(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec2CatmullRom
+        112u64 => .Some(ret_f32(vb_d3dx_vec2_dot(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXVec2Dot
+        113u64 => .Some(ret_u64(vb_d3dx_vec2_hermite(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec2Hermite
+        114u64 => .Some(ret_f32(vb_d3dx_vec2_length(a.rcx))) // dx8vb.dll!VB_D3DXVec2Length
+        115u64 => .Some(ret_f32(vb_d3dx_vec2_length_sq(a.rcx))) // dx8vb.dll!VB_D3DXVec2LengthSq
+        116u64 => .Some(ret_u64(vb_d3dx_vec2_lerp(a.rcx, a.rdx, a.r8, a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXVec2Lerp
+        117u64 => .Some(ret_u64(vb_d3dx_vec2_maximize(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec2Maximize
+        118u64 => .Some(ret_u64(vb_d3dx_vec2_minimize(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec2Minimize
+        119u64 => .Some(ret_u64(vb_d3dx_vec2_normalize(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXVec2Normalize
+        120u64 => .Some(ret_u64(vb_d3dx_vec2_scale(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXVec2Scale
+        121u64 => .Some(ret_u64(vb_d3dx_vec2_subtract(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec2Subtract
+        122u64 => .Some(ret_u64(vb_d3dx_vec2_transform(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec2Transform
+        123u64 => .Some(ret_u64(vb_d3dx_vec2_transform_coord(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec2TransformCoord
+        124u64 => .Some(ret_u64(vb_d3dx_vec2_transform_normal(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec2TransformNormal
+        125u64 => .Some(ret_u64(vb_d3dx_vec3_add(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3Add
+        126u64 => .Some(ret_u64(vb_d3dx_vec3_barycentric(a.rcx, a.rdx, a.r8, a.r9, a.f32_arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec3BaryCentric
+        127u64 => .Some(ret_u64(vb_d3dx_vec3_catmull_rom(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec3CatmullRom
+        128u64 => .Some(ret_u64(vb_d3dx_vec3_cross(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3Cross
+        129u64 => .Some(ret_f32(vb_d3dx_vec3_dot(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXVec3Dot
+        130u64 => .Some(ret_u64(vb_d3dx_vec3_hermite(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec3Hermite
+        131u64 => .Some(ret_f32(vb_d3dx_vec3_length(a.rcx))) // dx8vb.dll!VB_D3DXVec3Length
+        132u64 => .Some(ret_f32(vb_d3dx_vec3_length_sq(a.rcx))) // dx8vb.dll!VB_D3DXVec3LengthSq
+        133u64 => .Some(ret_u64(vb_d3dx_vec3_lerp(a.rcx, a.rdx, a.r8, a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXVec3Lerp
+        134u64 => .Some(ret_u64(vb_d3dx_vec3_maximize(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3Maximize
+        135u64 => .Some(ret_u64(vb_d3dx_vec3_minimize(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3Minimize
+        136u64 => .Some(ret_u64(vb_d3dx_vec3_normalize(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXVec3Normalize
+        137u64 => .Some(ret_u64(vb_d3dx_vec3_project(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // dx8vb.dll!VB_D3DXVec3Project
+        138u64 => .Some(ret_u64(vb_d3dx_vec3_scale(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXVec3Scale
+        139u64 => .Some(ret_u64(vb_d3dx_vec3_subtract(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3Subtract
+        140u64 => .Some(ret_u64(vb_d3dx_vec3_transform(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3Transform
+        141u64 => .Some(ret_u64(vb_d3dx_vec3_transform_coord(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3TransformCoord
+        142u64 => .Some(ret_u64(vb_d3dx_vec3_transform_normal(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec3TransformNormal
+        143u64 => .Some(ret_u64(vb_d3dx_vec3_unproject(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // dx8vb.dll!VB_D3DXVec3Unproject
+        144u64 => .Some(ret_u64(vb_d3dx_vec4_add(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec4Add
+        145u64 => .Some(ret_u64(vb_d3dx_vec4_barycentric(a.rcx, a.rdx, a.r8, a.r9, a.f32_arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec4BaryCentric
+        146u64 => .Some(ret_u64(vb_d3dx_vec4_catmull_rom(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec4CatmullRom
+        147u64 => .Some(ret_u64(vb_d3dx_vec4_cross(a.rcx, a.rdx, a.r8, a.r9))) // dx8vb.dll!VB_D3DXVec4Cross
+        148u64 => .Some(ret_f32(vb_d3dx_vec4_dot(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXVec4Dot
+        149u64 => .Some(ret_u64(vb_d3dx_vec4_hermite(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.f32_arg(5u64)))) // dx8vb.dll!VB_D3DXVec4Hermite
+        150u64 => .Some(ret_f32(vb_d3dx_vec4_length(a.rcx))) // dx8vb.dll!VB_D3DXVec4Length
+        151u64 => .Some(ret_f32(vb_d3dx_vec4_length_sq(a.rcx))) // dx8vb.dll!VB_D3DXVec4LengthSq
+        152u64 => .Some(ret_u64(vb_d3dx_vec4_lerp(a.rcx, a.rdx, a.r8, a.f32_arg(3u64)))) // dx8vb.dll!VB_D3DXVec4Lerp
+        153u64 => .Some(ret_u64(vb_d3dx_vec4_maximize(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec4Maximize
+        154u64 => .Some(ret_u64(vb_d3dx_vec4_minimize(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec4Minimize
+        155u64 => .Some(ret_u64(vb_d3dx_vec4_normalize(a.rcx, a.rdx))) // dx8vb.dll!VB_D3DXVec4Normalize
+        156u64 => .Some(ret_u64(vb_d3dx_vec4_scale(a.rcx, a.rdx, a.f32_arg(2u64)))) // dx8vb.dll!VB_D3DXVec4Scale
+        157u64 => .Some(ret_u64(vb_d3dx_vec4_subtract(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec4Subtract
+        158u64 => .Some(ret_u64(vb_d3dx_vec4_transform(a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_D3DXVec4Transform
+        159u64 => .Some(ret_hr(dx8_vb_get_data_from_buffer(st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9))) // dx8vb.dll!VB_GetDataFromBuffer
+        160u64 => .Some(ret_hr(dx8_vb_get_string_from_buffer(st, a.rcx, a.rdx, a.r8))) // dx8vb.dll!VB_GetStringFromBuffer
+        161u64 => .Some(ret_hr(dx8_vb_new_buffer(mut st, a.rcx, a.rdx))) // dx8vb.dll!VB_NewBuffer
+        162u64 => ok_void(glu_set_nurbs_flag(mut st, a.rcx, 0u32, true)) // glu32.dll!gluBeginCurve
+        163u64 => ok_void(glu_begin_polygon(mut st, a.rcx)) // glu32.dll!gluBeginPolygon
+        164u64 => ok_void(glu_set_nurbs_flag(mut st, a.rcx, 1u32, true)) // glu32.dll!gluBeginSurface
+        165u64 => ok_void(glu_set_nurbs_flag(mut st, a.rcx, 2u32, true)) // glu32.dll!gluBeginTrim
+        166u64 => ok_void(glu_set_nurbs_flag(mut st, a.rcx, 0u32, false)) // glu32.dll!gluEndCurve
+        167u64 => ok_void(glu_end_polygon(mut st, a.rcx)) // glu32.dll!gluEndPolygon
+        168u64 => ok_void(glu_set_nurbs_flag(mut st, a.rcx, 1u32, false)) // glu32.dll!gluEndSurface
+        169u64 => ok_void(glu_set_nurbs_flag(mut st, a.rcx, 2u32, false)) // glu32.dll!gluEndTrim
+        170u64 => .Some(ret_u64(glu_error_unicode_string_ext(mut st, a.u32_arg(0u64)))) // glu32.dll!gluErrorUnicodeStringEXT
+        171u64 => ok_void(glu_load_sampling_matrices(mut st, a.rcx, a.rdx, a.r8, a.r9)) // glu32.dll!gluLoadSamplingMatrices
+        172u64 => ok_void(glu_next_contour(mut st, a.rcx, a.u32_arg(1u64))) // glu32.dll!gluNextContour
+        173u64 => ok_void(glu_nurbs_callback(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // glu32.dll!gluNurbsCallback
+        174u64 => .Some(ret_void()) // glu32.dll!gluNurbsCurve
+        175u64 => .Some(ret_void()) // glu32.dll!gluNurbsSurface
+        176u64 => .Some(ret_void()) // glu32.dll!gluPwlCurve
+        177u64 => ok_void(glu_tess_begin_contour(mut st, a.rcx)) // glu32.dll!gluTessBeginContour
+        178u64 => ok_void(glu_tess_begin_polygon(mut st, a.rcx, a.rdx)) // glu32.dll!gluTessBeginPolygon
+        179u64 => ok_void(glu_tess_callback(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // glu32.dll!gluTessCallback
+        180u64 => ok_void(glu_tess_end_contour(mut st, a.rcx)) // glu32.dll!gluTessEndContour
+        181u64 => ok_void(glu_tess_end_polygon(mut st, a.rcx)) // glu32.dll!gluTessEndPolygon
+        182u64 => ok_void(glu_tess_vertex(mut st, a.rcx, a.rdx, a.r8)) // glu32.dll!gluTessVertex
+        183u64 => .Some(ret_hr(gc_dll_can_unload_now(st))) // graphicscapture.dll!DllCanUnloadNow
+        184u64 => .Some(ret_hr(gc_dll_get_activation_factory(mut st, a.rcx, a.rdx))) // graphicscapture.dll!DllGetActivationFactory
+        185u64 => .Some(ret_hr(gc_dll_get_class_object(a.rcx, a.rdx, a.r8))) // graphicscapture.dll!DllGetClassObject
+        186u64 => .Some(ret_void()) // opengl32.dll!glAccum
+        187u64 => .Some(ret_u8(gl_are_textures_resident(st, a.i32_arg(0u64), a.rdx, a.r8))) // opengl32.dll!glAreTexturesResident
+        188u64 => ok_void(gl_array_element(mut st, a.i32_arg(0u64))) // opengl32.dll!glArrayElement
+        189u64 => ok_void(gl_bitmap(mut st, a.f32_arg(4u64), a.f32_arg(5u64))) // opengl32.dll!glBitmap
+        190u64 => ok_void(gl_call_list(mut st, a.u32_arg(0u64))) // opengl32.dll!glCallList
+        191u64 => ok_void(gl_call_lists(mut st, a.i32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glCallLists
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_2(
+    mut st: Gfx2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    match id {
+        192u64 => ok_void(gl_clear_accum(mut st, a.f32_arg(0u64), a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64))) // opengl32.dll!glClearAccum
+        193u64 => ok_void(gl_clear_index(mut st, a.f32_arg(0u64))) // opengl32.dll!glClearIndex
+        194u64 => ok_void(gl_clip_plane(mut st, a.u32_arg(0u64), a.rdx)) // opengl32.dll!glClipPlane
+        195u64 => ok_void(gl_color_scalar_norm(mut st, a, 3u64, 4u32)) // opengl32.dll!glColor3b
+        196u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 4u32)) // opengl32.dll!glColor3bv
+        197u64 => ok_void(gl_color_scalar_norm(mut st, a, 3u64, 3u32)) // opengl32.dll!glColor3d
+        198u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 3u32)) // opengl32.dll!glColor3dv
+        199u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 2u32)) // opengl32.dll!glColor3fv
+        200u64 => ok_void(gl_color_scalar_norm(mut st, a, 3u64, 1u32)) // opengl32.dll!glColor3i
+        201u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 1u32)) // opengl32.dll!glColor3iv
+        202u64 => ok_void(gl_color_scalar_norm(mut st, a, 3u64, 0u32)) // opengl32.dll!glColor3s
+        203u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 0u32)) // opengl32.dll!glColor3sv
+        204u64 => ok_void(gl_color_scalar_norm(mut st, a, 3u64, 5u32)) // opengl32.dll!glColor3ub
+        205u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 5u32)) // opengl32.dll!glColor3ubv
+        206u64 => ok_void(gl_color_scalar_norm(mut st, a, 3u64, 7u32)) // opengl32.dll!glColor3ui
+        207u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 7u32)) // opengl32.dll!glColor3uiv
+        208u64 => ok_void(gl_color_scalar_norm(mut st, a, 3u64, 6u32)) // opengl32.dll!glColor3us
+        209u64 => ok_void(gl_color_v(mut st, a.rcx, 3u64, 6u32)) // opengl32.dll!glColor3usv
+        210u64 => ok_void(gl_color_scalar_norm(mut st, a, 4u64, 4u32)) // opengl32.dll!glColor4b
+        211u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 4u32)) // opengl32.dll!glColor4bv
+        212u64 => ok_void(gl_color_scalar_norm(mut st, a, 4u64, 3u32)) // opengl32.dll!glColor4d
+        213u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 3u32)) // opengl32.dll!glColor4dv
+        214u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 2u32)) // opengl32.dll!glColor4fv
+        215u64 => ok_void(gl_color_scalar_norm(mut st, a, 4u64, 1u32)) // opengl32.dll!glColor4i
+        216u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 1u32)) // opengl32.dll!glColor4iv
+        217u64 => ok_void(gl_color_scalar_norm(mut st, a, 4u64, 0u32)) // opengl32.dll!glColor4s
+        218u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 0u32)) // opengl32.dll!glColor4sv
+        219u64 => ok_void(gl_color_scalar_norm(mut st, a, 4u64, 5u32)) // opengl32.dll!glColor4ub
+        220u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 5u32)) // opengl32.dll!glColor4ubv
+        221u64 => ok_void(gl_color_scalar_norm(mut st, a, 4u64, 7u32)) // opengl32.dll!glColor4ui
+        222u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 7u32)) // opengl32.dll!glColor4uiv
+        223u64 => ok_void(gl_color_scalar_norm(mut st, a, 4u64, 6u32)) // opengl32.dll!glColor4us
+        224u64 => ok_void(gl_color_v(mut st, a.rcx, 4u64, 6u32)) // opengl32.dll!glColor4usv
+        225u64 => .Some(ret_void()) // opengl32.dll!glColorMaterial
+        226u64 => ok_void(gl_set_array_pointer(mut st, 2u32, a.i32_arg(0u64), a.u32_arg(1u64), a.i32_arg(2u64), a.r9)) // opengl32.dll!glColorPointer
+        227u64 => ok_void(gl_copy_tex_sub_image_noop()) // opengl32.dll!glCopyPixels
+        228u64 => ok_void(gl_copy_tex_image_1d(mut st, a.u32_arg(0u64), a.i32_arg(1u64), a.u32_arg(2u64), a.i32_arg(5u64), a.i32_arg(6u64))) // opengl32.dll!glCopyTexImage1D
+        229u64 => ok_void(gl_copy_tex_image_2d(a.u32_arg(0u64), a.i32_arg(1u64), a.u32_arg(2u64), a.i32_arg(5u64), a.i32_arg(6u64), a.i32_arg(7u64))) // opengl32.dll!glCopyTexImage2D
+        230u64 => ok_void(gl_copy_tex_sub_image_noop()) // opengl32.dll!glCopyTexSubImage1D
+        231u64 => ok_void(gl_copy_tex_sub_image_noop()) // opengl32.dll!glCopyTexSubImage2D
+        232u64 => .Some(ret_i32(0i32)) // opengl32.dll!glDebugEntry
+        233u64 => ok_void(gl_delete_lists(mut st, a.u32_arg(0u64), a.i32_arg(1u64))) // opengl32.dll!glDeleteLists
+        234u64 => ok_void(gl_set_client_state_op(mut st, a.u32_arg(0u64), false)) // opengl32.dll!glDisableClientState
+        235u64 => ok_void(gl_copy_tex_sub_image_noop()) // opengl32.dll!glDrawPixels
+        236u64 => ok_void(gl_edge_flag(mut st, a.u8_arg(0u64))) // opengl32.dll!glEdgeFlag
+        237u64 => ok_void(gl_set_array_pointer(mut st, 5u32, 1i32, GL_UNSIGNED_BYTE, a.i32_arg(0u64), a.rdx)) // opengl32.dll!glEdgeFlagPointer
+        238u64 => ok_void(gl_edge_flag_v(mut st, a.rcx)) // opengl32.dll!glEdgeFlagv
+        239u64 => ok_void(gl_set_client_state_op(mut st, a.u32_arg(0u64), true)) // opengl32.dll!glEnableClientState
+        240u64 => ok_void(gl_end_list(mut st)) // opengl32.dll!glEndList
+        241u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord1d
+        242u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord1dv
+        243u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord1f
+        244u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord1fv
+        245u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord2d
+        246u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord2dv
+        247u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord2f
+        248u64 => .Some(ret_void()) // opengl32.dll!glEvalCoord2fv
+        249u64 => .Some(ret_void()) // opengl32.dll!glEvalMesh1
+        250u64 => .Some(ret_void()) // opengl32.dll!glEvalMesh2
+        251u64 => .Some(ret_void()) // opengl32.dll!glEvalPoint1
+        252u64 => .Some(ret_void()) // opengl32.dll!glEvalPoint2
+        253u64 => ok_void(gl_feedback_buffer(mut st, a.i32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glFeedbackBuffer
+        254u64 => ok_void(gl_fog_set(mut st, a.u32_arg(0u64), a.f32_arg(1u64))) // opengl32.dll!glFogf
+        255u64 => ok_void(if guest_rd_f32(a.rdx) is .Some(v) { gl_fog_set(mut st, a.u32_arg(0u64), v) }) // opengl32.dll!glFogfv
+        256u64 => ok_void(gl_fog_set(mut st, a.u32_arg(0u64), a.i32_arg(1u64).to_f32())) // opengl32.dll!glFogi
+        257u64 => ok_void(if guest_rd_i32(a.rdx) is .Some(v) { gl_fog_set(mut st, a.u32_arg(0u64), v.to_f32()) }) // opengl32.dll!glFogiv
+        258u64 => .Some(ret_u32(gl_gen_lists(mut st, a.i32_arg(0u64)))) // opengl32.dll!glGenLists
+        259u64 => ok_void(gl_get_clip_plane(st, a.u32_arg(0u64), a.rdx)) // opengl32.dll!glGetClipPlane
+        260u64 => ok_void(gl_get_doublev(st, a.u32_arg(0u64), a.rdx)) // opengl32.dll!glGetDoublev
+        261u64 => ok_void(gl_write_opt_f32(a.r8, gl_light_get_f(st, a.u32_arg(0u64), a.u32_arg(1u64)))) // opengl32.dll!glGetLightfv
+        262u64 => ok_void(gl_write_opt_i32_round(a.r8, gl_light_get_f(st, a.u32_arg(0u64), a.u32_arg(1u64)))) // opengl32.dll!glGetLightiv
+        263u64 => .Some(ret_void()) // opengl32.dll!glGetMapdv
+        264u64 => .Some(ret_void()) // opengl32.dll!glGetMapfv
+        265u64 => .Some(ret_void()) // opengl32.dll!glGetMapiv
+        266u64 => ok_void(gl_write_opt_f32(a.r8, gl_material_get_f(st, a.u32_arg(0u64), a.u32_arg(1u64)))) // opengl32.dll!glGetMaterialfv
+        267u64 => ok_void(gl_write_opt_i32_round(a.r8, gl_material_get_f(st, a.u32_arg(0u64), a.u32_arg(1u64)))) // opengl32.dll!glGetMaterialiv
+        268u64 => ok_void(if a.rdx != 0u64 { let _ = guest_wr_f32(a.rdx, 0.0f32) }) // opengl32.dll!glGetPixelMapfv
+        269u64 => ok_void(if a.rdx != 0u64 { let _ = guest_wr_u32(a.rdx, 0u32) }) // opengl32.dll!glGetPixelMapuiv
+        270u64 => ok_void(if a.rdx != 0u64 { let _ = guest_wr_u16(a.rdx, 0u16) }) // opengl32.dll!glGetPixelMapusv
+        271u64 => ok_void(gl_get_pointerv(st, a.u32_arg(0u64), a.rdx)) // opengl32.dll!glGetPointerv
+        272u64 => ok_void(gl_get_polygon_stipple(a.rcx)) // opengl32.dll!glGetPolygonStipple
+        273u64 => ok_void(gl_get_tex_env_fv(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glGetTexEnvfv
+        274u64 => ok_void(gl_get_tex_env_iv(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glGetTexEnviv
+        275u64 => ok_void(gl_get_tex_gen_dv(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glGetTexGendv
+        276u64 => ok_void(gl_get_tex_gen_fv(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glGetTexGenfv
+        277u64 => ok_void(gl_get_tex_gen_iv(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glGetTexGeniv
+        278u64 => ok_void(gl_get_tex_image(st, a.u32_arg(0u64), a.i32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64))) // opengl32.dll!glGetTexImage
+        279u64 => ok_void(gl_get_tex_level_parameter_fv(st, a.u32_arg(0u64), a.i32_arg(1u64), a.u32_arg(2u64), a.r9)) // opengl32.dll!glGetTexLevelParameterfv
+        280u64 => ok_void(gl_get_tex_parameter_fv(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glGetTexParameterfv
+        281u64 => ok_void(gl_get_tex_parameter_iv(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glGetTexParameteriv
+        282u64 => ok_void(gl_hint(mut st, a.u32_arg(0u64), a.u32_arg(1u64))) // opengl32.dll!glHint
+        283u64 => .Some(ret_void()) // opengl32.dll!glIndexMask
+        284u64 => ok_void(gl_set_array_pointer(mut st, 4u32, 1i32, a.u32_arg(0u64), a.i32_arg(1u64), a.r8)) // opengl32.dll!glIndexPointer
+        285u64 => ok_void(gl_set_index(mut st, a.f64_arg(0u64))) // opengl32.dll!glIndexd
+        286u64 => ok_void(if guest_rd_f64(a.rcx) is .Some(v) { gl_set_index(mut st, v) }) // opengl32.dll!glIndexdv
+        287u64 => ok_void(gl_set_index(mut st, a.f32_arg(0u64).to_f64())) // opengl32.dll!glIndexf
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_3(
+    mut st: Gfx2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    match id {
+        288u64 => ok_void(if guest_rd_f32(a.rcx) is .Some(v) { gl_set_index(mut st, v.to_f64()) }) // opengl32.dll!glIndexfv
+        289u64 => ok_void(gl_set_index(mut st, a.i32_arg(0u64).to_f64())) // opengl32.dll!glIndexi
+        290u64 => ok_void(if guest_rd_i32(a.rcx) is .Some(v) { gl_set_index(mut st, v.to_f64()) }) // opengl32.dll!glIndexiv
+        291u64 => ok_void(gl_set_index(mut st, a.i16_arg(0u64).to_f64())) // opengl32.dll!glIndexs
+        292u64 => ok_void(if guest_rd_i16(a.rcx) is .Some(v) { gl_set_index(mut st, v.to_f64()) }) // opengl32.dll!glIndexsv
+        293u64 => ok_void(gl_set_index(mut st, a.u8_arg(0u64).to_f64())) // opengl32.dll!glIndexub
+        294u64 => ok_void(if guest_rd_u8(a.rcx) is .Some(v) { gl_set_index(mut st, v.to_f64()) }) // opengl32.dll!glIndexubv
+        295u64 => ok_void(gl_init_names(mut st)) // opengl32.dll!glInitNames
+        296u64 => ok_void(gl_interleaved_arrays()) // opengl32.dll!glInterleavedArrays
+        297u64 => .Some(ret_u8(gl_is_list(st, a.u32_arg(0u64)))) // opengl32.dll!glIsList
+        298u64 => ok_void(gl_light_model_set(mut st, a.u32_arg(0u64), a.f32_arg(1u64))) // opengl32.dll!glLightModelf
+        299u64 => ok_void(if guest_rd_f32(a.rdx) is .Some(v) { gl_light_model_set(mut st, a.u32_arg(0u64), v) }) // opengl32.dll!glLightModelfv
+        300u64 => ok_void(gl_light_model_set(mut st, a.u32_arg(0u64), a.i32_arg(1u64).to_f32())) // opengl32.dll!glLightModeli
+        301u64 => ok_void(if guest_rd_i32(a.rdx) is .Some(v) { gl_light_model_set(mut st, a.u32_arg(0u64), v.to_f32()) }) // opengl32.dll!glLightModeliv
+        302u64 => ok_void(gl_light_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.f32_arg(2u64))) // opengl32.dll!glLightf
+        303u64 => ok_void(if guest_rd_f32(a.r8) is .Some(v) { gl_light_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v) }) // opengl32.dll!glLightfv
+        304u64 => ok_void(gl_light_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.i32_arg(2u64).to_f32())) // opengl32.dll!glLighti
+        305u64 => ok_void(if guest_rd_i32(a.r8) is .Some(v) { gl_light_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v.to_f32()) }) // opengl32.dll!glLightiv
+        306u64 => ok_void(gl_line_stipple(mut st, a.i32_arg(0u64), a.u16_arg(1u64))) // opengl32.dll!glLineStipple
+        307u64 => ok_void(gl_list_base(mut st, a.u32_arg(0u64))) // opengl32.dll!glListBase
+        308u64 => ok_void(gl_load_name(mut st, a.u32_arg(0u64))) // opengl32.dll!glLoadName
+        309u64 => ok_void(gl_logic_op(mut st, a.u32_arg(0u64))) // opengl32.dll!glLogicOp
+        310u64 => .Some(ret_void()) // opengl32.dll!glMap1d
+        311u64 => .Some(ret_void()) // opengl32.dll!glMap1f
+        312u64 => .Some(ret_void()) // opengl32.dll!glMap2d
+        313u64 => .Some(ret_void()) // opengl32.dll!glMap2f
+        314u64 => .Some(ret_void()) // opengl32.dll!glMapGrid1d
+        315u64 => .Some(ret_void()) // opengl32.dll!glMapGrid1f
+        316u64 => .Some(ret_void()) // opengl32.dll!glMapGrid2d
+        317u64 => .Some(ret_void()) // opengl32.dll!glMapGrid2f
+        318u64 => ok_void(gl_material_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.f32_arg(2u64))) // opengl32.dll!glMaterialf
+        319u64 => ok_void(if guest_rd_f32(a.r8) is .Some(v) { gl_material_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v) }) // opengl32.dll!glMaterialfv
+        320u64 => ok_void(gl_material_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.i32_arg(2u64).to_f32())) // opengl32.dll!glMateriali
+        321u64 => ok_void(if guest_rd_i32(a.r8) is .Some(v) { gl_material_set(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v.to_f32()) }) // opengl32.dll!glMaterialiv
+        322u64 => ok_void(gl_new_list(mut st, a.u32_arg(0u64), a.u32_arg(1u64))) // opengl32.dll!glNewList
+        323u64 => ok_void(gl_normal_scalar_norm(mut st, a, 4u32)) // opengl32.dll!glNormal3b
+        324u64 => ok_void(gl_normal_v(mut st, a.rcx, 4u32)) // opengl32.dll!glNormal3bv
+        325u64 => ok_void(gl_normal_scalar_norm(mut st, a, 3u32)) // opengl32.dll!glNormal3d
+        326u64 => ok_void(gl_normal_v(mut st, a.rcx, 3u32)) // opengl32.dll!glNormal3dv
+        327u64 => ok_void(gl_normal_v(mut st, a.rcx, 2u32)) // opengl32.dll!glNormal3fv
+        328u64 => ok_void(gl_normal_scalar_norm(mut st, a, 1u32)) // opengl32.dll!glNormal3i
+        329u64 => ok_void(gl_normal_v(mut st, a.rcx, 1u32)) // opengl32.dll!glNormal3iv
+        330u64 => ok_void(gl_normal_scalar_norm(mut st, a, 0u32)) // opengl32.dll!glNormal3s
+        331u64 => ok_void(gl_normal_v(mut st, a.rcx, 0u32)) // opengl32.dll!glNormal3sv
+        332u64 => ok_void(gl_set_array_pointer(mut st, 1u32, 3i32, a.u32_arg(0u64), a.i32_arg(1u64), a.r8)) // opengl32.dll!glNormalPointer
+        333u64 => .Some(ret_void()) // opengl32.dll!glPassThrough
+        334u64 => .Some(ret_void()) // opengl32.dll!glPixelMapfv
+        335u64 => .Some(ret_void()) // opengl32.dll!glPixelMapuiv
+        336u64 => .Some(ret_void()) // opengl32.dll!glPixelMapusv
+        337u64 => ok_void(gl_pixel_storef(mut st, a.u32_arg(0u64), a.f32_arg(1u64))) // opengl32.dll!glPixelStoref
+        338u64 => ok_void(gl_pixel_transferf(mut st, a.u32_arg(0u64), a.f32_arg(1u64))) // opengl32.dll!glPixelTransferf
+        339u64 => ok_void(gl_pixel_transferf(mut st, a.u32_arg(0u64), a.i32_arg(1u64).to_f32())) // opengl32.dll!glPixelTransferi
+        340u64 => ok_void(gl_pixel_zoom(mut st, a.f32_arg(0u64), a.f32_arg(1u64))) // opengl32.dll!glPixelZoom
+        341u64 => .Some(ret_void()) // opengl32.dll!glPolygonStipple
+        342u64 => ok_void(gl_pop_attrib(mut st)) // opengl32.dll!glPopAttrib
+        343u64 => ok_void(gl_pop_client_attrib(mut st)) // opengl32.dll!glPopClientAttrib
+        344u64 => ok_void(gl_pop_name(mut st)) // opengl32.dll!glPopName
+        345u64 => ok_void(gl_prioritize_textures(mut st, a.i32_arg(0u64), a.rdx, a.r8)) // opengl32.dll!glPrioritizeTextures
+        346u64 => ok_void(gl_push_attrib(mut st, a.u32_arg(0u64))) // opengl32.dll!glPushAttrib
+        347u64 => ok_void(gl_push_client_attrib(mut st, a.u32_arg(0u64))) // opengl32.dll!glPushClientAttrib
+        348u64 => ok_void(gl_push_name(mut st, a.u32_arg(0u64))) // opengl32.dll!glPushName
+        349u64 => ok_void(gl_raster_pos_scalar(mut st, a, 2u64, 3u32)) // opengl32.dll!glRasterPos2d
+        350u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 2u64, 3u32)) // opengl32.dll!glRasterPos2dv
+        351u64 => ok_void(gl_raster_pos_scalar(mut st, a, 2u64, 2u32)) // opengl32.dll!glRasterPos2f
+        352u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 2u64, 2u32)) // opengl32.dll!glRasterPos2fv
+        353u64 => ok_void(gl_raster_pos_scalar(mut st, a, 2u64, 1u32)) // opengl32.dll!glRasterPos2i
+        354u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 2u64, 1u32)) // opengl32.dll!glRasterPos2iv
+        355u64 => ok_void(gl_raster_pos_scalar(mut st, a, 2u64, 0u32)) // opengl32.dll!glRasterPos2s
+        356u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 2u64, 0u32)) // opengl32.dll!glRasterPos2sv
+        357u64 => ok_void(gl_raster_pos_scalar(mut st, a, 3u64, 3u32)) // opengl32.dll!glRasterPos3d
+        358u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 3u64, 3u32)) // opengl32.dll!glRasterPos3dv
+        359u64 => ok_void(gl_raster_pos_scalar(mut st, a, 3u64, 2u32)) // opengl32.dll!glRasterPos3f
+        360u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 3u64, 2u32)) // opengl32.dll!glRasterPos3fv
+        361u64 => ok_void(gl_raster_pos_scalar(mut st, a, 3u64, 1u32)) // opengl32.dll!glRasterPos3i
+        362u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 3u64, 1u32)) // opengl32.dll!glRasterPos3iv
+        363u64 => ok_void(gl_raster_pos_scalar(mut st, a, 3u64, 0u32)) // opengl32.dll!glRasterPos3s
+        364u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 3u64, 0u32)) // opengl32.dll!glRasterPos3sv
+        365u64 => ok_void(gl_raster_pos_scalar(mut st, a, 4u64, 3u32)) // opengl32.dll!glRasterPos4d
+        366u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 4u64, 3u32)) // opengl32.dll!glRasterPos4dv
+        367u64 => ok_void(gl_raster_pos_scalar(mut st, a, 4u64, 2u32)) // opengl32.dll!glRasterPos4f
+        368u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 4u64, 2u32)) // opengl32.dll!glRasterPos4fv
+        369u64 => ok_void(gl_raster_pos_scalar(mut st, a, 4u64, 1u32)) // opengl32.dll!glRasterPos4i
+        370u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 4u64, 1u32)) // opengl32.dll!glRasterPos4iv
+        371u64 => ok_void(gl_raster_pos_scalar(mut st, a, 4u64, 0u32)) // opengl32.dll!glRasterPos4s
+        372u64 => ok_void(gl_raster_pos_v(mut st, a.rcx, 4u64, 0u32)) // opengl32.dll!glRasterPos4sv
+        373u64 => ok_void(gl_draw_rect(mut st, a.f64_arg(0u64), a.f64_arg(1u64), a.f64_arg(2u64), a.f64_arg(3u64))) // opengl32.dll!glRectd
+        374u64 => ok_void(gl_rect_v(mut st, a.rcx, a.rdx, 3u32)) // opengl32.dll!glRectdv
+        375u64 => ok_void(gl_draw_rect(mut st, a.f32_arg(0u64).to_f64(), a.f32_arg(1u64).to_f64(), a.f32_arg(2u64).to_f64(), a.f32_arg(3u64).to_f64())) // opengl32.dll!glRectf
+        376u64 => ok_void(gl_rect_v(mut st, a.rcx, a.rdx, 2u32)) // opengl32.dll!glRectfv
+        377u64 => ok_void(gl_draw_rect(mut st, a.i32_arg(0u64).to_f64(), a.i32_arg(1u64).to_f64(), a.i32_arg(2u64).to_f64(), a.i32_arg(3u64).to_f64())) // opengl32.dll!glRecti
+        378u64 => ok_void(gl_rect_v(mut st, a.rcx, a.rdx, 1u32)) // opengl32.dll!glRectiv
+        379u64 => ok_void(gl_draw_rect(mut st, a.i16_arg(0u64).to_f64(), a.i16_arg(1u64).to_f64(), a.i16_arg(2u64).to_f64(), a.i16_arg(3u64).to_f64())) // opengl32.dll!glRects
+        380u64 => ok_void(gl_rect_v(mut st, a.rcx, a.rdx, 0u32)) // opengl32.dll!glRectsv
+        381u64 => .Some(ret_i32(gl_render_mode(mut st, a.u32_arg(0u64)))) // opengl32.dll!glRenderMode
+        382u64 => ok_void(gl_select_buffer(mut st, a.i32_arg(0u64), a.rdx)) // opengl32.dll!glSelectBuffer
+        383u64 => ok_void(gl_texcoord_scalar(mut st, a, 1u64, 3u32)) // opengl32.dll!glTexCoord1d
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_4(
+    mut st: Gfx2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    match id {
+        384u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 1u64, 3u32)) // opengl32.dll!glTexCoord1dv
+        385u64 => ok_void(gl_texcoord_scalar(mut st, a, 1u64, 2u32)) // opengl32.dll!glTexCoord1f
+        386u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 1u64, 2u32)) // opengl32.dll!glTexCoord1fv
+        387u64 => ok_void(gl_texcoord_scalar(mut st, a, 1u64, 1u32)) // opengl32.dll!glTexCoord1i
+        388u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 1u64, 1u32)) // opengl32.dll!glTexCoord1iv
+        389u64 => ok_void(gl_texcoord_scalar(mut st, a, 1u64, 0u32)) // opengl32.dll!glTexCoord1s
+        390u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 1u64, 0u32)) // opengl32.dll!glTexCoord1sv
+        391u64 => ok_void(gl_texcoord_scalar(mut st, a, 2u64, 3u32)) // opengl32.dll!glTexCoord2d
+        392u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 2u64, 3u32)) // opengl32.dll!glTexCoord2dv
+        393u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 2u64, 2u32)) // opengl32.dll!glTexCoord2fv
+        394u64 => ok_void(gl_texcoord_scalar(mut st, a, 2u64, 1u32)) // opengl32.dll!glTexCoord2i
+        395u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 2u64, 1u32)) // opengl32.dll!glTexCoord2iv
+        396u64 => ok_void(gl_texcoord_scalar(mut st, a, 2u64, 0u32)) // opengl32.dll!glTexCoord2s
+        397u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 2u64, 0u32)) // opengl32.dll!glTexCoord2sv
+        398u64 => ok_void(gl_texcoord_scalar(mut st, a, 3u64, 3u32)) // opengl32.dll!glTexCoord3d
+        399u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 3u64, 3u32)) // opengl32.dll!glTexCoord3dv
+        400u64 => ok_void(gl_texcoord_scalar(mut st, a, 3u64, 2u32)) // opengl32.dll!glTexCoord3f
+        401u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 3u64, 2u32)) // opengl32.dll!glTexCoord3fv
+        402u64 => ok_void(gl_texcoord_scalar(mut st, a, 3u64, 1u32)) // opengl32.dll!glTexCoord3i
+        403u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 3u64, 1u32)) // opengl32.dll!glTexCoord3iv
+        404u64 => ok_void(gl_texcoord_scalar(mut st, a, 3u64, 0u32)) // opengl32.dll!glTexCoord3s
+        405u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 3u64, 0u32)) // opengl32.dll!glTexCoord3sv
+        406u64 => ok_void(gl_texcoord_scalar(mut st, a, 4u64, 3u32)) // opengl32.dll!glTexCoord4d
+        407u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 4u64, 3u32)) // opengl32.dll!glTexCoord4dv
+        408u64 => ok_void(gl_texcoord_scalar(mut st, a, 4u64, 2u32)) // opengl32.dll!glTexCoord4f
+        409u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 4u64, 2u32)) // opengl32.dll!glTexCoord4fv
+        410u64 => ok_void(gl_texcoord_scalar(mut st, a, 4u64, 1u32)) // opengl32.dll!glTexCoord4i
+        411u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 4u64, 1u32)) // opengl32.dll!glTexCoord4iv
+        412u64 => ok_void(gl_texcoord_scalar(mut st, a, 4u64, 0u32)) // opengl32.dll!glTexCoord4s
+        413u64 => ok_void(gl_texcoord_v(mut st, a.rcx, 4u64, 0u32)) // opengl32.dll!glTexCoord4sv
+        414u64 => ok_void(gl_set_array_pointer(mut st, 3u32, a.i32_arg(0u64), a.u32_arg(1u64), a.i32_arg(2u64), a.r9)) // opengl32.dll!glTexCoordPointer
+        415u64 => ok_void(gl_tex_env_f(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.f32_arg(2u64))) // opengl32.dll!glTexEnvf
+        416u64 => ok_void(if guest_rd_f32(a.r8) is .Some(v) { gl_tex_env_f(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v) }) // opengl32.dll!glTexEnvfv
+        417u64 => ok_void(gl_tex_env_i(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.i32_arg(2u64))) // opengl32.dll!glTexEnvi
+        418u64 => ok_void(if guest_rd_i32(a.r8) is .Some(v) { gl_tex_env_i(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v) }) // opengl32.dll!glTexEnviv
+        419u64 => ok_void(gl_tex_gen_d(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.f64_arg(2u64))) // opengl32.dll!glTexGend
+        420u64 => ok_void(if guest_rd_f64(a.r8) is .Some(v) { gl_tex_gen_d(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v) }) // opengl32.dll!glTexGendv
+        421u64 => ok_void(gl_tex_gen_d(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.f32_arg(2u64).to_f64())) // opengl32.dll!glTexGenf
+        422u64 => ok_void(if guest_rd_f32(a.r8) is .Some(v) { gl_tex_gen_d(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v.to_f64()) }) // opengl32.dll!glTexGenfv
+        423u64 => ok_void(gl_tex_gen_i(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.i32_arg(2u64))) // opengl32.dll!glTexGeni
+        424u64 => ok_void(if guest_rd_i32(a.r8) is .Some(v) { gl_tex_gen_i(mut st, a.u32_arg(0u64), a.u32_arg(1u64), v) }) // opengl32.dll!glTexGeniv
+        425u64 => ok_void(gl_tex_image_1d(mut st, a.u32_arg(0u64), a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64), a.u32_arg(5u64), a.u32_arg(6u64), a.arg(7u64))) // opengl32.dll!glTexImage1D
+        426u64 => ok_void(gl_tex_parameter_fv(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glTexParameterfv
+        427u64 => ok_void(gl_tex_parameter_iv(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8)) // opengl32.dll!glTexParameteriv
+        428u64 => ok_void(gl_tex_sub_image_1d(mut st, a.u32_arg(0u64), a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64), a.u32_arg(4u64), a.u32_arg(5u64), a.arg(6u64))) // opengl32.dll!glTexSubImage1D
+        429u64 => ok_void(gl_vertex_scalar(mut st, a, 2u64, 3u32)) // opengl32.dll!glVertex2d
+        430u64 => ok_void(gl_vertex_v(mut st, a.rcx, 2u64, 3u32)) // opengl32.dll!glVertex2dv
+        431u64 => ok_void(gl_vertex_v(mut st, a.rcx, 2u64, 2u32)) // opengl32.dll!glVertex2fv
+        432u64 => ok_void(gl_vertex_scalar(mut st, a, 2u64, 1u32)) // opengl32.dll!glVertex2i
+        433u64 => ok_void(gl_vertex_v(mut st, a.rcx, 2u64, 1u32)) // opengl32.dll!glVertex2iv
+        434u64 => ok_void(gl_vertex_scalar(mut st, a, 2u64, 0u32)) // opengl32.dll!glVertex2s
+        435u64 => ok_void(gl_vertex_v(mut st, a.rcx, 2u64, 0u32)) // opengl32.dll!glVertex2sv
+        436u64 => ok_void(gl_vertex_scalar(mut st, a, 3u64, 3u32)) // opengl32.dll!glVertex3d
+        437u64 => ok_void(gl_vertex_v(mut st, a.rcx, 3u64, 3u32)) // opengl32.dll!glVertex3dv
+        438u64 => ok_void(gl_vertex_v(mut st, a.rcx, 3u64, 2u32)) // opengl32.dll!glVertex3fv
+        439u64 => ok_void(gl_vertex_scalar(mut st, a, 3u64, 1u32)) // opengl32.dll!glVertex3i
+        440u64 => ok_void(gl_vertex_v(mut st, a.rcx, 3u64, 1u32)) // opengl32.dll!glVertex3iv
+        441u64 => ok_void(gl_vertex_scalar(mut st, a, 3u64, 0u32)) // opengl32.dll!glVertex3s
+        442u64 => ok_void(gl_vertex_v(mut st, a.rcx, 3u64, 0u32)) // opengl32.dll!glVertex3sv
+        443u64 => ok_void(gl_vertex_scalar(mut st, a, 4u64, 3u32)) // opengl32.dll!glVertex4d
+        444u64 => ok_void(gl_vertex_v(mut st, a.rcx, 4u64, 3u32)) // opengl32.dll!glVertex4dv
+        445u64 => ok_void(gl_vertex_v(mut st, a.rcx, 4u64, 2u32)) // opengl32.dll!glVertex4fv
+        446u64 => ok_void(gl_vertex_scalar(mut st, a, 4u64, 1u32)) // opengl32.dll!glVertex4i
+        447u64 => ok_void(gl_vertex_v(mut st, a.rcx, 4u64, 1u32)) // opengl32.dll!glVertex4iv
+        448u64 => ok_void(gl_vertex_scalar(mut st, a, 4u64, 0u32)) // opengl32.dll!glVertex4s
+        449u64 => ok_void(gl_vertex_v(mut st, a.rcx, 4u64, 0u32)) // opengl32.dll!glVertex4sv
+        450u64 => ok_void(gl_set_array_pointer(mut st, 0u32, a.i32_arg(0u64), a.u32_arg(1u64), a.i32_arg(2u64), a.r9)) // opengl32.dll!glVertexPointer
+        451u64 => .Some(ret_u64(wgl_get_default_proc_address(a.rcx))) // opengl32.dll!wglGetDefaultProcAddress
+        452u64 => .Some(ret_i32(wgl_layer_palette_entries(a.rcx))) // opengl32.dll!wglGetLayerPaletteEntries
+        453u64 => .Some(ret_i32(wgl_realize_layer_palette(a.rcx))) // opengl32.dll!wglRealizeLayerPalette
+        454u64 => .Some(ret_i32(wgl_layer_palette_entries(a.rcx))) // opengl32.dll!wglSetLayerPaletteEntries
+        455u64 => .Some(ret_i32(wgl_use_font_bitmaps(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64)))) // opengl32.dll!wglUseFontBitmapsA
+        456u64 => .Some(ret_i32(wgl_use_font_bitmaps(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64)))) // opengl32.dll!wglUseFontBitmapsW
+        457u64 => .Some(ret_i32(wgl_use_font_outlines(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(7u64)))) // opengl32.dll!wglUseFontOutlinesA
+        458u64 => .Some(ret_i32(wgl_use_font_outlines(mut st, a.rcx, a.u32_arg(2u64), a.u32_arg(3u64), a.arg(7u64)))) // opengl32.dll!wglUseFontOutlinesW
+        459u64 => ok_void(vga_drv_disable_driver()) // vga.dll!DrvDisableDriver
+        460u64 => .Some(ret_i32(vga_drv_enable_driver(a.u32_arg(0u64), a.u32_arg(1u64), a.r8))) // vga.dll!DrvEnableDriver
+        461u64 => .Some(ret_i32(vga_drv_query_driver_info(a.u32_arg(0u64), a.rdx, a.u32_arg(2u64), a.r9))) // vga.dll!DrvQueryDriverInfo
+        462u64 => .Some(ret_i32(wing_bit_blt(a.rcx, a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64), a.arg(5u64), a.i32_arg(6u64), a.i32_arg(7u64)))) // wing32.dll!WinGBitBlt
+        463u64 => .Some(ret_u64(wing_create_bitmap(mut st, a.rcx, a.rdx, a.r8))) // wing32.dll!WinGCreateBitmap
+        464u64 => .Some(ret_u64(wing_create_dc(mut st))) // wing32.dll!WinGCreateDC
+        465u64 => .Some(ret_u64(wing_create_halftone_brush(a.rcx, a.u32_arg(1u64), a.i32_arg(2u64)))) // wing32.dll!WinGCreateHalftoneBrush
+        466u64 => .Some(ret_u64(wing_create_halftone_palette())) // wing32.dll!WinGCreateHalftonePalette
+        467u64 => .Some(ret_u32(wing_get_dib_color_table(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9))) // wing32.dll!WinGGetDIBColorTable
+        468u64 => .Some(ret_u64(wing_get_dib_pointer(a.rcx, a.rdx))) // wing32.dll!WinGGetDIBPointer
+        469u64 => .Some(ret_i32(wing_recommend_dib_format(a.rcx))) // wing32.dll!WinGRecommendDIBFormat
+        470u64 => .Some(ret_u32(wing_set_dib_color_table(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9))) // wing32.dll!WinGSetDIBColorTable
+        471u64 => .Some(ret_i32(wing_stretch_blt(a.rcx, a.i32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64), a.arg(5u64), a.i32_arg(6u64), a.i32_arg(7u64), a.i32_arg(8u64), a.i32_arg(9u64)))) // wing32.dll!WinGStretchBlt
+        _ => .None
+    }
+}
+
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with active `Gfx2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Gfx2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if st.destroyed { return .None }
+    if id < 96u64 { return dispatch_band_0(mut st, id, a) }
+    if id < 192u64 { return dispatch_band_1(mut st, id, a) }
+    if id < 288u64 { return dispatch_band_2(mut st, id, a) }
+    if id < 384u64 { return dispatch_band_3(mut st, id, a) }
+    if id < EXPORT_COUNT { return dispatch_band_4(mut st, id, a) }
+    .None
+}
+
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) using `Gfx2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Gfx2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch an export or COM vtable VA relative to `(base, stride)` with active `Gfx2Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Gfx2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_vtable_slot(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch an export or COM vtable VA relative to `(base, stride)` using `Gfx2Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Gfx2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band export or COM vtable VA with active `Gfx2Host`.
+pub fn dispatch_va_with_host(
+    mut st: Gfx2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band export or COM vtable VA using `Gfx2Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Gfx2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx2Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Dispatch an exact `(dll, name)` (lowercase DLL key) with active `Gfx2Host`.
+pub fn dispatch_by_name_with_host(
+    mut st: Gfx2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an exact `(dll, name)` (lowercase DLL key) using `Gfx2Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Gfx2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx2Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` with active `Gfx2Host`,
+/// writing `XMM0` when `returns_xmm0` is true and `RAX` otherwise.
+/// Returns `false` without modifying `ctx` on miss or destroyed state.
+pub fn dispatch_context_with_host(
+    mut st: Gfx2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using `Gfx2Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: Gfx2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx2Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

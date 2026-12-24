@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/opengl32.rs`.
+// Derived from Wine `dlls/opengl32/` (opengl32.spec, opengl_norm.c).
+// Copyright (c) 1999 Lionel Ulmer.
+// Copyright (c) 2005 Raphael Junqueira.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `opengl32.dll`: 1D/2D texture extensions, residency/priority, `glTexEnv*`,
+/// and `glTexGen*` operations disjoint from `win32-opengl32`.
+namespace win32_t3_gfx_2
+
+pub fn gl_are_textures_resident(
+    st: Gfx2State,
+    n: i32,
+    textures_va: u64,
+    residences_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if n < 0i32 {
+        Gfx2Host.gl_set_error(GL_INVALID_VALUE)
+        return GL_FALSE
+    }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return GL_FALSE }
+    if n == 0i32 || textures_va == 0u64 { return GL_TRUE }
+    let cnt = n.cast_unsigned().to_u64()
+    if !guest_span_ok(textures_va, cnt * 4u64) { return GL_FALSE }
+    if residences_va != 0u64 && !guest_span_ok(residences_va, cnt) { return GL_FALSE }
+    let all = true
+    for i in 0u64..cnt {
+        let .Some(tid) = guest_rd_u32(textures_va + i * 4u64) else { return GL_FALSE }
+        let in_1d = match st.gl_shared.get_view(ids.share_group_id) {
+            .Some(sh) => sh.tex1d.contains(tid)
+            .None => false
+        }
+        let res = tid != 0u32 && (in_1d || Gfx2Host.gl_is_texture(tid))
+        if !res { all = false }
+        if residences_va != 0u64 {
+            let _ = guest_wr_u8(residences_va + i, if res { GL_TRUE } else { GL_FALSE })
+        }
+    }
+    if all { GL_TRUE } else { GL_FALSE }
+}
+
+pub fn gl_prioritize_textures(
+    mut st: Gfx2State,
+    n: i32,
+    textures_va: u64,
+    priorities_va: u64,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if n < 0i32 {
+        Gfx2Host.gl_set_error(GL_INVALID_VALUE)
+        return
+    }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if n == 0i32 || textures_va == 0u64 || priorities_va == 0u64 { return }
+    let cnt = n.cast_unsigned().to_u64()
+    if !guest_span_ok(textures_va, cnt * 4u64) || !guest_span_ok(priorities_va, cnt * 4u64) { return }
+    let sh = gl_take_shared(mut st, ids.share_group_id)
+    for i in 0u64..cnt {
+        if guest_rd_u32(textures_va + i * 4u64) is .Some(tid) && guest_rd_f32(priorities_va + i * 4u64) is .Some(p) {
+            if tid != 0u32 {
+                sh.tex_priorities.insert(tid, std.f32.clamp(p, 0.0f32, 1.0f32))
+            }
+        }
+    }
+    gl_put_shared(mut st, ids.share_group_id, move sh)
+}
+
+pub fn gl_tex_image_1d(
+    mut st: Gfx2State,
+    target: u32,
+    level: i32,
+    internal_format: i32,
+    width: i32,
+    border: i32,
+    format: u32,
+    data_type: u32,
+    pixels_va: u64,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if level < 0i32 || width < 0i32 || width > MAX_GL_TEX1D_WIDTH || (border != 0i32 && border != 1i32) {
+        Gfx2Host.gl_set_error(GL_INVALID_VALUE)
+        return
+    }
+    if target == GL_PROXY_TEXTURE_1D { return }
+    if target != GL_TEXTURE_1D {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+        return
+    }
+    let comps = gl_format_components(format)
+    let bpc = gl_type_byte_size(data_type)
+    let .Some(bpp) = checked_mul64(comps, bpc) else {
+        Gfx2Host.gl_set_error(GL_OUT_OF_MEMORY)
+        return
+    }
+    let .Some(total) = checked_mul64(width.cast_unsigned().to_u64(), bpp) else {
+        Gfx2Host.gl_set_error(GL_OUT_OF_MEMORY)
+        return
+    }
+    if total > MAX_GL_TEX1D_BYTES {
+        Gfx2Host.gl_set_error(GL_OUT_OF_MEMORY)
+        return
+    }
+    let buf = if pixels_va != 0u64 && total > 0u64 {
+        match guest_rd_bytes(pixels_va, total) {
+            .Some(b) => move b
+            .None => return
+        }
+    } else {
+        Vec.zeroed_u8(total)
+    }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let tex_id = c.bound_tex_1d
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let sh = gl_take_shared(mut st, ids.share_group_id)
+    let tobj = match sh.tex1d.remove(tex_id) {
+        .Some(t) => move t
+        .None => GlTex1dObj.new()
+    }
+    tobj.levels.insert(level, GlTex1dLevel {
+        width: width
+        border: border
+        internal_format: internal_format
+        format: format
+        data_type: data_type
+        pixels: move buf
+    })
+    sh.tex1d.insert(tex_id, move tobj)
+    gl_put_shared(mut st, ids.share_group_id, move sh)
+}
+
+pub fn gl_tex_sub_image_1d(
+    mut st: Gfx2State,
+    target: u32,
+    level: i32,
+    xoffset: i32,
+    width: i32,
+    format: u32,
+    data_type: u32,
+    pixels_va: u64,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if pixels_va == 0u64 || target != GL_TEXTURE_1D { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if xoffset < 0i32 || width < 0i32 { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let tex_id = c.bound_tex_1d
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let sh = gl_take_shared(mut st, ids.share_group_id)
+    if sh.tex1d.remove(tex_id) is .Some(tobj) {
+        if tobj.levels.remove(level) is .Some(lvl) {
+            let x_end_ok = xoffset <= lvl.width && width <= lvl.width - xoffset
+            if x_end_ok && format == lvl.format && data_type == lvl.data_type {
+                let bpp = gl_format_components(format) * gl_type_byte_size(data_type)
+                let .Some(d_off) = checked_mul64(xoffset.cast_unsigned().to_u64(), bpp) else {
+                    tobj.levels.insert(level, move lvl)
+                    sh.tex1d.insert(tex_id, move tobj)
+                    gl_put_shared(mut st, ids.share_group_id, move sh)
+                    return
+                }
+                let .Some(n) = checked_mul64(width.cast_unsigned().to_u64(), bpp) else {
+                    tobj.levels.insert(level, move lvl)
+                    sh.tex1d.insert(tex_id, move tobj)
+                    gl_put_shared(mut st, ids.share_group_id, move sh)
+                    return
+                }
+                if checked_add64(d_off, n) is .Some(d_end) && d_end <= lvl.pixels.len() {
+                    if guest_rd_bytes(pixels_va, n) is .Some(src) {
+                        for i in 0u64..n { lvl.pixels[d_off + i] = src[i] }
+                    }
+                }
+            }
+            tobj.levels.insert(level, move lvl)
+        }
+        sh.tex1d.insert(tex_id, move tobj)
+    }
+    gl_put_shared(mut st, ids.share_group_id, move sh)
+}
+
+pub fn gl_copy_tex_image_1d(
+    mut st: Gfx2State,
+    target: u32,
+    level: i32,
+    internal_format: u32,
+    width: i32,
+    border: i32,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    gl_tex_image_1d(mut st, target, level, internal_format.cast_signed(), width, border, GL_RGBA, GL_UNSIGNED_BYTE, 0u64)
+}
+
+pub fn gl_copy_tex_image_2d(
+    target: u32,
+    level: i32,
+    internal_format: u32,
+    width: i32,
+    height: i32,
+    border: i32,
+) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    Gfx2Host.gl_tex_image_2d(target, level, internal_format.cast_signed(), width, height, border, GL_RGBA, GL_UNSIGNED_BYTE, 0u64)
+}
+
+pub fn gl_copy_tex_sub_image_noop() needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+    }
+}
+
+priv fn gl_set_tex1d_param(mut st: Gfx2State, ids: GlContextIds, pname: u32, iv: i32, fv: f32) {
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let tex_id = c.bound_tex_1d
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let sh = gl_take_shared(mut st, ids.share_group_id)
+    let tobj = match sh.tex1d.remove(tex_id) {
+        .Some(t) => move t
+        .None => GlTex1dObj.new()
+    }
+    tobj.params_i.insert(pname, iv)
+    tobj.params_f.insert(pname, fv)
+    sh.tex1d.insert(tex_id, move tobj)
+    gl_put_shared(mut st, ids.share_group_id, move sh)
+}
+
+pub fn gl_tex_parameter_iv(mut st: Gfx2State, target: u32, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(val) = guest_rd_i32(params_va) else { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if target == GL_TEXTURE_1D {
+        gl_set_tex1d_param(mut st, ids, pname, val, val.to_f32())
+    } else if target == GL_TEXTURE_2D {
+        let tid = Gfx2Host.gl_bound_texture_2d()
+        let sh = gl_take_shared(mut st, ids.share_group_id)
+        sh.tex2d_params_i.insert(pack_u32_pair(tid, pname), val)
+        sh.tex2d_params_f.insert(pack_u32_pair(tid, pname), val.to_f32())
+        gl_put_shared(mut st, ids.share_group_id, move sh)
+        Gfx2Host.gl_tex_parameteri(target, pname, val)
+    } else {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+    }
+}
+
+pub fn gl_tex_parameter_fv(mut st: Gfx2State, target: u32, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(val) = guest_rd_f32(params_va) else { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let iv = std.f32.to_i32_sat(std.f32.round(val))
+    if target == GL_TEXTURE_1D {
+        gl_set_tex1d_param(mut st, ids, pname, iv, val)
+    } else if target == GL_TEXTURE_2D {
+        let tid = Gfx2Host.gl_bound_texture_2d()
+        let sh = gl_take_shared(mut st, ids.share_group_id)
+        sh.tex2d_params_i.insert(pack_u32_pair(tid, pname), iv)
+        sh.tex2d_params_f.insert(pack_u32_pair(tid, pname), val)
+        gl_put_shared(mut st, ids.share_group_id, move sh)
+        Gfx2Host.gl_tex_parameterf(target, pname, val)
+    } else {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+    }
+}
+
+pub fn gl_get_tex_parameter_iv(st: Gfx2State, target: u32, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if params_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let val: i32 = if target == GL_TEXTURE_1D {
+        let tid = match st.gl_ctxs.get_view(ids.ctx_id) { .Some(c) => c.bound_tex_1d, .None => 0u32 }
+        match st.gl_shared.get_view(ids.share_group_id) {
+            .Some(sh) => match sh.tex1d.get_view(tid) {
+                .Some(t) => t.params_i.lookup(pname) ?? 0i32
+                .None => 0i32
+            }
+            .None => 0i32
+        }
+    } else if target == GL_TEXTURE_2D {
+        match Gfx2Host.gl_get_tex_parameteri(target, pname) {
+            .Some(v) => v
+            .None => {
+                let tid = Gfx2Host.gl_bound_texture_2d()
+                match st.gl_shared.get_view(ids.share_group_id) {
+                    .Some(sh) => sh.tex2d_params_i.lookup(pack_u32_pair(tid, pname)) ?? 0i32
+                    .None => 0i32
+                }
+            }
+        }
+    } else {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+        return
+    }
+    let _ = guest_wr_i32(params_va, val)
+}
+
+pub fn gl_get_tex_parameter_fv(st: Gfx2State, target: u32, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if params_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let val: f32 = if target == GL_TEXTURE_1D {
+        let tid = match st.gl_ctxs.get_view(ids.ctx_id) { .Some(c) => c.bound_tex_1d, .None => 0u32 }
+        match st.gl_shared.get_view(ids.share_group_id) {
+            .Some(sh) => match sh.tex1d.get_view(tid) {
+                .Some(t) => match t.params_f.lookup(pname) {
+                    .Some(fv) => fv
+                    .None => match t.params_i.lookup(pname) { .Some(iv) => iv.to_f32(), .None => 0.0f32 }
+                }
+                .None => 0.0f32
+            }
+            .None => 0.0f32
+        }
+    } else if target == GL_TEXTURE_2D {
+        match Gfx2Host.gl_get_tex_parameterf(target, pname) {
+            .Some(v) => v
+            .None => {
+                let tid = Gfx2Host.gl_bound_texture_2d()
+                match st.gl_shared.get_view(ids.share_group_id) {
+                    .Some(sh) => sh.tex2d_params_f.lookup(pack_u32_pair(tid, pname)) ?? 0.0f32
+                    .None => 0.0f32
+                }
+            }
+        }
+    } else {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+        return
+    }
+    let _ = guest_wr_f32(params_va, val)
+}
+
+pub fn gl_get_tex_level_parameter_fv(
+    st: Gfx2State,
+    target: u32,
+    level: i32,
+    pname: u32,
+    params_va: u64,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if params_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let iv: i32 = if target == GL_TEXTURE_1D {
+        let tid = match st.gl_ctxs.get_view(ids.ctx_id) { .Some(c) => c.bound_tex_1d, .None => 0u32 }
+        match st.gl_shared.get_view(ids.share_group_id) {
+            .Some(sh) => match sh.tex1d.get_view(tid) {
+                .Some(t) => match t.levels.get_view(level) {
+                    .Some(l) => match pname {
+                        GL_TEXTURE_WIDTH => l.width
+                        GL_TEXTURE_HEIGHT => 1i32
+                        GL_TEXTURE_INTERNAL_FORMAT => l.internal_format
+                        GL_TEXTURE_BORDER => l.border
+                        _ => 0i32
+                    }
+                    .None => 0i32
+                }
+                .None => 0i32
+            }
+            .None => 0i32
+        }
+    } else if target == GL_TEXTURE_2D {
+        Gfx2Host.gl_get_tex_level_parameteri(target, level, pname) ?? 0i32
+    } else {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+        return
+    }
+    let _ = guest_wr_f32(params_va, iv.to_f32())
+}
+
+pub fn gl_get_tex_image(
+    st: Gfx2State,
+    target: u32,
+    level: i32,
+    format: u32,
+    data_type: u32,
+    pixels_va: u64,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if pixels_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable || target == GL_TEXTURE_2D {
+        Gfx2Host.gl_get_tex_image(target, level, format, data_type, pixels_va)
+        return
+    }
+    if target != GL_TEXTURE_1D {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+        return
+    }
+    let tid = match st.gl_ctxs.get_view(ids.ctx_id) { .Some(c) => c.bound_tex_1d, .None => 0u32 }
+    if st.gl_shared.get_view(ids.share_group_id) is .Some(sh) {
+        if sh.tex1d.get_view(tid) is .Some(t) {
+            if t.levels.get_view(level) is .Some(l) {
+                if l.format == format && l.data_type == data_type && !l.pixels.is_empty() {
+                    let _ = guest_wr_bytes(pixels_va, l.pixels.view_of())
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TexEnv & TexGen
+// ---------------------------------------------------------------------------
+
+pub fn gl_tex_env_i(mut st: Gfx2State, target: u32, pname: u32, param: i32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.tex_env_i.insert(pack_u32_pair(target, pname), param)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_tex_env_f(mut st: Gfx2State, target: u32, pname: u32, param: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.tex_env_f.insert(pack_u32_pair(target, pname), param)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_get_tex_env_iv(st: Gfx2State, target: u32, pname: u32, out_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if out_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let v = match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => c.tex_env_i.lookup(pack_u32_pair(target, pname)) ?? 0i32
+        .None => 0i32
+    }
+    let _ = guest_wr_i32(out_va, v)
+}
+
+pub fn gl_get_tex_env_fv(st: Gfx2State, target: u32, pname: u32, out_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if out_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let v = match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => c.tex_env_f.lookup(pack_u32_pair(target, pname)) ?? 0.0f32
+        .None => 0.0f32
+    }
+    let _ = guest_wr_f32(out_va, v)
+}
+
+pub fn gl_tex_gen_i(mut st: Gfx2State, coord: u32, pname: u32, param: i32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.tex_gen_i.insert(pack_u32_pair(coord, pname), param)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_tex_gen_d(mut st: Gfx2State, coord: u32, pname: u32, param: f64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.tex_gen_d.insert(pack_u32_pair(coord, pname), param)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_get_tex_gen_iv(st: Gfx2State, coord: u32, pname: u32, out_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if out_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let v = match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => c.tex_gen_i.lookup(pack_u32_pair(coord, pname)) ?? 0i32
+        .None => 0i32
+    }
+    let _ = guest_wr_i32(out_va, v)
+}
+
+pub fn gl_get_tex_gen_fv(st: Gfx2State, coord: u32, pname: u32, out_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if out_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let v = match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => (c.tex_gen_d.lookup(pack_u32_pair(coord, pname)) ?? 0.0).to_f32()
+        .None => 0.0f32
+    }
+    let _ = guest_wr_f32(out_va, v)
+}
+
+pub fn gl_get_tex_gen_dv(st: Gfx2State, coord: u32, pname: u32, out_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if out_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let v = match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => c.tex_gen_d.lookup(pack_u32_pair(coord, pname)) ?? 0.0
+        .None => 0.0
+    }
+    let _ = guest_wr_f64(out_va, v)
+}

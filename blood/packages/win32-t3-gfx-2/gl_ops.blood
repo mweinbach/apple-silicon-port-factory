@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/opengl32.rs`.
+// Derived from Wine `dlls/opengl32/` (opengl32.spec, wgl.c, opengl_norm.c).
+// Copyright (c) 1999 Lionel Ulmer.
+// Copyright (c) 2005 Raphael Junqueira.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `opengl32.dll`: WGL 1.0 (8 exports), state queries, client vertex arrays,
+/// pixel/raster ops, attribute stacks, display lists, lighting/materials/fog/
+/// clip planes, color index, selection/feedback, and evaluator stubs.
+namespace win32_t3_gfx_2
+
+priv const ERROR_INVALID_HANDLE_U32: u32 = 6
+priv const ERROR_INVALID_PARAMETER_U32: u32 = 87
+
+// ---------------------------------------------------------------------------
+// WGL 1.0 (8 missing exports)
+// ---------------------------------------------------------------------------
+
+pub fn wgl_get_default_proc_address(name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if name_va == 0u64 { return 0u64 }
+    let .Ok(sym) = try win32_rt_base.read_cstr_u8_lossy(name_va, 256u64) else { return 0u64 }
+    if sym.is_empty() { return 0u64 }
+    Gfx2Host.gl_resolve_proc(sym)
+}
+
+pub fn wgl_layer_palette_entries(hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 { set_last_error(ERROR_INVALID_HANDLE_U32) }
+    0i32
+}
+
+pub fn wgl_realize_layer_palette(hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 { set_last_error(ERROR_INVALID_HANDLE_U32) }
+    0i32
+}
+
+priv fn wgl_alloc_empty_font_lists(
+    mut st: Gfx2State,
+    sg_id: u64,
+    count: u32,
+    list_base: u32,
+) {
+    let sh = gl_take_shared(mut st, sg_id)
+    for i in 0u64..count.to_u64() {
+        let lid = wrap_add_u32(list_base, i.to_u32())
+        if !sh.lists.contains(lid) {
+            sh.lists.insert(lid, GlDisplayList { commands: [] })
+        }
+    }
+    gl_put_shared(mut st, sg_id, move sh)
+}
+
+pub fn wgl_use_font_bitmaps(
+    mut st: Gfx2State,
+    hdc: u64,
+    count: u32,
+    list_base: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if hdc == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE_U32)
+        return 0i32
+    }
+    if count > MAX_GL_LIST_GEN {
+        set_last_error(ERROR_INVALID_PARAMETER_U32)
+        return 0i32
+    }
+    let .Some(ids) = Gfx2Host.gl_current_context() else {
+        set_last_error(ERROR_INVALID_HANDLE_U32)
+        return 0i32
+    }
+    wgl_alloc_empty_font_lists(mut st, ids.share_group_id, count, list_base)
+    1i32
+}
+
+pub fn wgl_use_font_outlines(
+    mut st: Gfx2State,
+    hdc: u64,
+    count: u32,
+    list_base: u32,
+    lpgmf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if hdc == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE_U32)
+        return 0i32
+    }
+    if count > MAX_GL_LIST_GEN {
+        set_last_error(ERROR_INVALID_PARAMETER_U32)
+        return 0i32
+    }
+    let .Some(ids) = Gfx2Host.gl_current_context() else {
+        set_last_error(ERROR_INVALID_HANDLE_U32)
+        return 0i32
+    }
+    let cnt = count.to_u64()
+    if lpgmf_va != 0u64 && !guest_span_ok(lpgmf_va, cnt * 24u64) {
+        set_last_error(ERROR_INVALID_PARAMETER_U32)
+        return 0i32
+    }
+    wgl_alloc_empty_font_lists(mut st, ids.share_group_id, count, list_base)
+    if lpgmf_va != 0u64 {
+        for i in 0u64..cnt {
+            let base = lpgmf_va + i * 24u64
+            let _ = guest_wr_f32(base, 0.6f32)
+            let _ = guest_wr_f32(base + 4u64, 1.0f32)
+            let _ = guest_wr_f32(base + 8u64, 0.0f32)
+            let _ = guest_wr_f32(base + 12u64, 0.0f32)
+            let _ = guest_wr_f32(base + 16u64, 0.6f32)
+            let _ = guest_wr_f32(base + 20u64, 0.0f32)
+        }
+    }
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// Queries (`glGetDoublev`, `glGetPointerv`)
+// ---------------------------------------------------------------------------
+
+priv fn gl_local_state_f64(c: GlExtCtx, pname: u32) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    match pname {
+        GL_CURRENT_COLOR => {
+            out.push(c.current_color[0].to_f64())
+            out.push(c.current_color[1].to_f64())
+            out.push(c.current_color[2].to_f64())
+            out.push(c.current_color[3].to_f64())
+        }
+        GL_CURRENT_INDEX => out.push(c.current_index)
+        GL_CURRENT_NORMAL => {
+            out.push(c.current_normal[0].to_f64())
+            out.push(c.current_normal[1].to_f64())
+            out.push(c.current_normal[2].to_f64())
+        }
+        GL_CURRENT_TEXTURE_COORDS => {
+            out.push(c.current_texcoord[0])
+            out.push(c.current_texcoord[1])
+            out.push(c.current_texcoord[2])
+            out.push(c.current_texcoord[3])
+        }
+        GL_CURRENT_RASTER_POSITION => {
+            out.push(c.current_raster_pos[0])
+            out.push(c.current_raster_pos[1])
+            out.push(c.current_raster_pos[2])
+            out.push(c.current_raster_pos[3])
+        }
+        GL_EDGE_FLAG => out.push(if c.edge_flag { 1.0 } else { 0.0 })
+        GL_INDEX_CLEAR_VALUE => out.push(c.clear_index.to_f64())
+        GL_ACCUM_CLEAR_VALUE => {
+            out.push(c.clear_accum[0].to_f64())
+            out.push(c.clear_accum[1].to_f64())
+            out.push(c.clear_accum[2].to_f64())
+            out.push(c.clear_accum[3].to_f64())
+        }
+        GL_RENDER_MODE => out.push(c.render_mode.to_f64())
+        GL_TEXTURE_BINDING_1D => out.push(c.bound_tex_1d.to_f64())
+        GL_LIST_BASE => out.push(c.list_base.to_f64())
+        GL_LIST_INDEX => out.push(match c.compiling_list { .Some(cl) => cl.id.to_f64(), .None => 0.0 })
+        GL_LIST_MODE => out.push(match c.compiling_list { .Some(cl) => cl.mode.to_f64(), .None => 0.0 })
+        GL_LOGIC_OP_MODE => out.push(c.logic_op.to_f64())
+        GL_LINE_STIPPLE_REPEAT => out.push(c.line_stipple_factor.to_f64())
+        GL_LINE_STIPPLE_PATTERN => out.push(c.line_stipple_pattern.to_f64())
+        GL_ZOOM_X => out.push(c.pixel_zoom[0].to_f64())
+        GL_ZOOM_Y => out.push(c.pixel_zoom[1].to_f64())
+        GL_PACK_SWAP_BYTES => out.push(if c.pack.swap_bytes { 1.0 } else { 0.0 })
+        GL_PACK_LSB_FIRST => out.push(if c.pack.lsb_first { 1.0 } else { 0.0 })
+        GL_PACK_ROW_LENGTH => out.push(c.pack.row_length.to_f64())
+        GL_PACK_SKIP_ROWS => out.push(c.pack.skip_rows.to_f64())
+        GL_PACK_SKIP_PIXELS => out.push(c.pack.skip_pixels.to_f64())
+        GL_PACK_ALIGNMENT => out.push(c.pack.alignment.to_f64())
+        GL_UNPACK_SWAP_BYTES => out.push(if c.unpack.swap_bytes { 1.0 } else { 0.0 })
+        GL_UNPACK_LSB_FIRST => out.push(if c.unpack.lsb_first { 1.0 } else { 0.0 })
+        GL_UNPACK_ROW_LENGTH => out.push(c.unpack.row_length.to_f64())
+        GL_UNPACK_SKIP_ROWS => out.push(c.unpack.skip_rows.to_f64())
+        GL_UNPACK_SKIP_PIXELS => out.push(c.unpack.skip_pixels.to_f64())
+        GL_UNPACK_ALIGNMENT => out.push(c.unpack.alignment.to_f64())
+        GL_MAX_LIGHTS => out.push(8.0)
+        GL_MAX_CLIP_PLANES => out.push(6.0)
+        GL_MAX_TEXTURE_SIZE => out.push(MAX_GL_TEX1D_WIDTH.to_f64())
+        GL_MAX_ATTRIB_STACK_DEPTH | GL_MAX_CLIENT_ATTRIB_STACK_DEPTH => out.push(MAX_GL_ATTRIB_STACK.to_f64())
+        GL_MAX_NAME_STACK_DEPTH => out.push(64.0)
+        _ => return .None
+    }
+    .Some(move out)
+}
+
+pub fn gl_get_doublev(st: Gfx2State, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if params_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let vals: Option<Vec<f64>> = match Gfx2Host.gl_get_state_f64(pname) {
+        .Some(v) => .Some(move v)
+        .None => match st.gl_ctxs.get_view(ids.ctx_id) {
+            .Some(c) => gl_local_state_f64(c, pname)
+            .None => gl_local_state_f64(GlExtCtx.new(), pname)
+        }
+    }
+    match vals {
+        .Some(v) => {
+            if !guest_span_ok(params_va, v.len() * 8u64) { return }
+            for i in 0u64..v.len() { let _ = guest_wr_f64(params_va + i * 8u64, v[i]) }
+        }
+        .None => Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+    }
+}
+
+pub fn gl_get_pointerv(st: Gfx2State, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if params_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let ptr: u64 = match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => match pname {
+            GL_VERTEX_ARRAY_POINTER => c.vertex_array.ptr
+            GL_NORMAL_ARRAY_POINTER => c.normal_array.ptr
+            GL_COLOR_ARRAY_POINTER => c.color_array.ptr
+            GL_INDEX_ARRAY_POINTER => c.index_array.ptr
+            GL_TEXTURE_COORD_ARRAY_POINTER => c.texcoord_array.ptr
+            GL_EDGE_FLAG_ARRAY_POINTER => c.edge_flag_array.ptr
+            GL_SELECTION_BUFFER_POINTER => c.select_buffer_va
+            GL_FEEDBACK_BUFFER_POINTER => c.feedback_buffer_va
+            _ => {
+                Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+                return
+            }
+        }
+        .None => match pname {
+            GL_VERTEX_ARRAY_POINTER | GL_NORMAL_ARRAY_POINTER | GL_COLOR_ARRAY_POINTER
+            | GL_INDEX_ARRAY_POINTER | GL_TEXTURE_COORD_ARRAY_POINTER | GL_EDGE_FLAG_ARRAY_POINTER
+            | GL_SELECTION_BUFFER_POINTER | GL_FEEDBACK_BUFFER_POINTER => 0u64
+            _ => {
+                Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+                return
+            }
+        }
+    }
+    let _ = guest_wr_u64(params_va, ptr)
+}
+
+// ---------------------------------------------------------------------------
+// Client State & Vertex Arrays
+// ---------------------------------------------------------------------------
+
+pub fn gl_set_client_state_op(mut st: Gfx2State, array: u32, enabled: bool) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    if enabled { let _ = c.client_enabled.insert(array) } else { let _ = c.client_enabled.remove(array) }
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    Gfx2Host.gl_set_client_state(array, enabled)
+}
+
+/// `which`: `0=vertex, 1=normal, 2=color, 3=texcoord, 4=index, 5=edge_flag`.
+pub fn gl_set_array_pointer(
+    mut st: Gfx2State,
+    which: u32,
+    size: i32,
+    data_type: u32,
+    stride: i32,
+    ptr: u64,
+) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.array_buffer_bound {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    let bad_size = match which {
+        0u32 => size < 2i32 || size > 4i32
+        2u32 => size < 3i32 || size > 4i32
+        3u32 => size < 1i32 || size > 4i32
+        _ => false
+    }
+    if bad_size || stride < 0i32 {
+        Gfx2Host.gl_set_error(GL_INVALID_VALUE)
+        return
+    }
+    let ap = GlArrayPointer { size: size, data_type: data_type, stride: stride, ptr: ptr }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    match which {
+        0u32 => c.vertex_array = ap
+        1u32 => c.normal_array = ap
+        2u32 => c.color_array = ap
+        3u32 => c.texcoord_array = ap
+        4u32 => c.index_array = ap
+        _ => c.edge_flag_array = ap
+    }
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_interleaved_arrays() needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable { Gfx2Host.gl_set_error(GL_INVALID_OPERATION) }
+}
+
+pub fn gl_array_element(mut st: Gfx2State, index: i32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if index < 0i32 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    let idx = index.cast_unsigned().to_u64()
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let has_col = c.client_enabled.contains(GL_COLOR_ARRAY)
+    let has_norm = c.client_enabled.contains(GL_NORMAL_ARRAY)
+    let has_tc = c.client_enabled.contains(GL_TEXTURE_COORD_ARRAY)
+    let has_vert = c.client_enabled.contains(GL_VERTEX_ARRAY)
+    let col = if has_col {
+        let v = gl_read_array_elem_f64(c.color_array, idx, [1.0, 1.0, 1.0, 1.0])
+        c.current_color = [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()]
+        c.current_color
+    } else { [1.0f32; 4] }
+    let norm = if has_norm {
+        let v = gl_read_array_elem_f64(c.normal_array, idx, [0.0, 0.0, 1.0, 0.0])
+        c.current_normal = [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()]
+        c.current_normal
+    } else { [0.0f32, 0.0f32, 1.0f32] }
+    let tc = if has_tc {
+        c.current_texcoord = gl_read_array_elem_f64(c.texcoord_array, idx, [0.0, 0.0, 0.0, 1.0])
+        c.current_texcoord
+    } else { [0.0f64, 0.0f64, 0.0f64, 1.0f64] }
+    let pos = if has_vert && ids.in_begin {
+        gl_read_array_elem_f64(c.vertex_array, idx, [0.0, 0.0, 0.0, 1.0])
+    } else { [0.0f64, 0.0f64, 0.0f64, 1.0f64] }
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    if has_col { Gfx2Host.gl_color4f(col[0], col[1], col[2], col[3]) }
+    if has_norm { Gfx2Host.gl_normal3f(norm[0], norm[1], norm[2]) }
+    if has_tc { Gfx2Host.gl_texcoord4d(tc[0], tc[1], tc[2], tc[3]) }
+    if has_vert && ids.in_begin { Gfx2Host.gl_vertex4d(pos[0], pos[1], pos[2], pos[3]) }
+}
+
+// ---------------------------------------------------------------------------
+// Clear, Raster, Stipple, LogicOp, Hint, Pixel Store / Transfer / Bitmap
+// ---------------------------------------------------------------------------
+
+pub fn gl_clear_index(mut st: Gfx2State, v: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.clear_index = v
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_clear_accum(mut st: Gfx2State, r: f32, g: f32, b: f32, a: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.clear_accum = [r, g, b, a]
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_line_stipple(mut st: Gfx2State, factor: i32, pattern: u16) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.line_stipple_factor = std.num.clamp(factor, 1i32, 256i32)
+    c.line_stipple_pattern = pattern
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_logic_op(mut st: Gfx2State, opcode: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.logic_op = opcode
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_hint(mut st: Gfx2State, target: u32, mode: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.hints.insert(target, mode)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_bitmap(mut st: Gfx2State, xmove: f32, ymove: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.current_raster_pos[0] = c.current_raster_pos[0] + xmove.to_f64()
+    c.current_raster_pos[1] = c.current_raster_pos[1] + ymove.to_f64()
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_pixel_storef(mut st: Gfx2State, pname: u32, param: f32) needs { Gfx2Host } {
+    let iv = std.f32.to_i32_sat(std.f32.round(param))
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    gl_apply_pixel_storei_local(mut c, pname, iv)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    Gfx2Host.gl_pixel_storei(pname, iv)
+}
+
+pub fn gl_pixel_transferf(mut st: Gfx2State, pname: u32, param: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.pixel_transfer.insert(pname, param)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_pixel_zoom(mut st: Gfx2State, xf: f32, yf: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.pixel_zoom = [xf, yf]
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_get_polygon_stipple(mask_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if mask_va != 0u64 { let _ = guest_fill_bytes(mask_va, 0xFFu8, 128u64) }
+}
+
+// ---------------------------------------------------------------------------
+// Attribute Stacks & Display Lists
+// ---------------------------------------------------------------------------
+
+pub fn gl_push_attrib(mut st: Gfx2State, mask: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    if c.attrib_stack.len() >= MAX_GL_ATTRIB_STACK {
+        gl_put_ctx(mut st, ids.ctx_id, move c)
+        Gfx2Host.gl_set_error(GL_STACK_OVERFLOW)
+        return
+    }
+    c.attrib_stack.push(GlExtAttribSnap {
+        current_color: c.current_color
+        current_normal: c.current_normal
+        current_texcoord: c.current_texcoord
+        current_raster_pos: c.current_raster_pos
+        current_index: c.current_index
+        edge_flag: c.edge_flag
+        clear_index: c.clear_index
+        clear_accum: c.clear_accum
+        line_stipple_factor: c.line_stipple_factor
+        line_stipple_pattern: c.line_stipple_pattern
+        logic_op: c.logic_op
+        list_base: c.list_base
+    })
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let _ = Gfx2Host.gl_push_attrib(mask)
+}
+
+pub fn gl_pop_attrib(mut st: Gfx2State) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let .Ok(snap) = try c.attrib_stack.pop() else {
+        gl_put_ctx(mut st, ids.ctx_id, move c)
+        Gfx2Host.gl_set_error(GL_STACK_UNDERFLOW)
+        return
+    }
+    c.current_color = snap.current_color
+    c.current_normal = snap.current_normal
+    c.current_texcoord = snap.current_texcoord
+    c.current_raster_pos = snap.current_raster_pos
+    c.current_index = snap.current_index
+    c.edge_flag = snap.edge_flag
+    c.clear_index = snap.clear_index
+    c.clear_accum = snap.clear_accum
+    c.line_stipple_factor = snap.line_stipple_factor
+    c.line_stipple_pattern = snap.line_stipple_pattern
+    c.logic_op = snap.logic_op
+    c.list_base = snap.list_base
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let _ = Gfx2Host.gl_pop_attrib()
+}
+
+pub fn gl_push_client_attrib(mut st: Gfx2State, mask: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    if c.client_attrib_stack.len() >= MAX_GL_ATTRIB_STACK {
+        gl_put_ctx(mut st, ids.ctx_id, move c)
+        Gfx2Host.gl_set_error(GL_STACK_OVERFLOW)
+        return
+    }
+    c.client_attrib_stack.push(GlClientAttribSnap {
+        client_enabled: c.client_enabled.clone()
+        pack: c.pack
+        unpack: c.unpack
+    })
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let _ = Gfx2Host.gl_push_client_attrib(mask)
+}
+
+pub fn gl_pop_client_attrib(mut st: Gfx2State) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let .Ok(snap) = try c.client_attrib_stack.pop() else {
+        gl_put_ctx(mut st, ids.ctx_id, move c)
+        Gfx2Host.gl_set_error(GL_STACK_UNDERFLOW)
+        return
+    }
+    c.client_enabled = move snap.client_enabled
+    c.pack = snap.pack
+    c.unpack = snap.unpack
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let _ = Gfx2Host.gl_pop_client_attrib()
+}
+
+pub fn gl_gen_lists(mut st: Gfx2State, range: i32) -> u32 needs { Gfx2Host } {
+    if range < 0i32 {
+        Gfx2Host.gl_set_error(GL_INVALID_VALUE)
+        return 0u32
+    }
+    if range == 0i32 { return 0u32 }
+    let cnt = range.cast_unsigned()
+    if cnt > MAX_GL_LIST_GEN { return 0u32 }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return 0u32 }
+    let sh = gl_take_shared(mut st, ids.share_group_id)
+    let base = if sh.next_list_id == 0u32 { 1u32 } else { sh.next_list_id }
+    if base.to_u64() + cnt.to_u64() > 0x1_0000_0000u64 {
+        gl_put_shared(mut st, ids.share_group_id, move sh)
+        return 0u32
+    }
+    sh.next_list_id = std.u32.saturating_add(base, cnt)
+    for i in 0u64..cnt.to_u64() {
+        let lid = base + i.to_u32()
+        if !sh.lists.contains(lid) { sh.lists.insert(lid, GlDisplayList { commands: [] }) }
+    }
+    gl_put_shared(mut st, ids.share_group_id, move sh)
+    base
+}
+
+pub fn gl_delete_lists(mut st: Gfx2State, list: u32, range: i32) needs { Gfx2Host } {
+    if range < 0i32 {
+        Gfx2Host.gl_set_error(GL_INVALID_VALUE)
+        return
+    }
+    if range == 0i32 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let sh = gl_take_shared(mut st, ids.share_group_id)
+    let cnt = std.num.min(range.cast_unsigned(), MAX_GL_LIST_GEN)
+    for i in 0u64..cnt.to_u64() {
+        let _ = sh.lists.remove(wrap_add_u32(list, i.to_u32()))
+    }
+    gl_put_shared(mut st, ids.share_group_id, move sh)
+}
+
+pub fn gl_is_list(st: Gfx2State, list: u32) -> u8 needs { Gfx2Host } {
+    if list == 0u32 { return GL_FALSE }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return GL_FALSE }
+    match st.gl_shared.get_view(ids.share_group_id) {
+        .Some(sh) => if sh.lists.contains(list) { GL_TRUE } else { GL_FALSE }
+        .None => GL_FALSE
+    }
+}
+
+pub fn gl_list_base(mut st: Gfx2State, base: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.list_base = base
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_new_list(mut st: Gfx2State, list: u32, mode: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    if list == 0u32 {
+        Gfx2Host.gl_set_error(GL_INVALID_VALUE)
+        return
+    }
+    if mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+        return
+    }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    if c.compiling_list.is_some() {
+        gl_put_ctx(mut st, ids.ctx_id, move c)
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    c.compiling_list = .Some(GlCompilingList { id: list, mode: mode, commands: [] })
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_end_list(mut st: Gfx2State) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let .Some(cl) = std.mem.replace(mut c.compiling_list, .None) else {
+        gl_put_ctx(mut st, ids.ctx_id, move c)
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    let sh = gl_take_shared(mut st, ids.share_group_id)
+    sh.lists.insert(cl.id, GlDisplayList { commands: move cl.commands })
+    gl_put_shared(mut st, ids.share_group_id, move sh)
+}
+
+pub fn gl_call_list(mut st: Gfx2State, list: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    if gl_record_list_cmd(mut st, ids.ctx_id, .CallList(list)) { return }
+    gl_call_list_depth(mut st, ids, list, 0u64)
+}
+
+pub fn gl_call_lists(mut st: Gfx2State, n: i32, list_type: u32, lists_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if n <= 0i32 || lists_va == 0u64 { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let base = match st.gl_ctxs.get_view(ids.ctx_id) { .Some(c) => c.list_base, .None => 0u32 }
+    let cnt = n.cast_unsigned().to_u64()
+    for i in 0u64..cnt {
+        let off: i32 = match list_type {
+            GL_UNSIGNED_BYTE => (guest_rd_u8(lists_va + i) ?? return).to_i32()
+            GL_BYTE => (guest_rd_i8(lists_va + i) ?? return).to_i32()
+            GL_UNSIGNED_SHORT => (guest_rd_u16(lists_va + i * 2u64) ?? return).to_i32()
+            GL_SHORT => (guest_rd_i16(lists_va + i * 2u64) ?? return).to_i32()
+            GL_INT => guest_rd_i32(lists_va + i * 4u64) ?? return
+            GL_UNSIGNED_INT => (guest_rd_u32(lists_va + i * 4u64) ?? return).cast_signed()
+            _ => 0i32
+        }
+        gl_call_list(mut st, wrap_add_u32(base, off.cast_unsigned()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lighting, Materials, Fog, Clip Planes, Color Index, Selection, Feedback
+// ---------------------------------------------------------------------------
+
+pub fn gl_light_set(mut st: Gfx2State, light: u32, pname: u32, val: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.lights.insert(pack_u32_pair(light, pname), val)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_light_get_f(st: Gfx2State, light: u32, pname: u32) -> Option<f32> needs { Gfx2Host } {
+    let ids = Gfx2Host.gl_current_context()?
+    .Some(match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => c.lights.lookup(pack_u32_pair(light, pname)) ?? 0.0f32
+        .None => 0.0f32
+    })
+}
+
+pub fn gl_light_model_set(mut st: Gfx2State, pname: u32, val: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.light_model.insert(pname, val)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_material_set(mut st: Gfx2State, face: u32, pname: u32, val: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.materials.insert(pack_u32_pair(face, pname), val)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_material_get_f(st: Gfx2State, face: u32, pname: u32) -> Option<f32> needs { Gfx2Host } {
+    let ids = Gfx2Host.gl_current_context()?
+    .Some(match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => c.materials.lookup(pack_u32_pair(face, pname)) ?? 0.0f32
+        .None => 0.0f32
+    })
+}
+
+pub fn gl_fog_set(mut st: Gfx2State, pname: u32, val: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.fog_params.insert(pname, val)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_clip_plane(mut st: Gfx2State, plane: u32, eq_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if !guest_span_ok(eq_va, 32u64) { return }
+    let .Some(e0) = guest_rd_f64(eq_va) else { return }
+    let .Some(e1) = guest_rd_f64(eq_va + 8u64) else { return }
+    let .Some(e2) = guest_rd_f64(eq_va + 16u64) else { return }
+    let .Some(e3) = guest_rd_f64(eq_va + 24u64) else { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.clip_planes.insert(plane, [e0, e1, e2, e3])
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_get_clip_plane(st: Gfx2State, plane: u32, eq_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if !guest_span_ok(eq_va, 32u64) { return }
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let eq = match st.gl_ctxs.get_view(ids.ctx_id) {
+        .Some(c) => c.clip_planes.lookup(plane) ?? [0.0, 0.0, 0.0, 0.0]
+        .None => [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    }
+    for i in 0u64..4u64 { let _ = guest_wr_f64(eq_va + i * 8u64, eq[i]) }
+}
+
+pub fn gl_set_index(mut st: Gfx2State, v: f64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.current_index = v
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_init_names(mut st: Gfx2State) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.name_stack.clear()
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_load_name(mut st: Gfx2State, name: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    if !c.name_stack.is_empty() { c.name_stack[c.name_stack.len() - 1u64] = name }
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_push_name(mut st: Gfx2State, name: u32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.name_stack.push(name)
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_pop_name(mut st: Gfx2State) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    let ok = (try c.name_stack.pop()).is_ok()
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    if !ok { Gfx2Host.gl_set_error(GL_STACK_UNDERFLOW) }
+}
+
+pub fn gl_select_buffer(mut st: Gfx2State, size: i32, buf_va: u64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.select_buffer_va = buf_va
+    c.select_buffer_size = size
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_feedback_buffer(mut st: Gfx2State, size: i32, ty: u32, buf_va: u64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.feedback_buffer_va = buf_va
+    c.feedback_buffer_size = size
+    c.feedback_buffer_type = ty
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_render_mode(mut st: Gfx2State, mode: u32) -> i32 needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return 0i32 }
+    if mode != GL_RENDER && mode != GL_SELECT && mode != GL_FEEDBACK {
+        Gfx2Host.gl_set_error(GL_INVALID_ENUM)
+        return 0i32
+    }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.render_mode = mode
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    0i32
+}

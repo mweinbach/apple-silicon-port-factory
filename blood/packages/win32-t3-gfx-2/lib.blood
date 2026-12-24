@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Owned `Gfx2State`, idempotent `.destroy()` / `.destroy_with_host()`, sealed
+// `PROT_READ` COM vtable page, 32-byte COM object slab allocator, and side-table
+// lifecycle cleanup helpers for `win32_t3_gfx_2` (slot 0x8F).
+
+/// Owned runtime state container and guest COM slab allocator for `win32_t3_gfx_2`.
+///
+/// All mutable state across all 8 DLLs resides strictly inside `Gfx2State` (zero
+/// process-global or TLS slots). Call `.destroy_with_host()` (or `.destroy()`)
+/// before dropping to unmap every owned VM page (COM vtables, COM object slabs,
+/// and the `gluErrorUnicodeStringEXT` UTF-16LE string page).
+namespace win32_t3_gfx_2
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return all exported global data symbols owned by `win32_t3_gfx_2` (none).
+pub fn data_exports(_st: Gfx2State) -> Vec<DataExport> {
+    []
+}
+
+/// Non-zero opaque `dx8vb` byte-buffer handle base (`0x00` top byte).
+priv const DX8_BUF_HANDLE_BASE: u64 = 0x0000_0000_0D8B_0004
+/// Byte size of each COM object slot inside a guest RW slab page (fits up to 3 vtable pointers + pad).
+priv const COM_SLOT_BYTES: u64 = 32
+
+/// Kind of COM/WinRT object hosted in `Gfx2State.com_objs`.
+@derive(Copy, Eq, Show)
+pub enum ComObjKind {
+    Dx8ClassFactoryDirectX8
+    Dx8ClassFactoryD3DX8
+    DirectX8
+    D3DX8
+    GcSessionFactory
+    GcFramePoolFactory
+    GcItemFactory
+}
+
+/// Bookkeeping entry for one live guest-allocated COM/WinRT object.
+@derive(Copy, Eq, Show)
+pub struct ComObjEntry {
+    pub kind: ComObjKind
+    pub base_va: u64
+    pub refs: u32
+}
+
+/// Caller-owned container holding all runtime state for `win32_t3_gfx_2`.
+pub struct Gfx2State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+
+    // Sealed PROT_READ COM vtable page (157 * 8 = 1256 bytes)
+    vtbl_page_va: u64
+    vtbl_page_len: u64
+    // RW guest pages holding 32-byte COM object headers
+    com_pages: Vec<(u64, u64)>
+    com_free_vas: Vec<u64>
+    com_objs: Map<u64, ComObjEntry>
+
+    // cards.dll (69 cached GDI HBITMAP handles)
+    cards_initialized: bool
+    cards_width: i32
+    cards_height: i32
+    cards_bitmaps: [u64; 69]
+
+    // d3dim700.dll texture (lod, priority) keyed by LPDIRECTDRAWSURFACE VA
+    d3dim_textures: Map<u64, (u32, u32)>
+
+    // dx8vb.dll state (active COM locks, event map, serialized byte buffers)
+    dx8_active_locks: u32
+    dx8_next_event_id: i32
+    dx8_events: Map<i32, bool>
+    dx8_next_buf_handle: u64
+    dx8_buffers: Map<u64, Vec<u8>>
+
+    // graphicscapture.dll live factory object count
+    gc_live_objects: u32
+
+    // glu32.dll UTF-16LE error string page + tess/NURBS side-tables keyed by win32-opengl32 handle
+    glu_wstr_page_va: u64
+    glu_wstr_page_len: u64
+    glu_wstr_map: Map<u32, u64>
+    glu_tess_ext: Map<u64, GluTessExt>
+    glu_nurbs_ext: Map<u64, GluNurbsExt>
+
+    // opengl32.dll extended per-context & per-share-group state
+    gl_ctxs: Map<u64, GlExtCtx>
+    gl_shared: Map<u64, GlSharedExt>
+
+    // wing32.dll per-DC and per-bitmap 256-entry RGBQUAD palettes
+    wing_dc_palettes: Map<u64, [u32; 256]>
+    wing_bmp_palettes: Map<u64, ([u32; 256], u64)>
+}
+
+/// Construct a new `Gfx2State` bound to the default slot `0x8F` dispatch band.
+pub fn Gfx2State.new() -> Gfx2State {
+    Gfx2State.new_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a new `Gfx2State` whose COM vtables emit tokens at `base + idx * stride`.
+pub fn Gfx2State.new_at(base: u64, stride: u64) -> Gfx2State {
+    Gfx2State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        com_pages: []
+        com_free_vas: []
+        com_objs: Map.new()
+        cards_initialized: false
+        cards_width: CARD_WIDTH
+        cards_height: CARD_HEIGHT
+        cards_bitmaps: [0u64; 69]
+        d3dim_textures: Map.new()
+        dx8_active_locks: 0u32
+        dx8_next_event_id: 1i32
+        dx8_events: Map.new()
+        dx8_next_buf_handle: DX8_BUF_HANDLE_BASE
+        dx8_buffers: Map.new()
+        gc_live_objects: 0u32
+        glu_wstr_page_va: 0u64
+        glu_wstr_page_len: 0u64
+        glu_wstr_map: Map.new()
+        glu_tess_ext: Map.new()
+        glu_nurbs_ext: Map.new()
+        gl_ctxs: Map.new()
+        gl_shared: Map.new()
+        wing_dc_palettes: Map.new()
+        wing_bmp_palettes: Map.new()
+    }
+}
+
+/// Idempotently destroy `st`, releasing host GDI card bitmaps via `Gfx2Host`
+/// and unmapping every owned guest VM page.
+pub fn Gfx2State.destroy_with_host(mut st: Gfx2State) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if st.destroyed { return }
+    cards_term(mut st)
+    free_vm_region(st.vtbl_page_va, st.vtbl_page_len)
+    st.vtbl_page_va = 0u64
+    st.vtbl_page_len = 0u64
+    for i in 0u64..st.com_pages.len() {
+        let p = st.com_pages[i]
+        free_vm_region(p.0, p.1)
+    }
+    st.com_pages = []
+    st.com_free_vas = []
+    st.com_objs = Map.new()
+    free_vm_region(st.glu_wstr_page_va, st.glu_wstr_page_len)
+    st.glu_wstr_page_va = 0u64
+    st.glu_wstr_page_len = 0u64
+    st.glu_wstr_map = Map.new()
+    st.d3dim_textures = Map.new()
+    st.dx8_active_locks = 0u32
+    st.dx8_events = Map.new()
+    st.dx8_buffers = Map.new()
+    st.gc_live_objects = 0u32
+    st.glu_tess_ext = Map.new()
+    st.glu_nurbs_ext = Map.new()
+    st.gl_ctxs = Map.new()
+    st.gl_shared = Map.new()
+    st.wing_dc_palettes = Map.new()
+    st.wing_bmp_palettes = Map.new()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` using fail-closed `Gfx2Host.Unavailable`.
+pub fn Gfx2State.destroy(mut st: Gfx2State) needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx2Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Release side-table state for a destroyed `win32-opengl32` context ID.
+pub fn forget_gl_context(mut st: Gfx2State, ctx_id: u64) {
+    let _ = st.gl_ctxs.remove(ctx_id)
+}
+
+/// Release side-table state (1D textures and display lists) for a destroyed share group ID.
+pub fn forget_gl_share_group(mut st: Gfx2State, share_group_id: u64) {
+    let _ = st.gl_shared.remove(share_group_id)
+}
+
+/// Release side-table state for a deleted `win32-opengl32` `GLUtesselator` handle.
+pub fn forget_glu_tess(mut st: Gfx2State, tess_handle: u64) {
+    let _ = st.glu_tess_ext.remove(tess_handle)
+}
+
+/// Release side-table state for a deleted `win32-opengl32` `GLUnurbs` handle.
+pub fn forget_glu_nurbs(mut st: Gfx2State, nurbs_handle: u64) {
+    let _ = st.glu_nurbs_ext.remove(nurbs_handle)
+}
+
+/// Release cached `wing32` palette state for a deleted GDI DC handle.
+pub fn forget_wing_dc(mut st: Gfx2State, hdc: u64) {
+    let _ = st.wing_dc_palettes.remove(hdc)
+}
+
+/// Release cached `wing32` palette state for a deleted GDI bitmap handle.
+pub fn forget_wing_bitmap(mut st: Gfx2State, hbmp: u64) {
+    let _ = st.wing_bmp_palettes.remove(hbmp)
+}
+
+// ---------------------------------------------------------------------------
+// Sealed `PROT_READ` COM vtable page & 32-byte COM object slab
+// ---------------------------------------------------------------------------
+
+priv fn com_slot_token(st: Gfx2State, vtbl_base_slot: u64, slot: u64) -> u64 {
+    st.dispatch_base + (VTABLE_BASE_INDEX + vtbl_base_slot + slot) * st.dispatch_stride
+}
+
+priv fn ensure_vtbl_page(mut st: Gfx2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 {
+        return .Some(st.vtbl_page_va)
+    }
+    let raw_bytes = VTABLE_SLOT_COUNT * 8u64
+    let ps = host_page_size()
+    let page_len = (try port_bytes.align_up_u64(raw_bytes, ps)).ok()?
+    let va = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)).ok()?
+    for s in 0u64..VTABLE_SLOT_COUNT {
+        let tok = com_slot_token(st, 0u64, s)
+        if !guest_wr_u64(va + s * 8u64, tok) {
+            free_vm_region(va, page_len)
+            return .None
+        }
+    }
+    // Seal read-only (strict W^X).
+    if (try port_guest_mem.vm_protect(va, page_len, port_guest_mem.PROT_READ)).is_err() {
+        free_vm_region(va, page_len)
+        return .None
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = page_len
+    .Some(va)
+}
+
+priv fn vtbl_ptr_for(vtbl_page: u64, vtbl_base_slot: u64) -> u64 {
+    vtbl_page + vtbl_base_slot * 8u64
+}
+
+priv fn alloc_com_slot(mut st: Gfx2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !st.com_free_vas.is_empty() {
+        if (try st.com_free_vas.pop()) is .Ok(va) {
+            return .Some(va)
+        }
+    }
+    let ps = host_page_size()
+    let va = (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)).ok()?
+    st.com_pages.push((va, ps))
+    let count = ps / COM_SLOT_BYTES
+    if count == 0u64 { return .None }
+    // Push remaining slots in reverse so low addresses are returned first.
+    let i = count
+    while i > 1u64 {
+        i -= 1u64
+        st.com_free_vas.push(va + i * COM_SLOT_BYTES)
+    }
+    .Some(va)
+}
+
+priv fn free_com_slot(mut st: Gfx2State, base_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(base_va, 0u64)
+    let _ = guest_wr_u64(base_va + 8u64, 0u64)
+    let _ = guest_wr_u64(base_va + 16u64, 0u64)
+    st.com_free_vas.push(base_va)
+}
+
+priv fn spawn_com_obj(
+    mut st: Gfx2State,
+    kind: ComObjKind,
+    v0_slot: u64,
+    v1_slot: Option<u64>,
+    v2_slot: Option<u64>,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let vpage = ensure_vtbl_page(mut st)?
+    let base = alloc_com_slot(mut st)?
+    if !guest_wr_u64(base, vtbl_ptr_for(vpage, v0_slot)) {
+        free_com_slot(mut st, base)
+        return .None
+    }
+    if v1_slot is .Some(s1) {
+        if !guest_wr_u64(base + 8u64, vtbl_ptr_for(vpage, s1)) {
+            free_com_slot(mut st, base)
+            return .None
+        }
+    }
+    if v2_slot is .Some(s2) {
+        if !guest_wr_u64(base + 16u64, vtbl_ptr_for(vpage, s2)) {
+            free_com_slot(mut st, base)
+            return .None
+        }
+    }
+    st.com_objs.insert(base, ComObjEntry { kind: kind, base_va: base, refs: 1u32 })
+    match kind {
+        .Dx8ClassFactoryDirectX8 | .Dx8ClassFactoryD3DX8 | .DirectX8 | .D3DX8 => {
+            st.dx8_active_locks = std.u32.saturating_add(st.dx8_active_locks, 1u32)
+        }
+        .GcSessionFactory | .GcFramePoolFactory | .GcItemFactory => {
+            st.gc_live_objects = std.u32.saturating_add(st.gc_live_objects, 1u32)
+        }
+    }
+    .Some(base)
+}
+
+priv fn com_add_ref_base(mut st: Gfx2State, base_va: u64) -> u32 {
+    if base_va == 0u64 { return 0u32 }
+    let .Some(entry) = st.com_objs.remove(base_va) else { return 0u32 }
+    let next = std.u32.saturating_add(entry.refs, 1u32)
+    st.com_objs.insert(base_va, ComObjEntry { kind: entry.kind, base_va: base_va, refs: next })
+    next
+}
+
+priv fn com_release_base(mut st: Gfx2State, base_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return 0u32 }
+    let .Some(entry) = st.com_objs.remove(base_va) else { return 0u32 }
+    if entry.refs <= 1u32 {
+        match entry.kind {
+            .Dx8ClassFactoryDirectX8 | .Dx8ClassFactoryD3DX8 | .DirectX8 | .D3DX8 => {
+                st.dx8_active_locks = std.u32.saturating_sub(st.dx8_active_locks, 1u32)
+            }
+            .GcSessionFactory | .GcFramePoolFactory | .GcItemFactory => {
+                st.gc_live_objects = std.u32.saturating_sub(st.gc_live_objects, 1u32)
+            }
+        }
+        free_com_slot(mut st, base_va)
+        return 0u32
+    }
+    let next = entry.refs - 1u32
+    st.com_objs.insert(base_va, ComObjEntry { kind: entry.kind, base_va: base_va, refs: next })
+    next
+}
+
+/// Shared COM/WinRT standard IIDs.
+priv fn iid_iunknown() -> port_bytes.Guid {
+    make_guid(0x0000_0000u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+priv fn iid_iclass_factory() -> port_bytes.Guid {
+    make_guid(0x0000_0001u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+priv fn iid_iinspectable() -> port_bytes.Guid {
+    make_guid(0xAF86_E2E0u32, 0xB12Du16, 0x4C6Au16, [0x9Cu8, 0x5Au8, 0xD7u8, 0xAAu8, 0x65u8, 0x10u8, 0x1Eu8, 0x90u8])
+}
+
+priv fn iid_iagile_object() -> port_bytes.Guid {
+    make_guid(0x94EA_2B94u32, 0xE9CCu16, 0x49E0u16, [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8])
+}
+
+priv fn iid_iactivation_factory() -> port_bytes.Guid {
+    make_guid(0x0000_0035u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+/// Dispatch one COM vtable slot in `0..VTABLE_SLOT_COUNT`.
+priv fn dispatch_vtable_slot(
+    mut st: Gfx2State,
+    s: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if s < VT_BASE_DX8_MAIN {
+        return .Some(dx8_dispatch_cf(mut st, s - VT_BASE_DX8_CF, a))
+    }
+    if s < VT_BASE_D3DX8 {
+        return .Some(dx8_dispatch_main(mut st, s - VT_BASE_DX8_MAIN, a))
+    }
+    if s < VT_BASE_GC_SESSION_FACTORY {
+        return .Some(dx8_dispatch_d3dx8(mut st, s - VT_BASE_D3DX8, a))
+    }
+    if s < VT_BASE_GC_SESSION_STATICS {
+        return .Some(gc_dispatch_session_factory(mut st, s - VT_BASE_GC_SESSION_FACTORY, a))
+    }
+    if s < VT_BASE_GC_GENERIC_FACTORY {
+        return .Some(gc_dispatch_session_statics(mut st, s - VT_BASE_GC_SESSION_STATICS, a))
+    }
+    if s < VT_BASE_GC_POOL_STATICS1 {
+        return .Some(gc_dispatch_generic_factory(mut st, s - VT_BASE_GC_GENERIC_FACTORY, a))
+    }
+    if s < VT_BASE_GC_POOL_STATICS2 {
+        return .Some(gc_dispatch_pool_statics(mut st, 8u64, s - VT_BASE_GC_POOL_STATICS1, a))
+    }
+    if s < VT_BASE_GC_ITEM_STATICS1 {
+        return .Some(gc_dispatch_pool_statics(mut st, 16u64, s - VT_BASE_GC_POOL_STATICS2, a))
+    }
+    if s < VT_BASE_GC_ITEM_STATICS2 {
+        return .Some(gc_dispatch_item_statics1(mut st, s - VT_BASE_GC_ITEM_STATICS1, a))
+    }
+    if s < VTABLE_SLOT_COUNT {
+        return .Some(gc_dispatch_item_statics2(mut st, s - VT_BASE_GC_ITEM_STATICS2, a))
+    }
+    .None
+}

@@ -1,0 +1,766 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Core ABI constants, Win64 XMM argument/result frames, fail-closed `Gfx2Host`
+// service hook, and unaligned-safe `port_guest_mem` helpers for `win32_t3_gfx_2`
+// (slot 0x8F, 16 MiB band `[0xFFFF_4000_8F00_0000, 0xFFFF_4000_9000_0000)`).
+
+/// Core ABI types, dispatch band bounds, host service contract, and memory
+/// helpers for `win32_t3_gfx_2` (Wave W5 slot `0x8F`).
+///
+/// Zero new TLS or process-global slots are claimed, and zero top-byte handle
+/// tag constants are defined.
+namespace win32_t3_gfx_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL names covered by slice `0x8F`.
+pub const CARDS_DLL: str = "cards.dll"
+pub const D3DIM700_DLL: str = "d3dim700.dll"
+pub const DX8VB_DLL: str = "dx8vb.dll"
+pub const GLU32_DLL: str = "glu32.dll"
+pub const GRAPHICSCAPTURE_DLL: str = "graphicscapture.dll"
+pub const OPENGL32_DLL: str = "opengl32.dll"
+pub const VGA_DLL: str = "vga.dll"
+pub const WING32_DLL: str = "wing32.dll"
+
+/// Reserved Wave W5 slot `0x8F` synthetic dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8F00_0000
+/// Exclusive upper limit of the 16 MiB slot `0x8F` dispatch band.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_9000_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Total concrete `.FnPtr` exports in `[DISPATCH_BASE, EXPORT_DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 472
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0
+/// Number of fixed-ordinal exports (`0`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0
+
+/// Exclusive upper bound of the 472 concrete export tokens (`0xFFFF_4000_8F00_1D80`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// First slot index reserved for synthetic COM vtable thunks (aligned to 512).
+pub const VTABLE_BASE_INDEX: u64 = 512
+/// Base VA of the COM vtable thunk sub-band (`0xFFFF_4000_8F00_2000`).
+pub const VTABLE_DISPATCH_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+/// Relative vtable slot offsets for the 10 synthetic COM interfaces (`157` total slots).
+pub const VT_BASE_DX8_CF: u64 = 0
+pub const VT_LEN_DX8_CF: u64 = 5
+pub const VT_BASE_DX8_MAIN: u64 = 5
+pub const VT_LEN_DX8_MAIN: u64 = 26
+pub const VT_BASE_D3DX8: u64 = 31
+pub const VT_LEN_D3DX8: u64 = 76
+pub const VT_BASE_GC_SESSION_FACTORY: u64 = 107
+pub const VT_LEN_GC_SESSION_FACTORY: u64 = 7
+pub const VT_BASE_GC_SESSION_STATICS: u64 = 114
+pub const VT_LEN_GC_SESSION_STATICS: u64 = 7
+pub const VT_BASE_GC_GENERIC_FACTORY: u64 = 121
+pub const VT_LEN_GC_GENERIC_FACTORY: u64 = 7
+pub const VT_BASE_GC_POOL_STATICS1: u64 = 128
+pub const VT_LEN_GC_POOL_STATICS1: u64 = 7
+pub const VT_BASE_GC_POOL_STATICS2: u64 = 135
+pub const VT_LEN_GC_POOL_STATICS2: u64 = 7
+pub const VT_BASE_GC_ITEM_STATICS1: u64 = 142
+pub const VT_LEN_GC_ITEM_STATICS1: u64 = 7
+pub const VT_BASE_GC_ITEM_STATICS2: u64 = 149
+pub const VT_LEN_GC_ITEM_STATICS2: u64 = 8
+
+/// Total synthetic COM vtable slots across `dx8vb.dll` (107) and `graphicscapture.dll` (50).
+pub const VTABLE_SLOT_COUNT: u64 = 157
+/// Exclusive upper slot index covering both exports and COM vtable thunks.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Exclusive upper bound of the populated default dispatch band (`0xFFFF_4000_8F00_29D0`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+// ---------------------------------------------------------------------------
+// Registration & Win64 ABI dispatch structs
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for an exported global data symbol (`data_exports` returns empty).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 call registers (`rcx..r9`, `rsp`) plus the low 64 IEEE-754 bits of
+/// `xmm0..xmm3` for floating-point parameters (72 B; intentionally non-`Copy`).
+///
+/// Under Win64 x64 `HostCall`, parameter `i` (`0..4`) arrives in `rcx..r9`
+/// (integer/pointer) or `xmm0..xmm3` (`f32` in low 32 bits, `f64` in all 64 bits).
+/// Parameter `4 + k` (`k >= 0`) arrives at `[rsp + 0x20 + k * 8]` regardless of type.
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx: rcx, rdx: rdx, r8: r8, r9: r9, rsp: rsp }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args {
+        rcx: rcx
+        rdx: rdx
+        r8: r8
+        r9: r9
+        rsp: rsp
+        xmm0: xmm0
+        xmm1: xmm1
+        xmm2: xmm2
+        xmm3: xmm3
+    }
+}
+
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3)
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8u64)).ok() ?? 0u64
+    }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, adj)
+}
+
+pub fn Win64Args.from_callee_entry_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8u64)).ok() ?? 0u64
+    }
+    Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, adj, xmm0, xmm1, xmm2, xmm3)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+/// Read Win64 stack argument `4 + k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = (try port_bytes.checked_mul_u64(k, 8u64)).ok() else { return 0u64 }
+    let .Some(disp) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)).ok() else { return 0u64 }
+    let .Some(addr) = (try port_bytes.checked_add_u64(a.rsp, disp)).ok() else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u8_arg(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+priv fn u8_to_i8(v: u8) -> i8 {
+    if v >= 128u8 { (v.to_i32() - 256i32).to_i8() } else { v.to_i8() }
+}
+
+priv fn u16_to_i16(v: u16) -> i16 {
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+pub fn Win64Args.i8_arg(a: Win64Args, index: u64) -> i8 needs { port_guest_mem.GuestMemSys } {
+    u8_to_i8(low_u8(a.arg(index)))
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i16_arg(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16(low_u16(a.arg(index)))
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.f32_arg(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f32.from_bits(low_u32(raw))
+}
+
+pub fn Win64Args.f64_arg(a: Win64Args, index: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f64.from_bits(raw)
+}
+
+/// Win64 return value produced by `dispatch_va` / `dispatch_va_with_host` (24 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+pub fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+pub fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+pub fn ret_void() -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_u8(v: u8) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_i32(v: i32) -> DispatchResult {
+    DispatchResult { rax: i32_to_rax(v), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: i32_to_rax(hr), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_bool(b: bool) -> DispatchResult {
+    DispatchResult { rax: if b { 1u64 } else { 0u64 }, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_f32(v: f32) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: std.f32.to_bits(v).to_u64(), returns_xmm0: true }
+}
+
+pub fn ret_f64(v: f64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: std.f64.to_bits(v), returns_xmm0: true }
+}
+
+// ---------------------------------------------------------------------------
+// Host service hook (`Gfx2Host`, default `.Unavailable`, fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Active OpenGL context identifiers reported by `Gfx2Host.gl_current_context`.
+@derive(Copy, Default, Eq, Show)
+pub struct GlContextIds {
+    pub ctx_id: u64 = 0u64
+    pub share_group_id: u64 = 0u64
+    pub programmable: bool = false
+    pub array_buffer_bound: bool = false
+    pub element_buffer_bound: bool = false
+    pub in_begin: bool = false
+}
+
+/// Snapshot of `GLUtesselator` scalar properties owned by `win32-opengl32`.
+@derive(Copy, Default)
+pub struct GluTessProps {
+    pub winding_rule: u32 = 100130u32
+    pub boundary_only: bool = false
+    pub tolerance: f64 = 0.0
+    pub normal: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+/// Result of `Gfx2Host.gdi_create_dib_section`.
+@derive(Copy, Default, Eq, Show)
+pub struct GdiDibResult {
+    pub hbitmap: u64 = 0u64
+    pub bits_va: u64 = 0u64
+}
+
+/// Snapshot of a `DIBSECTION` returned by `Gfx2Host.gdi_get_dib_section_info`.
+@derive(Copy, Default, Eq, Show)
+pub struct GdiDibSectionInfo {
+    pub bits_va: u64 = 0u64
+    pub bmi_header: [u8; 40] = [0u8; 40]
+}
+
+/// Decoupled host bridge connecting `win32_t3_gfx_2` to `port-runner` (guest
+/// heap, OLEAUT32 BSTR/SafeArray, WinRT HSTRING, `d3d8`, `gdi32`, guest callback
+/// invocation, and `win32-opengl32` / `opengl-metal` context state).
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service Gfx2Host default Gfx2Host.Unavailable {
+    // Heap / COM / OLEAUT32 / WinRT / D3D8 / guest callback hooks
+    fn heap_alloc(size: u64, zero: bool) -> u64
+    fn heap_realloc(ptr: u64, size: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64)
+    fn co_task_mem_alloc(size: u64) -> u64
+    fn sys_string_len(bstr_va: u64) -> Option<u32>
+    fn sys_alloc_string_len(units: [u16]) -> Option<u64>
+    fn safe_array_access_data(psa_va: u64, pp_data_va: u64) -> i32
+    fn safe_array_unlock(psa_va: u64) -> i32
+    fn direct3d_create8(sdk_version: u32) -> u64
+    fn winrt_get_string(hstring: u64) -> Option<str>
+    fn winrt_create_string(text: str) -> Option<u64>
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // GDI32 hooks (cards.dll and wing32.dll)
+    fn gdi_create_compatible_dc(hdc: u64) -> u64
+    fn gdi_delete_dc(hdc: u64) -> bool
+    fn gdi_delete_object(hobj: u64) -> bool
+    fn gdi_select_object(hdc: u64, hobj: u64) -> u64
+    fn gdi_get_object_type(hobj: u64) -> u32
+    fn gdi_get_stock_object(index: i32) -> u64
+    fn gdi_create_solid_brush(color: u32) -> u64
+    fn gdi_create_dib_section(hdc: u64, bmi_bytes: [u8], usage: u32) -> Option<GdiDibResult>
+    fn gdi_get_dib_section_info(hbmp: u64) -> Option<GdiDibSectionInfo>
+    fn gdi_set_bk_color(hdc: u64, color: u32) -> u32
+    fn gdi_set_stretch_blt_mode(hdc: u64, mode: i32) -> i32
+    fn gdi_pat_blt(hdc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool
+    fn gdi_bit_blt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> bool
+    fn gdi_stretch_blt(dst: u64, dx: i32, dy: i32, dw: i32, dh: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> bool
+    fn gdi_create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> u64
+    fn gdi_set_rect_rgn(hrgn: u64, l: i32, t: i32, r: i32, b: i32) -> bool
+    fn gdi_combine_rgn(dst: u64, s1: u64, s2: u64, mode: i32) -> i32
+    fn gdi_get_clip_rgn(hdc: u64, hrgn: u64) -> i32
+    fn gdi_ext_select_clip_rgn(hdc: u64, hrgn: u64, mode: i32) -> i32
+    fn gdi_select_clip_rgn(hdc: u64, hrgn: u64) -> i32
+
+    // OpenGL32 / GLU32 coordination hooks (bridges to win32-opengl32)
+    fn gl_current_context() -> Option<GlContextIds>
+    fn gl_set_error(err: u32)
+    fn gl_resolve_proc(name: str) -> u64
+    fn gl_get_state_f64(pname: u32) -> Option<Vec<f64>>
+    fn gl_begin(mode: u32)
+    fn gl_end()
+    fn gl_vertex4d(x: f64, y: f64, z: f64, w: f64)
+    fn gl_color4f(r: f32, g: f32, b: f32, a: f32)
+    fn gl_normal3f(x: f32, y: f32, z: f32)
+    fn gl_texcoord4d(s: f64, t: f64, r: f64, q: f64)
+    fn gl_enable(cap: u32)
+    fn gl_disable(cap: u32)
+    fn gl_set_client_state(array: u32, enabled: bool)
+    fn gl_matrix_mode(mode: u32)
+    fn gl_load_identity()
+    fn gl_load_matrixd(m: [f64])
+    fn gl_mult_matrixd(m: [f64])
+    fn gl_push_matrix()
+    fn gl_pop_matrix()
+    fn gl_bind_texture(target: u32, tex: u32)
+    fn gl_is_texture(tex: u32) -> bool
+    fn gl_bound_texture_2d() -> u32
+    fn gl_tex_image_2d(
+        target: u32,
+        level: i32,
+        internal_fmt: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        data_type: u32,
+        pixels_va: u64,
+    )
+    fn gl_tex_parameteri(target: u32, pname: u32, param: i32)
+    fn gl_tex_parameterf(target: u32, pname: u32, param: f32)
+    fn gl_get_tex_parameteri(target: u32, pname: u32) -> Option<i32>
+    fn gl_get_tex_parameterf(target: u32, pname: u32) -> Option<f32>
+    fn gl_get_tex_level_parameteri(target: u32, level: i32, pname: u32) -> Option<i32>
+    fn gl_get_tex_image(target: u32, level: i32, format: u32, data_type: u32, pixels_va: u64)
+    fn gl_pixel_storei(pname: u32, param: i32)
+    fn gl_clear_color(r: f32, g: f32, b: f32, a: f32)
+    fn gl_clear(mask: u32)
+    fn gl_push_attrib(mask: u32) -> bool
+    fn gl_pop_attrib() -> bool
+    fn gl_push_client_attrib(mask: u32) -> bool
+    fn gl_pop_client_attrib() -> bool
+    fn glu_tess_query_props(tess: u64) -> Option<GluTessProps>
+    fn glu_nurbs_exists(nobj: u64) -> bool
+}
+
+/// Default fail-closed `Gfx2Host` implementation.
+pub layer Gfx2Host.Unavailable: Gfx2Host {
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) {}
+    fn co_task_mem_alloc(_size: u64) -> u64 { 0u64 }
+    fn sys_string_len(_bstr_va: u64) -> Option<u32> { .None }
+    fn sys_alloc_string_len(_units: [u16]) -> Option<u64> { .None }
+    fn safe_array_access_data(_psa_va: u64, _pp_data_va: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn safe_array_unlock(_psa_va: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn direct3d_create8(_sdk_version: u32) -> u64 { 0u64 }
+    fn winrt_get_string(_hstring: u64) -> Option<str> { .None }
+    fn winrt_create_string(_text: str) -> Option<u64> { .None }
+    fn call_guest8(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn gdi_delete_object(_hobj: u64) -> bool { false }
+    fn gdi_select_object(_hdc: u64, _hobj: u64) -> u64 { 0u64 }
+    fn gdi_get_object_type(_hobj: u64) -> u32 { 0u32 }
+    fn gdi_get_stock_object(_index: i32) -> u64 { 0u64 }
+    fn gdi_create_solid_brush(_color: u32) -> u64 { 0u64 }
+    fn gdi_create_dib_section(_hdc: u64, _bmi_bytes: [u8], _usage: u32) -> Option<GdiDibResult> { .None }
+    fn gdi_get_dib_section_info(_hbmp: u64) -> Option<GdiDibSectionInfo> { .None }
+    fn gdi_set_bk_color(_hdc: u64, _color: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn gdi_set_stretch_blt_mode(_hdc: u64, _mode: i32) -> i32 { 0i32 }
+    fn gdi_pat_blt(_hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool { false }
+    fn gdi_bit_blt(_dst: u64, _x: i32, _y: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32) -> bool { false }
+    fn gdi_stretch_blt(_dst: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32, _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _rop: u32) -> bool { false }
+    fn gdi_create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0u64 }
+    fn gdi_set_rect_rgn(_hrgn: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> bool { false }
+    fn gdi_combine_rgn(_dst: u64, _s1: u64, _s2: u64, _mode: i32) -> i32 { 0i32 }
+    fn gdi_get_clip_rgn(_hdc: u64, _hrgn: u64) -> i32 { -1i32 }
+    fn gdi_ext_select_clip_rgn(_hdc: u64, _hrgn: u64, _mode: i32) -> i32 { 0i32 }
+    fn gdi_select_clip_rgn(_hdc: u64, _hrgn: u64) -> i32 { 0i32 }
+
+    fn gl_current_context() -> Option<GlContextIds> { .None }
+    fn gl_set_error(_err: u32) {}
+    fn gl_resolve_proc(_name: str) -> u64 { 0u64 }
+    fn gl_get_state_f64(_pname: u32) -> Option<Vec<f64>> { .None }
+    fn gl_begin(_mode: u32) {}
+    fn gl_end() {}
+    fn gl_vertex4d(_x: f64, _y: f64, _z: f64, _w: f64) {}
+    fn gl_color4f(_r: f32, _g: f32, _b: f32, _a: f32) {}
+    fn gl_normal3f(_x: f32, _y: f32, _z: f32) {}
+    fn gl_texcoord4d(_s: f64, _t: f64, _r: f64, _q: f64) {}
+    fn gl_enable(_cap: u32) {}
+    fn gl_disable(_cap: u32) {}
+    fn gl_set_client_state(_array: u32, _enabled: bool) {}
+    fn gl_matrix_mode(_mode: u32) {}
+    fn gl_load_identity() {}
+    fn gl_load_matrixd(_m: [f64]) {}
+    fn gl_mult_matrixd(_m: [f64]) {}
+    fn gl_push_matrix() {}
+    fn gl_pop_matrix() {}
+    fn gl_bind_texture(_target: u32, _tex: u32) {}
+    fn gl_is_texture(_tex: u32) -> bool { false }
+    fn gl_bound_texture_2d() -> u32 { 0u32 }
+    fn gl_tex_image_2d(
+        _target: u32, _level: i32, _internal_fmt: i32, _width: i32, _height: i32,
+        _border: i32, _format: u32, _data_type: u32, _pixels_va: u64,
+    ) {}
+    fn gl_tex_parameteri(_target: u32, _pname: u32, _param: i32) {}
+    fn gl_tex_parameterf(_target: u32, _pname: u32, _param: f32) {}
+    fn gl_get_tex_parameteri(_target: u32, _pname: u32) -> Option<i32> { .None }
+    fn gl_get_tex_parameterf(_target: u32, _pname: u32) -> Option<f32> { .None }
+    fn gl_get_tex_level_parameteri(_target: u32, _level: i32, _pname: u32) -> Option<i32> { .None }
+    fn gl_get_tex_image(_target: u32, _level: i32, _format: u32, _data_type: u32, _pixels_va: u64) {}
+    fn gl_pixel_storei(_pname: u32, _param: i32) {}
+    fn gl_clear_color(_r: f32, _g: f32, _b: f32, _a: f32) {}
+    fn gl_clear(_mask: u32) {}
+    fn gl_push_attrib(_mask: u32) -> bool { false }
+    fn gl_pop_attrib() -> bool { false }
+    fn gl_push_client_attrib(_mask: u32) -> bool { false }
+    fn gl_pop_client_attrib() -> bool { false }
+    fn glu_tess_query_props(_tess: u64) -> Option<GluTessProps> { .None }
+    fn glu_nurbs_exists(_nobj: u64) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory & arithmetic helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_off(base: u64, index: u64, elem_size: u64) -> Option<u64> {
+    let delta = checked_mul64(index, elem_size)?
+    checked_add64(base, delta)
+}
+
+priv fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len).is_some()
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+priv fn guest_rd_i8(addr: u64) -> Option<i8> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u8(addr) {
+        .Some(v) => .Some(u8_to_i8(v))
+        .None => .None
+    }
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn guest_rd_i16(addr: u64) -> Option<i16> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u16(addr) {
+        .Some(v) => .Some(u16_to_i16(v))
+        .None => .None
+    }
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(bits) => .Some(std.f32.from_bits(bits))
+        .None => .None
+    }
+}
+
+priv fn guest_rd_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u64(addr) {
+        .Some(bits) => .Some(std.f64.from_bits(bits))
+        .None => .None
+    }
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+priv fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, std.f32.to_bits(v))
+}
+
+priv fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, std.f64.to_bits(v))
+}
+
+priv fn guest_zero_out_ptr(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        let _ = guest_wr_u64(addr, 0u64)
+    }
+}
+
+priv fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_span_ok(addr, len) { return .None }
+    let out = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut out.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return true }
+    if !guest_span_ok(addr, data.len()) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn guest_fill_bytes(addr: u64, byte: u8, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.fill(addr, byte, len)).is_ok()
+}
+
+priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let raw = guest_rd_bytes(addr, 16u64)?
+    (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
+}
+
+priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    guest_wr_bytes(addr, raw)
+}
+
+priv fn free_vm_region(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 && len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(addr, len)).is_ok()
+    }
+}
+
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps == 0u64 { 4096u64 } else { ps }
+}
+
+priv fn pack_u32_pair(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn make_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+priv fn push_hex_upper_u32(mut s: str, val: u32, digits: u64) {
+    let hex = "0123456789ABCDEF"
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        let nib = ((val >> (i.to_u32() * 4u32)) & 0xFu32).to_u64()
+        s.push(hex[nib..nib + 1u64])
+    }
+}
+
+priv fn push_hex_upper_u8(mut s: str, val: u8) {
+    push_hex_upper_u32(mut s, val.to_u32(), 2u64)
+}

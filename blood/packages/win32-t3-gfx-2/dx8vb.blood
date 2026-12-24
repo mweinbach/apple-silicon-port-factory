@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/dx8vb.rs`.
+// Derived from Wine `dlls/dx8vb/` (dx8vb.spec, dx8vb.c).
+// Copyright 2017 Fabian Maurer.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `dx8vb.dll`: DirectX 8 for Visual Basic — memory, SafeArray, VB byte-buffer
+/// serialization, D3D8 vertex/index buffer transfer helpers, and COM server
+/// (`CLSID_DirectX8` / `IDirectX8`, `CLSID_D3DX8` / `ID3DX8`, `IClassFactory`;
+/// `107` total COM vtable slots).
+///
+/// The 113 `VB_D3DX*` and 4 `VB_D3DColor*` functions live in `dx8vb_math.blood`.
+namespace win32_t3_gfx_2
+
+priv const D3D_SDK_VERSION_8: u32 = 220
+priv const MAX_VB_BUFFER_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+pub fn clsid_d3dx8() -> port_bytes.Guid {
+    make_guid(0x5835_6C5Du32, 0x0BFDu16, 0x48EDu16, [0x93u8, 0xC5u8, 0xF4u8, 0x52u8, 0x0Bu8, 0x62u8, 0x33u8, 0xDEu8])
+}
+
+pub fn iid_id3dx8() -> port_bytes.Guid {
+    make_guid(0x3AC5_0043u32, 0xCF82u16, 0x4C44u16, [0x86u8, 0x2Eu8, 0xB2u8, 0x06u8, 0xB4u8, 0xF0u8, 0x33u8, 0x01u8])
+}
+
+pub fn clsid_directx8() -> port_bytes.Guid {
+    make_guid(0xE7FF_1300u32, 0x96A5u16, 0x11D3u16, [0xACu8, 0x85u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0xC6u8, 0x02u8])
+}
+
+pub fn iid_idirectx8() -> port_bytes.Guid {
+    make_guid(0xE7FF_1301u32, 0x96A5u16, 0x11D3u16, [0xACu8, 0x85u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0xC6u8, 0x02u8])
+}
+
+// ---------------------------------------------------------------------------
+// Memory, SafeArray, and D3D8 Buffer Helpers
+// ---------------------------------------------------------------------------
+
+pub fn dx8_copy_memory(
+    dst_va: u64,
+    src_va: u64,
+    byte_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if byte_len == 0u32 { return win32_abi_core.S_OK }
+    let n = byte_len.to_u64()
+    if !guest_span_ok(dst_va, n) || !guest_span_ok(src_va, n) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if (try port_guest_mem.move_bytes(dst_va, src_va, n)).is_err() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn dx8_lock_array8(
+    psa_ptr_va: u64,
+    pp_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    guest_zero_out_ptr(pp_data_va)
+    if psa_ptr_va == 0u64 || pp_data_va == 0u64 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(arr_va) = guest_rd_u64(psa_ptr_va) else { return win32_abi_core.E_INVALIDARG }
+    if arr_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    Gfx2Host.safe_array_access_data(arr_va, pp_data_va)
+}
+
+pub fn dx8_unlock_array8(psa_ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if psa_ptr_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(arr_va) = guest_rd_u64(psa_ptr_va) else { return win32_abi_core.E_INVALIDARG }
+    if arr_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    Gfx2Host.safe_array_unlock(arr_va)
+}
+
+priv fn dx8_buffer_transfer_lock_copy(
+    obj_va: u64,
+    offset: u32,
+    size: u32,
+    flags: u32,
+    data_va: u64,
+    is_set: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if obj_va == 0u64 || data_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    if size == 0u32 { return win32_abi_core.S_OK }
+    let .Some(vtbl_va) = guest_rd_u64(obj_va) else { return win32_abi_core.E_FAIL }
+    if vtbl_va == 0u64 { return win32_abi_core.E_FAIL }
+    let .Some(lock_slot_va) = checked_off(vtbl_va, 11u64, 8u64) else { return win32_abi_core.E_FAIL }
+    let .Some(unlock_slot_va) = checked_off(vtbl_va, 12u64, 8u64) else { return win32_abi_core.E_FAIL }
+    let .Some(lock_fn) = guest_rd_u64(lock_slot_va) else { return win32_abi_core.E_FAIL }
+    let .Some(unlock_fn) = guest_rd_u64(unlock_slot_va) else { return win32_abi_core.E_FAIL }
+    if lock_fn == 0u64 { return win32_abi_core.E_FAIL }
+    let ps = host_page_size()
+    let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(scratch, 0u64)
+    let lock_res = Gfx2Host.call_guest8(
+        lock_fn,
+        obj_va,
+        offset.to_u64(),
+        size.to_u64(),
+        scratch,
+        flags.to_u64(),
+        0u64,
+        0u64,
+        0u64,
+    )
+    let locked_ptr = guest_rd_u64(scratch) ?? 0u64
+    free_vm_region(scratch, ps)
+    let .Some(hr_raw) = lock_res else { return win32_abi_core.E_FAIL }
+    let hr = low_i32(hr_raw)
+    if hr < 0i32 { return hr }
+    if locked_ptr != 0u64 {
+        let n = size.to_u64()
+        if is_set {
+            let _ = (try port_guest_mem.copy(locked_ptr, data_va, n)).is_ok()
+        } else {
+            let _ = (try port_guest_mem.copy(data_va, locked_ptr, n)).is_ok()
+        }
+    }
+    if unlock_fn != 0u64 {
+        let _ = Gfx2Host.call_guest8(unlock_fn, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn dx8_vb_set_data(obj: u64, off: u32, sz: u32, fl: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    dx8_buffer_transfer_lock_copy(obj, off, sz, fl, data, true)
+}
+
+pub fn dx8_vb_get_data(obj: u64, off: u32, sz: u32, fl: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    dx8_buffer_transfer_lock_copy(obj, off, sz, fl, data, false)
+}
+
+pub fn dx8_mesh_buf_unimpl(mesh: u64, data: u64) -> i32 {
+    if mesh == 0u64 || data == 0u64 { return win32_abi_core.E_INVALIDARG }
+    win32_abi_core.E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// VB Byte-Buffer Serialization
+// ---------------------------------------------------------------------------
+
+pub fn dx8_vb_new_buffer(
+    mut st: Gfx2State,
+    pp_buf_va: u64,
+    offset_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(pp_buf_va)
+    if pp_buf_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let h = st.dx8_next_buf_handle
+    st.dx8_next_buf_handle = h + 4u64
+    let empty: Vec<u8> = []
+    st.dx8_buffers.insert(h, move empty)
+    let _ = guest_wr_u64(pp_buf_va, h)
+    if offset_va != 0u64 {
+        let _ = guest_wr_i32(offset_va, 0i32)
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dx8_buf_write_slice(
+    mut st: Gfx2State,
+    pp_buf_va: u64,
+    src: [u8],
+    offset_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let len = src.len()
+    let .Some(cur_i32) = guest_rd_i32(offset_va) else { return win32_abi_core.E_INVALIDARG }
+    if cur_i32 < 0i32 { return win32_abi_core.E_INVALIDARG }
+    let cur = cur_i32.cast_unsigned().to_u64()
+    let .Some(end) = checked_add64(cur, len) else { return win32_abi_core.E_INVALIDARG }
+    if end > MAX_VB_BUFFER_BYTES { return win32_abi_core.E_INVALIDARG }
+    let .Some(raw_h) = guest_rd_u64(pp_buf_va) else { return win32_abi_core.E_INVALIDARG }
+    let handle = raw_h
+    let created = false
+    let buf: Vec<u8> = if raw_h == 0u64 {
+        handle = st.dx8_next_buf_handle
+        st.dx8_next_buf_handle = handle + 4u64
+        created = true
+        []
+    } else {
+        let .Some(existing) = st.dx8_buffers.remove(raw_h) else {
+            return win32_abi_core.E_INVALIDARG
+        }
+        move existing
+    }
+    if end > buf.len() {
+        buf.resize_u8(end, 0u8)
+    }
+    for i in 0u64..len {
+        buf[cur + i] = src[i]
+    }
+    st.dx8_buffers.insert(handle, move buf)
+    if created {
+        let _ = guest_wr_u64(pp_buf_va, handle)
+    }
+    let _ = guest_wr_i32(offset_va, low_u32(end).cast_signed())
+    win32_abi_core.S_OK
+}
+
+pub fn dx8_vb_add_data_to_buffer(
+    mut st: Gfx2State,
+    pp_buf_va: u64,
+    data_va: u64,
+    len_u32: u32,
+    offset_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_buf_va == 0u64 || offset_va == 0u64 || (len_u32 > 0u32 && data_va == 0u64) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let len = len_u32.to_u64()
+    if len > MAX_VB_BUFFER_BYTES { return win32_abi_core.E_INVALIDARG }
+    let .Some(cur_i32) = guest_rd_i32(offset_va) else { return win32_abi_core.E_INVALIDARG }
+    if cur_i32 < 0i32 { return win32_abi_core.E_INVALIDARG }
+    let .Some(end) = checked_add64(cur_i32.cast_unsigned().to_u64(), len) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if end > MAX_VB_BUFFER_BYTES { return win32_abi_core.E_INVALIDARG }
+    let .Some(raw) = guest_rd_bytes(data_va, len) else { return win32_abi_core.E_INVALIDARG }
+    dx8_buf_write_slice(mut st, pp_buf_va, raw.view_of(), offset_va)
+}
+
+pub fn dx8_vb_add_string_to_buffer(
+    mut st: Gfx2State,
+    pp_buf_va: u64,
+    bstr_va: u64,
+    offset_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if pp_buf_va == 0u64 || offset_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(cur_i32) = guest_rd_i32(offset_va) else { return win32_abi_core.E_INVALIDARG }
+    if cur_i32 < 0i32 { return win32_abi_core.E_INVALIDARG }
+    let char_len: u32 = if bstr_va == 0u64 {
+        0u32
+    } else {
+        let .Some(n) = Gfx2Host.sys_string_len(bstr_va) else {
+            return win32_abi_core.E_NOTIMPL
+        }
+        n
+    }
+    let byte_len = char_len.to_u64() * 2u64
+    let .Some(total_add) = checked_add64(byte_len, 4u64) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(final_end) = checked_add64(cur_i32.cast_unsigned().to_u64(), total_add) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if final_end > MAX_VB_BUFFER_BYTES { return win32_abi_core.E_INVALIDARG }
+    let len_bytes = [0u8; 4]
+    let _ = (try port_bytes.write_u32_le(mut len_bytes, 0u64, char_len)).is_ok()
+    let hr = dx8_buf_write_slice(mut st, pp_buf_va, len_bytes, offset_va)
+    if hr < 0i32 { return hr }
+    if char_len > 0u32 {
+        let .Some(raw) = guest_rd_bytes(bstr_va, byte_len) else { return win32_abi_core.E_INVALIDARG }
+        return dx8_buf_write_slice(mut st, pp_buf_va, raw.view_of(), offset_va)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn dx8_vb_get_data_from_buffer(
+    st: Gfx2State,
+    pp_buf_va: u64,
+    data_va: u64,
+    len_u32: u32,
+    offset_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_buf_va == 0u64 || offset_va == 0u64 || (len_u32 > 0u32 && data_va == 0u64) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(handle) = guest_rd_u64(pp_buf_va) else { return win32_abi_core.E_INVALIDARG }
+    if handle == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(cur_i32) = guest_rd_i32(offset_va) else { return win32_abi_core.E_INVALIDARG }
+    if cur_i32 < 0i32 { return win32_abi_core.E_INVALIDARG }
+    let cur = cur_i32.cast_unsigned().to_u64()
+    let len = len_u32.to_u64()
+    let .Some(end) = checked_add64(cur, len) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(buf) = st.dx8_buffers.get_view(handle) else { return win32_abi_core.E_INVALIDARG }
+    if end > buf.len() { return win32_abi_core.E_INVALIDARG }
+    if len > 0u64 {
+        let slice = buf.slice(cur, end)
+        if !guest_wr_bytes(data_va, slice.view_of()) { return win32_abi_core.E_INVALIDARG }
+    }
+    let _ = guest_wr_i32(offset_va, low_u32(end).cast_signed())
+    win32_abi_core.S_OK
+}
+
+pub fn dx8_vb_get_string_from_buffer(
+    st: Gfx2State,
+    pp_buf_va: u64,
+    offset_va: u64,
+    out_bstr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if out_bstr_va == 0u64 { return win32_abi_core.E_POINTER }
+    guest_zero_out_ptr(out_bstr_va)
+    if pp_buf_va == 0u64 || offset_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(handle) = guest_rd_u64(pp_buf_va) else { return win32_abi_core.E_INVALIDARG }
+    if handle == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(cur_i32) = guest_rd_i32(offset_va) else { return win32_abi_core.E_INVALIDARG }
+    if cur_i32 < 0i32 { return win32_abi_core.E_INVALIDARG }
+    let cur = cur_i32.cast_unsigned().to_u64()
+    let .Some(buf) = st.dx8_buffers.get_view(handle) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(hdr_end) = checked_add64(cur, 4u64) else { return win32_abi_core.E_INVALIDARG }
+    if hdr_end > buf.len() { return win32_abi_core.E_INVALIDARG }
+    let char_len = std.bytes.load_u32_le(buf.view_of(), cur)
+    let byte_len = char_len.to_u64() * 2u64
+    let .Some(end) = checked_add64(hdr_end, byte_len) else { return win32_abi_core.E_INVALIDARG }
+    if end > buf.len() || end > MAX_VB_BUFFER_BYTES { return win32_abi_core.E_INVALIDARG }
+    let units: Vec<u16> = Vec.with_capacity(char_len.to_u64())
+    for i in 0u64..char_len.to_u64() {
+        units.push(std.bytes.load_u16_le(buf.view_of(), hdr_end + i * 2u64))
+    }
+    let .Some(bstr) = Gfx2Host.sys_alloc_string_len(units.view_of()) else {
+        return win32_abi_core.E_NOTIMPL
+    }
+    let _ = guest_wr_u64(out_bstr_va, bstr)
+    let _ = guest_wr_i32(offset_va, low_u32(end).cast_signed())
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// COM Vtables: IClassFactory, IDirectX8 (26), ID3DX8 (76)
+// ---------------------------------------------------------------------------
+
+priv fn dx8_simple_qi(
+    mut st: Gfx2State,
+    base_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    expected_iid: port_bytes.Guid,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    guest_zero_out_ptr(ppv_va)
+    if st.com_objs.lookup(base_va).is_none() { return win32_abi_core.E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
+    if iid == iid_iunknown() || iid == expected_iid {
+        let _ = com_add_ref_base(mut st, base_va)
+        let _ = guest_wr_u64(ppv_va, base_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_NOINTERFACE
+}
+
+priv fn dx8_format_new_guid_v4() -> str needs { port_guest_mem.GuestMemSys } {
+    let lo = port_guest_mem.random_u64()
+    let hi = port_guest_mem.random_u64()
+    let b = [0u8; 16]
+    let _ = (try port_bytes.write_u64_le(mut b, 0u64, lo)).is_ok()
+    let _ = (try port_bytes.write_u64_le(mut b, 8u64, hi)).is_ok()
+    b[7] = (b[7] & 0x0Fu8) | 0x40u8
+    b[8] = (b[8] & 0x3Fu8) | 0x80u8
+    let d1 = std.bytes.load_u32_le(b, 0u64)
+    let d2 = std.bytes.load_u16_le(b, 4u64).to_u32()
+    let d3 = std.bytes.load_u16_le(b, 6u64).to_u32()
+    let s: str = "{"
+    push_hex_upper_u32(mut s, d1, 8u64)
+    s.push("-")
+    push_hex_upper_u32(mut s, d2, 4u64)
+    s.push("-")
+    push_hex_upper_u32(mut s, d3, 4u64)
+    s.push("-")
+    push_hex_upper_u8(mut s, b[8])
+    push_hex_upper_u8(mut s, b[9])
+    s.push("-")
+    for i in 10u64..16u64 {
+        push_hex_upper_u8(mut s, b[i])
+    }
+    s.push("}")
+    s
+}
+
+priv fn dx8_dispatch_cf(
+    mut st: Gfx2State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this = a.rcx
+    match slot {
+        0u64 => ret_hr(dx8_simple_qi(mut st, this, a.rdx, a.r8, iid_iclass_factory()))
+        1u64 => ret_u32(com_add_ref_base(mut st, this))
+        2u64 => ret_u32(com_release_base(mut st, this))
+        3u64 => {
+            let outer = a.rdx
+            let riid_va = a.r8
+            let ppv_va = a.r9
+            guest_zero_out_ptr(ppv_va)
+            if this == 0u64 || ppv_va == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            if outer != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+            let .Some(entry) = st.com_objs.lookup(this) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let (kind, vbase, exp_iid) = match entry.kind {
+                .Dx8ClassFactoryDirectX8 => (ComObjKind.DirectX8, VT_BASE_DX8_MAIN, iid_idirectx8())
+                .Dx8ClassFactoryD3DX8 => (ComObjKind.D3DX8, VT_BASE_D3DX8, iid_id3dx8())
+                _ => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let .Some(obj) = spawn_com_obj(mut st, kind, vbase, .None, .None) else {
+                return ret_hr(win32_abi_core.E_OUTOFMEMORY)
+            }
+            let hr = dx8_simple_qi(mut st, obj, riid_va, ppv_va, exp_iid)
+            let _ = com_release_base(mut st, obj)
+            ret_hr(hr)
+        }
+        4u64 => {
+            if st.com_objs.lookup(this).is_none() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if low_i32(a.rdx) != 0i32 {
+                st.dx8_active_locks = std.u32.saturating_add(st.dx8_active_locks, 1u32)
+            } else {
+                st.dx8_active_locks = std.u32.saturating_sub(st.dx8_active_locks, 1u32)
+            }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dx8_dispatch_main(
+    mut st: Gfx2State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let this = a.rcx
+    match slot {
+        0u64 => ret_hr(dx8_simple_qi(mut st, this, a.rdx, a.r8, iid_idirectx8()))
+        1u64 => ret_u32(com_add_ref_base(mut st, this))
+        2u64 => ret_u32(com_release_base(mut st, this))
+        3u64 | 4u64 => {
+            guest_zero_out_ptr(a.r8)
+            ret_hr(win32_abi_core.E_NOTIMPL)
+        }
+        11u64 => {
+            if st.com_objs.lookup(this).is_none() || a.r8 == 0u64 {
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let id = st.dx8_next_event_id
+            st.dx8_next_event_id = id + 1i32
+            st.dx8_events.insert(id, false)
+            let _ = guest_wr_i32(a.r8, id)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        12u64 => {
+            if st.com_objs.lookup(this).is_none() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let eid = low_i32(a.rdx)
+            if st.dx8_events.contains(eid) {
+                st.dx8_events.insert(eid, true)
+                ret_hr(win32_abi_core.S_OK)
+            } else {
+                ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+        }
+        13u64 => {
+            if st.com_objs.lookup(this).is_none() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let eid = low_i32(a.rdx)
+            if st.dx8_events.remove(eid).is_some() {
+                ret_hr(win32_abi_core.S_OK)
+            } else {
+                ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+        }
+        14u64 => {
+            if st.com_objs.lookup(this).is_none() || a.rdx == 0u64 {
+                return ret_hr(win32_abi_core.E_POINTER)
+            }
+            let s = dx8_format_new_guid_v4()
+            let units = win32_rt_base.utf8_to_utf16_units(s)
+            let .Some(bstr) = Gfx2Host.sys_alloc_string_len(units.view_of()) else {
+                guest_zero_out_ptr(a.rdx)
+                return ret_hr(win32_abi_core.E_NOTIMPL)
+            }
+            let _ = guest_wr_u64(a.rdx, bstr)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        23u64 => {
+            guest_zero_out_ptr(a.rdx)
+            if st.com_objs.lookup(this).is_none() || a.rdx == 0u64 {
+                return ret_hr(win32_abi_core.E_POINTER)
+            }
+            let d3d = Gfx2Host.direct3d_create8(D3D_SDK_VERSION_8)
+            if d3d == 0u64 { return ret_hr(win32_abi_core.E_FAIL) }
+            let _ = guest_wr_u64(a.rdx, d3d)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => {
+            guest_zero_out_ptr(a.rdx)
+            ret_hr(win32_abi_core.E_NOTIMPL)
+        }
+    }
+}
+
+priv fn dx8_get_fvf_vertex_size(
+    fvf: i32,
+    out_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_size_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let f = fvf.cast_unsigned()
+    let sz: u32 = match f & 0x000Eu32 {
+        0x0002u32 => 12u32
+        0x0004u32 => 16u32
+        0x0006u32 => 16u32
+        0x0008u32 => 20u32
+        0x000Au32 => 24u32
+        0x000Cu32 => 28u32
+        0x000Eu32 => 32u32
+        _ => 0u32
+    }
+    if (f & 0x0010u32) != 0u32 { sz += 12u32 }
+    if (f & 0x0020u32) != 0u32 { sz += 4u32 }
+    if (f & 0x0040u32) != 0u32 { sz += 4u32 }
+    if (f & 0x0080u32) != 0u32 { sz += 4u32 }
+    let tex_count = (f & 0x0F00u32) >> 8
+    if tex_count > 8u32 {
+        let _ = guest_wr_i32(out_size_va, 0i32)
+        return win32_abi_core.E_INVALIDARG
+    }
+    for i in 0u64..tex_count.to_u64() {
+        let shift = 16u32 + i.to_u32() * 2u32
+        let bits = (f >> shift) & 3u32
+        sz += match bits {
+            0u32 => 8u32
+            1u32 => 12u32
+            2u32 => 16u32
+            _ => 4u32
+        }
+    }
+    let _ = guest_wr_i32(out_size_va, sz.cast_signed())
+    win32_abi_core.S_OK
+}
+
+priv fn dx8_dispatch_d3dx8(
+    mut st: Gfx2State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let this = a.rcx
+    match slot {
+        0u64 => ret_hr(dx8_simple_qi(mut st, this, a.rdx, a.r8, iid_id3dx8()))
+        1u64 => ret_u32(com_add_ref_base(mut st, this))
+        2u64 => ret_u32(com_release_base(mut st, this))
+        5u64 => {
+            if st.com_objs.lookup(this).is_none() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(dx8_get_fvf_vertex_size(low_i32(a.rdx), a.r8))
+        }
+        8u64 => {
+            if st.com_objs.lookup(this).is_none() || a.r8 == 0u64 {
+                return ret_hr(win32_abi_core.E_POINTER)
+            }
+            let msg: str = "HRESULT 0x"
+            push_hex_upper_u32(mut msg, low_u32(a.rdx), 8u64)
+            let units = win32_rt_base.utf8_to_utf16_units(msg)
+            let .Some(bstr) = Gfx2Host.sys_alloc_string_len(units.view_of()) else {
+                guest_zero_out_ptr(a.r8)
+                return ret_hr(win32_abi_core.E_NOTIMPL)
+            }
+            let _ = guest_wr_u64(a.r8, bstr)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+/// `dx8vb.dll!DllGetClassObject(rclsid, riid, ppv) -> HRESULT`.
+pub fn dx8_dll_get_class_object(
+    mut st: Gfx2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    let kind: ComObjKind = if clsid == clsid_directx8() {
+        .Dx8ClassFactoryDirectX8
+    } else if clsid == clsid_d3dx8() {
+        .Dx8ClassFactoryD3DX8
+    } else {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(cf) = spawn_com_obj(mut st, kind, VT_BASE_DX8_CF, .None, .None) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let hr = dx8_simple_qi(mut st, cf, riid_va, ppv_va, iid_iclass_factory())
+    let _ = com_release_base(mut st, cf)
+    hr
+}
+
+/// `dx8vb.dll!DllCanUnloadNow() -> HRESULT`.
+pub fn dx8_dll_can_unload_now(st: Gfx2State) -> i32 {
+    if st.dx8_active_locks == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE }
+}

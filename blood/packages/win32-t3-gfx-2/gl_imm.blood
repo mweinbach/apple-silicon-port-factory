@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/opengl32.rs`.
+// Derived from Wine `dlls/opengl32/` (opengl32.spec, opengl_norm.c).
+// Copyright (c) 1999 Lionel Ulmer.
+// Copyright (c) 2005 Raphael Junqueira.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `opengl32.dll`: Immediate-mode vertex, color, normal, texture-coordinate,
+/// raster-position, rectangle, and edge-flag entry points (122 exports disjoint
+/// from `win32-opengl32`).
+namespace win32_t3_gfx_2
+
+priv const I32_MAX_F64: f64 = 2147483647.0
+priv const U32_MAX_F64: f64 = 4294967295.0
+
+// ---------------------------------------------------------------------------
+// Core immediate-mode sinks (display-list-aware)
+// ---------------------------------------------------------------------------
+
+pub fn gl_submit_vertex(mut st: Gfx2State, x: f64, y: f64, z: f64, w: f64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if gl_record_list_cmd(mut st, ids.ctx_id, .Vertex([x, y, z, w])) { return }
+    Gfx2Host.gl_vertex4d(x, y, z, w)
+}
+
+pub fn gl_set_color(mut st: Gfx2State, r: f32, g: f32, b: f32, a: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if gl_record_list_cmd(mut st, ids.ctx_id, .Color([r, g, b, a])) { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.current_color = [r, g, b, a]
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    Gfx2Host.gl_color4f(r, g, b, a)
+}
+
+pub fn gl_set_normal(mut st: Gfx2State, x: f32, y: f32, z: f32) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if gl_record_list_cmd(mut st, ids.ctx_id, .Normal([x, y, z])) { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.current_normal = [x, y, z]
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    Gfx2Host.gl_normal3f(x, y, z)
+}
+
+pub fn gl_set_texcoord(mut st: Gfx2State, s: f64, t: f64, r: f64, q: f64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if gl_record_list_cmd(mut st, ids.ctx_id, .TexCoord([s, t, r, q])) { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.current_texcoord = [s, t, r, q]
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+    Gfx2Host.gl_texcoord4d(s, t, r, q)
+}
+
+pub fn gl_set_raster_pos(mut st: Gfx2State, x: f64, y: f64, z: f64, w: f64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.current_raster_pos = [x, y, z, w]
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_draw_rect(mut st: Gfx2State, x1: f64, y1: f64, x2: f64, y2: f64) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    if ids.programmable {
+        Gfx2Host.gl_set_error(GL_INVALID_OPERATION)
+        return
+    }
+    if !gl_record_list_cmd(mut st, ids.ctx_id, .Begin(GL_POLYGON)) {
+        Gfx2Host.gl_begin(GL_POLYGON)
+    }
+    gl_submit_vertex(mut st, x1, y1, 0.0, 1.0)
+    gl_submit_vertex(mut st, x2, y1, 0.0, 1.0)
+    gl_submit_vertex(mut st, x2, y2, 0.0, 1.0)
+    gl_submit_vertex(mut st, x1, y2, 0.0, 1.0)
+    if !gl_record_list_cmd(mut st, ids.ctx_id, .End) {
+        Gfx2Host.gl_end()
+    }
+}
+
+pub fn gl_edge_flag(mut st: Gfx2State, flag: u8) needs { Gfx2Host } {
+    let .Some(ids) = Gfx2Host.gl_current_context() else { return }
+    let c = gl_take_ctx(mut st, ids.ctx_id)
+    c.edge_flag = flag != 0u8
+    gl_put_ctx(mut st, ids.ctx_id, move c)
+}
+
+pub fn gl_edge_flag_v(mut st: Gfx2State, ptr: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if guest_rd_u8(ptr) is .Some(v) { gl_edge_flag(mut st, v) }
+}
+
+// ---------------------------------------------------------------------------
+// Generic unaligned vector readers for immediate-mode `*v` variants
+// ---------------------------------------------------------------------------
+
+priv fn rd_f64_vec_s(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(ptr, count * 2u64) { return .None }
+    let out = defaults
+    for i in 0u64..count { out[i] = guest_rd_i16(ptr + i * 2u64)?.to_f64() }
+    .Some(out)
+}
+
+priv fn rd_f64_vec_i(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(ptr, count * 4u64) { return .None }
+    let out = defaults
+    for i in 0u64..count { out[i] = guest_rd_i32(ptr + i * 4u64)?.to_f64() }
+    .Some(out)
+}
+
+priv fn rd_f64_vec_f(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(ptr, count * 4u64) { return .None }
+    let out = defaults
+    for i in 0u64..count { out[i] = guest_rd_f32(ptr + i * 4u64)?.to_f64() }
+    .Some(out)
+}
+
+priv fn rd_f64_vec_d(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(ptr, count * 8u64) { return .None }
+    let out = defaults
+    for i in 0u64..count { out[i] = guest_rd_f64(ptr + i * 8u64)? }
+    .Some(out)
+}
+
+/// Kind codes for vector reads: `0=s, 1=i, 2=f, 3=d, 4=b, 5=ub, 6=us, 7=ui`.
+priv fn rd_norm_f32_vec(ptr: u64, count: u64, kind: u32, defaults: [f32; 4]) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys } {
+    let out = defaults
+    match kind {
+        0u32 => {
+            if !guest_span_ok(ptr, count * 2u64) { return .None }
+            for i in 0u64..count { out[i] = guest_rd_i16(ptr + i * 2u64)?.to_f32() / 32767.0f32 }
+        }
+        1u32 => {
+            if !guest_span_ok(ptr, count * 4u64) { return .None }
+            for i in 0u64..count { out[i] = (guest_rd_i32(ptr + i * 4u64)?.to_f64() / I32_MAX_F64).to_f32() }
+        }
+        2u32 => {
+            if !guest_span_ok(ptr, count * 4u64) { return .None }
+            for i in 0u64..count { out[i] = guest_rd_f32(ptr + i * 4u64)? }
+        }
+        3u32 => {
+            if !guest_span_ok(ptr, count * 8u64) { return .None }
+            for i in 0u64..count { out[i] = guest_rd_f64(ptr + i * 8u64)?.to_f32() }
+        }
+        4u32 => {
+            if !guest_span_ok(ptr, count) { return .None }
+            for i in 0u64..count { out[i] = guest_rd_i8(ptr + i)?.to_f32() / 127.0f32 }
+        }
+        5u32 => {
+            if !guest_span_ok(ptr, count) { return .None }
+            for i in 0u64..count { out[i] = guest_rd_u8(ptr + i)?.to_f32() / 255.0f32 }
+        }
+        6u32 => {
+            if !guest_span_ok(ptr, count * 2u64) { return .None }
+            for i in 0u64..count { out[i] = guest_rd_u16(ptr + i * 2u64)?.to_f32() / 65535.0f32 }
+        }
+        _ => {
+            if !guest_span_ok(ptr, count * 4u64) { return .None }
+            for i in 0u64..count { out[i] = (guest_rd_u32(ptr + i * 4u64)?.to_f64() / U32_MAX_F64).to_f32() }
+        }
+    }
+    .Some(out)
+}
+
+priv fn rd_f64_vec(ptr: u64, count: u64, kind: u32, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+    match kind {
+        0u32 => rd_f64_vec_s(ptr, count, defaults)
+        1u32 => rd_f64_vec_i(ptr, count, defaults)
+        2u32 => rd_f64_vec_f(ptr, count, defaults)
+        _ => rd_f64_vec_d(ptr, count, defaults)
+    }
+}
+
+pub fn gl_vertex_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if rd_f64_vec(ptr, count, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(v) {
+        gl_submit_vertex(mut st, v[0], v[1], v[2], v[3])
+    }
+}
+
+pub fn gl_texcoord_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if rd_f64_vec(ptr, count, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(v) {
+        gl_set_texcoord(mut st, v[0], v[1], v[2], v[3])
+    }
+}
+
+pub fn gl_raster_pos_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if rd_f64_vec(ptr, count, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(v) {
+        gl_set_raster_pos(mut st, v[0], v[1], v[2], v[3])
+    }
+}
+
+pub fn gl_rect_v(mut st: Gfx2State, p1: u64, p2: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if rd_f64_vec(p1, 2u64, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(a)
+        && rd_f64_vec(p2, 2u64, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(b)
+    {
+        gl_draw_rect(mut st, a[0], a[1], b[0], b[1])
+    }
+}
+
+pub fn gl_color_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if rd_norm_f32_vec(ptr, count, kind, [1.0f32, 1.0f32, 1.0f32, 1.0f32]) is .Some(c) {
+        gl_set_color(mut st, c[0], c[1], c[2], c[3])
+    }
+}
+
+pub fn gl_normal_v(mut st: Gfx2State, ptr: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if rd_norm_f32_vec(ptr, 3u64, kind, [0.0f32, 0.0f32, 1.0f32, 0.0f32]) is .Some(n) {
+        gl_set_normal(mut st, n[0], n[1], n[2])
+    }
+}
+
+pub fn gl_color_scalar_norm(mut st: Gfx2State, a: Win64Args, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let c = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    for i in 0u64..count {
+        c[i] = match kind {
+            0u32 => a.i16_arg(i).to_f32() / 32767.0f32
+            1u32 => (a.i32_arg(i).to_f64() / I32_MAX_F64).to_f32()
+            3u32 => a.f64_arg(i).to_f32()
+            4u32 => a.i8_arg(i).to_f32() / 127.0f32
+            5u32 => a.u8_arg(i).to_f32() / 255.0f32
+            6u32 => a.u16_arg(i).to_f32() / 65535.0f32
+            _ => (a.u32_arg(i).to_f64() / U32_MAX_F64).to_f32()
+        }
+    }
+    gl_set_color(mut st, c[0], c[1], c[2], c[3])
+}
+
+pub fn gl_normal_scalar_norm(mut st: Gfx2State, a: Win64Args, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let n = [0.0f32, 0.0f32, 1.0f32]
+    for i in 0u64..3u64 {
+        n[i] = match kind {
+            0u32 => a.i16_arg(i).to_f32() / 32767.0f32
+            1u32 => (a.i32_arg(i).to_f64() / I32_MAX_F64).to_f32()
+            3u32 => a.f64_arg(i).to_f32()
+            _ => a.i8_arg(i).to_f32() / 127.0f32
+        }
+    }
+    gl_set_normal(mut st, n[0], n[1], n[2])
+}
+
+pub fn gl_vertex_scalar(mut st: Gfx2State, a: Win64Args, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let v = [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    for i in 0u64..count {
+        v[i] = match kind {
+            0u32 => a.i16_arg(i).to_f64()
+            1u32 => a.i32_arg(i).to_f64()
+            2u32 => a.f32_arg(i).to_f64()
+            _ => a.f64_arg(i)
+        }
+    }
+    gl_submit_vertex(mut st, v[0], v[1], v[2], v[3])
+}
+
+pub fn gl_texcoord_scalar(mut st: Gfx2State, a: Win64Args, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let v = [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    for i in 0u64..count {
+        v[i] = match kind {
+            0u32 => a.i16_arg(i).to_f64()
+            1u32 => a.i32_arg(i).to_f64()
+            2u32 => a.f32_arg(i).to_f64()
+            _ => a.f64_arg(i)
+        }
+    }
+    gl_set_texcoord(mut st, v[0], v[1], v[2], v[3])
+}
+
+pub fn gl_raster_pos_scalar(mut st: Gfx2State, a: Win64Args, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let v = [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    for i in 0u64..count {
+        v[i] = match kind {
+            0u32 => a.i16_arg(i).to_f64()
+            1u32 => a.i32_arg(i).to_f64()
+            2u32 => a.f32_arg(i).to_f64()
+            _ => a.f64_arg(i)
+        }
+    }
+    gl_set_raster_pos(mut st, v[0], v[1], v[2], v[3])
+}

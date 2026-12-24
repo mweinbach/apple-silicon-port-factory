@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/d3dim700.rs` and `d3dim.rs`.
+// Derived from Wine `dlls/d3dim700/` (Wine project authors, LGPL-2.1-or-later).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `d3dim700.dll`: Direct3D 7 Immediate Mode utility exports (18 total).
+namespace win32_t3_gfx_2
+
+pub const DD_OK: i32 = 0
+pub const DDERR_INVALIDPARAMS: i32 = win32_abi_core.E_INVALIDARG
+
+pub fn d3dim_malloc(p_return_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if p_return_va == 0u64 { return DDERR_INVALIDPARAMS }
+    if !guest_wr_u64(p_return_va, 0u64) { return DDERR_INVALIDPARAMS }
+    if size == 0u64 { return DD_OK }
+    let ptr = Gfx2Host.heap_alloc(size, true)
+    if ptr == 0u64 { return win32_abi_core.E_OUTOFMEMORY }
+    if !guest_wr_u64(p_return_va, ptr) {
+        Gfx2Host.heap_free(ptr)
+        return DDERR_INVALIDPARAMS
+    }
+    DD_OK
+}
+
+pub fn d3dim_realloc(p_return_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if p_return_va == 0u64 { return DDERR_INVALIDPARAMS }
+    let .Some(old) = guest_rd_u64(p_return_va) else { return DDERR_INVALIDPARAMS }
+    if size == 0u64 {
+        if old != 0u64 {
+            Gfx2Host.heap_free(old)
+            let _ = guest_wr_u64(p_return_va, 0u64)
+        }
+        return DD_OK
+    }
+    let new_ptr = if old == 0u64 {
+        Gfx2Host.heap_alloc(size, true)
+    } else {
+        Gfx2Host.heap_realloc(old, size, true)
+    }
+    if new_ptr == 0u64 { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_u64(p_return_va, new_ptr)
+    DD_OK
+}
+
+pub fn d3dim_free(ptr: u64) needs { Gfx2Host } {
+    if ptr != 0u64 {
+        Gfx2Host.heap_free(ptr)
+    }
+}
+
+pub fn d3dim_direct3d_create(
+    lp_dd_unk: u64,
+    lplp_d3d_va: u64,
+    p_unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(lplp_d3d_va)
+    if lp_dd_unk == 0u64 || lplp_d3d_va == 0u64 {
+        return DDERR_INVALIDPARAMS
+    }
+    if p_unk_outer != 0u64 {
+        return win32_abi_core.CLASS_E_NOAGGREGATION
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+pub fn d3dim_direct3d_create_device(
+    rclsid_va: u64,
+    lp_d3d: u64,
+    lp_dds: u64,
+    lplp_dev_va: u64,
+    p_unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(lplp_dev_va)
+    if rclsid_va == 0u64 || lp_d3d == 0u64 || lp_dds == 0u64 || lplp_dev_va == 0u64 {
+        return DDERR_INVALIDPARAMS
+    }
+    if p_unk_outer != 0u64 {
+        return win32_abi_core.CLASS_E_NOAGGREGATION
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+pub fn d3dim_create_texture(mut st: Gfx2State, lp_dds: u64, _flags: u32) -> i32 {
+    if lp_dds == 0u64 { return DDERR_INVALIDPARAMS }
+    if !st.d3dim_textures.contains(lp_dds) {
+        st.d3dim_textures.insert(lp_dds, (0u32, 0u32))
+    }
+    DD_OK
+}
+
+pub fn d3dim_destroy_texture(mut st: Gfx2State, lp_dds: u64) -> i32 {
+    if lp_dds == 0u64 { return DDERR_INVALIDPARAMS }
+    let _ = st.d3dim_textures.remove(lp_dds)
+    DD_OK
+}
+
+pub fn d3dim_get_lod(st: Gfx2State, lp_dds: u64, lpdw_lod_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_dds == 0u64 || lpdw_lod_va == 0u64 { return DDERR_INVALIDPARAMS }
+    let lod = match st.d3dim_textures.lookup(lp_dds) {
+        .Some(m) => m.0
+        .None => 0u32
+    }
+    let _ = guest_wr_u32(lpdw_lod_va, lod)
+    DD_OK
+}
+
+pub fn d3dim_set_lod(mut st: Gfx2State, lp_dds: u64, dw_lod: u32) -> i32 {
+    if lp_dds == 0u64 { return DDERR_INVALIDPARAMS }
+    let cur = st.d3dim_textures.lookup(lp_dds) ?? (0u32, 0u32)
+    st.d3dim_textures.insert(lp_dds, (dw_lod, cur.1))
+    DD_OK
+}
+
+pub fn d3dim_get_priority(st: Gfx2State, lp_dds: u64, lpdw_prio_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_dds == 0u64 || lpdw_prio_va == 0u64 { return DDERR_INVALIDPARAMS }
+    let prio = match st.d3dim_textures.lookup(lp_dds) {
+        .Some(m) => m.1
+        .None => 0u32
+    }
+    let _ = guest_wr_u32(lpdw_prio_va, prio)
+    DD_OK
+}
+
+pub fn d3dim_set_priority(mut st: Gfx2State, lp_dds: u64, dw_prio: u32) -> i32 {
+    if lp_dds == 0u64 { return DDERR_INVALIDPARAMS }
+    let cur = st.d3dim_textures.lookup(lp_dds) ?? (0u32, 0u32)
+    st.d3dim_textures.insert(lp_dds, (cur.0, dw_prio))
+    DD_OK
+}

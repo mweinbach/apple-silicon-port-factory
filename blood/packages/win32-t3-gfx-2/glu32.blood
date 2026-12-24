@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/glu32.rs`.
+// Derived from Wine `dlls/glu32/` (glu32.spec, glu.c).
+// Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+// Copyright 2001 Marcus Meissner.
+// Copyright 2017 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `glu32.dll`: The 21 missing GLU 1.2/1.3 exports disjoint from the 33
+/// registered by `win32-opengl32`:
+/// - `gluErrorUnicodeStringEXT`
+/// - Polygon tessellator (9): `gluBeginPolygon`, `gluEndPolygon`,
+///   `gluNextContour`, `gluTessBeginContour`, `gluTessBeginPolygon`,
+///   `gluTessCallback`, `gluTessEndContour`, `gluTessEndPolygon`, `gluTessVertex`
+/// - NURBS renderer (11): `gluBeginCurve`, `gluBeginSurface`, `gluBeginTrim`,
+///   `gluEndCurve`, `gluEndSurface`, `gluEndTrim`, `gluLoadSamplingMatrices`,
+///   `gluNurbsCallback`, `gluNurbsCurve`, `gluNurbsSurface`, `gluPwlCurve`
+///
+/// None of these 21 exports pass or return floating-point scalars in XMM registers.
+namespace win32_t3_gfx_2
+
+pub const GLU_INVALID_ENUM: u32 = 100900
+pub const GLU_INVALID_VALUE: u32 = 100901
+pub const GLU_OUT_OF_MEMORY: u32 = 100902
+pub const GLU_INCOMPATIBLE_GL_VERSION: u32 = 100903
+
+pub const GLU_TESS_BEGIN: u32 = 100100
+pub const GLU_TESS_VERTEX: u32 = 100101
+pub const GLU_TESS_END: u32 = 100102
+pub const GLU_TESS_ERROR: u32 = 100103
+pub const GLU_TESS_EDGE_FLAG: u32 = 100104
+pub const GLU_TESS_COMBINE: u32 = 100105
+pub const GLU_TESS_BEGIN_DATA: u32 = 100106
+pub const GLU_TESS_VERTEX_DATA: u32 = 100107
+pub const GLU_TESS_END_DATA: u32 = 100108
+pub const GLU_TESS_ERROR_DATA: u32 = 100109
+pub const GLU_TESS_EDGE_FLAG_DATA: u32 = 100110
+pub const GLU_TESS_COMBINE_DATA: u32 = 100111
+
+pub const GLU_TESS_ERROR1: u32 = 100151
+pub const GLU_TESS_ERROR2: u32 = 100152
+pub const GLU_TESS_ERROR3: u32 = 100153
+pub const GLU_TESS_ERROR4: u32 = 100154
+pub const GLU_TESS_ERROR5: u32 = 100155
+pub const GLU_TESS_ERROR6: u32 = 100156
+pub const GLU_TESS_MAX_COORD: f64 = 1.0e150
+
+priv const GL_TABLE_TOO_LARGE: u32 = 0x8031
+priv const GL_INVALID_FB_OP_EXT: u32 = 0x0506
+
+@derive(Copy, Default)
+priv struct GluTessVertex {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    data: u64 = 0u64
+}
+
+@derive(Default, Eq, Show)
+pub struct GluTessCallbacks {
+    pub begin: u64 = 0u64
+    pub begin_data: u64 = 0u64
+    pub vertex: u64 = 0u64
+    pub vertex_data: u64 = 0u64
+    pub end: u64 = 0u64
+    pub end_data: u64 = 0u64
+    pub error: u64 = 0u64
+    pub error_data: u64 = 0u64
+    pub edge_flag: u64 = 0u64
+    pub edge_flag_data: u64 = 0u64
+    pub combine: u64 = 0u64
+    pub combine_data: u64 = 0u64
+}
+
+/// Extended polygon tessellator state keyed by the `win32-opengl32` `GLUtesselator` handle.
+pub struct GluTessExt {
+    callbacks: GluTessCallbacks
+    in_polygon: bool
+    in_contour: bool
+    polygon_data: u64
+    contours: Vec<Vec<GluTessVertex>>
+}
+
+priv fn GluTessExt.new() -> GluTessExt {
+    GluTessExt {
+        callbacks: GluTessCallbacks.default()
+        in_polygon: false
+        in_contour: false
+        polygon_data: 0u64
+        contours: []
+    }
+}
+
+/// Extended NURBS renderer state keyed by the `win32-opengl32` `GLUnurbs` handle.
+pub struct GluNurbsExt {
+    callbacks: Map<u32, u64>
+    model_matrix: [f32; 16]
+    proj_matrix: [f32; 16]
+    viewport: [i32; 4]
+    in_curve: bool
+    in_surface: bool
+    in_trim: bool
+}
+
+priv fn GluNurbsExt.new() -> GluNurbsExt {
+    let ident: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    GluNurbsExt {
+        callbacks: Map.new()
+        model_matrix: ident
+        proj_matrix: ident
+        viewport: [0i32, 0i32, 640i32, 480i32]
+        in_curve: false
+        in_surface: false
+        in_trim: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `gluErrorUnicodeStringEXT`
+// ---------------------------------------------------------------------------
+
+priv fn ensure_glu_wstr_page(mut st: Gfx2State) needs { port_guest_mem.GuestMemSys } {
+    if st.glu_wstr_page_va != 0u64 { return }
+    let entries: [(u32, str); 19] = [
+        (GL_NO_ERROR, "no error")
+        (GL_INVALID_ENUM, "invalid enumerant")
+        (GL_INVALID_VALUE, "invalid value")
+        (GL_INVALID_OPERATION, "invalid operation")
+        (GL_STACK_OVERFLOW, "stack overflow")
+        (GL_STACK_UNDERFLOW, "stack underflow")
+        (GL_OUT_OF_MEMORY, "out of memory")
+        (GL_TABLE_TOO_LARGE, "table too large")
+        (GL_INVALID_FB_OP_EXT, "invalid framebuffer operation")
+        (GLU_INVALID_ENUM, "invalid enumerant")
+        (GLU_INVALID_VALUE, "invalid value")
+        (GLU_OUT_OF_MEMORY, "out of memory")
+        (GLU_INCOMPATIBLE_GL_VERSION, "incompatible gl version")
+        (GLU_TESS_ERROR1, "gluTessBeginPolygon() must precede a gluTessEndPolygon()")
+        (GLU_TESS_ERROR2, "gluTessBeginContour() must precede a gluTessEndContour()")
+        (GLU_TESS_ERROR3, "gluTessEndPolygon() must follow a gluTessBeginPolygon()")
+        (GLU_TESS_ERROR4, "gluTessEndContour() must follow a gluTessBeginContour()")
+        (GLU_TESS_ERROR5, "a coordinate is too large")
+        (GLU_TESS_ERROR6, "need combine callback")
+    ]
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offs = [0u64; 19]
+    for i in 0u64..19u64 {
+        offs[i] = buf.len()
+        let encoded = win32_rt_base.utf8_to_utf16le_z(entries[i].1)
+        buf.push_bytes(encoded.view_of())
+    }
+    let ps = host_page_size()
+    let .Ok(page_len) = try port_bytes.align_up_u64(buf.len(), ps) else { return }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false) else { return }
+    if !guest_wr_bytes(va, buf.view_of()) {
+        free_vm_region(va, page_len)
+        return
+    }
+    if (try port_guest_mem.vm_protect(va, page_len, port_guest_mem.PROT_READ)).is_err() {
+        free_vm_region(va, page_len)
+        return
+    }
+    st.glu_wstr_page_va = va
+    st.glu_wstr_page_len = page_len
+    for i in 0u64..19u64 {
+        st.glu_wstr_map.insert(entries[i].0, va + offs[i])
+    }
+}
+
+pub fn glu_error_unicode_string_ext(
+    mut st: Gfx2State,
+    err_code: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_glu_wstr_page(mut st)
+    st.glu_wstr_map.lookup(err_code) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Polygon Tessellator
+// ---------------------------------------------------------------------------
+
+priv fn tess_emit_error(cbs: GluTessCallbacks, poly_data: u64, err: u32) needs { Gfx2Host } {
+    if cbs.error_data != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.error_data, err.to_u64(), poly_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    } else if cbs.error != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.error, err.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn tess_emit_begin(cbs: GluTessCallbacks, poly_data: u64, mode: u32) needs { Gfx2Host } {
+    if cbs.begin_data != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.begin_data, mode.to_u64(), poly_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    } else if cbs.begin != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.begin, mode.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn tess_emit_vertex(cbs: GluTessCallbacks, poly_data: u64, vdata: u64) needs { Gfx2Host } {
+    if cbs.vertex_data != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.vertex_data, vdata, poly_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    } else if cbs.vertex != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.vertex, vdata, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn tess_emit_end(cbs: GluTessCallbacks, poly_data: u64) needs { Gfx2Host } {
+    if cbs.end_data != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.end_data, poly_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    } else if cbs.end != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.end, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn tess_emit_edge_flag(cbs: GluTessCallbacks, poly_data: u64, flag: bool) needs { Gfx2Host } {
+    let f = if flag { 1u64 } else { 0u64 }
+    if cbs.edge_flag_data != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.edge_flag_data, f, poly_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    } else if cbs.edge_flag != 0u64 {
+        let _ = Gfx2Host.call_guest8(cbs.edge_flag, f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn take_tess(mut st: Gfx2State, tess: u64) -> Option<(GluTessProps, GluTessExt)> needs { Gfx2Host } {
+    if tess == 0u64 { return .None }
+    let props = Gfx2Host.glu_tess_query_props(tess)?
+    let ext = match st.glu_tess_ext.remove(tess) {
+        .Some(e) => move e
+        .None => GluTessExt.new()
+    }
+    .Some((props, move ext))
+}
+
+priv fn vert_axis(v: GluTessVertex, ax: u32) -> f64 {
+    match ax {
+        0u32 => v.x
+        1u32 => v.y
+        _ => v.z
+    }
+}
+
+priv fn cross2_f64(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+priv fn vec_u64_remove_at(mut v: Vec<u64>, pos: u64) {
+    let n = v.len()
+    if pos >= n { return }
+    let i = pos
+    while i + 1u64 < n {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _ = (try v.pop()).is_ok()
+}
+
+/// Project a 3D contour onto its dominant 2D plane and ear-clip triangulate it.
+priv fn triangulate_contour(verts: [GluTessVertex], norm: [f64; 3]) -> Vec<(u64, u64, u64)> {
+    let n = verts.len()
+    let tris: Vec<(u64, u64, u64)> = []
+    if n < 3u64 { return move tris }
+    let nx = std.f64.abs(norm[0])
+    let ny = std.f64.abs(norm[1])
+    let nz = std.f64.abs(norm[2])
+    let ax: u32 = if nx >= ny && nx >= nz { 1u32 } else if ny >= nz { 2u32 } else { 0u32 }
+    let ay: u32 = if nx >= ny && nx >= nz { 2u32 } else if ny >= nz { 0u32 } else { 1u32 }
+    let area2 = 0.0
+    for i in 0u64..n {
+        let j = (i + 1u64) % n
+        let x0 = vert_axis(verts[i], ax)
+        let y0 = vert_axis(verts[i], ay)
+        let x1 = vert_axis(verts[j], ax)
+        let y1 = vert_axis(verts[j], ay)
+        area2 = area2 + (x0 * y1 - x1 * y0)
+    }
+    let idx: Vec<u64> = Vec.with_capacity(n)
+    if area2 >= 0.0 {
+        for i in 0u64..n { idx.push(i) }
+    } else {
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            idx.push(i)
+        }
+    }
+    let guard = n * n + 8u64
+    while idx.len() > 3u64 && guard > 0u64 {
+        guard -= 1u64
+        let m = idx.len()
+        let clipped = for i in 0u64..m {
+            let prev = idx[(i + m - 1u64) % m]
+            let curr = idx[i]
+            let next = idx[(i + 1u64) % m]
+            let a_x = vert_axis(verts[prev], ax)
+            let a_y = vert_axis(verts[prev], ay)
+            let b_x = vert_axis(verts[curr], ax)
+            let b_y = vert_axis(verts[curr], ay)
+            let c_x = vert_axis(verts[next], ax)
+            let c_y = vert_axis(verts[next], ay)
+            if cross2_f64(a_x, a_y, b_x, b_y, c_x, c_y) <= 1.0e-12 {
+                continue
+            }
+            let has_inside = for k in 0u64..m {
+                let other = idx[k]
+                if other == prev || other == curr || other == next { continue }
+                let px = vert_axis(verts[other], ax)
+                let py = vert_axis(verts[other], ay)
+                let c1 = cross2_f64(a_x, a_y, b_x, b_y, px, py)
+                let c2 = cross2_f64(b_x, b_y, c_x, c_y, px, py)
+                let c3 = cross2_f64(c_x, c_y, a_x, a_y, px, py)
+                if c1 >= -1.0e-12 && c2 >= -1.0e-12 && c3 >= -1.0e-12 {
+                    break true
+                }
+            } else { false }
+            if !has_inside {
+                tris.push((prev, curr, next))
+                vec_u64_remove_at(mut idx, i)
+                break true
+            }
+        } else { false }
+        if !clipped {
+            for i in 1u64..(idx.len() - 1u64) {
+                tris.push((idx[0u64], idx[i], idx[i + 1u64]))
+            }
+            idx.clear()
+            break
+        }
+    }
+    if idx.len() == 3u64 {
+        tris.push((idx[0u64], idx[1u64], idx[2u64]))
+    }
+    move tris
+}
+
+pub fn glu_tess_callback(mut st: Gfx2State, tess: u64, which: u32, cb: u64) needs { Gfx2Host } {
+    let .Some((_, t)) = take_tess(mut st, tess) else { return }
+    let bad = false
+    match which {
+        GLU_TESS_BEGIN => t.callbacks.begin = cb
+        GLU_TESS_BEGIN_DATA => t.callbacks.begin_data = cb
+        GLU_TESS_VERTEX => t.callbacks.vertex = cb
+        GLU_TESS_VERTEX_DATA => t.callbacks.vertex_data = cb
+        GLU_TESS_END => t.callbacks.end = cb
+        GLU_TESS_END_DATA => t.callbacks.end_data = cb
+        GLU_TESS_ERROR => t.callbacks.error = cb
+        GLU_TESS_ERROR_DATA => t.callbacks.error_data = cb
+        GLU_TESS_EDGE_FLAG => t.callbacks.edge_flag = cb
+        GLU_TESS_EDGE_FLAG_DATA => t.callbacks.edge_flag_data = cb
+        GLU_TESS_COMBINE => t.callbacks.combine = cb
+        GLU_TESS_COMBINE_DATA => t.callbacks.combine_data = cb
+        _ => bad = true
+    }
+    let cbs = t.callbacks.clone()
+    let pd = t.polygon_data
+    st.glu_tess_ext.insert(tess, move t)
+    if bad {
+        tess_emit_error(cbs, pd, GLU_INVALID_ENUM)
+    }
+}
+
+pub fn glu_tess_begin_polygon(mut st: Gfx2State, tess: u64, polygon_data: u64) needs { Gfx2Host } {
+    let .Some((_, t)) = take_tess(mut st, tess) else { return }
+    let had_err = t.in_polygon
+    let old_pd = t.polygon_data
+    let cbs = t.callbacks.clone()
+    t.in_polygon = true
+    t.in_contour = false
+    t.polygon_data = polygon_data
+    t.contours = []
+    st.glu_tess_ext.insert(tess, move t)
+    if had_err {
+        tess_emit_error(cbs, old_pd, GLU_TESS_ERROR3)
+    }
+}
+
+pub fn glu_tess_begin_contour(mut st: Gfx2State, tess: u64) needs { Gfx2Host } {
+    let .Some((_, t)) = take_tess(mut st, tess) else { return }
+    let err: u32 = 0u32
+    if !t.in_polygon {
+        t.in_polygon = true
+        t.contours = []
+        err = GLU_TESS_ERROR1
+    } else if t.in_contour {
+        err = GLU_TESS_ERROR4
+    }
+    t.in_contour = true
+    let empty_c: Vec<GluTessVertex> = []
+    t.contours.push(move empty_c)
+    let cbs = t.callbacks.clone()
+    let pd = t.polygon_data
+    st.glu_tess_ext.insert(tess, move t)
+    if err != 0u32 {
+        tess_emit_error(cbs, pd, err)
+    }
+}
+
+pub fn glu_tess_vertex(
+    mut st: Gfx2State,
+    tess: u64,
+    coords_va: u64,
+    data: u64,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if coords_va == 0u64 || !guest_span_ok(coords_va, 24u64) { return }
+    let .Some(rx) = guest_rd_f64(coords_va) else { return }
+    let .Some(ry) = guest_rd_f64(coords_va + 8u64) else { return }
+    let .Some(rz) = guest_rd_f64(coords_va + 16u64) else { return }
+    let too_large = false
+    let cx = rx
+    if !std.f64.is_finite(cx) || std.f64.abs(cx) > GLU_TESS_MAX_COORD {
+        too_large = true
+        cx = if std.f64.is_nan(cx) { 0.0 } else { std.f64.clamp(cx, -GLU_TESS_MAX_COORD, GLU_TESS_MAX_COORD) }
+    }
+    let cy = ry
+    if !std.f64.is_finite(cy) || std.f64.abs(cy) > GLU_TESS_MAX_COORD {
+        too_large = true
+        cy = if std.f64.is_nan(cy) { 0.0 } else { std.f64.clamp(cy, -GLU_TESS_MAX_COORD, GLU_TESS_MAX_COORD) }
+    }
+    let cz = rz
+    if !std.f64.is_finite(cz) || std.f64.abs(cz) > GLU_TESS_MAX_COORD {
+        too_large = true
+        cz = if std.f64.is_nan(cz) { 0.0 } else { std.f64.clamp(cz, -GLU_TESS_MAX_COORD, GLU_TESS_MAX_COORD) }
+    }
+    let .Some((_, t)) = take_tess(mut st, tess) else { return }
+    let err: u32 = 0u32
+    if too_large {
+        err = GLU_TESS_ERROR5
+    } else if !t.in_contour {
+        t.in_polygon = true
+        t.in_contour = true
+        let empty_c: Vec<GluTessVertex> = []
+        t.contours.push(move empty_c)
+        err = GLU_TESS_ERROR2
+    }
+    let clen = t.contours.len()
+    if clen > 0u64 {
+        t.contours[clen - 1u64].push(GluTessVertex { x: cx, y: cy, z: cz, data: data })
+    }
+    let cbs = t.callbacks.clone()
+    let pd = t.polygon_data
+    st.glu_tess_ext.insert(tess, move t)
+    if err != 0u32 {
+        tess_emit_error(cbs, pd, err)
+    }
+}
+
+pub fn glu_tess_end_contour(mut st: Gfx2State, tess: u64) needs { Gfx2Host } {
+    let .Some((_, t)) = take_tess(mut st, tess) else { return }
+    let err: u32 = 0u32
+    if !t.in_contour {
+        err = GLU_TESS_ERROR2
+    } else {
+        t.in_contour = false
+    }
+    let cbs = t.callbacks.clone()
+    let pd = t.polygon_data
+    st.glu_tess_ext.insert(tess, move t)
+    if err != 0u32 {
+        tess_emit_error(cbs, pd, err)
+    }
+}
+
+pub fn glu_tess_end_polygon(mut st: Gfx2State, tess: u64) needs { Gfx2Host } {
+    let .Some((props, t)) = take_tess(mut st, tess) else { return }
+    let cbs = t.callbacks.clone()
+    let poly_data = t.polygon_data
+    if !t.in_polygon {
+        st.glu_tess_ext.insert(tess, move t)
+        tess_emit_error(cbs, poly_data, GLU_TESS_ERROR1)
+        return
+    }
+    t.in_polygon = false
+    t.in_contour = false
+    let contours = std.mem.replace(mut t.contours, [])
+    st.glu_tess_ext.insert(tess, move t)
+
+    let un = props.normal
+    let norm = if un[0] == 0.0 && un[1] == 0.0 && un[2] == 0.0 {
+        [0.0f64, 0.0f64, 1.0f64]
+    } else {
+        un
+    }
+    if props.boundary_only {
+        for ci in 0u64..contours.len() {
+            let c = contours[ci].view_of()
+            if c.is_empty() { continue }
+            tess_emit_begin(cbs, poly_data, GL_LINE_LOOP)
+            for vi in 0u64..c.len() {
+                tess_emit_vertex(cbs, poly_data, c[vi].data)
+            }
+            tess_emit_end(cbs, poly_data)
+        }
+    } else {
+        let all_tris: Vec<(u64, u64, u64)> = []
+        let all_data: Vec<u64> = []
+        for ci in 0u64..contours.len() {
+            let c = contours[ci].view_of()
+            let base = all_data.len()
+            for vi in 0u64..c.len() {
+                all_data.push(c[vi].data)
+            }
+            let ctris = triangulate_contour(c, norm)
+            for ti in 0u64..ctris.len() {
+                let tr = ctris[ti]
+                all_tris.push((base + tr.0, base + tr.1, base + tr.2))
+            }
+        }
+        if !all_tris.is_empty() {
+            tess_emit_begin(cbs, poly_data, GL_TRIANGLES)
+            for ti in 0u64..all_tris.len() {
+                let tr = all_tris[ti]
+                tess_emit_edge_flag(cbs, poly_data, true)
+                tess_emit_vertex(cbs, poly_data, all_data[tr.0])
+                tess_emit_vertex(cbs, poly_data, all_data[tr.1])
+                tess_emit_vertex(cbs, poly_data, all_data[tr.2])
+            }
+            tess_emit_end(cbs, poly_data)
+        }
+    }
+}
+
+pub fn glu_begin_polygon(mut st: Gfx2State, tess: u64) needs { Gfx2Host } {
+    glu_tess_begin_polygon(mut st, tess, 0u64)
+    glu_tess_begin_contour(mut st, tess)
+}
+
+pub fn glu_next_contour(mut st: Gfx2State, tess: u64, _contour_type: u32) needs { Gfx2Host } {
+    glu_tess_end_contour(mut st, tess)
+    glu_tess_begin_contour(mut st, tess)
+}
+
+pub fn glu_end_polygon(mut st: Gfx2State, tess: u64) needs { Gfx2Host } {
+    glu_tess_end_contour(mut st, tess)
+    glu_tess_end_polygon(mut st, tess)
+}
+
+// ---------------------------------------------------------------------------
+// Stateful NURBS Renderer
+// ---------------------------------------------------------------------------
+
+priv fn take_nurbs(mut st: Gfx2State, nobj: u64) -> Option<GluNurbsExt> needs { Gfx2Host } {
+    if nobj == 0u64 || !Gfx2Host.glu_nurbs_exists(nobj) { return .None }
+    match st.glu_nurbs_ext.remove(nobj) {
+        .Some(n) => .Some(move n)
+        .None => .Some(GluNurbsExt.new())
+    }
+}
+
+pub fn glu_nurbs_callback(mut st: Gfx2State, nobj: u64, which: u32, cb: u64) needs { Gfx2Host } {
+    let .Some(nb) = take_nurbs(mut st, nobj) else { return }
+    nb.callbacks.insert(which, cb)
+    st.glu_nurbs_ext.insert(nobj, move nb)
+}
+
+pub fn glu_load_sampling_matrices(
+    mut st: Gfx2State,
+    nobj: u64,
+    model_va: u64,
+    proj_va: u64,
+    view_va: u64,
+) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(nb) = take_nurbs(mut st, nobj) else { return }
+    if model_va != 0u64 && guest_span_ok(model_va, 64u64) {
+        for i in 0u64..16u64 {
+            if guest_rd_f32(model_va + i * 4u64) is .Some(v) { nb.model_matrix[i] = v }
+        }
+    }
+    if proj_va != 0u64 && guest_span_ok(proj_va, 64u64) {
+        for i in 0u64..16u64 {
+            if guest_rd_f32(proj_va + i * 4u64) is .Some(v) { nb.proj_matrix[i] = v }
+        }
+    }
+    if view_va != 0u64 && guest_span_ok(view_va, 16u64) {
+        for i in 0u64..4u64 {
+            if guest_rd_i32(view_va + i * 4u64) is .Some(v) { nb.viewport[i] = v }
+        }
+    }
+    st.glu_nurbs_ext.insert(nobj, move nb)
+}
+
+pub fn glu_set_nurbs_flag(mut st: Gfx2State, nobj: u64, which: u32, active: bool) needs { Gfx2Host } {
+    let .Some(nb) = take_nurbs(mut st, nobj) else { return }
+    match which {
+        0u32 => nb.in_curve = active
+        1u32 => nb.in_surface = active
+        _ => nb.in_trim = active
+    }
+    st.glu_nurbs_ext.insert(nobj, move nb)
+}

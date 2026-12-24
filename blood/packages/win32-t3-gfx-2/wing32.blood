@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from `crates/win32-rt/src/misc/wing32.rs`.
+// Derived from Wine `dlls/wing32/` (wing32.spec, wing32.c).
+// Copyright 2007 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `wing32.dll`: Microsoft WinG 1.0 fast DIB / offscreen DC graphics library
+/// (10 exports) backed by `Gfx2Host` GDI hooks.
+namespace win32_t3_gfx_2
+
+priv const WING_BI_RGB: u32 = 0
+priv const WING_DIB_RGB_COLORS: u32 = 0
+priv const WING_COLORONCOLOR: i32 = 3
+priv const WING_SRCCOPY: u32 = 0x00CC_0020
+priv const WING_DEFAULT_PALETTE: i32 = 15
+priv const WING_OBJ_DC: u32 = 3
+priv const WING_OBJ_MEMDC: u32 = 10
+
+/// Pack `[B, G, R, 0]` into a little-endian `u32` matching Win32 `RGBQUAD`.
+priv fn rgb_quad(r: u8, g: u8, b: u8) -> u32 {
+    b.to_u32() | (g.to_u32() << 8) | (r.to_u32() << 16)
+}
+
+/// Build the standard 256-entry Windows halftone palette (20 static system
+/// colors + 6x6x6 RGB cube + 20-entry grayscale ramp).
+priv fn default_halftone_entries() -> [u32; 256] {
+    let pal = [0u32; 256]
+    let sys_lo: [(u8, u8, u8); 10] = [
+        (0x00u8, 0x00u8, 0x00u8)
+        (0x80u8, 0x00u8, 0x00u8)
+        (0x00u8, 0x80u8, 0x00u8)
+        (0x80u8, 0x80u8, 0x00u8)
+        (0x00u8, 0x00u8, 0x80u8)
+        (0x80u8, 0x00u8, 0x80u8)
+        (0x00u8, 0x80u8, 0x80u8)
+        (0xC0u8, 0xC0u8, 0xC0u8)
+        (0xC0u8, 0xDCu8, 0xC0u8)
+        (0xA6u8, 0xCAu8, 0xF0u8)
+    ]
+    for i in 0u64..10u64 {
+        let c = sys_lo[i]
+        pal[i] = rgb_quad(c.0, c.1, c.2)
+    }
+    let levels: [u8; 6] = [0x00u8, 0x33u8, 0x66u8, 0x99u8, 0xCCu8, 0xFFu8]
+    let idx: u64 = 10u64
+    for ri in 0u64..6u64 {
+        for gi in 0u64..6u64 {
+            for bi in 0u64..6u64 {
+                if idx < 246u64 {
+                    pal[idx] = rgb_quad(levels[ri], levels[gi], levels[bi])
+                    idx += 1u64
+                }
+            }
+        }
+    }
+    for i in 0u64..20u64 {
+        let v = (((i + 1u64) * 255u64) / 21u64).to_u8()
+        pal[226u64 + i] = rgb_quad(v, v, v)
+    }
+    let sys_hi: [(u8, u8, u8); 10] = [
+        (0xFFu8, 0xFBu8, 0xF0u8)
+        (0xA0u8, 0xA0u8, 0xA4u8)
+        (0x80u8, 0x80u8, 0x80u8)
+        (0xFFu8, 0x00u8, 0x00u8)
+        (0x00u8, 0xFFu8, 0x00u8)
+        (0xFFu8, 0xFFu8, 0x00u8)
+        (0x00u8, 0x00u8, 0xFFu8)
+        (0xFFu8, 0x00u8, 0xFFu8)
+        (0x00u8, 0xFFu8, 0xFFu8)
+        (0xFFu8, 0xFFu8, 0xFFu8)
+    ]
+    for i in 0u64..10u64 {
+        let c = sys_hi[i]
+        pal[246u64 + i] = rgb_quad(c.0, c.1, c.2)
+    }
+    pal
+}
+
+priv fn wing_is_valid_dc(hdc: u64) -> bool needs { Gfx2Host } {
+    if hdc == 0u64 { return false }
+    let ty = Gfx2Host.gdi_get_object_type(hdc)
+    ty == WING_OBJ_DC || ty == WING_OBJ_MEMDC
+}
+
+pub fn wing_create_dc(mut st: Gfx2State) -> u64 needs { Gfx2Host } {
+    let hdc = Gfx2Host.gdi_create_compatible_dc(0u64)
+    if hdc != 0u64 {
+        st.wing_dc_palettes.insert(hdc, default_halftone_entries())
+    }
+    hdc
+}
+
+pub fn wing_recommend_dib_format(bmi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if bmi_va == 0u64 || !guest_span_ok(bmi_va, 40u64) {
+        return win32_abi_core.FALSE
+    }
+    let hdr = [0u8; 40]
+    let _ = (try port_bytes.write_u32_le(mut hdr, 0u64, 40u32)).is_ok()
+    let _ = (try port_bytes.write_u32_le(mut hdr, 4u64, 320u32)).is_ok()
+    let _ = (try port_bytes.write_u32_le(mut hdr, 8u64, 1u32)).is_ok()
+    let _ = (try port_bytes.write_u16_le(mut hdr, 12u64, 1u16)).is_ok()
+    let _ = (try port_bytes.write_u16_le(mut hdr, 14u64, 8u16)).is_ok()
+    let _ = (try port_bytes.write_u32_le(mut hdr, 16u64, WING_BI_RGB)).is_ok()
+    if !guest_wr_bytes(bmi_va, hdr) {
+        return win32_abi_core.FALSE
+    }
+    win32_abi_core.TRUE
+}
+
+pub fn wing_create_bitmap(
+    mut st: Gfx2State,
+    hdc: u64,
+    bmi_va: u64,
+    bits_out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if bmi_va == 0u64 { return 0u64 }
+    let .Some(bi_size_u32) = guest_rd_u32(bmi_va) else { return 0u64 }
+    let bi_size = bi_size_u32.to_u64()
+    if bi_size < 12u64 || bi_size > 4096u64 { return 0u64 }
+    let pal_count: u64 = 0u64
+    let is_palettized = false
+    if bi_size >= 40u64 {
+        let bpp = guest_rd_u16(bmi_va + 14u64) ?? 0u16
+        let clr_used = (guest_rd_u32(bmi_va + 32u64) ?? 0u32).to_u64()
+        if bpp == 1u16 || bpp == 4u16 || bpp == 8u16 {
+            is_palettized = true
+            let max_entries = 1u64 << bpp.to_u32()
+            pal_count = if clr_used == 0u64 || clr_used > max_entries { max_entries } else { clr_used }
+        }
+    }
+    let total_len = bi_size + pal_count * 4u64
+    let .Some(bmi_bytes) = guest_rd_bytes(bmi_va, total_len) else { return 0u64 }
+    let .Some(res) = Gfx2Host.gdi_create_dib_section(hdc, bmi_bytes.view_of(), WING_DIB_RGB_COLORS) else {
+        return 0u64
+    }
+    if res.hbitmap == 0u64 { return 0u64 }
+    if bits_out_va != 0u64 {
+        let _ = guest_wr_u64(bits_out_va, res.bits_va)
+    }
+    if is_palettized {
+        let entries = default_halftone_entries()
+        for i in 0u64..pal_count {
+            let q = std.bytes.load_u32_le(bmi_bytes.view_of(), bi_size + i * 4u64)
+            entries[i] = q
+        }
+        st.wing_bmp_palettes.insert(res.hbitmap, (entries, pal_count))
+        if hdc != 0u64 {
+            st.wing_dc_palettes.insert(hdc, entries)
+        }
+    }
+    res.hbitmap
+}
+
+pub fn wing_get_dib_pointer(
+    hbmp: u64,
+    bmi_out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if hbmp == 0u64 { return 0u64 }
+    let .Some(info) = Gfx2Host.gdi_get_dib_section_info(hbmp) else { return 0u64 }
+    if bmi_out_va != 0u64 {
+        let _ = guest_wr_bytes(bmi_out_va, info.bmi_header)
+    }
+    info.bits_va
+}
+
+pub fn wing_set_dib_color_table(
+    mut st: Gfx2State,
+    hdc: u64,
+    start: u32,
+    count: u32,
+    colors_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if !wing_is_valid_dc(hdc) || colors_va == 0u64 || start >= 256u32 || count == 0u32 {
+        return 0u32
+    }
+    let avail = (256u32 - start).to_u64()
+    let n = std.num.min(count.to_u64(), avail)
+    if !guest_span_ok(colors_va, n * 4u64) { return 0u32 }
+    let table = st.wing_dc_palettes.remove(hdc) ?? default_halftone_entries()
+    for i in 0u64..n {
+        if guest_rd_u32(colors_va + i * 4u64) is .Some(q) {
+            table[start.to_u64() + i] = q
+        }
+    }
+    st.wing_dc_palettes.insert(hdc, table)
+    low_u32(n)
+}
+
+pub fn wing_get_dib_color_table(
+    mut st: Gfx2State,
+    hdc: u64,
+    start: u32,
+    count: u32,
+    colors_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    if !wing_is_valid_dc(hdc) || colors_va == 0u64 || start >= 256u32 || count == 0u32 {
+        return 0u32
+    }
+    let avail = (256u32 - start).to_u64()
+    let n = std.num.min(count.to_u64(), avail)
+    if !guest_span_ok(colors_va, n * 4u64) { return 0u32 }
+    let table = st.wing_dc_palettes.get_cloned(hdc) ?? default_halftone_entries()
+    if !st.wing_dc_palettes.contains(hdc) {
+        st.wing_dc_palettes.insert(hdc, table)
+    }
+    for i in 0u64..n {
+        let _ = guest_wr_u32(colors_va + i * 4u64, table[start.to_u64() + i])
+    }
+    low_u32(n)
+}
+
+pub fn wing_create_halftone_palette() -> u64 needs { Gfx2Host } {
+    Gfx2Host.gdi_get_stock_object(WING_DEFAULT_PALETTE)
+}
+
+pub fn wing_create_halftone_brush(_hdc: u64, color: u32, _dither_type: i32) -> u64 needs { Gfx2Host } {
+    Gfx2Host.gdi_create_solid_brush(color)
+}
+
+pub fn wing_stretch_blt(
+    hdc_dst: u64,
+    x_dst: i32,
+    y_dst: i32,
+    w_dst: i32,
+    h_dst: i32,
+    hdc_src: u64,
+    x_src: i32,
+    y_src: i32,
+    w_src: i32,
+    h_src: i32,
+) -> i32 needs { Gfx2Host } {
+    let old_mode = Gfx2Host.gdi_set_stretch_blt_mode(hdc_dst, WING_COLORONCOLOR)
+    let ok = Gfx2Host.gdi_stretch_blt(hdc_dst, x_dst, y_dst, w_dst, h_dst, hdc_src, x_src, y_src, w_src, h_src, WING_SRCCOPY)
+    if old_mode != 0i32 {
+        let _ = Gfx2Host.gdi_set_stretch_blt_mode(hdc_dst, old_mode)
+    }
+    if ok { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+}
+
+pub fn wing_bit_blt(
+    hdc_dst: u64,
+    x_dst: i32,
+    y_dst: i32,
+    width: i32,
+    height: i32,
+    hdc_src: u64,
+    x_src: i32,
+    y_src: i32,
+) -> i32 needs { Gfx2Host } {
+    let ok = Gfx2Host.gdi_bit_blt(hdc_dst, x_dst, y_dst, width, height, hdc_src, x_src, y_src, WING_SRCCOPY)
+    if ok { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+}

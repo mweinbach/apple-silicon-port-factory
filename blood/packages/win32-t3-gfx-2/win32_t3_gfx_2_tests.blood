@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit and integration tests for `win32_t3_gfx_2` (Wave W5 slot 0x8F).
+
+/// Comprehensive tests covering registry contract, band layout, XMM ABI & stack
+/// floats, unaligned guest memory, COM vtable identity/refcounting, fail-closed
+/// `.Unavailable`, and mock-host behavior across all 8 DLLs.
+namespace win32_t3_gfx_2
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.abs(a - b) <= eps
+}
+
+priv fn f32b(x: f32) -> u64 {
+    std.f32.to_bits(x).to_u64()
+}
+
+priv fn f64b(x: f64) -> u64 {
+    std.f64.to_bits(x)
+}
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_size()
+    let len = ps * pages
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+        assert false
+        return (0u64, 0u64)
+    }
+    (va, len)
+}
+
+priv fn log_push(log_va: u64, tag: u64, a0: u64, a1: u64) needs { port_guest_mem.GuestMemSys } {
+    if log_va == 0u64 { return }
+    let n = guest_rd_u64(log_va) ?? 0u64
+    if n >= 120u64 { return }
+    let base = log_va + 8u64 + n * 24u64
+    let _ = guest_wr_u64(base, tag)
+    let _ = guest_wr_u64(base + 8u64, a0)
+    let _ = guest_wr_u64(base + 16u64, a1)
+    let _ = guest_wr_u64(log_va, n + 1u64)
+}
+
+priv fn log_count(log_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(log_va) ?? 0u64
+}
+
+priv fn log_entry(log_va: u64, idx: u64) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let base = log_va + 8u64 + idx * 24u64
+    (guest_rd_u64(base) ?? 0u64, guest_rd_u64(base + 8u64) ?? 0u64, guest_rd_u64(base + 16u64) ?? 0u64)
+}
+
+// Config layout at `cfg_va`:
+//  +0: ctx_id (0 => no current GL context)
+//  +8: share_group_id
+// +16: flags (bit0=programmable, bit1=array_buf_bound, bit2=in_begin, bit3=tess_boundary_only)
+// +24: last_gl_error
+// +32: heap_bump_va
+// +40: gdi_dib_bits_va
+// +48: gdi_next_handle
+// +56: last_color (4 * f32 = 16 B)
+// +72: last_vtx (4 * f64 = 32 B)
+// +104: winrt_class_kind (1=Session, 2=Pool, 3=Item)
+// +112: last_bstr_va
+priv const LOG_GUEST_CALL: u64 = 1
+priv const LOG_GL_BEGIN: u64 = 2
+priv const LOG_GL_END: u64 = 3
+priv const LOG_GL_VERTEX: u64 = 4
+priv const LOG_GL_COLOR: u64 = 5
+priv const LOG_GL_CLEAR: u64 = 6
+priv const LOG_GL_CLEAR_COLOR: u64 = 7
+priv const LOG_GDI_BITBLT: u64 = 8
+priv const LOG_GDI_STRETCHBLT: u64 = 9
+priv const LOG_GL_CLIENT_STATE: u64 = 10
+
+priv fn mock_heap_alloc(cfg_va: u64, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = guest_rd_u64(cfg_va + 32u64) ?? 0u64
+    if cur == 0u64 || size > 4096u64 { return 0u64 }
+    let aligned = (size + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+    let step = if aligned == 0u64 { 16u64 } else { aligned }
+    let _ = guest_wr_u64(cfg_va + 32u64, cur + step)
+    if zero && size > 0u64 { let _ = guest_fill_bytes(cur, 0u8, size) }
+    cur
+}
+
+priv layer MockGfx2Host(log_va: u64, cfg_va: u64): Gfx2Host needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(size: u64, zero: bool) -> u64 {
+        mock_heap_alloc(cfg_va, size, zero)
+    }
+    fn heap_realloc(ptr: u64, size: u64, zero: bool) -> u64 {
+        if ptr == 0u64 { return mock_heap_alloc(cfg_va, size, zero) }
+        let np = mock_heap_alloc(cfg_va, size, zero)
+        if np != 0u64 && size > 0u64 {
+            let _ = (try port_guest_mem.copy(np, ptr, size)).is_ok()
+        }
+        np
+    }
+    fn heap_free(_ptr: u64) {}
+    fn co_task_mem_alloc(size: u64) -> u64 { mock_heap_alloc(cfg_va, size, true) }
+    fn sys_string_len(bstr_va: u64) -> Option<u32> {
+        if bstr_va < 4u64 { return .None }
+        let blen = guest_rd_u32(bstr_va - 4u64)?
+        .Some(blen / 2u32)
+    }
+    fn sys_alloc_string_len(units: [u16]) -> Option<u64> {
+        let blen = (units.len() * 2u64).to_u32()
+        let raw = mock_heap_alloc(cfg_va, 4u64 + units.len() * 2u64 + 2u64, true)
+        if raw == 0u64 { return .None }
+        let _ = guest_wr_u32(raw, blen)
+        let body = raw + 4u64
+        for i in 0u64..units.len() { let _ = guest_wr_u16(body + i * 2u64, units[i]) }
+        let _ = guest_wr_u64(cfg_va + 112u64, body)
+        .Some(body)
+    }
+    fn safe_array_access_data(psa_va: u64, pp_data_va: u64) -> i32 {
+        let _ = guest_wr_u64(pp_data_va, psa_va + 0x10u64)
+        win32_abi_core.S_OK
+    }
+    fn safe_array_unlock(_psa_va: u64) -> i32 { win32_abi_core.S_OK }
+    fn direct3d_create8(sdk_version: u32) -> u64 {
+        if sdk_version == 220u32 { 0x0000_0000_00D3_D800u64 } else { 0u64 }
+    }
+    fn winrt_get_string(hstring: u64) -> Option<str> {
+        if hstring == 0u64 { return .None }
+        match hstring {
+            1u64 => .Some("Windows.Graphics.Capture.GraphicsCaptureSession")
+            2u64 => .Some("Windows.Graphics.Capture.Direct3D11CaptureFramePool")
+            3u64 => .Some("Windows.Graphics.Capture.GraphicsCaptureItem")
+            _ => .Some("Windows.Graphics.Capture.UnknownClass")
+        }
+    }
+    fn winrt_create_string(text: str) -> Option<u64> {
+        .Some(0x1000u64 + text.len())
+    }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        log_push(log_va, LOG_GUEST_CALL, fn_va, a0)
+        // Mock IDirect3DVertexBuffer8::Lock (0xCAFE_0011) writes locked_ptr to a3.
+        if fn_va == 0xCAFE_0011u64 && a3 != 0u64 {
+            let locked = guest_rd_u64(cfg_va + 40u64) ?? 0u64
+            let _ = guest_wr_u64(a3, locked + a1)
+            let _ = a2
+            return .Some(0u64)
+        }
+        .Some(0u64)
+    }
+
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 {
+        let h = guest_rd_u64(cfg_va + 48u64) ?? 0x100u64
+        let _ = guest_wr_u64(cfg_va + 48u64, h + 4u64)
+        h
+    }
+    fn gdi_delete_dc(_hdc: u64) -> bool { true }
+    fn gdi_delete_object(_hobj: u64) -> bool { true }
+    fn gdi_select_object(_hdc: u64, hobj: u64) -> u64 {
+        if hobj == 0u64 { 0u64 } else { 0x99u64 }
+    }
+    fn gdi_get_object_type(_hobj: u64) -> u32 { 7u32 }
+    fn gdi_get_stock_object(_index: i32) -> u64 { 0x555u64 }
+    fn gdi_create_solid_brush(color: u32) -> u64 { 0xB000u64 | color.to_u64() }
+    fn gdi_create_dib_section(_hdc: u64, _bmi_bytes: [u8], _usage: u32) -> Option<GdiDibResult> {
+        let bits = guest_rd_u64(cfg_va + 40u64) ?? 0u64
+        if bits == 0u64 { return .None }
+        let h = guest_rd_u64(cfg_va + 48u64) ?? 0x200u64
+        let _ = guest_wr_u64(cfg_va + 48u64, h + 4u64)
+        .Some(GdiDibResult { hbitmap: h, bits_va: bits })
+    }
+    fn gdi_get_dib_section_info(hbmp: u64) -> Option<GdiDibSectionInfo> {
+        if hbmp == 0u64 { return .None }
+        let bits = guest_rd_u64(cfg_va + 40u64) ?? 0u64
+        let hdr = [0u8; 40]
+        let _ = (try port_bytes.write_u32_le(mut hdr, 0u64, 40u32)).is_ok()
+        let _ = (try port_bytes.write_u32_le(mut hdr, 4u64, 16u32)).is_ok()
+        let _ = (try port_bytes.write_u32_le(mut hdr, 8u64, 16u32)).is_ok()
+        .Some(GdiDibSectionInfo { bits_va: bits, bmi_header: hdr })
+    }
+    fn gdi_set_bk_color(_hdc: u64, color: u32) -> u32 { color }
+    fn gdi_set_stretch_blt_mode(_hdc: u64, mode: i32) -> i32 { mode }
+    fn gdi_pat_blt(_hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool { true }
+    fn gdi_bit_blt(dst: u64, _x: i32, _y: i32, w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32) -> bool {
+        log_push(log_va, LOG_GDI_BITBLT, dst, w.cast_unsigned().to_u64())
+        true
+    }
+    fn gdi_stretch_blt(dst: u64, _dx: i32, _dy: i32, dw: i32, _dh: i32, _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _rop: u32) -> bool {
+        log_push(log_va, LOG_GDI_STRETCHBLT, dst, dw.cast_unsigned().to_u64())
+        true
+    }
+    fn gdi_create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { 0x777u64 }
+    fn gdi_set_rect_rgn(_hrgn: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> bool { true }
+    fn gdi_combine_rgn(_dst: u64, _s1: u64, _s2: u64, _mode: i32) -> i32 { 2i32 }
+    fn gdi_get_clip_rgn(_hdc: u64, _hrgn: u64) -> i32 { 0i32 }
+    fn gdi_ext_select_clip_rgn(_hdc: u64, _hrgn: u64, _mode: i32) -> i32 { 2i32 }
+    fn gdi_select_clip_rgn(_hdc: u64, _hrgn: u64) -> i32 { 2i32 }
+
+    fn gl_current_context() -> Option<GlContextIds> {
+        let cid = guest_rd_u64(cfg_va) ?? 0u64
+        if cid == 0u64 { return .None }
+        let sg = guest_rd_u64(cfg_va + 8u64) ?? 1u64
+        let fl = guest_rd_u64(cfg_va + 16u64) ?? 0u64
+        .Some(GlContextIds {
+            ctx_id: cid
+            share_group_id: sg
+            programmable: (fl & 1u64) != 0u64
+            array_buffer_bound: (fl & 2u64) != 0u64
+            element_buffer_bound: false
+            in_begin: (fl & 4u64) != 0u64
+        })
+    }
+    fn gl_set_error(err: u32) {
+        let _ = guest_wr_u64(cfg_va + 24u64, err.to_u64())
+    }
+    fn gl_resolve_proc(name: str) -> u64 {
+        if name == "glClear" { 0xDEAD_BEEFu64 } else { 0u64 }
+    }
+    fn gl_get_state_f64(pname: u32) -> Option<Vec<f64>> {
+        if pname == 0x0BA2u32 {
+            let v: Vec<f64> = []
+            v.push(0.0)
+            v.push(0.0)
+            v.push(800.0)
+            v.push(600.0)
+            return .Some(move v)
+        }
+        .None
+    }
+    fn gl_begin(mode: u32) { log_push(log_va, LOG_GL_BEGIN, mode.to_u64(), 0u64) }
+    fn gl_end() { log_push(log_va, LOG_GL_END, 0u64, 0u64) }
+    fn gl_vertex4d(x: f64, y: f64, z: f64, w: f64) {
+        let _ = guest_wr_f64(cfg_va + 72u64, x)
+        let _ = guest_wr_f64(cfg_va + 80u64, y)
+        let _ = guest_wr_f64(cfg_va + 88u64, z)
+        let _ = guest_wr_f64(cfg_va + 96u64, w)
+        log_push(log_va, LOG_GL_VERTEX, f64b(x), f64b(y))
+    }
+    fn gl_color4f(r: f32, g: f32, b: f32, a: f32) {
+        let _ = guest_wr_f32(cfg_va + 56u64, r)
+        let _ = guest_wr_f32(cfg_va + 60u64, g)
+        let _ = guest_wr_f32(cfg_va + 64u64, b)
+        let _ = guest_wr_f32(cfg_va + 68u64, a)
+        log_push(log_va, LOG_GL_COLOR, f32b(r), f32b(a))
+    }
+    fn gl_normal3f(_x: f32, _y: f32, _z: f32) {}
+    fn gl_texcoord4d(_s: f64, _t: f64, _r: f64, _q: f64) {}
+    fn gl_enable(_cap: u32) {}
+    fn gl_disable(_cap: u32) {}
+    fn gl_set_client_state(array: u32, enabled: bool) {
+        log_push(log_va, LOG_GL_CLIENT_STATE, array.to_u64(), if enabled { 1u64 } else { 0u64 })
+    }
+    fn gl_matrix_mode(_mode: u32) {}
+    fn gl_load_identity() {}
+    fn gl_load_matrixd(_m: [f64]) {}
+    fn gl_mult_matrixd(_m: [f64]) {}
+    fn gl_push_matrix() {}
+    fn gl_pop_matrix() {}
+    fn gl_bind_texture(_target: u32, _tex: u32) {}
+    fn gl_is_texture(tex: u32) -> bool { tex == 7u32 }
+    fn gl_bound_texture_2d() -> u32 { 7u32 }
+    fn gl_tex_image_2d(_t: u32, _l: i32, _i: i32, _w: i32, _h: i32, _b: i32, _f: u32, _dt: u32, _p: u64) {}
+    fn gl_tex_parameteri(_t: u32, _p: u32, _v: i32) {}
+    fn gl_tex_parameterf(_t: u32, _p: u32, _v: f32) {}
+    fn gl_get_tex_parameteri(_t: u32, pname: u32) -> Option<i32> {
+        if pname == GL_TEXTURE_MAG_FILTER { .Some(GL_LINEAR.cast_signed()) } else { .None }
+    }
+    fn gl_get_tex_parameterf(_t: u32, _pname: u32) -> Option<f32> { .None }
+    fn gl_get_tex_level_parameteri(_t: u32, _l: i32, pname: u32) -> Option<i32> {
+        if pname == GL_TEXTURE_WIDTH { .Some(256i32) } else { .None }
+    }
+    fn gl_get_tex_image(_t: u32, _l: i32, _f: u32, _dt: u32, _p: u64) {}
+    fn gl_pixel_storei(_p: u32, _v: i32) {}
+    fn gl_clear_color(r: f32, g: f32, _b: f32, _a: f32) { log_push(log_va, LOG_GL_CLEAR_COLOR, f32b(r), f32b(g)) }
+    fn gl_clear(mask: u32) { log_push(log_va, LOG_GL_CLEAR, mask.to_u64(), 0u64) }
+    fn gl_push_attrib(_m: u32) -> bool { true }
+    fn gl_pop_attrib() -> bool { true }
+    fn gl_push_client_attrib(_m: u32) -> bool { true }
+    fn gl_pop_client_attrib() -> bool { true }
+    fn glu_tess_query_props(tess: u64) -> Option<GluTessProps> {
+        if tess != 0x1001u64 { return .None }
+        let fl = guest_rd_u64(cfg_va + 16u64) ?? 0u64
+        .Some(GluTessProps {
+            winding_rule: 100130u32
+            boundary_only: (fl & 8u64) != 0u64
+            tolerance: 0.0
+            normal: [0.0, 0.0, 1.0]
+        })
+    }
+    fn glu_nurbs_exists(nobj: u64) -> bool { nobj == 0x2001u64 }
+}
+
+priv fn call_by_name(
+    mut st: Gfx2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, dll, name, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn vtbl_fn(obj: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = guest_rd_u64(obj) ?? 0u64
+    guest_rd_u64(v + slot * 8u64) ?? 0u64
+}
+
+test "band layout table invariants and registry preservation/upgrade" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_8F00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 472u64
+    assert VTABLE_SLOT_COUNT == 157u64
+    assert DISPATCH_END == 0xFFFF_4000_8F00_29D0u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert SLICE_DLL_NAMES.len() == 8u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 6u64
+    assert data_exports(Gfx2State.new()).is_empty()
+
+    // Every single entry is strictly sorted, unique, round-trips lookup & VA, and has no fixed ordinal.
+    let c_cards = 0u64
+    let c_d3d = 0u64
+    let c_dx8 = 0u64
+    let c_glu = 0u64
+    let c_gc = 0u64
+    let c_ogl = 0u64
+    let c_vga = 0u64
+    let c_wing = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = export_dll_by_id(i) else { assert false; return }
+        let .Some(name) = export_name_by_id(i) else { assert false; return }
+        assert export_id_by_name(dll, name) == .Some(i)
+        assert ordinal_for_id(i).is_none()
+        let .Some(va) = export_va(i) else { assert false; return }
+        assert va == DISPATCH_BASE + i * 16u64
+        assert export_id_from_va(va) == .Some(i)
+        assert is_export_va(va)
+        assert !is_vtable_va(va)
+        assert is_dispatch_va(va)
+        if i > 0u64 {
+            let pd = export_dll_by_id(i - 1u64) ?? ""
+            let pn = export_name_by_id(i - 1u64) ?? ""
+            assert pd < dll || (pd == dll && pn < name)
+        }
+        if dll == CARDS_DLL { c_cards += 1u64 }
+        else if dll == D3DIM700_DLL { c_d3d += 1u64 }
+        else if dll == DX8VB_DLL { c_dx8 += 1u64 }
+        else if dll == GLU32_DLL { c_glu += 1u64 }
+        else if dll == GRAPHICSCAPTURE_DLL { c_gc += 1u64 }
+        else if dll == OPENGL32_DLL { c_ogl += 1u64 }
+        else if dll == VGA_DLL { c_vga += 1u64 }
+        else if dll == WING32_DLL { c_wing += 1u64 }
+    }
+    assert c_cards == 5u64
+    assert c_d3d == 18u64
+    assert c_dx8 == 139u64
+    assert c_glu == 21u64
+    assert c_gc == 3u64
+    assert c_ogl == 273u64
+    assert c_vga == 3u64
+    assert c_wing == 10u64
+
+    // Zero overlap with representative win32-opengl32 symbols.
+    assert export_id_by_name("opengl32.dll", "glClear").is_none()
+    assert export_id_by_name("opengl32.dll", "glVertex3f").is_none()
+    assert export_id_by_name("opengl32.dll", "wglCreateContext").is_none()
+    assert export_id_by_name("glu32.dll", "gluNewTess").is_none()
+    assert export_id_by_name("glu32.dll", "gluErrorString").is_none()
+
+    // Shared DllCanUnloadNow / DllGetClassObject are distinct slots.
+    assert export_id_by_name("dx8vb.dll", "DllCanUnloadNow") != export_id_by_name("graphicscapture.dll", "DllCanUnloadNow")
+    assert export_id_by_name("dx8vb.dll", "DllGetClassObject") != export_id_by_name("graphicscapture.dll", "DllGetClassObject")
+
+    // Vtable bounds.
+    assert is_vtable_va(VTABLE_DISPATCH_BASE)
+    assert is_vtable_va(DISPATCH_END - 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(EXPORT_DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+
+    // Registry preservation of .FnPtr/.DataPtr & upgrade of .WineStub/.Forward.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("vga.dll", .Name("DrvEnableDriver"), .FnPtr(0x1111_0000u64))
+    reg.register_export("vga.dll", .Name("DrvDisableDriver"), .DataPtr(0x2222_0000u64))
+    reg.register_export("cards.dll", .Name("cdtInit"), .WineStub { module: "cards.dll", key: .Name("cdtInit"), syscall: false })
+    reg.register_export("cards.dll", .Name("cdtTerm"), .Forward { dll: "other.dll", key: .Name("x") })
+    let stats = register_exports_stats(mut reg)
+    assert stats.fn_added == 470u64
+    assert stats.skipped_existing == 2u64
+    assert (try reg.resolve_name("VGA.DLL", "DrvEnableDriver")) == .Ok(.FnPtr(0x1111_0000u64))
+    assert (try reg.resolve_name("vga.dll", "DrvDisableDriver")) == .Ok(.DataPtr(0x2222_0000u64))
+    let .Some(cdt_init_id) = export_id_by_name("cards.dll", "cdtInit") else { assert false; return }
+    assert (try reg.resolve_name("cards.dll", "cdtInit")) == .Ok(.FnPtr(DISPATCH_BASE + cdt_init_id * 16u64))
+
+    // Second pass adds 0.
+    assert register_exports(mut reg) == 0u64
+
+    // Invalid (base, stride, overflow).
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 100u64, 16u64)) == .Err(.AddressOverflow)
+}
+
+test "vga d3dim700 fail-closed unavailable and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (mem, mem_len) = alloc_scratch(1u64)
+    let st = Gfx2State.new()
+
+    // vga.dll
+    let r_vga = dispatch_by_name(mut st, "vga.dll", "DrvEnableDriver", Win64Args.from_host_call(DDI_DRIVER_VERSION_NT5.to_u64(), 16u64, mem + 1u64, 0u64, 0u64))
+    assert r_vga == .Some(ret_i32(1i32))
+    assert guest_rd_u32(mem + 1u64) == .Some(DDI_DRIVER_VERSION_NT5_01)
+    let r_q = dispatch_by_name(mut st, "vga.dll", "DrvQueryDriverInfo", Win64Args.from_host_call(DRVQUERY_USERMODE.to_u64(), mem + 32u64, 4u64, mem + 40u64, 0u64))
+    assert r_q == .Some(ret_i32(1i32))
+    assert guest_rd_u32(mem + 40u64) == .Some(4u32)
+
+    // d3dim700.dll fail-closed under Unavailable
+    let _ = guest_wr_u64(mem + 64u64, 0xDEADu64)
+    let r_m = dispatch_by_name(mut st, "d3dim700.dll", "D3DMalloc", Win64Args.from_host_call(mem + 64u64, 128u64, 0u64, 0u64, 0u64))
+    assert r_m == .Some(ret_hr(win32_abi_core.E_OUTOFMEMORY))
+    assert guest_rd_u64(mem + 64u64) == .Some(0u64)
+    let r_ct = dispatch_by_name(mut st, "d3dim700.dll", "CreateTexture", Win64Args.from_host_call(0x1234u64, 0u64, 0u64, 0u64, 0u64))
+    assert r_ct == .Some(ret_hr(DD_OK))
+    let _ = dispatch_by_name(mut st, "d3dim700.dll", "SetLOD", Win64Args.from_host_call(0x1234u64, 5u64, 0u64, 0u64, 0u64))
+    let _ = dispatch_by_name(mut st, "d3dim700.dll", "GetLOD", Win64Args.from_host_call(0x1234u64, mem + 73u64, 0u64, 0u64, 0u64))
+    assert guest_rd_u32(mem + 73u64) == .Some(5u32)
+    let _ = dispatch_by_name(mut st, "d3dim700.dll", "DestroyTexture", Win64Args.from_host_call(0x1234u64, 0u64, 0u64, 0u64, 0u64))
+    assert dispatch_by_name(mut st, "d3dim700.dll", "FlushD3DDevices", Win64Args.zero()) == .Some(ret_hr(DD_OK))
+
+    // Fail-closed WGL / WinG / cards under Unavailable
+    assert dispatch_by_name(mut st, "opengl32.dll", "wglUseFontBitmapsA", Win64Args.from_host_call(0x100u64, 32u64, 10u64, 1u64, 0u64)) == .Some(ret_i32(0i32))
+    assert dispatch_by_name(mut st, "wing32.dll", "WinGCreateDC", Win64Args.zero()) == .Some(ret_u64(0u64))
+    assert dispatch_by_name(mut st, "cards.dll", "cdtInit", Win64Args.from_host_call(mem + 80u64, mem + 84u64, 0u64, 0u64, 0u64)) == .Some(ret_i32(0i32))
+
+    // Idempotent destroy rejects subsequent dispatch
+    st.destroy()
+    assert st.destroyed
+    st.destroy()
+    assert dispatch_by_id(mut st, 0u64, Win64Args.zero()).is_none()
+    free_vm_region(mem, mem_len)
+    }
+}
+
+test "dx8vb math XMM returns stack floats unaligned access and COM vtables" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (mem, mem_len) = alloc_scratch(4u64)
+    let log_va = mem
+    let cfg_va = mem + 0x1000u64
+    let data = mem + 0x2000u64
+    let _ = guest_wr_u64(cfg_va + 32u64, mem + 0x3000u64)
+    let _ = guest_wr_u64(cfg_va + 40u64, mem + 0x3800u64)
+    let st = Gfx2State.new()
+
+    provide { MockGfx2Host(log_va, cfg_va) } {
+        // Unaligned Vec3 (3, 4, 0) -> length 5.0 in XMM0
+        let v_va = data + 1u64
+        let _ = guest_wr_f32(v_va, 3.0f32)
+        let _ = guest_wr_f32(v_va + 4u64, 4.0f32)
+        let _ = guest_wr_f32(v_va + 8u64, 0.0f32)
+        let rl = call_by_name(mut st, "dx8vb.dll", "VB_D3DXVec3Length", Win64Args.from_host_call(v_va, 0u64, 0u64, 0u64, 0u64))
+        assert rl.returns_xmm0
+        assert approx_f32(std.f32.from_bits(low_u32(rl.xmm0)), 5.0f32, 1.0e-5f32)
+
+        // Dispatch via win32_abi_core.Context updates XMM0
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = v_va
+        let .Some(len_id) = export_id_by_name("dx8vb.dll", "VB_D3DXVec3Length") else { assert false; return }
+        assert dispatch_context_with_host(mut st, DISPATCH_BASE + len_id * 16u64, mut ctx)
+        assert approx_f32(std.f32.from_bits(low_u32(ctx.xmm(0u64).low)), 5.0f32, 1.0e-5f32)
+
+        // XMM float input: VB_D3DXVec3Scale(out, v, 2.0) -> (6, 8, 0)
+        let out_va = data + 33u64
+        let _ = call_by_name(mut st, "dx8vb.dll", "VB_D3DXVec3Scale",
+            Win64Args.from_host_call_xmm(out_va, v_va, 0u64, 0u64, 0u64, 0u64, 0u64, f32b(2.0f32), 0u64))
+        assert approx_f32(guest_rd_f32(out_va) ?? 0.0f32, 6.0f32, 1.0e-5f32)
+        assert approx_f32(guest_rd_f32(out_va + 4u64) ?? 0.0f32, 8.0f32, 1.0e-5f32)
+
+        // Stack-float input (slots 4 and 5): VB_D3DXVec2BaryCentric(out, v1, v2, v3, f=0.25, g=0.5)
+        let p1 = data + 64u64
+        let p2 = data + 72u64
+        let p3 = data + 80u64
+        let _ = guest_wr_f32(p1, 0.0f32)
+        let _ = guest_wr_f32(p1 + 4u64, 0.0f32)
+        let _ = guest_wr_f32(p2, 4.0f32)
+        let _ = guest_wr_f32(p2 + 4u64, 0.0f32)
+        let _ = guest_wr_f32(p3, 0.0f32)
+        let _ = guest_wr_f32(p3 + 4u64, 8.0f32)
+        let rsp = data + 0x200u64
+        let _ = guest_wr_u64(rsp + 0x20u64, f32b(0.25f32))
+        let _ = guest_wr_u64(rsp + 0x28u64, f32b(0.5f32))
+        let _ = call_by_name(mut st, "dx8vb.dll", "VB_D3DXVec2BaryCentric",
+            Win64Args.from_host_call(out_va, p1, p2, p3, rsp))
+        assert approx_f32(guest_rd_f32(out_va) ?? 0.0f32, 1.0f32, 1.0e-5f32)
+        assert approx_f32(guest_rd_f32(out_va + 4u64) ?? 0.0f32, 4.0f32, 1.0e-5f32)
+
+        // Matrix scaling + inverse + determinant
+        let m_va = data + 0x100u64
+        let inv_va = data + 0x140u64
+        let _ = call_by_name(mut st, "dx8vb.dll", "VB_D3DXMatrixScaling",
+            Win64Args.from_regs_xmm(m_va, 0u64, 0u64, 0u64, 0u64, 0u64, f32b(2.0f32), f32b(4.0f32), f32b(5.0f32)))
+        let rdet = call_by_name(mut st, "dx8vb.dll", "VB_D3DXMatrixfDeterminant", Win64Args.from_host_call(m_va, 0u64, 0u64, 0u64, 0u64))
+        assert rdet.returns_xmm0 && approx_f32(std.f32.from_bits(low_u32(rdet.xmm0)), 40.0f32, 1.0e-4f32)
+        let rinv = call_by_name(mut st, "dx8vb.dll", "VB_D3DXMatrixInverse", Win64Args.from_host_call(inv_va, 0u64, m_va, 0u64, 0u64))
+        assert rinv == ret_u64(inv_va)
+        assert approx_f32(guest_rd_f32(inv_va) ?? 0.0f32, 0.5f32, 1.0e-5f32)
+
+        // VB_D3DColorMake (r=1, g=0, b=0.5, a=1)
+        let rcol = call_by_name(mut st, "dx8vb.dll", "VB_D3DColorMake",
+            Win64Args.from_host_call_xmm(0u64, 0u64, 0u64, 0u64, 0u64, f32b(1.0f32), f32b(0.0f32), f32b(0.5f32), f32b(1.0f32)))
+        assert rcol.rax == 0xFFFF_0080u64
+
+        // VB buffer string round-trip
+        let pp_buf = data + 0x300u64
+        let off_va = data + 0x308u64
+        let bstr_in = Gfx2Host.sys_alloc_string_len([72u16, 105u16]) ?? 0u64
+        assert bstr_in != 0u64
+        assert call_by_name(mut st, "dx8vb.dll", "VB_NewBuffer", Win64Args.from_host_call(pp_buf, off_va, 0u64, 0u64, 0u64)) == ret_hr(0i32)
+        assert call_by_name(mut st, "dx8vb.dll", "VB_AddStringToBuffer", Win64Args.from_host_call(pp_buf, bstr_in, off_va, 0u64, 0u64)) == ret_hr(0i32)
+        let _ = guest_wr_i32(off_va, 0i32)
+        let bstr_out_va = data + 0x310u64
+        assert call_by_name(mut st, "dx8vb.dll", "VB_GetStringFromBuffer", Win64Args.from_host_call(pp_buf, off_va, bstr_out_va, 0u64, 0u64)) == ret_hr(0i32)
+        let bstr_out = guest_rd_u64(bstr_out_va) ?? 0u64
+        assert guest_rd_u16(bstr_out) == .Some(72u16)
+        assert guest_rd_u16(bstr_out + 2u64) == .Some(105u16)
+
+        // D3DVertexBuffer8SetData / GetData via mock vtable slots 11/12
+        let fake_vtbl = data + 0x400u64
+        let _ = guest_wr_u64(fake_vtbl + 11u64 * 8u64, 0xCAFE_0011u64)
+        let _ = guest_wr_u64(fake_vtbl + 12u64 * 8u64, 0xCAFE_0012u64)
+        let fake_vb = data + 0x500u64
+        let _ = guest_wr_u64(fake_vb, fake_vtbl)
+        let _ = guest_wr_u32(data + 0x520u64, 0x1234_5678u32)
+        let _ = guest_wr_u64(rsp + 0x20u64, data + 0x520u64)
+        assert call_by_name(mut st, "dx8vb.dll", "D3DVertexBuffer8SetData",
+            Win64Args.from_host_call(fake_vb, 0u64, 4u64, 0u64, rsp)) == ret_hr(0i32)
+        assert guest_rd_u32(mem + 0x3800u64) == .Some(0x1234_5678u32)
+
+        // dx8vb COM DllGetClassObject -> IClassFactory -> CreateInstance(IDirectX8) -> CreateEvent/DestroyEvent
+        let clsid_va = data + 0x600u64
+        let iid_cf_va = data + 0x610u64
+        let iid_dx_va = data + 0x620u64
+        let ppv = data + 0x630u64
+        let _ = guest_wr_guid(clsid_va, clsid_directx8())
+        let _ = guest_wr_guid(iid_cf_va, iid_iclass_factory())
+        let _ = guest_wr_guid(iid_dx_va, iid_idirectx8())
+        assert call_by_name(mut st, "dx8vb.dll", "DllCanUnloadNow", Win64Args.zero()) == ret_hr(win32_abi_core.S_OK)
+        assert call_by_name(mut st, "dx8vb.dll", "DllGetClassObject", Win64Args.from_host_call(clsid_va, iid_cf_va, ppv, 0u64, 0u64)) == ret_hr(0i32)
+        let cf = guest_rd_u64(ppv) ?? 0u64
+        assert cf != 0u64
+        assert call_by_name(mut st, "dx8vb.dll", "DllCanUnloadNow", Win64Args.zero()) == ret_hr(win32_abi_core.S_FALSE)
+        let pp_dx = data + 0x638u64
+        let r_ci = dispatch_va_with_host(mut st, vtbl_fn(cf, 3u64), Win64Args.from_host_call(cf, 0u64, iid_dx_va, pp_dx, 0u64))
+        assert r_ci == .Some(ret_hr(0i32))
+        let dx = guest_rd_u64(pp_dx) ?? 0u64
+        let _ = dispatch_va_with_host(mut st, vtbl_fn(dx, 2u64), Win64Args.from_host_call(dx, 0u64, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_host(mut st, vtbl_fn(cf, 2u64), Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64))
+        assert call_by_name(mut st, "dx8vb.dll", "DllCanUnloadNow", Win64Args.zero()) == ret_hr(win32_abi_core.S_OK)
+
+        st.destroy_with_host()
+    }
+    free_vm_region(mem, mem_len)
+    }
+}
+
+test "graphicscapture COM glu32 tessellator and opengl32/cards/wing32" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (mem, mem_len) = alloc_scratch(16u64)
+    let log_va = mem
+    let cfg_va = mem + 0x1000u64
+    let data = mem + 0x2000u64
+    let _ = guest_wr_u64(cfg_va, 1u64) // ctx_id = 1
+    let _ = guest_wr_u64(cfg_va + 8u64, 10u64) // share_group_id = 10
+    let _ = guest_wr_u64(cfg_va + 32u64, mem + 0x3000u64)
+    let _ = guest_wr_u64(cfg_va + 40u64, mem + 0x4000u64) // 48 KiB DIB scratch (> 71*96*4)
+    let _ = guest_wr_u64(cfg_va + 48u64, 0x100u64)
+    let st = Gfx2State.new()
+
+    provide { MockGfx2Host(log_va, cfg_va) } {
+        // graphicscapture.dll dual-interface QI + IsSupported == 0 (honest false)
+        let pf = data
+        assert call_by_name(mut st, "graphicscapture.dll", "DllCanUnloadNow", Win64Args.zero()) == ret_hr(win32_abi_core.S_OK)
+        assert call_by_name(mut st, "graphicscapture.dll", "DllGetActivationFactory", Win64Args.from_host_call(1u64, pf, 0u64, 0u64, 0u64)) == ret_hr(0i32)
+        let fac = guest_rd_u64(pf) ?? 0u64
+        assert fac != 0u64
+        assert call_by_name(mut st, "graphicscapture.dll", "DllCanUnloadNow", Win64Args.zero()) == ret_hr(win32_abi_core.S_FALSE)
+        let iid_stat = data + 16u64
+        let p_stat = data + 32u64
+        let _ = guest_wr_guid(iid_stat, iid_graphics_capture_session_statics())
+        assert dispatch_va_with_host(mut st, vtbl_fn(fac, 0u64), Win64Args.from_host_call(fac, iid_stat, p_stat, 0u64, 0u64)) == .Some(ret_hr(0i32))
+        let stat = guest_rd_u64(p_stat) ?? 0u64
+        assert stat == fac + 8u64
+        let res_b = data + 40u64
+        let _ = guest_wr_u8(res_b, 99u8)
+        assert dispatch_va_with_host(mut st, vtbl_fn(stat, 6u64), Win64Args.from_host_call(stat, res_b, 0u64, 0u64, 0u64)) == .Some(ret_hr(0i32))
+        assert guest_rd_u8(res_b) == .Some(0u8)
+        // Release both refs
+        assert dispatch_va_with_host(mut st, vtbl_fn(stat, 2u64), Win64Args.from_host_call(stat, 0u64, 0u64, 0u64, 0u64)) == .Some(ret_u32(1u32))
+        assert dispatch_va_with_host(mut st, vtbl_fn(fac, 2u64), Win64Args.from_host_call(fac, 0u64, 0u64, 0u64, 0u64)) == .Some(ret_u32(0u32))
+        assert call_by_name(mut st, "graphicscapture.dll", "DllCanUnloadNow", Win64Args.zero()) == ret_hr(win32_abi_core.S_OK)
+
+        // glu32.dll UTF-16LE error string + concave L-shape ear-clipping (6 verts -> 4 tris)
+        let ws = call_by_name(mut st, "glu32.dll", "gluErrorUnicodeStringEXT", Win64Args.zero()).rax
+        assert ws != 0u64 && guest_rd_u16(ws) == .Some(110u16) // 'n'
+        let tess = 0x1001u64
+        let _ = guest_wr_u64(log_va, 0u64)
+        let _ = call_by_name(mut st, "glu32.dll", "gluTessCallback", Win64Args.from_host_call(tess, GLU_TESS_BEGIN.to_u64(), 0xA001u64, 0u64, 0u64))
+        let _ = call_by_name(mut st, "glu32.dll", "gluTessCallback", Win64Args.from_host_call(tess, GLU_TESS_VERTEX.to_u64(), 0xA002u64, 0u64, 0u64))
+        let _ = call_by_name(mut st, "glu32.dll", "gluTessCallback", Win64Args.from_host_call(tess, GLU_TESS_END.to_u64(), 0xA003u64, 0u64, 0u64))
+        let _ = call_by_name(mut st, "glu32.dll", "gluBeginPolygon", Win64Args.from_host_call(tess, 0u64, 0u64, 0u64, 0u64))
+        let pts: [(f64, f64); 6] = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)]
+        for i in 0u64..6u64 {
+            let cv = data + 0x100u64 + i * 24u64
+            let _ = guest_wr_f64(cv, pts[i].0)
+            let _ = guest_wr_f64(cv + 8u64, pts[i].1)
+            let _ = guest_wr_f64(cv + 16u64, 0.0)
+            let _ = call_by_name(mut st, "glu32.dll", "gluTessVertex", Win64Args.from_host_call(tess, cv, 100u64 + i, 0u64, 0u64))
+        }
+        let _ = call_by_name(mut st, "glu32.dll", "gluEndPolygon", Win64Args.from_host_call(tess, 0u64, 0u64, 0u64, 0u64))
+        // 1 begin + 4*3 vertex + 1 end = 14 callback invocations
+        assert log_count(log_va) == 14u64
+        assert log_entry(log_va, 0u64) == (LOG_GUEST_CALL, 0xA001u64, GL_TRIANGLES.to_u64())
+        forget_glu_tess(mut st, tess)
+
+        // opengl32.dll display list compile & replay (GL_COMPILE)
+        let _ = guest_wr_u64(log_va, 0u64)
+        let list_id = call_by_name(mut st, "opengl32.dll", "glGenLists", Win64Args.from_host_call(2u64, 0u64, 0u64, 0u64, 0u64)).rax.to_u32()
+        assert list_id == 1u32
+        assert call_by_name(mut st, "opengl32.dll", "glIsList", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) == ret_u8(GL_TRUE)
+        let _ = call_by_name(mut st, "opengl32.dll", "glNewList", Win64Args.from_host_call(1u64, GL_COMPILE.to_u64(), 0u64, 0u64, 0u64))
+        assert gl_is_compiling_list(st, 1u64)
+        let _ = call_by_name(mut st, "opengl32.dll", "glColor3d", Win64Args.from_host_call_xmm(0u64, 0u64, 0u64, 0u64, 0u64, f64b(0.5), f64b(0.25), f64b(0.75), 0u64))
+        assert log_count(log_va) == 0u64 // suppressed during GL_COMPILE
+        let _ = call_by_name(mut st, "opengl32.dll", "glEndList", Win64Args.zero())
+        let _ = call_by_name(mut st, "opengl32.dll", "glCallList", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64))
+        assert log_count(log_va) == 1u64
+        assert approx_f32(guest_rd_f32(cfg_va + 56u64) ?? 0.0f32, 0.5f32, 1.0e-5f32)
+
+        // opengl32.dll 1D texture + glGetTexImage + glGetTexLevelParameterfv + glGetDoublev + glBitmap stack floats
+        gl_notify_bind_texture(mut st, 1u64, GL_TEXTURE_1D, 9u32)
+        let _ = guest_wr_u32(data + 0x200u64, 0xAABB_CCDDu32)
+        let rsp = data + 0x400u64
+        let _ = guest_wr_u64(rsp + 0x20u64, 0u64) // border
+        let _ = guest_wr_u64(rsp + 0x28u64, GL_RGBA.to_u64())
+        let _ = guest_wr_u64(rsp + 0x30u64, GL_UNSIGNED_BYTE.to_u64())
+        let _ = guest_wr_u64(rsp + 0x38u64, data + 0x200u64)
+        let _ = call_by_name(mut st, "opengl32.dll", "glTexImage1D",
+            Win64Args.from_host_call(GL_TEXTURE_1D.to_u64(), 0u64, GL_RGBA.to_u64(), 1u64, rsp))
+        let _ = guest_wr_u64(rsp + 0x20u64, data + 0x210u64)
+        let _ = call_by_name(mut st, "opengl32.dll", "glGetTexImage",
+            Win64Args.from_host_call(GL_TEXTURE_1D.to_u64(), 0u64, GL_RGBA.to_u64(), GL_UNSIGNED_BYTE.to_u64(), rsp))
+        assert guest_rd_u32(data + 0x210u64) == .Some(0xAABB_CCDDu32)
+        let _ = call_by_name(mut st, "opengl32.dll", "glGetDoublev", Win64Args.from_host_call(0x0BA2u64, data + 0x220u64, 0u64, 0u64, 0u64))
+        assert approx_f64(guest_rd_f64(data + 0x230u64) ?? 0.0, 800.0, 1.0e-9)
+        let _ = guest_wr_u64(rsp + 0x20u64, f32b(12.5f32))
+        let _ = guest_wr_u64(rsp + 0x28u64, f32b(-3.0f32))
+        let _ = guest_wr_u64(rsp + 0x30u64, 0u64)
+        let _ = call_by_name(mut st, "opengl32.dll", "glBitmap", Win64Args.from_host_call(8u64, 8u64, 0u64, 0u64, rsp))
+        let _ = call_by_name(mut st, "opengl32.dll", "glGetDoublev", Win64Args.from_host_call(GL_CURRENT_RASTER_POSITION.to_u64(), data + 0x240u64, 0u64, 0u64, 0u64))
+        assert approx_f64(guest_rd_f64(data + 0x240u64) ?? 0.0, 12.5, 1.0e-6)
+        assert approx_f64(guest_rd_f64(data + 0x248u64) ?? 0.0, -3.0, 1.0e-6)
+
+        // wglUseFontOutlinesA writes 24-byte GLYPHMETRICSFLOAT
+        let gmf = data + 0x300u64
+        let _ = guest_wr_u64(rsp + 0x38u64, gmf)
+        assert call_by_name(mut st, "opengl32.dll", "wglUseFontOutlinesA",
+            Win64Args.from_host_call(0x100u64, 65u64, 1u64, 50u64, rsp)) == ret_i32(1i32)
+        assert approx_f32(guest_rd_f32(gmf + 16u64) ?? 0.0f32, 0.6f32, 1.0e-5f32)
+        assert call_by_name(mut st, "opengl32.dll", "glIsList", Win64Args.from_host_call(50u64, 0u64, 0u64, 0u64, 0u64)) == ret_u8(GL_TRUE)
+        assert call_by_name(mut st, "opengl32.dll", "wglUseFontBitmapsA",
+            Win64Args.from_host_call(0x100u64, 0u64, 70000u64, 1u64, 0u64)) == ret_i32(0i32)
+
+        // cards.dll + wing32.dll
+        assert call_by_name(mut st, "cards.dll", "cdtInit", Win64Args.from_host_call(data + 0x500u64, data + 0x504u64, 0u64, 0u64, 0u64)) == ret_i32(1i32)
+        assert guest_rd_i32(data + 0x500u64) == .Some(CARD_WIDTH)
+        assert guest_rd_i32(data + 0x504u64) == .Some(CARD_HEIGHT)
+        let wdc = call_by_name(mut st, "wing32.dll", "WinGCreateDC", Win64Args.zero()).rax
+        assert wdc != 0u64
+        let bmi = data + 0x520u64
+        let _ = guest_wr_u32(bmi, 40u32)
+        assert call_by_name(mut st, "wing32.dll", "WinGRecommendDIBFormat", Win64Args.from_host_call(bmi, 0u64, 0u64, 0u64, 0u64)) == ret_i32(1i32)
+        forget_wing_dc(mut st, wdc)
+        forget_gl_context(mut st, 1u64)
+        forget_gl_share_group(mut st, 10u64)
+
+        st.destroy_with_host()
+    }
+    free_vm_region(mem, mem_len)
+    }
+}
