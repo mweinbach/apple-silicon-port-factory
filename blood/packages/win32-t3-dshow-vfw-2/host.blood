@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{avifil32,ksproxy_ax,mciavi32,mciqtz32,
+// mciwave,msvfw32,qcap}.rs, adapted from Wine 11.23 / 12.0-rc2 dlls/
+// (LGPL-2.1-or-later).
+// Copyright 1999 Marcus Meissner, 2002-2003 Michael Günnewig,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`DshowVfw2Host`) routing cross-package
+/// memory probes, guest Win64 calls, VFS descriptors, COM/OLE32, Quartz
+/// DirectShow helpers, `GlobalAlloc`/`Heap`, clipboard, GDI32, User32, and
+/// ComDlg32 out of the strict-leaf `win32_t3_dshow_vfw_2` package.
+/// Default layer `DshowVfw2Host.Unavailable` fails closed honestly.
+namespace win32_t3_dshow_vfw_2
+
+/// Metadata stamp for an opened VFS file descriptor (detects external changes
+/// between deferred `OF_PARSE` header scan and full sample load).
+@derive(Copy, Default, Eq, Show)
+pub struct FileStamp {
+    pub length: u64 = 0u64
+    pub mtime_sec: i64 = 0i64
+    pub mtime_nsec: u32 = 0u32
+}
+
+/// Leading bytes and total length of a probed media file.
+@derive(Default, Eq, Show)
+pub struct FileHead {
+    pub data: Vec<u8> = []
+    pub total_len: u64 = 0u64
+}
+
+/// Result of `CreateDIBSection`.
+@derive(Copy, Default, Eq, Show)
+pub struct DibSectionResult {
+    pub hbitmap: u64 = 0u64
+    pub bits_va: u64 = 0u64
+}
+
+/// Pin descriptor for `quartz_create_standard_filter`.
+@derive(Default, Eq, Show)
+pub struct PinSpec {
+    pub name: str = ""
+    pub dir: u32 = 0u32
+}
+
+/// Host contract provided by `port-runner` (or test fixtures) when dispatching
+/// `win32_t3_dshow_vfw_2` exports or internal COM/callback tokens.
+pub service DshowVfw2Host default DshowVfw2Host.Unavailable {
+    // Memory probes, guest Win64 callback invocation, thread ID, and clock
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn string_page_prefix(addr: u64, max_len: u64) -> u64
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+    fn current_tid() -> u32
+    fn monotonic_ms() -> u64
+
+    // OLE32 / COM / Quartz DirectShow bridge
+    fn ole_initialize() -> i32
+    fn ole_uninitialize()
+    fn co_create_instance(clsid: Guid16, outer: u64, clsctx: u32, iid: Guid16) -> Result<u64, i32>
+    fn co_task_mem_alloc(size: u64) -> u64
+    fn co_task_mem_free(ptr: u64)
+    fn quartz_create_instance(clsid: Guid16, iid: Guid16) -> Result<u64, i32>
+    fn quartz_create_enum_pins(pins: Vec<u64>) -> u64
+    fn quartz_create_pin(owner_filter: u64, name: str, dir: u32) -> u64
+    fn quartz_detach_pin_owner(pin: u64)
+    fn quartz_create_standard_filter(
+        clsid: Guid16,
+        name: str,
+        pins: Vec<PinSpec>,
+        misc_flags: u32,
+        iid: Guid16,
+    ) -> Result<u64, i32>
+
+    // Global memory & process heap
+    fn global_alloc(flags: u32, size: u64) -> u64
+    fn global_lock(hmem: u64) -> u64
+    fn global_unlock(hmem: u64) -> bool
+    fn global_size(hmem: u64) -> u64
+    fn global_free(hmem: u64) -> u64
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn heap_free(ptr: u64) -> bool
+
+    // Guarded VFS / descriptor I/O (with protected-path & share-lease checks)
+    fn vfs_open(win_path: str, access: u32, share: u32, create: bool) -> Result<u64, i32>
+    fn vfs_stat(fd: u64) -> Option<FileStamp>
+    fn vfs_read_at(fd: u64, offset: u64, len: u64) -> Option<Vec<u8>>
+    fn vfs_write_all(fd: u64, bytes: Vec<u8>) -> bool
+    fn vfs_set_len(fd: u64, len: u64) -> bool
+    fn vfs_close(fd: u64)
+    fn vfs_read_file_head(win_path: str, max_bytes: u64) -> Option<FileHead>
+    fn vfs_alloc_cap_file(win_path: str, size: u64) -> i32
+    fn vfs_copy_file(old_win_path: str, new_win_path: str) -> i32
+
+    // Clipboard
+    fn open_clipboard(hwnd: u64) -> bool
+    fn close_clipboard() -> bool
+    fn empty_clipboard() -> bool
+    fn get_clipboard_data(format: u32) -> u64
+    fn set_clipboard_data(format: u32, handle: u64) -> u64
+
+    // GDI32 / User32 / ComDlg32
+    fn gdi_create_compatible_dc(hdc: u64) -> u64
+    fn gdi_create_dib_section(hdc: u64, bmi_va: u64, usage: u32) -> DibSectionResult
+    fn gdi_select_object(hdc: u64, hobj: u64) -> u64
+    fn gdi_delete_dc(hdc: u64) -> bool
+    fn gdi_delete_object(hobj: u64) -> bool
+    fn gdi_create_palette(logpal_va: u64) -> u64
+    fn gdi_stretch_blt(
+        dst_dc: u64, xd: i32, yd: i32, wd: i32, hd: i32,
+        src_dc: u64, xs: i32, ys: i32, ws: i32, hs: i32, rop: u32,
+    ) -> bool
+    fn user_register_class_w(
+        style: u32,
+        wndproc: u64,
+        cls_extra: i32,
+        wnd_extra: i32,
+        background: u64,
+        class_name: str,
+    ) -> u16
+    fn user_create_window_ex_w(
+        ex_style: u32,
+        class_name: str,
+        title: str,
+        style: u32,
+        x: i32, y: i32, w: i32, h: i32,
+        parent: u64,
+        hinstance: u64,
+        param: u64,
+    ) -> u64
+    fn user_def_window_proc_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64
+    fn comdlg_get_open_file_name_a(lpofn: u64) -> i32
+    fn comdlg_get_open_file_name_w(lpofn: u64) -> i32
+    fn comdlg_get_save_file_name_a(lpofn: u64) -> i32
+    fn comdlg_get_save_file_name_w(lpofn: u64) -> i32
+}
+
+/// Fail-closed default `DshowVfw2Host` layer. `is_accessible` checks only
+/// `addr >= MIN_USER_ADDR` and non-overflow (so standalone `vm_alloc` tests run
+/// without a full VM probe); all external COM, VFS, GDI, User32, and callback
+/// hooks fail closed honestly.
+pub layer DshowVfw2Host.Unavailable: DshowVfw2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < MIN_USER_ADDR { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn string_page_prefix(addr: u64, max_len: u64) -> u64 {
+        if addr < MIN_USER_ADDR || max_len == 0u64 { return 0u64 }
+        let rem = std.u64.MAX - addr
+        if max_len - 1u64 > rem { rem + 1u64 } else { max_len }
+    }
+    fn call_guest8(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn current_tid() -> u32 { 1u32 }
+    fn monotonic_ms() -> u64 { 0u64 }
+
+    fn ole_initialize() -> i32 { E_NOTIMPL }
+    fn ole_uninitialize() {}
+    fn co_create_instance(_clsid: Guid16, _outer: u64, _clsctx: u32, _iid: Guid16) -> Result<u64, i32> {
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn co_task_mem_alloc(_size: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) {}
+    fn quartz_create_instance(_clsid: Guid16, _iid: Guid16) -> Result<u64, i32> { .Err(E_FAIL) }
+    fn quartz_create_enum_pins(_pins: Vec<u64>) -> u64 { 0u64 }
+    fn quartz_create_pin(_owner_filter: u64, _name: str, _dir: u32) -> u64 { 0u64 }
+    fn quartz_detach_pin_owner(_pin: u64) {}
+    fn quartz_create_standard_filter(
+        _clsid: Guid16, _name: str, _pins: Vec<PinSpec>, _misc_flags: u32, _iid: Guid16,
+    ) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+
+    fn global_alloc(_flags: u32, _size: u64) -> u64 { 0u64 }
+    fn global_lock(_hmem: u64) -> u64 { 0u64 }
+    fn global_unlock(_hmem: u64) -> bool { false }
+    fn global_size(_hmem: u64) -> u64 { 0u64 }
+    fn global_free(hmem: u64) -> u64 { hmem }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn heap_free(_ptr: u64) -> bool { false }
+
+    fn vfs_open(_win_path: str, _access: u32, _share: u32, _create: bool) -> Result<u64, i32> {
+        .Err(AVIERR_FILEOPEN)
+    }
+    fn vfs_stat(_fd: u64) -> Option<FileStamp> { .None }
+    fn vfs_read_at(_fd: u64, _offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn vfs_write_all(_fd: u64, _bytes: Vec<u8>) -> bool { false }
+    fn vfs_set_len(_fd: u64, _len: u64) -> bool { false }
+    fn vfs_close(_fd: u64) {}
+    fn vfs_read_file_head(_win_path: str, _max_bytes: u64) -> Option<FileHead> { .None }
+    fn vfs_alloc_cap_file(_win_path: str, _size: u64) -> i32 { E_FAIL }
+    fn vfs_copy_file(_old_win_path: str, _new_win_path: str) -> i32 { E_FAIL }
+
+    fn open_clipboard(_hwnd: u64) -> bool { false }
+    fn close_clipboard() -> bool { false }
+    fn empty_clipboard() -> bool { false }
+    fn get_clipboard_data(_format: u32) -> u64 { 0u64 }
+    fn set_clipboard_data(_format: u32, _handle: u64) -> u64 { 0u64 }
+
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_create_dib_section(_hdc: u64, _bmi_va: u64, _usage: u32) -> DibSectionResult {
+        DibSectionResult {}
+    }
+    fn gdi_select_object(_hdc: u64, _hobj: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn gdi_delete_object(_hobj: u64) -> bool { false }
+    fn gdi_create_palette(_logpal_va: u64) -> u64 { 0u64 }
+    fn gdi_stretch_blt(
+        _dst_dc: u64, _xd: i32, _yd: i32, _wd: i32, _hd: i32,
+        _src_dc: u64, _xs: i32, _ys: i32, _ws: i32, _hs: i32, _rop: u32,
+    ) -> bool { false }
+    fn user_register_class_w(
+        _style: u32, _wndproc: u64, _cls_extra: i32, _wnd_extra: i32,
+        _background: u64, _class_name: str,
+    ) -> u16 { 0u16 }
+    fn user_create_window_ex_w(
+        _ex_style: u32, _class_name: str, _title: str, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32,
+        _parent: u64, _hinstance: u64, _param: u64,
+    ) -> u64 { 0u64 }
+    fn user_def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn comdlg_get_open_file_name_a(_lpofn: u64) -> i32 { WIN_FALSE }
+    fn comdlg_get_open_file_name_w(_lpofn: u64) -> i32 { WIN_FALSE }
+    fn comdlg_get_save_file_name_a(_lpofn: u64) -> i32 { WIN_FALSE }
+    fn comdlg_get_save_file_name_w(_lpofn: u64) -> i32 { WIN_FALSE }
+}

@@ -1,0 +1,796 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/avifil32.rs, adapted from Wine 12.0-rc2
+// dlls/avifil32/{api,avifile}.c, avifil32.idl and include/vfw.h
+// (LGPL-2.1-or-later).
+// Copyright 1999 Marcus Meissner, 2002-2003 Michael Günnewig,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core owned state (`AviState`), refcounted blob & file-state arenas,
+/// wire-header codecs, VFS descriptor open/write/flush, and file/stream handle
+/// lifecycle for `avifil32.dll`.
+namespace win32_t3_dshow_vfw_2
+
+@derive(Copy, Eq, Show)
+pub enum AviContainer {
+    Avi
+    Wave
+}
+
+@derive(Copy, Eq, Show)
+pub enum SaveEncoding {
+    Raw
+    Mrle(u32, u32)
+    Unpack(u32)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AviChunkRange {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AviIndexEntry {
+    pub slot: u64 = 0u64
+    pub byte_offset: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PaletteChange {
+    pub sample: u32 = 0u32
+    pub slot: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AviStreaming {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub slot: u64 = 0u64
+}
+
+pub struct AviExtra {
+    pub id: [u8; 4]
+    pub payload: Vec<u8>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AviMainHeader {
+    pub max_bytes_per_sec: u32 = 0u32
+    pub suggested_buffer: u32 = 0u32
+    pub initial_frames: u32 = 0u32
+    pub reserved: [u8; 16] = [0u8; 16]
+}
+
+pub struct AviLayout {
+    pub main: AviMainHeader
+    pub header: Vec<AviExtra>
+    pub top: Vec<AviExtra>
+    pub records: Vec<AviChunkRange>
+    pub next_record: u64
+    pub recording: bool
+    pub unsupported_edits: bool
+}
+
+priv fn new_avi_layout() -> AviLayout {
+    AviLayout {
+        main: AviMainHeader {}
+        header: []
+        top: []
+        records: []
+        next_record: 0u64
+        recording: false
+        unsupported_edits: false
+    }
+}
+
+pub struct AviStreamData {
+    pub fcc_type: u32
+    pub fcc_handler: u32
+    pub dw_flags: u32
+    pub w_priority: u16
+    pub w_language: u16
+    pub dw_scale: u32
+    pub dw_rate: u32
+    pub dw_start: u32
+    pub dw_length: u32
+    pub dw_initial_frames: u32
+    pub dw_suggested_buffer_size: u32
+    pub dw_quality: u32
+    pub dw_sample_size: u32
+    pub rc_frame: [i32; 4]
+    pub dw_edit_count: u32
+    pub name: Vec<u8>
+    pub index: Vec<AviIndexEntry>
+    pub byte_length: u64
+    pub changes: Vec<PaletteChange>
+    pub format: Vec<u8>
+    pub extra: Vec<AviExtra>
+    pub streaming: Option<AviStreaming>
+    pub width: u32
+    pub height: u32
+}
+
+priv fn new_avi_stream_data() -> AviStreamData {
+    AviStreamData {
+        fcc_type: FCC_VIDS
+        fcc_handler: FCC_DIB
+        dw_flags: 0u32
+        w_priority: 0u16
+        w_language: 0u16
+        dw_scale: 1u32
+        dw_rate: 30u32
+        dw_start: 0u32
+        dw_length: 0u32
+        dw_initial_frames: 0u32
+        dw_suggested_buffer_size: 0u32
+        dw_quality: 0u32
+        dw_sample_size: 0u32
+        rc_frame: [0i32, 0i32, 0i32, 0i32]
+        dw_edit_count: 0u32
+        name: []
+        index: []
+        byte_length: 0u64
+        changes: []
+        format: []
+        extra: []
+        streaming: .None
+        width: 0u32
+        height: 0u32
+    }
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    vec_extend(mut out, src)
+    out
+}
+
+priv fn clone_extras(src: Vec<AviExtra>) -> Vec<AviExtra> {
+    let out: Vec<AviExtra> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(AviExtra { id: src[i].id, payload: clone_u8_vec(src[i].payload.view_of()) })
+    }
+    out
+}
+
+priv fn clone_stream_data(s: AviStreamData) -> AviStreamData {
+    let idx: Vec<AviIndexEntry> = Vec.with_capacity(s.index.len())
+    for i in 0u64..s.index.len() { idx.push(s.index[i]) }
+    let ch: Vec<PaletteChange> = Vec.with_capacity(s.changes.len())
+    for i in 0u64..s.changes.len() { ch.push(s.changes[i]) }
+    AviStreamData {
+        fcc_type: s.fcc_type
+        fcc_handler: s.fcc_handler
+        dw_flags: s.dw_flags
+        w_priority: s.w_priority
+        w_language: s.w_language
+        dw_scale: s.dw_scale
+        dw_rate: s.dw_rate
+        dw_start: s.dw_start
+        dw_length: s.dw_length
+        dw_initial_frames: s.dw_initial_frames
+        dw_suggested_buffer_size: s.dw_suggested_buffer_size
+        dw_quality: s.dw_quality
+        dw_sample_size: s.dw_sample_size
+        rc_frame: s.rc_frame
+        dw_edit_count: s.dw_edit_count
+        name: clone_u8_vec(s.name.view_of())
+        index: move idx
+        byte_length: s.byte_length
+        changes: move ch
+        format: clone_u8_vec(s.format.view_of())
+        extra: clone_extras(s.extra)
+        streaming: s.streaming
+        width: s.width
+        height: s.height
+    }
+}
+
+pub struct AviBlob {
+    pub refs: u32
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct AviChunk {
+    pub stream_idx: u64
+    pub suffix: Option<[u8; 2]>
+    pub payload_offset: Option<u64>
+    pub flags: u32
+    pub blob_id: u64
+    pub len: u64
+}
+
+priv fn chunk_is_palette(c: AviChunk) -> bool {
+    match c.suffix {
+        .Some(s) => s[0] == 0x70u8 && s[1] == 0x63u8 // "pc"
+        .None => false
+    }
+}
+
+pub struct AviOpenedFile {
+    pub fd: u64
+    pub deferred: Option<FileStamp>
+    pub name: str
+    pub saving: bool
+}
+
+pub enum AviStorage {
+    File(AviContainer)
+    Collection(Vec<u64>)
+    Editable(Vec<u64>)
+}
+
+pub struct AviFileState {
+    pub refs: u32
+    pub storage: AviStorage
+    pub backing: Option<AviOpenedFile>
+    pub writable: bool
+    pub dirty: bool
+    pub flags: u32
+    pub streams: Vec<AviStreamData>
+    pub chunks: Vec<AviChunk>
+    pub layout: AviLayout
+}
+
+priv fn fs_can_write(fs: AviFileState) -> bool {
+    if !fs.writable { return false }
+    match fs.backing {
+        .Some(b) => !b.saving
+        .None => true
+    }
+}
+
+priv fn fs_is_editable(fs: AviFileState) -> bool {
+    fs.storage is .Editable(_)
+}
+
+priv fn fs_is_wave(fs: AviFileState) -> bool {
+    match fs.storage {
+        .File(k) => k == .Wave
+        _ => false
+    }
+}
+
+priv fn fs_is_collection(fs: AviFileState) -> bool {
+    fs.storage is .Collection(_)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AviFileTarget {
+    Native(u64)
+    Handler(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AviFileEntry {
+    pub refs: u32
+    pub target: AviFileTarget
+}
+
+@derive(Copy, Eq, Show)
+pub enum AviStreamTarget {
+    Native(u64, u64, bool, u64, SaveEncoding)
+    Handler(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AviStreamEntry {
+    pub refs: u32
+    pub target: AviStreamTarget
+}
+
+pub struct AviState {
+    pub next_blob_id: u64
+    pub blobs: Map<u64, AviBlob>
+    pub next_file_id: u64
+    pub file_states: Map<u64, AviFileState>
+    pub files: Map<u64, AviFileEntry>
+    pub streams: Map<u64, AviStreamEntry>
+    pub frames: Map<u64, GetFrameReader>
+    pub init_refs: Map<u32, Vec<bool>>
+}
+
+pub fn new_avi_state() -> AviState {
+    AviState {
+        next_blob_id: 1u64
+        blobs: Map.new()
+        next_file_id: 1u64
+        file_states: Map.new()
+        files: Map.new()
+        streams: Map.new()
+        frames: Map.new()
+        init_refs: Map.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refcounted blob & file-state arena helpers
+// ---------------------------------------------------------------------------
+
+priv fn avi_blob_alloc(mut avi: AviState, move data: Vec<u8>) -> u64 {
+    let id = avi.next_blob_id
+    avi.next_blob_id = wrap_add_u64(id, 1u64)
+    if avi.next_blob_id == 0u64 { avi.next_blob_id = 1u64 }
+    avi.blobs.insert(id, AviBlob { refs: 1u32, data: move data })
+    id
+}
+
+priv fn avi_blob_retain(mut avi: AviState, id: u64) {
+    if avi.blobs.remove(id) is .Some(b) {
+        b.refs = wrap_add_u32(b.refs, 1u32)
+        avi.blobs.insert(id, move b)
+    }
+}
+
+priv fn avi_blob_release(mut avi: AviState, id: u64) {
+    if avi.blobs.remove(id) is .Some(b) {
+        if b.refs > 1u32 {
+            b.refs -= 1u32
+            avi.blobs.insert(id, move b)
+        }
+    }
+}
+
+priv fn avi_release_chunks(mut avi: AviState, chunks: Vec<AviChunk>) {
+    for i in 0u64..chunks.len() {
+        avi_blob_release(mut avi, chunks[i].blob_id)
+    }
+}
+
+priv fn avi_blob_copy(avi: AviState, id: u64) -> Option<Vec<u8>> {
+    match avi.blobs.get_view(id) {
+        .Some(b) => .Some(clone_u8_vec(b.data.view_of()))
+        .None => .None
+    }
+}
+
+priv fn avi_fs_insert(mut avi: AviState, move fs: AviFileState) -> u64 {
+    let id = avi.next_file_id
+    avi.next_file_id = wrap_add_u64(id, 1u64)
+    if avi.next_file_id == 0u64 { avi.next_file_id = 1u64 }
+    avi.file_states.insert(id, move fs)
+    id
+}
+
+priv fn avi_fs_retain(mut avi: AviState, id: u64) {
+    if avi.file_states.remove(id) is .Some(fs) {
+        fs.refs = wrap_add_u32(fs.refs, 1u32)
+        avi.file_states.insert(id, move fs)
+    }
+}
+
+priv fn avi_fs_release(mut state: DshowVfw2State, id: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let .Some(fs) = state.avi.file_states.remove(id) else { return }
+    if fs.refs > 1u32 {
+        fs.refs -= 1u32
+        state.avi.file_states.insert(id, move fs)
+        return
+    }
+    let _ = avi_fs_flush_inner(state.avi, mut fs)
+    if fs.backing is .Some(b) {
+        DshowVfw2Host.vfs_close(b.fd)
+    }
+    let chunks = move fs.chunks
+    let storage = move fs.storage
+    avi_release_chunks(mut state.avi, chunks)
+    match storage {
+        .Collection(hs) => {
+            for i in 0u64..hs.len() { let _ = avi_stream_release(mut state, hs[i]) }
+        }
+        .Editable(hs) => {
+            for i in 0u64..hs.len() { let _ = avi_stream_release(mut state, hs[i]) }
+        }
+        .File(_) => {}
+    }
+}
+
+pub fn avi_teardown_snapshot(move avi: AviState) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let fkeys = avi.files.keys_view()
+    let f_handlers: Vec<u64> = []
+    for i in 0u64..fkeys.len() {
+        if avi.files.lookup(fkeys[i]) is .Some(e) {
+            if e.target is .Handler(h) { f_handlers.push(h) }
+        }
+    }
+    let skeys = avi.streams.keys_view()
+    let s_handlers: Vec<u64> = []
+    for i in 0u64..skeys.len() {
+        if avi.streams.lookup(skeys[i]) is .Some(e) {
+            if e.target is .Handler(h) { s_handlers.push(h) }
+        }
+    }
+    let fs_keys: Vec<u64> = []
+    for k in avi.file_states.keys_view() { fs_keys.push(k) }
+    for i in 0u64..fs_keys.len() {
+        if avi.file_states.remove(fs_keys[i]) is .Some(fs) {
+            let _ = avi_fs_flush_inner(avi, mut fs)
+            if fs.backing is .Some(b) { DshowVfw2Host.vfs_close(b.fd) }
+        }
+    }
+    for i in 0u64..f_handlers.len() {
+        if f_handlers[i] != 0u64 { let _ = ext_com_release_raw(f_handlers[i]) }
+    }
+    for i in 0u64..s_handlers.len() {
+        if s_handlers[i] != 0u64 { let _ = ext_com_release_raw(s_handlers[i]) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File/stream COM object registry & AddRef/Release
+// ---------------------------------------------------------------------------
+
+priv fn avi_register_file(mut state: DshowVfw2State, target: AviFileTarget) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if target is .Handler(obj) {
+        let keys = state.avi.files.keys_view()
+        for i in 0u64..keys.len() {
+            let h = keys[i]
+            if state.avi.files.lookup(h) is .Some(entry0) {
+                let entry = entry0
+                if entry.target is .Handler(other) {
+                    if other == obj {
+                        entry.refs = sat_add32(entry.refs, 1u32)
+                        state.avi.files.insert(h, entry)
+                        let _ = com_call_release(mut state, obj)
+                        return h
+                    }
+                }
+            }
+        }
+    }
+    let va = scratch_alloc(mut state, 16u64)
+    if va == 0u64 {
+        match target {
+            .Native(id) => avi_fs_release(mut state, id)
+            .Handler(obj) => { let _ = com_call_release(mut state, obj) }
+        }
+        return 0u64
+    }
+    wr_u64_raw(va + 0u64, state.ro.vtbl_avi_file)
+    wr_u64_raw(va + 8u64, state.ro.vtbl_avi_persist)
+    state.avi.files.insert(va, AviFileEntry { refs: 1u32, target })
+    va
+}
+
+priv fn avi_insert_file(mut state: DshowVfw2State, file_id: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    avi_register_file(mut state, .Native(file_id))
+}
+
+priv fn avi_register_stream(mut state: DshowVfw2State, target: AviStreamTarget) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    match target {
+        .Native(fid, sidx, has_ad, _, _) => {
+            if !has_ad {
+                let keys = state.avi.streams.keys_view()
+                for i in 0u64..keys.len() {
+                    let h = keys[i]
+                    if state.avi.streams.lookup(h) is .Some(entry0) {
+                        let entry = entry0
+                        if entry.target is .Native(ofid, osidx, oad, _, _) {
+                            if !oad && ofid == fid && osidx == sidx {
+                                entry.refs = sat_add32(entry.refs, 1u32)
+                                state.avi.streams.insert(h, entry)
+                                avi_fs_release(mut state, fid)
+                                return h
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Handler(obj) => {
+            let keys = state.avi.streams.keys_view()
+            for i in 0u64..keys.len() {
+                let h = keys[i]
+                if state.avi.streams.lookup(h) is .Some(entry0) {
+                    let entry = entry0
+                    if entry.target is .Handler(other) {
+                        if other == obj {
+                            entry.refs = sat_add32(entry.refs, 1u32)
+                            state.avi.streams.insert(h, entry)
+                            let _ = com_call_release(mut state, obj)
+                            return h
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let va = scratch_alloc(mut state, 24u64)
+    if va == 0u64 {
+        match target {
+            .Native(fid, _, has_ad, src, _) => {
+                avi_fs_release(mut state, fid)
+                if has_ad { let _ = avi_stream_release(mut state, src) }
+            }
+            .Handler(obj) => { let _ = com_call_release(mut state, obj) }
+        }
+        return 0u64
+    }
+    wr_u64_raw(va + 0u64, state.ro.vtbl_avi_stream)
+    wr_u64_raw(va + 8u64, state.ro.vtbl_avi_edit)
+    wr_u64_raw(va + 16u64, state.ro.vtbl_avi_streaming)
+    state.avi.streams.insert(va, AviStreamEntry { refs: 1u32, target })
+    va
+}
+
+priv fn avi_insert_stream(mut state: DshowVfw2State, file_id: u64, stream_idx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    avi_fs_retain(mut state.avi, file_id)
+    avi_register_stream(mut state, .Native(file_id, stream_idx, false, 0u64, .Raw))
+}
+
+priv fn avi_file_for(avi: AviState, handle: u64) -> Option<u64> {
+    let .Some(e) = avi.files.lookup(handle) else { return .None }
+    match e.target {
+        .Native(id) => .Some(id)
+        .Handler(_) => .None
+    }
+}
+
+priv fn avi_native_stream(avi: AviState, handle: u64) -> Option<(u64, u64, Option<SaveEncoding>)> {
+    let .Some(e) = avi.streams.lookup(handle) else { return .None }
+    match e.target {
+        .Native(fid, sidx, has_ad, _, enc) => .Some((fid, sidx, if has_ad { .Some(enc) } else { .None }))
+        .Handler(_) => .None
+    }
+}
+
+pub fn avi_file_add_ref(mut state: DshowVfw2State, file: u64) -> u32 {
+    let .Some(e) = state.avi.files.lookup(file) else { return 0u32 }
+    e.refs = sat_add32(e.refs, 1u32)
+    let r = e.refs
+    state.avi.files.insert(file, e)
+    r
+}
+
+pub fn avi_stream_add_ref(mut state: DshowVfw2State, stream: u64) -> u32 {
+    let .Some(e) = state.avi.streams.lookup(stream) else { return 0u32 }
+    e.refs = sat_add32(e.refs, 1u32)
+    let r = e.refs
+    state.avi.streams.insert(stream, e)
+    r
+}
+
+pub fn avi_file_release(mut state: DshowVfw2State, pfile: u64) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let .Some(e) = state.avi.files.lookup(pfile) else { return 0u32 }
+    e.refs = sat_sub32(e.refs, 1u32)
+    if e.refs > 0u32 {
+        let r = e.refs
+        state.avi.files.insert(pfile, e)
+        return r
+    }
+    let _ = state.avi.files.remove(pfile)
+    scratch_free(mut state, pfile)
+    match e.target {
+        .Native(fid) => {
+            if state.avi.file_states.remove(fid) is .Some(fs) {
+                let _ = avi_fs_flush_inner(state.avi, mut fs)
+                state.avi.file_states.insert(fid, move fs)
+            }
+            avi_fs_release(mut state, fid)
+        }
+        .Handler(obj) => { let _ = com_call_release(mut state, obj) }
+    }
+    0u32
+}
+
+pub fn avi_stream_release(mut state: DshowVfw2State, pavi: u64) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let .Some(e) = state.avi.streams.lookup(pavi) else { return 0u32 }
+    e.refs = sat_sub32(e.refs, 1u32)
+    if e.refs > 0u32 {
+        let r = e.refs
+        state.avi.streams.insert(pavi, e)
+        return r
+    }
+    let _ = state.avi.streams.remove(pavi)
+    scratch_free(mut state, pavi)
+    match e.target {
+        .Native(fid, _, has_ad, src, _) => {
+            if state.avi.file_states.remove(fid) is .Some(fs) {
+                let _ = avi_fs_flush_inner(state.avi, mut fs)
+                state.avi.file_states.insert(fid, move fs)
+            }
+            avi_fs_release(mut state, fid)
+            if has_ad { let _ = avi_stream_release(mut state, src) }
+        }
+        .Handler(obj) => { let _ = com_call_release(mut state, obj) }
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Container detection, VFS open/write/flush, and header codecs
+// ---------------------------------------------------------------------------
+
+priv fn container_requested_class(name: str, handler_va: u64) -> Result<Guid16, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if handler_va == 0u64 {
+        return .Ok(if ends_with_ci(name, ".wav") { clsid_wav_file() } else { clsid_avi_file() })
+    }
+    let .Some(g) = safe_read_guid(handler_va) else { return .Err(AVIERR_BADPARAM) }
+    if guid_eq(g, guid_zero()) { return .Err(AVIERR_UNSUPPORTED) }
+    .Ok(g)
+}
+
+priv fn container_from_class(c: Guid16) -> Option<AviContainer> {
+    if guid_eq(c, clsid_avi_file()) { .Some(.Avi) }
+    else if guid_eq(c, clsid_wav_file()) { .Some(.Wave) }
+    else { .None }
+}
+
+priv fn guarded_open_avi(win_path: str, mode: u32) -> Result<AviOpenedFile, i32> needs { DshowVfw2Host } {
+    if (mode & (0xFFFF_FFFFu32 ^ (OF_CREATE | OF_PARSE | 0x70u32 | 3u32))) != 0u32 || (mode & 3u32) == 3u32 {
+        return .Err(AVIERR_BADFLAGS)
+    }
+    let create = (mode & OF_CREATE) != 0u32
+    let access: u32 = if create {
+        0xC000_0000u32
+    } else if (mode & 3u32) == 0u32 {
+        0x8000_0000u32
+    } else if (mode & 3u32) == OF_WRITE {
+        0x4000_0000u32
+    } else {
+        0xC000_0000u32
+    }
+    let share: u32 = match mode & 0x70u32 {
+        0x10u32 => 0u32
+        0x20u32 => 1u32
+        0x30u32 => 2u32
+        0u32 | 0x40u32 => 3u32
+        _ => { return .Err(AVIERR_BADFLAGS) }
+    }
+    if win_path.is_empty() { return .Err(AVIERR_FILEOPEN) }
+    let fd = match DshowVfw2Host.vfs_open(win_path, access, share, create) {
+        .Ok(h) => h
+        .Err(_) => { return .Err(AVIERR_FILEOPEN) }
+    }
+    .Ok(AviOpenedFile { fd, deferred: .None, name: win_path.clone(), saving: false })
+}
+
+priv fn write_avi_file(fd: u64, bytes: [u8]) -> Result<(), i32> needs { DshowVfw2Host } {
+    let copy = clone_u8_vec(bytes)
+    let len = bytes.len()
+    if !DshowVfw2Host.vfs_write_all(fd, copy) || !DshowVfw2Host.vfs_set_len(fd, len) {
+        return .Err(AVIERR_FILEWRITE)
+    }
+    .Ok(())
+}
+
+priv fn avi_fs_encoded(avi: AviState, fs: AviFileState) -> Result<Vec<u8>, i32> {
+    if fs.layout.unsupported_edits { return .Err(AVIERR_UNSUPPORTED) }
+    if fs_is_wave(fs) {
+        if fs.streams.is_empty() { .Ok([]) } else { wave_serialize(avi, fs.streams, fs.chunks, fs.layout.top) }
+    } else {
+        serialize_riff_avi(avi, fs.streams, fs.chunks, fs.layout, fs.flags)
+    }
+}
+
+priv fn avi_fs_flush_inner(avi: AviState, mut fs: AviFileState) -> Result<(), i32> needs { DshowVfw2Host } {
+    if !fs.writable || !fs.dirty { return .Ok(()) }
+    if !fs_can_write(fs) { return .Err(AVIERR_READONLY) }
+    let bytes = match avi_fs_encoded(avi, fs) {
+        .Ok(b) => move b
+        .Err(hr) => { return .Err(hr) }
+    }
+    let fd = match fs.backing {
+        .Some(b) => b.fd
+        .None => { return .Err(AVIERR_FILEWRITE) }
+    }
+    if write_avi_file(fd, bytes.view_of()) is .Err(hr) { return .Err(hr) }
+    meta_refresh_offsets(bytes.view_of(), mut fs.chunks)
+    fs.dirty = false
+    .Ok(())
+}
+
+priv fn counter_valid(out: u64) -> bool needs { DshowVfw2Host } {
+    out == 0u64 || writable_output(out, 4u64)
+}
+
+priv fn parse_stream_info_header(raw: [u8], wide: bool) -> AviStreamData {
+    let left = slice_i32_le(raw, 52u64) ?? 0i32
+    let top = slice_i32_le(raw, 56u64) ?? 0i32
+    let right = slice_i32_le(raw, 60u64) ?? 0i32
+    let bottom = slice_i32_le(raw, 64u64) ?? 0i32
+    let name = edit_read_name_slice(raw, 76u64, wide)
+    let w = if right > left { (right.to_i64() - left.to_i64()).to_u32() } else { 0u32 }
+    let h = if bottom > top { (bottom.to_i64() - top.to_i64()).to_u32() } else { 0u32 }
+    AviStreamData {
+        fcc_type: slice_u32_le(raw, 0u64) ?? 0u32
+        fcc_handler: slice_u32_le(raw, 4u64) ?? 0u32
+        dw_flags: slice_u32_le(raw, 8u64) ?? 0u32
+        w_priority: slice_u16_le(raw, 16u64) ?? 0u16
+        w_language: slice_u16_le(raw, 18u64) ?? 0u16
+        dw_scale: slice_u32_le(raw, 20u64) ?? 0u32
+        dw_rate: slice_u32_le(raw, 24u64) ?? 0u32
+        dw_start: slice_u32_le(raw, 28u64) ?? 0u32
+        dw_length: 0u32
+        dw_initial_frames: slice_u32_le(raw, 36u64) ?? 0u32
+        dw_suggested_buffer_size: 0u32
+        dw_quality: slice_u32_le(raw, 44u64) ?? 0u32
+        dw_sample_size: slice_u32_le(raw, 48u64) ?? 0u32
+        rc_frame: [left, top, right, bottom]
+        dw_edit_count: 0u32
+        name: move name
+        index: []
+        byte_length: 0u64
+        changes: []
+        format: []
+        extra: []
+        streaming: .None
+        width: w
+        height: h
+    }
+}
+
+priv fn stream_info_words(s: AviStreamData, writable: bool) -> [u32; 19] {
+    [
+        s.fcc_type,
+        s.fcc_handler,
+        s.dw_flags,
+        1u32 | if writable { 2u32 } else { 0u32 },
+        s.w_priority.to_u32() | (s.w_language.to_u32() << 16u32),
+        s.dw_scale,
+        s.dw_rate,
+        s.dw_start,
+        s.dw_length,
+        s.dw_initial_frames,
+        s.dw_suggested_buffer_size,
+        s.dw_quality,
+        s.dw_sample_size,
+        s.rc_frame[0].cast_unsigned(),
+        s.rc_frame[1].cast_unsigned(),
+        s.rc_frame[2].cast_unsigned(),
+        s.rc_frame[3].cast_unsigned(),
+        s.dw_edit_count,
+        low_u32(s.changes.len()),
+    ]
+}
+
+priv fn write_avi_info(
+    out: u64,
+    capacity: i32,
+    wide: bool,
+    header: [u32],
+    name: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if out == 0u64 { return AVIERR_BADPARAM }
+    let text_at = header.len() * 4u64
+    let size = text_at + if wide { 128u64 } else { 64u64 }
+    if capacity < 0i32 || (!wide && capacity.to_u64() < size) { return AVIERR_BADSIZE }
+    let buf = vec_zeros(size)
+    for i in 0u64..header.len() { vec_set_u32_le(mut buf, i * 4u64, header[i]) }
+    let max_n = min_u64(name.len(), 256u64)
+    let nul_pos = max_n
+    for i in 0u64..max_n {
+        if name[i] == 0u8 {
+            nul_pos = i
+            break
+        }
+    }
+    let clean: Vec<u8> = []
+    vec_extend_range(mut clean, name, 0u64, nul_pos)
+    if wide {
+        let s = decode_utf8_or_cp1252(clean.view_of())
+        let units = win32_rt_base.utf8_to_utf16_units(s)
+        let cursor = text_at
+        let i: u64 = 0u64
+        while i < units.len() && cursor + 2u64 <= size - 2u64 {
+            let u = units[i]
+            let is_high = u >= 0xD800u16 && u <= 0xDBFFu16
+            if is_high && i + 1u64 < units.len() && cursor + 4u64 > size - 2u64 { break }
+            buf[cursor] = (u & 0xFFu16).to_u8()
+            buf[cursor + 1u64] = ((u >> 8u16) & 0xFFu16).to_u8()
+            cursor += 2u64
+            i += 1u64
+        }
+    } else {
+        let n = min_u64(clean.len(), 63u64)
+        if (try std.text.from_utf8_slice(clean.view_of())) is .Ok(text) {
+            while n > 0u64 && !text.is_char_boundary(n) { n -= 1u64 }
+        }
+        for i in 0u64..n { buf[text_at + i] = clean[i] }
+    }
+    let count = min_u64(size, capacity.to_u64())
+    if !writable_output(out, count) { return AVIERR_BADPARAM }
+    guest_write_slice(out, buf.slice(0u64, count).view_of())
+    if count < size { AVIERR_BUFFERTOOSMALL } else { AVIERR_OK }
+}

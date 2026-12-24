@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/avifil32/{rle,frame}.rs, adapted from
+// Wine 12.0-rc2 dlls/avifil32/{api,getframe,icmstream}.c and dlls/msrle32/
+// (LGPL-2.1-or-later).
+// Copyright 2002-2003 Michael Günnewig, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Indexed Microsoft RLE4/RLE8 codec (with inter-frame delta replay) and
+/// `IGetFrame` COM reader for raw, packed YUV, indexed, and RLE video streams
+/// in `avifil32.dll`.
+namespace win32_t3_dshow_vfw_2
+
+priv fn rle_accepts(kind: u32, depth: u16) -> bool {
+    (kind == BI_RLE8 && depth == 8u16) || (kind == BI_RLE4 && depth == 4u16)
+}
+
+priv fn rle_is_handler(fcc: u32) -> bool {
+    fourcc_eq_ascii_ci(fcc, FCC_MRLE)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AviRleLayout {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub stride: u64 = 0u64
+    pub colors: u64 = 0u64
+    pub nibble: bool = false
+}
+
+priv fn rle_layout_compressed(h: BitmapInfoHeader) -> Option<AviRleLayout> {
+    if h.bi_size != 40u32 || h.bi_planes != 1u16 || h.bi_width <= 0i32 || h.bi_height <= 0i32
+        || !rle_accepts(h.bi_compression, h.bi_bit_count)
+    {
+        return .None
+    }
+    let width = h.bi_width.to_u64()
+    let height = h.bi_height.to_u64()
+    let stride = ((width * h.bi_bit_count.to_u64() + 31u64) / 32u64) * 4u64
+    let .Some(total) = checked_mul64(stride, height) else { return .None }
+    if total > 0x7FFF_FFFFu64 { return .None }
+    let .Some(colors) = frame_indexed_colors(h.bi_bit_count, h.bi_clr_used) else { return .None }
+    .Some(AviRleLayout { width, height, stride, colors, nibble: h.bi_bit_count == 4u16 })
+}
+
+priv fn rle_max_bytes(lay: AviRleLayout) -> Option<u32> {
+    let .Some(p) = checked_mul64(2u64 * lay.width + 2u64, lay.height) else { return .None }
+    let .Some(b) = checked_add64(p, 2u64) else { return .None }
+    if b > 0x7FFF_FFFFu64 { .None } else { .Some(b.to_u32()) }
+}
+
+priv fn rle_packet_color(lay: AviRleLayout, source: [u8], is_lit: bool, lit_off: u64, value: u8, i: u64) -> u8 {
+    let byte = if is_lit { source[lit_off + if lay.nibble { i / 2u64 } else { i }] } else { value }
+    if !lay.nibble { byte }
+    else if (i & 1u64) == 0u64 { byte >> 4u8 }
+    else { byte & 0x0Fu8 }
+}
+
+priv fn rle_packet(lay: AviRleLayout, source: [u8], write: bool, mut output: [u8], key: bool) -> bool {
+    let pos: u64 = 0u64
+    let x: u64 = 0u64
+    let y: u64 = 0u64
+    let written: u64 = 0u64
+    let max_palette: u64 = if lay.nibble { 16u64 } else { 256u64 }
+    while true {
+        if pos + 2u64 > source.len() { return false }
+        let count = source[pos]
+        let value = source[pos + 1u64]
+        pos += 2u64
+        let run: u64 = 0u64
+        let is_lit = false
+        let lit_off: u64 = 0u64
+        if count == 0u8 && value == 0u8 {
+            if y >= lay.height { return false }
+            x = 0u64
+            y += 1u64
+            continue
+        } else if count == 0u8 && value == 1u8 {
+            if key && written != lay.width * lay.height { return false }
+            return true
+        } else if count == 0u8 && value == 2u8 {
+            if pos + 2u64 > source.len() { return false }
+            x += source[pos].to_u64()
+            y += source[pos + 1u64].to_u64()
+            pos += 2u64
+            if x > lay.width || y >= lay.height { return false }
+            continue
+        } else if count == 0u8 {
+            let n = value.to_u64()
+            let bytes = if lay.nibble { (n + 1u64) / 2u64 } else { n }
+            let padded = bytes + (bytes & 1u64)
+            if pos + padded > source.len() { return false }
+            run = n
+            is_lit = true
+            lit_off = pos
+            pos += padded
+        } else {
+            run = count.to_u64()
+        }
+        if y >= lay.height || x + run > lay.width { return false }
+        if lay.colors < max_palette {
+            let used = if is_lit { run } else { min_u64(run, 2u64) }
+            for i in 0u64..used {
+                if rle_packet_color(lay, source, is_lit, lit_off, value, i).to_u64() >= lay.colors {
+                    return false
+                }
+            }
+        }
+        if write {
+            let row_off = y * lay.stride
+            if row_off + lay.stride > output.len() { return false }
+            for i in 0u64..run {
+                let idx = rle_packet_color(lay, source, is_lit, lit_off, value, i)
+                let col = x + i
+                if !lay.nibble {
+                    output[row_off + col] = idx
+                } else if (col & 1u64) == 0u64 {
+                    output[row_off + col / 2u64] = (output[row_off + col / 2u64] & 0x0Fu8) | (idx << 4u8)
+                } else {
+                    output[row_off + col / 2u64] = (output[row_off + col / 2u64] & 0xF0u8) | idx
+                }
+            }
+        }
+        x += run
+        written += run
+    }
+    false
+}
+
+priv fn rle_row_index(lay: AviRleLayout, data: [u8], row_off: u64, x: u64) -> u8 {
+    if !lay.nibble { data[row_off + x] }
+    else if (x & 1u64) == 0u64 { data[row_off + x / 2u64] >> 4u8 }
+    else { data[row_off + x / 2u64] & 0x0Fu8 }
+}
+
+priv fn rle_row_pair(lay: AviRleLayout, data: [u8], row_off: u64, x: u64, count: u64) -> u8 {
+    let first = rle_row_index(lay, data, row_off, x)
+    if !lay.nibble { return first }
+    let second = if count < 2u64 { 0u8 } else { rle_row_index(lay, data, row_off, x + 1u64) }
+    (first << 4u8) | second
+}
+
+priv fn rle_row_run(lay: AviRleLayout, data: [u8], row_off: u64, x: u64) -> u64 {
+    let period: u64 = if lay.nibble { 2u64 } else { 1u64 }
+    let end = min_u64(lay.width, x + 255u64)
+    let next = min_u64(x + period, end)
+    while next < end && rle_row_index(lay, data, row_off, next) == rle_row_index(lay, data, row_off, next - period) {
+        next += 1u64
+    }
+    next - x
+}
+
+priv fn rle_encode_layout(lay: AviRleLayout, data: [u8]) -> Result<Vec<u8>, i32> {
+    if rle_max_bytes(lay).is_none() { return .Err(AVIERR_BADSIZE) }
+    if data.len() != lay.stride * lay.height { return .Err(AVIERR_BADSIZE) }
+    let out: Vec<u8> = []
+    for y in 0u64..lay.height {
+        let ro = y * lay.stride
+        for x0 in 0u64..lay.width {
+            if rle_row_index(lay, data, ro, x0).to_u64() >= lay.colors { return .Err(AVIERR_BADFORMAT) }
+        }
+        let x: u64 = 0u64
+        while x < lay.width {
+            let run = rle_row_run(lay, data, ro, x)
+            if run < 3u64 {
+                let end = x + run
+                let limit = min_u64(lay.width, x + 255u64)
+                while end < limit && rle_row_run(lay, data, ro, end) < 3u64 { end += 1u64 }
+                let count = end - x
+                if count >= 3u64 {
+                    out.push(0u8)
+                    out.push(count.to_u8())
+                    if lay.nibble {
+                        let i = x
+                        while i < end {
+                            out.push(rle_row_pair(lay, data, ro, i, end - i))
+                            i += 2u64
+                        }
+                    } else {
+                        for i in x..end { out.push(data[ro + i]) }
+                    }
+                    if (out.len() & 1u64) == 1u64 { out.push(0u8) }
+                    x = end
+                    continue
+                }
+            }
+            out.push(run.to_u8())
+            out.push(rle_row_pair(lay, data, ro, x, run))
+            x += run
+        }
+        out.push(0u8)
+        out.push(0u8)
+    }
+    if out.len() != data.len() && out.len() >= 2u64 {
+        let _ = (try out.pop()).is_ok()
+        let _ = (try out.pop()).is_ok()
+    }
+    out.push(0u8)
+    out.push(1u8)
+    .Ok(move out)
+}
+
+priv fn rle_configure(mut format: Vec<u8>) -> Result<(), i32> {
+    if frame_dimensions(format.view_of()) is .Err(hr) { return .Err(hr) }
+    let .Some(h) = bih_from_slice(format.view_of()) else { return .Err(AVIERR_BADFORMAT) }
+    if h.bi_compression != 0u32 || !(h.bi_bit_count == 4u16 || h.bi_bit_count == 8u16) || h.bi_height <= 0i32 || h.bi_size != 40u32 {
+        return .Err(AVIERR_NOCOMPRESSOR)
+    }
+    h.bi_compression = if h.bi_bit_count == 4u16 { BI_RLE4 } else { BI_RLE8 }
+    let .Some(lay) = rle_layout_compressed(h) else { return .Err(AVIERR_BADSIZE) }
+    if format.len() != 40u64 + 4u64 * lay.colors || (h.bi_size_image != 0u32 && h.bi_size_image.to_u64() != lay.stride * lay.height) {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    let .Some(mb) = rle_max_bytes(lay) else { return .Err(AVIERR_BADSIZE) }
+    h.bi_size_image = mb
+    h.bi_clr_used = lay.colors.to_u32()
+    h.bi_clr_important = 0u32
+    bih_write_vec(mut format, h)
+    .Ok(())
+}
+
+priv fn rle_validate_dib(h: BitmapInfoHeader, data: [u8]) -> Result<(), i32> {
+    let .Some(lay) = rle_layout_compressed(h) else { return .Err(AVIERR_BADFORMAT) }
+    let empty: Vec<u8> = []
+    if rle_packet(lay, data, false, mut empty.items.slice_mut(0u64, 0u64), true) { .Ok(()) } else { .Err(AVIERR_BADFORMAT) }
+}
+
+priv fn rle_check_size(format: [u8], bytes: u64) -> Result<(), i32> {
+    let .Some(h) = bih_from_slice(format) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(lay) = rle_layout_compressed(h) else { return .Err(AVIERR_BADFORMAT) }
+    if bytes != lay.stride * lay.height { .Err(AVIERR_BADSIZE) } else { .Ok(()) }
+}
+
+priv fn rle_encode(format: [u8], data: [u8]) -> Result<Vec<u8>, i32> {
+    let .Some(h) = bih_from_slice(format) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(lay) = rle_layout_compressed(h) else { return .Err(AVIERR_BADFORMAT) }
+    if format.len() != 40u64 + 4u64 * lay.colors { return .Err(AVIERR_BADFORMAT) }
+    rle_encode_layout(lay, data)
+}
+
+pub struct AviRleDecoder {
+    pub layout: AviRleLayout
+    pub pixels: Vec<u8>
+    pub current: Option<(u64, u32)>
+}
+
+priv fn rle_decoder_new(h: BitmapInfoHeader) -> Option<AviRleDecoder> {
+    let .Some(layout) = rle_layout_compressed(h) else { return .None }
+    .Some(AviRleDecoder { layout, pixels: [], current: .None })
+}
+
+priv fn rle_decoder_step(
+    avi: AviState,
+    mut dec: AviRleDecoder,
+    s: AviStreamData,
+    chunks: Vec<AviChunk>,
+    position: u32,
+) -> bool {
+    let pos = position.to_u64()
+    if pos >= s.index.len() { return false }
+    let rev = s.dw_edit_count
+    let has_resume = false
+    let resume_at: u64 = 0u64
+    if dec.current is .Some((at, gen)) {
+        if gen == rev && at <= pos {
+            if at == pos { return true }
+            has_resume = true
+            resume_at = at
+        }
+    }
+    let first = if has_resume { resume_at + 1u64 } else { 0u64 }
+    let key = !has_resume
+    let i = pos + 1u64
+    while i > first {
+        i -= 1u64
+        let sl = s.index[i].slot
+        if sl >= chunks.len() { return false }
+        let blk = chunks[sl]
+        if (blk.flags & AVIIF_KEYFRAME) != 0u32 && blk.len > 0u64 {
+            first = i
+            key = true
+            break
+        }
+    }
+    dec.current = .None
+    if key {
+        let fsl = s.index[first].slot
+        if fsl >= chunks.len() { return false }
+        let .Some(fb) = avi.blobs.get_view(chunks[fsl].blob_id) else { return false }
+        let empty: Vec<u8> = []
+        if !rle_packet(dec.layout, fb.data.view_of(), false, mut empty.items.slice_mut(0u64, 0u64), true) {
+            return false
+        }
+        dec.pixels = vec_zeros(dec.layout.stride * dec.layout.height)
+    }
+    let plen = dec.pixels.len()
+    for k in first..=pos {
+        let sl = s.index[k].slot
+        if sl >= chunks.len() { return false }
+        if chunks[sl].len > 0u64 {
+            let .Some(b) = avi.blobs.get_view(chunks[sl].blob_id) else { return false }
+            if !rle_packet(dec.layout, b.data.view_of(), true, mut dec.pixels.items.slice_mut(0u64, plen), key && k == first) {
+                return false
+            }
+        }
+    }
+    dec.current = .Some((pos, rev))
+    true
+}
+
+priv fn rle_key_frame(mut avi: AviState, s: AviStreamData, chunks: Vec<AviChunk>, sample: u32) -> Result<AviChunk, i32> {
+    let .Some(h) = bih_from_slice(s.format.view_of()) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(dec) = rle_decoder_new(h) else { return .Err(AVIERR_BADFORMAT) }
+    if !rle_decoder_step(avi, mut dec, s, chunks, sample) { return .Err(AVIERR_BADFORMAT) }
+    let packet = match rle_encode(s.format.view_of(), dec.pixels.view_of()) {
+        .Ok(p) => move p
+        .Err(hr) => { return .Err(hr) }
+    }
+    let len = packet.len()
+    let bid = avi_blob_alloc(mut avi, move packet)
+    .Ok(AviChunk { stream_idx: 0u64, suffix: .Some([0x64u8, 0x63u8]), payload_offset: .None, flags: AVIIF_KEYFRAME, blob_id: bid, len })
+}
+
+// ---------------------------------------------------------------------------
+// frame.rs & IGetFrame COM slots (46..53)
+// ---------------------------------------------------------------------------
+
+priv fn frame_byte_count(bi: BitmapInfoHeader) -> Option<u32> {
+    if bi.bi_width <= 0i32 || bi.bi_height == 0i32 || bi.bi_height == std.i32.MIN { return .None }
+    let stride = ((bi.bi_width.to_u64() * bi.bi_bit_count.to_u64() + 31u64) / 32u64) * 4u64
+    let .Some(sz) = checked_mul64(stride, abs_i32_u32(bi.bi_height).to_u64()) else { return .None }
+    if sz > 0xFFFF_FFFFu64 { .None } else { .Some(sz.to_u32()) }
+}
+
+priv fn frame_indexed_colors(depth: u16, used: u32) -> Option<u64> {
+    if !(depth == 1u16 || depth == 4u16 || depth == 8u16) { return .None }
+    let maximum = 1u32 << depth.to_u32()
+    if used <= maximum { .Some((if used == 0u32 { maximum } else { used }).to_u64()) } else { .None }
+}
+
+priv fn frame_dimensions(format: [u8]) -> Result<(u32, u32), i32> {
+    let .Some(bm) = bih_from_slice(format) else { return .Err(AVIERR_BADFORMAT) }
+    if bm.bi_size < 40u32 || bm.bi_size.to_u64() > format.len() || bm.bi_width <= 0i32
+        || bm.bi_height == 0i32 || bm.bi_height == std.i32.MIN || bm.bi_planes != 1u16
+    {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    let comp = bm.bi_compression == BI_RLE4 || bm.bi_compression == BI_RLE8
+    if comp && (!rle_accepts(bm.bi_compression, bm.bi_bit_count) || bm.bi_height < 0i32) {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    if bm.bi_compression == BI_RGB || comp {
+        let colors: u64 = if bm.bi_bit_count == 1u16 || bm.bi_bit_count == 4u16 || bm.bi_bit_count == 8u16 {
+            let .Some(c) = frame_indexed_colors(bm.bi_bit_count, bm.bi_clr_used) else { return .Err(AVIERR_BADFORMAT) }
+            c
+        } else if bm.bi_bit_count == 16u16 || bm.bi_bit_count == 24u16 || bm.bi_bit_count == 32u16 {
+            bm.bi_clr_used.to_u64()
+        } else { return .Err(AVIERR_BADFORMAT) }
+        if bm.bi_size.to_u64() + colors * 4u64 > format.len() { return .Err(AVIERR_BADFORMAT) }
+    }
+    .Ok((bm.bi_width.to_u32(), abs_i32_u32(bm.bi_height)))
+}
+
+priv fn frame_from_dib(mut avi: AviState, data: u64, capacity: u64) -> Result<(AviStreamData, AviChunk), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if capacity < 40u64 { return .Err(AVIERR_BADFORMAT) }
+    let format = match copy_avi_input(data, 40u64) {
+        .Ok(v) => move v
+        .Err(hr) => { return .Err(hr) }
+    }
+    let .Some(bm) = bih_from_slice(format.view_of()) else { return .Err(AVIERR_BADFORMAT) }
+    let comp = bm.bi_compression == BI_RLE4 || bm.bi_compression == BI_RLE8
+    let ok_bpp = bm.bi_bit_count == 1u16 || bm.bi_bit_count == 4u16 || bm.bi_bit_count == 8u16
+        || bm.bi_bit_count == 16u16 || bm.bi_bit_count == 24u16 || bm.bi_bit_count == 32u16
+    if bm.bi_size != 40u32 || (bm.bi_compression != BI_RGB && !comp) || (comp && bm.bi_height < 0i32) || !ok_bpp {
+        return .Err(AVIERR_UNSUPPORTED)
+    }
+    if bm.bi_planes != 1u16 { return .Err(AVIERR_BADFORMAT) }
+    let .Some(raw) = frame_byte_count(bm) else { return .Err(AVIERR_BADFORMAT) }
+    let image = if comp {
+        if !rle_accepts(bm.bi_compression, bm.bi_bit_count) || bm.bi_size_image == 0u32 { return .Err(AVIERR_BADFORMAT) }
+        bm.bi_size_image
+    } else {
+        if bm.bi_size_image != 0u32 && bm.bi_size_image != raw { return .Err(AVIERR_BADFORMAT) }
+        raw
+    }
+    let colors: u64 = if bm.bi_bit_count <= 8u16 {
+        let .Some(c) = frame_indexed_colors(bm.bi_bit_count, bm.bi_clr_used) else { return .Err(AVIERR_BADFORMAT) }
+        c
+    } else { bm.bi_clr_used.to_u64() }
+    let prefix = 40u64 + colors * 4u64
+    if prefix + image.to_u64() > capacity { return .Err(AVIERR_BADFORMAT) }
+    if image > 0x7FFF_FFFFu32 || prefix > 0x7FFF_FFFFu64 { return .Err(AVIERR_BADSIZE) }
+    if prefix > 40u64 {
+        let pal = match copy_avi_input(wrap_add_u64(data, 40u64), prefix - 40u64) {
+            .Ok(v) => move v
+            .Err(hr) => { return .Err(hr) }
+        }
+        vec_extend(mut format, pal.view_of())
+    }
+    let pixels = match copy_avi_input(wrap_add_u64(data, prefix), image.to_u64()) {
+        .Ok(v) => move v
+        .Err(hr) => { return .Err(hr) }
+    }
+    let fcc_handler = if comp {
+        if rle_validate_dib(bm, pixels.view_of()) is .Err(hr) { return .Err(hr) }
+        FCC_MRLE
+    } else { FCC_DIB }
+    let ah = abs_i32_u32(bm.bi_height)
+    let s = new_avi_stream_data()
+    s.fcc_handler = fcc_handler
+    s.dw_scale = 0u32
+    s.dw_rate = 0u32
+    s.dw_length = 1u32
+    s.dw_suggested_buffer_size = image
+    s.width = bm.bi_width.to_u32()
+    s.height = ah
+    s.rc_frame = [0i32, 0i32, bm.bi_width, ah.cast_signed()]
+    s.index.push(AviIndexEntry { slot: 0u64, byte_offset: 0u64 })
+    s.byte_length = image.to_u64()
+    s.format = move format
+    let bid = avi_blob_alloc(mut avi, move pixels)
+    let ch = AviChunk { stream_idx: 0u64, suffix: .None, payload_offset: .None, flags: AVIIF_KEYFRAME, blob_id: bid, len: image.to_u64() }
+    .Ok((move s, ch))
+}
+
+pub struct GetFrameReader {
+    pub refs: u32
+    pub stream: u64
+    pub input: BitmapInfoHeader
+    pub output: BitmapInfoHeader
+    pub rle: Option<AviRleDecoder>
+    pub prefix: Vec<u8>
+    pub dib_va: u64
+    pub dib_cap: u64
+    pub fixed: bool
+    pub current: Option<(i32, u32)>
+}
+
+priv fn frame_select(s: AviStreamData, wanted: u64) -> Option<GetFrameReader> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if s.fcc_type != FCC_VIDS || s.format.len() < 40u64
+        || ((s.dw_flags & AVISTREAMINFO_FORMATCHANGES) != 0u32 && s.changes.is_empty())
+    {
+        return .None
+    }
+    let .Some(input) = bih_from_slice(s.format.view_of()) else { return .None }
+    if input.bi_size != 40u32 || input.bi_planes != 1u16 { return .None }
+    let rle: Option<AviRleDecoder> = if input.bi_compression == BI_RLE4 || input.bi_compression == BI_RLE8 {
+        if s.dw_sample_size != 0u32 { return .None }
+        let .Some(d) = rle_decoder_new(input) else { return .None }
+        .Some(move d)
+    } else { .None }
+    let depth: u16 = if rle.is_some() {
+        input.bi_bit_count
+    } else if input.bi_compression == BI_RGB {
+        let b = input.bi_bit_count
+        if b == 1u16 || b == 4u16 || b == 8u16 || b == 16u16 || b == 24u16 || b == 32u16 { b } else { return .None }
+    } else if (input.bi_compression == FCC_YUY2 || input.bi_compression == FCC_UYVY) && input.bi_bit_count == 16u16 && (input.bi_width & 1i32) == 0i32 {
+        24u16
+    } else { return .None }
+    let .Some(in_sz) = frame_byte_count(input) else { return .None }
+    input.bi_size_image = in_sz
+    let output = input
+    output.bi_bit_count = depth
+    output.bi_compression = BI_RGB
+    output.bi_clr_used = 0u32
+    output.bi_clr_important = 0u32
+    if wanted > 1u64 {
+        let .Some(hb) = safe_read_vec(wanted, 40u64) else { return .None }
+        let .Some(req) = bih_from_slice(hb.view_of()) else { return .None }
+        let ok_conv = req.bi_bit_count == depth
+            || ((depth == 1u16 || depth == 4u16 || depth == 8u16 || depth == 24u16 || depth == 32u16)
+                && (req.bi_bit_count == 24u16 || req.bi_bit_count == 32u16))
+        if req.bi_size != 40u32 || req.bi_compression != BI_RGB || req.bi_planes != 1u16
+            || (req.bi_width != 0i32 && req.bi_width != input.bi_width)
+            || (req.bi_height != 0i32 && abs_i32_u32(req.bi_height) != abs_i32_u32(input.bi_height))
+            || !ok_conv
+        {
+            return .None
+        }
+        output.bi_bit_count = req.bi_bit_count
+        if req.bi_height != 0i32 { output.bi_height = req.bi_height }
+    }
+    let .Some(out_sz) = frame_byte_count(output) else { return .None }
+    output.bi_size_image = out_sz
+    let colors: u64 = if input.bi_bit_count <= 8u16 {
+        let .Some(c) = frame_indexed_colors(input.bi_bit_count, input.bi_clr_used) else { return .None }
+        if s.format.len() < 40u64 + c * 4u64 { return .None }
+        if output.bi_bit_count <= 8u16 {
+            output.bi_clr_used = c.to_u32()
+            c
+        } else { 0u64 }
+    } else { 0u64 }
+    if s.format.len() < 40u64 + colors * 4u64 { return .None }
+    let prefix = s.format.slice(0u64, 40u64 + colors * 4u64)
+    bih_write_vec(mut prefix, output)
+    .Some(GetFrameReader {
+        refs: 1u32, stream: 0u64, input, output, rle: move rle, prefix: move prefix,
+        dib_va: 0u64, dib_cap: 0u64, fixed: false, current: .None,
+    })
+}
+
+priv fn frame_sample_size(s: AviStreamData) -> Option<u32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let .Some(sel) = frame_select(s, 0u64) else { return .None }
+    if sel.rle.is_none() { .Some(sel.input.bi_size_image) } else { .None }
+}
+
+priv fn decode_indexed(input: BitmapInfoHeader, raw: [u8], output: BitmapInfoHeader, colors: [u8], mut dest: [u8]) -> bool {
+    let depth = input.bi_bit_count.to_u64()
+    let mask = (1u64 << depth) - 1u64
+    let rows = abs_i32_u32(input.bi_height).to_u64()
+    let src_stride = input.bi_size_image.to_u64() / rows
+    let dst_stride = output.bi_size_image.to_u64() / rows
+    let reverse = (input.bi_height > 0i32) != (output.bi_height > 0i32)
+    for y in 0u64..rows {
+        let so = y * src_stride
+        let to = if reverse { rows - y - 1u64 } else { y }
+        let doff = to * dst_stride
+        if input.bi_bit_count == output.bi_bit_count {
+            for k in 0u64..src_stride { dest[doff + k] = raw[so + k] }
+            continue
+        }
+        let pixel = (output.bi_bit_count / 8u16).to_u64()
+        for k in 0u64..dst_stride { dest[doff + k] = 0u8 }
+        for x in 0u64..input.bi_width.to_u64() {
+            let bit = x * depth
+            let shift = (8u64 - depth - (bit % 8u64)).to_u8()
+            let idx = (raw[so + bit / 8u64] >> shift).to_u64() & mask
+            if idx * 4u64 + 3u64 > colors.len() { return false }
+            dest[doff + x * pixel + 0u64] = colors[idx * 4u64 + 0u64]
+            dest[doff + x * pixel + 1u64] = colors[idx * 4u64 + 1u64]
+            dest[doff + x * pixel + 2u64] = colors[idx * 4u64 + 2u64]
+            if pixel == 4u64 { dest[doff + x * pixel + 3u64] = 255u8 }
+        }
+    }
+    true
+}
+
+priv fn frame_decode_into(
+    mut state: DshowVfw2State,
+    mut r: GetFrameReader,
+    raw: [u8],
+    colors: [u8],
+    pos: i32,
+    rev: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if raw.len() < r.input.bi_size_image.to_u64() { return .None }
+    let hdr = r.prefix.len()
+    let .Some(size) = checked_add64(hdr, r.output.bi_size_image.to_u64()) else { return .None }
+    if r.dib_va == 0u64 || r.dib_cap < size {
+        scratch_free(mut state, r.dib_va)
+        let va = scratch_alloc(mut state, size)
+        if va == 0u64 {
+            r.dib_va = 0u64
+            r.dib_cap = 0u64
+            return .None
+        }
+        r.dib_va = va
+        r.dib_cap = size
+    }
+    r.current = .None
+    let dib = vec_zeros(size)
+    for i in 0u64..hdr { dib[i] = r.prefix[i] }
+    let pix_len = r.output.bi_size_image.to_u64()
+    if r.input.bi_bit_count <= 8u16 {
+        let .Some(cnt) = frame_indexed_colors(r.input.bi_bit_count, r.input.bi_clr_used) else { return .None }
+        if colors.len() < 4u64 * cnt { return .None }
+        let table = colors[0u64..4u64 * cnt]
+        if r.output.bi_bit_count <= 8u16 {
+            for i in 40u64..hdr { dib[i] = table[i - 40u64] }
+        }
+        if !decode_indexed(r.input, raw, r.output, table, mut dib.items.slice_mut(hdr, hdr + pix_len)) {
+            return .None
+        }
+    } else if !decode_avi_frame(r.input, raw, r.output, mut dib.items.slice_mut(hdr, hdr + pix_len)) {
+        return .None
+    }
+    guest_write_slice(r.dib_va, dib.view_of())
+    r.current = .Some((pos, rev))
+    .Some(r.dib_va)
+}
+
+priv fn frame_open(mut state: DshowVfw2State, stream: u64, wanted: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let .Some(.Ok((fid, sidx))) = avi_ensure_stream_indexed(mut state.avi, stream, true) else { return 0u64 }
+    let .Some(fs) = state.avi.file_states.remove(fid) else { return 0u64 }
+    let sel_opt = frame_select(fs.streams[sidx], wanted)
+    state.avi.file_states.insert(fid, move fs)
+    let .Some(reader) = sel_opt else { return 0u64 }
+    if avi_stream_add_ref(mut state, stream) == 0u32 { return 0u64 }
+    let va = scratch_alloc(mut state, 8u64)
+    if va == 0u64 {
+        let _ = avi_stream_release(mut state, stream)
+        return 0u64
+    }
+    wr_u64_raw(va, state.ro.vtbl_avi_frame)
+    reader.stream = stream
+    state.avi.frames.insert(va, move reader)
+    va
+}
+
+priv fn frame_get_inner(mut state: DshowVfw2State, this: u64, position: i32) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if position < 0i32 { return 0u64 }
+    let .Some(r) = state.avi.frames.remove(this) else { return 0u64 }
+    let stream = r.stream
+    let out_va: u64 = 0u64
+    if avi_ensure_stream_indexed(mut state.avi, stream, true) is .Some(.Ok((fid, sidx))) {
+        if state.avi.file_states.remove(fid) is .Some(fs) {
+            let rev = fs.streams[sidx].dw_edit_count
+            let hit = r.fixed && r.current == .Some((position, rev)) && r.dib_va != 0u64
+            if hit {
+                out_va = r.dib_va
+            } else {
+                let pu = position.to_u32()
+                if pu >= fs.streams[sidx].dw_start {
+                    let pos = pu - fs.streams[sidx].dw_start
+                    if pos < fs.streams[sidx].dw_length {
+                        if r.rle.is_some() {
+                            if pal_at(state.avi, fs.streams[sidx], fs.chunks, pos) is .Ok(fmt) {
+                                if fmt.len() >= 40u64 {
+                                    if std.mem.take(mut r.rle) is .Some(dec) {
+                                        let ok = rle_decoder_step(state.avi, mut dec, fs.streams[sidx], fs.chunks, pos)
+                                        if ok {
+                                            let pix = clone_u8_vec(dec.pixels.view_of())
+                                            r.rle = .Some(move dec)
+                                            let cols = fmt.slice(40u64, fmt.len())
+                                            out_va = frame_decode_into(mut state, mut r, pix.view_of(), cols.view_of(), position, rev) ?? 0u64
+                                        } else {
+                                            r.rle = .Some(move dec)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let unit = fs.streams[sidx].dw_sample_size.to_u64()
+                            if stream_chunk_slot(mut fs.streams[sidx], pos.to_u64()) is .Some(sl) {
+                                if sl < fs.streams[sidx].index.len() {
+                                    let ent = fs.streams[sidx].index[sl]
+                                    let skip_ok = unit == 0u64 || pos.to_u64() * unit >= ent.byte_offset
+                                    let skip = if unit == 0u64 { 0u64 } else { sat_sub64(pos.to_u64() * unit, ent.byte_offset) }
+                                    if skip_ok && ent.slot < fs.chunks.len() {
+                                        if avi_blob_copy(state.avi, fs.chunks[ent.slot].blob_id) is .Some(blob) {
+                                            if skip <= blob.len() && (unit == 0u64 || skip + unit <= blob.len()) {
+                                                let end = if unit == 0u64 { blob.len() } else { skip + unit }
+                                                let fbytes = blob.slice(skip, end)
+                                                if r.input.bi_bit_count <= 8u16 {
+                                                    if pal_at(state.avi, fs.streams[sidx], fs.chunks, pos) is .Ok(fmt) {
+                                                        if fmt.len() >= 40u64 {
+                                                            let cols = fmt.slice(40u64, fmt.len())
+                                                            out_va = frame_decode_into(mut state, mut r, fbytes.view_of(), cols.view_of(), position, rev) ?? 0u64
+                                                        }
+                                                    }
+                                                } else {
+                                                    out_va = frame_decode_into(mut state, mut r, fbytes.view_of(), [], position, rev) ?? 0u64
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            state.avi.file_states.insert(fid, move fs)
+        }
+    }
+    state.avi.frames.insert(this, move r)
+    out_va
+}
+
+priv fn dispatch_avi_frame_slot(mut state: DshowVfw2State, local: u32, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let this = a.rcx
+    let r: u64 = match local {
+        0u32 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            wr_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return .Some(i32_to_rax(E_POINTER)) }
+            let .Some(fr) = state.avi.frames.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if guid_eq(iid, iid_iunknown()) || guid_eq(iid, iid_iget_frame()) {
+                fr.refs = wrap_add_u32(fr.refs, 1u32)
+                state.avi.frames.insert(this, move fr)
+                wr_u64_raw(a.r8, this)
+                i32_to_rax(S_OK)
+            } else {
+                state.avi.frames.insert(this, move fr)
+                i32_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u32 => {
+            let .Some(fr) = state.avi.frames.remove(this) else { return .Some(0u64) }
+            fr.refs = wrap_add_u32(fr.refs, 1u32)
+            let n = fr.refs
+            state.avi.frames.insert(this, move fr)
+            n.to_u64()
+        }
+        2u32 => {
+            let .Some(fr) = state.avi.frames.remove(this) else { return .Some(0u64) }
+            if fr.refs <= 1u32 {
+                let s = fr.stream
+                let dv = fr.dib_va
+                scratch_free(mut state, dv)
+                scratch_free(mut state, this)
+                let _ = avi_stream_release(mut state, s)
+                0u64
+            } else {
+                fr.refs -= 1u32
+                let n = fr.refs
+                state.avi.frames.insert(this, move fr)
+                n.to_u64()
+            }
+        }
+        3u32 => frame_get_inner(mut state, this, a.i32(1u64))
+        4u32 => {
+            if frame_get_inner(mut state, this, a.i32(1u64)) == 0u64 { return .Some(i32_to_rax(AVIERR_ERROR)) }
+            if state.avi.frames.remove(this) is .Some(fr) {
+                fr.fixed = true
+                state.avi.frames.insert(this, move fr)
+            }
+            i32_to_rax(AVIERR_OK)
+        }
+        5u32 => {
+            if state.avi.frames.remove(this) is .Some(fr) {
+                fr.fixed = false
+                state.avi.frames.insert(this, move fr)
+            }
+            i32_to_rax(AVIERR_OK)
+        }
+        6u32 => {
+            let bits = a.r8
+            let x = a.i32(3u64)
+            let y = a.i32(4u64)
+            let dx = a.i32(5u64)
+            let dy = a.i32(6u64)
+            if bits != 0u64 || x != 0i32 || y != 0i32 || dx != -1i32 || dy != -1i32 {
+                return .Some(i32_to_rax(AVIERR_UNSUPPORTED))
+            }
+            let .Some(fr) = state.avi.frames.remove(this) else { return .Some(i32_to_rax(AVIERR_BADPARAM)) }
+            let stream = fr.stream
+            let .Some((fid, sidx, _)) = avi_native_stream(state.avi, stream) else {
+                state.avi.frames.insert(this, move fr)
+                return .Some(i32_to_rax(AVIERR_BADPARAM))
+            }
+            let .Some(fs) = state.avi.file_states.remove(fid) else {
+                state.avi.frames.insert(this, move fr)
+                return .Some(i32_to_rax(AVIERR_BADPARAM))
+            }
+            let sel: Option<GetFrameReader> = if sidx < fs.streams.len() { frame_select(fs.streams[sidx], a.rdx) } else { .None }
+            state.avi.file_states.insert(fid, move fs)
+            let .Some(nf) = sel else {
+                state.avi.frames.insert(this, move fr)
+                return .Some(i32_to_rax(AVIERR_UNSUPPORTED))
+            }
+            nf.refs = fr.refs
+            nf.stream = stream
+            scratch_free(mut state, fr.dib_va)
+            state.avi.frames.insert(this, move nf)
+            i32_to_rax(AVIERR_OK)
+        }
+        _ => { return .None }
+    }
+    .Some(r)
+}

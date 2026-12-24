@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/avifil32/{save,clipboard}.rs, adapted
+// from Wine 12.0-rc2 dlls/avifil32/api.c, avifile_private.h and include/vfw.h
+// (LGPL-2.1-or-later).
+// Copyright 1999 Marcus Meissner, 2002-2003 Michael Günnewig,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `AVISave*`, `AVISaveOptionsFree`, rational-clock stream interleaving, and
+/// VfW clipboard (`AVIClearClipboard`, `AVIGetFromClipboard`,
+/// `AVIPutFileOnClipboard`) for `avifil32.dll`.
+namespace win32_t3_dshow_vfw_2
+
+priv const MAX_AVISTREAMS: i32 = 8i32
+priv const OPT_INTERLEAVE: u32 = 1u32
+priv const OPT_DATA_RATE: u32 = 2u32
+priv const OPT_KEYFRAMES: u32 = 4u32
+
+priv fn save_parse_options(address: u64, s: AviStreamData) -> Result<(Option<u32>, SaveEncoding), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if address == 0u64 { return .Ok((.None, .Raw)) }
+    let .Some(raw) = safe_read_vec(address, SIZEOF_AVICOMPRESSOPTIONS) else { return .Err(AVIERR_BADPARAM) }
+    let rv = raw.view_of()
+    let kind = slice_u32_le(rv, 0u64) ?? 0u32
+    let handler = slice_u32_le(rv, 4u64) ?? 0u32
+    let quality_raw = slice_u32_le(rv, 12u64) ?? 0u32
+    let flags = slice_u32_le(rv, 20u64) ?? 0u32
+    let fmt_ptr = rd_u64_raw(address + 24u64)
+    let fmt_len = slice_u32_le(rv, 32u64) ?? 0u32
+    let param_len = slice_u32_le(rv, 48u64) ?? 0u32
+    let inter_every = slice_u32_le(rv, 52u64) ?? 0u32
+
+    if kind != 0u32 && kind != s.fcc_type { return .Err(AVIERR_BADPARAM) }
+    if (flags & (0xFFFF_FFFFu32 ^ (OPT_INTERLEAVE | OPT_DATA_RATE | OPT_KEYFRAMES | AVICOMPRESSF_VALID))) != 0u32 {
+        return .Err(AVIERR_BADFLAGS)
+    }
+    let comp = slice_u32_le(s.format.view_of(), 16u64)
+    let raw_video = s.fcc_type == FCC_VIDS && (comp == .Some(0u32)
+        || (s.format.is_empty() && s.index.is_empty()
+            && (s.fcc_handler == 0u32 || s.fcc_handler == FCC_DIB || s.fcc_handler == FCC_RAW || s.fcc_handler == FCC_RGB || rle_is_handler(s.fcc_handler))))
+    let mrle = raw_video && rle_is_handler(handler)
+    let rgb = handler == FCC_DIB || handler == FCC_RGB || handler == FCC_RAW
+    let unpack = s.fcc_type == FCC_VIDS && rgb && match comp {
+        .Some(c) => c == BI_RLE4 || c == BI_RLE8 || c == FCC_YUY2 || c == FCC_UYVY
+        .None => false
+    }
+    if (handler != 0u32 && !(raw_video && rgb) && !mrle && !unpack)
+        || ((mrle || unpack) && (s.dw_sample_size != 0u32 || stream_has_strd(s)))
+        || param_len != 0u32
+        || (flags & OPT_DATA_RATE) != 0u32
+        || ((flags & OPT_KEYFRAMES) != 0u32 && !raw_video && !unpack)
+    {
+        return .Err(AVIERR_NOCOMPRESSOR)
+    }
+    if fmt_ptr != 0u64 || fmt_len != 0u32 {
+        if fmt_ptr == 0u64 || fmt_len == 0u32 { return .Err(AVIERR_BADPARAM) }
+        if fmt_len.to_u64() != s.format.len() { return .Err(AVIERR_NOCOMPRESSOR) }
+        let want = match copy_avi_input(fmt_ptr, fmt_len.to_u64()) {
+            .Ok(v) => move v
+            .Err(hr) => { return .Err(hr) }
+        }
+        if !vec_eq(want.view_of(), s.format.view_of()) { return .Err(AVIERR_NOCOMPRESSOR) }
+    }
+    let enc = if mrle {
+        let q = if quality_raw == 0xFFFF_FFFFu32 {
+            8500u32
+        } else if quality_raw <= 10_000u32 {
+            quality_raw
+        } else { return .Err(AVIERR_BADPARAM) }
+        SaveEncoding.Mrle(handler, q)
+    } else if unpack {
+        SaveEncoding.Unpack(handler)
+    } else {
+        SaveEncoding.Raw
+    }
+    let every: Option<u32> = if (flags & OPT_INTERLEAVE) != 0u32 && s.fcc_type != FCC_VIDS && inter_every != 0u32 {
+        .Some(inter_every)
+    } else { .None }
+    .Ok((every, enc))
+}
+
+@derive(Copy, Eq, Show)
+priv struct OptRec {
+    pub at: u64
+    pub flags: u32
+    pub format: u64
+    pub parameters: u64
+}
+
+priv fn u64_vec_contains(v: Vec<u64>, x: u64) -> bool {
+    for i in 0u64..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn save_free_options(count: i32, array: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if count < 0i32 || array == 0u64 { return AVIERR_BADPARAM }
+    let bytes = count.to_u64() * 8u64
+    if !DshowVfw2Host.is_accessible(array, bytes, false) { return AVIERR_BADPARAM }
+    let .Some(list_end) = checked_add64(array, bytes) else { return AVIERR_BADPARAM }
+    let records: Vec<OptRec> = []
+    for i in 0u64..count.to_u64() {
+        let .Some(addr) = safe_read_u64(wrap_add_u64(array, i * 8u64)) else { return AVIERR_BADPARAM }
+        if addr == 0u64 { continue }
+        let .Some(end) = checked_add64(addr, SIZEOF_AVICOMPRESSOPTIONS) else { return AVIERR_BADPARAM }
+        if (addr < list_end && array < end) || !DshowVfw2Host.is_accessible(addr, SIZEOF_AVICOMPRESSOPTIONS, true) {
+            return AVIERR_BADPARAM
+        }
+        let .Some(raw) = safe_read_vec(addr, SIZEOF_AVICOMPRESSOPTIONS) else { return AVIERR_BADPARAM }
+        let dup = false
+        for j in 0u64..records.len() { if records[j].at == addr { dup = true } }
+        if !dup {
+            records.push(OptRec {
+                at: addr
+                flags: slice_u32_le(raw.view_of(), 20u64) ?? 0u32
+                format: rd_u64_raw(addr + 24u64)
+                parameters: rd_u64_raw(addr + 40u64)
+            })
+        }
+    }
+    for i in 0u64..records.len() {
+        for j in (i + 1u64)..records.len() {
+            let a = records[i].at
+            let b = records[j].at
+            if a < b + SIZEOF_AVICOMPRESSOPTIONS && b < a + SIZEOF_AVICOMPRESSOPTIONS { return AVIERR_BADPARAM }
+        }
+    }
+    let owned: Vec<u64> = []
+    for i in 0u64..records.len() {
+        let ptrs: [u64; 2] = [records[i].parameters, records[i].format]
+        for k in 0u64..2u64 {
+            let ptr = ptrs[k]
+            if ptr == 0u64 { continue }
+            let .Some(sz) = DshowVfw2Host.heap_size(ptr) else { continue }
+            let .Some(end) = checked_add64(ptr, max_u64(sz, 1u64)) else { return AVIERR_BADPARAM }
+            if ptr < list_end && array < end { return AVIERR_BADPARAM }
+            for j in 0u64..records.len() {
+                let ra = records[j].at
+                if ptr < ra + SIZEOF_AVICOMPRESSOPTIONS && ra < end { return AVIERR_BADPARAM }
+            }
+            if !u64_vec_contains(owned, ptr) { owned.push(ptr) }
+        }
+    }
+    let freed: Vec<u64> = []
+    for i in 0u64..owned.len() {
+        if DshowVfw2Host.heap_free(owned[i]) { freed.push(owned[i]) }
+    }
+    for i in 0u64..records.len() {
+        let r = records[i]
+        wr_u32_raw(r.at + 20u64, r.flags & (0xFFFF_FFFFu32 ^ AVICOMPRESSF_VALID))
+        if u64_vec_contains(freed, r.parameters) {
+            wr_u64_raw(r.at + 40u64, 0u64)
+            wr_u32_raw(r.at + 48u64, 0u32)
+        }
+        if u64_vec_contains(freed, r.format) {
+            wr_u64_raw(r.at + 24u64, 0u64)
+            wr_u32_raw(r.at + 32u64, 0u32)
+        }
+    }
+    if freed.len() != owned.len() { AVIERR_MEMORY } else { AVIERR_OK }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SaveProgress {
+    pub callback: u64 = 0u64
+    pub previous: Option<u32> = .None
+}
+
+priv fn save_progress_update(mut p: SaveProgress, pct: u32) -> Result<(), i32> needs { DshowVfw2Host } {
+    if p.callback != 0u64 && p.previous != .Some(pct) {
+        p.previous = .Some(pct)
+        let abort = DshowVfw2Host.call_guest8(p.callback, pct.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        if low_u32(abort) != 0u32 { return .Err(AVIERR_USERABORT) }
+    }
+    .Ok(())
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SaveClock {
+    pub scale: U128 = U128 {}
+    pub rate: U128 = U128 {}
+}
+
+priv fn save_clock_new(s: AviStreamData, v_scale: u32, v_rate: u32, every: u32) -> SaveClock {
+    SaveClock {
+        scale: u128_mul_u64(s.dw_scale.to_u64(), v_rate.to_u64())
+        rate: u128_mul3(s.dw_rate.to_u64(), v_scale.to_u64(), every.to_u64())
+    }
+}
+
+priv fn save_clock_tick(c: SaveClock, sample: U128) -> U128 {
+    u128_div(u128_mul(sample, c.scale), c.rate)
+}
+
+priv fn save_clock_first_at(c: SaveClock, tick: U128) -> U128 {
+    u128_div_ceil(u128_mul(tick, c.rate), c.scale)
+}
+
+@derive(Eq)
+priv struct TimedChunk {
+    pub tick: U128
+    pub seq: u64
+    pub chunk: AviChunk
+}
+
+priv fn save_interleave(
+    mut avi: AviState,
+    streams: Vec<AviStreamData>,
+    move in_chunks: Vec<AviChunk>,
+    every: u32,
+) -> Result<(Vec<AviChunk>, AviLayout), i32> {
+    let v_scale: u32 = 1u32
+    let v_rate: u32 = 1u32
+    for i in 0u64..streams.len() {
+        if streams[i].fcc_type == FCC_VIDS {
+            v_scale = streams[i].dw_scale
+            v_rate = streams[i].dw_rate
+            break
+        }
+    }
+    let clocks: Vec<SaveClock> = []
+    let positions: Vec<U128> = []
+    for i in 0u64..streams.len() {
+        clocks.push(save_clock_new(streams[i], v_scale, v_rate, every))
+        positions.push(u128_from(0u64))
+    }
+    let timed: Vec<TimedChunk> = []
+    let total: u64 = 0u64
+    for bi in 0u64..in_chunks.len() {
+        let blk = in_chunks[bi]
+        let i = blk.stream_idx
+        let unit = streams[i].dw_sample_size.to_u64()
+        let start = u128_from(streams[i].dw_start.to_u64())
+        let from: u64 = 0u64
+        while true {
+            let sample = if unit == 0u64 { positions[i] } else { u128_div(positions[i], u128_from(unit)) }
+            let tick = save_clock_tick(clocks[i], u128_add(start, sample))
+            let end = if unit == 0u64 {
+                blk.len
+            } else {
+                let next_s = save_clock_first_at(clocks[i], u128_add(tick, u128_from(1u64)))
+                let next = u128_mul(u128_sub(next_s, start), u128_from(unit))
+                let delta = u128_min(u128_sub(next, positions[i]), u128_from(blk.len - from))
+                from + delta.lo
+            }
+            let bytes = end - from
+            total += 24u64 + bytes + (bytes & 1u64)
+            if total > 0xFFFF_FFFFu64 {
+                for ti in 0u64..timed.len() { avi_blob_release(mut avi, timed[ti].chunk.blob_id) }
+                avi_release_chunks(mut avi, in_chunks)
+                return .Err(AVIERR_BADSIZE)
+            }
+            let bid = if from == 0u64 && end == blk.len {
+                avi_blob_retain(mut avi, blk.blob_id)
+                blk.blob_id
+            } else {
+                let raw = avi_blob_copy(avi, blk.blob_id) ?? []
+                let sub = raw.slice(from, end)
+                avi_blob_alloc(mut avi, move sub)
+            }
+            timed.push(TimedChunk {
+                tick, seq: timed.len(),
+                chunk: AviChunk { stream_idx: i, suffix: blk.suffix, payload_offset: .None, flags: blk.flags, blob_id: bid, len: bytes },
+            })
+            if !chunk_is_palette(blk) {
+                positions[i] = u128_add(positions[i], u128_from(if unit == 0u64 { 1u64 } else { bytes }))
+            }
+            if end == blk.len { break }
+            from = end
+        }
+    }
+    avi_release_chunks(mut avi, in_chunks)
+    // Stable sort by (tick, seq)
+    timed.sort_by { a, b =>
+        let c = u128_cmp(a.tick, b.tick)
+        if c < 0i32 { .Less }
+        else if c > 0i32 { .Greater }
+        else if a.seq < b.seq { .Less }
+        else if a.seq > b.seq { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<AviChunk> = Vec.with_capacity(timed.len())
+    let layout = new_avi_layout()
+    let prev: Option<U128> = .None
+    for i in 0u64..timed.len() {
+        let tick = timed[i].tick
+        if prev != .Some(tick) {
+            layout_end_record(mut layout, out.len())
+            prev = .Some(tick)
+        }
+        out.push(timed[i].chunk)
+    }
+    .Ok((move out, move layout))
+}
+
+priv struct RenderItem {
+    pub clip: AviClip
+    pub encoding: SaveEncoding
+}
+
+priv fn drop_render_items(mut state: DshowVfw2State, move items: Vec<RenderItem>) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    for i in 0u64..items.len() {
+        let it = (try items.replace(i, RenderItem { clip: clip_blank(), encoding: .Raw })).ok()
+        if it is .Some(item) { clip_drop(mut state, move item.clip) }
+    }
+}
+
+priv fn save_render(
+    mut state: DshowVfw2State,
+    name: str,
+    class: Guid16,
+    callback: u64,
+    pairs: Vec<(u64, u64)>,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let items: Vec<RenderItem> = []
+    let every: Option<u32> = .None
+    for i in 0u64..pairs.len() {
+        let (handle, opts) = pairs[i]
+        let clip = match edit_snapshot(mut state, handle, false, .None) {
+            .Ok(c) => move c
+            .Err(hr) => {
+                drop_render_items(mut state, move items)
+                return .Err(hr)
+            }
+        }
+        if clip.stream.dw_rate == 0u32 || clip.stream.dw_scale == 0u32 || clip.stream.format.is_empty()
+            || (clip.stream.fcc_type == FCC_VIDS && clip.stream.format.len() < 40u64)
+            || (clip.stream.fcc_type == FCC_AUDS && clip.stream.format.len() < 16u64)
+        {
+            clip_drop(mut state, move clip)
+            drop_render_items(mut state, move items)
+            return .Err(AVIERR_BADFORMAT)
+        }
+        let has_off = (clip.stream.dw_flags & AVISTREAMINFO_FORMATCHANGES) != 0u32 && clip.stream.changes.is_empty()
+        for ei in 0u64..clip.stream.extra.len() {
+            if meta_has_offsets(clip.stream.extra[ei].id, clip.stream.extra[ei].payload.view_of(), 0u64, clip.stream.extra[ei].payload.len()) {
+                has_off = true
+            }
+        }
+        if has_off {
+            clip_drop(mut state, move clip)
+            drop_render_items(mut state, move items)
+            return .Err(AVIERR_UNSUPPORTED)
+        }
+        let (req, enc) = match save_parse_options(opts, clip.stream) {
+            .Ok(r) => r
+            .Err(hr) => {
+                clip_drop(mut state, move clip)
+                drop_render_items(mut state, move items)
+                return .Err(hr)
+            }
+        }
+        if req.is_some() && every.is_some() && every != req {
+            clip_drop(mut state, move clip)
+            drop_render_items(mut state, move items)
+            return .Err(AVIERR_BADPARAM)
+        }
+        if every.is_none() { every = req }
+        items.push(RenderItem { clip: move clip, encoding: enc })
+    }
+    // Move first video stream to index 0
+    let fv: Option<u64> = .None
+    for i in 0u64..items.len() {
+        if items[i].clip.stream.fcc_type == FCC_VIDS {
+            fv = .Some(i)
+            break
+        }
+    }
+    if fv is .Some(vi) {
+        if vi != 0u64 {
+            let first_item = (try items.replace(0u64, RenderItem { clip: clip_blank(), encoding: .Raw })).ok()
+            let vid_item = (try items.replace(vi, RenderItem { clip: clip_blank(), encoding: .Raw })).ok()
+            if vid_item is .Some(v) { let _ = (try items.replace(0u64, move v)).is_ok() }
+            if first_item is .Some(f) { let _ = (try items.replace(vi, move f)).is_ok() }
+        }
+    }
+    let progress = SaveProgress { callback, previous: .None }
+    if save_progress_update(mut progress, 0u32) is .Err(hr) {
+        drop_render_items(mut state, move items)
+        return .Err(hr)
+    }
+    let total: u64 = 0u64
+    for i in 0u64..items.len() {
+        let .Some(s) = checked_add64(total, items[i].clip.stream.byte_length) else {
+            drop_render_items(mut state, move items)
+            return .Err(AVIERR_BADSIZE)
+        }
+        if s > 0xFFFF_FFFFu64 {
+            drop_render_items(mut state, move items)
+            return .Err(AVIERR_BADSIZE)
+        }
+        total = s
+    }
+    let done: u64 = 0u64
+    let streams: Vec<AviStreamData> = []
+    let chunks: Vec<AviChunk> = []
+    let retained_srcs: Vec<u64> = []
+    let idx: u64 = 0u64
+    let err_hr: i32 = AVIERR_OK
+    for ii in 0u64..items.len() {
+        let .Some(item) = (try items.replace(ii, RenderItem { clip: clip_blank(), encoding: .Raw })).ok() else { continue }
+        for si in 0u64..item.clip.sources.len() { retained_srcs.push(item.clip.sources[si]) }
+        if err_hr != AVIERR_OK {
+            avi_release_chunks(mut state.avi, item.clip.chunks)
+            continue
+        }
+        let enc = item.encoding
+        if enc is .Unpack(handler) {
+            let .Some(sel) = frame_select(item.clip.stream, 0u64) else {
+                avi_release_chunks(mut state.avi, item.clip.chunks)
+                err_hr = AVIERR_BADFORMAT
+                continue
+            }
+            let sz = sel.output.bi_size_image.to_u64()
+            if sz > 0x7FFF_FFFFu64 || sz * item.clip.stream.dw_length.to_u64() > 0xFFFF_FFFFu64 {
+                avi_release_chunks(mut state.avi, item.clip.chunks)
+                err_hr = AVIERR_BADSIZE
+                continue
+            }
+            if item.clip.stream.dw_sample_size != 0u32 || item.clip.stream.index.len() != item.clip.stream.dw_length.to_u64() {
+                avi_release_chunks(mut state.avi, item.clip.chunks)
+                err_hr = AVIERR_BADFORMAT
+                continue
+            }
+            let rle_dec = move sel.rle
+            let uok = true
+            for fi in 0u64..item.clip.stream.index.len() {
+                let sl = item.clip.stream.index[fi].slot
+                if sl >= item.clip.chunks.len() {
+                    err_hr = AVIERR_BADFORMAT
+                    uok = false
+                    break
+                }
+                let orig = item.clip.chunks[sl].len
+                let pixels: Vec<u8> = []
+                if rle_dec.is_some() {
+                    if std.mem.take(mut rle_dec) is .Some(d) {
+                        if !rle_decoder_step(state.avi, mut d, item.clip.stream, item.clip.chunks, fi.to_u32()) || d.pixels.len() != sz {
+                            err_hr = AVIERR_BADFORMAT
+                            uok = false
+                            rle_dec = .Some(move d)
+                            break
+                        }
+                        pixels = clone_u8_vec(d.pixels.view_of())
+                        rle_dec = .Some(move d)
+                    }
+                } else {
+                    let raw = avi_blob_copy(state.avi, item.clip.chunks[sl].blob_id) ?? []
+                    if raw.len() < sel.input.bi_size_image.to_u64() {
+                        err_hr = AVIERR_BADFORMAT
+                        uok = false
+                        break
+                    }
+                    pixels = vec_zeros(sz)
+                    if !decode_avi_frame(sel.input, raw.view_of(), sel.output, mut pixels.items.slice_mut(0u64, sz)) {
+                        err_hr = AVIERR_BADFORMAT
+                        uok = false
+                        break
+                    }
+                }
+                let nbid = avi_blob_alloc(mut state.avi, move pixels)
+                avi_blob_release(mut state.avi, item.clip.chunks[sl].blob_id)
+                item.clip.chunks[sl].blob_id = nbid
+                item.clip.chunks[sl].len = sz
+                item.clip.chunks[sl].suffix = .Some([0x64u8, 0x62u8])
+                item.clip.chunks[sl].flags = AVIIF_KEYFRAME
+                item.clip.stream.index[fi].byte_offset = fi * sz
+                done += orig
+                if total != 0u64 {
+                    if save_progress_update(mut progress, low_u32((done * 99u64) / total)) is .Err(hr) {
+                        err_hr = hr
+                        uok = false
+                        break
+                    }
+                }
+            }
+            if !uok {
+                avi_release_chunks(mut state.avi, item.clip.chunks)
+                continue
+            }
+            item.clip.stream.fcc_handler = handler
+            item.clip.stream.byte_length = sz * item.clip.stream.dw_length.to_u64()
+            item.clip.stream.dw_suggested_buffer_size = sz.to_u32()
+            item.clip.stream.format = move sel.prefix
+        }
+        item.clip.stream.dw_initial_frames = 0u32
+        if enc is .Mrle(handler, quality) {
+            if rle_configure(mut item.clip.stream.format) is .Err(hr) {
+                avi_release_chunks(mut state.avi, item.clip.chunks)
+                err_hr = hr
+                continue
+            }
+            item.clip.stream.fcc_handler = handler
+            item.clip.stream.dw_quality = quality
+            item.clip.stream.byte_length = 0u64
+            item.clip.stream.dw_suggested_buffer_size = 0u32
+            item.clip.stream.index = []
+        }
+        for ci in 0u64..item.clip.chunks.len() {
+            let ch = item.clip.chunks[ci]
+            if err_hr != AVIERR_OK {
+                avi_blob_release(mut state.avi, ch.blob_id)
+                continue
+            }
+            ch.stream_idx = idx
+            if !chunk_is_palette(ch) && !(enc is .Unpack(_)) {
+                done += ch.len
+                if enc is .Mrle(_, _) {
+                    let raw = avi_blob_copy(state.avi, ch.blob_id) ?? []
+                    match rle_encode(item.clip.stream.format.view_of(), raw.view_of()) {
+                        .Ok(ed) => {
+                            let elen = ed.len()
+                            let nbid = avi_blob_alloc(mut state.avi, move ed)
+                            avi_blob_release(mut state.avi, ch.blob_id)
+                            ch.blob_id = nbid
+                            ch.len = elen
+                            ch.suffix = .Some([0x64u8, 0x63u8])
+                            ch.flags = AVIIF_KEYFRAME
+                            item.clip.stream.index.push(AviIndexEntry { slot: chunks.len(), byte_offset: item.clip.stream.byte_length })
+                            item.clip.stream.byte_length += elen
+                            if item.clip.stream.byte_length > 0xFFFF_FFFFu64 {
+                                avi_blob_release(mut state.avi, ch.blob_id)
+                                err_hr = AVIERR_BADSIZE
+                                continue
+                            }
+                            item.clip.stream.dw_suggested_buffer_size = max_u32(item.clip.stream.dw_suggested_buffer_size, low_u32(elen))
+                        }
+                        .Err(hr) => {
+                            avi_blob_release(mut state.avi, ch.blob_id)
+                            err_hr = hr
+                            continue
+                        }
+                    }
+                }
+            }
+            chunks.push(ch)
+            if total != 0u64 {
+                if save_progress_update(mut progress, low_u32((done * 99u64) / total)) is .Err(hr) {
+                    err_hr = hr
+                }
+            }
+        }
+        streams.push(move item.clip.stream)
+        idx += 1u64
+    }
+    let result: Result<(), i32> = if err_hr != AVIERR_OK {
+        avi_release_chunks(mut state.avi, chunks)
+        .Err(err_hr)
+    } else {
+        let container = container_from_class(class)
+        if container == .Some(.Wave) {
+            let empty_ext: Vec<AviExtra> = []
+            let wres = wave_serialize(state.avi, streams, chunks, empty_ext)
+            avi_release_chunks(mut state.avi, chunks)
+            match wres {
+                .Ok(bytes) => match save_progress_update(mut progress, 100u32) {
+                    .Ok(()) => save_commit_file(name, bytes.view_of())
+                    .Err(hr) => .Err(hr)
+                }
+                .Err(hr) => .Err(hr)
+            }
+        } else {
+            let il_res: Result<(Vec<AviChunk>, AviLayout, u32), i32> = match every {
+                .Some(ev) => match save_interleave(mut state.avi, streams, move chunks, ev) {
+                    .Ok((ic, il)) => .Ok((move ic, move il, AVIF_ISINTERLEAVED))
+                    .Err(hr) => .Err(hr)
+                }
+                .None => .Ok((move chunks, new_avi_layout(), 0u32))
+            }
+            match il_res {
+                .Err(hr) => .Err(hr)
+                .Ok((fc, fl, ff)) => {
+                    if container.is_none() {
+                        let pr = match save_progress_update(mut progress, 100u32) {
+                            .Ok(()) => custom_file_save(mut state, name, class, streams, fc, fl)
+                            .Err(hr) => .Err(hr)
+                        }
+                        avi_release_chunks(mut state.avi, fc)
+                        pr
+                    } else {
+                        let sres = serialize_riff_avi(state.avi, streams, fc, fl, ff)
+                        avi_release_chunks(mut state.avi, fc)
+                        match sres {
+                            .Ok(bytes) => match save_progress_update(mut progress, 100u32) {
+                                .Ok(()) => save_commit_file(name, bytes.view_of())
+                                .Err(hr) => .Err(hr)
+                            }
+                            .Err(hr) => .Err(hr)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..retained_srcs.len() { let _ = avi_stream_release(mut state, retained_srcs[i]) }
+    result
+}
+
+priv fn save_commit_file(name: str, bytes: [u8]) -> Result<(), i32> needs { DshowVfw2Host } {
+    let opened = match guarded_open_avi(name, OF_CREATE | OF_WRITE) {
+        .Ok(o) => move o
+        .Err(hr) => { return .Err(hr) }
+    }
+    let wr = write_avi_file(opened.fd, bytes)
+    DshowVfw2Host.vfs_close(opened.fd)
+    wr
+}
+
+priv fn save_vector(
+    mut state: DshowVfw2State,
+    name_va: u64,
+    wide: bool,
+    handler_va: u64,
+    callback: u64,
+    count: i32,
+    streams_va: u64,
+    opts_va: u64,
+    stride: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if count <= 0i32 || streams_va == 0u64 || opts_va == 0u64 || name_va == 0u64 { return AVIERR_BADPARAM }
+    if count >= MAX_AVISTREAMS { return AVIERR_INTERNAL }
+    let name = match read_guest_path(name_va, wide) {
+        .Ok(n) => n
+        .Err(hr) => { return hr }
+    }
+    if name.is_empty() { return AVIERR_FILEOPEN }
+    let class = match container_requested_class(name, handler_va) {
+        .Ok(c) => c
+        .Err(hr) => { return hr }
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0u64..count.to_u64() {
+        let .Some(h) = safe_read_u64(wrap_add_u64(streams_va, i * stride * 8u64)) else { return AVIERR_BADPARAM }
+        let .Some(o) = safe_read_u64(wrap_add_u64(opts_va, i * stride * 8u64)) else { return AVIERR_BADPARAM }
+        pairs.push((h, o))
+    }
+    match save_render(mut state, name, class, callback, pairs) {
+        .Ok(()) => AVIERR_OK
+        .Err(hr) => hr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard (`AVIClearClipboard`, `AVIGetFromClipboard`, `AVIPutFileOnClipboard`)
+// ---------------------------------------------------------------------------
+
+priv fn clip_alloc_global(kind: u32, bytes: [u8]) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let mem = DshowVfw2Host.global_alloc(0x42u32, bytes.len())
+    if mem == 0u64 { return .Err(AVIERR_MEMORY) }
+    let dst = DshowVfw2Host.global_lock(mem)
+    if dst == 0u64 {
+        let _ = DshowVfw2Host.global_free(mem)
+        return .Err(AVIERR_MEMORY)
+    }
+    guest_write_slice(dst, bytes)
+    let _ = DshowVfw2Host.global_unlock(mem)
+    .Ok((kind, mem))
+}
+
+priv fn clip_free_formats(list: Vec<(u32, u64)>) needs { DshowVfw2Host } {
+    for i in 0u64..list.len() {
+        let (kind, h) = list[i]
+        if h != 0u64 {
+            if kind == CF_PALETTE { let _ = DshowVfw2Host.gdi_delete_object(h) }
+            else { let _ = DshowVfw2Host.global_free(h) }
+        }
+    }
+}
+
+priv fn clip_file_copy(mut state: DshowVfw2State, file: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let .Some(fid) = avi_file_for(state.avi, file) else {
+        return .Err(if custom_file_get(state.avi, file).is_some() { AVIERR_UNSUPPORTED } else { AVIERR_BADHANDLE })
+    }
+    avi_fs_retain(mut state.avi, fid)
+    if avi_fs_ensure_samples(mut state.avi, fid) is .Err(hr) {
+        avi_fs_release(mut state, fid)
+        return .Err(hr)
+    }
+    let .Some(fs) = state.avi.file_states.remove(fid) else {
+        avi_fs_release(mut state, fid)
+        return .Err(AVIERR_BADHANDLE)
+    }
+    if fs.streams.is_empty() {
+        state.avi.file_states.insert(fid, move fs)
+        avi_fs_release(mut state, fid)
+        return .Err(AVIERR_NODATA)
+    }
+    let coll: Vec<u64> = []
+    let is_coll = false
+    if fs.storage is .Collection(hs) {
+        is_coll = true
+        for i in 0u64..hs.len() { coll.push(hs[i]) }
+    }
+    if is_coll {
+        state.avi.file_states.insert(fid, move fs)
+        let streams: Vec<AviStreamData> = []
+        let chunks: Vec<AviChunk> = []
+        let srcs: Vec<u64> = []
+        let err: i32 = AVIERR_OK
+        for i in 0u64..coll.len() {
+            match edit_snapshot(mut state, coll[i], false, .None) {
+                .Ok(c) => {
+                    for si in 0u64..c.sources.len() { srcs.push(c.sources[si]) }
+                    streams.push(move c.stream)
+                    for ci in 0u64..c.chunks.len() {
+                        let ch = c.chunks[ci]
+                        ch.stream_idx = i
+                        chunks.push(ch)
+                    }
+                }
+                .Err(hr) => {
+                    err = hr
+                    break
+                }
+            }
+        }
+        let res: Result<Vec<u8>, i32> = if err != AVIERR_OK { .Err(err) } else { serialize_riff_avi(state.avi, streams, chunks, new_avi_layout(), 0u32) }
+        avi_release_chunks(mut state.avi, chunks)
+        for i in 0u64..srcs.len() { let _ = avi_stream_release(mut state, srcs[i]) }
+        avi_fs_release(mut state, fid)
+        return res
+    }
+    let res = if fs_is_wave(fs) {
+        serialize_riff_avi(state.avi, fs.streams, fs.chunks, new_avi_layout(), 0u32)
+    } else {
+        avi_fs_encoded(state.avi, fs)
+    }
+    state.avi.file_states.insert(fid, move fs)
+    avi_fs_release(mut state, fid)
+    res
+}
+
+priv fn clip_detached(mut avi: AviState, bytes: [u8]) -> Result<u64, i32> {
+    let p = match parse_riff_avi(mut avi, bytes) {
+        .Ok(v) => move v
+        .Err(hr) => { return .Err(hr) }
+    }
+    .Ok(avi_fs_insert(mut avi, AviFileState {
+        refs: 1u32, storage: .File(.Avi), backing: .None, writable: false, dirty: false,
+        flags: p.flags, streams: move p.streams, chunks: move p.chunks, layout: move p.layout,
+    }))
+}
+
+priv fn clip_video_formats(mut state: DshowVfw2State, stream: u64, mut list: Vec<(u32, u64)>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let reader = avi_stream_get_frame_open(mut state, stream, 0u64)
+    if reader == 0u64 { return .Err(AVIERR_UNSUPPORTED) }
+    let start = avi_stream_start(mut state, stream)
+    let data = avi_stream_get_frame(mut state, reader, start)
+    let res: Result<(), i32> = if data == 0u64 {
+        .Err(AVIERR_BADFORMAT)
+    } else {
+        let hdr = rd_bih(data)
+        let colors: u64 = if hdr.bi_bit_count <= 8u16 {
+            frame_indexed_colors(hdr.bi_bit_count, hdr.bi_clr_used) ?? 999u64
+        } else { 0u64 }
+        if colors == 999u64 {
+            .Err(AVIERR_BADFORMAT)
+        } else {
+            let dib = guest_read_vec(data, 40u64 + 4u64 * colors + hdr.bi_size_image.to_u64())
+            match clip_alloc_global(CF_DIB, dib.view_of()) {
+                .Err(hr) => .Err(hr)
+                .Ok(f) => {
+                    list.push(f)
+                    if colors != 0u64 {
+                        let pva = scratch_alloc(mut state, 4u64 + colors * 4u64)
+                        if pva == 0u64 { .Err(AVIERR_MEMORY) }
+                        else {
+                            wr_u16_raw(pva, 0x0300u16)
+                            wr_u16_raw(pva + 2u64, colors.to_u16())
+                            for i in 0u64..colors {
+                                let o = 40u64 + i * 4u64
+                                wr_u8_raw(pva + 4u64 + i * 4u64 + 0u64, dib[o + 2u64])
+                                wr_u8_raw(pva + 4u64 + i * 4u64 + 1u64, dib[o + 1u64])
+                                wr_u8_raw(pva + 4u64 + i * 4u64 + 2u64, dib[o + 0u64])
+                                wr_u8_raw(pva + 4u64 + i * 4u64 + 3u64, 0u8)
+                            }
+                            let hpal = DshowVfw2Host.gdi_create_palette(pva)
+                            scratch_free(mut state, pva)
+                            if hpal == 0u64 { .Err(AVIERR_MEMORY) }
+                            else {
+                                list.push((CF_PALETTE, hpal))
+                                .Ok(())
+                            }
+                        }
+                    } else { .Ok(()) }
+                }
+            }
+        }
+    }
+    let _ = avi_stream_get_frame_close(mut state, reader)
+    res
+}
+
+priv fn clip_put(mut state: DshowVfw2State, file: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let bytes = match clip_file_copy(mut state, file) {
+        .Ok(b) => move b
+        .Err(hr) => { return hr }
+    }
+    let snap_id = match clip_detached(mut state.avi, bytes.view_of()) {
+        .Ok(id) => id
+        .Err(hr) => { return hr }
+    }
+    let list: Vec<(u32, u64)> = []
+    match clip_alloc_global(CF_RIFF, bytes.view_of()) {
+        .Ok(f) => list.push(f)
+        .Err(hr) => {
+            avi_fs_release(mut state, snap_id)
+            return hr
+        }
+    }
+    let kinds: [u32; 2] = [FCC_VIDS, FCC_AUDS]
+    for ki in 0u64..2u64 {
+        let kind = kinds[ki]
+        let found: Option<u64> = .None
+        if state.avi.file_states.get_view(snap_id) is .Some(fs) {
+            for si in 0u64..fs.streams.len() {
+                if fs.streams[si].fcc_type == kind {
+                    found = .Some(si)
+                    break
+                }
+            }
+        }
+        let .Some(idx) = found else { continue }
+        let stream = avi_insert_stream(mut state, snap_id, idx)
+        let r: Result<(), i32> = if avi_stream_length(mut state, stream) == 0i32 {
+            .Ok(())
+        } else if kind == FCC_VIDS {
+            clip_video_formats(mut state, stream, mut list)
+        } else {
+            match edit_snapshot(mut state, stream, false, .None) {
+                .Err(hr) => .Err(hr)
+                .Ok(c) => {
+                    let svec: Vec<AviStreamData> = [move c.stream]
+                    let empty_ext: Vec<AviExtra> = []
+                    let wr = wave_serialize(state.avi, svec, c.chunks, empty_ext)
+                    avi_release_chunks(mut state.avi, c.chunks)
+                    for si in 0u64..c.sources.len() { let _ = avi_stream_release(mut state, c.sources[si]) }
+                    match wr {
+                        .Ok(wb) => match clip_alloc_global(CF_WAVE, wb.view_of()) {
+                            .Ok(f) => {
+                                list.push(f)
+                                .Ok(())
+                            }
+                            .Err(hr) => .Err(hr)
+                        }
+                        .Err(hr) => .Err(hr)
+                    }
+                }
+            }
+        }
+        let _ = avi_stream_release(mut state, stream)
+        if r is .Err(hr) {
+            if hr != AVIERR_UNSUPPORTED && hr != AVIERR_BADFORMAT {
+                clip_free_formats(list)
+                avi_fs_release(mut state, snap_id)
+                return hr
+            }
+        }
+    }
+    avi_fs_release(mut state, snap_id)
+    if !DshowVfw2Host.open_clipboard(0u64) {
+        clip_free_formats(list)
+        return CLIPBRD_E_CANT_OPEN
+    }
+    if !DshowVfw2Host.empty_clipboard() {
+        let _ = DshowVfw2Host.close_clipboard()
+        clip_free_formats(list)
+        return CLIPBRD_E_CANT_EMPTY
+    }
+    let hr = S_OK
+    for i in 0u64..list.len() {
+        let (kind, h) = list[i]
+        if DshowVfw2Host.set_clipboard_data(kind, h) == 0u64 {
+            for j in i..list.len() {
+                let (fk, fh) = list[j]
+                if fk == CF_PALETTE { let _ = DshowVfw2Host.gdi_delete_object(fh) }
+                else { let _ = DshowVfw2Host.global_free(fh) }
+            }
+            hr = CLIPBRD_E_CANT_SET
+            break
+        }
+    }
+    let _ = DshowVfw2Host.close_clipboard()
+    hr
+}
+
+priv fn clip_read_riff(copy: bool) -> Result<Option<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let mem = DshowVfw2Host.get_clipboard_data(CF_RIFF)
+    let gsz = if mem != 0u64 { DshowVfw2Host.global_size(mem) } else { 0u64 }
+    if mem == 0u64 || gsz < 12u64 { return .Ok(.None) }
+    let ptr = DshowVfw2Host.global_lock(mem)
+    if ptr == 0u64 { return .Err(AVIERR_BADHANDLE) }
+    let hdr = guest_read_vec(ptr, 12u64)
+    let res: Result<Option<Vec<u8>>, i32> = if !bytes_eq_4(hdr.view_of(), 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+        || !bytes_eq_4(hdr.view_of(), 8u64, 0x41u8, 0x56u8, 0x49u8, 0x20u8)
+    {
+        .Ok(.None)
+    } else if !copy {
+        .Ok(.Some([]))
+    } else {
+        let sz = 8u64 + (slice_u32_le(hdr.view_of(), 4u64) ?? 0u32).to_u64()
+        if sz < 12u64 || sz > gsz {
+            .Err(AVIERR_BADFORMAT)
+        } else {
+            match copy_avi_input(ptr, sz) {
+                .Ok(v) => .Ok(.Some(move v))
+                .Err(hr) => .Err(hr)
+            }
+        }
+    }
+    let _ = DshowVfw2Host.global_unlock(mem)
+    res
+}
+
+priv fn clip_clear() -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if !DshowVfw2Host.open_clipboard(0u64) { return CLIPBRD_E_CANT_OPEN }
+    let r = clip_read_riff(false)
+    let hr = match r {
+        .Err(e) => e
+        .Ok(.None) => AVIERR_NODATA
+        .Ok(.Some(_)) => if DshowVfw2Host.empty_clipboard() { S_OK } else { CLIPBRD_E_CANT_EMPTY }
+    }
+    let _ = DshowVfw2Host.close_clipboard()
+    hr
+}
+
+priv fn clip_get(mut state: DshowVfw2State) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if !DshowVfw2Host.open_clipboard(0u64) { return .Err(CLIPBRD_E_CANT_OPEN) }
+    match clip_read_riff(true) {
+        .Err(hr) => {
+            let _ = DshowVfw2Host.close_clipboard()
+            return .Err(hr)
+        }
+        .Ok(.Some(bytes)) => {
+            let _ = DshowVfw2Host.close_clipboard()
+            let fid = match clip_detached(mut state.avi, bytes.view_of()) {
+                .Ok(id) => id
+                .Err(hr) => { return .Err(hr) }
+            }
+            return .Ok(avi_insert_file(mut state, fid))
+        }
+        .Ok(.None) => {}
+    }
+    let handles: Vec<u64> = []
+    let fmts: [u32; 2] = [CF_DIB, CF_WAVE]
+    let out_va = scratch_alloc(mut state, 8u64)
+    let err: i32 = AVIERR_OK
+    for i in 0u64..2u64 {
+        let mem = DshowVfw2Host.get_clipboard_data(fmts[i])
+        if mem == 0u64 { continue }
+        let hr = edit_from_global(mut state, fmts[i], mem, out_va)
+        if hr < 0i32 {
+            err = hr
+            break
+        }
+        handles.push(rd_u64_raw(out_va))
+    }
+    scratch_free(mut state, out_va)
+    let _ = DshowVfw2Host.close_clipboard()
+    let res = if err != AVIERR_OK {
+        .Err(err)
+    } else if handles.is_empty() {
+        .Err(AVIERR_NODATA)
+    } else {
+        match edit_collection_from_vec(mut state, handles) {
+            .Ok(fid) => .Ok(avi_insert_file(mut state, fid))
+            .Err(hr) => .Err(hr)
+        }
+    }
+    for i in 0u64..handles.len() { let _ = avi_stream_release(mut state, handles[i]) }
+    res
+}

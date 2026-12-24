@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{avifil32,ir50_32,iyuv_32,ksproxy_ax,
+// ksuser,mciavi32,mciqtz32,mciwave,msrle32,msvfw32,msvidc32,qcap}.rs, adapted
+// from Wine 11.23 / 12.0-rc2 dlls/ (LGPL-2.1-or-later).
+// Copyright 1998 Andrew Taylor, 1998 Ove Kåven, 1999 Marcus Meissner,
+// 2000,2002 Eric Pouech, 2002-2003 Michael Günnewig, 2010 Alexandre Julliard,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`DshowVfw2State`), dispatch-band constants (`0xFFFF_4000_9800_0000`),
+/// Win32/HRESULT/COM/VFW/MCI constants, `Win64Args` ABI argument reader, and
+/// lifecycle management for `win32_t3_dshow_vfw_2` (slot `0x98`, strict leaf).
+namespace win32_t3_dshow_vfw_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// Canonical lowercase DLL keys (matching `port_manifest.dll_map.canonical_dll`
+// and `db/win32_apis.tsv`; `ksproxy.ax` maps to `ksproxy_ax.dll` and
+// `msvideo.dll` maps to `msvfw32.dll`).
+pub const DLL_AVIFIL32: str = "avifil32.dll"
+pub const DLL_IR50_32: str = "ir50_32.dll"
+pub const DLL_IYUV_32: str = "iyuv_32.dll"
+pub const DLL_KSPROXY_AX: str = "ksproxy_ax.dll"
+pub const DLL_KSUSER: str = "ksuser.dll"
+pub const DLL_MCIAVI32: str = "mciavi32.dll"
+pub const DLL_MCIQTZ32: str = "mciqtz32.dll"
+pub const DLL_MCIWAVE: str = "mciwave.dll"
+pub const DLL_MSRLE32: str = "msrle32.dll"
+pub const DLL_MSVFW32: str = "msvfw32.dll"
+pub const DLL_MSVIDC32: str = "msvidc32.dll"
+pub const DLL_QCAP: str = "qcap.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`16 MiB` band `0xFFFF_4000_9800_0000..0xFFFF_4000_9900_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9800_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+// Internal `avifil32` COM vtable sub-band (`53` slots).
+pub const COM_AVI_FILE_OFF: u64 = 0u64
+pub const COM_AVI_FILE_SLOTS: u64 = 10u64
+pub const COM_AVI_PERSIST_OFF: u64 = 10u64
+pub const COM_AVI_PERSIST_SLOTS: u64 = 9u64
+pub const COM_AVI_STREAM_OFF: u64 = 19u64
+pub const COM_AVI_STREAM_SLOTS: u64 = 14u64
+pub const COM_AVI_EDIT_OFF: u64 = 33u64
+pub const COM_AVI_EDIT_SLOTS: u64 = 8u64
+pub const COM_AVI_STREAMING_OFF: u64 = 41u64
+pub const COM_AVI_STREAMING_SLOTS: u64 = 5u64
+pub const COM_AVI_FRAME_OFF: u64 = 46u64
+pub const COM_AVI_FRAME_SLOTS: u64 = 7u64
+pub const COM_AVI_SLOT_COUNT: u64 = 53u64
+pub const COM_AVI_BASE_OFFSET: u64 = 0x1000u64
+pub const COM_AVI_BASE: u64 = DISPATCH_BASE + COM_AVI_BASE_OFFSET
+pub const COM_AVI_END: u64 = COM_AVI_BASE + (COM_AVI_SLOT_COUNT * DISPATCH_STRIDE)
+
+// Internal `ksproxy_ax` COM vtable sub-band (`30` slots).
+pub const COM_KS_CF_OFF: u64 = 0u64
+pub const COM_KS_CF_SLOTS: u64 = 5u64
+pub const COM_KS_FILTER_OFF: u64 = 5u64
+pub const COM_KS_FILTER_SLOTS: u64 = 15u64
+pub const COM_KS_OBJ_OFF: u64 = 20u64
+pub const COM_KS_OBJ_SLOTS: u64 = 4u64
+pub const COM_KS_PROP_OFF: u64 = 24u64
+pub const COM_KS_PROP_SLOTS: u64 = 6u64
+pub const COM_KS_SLOT_COUNT: u64 = 30u64
+pub const COM_KS_BASE_OFFSET: u64 = 0x2000u64
+pub const COM_KS_BASE: u64 = DISPATCH_BASE + COM_KS_BASE_OFFSET
+pub const COM_KS_END: u64 = COM_KS_BASE + (COM_KS_SLOT_COUNT * DISPATCH_STRIDE)
+
+// Internal `qcap` COM vtable sub-band (`64` slots).
+pub const COM_QCAP_CF_OFF: u64 = 0u64
+pub const COM_QCAP_CF_SLOTS: u64 = 5u64
+pub const COM_QCAP_CGB2_OFF: u64 = 5u64
+pub const COM_QCAP_CGB2_SLOTS: u64 = 12u64
+pub const COM_QCAP_CGB1_OFF: u64 = 17u64
+pub const COM_QCAP_CGB1_SLOTS: u64 = 11u64
+pub const COM_QCAP_FILTER_OFF: u64 = 28u64
+pub const COM_QCAP_FILTER_SLOTS: u64 = 15u64
+pub const COM_QCAP_SINK_OFF: u64 = 43u64
+pub const COM_QCAP_SINK_SLOTS: u64 = 7u64
+pub const COM_QCAP_MUX_OFF: u64 = 50u64
+pub const COM_QCAP_MUX_SLOTS: u64 = 7u64
+pub const COM_QCAP_INTER_OFF: u64 = 57u64
+pub const COM_QCAP_INTER_SLOTS: u64 = 7u64
+pub const COM_QCAP_SLOT_COUNT: u64 = 64u64
+pub const COM_QCAP_BASE_OFFSET: u64 = 0x3000u64
+pub const COM_QCAP_BASE: u64 = DISPATCH_BASE + COM_QCAP_BASE_OFFSET
+pub const COM_QCAP_END: u64 = COM_QCAP_BASE + (COM_QCAP_SLOT_COUNT * DISPATCH_STRIDE)
+
+// Internal callback sub-band (`1` slot: `MCIWndClass` wndproc).
+pub const CB_SLOT_MCIWND_PROC: u32 = 0u32
+pub const INTERNAL_CB_COUNT: u64 = 1u64
+pub const INTERNAL_CB_BASE_OFFSET: u64 = 0x4000u64
+pub const INTERNAL_CB_BASE: u64 = DISPATCH_BASE + INTERNAL_CB_BASE_OFFSET
+pub const INTERNAL_CB_END: u64 = INTERNAL_CB_BASE + (INTERNAL_CB_COUNT * DISPATCH_STRIDE)
+
+// Opt-in replacement sub-band (`11` slots) for the 11 `avifil32.dll` exports
+// currently registered as honest-unsupported stubs by `win32-media-extra`.
+// Not included in `EXPORT_COUNT` or `register_exports` so default overlap is 0.
+pub const AVI_SHADOW_COUNT: u64 = 11u64
+pub const AVI_SHADOW_BASE_OFFSET: u64 = 0x5000u64
+pub const AVI_SHADOW_BASE: u64 = DISPATCH_BASE + AVI_SHADOW_BASE_OFFSET
+pub const AVI_SHADOW_END: u64 = AVI_SHADOW_BASE + (AVI_SHADOW_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+/// Minimum non-null user pointer address (rejects low 64 KiB guard range).
+pub const MIN_USER_ADDR: u64 = 0x1_0000u64
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, HRESULTs, and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+
+pub const E_HANDLE: i32 = -0x7FF8_FFFAi32 // 0x80070006
+pub const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -0x7FF8_FFFEi32 // 0x80070002
+pub const HRESULT_ERROR_NOT_SUPPORTED: i32 = -0x7FF8_FFCEi32 // 0x80070032
+pub const VFW_E_NOT_FOUND: i32 = -0x7FFB_FDEAi32 // 0x80040216
+pub const CLIPBRD_E_CANT_OPEN: i32 = -0x7FFB_FE30i32 // 0x800401D0
+pub const CLIPBRD_E_CANT_EMPTY: i32 = -0x7FFB_FE2Fi32 // 0x800401D1
+pub const CLIPBRD_E_CANT_SET: i32 = -0x7FFB_FE2Ei32 // 0x800401D2
+
+pub const AVIERR_OK: i32 = 0i32
+pub const AVIERR_UNSUPPORTED: i32 = -0x7FFB_BF9Bi32 // 0x80044065
+pub const AVIERR_BADFORMAT: i32 = -0x7FFB_BF9Ai32 // 0x80044066
+pub const AVIERR_MEMORY: i32 = -0x7FFB_BF99i32 // 0x80044067
+pub const AVIERR_INTERNAL: i32 = -0x7FFB_BF98i32 // 0x80044068
+pub const AVIERR_BADFLAGS: i32 = -0x7FFB_BF97i32 // 0x80044069
+pub const AVIERR_BADPARAM: i32 = -0x7FFB_BF96i32 // 0x8004406A
+pub const AVIERR_BADSIZE: i32 = -0x7FFB_BF95i32 // 0x8004406B
+pub const AVIERR_BADHANDLE: i32 = -0x7FFB_BF94i32 // 0x8004406C
+pub const AVIERR_FILEREAD: i32 = -0x7FFB_BF93i32 // 0x8004406D
+pub const AVIERR_FILEWRITE: i32 = -0x7FFB_BF92i32 // 0x8004406E
+pub const AVIERR_FILEOPEN: i32 = -0x7FFB_BF91i32 // 0x8004406F
+pub const AVIERR_NOCOMPRESSOR: i32 = -0x7FFB_BF8Fi32 // 0x80044071
+pub const AVIERR_READONLY: i32 = -0x7FFB_BF8Ei32 // 0x80044072
+pub const AVIERR_NODATA: i32 = -0x7FFB_BF8Di32 // 0x80044073
+pub const AVIERR_BUFFERTOOSMALL: i32 = -0x7FFB_BF8Ci32 // 0x80044074
+pub const AVIERR_USERABORT: i32 = -0x7FFB_BF3Ai32 // 0x800440C6
+pub const AVIERR_ERROR: i32 = -0x7FFB_BF39i32 // 0x800440C7
+
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410u32
+
+// DirectShow states & pin directions
+pub const DS_STATE_STOPPED: u32 = 0u32
+pub const DS_STATE_PAUSED: u32 = 1u32
+pub const DS_STATE_RUNNING: u32 = 2u32
+pub const PINDIR_INPUT: u32 = 0u32
+pub const PINDIR_OUTPUT: u32 = 1u32
+pub const MAX_FILTER_NAME: u64 = 128u64
+pub const AM_SEEKING_ABSOLUTE_POSITIONING: u32 = 0x01u32
+
+// Shared DRV_* & VFW/ICM constants
+pub const DRV_LOAD: u32 = 0x0001u32
+pub const DRV_ENABLE: u32 = 0x0002u32
+pub const DRV_OPEN: u32 = 0x0003u32
+pub const DRV_CLOSE: u32 = 0x0004u32
+pub const DRV_DISABLE: u32 = 0x0005u32
+pub const DRV_FREE: u32 = 0x0006u32
+pub const DRV_CONFIGURE: u32 = 0x0007u32
+pub const DRV_QUERYCONFIGURE: u32 = 0x0008u32
+pub const DRV_INSTALL: u32 = 0x0009u32
+pub const DRV_REMOVE: u32 = 0x000Au32
+pub const DRV_USER: u32 = 0x4000u32
+pub const DRVCNF_OK: i64 = 1i64
+pub const DRVCNF_RESTART: i64 = 2i64
+
+pub const ICVERSION: u32 = 0x0104u32
+pub const ICERR_OK: i64 = 0i64
+pub const ICERR_UNSUPPORTED: i64 = -1i64
+pub const ICERR_BADFORMAT: i64 = -2i64
+pub const ICERR_MEMORY: i64 = -3i64
+pub const ICERR_BADPARAM: i64 = -6i64
+pub const ICERR_BADHANDLE: i64 = -8i64
+pub const ICERR_ERROR: i64 = -100i64
+pub const ICERR_GOTOKEYFRAME: i64 = 3i64
+
+pub const ICM_USER: u32 = 0x4000u32
+pub const ICM_RESERVED: u32 = 0x5000u32
+pub const ICM_GETSTATE: u32 = 0x5000u32
+pub const ICM_SETSTATE: u32 = 0x5001u32
+pub const ICM_GETINFO: u32 = 0x5002u32
+pub const ICM_CONFIGURE: u32 = 0x500Au32
+pub const ICM_ABOUT: u32 = 0x500Bu32
+pub const ICM_GETDEFAULTQUALITY: u32 = 0x501Eu32
+pub const ICM_GETQUALITY: u32 = 0x501Fu32
+pub const ICM_SETQUALITY: u32 = 0x5020u32
+
+pub const ICM_COMPRESS_GET_FORMAT: u32 = 0x4004u32
+pub const ICM_COMPRESS_GET_SIZE: u32 = 0x4005u32
+pub const ICM_COMPRESS_QUERY: u32 = 0x4006u32
+pub const ICM_COMPRESS_BEGIN: u32 = 0x4007u32
+pub const ICM_COMPRESS: u32 = 0x4008u32
+pub const ICM_COMPRESS_END: u32 = 0x4009u32
+pub const ICM_DECOMPRESS_GET_FORMAT: u32 = 0x400Au32
+pub const ICM_DECOMPRESS_QUERY: u32 = 0x400Bu32
+pub const ICM_DECOMPRESS_BEGIN: u32 = 0x400Cu32
+pub const ICM_DECOMPRESS: u32 = 0x400Du32
+pub const ICM_DECOMPRESS_END: u32 = 0x400Eu32
+pub const ICM_DRAW_BEGIN: u32 = 0x400Fu32
+pub const ICM_DRAW_START: u32 = 0x4012u32
+pub const ICM_DRAW_STOP: u32 = 0x4013u32
+pub const ICM_DRAW_END: u32 = 0x4015u32
+pub const ICM_DECOMPRESS_SET_PALETTE: u32 = 0x401Du32
+pub const ICM_DECOMPRESS_GET_PALETTE: u32 = 0x401Eu32
+pub const ICM_DRAW_QUERY: u32 = 0x401Fu32
+pub const ICM_DRAW: u32 = 0x4021u32
+pub const ICM_GETDEFAULTKEYFRAMERATE: u32 = 0x402Au32
+pub const ICM_DECOMPRESSEX_BEGIN: u32 = 0x403Cu32
+pub const ICM_DECOMPRESSEX_QUERY: u32 = 0x403Du32
+pub const ICM_DECOMPRESSEX: u32 = 0x403Eu32
+pub const ICM_DECOMPRESSEX_END: u32 = 0x403Fu32
+pub const ICM_COMPRESS_FRAMES_INFO: u32 = 0x4046u32
+
+pub const VIDCF_QUALITY: u32 = 0x0001u32
+pub const VIDCF_CRUNCH: u32 = 0x0002u32
+pub const VIDCF_TEMPORAL: u32 = 0x0004u32
+pub const VIDCF_FASTTEMPORALC: u32 = 0x0020u32
+
+pub const ICCOMPRESS_KEYFRAME: u32 = 0x0000_0001u32
+pub const AVIIF_KEYFRAME: u32 = 0x0000_0010u32
+pub const AVIIF_COMPUSE: u32 = 0x0FFF_0000u32
+pub const ICDECOMPRESS_HURRYUP: u32 = 0x8000_0000u32
+pub const ICDECOMPRESS_NULLFRAME: u32 = 0x1000_0000u32
+
+pub const BI_RGB: u32 = 0u32
+pub const BI_RLE8: u32 = 1u32
+pub const BI_RLE4: u32 = 2u32
+pub const BI_BITFIELDS: u32 = 3u32
+
+pub const OF_WRITE: u32 = 0x0001u32
+pub const OF_READWRITE: u32 = 0x0002u32
+pub const OF_PARSE: u32 = 0x0100u32
+pub const OF_CREATE: u32 = 0x1000u32
+
+pub const AVIF_HASINDEX: u32 = 0x0000_0010u32
+pub const AVIF_MUSTUSEINDEX: u32 = 0x0000_0020u32
+pub const AVIF_ISINTERLEAVED: u32 = 0x0000_0100u32
+pub const AVISTREAMINFO_FORMATCHANGES: u32 = 0x0001_0000u32
+pub const AVICOMPRESSF_VALID: u32 = 0x0000_0008u32
+pub const AVI_NO_TIME: u32 = 0x0100u32
+
+pub const CF_DIB: u32 = 8u32
+pub const CF_PALETTE: u32 = 9u32
+pub const CF_RIFF: u32 = 11u32
+pub const CF_WAVE: u32 = 12u32
+
+pub const GMEM_MOVEABLE: u32 = 0x0002u32
+pub const GMEM_ZEROINIT: u32 = 0x0040u32
+pub const SRCCOPY: u32 = 0x00CC_0020u32
+
+// FourCC constants (little-endian)
+pub const ICTYPE_VIDEO: u32 = 0x6364_6976u32 // 'vidc'
+pub const FCC_VIDS: u32 = 0x7364_6976u32 // 'vids'
+pub const FCC_AUDS: u32 = 0x7364_7561u32 // 'auds'
+pub const FCC_DIB: u32 = 0x2042_4944u32 // 'DIB '
+pub const FCC_RGB: u32 = 0x2042_4752u32 // 'RGB '
+pub const FCC_RAW: u32 = 0x2057_4152u32 // 'RAW '
+pub const FCC_MRLE: u32 = 0x656C_726Du32 // 'mrle'
+pub const FCC_RLE: u32 = 0x2065_6C72u32 // 'rle '
+pub const FCC_RLE4: u32 = 0x3465_6C72u32 // 'rle4'
+pub const FCC_RLE8: u32 = 0x3865_6C72u32 // 'rle8'
+pub const FCC_YUY2: u32 = 0x3259_5559u32 // 'YUY2'
+pub const FCC_UYVY: u32 = 0x5956_5955u32 // 'UYVY'
+pub const FCC_IYUV: u32 = 0x5655_5949u32 // 'IYUV'
+pub const FCC_I420: u32 = 0x3032_3449u32 // 'I420'
+pub const FCC_IV50: u32 = 0x3035_5649u32 // 'IV50'
+pub const FCC_CRAM: u32 = 0x4D41_5243u32 // 'CRAM'
+pub const FCC_MSVC: u32 = 0x4356_534Du32 // 'MSVC'
+pub const FCC_WHAM: u32 = 0x4D41_4857u32 // 'WHAM'
+pub const FCC_00DC: u32 = 0x6364_3030u32 // '00dc'
+
+// Struct byte sizes on Win64
+pub const SIZEOF_BIH: u64 = 40u64
+pub const SIZEOF_ICOPEN: u64 = 56u64
+pub const SIZEOF_ICINFO: u64 = 568u64
+pub const SIZEOF_ICCOMPRESS: u64 = 88u64
+pub const SIZEOF_ICDECOMPRESS: u64 = 48u64
+pub const SIZEOF_ICDECOMPRESSEX: u64 = 72u64
+pub const SIZEOF_ICDRAWBEGIN: u64 = 80u64
+pub const SIZEOF_ICDRAW: u64 = 32u64
+pub const SIZEOF_COMPVARS: u64 = 96u64
+pub const SIZEOF_AM_MEDIA_TYPE: u64 = 88u64
+pub const SIZEOF_FILTER_INFO: u64 = 264u64
+pub const SIZEOF_AVICOMPRESSOPTIONS: u64 = 56u64
+pub const SIZEOF_KSDATARANGE: u64 = 64u64
+pub const SIZEOF_KSMULTIPLE_ITEM: u64 = 8u64
+pub const SIZEOF_KSATTRIBUTE: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// Uniform contract metadata & error types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `DshowVfw2State.new` / `with_band`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    OutOfMemory
+    InvalidBand
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary returned by `register_exports` / `register_all_exports`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub names_registered: u64 = 0u64
+    pub names_skipped: u64 = 0u64
+    pub ordinals_registered: u64 = 0u64
+    pub ordinals_skipped: u64 = 0u64
+    pub data_registered: u64 = 0u64
+    pub data_skipped: u64 = 0u64
+}
+
+/// Descriptor for one exported read-only `DataPtr` global (5 `avifil32.dll` GUIDs).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+/// Descriptor for one fixed PE32+ ordinal export.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub name: str
+    pub ordinal_only: bool
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` from raw callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from registers and explicit 5th-arg VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` at `HostCall`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` on null/overflow).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+/// 16-byte Windows `GUID` in raw little-endian wire layout.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid16 {
+    pub bytes: [u8; 16] = [0u8; 16]
+}
+
+/// Read-only guest page holding the 5 `avifil32.dll` GUID `DataPtr` exports
+/// and all static COM vtables (sealed with `PROT_READ`, never executable).
+@derive(Default, Eq, Show)
+pub struct RoDataPage {
+    pub base: u64 = 0u64
+    pub len: u64 = 0u64
+    pub clsid_avi_simple_unmarshal: u64 = 0u64
+    pub iid_iavi_edit_stream: u64 = 0u64
+    pub iid_iavi_file: u64 = 0u64
+    pub iid_iavi_stream: u64 = 0u64
+    pub iid_iget_frame: u64 = 0u64
+    pub vtbl_avi_file: u64 = 0u64
+    pub vtbl_avi_persist: u64 = 0u64
+    pub vtbl_avi_stream: u64 = 0u64
+    pub vtbl_avi_edit: u64 = 0u64
+    pub vtbl_avi_streaming: u64 = 0u64
+    pub vtbl_avi_frame: u64 = 0u64
+    pub vtbl_ks_cf: u64 = 0u64
+    pub vtbl_ks_filter: u64 = 0u64
+    pub vtbl_ks_obj: u64 = 0u64
+    pub vtbl_ks_prop: u64 = 0u64
+    pub vtbl_qcap_cf: u64 = 0u64
+    pub vtbl_qcap_cgb2: u64 = 0u64
+    pub vtbl_qcap_cgb1: u64 = 0u64
+    pub vtbl_qcap_filter: u64 = 0u64
+    pub vtbl_qcap_sink: u64 = 0u64
+    pub vtbl_qcap_mux: u64 = 0u64
+    pub vtbl_qcap_inter: u64 = 0u64
+}
+
+/// Owned runtime state for all 12 DLLs in `win32_t3_dshow_vfw_2`.
+pub struct DshowVfw2State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub ro: RoDataPage
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub destroyed: bool
+    // Codec driver instance maps (dense `u64` IDs, `0x00` top byte)
+    pub next_codec_id: u64
+    pub msrle_codecs: Map<u64, MsrleCodec>
+    pub msvidc_codecs: Map<u64, u32>
+    pub iyuv_codecs: Map<u64, u32>
+    pub ir50_codecs: Map<u64, u32>
+    // MCI driver tables
+    pub next_mciavi_id: u64
+    pub mciavi_devs: Map<u64, MciAviDev>
+    pub next_mciqtz_id: u64
+    pub mciqtz_devs: Map<u64, MciQtzDev>
+    pub next_mciwave_id: u64
+    pub mciwave_devs: Map<u64, MciWaveDev>
+    // ksproxy_ax state
+    pub ks_active_objects: u32
+    pub ks_server_locks: u32
+    pub ks_cfs: Map<u64, KsClassFactory>
+    pub ks_proxies: Map<u64, KsProxyObj>
+    // qcap state
+    pub qcap_cfs: Map<u64, QcapClassFactory>
+    pub qcap_cgbs: Map<u64, QcapCgbObj>
+    pub qcap_filters: Map<u64, QcapFilterObj>
+    // msvfw32 state
+    pub next_hic: u64
+    pub reg_drivers: Vec<RegisteredDriver>
+    pub hic_table: Map<u64, HicEntry>
+    pub next_hdd: u64
+    pub hdd_table: Map<u64, DrawDibState>
+    pub mciwnd_files: Map<u64, str>
+    // avifil32 state
+    pub avi: AviState
+}
+
+/// Allocate a fresh `DshowVfw2State` bound to `(base, stride)` (allocating and
+/// sealing the read-only GUID `DataPtr` + COM vtable page).
+pub fn DshowVfw2State.with_band(
+    base: u64,
+    stride: u64,
+) -> DshowVfw2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if base == 0u64 || stride == 0u64 {
+        fail .InvalidBand
+    }
+    if !all_subbands_fit(base, stride) {
+        fail .InvalidBand
+    }
+    let ro = init_ro_data_page(base, stride)?
+    DshowVfw2State {
+        dispatch_base: base
+        dispatch_stride: stride
+        ro
+        heap: .None
+        destroyed: false
+        next_codec_id: 1u64
+        msrle_codecs: Map.new()
+        msvidc_codecs: Map.new()
+        iyuv_codecs: Map.new()
+        ir50_codecs: Map.new()
+        next_mciavi_id: 1u64
+        mciavi_devs: Map.new()
+        next_mciqtz_id: 1u64
+        mciqtz_devs: Map.new()
+        next_mciwave_id: 0x5741_0001u64
+        mciwave_devs: Map.new()
+        ks_active_objects: 0u32
+        ks_server_locks: 0u32
+        ks_cfs: Map.new()
+        ks_proxies: Map.new()
+        qcap_cfs: Map.new()
+        qcap_cgbs: Map.new()
+        qcap_filters: Map.new()
+        next_hic: 0x4943_0001u64
+        reg_drivers: []
+        hic_table: Map.new()
+        next_hdd: 0x4444_0001u64
+        hdd_table: Map.new()
+        mciwnd_files: Map.new()
+        avi: new_avi_state()
+    }
+}
+
+/// Allocate a fresh `DshowVfw2State` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn DshowVfw2State.new() -> DshowVfw2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    DshowVfw2State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> DshowVfw2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    DshowVfw2State.new()?
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already been called.
+pub fn DshowVfw2State.is_destroyed(state: DshowVfw2State) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables, retained external COM refs, open VFS leases,
+/// DrawDib GDI objects, the read-only GUID/vtable page, and the lazy scratch
+/// `GuestHeap` under `DshowVfw2Host` (idempotent).
+pub fn DshowVfw2State.destroy_with_host(
+    mut state: DshowVfw2State,
+) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+
+    // Snapshot and clear all maps prior to calling out into host.
+    let qtz_map = std.mem.replace(mut state.mciqtz_devs, Map.new())
+    let ks_proxies = std.mem.replace(mut state.ks_proxies, Map.new())
+    state.ks_cfs = Map.new()
+    state.ks_active_objects = 0u32
+    state.ks_server_locks = 0u32
+
+    let qcap_cgbs = std.mem.replace(mut state.qcap_cgbs, Map.new())
+    let qcap_filters = std.mem.replace(mut state.qcap_filters, Map.new())
+    state.qcap_cfs = Map.new()
+
+    let hdd_map = std.mem.replace(mut state.hdd_table, Map.new())
+    state.hic_table = Map.new()
+    state.reg_drivers = []
+    state.mciwnd_files = Map.new()
+    state.msrle_codecs = Map.new()
+    state.msvidc_codecs = Map.new()
+    state.iyuv_codecs = Map.new()
+    state.ir50_codecs = Map.new()
+    state.mciavi_devs = Map.new()
+    state.mciwave_devs = Map.new()
+
+    let avi_old = std.mem.replace(mut state.avi, new_avi_state())
+
+    for k in qtz_map.keys_view() {
+        if qtz_map.get_view(k) is .Some(d) {
+            if d.graph != 0u64 {
+                let _ = ext_com_release_raw(d.graph)
+            }
+        }
+    }
+    for k in ks_proxies.keys_view() {
+        if ks_proxies.get_view(k) is .Some(p) {
+            if p.sync_source != 0u64 {
+                let _ = ext_com_release_raw(p.sync_source)
+            }
+        }
+    }
+    for k in qcap_cgbs.keys_view() {
+        if qcap_cgbs.get_view(k) is .Some(c) {
+            if c.graph != 0u64 {
+                let _ = ext_com_release_raw(c.graph)
+            }
+        }
+    }
+    for k in qcap_filters.keys_view() {
+        if qcap_filters.get_view(k) is .Some(f) {
+            if f.clock != 0u64 {
+                let _ = ext_com_release_raw(f.clock)
+            }
+            for i in 0u64..f.pins.len() {
+                let pva = f.pins[i].va
+                if pva != 0u64 {
+                    DshowVfw2Host.quartz_detach_pin_owner(pva)
+                    let _ = ext_com_release_raw(pva)
+                }
+            }
+        }
+    }
+    for k in hdd_map.keys_view() {
+        if hdd_map.get_view(k) is .Some(dd) {
+            if dd.h_mem_dc != 0u64 {
+                if dd.h_old_dib != 0u64 {
+                    let _ = DshowVfw2Host.gdi_select_object(dd.h_mem_dc, dd.h_old_dib)
+                }
+                let _ = DshowVfw2Host.gdi_delete_dc(dd.h_mem_dc)
+            }
+            if dd.h_dib != 0u64 {
+                let _ = DshowVfw2Host.gdi_delete_object(dd.h_dib)
+            }
+        }
+    }
+    avi_teardown_snapshot(move avi_old)
+
+    if state.ro.base != 0u64 && state.ro.len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.ro.base, state.ro.len)).is_ok()
+    }
+    state.ro = RoDataPage {}
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Release all internal state and mapped memory under `DshowVfw2Host.Unavailable` (idempotent).
+pub fn DshowVfw2State.destroy(mut state: DshowVfw2State) needs { port_guest_mem.GuestMemSys } {
+    provide { DshowVfw2Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Clean up per-thread `AVIFileInit` stack bookkeeping on thread teardown.
+pub fn on_thread_exit(mut state: DshowVfw2State, tid: u32) {
+    if state.destroyed { return }
+    let _ = state.avi.init_refs.remove(tid)
+}

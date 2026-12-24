@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ksuser.rs, ported from Wine 11.23
+// dlls/ksuser/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `ksuser.dll`: Windows User-Mode Kernel Streaming (WDM KS) helpers (8 exports,
+/// fixed ordinals `#1..#8`). Validates parameters/out-pointers and returns
+/// documented Windows failure codes honestly (no WDM KS kernel driver).
+namespace win32_t3_dshow_vfw_2
+
+priv fn ks_create_v1(
+    parent: u64,
+    params: u64,
+    out_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_handle == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return ERROR_INVALID_PARAMETER
+    }
+    wr_u64_raw(out_handle, 0u64)
+    if params == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return ERROR_INVALID_PARAMETER
+    }
+    if is_invalid_handle(parent) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return ERROR_INVALID_HANDLE
+    }
+    win32_rt_base.tls_set_last_error(ERROR_NOT_SUPPORTED)
+    ERROR_NOT_SUPPORTED
+}
+
+priv fn ks_create_v2(
+    parent: u64,
+    params: u64,
+    out_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_handle == 0u64 { return E_POINTER }
+    wr_u64_raw(out_handle, 0u64)
+    if params == 0u64 { return E_INVALIDARG }
+    if is_invalid_handle(parent) { return E_HANDLE }
+    E_NOTIMPL
+}
+
+pub fn ks_create_allocator(conn: u64, framing: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v1(conn, framing, out)
+}
+
+pub fn ks_create_allocator2(conn: u64, framing: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v2(conn, framing, out)
+}
+
+pub fn ks_create_clock(conn: u64, create: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v1(conn, create, out)
+}
+
+pub fn ks_create_clock2(conn: u64, create: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v2(conn, create, out)
+}
+
+pub fn ks_create_pin(filter: u64, connect: u64, _access: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v1(filter, connect, out)
+}
+
+pub fn ks_create_pin2(filter: u64, connect: u64, _access: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v2(filter, connect, out)
+}
+
+pub fn ks_create_topology_node(parent: u64, node_create: u64, _access: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v1(parent, node_create, out)
+}
+
+pub fn ks_create_topology_node2(parent: u64, node_create: u64, _access: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ks_create_v2(parent, node_create, out)
+}

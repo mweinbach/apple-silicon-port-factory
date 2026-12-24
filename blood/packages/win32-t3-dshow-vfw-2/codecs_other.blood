@@ -1,0 +1,884 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{ir50_32,iyuv_32,msvidc32}.rs, ported
+// from Wine 11.23 dlls/{ir50_32,iyuv_32,msvidc32}/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Video for Windows codec drivers: `ir50_32.dll` (Intel Indeo 5),
+/// `iyuv_32.dll` (planar 4:2:0 IYUV/I420 BT.601 conversion), and
+/// `msvidc32.dll` (Microsoft Video 1 CRAM/MSVC/WHAM 8-bit and 16-bit decoder).
+namespace win32_t3_dshow_vfw_2
+
+// ---------------------------------------------------------------------------
+// ir50_32.dll (Intel Indeo 5 — honest ICERR_UNSUPPORTED for compressed decode)
+// ---------------------------------------------------------------------------
+
+priv fn ir50_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if lpbi_in == 0u64 { return ICERR_BADPARAM }
+    let bi_in = rd_bih(lpbi_in)
+    if bi_in.bi_size.to_u64() < SIZEOF_BIH
+        || !fourcc_eq_mask_ci(bi_in.bi_compression, FCC_IV50)
+        || bi_in.bi_width <= 0i32
+        || bi_in.bi_height == 0i32
+        || bi_in.bi_height == std.i32.MIN
+    {
+        return ICERR_BADFORMAT
+    }
+    if lpbi_out != 0u64 {
+        let bi_out = rd_bih(lpbi_out)
+        let ok_bpp = bi_out.bi_bit_count == 15u16 || bi_out.bi_bit_count == 16u16
+            || bi_out.bi_bit_count == 24u16 || bi_out.bi_bit_count == 32u16
+        if bi_out.bi_compression != BI_RGB
+            || !ok_bpp
+            || bi_out.bi_width != bi_in.bi_width
+            || bi_out.bi_height == std.i32.MIN
+            || abs_i32_u32(bi_out.bi_height) != abs_i32_u32(bi_in.bi_height)
+        {
+            return ICERR_BADFORMAT
+        }
+    }
+    ICERR_OK
+}
+
+pub fn ir50_driver_proc(
+    mut state: DshowVfw2State,
+    dw_driver_id: u64,
+    _hdrvr: u64,
+    msg: u32,
+    lp1: i64,
+    lp2: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let u1 = lp1.cast_unsigned()
+    let u2 = lp2.cast_unsigned()
+    match msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE => 1i64
+        DRV_INSTALL | DRV_REMOVE | DRV_CONFIGURE => DRVCNF_OK
+        DRV_QUERYCONFIGURE | ICM_GETSTATE | ICM_SETSTATE => 0i64
+        DRV_OPEN => {
+            let fcc = FCC_IV50
+            if u2 != 0u64 {
+                let ft = rd_u32_raw(u2 + 4u64)
+                let fh = rd_u32_raw(u2 + 8u64)
+                if ft != 0u32 && !fourcc_eq_mask_ci(ft, ICTYPE_VIDEO) { return 0i64 }
+                if fh != 0u32 && !fourcc_eq_mask_ci(fh, FCC_IV50) {
+                    wr_i64_raw(u2 + 24u64, ICERR_BADFORMAT)
+                    return 0i64
+                }
+                if fh != 0u32 { fcc = fh }
+                wr_i64_raw(u2 + 24u64, ICERR_OK)
+            }
+            let id = alloc_codec_id(mut state)
+            state.ir50_codecs.insert(id, fcc)
+            id.cast_signed()
+        }
+        DRV_CLOSE => {
+            if dw_driver_id != 0u64 { let _ = state.ir50_codecs.remove(dw_driver_id) }
+            1i64
+        }
+        ICM_GETINFO => {
+            let fcc = state.ir50_codecs.lookup(dw_driver_id) ?? FCC_IV50
+            write_icinfo(u1, u2, fcc, 0u32, 0x0005_0000u32, "Indeo 5.0", "Intel Indeo(R) Video R5.0", "ir50_32.dll")
+        }
+        ICM_COMPRESS_QUERY => ICERR_BADFORMAT
+        ICM_DECOMPRESS_QUERY => ir50_decompress_query(u1, u2)
+        ICM_DECOMPRESSEX_QUERY => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            ir50_decompress_query(rd_u64_raw(u1 + 8u64), rd_u64_raw(u1 + 24u64))
+        }
+        ICM_DECOMPRESS_GET_FORMAT => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            if ir50_decompress_query(u1, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
+            if u2 == 0u64 { return SIZEOF_BIH.cast_signed() }
+            let bi_in = rd_bih(u1)
+            let .Some(stride) = dib_row_bytes(bi_in.bi_width, 24u16) else { return ICERR_BADFORMAT }
+            wr_bih(u2, BitmapInfoHeader {
+                bi_size: SIZEOF_BIH.to_u32()
+                bi_width: bi_in.bi_width
+                bi_height: bi_in.bi_height
+                bi_planes: 1u16
+                bi_bit_count: 24u16
+                bi_compression: BI_RGB
+                bi_size_image: low_u32(stride * abs_i32_u32(bi_in.bi_height).to_u64())
+                bi_x_pels_per_meter: bi_in.bi_x_pels_per_meter
+                bi_y_pels_per_meter: bi_in.bi_y_pels_per_meter
+                bi_clr_used: 0u32
+                bi_clr_important: 0u32
+            })
+            ICERR_OK
+        }
+        ICM_DECOMPRESS_BEGIN => {
+            if !state.ir50_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            ir50_decompress_query(u1, u2)
+        }
+        ICM_DECOMPRESSEX_BEGIN => {
+            if !state.ir50_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            ir50_decompress_query(rd_u64_raw(u1 + 8u64), rd_u64_raw(u1 + 24u64))
+        }
+        ICM_DECOMPRESS | ICM_DECOMPRESSEX => {
+            if !state.ir50_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            let min_sz = if msg == ICM_DECOMPRESS { SIZEOF_ICDECOMPRESS } else { SIZEOF_ICDECOMPRESSEX }
+            if u1 == 0u64 || u2 < min_sz { return ICERR_BADPARAM }
+            let flags = rd_u32_raw(u1 + 0u64)
+            let p_in = rd_u64_raw(u1 + 8u64)
+            let p_out = rd_u64_raw(u1 + 24u64)
+            if p_in == 0u64 || p_out == 0u64 { return ICERR_BADPARAM }
+            if (flags & (ICDECOMPRESS_HURRYUP | ICDECOMPRESS_NULLFRAME)) != 0u32 { return ICERR_OK }
+            if ir50_decompress_query(p_in, p_out) != ICERR_OK { return ICERR_BADFORMAT }
+            ICERR_UNSUPPORTED
+        }
+        ICM_DECOMPRESS_END | ICM_DECOMPRESSEX_END => {
+            if !state.ir50_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            ICERR_OK
+        }
+        _ => ICERR_UNSUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// iyuv_32.dll (Intel IYUV / I420 planar 4:2:0 codec, BT.601 studio swing)
+// ---------------------------------------------------------------------------
+
+priv fn is_iyuv_fcc(fcc: u32) -> bool {
+    fourcc_eq_mask_ci(fcc, FCC_IYUV) || fourcc_eq_mask_ci(fcc, FCC_I420)
+}
+
+priv fn rgb_to_yuv_bt601(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let ri = r.to_i32()
+    let gi = g.to_i32()
+    let bi = b.to_i32()
+    let y = (((66i32 * ri + 129i32 * gi + 25i32 * bi + 128i32) >> 8i32) + 16i32)
+    let u = (((-38i32 * ri - 74i32 * gi + 112i32 * bi + 128i32) >> 8i32) + 128i32)
+    let v = (((112i32 * ri - 94i32 * gi - 18i32 * bi + 128i32) >> 8i32) + 128i32)
+    let yc = min_i32(max_i32(y, 16i32), 235i32).to_u8()
+    let uc = min_i32(max_i32(u, 16i32), 240i32).to_u8()
+    let vc = min_i32(max_i32(v, 16i32), 240i32).to_u8()
+    (yc, uc, vc)
+}
+
+priv fn yuv_to_rgb_bt601(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let c = y.to_i32() - 16i32
+    let d = u.to_i32() - 128i32
+    let e = v.to_i32() - 128i32
+    let r = clamp_u8_i32((298i32 * c + 409i32 * e + 128i32) >> 8i32)
+    let g = clamp_u8_i32((298i32 * c - 100i32 * d - 208i32 * e + 128i32) >> 8i32)
+    let b = clamp_u8_i32((298i32 * c + 516i32 * d + 128i32) >> 8i32)
+    (r, g, b)
+}
+
+priv fn is_valid_iyuv_bi(bi: BitmapInfoHeader) -> bool {
+    bi.bi_size.to_u64() >= SIZEOF_BIH
+        && is_iyuv_fcc(bi.bi_compression)
+        && bi.bi_width > 0i32
+        && bi.bi_height != 0i32
+        && bi.bi_height != std.i32.MIN
+        && (bi.bi_width & 1i32) == 0i32
+        && (abs_i32_u32(bi.bi_height) & 1u32) == 0u32
+}
+
+priv fn is_valid_rgb_or_packed_bi(bi: BitmapInfoHeader) -> bool {
+    if bi.bi_size.to_u64() < SIZEOF_BIH || bi.bi_width <= 0i32 || bi.bi_height == 0i32 || bi.bi_height == std.i32.MIN {
+        return false
+    }
+    if bi.bi_compression == BI_RGB {
+        return bi.bi_bit_count == 15u16 || bi.bi_bit_count == 16u16 || bi.bi_bit_count == 24u16 || bi.bi_bit_count == 32u16
+    }
+    if fourcc_eq_mask_ci(bi.bi_compression, FCC_YUY2) || fourcc_eq_mask_ci(bi.bi_compression, FCC_UYVY) {
+        return (bi.bi_width & 1i32) == 0i32
+    }
+    is_valid_iyuv_bi(bi)
+}
+
+priv fn iyuv_to_output(
+    w: u64,
+    h: u64,
+    src: u64,
+    bi_out: BitmapInfoHeader,
+    dst: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let y_plane = src
+    let u_plane = src + w * h
+    let v_plane = u_plane + (w / 2u64) * (h / 2u64)
+    if is_iyuv_fcc(bi_out.bi_compression) {
+        guest_copy(dst, src, (w * h * 3u64) / 2u64)
+        return ICERR_OK
+    }
+    if fourcc_eq_mask_ci(bi_out.bi_compression, FCC_YUY2) || fourcc_eq_mask_ci(bi_out.bi_compression, FCC_UYVY) {
+        let is_yuy2 = fourcc_eq_mask_ci(bi_out.bi_compression, FCC_YUY2)
+        let dstride = w * 2u64
+        for y in 0u64..h {
+            let cy = y / 2u64
+            let rva = dst + y * dstride
+            for pair in 0u64..(w / 2u64) {
+                let y0 = rd_u8_raw(y_plane + y * w + pair * 2u64)
+                let y1 = rd_u8_raw(y_plane + y * w + pair * 2u64 + 1u64)
+                let u = rd_u8_raw(u_plane + cy * (w / 2u64) + pair)
+                let v = rd_u8_raw(v_plane + cy * (w / 2u64) + pair)
+                let p = rva + pair * 4u64
+                if is_yuy2 {
+                    wr_u8_raw(p, y0)
+                    wr_u8_raw(p + 1u64, u)
+                    wr_u8_raw(p + 2u64, y1)
+                    wr_u8_raw(p + 3u64, v)
+                } else {
+                    wr_u8_raw(p, u)
+                    wr_u8_raw(p + 1u64, y0)
+                    wr_u8_raw(p + 2u64, v)
+                    wr_u8_raw(p + 3u64, y1)
+                }
+            }
+        }
+        return ICERR_OK
+    }
+    let .Some(dstride) = dib_row_bytes(bi_out.bi_width, bi_out.bi_bit_count) else { return ICERR_BADFORMAT }
+    let top_down = bi_out.bi_height < 0i32
+    for y in 0u64..h {
+        let drow = if top_down { y } else { h - 1u64 - y }
+        let rva = dst + drow * dstride
+        let cy = y / 2u64
+        for x in 0u64..w {
+            let yv = rd_u8_raw(y_plane + y * w + x)
+            let uv = rd_u8_raw(u_plane + cy * (w / 2u64) + (x / 2u64))
+            let vv = rd_u8_raw(v_plane + cy * (w / 2u64) + (x / 2u64))
+            let (r, g, b) = yuv_to_rgb_bt601(yv, uv, vv)
+            if bi_out.bi_bit_count == 15u16 {
+                let pk = ((r >> 3u8).to_u16() << 10u16) | ((g >> 3u8).to_u16() << 5u16) | (b >> 3u8).to_u16()
+                wr_u16_raw(rva + x * 2u64, pk)
+            } else if bi_out.bi_bit_count == 16u16 {
+                let pk = ((r >> 3u8).to_u16() << 11u16) | ((g >> 2u8).to_u16() << 5u16) | (b >> 3u8).to_u16()
+                wr_u16_raw(rva + x * 2u64, pk)
+            } else if bi_out.bi_bit_count == 24u16 {
+                wr_u8_raw(rva + x * 3u64, b)
+                wr_u8_raw(rva + x * 3u64 + 1u64, g)
+                wr_u8_raw(rva + x * 3u64 + 2u64, r)
+            } else if bi_out.bi_bit_count == 32u16 {
+                wr_u8_raw(rva + x * 4u64, b)
+                wr_u8_raw(rva + x * 4u64 + 1u64, g)
+                wr_u8_raw(rva + x * 4u64 + 2u64, r)
+                wr_u8_raw(rva + x * 4u64 + 3u64, 0xFFu8)
+            } else {
+                return ICERR_BADFORMAT
+            }
+        }
+    }
+    ICERR_OK
+}
+
+priv fn iyuv_read_rgb_px(
+    src: u64,
+    sstride: u64,
+    h: u64,
+    bpp: u16,
+    top_down: bool,
+    x: u64,
+    y: u64,
+) -> (u8, u8, u8) needs { port_guest_mem.GuestMemSys } {
+    let srow = if top_down { y } else { h - 1u64 - y }
+    let rva = src + srow * sstride
+    if bpp == 15u16 {
+        let c = rd_u16_raw(rva + x * 2u64)
+        let b5 = (c & 0x1Fu16).to_u8()
+        let g5 = ((c >> 5u16) & 0x1Fu16).to_u8()
+        let r5 = ((c >> 10u16) & 0x1Fu16).to_u8()
+        ((r5 << 3u8) | (r5 >> 2u8), (g5 << 3u8) | (g5 >> 2u8), (b5 << 3u8) | (b5 >> 2u8))
+    } else if bpp == 16u16 {
+        let c = rd_u16_raw(rva + x * 2u64)
+        let b5 = (c & 0x1Fu16).to_u8()
+        let g6 = ((c >> 5u16) & 0x3Fu16).to_u8()
+        let r5 = ((c >> 11u16) & 0x1Fu16).to_u8()
+        ((r5 << 3u8) | (r5 >> 2u8), (g6 << 2u8) | (g6 >> 4u8), (b5 << 3u8) | (b5 >> 2u8))
+    } else if bpp == 24u16 {
+        let b = rd_u8_raw(rva + x * 3u64)
+        let g = rd_u8_raw(rva + x * 3u64 + 1u64)
+        let r = rd_u8_raw(rva + x * 3u64 + 2u64)
+        (r, g, b)
+    } else if bpp == 32u16 {
+        let b = rd_u8_raw(rva + x * 4u64)
+        let g = rd_u8_raw(rva + x * 4u64 + 1u64)
+        let r = rd_u8_raw(rva + x * 4u64 + 2u64)
+        (r, g, b)
+    } else {
+        (0u8, 0u8, 0u8)
+    }
+}
+
+priv fn iyuv_from_input(
+    w: u64,
+    h: u64,
+    bi_in: BitmapInfoHeader,
+    src: u64,
+    dst: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if is_iyuv_fcc(bi_in.bi_compression) {
+        guest_copy(dst, src, (w * h * 3u64) / 2u64)
+        return ICERR_OK
+    }
+    let y_plane = dst
+    let u_plane = dst + w * h
+    let v_plane = u_plane + (w / 2u64) * (h / 2u64)
+    if fourcc_eq_mask_ci(bi_in.bi_compression, FCC_YUY2) || fourcc_eq_mask_ci(bi_in.bi_compression, FCC_UYVY) {
+        let is_yuy2 = fourcc_eq_mask_ci(bi_in.bi_compression, FCC_YUY2)
+        let sstride = w * 2u64
+        for by in 0u64..(h / 2u64) {
+            let r0 = src + (by * 2u64) * sstride
+            let r1 = src + (by * 2u64 + 1u64) * sstride
+            for bx in 0u64..(w / 2u64) {
+                let p0 = r0 + bx * 4u64
+                let p1 = r1 + bx * 4u64
+                let a0 = rd_u8_raw(p0)
+                let a1 = rd_u8_raw(p0 + 1u64)
+                let a2 = rd_u8_raw(p0 + 2u64)
+                let a3 = rd_u8_raw(p0 + 3u64)
+                let b0 = rd_u8_raw(p1)
+                let b1 = rd_u8_raw(p1 + 1u64)
+                let b2 = rd_u8_raw(p1 + 2u64)
+                let b3 = rd_u8_raw(p1 + 3u64)
+                let y00 = if is_yuy2 { a0 } else { a1 }
+                let y01 = if is_yuy2 { a2 } else { a3 }
+                let u0 = if is_yuy2 { a1 } else { a0 }
+                let v0 = if is_yuy2 { a3 } else { a2 }
+                let y10 = if is_yuy2 { b0 } else { b1 }
+                let y11 = if is_yuy2 { b2 } else { b3 }
+                let u1 = if is_yuy2 { b1 } else { b0 }
+                let v1 = if is_yuy2 { b3 } else { b2 }
+                wr_u8_raw(y_plane + (by * 2u64) * w + bx * 2u64, y00)
+                wr_u8_raw(y_plane + (by * 2u64) * w + bx * 2u64 + 1u64, y01)
+                wr_u8_raw(y_plane + (by * 2u64 + 1u64) * w + bx * 2u64, y10)
+                wr_u8_raw(y_plane + (by * 2u64 + 1u64) * w + bx * 2u64 + 1u64, y11)
+                wr_u8_raw(u_plane + by * (w / 2u64) + bx, ((u0.to_u16() + u1.to_u16() + 1u16) / 2u16).to_u8())
+                wr_u8_raw(v_plane + by * (w / 2u64) + bx, ((v0.to_u16() + v1.to_u16() + 1u16) / 2u16).to_u8())
+            }
+        }
+        return ICERR_OK
+    }
+    let .Some(sstride) = dib_row_bytes(bi_in.bi_width, bi_in.bi_bit_count) else { return ICERR_BADFORMAT }
+    let top_down = bi_in.bi_height < 0i32
+    for by in 0u64..(h / 2u64) {
+        for bx in 0u64..(w / 2u64) {
+            let usum = 0u32
+            let vsum = 0u32
+            for sy in 0u64..2u64 {
+                for sx in 0u64..2u64 {
+                    let px = bx * 2u64 + sx
+                    let py = by * 2u64 + sy
+                    let (r, g, b) = iyuv_read_rgb_px(src, sstride, h, bi_in.bi_bit_count, top_down, px, py)
+                    let (yv, uv, vv) = rgb_to_yuv_bt601(r, g, b)
+                    wr_u8_raw(y_plane + py * w + px, yv)
+                    usum += uv.to_u32()
+                    vsum += vv.to_u32()
+                }
+            }
+            wr_u8_raw(u_plane + by * (w / 2u64) + bx, ((usum + 2u32) / 4u32).to_u8())
+            wr_u8_raw(v_plane + by * (w / 2u64) + bx, ((vsum + 2u32) / 4u32).to_u8())
+        }
+    }
+    ICERR_OK
+}
+
+priv fn iyuv_compress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if lpbi_in == 0u64 { return ICERR_BADPARAM }
+    let bi_in = rd_bih(lpbi_in)
+    if !is_valid_rgb_or_packed_bi(bi_in) || (bi_in.bi_width & 1i32) != 0i32 || (abs_i32_u32(bi_in.bi_height) & 1u32) != 0u32 {
+        return ICERR_BADFORMAT
+    }
+    if lpbi_out != 0u64 {
+        let bi_out = rd_bih(lpbi_out)
+        if !is_valid_iyuv_bi(bi_out)
+            || bi_out.bi_width != bi_in.bi_width
+            || abs_i32_u32(bi_out.bi_height) != abs_i32_u32(bi_in.bi_height)
+        {
+            return ICERR_BADFORMAT
+        }
+    }
+    ICERR_OK
+}
+
+priv fn iyuv_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if lpbi_in == 0u64 { return ICERR_BADPARAM }
+    let bi_in = rd_bih(lpbi_in)
+    if !is_valid_iyuv_bi(bi_in) { return ICERR_BADFORMAT }
+    if lpbi_out != 0u64 {
+        let bi_out = rd_bih(lpbi_out)
+        if !is_valid_rgb_or_packed_bi(bi_out)
+            || bi_out.bi_width != bi_in.bi_width
+            || abs_i32_u32(bi_out.bi_height) != abs_i32_u32(bi_in.bi_height)
+        {
+            return ICERR_BADFORMAT
+        }
+    }
+    ICERR_OK
+}
+
+pub fn iyuv_driver_proc(
+    mut state: DshowVfw2State,
+    dw_driver_id: u64,
+    _hdrvr: u64,
+    msg: u32,
+    lp1: i64,
+    lp2: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let u1 = lp1.cast_unsigned()
+    let u2 = lp2.cast_unsigned()
+    match msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE => 1i64
+        DRV_INSTALL | DRV_REMOVE | DRV_CONFIGURE => DRVCNF_OK
+        DRV_QUERYCONFIGURE | ICM_GETSTATE | ICM_SETSTATE => 0i64
+        DRV_OPEN => {
+            let fcc = FCC_IYUV
+            if u2 != 0u64 {
+                let ft = rd_u32_raw(u2 + 4u64)
+                let fh = rd_u32_raw(u2 + 8u64)
+                if ft != 0u32 && !fourcc_eq_mask_ci(ft, ICTYPE_VIDEO) { return 0i64 }
+                if fh != 0u32 && !is_iyuv_fcc(fh) {
+                    wr_i64_raw(u2 + 24u64, ICERR_BADFORMAT)
+                    return 0i64
+                }
+                if fh != 0u32 { fcc = fh }
+                wr_i64_raw(u2 + 24u64, ICERR_OK)
+            }
+            let id = alloc_codec_id(mut state)
+            state.iyuv_codecs.insert(id, fcc)
+            id.cast_signed()
+        }
+        DRV_CLOSE => {
+            if dw_driver_id != 0u64 { let _ = state.iyuv_codecs.remove(dw_driver_id) }
+            1i64
+        }
+        ICM_GETINFO => {
+            let fcc = state.iyuv_codecs.lookup(dw_driver_id) ?? FCC_IYUV
+            write_icinfo(u1, u2, fcc, 0u32, 0x0001_0000u32, "Intel IYUV", "Intel IYUV codec", "iyuv_32.dll")
+        }
+        ICM_COMPRESS_QUERY => iyuv_compress_query(u1, u2)
+        ICM_COMPRESS_GET_FORMAT => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            if iyuv_compress_query(u1, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
+            if u2 == 0u64 { return SIZEOF_BIH.cast_signed() }
+            let bi_in = rd_bih(u1)
+            if bi_in.bi_height == std.i32.MIN { return ICERR_BADFORMAT }
+            let out_h = if bi_in.bi_height < 0i32 { -bi_in.bi_height } else { bi_in.bi_height }
+            let sz = (bi_in.bi_width.to_u64() * out_h.to_u64() * 3u64) / 2u64
+            wr_bih(u2, BitmapInfoHeader {
+                bi_size: SIZEOF_BIH.to_u32()
+                bi_width: bi_in.bi_width
+                bi_height: out_h
+                bi_planes: 1u16
+                bi_bit_count: 12u16
+                bi_compression: FCC_IYUV
+                bi_size_image: low_u32(sz)
+                bi_x_pels_per_meter: bi_in.bi_x_pels_per_meter
+                bi_y_pels_per_meter: bi_in.bi_y_pels_per_meter
+                bi_clr_used: 0u32
+                bi_clr_important: 0u32
+            })
+            ICERR_OK
+        }
+        ICM_COMPRESS_GET_SIZE => {
+            if u1 == 0u64 { return 0i64 }
+            let bi_in = rd_bih(u1)
+            if bi_in.bi_width <= 0i32 || bi_in.bi_height == 0i32 || bi_in.bi_height == std.i32.MIN { return 0i64 }
+            ((bi_in.bi_width.to_u64() * abs_i32_u32(bi_in.bi_height).to_u64() * 3u64) / 2u64).cast_signed()
+        }
+        ICM_COMPRESS_BEGIN => {
+            if !state.iyuv_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            iyuv_compress_query(u1, u2)
+        }
+        ICM_COMPRESS => {
+            if !state.iyuv_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            if u1 == 0u64 || u2 < SIZEOF_ICCOMPRESS { return ICERR_BADPARAM }
+            let ic = rd_ic_compress(u1)
+            if ic.lpbi_input == 0u64 || ic.lp_input == 0u64 || ic.lpbi_output == 0u64 || ic.lp_output == 0u64 {
+                return ICERR_BADPARAM
+            }
+            if iyuv_compress_query(ic.lpbi_input, ic.lpbi_output) != ICERR_OK { return ICERR_BADFORMAT }
+            let bi_in = rd_bih(ic.lpbi_input)
+            let bi_out = rd_bih(ic.lpbi_output)
+            let w = bi_in.bi_width.to_u64()
+            let h = abs_i32_u32(bi_in.bi_height).to_u64()
+            let res = iyuv_from_input(w, h, bi_in, ic.lp_input, ic.lp_output)
+            if res == ICERR_OK {
+                bi_out.bi_size_image = low_u32((w * h * 3u64) / 2u64)
+                wr_bih(ic.lpbi_output, bi_out)
+                if ic.lpckid != 0u64 { wr_u32_raw(ic.lpckid, FCC_00DC) }
+                if ic.lpdw_flags != 0u64 { wr_u32_raw(ic.lpdw_flags, AVIIF_KEYFRAME) }
+            }
+            res
+        }
+        ICM_COMPRESS_END | ICM_DECOMPRESS_END | ICM_DECOMPRESSEX_END => {
+            if !state.iyuv_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            ICERR_OK
+        }
+        ICM_DECOMPRESS_QUERY => iyuv_decompress_query(u1, u2)
+        ICM_DECOMPRESSEX_QUERY => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            iyuv_decompress_query(rd_u64_raw(u1 + 8u64), rd_u64_raw(u1 + 24u64))
+        }
+        ICM_DECOMPRESS_GET_FORMAT => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            if iyuv_decompress_query(u1, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
+            if u2 == 0u64 { return SIZEOF_BIH.cast_signed() }
+            let bi_in = rd_bih(u1)
+            if bi_in.bi_height == std.i32.MIN { return ICERR_BADFORMAT }
+            let out_h = if bi_in.bi_height < 0i32 { -bi_in.bi_height } else { bi_in.bi_height }
+            let .Some(stride) = dib_row_bytes(bi_in.bi_width, 24u16) else { return ICERR_BADFORMAT }
+            wr_bih(u2, BitmapInfoHeader {
+                bi_size: SIZEOF_BIH.to_u32()
+                bi_width: bi_in.bi_width
+                bi_height: out_h
+                bi_planes: 1u16
+                bi_bit_count: 24u16
+                bi_compression: BI_RGB
+                bi_size_image: low_u32(stride * out_h.to_u64())
+                bi_x_pels_per_meter: bi_in.bi_x_pels_per_meter
+                bi_y_pels_per_meter: bi_in.bi_y_pels_per_meter
+                bi_clr_used: 0u32
+                bi_clr_important: 0u32
+            })
+            ICERR_OK
+        }
+        ICM_DECOMPRESS_BEGIN => {
+            if !state.iyuv_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            iyuv_decompress_query(u1, u2)
+        }
+        ICM_DECOMPRESSEX_BEGIN => {
+            if !state.iyuv_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            iyuv_decompress_query(rd_u64_raw(u1 + 8u64), rd_u64_raw(u1 + 24u64))
+        }
+        ICM_DECOMPRESS | ICM_DECOMPRESSEX => {
+            if !state.iyuv_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            let min_sz = if msg == ICM_DECOMPRESS { SIZEOF_ICDECOMPRESS } else { SIZEOF_ICDECOMPRESSEX }
+            if u1 == 0u64 || u2 < min_sz { return ICERR_BADPARAM }
+            let flags = rd_u32_raw(u1 + 0u64)
+            let p_in = rd_u64_raw(u1 + 8u64)
+            let d_in = rd_u64_raw(u1 + 16u64)
+            let p_out = rd_u64_raw(u1 + 24u64)
+            let d_out = rd_u64_raw(u1 + 32u64)
+            if p_in == 0u64 || p_out == 0u64 { return ICERR_BADPARAM }
+            if (flags & (ICDECOMPRESS_HURRYUP | ICDECOMPRESS_NULLFRAME)) != 0u32 { return ICERR_OK }
+            if d_in == 0u64 || d_out == 0u64 { return ICERR_BADPARAM }
+            if iyuv_decompress_query(p_in, p_out) != ICERR_OK { return ICERR_BADFORMAT }
+            let bi_in = rd_bih(p_in)
+            let bi_out = rd_bih(p_out)
+            iyuv_to_output(bi_in.bi_width.to_u64(), abs_i32_u32(bi_in.bi_height).to_u64(), d_in, bi_out, d_out)
+        }
+        _ => ICERR_UNSUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// msvidc32.dll (Microsoft Video 1 CRAM / MSVC / WHAM decoder)
+// ---------------------------------------------------------------------------
+
+priv fn is_cram_fcc(fcc: u32) -> bool {
+    fourcc_eq_mask_ci(fcc, FCC_CRAM)
+        || fourcc_eq_mask_ci(fcc, FCC_MSVC)
+        || fourcc_eq_mask_ci(fcc, FCC_WHAM)
+}
+
+priv fn rgb555_to_bgr24(c: u16) -> (u8, u8, u8) {
+    let b5 = (c & 0x1Fu16).to_u8()
+    let g5 = ((c >> 5u16) & 0x1Fu16).to_u8()
+    let r5 = ((c >> 10u16) & 0x1Fu16).to_u8()
+    ((b5 << 3u8) | (b5 >> 2u8), (g5 << 3u8) | (g5 >> 2u8), (r5 << 3u8) | (r5 >> 2u8))
+}
+
+priv fn cram_write_8(dst: u64, w: u64, h: u64, stride: u64, top_down: bool, x: u64, y: u64, val: u8) needs { port_guest_mem.GuestMemSys } {
+    if x < w && y < h {
+        let row = if top_down { h - 1u64 - y } else { y }
+        wr_u8_raw(dst + row * stride + x, val)
+    }
+}
+
+priv fn cram_write_16(dst: u64, w: u64, h: u64, stride: u64, out_bpp: u16, top_down: bool, x: u64, y: u64, color: u16) needs { port_guest_mem.GuestMemSys } {
+    if x >= w || y >= h { return }
+    let row = if top_down { h - 1u64 - y } else { y }
+    let rva = dst + row * stride
+    if out_bpp == 16u16 {
+        wr_u16_raw(rva + x * 2u64, color)
+    } else if out_bpp == 24u16 {
+        let (b, g, r) = rgb555_to_bgr24(color)
+        wr_u8_raw(rva + x * 3u64, b)
+        wr_u8_raw(rva + x * 3u64 + 1u64, g)
+        wr_u8_raw(rva + x * 3u64 + 2u64, r)
+    } else if out_bpp == 32u16 {
+        let (b, g, r) = rgb555_to_bgr24(color)
+        wr_u8_raw(rva + x * 4u64, b)
+        wr_u8_raw(rva + x * 4u64 + 1u64, g)
+        wr_u8_raw(rva + x * 4u64 + 2u64, r)
+        wr_u8_raw(rva + x * 4u64 + 3u64, 0xFFu8)
+    }
+}
+
+priv fn decode_cram_8bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, stride: u64, top_down: bool) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let bw = w / 4u64
+    let bh = h / 4u64
+    let total = bw * bh
+    let sp = 0u64
+    let skip = 0u64
+    for by in 0u64..bh {
+        let base_y = by * 4u64
+        for bx in 0u64..bw {
+            if skip > 0u64 {
+                skip -= 1u64
+                total = sat_sub64(total, 1u64)
+                continue
+            }
+            if sp + 2u64 > src_len { return ICERR_OK }
+            let ba = rd_u8_raw(src + sp)
+            let bb = rd_u8_raw(src + sp + 1u64)
+            sp += 2u64
+            if ba == 0u8 && bb == 0u8 && total == 0u64 { return ICERR_OK }
+            let base_x = bx * 4u64
+            if (bb & 0xFCu8) == 0x84u8 {
+                let cnt = ((bb - 0x84u8).to_u64() << 8u64) + ba.to_u64()
+                skip = sat_sub64(cnt, 1u64)
+            } else if bb < 0x80u8 {
+                if sp + 2u64 > src_len { return ICERR_ERROR }
+                let c0 = rd_u8_raw(src + sp)
+                let c1 = rd_u8_raw(src + sp + 1u64)
+                sp += 2u64
+                let flags = (bb.to_u16() << 8u16) | ba.to_u16()
+                for py in 0u64..4u64 {
+                    for px in 0u64..4u64 {
+                        let col = if (flags & 1u16) == 0u16 { c1 } else { c0 }
+                        cram_write_8(dst, w, h, stride, top_down, base_x + px, base_y + py, col)
+                        flags = flags >> 1u16
+                    }
+                }
+            } else if bb >= 0x90u8 {
+                if sp + 8u64 > src_len { return ICERR_ERROR }
+                let colors: [u8; 8] = [0u8; 8]
+                for i in 0u64..8u64 { colors[i] = rd_u8_raw(src + sp + i) }
+                sp += 8u64
+                let flags = (bb.to_u16() << 8u16) | ba.to_u16()
+                for py in 0u64..4u64 {
+                    for px in 0u64..4u64 {
+                        let idx = (((py & 2u64) << 1u64) + (px & 2u64) + ((flags & 1u16).to_u64() ^ 1u64)) & 7u64
+                        cram_write_8(dst, w, h, stride, top_down, base_x + px, base_y + py, colors[idx])
+                        flags = flags >> 1u16
+                    }
+                }
+            } else {
+                for py in 0u64..4u64 {
+                    for px in 0u64..4u64 {
+                        cram_write_8(dst, w, h, stride, top_down, base_x + px, base_y + py, ba)
+                    }
+                }
+            }
+            total = sat_sub64(total, 1u64)
+        }
+    }
+    ICERR_OK
+}
+
+priv fn decode_cram_16bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, stride: u64, out_bpp: u16, top_down: bool) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let bw = w / 4u64
+    let bh = h / 4u64
+    let total = bw * bh
+    let sp = 0u64
+    let skip = 0u64
+    for by in 0u64..bh {
+        let base_y = by * 4u64
+        for bx in 0u64..bw {
+            if skip > 0u64 {
+                skip -= 1u64
+                total = sat_sub64(total, 1u64)
+                continue
+            }
+            if sp + 2u64 > src_len { return ICERR_OK }
+            let ba = rd_u8_raw(src + sp)
+            let bb = rd_u8_raw(src + sp + 1u64)
+            sp += 2u64
+            if ba == 0u8 && bb == 0u8 && total == 0u64 { return ICERR_OK }
+            let base_x = bx * 4u64
+            if (bb & 0xFCu8) == 0x84u8 {
+                let cnt = ((bb - 0x84u8).to_u64() << 8u64) + ba.to_u64()
+                skip = sat_sub64(cnt, 1u64)
+            } else if bb < 0x80u8 {
+                let flags = (bb.to_u16() << 8u16) | ba.to_u16()
+                if sp + 4u64 > src_len { return ICERR_ERROR }
+                let colors: [u16; 8] = [0u16; 8]
+                colors[0] = rd_u16_raw(src + sp)
+                colors[1] = rd_u16_raw(src + sp + 2u64)
+                sp += 4u64
+                if (colors[0] & 0x8000u16) != 0u16 {
+                    if sp + 12u64 > src_len { return ICERR_ERROR }
+                    for i in 2u64..8u64 { colors[i] = rd_u16_raw(src + sp + (i - 2u64) * 2u64) }
+                    sp += 12u64
+                    for py in 0u64..4u64 {
+                        for px in 0u64..4u64 {
+                            let idx = (((py & 2u64) << 1u64) + (px & 2u64) + ((flags & 1u16).to_u64() ^ 1u64)) & 7u64
+                            cram_write_16(dst, w, h, stride, out_bpp, top_down, base_x + px, base_y + py, colors[idx] & 0x7FFFu16)
+                            flags = flags >> 1u16
+                        }
+                    }
+                } else {
+                    for py in 0u64..4u64 {
+                        for px in 0u64..4u64 {
+                            let idx = ((flags & 1u16) ^ 1u16).to_u64()
+                            cram_write_16(dst, w, h, stride, out_bpp, top_down, base_x + px, base_y + py, colors[idx] & 0x7FFFu16)
+                            flags = flags >> 1u16
+                        }
+                    }
+                }
+            } else {
+                let color = ((bb.to_u16() << 8u16) | ba.to_u16()) & 0x7FFFu16
+                for py in 0u64..4u64 {
+                    for px in 0u64..4u64 {
+                        cram_write_16(dst, w, h, stride, out_bpp, top_down, base_x + px, base_y + py, color)
+                    }
+                }
+            }
+            total = sat_sub64(total, 1u64)
+        }
+    }
+    ICERR_OK
+}
+
+priv fn msvidc_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if lpbi_in == 0u64 { return ICERR_BADPARAM }
+    let bi_in = rd_bih(lpbi_in)
+    if bi_in.bi_size.to_u64() < SIZEOF_BIH
+        || !is_cram_fcc(bi_in.bi_compression)
+        || (bi_in.bi_bit_count != 8u16 && bi_in.bi_bit_count != 16u16)
+        || bi_in.bi_width < 4i32
+        || bi_in.bi_height == std.i32.MIN
+        || abs_i32_u32(bi_in.bi_height) < 4u32
+    {
+        return ICERR_BADFORMAT
+    }
+    if lpbi_out != 0u64 {
+        let bi_out = rd_bih(lpbi_out)
+        if bi_out.bi_compression != BI_RGB
+            || bi_out.bi_width != bi_in.bi_width
+            || bi_out.bi_height == std.i32.MIN
+            || abs_i32_u32(bi_out.bi_height) != abs_i32_u32(bi_in.bi_height)
+        {
+            return ICERR_BADFORMAT
+        }
+        if bi_in.bi_bit_count == 8u16 {
+            if bi_out.bi_bit_count != 8u16 { return ICERR_BADFORMAT }
+        } else {
+            let ok = bi_out.bi_bit_count == 16u16 || bi_out.bi_bit_count == 24u16 || bi_out.bi_bit_count == 32u16
+            if !ok { return ICERR_BADFORMAT }
+        }
+    }
+    ICERR_OK
+}
+
+pub fn msvidc_driver_proc(
+    mut state: DshowVfw2State,
+    dw_driver_id: u64,
+    _hdrvr: u64,
+    msg: u32,
+    lp1: i64,
+    lp2: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let u1 = lp1.cast_unsigned()
+    let u2 = lp2.cast_unsigned()
+    match msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE => 1i64
+        DRV_INSTALL | DRV_REMOVE | DRV_CONFIGURE => DRVCNF_OK
+        DRV_QUERYCONFIGURE | ICM_GETSTATE | ICM_SETSTATE => 0i64
+        DRV_OPEN => {
+            let fcc = FCC_MSVC
+            if u2 != 0u64 {
+                let ft = rd_u32_raw(u2 + 4u64)
+                let fh = rd_u32_raw(u2 + 8u64)
+                if ft != 0u32 && !fourcc_eq_mask_ci(ft, ICTYPE_VIDEO) { return 0i64 }
+                if fh != 0u32 && !is_cram_fcc(fh) {
+                    wr_i64_raw(u2 + 24u64, ICERR_BADFORMAT)
+                    return 0i64
+                }
+                if fh != 0u32 { fcc = fh }
+                wr_i64_raw(u2 + 24u64, ICERR_OK)
+            }
+            let id = alloc_codec_id(mut state)
+            state.msvidc_codecs.insert(id, fcc)
+            id.cast_signed()
+        }
+        DRV_CLOSE => {
+            if dw_driver_id != 0u64 { let _ = state.msvidc_codecs.remove(dw_driver_id) }
+            1i64
+        }
+        ICM_GETINFO => {
+            let fcc = state.msvidc_codecs.lookup(dw_driver_id) ?? FCC_MSVC
+            write_icinfo(u1, u2, fcc, 0u32, 0x0001_0000u32, "MS-CRAM", "Microsoft Video 1", "msvidc32.dll")
+        }
+        ICM_COMPRESS_QUERY => ICERR_BADFORMAT
+        ICM_DECOMPRESS_QUERY => msvidc_decompress_query(u1, u2)
+        ICM_DECOMPRESSEX_QUERY => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            msvidc_decompress_query(rd_u64_raw(u1 + 8u64), rd_u64_raw(u1 + 24u64))
+        }
+        ICM_DECOMPRESS_GET_FORMAT => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            if msvidc_decompress_query(u1, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
+            let bi_in = rd_bih(u1)
+            let pal_bytes = if bi_in.bi_bit_count == 8u16 {
+                let cnt = if bi_in.bi_clr_used == 0u32 { 256u64 } else { min_u64(bi_in.bi_clr_used.to_u64(), 256u64) }
+                cnt * 4u64
+            } else { 0u64 }
+            let total = SIZEOF_BIH + pal_bytes
+            if u2 == 0u64 { return total.cast_signed() }
+            let .Some(stride) = dib_row_bytes(bi_in.bi_width, bi_in.bi_bit_count) else { return ICERR_BADFORMAT }
+            wr_bih(u2, BitmapInfoHeader {
+                bi_size: SIZEOF_BIH.to_u32()
+                bi_width: bi_in.bi_width
+                bi_height: bi_in.bi_height
+                bi_planes: 1u16
+                bi_bit_count: bi_in.bi_bit_count
+                bi_compression: BI_RGB
+                bi_size_image: low_u32(stride * abs_i32_u32(bi_in.bi_height).to_u64())
+                bi_x_pels_per_meter: bi_in.bi_x_pels_per_meter
+                bi_y_pels_per_meter: bi_in.bi_y_pels_per_meter
+                bi_clr_used: bi_in.bi_clr_used
+                bi_clr_important: bi_in.bi_clr_important
+            })
+            if pal_bytes > 0u64 { guest_copy(u2 + SIZEOF_BIH, u1 + bi_in.bi_size.to_u64(), pal_bytes) }
+            ICERR_OK
+        }
+        ICM_DECOMPRESS_BEGIN => {
+            if !state.msvidc_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            msvidc_decompress_query(u1, u2)
+        }
+        ICM_DECOMPRESSEX_BEGIN => {
+            if !state.msvidc_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            msvidc_decompress_query(rd_u64_raw(u1 + 8u64), rd_u64_raw(u1 + 24u64))
+        }
+        ICM_DECOMPRESS | ICM_DECOMPRESSEX => {
+            if !state.msvidc_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            let min_sz = if msg == ICM_DECOMPRESS { SIZEOF_ICDECOMPRESS } else { SIZEOF_ICDECOMPRESSEX }
+            if u1 == 0u64 || u2 < min_sz { return ICERR_BADPARAM }
+            let flags = rd_u32_raw(u1 + 0u64)
+            let p_in = rd_u64_raw(u1 + 8u64)
+            let d_in = rd_u64_raw(u1 + 16u64)
+            let p_out = rd_u64_raw(u1 + 24u64)
+            let d_out = rd_u64_raw(u1 + 32u64)
+            if p_in == 0u64 || p_out == 0u64 { return ICERR_BADPARAM }
+            if (flags & (ICDECOMPRESS_HURRYUP | ICDECOMPRESS_NULLFRAME)) != 0u32 { return ICERR_OK }
+            if d_in == 0u64 || d_out == 0u64 { return ICERR_BADPARAM }
+            if msvidc_decompress_query(p_in, p_out) != ICERR_OK { return ICERR_BADFORMAT }
+            let bi_in = rd_bih(p_in)
+            let bi_out = rd_bih(p_out)
+            let w = bi_in.bi_width.to_u64()
+            let h = abs_i32_u32(bi_in.bi_height).to_u64()
+            let .Some(stride) = dib_row_bytes(bi_out.bi_width, bi_out.bi_bit_count) else { return ICERR_BADFORMAT }
+            let top_down = bi_out.bi_height < 0i32
+            let src_len = bi_in.bi_size_image.to_u64()
+            if bi_in.bi_bit_count == 8u16 {
+                decode_cram_8bit(w, h, d_in, src_len, d_out, stride, top_down)
+            } else if bi_in.bi_bit_count == 16u16 {
+                decode_cram_16bit(w, h, d_in, src_len, d_out, stride, bi_out.bi_bit_count, top_down)
+            } else {
+                ICERR_BADFORMAT
+            }
+        }
+        ICM_DECOMPRESS_END | ICM_DECOMPRESSEX_END => {
+            if !state.msvidc_codecs.contains(dw_driver_id) { return ICERR_BADHANDLE }
+            ICERR_OK
+        }
+        _ => ICERR_UNSUPPORTED
+    }
+}

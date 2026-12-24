@@ -1,0 +1,873 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msrle32.rs, ported from Wine 11.23
+// dlls/msrle32/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `msrle32.dll` — Microsoft RLE (`BI_RLE8` / `BI_RLE4`) Video for Windows
+/// codec driver (`DriverProc`), palette remapping, and delta encoding/decoding.
+namespace win32_t3_dshow_vfw_2
+
+@derive(Copy, Default, Eq, Show)
+priv struct RgbQuad {
+    pub b: u8 = 0u8
+    pub g: u8 = 0u8
+    pub r: u8 = 0u8
+    pub reserved: u8 = 0u8
+}
+
+@derive(Default, Eq, Show)
+pub struct MsrleCodec {
+    pub fcc_handler: u32 = FCC_MRLE
+    pub quality: u32 = 8500u32
+    pub compress_active: bool = false
+    pub decompress_active: bool = false
+    pub palette_map: Vec<u8> = []
+    pub prev_pixels: Vec<u8> = []
+    pub prev_width: u64 = 0u64
+    pub prev_height: u64 = 0u64
+    pub prev_frame_num: i32 = -1i32
+}
+
+priv fn msrle_is_supported_mrle(bi: BitmapInfoHeader) -> bool {
+    if bi.bi_size.to_u64() < SIZEOF_BIH || bi.bi_planes != 1u16 { return false }
+    if bi.bi_width <= 0i32 || bi.bi_height == 0i32 || bi.bi_height == std.i32.MIN { return false }
+    if bi.bi_compression == BI_RLE4 { return bi.bi_bit_count == 4u16 && (bi.bi_width % 2i32) == 0i32 }
+    if bi.bi_compression == BI_RLE8 { return bi.bi_bit_count == 8u16 }
+    false
+}
+
+priv fn msrle_is_supported_dib(bi: BitmapInfoHeader) -> bool {
+    if bi.bi_size.to_u64() < SIZEOF_BIH || bi.bi_planes != 1u16 { return false }
+    if bi.bi_compression != BI_RGB && bi.bi_compression != BI_BITFIELDS { return false }
+    let ok_bpp = bi.bi_bit_count == 1u16 || bi.bi_bit_count == 4u16 || bi.bi_bit_count == 8u16
+        || bi.bi_bit_count == 15u16 || bi.bi_bit_count == 16u16
+        || bi.bi_bit_count == 24u16 || bi.bi_bit_count == 32u16
+    if !ok_bpp { return false }
+    if bi.bi_width <= 0i32 || bi.bi_height == 0i32 || bi.bi_height == std.i32.MIN { return false }
+    let abs_h = abs_i32_u32(bi.bi_height).to_u64()
+    let .Some(stride) = dib_row_bytes(bi.bi_width, bi.bi_bit_count) else { return false }
+    let .Some(total) = checked_mul64(stride, abs_h) else { return false }
+    if total >= 0x7FFF_FFFFu64 { return false }
+    if bi.bi_bit_count >= 15u16 && bi.bi_clr_used > 0u32 { return false }
+    true
+}
+
+priv fn msrle_palette_count(bi: BitmapInfoHeader) -> u64 {
+    if bi.bi_bit_count > 8u16 { return 0u64 }
+    let max_e = 1u64 << bi.bi_bit_count.to_u64()
+    if bi.bi_clr_used == 0u32 { max_e } else { min_u64(bi.bi_clr_used.to_u64(), max_e) }
+}
+
+priv fn msrle_read_palette(bi_ptr: u64, bi: BitmapInfoHeader) -> Vec<RgbQuad> needs { port_guest_mem.GuestMemSys } {
+    let count = msrle_palette_count(bi)
+    let out: Vec<RgbQuad> = Vec.with_capacity(count)
+    let base = bi_ptr + bi.bi_size.to_u64()
+    for i in 0u64..count {
+        let p = base + i * 4u64
+        out.push(RgbQuad {
+            b: rd_u8_raw(p + 0u64)
+            g: rd_u8_raw(p + 1u64)
+            r: rd_u8_raw(p + 2u64)
+            reserved: rd_u8_raw(p + 3u64)
+        })
+    }
+    out
+}
+
+priv fn msrle_nearest_palette(pal: [RgbQuad], target: RgbQuad) -> u8 {
+    if pal.is_empty() { return 0u8 }
+    let best_idx = 0u64
+    let best_dist = std.i64.MAX
+    for i in 0u64..pal.len() {
+        let c = pal[i]
+        let dr = c.r.to_i64() - target.r.to_i64()
+        let dg = c.g.to_i64() - target.g.to_i64()
+        let db = c.b.to_i64() - target.b.to_i64()
+        let dist = dr * dr + dg * dg + db * db
+        if dist < best_dist {
+            best_dist = dist
+            best_idx = i
+            if dist == 0i64 { break }
+        }
+    }
+    best_idx.to_u8()
+}
+
+priv fn msrle_max_compressed_size(bi: BitmapInfoHeader) -> u64 {
+    let w = abs_i32_u32(bi.bi_width).to_u64()
+    let h = abs_i32_u32(bi.bi_height).to_u64()
+    let a = w / 255u64
+    let b = w % 255u64
+    let per_line = if bi.bi_bit_count <= 4u16 {
+        let s = a * 130u64 + 2u64
+        if b > 0u64 {
+            let half = (b + 1u64) / 2u64
+            s + 2u64 + half + (half & 1u64)
+        } else { s }
+    } else {
+        let s = a * 258u64 + 2u64
+        if b > 0u64 { s + 2u64 + b + (b & 1u64) } else { s }
+    }
+    let prod = checked_mul64(per_line, h) ?? std.u64.MAX
+    sat_add64(prod, 4u64)
+}
+
+priv fn msrle_unpack_dib(
+    bi: BitmapInfoHeader,
+    src: u64,
+    pmap: [u8],
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let w = bi.bi_width.to_u64()
+    let h = abs_i32_u32(bi.bi_height).to_u64()
+    let .Some(stride) = dib_row_bytes(bi.bi_width, bi.bi_bit_count) else { return .None }
+    let .Some(total) = checked_mul64(w, h) else { return .None }
+    let pixels = vec_zeros(total)
+    for y in 0u64..h {
+        let row_va = src + y * stride
+        let dst_off = y * w
+        if bi.bi_bit_count == 8u16 {
+            for x in 0u64..w {
+                let raw = rd_u8_raw(row_va + x)
+                pixels[dst_off + x] = if raw.to_u64() < pmap.len() { pmap[raw.to_u64()] } else { raw }
+            }
+        } else if bi.bi_bit_count == 4u16 {
+            for x in 0u64..w {
+                let byte = rd_u8_raw(row_va + (x / 2u64))
+                let raw = if (x & 1u64) == 0u64 { (byte >> 4u8) & 0x0Fu8 } else { byte & 0x0Fu8 }
+                let mapped = if raw.to_u64() < pmap.len() { pmap[raw.to_u64()] } else { raw }
+                pixels[dst_off + x] = mapped & 0x0Fu8
+            }
+        } else if bi.bi_bit_count == 1u16 {
+            for x in 0u64..w {
+                let byte = rd_u8_raw(row_va + (x / 8u64))
+                let raw = (byte >> (7u64 - (x & 7u64)).to_u8()) & 1u8
+                pixels[dst_off + x] = if raw.to_u64() < pmap.len() { pmap[raw.to_u64()] } else { raw }
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(move pixels)
+}
+
+priv fn rle_emit_delta(
+    mut out: Vec<u8>,
+    mut fx: u64,
+    mut fy: u64,
+    tx: u64,
+    ty: u64,
+) -> (u64, u64) {
+    if tx < fx {
+        out.push(0u8)
+        out.push(0u8)
+        fx = 0u64
+        fy += 1u64
+    }
+    while fx < tx || fy < ty {
+        let dx = min_u64(tx - fx, 255u64)
+        let dy = min_u64(ty - fy, 255u64)
+        out.push(0u8)
+        out.push(2u8)
+        out.push(dx.to_u8())
+        out.push(dy.to_u8())
+        fx += dx
+        fy += dy
+    }
+    (fx, fy)
+}
+
+priv fn msrle_encode_rle8(
+    pixels: [u8],
+    prev: [u8],
+    has_prev: bool,
+    w: u64,
+    h: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(min_u64(w * h, 65536u64) + 16u64)
+    let cur_x = 0u64
+    let cur_y = 0u64
+    for y in 0u64..h {
+        let roff = y * w
+        let x = 0u64
+        while x < w {
+            if has_prev && pixels[roff + x] == prev[roff + x] {
+                let skip = 1u64
+                while x + skip < w && pixels[roff + x + skip] == prev[roff + x + skip] {
+                    skip += 1u64
+                }
+                if x + skip == w { break }
+                if skip >= 4u64 || cur_y < y {
+                    x += skip
+                    continue
+                }
+            }
+            if cur_y != y || cur_x != x {
+                let (nx, ny) = rle_emit_delta(mut out, mut cur_x, mut cur_y, x, y)
+                cur_x = nx
+                cur_y = ny
+            }
+            let val = pixels[roff + x]
+            let run = 1u64
+            while x + run < w && run < 255u64 && pixels[roff + x + run] == val {
+                run += 1u64
+            }
+            if run >= 2u64 {
+                out.push(run.to_u8())
+                out.push(val)
+                x += run
+                cur_x += run
+            } else {
+                let start = x
+                let lit = 1u64
+                while start + lit < w && lit < 255u64 {
+                    let pos = start + lit
+                    if pos + 2u64 < w
+                        && pixels[roff + pos] == pixels[roff + pos + 1u64]
+                        && pixels[roff + pos] == pixels[roff + pos + 2u64]
+                    {
+                        break
+                    }
+                    if has_prev && pos + 3u64 < w
+                        && pixels[roff + pos] == prev[roff + pos]
+                        && pixels[roff + pos + 1u64] == prev[roff + pos + 1u64]
+                        && pixels[roff + pos + 2u64] == prev[roff + pos + 2u64]
+                        && pixels[roff + pos + 3u64] == prev[roff + pos + 3u64]
+                    {
+                        break
+                    }
+                    lit += 1u64
+                }
+                if lit >= 3u64 {
+                    out.push(0u8)
+                    out.push(lit.to_u8())
+                    for k in 0u64..lit {
+                        out.push(pixels[roff + start + k])
+                    }
+                    if (lit & 1u64) != 0u64 { out.push(0u8) }
+                } else {
+                    for k in 0u64..lit {
+                        out.push(1u8)
+                        out.push(pixels[roff + start + k])
+                    }
+                }
+                x += lit
+                cur_x += lit
+            }
+        }
+        if !has_prev && y + 1u64 < h {
+            out.push(0u8)
+            out.push(0u8)
+            cur_x = 0u64
+            cur_y = y + 1u64
+        }
+    }
+    out.push(0u8)
+    out.push(1u8)
+    out
+}
+
+priv fn msrle_encode_rle4(
+    pixels: [u8],
+    prev: [u8],
+    has_prev: bool,
+    w: u64,
+    h: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(min_u64((w * h) / 2u64, 65536u64) + 16u64)
+    let cur_x = 0u64
+    let cur_y = 0u64
+    for y in 0u64..h {
+        let roff = y * w
+        let x = 0u64
+        while x < w {
+            if has_prev && (pixels[roff + x] & 0x0Fu8) == (prev[roff + x] & 0x0Fu8) {
+                let skip = 1u64
+                while x + skip < w && (pixels[roff + x + skip] & 0x0Fu8) == (prev[roff + x + skip] & 0x0Fu8) {
+                    skip += 1u64
+                }
+                if x + skip == w { break }
+                if skip >= 6u64 || cur_y < y {
+                    x += skip
+                    continue
+                }
+            }
+            if cur_y != y || cur_x != x {
+                let (nx, ny) = rle_emit_delta(mut out, mut cur_x, mut cur_y, x, y)
+                cur_x = nx
+                cur_y = ny
+            }
+            let hi = pixels[roff + x] & 0x0Fu8
+            let lo = if x + 1u64 < w { pixels[roff + x + 1u64] & 0x0Fu8 } else { hi }
+            let run = 1u64
+            while x + run < w && run < 255u64 {
+                let exp = if (run & 1u64) == 0u64 { hi } else { lo }
+                if (pixels[roff + x + run] & 0x0Fu8) != exp { break }
+                run += 1u64
+            }
+            if run >= 3u64 || (run == 2u64 && (x + 2u64 == w || hi == lo)) {
+                out.push(run.to_u8())
+                out.push((hi << 4u8) | lo)
+                x += run
+                cur_x += run
+            } else {
+                let start = x
+                let lit = 1u64
+                while start + lit < w && lit < 255u64 {
+                    let pos = start + lit
+                    if pos + 3u64 < w {
+                        let a = pixels[roff + pos] & 0x0Fu8
+                        let b = pixels[roff + pos + 1u64] & 0x0Fu8
+                        if (pixels[roff + pos + 2u64] & 0x0Fu8) == a
+                            && (pixels[roff + pos + 3u64] & 0x0Fu8) == b
+                        {
+                            break
+                        }
+                    }
+                    if has_prev && pos + 5u64 < w {
+                        let same = for k in 0u64..6u64 {
+                            if (pixels[roff + pos + k] & 0x0Fu8) != (prev[roff + pos + k] & 0x0Fu8) {
+                                break false
+                            }
+                        } else { true }
+                        if same { break }
+                    }
+                    lit += 1u64
+                }
+                if lit >= 3u64 {
+                    out.push(0u8)
+                    out.push(lit.to_u8())
+                    let i = 0u64
+                    let packed = 0u64
+                    while i < lit {
+                        let p0 = pixels[roff + start + i] & 0x0Fu8
+                        let p1 = if i + 1u64 < lit { pixels[roff + start + i + 1u64] & 0x0Fu8 } else { 0u8 }
+                        out.push((p0 << 4u8) | p1)
+                        packed += 1u64
+                        i += 2u64
+                    }
+                    if (packed & 1u64) != 0u64 { out.push(0u8) }
+                } else {
+                    let p0 = pixels[roff + start] & 0x0Fu8
+                    let p1 = if lit == 2u64 { pixels[roff + start + 1u64] & 0x0Fu8 } else { 0u8 }
+                    out.push(lit.to_u8())
+                    out.push((p0 << 4u8) | p1)
+                }
+                x += lit
+                cur_x += lit
+            }
+        }
+        if !has_prev && y + 1u64 < h {
+            out.push(0u8)
+            out.push(0u8)
+            cur_x = 0u64
+            cur_y = y + 1u64
+        }
+    }
+    out.push(0u8)
+    out.push(1u8)
+    out
+}
+
+priv fn msrle_decode_rle8(
+    bi_in: BitmapInfoHeader,
+    src: u64,
+    bi_out: BitmapInfoHeader,
+    dst: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let w = bi_out.bi_width.to_u64()
+    let h = abs_i32_u32(bi_out.bi_height).to_u64()
+    let .Some(stride) = dib_row_bytes(bi_out.bi_width, 8u16) else { return ICERR_BADFORMAT }
+    let max_in = if bi_in.bi_size_image > 0u32 { bi_in.bi_size_image.to_u64() } else { msrle_max_compressed_size(bi_in) }
+    let top_down = bi_out.bi_height < 0i32
+    let pos = 0u64
+    let x = 0u64
+    let y = 0u64
+    while pos + 2u64 <= max_in {
+        let count = rd_u8_raw(src + pos)
+        let second = rd_u8_raw(src + pos + 1u64)
+        pos += 2u64
+        if count > 0u8 {
+            for _ in 0u64..count.to_u64() {
+                if x < w && y < h {
+                    let row = if top_down { h - 1u64 - y } else { y }
+                    wr_u8_raw(dst + row * stride + x, second)
+                }
+                x = sat_add64(x, 1u64)
+            }
+        } else if second == 0u8 {
+            x = 0u64
+            y = sat_add64(y, 1u64)
+        } else if second == 1u8 {
+            break
+        } else if second == 2u8 {
+            if pos + 2u64 > max_in { break }
+            let dx = rd_u8_raw(src + pos).to_u64()
+            let dy = rd_u8_raw(src + pos + 1u64).to_u64()
+            pos += 2u64
+            x = sat_add64(x, dx)
+            y = sat_add64(y, dy)
+        } else {
+            let n = second.to_u64()
+            if pos + n > max_in { return ICERR_ERROR }
+            for i in 0u64..n {
+                if x < w && y < h {
+                    let row = if top_down { h - 1u64 - y } else { y }
+                    wr_u8_raw(dst + row * stride + x, rd_u8_raw(src + pos + i))
+                }
+                x = sat_add64(x, 1u64)
+            }
+            pos += n
+            if (n & 1u64) != 0u64 && pos < max_in { pos += 1u64 }
+        }
+    }
+    ICERR_OK
+}
+
+priv fn msrle_write_nib(
+    dst: u64,
+    w: u64,
+    h: u64,
+    stride: u64,
+    top_down: bool,
+    px: u64,
+    py: u64,
+    nib: u8,
+) needs { port_guest_mem.GuestMemSys } {
+    if px >= w || py >= h { return }
+    let row = if top_down { h - 1u64 - py } else { py }
+    let p = dst + row * stride + (px / 2u64)
+    let cur = rd_u8_raw(p)
+    let upd = if (px & 1u64) == 0u64 {
+        (cur & 0x0Fu8) | ((nib & 0x0Fu8) << 4u8)
+    } else {
+        (cur & 0xF0u8) | (nib & 0x0Fu8)
+    }
+    wr_u8_raw(p, upd)
+}
+
+priv fn msrle_decode_rle4(
+    bi_in: BitmapInfoHeader,
+    src: u64,
+    bi_out: BitmapInfoHeader,
+    dst: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let w = bi_out.bi_width.to_u64()
+    let h = abs_i32_u32(bi_out.bi_height).to_u64()
+    let .Some(stride) = dib_row_bytes(bi_out.bi_width, 4u16) else { return ICERR_BADFORMAT }
+    let max_in = if bi_in.bi_size_image > 0u32 { bi_in.bi_size_image.to_u64() } else { msrle_max_compressed_size(bi_in) }
+    let top_down = bi_out.bi_height < 0i32
+    let pos = 0u64
+    let x = 0u64
+    let y = 0u64
+    while pos + 2u64 <= max_in {
+        let count = rd_u8_raw(src + pos)
+        let second = rd_u8_raw(src + pos + 1u64)
+        pos += 2u64
+        if count > 0u8 {
+            let hi = (second >> 4u8) & 0x0Fu8
+            let lo = second & 0x0Fu8
+            for i in 0u64..count.to_u64() {
+                msrle_write_nib(dst, w, h, stride, top_down, x, y, if (i & 1u64) == 0u64 { hi } else { lo })
+                x = sat_add64(x, 1u64)
+            }
+        } else if second == 0u8 {
+            x = 0u64
+            y = sat_add64(y, 1u64)
+        } else if second == 1u8 {
+            break
+        } else if second == 2u8 {
+            if pos + 2u64 > max_in { break }
+            x = sat_add64(x, rd_u8_raw(src + pos).to_u64())
+            y = sat_add64(y, rd_u8_raw(src + pos + 1u64).to_u64())
+            pos += 2u64
+        } else {
+            let n = second.to_u64()
+            let byte_len = (n + 1u64) / 2u64
+            if pos + byte_len > max_in { return ICERR_ERROR }
+            for i in 0u64..n {
+                let b = rd_u8_raw(src + pos + (i / 2u64))
+                let nib = if (i & 1u64) == 0u64 { (b >> 4u8) & 0x0Fu8 } else { b & 0x0Fu8 }
+                msrle_write_nib(dst, w, h, stride, top_down, x, y, nib)
+                x = sat_add64(x, 1u64)
+            }
+            pos += byte_len
+            if (byte_len & 1u64) != 0u64 && pos < max_in { pos += 1u64 }
+        }
+    }
+    ICERR_OK
+}
+
+priv fn msrle_compress_query(fcc: u32, lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if lpbi_in == 0u64 && lpbi_out == 0u64 { return ICERR_BADPARAM }
+    let has_in = lpbi_in != 0u64
+    let bi_in = BitmapInfoHeader {}
+    if has_in {
+        bi_in = rd_bih(lpbi_in)
+        if !msrle_is_supported_dib(bi_in) { return ICERR_BADFORMAT }
+        if bi_in.bi_bit_count <= 4u16 && (bi_in.bi_width % 2i32) != 0i32 { return ICERR_BADFORMAT }
+        if fourcc_eq_mask_ci(fcc, FCC_RLE4) && bi_in.bi_bit_count > 4u16 { return ICERR_UNSUPPORTED }
+        if bi_in.bi_bit_count > 8u16 { return ICERR_UNSUPPORTED }
+    }
+    if lpbi_out != 0u64 {
+        let bi_out = rd_bih(lpbi_out)
+        if !msrle_is_supported_mrle(bi_out) { return ICERR_BADFORMAT }
+        if has_in {
+            if bi_in.bi_width != bi_out.bi_width
+                || abs_i32_u32(bi_in.bi_height) != abs_i32_u32(bi_out.bi_height)
+                || bi_in.bi_bit_count > bi_out.bi_bit_count
+            {
+                return ICERR_UNSUPPORTED
+            }
+        }
+    }
+    ICERR_OK
+}
+
+priv fn msrle_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if lpbi_in == 0u64 { return ICERR_BADPARAM }
+    let bi_in = rd_bih(lpbi_in)
+    if !msrle_is_supported_mrle(bi_in) { return ICERR_BADFORMAT }
+    if lpbi_out != 0u64 {
+        let bi_out = rd_bih(lpbi_out)
+        if !msrle_is_supported_dib(bi_out) { return ICERR_BADFORMAT }
+        if bi_in.bi_width != bi_out.bi_width
+            || abs_i32_u32(bi_in.bi_height) != abs_i32_u32(bi_out.bi_height)
+            || bi_in.bi_bit_count != bi_out.bi_bit_count
+        {
+            return ICERR_BADFORMAT
+        }
+    }
+    ICERR_OK
+}
+
+priv fn msrle_compress_begin(
+    move codec: MsrleCodec,
+    lpbi_in: u64,
+    lpbi_out: u64,
+) -> (MsrleCodec, i64) needs { port_guest_mem.GuestMemSys } {
+    if lpbi_in == 0u64 || lpbi_out == 0u64 { return (move codec, ICERR_BADPARAM) }
+    if msrle_compress_query(codec.fcc_handler, lpbi_in, lpbi_out) != ICERR_OK {
+        return (move codec, ICERR_BADFORMAT)
+    }
+    if codec.decompress_active { return (move codec, ICERR_ERROR) }
+    let bi_in = rd_bih(lpbi_in)
+    let bi_out = rd_bih(lpbi_out)
+    let pal_in = msrle_read_palette(lpbi_in, bi_in)
+    let pal_out = msrle_read_palette(lpbi_out, bi_out)
+    let pmap: Vec<u8> = []
+    if !pal_in.is_empty() && !pal_out.is_empty() {
+        for i in 0u64..pal_in.len() {
+            pmap.push(msrle_nearest_palette(pal_out.view_of(), pal_in[i]))
+        }
+    }
+    codec.palette_map = move pmap
+    codec.prev_pixels = []
+    codec.prev_width = bi_in.bi_width.to_u64()
+    codec.prev_height = abs_i32_u32(bi_in.bi_height).to_u64()
+    codec.prev_frame_num = -1i32
+    codec.compress_active = true
+    (move codec, ICERR_OK)
+}
+
+pub fn msrle_driver_proc(
+    mut state: DshowVfw2State,
+    dw_driver_id: u64,
+    _hdrvr: u64,
+    msg: u32,
+    lp1: i64,
+    lp2: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let u1 = lp1.cast_unsigned()
+    let u2 = lp2.cast_unsigned()
+    match msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE => 1i64
+        DRV_INSTALL | DRV_REMOVE | DRV_CONFIGURE => DRVCNF_OK
+        DRV_QUERYCONFIGURE => 0i64
+        DRV_OPEN => {
+            let fcc = FCC_MRLE
+            if u2 != 0u64 {
+                let ftype = rd_u32_raw(u2 + 4u64)
+                let fhand = rd_u32_raw(u2 + 8u64)
+                if ftype != 0u32 && !fourcc_eq_mask_ci(ftype, ICTYPE_VIDEO) { return 0i64 }
+                if fhand != 0u32
+                    && !fourcc_eq_mask_ci(fhand, FCC_MRLE)
+                    && !fourcc_eq_mask_ci(fhand, FCC_RLE)
+                    && !fourcc_eq_mask_ci(fhand, FCC_RLE4)
+                    && !fourcc_eq_mask_ci(fhand, FCC_RLE8)
+                    && !fourcc_eq_mask_ci(fhand, FCC_DIB)
+                {
+                    wr_i64_raw(u2 + 24u64, ICERR_BADFORMAT)
+                    return 0i64
+                }
+                if fhand != 0u32 { fcc = fhand }
+                wr_i64_raw(u2 + 24u64, ICERR_OK)
+            }
+            let id = alloc_codec_id(mut state)
+            state.msrle_codecs.insert(id, MsrleCodec { fcc_handler: fcc })
+            id.cast_signed()
+        }
+        DRV_CLOSE => {
+            if dw_driver_id != 0u64 { let _ = state.msrle_codecs.remove(dw_driver_id) }
+            1i64
+        }
+        ICM_GETINFO => write_icinfo(
+            u1, u2, FCC_MRLE,
+            VIDCF_QUALITY | VIDCF_TEMPORAL | VIDCF_CRUNCH | VIDCF_FASTTEMPORALC,
+            0x0001_0000u32, "MS-RLE", "Microsoft RLE", "msrle32.dll",
+        )
+        ICM_GETDEFAULTQUALITY => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            wr_u32_raw(u1, 8500u32)
+            ICERR_OK
+        }
+        ICM_GETDEFAULTKEYFRAMERATE => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            wr_u32_raw(u1, 15u32)
+            ICERR_OK
+        }
+        ICM_GETQUALITY => {
+            let .Some(c) = state.msrle_codecs.get_view(dw_driver_id) else { return ICERR_BADHANDLE }
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            wr_u32_raw(u1, c.quality)
+            ICERR_OK
+        }
+        ICM_SETQUALITY => {
+            let .Some(c) = state.msrle_codecs.remove(dw_driver_id) else { return ICERR_BADHANDLE }
+            let u = move c
+            if u1 == 0u64 {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_BADPARAM
+            }
+            let q = rd_u32_raw(u1)
+            u.quality = if q == 0xFFFF_FFFFu32 { 8500u32 } else { min_u32(q, 10000u32) }
+            state.msrle_codecs.insert(dw_driver_id, move u)
+            ICERR_OK
+        }
+        ICM_GETSTATE | ICM_SETSTATE => 0i64
+        ICM_ABOUT | ICM_CONFIGURE | ICM_DECOMPRESS_SET_PALETTE => ICERR_UNSUPPORTED
+        ICM_COMPRESS_QUERY => {
+            let .Some(c) = state.msrle_codecs.get_view(dw_driver_id) else { return ICERR_BADHANDLE }
+            msrle_compress_query(c.fcc_handler, u1, u2)
+        }
+        ICM_COMPRESS_GET_FORMAT => {
+            let .Some(c) = state.msrle_codecs.get_view(dw_driver_id) else { return ICERR_BADHANDLE }
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            if msrle_compress_query(c.fcc_handler, u1, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
+            let bi_in = rd_bih(u1)
+            let out_bpp = if bi_in.bi_bit_count <= 4u16 { 4u16 } else { 8u16 }
+            let clr = min_u64(msrle_palette_count(bi_in), 1u64 << out_bpp.to_u64())
+            let total = SIZEOF_BIH + clr * 4u64
+            if u2 == 0u64 { return total.cast_signed() }
+            let out = BitmapInfoHeader {
+                bi_size: SIZEOF_BIH.to_u32()
+                bi_width: bi_in.bi_width
+                bi_height: bi_in.bi_height
+                bi_planes: 1u16
+                bi_bit_count: out_bpp
+                bi_compression: if out_bpp == 4u16 { BI_RLE4 } else { BI_RLE8 }
+                bi_size_image: low_u32(msrle_max_compressed_size(bi_in))
+                bi_x_pels_per_meter: bi_in.bi_x_pels_per_meter
+                bi_y_pels_per_meter: bi_in.bi_y_pels_per_meter
+                bi_clr_used: clr.to_u32()
+                bi_clr_important: 0u32
+            }
+            wr_bih(u2, out)
+            if clr > 0u64 { guest_copy(u2 + SIZEOF_BIH, u1 + bi_in.bi_size.to_u64(), clr * 4u64) }
+            ICERR_OK
+        }
+        ICM_COMPRESS_GET_SIZE => {
+            let .Some(c) = state.msrle_codecs.get_view(dw_driver_id) else { return ICERR_BADHANDLE }
+            if msrle_compress_query(c.fcc_handler, u1, u2) != ICERR_OK { return 0i64 }
+            let bi = if u1 != 0u64 { rd_bih(u1) } else { rd_bih(u2) }
+            msrle_max_compressed_size(bi).cast_signed()
+        }
+        ICM_COMPRESS_BEGIN => {
+            let .Some(c) = state.msrle_codecs.remove(dw_driver_id) else { return ICERR_BADHANDLE }
+            let (u, r) = msrle_compress_begin(move c, u1, u2)
+            state.msrle_codecs.insert(dw_driver_id, move u)
+            r
+        }
+        ICM_COMPRESS => {
+            let .Some(c) = state.msrle_codecs.remove(dw_driver_id) else { return ICERR_BADHANDLE }
+            let codec = move c
+            if u1 == 0u64 || u2 < SIZEOF_ICCOMPRESS {
+                state.msrle_codecs.insert(dw_driver_id, move codec)
+                return ICERR_BADPARAM
+            }
+            let ic = rd_ic_compress(u1)
+            if ic.lpbi_output == 0u64 || ic.lp_output == 0u64 || ic.lpbi_input == 0u64 || ic.lp_input == 0u64 {
+                state.msrle_codecs.insert(dw_driver_id, move codec)
+                return ICERR_BADPARAM
+            }
+            if !codec.compress_active {
+                let (c2, r) = msrle_compress_begin(move codec, ic.lpbi_input, ic.lpbi_output)
+                codec = move c2
+                if r != ICERR_OK {
+                    state.msrle_codecs.insert(dw_driver_id, move codec)
+                    return r
+                }
+            } else if msrle_compress_query(codec.fcc_handler, ic.lpbi_input, ic.lpbi_output) != ICERR_OK {
+                state.msrle_codecs.insert(dw_driver_id, move codec)
+                return ICERR_BADFORMAT
+            }
+            let bi_in = rd_bih(ic.lpbi_input)
+            let bi_out = rd_bih(ic.lpbi_output)
+            let w = bi_in.bi_width.to_u64()
+            let h = abs_i32_u32(bi_in.bi_height).to_u64()
+            let .Some(cur) = msrle_unpack_dib(bi_in, ic.lp_input, codec.palette_map.view_of()) else {
+                state.msrle_codecs.insert(dw_driver_id, move codec)
+                return ICERR_MEMORY
+            }
+            let want_key = (ic.dw_flags & ICCOMPRESS_KEYFRAME) != 0u32
+                || codec.prev_pixels.len() != cur.len()
+                || codec.prev_width != w
+                || codec.prev_height != h
+                || ic.l_frame_num == 0i32
+            let prev_buf: Vec<u8> = []
+            let has_prev = false
+            if !want_key {
+                if ic.l_frame_num < codec.prev_frame_num {
+                    if ic.lpbi_prev == 0u64 || ic.lp_prev == 0u64 {
+                        state.msrle_codecs.insert(dw_driver_id, move codec)
+                        return ICERR_GOTOKEYFRAME
+                    }
+                    let bp = rd_bih(ic.lpbi_prev)
+                    if msrle_unpack_dib(bp, ic.lp_prev, codec.palette_map.view_of()) is .Some(pv) {
+                        prev_buf = move pv
+                        has_prev = true
+                    }
+                } else {
+                    prev_buf = codec.prev_pixels.clone()
+                    has_prev = true
+                }
+            }
+            let encoded = if bi_out.bi_bit_count == 4u16 {
+                msrle_encode_rle4(cur.view_of(), prev_buf.view_of(), has_prev, w, h)
+            } else {
+                msrle_encode_rle8(cur.view_of(), prev_buf.view_of(), has_prev, w, h)
+            }
+            guest_write_slice(ic.lp_output, encoded.view_of())
+            bi_out.bi_size_image = low_u32(encoded.len())
+            wr_bih(ic.lpbi_output, bi_out)
+            if ic.lpckid != 0u64 { wr_u32_raw(ic.lpckid, FCC_00DC) }
+            if ic.lpdw_flags != 0u64 { wr_u32_raw(ic.lpdw_flags, if has_prev { 0u32 } else { AVIIF_KEYFRAME }) }
+            codec.prev_pixels = move cur
+            codec.prev_width = w
+            codec.prev_height = h
+            codec.prev_frame_num = ic.l_frame_num
+            state.msrle_codecs.insert(dw_driver_id, move codec)
+            ICERR_OK
+        }
+        ICM_COMPRESS_END => {
+            let .Some(c) = state.msrle_codecs.remove(dw_driver_id) else { return ICERR_BADHANDLE }
+            let u = move c
+            u.compress_active = false
+            u.prev_pixels = []
+            u.palette_map = []
+            state.msrle_codecs.insert(dw_driver_id, move u)
+            ICERR_OK
+        }
+        ICM_DECOMPRESS_QUERY => msrle_decompress_query(u1, u2)
+        ICM_DECOMPRESS_GET_FORMAT => {
+            if u1 == 0u64 { return ICERR_BADPARAM }
+            if msrle_decompress_query(u1, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
+            let bi_in = rd_bih(u1)
+            let clr = msrle_palette_count(bi_in)
+            let total = SIZEOF_BIH + clr * 4u64
+            if u2 == 0u64 { return total.cast_signed() }
+            let .Some(stride) = dib_row_bytes(bi_in.bi_width, bi_in.bi_bit_count) else { return ICERR_BADFORMAT }
+            let out = BitmapInfoHeader {
+                bi_size: SIZEOF_BIH.to_u32()
+                bi_width: bi_in.bi_width
+                bi_height: bi_in.bi_height
+                bi_planes: 1u16
+                bi_bit_count: bi_in.bi_bit_count
+                bi_compression: BI_RGB
+                bi_size_image: low_u32(stride * abs_i32_u32(bi_in.bi_height).to_u64())
+                bi_x_pels_per_meter: bi_in.bi_x_pels_per_meter
+                bi_y_pels_per_meter: bi_in.bi_y_pels_per_meter
+                bi_clr_used: clr.to_u32()
+                bi_clr_important: bi_in.bi_clr_important
+            }
+            wr_bih(u2, out)
+            if clr > 0u64 { guest_copy(u2 + SIZEOF_BIH, u1 + bi_in.bi_size.to_u64(), clr * 4u64) }
+            ICERR_OK
+        }
+        ICM_DECOMPRESS_BEGIN => {
+            let .Some(c) = state.msrle_codecs.remove(dw_driver_id) else { return ICERR_BADHANDLE }
+            let u = move c
+            if u1 == 0u64 || u2 == 0u64 {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_BADPARAM
+            }
+            if msrle_decompress_query(u1, u2) != ICERR_OK {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_BADFORMAT
+            }
+            if u.compress_active {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_ERROR
+            }
+            u.decompress_active = true
+            state.msrle_codecs.insert(dw_driver_id, move u)
+            ICERR_OK
+        }
+        ICM_DECOMPRESS => {
+            let .Some(c) = state.msrle_codecs.remove(dw_driver_id) else { return ICERR_BADHANDLE }
+            let u = move c
+            if u1 == 0u64 || u2 < SIZEOF_ICDECOMPRESS {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_BADPARAM
+            }
+            let ic = rd_ic_decompress(u1)
+            if ic.lpbi_input == 0u64 || ic.lpbi_output == 0u64 {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_BADPARAM
+            }
+            if (ic.dw_flags & (ICDECOMPRESS_HURRYUP | ICDECOMPRESS_NULLFRAME)) != 0u32 {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_OK
+            }
+            if ic.lp_input == 0u64 || ic.lp_output == 0u64 {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_BADPARAM
+            }
+            if msrle_decompress_query(ic.lpbi_input, ic.lpbi_output) != ICERR_OK {
+                state.msrle_codecs.insert(dw_driver_id, move u)
+                return ICERR_BADFORMAT
+            }
+            u.decompress_active = true
+            state.msrle_codecs.insert(dw_driver_id, move u)
+            let bi_in = rd_bih(ic.lpbi_input)
+            let bi_out = rd_bih(ic.lpbi_output)
+            if bi_in.bi_compression == BI_RLE8 {
+                msrle_decode_rle8(bi_in, ic.lp_input, bi_out, ic.lp_output)
+            } else if bi_in.bi_compression == BI_RLE4 {
+                msrle_decode_rle4(bi_in, ic.lp_input, bi_out, ic.lp_output)
+            } else {
+                ICERR_BADFORMAT
+            }
+        }
+        ICM_DECOMPRESS_END => {
+            let .Some(c) = state.msrle_codecs.remove(dw_driver_id) else { return ICERR_BADHANDLE }
+            let u = move c
+            u.decompress_active = false
+            state.msrle_codecs.insert(dw_driver_id, move u)
+            ICERR_OK
+        }
+        ICM_DECOMPRESS_GET_PALETTE => {
+            if u1 == 0u64 || u2 == 0u64 { return ICERR_BADPARAM }
+            if msrle_decompress_query(u1, u2) != ICERR_OK { return ICERR_BADFORMAT }
+            let bi_in = rd_bih(u1)
+            let bi_out = rd_bih(u2)
+            if bi_out.bi_bit_count > 8u16 { return ICERR_ERROR }
+            let clr = min_u64(msrle_palette_count(bi_in), 1u64 << bi_out.bi_bit_count.to_u64())
+            bi_out.bi_clr_used = clr.to_u32()
+            wr_bih(u2, bi_out)
+            if clr > 0u64 { guest_copy(u2 + SIZEOF_BIH, u1 + bi_in.bi_size.to_u64(), clr * 4u64) }
+            ICERR_OK
+        }
+        _ => ICERR_UNSUPPORTED
+    }
+}

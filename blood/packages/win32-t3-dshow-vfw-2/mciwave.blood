@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mciwave.rs, adapted from Wine 11.23
+// dlls/mciwave/, include/mmsystem.h, and include/mmddk.h (LGPL-2.1-or-later).
+// Copyright 1998-2002 Eric Pouech, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `mciwave.dll` MCI Waveform Audio (`waveaudio`) installable driver (`DriverProc`).
+/// Preserves `mcicda.rs` boolean resource IDs (`531`/`532`), packed MCI struct
+/// offsets (reading only `lpstr_element_name` at `+20` in `MCI_OPEN_DRIVER`),
+/// RIFF/WAVE header parsing, and monotonic-clock playback position tracking.
+namespace win32_t3_dshow_vfw_2
+
+priv const MCI_DEVTYPE_WAVEFORM_AUDIO: u32 = MCI_STRING_OFFSET + 10u32
+priv const MCI_WAVE_OFFSET: u32 = 1152u32
+priv const WAVE_FORMAT_PCM_S: u32 = MCI_WAVE_OFFSET
+priv const MCI_FORMAT_BYTES: u32 = 8u32
+priv const MCI_FORMAT_SAMPLES: u32 = 9u32
+priv const MCI_FORMAT_BYTES_S: u32 = MCI_STRING_OFFSET + 29u32
+priv const MCI_FORMAT_SAMPLES_S: u32 = MCI_STRING_OFFSET + 30u32
+priv const MCIWAVE_FALSE_RES: u32 = MCI_STRING_OFFSET + 19u32
+priv const MCIWAVE_TRUE_RES: u32 = MCI_STRING_OFFSET + 20u32
+
+priv const MCI_SYSINFO_QUANTITY: u32 = 0x0000_0100u32
+priv const MCI_SYSINFO_NAME: u32 = 0x0000_0400u32
+
+priv const MCI_WAVE_INPUT: u32 = 0x0040_0000u32
+priv const MCI_WAVE_OUTPUT: u32 = 0x0080_0000u32
+
+priv const MCI_WAVE_SET_FORMATTAG: u32 = 0x0001_0000u32
+priv const MCI_WAVE_SET_CHANNELS: u32 = 0x0002_0000u32
+priv const MCI_WAVE_SET_SAMPLESPERSEC: u32 = 0x0004_0000u32
+priv const MCI_WAVE_SET_AVGBYTESPERSEC: u32 = 0x0008_0000u32
+priv const MCI_WAVE_SET_BLOCKALIGN: u32 = 0x0010_0000u32
+priv const MCI_WAVE_SET_BITSPERSAMPLE: u32 = 0x0020_0000u32
+
+priv const MCI_WAVE_STATUS_FORMATTAG: u32 = 0x0000_4001u32
+priv const MCI_WAVE_STATUS_CHANNELS: u32 = 0x0000_4002u32
+priv const MCI_WAVE_STATUS_SAMPLESPERSEC: u32 = 0x0000_4003u32
+priv const MCI_WAVE_STATUS_AVGBYTESPERSEC: u32 = 0x0000_4004u32
+priv const MCI_WAVE_STATUS_BLOCKALIGN: u32 = 0x0000_4005u32
+priv const MCI_WAVE_STATUS_BITSPERSAMPLE: u32 = 0x0000_4006u32
+priv const MCI_WAVE_STATUS_LEVEL: u32 = 0x0000_4007u32
+
+priv const MCI_WAVE_GETDEVCAPS_INPUTS: u32 = 0x0000_4001u32
+priv const MCI_WAVE_GETDEVCAPS_OUTPUTS: u32 = 0x0000_4002u32
+
+@derive(Copy, Eq, Show)
+pub enum WaveMode {
+    Stopped
+    Playing
+    Paused
+    Recording
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct WavMeta {
+    pub format_tag: u16 = 0u16
+    pub channels: u16 = 0u16
+    pub samples_per_sec: u32 = 0u32
+    pub avg_bytes_per_sec: u32 = 0u32
+    pub block_align: u16 = 0u16
+    pub bits_per_sample: u16 = 0u16
+    pub data_bytes: u64 = 0u64
+}
+
+priv fn parse_riff_wav(bytes: [u8], total_len: u64) -> Option<WavMeta> {
+    if bytes.len() < 12u64
+        || !bytes_eq_4(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+        || !bytes_eq_4(bytes, 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8)
+    {
+        return .None
+    }
+    let eff_len = max_u64(total_len, bytes.len())
+    let off: u64 = 12u64
+    let has_fmt = false
+    let meta = WavMeta {}
+    while off + 8u64 <= bytes.len() {
+        let id = slice_u32_le(bytes, off) ?? 0u32
+        let sz = (slice_u32_le(bytes, off + 4u64) ?? 0u32).to_u64()
+        off += 8u64
+        let end_buf = min_u64(sat_add64(off, sz), bytes.len())
+        if id == make_fourcc(0x66u8, 0x6Du8, 0x74u8, 0x20u8) && end_buf - off >= 16u64 {
+            meta.format_tag = slice_u16_le(bytes, off + 0u64) ?? 0u16
+            meta.channels = slice_u16_le(bytes, off + 2u64) ?? 0u16
+            meta.samples_per_sec = slice_u32_le(bytes, off + 4u64) ?? 0u32
+            meta.avg_bytes_per_sec = slice_u32_le(bytes, off + 8u64) ?? 0u32
+            meta.block_align = slice_u16_le(bytes, off + 12u64) ?? 0u16
+            meta.bits_per_sample = slice_u16_le(bytes, off + 14u64) ?? 0u16
+            has_fmt = true
+        } else if id == make_fourcc(0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+            let end_file = min_u64(sat_add64(off, sz), eff_len)
+            meta.data_bytes = sat_sub64(end_file, off)
+        }
+        off = sat_add64(end_buf, sz & 1u64)
+    }
+    if has_fmt { .Some(meta) } else { .None }
+}
+
+pub struct MciWaveDev {
+    pub file_name: str
+    pub mode: WaveMode
+    pub time_format: u32
+    pub format_tag: u16
+    pub channels: u16
+    pub samples_per_sec: u32
+    pub avg_bytes_per_sec: u32
+    pub block_align: u16
+    pub bits_per_sample: u16
+    pub data_bytes: u64
+    pub pos_bytes: u64
+    pub end_bytes: u64
+    pub play_started_ms: Option<u64>
+}
+
+priv fn new_mciwave_dev() -> MciWaveDev {
+    MciWaveDev {
+        file_name: ""
+        mode: .Stopped
+        time_format: MCI_FORMAT_MILLISECONDS
+        format_tag: 1u16
+        channels: 1u16
+        samples_per_sec: 11_025u32
+        avg_bytes_per_sec: 11_025u32
+        block_align: 1u16
+        bits_per_sample: 8u16
+        data_bytes: 0u64
+        pos_bytes: 0u64
+        end_bytes: 0u64
+        play_started_ms: .None
+    }
+}
+
+priv fn sat_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+priv fn wave_current_pos_bytes(mut dev: MciWaveDev) -> u64 needs { DshowVfw2Host } {
+    if dev.mode == .Playing {
+        if dev.play_started_ms is .Some(t0) {
+            let now = DshowVfw2Host.monotonic_ms()
+            let elapsed = sat_sub64(now, t0)
+            let rate = max_u32(dev.avg_bytes_per_sec, 1u32).to_u64()
+            let adv = sat_mul64(elapsed, rate) / 1000u64
+            let pos = sat_add64(dev.pos_bytes, adv)
+            if pos >= dev.end_bytes {
+                dev.pos_bytes = dev.end_bytes
+                dev.mode = .Stopped
+                dev.play_started_ms = .None
+            } else {
+                return pos
+            }
+        }
+    }
+    dev.pos_bytes
+}
+
+priv fn wave_bytes_to_fmt(dev: MciWaveDev, bytes: u64) -> u32 {
+    let out = match dev.time_format {
+        MCI_FORMAT_BYTES => bytes
+        MCI_FORMAT_SAMPLES => bytes / max_u32(dev.block_align.to_u32(), 1u32).to_u64()
+        _ => sat_mul64(bytes, 1000u64) / max_u32(dev.avg_bytes_per_sec, 1u32).to_u64()
+    }
+    min_u64(out, 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn wave_fmt_to_bytes(dev: MciWaveDev, val: u32) -> u64 {
+    let v = val.to_u64()
+    match dev.time_format {
+        MCI_FORMAT_BYTES => v
+        MCI_FORMAT_SAMPLES => sat_mul64(v, max_u32(dev.block_align.to_u32(), 1u32).to_u64())
+        _ => sat_mul64(v, max_u32(dev.avg_bytes_per_sec, 1u32).to_u64()) / 1000u64
+    }
+}
+
+priv fn wave_write_wide(dst: u64, cap: u32, s: str) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 { return MCIERR_PARAM_OVERFLOW }
+    let _ = write_wide_z(dst, cap.to_u64(), s)
+    0i64
+}
+
+priv fn wave_handle_status(
+    mut state: DshowVfw2State,
+    dw_dev_id: u64,
+    flags: u32,
+    p2: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
+    if (flags & MCI_STATUS_ITEM) == 0u32 { return MCIERR_MISSING_PARAMETER }
+    let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+    let item = rd_u32_raw(p2 + 16u64)
+    let rv: u64 = rd_u64_raw(p2 + 8u64)
+    let ret: i64 = 0i64
+    match item {
+        MCI_STATUS_MODE => {
+            let _ = wave_current_pos_bytes(mut dev)
+            let m = match dev.mode {
+                .Stopped => MCI_MODE_STOP
+                .Playing => MCI_MODE_PLAY
+                .Paused => MCI_MODE_PAUSE
+                .Recording => MCI_MODE_RECORD
+            }
+            rv = make_mci_resource(m, m)
+            ret = MCI_RESOURCE_RETURNED
+        }
+        MCI_STATUS_READY | MCI_STATUS_MEDIA_PRESENT => {
+            rv = make_mci_resource(1u32, MCIWAVE_TRUE_RES)
+            ret = MCI_RESOURCE_RETURNED
+        }
+        MCI_STATUS_NUMBER_OF_TRACKS | MCI_STATUS_CURRENT_TRACK => { rv = 1u64 }
+        MCI_STATUS_LENGTH => { rv = wave_bytes_to_fmt(dev, dev.data_bytes).to_u64() }
+        MCI_STATUS_POSITION => {
+            let b = if (flags & MCI_STATUS_START) != 0u32 { 0u64 } else { wave_current_pos_bytes(mut dev) }
+            rv = wave_bytes_to_fmt(dev, b).to_u64()
+        }
+        MCI_STATUS_TIME_FORMAT => {
+            let rid = match dev.time_format {
+                MCI_FORMAT_BYTES => MCI_FORMAT_BYTES_S
+                MCI_FORMAT_SAMPLES => MCI_FORMAT_SAMPLES_S
+                _ => MCI_FORMAT_MILLISECONDS_S
+            }
+            rv = make_mci_resource(dev.time_format, rid)
+            ret = MCI_RESOURCE_RETURNED
+        }
+        MCI_WAVE_STATUS_FORMATTAG => {
+            if dev.format_tag == 1u16 {
+                rv = make_mci_resource(1u32, WAVE_FORMAT_PCM_S)
+                ret = MCI_RESOURCE_RETURNED
+            } else {
+                rv = dev.format_tag.to_u64()
+            }
+        }
+        MCI_WAVE_STATUS_CHANNELS => { rv = dev.channels.to_u64() }
+        MCI_WAVE_STATUS_SAMPLESPERSEC => { rv = dev.samples_per_sec.to_u64() }
+        MCI_WAVE_STATUS_AVGBYTESPERSEC => { rv = dev.avg_bytes_per_sec.to_u64() }
+        MCI_WAVE_STATUS_BLOCKALIGN => { rv = dev.block_align.to_u64() }
+        MCI_WAVE_STATUS_BITSPERSAMPLE => { rv = dev.bits_per_sample.to_u64() }
+        MCI_WAVE_STATUS_LEVEL => { rv = 0u64 }
+        _ => { ret = MCIERR_UNSUPPORTED_FUNCTION }
+    }
+    wr_u64_raw(p2 + 8u64, rv)
+    state.mciwave_devs.insert(dw_dev_id, move dev)
+    ret
+}
+
+priv fn wave_handle_set(
+    mut state: DshowVfw2State,
+    dw_dev_id: u64,
+    flags: u32,
+    p2: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
+    let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+    if (flags & MCI_SET_TIME_FORMAT) != 0u32 {
+        let tf = rd_u32_raw(p2 + 8u64)
+        if tf != MCI_FORMAT_MILLISECONDS && tf != MCI_FORMAT_SAMPLES && tf != MCI_FORMAT_BYTES {
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            return MCIERR_BAD_TIME_FORMAT
+        }
+        dev.time_format = tf
+    }
+    let recomp_ba = false
+    let recomp_abr = false
+    if (flags & MCI_WAVE_SET_FORMATTAG) != 0u32 {
+        dev.format_tag = low_u16(rd_u32_raw(p2 + 24u64).to_u64())
+    }
+    if (flags & MCI_WAVE_SET_CHANNELS) != 0u32 {
+        let c = low_u16(rd_u32_raw(p2 + 28u64).to_u64())
+        dev.channels = if c == 0u16 { 1u16 } else { c }
+        recomp_ba = true
+        recomp_abr = true
+    }
+    if (flags & MCI_WAVE_SET_SAMPLESPERSEC) != 0u32 {
+        dev.samples_per_sec = max_u32(rd_u32_raw(p2 + 32u64), 1u32)
+        recomp_abr = true
+    }
+    if (flags & MCI_WAVE_SET_BITSPERSAMPLE) != 0u32 {
+        let bps = low_u16(rd_u32_raw(p2 + 44u64).to_u64())
+        dev.bits_per_sample = if bps < 8u16 { 8u16 } else { bps }
+        recomp_ba = true
+        recomp_abr = true
+    }
+    if (flags & MCI_WAVE_SET_BLOCKALIGN) != 0u32 {
+        let ba = low_u16(rd_u32_raw(p2 + 40u64).to_u64())
+        dev.block_align = if ba == 0u16 { 1u16 } else { ba }
+        recomp_abr = true
+    } else if recomp_ba {
+        let p = min_u32(dev.channels.to_u32() * (dev.bits_per_sample / 8u16).to_u32(), 0xFFFFu32)
+        dev.block_align = max_u32(p, 1u32).to_u16()
+    }
+    if (flags & MCI_WAVE_SET_AVGBYTESPERSEC) != 0u32 {
+        dev.avg_bytes_per_sec = max_u32(rd_u32_raw(p2 + 36u64), 1u32)
+    } else if recomp_abr {
+        let p = min_u64(dev.samples_per_sec.to_u64() * dev.block_align.to_u64(), 0xFFFF_FFFFu64).to_u32()
+        dev.avg_bytes_per_sec = max_u32(p, 1u32)
+    }
+    state.mciwave_devs.insert(dw_dev_id, move dev)
+    0i64
+}
+
+pub fn mciwave_driver_proc(
+    mut state: DshowVfw2State,
+    dw_dev_id: u64,
+    _h_driv: u64,
+    w_msg: u32,
+    dw_param1: i64,
+    dw_param2: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    let p2 = dw_param2.cast_unsigned()
+    match w_msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE | DRV_CONFIGURE => { return DRVCNF_OK }
+        DRV_INSTALL | DRV_REMOVE => { return DRVCNF_RESTART }
+        DRV_OPEN => {
+            if p2 != 0u64 {
+                wr_u32_raw(p2 + 12u64, MCI_NO_COMMAND_TABLE)
+                wr_u32_raw(p2 + 16u64, MCI_DEVTYPE_WAVEFORM_AUDIO)
+            }
+            let handle = state.next_mciwave_id
+            state.next_mciwave_id = wrap_add_u64(handle, 1u64)
+            state.mciwave_devs.insert(handle, new_mciwave_dev())
+            return handle.cast_signed()
+        }
+        DRV_CLOSE => {
+            let _ = state.mciwave_devs.remove(dw_dev_id)
+            return DRVCNF_OK
+        }
+        _ => {}
+    }
+    if dw_dev_id == 0xFFFF_FFFFu64 || dw_dev_id == 0u64 { return MCIERR_UNSUPPORTED_FUNCTION }
+    let flags = low_u32(dw_param1.cast_unsigned())
+    match w_msg {
+        MCI_OPEN_DRIVER => {
+            let file_name = ""
+            let meta: Option<WavMeta> = .None
+            if p2 != 0u64 && (flags & MCI_OPEN_ELEMENT) != 0u32 {
+                let elem = rd_u64_raw(p2 + 20u64)
+                if elem != 0u64 {
+                    file_name = read_wide_z_raw(elem, 32768u64)
+                    if DshowVfw2Host.vfs_read_file_head(file_name, 1_048_576u64) is .Some(head) {
+                        meta = parse_riff_wav(head.data.view_of(), head.total_len)
+                    }
+                }
+            }
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            dev.file_name = file_name
+            dev.mode = .Stopped
+            dev.pos_bytes = 0u64
+            dev.play_started_ms = .None
+            if meta is .Some(m) {
+                dev.format_tag = m.format_tag
+                dev.channels = if m.channels == 0u16 { 1u16 } else { m.channels }
+                dev.samples_per_sec = max_u32(m.samples_per_sec, 1u32)
+                dev.avg_bytes_per_sec = max_u32(m.avg_bytes_per_sec, 1u32)
+                dev.block_align = if m.block_align == 0u16 { 1u16 } else { m.block_align }
+                dev.bits_per_sample = if m.bits_per_sample < 8u16 { 8u16 } else { m.bits_per_sample }
+                dev.data_bytes = m.data_bytes
+                dev.end_bytes = m.data_bytes
+            }
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            0i64
+        }
+        MCI_CLOSE_DRIVER => {
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            dev.mode = .Stopped
+            dev.play_started_ms = .None
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            0i64
+        }
+        MCI_CUE | MCI_SAVE => 0i64
+        MCI_GETDEVCAPS => {
+            if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
+            if (flags & MCI_GETDEVCAPS_ITEM) == 0u32 { return MCIERR_MISSING_PARAMETER }
+            let item = rd_u32_raw(p2 + 12u64)
+            let rv = rd_u32_raw(p2 + 8u64)
+            let ret: i64 = MCI_RESOURCE_RETURNED
+            match item {
+                MCI_GETDEVCAPS_HAS_VIDEO | MCI_GETDEVCAPS_CAN_EJECT => {
+                    rv = make_mci_resource(0u32, MCIWAVE_FALSE_RES).to_u32()
+                }
+                MCI_GETDEVCAPS_CAN_RECORD | MCI_GETDEVCAPS_HAS_AUDIO | MCI_GETDEVCAPS_USES_FILES
+                | MCI_GETDEVCAPS_COMPOUND_DEVICE | MCI_GETDEVCAPS_CAN_PLAY | MCI_GETDEVCAPS_CAN_SAVE => {
+                    rv = make_mci_resource(1u32, MCIWAVE_TRUE_RES).to_u32()
+                }
+                MCI_GETDEVCAPS_DEVICE_TYPE => {
+                    rv = make_mci_resource(MCI_DEVTYPE_WAVEFORM_AUDIO, MCI_DEVTYPE_WAVEFORM_AUDIO).to_u32()
+                }
+                MCI_WAVE_GETDEVCAPS_INPUTS | MCI_WAVE_GETDEVCAPS_OUTPUTS => {
+                    rv = 1u32
+                    ret = 0i64
+                }
+                _ => { ret = MCIERR_UNRECOGNIZED_KEYWORD }
+            }
+            wr_u32_raw(p2 + 8u64, rv)
+            ret
+        }
+        MCI_INFO => {
+            if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
+            let rp = rd_u64_raw(p2 + 8u64)
+            let rs = rd_u32_raw(p2 + 16u64)
+            if (flags & MCI_INFO_PRODUCT) != 0u32 {
+                wave_write_wide(rp, rs, "Waveform Audio")
+            } else if (flags & MCI_INFO_FILE) != 0u32 {
+                let fname = match state.mciwave_devs.get_view(dw_dev_id) {
+                    .Some(d) => d.file_name.clone()
+                    .None => ""
+                }
+                wave_write_wide(rp, rs, fname)
+            } else if (flags & MCI_WAVE_INPUT) != 0u32 {
+                wave_write_wide(rp, rs, "CoreAudio Wave In")
+            } else if (flags & MCI_WAVE_OUTPUT) != 0u32 {
+                wave_write_wide(rp, rs, "CoreAudio Wave Out")
+            } else {
+                MCIERR_UNRECOGNIZED_KEYWORD
+            }
+        }
+        MCI_STATUS => wave_handle_status(mut state, dw_dev_id, flags, p2)
+        MCI_SET => wave_handle_set(mut state, dw_dev_id, flags, p2)
+        MCI_PLAY => {
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            let start = wave_current_pos_bytes(mut dev)
+            let end = dev.data_bytes
+            if (flags & (MCI_FROM | MCI_TO)) != 0u32 {
+                if p2 == 0u64 {
+                    state.mciwave_devs.insert(dw_dev_id, move dev)
+                    return MCIERR_NULL_PARAMETER_BLOCK
+                }
+                if (flags & MCI_FROM) != 0u32 { start = wave_fmt_to_bytes(dev, rd_u32_raw(p2 + 8u64)) }
+                if (flags & MCI_TO) != 0u32 { end = wave_fmt_to_bytes(dev, rd_u32_raw(p2 + 12u64)) }
+            }
+            let r: i64 = if end < start {
+                MCIERR_OUTOFRANGE
+            } else {
+                dev.pos_bytes = start
+                dev.end_bytes = end
+                dev.mode = .Playing
+                dev.play_started_ms = .Some(DshowVfw2Host.monotonic_ms())
+                0i64
+            }
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            r
+        }
+        MCI_RECORD => {
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            dev.mode = .Recording
+            dev.play_started_ms = .None
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            0i64
+        }
+        MCI_STOP => {
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            dev.pos_bytes = wave_current_pos_bytes(mut dev)
+            dev.mode = .Stopped
+            dev.play_started_ms = .None
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            0i64
+        }
+        MCI_PAUSE => {
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            dev.pos_bytes = wave_current_pos_bytes(mut dev)
+            if dev.mode == .Playing {
+                dev.mode = .Paused
+                dev.play_started_ms = .None
+            }
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            0i64
+        }
+        MCI_RESUME => {
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            if dev.mode == .Paused {
+                dev.mode = .Playing
+                dev.play_started_ms = .Some(DshowVfw2Host.monotonic_ms())
+            }
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            0i64
+        }
+        MCI_SEEK => {
+            let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
+            if (flags & MCI_SEEK_TO_START) != 0u32 {
+                dev.pos_bytes = 0u64
+            } else if (flags & MCI_SEEK_TO_END) != 0u32 {
+                dev.pos_bytes = dev.data_bytes
+            } else if (flags & MCI_TO) != 0u32 {
+                if p2 == 0u64 {
+                    state.mciwave_devs.insert(dw_dev_id, move dev)
+                    return MCIERR_NULL_PARAMETER_BLOCK
+                }
+                dev.pos_bytes = wave_fmt_to_bytes(dev, rd_u32_raw(p2 + 8u64))
+            }
+            dev.mode = .Stopped
+            dev.play_started_ms = .None
+            state.mciwave_devs.insert(dw_dev_id, move dev)
+            0i64
+        }
+        MCI_SYSINFO => {
+            if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
+            let rp = rd_u64_raw(p2 + 8u64)
+            let rs = rd_u32_raw(p2 + 16u64)
+            if (flags & MCI_SYSINFO_QUANTITY) != 0u32 {
+                if rp != 0u64 && rs >= 4u32 {
+                    wr_u32_raw(rp, 1u32)
+                    MCI_INTEGER_RETURNED
+                } else {
+                    MCIERR_PARAM_OVERFLOW
+                }
+            } else if (flags & MCI_SYSINFO_NAME) != 0u32 {
+                wave_write_wide(rp, rs, "waveaudio")
+            } else {
+                MCIERR_MISSING_PARAMETER
+            }
+        }
+        _ => MCIERR_UNRECOGNIZED_COMMAND
+    }
+}

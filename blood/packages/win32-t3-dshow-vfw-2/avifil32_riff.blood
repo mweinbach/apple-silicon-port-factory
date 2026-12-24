@@ -1,0 +1,1463 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/avifil32.rs and
+// crates/win32-rt/src/misc/avifil32/{metadata,palette,wave,reader}.rs, adapted
+// from Wine 12.0-rc2 dlls/avifil32/{api,avifile,extrachunk,wavfile}.c
+// (LGPL-2.1-or-later).
+// Copyright 1999 Marcus Meissner, 2002-2003 Michael Günnewig,
+// 2010 Alexandre Julliard, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// RIFF `AVI ` and `WAVE` parsing/serialization, optional metadata chunks,
+/// interleaved record layout, palette-change (`xxpc`) indexing, and deferred
+/// `OF_PARSE` header loading for `avifil32.dll`.
+namespace win32_t3_dshow_vfw_2
+
+priv const AVI_FILTER_STR: str = "All multimedia files\0*.avi;*.wav\0Microsoft AVI Files\0*.avi\0Microsoft Wave File\0*.wav\0All files (*.*)\0*.*\0\0"
+
+@derive(Copy, Default, Eq, Show)
+priv struct RiffChild {
+    pub id: [u8; 4] = [0u8; 4]
+    pub start: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+priv fn riff_parse_children(body: [u8], base_off: u64, body_len: u64) -> Result<Vec<RiffChild>, i32> {
+    let out: Vec<RiffChild> = []
+    let cursor: u64 = 0u64
+    while cursor < body_len {
+        if body_len - cursor < 8u64 { return .Err(AVIERR_BADFORMAT) }
+        let pos = base_off + cursor
+        let sz = (slice_u32_le(body, pos + 4u64) ?? 0u32).to_u64()
+        let start = cursor + 8u64
+        let next = start + sz + (sz & 1u64)
+        if next > body_len { return .Err(AVIERR_BADFORMAT) }
+        let id: [u8; 4] = [body[pos], body[pos + 1u64], body[pos + 2u64], body[pos + 3u64]]
+        if id_eq_4(id, 0x4Cu8, 0x49u8, 0x53u8, 0x54u8) && sz < 4u64 { return .Err(AVIERR_BADFORMAT) }
+        out.push(RiffChild { id, start: base_off + start, len: sz })
+        cursor = next
+    }
+    .Ok(move out)
+}
+
+priv fn is_junk_id(id: [u8; 4]) -> bool {
+    id_eq_4(id, 0x4Au8, 0x55u8, 0x4Eu8, 0x4Bu8) || id_eq_4(id, 0x70u8, 0x61u8, 0x64u8, 0x64u8)
+}
+
+priv fn is_list_id(id: [u8; 4]) -> bool {
+    id_eq_4(id, 0x4Cu8, 0x49u8, 0x53u8, 0x54u8)
+}
+
+priv fn meta_has_offsets(id: [u8; 4], body: [u8], start: u64, len: u64) -> bool {
+    if id_eq_4(id, 0x69u8, 0x6Eu8, 0x64u8, 0x78u8) || id_eq_4(id, 0x64u8, 0x6Du8, 0x6Cu8, 0x68u8) {
+        return true
+    }
+    if id[0] == 0x69u8 && id[1] == 0x78u8 && is_ascii_digit(id[2]) && is_ascii_digit(id[3]) {
+        return true
+    }
+    is_list_id(id) && len >= 4u64 && bytes_eq_4(body, start, 0x6Fu8, 0x64u8, 0x6Du8, 0x6Cu8)
+}
+
+priv fn meta_collect_extra(mut into: Vec<AviExtra>, id: [u8; 4], body: [u8], start: u64, len: u64) {
+    if !is_junk_id(id) {
+        let p: Vec<u8> = Vec.with_capacity(len)
+        vec_extend_range(mut p, body, start, start + len)
+        into.push(AviExtra { id, payload: move p })
+    }
+}
+
+priv fn riff_push_chunk(mut dst: Vec<u8>, id: [u8; 4], payload: [u8]) {
+    for i in 0u64..4u64 { dst.push(id[i]) }
+    vec_push_u32_le(mut dst, low_u32(payload.len()))
+    vec_extend(mut dst, payload)
+    if (payload.len() & 1u64) == 1u64 { dst.push(0u8) }
+}
+
+priv fn riff_push_list(mut dst: Vec<u8>, list_type: [u8; 4], body: [u8]) {
+    dst.push(0x4Cu8)
+    dst.push(0x49u8)
+    dst.push(0x53u8)
+    dst.push(0x54u8)
+    vec_push_u32_le(mut dst, low_u32(4u64 + body.len()))
+    for i in 0u64..4u64 { dst.push(list_type[i]) }
+    vec_extend(mut dst, body)
+    if (body.len() & 1u64) == 1u64 { dst.push(0u8) }
+}
+
+priv fn meta_bytes_per_second(streams: Vec<AviStreamData>) -> u32 {
+    let total: u32 = 0u32
+    for i in 0u64..streams.len() {
+        let s = streams.get_view(i)
+        if s is .Some(st) {
+            if st.dw_scale == 0u32 { continue }
+            let sz = if st.dw_sample_size == 0u32 { st.dw_suggested_buffer_size } else { st.dw_sample_size }
+            let rate = (sz.to_u64() * st.dw_rate.to_u64() + (st.dw_scale / 2u32).to_u64()) / st.dw_scale.to_u64()
+            total = sat_add32(total, min_u64(rate, 0xFFFF_FFFFu64).to_u32())
+        }
+    }
+    total
+}
+
+priv fn meta_dimensions(streams: Vec<AviStreamData>) -> (u32, u32) {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    for i in 0u64..streams.len() {
+        if streams.get_view(i) is .Some(s) {
+            if s.fcc_type != FCC_VIDS { continue }
+            let rw = if s.rc_frame[2] > s.rc_frame[0] { (s.rc_frame[2].to_i64() - s.rc_frame[0].to_i64()).to_u32() } else { 0u32 }
+            let rh = if s.rc_frame[3] > s.rc_frame[1] { (s.rc_frame[3].to_i64() - s.rc_frame[1].to_i64()).to_u32() } else { 0u32 }
+            w = max_u32(max_u32(w, s.width), rw)
+            h = max_u32(max_u32(h, s.height), rh)
+        }
+    }
+    (w, h)
+}
+
+priv fn layout_end_record(mut layout: AviLayout, end: u64) {
+    if layout.next_record < end {
+        layout.records.push(AviChunkRange { start: layout.next_record, end })
+    }
+    layout.next_record = end
+    layout.recording = true
+}
+
+priv fn layout_ranges(layout: AviLayout, end: u64) -> Vec<AviChunkRange> {
+    let out: Vec<AviChunkRange> = Vec.with_capacity(layout.records.len() + 1u64)
+    for i in 0u64..layout.records.len() { out.push(layout.records[i]) }
+    if layout.recording && layout.next_record < end {
+        out.push(AviChunkRange { start: layout.next_record, end })
+    }
+    out
+}
+
+priv fn meta_record_size(chunks: Vec<AviChunk>, r: AviChunkRange) -> u32 {
+    let bytes: u32 = 12u32
+    for i in r.start..r.end {
+        let n = low_u32(chunks[i].len)
+        bytes = sat_add32(sat_add32(sat_add32(bytes, 8u32), n), n & 1u32)
+    }
+    bytes
+}
+
+priv fn meta_filter(out: u64, count: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if out == 0u64 { return AVIERR_BADPARAM }
+    if count < 2i32 { return AVIERR_BADSIZE }
+    let flen = AVI_FILTER_STR.len()
+    let short = count.to_u64() < flen
+    let width = if wide { 2u64 } else { 1u64 }
+    let size = width * if short { 2u64 } else { flen }
+    if !writable_output(out, size) { return AVIERR_BADPARAM }
+    if short {
+        guest_zero(out, size)
+        return AVIERR_BUFFERTOOSMALL
+    }
+    if wide {
+        for i in 0u64..flen { wr_u16_raw(out + i * 2u64, AVI_FILTER_STR.byte(i).to_u16()) }
+    } else {
+        for i in 0u64..flen { wr_u8_raw(out + i, AVI_FILTER_STR.byte(i)) }
+    }
+    AVIERR_OK
+}
+
+priv fn meta_read_from(
+    a: Vec<AviExtra>,
+    b: Vec<AviExtra>,
+    kind: u32,
+    data: u64,
+    len_va: u64,
+    is_stream: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if !writable_output(len_va, 4u64) { return AVIERR_BADPARAM }
+    let id = fourcc_bytes(kind)
+    let is_handler = is_stream && id_eq_4(id, 0x73u8, 0x74u8, 0x72u8, 0x64u8)
+    let found: Option<Vec<u8>> = .None
+    for i in 0u64..a.len() {
+        if a[i].id[0] == id[0] && a[i].id[1] == id[1] && a[i].id[2] == id[2] && a[i].id[3] == id[3] {
+            found = .Some(clone_u8_vec(a[i].payload.view_of()))
+            break
+        }
+    }
+    if found.is_none() {
+        for i in 0u64..b.len() {
+            if b[i].id[0] == id[0] && b[i].id[1] == id[1] && b[i].id[2] == id[2] && b[i].id[3] == id[3] {
+                found = .Some(clone_u8_vec(b[i].payload.view_of()))
+                break
+            }
+        }
+    }
+    let .Some(payload) = found else {
+        if !is_handler { wr_i32_raw(len_va, 0i32) }
+        return AVIERR_NODATA
+    }
+    if payload.len() > 0x7FFF_FFFFu64 { return AVIERR_BADSIZE }
+    let needed = payload.len().to_i32()
+    if is_handler && needed == 0i32 { return AVIERR_NODATA }
+    let cap = if data == 0u64 { 0i32 } else { rd_i32_raw(len_va) }
+    if cap > 0i32 {
+        let copy = min_i32(cap, needed).to_u64()
+        if !writable_output(data, copy) { return AVIERR_BADPARAM }
+        guest_write_slice(data, payload.slice(0u64, copy).view_of())
+        if is_handler {
+            return if cap < needed { AVIERR_BUFFERTOOSMALL } else { AVIERR_OK }
+        }
+    }
+    wr_i32_raw(len_va, needed)
+    AVIERR_OK
+}
+
+priv fn meta_write(
+    mut fs: AviFileState,
+    stream_opt: Option<u64>,
+    kind: u32,
+    data: u64,
+    len: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+    if data == 0u64 { return AVIERR_BADPARAM }
+    if len < 0i32 || (stream_opt.is_some() && len == 0i32) { return AVIERR_BADSIZE }
+    if fs_is_editable(fs) || fs_is_collection(fs) { return AVIERR_UNSUPPORTED }
+    if !fs_can_write(fs) { return AVIERR_READONLY }
+    let id = fourcc_bytes(kind)
+    if id_eq_4(id, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+        || id_eq_4(id, 0x69u8, 0x64u8, 0x78u8, 0x31u8)
+        || id_eq_4(id, 0x69u8, 0x6Eu8, 0x64u8, 0x78u8)
+        || is_junk_id(id)
+    {
+        return AVIERR_UNSUPPORTED
+    }
+    let is_wave = fs_is_wave(fs)
+    if is_wave {
+        if id_eq_4(id, 0x66u8, 0x6Du8, 0x74u8, 0x20u8)
+            || id_eq_4(id, 0x64u8, 0x61u8, 0x74u8, 0x61u8)
+            || id_eq_4(id, 0x66u8, 0x61u8, 0x63u8, 0x74u8)
+        {
+            return AVIERR_UNSUPPORTED
+        }
+        if fs.streams.is_empty() || fs.streams[0].format.is_empty() { return AVIERR_NODATA }
+    } else if stream_opt is .Some(idx) {
+        if idx >= fs.streams.len() { return AVIERR_BADHANDLE }
+        if id_eq_4(id, 0x73u8, 0x74u8, 0x72u8, 0x66u8)
+            || id_eq_4(id, 0x73u8, 0x74u8, 0x72u8, 0x68u8)
+            || id_eq_4(id, 0x73u8, 0x74u8, 0x72u8, 0x6Eu8)
+        {
+            return AVIERR_UNSUPPORTED
+        }
+        if id_eq_4(id, 0x73u8, 0x74u8, 0x72u8, 0x64u8) && stream_has_strd(fs.streams[idx]) {
+            return AVIERR_UNSUPPORTED
+        }
+    }
+    let payload = match copy_avi_input(data, len.to_u64()) {
+        .Ok(p) => move p
+        .Err(hr) => { return hr }
+    }
+    if meta_has_offsets(id, payload.view_of(), 0u64, payload.len())
+        || (is_list_id(id) && (payload.len() < 4u64
+            || bytes_eq_4(payload.view_of(), 0u64, 0x68u8, 0x64u8, 0x72u8, 0x6Cu8)
+            || bytes_eq_4(payload.view_of(), 0u64, 0x6Du8, 0x6Fu8, 0x76u8, 0x69u8)
+            || bytes_eq_4(payload.view_of(), 0u64, 0x77u8, 0x61u8, 0x76u8, 0x6Cu8)))
+    {
+        return AVIERR_UNSUPPORTED
+    }
+    let item = AviExtra { id, payload: move payload }
+    if is_wave || stream_opt.is_none() {
+        fs.layout.top.push(move item)
+    } else if stream_opt is .Some(idx) {
+        fs.streams[idx].extra.push(move item)
+    }
+    fs.dirty = true
+    AVIERR_OK
+}
+
+priv fn stream_has_strd(s: AviStreamData) -> bool {
+    for i in 0u64..s.extra.len() {
+        if id_eq_4(s.extra[i].id, 0x73u8, 0x74u8, 0x72u8, 0x64u8) { return true }
+    }
+    false
+}
+
+priv fn stream_index_partition(index: Vec<AviIndexEntry>, byte: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = index.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if index[mid].byte_offset <= byte { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn stream_begin_streaming(mut s: AviStreamData, start: i32, end: i32) {
+    let ds = s.dw_start.to_i64()
+    let first = if start.to_i64() > ds { (start.to_i64() - ds).cast_unsigned() } else { 0u64 }
+    let last = if end < 0i32 { std.u64.MAX } else if end.to_i64() > ds { (end.to_i64() - ds).cast_unsigned() } else { 0u64 }
+    let byte = sat_mul64(first, s.dw_sample_size.to_u64())
+    let p = stream_index_partition(s.index, byte)
+    s.streaming = .Some(AviStreaming { start: first, end: last, slot: sat_sub64(p, 1u64) })
+}
+
+priv fn stream_chunk_slot(mut s: AviStreamData, sample: u64) -> Option<u64> {
+    if s.dw_sample_size == 0u32 { return .Some(sample) }
+    let .Some(byte) = checked_mul64(sample, s.dw_sample_size.to_u64()) else { return .None }
+    if s.streaming is .Some(hint) {
+        if sample >= hint.start && sample < hint.end {
+            for d in 0u64..2u64 {
+                let sl = hint.slot + d
+                if sl < s.index.len() && s.index[sl].byte_offset <= byte {
+                    let ok_next = sl + 1u64 >= s.index.len() || s.index[sl + 1u64].byte_offset > byte
+                    if ok_next {
+                        s.streaming = .Some(AviStreaming { start: hint.start, end: hint.end, slot: sl })
+                        return .Some(sl)
+                    }
+                }
+            }
+        }
+    }
+    let p = stream_index_partition(s.index, byte)
+    if p == 0u64 { return .None }
+    let sl = p - 1u64
+    if s.streaming is .Some(hint) {
+        if sample >= hint.start && sample < hint.end {
+            s.streaming = .Some(AviStreaming { start: hint.start, end: hint.end, slot: sl })
+        }
+    }
+    .Some(sl)
+}
+
+priv fn meta_refresh_offsets(bytes: [u8], mut chunks: Vec<AviChunk>) {
+    if bytes.len() <= 12u64 { return }
+    let .Ok(kids) = riff_parse_children(bytes, 12u64, bytes.len() - 12u64) else { return }
+    let movie: Option<u64> = .None
+    for i in 0u64..kids.len() {
+        let c = kids[i]
+        if id_eq_4(c.id, 0x64u8, 0x61u8, 0x74u8, 0x61u8) && movie.is_none() {
+            if !chunks.is_empty() { chunks[0].payload_offset = .Some(c.start) }
+            return
+        } else if is_list_id(c.id) && c.len >= 4u64 && bytes_eq_4(bytes, c.start, 0x6Du8, 0x6Fu8, 0x76u8, 0x69u8) {
+            movie = .Some(c.start)
+        } else if id_eq_4(c.id, 0x69u8, 0x64u8, 0x78u8, 0x31u8) {
+            let .Some(mv) = movie else { return }
+            let ci: u64 = 0u64
+            let eo: u64 = 0u64
+            while eo + 16u64 <= c.len && ci < chunks.len() {
+                if !bytes_eq_4(bytes, c.start + eo, 0x72u8, 0x65u8, 0x63u8, 0x20u8) {
+                    let off = (slice_u32_le(bytes, c.start + eo + 8u64) ?? 0u32).to_u64()
+                    chunks[ci].payload_offset = .Some(mv + off + 8u64)
+                    ci += 1u64
+                }
+                eo += 16u64
+            }
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Palette changes (`xxpc`)
+// ---------------------------------------------------------------------------
+
+priv fn pal_colors(format: [u8]) -> Option<u64> {
+    let kind = slice_u32_le(format, 16u64) ?? 0xFFFF_FFFFu32
+    let bsz = slice_u32_le(format, 0u64) ?? 0u32
+    let planes = slice_u16_le(format, 12u64) ?? 0u16
+    let bpp = slice_u16_le(format, 14u64) ?? 0u16
+    let used = slice_u32_le(format, 32u64) ?? 0u32
+    if bsz != 40u32 || planes != 1u16 || (kind != 0u32 && !rle_accepts(kind, bpp)) { return .None }
+    let .Some(n) = frame_indexed_colors(bpp, used) else { return .None }
+    if format.len() == 40u64 + n * 4u64 { .Some(n) } else { .None }
+}
+
+priv fn pal_compatible(a: [u8], b: [u8]) -> bool {
+    if pal_colors(a).is_none() || a.len() != b.len() { return false }
+    for i in 0u64..40u64 { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn pal_span(data: [u8]) -> Option<(u64, u64)> {
+    if data.len() < 4u64 { return .None }
+    let first = data[0].to_u64()
+    let count = if data[1] == 0u8 { 256u64 } else { data[1].to_u64() }
+    if first + count <= 256u64 && data.len() == 4u64 + count * 4u64 && data[2] == 0u8 && data[3] == 0u8 {
+        .Some((first, first + count))
+    } else { .None }
+}
+
+priv fn pal_index(mut s: AviStreamData, slot: u64, payload: [u8]) -> Result<(), i32> {
+    if s.fcc_type != FCC_VIDS || s.dw_sample_size != 0u32 { return .Err(AVIERR_UNSUPPORTED) }
+    let .Some(count) = pal_colors(s.format.view_of()) else { return .Err(AVIERR_UNSUPPORTED) }
+    let .Some((_, end)) = pal_span(payload) else { return .Err(AVIERR_BADFORMAT) }
+    if end > count { return .Err(AVIERR_BADFORMAT) }
+    if s.index.len() > 0xFFFF_FFFFu64 { return .Err(AVIERR_BADSIZE) }
+    s.changes.push(PaletteChange { sample: s.index.len().to_u32(), slot })
+    s.dw_flags = s.dw_flags | AVISTREAMINFO_FORMATCHANGES
+    .Ok(())
+}
+
+priv fn pal_apply(mut format: Vec<u8>, payload: [u8]) -> Result<(), i32> {
+    let .Some((first, end)) = pal_span(payload) else { return .Err(AVIERR_BADFORMAT) }
+    for i in 0u64..(end - first) {
+        let off = 40u64 + (first + i) * 4u64
+        if off + 3u64 > format.len() { return .Err(AVIERR_BADFORMAT) }
+        let e = 4u64 + i * 4u64
+        format[off] = payload[e + 2u64]
+        format[off + 1u64] = payload[e + 1u64]
+        format[off + 2u64] = payload[e + 0u64]
+    }
+    .Ok(())
+}
+
+priv fn pal_changes_le(changes: Vec<PaletteChange>, sample: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = changes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if changes[mid].sample <= sample { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn pal_at(avi: AviState, s: AviStreamData, chunks: Vec<AviChunk>, sample: u32) -> Result<Vec<u8>, i32> {
+    let format = clone_u8_vec(s.format.view_of())
+    let n = pal_changes_le(s.changes, sample)
+    if n == 0u64 {
+        if sample > 0u32 && (s.dw_flags & AVISTREAMINFO_FORMATCHANGES) != 0u32 && s.changes.is_empty() {
+            return .Err(AVIERR_UNSUPPORTED)
+        }
+        return .Ok(move format)
+    }
+    let .Some(rem_init) = pal_colors(format.view_of()) else { return .Err(AVIERR_BADFORMAT) }
+    let remaining = rem_init
+    let applied: [bool; 256] = [false; 256]
+    let idx = n
+    while idx > 0u64 && remaining > 0u64 {
+        idx -= 1u64
+        let sl = s.changes[idx].slot
+        if sl >= chunks.len() { return .Err(AVIERR_FILEREAD) }
+        let .Some(blob) = avi.blobs.get_view(chunks[sl].blob_id) else { return .Err(AVIERR_FILEREAD) }
+        let data = blob.data.view_of()
+        let .Some((first, end)) = pal_span(data) else { return .Err(AVIERR_BADFORMAT) }
+        for i in 0u64..(end - first) {
+            let color = first + i
+            if applied[color] { continue }
+            let off = 40u64 + color * 4u64
+            if off + 3u64 > format.len() { return .Err(AVIERR_BADFORMAT) }
+            let e = 4u64 + i * 4u64
+            format[off] = data[e + 2u64]
+            format[off + 1u64] = data[e + 1u64]
+            format[off + 2u64] = data[e + 0u64]
+            applied[color] = true
+            remaining -= 1u64
+        }
+    }
+    .Ok(move format)
+}
+
+priv fn pal_push(
+    mut avi: AviState,
+    mut s: AviStreamData,
+    mut chunks: Vec<AviChunk>,
+    stream_idx: u64,
+    blob_id: u64,
+) -> Result<(), i32> {
+    let .Some(payload) = avi_blob_copy(avi, blob_id) else { return .Err(AVIERR_FILEREAD) }
+    if pal_index(mut s, chunks.len(), payload.view_of()) is .Err(hr) { return .Err(hr) }
+    chunks.push(AviChunk { stream_idx, suffix: .Some([0x70u8, 0x63u8]), payload_offset: .None, flags: AVI_NO_TIME, blob_id, len: payload.len() })
+    .Ok(())
+}
+
+priv fn pal_set(
+    mut avi: AviState,
+    mut s: AviStreamData,
+    mut chunks: Vec<AviChunk>,
+    stream_idx: u64,
+    position: u32,
+    wanted: [u8],
+) -> Result<bool, i32> {
+    let prev = match pal_at(avi, s, chunks, sat_sub32(position, s.dw_start)) {
+        .Ok(p) => move p
+        .Err(hr) => { return .Err(hr) }
+    }
+    if vec_eq(prev.view_of(), wanted) { return .Ok(false) }
+    if s.fcc_type != FCC_VIDS || s.dw_sample_size != 0u32
+        || checked_add32(s.dw_start, s.dw_length) != .Some(position)
+        || !pal_compatible(prev.view_of(), wanted)
+    {
+        return .Err(AVIERR_UNSUPPORTED)
+    }
+    let n_colors = (wanted.len() - 40u64) / 4u64
+    let first = n_colors
+    let last: u64 = 0u64
+    for i in 0u64..n_colors {
+        let o = 40u64 + i * 4u64
+        if prev[o + 3u64] != wanted[o + 3u64] { return .Err(AVIERR_UNSUPPORTED) }
+        if prev[o] != wanted[o] || prev[o + 1u64] != wanted[o + 1u64] || prev[o + 2u64] != wanted[o + 2u64] {
+            if i < first { first = i }
+            last = i + 1u64
+        }
+    }
+    let data: Vec<u8> = [first.to_u8(), low_u8(last - first), 0u8, 0u8]
+    for i in first..last {
+        let o = 40u64 + i * 4u64
+        data.push(wanted[o + 2u64])
+        data.push(wanted[o + 1u64])
+        data.push(wanted[o + 0u64])
+        data.push(0u8)
+    }
+    let bid = avi_blob_alloc(mut avi, move data)
+    if pal_push(mut avi, mut s, mut chunks, stream_idx, bid) is .Err(hr) {
+        avi_blob_release(mut avi, bid)
+        return .Err(hr)
+    }
+    .Ok(true)
+}
+
+priv fn pal_find(s: AviStreamData, chunks: Vec<AviChunk>, relative: u64, forward: bool, flags: u32) -> Option<i32> {
+    let idx: u64 = if forward {
+        let lo: u64 = 0u64
+        let hi = s.changes.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if s.changes[mid].sample.to_u64() < relative { lo = mid + 1u64 } else { hi = mid }
+        }
+        lo
+    } else {
+        let lo: u64 = 0u64
+        let hi = s.changes.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if s.changes[mid].sample.to_u64() <= relative { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo == 0u64 { return .None }
+        lo - 1u64
+    }
+    if idx >= s.changes.len() { return .None }
+    let ch = s.changes[idx]
+    if ch.slot >= chunks.len() { return .None }
+    let chunk = chunks[ch.slot]
+    let v: u64 = match flags & 0xF000u32 {
+        0u32 => {
+            let .Some(sum) = checked_add32(s.dw_start, ch.sample) else { return .None }
+            sum.to_u64()
+        }
+        0x1000u32 => chunk.len
+        0x2000u32 => {
+            let .Some(po) = chunk.payload_offset else { return .None }
+            po
+        }
+        _ => { return .None }
+    }
+    if v > 0x7FFF_FFFFu64 { .None } else { .Some(v.to_i32()) }
+}
+
+// ---------------------------------------------------------------------------
+// RIFF/WAVE
+// ---------------------------------------------------------------------------
+
+priv fn wave_clock(fmt: [u8]) -> Result<(u32, u32), i32> {
+    let .Some(raw_tag) = slice_u16_le(fmt, 0u64) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(channels) = slice_u16_le(fmt, 2u64) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(samples) = slice_u32_le(fmt, 4u64) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(rate) = slice_u32_le(fmt, 8u64) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(block) = slice_u16_le(fmt, 12u64) else { return .Err(AVIERR_BADFORMAT) }
+    let .Some(bits) = slice_u16_le(fmt, 14u64) else { return .Err(AVIERR_BADFORMAT) }
+    if fmt.len() != 16u64 {
+        let .Some(extra) = slice_u16_le(fmt, 16u64) else { return .Err(AVIERR_BADFORMAT) }
+        if extra.to_u64() + 18u64 > fmt.len() { return .Err(AVIERR_BADFORMAT) }
+    }
+    let tag: u16 = if raw_tag == 0xFFFEu16 {
+        let cb = slice_u16_le(fmt, 16u64) ?? 0u16
+        let valid = slice_u16_le(fmt, 18u64) ?? 0u16
+        if cb < 22u16 || valid > bits || fmt.len() < 40u64 { return .Err(AVIERR_BADFORMAT) }
+        let sub = guid_from_slice(fmt, 24u64)
+        if guid_eq(sub, ksdata_subtype_pcm()) { 1u16 }
+        else if guid_eq(sub, ksdata_subtype_ieee_float()) { 3u16 }
+        else { return .Err(AVIERR_UNSUPPORTED) }
+    } else { raw_tag }
+    if tag == 1u16 {
+        if !(bits == 8u16 || bits == 16u16 || bits == 24u16 || bits == 32u16) { return .Err(AVIERR_BADFORMAT) }
+    } else if tag == 3u16 {
+        if !(bits == 32u16 || bits == 64u16) { return .Err(AVIERR_BADFORMAT) }
+    } else { return .Err(AVIERR_UNSUPPORTED) }
+    if channels == 0u16 || samples == 0u32
+        || channels.to_u32() * (bits / 8u16).to_u32() != block.to_u32()
+        || samples.to_u64() * block.to_u64() != rate.to_u64()
+    {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    .Ok((rate, block.to_u32()))
+}
+
+priv fn wave_parse(mut avi: AviState, bytes: [u8]) -> Result<(AviStreamData, AviChunk), i32> {
+    if bytes.len() < 12u64
+        || !bytes_eq_4(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+        || !bytes_eq_4(bytes, 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8)
+    {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    let limit = 8u64 + (slice_u32_le(bytes, 4u64) ?? 0u32).to_u64()
+    if limit < 12u64 || limit > bytes.len() { return .Err(AVIERR_BADFORMAT) }
+    let kids = match riff_parse_children(bytes, 12u64, limit - 12u64) {
+        .Ok(k) => move k
+        .Err(hr) => { return .Err(hr) }
+    }
+    let fmt: Option<Vec<u8>> = .None
+    let data_range: Option<(u64, u64)> = .None
+    let has_fact = false
+    let extra: Vec<AviExtra> = []
+    for i in 0u64..kids.len() {
+        let c = kids[i]
+        if id_eq_4(c.id, 0x66u8, 0x6Du8, 0x74u8, 0x20u8) {
+            if fmt.is_some() { return .Err(AVIERR_BADFORMAT) }
+            let v: Vec<u8> = []
+            vec_extend_range(mut v, bytes, c.start, c.start + c.len)
+            fmt = .Some(move v)
+        } else if id_eq_4(c.id, 0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+            if data_range.is_some() { return .Err(AVIERR_BADFORMAT) }
+            data_range = .Some((c.start, c.len))
+        } else if id_eq_4(c.id, 0x66u8, 0x61u8, 0x63u8, 0x74u8) {
+            if has_fact || c.len < 4u64 { return .Err(AVIERR_BADFORMAT) }
+            has_fact = true
+            meta_collect_extra(mut extra, c.id, bytes, c.start, c.len)
+        } else if is_list_id(c.id) && c.len >= 4u64 && bytes_eq_4(bytes, c.start, 0x77u8, 0x61u8, 0x76u8, 0x6Cu8) {
+            return .Err(AVIERR_UNSUPPORTED)
+        } else {
+            meta_collect_extra(mut extra, c.id, bytes, c.start, c.len)
+        }
+    }
+    let .Some(format) = fmt else { return .Err(AVIERR_BADFORMAT) }
+    let (rate, block) = match wave_clock(format.view_of()) {
+        .Ok(c) => c
+        .Err(hr) => { return .Err(hr) }
+    }
+    let .Some((dstart, dlen)) = data_range else { return .Err(AVIERR_BADFORMAT) }
+    if dlen > 0xFFFF_FFFFu64 { return .Err(AVIERR_BADSIZE) }
+    let length = dlen.to_u32()
+    if length % block != 0u32 { return .Err(AVIERR_BADFORMAT) }
+    let s = new_avi_stream_data()
+    s.fcc_type = FCC_AUDS
+    s.fcc_handler = 0u32
+    s.dw_scale = block
+    s.dw_rate = rate
+    s.dw_length = length / block
+    s.dw_suggested_buffer_size = length
+    s.dw_sample_size = block
+    s.index.push(AviIndexEntry { slot: 0u64, byte_offset: 0u64 })
+    s.byte_length = dlen
+    s.format = move format
+    s.extra = move extra
+    let payload: Vec<u8> = Vec.with_capacity(dlen)
+    vec_extend_range(mut payload, bytes, dstart, dstart + dlen)
+    let bid = avi_blob_alloc(mut avi, move payload)
+    let chunk = AviChunk { stream_idx: 0u64, suffix: .None, payload_offset: .Some(dstart), flags: AVIIF_KEYFRAME, blob_id: bid, len: dlen }
+    .Ok((move s, chunk))
+}
+
+priv fn wave_has_markers(extras: Vec<AviExtra>) -> bool {
+    for i in 0u64..extras.len() {
+        let id = extras[i].id
+        if id_eq_4(id, 0x63u8, 0x75u8, 0x65u8, 0x20u8)
+            || id_eq_4(id, 0x70u8, 0x6Cu8, 0x73u8, 0x74u8)
+            || id_eq_4(id, 0x73u8, 0x6Du8, 0x70u8, 0x6Cu8)
+            || (is_list_id(id) && extras[i].payload.len() >= 4u64 && bytes_eq_4(extras[i].payload.view_of(), 0u64, 0x61u8, 0x64u8, 0x74u8, 0x6Cu8))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_update_fact(mut fs: AviFileState) {
+    if fs.streams.is_empty() { return }
+    let len = fs.streams[0].dw_length
+    for i in 0u64..fs.layout.top.len() {
+        if id_eq_4(fs.layout.top[i].id, 0x66u8, 0x61u8, 0x63u8, 0x74u8) && fs.layout.top[i].payload.len() >= 4u64 {
+            vec_set_u32_le(mut fs.layout.top[i].payload, 0u64, len)
+            return
+        }
+    }
+}
+
+priv fn wave_find_fact(s: AviStreamData, extras: Vec<AviExtra>) -> Option<Vec<u8>> {
+    for i in 0u64..s.extra.len() {
+        if id_eq_4(s.extra[i].id, 0x66u8, 0x61u8, 0x63u8, 0x74u8) {
+            return .Some(clone_u8_vec(s.extra[i].payload.view_of()))
+        }
+    }
+    for i in 0u64..extras.len() {
+        if id_eq_4(extras[i].id, 0x66u8, 0x61u8, 0x63u8, 0x74u8) {
+            return .Some(clone_u8_vec(extras[i].payload.view_of()))
+        }
+    }
+    if (slice_u16_le(s.format.view_of(), 0u64) ?? 1u16) != 1u16 {
+        return .Some([0u8, 0u8, 0u8, 0u8])
+    }
+    .None
+}
+
+priv fn wave_chunk_fp(n: u64) -> u64 { 8u64 + n + (n & 1u64) }
+
+priv fn wave_data_offset(s: AviStreamData, extras: Vec<AviExtra>) -> u64 {
+    let fsz = match wave_find_fact(s, extras) {
+        .Some(f) => wave_chunk_fp(f.len())
+        .None => 0u64
+    }
+    12u64 + wave_chunk_fp(s.format.len()) + fsz + 8u64
+}
+
+priv fn wave_serialize(avi: AviState, streams: Vec<AviStreamData>, chunks: Vec<AviChunk>, extras: Vec<AviExtra>) -> Result<Vec<u8>, i32> {
+    if streams.len() != 1u64 { return .Err(AVIERR_UNSUPPORTED) }
+    let s = streams.get_view(0u64)
+    let .Some(st) = s else { return .Err(AVIERR_UNSUPPORTED) }
+    if st.fcc_type != FCC_AUDS { return .Err(AVIERR_UNSUPPORTED) }
+    let (rate, block) = match wave_clock(st.format.view_of()) {
+        .Ok(c) => c
+        .Err(hr) => { return .Err(hr) }
+    }
+    if st.dw_sample_size != block || rate.to_u64() * st.dw_scale.to_u64() != block.to_u64() * st.dw_rate.to_u64() {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    let data = st.dw_length.to_u64() * block.to_u64()
+    if data != st.byte_length { return .Err(AVIERR_BADFORMAT) }
+    let sum: u64 = 0u64
+    for i in 0u64..chunks.len() {
+        if chunks[i].stream_idx != 0u64 { return .Err(AVIERR_BADFORMAT) }
+        sum += chunks[i].len
+    }
+    if sum != data { return .Err(AVIERR_BADFORMAT) }
+    let fact_opt = wave_find_fact(streams[0], extras)
+    let header = wave_data_offset(streams[0], extras)
+    let size = header + data + (data & 1u64)
+    let all_ext: Vec<AviExtra> = []
+    for i in 0u64..streams[0].extra.len() {
+        if !id_eq_4(streams[0].extra[i].id, 0x66u8, 0x61u8, 0x63u8, 0x74u8) {
+            all_ext.push(AviExtra { id: streams[0].extra[i].id, payload: clone_u8_vec(streams[0].extra[i].payload.view_of()) })
+        }
+    }
+    for i in 0u64..extras.len() {
+        if !id_eq_4(extras[i].id, 0x66u8, 0x61u8, 0x63u8, 0x74u8) {
+            all_ext.push(AviExtra { id: extras[i].id, payload: clone_u8_vec(extras[i].payload.view_of()) })
+        }
+    }
+    for i in 0u64..all_ext.len() {
+        let id = all_ext[i].id
+        if id_eq_4(id, 0x66u8, 0x6Du8, 0x74u8, 0x20u8)
+            || id_eq_4(id, 0x64u8, 0x61u8, 0x74u8, 0x61u8)
+            || id_eq_4(id, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+            || (is_list_id(id) && all_ext[i].payload.len() >= 4u64 && bytes_eq_4(all_ext[i].payload.view_of(), 0u64, 0x77u8, 0x61u8, 0x76u8, 0x6Cu8))
+        {
+            return .Err(AVIERR_UNSUPPORTED)
+        }
+        size += wave_chunk_fp(all_ext[i].payload.len())
+    }
+    if size > 0xFFFF_FFFFu64 { return .Err(AVIERR_BADSIZE) }
+    let bytes: Vec<u8> = Vec.with_capacity(size)
+    vec_extend(mut bytes, [0x52u8, 0x49u8, 0x46u8, 0x46u8])
+    vec_push_u32_le(mut bytes, (size - 8u64).to_u32())
+    vec_extend(mut bytes, [0x57u8, 0x41u8, 0x56u8, 0x45u8])
+    riff_push_chunk(mut bytes, [0x66u8, 0x6Du8, 0x74u8, 0x20u8], streams[0].format.view_of())
+    if fact_opt is .Some(fp) {
+        if fp.len() < 4u64 { return .Err(AVIERR_BADFORMAT) }
+        let at = bytes.len() + 8u64
+        riff_push_chunk(mut bytes, [0x66u8, 0x61u8, 0x63u8, 0x74u8], fp.view_of())
+        vec_set_u32_le(mut bytes, at, streams[0].dw_length)
+    }
+    vec_extend(mut bytes, [0x64u8, 0x61u8, 0x74u8, 0x61u8])
+    vec_push_u32_le(mut bytes, data.to_u32())
+    for i in 0u64..chunks.len() {
+        let .Some(b) = avi.blobs.get_view(chunks[i].blob_id) else { return .Err(AVIERR_BADFORMAT) }
+        vec_extend(mut bytes, b.data.view_of())
+    }
+    if (data & 1u64) == 1u64 { bytes.push(0u8) }
+    for i in 0u64..all_ext.len() {
+        riff_push_chunk(mut bytes, all_ext[i].id, all_ext[i].payload.view_of())
+    }
+    .Ok(move bytes)
+}
+
+priv fn wave_find(fs: AviFileState, s: AviStreamData, position: i32, flags: u32) -> Option<i32> {
+    if (flags & (0xFFFF_FFFFu32 ^ 0xF07Du32)) != 0u32 || (flags & 5u32) == 5u32 || s.format.is_empty() {
+        return .None
+    }
+    let sample: u64 = if (flags & 8u32) != 0u32 {
+        0u64
+    } else if position < 0i32 { return .None } else { position.to_u64() }
+    if (flags & 0x40u32) != 0u32 {
+        if (flags & 1u32) != 0u32 && sample != 0u64 { return .None }
+        sample = 0u64
+    }
+    if sample >= s.dw_length.to_u64() { return .None }
+    let block = s.dw_sample_size.to_u64()
+    let v: u64 = match flags & 0xF000u32 {
+        0u32 => sample
+        0x1000u32 | 0x3000u32 => block
+        0x2000u32 => {
+            if fs.chunks.is_empty() { return .None }
+            let base = fs.chunks[0].payload_offset ?? wave_data_offset(s, fs.layout.top)
+            base + block * sample
+        }
+        _ => { return .None }
+    }
+    if v > 0x7FFF_FFFFu64 { .None } else { .Some(v.to_i32()) }
+}
+
+// ---------------------------------------------------------------------------
+// RIFF/AVI serialization & parsing
+// ---------------------------------------------------------------------------
+
+priv fn stream_chunk_fourcc(stream_idx: u64, s: AviStreamData) -> [u8; 4] {
+    let d0 = (0x30u64 + ((stream_idx / 10u64) % 10u64)).to_u8()
+    let d1 = (0x30u64 + (stream_idx % 10u64)).to_u8()
+    if s.fcc_type == FCC_AUDS { [d0, d1, 0x77u8, 0x62u8] }
+    else if s.fcc_type == FCC_VIDS {
+        if s.fcc_handler == 0u32 || s.fcc_handler == FCC_DIB || s.fcc_handler == FCC_RGB || s.fcc_handler == FCC_RAW {
+            [d0, d1, 0x64u8, 0x62u8]
+        } else { [d0, d1, 0x64u8, 0x63u8] }
+    } else { [d0, d1, 0x74u8, 0x78u8] }
+}
+
+priv fn avi_frame_period(s: AviStreamData) -> Result<u32, i32> {
+    if s.dw_rate == 0u32 || s.dw_scale == 0u32 { return .Err(AVIERR_BADFORMAT) }
+    let period = max_u64((s.dw_scale.to_u64() * 1_000_000u64) / s.dw_rate.to_u64(), 1u64)
+    if period > 0xFFFF_FFFFu64 { .Err(AVIERR_BADSIZE) } else { .Ok(period.to_u32()) }
+}
+
+priv fn serialize_riff_avi(
+    avi: AviState,
+    streams: Vec<AviStreamData>,
+    chunks: Vec<AviChunk>,
+    layout: AviLayout,
+    flags: u32,
+) -> Result<Vec<u8>, i32> {
+    let size: u64 = 12u64 + 12u64 + wave_chunk_fp(56u64) + 12u64 + 8u64
+    for i in 0u64..streams.len() {
+        size += 12u64 + wave_chunk_fp(56u64) + wave_chunk_fp(streams[i].format.len())
+        if !streams[i].name.is_empty() { size += wave_chunk_fp(streams[i].name.len()) }
+        for j in 0u64..streams[i].extra.len() { size += wave_chunk_fp(streams[i].extra[j].payload.len()) }
+    }
+    for i in 0u64..layout.header.len() { size += wave_chunk_fp(layout.header[i].payload.len()) }
+    for i in 0u64..layout.top.len() { size += wave_chunk_fp(layout.top[i].payload.len()) }
+    for i in 0u64..chunks.len() { size += wave_chunk_fp(chunks[i].len) + 16u64 }
+    let ranges = layout_ranges(layout, chunks.len())
+    size += ranges.len() * (12u64 + 16u64)
+    if size > 0xFFFF_FFFFu64 { return .Err(AVIERR_BADSIZE) }
+
+    let pv_idx: Option<u64> = .None
+    for i in 0u64..streams.len() {
+        if streams[i].fcc_type == FCC_VIDS {
+            pv_idx = .Some(i)
+            break
+        }
+    }
+    if pv_idx.is_none() && !streams.is_empty() { pv_idx = .Some(0u64) }
+    let us_per_frame: u32 = match pv_idx {
+        .Some(i) => match avi_frame_period(streams[i]) {
+            .Ok(p) => p
+            .Err(hr) => { return .Err(hr) }
+        }
+        .None => 0u32
+    }
+    let total_frames: u32 = match pv_idx {
+        .Some(i) => streams[i].dw_length
+        .None => 0u32
+    }
+    let max_chunk: u32 = 0u32
+    let had_chunk = false
+    for i in 0u64..chunks.len() {
+        max_chunk = max_u32(max_chunk, low_u32(chunks[i].len))
+        had_chunk = true
+    }
+    for i in 0u64..ranges.len() {
+        max_chunk = max_u32(max_chunk, meta_record_size(chunks, ranges[i]))
+        had_chunk = true
+    }
+    if !had_chunk {
+        for i in 0u64..streams.len() { max_chunk = max_u32(max_chunk, streams[i].dw_suggested_buffer_size) }
+    }
+    let (width, height) = meta_dimensions(streams)
+    let max_bps = meta_bytes_per_second(streams)
+    let init_frames = layout.main.initial_frames
+    for i in 0u64..streams.len() { init_frames = max_u32(init_frames, streams[i].dw_initial_frames) }
+
+    let avih: Vec<u8> = Vec.with_capacity(56u64)
+    vec_push_u32_le(mut avih, us_per_frame)
+    vec_push_u32_le(mut avih, max_bps)
+    vec_push_u32_le(mut avih, 0u32)
+    vec_push_u32_le(mut avih, flags | AVIF_HASINDEX)
+    vec_push_u32_le(mut avih, total_frames)
+    vec_push_u32_le(mut avih, init_frames)
+    vec_push_u32_le(mut avih, low_u32(streams.len()))
+    vec_push_u32_le(mut avih, max_chunk)
+    vec_push_u32_le(mut avih, width)
+    vec_push_u32_le(mut avih, height)
+    vec_extend(mut avih, layout.main.reserved)
+
+    let hdrl: Vec<u8> = []
+    riff_push_chunk(mut hdrl, [0x61u8, 0x76u8, 0x69u8, 0x68u8], avih.view_of())
+    for i in 0u64..streams.len() {
+        let strh: Vec<u8> = Vec.with_capacity(56u64)
+        vec_push_u32_le(mut strh, streams[i].fcc_type)
+        vec_push_u32_le(mut strh, streams[i].fcc_handler)
+        vec_push_u32_le(mut strh, streams[i].dw_flags)
+        vec_push_u16_le(mut strh, streams[i].w_priority)
+        vec_push_u16_le(mut strh, streams[i].w_language)
+        vec_push_u32_le(mut strh, streams[i].dw_initial_frames)
+        vec_push_u32_le(mut strh, streams[i].dw_scale)
+        vec_push_u32_le(mut strh, streams[i].dw_rate)
+        vec_push_u32_le(mut strh, streams[i].dw_start)
+        vec_push_u32_le(mut strh, streams[i].dw_length)
+        vec_push_u32_le(mut strh, streams[i].dw_suggested_buffer_size)
+        vec_push_u32_le(mut strh, streams[i].dw_quality)
+        vec_push_u32_le(mut strh, streams[i].dw_sample_size)
+        for c in 0u64..4u64 {
+            let v = streams[i].rc_frame[c]
+            if v < -32768i32 || v > 32767i32 { return .Err(AVIERR_BADSIZE) }
+            vec_push_u16_le(mut strh, low_u16(i32_to_rax(v)))
+        }
+        let strl: Vec<u8> = []
+        riff_push_chunk(mut strl, [0x73u8, 0x74u8, 0x72u8, 0x68u8], strh.view_of())
+        riff_push_chunk(mut strl, [0x73u8, 0x74u8, 0x72u8, 0x66u8], streams[i].format.view_of())
+        for j in 0u64..streams[i].extra.len() {
+            riff_push_chunk(mut strl, streams[i].extra[j].id, streams[i].extra[j].payload.view_of())
+        }
+        if !streams[i].name.is_empty() {
+            riff_push_chunk(mut strl, [0x73u8, 0x74u8, 0x72u8, 0x6Eu8], streams[i].name.view_of())
+        }
+        riff_push_list(mut hdrl, [0x73u8, 0x74u8, 0x72u8, 0x6Cu8], strl.view_of())
+    }
+    for i in 0u64..layout.header.len() {
+        riff_push_chunk(mut hdrl, layout.header[i].id, layout.header[i].payload.view_of())
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(size)
+    vec_extend(mut out, [0x52u8, 0x49u8, 0x46u8, 0x46u8])
+    vec_push_u32_le(mut out, (size - 8u64).to_u32())
+    vec_extend(mut out, [0x41u8, 0x56u8, 0x49u8, 0x20u8])
+    riff_push_list(mut out, [0x68u8, 0x64u8, 0x72u8, 0x6Cu8], hdrl.view_of())
+
+    vec_extend(mut out, [0x4Cu8, 0x49u8, 0x53u8, 0x54u8, 0u8, 0u8, 0u8, 0u8])
+    let movie = out.len()
+    vec_extend(mut out, [0x6Du8, 0x6Fu8, 0x76u8, 0x69u8])
+    let index: Vec<u8> = Vec.with_capacity((chunks.len() + ranges.len()) * 16u64)
+    let ri: u64 = 0u64
+    for slot in 0u64..chunks.len() {
+        if ri < ranges.len() && ranges[ri].start == slot {
+            let payload_sz = meta_record_size(chunks, ranges[ri]) - 8u32
+            vec_extend(mut index, [0x72u8, 0x65u8, 0x63u8, 0x20u8])
+            vec_push_u32_le(mut index, 1u32)
+            vec_push_u32_le(mut index, low_u32(out.len() - movie))
+            vec_push_u32_le(mut index, payload_sz)
+            vec_extend(mut out, [0x4Cu8, 0x49u8, 0x53u8, 0x54u8])
+            vec_push_u32_le(mut out, payload_sz)
+            vec_extend(mut out, [0x72u8, 0x65u8, 0x63u8, 0x20u8])
+            ri += 1u64
+        }
+        let ch = chunks[slot]
+        if ch.stream_idx >= streams.len() { return .Err(AVIERR_BADFORMAT) }
+        let id = stream_chunk_fourcc(ch.stream_idx, streams[ch.stream_idx])
+        if ch.suffix is .Some(sf) {
+            id[2] = sf[0]
+            id[3] = sf[1]
+        }
+        vec_extend(mut index, id)
+        vec_push_u32_le(mut index, ch.flags)
+        vec_push_u32_le(mut index, low_u32(out.len() - movie))
+        vec_push_u32_le(mut index, low_u32(ch.len))
+        let .Some(b) = avi.blobs.get_view(ch.blob_id) else { return .Err(AVIERR_BADFORMAT) }
+        riff_push_chunk(mut out, id, b.data.view_of())
+    }
+    vec_set_u32_le(mut out, movie - 4u64, low_u32(out.len() - movie))
+    riff_push_chunk(mut out, [0x69u8, 0x64u8, 0x78u8, 0x31u8], index.view_of())
+    for i in 0u64..layout.top.len() {
+        riff_push_chunk(mut out, layout.top[i].id, layout.top[i].payload.view_of())
+    }
+    .Ok(move out)
+}
+
+priv struct ParsedAvi {
+    pub flags: u32
+    pub streams: Vec<AviStreamData>
+    pub chunks: Vec<AviChunk>
+    pub layout: AviLayout
+}
+
+priv fn parse_strl_list(bytes: [u8], start: u64, len: u64, mut unsupported: bool) -> Option<AviStreamData> {
+    let .Ok(kids) = riff_parse_children(bytes, start, len) else { return .None }
+    let s = new_avi_stream_data()
+    let got_strh = false
+    let got_strf = false
+    let got_strn = false
+    for i in 0u64..kids.len() {
+        let c = kids[i]
+        if id_eq_4(c.id, 0x73u8, 0x74u8, 0x72u8, 0x68u8) {
+            if got_strh || c.len < 56u64 { return .None }
+            s.fcc_type = slice_u32_le(bytes, c.start + 0u64) ?? 0u32
+            s.fcc_handler = slice_u32_le(bytes, c.start + 4u64) ?? 0u32
+            s.dw_flags = slice_u32_le(bytes, c.start + 8u64) ?? 0u32
+            s.w_priority = slice_u16_le(bytes, c.start + 12u64) ?? 0u16
+            s.w_language = slice_u16_le(bytes, c.start + 14u64) ?? 0u16
+            s.dw_initial_frames = slice_u32_le(bytes, c.start + 16u64) ?? 0u32
+            s.dw_scale = slice_u32_le(bytes, c.start + 20u64) ?? 0u32
+            s.dw_rate = slice_u32_le(bytes, c.start + 24u64) ?? 0u32
+            s.dw_start = slice_u32_le(bytes, c.start + 28u64) ?? 0u32
+            s.dw_length = slice_u32_le(bytes, c.start + 32u64) ?? 0u32
+            s.dw_suggested_buffer_size = slice_u32_le(bytes, c.start + 36u64) ?? 0u32
+            s.dw_quality = slice_u32_le(bytes, c.start + 40u64) ?? 0u32
+            s.dw_sample_size = slice_u32_le(bytes, c.start + 44u64) ?? 0u32
+            s.rc_frame = [
+                (slice_i16_le(bytes, c.start + 48u64) ?? 0i16).to_i32(),
+                (slice_i16_le(bytes, c.start + 50u64) ?? 0i16).to_i32(),
+                (slice_i16_le(bytes, c.start + 52u64) ?? 0i16).to_i32(),
+                (slice_i16_le(bytes, c.start + 54u64) ?? 0i16).to_i32(),
+            ]
+            if c.len != 56u64 || avi_frame_period(s).is_err() { unsupported = true }
+            got_strh = true
+        } else if id_eq_4(c.id, 0x73u8, 0x74u8, 0x72u8, 0x6Eu8) {
+            if got_strn { return .None }
+            got_strn = true
+            let v: Vec<u8> = []
+            vec_extend_range(mut v, bytes, c.start, c.start + c.len)
+            s.name = move v
+        } else if id_eq_4(c.id, 0x73u8, 0x74u8, 0x72u8, 0x66u8) {
+            if got_strf { return .None }
+            got_strf = true
+            let v: Vec<u8> = []
+            vec_extend_range(mut v, bytes, c.start, c.start + c.len)
+            s.format = move v
+        } else {
+            if meta_has_offsets(c.id, bytes, c.start, c.len) { unsupported = true }
+            meta_collect_extra(mut s.extra, c.id, bytes, c.start, c.len)
+        }
+    }
+    if s.fcc_type == FCC_VIDS && s.format.len() >= 12u64 {
+        s.width = abs_i32_u32(slice_i32_le(s.format.view_of(), 4u64) ?? 0i32)
+        s.height = abs_i32_u32(slice_i32_le(s.format.view_of(), 8u64) ?? 0i32)
+    }
+    if got_strh { .Some(move s) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+priv struct RawMoviChunk {
+    pub stream_idx: u64
+    pub suffix: [u8; 2]
+    pub start: u64
+    pub len: u64
+    pub flags: u32
+}
+
+priv fn parse_movi(
+    bytes: [u8],
+    start: u64,
+    len: u64,
+    mut chunks: Vec<RawMoviChunk>,
+    allow_rec: bool,
+    mut records: Vec<AviChunkRange>,
+) -> Result<bool, i32> {
+    let kids = match riff_parse_children(bytes, start, len) {
+        .Ok(k) => move k
+        .Err(hr) => { return .Err(hr) }
+    }
+    let unsupported = false
+    for i in 0u64..kids.len() {
+        let c = kids[i]
+        if is_list_id(c.id) && c.len >= 4u64 && bytes_eq_4(bytes, c.start, 0x72u8, 0x65u8, 0x63u8, 0x20u8) {
+            if !allow_rec { return .Err(AVIERR_BADFORMAT) }
+            let first = chunks.len()
+            let dummy: Vec<AviChunkRange> = []
+            let sub = match parse_movi(bytes, c.start + 4u64, c.len - 4u64, mut chunks, false, mut dummy) {
+                .Ok(u) => u
+                .Err(hr) => { return .Err(hr) }
+            }
+            if sub { unsupported = true }
+            if first < chunks.len() { records.push(AviChunkRange { start: first, end: chunks.len() }) }
+        } else if is_ascii_digit(c.id[0]) && is_ascii_digit(c.id[1]) {
+            let is_pc = c.id[2] == 0x70u8 && c.id[3] == 0x63u8
+            let ok_pc = if is_pc {
+                let pv: Vec<u8> = []
+                vec_extend_range(mut pv, bytes, c.start, c.start + c.len)
+                pal_span(pv.view_of()).is_some()
+            } else { true }
+            if ok_pc {
+                let sidx = (c.id[0] - 0x30u8).to_u64() * 10u64 + (c.id[1] - 0x30u8).to_u64()
+                let fl: u32 = if (c.id[2] == 0x64u8 || c.id[2] == 0x77u8) && c.id[3] == 0x62u8 {
+                    AVIIF_KEYFRAME
+                } else if is_pc { AVI_NO_TIME } else { 0u32 }
+                chunks.push(RawMoviChunk { stream_idx: sidx, suffix: [c.id[2], c.id[3]], start: c.start, len: c.len, flags: fl })
+            } else if !is_junk_id(c.id) {
+                unsupported = true
+            }
+        } else if !is_junk_id(c.id) {
+            unsupported = true
+        }
+    }
+    .Ok(unsupported)
+}
+
+priv fn find_raw_chunk_by_start(chunks: Vec<RawMoviChunk>, target: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = chunks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if chunks[mid].start == target { return .Some(mid) }
+        if chunks[mid].start < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn parse_riff_avi(mut avi: AviState, bytes: [u8]) -> Result<ParsedAvi, i32> {
+    if bytes.len() < 12u64
+        || !bytes_eq_4(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8)
+        || !bytes_eq_4(bytes, 8u64, 0x41u8, 0x56u8, 0x49u8, 0x20u8)
+    {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    let end = 8u64 + (slice_u32_le(bytes, 4u64) ?? 0u32).to_u64()
+    if end < 12u64 || end > bytes.len() { return .Err(AVIERR_BADFORMAT) }
+    let kids = match riff_parse_children(bytes, 12u64, end - 12u64) {
+        .Ok(k) => move k
+        .Err(hr) => { return .Err(hr) }
+    }
+    let flags: u32 = 0u32
+    let streams: Vec<AviStreamData> = []
+    let raw_chunks: Vec<RawMoviChunk> = []
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let movi_base: Option<u64> = .None
+    let idx_span: Option<(u64, u64)> = .None
+    let got_avih = false
+    let layout = new_avi_layout()
+    layout.unsupported_edits = bytes.len() != end
+
+    for i in 0u64..kids.len() {
+        let c = kids[i]
+        if is_list_id(c.id) && c.len >= 4u64 && bytes_eq_4(bytes, c.start, 0x68u8, 0x64u8, 0x72u8, 0x6Cu8) {
+            if got_avih { return .Err(AVIERR_BADFORMAT) }
+            let hkids = match riff_parse_children(bytes, c.start + 4u64, c.len - 4u64) {
+                .Ok(k) => move k
+                .Err(hr) => { return .Err(hr) }
+            }
+            for j in 0u64..hkids.len() {
+                let hc = hkids[j]
+                if id_eq_4(hc.id, 0x61u8, 0x76u8, 0x69u8, 0x68u8) {
+                    if got_avih || hc.len < 56u64 { return .Err(AVIERR_BADFORMAT) }
+                    layout.main.max_bytes_per_sec = slice_u32_le(bytes, hc.start + 4u64) ?? 0u32
+                    flags = slice_u32_le(bytes, hc.start + 12u64) ?? 0u32
+                    layout.main.initial_frames = slice_u32_le(bytes, hc.start + 20u64) ?? 0u32
+                    layout.main.suggested_buffer = slice_u32_le(bytes, hc.start + 28u64) ?? 0u32
+                    width = slice_u32_le(bytes, hc.start + 32u64) ?? 0u32
+                    height = slice_u32_le(bytes, hc.start + 36u64) ?? 0u32
+                    for k in 0u64..16u64 { layout.main.reserved[k] = bytes[hc.start + 40u64 + k] }
+                    if hc.len != 56u64 || (flags & AVIF_MUSTUSEINDEX) != 0u32 { layout.unsupported_edits = true }
+                    got_avih = true
+                } else if is_list_id(hc.id) && hc.len >= 4u64 && bytes_eq_4(bytes, hc.start, 0x73u8, 0x74u8, 0x72u8, 0x6Cu8) {
+                    let .Some(st) = parse_strl_list(bytes, hc.start + 4u64, hc.len - 4u64, mut layout.unsupported_edits) else {
+                        return .Err(AVIERR_BADFORMAT)
+                    }
+                    streams.push(move st)
+                } else {
+                    if meta_has_offsets(hc.id, bytes, hc.start, hc.len) { layout.unsupported_edits = true }
+                    meta_collect_extra(mut layout.header, hc.id, bytes, hc.start, hc.len)
+                }
+            }
+            if !got_avih { return .Err(AVIERR_BADFORMAT) }
+        } else if is_list_id(c.id) && c.len >= 4u64 && bytes_eq_4(bytes, c.start, 0x6Du8, 0x6Fu8, 0x76u8, 0x69u8) {
+            if movi_base.is_some() { return .Err(AVIERR_BADFORMAT) }
+            movi_base = .Some(c.start)
+            let u = match parse_movi(bytes, c.start + 4u64, c.len - 4u64, mut raw_chunks, true, mut layout.records) {
+                .Ok(v) => v
+                .Err(hr) => { return .Err(hr) }
+            }
+            if u { layout.unsupported_edits = true }
+        } else if id_eq_4(c.id, 0x69u8, 0x64u8, 0x78u8, 0x31u8) {
+            if idx_span.is_some() || (c.len % 16u64) != 0u64 { return .Err(AVIERR_BADFORMAT) }
+            idx_span = .Some((c.start, c.len))
+        } else {
+            if meta_has_offsets(c.id, bytes, c.start, c.len) { layout.unsupported_edits = true }
+            meta_collect_extra(mut layout.top, c.id, bytes, c.start, c.len)
+        }
+    }
+    if !got_avih { return .Err(AVIERR_BADFORMAT) }
+
+    let idx1_count: u64 = 0u64
+    if movi_base is .Some(mbase) {
+        if idx_span is .Some((istart, ilen)) {
+            let eo: u64 = 0u64
+            while eo + 16u64 <= ilen {
+                let ep = istart + eo
+                let off = (slice_u32_le(bytes, ep + 8u64) ?? 0u32).to_u64()
+                let sz = (slice_u32_le(bytes, ep + 12u64) ?? 0u32).to_u64()
+                let cands: [u64; 2] = [mbase + off, off]
+                for ci in 0u64..2u64 {
+                    let hdr = cands[ci]
+                    if hdr + 4u64 <= bytes.len() {
+                        if find_raw_chunk_by_start(raw_chunks, hdr + 8u64) is .Some(ri) {
+                            if bytes[hdr] == bytes[ep] && bytes[hdr + 1u64] == bytes[ep + 1u64]
+                                && bytes[hdr + 2u64] == bytes[ep + 2u64] && bytes[hdr + 3u64] == bytes[ep + 3u64]
+                                && raw_chunks[ri].len == sz
+                            {
+                                raw_chunks[ri].flags = slice_u32_le(bytes, ep + 4u64) ?? 0u32
+                                let is_pc = raw_chunks[ri].suffix[0] == 0x70u8 && raw_chunks[ri].suffix[1] == 0x63u8
+                                if !is_pc && (raw_chunks[ri].flags & (0xFFFF_FFFFu32 ^ (AVIIF_KEYFRAME | AVIIF_COMPUSE))) != 0u32 {
+                                    layout.unsupported_edits = true
+                                }
+                                idx1_count += 1u64
+                                break
+                            }
+                        }
+                    }
+                }
+                eo += 16u64
+            }
+        }
+    }
+    if idx1_count == 0u64 { flags = flags & (0xFFFF_FFFFu32 ^ AVIF_HASINDEX) } else { flags = flags | AVIF_HASINDEX }
+
+    for i in 0u64..raw_chunks.len() {
+        let rc = raw_chunks[i]
+        if rc.stream_idx >= streams.len() { return .Err(AVIERR_BADFORMAT) }
+        let is_pc = rc.suffix[0] == 0x70u8 && rc.suffix[1] == 0x63u8
+        if is_pc {
+            let pv: Vec<u8> = []
+            vec_extend_range(mut pv, bytes, rc.start, rc.start + rc.len)
+            match pal_index(mut streams[rc.stream_idx], i, pv.view_of()) {
+                .Ok(()) => {}
+                .Err(hr) => {
+                    if hr == AVIERR_UNSUPPORTED {
+                        streams[rc.stream_idx].dw_flags = streams[rc.stream_idx].dw_flags | AVISTREAMINFO_FORMATCHANGES
+                        layout.unsupported_edits = true
+                    } else { return .Err(hr) }
+                }
+            }
+            continue
+        }
+        streams[rc.stream_idx].index.push(AviIndexEntry { slot: i, byte_offset: streams[rc.stream_idx].byte_length })
+        streams[rc.stream_idx].byte_length += rc.len
+        streams[rc.stream_idx].dw_suggested_buffer_size = max_u32(streams[rc.stream_idx].dw_suggested_buffer_size, low_u32(rc.len))
+    }
+    for i in 0u64..streams.len() {
+        if (streams[i].dw_flags & AVISTREAMINFO_FORMATCHANGES) != 0u32 && streams[i].changes.is_empty() {
+            layout.unsupported_edits = true
+        }
+        if streams[i].fcc_type == FCC_VIDS && streams[i].rc_frame[0] == 0i32 && streams[i].rc_frame[1] == 0i32
+            && streams[i].rc_frame[2] == 0i32 && streams[i].rc_frame[3] == 0i32
+        {
+            let w = if streams[i].width == 0u32 { width } else { streams[i].width }
+            let h = if streams[i].height == 0u32 { height } else { streams[i].height }
+            streams[i].rc_frame = [0i32, 0i32, min_u32(w, 32767u32).to_i32(), min_u32(h, 32767u32).to_i32()]
+        }
+    }
+    layout.next_record = raw_chunks.len()
+    let chunks: Vec<AviChunk> = Vec.with_capacity(raw_chunks.len())
+    for i in 0u64..raw_chunks.len() {
+        let rc = raw_chunks[i]
+        let payload: Vec<u8> = Vec.with_capacity(rc.len)
+        vec_extend_range(mut payload, bytes, rc.start, rc.start + rc.len)
+        let bid = avi_blob_alloc(mut avi, move payload)
+        chunks.push(AviChunk { stream_idx: rc.stream_idx, suffix: .Some(rc.suffix), payload_offset: .Some(rc.start), flags: rc.flags, blob_id: bid, len: rc.len })
+    }
+    .Ok(ParsedAvi { flags, streams: move streams, chunks: move chunks, layout: move layout })
+}
+
+// ---------------------------------------------------------------------------
+// Deferred OF_PARSE reader
+// ---------------------------------------------------------------------------
+
+priv struct ReaderHeaders {
+    pub bytes: Vec<u8>
+    pub wave_length: u32
+    pub has_index: bool
+}
+
+priv fn reader_read_exact(fd: u64, off: u64, count: u64) -> Result<Vec<u8>, i32> needs { DshowVfw2Host } {
+    if count == 0u64 { return .Ok([]) }
+    let .Some(v) = DshowVfw2Host.vfs_read_at(fd, off, count) else { return .Err(AVIERR_FILEREAD) }
+    if v.len() != count { return .Err(AVIERR_FILEREAD) }
+    .Ok(move v)
+}
+
+priv fn reader_scan_headers(fd: u64, kind: AviContainer, length: u64) -> Result<ReaderHeaders, i32> needs { DshowVfw2Host } {
+    if length < 12u64 { return .Err(AVIERR_BADFORMAT) }
+    let head = match reader_read_exact(fd, 0u64, 12u64) {
+        .Ok(v) => move v
+        .Err(hr) => { return .Err(hr) }
+    }
+    let ok_form = if kind == .Wave {
+        bytes_eq_4(head.view_of(), 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8)
+    } else {
+        bytes_eq_4(head.view_of(), 8u64, 0x41u8, 0x56u8, 0x49u8, 0x20u8)
+    }
+    if !bytes_eq_4(head.view_of(), 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) || !ok_form {
+        return .Err(AVIERR_BADFORMAT)
+    }
+    let limit = 8u64 + (slice_u32_le(head.view_of(), 4u64) ?? 0u32).to_u64()
+    if limit < 12u64 || limit > length { return .Err(AVIERR_BADFORMAT) }
+    let out = move head
+    let wave_length: u32 = 0u32
+    let has_index = false
+    let saw_index = false
+    let cursor: u64 = 12u64
+    while cursor < limit {
+        if limit - cursor < 8u64 { return .Err(AVIERR_BADFORMAT) }
+        let hdr = match reader_read_exact(fd, cursor, 8u64) {
+            .Ok(v) => move v
+            .Err(hr) => { return .Err(hr) }
+        }
+        let id: [u8; 4] = [hdr[0], hdr[1], hdr[2], hdr[3]]
+        let sz = slice_u32_le(hdr.view_of(), 4u64) ?? 0u32
+        let padded = sz.to_u64() + (sz & 1u32).to_u64()
+        let payload_off = cursor + 8u64
+        cursor += 8u64 + padded
+        if cursor > limit || (is_list_id(id) && sz < 4u32) { return .Err(AVIERR_BADFORMAT) }
+        if is_junk_id(id) { continue }
+        if kind == .Avi && id_eq_4(id, 0x69u8, 0x64u8, 0x78u8, 0x31u8) {
+            if saw_index || (sz % 16u32) != 0u32 { return .Err(AVIERR_BADFORMAT) }
+            saw_index = true
+            has_index = sz != 0u32
+        } else if kind == .Avi && is_list_id(id) {
+            let lt = match reader_read_exact(fd, payload_off, 4u64) {
+                .Ok(v) => move v
+                .Err(hr) => { return .Err(hr) }
+            }
+            if bytes_eq_4(lt.view_of(), 0u64, 0x6Du8, 0x6Fu8, 0x76u8, 0x69u8) {
+                riff_push_chunk(mut out, [0x4Cu8, 0x49u8, 0x53u8, 0x54u8], lt.view_of())
+            } else {
+                let rest = match reader_read_exact(fd, payload_off + 4u64, padded - 4u64) {
+                    .Ok(v) => move v
+                    .Err(hr) => { return .Err(hr) }
+                }
+                vec_extend(mut out, hdr.view_of())
+                vec_extend(mut out, lt.view_of())
+                vec_extend(mut out, rest.view_of())
+            }
+        } else if kind == .Wave && id_eq_4(id, 0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+            wave_length = sz
+            riff_push_chunk(mut out, [0x64u8, 0x61u8, 0x74u8, 0x61u8], [])
+        } else {
+            let body = match reader_read_exact(fd, payload_off, padded) {
+                .Ok(v) => move v
+                .Err(hr) => { return .Err(hr) }
+            }
+            vec_extend(mut out, hdr.view_of())
+            vec_extend(mut out, body.view_of())
+        }
+    }
+    vec_set_u32_le(mut out, 4u64, low_u32(out.len() - 8u64))
+    .Ok(ReaderHeaders { bytes: move out, wave_length, has_index })
+}
+
+priv fn opened_read_contents(
+    mut avi: AviState,
+    mut opened: AviOpenedFile,
+    kind: AviContainer,
+    writable: bool,
+    props_only: bool,
+) -> Result<ParsedAvi, i32> needs { DshowVfw2Host } {
+    let .Some(stamp) = DshowVfw2Host.vfs_stat(opened.fd) else { return .Err(AVIERR_FILEREAD) }
+    if opened.deferred is .Some(orig) {
+        if orig != stamp { return .Err(AVIERR_FILEREAD) }
+    }
+    if stamp.length > 0xFFFF_FFFFu64 + 8u64 { return .Err(AVIERR_UNSUPPORTED) }
+    let rh = if props_only {
+        match reader_scan_headers(opened.fd, kind, stamp.length) {
+            .Ok(h) => move h
+            .Err(hr) => { return .Err(hr) }
+        }
+    } else {
+        let full = match reader_read_exact(opened.fd, 0u64, stamp.length) {
+            .Ok(b) => move b
+            .Err(hr) => { return .Err(hr) }
+        }
+        ReaderHeaders { bytes: move full, wave_length: 0u32, has_index: false }
+    }
+    let .Some(stamp2) = DshowVfw2Host.vfs_stat(opened.fd) else { return .Err(AVIERR_FILEREAD) }
+    if stamp2 != stamp { return .Err(AVIERR_FILEREAD) }
+    let res = if kind == .Wave {
+        if writable {
+            let rsz = (slice_u32_le(rh.bytes.view_of(), 4u64) ?? 0u32).to_u64()
+            if 8u64 + rsz != rh.bytes.len() { return .Err(AVIERR_UNSUPPORTED) }
+        }
+        let (ws, wch) = match wave_parse(mut avi, rh.bytes.view_of()) {
+            .Ok(p) => move p
+            .Err(hr) => { return .Err(hr) }
+        }
+        let layout = new_avi_layout()
+        layout.top = std.mem.replace(mut ws.extra, [])
+        let chunks: Vec<AviChunk> = []
+        if props_only {
+            avi_blob_release(mut avi, wch.blob_id)
+            if (rh.wave_length % ws.dw_sample_size) != 0u32 { return .Err(AVIERR_BADFORMAT) }
+            ws.dw_length = rh.wave_length / ws.dw_sample_size
+            ws.dw_suggested_buffer_size = rh.wave_length
+            ws.byte_length = rh.wave_length.to_u64()
+            ws.index = []
+        } else {
+            chunks.push(wch)
+        }
+        let streams: Vec<AviStreamData> = [move ws]
+        ParsedAvi { flags: 0u32, streams: move streams, chunks: move chunks, layout: move layout }
+    } else {
+        let parsed = match parse_riff_avi(mut avi, rh.bytes.view_of()) {
+            .Ok(p) => move p
+            .Err(hr) => { return .Err(hr) }
+        }
+        if writable && parsed.layout.unsupported_edits {
+            avi_release_chunks(mut avi, parsed.chunks)
+            return .Err(AVIERR_UNSUPPORTED)
+        }
+        parsed.flags = parsed.flags | if rh.has_index { AVIF_HASINDEX } else { 0u32 }
+        move parsed
+    }
+    opened.deferred = if props_only { .Some(stamp) } else { .None }
+    .Ok(move res)
+}
+
+priv fn avi_fs_ensure_samples(mut avi: AviState, file_id: u64) -> Result<(), i32> needs { DshowVfw2Host } {
+    let .Some(fs) = avi.file_states.remove(file_id) else { return .Err(AVIERR_BADHANDLE) }
+    let need = match fs.backing {
+        .Some(b) => b.deferred.is_some()
+        .None => false
+    }
+    if !need {
+        avi.file_states.insert(file_id, move fs)
+        return .Ok(())
+    }
+    let kind = match fs.storage {
+        .File(k) => k
+        _ => {
+            avi.file_states.insert(file_id, move fs)
+            return .Err(AVIERR_BADHANDLE)
+        }
+    }
+    let .Some(opened) = std.mem.take(mut fs.backing) else {
+        avi.file_states.insert(file_id, move fs)
+        return .Err(AVIERR_BADHANDLE)
+    }
+    let res = opened_read_contents(mut avi, mut opened, kind, false, false)
+    fs.backing = .Some(move opened)
+    match res {
+        .Ok(c) => {
+            let old = std.mem.replace(mut fs.chunks, move c.chunks)
+            avi_release_chunks(mut avi, old)
+            fs.flags = c.flags
+            fs.streams = move c.streams
+            fs.layout = move c.layout
+            avi.file_states.insert(file_id, move fs)
+            .Ok(())
+        }
+        .Err(hr) => {
+            avi.file_states.insert(file_id, move fs)
+            .Err(hr)
+        }
+    }
+}
+
+priv fn avi_ensure_stream_indexed(mut avi: AviState, handle: u64, samples: bool) -> Option<Result<(u64, u64), i32>> needs { DshowVfw2Host } {
+    let .Some((fid, sidx, _)) = avi_native_stream(avi, handle) else { return .None }
+    let need = samples || match avi.file_states.get_view(fid) {
+        .Some(fs) => sidx < fs.streams.len() && (fs.streams[sidx].dw_flags & AVISTREAMINFO_FORMATCHANGES) != 0u32
+        .None => { return .None }
+    }
+    if need {
+        if avi_fs_ensure_samples(mut avi, fid) is .Err(hr) { return .Some(.Err(hr)) }
+    }
+    let valid = match avi.file_states.get_view(fid) {
+        .Some(fs) => sidx < fs.streams.len()
+        .None => false
+    }
+    if valid { .Some(.Ok((fid, sidx))) } else { .None }
+}

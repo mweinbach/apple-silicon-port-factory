@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{avifil32,mciavi32,mciqtz32,mciwave,
+// msvfw32,qcap} unit tests (LGPL-2.1-or-later).
+// Copyright 1998-2002 Eric Pouech, 1999 Marcus Meissner,
+// 2002-2003 Michael Günnewig, 2004 Christian Costa,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Stateful `MockDshowHost` (backed by a guest-memory slab) and integration
+/// tests covering bridged `mciavi32`, `mciqtz32`, `mciwave`, `msvfw32`,
+/// `qcap`, `avifil32` (AVI/WAVE RIFF roundtrip, deferred `OF_PARSE`,
+/// `IPersistFile`, `DeleteStream`, `IGetFrame`, `CreateEditableStream` paste,
+/// `AVIMakeCompressedStream`, `AVISaveVA`, clipboard, `AVIFileInit`/`Exit`),
+/// and `destroy_with_host` cleanup.
+namespace win32_t3_dshow_vfw_2
+
+priv const M_SLAB_LEN: u64 = 524288u64 // 512 KiB
+
+// Control registers (`cfg + 0x0000..0x0200`)
+priv const M_TID: u64 = 0x0000u64
+priv const M_CLOCK: u64 = 0x0008u64
+priv const M_OLE_FAIL: u64 = 0x0010u64
+priv const M_OLE_INITS: u64 = 0x0018u64
+priv const M_OLE_UNINITS: u64 = 0x0020u64
+priv const M_BUMP: u64 = 0x0028u64
+priv const M_MEM_COUNT: u64 = 0x0030u64
+priv const M_HEAP_FREES: u64 = 0x0038u64
+priv const M_CLIP_OPEN: u64 = 0x0040u64
+priv const M_CLIP_COUNT: u64 = 0x0048u64
+priv const M_VFS_READS: u64 = 0x0050u64
+priv const M_VFS_WRITES: u64 = 0x0058u64
+priv const M_VFS_CLOSES: u64 = 0x0060u64
+priv const M_VFS_ALLOC_CAP: u64 = 0x0068u64
+priv const M_VFS_COPY: u64 = 0x0070u64
+priv const M_VFS_FD_NEXT: u64 = 0x0078u64
+priv const M_GDI_NEXT: u64 = 0x0080u64
+priv const M_GDI_BLTS: u64 = 0x0088u64
+priv const M_GDI_DEL_DC: u64 = 0x0090u64
+priv const M_GDI_DEL_OBJ: u64 = 0x0098u64
+priv const M_USER_REG: u64 = 0x00A0u64
+priv const M_USER_WIN: u64 = 0x00A8u64
+priv const M_USER_DEF: u64 = 0x00B0u64
+priv const M_COMDLG_RET: u64 = 0x00B8u64
+priv const M_FG_STATE: u64 = 0x00C0u64
+priv const M_FG_DUR: u64 = 0x00C8u64
+priv const M_FG_POS: u64 = 0x00D0u64
+priv const M_FG_RENDERS: u64 = 0x00D8u64
+priv const M_FG_ADDS: u64 = 0x00E0u64
+priv const M_FG_RELEASES: u64 = 0x00E8u64
+priv const M_FG_ADDREFS: u64 = 0x00F0u64
+priv const M_PIN_DETACHES: u64 = 0x00F8u64
+priv const M_DRV_CALLS: u64 = 0x0100u64
+priv const M_DRV_LAST: u64 = 0x0108u64
+priv const M_PROG_CALLS: u64 = 0x0110u64
+
+// Sub-regions inside `cfg` slab
+priv const M_MEM_TAB: u64 = 0x0400u64 // 64 * 24B = [ptr, size, alive]
+priv const M_CLIP_TAB: u64 = 0x0A00u64 // 16 * 16B = [fmt, handle]
+priv const M_FD_TAB: u64 = 0x0B00u64 // 64 * 8B = file slot + 1
+priv const M_VTBL_FG: u64 = 0x1000u64
+priv const M_VTBL_MS: u64 = 0x1100u64
+priv const M_VTBL_MC: u64 = 0x1200u64
+priv const M_VTBL_PIN: u64 = 0x1300u64
+priv const M_OBJ_FG: u64 = 0x1400u64
+priv const M_OBJ_MS: u64 = 0x1408u64
+priv const M_OBJ_MC: u64 = 0x1410u64
+priv const M_OBJ_PIN: u64 = 0x1418u64
+priv const M_OBJ_ENUM: u64 = 0x1420u64
+priv const M_OBJ_STDF: u64 = 0x1428u64
+priv const M_BUMP_START: u64 = 0x1_0000u64
+priv const M_BUMP_END: u64 = 0x3_0000u64
+priv const M_WORK: u64 = 0x3_0000u64 // 64 KiB scratch for test buffers
+priv const M_VFS_BASE: u64 = 0x4_0000u64 // 4 * 64 KiB file slots
+priv const M_VFS_SLOT_SZ: u64 = 0x1_0000u64
+priv const M_VFS_SLOTS: u64 = 4u64
+priv const M_VFS_HDR: u64 = 256u64
+
+// Synthetic mock callback VAs (top byte 0x00, outside slot 0x98)
+priv const MFG_BASE: u64 = 0x0000_0000_2200_0000u64
+priv const MMS_BASE: u64 = 0x0000_0000_2200_1000u64
+priv const MMC_BASE: u64 = 0x0000_0000_2200_2000u64
+priv const MPIN_BASE: u64 = 0x0000_0000_2200_3000u64
+priv const MDRV_PROC: u64 = 0x0000_0000_2200_4000u64
+priv const MPROG_CB: u64 = 0x0000_0000_2200_4010u64
+
+priv fn m_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = rd_u64_raw(cfg + off) + 1u64
+    wr_u64_raw(cfg + off, v)
+    v
+}
+
+priv fn m_init_cfg() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cfg) = try port_guest_mem.vm_alloc(0u64, M_SLAB_LEN, port_guest_mem.PROT_RW, false) else {
+        assert false
+        return 0u64
+    }
+    wr_u64_raw(cfg + M_TID, 7u64)
+    wr_u64_raw(cfg + M_BUMP, cfg + M_BUMP_START)
+    wr_u64_raw(cfg + M_VFS_FD_NEXT, 1u64)
+    wr_u64_raw(cfg + M_GDI_NEXT, 0x3000u64)
+    wr_u64_raw(cfg + M_FG_DUR, 20_000_000u64) // 2000 ms in 100ns units
+    for s in 0u64..18u64 {
+        wr_u64_raw(cfg + M_VTBL_FG + s * 8u64, MFG_BASE + s * 16u64)
+        wr_u64_raw(cfg + M_VTBL_MS + s * 8u64, MMS_BASE + s * 16u64)
+        wr_u64_raw(cfg + M_VTBL_MC + s * 8u64, MMC_BASE + s * 16u64)
+        wr_u64_raw(cfg + M_VTBL_PIN + s * 8u64, MPIN_BASE + s * 16u64)
+    }
+    wr_u64_raw(cfg + M_OBJ_FG, cfg + M_VTBL_FG)
+    wr_u64_raw(cfg + M_OBJ_MS, cfg + M_VTBL_MS)
+    wr_u64_raw(cfg + M_OBJ_MC, cfg + M_VTBL_MC)
+    wr_u64_raw(cfg + M_OBJ_PIN, cfg + M_VTBL_PIN)
+    wr_u64_raw(cfg + M_OBJ_ENUM, cfg + M_VTBL_PIN)
+    wr_u64_raw(cfg + M_OBJ_STDF, cfg + M_VTBL_PIN)
+    cfg
+}
+
+priv fn m_free_cfg(cfg: u64) needs { port_guest_mem.GuestMemSys } {
+    if cfg != 0u64 {
+        let _ = (try port_guest_mem.vm_free(cfg, M_SLAB_LEN)).is_ok()
+    }
+}
+
+priv fn m_bump_alloc(cfg: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let want = if size == 0u64 { 16u64 } else { ((size + 15u64) / 16u64) * 16u64 }
+    let cur = rd_u64_raw(cfg + M_BUMP)
+    if cur + want > cfg + M_BUMP_END { return 0u64 }
+    wr_u64_raw(cfg + M_BUMP, cur + want)
+    let cnt = rd_u64_raw(cfg + M_MEM_COUNT)
+    if cnt < 64u64 {
+        let e = cfg + M_MEM_TAB + cnt * 24u64
+        wr_u64_raw(e + 0u64, cur)
+        wr_u64_raw(e + 8u64, size)
+        wr_u64_raw(e + 16u64, 1u64)
+        wr_u64_raw(cfg + M_MEM_COUNT, cnt + 1u64)
+    }
+    cur
+}
+
+priv fn m_vfs_find(cfg: u64, name: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let want = std.bytes.of_str(name)
+    for s in 0u64..M_VFS_SLOTS {
+        let base = cfg + M_VFS_BASE + s * M_VFS_SLOT_SZ
+        if rd_u64_raw(base) == 0u64 { continue }
+        let nlen = rd_u64_raw(base + 16u64)
+        if nlen != want.len() { continue }
+        let eq = for i in 0u64..nlen {
+            if rd_u8_raw(base + 32u64 + i) != want[i] { break false }
+        } else { true }
+        if eq { return .Some(s) }
+    }
+    .None
+}
+
+priv fn m_vfs_seed(cfg: u64, name: str, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let slot = match m_vfs_find(cfg, name) {
+        .Some(s) => s
+        .None => {
+            let found = for s in 0u64..M_VFS_SLOTS {
+                if rd_u64_raw(cfg + M_VFS_BASE + s * M_VFS_SLOT_SZ) == 0u64 { break s }
+            } else { M_VFS_SLOTS }
+            assert found < M_VFS_SLOTS
+            found
+        }
+    }
+    let base = cfg + M_VFS_BASE + slot * M_VFS_SLOT_SZ
+    let nb = std.bytes.of_str(name)
+    wr_u64_raw(base + 0u64, 1u64)
+    wr_u64_raw(base + 8u64, data.len())
+    wr_u64_raw(base + 16u64, nb.len())
+    wr_u64_raw(base + 24u64, rd_u64_raw(base + 24u64) + 1u64)
+    guest_write_slice(base + 32u64, nb.view_of())
+    if !data.is_empty() {
+        guest_write_slice(base + M_VFS_HDR, data)
+    }
+    slot
+}
+
+priv fn m_vfs_read_slot(cfg: u64, slot: u64, off: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let base = cfg + M_VFS_BASE + slot * M_VFS_SLOT_SZ
+    let flen = rd_u64_raw(base + 8u64)
+    if off >= flen { return [] }
+    let take = min_u64(len, flen - off)
+    guest_read_vec(base + M_VFS_HDR + off, take)
+}
+
+priv layer MockDshowHost(cfg: u64): DshowVfw2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < MIN_USER_ADDR { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn string_page_prefix(addr: u64, max_len: u64) -> u64 {
+        if addr < MIN_USER_ADDR { 0u64 } else { max_len }
+    }
+    fn call_guest8(
+        fn_va: u64,
+        _a0: u64, a1: u64, a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == MDRV_PROC {
+            let _ = m_inc(cfg, M_DRV_CALLS)
+            wr_u64_raw(cfg + M_DRV_LAST, a2)
+            let msg = low_u32(a2)
+            if msg == DRV_OPEN { return .Some(0x77u64) }
+            if msg == DRV_CLOSE { return .Some(1u64) }
+            if msg == ICM_COMPRESS_QUERY { return .Some(ICERR_OK.cast_unsigned()) }
+            return .Some(0u64)
+        }
+        if fn_va == MPROG_CB {
+            let _ = m_inc(cfg, M_PROG_CALLS)
+            return .Some(0u64)
+        }
+        if fn_va >= MFG_BASE && fn_va < MFG_BASE + 18u64 * 16u64 {
+            let s = (fn_va - MFG_BASE) / 16u64
+            if s == 0u64 {
+                let iid = t_rd_guid(a1)
+                if guid_eq(iid, iid_imedia_seeking()) {
+                    let _ = m_inc(cfg, M_FG_ADDREFS)
+                    wr_u64_raw(a2, cfg + M_OBJ_MS)
+                    return .Some(0u64)
+                }
+                if guid_eq(iid, iid_imedia_control()) {
+                    let _ = m_inc(cfg, M_FG_ADDREFS)
+                    wr_u64_raw(a2, cfg + M_OBJ_MC)
+                    return .Some(0u64)
+                }
+                if guid_eq(iid, iid_igraph_builder()) || guid_eq(iid, iid_iunknown()) {
+                    let _ = m_inc(cfg, M_FG_ADDREFS)
+                    wr_u64_raw(a2, cfg + M_OBJ_FG)
+                    return .Some(0u64)
+                }
+                wr_u64_raw(a2, 0u64)
+                return .Some(i32_to_rax(E_NOINTERFACE))
+            }
+            if s == 1u64 { return .Some(m_inc(cfg, M_FG_ADDREFS)) }
+            if s == 2u64 {
+                let _ = m_inc(cfg, M_FG_RELEASES)
+                return .Some(0u64)
+            }
+            if s == 3u64 {
+                let _ = m_inc(cfg, M_FG_ADDS)
+                return .Some(0u64)
+            }
+            if s == 13u64 {
+                let _ = m_inc(cfg, M_FG_RENDERS)
+                return .Some(0u64)
+            }
+            return .Some(0u64)
+        }
+        if fn_va >= MMS_BASE && fn_va < MMS_BASE + 18u64 * 16u64 {
+            let s = (fn_va - MMS_BASE) / 16u64
+            if s == 1u64 { return .Some(m_inc(cfg, M_FG_ADDREFS)) }
+            if s == 2u64 {
+                let _ = m_inc(cfg, M_FG_RELEASES)
+                return .Some(0u64)
+            }
+            if s == 10u64 {
+                wr_u64_raw(a1, rd_u64_raw(cfg + M_FG_DUR))
+                return .Some(0u64)
+            }
+            if s == 12u64 {
+                wr_u64_raw(a1, rd_u64_raw(cfg + M_FG_POS))
+                return .Some(0u64)
+            }
+            if s == 14u64 && a1 != 0u64 {
+                wr_u64_raw(cfg + M_FG_POS, rd_u64_raw(a1))
+                return .Some(0u64)
+            }
+            return .Some(0u64)
+        }
+        if fn_va >= MMC_BASE && fn_va < MMC_BASE + 18u64 * 16u64 {
+            let s = (fn_va - MMC_BASE) / 16u64
+            if s == 1u64 { return .Some(m_inc(cfg, M_FG_ADDREFS)) }
+            if s == 2u64 {
+                let _ = m_inc(cfg, M_FG_RELEASES)
+                return .Some(0u64)
+            }
+            if s == 7u64 { wr_u64_raw(cfg + M_FG_STATE, DS_STATE_RUNNING.to_u64()) }
+            else if s == 8u64 { wr_u64_raw(cfg + M_FG_STATE, DS_STATE_PAUSED.to_u64()) }
+            else if s == 9u64 { wr_u64_raw(cfg + M_FG_STATE, DS_STATE_STOPPED.to_u64()) }
+            else if s == 10u64 { wr_u32_raw(a2, low_u32(rd_u64_raw(cfg + M_FG_STATE))) }
+            return .Some(0u64)
+        }
+        if fn_va >= MPIN_BASE && fn_va < MPIN_BASE + 18u64 * 16u64 {
+            let s = (fn_va - MPIN_BASE) / 16u64
+            if s == 1u64 { return .Some(m_inc(cfg, M_FG_ADDREFS)) }
+            if s == 2u64 {
+                let _ = m_inc(cfg, M_FG_RELEASES)
+                return .Some(0u64)
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn current_tid() -> u32 { low_u32(rd_u64_raw(cfg + M_TID)) }
+    fn monotonic_ms() -> u64 { rd_u64_raw(cfg + M_CLOCK) }
+
+    fn ole_initialize() -> i32 {
+        let _ = m_inc(cfg, M_OLE_INITS)
+        if rd_u64_raw(cfg + M_OLE_FAIL) != 0u64 { E_FAIL } else { S_OK }
+    }
+    fn ole_uninitialize() { let _ = m_inc(cfg, M_OLE_UNINITS) }
+    fn co_create_instance(_clsid: Guid16, _outer: u64, _clsctx: u32, _iid: Guid16) -> Result<u64, i32> {
+        .Err(REGDB_E_CLASSNOTREG)
+    }
+    fn co_task_mem_alloc(size: u64) -> u64 { m_bump_alloc(cfg, size) }
+    fn co_task_mem_free(_ptr: u64) {}
+    fn quartz_create_instance(clsid: Guid16, _iid: Guid16) -> Result<u64, i32> {
+        if guid_eq(clsid, clsid_filter_graph()) {
+            let _ = m_inc(cfg, M_FG_ADDREFS)
+            return .Ok(cfg + M_OBJ_FG)
+        }
+        .Err(E_FAIL)
+    }
+    fn quartz_create_enum_pins(_pins: Vec<u64>) -> u64 { cfg + M_OBJ_ENUM }
+    fn quartz_create_pin(_owner: u64, _name: str, _dir: u32) -> u64 {
+        let _ = m_inc(cfg, M_FG_ADDREFS)
+        cfg + M_OBJ_PIN
+    }
+    fn quartz_detach_pin_owner(_pin: u64) { let _ = m_inc(cfg, M_PIN_DETACHES) }
+    fn quartz_create_standard_filter(
+        _clsid: Guid16, _name: str, _pins: Vec<PinSpec>, _misc: u32, _iid: Guid16,
+    ) -> Result<u64, i32> {
+        .Ok(cfg + M_OBJ_STDF)
+    }
+
+    fn global_alloc(_flags: u32, size: u64) -> u64 { m_bump_alloc(cfg, size) }
+    fn global_lock(hmem: u64) -> u64 { hmem }
+    fn global_unlock(_hmem: u64) -> bool { true }
+    fn global_size(hmem: u64) -> u64 {
+        let cnt = rd_u64_raw(cfg + M_MEM_COUNT)
+        for i in 0u64..cnt {
+            let e = cfg + M_MEM_TAB + i * 24u64
+            if rd_u64_raw(e) == hmem && rd_u64_raw(e + 16u64) != 0u64 {
+                return rd_u64_raw(e + 8u64)
+            }
+        }
+        0u64
+    }
+    fn global_free(hmem: u64) -> u64 {
+        let cnt = rd_u64_raw(cfg + M_MEM_COUNT)
+        for i in 0u64..cnt {
+            let e = cfg + M_MEM_TAB + i * 24u64
+            if rd_u64_raw(e) == hmem && rd_u64_raw(e + 16u64) != 0u64 {
+                wr_u64_raw(e + 16u64, 0u64)
+                return 0u64
+            }
+        }
+        hmem
+    }
+    fn heap_size(ptr: u64) -> Option<u64> {
+        let cnt = rd_u64_raw(cfg + M_MEM_COUNT)
+        for i in 0u64..cnt {
+            let e = cfg + M_MEM_TAB + i * 24u64
+            if rd_u64_raw(e) == ptr && rd_u64_raw(e + 16u64) != 0u64 {
+                return .Some(rd_u64_raw(e + 8u64))
+            }
+        }
+        .None
+    }
+    fn heap_free(ptr: u64) -> bool {
+        let cnt = rd_u64_raw(cfg + M_MEM_COUNT)
+        for i in 0u64..cnt {
+            let e = cfg + M_MEM_TAB + i * 24u64
+            if rd_u64_raw(e) == ptr && rd_u64_raw(e + 16u64) != 0u64 {
+                wr_u64_raw(e + 16u64, 0u64)
+                let _ = m_inc(cfg, M_HEAP_FREES)
+                return true
+            }
+        }
+        false
+    }
+
+    fn vfs_open(win_path: str, _access: u32, _share: u32, create: bool) -> Result<u64, i32> {
+        let slot = match m_vfs_find(cfg, win_path) {
+            .Some(s) => s
+            .None => {
+                if !create { return .Err(AVIERR_FILEOPEN) }
+                m_vfs_seed(cfg, win_path, [])
+            }
+        }
+        let fd = rd_u64_raw(cfg + M_VFS_FD_NEXT)
+        if fd >= 64u64 { return .Err(AVIERR_MEMORY) }
+        wr_u64_raw(cfg + M_VFS_FD_NEXT, fd + 1u64)
+        wr_u64_raw(cfg + M_FD_TAB + fd * 8u64, slot + 1u64)
+        .Ok(fd)
+    }
+    fn vfs_stat(fd: u64) -> Option<FileStamp> {
+        if fd == 0u64 || fd >= 64u64 { return .None }
+        let sp = rd_u64_raw(cfg + M_FD_TAB + fd * 8u64)
+        if sp == 0u64 { return .None }
+        let base = cfg + M_VFS_BASE + (sp - 1u64) * M_VFS_SLOT_SZ
+        .Some(FileStamp { length: rd_u64_raw(base + 8u64), mtime_sec: rd_u64_raw(base + 24u64).cast_signed(), mtime_nsec: 0u32 })
+    }
+    fn vfs_read_at(fd: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if fd == 0u64 || fd >= 64u64 { return .None }
+        let sp = rd_u64_raw(cfg + M_FD_TAB + fd * 8u64)
+        if sp == 0u64 { return .None }
+        let _ = m_inc(cfg, M_VFS_READS)
+        .Some(m_vfs_read_slot(cfg, sp - 1u64, offset, len))
+    }
+    fn vfs_write_all(fd: u64, bytes: Vec<u8>) -> bool {
+        if fd == 0u64 || fd >= 64u64 { return false }
+        let sp = rd_u64_raw(cfg + M_FD_TAB + fd * 8u64)
+        if sp == 0u64 || bytes.len() > M_VFS_SLOT_SZ - M_VFS_HDR { return false }
+        let base = cfg + M_VFS_BASE + (sp - 1u64) * M_VFS_SLOT_SZ
+        wr_u64_raw(base + 8u64, bytes.len())
+        wr_u64_raw(base + 24u64, rd_u64_raw(base + 24u64) + 1u64)
+        if !bytes.is_empty() { guest_write_slice(base + M_VFS_HDR, bytes.view_of()) }
+        let _ = m_inc(cfg, M_VFS_WRITES)
+        true
+    }
+    fn vfs_set_len(fd: u64, len: u64) -> bool {
+        if fd == 0u64 || fd >= 64u64 { return false }
+        let sp = rd_u64_raw(cfg + M_FD_TAB + fd * 8u64)
+        if sp == 0u64 { return false }
+        wr_u64_raw(cfg + M_VFS_BASE + (sp - 1u64) * M_VFS_SLOT_SZ + 8u64, len)
+        true
+    }
+    fn vfs_close(fd: u64) {
+        if fd > 0u64 && fd < 64u64 {
+            wr_u64_raw(cfg + M_FD_TAB + fd * 8u64, 0u64)
+            let _ = m_inc(cfg, M_VFS_CLOSES)
+        }
+    }
+    fn vfs_read_file_head(win_path: str, max_bytes: u64) -> Option<FileHead> {
+        let .Some(s) = m_vfs_find(cfg, win_path) else { return .None }
+        let total = rd_u64_raw(cfg + M_VFS_BASE + s * M_VFS_SLOT_SZ + 8u64)
+        .Some(FileHead { data: m_vfs_read_slot(cfg, s, 0u64, max_bytes), total_len: total })
+    }
+    fn vfs_alloc_cap_file(_win_path: str, _size: u64) -> i32 {
+        let _ = m_inc(cfg, M_VFS_ALLOC_CAP)
+        S_OK
+    }
+    fn vfs_copy_file(_old: str, _new: str) -> i32 {
+        let _ = m_inc(cfg, M_VFS_COPY)
+        S_OK
+    }
+
+    fn open_clipboard(_hwnd: u64) -> bool {
+        wr_u64_raw(cfg + M_CLIP_OPEN, 1u64)
+        true
+    }
+    fn close_clipboard() -> bool {
+        wr_u64_raw(cfg + M_CLIP_OPEN, 0u64)
+        true
+    }
+    fn empty_clipboard() -> bool {
+        wr_u64_raw(cfg + M_CLIP_COUNT, 0u64)
+        true
+    }
+    fn get_clipboard_data(format: u32) -> u64 {
+        let cnt = rd_u64_raw(cfg + M_CLIP_COUNT)
+        for i in 0u64..cnt {
+            let e = cfg + M_CLIP_TAB + i * 16u64
+            if rd_u64_raw(e) == format.to_u64() { return rd_u64_raw(e + 8u64) }
+        }
+        0u64
+    }
+    fn set_clipboard_data(format: u32, handle: u64) -> u64 {
+        let cnt = rd_u64_raw(cfg + M_CLIP_COUNT)
+        if cnt >= 16u64 { return 0u64 }
+        let e = cfg + M_CLIP_TAB + cnt * 16u64
+        wr_u64_raw(e, format.to_u64())
+        wr_u64_raw(e + 8u64, handle)
+        wr_u64_raw(cfg + M_CLIP_COUNT, cnt + 1u64)
+        handle
+    }
+
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { m_inc(cfg, M_GDI_NEXT) }
+    fn gdi_create_dib_section(_hdc: u64, bmi_va: u64, _usage: u32) -> DibSectionResult {
+        let bi = rd_bih(bmi_va)
+        let sz = max_u64(vfw_dib_image_size(bi.bi_width, bi.bi_height, bi.bi_bit_count).to_u64(), 16u64)
+        DibSectionResult { hbitmap: m_inc(cfg, M_GDI_NEXT), bits_va: m_bump_alloc(cfg, sz) }
+    }
+    fn gdi_select_object(_hdc: u64, _hobj: u64) -> u64 { 0x3FFFu64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool {
+        let _ = m_inc(cfg, M_GDI_DEL_DC)
+        true
+    }
+    fn gdi_delete_object(_hobj: u64) -> bool {
+        let _ = m_inc(cfg, M_GDI_DEL_OBJ)
+        true
+    }
+    fn gdi_create_palette(_logpal_va: u64) -> u64 { m_inc(cfg, M_GDI_NEXT) }
+    fn gdi_stretch_blt(
+        _dst_dc: u64, _xd: i32, _yd: i32, _wd: i32, _hd: i32,
+        _src_dc: u64, _xs: i32, _ys: i32, _ws: i32, _hs: i32, _rop: u32,
+    ) -> bool {
+        let _ = m_inc(cfg, M_GDI_BLTS)
+        true
+    }
+    fn user_register_class_w(
+        _style: u32, _wndproc: u64, _ce: i32, _we: i32, _bg: u64, _name: str,
+    ) -> u16 {
+        let _ = m_inc(cfg, M_USER_REG)
+        1u16
+    }
+    fn user_create_window_ex_w(
+        _ex: u32, _cls: str, _title: str, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32,
+        _parent: u64, _hinst: u64, _param: u64,
+    ) -> u64 { 0x8000u64 + m_inc(cfg, M_USER_WIN) }
+    fn user_def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 {
+        let _ = m_inc(cfg, M_USER_DEF)
+        0i64
+    }
+    fn comdlg_get_open_file_name_a(_lpofn: u64) -> i32 { low_i32(rd_u64_raw(cfg + M_COMDLG_RET)) }
+    fn comdlg_get_open_file_name_w(_lpofn: u64) -> i32 { low_i32(rd_u64_raw(cfg + M_COMDLG_RET)) }
+    fn comdlg_get_save_file_name_a(_lpofn: u64) -> i32 { low_i32(rd_u64_raw(cfg + M_COMDLG_RET)) }
+    fn comdlg_get_save_file_name_w(_lpofn: u64) -> i32 { low_i32(rd_u64_raw(cfg + M_COMDLG_RET)) }
+}
+
+priv fn m_make_wav_pcm(sample_rate: u32, data_len: u32) -> Vec<u8> {
+    let total = 36u32 + data_len
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_len.to_u64())
+    b.push_str("RIFF")
+    b.push_u32_le(total)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16) // PCM
+    b.push_u16_le(1u16) // mono
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(sample_rate * 2u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for _ in 0u32..data_len { b.push_byte(0x10u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "mock mciqtz mciwave and msvfw32 bridged flows" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = m_init_cfg()
+        defer { m_free_cfg(cfg) }
+        let wav = m_make_wav_pcm(8000u32, 16000u32) // 1000 ms
+        let _ = m_vfs_seed(cfg, "C:\\tone.wav", wav.view_of())
+
+        provide { MockDshowHost(cfg) } {
+            let .Ok(state) = try new() else {
+                assert false
+                return
+            }
+            let w = cfg + M_WORK
+            let open_p = w + 0x100u64
+            let drv_p = w + 0x140u64
+            let st_p = w + 0x180u64
+            let path_va = w + 0x200u64
+
+            // mciqtz32 open + RenderFile + play/pause/status + close releases graph
+            let _ = write_wide_z(path_va, 64u64, "C:\\clip.mpg")
+            let qid = mciqtz_driver_proc(mut state, 0u64, 0u64, DRV_OPEN, 0i64, open_p.cast_signed()).cast_unsigned()
+            wr_u64_raw(drv_p + 20u64, path_va)
+            assert mciqtz_driver_proc(mut state, qid, 0u64, MCI_OPEN_DRIVER, MCI_OPEN_ELEMENT.to_i64(), drv_p.cast_signed()) == 0i64
+            assert rd_u64_raw(cfg + M_FG_RENDERS) == 1u64
+            wr_u32_raw(st_p + 16u64, MCI_STATUS_LENGTH)
+            assert mciqtz_driver_proc(mut state, qid, 0u64, MCI_STATUS, MCI_STATUS_ITEM.to_i64(), st_p.cast_signed()) == MCI_INTEGER_RETURNED
+            assert rd_u64_raw(st_p + 8u64) == 2000u64
+            assert mciqtz_driver_proc(mut state, qid, 0u64, MCI_PLAY, 0i64, 0i64) == 0i64
+            assert rd_u64_raw(cfg + M_FG_STATE) == DS_STATE_RUNNING.to_u64()
+            assert mciqtz_driver_proc(mut state, qid, 0u64, MCI_PAUSE, 0i64, 0i64) == 0i64
+            assert rd_u64_raw(cfg + M_FG_STATE) == DS_STATE_PAUSED.to_u64()
+            assert mciqtz_driver_proc(mut state, qid, 0u64, DRV_CLOSE, 0i64, 0i64) == 1i64
+            assert rd_u64_raw(cfg + M_FG_RELEASES) == rd_u64_raw(cfg + M_FG_ADDREFS)
+
+            // mciwave open + play clock advance + pause + close
+            let _ = write_wide_z(path_va, 64u64, "C:\\tone.wav")
+            let wid = mciwave_driver_proc(mut state, 0u64, 0u64, DRV_OPEN, 0i64, open_p.cast_signed()).cast_unsigned()
+            assert mciwave_driver_proc(mut state, wid, 0u64, MCI_OPEN_DRIVER, MCI_OPEN_ELEMENT.to_i64(), drv_p.cast_signed()) == 0i64
+            wr_u32_raw(st_p + 16u64, MCI_STATUS_LENGTH)
+            assert mciwave_driver_proc(mut state, wid, 0u64, MCI_STATUS, MCI_STATUS_ITEM.to_i64(), st_p.cast_signed()) == 0i64
+            assert rd_u64_raw(st_p + 8u64) == 1000u64
+            wr_u64_raw(cfg + M_CLOCK, 100u64)
+            assert mciwave_driver_proc(mut state, wid, 0u64, MCI_PLAY, 0i64, 0i64) == 0i64
+            wr_u64_raw(cfg + M_CLOCK, 350u64)
+            wr_u32_raw(st_p + 16u64, MCI_STATUS_POSITION)
+            assert mciwave_driver_proc(mut state, wid, 0u64, MCI_STATUS, MCI_STATUS_ITEM.to_i64(), st_p.cast_signed()) == 0i64
+            assert rd_u64_raw(st_p + 8u64) == 250u64
+            assert mciwave_driver_proc(mut state, wid, 0u64, DRV_CLOSE, 0i64, 0i64) == DRVCNF_OK
+
+            // msvfw32: ICOpenFunction -> guest DRIVERPROC, DrawDib GDI, MCIWndCreateA/W, ComDlg
+            let custom = make_fourcc(0x4Du8, 0x4Fu8, 0x43u8, 0x4Bu8)
+            let hic = ic_open_function(mut state, ICTYPE_VIDEO, custom, ICMODE_COMPRESS, MDRV_PROC)
+            assert hic != 0u64
+            assert rd_u64_raw(cfg + M_DRV_CALLS) >= 1u64
+            assert ic_close(mut state, hic) == ICERR_OK
+
+            let hdd = draw_dib_open(mut state)
+            let bi = w + 0x300u64
+            let px = w + 0x400u64
+            wr_bih(bi, t_bih_rgb(2i32, 2i32, 32u16, BI_RGB, 16u32))
+            assert draw_dib_draw(mut state, hdd, 0x1234u64, 0i32, 0i32, 2i32, 2i32, bi, px, 0i32, 0i32, 2i32, 2i32, 0u32) == WIN_TRUE
+            assert rd_u64_raw(cfg + M_GDI_BLTS) == 1u64
+
+            let fn_a = w + 0x500u64
+            let _ = write_ansi_z(fn_a, 32u64, "movie.avi")
+            let hwnd = mciwnd_create_a(mut state, 0u64, 0u64, 0u32, fn_a)
+            assert hwnd != 0u64
+            assert rd_u64_raw(cfg + M_USER_REG) >= 1u64
+            let out_w = w + 0x600u64
+            assert mciwnd_proc(mut state, hwnd, MCIWNDM_GETFILENAMEW, 32u64, out_w.cast_signed()) == 0i64
+            assert read_wide_z_raw(out_w, 32u64) == "movie.avi"
+            let _ = mciwnd_proc(mut state, hwnd, WM_NCDESTROY, 0u64, 0i64)
+            assert rd_u64_raw(cfg + M_USER_DEF) == 1u64
+
+            wr_u64_raw(cfg + M_COMDLG_RET, 1u64)
+            assert low_i32(t_call(mut state, DLL_MSVFW32, "GetOpenFileNamePreviewW", 0u64, 0u64, 0u64, 0u64, 0u64)) == 1i32
+            assert low_i32(t_call(mut state, DLL_MSVFW32, "GetSaveFileNamePreviewA", 0u64, 0u64, 0u64, 0u64, 0u64)) == 1i32
+
+            // qcap: CaptureGraphBuilder2 SetOutputFileName + AllocCapFile + CopyCaptureFile + SmartTee
+            let cgb_out = w + 0x7F0u64
+            assert qcap_create_instance(mut state, clsid_capture_graph_builder2(), iid_icapture_graph_builder2(), 0u64, cgb_out) == .Some(S_OK)
+            let cgb = rd_u64_raw(cgb_out)
+            let out_name = w + 0x700u64
+            let _ = write_wide_z(out_name, 64u64, "C:\\cap.avi")
+            let ppf = w + 0x800u64
+            let pps = w + 0x808u64
+            let stk = w + 0x820u64
+            t_write_stack(stk, [pps])
+            assert low_i32(t_call_com(mut state, cgb, 5u64, 0u64, out_name, ppf, stk)) == S_OK
+            let mux_f = rd_u64_raw(ppf)
+            let sink_f = rd_u64_raw(pps)
+            assert mux_f != 0u64 && sink_f != 0u64
+            assert rd_u64_raw(cfg + M_FG_ADDS) >= 2u64
+            let cur_fn_ptr = w + 0x840u64
+            assert low_i32(t_call_com(mut state, sink_f, 4u64, cur_fn_ptr, 0u64, 0u64, 0u64)) == S_OK
+            assert read_wide_z_raw(rd_u64_raw(cur_fn_ptr), 64u64) == "C:\\cap.avi"
+            assert low_i32(t_call_com(mut state, cgb, 9u64, out_name, 4096u64, 0u64, 0u64)) == S_OK
+            assert low_i32(t_call_com(mut state, cgb, 10u64, out_name, out_name, 0u64, 0u64)) == S_OK
+            assert rd_u64_raw(cfg + M_VFS_ALLOC_CAP) == 1u64
+            assert rd_u64_raw(cfg + M_VFS_COPY) == 1u64
+            assert qcap_create_instance(mut state, clsid_smart_tee(), iid_ibase_filter(), 0u64, cgb_out) == .Some(S_OK)
+            assert rd_u64_raw(cgb_out) == cfg + M_OBJ_STDF
+            let _ = t_call_com(mut state, sink_f, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_call_com(mut state, mux_f, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Leave `hdd` and `cgb` open so destroy_with_host cleans up GDI & external COM refs
+            state.destroy_with_host()
+            assert rd_u64_raw(cfg + M_GDI_DEL_DC) == 1u64
+            assert rd_u64_raw(cfg + M_GDI_DEL_OBJ) == 1u64
+            assert rd_u64_raw(cfg + M_FG_RELEASES) == rd_u64_raw(cfg + M_FG_ADDREFS)
+        }
+    }
+}
+
+test "mock avifil32 riff roundtrip parse getframe edit save clipboard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = m_init_cfg()
+        defer { m_free_cfg(cfg) }
+
+        provide { MockDshowHost(cfg) } {
+            let .Ok(state) = try new() else {
+                assert false
+                return
+            }
+            defer { state.destroy_with_host() }
+            let w = cfg + M_WORK
+
+            // AVIFileInit / Exit balance (including failed OleInitialize + on_thread_exit)
+            avi_file_init(mut state)
+            assert rd_u64_raw(cfg + M_OLE_INITS) == 1u64
+            avi_file_exit(mut state)
+            assert rd_u64_raw(cfg + M_OLE_UNINITS) == 1u64
+            wr_u64_raw(cfg + M_OLE_FAIL, 1u64)
+            avi_file_init(mut state)
+            avi_file_exit(mut state)
+            assert rd_u64_raw(cfg + M_OLE_UNINITS) == 1u64
+            wr_u64_raw(cfg + M_OLE_FAIL, 0u64)
+            avi_file_init(mut state)
+            on_thread_exit(mut state, 7u32)
+
+            // Create AVI file with 2x2 BGR24 video stream + 2 frames + extra data
+            let p_avi = w + 0x100u64
+            let _ = write_ansi_z(p_avi, 64u64, "C:\\test.avi")
+            let ppfile = w + 0x180u64
+            let ppavi = w + 0x188u64
+            assert avi_file_open_a(mut state, ppfile, p_avi, OF_CREATE | OF_WRITE, 0u64) == AVIERR_OK
+            let pf = rd_u64_raw(ppfile)
+            assert pf != 0u64
+
+            let si = w + 0x200u64
+            guest_zero(si, 140u64)
+            wr_u32_raw(si + 0u64, FCC_VIDS)
+            wr_u32_raw(si + 4u64, FCC_DIB)
+            wr_u32_raw(si + 20u64, 1u32) // scale
+            wr_u32_raw(si + 24u64, 10u32) // rate = 10 fps
+            wr_i32_raw(si + 60u64, 2i32) // right
+            wr_i32_raw(si + 64u64, 2i32) // bottom
+            let _ = write_ansi_z(si + 76u64, 64u64, "Video")
+            assert avi_file_create_stream_a(mut state, pf, ppavi, si) == AVIERR_OK
+            let ps = rd_u64_raw(ppavi)
+            let bi = w + 0x300u64
+            wr_bih(bi, t_bih_rgb(2i32, 2i32, 24u16, BI_RGB, 16u32))
+            assert avi_stream_set_format(mut state, ps, 0i32, bi, 40i32) == AVIERR_OK
+
+            let f0 = w + 0x400u64
+            let f1 = w + 0x420u64
+            for i in 0u64..16u64 {
+                wr_u8_raw(f0 + i, 0x22u8)
+                wr_u8_raw(f1 + i, 0x88u8)
+            }
+            assert avi_stream_write(mut state, ps, 0i32, 1i32, f0, 16i32, AVIIF_KEYFRAME, 0u64, 0u64) == AVIERR_OK
+            assert avi_file_end_record(mut state, pf) == AVIERR_OK
+            assert avi_stream_write(mut state, ps, 1i32, 1i32, f1, 16i32, AVIIF_KEYFRAME, 0u64, 0u64) == AVIERR_OK
+            let junk = make_fourcc(0x54u8, 0x41u8, 0x47u8, 0x31u8)
+            assert avi_file_write_data(mut state, pf, junk, f0, 4i32) == AVIERR_OK
+            assert avi_stream_write_data(mut state, ps, junk, f1, 4i32) == AVIERR_OK
+            assert avi_stream_release(mut state, ps) == 0u32
+            assert avi_file_release(mut state, pf) == 0u32
+            assert rd_u64_raw(cfg + M_VFS_WRITES) == 1u64
+            assert rd_u64_raw(cfg + M_VFS_CLOSES) >= 1u64
+
+            // Reopen with OF_PARSE, inspect stream info/timing/data, read frame via IGetFrame (BGR24 -> BGRA32)
+            assert avi_file_open_a(mut state, ppfile, p_avi, OF_PARSE, 0u64) == AVIERR_OK
+            let pf2 = rd_u64_raw(ppfile)
+            assert avi_file_get_stream(mut state, pf2, ppavi, FCC_VIDS, 0i32) == AVIERR_OK
+            let ps2 = rd_u64_raw(ppavi)
+            assert avi_stream_length(mut state, ps2) == 2i32
+            assert avi_stream_start(mut state, ps2) == 0i32
+            assert avi_stream_sample_to_time(mut state, ps2, 1i32) == 100i32
+            assert avi_stream_time_to_sample(mut state, ps2, 100i32) == 1i32
+
+            let dlen = w + 0x500u64
+            let dbuf = w + 0x510u64
+            wr_u32_raw(dlen, 16u32)
+            assert avi_file_read_data(mut state, pf2, junk, dbuf, dlen) == AVIERR_OK
+            assert rd_u8_raw(dbuf) == 0x22u8
+            wr_u32_raw(dlen, 16u32)
+            assert avi_stream_read_data(mut state, ps2, junk, dbuf, dlen) == AVIERR_OK
+            assert rd_u8_raw(dbuf) == 0x88u8
+
+            let want_bi = w + 0x540u64
+            wr_bih(want_bi, t_bih_rgb(2i32, 2i32, 32u16, BI_RGB, 16u32))
+            let pgf = avi_stream_get_frame_open(mut state, ps2, want_bi)
+            assert pgf != 0u64
+            let dib1 = avi_stream_get_frame(mut state, pgf, 1i32)
+            assert dib1 != 0u64
+            assert rd_u8_raw(dib1 + 40u64) == 0x88u8
+            assert avi_stream_get_frame_close(mut state, pgf) == AVIERR_OK
+
+            // IPersistFile: GetClassID + IsDirty + GetCurFile
+            let iid_va = w + 0x600u64
+            let ppv = w + 0x610u64
+            write_guid(iid_va, iid_ipersist_file())
+            assert low_i32(t_call_com(mut state, pf2, 0u64, iid_va, ppv, 0u64, 0u64)) == S_OK
+            let ipf = rd_u64_raw(ppv)
+            let cid = w + 0x620u64
+            assert low_i32(t_call_com(mut state, ipf, 3u64, cid, 0u64, 0u64, 0u64)) == S_OK
+            assert guid_eq(t_rd_guid(cid), clsid_avi_file())
+            assert low_i32(t_call_com(mut state, ipf, 4u64, 0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            let cur_p = w + 0x630u64
+            assert low_i32(t_call_com(mut state, ipf, 8u64, cur_p, 0u64, 0u64, 0u64)) == S_OK
+            assert read_wide_z_raw(rd_u64_raw(cur_p), 64u64) == "C:\\test.avi"
+            let _ = t_call_com(mut state, ipf, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Editable stream copy + paste + AVISaveVA with progress callback
+            assert create_editable_stream(mut state, ppv, ps2) == AVIERR_OK
+            let es = rd_u64_raw(ppv)
+            let pos_va = w + 0x640u64
+            let len_va = w + 0x644u64
+            wr_i32_raw(pos_va, 0i32)
+            wr_i32_raw(len_va, 1i32)
+            assert edit_stream_copy(mut state, es, pos_va, len_va, ppv) == AVIERR_OK
+            let clip = rd_u64_raw(ppv)
+            wr_i32_raw(pos_va, 2i32)
+            wr_i32_raw(len_va, 0i32)
+            assert edit_stream_paste(mut state, es, pos_va, len_va, clip, 0i32, 1i32) == AVIERR_OK
+            assert avi_stream_length(mut state, es) == 3i32
+
+            let p_saved = w + 0x700u64
+            let _ = write_ansi_z(p_saved, 64u64, "C:\\saved.avi")
+            let arr_s = w + 0x780u64
+            let arr_o = w + 0x788u64
+            wr_u64_raw(arr_s, es)
+            wr_u64_raw(arr_o, 0u64)
+            assert avi_save_va(mut state, p_saved, 0u64, MPROG_CB, 1i32, arr_s, arr_o) == AVIERR_OK
+            assert rd_u64_raw(cfg + M_PROG_CALLS) >= 1u64
+            assert m_vfs_find(cfg, "C:\\saved.avi").is_some()
+
+            // Probe saved 3-frame AVI via mciavi32
+            let mci_open = w + 0xA00u64
+            let mci_drv = w + 0xA40u64
+            let mci_st = w + 0xA80u64
+            let mci_path = w + 0xAC0u64
+            guest_zero(mci_open, 32u64)
+            guest_zero(mci_drv, 32u64)
+            guest_zero(mci_st, 24u64)
+            let _ = write_wide_z(mci_path, 64u64, "C:\\saved.avi")
+            wr_u64_raw(mci_drv + 20u64, mci_path)
+            let aid = mciavi_driver_proc(mut state, 0u64, 0u64, DRV_OPEN, 0i64, mci_open.cast_signed()).cast_unsigned()
+            assert mciavi_driver_proc(mut state, aid, 0u64, MCI_OPEN_DRIVER, MCI_OPEN_ELEMENT.to_i64(), mci_drv.cast_signed()) == 0i64
+            wr_u32_raw(mci_st + 16u64, MCI_STATUS_LENGTH)
+            assert mciavi_driver_proc(mut state, aid, 0u64, MCI_STATUS, MCI_STATUS_ITEM.to_i64(), mci_st.cast_signed()) == MCI_INTEGER_RETURNED
+            assert rd_u64_raw(mci_st + 8u64) == 3u64
+            assert mciavi_driver_proc(mut state, aid, 0u64, MCI_PLAY, 0i64, 0i64) == 0i64
+            assert mciavi_driver_proc(mut state, aid, 0u64, MCI_PAUSE, 0i64, 0i64) == 0i64
+            assert mciavi_driver_proc(mut state, aid, 0u64, DRV_CLOSE, 0i64, 0i64) == 1i64
+
+            // Clipboard roundtrip via WAVE stream
+            let p_wav = w + 0x800u64
+            let _ = write_ansi_z(p_wav, 64u64, "C:\\clip.wav")
+            assert avi_file_open_a(mut state, ppfile, p_wav, OF_CREATE | OF_WRITE, 0u64) == AVIERR_OK
+            let wf = rd_u64_raw(ppfile)
+            guest_zero(si, 140u64)
+            wr_u32_raw(si + 0u64, FCC_AUDS)
+            wr_u32_raw(si + 20u64, 1u32)
+            wr_u32_raw(si + 24u64, 8000u32)
+            wr_u32_raw(si + 48u64, 2u32)
+            assert avi_file_create_stream_a(mut state, wf, ppavi, si) == AVIERR_OK
+            let ws = rd_u64_raw(ppavi)
+            let wfx = w + 0x880u64
+            guest_zero(wfx, 18u64)
+            wr_u16_raw(wfx + 0u64, 1u16)
+            wr_u16_raw(wfx + 2u64, 1u16)
+            wr_u32_raw(wfx + 4u64, 8000u32)
+            wr_u32_raw(wfx + 8u64, 16000u32)
+            wr_u16_raw(wfx + 12u64, 2u16)
+            wr_u16_raw(wfx + 14u64, 16u16)
+            assert avi_stream_set_format(mut state, ws, 0i32, wfx, 16i32) == AVIERR_OK
+            assert avi_stream_write(mut state, ws, 0i32, 4i32, f0, 8i32, 0u32, 0u64, 0u64) == AVIERR_OK
+            assert avi_put_file_on_clipboard(mut state, wf) == AVIERR_OK
+            assert avi_get_from_clipboard(mut state, ppfile) == AVIERR_OK
+            let cf_got = rd_u64_raw(ppfile)
+            assert avi_file_get_stream(mut state, cf_got, ppv, FCC_AUDS, 0i32) == AVIERR_OK
+            assert avi_stream_length(mut state, rd_u64_raw(ppv)) == 4i32
+            let _ = avi_stream_release(mut state, rd_u64_raw(ppv))
+            let _ = avi_file_release(mut state, cf_got)
+            assert avi_clear_clipboard(state) == AVIERR_OK
+
+            // DeleteStream rejects while IAVIStream handle is still open, succeeds after release
+            assert low_i32(t_call_com(mut state, wf, 9u64, FCC_AUDS.to_u64(), 0u64, 0u64, 0u64)) == AVIERR_UNSUPPORTED
+            let _ = avi_stream_release(mut state, ws)
+            assert low_i32(t_call_com(mut state, wf, 9u64, FCC_AUDS.to_u64(), 0u64, 0u64, 0u64)) == AVIERR_OK
+            let _ = avi_file_release(mut state, wf)
+
+            // Cleanup
+            let _ = avi_stream_release(mut state, clip)
+            let _ = avi_stream_release(mut state, es)
+            let _ = avi_stream_release(mut state, ps2)
+            let _ = avi_file_release(mut state, pf2)
+
+            // Verify AVISaveOptionsFree frees valid heap-backed format buffer
+            let opt = w + 0x900u64
+            let fmt_mem = m_bump_alloc(cfg, 40u64)
+            guest_zero(opt, SIZEOF_AVICOMPRESSOPTIONS)
+            wr_u32_raw(opt + 20u64, AVICOMPRESSF_VALID)
+            wr_u64_raw(opt + 24u64, fmt_mem)
+            wr_u32_raw(opt + 32u64, 40u32)
+            wr_u64_raw(arr_o, opt)
+            assert avi_save_options_free(1i32, arr_o) == AVIERR_OK
+            assert rd_u64_raw(opt + 24u64) == 0u64
+            assert rd_u64_raw(cfg + M_HEAP_FREES) == 1u64
+        }
+    }
+}
