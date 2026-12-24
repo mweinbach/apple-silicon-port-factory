@@ -729,3 +729,127 @@ priv fn clamp_stereo_output(mut out: [f32], sample_count: u64) {
         out[i] = std.f32.clamp(s, -1.0f32, 1.0f32)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live playback pump helpers (for external CoreAudio mixer thread)
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff any DirectSound secondary buffer is currently playing.
+pub fn has_active_dsound_voices(st: DSoundAlState) -> bool {
+    if st.destroyed {
+        return false
+    }
+    for i in 0u64..st.dsound.buffer_ids.len() {
+        let bid = st.dsound.buffer_ids[i]
+        if st.dsound.buffers.get_view(bid) is .Some(b) {
+            if !b.is_primary && b.playing && b.ring_id != 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` iff the active OpenAL context is running and has a playing source.
+pub fn has_active_openal_voices(st: DSoundAlState) -> bool {
+    if st.destroyed || st.openal.current_context == 0 {
+        return false
+    }
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else {
+        return false
+    }
+    if ctx.suspended {
+        return false
+    }
+    for i in 0u64..ctx.source_ids.len() {
+        let sid = ctx.source_ids[i]
+        if ctx.sources.get_view(sid) is .Some(src) {
+            if src.state == AL_PLAYING && !src.queue.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` iff either DirectSound 8 or OpenAL 1.1 currently has active playing audio.
+pub fn has_active_voices(st: DSoundAlState) -> bool {
+    has_active_dsound_voices(st) || has_active_openal_voices(st)
+}
+
+/// Nominal output sample rate (Hz) of the active DirectSound or OpenAL context
+/// (defaults to `DEFAULT_SAMPLE_RATE` = `48000`).
+pub fn output_sample_rate(st: DSoundAlState) -> u32 {
+    if st.destroyed {
+        return DEFAULT_SAMPLE_RATE
+    }
+    for i in 0u64..st.dsound.device_ids.len() {
+        let did = st.dsound.device_ids[i]
+        if st.dsound.devices.get_view(did) is .Some(d) {
+            if d.primary_fmt.rate >= 1000u32 {
+                return d.primary_fmt.rate
+            }
+        }
+    }
+    if st.openal.current_context != 0 {
+        if st.openal.contexts.get_view(st.openal.current_context) is .Some(ctx) {
+            if ctx.frequency >= 1000u32 {
+                return ctx.frequency
+            }
+        }
+    }
+    DEFAULT_SAMPLE_RATE
+}
+
+/// Nominal output channel count (`2`, interleaved stereo) for `render_interleaved_f32`.
+pub fn output_channels(_st: DSoundAlState) -> u32 {
+    2u32
+}
+
+/// Mix up to `frames` interleaved stereo `f32` frames from all DirectSound 8 devices
+/// and the active OpenAL 1.1 context into `out_buf` (clamped to `[-1.0, 1.0]`).
+/// Returns the exact number of stereo frames written.
+pub fn render_interleaved_f32(
+    mut st: DSoundAlState,
+    mut out_buf: [f32],
+    frames: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let max_frames = out_buf.len() / 2u64
+    let req = std.num.min(frames.to_u64(), max_frames)
+    let sample_count = req * 2u64
+    for i in 0u64..sample_count {
+        out_buf[i] = 0.0f32
+    }
+    if st.destroyed || req == 0u64 {
+        return 0u32
+    }
+    let tmp: Vec<f32> = Vec.filled(sample_count, 0.0f32)
+    let any_rendered = false
+    let dev_count = st.dsound.device_ids.len()
+    for i in 0u64..dev_count {
+        let did = st.dsound.device_ids[i]
+        let got = render_dsound_frames(mut st, did, mut tmp.slice_mut(0u64, sample_count))
+        if got > 0u32 {
+            any_rendered = true
+            let n = std.num.min(got.to_u64() * 2u64, sample_count)
+            for k in 0u64..n {
+                out_buf[k] += tmp[k]
+            }
+        }
+    }
+    if st.openal.current_context != 0 {
+        let got_al = render_openal_frames(mut st, mut tmp.slice_mut(0u64, sample_count))
+        if got_al > 0u32 {
+            any_rendered = true
+            let n = std.num.min(got_al.to_u64() * 2u64, sample_count)
+            for k in 0u64..n {
+                out_buf[k] += tmp[k]
+            }
+        }
+    }
+    if !any_rendered {
+        return 0u32
+    }
+    clamp_stereo_output(mut out_buf, sample_count)
+    req.to_u32()
+}

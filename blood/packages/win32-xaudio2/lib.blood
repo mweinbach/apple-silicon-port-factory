@@ -37,6 +37,8 @@ pub const IXAUDIO2_VOICE_VTBL_SLOTS: u64 = 19
 pub const IXAUDIO2_SOURCE_VOICE_VTBL_SLOTS: u64 = 29
 pub const IXAUDIO2_SUBMIX_VOICE_VTBL_SLOTS: u64 = 19
 pub const IXAUDIO2_MASTERING_VOICE_VTBL_SLOTS: u64 = 20
+pub const IXAPO_VTBL_SLOTS: u64 = 13
+pub const IXAPO_PARAMS_VTBL_SLOTS: u64 = 5
 
 // `IXAudio2` (inherits `IUnknown`, 13 slots)
 pub const SLOT_XA2_QUERY_INTERFACE: u64 = 0
@@ -89,11 +91,32 @@ pub const SLOT_SRC_SET_SOURCE_SAMPLE_RATE: u64 = 28
 // `IXAudio2MasteringVoice` extension (`19`)
 pub const SLOT_MASTER_GET_CHANNEL_MASK: u64 = 19
 
+// `IXAPO` (inherits `IUnknown`, 13 slots)
+pub const SLOT_XAPO_QUERY_INTERFACE: u64 = 0
+pub const SLOT_XAPO_ADD_REF: u64 = 1
+pub const SLOT_XAPO_RELEASE: u64 = 2
+pub const SLOT_XAPO_GET_REGISTRATION_PROPERTIES: u64 = 3
+pub const SLOT_XAPO_IS_INPUT_FORMAT_SUPPORTED: u64 = 4
+pub const SLOT_XAPO_IS_OUTPUT_FORMAT_SUPPORTED: u64 = 5
+pub const SLOT_XAPO_INITIALIZE: u64 = 6
+pub const SLOT_XAPO_RESET: u64 = 7
+pub const SLOT_XAPO_LOCK_FOR_PROCESS: u64 = 8
+pub const SLOT_XAPO_UNLOCK_FOR_PROCESS: u64 = 9
+pub const SLOT_XAPO_PROCESS: u64 = 10
+pub const SLOT_XAPO_CALC_INPUT_FRAMES: u64 = 11
+pub const SLOT_XAPO_CALC_OUTPUT_FRAMES: u64 = 12
+
+// `IXAPOParameters` (inherits `IUnknown`, 5 slots)
+pub const SLOT_XAPO_PARAMS_SET: u64 = 3
+pub const SLOT_XAPO_PARAMS_GET: u64 = 4
+
 // Synthetic dispatch bases for each COM interface's vtable slots.
 pub const IXAUDIO2_VTBL_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x100u64
 pub const SOURCE_VOICE_VTBL_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x200u64
 pub const SUBMIX_VOICE_VTBL_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x400u64
 pub const MASTERING_VOICE_VTBL_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x600u64
+pub const XAPO_VTBL_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x740u64
+pub const XAPO_PARAMS_VTBL_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x810u64
 
 // ---------------------------------------------------------------------------
 // Voice callback service (decoupled from guest x86-64 execution)
@@ -136,6 +159,8 @@ priv enum ComKind {
     SourceVoice
     SubmixVoice
     MasteringVoice
+    Xapo
+    XapoParams
 }
 
 @derive(Copy, Eq, Show)
@@ -186,6 +211,7 @@ pub struct Voice {
     pub channel_volumes: Vec<f32>
     pub filter: VoiceFilterState
     pub sends: Vec<VoiceSend>
+    pub effects: Vec<VoiceEffectSlot>
     pub max_freq_ratio: f32
     pub freq_ratio: f32
     pub callback_va: u64
@@ -228,6 +254,8 @@ pub struct Engine {
 pub struct XAudio2State {
     pub engines: Vec<Engine>
     pub voices: Vec<Voice>
+    pub xapos: Vec<XapoInstance>
+    priv queued_callbacks: Vec<PendingCallback>
     priv com_objects: Map<u64, u64>
     priv handles: win32_rt_base.HandleTable<ComObjectRef>
     priv vm_slabs: Vec<VmSlab>
@@ -237,6 +265,8 @@ pub struct XAudio2State {
     pub vtable_source: u64
     pub vtable_submix: u64
     pub vtable_master: u64
+    pub vtable_xapo: u64
+    pub vtable_xapo_params: u64
 }
 
 /// Construct an empty `XAudio2State` (allocates `PROT_RW` guest pages lazily on first `xaudio2_create`).
@@ -244,6 +274,8 @@ pub fn XAudio2State.new() -> XAudio2State {
     XAudio2State {
         engines: Vec.new()
         voices: Vec.new()
+        xapos: Vec.new()
+        queued_callbacks: Vec.new()
         com_objects: Map.new()
         handles: win32_rt_base.HandleTable.new()
         vm_slabs: Vec.new()
@@ -253,6 +285,8 @@ pub fn XAudio2State.new() -> XAudio2State {
         vtable_source: 0u64
         vtable_submix: 0u64
         vtable_master: 0u64
+        vtable_xapo: 0u64
+        vtable_xapo_params: 0u64
     }
 }
 
@@ -270,8 +304,12 @@ pub fn XAudio2State.destroy(mut st: XAudio2State) needs { port_guest_mem.GuestMe
     st.vtable_source = 0u64
     st.vtable_submix = 0u64
     st.vtable_master = 0u64
+    st.vtable_xapo = 0u64
+    st.vtable_xapo_params = 0u64
     st.engines.clear()
     st.voices.clear()
+    st.xapos.clear()
+    st.queued_callbacks.clear()
     st.com_objects.clear()
     st.handles = win32_rt_base.HandleTable.new()
 }
@@ -339,10 +377,14 @@ priv fn ensure_vtables(mut st: XAudio2State) -> bool needs { port_guest_mem.Gues
     let va_src = slab.base + 0x100u64
     let va_sub = slab.base + 0x200u64
     let va_mst = slab.base + 0x300u64
+    let va_xapo = slab.base + 0x400u64
+    let va_xapo_p = slab.base + 0x500u64
     if !write_vtable_entries(va_xa2, IXAUDIO2_VTBL_DISPATCH_BASE, IXAUDIO2_VTBL_SLOTS)
         || !write_vtable_entries(va_src, SOURCE_VOICE_VTBL_DISPATCH_BASE, IXAUDIO2_SOURCE_VOICE_VTBL_SLOTS)
         || !write_vtable_entries(va_sub, SUBMIX_VOICE_VTBL_DISPATCH_BASE, IXAUDIO2_SUBMIX_VOICE_VTBL_SLOTS)
         || !write_vtable_entries(va_mst, MASTERING_VOICE_VTBL_DISPATCH_BASE, IXAUDIO2_MASTERING_VOICE_VTBL_SLOTS)
+        || !write_vtable_entries(va_xapo, XAPO_VTBL_DISPATCH_BASE, IXAPO_VTBL_SLOTS)
+        || !write_vtable_entries(va_xapo_p, XAPO_PARAMS_VTBL_DISPATCH_BASE, IXAPO_PARAMS_VTBL_SLOTS)
     {
         return false
     }
@@ -350,6 +392,8 @@ priv fn ensure_vtables(mut st: XAudio2State) -> bool needs { port_guest_mem.Gues
     st.vtable_source = va_src
     st.vtable_submix = va_sub
     st.vtable_master = va_mst
+    st.vtable_xapo = va_xapo
+    st.vtable_xapo_params = va_xapo_p
     true
 }
 
@@ -371,6 +415,8 @@ priv fn alloc_com_header(
         .SourceVoice => st.vtable_source
         .SubmixVoice => st.vtable_submix
         .MasteringVoice => st.vtable_master
+        .Xapo => st.vtable_xapo
+        .XapoParams => st.vtable_xapo_params
     }
     let handle = (try st.handles.insert(.Other, ComObjectRef { kind, index })).ok()?
     let com_va = st.slab_cursor
@@ -429,7 +475,7 @@ priv fn resolve_voice_idx(st: XAudio2State, voice_va: u64) -> Option<u64> {
             let idx = r.index.to_u64()
             if idx < st.voices.len() && st.voices[idx].alive { .Some(idx) } else { .None }
         }
-        .Engine => .None
+        .Engine | .Xapo | .XapoParams => .None
     }
 }
 
@@ -520,22 +566,25 @@ pub fn create_fx(clsid_va: u64, pp_effect: u64, _init_va: u64, _init_size: u32) 
     E_NOTIMPL
 }
 
-/// `X3DAudioInitialize`: honest `E_NOTIMPL` (3D spatialization not included in this slice).
-pub fn x3daudio_initialize(_speaker_mask: u32, _speed_of_sound: f32, instance_va: u64) -> i32 {
-    if instance_va == 0u64 {
-        return E_POINTER
-    }
-    E_NOTIMPL
+/// `X3DAudioInitialize`: delegates to clean-room X3DAudio 1.7 math in `win32_dsound`.
+pub fn x3daudio_initialize(
+    speaker_mask: u32,
+    speed_of_sound: f32,
+    instance_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_dsound.x3daudio_initialize(speaker_mask, speed_of_sound, instance_va)
 }
 
-/// `X3DAudioCalculate`: void no-op placeholder (not included in this slice).
+/// `X3DAudioCalculate`: delegates to clean-room X3DAudio 1.7 math in `win32_dsound`.
 pub fn x3daudio_calculate(
-    _instance_va: u64,
-    _listener_va: u64,
-    _emitter_va: u64,
-    _flags: u32,
-    _dsp_settings_va: u64,
-) {}
+    instance_va: u64,
+    listener_va: u64,
+    emitter_va: u64,
+    flags: u32,
+    dsp_settings_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    win32_dsound.x3daudio_calculate(instance_va, listener_va, emitter_va, flags, dsp_settings_va)
+}
 
 // ---------------------------------------------------------------------------
 // `IXAudio2` COM methods (13 slots)
@@ -813,9 +862,6 @@ pub fn xa2_create_source_voice(
     }
     let _ = guest_write_u64(pp_source_voice, 0u64)
     let .Some(engine_idx) = resolve_engine_idx(st, engine_va) else { return XAUDIO2_E_INVALID_CALL }
-    if effect_chain_va != 0u64 {
-        return E_NOTIMPL
-    }
     let valid_flags = XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC | XAUDIO2_VOICE_USEFILTER
     if (flags & (std.u32.MAX ^ valid_flags)) != 0u32 {
         return XAUDIO2_E_INVALID_CALL
@@ -874,6 +920,7 @@ pub fn xa2_create_source_voice(
         channel_volumes: ones_vec(channels)
         filter: VoiceFilterState.new(use_filt, channels.to_u64())
         sends: move sends
+        effects: Vec.new()
         max_freq_ratio: eff_max_ratio
         freq_ratio: 1.0f32
         callback_va
@@ -885,6 +932,13 @@ pub fn xa2_create_source_voice(
         samples_played_frac: 0.0
         queue: Vec.new()
     })
+    if effect_chain_va != 0u64 {
+        let fx_hr = voice_set_effect_chain_in(mut st, com_va, effect_chain_va)
+        if fx_hr != S_OK {
+            retire_voice(mut st, v_idx)
+            return fx_hr
+        }
+    }
     let _ = guest_write_u64(pp_source_voice, com_va)
     S_OK
 }
@@ -906,9 +960,6 @@ pub fn xa2_create_submix_voice(
     }
     let _ = guest_write_u64(pp_submix_voice, 0u64)
     let .Some(engine_idx) = resolve_engine_idx(st, engine_va) else { return XAUDIO2_E_INVALID_CALL }
-    if effect_chain_va != 0u64 {
-        return E_NOTIMPL
-    }
     if !is_valid_channel_count(input_channels) || !is_valid_sample_rate(input_sample_rate) {
         return XAUDIO2_E_INVALID_CALL
     }
@@ -953,6 +1004,7 @@ pub fn xa2_create_submix_voice(
         channel_volumes: ones_vec(input_channels)
         filter: VoiceFilterState.new(use_filt, input_channels.to_u64())
         sends: move sends
+        effects: Vec.new()
         max_freq_ratio: 1.0f32
         freq_ratio: 1.0f32
         callback_va: 0u64
@@ -964,6 +1016,13 @@ pub fn xa2_create_submix_voice(
         samples_played_frac: 0.0
         queue: Vec.new()
     })
+    if effect_chain_va != 0u64 {
+        let fx_hr = voice_set_effect_chain_in(mut st, com_va, effect_chain_va)
+        if fx_hr != S_OK {
+            retire_voice(mut st, v_idx)
+            return fx_hr
+        }
+    }
     let _ = guest_write_u64(pp_submix_voice, com_va)
     S_OK
 }
@@ -985,9 +1044,6 @@ pub fn xa2_create_mastering_voice(
     }
     let _ = guest_write_u64(pp_mastering_voice, 0u64)
     let .Some(engine_idx) = resolve_engine_idx(st, engine_va) else { return XAUDIO2_E_INVALID_CALL }
-    if effect_chain_va != 0u64 {
-        return E_NOTIMPL
-    }
     if st.engines[engine_idx].master_voice.is_some() {
         return XAUDIO2_E_INVALID_CALL
     }
@@ -1025,6 +1081,7 @@ pub fn xa2_create_mastering_voice(
         channel_volumes: ones_vec(channels)
         filter: VoiceFilterState.new(use_filt, channels.to_u64())
         sends: Vec.new()
+        effects: Vec.new()
         max_freq_ratio: 1.0f32
         freq_ratio: 1.0f32
         callback_va: 0u64
@@ -1037,6 +1094,13 @@ pub fn xa2_create_mastering_voice(
         queue: Vec.new()
     })
     st.engines[engine_idx].master_voice = .Some(v_idx)
+    if effect_chain_va != 0u64 {
+        let fx_hr = voice_set_effect_chain_in(mut st, com_va, effect_chain_va)
+        if fx_hr != S_OK {
+            retire_voice(mut st, v_idx)
+            return fx_hr
+        }
+    }
     let _ = guest_write_u64(pp_mastering_voice, com_va)
     S_OK
 }
@@ -1522,6 +1586,7 @@ priv fn retire_voice(mut st: XAudio2State, v_idx: u64) needs { port_guest_mem.Gu
     st.voices[v_idx].playing = false
     st.voices[v_idx].queue.clear()
     st.voices[v_idx].sends.clear()
+    release_voice_effects(mut st, v_idx)
     if engine_idx < st.engines.len() && st.engines[engine_idx].master_voice == .Some(v_idx) {
         st.engines[engine_idx].master_voice = .None
     }
@@ -1990,4 +2055,136 @@ pub fn render_frames_planar(
         }
     }
     rendered
+}
+
+// ---------------------------------------------------------------------------
+// Live playback pump helpers & lock-free callback drain
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff any started `IXAudio2` engine currently has a playing
+/// source voice with queued buffers (or pending flush callbacks).
+pub fn has_active_voices(st: XAudio2State) -> bool {
+    for v in st.voices {
+        if v.alive && (v.kind is .Source) && v.playing && !v.queue.is_empty() {
+            if v.engine_idx < st.engines.len() && st.engines[v.engine_idx].alive && st.engines[v.engine_idx].started {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return the mastering voice sample rate of the first live engine (or 48000 Hz).
+pub fn output_sample_rate(st: XAudio2State) -> u32 {
+    for e in st.engines {
+        if e.alive {
+            if e.master_voice is .Some(mi) {
+                if mi < st.voices.len() && st.voices[mi].alive && st.voices[mi].sample_rate > 0u32 {
+                    return st.voices[mi].sample_rate
+                }
+            }
+        }
+    }
+    DEFAULT_MASTER_SAMPLE_RATE
+}
+
+/// Return the mastering voice channel count of the first live engine (or 2).
+pub fn output_channels(st: XAudio2State) -> u32 {
+    for e in st.engines {
+        if e.alive {
+            if e.master_voice is .Some(mi) {
+                if mi < st.voices.len() && st.voices[mi].alive && st.voices[mi].channels > 0u32 {
+                    return st.voices[mi].channels
+                }
+            }
+        }
+    }
+    DEFAULT_MASTER_CHANNELS
+}
+
+/// Render up to `frames` interleaved `f32` frames across all live started engines
+/// into `out_buf` (matching the first engine's mastering voice `(rate, channels)`).
+///
+/// Unlike `render_frames`, this does **not** invoke `XAudio2VoiceCallback` inline;
+/// instead it appends emitted callbacks to an internal queue retrieved via
+/// `drain_voice_callbacks` so callers can drop any mutex protecting `XAudio2State`
+/// before entering guest `IXAudio2VoiceCallback` methods.
+pub fn render_interleaved_f32(
+    mut st: XAudio2State,
+    mut out_buf: [f32],
+    frames: u32,
+) -> u32 {
+    if frames == 0u32 { return 0u32 }
+    let primary_idx: Option<u64> = .None
+    for ei in 0u64..st.engines.len() {
+        if st.engines[ei].alive && st.engines[ei].started {
+            if st.engines[ei].master_voice is .Some(mi) {
+                if mi < st.voices.len() && st.voices[mi].alive {
+                    primary_idx = .Some(ei)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(p_idx) = primary_idx else { return 0u32 }
+    let .Some(p_m) = st.engines[p_idx].master_voice else { return 0u32 }
+    let ch = st.voices[p_m].channels.to_u64()
+    if ch == 0u64 { return 0u32 }
+    let cap_frames = out_buf.len() / ch
+    let n_frames = std.num.min(frames.to_u64(), cap_frames)
+    if n_frames == 0u64 { return 0u32 }
+    let total = n_frames * ch
+    for i in 0u64..total {
+        out_buf[i] = 0.0f32
+    }
+    let target_rate = st.voices[p_m].sample_rate
+    let pending_cbs: Vec<PendingCallback> = Vec.new()
+    let dummy: [f32; 0] = []
+    let rendered_any = false
+    for ei in 0u64..st.engines.len() {
+        if !st.engines[ei].alive { continue }
+        if ei == p_idx {
+            rendered_any = mix_engine(mut st, ei, n_frames, mut out_buf, true, mut pending_cbs)
+        } else if st.engines[ei].master_voice is .Some(om) {
+            if om < st.voices.len() && st.voices[om].alive {
+                let o_rate = st.voices[om].sample_rate
+                let o_ch = st.voices[om].channels.to_u64()
+                if o_rate == target_rate && o_ch == ch && st.engines[ei].started {
+                    let tmp: Vec<f32> = Vec.filled(total, 0.0f32)
+                    if mix_engine(mut st, ei, n_frames, mut tmp.view_of_mut(), true, mut pending_cbs) {
+                        for i in 0u64..total {
+                            out_buf[i] = sanitize_f32(out_buf[i] + tmp[i])
+                        }
+                        rendered_any = true
+                    }
+                } else {
+                    let o_frames = if o_rate == target_rate || target_rate == 0u32 {
+                        n_frames
+                    } else {
+                        std.num.max(1u64, (n_frames * o_rate.to_u64()) / target_rate.to_u64())
+                    }
+                    let _ = mix_engine(mut st, ei, o_frames, mut dummy, false, mut pending_cbs)
+                }
+            }
+        }
+    }
+    for i in 0u64..pending_cbs.len() {
+        st.queued_callbacks.push(pending_cbs[i])
+    }
+    if !rendered_any { return 0u32 }
+    for i in 0u64..total {
+        out_buf[i] = std.f32.clamp(sanitize_f32(out_buf[i]), -1.0f32, 1.0f32)
+    }
+    n_frames.to_u32()
+}
+
+/// Drain all queued `PendingCallback` entries collected by `render_interleaved_f32`
+/// (in FIFO order) so the caller can invoke guest callbacks without holding locks.
+pub fn drain_voice_callbacks(mut st: XAudio2State) -> Vec<PendingCallback> {
+    std.mem.replace(mut st.queued_callbacks, Vec.new())
+}
+
+/// Number of queued `PendingCallback` entries awaiting `drain_voice_callbacks`.
+pub fn pending_voice_callback_count(st: XAudio2State) -> u64 {
+    st.queued_callbacks.len()
 }

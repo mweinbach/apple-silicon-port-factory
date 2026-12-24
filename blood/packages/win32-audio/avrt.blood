@@ -10,6 +10,7 @@ namespace win32_audio
 /// Win32 MMCSS error codes (`winerror.h`).
 pub const ERROR_INVALID_TASK_NAME: u32 = 1550
 pub const ERROR_INVALID_TASK_INDEX: u32 = 1551
+pub const ERROR_NOT_FOUND_WIN32: u32 = 1168
 
 /// `AVRT_PRIORITY` enumeration values (`avrt.h`).
 pub const AVRT_PRIORITY_VERYLOW: i32 = -2
@@ -69,12 +70,37 @@ pub struct AvrtTask {
     pub rt_applied: bool
 }
 
+/// Active thread ordering group member handle record (<= 64 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct AvrtGroupMember {
+    group_id: u64
+    owner_tid: u64
+    is_parent: bool
+    before_parent: bool
+    rt_applied: bool
+}
+
+/// Tracked MMCSS thread ordering group (`AvRtCreateThreadOrderingGroup*`).
+priv struct AvrtOrderingGroup {
+    id: u64
+    alive: bool
+    guid: port_bytes.Guid
+    period_hns: i64
+    timeout_hns: i64
+    parent_handle: u64
+    member_handles: Vec<u64>
+    wait_count: u64
+}
+
 /// Owned, global-free state for `avrt.dll`.
 pub struct AvrtState {
     priv tasks: win32_rt_base.HandleTable<AvrtTask>
     priv live_handles: Vec<u64>
     priv next_task_index: u32
     priv rt_enabled: bool
+    priv group_members: win32_rt_base.HandleTable<AvrtGroupMember>
+    priv groups: Vec<AvrtOrderingGroup>
+    priv next_group_id: u64
 }
 
 /// Create a fresh `AvrtState` with best-effort Mach RT scheduling enabled.
@@ -90,6 +116,9 @@ pub fn AvrtState.with_realtime(rt_enabled: bool) -> AvrtState {
         live_handles: Vec.new()
         next_task_index: 1
         rt_enabled
+        group_members: win32_rt_base.HandleTable.new()
+        groups: Vec.new()
+        next_group_id: 1u64
     }
 }
 
@@ -417,7 +446,482 @@ pub fn AvrtState.destroy(mut state: AvrtState) needs { CoreAudioSys, port_guest_
             }
         }
     }
+    for i in 0u64..state.groups.len() {
+        if !state.groups[i].alive {
+            continue
+        }
+        state.groups[i].alive = false
+        for mi in 0u64..state.groups[i].member_handles.len() {
+            let mh = state.groups[i].member_handles[mi]
+            if (try state.group_members.close(mh)) is .Ok(.Destroyed { value, .. }) {
+                if value.owner_tid == tid && value.rt_applied {
+                    revert_self = true
+                }
+            }
+        }
+        state.groups[i].member_handles.clear()
+    }
+    state.groups.clear()
     if revert_self {
         let _ = revert_thread_standard()
     }
+}
+
+// ---------------------------------------------------------------------------
+// AvSetMmMaxThreadCharacteristicsA/W and thread ordering groups
+// ---------------------------------------------------------------------------
+
+priv fn class_rank(c: AvrtClass) -> i32 {
+    match c {
+        .Realtime => 100
+        .Boost(b) => b
+    }
+}
+
+priv fn read_task_name_a(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return .None }
+    (try win32_rt_base.read_cstr_u8(va, AVRT_MAX_TASK_NAME_LEN)).ok()
+}
+
+priv fn read_task_name_w(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return .None }
+    (try win32_rt_base.read_wstr_u16(va, AVRT_MAX_TASK_NAME_LEN)).ok()
+}
+
+priv fn set_max_thread_characteristics_inner(
+    mut state: AvrtState,
+    first_name: str,
+    second_name: str,
+    task_index_va: u64,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(c1) = classify_avrt_task(first_name) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    let .Some(c2) = classify_avrt_task(second_name) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    if task_index_va == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let chosen = if class_rank(c2) > class_rank(c1) { second_name } else { first_name }
+    let requested = port_guest_mem.GuestMemSys.rd_u32(task_index_va)
+    let .Some((handle, assigned)) = register_task_inner(mut state, chosen, requested) else {
+        return 0
+    }
+    if requested == 0 {
+        port_guest_mem.GuestMemSys.wr_u32(task_index_va, assigned)
+    }
+    handle
+}
+
+/// `avrt!AvSetMmMaxThreadCharacteristicsA(FirstTask, SecondTask, TaskIndex) -> HANDLE`.
+pub fn AvrtState.set_max_thread_characteristics_a(
+    mut state: AvrtState,
+    first_va: u64,
+    second_va: u64,
+    task_index_va: u64,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(n1) = read_task_name_a(first_va) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    let .Some(n2) = read_task_name_a(second_va) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    set_max_thread_characteristics_inner(mut state, n1, n2, task_index_va)
+}
+
+/// `avrt!AvSetMmMaxThreadCharacteristicsW(FirstTask, SecondTask, TaskIndex) -> HANDLE`.
+pub fn AvrtState.set_max_thread_characteristics_w(
+    mut state: AvrtState,
+    first_va: u64,
+    second_va: u64,
+    task_index_va: u64,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(n1) = read_task_name_w(first_va) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    let .Some(n2) = read_task_name_w(second_va) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+        return 0
+    }
+    set_max_thread_characteristics_inner(mut state, n1, n2, task_index_va)
+}
+
+priv fn make_group_guid(seq: u64) -> port_bytes.Guid {
+    let d1 = 0x4156_5254u32 // "AVRT"
+    let d2 = ((seq >> 16) & 0xFFFFu64).to_u16()
+    let d3 = ((seq & 0x0FFFu64).to_u16()) | 0x4000u16
+    let d4: [u8; 8] = [
+        0x80u8,
+        ((seq >> 32) & 0xFFu64).to_u8(),
+        ((seq >> 40) & 0xFFu64).to_u8(),
+        ((seq >> 48) & 0xFFu64).to_u8(),
+        ((seq >> 56) & 0xFFu64).to_u8(),
+        ((seq & 0xFFu64).to_u8()),
+        0xA7u8,
+        0x01u8,
+    ]
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+priv fn find_group_idx_by_id(state: AvrtState, group_id: u64) -> Option<u64> {
+    for i in 0u64..state.groups.len() {
+        if state.groups[i].alive && state.groups[i].id == group_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_group_idx_by_guid(state: AvrtState, guid: port_bytes.Guid) -> Option<u64> {
+    for i in 0u64..state.groups.len() {
+        if state.groups[i].alive && state.groups[i].guid == guid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn get_group_member(state: AvrtState, handle: u64) -> Option<AvrtGroupMember> {
+    match state.group_members.get(handle) {
+        .Some(v) => .Some(AvrtGroupMember {
+            group_id: v.group_id
+            owner_tid: v.owner_tid
+            is_parent: v.is_parent
+            before_parent: v.before_parent
+            rt_applied: v.rt_applied
+        })
+        .None => .None
+    }
+}
+
+priv fn count_group_rt_for_thread(state: AvrtState, tid: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..state.groups.len() {
+        if !state.groups[i].alive { continue }
+        for mi in 0u64..state.groups[i].member_handles.len() {
+            let mh = state.groups[i].member_handles[mi]
+            if get_group_member(state, mh) is .Some(m) {
+                if m.owner_tid == tid && m.rt_applied {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn create_ordering_group_inner(
+    mut state: AvrtState,
+    context_va: u64,
+    period_va: u64,
+    guid_va: u64,
+    timeout_va: u64,
+    task_name_opt: Option<str>,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if context_va == 0 || period_va == 0 || guid_va == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let want_rt = match task_name_opt {
+        .Some(name) => {
+            if name.is_empty() {
+                true
+            } else {
+                match classify_avrt_task(name) {
+                    .Some(.Realtime) => true
+                    .Some(.Boost(_)) => false
+                    .None => {
+                        win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+                        return win32_abi_core.FALSE
+                    }
+                }
+            }
+        }
+        .None => true
+    }
+
+    let period_hns = port_guest_mem.GuestMemSys.rd_u64(period_va).cast_signed()
+    if period_hns <= 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let timeout_hns = if timeout_va != 0 {
+        let t = port_guest_mem.GuestMemSys.rd_u64(timeout_va).cast_signed()
+        if t < period_hns { period_hns } else { t }
+    } else {
+        period_hns
+    }
+
+    let .Ok(req_guid) = (try read_guid_guest(guid_va)) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let gid = state.next_group_id
+    let guid = if req_guid == port_bytes.Guid.nil() {
+        let generated = make_group_guid(gid)
+        if (try write_guid_guest(guid_va, generated)) is .Err(_) {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return win32_abi_core.FALSE
+        }
+        generated
+    } else {
+        if find_group_idx_by_guid(state, req_guid).is_some() {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return win32_abi_core.FALSE
+        }
+        req_guid
+    }
+
+    let tid = current_thread_id()
+    let period_ns = std.num.max(period_hns.cast_unsigned().saturating_mul(100u64), 1_000_000u64)
+    let comp_ns = std.num.max((period_ns * 3u64) / 4u64, 500_000u64)
+    let rt_applied = false
+    if want_rt && state.rt_enabled {
+        rt_applied = set_thread_realtime(period_ns, comp_ns, period_ns) == 0
+    }
+
+    let member = AvrtGroupMember {
+        group_id: gid
+        owner_tid: tid
+        is_parent: true
+        before_parent: false
+        rt_applied
+    }
+    let handle = try {
+        state.group_members.insert(.Other, member)?
+    } catch {
+        err => {
+            if rt_applied && count_rt_tasks_for_thread(state, tid) == 0 && count_group_rt_for_thread(state, tid) == 0 {
+                let _ = revert_thread_standard()
+            }
+            win32_rt_base.tls_set_last_error(err.win32_code())
+            return win32_abi_core.FALSE
+        }
+    }
+    state.next_group_id += 1u64
+    let members: Vec<u64> = [handle]
+    state.groups.push(AvrtOrderingGroup {
+        id: gid
+        alive: true
+        guid
+        period_hns
+        timeout_hns
+        parent_handle: handle
+        member_handles: move members
+        wait_count: 0u64
+    })
+    port_guest_mem.GuestMemSys.wr_u64(context_va, handle)
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
+}
+
+/// Number of currently live MMCSS thread ordering groups.
+pub fn AvrtState.active_group_count(state: AvrtState) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..state.groups.len() {
+        if state.groups[i].alive { n += 1 }
+    }
+    n
+}
+
+/// `avrt!AvRtCreateThreadOrderingGroup(Context, Period, ThreadOrderingGuid, Timeout) -> BOOL`.
+pub fn AvrtState.create_thread_ordering_group(
+    mut state: AvrtState,
+    context_va: u64,
+    period_va: u64,
+    guid_va: u64,
+    timeout_va: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    create_ordering_group_inner(mut state, context_va, period_va, guid_va, timeout_va, .None)
+}
+
+/// `avrt!AvRtCreateThreadOrderingGroupExA(Context, Period, Guid, Timeout, TaskName) -> BOOL`.
+pub fn AvrtState.create_thread_ordering_group_ex_a(
+    mut state: AvrtState,
+    context_va: u64,
+    period_va: u64,
+    guid_va: u64,
+    timeout_va: u64,
+    task_name_va: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let task_opt: Option<str> = if task_name_va == 0 {
+        .None
+    } else {
+        match read_task_name_a(task_name_va) {
+            .Some(s) => .Some(move s)
+            .None => {
+                win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+                return win32_abi_core.FALSE
+            }
+        }
+    }
+    create_ordering_group_inner(mut state, context_va, period_va, guid_va, timeout_va, task_opt)
+}
+
+/// `avrt!AvRtCreateThreadOrderingGroupExW(Context, Period, Guid, Timeout, TaskName) -> BOOL`.
+pub fn AvrtState.create_thread_ordering_group_ex_w(
+    mut state: AvrtState,
+    context_va: u64,
+    period_va: u64,
+    guid_va: u64,
+    timeout_va: u64,
+    task_name_va: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let task_opt: Option<str> = if task_name_va == 0 {
+        .None
+    } else {
+        match read_task_name_w(task_name_va) {
+            .Some(s) => .Some(move s)
+            .None => {
+                win32_rt_base.tls_set_last_error(ERROR_INVALID_TASK_NAME)
+                return win32_abi_core.FALSE
+            }
+        }
+    }
+    create_ordering_group_inner(mut state, context_va, period_va, guid_va, timeout_va, task_opt)
+}
+
+/// `avrt!AvRtJoinThreadOrderingGroup(Context, ThreadOrderingGuid, Before) -> BOOL`.
+pub fn AvrtState.join_thread_ordering_group(
+    mut state: AvrtState,
+    context_va: u64,
+    guid_va: u64,
+    before: bool,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    if context_va == 0 || guid_va == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let .Ok(guid) = (try read_guid_guest(guid_va)) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let .Some(g_idx) = find_group_idx_by_guid(state, guid) else {
+        win32_rt_base.tls_set_last_error(ERROR_NOT_FOUND_WIN32)
+        return win32_abi_core.FALSE
+    }
+    let gid = state.groups[g_idx].id
+    let period_hns = state.groups[g_idx].period_hns
+    let tid = current_thread_id()
+    let rt_applied = false
+    if state.rt_enabled && period_hns > 0 {
+        let period_ns = std.num.max(period_hns.cast_unsigned().saturating_mul(100u64), 1_000_000u64)
+        let comp_ns = std.num.max((period_ns * 3u64) / 4u64, 500_000u64)
+        rt_applied = set_thread_realtime(period_ns, comp_ns, period_ns) == 0
+    }
+    let member = AvrtGroupMember {
+        group_id: gid
+        owner_tid: tid
+        is_parent: false
+        before_parent: before
+        rt_applied
+    }
+    let handle = try {
+        state.group_members.insert(.Other, member)?
+    } catch {
+        err => {
+            if rt_applied && count_rt_tasks_for_thread(state, tid) == 0 && count_group_rt_for_thread(state, tid) == 0 {
+                let _ = revert_thread_standard()
+            }
+            win32_rt_base.tls_set_last_error(err.win32_code())
+            return win32_abi_core.FALSE
+        }
+    }
+    state.groups[g_idx].member_handles.push(handle)
+    port_guest_mem.GuestMemSys.wr_u64(context_va, handle)
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
+}
+
+/// `avrt!AvRtLeaveThreadOrderingGroup(Context) -> BOOL`.
+/// Fails with `ERROR_INVALID_HANDLE` for the parent handle (use `AvRtDeleteThreadOrderingGroup`).
+pub fn AvrtState.leave_thread_ordering_group(
+    mut state: AvrtState,
+    context: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(m) = get_group_member(state, context) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if m.is_parent {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let _ = (try state.group_members.close(context)).is_ok()
+    if find_group_idx_by_id(state, m.group_id) is .Some(g_idx) {
+        remove_live_handle(mut state.groups[g_idx].member_handles, context)
+    }
+    let tid = current_thread_id()
+    if m.rt_applied && m.owner_tid == tid
+        && count_rt_tasks_for_thread(state, tid) == 0
+        && count_group_rt_for_thread(state, tid) == 0
+    {
+        let _ = revert_thread_standard()
+    }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
+}
+
+/// `avrt!AvRtDeleteThreadOrderingGroup(Context) -> BOOL`.
+pub fn AvrtState.delete_thread_ordering_group(
+    mut state: AvrtState,
+    context: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(m) = get_group_member(state, context) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if !m.is_parent {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let tid = current_thread_id()
+    let revert_self = false
+    if find_group_idx_by_id(state, m.group_id) is .Some(g_idx) {
+        state.groups[g_idx].alive = false
+        for mi in 0u64..state.groups[g_idx].member_handles.len() {
+            let mh = state.groups[g_idx].member_handles[mi]
+            if (try state.group_members.close(mh)) is .Ok(.Destroyed { value, .. }) {
+                if value.owner_tid == tid && value.rt_applied {
+                    revert_self = true
+                }
+            }
+        }
+        state.groups[g_idx].member_handles.clear()
+    } else {
+        let _ = (try state.group_members.close(context)).is_ok()
+    }
+    if revert_self
+        && count_rt_tasks_for_thread(state, tid) == 0
+        && count_group_rt_for_thread(state, tid) == 0
+    {
+        let _ = revert_thread_standard()
+    }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
+}
+
+/// `avrt!AvRtWaitOnThreadOrderingGroup(Context) -> BOOL`.
+pub fn AvrtState.wait_on_thread_ordering_group(
+    mut state: AvrtState,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = get_group_member(state, context) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let .Some(g_idx) = find_group_idx_by_id(state, m.group_id) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    state.groups[g_idx].wait_count += 1u64
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+    win32_abi_core.TRUE
 }

@@ -21,6 +21,7 @@
 #ifndef ASPF_CA_BRIDGE_H
 #define ASPF_CA_BRIDGE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -49,6 +50,18 @@ extern "C" {
 #define ASPF_CA_ERR_TABLE_FULL     (-10)
 #define ASPF_CA_ERR_MUTEX_INIT     (-11)
 #define ASPF_CA_ERR_AUDIO_UNIT     (-12)
+#define ASPF_CA_ERR_NOT_FOUND      (-13)
+#define ASPF_CA_ERR_OUT_OF_RANGE   (-14)
+
+/* Hotplug / device lifecycle event kinds returned by aspf_ca_poll_event. */
+#define ASPF_CA_EVENT_NONE                   0u
+#define ASPF_CA_EVENT_DEVICES_CHANGED        1u
+#define ASPF_CA_EVENT_DEFAULT_OUTPUT_CHANGED 2u
+#define ASPF_CA_EVENT_DEFAULT_INPUT_CHANGED  3u
+#define ASPF_CA_EVENT_DEVICE_DIED            4u
+#define ASPF_CA_EVENT_OVERLOAD               5u
+
+#define ASPF_CA_MAX_DEVICES        128u
 
 /* Validated stream bounds. */
 #define ASPF_CA_MIN_SAMPLE_RATE    1000u
@@ -86,8 +99,65 @@ int32_t aspf_ca_default_device_info(
     uint8_t *name_buf,
     uint32_t name_cap);
 
+/* Read-only multi-device enumeration (never opens capture hardware / zero TCC mic prompt). */
+uint32_t aspf_ca_device_count(void);
+
+int32_t aspf_ca_device_info(
+    uint32_t index,
+    uint32_t *out_id,
+    uint8_t *uid_buf,
+    uint32_t uid_cap,
+    uint8_t *name_buf,
+    uint32_t name_cap,
+    uint32_t *out_is_output,
+    uint32_t *out_is_input,
+    uint32_t *out_is_default,
+    uint32_t *out_sample_rate,
+    uint32_t *out_channels);
+
+/* Enable or disable global CoreAudio hotplug property listeners (idempotent). */
+int32_t aspf_ca_hotplug_enable(uint32_t enable);
+
+/* Poll next event from the lock-free notification ring (1 = popped, 0 = empty). */
+int32_t aspf_ca_poll_event(
+    uint32_t *out_kind,
+    uint32_t *out_device_id,
+    uint64_t *out_stream_handle);
+
+/* Total events dropped due to lock-free ring overflow. */
+uint64_t aspf_ca_event_dropped_count(void);
+
+/* Deterministic test helper pushing a synthetic event into the lock-free ring. */
+void aspf_ca_inject_event_for_test(
+    uint32_t kind,
+    uint32_t device_id,
+    uint64_t stream_handle);
+
+/* iOS AVAudioSession activation stub / host callback hook. */
+typedef int32_t (*aspf_ca_session_hook_fn)(bool active);
+void aspf_ca_set_session_hook(aspf_ca_session_hook_fn hook);
+int32_t aspf_ca_set_session_active(bool active);
+bool aspf_ca_is_session_active(void);
+
 /* Stream lifecycle and control (returns 0 handle on failure and writes *out_err). */
 uint64_t aspf_ca_stream_create(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err);
+
+/* Alias for aspf_ca_stream_create (default output device). */
+uint64_t aspf_ca_stream_open(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err);
+
+/* Open a stream bound to a specific CoreAudio device_id (0 = default output). */
+uint64_t aspf_ca_stream_open_device(
+    uint32_t device_id,
     uint32_t sample_rate,
     uint32_t channels,
     uint32_t capacity_frames,
@@ -124,6 +194,8 @@ int32_t aspf_ca_stream_pull_headless_f32(
 /* Volume clamped to [0.0, 1.0]; NaN rejected with ASPF_CA_ERR_INVALID_ARG. */
 int32_t aspf_ca_stream_set_volume(uint64_t handle, float vol, uint32_t muted);
 int32_t aspf_ca_stream_get_volume(uint64_t handle, float *out_vol, uint32_t *out_muted);
+int32_t aspf_ca_stream_set_channel_volume(uint64_t handle, uint32_t channel, float vol);
+int32_t aspf_ca_stream_get_channel_volume(uint64_t handle, uint32_t channel, float *out_vol);
 
 void aspf_ca_stream_destroy(uint64_t handle);
 

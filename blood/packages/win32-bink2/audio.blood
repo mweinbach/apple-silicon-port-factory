@@ -1,0 +1,513 @@
+/// Clean-room MIT/Apache-2.0 Bink Audio (RDFT and DCT) decoder derived from
+/// public Bink Audio bitstream documentation and textbook radix-2 FFT / DCT-III
+/// DSP mathematics.
+///
+/// Key framing rules:
+/// - Each per-track chunk begins with a 32-bit little-endian byte count giving
+///   the exact decoded PCM byte length (typically 16-bit signed LE interleaved).
+/// - Following the 4-byte header, one or more transform blocks are read from an
+///   LSB-first bitstream; each block ends aligned to a 32-bit word boundary.
+/// - Adjacent blocks overlap by `frame_len / 16` frames with a linear crossfade
+///   (skipped on the very first block after creation or `reset`).
+/// - Strictly bounds-checked: truncated or malformed chunks stop decoding and
+///   never trap or read out of bounds.
+namespace win32_bink2
+
+/// Transform variant encoded by a Bink Audio track.
+@derive(Copy, Eq, Hash, Show)
+pub enum BinkAudioCodec {
+    /// Real Discrete Fourier Transform (default when `BINK_AUD_USEDCT == 0`).
+    Rdft
+    /// Discrete Cosine Transform (`BINK_AUD_USEDCT != 0`).
+    Dct
+}
+
+priv const CRITICAL_FREQS: [u32; 25] = [
+    100u32, 200u32, 300u32, 400u32, 510u32,
+    630u32, 770u32, 920u32, 1080u32, 1270u32,
+    1480u32, 1720u32, 2000u32, 2320u32, 2700u32,
+    3150u32, 3700u32, 4400u32, 5300u32, 6400u32,
+    7700u32, 9500u32, 12_000u32, 15_500u32, 24_500u32,
+]
+
+priv const RLE_LENGTH_TAB: [u32; 16] = [
+    2u32, 3u32, 4u32, 5u32, 6u32, 8u32, 9u32, 10u32,
+    11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 32u32, 64u32,
+]
+
+priv const BINK_QUANT_COUNT: u64 = 96
+priv const BINK_QUANT_STEP: f64 = 0.152_891_647_872_219_54
+priv const AUDIO_PI: f64 = 3.141_592_653_589_793
+priv const AUDIO_TWO_PI: f64 = 6.283_185_307_179_586
+priv const MAX_DECODE_SAMPLES: u64 = 1_048_576
+priv const MAX_BLOCKS_PER_CHUNK: u64 = 256
+
+// ---------------------------------------------------------------------------
+// Bounds-checked LSB-first bitstream reader
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct LsbBitReader {
+    bit_pos: u64
+    total_bits: u64
+    eof: bool
+}
+
+priv fn LsbBitReader.new(byte_len: u64, start_byte: u64) -> LsbBitReader {
+    let start_bits = start_byte * 8u64
+    let total_bits = byte_len * 8u64
+    LsbBitReader {
+        bit_pos: start_bits
+        total_bits
+        eof: start_bits >= total_bits
+    }
+}
+
+priv fn LsbBitReader.bits_left(r: LsbBitReader) -> u64 {
+    if r.bit_pos >= r.total_bits { 0u64 } else { r.total_bits - r.bit_pos }
+}
+
+priv fn LsbBitReader.read_bits(mut r: LsbBitReader, data: [u8], n: u32) -> u32 {
+    if n == 0u32 || n > 32u32 {
+        return 0u32
+    }
+    if r.bits_left() < n.to_u64() {
+        r.bit_pos = r.total_bits
+        r.eof = true
+        return 0u32
+    }
+    let acc: u32 = 0u32
+    for i in 0u32..n {
+        let bp = r.bit_pos + i.to_u64()
+        let byte_idx = bp >> 3u64
+        let bit_idx = (bp & 7u64).to_u32()
+        let bit = (data[byte_idx].to_u32() >> bit_idx) & 1u32
+        acc |= bit << i
+    }
+    r.bit_pos += n.to_u64()
+    acc
+}
+
+priv fn LsbBitReader.read_bit(mut r: LsbBitReader, data: [u8]) -> u32 {
+    r.read_bits(data, 1u32)
+}
+
+priv fn LsbBitReader.align32(mut r: LsbBitReader, base_bit: u64) {
+    let rel = if r.bit_pos >= base_bit { r.bit_pos - base_bit } else { 0u64 }
+    let rem = rel & 31u64
+    if rem != 0u64 {
+        let next = r.bit_pos + (32u64 - rem)
+        r.bit_pos = std.num.min(next, r.total_bits)
+    }
+}
+
+/// Read a 29-bit Bink floating-point scalar (`5-bit power`, `23-bit mantissa`, `1-bit sign`).
+priv fn read_bink_float(mut r: LsbBitReader, data: [u8]) -> f32 {
+    let power = r.read_bits(data, 5u32).cast_signed()
+    let mantissa = r.read_bits(data, 23u32)
+    let sign = r.read_bit(data)
+    if mantissa == 0u32 {
+        return 0.0f32
+    }
+    let exp_bits = ((power - 23i32 + 1023i32).to_u64()) << 52u64
+    let scale = std.f64.from_bits(exp_bits)
+    let val = (mantissa.to_f64() * scale).to_f32()
+    if !std.f32.is_finite(val) {
+        return 0.0f32
+    }
+    if sign != 0u32 { -val } else { val }
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room iterative radix-2 inverse FFT & Makhoul inverse DCT-III
+// ---------------------------------------------------------------------------
+
+priv fn is_pow2_u64(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+/// Unnormalized in-place radix-2 inverse DFT: `X[n] = sum_k x[k] exp(+j 2 pi k n / N)`.
+priv fn inverse_fft_unnormalized(mut re: [f32], mut im: [f32], n: u64) {
+    if n <= 1u64 || !is_pow2_u64(n) || re.len() < n || im.len() < n {
+        return
+    }
+    // Bit-reversal permutation.
+    let j: u64 = 0u64
+    for i in 1u64..n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j ^= bit
+            bit >>= 1u64
+        }
+        j ^= bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    // Butterfly stages.
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let angle = AUDIO_TWO_PI / len.to_f64()
+        let wlen_re = std.f64.cos(angle)
+        let wlen_im = std.f64.sin(angle)
+        let i: u64 = 0u64
+        while i < n {
+            let w_re = 1.0
+            let w_im = 0.0
+            for k in 0u64..half {
+                let u_re = re[i + k].to_f64()
+                let u_im = im[i + k].to_f64()
+                let v_re0 = re[i + k + half].to_f64()
+                let v_im0 = im[i + k + half].to_f64()
+                let v_re = v_re0 * w_re - v_im0 * w_im
+                let v_im = v_re0 * w_im + v_im0 * w_re
+                re[i + k] = (u_re + v_re).to_f32()
+                im[i + k] = (u_im + v_im).to_f32()
+                re[i + k + half] = (u_re - v_re).to_f32()
+                im[i + k + half] = (u_im - v_im).to_f32()
+                let next_re = w_re * wlen_re - w_im * wlen_im
+                w_im = w_re * wlen_im + w_im * wlen_re
+                w_re = next_re
+            }
+            i += len
+        }
+        len <<= 1u64
+    }
+}
+
+/// Inverse real DFT from packed half-complex layout (`[Re0, Re_{N/2}, Re1, Im1, ...]`).
+priv fn inverse_rdft(coeffs: [f32], n: u64, mut re: [f32], mut im: [f32], mut out: [f32]) {
+    if n < 2u64 || !is_pow2_u64(n) { return }
+    let half = n >> 1u64
+    re[0u64] = coeffs[0u64]
+    im[0u64] = 0.0f32
+    re[half] = coeffs[1u64]
+    im[half] = 0.0f32
+    for k in 1u64..half {
+        let rk = coeffs[k * 2u64]
+        let ik = coeffs[k * 2u64 + 1u64]
+        re[k] = rk
+        im[k] = ik
+        re[n - k] = rk
+        im[n - k] = -ik
+    }
+    inverse_fft_unnormalized(mut re, mut im, n)
+    for i in 0u64..n {
+        out[i] = re[i]
+    }
+}
+
+/// Inverse DCT-III (`x[n] = sum_{k=0}^{N-1} c[k] cos(pi * (n + 0.5) * k / N)`)
+/// using Makhoul's O(N log N) length-`N` FFT reduction.
+priv fn inverse_dct3(coeffs: [f32], n: u64, mut re: [f32], mut im: [f32], mut out: [f32]) {
+    if n < 2u64 || !is_pow2_u64(n) { return }
+    let denom = 2.0 * n.to_f64()
+    re[0u64] = coeffs[0u64] * 0.5f32
+    im[0u64] = 0.0f32
+    for k in 1u64..n {
+        let theta = AUDIO_PI * k.to_f64() / denom
+        let c = coeffs[k].to_f64()
+        re[k] = (c * std.f64.cos(theta)).to_f32()
+        im[k] = (c * std.f64.sin(theta)).to_f32()
+    }
+    inverse_fft_unnormalized(mut re, mut im, n)
+    let half = n >> 1u64
+    for m in 0u64..half {
+        out[m * 2u64] = re[m]
+        out[m * 2u64 + 1u64] = re[n - 1u64 - m]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful Bink Audio decoder
+// ---------------------------------------------------------------------------
+
+priv fn clamp_f32_to_i16(v: f32) -> i16 {
+    if !std.f32.is_finite(v) { return 0i16 }
+    if v >= 32_767.0f32 { return 32_767i16 }
+    if v <= -32_768.0f32 { return -32_768i16 }
+    let r = if v >= 0.0f32 { v + 0.5f32 } else { v - 0.5f32 }
+    r.to_i32().to_i16()
+}
+
+/// Owned per-track Bink Audio (RDFT or DCT) decoder maintaining the
+/// overlap-add crossfade tail between consecutive blocks.
+pub struct BinkAudioDecoder {
+    pub codec: BinkAudioCodec
+    pub sample_rate: u32
+    pub channels: u32
+    pub frame_len: u32
+    pub overlap_len: u32
+    pub block_frames: u32
+    priv sub_channels: u32
+    priv transform_len: u32
+    priv root: f32
+    priv first: bool
+    priv num_bands: u64
+    priv bands: [u32; 26]
+    priv quant_table: Vec<f32>
+    priv coeffs: Vec<f32>
+    priv fft_re: Vec<f32>
+    priv fft_im: Vec<f32>
+    priv work: Vec<f32>
+    priv prev_overlap: Vec<f32>
+}
+
+/// Construct a `BinkAudioDecoder` from the track's codec variant, sample rate,
+/// and channel count (`1` or `2`).
+pub fn BinkAudioDecoder.new(
+    codec: BinkAudioCodec,
+    sample_rate: u32,
+    channels: u32,
+) -> BinkAudioDecoder {
+    let ch = if channels >= 2u32 { 2u32 } else { 1u32 }
+    let sr = if sample_rate == 0u32 { 44_100u32 } else { sample_rate }
+    let eff_rate = match codec {
+        .Rdft => sr.saturating_mul(ch)
+        .Dct => sr
+    }
+    let frame_bits: u32 = if eff_rate < 22_050u32 {
+        9u32
+    } else if eff_rate < 44_100u32 {
+        10u32
+    } else {
+        11u32
+    }
+    let per_ch_len: u32 = 1u32 << frame_bits
+    let (sub_channels, transform_len): (u32, u32) = match codec {
+        .Rdft => (1u32, per_ch_len)
+        .Dct => (ch, per_ch_len)
+    }
+    let out_frame_len = match codec {
+        .Rdft => if ch == 2u32 { per_ch_len / 2u32 } else { per_ch_len }
+        .Dct => per_ch_len
+    }
+    let out_overlap = std.num.max(1u32, out_frame_len / 16u32)
+    let block_frames = out_frame_len - out_overlap
+    let tlen_f = transform_len.to_f64()
+    let root: f32 = match codec {
+        .Rdft => (2.0 / std.f64.sqrt(tlen_f)).to_f32()
+        .Dct => std.f64.sqrt(2.0 / tlen_f).to_f32()
+    }
+
+    let sr_half = (eff_rate + 1u32) / 2u32
+    let num_bands: u64 = 1u64
+    for i in 0u64..25u64 {
+        if sr_half <= CRITICAL_FREQS[i] {
+            break
+        }
+        num_bands = i + 2u64
+    }
+    if num_bands > 25u64 { num_bands = 25u64 }
+    let bands: [u32; 26] = [0u32; 26]
+    let half_t = transform_len / 2u32
+    bands[0u64] = 1u32
+    for i in 1u64..num_bands {
+        let cf = CRITICAL_FREQS[i - 1u64].to_u64()
+        let b = (cf * half_t.to_u64()) / std.num.max(sr_half.to_u64(), 1u64)
+        bands[i] = std.num.min(b.to_u32(), half_t)
+    }
+    bands[num_bands] = half_t
+
+    let qt: Vec<f32> = Vec.with_capacity(BINK_QUANT_COUNT)
+    for i in 0u64..BINK_QUANT_COUNT {
+        let q = std.f64.exp(i.to_f64() * BINK_QUANT_STEP) * root.to_f64()
+        qt.push(if std.f64.is_finite(q) { q.to_f32() } else { 0.0f32 })
+    }
+
+    let tlen_u = transform_len.to_u64()
+    BinkAudioDecoder {
+        codec
+        sample_rate: sr
+        channels: ch
+        frame_len: out_frame_len
+        overlap_len: out_overlap
+        block_frames
+        sub_channels
+        transform_len
+        root
+        first: true
+        num_bands
+        bands
+        quant_table: move qt
+        coeffs: Vec.filled(tlen_u, 0.0f32)
+        fft_re: Vec.filled(tlen_u, 0.0f32)
+        fft_im: Vec.filled(tlen_u, 0.0f32)
+        work: Vec.filled(tlen_u * sub_channels.to_u64(), 0.0f32)
+        prev_overlap: Vec.filled(out_overlap.to_u64() * ch.to_u64(), 0.0f32)
+    }
+}
+
+/// Reset overlap-add state (call on `BinkGoto` seek or stream restart).
+pub fn BinkAudioDecoder.reset(mut d: BinkAudioDecoder) {
+    d.first = true
+    for elem in mut d.prev_overlap {
+        elem = 0.0f32
+    }
+}
+
+priv fn decode_block(
+    mut d: BinkAudioDecoder,
+    mut br: LsbBitReader,
+    data: [u8],
+    base_bit: u64,
+    mut out_i16: Vec<i16>,
+    mut out_f32: Vec<f32>,
+    max_samples: u64,
+) -> bool {
+    let tlen = d.transform_len.to_u64()
+    let is_dct = d.codec is .Dct
+    if is_dct {
+        let _ = br.read_bits(data, 2u32)
+    }
+    if br.eof { return false }
+
+    for sc in 0u64..d.sub_channels.to_u64() {
+        if br.bits_left() < 58u64 {
+            br.eof = true
+            return false
+        }
+        for i in 0u64..tlen {
+            d.coeffs[i] = 0.0f32
+        }
+        d.coeffs[0u64] = read_bink_float(mut br, data) * d.root
+        d.coeffs[1u64] = read_bink_float(mut br, data) * d.root
+
+        let band_q: [f32; 26] = [0.0f32; 26]
+        for b in 0u64..d.num_bands {
+            let qi = br.read_bits(data, 8u32)
+            let clamped = std.num.min(qi.to_u64(), BINK_QUANT_COUNT - 1u64)
+            band_q[b] = d.quant_table[clamped]
+        }
+        if br.eof { return false }
+
+        let i: u64 = 2u64
+        let band_idx: u64 = 0u64
+        while i < tlen {
+            let run: u64 = if br.read_bit(data) != 0u32 {
+                let v = br.read_bits(data, 4u32).to_u64()
+                RLE_LENGTH_TAB[v].to_u64() * 8u64
+            } else {
+                8u64
+            }
+            let width = br.read_bits(data, 4u32)
+            if br.eof { return false }
+            let end_i = std.num.min(i + run, tlen)
+            if width == 0u32 {
+                i = end_i
+            } else {
+                while i < end_i {
+                    while band_idx + 1u64 < d.num_bands && i >= d.bands[band_idx + 1u64].to_u64() * 2u64 {
+                        band_idx += 1u64
+                    }
+                    let q = band_q[band_idx]
+                    let mag = br.read_bits(data, width)
+                    if mag != 0u32 {
+                        let neg = br.read_bit(data) != 0u32
+                        let val = mag.to_f32() * q
+                        d.coeffs[i] = if neg { -val } else { val }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        if br.eof { return false }
+
+        let cs = d.coeffs.view_of()
+        let re_s = d.fft_re.view_of_mut()
+        let im_s = d.fft_im.view_of_mut()
+        let w_off = sc * tlen
+        let w_s = d.work.view_of_mut()
+        if is_dct {
+            inverse_dct3(cs, tlen, mut re_s, mut im_s, mut w_s[w_off..(w_off + tlen)])
+        } else {
+            inverse_rdft(cs, tlen, mut re_s, mut im_s, mut w_s[w_off..(w_off + tlen)])
+        }
+    }
+
+    br.align32(base_bit)
+
+    // Interleave & apply linear overlap-add crossfade over `overlap_len` frames.
+    let ch = d.channels.to_u64()
+    let fl = d.frame_len.to_u64()
+    let ov = d.overlap_len.to_u64()
+    let emit_frames = d.block_frames.to_u64()
+    let ov_f = std.num.max(ov, 1u64).to_f32()
+
+    for f in 0u64..emit_frames {
+        for c in 0u64..ch {
+            if out_i16.len() >= max_samples {
+                break
+            }
+            let raw: f32 = if is_dct {
+                d.work[c * tlen + f]
+            } else {
+                d.work[f * ch + c]
+            }
+            let mixed: f32 = if !d.first && f < ov {
+                let prev = d.prev_overlap[f * ch + c]
+                let t = f.to_f32() / ov_f
+                prev * (1.0f32 - t) + raw * t
+            } else {
+                raw
+            }
+            let s16 = clamp_f32_to_i16(mixed)
+            out_i16.push(s16)
+            out_f32.push(std.f32.clamp(s16.to_f32() / 32_768.0f32, -1.0f32, 1.0f32))
+        }
+    }
+
+    for f in 0u64..ov {
+        let src_f = emit_frames + f
+        if src_f >= fl { break }
+        for c in 0u64..ch {
+            d.prev_overlap[f * ch + c] = if is_dct {
+                d.work[c * tlen + src_f]
+            } else {
+                d.work[src_f * ch + c]
+            }
+        }
+    }
+    d.first = false
+    true
+}
+
+/// Decode one Bink Audio chunk (starting with the 4-byte LE `out_size_bytes` header)
+/// into `out_i16` and normalized interleaved `out_f32` (both cleared first).
+/// Returns the number of decoded `i16` samples written (always `<= MAX_DECODE_SAMPLES`).
+pub fn BinkAudioDecoder.decode_chunk(
+    mut d: BinkAudioDecoder,
+    chunk: [u8],
+    mut out_i16: Vec<i16>,
+    mut out_f32: Vec<f32>,
+) -> u64 {
+    out_i16.clear()
+    out_f32.clear()
+    if chunk.len() < 4u64 {
+        return 0u64
+    }
+    let out_bytes = std.bytes.load_u32_le(chunk, 0u64).to_u64()
+    if out_bytes == 0u64 || chunk.len() == 4u64 {
+        return 0u64
+    }
+    let max_samples = std.num.min(out_bytes / 2u64, MAX_DECODE_SAMPLES)
+    if max_samples == 0u64 {
+        return 0u64
+    }
+    let br = LsbBitReader.new(chunk.len(), 4u64)
+    let base_bit: u64 = 32u64
+    let blocks: u64 = 0u64
+    while out_i16.len() < max_samples && blocks < MAX_BLOCKS_PER_CHUNK && !br.eof && br.bits_left() >= 64u64 {
+        if !decode_block(mut d, mut br, chunk, base_bit, mut out_i16, mut out_f32, max_samples) {
+            break
+        }
+        blocks += 1u64
+    }
+    out_i16.len()
+}

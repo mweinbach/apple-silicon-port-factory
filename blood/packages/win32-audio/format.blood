@@ -743,3 +743,461 @@ pub fn frames_for_hns(hns: i64, sample_rate: u32) -> u32 fails { FormatError } {
     }
     rounded.to_u32()
 }
+
+// ---------------------------------------------------------------------------
+// Normalized f32 -> PCM/IEEE-float conversion (for IAudioCaptureClient)
+// ---------------------------------------------------------------------------
+
+/// Encode `sample_count` normalized `f32` samples into little-endian `sample` bytes in `dst`.
+pub fn convert_f32_to_samples(
+    sample: SampleType,
+    src: [f32],
+    sample_count: u64,
+    mut dst: [u8],
+) fails { FormatError } {
+    if src.len() < sample_count { fail .BufferTooSmall }
+    let bps = sample.bytes_per_sample().to_u64()
+    let needed = try { std.u64.checked_mul(sample_count, bps)? } catch { std.Overflow { .. } => fail .Overflow }
+    if dst.len() < needed { fail .BufferTooSmall }
+    match sample {
+        .U8 => {
+            for i in 0u64..sample_count {
+                let v = std.f32.clamp(sanitize_f32(src[i]), -1.0f32, 1.0f32)
+                let scaled = std.f32.clamp(v * 128.0f32 + 128.0f32, 0.0f32, 255.0f32)
+                dst[i] = scaled.to_u8()
+            }
+        }
+        .I16 => {
+            for i in 0u64..sample_count {
+                let bits = (f32_to_pcm_i16(src[i]).to_i32().cast_unsigned() & 0xFFFFu32).to_u16()
+                std.bytes.store_u16_le_slice(mut dst, i * 2u64, bits)
+            }
+        }
+        .I24 => {
+            for i in 0u64..sample_count {
+                let v = std.f32.clamp(sanitize_f32(src[i]), -1.0f32, 1.0f32)
+                let iv: i32 = if v >= 1.0f32 {
+                    8_388_607i32
+                } else if v <= -1.0f32 {
+                    -8_388_608i32
+                } else {
+                    (v * 8_388_608.0f32).to_i32()
+                }
+                let u = iv.cast_unsigned()
+                let off = i * 3u64
+                dst[off] = (u & 0xFFu32).to_u8()
+                dst[off + 1u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+                dst[off + 2u64] = ((u >> 16u32) & 0xFFu32).to_u8()
+            }
+        }
+        .I32 => {
+            for i in 0u64..sample_count {
+                let v = std.f64.clamp(sanitize_f32(src[i]).to_f64(), -1.0, 1.0)
+                let iv: i32 = if v >= 1.0 {
+                    std.i32.MAX
+                } else if v <= -1.0 {
+                    std.i32.MIN
+                } else {
+                    (v * 2_147_483_648.0).to_i32()
+                }
+                std.bytes.store_u32_le_slice(mut dst, i * 4u64, iv.cast_unsigned())
+            }
+        }
+        .F32 => {
+            for i in 0u64..sample_count {
+                std.bytes.store_u32_le_slice(mut dst, i * 4u64, std.f32.to_bits(sanitize_f32(src[i])))
+            }
+        }
+        .F64 => {
+            for i in 0u64..sample_count {
+                let v = sanitize_f32(src[i]).to_f64()
+                std.bytes.store_u64_le_slice(mut dst, i * 8u64, std.f64.to_bits(v))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AUTOCONVERTPCM channel-matrix converter and RT-safe linear/cubic resampler
+// ---------------------------------------------------------------------------
+
+priv const INV_SQRT2_F32: f32 = 0.707_106_77f32
+
+/// Interpolation mode for `StreamResampler`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ResampleQuality {
+    Linear
+    /// 4-point Catmull-Rom cubic Hermite interpolation (seamless across blocks).
+    Cubic
+}
+
+/// Precomputed row-major channel mixing matrix (`coeffs[dst * src_ch + src]`).
+/// Allocates once at `build`; `convert` performs zero heap allocations.
+pub struct ChannelMatrix {
+    pub src_channels: u16
+    pub dst_channels: u16
+    pub is_identity: bool
+    priv coeffs: Vec<f32>
+}
+
+priv fn set_mat(mut coeffs: Vec<f32>, sc: u64, dst: u64, src: u64, val: f32) {
+    coeffs[dst * sc + src] = val
+}
+
+/// Build a channel-matrix converter supporting mono (1) <-> stereo (2) <->
+/// quad (4) <-> 5.1 (6) <-> 7.1 (8) (ITU-R BS.775 `-3 dB` = `1/sqrt(2)` fold)
+/// plus generic diagonal copy for other layouts.
+pub fn ChannelMatrix.build(src_channels: u16, dst_channels: u16) -> ChannelMatrix {
+    let sc = src_channels.to_u64()
+    let dc = dst_channels.to_u64()
+    let coeffs: Vec<f32> = Vec.filled(sc * dc, 0.0f32)
+    if sc == 0u64 || dc == 0u64 {
+        return ChannelMatrix { src_channels, dst_channels, is_identity: sc == dc, coeffs }
+    }
+    if sc == dc {
+        for c in 0u64..sc {
+            set_mat(mut coeffs, sc, c, c, 1.0f32)
+        }
+        return ChannelMatrix { src_channels, dst_channels, is_identity: true, coeffs }
+    }
+    // Mono -> multi-channel
+    if sc == 1u64 {
+        if dc == 2u64 || dc == 4u64 {
+            set_mat(mut coeffs, sc, 0u64, 0u64, INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 1u64, 0u64, INV_SQRT2_F32)
+            return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+        }
+        if dc == 6u64 || dc == 8u64 {
+            // Route mono equally to FL+FR at -3 dB (or center channel index 2 at unity).
+            set_mat(mut coeffs, sc, 2u64, 0u64, 1.0f32)
+            return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+        }
+        set_mat(mut coeffs, sc, 0u64, 0u64, 1.0f32)
+        return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+    }
+    // Multi-channel -> mono
+    if dc == 1u64 {
+        if sc == 2u64 {
+            set_mat(mut coeffs, sc, 0u64, 0u64, 0.5f32)
+            set_mat(mut coeffs, sc, 0u64, 1u64, 0.5f32)
+            return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+        }
+        if sc == 6u64 {
+            // FL, FR, FC, LFE(omit), BL, BR
+            set_mat(mut coeffs, sc, 0u64, 0u64, 0.5f32)
+            set_mat(mut coeffs, sc, 0u64, 1u64, 0.5f32)
+            set_mat(mut coeffs, sc, 0u64, 2u64, INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 0u64, 4u64, 0.5f32 * INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 0u64, 5u64, 0.5f32 * INV_SQRT2_F32)
+            return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+        }
+        if sc == 8u64 {
+            set_mat(mut coeffs, sc, 0u64, 0u64, 0.5f32)
+            set_mat(mut coeffs, sc, 0u64, 1u64, 0.5f32)
+            set_mat(mut coeffs, sc, 0u64, 2u64, INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 0u64, 4u64, 0.25f32 * INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 0u64, 5u64, 0.25f32 * INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 0u64, 6u64, 0.25f32 * INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 0u64, 7u64, 0.25f32 * INV_SQRT2_F32)
+            return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+        }
+        let w = 1.0f32 / sc.to_f32()
+        for s in 0u64..sc {
+            set_mat(mut coeffs, sc, 0u64, s, w)
+        }
+        return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+    }
+    // 5.1 / 7.1 -> stereo (SMPTE/WAVE order: FL, FR, FC, LFE, BL, BR[, SL, SR])
+    if dc == 2u64 && (sc == 6u64 || sc == 8u64) {
+        set_mat(mut coeffs, sc, 0u64, 0u64, 1.0f32)
+        set_mat(mut coeffs, sc, 1u64, 1u64, 1.0f32)
+        set_mat(mut coeffs, sc, 0u64, 2u64, INV_SQRT2_F32)
+        set_mat(mut coeffs, sc, 1u64, 2u64, INV_SQRT2_F32)
+        set_mat(mut coeffs, sc, 0u64, 4u64, INV_SQRT2_F32)
+        set_mat(mut coeffs, sc, 1u64, 5u64, INV_SQRT2_F32)
+        if sc == 8u64 {
+            set_mat(mut coeffs, sc, 0u64, 6u64, INV_SQRT2_F32)
+            set_mat(mut coeffs, sc, 1u64, 7u64, INV_SQRT2_F32)
+        }
+        return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+    }
+    // 7.1 -> 5.1 (fold SL/SR into BL/BR at -3 dB)
+    if sc == 8u64 && dc == 6u64 {
+        for c in 0u64..6u64 {
+            set_mat(mut coeffs, sc, c, c, 1.0f32)
+        }
+        set_mat(mut coeffs, sc, 4u64, 6u64, INV_SQRT2_F32)
+        set_mat(mut coeffs, sc, 5u64, 7u64, INV_SQRT2_F32)
+        return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+    }
+    // 5.1 -> 7.1 (split BL/BR into BL/BR + SL/SR at -3 dB)
+    if sc == 6u64 && dc == 8u64 {
+        for c in 0u64..4u64 {
+            set_mat(mut coeffs, sc, c, c, 1.0f32)
+        }
+        set_mat(mut coeffs, sc, 4u64, 4u64, INV_SQRT2_F32)
+        set_mat(mut coeffs, sc, 5u64, 5u64, INV_SQRT2_F32)
+        set_mat(mut coeffs, sc, 6u64, 4u64, INV_SQRT2_F32)
+        set_mat(mut coeffs, sc, 7u64, 5u64, INV_SQRT2_F32)
+        return ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+    }
+    // Stereo -> 5.1 / 7.1 (FL/FR direct, silence on center/LFE/surrounds) or generic fallback
+    let common = std.num.min(sc, dc)
+    for c in 0u64..common {
+        set_mat(mut coeffs, sc, c, c, 1.0f32)
+    }
+    ChannelMatrix { src_channels, dst_channels, is_identity: false, coeffs }
+}
+
+/// Convert `frames` interleaved `f32` frames from `src` into `dst` (zero heap allocations).
+/// Returns the number of frames written.
+pub fn ChannelMatrix.convert(m: ChannelMatrix, src: [f32], frames: u64, mut dst: [f32]) -> u64 {
+    let sc = m.src_channels.to_u64()
+    let dc = m.dst_channels.to_u64()
+    if sc == 0u64 || dc == 0u64 || frames == 0u64 {
+        return 0u64
+    }
+    let avail_in = src.len() / sc
+    let avail_out = dst.len() / dc
+    let n = std.num.min(frames, std.num.min(avail_in, avail_out))
+    if m.is_identity {
+        let samples = n * sc
+        for i in 0u64..samples {
+            dst[i] = sanitize_f32(src[i])
+        }
+        return n
+    }
+    for f in 0u64..n {
+        let sb = f * sc
+        let db = f * dc
+        for d in 0u64..dc {
+            let row = d * sc
+            let acc: f32 = 0.0f32
+            for s in 0u64..sc {
+                let c = m.coeffs[row + s]
+                if c != 0.0f32 {
+                    acc += src[sb + s] * c
+                }
+            }
+            dst[db + d] = sanitize_f32(acc)
+        }
+    }
+    n
+}
+
+/// Stateful, RT-safe streaming linear or Catmull-Rom cubic resampler.
+/// Preallocates a 4-frame history buffer once in `new`; `process` does zero heap allocations.
+pub struct StreamResampler {
+    pub src_rate: u32
+    pub dst_rate: u32
+    pub channels: u16
+    pub quality: ResampleQuality
+    priv phase: f64
+    priv step: f64
+    // Last 2 input frames from previous block (indices -2, -1) for seamless Catmull-Rom.
+    priv hist: Vec<f32>
+}
+
+pub fn StreamResampler.new(
+    src_rate: u32,
+    dst_rate: u32,
+    channels: u16,
+    quality: ResampleQuality,
+) -> StreamResampler {
+    let sr = if src_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { src_rate }
+    let dr = if dst_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { dst_rate }
+    let ch = channels.to_u64()
+    StreamResampler {
+        src_rate: sr
+        dst_rate: dr
+        channels
+        quality
+        phase: 0.0
+        step: sr.to_f64() / dr.to_f64()
+        hist: Vec.filled(ch * 2u64, 0.0f32)
+    }
+}
+
+pub fn StreamResampler.reset(mut r: StreamResampler) {
+    r.phase = 0.0
+    for elem in mut r.hist {
+        elem = 0.0f32
+    }
+}
+
+pub fn StreamResampler.is_bypass(r: StreamResampler) -> bool {
+    r.src_rate == r.dst_rate
+}
+
+pub fn StreamResampler.max_output_frames(r: StreamResampler, in_frames: u64) -> u64 {
+    if in_frames == 0u64 || r.src_rate == 0u32 || r.dst_rate == 0u32 {
+        return 0u64
+    }
+    if r.src_rate == r.dst_rate {
+        return in_frames
+    }
+    let est = std.f64.ceil(in_frames.to_f64() * (r.dst_rate.to_f64() / r.src_rate.to_f64()))
+    est.to_u64() + 2u64
+}
+
+priv fn fetch_sample_rel(hist: [f32], src: [f32], in_frames: i64, ch: u64, idx: i64, c: u64) -> f32 {
+    if idx == -2i64 {
+        return hist[c]
+    }
+    if idx == -1i64 {
+        return hist[ch + c]
+    }
+    let clamped: i64 = if idx < 0i64 {
+        0i64
+    } else if idx >= in_frames {
+        in_frames - 1i64
+    } else {
+        idx
+    }
+    src[clamped.to_u64() * ch + c]
+}
+
+priv fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5f32 * (
+        (2.0f32 * y1)
+        + (-y0 + y2) * t
+        + (2.0f32 * y0 - 5.0f32 * y1 + 4.0f32 * y2 - y3) * t2
+        + (-y0 + 3.0f32 * y1 - 3.0f32 * y2 + y3) * t3
+    )
+}
+
+/// Resample `in_frames` interleaved `f32` frames from `src` into `dst` (up to
+/// `max_out_frames`). Zero heap allocations. Returns output frames produced.
+pub fn StreamResampler.process(
+    mut r: StreamResampler,
+    src: [f32],
+    in_frames: u64,
+    mut dst: [f32],
+    max_out_frames: u64,
+) -> u64 {
+    let ch = r.channels.to_u64()
+    if ch == 0u64 || in_frames == 0u64 || max_out_frames == 0u64 {
+        return 0u64
+    }
+    let safe_in = std.num.min(in_frames, src.len() / ch)
+    let safe_out = std.num.min(max_out_frames, dst.len() / ch)
+    if safe_in == 0u64 || safe_out == 0u64 {
+        return 0u64
+    }
+    if r.src_rate == r.dst_rate {
+        let n = std.num.min(safe_in, safe_out)
+        let samples = n * ch
+        for i in 0u64..samples {
+            dst[i] = sanitize_f32(src[i])
+        }
+        return n
+    }
+
+    let in_f64 = safe_in.to_f64()
+    let in_i64 = safe_in.to_i64()
+    let out_count: u64 = 0u64
+    let is_cubic = r.quality is .Cubic
+    while r.phase < in_f64 && out_count < safe_out {
+        let base_f = std.f64.floor(r.phase)
+        let i1 = base_f.to_i64()
+        let frac = std.f32.clamp((r.phase - base_f).to_f32(), 0.0f32, 1.0f32)
+        let db = out_count * ch
+        for c in 0u64..ch {
+            let v: f32 = if is_cubic {
+                let y0 = fetch_sample_rel(r.hist.view_of(), src, in_i64, ch, i1 - 1i64, c)
+                let y1 = fetch_sample_rel(r.hist.view_of(), src, in_i64, ch, i1, c)
+                let y2 = fetch_sample_rel(r.hist.view_of(), src, in_i64, ch, i1 + 1i64, c)
+                let y3 = fetch_sample_rel(r.hist.view_of(), src, in_i64, ch, i1 + 2i64, c)
+                catmull_rom(y0, y1, y2, y3, frac)
+            } else {
+                let y1 = fetch_sample_rel(r.hist.view_of(), src, in_i64, ch, i1, c)
+                let y2 = fetch_sample_rel(r.hist.view_of(), src, in_i64, ch, i1 + 1i64, c)
+                y1 + (y2 - y1) * frac
+            }
+            dst[db + c] = sanitize_f32(v)
+        }
+        out_count += 1u64
+        r.phase += r.step
+    }
+    r.phase -= in_f64
+    if r.phase < 0.0 {
+        r.phase = 0.0
+    }
+
+    // Update 2-frame history tail for the next contiguous block.
+    if safe_in == 1u64 {
+        for c in 0u64..ch {
+            r.hist[c] = r.hist[ch + c]
+            r.hist[ch + c] = src[c]
+        }
+    } else {
+        let p0 = (safe_in - 2u64) * ch
+        let p1 = (safe_in - 1u64) * ch
+        for c in 0u64..ch {
+            r.hist[c] = src[p0 + c]
+            r.hist[ch + c] = src[p1 + c]
+        }
+    }
+    out_count
+}
+
+/// Combined `AUTOCONVERTPCM` channel-matrix + streaming resampler with a single
+/// preallocated intermediate buffer (zero heap allocations in `process`).
+pub struct AutoConvertPipeline {
+    pub matrix: ChannelMatrix
+    pub resampler: StreamResampler
+    priv mid_buf: Vec<f32>
+}
+
+pub fn AutoConvertPipeline.new(
+    src_rate: u32,
+    src_channels: u16,
+    dst_rate: u32,
+    dst_channels: u16,
+    max_in_frames: u64,
+    quality: ResampleQuality,
+) -> AutoConvertPipeline {
+    let matrix = ChannelMatrix.build(src_channels, dst_channels)
+    let resampler = StreamResampler.new(src_rate, dst_rate, dst_channels, quality)
+    let mid_samples = if matrix.is_identity || resampler.is_bypass() {
+        0u64
+    } else {
+        max_in_frames * dst_channels.to_u64()
+    }
+    AutoConvertPipeline {
+        matrix
+        resampler
+        mid_buf: Vec.filled(mid_samples, 0.0f32)
+    }
+}
+
+pub fn AutoConvertPipeline.reset(mut p: AutoConvertPipeline) {
+    p.resampler.reset()
+}
+
+/// Convert `in_frames` interleaved `f32` frames from `src` into `dst`. Zero heap allocations.
+pub fn AutoConvertPipeline.process(
+    mut p: AutoConvertPipeline,
+    src: [f32],
+    in_frames: u64,
+    mut dst: [f32],
+    max_out_frames: u64,
+) -> u64 {
+    if p.matrix.is_identity {
+        return p.resampler.process(src, in_frames, mut dst, max_out_frames)
+    }
+    if p.resampler.is_bypass() {
+        let cap = std.num.min(in_frames, max_out_frames)
+        return p.matrix.convert(src, cap, mut dst)
+    }
+    let dc = p.matrix.dst_channels.to_u64()
+    let mid_cap_frames = if dc == 0u64 { 0u64 } else { p.mid_buf.len() / dc }
+    let chunk_in = std.num.min(in_frames, mid_cap_frames)
+    if chunk_in == 0u64 {
+        return 0u64
+    }
+    let mixed = p.matrix.convert(src, chunk_in, mut p.mid_buf.view_of_mut())
+    p.resampler.process(p.mid_buf.view_of(), mixed, mut dst, max_out_frames)
+}

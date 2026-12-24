@@ -1,0 +1,588 @@
+/// Clean-room MIT/Apache-2.0 `ISpatialAudioClient` / `ISpatialAudioObjectRenderStream`
+/// / `ISpatialAudioObject` core state and metadata helpers.
+///
+/// Constants and GUIDs match the public Windows SDK (`spatialaudioclient.h`).
+/// Supports static speaker beds (up to 7.1.4 = 12 channels) and up to
+/// `SPATIAL_MAX_DYNAMIC_OBJECTS` (128) simultaneous dynamic 3D objects, mixed
+/// down into an equal-power stereo output buffer in `end_updating_audio_objects`.
+namespace win32_audio
+
+// ---------------------------------------------------------------------------
+// Spatial Audio COM IIDs (Windows mixed-endian GUIDs)
+// ---------------------------------------------------------------------------
+
+/// `IID_ISpatialAudioClient` (`{BBF8E066-AAAA-49BE-9A4D-FD2A858EA27F}`).
+pub const IID_ISpatialAudioClient: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBBF8_E066, data2: 0xAAAA, data3: 0x49BE
+    data4: [0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F]
+}
+
+/// `IID_ISpatialAudioObjectRenderStream` (`{BAB5F473-B423-477B-85F5-B5A332A04153}`).
+pub const IID_ISpatialAudioObjectRenderStream: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBAB5_F473, data2: 0xB423, data3: 0x477B
+    data4: [0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53]
+}
+
+/// `IID_ISpatialAudioObjectBase` (`{CCE0B8F2-8D4D-4EFB-A8CF-3D6ECF1C30E0}`).
+pub const IID_ISpatialAudioObjectBase: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCCE0_B8F2, data2: 0x8D4D, data3: 0x4EFB
+    data4: [0xA8, 0xCF, 0x3D, 0x6E, 0xCF, 0x1C, 0x30, 0xE0]
+}
+
+/// `IID_ISpatialAudioObject` (`{DDE28967-521B-46E5-8F00-BD6F2BC8AB1D}`).
+pub const IID_ISpatialAudioObject: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDDE2_8967, data2: 0x521B, data3: 0x46E5
+    data4: [0x8F, 0x00, 0xBD, 0x6F, 0x2B, 0xC8, 0xAB, 0x1D]
+}
+
+/// `IID_IAudioFormatEnumerator` (`{DCDAA858-895A-4A22-A5EB-67BDA506096D}`).
+pub const IID_IAudioFormatEnumerator: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDCDA_A858, data2: 0x895A, data3: 0x4A22
+    data4: [0xA5, 0xEB, 0x67, 0xBD, 0xA5, 0x06, 0x09, 0x6D]
+}
+
+// ---------------------------------------------------------------------------
+// Spatial Audio HRESULTs (spatialaudioclient.h, FACILITY_AUDCLNT = 0x889)
+// ---------------------------------------------------------------------------
+
+pub const SPTLAUDCLNT_E_DESTROYED: i32 = -0x7776_FF00 // 0x8889_0100
+pub const SPTLAUDCLNT_E_OUT_OF_ORDER: i32 = -0x7776_FEFF // 0x8889_0101
+pub const SPTLAUDCLNT_E_RESOURCES_INVALIDATED: i32 = -0x7776_FEFE // 0x8889_0102
+pub const SPTLAUDCLNT_E_NO_MORE_OBJECTS: i32 = -0x7776_FEFD // 0x8889_0103
+pub const SPTLAUDCLNT_E_PROPERTY_NOT_SUPPORTED: i32 = -0x7776_FEFC // 0x8889_0104
+pub const SPTLAUDCLNT_E_ERRORS_IN_OBJECT_CALLS: i32 = -0x7776_FEFB // 0x8889_0105
+pub const SPTLAUDCLNT_E_METADATA_FORMAT_NOT_SUPPORTED: i32 = -0x7776_FEFA // 0x8889_0106
+pub const SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE: i32 = -0x7776_FEF9 // 0x8889_0107
+pub const SPTLAUDCLNT_E_INVALID_LICENSE: i32 = -0x7776_FEF8 // 0x8889_0108
+pub const SPTLAUDCLNT_E_STREAM_NOT_STOPPED: i32 = -0x7776_FEF6 // 0x8889_010A
+pub const SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE: i32 = -0x7776_FEF5 // 0x8889_010B
+pub const SPTLAUDCLNT_E_OBJECT_LOAD_LIMIT_EXCEEDED: i32 = -0x7776_FEF4 // 0x8889_010C
+pub const SPTLAUDCLNT_E_INTERNAL: i32 = -0x7776_FEF3 // 0x8889_010D
+pub const SPTLAUDCLNT_E_STATIC_OBJECT_TOO_MANY_CHANNELS: i32 = -0x7776_FEF2 // 0x8889_010E
+
+// ---------------------------------------------------------------------------
+// AudioObjectType bitmask constants (spatialaudioclient.h)
+// ---------------------------------------------------------------------------
+
+pub const AUDIO_OBJECT_TYPE_NONE: u32 = 0x0000
+pub const AUDIO_OBJECT_TYPE_DYNAMIC: u32 = 0x0001
+pub const AUDIO_OBJECT_TYPE_FRONT_LEFT: u32 = 0x0002
+pub const AUDIO_OBJECT_TYPE_FRONT_RIGHT: u32 = 0x0004
+pub const AUDIO_OBJECT_TYPE_FRONT_CENTER: u32 = 0x0008
+pub const AUDIO_OBJECT_TYPE_LOW_FREQUENCY: u32 = 0x0010
+pub const AUDIO_OBJECT_TYPE_SIDE_LEFT: u32 = 0x0020
+pub const AUDIO_OBJECT_TYPE_SIDE_RIGHT: u32 = 0x0040
+pub const AUDIO_OBJECT_TYPE_BACK_LEFT: u32 = 0x0080
+pub const AUDIO_OBJECT_TYPE_BACK_RIGHT: u32 = 0x0100
+pub const AUDIO_OBJECT_TYPE_TOP_FRONT_LEFT: u32 = 0x0200
+pub const AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT: u32 = 0x0400
+pub const AUDIO_OBJECT_TYPE_TOP_BACK_LEFT: u32 = 0x0800
+pub const AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT: u32 = 0x1000
+pub const AUDIO_OBJECT_TYPE_ALL_STATIC: u32 = 0x1FFE
+
+/// Maximum concurrent dynamic 3D spatial audio objects supported per stream.
+pub const SPATIAL_MAX_DYNAMIC_OBJECTS: u32 = 128
+
+priv const SPATIAL_PI_OVER_4: f32 = 0.785_398_2f32
+
+/// Right-handed Cartesian speaker/object position (metres; +X right, +Y up, -Z front).
+@derive(Copy, Eq, Show)
+pub struct SpatialPosition {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Activation parameters for `ISpatialAudioClient::ActivateSpatialAudioStream`.
+@derive(Copy, Eq, Show)
+pub struct SpatialStreamActivation {
+    pub static_object_type_mask: u32
+    pub min_dynamic_object_count: u32
+    pub max_dynamic_object_count: u32
+    pub category: u32
+    pub event_slot_va: u64
+    pub sample_rate: u32
+}
+
+/// Return the canonical unit-sphere position for a single static `AUDIO_OBJECT_TYPE_*` bit.
+pub fn static_object_position(object_type: u32) -> SpatialPosition fails { win32_abi_core.HResult } {
+    let s2: f32 = 0.707_106_77f32
+    let s3: f32 = 0.577_350_26f32
+    match object_type {
+        AUDIO_OBJECT_TYPE_FRONT_LEFT => SpatialPosition { x: -s2, y: 0.0, z: -s2 }
+        AUDIO_OBJECT_TYPE_FRONT_RIGHT => SpatialPosition { x: s2, y: 0.0, z: -s2 }
+        AUDIO_OBJECT_TYPE_FRONT_CENTER => SpatialPosition { x: 0.0, y: 0.0, z: -1.0 }
+        AUDIO_OBJECT_TYPE_LOW_FREQUENCY => SpatialPosition { x: 0.0, y: -1.0, z: 0.0 }
+        AUDIO_OBJECT_TYPE_SIDE_LEFT => SpatialPosition { x: -1.0, y: 0.0, z: 0.0 }
+        AUDIO_OBJECT_TYPE_SIDE_RIGHT => SpatialPosition { x: 1.0, y: 0.0, z: 0.0 }
+        AUDIO_OBJECT_TYPE_BACK_LEFT => SpatialPosition { x: -s2, y: 0.0, z: s2 }
+        AUDIO_OBJECT_TYPE_BACK_RIGHT => SpatialPosition { x: s2, y: 0.0, z: s2 }
+        AUDIO_OBJECT_TYPE_TOP_FRONT_LEFT => SpatialPosition { x: -s3, y: s3, z: -s3 }
+        AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT => SpatialPosition { x: s3, y: s3, z: -s3 }
+        AUDIO_OBJECT_TYPE_TOP_BACK_LEFT => SpatialPosition { x: -s3, y: s3, z: s3 }
+        AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT => SpatialPosition { x: s3, y: s3, z: s3 }
+        _ => fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+}
+
+priv fn is_single_static_bit(object_type: u32) -> bool {
+    object_type != 0u32
+        && (object_type & (std.u32.MAX ^ AUDIO_OBJECT_TYPE_ALL_STATIC)) == 0u32
+        && (object_type & (object_type - 1u32)) == 0u32
+}
+
+/// Active static or dynamic `ISpatialAudioObject` backing state.
+pub struct SpatialAudioObjectState {
+    pub id: u64
+    pub object_type: u32
+    pub active: bool
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub volume: f32
+    pub end_of_stream: bool
+    pub end_of_stream_frames: u32
+    pub valid_frames: u32
+    pub samples: Vec<f32>
+}
+
+/// Active `ISpatialAudioObjectRenderStream` state machine.
+pub struct SpatialAudioStreamState {
+    pub static_mask: u32
+    pub max_dynamic: u32
+    pub sample_rate: u32
+    pub frame_count: u32
+    pub event_slot_va: u64
+    pub running: bool
+    pub updating: bool
+    pub objects: Vec<SpatialAudioObjectState>
+    priv next_obj_id: u64
+    priv mix_stereo: Vec<f32>
+    priv frames_mixed: u64
+}
+
+pub fn SpatialAudioStreamState.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_ISpatialAudioObjectRenderStream
+}
+
+pub fn SpatialAudioObjectState.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_ISpatialAudioObjectBase || iid == IID_ISpatialAudioObject
+}
+
+priv fn SpatialAudioStreamState.new(
+    static_mask: u32,
+    max_dynamic: u32,
+    sample_rate: u32,
+    frame_count: u32,
+    event_slot_va: u64,
+) -> SpatialAudioStreamState {
+    SpatialAudioStreamState {
+        static_mask
+        max_dynamic
+        sample_rate
+        frame_count
+        event_slot_va
+        running: false
+        updating: false
+        objects: Vec.new()
+        next_obj_id: 1u64
+        mix_stereo: Vec.filled(frame_count.to_u64() * 2u64, 0.0f32)
+        frames_mixed: 0u64
+    }
+}
+
+/// Count of currently active dynamic `ISpatialAudioObject`s.
+pub fn SpatialAudioStreamState.active_dynamic_count(s: SpatialAudioStreamState) -> u32 {
+    let n: u32 = 0
+    for i in 0u64..s.objects.len() {
+        let obj = s.objects[i]
+        if obj.active && obj.object_type == AUDIO_OBJECT_TYPE_DYNAMIC {
+            n += 1u32
+        }
+    }
+    n
+}
+
+/// Remaining dynamic object slots available for activation.
+pub fn SpatialAudioStreamState.available_dynamic_count(s: SpatialAudioStreamState) -> u32 {
+    let used = s.active_dynamic_count()
+    if used >= s.max_dynamic { 0u32 } else { s.max_dynamic - used }
+}
+
+/// `ISpatialAudioObjectRenderStreamBase::Start`.
+pub fn SpatialAudioStreamState.start(mut s: SpatialAudioStreamState) -> i32 {
+    if s.running { return SPTLAUDCLNT_E_STREAM_NOT_STOPPED }
+    s.running = true
+    win32_abi_core.S_OK
+}
+
+/// `ISpatialAudioObjectRenderStreamBase::Stop`.
+pub fn SpatialAudioStreamState.stop(mut s: SpatialAudioStreamState) -> i32 {
+    if !s.running { return win32_abi_core.S_FALSE }
+    s.running = false
+    win32_abi_core.S_OK
+}
+
+/// `ISpatialAudioObjectRenderStreamBase::Reset`.
+pub fn SpatialAudioStreamState.reset(mut s: SpatialAudioStreamState) -> i32 {
+    if s.running { return SPTLAUDCLNT_E_STREAM_NOT_STOPPED }
+    if s.updating { return SPTLAUDCLNT_E_OUT_OF_ORDER }
+    s.objects.clear()
+    for elem in mut s.mix_stereo {
+        elem = 0.0f32
+    }
+    s.frames_mixed = 0u64
+    win32_abi_core.S_OK
+}
+
+/// `ISpatialAudioObjectRenderStreamBase::BeginUpdatingAudioObjects`.
+/// Returns `(available_dynamic_object_count, frame_count_per_buffer)`.
+pub fn SpatialAudioStreamState.begin_updating_audio_objects(
+    mut s: SpatialAudioStreamState,
+) -> (u32, u32) fails { win32_abi_core.HResult } {
+    if s.updating {
+        fail hr_err(SPTLAUDCLNT_E_OUT_OF_ORDER)
+    }
+    s.updating = true
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].active {
+            s.objects[i].valid_frames = 0u32
+        }
+    }
+    (s.available_dynamic_count(), s.frame_count)
+}
+
+/// `ISpatialAudioObjectRenderStream::ActivateSpatialAudioObject`.
+/// Returns the new object's unique `id`.
+pub fn SpatialAudioStreamState.activate_spatial_audio_object(
+    mut s: SpatialAudioStreamState,
+    object_type: u32,
+) -> u64 fails { win32_abi_core.HResult } {
+    if !s.updating {
+        fail hr_err(SPTLAUDCLNT_E_OUT_OF_ORDER)
+    }
+    let pos = if object_type == AUDIO_OBJECT_TYPE_DYNAMIC {
+        if s.active_dynamic_count() >= s.max_dynamic {
+            fail hr_err(SPTLAUDCLNT_E_NO_MORE_OBJECTS)
+        }
+        SpatialPosition { x: 0.0, y: 0.0, z: -1.0 }
+    } else if is_single_static_bit(object_type) {
+        if (s.static_mask & object_type) == 0u32 {
+            fail hr_err(SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE)
+        }
+        for i in 0u64..s.objects.len() {
+            if s.objects[i].active && s.objects[i].object_type == object_type {
+                fail hr_err(SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE)
+            }
+        }
+        static_object_position(object_type)?
+    } else {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    let id = s.next_obj_id
+    s.next_obj_id += 1u64
+    s.objects.push(SpatialAudioObjectState {
+        id
+        object_type
+        active: true
+        x: pos.x
+        y: pos.y
+        z: pos.z
+        volume: 1.0f32
+        end_of_stream: false
+        end_of_stream_frames: 0u32
+        valid_frames: 0u32
+        samples: Vec.filled(s.frame_count.to_u64(), 0.0f32)
+    })
+    id
+}
+
+priv fn find_spatial_obj(s: SpatialAudioStreamState, id: u64) -> Option<u64> {
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `ISpatialAudioObject::SetPosition` (dynamic objects only).
+pub fn SpatialAudioStreamState.set_object_position(
+    mut s: SpatialAudioStreamState,
+    id: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> i32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(idx) = find_spatial_obj(s, id) else { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    if !s.objects[idx].active { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    if s.objects[idx].object_type != AUDIO_OBJECT_TYPE_DYNAMIC {
+        return win32_abi_core.E_INVALIDARG
+    }
+    s.objects[idx].x = x
+    s.objects[idx].y = y
+    s.objects[idx].z = z
+    win32_abi_core.S_OK
+}
+
+/// `ISpatialAudioObject::SetVolume` (linear gain `0.0..=1.0`).
+pub fn SpatialAudioStreamState.set_object_volume(
+    mut s: SpatialAudioStreamState,
+    id: u64,
+    volume: f32,
+) -> i32 {
+    if !std.f32.is_finite(volume) || volume < 0.0f32 || volume > 1.0f32 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(idx) = find_spatial_obj(s, id) else { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    if !s.objects[idx].active { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    s.objects[idx].volume = volume
+    win32_abi_core.S_OK
+}
+
+/// Copy mono `f32` audio samples into an active object's buffer for the current update cycle.
+pub fn SpatialAudioStreamState.write_object_samples(
+    mut s: SpatialAudioStreamState,
+    id: u64,
+    mono: [f32],
+    frames: u32,
+) -> i32 {
+    if !s.updating { return SPTLAUDCLNT_E_OUT_OF_ORDER }
+    let .Some(idx) = find_spatial_obj(s, id) else { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    if !s.objects[idx].active { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    let n = std.num.min(frames.to_u64(), std.num.min(mono.len(), s.frame_count.to_u64()))
+    for i in 0u64..n {
+        s.objects[idx].samples[i] = sanitize_f32(mono[i])
+    }
+    s.objects[idx].valid_frames = n.to_u32()
+    win32_abi_core.S_OK
+}
+
+/// `ISpatialAudioObjectBase::SetEndOfStream`.
+pub fn SpatialAudioStreamState.set_object_end_of_stream(
+    mut s: SpatialAudioStreamState,
+    id: u64,
+    frame_count: u32,
+) -> i32 {
+    let .Some(idx) = find_spatial_obj(s, id) else { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    if !s.objects[idx].active { return SPTLAUDCLNT_E_RESOURCES_INVALIDATED }
+    s.objects[idx].end_of_stream = true
+    s.objects[idx].end_of_stream_frames = std.num.min(frame_count, s.frame_count)
+    win32_abi_core.S_OK
+}
+
+/// `ISpatialAudioObjectBase::IsActive`.
+pub fn SpatialAudioStreamState.is_object_active(s: SpatialAudioStreamState, id: u64) -> bool {
+    let .Some(idx) = find_spatial_obj(s, id) else { return false }
+    s.objects[idx].active
+}
+
+/// `ISpatialAudioObjectBase::GetAudioObjectType`.
+pub fn SpatialAudioStreamState.get_object_type(s: SpatialAudioStreamState, id: u64) -> u32 {
+    let .Some(idx) = find_spatial_obj(s, id) else { return AUDIO_OBJECT_TYPE_NONE }
+    s.objects[idx].object_type
+}
+
+/// Release/remove an object explicitly (e.g. final COM `IUnknown::Release`).
+pub fn SpatialAudioStreamState.release_object(mut s: SpatialAudioStreamState, id: u64) {
+    if find_spatial_obj(s, id) is .Some(idx) {
+        s.objects[idx].active = false
+    }
+}
+
+priv fn spatial_stereo_gains(obj_type: u32, x: f32, y: f32, z: f32, volume: f32) -> (f32, f32) {
+    if obj_type == AUDIO_OBJECT_TYPE_LOW_FREQUENCY {
+        let g = volume * 0.707_106_77f32
+        return (g, g)
+    }
+    let horiz = std.f32.sqrt(x * x + z * z)
+    let pan: f32 = if horiz > 1.0e-5f32 {
+        std.f32.clamp(x / horiz, -1.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let angle = (pan + 1.0f32) * SPATIAL_PI_OVER_4
+    let dist_sq = x * x + y * y + z * z
+    let atten: f32 = if obj_type == AUDIO_OBJECT_TYPE_DYNAMIC && dist_sq > 1.0f32 {
+        1.0f32 / std.f32.sqrt(dist_sq)
+    } else {
+        1.0f32
+    }
+    (std.f32.cos(angle) * volume * atten, std.f32.sin(angle) * volume * atten)
+}
+
+/// `ISpatialAudioObjectRenderStreamBase::EndUpdatingAudioObjects`.
+/// Mixes all active objects into `mix_stereo` (equal-power pan) and retires
+/// any object marked `end_of_stream`.
+pub fn SpatialAudioStreamState.end_updating_audio_objects(
+    mut s: SpatialAudioStreamState,
+) -> i32 {
+    if !s.updating { return SPTLAUDCLNT_E_OUT_OF_ORDER }
+    s.updating = false
+    let fc = s.frame_count.to_u64()
+    for i in 0u64..(fc * 2u64) {
+        s.mix_stereo[i] = 0.0f32
+    }
+    for oi in 0u64..s.objects.len() {
+        let obj = s.objects[oi]
+        if !obj.active { continue }
+        let limit = if obj.end_of_stream {
+            std.num.min(obj.valid_frames, obj.end_of_stream_frames).to_u64()
+        } else {
+            obj.valid_frames.to_u64()
+        }
+        let n = std.num.min(limit, fc)
+        if n > 0u64 && obj.volume > 0.0f32 {
+            let (gl, gr) = spatial_stereo_gains(obj.object_type, obj.x, obj.y, obj.z, obj.volume)
+            for f in 0u64..n {
+                let sample = obj.samples[f]
+                s.mix_stereo[f * 2u64] += sample * gl
+                s.mix_stereo[f * 2u64 + 1u64] += sample * gr
+            }
+        }
+    }
+    for i in 0u64..(fc * 2u64) {
+        s.mix_stereo[i] = std.f32.clamp(sanitize_f32(s.mix_stereo[i]), -1.0f32, 1.0f32)
+    }
+    s.frames_mixed += fc
+    // Retire EoS / released objects while keeping active ones.
+    let i: u64 = 0u64
+    while i < s.objects.len() {
+        if !s.objects[i].active || s.objects[i].end_of_stream {
+            let _ = (try s.objects.swap_remove(i)).is_ok()
+        } else {
+            i += 1u64
+        }
+    }
+    win32_abi_core.S_OK
+}
+
+/// Borrow the latest equal-power stereo downmix (`frame_count * 2` interleaved `f32`).
+pub fn SpatialAudioStreamState.mixed_stereo(s: SpatialAudioStreamState) -> [f32] from { s } {
+    s.mix_stereo.view_of()
+}
+
+/// Total frames mixed across `end_updating_audio_objects` calls.
+pub fn SpatialAudioStreamState.frames_mixed(s: SpatialAudioStreamState) -> u64 {
+    s.frames_mixed
+}
+
+// ---------------------------------------------------------------------------
+// SpatialAudioClientState (`ISpatialAudioClient`)
+// ---------------------------------------------------------------------------
+
+/// Owned `ISpatialAudioClient` metadata and stream factory state.
+pub struct SpatialAudioClientState {
+    pub sample_rate: u32
+    pub native_static_mask: u32
+    pub max_dynamic_objects: u32
+    pub active_stream: Option<SpatialAudioStreamState>
+}
+
+pub fn SpatialAudioClientState.new(sample_rate: u32) -> SpatialAudioClientState {
+    let sr = if sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE {
+        DEFAULT_SAMPLE_RATE
+    } else {
+        sample_rate
+    }
+    SpatialAudioClientState {
+        sample_rate: sr
+        native_static_mask: AUDIO_OBJECT_TYPE_ALL_STATIC
+        max_dynamic_objects: SPATIAL_MAX_DYNAMIC_OBJECTS
+        active_stream: .None
+    }
+}
+
+pub fn SpatialAudioClientState.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_ISpatialAudioClient
+}
+
+pub fn SpatialAudioClientState.get_static_object_position(
+    _c: SpatialAudioClientState,
+    object_type: u32,
+) -> SpatialPosition fails { win32_abi_core.HResult } {
+    static_object_position(object_type)?
+}
+
+pub fn SpatialAudioClientState.get_native_static_object_type_mask(c: SpatialAudioClientState) -> u32 {
+    c.native_static_mask
+}
+
+pub fn SpatialAudioClientState.get_max_dynamic_object_count(c: SpatialAudioClientState) -> u32 {
+    c.max_dynamic_objects
+}
+
+pub fn SpatialAudioClientState.supported_formats(c: SpatialAudioClientState) -> Vec<WaveFormat> {
+    let out: Vec<WaveFormat> = Vec.new()
+    out.push(WaveFormat.float_mix(c.sample_rate, 1u16, 0u32))
+    if c.sample_rate != DEFAULT_SAMPLE_RATE {
+        out.push(WaveFormat.float_mix(DEFAULT_SAMPLE_RATE, 1u16, 0u32))
+    }
+    out
+}
+
+pub fn SpatialAudioClientState.is_audio_object_format_supported(
+    c: SpatialAudioClientState,
+    fmt: WaveFormat,
+) -> bool {
+    if (try fmt.validate()) is .Err(_) { return false }
+    fmt.channels == 1u16 && (fmt.sample is .F32) && (fmt.rate == c.sample_rate || fmt.rate == DEFAULT_SAMPLE_RATE)
+}
+
+pub fn SpatialAudioClientState.get_max_frame_count(
+    c: SpatialAudioClientState,
+    fmt: WaveFormat,
+) -> u32 fails { win32_abi_core.HResult } {
+    if !c.is_audio_object_format_supported(fmt) {
+        fail hr_err(AUDCLNT_E_UNSUPPORTED_FORMAT)
+    }
+    let frames = fmt.rate / 100u32 // 10 ms standard spatial buffer
+    if frames == 0u32 { 480u32 } else { frames }
+}
+
+pub fn SpatialAudioClientState.is_spatial_audio_stream_available(
+    _c: SpatialAudioClientState,
+    stream_uuid: port_bytes.Guid,
+) -> i32 {
+    if stream_uuid == IID_ISpatialAudioObjectRenderStream {
+        win32_abi_core.S_OK
+    } else {
+        SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE
+    }
+}
+
+/// `ISpatialAudioClient::ActivateSpatialAudioStream`.
+pub fn SpatialAudioClientState.activate_spatial_audio_stream(
+    mut c: SpatialAudioClientState,
+    stream_uuid: port_bytes.Guid,
+    params: SpatialStreamActivation,
+) -> i32 {
+    if stream_uuid != IID_ISpatialAudioObjectRenderStream {
+        return SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE
+    }
+    if (params.static_object_type_mask & (std.u32.MAX ^ AUDIO_OBJECT_TYPE_ALL_STATIC)) != 0u32 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if params.min_dynamic_object_count > c.max_dynamic_objects
+        || params.min_dynamic_object_count > params.max_dynamic_object_count
+    {
+        return SPTLAUDCLNT_E_NO_MORE_OBJECTS
+    }
+    let sr = if params.sample_rate == 0u32 { c.sample_rate } else { params.sample_rate }
+    if sr != c.sample_rate && sr != DEFAULT_SAMPLE_RATE {
+        return AUDCLNT_E_UNSUPPORTED_FORMAT
+    }
+    let capped_dyn = std.num.min(params.max_dynamic_object_count, c.max_dynamic_objects)
+    let fc = if sr / 100u32 == 0u32 { 480u32 } else { sr / 100u32 }
+    c.active_stream = .Some(SpatialAudioStreamState.new(
+        params.static_object_type_mask,
+        capped_dyn,
+        sr,
+        fc,
+        params.event_slot_va,
+    ))
+    win32_abi_core.S_OK
+}

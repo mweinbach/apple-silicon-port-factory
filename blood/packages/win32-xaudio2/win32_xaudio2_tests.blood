@@ -321,14 +321,22 @@ test "dll registry wiring and com vtable slot layout" {
         let eng = guest_read_u64(out_eng) ?? 0u64
         assert eng != 0u64
 
-        // Honest `E_NOTIMPL` on unimplemented XAPO factory exports.
+        // Stateful XAPO factory exports create dual IXAPO/IXAPOParameters COM objects;
+        // stateless legacy helpers preserve their prior signatures and E_NOTIMPL/E_POINTER contract.
         let out_apo = arena + 0x120u64
-        assert guest_write_u64(out_apo, 0xCAFEu64)
+        assert guest_write_u64(out_apo, 0u64)
         assert dispatch_va(mut st, Export.CreateAudioReverb.va(), Win64Args.from_host_call(out_apo, 0u64, 0u64, 0u64, rsp))
-            == .Some(hresult_to_rax(E_NOTIMPL))
-        assert guest_read_u64(out_apo) == .Some(0u64)
+            == .Some(hresult_to_rax(S_OK))
+        let rev_va = guest_read_u64(out_apo) ?? 0u64
+        assert rev_va != 0u64
+        assert dispatch_va(mut st, read_vtable_slot(rev_va, SLOT_XAPO_RELEASE), Win64Args.from_host_call(rev_va, 0u64, 0u64, 0u64, rsp))
+            == .Some(0u64)
         assert dispatch_va(mut st, Export.CreateAudioVolumeMeter.va(), Win64Args.from_host_call(out_apo, 0u64, 0u64, 0u64, rsp))
-            == .Some(hresult_to_rax(E_NOTIMPL))
+            == .Some(hresult_to_rax(S_OK))
+        let vm_va = guest_read_u64(out_apo) ?? 0u64
+        assert vm_va != 0u64
+        assert dispatch_va(mut st, read_vtable_slot(vm_va, SLOT_XAPO_RELEASE), Win64Args.from_host_call(vm_va, 0u64, 0u64, 0u64, rsp))
+            == .Some(0u64)
         assert create_audio_reverb(0u64) == E_POINTER
         assert create_audio_volume_meter(0u64) == E_POINTER
 
@@ -1142,4 +1150,196 @@ test "resample_linear rejects overflowing out_frames times channels without trap
     assert resample_linear(empty, .PcmI16, 2u32, 1u32, 0.0, 1.0, std.u64.MAX).is_empty()
     assert resample_linear(empty, .PcmI16, 2u32, 1u32, 0.0, 1.0, (std.u64.MAX / 2u64) + 1u64).is_empty()
     assert resample_linear(empty, .PcmI16, std.u32.MAX, 1u32, 0.0, 1.0, 1u64).is_empty()
+}
+
+priv fn write_guid_at(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, g.data1)
+    std.bytes.store_u16_le_slice(mut raw, 4u64, g.data2)
+    std.bytes.store_u16_le_slice(mut raw, 6u64, g.data3)
+    for i in 0u64..8u64 { raw[8u64 + i] = g.data4[i] }
+    assert guest_write_exact(va, raw)
+}
+
+test "x3daudio forwarding createfx xapo dsp voice effect chain and callback drain" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+        let rsp = arena + 0x100u64
+
+        // X3DAudioInitialize + X3DAudioCalculate via win32_xaudio2 dispatch.
+        let h_va = arena + 0x200u64
+        let l_va = arena + 0x240u64
+        let e_va = arena + 0x2C0u64
+        let d_va = arena + 0x380u64
+        let init_args = Win64Args {
+            rcx: win32_dsound.SPEAKER_STEREO.to_u64()
+            r8: h_va
+            rsp
+            xmm1: std.f32.to_bits(340.0f32)
+        }
+        assert dispatch_va(mut st, Export.X3DAudioInitialize.va(), init_args) == .Some(hresult_to_rax(S_OK))
+        assert guest_write_f32(e_va + win32_dsound.X3D_EMITTER_OFF_POSITION + 8u64, 10.0f32)
+        assert guest_write_f32(e_va + win32_dsound.X3D_EMITTER_OFF_VELOCITY + 8u64, -34.0f32)
+        assert guest_write_f32(e_va + win32_dsound.X3D_EMITTER_OFF_DOPPLER_SCALER, 1.0f32)
+        write_stack_arg(rsp, 0u64, d_va)
+        assert dispatch_va(
+            mut st,
+            Export.X3DAudioCalculate.va(),
+            Win64Args.from_host_call(h_va, l_va, e_va, win32_dsound.X3DAUDIO_CALCULATE_DOPPLER.to_u64(), rsp),
+        ) == .Some(0u64)
+        let dop = guest_read_f32(d_va + win32_dsound.X3D_DSP_OFF_DOPPLER_FACTOR) ?? 0.0f32
+        assert approx_eq(dop, 340.0f32 / 306.0f32, 0.005f32)
+
+        // CreateFX for all 4 CLSIDs + unknown CLSID -> REGDB_E_CLASSNOTREG.
+        let clsid_va = arena + 0x400u64
+        let out_va = arena + 0x420u64
+        write_guid_at(clsid_va, iid_iunknown())
+        assert create_fx_in(mut st, clsid_va, out_va, 0u64, 0u32) == REGDB_E_CLASSNOTREG
+
+        // FXEQ: CreateFX, QI to IXAPOParameters, Set/GetParameters, GetRegistrationProperties, Lock, Process.
+        write_guid_at(clsid_va, clsid_fx_eq())
+        assert create_fx_in(mut st, clsid_va, out_va, 0u64, 0u32) == S_OK
+        let eq_va = guest_read_u64(out_va) ?? 0u64
+        assert eq_va != 0u64
+        let pp_props = arena + 0x430u64
+        assert dispatch_va(mut st, read_vtable_slot(eq_va, SLOT_XAPO_GET_REGISTRATION_PROPERTIES), Win64Args.from_host_call(eq_va, pp_props, 0u64, 0u64, rsp))
+            == .Some(hresult_to_rax(S_OK))
+        let props_va = guest_read_u64(pp_props) ?? 0u64
+        assert props_va != 0u64 && guest_read_u32(props_va + 1040u64) == .Some(1u32)
+
+        let iid_va = arena + 0x440u64
+        let pp_params = arena + 0x450u64
+        write_guid_at(iid_va, iid_ixapo_parameters())
+        assert dispatch_va(mut st, read_vtable_slot(eq_va, SLOT_XAPO_QUERY_INTERFACE), Win64Args.from_host_call(eq_va, iid_va, pp_params, 0u64, rsp))
+            == .Some(hresult_to_rax(S_OK))
+        let eq_p_va = guest_read_u64(pp_params) ?? 0u64
+        assert eq_p_va != 0u64 && eq_p_va != eq_va
+        let eq_buf = arena + 0x480u64
+        let eq_vals: [f32; 12] = [100.0f32, 1000.0f32, 4000.0f32, 10_000.0f32, 1.0f32, 4.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        assert guest_write_f32_slice(eq_buf, eq_vals)
+        let _ = dispatch_va(mut st, read_vtable_slot(eq_p_va, SLOT_XAPO_PARAMS_SET), Win64Args.from_host_call(eq_p_va, eq_buf, FXEQ_PARAMS_SIZE.to_u64(), 0u64, rsp))
+        let eq_back = arena + 0x4C0u64
+        let _ = dispatch_va(mut st, read_vtable_slot(eq_p_va, SLOT_XAPO_PARAMS_GET), Win64Args.from_host_call(eq_p_va, eq_back, FXEQ_PARAMS_SIZE.to_u64(), 0u64, rsp))
+        assert approx_eq(guest_read_f32(eq_back + 20u64) ?? 0.0f32, 4.0f32, 1e-4f32)
+        // LockForProcess & Process on a 1-frame impulse via IXAPO::Process.
+        let wfx_va = arena + 0x500u64
+        let wfx = WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16)
+        assert wfx.write_guest(wfx_va)
+        let lock_va = arena + 0x520u64
+        assert guest_write_u64(lock_va, wfx_va)
+        assert guest_write_u32(lock_va + 8u64, 64u32)
+        assert dispatch_va(mut st, read_vtable_slot(eq_va, SLOT_XAPO_LOCK_FOR_PROCESS), Win64Args.from_host_call(eq_va, 1u64, lock_va, 1u64, rsp))
+            == .Some(hresult_to_rax(S_OK))
+        let audio_va = arena + 0x600u64
+        assert guest_write_f32(audio_va, 0.25f32)
+        let proc_va = arena + 0x540u64
+        assert guest_write_u64(proc_va, audio_va)
+        assert guest_write_u32(proc_va + 8u64, XAPO_BUFFER_VALID)
+        assert guest_write_u32(proc_va + 12u64, 1u32)
+        write_stack_arg(rsp, 0u64, proc_va)
+        write_stack_arg(rsp, 1u64, 1u64)
+        let _ = dispatch_va(mut st, read_vtable_slot(eq_va, SLOT_XAPO_PROCESS), Win64Args.from_host_call(eq_va, 1u64, proc_va, 1u64, rsp))
+        assert (guest_read_f32(audio_va) ?? 0.0f32) > 0.25f32
+        let _ = dispatch_va(mut st, read_vtable_slot(eq_p_va, SLOT_XAPO_RELEASE), Win64Args.from_host_call(eq_p_va, 0u64, 0u64, 0u64, rsp))
+
+        // FXMasteringLimiter, FXReverb, FXEcho DSP smoke checks.
+        write_guid_at(clsid_va, clsid_fx_mastering_limiter())
+        assert create_fx_in(mut st, clsid_va, out_va, 0u64, 0u32) == S_OK
+        let lim_idx = st.xapos.len() - 1u64
+        let loud: [f32; 4] = [4.0f32, -4.0f32, 4.0f32, -4.0f32]
+        process_xapo_inplace(mut st, lim_idx, 2u64, 2u32, 48_000u32, mut loud)
+        assert std.f32.abs(loud[0]) < 1.0f32
+
+        write_guid_at(clsid_va, clsid_fx_reverb())
+        assert create_fx_in(mut st, clsid_va, out_va, 0u64, 0u32) == S_OK
+        let rev_idx = st.xapos.len() - 1u64
+        let rev_buf: Vec<f32> = Vec.filled(2000u64, 0.0f32)
+        rev_buf[0u64] = 1.0f32
+        let rbs = rev_buf.view_of_mut()
+        process_xapo_inplace(mut st, rev_idx, 2000u64, 1u32, 48_000u32, mut rbs)
+        let tail_nz = false
+        for i in 1200u64..2000u64 { if std.f32.abs(rev_buf[i]) > 1e-4f32 { tail_nz = true } }
+        assert tail_nz
+
+        write_guid_at(clsid_va, clsid_fx_echo())
+        assert create_fx_in(mut st, clsid_va, out_va, 0u64, 0u32) == S_OK
+        let echo_va = guest_read_u64(out_va) ?? 0u64
+        let echo_idx = st.xapos.len() - 1u64
+        let echo_p = arena + 0x560u64
+        assert guest_write_f32_slice(echo_p, [0.5f32, 0.0f32, 1.0f32]) // 1 ms = 48 frames at 48 kHz
+        assert xapo_set_parameters_idx(mut st, echo_idx, echo_p, FXECHO_PARAMS_SIZE) == S_OK
+        let echo_buf: Vec<f32> = Vec.filled(100u64, 0.0f32)
+        echo_buf[0u64] = 1.0f32
+        let ebs = echo_buf.view_of_mut()
+        process_xapo_inplace(mut st, echo_idx, 100u64, 1u32, 48_000u32, mut ebs)
+        assert approx_eq(echo_buf[0u64], 0.5f32, 1e-4f32)
+        assert approx_eq(echo_buf[48u64], 0.5f32, 1e-4f32)
+        let _ = echo_va
+
+        // Voice effect chain (AudioVolumeMeter) + has_active_voices + render_interleaved_f32 + drain_voice_callbacks.
+        let out_eng = arena + 0x700u64
+        let out_mst = arena + 0x708u64
+        let out_src = arena + 0x710u64
+        let out_vm = arena + 0x718u64
+        assert xaudio2_create(mut st, out_eng, 0u32, 0u32) == S_OK
+        let eng = guest_read_u64(out_eng) ?? 0u64
+        assert xa2_create_mastering_voice(mut st, eng, out_mst, 2u32, 48_000u32, 0u32, 0u64, 0u64, 0u32) == S_OK
+        let mst = guest_read_u64(out_mst) ?? 0u64
+        assert create_audio_volume_meter_in(mut st, out_vm) == S_OK
+        let vm_va = guest_read_u64(out_vm) ?? 0u64
+        let desc_va = arena + 0x720u64
+        assert guest_write_u64(desc_va, vm_va)
+        assert guest_write_u32(desc_va + 8u64, 1u32)
+        assert guest_write_u32(desc_va + 12u64, 2u32)
+        let chain_va = arena + 0x740u64
+        assert guest_write_u32(chain_va, 1u32)
+        assert guest_write_u64(chain_va + 4u64, desc_va)
+        assert voice_set_effect_chain_in(mut st, mst, chain_va) == S_OK
+        let en_out = arena + 0x750u64
+        voice_get_effect_state_in(st, mst, 0u32, en_out)
+        assert guest_read_u32(en_out) == .Some(1u32)
+
+        assert xa2_create_source_voice(mut st, eng, out_src, wfx_va, 0u32, 2.0f32, 0xCAFE_0000u64, 0u64, 0u64) == S_OK
+        let src = guest_read_u64(out_src) ?? 0u64
+        let pcm_va = arena + 0x800u64
+        assert guest_write_f32_slice(pcm_va, [0.5f32, 0.5f32, 0.5f32, 0.5f32])
+        let xbuf_va = arena + 0x840u64
+        let xb = XAudio2Buffer {
+            flags: XAUDIO2_END_OF_STREAM
+            audio_bytes: 16u32
+            p_audio_data: pcm_va
+            play_begin: 0u32
+            play_length: 0u32
+            loop_begin: 0u32
+            loop_length: 0u32
+            loop_count: 0u32
+            p_context: 0x42u64
+        }
+        assert xb.write_guest(xbuf_va)
+        assert source_submit_buffer(mut st, src, xbuf_va, 0u64) == S_OK
+        assert !has_active_voices(st)
+        assert source_start(mut st, src, 0u32, 0u32) == S_OK
+        assert has_active_voices(st)
+        assert output_sample_rate(st) == 48_000u32 && output_channels(st) == 2u32
+        let mix_out: [f32; 8] = [0.0f32; 8]
+        assert render_interleaved_f32(mut st, mut mix_out, 4u32) == 4u32
+        assert approx_eq(mix_out[0u64], 0.5f32, 1e-4f32)
+        let cbs = drain_voice_callbacks(mut st)
+        assert cbs.len() >= 3u64 // ProcessingPassStart, BufferStart, BufferEnd, StreamEnd
+        assert pending_voice_callback_count(st) == 0u64
+
+        // Read AudioVolumeMeter peaks/RMS via voice_get_effect_parameters_in.
+        let pk_va = arena + 0x880u64
+        let rms_va = arena + 0x890u64
+        let lvl_va = arena + 0x8A0u64
+        assert guest_write_u64(lvl_va, pk_va)
+        assert guest_write_u64(lvl_va + 8u64, rms_va)
+        assert guest_write_u32(lvl_va + 16u64, 2u32)
+        assert voice_get_effect_parameters_in(st, mst, 0u32, lvl_va, AUDIO_VOLUMEMETER_LEVELS_SIZE) == S_OK
+        assert approx_eq(guest_read_f32(pk_va) ?? 0.0f32, 0.5f32, 1e-4f32)
+        assert approx_eq(guest_read_f32(rms_va) ?? 0.0f32, 0.5f32, 1e-4f32)
+    }
 }

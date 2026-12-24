@@ -133,12 +133,129 @@ static void aspf_ca_set_err(int32_t *out_err, int32_t code) {
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Lock-free bounded MPSC notification event ring (safe from RT/HAL threads) */
+/* ------------------------------------------------------------------------- */
+
+#define ASPF_CA_EVENT_RING_CAP  256u
+#define ASPF_CA_EVENT_RING_MASK (ASPF_CA_EVENT_RING_CAP - 1u)
+
+typedef struct aspf_ca_event_slot {
+    _Atomic uint64_t seq;
+    uint32_t kind;
+    uint32_t device_id;
+    uint64_t stream_handle;
+} aspf_ca_event_slot_t;
+
+static aspf_ca_event_slot_t g_ca_events[ASPF_CA_EVENT_RING_CAP];
+static _Atomic uint64_t g_ca_ev_tail = 0u;
+static _Atomic uint64_t g_ca_ev_head = 0u;
+static _Atomic uint64_t g_ca_ev_dropped = 0u;
+
+static _Atomic uint32_t g_ca_session_active = 0u;
+static _Atomic uintptr_t g_ca_session_hook = 0u;
+
+static void aspf_ca_push_event_rt(uint32_t kind, uint32_t device_id, uint64_t stream_handle) {
+    uint64_t tail = atomic_load_explicit(&g_ca_ev_tail, memory_order_relaxed);
+    for (;;) {
+        uint64_t head = atomic_load_explicit(&g_ca_ev_head, memory_order_acquire);
+        if (tail >= head + (uint64_t)ASPF_CA_EVENT_RING_CAP) {
+            atomic_fetch_add_explicit(&g_ca_ev_dropped, 1u, memory_order_relaxed);
+            return;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g_ca_ev_tail, &tail, tail + 1u, memory_order_acq_rel, memory_order_relaxed)) {
+            aspf_ca_event_slot_t *slot = &g_ca_events[tail & (uint64_t)ASPF_CA_EVENT_RING_MASK];
+            slot->kind = kind;
+            slot->device_id = device_id;
+            slot->stream_handle = stream_handle;
+            atomic_store_explicit(&slot->seq, tail + 1u, memory_order_release);
+            return;
+        }
+    }
+}
+
+int32_t aspf_ca_poll_event(
+    uint32_t *out_kind,
+    uint32_t *out_device_id,
+    uint64_t *out_stream_handle) {
+    uint64_t head = atomic_load_explicit(&g_ca_ev_head, memory_order_acquire);
+    for (;;) {
+        aspf_ca_event_slot_t *slot = &g_ca_events[head & (uint64_t)ASPF_CA_EVENT_RING_MASK];
+        uint64_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        if (seq != head + 1u) {
+            return 0;
+        }
+        uint32_t kind = slot->kind;
+        uint32_t dev_id = slot->device_id;
+        uint64_t sh = slot->stream_handle;
+        if (atomic_compare_exchange_weak_explicit(
+                &g_ca_ev_head, &head, head + 1u, memory_order_acq_rel, memory_order_acquire)) {
+            if (out_kind != NULL) { *out_kind = kind; }
+            if (out_device_id != NULL) { *out_device_id = dev_id; }
+            if (out_stream_handle != NULL) { *out_stream_handle = sh; }
+            return 1;
+        }
+    }
+}
+
+uint64_t aspf_ca_event_dropped_count(void) {
+    return atomic_load_explicit(&g_ca_ev_dropped, memory_order_relaxed);
+}
+
+void aspf_ca_inject_event_for_test(uint32_t kind, uint32_t device_id, uint64_t stream_handle) {
+    aspf_ca_push_event_rt(kind, device_id, stream_handle);
+}
+
+void aspf_ca_set_session_hook(aspf_ca_session_hook_fn hook) {
+    atomic_store_explicit(&g_ca_session_hook, (uintptr_t)hook, memory_order_release);
+}
+
+int32_t aspf_ca_set_session_active(bool active) {
+    uintptr_t raw = atomic_load_explicit(&g_ca_session_hook, memory_order_acquire);
+    if (raw != 0u) {
+        aspf_ca_session_hook_fn fn = (aspf_ca_session_hook_fn)raw;
+        int32_t rc = fn(active);
+        if (rc != ASPF_CA_OK) {
+            return rc;
+        }
+    }
+    atomic_store_explicit(&g_ca_session_active, active ? 1u : 0u, memory_order_release);
+    return ASPF_CA_OK;
+}
+
+bool aspf_ca_is_session_active(void) {
+    return atomic_load_explicit(&g_ca_session_active, memory_order_acquire) != 0u;
+}
+
+static void aspf_ca_copy_cstr(uint8_t *dst, uint32_t cap, const char *src) {
+    if (dst == NULL || cap == 0u) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = 0u;
+        return;
+    }
+    size_t len = strlen(src);
+    size_t max_copy = (size_t)cap - 1u;
+    if (len > max_copy) {
+        len = max_copy;
+    }
+    if (len > 0u) {
+        memcpy(dst, src, len);
+    }
+    dst[len] = 0u;
+}
+
 /* Exposed for C callers; Blood callers interact strictly through stream handles. */
 
 #ifdef __APPLE__
 
+#include <TargetConditionals.h>
 #include <AudioToolbox/AudioToolbox.h>
+#if TARGET_OS_OSX
 #include <CoreAudio/CoreAudio.h>
+#endif
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
 #include <mach/thread_act.h>
@@ -181,12 +298,18 @@ typedef struct aspf_ca_stream {
     _Atomic uint32_t volume_bits;
     _Atomic uint32_t muted;
     _Atomic uint32_t active;
+    _Atomic uint32_t ch_vol_active;
+    _Atomic uint32_t ch_vol_bits[ASPF_CA_MAX_CHANNELS];
 
     /* Control-plane fields protected strictly by api_mu (refs by g_ca_table_mu). */
     pthread_mutex_t api_mu;
     uint32_t refs;
     uint8_t started;
     uint8_t destroyed;
+    uint8_t listeners_installed;
+    uint32_t device_id;
+    uint32_t au_device_id;
+    uint64_t self_handle;
     AudioComponentInstance au;
 } aspf_ca_stream_t;
 
@@ -258,10 +381,25 @@ static uint32_t aspf_ca_render_pull_rt(
             memset(out_interleaved, 0, (size_t)got * ch * sizeof(float));
         }
         silent = 1;
-    } else if (vol < 1.0f && out_interleaved != NULL) {
-        size_t samples = (size_t)got * ch;
-        for (size_t i = 0u; i < samples; ++i) {
-            out_interleaved[i] *= vol;
+    } else if (out_interleaved != NULL) {
+        uint32_t per_ch = atomic_load_explicit(&s->ch_vol_active, memory_order_relaxed);
+        if (per_ch != 0u) {
+            float gains[ASPF_CA_MAX_CHANNELS];
+            for (size_t c = 0u; c < ch; ++c) {
+                gains[c] = vol * aspf_ca_bits_to_float(
+                    atomic_load_explicit(&s->ch_vol_bits[c], memory_order_relaxed));
+            }
+            for (uint32_t f = 0u; f < got; ++f) {
+                float *frame = out_interleaved + (size_t)f * ch;
+                for (size_t c = 0u; c < ch; ++c) {
+                    frame[c] *= gains[c];
+                }
+            }
+        } else if (vol < 1.0f) {
+            size_t samples = (size_t)got * ch;
+            for (size_t i = 0u; i < samples; ++i) {
+                out_interleaved[i] *= vol;
+            }
         }
     }
 
@@ -428,6 +566,312 @@ static aspf_ca_stream_t *aspf_ca_detach(uint64_t handle) {
     return s;
 }
 
+#if TARGET_OS_OSX
+
+static uint32_t aspf_ca_hal_channel_count(AudioObjectID dev_id, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyStreamConfiguration,
+        scope,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 cfg_size = 0u;
+    if (AudioObjectGetPropertyDataSize(dev_id, &addr, 0u, NULL, &cfg_size) != noErr
+        || cfg_size < (UInt32)sizeof(UInt32)
+        || cfg_size > (1024u * 1024u)) {
+        return 0u;
+    }
+    AudioBufferList *abl = (AudioBufferList *)malloc((size_t)cfg_size);
+    if (abl == NULL) {
+        return 0u;
+    }
+    uint64_t total_ch = 0u;
+    if (AudioObjectGetPropertyData(dev_id, &addr, 0u, NULL, &cfg_size, abl) == noErr) {
+        size_t hdr = offsetof(AudioBufferList, mBuffers);
+        size_t max_bufs = ((size_t)cfg_size >= hdr)
+            ? (((size_t)cfg_size - hdr) / sizeof(AudioBuffer))
+            : 0u;
+        UInt32 count = ((size_t)abl->mNumberBuffers <= max_bufs)
+            ? abl->mNumberBuffers
+            : (UInt32)max_bufs;
+        for (UInt32 i = 0u; i < count; ++i) {
+            total_ch += (uint64_t)abl->mBuffers[i].mNumberChannels;
+        }
+    }
+    free(abl);
+    if (total_ch > (uint64_t)ASPF_CA_MAX_CHANNELS) {
+        return ASPF_CA_MAX_CHANNELS;
+    }
+    return (uint32_t)total_ch;
+}
+
+static void aspf_ca_hal_copy_cfstring(
+    AudioObjectID obj_id,
+    AudioObjectPropertySelector sel,
+    char *dst,
+    size_t dst_cap,
+    const char *fallback) {
+    if (dst == NULL || dst_cap == 0u) {
+        return;
+    }
+    aspf_ca_copy_cstr((uint8_t *)dst, (uint32_t)dst_cap, fallback);
+    AudioObjectPropertyAddress addr = {
+        sel,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    CFStringRef cf = NULL;
+    UInt32 prop_size = (UInt32)sizeof(cf);
+    if (AudioObjectGetPropertyData(obj_id, &addr, 0u, NULL, &prop_size, &cf) == noErr && cf != NULL) {
+        char tmp[256];
+        if (CFStringGetCString(cf, tmp, (CFIndex)sizeof(tmp), kCFStringEncodingUTF8) && tmp[0] != '\0') {
+            aspf_ca_copy_cstr((uint8_t *)dst, (uint32_t)dst_cap, tmp);
+        }
+        CFRelease(cf);
+    }
+}
+
+static AudioObjectID aspf_ca_hal_default_device(AudioObjectPropertySelector sel) {
+    AudioObjectID dev_id = kAudioObjectUnknown;
+    UInt32 prop_size = (UInt32)sizeof(dev_id);
+    AudioObjectPropertyAddress addr = {
+        sel,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0u, NULL, &prop_size, &dev_id) != noErr) {
+        return kAudioObjectUnknown;
+    }
+    return dev_id;
+}
+
+static OSStatus aspf_ca_system_prop_listener(
+    AudioObjectID inObjectID,
+    UInt32 inNumberAddresses,
+    const AudioObjectPropertyAddress *inAddresses,
+    void *inClientData) {
+    (void)inObjectID;
+    (void)inClientData;
+    if (inAddresses == NULL) {
+        return noErr;
+    }
+    for (UInt32 i = 0u; i < inNumberAddresses; ++i) {
+        AudioObjectPropertySelector sel = inAddresses[i].mSelector;
+        if (sel == kAudioHardwarePropertyDevices) {
+            aspf_ca_push_event_rt(ASPF_CA_EVENT_DEVICES_CHANGED, 0u, 0u);
+        } else if (sel == kAudioHardwarePropertyDefaultOutputDevice) {
+            aspf_ca_push_event_rt(ASPF_CA_EVENT_DEFAULT_OUTPUT_CHANGED, 0u, 0u);
+        } else if (sel == kAudioHardwarePropertyDefaultInputDevice) {
+            aspf_ca_push_event_rt(ASPF_CA_EVENT_DEFAULT_INPUT_CHANGED, 0u, 0u);
+        }
+    }
+    return noErr;
+}
+
+static OSStatus aspf_ca_stream_prop_listener(
+    AudioObjectID inObjectID,
+    UInt32 inNumberAddresses,
+    const AudioObjectPropertyAddress *inAddresses,
+    void *inClientData) {
+    uint64_t handle = (uint64_t)(uintptr_t)inClientData;
+    if (inAddresses == NULL) {
+        return noErr;
+    }
+    for (UInt32 i = 0u; i < inNumberAddresses; ++i) {
+        AudioObjectPropertySelector sel = inAddresses[i].mSelector;
+        if (sel == kAudioDevicePropertyDeviceIsAlive) {
+            UInt32 alive = 1u;
+            UInt32 sz = (UInt32)sizeof(alive);
+            AudioObjectPropertyAddress addr = {
+                kAudioDevicePropertyDeviceIsAlive,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(inObjectID, &addr, 0u, NULL, &sz, &alive) != noErr || alive == 0u) {
+                aspf_ca_push_event_rt(ASPF_CA_EVENT_DEVICE_DIED, (uint32_t)inObjectID, handle);
+            }
+        } else if (sel == kAudioDeviceProcessorOverload) {
+            aspf_ca_push_event_rt(ASPF_CA_EVENT_OVERLOAD, (uint32_t)inObjectID, handle);
+        }
+    }
+    return noErr;
+}
+
+static pthread_mutex_t g_ca_hotplug_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_ca_hotplug_enabled = 0u;
+
+int32_t aspf_ca_hotplug_enable(uint32_t enable) {
+    static const AudioObjectPropertyAddress k_addrs[3] = {
+        { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
+    };
+    pthread_mutex_lock(&g_ca_hotplug_mu);
+    uint8_t want = (enable != 0u) ? 1u : 0u;
+    if (want == g_ca_hotplug_enabled) {
+        pthread_mutex_unlock(&g_ca_hotplug_mu);
+        return ASPF_CA_OK;
+    }
+    g_ca_hotplug_enabled = want;
+    pthread_mutex_unlock(&g_ca_hotplug_mu);
+
+    for (size_t i = 0u; i < 3u; ++i) {
+        if (want != 0u) {
+            (void)AudioObjectAddPropertyListener(
+                kAudioObjectSystemObject, &k_addrs[i], aspf_ca_system_prop_listener, NULL);
+        } else {
+            (void)AudioObjectRemovePropertyListener(
+                kAudioObjectSystemObject, &k_addrs[i], aspf_ca_system_prop_listener, NULL);
+        }
+    }
+    return ASPF_CA_OK;
+}
+
+static uint32_t aspf_ca_hal_snapshot_devices(AudioObjectID *out_ids, uint32_t max_ids) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 prop_size = 0u;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0u, NULL, &prop_size) != noErr
+        || prop_size < (UInt32)sizeof(AudioObjectID)
+        || prop_size > (65536u * (UInt32)sizeof(AudioObjectID))) {
+        return 0u;
+    }
+    AudioObjectID *all = (AudioObjectID *)malloc((size_t)prop_size);
+    if (all == NULL) {
+        return 0u;
+    }
+    uint32_t kept = 0u;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0u, NULL, &prop_size, all) == noErr) {
+        uint32_t total = (uint32_t)((size_t)prop_size / sizeof(AudioObjectID));
+        for (uint32_t i = 0u; i < total && kept < max_ids; ++i) {
+            uint32_t out_ch = aspf_ca_hal_channel_count(all[i], kAudioObjectPropertyScopeOutput);
+            uint32_t in_ch = aspf_ca_hal_channel_count(all[i], kAudioObjectPropertyScopeInput);
+            if (out_ch > 0u || in_ch > 0u) {
+                if (out_ids != NULL) {
+                    out_ids[kept] = all[i];
+                }
+                kept += 1u;
+            }
+        }
+    }
+    free(all);
+    return kept;
+}
+
+uint32_t aspf_ca_device_count(void) {
+    return aspf_ca_hal_snapshot_devices(NULL, ASPF_CA_MAX_DEVICES);
+}
+
+int32_t aspf_ca_device_info(
+    uint32_t index,
+    uint32_t *out_id,
+    uint8_t *uid_buf,
+    uint32_t uid_cap,
+    uint8_t *name_buf,
+    uint32_t name_cap,
+    uint32_t *out_is_output,
+    uint32_t *out_is_input,
+    uint32_t *out_is_default,
+    uint32_t *out_sample_rate,
+    uint32_t *out_channels) {
+    AudioObjectID ids[ASPF_CA_MAX_DEVICES];
+    uint32_t count = aspf_ca_hal_snapshot_devices(ids, ASPF_CA_MAX_DEVICES);
+    if (index >= count) {
+        return ASPF_CA_ERR_OUT_OF_RANGE;
+    }
+    AudioObjectID dev_id = ids[index];
+    AudioObjectID def_out = aspf_ca_hal_default_device(kAudioHardwarePropertyDefaultOutputDevice);
+    AudioObjectID def_in = aspf_ca_hal_default_device(kAudioHardwarePropertyDefaultInputDevice);
+
+    uint32_t out_ch = aspf_ca_hal_channel_count(dev_id, kAudioObjectPropertyScopeOutput);
+    uint32_t in_ch = aspf_ca_hal_channel_count(dev_id, kAudioObjectPropertyScopeInput);
+    uint32_t is_out = (out_ch > 0u) ? 1u : 0u;
+    uint32_t is_in = (in_ch > 0u) ? 1u : 0u;
+    uint32_t is_def = 0u;
+    if (is_out != 0u && dev_id == def_out) {
+        is_def |= 1u;
+    }
+    if (is_in != 0u && dev_id == def_in) {
+        is_def |= (is_out == 0u) ? 1u : 2u;
+    }
+
+    uint32_t sr = 48000u;
+    Float64 nominal_sr = 0.0;
+    UInt32 prop_size = (UInt32)sizeof(nominal_sr);
+    AudioObjectPropertyAddress sr_addr = {
+        kAudioDevicePropertyNominalSampleRate,
+        (is_out != 0u) ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(dev_id, &sr_addr, 0u, NULL, &prop_size, &nominal_sr) == noErr
+        && nominal_sr >= (Float64)ASPF_CA_MIN_SAMPLE_RATE
+        && nominal_sr <= (Float64)ASPF_CA_MAX_SAMPLE_RATE) {
+        sr = (uint32_t)nominal_sr;
+    }
+
+    char uid[256];
+    char name[256];
+    aspf_ca_hal_copy_cfstring(dev_id, kAudioDevicePropertyDeviceUID, uid, sizeof(uid), "");
+    aspf_ca_hal_copy_cfstring(
+        dev_id,
+        kAudioObjectPropertyName,
+        name,
+        sizeof(name),
+        (is_out != 0u) ? "Audio Output" : "Audio Input");
+
+    if (out_id != NULL) { *out_id = (uint32_t)dev_id; }
+    aspf_ca_copy_cstr(uid_buf, uid_cap, uid);
+    aspf_ca_copy_cstr(name_buf, name_cap, name);
+    if (out_is_output != NULL) { *out_is_output = is_out; }
+    if (out_is_input != NULL) { *out_is_input = is_in; }
+    if (out_is_default != NULL) { *out_is_default = is_def; }
+    if (out_sample_rate != NULL) { *out_sample_rate = sr; }
+    if (out_channels != NULL) { *out_channels = (is_out != 0u) ? out_ch : in_ch; }
+    return ASPF_CA_OK;
+}
+
+static void aspf_ca_install_stream_listeners(aspf_ca_stream_t *s, AudioObjectID dev_id, uint64_t handle) {
+    if (dev_id == kAudioObjectUnknown) {
+        return;
+    }
+    AudioObjectPropertyAddress alive_addr = {
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectPropertyAddress ov_addr = {
+        kAudioDeviceProcessorOverload,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    void *ctx = (void *)(uintptr_t)handle;
+    (void)AudioObjectAddPropertyListener(dev_id, &alive_addr, aspf_ca_stream_prop_listener, ctx);
+    (void)AudioObjectAddPropertyListener(dev_id, &ov_addr, aspf_ca_stream_prop_listener, ctx);
+    s->au_device_id = (uint32_t)dev_id;
+    s->listeners_installed = 1u;
+}
+
+static void aspf_ca_remove_stream_listeners(AudioObjectID dev_id, uint64_t handle) {
+    if (dev_id == kAudioObjectUnknown) {
+        return;
+    }
+    AudioObjectPropertyAddress alive_addr = {
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectPropertyAddress ov_addr = {
+        kAudioDeviceProcessorOverload,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    void *ctx = (void *)(uintptr_t)handle;
+    (void)AudioObjectRemovePropertyListener(dev_id, &alive_addr, aspf_ca_stream_prop_listener, ctx);
+    (void)AudioObjectRemovePropertyListener(dev_id, &ov_addr, aspf_ca_stream_prop_listener, ctx);
+}
+
 int32_t aspf_ca_default_device_info(
     uint32_t *out_sample_rate,
     uint32_t *out_channels,
@@ -438,102 +882,104 @@ int32_t aspf_ca_default_device_info(
     char name[256];
     memcpy(name, "Default Output", 15u);
 
-    AudioObjectID dev_id = kAudioObjectUnknown;
-    UInt32 prop_size = (UInt32)sizeof(dev_id);
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0u, NULL, &prop_size, &dev_id) == noErr
-        && dev_id != kAudioObjectUnknown) {
+    AudioObjectID dev_id = aspf_ca_hal_default_device(kAudioHardwarePropertyDefaultOutputDevice);
+    if (dev_id != kAudioObjectUnknown) {
         Float64 nominal_sr = 0.0;
-        prop_size = (UInt32)sizeof(nominal_sr);
-        addr.mSelector = kAudioDevicePropertyNominalSampleRate;
-        addr.mScope = kAudioObjectPropertyScopeOutput;
+        UInt32 prop_size = (UInt32)sizeof(nominal_sr);
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
         if (AudioObjectGetPropertyData(dev_id, &addr, 0u, NULL, &prop_size, &nominal_sr) == noErr
             && nominal_sr >= (Float64)ASPF_CA_MIN_SAMPLE_RATE
             && nominal_sr <= (Float64)ASPF_CA_MAX_SAMPLE_RATE) {
             sr = (uint32_t)nominal_sr;
         }
-
-        UInt32 cfg_size = 0u;
-        addr.mSelector = kAudioDevicePropertyStreamConfiguration;
-        addr.mScope = kAudioObjectPropertyScopeOutput;
-        if (AudioObjectGetPropertyDataSize(dev_id, &addr, 0u, NULL, &cfg_size) == noErr
-            && cfg_size >= (UInt32)sizeof(UInt32)
-            && cfg_size <= (1024u * 1024u)) {
-            AudioBufferList *abl = (AudioBufferList *)malloc((size_t)cfg_size);
-            if (abl != NULL) {
-                if (AudioObjectGetPropertyData(dev_id, &addr, 0u, NULL, &cfg_size, abl) == noErr) {
-                    size_t hdr = offsetof(AudioBufferList, mBuffers);
-                    size_t max_bufs = ((size_t)cfg_size >= hdr)
-                        ? (((size_t)cfg_size - hdr) / sizeof(AudioBuffer))
-                        : 0u;
-                    UInt32 count = ((size_t)abl->mNumberBuffers <= max_bufs)
-                        ? abl->mNumberBuffers
-                        : (UInt32)max_bufs;
-                    uint64_t total_ch = 0u;
-                    for (UInt32 i = 0u; i < count; ++i) {
-                        total_ch += (uint64_t)abl->mBuffers[i].mNumberChannels;
-                    }
-                    if (total_ch >= (uint64_t)ASPF_CA_MIN_CHANNELS) {
-                        ch = (total_ch > (uint64_t)ASPF_CA_MAX_CHANNELS)
-                            ? ASPF_CA_MAX_CHANNELS
-                            : (uint32_t)total_ch;
-                    }
-                }
-                free(abl);
-            }
+        uint32_t total_ch = aspf_ca_hal_channel_count(dev_id, kAudioObjectPropertyScopeOutput);
+        if (total_ch >= ASPF_CA_MIN_CHANNELS) {
+            ch = total_ch;
         }
-
-        CFStringRef cf_name = NULL;
-        prop_size = (UInt32)sizeof(cf_name);
-        addr.mSelector = kAudioObjectPropertyName;
-        addr.mScope = kAudioObjectPropertyScopeGlobal;
-        if (AudioObjectGetPropertyData(dev_id, &addr, 0u, NULL, &prop_size, &cf_name) == noErr
-            && cf_name != NULL) {
-            char tmp[256];
-            if (CFStringGetCString(cf_name, tmp, (CFIndex)sizeof(tmp), kCFStringEncodingUTF8)
-                && tmp[0] != '\0') {
-                size_t n = strlen(tmp);
-                if (n >= sizeof(name)) {
-                    n = sizeof(name) - 1u;
-                }
-                memcpy(name, tmp, n);
-                name[n] = '\0';
-            }
-            CFRelease(cf_name);
-        }
+        aspf_ca_hal_copy_cfstring(dev_id, kAudioObjectPropertyName, name, sizeof(name), "Default Output");
     }
 
-    if (out_sample_rate != NULL) {
-        *out_sample_rate = sr;
-    }
-    if (out_channels != NULL) {
-        *out_channels = ch;
-    }
-    if (name_buf != NULL && name_cap > 0u) {
-        size_t len = strlen(name);
-        size_t max_copy = (size_t)name_cap - 1u;
-        if (len > max_copy) {
-            len = max_copy;
-        }
-        if (len > 0u) {
-            memcpy(name_buf, name, len);
-        }
-        name_buf[len] = 0u;
-    }
+    if (out_sample_rate != NULL) { *out_sample_rate = sr; }
+    if (out_channels != NULL) { *out_channels = ch; }
+    aspf_ca_copy_cstr(name_buf, name_cap, name);
     return ASPF_CA_OK;
 }
 
-static AudioComponentInstance aspf_ca_open_audio_unit(aspf_ca_stream_t *s, uint32_t headless) {
+#else /* !TARGET_OS_OSX (iOS / embedded Apple) */
+
+int32_t aspf_ca_hotplug_enable(uint32_t enable) {
+    (void)enable;
+    return ASPF_CA_OK;
+}
+
+uint32_t aspf_ca_device_count(void) {
+    return 1u;
+}
+
+int32_t aspf_ca_device_info(
+    uint32_t index,
+    uint32_t *out_id,
+    uint8_t *uid_buf,
+    uint32_t uid_cap,
+    uint8_t *name_buf,
+    uint32_t name_cap,
+    uint32_t *out_is_output,
+    uint32_t *out_is_input,
+    uint32_t *out_is_default,
+    uint32_t *out_sample_rate,
+    uint32_t *out_channels) {
+    if (index != 0u) {
+        return ASPF_CA_ERR_OUT_OF_RANGE;
+    }
+    if (out_id != NULL) { *out_id = 1u; }
+    aspf_ca_copy_cstr(uid_buf, uid_cap, "ios-default-output");
+    aspf_ca_copy_cstr(name_buf, name_cap, "Default Output");
+    if (out_is_output != NULL) { *out_is_output = 1u; }
+    if (out_is_input != NULL) { *out_is_input = 0u; }
+    if (out_is_default != NULL) { *out_is_default = 1u; }
+    if (out_sample_rate != NULL) { *out_sample_rate = 48000u; }
+    if (out_channels != NULL) { *out_channels = 2u; }
+    return ASPF_CA_OK;
+}
+
+int32_t aspf_ca_default_device_info(
+    uint32_t *out_sample_rate,
+    uint32_t *out_channels,
+    uint8_t *name_buf,
+    uint32_t name_cap) {
+    if (out_sample_rate != NULL) { *out_sample_rate = 48000u; }
+    if (out_channels != NULL) { *out_channels = 2u; }
+    aspf_ca_copy_cstr(name_buf, name_cap, "Default Output");
+    return ASPF_CA_OK;
+}
+
+#endif /* TARGET_OS_OSX */
+
+static AudioComponentInstance aspf_ca_open_audio_unit(
+    aspf_ca_stream_t *s,
+    uint32_t device_id,
+    uint32_t headless) {
     AudioComponentDescription desc;
     memset(&desc, 0, sizeof(desc));
     desc.componentType = kAudioUnitType_Output;
+#if TARGET_OS_OSX
+    if (headless != 0u) {
+        desc.componentSubType = kAudioUnitSubType_GenericOutput;
+    } else if (device_id != 0u) {
+        desc.componentSubType = kAudioUnitSubType_HALOutput;
+    } else {
+        desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+    }
+#else
+    (void)device_id;
     desc.componentSubType = (headless != 0u)
         ? kAudioUnitSubType_GenericOutput
-        : kAudioUnitSubType_DefaultOutput;
+        : kAudioUnitSubType_RemoteIO;
+#endif
     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
 
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
@@ -544,6 +990,26 @@ static AudioComponentInstance aspf_ca_open_audio_unit(aspf_ca_stream_t *s, uint3
     if (AudioComponentInstanceNew(comp, &au) != noErr || au == NULL) {
         return NULL;
     }
+
+#if TARGET_OS_OSX
+    if (headless == 0u && device_id != 0u) {
+        UInt32 disable_io = 0u;
+        UInt32 enable_io = 1u;
+        AudioDeviceID dev = (AudioDeviceID)device_id;
+        if (AudioUnitSetProperty(
+                au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1u,
+                &disable_io, (UInt32)sizeof(disable_io)) != noErr
+            || AudioUnitSetProperty(
+                au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0u,
+                &enable_io, (UInt32)sizeof(enable_io)) != noErr
+            || AudioUnitSetProperty(
+                au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0u,
+                &dev, (UInt32)sizeof(dev)) != noErr) {
+            (void)AudioComponentInstanceDispose(au);
+            return NULL;
+        }
+    }
+#endif
 
     AudioStreamBasicDescription asbd;
     memset(&asbd, 0, sizeof(asbd));
@@ -596,7 +1062,8 @@ static AudioComponentInstance aspf_ca_open_audio_unit(aspf_ca_stream_t *s, uint3
     return au;
 }
 
-uint64_t aspf_ca_stream_create(
+uint64_t aspf_ca_stream_open_device(
+    uint32_t device_id,
     uint32_t sample_rate,
     uint32_t channels,
     uint32_t capacity_frames,
@@ -650,6 +1117,12 @@ uint64_t aspf_ca_stream_create(
     atomic_init(&s->volume_bits, aspf_ca_float_to_bits(1.0f));
     atomic_init(&s->muted, 0u);
     atomic_init(&s->active, 0u);
+    atomic_init(&s->ch_vol_active, 0u);
+    uint32_t one_bits = aspf_ca_float_to_bits(1.0f);
+    for (uint32_t c = 0u; c < ASPF_CA_MAX_CHANNELS; ++c) {
+        atomic_init(&s->ch_vol_bits[c], one_bits);
+    }
+    s->device_id = device_id;
 
     if (pthread_mutex_init(&s->api_mu, NULL) != 0) {
         free(s->ring.buf);
@@ -658,7 +1131,7 @@ uint64_t aspf_ca_stream_create(
         return 0u;
     }
 
-    s->au = aspf_ca_open_audio_unit(s, s->headless);
+    s->au = aspf_ca_open_audio_unit(s, device_id, s->headless);
     if (s->au == NULL && s->headless == 0u) {
         aspf_ca_free_stream(s);
         aspf_ca_set_err(out_err, ASPF_CA_ERR_AUDIO_UNIT);
@@ -675,8 +1148,34 @@ uint64_t aspf_ca_stream_create(
         aspf_ca_set_err(out_err, ASPF_CA_ERR_TABLE_FULL);
         return 0u;
     }
+#if TARGET_OS_OSX
+    if (s->headless == 0u && device_id != 0u) {
+        pthread_mutex_lock(&s->api_mu);
+        s->self_handle = handle;
+        pthread_mutex_unlock(&s->api_mu);
+        aspf_ca_install_stream_listeners(s, (AudioObjectID)device_id, handle);
+    }
+#endif
     aspf_ca_set_err(out_err, ASPF_CA_OK);
     return handle;
+}
+
+uint64_t aspf_ca_stream_create(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err) {
+    return aspf_ca_stream_open_device(0u, sample_rate, channels, capacity_frames, headless, out_err);
+}
+
+uint64_t aspf_ca_stream_open(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err) {
+    return aspf_ca_stream_open_device(0u, sample_rate, channels, capacity_frames, headless, out_err);
 }
 
 int32_t aspf_ca_stream_set_event_slot(uint64_t handle, uint64_t slot_va) {
@@ -897,6 +1396,55 @@ int32_t aspf_ca_stream_get_volume(uint64_t handle, float *out_vol, uint32_t *out
     return ASPF_CA_OK;
 }
 
+int32_t aspf_ca_stream_set_channel_volume(uint64_t handle, uint32_t channel, float vol) {
+    if (isnan(vol)) {
+        return ASPF_CA_ERR_INVALID_ARG;
+    }
+    float clamped = vol;
+    if (clamped < 0.0f) {
+        clamped = 0.0f;
+    } else if (clamped > 1.0f) {
+        clamped = 1.0f;
+    }
+    aspf_ca_stream_t *s = aspf_ca_acquire(handle);
+    if (s == NULL) {
+        return ASPF_CA_ERR_INVALID_HANDLE;
+    }
+    if (channel >= s->channels) {
+        aspf_ca_release(s);
+        return ASPF_CA_ERR_OUT_OF_RANGE;
+    }
+    atomic_store_explicit(&s->ch_vol_bits[channel], aspf_ca_float_to_bits(clamped), memory_order_relaxed);
+    uint32_t any_non_unity = 0u;
+    for (uint32_t c = 0u; c < s->channels; ++c) {
+        if (aspf_ca_bits_to_float(atomic_load_explicit(&s->ch_vol_bits[c], memory_order_relaxed)) < 1.0f) {
+            any_non_unity = 1u;
+            break;
+        }
+    }
+    atomic_store_explicit(&s->ch_vol_active, any_non_unity, memory_order_relaxed);
+    aspf_ca_release(s);
+    return ASPF_CA_OK;
+}
+
+int32_t aspf_ca_stream_get_channel_volume(uint64_t handle, uint32_t channel, float *out_vol) {
+    if (out_vol == NULL) {
+        return ASPF_CA_ERR_INVALID_ARG;
+    }
+    aspf_ca_stream_t *s = aspf_ca_acquire(handle);
+    if (s == NULL) {
+        return ASPF_CA_ERR_INVALID_HANDLE;
+    }
+    if (channel >= s->channels) {
+        aspf_ca_release(s);
+        return ASPF_CA_ERR_OUT_OF_RANGE;
+    }
+    *out_vol = aspf_ca_bits_to_float(
+        atomic_load_explicit(&s->ch_vol_bits[channel], memory_order_relaxed));
+    aspf_ca_release(s);
+    return ASPF_CA_OK;
+}
+
 void aspf_ca_stream_destroy(uint64_t handle) {
     aspf_ca_stream_t *s = aspf_ca_detach(handle);
     if (s == NULL) {
@@ -908,10 +1456,24 @@ void aspf_ca_stream_destroy(uint64_t handle) {
     atomic_store_explicit(&s->event_slot_va, 0u, memory_order_release);
     uint8_t was_started = s->started;
     uint32_t was_headless = s->headless;
+    uint8_t had_listeners = s->listeners_installed;
+    uint32_t au_dev_id = s->au_device_id;
+    uint64_t self_h = s->self_handle;
     s->started = 0u;
+    s->listeners_installed = 0u;
     AudioComponentInstance au = s->au;
     s->au = NULL;
     pthread_mutex_unlock(&s->api_mu);
+
+#if TARGET_OS_OSX
+    if (had_listeners != 0u && au_dev_id != 0u) {
+        aspf_ca_remove_stream_listeners((AudioObjectID)au_dev_id, self_h);
+    }
+#else
+    (void)had_listeners;
+    (void)au_dev_id;
+    (void)self_h;
+#endif
 
     /* Dispose AudioUnit strictly outside g_ca_table_mu and s->api_mu. */
     if (au != NULL) {
@@ -1109,6 +1671,64 @@ int32_t aspf_ca_set_thread_realtime(
     (void)period_ns;
     (void)computation_ns;
     (void)constraint_ns;
+    return ASPF_CA_ERR_UNSUPPORTED;
+}
+
+uint32_t aspf_ca_device_count(void) {
+    return 0u;
+}
+
+int32_t aspf_ca_device_info(
+    uint32_t index,
+    uint32_t *out_id,
+    uint8_t *uid_buf,
+    uint32_t uid_cap,
+    uint8_t *name_buf,
+    uint32_t name_cap,
+    uint32_t *out_is_output,
+    uint32_t *out_is_input,
+    uint32_t *out_is_default,
+    uint32_t *out_sample_rate,
+    uint32_t *out_channels) {
+    (void)index; (void)out_id; (void)out_is_output; (void)out_is_input;
+    (void)out_is_default; (void)out_sample_rate; (void)out_channels;
+    aspf_ca_copy_cstr(uid_buf, uid_cap, "");
+    aspf_ca_copy_cstr(name_buf, name_cap, "");
+    return ASPF_CA_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_ca_hotplug_enable(uint32_t enable) {
+    (void)enable;
+    return ASPF_CA_ERR_UNSUPPORTED;
+}
+
+uint64_t aspf_ca_stream_open(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err) {
+    return aspf_ca_stream_create(sample_rate, channels, capacity_frames, headless, out_err);
+}
+
+uint64_t aspf_ca_stream_open_device(
+    uint32_t device_id,
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err) {
+    (void)device_id;
+    return aspf_ca_stream_create(sample_rate, channels, capacity_frames, headless, out_err);
+}
+
+int32_t aspf_ca_stream_set_channel_volume(uint64_t handle, uint32_t channel, float vol) {
+    (void)handle; (void)channel; (void)vol;
+    return ASPF_CA_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_ca_stream_get_channel_volume(uint64_t handle, uint32_t channel, float *out_vol) {
+    (void)handle; (void)channel; (void)out_vol;
     return ASPF_CA_ERR_UNSUPPORTED;
 }
 

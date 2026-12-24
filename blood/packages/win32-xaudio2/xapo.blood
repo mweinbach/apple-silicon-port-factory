@@ -1,0 +1,1156 @@
+/// Clean-room MIT/Apache-2.0 `IXAPO` / `IXAPOParameters` COM implementations
+/// and pure-Blood software DSP for `CreateFX` (`xapofx1_5.dll` / `xaudio2_*`),
+/// `CreateAudioReverb`, and `CreateAudioVolumeMeter`.
+///
+/// GUIDs, vtable slot layouts, and 1-byte-packed (`#pragma pack(1)`) Win64
+/// parameter layouts match the public Windows SDK (`xapo.h`, `xapofx.h`,
+/// `xaudio2fx.h`, `xaudio2.h`).
+namespace win32_xaudio2
+
+/// `REGDB_E_CLASSNOTREG` (`0x8004_0154`).
+pub const REGDB_E_CLASSNOTREG: i32 = -0x7FFB_FEAC
+
+/// `XAPO_REGISTRATION_PROPERTIES` flags (`xapo.h`).
+pub const XAPO_FLAG_CHANNELS_MUST_MATCH: u32 = 0x0000_0001
+pub const XAPO_FLAG_FRAMERATE_MUST_MATCH: u32 = 0x0000_0002
+pub const XAPO_FLAG_BITSPERSAMPLE_MUST_MATCH: u32 = 0x0000_0004
+pub const XAPO_FLAG_BUFFERCOUNT_MUST_MATCH: u32 = 0x0000_0008
+pub const XAPO_FLAG_INPLACE_SUPPORTED: u32 = 0x0000_0010
+pub const XAPO_FLAG_INPLACE_REQUIRED: u32 = 0x0000_0020
+
+pub const XAPO_BUFFER_SILENT: u32 = 0
+pub const XAPO_BUFFER_VALID: u32 = 1
+
+pub const XAPO_REGISTRATION_PROPERTIES_SIZE: u64 = 1068
+pub const XAPO_LOCK_PARAMS_SIZE: u64 = 12
+pub const XAPO_PROCESS_PARAMS_SIZE: u64 = 16
+pub const XAUDIO2_EFFECT_CHAIN_SIZE: u64 = 12
+pub const XAUDIO2_EFFECT_DESCRIPTOR_SIZE: u64 = 16
+pub const MAX_EFFECT_CHAIN_LEN: u32 = 64
+
+pub const FXEQ_PARAMS_SIZE: u32 = 48
+pub const FXMASTERINGLIMITER_PARAMS_SIZE: u32 = 8
+pub const FXREVERB_PARAMS_SIZE: u32 = 8
+pub const FXECHO_PARAMS_SIZE: u32 = 12
+pub const AUDIO_REVERB_PARAMS_SIZE_29: u32 = 57
+pub const AUDIO_REVERB_PARAMS_SIZE_28: u32 = 56
+pub const AUDIO_VOLUMEMETER_LEVELS_SIZE: u32 = 20
+
+priv const XAPO_TWO_PI: f32 = 6.283_185_5f32
+priv const XAPO_LN10: f32 = 2.302_585_1f32
+
+// ---------------------------------------------------------------------------
+// Public Windows SDK IIDs & CLSIDs
+// ---------------------------------------------------------------------------
+
+/// `IID_IXAPO` (`{A410B984-9839-4819-A0BE-2856AE6B3ADB}`).
+pub fn iid_ixapo() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA410_B984, data2: 0x9839, data3: 0x4819
+        data4: [0xA0, 0xBE, 0x28, 0x56, 0xAE, 0x6B, 0x3A, 0xDB]
+    }
+}
+
+/// `IID_IXAPOParameters` (`{26D95C66-80F2-499A-AD54-5AE7F01C6D98}`).
+pub fn iid_ixapo_parameters() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x26D9_5C66, data2: 0x80F2, data3: 0x499A
+        data4: [0xAD, 0x54, 0x5A, 0xE7, 0xF0, 0x1C, 0x6D, 0x98]
+    }
+}
+
+/// `CLSID_FXEQ` (`{F5E01117-D6C4-485A-A3F5-695196F3DBFA}`).
+pub fn clsid_fx_eq() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xF5E0_1117, data2: 0xD6C4, data3: 0x485A
+        data4: [0xA3, 0xF5, 0x69, 0x51, 0x96, 0xF3, 0xDB, 0xFA]
+    }
+}
+
+/// `CLSID_FXMasteringLimiter` (`{C4137916-2BE1-46FD-8599-441536F49856}`).
+pub fn clsid_fx_mastering_limiter() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xC413_7916, data2: 0x2BE1, data3: 0x46FD
+        data4: [0x85, 0x99, 0x44, 0x15, 0x36, 0xF4, 0x98, 0x56]
+    }
+}
+
+/// `CLSID_FXReverb` (`{7D9ACA56-CB68-4807-B632-B137352E8596}`).
+pub fn clsid_fx_reverb() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x7D9A_CA56, data2: 0xCB68, data3: 0x4807
+        data4: [0xB6, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96]
+    }
+}
+
+/// `CLSID_FXEcho` (`{5039D740-F736-449A-84D3-A5620255F487}`).
+pub fn clsid_fx_echo() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x5039_D740, data2: 0xF736, data3: 0x449A
+        data4: [0x84, 0xD3, 0xA5, 0x62, 0x02, 0x55, 0xF4, 0x87]
+    }
+}
+
+/// `CLSID_AudioReverb` (`{C2633B16-471B-4498-B8C5-4F0959E2EC09}`).
+pub fn clsid_audio_reverb() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xC263_3B16, data2: 0x471B, data3: 0x4498
+        data4: [0xB8, 0xC5, 0x4F, 0x09, 0x59, 0xE2, 0xEC, 0x09]
+    }
+}
+
+/// `CLSID_AudioVolumeMeter` (`{4FC3B166-972A-40CF-BC37-7DB03DB2FBA3}`).
+pub fn clsid_audio_volume_meter() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x4FC3_B166, data2: 0x972A, data3: 0x40CF
+        data4: [0xBC, 0x37, 0x7D, 0xB0, 0x3D, 0xB2, 0xFB, 0xA3]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XAPO DSP state & COM object records
+// ---------------------------------------------------------------------------
+
+/// Built-in XAPO effect kind.
+@derive(Copy, Eq, Hash, Show)
+pub enum XapoKind {
+    FxEq
+    FxMasteringLimiter
+    FxReverb
+    FxEcho
+    AudioReverb
+    AudioVolumeMeter
+}
+
+/// `FXEQ_PARAMETERS` (48 bytes, 1-byte packed).
+@derive(Copy, Show)
+pub struct FxEqParams {
+    pub freq: [f32; 4]
+    pub gain: [f32; 4]
+    pub bandwidth: [f32; 4]
+}
+
+priv fn default_eq_params() -> FxEqParams {
+    FxEqParams {
+        freq: [100.0f32, 800.0f32, 2000.0f32, 10_000.0f32]
+        gain: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        bandwidth: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+/// Transposed Direct Form II biquad coefficients + per-channel state (32 B).
+@derive(Copy, Default, Show)
+priv struct BiquadState {
+    z1: f32 = 0.0f32
+    z2: f32 = 0.0f32
+}
+
+/// One voice-attached effect slot inside `Voice.effects`.
+@derive(Copy, Eq, Show)
+pub struct VoiceEffectSlot {
+    pub xapo_idx: u64
+    pub enabled: bool
+    pub output_channels: u32
+}
+
+/// Single dual-interface (`IXAPO` + `IXAPOParameters`) COM instance.
+pub struct XapoInstance {
+    pub alive: bool
+    pub kind: XapoKind
+    pub xapo_com_va: u64
+    pub xapo_handle: u64
+    pub params_com_va: u64
+    pub params_handle: u64
+    pub reg_props_va: u64
+    pub refcount: u32
+    pub locked: bool
+    pub channels: u32
+    pub sample_rate: u32
+    pub max_frame_count: u32
+    // FXEQ
+    pub eq: FxEqParams
+    priv eq_states: Vec<BiquadState> // 4 * channels
+    // FXMasteringLimiter
+    pub limiter_release_ms: u32
+    pub limiter_loudness: u32
+    priv limiter_env: f32
+    // FXReverb / AudioReverb (Schroeder comb + allpass lines)
+    pub reverb_diffusion: f32
+    pub reverb_room_size: f32
+    pub reverb_raw_29: [u8; 57]
+    pub reverb_wet_dry: f32
+    pub reverb_decay: f32
+    priv comb_bufs: Vec<f32>
+    priv comb_pos: [u32; 4]
+    priv ap_bufs: Vec<f32>
+    priv ap_pos: [u32; 2]
+    // FXEcho
+    pub echo_wet_dry: f32
+    pub echo_feedback: f32
+    pub echo_delay_ms: f32
+    priv echo_buf: Vec<f32>
+    priv echo_pos: u32
+    // AudioVolumeMeter
+    pub meter_peaks: Vec<f32>
+    pub meter_rms: Vec<f32>
+}
+
+priv const COMB_LENS: [u32; 4] = [1116u32, 1188u32, 1277u32, 1356u32]
+priv const AP_LENS: [u32; 2] = [556u32, 441u32]
+priv const ECHO_MAX_FRAMES: u32 = 96_000u32
+
+priv fn make_default_reverb_raw() -> [u8; 57] {
+    let raw: [u8; 57] = [0u8; 57]
+    // WetDryMix = 100.0
+    std.bytes.store_u32_le_slice(mut raw, 0u64, std.f32.to_bits(100.0f32))
+    // ReflectionsDelay = 5
+    std.bytes.store_u32_le_slice(mut raw, 4u64, 5u32)
+    raw[8] = 5u8 // ReverbDelay
+    raw[9] = 5u8 // RearDelay
+    raw[10] = 5u8 // SideDelay
+    raw[11] = 6u8 // PositionLeft
+    raw[12] = 6u8 // PositionRight
+    raw[13] = 27u8 // PositionMatrixLeft
+    raw[14] = 27u8 // PositionMatrixRight
+    raw[15] = 8u8 // EarlyDiffusion
+    raw[16] = 8u8 // LateDiffusion
+    raw[17] = 8u8 // LowEQGain
+    raw[18] = 4u8 // LowEQCutoff
+    raw[19] = 8u8 // HighEQGain
+    raw[20] = 4u8 // HighEQCutoff
+    std.bytes.store_u32_le_slice(mut raw, 21u64, std.f32.to_bits(5000.0f32)) // RoomFilterFreq
+    std.bytes.store_u32_le_slice(mut raw, 41u64, std.f32.to_bits(1.0f32)) // DecayTime
+    std.bytes.store_u32_le_slice(mut raw, 45u64, std.f32.to_bits(100.0f32)) // Density
+    std.bytes.store_u32_le_slice(mut raw, 49u64, std.f32.to_bits(100.0f32)) // RoomSize
+    raw
+}
+
+priv fn new_xapo_instance(
+    kind: XapoKind,
+    xapo_com_va: u64,
+    xapo_handle: u64,
+    params_com_va: u64,
+    params_handle: u64,
+) -> XapoInstance {
+    let ch = DEFAULT_MASTER_CHANNELS
+    let comb_total = (COMB_LENS[0] + COMB_LENS[1] + COMB_LENS[2] + COMB_LENS[3]).to_u64()
+    let ap_total = (AP_LENS[0] + AP_LENS[1]).to_u64()
+    let is_reverb = (kind is .FxReverb) || (kind is .AudioReverb)
+    XapoInstance {
+        alive: true
+        kind
+        xapo_com_va
+        xapo_handle
+        params_com_va
+        params_handle
+        reg_props_va: 0u64
+        refcount: 1u32
+        locked: false
+        channels: ch
+        sample_rate: DEFAULT_MASTER_SAMPLE_RATE
+        max_frame_count: 1024u32
+        eq: default_eq_params()
+        eq_states: Vec.filled(4u64 * ch.to_u64(), BiquadState { z1: 0.0f32, z2: 0.0f32 })
+        limiter_release_ms: 6u32
+        limiter_loudness: 1000u32
+        limiter_env: 0.0f32
+        reverb_diffusion: 0.9f32
+        reverb_room_size: 0.6f32
+        reverb_raw_29: make_default_reverb_raw()
+        reverb_wet_dry: 0.35f32
+        reverb_decay: 0.72f32
+        comb_bufs: if is_reverb { Vec.filled(comb_total, 0.0f32) } else { Vec.new() }
+        comb_pos: [0u32; 4]
+        ap_bufs: if is_reverb { Vec.filled(ap_total, 0.0f32) } else { Vec.new() }
+        ap_pos: [0u32; 2]
+        echo_wet_dry: 0.5f32
+        echo_feedback: 0.5f32
+        echo_delay_ms: 500.0f32
+        echo_buf: Vec.new()
+        echo_pos: 0u32
+        meter_peaks: Vec.filled(ch.to_u64(), 0.0f32)
+        meter_rms: Vec.filled(ch.to_u64(), 0.0f32)
+    }
+}
+
+priv fn kind_clsid(kind: XapoKind) -> port_bytes.Guid {
+    match kind {
+        .FxEq => clsid_fx_eq()
+        .FxMasteringLimiter => clsid_fx_mastering_limiter()
+        .FxReverb => clsid_fx_reverb()
+        .FxEcho => clsid_fx_echo()
+        .AudioReverb => clsid_audio_reverb()
+        .AudioVolumeMeter => clsid_audio_volume_meter()
+    }
+}
+
+priv fn kind_name(kind: XapoKind) -> str {
+    match kind {
+        .FxEq => "FXEQ"
+        .FxMasteringLimiter => "FXMasteringLimiter"
+        .FxReverb => "FXReverb"
+        .FxEcho => "FXEcho"
+        .AudioReverb => "AudioReverb"
+        .AudioVolumeMeter => "AudioVolumeMeter"
+    }
+}
+
+priv fn kind_from_clsid(guid: port_bytes.Guid) -> Option<XapoKind> {
+    if guid == clsid_fx_eq() { return .Some(.FxEq) }
+    if guid == clsid_fx_mastering_limiter() { return .Some(.FxMasteringLimiter) }
+    if guid == clsid_fx_reverb() { return .Some(.FxReverb) }
+    if guid == clsid_fx_echo() { return .Some(.FxEcho) }
+    if guid == clsid_audio_reverb() { return .Some(.AudioReverb) }
+    if guid == clsid_audio_volume_meter() { return .Some(.AudioVolumeMeter) }
+    .None
+}
+
+priv fn write_ascii_utf16_fixed(mut dst: [u8], off: u64, text: str) {
+    let n = std.num.min(text.len(), 255u64)
+    for i in 0u64..n {
+        dst[off + i * 2u64] = text.byte(i)
+        dst[off + i * 2u64 + 1u64] = 0u8
+    }
+    dst[off + n * 2u64] = 0u8
+    dst[off + n * 2u64 + 1u64] = 0u8
+}
+
+priv fn alloc_rw_bytes(mut st: XAudio2State, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return .None }
+    let aligned = (try port_bytes.align_up_u64(len, 16u64)).ok()?
+    if st.slab_cursor == 0u64 || st.slab_end - st.slab_cursor < aligned {
+        let .Some(slab) = alloc_rw_page(mut st) else { return .None }
+        if slab.len < aligned { return .None }
+        st.slab_cursor = slab.base
+        st.slab_end = slab.base + slab.len
+    }
+    let va = st.slab_cursor
+    st.slab_cursor += aligned
+    .Some(va)
+}
+
+priv fn resolve_xapo_idx(st: XAudio2State, com_va: u64) -> Option<u64> {
+    let r = resolve_com_ref(st, com_va)?
+    match r.kind {
+        .Xapo | .XapoParams => {
+            let idx = r.index.to_u64()
+            if idx < st.xapos.len() && st.xapos[idx].alive { .Some(idx) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn create_xapo_of_kind(
+    mut st: XAudio2State,
+    kind: XapoKind,
+    pp_out: u64,
+    init_va: u64,
+    init_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_out == 0u64 || !checked_va_span(pp_out, 8u64) {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(pp_out, 0u64)
+    let idx = st.xapos.len()
+    if idx > std.u32.MAX.to_u64() {
+        return E_OUTOFMEMORY
+    }
+    let .Some((xapo_va, xapo_h)) = alloc_com_header(mut st, .Xapo, idx.to_u32()) else {
+        return E_OUTOFMEMORY
+    }
+    let .Some((params_va, params_h)) = alloc_com_header(mut st, .XapoParams, idx.to_u32()) else {
+        retire_com_header(mut st, xapo_va, xapo_h)
+        return E_OUTOFMEMORY
+    }
+    st.xapos.push(new_xapo_instance(kind, xapo_va, xapo_h, params_va, params_h))
+    if init_va != 0u64 && init_size > 0u32 {
+        let _ = xapo_set_parameters_idx(mut st, idx, init_va, init_size)
+    }
+    let _ = guest_write_u64(pp_out, xapo_va)
+    S_OK
+}
+
+/// Stateful `CreateAudioVolumeMeter(ppApo)` returning a dual `IXAPO`/`IXAPOParameters` COM object.
+pub fn create_audio_volume_meter_in(
+    mut st: XAudio2State,
+    pp_apo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    create_xapo_of_kind(mut st, .AudioVolumeMeter, pp_apo, 0u64, 0u32)
+}
+
+/// Stateful `CreateAudioReverb(ppApo)` returning a dual `IXAPO`/`IXAPOParameters` COM object.
+pub fn create_audio_reverb_in(
+    mut st: XAudio2State,
+    pp_apo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    create_xapo_of_kind(mut st, .AudioReverb, pp_apo, 0u64, 0u32)
+}
+
+/// Stateful `CreateFX(clsid, pEffect, pInitDat, InitDataByteSize)` supporting
+/// `CLSID_FXEQ`, `CLSID_FXMasteringLimiter`, `CLSID_FXReverb`, `CLSID_FXEcho`,
+/// `CLSID_AudioReverb`, and `CLSID_AudioVolumeMeter`.
+pub fn create_fx_in(
+    mut st: XAudio2State,
+    clsid_va: u64,
+    pp_effect: u64,
+    init_va: u64,
+    init_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_effect == 0u64 || !checked_va_span(pp_effect, 8u64) {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(pp_effect, 0u64)
+    let .Some(guid) = guest_read_guid(clsid_va) else { return E_POINTER }
+    let .Some(kind) = kind_from_clsid(guid) else { return REGDB_E_CLASSNOTREG }
+    create_xapo_of_kind(mut st, kind, pp_effect, init_va, init_size)
+}
+
+// ---------------------------------------------------------------------------
+// IXAPO / IXAPOParameters shared IUnknown & parameter handlers
+// ---------------------------------------------------------------------------
+
+priv fn xapo_query_interface_impl(
+    mut st: XAudio2State,
+    this_va: u64,
+    riid_va: u64,
+    ppv_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_out == 0u64 || !checked_va_span(ppv_out, 8u64) { return E_POINTER }
+    let _ = guest_write_u64(ppv_out, 0u64)
+    let .Some(idx) = resolve_xapo_idx(st, this_va) else { return E_INVALIDARG }
+    let .Some(guid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let target_va: u64 = if guid == iid_iunknown() || guid == iid_ixapo() {
+        st.xapos[idx].xapo_com_va
+    } else if guid == iid_ixapo_parameters() {
+        st.xapos[idx].params_com_va
+    } else {
+        return E_NOINTERFACE
+    }
+    if st.xapos[idx].refcount < std.u32.MAX {
+        st.xapos[idx].refcount += 1u32
+    }
+    let _ = guest_write_u64(ppv_out, target_va)
+    S_OK
+}
+
+priv fn xapo_add_ref_impl(mut st: XAudio2State, this_va: u64) -> u32 {
+    let .Some(idx) = resolve_xapo_idx(st, this_va) else { return 0u32 }
+    if st.xapos[idx].refcount < std.u32.MAX {
+        st.xapos[idx].refcount += 1u32
+    }
+    st.xapos[idx].refcount
+}
+
+priv fn xapo_release_idx(mut st: XAudio2State, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if idx >= st.xapos.len() || !st.xapos[idx].alive { return 0u32 }
+    if st.xapos[idx].refcount > 1u32 {
+        st.xapos[idx].refcount -= 1u32
+        return st.xapos[idx].refcount
+    }
+    st.xapos[idx].refcount = 0u32
+    st.xapos[idx].alive = false
+    let x_va = st.xapos[idx].xapo_com_va
+    let x_h = st.xapos[idx].xapo_handle
+    let p_va = st.xapos[idx].params_com_va
+    let p_h = st.xapos[idx].params_handle
+    retire_com_header(mut st, x_va, x_h)
+    retire_com_header(mut st, p_va, p_h)
+    0u32
+}
+
+priv fn xapo_get_registration_properties(
+    mut st: XAudio2State,
+    idx: u64,
+    pp_props: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_props == 0u64 || !checked_va_span(pp_props, 8u64) { return E_POINTER }
+    let _ = guest_write_u64(pp_props, 0u64)
+    if st.xapos[idx].reg_props_va == 0u64 {
+        let .Some(va) = alloc_rw_bytes(mut st, XAPO_REGISTRATION_PROPERTIES_SIZE) else {
+            return E_OUTOFMEMORY
+        }
+        let buf: Vec<u8> = Vec.filled(XAPO_REGISTRATION_PROPERTIES_SIZE, 0u8)
+        let bs = buf.view_of_mut()
+        let g = kind_clsid(st.xapos[idx].kind)
+        std.bytes.store_u32_le_slice(mut bs, 0u64, g.data1)
+        std.bytes.store_u16_le_slice(mut bs, 4u64, g.data2)
+        std.bytes.store_u16_le_slice(mut bs, 6u64, g.data3)
+        for i in 0u64..8u64 {
+            bs[8u64 + i] = g.data4[i]
+        }
+        write_ascii_utf16_fixed(mut bs, 16u64, kind_name(st.xapos[idx].kind))
+        write_ascii_utf16_fixed(mut bs, 528u64, "Apple Silicon Port Factory")
+        let flags = XAPO_FLAG_CHANNELS_MUST_MATCH
+            | XAPO_FLAG_FRAMERATE_MUST_MATCH
+            | XAPO_FLAG_BITSPERSAMPLE_MUST_MATCH
+            | XAPO_FLAG_BUFFERCOUNT_MUST_MATCH
+            | XAPO_FLAG_INPLACE_SUPPORTED
+            | XAPO_FLAG_INPLACE_REQUIRED
+        std.bytes.store_u32_le_slice(mut bs, 1040u64, 1u32)
+        std.bytes.store_u32_le_slice(mut bs, 1044u64, 0u32)
+        std.bytes.store_u32_le_slice(mut bs, 1048u64, flags)
+        std.bytes.store_u32_le_slice(mut bs, 1052u64, 1u32)
+        std.bytes.store_u32_le_slice(mut bs, 1056u64, 1u32)
+        std.bytes.store_u32_le_slice(mut bs, 1060u64, 1u32)
+        std.bytes.store_u32_le_slice(mut bs, 1064u64, 1u32)
+        if !guest_write_exact(va, buf.view_of()) { return E_FAIL }
+        st.xapos[idx].reg_props_va = va
+    }
+    let _ = guest_write_u64(pp_props, st.xapos[idx].reg_props_va)
+    S_OK
+}
+
+priv fn xapo_reset_idx(mut st: XAudio2State, idx: u64) {
+    for i in 0u64..st.xapos[idx].eq_states.len() {
+        st.xapos[idx].eq_states[i] = BiquadState { z1: 0.0f32, z2: 0.0f32 }
+    }
+    st.xapos[idx].limiter_env = 0.0f32
+    for i in 0u64..st.xapos[idx].comb_bufs.len() { st.xapos[idx].comb_bufs[i] = 0.0f32 }
+    for i in 0u64..4u64 { st.xapos[idx].comb_pos[i] = 0u32 }
+    for i in 0u64..st.xapos[idx].ap_bufs.len() { st.xapos[idx].ap_bufs[i] = 0.0f32 }
+    for i in 0u64..2u64 { st.xapos[idx].ap_pos[i] = 0u32 }
+    for i in 0u64..st.xapos[idx].echo_buf.len() { st.xapos[idx].echo_buf[i] = 0.0f32 }
+    st.xapos[idx].echo_pos = 0u32
+    for i in 0u64..st.xapos[idx].meter_peaks.len() { st.xapos[idx].meter_peaks[i] = 0.0f32 }
+    for i in 0u64..st.xapos[idx].meter_rms.len() { st.xapos[idx].meter_rms[i] = 0.0f32 }
+}
+
+priv fn xapo_configure_format(mut st: XAudio2State, idx: u64, channels: u32, sample_rate: u32, max_frames: u32) {
+    let ch = if is_valid_channel_count(channels) { channels } else { DEFAULT_MASTER_CHANNELS }
+    let sr = if is_valid_sample_rate(sample_rate) { sample_rate } else { DEFAULT_MASTER_SAMPLE_RATE }
+    let need_resize = st.xapos[idx].channels != ch || st.xapos[idx].sample_rate != sr
+    st.xapos[idx].channels = ch
+    st.xapos[idx].sample_rate = sr
+    st.xapos[idx].max_frame_count = if max_frames == 0u32 { 1024u32 } else { max_frames }
+    if need_resize {
+        st.xapos[idx].eq_states = Vec.filled(4u64 * ch.to_u64(), BiquadState { z1: 0.0f32, z2: 0.0f32 })
+        st.xapos[idx].meter_peaks = Vec.filled(ch.to_u64(), 0.0f32)
+        st.xapos[idx].meter_rms = Vec.filled(ch.to_u64(), 0.0f32)
+        if st.xapos[idx].kind is .FxEcho {
+            st.xapos[idx].echo_buf.clear()
+            st.xapos[idx].echo_pos = 0u32
+        }
+    }
+    if (st.xapos[idx].kind is .FxEcho) && st.xapos[idx].echo_buf.is_empty() {
+        let frames = std.num.min(sr * 2u32, ECHO_MAX_FRAMES)
+        st.xapos[idx].echo_buf = Vec.filled(frames.to_u64() * ch.to_u64(), 0.0f32)
+        st.xapos[idx].echo_pos = 0u32
+    }
+}
+
+priv fn xapo_set_parameters_idx(
+    mut st: XAudio2State,
+    idx: u64,
+    params_va: u64,
+    params_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if params_va == 0u64 { return E_POINTER }
+    match st.xapos[idx].kind {
+        .FxEq => {
+            if params_size != FXEQ_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            let .Some(vals) = guest_read_f32_vec(params_va, 12u64) else { return E_POINTER }
+            for v in vals {
+                if !std.f32.is_finite(v) { return XAUDIO2_E_INVALID_CALL }
+            }
+            for b in 0u64..4u64 {
+                st.xapos[idx].eq.freq[b] = std.f32.clamp(vals[b], 20.0f32, 20_000.0f32)
+                st.xapos[idx].eq.gain[b] = std.f32.clamp(vals[4u64 + b], 0.126f32, 7.94f32)
+                st.xapos[idx].eq.bandwidth[b] = std.f32.clamp(vals[8u64 + b], 0.1f32, 2.0f32)
+            }
+            S_OK
+        }
+        .FxMasteringLimiter => {
+            if params_size != FXMASTERINGLIMITER_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            let .Some(rel) = guest_read_u32(params_va) else { return E_POINTER }
+            let .Some(loud) = guest_read_u32(params_va + 4u64) else { return E_POINTER }
+            st.xapos[idx].limiter_release_ms = std.num.clamp(rel, 1u32, 20u32)
+            st.xapos[idx].limiter_loudness = std.num.clamp(loud, 1u32, 1800u32)
+            S_OK
+        }
+        .FxReverb => {
+            if params_size != FXREVERB_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            let .Some(diff) = guest_read_f32(params_va) else { return E_POINTER }
+            let .Some(room) = guest_read_f32(params_va + 4u64) else { return E_POINTER }
+            if !std.f32.is_finite(diff) || !std.f32.is_finite(room) { return XAUDIO2_E_INVALID_CALL }
+            let d = std.f32.clamp(diff, 0.0f32, 1.0f32)
+            let r = std.f32.clamp(room, 0.0001f32, 1.0f32)
+            st.xapos[idx].reverb_diffusion = d
+            st.xapos[idx].reverb_room_size = r
+            st.xapos[idx].reverb_wet_dry = 0.2f32 + 0.5f32 * r
+            st.xapos[idx].reverb_decay = 0.45f32 + 0.40f32 * r
+            S_OK
+        }
+        .FxEcho => {
+            if params_size != FXECHO_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            let .Some(wet) = guest_read_f32(params_va) else { return E_POINTER }
+            let .Some(fb) = guest_read_f32(params_va + 4u64) else { return E_POINTER }
+            let .Some(del) = guest_read_f32(params_va + 8u64) else { return E_POINTER }
+            if !std.f32.is_finite(wet) || !std.f32.is_finite(fb) || !std.f32.is_finite(del) {
+                return XAUDIO2_E_INVALID_CALL
+            }
+            st.xapos[idx].echo_wet_dry = std.f32.clamp(wet, 0.0f32, 1.0f32)
+            st.xapos[idx].echo_feedback = std.f32.clamp(fb, 0.0f32, 0.99f32)
+            st.xapos[idx].echo_delay_ms = std.f32.clamp(del, 1.0f32, 2000.0f32)
+            S_OK
+        }
+        .AudioReverb => {
+            if params_size != AUDIO_REVERB_PARAMS_SIZE_29 && params_size != AUDIO_REVERB_PARAMS_SIZE_28 {
+                return XAUDIO2_E_INVALID_CALL
+            }
+            let tmp: [u8; 57] = [0u8; 57]
+            if !guest_read_exact(params_va, mut tmp[0u64..params_size.to_u64()]) { return E_POINTER }
+            for i in 0u64..params_size.to_u64() {
+                st.xapos[idx].reverb_raw_29[i] = tmp[i]
+            }
+            let wet = sanitize_f32(std.f32.from_bits(std.bytes.load_u32_le(tmp, 0u64)))
+            let decay_off: u64 = if params_size == AUDIO_REVERB_PARAMS_SIZE_29 { 41u64 } else { 40u64 }
+            let decay = sanitize_f32(std.f32.from_bits(std.bytes.load_u32_le(tmp, decay_off)))
+            st.xapos[idx].reverb_wet_dry = std.f32.clamp(wet / 100.0f32, 0.0f32, 1.0f32)
+            st.xapos[idx].reverb_decay = std.f32.clamp(0.45f32 + 0.15f32 * std.f32.clamp(decay, 0.1f32, 3.0f32), 0.3f32, 0.92f32)
+            S_OK
+        }
+        .AudioVolumeMeter => {
+            // Read-only metering XAPO; SetParameters is a no-op.
+            let _ = params_size
+            S_OK
+        }
+    }
+}
+
+priv fn xapo_get_parameters_idx(
+    st: XAudio2State,
+    idx: u64,
+    params_va: u64,
+    params_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if params_va == 0u64 { return E_POINTER }
+    match st.xapos[idx].kind {
+        .FxEq => {
+            if params_size != FXEQ_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            let vals: [f32; 12] = [0.0f32; 12]
+            for b in 0u64..4u64 {
+                vals[b] = st.xapos[idx].eq.freq[b]
+                vals[4u64 + b] = st.xapos[idx].eq.gain[b]
+                vals[8u64 + b] = st.xapos[idx].eq.bandwidth[b]
+            }
+            if guest_write_f32_slice(params_va, vals) { S_OK } else { E_POINTER }
+        }
+        .FxMasteringLimiter => {
+            if params_size != FXMASTERINGLIMITER_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            if guest_write_u32(params_va, st.xapos[idx].limiter_release_ms)
+                && guest_write_u32(params_va + 4u64, st.xapos[idx].limiter_loudness)
+            { S_OK } else { E_POINTER }
+        }
+        .FxReverb => {
+            if params_size != FXREVERB_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            if guest_write_f32(params_va, st.xapos[idx].reverb_diffusion)
+                && guest_write_f32(params_va + 4u64, st.xapos[idx].reverb_room_size)
+            { S_OK } else { E_POINTER }
+        }
+        .FxEcho => {
+            if params_size != FXECHO_PARAMS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            if guest_write_f32(params_va, st.xapos[idx].echo_wet_dry)
+                && guest_write_f32(params_va + 4u64, st.xapos[idx].echo_feedback)
+                && guest_write_f32(params_va + 8u64, st.xapos[idx].echo_delay_ms)
+            { S_OK } else { E_POINTER }
+        }
+        .AudioReverb => {
+            if params_size != AUDIO_REVERB_PARAMS_SIZE_29 && params_size != AUDIO_REVERB_PARAMS_SIZE_28 {
+                return XAUDIO2_E_INVALID_CALL
+            }
+            if guest_write_exact(params_va, st.xapos[idx].reverb_raw_29[0u64..params_size.to_u64()]) {
+                S_OK
+            } else {
+                E_POINTER
+            }
+        }
+        .AudioVolumeMeter => {
+            if params_size != AUDIO_VOLUMEMETER_LEVELS_SIZE { return XAUDIO2_E_INVALID_CALL }
+            let .Some(peaks_va) = guest_read_u64(params_va) else { return E_POINTER }
+            let .Some(rms_va) = guest_read_u64(params_va + 8u64) else { return E_POINTER }
+            let .Some(req_ch) = guest_read_u32(params_va + 16u64) else { return E_POINTER }
+            if req_ch == 0u32 { return XAUDIO2_E_INVALID_CALL }
+            let avail = st.xapos[idx].meter_peaks.len().to_u32()
+            for c in 0u32..req_ch {
+                let pk = if c < avail { st.xapos[idx].meter_peaks[c.to_u64()] } else { 0.0f32 }
+                let rm = if c < avail { st.xapos[idx].meter_rms[c.to_u64()] } else { 0.0f32 }
+                if peaks_va != 0u64 {
+                    let _ = guest_write_f32(peaks_va + c.to_u64() * 4u64, pk)
+                }
+                if rms_va != 0u64 {
+                    let _ = guest_write_f32(rms_va + c.to_u64() * 4u64, rm)
+                }
+            }
+            S_OK
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room in-place DSP processing
+// ---------------------------------------------------------------------------
+
+priv fn peaking_eq_coeffs(freq_hz: f32, linear_gain: f32, bw_oct: f32, sr: f32) -> (f32, f32, f32, f32, f32) {
+    let f = std.f32.clamp(freq_hz, 20.0f32, sr * 0.45f32)
+    let w0 = XAPO_TWO_PI * f / sr
+    let cos_w0 = std.f32.cos(w0)
+    let sin_w0 = std.f32.sin(w0)
+    let a = std.f32.sqrt(std.f32.clamp(linear_gain, 0.126f32, 7.94f32))
+    let q = std.f32.clamp(1.0f32 / (bw_oct * 0.693_147_2f32), 0.25f32, 12.0f32)
+    let alpha = sin_w0 / (2.0f32 * q)
+    let a0 = 1.0f32 + alpha / a
+    let inv_a0 = if a0 > 1.0e-6f32 { 1.0f32 / a0 } else { 1.0f32 }
+    (
+        (1.0f32 + alpha * a) * inv_a0,
+        (-2.0f32 * cos_w0) * inv_a0,
+        (1.0f32 - alpha * a) * inv_a0,
+        (-2.0f32 * cos_w0) * inv_a0,
+        (1.0f32 - alpha / a) * inv_a0,
+    )
+}
+
+/// Process `frame_count` interleaved `f32` frames through `st.xapos[idx]` in place.
+pub fn process_xapo_inplace(
+    mut st: XAudio2State,
+    idx: u64,
+    frame_count: u64,
+    channels: u32,
+    sample_rate: u32,
+    mut buf: [f32],
+) {
+    if idx >= st.xapos.len() || !st.xapos[idx].alive || frame_count == 0u64 || channels == 0u32 {
+        return
+    }
+    xapo_configure_format(mut st, idx, channels, sample_rate, frame_count.to_u32())
+    let ch = st.xapos[idx].channels.to_u64()
+    let sr = st.xapos[idx].sample_rate.to_f32()
+    if buf.len() < frame_count * ch { return }
+
+    match st.xapos[idx].kind {
+        .FxEq => {
+            for b in 0u64..4u64 {
+                let g = st.xapos[idx].eq.gain[b]
+                if std.f32.abs(g - 1.0f32) < 1.0e-4f32 { continue }
+                let (b0, b1, b2, a1, a2) = peaking_eq_coeffs(
+                    st.xapos[idx].eq.freq[b],
+                    g,
+                    st.xapos[idx].eq.bandwidth[b],
+                    sr,
+                )
+                for f in 0u64..frame_count {
+                    let base = f * ch
+                    for c in 0u64..ch {
+                        let si = b * ch + c
+                        let x = sanitize_f32(buf[base + c])
+                        let z1 = st.xapos[idx].eq_states[si].z1
+                        let z2 = st.xapos[idx].eq_states[si].z2
+                        let y = b0 * x + z1
+                        st.xapos[idx].eq_states[si].z1 = b1 * x - a1 * y + z2
+                        st.xapos[idx].eq_states[si].z2 = b2 * x - a2 * y
+                        buf[base + c] = sanitize_f32(y)
+                    }
+                }
+            }
+        }
+        .FxMasteringLimiter => {
+            let rel_ms = st.xapos[idx].limiter_release_ms.to_f32()
+            let rel_samples = std.f32.max(1.0f32, rel_ms * sr * 0.001f32)
+            let rel_coeff = std.f32.exp(-1.0f32 / rel_samples)
+            let thresh = std.f32.clamp(st.xapos[idx].limiter_loudness.to_f32() / 1800.0f32, 0.1f32, 0.99f32)
+            let _ = XAPO_LN10
+            let env = st.xapos[idx].limiter_env
+            for f in 0u64..frame_count {
+                let base = f * ch
+                let pk: f32 = 0.0f32
+                for c in 0u64..ch {
+                    let a = std.f32.abs(sanitize_f32(buf[base + c]))
+                    if a > pk { pk = a }
+                }
+                if pk > env {
+                    env = pk
+                } else {
+                    env = env * rel_coeff + pk * (1.0f32 - rel_coeff)
+                }
+                let gain = if env > thresh { thresh / env } else { 1.0f32 }
+                for c in 0u64..ch {
+                    buf[base + c] = std.f32.clamp(sanitize_f32(buf[base + c]) * gain, -thresh, thresh)
+                }
+            }
+            st.xapos[idx].limiter_env = env
+        }
+        .FxReverb | .AudioReverb => {
+            let wet = st.xapos[idx].reverb_wet_dry
+            let dry = 1.0f32 - wet * 0.5f32
+            let decay = st.xapos[idx].reverb_decay
+            let inv_ch = 1.0f32 / ch.to_f32()
+            let c_off: [u64; 4] = [
+                0u64,
+                COMB_LENS[0].to_u64(),
+                (COMB_LENS[0] + COMB_LENS[1]).to_u64(),
+                (COMB_LENS[0] + COMB_LENS[1] + COMB_LENS[2]).to_u64(),
+            ]
+            let a_off: [u64; 2] = [0u64, AP_LENS[0].to_u64()]
+            for f in 0u64..frame_count {
+                let base = f * ch
+                let mono: f32 = 0.0f32
+                for c in 0u64..ch {
+                    mono += sanitize_f32(buf[base + c]) * inv_ch
+                }
+                let sum: f32 = 0.0f32
+                for k in 0u64..4u64 {
+                    let len = COMB_LENS[k]
+                    let p = st.xapos[idx].comb_pos[k]
+                    let slot = c_off[k] + p.to_u64()
+                    let delayed = st.xapos[idx].comb_bufs[slot]
+                    st.xapos[idx].comb_bufs[slot] = mono + delayed * decay
+                    st.xapos[idx].comb_pos[k] = if p + 1u32 >= len { 0u32 } else { p + 1u32 }
+                    sum += delayed * 0.25f32
+                }
+                let ap_sig = sum
+                for k in 0u64..2u64 {
+                    let len = AP_LENS[k]
+                    let p = st.xapos[idx].ap_pos[k]
+                    let slot = a_off[k] + p.to_u64()
+                    let delayed = st.xapos[idx].ap_bufs[slot]
+                    let out_s = delayed - 0.5f32 * ap_sig
+                    st.xapos[idx].ap_bufs[slot] = ap_sig + 0.5f32 * delayed
+                    st.xapos[idx].ap_pos[k] = if p + 1u32 >= len { 0u32 } else { p + 1u32 }
+                    ap_sig = out_s
+                }
+                for c in 0u64..ch {
+                    let x = sanitize_f32(buf[base + c])
+                    buf[base + c] = sanitize_f32(x * dry + ap_sig * wet)
+                }
+            }
+        }
+        .FxEcho => {
+            let cap_frames = (st.xapos[idx].echo_buf.len() / ch).to_u32()
+            if cap_frames == 0u32 { return }
+            let delay_f = std.num.clamp(
+                (st.xapos[idx].echo_delay_ms * sr * 0.001f32).to_u32(),
+                1u32,
+                cap_frames - 1u32,
+            )
+            let wet = st.xapos[idx].echo_wet_dry
+            let dry = 1.0f32 - wet
+            let fb = st.xapos[idx].echo_feedback
+            let wp = st.xapos[idx].echo_pos
+            for f in 0u64..frame_count {
+                let rp = if wp >= delay_f { wp - delay_f } else { cap_frames - (delay_f - wp) }
+                let base = f * ch
+                let r_off = rp.to_u64() * ch
+                let w_off = wp.to_u64() * ch
+                for c in 0u64..ch {
+                    let x = sanitize_f32(buf[base + c])
+                    let d = st.xapos[idx].echo_buf[r_off + c]
+                    st.xapos[idx].echo_buf[w_off + c] = sanitize_f32(x + d * fb)
+                    buf[base + c] = sanitize_f32(x * dry + d * wet)
+                }
+                wp = if wp + 1u32 >= cap_frames { 0u32 } else { wp + 1u32 }
+            }
+            st.xapos[idx].echo_pos = wp
+        }
+        .AudioVolumeMeter => {
+            let inv_n = 1.0f32 / frame_count.to_f32()
+            for c in 0u64..ch {
+                let pk: f32 = 0.0f32
+                let sq: f32 = 0.0f32
+                for f in 0u64..frame_count {
+                    let x = sanitize_f32(buf[f * ch + c])
+                    let ax = std.f32.abs(x)
+                    if ax > pk { pk = ax }
+                    sq += x * x
+                }
+                st.xapos[idx].meter_peaks[c] = pk
+                st.xapos[idx].meter_rms[c] = std.f32.sqrt(sq * inv_n)
+            }
+        }
+    }
+}
+
+/// Apply all enabled attached XAPO effects on `st.voices[voice_idx]` in chain order.
+pub fn apply_voice_effects(
+    mut st: XAudio2State,
+    voice_idx: u64,
+    frame_count: u64,
+    render_rate: u32,
+    mut buf: [f32],
+) {
+    let n_fx = st.voices[voice_idx].effects.len()
+    if n_fx == 0u64 || frame_count == 0u64 { return }
+    let ch = st.voices[voice_idx].channels
+    for i in 0u64..n_fx {
+        let slot = st.voices[voice_idx].effects[i]
+        if slot.enabled {
+            process_xapo_inplace(mut st, slot.xapo_idx, frame_count, ch, render_rate, mut buf)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voice effect-chain stateful APIs (slots 2..=7 of IXAudio2Voice)
+// ---------------------------------------------------------------------------
+
+/// `IXAudio2Voice::SetEffectChain` attaching valid `win32_xaudio2` `IXAPO` COM objects.
+pub fn voice_set_effect_chain_in(
+    mut st: XAudio2State,
+    voice_va: u64,
+    effect_chain_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v_idx) = resolve_voice_idx(st, voice_va) else { return XAUDIO2_E_INVALID_CALL }
+    if effect_chain_va == 0u64 {
+        release_voice_effects(mut st, v_idx)
+        return S_OK
+    }
+    if !checked_va_span(effect_chain_va, XAUDIO2_EFFECT_CHAIN_SIZE) { return E_POINTER }
+    let .Some(count) = guest_read_u32(effect_chain_va) else { return E_POINTER }
+    let .Some(descs_va) = guest_read_u64(effect_chain_va + 4u64) else { return E_POINTER }
+    if count == 0u32 {
+        release_voice_effects(mut st, v_idx)
+        return S_OK
+    }
+    if count > MAX_EFFECT_CHAIN_LEN || descs_va == 0u64 {
+        return XAUDIO2_E_INVALID_CALL
+    }
+    let span = count.to_u64() * XAUDIO2_EFFECT_DESCRIPTOR_SIZE
+    if !checked_va_span(descs_va, span) { return E_POINTER }
+    let v_ch = st.voices[v_idx].channels
+    let v_sr = st.voices[v_idx].sample_rate
+    let parsed: Vec<VoiceEffectSlot> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let base = descs_va + i * XAUDIO2_EFFECT_DESCRIPTOR_SIZE
+        let .Some(p_fx) = guest_read_u64(base) else { return E_POINTER }
+        let .Some(init_state) = guest_read_u32(base + 8u64) else { return E_POINTER }
+        let .Some(out_ch) = guest_read_u32(base + 12u64) else { return E_POINTER }
+        let .Some(x_idx) = resolve_xapo_idx(st, p_fx) else {
+            return E_NOTIMPL
+        }
+        let eff_ch = if out_ch == 0u32 { v_ch } else { out_ch }
+        parsed.push(VoiceEffectSlot {
+            xapo_idx: x_idx
+            enabled: init_state != 0u32
+            output_channels: eff_ch
+        })
+    }
+    // AddRef new chain before releasing old chain in case an effect is reused.
+    for i in 0u64..parsed.len() {
+        let xi = parsed[i].xapo_idx
+        if st.xapos[xi].refcount < std.u32.MAX {
+            st.xapos[xi].refcount += 1u32
+        }
+        xapo_configure_format(mut st, xi, v_ch, v_sr, 1024u32)
+    }
+    release_voice_effects(mut st, v_idx)
+    st.voices[v_idx].effects = move parsed
+    S_OK
+}
+
+/// Release and clear all attached effects on `st.voices[v_idx]`.
+pub fn release_voice_effects(mut st: XAudio2State, v_idx: u64) needs { port_guest_mem.GuestMemSys } {
+    if v_idx >= st.voices.len() { return }
+    let old = std.mem.replace(mut st.voices[v_idx].effects, Vec.new())
+    for i in 0u64..old.len() {
+        let _ = xapo_release_idx(mut st, old[i].xapo_idx)
+    }
+}
+
+pub fn voice_enable_effect_in(
+    mut st: XAudio2State,
+    voice_va: u64,
+    effect_index: u32,
+    _op_set: u32,
+) -> i32 {
+    let .Some(v_idx) = resolve_voice_idx(st, voice_va) else { return XAUDIO2_E_INVALID_CALL }
+    if effect_index.to_u64() >= st.voices[v_idx].effects.len() { return XAUDIO2_E_INVALID_CALL }
+    st.voices[v_idx].effects[effect_index.to_u64()].enabled = true
+    S_OK
+}
+
+pub fn voice_disable_effect_in(
+    mut st: XAudio2State,
+    voice_va: u64,
+    effect_index: u32,
+    _op_set: u32,
+) -> i32 {
+    let .Some(v_idx) = resolve_voice_idx(st, voice_va) else { return XAUDIO2_E_INVALID_CALL }
+    if effect_index.to_u64() >= st.voices[v_idx].effects.len() { return XAUDIO2_E_INVALID_CALL }
+    st.voices[v_idx].effects[effect_index.to_u64()].enabled = false
+    S_OK
+}
+
+pub fn voice_get_effect_state_in(
+    st: XAudio2State,
+    voice_va: u64,
+    effect_index: u32,
+    out_enabled_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if out_enabled_va == 0u64 { return }
+    let enabled = if resolve_voice_idx(st, voice_va) is .Some(v_idx) {
+        effect_index.to_u64() < st.voices[v_idx].effects.len() && st.voices[v_idx].effects[effect_index.to_u64()].enabled
+    } else {
+        false
+    }
+    let _ = guest_write_u32(out_enabled_va, if enabled { 1u32 } else { 0u32 })
+}
+
+pub fn voice_set_effect_parameters_in(
+    mut st: XAudio2State,
+    voice_va: u64,
+    effect_index: u32,
+    params_va: u64,
+    params_size: u32,
+    _op_set: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v_idx) = resolve_voice_idx(st, voice_va) else { return XAUDIO2_E_INVALID_CALL }
+    if effect_index.to_u64() >= st.voices[v_idx].effects.len() { return XAUDIO2_E_INVALID_CALL }
+    let xi = st.voices[v_idx].effects[effect_index.to_u64()].xapo_idx
+    xapo_set_parameters_idx(mut st, xi, params_va, params_size)
+}
+
+pub fn voice_get_effect_parameters_in(
+    st: XAudio2State,
+    voice_va: u64,
+    effect_index: u32,
+    params_va: u64,
+    params_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v_idx) = resolve_voice_idx(st, voice_va) else { return XAUDIO2_E_INVALID_CALL }
+    if effect_index.to_u64() >= st.voices[v_idx].effects.len() { return XAUDIO2_E_INVALID_CALL }
+    let xi = st.voices[v_idx].effects[effect_index.to_u64()].xapo_idx
+    xapo_get_parameters_idx(st, xi, params_va, params_size)
+}
+
+// ---------------------------------------------------------------------------
+// IXAPO (13 slots) & IXAPOParameters (5 slots) COM dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_xapo(
+    mut st: XAudio2State,
+    slot: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let this_va = args.rcx
+    match slot {
+        SLOT_XAPO_QUERY_INTERFACE => hr_some(xapo_query_interface_impl(mut st, this_va, args.rdx, args.r8))
+        SLOT_XAPO_ADD_REF => .Some(xapo_add_ref_impl(mut st, this_va).to_u64())
+        SLOT_XAPO_RELEASE => {
+            let .Some(idx) = resolve_xapo_idx(st, this_va) else { return .Some(0u64) }
+            .Some(xapo_release_idx(mut st, idx).to_u64())
+        }
+        SLOT_XAPO_GET_REGISTRATION_PROPERTIES => {
+            let .Some(idx) = resolve_xapo_idx(st, this_va) else { return hr_some(E_INVALIDARG) }
+            hr_some(xapo_get_registration_properties(mut st, idx, args.rdx))
+        }
+        SLOT_XAPO_IS_INPUT_FORMAT_SUPPORTED | SLOT_XAPO_IS_OUTPUT_FORMAT_SUPPORTED => {
+            let .Some(_) = resolve_xapo_idx(st, this_va) else { return hr_some(E_INVALIDARG) }
+            let pp_sup = args.r9
+            if pp_sup != 0u64 && checked_va_span(pp_sup, 8u64) {
+                let _ = guest_write_u64(pp_sup, 0u64)
+            }
+            hr_some(S_OK)
+        }
+        SLOT_XAPO_INITIALIZE => {
+            let .Some(idx) = resolve_xapo_idx(st, this_va) else { return hr_some(E_INVALIDARG) }
+            if args.rdx != 0u64 && low_u32(args.r8) > 0u32 {
+                hr_some(xapo_set_parameters_idx(mut st, idx, args.rdx, low_u32(args.r8)))
+            } else {
+                hr_some(S_OK)
+            }
+        }
+        SLOT_XAPO_RESET => {
+            if resolve_xapo_idx(st, this_va) is .Some(idx) {
+                xapo_reset_idx(mut st, idx)
+            }
+            .Some(0u64)
+        }
+        SLOT_XAPO_LOCK_FOR_PROCESS => {
+            let .Some(idx) = resolve_xapo_idx(st, this_va) else { return hr_some(E_INVALIDARG) }
+            let in_cnt = low_u32(args.rdx)
+            let in_params_va = args.r8
+            if in_cnt > 0u32 && in_params_va != 0u64 {
+                if guest_read_u64(in_params_va) is .Some(fmt_va) {
+                    let max_f = guest_read_u32(in_params_va + 8u64) ?? 1024u32
+                    if parse_sample_format(fmt_va) is .Some((_, ch, sr, _)) {
+                        xapo_configure_format(mut st, idx, ch, sr, max_f)
+                    }
+                }
+            }
+            st.xapos[idx].locked = true
+            hr_some(S_OK)
+        }
+        SLOT_XAPO_UNLOCK_FOR_PROCESS => {
+            if resolve_xapo_idx(st, this_va) is .Some(idx) {
+                st.xapos[idx].locked = false
+            }
+            .Some(0u64)
+        }
+        SLOT_XAPO_PROCESS => {
+            let .Some(idx) = resolve_xapo_idx(st, this_va) else { return .Some(0u64) }
+            let in_cnt = low_u32(args.rdx)
+            let in_params_va = args.r8
+            let out_cnt = low_u32(args.r9)
+            let out_params_va = args.try_stack_arg(0u64) ?? 0u64
+            let is_enabled = low_u32(args.try_stack_arg(1u64) ?? 1u64) != 0u32
+            if in_cnt == 0u32 || out_cnt == 0u32 || in_params_va == 0u64 || out_params_va == 0u64 {
+                return .Some(0u64)
+            }
+            let .Some(in_buf_va) = guest_read_u64(in_params_va) else { return .Some(0u64) }
+            let in_flags = guest_read_u32(in_params_va + 8u64) ?? XAPO_BUFFER_SILENT
+            let in_frames = guest_read_u32(in_params_va + 12u64) ?? 0u32
+            let .Some(out_buf_va) = guest_read_u64(out_params_va) else { return .Some(0u64) }
+            let ch = st.xapos[idx].channels
+            let sr = st.xapos[idx].sample_rate
+            let total_samples = in_frames.to_u64() * ch.to_u64()
+            if total_samples > 0u64 && out_buf_va != 0u64 {
+                let scratch: Vec<f32> = Vec.filled(total_samples, 0.0f32)
+                if in_flags == XAPO_BUFFER_VALID && in_buf_va != 0u64 {
+                    if guest_read_f32_vec(in_buf_va, total_samples) is .Some(v) {
+                        for i in 0u64..total_samples {
+                            scratch[i] = v[i]
+                        }
+                    }
+                }
+                if is_enabled {
+                    process_xapo_inplace(mut st, idx, in_frames.to_u64(), ch, sr, mut scratch.view_of_mut())
+                }
+                let _ = guest_write_f32_slice(out_buf_va, scratch.view_of())
+            }
+            let _ = guest_write_u32(out_params_va + 8u64, if is_enabled { XAPO_BUFFER_VALID } else { in_flags })
+            let _ = guest_write_u32(out_params_va + 12u64, in_frames)
+            .Some(0u64)
+        }
+        SLOT_XAPO_CALC_INPUT_FRAMES | SLOT_XAPO_CALC_OUTPUT_FRAMES => {
+            .Some(low_u32(args.rdx).to_u64())
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_xapo_params(
+    mut st: XAudio2State,
+    slot: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let this_va = args.rcx
+    match slot {
+        SLOT_XAPO_QUERY_INTERFACE => hr_some(xapo_query_interface_impl(mut st, this_va, args.rdx, args.r8))
+        SLOT_XAPO_ADD_REF => .Some(xapo_add_ref_impl(mut st, this_va).to_u64())
+        SLOT_XAPO_RELEASE => {
+            let .Some(idx) = resolve_xapo_idx(st, this_va) else { return .Some(0u64) }
+            .Some(xapo_release_idx(mut st, idx).to_u64())
+        }
+        SLOT_XAPO_PARAMS_SET => {
+            if resolve_xapo_idx(st, this_va) is .Some(idx) {
+                let _ = xapo_set_parameters_idx(mut st, idx, args.rdx, low_u32(args.r8))
+            }
+            .Some(0u64)
+        }
+        SLOT_XAPO_PARAMS_GET => {
+            if resolve_xapo_idx(st, this_va) is .Some(idx) {
+                let _ = xapo_get_parameters_idx(st, idx, args.rdx, low_u32(args.r8))
+            }
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}

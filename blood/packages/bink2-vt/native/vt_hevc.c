@@ -1058,6 +1058,799 @@ void aspf_vt_hevc_destroy(uint64_t handle) {
     aspf_vt_unref(s);
 }
 
+/* ------------------------------------------------------------------------- */
+/* VideoToolbox HEVC decompression session (VTDecompressionSession)          */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_mutex_t api_mu;
+    uint32_t refs;
+    uint8_t destroyed;
+    uint32_t width;
+    uint32_t height;
+    uint32_t full_range;
+    int64_t pts_counter;
+    CMFormatDescriptionRef format_desc;
+    VTDecompressionSessionRef session;
+} aspf_vt_decoder_t;
+
+typedef struct {
+    aspf_vt_decoder_t *ptr;
+    uint32_t gen;
+    uint32_t next_free;
+} aspf_vt_dec_slot_t;
+
+typedef struct {
+    uint8_t *out_y;
+    uint64_t y_cap;
+    uint32_t y_stride;
+    uint8_t *out_cb;
+    uint64_t cb_cap;
+    uint32_t cb_stride;
+    uint8_t *out_cr;
+    uint64_t cr_cap;
+    uint32_t cr_stride;
+    uint32_t decoded_w;
+    uint32_t decoded_h;
+    int32_t err;
+    int32_t osstatus;
+    uint8_t ok;
+} aspf_vt_dec_target_t;
+
+static pthread_mutex_t g_vt_dec_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static aspf_vt_dec_slot_t *g_vt_dec_slots = NULL;
+static size_t g_vt_dec_cap = 0u;
+static uint32_t g_vt_dec_free_head = ASPF_VT_FREE_END;
+
+static void aspf_vt_free_decoder(aspf_vt_decoder_t *d) {
+    if (d == NULL) {
+        return;
+    }
+    if (d->session != NULL) {
+        VTDecompressionSessionRef session = d->session;
+        d->session = NULL;
+        (void)VTDecompressionSessionWaitForAsynchronousFrames(session);
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    if (d->format_desc != NULL) {
+        CFRelease(d->format_desc);
+        d->format_desc = NULL;
+    }
+    (void)pthread_mutex_destroy(&d->api_mu);
+    free(d);
+}
+
+static uint64_t aspf_vt_dec_table_insert(aspf_vt_decoder_t *d) {
+    pthread_mutex_lock(&g_vt_dec_table_mu);
+    if (g_vt_dec_free_head == ASPF_VT_FREE_END) {
+        if (g_vt_dec_cap >= (size_t)UINT32_MAX) {
+            pthread_mutex_unlock(&g_vt_dec_table_mu);
+            return 0u;
+        }
+        size_t new_cap = (g_vt_dec_cap == 0u)
+            ? 16u
+            : ((g_vt_dec_cap > (size_t)UINT32_MAX / 2u) ? (size_t)UINT32_MAX : g_vt_dec_cap * 2u);
+        if (new_cap > SIZE_MAX / sizeof(aspf_vt_dec_slot_t)) {
+            pthread_mutex_unlock(&g_vt_dec_table_mu);
+            return 0u;
+        }
+        aspf_vt_dec_slot_t *grown =
+            (aspf_vt_dec_slot_t *)realloc(g_vt_dec_slots, new_cap * sizeof(aspf_vt_dec_slot_t));
+        if (grown == NULL) {
+            pthread_mutex_unlock(&g_vt_dec_table_mu);
+            return 0u;
+        }
+        for (size_t i = g_vt_dec_cap; i < new_cap; ++i) {
+            grown[i].ptr = NULL;
+            grown[i].gen = 1u;
+            grown[i].next_free = (i + 1u < new_cap) ? (uint32_t)(i + 1u) : ASPF_VT_FREE_END;
+        }
+        g_vt_dec_slots = grown;
+        g_vt_dec_free_head = (uint32_t)g_vt_dec_cap;
+        g_vt_dec_cap = new_cap;
+    }
+    uint32_t idx = g_vt_dec_free_head;
+    g_vt_dec_free_head = g_vt_dec_slots[idx].next_free;
+    g_vt_dec_slots[idx].next_free = ASPF_VT_FREE_END;
+    g_vt_dec_slots[idx].ptr = d;
+    uint32_t gen = g_vt_dec_slots[idx].gen;
+    if (gen == 0u) {
+        gen = 1u;
+        g_vt_dec_slots[idx].gen = gen;
+    }
+    pthread_mutex_unlock(&g_vt_dec_table_mu);
+    return ((uint64_t)gen << 32) | (uint64_t)idx;
+}
+
+static void aspf_vt_dec_unref(aspf_vt_decoder_t *d) {
+    pthread_mutex_lock(&g_vt_dec_table_mu);
+    uint32_t rem = --d->refs;
+    pthread_mutex_unlock(&g_vt_dec_table_mu);
+    if (rem == 0u) {
+        aspf_vt_free_decoder(d);
+    }
+}
+
+static aspf_vt_decoder_t *aspf_vt_dec_acquire(uint64_t handle) {
+    uint32_t gen = (uint32_t)(handle >> 32);
+    uint32_t idx = (uint32_t)(handle & 0xFFFFFFFFu);
+    if (gen == 0u) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_vt_dec_table_mu);
+    aspf_vt_decoder_t *d = NULL;
+    if ((size_t)idx < g_vt_dec_cap
+        && g_vt_dec_slots[idx].gen == gen
+        && g_vt_dec_slots[idx].ptr != NULL
+        && g_vt_dec_slots[idx].ptr->refs < UINT32_MAX) {
+        d = g_vt_dec_slots[idx].ptr;
+        d->refs += 1u;
+    }
+    pthread_mutex_unlock(&g_vt_dec_table_mu);
+    if (d == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&d->api_mu);
+    if (d->destroyed != 0u) {
+        pthread_mutex_unlock(&d->api_mu);
+        aspf_vt_dec_unref(d);
+        return NULL;
+    }
+    return d;
+}
+
+static void aspf_vt_dec_release(aspf_vt_decoder_t *d) {
+    pthread_mutex_unlock(&d->api_mu);
+    aspf_vt_dec_unref(d);
+}
+
+static aspf_vt_decoder_t *aspf_vt_dec_detach(uint64_t handle) {
+    uint32_t gen = (uint32_t)(handle >> 32);
+    uint32_t idx = (uint32_t)(handle & 0xFFFFFFFFu);
+    if (gen == 0u) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_vt_dec_table_mu);
+    aspf_vt_decoder_t *d = NULL;
+    if ((size_t)idx < g_vt_dec_cap
+        && g_vt_dec_slots[idx].gen == gen
+        && g_vt_dec_slots[idx].ptr != NULL) {
+        d = g_vt_dec_slots[idx].ptr;
+        g_vt_dec_slots[idx].ptr = NULL;
+        if (g_vt_dec_slots[idx].gen < UINT32_MAX) {
+            g_vt_dec_slots[idx].gen += 1u;
+            g_vt_dec_slots[idx].next_free = g_vt_dec_free_head;
+            g_vt_dec_free_head = idx;
+        } else {
+            g_vt_dec_slots[idx].next_free = ASPF_VT_FREE_END;
+        }
+    }
+    pthread_mutex_unlock(&g_vt_dec_table_mu);
+    return d;
+}
+
+static int aspf_vt_dec_plane_fits(uint32_t stride, size_t width, size_t height, uint64_t cap) {
+    if (width == 0u || height == 0u) {
+        return 1;
+    }
+    if ((size_t)stride < width) {
+        return 0;
+    }
+    uint64_t need = (uint64_t)stride * (uint64_t)(height - 1u) + (uint64_t)width;
+    return need <= cap;
+}
+
+static void aspf_vt_dec_output_callback(
+    void *decompression_output_ref_con,
+    void *source_frame_ref_con,
+    OSStatus status,
+    VTDecodeInfoFlags info_flags,
+    CVImageBufferRef image_buffer,
+    CMTime presentation_time_stamp,
+    CMTime presentation_duration
+) {
+    (void)decompression_output_ref_con;
+    (void)presentation_time_stamp;
+    (void)presentation_duration;
+    aspf_vt_dec_target_t *t = (aspf_vt_dec_target_t *)source_frame_ref_con;
+    if (t == NULL) {
+        return;
+    }
+    if (status != noErr) {
+        t->err = ASPF_VT_ERR_DECODE_CALLBACK;
+        t->osstatus = (int32_t)status;
+        t->ok = 0u;
+        return;
+    }
+    if ((info_flags & kVTDecodeInfo_FrameDropped) != 0u || image_buffer == NULL) {
+        t->err = ASPF_VT_ERR_FRAME_DROPPED;
+        t->osstatus = 0;
+        t->ok = 0u;
+        return;
+    }
+
+    CVReturn lrc = CVPixelBufferLockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
+    if (lrc != kCVReturnSuccess) {
+        t->err = ASPF_VT_ERR_PIXEL_BUFFER_LOCK;
+        t->osstatus = (int32_t)lrc;
+        t->ok = 0u;
+        return;
+    }
+
+    size_t w = CVPixelBufferGetWidth(image_buffer);
+    size_t h = CVPixelBufferGetHeight(image_buffer);
+    size_t plane_count = CVPixelBufferGetPlaneCount(image_buffer);
+    if (w == 0u || h == 0u || w > (size_t)UINT32_MAX || h > (size_t)UINT32_MAX) {
+        (void)CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
+        t->err = ASPF_VT_ERR_PIXEL_BUFFER_LAYOUT;
+        t->ok = 0u;
+        return;
+    }
+    size_t cw = (w + 1u) / 2u;
+    size_t ch = (h + 1u) / 2u;
+    if (!aspf_vt_dec_plane_fits(t->y_stride, w, h, t->y_cap)
+        || !aspf_vt_dec_plane_fits(t->cb_stride, cw, ch, t->cb_cap)
+        || !aspf_vt_dec_plane_fits(t->cr_stride, cw, ch, t->cr_cap)) {
+        (void)CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
+        t->err = ASPF_VT_ERR_BUFFER_SIZE_MISMATCH;
+        t->ok = 0u;
+        return;
+    }
+
+    const uint8_t *src_y = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0u);
+    size_t src_y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0u);
+    if (src_y == NULL || src_y_stride < w) {
+        (void)CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
+        t->err = ASPF_VT_ERR_PIXEL_BUFFER_LAYOUT;
+        t->ok = 0u;
+        return;
+    }
+    for (size_t r = 0u; r < h; ++r) {
+        memcpy(t->out_y + r * (size_t)t->y_stride, src_y + r * src_y_stride, w);
+    }
+
+    int copied_uv = 0;
+    if (plane_count >= 3u) {
+        const uint8_t *src_cb = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1u);
+        size_t src_cb_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1u);
+        const uint8_t *src_cr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 2u);
+        size_t src_cr_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 2u);
+        size_t p_cw = CVPixelBufferGetWidthOfPlane(image_buffer, 1u);
+        size_t p_ch = CVPixelBufferGetHeightOfPlane(image_buffer, 1u);
+        size_t copy_cw = (p_cw < cw) ? p_cw : cw;
+        size_t copy_ch = (p_ch < ch) ? p_ch : ch;
+        if (src_cb != NULL && src_cr != NULL && src_cb_stride >= copy_cw && src_cr_stride >= copy_cw) {
+            for (size_t r = 0u; r < copy_ch; ++r) {
+                memcpy(t->out_cb + r * (size_t)t->cb_stride, src_cb + r * src_cb_stride, copy_cw);
+                memcpy(t->out_cr + r * (size_t)t->cr_stride, src_cr + r * src_cr_stride, copy_cw);
+            }
+            copied_uv = 1;
+        }
+    } else if (plane_count == 2u) {
+        const uint8_t *src_uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1u);
+        size_t src_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1u);
+        size_t p_cw = CVPixelBufferGetWidthOfPlane(image_buffer, 1u);
+        size_t p_ch = CVPixelBufferGetHeightOfPlane(image_buffer, 1u);
+        size_t copy_cw = (p_cw < cw) ? p_cw : cw;
+        size_t copy_ch = (p_ch < ch) ? p_ch : ch;
+        if (src_uv != NULL && src_uv_stride >= copy_cw * 2u) {
+            for (size_t r = 0u; r < copy_ch; ++r) {
+                const uint8_t *row_uv = src_uv + r * src_uv_stride;
+                uint8_t *dst_cb_row = t->out_cb + r * (size_t)t->cb_stride;
+                uint8_t *dst_cr_row = t->out_cr + r * (size_t)t->cr_stride;
+                for (size_t x = 0u; x < copy_cw; ++x) {
+                    dst_cb_row[x] = row_uv[x * 2u];
+                    dst_cr_row[x] = row_uv[x * 2u + 1u];
+                }
+            }
+            copied_uv = 1;
+        }
+    }
+
+    (void)CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
+    if (!copied_uv) {
+        t->err = ASPF_VT_ERR_PIXEL_BUFFER_LAYOUT;
+        t->ok = 0u;
+        return;
+    }
+    t->decoded_w = (uint32_t)w;
+    t->decoded_h = (uint32_t)h;
+    t->err = ASPF_VT_OK;
+    t->osstatus = 0;
+    t->ok = 1u;
+}
+
+static VTDecompressionSessionRef aspf_vt_dec_create_session(
+    CMFormatDescriptionRef fmt,
+    uint32_t full_range,
+    OSStatus *out_status
+) {
+    int32_t preferred[2];
+    if (full_range != 0u) {
+        preferred[0] = (int32_t)kCVPixelFormatType_420YpCbCr8PlanarFullRange;
+        preferred[1] = (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    } else {
+        preferred[0] = (int32_t)kCVPixelFormatType_420YpCbCr8Planar;
+        preferred[1] = (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    }
+    VTDecompressionOutputCallbackRecord cb;
+    cb.decompressionOutputCallback = aspf_vt_dec_output_callback;
+    cb.decompressionOutputRefCon = NULL;
+
+    OSStatus last_rc = -1;
+    for (int i = 0; i < 2; ++i) {
+        int32_t pix = preferred[i];
+        CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix);
+        if (num == NULL) {
+            if (out_status != NULL) { *out_status = 0; }
+            return NULL;
+        }
+        const void *keys[1] = { kCVPixelBufferPixelFormatTypeKey };
+        const void *vals[1] = { num };
+        CFDictionaryRef attrs = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            keys,
+            vals,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks
+        );
+        CFRelease(num);
+        if (attrs == NULL) {
+            if (out_status != NULL) { *out_status = 0; }
+            return NULL;
+        }
+        VTDecompressionSessionRef session = NULL;
+        last_rc = VTDecompressionSessionCreate(
+            kCFAllocatorDefault, fmt, NULL, attrs, &cb, &session
+        );
+        CFRelease(attrs);
+        if (last_rc == noErr && session != NULL) {
+            if (out_status != NULL) { *out_status = noErr; }
+            return session;
+        }
+        if (session != NULL) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+    }
+    if (out_status != NULL) { *out_status = last_rc; }
+    return NULL;
+}
+
+static int aspf_vt_is_annex_b(const uint8_t *buf, size_t len) {
+    if (len >= 4u && buf[0] == 0u && buf[1] == 0u && buf[2] == 0u && buf[3] == 1u) {
+        return 1;
+    }
+    if (len >= 3u && buf[0] == 0u && buf[1] == 0u && buf[2] == 1u) {
+        return 1;
+    }
+    return 0;
+}
+
+static int aspf_vt_append_hvcc_nal(
+    uint8_t **out,
+    size_t *out_pos,
+    size_t *cap,
+    const uint8_t *nal,
+    size_t nlen
+) {
+    if (nlen == 0u || nlen > (size_t)UINT32_MAX || nlen > SIZE_MAX - 4u - *out_pos) {
+        return 0;
+    }
+    size_t need = *out_pos + 4u + nlen;
+    if (need > *cap) {
+        size_t ncap = (*cap == 0u) ? need : *cap;
+        while (ncap < need) {
+            ncap = (ncap > SIZE_MAX / 2u) ? need : ncap * 2u;
+        }
+        uint8_t *grown = (uint8_t *)realloc(*out, ncap);
+        if (grown == NULL) {
+            return 0;
+        }
+        *out = grown;
+        *cap = ncap;
+    }
+    uint8_t *p = *out + *out_pos;
+    p[0] = (uint8_t)((nlen >> 24) & 0xFFu);
+    p[1] = (uint8_t)((nlen >> 16) & 0xFFu);
+    p[2] = (uint8_t)((nlen >> 8) & 0xFFu);
+    p[3] = (uint8_t)(nlen & 0xFFu);
+    memcpy(p + 4u, nal, nlen);
+    *out_pos = need;
+    return 1;
+}
+
+static uint8_t *aspf_vt_annex_b_to_hvcc(const uint8_t *buf, size_t len, size_t *out_len) {
+    *out_len = 0u;
+    size_t cap = (len <= SIZE_MAX - 32u) ? (len + 32u) : len;
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (out == NULL) {
+        return NULL;
+    }
+    size_t out_pos = 0u;
+    size_t i = 0u;
+    int has_cur = 0;
+    size_t cur_start = 0u;
+
+    while (i + 2u < len) {
+        size_t sc = 0u;
+        if (i + 3u < len && buf[i] == 0u && buf[i + 1u] == 0u && buf[i + 2u] == 0u && buf[i + 3u] == 1u) {
+            sc = 4u;
+        } else if (buf[i] == 0u && buf[i + 1u] == 0u && buf[i + 2u] == 1u) {
+            sc = 3u;
+        }
+        if (sc > 0u) {
+            if (has_cur) {
+                size_t e = i;
+                while (e > cur_start && buf[e - 1u] == 0u) {
+                    --e;
+                }
+                if (e > cur_start && !aspf_vt_append_hvcc_nal(&out, &out_pos, &cap, buf + cur_start, e - cur_start)) {
+                    free(out);
+                    return NULL;
+                }
+            }
+            cur_start = i + sc;
+            has_cur = 1;
+            i += sc;
+        } else {
+            ++i;
+        }
+    }
+    if (has_cur && len > cur_start) {
+        size_t e = len;
+        while (e > cur_start && buf[e - 1u] == 0u) {
+            --e;
+        }
+        if (e > cur_start && !aspf_vt_append_hvcc_nal(&out, &out_pos, &cap, buf + cur_start, e - cur_start)) {
+            free(out);
+            return NULL;
+        }
+    }
+    *out_len = out_pos;
+    return out;
+}
+
+/* Strip optional 0..3 trailing zero-padding bytes (used by 4-byte-aligned KB2v packets). */
+static size_t aspf_vt_hvcc_trimmed_len(const uint8_t *buf, size_t len) {
+    size_t pos = 0u;
+    while (pos + 4u <= len) {
+        uint32_t nlen = ((uint32_t)buf[pos] << 24)
+            | ((uint32_t)buf[pos + 1u] << 16)
+            | ((uint32_t)buf[pos + 2u] << 8)
+            | (uint32_t)buf[pos + 3u];
+        if (nlen == 0u || (size_t)nlen > len - (pos + 4u)) {
+            return 0u;
+        }
+        pos += 4u + (size_t)nlen;
+    }
+    if (pos == 0u) {
+        return 0u;
+    }
+    size_t rem = len - pos;
+    if (rem > 3u) {
+        return 0u;
+    }
+    for (size_t k = 0u; k < rem; ++k) {
+        if (buf[pos + k] != 0u) {
+            return 0u;
+        }
+    }
+    return pos;
+}
+
+int32_t aspf_vt_hevc_dec_create_ex(
+    const uint8_t *vps,
+    uint32_t vps_len,
+    const uint8_t *sps,
+    uint32_t sps_len,
+    const uint8_t *pps,
+    uint32_t pps_len,
+    uint32_t color_range,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint64_t *out_dec,
+    int32_t *out_osstatus
+) {
+    if (out_w != NULL) { *out_w = 0u; }
+    if (out_h != NULL) { *out_h = 0u; }
+    if (out_dec != NULL) { *out_dec = 0u; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
+
+    if (out_dec == NULL || vps == NULL || sps == NULL || pps == NULL
+        || vps_len == 0u || sps_len == 0u || pps_len == 0u) {
+        return ASPF_VT_ERR_INVALID_ARG;
+    }
+    if (color_range != ASPF_VT_COLOR_RANGE_VIDEO && color_range != ASPF_VT_COLOR_RANGE_FULL) {
+        return ASPF_VT_ERR_UNSUPPORTED_COLORSPACE;
+    }
+
+    const uint8_t *ptrs[3] = { vps, sps, pps };
+    size_t sizes[3] = { (size_t)vps_len, (size_t)sps_len, (size_t)pps_len };
+    CMFormatDescriptionRef fmt = NULL;
+    OSStatus frc = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        kCFAllocatorDefault, 3u, ptrs, sizes, 4, NULL, &fmt
+    );
+    if (frc != noErr || fmt == NULL) {
+        if (out_osstatus != NULL) { *out_osstatus = (int32_t)frc; }
+        return ASPF_VT_ERR_FORMAT_DESC_CREATE;
+    }
+
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt);
+    if (dims.width <= 0 || dims.height <= 0) {
+        CFRelease(fmt);
+        return ASPF_VT_ERR_INVALID_DIMENSIONS;
+    }
+
+    OSStatus src = noErr;
+    uint32_t full_range = (color_range == ASPF_VT_COLOR_RANGE_FULL) ? 1u : 0u;
+    VTDecompressionSessionRef session = aspf_vt_dec_create_session(fmt, full_range, &src);
+    if (session == NULL) {
+        CFRelease(fmt);
+        if (out_osstatus != NULL) { *out_osstatus = (int32_t)src; }
+        return ASPF_VT_ERR_SESSION_CREATE;
+    }
+
+    aspf_vt_decoder_t *d = (aspf_vt_decoder_t *)calloc(1u, sizeof(aspf_vt_decoder_t));
+    if (d == NULL) {
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+        CFRelease(fmt);
+        return ASPF_VT_ERR_OOM;
+    }
+    int mrc = pthread_mutex_init(&d->api_mu, NULL);
+    if (mrc != 0) {
+        free(d);
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+        CFRelease(fmt);
+        if (out_osstatus != NULL) { *out_osstatus = (int32_t)mrc; }
+        return ASPF_VT_ERR_MUTEX_INIT;
+    }
+    d->refs = 1u;
+    d->width = (uint32_t)dims.width;
+    d->height = (uint32_t)dims.height;
+    d->full_range = full_range;
+    d->pts_counter = 1;
+    d->format_desc = fmt;
+    d->session = session;
+
+    uint64_t handle = aspf_vt_dec_table_insert(d);
+    if (handle == 0u) {
+        aspf_vt_free_decoder(d);
+        return ASPF_VT_ERR_OOM;
+    }
+    if (out_w != NULL) { *out_w = d->width; }
+    if (out_h != NULL) { *out_h = d->height; }
+    *out_dec = handle;
+    return ASPF_VT_OK;
+}
+
+int32_t aspf_vt_hevc_dec_create(
+    const uint8_t *vps,
+    uint32_t vps_len,
+    const uint8_t *sps,
+    uint32_t sps_len,
+    const uint8_t *pps,
+    uint32_t pps_len,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint64_t *out_dec
+) {
+    return aspf_vt_hevc_dec_create_ex(
+        vps, vps_len, sps, sps_len, pps, pps_len,
+        ASPF_VT_COLOR_RANGE_VIDEO, out_w, out_h, out_dec, NULL
+    );
+}
+
+int32_t aspf_vt_hevc_dec_decode_nalu_ex(
+    uint64_t dec,
+    const uint8_t *avcc_or_hvcc_bytes,
+    uint64_t len,
+    uint8_t *out_y,
+    uint64_t y_cap,
+    uint32_t y_stride,
+    uint8_t *out_cb,
+    uint64_t cb_cap,
+    uint32_t cb_stride,
+    uint8_t *out_cr,
+    uint64_t cr_cap,
+    uint32_t cr_stride,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    int32_t *out_osstatus
+) {
+    if (out_w != NULL) { *out_w = 0u; }
+    if (out_h != NULL) { *out_h = 0u; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
+
+    if (avcc_or_hvcc_bytes == NULL || len == 0u || len > (uint64_t)SIZE_MAX
+        || out_y == NULL || out_cb == NULL || out_cr == NULL) {
+        return ASPF_VT_ERR_INVALID_ARG;
+    }
+
+    aspf_vt_decoder_t *d = aspf_vt_dec_acquire(dec);
+    if (d == NULL) {
+        return ASPF_VT_ERR_INVALID_HANDLE;
+    }
+    if (d->session == NULL || d->format_desc == NULL) {
+        aspf_vt_dec_release(d);
+        return ASPF_VT_ERR_INVALID_STATE;
+    }
+
+    uint8_t *owned_hvcc = NULL;
+    const uint8_t *pkt = avcc_or_hvcc_bytes;
+    size_t pkt_len = 0u;
+    if (aspf_vt_is_annex_b(avcc_or_hvcc_bytes, (size_t)len)) {
+        owned_hvcc = aspf_vt_annex_b_to_hvcc(avcc_or_hvcc_bytes, (size_t)len, &pkt_len);
+        if (owned_hvcc == NULL || pkt_len == 0u) {
+            free(owned_hvcc);
+            aspf_vt_dec_release(d);
+            return ASPF_VT_ERR_INVALID_ARG;
+        }
+        pkt = owned_hvcc;
+    } else {
+        pkt_len = aspf_vt_hvcc_trimmed_len(avcc_or_hvcc_bytes, (size_t)len);
+        if (pkt_len == 0u) {
+            aspf_vt_dec_release(d);
+            return ASPF_VT_ERR_INVALID_ARG;
+        }
+    }
+
+    CMBlockBufferRef bb = NULL;
+    OSStatus brc = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault,
+        (void *)pkt,
+        pkt_len,
+        kCFAllocatorNull,
+        NULL,
+        0u,
+        pkt_len,
+        0u,
+        &bb
+    );
+    if (brc != noErr || bb == NULL) {
+        free(owned_hvcc);
+        if (out_osstatus != NULL) { *out_osstatus = (int32_t)brc; }
+        aspf_vt_dec_release(d);
+        return ASPF_VT_ERR_BLOCK_BUFFER;
+    }
+
+    int64_t pts = d->pts_counter;
+    d->pts_counter = (d->pts_counter < INT64_MAX) ? (d->pts_counter + 1) : 1;
+    CMSampleTimingInfo timing;
+    timing.duration = CMTimeMake(1, 1000);
+    timing.presentationTimeStamp = CMTimeMake(pts, 1000);
+    timing.decodeTimeStamp = kCMTimeInvalid;
+
+    CMSampleBufferRef sb = NULL;
+    size_t sample_size = pkt_len;
+    OSStatus sbr = CMSampleBufferCreateReady(
+        kCFAllocatorDefault, bb, d->format_desc, 1, 1, &timing, 1, &sample_size, &sb
+    );
+    if (sbr != noErr || sb == NULL) {
+        CFRelease(bb);
+        free(owned_hvcc);
+        if (out_osstatus != NULL) { *out_osstatus = (int32_t)sbr; }
+        aspf_vt_dec_release(d);
+        return ASPF_VT_ERR_SAMPLE_BUFFER;
+    }
+
+    aspf_vt_dec_target_t target;
+    memset(&target, 0, sizeof(target));
+    target.out_y = out_y;
+    target.y_cap = y_cap;
+    target.y_stride = y_stride;
+    target.out_cb = out_cb;
+    target.cb_cap = cb_cap;
+    target.cb_stride = cb_stride;
+    target.out_cr = out_cr;
+    target.cr_cap = cr_cap;
+    target.cr_stride = cr_stride;
+    target.err = ASPF_VT_ERR_DECODE_CALLBACK;
+
+    VTDecodeInfoFlags info_flags = 0u;
+    OSStatus drc = VTDecompressionSessionDecodeFrame(d->session, sb, 0u, &target, &info_flags);
+
+    /* Recreate invalidated hardware sessions once (e.g. iOS background/foreground). */
+    int session_invalid = (drc == (OSStatus)-12903 || drc == (OSStatus)-12911)
+        || (target.ok == 0u && (target.osstatus == -12903 || target.osstatus == -12911));
+    if (session_invalid) {
+        VTDecompressionSessionInvalidate(d->session);
+        CFRelease(d->session);
+        d->session = aspf_vt_dec_create_session(d->format_desc, d->full_range, NULL);
+        if (d->session != NULL) {
+            target.ok = 0u;
+            target.err = ASPF_VT_ERR_DECODE_CALLBACK;
+            target.osstatus = 0;
+            info_flags = 0u;
+            drc = VTDecompressionSessionDecodeFrame(d->session, sb, 0u, &target, &info_flags);
+        }
+    }
+
+    CFRelease(sb);
+    CFRelease(bb);
+    free(owned_hvcc);
+
+    int32_t rc = ASPF_VT_OK;
+    if (drc != noErr) {
+        rc = ASPF_VT_ERR_DECODE_FRAME;
+        if (out_osstatus != NULL) { *out_osstatus = (int32_t)drc; }
+    } else if (target.ok == 0u) {
+        rc = (target.err != ASPF_VT_OK) ? target.err : ASPF_VT_ERR_DECODE_CALLBACK;
+        if (out_osstatus != NULL) { *out_osstatus = target.osstatus; }
+    } else {
+        d->width = target.decoded_w;
+        d->height = target.decoded_h;
+        if (out_w != NULL) { *out_w = target.decoded_w; }
+        if (out_h != NULL) { *out_h = target.decoded_h; }
+    }
+    aspf_vt_dec_release(d);
+    return rc;
+}
+
+int32_t aspf_vt_hevc_dec_decode_nalu(
+    uint64_t dec,
+    const uint8_t *avcc_or_hvcc_bytes,
+    uint64_t len,
+    uint8_t *out_y,
+    uint32_t y_stride,
+    uint8_t *out_cb,
+    uint32_t cb_stride,
+    uint8_t *out_cr,
+    uint32_t cr_stride,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    return aspf_vt_hevc_dec_decode_nalu_ex(
+        dec, avcc_or_hvcc_bytes, len,
+        out_y, UINT64_MAX, y_stride,
+        out_cb, UINT64_MAX, cb_stride,
+        out_cr, UINT64_MAX, cr_stride,
+        out_w, out_h, NULL
+    );
+}
+
+int32_t aspf_vt_hevc_dec_flush(uint64_t dec) {
+    aspf_vt_decoder_t *d = aspf_vt_dec_acquire(dec);
+    if (d == NULL) {
+        return ASPF_VT_ERR_INVALID_HANDLE;
+    }
+    if (d->session == NULL) {
+        aspf_vt_dec_release(d);
+        return ASPF_VT_ERR_INVALID_STATE;
+    }
+    OSStatus rc = VTDecompressionSessionWaitForAsynchronousFrames(d->session);
+    aspf_vt_dec_release(d);
+    return (rc == noErr) ? ASPF_VT_OK : ASPF_VT_ERR_FLUSH_FAILED;
+}
+
+void aspf_vt_hevc_dec_destroy(uint64_t dec) {
+    aspf_vt_decoder_t *d = aspf_vt_dec_detach(dec);
+    if (d == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&d->api_mu);
+    VTDecompressionSessionRef session = d->session;
+    d->session = NULL;
+    CMFormatDescriptionRef fmt = d->format_desc;
+    d->format_desc = NULL;
+    d->destroyed = 1u;
+    pthread_mutex_unlock(&d->api_mu);
+
+    if (session != NULL) {
+        (void)VTDecompressionSessionWaitForAsynchronousFrames(session);
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    if (fmt != NULL) {
+        CFRelease(fmt);
+    }
+    aspf_vt_dec_unref(d);
+}
+
 #else /* !ASPF_VT_AVAILABLE */
 
 int32_t aspf_vt_is_available(void) {
@@ -1166,6 +1959,73 @@ int32_t aspf_vt_hevc_copy_frame(
 
 void aspf_vt_hevc_destroy(uint64_t handle) {
     (void)handle;
+}
+
+int32_t aspf_vt_hevc_dec_create(
+    const uint8_t *vps, uint32_t vps_len,
+    const uint8_t *sps, uint32_t sps_len,
+    const uint8_t *pps, uint32_t pps_len,
+    uint32_t *out_w, uint32_t *out_h, uint64_t *out_dec
+) {
+    (void)vps; (void)vps_len; (void)sps; (void)sps_len; (void)pps; (void)pps_len;
+    if (out_w != NULL) { *out_w = 0u; }
+    if (out_h != NULL) { *out_h = 0u; }
+    if (out_dec != NULL) { *out_dec = 0u; }
+    return ASPF_VT_ERR_UNSUPPORTED_PLATFORM;
+}
+
+int32_t aspf_vt_hevc_dec_create_ex(
+    const uint8_t *vps, uint32_t vps_len,
+    const uint8_t *sps, uint32_t sps_len,
+    const uint8_t *pps, uint32_t pps_len,
+    uint32_t color_range,
+    uint32_t *out_w, uint32_t *out_h, uint64_t *out_dec, int32_t *out_osstatus
+) {
+    (void)color_range;
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
+    return aspf_vt_hevc_dec_create(vps, vps_len, sps, sps_len, pps, pps_len, out_w, out_h, out_dec);
+}
+
+int32_t aspf_vt_hevc_dec_decode_nalu_ex(
+    uint64_t dec, const uint8_t *avcc_or_hvcc_bytes, uint64_t len,
+    uint8_t *out_y, uint64_t y_cap, uint32_t y_stride,
+    uint8_t *out_cb, uint64_t cb_cap, uint32_t cb_stride,
+    uint8_t *out_cr, uint64_t cr_cap, uint32_t cr_stride,
+    uint32_t *out_w, uint32_t *out_h, int32_t *out_osstatus
+) {
+    (void)dec; (void)avcc_or_hvcc_bytes; (void)len;
+    (void)out_y; (void)y_cap; (void)y_stride;
+    (void)out_cb; (void)cb_cap; (void)cb_stride;
+    (void)out_cr; (void)cr_cap; (void)cr_stride;
+    if (out_w != NULL) { *out_w = 0u; }
+    if (out_h != NULL) { *out_h = 0u; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
+    return ASPF_VT_ERR_UNSUPPORTED_PLATFORM;
+}
+
+int32_t aspf_vt_hevc_dec_decode_nalu(
+    uint64_t dec, const uint8_t *avcc_or_hvcc_bytes, uint64_t len,
+    uint8_t *out_y, uint32_t y_stride,
+    uint8_t *out_cb, uint32_t cb_stride,
+    uint8_t *out_cr, uint32_t cr_stride,
+    uint32_t *out_w, uint32_t *out_h
+) {
+    return aspf_vt_hevc_dec_decode_nalu_ex(
+        dec, avcc_or_hvcc_bytes, len,
+        out_y, UINT64_MAX, y_stride,
+        out_cb, UINT64_MAX, cb_stride,
+        out_cr, UINT64_MAX, cr_stride,
+        out_w, out_h, NULL
+    );
+}
+
+int32_t aspf_vt_hevc_dec_flush(uint64_t dec) {
+    (void)dec;
+    return ASPF_VT_ERR_UNSUPPORTED_PLATFORM;
+}
+
+void aspf_vt_hevc_dec_destroy(uint64_t dec) {
+    (void)dec;
 }
 
 #endif /* ASPF_VT_AVAILABLE */

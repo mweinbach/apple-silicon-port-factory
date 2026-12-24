@@ -45,6 +45,12 @@ priv const VT_ERR_MISSING_PARAM_SETS: i32 = -27
 priv const VT_ERR_EMPTY_STREAM: i32 = -28
 priv const VT_ERR_INDEX_OUT_OF_RANGE: i32 = -29
 priv const VT_ERR_BUFFER_SIZE_MISMATCH: i32 = -30
+priv const VT_ERR_FORMAT_DESC_CREATE: i32 = -31
+priv const VT_ERR_BLOCK_BUFFER: i32 = -32
+priv const VT_ERR_SAMPLE_BUFFER: i32 = -33
+priv const VT_ERR_DECODE_FRAME: i32 = -34
+priv const VT_ERR_DECODE_CALLBACK: i32 = -35
+priv const VT_ERR_FLUSH_FAILED: i32 = -36
 
 /// Typed error returned by VideoToolbox HEVC encoding, HVCC framing, and `KB2v`
 /// transcoding operations.
@@ -82,6 +88,12 @@ pub enum Bink2VtError {
     BufferSizeMismatch
     InvalidHvccPacket
     FrameCountMismatch { decoded: u64, encoded: u64 }
+    FormatDescCreateFailed { status: i32 }
+    BlockBufferFailed { status: i32 }
+    SampleBufferFailed { status: i32 }
+    DecodeFrameFailed { status: i32 }
+    DecodeCallbackFailed { status: i32 }
+    FlushFailed
     Codec { error: bink2_codec.Bink2Error }
 }
 
@@ -208,6 +220,50 @@ pub extern service VideoToolbox {
         dst_len: u64,
     ) -> i32 = "aspf_vt_hevc_copy_frame"
     fn hevc_destroy(handle: u64) = "aspf_vt_hevc_destroy"
+
+    fn hevc_dec_create(
+        @ptr vps: [u8],
+        vps_len: u32,
+        @ptr sps: [u8],
+        sps_len: u32,
+        @ptr pps: [u8],
+        pps_len: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_dec: u64,
+    ) -> i32 = "aspf_vt_hevc_dec_create"
+    fn hevc_dec_create_ex(
+        @ptr vps: [u8],
+        vps_len: u32,
+        @ptr sps: [u8],
+        sps_len: u32,
+        @ptr pps: [u8],
+        pps_len: u32,
+        color_range: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_dec: u64,
+        mut out_osstatus: i32,
+    ) -> i32 = "aspf_vt_hevc_dec_create_ex"
+    fn hevc_dec_decode_nalu_ex(
+        dec: u64,
+        @ptr data: [u8],
+        len: u64,
+        @ptr mut out_y: [u8],
+        y_cap: u64,
+        y_stride: u32,
+        @ptr mut out_cb: [u8],
+        cb_cap: u64,
+        cb_stride: u32,
+        @ptr mut out_cr: [u8],
+        cr_cap: u64,
+        cr_stride: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_osstatus: i32,
+    ) -> i32 = "aspf_vt_hevc_dec_decode_nalu_ex"
+    fn hevc_dec_flush(dec: u64) -> i32 = "aspf_vt_hevc_dec_flush"
+    fn hevc_dec_destroy(dec: u64) = "aspf_vt_hevc_dec_destroy"
 }
 
 /// Opaque, linearly owned VideoToolbox HEVC compression session.
@@ -294,6 +350,12 @@ priv fn map_vt_error(
         VT_ERR_MISSING_PARAM_SETS => .MissingParameterSets
         VT_ERR_EMPTY_STREAM => .EmptyHevcStream
         VT_ERR_BUFFER_SIZE_MISMATCH => .BufferSizeMismatch
+        VT_ERR_FORMAT_DESC_CREATE => .FormatDescCreateFailed { status: osstatus }
+        VT_ERR_BLOCK_BUFFER => .BlockBufferFailed { status: osstatus }
+        VT_ERR_SAMPLE_BUFFER => .SampleBufferFailed { status: osstatus }
+        VT_ERR_DECODE_FRAME => .DecodeFrameFailed { status: osstatus }
+        VT_ERR_DECODE_CALLBACK => .DecodeCallbackFailed { status: osstatus }
+        VT_ERR_FLUSH_FAILED => .FlushFailed
         _ => .InvalidState
     }
 }
@@ -687,5 +749,174 @@ pub fn transcode_bink2_to_kb2v(
         new_w: dst_w,
         new_h: dst_h,
         frames: total_frames.to_u32(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware HEVC decoder (`VTDecompressionSession`)
+// ---------------------------------------------------------------------------
+
+/// Opaque, linearly owned VideoToolbox HEVC decompression session.
+///
+/// Every opened decoder must be consumed by either `release(move dec)` or
+/// `into_raw(move dec)` (and later freed with `hevc_decoder_destroy_raw`).
+pub linear struct HevcDecoder {
+    priv raw: u64
+    priv width: u32
+    priv height: u32
+}
+
+/// Open a synchronous HEVC decompression session from raw VPS, SPS, and PPS NAL
+/// units (without start codes) and a target `ColorRange`.
+pub fn HevcDecoder.open(
+    vps: [u8],
+    sps: [u8],
+    pps: [u8],
+    color_range: ColorRange,
+) -> HevcDecoder needs { VideoToolbox } fails { Bink2VtError } {
+    let max_u32 = std.u32.MAX.to_u64()
+    if vps.is_empty() || sps.is_empty() || pps.is_empty()
+        || vps.len() > max_u32 || sps.len() > max_u32 || pps.len() > max_u32
+    {
+        fail .InvalidArgument
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let raw: u64 = 0
+    let osstatus: i32 = 0
+    let raw_range = color_range.to_u32()
+    let rc = VideoToolbox.hevc_dec_create_ex(
+        vps,
+        vps.len().to_u32(),
+        sps,
+        sps.len().to_u32(),
+        pps,
+        pps.len().to_u32(),
+        raw_range,
+        mut w,
+        mut h,
+        mut raw,
+        mut osstatus,
+    )
+    if rc != VT_OK || raw == 0 {
+        fail map_vt_error(rc, osstatus, 0, 0, 0, 0, raw_range)
+    }
+    HevcDecoder { raw, width: w, height: h }
+}
+
+/// Coded frame width reported by the HEVC format description.
+pub fn HevcDecoder.width(dec: HevcDecoder) -> u32 {
+    dec.width
+}
+
+/// Coded frame height reported by the HEVC format description.
+pub fn HevcDecoder.height(dec: HevcDecoder) -> u32 {
+    dec.height
+}
+
+/// Decode one HVCC (4-byte-BE length-prefixed, optional 0..3 trailing zero pad)
+/// or Annex-B HEVC access unit into caller-provided planar `Y`, `Cb`, `Cr` slices.
+/// Returns the decoded `(width, height)`.
+pub fn HevcDecoder.decode_nalu(
+    mut dec: HevcDecoder,
+    packet: [u8],
+    mut out_y: [u8],
+    y_stride: u32,
+    mut out_cb: [u8],
+    cb_stride: u32,
+    mut out_cr: [u8],
+    cr_stride: u32,
+) -> (u32, u32) needs { VideoToolbox } fails { Bink2VtError } {
+    let dims = hevc_decoder_decode_raw(
+        dec.raw,
+        packet,
+        mut out_y,
+        y_stride,
+        mut out_cb,
+        cb_stride,
+        mut out_cr,
+        cr_stride,
+    )?
+    dec.width = dims.0
+    dec.height = dims.1
+    dims
+}
+
+/// Wait for any pending decompression frames on `dec`.
+pub fn HevcDecoder.flush(dec: HevcDecoder) needs { VideoToolbox } fails { Bink2VtError } {
+    hevc_decoder_flush_raw(dec.raw)?
+}
+
+/// Extract the underlying opaque generational handle for storage inside a
+/// non-linear owner (caller must call `hevc_decoder_destroy_raw`).
+pub fn HevcDecoder.into_raw(move dec: HevcDecoder) -> u64 {
+    let HevcDecoder { raw, width: _, height: _ } = dec
+    raw
+}
+
+/// Invalidate, release, and free the decompression session.
+pub fn HevcDecoder.release(move dec: HevcDecoder) needs { VideoToolbox } {
+    let HevcDecoder { raw, width: _, height: _ } = dec
+    hevc_decoder_destroy_raw(raw)
+}
+
+/// Bounds-checked decode helper accepting a raw generational handle from `HevcDecoder.into_raw`.
+pub fn hevc_decoder_decode_raw(
+    raw: u64,
+    packet: [u8],
+    mut out_y: [u8],
+    y_stride: u32,
+    mut out_cb: [u8],
+    cb_stride: u32,
+    mut out_cr: [u8],
+    cr_stride: u32,
+) -> (u32, u32) needs { VideoToolbox } fails { Bink2VtError } {
+    if raw == 0 {
+        fail .InvalidHandle
+    }
+    if packet.is_empty() || out_y.is_empty() || out_cb.is_empty() || out_cr.is_empty() {
+        fail .InvalidArgument
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let osstatus: i32 = 0
+    let rc = VideoToolbox.hevc_dec_decode_nalu_ex(
+        raw,
+        packet,
+        packet.len(),
+        mut out_y,
+        out_y.len(),
+        y_stride,
+        mut out_cb,
+        out_cb.len(),
+        cb_stride,
+        mut out_cr,
+        out_cr.len(),
+        cr_stride,
+        mut w,
+        mut h,
+        mut osstatus,
+    )
+    if rc != VT_OK {
+        fail map_vt_error(rc, osstatus, 0, 0, 0, 0, 0)
+    }
+    (w, h)
+}
+
+/// Flush a raw generational decoder handle obtained from `HevcDecoder.into_raw`.
+pub fn hevc_decoder_flush_raw(raw: u64) needs { VideoToolbox } fails { Bink2VtError } {
+    if raw == 0 {
+        fail .InvalidHandle
+    }
+    let rc = VideoToolbox.hevc_dec_flush(raw)
+    if rc != VT_OK {
+        fail map_vt_error(rc, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+/// Destroy a raw generational decoder handle (idempotent on `0` or stale handles).
+pub fn hevc_decoder_destroy_raw(raw: u64) needs { VideoToolbox } {
+    if raw != 0 {
+        VideoToolbox.hevc_dec_destroy(raw)
     }
 }

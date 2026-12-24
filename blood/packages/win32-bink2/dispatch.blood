@@ -473,6 +473,48 @@ pub fn dispatch_va(
     dispatch_index(mut state, idx, args)
 }
 
+/// Hook-aware dispatcher for one of the 80 `bink2w64.dll` exports by index (`0..80`).
+pub fn dispatch_index_with_hooks(
+    mut state: Bink2State,
+    idx: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook } {
+    match idx {
+        1u64 => {
+            bink_close_with_hooks(mut state, args.rcx)
+            .Some(0u64)
+        }
+        7u64 => .Some(i32_zext(bink_do_frame_with_hooks(mut state, args.rcx)))
+        8u64 => .Some(i32_zext(bink_do_frame_async_with_hooks(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8))))
+        9u64 => .Some(i32_zext(bink_do_frame_async_multi_with_hooks(mut state, args.rcx, args.rdx, low_u32(args.r8).cast_signed())))
+        10u64 => .Some(i32_zext(bink_do_frame_async_wait_with_hooks(mut state, args.rcx, low_u32(args.rdx).cast_signed())))
+        11u64 => .Some(i32_zext(bink_do_frame_plane_with_hooks(mut state, args.rcx, low_u32(args.rdx))))
+        27u64 => {
+            bink_goto_with_hooks(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8).cast_signed())
+            .Some(0u64)
+        }
+        31u64 => .Some(bink_open_with_hooks(mut state, args.rcx, low_u32(args.rdx)))
+        35u64 => .Some(bink_open_with_options_with_hooks(mut state, args.rcx, args.rdx, low_u32(args.r8)))
+        43u64 => .Some(i32_zext(bink_request_stop_async_thread_with_hooks(mut state, low_u32(args.rcx).cast_signed())))
+        65u64 => .Some(i32_zext(bink_start_async_thread_with_hooks(mut state, low_u32(args.rcx).cast_signed(), args.rdx)))
+        77u64 => .Some(i32_zext(bink_wait_stop_async_thread_with_hooks(mut state, low_u32(args.rcx).cast_signed())))
+        _ => dispatch_index(mut state, idx, args)
+    }
+}
+
+/// Hook-aware dispatcher for a synthetic `bink2w64.dll` export VA in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn dispatch_va_with_hooks(
+    mut state: Bink2State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook } {
+    if !is_dispatch_va(va) {
+        return .None
+    }
+    let idx = (va - DISPATCH_BASE) / DISPATCH_STRIDE
+    dispatch_index_with_hooks(mut state, idx, args)
+}
+
 /// Dispatch a synthetic `bink2w64.dll` export VA directly from `win32_abi_core.Context`.
 pub fn dispatch_context(
     mut state: Bink2State,

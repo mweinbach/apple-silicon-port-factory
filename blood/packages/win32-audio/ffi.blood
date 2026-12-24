@@ -21,6 +21,16 @@ pub const CA_ERR_NOT_HEADLESS: i32 = -9
 pub const CA_ERR_TABLE_FULL: i32 = -10
 pub const CA_ERR_MUTEX_INIT: i32 = -11
 pub const CA_ERR_AUDIO_UNIT: i32 = -12
+pub const CA_ERR_NOT_FOUND: i32 = -13
+pub const CA_ERR_OUT_OF_RANGE: i32 = -14
+
+/// Raw hotplug / device lifecycle event kinds returned by `aspf_ca_poll_event`.
+pub const CA_EVENT_NONE: u32 = 0
+pub const CA_EVENT_DEVICES_CHANGED: u32 = 1
+pub const CA_EVENT_DEFAULT_OUTPUT_CHANGED: u32 = 2
+pub const CA_EVENT_DEFAULT_INPUT_CHANGED: u32 = 3
+pub const CA_EVENT_DEVICE_DIED: u32 = 4
+pub const CA_EVENT_OVERLOAD: u32 = 5
 
 /// Validated stream parameter bounds shared with `native/ca_bridge.h`.
 pub const MIN_SAMPLE_RATE: u32 = 1000
@@ -51,6 +61,8 @@ pub enum CaError {
     TableFull
     MutexInitFailed
     AudioUnitFailed
+    NotFound
+    OutOfRange
     BufferTooSmall
     StreamClosed
 }
@@ -70,6 +82,8 @@ pub fn CaError.to_hresult(e: CaError) -> i32 {
         .TableFull => win32_abi_core.E_OUTOFMEMORY
         .MutexInitFailed => win32_abi_core.E_OUTOFMEMORY
         .AudioUnitFailed => AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        .NotFound => E_NOTFOUND
+        .OutOfRange => win32_abi_core.E_INVALIDARG
         .BufferTooSmall => win32_abi_core.E_INVALIDARG
         .StreamClosed => AUDCLNT_E_DEVICE_INVALIDATED
     }
@@ -90,6 +104,8 @@ pub fn map_ca_error(code: i32) -> CaError {
         CA_ERR_TABLE_FULL => .TableFull
         CA_ERR_MUTEX_INIT => .MutexInitFailed
         CA_ERR_AUDIO_UNIT => .AudioUnitFailed
+        CA_ERR_NOT_FOUND => .NotFound
+        CA_ERR_OUT_OF_RANGE => .OutOfRange
         _ => .Unsupported
     }
 }
@@ -107,6 +123,39 @@ pub struct DeviceInfo {
     pub sample_rate: u32
     pub channels: u32
     pub name: str
+}
+
+/// Full read-only host audio device descriptor returned by `enumerate_devices`.
+@derive(Eq, Show)
+pub struct HostDeviceInfo {
+    pub device_id: u32
+    pub uid: str
+    pub name: str
+    pub is_output: bool
+    pub is_input: bool
+    pub is_default: bool
+    pub is_default_output: bool
+    pub is_default_input: bool
+    pub sample_rate: u32
+    pub channels: u32
+}
+
+/// Kind of asynchronous notification popped from the lock-free CoreAudio event ring.
+@derive(Copy, Eq, Hash, Show)
+pub enum AudioEventKind {
+    DevicesChanged
+    DefaultOutputChanged
+    DefaultInputChanged
+    DeviceDied
+    Overload
+}
+
+/// Lock-free hotplug or per-stream notification event (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct AudioEvent {
+    pub kind: AudioEventKind
+    pub device_id: u32
+    pub stream_handle: u64
 }
 
 /// Atomic stream position snapshot from the C11 CoreAudio shim.
@@ -176,6 +225,52 @@ pub shareable extern service CoreAudioSys {
 
     fn stream_set_volume(handle: u64, vol: f32, muted: u32) -> i32 = "aspf_ca_stream_set_volume"
     fn stream_get_volume(handle: u64, mut out_vol: f32, mut out_muted: u32) -> i32 = "aspf_ca_stream_get_volume"
+    fn stream_set_channel_volume(handle: u64, channel: u32, vol: f32) -> i32 = "aspf_ca_stream_set_channel_volume"
+    fn stream_get_channel_volume(handle: u64, channel: u32, mut out_vol: f32) -> i32 = "aspf_ca_stream_get_channel_volume"
+
+    fn device_count() -> u32 = "aspf_ca_device_count"
+    fn device_info(
+        index: u32,
+        mut out_id: u32,
+        @ptr mut uid_buf: [u8],
+        uid_cap: u32,
+        @ptr mut name_buf: [u8],
+        name_cap: u32,
+        mut out_is_output: u32,
+        mut out_is_input: u32,
+        mut out_is_default: u32,
+        mut out_sample_rate: u32,
+        mut out_channels: u32,
+    ) -> i32 = "aspf_ca_device_info"
+
+    fn stream_open(
+        sample_rate: u32,
+        channels: u32,
+        capacity_frames: u32,
+        headless: u32,
+        mut out_err: i32,
+    ) -> u64 = "aspf_ca_stream_open"
+
+    fn stream_open_device(
+        device_id: u32,
+        sample_rate: u32,
+        channels: u32,
+        capacity_frames: u32,
+        headless: u32,
+        mut out_err: i32,
+    ) -> u64 = "aspf_ca_stream_open_device"
+
+    fn hotplug_enable(enable: u32) -> i32 = "aspf_ca_hotplug_enable"
+    fn poll_event(
+        mut out_kind: u32,
+        mut out_device_id: u32,
+        mut out_stream_handle: u64,
+    ) -> i32 = "aspf_ca_poll_event"
+    fn event_dropped_count() -> u64 = "aspf_ca_event_dropped_count"
+    fn inject_event_for_test(kind: u32, device_id: u32, stream_handle: u64) = "aspf_ca_inject_event_for_test"
+
+    fn set_session_active(active: bool) -> i32 = "aspf_ca_set_session_active"
+    fn is_session_active() -> bool = "aspf_ca_is_session_active"
 
     fn stream_destroy(handle: u64) = "aspf_ca_stream_destroy"
 
@@ -423,4 +518,256 @@ pub fn CaStream.destroy(mut s: CaStream) needs { CoreAudioSys } {
         s.raw = 0
         CoreAudioSys.stream_destroy(h)
     }
+}
+
+/// Open a CoreAudio output stream bound to a specific CoreAudio `device_id`
+/// (`0` selects the system default output device).
+pub fn CaStream.create_for_device(
+    device_id: u32,
+    sample_rate: u32,
+    channels: u32,
+    capacity_frames: u32,
+    headless: bool,
+) -> CaStream needs { CoreAudioSys } fails { CaError } {
+    if sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE
+        || channels < MIN_CHANNELS || channels > MAX_CHANNELS
+        || capacity_frames == 0
+    {
+        fail .InvalidArgument
+    }
+    let err: i32 = CA_OK
+    let raw = CoreAudioSys.stream_open_device(
+        device_id,
+        sample_rate,
+        channels,
+        capacity_frames,
+        if headless { 1u32 } else { 0u32 },
+        mut err,
+    )
+    if raw == 0 {
+        fail map_ca_error(err)
+    }
+    let cap: u32 = 0
+    let cap_rc = CoreAudioSys.stream_get_capacity(raw, mut cap)
+    if cap_rc != CA_OK || cap == 0 {
+        CoreAudioSys.stream_destroy(raw)
+        fail map_ca_error(cap_rc)
+    }
+    CaStream { raw, sample_rate, channels, capacity_frames: cap, headless }
+}
+
+/// Set linear per-channel gain (clamped to `[0.0, 1.0]`, rejects `NaN`).
+pub fn CaStream.set_channel_volume(s: CaStream, channel: u32, vol: f32) needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    check_ca_rc(CoreAudioSys.stream_set_channel_volume(s.raw, channel, vol))?
+}
+
+/// Read linear per-channel gain.
+pub fn CaStream.get_channel_volume(s: CaStream, channel: u32) -> f32 needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    let vol: f32 = 1.0
+    check_ca_rc(CoreAudioSys.stream_get_channel_volume(s.raw, channel, mut vol))?
+    vol
+}
+
+priv fn cstr_buf_to_str(buf: [u8]) -> str {
+    let nul_pos: u64 = 0
+    while nul_pos < buf.len() && buf[nul_pos] != 0u8 {
+        nul_pos += 1
+    }
+    if nul_pos == 0 {
+        ""
+    } else {
+        std.text.from_utf8_lossy(buf[0..nul_pos])
+    }
+}
+
+/// Enumerate all host audio devices via read-only CoreAudio HAL queries (zero TCC mic prompt).
+pub fn enumerate_devices() -> Vec<HostDeviceInfo> needs { CoreAudioSys } {
+    let count = CoreAudioSys.device_count()
+    let out: Vec<HostDeviceInfo> = Vec.with_capacity(count.to_u64())
+    let uid_buf: Vec<u8> = Vec.filled(DEVICE_NAME_BUF_CAP, 0u8)
+    let name_buf: Vec<u8> = Vec.filled(DEVICE_NAME_BUF_CAP, 0u8)
+    for i in 0u32..count {
+        let dev_id: u32 = 0
+        let is_out: u32 = 0
+        let is_in: u32 = 0
+        let is_def: u32 = 0
+        let sr: u32 = DEFAULT_SAMPLE_RATE
+        let ch: u32 = DEFAULT_CHANNELS
+        let rc = CoreAudioSys.device_info(
+            i,
+            mut dev_id,
+            mut uid_buf.view_of_mut(),
+            DEVICE_NAME_BUF_CAP.to_u32(),
+            mut name_buf.view_of_mut(),
+            DEVICE_NAME_BUF_CAP.to_u32(),
+            mut is_out,
+            mut is_in,
+            mut is_def,
+            mut sr,
+            mut ch,
+        )
+        if rc != CA_OK {
+            continue
+        }
+        let is_output = is_out != 0u32
+        let is_input = is_in != 0u32
+        let is_default_output = is_output && ((is_def & 1u32) != 0u32)
+        let is_default_input = is_input && (if is_output { (is_def & 2u32) != 0u32 } else { (is_def & 1u32) != 0u32 })
+        let safe_sr = if sr < MIN_SAMPLE_RATE || sr > MAX_SAMPLE_RATE { DEFAULT_SAMPLE_RATE } else { sr }
+        let safe_ch = if ch < MIN_CHANNELS || ch > MAX_CHANNELS { DEFAULT_CHANNELS } else { ch }
+        let uid = cstr_buf_to_str(uid_buf.view_of())
+        let raw_name = cstr_buf_to_str(name_buf.view_of())
+        let name = if raw_name.is_empty() {
+            if is_output { "Audio Output" } else { "Audio Input" }
+        } else {
+            move raw_name
+        }
+        out.push(HostDeviceInfo {
+            device_id: dev_id
+            uid: move uid
+            name: move name
+            is_output
+            is_input
+            is_default: is_def != 0u32
+            is_default_output
+            is_default_input
+            sample_rate: safe_sr
+            channels: safe_ch
+        })
+    }
+    out
+}
+
+/// Enable or disable global CoreAudio hotplug property listeners (idempotent).
+pub fn set_hotplug_enabled(enabled: bool) needs { CoreAudioSys } fails { CaError } {
+    check_ca_rc(CoreAudioSys.hotplug_enable(if enabled { 1u32 } else { 0u32 }))?
+}
+
+/// Pop the next hotplug or per-stream notification from the lock-free C11 event ring.
+pub fn poll_audio_event() -> Option<AudioEvent> needs { CoreAudioSys } {
+    let raw_kind: u32 = CA_EVENT_NONE
+    let dev_id: u32 = 0
+    let sh: u64 = 0
+    let got = CoreAudioSys.poll_event(mut raw_kind, mut dev_id, mut sh)
+    if got <= 0i32 {
+        return .None
+    }
+    let kind: AudioEventKind = match raw_kind {
+        CA_EVENT_DEVICES_CHANGED => .DevicesChanged
+        CA_EVENT_DEFAULT_OUTPUT_CHANGED => .DefaultOutputChanged
+        CA_EVENT_DEFAULT_INPUT_CHANGED => .DefaultInputChanged
+        CA_EVENT_DEVICE_DIED => .DeviceDied
+        CA_EVENT_OVERLOAD => .Overload
+        _ => return .None
+    }
+    .Some(AudioEvent { kind, device_id: dev_id, stream_handle: sh })
+}
+
+/// Number of notification events dropped due to lock-free ring overflow.
+pub fn audio_event_dropped_count() -> u64 needs { CoreAudioSys } {
+    CoreAudioSys.event_dropped_count()
+}
+
+/// Activate or deactivate the audio session (iOS `AVAudioSession` hook / macOS atomic toggle).
+pub fn set_audio_session_active(active: bool) needs { CoreAudioSys } fails { CaError } {
+    check_ca_rc(CoreAudioSys.set_session_active(active))?
+}
+
+/// Return `true` iff the audio session is currently marked active.
+pub fn is_audio_session_active() -> bool needs { CoreAudioSys } {
+    CoreAudioSys.is_session_active()
+}
+
+// ---------------------------------------------------------------------------
+// LiveMixerStream (reusable auxiliary lock-free push-pull output stream)
+// ---------------------------------------------------------------------------
+
+/// Reusable lock-free push-pull auxiliary `f32` output stream wrapping `CaStream`.
+/// Intended for pumping external software mixers (`win32_xaudio2`, `win32_dsound`,
+/// `win32_bink2`) into CoreAudio (or deterministic headless pull) without going
+/// through `port-runner/audio_com.blood`.
+@derive(Copy, Eq, Show)
+pub struct LiveMixerStream {
+    priv stream: CaStream
+    priv started: bool
+}
+
+/// Open a `LiveMixerStream` at `(sample_rate, channels)` with `capacity_frames`
+/// (rounded up to a power of two). Pass `headless: true` for deterministic testing.
+pub fn LiveMixerStream.open(
+    sample_rate: u32,
+    channels: u32,
+    capacity_frames: u32,
+    headless: bool,
+) -> LiveMixerStream needs { CoreAudioSys } fails { CaError } {
+    let cap = if capacity_frames == 0u32 { 2048u32 } else { capacity_frames }
+    let stream = CaStream.create(sample_rate, channels, cap, headless)?
+    LiveMixerStream { stream, started: false }
+}
+
+/// Open a stereo `LiveMixerStream` at `sample_rate` with a ~85 ms ring (4096 frames at 48 kHz).
+pub fn LiveMixerStream.open_stereo(
+    sample_rate: u32,
+    headless: bool,
+) -> LiveMixerStream needs { CoreAudioSys } fails { CaError } {
+    LiveMixerStream.open(sample_rate, 2u32, 4096u32, headless)?
+}
+
+pub fn LiveMixerStream.is_open(s: LiveMixerStream) -> bool { s.stream.is_open() }
+pub fn LiveMixerStream.is_started(s: LiveMixerStream) -> bool { s.started }
+pub fn LiveMixerStream.sample_rate(s: LiveMixerStream) -> u32 { s.stream.sample_rate }
+pub fn LiveMixerStream.channels(s: LiveMixerStream) -> u32 { s.stream.channels }
+pub fn LiveMixerStream.capacity_frames(s: LiveMixerStream) -> u32 { s.stream.capacity_frames }
+
+pub fn LiveMixerStream.start(mut s: LiveMixerStream) needs { CoreAudioSys } fails { CaError } {
+    if !s.started {
+        s.stream.start()?
+        s.started = true
+    }
+}
+
+pub fn LiveMixerStream.stop(mut s: LiveMixerStream) needs { CoreAudioSys } fails { CaError } {
+    if s.started {
+        s.stream.stop()?
+        s.started = false
+    }
+}
+
+pub fn LiveMixerStream.available_frames(s: LiveMixerStream) -> u32 needs { CoreAudioSys } fails { CaError } {
+    s.stream.available()?
+}
+
+pub fn LiveMixerStream.padding_frames(s: LiveMixerStream) -> u32 needs { CoreAudioSys } fails { CaError } {
+    s.stream.padding()?
+}
+
+/// Push up to `frames` interleaved `f32` frames into the lock-free SPSC ring (auto-starts if stopped).
+pub fn LiveMixerStream.push_f32(
+    mut s: LiveMixerStream,
+    interleaved: [f32],
+    frames: u32,
+) -> u32 needs { CoreAudioSys } fails { CaError } {
+    if !s.started {
+        s.start()?
+    }
+    s.stream.write_f32(interleaved, frames)?
+}
+
+pub fn LiveMixerStream.set_volume(s: LiveMixerStream, vol: f32, muted: bool) needs { CoreAudioSys } fails { CaError } {
+    s.stream.set_volume(vol, muted)?
+}
+
+pub fn LiveMixerStream.pull_headless_f32(
+    s: LiveMixerStream,
+    mut out_interleaved: [f32],
+    frames: u32,
+) -> u32 needs { CoreAudioSys } fails { CaError } {
+    s.stream.pull_headless_f32(mut out_interleaved, frames)?
+}
+
+pub fn LiveMixerStream.destroy(mut s: LiveMixerStream) needs { CoreAudioSys } {
+    s.started = false
+    s.stream.destroy()
 }

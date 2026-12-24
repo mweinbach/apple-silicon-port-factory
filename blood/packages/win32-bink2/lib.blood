@@ -32,6 +32,130 @@ pub fn abi_version() -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Additive hooks for KB2v HEVC decode, Bink Audio PCM output, and async decode
+// ---------------------------------------------------------------------------
+
+/// Hook supplying hardware/external HEVC decoding for `KB2v` streams.
+pub service Kb2vDecodeHook default Kb2vDecodeHook.Unavailable {
+    fn is_available() -> bool
+    fn open_decoder(vps: [u8], sps: [u8], pps: [u8], full_range: bool) -> u64
+    fn decode_frame(
+        handle: u64,
+        packet: [u8],
+        mut out_y: [u8],
+        y_stride: u32,
+        mut out_cb: [u8],
+        cb_stride: u32,
+        mut out_cr: [u8],
+        cr_stride: u32,
+    ) -> bool
+    fn flush_decoder(handle: u64)
+    fn close_decoder(handle: u64)
+}
+
+/// Fallback layer reporting VideoToolbox HEVC decoding unavailable.
+pub layer Kb2vDecodeHook.Unavailable: Kb2vDecodeHook {
+    fn is_available() -> bool { false }
+    fn open_decoder(_vps: [u8], _sps: [u8], _pps: [u8], _full_range: bool) -> u64 { 0u64 }
+    fn decode_frame(
+        _handle: u64,
+        _packet: [u8],
+        mut _out_y: [u8],
+        _y_stride: u32,
+        mut _out_cb: [u8],
+        _cb_stride: u32,
+        mut _out_cr: [u8],
+        _cr_stride: u32,
+    ) -> bool { false }
+    fn flush_decoder(_handle: u64) {}
+    fn close_decoder(_handle: u64) {}
+}
+
+/// Hardware layer backed by `bink2_vt.HevcDecoder` (`VTDecompressionSession`).
+pub layer Kb2vDecodeHook.VideoToolbox: Kb2vDecodeHook needs { bink2_vt.VideoToolbox } {
+    fn is_available() -> bool { true }
+    fn open_decoder(vps: [u8], sps: [u8], pps: [u8], full_range: bool) -> u64 {
+        let range: bink2_vt.ColorRange = if full_range { .Full } else { .Video }
+        match (try bink2_vt.HevcDecoder.open(vps, sps, pps, range)) {
+            .Ok(dec) => dec.into_raw()
+            .Err(_) => 0u64
+        }
+    }
+    fn decode_frame(
+        handle: u64,
+        packet: [u8],
+        mut out_y: [u8],
+        y_stride: u32,
+        mut out_cb: [u8],
+        cb_stride: u32,
+        mut out_cr: [u8],
+        cr_stride: u32,
+    ) -> bool {
+        (try bink2_vt.hevc_decoder_decode_raw(
+            handle,
+            packet,
+            mut out_y,
+            y_stride,
+            mut out_cb,
+            cb_stride,
+            mut out_cr,
+            cr_stride,
+        )).is_ok()
+    }
+    fn flush_decoder(handle: u64) {
+        let _ = (try bink2_vt.hevc_decoder_flush_raw(handle)).is_ok()
+    }
+    fn close_decoder(handle: u64) {
+        bink2_vt.hevc_decoder_destroy_raw(handle)
+    }
+}
+
+/// Hook receiving decoded normalized interleaved `f32` Bink Audio PCM frames.
+pub service BinkAudioSink default BinkAudioSink.Discard {
+    fn on_audio_frames(
+        hbink: u64,
+        track_index: u32,
+        sample_rate: u32,
+        channels: u32,
+        interleaved_f32: [f32],
+        frames: u32,
+    )
+}
+
+/// Default sink discarding pushed frames (samples remain available via
+/// `BinkGetTrackData` and `drain_audio_frames`).
+pub layer BinkAudioSink.Discard: BinkAudioSink {
+    fn on_audio_frames(
+        _hbink: u64,
+        _track_index: u32,
+        _sample_rate: u32,
+        _channels: u32,
+        _interleaved_f32: [f32],
+        _frames: u32,
+    ) {}
+}
+
+/// Hook controlling `BinkStartAsyncThread` / `BinkDoFrameAsync*` worker integration.
+/// Returning `0` from `submit_frame` triggers synchronous inline fallback so
+/// `win32_bink2` stays `caps: []`.
+pub service AsyncDecodeHook default AsyncDecodeHook.Inline {
+    fn start_thread(thread_num: i32, param_va: u64) -> i32
+    fn request_stop_thread(thread_num: i32) -> i32
+    fn wait_stop_thread(thread_num: i32) -> i32
+    fn submit_frame(hbink: u64, thread_one: u32, thread_two: u32) -> i32
+    fn wait_frame(hbink: u64, timeout_us: i32) -> i32
+}
+
+/// Default synchronous fallback layer (`submit_frame` returns `0`).
+pub layer AsyncDecodeHook.Inline: AsyncDecodeHook {
+    fn start_thread(_thread_num: i32, _param_va: u64) -> i32 { 1i32 }
+    fn request_stop_thread(_thread_num: i32) -> i32 { 1i32 }
+    fn wait_stop_thread(_thread_num: i32) -> i32 { 1i32 }
+    fn submit_frame(_hbink: u64, _thread_one: u32, _thread_two: u32) -> i32 { 0i32 }
+    fn wait_frame(_hbink: u64, _timeout_us: i32) -> i32 { 1i32 }
+}
+
+// ---------------------------------------------------------------------------
 // Disjoint dispatch band (ASCII "BIK", 16-byte stride)
 // ---------------------------------------------------------------------------
 
@@ -262,6 +386,7 @@ priv const MAX_CONSECUTIVE_SKIPS: u32 = 4
 priv const ASYNC_STOPPED: u8 = 0
 priv const ASYNC_RUNNING: u8 = 1
 priv const ASYNC_STOP_REQUESTED: u8 = 2
+priv const MAX_AUDIO_FIFO_SAMPLES: u64 = 384_000
 
 // ---------------------------------------------------------------------------
 // Internal decoded/state structs
@@ -375,6 +500,8 @@ priv struct BinkInstance {
     backing: StreamBacking
     file_offset: u64
     fourcc: u32
+    is_kb2v: bool
+    kb2v_dec_handle: u64
     width: u32
     height: u32
     frames: u32
@@ -418,6 +545,10 @@ priv struct BinkInstance {
     cached_packet_is_key: bool
     cached_video_offset: u64
     cached_packet_buf: Vec<u8>
+    cached_track_spans: Vec<(u64, u64)>
+    track_decoders: Vec<BinkAudioDecoder>
+    track_decoded_frame: Vec<u32>
+    track_last_pcm_i16: Vec<Vec<i16>>
     total_audio_decomp_us: u64
     total_video_decomp_us: u64
     total_read_us: u64
@@ -532,6 +663,11 @@ pub struct Bink2State {
     // Monotonic timer epoch (`cntvct`)
     priv timer_initialized: bool
     priv timer_epoch_ticks: u64
+    // Bounded decoded Bink Audio interleaved `f32` FIFO for `drain_audio_frames`
+    priv audio_f32_fifo: Vec<f32>
+    priv audio_fifo_head: u64
+    priv audio_sample_rate: u32
+    priv audio_channels: u32
 }
 
 /// Construct a fresh `Bink2State` with no VFS attached (pure; lazy guest maps).
@@ -585,6 +721,10 @@ pub fn Bink2State.new() -> Bink2State {
         async_states: [ASYNC_STOPPED; 64]
         timer_initialized: false
         timer_epoch_ticks: 0u64
+        audio_f32_fifo: Vec.new()
+        audio_fifo_head: 0u64
+        audio_sample_rate: 44_100u32
+        audio_channels: 2u32
     }
 }
 
@@ -708,10 +848,23 @@ pub fn Bink2State.close_buffer(mut state: Bink2State, hbuf: u64) -> bool {
     false
 }
 
-/// Unmap all `PROT_RW` pages and destroy the owned `GuestHeap`. Idempotent.
-pub fn Bink2State.destroy(mut state: Bink2State) needs { port_guest_mem.GuestMemSys } {
+/// Unmap all `PROT_RW` pages, release any live `KB2v` decoder sessions, and destroy
+/// the owned `GuestHeap`. Idempotent.
+pub fn Bink2State.destroy_with_hooks(
+    mut state: Bink2State,
+) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook } {
     if state.destroyed {
         return
+    }
+    for i in 0u64..state.bink_slots.len() {
+        if state.bink_slots[i].alive {
+            let body = std.mem.replace(mut state.bink_slots[i].body, .None)
+            if body is .Some(inst) {
+                if inst.kb2v_dec_handle != 0u64 {
+                    Kb2vDecodeHook.close_decoder(inst.kb2v_dec_handle)
+                }
+            }
+        }
     }
     state.destroyed = true
     state.vfs = .None
@@ -755,9 +908,82 @@ pub fn Bink2State.destroy(mut state: Bink2State) needs { port_guest_mem.GuestMem
     state.util_allocs.clear()
     state.sound_track_sel.clear()
     state.has_sound_track_sel = false
+    state.audio_f32_fifo.clear()
+    state.audio_fifo_head = 0u64
     for i in 0u64..MAX_ASYNC_THREADS {
         state.async_states[i] = ASYNC_STOPPED
     }
+}
+
+/// Unmap all `PROT_RW` pages and destroy the owned `GuestHeap`. Idempotent.
+/// Call `destroy_with_hooks()` (or close streams via `bink_close_with_hooks()`)
+/// when a custom `Kb2vDecodeHook` (such as `Kb2vDecodeHook.VideoToolbox`) is active.
+pub fn Bink2State.destroy(mut state: Bink2State) needs { port_guest_mem.GuestMemSys } {
+    provide { Kb2vDecodeHook.Unavailable } {
+        state.destroy_with_hooks()
+    }
+}
+
+priv fn push_audio_fifo(mut state: Bink2State, sample_rate: u32, channels: u32, samples: [f32]) {
+    if samples.is_empty() || channels == 0u32 { return }
+    if state.audio_fifo_head >= state.audio_f32_fifo.len() {
+        state.audio_f32_fifo.clear()
+        state.audio_fifo_head = 0u64
+    }
+    state.audio_sample_rate = if sample_rate == 0u32 { 44_100u32 } else { sample_rate }
+    state.audio_channels = if channels >= 2u32 { 2u32 } else { 1u32 }
+    for i in 0u64..samples.len() {
+        state.audio_f32_fifo.push(samples[i])
+    }
+    let avail = state.audio_f32_fifo.len() - state.audio_fifo_head
+    if avail > MAX_AUDIO_FIFO_SAMPLES {
+        let ch = state.audio_channels.to_u64()
+        let excess = avail - MAX_AUDIO_FIFO_SAMPLES
+        let drop_s = ((excess + ch - 1u64) / ch) * ch
+        state.audio_fifo_head = std.num.min(state.audio_fifo_head + drop_s, state.audio_f32_fifo.len())
+    }
+    if state.audio_fifo_head >= 16_384u64 && state.audio_fifo_head * 2u64 >= state.audio_f32_fifo.len() {
+        let kept: Vec<f32> = Vec.with_capacity(state.audio_f32_fifo.len() - state.audio_fifo_head)
+        for i in state.audio_fifo_head..state.audio_f32_fifo.len() {
+            kept.push(state.audio_f32_fifo[i])
+        }
+        state.audio_f32_fifo = move kept
+        state.audio_fifo_head = 0u64
+    }
+}
+
+/// Return `true` iff `state` has unread decoded Bink Audio `f32` frames queued.
+pub fn has_pending_audio(state: Bink2State) -> bool {
+    let ch = std.num.max(state.audio_channels.to_u64(), 1u64)
+    state.audio_f32_fifo.len() >= state.audio_fifo_head + ch
+}
+
+/// Sample rate of the most recently decoded Bink Audio block queued in `state`.
+pub fn audio_sample_rate(state: Bink2State) -> u32 { state.audio_sample_rate }
+
+/// Channel count (`1` or `2`) of the most recently decoded Bink Audio block queued in `state`.
+pub fn audio_channels(state: Bink2State) -> u32 { state.audio_channels }
+
+/// Drain up to `out_f32.len() / audio_channels(state)` decoded interleaved `f32`
+/// frames from `state` into `out_f32`. Returns the number of frames drained.
+pub fn drain_audio_frames(mut state: Bink2State, mut out_f32: [f32]) -> u32 {
+    let ch = std.num.max(state.audio_channels.to_u64(), 1u64)
+    if state.audio_fifo_head >= state.audio_f32_fifo.len() || out_f32.len() < ch {
+        return 0u32
+    }
+    let avail_frames = (state.audio_f32_fifo.len() - state.audio_fifo_head) / ch
+    let cap_frames = out_f32.len() / ch
+    let take_frames = std.num.min(avail_frames, cap_frames)
+    let take_samples = take_frames * ch
+    for i in 0u64..take_samples {
+        out_f32[i] = state.audio_f32_fifo[state.audio_fifo_head + i]
+    }
+    state.audio_fifo_head += take_samples
+    if state.audio_fifo_head >= state.audio_f32_fifo.len() {
+        state.audio_f32_fifo.clear()
+        state.audio_fifo_head = 0u64
+    }
+    take_frames.to_u32()
 }
 
 // ---------------------------------------------------------------------------

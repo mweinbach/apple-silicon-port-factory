@@ -42,8 +42,8 @@ pub const XAUDIO2_EXPORT_NAMES: [str; 6] = [
 /// Additional export present on system `xaudio2_8.dll` and `xaudio2_9.dll` (ordinal `7`).
 pub const EXPORT_NAME_CREATE_WITH_VERSION_INFO: str = "XAudio2CreateWithVersionInfo"
 
-/// Exclusive upper bound of the default synthetic dispatch range (exports + all 4 COM vtables).
-pub const DISPATCH_END: u64 = MASTERING_VOICE_VTBL_DISPATCH_BASE + (IXAUDIO2_MASTERING_VOICE_VTBL_SLOTS * DISPATCH_STRIDE)
+/// Exclusive upper bound of the default synthetic dispatch range (exports + all 6 COM vtables).
+pub const DISPATCH_END: u64 = XAPO_PARAMS_VTBL_DISPATCH_BASE + (IXAPO_PARAMS_VTBL_SLOTS * DISPATCH_STRIDE)
 
 /// Typed identifier for every top-level DLL export handled by `win32_xaudio2`.
 @derive(Copy, Eq, Hash, Show)
@@ -296,9 +296,9 @@ pub fn dispatch_export_id(
         .XAudio2Create | .XAudio2CreateWithVersionInfo => {
             hresult_to_rax(xaudio2_create(mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
         }
-        .CreateAudioReverb => hresult_to_rax(create_audio_reverb(args.rcx))
-        .CreateAudioVolumeMeter => hresult_to_rax(create_audio_volume_meter(args.rcx))
-        .CreateFX => hresult_to_rax(create_fx(args.rcx, args.rdx, args.r8, low_u32(args.r9)))
+        .CreateAudioReverb => hresult_to_rax(create_audio_reverb_in(mut st, args.rcx))
+        .CreateAudioVolumeMeter => hresult_to_rax(create_audio_volume_meter_in(mut st, args.rcx))
+        .CreateFX => hresult_to_rax(create_fx_in(mut st, args.rcx, args.rdx, args.r8, low_u32(args.r9)))
         .X3DAudioInitialize => hresult_to_rax(x3daudio_initialize(low_u32(args.rcx), args.xmm1_f32(), args.r8))
         .X3DAudioCalculate => {
             let dsp_va = args.try_stack_arg(0u64) ?? 0u64
@@ -415,17 +415,17 @@ priv fn dispatch_voice_base(
             .Some(0u64)
         }
         SLOT_V_SET_OUTPUT_VOICES => hr_some(voice_set_output_voices(mut st, this_va, args.rdx))
-        SLOT_V_SET_EFFECT_CHAIN => hr_some(voice_set_effect_chain(st, this_va, args.rdx))
-        SLOT_V_ENABLE_EFFECT => hr_some(voice_enable_effect(st, this_va, low_u32(args.rdx), low_u32(args.r8)))
-        SLOT_V_DISABLE_EFFECT => hr_some(voice_disable_effect(st, this_va, low_u32(args.rdx), low_u32(args.r8)))
+        SLOT_V_SET_EFFECT_CHAIN => hr_some(voice_set_effect_chain_in(mut st, this_va, args.rdx))
+        SLOT_V_ENABLE_EFFECT => hr_some(voice_enable_effect_in(mut st, this_va, low_u32(args.rdx), low_u32(args.r8)))
+        SLOT_V_DISABLE_EFFECT => hr_some(voice_disable_effect_in(mut st, this_va, low_u32(args.rdx), low_u32(args.r8)))
         SLOT_V_GET_EFFECT_STATE => {
-            voice_get_effect_state(st, this_va, low_u32(args.rdx), args.r8)
+            voice_get_effect_state_in(st, this_va, low_u32(args.rdx), args.r8)
             .Some(0u64)
         }
         SLOT_V_SET_EFFECT_PARAMETERS => {
             let .Some(op_raw) = args.try_stack_arg(0u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
-            hr_some(voice_set_effect_parameters(
-                st,
+            hr_some(voice_set_effect_parameters_in(
+                mut st,
                 this_va,
                 low_u32(args.rdx),
                 args.r8,
@@ -433,7 +433,7 @@ priv fn dispatch_voice_base(
                 low_u32(op_raw),
             ))
         }
-        SLOT_V_GET_EFFECT_PARAMETERS => hr_some(voice_get_effect_parameters(
+        SLOT_V_GET_EFFECT_PARAMETERS => hr_some(voice_get_effect_parameters_in(
             st,
             this_va,
             low_u32(args.rdx),
@@ -588,6 +588,12 @@ pub fn dispatch_va(
     }
     if slot_in_range(va, MASTERING_VOICE_VTBL_DISPATCH_BASE, IXAUDIO2_MASTERING_VOICE_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
         return dispatch_mastering_voice(mut st, slot, args)
+    }
+    if slot_in_range(va, XAPO_VTBL_DISPATCH_BASE, IXAPO_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
+        return dispatch_xapo(mut st, slot, args)
+    }
+    if slot_in_range(va, XAPO_PARAMS_VTBL_DISPATCH_BASE, IXAPO_PARAMS_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
+        return dispatch_xapo_params(mut st, slot, args)
     }
     .None
 }

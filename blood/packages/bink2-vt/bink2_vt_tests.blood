@@ -491,3 +491,116 @@ test "transcode bink2 to kb2v skip reasons and end to end" {
         }
     }
 }
+
+priv fn u8_abs_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn assert_dec_open_err(
+    vps: [u8],
+    sps: [u8],
+    pps: [u8],
+    expected: Bink2VtError,
+) needs { VideoToolbox, std.test.Asserts } {
+    match (try HevcDecoder.open(vps, sps, pps, .Full)) {
+        .Ok(d) => {
+            d.release()
+            assert false
+        }
+        .Err(e) => assert e == expected
+    }
+}
+
+test "videotoolbox hevc decoder roundtrip padded hvcc annexb and stale handles" {
+    provide { VideoToolbox } {
+        // Validation: empty parameter sets fail honestly.
+        let empty: [u8; 0] = []
+        let dummy: [u8; 4] = [0x40u8, 0x01, 0x0C, 0x01]
+        assert_dec_open_err(empty, dummy, dummy, .InvalidArgument)
+        assert_dec_open_err(dummy, empty, dummy, .InvalidArgument)
+        assert_dec_open_err(dummy, dummy, empty, .InvalidArgument)
+
+        // Encode two 64x64 synthetic full-range YUV420p frames.
+        let w: u32 = 64
+        let h: u32 = 64
+        let y_vals: [u8; 2] = [180u8, 70u8]
+        let cb_vals: [u8; 2] = [90u8, 160u8]
+        let cr_vals: [u8; 2] = [200u8, 100u8]
+        let idx: u64 = 0
+        let parsed = encode_yuv420p_to_hevc(
+            w, h, w, h, 30, 1, true, 1200, 30,
+            { buf =>
+                if idx >= 2u64 { return false }
+                fill_solid_yuv420p(mut buf, w, h, y_vals[idx], cb_vals[idx], cr_vals[idx])
+                idx += 1u64
+                true
+            },
+        )?
+        assert parsed.frames.len() == 2u64
+
+        let dec = HevcDecoder.open(parsed.vps.view_of(), parsed.sps.view_of(), parsed.pps.view_of(), .Full)?
+        let out_y: Vec<u8> = Vec.filled(64u64 * 64u64, 0u8)
+        let out_cb: Vec<u8> = Vec.filled(32u64 * 32u64, 0u8)
+        let out_cr: Vec<u8> = Vec.filled(32u64 * 32u64, 0u8)
+
+        for fi in 0u64..2u64 {
+            let ys = out_y.view_of_mut()
+            let cbs = out_cb.view_of_mut()
+            let crs = out_cr.view_of_mut()
+            let r = try dec.decode_nalu(
+                parsed.frames[fi].hvcc_bytes.view_of(),
+                mut ys, w, mut cbs, w / 2, mut crs, w / 2,
+            )
+            assert r == .Ok((w, h))
+            assert u8_abs_diff(out_y[32u64 * 64u64 + 32u64], y_vals[fi]) <= 24u8
+            assert u8_abs_diff(out_cb[16u64 * 32u64 + 16u64], cb_vals[fi]) <= 24u8
+            assert u8_abs_diff(out_cr[16u64 * 32u64 + 16u64], cr_vals[fi]) <= 24u8
+        }
+
+        // Padded HVCC (trailing 3 zero bytes matching KB2v 4-byte alignment).
+        let padded_au: Vec<u8> = Vec.new()
+        for b in parsed.frames[0].hvcc_bytes { padded_au.push(b) }
+        padded_au.push(0u8)
+        padded_au.push(0u8)
+        padded_au.push(0u8)
+        let ys2 = out_y.view_of_mut()
+        let cbs2 = out_cb.view_of_mut()
+        let crs2 = out_cr.view_of_mut()
+        assert (try dec.decode_nalu(padded_au.view_of(), mut ys2, w, mut cbs2, w / 2, mut crs2, w / 2)) == .Ok((w, h))
+
+        // Annex-B start-code framed packet of frame 0.
+        let annex: Vec<u8> = Vec.new()
+        let f0 = parsed.frames[0].hvcc_bytes.view_of()
+        let pos: u64 = 0
+        while pos + 4u64 <= f0.len() {
+            let nlen = std.bytes.load_u32_be(f0, pos).to_u64()
+            pos += 4u64
+            if nlen == 0u64 || pos + nlen > f0.len() { break }
+            annex.push(0u8)
+            annex.push(0u8)
+            annex.push(0u8)
+            annex.push(1u8)
+            for k in 0u64..nlen { annex.push(f0[pos + k]) }
+            pos += nlen
+        }
+        let ys3 = out_y.view_of_mut()
+        let cbs3 = out_cb.view_of_mut()
+        let crs3 = out_cr.view_of_mut()
+        assert (try dec.decode_nalu(annex.view_of(), mut ys3, w, mut cbs3, w / 2, mut crs3, w / 2)) == .Ok((w, h))
+
+        assert (try dec.flush()) is .Ok(())
+        let raw = dec.into_raw()
+        assert raw != 0u64
+        hevc_decoder_destroy_raw(raw)
+
+        // Stale and forged handles fail cleanly; destroy is idempotent.
+        let ys4 = out_y.view_of_mut()
+        let cbs4 = out_cb.view_of_mut()
+        let crs4 = out_cr.view_of_mut()
+        assert (try hevc_decoder_decode_raw(raw, f0, mut ys4, w, mut cbs4, w / 2, mut crs4, w / 2)) is .Err(.InvalidHandle)
+        assert (try hevc_decoder_decode_raw(0xDEAD_BEEFu64, f0, mut ys4, w, mut cbs4, w / 2, mut crs4, w / 2)) is .Err(.InvalidHandle)
+        assert (try hevc_decoder_flush_raw(raw)) is .Err(.InvalidHandle)
+        hevc_decoder_destroy_raw(raw)
+        hevc_decoder_destroy_raw(0u64)
+    }
+}

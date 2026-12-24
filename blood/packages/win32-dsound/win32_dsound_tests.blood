@@ -972,3 +972,43 @@ test "registry registration soft_oal alias and win64 xmm stack dispatch" {
         free_scratch(page, sz)
     }
 }
+
+
+test "live playback helpers has_active_voices and render_interleaved_f32" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, sz) = alloc_scratch()
+        let .Some(st) = make_state() else { assert false; return }
+        assert !has_active_voices(st)
+        assert output_channels(st) == 2u32
+        assert output_sample_rate(st) > 0u32
+
+        let dev = alc_open_device(mut st, 0u64)
+        let ctx = alc_create_context(mut st, dev, 0u64)
+        assert alc_make_context_current(mut st, ctx) != 0u8
+        let bid_va = page
+        let sid_va = page + 16u64
+        let pcm_va = page + 64u64
+        al_gen_buffers(mut st, 1, bid_va)
+        al_gen_sources(mut st, 1, sid_va)
+        let bid = guest_rd_u32(bid_va) ?? 0u32
+        let sid = guest_rd_u32(sid_va) ?? 0u32
+        for i in 0u64..16u64 {
+            let _ = guest_wr_u16(pcm_va + i * 2u64, 16_384u16)
+        }
+        al_buffer_data(mut st, bid, AL_FORMAT_MONO16, pcm_va, 32, 48_000)
+        al_sourcei(mut st, sid, AL_BUFFER, bid.cast_signed())
+        al_source_play(mut st, sid)
+        assert has_active_voices(st)
+        let out: [f32; 32] = [0.0f32; 32]
+        let got = render_interleaved_f32(mut st, mut out, 16u32)
+        assert got == 16u32
+        let any_nz = false
+        for i in 0u64..32u64 {
+            assert out[i] >= -1.0f32 && out[i] <= 1.0f32
+            if std.f32.abs(out[i]) > 0.05f32 { any_nz = true }
+        }
+        assert any_nz
+        st.destroy()
+        free_scratch(page, sz)
+    }
+}

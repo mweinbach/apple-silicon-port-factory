@@ -35,7 +35,7 @@ pub const AVRT_DLL: str = "avrt.dll"
 pub const MMDEVAPI_ORD_ACTIVATE_ASYNC: u16 = 17
 
 /// Total number of named exports registered across `mmdevapi.dll` and `avrt.dll`.
-pub const AUDIO_EXPORT_COUNT: u64 = 8
+pub const AUDIO_EXPORT_COUNT: u64 = 17
 
 /// Default tagged `FnPtr` base used by `register_exports` (high non-user address
 /// tagged with ASCII `"AUD"` so it never aliases valid user-space pointers).
@@ -63,6 +63,15 @@ pub enum Export {
     AvRevertMmThreadCharacteristics
     AvSetMmThreadPriority
     AvQuerySystemResponsiveness
+    AvSetMmMaxThreadCharacteristicsW
+    AvSetMmMaxThreadCharacteristicsA
+    AvRtCreateThreadOrderingGroup
+    AvRtCreateThreadOrderingGroupExW
+    AvRtCreateThreadOrderingGroupExA
+    AvRtJoinThreadOrderingGroup
+    AvRtLeaveThreadOrderingGroup
+    AvRtDeleteThreadOrderingGroup
+    AvRtWaitOnThreadOrderingGroup
 }
 
 /// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
@@ -84,6 +93,15 @@ pub fn Export.index(export: Export) -> u64 {
         .AvRevertMmThreadCharacteristics => 5
         .AvSetMmThreadPriority => 6
         .AvQuerySystemResponsiveness => 7
+        .AvSetMmMaxThreadCharacteristicsW => 8
+        .AvSetMmMaxThreadCharacteristicsA => 9
+        .AvRtCreateThreadOrderingGroup => 10
+        .AvRtCreateThreadOrderingGroupExW => 11
+        .AvRtCreateThreadOrderingGroupExA => 12
+        .AvRtJoinThreadOrderingGroup => 13
+        .AvRtLeaveThreadOrderingGroup => 14
+        .AvRtDeleteThreadOrderingGroup => 15
+        .AvRtWaitOnThreadOrderingGroup => 16
     }
 }
 
@@ -98,6 +116,15 @@ pub fn Export.from_index(idx: u64) -> Option<Export> {
         5 => .Some(.AvRevertMmThreadCharacteristics)
         6 => .Some(.AvSetMmThreadPriority)
         7 => .Some(.AvQuerySystemResponsiveness)
+        8 => .Some(.AvSetMmMaxThreadCharacteristicsW)
+        9 => .Some(.AvSetMmMaxThreadCharacteristicsA)
+        10 => .Some(.AvRtCreateThreadOrderingGroup)
+        11 => .Some(.AvRtCreateThreadOrderingGroupExW)
+        12 => .Some(.AvRtCreateThreadOrderingGroupExA)
+        13 => .Some(.AvRtJoinThreadOrderingGroup)
+        14 => .Some(.AvRtLeaveThreadOrderingGroup)
+        15 => .Some(.AvRtDeleteThreadOrderingGroup)
+        16 => .Some(.AvRtWaitOnThreadOrderingGroup)
         _ => .None
     }
 }
@@ -123,6 +150,15 @@ pub fn Export.name(export: Export) -> str {
         .AvRevertMmThreadCharacteristics => "AvRevertMmThreadCharacteristics"
         .AvSetMmThreadPriority => "AvSetMmThreadPriority"
         .AvQuerySystemResponsiveness => "AvQuerySystemResponsiveness"
+        .AvSetMmMaxThreadCharacteristicsW => "AvSetMmMaxThreadCharacteristicsW"
+        .AvSetMmMaxThreadCharacteristicsA => "AvSetMmMaxThreadCharacteristicsA"
+        .AvRtCreateThreadOrderingGroup => "AvRtCreateThreadOrderingGroup"
+        .AvRtCreateThreadOrderingGroupExW => "AvRtCreateThreadOrderingGroupExW"
+        .AvRtCreateThreadOrderingGroupExA => "AvRtCreateThreadOrderingGroupExA"
+        .AvRtJoinThreadOrderingGroup => "AvRtJoinThreadOrderingGroup"
+        .AvRtLeaveThreadOrderingGroup => "AvRtLeaveThreadOrderingGroup"
+        .AvRtDeleteThreadOrderingGroup => "AvRtDeleteThreadOrderingGroup"
+        .AvRtWaitOnThreadOrderingGroup => "AvRtWaitOnThreadOrderingGroup"
     }
 }
 
@@ -143,6 +179,15 @@ pub fn Export.from_dll_name(dll: str, name: str) -> Option<Export> {
             "AvRevertMmThreadCharacteristics" => .Some(.AvRevertMmThreadCharacteristics)
             "AvSetMmThreadPriority" => .Some(.AvSetMmThreadPriority)
             "AvQuerySystemResponsiveness" => .Some(.AvQuerySystemResponsiveness)
+            "AvSetMmMaxThreadCharacteristicsW" => .Some(.AvSetMmMaxThreadCharacteristicsW)
+            "AvSetMmMaxThreadCharacteristicsA" => .Some(.AvSetMmMaxThreadCharacteristicsA)
+            "AvRtCreateThreadOrderingGroup" => .Some(.AvRtCreateThreadOrderingGroup)
+            "AvRtCreateThreadOrderingGroupExW" => .Some(.AvRtCreateThreadOrderingGroupExW)
+            "AvRtCreateThreadOrderingGroupExA" => .Some(.AvRtCreateThreadOrderingGroupExA)
+            "AvRtJoinThreadOrderingGroup" => .Some(.AvRtJoinThreadOrderingGroup)
+            "AvRtLeaveThreadOrderingGroup" => .Some(.AvRtLeaveThreadOrderingGroup)
+            "AvRtDeleteThreadOrderingGroup" => .Some(.AvRtDeleteThreadOrderingGroup)
+            "AvRtWaitOnThreadOrderingGroup" => .Some(.AvRtWaitOnThreadOrderingGroup)
             _ => .None
         }
     }
@@ -220,6 +265,8 @@ pub fn register_exports_at(
 pub struct AudioState {
     pub enumerator: AudioDeviceEnumerator
     pub avrt: AvrtState
+    pub endpoint_volumes: Vec<AudioEndpointVolume>
+    pub spatial_clients: Vec<SpatialAudioClientState>
     priv client_handles: win32_rt_base.HandleTable<u64>
     priv clients: Vec<AudioClient>
     priv slot_to_handle: Vec<u64>
@@ -233,6 +280,8 @@ pub fn AudioState.new_from_host(headless: bool) -> AudioState needs { CoreAudioS
     AudioState {
         enumerator: AudioDeviceEnumerator.new_from_host()
         avrt: AvrtState.new()
+        endpoint_volumes: Vec.new()
+        spatial_clients: Vec.new()
         client_handles: win32_rt_base.HandleTable.new()
         clients: Vec.new()
         slot_to_handle: Vec.new()
@@ -257,6 +306,8 @@ pub fn AudioState.new_headless_with_rt(
     AudioState {
         enumerator: AudioDeviceEnumerator.new_headless(sample_rate, channels, DEFAULT_DEVICE_NAME)
         avrt: AvrtState.with_realtime(rt_enabled)
+        endpoint_volumes: Vec.new()
+        spatial_clients: Vec.new()
         client_handles: win32_rt_base.HandleTable.new()
         clients: Vec.new()
         slot_to_handle: Vec.new()
@@ -394,6 +445,8 @@ pub fn AudioState.client_get_buffer(
 }
 
 /// Commit `num_frames_written` staged frames from a managed `AudioClient`.
+/// When a render client writes frames and at least one loopback capture client is
+/// running, mirrors the rendered block (or silence) into every running loopback ring.
 pub fn AudioState.client_release_buffer(
     mut state: AudioState,
     handle: u64,
@@ -401,7 +454,195 @@ pub fn AudioState.client_release_buffer(
     flags: u32,
 ) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
     let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
-    state.clients[idx].release_buffer(num_frames_written, flags)
+    let hr = state.clients[idx].release_buffer(num_frames_written, flags)
+    if hr == win32_abi_core.S_OK && num_frames_written > 0u32 && !state.clients[idx].is_capture() {
+        let has_loopback = for j in 0u64..state.clients.len() {
+            if j != idx && state.clients[j].is_loopback() && (state.clients[j].state() is .Running) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_loopback {
+            let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u32
+            if is_silent {
+                let (_, tap_frames) = state.clients[idx].last_rendered_f32()
+                for j in 0u64..state.clients.len() {
+                    if j != idx && state.clients[j].is_loopback() && (state.clients[j].state() is .Running) {
+                        let _ = state.clients[j].push_capture_silence(tap_frames)
+                    }
+                }
+            } else {
+                let mix_ch = state.clients[idx].get_mix_format().channels.to_u64()
+                let tap_frames: u32 = 0u32
+                let tap_copy: Vec<f32> = Vec.new()
+                let (view_buf, tf) = state.clients[idx].last_rendered_f32()
+                tap_frames = tf
+                let total_samples = tf.to_u64() * mix_ch
+                if total_samples > 0u64 && total_samples <= view_buf.len() {
+                    tap_copy = Vec.with_capacity(total_samples)
+                    for k in 0u64..total_samples {
+                        tap_copy.push(view_buf[k])
+                    }
+                }
+                if tap_frames > 0u32 && !tap_copy.is_empty() {
+                    for j in 0u64..state.clients.len() {
+                        if j != idx && state.clients[j].is_loopback() && (state.clients[j].state() is .Running) {
+                            let _ = state.clients[j].push_capture_f32(tap_copy.view_of(), tap_frames)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hr
+}
+
+/// Enable or disable global CoreAudio hotplug property listeners.
+pub fn AudioState.enable_hotplug(_state: AudioState, enabled: bool) needs { CoreAudioSys } fails { CaError } {
+    set_hotplug_enabled(enabled)?
+}
+
+/// Apply one `AudioEvent` to `state` (refreshing the enumerator on topology/default
+/// changes and invalidating matching `AudioClient`s on `DeviceDied`; default-device
+/// switches intentionally do NOT invalidate running streams).
+pub fn AudioState.apply_event(mut state: AudioState, ev: AudioEvent) needs { CoreAudioSys } {
+    match ev.kind {
+        .DevicesChanged | .DefaultOutputChanged | .DefaultInputChanged => {
+            if !state.headless {
+                state.enumerator.refresh()
+            }
+        }
+        .DeviceDied => {
+            for i in 0u64..state.clients.len() {
+                let match_stream = ev.stream_handle != 0u64 && state.clients[i].stream_handle() == ev.stream_handle
+                let match_dev = ev.stream_handle == 0u64 && ev.device_id != 0u32 && state.clients[i].coreaudio_device_id() == ev.device_id
+                if match_stream || match_dev {
+                    state.clients[i].invalidate()
+                }
+            }
+        }
+        .Overload => {}
+    }
+}
+
+/// Drain all pending hotplug and per-stream notification events from the lock-free
+/// C11 ring, updating `state` and returning the events for `IMMNotificationClient` delivery.
+pub fn AudioState.poll_events(mut state: AudioState) -> Vec<AudioEvent> needs { CoreAudioSys } {
+    let out: Vec<AudioEvent> = Vec.new()
+    if state.destroyed {
+        return out
+    }
+    let need_refresh = false
+    loop {
+        let .Some(ev) = poll_audio_event() else { break }
+        match ev.kind {
+            .DevicesChanged | .DefaultOutputChanged | .DefaultInputChanged => {
+                need_refresh = true
+            }
+            .DeviceDied => {
+                state.apply_event(ev)
+            }
+            .Overload => {}
+        }
+        out.push(ev)
+    }
+    if need_refresh && !state.headless {
+        state.enumerator.refresh()
+    }
+    out
+}
+
+/// `IAudioCaptureClient::GetNextPacketSize` on a managed `AudioClient`.
+pub fn AudioState.client_capture_next_packet_size(
+    state: AudioState,
+    handle: u64,
+) -> u32 fails { win32_abi_core.HResult } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { fail hr_err(win32_abi_core.E_HANDLE) }
+    state.clients[idx].capture_next_packet_size()?
+}
+
+/// `IAudioCaptureClient::GetBuffer` on a managed `AudioClient`.
+pub fn AudioState.client_capture_get_buffer(
+    mut state: AudioState,
+    handle: u64,
+) -> CapturePacket needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { fail hr_err(win32_abi_core.E_HANDLE) }
+    state.clients[idx].capture_get_buffer()?
+}
+
+/// `IAudioCaptureClient::ReleaseBuffer` on a managed `AudioClient`.
+pub fn AudioState.client_capture_release_buffer(
+    mut state: AudioState,
+    handle: u64,
+    num_frames_read: u32,
+) -> i32 {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].capture_release_buffer(num_frames_read)
+}
+
+/// Push interleaved `f32` capture frames directly into a managed capture/loopback client.
+pub fn AudioState.client_push_capture_f32(
+    mut state: AudioState,
+    handle: u64,
+    src: [f32],
+    frames: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return 0u32 }
+    state.clients[idx].push_capture_f32(src, frames)
+}
+
+/// `IChannelAudioVolume::SetChannelVolume` on a managed `AudioClient`.
+pub fn AudioState.client_set_channel_volume(
+    mut state: AudioState,
+    handle: u64,
+    channel: u32,
+    level: f32,
+    event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    ChannelAudioVolume.set_channel_volume(mut state.clients[idx], channel, level, event_context)
+}
+
+/// `IChannelAudioVolume::GetChannelVolume` on a managed `AudioClient`.
+pub fn AudioState.client_get_channel_volume(
+    state: AudioState,
+    handle: u64,
+    channel: u32,
+) -> f32 fails { win32_abi_core.HResult } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { fail hr_err(win32_abi_core.E_HANDLE) }
+    ChannelAudioVolume.get_channel_volume(state.clients[idx], channel)?
+}
+
+/// `IChannelAudioVolume::SetAllVolumes` on a managed `AudioClient`.
+pub fn AudioState.client_set_all_channel_volumes(
+    mut state: AudioState,
+    handle: u64,
+    volumes: [f32],
+    event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    ChannelAudioVolume.set_all_volumes(mut state.clients[idx], volumes, event_context)
+}
+
+/// Return the index of the `AudioEndpointVolume` entry for `device.id` in
+/// `state.endpoint_volumes`, creating it if absent.
+pub fn AudioState.ensure_endpoint_volume(mut state: AudioState, device: AudioDevice) -> u64 {
+    for i in 0u64..state.endpoint_volumes.len() {
+        if std.text.eq_ignore_ascii_case(state.endpoint_volumes[i].endpoint_id, device.id) {
+            return i
+        }
+    }
+    let idx = state.endpoint_volumes.len()
+    state.endpoint_volumes.push(AudioEndpointVolume.new(device.id, device.channels))
+    idx
+}
+
+/// Allocate a new `SpatialAudioClientState` in `state.spatial_clients` and return its index.
+pub fn AudioState.create_spatial_client(mut state: AudioState, sample_rate: u32) -> u64 {
+    let idx = state.spatial_clients.len()
+    state.spatial_clients.push(SpatialAudioClientState.new(sample_rate))
+    idx
 }
 
 /// Set master volume (`0.0..=1.0`) on a managed `AudioClient`.
@@ -625,6 +866,36 @@ pub fn dispatch_export(
         .AvRevertMmThreadCharacteristics => hr_to_ret(state.avrt.revert_thread_characteristics(arg_u64(args, 0)))
         .AvSetMmThreadPriority => hr_to_ret(state.avrt.set_thread_priority(arg_u64(args, 0), low_i32(arg_u64(args, 1))))
         .AvQuerySystemResponsiveness => hr_to_ret(state.avrt.query_system_responsiveness(arg_u64(args, 0), arg_u64(args, 1)))
+        .AvSetMmMaxThreadCharacteristicsW => state.avrt.set_max_thread_characteristics_w(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2))
+        .AvSetMmMaxThreadCharacteristicsA => state.avrt.set_max_thread_characteristics_a(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2))
+        .AvRtCreateThreadOrderingGroup => hr_to_ret(state.avrt.create_thread_ordering_group(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u64(args, 3),
+        ))
+        .AvRtCreateThreadOrderingGroupExW => hr_to_ret(state.avrt.create_thread_ordering_group_ex_w(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u64(args, 3),
+            arg_u64(args, 4),
+        ))
+        .AvRtCreateThreadOrderingGroupExA => hr_to_ret(state.avrt.create_thread_ordering_group_ex_a(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u64(args, 3),
+            arg_u64(args, 4),
+        ))
+        .AvRtJoinThreadOrderingGroup => hr_to_ret(state.avrt.join_thread_ordering_group(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            low_i32(arg_u64(args, 2)) != 0,
+        ))
+        .AvRtLeaveThreadOrderingGroup => hr_to_ret(state.avrt.leave_thread_ordering_group(arg_u64(args, 0)))
+        .AvRtDeleteThreadOrderingGroup => hr_to_ret(state.avrt.delete_thread_ordering_group(arg_u64(args, 0)))
+        .AvRtWaitOnThreadOrderingGroup => hr_to_ret(state.avrt.wait_on_thread_ordering_group(arg_u64(args, 0)))
     }
 }
 
