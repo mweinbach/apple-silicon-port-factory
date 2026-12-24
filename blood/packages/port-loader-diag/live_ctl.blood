@@ -1,10 +1,17 @@
-/// Live-control protocol parser, validator, and hardened `PORT_CONTROL_DIR` poller.
+/// Live-control protocol parser, validator, stateful input/hold driver, and
+/// hardened `PORT_CONTROL_DIR` poller.
+///
+/// Compatible with both the original `port_loader_diag` command verbs /
+/// `response.json` responses and Rust `crates/port-loader/src/live_ctl.rs` /
+/// `tools/debug/live_probe.py` (`cmd.txt` -> `status.json`).
 ///
 /// Reads pending command files (`cmd.txt` or `*.cmd`) strictly inside a validated
-/// non-symlink directory via `std.sys.Fs.read_regular_bounded_nofollow` (64 KiB cap),
-/// rejecting `..`, `/`, `\`, NUL/control bytes, symlinks, and non-regular files.
-/// Writes JSON responses atomically via `std.sys.Fs.write_atomic` and removes
-/// consumed command files after reading and parsing.
+/// non-symlink directory via `lstat` + atomic rename-claim + bounded no-follow
+/// reads (64 KiB cap), rejecting `..`, `/`, `\`, NUL/control bytes, symlinks,
+/// and non-regular files. Valid files are unlinked after claiming so commands
+/// never execute twice and newly written replacements are never lost; rejected
+/// files are left untouched on disk. Writes `response.json` and `status.json`
+/// atomically via `std.sys.Fs.write_atomic`.
 namespace port_loader_diag
 
 /// Environment variable naming the live-control directory.
@@ -25,10 +32,273 @@ pub const DEFAULT_COMMAND_FILE: str = "cmd.txt"
 /// Default response JSON filename.
 pub const DEFAULT_RESPONSE_FILE: str = "response.json"
 
+/// Default status JSON filename read by `tools/debug/live_probe.py`.
+pub const DEFAULT_STATUS_FILE: str = "status.json"
+
 /// Maximum accepted Win32 virtual-key code (`KEYBDINPUT.wVk` is 16-bit).
 pub const MAX_VIRTUAL_KEY: u32 = 0xFFFFu32
 
+/// Default `wait_captures` / `flush_captures` / `drain_captures` timeout in milliseconds.
+pub const DEFAULT_WAIT_CAPTURES_TIMEOUT_MS: u64 = 5_000
+
+/// Maximum `wait_captures` timeout in milliseconds (matching Rust `live_ctl.rs`).
+pub const MAX_WAIT_CAPTURES_TIMEOUT_MS: u64 = 60_000
+
+/// Default frame hold duration for `key <name>` without an explicit duration.
+pub const DEFAULT_KEY_HOLD_FRAMES: u32 = 8u32
+
+/// Default frame hold duration for `click [button]` without an explicit duration.
+pub const DEFAULT_CLICK_HOLD_FRAMES: u32 = 6u32
+
+/// Default frame hold duration for `pad ...` without an explicit duration.
+pub const DEFAULT_PAD_HOLD_FRAMES: u32 = 15u32
+
+/// Default virtual cursor X coordinate (matching Rust `live_ctl.rs`).
+pub const DEFAULT_CURSOR_X: i32 = 640i32
+
+/// Default virtual cursor Y coordinate (matching Rust `live_ctl.rs`).
+pub const DEFAULT_CURSOR_Y: i32 = 360i32
+
+/// Maximum unique retry suffixes when claiming a command file via `rename`.
+priv const MAX_CLAIM_ATTEMPTS: u64 = 64
+
+/// Standard XInput gamepad button bitmasks (`XINPUT_GAMEPAD_*`).
+pub const PAD_BTN_DPAD_UP: u16 = 0x0001u16
+pub const PAD_BTN_DPAD_DOWN: u16 = 0x0002u16
+pub const PAD_BTN_DPAD_LEFT: u16 = 0x0004u16
+pub const PAD_BTN_DPAD_RIGHT: u16 = 0x0008u16
+pub const PAD_BTN_START: u16 = 0x0010u16
+pub const PAD_BTN_BACK: u16 = 0x0020u16
+pub const PAD_BTN_LEFT_THUMB: u16 = 0x0040u16
+pub const PAD_BTN_RIGHT_THUMB: u16 = 0x0080u16
+pub const PAD_BTN_LEFT_SHOULDER: u16 = 0x0100u16
+pub const PAD_BTN_RIGHT_SHOULDER: u16 = 0x0200u16
+pub const PAD_BTN_A: u16 = 0x1000u16
+pub const PAD_BTN_B: u16 = 0x2000u16
+pub const PAD_BTN_X: u16 = 0x4000u16
+pub const PAD_BTN_Y: u16 = 0x8000u16
+
+/// Mouse button targeted by `click`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ControlMouseButton {
+    Left
+    Right
+    Middle
+}
+
+/// Canonical lowercase label for `btn`.
+pub fn ControlMouseButton.as_str(btn: ControlMouseButton) -> str {
+    match btn {
+        .Left => "left"
+        .Right => "right"
+        .Middle => "middle"
+    }
+}
+
+/// Numeric button id (`0 = left`, `1 = right`, `2 = middle`, matching Rust `live_ctl.rs`).
+pub fn ControlMouseButton.id(btn: ControlMouseButton) -> u8 {
+    match btn {
+        .Left => 0u8
+        .Right => 1u8
+        .Middle => 2u8
+    }
+}
+
+/// Resolved macOS keycode, Win32 virtual-key code, and optional UTF-16 character
+/// (`0` when the key emits no character).
+@derive(Copy, Eq, Hash, Show)
+pub struct LiveKeySpec {
+    pub mac_code: u16
+    pub vk: u16
+    pub ch: u16
+}
+
+priv fn key_spec_ascii(mac_code: u16, vk: u16, ch: u8) -> Option<LiveKeySpec> {
+    .Some(LiveKeySpec { mac_code, vk, ch: ch.to_u16() })
+}
+
+/// Map a key name (ASCII case-insensitive, matching Rust `live_ctl.rs` and
+/// `present.rs`) to its macOS `kVK_*` keycode, Win32 `VK_*`, and UTF-16 char.
+pub fn lookup_live_key(name: str) -> Option<LiveKeySpec> {
+    let lower = ascii_lower(trim_ascii(name))
+    match lower {
+        "a" => key_spec_ascii(0x00u16, 0x41u16, 'a')
+        "s" => key_spec_ascii(0x01u16, 0x53u16, 's')
+        "d" => key_spec_ascii(0x02u16, 0x44u16, 'd')
+        "f" => key_spec_ascii(0x03u16, 0x46u16, 'f')
+        "h" => key_spec_ascii(0x04u16, 0x48u16, 'h')
+        "g" => key_spec_ascii(0x05u16, 0x47u16, 'g')
+        "z" => key_spec_ascii(0x06u16, 0x5Au16, 'z')
+        "x" => key_spec_ascii(0x07u16, 0x58u16, 'x')
+        "c" => key_spec_ascii(0x08u16, 0x43u16, 'c')
+        "v" => key_spec_ascii(0x09u16, 0x56u16, 'v')
+        "b" => key_spec_ascii(0x0Bu16, 0x42u16, 'b')
+        "q" => key_spec_ascii(0x0Cu16, 0x51u16, 'q')
+        "w" => key_spec_ascii(0x0Du16, 0x57u16, 'w')
+        "e" => key_spec_ascii(0x0Eu16, 0x45u16, 'e')
+        "r" => key_spec_ascii(0x0Fu16, 0x52u16, 'r')
+        "y" => key_spec_ascii(0x10u16, 0x59u16, 'y')
+        "t" => key_spec_ascii(0x11u16, 0x54u16, 't')
+        "1" => key_spec_ascii(0x12u16, 0x31u16, '1')
+        "2" => key_spec_ascii(0x13u16, 0x32u16, '2')
+        "3" => key_spec_ascii(0x14u16, 0x33u16, '3')
+        "4" => key_spec_ascii(0x15u16, 0x34u16, '4')
+        "6" => key_spec_ascii(0x16u16, 0x36u16, '6')
+        "5" => key_spec_ascii(0x17u16, 0x35u16, '5')
+        "9" => key_spec_ascii(0x19u16, 0x39u16, '9')
+        "7" => key_spec_ascii(0x1Au16, 0x37u16, '7')
+        "8" => key_spec_ascii(0x1Cu16, 0x38u16, '8')
+        "0" => key_spec_ascii(0x1Du16, 0x30u16, '0')
+        "o" => key_spec_ascii(0x1Fu16, 0x4Fu16, 'o')
+        "u" => key_spec_ascii(0x20u16, 0x55u16, 'u')
+        "i" => key_spec_ascii(0x22u16, 0x49u16, 'i')
+        "p" => key_spec_ascii(0x23u16, 0x50u16, 'p')
+        "enter" | "return" => key_spec_ascii(0x24u16, 0x0Du16, 0x0Du8)
+        "l" => key_spec_ascii(0x25u16, 0x4Cu16, 'l')
+        "j" => key_spec_ascii(0x26u16, 0x4Au16, 'j')
+        "k" => key_spec_ascii(0x28u16, 0x4Bu16, 'k')
+        "n" => key_spec_ascii(0x2Du16, 0x4Eu16, 'n')
+        "m" => key_spec_ascii(0x2Eu16, 0x4Du16, 'm')
+        "tab" => key_spec_ascii(0x30u16, 0x09u16, 0x09u8)
+        "space" => key_spec_ascii(0x31u16, 0x20u16, 0x20u8)
+        "backspace" | "back" => key_spec_ascii(0x33u16, 0x08u16, 0x08u8)
+        "esc" | "escape" => key_spec_ascii(0x35u16, 0x1Bu16, 0x1Bu8)
+        "shift" | "lshift" => key_spec_ascii(0x38u16, 0xA0u16, 0u8)
+        "rshift" => key_spec_ascii(0x3Cu16, 0xA1u16, 0u8)
+        "alt" | "lalt" => key_spec_ascii(0x3Au16, 0xA4u16, 0u8)
+        "ralt" => key_spec_ascii(0x3Du16, 0xA5u16, 0u8)
+        "ctrl" | "lctrl" => key_spec_ascii(0x3Bu16, 0xA2u16, 0u8)
+        "rctrl" => key_spec_ascii(0x3Eu16, 0xA3u16, 0u8)
+        "f1" => key_spec_ascii(0x7Au16, 0x70u16, 0u8)
+        "f2" => key_spec_ascii(0x78u16, 0x71u16, 0u8)
+        "f3" => key_spec_ascii(0x63u16, 0x72u16, 0u8)
+        "f4" => key_spec_ascii(0x76u16, 0x73u16, 0u8)
+        "f5" => key_spec_ascii(0x60u16, 0x74u16, 0u8)
+        "f6" => key_spec_ascii(0x61u16, 0x75u16, 0u8)
+        "f7" => key_spec_ascii(0x62u16, 0x76u16, 0u8)
+        "f8" => key_spec_ascii(0x64u16, 0x77u16, 0u8)
+        "f9" => key_spec_ascii(0x65u16, 0x78u16, 0u8)
+        "f10" => key_spec_ascii(0x6Du16, 0x79u16, 0u8)
+        "f11" => key_spec_ascii(0x67u16, 0x7Au16, 0u8)
+        "f12" => key_spec_ascii(0x6Fu16, 0x7Bu16, 0u8)
+        "insert" | "ins" => key_spec_ascii(0x72u16, 0x2Du16, 0u8)
+        "home" => key_spec_ascii(0x73u16, 0x24u16, 0u8)
+        "pageup" | "pgup" => key_spec_ascii(0x74u16, 0x21u16, 0u8)
+        "delete" | "del" => key_spec_ascii(0x75u16, 0x2Eu16, 0u8)
+        "end" => key_spec_ascii(0x77u16, 0x23u16, 0u8)
+        "pagedown" | "pgdn" => key_spec_ascii(0x79u16, 0x22u16, 0u8)
+        "left" => key_spec_ascii(0x7Bu16, 0x25u16, 0u8)
+        "right" => key_spec_ascii(0x7Cu16, 0x27u16, 0u8)
+        "down" => key_spec_ascii(0x7Du16, 0x28u16, 0u8)
+        "up" => key_spec_ascii(0x7Eu16, 0x26u16, 0u8)
+        _ => .None
+    }
+}
+
+/// Reverse-map common Win32 `VK_*` codes to macOS `kVK_*` keycodes when known.
+priv fn mac_code_for_vk(vk: u32) -> Option<u16> {
+    match vk {
+        0x41u32 => .Some(0x00u16)
+        0x53u32 => .Some(0x01u16)
+        0x44u32 => .Some(0x02u16)
+        0x46u32 => .Some(0x03u16)
+        0x48u32 => .Some(0x04u16)
+        0x47u32 => .Some(0x05u16)
+        0x5Au32 => .Some(0x06u16)
+        0x58u32 => .Some(0x07u16)
+        0x43u32 => .Some(0x08u16)
+        0x56u32 => .Some(0x09u16)
+        0x42u32 => .Some(0x0Bu16)
+        0x51u32 => .Some(0x0Cu16)
+        0x57u32 => .Some(0x0Du16)
+        0x45u32 => .Some(0x0Eu16)
+        0x52u32 => .Some(0x0Fu16)
+        0x59u32 => .Some(0x10u16)
+        0x54u32 => .Some(0x11u16)
+        0x31u32 => .Some(0x12u16)
+        0x32u32 => .Some(0x13u16)
+        0x33u32 => .Some(0x14u16)
+        0x34u32 => .Some(0x15u16)
+        0x36u32 => .Some(0x16u16)
+        0x35u32 => .Some(0x17u16)
+        0x39u32 => .Some(0x19u16)
+        0x37u32 => .Some(0x1Au16)
+        0x38u32 => .Some(0x1Cu16)
+        0x30u32 => .Some(0x1Du16)
+        0x4Fu32 => .Some(0x1Fu16)
+        0x55u32 => .Some(0x20u16)
+        0x49u32 => .Some(0x22u16)
+        0x50u32 => .Some(0x23u16)
+        0x0Du32 => .Some(0x24u16)
+        0x4Cu32 => .Some(0x25u16)
+        0x4Au32 => .Some(0x26u16)
+        0x4Bu32 => .Some(0x28u16)
+        0x4Eu32 => .Some(0x2Du16)
+        0x4Du32 => .Some(0x2Eu16)
+        0x09u32 => .Some(0x30u16)
+        0x20u32 => .Some(0x31u16)
+        0x08u32 => .Some(0x33u16)
+        0x1Bu32 => .Some(0x35u16)
+        0x10u32 | 0xA0u32 => .Some(0x38u16)
+        0xA1u32 => .Some(0x3Cu16)
+        0x12u32 | 0xA4u32 => .Some(0x3Au16)
+        0xA5u32 => .Some(0x3Du16)
+        0x11u32 | 0xA2u32 => .Some(0x3Bu16)
+        0xA3u32 => .Some(0x3Eu16)
+        0x25u32 => .Some(0x7Bu16)
+        0x27u32 => .Some(0x7Cu16)
+        0x28u32 => .Some(0x7Du16)
+        0x26u32 => .Some(0x7Eu16)
+        _ => .None
+    }
+}
+
+priv fn pad_button_bit(tok: str) -> Option<u16> {
+    match ascii_lower(trim_ascii(tok)) {
+        "a" => .Some(PAD_BTN_A)
+        "b" => .Some(PAD_BTN_B)
+        "x" => .Some(PAD_BTN_X)
+        "y" => .Some(PAD_BTN_Y)
+        "lb" | "l1" => .Some(PAD_BTN_LEFT_SHOULDER)
+        "rb" | "r1" => .Some(PAD_BTN_RIGHT_SHOULDER)
+        "start" => .Some(PAD_BTN_START)
+        "back" | "select" | "view" => .Some(PAD_BTN_BACK)
+        "ls" | "l3" | "lthumb" => .Some(PAD_BTN_LEFT_THUMB)
+        "rs" | "r3" | "rthumb" => .Some(PAD_BTN_RIGHT_THUMB)
+        "up" | "dup" => .Some(PAD_BTN_DPAD_UP)
+        "down" | "ddown" => .Some(PAD_BTN_DPAD_DOWN)
+        "left" | "dleft" => .Some(PAD_BTN_DPAD_LEFT)
+        "right" | "dright" => .Some(PAD_BTN_DPAD_RIGHT)
+        _ => .None
+    }
+}
+
+/// Parse a `,`, `+`, or `|` delimited XInput button list (matching Rust `live_ctl.rs`).
+/// Unrecognized tokens are ignored when parsing the full 8-argument `pad` line.
+pub fn parse_pad_buttons(spec: str) -> u16 {
+    let mask: u16 = 0u16
+    let parts = split_any_ascii(spec, b",+|")
+    for i in 0u64..parts.len() {
+        let tok = ascii_lower(trim_ascii(parts[i]))
+        if tok.is_empty() || tok == "none" || tok == "0" {
+            continue
+        }
+        if pad_button_bit(tok) is .Some(bit) {
+            mask |= bit
+        }
+    }
+    mask
+}
+
 /// Parsed live-control command.
+///
+/// Preserves all existing `port_loader_diag` variants alongside the Rust
+/// `live_ctl.rs` / `tools/debug/live_probe.py` verbs (`shot <path>`,
+/// `wait_captures`, `key <name|vk> [down|up|frames|ms]`, `mouse`, `moveto`,
+/// `click`, `wheel`, `pad`, `release`, `gpunan`, `nantrace`).
+///
+/// Relative mouse deltas store normalized IEEE-754 bit patterns (`-0.0` folded
+/// to `+0.0`) so `ControlCommand` remains `@derive(Eq, Hash, Show)`.
 @derive(Eq, Hash, Show)
 pub enum ControlCommand {
     Status
@@ -44,6 +314,33 @@ pub enum ControlCommand {
     Screenshot
     Quit
     Unknown(str)
+    ScreenshotTo { path: str }
+    WaitCaptures { timeout_ms: u64 }
+    KeyHold { key: str, mac_code: Option<u16>, vk: u32, ch: u16, frames: u32, duration_ms: u32 }
+    MouseMove { dx_bits: u64, dy_bits: u64, frames: u32 }
+    MouseMoveTo { x: i32, y: i32 }
+    Click { button: ControlMouseButton, frames: u32 }
+    Wheel { delta: i32, frames: u32 }
+    PadState { lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8, buttons: u16, frames: u32 }
+    PadField { field: str, value: str, frames: u32 }
+    Release
+    GpuNanScan
+    NanTrace { action: str, arg1: str, arg2: str }
+}
+
+/// Encode a finite `f64` into normalized IEEE-754 bits (`-0.0` -> `+0.0`, non-finite -> `0.0`).
+pub fn encode_delta_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) || v == 0.0 {
+        0u64
+    } else {
+        std.f64.to_bits(v)
+    }
+}
+
+/// Decode normalized IEEE-754 bits back to a finite `f64`.
+pub fn decode_delta_bits(bits: u64) -> f64 {
+    let v = std.f64.from_bits(bits)
+    if !std.f64.is_finite(v) || v == 0.0 { 0.0 } else { v }
 }
 
 /// Canonical lowercase verb label for `cmd`.
@@ -62,6 +359,18 @@ pub fn ControlCommand.verb(cmd: ControlCommand) -> str {
         .Screenshot => "screenshot"
         .Quit => "quit"
         .Unknown(_) => "unknown"
+        .ScreenshotTo { .. } => "shot"
+        .WaitCaptures { .. } => "wait_captures"
+        .KeyHold { .. } => "key"
+        .MouseMove { .. } => "mouse"
+        .MouseMoveTo { .. } => "moveto"
+        .Click { .. } => "click"
+        .Wheel { .. } => "wheel"
+        .PadState { .. } => "pad"
+        .PadField { .. } => "pad"
+        .Release => "release"
+        .GpuNanScan => "gpunan"
+        .NanTrace { .. } => "nantrace"
     }
 }
 
@@ -91,6 +400,68 @@ pub fn validate_command(cmd: ControlCommand) fails { DiagError } {
                 fail .InvalidInput { message: "virtual-key code $vk exceeds $MAX_VIRTUAL_KEY" }
             }
         }
+        .ScreenshotTo { path } => {
+            validate_file_path(path)?
+        }
+        .WaitCaptures { timeout_ms } => {
+            if timeout_ms == 0 || timeout_ms > MAX_WAIT_CAPTURES_TIMEOUT_MS {
+                fail .InvalidInput {
+                    message: "wait_captures timeout_ms must be in 1..=$MAX_WAIT_CAPTURES_TIMEOUT_MS"
+                }
+            }
+        }
+        .KeyHold { key, vk, frames, .. } => {
+            if key.is_empty() || has_control_or_nul(key) {
+                fail .InvalidInput { message: "key name must be non-empty and free of control bytes" }
+            }
+            if vk > MAX_VIRTUAL_KEY {
+                fail .InvalidInput { message: "virtual-key code $vk exceeds $MAX_VIRTUAL_KEY" }
+            }
+            if frames == 0u32 {
+                fail .InvalidInput { message: "key hold requires frames >= 1" }
+            }
+        }
+        .MouseMove { dx_bits, dy_bits, frames } => {
+            if !std.f64.is_finite(std.f64.from_bits(dx_bits))
+                || !std.f64.is_finite(std.f64.from_bits(dy_bits))
+            {
+                fail .InvalidInput { message: "mouse delta must be finite" }
+            }
+            if frames == 0u32 {
+                fail .InvalidInput { message: "mouse requires frames >= 1" }
+            }
+        }
+        .Click { frames, .. } => {
+            if frames == 0u32 {
+                fail .InvalidInput { message: "click requires frames >= 1" }
+            }
+        }
+        .Wheel { frames, .. } => {
+            if frames == 0u32 {
+                fail .InvalidInput { message: "wheel requires frames >= 1" }
+            }
+        }
+        .PadState { frames, .. } => {
+            if frames == 0u32 {
+                fail .InvalidInput { message: "pad requires frames >= 1" }
+            }
+        }
+        .PadField { field, value, frames } => {
+            if field.is_empty() || has_control_or_nul(field) {
+                fail .InvalidInput { message: "pad field must be non-empty" }
+            }
+            if has_control_or_nul(value) {
+                fail .InvalidInput { message: "pad value contains control byte or NUL" }
+            }
+            if frames == 0u32 {
+                fail .InvalidInput { message: "pad requires frames >= 1" }
+            }
+        }
+        .NanTrace { action, arg1, arg2 } => {
+            if action.is_empty() || has_control_or_nul(action) || has_control_or_nul(arg1) || has_control_or_nul(arg2) {
+                fail .InvalidInput { message: "nantrace arguments contain invalid control byte or NUL" }
+            }
+        }
         .Unknown(raw) => {
             if has_control_or_nul(raw) {
                 fail .InvalidInput { message: "unknown command contains control byte or NUL" }
@@ -114,6 +485,61 @@ pub fn ControlCommand.write_json(cmd: ControlCommand, mut w: std.json.Writer) {
         .InjectKey { vk, down } => {
             w.field_u64("vk", vk.to_u64())
             w.field_bool("down", down)
+        }
+        .ScreenshotTo { path } => w.field_str("path", path)
+        .WaitCaptures { timeout_ms } => w.field_u64("timeout_ms", timeout_ms)
+        .KeyHold { key, mac_code, vk, frames, duration_ms, .. } => {
+            w.field_str("key", key)
+            w.field_u64("vk", vk.to_u64())
+            match mac_code {
+                .Some(mc) => w.field_u64("mac_code", mc.to_u64())
+                .None => w.field_null("mac_code")
+            }
+            w.field_u64("frames", frames.to_u64())
+            if duration_ms > 0u32 {
+                w.field_u64("duration_ms", duration_ms.to_u64())
+            }
+        }
+        .MouseMove { dx_bits, dy_bits, frames } => {
+            write_field_f64_clean(mut w, "dx", decode_delta_bits(dx_bits))
+            write_field_f64_clean(mut w, "dy", decode_delta_bits(dy_bits))
+            w.field_u64("frames", frames.to_u64())
+        }
+        .MouseMoveTo { x, y } => {
+            w.field_i64("x", x.to_i64())
+            w.field_i64("y", y.to_i64())
+        }
+        .Click { button, frames } => {
+            w.field_str("button", button.as_str())
+            w.field_u64("frames", frames.to_u64())
+        }
+        .Wheel { delta, frames } => {
+            w.field_i64("delta", delta.to_i64())
+            w.field_u64("frames", frames.to_u64())
+        }
+        .PadState { lx, ly, rx, ry, lt, rt, buttons, frames } => {
+            w.field_i64("lx", lx.to_i64())
+            w.field_i64("ly", ly.to_i64())
+            w.field_i64("rx", rx.to_i64())
+            w.field_i64("ry", ry.to_i64())
+            w.field_u64("lt", lt.to_u64())
+            w.field_u64("rt", rt.to_u64())
+            w.field_u64("buttons", buttons.to_u64())
+            w.field_u64("frames", frames.to_u64())
+        }
+        .PadField { field, value, frames } => {
+            w.field_str("field", field)
+            w.field_str("value", value)
+            w.field_u64("frames", frames.to_u64())
+        }
+        .NanTrace { action, arg1, arg2 } => {
+            w.field_str("action", action)
+            if !arg1.is_empty() {
+                w.field_str("arg1", arg1)
+            }
+            if !arg2.is_empty() {
+                w.field_str("arg2", arg2)
+            }
         }
         .Unknown(raw) => w.field_str("raw", raw)
         _ => {}
@@ -160,76 +586,57 @@ priv fn is_valid_knob_name(name: str) -> bool {
 }
 
 priv fn parse_strict_pos_u32(tok: str, label: str) -> u32 fails { DiagError } {
-    let raw: [u8] = tok
-    if raw.is_empty() {
-        fail .InvalidInput { message: "missing $label" }
-    }
-    for i in 0u64..raw.len() {
-        if !std.text.is_ascii_digit(raw[i]) {
-            fail .InvalidInput { message: "invalid $label '$tok'" }
-        }
-    }
-    let val = try {
-        std.num.parse_u32(tok)?
-    } catch {
-        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
-        std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
-    }
+    let val = parse_strict_u32(tok, label)?
     if val == 0u32 {
         fail .InvalidInput { message: "$label must be >= 1" }
     }
     val
 }
 
+priv fn parse_frames_min1(tok: str, label: str) -> u32 fails { DiagError } {
+    let val = parse_strict_u32(tok, label)?
+    if val == 0u32 { 1u32 } else { val }
+}
+
 priv fn parse_vk_u32(tok: str) -> u32 fails { DiagError } {
-    let raw: [u8] = tok
-    if raw.is_empty() {
-        fail .InvalidInput { message: "missing virtual-key code" }
-    }
-    let parsed: u64 = if raw.len() >= 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
-        if raw.len() == 2 {
-            fail .InvalidInput { message: "empty hex virtual-key code '$tok'" }
-        }
-        let hex_str = safe_bytes_to_str(raw, 2, raw.len()) ?? ""
-        for i in 2u64..raw.len() {
-            if !std.text.is_ascii_hexdigit(raw[i]) {
-                fail .InvalidInput { message: "invalid hex virtual-key code '$tok'" }
-            }
-        }
-        try {
-            std.num.parse_u64_radix(hex_str, 16u8)?
-        } catch {
-            std.Malformed { .. } => fail .InvalidInput { message: "invalid hex virtual-key code '$tok'" }
-            std.Overflow { .. } => fail .InvalidInput { message: "virtual-key code overflow '$tok'" }
-        }
-    } else {
-        for i in 0u64..raw.len() {
-            if !std.text.is_ascii_digit(raw[i]) {
-                fail .InvalidInput { message: "invalid virtual-key code '$tok'" }
-            }
-        }
-        try {
-            std.num.parse_u64(tok)?
-        } catch {
-            std.Malformed { .. } => fail .InvalidInput { message: "invalid virtual-key code '$tok'" }
-            std.Overflow { .. } => fail .InvalidInput { message: "virtual-key code overflow '$tok'" }
-        }
-    }
+    let parsed = parse_u64_hex_or_dec(tok, "virtual-key code")?
     if parsed > MAX_VIRTUAL_KEY.to_u64() {
         fail .InvalidInput { message: "virtual-key code '$tok' exceeds $MAX_VIRTUAL_KEY" }
     }
     parsed.to_u32()
 }
 
-priv fn parse_key_down(tok: str) -> bool fails { DiagError } {
+priv fn parse_key_down_word(tok: str) -> Option<bool> {
     let lower = ascii_lower(tok)
-    if lower == "down" || lower == "true" || lower == "1" || lower == "press" {
+    if lower == "down" || lower == "true" || lower == "press" {
+        return .Some(true)
+    }
+    if lower == "up" || lower == "false" || lower == "release" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn parse_key_down(tok: str) -> bool fails { DiagError } {
+    if parse_key_down_word(tok) is .Some(b) {
+        return b
+    }
+    if tok == "1" {
         return true
     }
-    if lower == "up" || lower == "false" || lower == "0" || lower == "release" {
+    if tok == "0" {
         return false
     }
     fail .InvalidInput { message: "invalid key state '$tok' (expected down/up/true/false/1/0)" }
+}
+
+priv fn parse_mouse_button(tok: str) -> ControlMouseButton fails { DiagError } {
+    match ascii_lower(tok) {
+        "left" | "l" => .Left
+        "right" | "r" => .Right
+        "middle" | "m" => .Middle
+        _ => fail .InvalidInput { message: "invalid mouse button '$tok' (expected left|right|middle)" }
+    }
 }
 
 priv fn require_no_args(parts: [str], verb: str) fails { DiagError } {
@@ -242,7 +649,6 @@ priv fn parse_toggle_knob(trimmed: str, parts: [str]) -> ControlCommand fails { 
     if parts.len() < 2 {
         fail .InvalidInput { message: "toggle_knob requires <name> <value> or <name>=<value>" }
     }
-    // Extract the remainder immediately after the verb token to preserve inner spaces in `value`.
     let raw: [u8] = trimmed
     let n = raw.len()
     let pos: u64 = 0
@@ -277,6 +683,153 @@ priv fn parse_toggle_knob(trimmed: str, parts: [str]) -> ControlCommand fails { 
     let cmd: ControlCommand = .ToggleKnob { name, value }
     validate_command(cmd)?
     cmd
+}
+
+priv fn parse_key_command(parts: [str]) -> ControlCommand fails { DiagError } {
+    if parts.len() < 2 || parts.len() > 3 {
+        fail .InvalidInput { message: "key requires <name|vk> [down|up|frames|<n>ms]" }
+    }
+    let tok = parts[1]
+    let (key_label, mac_code, vk, ch): (str, Option<u16>, u32, u16) =
+        if lookup_live_key(tok) is .Some(spec) {
+            (ascii_lower(tok), .Some(spec.mac_code), spec.vk.to_u32(), spec.ch)
+        } else {
+            let parsed_vk = parse_vk_u32(tok)?
+            (tok.clone(), mac_code_for_vk(parsed_vk), parsed_vk, 0u16)
+        }
+    if parts.len() == 2 {
+        return .KeyHold {
+            key: key_label
+            mac_code
+            vk
+            ch
+            frames: DEFAULT_KEY_HOLD_FRAMES
+            duration_ms: 0u32
+        }
+    }
+    let arg = parts[2]
+    if parse_key_down_word(arg) is .Some(down) {
+        return .InjectKey { vk, down }
+    }
+    let arg_lower = ascii_lower(arg)
+    if arg_lower.len() > 2 && arg_lower.ends_with("ms") {
+        let ab: [u8] = arg_lower
+        let num_str = safe_bytes_to_str(ab, 0, ab.len() - 2) ?? ""
+        let ms = parse_strict_pos_u32(num_str, "key duration_ms")?
+        let ms64 = ms.to_u64()
+        let est = (ms64 + 15u64) / 16u64
+        let frames = if est == 0 { 1u32 } else if est > std.u32.MAX.to_u64() { std.u32.MAX } else { est.to_u32() }
+        return .KeyHold { key: key_label, mac_code, vk, ch, frames, duration_ms: ms }
+    }
+    let frames = parse_frames_min1(arg, "key hold frames")?
+    .KeyHold { key: key_label, mac_code, vk, ch, frames, duration_ms: 0u32 }
+}
+
+priv fn parse_pad_command(parts: [str]) -> ControlCommand fails { DiagError } {
+    if parts.len() == 8 || parts.len() == 9 {
+        let lx = parse_strict_i16(parts[1], "pad lx")?
+        let ly = parse_strict_i16(parts[2], "pad ly")?
+        let rx = parse_strict_i16(parts[3], "pad rx")?
+        let ry = parse_strict_i16(parts[4], "pad ry")?
+        let lt = parse_strict_u8(parts[5], "pad lt")?
+        let rt = parse_strict_u8(parts[6], "pad rt")?
+        let buttons = parse_pad_buttons(parts[7])
+        let frames = if parts.len() == 9 {
+            parse_frames_min1(parts[8], "pad frames")?
+        } else {
+            DEFAULT_PAD_HOLD_FRAMES
+        }
+        return .PadState { lx, ly, rx, ry, lt, rt, buttons, frames }
+    }
+    if parts.len() == 3 || parts.len() == 4 {
+        let field = ascii_lower(parts[1])
+        let value = parts[2]
+        let frames = if parts.len() == 4 {
+            parse_frames_min1(parts[3], "pad frames")?
+        } else {
+            DEFAULT_PAD_HOLD_FRAMES
+        }
+        if field == "lx" || field == "ly" || field == "rx" || field == "ry" {
+            let _ = parse_strict_i16(value, "pad $field")?
+            return .PadField { field, value: value.clone(), frames }
+        }
+        if field == "lt" || field == "rt" {
+            let _ = parse_strict_u8(value, "pad $field")?
+            return .PadField { field, value: value.clone(), frames }
+        }
+        if field == "buttons" || field == "none" {
+            return .PadField { field, value: value.clone(), frames }
+        }
+        if pad_button_bit(field).is_some() {
+            let _ = parse_key_down(value)?
+            return .PadField { field, value: ascii_lower(value), frames }
+        }
+        fail .InvalidInput { message: "unknown pad field '${parts[1]}'" }
+    }
+    fail .InvalidInput {
+        message: "pad requires <field> <val> [frames] or <lx> <ly> <rx> <ry> <lt> <rt> <buttons> [frames]"
+    }
+}
+
+priv fn parse_nantrace_command(parts: [str]) -> ControlCommand fails { DiagError } {
+    if parts.len() < 2 {
+        fail .InvalidInput { message: "nantrace requires a subcommand (on|off|clear|range|watch|stores)" }
+    }
+    let sub = ascii_lower(parts[1])
+    if sub == "on" || sub == "1" || sub == "start" {
+        if parts.len() != 2 {
+            fail .InvalidInput { message: "nantrace $sub takes no extra arguments" }
+        }
+        return .NanTrace { action: "on", arg1: "", arg2: "" }
+    }
+    if sub == "off" || sub == "0" || sub == "stop" {
+        if parts.len() != 2 {
+            fail .InvalidInput { message: "nantrace $sub takes no extra arguments" }
+        }
+        return .NanTrace { action: "off", arg1: "", arg2: "" }
+    }
+    if sub == "clear" {
+        if parts.len() != 2 {
+            fail .InvalidInput { message: "nantrace clear takes no extra arguments" }
+        }
+        return .NanTrace { action: "clear", arg1: "", arg2: "" }
+    }
+    if sub == "range" {
+        if parts.len() < 3 {
+            fail .InvalidInput { message: "nantrace range requires a VA range specification" }
+        }
+        let joined = std.text.Builder.new()
+        for i in 2u64..parts.len() {
+            if i > 2u64 {
+                joined.push_byte(',')
+            }
+            joined.push_str(parts[i])
+        }
+        return .NanTrace { action: "range", arg1: joined.finish(), arg2: "" }
+    }
+    if sub == "watch" {
+        if parts.len() != 4 {
+            fail .InvalidInput { message: "nantrace watch requires <addr> <len>" }
+        }
+        let _ = parse_u64_hex_or_dec(parts[2], "nantrace watch addr")?
+        let _ = parse_u64_hex_or_dec(parts[3], "nantrace watch len")?
+        return .NanTrace { action: "watch", arg1: parts[2].clone(), arg2: parts[3].clone() }
+    }
+    if sub == "stores" {
+        if parts.len() != 3 {
+            fail .InvalidInput { message: "nantrace stores requires <on|off|1|0>" }
+        }
+        let v = ascii_lower(parts[2])
+        let flag = if v == "on" || v == "1" || v == "true" {
+            true
+        } else if v == "off" || v == "0" || v == "false" {
+            false
+        } else {
+            fail .InvalidInput { message: "invalid nantrace stores flag '${parts[2]}' (expected on|off|1|0|true|false)" }
+        }
+        return .NanTrace { action: "stores", arg1: if flag { "1" } else { "0" }, arg2: "" }
+    }
+    fail .InvalidInput { message: "unknown nantrace subcommand '${parts[1]}'" }
 }
 
 /// Parse a single live-control command line (without trailing newline).
@@ -337,7 +890,7 @@ pub fn parse_command_line(line: str) -> Option<ControlCommand> fails { DiagError
     if verb == "toggle_knob" || verb == "knob" {
         return .Some(parse_toggle_knob(trimmed, parts)?)
     }
-    if verb == "inject_key" || verb == "key" {
+    if verb == "inject_key" {
         if parts.len() != 3 {
             fail .InvalidInput { message: "inject_key requires <vk> <down|up>" }
         }
@@ -345,9 +898,91 @@ pub fn parse_command_line(line: str) -> Option<ControlCommand> fails { DiagError
         let down = parse_key_down(parts[2])?
         return .Some(.InjectKey { vk, down })
     }
+    if verb == "key" {
+        return .Some(parse_key_command(parts)?)
+    }
     if verb == "screenshot" || verb == "shot" {
+        if parts.len() == 1 {
+            return .Some(.Screenshot)
+        }
+        let target = rest_after_first_token(trimmed)
+        validate_file_path(target)?
+        return .Some(.ScreenshotTo { path: target })
+    }
+    if verb == "wait_captures" || verb == "flush_captures" || verb == "drain_captures" {
+        if parts.len() > 2 {
+            fail .InvalidInput { message: "$verb takes at most 1 timeout_ms argument" }
+        }
+        let timeout_ms = if parts.len() == 2 {
+            let raw_ms = parse_strict_u64(parts[1], "$verb timeout_ms")?
+            if raw_ms < 1 { 1 } else if raw_ms > MAX_WAIT_CAPTURES_TIMEOUT_MS { MAX_WAIT_CAPTURES_TIMEOUT_MS } else { raw_ms }
+        } else {
+            DEFAULT_WAIT_CAPTURES_TIMEOUT_MS
+        }
+        return .Some(.WaitCaptures { timeout_ms })
+    }
+    if verb == "mouse" {
+        if parts.len() < 3 || parts.len() > 4 {
+            fail .InvalidInput { message: "mouse requires <dx> <dy> [frames]" }
+        }
+        let dx = parse_finite_f64(parts[1], "mouse dx")?
+        let dy = parse_finite_f64(parts[2], "mouse dy")?
+        let frames = if parts.len() == 4 {
+            parse_frames_min1(parts[3], "mouse frames")?
+        } else {
+            1u32
+        }
+        return .Some(.MouseMove {
+            dx_bits: encode_delta_bits(dx)
+            dy_bits: encode_delta_bits(dy)
+            frames
+        })
+    }
+    if verb == "moveto" {
+        if parts.len() != 3 {
+            fail .InvalidInput { message: "moveto requires <x> <y>" }
+        }
+        let x = parse_strict_i32(parts[1], "moveto x")?
+        let y = parse_strict_i32(parts[2], "moveto y")?
+        return .Some(.MouseMoveTo { x, y })
+    }
+    if verb == "click" {
+        if parts.len() > 3 {
+            fail .InvalidInput { message: "click takes [left|right|middle] [frames]" }
+        }
+        let button: ControlMouseButton = if parts.len() >= 2 { parse_mouse_button(parts[1])? } else { .Left }
+        let frames = if parts.len() == 3 {
+            parse_frames_min1(parts[2], "click frames")?
+        } else {
+            DEFAULT_CLICK_HOLD_FRAMES
+        }
+        return .Some(.Click { button, frames })
+    }
+    if verb == "wheel" {
+        if parts.len() < 2 || parts.len() > 3 {
+            fail .InvalidInput { message: "wheel requires <delta> [frames]" }
+        }
+        let delta = parse_strict_i32(parts[1], "wheel delta")?
+        let frames = if parts.len() == 3 {
+            parse_frames_min1(parts[2], "wheel frames")?
+        } else {
+            1u32
+        }
+        return .Some(.Wheel { delta, frames })
+    }
+    if verb == "pad" {
+        return .Some(parse_pad_command(parts)?)
+    }
+    if verb == "release" {
         require_no_args(parts, verb)?
-        return .Some(.Screenshot)
+        return .Some(.Release)
+    }
+    if verb == "gpunan" {
+        require_no_args(parts, verb)?
+        return .Some(.GpuNanScan)
+    }
+    if verb == "nantrace" {
+        return .Some(parse_nantrace_command(parts)?)
     }
     if verb == "quit" || verb == "exit" {
         require_no_args(parts, verb)?
@@ -401,6 +1036,602 @@ pub fn ControlResponse.to_json(resp: ControlResponse) -> str {
     let w = std.json.Writer.with_capacity(128)
     resp.write_json(mut w)
     w.finish()
+}
+
+/// Capture progress telemetry nested under `"capture"` in `status.json`
+/// (matching Rust `crates/port-loader/src/live_ctl.rs`).
+@derive(Eq, Show)
+pub struct LiveCaptureStats {
+    pub state_seq: u64 = 0
+    pub pending: u64 = 0
+    pub in_flight: u64 = 0
+    pub in_flight_bytes: u64 = 0
+    pub max_in_flight: u64 = 0
+    pub max_in_flight_bytes: u64 = 0
+    pub accepted: u64 = 0
+    pub completed: u64 = 0
+    pub dropped: u64 = 0
+    pub failed: u64 = 0
+    pub last_id: u64 = 0
+    pub last_frame: u64 = 0
+    pub last_status: str = ""
+    pub last_path: str = ""
+    pub last_error: str = ""
+}
+
+/// Construct zeroed `LiveCaptureStats`.
+pub fn LiveCaptureStats.empty() -> LiveCaptureStats {
+    LiveCaptureStats {}
+}
+
+/// Periodic `status.json` snapshot compatible with `tools/debug/live_probe.py`
+/// (reads `frame`) and Rust `crates/port-loader/src/live_ctl.rs` (`frame`,
+/// `fps`, `uptime_s`, `hwnd`, `api`, `cmds`, `active_keys`, `mouse_rem`,
+/// `pad_rem`, `nan_*`, `capture`), plus flat convenience fields (`pid`,
+/// `presents`, `uptime_ms`, `paused`, `pending_captures`, `last_capture`,
+/// `width`, `height`, `quit_requested`, `last_cmd`, `error`).
+pub struct LiveStatus {
+    pub pid: u64 = 0
+    pub frame: u64 = 0
+    pub presents: u64 = 0
+    pub fps: f64 = 0.0
+    pub uptime_ms: u64 = 0
+    pub hwnd: u64 = 0
+    pub api: str = "unknown"
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub paused: bool = false
+    pub quit_requested: bool = false
+    pub cmds: u64 = 0
+    pub last_cmd: str = ""
+    pub error: str = ""
+    pub active_keys: u64 = 0
+    pub mouse_rem: u32 = 0u32
+    pub pad_rem: u32 = 0u32
+    pub nan_active: bool = false
+    pub nan_births: u64 = 0
+    pub host_events: u64 = 0
+    pub mem_watches: u64 = 0
+    pub pending_captures: u64 = 0
+    pub last_capture: str = ""
+    pub capture: LiveCaptureStats = LiveCaptureStats {}
+}
+
+/// Construct a zeroed `LiveStatus`.
+pub fn LiveStatus.empty() -> LiveStatus {
+    LiveStatus {}
+}
+
+/// Write `st` into `w` as strict RFC 8259 JSON.
+pub fn LiveStatus.write_json(st: LiveStatus, mut w: std.json.Writer) {
+    let uptime_s = st.uptime_ms.to_f64() / 1000.0
+    let pending = if st.pending_captures > st.capture.pending {
+        st.pending_captures
+    } else {
+        st.capture.pending
+    }
+    let last_cap = if !st.last_capture.is_empty() {
+        st.last_capture
+    } else {
+        st.capture.last_path
+    }
+    let presents = if st.presents > st.frame { st.presents } else { st.frame }
+    let api_label = if st.api.is_empty() { "unknown" } else { st.api }
+
+    w.begin_object()
+    w.field_u64("pid", st.pid)
+    w.field_u64("frame", st.frame)
+    w.field_u64("presents", presents)
+    write_field_f64_clean(mut w, "fps", st.fps)
+    write_field_f64_clean(mut w, "uptime_s", uptime_s)
+    w.field_u64("uptime_ms", st.uptime_ms)
+    w.field_u64("hwnd", st.hwnd)
+    w.field_str("api", api_label)
+    w.field_u64("width", st.width.to_u64())
+    w.field_u64("height", st.height.to_u64())
+    w.field_bool("paused", st.paused)
+    w.field_bool("quit_requested", st.quit_requested)
+    w.field_u64("cmds", st.cmds)
+    w.field_str("last_cmd", st.last_cmd)
+    w.field_str("error", st.error)
+    w.field_u64("active_keys", st.active_keys)
+    w.field_u64("mouse_rem", st.mouse_rem.to_u64())
+    w.field_u64("pad_rem", st.pad_rem.to_u64())
+    w.field_bool("nan_active", st.nan_active)
+    w.field_u64("nan_births", st.nan_births)
+    w.field_u64("host_events", st.host_events)
+    w.field_u64("mem_watches", st.mem_watches)
+    w.field_u64("pending_captures", pending)
+    w.field_str("last_capture", last_cap)
+    w.key("capture")
+    w.begin_object()
+    w.field_u64("pending", pending)
+    w.field_u64("in_flight", st.capture.in_flight)
+    w.field_u64("in_flight_bytes", st.capture.in_flight_bytes)
+    w.field_u64("max_in_flight", st.capture.max_in_flight)
+    w.field_u64("max_in_flight_bytes", st.capture.max_in_flight_bytes)
+    w.field_u64("accepted", st.capture.accepted)
+    w.field_u64("completed", st.capture.completed)
+    w.field_u64("dropped", st.capture.dropped)
+    w.field_u64("failed", st.capture.failed)
+    w.field_u64("last_id", st.capture.last_id)
+    w.field_u64("last_frame", st.capture.last_frame)
+    w.field_str("last_status", st.capture.last_status)
+    w.field_str("last_path", st.capture.last_path)
+    w.field_str("last_error", st.capture.last_error)
+    w.end_object()
+    w.end_object()
+}
+
+/// Serialize `st` to compact strict RFC 8259 JSON with a trailing newline.
+pub fn LiveStatus.to_json(st: LiveStatus) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    st.write_json(mut w)
+    w.newline()
+    w.finish()
+}
+
+/// Virtual XInput gamepad state held by `LiveCtlState`.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct LiveGamepadState {
+    pub buttons: u16 = 0u16
+    pub left_trigger: u8 = 0u8
+    pub right_trigger: u8 = 0u8
+    pub thumb_lx: i16 = 0i16
+    pub thumb_ly: i16 = 0i16
+    pub thumb_rx: i16 = 0i16
+    pub thumb_ry: i16 = 0i16
+}
+
+/// Concrete input or runtime action emitted by `LiveCtlState` for the runner to execute.
+pub enum LiveCtlAction {
+    Key { vk: u32, mac_code: Option<u16>, down: bool, ch: u16 }
+    MouseMoveRel { dx: f64, dy: f64 }
+    MouseMoveAbs { x: i32, y: i32 }
+    MouseButton { button: ControlMouseButton, down: bool, x: i32, y: i32 }
+    MouseWheel { delta: i32 }
+    GamepadUpdate { connected: bool, state: LiveGamepadState }
+    RequestScreenshot { path: Option<str> }
+    WaitCaptures { timeout_ms: u64 }
+    StartCapture { frames: u32 }
+    StopCapture
+    DumpBreakdown
+    DumpBootReport
+    ToggleKnob { name: str, value: str }
+    GpuNanScan
+    NanTrace { action: str, arg1: str, arg2: str }
+    Quit
+}
+
+@derive(Copy, Eq)
+priv struct HeldKeyEntry {
+    vk: u32
+    mac_code: Option<u16>
+    rem_frames: u32
+}
+
+@derive(Copy, Eq)
+priv struct HeldButtonEntry {
+    button: ControlMouseButton
+    rem_frames: u32
+}
+
+/// Pure, caller-owned state machine driving multi-frame keyboard/mouse/gamepad
+/// holds, ramps, pause/step, capture stats, and `status.json` snapshots
+/// (matching Rust `crates/port-loader/src/live_ctl.rs` `LiveState`).
+pub struct LiveCtlState {
+    priv started_ns: u64
+    priv last_status_ns: u64
+    priv last_status_frame: u64
+    priv last_capture_seq: u64
+    priv pad_connected: bool
+    priv held_keys: Vec<HeldKeyEntry>
+    priv held_buttons: Vec<HeldButtonEntry>
+    priv cursor_x: i32
+    priv cursor_y: i32
+    priv mouse_dx_per_frame: f64
+    priv mouse_dy_per_frame: f64
+    priv mouse_rem_frames: u32
+    priv wheel_delta: i32
+    priv wheel_rem_frames: u32
+    priv pad_active: bool
+    priv pad_state: LiveGamepadState
+    priv pad_rem_frames: u32
+    pub paused: bool = false
+    pub step_remaining: u32 = 0u32
+    pub quit_requested: bool = false
+    pub cmd_count: u64 = 0
+    pub last_cmd: str = ""
+    pub last_error: str = ""
+    pub capture: LiveCaptureStats = LiveCaptureStats {}
+    pub nan_active: bool = false
+    pub nan_births: u64 = 0
+    pub host_events: u64 = 0
+    pub mem_watches: u64 = 0
+}
+
+/// Construct a fresh `LiveCtlState` anchored at monotonic timestamp `started_ns`.
+pub fn LiveCtlState.new(started_ns: u64) -> LiveCtlState {
+    LiveCtlState {
+        started_ns
+        last_status_ns: started_ns
+        last_status_frame: 0
+        last_capture_seq: 0
+        pad_connected: false
+        held_keys: []
+        held_buttons: []
+        cursor_x: DEFAULT_CURSOR_X
+        cursor_y: DEFAULT_CURSOR_Y
+        mouse_dx_per_frame: 0.0
+        mouse_dy_per_frame: 0.0
+        mouse_rem_frames: 0u32
+        wheel_delta: 0i32
+        wheel_rem_frames: 0u32
+        pad_active: false
+        pad_state: LiveGamepadState {}
+        pad_rem_frames: 0u32
+    }
+}
+
+/// Release all held keys, mouse buttons, mouse ramps, wheel holds, and gamepad state.
+pub fn LiveCtlState.release_all(mut st: LiveCtlState, mut actions: Vec<LiveCtlAction>) {
+    for i in 0u64..st.held_keys.len() {
+        let hk = st.held_keys[i]
+        actions.push(.Key { vk: hk.vk, mac_code: hk.mac_code, down: false, ch: 0u16 })
+    }
+    st.held_keys.clear()
+    for i in 0u64..st.held_buttons.len() {
+        let hb = st.held_buttons[i]
+        actions.push(.MouseButton { button: hb.button, down: false, x: st.cursor_x, y: st.cursor_y })
+    }
+    st.held_buttons.clear()
+    st.mouse_dx_per_frame = 0.0
+    st.mouse_dy_per_frame = 0.0
+    st.mouse_rem_frames = 0u32
+    st.wheel_delta = 0i32
+    st.wheel_rem_frames = 0u32
+    if st.pad_active {
+        st.pad_active = false
+        st.pad_rem_frames = 0u32
+        st.pad_state = LiveGamepadState {}
+        actions.push(.GamepadUpdate { connected: st.pad_connected, state: LiveGamepadState {} })
+    }
+}
+
+priv fn apply_pad_field_update(mut gp: LiveGamepadState, field: str, value: str) {
+    if field == "lx" {
+        if (try parse_strict_i16(value, "lx")) is .Ok(v) { gp.thumb_lx = v }
+        return
+    }
+    if field == "ly" {
+        if (try parse_strict_i16(value, "ly")) is .Ok(v) { gp.thumb_ly = v }
+        return
+    }
+    if field == "rx" {
+        if (try parse_strict_i16(value, "rx")) is .Ok(v) { gp.thumb_rx = v }
+        return
+    }
+    if field == "ry" {
+        if (try parse_strict_i16(value, "ry")) is .Ok(v) { gp.thumb_ry = v }
+        return
+    }
+    if field == "lt" {
+        if (try parse_strict_u8(value, "lt")) is .Ok(v) { gp.left_trigger = v }
+        return
+    }
+    if field == "rt" {
+        if (try parse_strict_u8(value, "rt")) is .Ok(v) { gp.right_trigger = v }
+        return
+    }
+    if field == "buttons" {
+        gp.buttons = parse_pad_buttons(value)
+        return
+    }
+    if field == "none" {
+        gp = LiveGamepadState {}
+        return
+    }
+    if pad_button_bit(field) is .Some(bit) {
+        if (try parse_key_down(value)) is .Ok(pressed) {
+            if pressed {
+                gp.buttons |= bit
+            } else {
+                gp.buttons &= std.u16.MAX ^ bit
+            }
+        }
+    }
+}
+
+/// Apply a single parsed `ControlCommand`, appending immediate actions to `actions`.
+pub fn LiveCtlState.apply_command(
+    mut st: LiveCtlState,
+    cmd: ControlCommand,
+    mut actions: Vec<LiveCtlAction>,
+) {
+    st.cmd_count = std.u64.saturating_add(st.cmd_count, 1)
+    st.last_cmd = cmd.verb()
+    match cmd {
+        .Status => {}
+        .Pause => {
+            st.paused = true
+            st.step_remaining = 0u32
+        }
+        .Resume => {
+            st.paused = false
+            st.step_remaining = 0u32
+        }
+        .StepFrames(n) => {
+            st.paused = true
+            st.step_remaining = n
+        }
+        .DumpBreakdown => actions.push(.DumpBreakdown)
+        .DumpBootReport => actions.push(.DumpBootReport)
+        .StartCapture(frames) => actions.push(.StartCapture { frames })
+        .StopCapture => actions.push(.StopCapture)
+        .ToggleKnob { name, value } => {
+            actions.push(.ToggleKnob { name: name.clone(), value: value.clone() })
+        }
+        .InjectKey { vk, down } => {
+            let mc = mac_code_for_vk(vk)
+            if down {
+                actions.push(.Key { vk, mac_code: mc, down: true, ch: 0u16 })
+            } else {
+                // Remove any active hold entry for `vk` when explicitly released.
+                let kept: Vec<HeldKeyEntry> = []
+                for i in 0u64..st.held_keys.len() {
+                    if st.held_keys[i].vk != vk {
+                        kept.push(st.held_keys[i])
+                    }
+                }
+                st.held_keys = kept
+                actions.push(.Key { vk, mac_code: mc, down: false, ch: 0u16 })
+            }
+        }
+        .KeyHold { mac_code, vk, ch, frames, .. } => {
+            let f = if frames == 0u32 { 1u32 } else { frames }
+            let found = for i in 0u64..st.held_keys.len() {
+                if st.held_keys[i].vk == vk {
+                    st.held_keys[i].rem_frames = f
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                st.held_keys.push(HeldKeyEntry { vk, mac_code, rem_frames: f })
+                actions.push(.Key { vk, mac_code, down: true, ch })
+            }
+        }
+        .Screenshot => actions.push(.RequestScreenshot { path: .None })
+        .ScreenshotTo { path } => actions.push(.RequestScreenshot { path: .Some(path.clone()) })
+        .WaitCaptures { timeout_ms } => actions.push(.WaitCaptures { timeout_ms })
+        .MouseMove { dx_bits, dy_bits, frames } => {
+            let f = if frames == 0u32 { 1u32 } else { frames }
+            st.mouse_dx_per_frame = decode_delta_bits(dx_bits) / f.to_f64()
+            st.mouse_dy_per_frame = decode_delta_bits(dy_bits) / f.to_f64()
+            st.mouse_rem_frames = f
+        }
+        .MouseMoveTo { x, y } => {
+            st.cursor_x = x
+            st.cursor_y = y
+            actions.push(.MouseMoveAbs { x, y })
+        }
+        .Click { button, frames } => {
+            let f = if frames == 0u32 { 1u32 } else { frames }
+            let found = for i in 0u64..st.held_buttons.len() {
+                if st.held_buttons[i].button == button {
+                    st.held_buttons[i].rem_frames = f
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                st.held_buttons.push(HeldButtonEntry { button, rem_frames: f })
+                actions.push(.MouseButton { button, down: true, x: st.cursor_x, y: st.cursor_y })
+            }
+        }
+        .Wheel { delta, frames } => {
+            let f = if frames == 0u32 { 1u32 } else { frames }
+            st.wheel_delta = delta
+            st.wheel_rem_frames = f
+        }
+        .PadState { lx, ly, rx, ry, lt, rt, buttons, frames } => {
+            let f = if frames == 0u32 { 1u32 } else { frames }
+            let gp = LiveGamepadState {
+                buttons
+                left_trigger: lt
+                right_trigger: rt
+                thumb_lx: lx
+                thumb_ly: ly
+                thumb_rx: rx
+                thumb_ry: ry
+            }
+            st.pad_connected = true
+            st.pad_active = true
+            st.pad_state = gp
+            st.pad_rem_frames = f
+            actions.push(.GamepadUpdate { connected: true, state: gp })
+        }
+        .PadField { field, value, frames } => {
+            let f = if frames == 0u32 { 1u32 } else { frames }
+            let gp = if st.pad_active { st.pad_state } else { LiveGamepadState {} }
+            apply_pad_field_update(mut gp, field, value)
+            st.pad_connected = true
+            st.pad_active = true
+            st.pad_state = gp
+            st.pad_rem_frames = f
+            actions.push(.GamepadUpdate { connected: true, state: gp })
+        }
+        .Release => st.release_all(mut actions)
+        .GpuNanScan => actions.push(.GpuNanScan)
+        .NanTrace { action, arg1, arg2 } => {
+            if action == "on" {
+                st.nan_active = true
+            } else if action == "off" {
+                st.nan_active = false
+            }
+            actions.push(.NanTrace {
+                action: action.clone()
+                arg1: arg1.clone()
+                arg2: arg2.clone()
+            })
+        }
+        .Quit => {
+            st.quit_requested = true
+            actions.push(.Quit)
+        }
+        .Unknown(raw) => {
+            st.last_error = "unknown command: $raw"
+        }
+    }
+}
+
+/// Advance active multi-frame holds/ramps by one presented frame.
+pub fn LiveCtlState.tick_frame(mut st: LiveCtlState, frame: u64, mut actions: Vec<LiveCtlAction>) {
+    if !st.pad_connected && frame >= 10 {
+        st.pad_connected = true
+        actions.push(.GamepadUpdate { connected: true, state: st.pad_state })
+    }
+    if st.step_remaining > 0u32 {
+        st.step_remaining -= 1u32
+    }
+    let next_keys: Vec<HeldKeyEntry> = []
+    for i in 0u64..st.held_keys.len() {
+        let hk = st.held_keys[i]
+        if hk.rem_frames <= 1u32 {
+            actions.push(.Key { vk: hk.vk, mac_code: hk.mac_code, down: false, ch: 0u16 })
+        } else {
+            next_keys.push(HeldKeyEntry { vk: hk.vk, mac_code: hk.mac_code, rem_frames: hk.rem_frames - 1u32 })
+        }
+    }
+    st.held_keys = next_keys
+
+    let next_btns: Vec<HeldButtonEntry> = []
+    for i in 0u64..st.held_buttons.len() {
+        let hb = st.held_buttons[i]
+        if hb.rem_frames <= 1u32 {
+            actions.push(.MouseButton { button: hb.button, down: false, x: st.cursor_x, y: st.cursor_y })
+        } else {
+            next_btns.push(HeldButtonEntry { button: hb.button, rem_frames: hb.rem_frames - 1u32 })
+        }
+    }
+    st.held_buttons = next_btns
+
+    if st.mouse_rem_frames > 0u32 {
+        actions.push(.MouseMoveRel { dx: st.mouse_dx_per_frame, dy: st.mouse_dy_per_frame })
+        if st.mouse_rem_frames <= 1u32 {
+            st.mouse_rem_frames = 0u32
+            st.mouse_dx_per_frame = 0.0
+            st.mouse_dy_per_frame = 0.0
+        } else {
+            st.mouse_rem_frames -= 1u32
+        }
+    }
+
+    if st.wheel_rem_frames > 0u32 {
+        actions.push(.MouseWheel { delta: st.wheel_delta })
+        if st.wheel_rem_frames <= 1u32 {
+            st.wheel_rem_frames = 0u32
+            st.wheel_delta = 0i32
+        } else {
+            st.wheel_rem_frames -= 1u32
+        }
+    }
+
+    if st.pad_active {
+        if st.pad_rem_frames <= 1u32 {
+            st.pad_active = false
+            st.pad_rem_frames = 0u32
+            st.pad_state = LiveGamepadState {}
+            actions.push(.GamepadUpdate { connected: st.pad_connected, state: LiveGamepadState {} })
+        } else {
+            st.pad_rem_frames -= 1u32
+            actions.push(.GamepadUpdate { connected: st.pad_connected, state: st.pad_state })
+        }
+    }
+}
+
+/// True when `status.json` should be refreshed on `frame` (matching Rust `live_ctl.rs`).
+pub fn LiveCtlState.should_write_status(st: LiveCtlState, had_cmd: bool, frame: u64) -> bool {
+    had_cmd
+        || st.capture.state_seq != st.last_capture_seq
+        || frame <= 5
+        || (frame % 15) == 0
+}
+
+/// Build a `LiveStatus` snapshot and update internal FPS/capture-seq baselines.
+pub fn LiveCtlState.build_status(
+    mut st: LiveCtlState,
+    pid: u64,
+    hwnd: u64,
+    api: str,
+    frame: u64,
+    width: u32,
+    height: u32,
+    now_ns: u64,
+    pending_captures: u64,
+) -> LiveStatus {
+    let dt_ns = if now_ns >= st.last_status_ns { now_ns - st.last_status_ns } else { 0 }
+    let dt_s = dt_ns.to_f64() / 1_000_000_000.0
+    let df = if frame >= st.last_status_frame { frame - st.last_status_frame } else { 0 }
+    let fps = if dt_s > 0.001 && std.f64.is_finite(dt_s) {
+        let r = df.to_f64() / dt_s
+        if std.f64.is_finite(r) { r } else { 0.0 }
+    } else {
+        0.0
+    }
+    st.last_status_ns = now_ns
+    st.last_status_frame = frame
+    st.last_capture_seq = st.capture.state_seq
+    let uptime_ms = if now_ns >= st.started_ns { (now_ns - st.started_ns) / 1_000_000 } else { 0 }
+    let pending = if pending_captures > st.capture.pending { pending_captures } else { st.capture.pending }
+    LiveStatus {
+        pid
+        frame
+        presents: frame
+        fps
+        uptime_ms
+        hwnd
+        api: api.clone()
+        width
+        height
+        paused: st.paused
+        quit_requested: st.quit_requested
+        cmds: st.cmd_count
+        last_cmd: st.last_cmd.clone()
+        error: st.last_error.clone()
+        active_keys: st.held_keys.len()
+        mouse_rem: st.mouse_rem_frames
+        pad_rem: st.pad_rem_frames
+        nan_active: st.nan_active
+        nan_births: st.nan_births
+        host_events: st.host_events
+        mem_watches: st.mem_watches
+        pending_captures: pending
+        last_capture: st.capture.last_path.clone()
+        capture: st.capture.clone()
+    }
+}
+
+/// Number of currently held keys.
+pub fn LiveCtlState.active_key_count(st: LiveCtlState) -> u64 {
+    st.held_keys.len()
+}
+
+/// Number of currently held mouse buttons.
+pub fn LiveCtlState.active_button_count(st: LiveCtlState) -> u64 {
+    st.held_buttons.len()
+}
+
+/// Remaining frames of the active relative mouse ramp (`0` if idle).
+pub fn LiveCtlState.mouse_remaining(st: LiveCtlState) -> u32 {
+    st.mouse_rem_frames
+}
+
+/// Remaining frames of the active gamepad hold (`0` if idle).
+pub fn LiveCtlState.pad_remaining(st: LiveCtlState) -> u32 {
+    st.pad_rem_frames
 }
 
 /// One consumed pending command file returned by `ControlDir.poll_all`.
@@ -477,38 +1708,127 @@ pub fn ControlDir.resolve_child(cd: ControlDir, filename: str) -> str fails { Di
     std.path.join(cd.dir, filename)
 }
 
+/// Resolve a screenshot path requested inside `cd` (absolute paths are kept as-is
+/// after validation; relative paths are joined under `cd.dir`; `.None` defaults to
+/// `<dir>/frame.png`).
+pub fn ControlDir.resolve_screenshot_path(cd: ControlDir, target: Option<str>) -> str fails { DiagError } {
+    let .Some(raw) = target else {
+        return std.path.join(cd.dir, "frame.png")
+    }
+    validate_file_path(raw)?
+    if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        std.path.join(cd.dir, raw)
+    }
+}
+
 /// Create `cd.dir` if missing, failing if an existing entry is a symlink or non-directory.
 pub fn ControlDir.ensure_dir(cd: ControlDir) needs { std.sys.Fs } fails { DiagError } {
     ensure_dir_nofollow(cd.dir)?
 }
 
-/// Read, validate, parse, and remove a single command file strictly inside `cd.dir`.
+priv fn pick_claim_path(dir: str, filename: str) -> str needs { std.sys.Fs } fails { DiagError } {
+    for attempt in 0u64..MAX_CLAIM_ATTEMPTS {
+        let candidate_name = if attempt == 0 {
+            ".consuming.$filename"
+        } else {
+            ".consuming.$attempt.$filename"
+        }
+        let candidate = std.path.join(dir, candidate_name)
+        match (try std.sys.Fs.lstat(candidate)) {
+            .Err(e) if e.kind is .NotFound => return candidate
+            .Err(_) => {}
+            .Ok(_) => {}
+        }
+    }
+    fail .Io {
+        path: std.path.join(dir, filename)
+        kind: .Exists
+        message: "too many stale .consuming claim files"
+    }
+}
+
+priv fn restore_claimed_file(claimed: str, original: str) -> Option<DiagError> needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(original)) is .Ok(false) {
+        match (try std.sys.Fs.rename(claimed, original)) {
+            .Ok(_) => .None
+            .Err(e) => .Some(map_io_err(claimed, "restore rename", e))
+        }
+    } else {
+        match (try std.sys.Fs.remove(claimed)) {
+            .Ok(_) => .None
+            .Err(e) => .Some(map_io_err(claimed, "remove stale claim", e))
+        }
+    }
+}
+
+priv fn restore_or_keep_err(claimed: str, original: str, move primary: DiagError) -> DiagError needs { std.sys.Fs } {
+    match restore_claimed_file(claimed, original) {
+        .None => primary
+        .Some(_) => primary
+    }
+}
+
+/// Atomically claim (via `rename`), validate, parse, and unlink a single command
+/// file strictly inside `cd.dir`.
 ///
-/// Rejects path traversal, separators, NUL/control bytes, symlinks, non-regular files,
-/// files exceeding `max_bytes`, invalid UTF-8, and malformed commands — without
-/// removing the entry on any failure.
+/// Claiming via `rename` before reading guarantees that concurrent pollers never
+/// execute the same command file twice and that a newly written replacement
+/// arriving mid-parse is never unlinked. Rejects path traversal, separators,
+/// NUL/control bytes, symlinks, non-regular files, files exceeding `max_bytes`,
+/// invalid UTF-8, and malformed commands — preserving rejected entries on disk.
 pub fn ControlDir.poll_file(
     cd: ControlDir,
     filename: str,
 ) -> Vec<ControlCommand> needs { std.sys.Fs } fails { DiagError } {
     let path = cd.resolve_child(filename)?
     check_dir_nofollow(cd.dir)?
-    let raw = read_regular_file_nofollow(path, cd.max_bytes)?
-    let text = try {
-        std.text.from_utf8_slice(raw)?
+    let st = try {
+        std.sys.Fs.lstat(path)?
     } catch {
-        std.Malformed { .. } => fail .InvalidUtf8 { path, message: "command file is not valid UTF-8" }
+        e => fail map_io_err(path, "lstat", e)
     }
-    let cmds = parse_commands(text)?
+    if st.kind == .Symlink {
+        fail .SymlinkRejected { path }
+    }
+    if st.kind != .File {
+        fail .NotRegularFile { path, kind: file_kind_str(st.kind) }
+    }
+    if st.len > cd.max_bytes {
+        fail .FileTooLarge { path, actual: st.len, limit: cd.max_bytes }
+    }
+    let claimed = pick_claim_path(cd.dir, filename)?
     try {
-        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename(path, claimed)?
     } catch {
-        e => fail map_io_err(path, "remove", e)
+        e => fail map_io_err(path, "claim rename", e)
+    }
+    let raw = match (try read_regular_file_nofollow(claimed, cd.max_bytes)) {
+        .Ok(bytes) => bytes
+        .Err(err) => fail restore_or_keep_err(claimed, path, move err)
+    }
+    let text = match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => s
+        .Err(_) => fail restore_or_keep_err(
+            claimed,
+            path,
+            .InvalidUtf8 { path: path.clone(), message: "command file is not valid UTF-8" },
+        )
+    }
+    let cmds = match (try parse_commands(text)) {
+        .Ok(parsed) => parsed
+        .Err(err) => fail restore_or_keep_err(claimed, path, move err)
+    }
+    try {
+        std.sys.Fs.remove(claimed)?
+    } catch {
+        e => fail map_io_err(claimed, "remove claimed", e)
     }
     cmds
 }
 
-/// Poll and consume `cmd.txt` if present, returning `.None` when absent.
+/// Poll and atomically consume `cmd.txt` if present, returning `.None` when absent.
 pub fn ControlDir.poll_default(
     cd: ControlDir,
 ) -> Option<Vec<ControlCommand>> needs { std.sys.Fs } fails { DiagError } {
@@ -551,6 +1871,14 @@ pub fn ControlDir.poll_all(cd: ControlDir) -> PollBatch needs { std.sys.Fs } fai
         }
     }
     PollBatch { accepted, rejected }
+}
+
+/// Atomically write `status` to `status.json` strictly inside `cd.dir`.
+pub fn ControlDir.write_status(
+    cd: ControlDir,
+    status: LiveStatus,
+) needs { std.sys.Fs } fails { DiagError } {
+    cd.write_response_json(DEFAULT_STATUS_FILE, status.to_json())?
 }
 
 /// Atomically write a structured `ControlResponse` JSON file strictly inside `cd.dir`.

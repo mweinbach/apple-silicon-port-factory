@@ -1,9 +1,19 @@
-/// Structured boot report with lifecycle milestones, diagnostics, deduplicated
-/// unimplemented imports and loaded modules, strict RFC 8259 JSON serialization
-/// (`std.json.Writer`), plain-text formatter, and atomic file persistence.
+/// Structured boot report with lifecycle milestones/stages, diagnostics,
+/// deduplicated unimplemented/unresolved imports, loaded modules, runtime stub
+/// counts, strict RFC 8259 JSON serialization (`std.json.Writer`), plain-text
+/// formatter, and atomic file persistence.
 ///
-/// Every counter starts at zero and `exit_code` starts as `.None`; callers populate
-/// only real observed facts (zero fabricated telemetry).
+/// JSON output preserves all existing flat `port_loader_diag` fields alongside
+/// the runner summary schema (`runner`, `pe`, `stop_reason`, `stages`, `steps`,
+/// `host_calls`, `modules_loaded`, `unresolved_count`, `unresolved_imports`,
+/// `stub_counts`, `aot_blocks_compiled`, `jit_fallbacks`, `pso_compiled`,
+/// `pso_cache_hits`, `first_present_ms`, `presents`) and the nested sections
+/// (`target`, `exit`, `ranked_blockers`, `stubs`, `tiers`, `aot_fallbacks`,
+/// `shaders`) consumed by `crates/port-loader/src/boot_report.rs` and
+/// `factory_doctor.report_diff.parse_boot_report`.
+///
+/// Every counter starts at zero and `exit_code` / `first_present_ms` start as
+/// `.None`; callers populate only real observed facts (zero fabricated telemetry).
 namespace port_loader_diag
 
 /// Wire schema version for `BootReport` JSON documents.
@@ -105,6 +115,18 @@ pub struct BootDiagnostic {
     pub symbol: Option<str> = .None
 }
 
+/// Observed hit count for a single runtime Win32/middleware stub site.
+@derive(Eq, Hash, Show)
+pub struct StubCountEntry {
+    pub dll: str
+    pub api: str
+    pub kind: str = "stub"
+    pub hits: u64
+    pub first_frame: u64 = 0
+    pub first_guest_caller: str = "<host>"
+    pub first_detail: str = ""
+}
+
 /// Structured single-run boot report (`schema_version = 1`).
 @derive(Eq, Show)
 pub struct BootReport {
@@ -118,6 +140,38 @@ pub struct BootReport {
     pub aot_blocks_loaded: u64 = 0
     pub shaders_prewarmed: u64 = 0
     pub frames_presented: u64 = 0
+    pub runner: str = ""
+    pub pe: str = ""
+    pub game_dir: str = ""
+    pub manifest: str = ""
+    pub stop_reason: str = ""
+    pub exit_detail: str = ""
+    pub elapsed_ms: u64 = 0
+    pub graphics_api: str = ""
+    pub exec_mode: str = ""
+    pub steps: u64 = 0
+    pub host_calls: u64 = 0
+    pub modules_loaded: u64 = 0
+    pub unresolved_imports: Vec<str> = []
+    pub stub_counts: Vec<StubCountEntry> = []
+    pub aot_blocks_compiled: u64 = 0
+    pub aot_active: bool = false
+    pub aot_kills: u64 = 0
+    pub aot_revived: u64 = 0
+    pub static_aot_modules: u64 = 0
+    pub static_aot_blocks: u64 = 0
+    pub static_aot_bytes: u64 = 0
+    pub decoded_interp_blocks: u64 = 0
+    pub jit_blocks_compiled: u64 = 0
+    pub jit_fallbacks: u64 = 0
+    pub pso_compiled: u64 = 0
+    pub pso_cache_hits: u64 = 0
+    pub pso_failures: u64 = 0
+    pub tier1_compiles: u64 = 0
+    pub tier1_cache_hits: u64 = 0
+    pub tier1_failures: u64 = 0
+    pub first_present_ms: Option<u64> = .None
+    pub presents: u64 = 0
 }
 
 /// Construct an empty `BootReport` for `app_name` with `schema_version = 1`.
@@ -203,6 +257,58 @@ pub fn BootReport.record_unimplemented_import_pair(
     r.record_unimplemented_import(combined)
 }
 
+/// Record an unresolved static import (`dll!symbol`), deduplicating with
+/// case-insensitive DLL prefix matching. Returns `true` iff newly inserted.
+pub fn BootReport.record_unresolved_import(mut r: BootReport, import_name: str) -> bool {
+    let trimmed = trim_ascii(import_name)
+    if trimmed.is_empty() {
+        return false
+    }
+    let key = normalize_import_key(trimmed)
+    for i in 0u64..r.unresolved_imports.len() {
+        if r.unresolved_imports[i] == key {
+            return false
+        }
+    }
+    r.unresolved_imports.push(move key)
+    true
+}
+
+/// Record one or more hits against a runtime stub site `(lower(dll), api, kind)`.
+pub fn BootReport.record_stub_hits(
+    mut r: BootReport,
+    dll: str,
+    api: str,
+    kind: str,
+    hits: u64,
+    first_frame: u64,
+    first_guest_caller: str,
+    first_detail: str,
+) {
+    let d = ascii_lower(trim_ascii(dll))
+    let a = trim_ascii(api)
+    let k = if trim_ascii(kind).is_empty() { "stub" } else { ascii_lower(trim_ascii(kind)) }
+    if a.is_empty() || hits == 0 {
+        return
+    }
+    for i in 0u64..r.stub_counts.len() {
+        if r.stub_counts[i].dll == d && r.stub_counts[i].api == a && r.stub_counts[i].kind == k {
+            r.stub_counts[i].hits = std.u64.saturating_add(r.stub_counts[i].hits, hits)
+            return
+        }
+    }
+    let caller = if first_guest_caller.is_empty() { "<host>" } else { first_guest_caller }
+    r.stub_counts.push(StubCountEntry {
+        dll: d
+        api: a
+        kind: k
+        hits
+        first_frame
+        first_guest_caller: caller.clone()
+        first_detail: first_detail.clone()
+    })
+}
+
 /// Record a loaded module name, deduplicating ASCII case-insensitively while preserving
 /// first-seen casing. Returns `true` iff newly inserted.
 pub fn BootReport.record_loaded_module(mut r: BootReport, module_name: str) -> bool {
@@ -217,12 +323,27 @@ pub fn BootReport.record_loaded_module(mut r: BootReport, module_name: str) -> b
         }
     }
     r.loaded_modules.push(move trimmed)
+    if r.modules_loaded < r.loaded_modules.len() {
+        r.modules_loaded = r.loaded_modules.len()
+    }
     true
 }
 
 /// Set the recorded process exit code.
 pub fn BootReport.set_exit_code(mut r: BootReport, code: i32) {
     r.exit_code = .Some(code)
+}
+
+/// Set the recorded stop reason and optional human-readable detail.
+pub fn BootReport.set_stop_reason(mut r: BootReport, reason: str, detail: str) {
+    r.stop_reason = reason.clone()
+    r.exit_detail = detail.clone()
+}
+
+/// Update both `frames_presented` and `presents` to `count`.
+pub fn BootReport.set_present_count(mut r: BootReport, count: u64) {
+    r.frames_presented = count
+    r.presents = count
 }
 
 /// Return the highest-ranked `BootStage` recorded in `milestones`, if any.
@@ -272,15 +393,157 @@ priv fn write_opt_u64_field(mut w: std.json.Writer, key: str, opt: Option<u64>) 
     }
 }
 
+priv fn i32_exit_to_u64(code: i32) -> u64 {
+    if code >= 0i32 {
+        code.to_u64()
+    } else {
+        (0x1_0000_0000i64 + code.to_i64()).to_u64()
+    }
+}
+
+priv fn stub_symbol_key(e: StubCountEntry) -> str {
+    if e.dll.is_empty() { e.api.clone() } else { "${e.dll}!${e.api}" }
+}
+
+priv struct RankedBlockerRow {
+    severity: str
+    category: str
+    symbol: str
+    count: u64
+    first_frame: u64
+    first_caller: str
+    detail: str
+}
+
+priv fn build_ranked_blockers(r: BootReport, presents: u64) -> Vec<RankedBlockerRow> {
+    let out: Vec<RankedBlockerRow> = []
+    for i in 0u64..r.diagnostics.len() {
+        let d = r.diagnostics[i]
+        if d.severity is .Fatal | .Error {
+            let sym = match (d.dll, d.symbol) {
+                (.Some(dll), .Some(s)) => "${ascii_lower(dll)}!$s"
+                (.None, .Some(s)) => s.clone()
+                (.Some(dll), .None) => ascii_lower(dll)
+                (.None, .None) => d.category.clone()
+            }
+            out.push(RankedBlockerRow {
+                severity: d.severity.as_str()
+                category: d.category.clone()
+                symbol: sym
+                count: 1
+                first_frame: presents
+                first_caller: ""
+                detail: d.message.clone()
+            })
+        }
+    }
+    if r.tier1_failures > 0 {
+        out.push(RankedBlockerRow {
+            severity: "error"
+            category: "shader_compile_failure"
+            symbol: "shader-compiler"
+            count: r.tier1_failures
+            first_frame: 0
+            first_caller: ""
+            detail: "${r.tier1_failures} Tier-1 shader conversion failure(s)"
+        })
+    }
+    if r.pso_failures > 0 {
+        out.push(RankedBlockerRow {
+            severity: "error"
+            category: "pso_compile_failure"
+            symbol: "pso"
+            count: r.pso_failures
+            first_frame: 0
+            first_caller: ""
+            detail: "${r.pso_failures} PSO creation failure(s)"
+        })
+    }
+    for i in 0u64..r.stub_counts.len() {
+        let s = r.stub_counts[i]
+        out.push(RankedBlockerRow {
+            severity: "stub"
+            category: s.kind.clone()
+            symbol: stub_symbol_key(s)
+            count: s.hits
+            first_frame: s.first_frame
+            first_caller: s.first_guest_caller.clone()
+            detail: s.first_detail.clone()
+        })
+    }
+    for i in 0u64..r.unresolved_imports.len() {
+        out.push(RankedBlockerRow {
+            severity: "warning"
+            category: "unresolved_import"
+            symbol: r.unresolved_imports[i].clone()
+            count: 1
+            first_frame: 0
+            first_caller: ""
+            detail: "static import bound to trap thunk"
+        })
+    }
+    out
+}
+
 /// Write `r` into `w` as strict RFC 8259 JSON.
 pub fn BootReport.write_json(r: BootReport, mut w: std.json.Writer) {
+    let presents = if r.presents > r.frames_presented { r.presents } else { r.frames_presented }
+    let modules_count = if r.modules_loaded > r.loaded_modules.len() {
+        r.modules_loaded
+    } else {
+        r.loaded_modules.len()
+    }
+    let target_exe = if !r.pe.is_empty() { r.pe } else { r.app_name }
+    let blockers = build_ranked_blockers(r, presents)
+
+    let total_stub_hits: u64 = 0
+    for i in 0u64..r.stub_counts.len() {
+        total_stub_hits = std.u64.saturating_add(total_stub_hits, r.stub_counts[i].hits)
+    }
+
+    // Aggregate `stub_counts` map in deterministic sorted key order (summing across kinds).
+    let stub_map: Map<str, u64> = Map.new()
+    for i in 0u64..r.stub_counts.len() {
+        let s = r.stub_counts[i]
+        let k = stub_symbol_key(s)
+        let prev = stub_map.lookup(k) ?? 0
+        stub_map.insert(move k, std.u64.saturating_add(prev, s.hits))
+    }
+    let stub_keys: Vec<str> = []
+    for k in stub_map.keys_view() {
+        stub_keys.push(k.clone())
+    }
+    stub_keys.sort_by { a, b => std.text.cmp(a, b) }
+
     w.begin_object()
     w.field_u64("schema_version", r.schema_version.to_u64())
+    w.field_str("runner", r.runner)
     w.field_str("app_name", r.app_name)
+    w.field_str("pe", r.pe)
     match r.exit_code {
         .Some(code) => w.field_i64("exit_code", code.to_i64())
         .None => w.field_null("exit_code")
     }
+    w.field_str("stop_reason", r.stop_reason)
+    w.field_u64("steps", r.steps)
+    w.field_u64("host_calls", r.host_calls)
+    w.field_u64("modules_loaded", modules_count)
+    w.field_u64("unresolved_count", r.unresolved_imports.len())
+
+    w.key("stages")
+    w.begin_array()
+    for i in 0u64..r.milestones.len() {
+        let m = r.milestones[i]
+        w.begin_object()
+        w.field_str("stage", m.stage.as_str())
+        w.field_u64("timestamp_us", m.elapsed_us)
+        w.field_u64("elapsed_us", m.elapsed_us)
+        w.field_bool("ok", m.ok)
+        w.field_str("detail", m.detail)
+        w.end_object()
+    }
+    w.end_array()
+
     w.key("milestones")
     w.begin_array()
     for i in 0u64..r.milestones.len() {
@@ -316,6 +579,13 @@ pub fn BootReport.write_json(r: BootReport, mut w: std.json.Writer) {
     }
     w.end_array()
 
+    w.key("unresolved_imports")
+    w.begin_array()
+    for i in 0u64..r.unresolved_imports.len() {
+        w.str(r.unresolved_imports[i])
+    }
+    w.end_array()
+
     w.key("loaded_modules")
     w.begin_array()
     for i in 0u64..r.loaded_modules.len() {
@@ -323,15 +593,151 @@ pub fn BootReport.write_json(r: BootReport, mut w: std.json.Writer) {
     }
     w.end_array()
 
+    w.key("stub_counts")
+    w.begin_object()
+    for i in 0u64..stub_keys.len() {
+        let k = stub_keys[i]
+        w.field_u64(k, stub_map.lookup(k) ?? 0)
+    }
+    w.end_object()
+
     w.field_u64("aot_blocks_loaded", r.aot_blocks_loaded)
+    w.field_u64("aot_blocks_compiled", r.aot_blocks_compiled)
+    w.field_u64("jit_fallbacks", r.jit_fallbacks)
     w.field_u64("shaders_prewarmed", r.shaders_prewarmed)
-    w.field_u64("frames_presented", r.frames_presented)
+    w.field_u64("pso_compiled", r.pso_compiled)
+    w.field_u64("pso_cache_hits", r.pso_cache_hits)
+    write_opt_u64_field(mut w, "first_present_ms", r.first_present_ms)
+    w.field_u64("presents", presents)
+    w.field_u64("frames_presented", presents)
+
+    // Nested sections aligned with Rust `boot_report.rs` and `factory_doctor.report_diff`.
+    w.key("target")
+    w.begin_object()
+    w.field_str("exe", target_exe)
+    w.field_str("game_dir", r.game_dir)
+    w.field_str("manifest", r.manifest)
+    w.end_object()
+
+    w.key("exit")
+    w.begin_object()
+    w.field_str("kind", r.stop_reason)
+    match r.exit_code {
+        .Some(code) => w.field_u64("code", i32_exit_to_u64(code))
+        .None => w.field_null("code")
+    }
+    w.field_str("detail", r.exit_detail)
+    w.field_u64("elapsed_ms", r.elapsed_ms)
+    w.field_u64("frames_presented", presents)
+    w.field_str("graphics_api", if r.graphics_api.is_empty() { "unknown" } else { r.graphics_api })
+    w.end_object()
+
+    w.key("ranked_blockers")
+    w.begin_array()
+    for i in 0u64..blockers.len() {
+        let b = blockers[i]
+        w.begin_object()
+        w.field_u64("rank", i + 1)
+        w.field_str("severity", b.severity)
+        w.field_str("category", b.category)
+        w.field_str("symbol", b.symbol)
+        w.field_u64("count", b.count)
+        w.field_u64("first_frame", b.first_frame)
+        w.field_str("first_caller", b.first_caller)
+        w.field_str("detail", b.detail)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("stubs")
+    w.begin_object()
+    w.field_u64("total_hits", total_stub_hits)
+    w.field_u64("unique_sites", r.stub_counts.len())
+    w.key("entries")
+    w.begin_array()
+    for i in 0u64..r.stub_counts.len() {
+        let s = r.stub_counts[i]
+        w.begin_object()
+        w.field_str("dll", s.dll)
+        w.field_str("api", s.api)
+        w.field_str("kind", s.kind)
+        w.field_u64("hits", s.hits)
+        w.field_u64("first_frame", s.first_frame)
+        w.field_str("first_guest_caller", s.first_guest_caller)
+        w.field_str("first_detail", s.first_detail)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    w.key("tiers")
+    w.begin_object()
+    w.field_str("exec_mode", r.exec_mode)
+    w.field_u64("decoded_interp_blocks", r.decoded_interp_blocks)
+    w.field_u64("jit_blocks_compiled", r.jit_blocks_compiled)
+    w.field_bool("aot_active", r.aot_active || r.aot_blocks_loaded > 0 || r.aot_blocks_compiled > 0)
+    w.field_u64("aot_kills", r.aot_kills)
+    w.field_u64("aot_revived", r.aot_revived)
+    w.field_u64("static_aot_modules", r.static_aot_modules)
+    w.field_u64("static_aot_blocks", r.static_aot_blocks)
+    w.field_u64("static_aot_bytes", r.static_aot_bytes)
+    w.end_object()
+
+    w.key("aot_fallbacks")
+    w.begin_object()
+    w.field_str("strict_mode", "")
+    w.field_u64("aot_insns", 0)
+    w.field_u64("runtime_jit_insns", 0)
+    w.field_u64("runtime_jit_compiles", r.jit_blocks_compiled)
+    w.field_u64("interp_fast_steps", 0)
+    w.field_u64("interp_generic_steps", 0)
+    w.field_u64("interp_mmx_steps", 0)
+    w.field_u64("interp_trap_steps", 0)
+    w.field_u64("soft_fp_steps", 0)
+    w.field_u64("total_fallbacks", r.jit_fallbacks)
+    w.key("runtime_jit_reasons")
+    w.begin_array()
+    w.end_array()
+    w.key("top_mnemonics")
+    w.begin_array()
+    w.end_array()
+    w.key("top_sites")
+    w.begin_array()
+    w.end_array()
+    w.key("top_jit_compiles")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+
+    let tier1_init = r.tier1_compiles > 0 || r.tier1_cache_hits > 0 || r.tier1_failures > 0
+    let pso_init = r.pso_compiled > 0 || r.pso_cache_hits > 0 || r.pso_failures > 0
+    w.key("shaders")
+    w.begin_object()
+    w.field_bool("tier1_initialized", tier1_init)
+    w.field_u64("tier1_memory_hits", r.tier1_cache_hits)
+    w.field_u64("tier1_disk_hits", 0)
+    w.field_u64("tier1_compiles", r.tier1_compiles)
+    w.field_u64("tier1_failures", r.tier1_failures)
+    w.field_u64("tier1_compile_ms", 0)
+    w.field_bool("pso_initialized", pso_init)
+    w.field_u64("pso_memory_hits", r.pso_cache_hits)
+    w.field_u64("pso_archive_hits", 0)
+    w.field_u64("pso_compiles", r.pso_compiled)
+    w.field_u64("pso_failures", r.pso_failures)
+    w.field_u64("pso_compile_ms", 0)
+    w.field_u64("pso_create_failures", r.pso_failures)
+    w.field_bool("pso_create_failures_truncated", false)
+    w.key("pso_failure_samples")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+
     w.end_object()
 }
 
 /// Serialize `r` to compact strict RFC 8259 JSON via `std.json.Writer`.
 pub fn BootReport.to_json(r: BootReport) -> str {
-    let w = std.json.Writer.with_capacity(512)
+    let w = std.json.Writer.with_capacity(1024)
     r.write_json(mut w)
     w.finish()
 }
@@ -341,6 +747,12 @@ pub fn BootReport.to_text(r: BootReport) -> str {
     let out = std.text.Builder.with_capacity(512)
     out.push_line("=== Boot Report (schema v${r.schema_version}) ===")
     out.push_line("App    : ${r.app_name}")
+    if !r.pe.is_empty() {
+        out.push_line("PE     : ${r.pe}")
+    }
+    if !r.runner.is_empty() {
+        out.push_line("Runner : ${r.runner}")
+    }
     let exit_str = match r.exit_code {
         .Some(c) => "$c"
         .None => "none"
@@ -349,10 +761,17 @@ pub fn BootReport.to_text(r: BootReport) -> str {
         .Some(s) => s.as_str()
         .None => "none"
     }
+    let presents = if r.presents > r.frames_presented { r.presents } else { r.frames_presented }
     out.push_line("Exit   : $exit_str | Stage: $stage_str")
+    if !r.stop_reason.is_empty() {
+        out.push_line("Stop   : ${r.stop_reason}")
+    }
     out.push_line(
-        "Counts : aot_blocks=${r.aot_blocks_loaded} shaders_prewarmed=${r.shaders_prewarmed} frames_presented=${r.frames_presented}"
+        "Counts : aot_blocks=${r.aot_blocks_loaded} aot_compiled=${r.aot_blocks_compiled} jit_fallbacks=${r.jit_fallbacks} shaders_prewarmed=${r.shaders_prewarmed} pso_compiled=${r.pso_compiled} pso_hits=${r.pso_cache_hits} frames_presented=$presents"
     )
+    if r.first_present_ms is .Some(fp_ms) {
+        out.push_line("First  : first_present_ms=$fp_ms")
+    }
 
     out.push_line("Milestones (${r.milestones.len()}):")
     for i in 0u64..r.milestones.len() {
@@ -387,6 +806,21 @@ pub fn BootReport.to_text(r: BootReport) -> str {
         out.push_line("Unimplemented Imports (${r.unimplemented_imports.len()}):")
         for i in 0u64..r.unimplemented_imports.len() {
             out.push_line("  - ${r.unimplemented_imports[i]}")
+        }
+    }
+
+    if !r.unresolved_imports.is_empty() {
+        out.push_line("Unresolved Imports (${r.unresolved_imports.len()}):")
+        for i in 0u64..r.unresolved_imports.len() {
+            out.push_line("  - ${r.unresolved_imports[i]}")
+        }
+    }
+
+    if !r.stub_counts.is_empty() {
+        out.push_line("Stub Counts (${r.stub_counts.len()}):")
+        for i in 0u64..r.stub_counts.len() {
+            let s = r.stub_counts[i]
+            out.push_line("  - ${stub_symbol_key(s)} [${s.kind}]: ${s.hits}")
         }
     }
 

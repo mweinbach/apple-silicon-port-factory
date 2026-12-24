@@ -1,0 +1,700 @@
+/// Unified, pure-Blood presentation hook and coordinator (`PresentHook` /
+/// `RunnerPresentPipeline`) matching Rust `crates/win32-rt/src/present.rs`,
+/// `crates/port-loader/src/run_limits.rs`, and `crates/win32-rt/src/hitch.rs`.
+///
+/// Combines in one caller-owned value (zero globals, zero TLS, zero GPU API
+/// imports):
+/// - `FrameBreakdown` phase recording (and optional range filtering)
+/// - `LiveCtlState` / `ControlDir` polling, hold/ramp ticks, and `status.json` updates
+/// - `--max-frames` one-shot exit limit (`FrameLimitTracker`)
+/// - `BootReport` `FirstPresent` milestone and frame counters
+/// - Pre-first-frame watchdog heartbeat (`PrePresentWatchdog.check_pre_present_hang`)
+/// - Optional `PORT_PRESENT_CAPTURE` / `PORT_PRESENT_CAPTURE_AT` screenshot scheduling
+namespace port_loader_diag
+
+/// Environment variable naming the base path for scheduled frame captures.
+pub const ENV_PRESENT_CAPTURE: str = "PORT_PRESENT_CAPTURE"
+
+/// Legacy alias for `PORT_PRESENT_CAPTURE`.
+pub const ENV_PRESENT_CAPTURE_LEGACY: str = "AW2_PRESENT_CAPTURE"
+
+/// Environment variable listing frames/ranges for `PORT_PRESENT_CAPTURE`.
+pub const ENV_PRESENT_CAPTURE_AT: str = "PORT_PRESENT_CAPTURE_AT"
+
+/// Legacy alias for `PORT_PRESENT_CAPTURE_AT`.
+pub const ENV_PRESENT_CAPTURE_AT_LEGACY: str = "AW2_PRESENT_CAPTURE_AT"
+
+/// Environment variable configuring the pre-first-frame stall threshold in ms.
+pub const ENV_STALL_MS: str = "PORT_STALL_MS"
+
+/// Default stall watchdog threshold in milliseconds (`2000 ms`, matching `hitch.rs`).
+pub const DEFAULT_STALL_THRESHOLD_MS: u64 = 2_000
+
+/// Maximum backoff step added between repeated pre-first-frame stall reports (30 s).
+priv const MAX_STALL_BACKOFF_NS: u64 = 30_000_000_000
+
+/// Graphics API that performed a swapchain presentation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PresentApi {
+    Unknown
+    D3d12
+    D3d11
+    Vulkan
+    D3d9
+    OpenGl
+}
+
+/// Decode a `PresentApi` tag byte (`0 = unknown`, `1 = d3d12`, `2 = d3d11`,
+/// `3 = vulkan`, `4 = d3d9`, `5 = opengl`).
+pub fn PresentApi.from_u8(v: u8) -> PresentApi {
+    match v {
+        1u8 => .D3d12
+        2u8 => .D3d11
+        3u8 => .Vulkan
+        4u8 => .D3d9
+        5u8 => .OpenGl
+        _ => .Unknown
+    }
+}
+
+/// Canonical lowercase wire label for `api`.
+pub fn PresentApi.as_str(api: PresentApi) -> str {
+    match api {
+        .Unknown => "unknown"
+        .D3d12 => "d3d12"
+        .D3d11 => "d3d11"
+        .Vulkan => "vulkan"
+        .D3d9 => "d3d9"
+        .OpenGl => "opengl"
+    }
+}
+
+/// Pre-first-frame / lifecycle heartbeat source (matching `hitch.rs`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HeartbeatKind {
+    None
+    Launch
+    LoaderMap
+    LoaderDllInit
+    LoaderEntry
+    MessagePump
+    Present
+}
+
+/// Canonical lowercase label for `kind`.
+pub fn HeartbeatKind.as_str(kind: HeartbeatKind) -> str {
+    match kind {
+        .None => "none"
+        .Launch => "launch"
+        .LoaderMap => "loader:map"
+        .LoaderDllInit => "loader:dll_init"
+        .LoaderEntry => "loader:entry"
+        .MessagePump => "message_pump"
+        .Present => "present"
+    }
+}
+
+/// Inclusive 1-based frame span `[start, end_inclusive]` for scheduled captures.
+@derive(Copy, Eq, Hash, Show)
+pub struct PresentCaptureRange {
+    pub start: u64
+    pub end_inclusive: u64
+}
+
+/// Parsed `PORT_PRESENT_CAPTURE` / `PORT_PRESENT_CAPTURE_AT` schedule.
+@derive(Eq, Show)
+pub struct PresentCaptureSchedule {
+    pub base_path: str
+    pub ranges: Vec<PresentCaptureRange>
+}
+
+/// Parse a comma-separated frame list supporting single frames (`1,30,120`),
+/// half-open ranges (`10..15`), and inclusive ranges (`10..=15`, `10-15`).
+pub fn parse_present_capture_ranges(spec: str) -> Vec<PresentCaptureRange> {
+    let out: Vec<PresentCaptureRange> = []
+    let parts = split_any_ascii(spec, b",")
+    for i in 0u64..parts.len() {
+        let tok = trim_ascii(parts[i])
+        if tok.is_empty() {
+            continue
+        }
+        if split_once_bytes(tok, b"..=") is .Some((a, b)) {
+            if (try parse_strict_u64(trim_ascii(a), "start")) is .Ok(lo)
+                && (try parse_strict_u64(trim_ascii(b), "end")) is .Ok(hi)
+                && lo <= hi
+            {
+                out.push(PresentCaptureRange { start: lo, end_inclusive: hi })
+            }
+        } else if split_once_bytes(tok, b"..") is .Some((a, b)) {
+            if (try parse_strict_u64(trim_ascii(a), "start")) is .Ok(lo)
+                && (try parse_strict_u64(trim_ascii(b), "end")) is .Ok(hi)
+                && lo < hi
+            {
+                out.push(PresentCaptureRange { start: lo, end_inclusive: hi - 1 })
+            }
+        } else if split_once_bytes(tok, b"-") is .Some((a, b)) {
+            if (try parse_strict_u64(trim_ascii(a), "start")) is .Ok(lo)
+                && (try parse_strict_u64(trim_ascii(b), "end")) is .Ok(hi)
+                && lo <= hi
+            {
+                out.push(PresentCaptureRange { start: lo, end_inclusive: hi })
+            }
+        } else if (try parse_strict_u64(tok, "frame")) is .Ok(n) {
+            out.push(PresentCaptureRange { start: n, end_inclusive: n })
+        }
+    }
+    out
+}
+
+/// Construct a validated `PresentCaptureSchedule` (empty `at_spec` defaults to `"1"`).
+pub fn PresentCaptureSchedule.parse(
+    base_path: str,
+    at_spec: str,
+) -> PresentCaptureSchedule fails { DiagError } {
+    let clean = trim_ascii(base_path)
+    validate_file_path(clean)?
+    let effective_at = if trim_ascii(at_spec).is_empty() { "1" } else { at_spec }
+    PresentCaptureSchedule {
+        base_path: clean
+        ranges: parse_present_capture_ranges(effective_at)
+    }
+}
+
+priv fn env_pair_nonempty(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) {
+        let t = trim_ascii(v)
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if std.sys.Env.var(legacy) is .Some(v) {
+        let t = trim_ascii(v)
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Load `PresentCaptureSchedule` from `PORT_PRESENT_CAPTURE` (or `AW2_PRESENT_CAPTURE`).
+pub fn PresentCaptureSchedule.from_env() -> Option<PresentCaptureSchedule> needs { std.sys.Env } fails { DiagError } {
+    let .Some(base) = env_pair_nonempty(ENV_PRESENT_CAPTURE, ENV_PRESENT_CAPTURE_LEGACY) else {
+        return .None
+    }
+    let at = env_pair_nonempty(ENV_PRESENT_CAPTURE_AT, ENV_PRESENT_CAPTURE_AT_LEGACY) ?? "1"
+    .Some(PresentCaptureSchedule.parse(base, at)?)
+}
+
+/// True when `frame` is scheduled for capture.
+pub fn PresentCaptureSchedule.matches(sched: PresentCaptureSchedule, frame: u64) -> bool {
+    for i in 0u64..sched.ranges.len() {
+        let r = sched.ranges[i]
+        if frame >= r.start && frame <= r.end_inclusive {
+            return true
+        }
+    }
+    false
+}
+
+/// Output PNG path for scheduled `frame` (`<base_path>_<frame>.png`).
+pub fn PresentCaptureSchedule.path_for(sched: PresentCaptureSchedule, frame: u64) -> str {
+    "${sched.base_path}_${frame}.png"
+}
+
+/// Pure, caller-owned `--max-frames` tracker guaranteeing `should_stop_now` fires
+/// at most once (matching `crates/port-loader/src/run_limits.rs`).
+@derive(Copy, Eq, Hash, Show)
+pub struct FrameLimitTracker {
+    priv frames_presented: u64
+    priv max_frames: u64
+    priv stop_triggered: bool
+}
+
+/// Construct a `FrameLimitTracker` (`None` or `Some(0)` means unlimited).
+pub fn FrameLimitTracker.new(max_frames: Option<u64>) -> FrameLimitTracker {
+    FrameLimitTracker {
+        frames_presented: 0
+        max_frames: max_frames ?? 0
+        stop_triggered: false
+    }
+}
+
+/// Record one presented frame and return `(new_total_frames, should_stop_now)`.
+pub fn FrameLimitTracker.record_frame(mut t: FrameLimitTracker) -> (u64, bool) {
+    t.frames_presented = std.u64.saturating_add(t.frames_presented, 1)
+    if t.max_frames > 0 && t.frames_presented >= t.max_frames && !t.stop_triggered {
+        t.stop_triggered = true
+        (t.frames_presented, true)
+    } else {
+        (t.frames_presented, false)
+    }
+}
+
+/// Claim the one-shot stop token for a non-frame stop reason (e.g. `quit` or timeout).
+pub fn FrameLimitTracker.claim_stop(mut t: FrameLimitTracker) -> bool {
+    if t.stop_triggered {
+        false
+    } else {
+        t.stop_triggered = true
+        true
+    }
+}
+
+/// True once any stop reason has been claimed.
+pub fn FrameLimitTracker.is_stopped(t: FrameLimitTracker) -> bool {
+    t.stop_triggered
+}
+
+/// Total presented frames recorded so far.
+pub fn FrameLimitTracker.frames_presented(t: FrameLimitTracker) -> u64 {
+    t.frames_presented
+}
+
+/// Configured frame limit (`None` when unlimited).
+pub fn FrameLimitTracker.max_frames(t: FrameLimitTracker) -> Option<u64> {
+    if t.max_frames > 0 { .Some(t.max_frames) } else { .None }
+}
+
+/// Diagnostic report emitted when no heartbeat or `Present` arrives before
+/// the pre-first-frame watchdog deadline expires.
+@derive(Eq, Show)
+pub struct PrePresentHangReport {
+    pub stalled_ns: u64
+    pub since_launch_ns: u64
+    pub last_heartbeat_kind: HeartbeatKind
+    pub last_heartbeat_seq: u64
+    pub last_stage_detail: str
+    pub report_count: u64
+}
+
+/// Pure, caller-owned pre-first-frame watchdog heartbeat tracker with
+/// exponential backoff (matching `crates/win32-rt/src/hitch.rs`).
+pub struct PrePresentWatchdog {
+    pub launch_ns: u64
+    pub stall_threshold_ns: u64
+    pub last_heartbeat_ns: u64
+    pub last_heartbeat_seq: u64
+    pub last_heartbeat_kind: HeartbeatKind
+    pub last_stage_detail: str
+    pub first_present_ns: Option<u64>
+    pub last_present_ns: u64
+    pub stall_reports: u64
+    priv watched_hb_seq: u64
+    priv next_threshold_ns: u64
+}
+
+/// Construct a `PrePresentWatchdog` anchored at `launch_ns` (`stall_threshold_ns == 0` disables).
+pub fn PrePresentWatchdog.new(launch_ns: u64, stall_threshold_ns: u64) -> PrePresentWatchdog {
+    PrePresentWatchdog {
+        launch_ns
+        stall_threshold_ns
+        last_heartbeat_ns: launch_ns
+        last_heartbeat_seq: 1
+        last_heartbeat_kind: .Launch
+        last_stage_detail: ""
+        first_present_ns: .None
+        last_present_ns: 0
+        stall_reports: 0
+        watched_hb_seq: 1
+        next_threshold_ns: stall_threshold_ns
+    }
+}
+
+/// Record a startup/lifecycle progress heartbeat, resetting the pre-present backoff.
+pub fn PrePresentWatchdog.heartbeat(
+    mut wd: PrePresentWatchdog,
+    kind: HeartbeatKind,
+    now_ns: u64,
+    detail: str,
+) {
+    wd.last_heartbeat_ns = now_ns
+    wd.last_heartbeat_kind = kind
+    wd.last_stage_detail = detail.clone()
+    wd.last_heartbeat_seq = std.u64.saturating_add(wd.last_heartbeat_seq, 1)
+    wd.watched_hb_seq = wd.last_heartbeat_seq
+    wd.next_threshold_ns = wd.stall_threshold_ns
+}
+
+/// Record a successful presentation at `now_ns`, disarming the pre-first-frame check.
+pub fn PrePresentWatchdog.note_present(mut wd: PrePresentWatchdog, now_ns: u64) {
+    if wd.first_present_ns.is_none() {
+        wd.first_present_ns = .Some(now_ns)
+    }
+    wd.last_present_ns = now_ns
+    wd.last_heartbeat_ns = now_ns
+    wd.last_heartbeat_kind = .Present
+    wd.last_heartbeat_seq = std.u64.saturating_add(wd.last_heartbeat_seq, 1)
+}
+
+/// Check whether execution has stalled before the first presented frame.
+/// Returns `.None` when disabled, after the first frame presents, or while
+/// `now_ns - last_heartbeat_ns` remains below the active (backed-off) threshold.
+pub fn PrePresentWatchdog.check_pre_present_hang(
+    mut wd: PrePresentWatchdog,
+    now_ns: u64,
+) -> Option<PrePresentHangReport> {
+    if wd.stall_threshold_ns == 0 || wd.first_present_ns.is_some() {
+        return .None
+    }
+    if wd.last_heartbeat_seq != wd.watched_hb_seq {
+        wd.watched_hb_seq = wd.last_heartbeat_seq
+        wd.next_threshold_ns = wd.stall_threshold_ns
+    }
+    let elapsed_ns = if now_ns >= wd.last_heartbeat_ns { now_ns - wd.last_heartbeat_ns } else { 0 }
+    if elapsed_ns < wd.next_threshold_ns {
+        return .None
+    }
+    wd.stall_reports = std.u64.saturating_add(wd.stall_reports, 1)
+    let since_launch = if now_ns >= wd.launch_ns { now_ns - wd.launch_ns } else { 0 }
+    let report = PrePresentHangReport {
+        stalled_ns: elapsed_ns
+        since_launch_ns: since_launch
+        last_heartbeat_kind: wd.last_heartbeat_kind
+        last_heartbeat_seq: wd.last_heartbeat_seq
+        last_stage_detail: wd.last_stage_detail.clone()
+        report_count: wd.stall_reports
+    }
+    let quad = std.u64.saturating_mul(wd.next_threshold_ns, 4)
+    let cap = std.u64.saturating_add(elapsed_ns, MAX_STALL_BACKOFF_NS)
+    let floor = std.u64.saturating_add(elapsed_ns, wd.stall_threshold_ns)
+    let clamped = std.num.min(quad, cap)
+    wd.next_threshold_ns = std.num.max(clamped, floor)
+    .Some(report)
+}
+
+/// Standalone pre-first-frame hang check wrapper over `PrePresentWatchdog`.
+pub fn check_pre_present_hang(
+    mut wd: PrePresentWatchdog,
+    now_ns: u64,
+) -> Option<PrePresentHangReport> {
+    wd.check_pre_present_hang(now_ns)
+}
+
+/// Reason a `RunnerPresentPipeline` requested clean termination on a frame.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PresentStopReason {
+    None
+    MaxFrames
+    LiveCtlQuit
+    External
+}
+
+/// Canonical lowercase wire label for `reason`.
+pub fn PresentStopReason.as_str(reason: PresentStopReason) -> str {
+    match reason {
+        .None => ""
+        .MaxFrames => "max_frames"
+        .LiveCtlQuit => "live_ctl_quit"
+        .External => "external"
+    }
+}
+
+/// Metadata supplied by a graphics backend on each completed swapchain present.
+pub struct PresentEvent {
+    pub api: PresentApi = .Unknown
+    pub hwnd: u64 = 0
+    pub now_ns: u64 = 0
+    pub present_ns: u64 = 0
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub sync_interval: u32 = 0u32
+    pub captured: bool = false
+    pub sample: Option<FrameSample> = .None
+}
+
+/// Decisions and queued actions returned after processing one presented frame.
+pub struct PresentOutcome {
+    pub frame: u64
+    pub is_first_frame: bool
+    pub dt_ns: u64
+    pub should_exit: bool
+    pub stop_reason: PresentStopReason
+    pub exit_code: i32
+    pub paused: bool
+    pub capture_path: Option<str>
+    pub actions: Vec<LiveCtlAction>
+    pub status_written: bool
+    pub control_errors: Vec<DiagError>
+}
+
+/// Configuration used to initialize a `RunnerPresentPipeline`.
+pub struct PresentPipelineConfig {
+    pub app_name: str
+    pub max_frames: Option<u64> = .None
+    pub launch_ns: u64 = 0
+    pub stall_threshold_ns: u64 = 2_000_000_000
+    pub breakdown_capacity: u64 = MAX_FRAMES
+    pub hitch_threshold_ns: u64 = DEFAULT_HITCH_THRESHOLD_NS
+    pub breakdown_range: Option<FrameRange> = .None
+    pub control_dir: Option<ControlDir> = .None
+    pub capture_schedule: Option<PresentCaptureSchedule> = .None
+    pub pid: u64 = 0
+}
+
+/// API-neutral per-present hook contract (D3D12, D3D11, Vulkan, D3D9, OpenGL).
+pub trait PresentHook {
+    fn handle_present(mut hook: Self, ev: PresentEvent) -> PresentOutcome
+}
+
+/// Unified pure-Blood present coordinator combining frame breakdown, live
+/// control, `--max-frames`, boot report, pre-first-frame watchdog, and
+/// scheduled/on-demand screenshot capture requests.
+pub struct RunnerPresentPipeline {
+    pub breakdown: FrameBreakdown
+    pub live_ctl: LiveCtlState
+    pub control_dir: Option<ControlDir>
+    pub limits: FrameLimitTracker
+    pub boot_report: BootReport
+    pub watchdog: PrePresentWatchdog
+    pub capture_schedule: Option<PresentCaptureSchedule>
+    pub last_api: PresentApi
+    pub last_hwnd: u64
+    pub stop_reason: PresentStopReason
+    pub pid: u64
+    priv pending_captures: Vec<str>
+    priv last_present_ns: Option<u64>
+}
+
+/// Construct a new `RunnerPresentPipeline` from `cfg`.
+pub fn RunnerPresentPipeline.new(move cfg: PresentPipelineConfig) -> RunnerPresentPipeline {
+    let breakdown = FrameBreakdown.with_config(cfg.breakdown_capacity, cfg.hitch_threshold_ns)
+    breakdown.set_frame_range(cfg.breakdown_range)
+    breakdown.set_target_exe(cfg.app_name)
+    RunnerPresentPipeline {
+        breakdown
+        live_ctl: LiveCtlState.new(cfg.launch_ns)
+        control_dir: cfg.control_dir
+        limits: FrameLimitTracker.new(cfg.max_frames)
+        boot_report: BootReport.new(cfg.app_name)
+        watchdog: PrePresentWatchdog.new(cfg.launch_ns, cfg.stall_threshold_ns)
+        capture_schedule: cfg.capture_schedule
+        last_api: .Unknown
+        last_hwnd: 0
+        stop_reason: .None
+        pid: cfg.pid
+        pending_captures: []
+        last_present_ns: .None
+    }
+}
+
+/// Record a pre-first-frame or lifecycle heartbeat on the embedded watchdog.
+pub fn RunnerPresentPipeline.heartbeat(
+    mut p: RunnerPresentPipeline,
+    kind: HeartbeatKind,
+    now_ns: u64,
+    detail: str,
+) {
+    p.watchdog.heartbeat(kind, now_ns, detail)
+}
+
+/// Check whether startup has stalled prior to the first presented frame.
+pub fn RunnerPresentPipeline.check_pre_present_hang(
+    mut p: RunnerPresentPipeline,
+    now_ns: u64,
+) -> Option<PrePresentHangReport> {
+    p.watchdog.check_pre_present_hang(now_ns)
+}
+
+/// Queue an on-demand screenshot path for the next available presented frame.
+pub fn RunnerPresentPipeline.queue_capture(mut p: RunnerPresentPipeline, path: str) {
+    p.pending_captures.push(path.clone())
+}
+
+/// Number of on-demand screenshot requests currently waiting for a frame.
+pub fn RunnerPresentPipeline.pending_capture_count(p: RunnerPresentPipeline) -> u64 {
+    p.pending_captures.len()
+}
+
+priv fn pop_first_string(mut xs: Vec<str>) -> Option<str> {
+    if xs.is_empty() {
+        return .None
+    }
+    let head = xs[0].clone()
+    let rest: Vec<str> = Vec.with_capacity(xs.len() - 1)
+    for i in 1u64..xs.len() {
+        rest.push(xs[i].clone())
+    }
+    xs = rest
+    .Some(head)
+}
+
+priv fn resolve_shot_for_pipeline(cd_opt: Option<ControlDir>, target: Option<str>) -> str {
+    match cd_opt {
+        .Some(cd) => {
+            if (try cd.resolve_screenshot_path(target)) is .Ok(resolved) {
+                return resolved
+            }
+        }
+        .None => {}
+    }
+    match target {
+        .Some(p) => p.clone()
+        .None => "frame.png"
+    }
+}
+
+/// Process one presented frame purely (without touching the filesystem),
+/// applying any caller-supplied `incoming_cmds`.
+pub fn RunnerPresentPipeline.on_present_pure(
+    mut p: RunnerPresentPipeline,
+    ev: PresentEvent,
+    incoming_cmds: [ControlCommand],
+) -> PresentOutcome {
+    let (frame, hit_max_frames) = p.limits.record_frame()
+    let is_first = frame == 1
+    let dt_ns = match p.last_present_ns {
+        .Some(prev) => if ev.now_ns >= prev { ev.now_ns - prev } else { 0 }
+        .None => if ev.now_ns >= p.watchdog.launch_ns { ev.now_ns - p.watchdog.launch_ns } else { 0 }
+    }
+    p.last_present_ns = .Some(ev.now_ns)
+    p.last_api = ev.api
+    p.last_hwnd = ev.hwnd
+    p.watchdog.note_present(ev.now_ns)
+
+    if is_first {
+        let elapsed_us = if ev.now_ns >= p.watchdog.launch_ns {
+            (ev.now_ns - p.watchdog.launch_ns) / 1_000
+        } else {
+            0
+        }
+        p.boot_report.record_milestone(.FirstPresent, elapsed_us, true, ev.api.as_str())
+        p.boot_report.first_present_ms = .Some(elapsed_us / 1_000)
+        if p.boot_report.graphics_api.is_empty() {
+            p.boot_report.graphics_api = ev.api.as_str()
+        }
+    }
+    p.boot_report.set_present_count(frame)
+
+    let sample = match ev.sample {
+        .Some(s) => s.clone()
+        .None => {
+            let s = FrameSample.new(frame)
+            if ev.present_ns > 0 {
+                s.add_phase(.Present, ev.present_ns)
+            }
+            s.total_ns = dt_ns
+            s
+        }
+    }
+    p.breakdown.record(move sample)
+
+    let actions: Vec<LiveCtlAction> = []
+    for i in 0u64..incoming_cmds.len() {
+        p.live_ctl.apply_command(incoming_cmds[i], mut actions)
+    }
+    p.live_ctl.tick_frame(frame, mut actions)
+
+    // Enqueue any screenshot requests emitted by live_ctl commands.
+    for i in 0u64..actions.len() {
+        if actions[i] is .RequestScreenshot { path } {
+            let resolved = resolve_shot_for_pipeline(p.control_dir, path)
+            p.pending_captures.push(resolved)
+        }
+    }
+
+    // Prefer on-demand `live_ctl` capture requests over scheduled `PORT_PRESENT_CAPTURE`.
+    let capture_path: Option<str> = match pop_first_string(mut p.pending_captures) {
+        .Some(path) => .Some(path)
+        .None => match p.capture_schedule {
+            .Some(sched) => if sched.matches(frame) { .Some(sched.path_for(frame)) } else { .None }
+            .None => .None
+        }
+    }
+    if capture_path is .Some(cp) {
+        p.live_ctl.capture.last_path = cp.clone()
+        p.live_ctl.capture.last_frame = frame
+        p.live_ctl.capture.last_status = "pending"
+        p.live_ctl.capture.state_seq = std.u64.saturating_add(p.live_ctl.capture.state_seq, 1)
+    }
+    p.live_ctl.capture.pending = p.pending_captures.len()
+
+    let should_exit = false
+    let stop_reason: PresentStopReason = .None
+    if hit_max_frames {
+        should_exit = true
+        stop_reason = .MaxFrames
+        p.stop_reason = .MaxFrames
+        p.boot_report.set_stop_reason("max_frames", "reached --max-frames limit")
+        p.boot_report.set_exit_code(0i32)
+    } else if p.live_ctl.quit_requested && p.limits.claim_stop() {
+        should_exit = true
+        stop_reason = .LiveCtlQuit
+        p.stop_reason = .LiveCtlQuit
+        p.boot_report.set_stop_reason("live_ctl_quit", "quit requested via live_ctl")
+        p.boot_report.set_exit_code(0i32)
+    }
+
+    PresentOutcome {
+        frame
+        is_first_frame: is_first
+        dt_ns
+        should_exit
+        stop_reason
+        exit_code: 0i32
+        paused: p.live_ctl.paused && p.live_ctl.step_remaining == 0u32
+        capture_path
+        actions
+        status_written: false
+        control_errors: []
+    }
+}
+
+/// Process one presented frame with filesystem-backed `ControlDir` polling
+/// (`cmd.txt` + `*.cmd`) and atomic `status.json` updates.
+pub fn RunnerPresentPipeline.on_present(
+    mut p: RunnerPresentPipeline,
+    ev: PresentEvent,
+) -> PresentOutcome needs { std.sys.Fs } {
+    let incoming: Vec<ControlCommand> = []
+    let errors: Vec<DiagError> = []
+    let had_cmd = false
+    if p.control_dir is .Some(cd) {
+        match (try cd.poll_all()) {
+            .Ok(batch) => {
+                for i in 0u64..batch.accepted.len() {
+                    had_cmd = true
+                    let cmds = batch.accepted[i].commands
+                    for ci in 0u64..cmds.len() {
+                        incoming.push(cmds[ci].clone())
+                    }
+                }
+                for i in 0u64..batch.rejected.len() {
+                    errors.push(batch.rejected[i].error.clone())
+                }
+            }
+            .Err(err) => {
+                if !(err is .NotFound { .. }) {
+                    errors.push(err)
+                }
+            }
+        }
+    }
+    let outcome = p.on_present_pure(ev, incoming.view_of())
+    if !errors.is_empty() {
+        p.live_ctl.last_error = errors[errors.len() - 1].message()
+    }
+    if p.control_dir is .Some(cd) && p.live_ctl.should_write_status(had_cmd, outcome.frame) {
+        let status = p.live_ctl.build_status(
+            p.pid,
+            ev.hwnd,
+            ev.api.as_str(),
+            outcome.frame,
+            ev.width,
+            ev.height,
+            ev.now_ns,
+            p.pending_captures.len(),
+        )
+        match (try cd.write_status(status)) {
+            .Ok(_) => outcome.status_written = true
+            .Err(err) => errors.push(err)
+        }
+    }
+    outcome.control_errors = errors
+    outcome
+}
+
+impl PresentHook for RunnerPresentPipeline {
+    fn handle_present(mut hook: RunnerPresentPipeline, ev: PresentEvent) -> PresentOutcome {
+        hook.on_present_pure(ev, [])
+    }
+}

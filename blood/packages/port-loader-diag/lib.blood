@@ -209,6 +209,298 @@ priv fn fmt_hex_u64_16(v: u64) -> str {
     s
 }
 
+/// Lowercase a single ASCII byte.
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// ASCII case-insensitive string equality (preserving non-ASCII bytes verbatim).
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0u64..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `haystack` contains `needle` under ASCII case-insensitive matching.
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.is_empty() {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let limit = hb.len() - nb.len()
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..nb.len() {
+            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the last occurrence of `needle` in `raw`, returning `raw.len()` if absent.
+priv fn find_last_byte(raw: [u8], needle: u8) -> u64 {
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == needle {
+            return i
+        }
+    }
+    raw.len()
+}
+
+/// Split `s` on the first occurrence of ASCII byte sequence `sep` without `str[a..b]`.
+priv fn split_once_bytes(s: str, sep: [u8]) -> Option<(str, str)> {
+    let raw: [u8] = s
+    if sep.is_empty() || sep.len() > raw.len() {
+        return .None
+    }
+    let limit = raw.len() - sep.len()
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..sep.len() {
+            if raw[i + j] != sep[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            let left = safe_bytes_to_str(raw, 0, i) ?? ""
+            let right = safe_bytes_to_str(raw, i + sep.len(), raw.len()) ?? ""
+            return .Some((left, right))
+        }
+    }
+    .None
+}
+
+/// Encode `bytes` as a lowercase hexadecimal string.
+priv fn hex_encode_lower(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        std.text.push_hex_u64(mut out, bytes[i].to_u64(), 2)
+    }
+    out
+}
+
+/// True when `s` consists strictly of `expected_len` ASCII hex digits.
+priv fn is_ascii_hex_of_len(s: str, expected_len: u64) -> bool {
+    let raw: [u8] = s
+    if raw.len() != expected_len {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_hexdigit(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse an unsigned decimal `u64` (digits only, no leading `+`).
+priv fn parse_strict_u64(tok: str, label: str) -> u64 fails { DiagError } {
+    let raw: [u8] = tok
+    if raw.is_empty() {
+        fail .InvalidInput { message: "missing $label" }
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw[i]) {
+            fail .InvalidInput { message: "invalid $label '$tok'" }
+        }
+    }
+    try {
+        std.num.parse_u64(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
+        std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
+    }
+}
+
+/// Parse an unsigned decimal `u32` (digits only, including `0`).
+priv fn parse_strict_u32(tok: str, label: str) -> u32 fails { DiagError } {
+    let raw: [u8] = tok
+    if raw.is_empty() {
+        fail .InvalidInput { message: "missing $label" }
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw[i]) {
+            fail .InvalidInput { message: "invalid $label '$tok'" }
+        }
+    }
+    try {
+        std.num.parse_u32(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
+        std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
+    }
+}
+
+/// Parse an unsigned decimal `u8` (digits only, including `0`).
+priv fn parse_strict_u8(tok: str, label: str) -> u8 fails { DiagError } {
+    let raw: [u8] = tok
+    if raw.is_empty() {
+        fail .InvalidInput { message: "missing $label" }
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw[i]) {
+            fail .InvalidInput { message: "invalid $label '$tok'" }
+        }
+    }
+    try {
+        std.num.parse_u8(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
+        std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
+    }
+}
+
+priv fn is_strict_signed_digits(tok: str) -> bool {
+    let raw: [u8] = tok
+    if raw.is_empty() {
+        return false
+    }
+    let start: u64 = if raw[0] == '-' || raw[0] == '+' { 1 } else { 0 }
+    if start >= raw.len() {
+        return false
+    }
+    for i in start..raw.len() {
+        if !std.text.is_ascii_digit(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse a signed decimal `i32`.
+priv fn parse_strict_i32(tok: str, label: str) -> i32 fails { DiagError } {
+    if !is_strict_signed_digits(tok) {
+        fail .InvalidInput { message: "invalid $label '$tok'" }
+    }
+    try {
+        std.num.parse_i32(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
+        std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
+    }
+}
+
+/// Parse a signed decimal `i16`.
+priv fn parse_strict_i16(tok: str, label: str) -> i16 fails { DiagError } {
+    if !is_strict_signed_digits(tok) {
+        fail .InvalidInput { message: "invalid $label '$tok'" }
+    }
+    try {
+        std.num.parse_i16(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
+        std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
+    }
+}
+
+/// Parse a finite `f64`, normalizing `-0.0` to `+0.0`.
+priv fn parse_finite_f64(tok: str, label: str) -> f64 fails { DiagError } {
+    if tok.is_empty() {
+        fail .InvalidInput { message: "missing $label" }
+    }
+    let v = try {
+        std.num.parse_f64(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
+    }
+    if !std.f64.is_finite(v) {
+        fail .InvalidInput { message: "non-finite $label '$tok'" }
+    }
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Parse a `u64` in decimal or `0x`/`0X` hexadecimal.
+priv fn parse_u64_hex_or_dec(tok: str, label: str) -> u64 fails { DiagError } {
+    let raw: [u8] = tok
+    if raw.len() >= 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
+        if raw.len() == 2 {
+            fail .InvalidInput { message: "empty hex $label '$tok'" }
+        }
+        for i in 2u64..raw.len() {
+            if !std.text.is_ascii_hexdigit(raw[i]) {
+                fail .InvalidInput { message: "invalid hex $label '$tok'" }
+            }
+        }
+        let hex_str = safe_bytes_to_str(raw, 2, raw.len()) ?? ""
+        return try {
+            std.num.parse_u64_radix(hex_str, 16u8)?
+        } catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "invalid hex $label '$tok'" }
+            std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
+        }
+    }
+    parse_strict_u64(tok, label)?
+}
+
+/// Split `s` on any ASCII separator in `seps`, returning owned pieces.
+priv fn split_any_ascii(s: str, seps: [u8]) -> Vec<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0u64..n {
+        let is_sep = for si in 0u64..seps.len() {
+            if raw[i] == seps[si] {
+                break true
+            }
+        } else {
+            false
+        }
+        if is_sep {
+            out.push(safe_bytes_to_str(raw, start, i) ?? "")
+            start = i + 1
+        }
+    }
+    out.push(safe_bytes_to_str(raw, start, n) ?? "")
+    out
+}
+
+/// Extract the trimmed remainder of `trimmed` starting right after its first ASCII-whitespace-delimited token.
+priv fn rest_after_first_token(trimmed: str) -> str {
+    let raw: [u8] = trimmed
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n && !is_ascii_ws(raw[pos]) {
+        pos += 1
+    }
+    while pos < n && is_ascii_ws(raw[pos]) {
+        pos += 1
+    }
+    trim_ascii(safe_bytes_to_str(raw, pos, n) ?? "")
+}
+
+/// Map `factory_doctor.DoctorError` to `DiagError`.
+priv fn map_doctor_err(err: factory_doctor.DoctorError) -> DiagError {
+    match err {
+        .InvalidPath { path, reason } => .InvalidPath { path: path.clone(), reason: reason.clone() }
+        .PathTraversal { path, reason } => .PathTraversal { path: path.clone(), reason: reason.clone() }
+        .NotFound { item } => .NotFound { path: item.clone() }
+        .LimitExceeded { context, actual, limit } => .FileTooLarge { path: context.clone(), actual, limit }
+        other => .InvalidInput { message: other.to_string() }
+    }
+}
+
 /// Compute `floor(num * 10000 / den)` in exact 128-bit arithmetic, returning `10000`
 /// when `den == 0` or `num >= den`. Never overflows or divides by zero.
 pub fn ratio_bps(num: u64, den: u64) -> u32 {

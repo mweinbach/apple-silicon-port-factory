@@ -952,3 +952,795 @@ test "PrewarmWorklist to_json handles huge estimated_count without overflow" {
     assert doc.root().get("cached_count") is .Some(cc) && cc.as_u64() == .Some(0)
     assert doc.root().get("duplicates_skipped") is .Some(ds) && ds.as_u64() == .Some(7)
 }
+
+
+// ---------------------------------------------------------------------------
+// 6. LiveCtl Rust live_ctl.rs / live_probe.py parity tests
+// ---------------------------------------------------------------------------
+
+test "live ctl parses all rust live_ctl and live_probe verbs and rejects malformed lines" {
+    let script = "# live_probe script\nshot\nSHOT out/probe_f0.png\nshot /tmp/my cap.png\nwait_captures\nflush_captures 0\ndrain_captures 999999\nwait_captures 2500\nkey w\nkey w 60\nkey return 5\nkey w 1\nkey w 0\nkey SHIFT down\nkey esc up\nkey w 50ms\nkey 0x41 12\nmouse 12.5 -4.0\nmouse 100 -50 10\nmoveto 320 240\nmoveto -10 0\nclick\nclick left\nclick right 4\nclick m 2\nwheel -120\nwheel 240 3\npad 1000 -2000 300 -400 128 255 a+rb,start 20\npad 0 0 0 0 0 0 none\npad a 1\npad lx -16000 5\npad rt 255\npad buttons x|y\nrelease\ngpunan\nnantrace on\nnantrace off\nnantrace clear\nnantrace range 0x1000..0x2000\nnantrace watch 0x1000 64\nnantrace stores on\nquit\n"
+    let cmds = parse_commands(script)?
+    assert cmds.len() == 41
+    assert cmds[0] == .Screenshot
+    assert cmds[1] == .ScreenshotTo { path: "out/probe_f0.png" }
+    assert cmds[2] == .ScreenshotTo { path: "/tmp/my cap.png" }
+    assert cmds[3] == .WaitCaptures { timeout_ms: 5_000 }
+    assert cmds[4] == .WaitCaptures { timeout_ms: 1 }
+    assert cmds[5] == .WaitCaptures { timeout_ms: 60_000 }
+    assert cmds[6] == .WaitCaptures { timeout_ms: 2_500 }
+    assert cmds[7] is .KeyHold { vk: 0x57u32, frames: 8u32, duration_ms: 0u32, .. }
+    assert cmds[8] is .KeyHold { vk: 0x57u32, frames: 60u32, .. }
+    assert cmds[9] is .KeyHold { vk: 0x0Du32, frames: 5u32, .. }
+    // Bare "1" on `key` is a 1-frame hold (matching Rust live_ctl.rs), not boolean down.
+    assert cmds[10] is .KeyHold { vk: 0x57u32, frames: 1u32, .. }
+    assert cmds[11] is .KeyHold { vk: 0x57u32, frames: 1u32, .. }
+    assert cmds[12] == .InjectKey { vk: 0xA0u32, down: true }
+    assert cmds[13] == .InjectKey { vk: 0x1Bu32, down: false }
+    assert cmds[14] is .KeyHold { vk: 0x57u32, frames: 4u32, duration_ms: 50u32, .. }
+    assert cmds[15] is .KeyHold { vk: 0x41u32, frames: 12u32, .. }
+    assert cmds[16] is .MouseMove { frames: 1u32, .. }
+    assert cmds[17] is .MouseMove { frames: 10u32, .. }
+    if cmds[16] is .MouseMove { dx_bits, dy_bits, .. } {
+        assert test_approx_eq(decode_delta_bits(dx_bits), 12.5, 1e-9)
+        assert test_approx_eq(decode_delta_bits(dy_bits), -4.0, 1e-9)
+    }
+    assert cmds[18] == .MouseMoveTo { x: 320i32, y: 240i32 }
+    assert cmds[19] == .MouseMoveTo { x: -10i32, y: 0i32 }
+    assert cmds[20] == .Click { button: .Left, frames: 6u32 }
+    assert cmds[21] == .Click { button: .Left, frames: 6u32 }
+    assert cmds[22] == .Click { button: .Right, frames: 4u32 }
+    assert cmds[23] == .Click { button: .Middle, frames: 2u32 }
+    assert cmds[24] == .Wheel { delta: -120i32, frames: 1u32 }
+    assert cmds[25] == .Wheel { delta: 240i32, frames: 3u32 }
+    assert cmds[26] == .PadState {
+        lx: 1000i16
+        ly: -2000i16
+        rx: 300i16
+        ry: -400i16
+        lt: 128u8
+        rt: 255u8
+        buttons: PAD_BTN_A | PAD_BTN_RIGHT_SHOULDER | PAD_BTN_START
+        frames: 20u32
+    }
+    assert cmds[27] is .PadState { buttons: 0u16, frames: 15u32, .. }
+    assert cmds[28] == .PadField { field: "a", value: "1", frames: 15u32 }
+    assert cmds[29] == .PadField { field: "lx", value: "-16000", frames: 5u32 }
+    assert cmds[30] == .PadField { field: "rt", value: "255", frames: 15u32 }
+    assert cmds[31] == .PadField { field: "buttons", value: "x|y", frames: 15u32 }
+    assert cmds[32] == .Release
+    assert cmds[33] == .GpuNanScan
+    assert cmds[34] == .NanTrace { action: "on", arg1: "", arg2: "" }
+    assert cmds[35] == .NanTrace { action: "off", arg1: "", arg2: "" }
+    assert cmds[36] == .NanTrace { action: "clear", arg1: "", arg2: "" }
+    assert cmds[37] == .NanTrace { action: "range", arg1: "0x1000..0x2000", arg2: "" }
+    assert cmds[38] == .NanTrace { action: "watch", arg1: "0x1000", arg2: "64" }
+    assert cmds[39] == .NanTrace { action: "stores", arg1: "1", arg2: "" }
+    assert cmds[40] == .Quit
+
+    for i in 0u64..cmds.len() {
+        validate_command(cmds[i])?
+        let _ = std.json.Doc.parse(cmds[i].to_json())?
+    }
+
+    assert lookup_live_key("w") == .Some(LiveKeySpec { mac_code: 0x0Du16, vk: 0x57u16, ch: 0x77u16 })
+    assert lookup_live_key("SHIFT") == .Some(LiveKeySpec { mac_code: 0x38u16, vk: 0xA0u16, ch: 0u16 })
+    assert lookup_live_key("enter") == .Some(LiveKeySpec { mac_code: 0x24u16, vk: 0x0Du16, ch: 0x0Du16 })
+    assert lookup_live_key("unknown_key").is_none()
+    assert parse_pad_buttons("a+rb,start") == (PAD_BTN_A | PAD_BTN_RIGHT_SHOULDER | PAD_BTN_START)
+    assert parse_pad_buttons("lthumb+rthumb") == (PAD_BTN_LEFT_THUMB | PAD_BTN_RIGHT_THUMB)
+    assert parse_pad_buttons("none") == 0u16
+
+    let bad: [str; 16] = [
+        "shot ../escape.png",
+        "shot sub\\a.png",
+        "wait_captures abc",
+        "wait_captures 1 2",
+        "key",
+        "key bogus_key 5",
+        "key w 0ms",
+        "mouse NaN 0",
+        "mouse 1",
+        "moveto 1",
+        "click bogus",
+        "wheel",
+        "pad onlyone",
+        "pad bogus 1",
+        "release extra",
+        "nantrace watch 0x10",
+    ]
+    for i in 0u64..bad.len() {
+        assert (try parse_command_line(bad[i])).is_err()
+    }
+}
+
+test "live ctl atomic status json schema and single consumption of cmd txt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("port_loader_diag_status_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cd = ControlDir.new(std.path.join(tmp.path(), "ctl"))?
+        cd.ensure_dir()?
+
+        let cmd_path = cd.resolve_child(DEFAULT_COMMAND_FILE)?
+        std.sys.write_text(cmd_path, "shot frame1.png\nkey w 2\n")?
+        let first = cd.poll_default()?
+        assert first is .Some(list) && list.len() == 2
+        // Consumed once; second poll returns None and zero stray `.consuming.*` files remain.
+        assert cd.poll_default()?.is_none()
+        assert std.sys.Fs.list(cd.dir())?.is_empty()
+
+        // Writing a fresh cmd.txt after consumption delivers only the new command.
+        std.sys.write_text(cmd_path, "release\n")?
+        assert cd.poll_default()? == .Some([.Release])
+        assert cd.poll_default()?.is_none()
+
+        // Invalid cmd.txt is rejected and preserved without leaving `.consuming.*` behind.
+        std.sys.write_text(cmd_path, "moveto bad\n")?
+        assert (try cd.poll_default()) is .Err(.InvalidInput { .. })
+        assert std.sys.Fs.exists(cmd_path)?
+        let leftover = std.sys.Fs.list(cd.dir())?
+        assert leftover.len() == 1 && leftover[0].name == DEFAULT_COMMAND_FILE
+        std.sys.Fs.remove(cmd_path)?
+
+        // Drive LiveCtlState and verify atomic status.json matches Rust live_ctl.rs + live_probe.py.
+        let st = LiveCtlState.new(1_000_000_000)
+        st.capture = LiveCaptureStats {
+            state_seq: 7
+            pending: 1
+            in_flight: 2
+            in_flight_bytes: 16_384
+            max_in_flight: 4
+            max_in_flight_bytes: 134_217_728
+            accepted: 5
+            completed: 2
+            dropped: 1
+            failed: 1
+            last_id: 6
+            last_frame: 120
+            last_status: "failed"
+            last_path: "out/shot \"a\".png"
+            last_error: "disk full"
+        }
+        let actions: Vec<LiveCtlAction> = []
+        st.apply_command(parse_command_line("key w 2")?.unwrap_or(.Status), mut actions)
+        st.apply_command(parse_command_line("pad a 1 3")?.unwrap_or(.Status), mut actions)
+        st.apply_command(parse_command_line("mouse 20 0 2")?.unwrap_or(.Status), mut actions)
+        assert st.active_key_count() == 1 && st.mouse_remaining() == 2u32 && st.pad_remaining() == 3u32
+        assert st.should_write_status(true, 12)
+        assert !st.should_write_status(false, 12) || st.capture.state_seq == 7
+
+        let snap = st.build_status(4242, 0x1234, "d3d12", 121, 1920u32, 1080u32, 3_500_000_000, 1)
+        cd.write_status(snap)?
+        assert !st.should_write_status(false, 12)
+        assert st.should_write_status(false, 15)
+
+        let raw = std.sys.Fs.read_text(cd.resolve_child(DEFAULT_STATUS_FILE)?)?
+        let doc = std.json.Doc.parse(raw)?
+        let root = doc.root()
+        assert root.get("pid") is .Some(v) && v.as_u64() == .Some(4242)
+        assert root.get("frame") is .Some(v) && v.as_u64() == .Some(121)
+        assert root.get("presents") is .Some(v) && v.as_u64() == .Some(121)
+        assert root.get("uptime_ms") is .Some(v) && v.as_u64() == .Some(2_500)
+        assert root.get("hwnd") is .Some(v) && v.as_u64() == .Some(0x1234)
+        assert root.get("api") is .Some(v) && v.as_str() == .Some("d3d12")
+        assert root.get("width") is .Some(v) && v.as_u64() == .Some(1920)
+        assert root.get("height") is .Some(v) && v.as_u64() == .Some(1080)
+        assert root.get("paused") is .Some(v) && v.as_bool() == .Some(false)
+        assert root.get("quit_requested") is .Some(v) && v.as_bool() == .Some(false)
+        assert root.get("pending_captures") is .Some(v) && v.as_u64() == .Some(1)
+        assert root.get("last_capture") is .Some(v) && v.as_str() == .Some("out/shot \"a\".png")
+        assert root.get("last_cmd") is .Some(v) && v.as_str() == .Some("mouse")
+        assert root.get("error") is .Some(v) && v.as_str() == .Some("")
+        assert root.get("cmds") is .Some(v) && v.as_u64() == .Some(3)
+        assert root.get("active_keys") is .Some(v) && v.as_u64() == .Some(1)
+        assert root.get("mouse_rem") is .Some(v) && v.as_u64() == .Some(2)
+        assert root.get("pad_rem") is .Some(v) && v.as_u64() == .Some(3)
+        assert root.get("capture") is .Some(cap)
+            && cap.get("in_flight") is .Some(c1) && c1.as_u64() == .Some(2)
+            && cap.get("last_status") is .Some(c2) && c2.as_str() == .Some("failed")
+            && cap.get("last_error") is .Some(c3) && c3.as_str() == .Some("disk full")
+
+        // Atomic write left only status.json in ctl/.
+        let files = std.sys.Fs.list(cd.dir())?
+        assert files.len() == 1 && files[0].name == DEFAULT_STATUS_FILE
+
+        // `release` clears all held inputs cleanly.
+        let rel_actions: Vec<LiveCtlAction> = []
+        st.release_all(mut rel_actions)
+        assert st.active_key_count() == 0 && st.mouse_remaining() == 0u32 && st.pad_remaining() == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. RunnerPresentPipeline & watchdog tests
+// ---------------------------------------------------------------------------
+
+test "present pipeline handles watchdog first frame captures live ctl and max frames" {
+    let sched = PresentCaptureSchedule.parse("out/cap", "1, 2, 10..12, 20..=21, 30-31")?
+    assert sched.matches(1) && sched.matches(2) && !sched.matches(3)
+    assert sched.matches(10) && sched.matches(11) && !sched.matches(12)
+    assert sched.matches(20) && sched.matches(21) && !sched.matches(22)
+    assert sched.matches(30) && sched.matches(31) && !sched.matches(32)
+    assert sched.path_for(1) == "out/cap_1.png"
+
+    let env_cap = std.sys.EnvMap.from([
+        (ENV_PRESENT_CAPTURE, "shots/frame"),
+        (ENV_PRESENT_CAPTURE_AT, "4"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_cap) } {
+        let from_e = PresentCaptureSchedule.from_env()?
+        assert from_e is .Some(s) && s.matches(4) && !s.matches(1) && s.path_for(4) == "shots/frame_4.png"
+    }
+
+    provide { std.sys.MemFs } {
+        let cd = ControlDir.new("/ctl")?
+        cd.ensure_dir()?
+        let pipe = RunnerPresentPipeline.new(PresentPipelineConfig {
+            app_name: "sample_app"
+            max_frames: .Some(3)
+            launch_ns: 1_000_000_000
+            stall_threshold_ns: 500_000_000
+            control_dir: .Some(cd)
+            capture_schedule: .Some(sched)
+            pid: 99
+        })
+
+        // Watchdog stays quiet before deadline and resets on heartbeat.
+        assert pipe.check_pre_present_hang(1_400_000_000).is_none()
+        pipe.heartbeat(.LoaderMap, 1_400_000_000, "mapping main image")
+        assert pipe.check_pre_present_hang(1_800_000_000).is_none()
+        // Fires once past 500 ms since heartbeat, then backs off 4x to 2000 ms.
+        let hang1 = pipe.check_pre_present_hang(1_950_000_000)
+        assert hang1 is .Some(h1) && h1.report_count == 1 && h1.last_heartbeat_kind == .LoaderMap
+        assert pipe.check_pre_present_hang(2_500_000_000).is_none()
+        assert pipe.check_pre_present_hang(3_500_000_000) is .Some(h2) && h2.report_count == 2
+
+        // Frame 1: records FirstPresent milestone, disarms pre-present hang check,
+        // picks scheduled capture, writes status.json.
+        let o1 = pipe.on_present(PresentEvent {
+            api: .D3d12
+            hwnd: 0x10
+            now_ns: 3_600_000_000
+            present_ns: 1_000_000
+            width: 1280u32
+            height: 720u32
+        })
+        assert o1.frame == 1 && o1.is_first_frame && !o1.should_exit && o1.status_written
+        assert o1.capture_path == .Some("out/cap_1.png")
+        assert pipe.check_pre_present_hang(99_000_000_000).is_none()
+        assert pipe.boot_report.first_present_ms == .Some(2_600)
+        assert pipe.boot_report.furthest_stage() == .Some(.FirstPresent)
+        assert pipe.boot_report.presents == 1
+
+        // Frame 2: on-demand `shot custom.png` takes precedence over scheduled capture on frame 2.
+        std.sys.write_text("/ctl/cmd.txt", "shot custom.png\nkey w 2\nmouse 10 0 2\n")?
+        let o2 = pipe.on_present(PresentEvent {
+            api: .D3d12
+            hwnd: 0x10
+            now_ns: 3_616_000_000
+            present_ns: 500_000
+            width: 1280u32
+            height: 720u32
+        })
+        assert o2.frame == 2 && !o2.is_first_frame && !o2.should_exit && o2.status_written
+        assert o2.capture_path == .Some("/ctl/custom.png")
+        assert !std.sys.Fs.exists("/ctl/cmd.txt")?
+        assert o2.control_errors.is_empty()
+        assert o2.dt_ns == 16_000_000
+
+        // Frame 3: hits --max-frames 3 once, emits key release on tick.
+        let o3 = pipe.on_present(PresentEvent {
+            api: .D3d12
+            hwnd: 0x10
+            now_ns: 3_632_000_000
+            present_ns: 500_000
+        })
+        assert o3.frame == 3 && o3.should_exit && o3.stop_reason == .MaxFrames && o3.exit_code == 0i32
+        assert o3.capture_path.is_none()
+        assert pipe.boot_report.stop_reason == "max_frames"
+        assert pipe.boot_report.exit_code == .Some(0i32)
+
+        // Subsequent frame does not re-trigger should_exit.
+        let o4 = pipe.on_present(PresentEvent { api: .D3d12, now_ns: 3_648_000_000 })
+        assert o4.frame == 4 && !o4.should_exit
+        assert pipe.breakdown.len() == 4
+    }
+
+    // LiveCtl `quit` stops cleanly when max_frames is unlimited.
+    let qpipe = RunnerPresentPipeline.new(PresentPipelineConfig { app_name: "sample_app" })
+    let qo = qpipe.on_present_pure(PresentEvent { api: .Vulkan, now_ns: 100 }, [.Quit])
+    assert qo.should_exit && qo.stop_reason == .LiveCtlQuit && qo.exit_code == 0i32
+
+    // Disabled watchdog never reports a hang.
+    let wd_off = PrePresentWatchdog.new(0, 0)
+    assert check_pre_present_hang(mut wd_off, std.u64.MAX).is_none()
+
+    // Trait dispatch via `PresentHook`.
+    let hpipe = RunnerPresentPipeline.new(PresentPipelineConfig { app_name: "hook_app" })
+    let ho = PresentHook.handle_present(mut hpipe, PresentEvent { api: .D3d11, now_ns: 500 })
+    assert ho.frame == 1 && ho.is_first_frame
+}
+
+// ---------------------------------------------------------------------------
+// 8. PlayStation PC SDK MSI/CAB extractor tests
+// ---------------------------------------------------------------------------
+
+priv fn test_build_uncompressed_cab(files: [(str, Vec<u8>)]) -> Vec<u8> {
+    let folder = std.bytes.Bytes.new()
+    let fentries = std.bytes.Bytes.new()
+    let uoff: u32 = 0u32
+    for i in 0u64..files.len() {
+        let name = files[i].0
+        let data = files[i].1
+        let len = data.len().to_u32()
+        fentries.push_u32_le(len)
+        fentries.push_u32_le(uoff)
+        fentries.push_u16_le(0u16)
+        fentries.push_u16_le(0u16)
+        fentries.push_u16_le(0u16)
+        fentries.push_u16_le(0x0080u16)
+        fentries.push_str(name)
+        fentries.push_byte(0u8)
+        folder.push_bytes(data.view_of())
+        uoff += len
+    }
+    let payload = std.bytes.Bytes.into_vec(move folder)
+    let plen = payload.len().to_u32()
+    let csum = factory_doctor.msi_cab.cab_checksum(payload.view_of()) ^ (plen | (plen << 16))
+    let coff_files: u32 = 44u32
+    let coff_data = coff_files + fentries.len().to_u32()
+    let cb_cabinet = coff_data + 8u32 + plen
+    let out = std.bytes.Bytes.with_capacity(cb_cabinet.to_u64())
+    out.push_bytes(b"MSCF")
+    out.push_u32_le(0u32)
+    out.push_u32_le(cb_cabinet)
+    out.push_u32_le(0u32)
+    out.push_u32_le(coff_files)
+    out.push_u32_le(0u32)
+    out.push_byte(3u8)
+    out.push_byte(1u8)
+    out.push_u16_le(1u16)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(coff_data)
+    out.push_u16_le(1u16)
+    out.push_u16_le(factory_doctor.msi_cab.TCOMP_TYPE_NONE)
+    out.push_bytes(fentries.view_of())
+    out.push_u32_le(csum)
+    out.push_u16_le(plen.to_u16())
+    out.push_u16_le(plen.to_u16())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_build_mszip_cab(files: [(str, Vec<u8>)]) -> Vec<u8> {
+    let folder = std.bytes.Bytes.new()
+    let fentries = std.bytes.Bytes.new()
+    let uoff: u32 = 0u32
+    for i in 0u64..files.len() {
+        let name = files[i].0
+        let data = files[i].1
+        let len = data.len().to_u32()
+        fentries.push_u32_le(len)
+        fentries.push_u32_le(uoff)
+        fentries.push_u16_le(0u16)
+        fentries.push_u16_le(0u16)
+        fentries.push_u16_le(0u16)
+        fentries.push_u16_le(0x0080u16)
+        fentries.push_str(name)
+        fentries.push_byte(0u8)
+        folder.push_bytes(data.view_of())
+        uoff += len
+    }
+    let raw = std.bytes.Bytes.into_vec(move folder)
+    let comp = std.compress.deflate.deflate(raw.view_of())
+    let payload_b = std.bytes.Bytes.with_capacity(2 + comp.len())
+    payload_b.push_byte('C')
+    payload_b.push_byte('K')
+    payload_b.push_bytes(comp.view_of())
+    let payload = std.bytes.Bytes.into_vec(move payload_b)
+    let plen = payload.len().to_u32()
+    let ulen = raw.len().to_u32()
+    let csum = factory_doctor.msi_cab.cab_checksum(payload.view_of()) ^ (plen | (ulen << 16))
+    let coff_files: u32 = 44u32
+    let coff_data = coff_files + fentries.len().to_u32()
+    let cb_cabinet = coff_data + 8u32 + plen
+    let out = std.bytes.Bytes.with_capacity(cb_cabinet.to_u64())
+    out.push_bytes(b"MSCF")
+    out.push_u32_le(0u32)
+    out.push_u32_le(cb_cabinet)
+    out.push_u32_le(0u32)
+    out.push_u32_le(coff_files)
+    out.push_u32_le(0u32)
+    out.push_byte(3u8)
+    out.push_byte(1u8)
+    out.push_u16_le(1u16)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(coff_data)
+    out.push_u16_le(1u16)
+    out.push_u16_le(factory_doctor.msi_cab.TCOMP_TYPE_MSZIP)
+    out.push_bytes(fentries.view_of())
+    out.push_u32_le(csum)
+    out.push_u16_le(plen.to_u16())
+    out.push_u16_le(ulen.to_u16())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_msi_i16(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_le(v.to_u16() ^ 0x8000u16)
+}
+
+priv fn test_build_pspc_fixture_msi(
+    version: str,
+    second_cabinet: str,
+    sdk_bytes: [u8],
+    pad_bytes: [u8],
+    use_mszip: bool,
+) -> Vec<u8> fails { ms_cfb.CfbError } {
+    // 1-based string pool:
+    // 1=Property 2=Value 3=File 4=FileName 5=Sequence 6=Media 7=LastSequence 8=Cabinet
+    // 9=ProductVersion 10=version 11=sdk_key 12="SDK~1.DLL|PsPcSdk.dll"
+    // 13=pad_key 14="libScePad.dll" 15="#first" 16=second_cabinet
+    let pool: [str; 16] = [
+        "Property", "Value", "File", "FileName", "Sequence",
+        "Media", "LastSequence", "Cabinet", "ProductVersion", version.clone(),
+        "sdk_key", "SDK~1.DLL|PsPcSdk.dll", "pad_key", "libScePad.dll",
+        "#first", second_cabinet.clone(),
+    ]
+    let sp = std.bytes.Bytes.new()
+    let sd = std.bytes.Bytes.new()
+    sp.push_u32_le(1252u32) // 16-bit string refs
+    for i in 0u64..pool.len() {
+        let s = pool[i]
+        sp.push_u16_le(s.len().to_u16())
+        sp.push_u16_le(1u16)
+        sd.push_str(s)
+    }
+
+    // _Columns: Property(1:Property,2:Value), File(1:File,2:FileName,3:Sequence), Media(1:LastSequence,2:Cabinet)
+    let col_tbls: [u16; 7] = [1u16, 1u16, 3u16, 3u16, 3u16, 6u16, 6u16]
+    let col_nums: [i16; 7] = [1i16, 2i16, 1i16, 2i16, 3i16, 1i16, 2i16]
+    let col_names: [u16; 7] = [1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 8u16]
+    let col_types: [i16; 7] = [0x2840i16, 0x0840i16, 0x2840i16, 0x0840i16, 0x0002i16, 0x2002i16, 0x0840i16]
+    let cols = std.bytes.Bytes.new()
+    for i in 0u64..7u64 { cols.push_u16_le(col_tbls[i]) }
+    for i in 0u64..7u64 { test_msi_i16(mut cols, col_nums[i]) }
+    for i in 0u64..7u64 { cols.push_u16_le(col_names[i]) }
+    for i in 0u64..7u64 { test_msi_i16(mut cols, col_types[i]) }
+
+    let prop = std.bytes.Bytes.new()
+    prop.push_u16_le(9u16)
+    prop.push_u16_le(10u16)
+
+    // File rows (2 rows): (pad_key, libScePad.dll, seq=6), (sdk_key, SDK~1.DLL|PsPcSdk.dll, seq=2)
+    let file_tbl = std.bytes.Bytes.new()
+    file_tbl.push_u16_le(13u16)
+    file_tbl.push_u16_le(11u16)
+    file_tbl.push_u16_le(14u16)
+    file_tbl.push_u16_le(12u16)
+    test_msi_i16(mut file_tbl, 6i16)
+    test_msi_i16(mut file_tbl, 2i16)
+
+    // Media rows deliberately list later range first: (8, second_cabinet), (4, #first)
+    let media_tbl = std.bytes.Bytes.new()
+    test_msi_i16(mut media_tbl, 8i16)
+    test_msi_i16(mut media_tbl, 4i16)
+    media_tbl.push_u16_le(16u16)
+    media_tbl.push_u16_le(15u16)
+
+    let cab1 = if use_mszip {
+        test_build_mszip_cab([("sdk_key", test_bytes_to_vec(sdk_bytes))])
+    } else {
+        test_build_uncompressed_cab([("sdk_key", test_bytes_to_vec(sdk_bytes))])
+    }
+    let cab2 = test_build_uncompressed_cab([("pad_key", test_bytes_to_vec(pad_bytes))])
+
+    let cf = ms_cfb.CompoundFile.create(ms_cfb.Buffer.new())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("_StringPool", true), sp.view_of())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("_StringData", true), sd.view_of())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("_Columns", true), cols.view_of())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("Property", true), prop.view_of())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("File", true), file_tbl.view_of())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("Media", true), media_tbl.view_of())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("first", false), cab1.view_of())?
+    cf.write_stream(factory_doctor.msi_cab.encode_stream_name("second", false), cab2.view_of())?
+    cf.flush()?
+    ms_cfb.Buffer.into_vec(ms_cfb.CompoundFile.into_inner(move cf))
+}
+
+// Uses `PspcCabReader.Uncompressed` for offline MSI/CAB fixture extraction inside
+// `port_loader_diag` unit tests because workspace root `port-factory/package.blood`
+// does not yet set `allow_ffi: true` on `port_loader_diag` (required by Blood 0.0.20
+// for a non-root member's test to `provide` an `extern service` like `port_zlib.Zlib`).
+// Multi-block preset-dictionary MSZIP is exercised in `factory_doctor/msi_cab_tests.blood`,
+// and `extract_pspc_sdk` / `extract_pspc_sdk_with_specs` wire `PspcCabReader.Default`
+// (`port_zlib.Zlib`) directly for runtime callers.
+test "pspc sdk constants digests mount intersection and msi extraction" {
+    assert PSPC_SDK_VERSION == "3.50.00.11"
+    assert PSPC_SDK_DLL_SIZE == 4_682_920
+    assert PSPC_SDK_DLL_SHA256 == "1c9e65e5363cd0f983279ede2a02febc4e9965b842af82264ed1c49e339323af"
+    assert PSPC_PAD_DLL_SIZE == 227_496
+    assert PSPC_PAD_DLL_SHA256 == "8c4a63af49ea42030003bd853e28a46194f238bb2c8f8b3f1b288ff39f3fadab"
+    assert PSPC_SDK_MSI_SHA256.is_none()
+
+    // Standard SHA-256 test vectors.
+    assert pspc_sdk_sha256_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert pspc_sdk_sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert !pspc_sdk_matches_image("PsPcSdk.dll", b"tampered")
+    assert !pspc_sdk_matches_image("other.dll", b"anything")
+
+    // Mount intersection matches Rust component-boundary contract.
+    assert !pspc_sdk_intersects_mount("C:\\ProgramData")
+    assert !pspc_sdk_intersects_mount("C:\\ProgramData\\ShaderCache")
+    assert !pspc_sdk_intersects_mount("${PSPC_SDK_SERIES_DIR}0")
+    assert pspc_sdk_intersects_mount(PSPC_SDK_SERIES_DIR)
+    assert pspc_sdk_intersects_mount("C:\\ProgramData\\Sony Interactive Entertainment Inc\\PSPC_SDK")
+    assert pspc_sdk_intersects_mount("$PSPC_SDK_SERIES_DIR\\$PSPC_SDK_VERSION")
+
+    let sdk_sha = pspc_sdk_sha256_hex(b"sdk-bin")
+    let pad_sha = pspc_sdk_sha256_hex(b"pad-bin")
+    let specs: [PspcSdkPayloadSpec; 2] = [
+        PspcSdkPayloadSpec { name: "PsPcSdk.dll", size: 7, sha256: sdk_sha.clone() },
+        PspcSdkPayloadSpec { name: "libScePad.dll", size: 7, sha256: pad_sha.clone() },
+    ]
+    let good_msi = test_build_pspc_fixture_msi(PSPC_SDK_VERSION, "#second", b"sdk-bin", b"pad-bin", false)?
+    let good_msi_sha = pspc_sdk_sha256_hex(good_msi.view_of())
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PspcCabReader.Uncompressed } {
+        let tmp = std.r#test.TempDir.with_prefix("port_loader_diag_pspc_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let game_dir = std.path.join(base, "game")
+        std.sys.Fs.make_dir_all(game_dir)?
+        assert find_pspc_msi_in_game_dir(game_dir)?.is_none()
+
+        // Discovery: case-insensitive match when exact-case filename is absent.
+        let lower_msi = std.path.join(game_dir, "pspcsdkruntimeinstaller.msi")
+        std.sys.Fs.write(lower_msi, good_msi)?
+        assert find_pspc_msi_in_game_dir(game_dir)?.is_some()
+
+        // Symlinked MSI in a fresh dir is rejected.
+        let link_dir = std.path.join(base, "link_game")
+        std.sys.Fs.make_dir_all(link_dir)?
+        std.sys.Fs.symlink(lower_msi, std.path.join(link_dir, PSPC_SDK_INSTALLER))?
+        assert (try find_pspc_msi_in_game_dir(link_dir)) is .Err(.SymlinkRejected { .. })
+
+        // Extract with matching specs & explicit MSI SHA-256.
+        let out_dir = std.path.join(base, "cache")
+        let plan = extract_pspc_sdk_with_reader(
+            lower_msi,
+            out_dir,
+            PSPC_SDK_VERSION,
+            specs,
+            .Some(good_msi_sha.clone()),
+        )?
+        assert plan.version == PSPC_SDK_VERSION
+        assert plan.guest_mount_dir == PSPC_SDK_SERIES_DIR
+        assert plan.msi_sha256 == good_msi_sha
+        assert plan.files.len() == 2
+        assert !plan.files[0].from_cache && plan.files[0].apply_signed_out_hooks
+        assert !plan.files[1].from_cache && !plan.files[1].apply_signed_out_hooks
+        assert std.sys.Fs.read(plan.files[0].host_path)? == test_bytes_to_vec(b"sdk-bin")
+        assert std.sys.Fs.read(plan.files[1].host_path)? == test_bytes_to_vec(b"pad-bin")
+        assert std.sys.Fs.list(plan.host_version_dir)?.len() == 2
+
+        // Second extraction reuses both cached files.
+        let plan2 = extract_pspc_sdk_with_reader(lower_msi, out_dir, PSPC_SDK_VERSION, specs, .None)?
+        assert plan2.files[0].from_cache && plan2.files[1].from_cache
+
+        // Corrupting libScePad.dll repairs only libScePad.dll.
+        std.sys.Fs.write(plan.files[1].host_path, test_bytes_to_vec(b"corrupt"))?
+        let plan3 = extract_pspc_sdk_with_reader(lower_msi, out_dir, PSPC_SDK_VERSION, specs, .None)?
+        assert plan3.files[0].from_cache && !plan3.files[1].from_cache
+        assert std.sys.Fs.read(plan.files[1].host_path)? == test_bytes_to_vec(b"pad-bin")
+
+        // Load-time verification rejects tampered SDK/controller images and allows unrelated DLLs.
+        assert !pspc_sdk_verify_loaded_image(plan, "other.dll", "/else/other.dll", b"")?
+        assert (try pspc_sdk_verify_loaded_image(plan, "pspcsdk.dll", "/wrong/PsPcSdk.dll", b"")).is_err()
+        assert (try pspc_sdk_verify_loaded_image(plan, "pspcsdk.dll", plan.files[0].host_path, b"changed")).is_err()
+        assert (try pspc_sdk_verify_loaded_image(plan, "libscepad.dll", plan.files[1].host_path, b"changed")).is_err()
+
+        // Reject wrong version, external cabinet, bad payload SHA-256, and bad MSI SHA-256
+        // WITHOUT creating the destination directory.
+        let bad_out = std.path.join(base, "never_created")
+        let wrong_ver = std.path.join(base, "wrong_ver.msi")
+        std.sys.Fs.write(wrong_ver, test_build_pspc_fixture_msi("1.0.0.0", "#second", b"sdk-bin", b"pad-bin", false)?)?
+        assert (try extract_pspc_sdk_with_reader(wrong_ver, bad_out, PSPC_SDK_VERSION, specs, .None)).is_err()
+        assert !std.sys.Fs.exists(bad_out)?
+
+        let ext_cab = std.path.join(base, "ext_cab.msi")
+        std.sys.Fs.write(ext_cab, test_build_pspc_fixture_msi(PSPC_SDK_VERSION, "../second", b"sdk-bin", b"pad-bin", false)?)?
+        assert (try extract_pspc_sdk_with_reader(ext_cab, bad_out, PSPC_SDK_VERSION, specs, .None)).is_err()
+        assert !std.sys.Fs.exists(bad_out)?
+
+        let bad_payload = std.path.join(base, "bad_payload.msi")
+        std.sys.Fs.write(bad_payload, test_build_pspc_fixture_msi(PSPC_SDK_VERSION, "#second", b"sdk-bin", b"WRONG!!", false)?)?
+        assert (try extract_pspc_sdk_with_reader(bad_payload, bad_out, PSPC_SDK_VERSION, specs, .None)).is_err()
+        assert !std.sys.Fs.exists(bad_out)?
+
+        let mszip_msi = std.path.join(base, "mszip.msi")
+        std.sys.Fs.write(mszip_msi, test_build_pspc_fixture_msi(PSPC_SDK_VERSION, "#second", b"sdk-bin", b"pad-bin", true)?)?
+        assert (try extract_pspc_sdk_with_reader(mszip_msi, bad_out, PSPC_SDK_VERSION, specs, .None)).is_err()
+        assert !std.sys.Fs.exists(bad_out)?
+
+        let bad_msi_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert (try extract_pspc_sdk_with_reader(lower_msi, bad_out, PSPC_SDK_VERSION, specs, .Some(bad_msi_sha))).is_err()
+        assert !std.sys.Fs.exists(bad_out)?
+
+        // Production 3.50.00.11 pinned specs reject synthetic MSI whose DLLs don't match.
+        let prod_specs = pspc_sdk_payload_specs()
+        assert (try extract_pspc_sdk_with_reader(lower_msi, bad_out, PSPC_SDK_VERSION, prod_specs.view_of(), PSPC_SDK_MSI_SHA256)).is_err()
+        assert !std.sys.Fs.exists(bad_out)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Expanded BootReport & FrameBreakdown range/role/PC-sample tests
+// ---------------------------------------------------------------------------
+
+test "boot report emits aligned schema and parses via factory_doctor report_diff" {
+    let r = BootReport.new("sample_app")
+    r.runner = "port-runner-blood/0.2.0"
+    r.pe = "/games/sample/app.exe"
+    r.game_dir = "/games/sample"
+    r.manifest = "games/sample/game.toml"
+    r.exec_mode = "aot+jit"
+    r.graphics_api = "d3d12"
+    r.elapsed_ms = 420
+    r.steps = 99_000
+    r.host_calls = 1_234
+    r.aot_blocks_loaded = 500
+    r.aot_blocks_compiled = 25
+    r.jit_blocks_compiled = 10
+    r.jit_fallbacks = 7
+    r.pso_compiled = 12
+    r.pso_cache_hits = 88
+    r.tier1_compiles = 4
+    r.tier1_cache_hits = 40
+    r.first_present_ms = .Some(180)
+    r.set_present_count(15)
+    r.set_stop_reason("max_frames", "reached 15 frames")
+    r.set_exit_code(0i32)
+    r.record_milestone(.ParseCli, 50, true, "ok")
+    r.record_milestone(.FirstPresent, 180_000, true, "d3d12")
+    let _ = r.record_loaded_module("kernel32.dll")
+    let _ = r.record_loaded_module("ntdll.dll")
+    assert r.record_unresolved_import("USER32.DLL!MissingApi")
+    assert !r.record_unresolved_import("user32.dll!MissingApi")
+    r.record_stub_hits("Kernel32.dll", "SetThreadDescription", "stub", 3, 1, "app.exe+0x10", "")
+    r.record_stub_hits("kernel32.dll", "SetThreadDescription", "stub", 2, 2, "app.exe+0x20", "")
+
+    let raw = r.to_json()
+    let doc = std.json.Doc.parse(raw)?
+    let root = doc.root()
+    assert root.get("schema_version") is .Some(v) && v.as_u64() == .Some(1)
+    assert root.get("runner") is .Some(v) && v.as_str() == .Some("port-runner-blood/0.2.0")
+    assert root.get("pe") is .Some(v) && v.as_str() == .Some("/games/sample/app.exe")
+    assert root.get("exit_code") is .Some(v) && v.as_i64() == .Some(0i64)
+    assert root.get("stop_reason") is .Some(v) && v.as_str() == .Some("max_frames")
+    assert root.get("stages") is .Some(st) && st.len() == 2
+        && st.at(1) is .Some(s1) && s1.get("timestamp_us") is .Some(ts) && ts.as_u64() == .Some(180_000)
+    assert root.get("steps") is .Some(v) && v.as_u64() == .Some(99_000)
+    assert root.get("host_calls") is .Some(v) && v.as_u64() == .Some(1_234)
+    assert root.get("modules_loaded") is .Some(v) && v.as_u64() == .Some(2)
+    assert root.get("unresolved_count") is .Some(v) && v.as_u64() == .Some(1)
+    assert root.get("stub_counts") is .Some(sc)
+        && sc.get("kernel32.dll!SetThreadDescription") is .Some(sv) && sv.as_u64() == .Some(5)
+    assert root.get("aot_blocks_loaded") is .Some(v) && v.as_u64() == .Some(500)
+    assert root.get("aot_blocks_compiled") is .Some(v) && v.as_u64() == .Some(25)
+    assert root.get("jit_fallbacks") is .Some(v) && v.as_u64() == .Some(7)
+    assert root.get("pso_compiled") is .Some(v) && v.as_u64() == .Some(12)
+    assert root.get("pso_cache_hits") is .Some(v) && v.as_u64() == .Some(88)
+    assert root.get("first_present_ms") is .Some(v) && v.as_u64() == .Some(180)
+    assert root.get("presents") is .Some(v) && v.as_u64() == .Some(15)
+
+    // Cross-package check against `factory_doctor.report_diff.parse_boot_report`.
+    let parsed = factory_doctor.report_diff.parse_boot_report(raw)?
+    assert parsed.exe == "/games/sample/app.exe"
+    assert parsed.exit_kind == "max_frames"
+    assert parsed.exit_code == .Some(0)
+    assert parsed.frames_presented == 15
+    assert parsed.graphics_api == "d3d12"
+    assert parsed.aot_active
+    assert parsed.aot_fallbacks.total_fallbacks == 7
+    assert parsed.pso_compiles == 12
+    assert parsed.pso_memory_hits == 88
+    assert parsed.stubs.total_hits == 5
+    assert parsed.unresolved_imports == ["user32.dll!MissingApi"]
+
+    // Negative exit_code still produces a valid non-negative `exit.code` for report_diff.
+    r.set_exit_code(-1i32)
+    let neg_raw = r.to_json()
+    let neg_parsed = factory_doctor.report_diff.parse_boot_report(neg_raw)?
+    assert neg_parsed.exit_code == .Some(0xFFFF_FFFF)
+}
+
+test "frame breakdown supports thread roles range filtering and pc sample ring" {
+    let roles = ThreadRole.all()
+    assert roles.len() == THREAD_ROLE_COUNT
+    for i in 0u64..THREAD_ROLE_COUNT {
+        assert roles[i].index() == i
+        assert ThreadRole.from_index(i) == .Some(roles[i])
+        assert !roles[i].as_str().is_empty()
+    }
+    assert ThreadRole.from_index(6).is_none()
+    assert classify_thread_role(1u32, "GameThread", 0, 1, 1u32, 2u32, 3u32) == .Main
+    assert classify_thread_role(2u32, "RenderThread", 0, 1, 1u32, 2u32, 3u32) == .Render
+    assert classify_thread_role(4u32, "JobWorker0", 0, 1, 1u32, 2u32, 3u32) == .Worker
+    assert classify_thread_role(5u32, "AudioMixer", 0, 1, 1u32, 2u32, 3u32) == .Audio
+    assert classify_thread_role(6u32, "AssetIO", 0, 1, 1u32, 2u32, 3u32) == .Io
+    assert classify_thread_role(7u32, "Mystery", 0, 1, 1u32, 2u32, 3u32) == .Unknown
+    assert classify_thread_role(8u32, "", 0x1000, 4, 1u32, 2u32, 3u32) == .Worker
+
+    let r_open = FrameRange.parse("10..15")?
+    assert !r_open.contains(9) && r_open.contains(10) && r_open.contains(14) && !r_open.contains(15)
+    assert r_open.is_last_frame(14) && r_open.is_past_end(15)
+    let r_incl = FrameRange.parse("10..=15")?
+    assert r_incl.contains(15) && !r_incl.contains(16) && r_incl.is_last_frame(15)
+    let r_from = FrameRange.parse("5..")?
+    assert !r_from.contains(4) && r_from.contains(100) && !r_from.is_past_end(100)
+    let r_to = FrameRange.parse("..3")?
+    assert r_to.contains(0) && r_to.contains(2) && !r_to.contains(3)
+    assert FrameRange.parse("")?.contains(0)
+    assert (try FrameRange.parse("10..10")).is_err()
+    assert (try FrameRange.parse("12..10")).is_err()
+    assert (try FrameRange.parse("10..=")).is_err()
+    assert (try FrameRange.parse("abc")).is_err()
+
+    let fb = FrameBreakdown.with_capacity(16)
+    fb.set_frame_range(.Some(FrameRange.parse("2..=4")?))
+    fb.enable_pc_sampling(2, 500)
+    for i in 1u64..=6u64 {
+        let s = FrameSample.new(i)
+        s.total_ns = 10_000_000
+        s.add_thread_role_ns(.Main, 3_000_000)
+        s.add_thread_role_ns(.Render, 2_000_000)
+        fb.record(move s)
+        let _ = fb.record_pc_sample(PcSample {
+            frame_index: i
+            timestamp_ns: i * 1_000_000
+            tid: 1u32
+            role: .Main
+            pc: 0x1000 + i
+            is_host: (i % 2) == 0
+        })
+    }
+    assert fb.len() == 3 && fb.filtered_out_frames() == 3 && fb.dropped_frames() == 0
+    assert fb.frames_in_range(FrameRange.parse("3..=4")?).len() == 2
+    // 3 samples passed range (frames 2, 3, 4); capacity 2 retains frames 3 and 4.
+    assert fb.pc_sample_count() == 2
+    let pcs = fb.pc_samples_ordered()
+    assert pcs.len() == 2 && pcs[0].frame_index == 3 && pcs[1].frame_index == 4
+
+    let json = fb.to_json()
+    let doc = std.json.Doc.parse(json)?
+    let root = doc.root()
+    assert root.get("window") is .Some(win)
+        && win.get("requested_start") is .Some(rs) && rs.as_u64() == .Some(2)
+        && win.get("requested_end_exclusive") is .Some(re) && re.as_u64() == .Some(5)
+    assert root.get("cpu_by_role") is .Some(cr) && cr.len() == 6
+    assert root.get("cpu_profile") is .Some(cp)
+        && cp.get("rate_hz") is .Some(hz) && hz.as_u64() == .Some(500)
+        && cp.get("total_samples") is .Some(ts) && ts.as_u64() == .Some(3)
+        && cp.get("dropped_samples") is .Some(ds) && ds.as_u64() == .Some(1)
+        && cp.get("samples") is .Some(sa) && sa.len() == 2
+
+    // Still parses cleanly via `factory_report.parse_frame_report_json`.
+    let fr = factory_report.parse_frame_report_json(json, factory_report.DEFAULT_HITCH_MS)?
+    assert fr.frame_stats.count == 3
+
+    // Atomic persistence & disabling PC sampling.
+    provide { std.sys.MemFs } {
+        write_frame_breakdown("/out/fb.json", fb)?
+        assert std.sys.Fs.read_text("/out/fb.json")? == json
+    }
+    fb.disable_pc_sampling()
+    assert fb.pc_sample_count() == 0
+    assert !fb.record_pc_sample(PcSample { frame_index: 3, timestamp_ns: 0, tid: 1u32, role: .Main, pc: 0 })
+}

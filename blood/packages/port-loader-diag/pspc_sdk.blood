@@ -1,0 +1,640 @@
+/// Offline PlayStation PC SDK 3.50.00.11 MSI/CAB discovery, verification, and
+/// atomic staging (separate from `pspc.blood`, which implements the `PSPC` v1
+/// shader-pipeline-cache binary codec).
+///
+/// Mirrors `crates/port-factory/src/pspc.rs` and `crates/port-loader/src/pspc.rs`
+/// over `factory_doctor.msi_cab` without executing any MSI custom actions.
+/// Only the two verified DLLs required by the offline provider (`PsPcSdk.dll`
+/// and `libScePad.dll`) are extracted and staged into `<out_dir>/S22/<version>/`
+/// for process-local VFS mounting at `PSPC_SDK_SERIES_DIR`.
+///
+/// Note on `PSPC_SDK_MSI_SHA256`: Rust `crates/port-factory/src/pspc.rs`
+/// intentionally pins the exact sizes and SHA-256 digests of the two extracted
+/// DLLs (`PSPC_SDK_DLL_SHA256` and `PSPC_PAD_DLL_SHA256`) rather than the outer
+/// `.msi` container, so verification stays independent of installer filename,
+/// cabinet ordering, and MSI metadata. No outer MSI digest is fabricated here;
+/// `PSPC_SDK_MSI_SHA256` is `.None` (callers may still pass an explicit digest
+/// via `extract_pspc_sdk_with_specs`).
+namespace port_loader_diag
+
+/// Supported PlayStation PC SDK runtime version.
+pub const PSPC_SDK_VERSION: str = "3.50.00.11"
+
+/// Series subdirectory mounted at `PSPC_SDK_SERIES_DIR`.
+pub const PSPC_SDK_SERIES_NAME: str = "S22"
+
+/// Guest Windows directory mounted for the process-local SDK runtime.
+pub const PSPC_SDK_SERIES_DIR: str = r"C:\ProgramData\Sony Interactive Entertainment Inc\PSPC_SDK\S22"
+
+/// Bundled MSI redistributable filename shipped in the game directory.
+pub const PSPC_SDK_INSTALLER: str = "PsPcSdkRuntimeInstaller.msi"
+
+/// Default relative cache directory beneath the Translator root.
+pub const PSPC_SDK_CACHE_REL_DIR: str = "AppData/Local/PortFactory/PlayStation"
+
+/// Pinned primary SDK DLL filename, byte size, and lowercase SHA-256 digest.
+pub const PSPC_SDK_DLL_NAME: str = "PsPcSdk.dll"
+pub const PSPC_SDK_DLL_SIZE: u64 = 4_682_920
+pub const PSPC_SDK_DLL_SHA256: str = "1c9e65e5363cd0f983279ede2a02febc4e9965b842af82264ed1c49e339323af"
+
+/// Pinned controller driver DLL filename, byte size, and lowercase SHA-256 digest.
+pub const PSPC_PAD_DLL_NAME: str = "libScePad.dll"
+pub const PSPC_PAD_DLL_SIZE: u64 = 227_496
+pub const PSPC_PAD_DLL_SHA256: str = "8c4a63af49ea42030003bd853e28a46194f238bb2c8f8b3f1b288ff39f3fadab"
+
+/// Optional pinned outer MSI SHA-256 digest (`.None` because Rust `pspc.rs`
+/// intentionally pins only the two extracted DLL digests, not the outer MSI).
+pub const PSPC_SDK_MSI_SHA256: Option<str> = .None
+
+/// Maximum accepted MSI file size (256 MiB) for bounded no-follow reads.
+pub const MAX_PSPC_SDK_MSI_BYTES: u64 = 268_435_456
+
+/// Pinned payload file specification (canonical filename, exact byte size, lowercase SHA-256).
+@derive(Eq, Hash, Show)
+pub struct PspcSdkPayloadSpec {
+    pub name: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// One verified, staged DLL included in a `PspcMountPlan`.
+@derive(Eq, Show)
+pub struct PspcMountedFile {
+    pub name: str
+    pub host_path: str
+    pub win_path: str
+    pub size: u64
+    pub sha256: str
+    pub from_cache: bool
+    pub apply_signed_out_hooks: bool
+}
+
+/// Process-local VFS mount plan returned after verifying and staging the SDK.
+@derive(Eq, Show)
+pub struct PspcMountPlan {
+    pub version: str
+    pub msi_path: str
+    pub msi_sha256: str
+    pub guest_mount_dir: str
+    pub host_series_dir: str
+    pub host_version_dir: str
+    pub files: Vec<PspcMountedFile>
+}
+
+/// Return the pinned payload specifications for PlayStation PC SDK `3.50.00.11`.
+pub fn pspc_sdk_payload_specs() -> Vec<PspcSdkPayloadSpec> {
+    [
+        PspcSdkPayloadSpec {
+            name: PSPC_SDK_DLL_NAME
+            size: PSPC_SDK_DLL_SIZE
+            sha256: PSPC_SDK_DLL_SHA256
+        },
+        PspcSdkPayloadSpec {
+            name: PSPC_PAD_DLL_NAME
+            size: PSPC_PAD_DLL_SIZE
+            sha256: PSPC_PAD_DLL_SHA256
+        },
+    ]
+}
+
+/// Compute the lowercase hexadecimal SHA-256 digest of `bytes`.
+pub fn pspc_sdk_sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    hex_encode_lower(digest)
+}
+
+priv fn spec_matches_bytes(spec: PspcSdkPayloadSpec, bytes: [u8]) -> bool {
+    bytes.len() == spec.size && ascii_eq_ci(pspc_sdk_sha256_hex(bytes), spec.sha256)
+}
+
+priv fn spec_cached_in_dir(
+    spec: PspcSdkPayloadSpec,
+    version_dir: str,
+) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(version_dir, spec.name)
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
+    if st.kind != .File || st.len != spec.size {
+        return false
+    }
+    let .Ok(bytes) = try read_regular_file_nofollow(path, spec.size) else { return false }
+    spec_matches_bytes(spec, bytes.view_of())
+}
+
+/// Recheck the exact image bytes the loader is about to map (including cache hits).
+pub fn pspc_sdk_matches_image(name: str, bytes: [u8]) -> bool {
+    let specs = pspc_sdk_payload_specs()
+    for i in 0u64..specs.len() {
+        if ascii_eq_ci(specs[i].name, name) && spec_matches_bytes(specs[i], bytes) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `version_dir` already holds regular, non-symlink, digest-verified
+/// copies of both pinned SDK DLLs.
+pub fn pspc_sdk_matches_runtime(version_dir: str) -> bool needs { std.sys.Fs } {
+    let .Ok(clean) = try validate_dir_path(version_dir) else { return false }
+    if (try check_dir_nofollow(clean)).is_err() {
+        return false
+    }
+    let specs = pspc_sdk_payload_specs()
+    for i in 0u64..specs.len() {
+        if !spec_cached_in_dir(specs[i], clean) {
+            return false
+        }
+    }
+    true
+}
+
+/// Verify a DLL being loaded against `plan` (mirrors `crates/port-loader/src/pspc.rs`).
+///
+/// Returns `true` when `name` is the verified `PsPcSdk.dll` (caller should apply
+/// signed-out hooks), `false` for verified `libScePad.dll` or any unrelated DLL,
+/// and fails with `DiagError.InvalidInput` if either SDK DLL fails its path or
+/// SHA-256 check.
+pub fn pspc_sdk_verify_loaded_image(
+    plan: PspcMountPlan,
+    name: str,
+    host_path: str,
+    bytes: [u8],
+) -> bool fails { DiagError } {
+    let lower = ascii_lower(name)
+    if lower == "pspcsdk.dll" {
+        let expected = std.path.join(plan.host_version_dir, PSPC_SDK_DLL_NAME)
+        if host_path != expected || !pspc_sdk_matches_image(lower, bytes) {
+            fail .InvalidInput {
+                message: "refusing an unverified PlayStation PC SDK image in offline mode"
+            }
+        }
+        return true
+    }
+    if lower == "libscepad.dll" {
+        let expected = std.path.join(plan.host_version_dir, PSPC_PAD_DLL_NAME)
+        if host_path == expected && !pspc_sdk_matches_image(lower, bytes) {
+            fail .InvalidInput { message: "unexpected controller driver contents" }
+        }
+    }
+    false
+}
+
+/// True when a Windows VFS mount `prefix` is more specific than `C:\ProgramData`
+/// and overlaps `PSPC_SDK_SERIES_DIR` on a path-component boundary.
+pub fn pspc_sdk_intersects_mount(prefix: str) -> bool {
+    let p_lower = "${ascii_lower(prefix)}\\"
+    let s_lower = "${ascii_lower(PSPC_SDK_SERIES_DIR)}\\"
+    let base_len: u64 = 15 // "c:\\programdata\\".len()
+    p_lower.len() > base_len && (p_lower.starts_with(s_lower) || s_lower.starts_with(p_lower))
+}
+
+/// Locate `PsPcSdkRuntimeInstaller.msi` directly inside `game_dir` (exact match
+/// first, then ASCII case-insensitive regular-file match). Rejects symlinks.
+pub fn find_pspc_msi_in_game_dir(game_dir: str) -> Option<str> needs { std.sys.Fs } fails { DiagError } {
+    let clean = validate_dir_path(game_dir)?
+    check_dir_nofollow(clean)?
+    let exact = std.path.join(clean, PSPC_SDK_INSTALLER)
+    match (try std.sys.Fs.lstat(exact)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: exact }
+            }
+            if st.kind == .File {
+                return .Some(exact)
+            }
+        }
+        .Err(e) if e.kind is .NotFound => {}
+        .Err(e) => fail map_io_err(exact, "lstat", e)
+    }
+    let entries = try {
+        std.sys.Fs.list(clean)?
+    } catch {
+        e => fail map_io_err(clean, "list", e)
+    }
+    let matches: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if ascii_eq_ci(name, PSPC_SDK_INSTALLER) {
+            matches.push(name.clone())
+        }
+    }
+    if matches.is_empty() {
+        return .None
+    }
+    matches.sort_by { a, b => std.text.cmp(a, b) }
+    for i in 0u64..matches.len() {
+        let candidate = std.path.join(clean, matches[i])
+        let st = try {
+            std.sys.Fs.lstat(candidate)?
+        } catch {
+            e => fail map_io_err(candidate, "lstat", e)
+        }
+        if st.kind == .Symlink {
+            fail .SymlinkRejected { path: candidate }
+        }
+        if st.kind == .File {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Build a `PspcMountPlan` from an already-verified existing `series_dir`
+/// containing `<series_dir>/3.50.00.11/{PsPcSdk.dll,libScePad.dll}`.
+pub fn pspc_sdk_plan_from_existing(
+    series_dir: str,
+) -> PspcMountPlan needs { std.sys.Fs } fails { DiagError } {
+    let clean_series = validate_dir_path(series_dir)?
+    let version_dir = std.path.join(clean_series, PSPC_SDK_VERSION)
+    if !pspc_sdk_matches_runtime(version_dir) {
+        fail .NotFound {
+            path: "verified PlayStation PC SDK $PSPC_SDK_VERSION runtime in $version_dir"
+        }
+    }
+    let specs = pspc_sdk_payload_specs()
+    let files: Vec<PspcMountedFile> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        files.push(PspcMountedFile {
+            name: sp.name.clone()
+            host_path: std.path.join(version_dir, sp.name)
+            win_path: "$PSPC_SDK_SERIES_DIR\\$PSPC_SDK_VERSION\\${sp.name}"
+            size: sp.size
+            sha256: sp.sha256.clone()
+            from_cache: true
+            apply_signed_out_hooks: ascii_eq_ci(sp.name, PSPC_SDK_DLL_NAME)
+        })
+    }
+    PspcMountPlan {
+        version: PSPC_SDK_VERSION
+        msi_path: ""
+        msi_sha256: ""
+        guest_mount_dir: PSPC_SDK_SERIES_DIR
+        host_series_dir: clean_series
+        host_version_dir: version_dir
+        files
+    }
+}
+
+priv fn msi_long_filename(raw: str) -> str {
+    let bytes: [u8] = raw
+    let bar = find_last_byte(bytes, '|')
+    if bar >= bytes.len() {
+        raw.clone()
+    } else {
+        safe_bytes_to_str(bytes, bar + 1, bytes.len()) ?? ""
+    }
+}
+
+priv struct PendingSdkFile {
+    name: str
+    bytes: Vec<u8>
+}
+
+/// Strategy service for extracting a named member from an embedded MS-CAB stream.
+///
+/// Use `PspcCabReader.Default` (requires `port_zlib.Zlib`, supporting both
+/// `TCOMP_TYPE_NONE` and full 32 KiB cross-block preset-dictionary `TCOMP_TYPE_MSZIP`,
+/// used automatically by `extract_pspc_sdk` and `extract_pspc_sdk_with_specs`), or
+/// `PspcCabReader.Uncompressed` for pure-Blood callers/tests without `port_zlib.Zlib`.
+pub shareable service PspcCabReader {
+    fn extract_member(cab: [u8], member_name: str, max_size: u64) -> Vec<u8> fails { DiagError }
+}
+
+/// Full MS-CAB extractor (`NONE` + multi-block preset-dictionary `MSZIP`) via
+/// `factory_doctor.msi_cab.extract_cab_file`.
+pub layer PspcCabReader.Default: PspcCabReader needs { port_zlib.Zlib } {
+    fn extract_member(cab: [u8], member_name: str, max_size: u64) -> Vec<u8> fails { DiagError } {
+        try {
+            factory_doctor.msi_cab.extract_cab_file(cab, member_name, max_size)?
+        } catch {
+            e => fail map_doctor_err(e)
+        }
+    }
+}
+
+/// Pure-Blood uncompressed-only MS-CAB extractor (`TCOMP_TYPE_NONE`) via
+/// `factory_doctor.msi_cab.extract_cab_file_uncompressed` (honestly rejects
+/// compressed cabinets with `DiagError.InvalidInput`).
+pub layer PspcCabReader.Uncompressed: PspcCabReader {
+    fn extract_member(cab: [u8], member_name: str, max_size: u64) -> Vec<u8> fails { DiagError } {
+        try {
+            factory_doctor.msi_cab.extract_cab_file_uncompressed(cab, member_name, max_size)?
+        } catch {
+            e => fail map_doctor_err(e)
+        }
+    }
+}
+
+priv struct ResolvedCabTarget {
+    cab: Vec<u8>
+    key: str
+}
+
+priv fn resolve_payload_cab(
+    pkg: factory_doctor.msi_cab.MsiPackage,
+    file_rows: [Vec<factory_doctor.msi_cab.MsiCell>],
+    media_rows: [Vec<factory_doctor.msi_cab.MsiCell>],
+    spec: PspcSdkPayloadSpec,
+) -> ResolvedCabTarget fails { DiagError } {
+    let matched_key: Option<str> = .None
+    let matched_seq: i32 = 0i32
+    for i in 0u64..file_rows.len() {
+        let row = file_rows[i]
+        let .Some(fname_view) = row[1].as_str() else {
+            fail .InvalidInput { message: "invalid MSI FileName" }
+        }
+        let long_name = msi_long_filename(fname_view.to_owned())
+        if ascii_eq_ci(long_name, spec.name) {
+            if matched_key.is_some() {
+                fail .InvalidInput { message: "ambiguous MSI member ${spec.name}" }
+            }
+            let .Some(key_view) = row[0].as_str() else {
+                fail .InvalidInput { message: "invalid MSI File key" }
+            }
+            let .Some(seq) = row[2].as_int() else {
+                fail .InvalidInput { message: "invalid MSI Sequence" }
+            }
+            if seq <= 0i32 {
+                fail .InvalidInput { message: "invalid MSI Sequence $seq" }
+            }
+            matched_key = .Some(key_view.to_owned())
+            matched_seq = seq
+        }
+    }
+    let .Some(key) = matched_key else {
+        fail .NotFound { path: "installer lacks ${spec.name}" }
+    }
+
+    let best_end: Option<i32> = .None
+    let best_cabinet: Option<str> = .None
+    for i in 0u64..media_rows.len() {
+        let row = media_rows[i]
+        let .Some(last_seq) = row[0].as_int() else { continue }
+        if last_seq < matched_seq {
+            continue
+        }
+        let take = match best_end {
+            .None => true
+            .Some(cur) => last_seq < cur
+        }
+        if take {
+            best_end = .Some(last_seq)
+            best_cabinet = match row[1].as_str() {
+                .Some(cv) => .Some(cv.to_owned())
+                .None => .None
+            }
+        }
+    }
+    if best_end.is_none() {
+        fail .NotFound { path: "missing MSI media for ${spec.name}" }
+    }
+    let .Some(cabinet_name) = best_cabinet else {
+        fail .InvalidInput { message: "expected an embedded cabinet for ${spec.name}" }
+    }
+    let cb: [u8] = cabinet_name
+    if cb.is_empty() || cb[0] != '#' {
+        fail .InvalidInput { message: "expected an embedded cabinet, got '$cabinet_name'" }
+    }
+    let stream_name = safe_bytes_to_str(cb, 1, cb.len()) ?? ""
+    if stream_name.is_empty() {
+        fail .InvalidInput { message: "expected an embedded cabinet name" }
+    }
+    let cab = try {
+        pkg.read_stream(stream_name)?
+    } catch {
+        e => fail map_doctor_err(e)
+    }
+    ResolvedCabTarget { cab, key }
+}
+
+priv struct VerifiedMsi {
+    pkg: factory_doctor.msi_cab.MsiPackage
+    msi_sha256: str
+    clean_out: str
+    host_series_dir: str
+    host_version_dir: str
+}
+
+priv fn open_verified_msi(
+    msi_path: str,
+    out_dir: str,
+    expected_version: str,
+    specs: [PspcSdkPayloadSpec],
+    expected_msi_sha256: Option<str>,
+) -> VerifiedMsi needs { std.sys.Fs } fails { DiagError } {
+    validate_file_path(msi_path)?
+    let clean_out = validate_dir_path(out_dir)?
+    validate_filename(expected_version)?
+    for i in 0u64..specs.len() {
+        validate_filename(specs[i].name)?
+        if !is_ascii_hex_of_len(specs[i].sha256, 64) {
+            fail .InvalidInput {
+                message: "invalid SHA-256 digest for ${specs[i].name} (expected 64 hex chars)"
+            }
+        }
+    }
+    let msi_bytes = read_regular_file_nofollow(msi_path, MAX_PSPC_SDK_MSI_BYTES)?
+    let msi_sha256 = pspc_sdk_sha256_hex(msi_bytes.view_of())
+    if expected_msi_sha256 is .Some(want) {
+        if !is_ascii_hex_of_len(want, 64) || !ascii_eq_ci(msi_sha256, want) {
+            fail .InvalidInput {
+                message: "MSI SHA-256 mismatch for '$msi_path' (expected $want, got $msi_sha256)"
+            }
+        }
+    }
+    let pkg = try {
+        factory_doctor.msi_cab.MsiPackage.from_bytes(move msi_bytes)?
+    } catch {
+        e => fail map_doctor_err(e)
+    }
+    let prop_rows = try {
+        pkg.select("Property", ["Property", "Value"])?
+    } catch {
+        e => fail map_doctor_err(e)
+    }
+    let version_ok = for i in 0u64..prop_rows.len() {
+        if prop_rows[i][0].as_str() == .Some("ProductVersion")
+            && prop_rows[i][1].as_str() is .Some(vv)
+            && vv == expected_version
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if !version_ok {
+        fail .InvalidInput { message: "expected PlayStation PC SDK $expected_version" }
+    }
+    let host_series_dir = std.path.join(clean_out, PSPC_SDK_SERIES_NAME)
+    let host_version_dir = std.path.join(host_series_dir, expected_version)
+    VerifiedMsi { pkg, msi_sha256, clean_out, host_series_dir, host_version_dir }
+}
+
+priv fn select_msi_table(
+    pkg: factory_doctor.msi_cab.MsiPackage,
+    table: str,
+    cols: [str],
+) -> Vec<Vec<factory_doctor.msi_cab.MsiCell>> fails { DiagError } {
+    try {
+        pkg.select(table, cols)?
+    } catch {
+        e => fail map_doctor_err(e)
+    }
+}
+
+priv fn verify_extracted_bytes(
+    spec: PspcSdkPayloadSpec,
+    expected_version: str,
+    bytes: [u8],
+) fails { DiagError } {
+    if !spec_matches_bytes(spec, bytes) {
+        fail .InvalidInput {
+            message: "unexpected contents for ${spec.name} in PlayStation PC SDK $expected_version"
+        }
+    }
+}
+
+priv fn make_mounted_file(
+    host_version_dir: str,
+    expected_version: str,
+    spec: PspcSdkPayloadSpec,
+    from_cache: bool,
+) -> PspcMountedFile {
+    PspcMountedFile {
+        name: spec.name.clone()
+        host_path: std.path.join(host_version_dir, spec.name)
+        win_path: "$PSPC_SDK_SERIES_DIR\\$expected_version\\${spec.name}"
+        size: spec.size
+        sha256: ascii_lower(spec.sha256)
+        from_cache
+        apply_signed_out_hooks: ascii_eq_ci(spec.name, PSPC_SDK_DLL_NAME)
+    }
+}
+
+priv fn publish_pending_files(
+    vm: VerifiedMsi,
+    pending: [PendingSdkFile],
+) needs { std.sys.Fs } fails { DiagError } {
+    if pending.is_empty() {
+        return
+    }
+    ensure_dir_nofollow(vm.clean_out)?
+    ensure_dir_nofollow(vm.host_series_dir)?
+    ensure_dir_nofollow(vm.host_version_dir)?
+    for i in 0u64..pending.len() {
+        let dst = std.path.join(vm.host_version_dir, pending[i].name)
+        write_atomic_bytes(dst, pending[i].bytes.view_of())?
+    }
+}
+
+priv fn finish_mount_plan(
+    vm: VerifiedMsi,
+    msi_path: str,
+    expected_version: str,
+    move files: Vec<PspcMountedFile>,
+) -> PspcMountPlan {
+    PspcMountPlan {
+        version: expected_version.clone()
+        msi_path: msi_path.clone()
+        msi_sha256: vm.msi_sha256.clone()
+        guest_mount_dir: PSPC_SDK_SERIES_DIR
+        host_series_dir: vm.host_series_dir.clone()
+        host_version_dir: vm.host_version_dir.clone()
+        files
+    }
+}
+
+/// Extract, strictly SHA-256-verify, and atomically stage `specs` from `msi_path`
+/// into `<out_dir>/S22/<expected_version>/` using the provided `PspcCabReader`.
+///
+/// Every uncached member is extracted and verified in memory BEFORE `out_dir` is
+/// created or any file is written. Already-cached files matching exact size and
+/// SHA-256 are left untouched; damaged cached files are repaired atomically.
+pub fn extract_pspc_sdk_with_reader(
+    msi_path: str,
+    out_dir: str,
+    expected_version: str,
+    specs: [PspcSdkPayloadSpec],
+    expected_msi_sha256: Option<str>,
+) -> PspcMountPlan needs { std.sys.Fs, PspcCabReader } fails { DiagError } {
+    let vm = open_verified_msi(msi_path, out_dir, expected_version, specs, expected_msi_sha256)?
+    let file_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
+    let media_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
+    let tables_loaded = false
+    let pending: Vec<PendingSdkFile> = []
+    let files: Vec<PspcMountedFile> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        let cached = spec_cached_in_dir(sp, vm.host_version_dir)
+        if !cached {
+            if !tables_loaded {
+                file_rows = select_msi_table(vm.pkg, "File", ["File", "FileName", "Sequence"])?
+                media_rows = select_msi_table(vm.pkg, "Media", ["LastSequence", "Cabinet"])?
+                tables_loaded = true
+            }
+            let target = resolve_payload_cab(vm.pkg, file_rows.view_of(), media_rows.view_of(), sp)?
+            let bytes = PspcCabReader.extract_member(target.cab.view_of(), target.key, sp.size)?
+            verify_extracted_bytes(sp, expected_version, bytes.view_of())?
+            pending.push(PendingSdkFile { name: sp.name.clone(), bytes })
+        }
+        files.push(make_mounted_file(vm.host_version_dir, expected_version, sp, cached))
+    }
+    publish_pending_files(vm, pending.view_of())?
+    finish_mount_plan(vm, msi_path, expected_version, move files)
+}
+
+/// Extract, strictly SHA-256-verify, and atomically stage `specs` from `msi_path`
+/// into `<out_dir>/S22/<expected_version>/` using `factory_doctor.msi_cab.extract_cab_file`
+/// (supporting `TCOMP_TYPE_NONE` and multi-block preset-dictionary `MSZIP`).
+pub fn extract_pspc_sdk_with_specs(
+    msi_path: str,
+    out_dir: str,
+    expected_version: str,
+    specs: [PspcSdkPayloadSpec],
+    expected_msi_sha256: Option<str>,
+) -> PspcMountPlan needs { std.sys.Fs, port_zlib.Zlib } fails { DiagError } {
+    let vm = open_verified_msi(msi_path, out_dir, expected_version, specs, expected_msi_sha256)?
+    let file_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
+    let media_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
+    let tables_loaded = false
+    let pending: Vec<PendingSdkFile> = []
+    let files: Vec<PspcMountedFile> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        let cached = spec_cached_in_dir(sp, vm.host_version_dir)
+        if !cached {
+            if !tables_loaded {
+                file_rows = select_msi_table(vm.pkg, "File", ["File", "FileName", "Sequence"])?
+                media_rows = select_msi_table(vm.pkg, "Media", ["LastSequence", "Cabinet"])?
+                tables_loaded = true
+            }
+            let target = resolve_payload_cab(vm.pkg, file_rows.view_of(), media_rows.view_of(), sp)?
+            let bytes = try {
+                factory_doctor.msi_cab.extract_cab_file(target.cab.view_of(), target.key, sp.size)?
+            } catch {
+                e => fail map_doctor_err(e)
+            }
+            verify_extracted_bytes(sp, expected_version, bytes.view_of())?
+            pending.push(PendingSdkFile { name: sp.name.clone(), bytes })
+        }
+        files.push(make_mounted_file(vm.host_version_dir, expected_version, sp, cached))
+    }
+    publish_pending_files(vm, pending.view_of())?
+    finish_mount_plan(vm, msi_path, expected_version, move files)
+}
+
+/// Extract and strictly verify PlayStation PC SDK `3.50.00.11` (`PsPcSdk.dll`
+/// and `libScePad.dll`) from `msi_path` into `<out_dir>/S22/3.50.00.11/`.
+pub fn extract_pspc_sdk(
+    msi_path: str,
+    out_dir: str,
+) -> PspcMountPlan needs { std.sys.Fs, port_zlib.Zlib } fails { DiagError } {
+    let specs = pspc_sdk_payload_specs()
+    extract_pspc_sdk_with_specs(
+        msi_path,
+        out_dir,
+        PSPC_SDK_VERSION,
+        specs.view_of(),
+        PSPC_SDK_MSI_SHA256,
+    )?
+}
