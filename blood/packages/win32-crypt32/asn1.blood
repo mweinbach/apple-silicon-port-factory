@@ -938,3 +938,62 @@ priv fn parse_cms_content_info(der: [u8]) -> Option<ParsedCmsMessage> {
         signers
     })
 }
+
+priv const MAX_INT_BLOB_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn read_int_blob_bytes(blob_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if blob_va == 0u64 || !checked_va_span(blob_va, 16u64) {
+        return .None
+    }
+    let cb = guest_read_u32(blob_va)?.to_u64()
+    let pb = guest_read_u64(blob_va + 8u64)?
+    if cb == 0u64 {
+        return .Some([])
+    }
+    if cb > MAX_INT_BLOB_BYTES || pb == 0u64 || !checked_va_span(pb, cb) {
+        return .None
+    }
+    let out = Vec.zeroed_u8(cb)
+    if !guest_read_exact(pb, mut out.view_of_mut()) {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn trimmed_le_signed_int_len(b: [u8]) -> u64 {
+    let n = b.len()
+    while n > 1u64 {
+        let last = b[n - 1u64]
+        let prev = b[n - 2u64]
+        if (last == 0x00u8 && (prev & 0x80u8) == 0u8)
+            || (last == 0xFFu8 && (prev & 0x80u8) != 0u8)
+        {
+            n -= 1u64
+        } else {
+            break
+        }
+    }
+    n
+}
+
+/// Win32 `CertCompareIntegerBlob(pInt1, pInt2)` — compares two signed
+/// little-endian `CRYPT_INTEGER_BLOB` values after stripping redundant
+/// most-significant (trailing) sign-extension bytes (`0x00` / `0xFF`).
+pub fn cert_compare_integer_blob(
+    p_int1: u64,
+    p_int2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = read_int_blob_bytes(p_int1) else { return WIN32_FALSE }
+    let .Some(b) = read_int_blob_bytes(p_int2) else { return WIN32_FALSE }
+    let na = trimmed_le_signed_int_len(a.view_of())
+    let nb = trimmed_le_signed_int_len(b.view_of())
+    if na != nb {
+        return WIN32_FALSE
+    }
+    for i in 0u64..na {
+        if a[i] != b[i] {
+            return WIN32_FALSE
+        }
+    }
+    WIN32_TRUE
+}

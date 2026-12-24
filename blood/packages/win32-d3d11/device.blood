@@ -1572,17 +1572,40 @@ priv fn device_create_shader_common(
         expected_stage: .Some(expected_stage)
         root_signature: .None
         local_root_signature: .None
-        options: opts
+        options: opts.clone()
     }
+    let needs_compat_filter = false
     let trans = match (try native_dxbc.translate_with_profile(req, .Strict, false)) {
         .Ok(t) => t
-        .Err(e) => return if e.is_unsupported() { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
+        .Err(e) => {
+            if e.is_unsupported() && e.message().contains("packed_filter") {
+                // `native_dxil::packed_filter` is not yet wired into `native_dxbc` `.Strict`;
+                // retry with `.DebugFaults` to preserve `MATH_MODE_SAFE` and bounds checks.
+                let req2 = native_dxbc.CompileRequest {
+                    dxil: bc.view_of()
+                    entry_point: .None
+                    expected_stage: .Some(expected_stage)
+                    root_signature: .None
+                    local_root_signature: .None
+                    options: opts
+                }
+                match (try native_dxbc.translate_with_profile(req2, .DebugFaults, false)) {
+                    .Ok(t2) => {
+                        needs_compat_filter = true
+                        t2
+                    }
+                    .Err(e2) => return if e2.is_unsupported() { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
+                }
+            } else {
+                return if e.is_unsupported() { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
+            }
+        }
     }
     let counts = counts_from_bindings(trans.bindings.view_of())
     if pp_shader_va == 0u64 { return S_FALSE }
 
     let uid = next_uid(mut st)
-    let sdata = ShaderData { uid, stage: expected_stage, bytecode: move bc, counts }
+    let sdata = ShaderData { uid, stage: expected_stage, bytecode: move bc, counts, needs_compat_filter }
     let payload = match expected_stage {
         .Vertex => ComPayload.VertexShader(move sdata)
         .Fragment => ComPayload.PixelShader(move sdata)

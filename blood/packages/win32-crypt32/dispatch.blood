@@ -30,7 +30,9 @@ pub const DISPATCH_STRIDE: u64 = 16
 pub const CRYPT32_EXPORT_COUNT: u64 = 44
 pub const WINTRUST_EXPORT_COUNT: u64 = 2
 pub const SECUR32_EXPORT_COUNT: u64 = 2
-pub const TOTAL_EXPORT_COUNT: u64 = CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + SECUR32_EXPORT_COUNT
+pub const CRYPT32_EXTRA_FIRST_INDEX: u64 = CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + SECUR32_EXPORT_COUNT
+pub const CRYPT32_EXTRA_EXPORT_COUNT: u64 = 1
+pub const TOTAL_EXPORT_COUNT: u64 = CRYPT32_EXTRA_FIRST_INDEX + CRYPT32_EXTRA_EXPORT_COUNT
 
 /// Exclusive upper bound of the default dispatch range.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
@@ -96,6 +98,11 @@ pub const SECUR32_EXPORT_NAMES: [str; 2] = [
     "GetUserNameExW"
 ]
 
+/// Additional `crypt32.dll` exports appended strictly after existing indices `0..48`.
+pub const CRYPT32_EXTRA_EXPORT_NAMES: [str; 1] = [
+    "CertCompareIntegerBlob"
+]
+
 /// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
 @derive(Copy, Eq, Show)
 pub enum RegisterError {
@@ -155,6 +162,7 @@ pub enum Export {
     WinVerifyTrustEx
     GetUserNameExA
     GetUserNameExW
+    CertCompareIntegerBlob
 }
 
 /// Zero-based dense index (`0..TOTAL_EXPORT_COUNT`) for `e`.
@@ -208,6 +216,7 @@ pub fn Export.index(e: Export) -> u64 {
         .WinVerifyTrustEx => 45
         .GetUserNameExA => 46
         .GetUserNameExW => 47
+        .CertCompareIntegerBlob => 48
     }
 }
 
@@ -262,6 +271,7 @@ pub fn Export.from_index(idx: u64) -> Option<Export> {
         45 => .Some(.WinVerifyTrustEx)
         46 => .Some(.GetUserNameExA)
         47 => .Some(.GetUserNameExW)
+        48 => .Some(.CertCompareIntegerBlob)
         _ => .None
     }
 }
@@ -276,7 +286,11 @@ pub fn Export.name(e: Export) -> str {
     if wt_off < WINTRUST_EXPORT_COUNT {
         return WINTRUST_EXPORT_NAMES[wt_off]
     }
-    SECUR32_EXPORT_NAMES[wt_off - WINTRUST_EXPORT_COUNT]
+    let sec_off = wt_off - WINTRUST_EXPORT_COUNT
+    if sec_off < SECUR32_EXPORT_COUNT {
+        return SECUR32_EXPORT_NAMES[sec_off]
+    }
+    CRYPT32_EXTRA_EXPORT_NAMES[sec_off - SECUR32_EXPORT_COUNT]
 }
 
 /// Look up an `Export` by exact, case-sensitive Win32 export name.
@@ -294,6 +308,11 @@ pub fn Export.from_name(name: str) -> Option<Export> {
     for i in 0..SECUR32_EXPORT_COUNT {
         if SECUR32_EXPORT_NAMES[i] == name {
             return Export.from_index(CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + i)
+        }
+    }
+    for i in 0..CRYPT32_EXTRA_EXPORT_COUNT {
+        if CRYPT32_EXTRA_EXPORT_NAMES[i] == name {
+            return Export.from_index(CRYPT32_EXTRA_FIRST_INDEX + i)
         }
     }
     .None
@@ -335,6 +354,11 @@ priv fn register_exports_unchecked(
         let idx = CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + i
         reg.register_export(SECUR32_DLL, .Name(name.clone()), .FnPtr(base + (idx * stride)))
         reg.register_forward(SSPICLI_DLL, .Name(name.clone()), SECUR32_DLL, .Name(name.clone()))
+    }
+    for i in 0..CRYPT32_EXTRA_EXPORT_COUNT {
+        let name = CRYPT32_EXTRA_EXPORT_NAMES[i]
+        let idx = CRYPT32_EXTRA_FIRST_INDEX + i
+        reg.register_export(CRYPT32_DLL, .Name(name.clone()), .FnPtr(base + (idx * stride)))
     }
 }
 
@@ -705,6 +729,7 @@ pub fn dispatch_export(
         .WinVerifyTrustEx => status_to_rax(win_verify_trust_ex(state, args.rcx, args.rdx, args.r8))
         .GetUserNameExA => get_user_name_ex_a(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
         .GetUserNameExW => get_user_name_ex_w(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
+        .CertCompareIntegerBlob => bool_to_rax(cert_compare_integer_blob(args.rcx, args.rdx))
     }
 }
 

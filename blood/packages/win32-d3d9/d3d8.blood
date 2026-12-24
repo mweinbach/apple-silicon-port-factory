@@ -802,27 +802,20 @@ pub fn dispatch_device8(
             dev_draw_indexed_primitive(mut st, dev9, args.u32(1), base, args.u32(2), args.u32(3), args.u32(4), args.u32(5)).to_u64()
         }
         72 => dev_draw_primitive_up(mut st, dev9, args.u32(1), args.u32(2), args.r9, args.u32(4)).to_u64()
-        73 => dev_draw_indexed_primitive_up(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.u32(6), args.arg(7), args.u32(8)).to_u64()
-        76 => { // SetVertexShader (FVF when bit 0 == 0, else token handle)
-            let handle = args.u32(1)
-            let hr = if (handle & 1) == 0 {
-                let _ = dev_set_shader(mut st, dev9, false, 0)
-                dev_set_fvf(mut st, dev9, handle)
-            } else {
-                D3DERR_INVALIDCALL
-            }
-            if hr == D3D_OK {
-                if com_take_entry(mut st, d8_h) is .Some(entry) {
-                    let updated = match move entry.payload {
-                        .Device8(d) => { d.current_vs_token = handle; ComPayload.Device8(move d) }
-                        other => move other
-                    }
-                    entry.payload = move updated
-                    com_put_entry(mut st, d8_h, move entry)
+        73 => { // DrawIndexedPrimitiveUP
+            let hr = dev_draw_indexed_primitive_up(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.u32(6), args.arg(7), args.u32(8))
+            if com_take_entry(mut st, d8_h) is .Some(entry) {
+                let updated = match move entry.payload {
+                    .Device8(d) => { d.base_vertex_index = 0; ComPayload.Device8(move d) }
+                    other => move other
                 }
+                entry.payload = move updated
+                com_put_entry(mut st, d8_h, move entry)
             }
             hr.to_u64()
         }
+        75 => dev8_create_vertex_shader(mut st, d8_h, dev9, args.rdx, args.r8, args.r9).to_u64()
+        76 => dev8_set_vertex_shader(mut st, d8_h, dev9, args.u32(1)).to_u64()
         77 => { // GetVertexShader
             let cur = match st.slots[d8_h.index().to_u64()].entry {
                 .Some(e) => match e.payload { .Device8(d) => d.current_vs_token, _ => 0 }
@@ -830,8 +823,11 @@ pub fn dispatch_device8(
             }
             if write_guest_u32(args.rdx, cur) { D3D_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
         }
+        78 => dev8_delete_vertex_shader(mut st, d8_h, dev9, args.u32(1)).to_u64()
         79 => dev_set_const_f(mut st, dev9, false, args.u32(1), args.r8, args.u32(3)).to_u64()
         80 => dev_get_const_f(st, dev9, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        81 => dev8_get_vertex_shader_decl(st, d8_h, args.u32(1), args.r8, args.r9).to_u64()
+        82 => dev8_get_vertex_shader_func(st, d8_h, args.u32(1), args.r8, args.r9).to_u64()
         83 => dev_set_stream_source(mut st, dev9, args.u32(1), unwrap_d3d8_va(st, args.r8), 0, args.u32(3)).to_u64()
         84 => { // GetStreamSource(stream, ppVB, pStride)
             if args.r8 == 0 || !write_guest_u64(args.r8, 0) { return D3DERR_INVALIDCALL.to_u64() }
@@ -872,6 +868,7 @@ pub fn dispatch_device8(
         }
         87 => { // CreatePixelShader(pFunc, pHandle)
             if args.r8 == 0 || !write_guest_u32(args.r8, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            if !d3d8_header_is_sm1(args.rdx, true) { return D3DERR_INVALIDCALL.to_u64() }
             let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
             let hr = dev_create_shader(mut st, dev9, true, args.rdx, tmp)
             let ps9 = read_guest_u64(tmp) ?? 0
@@ -948,8 +945,307 @@ pub fn dispatch_device8(
         }
         91 => dev_set_const_f(mut st, dev9, true, args.u32(1), args.r8, args.u32(3)).to_u64()
         92 => dev_get_const_f(st, dev9, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        93 => dev8_get_pixel_shader_func(st, d8_h, args.u32(1), args.r8, args.r9).to_u64()
         _ => D3DERR_NOTAVAILABLE.to_u64()
     }
+}
+
+priv const D3DVSD_END_TOKEN: u32 = 0xFFFF_FFFFu32
+priv const D3DVSD_MAX_WORDS: u64 = 4096u64
+
+priv fn d3d8_decl_payload_words(w: u32) -> u64 {
+    match w >> 29 {
+        4u32 => (4u32 * ((w >> 25) & 15u32)).to_u64()
+        5u32 => ((w >> 24) & 31u32).to_u64()
+        _ => 0u64
+    }
+}
+
+priv fn d3d8_read_decl_words(ptr: u64) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return .None }
+    let words: Vec<u32> = []
+    while words.len() < D3DVSD_MAX_WORDS {
+        let off = (try port_bytes.checked_mul_u64(words.len(), 4u64)).ok()?
+        let addr = (try port_bytes.checked_add_u64(ptr, off)).ok()?
+        let w = read_guest_u32(addr)?
+        words.push(w)
+        if w == D3DVSD_END_TOKEN {
+            return .Some(move words)
+        }
+        let extra = d3d8_decl_payload_words(w)
+        if words.len() + extra >= D3DVSD_MAX_WORDS {
+            return .None
+        }
+        for _ in 0u64..extra {
+            let eoff = (try port_bytes.checked_mul_u64(words.len(), 4u64)).ok()?
+            let eaddr = (try port_bytes.checked_add_u64(ptr, eoff)).ok()?
+            words.push(read_guest_u32(eaddr)?)
+        }
+    }
+    .None
+}
+
+priv fn d3d8_parse_decl(words: [u32], move raw_decl: Vec<u8>) -> Option<D3d8VsMeta> {
+    let attributes: Vec<sm13_metal.Attribute> = []
+    let seen: Set<u16> = Set.new()
+    let constants: Vec<(u32, [f32; 4])> = []
+    let stream: Option<u16> = .None
+    let offset: u32 = 0u32
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w = words[i]
+        i += 1u64
+        if w == D3DVSD_END_TOKEN {
+            if i == words.len() {
+                return .Some(D3d8VsMeta { raw_decl, attributes: move attributes, constants: move constants })
+            }
+            return .None
+        } else if w == 0u32 {
+            // NOP
+        } else if (w & (~15u32)) == 0x2000_0000u32 {
+            stream = .Some((w & 15u32).to_u16())
+            offset = 0u32
+        } else if (w & (~0x0007_000Fu32)) == 0x4000_0000u32 {
+            let .Some(s) = stream else { return .None }
+            let reg = (w & 15u32).to_u16()
+            if !seen.insert(reg) { return .None }
+            let attr = sm13_metal.Attribute {
+                register: reg
+                stream: s
+                offset
+                format: ((w >> 16) & 7u32).to_u8()
+            }
+            let .Ok(sz) = try attr.size() else { return .None }
+            attributes.push(attr)
+            offset += sz
+        } else if (w & (~0x000F_0000u32)) == 0x5000_0000u32 && stream.is_some() {
+            offset += 4u32 * ((w >> 16) & 15u32)
+        } else if (w & (~0x1E00_007Fu32)) == 0x8000_0000u32 {
+            let reg = w & 127u32
+            let count = ((w >> 25) & 15u32).to_u64()
+            if count == 0u64 || reg.to_u64() + count > 96u64 || i + 4u64 * count > words.len() {
+                return .None
+            }
+            for j in 0u64..count {
+                let b = i + j * 4u64
+                constants.push((
+                    reg + j.to_u32(),
+                    [
+                        std.f32.from_bits(words[b + 0u64]),
+                        std.f32.from_bits(words[b + 1u64]),
+                        std.f32.from_bits(words[b + 2u64]),
+                        std.f32.from_bits(words[b + 3u64]),
+                    ],
+                ))
+            }
+            i += 4u64 * count
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn d3d8_header_is_sm1(func_va: u64, is_pixel: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if func_va == 0u64 { return false }
+    let .Some(hdr) = read_guest_u32(func_va) else { return false }
+    let want_hi: u32 = if is_pixel { 0xFFFFu32 } else { 0xFFFEu32 }
+    (hdr >> 16) == want_hi && ((hdr >> 8) & 0xFFu32) == 1u32
+}
+
+priv fn dev8_create_vertex_shader(
+    mut st: D3d9State,
+    d8_h: ComHandle,
+    dev9: u64,
+    p_decl: u64,
+    p_func: u64,
+    p_handle: u64,
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, sm13_metal.Sm13ArtifactStore } {
+    if p_handle == 0u64 || !write_guest_u32(p_handle, 0u32) { return D3DERR_INVALIDCALL }
+    let .Some(decl_words) = d3d8_read_decl_words(p_decl) else { return D3DERR_INVALIDCALL }
+    let raw_decl = sm13_metal.pack_u32_le(decl_words.view_of())
+    let meta: D3d8VsMeta = if p_func != 0u64 {
+        let .Some(m) = d3d8_parse_decl(decl_words.view_of(), move raw_decl) else { return D3DERR_INVALIDCALL }
+        move m
+    } else {
+        D3d8VsMeta { raw_decl: move raw_decl, attributes: [], constants: [] }
+    }
+    let vs9: u64 = 0u64
+    if p_func != 0u64 {
+        if !d3d8_header_is_sm1(p_func, false) { return D3DERR_INVALIDCALL }
+        let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY }
+        let hr = dev_create_shader(mut st, dev9, false, p_func, tmp)
+        vs9 = read_guest_u64(tmp) ?? 0u64
+        heap_free_quiet(mut st.heap, tmp)
+        if hr != D3D_OK { return hr }
+        if shader_has_d3d8_vs_const_oob(st, vs9) {
+            let _ = com_release(mut st, vs9)
+            return D3DERR_INVALIDCALL
+        }
+    }
+    let .Some(entry) = com_take_entry(mut st, d8_h) else {
+        if vs9 != 0u64 { let _ = com_release(mut st, vs9) }
+        return D3DERR_INVALIDCALL
+    }
+    let tok: u32 = 0u32
+    let updated = match move entry.payload {
+        .Device8(d) => {
+            tok = d.next_token
+            d.next_token += 2u32
+            d.vertex_shaders.insert(tok, vs9)
+            d.vs_meta.insert(tok, move meta)
+            ComPayload.Device8(move d)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st, d8_h, move entry)
+    let _ = write_guest_u32(p_handle, tok)
+    D3D_OK
+}
+
+priv fn dev8_set_vertex_shader(
+    mut st: D3d9State,
+    d8_h: ComHandle,
+    dev9: u64,
+    handle: u32,
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let hr = if (handle & 1u32) == 0u32 {
+        let _ = dev_set_shader(mut st, dev9, false, 0u64)
+        dev_set_fvf(mut st, dev9, handle)
+    } else {
+        let lookup: Option<(u64, Vec<sm13_metal.Attribute>, Vec<(u32, [f32; 4])>)> = match st.slots[d8_h.index().to_u64()].entry {
+            .Some(e) => match e.payload {
+                .Device8(d) => match d.vertex_shaders.lookup(handle) {
+                    .Some(vs9) => match d.vs_meta.get_view(handle) {
+                        .Some(m) => .Some((vs9, m.attributes.clone(), m.constants.clone()))
+                        .None => .Some((vs9, [], []))
+                    }
+                    .None => .None
+                }
+                _ => .None
+            }
+            .None => .None
+        }
+        let .Some((vs9, attrs, consts)) = move lookup else { return D3DERR_INVALIDCALL }
+        let s_hr = dev_set_shader(mut st, dev9, false, vs9)
+        if s_hr != D3D_OK {
+            s_hr
+        } else if vs9 != 0u64 {
+            dev_set_d3d8_vs_override(mut st, dev9, .Some(move attrs), move consts, true)
+        } else {
+            let _ = dev_set_vertex_declaration(mut st, dev9, 0u64)
+            dev_set_d3d8_vs_override(mut st, dev9, .None, [], true)
+        }
+    }
+    if hr == D3D_OK {
+        if com_take_entry(mut st, d8_h) is .Some(entry) {
+            let updated = match move entry.payload {
+                .Device8(d) => { d.current_vs_token = handle; ComPayload.Device8(move d) }
+                other => move other
+            }
+            entry.payload = move updated
+            com_put_entry(mut st, d8_h, move entry)
+        }
+    }
+    hr
+}
+
+priv fn dev8_delete_vertex_shader(
+    mut st: D3d9State,
+    d8_h: ComHandle,
+    dev9: u64,
+    handle: u32,
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    if (handle & 1u32) == 0u32 { return D3DERR_INVALIDCALL }
+    let .Some(entry) = com_take_entry(mut st, d8_h) else { return D3DERR_INVALIDCALL }
+    let removed: Option<u64> = .None
+    let was_cur = false
+    let updated = match move entry.payload {
+        .Device8(d) => {
+            removed = d.vertex_shaders.remove(handle)
+            let _ = d.vs_meta.remove(handle)
+            if removed.is_some() && d.current_vs_token == handle {
+                d.current_vs_token = 0u32
+                was_cur = true
+            }
+            ComPayload.Device8(move d)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st, d8_h, move entry)
+    let .Some(vs9) = removed else { return D3DERR_INVALIDCALL }
+    if was_cur {
+        let _ = dev_set_shader(mut st, dev9, false, 0u64)
+        let _ = dev_set_d3d8_vs_override(mut st, dev9, .None, [], true)
+    }
+    if vs9 != 0u64 { let _ = com_release(mut st, vs9) }
+    D3D_OK
+}
+
+priv fn dev8_get_vertex_shader_decl(
+    st: D3d9State,
+    d8_h: ComHandle,
+    handle: u32,
+    p_data: u64,
+    p_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (handle & 1u32) == 0u32 { return D3DERR_INVALIDCALL }
+    let raw_opt: Option<Vec<u8>> = match st.slots[d8_h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Device8(d) => match d.vs_meta.get_view(handle) {
+                .Some(m) => .Some(m.raw_decl.clone())
+                .None => .None
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(raw) = raw_opt else { return D3DERR_INVALIDCALL }
+    copy_bytes_out_u32(raw.view_of(), p_data, p_size)
+}
+
+priv fn dev8_get_vertex_shader_func(
+    st: D3d9State,
+    d8_h: ComHandle,
+    handle: u32,
+    p_data: u64,
+    p_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (handle & 1u32) == 0u32 { return D3DERR_INVALIDCALL }
+    let vs_opt: Option<u64> = match st.slots[d8_h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Device8(d) => d.vertex_shaders.lookup(handle)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(vs9) = vs_opt else { return D3DERR_INVALIDCALL }
+    if vs9 == 0u64 {
+        let empty: [u8; 0] = []
+        return copy_bytes_out_u32(empty, p_data, p_size)
+    }
+    shader_get_function(st, vs9, false, p_data, p_size)
+}
+
+priv fn dev8_get_pixel_shader_func(
+    st: D3d9State,
+    d8_h: ComHandle,
+    handle: u32,
+    p_data: u64,
+    p_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (handle & 1u32) == 0u32 { return D3DERR_INVALIDCALL }
+    let ps_opt: Option<u64> = match st.slots[d8_h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Device8(d) => d.pixel_shaders.lookup(handle)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(ps9) = ps_opt else { return D3DERR_INVALIDCALL }
+    shader_get_function(st, ps9, true, p_data, p_size)
 }
 
 priv fn dev8_insert_sb(mut st: D3d9State, d8_h: ComHandle, sb9: u64, p_tok: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {

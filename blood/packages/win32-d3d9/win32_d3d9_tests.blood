@@ -730,9 +730,9 @@ test "live textured indexed draw up draws private data and state destroy" {
         assert call_vtbl(mut st, dev, 39, ds, 0, 0, rsp) == D3D_OK.to_u64()
         put_stack(rsp, [0, std.f32.to_bits(0.5f32).to_u64(), 0xAB])
         assert call_vtbl(mut st, dev, 43, 0, 0, (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL).to_u64(), rsp) == D3D_OK.to_u64()
-        // Honest failure when ZENABLE != 0 on sync draw path.
+        // Honest failure when ZENABLE != 0 on sync draw path (D3DERR_INVALIDCALL per SM13 contract).
         assert call_vtbl(mut st, dev, 57, D3DRS_ZENABLE.to_u64(), 1, 0, rsp) == D3D_OK.to_u64()
-        assert call_vtbl(mut st, dev, 81, D3DPT_TRIANGLELIST.to_u64(), 0, 1, rsp) == D3DERR_NOTAVAILABLE.to_u64()
+        assert call_vtbl(mut st, dev, 81, D3DPT_TRIANGLELIST.to_u64(), 0, 1, rsp) == D3DERR_INVALIDCALL.to_u64()
 
         // Integer/bool constant round-trip.
         write_words(scratch + 720, [10u32, 20u32, 30u32, 40u32])
@@ -1464,5 +1464,130 @@ test "w18 live gpu d3d9 extended formats mrt instancing ffp and d3d8 d3d8thk" {
 
         st.destroy()
         assert st.destroyed && st.live_objects == 0
+    }
+}
+
+test "d3d9 ffp noop invalid shader contract and d3d8 vertex shader decl framing" {
+    provide { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, sm13_metal.Sm13ArtifactStore.Unavailable, TestAcceptPresent } {
+        if !has_metal4_device() { return }
+        let (scratch, slen) = alloc_scratch(2)?
+        defer free_scratch(scratch, slen)
+        let rsp = scratch + 4096
+        let out_ptr = scratch + 16
+        let st = D3d9State.new()?
+        defer st.destroy()
+
+        // D3D9: pure-FFP draw with no FVF/decl returns D3D_OK; unsupported shader/patch slots return D3DERR_INVALIDCALL.
+        let d3d = dispatch_va(mut st, export_va(0), Win64Args.from_host_call(D3D_SDK_VERSION.to_u64(), 0, 0, 0, 0)) ?? 0
+        assert d3d != 0
+        let pp_va = scratch + 64
+        assert make_test_pp(4, 4, D3DFMT_A8R8G8B8, 0).write_guest(pp_va)
+        put_stack(rsp, [D3DCREATE_HARDWARE_VERTEXPROCESSING.to_u64(), pp_va, out_ptr])
+        assert call_vtbl(mut st, d3d, 16, 0, D3DDEVTYPE_HAL.to_u64(), 0, rsp) == D3D_OK.to_u64()
+        let dev = read_guest_u64(out_ptr) ?? 0
+        assert call_vtbl(mut st, dev, 81, D3DPT_TRIANGLELIST.to_u64(), 0, 1, rsp) == D3D_OK.to_u64()
+        assert call_vtbl(mut st, dev, 85, 0, 0, 0, rsp) == D3DERR_INVALIDCALL.to_u64()
+        assert call_vtbl(mut st, dev, 115, 0, 0, 0, rsp) == D3DERR_INVALIDCALL.to_u64()
+        assert call_vtbl(mut st, dev, 116, 0, 0, 0, rsp) == D3DERR_INVALIDCALL.to_u64()
+        let bad_ps_va = scratch + 200
+        write_words(bad_ps_va, [0xFFFF_0300u32, 0x0000_FFFFu32])
+        assert write_guest_u64(out_ptr, 0x1234u64)
+        assert call_vtbl(mut st, dev, 106, bad_ps_va, out_ptr, 0, rsp) == D3DERR_INVALIDCALL.to_u64()
+        assert read_guest_u64(out_ptr) == .Some(0u64)
+
+        // Mixed VS-only draw and DrawPrimitiveUP with stream-0 instancing both return D3DERR_INVALIDCALL.
+        let vs2_va = scratch + 240
+        write_words(vs2_va, [
+            0xFFFE_0200u32,
+            0x0200_001Fu32, 0x8000_0000u32, 0x900F_0000u32,
+            0x0200_0001u32, 0xC00F_0000u32, 0x90E4_0000u32,
+            0x0000_FFFFu32,
+        ])
+        let ps2_va = scratch + 300
+        write_words(ps2_va, [
+            0xFFFF_0200u32,
+            0x0200_0001u32, 0x800F_0800u32, 0xA0E4_0000u32,
+            0x0000_FFFFu32,
+        ])
+        assert call_vtbl(mut st, dev, 91, vs2_va, out_ptr, 0, rsp) == D3D_OK.to_u64()
+        let vs2 = read_guest_u64(out_ptr) ?? 0
+        assert call_vtbl(mut st, dev, 106, ps2_va, out_ptr, 0, rsp) == D3D_OK.to_u64()
+        let ps2 = read_guest_u64(out_ptr) ?? 0
+        assert call_vtbl(mut st, dev, 92, vs2, 0, 0, rsp) == D3D_OK.to_u64()
+        assert call_vtbl(mut st, dev, 81, D3DPT_TRIANGLELIST.to_u64(), 0, 1, rsp) == D3DERR_INVALIDCALL.to_u64()
+        assert call_vtbl(mut st, dev, 107, ps2, 0, 0, rsp) == D3D_OK.to_u64()
+        assert call_vtbl(mut st, dev, 102, 0, 0x4000_0002u64, 0, rsp) == D3D_OK.to_u64()
+        let vd_va = scratch + 360
+        assert (D3dVertexElement9 { stream: 0, offset: 0, elem_type: D3DDECLTYPE_FLOAT4, method: 0, usage: D3DDECLUSAGE_POSITION, usage_index: 0 }).write_guest(vd_va)
+        assert (D3dVertexElement9 { stream: 0xFF, offset: 0, elem_type: D3DDECLTYPE_UNUSED, method: 0, usage: 0, usage_index: 0 }).write_guest(vd_va + 8)
+        assert call_vtbl(mut st, dev, 86, vd_va, out_ptr, 0, rsp) == D3D_OK.to_u64()
+        let vdecl = read_guest_u64(out_ptr) ?? 0
+        assert call_vtbl(mut st, dev, 87, vdecl, 0, 0, rsp) == D3D_OK.to_u64()
+        let vtx_va = scratch + 400
+        put_stack(rsp, [16])
+        assert call_vtbl(mut st, dev, 83, D3DPT_TRIANGLELIST.to_u64(), 1, vtx_va, rsp) == D3DERR_INVALIDCALL.to_u64()
+        let _ = call_vtbl(mut st, vdecl, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, ps2, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, vs2, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, dev, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, d3d, 2, 0, 0, 0, rsp)
+
+        // D3D8: CreateVertexShader D3DVSD_CONST payload containing 0xFFFFFFFF, GetDecl/GetFunc, fixed-fn, SM2 reject.
+        let d3d8 = call_export(mut st, d3d8_export_va(0), D3D8_SDK_VERSION.to_u64(), 0, 0, 0, rsp)
+        assert d3d8 != 0
+        let pp8 = D3dPresentParameters8 { back_buffer_width: 4, back_buffer_height: 4, back_buffer_format: D3DFMT_A8R8G8B8, windowed: 1 }
+        assert pp8.write_guest(scratch + 512)
+        put_stack(rsp, [D3DCREATE_HARDWARE_VERTEXPROCESSING.to_u64(), scratch + 512, out_ptr])
+        assert call_vtbl(mut st, d3d8, 15, 0, D3DDEVTYPE_HAL.to_u64(), 0, rsp) == D3D_OK.to_u64()
+        let dev8 = read_guest_u64(out_ptr) ?? 0
+        let decl_va = scratch + 600
+        write_words(decl_va, [
+            0x2000_0000u32, // D3DVSD_STREAM(0)
+            0x4003_0000u32, // D3DVSD_REG(0, FLOAT4)
+            0x8200_0000u32, // D3DVSD_CONST(c0, 1)
+            0x3F80_0000u32, 0xFFFF_FFFFu32, 0x0000_0000u32, 0x3F80_0000u32,
+            0xFFFF_FFFFu32, // D3DVSD_END
+        ])
+        let vs11_va = scratch + 660
+        write_words(vs11_va, [0xFFFE_0101u32, 0x0000_0001u32, 0xC00F_0000u32, 0x90E4_0000u32, 0x0000_FFFFu32])
+        let tok_va = scratch + 700
+        let sz_va = scratch + 708
+        let copy_va = scratch + 720
+        assert call_vtbl(mut st, dev8, 75, decl_va, vs11_va, tok_va, rsp) == D3D_OK.to_u64()
+        let tok = read_guest_u32(tok_va) ?? 0u32
+        assert (tok & 1u32) == 1u32
+        assert call_vtbl(mut st, dev8, 81, tok.to_u64(), 0, sz_va, rsp) == D3D_OK.to_u64()
+        assert read_guest_u32(sz_va) == .Some(32u32)
+        assert write_guest_u32(sz_va, 16u32)
+        assert call_vtbl(mut st, dev8, 81, tok.to_u64(), copy_va, sz_va, rsp) == D3DERR_MOREDATA.to_u64()
+        assert read_guest_u32(sz_va) == .Some(32u32)
+        assert call_vtbl(mut st, dev8, 81, tok.to_u64(), copy_va, sz_va, rsp) == D3D_OK.to_u64()
+        assert read_guest_u32(copy_va + 16u64) == .Some(0xFFFF_FFFFu32)
+        assert call_vtbl(mut st, dev8, 82, tok.to_u64(), 0, sz_va, rsp) == D3D_OK.to_u64()
+        assert read_guest_u32(sz_va) == .Some(20u32)
+        assert call_vtbl(mut st, dev8, 76, tok.to_u64(), 0, 0, rsp) == D3D_OK.to_u64()
+        assert call_vtbl(mut st, dev8, 76, 0, 0, 0, rsp) == D3D_OK.to_u64()
+        assert call_vtbl(mut st, dev8, 78, tok.to_u64(), 0, 0, rsp) == D3D_OK.to_u64()
+        assert call_vtbl(mut st, dev8, 78, tok.to_u64(), 0, 0, rsp) == D3DERR_INVALIDCALL.to_u64()
+
+        // D3D8 fixed-function declaration (pFunction == NULL) reports function size 0.
+        assert call_vtbl(mut st, dev8, 75, decl_va, 0, tok_va, rsp) == D3D_OK.to_u64()
+        let ff_tok = read_guest_u32(tok_va) ?? 0u32
+        assert (ff_tok & 1u32) == 1u32
+        assert call_vtbl(mut st, dev8, 82, ff_tok.to_u64(), 0, sz_va, rsp) == D3D_OK.to_u64()
+        assert read_guest_u32(sz_va) == .Some(0u32)
+        assert call_vtbl(mut st, dev8, 78, ff_tok.to_u64(), 0, 0, rsp) == D3D_OK.to_u64()
+
+        // D3D8 rejects SM 2.0 vertex and pixel shaders.
+        assert write_guest_u32(tok_va, 0x99u32)
+        assert call_vtbl(mut st, dev8, 75, decl_va, vs2_va, tok_va, rsp) == D3DERR_INVALIDCALL.to_u64()
+        assert read_guest_u32(tok_va) == .Some(0u32)
+        assert write_guest_u32(tok_va, 0x99u32)
+        assert call_vtbl(mut st, dev8, 87, ps2_va, tok_va, 0, rsp) == D3DERR_INVALIDCALL.to_u64()
+        assert read_guest_u32(tok_va) == .Some(0u32)
+
+        let _ = call_vtbl(mut st, dev8, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, d3d8, 2, 0, 0, 0, rsp)
+        assert st.live_objects == 0
     }
 }

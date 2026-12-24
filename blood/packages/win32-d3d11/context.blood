@@ -2042,17 +2042,25 @@ priv fn read_shader_uid_and_counts(st: D3d11State, va: u64, kind: ComKind) -> Op
     }
 }
 
-priv fn clone_shader_bytecode(st: D3d11State, va: u64, kind: ComKind) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+priv fn clone_shader_bytecode_with_compat(st: D3d11State, va: u64, kind: ComKind) -> Option<(Vec<u8>, bool)> needs { port_guest_mem.GuestMemSys } {
     let .Some(h) = st.resolve_handle(va) else { return .None }
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => if e.payload.kind() == kind {
             match e.payload {
-                .VertexShader(s) | .PixelShader(s) | .ComputeShader(s) => .Some(s.bytecode.clone())
+                .VertexShader(s) | .PixelShader(s) | .ComputeShader(s) => .Some((s.bytecode.clone(), s.needs_compat_filter))
                 _ => .None
             }
         } else { .None }
         .None => .None
     }
+}
+
+priv fn shader_compile_opts_for(compat_filter: bool) -> d3d12_pipeline.ShaderCompileOptions {
+    let co = d3d12_pipeline.ShaderCompileOptions.defaults()
+    if compat_filter {
+        co.dxbc_profile = .DebugFaults
+    }
+    co
 }
 
 priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
@@ -2184,13 +2192,15 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
     let cached = match st.gfx_pso_cache.lookup(key) {
         .Some(c) => c
         .None => {
-            let .Some(vs_bc) = clone_shader_bytecode(st, vs_va, .VertexShader) else { return false }
+            let .Some((vs_bc, vs_compat)) = clone_shader_bytecode_with_compat(st, vs_va, .VertexShader) else { return false }
+            let ps_compat = false
             let ps_src: Option<d3d12_pipeline.ShaderSource> = if ps_va != 0u64 {
-                match clone_shader_bytecode(st, ps_va, .PixelShader) {
-                    .Some(b) => .Some(.Dxbc { bytes: move b })
+                match clone_shader_bytecode_with_compat(st, ps_va, .PixelShader) {
+                    .Some((b, pc)) => { ps_compat = pc; .Some(.Dxbc { bytes: move b }) }
                     .None => .None
                 }
             } else { .None }
+            let gfx_compile_opts = shader_compile_opts_for(vs_compat || ps_compat)
             let params: Vec<dxbc_core.RootParameter> = []
             let (vs_rp, vs_sp) = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_VERTEX, vs_counts)
             let (ps_rp, ps_sp) = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_PIXEL, ps_counts)
@@ -2241,6 +2251,7 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
                 dsv_format: dsv_fmt
                 topology_type: topo_type
                 sample_count
+                compile_opts: gfx_compile_opts
                 label: "d3d11-gfx-pso"
             }
             let pso_id = match (try st.psos.create_graphics_pso(pdesc)) {
@@ -2403,7 +2414,7 @@ priv fn prepare_dispatch(mut st: D3d11State) -> bool needs { d3d12_resources.Gpu
     let cached = match st.cs_pso_cache.lookup(cs_uid) {
         .Some(c) => c
         .None => {
-            let .Some(cs_bc) = clone_shader_bytecode(st, cs_va, .ComputeShader) else { return false }
+            let .Some((cs_bc, cs_compat)) = clone_shader_bytecode_with_compat(st, cs_va, .ComputeShader) else { return false }
             let params: Vec<dxbc_core.RootParameter> = []
             let (cs_rp, cs_sp) = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_ALL, cs_counts)
             let rs_desc = dxbc_core.RootSignatureDesc {
@@ -2419,6 +2430,7 @@ priv fn prepare_dispatch(mut st: D3d11State) -> bool needs { d3d12_resources.Gpu
             let pso_id = match (try st.psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
                 shader: .Dxbc { bytes: move cs_bc }
                 root_signature: .Some(move rs_desc)
+                compile_opts: shader_compile_opts_for(cs_compat)
                 label: "d3d11-cs-pso"
             })) {
                 .Ok(id) => id

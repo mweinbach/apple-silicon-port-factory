@@ -975,7 +975,7 @@ test "extended user32, gdi32, and advapi32 exports" {
         let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
         defer { let _ = (try port_guest_mem.vm_free(page, TEST_PAGE_SIZE)).is_ok() }
 
-        assert EXPORT_COUNT == 202u64
+        assert EXPORT_COUNT == 203u64
         assert USER32_EXPORT_COUNT + GDI32_EXPORT_COUNT + ADVAPI32_EXPORT_COUNT == EXPORT_COUNT
         assert export_entry(EXPORT_SEND_MESSAGE_W) is .Some(e_sm) && e_sm.symbol == "SendMessageW"
         assert export_entry(EXPORT_MESSAGE_BOX_A) is .Some(e_mb) && e_mb.symbol == "MessageBoxA"
@@ -1430,8 +1430,8 @@ priv fn make_test_window(
 }
 
 test "export table has 202 unique entries including all new Wave G2 symbols" {
-    assert EXPORT_COUNT == 202u64
-    assert BOOT_EXPORT_COUNT == 174u64
+    assert EXPORT_COUNT == 203u64
+    assert BOOT_EXPORT_COUNT == 175u64
     assert USER32_EXPORT_COUNT + GDI32_EXPORT_COUNT + ADVAPI32_EXPORT_COUNT == EXPORT_COUNT
     let seen: Set<str> = Set.new()
     for id in 0u64..EXPORT_COUNT {
@@ -2058,6 +2058,175 @@ test "GDI SelectObject, GetObject, BitBlt, PatBlt, FillRect, StretchDIBits, SetD
             }
             let off = (2u64 * wsnap.stride_bytes.to_u64()) + 4u64
             assert wsnap.bgra[off] == 0x11u8 && wsnap.bgra[off + 1] == 0x22u8 && wsnap.bgra[off + 2] == 0x33u8 && wsnap.bgra[off + 3] == 0x44u8
+        }
+    }
+}
+
+test "CreateBitmap, CredWriteW/ReadW/DeleteW/Free, and SPI_GETNONCLIENTMETRICS" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        assert (try port_guest_mem.zero(page, 16_384)).is_ok()
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        provide { GuestWndProc.Zero } {
+            // CreateBitmap export index 202 (boot spec 174): 0x0 stock, null/non-null bits, invalid args.
+            assert boot_export_spec(174u64) == .Some((DLL_GDI32, "CreateBitmap"))
+            assert write_win64_stack_arg(rsp, 0u64, 0u64)
+            assert dispatch_export(mut st, DLL_GDI32, "CreateBitmap", Win64Args.from_regs(0, 4, 1, 32, rsp)) == .Some(HGDIOBJ_DEFAULT_BITMAP)
+            assert dispatch_export(mut st, DLL_GDI32, "CreateBitmap", Win64Args.from_regs(2, 2, 2, 32, rsp)) == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert dispatch_export(mut st, DLL_GDI32, "CreateBitmap", Win64Args.from_regs(2, 2, 1, 64, rsp)) == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            let min_i32 = std.i32.MIN.cast_unsigned().to_u64()
+            assert dispatch_export(mut st, DLL_GDI32, "CreateBitmap", Win64Args.from_regs(min_i32, 2, 1, 32, rsp)) == .Some(0u64)
+
+            let src_bits = page + 0x100u64
+            let px: [u8; 8] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8]
+            assert guest_write_exact(src_bits, px)
+            assert write_win64_stack_arg(rsp, 0u64, src_bits)
+            let bmp = dispatch_by_id(mut st, 202u32, Win64Args.from_regs(2, 1, 1, 32, rsp)) ?? 0u64
+            assert bmp != 0u64 && bmp != HGDIOBJ_DEFAULT_BITMAP
+            let dc = create_compatible_dc(mut st.gdi32, 0u64)
+            assert dispatch_export(mut st, DLL_GDI32, "SelectObject", Win64Args.from_regs(dc, bmp, 0, 0, rsp)) == .Some(HGDIOBJ_DEFAULT_BITMAP)
+            let obj_va = page + 0x140u64
+            assert dispatch_export(mut st, DLL_GDI32, "GetObjectA", Win64Args.from_regs(bmp, 32u64, obj_va, 0, rsp)) == .Some(32u64)
+            assert (guest_read_u32(obj_va + 4u64) ?? 0u32) == 2u32
+            assert (guest_read_u32(obj_va + 8u64) ?? 0u32) == 1u32
+            let .Some(snap) = dc_pixel_snapshot(st, dc) else {
+                assert false
+                return
+            }
+            assert snap.bgra[0] == 0x10u8 && snap.bgra[4] == 0x50u8 && snap.bgra[7] == 0x80u8
+            assert dispatch_export(mut st, DLL_GDI32, "SelectObject", Win64Args.from_regs(dc, HGDIOBJ_DEFAULT_BITMAP, 0, 0, rsp)) == .Some(bmp)
+            assert dispatch_export(mut st, DLL_GDI32, "DeleteObject", Win64Args.from_regs(bmp, 0, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_GDI32, "DeleteObject", Win64Args.from_regs(bmp, 0, 0, 0, rsp)) == .Some(0u64)
+
+            // CredWriteW / CredReadW / CredDeleteW / CredFree.
+            let cred_va = page + 0x200u64
+            let tgt_va = page + 0x300u64
+            let cmt_va = page + 0x340u64
+            let usr_va = page + 0x380u64
+            let blob_va = page + 0x3C0u64
+            let attr_va = page + 0x400u64
+            let kw_va = page + 0x440u64
+            let aval_va = page + 0x480u64
+            let out_pp = page + 0x4C0u64
+            test_wr_wstr(tgt_va, "TestSvc")
+            test_wr_wstr(cmt_va, "note")
+            test_wr_wstr(usr_va, "alice")
+            test_wr_wstr(kw_va, "k")
+            assert guest_write_exact(blob_va, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+            assert guest_write_exact(aval_va, [0x42u8, 0x43u8])
+            assert guest_write_u64(attr_va + 0u64, kw_va)
+            assert guest_write_u32(attr_va + 8u64, 0u32)
+            assert guest_write_u32(attr_va + 12u64, 2u32)
+            assert guest_write_u64(attr_va + 16u64, aval_va)
+
+            assert guest_write_u32(cred_va + 0u64, 0u32)
+            assert guest_write_u32(cred_va + 4u64, 1u32) // CRED_TYPE_GENERIC
+            assert guest_write_u64(cred_va + 8u64, tgt_va)
+            assert guest_write_u64(cred_va + 16u64, cmt_va)
+            assert guest_write_u32(cred_va + 32u64, 4u32)
+            assert guest_write_u64(cred_va + 40u64, blob_va)
+            assert guest_write_u32(cred_va + 48u64, 0u32) // invalid persist
+            assert guest_write_u32(cred_va + 52u64, 1u32)
+            assert guest_write_u64(cred_va + 56u64, attr_va)
+            assert guest_write_u64(cred_va + 72u64, usr_va)
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredWriteW", Win64Args.from_regs(cred_va, 2, 0, 0, rsp)) == .Some(0u64)
+            assert get_last_error() == 1004u32 // ERROR_INVALID_FLAGS
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredWriteW", Win64Args.from_regs(cred_va, 0, 0, 0, rsp)) == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            assert guest_write_u32(cred_va + 48u64, 2u32) // CRED_PERSIST_LOCAL_MACHINE
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredWriteW", Win64Args.from_regs(cred_va, 0, 0, 0, rsp)) == .Some(1u64)
+            let lo_tgt = page + 0x4E0u64
+            test_wr_wstr(lo_tgt, "testsvc")
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredReadW", Win64Args.from_regs(lo_tgt, 1, 0, out_pp, rsp)) == .Some(1u64)
+            let pcred = guest_read_u64(out_pp) ?? 0u64
+            assert pcred != 0u64
+            assert (guest_read_u32(pcred + 4u64) ?? 0u32) == 1u32
+            assert test_rd_wstr(guest_read_u64(pcred + 8u64) ?? 0u64) == "TestSvc"
+            assert test_rd_wstr(guest_read_u64(pcred + 16u64) ?? 0u64) == "note"
+            assert test_rd_wstr(guest_read_u64(pcred + 72u64) ?? 0u64) == "alice"
+            assert (guest_read_u32(pcred + 32u64) ?? 0u32) == 4u32
+            let got_blob: [u8; 4] = [0u8; 4]
+            assert guest_read_exact(guest_read_u64(pcred + 40u64) ?? 0u64, mut got_blob)
+            assert got_blob[0] == 0xDEu8 && got_blob[3] == 0xEFu8
+            assert (guest_read_u32(pcred + 48u64) ?? 0u32) == 2u32
+            assert (guest_read_u32(pcred + 52u64) ?? 0u32) == 1u32
+            let got_attr = guest_read_u64(pcred + 56u64) ?? 0u64
+            assert test_rd_wstr(guest_read_u64(got_attr) ?? 0u64) == "k"
+            let got_av: [u8; 2] = [0u8; 2]
+            assert guest_read_exact(guest_read_u64(got_attr + 16u64) ?? 0u64, mut got_av)
+            assert got_av[0] == 0x42u8 && got_av[1] == 0x43u8
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredFree", Win64Args.from_regs(pcred, 0, 0, 0, rsp)) == .Some(0u64)
+
+            // CRED_PRESERVE_BLOB retains secret while updating metadata.
+            test_wr_wstr(usr_va, "bob")
+            assert guest_write_u32(cred_va + 32u64, 0u32)
+            assert guest_write_u64(cred_va + 40u64, 0u64)
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredWriteW", Win64Args.from_regs(cred_va, 1, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredReadW", Win64Args.from_regs(tgt_va, 1, 0, out_pp, rsp)) == .Some(1u64)
+            let pcred2 = guest_read_u64(out_pp) ?? 0u64
+            assert test_rd_wstr(guest_read_u64(pcred2 + 72u64) ?? 0u64) == "bob"
+            assert (guest_read_u32(pcred2 + 32u64) ?? 0u32) == 4u32
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredFree", Win64Args.from_regs(pcred2, 0, 0, 0, rsp)) == .Some(0u64)
+
+            // Domain password (type 2, ENTERPRISE persist 3) hides credential blob on read.
+            assert guest_write_u32(cred_va + 4u64, 2u32)
+            assert guest_write_u32(cred_va + 32u64, 4u32)
+            assert guest_write_u64(cred_va + 40u64, blob_va)
+            assert guest_write_u32(cred_va + 48u64, 3u32)
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredWriteW", Win64Args.from_regs(cred_va, 0, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredReadW", Win64Args.from_regs(tgt_va, 2, 0, out_pp, rsp)) == .Some(1u64)
+            let pdom = guest_read_u64(out_pp) ?? 0u64
+            assert (guest_read_u32(pdom + 32u64) ?? 99u32) == 0u32
+            assert (guest_read_u64(pdom + 40u64) ?? 99u64) == 0u64
+            assert (guest_read_u32(pdom + 48u64) ?? 0u32) == 3u32
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredFree", Win64Args.from_regs(pdom, 0, 0, 0, rsp)) == .Some(0u64)
+
+            // Delete and verify ERROR_NOT_FOUND.
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredDeleteW", Win64Args.from_regs(lo_tgt, 1, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredDeleteW", Win64Args.from_regs(lo_tgt, 1, 0, 0, rsp)) == .Some(0u64)
+            assert get_last_error() == 1168u32 // ERROR_NOT_FOUND
+            assert guest_write_u64(out_pp, 0x1234u64)
+            assert dispatch_export(mut st, DLL_ADVAPI32, "CredReadW", Win64Args.from_regs(lo_tgt, 1, 0, out_pp, rsp)) == .Some(0u64)
+            assert (guest_read_u64(out_pp) ?? 1u64) == 0u64
+
+            // SPI_GETNONCLIENTMETRICS (0x0029): A (340/344) and W (500/504) + undersized rejection.
+            let ncm_a = page + 0x600u64
+            assert guest_write_u32(ncm_a, 339u32)
+            assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoA", Win64Args.from_regs(0x29, 339, ncm_a, 0, rsp)) == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert guest_write_u32(ncm_a, 340u32)
+            assert guest_write_u32(ncm_a + 340u64, 0xA5A5_A5A5u32)
+            assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoA", Win64Args.from_regs(0x29, 340, ncm_a, 0, rsp)) == .Some(1u64)
+            assert (guest_read_u32(ncm_a + 340u64) ?? 0u32) == 0xA5A5_A5A5u32
+            assert (guest_read_u32(ncm_a + 4u64) ?? 0u32) == 1u32
+            assert (guest_read_u32(ncm_a + 8u64) ?? 0u32) == 17u32
+            assert (guest_read_u32(ncm_a + 16u64) ?? 0u32) == 36u32
+            assert (guest_read_u32(ncm_a + 20u64) ?? 0u32) == 23u32
+            assert (guest_read_u32(ncm_a + 24u64) ?? 0u32) == (-12i32).cast_unsigned()
+            assert (guest_read_u32(ncm_a + 40u64) ?? 0u32) == 400u32
+            assert test_rd_cstr(ncm_a + 52u64) == "Segoe UI"
+            assert guest_write_u32(ncm_a, 344u32)
+            assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoA", Win64Args.from_regs(0x29, 344, ncm_a, 0, rsp)) == .Some(1u64)
+            assert (guest_read_u32(ncm_a + 340u64) ?? 0u32) == 4u32
+
+            let ncm_w = page + 0x900u64
+            assert guest_write_u32(ncm_w, 500u32)
+            assert guest_write_u32(ncm_w + 500u64, 0x5A5A_5A5Au32)
+            assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(0x29, 500, ncm_w, 0, rsp)) == .Some(1u64)
+            assert (guest_read_u32(ncm_w + 500u64) ?? 0u32) == 0x5A5A_5A5Au32
+            assert test_rd_wstr(ncm_w + 52u64) == "Segoe UI"
+            assert guest_write_u32(ncm_w, 504u32)
+            assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(0x29, 504, ncm_w, 0, rsp)) == .Some(1u64)
+            assert (guest_read_u32(ncm_w + 500u64) ?? 0u32) == 4u32
         }
     }
 }

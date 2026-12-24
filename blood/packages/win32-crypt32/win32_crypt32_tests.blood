@@ -829,7 +829,8 @@ test "dispatch registry registration sspicli forwards and win64 stack args" {
         register_exports(mut reg)
         assert CRYPT32_EXPORT_COUNT == 44
         assert SECUR32_EXPORT_COUNT == 2
-        assert TOTAL_EXPORT_COUNT == 48
+        assert CRYPT32_EXTRA_EXPORT_COUNT == 1
+        assert TOTAL_EXPORT_COUNT == 49
         assert Export.from_name("DeleteSecurityContext").is_none()
         assert Export.from_name("InitSecurityInterfaceW").is_none()
         assert (try reg.resolve_name(SECUR32_DLL, "InitSecurityInterfaceW")).is_err()
@@ -1349,5 +1350,74 @@ test "crypt query object cms msg extensions names codecs and chain engine" {
         assert cert_free_certificate_context(mut state, leaf) == WIN32_TRUE
         cert_free_certificate_chain_engine(mut state, eng)
         assert cert_close_store(mut state, root_store, CERT_CLOSE_STORE_CHECK_FLAG) == WIN32_TRUE
+    }
+}
+
+test "CertCompareIntegerBlob sign extension and additive dispatch slot 48" {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.SystemFs } {
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        let want_va = DISPATCH_BASE + (48u64 * DISPATCH_STRIDE)
+        assert Export.from_name("CertCompareIntegerBlob") == .Some(.CertCompareIntegerBlob)
+        assert Export.index(.CertCompareIntegerBlob) == 48u64
+        assert Export.id(.CertCompareIntegerBlob) == want_va
+        assert reg.resolve_name(CRYPT32_DLL, "CertCompareIntegerBlob")? == .FnPtr(want_va)
+
+        let base = alloc_scratch()
+        assert base != 0u64
+        let state = Crypt32State.new()
+        defer {
+            state.destroy()
+            free_scratch(base)
+        }
+
+        let b1 = base + 0x101u64 // unaligned +1
+        let b2 = base + 0x121u64
+        let d1 = base + 0x201u64
+        let d2 = base + 0x241u64
+
+        // Positive trailing 0x00 sign-extension stripped: [0x7F] == [0x7F, 0x00, 0x00].
+        assert guest_write_exact(d1, [0x7Fu8])
+        assert guest_write_exact(d2, [0x7Fu8, 0x00u8, 0x00u8])
+        assert guest_write_u32(b1, 1u32)
+        assert guest_write_u64(b1 + 8u64, d1)
+        assert guest_write_u32(b2, 3u32)
+        assert guest_write_u64(b2 + 8u64, d2)
+        assert dispatch_crypt32(mut state, want_va, Win64Args.new(b1, b2, 0, 0, 0)) == .Some(1u64)
+
+        // +128 ([0x80, 0x00]) != -128 ([0x80]), and +128 == [0x80, 0x00, 0x00].
+        assert guest_write_exact(d1, [0x80u8, 0x00u8])
+        assert guest_write_exact(d2, [0x80u8])
+        assert guest_write_u32(b1, 2u32)
+        assert guest_write_u32(b2, 1u32)
+        assert cert_compare_integer_blob(b1, b2) == WIN32_FALSE
+        assert guest_write_exact(d2, [0x80u8, 0x00u8, 0x00u8])
+        assert guest_write_u32(b2, 3u32)
+        assert cert_compare_integer_blob(b1, b2) == WIN32_TRUE
+
+        // Negative trailing 0xFF sign-extension stripped: [0xFF] == [0xFF, 0xFF], [0x80] == [0x80, 0xFF], 0x7F != 0xFF.
+        assert guest_write_exact(d1, [0xFFu8])
+        assert guest_write_exact(d2, [0xFFu8, 0xFFu8])
+        assert guest_write_u32(b1, 1u32)
+        assert guest_write_u32(b2, 2u32)
+        assert cert_compare_integer_blob(b1, b2) == WIN32_TRUE
+        assert guest_write_exact(d1, [0x80u8])
+        assert guest_write_exact(d2, [0x80u8, 0xFFu8])
+        assert cert_compare_integer_blob(b1, b2) == WIN32_TRUE
+        assert guest_write_exact(d1, [0x7Fu8])
+        assert guest_write_exact(d2, [0xFFu8])
+        assert guest_write_u32(b2, 1u32)
+        assert cert_compare_integer_blob(b1, b2) == WIN32_FALSE
+
+        // Empty blobs equal each other; null pointers return FALSE.
+        assert guest_write_u32(b1, 0u32)
+        assert guest_write_u64(b1 + 8u64, 0u64)
+        assert guest_write_u32(b2, 0u32)
+        assert guest_write_u64(b2 + 8u64, 0u64)
+        assert cert_compare_integer_blob(b1, b2) == WIN32_TRUE
+        assert cert_compare_integer_blob(0u64, b2) == WIN32_FALSE
+        assert cert_compare_integer_blob(b1, 0u64) == WIN32_FALSE
+        assert guest_write_u32(b1, 4u32)
+        assert cert_compare_integer_blob(b1, b2) == WIN32_FALSE
     }
 }

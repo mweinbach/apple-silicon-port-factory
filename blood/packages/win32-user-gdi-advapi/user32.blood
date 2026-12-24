@@ -485,14 +485,100 @@ priv fn write_rect_guest(va: u64, r: Rect) -> bool needs { port_guest_mem.GuestM
     guest_write_exact(va, buf)
 }
 
+priv const SPI_GETNONCLIENTMETRICS: u32 = 0x0029u32
+priv const NCM_A_BASE_SIZE: u64 = 340u64
+priv const NCM_A_FULL_SIZE: u64 = 344u64
+priv const NCM_W_BASE_SIZE: u64 = 500u64
+priv const NCM_W_FULL_SIZE: u64 = 504u64
+priv const LOGFONT_A_SIZE: u64 = 60u64
+priv const LOGFONT_W_SIZE: u64 = 92u64
+
+priv fn write_segoe_ui_logfont(mut buf: [u8], off: u64, wide: bool) {
+    let h: i32 = -12i32
+    std.bytes.store_u32_le_slice(mut buf, off + 0u64, h.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, off + 16u64, 400u32) // lfWeight = FW_NORMAL
+    buf[off + 23u64] = 1u8 // lfCharSet = DEFAULT_CHARSET
+    let face: [u8; 8] = ['S', 'e', 'g', 'o', 'e', ' ', 'U', 'I']
+    for i in 0u64..8u64 {
+        if wide {
+            std.bytes.store_u16_le_slice(mut buf, off + 28u64 + i * 2u64, face[i].to_u16())
+        } else {
+            buf[off + 28u64 + i] = face[i]
+        }
+    }
+}
+
+priv fn write_nonclient_metrics(pv_param: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_param == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let base_sz = if wide { NCM_W_BASE_SIZE } else { NCM_A_BASE_SIZE }
+    let full_sz = if wide { NCM_W_FULL_SIZE } else { NCM_A_FULL_SIZE }
+    let lf_sz = if wide { LOGFONT_W_SIZE } else { LOGFONT_A_SIZE }
+    let .Some(cb_u32) = guest_read_u32(pv_param) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb = cb_u32.to_u64()
+    if cb < base_sz {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let write_len = std.num.min(cb, full_sz)
+    if !checked_va_span(pv_param, write_len) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let buf = Vec.zeroed_u8(full_sz)
+    let sl = buf.view_of_mut()
+    std.bytes.store_u32_le_slice(mut sl, 0u64, cb_u32)
+    std.bytes.store_u32_le_slice(mut sl, 4u64, 1u32)  // iBorderWidth
+    std.bytes.store_u32_le_slice(mut sl, 8u64, 17u32) // iScrollWidth
+    std.bytes.store_u32_le_slice(mut sl, 12u64, 17u32) // iScrollHeight
+    std.bytes.store_u32_le_slice(mut sl, 16u64, 36u32) // iCaptionWidth
+    std.bytes.store_u32_le_slice(mut sl, 20u64, 23u32) // iCaptionHeight
+    let p: u64 = 24u64
+    write_segoe_ui_logfont(mut sl, p, wide) // lfCaptionFont
+    p += lf_sz
+    std.bytes.store_u32_le_slice(mut sl, p, 22u32) // iSmCaptionWidth
+    std.bytes.store_u32_le_slice(mut sl, p + 4u64, 22u32) // iSmCaptionHeight
+    p += 8u64
+    write_segoe_ui_logfont(mut sl, p, wide) // lfSmCaptionFont
+    p += lf_sz
+    std.bytes.store_u32_le_slice(mut sl, p, 19u32) // iMenuWidth
+    std.bytes.store_u32_le_slice(mut sl, p + 4u64, 19u32) // iMenuHeight
+    p += 8u64
+    write_segoe_ui_logfont(mut sl, p, wide) // lfMenuFont
+    p += lf_sz
+    write_segoe_ui_logfont(mut sl, p, wide) // lfStatusFont
+    p += lf_sz
+    write_segoe_ui_logfont(mut sl, p, wide) // lfMessageFont
+    p += lf_sz
+    std.bytes.store_u32_le_slice(mut sl, p, 4u32) // iPaddedBorderWidth
+    let ok = if write_len == full_sz {
+        guest_write_exact(pv_param, buf.view_of())
+    } else {
+        let sub = buf.slice(0u64, write_len)
+        guest_write_exact(pv_param, sub.view_of())
+    }
+    if !ok {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
 priv fn system_parameters_info_impl(
     display: DisplayMetrics,
     action: u32,
     _ui_param: u32,
     pv_param: u64,
     _win_ini: u32,
+    wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     match action {
+        SPI_GETNONCLIENTMETRICS => write_nonclient_metrics(pv_param, wide)
         SPI_GETFOCUSBORDERWIDTH => {
             if !guest_write_u32(pv_param, DEFAULT_FOCUS_BORDER_PX.cast_unsigned()) {
                 set_last_error(ERROR_INVALID_PARAMETER)
@@ -1186,14 +1272,15 @@ pub fn system_parameters_info_a(
     pv_param: u64,
     win_ini: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    system_parameters_info_impl(display, action, ui_param, pv_param, win_ini)
+    system_parameters_info_impl(display, action, ui_param, pv_param, win_ini, false)
 }
 
 /// Win32 `SystemParametersInfoW(uiAction, uiParam, pvParam, fWinIni)`.
 ///
 /// Supports `SPI_GETFOCUSBORDERWIDTH`, `SPI_GETFOCUSBORDERHEIGHT`,
-/// `SPI_GETMOUSEHOVERWIDTH`, and `SPI_GETWORKAREA`. Rejects null `pv_param` or
-/// unsupported `action` honestly with `ERROR_INVALID_PARAMETER` (87) returning `0`.
+/// `SPI_GETMOUSEHOVERWIDTH`, `SPI_GETWORKAREA`, and `SPI_GETNONCLIENTMETRICS`.
+/// Rejects null `pv_param` or unsupported `action` honestly with
+/// `ERROR_INVALID_PARAMETER` (87) returning `0`.
 pub fn system_parameters_info_w(
     display: DisplayMetrics,
     action: u32,
@@ -1201,7 +1288,7 @@ pub fn system_parameters_info_w(
     pv_param: u64,
     win_ini: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    system_parameters_info_impl(display, action, ui_param, pv_param, win_ini)
+    system_parameters_info_impl(display, action, ui_param, pv_param, win_ini, true)
 }
 
 /// Win32 `GetSystemMetrics(nIndex)`.

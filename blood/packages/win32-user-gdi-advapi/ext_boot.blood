@@ -10,9 +10,9 @@
 namespace win32_user_gdi_advapi
 
 pub const BOOT_EXPORT_BASE: u32 = 28
-pub const BOOT_EXPORT_COUNT: u64 = 174
+pub const BOOT_EXPORT_COUNT: u64 = 175
 pub const BOOT_USER32_COUNT: u64 = 136
-pub const BOOT_GDI32_COUNT: u64 = 16
+pub const BOOT_GDI32_COUNT: u64 = 17
 pub const BOOT_ADVAPI32_COUNT: u64 = 22
 
 // Special pseudo-handles (low page-aligned space, top byte 0x00, no tag collision).
@@ -61,6 +61,7 @@ priv const WS_THICKFRAME: u32 = 0x0004_0000u32
 priv const MONITORINFOF_PRIMARY: u32 = 1u32
 priv const ERROR_NOT_SUPPORTED_U32: u32 = 50u32
 priv const ERROR_CALL_NOT_IMPLEMENTED_U32: u32 = 120u32
+priv const ERROR_INVALID_FLAGS_U32: u32 = 1004u32
 priv const ERROR_NOT_FOUND_U32: u32 = 1168u32
 priv const ERROR_CONTROL_ID_NOT_FOUND_U32: u32 = 1421u32
 priv const ERROR_INVALID_THREAD_ID_U32: u32 = 1444u32
@@ -254,8 +255,29 @@ priv fn boot_export_spec(idx: u64) -> Option<(str, str)> {
         171u64 => .Some((DLL_GDI32, "GetObjectA"))
         172u64 => .Some((DLL_GDI32, "GetObjectW"))
         173u64 => .Some((DLL_GDI32, "GetCurrentObject"))
+        174u64 => .Some((DLL_GDI32, "CreateBitmap"))
         _ => .None
     }
+}
+
+priv struct StoredCredAttr {
+    keyword: Vec<u16>
+    flags: u32
+    value: Vec<u8>
+}
+
+priv struct StoredCredential {
+    flags: u32
+    cred_type: u32
+    target_name: Vec<u16>
+    comment: Option<Vec<u16>>
+    last_written_lo: u32
+    last_written_hi: u32
+    blob: Vec<u8>
+    persist: u32
+    attributes: Vec<StoredCredAttr>
+    target_alias: Option<Vec<u16>>
+    user_name: Option<Vec<u16>>
 }
 
 /// Companion state stored inside `UserGdiAdvapiState` for extended boot exports.
@@ -296,6 +318,8 @@ pub struct UgaBootExt {
     priv clipboard_host_pending: Option<str>
     priv clipboard_format_names: Map<str, u16>
     priv next_clipboard_atom: u32
+    priv creds: Map<str, StoredCredential>
+    priv cred_allocs: Map<u64, u64>
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -336,6 +360,8 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         clipboard_host_pending: .None
         clipboard_format_names: Map.new()
         next_clipboard_atom: ATOM_BASE.to_u32()
+        creds: Map.new()
+        cred_allocs: Map.new()
     }
 }
 
@@ -1032,6 +1058,10 @@ priv fn dispatch_boot_export(
         "CreateCompatibleBitmap" => {
             .Some(create_compatible_bitmap(mut state.gdi32, args.rcx, args.arg_i32(1), args.arg_i32(2)))
         }
+        "CreateBitmap" => {
+            let .Some(bits_va) = args.try_arg_u64(4) else { return fail_bad_stack_arg() }
+            .Some(create_bitmap(mut state.gdi32, args.arg_i32(0), args.arg_i32(1), args.arg_u32(2), args.arg_u32(3), bits_va))
+        }
         "GetObjectA" | "GetObjectW" => {
             .Some(i32_to_rax(get_object_gdi(state.gdi32, args.rcx, args.arg_i32(1), args.r8)))
         }
@@ -1193,15 +1223,13 @@ priv fn dispatch_boot_export(
         "QueryDisplayConfig" | "DisplayConfigGetDeviceInfo" | "DisplayConfigSetDeviceInfo" => {
             .Some(ERROR_NOT_SUPPORTED_U32.to_u64())
         }
-        "CredReadW" | "CredDeleteW" => {
-            set_last_error(ERROR_NOT_FOUND_U32)
+        "CredReadW" => .Some(i32_to_rax(cred_read_w(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9)))
+        "CredDeleteW" => .Some(i32_to_rax(cred_delete_w(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8))))
+        "CredWriteW" => .Some(i32_to_rax(cred_write_w(mut state.ext, args.rcx, low_u32(args.rdx))))
+        "CredFree" => {
+            cred_free(mut state.ext, args.rcx)
             .Some(0u64)
         }
-        "CredWriteW" => {
-            set_last_error(ERROR_NOT_SUPPORTED_U32)
-            .Some(0u64)
-        }
-        "CredFree" => .Some(0u64)
         "DrawFocusRect" => {
             if args.rcx == 0u64 || args.rdx == 0u64 || !checked_va_span(args.rdx, RECT_SIZE) {
                 return .Some(0u64)
@@ -1351,4 +1379,319 @@ priv fn dispatch_boot_export_for_dll(
         }
     }
     .None
+}
+
+// ---------------------------------------------------------------------------
+// In-process `advapi32.dll` credential store (`CredWriteW` / `CredReadW` /
+// `CredDeleteW` / `CredFree`). `win32-user-gdi-advapi` has `caps: []` and no
+// filesystem hook in `dispatch_by_id`, so `LOCAL_MACHINE` and `ENTERPRISE`
+// entries preserve their `persist` tag in memory (process-scoped) until a
+// host vault hook is wired in `port-runner`.
+// ---------------------------------------------------------------------------
+
+priv const CRED_PRESERVE_BLOB: u32 = 1u32
+priv const CRED_PERSIST_SESSION: u32 = 1u32
+priv const CRED_PERSIST_LOCAL_MACHINE: u32 = 2u32
+priv const CRED_PERSIST_ENTERPRISE: u32 = 3u32
+priv const CRED_MAX_ATTRIBUTES: u32 = 64u32
+priv const CRED_MAX_BLOB_BYTES: u64 = 1024u64 * 1024u64
+priv const CRED_MAX_STR_UNITS: u64 = 4096u64
+priv const CREDENTIALW_SIZE: u64 = 80u64
+priv const CRED_ATTRW_SIZE: u64 = 24u64
+
+priv fn cred_read_wstr(va: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let out: Vec<u16> = []
+    for i in 0u64..CRED_MAX_STR_UNITS {
+        let .Some(u) = guest_read_u16(va + i * 2u64) else { return .None }
+        if u == 0u16 {
+            return .Some(move out)
+        }
+        out.push(u)
+    }
+    .None
+}
+
+priv fn cred_read_opt_wstr(va: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    cred_read_wstr(va)
+}
+
+priv fn cred_key_from_units(units: [u16], cred_type: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 4u64 + 12u64)
+    b.push_u64(cred_type.to_u64())
+    b.push_byte(':')
+    for u in units {
+        let lo = if u >= 65u16 && u <= 90u16 { u + 32u16 } else { u }
+        b.push_u64(lo.to_u64())
+        b.push_byte(',')
+    }
+    (try std.bytes.Bytes.into_str(move b)).ok() ?? ""
+}
+
+priv fn align_up_8(v: u64) -> u64 {
+    (v + 7u64) & (~7u64)
+}
+
+priv fn cred_write_u16z(va: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..units.len() {
+        let _ = guest_write_u16(va + i * 2u64, units[i])
+    }
+    let _ = guest_write_u16(va + units.len() * 2u64, 0u16)
+}
+
+priv fn destroy_cred_buffers(mut ext: UgaBootExt) needs { port_guest_mem.GuestMemSys } {
+    let keys: Vec<u64> = []
+    for k in ext.cred_allocs.keys_view() { keys.push(k) }
+    for k in keys {
+        if ext.cred_allocs.remove(k) is .Some(len) {
+            let _ = (try port_guest_mem.zero(k, len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(k, len)).is_ok()
+        }
+    }
+}
+
+priv fn cred_free(mut ext: UgaBootExt, buf_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0u64 { return }
+    if ext.cred_allocs.remove(buf_va) is .Some(len) {
+        let _ = (try port_guest_mem.zero(buf_va, len)).is_ok()
+        let _ = (try port_guest_mem.vm_free(buf_va, len)).is_ok()
+    }
+}
+
+priv fn cred_write_w(mut ext: UgaBootExt, cred_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cred_va == 0u64 || !checked_va_span(cred_va, CREDENTIALW_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (flags & (~CRED_PRESERVE_BLOB)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS_U32)
+        return WIN32_FALSE
+    }
+    let preserve = (flags & CRED_PRESERVE_BLOB) != 0u32
+    let c_flags = guest_read_u32(cred_va + 0u64) ?? 0u32
+    let c_type = guest_read_u32(cred_va + 4u64) ?? 0u32
+    let target_va = guest_read_u64(cred_va + 8u64) ?? 0u64
+    let comment_va = guest_read_u64(cred_va + 16u64) ?? 0u64
+    let blob_sz = (guest_read_u32(cred_va + 32u64) ?? 0u32).to_u64()
+    let blob_va = guest_read_u64(cred_va + 40u64) ?? 0u64
+    let persist = guest_read_u32(cred_va + 48u64) ?? 0u32
+    let attr_cnt = guest_read_u32(cred_va + 52u64) ?? 0u32
+    let attrs_va = guest_read_u64(cred_va + 56u64) ?? 0u64
+    let alias_va = guest_read_u64(cred_va + 64u64) ?? 0u64
+    let user_va = guest_read_u64(cred_va + 72u64) ?? 0u64
+
+    if persist != CRED_PERSIST_SESSION && persist != CRED_PERSIST_LOCAL_MACHINE && persist != CRED_PERSIST_ENTERPRISE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (preserve && blob_sz != 0u64) || blob_sz > CRED_MAX_BLOB_BYTES || (blob_sz > 0u64 && blob_va == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(target) = cred_read_wstr(target_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let blob: Vec<u8> = if blob_sz > 0u64 {
+        let tmp = Vec.zeroed_u8(blob_sz)
+        if !guest_read_exact(blob_va, mut tmp.view_of_mut()) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        move tmp
+    } else {
+        []
+    }
+    let attrs: Vec<StoredCredAttr> = []
+    if attr_cnt > 0u32 {
+        if attrs_va == 0u64 || attr_cnt > CRED_MAX_ATTRIBUTES || !checked_va_span(attrs_va, attr_cnt.to_u64() * CRED_ATTRW_SIZE) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        for i in 0u64..attr_cnt.to_u64() {
+            let av = attrs_va + i * CRED_ATTRW_SIZE
+            let kw_va = guest_read_u64(av + 0u64) ?? 0u64
+            let af = guest_read_u32(av + 8u64) ?? 0u32
+            let vsz = (guest_read_u32(av + 12u64) ?? 0u32).to_u64()
+            let v_va = guest_read_u64(av + 16u64) ?? 0u64
+            let .Some(kw) = cred_read_wstr(kw_va) else {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            if vsz > CRED_MAX_BLOB_BYTES || (vsz > 0u64 && v_va == 0u64) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            let val: Vec<u8> = if vsz > 0u64 {
+                let tv = Vec.zeroed_u8(vsz)
+                if !guest_read_exact(v_va, mut tv.view_of_mut()) {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN32_FALSE
+                }
+                move tv
+            } else {
+                []
+            }
+            attrs.push(StoredCredAttr { keyword: move kw, flags: af, value: move val })
+        }
+    }
+    let key = cred_key_from_units(target.view_of(), c_type)
+    if preserve {
+        if ext.creds.get_view(key) is .Some(prev) {
+            blob = prev.blob.clone()
+        } else {
+            set_last_error(ERROR_NOT_FOUND_U32)
+            return WIN32_FALSE
+        }
+    }
+    ext.creds.insert(move key, StoredCredential {
+        flags: c_flags
+        cred_type: c_type
+        target_name: move target
+        comment: cred_read_opt_wstr(comment_va)
+        last_written_lo: 0u32
+        last_written_hi: 0u32
+        blob: move blob
+        persist
+        attributes: move attrs
+        target_alias: cred_read_opt_wstr(alias_va)
+        user_name: cred_read_opt_wstr(user_va)
+    })
+    WIN32_TRUE
+}
+
+priv fn cred_read_w(
+    mut ext: UgaBootExt,
+    target_va: u64,
+    cred_type: u32,
+    flags: u32,
+    out_pp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_pp_va == 0u64 || !checked_va_span(out_pp_va, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u64(out_pp_va, 0u64)
+    if flags != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS_U32)
+        return WIN32_FALSE
+    }
+    let .Some(target) = cred_read_wstr(target_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let key = cred_key_from_units(target.view_of(), cred_type)
+    let .Some(entry) = ext.creds.remove(key.clone()) else {
+        set_last_error(ERROR_NOT_FOUND_U32)
+        return WIN32_FALSE
+    }
+    let hide_blob = cred_type == 2u32 || cred_type == 3u32
+    let blob_len: u64 = if hide_blob { 0u64 } else { entry.blob.len() }
+    let need = CREDENTIALW_SIZE
+    let attrs_off = align_up_8(need)
+    need = attrs_off + entry.attributes.len() * CRED_ATTRW_SIZE
+    let target_off = align_up_8(need)
+    need = target_off + (entry.target_name.len() + 1u64) * 2u64
+    let comment_off = align_up_8(need)
+    if entry.comment is .Some(cm) { need = comment_off + (cm.len() + 1u64) * 2u64 }
+    let alias_off = align_up_8(need)
+    if entry.target_alias is .Some(al) { need = alias_off + (al.len() + 1u64) * 2u64 }
+    let user_off = align_up_8(need)
+    if entry.user_name is .Some(us) { need = user_off + (us.len() + 1u64) * 2u64 }
+    let blob_off = align_up_8(need)
+    need = blob_off + blob_len
+    let attr_kw_offs: Vec<u64> = []
+    let attr_val_offs: Vec<u64> = []
+    for i in 0u64..entry.attributes.len() {
+        let ko = align_up_8(need)
+        attr_kw_offs.push(ko)
+        need = ko + (entry.attributes[i].keyword.len() + 1u64) * 2u64
+        let vo = align_up_8(need)
+        attr_val_offs.push(vo)
+        need = vo + entry.attributes[i].value.len()
+    }
+    let ps = std.num.max(port_guest_mem.page_size(), 0x1000u64)
+    let .Ok(alloc_len) = try port_bytes.align_up_u64(need, ps) else {
+        ext.creds.insert(move key, move entry)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let .Ok(base) = try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false) else {
+        ext.creds.insert(move key, move entry)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if base == 0u64 {
+        ext.creds.insert(move key, move entry)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u32(base + 0u64, entry.flags)
+    let _ = guest_write_u32(base + 4u64, entry.cred_type)
+    let _ = guest_write_u64(base + 8u64, base + target_off)
+    cred_write_u16z(base + target_off, entry.target_name.view_of())
+    if entry.comment is .Some(cm) {
+        let _ = guest_write_u64(base + 16u64, base + comment_off)
+        cred_write_u16z(base + comment_off, cm.view_of())
+    }
+    let _ = guest_write_u32(base + 24u64, entry.last_written_lo)
+    let _ = guest_write_u32(base + 28u64, entry.last_written_hi)
+    let _ = guest_write_u32(base + 32u64, (blob_len & 0xFFFF_FFFFu64).to_u32())
+    if blob_len > 0u64 {
+        let _ = guest_write_u64(base + 40u64, base + blob_off)
+        let _ = guest_write_exact(base + blob_off, entry.blob.view_of())
+    }
+    let _ = guest_write_u32(base + 48u64, entry.persist)
+    let _ = guest_write_u32(base + 52u64, (entry.attributes.len() & 0xFFFF_FFFFu64).to_u32())
+    if !entry.attributes.is_empty() {
+        let _ = guest_write_u64(base + 56u64, base + attrs_off)
+        for i in 0u64..entry.attributes.len() {
+            let av = base + attrs_off + i * CRED_ATTRW_SIZE
+            let _ = guest_write_u64(av + 0u64, base + attr_kw_offs[i])
+            cred_write_u16z(base + attr_kw_offs[i], entry.attributes[i].keyword.view_of())
+            let _ = guest_write_u32(av + 8u64, entry.attributes[i].flags)
+            let vlen = entry.attributes[i].value.len()
+            let _ = guest_write_u32(av + 12u64, (vlen & 0xFFFF_FFFFu64).to_u32())
+            if vlen > 0u64 {
+                let _ = guest_write_u64(av + 16u64, base + attr_val_offs[i])
+                let _ = guest_write_exact(base + attr_val_offs[i], entry.attributes[i].value.view_of())
+            }
+        }
+    }
+    if entry.target_alias is .Some(al) {
+        let _ = guest_write_u64(base + 64u64, base + alias_off)
+        cred_write_u16z(base + alias_off, al.view_of())
+    }
+    if entry.user_name is .Some(us) {
+        let _ = guest_write_u64(base + 72u64, base + user_off)
+        cred_write_u16z(base + user_off, us.view_of())
+    }
+    ext.creds.insert(move key, move entry)
+    ext.cred_allocs.insert(base, alloc_len)
+    let _ = guest_write_u64(out_pp_va, base)
+    WIN32_TRUE
+}
+
+priv fn cred_delete_w(
+    mut ext: UgaBootExt,
+    target_va: u64,
+    cred_type: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS_U32)
+        return WIN32_FALSE
+    }
+    let .Some(target) = cred_read_wstr(target_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let key = cred_key_from_units(target.view_of(), cred_type)
+    if ext.creds.remove(key).is_some() {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_NOT_FOUND_U32)
+        WIN32_FALSE
+    }
 }

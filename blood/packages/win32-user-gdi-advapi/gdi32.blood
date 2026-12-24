@@ -719,6 +719,63 @@ priv fn is_stock_font(h: u64) -> bool {
     idx >= 10u64 && idx <= 17u64
 }
 
+/// Win32 `CreateBitmap(nWidth, nHeight, nPlanes, nBitCount, lpBits)` — creates
+/// a tracked `HBITMAP` with 16-bit WORD-aligned rows. Returns the 1x1 stock
+/// bitmap when `cx == 0 || cy == 0`, or `0` with `ERROR_INVALID_PARAMETER` on
+/// invalid dimensions/planes/depth or unreadable non-null `bits_va`.
+pub fn create_bitmap(
+    mut state: Gdi32State,
+    cx: i32,
+    cy: i32,
+    planes: u32,
+    bpp_raw: u32,
+    bits_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cx == 0i32 || cy == 0i32 {
+        return HGDIOBJ_DEFAULT_BITMAP
+    }
+    if planes != 1u32 || bpp_raw > 32u32 || cx == std.i32.MIN || cy == std.i32.MIN {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let w = if cx < 0i32 { (0i32 - cx).cast_unsigned() } else { cx.cast_unsigned() }
+    let h = if cy < 0i32 { (0i32 - cy).cast_unsigned() } else { cy.cast_unsigned() }
+    if w > MAX_COMPAT_BITMAP_DIM || h > MAX_COMPAT_BITMAP_DIM {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let bpp: u16 = if bpp_raw == 1u32 {
+        1u16
+    } else if bpp_raw <= 4u32 {
+        4u16
+    } else if bpp_raw <= 8u32 {
+        8u16
+    } else if bpp_raw <= 16u32 {
+        16u16
+    } else if bpp_raw <= 24u32 {
+        24u16
+    } else {
+        32u16
+    }
+    let stride = row_stride_16(w, bpp)
+    let .Ok(total) = try port_bytes.checked_mul_u64(stride, h.to_u64()) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if total == 0u64 || total > MAX_DIB_SECTION_BYTES {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let bits = Vec.zeroed_u8(total)
+    if bits_va != 0u64 {
+        if !guest_read_exact(bits_va, mut bits.view_of_mut()) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    insert_bitmap(mut state, BitmapObj { width: w, height: h, bpp, bits: move bits })
+}
+
 /// Win32 `CreateCompatibleBitmap(hdc, cx, cy)` — creates a zeroed top-down
 /// 32-bpp `HBITMAP` compatible with `hdc`.
 pub fn create_compatible_bitmap(mut state: Gdi32State, _hdc: u64, cx: i32, cy: i32) -> u64 {
