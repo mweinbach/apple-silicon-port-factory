@@ -1109,3 +1109,163 @@ test "try_dispatch_msvcp_stateless handles pure iostream queries across msvcp140
         assert try_dispatch_msvcp_stateless(0xDEADu64, 0, 0, 0).is_none()
     }
 }
+
+priv layer SbufTrackingHooks(ctrl: u64, heap_base: u64): MsvcpHostHooks needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 {
+        let cur = port_guest_mem.GuestMemSys.rd_u64(ctrl + 0)
+        let aligned = (bytes + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+        let step = if aligned == 0 { 16u64 } else { aligned }
+        if cur + step > 4096u64 { return 0u64 }
+        let ptr = heap_base + cur
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 0, cur + step)
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 8, port_guest_mem.GuestMemSys.rd_u64(ctrl + 8) + 1u64)
+        if zero { let _ = guest_zero(ptr, bytes) }
+        ptr
+    }
+    fn heap_free(ptr: u64) -> bool {
+        if ptr < heap_base || ptr >= heap_base + 4096u64 { return false }
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 16, port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) + 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 24, ptr)
+        true
+    }
+    fn current_exception_record() -> u64 { 0u64 }
+    fn uncaught_exceptions() -> u32 { 0u32 }
+    fn resolve_image_base(_va: u64) -> u64 { 0u64 }
+    fn call_guest(_fn_va: u64, _rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { CallbackError } {
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 32, port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) + 1u64)
+        0u64
+    }
+}
+
+priv fn assert_sbuf_canaries(raw: u64, sb: u64, extent: u64, sentinel: u64) needs { port_guest_mem.GuestMemSys } {
+    assert port_guest_mem.GuestMemSys.rd_u8(raw) == 0x77u8
+    let k = 1u64 + extent
+    while k < 192u64 {
+        if k == 1u64 + 0x90u64 {
+            assert (guest_read_u64(sb + 0x90u64) ?? 0u64) == sentinel
+            k += 8u64
+        } else {
+            assert port_guest_mem.GuestMemSys.rd_u8(raw + k) == 0x77u8
+            k += 1u64
+        }
+    }
+}
+
+test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canaries and frees directly" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        let heap_page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        defer free_test_page(heap_page)
+        let _ = guest_zero(ctrl, 64)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            SbufTrackingHooks(ctrl, heap_page),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+            let .Some(st) = (try MsvcpState.default_new()).ok() else {
+                assert false
+                return
+            }
+            defer st.destroy()
+            let reg = win32_abi_core.DllRegistry.new()
+            let _ = register_msvcp_all_exports(mut reg, mut st)
+
+            let sb_ty = r#"?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@"#
+            let ctor_sym = "??0${sb_ty}QEAA@H@Z"
+            let dtor_sym = "??1${sb_ty}UEAA@XZ"
+            let init_sym = "?_Init@${sb_ty}IEAAXPEBD_KH@Z"
+            let dlls: [str; 3] = ["msvcp60.dll", "msvcp80.dll", "msvcp90.dll"]
+            let extents: [u64; 3] = [136u64, 128u64, 128u64]
+            let state_offs: [u64; 3] = [0x7Cu64, 0x78u64, 0x78u64]
+            let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+            let src = page + 512
+            let msg = std.bytes.of_str("hello")
+            for i in 0u64..msg.len() {
+                port_guest_mem.GuestMemSys.wr_u8(src + i, msg[i])
+            }
+            let vts: [u64; 3] = [0u64, 0u64, 0u64]
+            let frame = port_guest_mem.CallFrame.zero()
+
+            for di in 0u64..3u64 {
+                let dll = dlls[di]
+                let ext = extents[di]
+                let soff = state_offs[di]
+                let raw = page + 64
+                for k in 0u64..192u64 {
+                    port_guest_mem.GuestMemSys.wr_u8(raw + k, 0x77u8)
+                }
+                let sb = raw + 1u64
+                // Plant a non-zero sentinel at strstreambuf's old pfree (+0x90) slot.
+                let _ = guest_write_u64(sb + 0x90u64, sentinel)
+
+                assert call_reg_fn(mut st, reg, dll, ctor_sym, sb, 3, 0, 0, 0, 0).0 == .Return(sb)
+                vts[di] = guest_read_u64(sb) ?? 0u64
+                assert vts[di] != 0u64
+                assert (guest_read_u64(sb + 0x70u64) ?? 1u64) == 0u64
+                assert (guest_read_i32(sb + soff) ?? -1) == 0
+                assert_sbuf_canaries(raw, sb, ext, sentinel)
+
+                let a0 = port_guest_mem.GuestMemSys.rd_u64(ctrl + 8)
+                let f0 = port_guest_mem.GuestMemSys.rd_u64(ctrl + 16)
+                assert call_reg_fn(mut st, reg, dll, init_sym, sb, src, 5, 0, 0, 0).0 == .Return(0)
+                let buf1 = sb_eback(sb)
+                assert buf1 != 0u64 && sb_pbase(sb) == buf1
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 8) == a0 + 1u64
+                assert (guest_read_u64(sb + 0x70u64) ?? 0u64) == buf1 + 5u64
+                assert (guest_read_i32(sb + soff) ?? 0) == SBUF_ALLOCATED
+                assert_sbuf_canaries(raw, sb, ext, sentinel)
+
+                // Oversized _Init throws std::bad_alloc without clobbering existing buffer.
+                let _ = call_reg_fn(mut st, reg, dll, init_sym, sb, src, std.u64.MAX, 0, 0, 0)
+                let .Some(pe) = take_pending_exception(mut st) else {
+                    assert false
+                    return
+                }
+                assert pe.code == 0xE06D_7363u32
+                assert sb_eback(sb) == buf1
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) == f0
+
+                // Re-init from a slice aliasing the current buffer frees `buf1` after copying.
+                assert call_reg_fn(mut st, reg, dll, init_sym, sb, buf1 + 1u64, 3, 0, 0, 0).0 == .Return(0)
+                let buf2 = sb_eback(sb)
+                assert buf2 != 0u64 && buf2 != buf1
+                assert port_guest_mem.GuestMemSys.rd_u8(buf2 + 0) == 'e'
+                assert port_guest_mem.GuestMemSys.rd_u8(buf2 + 1) == 'l'
+                assert port_guest_mem.GuestMemSys.rd_u8(buf2 + 2) == 'l'
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) == f0 + 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24) == buf1
+
+                // Direct dtor frees `buf2` via host_free without invoking +0x90 sentinel.
+                assert call_reg_fn(mut st, reg, dll, dtor_sym, sb, 0, 0, 0, 0, 0).0 == .Return(0)
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) == f0 + 2u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24) == buf2
+                assert sb_eback(sb) == 0u64 && sb_pbase(sb) == 0u64
+                assert (guest_read_u64(sb + 0x70u64) ?? 1u64) == 0u64
+                assert (guest_read_i32(sb + soff) ?? -1) == 0
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) == 0u64
+                assert_sbuf_canaries(raw, sb, ext, sentinel)
+
+                // Virtual deleting dtor slot 0 (non-deleting flag = 0) uses the per-version state offset.
+                assert call_reg_fn(mut st, reg, dll, ctor_sym, sb, 3, 0, 0, 0, 0).0 == .Return(sb)
+                assert call_reg_fn(mut st, reg, dll, init_sym, sb, src, 4, 0, 0, 0).0 == .Return(0)
+                let buf3 = sb_eback(sb)
+                assert buf3 != 0u64
+                let slot0 = guest_read_u64(vts[di]) ?? 0u64
+                frame.gpr[0] = sb
+                frame.gpr[1] = 0u64
+                assert dispatch_msvcp_any_frame(mut st, slot0, mut frame, 0) == .Some(.Return(sb))
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) == f0 + 3u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24) == buf3
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) == 0u64
+                assert_sbuf_canaries(raw, sb, ext, sentinel)
+            }
+            assert vts[0] != vts[1] && vts[1] == vts[2]
+        }
+    }
+}

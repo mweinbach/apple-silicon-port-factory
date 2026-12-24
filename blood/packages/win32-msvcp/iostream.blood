@@ -1143,14 +1143,73 @@ priv fn strsb_vcall(
 // Legacy `basic_stringbuf<char>` (136 B VC60, 128 B VC80/90)
 // ---------------------------------------------------------------------------
 
+priv const SBUF_SIZE_VC60: u64 = 136
+priv const SBUF_SIZE_VC80: u64 = 128
+priv const SBUF_OFF_SEEKHIGH: u64 = 0x70
+priv const SBUF_OFF_STATE_VC60: u64 = 0x7C
+priv const SBUF_OFF_STATE_VC80: u64 = 0x78
+
+// `basic_stringbuf::_Strstate` flags (public Win64 MSVC ABI).
+priv const SBUF_ALLOCATED: i32 = 1
+priv const SBUF_CONSTANT: i32 = 2
+priv const SBUF_NOREAD: i32 = 4
+priv const SBUF_APPEND: i32 = 8
+priv const SBUF_ATEND: i32 = 16
+priv const SBUF_STATE_MASK: i32 = 0x1F
+
+priv fn stringbuf_state_off(ver: u8) -> u64 {
+    if ver == 60 { SBUF_OFF_STATE_VC60 } else { SBUF_OFF_STATE_VC80 }
+}
+
+priv fn stringbuf_state_from_openmode(mode: i32) -> i32 {
+    let st: i32 = 0
+    if (mode & 1) == 0 { st = st | SBUF_NOREAD }
+    if (mode & 2) == 0 { st = st | SBUF_CONSTANT }
+    if (mode & 4) != 0 { st = st | SBUF_ATEND }
+    if (mode & 8) != 0 { st = st | SBUF_APPEND }
+    st
+}
+
+priv fn stringbuf_tidy(
+    mut state: MsvcpState,
+    sb: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if sb == 0 { return }
+    let state_off = stringbuf_state_off(ver)
+    let st = guest_read_i32(sb + state_off) ?? 0
+    if (st & SBUF_ALLOCATED) != 0 {
+        let eb = sb_eback(sb)
+        let base = if eb != 0 { eb } else { sb_pbase(sb) }
+        if base != 0 {
+            host_free(mut state, base)
+        }
+    }
+    sb_init_ptrs(sb)
+    let _ = guest_write_u64(sb + SBUF_OFF_SEEKHIGH, 0)
+    let _ = guest_write_i32(sb + state_off, st & (SBUF_STATE_MASK ^ SBUF_ALLOCATED))
+}
+
+priv fn stringbuf_dtor(
+    mut state: MsvcpState,
+    sb: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if sb == 0 { return }
+    stringbuf_tidy(mut state, sb, ver)
+    sb_dtor(mut state, sb)
+}
+
 priv fn stringbuf_ctor(state: MsvcpState, sb: u64, mode: i32, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
     if sb == 0 { return 0 }
-    let ext: u64 = if ver == 60 { 136 } else { 128 }
+    let ext = if ver == 60 { SBUF_SIZE_VC60 } else { SBUF_SIZE_VC80 }
+    let vt = if ver == 60 { state.meta.vt_stringbuf_vc60 } else { state.meta.vt_stringbuf }
     let _ = guest_zero(sb, ext)
-    let _ = guest_write_u64(sb, state.meta.vt_stringbuf)
+    let _ = guest_write_u64(sb, vt)
     sb_init_ptrs(sb)
     let _ = guest_write_u64(sb + SB_OFF_PLOCALE, state.meta.classic_locale)
-    let _ = guest_write_i32(sb + STRSB_OFF_MODE, mode & 0x3F)
+    let _ = guest_write_u64(sb + SBUF_OFF_SEEKHIGH, 0)
+    let _ = guest_write_i32(sb + stringbuf_state_off(ver), stringbuf_state_from_openmode(mode))
     sb
 }
 
@@ -1159,24 +1218,41 @@ priv fn stringbuf_init(
     sb: u64,
     ptr: u64,
     count: u64,
-    mode: i32,
+    raw_state: i32,
     ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if count > 0x7FFF_FFFFu64 {
         return throw_ex_str(mut state, ex_cid_bad_alloc(ver), "std::bad_alloc", "bad allocation", true, 0, 0)
     }
     if sb == 0 { return .Return(0) }
-    strsb_tidy(mut state, sb)
-    let _ = guest_write_i32(sb + STRSB_OFF_MODE, mode & 0x3F)
+    let state_off = stringbuf_state_off(ver)
+    let st = raw_state & (SBUF_STATE_MASK ^ SBUF_ALLOCATED)
+    // Allocate and copy before tidying so allocation failure preserves `sb`
+    // and `ptr` may point into the previous buffer.
+    let buf: u64 = 0
     if count > 0 && ptr != 0 {
-        let .Some(buf) = host_alloc(mut state, count, false) else {
+        let .Some(nb) = host_alloc(mut state, count, false) else {
             return throw_ex_str(mut state, ex_cid_bad_alloc(ver), "std::bad_alloc", "bad allocation", true, 0, 0)
         }
-        let _ = guest_copy_bytes(buf, ptr, count)
-        sb_setg(sb, buf, buf, buf + count, 1)
-        sb_setp3(sb, buf, buf, buf + count, 1)
-        let _ = guest_write_u64(sb + STRSB_OFF_SEEKHIGH, buf + count)
-        let _ = guest_write_i32(sb + STRSB_OFF_MODE, (mode & 0x3F) | STRSB_ALLOCATED)
+        let _ = guest_copy_bytes(nb, ptr, count)
+        buf = nb
+    }
+    stringbuf_tidy(mut state, sb, ver)
+    if buf != 0 {
+        let end = buf + count
+        if (st & SBUF_NOREAD) == 0 {
+            sb_setg(sb, buf, buf, end, 1)
+        } else {
+            sb_setg(sb, buf, 0, 0, 1)
+        }
+        if (st & SBUF_CONSTANT) == 0 {
+            let pcur = if (st & SBUF_ATEND) != 0 { end } else { buf }
+            sb_setp3(sb, buf, pcur, end, 1)
+        }
+        let _ = guest_write_u64(sb + SBUF_OFF_SEEKHIGH, end)
+        let _ = guest_write_i32(sb + state_off, st | SBUF_ALLOCATED)
+    } else {
+        let _ = guest_write_i32(sb + state_off, st)
     }
     .Return(0)
 }
@@ -1189,10 +1265,14 @@ priv fn stringbuf_vcall(
     a2: u64,
     a3: u64,
     a4: u64,
+    ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     match slot {
         0 => {
-            strsb_dtor(mut state, sb)
+            stringbuf_dtor(mut state, sb, ver)
+            if (a1 & 1u64) != 0u64 && sb != 0 {
+                host_free(mut state, sb)
+            }
             .Return(sb)
         }
         _ => sb_vcall_default(mut state, sb, 1, slot, a1, a2, a3, a4)

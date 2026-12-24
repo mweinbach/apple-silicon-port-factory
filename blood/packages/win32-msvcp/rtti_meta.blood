@@ -60,6 +60,7 @@ pub const TVT_CTX_IS_BLOCKED: u32 = 86
 pub const TVT_SCHED_ATTACH: u32 = 87
 pub const TVT_SCHED_NOOP: u32 = 88
 pub const TVT_CHORE_WRAPPER: u32 = 89
+priv const TVT_STRINGBUF_VC60_DTOR: u32 = 90
 
 /// Exception object ABI layout kinds.
 priv const EX_LAYOUT_MODERN: u8 = 0
@@ -176,6 +177,7 @@ priv struct MsvcpMeta {
     vt_sb_w: u64
     vt_strsb: u64
     vt_stringbuf: u64
+    vt_stringbuf_vc60: u64
     vt_ios_base: u64
     vt_facet: u64
     vt_context: u64
@@ -240,6 +242,7 @@ priv fn msvcp_meta_empty() -> MsvcpMeta {
         vt_sb_w: 0
         vt_strsb: 0
         vt_stringbuf: 0
+        vt_stringbuf_vc60: 0
         vt_ios_base: 0
         vt_facet: 0
         vt_context: 0
@@ -671,6 +674,9 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
     m.vt_sb_w = slab_vtable_range(mut b, TVT_SB_W_BASE, 15)?
     m.vt_strsb = slab_vtable_range(mut b, TVT_STRSB_BASE, 15)?
     m.vt_stringbuf = slab_vtable_range(mut b, TVT_STRINGBUF_BASE, 15)?
+    let vt_sb60 = slab_vtable_range(mut b, TVT_STRINGBUF_BASE, 15)?
+    port_guest_mem.GuestMemSys.wr_u64(vt_sb60, thunk_vtable_token(TVT_STRINGBUF_VC60_DTOR))
+    m.vt_stringbuf_vc60 = vt_sb60
     m.vt_ios_base = slab_vtable_range(mut b, TVT_IOS_BASE_DTOR, 1)?
     m.vt_facet = slab_vtable_range(mut b, TVT_FACET_DTOR, 3)?
 
@@ -1193,7 +1199,7 @@ priv fn dispatch_fixed_vthunk(
     }
     if tid < TVT_ERRCAT_DTOR {
         let slot = tid - TVT_STRINGBUF_BASE
-        return stringbuf_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0)
+        return stringbuf_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0, 80u8)
     }
     match tid {
         TVT_ERRCAT_DTOR => .Return(rcx)
@@ -1244,6 +1250,7 @@ priv fn dispatch_fixed_vthunk(
             }
             .Return(0)
         }
+        TVT_STRINGBUF_VC60_DTOR => stringbuf_vcall(mut state, rcx, 0, rdx, r8, r9, stack_arg0, 60u8)
         _ => .Unsupported { symbol: "<vtable_thunk>" }
     }
 }
