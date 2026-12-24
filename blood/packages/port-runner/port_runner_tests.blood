@@ -4342,7 +4342,7 @@ test "wave G3 wiring: 170 builtin DLLs, xapofx1_5->xaudio2, eos/d3d10/d3d8/glu32
         port_guest_mem.GuestMemSys,
         OutputSink.Discard,
     } {
-        assert BUILTIN_DLL_NAMES.len() == 170u64
+        assert BUILTIN_DLL_NAMES.len() == 200u64
         let reg = win32_abi_core.DllRegistry.new()
         let (_sum, _) = populate_dll_registry_with_tsv(mut reg, 0u64, 0u64, .None, false)?
         assert reg.resolve_name("xapofx1_5.dll", "CreateFX")? == .FnPtr(win32_xaudio2.Export.CreateFX.va())
@@ -4720,21 +4720,29 @@ test "PORT_DXR env parsing and FFX DXGI swapchain forwarding" {
             destroy_runner_state(h0)
             close_runner_handle(move h0)
         }
-        assert try_dxgi_add_ref(h0, 0x1000u64).is_none()
-        if take_or_init_d3d12_com(h0) is .Some(s0) {
+        let ext0 = new_ext_handle()
+        defer {
+            destroy_ext_cold_states(ext0, false)
+            close_ext_handle(move ext0)
+        }
+        assert try_dxgi_add_ref(ext0, 0x1000u64).is_none()
+        if take_or_init_d3d12_com(h0, ext0) is .Some(s0) {
             assert !s0.dxr_enabled
-            put_lazy_with(h0, move s0) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+            put_ext_lazy_with(ext0, move s0) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         }
         let (h1, ch1) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        let ext1 = new_ext_handle()
         defer {
             close_and_drop_spawn_ch(move ch1)
+            destroy_ext_cold_states(ext1, false)
             destroy_runner_state(h1)
+            close_ext_handle(move ext1)
             close_runner_handle(move h1)
         }
         with_meta(h1) { mut m => m.dxr_enabled = true }
-        if take_or_init_d3d12_com(h1) is .Some(s1) {
+        if take_or_init_d3d12_com(h1, ext1) is .Some(s1) {
             assert s1.dxr_enabled
-            put_lazy_with(h1, move s1) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+            put_ext_lazy_with(ext1, move s1) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         }
     }
 }
@@ -4862,9 +4870,14 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
             install_diag_state(h, move ds_cfg)
             finalize_and_write_diag_reports(h, .Some(rep_cfg_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
 
+            let ext = new_ext_handle()
+            defer {
+                destroy_ext_cold_states(ext, false)
+                close_ext_handle(move ext)
+            }
             d3d12_pipeline.set_stage_cache_dirs(.None, .None)
-            std.sync.Shared.with(h.inner) { ri =>
-                std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc =>
+            std.sync.Shared.with(ext.inner) { ex =>
+                std.sync.Shared.with_mutex(ex.stage_cache) { mut sc =>
                     sc.hits = 12u64
                     sc.misses = 19u64
                     sc.disk_hits = 4u64
@@ -4875,7 +4888,7 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
                 .None, "jit", 1u32, 0u64, .Some(rep_path.clone()), .None, false,
             )
             install_diag_state(h, move ds)
-            emit_timeout_fast_exit_reports(h, .Some(rep_path.clone()), "demo.exe", EXIT_TIMEOUT, "timeout", 1u64, false)
+            emit_timeout_fast_exit_reports(h, ext, .Some(rep_path.clone()), "demo.exe", EXIT_TIMEOUT, "timeout", 1u64, false)
         }
         let js_empty = std.sys.Fs.read_text(rep_empty_path)?
         assert js_empty.contains("\"tier1_initialized\":false")
@@ -5024,14 +5037,19 @@ test "sharded call counts aggregate across 64 shards, boxed RunnerJitSlot round-
             let _ = ri.atomics.gpu_pso_err.fetch_add(3u64, .Relaxed)
         }
         with_fence_waits(h) { mut q => q.pso_archive_hits = 19u64 }
-        let _ = dispatch_d3d12_create_pso_unlocked(h, 0u64, .Graphics, 0u64, 0u64, 0u64, 0u64, 0x1000u64)
+        let ext_pso = new_ext_handle()
+        defer {
+            destroy_ext_cold_states(ext_pso, false)
+            close_ext_handle(move ext_pso)
+        }
+        let _ = dispatch_d3d12_create_pso_unlocked(h, ext_pso, 0u64, .Graphics, 0u64, 0u64, 0u64, 0u64, 0x1000u64)
         let rep_path = std.path.join(tmp.path(), "rep-pso-notrace.json")
         let ds = make_diag_state(
             RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
             .None, "jit", 1u32, 0u64, .Some(rep_path.clone()), .None, false,
         )
         install_diag_state(h, move ds)
-        finalize_and_write_diag_reports(h, .Some(rep_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
+        finalize_and_write_diag_reports_ext(h, ext_pso, .Some(rep_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
         let js = std.sys.Fs.read_text(rep_path)?
         assert js.contains("\"pso_compiled\":42")
         assert js.contains("\"pso_compiles\":42")
@@ -5246,7 +5264,7 @@ test "wave W2, 0x70, and 0x71 wiring: 43 packages, ordering, DataPtrs, sub-bands
             assert mapper.registry.resolve_name("winevulkan.dll", nm)? is .FnPtr(_)
         }
 
-        // Internal sub-band dispatch VA coverage across W2 + 0x70; slot 0x3C stays unclaimed.
+        // Internal sub-band dispatch VA coverage across W2 + 0x70; slot 0x3D stays unclaimed.
         assert resolve_dispatch_va(win32_winmm_ext.THUNK_BASE) is .Some(.W2(_))
         for iv in win32_comctl32_ext.all_internal_dispatch_vas() {
             assert resolve_dispatch_va(iv) is .Some(.W2(_))
@@ -5262,7 +5280,7 @@ test "wave W2, 0x70, and 0x71 wiring: 43 packages, ordering, DataPtrs, sub-bands
         assert resolve_dispatch_va(win32_user32_b.THUNK_BASE) is .Some(.W2(_))
         assert resolve_dispatch_va(win32_user32_c.DISPATCH_INTERNAL_BASE) is .Some(.W2(_))
         assert resolve_dispatch_va(win32_crt_residual_ext.THUNK_BASE) is .Some(.W2(_))
-        assert resolve_dispatch_va(0xFFFF_4000_3C00_0000u64).is_none()
+        assert resolve_dispatch_va(0xFFFF_4000_3D00_0000u64).is_none()
 
         // Synthetic PE EAT synthesis succeeds without DuplicateOrdinal / DataOutOfRvaRange.
         let lists = build_builtin_export_lists(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), 0u64, true)
@@ -5278,6 +5296,137 @@ test "wave W2, 0x70, and 0x71 wiring: 43 packages, ordering, DataPtrs, sub-bands
             "msvcm90.dll", "vccorlib140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
             "vulkan-1.dll", "opencl.dll", "nvcuda.dll", "winevulkan.dll",
         ] {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
+    }
+}
+
+test "wave W3 wiring: 13 packages (0x30..0x3C), 30 D3DX DLLs, sub-bands, sret/XMM0, and EAT" {
+    provide {
+        std.sys.Host,
+        port_guest_mem.GuestMemSys,
+        OutputSink.Discard,
+    } {
+        assert win32_d3dx_d3dkmt_ext.NEW_BUILTIN_DLL_NAMES.len() == 30u64
+        for dll in win32_d3dx_d3dkmt_ext.NEW_BUILTIN_DLL_NAMES {
+            assert is_wired_builtin_dll(dll)
+        }
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.preload_core_builtins = false
+        mcfg.strict_builtin_data_rva = true
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let pa_range = mapper.placement_arena_range()
+        let crt_init = create_crt_state_above_arena(pa_range, ["t.exe"], [])?
+        let fmode_va = crt_init.fmode_va()
+        let crt_data = win32_crt.crt_data_exports(crt_init)
+        let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_init)
+        defer {
+            if std.mem.take(mut crt_opt) is .Some(cs) { cs.destroy() }
+        }
+        let msvcp = win32_msvcp.MsvcpState.default_new()?
+        defer msvcp.destroy()
+        let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
+        let _ = register_builtin_bands_full(mut mapper.registry, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), 0u64)?
+        let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut msvcp)
+        let w1 = create_and_register_w1(pa_range, mut mapper.registry, mut crt_opt, crt_data.view_of(), msvcp_data.view_of(), 0u64, 4u32)
+        defer destroy_w1_init_bundle(mut w1)
+        let w2 = create_and_register_w2(pa_range, mut mapper.registry)
+        defer destroy_w2_init_bundle(mut w2)
+        register_w3_exports(mut mapper.registry)
+        let _ = load_registry_tsv_tables(mut mapper.registry, .None, false)
+
+        // GDI+ fixed ordinals preserved across 0x30/0x31/0x32 (no `#N` names).
+        for i in 0u64..win32_gdiplus_core.EXPORT_COUNT {
+            if win32_gdiplus_core.ordinal_for_id(i.to_u32()) is .Some(ord) {
+                let nm = win32_gdiplus_core.EXPORT_NAMES[i]
+                assert mapper.registry.resolve_ordinal("gdiplus.dll", ord)? == mapper.registry.resolve_name("gdiplus.dll", nm)?
+            }
+        }
+        assert mapper.registry.resolve_name("gdiplus.dll", win32_gdiplus_b.EXPORT_NAMES[0])? is .FnPtr(_)
+        assert mapper.registry.resolve_name("gdiplus.dll", win32_gdiplus_c.EXPORT_NAMES[0])? is .FnPtr(_)
+
+        // MF / MFPlat / MFReadWrite / WIC / D2D1 / D3DX-D3DKMT registrations.
+        for sp in win32_mf_core.FORWARD_EXPORTS {
+            assert mapper.registry.contains_direct("mf.dll", .Name(sp.name.clone()))
+        }
+        for e in win32_d3dx_d3dkmt_ext.EXPORT_ENTRIES {
+            assert mapper.registry.resolve_name(e.0, e.1)? is .FnPtr(_)
+        }
+        for f in win32_d3dx_d3dkmt_ext.D3D11_FORWARD_EXPORTS {
+            assert mapper.registry.contains_direct("d3d11.dll", .Name(f.0.clone()))
+        }
+        assert mapper.registry.resolve_name("d3dx9_26.dll", "D3DXCreateEffect")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("d3d8.dll", "D3D8GetSWInfo")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("mfreadwrite.dll", win32_mfreadwrite_ext.EXPORT_NAMES[0])? is .FnPtr(_)
+        assert mapper.registry.resolve_name("windowscodecs.dll", win32_wic_ext.EXPORT_NAMES[0])? is .FnPtr(_)
+        assert mapper.registry.resolve_name("d2d1.dll", "D2D1ComputeMaximumScaleFactor")? is .FnPtr(_)
+
+        // Internal sub-band dispatch VA coverage across all W3 packages.
+        assert resolve_dispatch_va(win32_gdiplus_core.DISPATCH_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_gdiplus_b.DISPATCH_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_gdiplus_c.DISPATCH_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mf_core.COM_VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mf_b.COM_VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mf_c.COM_VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mf_d.COM_VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mfplat_core.COM_VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mfplat_b.COM_VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mfreadwrite_ext.VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_wic_ext.VTHUNK_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_d2d1_ext.VTABLE_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_d3dx_d3dkmt_ext.DISPATCH_BASE) is .Some(.W3(_))
+        assert resolve_dispatch_va(win32_mfplat_core.DISPATCH_BASE + win32_mfplat_core.EXPORT_COUNT * BAND_STRIDE).is_none()
+        assert dispatch_target_label(.W3(win32_d2d1_ext.DISPATCH_BASE)) == "d2d1.dll!D2D1ComputeMaximumScaleFactor"
+
+        // Hidden 16B sret (GetAMSubtypeFromD3DFormat) + XMM0 f32 return (D2D1ComputeMaximumScaleFactor).
+        let base = port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(base, 16384u64)).is_ok() }
+        let w3 = new_w3_states()
+        defer destroy_w3_states(mut w3)
+        let .FnPtr(sret_va) = mapper.registry.resolve_name("mfplat.dll", "GetAMSubtypeFromD3DFormat")? else {
+            assert false
+            return
+        }
+        let sret_out = dispatch_w3_states(mut w3, 0x38u64, sret_va, base, 0x15u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert sret_out is .Continue(v) && v == base
+        // Under fail-closed `MfplatBHost.Unavailable` (`is_accessible == false`),
+        // `GetAMSubtypeFromD3DFormat` returns the hidden `sret` pointer without writing.
+        assert port_guest_mem.rd_u32(base)? == 0u32
+        // Diagonal scale matrix diag(2.0, -5.0) -> max singular value 5.0 in XMM0.
+        let mat = base + 64u64
+        port_guest_mem.wr_f32(mat, 2.0f32)?
+        port_guest_mem.wr_f32(mat + 4u64, 0.0f32)?
+        port_guest_mem.wr_f32(mat + 8u64, 0.0f32)?
+        port_guest_mem.wr_f32(mat + 12u64, -5.0f32)?
+        let d2d_out = dispatch_w3_states(mut w3, 0x3Bu64, win32_d2d1_ext.DISPATCH_BASE, mat, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        match d2d_out {
+            .ContinueXmm { xmm0, .. } => assert std.f32.from_bits((xmm0 & 0xFFFF_FFFFu64).to_u32()) == 5.0f32
+            _ => assert false
+        }
+
+        // Synthetic PE EAT synthesis succeeds across all W3 DLLs + 30 new D3DX DLLs.
+        let lists = build_builtin_export_lists(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), 0u64, true)
+        append_w1_mapper_exports(mut lists, mapper.registry, w1.data_entries.view_of(), pa_range)
+        append_w2_mapper_exports(mut lists, mapper.registry, w2.data_entries.view_of(), pa_range)
+        append_w3_mapper_exports(mut lists, mapper.registry, pa_range)
+        lists.for_each { _k, exps =>
+            for e in exps {
+                if e.name is .Some(nm) {
+                    assert !nm.starts_with("#")
+                }
+            }
+        }
+        flush_builtin_export_lists(mut mapper, mut lists)
+        for dll in [
+            "gdiplus.dll", "mf.dll", "mfplat.dll", "mfreadwrite.dll",
+            "windowscodecs.dll", "d2d1.dll", "d3d11.dll", "d3d8.dll",
+        ] {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
+        for dll in win32_d3dx_d3dkmt_ext.NEW_BUILTIN_DLL_NAMES {
             let idx = mapper.load_builtin(dll)?
             assert mapper.modules()[idx].base != 0u64
         }

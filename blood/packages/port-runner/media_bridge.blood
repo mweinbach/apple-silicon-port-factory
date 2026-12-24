@@ -139,14 +139,14 @@ priv fn pump_xaudio2_mixer_once(h: RunnerHandle) -> bool needs { port_guest_mem.
     }
 }
 
-priv fn pump_dsound_mixer_once(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
-    let .Some(slot) = std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.dsound) }) else {
+priv fn pump_dsound_mixer_once(h: RunnerHandle, ext: ExtHandle) -> bool needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let .Some(slot) = std.sync.Shared.with(ext.inner, { ex_h => take_lazy_once(ex_h.dsound) }) else {
         return true
     }
     match move slot {
         .Ready(st) => {
             if !win32_dsound.has_active_voices(st) {
-                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dsound, sg_h) }
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.dsound, sg_h) }
                 return false
             }
             let rate = win32_dsound.output_sample_rate(st)
@@ -155,7 +155,7 @@ priv fn pump_dsound_mixer_once(h: RunnerHandle) -> bool needs { port_guest_mem.G
             let tmp: Vec<f32> = Vec.filled(need, 0.0f32)
             let got = win32_dsound.render_interleaved_f32(mut st, mut tmp.slice_mut(0u64, need), MIXER_PUMP_FRAMES)
             let still = win32_dsound.has_active_voices(st)
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dsound, sg_h) }
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.dsound, sg_h) }
             if got > 0u32 {
                 with_mixers(h) { mut mx =>
                     push_samples_to_mixer_slot(mut mx.dsound, rate, ch, tmp.view_of(), got)
@@ -164,21 +164,21 @@ priv fn pump_dsound_mixer_once(h: RunnerHandle) -> bool needs { port_guest_mem.G
             still
         }
         .Init => {
-            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dsound) }
+            std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.dsound) }
             false
         }
         .Busy => true
     }
 }
 
-priv fn pump_bink2_mixer_once(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
-    let .Some(slot) = std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.bink2) }) else {
+priv fn pump_bink2_mixer_once(h: RunnerHandle, ext: ExtHandle) -> bool needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let .Some(slot) = std.sync.Shared.with(ext.inner, { ex_h => take_lazy_once(ex_h.bink2) }) else {
         return true
     }
     match move slot {
         .Ready(st) => {
             if !win32_bink2.has_pending_audio(st) {
-                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.bink2, sg_h) }
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.bink2, sg_h) }
                 return false
             }
             let rate = win32_bink2.audio_sample_rate(st)
@@ -188,7 +188,7 @@ priv fn pump_bink2_mixer_once(h: RunnerHandle) -> bool needs { port_guest_mem.Gu
             let tmp: Vec<f32> = Vec.filled(need, 0.0f32)
             let got = win32_bink2.drain_audio_frames(mut st, mut tmp.slice_mut(0u64, need))
             let still = win32_bink2.has_pending_audio(st)
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.bink2, sg_h) }
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.bink2, sg_h) }
             if got > 0u32 {
                 let eff_rate = if rate >= 1000u32 { rate } else { 48000u32 }
                 with_mixers(h) { mut mx =>
@@ -198,24 +198,24 @@ priv fn pump_bink2_mixer_once(h: RunnerHandle) -> bool needs { port_guest_mem.Gu
             still
         }
         .Init => {
-            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.bink2) }
+            std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.bink2) }
             false
         }
         .Busy => true
     }
 }
 
-priv fn pump_live_mixers(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+priv fn pump_live_mixers(h: RunnerHandle, ext: ExtHandle) -> bool needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
     let mask = with_fence_waits(h) { mut q => q.mixer_audio_mask }
     if mask == 0u8 { return false }
     let next_mask: u8 = 0u8
     if (mask & MIXER_BIT_XAUDIO2) != 0u8 && pump_xaudio2_mixer_once(h) {
         next_mask |= MIXER_BIT_XAUDIO2
     }
-    if (mask & MIXER_BIT_DSOUND) != 0u8 && pump_dsound_mixer_once(h) {
+    if (mask & MIXER_BIT_DSOUND) != 0u8 && pump_dsound_mixer_once(h, ext) {
         next_mask |= MIXER_BIT_DSOUND
     }
-    if (mask & MIXER_BIT_BINK2) != 0u8 && pump_bink2_mixer_once(h) {
+    if (mask & MIXER_BIT_BINK2) != 0u8 && pump_bink2_mixer_once(h, ext) {
         next_mask |= MIXER_BIT_BINK2
     }
     with_fence_waits(h) { mut q =>
@@ -803,6 +803,7 @@ priv fn sync_clipboard_on_open(
 
 priv fn poll_live_input_devices(
     h: RunnerHandle,
+    ext: ExtHandle,
     now_ns: u64,
 ) needs { port_guest_mem.GuestMemSys, win32_input.InputMacosFfi } {
     let (active, do_hid) = with_meta(h) { mut m =>
@@ -817,16 +818,16 @@ priv fn poll_live_input_devices(
     } else {
         []
     }
-    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.input) }) is .Some(slot) {
+    if std.sync.Shared.with(ext.inner, { ex_h => take_lazy_once(ex_h.input) }) is .Some(slot) {
         match move slot {
             .Ready(st) => {
                 win32_input.sync_macos_gamepads(mut st.xinput)
                 if do_hid {
                     let _ = win32_input.sync_macos_hid_devices(mut st.hid)
                 }
-                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.input, sg_h) }
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.input, sg_h) }
             }
-            .Init => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.input) }
+            .Init => std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.input) }
             .Busy => {}
         }
     }
@@ -877,7 +878,7 @@ priv fn poll_live_input_devices(
         }
     }
     if do_hid {
-        if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.setupapi) }) is .Some(slot) {
+        if std.sync.Shared.with(ext.inner, { ex_h => take_lazy_once(ex_h.setupapi) }) is .Some(slot) {
             match move slot {
                 .Ready(st) => {
                     let entries: Vec<win32_setupapi.HidDeviceEntry> = Vec.with_capacity(hids.len())
@@ -896,9 +897,9 @@ priv fn poll_live_input_devices(
                         })
                     }
                     let _ = st.sync_hid_devices(entries.view_of())
-                    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.setupapi, sg_h) }
+                    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
                 }
-                .Init => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.setupapi) }
+                .Init => std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.setupapi) }
                 .Busy => {}
             }
         }
@@ -907,6 +908,7 @@ priv fn poll_live_input_devices(
 
 priv fn dispatch_ext_eos(
     h: RunnerHandle,
+    ext: ExtHandle,
     target: DispatchTarget,
     va: u64,
     rcx: u64,
@@ -915,18 +917,19 @@ priv fn dispatch_ext_eos(
     r9: u64,
     rsp: u64,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.eos) }) {
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.eos) }) {
         .Ready(s) => move s
         .Init => win32_eos.EosState.new()
         .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-eos" })
     }
     let res = win32_eos.dispatch_va(mut st, va, rcx, rdx, r8, r9, rsp)
-    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.eos, sg_h) }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.eos, sg_h) }
     finish_opt_u64(h, target, res)
 }
 
 priv fn dispatch_ext_bink2(
     h: RunnerHandle,
+    ext: ExtHandle,
     target: DispatchTarget,
     va: u64,
     rcx: u64,
@@ -935,7 +938,7 @@ priv fn dispatch_ext_bink2(
     r9: u64,
     rsp: u64,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.bink2) }) {
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.bink2) }) {
         .Ready(s) => {
             if make_vfs_snapshot(h) is .Some(vfs) {
                 s.set_vfs(.Some(move vfs))
@@ -959,7 +962,7 @@ priv fn dispatch_ext_bink2(
         win32_bink2.dispatch_va_with_hooks(mut st, va, args)
     }
     let has_audio = win32_bink2.has_pending_audio(st)
-    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.bink2, sg_h) }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.bink2, sg_h) }
     if has_audio {
         notify_mixer_audio_active(h, MIXER_BIT_BINK2)
     }

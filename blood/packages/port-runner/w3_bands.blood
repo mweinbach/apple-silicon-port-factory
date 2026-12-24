@@ -1,0 +1,118 @@
+/// Wave W3 (`0x30..0x3C`, 13 media, imaging, D2D1, and D3DX/D3DKMT packages)
+/// dispatch band resolution, labeling, full sub-band VA enumeration, and
+/// ordered `DllRegistry` population (zero `DataPtr` exports across all 13).
+namespace port_runner
+
+/// Resolve a synthetic dispatch VA inside `0xFFFF_4000_3000_0000..0x3CFF_FFFF`
+/// across all 13 Wave W3 packages (including internal COM vtable and vthunk
+/// sub-bands).
+priv fn resolve_w3_dispatch_va(va: u64) -> Option<DispatchTarget> {
+    if (va & W2_PREFIX_MASK) != W2_PREFIX_VAL {
+        return .None
+    }
+    let ok = match (va & EXT_BAND_MASK) {
+        0xFFFF_4000_3000_0000u64 => win32_gdiplus_core.is_dispatch_va(va)
+        0xFFFF_4000_3100_0000u64 => win32_gdiplus_b.is_dispatch_va(va)
+        0xFFFF_4000_3200_0000u64 => win32_gdiplus_c.is_dispatch_va(va)
+        0xFFFF_4000_3300_0000u64 => win32_mf_core.is_dispatch_va(va)
+        0xFFFF_4000_3400_0000u64 => win32_mf_b.is_dispatch_va(va)
+        0xFFFF_4000_3500_0000u64 => win32_mf_c.is_dispatch_va(va)
+        0xFFFF_4000_3600_0000u64 => win32_mf_d.is_dispatch_va(va)
+        0xFFFF_4000_3700_0000u64 => win32_mfplat_core.is_dispatch_va(va)
+        0xFFFF_4000_3800_0000u64 => win32_mfplat_b.is_dispatch_va(va)
+        0xFFFF_4000_3900_0000u64 => win32_mfreadwrite_ext.is_dispatch_va(va)
+        0xFFFF_4000_3A00_0000u64 => win32_wic_ext.is_dispatch_va(va)
+        0xFFFF_4000_3B00_0000u64 => win32_d2d1_ext.is_dispatch_va(va)
+        0xFFFF_4000_3C00_0000u64 => win32_d3dx_d3dkmt_ext.is_dispatch_va(va)
+        _ => false
+    }
+    if ok { .Some(.W3(va)) } else { .None }
+}
+
+priv fn w3_dispatch_target_label(va: u64) -> str {
+    let slot = w2_slot_of(va)
+    let s = BAND_STRIDE
+    match slot {
+        0x30u64 => fmt_w2_opt("gdiplus.dll", va, if win32_gdiplus_core.export_id_from_va(win32_gdiplus_core.DISPATCH_BASE, s, va) is .Some(id) { win32_gdiplus_core.export_name_by_id(id) } else { .None })
+        0x31u64 => fmt_w2_opt("gdiplus.dll", va, if win32_gdiplus_b.export_id_from_va(win32_gdiplus_b.DISPATCH_BASE, s, va) is .Some(id) { win32_gdiplus_b.export_name_by_id(id) } else { .None })
+        0x32u64 => fmt_w2_opt("gdiplus.dll", va, if win32_gdiplus_c.export_id_from_va(va) is .Some(id) { win32_gdiplus_c.export_name_by_id(id) } else { .None })
+        0x33u64 => fmt_w2_opt("mf.dll", va, if win32_mf_core.export_id_from_va(win32_mf_core.DISPATCH_BASE, s, va) is .Some(id) { win32_mf_core.export_name_by_id(id) } else { .None })
+        0x34u64 => fmt_w2_opt("mf.dll", va, if win32_mf_b.export_id_from_va(win32_mf_b.DISPATCH_BASE, s, va) is .Some(id) { win32_mf_b.export_name_by_id(id) } else { .None })
+        0x35u64 => fmt_w2_opt("mf.dll", va, if win32_mf_c.export_id_from_va(win32_mf_c.DISPATCH_BASE, s, va) is .Some(id) { win32_mf_c.export_name_by_id(id) } else { .None })
+        0x36u64 => fmt_w2_opt("mf.dll", va, if win32_mf_d.export_id_from_va(win32_mf_d.DISPATCH_BASE, s, va) is .Some(id) { win32_mf_d.export_name_by_id(id) } else { .None })
+        0x37u64 => fmt_w2_opt("mfplat.dll", va, if win32_mfplat_core.export_id_from_va(win32_mfplat_core.DISPATCH_BASE, s, va) is .Some(id) { win32_mfplat_core.export_name_by_id(id) } else { .None })
+        0x38u64 => fmt_w2_opt("mfplat.dll", va, if win32_mfplat_b.export_id_from_va(win32_mfplat_b.DISPATCH_BASE, s, va) is .Some(id) { win32_mfplat_b.export_name_by_id(id) } else { .None })
+        0x39u64 => fmt_w2_opt("mfreadwrite.dll", va, if win32_mfreadwrite_ext.export_id_from_va(va) is .Some(id) { win32_mfreadwrite_ext.export_name_by_id(id) } else { .None })
+        0x3Au64 => fmt_w2_opt("windowscodecs.dll", va, if win32_wic_ext.export_id_from_va(win32_wic_ext.DISPATCH_BASE, s, va) is .Some(id) { win32_wic_ext.export_name_by_id(id) } else { .None })
+        0x3Bu64 => fmt_w2_opt("d2d1.dll", va, if win32_d2d1_ext.export_id_from_va(win32_d2d1_ext.DISPATCH_BASE, s, va) is .Some(id) { win32_d2d1_ext.export_name_by_id(id) } else { .None })
+        0x3Cu64 => {
+            if win32_d3dx_d3dkmt_ext.export_id_from_va(va) is .Some(id) {
+                let dll = win32_d3dx_d3dkmt_ext.export_dll_by_id(id) ?? "d3dx"
+                fmt_w2_opt(dll, va, win32_d3dx_d3dkmt_ext.export_name_by_id(id))
+            } else {
+                fmt_pkg_va("d3dx", va)
+            }
+        }
+        _ => fmt_pkg_va("w3", va)
+    }
+}
+
+priv fn push_w3_dispatch_vas(mut out: Vec<u64>) {
+    let s = BAND_STRIDE
+    // 0x30..0x32 gdiplus
+    push_aligned_range(mut out, win32_gdiplus_core.DISPATCH_BASE, win32_gdiplus_core.DISPATCH_BASE + win32_gdiplus_core.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_gdiplus_b.DISPATCH_BASE, win32_gdiplus_b.DISPATCH_BASE + win32_gdiplus_b.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_gdiplus_c.DISPATCH_BASE, win32_gdiplus_c.DISPATCH_BASE + win32_gdiplus_c.EXPORT_COUNT * s, s)
+    // 0x33 mf-core (primary + 34 sparse COM interface vtables)
+    push_aligned_range(mut out, win32_mf_core.DISPATCH_BASE, win32_mf_core.DISPATCH_BASE + win32_mf_core.EXPORT_COUNT * s, s)
+    for iface in 0u32..win32_mf_core.COM_VTABLE_IFACE_COUNT {
+        let count = win32_mf_core.VTABLE_SLOT_COUNTS[iface.to_u64()]
+        for slot in 0u32..count {
+            if win32_mf_core.vtable_slot_va(iface, slot) is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    // 0x34..0x36 mf-b/c/d
+    push_aligned_range(mut out, win32_mf_b.DISPATCH_BASE, win32_mf_b.DISPATCH_BASE + win32_mf_b.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_mf_b.COM_VTABLE_BASE, win32_mf_b.COM_VTABLE_END, s)
+    push_aligned_range(mut out, win32_mf_c.DISPATCH_BASE, win32_mf_c.DISPATCH_BASE + win32_mf_c.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_mf_c.COM_VTABLE_BASE, win32_mf_c.COM_VTABLE_END, s)
+    push_aligned_range(mut out, win32_mf_d.DISPATCH_BASE, win32_mf_d.DISPATCH_BASE + win32_mf_d.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_mf_d.COM_VTABLE_BASE, win32_mf_d.COM_VTABLE_END, s)
+    // 0x37..0x38 mfplat-core/b (note 0x37 DISPATCH_END includes the gap before COM_VTABLE_BASE)
+    push_aligned_range(mut out, win32_mfplat_core.DISPATCH_BASE, win32_mfplat_core.DISPATCH_BASE + win32_mfplat_core.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_mfplat_core.COM_VTABLE_BASE, win32_mfplat_core.COM_VTABLE_END, s)
+    push_aligned_range(mut out, win32_mfplat_b.DISPATCH_BASE, win32_mfplat_b.DISPATCH_BASE + win32_mfplat_b.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_mfplat_b.COM_VTABLE_BASE, win32_mfplat_b.COM_VTABLE_END, s)
+    // 0x39 mfreadwrite-ext
+    push_aligned_range(mut out, win32_mfreadwrite_ext.DISPATCH_BASE, win32_mfreadwrite_ext.DISPATCH_BASE + win32_mfreadwrite_ext.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_mfreadwrite_ext.VTABLE_BASE, win32_mfreadwrite_ext.DISPATCH_END, s)
+    // 0x3A wic-ext
+    push_aligned_range(mut out, win32_wic_ext.DISPATCH_BASE, win32_wic_ext.DISPATCH_BASE + win32_wic_ext.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_wic_ext.VTHUNK_BASE, win32_wic_ext.VTHUNK_END, s)
+    // 0x3B d2d1-ext
+    push_aligned_range(mut out, win32_d2d1_ext.DISPATCH_BASE, win32_d2d1_ext.DISPATCH_BASE + win32_d2d1_ext.EXPORT_COUNT * s, s)
+    push_aligned_range(mut out, win32_d2d1_ext.VTABLE_BASE, win32_d2d1_ext.DISPATCH_END, s)
+    // 0x3C d3dx-d3dkmt-ext
+    push_aligned_range(mut out, win32_d3dx_d3dkmt_ext.DISPATCH_BASE, win32_d3dx_d3dkmt_ext.DISPATCH_BASE + win32_d3dx_d3dkmt_ext.EXPORT_COUNT * s, s)
+}
+
+/// Register all 13 Wave W3 packages strictly after builtins + W1 + W2 and
+/// strictly before `load_registry_tsv_tables` so `contains_direct` preserves
+/// earlier concrete exports and TSV stubs never shadow them.
+priv fn register_w3_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = win32_gdiplus_core.register_exports(mut reg)
+    let _ = win32_gdiplus_b.register_exports(mut reg)
+    let _ = win32_gdiplus_c.register_exports(mut reg)
+    let _ = win32_mf_core.register_exports(mut reg)
+    let _ = win32_mf_b.register_exports(mut reg)
+    let _ = win32_mf_c.register_exports(mut reg)
+    let _ = win32_mf_d.register_exports(mut reg)
+    let _ = win32_mfplat_core.register_exports(mut reg)
+    let _ = win32_mfplat_b.register_exports(mut reg)
+    let _ = win32_mfreadwrite_ext.register_exports(mut reg)
+    let _ = win32_wic_ext.register_exports(mut reg)
+    let _ = win32_d2d1_ext.register_exports(mut reg)
+    let _ = win32_d3dx_d3dkmt_ext.register_exports(mut reg)
+}

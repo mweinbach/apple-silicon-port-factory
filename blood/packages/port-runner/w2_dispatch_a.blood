@@ -1,8 +1,9 @@
 /// Shared Wave W2 outcome/exception helpers and per-package Win64/XMM
 /// dispatchers for slots `0x01..0x18` (23 packages).
 ///
-/// Each dispatcher returns its `LazyCell` state BEFORE raising SEH exceptions
-/// or terminating a thread/process so no guard remains `Busy` across unwinds.
+/// Each dispatcher operates directly on its single-threaded actor-owned
+/// `Vec<T>` slot (0 or 1 heap-resident element), avoiding `LazyCell` /
+/// `Shared` / `Mutex` / closure monomorphization.
 namespace port_runner
 
 priv fn w2_raise_exception(
@@ -59,145 +60,97 @@ priv fn w2_read_stack_u64(rsp: u64, off: u64) -> u64 needs { port_guest_mem.Gues
 }
 
 priv fn dispatch_w2_winmm_ext(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_winmm_ext.WinmmExtState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.winmm_ext) }) {
-        .Ready(s) => move s
-        .Init => win32_winmm_ext.WinmmExtState.new()
-        .Busy => return .Busy("win32-winmm-ext")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_winmm_ext.WinmmExtState.new()) }
     let a: [u64; 7] = [
         rcx, rdx, r8, r9,
         w2_read_stack_u64(rsp, 0x20u64),
         w2_read_stack_u64(rsp, 0x28u64),
         w2_read_stack_u64(rsp, 0x30u64),
     ]
-    let res = win32_winmm_ext.dispatch_va(mut st, va, a)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.winmm_ext, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_winmm_ext.dispatch_va(mut s[0], va, a))
 }
 
 priv fn dispatch_w2_comctl32_ext(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_comctl32_ext.Comctl32ExtState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.comctl32_ext) }) {
-        .Ready(s) => move s
-        .Init => win32_comctl32_ext.Comctl32ExtState.new()
-        .Busy => return .Busy("win32-comctl32-ext")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_comctl32_ext.Comctl32ExtState.new()) }
     let args = win32_comctl32_ext.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_comctl32_ext.dispatch_va(mut st, va, args)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.comctl32_ext, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_comctl32_ext.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_kernelbase_ext(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_kernelbase_ext.KernelbaseExtState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.kernelbase_ext) }) {
-        .Ready(s) => move s
-        .Init => win32_kernelbase_ext.KernelbaseExtState.new()
-        .Busy => return .Busy("win32-kernelbase-ext")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_kernelbase_ext.KernelbaseExtState.new()) }
     let args = win32_kernelbase_ext.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_kernelbase_ext.dispatch_token(mut st, va, args)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.kernelbase_ext, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_kernelbase_ext.dispatch_token(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_gdi32_a(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_gdi32_a.Gdi32AState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     x0: u64, x1: u64, x2: u64, x3: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.gdi32_a) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_gdi32_a.Gdi32AState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.gdi32_a) }
-                return .InitFail("win32-gdi32-a")
-            }
-            move s
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_gdi32_a.Gdi32AState.new() else {
+            return .InitFail("win32-gdi32-a")
         }
-        .Busy => return .Busy("win32-gdi32-a")
+        s.push(move st)
     }
     let args = win32_gdi32_a.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_gdi32_a.Win64XmmArgs.new(x0, x1, x2, x3)
     let res = provide { win32_gdi32_a.Gdi32AHost.Unavailable } {
-        win32_gdi32_a.dispatch_va_xmm_with_host(mut st, va, args, xmm)
+        win32_gdi32_a.dispatch_va_xmm_with_host(mut s[0], va, args, xmm)
     }
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.gdi32_a, sg_h) }
     w2_opt_outcome(res)
 }
 
 priv fn dispatch_w2_gdi32_b(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_gdi32_b.Gdi32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.gdi32_b) }) {
-        .Ready(s) => move s
-        .Init => win32_gdi32_b.Gdi32BState.new()
-        .Busy => return .Busy("win32-gdi32-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_gdi32_b.Gdi32BState.new()) }
     let args = win32_gdi32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_gdi32_b.dispatch_token(mut st, va, args)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.gdi32_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_gdi32_b.dispatch_token(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_advapi32_a(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_advapi32_a.Advapi32AState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.advapi32_a) }) {
-        .Ready(s) => move s
-        .Init => win32_advapi32_a.Advapi32AState.new()
-        .Busy => return .Busy("win32-advapi32-a")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_advapi32_a.Advapi32AState.new()) }
     let args = win32_advapi32_a.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_advapi32_a.dispatch_token(mut st, va, args)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.advapi32_a, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_advapi32_a.dispatch_token(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_advapi32_b(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_advapi32_b.Advapi32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.advapi32_b) }) {
-        .Ready(s) => move s
-        .Init => win32_advapi32_b.Advapi32BState.new()
-        .Busy => return .Busy("win32-advapi32-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_advapi32_b.Advapi32BState.new()) }
     let args = win32_advapi32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_advapi32_b.dispatch_va(mut st, va, args)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.advapi32_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_advapi32_b.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_shlwapi_a(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_shlwapi_a.ShlwapiAState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.shlwapi_a) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_shlwapi_a.ShlwapiAState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.shlwapi_a) }
-                return .InitFail("win32-shlwapi-a")
-            }
-            move s
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_shlwapi_a.ShlwapiAState.new() else {
+            return .InitFail("win32-shlwapi-a")
         }
-        .Busy => return .Busy("win32-shlwapi-a")
+        s.push(move st)
     }
     let args = win32_shlwapi_a.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let res = provide { win32_shlwapi_a.ShlwapiAHost.Unavailable } {
-        win32_shlwapi_a.dispatch_va_outcome(mut st, win32_shlwapi_a.DISPATCH_BASE, win32_shlwapi_a.DISPATCH_STRIDE, va, args)
+        win32_shlwapi_a.dispatch_va_outcome(mut s[0], win32_shlwapi_a.DISPATCH_BASE, win32_shlwapi_a.DISPATCH_STRIDE, va, args)
     }
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.shlwapi_a, sg_h) }
     match res {
         .Some(.Return(rax)) => .Continue(rax)
         .Some(.RaiseException { code, flags, arg0, arg1 }) => .Raise { code: code, flags: flags, nargs: 2u32, a0: arg0, a1: arg1 }
@@ -206,56 +159,37 @@ priv fn dispatch_w2_shlwapi_a(
 }
 
 priv fn dispatch_w2_shlwapi_b(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_shlwapi_b.ShlwapiBState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.shlwapi_b) }) {
-        .Ready(s) => move s
-        .Init => win32_shlwapi_b.ShlwapiBState.new()
-        .Busy => return .Busy("win32-shlwapi-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_shlwapi_b.ShlwapiBState.new()) }
     let args = win32_shlwapi_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_shlwapi_b.dispatch_va(mut st, va, args)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.shlwapi_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_shlwapi_b.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_oleaut32_a(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_oleaut32_a.Oleaut32AState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.oleaut32_a) }) {
-        .Ready(s) => move s
-        .Init => win32_oleaut32_a.Oleaut32AState.new()
-        .Busy => return .Busy("win32-oleaut32-a")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_oleaut32_a.Oleaut32AState.new()) }
     let args = win32_oleaut32_a.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_oleaut32_a.dispatch_token(mut st, va, args)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.oleaut32_a, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_oleaut32_a.dispatch_token(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_oleaut32_b(
-    g: std.sync.Shared<W2Group0>, va: u64,
+    mut s: Vec<win32_oleaut32_b.Oleaut32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     x0: u64, x1: u64, x2: u64, x3: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.oleaut32_b) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_oleaut32_b.Oleaut32BState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.oleaut32_b) }
-                return .InitFail("win32-oleaut32-b")
-            }
-            move s
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_oleaut32_b.Oleaut32BState.new() else {
+            return .InitFail("win32-oleaut32-b")
         }
-        .Busy => return .Busy("win32-oleaut32-b")
+        s.push(move st)
     }
     let args = win32_oleaut32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_oleaut32_b.Win64XmmArgs.new(x0, x1, x2, x3)
-    let res = win32_oleaut32_b.dispatch_token(mut st, va, args, xmm)
-    put_w2_g0_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.oleaut32_b, sg_h) }
-    match res {
+    match win32_oleaut32_b.dispatch_token(mut s[0], va, args, xmm) {
         .Some(.Return(v)) => .Continue(v.to_u64())
         .Some(.Return64(v)) => .Continue(v)
         .Some(.RaiseException { code, fallback_rax: _ }) => .Raise { code: code, flags: 0u32, nargs: 0u32, a0: 0u64, a1: 0u64 }
@@ -264,24 +198,17 @@ priv fn dispatch_w2_oleaut32_b(
 }
 
 priv fn dispatch_w2_ole32_core(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_ole32_core.Ole32CoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.ole32_core) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_ole32_core.Ole32CoreState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.ole32_core) }
-                return .InitFail("win32-ole32-core")
-            }
-            move s
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_ole32_core.Ole32CoreState.new() else {
+            return .InitFail("win32-ole32-core")
         }
-        .Busy => return .Busy("win32-ole32-core")
+        s.push(move st)
     }
     let args = win32_ole32_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_ole32_core.dispatch_va(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.ole32_core, sg_h) }
-    match res {
+    match win32_ole32_core.dispatch_va(mut s[0], va, args) {
         .Some(r) => match r.outcome {
             .Return(v) => .Continue(v.to_u64())
             .Return64(v) => .Continue(v)
@@ -292,171 +219,115 @@ priv fn dispatch_w2_ole32_core(
 }
 
 priv fn dispatch_w2_ole32_b(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_ole32_b.Ole32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.ole32_b) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_ole32_b.Ole32BState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.ole32_b) }
-                return .InitFail("win32-ole32-b")
-            }
-            move s
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_ole32_b.Ole32BState.new() else {
+            return .InitFail("win32-ole32-b")
         }
-        .Busy => return .Busy("win32-ole32-b")
+        s.push(move st)
     }
     let args = win32_ole32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_ole32_b.dispatch_va(mut st, va, args)
-    let pending = win32_ole32_b.take_pending_exception(mut st)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.ole32_b, sg_h) }
-    if pending is .Some(pe) {
+    let res = win32_ole32_b.dispatch_va(mut s[0], va, args)
+    if win32_ole32_b.take_pending_exception(mut s[0]) is .Some(pe) {
         return .Raise { code: pe.code, flags: 0u32, nargs: 0u32, a0: 0u64, a1: 0u64 }
     }
     w2_opt_outcome(res)
 }
 
 priv fn dispatch_w2_setupapi_core(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_setupapi_core.SetupApiCoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.setupapi_core) }) {
-        .Ready(s) => move s
-        .Init => win32_setupapi_core.SetupApiCoreState.new()
-        .Busy => return .Busy("win32-setupapi-core")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_setupapi_core.SetupApiCoreState.new()) }
     let args = win32_setupapi_core.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
-    let res = win32_setupapi_core.dispatch_va(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.setupapi_core, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_setupapi_core.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_setupapi_b(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_setupapi_b.SetupApiBState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.setupapi_b) }) {
-        .Ready(s) => move s
-        .Init => win32_setupapi_b.SetupApiBState.new()
-        .Busy => return .Busy("win32-setupapi-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_setupapi_b.SetupApiBState.new()) }
     let args = win32_setupapi_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_setupapi_b.dispatch_token(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.setupapi_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_setupapi_b.dispatch_token(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_rpcrt4_core(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_rpcrt4_core.Rpcrt4CoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.rpcrt4_core) }) {
-        .Ready(s) => move s
-        .Init => {
-            let s = win32_rpcrt4_core.Rpcrt4CoreState.new()
-            let _ = s.init_data()
-            move s
-        }
-        .Busy => return .Busy("win32-rpcrt4-core")
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let st = win32_rpcrt4_core.Rpcrt4CoreState.new()
+        let _ = st.init_data()
+        s.push(move st)
     }
-    st.clear_last_exception()
+    s[0].clear_last_exception()
     let args = win32_rpcrt4_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_rpcrt4_core.dispatch_token(mut st, va, args)
-    let has_exc = st.has_last_exception
-    let exc_code = st.last_exception_code
-    if has_exc { st.clear_last_exception() }
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.rpcrt4_core, sg_h) }
-    if has_exc {
+    let res = win32_rpcrt4_core.dispatch_token(mut s[0], va, args)
+    if s[0].has_last_exception {
+        let exc_code = s[0].last_exception_code
+        s[0].clear_last_exception()
         return .Raise { code: exc_code, flags: 0u32, nargs: 0u32, a0: 0u64, a1: 0u64 }
     }
     w2_opt_outcome(res)
 }
 
 priv fn dispatch_w2_rpcrt4_b(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_rpcrt4_b.Rpcrt4BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.rpcrt4_b) }) {
-        .Ready(s) => move s
-        .Init => win32_rpcrt4_b.Rpcrt4BState.new()
-        .Busy => return .Busy("win32-rpcrt4-b")
-    }
-    st.clear_last_exception()
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_rpcrt4_b.Rpcrt4BState.new()) }
+    s[0].clear_last_exception()
     let args = win32_rpcrt4_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_rpcrt4_b.dispatch_token(mut st, va, args)
-    let exc_opt = st.last_exception()
-    if exc_opt.is_some() { st.clear_last_exception() }
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.rpcrt4_b, sg_h) }
-    if exc_opt is .Some(code) {
+    let res = win32_rpcrt4_b.dispatch_token(mut s[0], va, args)
+    if s[0].last_exception() is .Some(code) {
+        s[0].clear_last_exception()
         return .Raise { code: code.cast_unsigned(), flags: 0u32, nargs: 0u32, a0: 0u64, a1: 0u64 }
     }
     w2_opt_outcome(res)
 }
 
 priv fn dispatch_w2_crypt32_core(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_crypt32_core.Crypt32CoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.crypt32_core) }) {
-        .Ready(s) => move s
-        .Init => win32_crypt32_core.Crypt32CoreState.new()
-        .Busy => return .Busy("win32-crypt32-core")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_crypt32_core.Crypt32CoreState.new()) }
     let args = win32_crypt32_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_crypt32_core.dispatch_va(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.crypt32_core, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_crypt32_core.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_crypt32_b(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_crypt32_b.Crypt32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.crypt32_b) }) {
-        .Ready(s) => move s
-        .Init => win32_crypt32_b.Crypt32BState.new()
-        .Busy => return .Busy("win32-crypt32-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_crypt32_b.Crypt32BState.new()) }
     let args = win32_crypt32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_crypt32_b.dispatch_va(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.crypt32_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_crypt32_b.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_crypt32_c(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_crypt32_c.Crypt32CState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.crypt32_c) }) {
-        .Ready(s) => move s
-        .Init => win32_crypt32_c.Crypt32CState.new()
-        .Busy => return .Busy("win32-crypt32-c")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    if s.is_empty() { s.push(win32_crypt32_c.Crypt32CState.new()) }
     let args = win32_crypt32_c.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_crypt32_c.dispatch_va(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.crypt32_c, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_crypt32_c.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_combase_core(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_combase_core.CombaseCoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.combase_core) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_combase_core.CombaseCoreState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.combase_core) }
-                return .InitFail("win32-combase-core")
-            }
-            move s
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_combase_core.CombaseCoreState.new() else {
+            return .InitFail("win32-combase-core")
         }
-        .Busy => return .Busy("win32-combase-core")
+        s.push(move st)
     }
     let args = win32_combase_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_combase_core.dispatch_token(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.combase_core, sg_h) }
-    match res {
+    match win32_combase_core.dispatch_token(mut s[0], va, args) {
         .Some(.Return(v)) => .Continue(v.to_u64())
         .Some(.Return64(v)) => .Continue(v)
         .Some(.RaiseException { code, fallback_rax: _ }) => .Raise { code: code, flags: 0u32, nargs: 0u32, a0: 0u64, a1: 0u64 }
@@ -466,24 +337,17 @@ priv fn dispatch_w2_combase_core(
 }
 
 priv fn dispatch_w2_combase_b(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_combase_b.CombaseBState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.combase_b) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_combase_b.CombaseBState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.combase_b) }
-                return .InitFail("win32-combase-b")
-            }
-            move s
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_combase_b.CombaseBState.new() else {
+            return .InitFail("win32-combase-b")
         }
-        .Busy => return .Busy("win32-combase-b")
+        s.push(move st)
     }
     let args = win32_combase_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_combase_b.dispatch_token(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.combase_b, sg_h) }
-    match res {
+    match win32_combase_b.dispatch_token(mut s[0], va, args) {
         .Some(.Return(v)) => .Continue(v.to_u64())
         .Some(.Return64(v)) => .Continue(v)
         .Some(.RaiseException { code, fallback_rax: _ }) => .Raise { code: code, flags: 0u32, nargs: 0u32, a0: 0u64, a1: 0u64 }
@@ -492,18 +356,12 @@ priv fn dispatch_w2_combase_b(
 }
 
 priv fn dispatch_w2_combase_c(
-    g: std.sync.Shared<W2Group1>, va: u64,
+    mut s: Vec<win32_combase_c.CombaseCState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.combase_c) }) {
-        .Ready(s) => move s
-        .Init => win32_combase_c.CombaseCState.new()
-        .Busy => return .Busy("win32-combase-c")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_combase_c.CombaseCState.new()) }
     let args = win32_combase_c.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_combase_c.dispatch_token(mut st, va, args)
-    put_w2_g1_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.combase_c, sg_h) }
-    match res {
+    match win32_combase_c.dispatch_token(mut s[0], va, args) {
         .Some(.Return(v)) => .Continue(v.to_u64())
         .Some(.Return64(v)) => .Continue(v)
         .Some(.Unimplemented) | .None => .NotFound
@@ -511,36 +369,36 @@ priv fn dispatch_w2_combase_c(
 }
 
 priv fn dispatch_w2_group_a(
-    g0: std.sync.Shared<W2Group0>,
-    g1: std.sync.Shared<W2Group1>,
+    mut g0: W2Group0,
+    mut g1: W2Group1,
     slot: u64, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     x0: u64, x1: u64, x2: u64, x3: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
     match slot {
-        0x01u64 => dispatch_w2_winmm_ext(g0, va, rcx, rdx, r8, r9, rsp)
-        0x02u64 => dispatch_w2_comctl32_ext(g0, va, rcx, rdx, r8, r9, rsp)
-        0x03u64 => dispatch_w2_kernelbase_ext(g0, va, rcx, rdx, r8, r9, rsp)
-        0x04u64 => dispatch_w2_gdi32_a(g0, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-        0x05u64 => dispatch_w2_gdi32_b(g0, va, rcx, rdx, r8, r9, rsp)
-        0x06u64 => dispatch_w2_advapi32_a(g0, va, rcx, rdx, r8, r9, rsp)
-        0x07u64 => dispatch_w2_advapi32_b(g0, va, rcx, rdx, r8, r9, rsp)
-        0x08u64 => dispatch_w2_shlwapi_a(g0, va, rcx, rdx, r8, r9, rsp)
-        0x09u64 => dispatch_w2_shlwapi_b(g0, va, rcx, rdx, r8, r9, rsp)
-        0x0Au64 => dispatch_w2_oleaut32_a(g0, va, rcx, rdx, r8, r9, rsp)
-        0x0Bu64 => dispatch_w2_oleaut32_b(g0, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-        0x0Du64 => dispatch_w2_ole32_core(g1, va, rcx, rdx, r8, r9, rsp)
-        0x0Eu64 => dispatch_w2_ole32_b(g1, va, rcx, rdx, r8, r9, rsp)
-        0x0Fu64 => dispatch_w2_setupapi_core(g1, va, rcx, rdx, r8, r9, rsp)
-        0x10u64 => dispatch_w2_setupapi_b(g1, va, rcx, rdx, r8, r9, rsp)
-        0x11u64 => dispatch_w2_rpcrt4_core(g1, va, rcx, rdx, r8, r9, rsp)
-        0x12u64 => dispatch_w2_rpcrt4_b(g1, va, rcx, rdx, r8, r9, rsp)
-        0x13u64 => dispatch_w2_crypt32_core(g1, va, rcx, rdx, r8, r9, rsp)
-        0x14u64 => dispatch_w2_crypt32_b(g1, va, rcx, rdx, r8, r9, rsp)
-        0x15u64 => dispatch_w2_crypt32_c(g1, va, rcx, rdx, r8, r9, rsp)
-        0x16u64 => dispatch_w2_combase_core(g1, va, rcx, rdx, r8, r9, rsp)
-        0x17u64 => dispatch_w2_combase_b(g1, va, rcx, rdx, r8, r9, rsp)
-        0x18u64 => dispatch_w2_combase_c(g1, va, rcx, rdx, r8, r9, rsp)
+        0x01u64 => dispatch_w2_winmm_ext(mut g0.winmm_ext, va, rcx, rdx, r8, r9, rsp)
+        0x02u64 => dispatch_w2_comctl32_ext(mut g0.comctl32_ext, va, rcx, rdx, r8, r9, rsp)
+        0x03u64 => dispatch_w2_kernelbase_ext(mut g0.kernelbase_ext, va, rcx, rdx, r8, r9, rsp)
+        0x04u64 => dispatch_w2_gdi32_a(mut g0.gdi32_a, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        0x05u64 => dispatch_w2_gdi32_b(mut g0.gdi32_b, va, rcx, rdx, r8, r9, rsp)
+        0x06u64 => dispatch_w2_advapi32_a(mut g0.advapi32_a, va, rcx, rdx, r8, r9, rsp)
+        0x07u64 => dispatch_w2_advapi32_b(mut g0.advapi32_b, va, rcx, rdx, r8, r9, rsp)
+        0x08u64 => dispatch_w2_shlwapi_a(mut g0.shlwapi_a, va, rcx, rdx, r8, r9, rsp)
+        0x09u64 => dispatch_w2_shlwapi_b(mut g0.shlwapi_b, va, rcx, rdx, r8, r9, rsp)
+        0x0Au64 => dispatch_w2_oleaut32_a(mut g0.oleaut32_a, va, rcx, rdx, r8, r9, rsp)
+        0x0Bu64 => dispatch_w2_oleaut32_b(mut g0.oleaut32_b, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        0x0Du64 => dispatch_w2_ole32_core(mut g1.ole32_core, va, rcx, rdx, r8, r9, rsp)
+        0x0Eu64 => dispatch_w2_ole32_b(mut g1.ole32_b, va, rcx, rdx, r8, r9, rsp)
+        0x0Fu64 => dispatch_w2_setupapi_core(mut g1.setupapi_core, va, rcx, rdx, r8, r9, rsp)
+        0x10u64 => dispatch_w2_setupapi_b(mut g1.setupapi_b, va, rcx, rdx, r8, r9, rsp)
+        0x11u64 => dispatch_w2_rpcrt4_core(mut g1.rpcrt4_core, va, rcx, rdx, r8, r9, rsp)
+        0x12u64 => dispatch_w2_rpcrt4_b(mut g1.rpcrt4_b, va, rcx, rdx, r8, r9, rsp)
+        0x13u64 => dispatch_w2_crypt32_core(mut g1.crypt32_core, va, rcx, rdx, r8, r9, rsp)
+        0x14u64 => dispatch_w2_crypt32_b(mut g1.crypt32_b, va, rcx, rdx, r8, r9, rsp)
+        0x15u64 => dispatch_w2_crypt32_c(mut g1.crypt32_c, va, rcx, rdx, r8, r9, rsp)
+        0x16u64 => dispatch_w2_combase_core(mut g1.combase_core, va, rcx, rdx, r8, r9, rsp)
+        0x17u64 => dispatch_w2_combase_b(mut g1.combase_b, va, rcx, rdx, r8, r9, rsp)
+        0x18u64 => dispatch_w2_combase_c(mut g1.combase_c, va, rcx, rdx, r8, r9, rsp)
         _ => .NotFound
     }
 }

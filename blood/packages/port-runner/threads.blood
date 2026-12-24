@@ -2919,15 +2919,19 @@ priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
 
 priv fn run_worker_task(
     move h: RunnerHandle,
+    move ext: ExtHandle,
     move crt_heap: win32_crt.CrtHeap,
     move w2_tx: std.sync.Sink<W2CallReq>,
+    move ext_tx: std.sync.Sink<ExtCallReq>,
     msg: SpawnMsg,
 ) needs { RunnerHostServices } {
     defer close_runner_handle(move h)
+    defer close_ext_handle(move ext)
     defer crt_heap.destroy()
     defer std.sync.Sink.release(move w2_tx)
+    defer std.sync.Sink.release(move ext_tx)
     if msg is .FenceWatcher {
-        run_fence_watcher(h)
+        run_fence_watcher(h, ext)
         return
     }
     let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INITIATED, 0i32)
@@ -3037,6 +3041,7 @@ priv fn run_worker_task(
         RunnerChainHooks(share_runner_handle(h)),
         RunnerThreadLocalLive(new_thread_local_state(teb_va, stack_limit, stack_base, true, next_call_count_shard(h))),
         W2DispatchLive(std.sync.Sink.share(w2_tx)),
+        ExtDispatchLive(std.sync.Sink.share(ext_tx)),
     } {
         if jit_enabled || aot_only {
             let (ic_cap, decode_cap): (u32, u64) = match msg {
@@ -3064,7 +3069,7 @@ priv fn run_worker_task(
                     .Ok(eng) => {
                         put_jit_engine(h, move eng, move ft_cfg)
                         defer destroy_jit_engine(h)
-                        run_worker_body(h, msg, stack_base, teb_va)
+                        run_worker_body(h, ext, msg, stack_base, teb_va)
                         if verbose || trace_gpu {
                             let jt = w_obs.totals()
                             if jt.jit_insns > 0u64 {
@@ -3081,12 +3086,12 @@ priv fn run_worker_task(
             }
             if fallback_interp {
                 provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
-                    run_worker_body(h, msg, stack_base, teb_va)
+                    run_worker_body(h, ext, msg, stack_base, teb_va)
                 }
             }
         } else {
             provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
-                run_worker_body(h, msg, stack_base, teb_va)
+                run_worker_body(h, ext, msg, stack_base, teb_va)
             }
         }
     }
@@ -3094,10 +3099,13 @@ priv fn run_worker_task(
 
 priv fn run_worker_body(
     h: RunnerHandle,
+    ext: ExtHandle,
     msg: SpawnMsg,
     stack_base: u64,
     teb_va: u64,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
+    let ext_v = single_ext_handle_vec(ext)
+    defer close_ext_handle_vec(move ext_v)
     let cpu = x86_cpu.Cpu.new()
     cpu.write_gpr(.RSP, stack_base)
     cpu.jx.teb = teb_va
@@ -3113,7 +3121,7 @@ priv fn run_worker_body(
             let sync_ok = true
             if sync_cb != 0u64 && !is_process_exiting(h) {
                 let sargs = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
-                match run_guest_call(h, mut cpu, sync_cb, move sargs) {
+                match run_guest_call_ext(h, ext_v, mut cpu, sync_cb, move sargs) {
                     .Returned { .. } => {}
                     .Stopped(.ThreadExit { code }) => {
                         exit_code = code
@@ -3143,7 +3151,7 @@ priv fn run_worker_body(
             }
             if sync_ok && !is_process_exiting(h) {
                 let args = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
-                exit_code = match run_guest_call(h, mut cpu, start_va, move args) {
+                exit_code = match run_guest_call_ext(h, ext_v, mut cpu, start_va, move args) {
                     .Returned { rax } => (rax & 0xFFFF_FFFFu64).to_u32()
                     .Stopped(.ThreadExit { code }) => code
                     .Stopped(.Exit { code, reason }) => {
@@ -3198,7 +3206,7 @@ priv fn run_worker_body(
             }
             if !is_process_exiting(h) && cb != 0u64 {
                 let args = x86_exec.GuestArgs.regs(0u64, ctx, pwk, 0u64)
-                let _ = run_guest_call(h, mut cpu, cb, move args)
+                let _ = run_guest_call_ext(h, ext_v, mut cpu, cb, move args)
             }
         }
         .FenceWatcher => {}
@@ -3266,16 +3274,22 @@ priv fn finish_spawner_handle_mutex(move m: std.sync.Mutex<RunnerHandle>) {
 
 priv fn run_thread_spawner(
     move h: RunnerHandle,
+    move ext: ExtHandle,
     move crt_heap: win32_crt.CrtHeap,
     move w2_tx: std.sync.Sink<W2CallReq>,
+    move ext_tx: std.sync.Sink<ExtCallReq>,
     rx: std.sync.Channel<SpawnMsg>,
 ) needs { RunnerHostServices, std.tasks.Tasks } {
     let h_mu = std.sync.Mutex.new(move h)
     defer finish_spawner_handle_mutex(move h_mu)
+    let ext_mu = std.sync.Mutex.new(move ext)
+    defer close_ext_handle_mutex(move ext_mu)
     let ch_mu = std.sync.Mutex.new(move crt_heap)
     defer close_crt_heap_mutex(move ch_mu)
     let w2_mu = std.sync.Mutex.new(move w2_tx)
     defer close_w2_sink_mutex(move w2_mu)
+    let ext_tx_mu = std.sync.Mutex.new(move ext_tx)
+    defer close_ext_sink_mutex(move ext_tx_mu)
     let work_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
     defer close_and_drop_spawn_ch(move work_ch)
     scope {
@@ -3290,13 +3304,17 @@ priv fn run_thread_spawner(
             }
             let t = fork {
                 let wh = h_mu.with { inner => share_runner_handle(inner) }
+                let wext = ext_mu.with { inner => share_ext_handle(inner) }
                 let wch = ch_mu.with { inner => inner.share() }
                 let ww2 = w2_mu.with { inner => std.sync.Sink.share(inner) }
+                let wext_tx = ext_tx_mu.with { inner => std.sync.Sink.share(inner) }
                 if (try work_ch.recv()) is .Ok(wmsg) {
-                    run_worker_task(move wh, move wch, move ww2, wmsg)
+                    run_worker_task(move wh, move wext, move wch, move ww2, move wext_tx, wmsg)
                 } else {
+                    std.sync.Sink.release(move wext_tx)
                     std.sync.Sink.release(move ww2)
                     wch.destroy()
+                    close_ext_handle(move wext)
                     close_runner_handle(move wh)
                 }
             }

@@ -384,7 +384,27 @@ priv fn finalize_and_write_diag_reports(
     emit_json_stdout: bool,
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
     finalize_and_write_diag_reports_mode(
-        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false,
+        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false, 0u64, d3d12_pipeline.StageCacheStats.default(),
+    )
+}
+
+priv fn finalize_and_write_diag_reports_ext(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    report_json_path: Option<str>,
+    pe_path: str,
+    exit_code: u8,
+    stop_reason: str,
+    steps: u64,
+    host_calls: u64,
+    unresolved: [str],
+    mod_count: u64,
+    fast_leaf: [(str, u64)],
+    emit_json_stdout: bool,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
+    let (pso_mem_hits, st_stats) = snapshot_ext_diag_stats(ext, false)
+    finalize_and_write_diag_reports_mode(
+        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false, pso_mem_hits, st_stats,
     )
 }
 
@@ -415,6 +435,8 @@ priv fn finalize_and_write_diag_reports_mode(
     fast_leaf: [(str, u64)],
     emit_json_stdout: bool,
     nonblocking: bool,
+    pso_mem_hits: u64,
+    st_stats: d3d12_pipeline.StageCacheStats,
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
     let now = std.sys.Clock.now()
     let boot = std.sync.Shared.with(h.inner) { ri => ri.atomics.boot_ns }
@@ -435,20 +457,6 @@ priv fn finalize_and_write_diag_reports_mode(
         }
     } else {
         with_fence_waits(h) { mut q => q.pso_archive_hits }
-    }
-    let pso_mem_hits = std.sync.Shared.with(h.inner) { ri =>
-        if nonblocking {
-            std.sync.Shared.try_with_mutex(ri.ext.d3d12.mu) { mut inner => d3d12_pso_memory_hits(inner) } ?? 0u64
-        } else {
-            std.sync.Shared.with_mutex(ri.ext.d3d12.mu) { mut inner => d3d12_pso_memory_hits(inner) }
-        }
-    }
-    let st_stats = std.sync.Shared.with(h.inner) { ri =>
-        if nonblocking {
-            std.sync.Shared.try_with_mutex(ri.ext.stage_cache) { mut sc => sc.stats() } ?? d3d12_pipeline.StageCacheStats.default()
-        } else {
-            std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc => sc.stats() }
-        }
     }
     let tier1_initialized = st_stats.initialized || d3d12_pipeline.stage_cache_is_configured()
     let tier1_compiles = if st_stats.misses >= st_stats.disk_hits { st_stats.misses - st_stats.disk_hits } else { 0u64 }

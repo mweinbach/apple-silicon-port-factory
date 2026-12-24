@@ -1,0 +1,79 @@
+/// Synthetic PE export-address-table (EAT) publishing for all 13 Wave W3
+/// packages (`0x30..0x3C`), preserving existing concrete exports and fixed
+/// ordinals, emitting ordinal-only entries strictly with `name: .None`, and
+/// resolving `mf.dll` / `d3d11.dll` forwarders against `DllRegistry`.
+namespace port_runner
+
+priv fn append_w3_mapper_exports(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    reg: win32_abi_core.DllRegistry,
+    pa_range: Option<(u64, u64)>,
+) {
+    let s = BAND_STRIDE
+    let batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+
+    // 0x30 win32_gdiplus_core (26 named + fixed ordinals)
+    for i in 0u64..win32_gdiplus_core.EXPORT_COUNT {
+        let nm = win32_gdiplus_core.EXPORT_NAMES[i]
+        stage_code_entry(mut batch, win32_gdiplus_core.GDIPLUS_DLL, .Some(nm.clone()), win32_gdiplus_core.ordinal_for_id(i.to_u32()), win32_gdiplus_core.DISPATCH_BASE + i * s)
+    }
+    // 0x31 win32_gdiplus_b (117 named + fixed ordinals)
+    for i in 0u64..win32_gdiplus_b.EXPORT_COUNT {
+        let nm = win32_gdiplus_b.EXPORT_NAMES[i]
+        stage_code_entry(mut batch, win32_gdiplus_b.GDIPLUS_DLL, .Some(nm.clone()), win32_gdiplus_b.ordinal_for_id(i.to_u32()), win32_gdiplus_b.DISPATCH_BASE + i * s)
+    }
+    // 0x32 win32_gdiplus_c (287 named + fixed ordinals)
+    for i in 0u64..win32_gdiplus_c.EXPORT_COUNT {
+        let nm = win32_gdiplus_c.EXPORT_NAMES[i]
+        stage_code_entry(mut batch, win32_gdiplus_c.GDIPLUS_DLL, .Some(nm.clone()), win32_gdiplus_c.ordinal_for_id(i), win32_gdiplus_c.DISPATCH_BASE + i * s)
+    }
+    // 0x33 win32_mf_core (18 concrete + 11 forwards)
+    for i in 0u64..win32_mf_core.EXPORT_COUNT {
+        let nm = win32_mf_core.EXPORT_NAMES[i]
+        stage_code_entry(mut batch, win32_mf_core.MF_DLL, .Some(nm.clone()), .None, win32_mf_core.DISPATCH_BASE + i * s)
+    }
+    for i in 0u64..win32_mf_core.FORWARD_COUNT {
+        let sp = win32_mf_core.FORWARD_EXPORTS[i]
+        stage_forward_entry(mut batch, reg, pa_range, win32_mf_core.MF_DLL, .Some(sp.name.clone()), .None, sp.target_dll, .Name(sp.target_name.clone()))
+    }
+    // 0x34..0x36 win32_mf_{b,c,d}
+    for i in 0u64..win32_mf_b.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_mf_b.MF_DLL, .Some(win32_mf_b.EXPORT_NAMES[i].clone()), .None, win32_mf_b.DISPATCH_BASE + i * s)
+    }
+    for i in 0u64..win32_mf_c.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_mf_c.MF_DLL, .Some(win32_mf_c.EXPORT_NAMES[i].clone()), .None, win32_mf_c.DISPATCH_BASE + i * s)
+    }
+    for i in 0u64..win32_mf_d.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_mf_d.MF_DLL, .Some(win32_mf_d.EXPORT_NAMES[i].clone()), .None, win32_mf_d.DISPATCH_BASE + i * s)
+    }
+    // 0x37..0x38 win32_mfplat_{core,b}
+    for i in 0u64..win32_mfplat_core.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_mfplat_core.MFPLAT_DLL, .Some(win32_mfplat_core.EXPORT_NAMES[i].clone()), .None, win32_mfplat_core.DISPATCH_BASE + i * s)
+    }
+    for i in 0u64..win32_mfplat_b.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_mfplat_b.MFPLAT_DLL, .Some(win32_mfplat_b.EXPORT_NAMES[i].clone()), .None, win32_mfplat_b.DISPATCH_BASE + i * s)
+    }
+    // 0x39 win32_mfreadwrite_ext
+    for i in 0u64..win32_mfreadwrite_ext.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_mfreadwrite_ext.MFREADWRITE_DLL, .Some(win32_mfreadwrite_ext.EXPORT_NAMES[i].clone()), .None, win32_mfreadwrite_ext.DISPATCH_BASE + i * s)
+    }
+    // 0x3A win32_wic_ext
+    for i in 0u64..win32_wic_ext.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_wic_ext.DLL_WINDOWSCODECS, .Some(win32_wic_ext.EXPORT_NAMES[i].clone()), .None, win32_wic_ext.DISPATCH_BASE + i * s)
+    }
+    // 0x3B win32_d2d1_ext
+    for i in 0u64..win32_d2d1_ext.EXPORT_COUNT {
+        stage_code_entry(mut batch, win32_d2d1_ext.D2D1_DLL, .Some(win32_d2d1_ext.EXPORT_NAMES[i].clone()), .None, win32_d2d1_ext.DISPATCH_BASE + i * s)
+    }
+    // 0x3C win32_d3dx_d3dkmt_ext (42 concrete across 32 DLLs + 35 d3d11.dll forwards)
+    for i in 0u64..win32_d3dx_d3dkmt_ext.EXPORT_COUNT {
+        let e = win32_d3dx_d3dkmt_ext.EXPORT_ENTRIES[i]
+        stage_code_entry(mut batch, e.0, .Some(e.1.clone()), .None, win32_d3dx_d3dkmt_ext.DISPATCH_BASE + i * s)
+    }
+    for i in 0u64..win32_d3dx_d3dkmt_ext.FORWARD_COUNT {
+        let f = win32_d3dx_d3dkmt_ext.D3D11_FORWARD_EXPORTS[i]
+        stage_forward_entry(mut batch, reg, pa_range, "d3d11.dll", .Some(f.0.clone()), .None, f.1, .Name(f.2.clone()))
+    }
+
+    merge_dll_batch_dedup_ords(mut lists, mut batch)
+}

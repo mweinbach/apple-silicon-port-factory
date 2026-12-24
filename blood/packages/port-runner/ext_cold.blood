@@ -1,0 +1,551 @@
+/// Cold extended and GPU runtime states decoupled from `RunnerInner`.
+///
+/// Keeping these 31 `LazyCell` / `Mutex` / `Shared` states (and their 3 VFS
+/// generation atomics) inside `ExtHandle` instead of `RunnerInner.ext` removes
+/// ~900+ transitive nominal types from `RunnerInner`'s link-plan closure across
+/// the thousands of units that accept `RunnerHandle` or specialize Win32 CRT /
+/// MSVCP host layers.
+///
+/// Main and worker threads receive `ExtHandle` directly so `D3D12` / `DXGI` /
+/// `Vulkan` dispatch and unlocked parallel PSO compilation incur zero channel
+/// hops or actor serialization. Rare nested guest callbacks (`run_guest_call`)
+/// and the `LocalFree` DPAPI fallback (`try_free_crypt_extra_local`) do not
+/// carry `ExtHandle` and forward through the opaque `ExtDispatch` service to
+/// `run_ext_server` (none of the moved packages invoke guest callbacks, so
+/// nested routing cannot deadlock).
+namespace port_runner
+
+priv struct ExtColdStates {
+    msi: LazyCell<win32_msi.MsiState>
+    bcrypt: LazyCell<win32_bcrypt.BcryptState>
+    crypt32: LazyCell<win32_crypt32.Crypt32State>
+    crypt_extra: LazyCell<win32_crypt_extra.CryptExtraState>
+    cabinet: LazyCell<win32_cabinet.CabinetState>
+    net: LazyCell<win32_net.NetState>
+    wldap32: LazyCell<win32_wldap32.WldapState>
+    steam: LazyCell<win32_steam.SteamState>
+    eos: LazyCell<win32_eos.EosState>
+    dbghelp: LazyCell<win32_dbghelp_imm.DbgImmState>
+    setupapi: LazyCell<win32_setupapi.SetupApiState>
+    system_misc: LazyCell<win32_system_misc.SystemMiscState>
+    d2d: LazyCell<win32_d2d.D2dState>
+    mf: LazyCell<win32_mf.MfState>
+    d3dcompiler: LazyCell<win32_d3dcompiler.D3DCompilerState>
+    bink2: LazyCell<win32_bink2.Bink2State>
+    d3dx: LazyCell<win32_d3dx.D3dxState>
+    gpu_vendor: LazyCell<win32_gpu_vendor.GpuVendorState>
+    gdiplus: LazyCell<win32_gdiplus.GdiplusState>
+    media_extra: LazyCell<win32_media_extra.MediaExtraState>
+    input: LazyCell<win32_input.InputState>
+    dsound: LazyCell<win32_dsound.DSoundAlState>
+    dxgi: LazyCell<win32_dxgi.DxgiState>
+    d3d12: LazyCell<win32_d3d12_com.D3d12ComState>
+    d3d11: LazyCell<win32_d3d11.D3d11State>
+    d3d10: LazyCell<win32_d3d10.D3d10State>
+    vulkan: LazyCell<win32_vulkan.VulkanBridgeState>
+    d3d9: LazyCell<win32_d3d9.D3d9State>
+    opengl32: LazyCell<win32_opengl32.OpenGl32State>
+    upscalers: std.sync.Mutex<UpscalerTable>
+    stage_cache: std.sync.Shared<std.sync.Mutex<d3d12_pipeline.StageCache>>
+    d3dx_vfs_gen: std.sync.Atomic<u64>
+    gpu_vendor_vfs_gen: std.sync.Atomic<u64>
+    d3dcompiler_vfs_gen: std.sync.Atomic<u64>
+}
+
+priv linear struct ExtHandle {
+    inner: std.sync.Shared<ExtColdStates>
+}
+
+priv fn new_ext_cold_states() -> ExtColdStates needs { port_guest_mem.GuestMemSys } {
+    ExtColdStates {
+        msi: new_lazy_cell(.Uninit)
+        bcrypt: new_lazy_cell(.Uninit)
+        crypt32: new_lazy_cell(.Uninit)
+        crypt_extra: new_lazy_cell(.Uninit)
+        cabinet: new_lazy_cell(.Uninit)
+        net: new_lazy_cell(.Uninit)
+        wldap32: new_lazy_cell(.Uninit)
+        steam: new_lazy_cell(.Uninit)
+        eos: new_lazy_cell(.Uninit)
+        dbghelp: new_lazy_cell(.Uninit)
+        setupapi: new_lazy_cell(.Uninit)
+        system_misc: new_lazy_cell(.Uninit)
+        d2d: new_lazy_cell(.Uninit)
+        mf: new_lazy_cell(.Uninit)
+        d3dcompiler: new_lazy_cell(.Uninit)
+        bink2: new_lazy_cell(.Uninit)
+        d3dx: new_lazy_cell(.Uninit)
+        gpu_vendor: new_lazy_cell(.Uninit)
+        gdiplus: new_lazy_cell(.Uninit)
+        media_extra: new_lazy_cell(.Uninit)
+        input: new_lazy_cell(.Uninit)
+        dsound: new_lazy_cell(.Uninit)
+        dxgi: new_lazy_cell(.Uninit)
+        d3d12: new_lazy_cell(.Uninit)
+        d3d11: new_lazy_cell(.Uninit)
+        d3d10: new_lazy_cell(.Uninit)
+        vulkan: new_lazy_cell(.Uninit)
+        d3d9: new_lazy_cell(.Uninit)
+        opengl32: new_lazy_cell(.Uninit)
+        upscalers: std.sync.Mutex.new(new_upscaler_table())
+        stage_cache: std.sync.Shared.new_mutex(d3d12_pipeline.StageCache.new())
+        d3dx_vfs_gen: std.sync.Atomic.new(0u64)
+        gpu_vendor_vfs_gen: std.sync.Atomic.new(0u64)
+        d3dcompiler_vfs_gen: std.sync.Atomic.new(0u64)
+    }
+}
+
+priv fn close_ext_cold_states(move c: ExtColdStates) {
+    let ExtColdStates {
+        msi, bcrypt, crypt32, crypt_extra, cabinet, net, wldap32, steam, eos,
+        dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2, d3dx,
+        gpu_vendor, gdiplus, media_extra, input, dsound, dxgi, d3d12, d3d11,
+        d3d10, vulkan, d3d9, opengl32, upscalers, stage_cache,
+        d3dx_vfs_gen: _, gpu_vendor_vfs_gen: _, d3dcompiler_vfs_gen: _,
+    } = c
+    std.sync.Shared.release_mutex(move stage_cache)
+    let _ = std.sync.Mutex.into_inner(move upscalers)
+    close_lazy_cell(move opengl32)
+    close_lazy_cell(move d3d9)
+    close_lazy_cell(move vulkan)
+    close_lazy_cell(move d3d10)
+    close_lazy_cell(move d3d11)
+    close_lazy_cell(move d3d12)
+    close_lazy_cell(move dxgi)
+    close_lazy_cell(move dsound)
+    close_lazy_cell(move input)
+    close_lazy_cell(move media_extra)
+    close_lazy_cell(move gdiplus)
+    close_lazy_cell(move gpu_vendor)
+    close_lazy_cell(move d3dx)
+    close_lazy_cell(move bink2)
+    close_lazy_cell(move d3dcompiler)
+    close_lazy_cell(move mf)
+    close_lazy_cell(move d2d)
+    close_lazy_cell(move system_misc)
+    close_lazy_cell(move setupapi)
+    close_lazy_cell(move dbghelp)
+    close_lazy_cell(move eos)
+    close_lazy_cell(move steam)
+    close_lazy_cell(move wldap32)
+    close_lazy_cell(move net)
+    close_lazy_cell(move cabinet)
+    close_lazy_cell(move crypt_extra)
+    close_lazy_cell(move crypt32)
+    close_lazy_cell(move bcrypt)
+    close_lazy_cell(move msi)
+}
+
+priv fn new_ext_handle() -> ExtHandle needs { port_guest_mem.GuestMemSys } {
+    ExtHandle { inner: std.sync.Shared.new(new_ext_cold_states()) }
+}
+
+priv fn share_ext_handle(e: ExtHandle) -> ExtHandle {
+    ExtHandle { inner: std.sync.Shared.share(e.inner) }
+}
+
+priv fn close_ext_handle(move e: ExtHandle) {
+    let ExtHandle { inner } = e
+    std.sync.Shared.release_with(move inner) { move c => close_ext_cold_states(move c) }
+}
+
+priv fn close_ext_handle_mutex(move m: std.sync.Mutex<ExtHandle>) {
+    let e = std.sync.Mutex.into_inner(move m)
+    close_ext_handle(move e)
+}
+
+priv fn close_ext_handle_vec(move v: Vec<ExtHandle>) {
+    v.drain_with { move e => close_ext_handle(move e) }
+}
+
+priv fn single_ext_handle_vec(e: ExtHandle) -> Vec<ExtHandle> {
+    let v: Vec<ExtHandle> = Vec.new_linear()
+    v.push_linear(share_ext_handle(e))
+    move v
+}
+
+priv fn put_ext_lazy_with<T: std.Portable + std.Storable>(
+    ext: ExtHandle,
+    move val: T,
+    apply: |ExtColdStates, view std.sync.Mutex<LazySlot<T>>| -> () from { apply },
+) {
+    let staged = std.sync.Mutex.new(LazySlot<T>.Ready(move val))
+    std.sync.Shared.with(ext.inner) { ex => apply(ex, staged) }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn with_upscalers_ext<R: ?Discard>(ext: ExtHandle, f: |mut UpscalerTable| -> R from { f }) -> R {
+    std.sync.Shared.with(ext.inner) { ex => ex.upscalers.with(f) }
+}
+
+priv fn snapshot_ext_diag_stats(
+    ext: ExtHandle,
+    nonblocking: bool,
+) -> (u64, d3d12_pipeline.StageCacheStats) {
+    let pso_mem_hits = std.sync.Shared.with(ext.inner) { ex =>
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ex.d3d12.mu) { mut inner => d3d12_pso_memory_hits(inner) } ?? 0u64
+        } else {
+            std.sync.Shared.with_mutex(ex.d3d12.mu) { mut inner => d3d12_pso_memory_hits(inner) }
+        }
+    }
+    let st_stats = std.sync.Shared.with(ext.inner) { ex =>
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ex.stage_cache) { mut sc => sc.stats() } ?? d3d12_pipeline.StageCacheStats.default()
+        } else {
+            std.sync.Shared.with_mutex(ex.stage_cache) { mut sc => sc.stats() }
+        }
+    }
+    (pso_mem_hits, st_stats)
+}
+
+priv fn destroy_ext_cold_states(
+    ext: ExtHandle,
+    is_timeout: bool,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_metal4.Metal4Ffi,
+    win32_bcrypt.BcryptAppleFfi,
+    win32_crypt32.Crypt32AppleFfi,
+    win32_steam.SteamBridgeSys,
+    bink2_vt.VideoToolbox,
+    std.sys.Fs,
+} {
+    std.sync.Shared.with(ext.inner) { e => destroy_ext_cold_inner(e, is_timeout) }
+}
+
+priv fn destroy_ext_cold_inner(
+    e: ExtColdStates,
+    is_timeout: bool,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_metal4.Metal4Ffi,
+    win32_bcrypt.BcryptAppleFfi,
+    win32_crypt32.Crypt32AppleFfi,
+    win32_steam.SteamBridgeSys,
+    bink2_vt.VideoToolbox,
+    std.sys.Fs,
+} {
+    if take_lazy_opt(e.opengl32) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.d3d9) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.vulkan) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.d3d10) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.d3d11) is .Some(st) { st.destroy() }
+        let has_upscalers = e.upscalers.with { mut u => u.scalers.len() > 0u64 }
+        let dxgi_opt = take_lazy_opt(e.dxgi)
+        let d3d12_opt = take_lazy_opt(e.d3d12)
+        match move dxgi_opt {
+            .Some(dxgi_st) => match move d3d12_opt {
+                .Some(d3d12_st) => {
+                    if std.mem.replace(mut d3d12_st.backend, .None) is .Some(be) {
+                        if has_upscalers {
+                            e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
+                            has_upscalers = false
+                        }
+                        dxgi_st.destroy_with_device(mut be.dev)
+                        d3d12_st.backend = .Some(move be)
+                    } else {
+                        dxgi_st.destroy()
+                    }
+                    d3d12_st.destroy()
+                }
+                .None => dxgi_st.destroy()
+            }
+            .None => if move d3d12_opt is .Some(d3d12_st) {
+                if has_upscalers {
+                    if std.mem.replace(mut d3d12_st.backend, .None) is .Some(be) {
+                        e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
+                        has_upscalers = false
+                        d3d12_st.backend = .Some(move be)
+                    }
+                }
+                d3d12_st.destroy()
+            }
+        }
+        if has_upscalers {
+            if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+                e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut dev) }
+                dev.destroy()
+            }
+        }
+        if is_timeout {
+            shutdown_pso_cache_nonblocking()
+        } else {
+            let _ = (try d3d12_pipeline.flush_pso_archive()).is_ok()
+            shutdown_pso_cache_compact()
+        }
+        std.sync.Shared.with_mutex(e.stage_cache) { mut sc => sc.close() }
+        if take_lazy_opt(e.dsound) is .Some(st) { st.destroy() }
+        let _ = take_lazy_opt(e.input)
+        if take_lazy_opt(e.media_extra) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.gdiplus) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.gpu_vendor) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.d3dx) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.bink2) is .Some(st) { destroy_bink2_with_hooks(mut st) }
+        if take_lazy_opt(e.d3dcompiler) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.mf) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.d2d) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.system_misc) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.setupapi) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.dbghelp) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.eos) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.steam) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.wldap32) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.net) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.cabinet) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.crypt_extra) is .Some(st) { st.destroy_with_tls() }
+        if take_lazy_opt(e.crypt32) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.bcrypt) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.msi) is .Some(st) { st.destroy() }
+}
+
+priv enum ExtColdOutcome {
+    Continue(u64)
+    ContinueXmm { rax: u64, xmm0: u64 }
+    Freed(bool)
+    Stop(PendingStop)
+}
+
+priv struct ExtCallReply {
+    outcome: ExtColdOutcome
+    last_err: u32
+}
+
+priv linear struct ExtCallReq {
+    is_free_crypt: bool
+    target: DispatchTarget
+    rcx: u64
+    rdx: u64
+    r8: u64
+    r9: u64
+    rsp: u64
+    x0: u64
+    x1: u64
+    x2: u64
+    x3: u64
+    caller_rip: u64
+    teb: u64
+    cur_cpu: u64
+    call_ctx: u64
+    last_err: u32
+    reply: std.sync.Sink<ExtCallReply>
+}
+
+priv fn drop_ext_call_req(move r: ExtCallReq) {
+    let ExtCallReq {
+        is_free_crypt: _, target: _, rcx: _, rdx: _, r8: _, r9: _, rsp: _,
+        x0: _, x1: _, x2: _, x3: _, caller_rip: _,
+        teb: _, cur_cpu: _, call_ctx: _, last_err: _, reply,
+    } = r
+    std.sync.Sink.close(reply)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn close_and_drop_ext_ch(move ch: std.sync.Channel<ExtCallReq>) {
+    std.sync.Channel.close_drain(move ch) { move r => drop_ext_call_req(move r) }
+}
+
+priv fn close_ext_sink_mutex(move m: std.sync.Mutex<std.sync.Sink<ExtCallReq>>) {
+    let s = std.sync.Mutex.into_inner(move m)
+    std.sync.Sink.release(move s)
+}
+
+priv fn release_ext_sink(move s: std.sync.Sink<ExtCallReq>) {
+    std.sync.Sink.release(move s)
+}
+
+priv service ExtDispatch default ExtDispatch.Empty {
+    fn call_ext_cold(
+        target: DispatchTarget,
+        rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+        x0: u64, x1: u64, x2: u64, x3: u64,
+        caller_rip: u64,
+    ) -> ExtColdOutcome
+
+    fn free_crypt_extra(va: u64) -> bool
+}
+
+priv layer ExtDispatch.Empty: ExtDispatch {
+    fn call_ext_cold(
+        _target: DispatchTarget,
+        _rcx: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64,
+        _x0: u64, _x1: u64, _x2: u64, _x3: u64,
+        _caller_rip: u64,
+    ) -> ExtColdOutcome {
+        .Stop(.Fault { exit_code: EXIT_FAULT, reason: "ext-dispatch-uninitialized" })
+    }
+
+    fn free_crypt_extra(_va: u64) -> bool { false }
+}
+
+priv fn ext_dispatch_send_recv(
+    tx: std.sync.Sink<ExtCallReq>,
+    is_free_crypt: bool,
+    target: DispatchTarget,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    caller_rip: u64,
+) -> ExtColdOutcome needs { port_guest_mem.GuestMemSys } {
+    let rch: std.sync.Channel<ExtCallReply> = std.sync.Channel.new(1u64)
+    let rtx = rch.sink()
+    let req = ExtCallReq {
+        is_free_crypt, target, rcx, rdx, r8, r9, rsp,
+        x0, x1, x2, x3, caller_rip,
+        teb: win32_rt_base.tls_get_teb()
+        cur_cpu: win32_rt_base.tls_get_cur_cpu()
+        call_ctx: win32_rt_base.tls_get_call_ctx()
+        last_err: win32_rt_base.tls_get_last_error()
+        reply: move rtx
+    }
+    match tx.send(move req) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_ext_call_req(move item)
+            std.sync.Channel.close(rch)
+            std.sync.Channel.release(move rch)
+            return if is_free_crypt {
+                .Freed(false)
+            } else {
+                .Stop(.Fault { exit_code: EXIT_FAULT, reason: "ext-dispatch-closed" })
+            }
+        }
+    }
+    let res: ExtColdOutcome = match (try rch.recv()) {
+        .Ok(rep) => {
+            win32_rt_base.tls_set_last_error(rep.last_err)
+            move rep.outcome
+        }
+        .Err(_) => if is_free_crypt {
+            .Freed(false)
+        } else {
+            .Stop(.Fault { exit_code: EXIT_FAULT, reason: "ext-dispatch-closed" })
+        }
+    }
+    std.sync.Channel.close(rch)
+    std.sync.Channel.release(move rch)
+    move res
+}
+
+priv layer ExtDispatchLive(
+    move tx: std.sync.Sink<ExtCallReq>,
+): ExtDispatch needs { port_guest_mem.GuestMemSys } {
+    defer release_ext_sink(move tx)
+
+    fn call_ext_cold(
+        target: DispatchTarget,
+        rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+        x0: u64, x1: u64, x2: u64, x3: u64,
+        caller_rip: u64,
+    ) -> ExtColdOutcome {
+        ext_dispatch_send_recv(tx, false, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, caller_rip)
+    }
+
+    fn free_crypt_extra(va: u64) -> bool {
+        if va == 0u64 { return false }
+        match ext_dispatch_send_recv(tx, true, .TrapHandler, va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Freed(ok) => ok
+            _ => false
+        }
+    }
+}
+
+priv fn run_ext_server(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+    move crt_heap: win32_crt.CrtHeap,
+    move w2_tx: std.sync.Sink<W2CallReq>,
+    rx: std.sync.Channel<ExtCallReq>,
+) needs { RunnerHostServices } {
+    defer close_runner_handle(move h)
+    defer close_ext_handle(move ext)
+    defer crt_heap.destroy()
+    defer std.sync.Sink.release(move w2_tx)
+    let (main_teb, main_sl, main_sb) = with_meta(h) { mut m => (m.teb_va, m.stack_limit, m.stack_base) }
+    provide {
+        RunnerRuntimeClock,
+        RunnerStdioSink,
+        RunnerExternalHandleHook(share_runner_handle(h)),
+        RunnerModuleInfoHooks(share_runner_handle(h)),
+        win32_crt.CrtAllocator.SharedHeap(crt_heap.share()),
+        RunnerCrtStdio,
+        RunnerEventSignaler(share_runner_handle(h)),
+        RunnerComRegistry(share_runner_handle(h)),
+        RunnerChainHooks(share_runner_handle(h)),
+        x86_exec.JitRunner.Disabled,
+        RunnerJitObsNone,
+        RunnerThreadLocalLive(new_thread_local_state(main_teb, main_sl, main_sb, true, next_call_count_shard(h))),
+        W2DispatchLive(std.sync.Sink.share(w2_tx)),
+        ExtDispatch.Empty,
+    } {
+        loop {
+            let req = match (try rx.recv()) {
+                .Ok(r) => move r
+                .Err(_) => break
+            }
+            let ExtCallReq {
+                is_free_crypt, target, rcx, rdx, r8, r9, rsp,
+                x0, x1, x2, x3, caller_rip,
+                teb, cur_cpu, call_ctx, last_err, reply,
+            } = req
+            let prev_teb = win32_rt_base.tls_get_teb()
+            let prev_cpu = win32_rt_base.tls_get_cur_cpu()
+            let prev_ctx = win32_rt_base.tls_get_call_ctx()
+            let prev_err = win32_rt_base.tls_get_last_error()
+            win32_rt_base.tls_set_teb(teb)
+            win32_rt_base.tls_set_cur_cpu(cur_cpu)
+            win32_rt_base.tls_set_call_ctx(call_ctx)
+            win32_rt_base.tls_set_last_error(last_err)
+            let out: ExtColdOutcome = if is_free_crypt {
+                .Freed(try_free_crypt_extra_local(ext, rcx))
+            } else {
+                let cpu = x86_cpu.Cpu.new()
+                cpu.gpr[x86_cpu.GPR_RSP] = rsp
+                cpu.rip = caller_rip
+                // Sentinel in `xmm0.hi` detects scalar XMM0 returns (`xmm_set(0, lo, 0)`).
+                cpu.xmm_set(0u8, x0, 1u64)
+                match dispatch_ext_cold_direct(h, ext, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu) {
+                    .Continue { rax } => {
+                        let xout = cpu.xmm_get(0u8)
+                        if xout.1 == 0u64 {
+                            .ContinueXmm { rax, xmm0: xout.0 }
+                        } else {
+                            .Continue(rax)
+                        }
+                    }
+                    .ContinueCpu => .Stop(.Fault { exit_code: EXIT_FAULT, reason: "unexpected ContinueCpu in ext cold dispatch" })
+                    .Stop(ps) => .Stop(move ps)
+                }
+            }
+            let new_err = win32_rt_base.tls_get_last_error()
+            win32_rt_base.tls_set_teb(prev_teb)
+            win32_rt_base.tls_set_cur_cpu(prev_cpu)
+            win32_rt_base.tls_set_call_ctx(prev_ctx)
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = reply.send(ExtCallReply { outcome: move out, last_err: new_err })
+            std.sync.Sink.close(reply)
+            std.sync.Sink.release(move reply)
+        }
+    }
+}
+
+priv fn dispatch_ext_cold_maybe(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    target: DispatchTarget,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if !ext_v.is_empty() {
+        return dispatch_ext_cold_direct(h, ext_v[0], target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+    }
+    match ExtDispatch.call_ext_cold(target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, cpu.rip) {
+        .Continue(rax) => .Continue { rax }
+        .ContinueXmm { rax, xmm0 } => {
+            cpu.xmm_set(0u8, xmm0, 0u64)
+            .Continue { rax }
+        }
+        .Freed(_) => .Continue { rax: 0u64 }
+        .Stop(ps) => .Stop(move ps)
+    }
+}

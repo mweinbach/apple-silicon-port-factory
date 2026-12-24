@@ -1,59 +1,42 @@
 /// Per-package Win64/XMM dispatchers for slots `0x19..0x2A`, `0x70`, and `0x71`
-/// (20 packages) plus the top-level `dispatch_w2_target` entry point.
+/// (20 packages) plus the single-threaded actor loop `run_w2_server` and
+/// top-level `dispatch_w2_target` entry point.
 namespace port_runner
 
 priv const W2_STATUS_STACK_OVERFLOW: u32 = 0xC000_00FDu32
 
 priv fn dispatch_w2_shell32_core(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_shell32_core.Shell32CoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.shell32_core) }) {
-        .Ready(s) => move s
-        .Init => win32_shell32_core.Shell32CoreState.new()
-        .Busy => return .Busy("win32-shell32-core")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_shell32_core.Shell32CoreState.new()) }
     let args = win32_shell32_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_shell32_core.dispatch_va(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.shell32_core, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_shell32_core.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_shell32_b(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_shell32_b.Shell32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.shell32_b) }) {
-        .Ready(s) => move s
-        .Init => win32_shell32_b.Shell32BState.new()
-        .Busy => return .Busy("win32-shell32-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_shell32_b.Shell32BState.new()) }
     let args = win32_shell32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_shell32_b.dispatch_va(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.shell32_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_shell32_b.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_shell32_c(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_shell32_c.Shell32CState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.shell32_c) }) {
-        .Ready(s) => move s
-        .Init => win32_shell32_c.Shell32CState.new()
-        .Busy => return .Busy("win32-shell32-c")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_shell32_c.Shell32CState.new()) }
     let args = win32_shell32_c.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_shell32_c.dispatch_va(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.shell32_c, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_shell32_c.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_ntdll_core(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_ntdll_core.NtdllCoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     rax_in: u64, stack_limit: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
     // `__chkstk` passes probe size in `RAX` (not `RCX`) and preserves `RAX`.
     let chkstk_va = win32_ntdll_core.DISPATCH_BASE + win32_ntdll_core.EXP_CHKSTK.to_u64() * BAND_STRIDE
     if va == chkstk_va {
@@ -69,36 +52,23 @@ priv fn dispatch_w2_ntdll_core(
         }
         return .Continue(kept)
     }
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.ntdll_core) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_ntdll_core.NtdllCoreState.new() else {
-                std.sync.Shared.with(g) { grp => release_lazy_uninit(grp.ntdll_core) }
-                return .InitFail("win32-ntdll-core")
-            }
-            move s
+    if s.is_empty() {
+        let .Ok(st) = try win32_ntdll_core.NtdllCoreState.new() else {
+            return .InitFail("win32-ntdll-core")
         }
-        .Busy => return .Busy("win32-ntdll-core")
+        s.push(move st)
     }
     let args = win32_ntdll_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_ntdll_core.dispatch_token(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.ntdll_core, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_ntdll_core.dispatch_token(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_ntdll_b(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_ntdll_b.NtdllBState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.ntdll_b) }) {
-        .Ready(s) => move s
-        .Init => win32_ntdll_b.NtdllBState.new()
-        .Busy => return .Busy("win32-ntdll-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_ntdll_b.NtdllBState.new()) }
     let args = win32_ntdll_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_ntdll_b.dispatch_va_outcome(mut st, win32_ntdll_b.DISPATCH_BASE, win32_ntdll_b.DISPATCH_STRIDE, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.ntdll_b, sg_h) }
-    match res {
+    match win32_ntdll_b.dispatch_va_outcome(mut s[0], win32_ntdll_b.DISPATCH_BASE, win32_ntdll_b.DISPATCH_STRIDE, va, args) {
         .Some(.Return(rax)) => .Continue(rax)
         .Some(.RaiseException { code, flags }) => .Raise { code: code, flags: flags, nargs: 0u32, a0: 0u64, a1: 0u64 }
         .Some(.ExitProcess(code)) => .ExitProcess { code: code, label: "RtlExitUserProcess" }
@@ -108,36 +78,25 @@ priv fn dispatch_w2_ntdll_b(
 }
 
 priv fn dispatch_w2_ntdll_c(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_ntdll_c.NtdllCState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.ntdll_c) }) {
-        .Ready(s) => move s
-        .Init => win32_ntdll_c.NtdllCState.new()
-        .Busy => return .Busy("win32-ntdll-c")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_ntdll_c.NtdllCState.new()) }
     let args = win32_ntdll_c.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_ntdll_c.dispatch_token(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.ntdll_c, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_ntdll_c.dispatch_token(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_ntdll_d(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_ntdll_d.NtdllDState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     x0: u64, x1: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.ntdll_d) }) {
-        .Ready(s) => move s
-        .Init => win32_ntdll_d.NtdllDState.new()
-        .Busy => return .Busy("win32-ntdll-d")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_ntdll_d.NtdllDState.new()) }
     let args = win32_ntdll_d.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_ntdll_d.Win64XmmArgs { xmm0: x0, xmm1: x1 }
     let res = provide { win32_ntdll_d.NtdllDHost.Unavailable } {
-        win32_ntdll_d.dispatch_va_xmm_with_host(mut st, va, args, xmm)
+        win32_ntdll_d.dispatch_va_xmm_with_host(mut s[0], va, args, xmm)
     }
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.ntdll_d, sg_h) }
     match res {
         .Some(r) => if r.returns_xmm0 { .ContinueXmm { rax: r.rax, xmm0: r.xmm0 } } else { .Continue(r.rax) }
         .None => .NotFound
@@ -145,64 +104,41 @@ priv fn dispatch_w2_ntdll_d(
 }
 
 priv fn dispatch_w2_kernel32_core(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_kernel32_core.Kernel32CoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.kernel32_core) }) {
-        .Ready(s) => move s
-        .Init => win32_kernel32_core.Kernel32CoreState.new()
-        .Busy => return .Busy("win32-kernel32-core")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_kernel32_core.Kernel32CoreState.new()) }
     let args = win32_kernel32_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_kernel32_core.dispatch_va(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.kernel32_core, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_kernel32_core.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_kernel32_b(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_kernel32_b.Kernel32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.kernel32_b) }) {
-        .Ready(s) => move s
-        .Init => win32_kernel32_b.Kernel32BState.new()
-        .Busy => return .Busy("win32-kernel32-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_kernel32_b.Kernel32BState.new()) }
     let args = win32_kernel32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_kernel32_b.dispatch_va(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.kernel32_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_kernel32_b.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_kernel32_c(
-    g: std.sync.Shared<W2Group2>, va: u64,
+    mut s: Vec<win32_kernel32_c.Kernel32CState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.kernel32_c) }) {
-        .Ready(s) => move s
-        .Init => win32_kernel32_c.Kernel32CState.new()
-        .Busy => return .Busy("win32-kernel32-c")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_kernel32_c.Kernel32CState.new()) }
     let args = win32_kernel32_c.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_kernel32_c.dispatch_va(mut st, va, args)
-    put_w2_g2_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.kernel32_c, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_kernel32_c.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_kernel32_d(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_kernel32_d.Kernel32DState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.kernel32_d) }) {
-        .Ready(s) => move s
-        .Init => win32_kernel32_d.Kernel32DState.new()
-        .Busy => return .Busy("win32-kernel32-d")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_kernel32_d.Kernel32DState.new()) }
     let args = win32_kernel32_d.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let res = provide { win32_kernel32_d.Kernel32DHost.Unavailable } {
-        win32_kernel32_d.dispatch_va_outcome_with_host(mut st, win32_kernel32_d.DISPATCH_BASE, win32_kernel32_d.DISPATCH_STRIDE, va, args)
+        win32_kernel32_d.dispatch_va_outcome_with_host(mut s[0], win32_kernel32_d.DISPATCH_BASE, win32_kernel32_d.DISPATCH_STRIDE, va, args)
     }
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.kernel32_d, sg_h) }
     match res {
         .Some(.Return64(rax)) => .Continue(rax)
         .Some(.Exit(.ExitProcess(code))) => .ExitProcess { code: code, label: "ExitProcess" }
@@ -213,108 +149,66 @@ priv fn dispatch_w2_kernel32_d(
 }
 
 priv fn dispatch_w2_kernel32_e(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_kernel32_e.Kernel32EState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.kernel32_e) }) {
-        .Ready(s) => move s
-        .Init => win32_kernel32_e.Kernel32EState.new()
-        .Busy => return .Busy("win32-kernel32-e")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_kernel32_e.Kernel32EState.new()) }
     let args = win32_kernel32_e.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_kernel32_e.dispatch_va(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.kernel32_e, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_kernel32_e.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_kernel32_f(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_kernel32_f.Kernel32FState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.kernel32_f) }) {
-        .Ready(s) => move s
-        .Init => win32_kernel32_f.Kernel32FState.new()
-        .Busy => return .Busy("win32-kernel32-f")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_kernel32_f.Kernel32FState.new()) }
     let args = win32_kernel32_f.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_kernel32_f.dispatch_va(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.kernel32_f, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_kernel32_f.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_user32_core(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_user32_core.User32CoreState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.user32_core) }) {
-        .Ready(s) => move s
-        .Init => win32_user32_core.User32CoreState.new()
-        .Busy => return .Busy("win32-user32-core")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_user32_core.User32CoreState.new()) }
     let args = win32_user32_core.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_user32_core.dispatch_va(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.user32_core, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_user32_core.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_user32_b(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_user32_b.User32BState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.user32_b) }) {
-        .Ready(s) => move s
-        .Init => win32_user32_b.User32BState.new()
-        .Busy => return .Busy("win32-user32-b")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_user32_b.User32BState.new()) }
     let args = win32_user32_b.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_user32_b.dispatch_va(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.user32_b, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_user32_b.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_user32_c(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_user32_c.User32CState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.user32_c) }) {
-        .Ready(s) => move s
-        .Init => win32_user32_c.User32CState.new()
-        .Busy => return .Busy("win32-user32-c")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_user32_c.User32CState.new()) }
     let args = win32_user32_c.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_user32_c.dispatch_va(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.user32_c, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_user32_c.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_user32_d(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_user32_d.User32DState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.user32_d) }) {
-        .Ready(s) => move s
-        .Init => win32_user32_d.User32DState.new()
-        .Busy => return .Busy("win32-user32-d")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_user32_d.User32DState.new()) }
     let args = win32_user32_d.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_user32_d.dispatch_va(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.user32_d, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_user32_d.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_user32_e(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_user32_e.User32EState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.user32_e) }) {
-        .Ready(s) => move s
-        .Init => win32_user32_e.User32EState.new()
-        .Busy => return .Busy("win32-user32-e")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_user32_e.User32EState.new()) }
     let args = win32_user32_e.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_user32_e.dispatch_va(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.user32_e, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_user32_e.dispatch_va(mut s[0], va, args))
 }
 
 priv fn dispatch_w2_crt_residual(
@@ -376,59 +270,56 @@ priv fn dispatch_w2_crt_residual(
 }
 
 priv fn dispatch_w2_vulkan_compute(
-    g: std.sync.Shared<W2Group3>, va: u64,
+    mut s: Vec<win32_vulkan_compute_ext.VulkanComputeExtState>, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
-    let st = match std.sync.Shared.with(g, { grp => take_lazy(grp.vulkan_compute) }) {
-        .Ready(s) => move s
-        .Init => win32_vulkan_compute_ext.VulkanComputeExtState.new()
-        .Busy => return .Busy("win32-vulkan-compute-ext")
-    }
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_vulkan_compute_ext.VulkanComputeExtState.new()) }
     let args = win32_vulkan_compute_ext.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_vulkan_compute_ext.dispatch_token(mut st, va, args)
-    put_w2_g3_lazy(g, move st) { grp, sg_h => put_lazy_staged(grp.vulkan_compute, sg_h) }
-    w2_opt_outcome(res)
+    w2_opt_outcome(win32_vulkan_compute_ext.dispatch_token(mut s[0], va, args))
 }
 
-priv fn dispatch_w2_handle(
-    w2: W2Handle,
+priv fn dispatch_w2_states(
+    mut w2: W2States,
     slot: u64, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     x0: u64, x1: u64, x2: u64, x3: u64,
     rax_in: u64, stack_limit: u64,
-) -> W2CallOutcome needs { RunnerHostServices } {
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
     if slot <= 0x18u64 {
-        return dispatch_w2_group_a(w2.g0, w2.g1, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        return dispatch_w2_group_a(mut w2.g0, mut w2.g1, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
     }
     match slot {
-        0x19u64 => dispatch_w2_shell32_core(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x1Au64 => dispatch_w2_shell32_b(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x1Bu64 => dispatch_w2_shell32_c(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x1Cu64 => dispatch_w2_ntdll_core(w2.g2, va, rcx, rdx, r8, r9, rsp, rax_in, stack_limit)
-        0x1Du64 => dispatch_w2_ntdll_b(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x1Eu64 => dispatch_w2_ntdll_c(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x1Fu64 => dispatch_w2_ntdll_d(w2.g2, va, rcx, rdx, r8, r9, rsp, x0, x1)
-        0x20u64 => dispatch_w2_kernel32_core(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x21u64 => dispatch_w2_kernel32_b(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x22u64 => dispatch_w2_kernel32_c(w2.g2, va, rcx, rdx, r8, r9, rsp)
-        0x23u64 => dispatch_w2_kernel32_d(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x24u64 => dispatch_w2_kernel32_e(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x25u64 => dispatch_w2_kernel32_f(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x26u64 => dispatch_w2_user32_core(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x27u64 => dispatch_w2_user32_b(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x28u64 => dispatch_w2_user32_c(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x29u64 => dispatch_w2_user32_d(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x2Au64 => dispatch_w2_user32_e(w2.g3, va, rcx, rdx, r8, r9, rsp)
-        0x71u64 => dispatch_w2_vulkan_compute(w2.g3, va, rcx, rdx, r8, r9, rsp)
+        0x19u64 => dispatch_w2_shell32_core(mut w2.g2.shell32_core, va, rcx, rdx, r8, r9, rsp)
+        0x1Au64 => dispatch_w2_shell32_b(mut w2.g2.shell32_b, va, rcx, rdx, r8, r9, rsp)
+        0x1Bu64 => dispatch_w2_shell32_c(mut w2.g2.shell32_c, va, rcx, rdx, r8, r9, rsp)
+        0x1Cu64 => dispatch_w2_ntdll_core(mut w2.g2.ntdll_core, va, rcx, rdx, r8, r9, rsp, rax_in, stack_limit)
+        0x1Du64 => dispatch_w2_ntdll_b(mut w2.g2.ntdll_b, va, rcx, rdx, r8, r9, rsp)
+        0x1Eu64 => dispatch_w2_ntdll_c(mut w2.g2.ntdll_c, va, rcx, rdx, r8, r9, rsp)
+        0x1Fu64 => dispatch_w2_ntdll_d(mut w2.g2.ntdll_d, va, rcx, rdx, r8, r9, rsp, x0, x1)
+        0x20u64 => dispatch_w2_kernel32_core(mut w2.g2.kernel32_core, va, rcx, rdx, r8, r9, rsp)
+        0x21u64 => dispatch_w2_kernel32_b(mut w2.g2.kernel32_b, va, rcx, rdx, r8, r9, rsp)
+        0x22u64 => dispatch_w2_kernel32_c(mut w2.g2.kernel32_c, va, rcx, rdx, r8, r9, rsp)
+        0x23u64 => dispatch_w2_kernel32_d(mut w2.g3.kernel32_d, va, rcx, rdx, r8, r9, rsp)
+        0x24u64 => dispatch_w2_kernel32_e(mut w2.g3.kernel32_e, va, rcx, rdx, r8, r9, rsp)
+        0x25u64 => dispatch_w2_kernel32_f(mut w2.g3.kernel32_f, va, rcx, rdx, r8, r9, rsp)
+        0x26u64 => dispatch_w2_user32_core(mut w2.g3.user32_core, va, rcx, rdx, r8, r9, rsp)
+        0x27u64 => dispatch_w2_user32_b(mut w2.g3.user32_b, va, rcx, rdx, r8, r9, rsp)
+        0x28u64 => dispatch_w2_user32_c(mut w2.g3.user32_c, va, rcx, rdx, r8, r9, rsp)
+        0x29u64 => dispatch_w2_user32_d(mut w2.g3.user32_d, va, rcx, rdx, r8, r9, rsp)
+        0x2Au64 => dispatch_w2_user32_e(mut w2.g3.user32_e, va, rcx, rdx, r8, r9, rsp)
+        0x71u64 => dispatch_w2_vulkan_compute(mut w2.g3.vulkan_compute, va, rcx, rdx, r8, r9, rsp)
         _ => .NotFound
     }
 }
 
 priv fn run_w2_server(
-    move w2: W2Handle,
+    move w2_init: W2InitBundle,
     rx: std.sync.Channel<W2CallReq>,
-) needs { RunnerHostServices } {
-    defer close_w2_handle(move w2)
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    let w2 = new_w2_states(move w2_init)
+    defer destroy_w2_states(mut w2)
+    let w3 = new_w3_states()
+    defer destroy_w3_states(mut w3)
     loop {
         let req = match (try rx.recv()) {
             .Ok(r) => move r
@@ -447,7 +338,11 @@ priv fn run_w2_server(
         win32_rt_base.tls_set_cur_cpu(cur_cpu)
         win32_rt_base.tls_set_call_ctx(call_ctx)
         win32_rt_base.tls_set_last_error(last_err)
-        let out = dispatch_w2_handle(w2, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, rax_in, stack_limit)
+        let out = if slot >= 0x30u64 && slot <= 0x3Cu64 {
+            dispatch_w3_states(mut w3, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        } else {
+            dispatch_w2_states(mut w2, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, rax_in, stack_limit)
+        }
         let new_err = win32_rt_base.tls_get_last_error()
         win32_rt_base.tls_set_teb(prev_teb)
         win32_rt_base.tls_set_cur_cpu(prev_cpu)
