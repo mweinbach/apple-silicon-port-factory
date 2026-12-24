@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs (wave_format, wave_scale_capture),
+// crates/win32-rt/src/misc/winmm/playsound.rs (parse_format), and
+// crates/win32-rt/src/audio/format.rs (WaveFormat, decode_pcm_sample_f32,
+// channel_matrix). Wine 12.0-rc2 dlls/winmm/{waveform,playsound}.c and
+// include/mmsystem.h. Copyright 1993 Martin Ayotte, 1998-2002 Eric Pouech,
+// 2011 Andrew Eikum for CodeWeavers, and the Wine project. See LICENSE-LGPL-2.1.
+
+/// `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` parsing and validation, PCM/float
+/// decoding to normalized `f32`, stereo downmix/upmix matrix construction, and
+/// native-representation capture gain scaling.
+namespace win32_winmm_ext
+
+pub const WAVE_FORMAT_PCM: u16 = 1u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 3u16
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFEu16
+
+/// Supported PCM / IEEE-float sample encodings.
+@derive(Copy, Eq, Show)
+pub enum SampleType {
+    U8
+    I16
+    I24
+    I32
+    F32
+    F64
+}
+
+pub fn SampleType.bytes_per_sample(s: SampleType) -> u64 {
+    match s {
+        .U8 => 1u64
+        .I16 => 2u64
+        .I24 => 3u64
+        .I32 => 4u64
+        .F32 => 4u64
+        .F64 => 8u64
+    }
+}
+
+pub fn SampleType.is_float(s: SampleType) -> bool {
+    match s {
+        .F32 | .F64 => true
+        _ => false
+    }
+}
+
+/// Parsed, validated wave audio stream format (passed to `WinmmExtHost` and
+/// stored inside `WavePort`, `MciWave`, and `PlaySoundActive`).
+@derive(Copy, Eq, Show)
+pub struct WaveFormatInfo {
+    pub rate: u32
+    pub channels: u16
+    pub bits: u16
+    pub valid_bits: u16
+    pub block_align: u16
+    pub mask: u32
+    pub sample: SampleType
+    pub extensible: bool
+}
+
+/// Unpacked `WAVEFORMATEX` fields.
+@derive(Copy, Eq, Show)
+pub struct WaveFormatEx {
+    pub format_tag: u16
+    pub channels: u16
+    pub samples_per_sec: u32
+    pub avg_bytes_per_sec: u32
+    pub block_align: u16
+    pub bits_per_sample: u16
+    pub cb_size: u16
+}
+
+pub fn default_channel_mask(n: u16) -> u32 {
+    match n {
+        1u16 => 0x0000_0004u32
+        2u16 => 0x0000_0003u32
+        3u16 => 0x0000_0007u32
+        4u16 => 0x0000_0033u32
+        5u16 => 0x0000_0037u32
+        6u16 => 0x0000_003Fu32
+        7u16 => 0x0000_013Fu32
+        8u16 => 0x0000_063Fu32
+        12u16 => 0x0002_D63Fu32
+        k if k < 32u16 => (1u32 << k.to_u32()) - 1u32
+        _ => 0u32
+    }
+}
+
+priv fn is_ksdataformat_subtype(raw: [u8], off: u64, data1: u32) -> bool {
+    if le_u32(raw, off) != data1 {
+        return false
+    }
+    if le_u16(raw, off + 4u64) != 0x0000u16 || le_u16(raw, off + 6u64) != 0x0010u16 {
+        return false
+    }
+    raw[off + 8u64] == 0x80u8
+        && raw[off + 9u64] == 0x00u8
+        && raw[off + 10u64] == 0x00u8
+        && raw[off + 11u64] == 0xAAu8
+        && raw[off + 12u64] == 0x00u8
+        && raw[off + 13u64] == 0x38u8
+        && raw[off + 14u64] == 0x9Bu8
+        && raw[off + 15u64] == 0x71u8
+}
+
+/// Read the 18-byte `WAVEFORMATEX` header (zeroing `cb_size` for 16-byte inputs).
+pub fn read_wfx_bytes(raw: [u8]) -> Option<WaveFormatEx> {
+    if raw.len() < 16u64 {
+        return .None
+    }
+    let cb = if raw.len() >= 18u64 { le_u16(raw, 16u64) } else { 0u16 }
+    .Some(WaveFormatEx {
+        format_tag: le_u16(raw, 0u64)
+        channels: le_u16(raw, 2u64)
+        samples_per_sec: le_u32(raw, 4u64)
+        avg_bytes_per_sec: le_u32(raw, 8u64)
+        block_align: le_u16(raw, 12u64)
+        bits_per_sample: le_u16(raw, 14u64)
+        cb_size: cb
+    })
+}
+
+/// Strict `WaveFormat::from_ptr` equivalent operating on a 40-byte (or >=16-byte) buffer.
+pub fn parse_wave_format_strict(raw: [u8]) -> Option<WaveFormatInfo> {
+    let .Some(wf) = read_wfx_bytes(raw) else { return .None }
+    let tag: u16 = wf.format_tag
+    let valid: u16 = wf.bits_per_sample
+    let mask: u32 = default_channel_mask(wf.channels)
+    let ext = wf.format_tag == WAVE_FORMAT_EXTENSIBLE
+    if ext {
+        if raw.len() < 40u64 || wf.cb_size < 22u16 {
+            return .None
+        }
+        if is_ksdataformat_subtype(raw, 24u64, 3u32) {
+            tag = WAVE_FORMAT_IEEE_FLOAT
+        } else if is_ksdataformat_subtype(raw, 24u64, 1u32) {
+            tag = WAVE_FORMAT_PCM
+        } else {
+            return .None
+        }
+        let vb = le_u16(raw, 18u64)
+        valid = if vb == 0u16 { wf.bits_per_sample } else { vb }
+        mask = le_u32(raw, 20u64)
+    }
+    let bits = wf.bits_per_sample
+    let sample: SampleType = match (tag, bits) {
+        (WAVE_FORMAT_IEEE_FLOAT, 32u16) => .F32
+        (WAVE_FORMAT_IEEE_FLOAT, 64u16) => .F64
+        (WAVE_FORMAT_PCM, 8u16) => .U8
+        (WAVE_FORMAT_PCM, 16u16) => .I16
+        (WAVE_FORMAT_PCM, 24u16) => .I24
+        (WAVE_FORMAT_PCM, 32u16) => .I32
+        _ => return .None
+    }
+    let ch = wf.channels
+    if ch == 0u16 || ch > 32u16 || wf.samples_per_sec < 1000u32 || wf.samples_per_sec > 768_000u32 {
+        return .None
+    }
+    if wf.block_align.to_u32() != (ch.to_u32() * bits.to_u32()) / 8u32 || valid > bits {
+        return .None
+    }
+    .Some(WaveFormatInfo {
+        rate: wf.samples_per_sec
+        channels: ch
+        bits
+        valid_bits: valid
+        block_align: wf.block_align
+        mask
+        sample
+        extensible: ext
+    })
+}
+
+/// Parse a `WAVEFORMATEX`/`PCMWAVEFORMAT`/`WAVEFORMATEXTENSIBLE` from guest memory
+/// for `waveOutOpen`/`waveInOpen`, repairing stale `nBlockAlign`/`nAvgBytesPerSec`
+/// on integer PCM and rounding `wBitsPerSample` up to a whole byte.
+pub fn parse_wave_format_guest(
+    src: u64,
+) -> Result<WaveFormatInfo, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(head16) = guest_safe_read(src, 16u64) else {
+        return .Err(MMSYSERR_INVALPARAM)
+    }
+    let raw = make_zero_vec(40u64)
+    copy_slice_into(mut raw, 0u64, head16.view_of(), 0u64, 16u64)
+    let tag = le_u16(raw.view_of(), 0u64)
+    if tag == WAVE_FORMAT_PCM {
+        let channels = le_u16(raw.view_of(), 2u64)
+        let rate = le_u32(raw.view_of(), 4u64)
+        if rate == 0u32 {
+            return .Err(MMSYSERR_INVALPARAM)
+        }
+        let bits_raw = le_u16(raw.view_of(), 14u64)
+        let bits_sum = std.u16.checked_add(bits_raw, 7u16) catch {
+            std.Overflow { .. } => return .Err(WAVERR_BADFORMAT)
+        }
+        let bits = bits_sum & 0xFFF8u16
+        let align = std.u16.checked_mul(channels, bits / 8u16) catch {
+            std.Overflow { .. } => return .Err(WAVERR_BADFORMAT)
+        }
+        let avg = std.u32.checked_mul(rate, align.to_u32()) catch {
+            std.Overflow { .. } => return .Err(WAVERR_BADFORMAT)
+        }
+        put_le_u32(mut raw, 8u64, avg)
+        put_le_u16(mut raw, 12u64, align)
+        put_le_u16(mut raw, 14u64, bits)
+    } else if tag == WAVE_FORMAT_EXTENSIBLE {
+        let .Some(head18) = guest_safe_read(src, 18u64) else {
+            return .Err(MMSYSERR_INVALPARAM)
+        }
+        copy_slice_into(mut raw, 0u64, head18.view_of(), 0u64, 18u64)
+        if le_u16(raw.view_of(), 16u64) < 22u16 {
+            return .Err(WAVERR_BADFORMAT)
+        }
+        let .Some(head40) = guest_safe_read(src, 40u64) else {
+            return .Err(MMSYSERR_INVALPARAM)
+        }
+        copy_slice_into(mut raw, 0u64, head40.view_of(), 0u64, 40u64)
+    }
+    match parse_wave_format_strict(raw.view_of()) {
+        .Some(fmt) => .Ok(fmt)
+        .None => .Err(WAVERR_BADFORMAT)
+    }
+}
+
+priv fn f32_is_finite(v: f32) -> bool {
+    (v.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32
+}
+
+priv fn u16_signed_i32(u: u16) -> i32 {
+    if u >= 0x8000u16 { u.to_i32() - 65536i32 } else { u.to_i32() }
+}
+
+priv fn decode_sample_f32(kind: SampleType, src: [u8], off: u64) -> f32 {
+    match kind {
+        .U8 => (src[off].to_f32() - 128.0f32) / 128.0f32
+        .I16 => {
+            let v = u16_signed_i32(le_u16(src, off))
+            v.to_f32() / 32768.0f32
+        }
+        .I24 => {
+            let u = (src[off].to_u32() << 8) | (src[off + 1u64].to_u32() << 16) | (src[off + 2u64].to_u32() << 24)
+            let s = u.cast_signed() >> 8
+            s.to_f32() / 8_388_608.0f32
+        }
+        .I32 => {
+            let s = le_u32(src, off).cast_signed()
+            s.to_f32() / 2_147_483_648.0f32
+        }
+        .F32 => {
+            let v = std.f32.from_bits(le_u32(src, off))
+            if f32_is_finite(v) { v } else { 0.0f32 }
+        }
+        .F64 => {
+            let d = std.f64.from_bits(le_u64(src, off))
+            let v = d.to_f32()
+            if f32_is_finite(v) { v } else { 0.0f32 }
+        }
+    }
+}
+
+/// Build a `[2 * in_channels]` row-major stereo downmix/upmix matrix
+/// (row 0 = FL, row 1 = FR) following `crates/win32-rt/src/audio/format.rs`.
+pub fn build_stereo_matrix(in_channels: u16, raw_mask: u32) -> Vec<f32> {
+    let ch = in_channels.to_u64()
+    let mat: Vec<f32> = Vec.with_capacity(ch * 2u64)
+    for _ in 0u64..(ch * 2u64) {
+        mat.push(0.0f32)
+    }
+    if ch == 0u64 {
+        return move mat
+    }
+    if ch == 1u64 {
+        mat[0u64] = 1.0f32
+        mat[1u64] = 1.0f32
+        return move mat
+    }
+    let mask = if raw_mask == 0u32 { default_channel_mask(in_channels) } else { raw_mask }
+    let inv_sqrt2: f32 = 0.70710678f32
+    let half: f32 = 0.5f32
+    let idx: u64 = 0u64
+    let bit: u32 = 0u32
+    while bit < 32u32 && idx < ch {
+        let flag = 1u32 << bit
+        if (mask & flag) != 0u32 {
+            // Left row = mat[idx], Right row = mat[ch + idx]
+            match flag {
+                0x0000_0001u32 | 0x0000_0040u32 => {
+                    mat[idx] = 1.0f32
+                }
+                0x0000_0002u32 | 0x0000_0080u32 => {
+                    mat[ch + idx] = 1.0f32
+                }
+                0x0000_0004u32 => {
+                    mat[idx] = inv_sqrt2
+                    mat[ch + idx] = inv_sqrt2
+                }
+                0x0000_0010u32 | 0x0000_0200u32 | 0x0000_1000u32 | 0x0000_8000u32 => {
+                    mat[idx] = inv_sqrt2
+                }
+                0x0000_0020u32 | 0x0000_0400u32 | 0x0000_4000u32 | 0x0002_0000u32 => {
+                    mat[ch + idx] = inv_sqrt2
+                }
+                0x0000_0100u32 | 0x0000_0800u32 | 0x0000_2000u32 | 0x0001_0000u32 => {
+                    mat[idx] = half
+                    mat[ch + idx] = half
+                }
+                _ => {}
+            }
+            idx += 1u64
+        }
+        bit += 1u32
+    }
+    move mat
+}
+
+/// Decode `frames` frames of raw PCM/float `src` into interleaved stereo `f32`
+/// pairs `[L0, R0, L1, R1, ...]`.
+pub fn decode_to_stereo_f32(
+    fmt: WaveFormatInfo,
+    matrix: [f32],
+    src: [u8],
+    src_off: u64,
+    frames: u64,
+) -> Vec<f32> {
+    let ch = fmt.channels.to_u64()
+    let bps = fmt.sample.bytes_per_sample()
+    let out: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    let pos = src_off
+    for _ in 0u64..frames {
+        let l: f32 = 0.0f32
+        let r: f32 = 0.0f32
+        for c in 0u64..ch {
+            let s = decode_sample_f32(fmt.sample, src, pos + c * bps)
+            l = l + s * matrix[c]
+            r = r + s * matrix[ch + c]
+        }
+        out.push(l)
+        out.push(r)
+        pos += ch * bps
+    }
+    move out
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Scale captured PCM samples in place in their native representation.
+/// Unity gain (`1.0`) is a no-op preserving exact integer and float bits.
+pub fn wave_scale_capture_bytes(mut bytes: Vec<u8>, sample: SampleType, gain: f64) {
+    if gain == 1.0f64 {
+        return
+    }
+    let bps = sample.bytes_per_sample()
+    let off: u64 = 0u64
+    while off + bps <= bytes.len() {
+        match sample {
+            .U8 => {
+                let x = bytes[off].to_f64()
+                let y = clamp_f64(std.f64.round((x - 128.0f64) * gain + 128.0f64), 0.0f64, 255.0f64)
+                bytes[off] = y.to_i64().cast_unsigned().to_u8()
+            }
+            .I16 => {
+                let x = u16_signed_i32(le_u16(bytes.view_of(), off)).to_f64()
+                let y = clamp_f64(std.f64.round(x * gain), -32768.0f64, 32767.0f64)
+                put_le_u16(mut bytes, off, y.to_i64().cast_unsigned().to_u16())
+            }
+            .I24 => {
+                let u = (bytes[off].to_u32() << 8)
+                    | (bytes[off + 1u64].to_u32() << 16)
+                    | (bytes[off + 2u64].to_u32() << 24)
+                let x = (u.cast_signed() >> 8).to_f64()
+                let y = clamp_f64(std.f64.round(x * gain), -8_388_608.0f64, 8_388_607.0f64)
+                let yu = y.to_i64().cast_unsigned().to_u32()
+                bytes[off] = (yu & 0xFFu32).to_u8()
+                bytes[off + 1u64] = ((yu >> 8) & 0xFFu32).to_u8()
+                bytes[off + 2u64] = ((yu >> 16) & 0xFFu32).to_u8()
+            }
+            .I32 => {
+                let x = le_u32(bytes.view_of(), off).cast_signed().to_f64()
+                let y = clamp_f64(std.f64.round(x * gain), -2_147_483_648.0f64, 2_147_483_647.0f64)
+                put_le_u32(mut bytes, off, y.to_i64().cast_unsigned().to_u32())
+            }
+            .F32 => {
+                let x = std.f32.from_bits(le_u32(bytes.view_of(), off))
+                let y = x * gain.to_f32()
+                put_le_u32(mut bytes, off, y.to_bits())
+            }
+            .F64 => {
+                let x = std.f64.from_bits(le_u64(bytes.view_of(), off))
+                let y = x * gain
+                put_le_u64(mut bytes, off, y.to_bits())
+            }
+        }
+        off += bps
+    }
+}

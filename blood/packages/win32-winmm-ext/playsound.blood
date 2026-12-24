@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm/playsound.rs.
+// Adapted from Wine 12.0-rc2 dlls/winmm/playsound.c and include/mmsystem.h.
+// Copyright 1993 Martin Ayotte, 1998-2002 Eric Pouech. See LICENSE-LGPL-2.1.
+
+/// `PlaySound` (exported directly by `win32_winmm_ext`), plus full `play_sound_a`,
+/// `play_sound_w`, `snd_play_sound_a`, `snd_play_sound_w`, and `pump_play_sound`
+/// (with `PlaySoundA/W` and `sndPlaySoundA/W` owned by `win32_winmm` in
+/// `register_exports`). Uses one cancellable slot backed by `WinmmExtHost`
+/// stereo output streaming.
+namespace win32_winmm_ext
+
+pub const SND_ASYNC: u32 = 0x0001u32
+pub const SND_NODEFAULT: u32 = 0x0002u32
+pub const SND_MEMORY: u32 = 0x0004u32
+pub const SND_LOOP: u32 = 0x0008u32
+pub const SND_NOSTOP: u32 = 0x0010u32
+pub const SND_PURGE: u32 = 0x0040u32
+pub const SND_APPLICATION: u32 = 0x0080u32
+pub const SND_NOWAIT: u32 = 0x2000u32
+pub const SND_ALIAS: u32 = 0x0001_0000u32
+pub const SND_FILENAME: u32 = 0x0002_0000u32
+pub const SND_RESOURCE: u32 = 0x0004_0004u32
+pub const SND_ALIAS_ID: u32 = 0x0011_0000u32
+priv const SND_SOURCES: u32 = SND_RESOURCE | SND_ALIAS_ID | SND_FILENAME
+pub const SND_LEGACY_FLAGS: u32 = SND_SOURCES | SND_ASYNC | SND_NODEFAULT | SND_LOOP | SND_NOSTOP
+
+priv struct SoundData {
+    fmt: WaveFormatInfo
+    bytes: Vec<u8>
+    data_start: u64
+    data_end: u64
+}
+
+pub struct PlaySoundActive {
+    pub stream_id: u64
+    pub fmt: WaveFormatInfo
+    pub bytes: Vec<u8>
+    pub data_start: u64
+    pub data_end: u64
+    pub offset: u64
+    pub looping: bool
+    pub matrix: Vec<f32>
+    pub last_ring_len: u32
+    pub last_progress_ms: u64
+}
+
+priv fn parse_wav_fmt_chunk(payload: [u8]) -> Option<WaveFormatInfo> {
+    if payload.len() < 16u64 || payload.len() == 17u64 {
+        return .None
+    }
+    let fmt = make_zero_vec(40u64)
+    let n = if payload.len() < 40u64 { payload.len() } else { 40u64 }
+    copy_slice_into(mut fmt, 0u64, payload, 0u64, n)
+    let cb = le_u16(fmt.view_of(), 16u64).to_u64()
+    if payload.len() >= 18u64 && 18u64 + cb > payload.len() {
+        return .None
+    }
+    let .Some(parsed) = parse_wave_format_strict(fmt.view_of()) else { return .None }
+    if parsed.extensible && payload.len() < 40u64 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv fn parse_wav_riff_bytes(move bytes: Vec<u8>) -> Option<SoundData> {
+    let size = bytes.len()
+    if size < 12u64 {
+        return .None
+    }
+    let s = bytes.view_of()
+    if le_u32(s, 0u64) != FOURCC_RIFF || le_u32(s, 8u64) != FOURCC_WAVE {
+        return .None
+    }
+    let pos: u64 = 12u64
+    let fmt_opt: Option<WaveFormatInfo> = .None
+    let data_start: u64 = 0u64
+    let data_end: u64 = 0u64
+    let has_data = false
+    while pos < size {
+        if pos + 8u64 > size {
+            return .None
+        }
+        let ckid = le_u32(s, pos)
+        let cklen = le_u32(s, pos + 4u64).to_u64()
+        let start = pos + 8u64
+        let end = std.u64.checked_add(start, cklen) catch { std.Overflow { .. } => return .None }
+        if end > size {
+            return .None
+        }
+        if ckid == FOURCC_FMT && fmt_opt.is_none() {
+            let chunk = make_zero_vec(cklen)
+            copy_slice_into(mut chunk, 0u64, s, start, cklen)
+            let .Some(parsed_fmt) = parse_wav_fmt_chunk(chunk.view_of()) else { return .None }
+            fmt_opt = .Some(parsed_fmt)
+        } else if ckid == FOURCC_DATA && !has_data {
+            data_start = start
+            data_end = end
+            has_data = true
+        }
+        pos = end + (cklen & 1u64)
+    }
+    let .Some(fmt) = fmt_opt else { return .None }
+    if !has_data || data_end <= data_start {
+        return .None
+    }
+    let data_len = data_end - data_start
+    if (data_len % fmt.block_align.to_u64()) != 0u64 {
+        return .None
+    }
+    .Some(SoundData { fmt, bytes: move bytes, data_start, data_end })
+}
+
+priv fn sound_from_memory(addr: u64, extent: Option<u64>) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if extent is .Some(ext) {
+        if ext < 12u64 {
+            return .None
+        }
+    }
+    let .Some(hdr) = guest_safe_read(addr, 12u64) else { return .None }
+    let hs = hdr.view_of()
+    if le_u32(hs, 0u64) != FOURCC_RIFF || le_u32(hs, 8u64) != FOURCC_WAVE {
+        return .None
+    }
+    let size = std.u64.checked_add(le_u32(hs, 4u64).to_u64(), 8u64) catch { std.Overflow { .. } => return .None }
+    if size < 12u64 || size > 0x7FFF_FFFFu64 {
+        return .None
+    }
+    if extent is .Some(ext) {
+        if size > ext {
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hs)
+    let cur = addr + 12u64
+    let done: u64 = 12u64
+    while done < size {
+        let rem = size - done
+        let step = if rem < 65536u64 { rem } else { 65536u64 }
+        let .Some(chunk) = guest_safe_read(cur, step) else { return .None }
+        out.push_bytes(chunk.view_of())
+        cur += step
+        done += step
+    }
+    let wav_vec = std.bytes.Bytes.into_vec(move out)
+    parse_wav_riff_bytes(move wav_vec)
+}
+
+priv fn sound_from_vec(move raw: Vec<u8>) -> Option<SoundData> {
+    if raw.len() < 12u64 {
+        return .None
+    }
+    let s = raw.view_of()
+    if le_u32(s, 0u64) != FOURCC_RIFF || le_u32(s, 8u64) != FOURCC_WAVE {
+        return .None
+    }
+    let size = std.u64.checked_add(le_u32(s, 4u64).to_u64(), 8u64) catch { std.Overflow { .. } => return .None }
+    if size < 12u64 || size > 0x7FFF_FFFFu64 || size > raw.len() {
+        return .None
+    }
+    if size == raw.len() {
+        return parse_wav_riff_bytes(move raw)
+    }
+    let trimmed = make_zero_vec(size)
+    copy_slice_into(mut trimmed, 0u64, raw.view_of(), 0u64, size)
+    parse_wav_riff_bytes(move trimmed)
+}
+
+priv fn sound_from_file(mut state: WinmmExtState, name: str) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if name.is_empty() {
+        return .None
+    }
+    let handle = mmio_open_str(mut state, name, MMIO_ALLOCBUF)
+    if handle == 0u64 {
+        let .Some(found) = WinmmExtHost.search_path(name, ".wav") else { return .None }
+        handle = mmio_open_str(mut state, found, MMIO_ALLOCBUF)
+        if handle == 0u64 {
+            return .None
+        }
+    }
+    let result: Option<SoundData> = .None
+    if mmio_read_vec_exact(mut state, handle, 12u64) is .Some(hdr) {
+        let hs = hdr.view_of()
+        if le_u32(hs, 0u64) == FOURCC_RIFF && le_u32(hs, 8u64) == FOURCC_WAVE {
+            let size_ok = std.u64.checked_add(le_u32(hs, 4u64).to_u64(), 8u64) catch { std.Overflow { .. } => 0u64 }
+            if size_ok >= 12u64 && size_ok <= 0x7FFF_FFFFu64 {
+                let out = std.bytes.Bytes.new()
+                out.push_bytes(hs)
+                let done: u64 = 12u64
+                let ok = true
+                while done < size_ok {
+                    let rem = size_ok - done
+                    let step = if rem < 65536u64 { rem } else { 65536u64 }
+                    let .Some(chunk) = mmio_read_vec_exact(mut state, handle, step) else {
+                        ok = false
+                        break
+                    }
+                    out.push_bytes(chunk.view_of())
+                    done += step
+                }
+                if ok {
+                    let wav_vec = std.bytes.Bytes.into_vec(move out)
+                    result = parse_wav_riff_bytes(move wav_vec)
+                }
+            }
+        }
+    }
+    let _ = mmio_close(mut state, handle, 0u32)
+    result
+}
+
+priv fn sound_alias_id(id: u64) -> Option<str> {
+    if id > 0xFFFFu64 {
+        return .None
+    }
+    let lo = (id & 0xFFu64).to_u8()
+    let hi = ((id >> 8) & 0xFFu64).to_u8()
+    if lo != 0x53u8 {
+        return .None
+    }
+    match hi {
+        0x2Au8 => .Some("SystemAsterisk")
+        0x44u8 => .Some("SystemDefault")
+        0x21u8 => .Some("SystemExclamation")
+        0x45u8 => .Some("SystemExit")
+        0x48u8 => .Some("SystemHand")
+        0x3Fu8 => .Some("SystemQuestion")
+        0x53u8 => .Some("SystemStart")
+        0x57u8 => .Some("SystemWelcome")
+        _ => .None
+    }
+}
+
+priv fn sound_ini(name: str) -> Option<str> needs { WinmmExtHost } {
+    let .Some(val) = WinmmExtHost.get_profile_string("Sounds", name, "") else { return .None }
+    let end = val.len()
+    for i in 0u64..val.len() {
+        if val.byte(i) == 0x2Cu8 {
+            end = i
+            break
+        }
+    }
+    let trimmed = val[0u64..end].trim()
+    let lo: u64 = 0u64
+    let hi = trimmed.len()
+    while lo < hi && trimmed.byte(lo) == 0x22u8 {
+        lo += 1u64
+    }
+    while hi > lo && trimmed.byte(hi - 1u64) == 0x22u8 {
+        hi -= 1u64
+    }
+    if hi <= lo { .None } else { .Some(trimmed[lo..hi].clone()) }
+}
+
+priv fn sound_scheme(app: str, name: str) -> Option<str> needs { WinmmExtHost } {
+    let schemes: [str; 2] = [".Default", ".Current"]
+    for sc in schemes {
+        let key = "AppEvents\\Schemes\\Apps\\$app\\$name\\$sc"
+        if WinmmExtHost.reg_get_string(HKEY_CURRENT_USER, key, "") is .Some(val) {
+            return if val.is_empty() { .None } else { .Some(move val) }
+        }
+    }
+    .None
+}
+
+priv fn sound_profile(mut state: WinmmExtState, name: str, flags: u32) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let ini_file = sound_ini(name)
+    if ini_file.is_none() && (flags & SND_NODEFAULT) == 0u32 {
+        ini_file = sound_ini("Default")
+    }
+    if ini_file is .Some(f) {
+        if sound_from_file(mut state, f) is .Some(snd) {
+            return .Some(move snd)
+        }
+    }
+    let app: str = ".Default"
+    if (flags & SND_APPLICATION) != 0u32 {
+        if !WinmmExtHost.has_guest_loader() {
+            return .None
+        }
+        let .Some(exe) = WinmmExtHost.module_file_name(0u64) else { return .None }
+        let leaf_start: u64 = 0u64
+        for i in 0u64..exe.len() {
+            let b = exe.byte(i)
+            if b == 0x5Cu8 || b == 0x2Fu8 {
+                leaf_start = i + 1u64
+            }
+        }
+        let leaf = exe[leaf_start..exe.len()]
+        if rsplit_byte_once(leaf, 0x2Eu8) is .Some((dot, _)) {
+            app = leaf[0u64..dot].clone()
+        } else {
+            app = leaf.clone()
+        }
+    }
+    let .Some(file) = sound_scheme(app, name) else { return .None }
+    sound_from_file(mut state, file)
+}
+
+priv fn sound_resolve(
+    mut state: WinmmExtState,
+    name_va: u64,
+    module: u64,
+    flags: u32,
+    wide: bool,
+) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let kind = flags & SND_SOURCES
+    if kind == SND_RESOURCE {
+        if module == 0u64 && !WinmmExtHost.has_guest_loader() {
+            return .None
+        }
+        let .Some(raw) = WinmmExtHost.load_resource_bytes(module, "WAVE", 0u32, name_va, wide, 0x7FFF_FFFFu64) else {
+            return .None
+        }
+        return sound_from_vec(move raw)
+    }
+    if kind == SND_MEMORY {
+        return sound_from_memory(name_va, .None)
+    }
+    let name: str = if kind == SND_ALIAS_ID {
+        let .Some(an) = sound_alias_id(name_va) else { return .None }
+        an
+    } else {
+        let valid_kind = kind == 0u32 || kind == SND_ALIAS || kind == SND_FILENAME || kind == (SND_ALIAS | SND_FILENAME)
+        if name_va <= 0xFFFFu64 || !valid_kind {
+            return .None
+        }
+        let .Some(gn) = read_guest_text_opt(name_va, wide, 32768u64) else { return .None }
+        move gn
+    }
+    if name.is_empty() {
+        return .None
+    }
+    if (kind & SND_ALIAS) != 0u32 {
+        if sound_profile(mut state, name.clone(), flags) is .Some(s) {
+            return .Some(move s)
+        }
+        return sound_from_file(mut state, name)
+    }
+    if kind == SND_FILENAME {
+        return sound_from_file(mut state, name)
+    }
+    if sound_profile(mut state, name.clone(), flags | SND_NODEFAULT) is .Some(s) {
+        return .Some(move s)
+    }
+    if sound_from_file(mut state, name.clone()) is .Some(s) {
+        return .Some(move s)
+    }
+    if (flags & SND_NODEFAULT) == 0u32 {
+        return sound_profile(mut state, name, flags)
+    }
+    .None
+}
+
+priv fn ps_fill(mut ps: PlaySoundActive) needs { WinmmExtHost } {
+    let data_len = ps.data_end - ps.data_start
+    let align = ps.fmt.block_align.to_u64()
+    let free = WinmmExtHost.audio_out_ring_free(ps.stream_id).to_u64()
+    while free != 0u64 {
+        if ps.offset >= data_len {
+            if !ps.looping {
+                break
+            }
+            ps.offset = 0u64
+        }
+        let rem_frames = (data_len - ps.offset) / align
+        let n = if rem_frames < free { rem_frames } else { free }
+        if n == 0u64 {
+            break
+        }
+        let stereo = decode_to_stereo_f32(ps.fmt, ps.matrix.view_of(), ps.bytes.view_of(), ps.data_start + ps.offset, n)
+        if ps.looping && ps.offset == 0u64 && n * align == data_len && free >= n * 2u64 {
+            let target = (free / n) * n * 2u64
+            let expanded: Vec<f32> = Vec.with_capacity(target)
+            while expanded.len() < target {
+                for v in stereo {
+                    expanded.push(v)
+                }
+            }
+            let pushed = WinmmExtHost.audio_out_ring_push(ps.stream_id, expanded.view_of()).to_u64()
+            if pushed == 0u64 {
+                break
+            }
+            ps.offset = data_len
+            if pushed >= free { free = 0u64 } else { free -= pushed }
+        } else {
+            let pushed = WinmmExtHost.audio_out_ring_push(ps.stream_id, stereo.view_of()).to_u64()
+            if pushed == 0u64 {
+                break
+            }
+            ps.offset += n * align
+            if pushed >= free { free = 0u64 } else { free -= pushed }
+        }
+    }
+}
+
+priv fn ps_stop_current(mut state: WinmmExtState, no_stop: bool) -> bool needs { WinmmExtHost } {
+    if state.play_sound.is_none() {
+        return true
+    }
+    if no_stop {
+        return false
+    }
+    if std.mem.take(mut state.play_sound) is .Some(ps) {
+        WinmmExtHost.audio_out_stop(ps.stream_id)
+        WinmmExtHost.audio_out_close(ps.stream_id)
+    }
+    true
+}
+
+/// Advance active asynchronous `PlaySound` playback at timestamp `now_ms`.
+pub fn pump_play_sound(mut state: WinmmExtState, now_ms: u64) needs { WinmmExtHost } {
+    let .Some(ps_raw) = std.mem.take(mut state.play_sound) else { return }
+    let ps = move ps_raw
+    if WinmmExtHost.audio_out_is_invalid(ps.stream_id) {
+        WinmmExtHost.audio_out_stop(ps.stream_id)
+        WinmmExtHost.audio_out_close(ps.stream_id)
+        return
+    }
+    let rlen = WinmmExtHost.audio_out_ring_len(ps.stream_id)
+    let data_len = ps.data_end - ps.data_start
+    if !ps.looping && ps.offset >= data_len && rlen == 0u32 {
+        WinmmExtHost.audio_out_stop(ps.stream_id)
+        WinmmExtHost.audio_out_close(ps.stream_id)
+        return
+    }
+    if rlen != ps.last_ring_len {
+        ps.last_ring_len = rlen
+        ps.last_progress_ms = now_ms
+    } else if now_ms > ps.last_progress_ms && (now_ms - ps.last_progress_ms) > 5000u64 {
+        WinmmExtHost.audio_out_stop(ps.stream_id)
+        WinmmExtHost.audio_out_close(ps.stream_id)
+        return
+    }
+    ps_fill(mut ps)
+    ps.last_ring_len = WinmmExtHost.audio_out_ring_len(ps.stream_id)
+    state.play_sound = .Some(move ps)
+}
+
+pub fn play_sound_str(
+    mut state: WinmmExtState,
+    name: str,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(va) = state_alloc_wide_z(mut state, name) else { return 0u32 }
+    let ret = play_sound_impl(mut state, va, 0u64, flags, true)
+    state_free_guest(mut state, va)
+    ret
+}
+
+priv fn play_sound_impl(
+    mut state: WinmmExtState,
+    name_va: u64,
+    module: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let no_stop = (flags & SND_NOSTOP) != 0u32
+    if name_va == 0u64 || (flags & SND_PURGE) != 0u32 {
+        return if ps_stop_current(mut state, no_stop) { 1u32 } else { 0u32 }
+    }
+    let allowed = SND_LEGACY_FLAGS | SND_APPLICATION | SND_NOWAIT
+    if (flags & (allowed ^ std.u32.MAX)) != 0u32
+        || (flags & (SND_LOOP | SND_ASYNC)) == SND_LOOP
+        || (no_stop && state.play_sound.is_some())
+    {
+        return 0u32
+    }
+    let .Some(sound) = sound_resolve(mut state, name_va, module, flags, wide) else {
+        return 0u32
+    }
+    if !ps_stop_current(mut state, no_stop) {
+        return 0u32
+    }
+    let eps = wave_endpoints(false)
+    if eps.is_empty() {
+        return 0u32
+    }
+    let open_info = match WinmmExtHost.audio_out_open(eps[0u64].id.clone(), sound.fmt.rate, 2u16, 8192u32) {
+        .Ok(info) => info
+        .Err(_) => return 0u32
+    }
+    let now = now_ms_resolved()
+    let is_async = (flags & SND_ASYNC) != 0u32
+    let ps = PlaySoundActive {
+        stream_id: open_info.stream_id
+        fmt: sound.fmt
+        bytes: move sound.bytes
+        data_start: sound.data_start
+        data_end: sound.data_end
+        offset: 0u64
+        looping: is_async && (flags & SND_LOOP) != 0u32
+        matrix: build_stereo_matrix(sound.fmt.channels, sound.fmt.mask)
+        last_ring_len: 0u32
+        last_progress_ms: now
+    }
+    ps_fill(mut ps)
+    if !WinmmExtHost.audio_out_start(ps.stream_id) {
+        WinmmExtHost.audio_out_close(ps.stream_id)
+        return 0u32
+    }
+    ps.last_ring_len = WinmmExtHost.audio_out_ring_len(ps.stream_id)
+    if is_async {
+        state.play_sound = .Some(move ps)
+        return 1u32
+    }
+    // Synchronous playback: drain until finished, invalid, or 5s stall timeout.
+    let ok = false
+    let ticks: u32 = 0u32
+    let data_len = ps.data_end - ps.data_start
+    while ticks < 200_000u32 {
+        if WinmmExtHost.audio_out_is_invalid(ps.stream_id) {
+            ok = false
+            break
+        }
+        let rlen = WinmmExtHost.audio_out_ring_len(ps.stream_id)
+        if ps.offset >= data_len && rlen == 0u32 {
+            ok = true
+            break
+        }
+        let t_now = now_ms_resolved()
+        if rlen != ps.last_ring_len {
+            ps.last_ring_len = rlen
+            ps.last_progress_ms = t_now
+        } else if t_now > ps.last_progress_ms && (t_now - ps.last_progress_ms) > 5000u64 {
+            ok = false
+            break
+        }
+        ps_fill(mut ps)
+        WinmmExtHost.sleep_ms(3u32)
+        ticks += 1u32
+    }
+    WinmmExtHost.audio_out_stop(ps.stream_id)
+    WinmmExtHost.audio_out_close(ps.stream_id)
+    if ok { 1u32 } else { 0u32 }
+}
+
+pub fn play_sound_a(mut state: WinmmExtState, name_va: u64, module: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    play_sound_impl(mut state, name_va, module, flags, false)
+}
+
+pub fn play_sound_w(mut state: WinmmExtState, name_va: u64, module: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    play_sound_impl(mut state, name_va, module, flags, true)
+}
+
+pub fn snd_play_sound_a(mut state: WinmmExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    play_sound_impl(mut state, name_va, 0u64, flags & SND_LEGACY_FLAGS, false)
+}
+
+pub fn snd_play_sound_w(mut state: WinmmExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    play_sound_impl(mut state, name_va, 0u64, flags & SND_LEGACY_FLAGS, true)
+}

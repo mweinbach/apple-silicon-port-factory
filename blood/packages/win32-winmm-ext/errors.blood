@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs (lines 90-550).
+// Driver callbacks, multimedia errors, and task helpers adapted from Wine
+// 12.0-rc2, dlls/winmm/{driver.c,winmm.c,winmm.rc} and dlls/kernel32/sync.c.
+// Copyright 1993-1994 Martin Ayotte, 1998 Marcus Meissner,
+// 1998-2002 Eric Pouech, 1998 Andrew Taylor, 1998 Ove Kåven,
+// 1998 Alexandre Julliard, 2005 Dmitry Timoshkov,
+// 2011 Andrew Eikum for CodeWeavers. See LICENSE-LGPL-2.1.
+
+/// Multimedia error strings (`waveOutGetErrorTextA/W`, `waveInGetErrorTextA/W`,
+/// `midiOutGetErrorTextA/W`, `midiInGetErrorTextA/W`, `mciGetErrorStringA/W`),
+/// legacy task helpers (`mmGetCurrentTask`, `mmTaskCreate`, `mmTaskBlock`,
+/// `mmTaskYield`, `mmTaskSignal`), `mmsystemGetVersion`, `mciDriverNotify`,
+/// `DefDriverProc`, `DrvDefDriverProc`, and `DriverCallback`.
+namespace win32_winmm_ext
+
+/// `mmsystemGetVersion()`: legacy multimedia subsystem version 3.10 (`0x030A`).
+pub fn mmsystem_get_version() -> u32 {
+    0x030Au32
+}
+
+/// `mmGetCurrentTask()`: returns the current Win32 thread ID via `WinmmExtHost`.
+pub fn mm_get_current_task() -> u32 needs { WinmmExtHost } {
+    WinmmExtHost.current_thread_id()
+}
+
+/// `mmTaskCreate(lpfn, lph, dwInst)`: spawn a multimedia worker task.
+/// Returns `0` on success, `TASKERR_NOTASKSUPPORT` (`1`) for null callback,
+/// or `TASKERR_OUTOFMEMORY` (`2`) if thread creation fails (or host unavailable).
+pub fn mm_task_create(
+    callback: u64,
+    event_out_va: u64,
+    client: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if callback == 0u64 {
+        return TASKERR_NOTASKSUPPORT
+    }
+    let want_event = event_out_va != 0u64
+    let .Some(ev_handle) = WinmmExtHost.spawn_mm_task(callback, client, want_event) else {
+        return TASKERR_OUTOFMEMORY
+    }
+    if want_event {
+        let _ = guest_wr_u64(event_out_va, ev_handle)
+    }
+    0u32
+}
+
+/// `mmTaskBlock(h)`: pump caller thread messages until `WM_USER` (`0x0400`)
+/// or `WM_QUIT` / error.
+pub fn mm_task_block(_tid: u32) needs { WinmmExtHost } {
+    loop {
+        let .Some(msg) = WinmmExtHost.get_message_next() else {
+            return
+        }
+        if msg.result <= 0i32 {
+            if msg.result == 0i32 {
+                WinmmExtHost.post_quit_message((msg.wparam & 0xFFFF_FFFFu64).to_u32().cast_signed())
+            }
+            return
+        }
+        if msg.hwnd != 0u64 {
+            WinmmExtHost.dispatch_message(msg.hwnd, msg.message, msg.wparam, msg.lparam)
+        }
+        if msg.message == WM_USER {
+            return
+        }
+    }
+}
+
+/// `mmTaskYield()`: yield the current thread slice via `WinmmExtHost`.
+pub fn mm_task_yield() needs { WinmmExtHost } {
+    WinmmExtHost.yield_thread()
+}
+
+/// `mmTaskSignal(h)`: post `WM_USER` (`0x0400`) to thread `tid`.
+pub fn mm_task_signal(tid: u32) -> u32 needs { WinmmExtHost } {
+    if WinmmExtHost.post_thread_message(tid, WM_USER, 0u64, 0i64, true) { 1u32 } else { 0u32 }
+}
+
+/// `mciDriverNotify(hwndCallback, uDeviceID, uStatus)`: post `MM_MCINOTIFY` (`0x03B9`).
+pub fn mci_driver_notify(hwnd: u64, device_id: u32, status: u32) -> u32 needs { WinmmExtHost } {
+    if WinmmExtHost.post_message(hwnd, MM_MCINOTIFY, status.to_u64(), device_id.to_u64().cast_signed(), true) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// `DefDriverProc(dwDriverId, hdrvr, msg, lParam1, lParam2)`: default response
+/// for installable driver lifecycle messages.
+pub fn def_driver_proc(
+    _driver_id: u64,
+    _driver: u64,
+    msg: u32,
+    _p1: i64,
+    _p2: i64,
+) -> i64 {
+    match msg {
+        1u32 | 2u32 | 5u32 | 6u32 | 9u32 | 10u32 => 1i64
+        _ => 0i64
+    }
+}
+
+/// `DrvDefDriverProc`: alias for `DefDriverProc`.
+pub fn drv_def_driver_proc(
+    driver_id: u64,
+    driver: u64,
+    msg: u32,
+    p1: i64,
+    p2: i64,
+) -> i64 {
+    def_driver_proc(driver_id, driver, msg, p1, p2)
+}
+
+/// `DriverCallback(dwCallBack, dwFlags, hdrvr, msg, dwUser, dwParam1, dwParam2)`.
+/// `DCB_*` uses the low 3 bits (`1`=window, `2`=task/thread, `3`=function, `5`=event),
+/// unlike `CALLBACK_*` flags in `waveOutOpen`.
+pub fn driver_callback(
+    callback: u64,
+    flags: u32,
+    device: u64,
+    msg: u32,
+    user: u64,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { WinmmExtHost } {
+    if callback == 0u64 {
+        return 0u32
+    }
+    match flags & 7u32 {
+        1u32 => {
+            if WinmmExtHost.post_message(callback, msg, device, p1.cast_signed(), false) { 1u32 } else { 0u32 }
+        }
+        2u32 => {
+            let tid = (callback & 0xFFFF_FFFFu64).to_u32()
+            if WinmmExtHost.post_thread_message(tid, msg, device, p1.cast_signed(), false) { 1u32 } else { 0u32 }
+        }
+        3u32 => {
+            let _ = WinmmExtHost.call_guest(
+                callback,
+                device,
+                msg.to_u64(),
+                user,
+                p1,
+                p2,
+                0u64,
+                0u64,
+                0u64,
+            )
+            1u32
+        }
+        5u32 => {
+            if WinmmExtHost.set_event(callback) { 1u32 } else { 0u32 }
+        }
+        _ => 0u32
+    }
+}
+
+/// English STRINGTABLE from Wine `dlls/winmm/winmm.rc`, preserving resource gaps.
+pub fn multimedia_error(code: u32) -> Option<str> {
+    match code {
+        0u32 => .Some("The specified command was carried out.")
+        1u32 => .Some("Undefined external error.")
+        2u32 => .Some("A device ID has been used that is out of range for your system.")
+        3u32 => .Some("The driver was not enabled.")
+        4u32 => .Some("The specified device is already in use. Wait until it is free, and then try again.")
+        5u32 => .Some("The specified device handle is invalid.")
+        6u32 => .Some("There is no driver installed on your system!")
+        7u32 => .Some("Not enough memory available for this task. Quit one or more applications to increase available memory, and then try again.")
+        8u32 => .Some("This function is not supported. Use the Capabilities function to determine which functions and messages the driver supports.")
+        9u32 => .Some("An error number was specified that is not defined in the system.")
+        10u32 => .Some("An invalid flag was passed to a system function.")
+        11u32 => .Some("An invalid parameter was passed to a system function.")
+        32u32 => .Some("The specified format is not supported or cannot be translated. Use the Capabilities function to determine the supported formats.")
+        33u32 => .Some("Cannot perform this operation while media data is still playing. Reset the device, or wait until the data is finished playing.")
+        34u32 => .Some("The wave header was not prepared. Use the Prepare function to prepare the header, and then try again.")
+        35u32 => .Some("Cannot open the device without using the WAVE_ALLOWSYNC flag. Use the flag, and then try again.")
+        64u32 => .Some("The MIDI header was not prepared. Use the Prepare function to prepare the header, and then try again.")
+        65u32 => .Some("Cannot perform this operation while media data is still playing. Reset the device, or wait until the data is finished playing.")
+        66u32 => .Some("A MIDI map was not found. There may be a problem with the driver, or the MIDIMAP.CFG file may be corrupt or missing.")
+        67u32 => .Some("The port is transmitting data to the device. Wait until the data has been transmitted, and then try again.")
+        68u32 => .Some("The current MIDI Mapper setup refers to a MIDI device that is not installed on the system.")
+        69u32 => .Some("The current MIDI setup is damaged. Copy the original MIDIMAP.CFG file to the Windows SYSTEM directory, and then try again.")
+        257u32 => .Some("Invalid MCI device ID. Use the ID returned when opening the MCI device.")
+        259u32 => .Some("The driver cannot recognize the specified command parameter.")
+        261u32 => .Some("The driver cannot recognize the specified command.")
+        262u32 => .Some("There is a problem with your media device. Make sure it is working correctly or contact the device manufacturer.")
+        263u32 => .Some("The specified device is not open or is not recognized by MCI.")
+        264u32 => .Some("Not enough memory available for this task. Quit one or more applications to increase available memory, and then try again.")
+        265u32 => .Some("The device name is already being used as an alias by this application. Use a unique alias.")
+        266u32 => .Some("There is an undetectable problem in loading the specified device driver.")
+        267u32 => .Some("No command was specified.")
+        268u32 => .Some("The output string was too large to fit in the return buffer. Increase the size of the buffer.")
+        269u32 => .Some("The specified command requires a character-string parameter. Please provide one.")
+        270u32 => .Some("The specified integer is invalid for this command.")
+        271u32 => .Some("The device driver returned an invalid return type. Check with the device manufacturer about obtaining a new driver.")
+        272u32 => .Some("There is a problem with the device driver. Check with the device manufacturer about obtaining a new driver.")
+        273u32 => .Some("The specified command requires a parameter. Please supply one.")
+        274u32 => .Some("The MCI device you are using does not support the specified command.")
+        275u32 => .Some("Cannot find the specified file. Make sure the path and filename are correct.")
+        276u32 => .Some("The device driver is not ready.")
+        277u32 => .Some("A problem occurred in initializing MCI. Try restarting Windows.")
+        278u32 => .Some("There is a problem with the device driver. The driver has closed. Cannot access error.")
+        279u32 => .Some("Cannot use 'all' as the device name with the specified command.")
+        280u32 => .Some("Errors occurred in more than one device. Specify each command and device separately to determine which devices caused the error.")
+        281u32 => .Some("Cannot determine the device type from the given filename extension.")
+        282u32 => .Some("The specified parameter is out of range for the specified command.")
+        284u32 => .Some("The specified parameters cannot be used together.")
+        286u32 => .Some("Cannot save the specified file. Make sure you have enough disk space or are still connected to the network.")
+        287u32 => .Some("Cannot find the specified device. Make sure it is installed and that the device name is spelled correctly.")
+        288u32 => .Some("The specified device is now being closed. Wait a few seconds, and then try again.")
+        289u32 => .Some("The specified alias is already being used in this application. Use a unique alias.")
+        290u32 => .Some("The specified parameter is invalid for this command.")
+        291u32 => .Some("The device driver is already in use. To share it, use the 'shareable' parameter with each 'open' command.")
+        292u32 => .Some("The specified command requires an alias, file, driver, or device name. Please supply one.")
+        293u32 => .Some("The specified value for the time format is invalid. Refer to the MCI documentation for valid formats.")
+        294u32 => .Some("A closing double-quotation mark is missing from the parameter value. Please supply one.")
+        295u32 => .Some("A parameter or value was specified twice. Only specify it once.")
+        296u32 => .Some("The specified file cannot be played on the specified MCI device. The file may be corrupt, or not in the correct format.")
+        297u32 => .Some("A null parameter block was passed to MCI.")
+        298u32 => .Some("Cannot save an unnamed file. Supply a filename.")
+        299u32 => .Some("You must specify an alias when using the 'new' parameter.")
+        300u32 => .Some("Cannot use the 'notify' flag with auto-opened devices.")
+        301u32 => .Some("Cannot use a filename with the specified device.")
+        302u32 => .Some("Cannot carry out the commands in the order specified. Correct the command sequence, and then try again.")
+        303u32 => .Some("Cannot carry out the specified command on an auto-opened device. Wait until the device is closed, and then try again.")
+        304u32 => .Some("The filename is invalid. Make sure the filename is not longer than 8 characters, followed by a period and an extension.")
+        305u32 => .Some("Cannot specify extra characters after a string enclosed in quotation marks.")
+        306u32 => .Some("The specified device is not installed on the system. Use the Drivers option in Control Panel to install the device.")
+        307u32 => .Some("Cannot access the specified file or MCI device. Try changing directories or restarting your computer.")
+        308u32 => .Some("Cannot access the specified file or MCI device because the application cannot change directories.")
+        309u32 => .Some("Cannot access specified file or MCI device because the application cannot change drives.")
+        310u32 => .Some("Specify a device or driver name that is less than 79 characters.")
+        311u32 => .Some("Specify a device or driver name that is less than 69 characters.")
+        312u32 => .Some("The specified command requires an integer parameter. Please provide one.")
+        320u32 => .Some("All wave devices that can play files in the current format are in use. Wait until a wave device is free, and then try again.")
+        321u32 => .Some("Cannot set the current wave device for play back because it is in use. Wait until the device is free, and then try again.")
+        322u32 => .Some("All wave devices that can record files in the current format are in use. Wait until a wave device is free, and then try again.")
+        323u32 => .Some("Cannot set the current wave device for recording because it is in use. Wait until the device is free, and then try again.")
+        324u32 => .Some("Any compatible waveform playback device may be used.")
+        325u32 => .Some("Any compatible waveform recording device may be used.")
+        326u32 => .Some("No wave device that can play files in the current format is installed. Use the Drivers option to install the wave device.")
+        327u32 => .Some("The device you are trying to play to cannot recognize the current file format.")
+        328u32 => .Some("No wave device that can record files in the current format is installed. Use the Drivers option to install the wave device.")
+        329u32 => .Some("The device you are trying to record from cannot recognize the current file format.")
+        336u32 => .Some("The time formats of the \"song pointer\" and SMPTE are mutually exclusive. You can't use them together.")
+        337u32 => .Some("The specified MIDI port is already in use. Wait until it is free, and then try again.")
+        338u32 => .Some("The specified MIDI device is not installed on the system. Use the Drivers option from the Control Panel to install a MIDI device.")
+        339u32 => .Some("The current MIDI Mapper setup refers to a MIDI device that is not installed on the system.")
+        340u32 => .Some("An error occurred with the specified port.")
+        341u32 => .Some("All multimedia timers are being used by other applications. Quit one of these applications, and then try again.")
+        342u32 => .Some("The system doesn't have a current MIDI port specified.")
+        343u32 => .Some("The system has no installed MIDI devices. Use the Drivers option from the Control Panel to install a MIDI driver.")
+        346u32 => .Some("There is no display window.")
+        347u32 => .Some("Could not create or use window.")
+        348u32 => .Some("Cannot read the specified file. Make sure the file is still present, or check your disk or network connection.")
+        349u32 => .Some("Cannot write to the specified file. Make sure you have enough disk space or are still connected to the network.")
+        _ => .None
+    }
+}
+
+/// All messages in `multimedia_error` are pure ASCII. Writes `n = min(len, cap - 1)`
+/// code units plus a trailing NUL using unaligned guest writes, returning `true` iff `n > 0`.
+priv fn copy_error_text(
+    dst: u64,
+    cap: u32,
+    text: str,
+    wide: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 {
+        return false
+    }
+    let cap_u = (cap - 1u32).to_u64()
+    let tlen = text.len()
+    let n = if tlen < cap_u { tlen } else { cap_u }
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let total_bytes = std.u64.checked_mul(n + 1u64, width) catch {
+        std.Overflow { .. } => return false
+    }
+    if !is_valid_guest_range(dst, total_bytes) {
+        return false
+    }
+    if wide {
+        let buf = std.bytes.Bytes.with_capacity(total_bytes)
+        for i in 0u64..n {
+            buf.push_u16_le(text.byte(i).to_u16())
+        }
+        buf.push_u16_le(0u16)
+        if !guest_write_bytes(dst, buf.view_of()) {
+            return false
+        }
+    } else {
+        let buf = std.bytes.Bytes.with_capacity(total_bytes)
+        for i in 0u64..n {
+            buf.push_byte(text.byte(i))
+        }
+        buf.push_byte(0u8)
+        if !guest_write_bytes(dst, buf.view_of()) {
+            return false
+        }
+    }
+    n > 0u64
+}
+
+priv fn device_error_text(
+    code: u32,
+    dst: u64,
+    cap: u32,
+    midi: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    if cap == 0u32 {
+        return MMSYSERR_NOERROR
+    }
+    let in_range = if midi {
+        code <= 21u32 || (code >= 64u32 && code <= 71u32)
+    } else {
+        code <= 21u32 || (code >= 32u32 && code <= 35u32)
+    }
+    if in_range {
+        if multimedia_error(code) is .Some(text) {
+            // LoadStringW terminates a one-WCHAR buffer but reports zero chars;
+            // the ANSI adapter only converts successful results.
+            if cap == 1u32 && !wide {
+                return MMSYSERR_BADERRNUM
+            }
+            if copy_error_text(dst, cap, text, wide) {
+                return MMSYSERR_NOERROR
+            }
+        }
+    }
+    MMSYSERR_BADERRNUM
+}
+
+pub fn wave_out_get_error_text_a(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, false, false)
+}
+
+pub fn wave_out_get_error_text_w(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, false, true)
+}
+
+pub fn wave_in_get_error_text_a(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, false, false)
+}
+
+pub fn wave_in_get_error_text_w(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, false, true)
+}
+
+pub fn midi_out_get_error_text_a(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, true, false)
+}
+
+pub fn midi_out_get_error_text_w(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, true, true)
+}
+
+pub fn midi_in_get_error_text_a(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, true, false)
+}
+
+pub fn midi_in_get_error_text_w(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_error_text(code, dst, cap, true, true)
+}
+
+pub fn mci_get_error_string_a(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if code >= 256u32 {
+        if multimedia_error(code) is .Some(text) {
+            if copy_error_text(dst, cap, text, false) {
+                return 1u32
+            }
+        }
+    }
+    0u32
+}
+
+pub fn mci_get_error_string_w(code: u32, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if code >= 256u32 {
+        if multimedia_error(code) is .Some(text) {
+            if copy_error_text(dst, cap, text, true) {
+                return 1u32
+            }
+        }
+    }
+    0u32
+}

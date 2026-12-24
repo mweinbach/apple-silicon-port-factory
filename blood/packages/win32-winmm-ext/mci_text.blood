@@ -1,0 +1,979 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm/mci.rs (lines 1100-1829)
+// and crates/win32-rt/src/misc/winmm/mci/system.rs.
+// Adapted from Wine 12.0-rc2 dlls/winmm/{mci.c,winmm_res.rc,tests/mci.c}
+// and include/mmsystem.h. Copyright 1994 Martin Ayotte,
+// 1998-2000, 2005 Eric Pouech, and the Wine project. See LICENSE-LGPL-2.1.
+
+/// MCI string command parser, custom `RT_RCDATA` command resource tables
+/// (`mciLoadCommandResource`, `mciFreeCommandResource`), system commands
+/// (`break`, `sound`), `mciExecute`, and full `mci_send_string_a/w`.
+namespace win32_winmm_ext
+
+@derive(Copy, Eq, Show)
+pub enum MciResOptionKind {
+    Flag
+    Integer
+    Constant
+    Other
+}
+
+pub struct MciResChoice {
+    pub label: str
+    pub value: u32
+}
+
+pub struct MciResOption {
+    pub opt_kind: MciResOptionKind
+    pub key: str
+    pub bit: u32
+    pub choices: Vec<MciResChoice>
+}
+
+pub struct MciResVerb {
+    pub name: str
+    pub msg: u32
+    pub result: Option<u32>
+    pub options: Vec<MciResOption>
+}
+
+pub struct MciResourceTable {
+    pub gen: u64
+    pub kind: u32
+    pub verbs: Vec<MciResVerb>
+}
+
+pub fn mci_lookup_table_ref(state: WinmmExtState, index: u32) -> (u32, u64) {
+    if index == 0u32 || (index - 1u32).to_u64() >= state.mci_tables.len() {
+        return (MCI_NO_TABLE, 0u64)
+    }
+    if state.mci_tables[(index - 1u32).to_u64()] is .Some(t) {
+        return (index, t.gen)
+    }
+    (MCI_NO_TABLE, 0u64)
+}
+
+priv fn mci_parse_resource_table(kind: u32, gen: u64, data: [u8]) -> Option<MciResourceTable> {
+    let verbs: Vec<MciResVerb> = []
+    let has_cur = false
+    let cur_name: str = ""
+    let cur_msg: u32 = 0u32
+    let cur_result: Option<u32> = .None
+    let cur_opts: Vec<MciResOption> = []
+    let in_const = false
+    let pos: u64 = 0u64
+    while pos + 8u64 <= data.len() {
+        let nul_pos: Option<u64> = .None
+        let scan = pos
+        while scan + 1u64 < data.len() {
+            if data[scan] == 0u8 && data[scan + 1u64] == 0u8 {
+                nul_pos = .Some(scan)
+                break
+            }
+            scan += 2u64
+        }
+        let .Some(np) = nul_pos else { return .None }
+        let n = np - pos
+        if np + 8u64 > data.len() {
+            return .None
+        }
+        let name_buf = std.bytes.Bytes.with_capacity(n)
+        for i in 0u64..n { name_buf.push_byte(data[pos + i]) }
+        let .Ok(decoded) = try win32_rt_base.utf16le_to_utf8(name_buf.view_of()) else { return .None }
+        let name = ascii_lower(decoded.trim())
+        let flags = le_u32(data, np + 2u64)
+        let entry = le_u16(data, np + 6u64)
+        pos = np + 8u64
+        let is_term = name.is_empty() && flags == 0u32
+        if entry == 0u16 && !has_cur && !name.is_empty() && flags != 0u32 {
+            has_cur = true
+            cur_name = move name
+            cur_msg = flags
+            cur_result = .None
+            cur_opts = []
+        } else if entry == 3u16 && is_term && !in_const {
+            if !has_cur { return .None }
+            for v in verbs {
+                if v.name == cur_name { return .None }
+            }
+            verbs.push(MciResVerb { name: cur_name.clone(), msg: cur_msg, result: cur_result, options: move cur_opts })
+            has_cur = false
+            cur_opts = []
+        } else if entry == 6u16 && is_term && !has_cur && !verbs.is_empty() {
+            return .Some(MciResourceTable { gen, kind, verbs: move verbs })
+        } else {
+            if !has_cur { return .None }
+            if entry == 4u16 && name.is_empty() && cur_opts.is_empty() && cur_result.is_none() {
+                cur_result = .Some(flags)
+            } else if entry == 8u16 && !in_const {
+                in_const = true
+                cur_opts.push(MciResOption { opt_kind: .Constant, key: move name, bit: flags, choices: [] })
+            } else if entry == 9u16 && is_term && in_const {
+                in_const = false
+            } else if in_const && !name.is_empty() && (entry == 2u16 || (entry >= 10u16 && entry <= 13u16)) {
+                if cur_opts.is_empty() { return .None }
+                let last_i = cur_opts.len() - 1u64
+                if cur_opts[last_i].opt_kind is .Constant {
+                    cur_opts[last_i].choices.push(MciResChoice { label: move name, value: flags })
+                } else {
+                    return .None
+                }
+            } else if entry == 5u16 && !in_const && !name.is_empty() {
+                cur_opts.push(MciResOption { opt_kind: .Flag, key: move name, bit: flags, choices: [] })
+            } else if entry == 2u16 && !name.is_empty() {
+                cur_opts.push(MciResOption { opt_kind: .Integer, key: move name, bit: flags, choices: [] })
+            } else if entry == 1u16 && !in_const {
+                cur_opts.push(MciResOption { opt_kind: .Other, key: "", bit: 0u32, choices: [] })
+            } else if !in_const && !name.is_empty() && (entry == 7u16 || (entry >= 10u16 && entry <= 13u16)) {
+                cur_opts.push(MciResOption { opt_kind: .Other, key: "", bit: 0u32, choices: [] })
+            } else {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn mci_load_command_resource(
+    mut state: WinmmExtState,
+    module: u64,
+    name_va: u64,
+    kind: u32,
+) -> u32 needs { WinmmExtHost } {
+    let .Some(bytes) = WinmmExtHost.load_resource_bytes(module, "", 10u32, name_va, true, 1_048_576u64) else {
+        return MCI_NO_TABLE
+    }
+    let gen = state.next_mci_table_gen
+    state.next_mci_table_gen = gen + 1u64
+    let .Some(table) = mci_parse_resource_table(kind, gen, bytes.view_of()) else {
+        return MCI_NO_TABLE
+    }
+    for i in 0u64..state.mci_tables.len() {
+        if state.mci_tables[i].is_none() {
+            state.mci_tables[i] = .Some(move table)
+            return i.to_u32() + 1u32
+        }
+    }
+    MCI_NO_TABLE
+}
+
+pub fn mci_free_command_resource(mut state: WinmmExtState, index: u32) -> u32 {
+    if index == 0u32 { return 0u32 }
+    let i = (index - 1u32).to_u64()
+    if i >= state.mci_tables.len() { return 0u32 }
+    if state.mci_tables[i].is_some() {
+        state.mci_tables[i] = .None
+        return 1u32
+    }
+    0u32
+}
+
+priv fn mci_prefix(args: [str], start: u64, key: str) -> Option<u64> {
+    let pos = start
+    let ki: u64 = 0u64
+    while ki < key.len() {
+        while ki < key.len() && is_ascii_ws(key.byte(ki)) { ki += 1u64 }
+        if ki >= key.len() { break }
+        let tok_s = ki
+        while ki < key.len() && !is_ascii_ws(key.byte(ki)) { ki += 1u64 }
+        if pos >= args.len() || args[pos] != key[tok_s..ki] {
+            return .None
+        }
+        pos += 1u64
+    }
+    .Some(pos)
+}
+
+priv fn mci_flag_add(flags: u32, bit: u32) -> Result<u32, u32> {
+    if (flags & bit) != 0u32 { return .Err(MCI_DUPLICATE_FLAGS) }
+    .Ok(flags | bit)
+}
+
+priv fn mci_res_verb_operation(verb: MciResVerb, args: [str], common_in: u32) -> Result<(MciOperation, u32), u32> {
+    let common = common_in
+    let is_custom = false
+    let cmd_bytes = make_zero_vec(64u64)
+    let offsets: Vec<u64> = []
+    let std_ok = (verb.msg == MCI_STATUS && (verb.result == .Some(2u32) || verb.result == .Some(13u32)))
+        || (verb.msg == MCI_CAPS && verb.result == .Some(2u32))
+        || ((verb.msg == MCI_SET || verb.msg == MCI_SEEK || verb.msg == MCI_CUE) && verb.result.is_none())
+        || (verb.msg == MCI_INFO && verb.result == .Some(1u32))
+    if !std_ok {
+        if !mci_inst_private_message(verb.msg) {
+            return .Err(MCI_UNSUPPORTED)
+        }
+        is_custom = true
+        let off: u64 = match verb.result {
+            .None => 8u64
+            .Some(2u32) => 12u64
+            .Some(13u32) => 16u64
+            _ => return .Err(MCI_UNSUPPORTED)
+        }
+        for opt in verb.options {
+            offsets.push(off)
+            match opt.opt_kind {
+                .Flag => {
+                    if opt.bit == 0u32 { return .Err(MCI_UNSUPPORTED) }
+                }
+                .Integer | .Constant => {
+                    if opt.bit == 0u32 || (opt.bit & (MCI_F_WAIT | MCI_F_NOTIFY)) != 0u32 {
+                        return .Err(MCI_UNSUPPORTED)
+                    }
+                    off += 4u64
+                    if off > 64u64 { return .Err(MCI_OVERFLOW) }
+                }
+                .Other => return .Err(MCI_UNSUPPORTED)
+            }
+        }
+    }
+    let bits: u32 = 0u32
+    let item: Option<u32> = .None
+    let track: Option<u32> = .None
+    let pos: u64 = 0u64
+    while pos < args.len() {
+        let matched = false
+        let m_idx: u64 = 0u64
+        let m_next: u64 = pos
+        let m_bit: u32 = 0u32
+        let m_val: Option<u32> = .None
+        for oi in 0u64..verb.options.len() {
+            let opt = verb.options[oi]
+            match opt.opt_kind {
+                .Flag => {
+                    if mci_prefix(args, pos, opt.key) is .Some(np) {
+                        matched = true
+                        m_idx = oi
+                        m_next = np
+                        m_bit = opt.bit
+                        m_val = .None
+                        break
+                    }
+                }
+                .Integer => {
+                    if mci_prefix(args, pos, opt.key) is .Some(np) {
+                        if np >= args.len() { return .Err(MCI_BAD_INTEGER) }
+                        let num = mci_dword(args[np])?
+                        matched = true
+                        m_idx = oi
+                        m_next = np + 1u64
+                        m_bit = opt.bit
+                        m_val = .Some(num)
+                        break
+                    }
+                }
+                .Constant => {
+                    if mci_prefix(args, pos, opt.key) is .Some(np) {
+                        let found_c = false
+                        for ch in opt.choices {
+                            if mci_prefix(args, np, ch.label) is .Some(tp) {
+                                matched = true
+                                found_c = true
+                                m_idx = oi
+                                m_next = tp
+                                m_bit = opt.bit
+                                m_val = .Some(ch.value)
+                                break
+                            }
+                        }
+                        if found_c { break }
+                        if np < args.len() {
+                            if mci_dword(args[np]) is .Ok(num) {
+                                matched = true
+                                m_idx = oi
+                                m_next = np + 1u64
+                                m_bit = opt.bit
+                                m_val = .Some(num)
+                                break
+                            }
+                        }
+                    }
+                }
+                .Other => {}
+            }
+        }
+        if !matched { return .Err(MCI_BAD_KEYWORD) }
+        pos = m_next
+        if (m_bit == MCI_F_NOTIFY || m_bit == MCI_F_WAIT) && m_val.is_none() {
+            common = mci_flag_add(common, m_bit)?
+            continue
+        }
+        bits = mci_flag_add(bits, m_bit)?
+        if is_custom {
+            if m_val is .Some(v) {
+                put_le_u32(mut cmd_bytes, offsets[m_idx], v)
+            }
+        } else if m_bit == MCI_F_TRACK {
+            track = m_val
+        } else if m_val is .Some(v) {
+            if item.is_some() { return .Err(MCI_INCOMPATIBLE) }
+            item = .Some(v)
+        }
+    }
+    if is_custom {
+        if (bits & (MCI_F_WAIT | MCI_F_NOTIFY)) != 0u32 { return .Err(MCI_BAD_KEYWORD) }
+        return .Ok((.Driver { cmd: MciDriverCommand { msg: verb.msg, flags: bits, result: verb.result, bytes: move cmd_bytes } }, common))
+    }
+    let op: MciOperation = if verb.msg == MCI_STATUS && (bits & MCI_F_ITEM) != 0u32 && (bits & ((MCI_F_ITEM | MCI_F_START | MCI_F_TRACK) ^ std.u32.MAX)) == 0u32 {
+        let .Some(iv) = item else { return .Err(MCI_MISSING_PARAMETER) }
+        .Status { item: iv, start: (bits & MCI_F_START) != 0u32, track }
+    } else if verb.msg == MCI_CAPS && bits == MCI_F_ITEM {
+        let .Some(iv) = item else { return .Err(MCI_MISSING_PARAMETER) }
+        .Capability { item: iv }
+    } else if verb.msg == MCI_SET && bits == MCI_F_TIME_FORMAT {
+        let .Some(iv) = item else { return .Err(MCI_MISSING_PARAMETER) }
+        let s = mci_settings_empty()
+        s.time_format = .Some(iv)
+        .Set { settings: s }
+    } else if verb.msg == MCI_SET && bits == MCI_F_WAVE_OUTPUT {
+        let .Some(iv) = item else { return .Err(MCI_MISSING_PARAMETER) }
+        let s = mci_settings_empty()
+        s.output = .Some(iv)
+        .Set { settings: s }
+    } else if verb.msg == MCI_SET && bits == MCI_F_ANY_OUTPUT {
+        let s = mci_settings_empty()
+        s.any_output = true
+        .Set { settings: s }
+    } else if verb.msg == MCI_CUE && (bits == 0u32 || bits == MCI_F_WAVE_OUTPUT || bits == MCI_F_WAVE_INPUT) {
+        .Cue { direction: bits }
+    } else if verb.msg == MCI_SEEK && bits == MCI_F_TO {
+        let .Some(iv) = item else { return .Err(MCI_MISSING_PARAMETER) }
+        .Seek { target: .Time { t: iv } }
+    } else if verb.msg == MCI_SEEK && bits == MCI_F_SEEK_START {
+        .Seek { target: .Start }
+    } else if verb.msg == MCI_SEEK && bits == MCI_F_SEEK_END {
+        .Seek { target: .End }
+    } else if verb.msg == MCI_INFO && (bits == MCI_F_FILE || bits == MCI_F_PRODUCT || bits == MCI_F_WAVE_OUTPUT) {
+        .Info { item: bits }
+    } else if bits == 0u32 {
+        return .Err(MCI_MISSING_PARAMETER)
+    } else {
+        return .Err(MCI_UNSUPPORTED)
+    }
+    .Ok((move op, common))
+}
+
+priv fn mci_resource_operation(state: WinmmExtState, id: u32, verb: str, args: [str], common: u32) -> Option<Result<(MciOperation, u32), u32>> {
+    if id == 0u32 || id == MCI_ALL { return .None }
+    let .Some(idx) = mci_find_idx(state, id) else { return .None }
+    let kind: u32 = MCI_WAVE_AUDIO
+    let spec_slot: u32 = MCI_NO_TABLE
+    let spec_gen: u64 = 0u64
+    if state.mci_devices[idx].installed is .Some(inst) {
+        kind = inst.kind
+        spec_slot = inst.table_slot
+        spec_gen = inst.table_gen
+    }
+    if spec_slot != MCI_NO_TABLE && spec_slot > 0u32 {
+        let ti = (spec_slot - 1u32).to_u64()
+        if ti < state.mci_tables.len() {
+            if state.mci_tables[ti] is .Some(tbl) {
+                if tbl.gen == spec_gen {
+                    for v in tbl.verbs {
+                        if v.name == verb {
+                            return .Some(mci_res_verb_operation(v, args, common))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for slot_opt in state.mci_tables {
+        if slot_opt is .Some(tbl) {
+            if tbl.kind == kind {
+                for v in tbl.verbs {
+                    if v.name == verb {
+                        return .Some(mci_res_verb_operation(v, args, common))
+                    }
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+// --- Break and sound system commands ---
+
+priv fn mci_set_break(mut state: WinmmExtState, id: u32, key: Option<u32>, window: Option<u64>) -> Result<MciReply, u32> needs { WinmmExtHost } {
+    if id == MCI_ALL { return .Err(MCI_CANNOT_USE_ALL) }
+    if key is .Some(vk) {
+        if vk < 1u32 || vk > 254u32 { return .Err(MCI_OUT_OF_RANGE) }
+    }
+    let owner = WinmmExtHost.current_thread_id()
+    let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
+    if state.mci_devices[idx].creator != owner { return .Err(MCI_INVALID_NAME) }
+    let bk = MciBreakKey { key: key ?? 0u32, window }
+    let ys = state.mci_devices[idx].yield_state
+    ys.key = .Some(bk)
+    let def_va = state_thunk_va(state, THUNK_ID_MCI_DEFAULT_YIELD)
+    if ys.proc_va == def_va {
+        let wlo = ((window ?? 0u64) & 0xFFFFu64).to_u32()
+        ys.data = bk.key | (wlo << 16)
+    }
+    state.mci_devices[idx].yield_state = ys
+    .Ok(.Empty)
+}
+
+pub fn mci_break_command(mut state: WinmmExtState, id: u32, flags: u32, p: [u8]) -> Result<MciReply, u32> needs { WinmmExtHost } {
+    let allowed = MCI_F_BREAK_KEY | MCI_F_BREAK_HWND | MCI_F_BREAK_OFF
+    if (flags & (allowed ^ std.u32.MAX)) != 0u32 { return .Err(MCI_BAD_KEYWORD) }
+    if flags == MCI_F_BREAK_OFF { return mci_set_break(mut state, id, .None, .None) }
+    if (flags & MCI_F_BREAK_OFF) != 0u32 { return .Err(MCI_INCOMPATIBLE) }
+    if (flags & MCI_F_BREAK_KEY) == 0u32 { return .Err(MCI_MISSING_PARAMETER) }
+    let win: Option<u64> = if (flags & MCI_F_BREAK_HWND) != 0u32 { .Some(le_u64(p, 12u64)) } else { .None }
+    mci_set_break(mut state, id, .Some(le_u32(p, 8u64)), win)
+}
+
+priv fn mci_break_text(mut state: WinmmExtState, id: u32, args: [str]) -> Result<MciReply, u32> needs { WinmmExtHost } {
+    if id == 0u32 { return .Err(MCI_INVALID_NAME) }
+    if args.is_empty() { return .Err(MCI_MISSING_PARAMETER) }
+    if args[0u64] == "off" {
+        return if args.len() == 1u64 { mci_set_break(mut state, id, .None, .None) } else { .Err(MCI_INCOMPATIBLE) }
+    }
+    if args[0u64] == "on" {
+        if args.len() == 1u64 { return .Err(MCI_BAD_INTEGER) }
+        if args.len() > 2u64 { return .Err(MCI_INCOMPATIBLE) }
+        let vk = mci_dword(args[1u64])?
+        return mci_set_break(mut state, id, .Some(vk), .None)
+    }
+    .Err(MCI_BAD_KEYWORD)
+}
+
+priv fn mci_sound_play(mut state: WinmmExtState, name: Option<str>, wait: bool) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let mode = if wait { 0u32 } else { SND_ASYNC }
+    let ok: u32 = match name {
+        .Some(alias) => {
+            if alias.is_empty() { return .Err(MCI_INVALID_NAME) }
+            play_sound_str(mut state, alias, SND_ALIAS | mode)
+        }
+        .None => {
+            // "SD" in little-endian = 0x4453 (SND_ALIAS_SYSTEMDEFAULT)
+            play_sound_w(mut state, 0x4453u64, 0u64, SND_ALIAS_ID | mode)
+        }
+    }
+    if ok == 0u32 { return .Err(MCI_HARDWARE) }
+    .Ok(.Empty)
+}
+
+priv fn mci_sound_command(mut state: WinmmExtState, flags: u32, p: [u8], wide: bool, wait: bool) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let name: Option<str> = if flags == 0u32 {
+        .None
+    } else if flags == MCI_F_SOUND_NAME {
+        .Some(mci_enc_read(le_u64(p, 8u64), wide)?)
+    } else {
+        return .Err(MCI_BAD_KEYWORD)
+    }
+    mci_sound_play(mut state, name, wait)
+}
+
+priv fn mci_sound_text(mut state: WinmmExtState, args: [str], hwnd: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let flags: u32 = 0u32
+    let name: Option<str> = .None
+    for arg in args {
+        if eq_ignore_ascii_case(arg, "notify") {
+            flags = mci_flag_add(flags, MCI_F_NOTIFY)?
+        } else if eq_ignore_ascii_case(arg, "wait") {
+            flags = mci_flag_add(flags, MCI_F_WAIT)?
+        } else if flags == 0u32 && name.is_none() {
+            name = .Some(arg.clone())
+        } else {
+            return .Err(MCI_BAD_KEYWORD)
+        }
+    }
+    let reply = mci_sound_play(mut state, name, (flags & MCI_F_WAIT) != 0u32)?
+    if (flags & MCI_F_NOTIFY) != 0u32 {
+        mci_reply_notify(mut state, reply, 0u32, hwnd, true)
+    }
+    .Ok(())
+}
+
+// --- Tokenizer & numeric parser ---
+
+pub fn mci_words(command: str) -> Result<Vec<str>, u32> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = command.len()
+    while i < n {
+        while i < n && is_ascii_ws(command.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        if command.byte(i) == 0x22u8 {
+            let start = i + 1u64
+            let j = start
+            while j < n && command.byte(j) != 0x22u8 { j += 1u64 }
+            if j >= n { return .Err(MCI_MISSING_QUOTE) }
+            let after = j + 1u64
+            if after < n && !is_ascii_ws(command.byte(after)) { return .Err(MCI_EXTRA_CHARS) }
+            out.push(command[start..j].clone())
+            i = after
+        } else {
+            let start = i
+            while i < n && !is_ascii_ws(command.byte(i)) { i += 1u64 }
+            out.push(command[start..i].clone())
+        }
+    }
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn wrapping_neg_u32(v: u32) -> u32 {
+    0u32 - v
+}
+
+pub fn mci_dword(word: str) -> Result<u32, u32> {
+    let has_colon = false
+    for i in 0u64..word.len() {
+        if word.byte(i) == 0x3Au8 { has_colon = true; break }
+    }
+    if !has_colon {
+        let neg = !word.is_empty() && word.byte(0u64) == 0x2Du8
+        let digits = if neg { word[1u64..word.len()] } else { word }
+        if digits.is_empty() { return .Err(MCI_BAD_INTEGER) }
+        for i in 0u64..digits.len() {
+            if !is_ascii_digit(digits.byte(i)) { return .Err(MCI_BAD_INTEGER) }
+        }
+        let val = std.num.parse_u64(digits) catch { _ => return .Err(MCI_BAD_INTEGER) }
+        if val > 0xFFFF_FFFFu64 { return .Err(MCI_BAD_INTEGER) }
+        let u = val.to_u32()
+        return .Ok(if neg { wrapping_neg_u32(u) } else { u })
+    }
+    let any_digit = false
+    for i in 0u64..word.len() {
+        if is_ascii_digit(word.byte(i)) { any_digit = true; break }
+    }
+    if !any_digit { return .Err(MCI_BAD_INTEGER) }
+    let result: u32 = 0u32
+    let parts = word.split(":")
+    if parts.len() > 4u64 { return .Err(MCI_BAD_INTEGER) }
+    for pi in 0u64..parts.len() {
+        let part = parts[pi]
+        for ci in 0u64..part.len() {
+            if !is_ascii_digit(part.byte(ci)) { return .Err(MCI_BAD_INTEGER) }
+        }
+        if !part.is_empty() {
+            let v = std.num.parse_u64(part) catch { _ => return .Err(MCI_BAD_INTEGER) }
+            if v > 255u64 { return .Err(MCI_BAD_INTEGER) }
+            result = result | (v.to_u32() << (8u32 * pi.to_u32()))
+        }
+    }
+    .Ok(result)
+}
+
+priv fn mci_text_open(name: str, args: [str], start: u64) -> Result<(MciOpen, u32), u32> {
+    if eq_ignore_ascii_case(name, "all") { return .Err(MCI_CANNOT_USE_ALL) }
+    let is_new = eq_ignore_ascii_case(name, "new")
+    let o = if is_new {
+        let t = mci_open_empty()
+        t.file = .Some("")
+        move t
+    } else {
+        mci_open_named(name)
+    }
+    let flags: u32 = 0u32
+    let i = start
+    while i < args.len() {
+        let key = ascii_lower(args[i])
+        i += 1u64
+        if key == "type" {
+            if o.kind.is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+            if i >= args.len() { return .Err(MCI_MISSING_STRING) }
+            o.kind = .Some(args[i].clone())
+            i += 1u64
+        } else if key == "element" {
+            if o.file.is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+            if i >= args.len() { return .Err(MCI_MISSING_STRING) }
+            o.file = .Some(args[i].clone())
+            i += 1u64
+        } else if key == "alias" {
+            if o.alias.is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+            if i >= args.len() { return .Err(MCI_MISSING_STRING) }
+            o.alias = .Some(args[i].clone())
+            i += 1u64
+        } else if key == "shareable" {
+            flags = mci_flag_add(flags, MCI_F_SHAREABLE)?
+            o.shareable = true
+        } else if key == "wait" {
+            flags = mci_flag_add(flags, MCI_F_WAIT)?
+        } else if key == "notify" {
+            flags = mci_flag_add(flags, MCI_F_NOTIFY)?
+        } else {
+            return .Err(MCI_BAD_KEYWORD)
+        }
+    }
+    if is_new && o.alias.is_none() { return .Err(MCI_NEW_REQUIRES_ALIAS) }
+    if is_new && o.kind.is_none() { return .Err(MCI_MISSING_DEVICE) }
+    .Ok((move o, flags))
+}
+
+priv fn mci_text_sysinfo(state: WinmmExtState, name: str, id: u32, args: [str]) -> Result<(u32, MciReply), u32> needs { WinmmExtHost } {
+    let flags: u32 = 0u32
+    let number: u32 = 0u32
+    let i: u64 = 0u64
+    while i < args.len() {
+        let k = args[i]
+        i += 1u64
+        if k == "open" { flags = mci_flag_add(flags, MCI_F_OPEN_ONLY)? }
+        else if k == "quantity" { flags = mci_flag_add(flags, MCI_F_QUANTITY)? }
+        else if k == "installname" { flags = mci_flag_add(flags, MCI_F_INSTALLNAME)? }
+        else if k == "name" {
+            flags = mci_flag_add(flags, MCI_F_NAME)?
+            if i >= args.len() { return .Err(MCI_BAD_INTEGER) }
+            number = mci_dword(args[i])?
+            i += 1u64
+        } else {
+            return .Err(MCI_BAD_KEYWORD)
+        }
+    }
+    let target: u32 = id
+    let kind: u32 = 0u32
+    if id != MCI_ALL && (flags & MCI_F_INSTALLNAME) == 0u32 {
+        let k_opt = mci_standard_type(name)
+        if k_opt.is_none() {
+            for d in state.mci_devices {
+                if eq_ignore_ascii_case(mci_install_name(d), name) {
+                    k_opt = .Some(mci_device_type(d))
+                    break
+                }
+            }
+        }
+        let .Some(kv) = k_opt else { return .Err(MCI_TYPE_REQUIRED) }
+        target = 0u32
+        kind = kv
+    }
+    let reply = mci_sysinfo(state, target, kind, flags, number)?
+    .Ok((target, move reply))
+}
+
+priv fn mci_text_status(args: [str]) -> Result<MciOperation, u32> {
+    let result: Option<u32> = .None
+    let track: Option<u32> = .None
+    let start = false
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let w = args[i]
+        if w == "start" {
+            if start { return .Err(MCI_DUPLICATE_FLAGS) }
+            start = true
+            i += 1u64
+            continue
+        }
+        if w == "track" {
+            if track.is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+            if i + 1u64 >= n { return .Err(MCI_BAD_INTEGER) }
+            track = .Some(mci_dword(args[i + 1u64])?)
+            i += 2u64
+            continue
+        }
+        let item: u32 = 0u32
+        let adv: u64 = 1u64
+        if w == "length" { item = 1u32 }
+        else if w == "position" { item = 2u32 }
+        else if w == "number" && i + 2u64 < n && args[i + 1u64] == "of" && args[i + 2u64] == "tracks" { item = 3u32; adv = 3u64 }
+        else if w == "mode" { item = 4u32 }
+        else if w == "media" && i + 1u64 < n && args[i + 1u64] == "present" { item = 5u32; adv = 2u64 }
+        else if w == "time" && i + 1u64 < n && args[i + 1u64] == "format" { item = 6u32; adv = 2u64 }
+        else if w == "ready" { item = 7u32 }
+        else if w == "current" && i + 1u64 < n && args[i + 1u64] == "track" { item = 8u32; adv = 2u64 }
+        else if w == "format" && i + 1u64 < n && args[i + 1u64] == "tag" { item = 0x4001u32; adv = 2u64 }
+        else if w == "channels" { item = 0x4002u32 }
+        else if w == "samplespersec" { item = 0x4003u32 }
+        else if w == "bytespersec" { item = 0x4004u32 }
+        else if w == "alignment" { item = 0x4005u32 }
+        else if w == "bitspersample" { item = 0x4006u32 }
+        else if w == "output" { item = MCI_F_WAVE_OUTPUT }
+        else if w == "level" || w == "input" { return .Err(MCI_UNSUPPORTED) }
+        else {
+            item = match mci_dword(w) { .Ok(v) => v, .Err(_) => return .Err(MCI_BAD_CONSTANT) }
+        }
+        if result.is_some() { return .Err(MCI_INCOMPATIBLE) }
+        result = .Some(item)
+        i += adv
+    }
+    let .Some(iv) = result else { return .Err(MCI_MISSING_PARAMETER) }
+    .Ok(.Status { item: iv, start, track })
+}
+
+priv fn mci_text_set(args: [str]) -> Result<MciOperation, u32> {
+    if args.is_empty() { return .Err(MCI_MISSING_PARAMETER) }
+    let s = mci_settings_empty()
+    let fmt_names: [str; 6] = ["format tag", "channels", "samplespersec", "bytespersec", "alignment", "bitspersample"]
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let hit_fmt = false
+        for fi in 0u64..6u64 {
+            if mci_prefix(args, i, fmt_names[fi]) is .Some(np) {
+                if np >= n { return .Err(MCI_BAD_INTEGER) }
+                let val: u32 = if fi == 0u64 && args[np] == "pcm" {
+                    WAVE_FORMAT_PCM.to_u32()
+                } else if fi == 0u64 {
+                    match mci_dword(args[np]) { .Ok(v) => v, .Err(_) => return .Err(MCI_BAD_CONSTANT) }
+                } else {
+                    mci_dword(args[np])?
+                }
+                if mci_settings_get_fmt(s, fi).is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+                mci_settings_set_fmt(mut s, fi, val)
+                i = np + 1u64
+                hit_fmt = true
+                break
+            }
+        }
+        if hit_fmt { continue }
+        let w = args[i]
+        if w == "time" && i + 2u64 < n && args[i + 1u64] == "format" {
+            if s.time_format.is_some() { return .Err(MCI_INCOMPATIBLE) }
+            let f = args[i + 2u64]
+            let tf: u32 = if f == "milliseconds" || f == "ms" {
+                MCI_MILLISECONDS
+            } else if f == "bytes" {
+                MCI_BYTES
+            } else if f == "samples" {
+                MCI_SAMPLES
+            } else {
+                match mci_dword(f) { .Ok(v) => v, .Err(_) => return .Err(MCI_BAD_CONSTANT) }
+            }
+            s.time_format = .Some(tf)
+            i += 3u64
+        } else if w == "output" {
+            if s.any_output { return .Err(MCI_INCOMPATIBLE) }
+            if i + 1u64 >= n { return .Err(MCI_BAD_INTEGER) }
+            let od = mci_dword(args[i + 1u64])?
+            if s.output.is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+            s.output = .Some(od)
+            i += 2u64
+        } else if w == "any" && i + 1u64 < n && args[i + 1u64] == "output" {
+            if s.output.is_some() { return .Err(MCI_INCOMPATIBLE) }
+            if s.any_output { return .Err(MCI_DUPLICATE_FLAGS) }
+            s.any_output = true
+            i += 2u64
+        } else if w == "audio" && i + 2u64 < n {
+            let cs = args[i + 1u64]
+            let ch: u32 = if cs == "all" { 0u32 }
+            else if cs == "left" { 1u32 }
+            else if cs == "right" { 2u32 }
+            else { match mci_dword(cs) { .Ok(v) => v, .Err(_) => return .Err(MCI_BAD_CONSTANT) } }
+            let ss = args[i + 2u64]
+            let en = if ss == "on" { true } else if ss == "off" { false } else { return .Err(MCI_BAD_KEYWORD) }
+            if s.audio.is_some() { return .Err(MCI_INCOMPATIBLE) }
+            s.audio = .Some((ch, en))
+            i += 3u64
+        } else if w == "audio" {
+            return .Err(MCI_BAD_INTEGER)
+        } else if w == "video" || w == "input" || (w == "any" && i + 1u64 < n && args[i + 1u64] == "input") {
+            return .Err(MCI_UNSUPPORTED)
+        } else {
+            return .Err(MCI_BAD_KEYWORD)
+        }
+    }
+    .Ok(.Set { settings: s })
+}
+
+priv fn mci_text_play(args: [str]) -> Result<MciOperation, u32> {
+    let from: Option<u32> = .None
+    let to: Option<u32> = .None
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let k = args[i]
+        if k != "from" && k != "to" { return .Err(MCI_BAD_KEYWORD) }
+        if i + 1u64 >= n { return .Err(MCI_BAD_INTEGER) }
+        let v = mci_dword(args[i + 1u64])?
+        if k == "from" {
+            if from.is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+            from = .Some(v)
+        } else {
+            if to.is_some() { return .Err(MCI_DUPLICATE_FLAGS) }
+            to = .Some(v)
+        }
+        i += 2u64
+    }
+    .Ok(.Play { from, to })
+}
+
+priv fn mci_text_operation(verb: str, args: [str]) -> Result<MciOperation, u32> {
+    let n = args.len()
+    if verb == "status" { return mci_text_status(args) }
+    if verb == "set" { return mci_text_set(args) }
+    if verb == "play" { return mci_text_play(args) }
+    if verb == "capability" {
+        let item: u32 = if n == 2u64 && args[0u64] == "can" && args[1u64] == "record" { 1u32 }
+        else if n == 2u64 && args[0u64] == "has" && args[1u64] == "audio" { 2u32 }
+        else if n == 2u64 && args[0u64] == "has" && args[1u64] == "video" { 3u32 }
+        else if n == 2u64 && args[0u64] == "device" && args[1u64] == "type" { 4u32 }
+        else if n == 2u64 && args[0u64] == "uses" && args[1u64] == "files" { 5u32 }
+        else if n == 2u64 && args[0u64] == "compound" && args[1u64] == "device" { 6u32 }
+        else if n == 2u64 && args[0u64] == "can" && args[1u64] == "eject" { 7u32 }
+        else if n == 2u64 && args[0u64] == "can" && args[1u64] == "play" { 8u32 }
+        else if n == 2u64 && args[0u64] == "can" && args[1u64] == "save" { 9u32 }
+        else if n == 1u64 && args[0u64] == "inputs" { 0x4001u32 }
+        else if n == 1u64 && args[0u64] == "outputs" { 0x4002u32 }
+        else if n == 1u64 { match mci_dword(args[0u64]) { .Ok(v) => v, .Err(_) => return .Err(MCI_BAD_CONSTANT) } }
+        else { return .Err(MCI_BAD_COMMAND) }
+        return .Ok(.Capability { item })
+    }
+    if verb == "info" {
+        if n == 1u64 && args[0u64] == "product" { return .Ok(.Info { item: MCI_F_PRODUCT }) }
+        if n == 1u64 && args[0u64] == "file" { return .Ok(.Info { item: MCI_F_FILE }) }
+        if n == 1u64 && args[0u64] == "output" { return .Ok(.Info { item: MCI_F_WAVE_OUTPUT }) }
+        if n == 1u64 && args[0u64] == "input" { return .Err(MCI_UNSUPPORTED) }
+        return .Err(MCI_BAD_KEYWORD)
+    }
+    if verb == "seek" {
+        if n == 0u64 { return .Err(MCI_MISSING_PARAMETER) }
+        if n == 1u64 && args[0u64] == "to" { return .Err(MCI_BAD_INTEGER) }
+        if n == 2u64 && args[0u64] == "to" {
+            if args[1u64] == "start" { return .Ok(.Seek { target: .Start }) }
+            if args[1u64] == "end" { return .Ok(.Seek { target: .End }) }
+            return .Ok(.Seek { target: .Time { t: mci_dword(args[1u64])? } })
+        }
+        return .Err(MCI_INCOMPATIBLE)
+    }
+    if verb == "cue" {
+        if n == 0u64 { return .Ok(.Cue { direction: 0u32 }) }
+        if n == 1u64 && args[0u64] == "output" { return .Ok(.Cue { direction: MCI_F_WAVE_OUTPUT }) }
+        if n == 1u64 && args[0u64] == "input" { return .Ok(.Cue { direction: MCI_F_WAVE_INPUT }) }
+        if n == 2u64 && ((args[0u64] == "input" && args[1u64] == "output") || (args[0u64] == "output" && args[1u64] == "input")) {
+            return .Err(MCI_INCOMPATIBLE)
+        }
+        return .Err(MCI_BAD_KEYWORD)
+    }
+    if verb == "stop" { return if n == 0u64 { .Ok(.Stop) } else { .Err(MCI_BAD_KEYWORD) } }
+    if verb == "pause" { return if n == 0u64 { .Ok(.Pause { pause: true }) } else { .Err(MCI_BAD_KEYWORD) } }
+    if verb == "resume" { return if n == 0u64 { .Ok(.Pause { pause: false }) } else { .Err(MCI_BAD_KEYWORD) } }
+    if verb == "record" || verb == "save" || verb == "delete" || verb == "load" { return .Ok(.Unsupported) }
+    .Err(MCI_BAD_COMMAND)
+}
+
+priv fn u32_to_dec(v: u32) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v.to_u64())
+    move s
+}
+
+priv fn mci_send_string_inner(
+    mut state: WinmmExtState,
+    cmd_va: u64,
+    dst: u64,
+    cap: u32,
+    hwnd: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let input_res = mci_enc_read(cmd_va, wide)
+    if dst != 0u64 && cap > 0u32 {
+        let _ = mci_enc_output(dst, cap, "", wide, false)?
+    }
+    let input = input_res?
+    let ws = mci_words(input)?
+    if ws.is_empty() { return .Err(MCI_MISSING_COMMAND) }
+    if eq_ignore_ascii_case(ws[0u64], "sound") {
+        let rest: Vec<str> = []
+        for i in 1u64..ws.len() { rest.push(ws[i].clone()) }
+        return mci_sound_text(mut state, rest.view_of(), hwnd)
+    }
+    if ws.len() < 2u64 { return .Err(MCI_MISSING_DEVICE) }
+    let verb = ascii_lower(ws[0u64])
+    let name = ws[1u64].clone()
+    let flags: u32 = 0u32
+    let id = mci_by_name(state, name)
+    let reply: MciReply = if verb == "open" {
+        let (o, f) = mci_text_open(name, ws.view_of(), 2u64)?
+        flags = f
+        let cb: Option<u64> = if (flags & MCI_F_NOTIFY) != 0u32 { .Some(hwnd) } else { .None }
+        mci_open_device(mut state, move o, true, false, flags & (MCI_F_NOTIFY | MCI_F_WAIT), cb)?
+    } else {
+        let args: Vec<str> = []
+        for i in 2u64..ws.len() {
+            let lw = ascii_lower(ws[i])
+            if lw == "notify" { flags = mci_flag_add(flags, MCI_F_NOTIFY)? }
+            else if lw == "wait" { flags = mci_flag_add(flags, MCI_F_WAIT)? }
+            else { args.push(move lw) }
+        }
+        if verb == "break" {
+            mci_break_text(mut state, id, args.view_of())?
+        } else if verb == "close" {
+            if id == 0u32 { return .Err(MCI_INVALID_NAME) }
+            if !args.is_empty() { return .Err(MCI_BAD_KEYWORD) }
+            let cb: Option<u64> = if (flags & MCI_F_NOTIFY) != 0u32 { .Some(hwnd) } else { .None }
+            mci_close_device(mut state, id, flags, cb)?
+        } else if verb == "sysinfo" {
+            let (target, r) = mci_text_sysinfo(state, name, id, args.view_of())?
+            id = target
+            move r
+        } else {
+            let op = match mci_resource_operation(state, id, verb, args.view_of(), flags) {
+                .Some(res) => {
+                    let (o, f2) = res?
+                    flags = f2
+                    move o
+                }
+                .None => mci_text_operation(verb, args.view_of())?
+            }
+            if id != 0u32 {
+                let cb: Option<u64> = if (flags & MCI_F_NOTIFY) != 0u32 { .Some(hwnd) } else { .None }
+                mci_run_op(mut state, id, op, (flags & MCI_F_WAIT) != 0u32, cb)?
+            } else {
+                if (flags & MCI_F_NOTIFY) != 0u32 { return .Err(MCI_NOTIFY_AUTO_OPEN) }
+                if op is .Play { .. } {
+                    let auto_o = mci_open_named(name)
+                    let r_open = mci_open_device(mut state, move auto_o, true, true, 0u32, .None)?
+                    let opened_id = match r_open { .Opened { id: oid } => oid, _ => return .Err(MCI_INVALID_ID) }
+                    mci_run_op(mut state, opened_id, op, (flags & MCI_F_WAIT) != 0u32, .None)?
+                } else {
+                    let imm_o = mci_open_named(name)
+                    let o = mci_infer_type(move imm_o, true)
+                    let dev = mci_prepare_wave(mut state, o, true, false)?
+                    mci_run_immediate_wave(mut state, mut dev, op)?
+                }
+            }
+        }
+    }
+    let is_num = match reply { .Number { .. } => true, _ => false }
+    let is_text = match reply { .Text { .. } => true, _ => false }
+    if verb == "sysinfo" && (dst == 0u64 || cap == 0u32 || (is_num && cap < 4u32)) {
+        return .Err(MCI_OVERFLOW)
+    }
+    if is_text && verb == "info" {
+        if dst == 0u64 { return .Err(MCI_NULL_BLOCK) }
+        if cap == 0u32 { return .Err(MCI_OVERFLOW) }
+    }
+    if dst != 0u64 && cap > 0u32 {
+        match reply {
+            .Opened { id: oid } => {
+                if mci_enc_output(dst, cap, u32_to_dec(oid), wide, false) is .Err(e) {
+                    let _ = mci_close_device(mut state, oid, 0u32, .None)
+                    return .Err(e)
+                }
+            }
+            .Number { n } => { let _ = mci_enc_output(dst, cap, u32_to_dec(n), wide, false)? }
+            .Named { text, .. } => { let _ = mci_enc_output(dst, cap, text, wide, false)? }
+            .Text { text } => { let _ = mci_enc_output(dst, cap, text, wide, verb == "sysinfo")? }
+            _ => {}
+        }
+    }
+    if (flags & MCI_F_NOTIFY) != 0u32 {
+        mci_reply_notify(mut state, reply, id, hwnd, verb == "sysinfo" || verb == "break")
+    }
+    .Ok(())
+}
+
+pub fn mci_send_string_a(mut state: WinmmExtState, cmd_va: u64, dst: u64, cap: u32, hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    match mci_send_string_inner(mut state, cmd_va, dst, cap, hwnd, false) {
+        .Ok(()) => 0u32
+        .Err(e) => e
+    }
+}
+
+pub fn mci_send_string_w(mut state: WinmmExtState, cmd_va: u64, dst: u64, cap: u32, hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    match mci_send_string_inner(mut state, cmd_va, dst, cap, hwnd, true) {
+        .Ok(()) => 0u32
+        .Err(e) => e
+    }
+}
+
+/// `mciExecute(pszCommand)` (fixed ordinal `#3`).
+pub fn mci_execute(mut state: WinmmExtState, cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(buf) = state_alloc_guest(mut state, 256u64) else { return 0u32 }
+    let ok = mci_send_string_inner(mut state, cmd_va, buf, 256u32, 0u64, false).is_ok()
+    state_free_guest(mut state, buf)
+    if ok { 1u32 } else { 0u32 }
+}

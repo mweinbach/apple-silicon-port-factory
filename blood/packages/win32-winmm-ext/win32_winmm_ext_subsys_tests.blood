@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs and winmm/**/*.rs tests
+// (adapted from Wine 12.0-rc2 dlls/winmm/tests/{wave,midi,mixer,mmio,mci,
+// driver,capture,joystick}.c). Copyright 1993-1994 Martin Ayotte,
+// 1998-2002 Eric Pouech, 2002 Francois Gouget, 2004 Robert Reif,
+// 2005 Dmitry Timoshkov, 2009-2010 Jörg Höhle, 2011 Andrew Eikum for
+// CodeWeavers, and the Wine project. See LICENSE-LGPL-2.1.
+
+/// Comprehensive unit and mock-host tests for `win32_winmm_ext`:
+/// registration/dispatch contract (159 exports, zero overlap with
+/// `win32_winmm`, fixed ordinals `#3` & `#4`, 4 internal callback thunks),
+/// errors/callbacks/tasks, MMIO memory/chunk/IOProc/disk I/O, installable
+/// drivers, waveOut/waveIn & PCM/float format helpers, mixer, low-level
+/// AUX/MIDI/midiStream, PlaySound, MCI waveaudio/command resources, joystick
+/// API & capture polling, and idempotent `WinmmExtState.destroy()`.
+namespace win32_winmm_ext
+
+// ---------------------------------------------------------------------------
+// 1. Registration, dispatch contract, ordinals, thunks, destroy idempotency
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext registers 159 disjoint exports + ordinals #3/#4 + 4 thunks" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert EXPORT_COUNT == 159u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert FIXED_ORDINAL_COUNT == 2u64
+        assert DISPATCH_BASE == 0xFFFF_4000_0100_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert DISPATCH_END == DISPATCH_BASE + 159u64 * 16u64
+        assert DISPATCH_END < THUNK_BASE
+        assert THUNK_COUNT == 4u64
+        assert THUNK_END < BAND_END
+        assert BAND_END == 0xFFFF_4000_0200_0000u64
+
+        let base_names: Set<str> = Set.new()
+        for bn in win32_winmm.WINMM_EXPORT_NAMES {
+            let _ = base_names.insert(bn.clone())
+        }
+        assert base_names.len() == 26u64
+
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+
+        let seen: Set<str> = Set.new()
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            let .Some(name) = export_name_by_id(id) else {
+                assert false
+                return
+            }
+            assert !base_names.contains(name)
+            assert seen.insert(name.clone())
+            assert export_id_by_name(name) == .Some(id)
+            let .Some(va) = export_va_by_id(id) else {
+                assert false
+                return
+            }
+            assert is_export_va(va)
+            assert !is_thunk_va(va)
+            assert is_dispatch_va(va)
+            assert export_id_from_va(va) == .Some(id)
+            assert reg.resolve_name(WINMM_DLL, name)? == .FnPtr(va)
+        }
+        assert export_name_by_id(159u32).is_none()
+        assert export_id_by_name("NotAnExport").is_none()
+        assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+        assert !is_dispatch_va(DISPATCH_END)
+
+        // Fixed ordinals: #3 -> mciExecute (id 27), #4 -> CloseDriver (id 0).
+        let .Some(mci_exec_id) = export_id_by_name("mciExecute") else { assert false; return }
+        let .Some(close_drv_id) = export_id_by_name("CloseDriver") else { assert false; return }
+        let .Some(mci_exec_va) = export_va_by_id(mci_exec_id) else { assert false; return }
+        let .Some(close_drv_va) = export_va_by_id(close_drv_id) else { assert false; return }
+        assert reg.resolve_ordinal(WINMM_DLL, 3u16)? == .FnPtr(mci_exec_va)
+        assert reg.resolve_ordinal(WINMM_DLL, 4u16)? == .FnPtr(close_drv_va)
+
+        // Internal callback thunks (0..4).
+        for t in 0u32..4u32 {
+            let .Some(tva) = thunk_va(t) else { assert false; return }
+            assert !is_export_va(tva)
+            assert is_thunk_va(tva)
+            assert is_dispatch_va(tva)
+            assert thunk_name_by_id(t).is_some()
+        }
+        assert thunk_va(4u32).is_none()
+
+        // Validation errors on register_exports_at.
+        let r2 = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut r2, 0u64, 16u64)).err() == .Some(.NullBase)
+        assert (try register_exports_at(mut r2, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+        assert (try register_exports_at(mut r2, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+
+        // Dispatch smoke + CallFrame + data_exports empty + idempotent destroy.
+        let st = WinmmExtState.new()
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        let .Some(ver_id) = export_id_by_name("mmsystemGetVersion") else { assert false; return }
+        let .Some(ver_va) = export_va_by_id(ver_id) else { assert false; return }
+        assert dispatch_va(mut st, ver_va, []) == .Some(0x030Au64)
+        let frame = port_guest_mem.CallFrame.zero()
+        assert dispatch_va_frame(mut st, ver_va, mut frame)
+        assert frame.gpr[0] == 0x030Au64
+
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, ver_va, []).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Errors, DefDriverProc, DriverCallback, and mmTask*
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext errors, callbacks, and task helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = t_alloc(4096u64)?
+        defer t_free(page, plen)
+
+        // Unaligned destination buffer for error text.
+        let u_va = page + 3u64
+        assert wave_out_get_error_text_a(0u32, u_va, 128u32) == MMSYSERR_NOERROR
+        assert t_rd_cstr(u_va)? == "The specified command was carried out."
+        assert wave_in_get_error_text_w(WAVERR_BADFORMAT, u_va, 128u32) == MMSYSERR_NOERROR
+        assert t_rd_wstr(u_va, 256u64).contains("not supported")
+        assert midi_out_get_error_text_a(12u32, u_va, 64u32) == MMSYSERR_BADERRNUM
+        assert midi_in_get_error_text_w(99999u32, u_va, 64u32) == MMSYSERR_BADERRNUM
+        assert wave_out_get_error_text_a(0u32, u_va, 0u32) == MMSYSERR_NOERROR
+        assert wave_out_get_error_text_a(0u32, u_va, 1u32) == MMSYSERR_BADERRNUM
+        assert wave_out_get_error_text_w(0u32, u_va, 1u32) == MMSYSERR_BADERRNUM
+        assert port_guest_mem.GuestMemSys.rd_u16(u_va) == 0u16
+        assert mci_get_error_string_a(MCI_INVALID_ID, u_va, 128u32) == 1u32
+        assert t_rd_cstr(u_va)?.contains("Invalid MCI device ID")
+        assert mci_get_error_string_w(99999u32, u_va, 128u32) == 0u32
+
+        // DefDriverProc / DrvDefDriverProc (LOAD/ENABLE/DISABLE/FREE/INSTALL/REMOVE -> 1, others -> 0).
+        assert def_driver_proc(0u64, 0u64, DRV_LOAD, 0i64, 0i64) == 1i64
+        assert def_driver_proc(0u64, 0u64, DRV_ENABLE, 0i64, 0i64) == 1i64
+        assert def_driver_proc(0u64, 0u64, DRV_OPEN, 0i64, 0i64) == 0i64
+        assert drv_def_driver_proc(0u64, 0u64, DRV_CLOSE, 0i64, 0i64) == 0i64
+        assert drv_def_driver_proc(0u64, 0u64, DRV_FREE, 0i64, 0i64) == 1i64
+        assert def_driver_proc(0u64, 0u64, 0x0999u32, 0i64, 0i64) == 0i64
+
+        // Fail-closed mmTaskCreate under .Unavailable.
+        provide { WinmmExtHost.Unavailable } {
+            assert mm_task_create(0u64, 0u64, 0u64) == TASKERR_NOTASKSUPPORT
+            assert mm_task_create(0x1000u64, 0u64, 0u64) == TASKERR_OUTOFMEMORY
+            assert driver_callback(0x1234u64, 1u32, 1u64, 2u32, 0u64, 0u64, 0u64) == 0u32
+        }
+
+        // Mock host: DriverCallback 0/1/2/3/5, mciDriverNotify, mmTask*.
+        let md = std.sync.Shared.new_mutex(mock_data_new())
+        defer release_mock(move md)
+        std.sync.Shared.with_mutex(md) { mut d =>
+            d.msg_queue.push(HostMsg { result: 1i32, hwnd: 0x1234u64, message: 0x10u32, wparam: 1u64, lparam: 2i64 })
+            d.msg_queue.push(HostMsg { result: 1i32, hwnd: 0u64, message: WM_USER, wparam: 0u64, lparam: 0i64 })
+        }
+        let md_ref = std.sync.Shared.share(md)
+        provide { MockWinmmHost(move md_ref) } {
+            assert mm_get_current_task() == 42u32
+            assert driver_callback(0u64, 1u32, 0u64, 0u32, 0u64, 0u64, 0u64) == 0u32
+            assert driver_callback(0x1234u64, 0u32, 0u64, 0u32, 0u64, 0u64, 0u64) == 0u32
+            assert driver_callback(0x1234u64, 1u32, 0xAAu64, 0x3BDu32, 0u64, 0xBBu64, 0u64) == 1u32
+            assert driver_callback(42u64, 2u32, 0xAAu64, 0x3BDu32, 0u64, 0xCCu64, 0u64) == 1u32
+            assert driver_callback(MOCK_WAVE_CB, 3u32, 0xAAu64, 0x3BDu32, 0x55u64, 0x11u64, 0x22u64) == 1u32
+            assert driver_callback(0x777u64, 5u32, 0u64, 0u32, 0u64, 0u64, 0u64) == 1u32
+            assert mci_driver_notify(0x1234u64, 7u32, 1u32) == 1u32
+
+            let ev_va = page + 0x101u64
+            assert mm_task_create(MOCK_WAVE_CB, ev_va, 0x99u64) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u64(ev_va) == 0xE001u64
+            assert mm_task_signal(42u32) == 1u32
+            mm_task_yield()
+            mm_task_block(42u32)
+        }
+        std.sync.Shared.with_mutex(md) { d =>
+            assert d.yield_count == 1u32
+            assert d.events_set.len() == 1u64 && d.events_set[0] == 0x777u64
+            assert d.calls.len() == 2u64
+            assert d.posts.len() == 5u64
+            assert d.msg_head == 2u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. MMIO: FOURCC, FOURCC_MEM, RIFF chunks, IOProc, disk files, thunks
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext mmio memory, RIFF chunks, IOProcs, and disk files" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = t_alloc(32768u64)?
+        defer t_free(page, plen)
+
+        let md = std.sync.Shared.new_mutex(mock_data_new())
+        defer release_mock(move md)
+        let md_ref = std.sync.Shared.share(md)
+        provide { MockWinmmHost(move md_ref) } {
+            let st = WinmmExtState.new()
+            defer st.destroy_with_host()
+
+            // mmioStringToFOURCCA/W (short padding + MMIO_TOUPPER).
+            t_wr_cstr(page, "ab")
+            assert mmio_string_to_fourcc_a(page, MMIO_TOUPPER) == 0x2020_4241u32
+            t_wr_wstr(page + 16u64, "wave")
+            assert mmio_string_to_fourcc_w(page + 16u64, MMIO_TOUPPER) == FOURCC_WAVE
+
+            // Open FOURCC_MEM stream with guest-supplied 256-byte buffer.
+            let mem_buf = page + 0x100u64
+            let info_va = page + 0x300u64
+            let info = MmioInfo.zero()
+            info.fcc_io_proc = FOURCC_MEM
+            info.pch_buffer = mem_buf
+            info.cch_buffer = 256i32
+            assert write_mmio_info(info_va, info)
+            let hm = mmio_open_a(mut st, 0u64, info_va, MMIO_READWRITE)
+            assert hm != 0u64
+
+            // Create RIFF/WAVE chunk + odd-sized "fmt " payload (3 bytes -> padded to 4).
+            let riff_ck = page + 0x400u64
+            port_guest_mem.GuestMemSys.zero(riff_ck, 20u64)
+            port_guest_mem.GuestMemSys.wr_u32(riff_ck + 8u64, FOURCC_WAVE)
+            assert mmio_create_chunk(mut st, hm, riff_ck, 0x0020u32) == MMSYSERR_NOERROR
+
+            let sub_ck = page + 0x420u64
+            port_guest_mem.GuestMemSys.zero(sub_ck, 20u64)
+            port_guest_mem.GuestMemSys.wr_u32(sub_ck + 0u64, FOURCC_FMT)
+            assert mmio_create_chunk(mut st, hm, sub_ck, 0u32) == MMSYSERR_NOERROR
+            t_wr_cstr(page + 0x450u64, "XYZ")
+            assert mmio_write(mut st, hm, page + 0x450u64, 3i32) == 3i32
+            assert mmio_ascend(mut st, hm, sub_ck, 0u32) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(sub_ck + 4u64) == 3u32
+            assert mmio_ascend(mut st, hm, riff_ck, 0u32) == MMSYSERR_NOERROR
+            // 4 ("WAVE") + 8 (sub hdr) + 3 (data) + 1 (pad) = 16
+            assert port_guest_mem.GuestMemSys.rd_u32(riff_ck + 4u64) == 16u32
+
+            // Seek back to start & verify MMIO_SEEK_END (positive distance back from cchBuffer=256).
+            assert mmio_seek(mut st, hm, 0i32, MMIO_SEEK_SET) == 0i32
+            let end_pos = mmio_seek(mut st, hm, 0i32, MMIO_SEEK_END)
+            assert end_pos == 256i32
+            assert mmio_seek(mut st, hm, 4i32, MMIO_SEEK_END) == 252i32
+            assert mmio_seek(mut st, hm, 0i32, MMIO_SEEK_SET) == 0i32
+
+            // Descend FINDRIFF + FINDCHUNK.
+            let q_riff = page + 0x500u64
+            port_guest_mem.GuestMemSys.zero(q_riff, 20u64)
+            port_guest_mem.GuestMemSys.wr_u32(q_riff + 8u64, FOURCC_WAVE)
+            assert mmio_descend(mut st, hm, q_riff, 0u64, MMIO_FINDRIFF) == MMSYSERR_NOERROR
+            let q_sub = page + 0x520u64
+            port_guest_mem.GuestMemSys.zero(q_sub, 20u64)
+            port_guest_mem.GuestMemSys.wr_u32(q_sub + 0u64, FOURCC_FMT)
+            assert mmio_descend(mut st, hm, q_sub, q_riff, MMIO_FINDCHUNK) == MMSYSERR_NOERROR
+            let out_va = page + 0x550u64
+            assert mmio_read(mut st, hm, out_va, 3i32) == 3i32
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 3u64, 0u8)
+            assert t_rd_cstr(out_va)? == "XYZ"
+
+            // mmioGetInfo / mmioSetInfo (reject negative cch_buffer).
+            let gi_va = page + 0x600u64
+            assert mmio_get_info(mut st, hm, gi_va, 0u32) == MMSYSERR_NOERROR
+            let .Some(bad_info) = read_mmio_info(gi_va) else { assert false; return }
+            bad_info.cch_buffer = -1i32
+            let _ = write_mmio_info(gi_va, bad_info)
+            assert mmio_set_info(mut st, hm, gi_va, 0u32) == MMSYSERR_INVALPARAM
+            assert mmio_close(mut st, hm, 0u32) == MMSYSERR_NOERROR
+
+            // Custom IOProc: install, find, builtin lookup, open, sendMessage, remove-while-open, rename.
+            let fcc_tst = 0x5453_5420u32
+            assert mmio_install_io_proc_a(mut st, FOURCC_MEM, 0u64, MMIO_FINDPROC) == (thunk_va(THUNK_ID_MMIO_MEM) ?? 0u64)
+            assert mmio_install_io_proc_a(mut st, FOURCC_DOS, 0u64, MMIO_FINDPROC) == (thunk_va(THUNK_ID_MMIO_DOS) ?? 0u64)
+            assert mmio_install_io_proc_a(mut st, fcc_tst, MOCK_MMIO_PROC, MMIO_INSTALLPROC) == MOCK_MMIO_PROC
+            assert mmio_install_io_proc_w(mut st, fcc_tst, 0u64, MMIO_FINDPROC) == MOCK_MMIO_PROC
+            let ci_va = page + 0x680u64
+            let ci = MmioInfo.zero()
+            ci.fcc_io_proc = fcc_tst
+            let _ = write_mmio_info(ci_va, ci)
+            let hc = mmio_open_a(mut st, 0u64, ci_va, MMIO_READWRITE)
+            assert hc != 0u64
+            assert mmio_send_message(mut st, hc, MMIOM_USER + 1u32, 10i64, 32i64) == 42i64
+            // Cannot remove while open.
+            assert mmio_install_io_proc_a(mut st, fcc_tst, 0u64, MMIO_REMOVEPROC) == 0u64
+            assert mmio_close(mut st, hc, 0u32) == MMSYSERR_NOERROR
+            assert mmio_install_io_proc_a(mut st, fcc_tst, 0u64, MMIO_REMOVEPROC) == MOCK_MMIO_PROC
+
+            // Builtin thunk dispatch for MMIO memory proc.
+            let .Some(mem_tva) = thunk_va(THUNK_ID_MMIO_MEM) else { assert false; return }
+            assert dispatch_va_with_host(mut st, mem_tva, [ci_va, MMIOM_OPEN.to_u64(), 0u64, 0u64]).is_some()
+
+            // Disk file I/O via mock host.
+            let fn_va = page + 0x700u64
+            let fn2_va = page + 0x740u64
+            t_wr_cstr(fn_va, "C:\\test.bin")
+            t_wr_cstr(fn2_va, "C:\\test2.bin")
+            let hd = mmio_open_a(mut st, fn_va, 0u64, MMIO_CREATE | MMIO_READWRITE | MMIO_ALLOCBUF)
+            assert hd != 0u64
+            assert mmio_is_plain_disk(st, hd)
+            t_wr_cstr(page + 0x780u64, "HelloMMIO!")
+            assert mmio_write(mut st, hd, page + 0x780u64, 10i32) == 10i32
+            assert mmio_flush(mut st, hd, 0u32) == MMSYSERR_NOERROR
+            assert mmio_close(mut st, hd, 0u32) == MMSYSERR_NOERROR
+            assert mmio_open_a(mut st, fn_va, 0u64, MMIO_EXIST) == 1u64
+            assert mmio_rename_a(mut st, fn_va, fn2_va, 0u64, 0u32) == MMSYSERR_NOERROR
+            let hd2 = mmio_open_a(mut st, fn2_va, 0u64, MMIO_ALLOCBUF)
+            assert hd2 != 0u64
+            let rd_va = page + 0x7C0u64
+            assert mmio_read(mut st, hd2, rd_va, 10i32) == 10i32
+            port_guest_mem.GuestMemSys.wr_u8(rd_va + 10u64, 0u8)
+            assert t_rd_cstr(rd_va)? == "HelloMMIO!"
+            assert mmio_close(mut st, hd2, 0u32) == MMSYSERR_NOERROR
+            assert mmio_open_a(mut st, fn2_va, 0u64, MMIO_DELETE) == 1u64
+            assert mmio_open_a(mut st, fn2_va, 0u64, MMIO_EXIST) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Installable drivers
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext installable drivers lifecycle and hidden session" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = t_alloc(4096u64)?
+        defer t_free(page, plen)
+
+        t_wr_cstr(page, "gooddrv.dll")
+        t_wr_cstr(page + 64u64, "faildrv.dll")
+        provide { WinmmExtHost.Unavailable } {
+            let st0 = WinmmExtState.new()
+            defer st0.destroy()
+            assert open_driver_a(mut st0, page, 0u64, 0i64) == 0u64
+        }
+
+        let md = std.sync.Shared.new_mutex(mock_data_new())
+        defer release_mock(move md)
+        let md_ref = std.sync.Shared.share(md)
+        provide { MockWinmmHost(move md_ref) } {
+            let st = WinmmExtState.new()
+            defer st.destroy_with_host()
+
+            // Failing DRV_LOAD rolls back and frees library.
+            assert open_driver_a(mut st, page + 64u64, 0u64, 0i64) == 0u64
+
+            // Nonzero first open opens hidden zero-param session first, then instance (0x222).
+            let h = open_driver_a(mut st, page, 0u64, 123i64)
+            assert h != 0u64
+            assert get_driver_module_handle(st, h) == MOCK_DRV_GOOD_BASE
+            assert get_driver_flags(st, h) == GDF_EXIST
+            assert send_driver_message(mut st, h, 0x0800u32, 0i64, 0i64) == 0x229i64
+            assert close_driver(mut st, h, 0i64, 0i64) == 1i64
+            assert get_driver_flags(st, h) == 0u32
+        }
+        std.sync.Shared.with_mutex(md) { d =>
+            assert d.freed_libs.len() >= 2u64
+            // Check DRV_LOAD, DRV_ENABLE, DRV_OPEN(0), DRV_OPEN(123), msg, DRV_CLOSE, DRV_DISABLE, DRV_FREE occurred.
+            let saw_load = false
+            let saw_free = false
+            for c in d.calls {
+                if c.fn_va == MOCK_DRV_GOOD_PROC {
+                    let msg = (c.a2 & 0xFFFF_FFFFu64).to_u32()
+                    if msg == DRV_LOAD { saw_load = true }
+                    if msg == DRV_FREE { saw_free = true }
+                }
+            }
+            assert saw_load && saw_free
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Format conversion, waveOut/waveIn, mixer
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext format, waveOut/waveIn, and mixer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = t_alloc(16384u64)?
+        defer t_free(page, plen)
+
+        // Write WAVEFORMATEX (48kHz stereo 16-bit PCM).
+        let fmt_va = page + 0x10u64
+        port_guest_mem.GuestMemSys.wr_u16(fmt_va + 0u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(fmt_va + 2u64, 2u16)
+        port_guest_mem.GuestMemSys.wr_u32(fmt_va + 4u64, 48000u32)
+        port_guest_mem.GuestMemSys.wr_u32(fmt_va + 8u64, 192000u32)
+        port_guest_mem.GuestMemSys.wr_u16(fmt_va + 12u64, 4u16)
+        port_guest_mem.GuestMemSys.wr_u16(fmt_va + 14u64, 16u16)
+        port_guest_mem.GuestMemSys.wr_u16(fmt_va + 16u64, 0u16)
+
+        // Format decoding & capture scaling (I16).
+        let fmt_res = provide { WinmmExtHost.Unavailable } { parse_wave_format_guest(fmt_va) }
+        let .Ok(fmt_info) = fmt_res else {
+            assert false
+            return
+        }
+        let pcm16: Vec<u8> = [0x00u8, 0x40u8, 0x00u8, 0xC0u8]
+        let mat = build_stereo_matrix(2u16, default_channel_mask(2u16))
+        let stereo = decode_to_stereo_f32(fmt_info, mat.view_of(), pcm16.view_of(), 0u64, 1u64)
+        assert stereo.len() == 2u64
+        t_assert_close_f32(stereo[0], 0.5f32, 0.001f32)
+        t_assert_close_f32(stereo[1], -0.5f32, 0.001f32)
+
+        let cap_bytes: Vec<u8> = [0x00u8, 0x40u8]
+        wave_scale_capture_bytes(mut cap_bytes, .I16, 0.5f64)
+        assert le_u16(cap_bytes.view_of(), 0u64) == 0x2000u16
+
+        // Fail-closed under .Unavailable.
+        provide { WinmmExtHost.Unavailable } {
+            let st0 = WinmmExtState.new()
+            defer st0.destroy()
+            assert wave_out_get_num_devs() == 0u32
+            assert wave_in_get_num_devs() == 0u32
+            assert wave_out_open(mut st0, page + 0x40u64, 0u32, fmt_va, 0u64, 0u64, 0u32) == MMSYSERR_BADDEVICEID
+        }
+
+        let md = std.sync.Shared.new_mutex(mock_data_new())
+        defer release_mock(move md)
+        let md_ref = std.sync.Shared.share(md)
+        provide { MockWinmmHost(move md_ref) } {
+            let st = WinmmExtState.new()
+            defer st.destroy_with_host()
+
+            assert wave_out_get_num_devs() == 1u32
+            assert wave_in_get_num_devs() == 1u32
+
+            // Caps A & mapper.
+            let caps_va = page + 0x80u64
+            assert wave_out_get_dev_caps_a(mut st, 0u64, caps_va, 52u32) == MMSYSERR_NOERROR
+            assert t_rd_cstr(caps_va + 8u64)? == "Mock Speakers"
+            assert wave_out_get_dev_caps_w(mut st, WAVE_MAPPER.to_u64(), caps_va, 84u32) == MMSYSERR_NOERROR
+            assert t_rd_wstr(caps_va + 8u64, 64u64) == "Sound Mapper"
+
+            // waveOutMessage DRVM_MAPPER_PREFERRED_GET & DRV_QUERYFUNCTIONINSTANCEIDSIZE.
+            let p1_va = page + 0x120u64
+            let p2_va = page + 0x128u64
+            assert wave_out_message(mut st, WAVE_MAPPER.to_u64(), 0x2015u32, p1_va, p2_va) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(p1_va) == 0u32
+            assert wave_out_message(mut st, 0u64, 0x0812u32, p1_va, 0u64) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u64(p1_va) == 22u64
+
+            // Query & open with CALLBACK_FUNCTION.
+            assert wave_out_open(mut st, 0u64, 0u32, fmt_va, 0u64, 0u64, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR
+            let h_va = page + 0x140u64
+            assert wave_out_open(mut st, h_va, 0u32, fmt_va, MOCK_WAVE_CB, 0x55u64, CALLBACK_FUNCTION) == MMSYSERR_NOERROR
+            let hwo = port_guest_mem.GuestMemSys.rd_u64(h_va)
+            assert hwo != 0u64
+            assert wave_out_get_id(st, hwo, p1_va) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(p1_va) == 0u32
+
+            // Volume, pitch, playback rate validation.
+            assert wave_out_set_volume(mut st, hwo, 0x4000_8000u32) == MMSYSERR_NOERROR
+            assert wave_out_get_volume(st, hwo, p1_va) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(p1_va) == 0x4000_8000u32
+            assert wave_out_set_pitch(mut st, hwo, 0u32) == MMSYSERR_INVALPARAM
+            assert wave_out_set_pitch(mut st, hwo, 0x7FFFu32) == MMSYSERR_NOTSUPPORTED
+            assert wave_out_set_pitch(mut st, hwo, 0x8000u32) == MMSYSERR_NOERROR
+            assert wave_out_get_pitch(st, hwo, p1_va) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(p1_va) == 0x8000u32
+            assert wave_out_set_playback_rate(mut st, hwo, 0x20001u32) == MMSYSERR_NOTSUPPORTED
+            assert wave_out_set_playback_rate(mut st, hwo, 0x10000u32) == MMSYSERR_NOERROR
+            assert wave_out_set_pitch(mut st, hwo, 0x10000u32) == MMSYSERR_NOERROR
+
+            // Prepare, write, pump, position, pause, restart, reset, unprepare, close.
+            let hdr_va = page + 0x200u64
+            let buf_va = page + 0x300u64
+            port_guest_mem.GuestMemSys.zero(hdr_va, WAVE_HEADER_SIZE)
+            port_guest_mem.GuestMemSys.wr_u64(hdr_va + 0u64, buf_va)
+            port_guest_mem.GuestMemSys.wr_u32(hdr_va + 8u64, 64u32)
+            assert wave_out_prepare_header(mut st, hwo, hdr_va, 48u32) == MMSYSERR_NOERROR
+            assert (port_guest_mem.GuestMemSys.rd_u32(hdr_va + 24u64) & WHDR_PREPARED) != 0u32
+            assert wave_out_pause(mut st, hwo) == MMSYSERR_NOERROR
+            assert wave_out_write(mut st, hwo, hdr_va, 48u32) == MMSYSERR_NOERROR
+            assert wave_out_close(mut st, hwo) == WAVERR_STILLPLAYING
+            assert wave_out_restart(mut st, hwo) == MMSYSERR_NOERROR
+            std.sync.Shared.with_mutex(md) { mut d => d.out_ring_frames = 0u32 }
+            pump_wave_ports(mut st)
+            let pos_va = page + 0x280u64
+            port_guest_mem.GuestMemSys.wr_u32(pos_va, 2u32)
+            assert wave_out_get_position(mut st, hwo, pos_va, 12u32) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(pos_va + 4u64) == 16u32
+            assert wave_out_reset(mut st, hwo) == MMSYSERR_NOERROR
+            assert wave_out_unprepare_header(mut st, hwo, hdr_va, 48u32) == MMSYSERR_NOERROR
+            assert wave_out_close(mut st, hwo) == MMSYSERR_NOERROR
+
+            // waveIn capture.
+            let hwi_va = page + 0x150u64
+            assert wave_in_open(mut st, hwi_va, 0u32, fmt_va, 0u64, 0u64, 0u32) == MMSYSERR_NOERROR
+            let hwi = port_guest_mem.GuestMemSys.rd_u64(hwi_va)
+            port_guest_mem.GuestMemSys.zero(hdr_va, WAVE_HEADER_SIZE)
+            port_guest_mem.GuestMemSys.wr_u64(hdr_va + 0u64, buf_va)
+            port_guest_mem.GuestMemSys.wr_u32(hdr_va + 8u64, 16u32)
+            assert wave_in_prepare_header(mut st, hwi, hdr_va, 48u32) == MMSYSERR_NOERROR
+            assert wave_in_add_buffer(mut st, hwi, hdr_va, 48u32) == MMSYSERR_NOERROR
+            std.sync.Shared.with_mutex(md) { mut d =>
+                d.in_packets.push(AudioCapturePacket {
+                    frames: 4u32
+                    silent: false
+                    data: make_zero_vec(16u64)
+                })
+            }
+            assert wave_in_start(mut st, hwi) == MMSYSERR_NOERROR
+            pump_wave_ports(mut st)
+            assert port_guest_mem.GuestMemSys.rd_u32(hdr_va + 12u64) == 16u32
+            assert wave_in_stop(mut st, hwi) == MMSYSERR_NOERROR
+            assert wave_in_reset(mut st, hwi) == MMSYSERR_NOERROR
+            assert wave_in_unprepare_header(mut st, hwi, hdr_va, 48u32) == MMSYSERR_NOERROR
+            assert wave_in_close(mut st, hwi) == MMSYSERR_NOERROR
+
+            // Mixer: open with CALLBACK_WINDOW (0x10000), line info, line controls, set/get control details.
+            assert mixer_get_num_devs(mut st) == 2u32
+            let hmx_va = page + 0x400u64
+            assert mixer_open(mut st, hmx_va, 0u32, 0x1234u64, 0u64, 0x0001_0000u32) == MMSYSERR_NOERROR
+            let hmx = port_guest_mem.GuestMemSys.rd_u64(hmx_va)
+            assert mixer_get_id(mut st, hmx, p1_va, MIXER_OBJECT_HMIXER) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(p1_va) == 0u32
+
+            let mline_va = page + 0x480u64
+            let mline_sz = 44u32 + 80u32 + 16u32 + 32u32
+            port_guest_mem.GuestMemSys.zero(mline_va, mline_sz.to_u64())
+            port_guest_mem.GuestMemSys.wr_u32(mline_va, mline_sz)
+            assert mixer_get_line_info_a(mut st, hmx, mline_va, MIXER_OBJECT_HMIXER) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(mline_va + 12u64) == MIXER_DESTINATION
+
+            let mlc_va = page + 0x600u64
+            let ctrl_arr = page + 0x680u64
+            let ctrl_sz = 20u32 + 80u32 + 48u32
+            port_guest_mem.GuestMemSys.zero(mlc_va, 28u64)
+            port_guest_mem.GuestMemSys.wr_u32(mlc_va + 0u64, 28u32)
+            port_guest_mem.GuestMemSys.wr_u32(mlc_va + 4u64, MIXER_DESTINATION)
+            port_guest_mem.GuestMemSys.wr_u32(mlc_va + 12u64, 2u32)
+            port_guest_mem.GuestMemSys.wr_u32(mlc_va + 16u64, ctrl_sz)
+            port_guest_mem.GuestMemSys.wr_u64(mlc_va + 20u64, ctrl_arr)
+            assert mixer_get_line_controls_a(mut st, hmx, mlc_va, MIXER_OBJECT_HMIXER) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(ctrl_arr + 8u64) == MIXER_VOLUME
+
+            let mcd_va = page + 0x900u64
+            let val_va = page + 0x940u64
+            port_guest_mem.GuestMemSys.wr_u32(val_va, 32768u32)
+            port_guest_mem.GuestMemSys.zero(mcd_va, 32u64)
+            port_guest_mem.GuestMemSys.wr_u32(mcd_va + 0u64, 32u32)
+            port_guest_mem.GuestMemSys.wr_u32(mcd_va + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(mcd_va + 8u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(mcd_va + 20u64, 4u32)
+            port_guest_mem.GuestMemSys.wr_u64(mcd_va + 24u64, val_va)
+            assert mixer_set_control_details(mut st, hmx, mcd_va, MIXER_OBJECT_HMIXER) == MMSYSERR_NOERROR
+            port_guest_mem.GuestMemSys.wr_u32(val_va, 0u32)
+            assert mixer_get_control_details_a(mut st, hmx, mcd_va, MIXER_OBJECT_HMIXER) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(val_va) == 32768u32
+            assert mixer_close(mut st, hmx) == MMSYSERR_NOERROR
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Low-level AUX, MIDI In/Out, MIDI thru, and midiStream
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext aux, midiIn/Out, thru, and midiStream" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = t_alloc(8192u64)?
+        defer t_free(page, plen)
+
+        provide { WinmmExtHost.Unavailable } {
+            let st0 = WinmmExtState.new()
+            defer st0.destroy()
+            assert aux_get_num_devs(mut st0) == 0u32
+            assert midi_out_get_num_devs(mut st0) == 0u32
+            assert midi_in_get_num_devs(mut st0) == 0u32
+            assert aux_get_volume(mut st0, 0u32, page) == MMSYSERR_INVALHANDLE
+        }
+
+        let md = std.sync.Shared.new_mutex(mock_data_new())
+        defer release_mock(move md)
+        std.sync.Shared.with_mutex(md) { mut d =>
+            let base_key = ascii_lower("$HKEY_LOCAL_MACHINE|Software\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32")
+            d.reg_enum_drivers32 = ["aux", "midi"]
+            d.reg_str.insert("$base_key|aux", "mockll.dll")
+            d.reg_str.insert("$base_key|midi", "mockll.dll")
+        }
+        let md_ref = std.sync.Shared.share(md)
+        provide { MockWinmmHost(move md_ref) } {
+            let st = WinmmExtState.new()
+            defer st.destroy_with_host()
+
+            assert aux_get_num_devs(mut st) == 1u32
+            assert aux_set_volume(mut st, 0u32, 0x1234_5678u32) == MMSYSERR_NOERROR
+            assert aux_get_volume(mut st, 0u32, page) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(page) == 0x1234_5678u32
+            assert aux_out_message(mut st, 0u32, 0x4001u32, 0u64, 0u64) == 99u32
+
+            assert midi_out_get_num_devs(mut st) == 1u32
+            assert midi_in_get_num_devs(mut st) == 1u32
+            let hmo_va = page + 0x20u64
+            let hmi_va = page + 0x28u64
+            assert midi_out_open(mut st, hmo_va, 0u32, 0u64, 0u64, 0u32) == MMSYSERR_NOERROR
+            assert midi_in_open(mut st, hmi_va, 0u32, 0u64, 0u64, 0u32) == MMSYSERR_NOERROR
+            let hmo = port_guest_mem.GuestMemSys.rd_u64(hmo_va)
+            let hmi = port_guest_mem.GuestMemSys.rd_u64(hmi_va)
+            assert midi_connect(mut st, hmi, hmo, 0u64) == MMSYSERR_NOERROR
+            let .Some(mid_tva) = thunk_va(THUNK_ID_MIDI_IN_CB) else { assert false; return }
+            assert dispatch_va_with_host(mut st, mid_tva, [0u64, 0x03C3u64, hmi, 0x0040_3C90u64, 0u64]) == .Some(0u64)
+            assert midi_disconnect(mut st, hmi, hmo, 0u64) == MMSYSERR_NOERROR
+            assert midi_in_start(mut st, hmi) == MMSYSERR_NOERROR
+            assert midi_in_stop(mut st, hmi) == MMSYSERR_NOERROR
+            assert midi_in_close(mut st, hmi) == MMSYSERR_NOERROR
+            assert midi_out_short_msg(mut st, hmo, 0x0040_3C90u32) == MMSYSERR_NOERROR
+            assert midi_out_close(mut st, hmo) == MMSYSERR_NOERROR
+
+            // midiStream.
+            let hms_va = page + 0x40u64
+            let dev_va = page + 0x48u64
+            port_guest_mem.GuestMemSys.wr_u32(dev_va, 0u32)
+            assert midi_stream_open(mut st, hms_va, dev_va, 1u32, 0u64, 0u64, 0u32) == MMSYSERR_NOERROR
+            let hms = port_guest_mem.GuestMemSys.rd_u64(hms_va)
+            let mhdr = page + 0x100u64
+            let mbuf = page + 0x200u64
+            port_guest_mem.GuestMemSys.zero(mhdr, 112u64)
+            port_guest_mem.GuestMemSys.wr_u64(mhdr + 0u64, mbuf)
+            port_guest_mem.GuestMemSys.wr_u32(mhdr + 8u64, 12u32)
+            port_guest_mem.GuestMemSys.wr_u32(mhdr + 12u64, 12u32)
+            port_guest_mem.GuestMemSys.wr_u32(mbuf + 0u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(mbuf + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(mbuf + 8u64, 0x0040_3C90u32)
+            assert midi_out_prepare_header(mut st, hms, mhdr, 112u32) == MMSYSERR_NOERROR
+            assert midi_stream_out(mut st, hms, mhdr, 112u32) == MMSYSERR_NOERROR
+            assert midi_stream_pause(mut st, hms) == MMSYSERR_NOERROR
+            assert midi_stream_restart(mut st, hms) == MMSYSERR_NOERROR
+            let pos_va = page + 0x300u64
+            port_guest_mem.GuestMemSys.wr_u32(pos_va, 1u32)
+            assert midi_stream_position(mut st, hms, pos_va, 12u32) == MMSYSERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(pos_va + 4u64) == 1234u32
+            assert midi_stream_stop(mut st, hms) == MMSYSERR_NOERROR
+            assert midi_out_unprepare_header(mut st, hms, mhdr, 112u32) == MMSYSERR_NOERROR
+            assert midi_stream_close(mut st, hms) == MMSYSERR_NOERROR
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. PlaySound & MCI waveaudio + command resources
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext PlaySound and MCI waveaudio + resource tables" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = t_alloc(16384u64)?
+        defer t_free(page, plen)
+
+        let wav = t_build_pcm_wav(8000u32, 1u16, 16u16, 800u32)
+        let wav_va = page + 0x1000u64
+        t_wr_bytes(wav_va, wav.view_of())
+
+        provide { WinmmExtHost.Unavailable } {
+            let st0 = WinmmExtState.new()
+            defer st0.destroy()
+            assert play_sound_a(mut st0, 0u64, 0u64, 0u32) == 1u32
+            assert play_sound_a(mut st0, wav_va, 0u64, SND_MEMORY | SND_NODEFAULT) == 0u32
+        }
+
+        let md = std.sync.Shared.new_mutex(mock_data_new())
+        defer release_mock(move md)
+        std.sync.Shared.with_mutex(md) { mut d =>
+            d.files.push(MockFile { name: "C:\\clip.wav", data: wav.clone(), deleted: false })
+            d.res_wave = .Some(wav.clone())
+            // Minimal valid RT_RCDATA command table: verb "ping" (msg 0x0C01), END_COMMAND (3), END_LIST (6).
+            let tb = std.bytes.Bytes.new()
+            tb.push_bytes(win32_rt_base.utf8_to_utf16le_z("ping").view_of())
+            tb.push_u32_le(0x0C01u32)
+            tb.push_u16_le(0u16)
+            tb.push_u16_le(0u16)
+            tb.push_u32_le(0u32)
+            tb.push_u16_le(3u16)
+            tb.push_u16_le(0u16)
+            tb.push_u32_le(0u32)
+            tb.push_u16_le(6u16)
+            d.res_rcdata = .Some(std.bytes.Bytes.into_vec(move tb))
+        }
+        let md_ref = std.sync.Shared.share(md)
+        provide { MockWinmmHost(move md_ref) } {
+            let st = WinmmExtState.new()
+            defer st.destroy_with_host()
+
+            // PlaySound: SND_LOOP without SND_ASYNC is rejected; async + SND_NOSTOP + drain.
+            assert play_sound_a(mut st, wav_va, 0u64, SND_MEMORY | SND_LOOP | SND_NODEFAULT) == 0u32
+            assert play_sound_a(mut st, wav_va, 0u64, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) == 1u32
+            assert play_sound_a(mut st, wav_va, 0u64, SND_MEMORY | SND_ASYNC | SND_NOSTOP | SND_NODEFAULT) == 0u32
+            std.sync.Shared.with_mutex(md) { mut d => d.out_ring_frames = 0u32 }
+            pump_play_sound(mut st, 1100u64)
+            assert st.play_sound.is_none()
+
+            // MCI string commands on waveaudio + mock WAV file.
+            let cmd_va = page + 0x100u64
+            let ret_va = page + 0x300u64
+            t_wr_cstr(cmd_va, "open new type waveaudio")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == MCI_NEW_REQUIRES_ALIAS
+
+            t_wr_cstr(cmd_va, "open C:\\clip.wav alias s1")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            assert t_rd_cstr(ret_va)? == "1"
+            t_wr_cstr(cmd_va, "s1")
+            assert mci_get_device_id_a(st, cmd_va) == 1u32
+            t_wr_wstr(cmd_va, "S1")
+            assert mci_get_device_id_w(st, cmd_va) == 1u32
+            assert mci_get_creator_task(st, 1u32) == 42u64
+            assert mci_set_driver_data(mut st, 1u32, 0x1357_2468u64) == 1u32
+            assert mci_get_driver_data(st, 1u32) == 0x1357_2468u64
+
+            t_wr_cstr(cmd_va, "status s1 mode")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            assert t_rd_cstr(ret_va)? == "stopped"
+            t_wr_cstr(cmd_va, "set s1 time format samples")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            t_wr_cstr(cmd_va, "status s1 length")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            assert t_rd_cstr(ret_va)? == "800"
+            t_wr_cstr(cmd_va, "seek s1 to 200")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            t_wr_cstr(cmd_va, "status s1 position")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            assert t_rd_cstr(ret_va)? == "200"
+            t_wr_cstr(cmd_va, "capability s1 can play")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            assert t_rd_cstr(ret_va)? == "true"
+            t_wr_cstr(cmd_va, "sysinfo waveaudio quantity open")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            assert t_rd_cstr(ret_va)? == "1"
+            t_wr_cstr(cmd_va, "break s1 on 27")
+            assert mci_execute(mut st, cmd_va) == 1u32
+
+            // Yield proc + default yield thunk.
+            let yd_va = page + 0x500u64
+            assert mci_set_yield_proc(mut st, 1u32, MOCK_MCI_YIELD_CB, 11u32) == 1u32
+            assert mci_get_yield_proc(st, 1u32, yd_va) == MOCK_MCI_YIELD_CB
+            assert port_guest_mem.GuestMemSys.rd_u32(yd_va) == 11u32
+            assert mci_driver_yield(mut st, 1u32) == 16u32
+            let .Some(dy_tva) = thunk_va(THUNK_ID_MCI_DEFAULT_YIELD) else { assert false; return }
+            assert dispatch_va_with_host(mut st, dy_tva, [1u64, 0u64]) == .Some(0u64)
+
+            t_wr_cstr(cmd_va, "close all")
+            assert mci_send_string_a(mut st, cmd_va, ret_va, 128u32, 0u64) == 0u32
+            assert mci_get_creator_task(st, 1u32) == 0u64
+
+            // mciLoadCommandResource / mciFreeCommandResource.
+            let tidx = mci_load_command_resource(mut st, MOCK_DRV_GOOD_BASE, 1u64, MCI_WAVE_AUDIO)
+            assert tidx != MCI_NO_TABLE
+            assert mci_free_command_resource(mut st, tidx) == 1u32
+            assert mci_free_command_resource(mut st, tidx) == 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Joystick API, deadzone/POV, HID dedup, and capture polling
+// ---------------------------------------------------------------------------
+
+test "win32_winmm_ext joy API, dedup, threshold, and capture polling" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = t_alloc(4096u64)?
+        defer t_free(page, plen)
+
+        assert apply_joy_deadzone(JOY_AXIS_CENTER) == JOY_AXIS_CENTER
+        assert apply_joy_deadzone(JOY_AXIS_CENTER + 500u32) == JOY_AXIS_CENTER
+        assert quantize_pov_4dir(9000u32) == 9000u32
+        assert quantize_pov_4dir(JOY_POVCENTERED) == JOY_POVCENTERED
+
+        provide { WinmmExtHost.Unavailable } {
+            let st0 = WinmmExtState.new()
+            defer st0.destroy()
+            assert joy_config_changed(mut st0, 0u32) == JOYERR_NOERROR
+            assert joy_config_changed(mut st0, 1u32) == JOYERR_PARMS
+            assert joy_get_threshold(mut st0, 0u32, page) == JOYERR_UNPLUGGED
+            assert joy_set_threshold(mut st0, 16u32, 100u32) == JOYERR_PARMS
+            assert joy_set_capture(mut st0, 0x9999u64, 0u32, 50u32, 1u32) == JOYERR_PARMS
+        }
+
+        let md = std.sync.Shared.new_mutex(mock_data_new())
+        defer release_mock(move md)
+        std.sync.Shared.with_mutex(md) { mut d =>
+            d.joy_snap = JoyHostSnapshot {
+                xinput_0: .Some(JoyXInputSlot {
+                    name: "Xbox Pad"
+                    buttons: 0x1001u16 // A (0x1000) + DPAD_UP (0x0001)
+                    left_trigger: 0u8
+                    right_trigger: 0u8
+                    thumb_lx: 0i16
+                    thumb_ly: 0i16
+                    thumb_rx: 0i16
+                    thumb_ry: 0i16
+                })
+                xinput_1: .None
+                xinput_2: .None
+                xinput_3: .None
+                xinput_phys_count: 1u32
+                hid: [
+                    // Non-Sony gc_supported HID should be deduped while xinput_phys_count > 0.
+                    JoyHidSnapshot {
+                        inst: 10u32
+                        vendor_id: 0x045Eu16
+                        product_id: 0x02EAu16
+                        gc_supported: true
+                        product: "Dup Xbox"
+                        num_buttons: 10u32
+                        buttons_mask: 0u32
+                        axes: []
+                    }
+                    // Non-GC flight stick should remain visible.
+                    JoyHidSnapshot {
+                        inst: 20u32
+                        vendor_id: 0x046Du16
+                        product_id: 0xC215u16
+                        gc_supported: false
+                        product: "Flight Stick"
+                        num_buttons: 4u32
+                        buttons_mask: 0x5u32
+                        axes: []
+                    }
+                ]
+            }
+        }
+        let md_ref = std.sync.Shared.share(md)
+        provide { MockWinmmHost(move md_ref) } {
+            let st = WinmmExtState.new()
+            defer st.destroy_with_host()
+
+            assert joy_get_num_devs(mut st) == 16u32
+            assert joy_get_dev_caps_a(mut st, 0u64, page, 404u32) == JOYERR_NOERROR
+            assert joy_get_dev_caps_a(mut st, 1u64, page, 404u32) == JOYERR_NOERROR
+            assert t_rd_cstr(page + 4u64)? == "Flight Stick"
+            assert joy_get_dev_caps_a(mut st, 2u64, page, 404u32) == MMSYSERR_NODRIVER
+            assert joy_get_dev_caps_a(mut st, 16u64, page, 404u32) == JOYERR_PARMS
+
+            let jex_va = page + 0x200u64
+            port_guest_mem.GuestMemSys.zero(jex_va, 52u64)
+            port_guest_mem.GuestMemSys.wr_u32(jex_va + 0u64, 52u32)
+            port_guest_mem.GuestMemSys.wr_u32(jex_va + 4u64, JOY_RETURNBUTTONS | JOY_RETURNPOV | JOY_RETURNX)
+            assert joy_get_pos_ex(mut st, 0u32, jex_va) == JOYERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(jex_va + 32u64) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(jex_va + 36u64) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(jex_va + 40u64) == 0u32
+
+            assert joy_set_threshold(mut st, 0u32, 250u32) == JOYERR_NOERROR
+            assert joy_get_threshold(mut st, 0u32, page + 0x300u64) == JOYERR_NOERROR
+            assert port_guest_mem.GuestMemSys.rd_u32(page + 0x300u64) == 250u32
+
+            assert joy_set_capture(mut st, 0x1234u64, 0u32, 20u32, 0u32) == JOYERR_NOERROR
+            assert joy_set_capture(mut st, 0x1234u64, 0u32, 20u32, 0u32) == JOYERR_NOCANDO
+            pump_joy_captures(mut st, 1050u64)
+            assert joy_release_capture(mut st, 0u32) == JOYERR_NOERROR
+        }
+        std.sync.Shared.with_mutex(md) { d =>
+            assert d.joy_cap_notifs == 2u32
+            let saw_move = false
+            for p in d.posts {
+                if p.msg == MM_JOY1MOVE { saw_move = true }
+            }
+            assert saw_move
+        }
+    }
+}

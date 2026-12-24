@@ -1,0 +1,882 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs (lines 4135-5523,
+// Multimedia Joystick API). Layouts and `dwButtonNumber` semantics match
+// Wine 12.0-rc2 dlls/winmm/joystick.c and include/joystickapi.h.
+// Copyright 1993-1994 Martin Ayotte, 1998-2002 Eric Pouech,
+// and the Wine project. See LICENSE-LGPL-2.1.
+
+/// Multimedia Joystick API: `joyConfigChanged`, `joyGetThreshold`,
+/// `joySetThreshold`, `joySetCapture`, `joyReleaseCapture`, plus full
+/// implementations of `joyGetNumDevs`, `joyGetDevCapsA/W`, `joyGetPos`, and
+/// `joyGetPosEx` (exposed for internal/host use without overlapping
+/// `win32_winmm`'s `register_exports`).
+namespace win32_winmm_ext
+
+pub const JOY_PERIOD_MIN_MS: u32 = 10u32
+pub const JOY_PERIOD_MAX_MS: u32 = 1000u32
+pub const JOY_AXIS_CENTER: u32 = 32_768u32
+pub const JOY_AXIS_MAX: u32 = 65_535u32
+pub const JOY_DEADZONE_HALF: u32 = 1_638u32
+
+pub const JOYCAPS_HASZ: u32 = 0x0001u32
+pub const JOYCAPS_HASR: u32 = 0x0002u32
+pub const JOYCAPS_HASU: u32 = 0x0004u32
+pub const JOYCAPS_HASV: u32 = 0x0008u32
+pub const JOYCAPS_HASPOV: u32 = 0x0010u32
+pub const JOYCAPS_POV4DIR: u32 = 0x0020u32
+pub const JOYCAPS_POVCTS: u32 = 0x0040u32
+
+pub const JOY_RETURNX: u32 = 0x0001u32
+pub const JOY_RETURNY: u32 = 0x0002u32
+pub const JOY_RETURNZ: u32 = 0x0004u32
+pub const JOY_RETURNR: u32 = 0x0008u32
+pub const JOY_RETURNU: u32 = 0x0010u32
+pub const JOY_RETURNV: u32 = 0x0020u32
+pub const JOY_RETURNPOV: u32 = 0x0040u32
+pub const JOY_RETURNBUTTONS: u32 = 0x0080u32
+pub const JOY_RETURNRAWDATA: u32 = 0x0100u32
+pub const JOY_RETURNPOVCTS: u32 = 0x0200u32
+pub const JOY_RETURNCENTERED: u32 = 0x0400u32
+pub const JOY_USEDEADZONE: u32 = 0x0800u32
+pub const JOY_POVCENTERED: u32 = 0x0000_FFFFu32
+
+pub const MM_JOY1MOVE: u32 = 0x03A0u32
+pub const MM_JOY1ZMOVE: u32 = 0x03A2u32
+pub const MM_JOY1BUTTONDOWN: u32 = 0x03B5u32
+pub const MM_JOY1BUTTONUP: u32 = 0x03B7u32
+
+pub const JOYINFO_SIZE: u64 = 16u64
+pub const JOYINFOEX_SIZE: u64 = 52u64
+pub const JOYCAPSA_SIZE: u64 = 404u64
+pub const JOYCAPS2A_SIZE: u64 = 452u64
+pub const JOYCAPSW_SIZE: u64 = 728u64
+pub const JOYCAPS2W_SIZE: u64 = 776u64
+
+// XInput gamepad button bitmasks.
+priv const XI_DPAD_UP: u16 = 0x0001u16
+priv const XI_DPAD_DOWN: u16 = 0x0002u16
+priv const XI_DPAD_LEFT: u16 = 0x0004u16
+priv const XI_DPAD_RIGHT: u16 = 0x0008u16
+priv const XI_START: u16 = 0x0010u16
+priv const XI_BACK: u16 = 0x0020u16
+priv const XI_LEFT_THUMB: u16 = 0x0040u16
+priv const XI_RIGHT_THUMB: u16 = 0x0080u16
+priv const XI_LEFT_SHOULDER: u16 = 0x0100u16
+priv const XI_RIGHT_SHOULDER: u16 = 0x0200u16
+priv const XI_GUIDE: u16 = 0x0400u16
+priv const XI_A: u16 = 0x1000u16
+priv const XI_B: u16 = 0x2000u16
+priv const XI_X: u16 = 0x4000u16
+priv const XI_Y: u16 = 0x8000u16
+
+@derive(Copy, Eq, Show)
+pub enum JoyBinding {
+    XInput { pub slot: u32 }
+    Hid { pub inst: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct JoyCaptureSlot {
+    pub hwnd: u64
+    pub period_ms: u32
+    pub changed_only: bool
+    pub next_due_ms: u64
+    pub last_x: u32
+    pub last_y: u32
+    pub last_z: u32
+    pub last_buttons: u32
+    pub generation: u64
+}
+
+priv struct JoyDeviceCaps {
+    mid: u16
+    pid: u16
+    name: str
+    has_z: bool
+    has_r: bool
+    has_u: bool
+    has_v: bool
+    has_pov: bool
+    pov_cts: bool
+    num_axes: u32
+    num_buttons: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct JoySample {
+    x: u32
+    y: u32
+    z: u32
+    r: u32
+    u: u32
+    v: u32
+    buttons: u32
+    pov: u32
+}
+
+priv fn u32_abs_diff(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn scale_i16_to_joy_axis(v: i16, invert: bool) -> u32 {
+    let norm = if v < 0i16 { v.to_f64() / 32768.0f64 } else { v.to_f64() / 32767.0f64 }
+    if invert {
+        norm = -norm
+    }
+    let scaled = clamp_f64(std.f64.round((norm + 1.0f64) * 0.5f64 * 65535.0f64), 0.0f64, 65535.0f64)
+    scaled.to_i64().cast_unsigned().to_u32()
+}
+
+pub fn apply_joy_deadzone(val: u32) -> u32 {
+    let diff = u32_abs_diff(val, JOY_AXIS_CENTER)
+    if diff <= JOY_DEADZONE_HALF {
+        return JOY_AXIS_CENTER
+    }
+    if val < JOY_AXIS_CENTER {
+        let usable = (JOY_AXIS_CENTER - JOY_DEADZONE_HALF).to_f64()
+        let scaled = clamp_f64(std.f64.round((val.to_f64() / usable) * JOY_AXIS_CENTER.to_f64()), 0.0f64, JOY_AXIS_CENTER.to_f64())
+        scaled.to_i64().cast_unsigned().to_u32()
+    } else {
+        let lo = JOY_AXIS_CENTER + JOY_DEADZONE_HALF
+        let usable = (JOY_AXIS_MAX - lo).to_f64()
+        let scaled = clamp_f64(
+            std.f64.round(JOY_AXIS_CENTER.to_f64() + ((val - lo).to_f64() / usable) * (JOY_AXIS_MAX - JOY_AXIS_CENTER).to_f64()),
+            JOY_AXIS_CENTER.to_f64(),
+            JOY_AXIS_MAX.to_f64(),
+        )
+        scaled.to_i64().cast_unsigned().to_u32()
+    }
+}
+
+pub fn quantize_pov_4dir(pov: u32) -> u32 {
+    if pov >= 36_000u32 {
+        return JOY_POVCENTERED
+    }
+    (((pov + 4_500u32) / 9_000u32) % 4u32) * 9_000u32
+}
+
+priv fn xinput_dpad_to_pov(buttons: u16) -> u32 {
+    let up = (buttons & XI_DPAD_UP) != 0u16
+    let down = (buttons & XI_DPAD_DOWN) != 0u16
+    let left = (buttons & XI_DPAD_LEFT) != 0u16
+    let right = (buttons & XI_DPAD_RIGHT) != 0u16
+    let u = up && !down
+    let d = down && !up
+    let l = left && !right
+    let r = right && !left
+    if u && !l && !r { return 0u32 }
+    if u && r { return 4_500u32 }
+    if r && !u && !d { return 9_000u32 }
+    if d && r { return 13_500u32 }
+    if d && !l && !r { return 18_000u32 }
+    if d && l { return 22_500u32 }
+    if l && !u && !d { return 27_000u32 }
+    if u && l { return 31_500u32 }
+    JOY_POVCENTERED
+}
+
+priv fn xinput_to_joy(slot: u32, xi: JoyXInputSlot) -> (JoyDeviceCaps, JoySample) {
+    let name = if xi.name.is_empty() { "GameController Gamepad ${slot + 1u32}" } else { xi.name.clone() }
+    let caps = JoyDeviceCaps {
+        mid: 0x045Eu16
+        pid: 0x028Eu16
+        name: move name
+        has_z: true
+        has_r: true
+        has_u: true
+        has_v: false
+        has_pov: true
+        pov_cts: true
+        num_axes: 5u32
+        num_buttons: 11u32
+    }
+    let masks: [u16; 11] = [
+        XI_A, XI_B, XI_X, XI_Y, XI_LEFT_SHOULDER, XI_RIGHT_SHOULDER,
+        XI_BACK, XI_START, XI_LEFT_THUMB, XI_RIGHT_THUMB, XI_GUIDE,
+    ]
+    let buttons: u32 = 0u32
+    for i in 0u64..11u64 {
+        if (xi.buttons & masks[i]) != 0u16 {
+            buttons = buttons | (1u32 << i.to_u32())
+        }
+    }
+    let z_norm = (xi.left_trigger.to_f64() - xi.right_trigger.to_f64()) / 255.0f64
+    let z = clamp_f64(std.f64.round((z_norm + 1.0f64) * 0.5f64 * 65535.0f64), 0.0f64, 65535.0f64)
+        .to_i64().cast_unsigned().to_u32()
+    let sample = JoySample {
+        x: scale_i16_to_joy_axis(xi.thumb_lx, false)
+        y: scale_i16_to_joy_axis(xi.thumb_ly, true)
+        z
+        r: scale_i16_to_joy_axis(xi.thumb_ry, true)
+        u: scale_i16_to_joy_axis(xi.thumb_rx, false)
+        v: 0u32
+        buttons
+        pov: xinput_dpad_to_pov(xi.buttons)
+    }
+    (move caps, sample)
+}
+
+priv fn scale_hid_axis(raw: i64, lmin: i32, lmax: i32) -> u32 {
+    if lmax <= lmin {
+        return JOY_AXIS_CENTER
+    }
+    let lo = lmin.to_i64()
+    let hi = lmax.to_i64()
+    let clamped = if raw < lo { lo } else if raw > hi { hi } else { raw }
+    let frac = (clamped - lo).to_f64() / (hi - lo).to_f64()
+    clamp_f64(std.f64.round(frac * 65535.0f64), 0.0f64, 65535.0f64).to_i64().cast_unsigned().to_u32()
+}
+
+priv fn scale_hid_hat(a: JoyHidAxisValue) -> u32 {
+    if !a.has_value {
+        return JOY_POVCENTERED
+    }
+    let lo = a.logical_min.to_i64()
+    let hi = a.logical_max.to_i64()
+    if hi < lo || a.raw < lo || a.raw > hi {
+        return JOY_POVCENTERED
+    }
+    let idx = a.raw - lo
+    let span = if hi > lo { hi - lo } else { 1i64 }
+    if a.physical_max > a.physical_min && a.physical_max <= 360i32 {
+        let deg = a.physical_min.to_f64() + idx.to_f64() * (a.physical_max - a.physical_min).to_f64() / span.to_f64()
+        let h = std.f64.round(deg * 100.0f64).to_i64()
+        let rem = h % 36_000i64
+        let pos = if rem < 0i64 { rem + 36_000i64 } else { rem }
+        pos.cast_unsigned().to_u32()
+    } else {
+        let steps = hi - lo + 1i64
+        ((idx * 36_000i64 / steps) % 36_000i64).cast_unsigned().to_u32()
+    }
+}
+
+priv fn claim_hid_axis(axes: [JoyHidAxisValue], mut used: Vec<bool>, page: u16, usage: u16) -> Option<JoyHidAxisValue> {
+    for i in 0u64..axes.len() {
+        if !used[i] && axes[i].usage_page == page && axes[i].usage == usage {
+            used[i] = true
+            return .Some(axes[i])
+        }
+    }
+    .None
+}
+
+priv fn is_hid_fallback_usage(page: u16, usage: u16) -> bool {
+    (page == 0x01u16 && (usage == 0x36u16 || usage == 0x37u16 || usage == 0x38u16))
+        || (page == 0x02u16 && (usage == 0xBAu16 || usage == 0xBBu16))
+}
+
+priv fn read_hid_axis_val(opt: Option<JoyHidAxisValue>, present: bool) -> u32 {
+    if !present {
+        return 0u32
+    }
+    let .Some(a) = opt else { return JOY_AXIS_CENTER }
+    if !a.has_value {
+        return JOY_AXIS_CENTER
+    }
+    scale_hid_axis(a.raw, a.logical_min, a.logical_max)
+}
+
+priv fn hid_to_joy(dev: JoyHidSnapshot) -> (JoyDeviceCaps, JoySample) {
+    let used: Vec<bool> = Vec.with_capacity(dev.axes.len())
+    for _ in 0u64..dev.axes.len() {
+        used.push(false)
+    }
+    let ax_x = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x30u16)
+    let ax_y = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x31u16)
+    let ax_z = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x32u16)
+    if ax_z.is_none() { ax_z = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x38u16) }
+    let ax_r = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x35u16)
+    if ax_r.is_none() { ax_r = claim_hid_axis(dev.axes.view_of(), mut used, 0x02u16, 0xBAu16) }
+    let ax_u = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x33u16)
+    let ax_v = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x34u16)
+    let ax_hat = claim_hid_axis(dev.axes.view_of(), mut used, 0x01u16, 0x39u16)
+
+    for i in 0u64..dev.axes.len() {
+        if !used[i] && is_hid_fallback_usage(dev.axes[i].usage_page, dev.axes[i].usage) {
+            used[i] = true
+            let extra = dev.axes[i]
+            if ax_z.is_none() { ax_z = .Some(extra) }
+            else if ax_u.is_none() { ax_u = .Some(extra) }
+            else if ax_v.is_none() { ax_v = .Some(extra) }
+            else if ax_r.is_none() { ax_r = .Some(extra) }
+            else { break }
+        }
+    }
+    let cnt: u32 = 0u32
+    if ax_x.is_some() { cnt += 1u32 }
+    if ax_y.is_some() { cnt += 1u32 }
+    if ax_z.is_some() { cnt += 1u32 }
+    if ax_r.is_some() { cnt += 1u32 }
+    if ax_u.is_some() { cnt += 1u32 }
+    if ax_v.is_some() { cnt += 1u32 }
+    let num_axes = if cnt < 2u32 { 2u32 } else { cnt }
+    let pov_cts = match ax_hat {
+        .Some(h) => (h.logical_max.to_i64() - h.logical_min.to_i64() + 1i64) >= 8i64
+        .None => false
+    }
+    let name = if dev.product.is_empty() { "HID Game Controller" } else { dev.product.clone() }
+    let caps = JoyDeviceCaps {
+        mid: dev.vendor_id
+        pid: dev.product_id
+        name: move name
+        has_z: ax_z.is_some()
+        has_r: ax_r.is_some()
+        has_u: ax_u.is_some()
+        has_v: ax_v.is_some()
+        has_pov: ax_hat.is_some()
+        pov_cts
+        num_axes
+        num_buttons: if dev.num_buttons > 32u32 { 32u32 } else { dev.num_buttons }
+    }
+    let pov = match ax_hat {
+        .Some(h) => scale_hid_hat(h)
+        .None => JOY_POVCENTERED
+    }
+    let sample = JoySample {
+        x: read_hid_axis_val(ax_x, true)
+        y: read_hid_axis_val(ax_y, true)
+        z: read_hid_axis_val(ax_z, caps.has_z)
+        r: read_hid_axis_val(ax_r, caps.has_r)
+        u: read_hid_axis_val(ax_u, caps.has_u)
+        v: read_hid_axis_val(ax_v, caps.has_v)
+        buttons: dev.buttons_mask
+        pov
+    }
+    (move caps, sample)
+}
+
+priv fn snap_has_xinput(snap: JoyHostSnapshot, idx: u32) -> bool {
+    match idx {
+        0u32 => snap.xinput_0.is_some()
+        1u32 => snap.xinput_1.is_some()
+        2u32 => snap.xinput_2.is_some()
+        3u32 => snap.xinput_3.is_some()
+        _ => false
+    }
+}
+
+priv fn vec_contains_u32(xs: [u32], val: u32) -> bool {
+    for x in xs {
+        if x == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn joy_slots_contains(slots: [Option<JoyBinding>], target: JoyBinding) -> bool {
+    for s in slots {
+        if s == .Some(target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reconcile_joy_slots(
+    mut state: WinmmExtState,
+    snap: JoyHostSnapshot,
+) {
+    let gc_non_sony: Vec<u32> = []
+    for d in snap.hid {
+        if d.gc_supported && d.vendor_id != 0x054Cu16 {
+            gc_non_sony.push(d.inst)
+        }
+    }
+    let phys = snap.xinput_phys_count.to_u64()
+    let target = if phys < gc_non_sony.len() { phys } else { gc_non_sony.len() }
+    let suppressed: Vec<u32> = []
+    if target > 0u64 {
+        for inst in gc_non_sony {
+            if suppressed.len() >= target { break }
+            if !joy_slots_contains(state.joy_slots.view_of(), .Hid { inst }) {
+                suppressed.push(inst)
+            }
+        }
+        if suppressed.len() < target {
+            for inst in gc_non_sony {
+                if suppressed.len() >= target { break }
+                if !vec_contains_u32(suppressed.view_of(), inst) {
+                    suppressed.push(inst)
+                }
+            }
+        }
+    }
+    // 1. Evict disconnected or newly suppressed bindings in place.
+    for i in 0u64..MAX_JOYSTICKS {
+        let alive = match state.joy_slots[i] {
+            .None => false
+            .Some(.XInput { slot }) => snap_has_xinput(snap, slot)
+            .Some(.Hid { inst }) => {
+                if vec_contains_u32(suppressed.view_of(), inst) {
+                    false
+                } else {
+                    let found = false
+                    for d in snap.hid {
+                        if d.inst == inst { found = true; break }
+                    }
+                    found
+                }
+            }
+        }
+        if !alive {
+            state.joy_slots[i] = .None
+        }
+    }
+    // 2. Bind new XInput slots (prefer matching index when free).
+    for xi in 0u32..4u32 {
+        if !snap_has_xinput(snap, xi) { continue }
+        let b = JoyBinding.XInput { slot: xi }
+        if joy_slots_contains(state.joy_slots.view_of(), b) { continue }
+        let pref = xi.to_u64()
+        if state.joy_slots[pref].is_none() {
+            state.joy_slots[pref] = .Some(b)
+        } else {
+            for i in 0u64..MAX_JOYSTICKS {
+                if state.joy_slots[i].is_none() {
+                    state.joy_slots[i] = .Some(b)
+                    break
+                }
+            }
+        }
+    }
+    // 3. Bind eligible HID controllers to lowest free slots.
+    for d in snap.hid {
+        if vec_contains_u32(suppressed.view_of(), d.inst) { continue }
+        let b = JoyBinding.Hid { inst: d.inst }
+        if joy_slots_contains(state.joy_slots.view_of(), b) { continue }
+        for i in 0u64..MAX_JOYSTICKS {
+            if state.joy_slots[i].is_none() {
+                state.joy_slots[i] = .Some(b)
+                break
+            }
+        }
+    }
+}
+
+/// Update persistent WinMM joystick slot bindings on hotplug without starting backends.
+pub fn on_joy_topology_changed(mut state: WinmmExtState) needs { WinmmExtHost } {
+    let snap = WinmmExtHost.joy_snapshot()
+    reconcile_joy_slots(mut state, snap)
+}
+
+priv fn ensure_joy_started(mut state: WinmmExtState) needs { WinmmExtHost } {
+    if !state.joy_started {
+        state.joy_started = true
+        WinmmExtHost.joy_ensure_started()
+    }
+}
+
+priv fn read_joystick(mut state: WinmmExtState, joy_id: u32) -> Option<(JoyDeviceCaps, JoySample)> needs { WinmmExtHost } {
+    let idx = joy_id.to_u64()
+    if idx >= MAX_JOYSTICKS {
+        return .None
+    }
+    ensure_joy_started(mut state)
+    let snap = WinmmExtHost.joy_snapshot()
+    reconcile_joy_slots(mut state, snap)
+    let .Some(binding) = state.joy_slots[idx] else { return .None }
+    match binding {
+        .XInput { slot } => {
+            match slot {
+                0u32 => if snap.xinput_0 is .Some(xi) { .Some(xinput_to_joy(0u32, xi)) } else { .None }
+                1u32 => if snap.xinput_1 is .Some(xi) { .Some(xinput_to_joy(1u32, xi)) } else { .None }
+                2u32 => if snap.xinput_2 is .Some(xi) { .Some(xinput_to_joy(2u32, xi)) } else { .None }
+                3u32 => if snap.xinput_3 is .Some(xi) { .Some(xinput_to_joy(3u32, xi)) } else { .None }
+                _ => .None
+            }
+        }
+        .Hid { inst } => {
+            for d in snap.hid {
+                if d.inst == inst {
+                    return .Some(hid_to_joy(d))
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn write_pidvid_guid(mut dst: Vec<u8>, off: u64, mid: u16, pid: u16) {
+    put_le_u16(mut dst, off + 0u64, mid)
+    put_le_u16(mut dst, off + 2u64, pid)
+    dst[off + 10u64] = 0x50u8
+    dst[off + 11u64] = 0x49u8
+    dst[off + 12u64] = 0x44u8
+    dst[off + 13u64] = 0x56u8
+    dst[off + 14u64] = 0x49u8
+    dst[off + 15u64] = 0x44u8
+}
+
+priv fn write_joy_caps(
+    mut buf: Vec<u8>,
+    c: JoyDeviceCaps,
+    wide: bool,
+    want_v2: bool,
+    default_only: bool,
+) {
+    let w = if wide { 2u64 } else { 1u64 }
+    let xmin_off = 4u64 + 32u64 * w
+    let reg_off = xmin_off + 76u64
+    let v2_off = reg_off + 292u64 * w
+    mm_put_name(mut buf, reg_off, 32u64 * w, "DINPUT.DLL", wide)
+    if default_only {
+        return
+    }
+    put_le_u16(mut buf, 0u64, c.mid)
+    put_le_u16(mut buf, 2u64, c.pid)
+    mm_put_name(mut buf, 4u64, 32u64 * w, c.name, wide)
+    put_le_u32(mut buf, xmin_off + 4u64, JOY_AXIS_MAX)
+    put_le_u32(mut buf, xmin_off + 12u64, JOY_AXIS_MAX)
+    put_le_u32(mut buf, xmin_off + 20u64, if c.has_z { JOY_AXIS_MAX } else { 0u32 })
+    put_le_u32(mut buf, xmin_off + 24u64, c.num_buttons)
+    put_le_u32(mut buf, xmin_off + 28u64, JOY_PERIOD_MIN_MS)
+    put_le_u32(mut buf, xmin_off + 32u64, JOY_PERIOD_MAX_MS)
+    put_le_u32(mut buf, xmin_off + 40u64, if c.has_r { JOY_AXIS_MAX } else { 0u32 })
+    put_le_u32(mut buf, xmin_off + 48u64, if c.has_u { JOY_AXIS_MAX } else { 0u32 })
+    put_le_u32(mut buf, xmin_off + 56u64, if c.has_v { JOY_AXIS_MAX } else { 0u32 })
+    let wcaps: u32 = 0u32
+    if c.has_z { wcaps = wcaps | JOYCAPS_HASZ }
+    if c.has_r { wcaps = wcaps | JOYCAPS_HASR }
+    if c.has_u { wcaps = wcaps | JOYCAPS_HASU }
+    if c.has_v { wcaps = wcaps | JOYCAPS_HASV }
+    if c.has_pov {
+        wcaps = wcaps | JOYCAPS_HASPOV | JOYCAPS_POV4DIR
+        if c.pov_cts { wcaps = wcaps | JOYCAPS_POVCTS }
+    }
+    put_le_u32(mut buf, xmin_off + 60u64, wcaps)
+    put_le_u32(mut buf, xmin_off + 64u64, 6u32)
+    put_le_u32(mut buf, xmin_off + 68u64, c.num_axes)
+    put_le_u32(mut buf, xmin_off + 72u64, 32u32)
+    if want_v2 {
+        write_pidvid_guid(mut buf, v2_off + 16u64, c.mid, c.pid)
+    }
+}
+
+priv fn joy_has_active_capture(state: WinmmExtState) -> bool {
+    for c in state.joy_captures {
+        if c.is_some() { return true }
+    }
+    false
+}
+
+/// Release any active `joySetCapture` slot bound to `hwnd`.
+pub fn forget_joy_capture_window(mut state: WinmmExtState, hwnd: u64) needs { WinmmExtHost } {
+    let changed = false
+    for i in 0u64..MAX_CAPTURE_JOYSTICKS {
+        if state.joy_captures[i] is .Some(c) {
+            if c.hwnd == hwnd {
+                state.joy_captures[i] = .None
+                changed = true
+            }
+        }
+    }
+    if changed {
+        WinmmExtHost.joy_notify_capture_changed(joy_has_active_capture(state))
+    }
+}
+
+/// Poll all due `joySetCapture` slots at monotonic time `now_ms`.
+pub fn pump_joy_captures(mut state: WinmmExtState, now_ms: u64) needs { WinmmExtHost } {
+    let changed = false
+    for i in 0u64..MAX_CAPTURE_JOYSTICKS {
+        let .Some(cap) = state.joy_captures[i] else { continue }
+        if now_ms < cap.next_due_ms {
+            continue
+        }
+        let alive = WinmmExtHost.is_window(cap.hwnd)
+        if alive {
+            if read_joystick(mut state, i.to_u32()) is .Some((caps, cur)) {
+                let threshold = state.joy_thresholds[i]
+                let cur_btns = cur.buttons & 0xFu32
+                let xy_lp = ((cur.x & 0xFFFFu32) | ((cur.y & 0xFFFFu32) << 16)).to_u64().cast_signed()
+                let z_lp = (cur.z & 0xFFFFu32).to_u64().cast_signed()
+                let id_off = i.to_u32()
+                let diff_btns = (cap.last_buttons & 0xFu32) ^ cur_btns
+                let pressed = diff_btns & cur_btns
+                let released = diff_btns & (cur_btns ^ std.u32.MAX)
+                if pressed != 0u32 && alive {
+                    alive = WinmmExtHost.post_message(cap.hwnd, MM_JOY1BUTTONDOWN + id_off, (cur_btns | (pressed << 8)).to_u64(), xy_lp, true)
+                }
+                if released != 0u32 && alive {
+                    alive = WinmmExtHost.post_message(cap.hwnd, MM_JOY1BUTTONUP + id_off, (cur_btns | (released << 8)).to_u64(), xy_lp, true)
+                }
+                cap.last_buttons = cur_btns
+                let dx = u32_abs_diff(cur.x, cap.last_x)
+                let dy = u32_abs_diff(cur.y, cap.last_y)
+                if alive && (!cap.changed_only || dx > threshold || dy > threshold) {
+                    alive = WinmmExtHost.post_message(cap.hwnd, MM_JOY1MOVE + id_off, cur_btns.to_u64(), xy_lp, true)
+                    cap.last_x = cur.x
+                    cap.last_y = cur.y
+                }
+                let dz = u32_abs_diff(cur.z, cap.last_z)
+                if alive && caps.has_z && (!cap.changed_only || dz > threshold) {
+                    alive = WinmmExtHost.post_message(cap.hwnd, MM_JOY1ZMOVE + id_off, cur_btns.to_u64(), z_lp, true)
+                    cap.last_z = cur.z
+                }
+            }
+        }
+        if !alive {
+            state.joy_captures[i] = .None
+            changed = true
+        } else {
+            let candidate = cap.next_due_ms + cap.period_ms.to_u64()
+            let floor = now_ms + 1u64
+            cap.next_due_ms = if candidate > floor { candidate } else { floor }
+            state.joy_captures[i] = .Some(cap)
+        }
+    }
+    if changed {
+        WinmmExtHost.joy_notify_capture_changed(joy_has_active_capture(state))
+    }
+}
+
+/// Full `joyGetNumDevs()` (not registered in `register_exports`; `win32_winmm` owns slot).
+pub fn joy_get_num_devs(mut state: WinmmExtState) -> u32 needs { WinmmExtHost } {
+    ensure_joy_started(mut state)
+    on_joy_topology_changed(mut state)
+    MAX_JOYSTICKS.to_u32()
+}
+
+priv fn joy_get_dev_caps(
+    mut state: WinmmExtState,
+    joy_id: u64,
+    pjc: u64,
+    cbjc: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if pjc == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let sz_v1 = if wide { JOYCAPSW_SIZE } else { JOYCAPSA_SIZE }
+    let sz_v2 = if wide { JOYCAPS2W_SIZE } else { JOYCAPS2A_SIZE }
+    let cb = cbjc.to_u64()
+    let want_v2 = if cb == sz_v1 { false } else if cb == sz_v2 { true } else { return MMSYSERR_INVALPARAM }
+    if !mm_writable(pjc, cb) {
+        return MMSYSERR_INVALPARAM
+    }
+    if joy_id == std.u64.MAX || joy_id == 0xFFFF_FFFFu64 {
+        let buf = make_zero_vec(cb)
+        let dummy = JoyDeviceCaps {
+            mid: 0u16, pid: 0u16, name: "", has_z: false, has_r: false,
+            has_u: false, has_v: false, has_pov: false, pov_cts: false,
+            num_axes: 0u32, num_buttons: 0u32,
+        }
+        write_joy_caps(mut buf, dummy, wide, want_v2, true)
+        let _ = guest_write_bytes(pjc, buf.view_of())
+        return JOYERR_NOERROR
+    }
+    if joy_id >= MAX_JOYSTICKS {
+        return JOYERR_PARMS
+    }
+    let .Some((caps, _)) = read_joystick(mut state, joy_id.to_u32()) else {
+        return MMSYSERR_NODRIVER
+    }
+    let buf = make_zero_vec(cb)
+    write_joy_caps(mut buf, caps, wide, want_v2, false)
+    let _ = guest_write_bytes(pjc, buf.view_of())
+    JOYERR_NOERROR
+}
+
+pub fn joy_get_dev_caps_a(mut state: WinmmExtState, joy_id: u64, pjc: u64, cbjc: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    joy_get_dev_caps(mut state, joy_id, pjc, cbjc, false)
+}
+
+pub fn joy_get_dev_caps_w(mut state: WinmmExtState, joy_id: u64, pjc: u64, cbjc: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    joy_get_dev_caps(mut state, joy_id, pjc, cbjc, true)
+}
+
+pub fn joy_get_pos(mut state: WinmmExtState, joy_id: u32, pji: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(pji, JOYINFO_SIZE) {
+        return MMSYSERR_INVALPARAM
+    }
+    if joy_id.to_u64() >= MAX_JOYSTICKS {
+        return JOYERR_PARMS
+    }
+    let .Some((caps, sample)) = read_joystick(mut state, joy_id) else {
+        return JOYERR_UNPLUGGED
+    }
+    let buf = make_zero_vec(JOYINFO_SIZE)
+    put_le_u32(mut buf, 0u64, sample.x)
+    put_le_u32(mut buf, 4u64, sample.y)
+    put_le_u32(mut buf, 8u64, if caps.has_z { sample.z } else { 0u32 })
+    put_le_u32(mut buf, 12u64, sample.buttons)
+    let _ = guest_write_bytes(pji, buf.view_of())
+    JOYERR_NOERROR
+}
+
+pub fn joy_get_pos_ex(mut state: WinmmExtState, joy_id: u32, pji: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(pji, JOYINFOEX_SIZE) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(dw_size) = guest_rd_u32(pji) else { return MMSYSERR_INVALPARAM }
+    if dw_size.to_u64() != JOYINFOEX_SIZE {
+        return JOYERR_PARMS
+    }
+    if joy_id.to_u64() >= MAX_JOYSTICKS {
+        return JOYERR_PARMS
+    }
+    let .Some(req_flags) = guest_rd_u32(pji + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some((caps, sample)) = read_joystick(mut state, joy_id) else {
+        return JOYERR_UNPLUGGED
+    }
+    let use_dz = (req_flags & JOY_USEDEADZONE) != 0u32 && (req_flags & JOY_RETURNRAWDATA) == 0u32
+    let out_flags = req_flags & (JOY_RETURNRAWDATA | JOY_RETURNCENTERED | JOY_USEDEADZONE)
+    let out = make_zero_vec(JOYINFOEX_SIZE)
+    put_le_u32(mut out, 0u64, dw_size)
+    if (req_flags & JOY_RETURNX) != 0u32 {
+        put_le_u32(mut out, 8u64, if use_dz { apply_joy_deadzone(sample.x) } else { sample.x })
+        out_flags = out_flags | JOY_RETURNX
+    }
+    if (req_flags & JOY_RETURNY) != 0u32 {
+        put_le_u32(mut out, 12u64, if use_dz { apply_joy_deadzone(sample.y) } else { sample.y })
+        out_flags = out_flags | JOY_RETURNY
+    }
+    if (req_flags & JOY_RETURNZ) != 0u32 && caps.has_z {
+        put_le_u32(mut out, 16u64, if use_dz { apply_joy_deadzone(sample.z) } else { sample.z })
+        out_flags = out_flags | JOY_RETURNZ
+    }
+    if (req_flags & JOY_RETURNR) != 0u32 && caps.has_r {
+        put_le_u32(mut out, 20u64, if use_dz { apply_joy_deadzone(sample.r) } else { sample.r })
+        out_flags = out_flags | JOY_RETURNR
+    }
+    if (req_flags & JOY_RETURNU) != 0u32 && caps.has_u {
+        put_le_u32(mut out, 24u64, if use_dz { apply_joy_deadzone(sample.u) } else { sample.u })
+        out_flags = out_flags | JOY_RETURNU
+    }
+    if (req_flags & JOY_RETURNV) != 0u32 && caps.has_v {
+        put_le_u32(mut out, 28u64, if use_dz { apply_joy_deadzone(sample.v) } else { sample.v })
+        out_flags = out_flags | JOY_RETURNV
+    }
+    if (req_flags & (JOY_RETURNPOV | JOY_RETURNPOVCTS)) != 0u32 {
+        if caps.has_pov {
+            let want_cts = (req_flags & JOY_RETURNPOVCTS) != 0u32 && caps.pov_cts
+            put_le_u32(mut out, 40u64, if want_cts { sample.pov } else { quantize_pov_4dir(sample.pov) })
+            if (req_flags & JOY_RETURNPOV) != 0u32 { out_flags = out_flags | JOY_RETURNPOV }
+            if want_cts { out_flags = out_flags | JOY_RETURNPOVCTS }
+        } else {
+            put_le_u32(mut out, 40u64, JOY_POVCENTERED)
+        }
+    }
+    if (req_flags & JOY_RETURNBUTTONS) != 0u32 {
+        put_le_u32(mut out, 32u64, sample.buttons)
+        put_le_u32(mut out, 36u64, popcount_u32(sample.buttons))
+        out_flags = out_flags | JOY_RETURNBUTTONS
+    }
+    put_le_u32(mut out, 4u64, out_flags)
+    let _ = guest_write_bytes(pji, out.view_of())
+    JOYERR_NOERROR
+}
+
+@overflow(wrap)
+priv fn next_joy_gen(cur: u64) -> u64 {
+    let n = cur + 1u64
+    if n == 0u64 { 1u64 } else { n }
+}
+
+pub fn joy_set_capture(
+    mut state: WinmmExtState,
+    hwnd: u64,
+    joy_id: u32,
+    period_raw: u32,
+    changed: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if hwnd == 0u64 || !WinmmExtHost.is_window(hwnd) {
+        return JOYERR_PARMS
+    }
+    let id = joy_id.to_u64()
+    if id >= MAX_JOYSTICKS {
+        return JOYERR_PARMS
+    }
+    let .Some((_, initial)) = read_joystick(mut state, joy_id) else {
+        return JOYERR_UNPLUGGED
+    }
+    if id >= MAX_CAPTURE_JOYSTICKS {
+        return JOYERR_NOCANDO
+    }
+    let period_ms = if period_raw < JOY_PERIOD_MIN_MS {
+        JOY_PERIOD_MIN_MS
+    } else if period_raw > JOY_PERIOD_MAX_MS {
+        JOY_PERIOD_MAX_MS
+    } else {
+        period_raw
+    }
+    if state.joy_captures[id] is .Some(existing) {
+        if WinmmExtHost.is_window(existing.hwnd) {
+            return JOYERR_NOCANDO
+        }
+        state.joy_captures[id] = .None
+    }
+    let gen = state.joy_next_gen
+    state.joy_next_gen = next_joy_gen(gen)
+    let now = now_ms_resolved()
+    state.joy_captures[id] = .Some(JoyCaptureSlot {
+        hwnd
+        period_ms
+        changed_only: changed != 0u32
+        next_due_ms: now + period_ms.to_u64()
+        last_x: initial.x
+        last_y: initial.y
+        last_z: initial.z
+        last_buttons: initial.buttons & 0xFu32
+        generation: gen
+    })
+    WinmmExtHost.joy_notify_capture_changed(true)
+    JOYERR_NOERROR
+}
+
+pub fn joy_release_capture(mut state: WinmmExtState, joy_id: u32) -> u32 needs { WinmmExtHost } {
+    let id = joy_id.to_u64()
+    if id >= MAX_JOYSTICKS {
+        return JOYERR_PARMS
+    }
+    if id < MAX_CAPTURE_JOYSTICKS && state.joy_captures[id].is_some() {
+        state.joy_captures[id] = .None
+        WinmmExtHost.joy_notify_capture_changed(joy_has_active_capture(state))
+    }
+    JOYERR_NOERROR
+}
+
+pub fn joy_get_threshold(
+    mut state: WinmmExtState,
+    joy_id: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(out_va, 4u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let id = joy_id.to_u64()
+    if id >= MAX_JOYSTICKS {
+        return JOYERR_PARMS
+    }
+    if read_joystick(mut state, joy_id).is_none() {
+        return JOYERR_UNPLUGGED
+    }
+    let _ = guest_wr_u32(out_va, state.joy_thresholds[id])
+    JOYERR_NOERROR
+}
+
+pub fn joy_set_threshold(
+    mut state: WinmmExtState,
+    joy_id: u32,
+    threshold: u32,
+) -> u32 needs { WinmmExtHost } {
+    let id = joy_id.to_u64()
+    if id >= MAX_JOYSTICKS {
+        return JOYERR_PARMS
+    }
+    if read_joystick(mut state, joy_id).is_none() {
+        return JOYERR_UNPLUGGED
+    }
+    state.joy_thresholds[id] = threshold
+    JOYERR_NOERROR
+}
+
+pub fn joy_config_changed(mut state: WinmmExtState, flags: u32) -> u32 needs { WinmmExtHost } {
+    if flags != 0u32 {
+        return JOYERR_PARMS
+    }
+    ensure_joy_started(mut state)
+    on_joy_topology_changed(mut state)
+    JOYERR_NOERROR
+}

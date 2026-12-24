@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm/mci/installable.rs.
+// Adapted from Wine 12.0-rc2 dlls/winmm/{mci.c,driver.c},
+// dlls/mciwave/mciwave.c and include/{mmsystem.h,mmddk.h}.
+// Copyright 1994 Martin Ayotte, 1998 Marcus Meissner,
+// 1998-2000, 2005 Eric Pouech, 1998 Luiz Otavio L. Zorzella,
+// 2000 Francois Jacques, 2006 Jan Zerebecki, 2009 Jörg Höhle
+// and the Wine project. See LICENSE-LGPL-2.1.
+
+/// Dispatch explicitly configured MCI drivers through `OpenDriver(..., "MCI")`.
+/// Numeric element IDs are opaque DWORDs accepted only by a driver.
+namespace win32_winmm_ext
+
+priv const MCI_RESOURCE_RETURNED: u32 = 0x0001_0000u32
+priv const MCI_RESOURCE_DRIVER: u32 = 0x0010_0000u32
+
+@derive(Copy, Eq, Show)
+pub struct MciClosingInst {
+    pub id: u32
+    pub handle: u64
+    pub release_only: bool
+}
+
+pub fn mci_inst_private_message(msg: u32) -> bool {
+    msg >= MCI_USER_MESSAGES && msg <= MCI_LAST
+}
+
+pub fn mci_inst_by_element(state: WinmmExtState, element: u32, kind: str) -> u32 {
+    let up = ascii_upper(kind)
+    for d in state.mci_devices {
+        if d.installed is .Some(inst) {
+            if inst.phase == .Open && inst.element == .Some(element) && inst.name == up {
+                return d.id
+            }
+        }
+    }
+    0u32
+}
+
+priv fn mci_inst_send(
+    mut state: WinmmExtState,
+    handle: u64,
+    msg: u32,
+    flags: u64,
+    param: u64,
+) -> Result<u32, u32> needs { WinmmExtHost } {
+    let .Some(raw) = send_driver_checked(mut state, handle, msg, flags.cast_signed(), param.cast_signed()) else {
+        return .Err(MCI_INVALID_ID)
+    }
+    let ret = (raw.cast_unsigned() & 0xFFFF_FFFFu64).to_u32()
+    let code = ret & 0xFFFFu32
+    if code == 0u32 { .Ok(ret) } else { .Err(code) }
+}
+
+priv fn mci_inst_retire(mut state: WinmmExtState, id: u32) {
+    if mci_find_idx(state, id) is .Some(idx) {
+        mci_return_free_id(mut state, id)
+        let _ = mci_remove_at(mut state, idx)
+    }
+}
+
+pub fn mci_inst_open(
+    mut state: WinmmExtState,
+    o: MciOpen,
+    text: bool,
+    common: u32,
+    callback: Option<u64>,
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(name) = o.kind else { return .Err(MCI_TYPE_REQUIRED) }
+    if name.is_empty() || name.trim() != name {
+        return .Err(MCI_INVALID_NAME)
+    }
+    let alias = match o.alias {
+        .Some(a) => a.clone()
+        .None => match o.file { .Some(f) => f.clone(), .None => name.clone() }
+    }
+    if alias.is_empty() {
+        return .Err(MCI_NEW_REQUIRES_ALIAS)
+    }
+    let file_str = match o.file { .Some(f) => f.clone(), .None => "" }
+    let inst = MciInstalledDriver {
+        name: ascii_upper(name)
+        kind: 0u32
+        table_slot: MCI_NO_TABLE
+        table_gen: 0u64
+        element: o.element_id
+        phase: .Opening
+        handle: 0u64
+        calls: 0u64
+    }
+    let dev = MciDevice {
+        id: 0u32
+        creator: WinmmExtHost.current_thread_id()
+        auto_close: false
+        alias: alias.clone()
+        key: ascii_lower(alias)
+        file: move file_str
+        is_installed: true
+        wave: .None
+        installed: .Some(move inst)
+        driver_data: 0u64
+        yield_state: mci_yield_default(state)
+    }
+    let dup = if o.alias.is_some() { MCI_DUPLICATE_ALIAS } else { MCI_DEVICE_OPEN }
+    let id = mci_publish(mut state, move dev, dup)?
+
+    let .Some(odp_va) = state_alloc_guest(mut state, 20u64) else {
+        mci_inst_retire(mut state, id)
+        return .Err(MCI_OUT_OF_MEMORY)
+    }
+    let _ = guest_wr_u32(odp_va + 0u64, id)
+    let _ = guest_wr_u64(odp_va + 4u64, 0u64)
+    let _ = guest_wr_u32(odp_va + 12u64, MCI_NO_TABLE)
+    let _ = guest_wr_u32(odp_va + 16u64, 0u32)
+
+    let handle = open_driver_str(mut state, name.clone(), .Some("MCI"), odp_va.cast_signed())
+    let p_table = guest_rd_u32(odp_va + 12u64) ?? MCI_NO_TABLE
+    let p_kind = guest_rd_u32(odp_va + 16u64) ?? 0u32
+    state_free_guest(mut state, odp_va)
+    if handle == 0u64 {
+        mci_inst_retire(mut state, id)
+        return .Err(if text { MCI_INVALID_NAME } else { MCI_NOT_INSTALLED })
+    }
+    let (t_slot, t_gen) = mci_lookup_table_ref(state, p_table & 0xFFFFu32)
+    let name_va = state_alloc_wide_z(mut state, name) ?? 0u64
+    let file_va: u64 = if o.file is .Some(f) { state_alloc_wide_z(mut state, f) ?? 0u64 } else { 0u64 }
+    let alias_va: u64 = if o.alias is .Some(a) { state_alloc_wide_z(mut state, a) ?? 0u64 } else { 0u64 }
+    let flags = common | MCI_F_TYPE
+    if o.shareable { flags = flags | MCI_F_SHAREABLE }
+    if o.alias.is_some() { flags = flags | MCI_F_ALIAS }
+    let kind_arg: u64 = match o.type_id {
+        .Some(tid) => {
+            flags = flags | MCI_F_TYPE_ID
+            tid
+        }
+        .None => name_va
+    }
+    let elem_arg: u64 = match o.element_id {
+        .Some(eid) => {
+            flags = flags | MCI_F_ELEMENT | MCI_F_ELEMENT_ID
+            eid.to_u64()
+        }
+        .None => if o.file.is_some() {
+            flags = flags | MCI_F_ELEMENT
+            file_va
+        } else {
+            0u64
+        }
+    }
+    let .Some(msg_va) = state_alloc_guest(mut state, 36u64) else {
+        state_free_guest(mut state, name_va)
+        state_free_guest(mut state, file_va)
+        state_free_guest(mut state, alias_va)
+        mci_inst_reject(mut state, id, handle)
+        return .Err(MCI_OUT_OF_MEMORY)
+    }
+    let _ = guest_wr_u64(msg_va + 0u64, callback ?? 0u64)
+    let _ = guest_wr_u32(msg_va + 8u64, id)
+    let _ = guest_wr_u64(msg_va + 12u64, kind_arg)
+    let _ = guest_wr_u64(msg_va + 20u64, elem_arg)
+    let _ = guest_wr_u64(msg_va + 28u64, alias_va)
+    let res: Result<u32, u32> = if p_kind == 0u32 {
+        .Err(MCI_DRIVER_INTERNAL)
+    } else {
+        mci_inst_send(mut state, handle, MCI_OPEN_DRIVER, flags.to_u64(), msg_va)
+    }
+    state_free_guest(mut state, msg_va)
+    state_free_guest(mut state, name_va)
+    state_free_guest(mut state, file_va)
+    state_free_guest(mut state, alias_va)
+    if res is .Err(e) {
+        mci_inst_reject(mut state, id, handle)
+        return .Err(e)
+    }
+    let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
+    let .Some(d_raw) = std.mem.take(mut state.mci_devices[idx].installed) else { return .Err(MCI_INVALID_ID) }
+    let d = move d_raw
+    d.kind = p_kind
+    d.table_slot = t_slot
+    d.table_gen = t_gen
+    d.handle = handle
+    d.phase = .Open
+    state.mci_devices[idx].installed = .Some(move d)
+    .Ok(.Opened { id })
+}
+
+priv fn mci_inst_reject(mut state: WinmmExtState, id: u32, handle: u64) needs { WinmmExtHost } {
+    if mci_find_idx(state, id) is .Some(idx) {
+        let data = state.mci_devices[idx].driver_data
+        let _ = mci_remove_at(mut state, idx)
+        state.mci_retiring.insert(id, data)
+    }
+    release_driver(mut state, handle, .Some(.RetireMciId { id }))
+}
+
+pub fn mci_inst_collect_closing(mut state: WinmmExtState, id: u32, owner: u32) -> Result<Vec<MciClosingInst>, u32> {
+    let list: Vec<MciClosingInst> = []
+    let i = state.mci_devices.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d = state.mci_devices[i]
+        if d.creator == owner && (d.id == id || id == MCI_ALL) {
+            if d.installed is .Some(inst) {
+                if inst.calls != 0u64 || (inst.phase != .Open && inst.phase != .Releasing) {
+                    return .Err(MCI_DEVICE_LOCKED)
+                }
+                list.push(MciClosingInst {
+                    id: d.id
+                    handle: inst.handle
+                    release_only: inst.phase == .Releasing
+                })
+            }
+        }
+    }
+    for j in 0u64..state.mci_devices.len() {
+        if state.mci_devices[j].creator == owner && (state.mci_devices[j].id == id || id == MCI_ALL) {
+            if std.mem.take(mut state.mci_devices[j].installed) is .Some(inst_raw) {
+                let inst = move inst_raw
+                inst.phase = .Closing
+                state.mci_devices[j].installed = .Some(move inst)
+            }
+        }
+    }
+    .Ok(move list)
+}
+
+pub fn mci_inst_finish_close(
+    mut state: WinmmExtState,
+    c: MciClosingInst,
+    common: u32,
+    callback: Option<u64>,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(hwnd_va) = state_alloc_guest(mut state, 8u64) else { return .Err(MCI_OUT_OF_MEMORY) }
+    let _ = guest_wr_u64(hwnd_va, callback ?? 0u64)
+    let res: Result<u32, u32> = if c.release_only {
+        .Ok(0u32)
+    } else {
+        mci_inst_send(mut state, c.handle, MCI_CLOSE_DRIVER, common.to_u64(), hwnd_va)
+    }
+    state_free_guest(mut state, hwnd_va)
+    if close_driver(mut state, c.handle, 0i64, 0i64) == 0i64 && get_driver_flags(state, c.handle) != 0u32 {
+        if mci_find_idx(state, c.id) is .Some(idx) {
+            if std.mem.take(mut state.mci_devices[idx].installed) is .Some(inst_raw) {
+                let inst = move inst_raw
+                inst.phase = .Releasing
+                state.mci_devices[idx].installed = .Some(move inst)
+            }
+        }
+        return .Err(MCI_DEVICE_LOCKED)
+    }
+    mci_inst_retire(mut state, c.id)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn mci_inst_begin_call(mut state: WinmmExtState, id: u32) -> Result<u64, u32> needs { WinmmExtHost } {
+    let owner = WinmmExtHost.current_thread_id()
+    let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
+    if state.mci_devices[idx].creator != owner { return .Err(MCI_INVALID_NAME) }
+    let .Some(inst_raw) = std.mem.take(mut state.mci_devices[idx].installed) else { return .Err(MCI_INVALID_ID) }
+    let inst = move inst_raw
+    if inst.phase != .Open {
+        state.mci_devices[idx].installed = .Some(move inst)
+        return .Err(MCI_DEVICE_LOCKED)
+    }
+    inst.calls += 1u64
+    let h = inst.handle
+    state.mci_devices[idx].installed = .Some(move inst)
+    .Ok(h)
+}
+
+priv fn mci_inst_end_call(mut state: WinmmExtState, id: u32) {
+    if mci_find_idx(state, id) is .Some(idx) {
+        if std.mem.take(mut state.mci_devices[idx].installed) is .Some(inst_raw) {
+            let inst = move inst_raw
+            if inst.calls > 0u64 { inst.calls -= 1u64 }
+            state.mci_devices[idx].installed = .Some(move inst)
+        }
+    }
+}
+
+pub fn mci_inst_private(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> Result<(), u32> needs { WinmmExtHost } {
+    let h = mci_inst_begin_call(mut state, id)?
+    let res = mci_inst_send(mut state, h, msg, flags, param)
+    mci_inst_end_call(mut state, id)
+    match res { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+priv fn mci_inst_query_info(
+    mut state: WinmmExtState,
+    handle: u64,
+    flags: u64,
+    callback: u64,
+    cap_in: u32,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let cap = if cap_in < 65536u32 { cap_in.to_u64() } else { 65536u64 }
+    let .Some(buf_va) = state_alloc_guest(mut state, cap * 2u64) else { return .Err(MCI_OUT_OF_MEMORY) }
+    let .Some(p_va) = state_alloc_guest(mut state, 20u64) else {
+        state_free_guest(mut state, buf_va)
+        return .Err(MCI_OUT_OF_MEMORY)
+    }
+    let _ = guest_wr_u64(p_va + 0u64, callback)
+    let _ = guest_wr_u64(p_va + 8u64, buf_va)
+    let _ = guest_wr_u32(p_va + 16u64, cap.to_u32())
+    let res = mci_inst_send(mut state, handle, MCI_INFO, flags, p_va)
+    state_free_guest(mut state, p_va)
+    if res is .Err(e) {
+        state_free_guest(mut state, buf_va)
+        return .Err(e)
+    }
+    let .Some(raw) = guest_read_bytes(buf_va, cap * 2u64) else {
+        state_free_guest(mut state, buf_va)
+        return .Err(MCI_OVERFLOW)
+    }
+    state_free_guest(mut state, buf_va)
+    let rs = raw.view_of()
+    let has_nul = false
+    for i in 0u64..cap {
+        if le_u16(rs, i * 2u64) == 0u16 { has_nul = true; break }
+    }
+    if !has_nul { return .Err(MCI_OVERFLOW) }
+    .Ok(decode_utf16le_field(rs, 0u64, cap * 2u64))
+}
+
+pub fn mci_inst_command(
+    mut state: WinmmExtState,
+    id: u32,
+    msg: u32,
+    flags: u64,
+    param: u64,
+    wide: bool,
+    snap: [u8],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let h = mci_inst_begin_call(mut state, id)?
+    if msg == MCI_INFO && !wide {
+        let base = (flags & 0xFFFF_FFFFu64).to_u32() & ((MCI_F_NOTIFY | MCI_F_WAIT) ^ std.u32.MAX)
+        if base != MCI_F_FILE && base != MCI_F_PRODUCT && base != MCI_F_WAVE_OUTPUT && base != MCI_F_WAVE_INPUT {
+            mci_inst_end_call(mut state, id)
+            return .Err(MCI_UNSUPPORTED)
+        }
+        let dst = le_u64(snap, 8u64)
+        let cap = le_u32(snap, 16u64)
+        if dst == 0u64 { mci_inst_end_call(mut state, id); return .Err(MCI_NULL_BLOCK) }
+        if cap == 0u32 { mci_inst_end_call(mut state, id); return .Err(MCI_OVERFLOW) }
+        let cb = if (flags & MCI_F_NOTIFY.to_u64()) != 0u64 { le_u64(snap, 0u64) } else { 0u64 }
+        let res = mci_inst_query_info(mut state, h, flags, cb, cap)
+        mci_inst_end_call(mut state, id)
+        let text = res?
+        return mci_enc_output(dst, cap, text, false, false)
+    }
+    let known = msg == MCI_STATUS || msg == MCI_CAPS || msg == MCI_INFO || msg == MCI_SET
+        || msg == MCI_PLAY || msg == MCI_CUE || msg == MCI_SEEK || msg == MCI_STOP
+        || msg == MCI_PAUSE || msg == MCI_RESUME
+    if !known {
+        mci_inst_end_call(mut state, id)
+        return .Err(MCI_UNSUPPORTED)
+    }
+    let res = mci_inst_send(mut state, h, msg, flags, param)
+    mci_inst_end_call(mut state, id)
+    let ret = res?
+    if (ret & MCI_RESOURCE_RETURNED) != 0u32 && (msg == MCI_STATUS || msg == MCI_CAPS) {
+        let _ = mci_clean_driver_result(param, msg)?
+    }
+    .Ok(())
+}
+
+priv fn fmt2(v: u8) -> str {
+    let hi = v / 10u8
+    let lo = v % 10u8
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(0x30u8 + hi)
+    b.push_byte(0x30u8 + lo)
+    b.to_str() catch { std.Malformed { .. } => "00" }
+}
+
+priv fn mci_inst_render(mut state: WinmmExtState, handle: u64, result: u32, data: u64) -> Result<MciReply, u32> needs { WinmmExtHost } {
+    let val = (data & 0xFFFF_FFFFu64).to_u32()
+    let res_id = (val >> 16) & 0xFFFFu32
+    let a = (val & 0xFFu32).to_u8()
+    let b = ((val >> 8) & 0xFFu32).to_u8()
+    let c = ((val >> 16) & 0xFFu32).to_u8()
+    let d = ((val >> 24) & 0xFFu32).to_u8()
+    if result == 0u32 || result == 0x0008_0000u32 {
+        let s: str = ""
+        std.text.push_i64(mut s, data.cast_signed())
+        return .Ok(.Text { text: move s })
+    }
+    if result == 0x0002_0000u32 {
+        return .Ok(.Text { text: "${fmt2(a)}:${fmt2(b)}:${fmt2(c)}" })
+    }
+    if result == 0x0004_0000u32 {
+        return .Ok(.Text { text: "${fmt2(a)}:${fmt2(b)}:${fmt2(c)}:${fmt2(d)}" })
+    }
+    if result == MCI_RESOURCE_RETURNED {
+        let word: str = if res_id >= 513u32 && res_id <= 523u32 {
+            MCI_DEVICE_TYPES[(res_id - 513u32).to_u64()].clone()
+        } else if res_id >= 524u32 && res_id <= 532u32 {
+            let modes: [str; 9] = ["not ready", "stopped", "playing", "recording", "seeking", "paused", "open", "false", "true"]
+            modes[(res_id - 524u32).to_u64()].clone()
+        } else if res_id >= 533u32 && res_id <= 543u32 {
+            let fmts: [str; 11] = ["milliseconds", "hms", "msf", "frames", "smpte 24", "smpte 25", "smpte 30", "smpte 30 drop", "bytes", "samples", "tmsf"]
+            fmts[(res_id - 533u32).to_u64()].clone()
+        } else if res_id == 1152u32 {
+            "pcm"
+        } else if res_id == 1153u32 {
+            "mapper"
+        } else {
+            return .Err(MCI_UNSUPPORTED)
+        }
+        return .Ok(.Named { n: val & 0xFFFFu32, text: move word })
+    }
+    if result == (MCI_RESOURCE_RETURNED | MCI_RESOURCE_DRIVER) {
+        let .Some((_, _, module)) = drv_begin_call(mut state, handle) else { return .Err(MCI_INVALID_ID) }
+        let loaded = WinmmExtHost.load_string(module, res_id)
+        drv_end_call(mut state, handle, module)
+        return match loaded {
+            .Some(s) if !s.is_empty() => .Ok(.Text { text: move s })
+            _ => .Err(MCI_DRIVER_INTERNAL)
+        }
+    }
+    .Err(MCI_UNSUPPORTED)
+}
+
+pub fn mci_inst_text_command(
+    mut state: WinmmExtState,
+    id: u32,
+    op: MciOperation,
+    wait: bool,
+    callback: Option<u64>,
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let h = mci_inst_begin_call(mut state, id)?
+    let flags: u32 = if wait { MCI_F_WAIT } else { 0u32 }
+    if callback.is_some() { flags = flags | MCI_F_NOTIFY }
+    let hwnd = callback ?? 0u64
+    let raw = make_zero_vec(64u64)
+    put_le_u64(mut raw, 0u64, hwnd)
+    let msg: u32 = 0u32
+    match op {
+        .Info { item } => {
+            let res = mci_inst_query_info(mut state, h, (flags | item).to_u64(), hwnd, 65536u32)
+            mci_inst_end_call(mut state, id)
+            return match res { .Ok(t) => .Ok(.Text { text: move t }), .Err(e) => .Err(e) }
+        }
+        .Driver { cmd } => {
+            let buf = cmd.bytes.clone()
+            put_le_u64(mut buf, 0u64, hwnd)
+            let .Some(p_va) = state_alloc_guest(mut state, 64u64) else {
+                mci_inst_end_call(mut state, id)
+                return .Err(MCI_OUT_OF_MEMORY)
+            }
+            let _ = guest_write_bytes(p_va, buf.view_of())
+            let res = mci_inst_send(mut state, h, cmd.msg, (flags | cmd.flags).to_u64(), p_va)
+            let out_bytes = guest_read_bytes(p_va, 64u64)
+            state_free_guest(mut state, p_va)
+            mci_inst_end_call(mut state, id)
+            let ret = res?
+            let .Some(ob) = out_bytes else { return .Err(MCI_NULL_BLOCK) }
+            return match cmd.result {
+                .None => .Ok(.Deferred)
+                .Some(2u32) => mci_inst_render(mut state, h, ret, le_u32(ob.view_of(), 8u64).cast_signed().to_i64().cast_unsigned())
+                .Some(13u32) => mci_inst_render(mut state, h, ret, le_u64(ob.view_of(), 8u64))
+                _ => .Err(MCI_UNSUPPORTED)
+            }
+        }
+        .Status { item, start, track } => {
+            flags = flags | MCI_F_ITEM
+            if start { flags = flags | MCI_F_START }
+            put_le_u32(mut raw, 16u64, item)
+            if track is .Some(t) {
+                flags = flags | MCI_F_TRACK
+                put_le_u32(mut raw, 20u64, t)
+            }
+            msg = MCI_STATUS
+        }
+        .Capability { item } => {
+            flags = flags | MCI_F_ITEM
+            put_le_u32(mut raw, 12u64, item)
+            msg = MCI_CAPS
+        }
+        .Set { settings } => {
+            if settings.time_format is .Some(tf) { flags = flags | MCI_F_TIME_FORMAT; put_le_u32(mut raw, 8u64, tf) }
+            if settings.audio is .Some((ch, en)) {
+                flags = flags | MCI_F_AUDIO | (if en { MCI_F_AUDIO_ON } else { MCI_F_AUDIO_OFF })
+                put_le_u32(mut raw, 12u64, ch)
+            }
+            if settings.output is .Some(od) { flags = flags | MCI_F_WAVE_OUTPUT; put_le_u32(mut raw, 20u64, od) }
+            if settings.any_output { flags = flags | MCI_F_ANY_OUTPUT }
+            for k in 0u64..6u64 {
+                if mci_settings_get_fmt(settings, k) is .Some(v) {
+                    flags = flags | mci_fmt_field_bit(k)
+                    let off = mci_fmt_field_offset(k)
+                    if mci_fmt_field_width(k) == 2u64 {
+                        if v > 0xFFFFu32 { mci_inst_end_call(mut state, id); return .Err(MCI_OUT_OF_RANGE) }
+                        put_le_u16(mut raw, off, v.to_u16())
+                    } else {
+                        put_le_u32(mut raw, off, v)
+                    }
+                }
+            }
+            msg = MCI_SET
+        }
+        .Cue { direction } => { flags = flags | direction; msg = MCI_CUE }
+        .Seek { target } => {
+            match target {
+                .Start => flags = flags | MCI_F_SEEK_START
+                .End => flags = flags | MCI_F_SEEK_END
+                .Time { t } => { put_le_u32(mut raw, 8u64, t); flags = flags | MCI_F_TO }
+            }
+            msg = MCI_SEEK
+        }
+        .Play { from, to } => {
+            if from is .Some(f) { put_le_u32(mut raw, 8u64, f); flags = flags | MCI_F_FROM }
+            if to is .Some(t) { put_le_u32(mut raw, 12u64, t); flags = flags | MCI_F_TO }
+            msg = MCI_PLAY
+        }
+        .Stop => msg = MCI_STOP
+        .Pause { pause } => msg = if pause { MCI_PAUSE } else { MCI_RESUME }
+        .Unsupported => { mci_inst_end_call(mut state, id); return .Err(MCI_UNSUPPORTED) }
+    }
+    let .Some(p_va) = state_alloc_guest(mut state, 64u64) else {
+        mci_inst_end_call(mut state, id)
+        return .Err(MCI_OUT_OF_MEMORY)
+    }
+    let _ = guest_write_bytes(p_va, raw.view_of())
+    let res = mci_inst_send(mut state, h, msg, flags.to_u64(), p_va)
+    let out_b = guest_read_bytes(p_va, 64u64)
+    state_free_guest(mut state, p_va)
+    mci_inst_end_call(mut state, id)
+    let ret = res?
+    let .Some(ob) = out_b else { return .Err(MCI_NULL_BLOCK) }
+    if msg == MCI_STATUS {
+        mci_inst_render(mut state, h, ret, le_u64(ob.view_of(), 8u64))
+    } else if msg == MCI_CAPS {
+        mci_inst_render(mut state, h, ret, le_u32(ob.view_of(), 8u64).cast_signed().to_i64().cast_unsigned())
+    } else {
+        .Ok(.Deferred)
+    }
+}

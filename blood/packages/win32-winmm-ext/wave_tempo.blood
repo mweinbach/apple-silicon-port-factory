@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs (lines 555-2395, Waveform audio).
+// Win64 layouts and queue semantics follow Wine 12.0-rc2,
+// dlls/winmm/waveform.c, tests/{capture,wave,mixer}.c and
+// include/{mmsystem,mmddk}.h. Copyright 1993-1994 Martin Ayotte,
+// 1998 Luiz Otavio L. Zorzella, 1999-2002 Eric Pouech, 2002 Francois Gouget,
+// 2004 Robert Reif, 2011 Andrew Eikum for CodeWeavers, and the Wine project.
+// See LICENSE-LGPL-2.1.
+
+/// Waveform audio playback (`waveOut*`) and capture (`waveIn*`), including
+/// independent 16.16 pitch/rate WSOLA resampling (`WaveTempo`), multi-header
+/// loop handling and `waveOutBreakLoop`, driver interface messages
+/// (`DRV_QUERYDEVICEINTERFACE[SIZE]`, `DRVM_MAPPER_PREFERRED_GET`,
+/// `DRV_QUERYMAPPABLE`, `DRV_QUERYFUNCTIONINSTANCEID[SIZE]`), and deterministic
+/// host-driven pumping (`pump_wave_ports`).
+namespace win32_winmm_ext
+
+pub struct WaveTempo {
+    pub rate: u32
+    pub pitch: u32
+    pub hop: u32
+    pub phase: u32
+    pub head0: i64
+    pub head1: i64
+    pub cursor: u64
+    pub base: u64
+    pub source_l: Vec<f32>
+    pub source_r: Vec<f32>
+    pub source_head: u64
+    pub clock: Vec<u64>
+    pub clock_head: u64
+    pub played: u64
+}
+
+priv fn tempo_new(sample_rate: u32) -> WaveTempo {
+    let raw_hop = sample_rate / 80u32
+    let hop = if raw_hop < 32u32 { 32u32 } else if raw_hop > 2048u32 { 2048u32 } else { raw_hop }
+    WaveTempo {
+        rate: WAVE_UNITY
+        pitch: WAVE_UNITY
+        hop
+        phase: 0u32
+        head0: 0i64
+        head1: 0i64
+        cursor: 0u64
+        base: 0u64
+        source_l: []
+        source_r: []
+        source_head: 0u64
+        clock: []
+        clock_head: 0u64
+        played: 0u64
+    }
+}
+
+priv fn tempo_src_len(t: WaveTempo) -> u64 {
+    t.source_l.len() - t.source_head
+}
+
+priv fn tempo_clk_len(t: WaveTempo) -> u64 {
+    t.clock.len() - t.clock_head
+}
+
+priv fn tempo_drain_src(mut t: WaveTempo, n: u64) {
+    let avail = tempo_src_len(t)
+    let drop_n = if n < avail { n } else { avail }
+    t.source_head += drop_n
+    if t.source_head >= 1024u64 && t.source_head * 2u64 >= t.source_l.len() {
+        let keep = t.source_l.len() - t.source_head
+        let nl: Vec<f32> = Vec.with_capacity(keep)
+        let nr: Vec<f32> = Vec.with_capacity(keep)
+        for i in t.source_head..t.source_l.len() {
+            nl.push(t.source_l[i])
+            nr.push(t.source_r[i])
+        }
+        t.source_l = move nl
+        t.source_r = move nr
+        t.source_head = 0u64
+    }
+}
+
+priv fn tempo_drain_clk(mut t: WaveTempo, n: u64) {
+    let avail = tempo_clk_len(t)
+    let drop_n = if n < avail { n } else { avail }
+    t.clock_head += drop_n
+    if t.clock_head >= 1024u64 && t.clock_head * 2u64 >= t.clock.len() {
+        let keep = t.clock.len() - t.clock_head
+        let nc: Vec<u64> = Vec.with_capacity(keep)
+        for i in t.clock_head..t.clock.len() {
+            nc.push(t.clock[i])
+        }
+        t.clock = move nc
+        t.clock_head = 0u64
+    }
+}
+
+priv fn tempo_reset(mut t: WaveTempo, position: u64) {
+    t.phase = 0u32
+    t.head0 = 0i64
+    t.head1 = 0i64
+    t.cursor = position << 16
+    t.base = position
+    t.source_l.clear()
+    t.source_r.clear()
+    t.source_head = 0u64
+    t.clock.clear()
+    t.clock_head = 0u64
+    t.played = position
+}
+
+priv fn tempo_idle(mut t: WaveTempo) {
+    t.phase = 0u32
+    t.head0 = 0i64
+    t.head1 = 0i64
+    t.source_l.clear()
+    t.source_r.clear()
+    t.source_head = 0u64
+    t.base = t.cursor >> 16
+}
+
+priv fn tempo_set(mut t: WaveTempo, pitch: bool, value: u32) -> u32 {
+    if value == 0u32 {
+        return MMSYSERR_INVALPARAM
+    }
+    if value < (WAVE_UNITY / 2u32) || value > (WAVE_UNITY * 2u32) {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    if pitch {
+        if t.pitch != value {
+            t.pitch = value
+            t.phase = 0u32
+            t.head0 = 0i64
+            t.head1 = 0i64
+        }
+    } else {
+        if t.rate != value {
+            t.rate = value
+            t.phase = 0u32
+            t.head0 = 0i64
+            t.head1 = 0i64
+        }
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn tempo_position(t: WaveTempo, padding: u64) -> u64 {
+    let cl = tempo_clk_len(t)
+    if cl <= padding {
+        t.played
+    } else {
+        t.clock[t.clock_head + (cl - padding) - 1u64]
+    }
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if b == 0u64 { 0u64 } else { (a + b - 1u64) / b }
+}
+
+priv fn tempo_needed(t: WaveTempo, frames: u64) -> u64 {
+    if frames == 0u64 {
+        return 0u64
+    }
+    let future = if t.rate != t.pitch { 3u64 * t.hop.to_u64() } else { 1u64 }
+    let end = div_ceil_u64(t.cursor + frames * t.rate.to_u64(), WAVE_UNITY.to_u64())
+    let have = t.base + tempo_src_len(t)
+    if end + future <= have { 0u64 } else { (end + future) - have }
+}
+
+priv fn tempo_feed(mut t: WaveTempo, stereo: [f32]) {
+    let i: u64 = 0u64
+    while i + 1u64 < stereo.len() {
+        t.source_l.push(stereo[i])
+        t.source_r.push(stereo[i + 1u64])
+        i += 2u64
+    }
+}
+
+priv fn tempo_blend(al: f32, ar: f32, bl: f32, br: f32, frac: f32) -> (f32, f32) {
+    (al + (bl - al) * frac, ar + (br - ar) * frac)
+}
+
+priv fn tempo_sample(t: WaveTempo, shift: i64) -> Option<(f32, f32)> {
+    let pos_u: u64 = if shift >= 0i64 {
+        std.u64.checked_add(t.cursor, shift.cast_unsigned()) catch { std.Overflow { .. } => return .None }
+    } else {
+        let neg = (0i64 - shift).cast_unsigned()
+        if neg > t.cursor { return .None }
+        t.cursor - neg
+    }
+    let idx_abs = pos_u >> 16
+    if idx_abs < t.base {
+        return .None
+    }
+    let rel = idx_abs - t.base
+    let sl = tempo_src_len(t)
+    if rel >= sl {
+        return .None
+    }
+    let al = t.source_l[t.source_head + rel]
+    let ar = t.source_r[t.source_head + rel]
+    let frac_u = (pos_u & 0xFFFFu64).to_u32()
+    if frac_u == 0u32 {
+        return .Some((al, ar))
+    }
+    let (bl, br) = if rel + 1u64 < sl {
+        (t.source_l[t.source_head + rel + 1u64], t.source_r[t.source_head + rel + 1u64])
+    } else {
+        (al, ar)
+    }
+    .Some(tempo_blend(al, ar, bl, br, frac_u.to_f32() / 65536.0f32))
+}
+
+priv fn tempo_match_head(t: WaveTempo, previous: i64, ideal: i64) -> i64 {
+    let radius = (t.hop / 3u32).to_u64().cast_signed()
+    let best = ideal
+    let high: f64 = -2.0f64
+    let step_raw = radius / 64i64
+    let step = if step_raw < 1i64 { 1i64 } else { step_raw }
+    let delta = -radius
+    while delta <= radius {
+        let candidate = ideal + (delta << 16)
+        let dot: f64 = 0.0f64
+        let pa: f64 = 0.0f64
+        let pb: f64 = 0.0f64
+        let pairs: u32 = 0u32
+        for n in 0i64..24i64 {
+            let off = (n * t.hop.to_u64().cast_signed() * t.pitch.to_u64().cast_signed()) / 24i64
+            let sa = tempo_sample(t, previous + off)
+            let sb = tempo_sample(t, candidate + off)
+            if sa is .Some((al, ar)) {
+                if sb is .Some((bl, br)) {
+                    let al6 = al.to_f64()
+                    let ar6 = ar.to_f64()
+                    let bl6 = bl.to_f64()
+                    let br6 = br.to_f64()
+                    dot = dot + al6 * bl6 + ar6 * br6
+                    pa = pa + al6 * al6 + ar6 * ar6
+                    pb = pb + bl6 * bl6 + br6 * br6
+                    pairs += 1u32
+                }
+            }
+        }
+        if pairs >= 8u32 && (pa * pb) > 1.0e-20f64 {
+            let dist = if radius == 0i64 { 0.0f64 } else { delta.to_f64() / radius.to_f64() }
+            let score = dot / std.f64.sqrt(pa * pb) - 0.005f64 * dist * dist
+            if score > high {
+                high = score
+                best = candidate
+            }
+        }
+        delta += step
+    }
+    best
+}
+
+priv fn tempo_next_frame(mut t: WaveTempo) -> (f32, f32) {
+    let rel = (t.cursor >> 16) - t.base
+    let dl = t.source_l[t.source_head + rel]
+    let dr = t.source_r[t.source_head + rel]
+    if t.pitch == t.rate {
+        if (t.cursor & 0xFFFFu64) == 0u64 {
+            return (dl, dr)
+        }
+        return tempo_sample(t, 0i64) ?? (dl, dr)
+    }
+    let diff = t.pitch.to_u64().cast_signed() - t.rate.to_u64().cast_signed()
+    if t.phase == 0u32 {
+        t.head1 = tempo_match_head(t, t.head0, -(t.hop.to_u64().cast_signed()) * diff)
+    }
+    let shift = t.phase.to_u64().cast_signed() * diff
+    let sa = tempo_sample(t, t.head0 + shift)
+    let sb = tempo_sample(t, t.head1 + shift)
+    let frame = match (sa, sb) {
+        (.Some((al, ar)), .Some((bl, br))) => {
+            let x = t.phase.to_f32() / t.hop.to_f32()
+            tempo_blend(al, ar, bl, br, x * x * (3.0f32 - 2.0f32 * x))
+        }
+        (.Some(f), .None) => f
+        (.None, .Some(f)) => f
+        (.None, .None) => (dl, dr)
+    }
+    t.phase += 1u32
+    if t.phase == t.hop {
+        t.head0 = t.head1 + t.hop.to_u64().cast_signed() * diff
+        t.phase = 0u32
+    }
+    frame
+}
+
+priv fn tempo_render(
+    mut t: WaveTempo,
+    stream_id: u64,
+    frames: u64,
+    volume: u32,
+    gain: f32,
+) needs { WinmmExtHost } {
+    let padding = WinmmExtHost.audio_out_ring_len(stream_id).to_u64()
+    t.played = tempo_position(t, padding)
+    let cl = tempo_clk_len(t)
+    if cl > padding {
+        tempo_drain_clk(mut t, cl - padding)
+    }
+    let left = (volume & 0xFFFFu32).to_f32() * gain / 65535.0f32
+    let right = ((volume >> 16) & 0xFFFFu32).to_f32() * gain / 65535.0f32
+    let end = (t.base + tempo_src_len(t)) << 16
+    let free = WinmmExtHost.audio_out_ring_free(stream_id).to_u64()
+    let count = if frames < free { frames } else { free }
+    let out: Vec<f32> = Vec.with_capacity(count * 2u64)
+    for _ in 0u64..count {
+        if t.cursor >= end {
+            break
+        }
+        let (l, r) = tempo_next_frame(mut t)
+        out.push(l * left)
+        out.push(r * right)
+        let next_c = t.cursor + t.rate.to_u64()
+        t.cursor = if next_c < end { next_c } else { end }
+        t.clock.push(t.cursor >> 16)
+    }
+    if !out.is_empty() {
+        let _ = WinmmExtHost.audio_out_ring_push(stream_id, out.view_of())
+    }
+    let cur_frame = t.cursor >> 16
+    let back = 2u64 * t.hop.to_u64()
+    let keep_from = if cur_frame > back { cur_frame - back } else { 0u64 }
+    if keep_from > t.base {
+        let discard = keep_from - t.base
+        tempo_drain_src(mut t, discard)
+        t.base += discard
+    }
+}
+
+priv fn tempo_truncate_src(mut t: WaveTempo, keep: u64) {
+    let target_len = t.source_head + keep
+    if target_len < t.source_l.len() {
+        let nl: Vec<f32> = Vec.with_capacity(keep)
+        let nr: Vec<f32> = Vec.with_capacity(keep)
+        for i in t.source_head..target_len {
+            nl.push(t.source_l[i])
+            nr.push(t.source_r[i])
+        }
+        t.source_l = move nl
+        t.source_r = move nr
+        t.source_head = 0u64
+    }
+}
+
+priv fn tempo_limit(mut t: WaveTempo, stream_id: u64, frame: u64) needs { WinmmExtHost } {
+    if t.cursor < (frame << 16) {
+        if frame >= t.base {
+            tempo_truncate_src(mut t, frame - t.base)
+        } else {
+            tempo_truncate_src(mut t, 0u64)
+        }
+        return
+    }
+    let padding = WinmmExtHost.audio_out_ring_len(stream_id).to_u64()
+    t.played = tempo_position(t, padding)
+    let cl = tempo_clk_len(t)
+    if cl > padding {
+        tempo_drain_clk(mut t, cl - padding)
+    }
+    let cur_cl = tempo_clk_len(t)
+    let found_idx: Option<u64> = .None
+    for i in 0u64..cur_cl {
+        if t.clock[t.clock_head + i] >= frame {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(i) {
+        t.clock[t.clock_head + i] = frame
+        if i + 1u64 < cur_cl {
+            let keep = i + 1u64
+            WinmmExtHost.audio_out_ring_truncate(stream_id, keep.to_u32())
+            let nc: Vec<u64> = Vec.with_capacity(keep)
+            for j in 0u64..keep {
+                nc.push(t.clock[t.clock_head + j])
+            }
+            t.clock = move nc
+            t.clock_head = 0u64
+        }
+    }
+    t.cursor = frame << 16
+    tempo_idle(mut t)
+}

@@ -1,0 +1,1287 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm/low_level.rs.
+// Adapted from Wine 12.0-rc2 dlls/winmm/{lolvldrv.c,winmm.c,winmm.spec,
+// tests/midi.c}, dlls/midimap/midimap.c, include/{mmsystem.h,mmddk.h}.
+// Copyright 1993 Martin Ayotte, 1998-2002 Eric Pouech,
+// 1998 Luiz Otavio L. Zorzella, 2010 Jörg Höhle, and the Wine project.
+// See LICENSE-LGPL-2.1.
+
+/// AUX, installable mixer, and MIDI In/Out/Stream adapters for installable
+/// Win64 multimedia drivers (`Drivers32` registration -> `DriverProc` +
+/// `auxMessage`/`mxdMessage`/`midMessage`/`modMessage`). There is no implicit
+/// host MIDI port or synthesizer.
+namespace win32_winmm_ext
+
+priv const DRVM_INIT: u32 = 100u32
+priv const DRVM_INIT_EX: u32 = 104u32
+priv const AUXDM_GETNUMDEVS: u32 = 3u32
+priv const AUXDM_GETDEVCAPS: u32 = 4u32
+priv const AUXDM_GETVOLUME: u32 = 5u32
+priv const AUXDM_SETVOLUME: u32 = 6u32
+priv const MODM_GETNUMDEVS: u32 = 1u32
+priv const MODM_GETDEVCAPS: u32 = 2u32
+priv const MODM_OPEN: u32 = 3u32
+priv const MODM_CLOSE: u32 = 4u32
+priv const MODM_PREPARE: u32 = 5u32
+priv const MODM_UNPREPARE: u32 = 6u32
+priv const MODM_DATA: u32 = 7u32
+priv const MODM_LONGDATA: u32 = 8u32
+priv const MODM_RESET: u32 = 9u32
+priv const MODM_GETVOLUME: u32 = 10u32
+priv const MODM_SETVOLUME: u32 = 11u32
+priv const MODM_CACHEPATCHES: u32 = 12u32
+priv const MODM_CACHEDRUMPATCHES: u32 = 13u32
+priv const MODM_STRMDATA: u32 = 14u32
+priv const MODM_GETPOS: u32 = 17u32
+priv const MODM_PAUSE: u32 = 18u32
+priv const MODM_RESTART: u32 = 19u32
+priv const MODM_STOP: u32 = 20u32
+priv const MODM_PROPERTIES: u32 = 21u32
+priv const MIDM_GETNUMDEVS: u32 = 53u32
+priv const MIDM_GETDEVCAPS: u32 = 54u32
+priv const MIDM_OPEN: u32 = 55u32
+priv const MIDM_CLOSE: u32 = 56u32
+priv const MIDM_PREPARE: u32 = 57u32
+priv const MIDM_UNPREPARE: u32 = 58u32
+priv const MIDM_ADDBUFFER: u32 = 59u32
+priv const MIDM_START: u32 = 60u32
+priv const MIDM_STOP: u32 = 61u32
+priv const MIDM_RESET: u32 = 62u32
+priv const MXDM_GETNUMDEVS: u32 = 1u32
+priv const MXDM_GETDEVCAPS: u32 = 2u32
+priv const MXDM_OPEN: u32 = 3u32
+priv const MXDM_CLOSE: u32 = 4u32
+priv const MXDM_GETLINEINFO: u32 = 5u32
+priv const MXDM_GETLINECONTROLS: u32 = 6u32
+priv const MXDM_GETCONTROLDETAILS: u32 = 7u32
+priv const MXDM_SETCONTROLDETAILS: u32 = 8u32
+priv const MXDM_USER: u32 = 0x4000u32
+priv const MIDI_IO_COOKED: u32 = 2u32
+priv const MIDI_IO_STATUS: u32 = 0x20u32
+priv const MIDICAPS_STREAM: u8 = 8u8
+priv const MHDR_PREPARED: u32 = 2u32
+priv const MHDR_INQUEUE: u32 = 4u32
+priv const MIM_DATA: u32 = 0x03C3u32
+priv const MIM_MOREDATA: u32 = 0x03CCu32
+priv const MIDI_LEGACY_HEADER: u64 = 44u64
+priv const MIDI_HEADER_SIZE: u64 = 112u64
+
+@derive(Copy, Eq, Show)
+pub enum LowLevelKind {
+    Aux
+    Mixer
+    MidiIn
+    MidiOut
+}
+
+priv fn ll_kind_entry(kind: LowLevelKind) -> str {
+    match kind {
+        .Aux => "auxMessage"
+        .Mixer => "mxdMessage"
+        .MidiIn => "midMessage"
+        .MidiOut => "modMessage"
+    }
+}
+
+priv fn ll_kind_count_msg(kind: LowLevelKind) -> u32 {
+    match kind {
+        .Aux => AUXDM_GETNUMDEVS
+        .Mixer => MXDM_GETNUMDEVS
+        .MidiIn => MIDM_GETNUMDEVS
+        .MidiOut => MODM_GETNUMDEVS
+    }
+}
+
+priv fn ll_kind_caps(kind: LowLevelKind) -> (u32, u64) {
+    match kind {
+        .Aux => (AUXDM_GETDEVCAPS, 80u64)
+        .Mixer => (MXDM_GETDEVCAPS, 80u64)
+        .MidiIn => (MIDM_GETDEVCAPS, 76u64)
+        .MidiOut => (MODM_GETDEVCAPS, 84u64)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LowLevelDriverRef {
+    pub handle: u64
+    pub module: u64
+    pub refs: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LowLevelInterface {
+    pub driver_handle: u64
+    pub module: u64
+    pub entry: u64
+    pub count: u32
+}
+
+pub struct LowLevelGroup {
+    pub parts: Vec<LowLevelInterface>
+    pub count: u32
+    pub mapper: Option<LowLevelInterface>
+}
+
+pub fn LowLevelGroup.empty() -> LowLevelGroup {
+    LowLevelGroup { parts: [], count: 0u32, mapper: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MidiMap {
+    First
+    Port { pub id: u32 }
+    Scheme
+}
+
+@derive(Copy, Eq, Show)
+priv struct LowLevelDevice {
+    iface: LowLevelInterface
+    local_id: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LowLevelPort {
+    pub handle: u64
+    pub kind: LowLevelKind
+    pub stream: bool
+    pub id: u32
+    pub iface: LowLevelInterface
+    pub local_id: u32
+    pub desc_va: u64
+    pub callback: MmCallback
+    pub user: u64
+    pub active: bool
+    pub in_flight: u64
+    pub thru: Option<u64>
+}
+
+priv fn ll_iface_send(
+    mut state: WinmmExtState,
+    iface: LowLevelInterface,
+    local_id: u32,
+    msg: u32,
+    user: u64,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { WinmmExtHost } {
+    let .Some((_, _, base)) = drv_begin_call(mut state, iface.driver_handle) else {
+        return MMSYSERR_NODRIVER
+    }
+    let ret: u32 = if base != iface.module {
+        MMSYSERR_NODRIVER
+    } else {
+        (WinmmExtHost.call_guest(
+            iface.entry,
+            local_id.to_u64(),
+            msg.to_u64(),
+            user,
+            p1,
+            p2,
+            0u64,
+            0u64,
+            0u64,
+        ) & 0xFFFF_FFFFu64).to_u32()
+    }
+    drv_end_call(mut state, iface.driver_handle, base)
+    ret
+}
+
+priv fn ll_driver_retain(mut state: WinmmExtState, handle: u64) {
+    if state.ll_drivers.lookup(handle) is .Some(r) {
+        let upd = r
+        upd.refs += 1u64
+        state.ll_drivers.insert(handle, upd)
+    }
+}
+
+priv fn ll_driver_release(mut state: WinmmExtState, handle: u64) needs { WinmmExtHost } {
+    let .Some(r) = state.ll_drivers.lookup(handle) else { return }
+    if r.refs <= 1u64 {
+        let _ = state.ll_drivers.remove(handle)
+        release_driver(mut state, handle, .None)
+    } else {
+        let upd = r
+        upd.refs -= 1u64
+        state.ll_drivers.insert(handle, upd)
+    }
+}
+
+priv fn ll_group_get(g: LowLevelGroup, id: u64) -> Option<LowLevelDevice> {
+    if is_wave_mapper(id) {
+        let .Some(m) = g.mapper else { return .None }
+        return .Some(LowLevelDevice { iface: m, local_id: 0xFFFF_FFFFu32 })
+    }
+    if id > 0xFFFF_FFFFu64 {
+        return .None
+    }
+    let local = id.to_u32()
+    for part in g.parts {
+        if local < part.count {
+            return .Some(LowLevelDevice { iface: part, local_id: local })
+        }
+        local -= part.count
+    }
+    .None
+}
+
+priv fn ll_group_has_module(state: WinmmExtState, kind: LowLevelKind, module: u64) -> bool {
+    let parts = match kind {
+        .Aux => state.ll_aux.parts.view_of()
+        .Mixer => state.ll_mixer.parts.view_of()
+        .MidiIn => state.ll_midi_in.parts.view_of()
+        .MidiOut => state.ll_midi_out.parts.view_of()
+    }
+    for p in parts {
+        if p.module == module {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ll_group_has_mapper(state: WinmmExtState, kind: LowLevelKind) -> bool {
+    match kind {
+        .Aux => state.ll_aux.mapper.is_some()
+        .Mixer => state.ll_mixer.mapper.is_some()
+        .MidiIn => state.ll_midi_in.mapper.is_some()
+        .MidiOut => state.ll_midi_out.mapper.is_some()
+    }
+}
+
+priv fn ll_group_count(state: WinmmExtState, kind: LowLevelKind) -> u32 {
+    match kind {
+        .Aux => state.ll_aux.count
+        .Mixer => state.ll_mixer.count
+        .MidiIn => state.ll_midi_in.count
+        .MidiOut => state.ll_midi_out.count
+    }
+}
+
+priv fn ll_group_register(
+    mut state: WinmmExtState,
+    drv_handle: u64,
+    module: u64,
+    entry: u64,
+    kind: LowLevelKind,
+    mapper: bool,
+) needs { WinmmExtHost } {
+    if (mapper && ll_group_has_mapper(state, kind)) || (!mapper && ll_group_has_module(state, kind, module)) {
+        return
+    }
+    let iface = LowLevelInterface { driver_handle: drv_handle, module, entry, count: 0u32 }
+    let init = ll_iface_send(mut state, iface, 0u32, DRVM_INIT, 0u64, 0u64, 0u64)
+    if init != MMSYSERR_NOERROR && init != MMSYSERR_NOTSUPPORTED {
+        return
+    }
+    let count = ll_iface_send(mut state, iface, 0u32, ll_kind_count_msg(kind), 0u64, 0u64, 0u64)
+    if (count >> 16) != 0u32 {
+        return
+    }
+    if mapper {
+        ll_driver_retain(mut state, drv_handle)
+        match kind {
+            .Aux => state.ll_aux.mapper = .Some(iface)
+            .Mixer => state.ll_mixer.mapper = .Some(iface)
+            .MidiIn => state.ll_midi_in.mapper = .Some(iface)
+            .MidiOut => state.ll_midi_out.mapper = .Some(iface)
+        }
+    } else if count != 0u32 && ll_group_count(state, kind) + count <= 0xFFFFu32 {
+        ll_driver_retain(mut state, drv_handle)
+        let reg_if = LowLevelInterface { driver_handle: drv_handle, module, entry, count }
+        match kind {
+            .Aux => {
+                state.ll_aux.count += count
+                state.ll_aux.parts.push(reg_if)
+            }
+            .Mixer => {
+                state.ll_mixer.count += count
+                state.ll_mixer.parts.push(reg_if)
+            }
+            .MidiIn => {
+                state.ll_midi_in.count += count
+                state.ll_midi_in.parts.push(reg_if)
+            }
+            .MidiOut => {
+                state.ll_midi_out.count += count
+                state.ll_midi_out.parts.push(reg_if)
+            }
+        }
+    }
+}
+
+priv fn ll_class_rank(name_lower: str) -> Option<(u32, u32)> {
+    if name_lower == "midimapper" {
+        return .Some((3u32, 0u32))
+    }
+    let cls: u32 = 0u32
+    let pref_len: u64 = 0u64
+    if name_lower.starts_with("aux") {
+        cls = 0u32
+        pref_len = 3u64
+    } else if name_lower.starts_with("mixer") {
+        cls = 1u32
+        pref_len = 5u64
+    } else if name_lower.starts_with("midi") {
+        cls = 2u32
+        pref_len = 4u64
+    } else {
+        return .None
+    }
+    let suffix = name_lower[pref_len..name_lower.len()]
+    if suffix.is_empty() {
+        return .Some((cls, 0u32))
+    }
+    for i in 0u64..suffix.len() {
+        if !is_ascii_digit(suffix.byte(i)) {
+            return .None
+        }
+    }
+    let idx = std.num.parse_u64(suffix) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if idx > 0xFFFF_FFFFu64 {
+        return .None
+    }
+    .Some((cls, idx.to_u32()))
+}
+
+priv struct LlRegEntry {
+    cls: u32
+    index: u32
+    name: str
+}
+
+priv fn ll_registrations() -> Vec<LlRegEntry> needs { WinmmExtHost } {
+    let raw = WinmmExtHost.reg_enum_value_names(
+        HKEY_LOCAL_MACHINE,
+        "Software\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32",
+        64u32,
+        false,
+    )
+    let ini = WinmmExtHost.get_profile_keys("Drivers32", "SYSTEM.INI")
+    for s in ini {
+        raw.push(s.clone())
+    }
+    let entries: Vec<LlRegEntry> = []
+    for item in raw {
+        let lower = ascii_lower(item)
+        let .Some((cls, index)) = ll_class_rank(lower) else { continue }
+        let dup = false
+        for e in entries {
+            if e.cls == cls && e.index == index && e.name == lower {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            entries.push(LlRegEntry { cls, index, name: move lower })
+        }
+    }
+    // Sort by (cls, index, name) ascending.
+    entries.sort_by { a, b =>
+        if a.cls != b.cls {
+            if a.cls < b.cls { Ordering.Less } else { Ordering.Greater }
+        } else if a.index != b.index {
+            if a.index < b.index { Ordering.Less } else { Ordering.Greater }
+        } else if a.name == b.name {
+            Ordering.Equal
+        } else if a.name < b.name {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    }
+    move entries
+}
+
+priv fn ll_midi_map_find(mut state: WinmmExtState, name: str) -> MidiMap needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let total = state.ll_midi_out.count
+    let .Some(caps_va) = state_alloc_guest(mut state, 84u64) else { return .First }
+    for idx in 0u32..total {
+        let dev_opt = ll_group_get(state.ll_midi_out, idx.to_u64())
+        let .Some(dev) = dev_opt else { continue }
+        let _ = guest_fill(caps_va, 0u8, 84u64)
+        let ret = ll_iface_send(mut state, dev.iface, dev.local_id, MODM_GETDEVCAPS, 0u64, caps_va, 84u64)
+        if ret == MMSYSERR_NOERROR {
+            if guest_read_bytes(caps_va, 84u64) is .Some(raw) {
+                let pname = decode_utf16le_field(raw.view_of(), 8u64, 64u64)
+                if pname == name {
+                    state_free_guest(mut state, caps_va)
+                    return .Port { id: idx }
+                }
+            }
+        }
+    }
+    state_free_guest(mut state, caps_va)
+    if name.starts_with("#") {
+        let num_s = name[1u64..name.len()]
+        if !num_s.is_empty() {
+            let parsed = std.num.parse_u64(num_s) catch {
+                std.Malformed { .. } => return .First
+                std.Overflow { .. } => return .First
+            }
+            if parsed < total.to_u64() {
+                return .Port { id: parsed.to_u32() }
+            }
+        }
+    }
+    .First
+}
+
+priv fn ll_read_midi_map(mut state: WinmmExtState) -> MidiMap needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let subkey = "Software\\Microsoft\\Windows\\CurrentVersion\\Multimedia\\MIDIMap"
+    if WinmmExtHost.reg_get_string(HKEY_CURRENT_USER, subkey, "szPname") is .Some(s) {
+        if !s.is_empty() {
+            return ll_midi_map_find(mut state, s)
+        }
+    }
+    if WinmmExtHost.reg_get_dword(HKEY_CURRENT_USER, subkey, "UseScheme") is .Some(v) {
+        if v != 0u32 {
+            return .Scheme
+        }
+    }
+    if WinmmExtHost.reg_get_string(HKEY_CURRENT_USER, subkey, "CurrentInstrument") is .Some(s) {
+        if !s.is_empty() {
+            return ll_midi_map_find(mut state, s)
+        }
+    }
+    .First
+}
+
+priv fn ll_midi_map_id(map: MidiMap, out_count: u32) -> Option<u32> {
+    match map {
+        .First => if out_count != 0u32 { .Some(0u32) } else { .None }
+        .Port { id } => if id < out_count { .Some(id) } else { .None }
+        .Scheme => .None
+    }
+}
+
+priv fn ll_ensure_catalog(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if state.ll_initialized || !WinmmExtHost.has_guest_loader() {
+        return
+    }
+    state.ll_initialized = true
+    let regs = ll_registrations()
+    for reg in regs {
+        let h = open_driver_str(mut state, reg.name.clone(), .Some("Drivers32"), 0i64)
+        if h == 0u64 {
+            continue
+        }
+        let module = get_driver_module_handle(state, h)
+        if module == 0u64 {
+            release_driver(mut state, h, .None)
+            continue
+        }
+        state.ll_drivers.insert(h, LowLevelDriverRef { handle: h, module, refs: 1u64 })
+        let is_mapper = reg.cls == 3u32
+        if reg.cls == 0u32 {
+            let e = WinmmExtHost.get_proc_address_code(module, ll_kind_entry(.Aux))
+            if e != 0u64 { ll_group_register(mut state, h, module, e, .Aux, false) }
+        } else if reg.cls == 1u32 {
+            let e = WinmmExtHost.get_proc_address_code(module, ll_kind_entry(.Mixer))
+            if e != 0u64 { ll_group_register(mut state, h, module, e, .Mixer, false) }
+        } else if reg.cls == 2u32 || is_mapper {
+            let ei = WinmmExtHost.get_proc_address_code(module, ll_kind_entry(.MidiIn))
+            if ei != 0u64 { ll_group_register(mut state, h, module, ei, .MidiIn, is_mapper) }
+            let eo = WinmmExtHost.get_proc_address_code(module, ll_kind_entry(.MidiOut))
+            if eo != 0u64 { ll_group_register(mut state, h, module, eo, .MidiOut, is_mapper) }
+        }
+        ll_driver_release(mut state, h)
+    }
+    if state.ll_midi_out.count > 0u32 {
+        state.ll_midi_map = ll_read_midi_map(mut state)
+    }
+}
+
+priv fn ll_lookup_device(
+    mut state: WinmmExtState,
+    kind: LowLevelKind,
+    id: u64,
+) -> Option<LowLevelDevice> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let local: u64 = if kind == .Mixer {
+        let wc = mixer_wave_count().to_u64()
+        if id < wc { return .None }
+        id - wc
+    } else {
+        id
+    }
+    ll_ensure_catalog(mut state)
+    if kind == .MidiOut && is_wave_mapper(local) && state.ll_midi_out.mapper.is_none() {
+        let .Some(mid) = ll_midi_map_id(state.ll_midi_map, state.ll_midi_out.count) else { return .None }
+        return ll_group_get(state.ll_midi_out, mid.to_u64())
+    }
+    match kind {
+        .Aux => ll_group_get(state.ll_aux, local)
+        .Mixer => ll_group_get(state.ll_mixer, local)
+        .MidiIn => ll_group_get(state.ll_midi_in, local)
+        .MidiOut => ll_group_get(state.ll_midi_out, local)
+    }
+}
+
+priv fn ll_begin_port(mut state: WinmmExtState, handle: u64, kind: LowLevelKind) -> Result<LowLevelPort, u32> {
+    let .Some(p) = state.ll_ports.lookup(handle) else { return .Err(MMSYSERR_INVALHANDLE) }
+    if p.kind != kind {
+        return .Err(MMSYSERR_INVALHANDLE)
+    }
+    if !p.active {
+        return .Err(MMSYSERR_HANDLEBUSY)
+    }
+    let upd = p
+    upd.in_flight += 1u64
+    state.ll_ports.insert(handle, upd)
+    .Ok(p)
+}
+
+priv fn ll_end_port(mut state: WinmmExtState, handle: u64) {
+    if state.ll_ports.lookup(handle) is .Some(p) {
+        let upd = p
+        if upd.in_flight > 0u64 {
+            upd.in_flight -= 1u64
+        }
+        state.ll_ports.insert(handle, upd)
+    }
+}
+
+priv fn ll_port_send(
+    mut state: WinmmExtState,
+    handle: u64,
+    kind: LowLevelKind,
+    msg: u32,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { WinmmExtHost } {
+    let p = match ll_begin_port(mut state, handle, kind) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let ret = ll_iface_send(mut state, p.iface, p.local_id, msg, p.user, p1, p2)
+    ll_end_port(mut state, handle)
+    ret
+}
+
+priv fn ll_resolve_device_or_port(
+    mut state: WinmmExtState,
+    kind: LowLevelKind,
+    id: u64,
+    invalid: u32,
+) -> Result<(LowLevelInterface, u32, u64, u64), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if kind != .Aux && id > 0xFFFFu64 && !is_wave_mapper(id) {
+        match ll_begin_port(mut state, id, kind) {
+            .Ok(p) => return .Ok((p.iface, p.local_id, p.user, id))
+            .Err(MMSYSERR_INVALHANDLE) => return .Err(invalid)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let .Some(dev) = ll_lookup_device(mut state, kind, id) else { return .Err(invalid) }
+    .Ok((dev.iface, dev.local_id, 0u64, 0u64))
+}
+
+priv fn ll_get_caps(
+    mut state: WinmmExtState,
+    kind: LowLevelKind,
+    id: u64,
+    dst: u64,
+    size: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if dst == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let (iface, local_id, user, pinned) = match ll_resolve_device_or_port(mut state, kind, id, MMSYSERR_BADDEVICEID) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let (msg, n) = ll_kind_caps(kind)
+    let .Some(tmp) = state_alloc_guest(mut state, 84u64) else {
+        if pinned != 0u64 { ll_end_port(mut state, pinned) }
+        return MMSYSERR_NOMEM
+    }
+    let ret = ll_iface_send(mut state, iface, local_id, msg, user, tmp, n)
+    let out_ret: u32 = if ret != MMSYSERR_NOERROR {
+        ret
+    } else {
+        let .Some(caps) = guest_read_bytes(tmp, 84u64) else {
+            state_free_guest(mut state, tmp)
+            if pinned != 0u64 { ll_end_port(mut state, pinned) }
+            return MMSYSERR_INVALPARAM
+        }
+        if wide {
+            mm_copy_caps(dst, size, caps.view_of(), n)
+        } else {
+            let name = decode_utf16le_field(caps.view_of(), 8u64, 64u64)
+            let ansi = make_zero_vec(84u64)
+            copy_slice_into(mut ansi, 0u64, caps.view_of(), 0u64, 8u64)
+            mm_put_name(mut ansi, 8u64, 32u64, name, false)
+            copy_slice_into(mut ansi, 40u64, caps.view_of(), 72u64, n - 72u64)
+            mm_copy_caps(dst, size, ansi.view_of(), n - 32u64)
+        }
+    }
+    state_free_guest(mut state, tmp)
+    if pinned != 0u64 { ll_end_port(mut state, pinned) }
+    out_ret
+}
+
+priv fn ll_get_volume(
+    mut state: WinmmExtState,
+    kind: LowLevelKind,
+    id: u64,
+    dst: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let (iface, local_id, user, pinned) = match ll_resolve_device_or_port(mut state, kind, id, MMSYSERR_INVALHANDLE) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    if !mm_writable(dst, 4u64) {
+        if pinned != 0u64 { ll_end_port(mut state, pinned) }
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(tmp) = state_alloc_guest(mut state, 4u64) else {
+        if pinned != 0u64 { ll_end_port(mut state, pinned) }
+        return MMSYSERR_NOMEM
+    }
+    let msg = if kind == .Aux { AUXDM_GETVOLUME } else { MODM_GETVOLUME }
+    let ret = ll_iface_send(mut state, iface, local_id, msg, user, tmp, 0u64)
+    if ret == MMSYSERR_NOERROR {
+        let _ = guest_wr_u32(dst, guest_rd_u32(tmp) ?? 0u32)
+    }
+    state_free_guest(mut state, tmp)
+    if pinned != 0u64 { ll_end_port(mut state, pinned) }
+    ret
+}
+
+priv fn ll_set_volume(
+    mut state: WinmmExtState,
+    kind: LowLevelKind,
+    id: u64,
+    volume: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let (iface, local_id, user, pinned) = match ll_resolve_device_or_port(mut state, kind, id, MMSYSERR_INVALHANDLE) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let msg = if kind == .Aux { AUXDM_SETVOLUME } else { MODM_SETVOLUME }
+    let ret = ll_iface_send(mut state, iface, local_id, msg, user, volume.to_u64(), 0u64)
+    if pinned != 0u64 { ll_end_port(mut state, pinned) }
+    ret
+}
+
+priv fn ll_get_id(
+    state: WinmmExtState,
+    handle: u64,
+    kind: LowLevelKind,
+    dst: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(dst, 4u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(p) = state.ll_ports.lookup(handle) else { return MMSYSERR_INVALHANDLE }
+    if p.kind != kind {
+        return MMSYSERR_INVALHANDLE
+    }
+    let _ = guest_wr_u32(dst, p.id)
+    MMSYSERR_NOERROR
+}
+
+/// Internal MIDI input callback thunk (`THUNK_ID_MIDI_IN_CB`) supporting MIDI thru.
+pub fn midi_input_callback(
+    mut state: WinmmExtState,
+    handle: u64,
+    msg: u32,
+    _instance: u64,
+    p1: u64,
+    p2: u64,
+) needs { WinmmExtHost } {
+    let .Some(p) = state.ll_ports.lookup(handle) else { return }
+    if p.kind != .MidiIn {
+        return
+    }
+    if msg == MIM_DATA || msg == MIM_MOREDATA {
+        if p.thru is .Some(out_h) {
+            let _ = midi_out_short_msg(mut state, out_h, (p1 & 0xFFFF_FFFFu64).to_u32())
+        }
+    }
+    let cb = p.callback
+    if cb.event_token != 0u64 {
+        let _ = WinmmExtHost.signal_retained_event(cb.event_token)
+    } else if cb.kind != 0u32 && cb.callback != 0u64 {
+        let _ = driver_callback(cb.callback, cb.kind, handle, msg, cb.instance, p1, p2)
+    }
+}
+
+priv fn ll_open(
+    mut state: WinmmExtState,
+    out_va: u64,
+    id: u32,
+    callback_va: u64,
+    instance: u64,
+    flags: u32,
+    kind: LowLevelKind,
+    stream: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(out_va, 8u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let is_in = kind == .MidiIn
+    let allowed = CALLBACK_TYPEMASK | if is_in { MIDI_IO_STATUS } else { 0u32 }
+    if (flags & (allowed ^ std.u32.MAX)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let client = match mm_callback_new((flags & CALLBACK_TYPEMASK) >> 16, callback_va, instance, kind == .Mixer) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    let dev_opt = ll_lookup_device(mut state, kind, id.to_u64())
+    let .Some(dev) = dev_opt else {
+        mm_callback_release(client)
+        if kind == .MidiOut && is_wave_mapper(id.to_u64()) {
+            if state.ll_midi_map == .Scheme {
+                return MMSYSERR_NOTSUPPORTED
+            }
+            return MIDIERR_NODEVICE
+        }
+        return MMSYSERR_BADDEVICEID
+    }
+    if stream {
+        let .Some(caps_va) = state_alloc_guest(mut state, 84u64) else {
+            mm_callback_release(client)
+            return MMSYSERR_NOMEM
+        }
+        let cret = ll_iface_send(mut state, dev.iface, dev.local_id, MODM_GETDEVCAPS, 0u64, caps_va, 84u64)
+        let cap_b = guest_rd_u8(caps_va + 80u64) ?? 0u8
+        state_free_guest(mut state, caps_va)
+        if cret != MMSYSERR_NOERROR {
+            mm_callback_release(client)
+            return cret
+        }
+        if (cap_b & MIDICAPS_STREAM) == 0u8 {
+            mm_callback_release(client)
+            return MMSYSERR_NOTSUPPORTED
+        }
+    }
+    let .Some(handle) = alloc_mm_handle(mut state) else {
+        mm_callback_release(client)
+        return MMSYSERR_NOMEM
+    }
+    let desc_size: u64 = if kind == .Mixer { 40u64 } else { 44u64 }
+    let .Some(desc_va) = state_alloc_guest(mut state, desc_size) else {
+        mm_callback_release(client)
+        return MMSYSERR_NOMEM
+    }
+    let msg: u32 = MODM_OPEN
+    let drv_cb: u64 = callback_va
+    let drv_flags: u32 = flags
+    if is_in {
+        let thunk = state_thunk_va(state, THUNK_ID_MIDI_IN_CB)
+        WinmmExtHost.register_native_va(thunk)
+        msg = MIDM_OPEN
+        drv_cb = thunk
+        drv_flags = (flags & (CALLBACK_TYPEMASK ^ std.u32.MAX)) | CALLBACK_FUNCTION
+    } else if kind == .Mixer {
+        msg = MXDM_OPEN
+        drv_cb = callback_va
+        drv_flags = flags
+    } else {
+        msg = MODM_OPEN
+        drv_cb = callback_va
+        drv_flags = flags | if stream { MIDI_IO_COOKED } else { 0u32 }
+    }
+    if kind == .Mixer {
+        let _ = guest_wr_u64(desc_va + 0u64, handle)
+        let _ = guest_wr_u64(desc_va + 8u64, 0u64)
+        let _ = guest_wr_u64(desc_va + 16u64, drv_cb)
+        let _ = guest_wr_u64(desc_va + 24u64, instance)
+        let _ = guest_wr_u64(desc_va + 32u64, 0u64)
+    } else {
+        let _ = guest_wr_u64(desc_va + 0u64, handle)
+        let _ = guest_wr_u64(desc_va + 8u64, drv_cb)
+        let _ = guest_wr_u64(desc_va + 16u64, instance)
+        let _ = guest_wr_u64(desc_va + 24u64, 0u64)
+        let _ = guest_wr_u32(desc_va + 32u64, if stream { 1u32 } else { 0u32 })
+        let _ = guest_wr_u32(desc_va + 36u64, 0u32)
+        let _ = guest_wr_u32(desc_va + 40u64, if stream { dev.local_id } else { 0u32 })
+    }
+    let port = LowLevelPort {
+        handle
+        kind
+        stream
+        id
+        iface: dev.iface
+        local_id: dev.local_id
+        desc_va
+        callback: client
+        user: 0u64
+        active: false
+        in_flight: 0u64
+        thru: .None
+    }
+    state.ll_ports.insert(handle, port)
+    let .Some(user_va) = state_alloc_guest(mut state, 8u64) else {
+        let _ = state.ll_ports.remove(handle)
+        state_free_guest(mut state, desc_va)
+        mm_callback_release(client)
+        return MMSYSERR_NOMEM
+    }
+    let ret = ll_iface_send(mut state, dev.iface, dev.local_id, msg, user_va, desc_va, drv_flags.to_u64())
+    let user_val = guest_rd_u64(user_va) ?? 0u64
+    state_free_guest(mut state, user_va)
+    if ret != MMSYSERR_NOERROR {
+        let _ = state.ll_ports.remove(handle)
+        state_free_guest(mut state, desc_va)
+        mm_callback_release(client)
+        return ret
+    }
+    if state.ll_ports.lookup(handle) is .Some(cur) {
+        let upd = cur
+        upd.user = user_val
+        upd.active = true
+        state.ll_ports.insert(handle, upd)
+    }
+    let _ = guest_wr_u64(out_va, handle)
+    MMSYSERR_NOERROR
+}
+
+priv fn ll_close(
+    mut state: WinmmExtState,
+    handle: u64,
+    kind: LowLevelKind,
+    stream: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(p) = state.ll_ports.lookup(handle) else { return MMSYSERR_INVALHANDLE }
+    if p.kind != kind || p.stream != stream {
+        return MMSYSERR_INVALHANDLE
+    }
+    if !p.active || p.in_flight != 0u64 {
+        return MMSYSERR_HANDLEBUSY
+    }
+    let marked = p
+    marked.active = false
+    state.ll_ports.insert(handle, marked)
+    let ret: u32 = if stream {
+        ll_iface_send(mut state, p.iface, p.local_id, MODM_STOP, p.user, 0u64, 0u64)
+    } else {
+        MMSYSERR_NOERROR
+    }
+    if ret == MMSYSERR_NOERROR {
+        let msg = match kind {
+            .MidiIn => MIDM_CLOSE
+            .MidiOut => MODM_CLOSE
+            .Mixer => MXDM_CLOSE
+            .Aux => return MMSYSERR_INVALHANDLE
+        }
+        ret = ll_iface_send(mut state, p.iface, p.local_id, msg, p.user, 0u64, 0u64)
+    }
+    if ret == MMSYSERR_NOERROR {
+        let _ = state.ll_ports.remove(handle)
+        state_free_guest(mut state, p.desc_va)
+        mm_callback_release(p.callback)
+        let keys: Vec<u64> = []
+        for k in state.ll_ports.keys_view() {
+            keys.push(k)
+        }
+        for k in keys {
+            if state.ll_ports.lookup(k) is .Some(s) {
+                if s.thru == .Some(handle) {
+                    let u = s
+                    u.thru = .None
+                    state.ll_ports.insert(k, u)
+                }
+            }
+        }
+    } else if state.ll_ports.lookup(handle) is .Some(s) {
+        let u = s
+        u.active = true
+        state.ll_ports.insert(handle, u)
+    }
+    ret
+}
+
+priv fn ll_connect(mut state: WinmmExtState, input: u64, output: u64, reserved: u64, add: bool) -> u32 {
+    if reserved != 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(out_p) = state.ll_ports.lookup(output) else { return MMSYSERR_INVALHANDLE }
+    if !out_p.active || out_p.kind != .MidiOut {
+        return MMSYSERR_INVALHANDLE
+    }
+    let .Some(in_p) = state.ll_ports.lookup(input) else { return MMSYSERR_INVALHANDLE }
+    if !in_p.active || in_p.kind == .Mixer {
+        return MMSYSERR_INVALHANDLE
+    }
+    if in_p.kind != .MidiIn {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    let upd = in_p
+    if add {
+        if upd.thru.is_some() {
+            return MIDIERR_NOTREADY
+        }
+        upd.thru = .Some(output)
+    } else {
+        if upd.thru != .Some(output) {
+            return MMSYSERR_INVALHANDLE
+        }
+        upd.thru = .None
+    }
+    state.ll_ports.insert(input, upd)
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_valid_stream(data_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let off: u64 = 0u64
+    while off < size {
+        if size - off < 12u64 {
+            return false
+        }
+        let .Some(ev) = guest_rd_u32(data_va + off + 8u64) else { return false }
+        off += 12u64
+        if (ev & 0x8000_0000u32) != 0u32 {
+            let pay = (ev & 0x00FF_FFFFu32).to_u64()
+            let padded = (pay + 3u64) & (3u64 ^ std.u64.MAX)
+            let next = std.u64.checked_add(off, padded) catch { std.Overflow { .. } => return false }
+            off = next
+        }
+    }
+    off == size
+}
+
+priv fn ll_header(
+    mut state: WinmmExtState,
+    handle: u64,
+    kind: LowLevelKind,
+    msg: u32,
+    hdr_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let p = match ll_begin_port(mut state, handle, kind) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if msg == MODM_STRMDATA && !p.stream {
+        ll_end_port(mut state, handle)
+        return MMSYSERR_INVALHANDLE
+    }
+    let sz = size.to_u64()
+    let check_len = if sz < MIDI_HEADER_SIZE { sz } else { MIDI_HEADER_SIZE }
+    if sz < MIDI_LEGACY_HEADER || !mm_writable(hdr_va, check_len) {
+        ll_end_port(mut state, handle)
+        return MMSYSERR_INVALPARAM
+    }
+    let flags = guest_rd_u32(hdr_va + 24u64) ?? 0u32
+    let prepared = (flags & MHDR_PREPARED) != 0u32
+    let prepare = msg == MIDM_PREPARE || msg == MODM_PREPARE
+    let unprepare = msg == MIDM_UNPREPARE || msg == MODM_UNPREPARE
+    if (prepare && prepared) || (unprepare && !prepared) {
+        ll_end_port(mut state, handle)
+        return MMSYSERR_NOERROR
+    }
+    if !prepare {
+        if !prepared {
+            ll_end_port(mut state, handle)
+            return MIDIERR_UNPREPARED
+        }
+        if (flags & MHDR_INQUEUE) != 0u32 {
+            ll_end_port(mut state, handle)
+            return MIDIERR_STILLPLAYING
+        }
+    }
+    if !unprepare {
+        let data = guest_rd_u64(hdr_va) ?? 0u64
+        let len = (guest_rd_u32(hdr_va + 8u64) ?? 0u32).to_u64()
+        if data == 0u64 || (p.stream && len >= 65536u64) || !mm_accessible(data, len, kind == .MidiIn) {
+            ll_end_port(mut state, handle)
+            return MMSYSERR_INVALPARAM
+        }
+        if msg == MODM_STRMDATA {
+            let used = (guest_rd_u32(hdr_va + 12u64) ?? 0u32).to_u64()
+            if used > len || !midi_valid_stream(data, used) {
+                ll_end_port(mut state, handle)
+                return MMSYSERR_INVALPARAM
+            }
+        }
+    }
+    let ret = ll_iface_send(mut state, p.iface, p.local_id, msg, p.user, hdr_va, sz)
+    ll_end_port(mut state, handle)
+    ret
+}
+
+priv fn ll_legacy_interface(msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if msg == 0x080Du32 {
+        if !mm_writable(p1, 4u64) {
+            return MMSYSERR_INVALPARAM
+        }
+        let _ = guest_wr_u32(p1, 0u32)
+    } else {
+        if p2 < 2u64 || !mm_writable(p1, 2u64) {
+            return MMSYSERR_INVALPARAM
+        }
+        let _ = guest_wr_u16(p1, 0u16)
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn ll_message(
+    mut state: WinmmExtState,
+    handle: u64,
+    kind: LowLevelKind,
+    msg: u32,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if handle <= 0xFFFFu64 || is_wave_mapper(handle) {
+        if kind == .MidiOut && is_wave_mapper(handle) && msg == 0x2015u32 {
+            ll_ensure_catalog(mut state)
+            return mm_preferred(ll_midi_map_id(state.ll_midi_map, state.ll_midi_out.count), p1, p2)
+        }
+        let .Some(dev) = ll_lookup_device(mut state, kind, handle) else { return MMSYSERR_INVALHANDLE }
+        if msg == 0x080Cu32 || msg == 0x080Du32 {
+            return ll_legacy_interface(msg, p1, p2)
+        }
+        if msg == 0x0805u32 {
+            return if is_wave_mapper(handle) { MMSYSERR_BADDEVICEID } else { MMSYSERR_NOERROR }
+        }
+        if (msg == 0x0811u32 || msg == 0x0812u32) && kind == .MidiOut {
+            return ll_iface_send(mut state, dev.iface, dev.local_id, msg, 0u64, p1, p2)
+        }
+        return if kind == .MidiIn { MMSYSERR_INVALHANDLE } else { MMSYSERR_NOTSUPPORTED }
+    }
+    let blocked = (msg >= DRVM_INIT && msg <= DRVM_INIT_EX)
+        || msg == 0x0805u32
+        || msg == 0x080Cu32
+        || msg == 0x080Du32
+        || msg == 0x2015u32
+        || (kind == .MidiIn && (msg == MIDM_OPEN || msg == MIDM_CLOSE))
+        || (kind == .MidiOut && (msg == MODM_OPEN || msg == MODM_CLOSE))
+    if blocked {
+        let p = match ll_begin_port(mut state, handle, kind) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        let _ = p
+        ll_end_port(mut state, handle)
+        return MMSYSERR_NOTSUPPORTED
+    }
+    ll_port_send(mut state, handle, kind, msg, p1, p2)
+}
+
+priv fn ll_cache_patches(
+    mut state: WinmmExtState,
+    handle: u64,
+    msg: u32,
+    bank: u32,
+    array_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let p = match ll_begin_port(mut state, handle, .MidiOut) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if flags < 1u32 || flags > 4u32 {
+        ll_end_port(mut state, handle)
+        return MMSYSERR_INVALFLAG
+    }
+    if bank > 0xFFFFu32 || !mm_writable(array_va, 256u64) {
+        ll_end_port(mut state, handle)
+        return MMSYSERR_INVALPARAM
+    }
+    let ret = ll_iface_send(mut state, p.iface, p.local_id, msg, p.user, array_va, ((bank << 16) | flags).to_u64())
+    ll_end_port(mut state, handle)
+    ret
+}
+
+priv fn ll_stream_message(
+    mut state: WinmmExtState,
+    handle: u64,
+    msg: u32,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let p = match ll_begin_port(mut state, handle, .MidiOut) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !p.stream {
+        ll_end_port(mut state, handle)
+        return MMSYSERR_INVALHANDLE
+    }
+    if msg == MODM_GETPOS {
+        if p2 != 12u64 || !mm_writable(p1, 12u64) {
+            ll_end_port(mut state, handle)
+            return MMSYSERR_INVALPARAM
+        }
+    } else if msg == MODM_PROPERTIES {
+        let action = p2 & 0xC000_0000u64
+        let prop = p2 & 0x3FFF_FFFFu64
+        let bad_act = action != 0x4000_0000u64 && action != 0x8000_0000u64
+        let bad_prop = prop != 1u64 && prop != 2u64
+        if bad_act || bad_prop || !mm_accessible(p1, 8u64, action == 0x4000_0000u64) || (guest_rd_u32(p1) ?? 0u32) != 8u32 {
+            ll_end_port(mut state, handle)
+            return MMSYSERR_INVALPARAM
+        }
+    }
+    let ret = ll_iface_send(mut state, p.iface, p.local_id, msg, p.user, p1, p2)
+    ll_end_port(mut state, handle)
+    ret
+}
+
+// --- Public AUX / MIDI / MIDI Stream exports ---
+
+pub fn aux_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_ensure_catalog(mut state)
+    state.ll_aux.count
+}
+pub fn aux_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_caps(mut state, .Aux, id, dst, size, false)
+}
+pub fn aux_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_caps(mut state, .Aux, id, dst, size, true)
+}
+pub fn aux_get_volume(mut state: WinmmExtState, id: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_volume(mut state, .Aux, id.to_u64(), out_va)
+}
+pub fn aux_set_volume(mut state: WinmmExtState, id: u32, vol: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_set_volume(mut state, .Aux, id.to_u64(), vol)
+}
+pub fn aux_out_message(mut state: WinmmExtState, id: u32, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(dev) = ll_lookup_device(mut state, .Aux, id.to_u64()) else { return MMSYSERR_INVALHANDLE }
+    if (msg >= DRVM_INIT && msg <= DRVM_INIT_EX) || msg == 0x0805u32 {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    ll_iface_send(mut state, dev.iface, dev.local_id, msg, 0u64, p1, p2)
+}
+
+pub fn midi_in_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_ensure_catalog(mut state)
+    state.ll_midi_in.count
+}
+pub fn midi_in_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_caps(mut state, .MidiIn, id, dst, size, false)
+}
+pub fn midi_in_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_caps(mut state, .MidiIn, id, dst, size, true)
+}
+pub fn midi_in_open(mut state: WinmmExtState, out_va: u64, id: u32, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_open(mut state, out_va, id, cb, inst, flags, .MidiIn, false)
+}
+pub fn midi_in_close(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_close(mut state, h, .MidiIn, false)
+}
+pub fn midi_in_get_id(state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_id(state, h, .MidiIn, dst)
+}
+pub fn midi_in_prepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_header(mut state, h, .MidiIn, MIDM_PREPARE, hdr, sz)
+}
+pub fn midi_in_unprepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_header(mut state, h, .MidiIn, MIDM_UNPREPARE, hdr, sz)
+}
+pub fn midi_in_add_buffer(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_header(mut state, h, .MidiIn, MIDM_ADDBUFFER, hdr, sz)
+}
+pub fn midi_in_start(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHost } {
+    ll_port_send(mut state, h, .MidiIn, MIDM_START, 0u64, 0u64)
+}
+pub fn midi_in_stop(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHost } {
+    ll_port_send(mut state, h, .MidiIn, MIDM_STOP, 0u64, 0u64)
+}
+pub fn midi_in_reset(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHost } {
+    ll_port_send(mut state, h, .MidiIn, MIDM_RESET, 0u64, 0u64)
+}
+pub fn midi_in_message(mut state: WinmmExtState, h: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_message(mut state, h, .MidiIn, msg, p1, p2)
+}
+
+pub fn midi_out_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_ensure_catalog(mut state)
+    state.ll_midi_out.count
+}
+pub fn midi_out_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_caps(mut state, .MidiOut, id, dst, size, false)
+}
+pub fn midi_out_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_caps(mut state, .MidiOut, id, dst, size, true)
+}
+pub fn midi_out_open(mut state: WinmmExtState, out_va: u64, id: u32, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_open(mut state, out_va, id, cb, inst, flags, .MidiOut, false)
+}
+pub fn midi_out_close(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_close(mut state, h, .MidiOut, false)
+}
+pub fn midi_out_get_id(state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_id(state, h, .MidiOut, dst)
+}
+pub fn midi_out_get_volume(mut state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_get_volume(mut state, .MidiOut, h, dst)
+}
+pub fn midi_out_set_volume(mut state: WinmmExtState, h: u64, vol: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_set_volume(mut state, .MidiOut, h, vol)
+}
+pub fn midi_out_prepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_header(mut state, h, .MidiOut, MODM_PREPARE, hdr, sz)
+}
+pub fn midi_out_unprepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_header(mut state, h, .MidiOut, MODM_UNPREPARE, hdr, sz)
+}
+pub fn midi_out_short_msg(mut state: WinmmExtState, h: u64, data: u32) -> u32 needs { WinmmExtHost } {
+    ll_port_send(mut state, h, .MidiOut, MODM_DATA, data.to_u64(), 0u64)
+}
+pub fn midi_out_long_msg(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_header(mut state, h, .MidiOut, MODM_LONGDATA, hdr, sz)
+}
+pub fn midi_out_reset(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHost } {
+    ll_port_send(mut state, h, .MidiOut, MODM_RESET, 0u64, 0u64)
+}
+pub fn midi_out_cache_patches(mut state: WinmmExtState, h: u64, bank: u32, arr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_cache_patches(mut state, h, MODM_CACHEPATCHES, bank, arr, flags)
+}
+pub fn midi_out_cache_drum_patches(mut state: WinmmExtState, h: u64, patch: u32, arr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_cache_patches(mut state, h, MODM_CACHEDRUMPATCHES, patch, arr, flags)
+}
+pub fn midi_out_message(mut state: WinmmExtState, h: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_message(mut state, h, .MidiOut, msg, p1, p2)
+}
+
+pub fn midi_connect(mut state: WinmmExtState, input: u64, output: u64, reserved: u64) -> u32 {
+    ll_connect(mut state, input, output, reserved, true)
+}
+pub fn midi_disconnect(mut state: WinmmExtState, input: u64, output: u64, reserved: u64) -> u32 {
+    ll_connect(mut state, input, output, reserved, false)
+}
+
+pub fn midi_stream_open(
+    mut state: WinmmExtState,
+    out_va: u64,
+    id_va: u64,
+    count: u32,
+    cb: u64,
+    inst: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if count != 1u32 || !mm_accessible(id_va, 4u64, false) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(id) = guest_rd_u32(id_va) else { return MMSYSERR_INVALPARAM }
+    ll_open(mut state, out_va, id, cb, inst, flags, .MidiOut, true)
+}
+pub fn midi_stream_close(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_close(mut state, h, .MidiOut, true)
+}
+pub fn midi_stream_out(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_header(mut state, h, .MidiOut, MODM_STRMDATA, hdr, sz)
+}
+pub fn midi_stream_pause(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_stream_message(mut state, h, MODM_PAUSE, 0u64, 0u64)
+}
+pub fn midi_stream_restart(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_stream_message(mut state, h, MODM_RESTART, 0u64, 0u64)
+}
+pub fn midi_stream_stop(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_stream_message(mut state, h, MODM_STOP, 0u64, 0u64)
+}
+pub fn midi_stream_position(mut state: WinmmExtState, h: u64, time_va: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_stream_message(mut state, h, MODM_GETPOS, time_va, sz.to_u64())
+}
+pub fn midi_stream_property(mut state: WinmmExtState, h: u64, prop_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_stream_message(mut state, h, MODM_PROPERTIES, prop_va, flags.to_u64())
+}

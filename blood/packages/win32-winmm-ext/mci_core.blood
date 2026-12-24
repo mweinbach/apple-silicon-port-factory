@@ -1,0 +1,1246 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm/mci.rs and
+// crates/win32-rt/src/misc/winmm/mci/{params,playback,system}.rs.
+// Adapted from Wine 12.0-rc2 dlls/winmm/{mci.c,winmm_res.rc,tests/mci.c},
+// dlls/mciwave/mciwave.c and include/{mmsystem.h,mmddk.h}.
+// Copyright 1994 Martin Ayotte, 1998-2000, 2005 Eric Pouech,
+// 1998 Luiz Otavio L. Zorzella, 2000 Francois Jacques, 2006 Jan Zerebecki,
+// 2009 Jörg Höhle and the Wine project. See LICENSE-LGPL-2.1.
+
+/// MCI core state, waveaudio device model & playback transport, packed Win64
+/// parameter snapshotting, yield/break policy, `mciSendCommandA/W`,
+/// `mciGetDeviceIDA/W`, `mciGetDeviceIDFromElementIDA/W`, `mciGetCreatorTask`,
+/// `mciGetDriverData`, `mciSetDriverData`, `mciGetYieldProc`, `mciSetYieldProc`,
+/// `mciDriverYield`, and `pump_mci_playbacks`.
+namespace win32_winmm_ext
+
+pub const MCI_INVALID_ID: u32 = 257u32
+pub const MCI_BAD_KEYWORD: u32 = 259u32
+pub const MCI_BAD_COMMAND: u32 = 261u32
+pub const MCI_HARDWARE: u32 = 262u32
+pub const MCI_INVALID_NAME: u32 = 263u32
+pub const MCI_OUT_OF_MEMORY: u32 = 264u32
+pub const MCI_DEVICE_OPEN: u32 = 265u32
+pub const MCI_MISSING_COMMAND: u32 = 267u32
+pub const MCI_OVERFLOW: u32 = 268u32
+pub const MCI_MISSING_STRING: u32 = 269u32
+pub const MCI_BAD_INTEGER: u32 = 270u32
+pub const MCI_DRIVER_INTERNAL: u32 = 272u32
+pub const MCI_MISSING_PARAMETER: u32 = 273u32
+pub const MCI_UNSUPPORTED: u32 = 274u32
+pub const MCI_FILE_NOT_FOUND: u32 = 275u32
+pub const MCI_CANNOT_USE_ALL: u32 = 279u32
+pub const MCI_EXTENSION_NOT_FOUND: u32 = 281u32
+pub const MCI_OUT_OF_RANGE: u32 = 282u32
+pub const MCI_INCOMPATIBLE: u32 = 284u32
+pub const MCI_TYPE_REQUIRED: u32 = 287u32
+pub const MCI_DEVICE_LOCKED: u32 = 288u32
+pub const MCI_DUPLICATE_ALIAS: u32 = 289u32
+pub const MCI_BAD_CONSTANT: u32 = 290u32
+pub const MCI_MISSING_DEVICE: u32 = 292u32
+pub const MCI_BAD_TIME_FORMAT: u32 = 293u32
+pub const MCI_MISSING_QUOTE: u32 = 294u32
+pub const MCI_DUPLICATE_FLAGS: u32 = 295u32
+pub const MCI_INVALID_FILE: u32 = 296u32
+pub const MCI_NULL_BLOCK: u32 = 297u32
+pub const MCI_NEW_REQUIRES_ALIAS: u32 = 299u32
+pub const MCI_NOTIFY_AUTO_OPEN: u32 = 300u32
+pub const MCI_NONAPPLICABLE: u32 = 302u32
+pub const MCI_EXTRA_CHARS: u32 = 305u32
+pub const MCI_NOT_INSTALLED: u32 = 306u32
+pub const MCI_FILE_READ: u32 = 348u32
+
+pub const MCI_ALL: u32 = 0xFFFF_FFFFu32
+pub const MCI_WAVE_AUDIO: u32 = 522u32
+pub const MCI_MODE_STOP: u32 = 525u32
+pub const MCI_MODE_PLAY: u32 = 526u32
+pub const MCI_MODE_PAUSE: u32 = 529u32
+pub const MCI_MILLISECONDS: u32 = 0u32
+pub const MCI_BYTES: u32 = 8u32
+pub const MCI_SAMPLES: u32 = 9u32
+pub const MCI_NO_TABLE: u32 = 0xFFFFu32
+
+pub const MCI_OPEN_DRIVER: u32 = 0x0801u32
+pub const MCI_CLOSE_DRIVER: u32 = 0x0802u32
+pub const MCI_OPEN: u32 = 0x0803u32
+pub const MCI_CLOSE: u32 = 0x0804u32
+pub const MCI_PLAY: u32 = 0x0806u32
+pub const MCI_SEEK: u32 = 0x0807u32
+pub const MCI_STOP: u32 = 0x0808u32
+pub const MCI_PAUSE: u32 = 0x0809u32
+pub const MCI_INFO: u32 = 0x080Au32
+pub const MCI_CAPS: u32 = 0x080Bu32
+pub const MCI_SET: u32 = 0x080Du32
+pub const MCI_SYSINFO: u32 = 0x0810u32
+pub const MCI_BREAK: u32 = 0x0811u32
+pub const MCI_SOUND: u32 = 0x0812u32
+pub const MCI_STATUS: u32 = 0x0814u32
+pub const MCI_CUE: u32 = 0x0830u32
+pub const MCI_RESUME: u32 = 0x0855u32
+pub const MCI_USER_MESSAGES: u32 = 0x0C00u32
+pub const MCI_LAST: u32 = 0x17FFu32
+
+pub const MCI_F_NOTIFY: u32 = 1u32
+pub const MCI_F_WAIT: u32 = 2u32
+pub const MCI_F_FROM: u32 = 4u32
+pub const MCI_F_TO: u32 = 8u32
+pub const MCI_F_TRACK: u32 = 0x10u32
+pub const MCI_F_SHAREABLE: u32 = 0x100u32
+pub const MCI_F_ELEMENT: u32 = 0x200u32
+pub const MCI_F_ALIAS: u32 = 0x400u32
+pub const MCI_F_ELEMENT_ID: u32 = 0x800u32
+pub const MCI_F_TYPE_ID: u32 = 0x1000u32
+pub const MCI_F_TYPE: u32 = 0x2000u32
+pub const MCI_F_ITEM: u32 = 0x100u32
+pub const MCI_F_START: u32 = 0x200u32
+pub const MCI_F_SEEK_START: u32 = 0x100u32
+pub const MCI_F_SEEK_END: u32 = 0x200u32
+pub const MCI_F_TIME_FORMAT: u32 = 0x400u32
+pub const MCI_F_AUDIO: u32 = 0x800u32
+pub const MCI_F_AUDIO_ON: u32 = 0x2000u32
+pub const MCI_F_AUDIO_OFF: u32 = 0x4000u32
+pub const MCI_F_WAVE_INPUT: u32 = 0x0040_0000u32
+pub const MCI_F_WAVE_OUTPUT: u32 = 0x0080_0000u32
+pub const MCI_F_ANY_OUTPUT: u32 = 0x0800_0000u32
+pub const MCI_F_FORMAT_MASK: u32 = 0x003F_0000u32
+pub const MCI_F_PRODUCT: u32 = 0x100u32
+pub const MCI_F_FILE: u32 = 0x200u32
+pub const MCI_F_QUANTITY: u32 = 0x100u32
+pub const MCI_F_OPEN_ONLY: u32 = 0x200u32
+pub const MCI_F_NAME: u32 = 0x400u32
+pub const MCI_F_INSTALLNAME: u32 = 0x800u32
+pub const MCI_F_BREAK_KEY: u32 = 0x100u32
+pub const MCI_F_BREAK_HWND: u32 = 0x200u32
+pub const MCI_F_BREAK_OFF: u32 = 0x400u32
+pub const MCI_F_SOUND_NAME: u32 = 0x100u32
+
+pub const MCI_NOTIFY_SUCCESSFUL: u32 = 1u32
+pub const MCI_NOTIFY_SUPERSEDED: u32 = 2u32
+pub const MCI_NOTIFY_ABORTED: u32 = 4u32
+pub const MCI_NOTIFY_FAILURE: u32 = 8u32
+
+pub const MCI_DEVICE_TYPES: [str; 11] = [
+    "vcr"
+    "videodisc"
+    "overlay"
+    "cdaudio"
+    "dat"
+    "scanner"
+    "animation"
+    "digitalvideo"
+    "other"
+    "waveaudio"
+    "sequencer"
+]
+
+@derive(Copy, Eq, Show)
+pub struct MciBreakKey {
+    pub key: u32
+    pub window: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct MciYield {
+    pub proc_va: u64
+    pub data: u32
+    pub key: Option<MciBreakKey>
+}
+
+@derive(Copy, Eq, Show)
+pub enum MciInstPhase {
+    Opening
+    Open
+    Closing
+    Releasing
+}
+
+pub struct MciInstalledDriver {
+    pub name: str
+    pub kind: u32
+    pub table_slot: u32
+    pub table_gen: u64
+    pub element: Option<u32>
+    pub phase: MciInstPhase
+    pub handle: u64
+    pub calls: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MciPlaybackBuf {
+    pub hdr_va: u64
+    pub data_va: u64
+    pub prepared: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct MciPlayback {
+    pub wave_handle: u64
+    pub start: u32
+    pub end: u32
+    pub position: u32
+    pub left: u32
+    pub capacity: u32
+    pub mode: u32
+    pub cued: bool
+    pub cancelled: bool
+    pub callback: Option<u64>
+    pub buf0: MciPlaybackBuf
+    pub buf1: MciPlaybackBuf
+    pub next_buf: u32
+}
+
+pub struct MciWave {
+    pub stream_handle: u64
+    pub playback: Option<MciPlayback>
+    pub header: Vec<u8>
+    pub data_offset: u32
+    pub output: u32
+    pub volume: u32
+    pub format: WaveFormatEx
+    pub length: u32
+    pub position: u32
+    pub time_format: u32
+}
+
+pub struct MciDevice {
+    pub id: u32
+    pub creator: u32
+    pub auto_close: bool
+    pub alias: str
+    pub key: str
+    pub file: str
+    pub is_installed: bool
+    pub wave: Option<MciWave>
+    pub installed: Option<MciInstalledDriver>
+    pub driver_data: u64
+    pub yield_state: MciYield
+}
+
+pub struct MciOpen {
+    pub kind: Option<str>
+    pub type_id: Option<u64>
+    pub element_id: Option<u32>
+    pub file: Option<str>
+    pub alias: Option<str>
+    pub shareable: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum MciSeekTo {
+    Start
+    End
+    Time { pub t: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MciSettings {
+    pub time_format: Option<u32>
+    pub output: Option<u32>
+    pub any_output: bool
+    pub audio: Option<(u32, bool)>
+    pub fmt0: Option<u32>
+    pub fmt1: Option<u32>
+    pub fmt2: Option<u32>
+    pub fmt3: Option<u32>
+    pub fmt4: Option<u32>
+    pub fmt5: Option<u32>
+}
+
+pub struct MciDriverCommand {
+    pub msg: u32
+    pub flags: u32
+    pub result: Option<u32>
+    pub bytes: Vec<u8>
+}
+
+pub enum MciOperation {
+    Status { pub item: u32, pub start: bool, pub track: Option<u32> }
+    Capability { pub item: u32 }
+    Set { pub settings: MciSettings }
+    Cue { pub direction: u32 }
+    Seek { pub target: MciSeekTo }
+    Play { pub from: Option<u32>, pub to: Option<u32> }
+    Pause { pub pause: bool }
+    Stop
+    Info { pub item: u32 }
+    Driver { pub cmd: MciDriverCommand }
+    Unsupported
+}
+
+pub enum MciReply {
+    Empty
+    Deferred
+    Opened { pub id: u32 }
+    Closed { pub ids: Vec<u32> }
+    Number { pub n: u32 }
+    Named { pub n: u32, pub text: str }
+    Text { pub text: str }
+}
+
+pub fn mci_settings_empty() -> MciSettings {
+    MciSettings {
+        time_format: .None
+        output: .None
+        any_output: false
+        audio: .None
+        fmt0: .None
+        fmt1: .None
+        fmt2: .None
+        fmt3: .None
+        fmt4: .None
+        fmt5: .None
+    }
+}
+
+pub fn mci_settings_has_format(s: MciSettings) -> bool {
+    s.fmt0.is_some() || s.fmt1.is_some() || s.fmt2.is_some()
+        || s.fmt3.is_some() || s.fmt4.is_some() || s.fmt5.is_some()
+}
+
+pub fn mci_settings_get_fmt(s: MciSettings, idx: u64) -> Option<u32> {
+    match idx {
+        0u64 => s.fmt0
+        1u64 => s.fmt1
+        2u64 => s.fmt2
+        3u64 => s.fmt3
+        4u64 => s.fmt4
+        5u64 => s.fmt5
+        _ => .None
+    }
+}
+
+pub fn mci_settings_set_fmt(mut s: MciSettings, idx: u64, v: u32) {
+    match idx {
+        0u64 => s.fmt0 = .Some(v)
+        1u64 => s.fmt1 = .Some(v)
+        2u64 => s.fmt2 = .Some(v)
+        3u64 => s.fmt3 = .Some(v)
+        4u64 => s.fmt4 = .Some(v)
+        5u64 => s.fmt5 = .Some(v)
+        _ => {}
+    }
+}
+
+pub fn mci_fmt_field_bit(idx: u64) -> u32 {
+    match idx {
+        0u64 => 0x0001_0000u32
+        1u64 => 0x0002_0000u32
+        2u64 => 0x0004_0000u32
+        3u64 => 0x0008_0000u32
+        4u64 => 0x0010_0000u32
+        _ => 0x0020_0000u32
+    }
+}
+
+pub fn mci_fmt_field_offset(idx: u64) -> u64 {
+    match idx {
+        0u64 => 24u64
+        1u64 => 28u64
+        2u64 => 32u64
+        3u64 => 36u64
+        4u64 => 40u64
+        _ => 44u64
+    }
+}
+
+pub fn mci_fmt_field_width(idx: u64) -> u64 {
+    match idx {
+        2u64 | 3u64 => 4u64
+        _ => 2u64
+    }
+}
+
+pub fn mci_open_empty() -> MciOpen {
+    MciOpen { kind: .None, type_id: .None, element_id: .None, file: .None, alias: .None, shareable: false }
+}
+
+pub fn mci_standard_type(name: str) -> Option<u32> {
+    for i in 0u64..11u64 {
+        if eq_ignore_ascii_case(MCI_DEVICE_TYPES[i], name) {
+            return .Some(i.to_u32() + 513u32)
+        }
+    }
+    .None
+}
+
+pub fn mci_return_free_id(mut state: WinmmExtState, id: u32) {
+    for x in state.mci_free_ids {
+        if x == id {
+            return
+        }
+    }
+    state.mci_free_ids.push(id)
+}
+
+pub fn mci_find_idx(state: WinmmExtState, id: u32) -> Option<u64> {
+    for i in 0u64..state.mci_devices.len() {
+        if state.mci_devices[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn mci_by_name(state: WinmmExtState, name: str) -> u32 {
+    if eq_ignore_ascii_case(name, "all") {
+        return MCI_ALL
+    }
+    let key = ascii_lower(name)
+    for d in state.mci_devices {
+        if d.key == key {
+            return d.id
+        }
+    }
+    0u32
+}
+
+pub fn mci_is_installed_id(state: WinmmExtState, id: u32) -> bool {
+    let .Some(idx) = mci_find_idx(state, id) else { return false }
+    state.mci_devices[idx].is_installed
+}
+
+pub fn mci_device_type(d: MciDevice) -> u32 {
+    if d.installed is .Some(inst) {
+        inst.kind
+    } else {
+        MCI_WAVE_AUDIO
+    }
+}
+
+pub fn mci_install_name(d: MciDevice) -> str {
+    if d.installed is .Some(inst) {
+        inst.name.clone()
+    } else {
+        "WAVEAUDIO"
+    }
+}
+
+pub fn mci_publish(mut state: WinmmExtState, move dev: MciDevice, duplicate_err: u32) -> Result<u32, u32> {
+    if mci_by_name(state, dev.alias) != 0u32 {
+        return .Err(duplicate_err)
+    }
+    let id: u32 = 0u32
+    if !state.mci_free_ids.is_empty() {
+        let best_i: u64 = 0u64
+        for i in 1u64..state.mci_free_ids.len() {
+            if state.mci_free_ids[i] < state.mci_free_ids[best_i] {
+                best_i = i
+            }
+        }
+        id = state.mci_free_ids[best_i]
+        let last = state.mci_free_ids.len() - 1u64
+        state.mci_free_ids[best_i] = state.mci_free_ids[last]
+        let _ = try state.mci_free_ids.pop()
+    } else {
+        id = (state.mci_devices.len() + state.mci_retiring.len()).to_u32() + 1u32
+    }
+    if id >= 0xFFFFu32 {
+        return .Err(MCI_OUT_OF_MEMORY)
+    }
+    dev.id = id
+    state.mci_devices.push(move dev)
+    .Ok(id)
+}
+
+pub fn mci_remove_at(mut state: WinmmExtState, idx: u64) -> Option<MciDevice> {
+    let n = state.mci_devices.len()
+    if idx >= n {
+        return .None
+    }
+    let old = std.mem.take(mut state.mci_devices)
+    let tail: Vec<MciDevice> = Vec.with_capacity(n - idx)
+    let cur = n
+    let removed: Option<MciDevice> = .None
+    while cur > idx {
+        cur -= 1u64
+        let .Ok(item) = try old.pop() else { break }
+        if cur == idx {
+            removed = .Some(move item)
+        } else {
+            tail.push(move item)
+        }
+    }
+    loop {
+        match try tail.pop() {
+            .Ok(item) => old.push(move item)
+            .Err(_) => break
+        }
+    }
+    state.mci_devices = move old
+    removed
+}
+
+pub fn mci_retire_wave_device(mut state: WinmmExtState, dev: MciDevice) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if dev.wave is .Some(w) {
+        if w.stream_handle != 0u64 {
+            let _ = mmio_close(mut state, w.stream_handle, 0u32)
+        }
+    }
+}
+
+pub fn mci_remove_idle_auto(mut state: WinmmExtState, id: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(idx) = mci_find_idx(state, id) else { return }
+    let d_auto = state.mci_devices[idx].auto_close
+    let active = match state.mci_devices[idx].wave {
+        .Some(w) => w.playback.is_some()
+        .None => false
+    }
+    if d_auto && !active {
+        mci_return_free_id(mut state, id)
+        if mci_remove_at(mut state, idx) is .Some(dev) {
+            mci_retire_wave_device(mut state, dev)
+        }
+    }
+}
+
+// --- Settings, status, capability, open/close, sysinfo ---
+
+pub fn mci_settings_validate(s: MciSettings) -> Result<(), u32> needs { WinmmExtHost } {
+    if s.output.is_some() && s.any_output { return .Err(MCI_INCOMPATIBLE) }
+    if s.time_format is .Some(tf) {
+        if tf != MCI_MILLISECONDS && tf != MCI_BYTES && tf != MCI_SAMPLES {
+            return .Err(MCI_BAD_TIME_FORMAT)
+        }
+    }
+    if s.audio is .Some((ch, _)) {
+        if ch > 2u32 { return .Err(MCI_OUT_OF_RANGE) }
+    }
+    if s.output is .Some(out_id) {
+        if out_id >= wave_out_get_num_devs() { return .Err(MCI_OUT_OF_RANGE) }
+    }
+    .Ok(())
+}
+
+priv fn mci_settings_format_for(s: MciSettings, w: MciWave) -> Result<Option<WaveFormatEx>, u32> {
+    if !mci_settings_has_format(s) {
+        return .Ok(.None)
+    }
+    if w.stream_handle != 0u64 {
+        return .Err(MCI_NONAPPLICABLE)
+    }
+    if s.fmt0 is .Some(tag) {
+        if tag != WAVE_FORMAT_PCM.to_u32() { return .Err(MCI_OUT_OF_RANGE) }
+    }
+    let ch_u = s.fmt1 ?? w.format.channels.to_u32()
+    let rate = s.fmt2 ?? w.format.samples_per_sec
+    let bits_u = s.fmt5 ?? w.format.bits_per_sample.to_u32()
+    if ch_u > 0xFFFFu32 || bits_u > 0xFFFFu32 { return .Err(MCI_OUT_OF_RANGE) }
+    let block = (ch_u * bits_u) / 8u32
+    if block > 0xFFFFu32 { return .Err(MCI_OUT_OF_RANGE) }
+    let avg = std.u32.checked_mul(rate, block) catch { _ => return .Err(MCI_OUT_OF_RANGE) }
+    if s.fmt4 is .Some(al) {
+        if al != block { return .Err(MCI_OUT_OF_RANGE) }
+    }
+    if s.fmt3 is .Some(by) {
+        if by != avg { return .Err(MCI_OUT_OF_RANGE) }
+    }
+    let raw = make_zero_vec(18u64)
+    put_le_u16(mut raw, 0u64, WAVE_FORMAT_PCM)
+    put_le_u16(mut raw, 2u64, ch_u.to_u16())
+    put_le_u32(mut raw, 4u64, rate)
+    put_le_u32(mut raw, 8u64, avg)
+    put_le_u16(mut raw, 12u64, block.to_u16())
+    put_le_u16(mut raw, 14u64, bits_u.to_u16())
+    if parse_wave_format_strict(raw.view_of()).is_none() {
+        return .Err(MCI_OUT_OF_RANGE)
+    }
+    .Ok(.Some(WaveFormatEx {
+        format_tag: WAVE_FORMAT_PCM
+        channels: ch_u.to_u16()
+        samples_per_sec: rate
+        avg_bytes_per_sec: avg
+        block_align: block.to_u16()
+        bits_per_sample: bits_u.to_u16()
+        cb_size: 0u16
+    }))
+}
+
+priv fn mci_settings_channel_vol(s: MciSettings, cur: u32) -> u32 {
+    let .Some((ch, en)) = s.audio else { return cur }
+    let mask = if ch == 1u32 { 0x0000_FFFFu32 } else if ch == 2u32 { 0xFFFF_0000u32 } else { 0xFFFF_FFFFu32 }
+    if en { cur | mask } else { cur & (mask ^ std.u32.MAX) }
+}
+
+priv fn mci_wave_status(w: MciWave, item: u32, start: bool, track: Option<u32>) -> Result<MciReply, u32> {
+    if track is .Some(t) {
+        if t != 1u32 { return .Err(MCI_OUT_OF_RANGE) }
+    }
+    let f = w.format
+    let cur_pos = match w.playback {
+        .Some(pb) => pb.position
+        .None => w.position
+    }
+    match item {
+        1u32 => {
+            if w.stream_handle == 0u64 { .Err(MCI_UNSUPPORTED) } else { .Ok(.Number { n: mci_wave_time(w, w.length) }) }
+        }
+        2u32 => {
+            if w.stream_handle == 0u64 { .Err(MCI_UNSUPPORTED) } else { .Ok(.Number { n: if start { 0u32 } else { mci_wave_time(w, cur_pos) } }) }
+        }
+        3u32 | 8u32 => .Ok(.Number { n: 1u32 })
+        4u32 => {
+            match w.playback {
+                .Some(pb) if pb.mode == MCI_MODE_PLAY => .Ok(.Named { n: MCI_MODE_PLAY, text: "playing" })
+                .Some(pb) if pb.mode == MCI_MODE_PAUSE => .Ok(.Named { n: MCI_MODE_PAUSE, text: "paused" })
+                _ => .Ok(.Named { n: MCI_MODE_STOP, text: "stopped" })
+            }
+        }
+        5u32 | 7u32 => .Ok(.Named { n: 1u32, text: "true" })
+        6u32 => {
+            let lbl = if w.time_format == MCI_SAMPLES { "samples" } else if w.time_format == MCI_BYTES { "bytes" } else { "milliseconds" }
+            .Ok(.Named { n: w.time_format, text: lbl })
+        }
+        0x4001u32 => {
+            if f.format_tag == WAVE_FORMAT_PCM { .Ok(.Named { n: 1u32, text: "pcm" }) } else { .Ok(.Number { n: f.format_tag.to_u32() }) }
+        }
+        0x4002u32 => .Ok(.Number { n: f.channels.to_u32() })
+        0x4003u32 => .Ok(.Number { n: f.samples_per_sec })
+        0x4004u32 => .Ok(.Number { n: f.avg_bytes_per_sec })
+        0x4005u32 => .Ok(.Number { n: f.block_align.to_u32() })
+        0x4006u32 => .Ok(.Number { n: f.bits_per_sample.to_u32() })
+        MCI_F_WAVE_OUTPUT => {
+            if w.output == WAVE_MAPPER { .Ok(.Named { n: 0xFFFFu32, text: "mapper" }) } else { .Ok(.Number { n: w.output }) }
+        }
+        _ => .Err(MCI_UNSUPPORTED)
+    }
+}
+
+pub fn mci_capability(item: u32) -> Result<MciReply, u32> needs { WinmmExtHost } {
+    match item {
+        2u32 | 5u32 | 6u32 | 8u32 => .Ok(.Named { n: 1u32, text: "true" })
+        4u32 => .Ok(.Named { n: MCI_WAVE_AUDIO, text: "waveaudio" })
+        1u32 | 3u32 | 7u32 | 9u32 => .Ok(.Named { n: 0u32, text: "false" })
+        0x4001u32 => .Ok(.Number { n: 0u32 })
+        0x4002u32 => .Ok(.Number { n: wave_out_get_num_devs() })
+        _ => .Err(MCI_BAD_COMMAND)
+    }
+}
+
+priv fn mci_output_name(mut state: WinmmExtState, id: u32) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(va) = state_alloc_guest(mut state, 84u64) else { return .Err(MCI_OUT_OF_MEMORY) }
+    let ret = wave_out_get_dev_caps_w(mut state, id.to_u64(), va, 84u32)
+    let raw: Option<Vec<u8>> = if ret == 0u32 { guest_read_bytes(va, 84u64) } else { .None }
+    state_free_guest(mut state, va)
+    if ret != 0u32 { return .Err(MCI_DEVICE_OPEN) }
+    let .Some(b) = raw else { return .Err(MCI_DEVICE_OPEN) }
+    .Ok(.Text { text: decode_utf16le_field(b.view_of(), 8u64, 64u64) })
+}
+
+pub fn mci_run_immediate_wave(mut state: WinmmExtState, mut dev: MciDevice, op: MciOperation) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let res: Result<MciReply, u32> = match std.mem.take(mut dev.wave) {
+        .None => .Err(MCI_INVALID_ID)
+        .Some(w_raw) => {
+            let w = move w_raw
+            let r: Result<MciReply, u32> = match op {
+                .Status { item, start, track } => mci_wave_status(w, item, start, track)
+                .Capability { item } => mci_capability(item)
+                .Set { settings } => {
+                    match mci_settings_validate(settings) {
+                        .Err(e) => .Err(e)
+                        .Ok(()) => match mci_settings_format_for(settings, w) {
+                            .Err(e) => .Err(e)
+                            .Ok(fmt_opt) => {
+                                if fmt_opt is .Some(f) { w.format = f }
+                                w.output = settings.output ?? (if settings.any_output { WAVE_MAPPER } else { w.output })
+                                w.volume = mci_settings_channel_vol(settings, w.volume)
+                                if settings.time_format is .Some(tf) { w.time_format = tf }
+                                .Ok(.Empty)
+                            }
+                        }
+                    }
+                }
+                .Info { item } => {
+                    if item == MCI_F_WAVE_OUTPUT { mci_output_name(mut state, w.output) }
+                    else if item == MCI_F_FILE { if dev.file.is_empty() { .Err(MCI_NONAPPLICABLE) } else { .Ok(.Text { text: dev.file.clone() }) } }
+                    else if item == MCI_F_PRODUCT { .Ok(.Text { text: "Port Factory waveaudio" }) }
+                    else { .Err(MCI_BAD_KEYWORD) }
+                }
+                .Seek { target } => match mci_wave_bytes(w, target) {
+                    .Ok(pos) => { w.position = pos; .Ok(.Empty) }
+                    .Err(e) => .Err(e)
+                }
+                .Stop => .Ok(.Empty)
+                .Pause { .. } => .Err(MCI_NONAPPLICABLE)
+                _ => .Err(MCI_UNSUPPORTED)
+            }
+            dev.wave = .Some(move w)
+            move r
+        }
+    }
+    mci_retire_wave_device(mut state, dev)
+    move res
+}
+
+pub fn mci_run_op(
+    mut state: WinmmExtState,
+    id: u32,
+    op: MciOperation,
+    wait: bool,
+    callback: Option<u64>,
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if id == MCI_ALL { return .Err(MCI_CANNOT_USE_ALL) }
+    let owner = WinmmExtHost.current_thread_id()
+    let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
+    if state.mci_devices[idx].creator != owner { return .Err(MCI_INVALID_NAME) }
+    if state.mci_devices[idx].is_installed {
+        let kind = mci_device_type(state.mci_devices[idx])
+        if op is .Set { settings } {
+            if kind != MCI_WAVE_AUDIO && mci_settings_has_format(settings) {
+                return .Err(MCI_UNSUPPORTED)
+            }
+        }
+        return mci_inst_text_command(mut state, id, op, wait, callback)
+    }
+    let auto_close = state.mci_devices[idx].auto_close
+    if auto_close && callback.is_some() { return .Err(MCI_NOTIFY_AUTO_OPEN) }
+    match op {
+        .Info { item } if item == MCI_F_WAVE_OUTPUT => {
+            let out_dev = match state.mci_devices[idx].wave { .Some(w) => w.output, .None => return .Err(MCI_INVALID_ID) }
+            mci_output_name(mut state, out_dev)
+        }
+        .Set { settings } => {
+            let fmt_opt: Option<WaveFormatEx> = .None
+            let had_pb = false
+            let pb_wh: u64 = 0u64
+            let pb_mode: u32 = MCI_MODE_STOP
+            let cur_out = WAVE_MAPPER
+            let cur_vol = 0xFFFF_FFFFu32
+            if state.mci_devices[idx].wave is .Some(w) {
+                fmt_opt = mci_settings_format_for(settings, w)?
+                cur_out = w.output
+                cur_vol = w.volume
+                if w.playback is .Some(pb) {
+                    had_pb = true
+                    pb_wh = pb.wave_handle
+                    pb_mode = pb.mode
+                }
+            } else {
+                return .Err(MCI_INVALID_ID)
+            }
+            let _ = mci_settings_validate(settings)?
+            let new_out = settings.output ?? (if settings.any_output { WAVE_MAPPER } else { cur_out })
+            let new_vol = mci_settings_channel_vol(settings, cur_vol)
+            if had_pb {
+                if cur_out != new_out {
+                    let _ = mci_pb_stop(mut state, id)?
+                } else if cur_vol != new_vol && pb_mode != MCI_MODE_STOP {
+                    if wave_out_set_volume(mut state, pb_wh, new_vol) != 0u32 { return .Err(MCI_HARDWARE) }
+                }
+            }
+            if mci_find_idx(state, id) is .Some(i2) {
+                if state.mci_devices[i2].creator == owner {
+                    if std.mem.take(mut state.mci_devices[i2].wave) is .Some(w_raw) {
+                        let w = move w_raw
+                        if fmt_opt is .Some(f) { w.format = f }
+                        w.output = new_out
+                        w.volume = new_vol
+                        if settings.time_format is .Some(tf) { w.time_format = tf }
+                        state.mci_devices[i2].wave = .Some(move w)
+                    }
+                    return .Ok(.Empty)
+                }
+            }
+            if !auto_close { .Err(MCI_INVALID_ID) } else { .Ok(.Empty) }
+        }
+        .Cue { direction } => {
+            if direction == MCI_F_WAVE_INPUT { return .Err(MCI_UNSUPPORTED) }
+            let has_pb = match state.mci_devices[idx].wave { .Some(w) => w.playback.is_some(), .None => false }
+            if has_pb || auto_close { return .Err(MCI_NONAPPLICABLE) }
+            mci_pb_start(mut state, id, .None, .None, true, wait, callback)
+        }
+        .Play { from, to } => {
+            let res = mci_pb_start(mut state, id, from, to, false, wait, callback)
+            let is_def = match res { .Ok(.Deferred) => true, _ => false }
+            if auto_close && !is_def {
+                mci_remove_idle_auto(mut state, id)
+            }
+            move res
+        }
+        .Pause { pause } => {
+            let .Some(w_raw) = std.mem.take(mut state.mci_devices[idx].wave) else { return .Err(MCI_INVALID_ID) }
+            let w = move w_raw
+            let .Some(pb) = w.playback else {
+                state.mci_devices[idx].wave = .Some(move w)
+                return .Err(MCI_NONAPPLICABLE)
+            }
+            if pb.mode == MCI_MODE_STOP || pb.cancelled || pb.cued {
+                state.mci_devices[idx].wave = .Some(move w)
+                return .Err(MCI_NONAPPLICABLE)
+            }
+            let target = if pause { MCI_MODE_PAUSE } else { MCI_MODE_PLAY }
+            let wh = pb.wave_handle
+            let changed = pb.mode != target
+            state.mci_devices[idx].wave = .Some(move w)
+            if changed {
+                let rc = if pause { wave_out_pause(mut state, wh) } else { wave_out_restart(mut state, wh) }
+                if rc != 0u32 { return .Err(MCI_HARDWARE) }
+                let new_pos = if pause { mci_pb_output_pos(mut state, pb)? } else { pb.position }
+                if mci_find_idx(state, id) is .Some(i2) {
+                    if std.mem.take(mut state.mci_devices[i2].wave) is .Some(w2_raw) {
+                        let w2 = move w2_raw
+                        if w2.playback is .Some(pb2) {
+                            let u = pb2
+                            u.mode = target
+                            u.position = new_pos
+                            w2.playback = .Some(u)
+                        }
+                        state.mci_devices[i2].wave = .Some(move w2)
+                    }
+                }
+            }
+            .Ok(.Empty)
+        }
+        .Stop => {
+            let _ = mci_pb_stop(mut state, id)?
+            if auto_close { mci_remove_idle_auto(mut state, id) }
+            .Ok(.Empty)
+        }
+        .Seek { target } => {
+            let new_pos = match state.mci_devices[idx].wave {
+                .Some(w) => mci_wave_bytes(w, target)?
+                .None => return .Err(MCI_INVALID_ID)
+            }
+            let _ = mci_pb_stop(mut state, id)?
+            if mci_find_idx(state, id) is .Some(i2) {
+                if std.mem.take(mut state.mci_devices[i2].wave) is .Some(w2_raw) {
+                    let w2 = move w2_raw
+                    w2.position = new_pos
+                    state.mci_devices[i2].wave = .Some(move w2)
+                }
+            }
+            if auto_close { mci_remove_idle_auto(mut state, id) }
+            .Ok(.Empty)
+        }
+        .Capability { item } => mci_capability(item)
+        .Status { item, start, track } => {
+            match state.mci_devices[idx].wave {
+                .Some(w) => mci_wave_status(w, item, start, track)
+                .None => .Err(MCI_INVALID_ID)
+            }
+        }
+        .Info { item } => {
+            if item == MCI_F_FILE {
+                if state.mci_devices[idx].file.is_empty() { .Err(MCI_NONAPPLICABLE) } else { .Ok(.Text { text: state.mci_devices[idx].file.clone() }) }
+            } else if item == MCI_F_PRODUCT {
+                .Ok(.Text { text: "Port Factory waveaudio" })
+            } else {
+                .Err(MCI_BAD_KEYWORD)
+            }
+        }
+        _ => .Err(MCI_UNSUPPORTED)
+    }
+}
+
+pub fn mci_open_named(name: str) -> MciOpen {
+    let o = mci_open_empty()
+    let bang: Option<u64> = .None
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0x21u8 { bang = .Some(i); break }
+    }
+    if bang is .Some(bi) {
+        o.kind = .Some(name[0u64..bi].clone())
+        o.file = .Some(name[(bi + 1u64)..name.len()].clone())
+    } else if mci_standard_type(name).is_some() {
+        o.kind = .Some(name.clone())
+    } else {
+        o.file = .Some(name.clone())
+    }
+    move o
+}
+
+pub fn mci_infer_type(move o: MciOpen, text: bool) -> MciOpen needs { WinmmExtHost } {
+    if o.kind.is_some() || o.element_id.is_some() {
+        return move o
+    }
+    let name = match o.file {
+        .Some(f) if !f.is_empty() => f.clone()
+        _ => return move o
+    }
+    let leaf_start: u64 = 0u64
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 0x2Fu8 || b == 0x5Cu8 || b == 0x3Au8 { leaf_start = i + 1u64 }
+    }
+    let leaf = name[leaf_start..name.len()]
+    if rsplit_byte_once(leaf, 0x2Eu8) is .Some((_, ext_start)) {
+        let ext = leaf[ext_start..leaf.len()].clone()
+        if !ext.is_empty() && !eq_ignore_ascii_case(ext, "wav") {
+            if drv_registry_value(ext, "MCI Extensions") is .Some(val) {
+                if !val.is_empty() { o.kind = .Some(val.clone()) }
+            }
+        }
+    } else if text && leaf_start == 0u64 && drv_configured_driver(name, "MCI").is_some() {
+        o.kind = std.mem.take(mut o.file)
+    }
+    move o
+}
+
+priv fn mci_prepare_wave(mut state: WinmmExtState, o: MciOpen, text: bool, check_dup: bool) -> Result<MciDevice, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if o.element_id.is_some() { return .Err(MCI_BAD_KEYWORD) }
+    let file = match o.file { .Some(f) => f.clone(), .None => "" }
+    if o.kind is .Some(k) {
+        if eq_ignore_ascii_case(k, "all") { return .Err(MCI_CANNOT_USE_ALL) }
+        if !eq_ignore_ascii_case(k, "waveaudio") { return .Err(if text { MCI_INVALID_NAME } else { MCI_NOT_INSTALLED }) }
+    } else if o.file.is_none() {
+        return .Err(MCI_INVALID_NAME)
+    } else {
+        let is_wav = match rsplit_byte_once(file, 0x2Eu8) {
+            .Some((_, es)) => eq_ignore_ascii_case(file[es..file.len()], "wav")
+            .None => false
+        }
+        if !is_wav {
+            let has_dot = rsplit_byte_once(file, 0x2Eu8).is_some()
+            return .Err(if text && !has_dot { MCI_INVALID_NAME } else { MCI_EXTENSION_NOT_FOUND })
+        }
+    }
+    if o.shareable { return .Err(MCI_UNSUPPORTED) }
+    let alias = match o.alias {
+        .Some(a) => a.clone()
+        .None => match o.file { .Some(f) => f.clone(), .None => "WAVEAUDIO" }
+    }
+    if alias.is_empty() { return .Err(MCI_NEW_REQUIRES_ALIAS) }
+    if check_dup && mci_by_name(state, alias) != 0u32 {
+        return .Err(if o.alias.is_some() { MCI_DUPLICATE_ALIAS } else { MCI_DEVICE_OPEN })
+    }
+    let wave = mci_wave_open(mut state, file)?
+    .Ok(MciDevice {
+        id: 0u32
+        creator: WinmmExtHost.current_thread_id()
+        auto_close: false
+        alias: alias.clone()
+        key: ascii_lower(alias)
+        file: move file
+        is_installed: false
+        wave: .Some(move wave)
+        installed: .None
+        driver_data: 0u64
+        yield_state: mci_yield_default(state)
+    })
+}
+
+priv fn mci_open_device(
+    mut state: WinmmExtState,
+    move open_in: MciOpen,
+    text: bool,
+    auto_close: bool,
+    common: u32,
+    callback: Option<u64>,
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let o = mci_infer_type(move open_in, text)
+    if !auto_close {
+        if o.kind is .Some(k) {
+            if !eq_ignore_ascii_case(k, "waveaudio") && !eq_ignore_ascii_case(k, "all") {
+                return mci_inst_open(mut state, o, text, common, callback)
+            }
+        }
+    }
+    let dup_err = if o.alias.is_some() { MCI_DUPLICATE_ALIAS } else { MCI_DEVICE_OPEN }
+    let dev = mci_prepare_wave(mut state, o, text, true)?
+    dev.auto_close = auto_close
+    let stream_h: u64 = match dev.wave {
+        .Some(w) => w.stream_handle
+        .None => 0u64
+    }
+    match mci_publish(mut state, move dev, dup_err) {
+        .Ok(id) => .Ok(.Opened { id })
+        .Err(e) => {
+            if stream_h != 0u64 {
+                let _ = mmio_close(mut state, stream_h, 0u32)
+            }
+            .Err(e)
+        }
+    }
+}
+
+pub fn mci_close_device(
+    mut state: WinmmExtState,
+    id: u32,
+    common: u32,
+    callback: Option<u64>,
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let owner = WinmmExtHost.current_thread_id()
+    if id != MCI_ALL {
+        let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
+        if state.mci_devices[idx].creator != owner { return .Err(MCI_INVALID_NAME) }
+    }
+    let inst_list = mci_inst_collect_closing(mut state, id, owner)?
+    let wave_ids: Vec<u32> = []
+    let i = state.mci_devices.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d = state.mci_devices[i]
+        if d.creator == owner && (d.id == id || id == MCI_ALL) && !d.is_installed {
+            wave_ids.push(d.id)
+        }
+    }
+    let first_err: u32 = 0u32
+    for wid in wave_ids {
+        if mci_pb_stop(mut state, wid) is .Err(e) {
+            if first_err == 0u32 { first_err = e }
+        }
+        if mci_find_idx(state, wid) is .Some(widx) {
+            mci_return_free_id(mut state, wid)
+            if mci_remove_at(mut state, widx) is .Some(dev) {
+                mci_retire_wave_device(mut state, dev)
+            }
+        }
+    }
+    for c in inst_list {
+        if mci_inst_finish_close(mut state, c, common, callback) is .Err(e) {
+            if first_err == 0u32 { first_err = e }
+        }
+    }
+    if first_err != 0u32 { return .Err(first_err) }
+    .Ok(.Closed { ids: move wave_ids })
+}
+
+pub fn mci_reply_notify(mut state: WinmmExtState, reply: MciReply, id: u32, hwnd: u64, system: bool) needs { WinmmExtHost } {
+    match reply {
+        .Opened { id: oid } => {
+            if !mci_is_installed_id(state, oid) {
+                let _ = mci_driver_notify(hwnd, oid, MCI_NOTIFY_SUCCESSFUL)
+            }
+        }
+        .Closed { ids } => {
+            for cid in ids {
+                let _ = mci_driver_notify(hwnd, cid, MCI_NOTIFY_SUCCESSFUL)
+            }
+        }
+        .Deferred => {}
+        _ => {
+            if system {
+                let _ = mci_driver_notify(hwnd, id, MCI_NOTIFY_SUCCESSFUL)
+            } else if !mci_is_installed_id(state, id) {
+                if mci_find_idx(state, id) is .Some(idx) {
+                    let creator = state.mci_devices[idx].creator
+                    if std.mem.take(mut state.mci_devices[idx].wave) is .Some(w_raw) {
+                        let w = move w_raw
+                        let old_cb: Option<u64> = .None
+                        if w.playback is .Some(pb) {
+                            let u = pb
+                            old_cb = u.callback
+                            u.callback = .None
+                            w.playback = .Some(u)
+                        }
+                        state.mci_devices[idx].wave = .Some(move w)
+                        if old_cb is .Some(ocb) {
+                            mci_pb_post(creator, id, ocb, MCI_NOTIFY_SUPERSEDED)
+                        }
+                    }
+                }
+                let _ = mci_driver_notify(hwnd, id, MCI_NOTIFY_SUCCESSFUL)
+            }
+        }
+    }
+}
+
+pub fn mci_sysinfo(state: WinmmExtState, id: u32, kind: u32, flags: u32, number: u32) -> Result<MciReply, u32> needs { WinmmExtHost } {
+    if flags == MCI_F_QUANTITY || flags == MCI_F_NAME {
+        let configured = drv_configured_names("MCI")
+        let names: Vec<str> = []
+        let all_in: Vec<str> = ["waveaudio"]
+        for c in configured { all_in.push(c.clone()) }
+        let seen: Vec<str> = []
+        for raw_name in all_in {
+            if raw_name.trim().is_empty() || eq_ignore_ascii_case(raw_name, "all") { continue }
+            let up = ascii_upper(raw_name)
+            let dup = false
+            for s in seen { if s == up { dup = true; break } }
+            if dup { continue }
+            seen.push(move up)
+            if id != MCI_ALL {
+                let ty: Option<u32> = .None
+                for d in state.mci_devices {
+                    if eq_ignore_ascii_case(mci_install_name(d), raw_name) {
+                        ty = .Some(mci_device_type(d))
+                        break
+                    }
+                }
+                if ty.is_none() {
+                    let end = raw_name.len()
+                    while end > 0u64 && is_ascii_digit(raw_name.byte(end - 1u64)) { end -= 1u64 }
+                    ty = mci_standard_type(raw_name[0u64..end])
+                }
+                if ty != .Some(kind) { continue }
+            }
+            names.push(raw_name.clone())
+        }
+        if flags == MCI_F_QUANTITY { return .Ok(.Number { n: names.len().to_u32() }) }
+        if number == 0u32 || number.to_u64() > names.len() { return .Err(MCI_OUT_OF_RANGE) }
+        return .Ok(.Text { text: names[number.to_u64() - 1u64].clone() })
+    }
+    let open_only = (flags & MCI_F_OPEN_ONLY) != 0u32
+    let base = flags & (MCI_F_OPEN_ONLY ^ std.u32.MAX)
+    if base == MCI_F_QUANTITY && open_only {
+        let cnt: u32 = 0u32
+        for d in state.mci_devices {
+            if id == MCI_ALL || mci_device_type(d) == kind { cnt += 1u32 }
+        }
+        return .Ok(.Number { n: cnt })
+    }
+    if base == MCI_F_NAME {
+        if !open_only || number == 0u32 { return .Err(MCI_OUT_OF_RANGE) }
+        let rem = number - 1u32
+        let i = state.mci_devices.len()
+        while i > 0u64 {
+            i -= 1u64
+            let d = state.mci_devices[i]
+            if id == MCI_ALL || mci_device_type(d) == kind {
+                if rem == 0u32 { return .Ok(.Text { text: d.alias.clone() }) }
+                rem -= 1u32
+            }
+        }
+        return .Err(MCI_OUT_OF_RANGE)
+    }
+    if base == MCI_F_INSTALLNAME {
+        if id == MCI_ALL { return .Err(MCI_CANNOT_USE_ALL) }
+        let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_NAME) }
+        return .Ok(.Text { text: mci_install_name(state.mci_devices[idx]) })
+    }
+    .Err(MCI_BAD_KEYWORD)
+}
+
+// --- Public binary MCI exports ---
+
+pub fn mci_get_device_id_a(state: WinmmExtState, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Ok(name) = mci_enc_read(name_va, false) else { return 0u32 }
+    mci_by_name(state, name)
+}
+
+pub fn mci_get_device_id_w(state: WinmmExtState, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Ok(name) = mci_enc_read(name_va, true) else { return 0u32 }
+    mci_by_name(state, name)
+}
+
+pub fn mci_get_device_id_from_element_id_a(state: WinmmExtState, element: u32, kind_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Ok(name) = mci_enc_read(kind_va, false) else { return 0u32 }
+    mci_inst_by_element(state, element, name)
+}
+
+pub fn mci_get_device_id_from_element_id_w(state: WinmmExtState, element: u32, kind_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Ok(name) = mci_enc_read(kind_va, true) else { return 0u32 }
+    mci_inst_by_element(state, element, name)
+}
+
+pub fn mci_get_creator_task(state: WinmmExtState, id: u32) -> u64 {
+    let .Some(idx) = mci_find_idx(state, id) else { return 0u64 }
+    state.mci_devices[idx].creator.to_u64()
+}
+
+pub fn mci_set_driver_data(mut state: WinmmExtState, id: u32, data: u64) -> u32 {
+    if mci_find_idx(state, id) is .Some(idx) {
+        state.mci_devices[idx].driver_data = data
+        return 1u32
+    }
+    if state.mci_retiring.contains(id) {
+        state.mci_retiring.insert(id, data)
+        return 1u32
+    }
+    0u32
+}
+
+pub fn mci_get_driver_data(state: WinmmExtState, id: u32) -> u64 {
+    if mci_find_idx(state, id) is .Some(idx) {
+        return state.mci_devices[idx].driver_data
+    }
+    state.mci_retiring.lookup(id) ?? 0u64
+}
+
+priv fn mci_send_command_inner(
+    mut state: WinmmExtState,
+    raw_id: u32,
+    msg: u32,
+    flags_in: u64,
+    param: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let id = if (raw_id & 0xFFFFu32) == 0xFFFFu32 { MCI_ALL } else { raw_id }
+    let notify = (flags_in & MCI_F_NOTIFY.to_u64()) != 0u64
+    let wait = (flags_in & MCI_F_WAIT.to_u64()) != 0u64
+    let common = (flags_in & (MCI_F_NOTIFY | MCI_F_WAIT).to_u64()).to_u32()
+    let is_sys_msg = msg == MCI_OPEN || msg == MCI_CLOSE || msg == MCI_SYSINFO || msg == MCI_BREAK || msg == MCI_SOUND
+    let installed = false
+    if !is_sys_msg {
+        if id == MCI_ALL { return .Err(MCI_CANNOT_USE_ALL) }
+        let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
+        installed = state.mci_devices[idx].is_installed
+    }
+    if installed && mci_inst_private_message(msg) {
+        return mci_inst_private(mut state, id, msg, flags_in, param)
+    }
+    let snap_flags = if installed && msg == MCI_SET { common } else { (flags_in & 0xFFFF_FFFFu64).to_u32() }
+    let raw = mci_params_snapshot(id, msg, snap_flags, param)?
+    if installed {
+        return mci_inst_command(mut state, id, msg, flags_in, param, wide, raw.view_of())
+    }
+    if flags_in > 0xFFFF_FFFFu64 { return .Err(MCI_BAD_KEYWORD) }
+    let flags = flags_in.to_u32() & ((MCI_F_NOTIFY | MCI_F_WAIT) ^ std.u32.MAX)
+    let cb: Option<u64> = if notify && param > 0xFFFFu64 { .Some(le_u64(raw.view_of(), 0u64)) } else { .None }
+    let reply: MciReply = if msg == MCI_OPEN {
+        let o = mci_params_open(raw.view_of(), flags, wide)?
+        mci_open_device(mut state, move o, false, false, common, cb)?
+    } else if msg == MCI_BREAK {
+        mci_break_command(mut state, id, flags, raw.view_of())?
+    } else if msg == MCI_SOUND {
+        mci_sound_command(mut state, flags, raw.view_of(), wide, wait)?
+    } else if msg == MCI_CLOSE {
+        if flags != 0u32 { return .Err(MCI_BAD_KEYWORD) }
+        mci_close_device(mut state, id, common, cb)?
+    } else if msg == MCI_SYSINFO {
+        let kind = if id == MCI_ALL || (flags & MCI_F_INSTALLNAME) != 0u32 { 0u32 } else { le_u32(raw.view_of(), 24u64) }
+        let number = if (flags & MCI_F_NAME) != 0u32 { le_u32(raw.view_of(), 20u64) } else { 0u32 }
+        mci_sysinfo(state, id, kind, flags, number)?
+    } else {
+        let op = mci_params_operation(raw.view_of(), msg, flags)?
+        mci_run_op(mut state, id, op, wait, cb)?
+    }
+    match reply {
+        .Opened { id: oid } => {
+            if mci_write_result(param, msg, oid.to_u64()) is .Err(e) {
+                let _ = mci_close_device(mut state, oid, 0u32, .None)
+                return .Err(e)
+            }
+        }
+        .Number { n } => {
+            if msg == MCI_SYSINFO {
+                let dst = le_u64(raw.view_of(), 8u64)
+                let cap = le_u32(raw.view_of(), 16u64)
+                if dst == 0u64 || cap < 4u32 { return .Err(MCI_OVERFLOW) }
+                let b = make_zero_vec(4u64)
+                put_le_u32(mut b, 0u64, n)
+                let _ = mci_write_guest(dst, b.view_of())?
+            } else {
+                let _ = mci_write_result(param, msg, n.to_u64())?
+            }
+        }
+        .Named { n, .. } => {
+            let _ = mci_write_result(param, msg, n.to_u64())?
+        }
+        .Text { text } => {
+            let dst = le_u64(raw.view_of(), 8u64)
+            let cap = le_u32(raw.view_of(), 16u64)
+            if dst == 0u64 && msg == MCI_INFO { return .Err(MCI_NULL_BLOCK) }
+            if cap == 0u32 || dst == 0u64 { return .Err(MCI_OVERFLOW) }
+            let _ = mci_enc_output(dst, cap, text, wide, msg == MCI_SYSINFO)?
+        }
+        _ => {}
+    }
+    if cb is .Some(hwnd) {
+        mci_reply_notify(mut state, reply, id, hwnd, msg == MCI_SYSINFO || msg == MCI_BREAK || msg == MCI_SOUND)
+    }
+    .Ok(())
+}
+
+pub fn mci_send_command_a(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    match mci_send_command_inner(mut state, id, msg, flags, param, false) {
+        .Ok(()) => 0u32
+        .Err(e) => e
+    }
+}
+
+pub fn mci_send_command_w(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    match mci_send_command_inner(mut state, id, msg, flags, param, true) {
+        .Ok(()) => 0u32
+        .Err(e) => e
+    }
+}

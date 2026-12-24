@@ -1,0 +1,1304 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs and winmm/**/*.rs
+// (adapted from Wine 12.0-rc2 dlls/winmm/*, dlls/mciwave/mciwave.c,
+// dlls/midimap/midimap.c, and include/{mmsystem,mmddk}.h).
+// Copyright 1993-1994 Martin Ayotte, 1998 Marcus Meissner,
+// 1998-2002, 2005 Eric Pouech, 1998 Andrew Taylor, 1998 Ove Kåven,
+// 1998 Alexandre Julliard, 1998 Luiz Otavio L. Zorzella,
+// 2000 Francois Jacques, 2002 Francois Gouget, 2004 Robert Reif,
+// 2005 Dmitry Timoshkov, 2006 Jan Zerebecki, 2009-2010 Jörg Höhle,
+// 2011 Andrew Eikum for CodeWeavers, and the Wine project.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Core constants, decoupled `WinmmExtHost` service (default `.Unavailable`,
+/// fail-closed), owned `WinmmExtState` with idempotent `.destroy()` /
+/// `.destroy_with_host()`, guest-memory unaligned read/write helpers, owned
+/// scratch/MMIO guest heap management, string codecs, and `MmCallback`.
+namespace win32_winmm_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// WinMM / MMSYS / Wave / MIDI / Mixer / MMIO / Task / Joy / Driver constants
+// ---------------------------------------------------------------------------
+
+pub const MMSYSERR_NOERROR: u32 = 0u32
+pub const MMSYSERR_ERROR: u32 = 1u32
+pub const MMSYSERR_BADDEVICEID: u32 = 2u32
+pub const MMSYSERR_INVALHANDLE: u32 = 5u32
+pub const MMSYSERR_NODRIVER: u32 = 6u32
+pub const MMSYSERR_NOMEM: u32 = 7u32
+pub const MMSYSERR_NOTSUPPORTED: u32 = 8u32
+pub const MMSYSERR_BADERRNUM: u32 = 9u32
+pub const MMSYSERR_INVALFLAG: u32 = 10u32
+pub const MMSYSERR_INVALPARAM: u32 = 11u32
+pub const MMSYSERR_HANDLEBUSY: u32 = 12u32
+
+pub const WAVERR_BADFORMAT: u32 = 32u32
+pub const WAVERR_STILLPLAYING: u32 = 33u32
+pub const WAVERR_UNPREPARED: u32 = 34u32
+
+pub const MIDIERR_UNPREPARED: u32 = 64u32
+pub const MIDIERR_STILLPLAYING: u32 = 65u32
+pub const MIDIERR_NOTREADY: u32 = 67u32
+pub const MIDIERR_NODEVICE: u32 = 68u32
+
+pub const JOYERR_NOERROR: u32 = 0u32
+pub const JOYERR_PARMS: u32 = 165u32
+pub const JOYERR_NOCANDO: u32 = 166u32
+pub const JOYERR_UNPLUGGED: u32 = 167u32
+
+pub const MIXERR_INVALLINE: u32 = 1024u32
+pub const MIXERR_INVALCONTROL: u32 = 1025u32
+
+pub const TASKERR_NOTASKSUPPORT: u32 = 1u32
+pub const TASKERR_OUTOFMEMORY: u32 = 2u32
+
+pub const WM_USER: u32 = 0x0400u32
+pub const MM_MCINOTIFY: u32 = 0x03B9u32
+pub const MM_MIXM_CONTROL_CHANGE: u32 = 0x03D1u32
+
+pub const WAVE_MAPPER: u32 = 0xFFFF_FFFFu32
+pub const WAVE_FORMAT_QUERY: u32 = 1u32
+pub const CALLBACK_TYPEMASK: u32 = 0x0007_0000u32
+pub const CALLBACK_EVENT: u32 = 0x0005_0000u32
+pub const CALLBACK_FUNCTION: u32 = 0x0003_0000u32
+
+pub const WHDR_DONE: u32 = 1u32
+pub const WHDR_PREPARED: u32 = 2u32
+pub const WHDR_BEGINLOOP: u32 = 4u32
+pub const WHDR_ENDLOOP: u32 = 8u32
+pub const WHDR_INQUEUE: u32 = 16u32
+pub const WAVE_HEADER_SIZE: u64 = 48u64
+
+pub const WOM_OPEN: u32 = 0x03BBu32
+pub const WOM_CLOSE: u32 = 0x03BCu32
+pub const WOM_DONE: u32 = 0x03BDu32
+pub const WIM_OPEN: u32 = 0x03BEu32
+pub const WIM_CLOSE: u32 = 0x03BFu32
+pub const WIM_DATA: u32 = 0x03C0u32
+
+pub const MIXER_OBJECT_MASK: u32 = 0xF000_0000u32
+pub const MIXER_OBJECT_HMIXER: u32 = 0x8000_0000u32
+pub const MIXER_DESTINATION: u32 = 0xFFFF_0000u32
+pub const MIXER_VOLUME: u32 = 0x5003_0001u32
+pub const MIXER_MUTE: u32 = 0x2001_0002u32
+
+pub const MMIO_INSTALLPROC: u32 = 0x0001_0000u32
+pub const MMIO_REMOVEPROC: u32 = 0x0002_0000u32
+pub const MMIO_FINDPROC: u32 = 0x0004_0000u32
+pub const MMIOM_READ: u32 = 0u32
+pub const MMIOM_WRITE: u32 = 1u32
+pub const MMIOM_SEEK: u32 = 2u32
+pub const MMIOM_OPEN: u32 = 3u32
+pub const MMIOM_CLOSE: u32 = 4u32
+pub const MMIOM_WRITEFLUSH: u32 = 5u32
+pub const MMIOM_RENAME: u32 = 6u32
+pub const MMIOM_USER: u32 = 0x8000u32
+
+pub const MMIO_WRITE: u32 = 0x0000_0001u32
+pub const MMIO_READWRITE: u32 = 0x0000_0002u32
+pub const MMIO_FHOPEN: u32 = 0x0000_0010u32
+pub const MMIO_EMPTYBUF: u32 = 0x0000_0010u32
+pub const MMIO_TOUPPER: u32 = 0x0000_0010u32
+pub const MMIO_PARSE: u32 = 0x0000_0100u32
+pub const MMIO_DELETE: u32 = 0x0000_0200u32
+pub const MMIO_DENYWRITE: u32 = 0x0000_0020u32
+pub const MMIO_CREATE: u32 = 0x0000_1000u32
+pub const MMIO_EXIST: u32 = 0x0000_4000u32
+pub const MMIO_ALLOCBUF: u32 = 0x0001_0000u32
+pub const MMIO_GETTEMP: u32 = 0x0002_0000u32
+pub const MMIO_DIRTY: u32 = 0x1000_0000u32
+pub const MMIO_DEFAULTBUFFER: i32 = 8192i32
+
+pub const MMIO_FINDCHUNK: u32 = 0x0010u32
+pub const MMIO_FINDRIFF: u32 = 0x0020u32
+pub const MMIO_FINDLIST: u32 = 0x0040u32
+
+pub const FOURCC_RIFF: u32 = 0x4646_4952u32
+pub const FOURCC_LIST: u32 = 0x5453_494Cu32
+pub const FOURCC_MEM: u32 = 0x204D_454Du32
+pub const FOURCC_DOS: u32 = 0x2053_4F44u32
+pub const FOURCC_WAVE: u32 = 0x4556_4157u32
+pub const FOURCC_FMT: u32 = 0x2074_6D66u32
+pub const FOURCC_DATA: u32 = 0x6174_6164u32
+
+pub const MMIOERR_FILENOTFOUND: u32 = 257u32
+pub const MMIOERR_OUTOFMEMORY: u32 = 258u32
+pub const MMIOERR_CANNOTOPEN: u32 = 259u32
+pub const MMIOERR_CANNOTREAD: u32 = 261u32
+pub const MMIOERR_CANNOTWRITE: u32 = 262u32
+pub const MMIOERR_CANNOTSEEK: u32 = 263u32
+pub const MMIOERR_CHUNKNOTFOUND: u32 = 265u32
+pub const MMIOERR_UNBUFFERED: u32 = 266u32
+
+pub const MMIO_SEEK_SET: i32 = 0i32
+pub const MMIO_SEEK_CUR: i32 = 1i32
+pub const MMIO_SEEK_END: i32 = 2i32
+pub const MMIOINFO_SIZE: u64 = 100u64
+pub const MMCKINFO_SIZE: u64 = 20u64
+
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+pub const DEVINTERFACE_AUDIO_RENDER_STR: str = "{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+pub const DEVINTERFACE_AUDIO_CAPTURE_STR: str = "{2eef81be-33fa-4800-9670-1cd474972c3f}"
+
+pub const MAX_JOYSTICKS: u64 = 16u64
+pub const MAX_CAPTURE_JOYSTICKS: u64 = 2u64
+
+// Handle namespace bases (avoiding `*_TAG: u64` top-byte naming convention).
+priv const HDRVR_INITIAL: u64 = 0x0000_4452_5652_0001u64
+priv const MM_HANDLE_INITIAL: u32 = 0x4D58_0000u32
+priv const MMIO_HANDLE_INITIAL: u64 = 0x0000_0000_004D_4D10u64
+
+// Threshold above which owned MMIO buffers are backed by dedicated `vm_alloc` mappings.
+priv const MMIO_VM_THRESHOLD: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// Host service transfer types
+// ---------------------------------------------------------------------------
+
+/// Metadata describing an audio render or capture endpoint returned by `WinmmExtHost`.
+@derive(Eq, Show)
+pub struct AudioEndpointInfo {
+    pub id: str
+    pub name: str
+    pub is_capture: bool
+    pub sample_rate: u32
+    pub io_frames: u32
+    pub is_null: bool
+}
+
+/// Information returned when opening a host stereo `f32` audio output stream.
+@derive(Copy, Eq, Show)
+pub struct AudioOutOpenInfo {
+    pub stream_id: u64
+    pub io_frames: u32
+    pub is_null: bool
+}
+
+/// Sample packet returned by `WinmmExtHost.audio_in_read`.
+@derive(Eq, Show)
+pub struct AudioCapturePacket {
+    pub frames: u32
+    pub silent: bool
+    pub data: Vec<u8>
+}
+
+/// Dequeued Win32 thread message returned by `WinmmExtHost.get_message_next`.
+@derive(Copy, Eq, Show)
+pub struct HostMsg {
+    /// `GetMessageA` return value (`> 0` message, `0` `WM_QUIT`, `< 0` error).
+    pub result: i32
+    pub hwnd: u64
+    pub message: u32
+    pub wparam: u64
+    pub lparam: i64
+}
+
+/// Live XInput controller snapshot (for `joy*` APIs).
+@derive(Eq, Show)
+pub struct JoyXInputSlot {
+    pub name: str
+    pub buttons: u16
+    pub left_trigger: u8
+    pub right_trigger: u8
+    pub thumb_lx: i16
+    pub thumb_ly: i16
+    pub thumb_rx: i16
+    pub thumb_ry: i16
+}
+
+/// Single parsed HID axis/hat value snapshot (for `joy*` APIs).
+@derive(Copy, Eq, Show)
+pub struct JoyHidAxisValue {
+    pub usage_page: u16
+    pub usage: u16
+    pub has_value: bool
+    pub raw: i64
+    pub logical_min: i32
+    pub logical_max: i32
+    pub physical_min: i32
+    pub physical_max: i32
+}
+
+/// Live HID game controller snapshot (usage page 0x01, usage 0x04/0x05/0x08).
+@derive(Eq, Show)
+pub struct JoyHidSnapshot {
+    pub inst: u32
+    pub vendor_id: u16
+    pub product_id: u16
+    pub gc_supported: bool
+    pub product: str
+    pub num_buttons: u32
+    pub buttons_mask: u32
+    pub axes: Vec<JoyHidAxisValue>
+}
+
+/// Combined live joystick snapshot returned by `WinmmExtHost.joy_snapshot`.
+@derive(Eq, Show)
+pub struct JoyHostSnapshot {
+    pub xinput_0: Option<JoyXInputSlot>
+    pub xinput_1: Option<JoyXInputSlot>
+    pub xinput_2: Option<JoyXInputSlot>
+    pub xinput_3: Option<JoyXInputSlot>
+    pub xinput_phys_count: u32
+    pub hid: Vec<JoyHidSnapshot>
+}
+
+pub fn JoyHostSnapshot.empty() -> JoyHostSnapshot {
+    JoyHostSnapshot {
+        xinput_0: .None
+        xinput_1: .None
+        xinput_2: .None
+        xinput_3: .None
+        xinput_phys_count: 0u32
+        hid: []
+    }
+}
+
+/// Decoupled host integration service for `win32_winmm_ext`.
+/// Default layer `WinmmExtHost.Unavailable` fails closed on every OS/audio/
+/// callback/loader/VFS/window/joystick operation without faking success.
+pub service WinmmExtHost default WinmmExtHost.Unavailable {
+    // Audio endpoints & streams (CoreAudio / win32_audio)
+    fn audio_enumerate(input: bool) -> Result<Vec<AudioEndpointInfo>, u32>
+    fn audio_out_open(endpoint_id: str, sample_rate: u32, channels: u16, capacity_frames: u32) -> Result<AudioOutOpenInfo, u32>
+    fn audio_out_start(stream_id: u64) -> bool
+    fn audio_out_stop(stream_id: u64)
+    fn audio_out_close(stream_id: u64)
+    fn audio_out_ring_len(stream_id: u64) -> u32
+    fn audio_out_ring_free(stream_id: u64) -> u32
+    fn audio_out_ring_push(stream_id: u64, interleaved_f32: [f32]) -> u32
+    fn audio_out_ring_clear(stream_id: u64)
+    fn audio_out_ring_truncate(stream_id: u64, keep_frames: u32)
+    fn audio_out_is_invalid(stream_id: u64) -> bool
+    fn audio_in_open(endpoint_id: str, fmt: WaveFormatInfo) -> Result<u64, u32>
+    fn audio_in_start(stream_id: u64) -> bool
+    fn audio_in_stop(stream_id: u64) -> bool
+    fn audio_in_reset(stream_id: u64) -> bool
+    fn audio_in_close(stream_id: u64)
+    fn audio_in_read(stream_id: u64) -> Result<Option<AudioCapturePacket>, u32>
+
+    // Filesystem / MMIO / SearchPath
+    fn file_open_mmio(path: str, flags: u32) -> Result<u32, u32>
+    fn file_is_disk_handle(handle: u64) -> bool
+    fn file_read(handle: u64, dst_va: u64, count: u32) -> Option<u32>
+    fn file_write(handle: u64, src_va: u64, count: u32) -> Option<u32>
+    fn file_seek(handle: u64, offset: i64, origin: u32) -> Option<i64>
+    fn file_size(handle: u64) -> Option<u64>
+    fn file_close(handle: u64) -> bool
+    fn file_exists(path: str) -> bool
+    fn file_delete(path: str) -> Result<(), u32>
+    fn file_rename(old_path: str, new_path: str) -> bool
+    fn search_path(name: str, ext: str) -> Option<str>
+
+    // Guest execution & memory safety
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64
+    fn has_guest_loader() -> bool
+    fn is_guest_mem_accessible(addr: u64, len: u64, writable: bool) -> bool
+    fn register_native_va(va: u64)
+
+    // Modules, resources, registry, INI profiles
+    fn load_library(name: str) -> u64
+    fn get_proc_address_code(module: u64, name: str) -> u64
+    fn free_library(module: u64)
+    fn module_file_name(module: u64) -> Option<str>
+    fn load_resource_bytes(module: u64, res_type: str, res_type_id: u32, name_or_id: u64, wide: bool, max_bytes: u64) -> Option<Vec<u8>>
+    fn load_string(module: u64, id: u32) -> Option<str>
+    fn reg_get_string(root: u64, subkey: str, value_name: str) -> Option<str>
+    fn reg_get_dword(root: u64, subkey: str, value_name: str) -> Option<u32>
+    fn reg_enum_value_names(root: u64, subkey: str, max_name_len: u32, require_nonempty_str: bool) -> Vec<str>
+    fn get_profile_string(section: str, key: str, file: str) -> Option<str>
+    fn get_profile_keys(section: str, file: str) -> Vec<str>
+
+    // Threads, events, window messages, timers, input
+    fn current_thread_id() -> u32
+    fn spawn_mm_task(callback_va: u64, client: u64, want_event: bool) -> Option<u64>
+    fn yield_thread()
+    fn sleep_ms(ms: u32)
+    fn now_ms() -> u64
+    fn set_event(handle: u64) -> bool
+    fn retain_event(handle: u64) -> Option<u64>
+    fn signal_retained_event(token: u64) -> bool
+    fn release_retained_event(token: u64)
+    fn is_window(hwnd: u64) -> bool
+    fn post_message(hwnd: u64, msg: u32, wparam: u64, lparam: i64, wide: bool) -> bool
+    fn post_thread_message(tid: u32, msg: u32, wparam: u64, lparam: i64, wide: bool) -> bool
+    fn ensure_current_message_queue()
+    fn get_message_next() -> Option<HostMsg>
+    fn dispatch_message(hwnd: u64, msg: u32, wparam: u64, lparam: i64)
+    fn post_quit_message(code: i32)
+    fn pump_sent_messages()
+    fn get_active_window() -> u64
+    fn is_key_pressed_remove(vk: u32, hwnd: u64) -> bool
+
+    // Joystick backends
+    fn joy_ensure_started()
+    fn joy_snapshot() -> JoyHostSnapshot
+    fn joy_notify_capture_changed(has_active: bool)
+}
+
+/// Fail-closed default `WinmmExtHost` layer when no runtime host is wired.
+pub layer WinmmExtHost.Unavailable: WinmmExtHost {
+    fn audio_enumerate(_input: bool) -> Result<Vec<AudioEndpointInfo>, u32> { .Ok([]) }
+    fn audio_out_open(_endpoint_id: str, _sample_rate: u32, _channels: u16, _capacity_frames: u32) -> Result<AudioOutOpenInfo, u32> {
+        .Err(MMSYSERR_NODRIVER)
+    }
+    fn audio_out_start(_stream_id: u64) -> bool { false }
+    fn audio_out_stop(_stream_id: u64) {}
+    fn audio_out_close(_stream_id: u64) {}
+    fn audio_out_ring_len(_stream_id: u64) -> u32 { 0u32 }
+    fn audio_out_ring_free(_stream_id: u64) -> u32 { 0u32 }
+    fn audio_out_ring_push(_stream_id: u64, _interleaved_f32: [f32]) -> u32 { 0u32 }
+    fn audio_out_ring_clear(_stream_id: u64) {}
+    fn audio_out_ring_truncate(_stream_id: u64, _keep_frames: u32) {}
+    fn audio_out_is_invalid(_stream_id: u64) -> bool { true }
+    fn audio_in_open(_endpoint_id: str, _fmt: WaveFormatInfo) -> Result<u64, u32> {
+        .Err(MMSYSERR_NODRIVER)
+    }
+    fn audio_in_start(_stream_id: u64) -> bool { false }
+    fn audio_in_stop(_stream_id: u64) -> bool { false }
+    fn audio_in_reset(_stream_id: u64) -> bool { false }
+    fn audio_in_close(_stream_id: u64) {}
+    fn audio_in_read(_stream_id: u64) -> Result<Option<AudioCapturePacket>, u32> {
+        .Err(MMSYSERR_NODRIVER)
+    }
+
+    fn file_open_mmio(_path: str, _flags: u32) -> Result<u32, u32> { .Err(MMIOERR_CANNOTOPEN) }
+    fn file_is_disk_handle(_handle: u64) -> bool { false }
+    fn file_read(_handle: u64, _dst_va: u64, _count: u32) -> Option<u32> { .None }
+    fn file_write(_handle: u64, _src_va: u64, _count: u32) -> Option<u32> { .None }
+    fn file_seek(_handle: u64, _offset: i64, _origin: u32) -> Option<i64> { .None }
+    fn file_size(_handle: u64) -> Option<u64> { .None }
+    fn file_close(_handle: u64) -> bool { false }
+    fn file_exists(_path: str) -> bool { false }
+    fn file_delete(_path: str) -> Result<(), u32> { .Err(MMIOERR_FILENOTFOUND) }
+    fn file_rename(_old_path: str, _new_path: str) -> bool { false }
+    fn search_path(_name: str, _ext: str) -> Option<str> { .None }
+
+    fn call_guest(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 { 0u64 }
+    fn has_guest_loader() -> bool { false }
+    fn is_guest_mem_accessible(addr: u64, len: u64, _writable: bool) -> bool {
+        is_valid_guest_range(addr, len)
+    }
+    fn register_native_va(_va: u64) {}
+
+    fn load_library(_name: str) -> u64 { 0u64 }
+    fn get_proc_address_code(_module: u64, _name: str) -> u64 { 0u64 }
+    fn free_library(_module: u64) {}
+    fn module_file_name(_module: u64) -> Option<str> { .None }
+    fn load_resource_bytes(_module: u64, _res_type: str, _res_type_id: u32, _name_or_id: u64, _wide: bool, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn load_string(_module: u64, _id: u32) -> Option<str> { .None }
+    fn reg_get_string(_root: u64, _subkey: str, _value_name: str) -> Option<str> { .None }
+    fn reg_get_dword(_root: u64, _subkey: str, _value_name: str) -> Option<u32> { .None }
+    fn reg_enum_value_names(_root: u64, _subkey: str, _max_name_len: u32, _require_nonempty_str: bool) -> Vec<str> { [] }
+    fn get_profile_string(_section: str, _key: str, _file: str) -> Option<str> { .None }
+    fn get_profile_keys(_section: str, _file: str) -> Vec<str> { [] }
+
+    fn current_thread_id() -> u32 { 1u32 }
+    fn spawn_mm_task(_callback_va: u64, _client: u64, _want_event: bool) -> Option<u64> { .None }
+    fn yield_thread() {}
+    fn sleep_ms(_ms: u32) {}
+    fn now_ms() -> u64 { 0u64 }
+    fn set_event(_handle: u64) -> bool { false }
+    fn retain_event(_handle: u64) -> Option<u64> { .None }
+    fn signal_retained_event(_token: u64) -> bool { false }
+    fn release_retained_event(_token: u64) {}
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn post_message(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64, _wide: bool) -> bool { false }
+    fn post_thread_message(_tid: u32, _msg: u32, _wparam: u64, _lparam: i64, _wide: bool) -> bool { false }
+    fn ensure_current_message_queue() {}
+    fn get_message_next() -> Option<HostMsg> { .None }
+    fn dispatch_message(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) {}
+    fn post_quit_message(_code: i32) {}
+    fn pump_sent_messages() {}
+    fn get_active_window() -> u64 { 0u64 }
+    fn is_key_pressed_remove(_vk: u32, _hwnd: u64) -> bool { false }
+
+    fn joy_ensure_started() {}
+    fn joy_snapshot() -> JoyHostSnapshot { JoyHostSnapshot.empty() }
+    fn joy_notify_capture_changed(_has_active: bool) {}
+}
+
+// ---------------------------------------------------------------------------
+// Owned package state
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free runtime state for `win32_winmm_ext`.
+/// Claims zero `port_guest_mem` TLS or process-global slots.
+/// Dispose with `.destroy()` or `.destroy_with_host()` (both idempotent).
+pub struct WinmmExtState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv vm_allocs: Map<u64, u64>
+    priv next_hdrvr: u64
+    priv next_mm_handle: u32
+    priv mm_handle_exhausted: bool
+    priv next_mmio_handle: u64
+    priv next_proc_id: u64
+    priv next_mci_table_gen: u64
+    priv drivers: Map<u64, DriverSlot>
+    priv mmio_procs: Vec<MmioProcedure>
+    priv mmio_streams: Map<u64, MmioBacking>
+    priv wave_ports: Map<u64, WavePort>
+    priv wave_mixers: Map<str, WaveMixer>
+    priv mixer_handles: Map<u64, MixerHandle>
+    priv ll_initialized: bool
+    priv ll_aux: LowLevelGroup
+    priv ll_mixer: LowLevelGroup
+    priv ll_midi_in: LowLevelGroup
+    priv ll_midi_out: LowLevelGroup
+    priv ll_midi_map: MidiMap
+    priv ll_drivers: Map<u64, LowLevelDriverRef>
+    priv ll_ports: Map<u64, LowLevelPort>
+    priv play_sound: Option<PlaySoundActive>
+    priv mci_devices: Vec<MciDevice>
+    priv mci_free_ids: Vec<u32>
+    priv mci_retiring: Map<u32, u64>
+    priv mci_tables: Vec<Option<MciResourceTable>>
+    priv joy_started: bool
+    priv joy_slots: Vec<Option<JoyBinding>>
+    priv joy_thresholds: Vec<u32>
+    priv joy_captures: Vec<Option<JoyCaptureSlot>>
+    priv joy_next_gen: u64
+}
+
+/// Create a fresh `WinmmExtState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Performs no OS allocations until a scratch/MMIO guest buffer is needed.
+pub fn WinmmExtState.new() -> WinmmExtState {
+    WinmmExtState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Create a fresh `WinmmExtState` bound to an explicit `(dispatch_base, dispatch_stride)`.
+pub fn WinmmExtState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> WinmmExtState {
+    let tables: Vec<Option<MciResourceTable>> = Vec.with_capacity(19u64)
+    for _ in 0u64..19u64 {
+        tables.push(.None)
+    }
+    let jslots: Vec<Option<JoyBinding>> = Vec.with_capacity(MAX_JOYSTICKS)
+    let jthresh: Vec<u32> = Vec.with_capacity(MAX_JOYSTICKS)
+    for _ in 0u64..MAX_JOYSTICKS {
+        jslots.push(.None)
+        jthresh.push(0u32)
+    }
+    let jcaps: Vec<Option<JoyCaptureSlot>> = Vec.with_capacity(MAX_CAPTURE_JOYSTICKS)
+    for _ in 0u64..MAX_CAPTURE_JOYSTICKS {
+        jcaps.push(.None)
+    }
+    WinmmExtState {
+        dispatch_base
+        dispatch_stride
+        destroyed: false
+        heap: .None
+        vm_allocs: Map.new()
+        next_hdrvr: HDRVR_INITIAL
+        next_mm_handle: MM_HANDLE_INITIAL
+        mm_handle_exhausted: false
+        next_mmio_handle: MMIO_HANDLE_INITIAL
+        next_proc_id: 1u64
+        next_mci_table_gen: 1u64
+        drivers: Map.new()
+        mmio_procs: []
+        mmio_streams: Map.new()
+        wave_ports: Map.new()
+        wave_mixers: Map.new()
+        mixer_handles: Map.new()
+        ll_initialized: false
+        ll_aux: LowLevelGroup.empty()
+        ll_mixer: LowLevelGroup.empty()
+        ll_midi_in: LowLevelGroup.empty()
+        ll_midi_out: LowLevelGroup.empty()
+        ll_midi_map: .First
+        ll_drivers: Map.new()
+        ll_ports: Map.new()
+        play_sound: .None
+        mci_devices: []
+        mci_free_ids: []
+        mci_retiring: Map.new()
+        mci_tables: move tables
+        joy_started: false
+        joy_slots: move jslots
+        joy_thresholds: move jthresh
+        joy_captures: move jcaps
+        joy_next_gen: 1u64
+    }
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn WinmmExtState.is_destroyed(state: WinmmExtState) -> bool {
+    state.destroyed
+}
+
+/// Release all owned host resources (audio streams, retained events, MMIO files,
+/// driver libraries) and all owned guest-memory mappings. Idempotent.
+pub fn WinmmExtState.destroy_with_host(
+    mut state: WinmmExtState,
+) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+
+    // 1. Stop active PlaySound stream.
+    if std.mem.take(mut state.play_sound) is .Some(ps) {
+        WinmmExtHost.audio_out_stop(ps.stream_id)
+        WinmmExtHost.audio_out_close(ps.stream_id)
+    }
+
+    // 2. Clear MCI devices (MMIO streams and wave ports are released below).
+    state.mci_devices.clear()
+    state.mci_free_ids.clear()
+    state.mci_retiring.clear()
+    for slot in mut state.mci_tables {
+        slot = .None
+    }
+
+    // 3. Close active wave ports and release retained callback events.
+    let wave_keys: Vec<u64> = []
+    for k in state.wave_ports.keys_view() {
+        wave_keys.push(k)
+    }
+    for k in wave_keys {
+        if state.wave_ports.remove(k) is .Some(port) {
+            if port.is_input {
+                if port.stream_id != 0u64 {
+                    let _ = WinmmExtHost.audio_in_stop(port.stream_id)
+                    WinmmExtHost.audio_in_close(port.stream_id)
+                }
+            } else {
+                if port.stream_id != 0u64 {
+                    WinmmExtHost.audio_out_stop(port.stream_id)
+                    WinmmExtHost.audio_out_close(port.stream_id)
+                }
+            }
+            mm_callback_release(port.callback)
+        }
+    }
+    state.wave_mixers.clear()
+
+    // 4. Close mixer handles and release retained callback events.
+    let mix_keys: Vec<u64> = []
+    for k in state.mixer_handles.keys_view() {
+        mix_keys.push(k)
+    }
+    for k in mix_keys {
+        if state.mixer_handles.remove(k) is .Some(mh) {
+            mm_callback_release(mh.callback)
+        }
+    }
+
+    // 5. Release low-level ports and catalog.
+    let ll_keys: Vec<u64> = []
+    for k in state.ll_ports.keys_view() {
+        ll_keys.push(k)
+    }
+    for k in ll_keys {
+        if state.ll_ports.remove(k) is .Some(p) {
+            mm_callback_release(p.callback)
+        }
+    }
+    state.ll_aux = LowLevelGroup.empty()
+    state.ll_mixer = LowLevelGroup.empty()
+    state.ll_midi_in = LowLevelGroup.empty()
+    state.ll_midi_out = LowLevelGroup.empty()
+    state.ll_drivers.clear()
+    state.ll_initialized = false
+
+    // 6. Close open MMIO file handles (owned buffers are freed below via vm_allocs/heap).
+    let mmio_keys: Vec<u64> = []
+    for k in state.mmio_streams.keys_view() {
+        mmio_keys.push(k)
+    }
+    for k in mmio_keys {
+        if state.mmio_streams.remove(k) is .Some(st) {
+            if st.file is .Some(fh) {
+                if (st.flags & MMIO_FHOPEN) == 0u32 {
+                    let _ = WinmmExtHost.file_close(fh)
+                }
+            }
+        }
+    }
+    state.mmio_procs.clear()
+
+    // 7. Release installable driver library references.
+    let drv_keys: Vec<u64> = []
+    for k in state.drivers.keys_view() {
+        drv_keys.push(k)
+    }
+    for k in drv_keys {
+        if state.drivers.remove(k) is .Some(slot) {
+            if slot.lib_base != 0u64 {
+                WinmmExtHost.free_library(slot.lib_base)
+            }
+        }
+    }
+
+    // 8. Clear joystick state.
+    for slot in mut state.joy_slots {
+        slot = .None
+    }
+    for cap in mut state.joy_captures {
+        cap = .None
+    }
+
+    // 9. Unmap dedicated MMIO buffers and destroy owned GuestHeap.
+    let vm_keys: Vec<u64> = []
+    for k in state.vm_allocs.keys_view() {
+        vm_keys.push(k)
+    }
+    for addr in vm_keys {
+        if state.vm_allocs.remove(addr) is .Some(len) {
+            let _ = try port_guest_mem.vm_free(addr, len)
+        }
+    }
+    if std.mem.take(mut state.heap) is .Some(h_raw) {
+        let h = move h_raw
+        let _ = try h.destroy()
+    }
+}
+
+/// Release owned guest-memory mappings under `WinmmExtHost.Unavailable`. Idempotent.
+pub fn WinmmExtState.destroy(
+    mut state: WinmmExtState,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { WinmmExtHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Advance all periodic multimedia tasks (waveOut/waveIn ports, async
+/// PlaySound playback, active MCI waveaudio playback, and joySetCapture
+/// polling) at monotonic timestamp `now_ms`.
+pub fn WinmmExtState.pump(
+    mut state: WinmmExtState,
+    now_ms: u64,
+) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if state.destroyed {
+        return
+    }
+    pump_wave_ports(mut state)
+    pump_play_sound(mut state, now_ms)
+    pump_mci_playbacks(mut state)
+    pump_joy_captures(mut state, now_ms)
+}
+
+/// Return the active thunk VA for `thunk_id` using `state`'s dispatch base/stride.
+priv fn state_thunk_va(state: WinmmExtState, thunk_id: u32) -> u64 {
+    thunk_va_at(state.dispatch_base, state.dispatch_stride, thunk_id) ?? 0u64
+}
+
+/// Allocate a shared 32-bit non-recycling handle for wave/MIDI/mixer objects.
+priv fn alloc_mm_handle(mut state: WinmmExtState) -> Option<u64> {
+    if state.mm_handle_exhausted {
+        return .None
+    }
+    let h = state.next_mm_handle
+    let next = std.u32.checked_add(h, 4u32) catch {
+        std.Overflow { .. } => {
+            state.mm_handle_exhausted = true
+            return .Some(h.to_u64())
+        }
+    }
+    state.next_mm_handle = next
+    .Some(h.to_u64())
+}
+
+/// Allocate a unique non-zero `HMMIO` handle.
+priv fn alloc_mmio_handle(mut state: WinmmExtState) -> u64 {
+    let h = state.next_mmio_handle
+    state.next_mmio_handle = h + 4u64
+    h
+}
+
+/// Allocate a unique non-zero `HDRVR` handle.
+priv fn alloc_hdrvr(mut state: WinmmExtState) -> Option<u64> {
+    let h = state.next_hdrvr
+    let next = std.u64.checked_add(h, 4u64) catch {
+        std.Overflow { .. } => return .None
+    }
+    state.next_hdrvr = next
+    .Some(h)
+}
+
+// ---------------------------------------------------------------------------
+// Owned guest scratch / buffer allocator
+// ---------------------------------------------------------------------------
+
+priv fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    if align == 0u64 {
+        return .Some(val)
+    }
+    let mask = align - 1u64
+    let sum = std.u64.checked_add(val, mask) catch {
+        std.Overflow { .. } => return .None
+    }
+    .Some(sum & (mask ^ std.u64.MAX))
+}
+
+/// Allocate `len` bytes of guest-accessible RW memory (zero-initialized).
+/// Small blocks come from the lazily-created `GuestHeap`; blocks `>= 64 KiB`
+/// come from `port_guest_mem.vm_alloc` (tracked in `state.vm_allocs`).
+priv fn state_alloc_guest(
+    mut state: WinmmExtState,
+    len: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || len == 0u64 {
+        return .None
+    }
+    if len >= MMIO_VM_THRESHOLD {
+        let ps_raw = port_guest_mem.page_size()
+        let ps = if ps_raw == 0u64 { 4096u64 } else { ps_raw }
+        let .Some(aligned) = align_up_u64(len, ps) else { return .None }
+        let .Ok(addr) = try port_guest_mem.vm_alloc(0u64, aligned, port_guest_mem.PROT_RW, false) else {
+            return .None
+        }
+        state.vm_allocs.insert(addr, aligned)
+        return .Some(addr)
+    }
+    let heap = match std.mem.take(mut state.heap) {
+        .Some(h) => move h
+        .None => {
+            let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+                return .None
+            }
+            move h
+        }
+    }
+    let res = try heap.alloc(0x0000_0008u32, len)
+    state.heap = .Some(move heap)
+    match res {
+        .Ok(addr) => .Some(addr)
+        .Err(_) => .None
+    }
+}
+
+/// Free a block previously returned by `state_alloc_guest`.
+priv fn state_free_guest(
+    mut state: WinmmExtState,
+    addr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 {
+        return
+    }
+    if state.vm_allocs.remove(addr) is .Some(len) {
+        let _ = try port_guest_mem.vm_free(addr, len)
+        return
+    }
+    if std.mem.take(mut state.heap) is .Some(heap_raw) {
+        let heap = move heap_raw
+        let _ = try heap.free(addr)
+        state.heap = .Some(move heap)
+    }
+}
+
+/// Allocate and write a UTF-16LE NUL-terminated string into guest scratch memory.
+priv fn state_alloc_wide_z(
+    mut state: WinmmExtState,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(text)
+    let .Some(va) = state_alloc_guest(mut state, bytes.len()) else { return .None }
+    if !guest_write_bytes(va, bytes.view_of()) {
+        state_free_guest(mut state, va)
+        return .None
+    }
+    .Some(va)
+}
+
+/// Allocate and write a UTF-8/ANSI NUL-terminated string into guest scratch memory.
+/// Returns `.None` if `text` contains an embedded NUL byte.
+priv fn state_alloc_cstr_z(
+    mut state: WinmmExtState,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 {
+            return .None
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(0u8)
+    let .Some(va) = state_alloc_guest(mut state, buf.len()) else { return .None }
+    if !guest_write_bytes(va, buf.view_of()) {
+        state_free_guest(mut state, va)
+        return .None
+    }
+    .Some(va)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_guest_range(addr: u64, size: u64) -> bool {
+    if addr == 0u64 {
+        return false
+    }
+    if size == 0u64 {
+        return true
+    }
+    let end = try std.u64.checked_add(addr, size - 1u64)
+    end.is_ok()
+}
+
+priv fn mm_writable(addr: u64, len: u64) -> bool needs { WinmmExtHost } {
+    addr != 0u64 && is_valid_guest_range(addr, len) && WinmmExtHost.is_guest_mem_accessible(addr, len, true)
+}
+
+priv fn mm_accessible(addr: u64, len: u64, writable: bool) -> bool needs { WinmmExtHost } {
+    addr != 0u64 && is_valid_guest_range(addr, len) && WinmmExtHost.is_guest_mem_accessible(addr, len, writable)
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 {
+        return true
+    }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+priv fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if len == 0u64 {
+        return .Some(move out)
+    }
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    let slice = out.items.slice_mut(0u64, len)
+    let ok = (try port_guest_mem.read_into(addr, mut slice)).is_ok()
+    if !ok {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn guest_safe_read(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_accessible(addr, len, false) {
+        return .None
+    }
+    guest_read_bytes(addr, len)
+}
+
+priv fn guest_move_bytes(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return true
+    }
+    (try port_guest_mem.move_bytes(dst, src, len)).is_ok()
+}
+
+priv fn guest_fill(dst: u64, byte: u8, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return true
+    }
+    (try port_guest_mem.fill(dst, byte, len)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian slice helpers & string utilities
+// ---------------------------------------------------------------------------
+
+priv fn make_zero_vec(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        v.push(0u8)
+    }
+    move v
+}
+
+priv fn le_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8)
+}
+
+priv fn le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8)
+        | (b[off + 2u64].to_u32() << 16)
+        | (b[off + 3u64].to_u32() << 24)
+}
+
+priv fn le_u64(b: [u8], off: u64) -> u64 {
+    le_u32(b, off).to_u64() | (le_u32(b, off + 4u64).to_u64() << 32)
+}
+
+priv fn put_le_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn put_le_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn put_le_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    put_le_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_le_u32(mut b, off + 4u64, (v >> 32).to_u32())
+}
+
+priv fn copy_slice_into(mut dst: Vec<u8>, dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    for i in 0u64..len {
+        dst[dst_off + i] = src[src_off + i]
+    }
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 0x41u8 && c <= 0x5Au8 { c + 32u8 } else { c }
+}
+
+priv fn ascii_upper_byte(c: u8) -> u8 {
+    if c >= 0x61u8 && c <= 0x7Au8 { c - 32u8 } else { c }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 0x20u8 || c == 0x09u8 || c == 0x0Au8 || c == 0x0Du8 || c == 0x0Bu8 || c == 0x0Cu8
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 0x30u8 && c <= 0x39u8
+}
+
+/// Read a NUL-terminated UTF-8/ANSI or UTF-16LE string from guest memory,
+/// bounded by `max_units` (code units, excluding NUL).
+/// Returns `.Ok(text)`, or `.Err(1u32)` on overflow/unterminated, `.Err(2u32)` on fault/null.
+priv fn read_terminated_text_checked(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if addr <= 0xFFFFu64 {
+        return .Err(2u32)
+    }
+    if wide {
+        let bytes = std.bytes.Bytes.new()
+        for i in 0u64..max_units {
+            let p = std.u64.checked_add(addr, i * 2u64) catch {
+                std.Overflow { .. } => return .Err(2u32)
+            }
+            if !mm_accessible(p, 2u64, false) {
+                return .Err(2u32)
+            }
+            let .Some(u) = guest_rd_u16(p) else { return .Err(2u32) }
+            if u == 0u16 {
+                let s = win32_rt_base.utf16le_to_utf8_lossy(bytes.view_of()) catch {
+                    _ => return .Err(2u32)
+                }
+                return .Ok(move s)
+            }
+            bytes.push_u16_le(u)
+        }
+        .Err(1u32)
+    } else {
+        let bytes = std.bytes.Bytes.new()
+        for i in 0u64..max_units {
+            let p = std.u64.checked_add(addr, i) catch {
+                std.Overflow { .. } => return .Err(2u32)
+            }
+            if !mm_accessible(p, 1u64, false) {
+                return .Err(2u32)
+            }
+            let .Some(b) = guest_rd_u8(p) else { return .Err(2u32) }
+            if b == 0u8 {
+                let s = std.text.from_utf8_slice(bytes.view_of()) catch {
+                    _ => {
+                        let lossy = win32_rt_base.read_cstr_u8_lossy(addr, i + 1u64) catch {
+                            _ => return .Err(2u32)
+                        }
+                        return .Ok(move lossy)
+                    }
+                }
+                return .Ok(move s)
+            }
+            bytes.push_byte(b)
+        }
+        .Err(1u32)
+    }
+}
+
+priv fn read_guest_text_opt(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if addr == 0u64 {
+        return .None
+    }
+    match read_terminated_text_checked(addr, wide, max_units) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+/// Write a NUL-terminated fixed-width product/line name into `dst[off..off+byte_len]`,
+/// zero-filling the remainder and avoiding split UTF-8 characters or UTF-16 surrogates.
+priv fn mm_put_name(mut dst: Vec<u8>, off: u64, byte_len: u64, name: str, wide: bool) {
+    for i in 0u64..byte_len {
+        dst[off + i] = 0u8
+    }
+    if wide {
+        let slots = byte_len / 2u64
+        if slots <= 1u64 {
+            return
+        }
+        let raw = win32_rt_base.utf8_to_utf16_units(name)
+        let max_u = slots - 1u64
+        let count = if raw.len() < max_u { raw.len() } else { max_u }
+        if count > 0u64 {
+            let last = raw[count - 1u64]
+            if last >= 0xD800u16 && last <= 0xDBFFu16 {
+                count = count - 1u64
+            }
+        }
+        for i in 0u64..count {
+            put_le_u16(mut dst, off + i * 2u64, raw[i])
+        }
+    } else {
+        if byte_len <= 1u64 {
+            return
+        }
+        let max_b = byte_len - 1u64
+        let end = if name.len() <= max_b { name.len() } else { name.floor_char_boundary(max_b) }
+        for i in 0u64..end {
+            dst[off + i] = name.byte(i)
+        }
+    }
+}
+
+/// Decode a NUL-terminated UTF-16LE fixed field `src[off..off+byte_len]` into `str`.
+priv fn decode_utf16le_field(src: [u8], off: u64, byte_len: u64) -> str {
+    let units = byte_len / 2u64
+    let end_u: u64 = 0u64
+    while end_u < units {
+        if le_u16(src, off + end_u * 2u64) == 0u16 {
+            break
+        }
+        end_u += 1u64
+    }
+    let slice = std.bytes.Bytes.with_capacity(end_u * 2u64)
+    for i in 0u64..(end_u * 2u64) {
+        slice.push_byte(src[off + i])
+    }
+    match try win32_rt_base.utf16le_to_utf8_lossy(slice.view_of()) {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+}
+
+/// Populate the common `(wMid=0xFF, wPid=0xFF, vDriverVersion=0x0001_0001, szPname)`
+/// prefix of `WAVEOUTCAPS`/`WAVEINCAPS`/`MIXERCAPS`/`MIXERLINE.Target`.
+/// Returns the byte offset immediately after `szPname` (`72` wide, `40` ANSI).
+priv fn mm_caps_prefix(mut dst: Vec<u8>, off: u64, name: str, wide: bool) -> u64 {
+    let name_len = if wide { 64u64 } else { 32u64 }
+    put_le_u16(mut dst, off + 0u64, 0x00FFu16)
+    put_le_u16(mut dst, off + 2u64, 0x00FFu16)
+    put_le_u32(mut dst, off + 4u64, 0x0001_0001u32)
+    mm_put_name(mut dst, off + 8u64, name_len, name, wide)
+    off + 8u64 + name_len
+}
+
+priv fn mm_copy_caps(
+    dst: u64,
+    size: u32,
+    src: [u8],
+    src_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let sz = size.to_u64()
+    let n = if src_len < sz { src_len } else { sz }
+    if !mm_writable(dst, n) {
+        return MMSYSERR_INVALPARAM
+    }
+    if n == 0u64 {
+        return MMSYSERR_NOERROR
+    }
+    let tmp = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        tmp.push_byte(src[i])
+    }
+    if !guest_write_bytes(dst, tmp.view_of()) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn is_wave_mapper(id: u64) -> bool {
+    id == std.u64.MAX || id == 0xFFFF_FFFFu64 || id == 0xFFFFu64
+}
+
+priv fn mm_preferred(
+    id: Option<u32>,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(p1, 4u64) || !mm_writable(p2, 4u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let out_id = id ?? 0xFFFF_FFFFu32
+    let _ = guest_wr_u32(p1, out_id)
+    let _ = guest_wr_u32(p2, 0u32)
+    MMSYSERR_NOERROR
+}
+
+priv fn popcount_u32(v: u32) -> u32 {
+    let x = v
+    let c: u32 = 0u32
+    while x != 0u32 {
+        x = x & (x - 1u32)
+        c += 1u32
+    }
+    c
+}
+
+priv fn now_ms_resolved() -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let host_ms = WinmmExtHost.now_ms()
+    if host_ms != 0u64 {
+        return host_ms
+    }
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0u64 {
+        return 0u64
+    }
+    let ticks = port_guest_mem.cntvct_ordered()
+    let secs = ticks / freq
+    let rem = ticks % freq
+    let wide = std.u64.mul_wide(rem, 1000u64)
+    let (rem_ms, _): (u64, u64) = std.u64.div_rem_wide(wide, freq) catch {
+        std.DivByZero { .. } => (0u64, 0u64)
+        std.Overflow { .. } => (0u64, 0u64)
+    }
+    secs * 1000u64 + rem_ms
+}
+
+// ---------------------------------------------------------------------------
+// Validated multimedia callback (`MmCallback`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct MmCallback {
+    pub kind: u32
+    pub callback: u64
+    pub instance: u64
+    pub event_token: u64
+}
+
+priv fn mm_callback_none() -> MmCallback {
+    MmCallback { kind: 0u32, callback: 0u64, instance: 0u64, event_token: 0u64 }
+}
+
+priv fn mm_callback_new(
+    kind: u32,
+    callback: u64,
+    instance: u64,
+    mixer: bool,
+) -> Result<MmCallback, u32> needs { WinmmExtHost } {
+    match kind {
+        0u32 | 2u32 | 5u32 => {}
+        1u32 => {
+            if callback != 0u64 && !WinmmExtHost.is_window(callback) {
+                return .Err(MMSYSERR_INVALPARAM)
+            }
+        }
+        3u32 => {
+            if mixer {
+                return .Err(MMSYSERR_INVALFLAG)
+            }
+        }
+        _ => return .Err(MMSYSERR_INVALFLAG)
+    }
+    let token: u64 = 0u64
+    if kind == 5u32 && callback != 0u64 {
+        let .Some(t) = WinmmExtHost.retain_event(callback) else {
+            return .Err(MMSYSERR_INVALPARAM)
+        }
+        token = t
+    }
+    .Ok(MmCallback { kind, callback, instance, event_token: token })
+}
+
+priv fn mm_callback_release(cb: MmCallback) needs { WinmmExtHost } {
+    if cb.event_token != 0u64 {
+        WinmmExtHost.release_retained_event(cb.event_token)
+    }
+}
+
+priv fn mm_callback_notify(
+    cb: MmCallback,
+    device: u64,
+    msg: u32,
+    param: u64,
+) needs { WinmmExtHost } {
+    if cb.event_token != 0u64 {
+        let _ = WinmmExtHost.signal_retained_event(cb.event_token)
+    } else if cb.kind != 0u32 && cb.callback != 0u64 {
+        let _ = driver_callback(cb.callback, cb.kind, device, msg, cb.instance, param, 0u64)
+    }
+}

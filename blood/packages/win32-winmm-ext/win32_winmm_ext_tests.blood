@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs and winmm/**/*.rs tests
+// (adapted from Wine 12.0-rc2 dlls/winmm/tests/{wave,midi,mixer,mmio,mci,
+// driver,capture,joystick}.c). Copyright 1993-1994 Martin Ayotte,
+// 1998-2002 Eric Pouech, 2002 Francois Gouget, 2004 Robert Reif,
+// 2005 Dmitry Timoshkov, 2009-2010 Jörg Höhle, 2011 Andrew Eikum for
+// CodeWeavers, and the Wine project. See LICENSE-LGPL-2.1.
+
+/// Comprehensive unit and mock-host tests for `win32_winmm_ext`:
+/// registration/dispatch contract (159 exports, zero overlap with
+/// `win32_winmm`, fixed ordinals `#3` & `#4`, 4 internal callback thunks),
+/// errors/callbacks/tasks, MMIO memory/chunk/IOProc/disk I/O, installable
+/// drivers, waveOut/waveIn & PCM/float format helpers, mixer, low-level
+/// AUX/MIDI/midiStream, PlaySound, MCI waveaudio/command resources, joystick
+/// API & capture polling, and idempotent `WinmmExtState.destroy()`.
+namespace win32_winmm_ext
+
+// ---------------------------------------------------------------------------
+// Guest-memory test helpers (unaligned-safe)
+// ---------------------------------------------------------------------------
+
+priv fn t_alloc(bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps_raw = port_guest_mem.page_size()
+    let ps = if ps_raw == 0u64 { 4096u64 } else { ps_raw }
+    let len = ((bytes + ps - 1u64) / ps) * ps
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+}
+
+priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(va, 1024u64)?
+}
+
+priv fn t_rd_wstr(va: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = guest_read_bytes(va, max_bytes) else { return "" }
+    decode_utf16le_field(raw.view_of(), 0u64, max_bytes)
+}
+
+priv fn t_wr_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, data, data.len())
+    }
+}
+
+priv fn t_build_pcm_wav(sample_rate: u32, channels: u16, bits: u16, frames: u32) -> Vec<u8> {
+    let align = (channels.to_u32() * (bits.to_u32() / 8u32))
+    let avg = sample_rate * align
+    let data_len = frames * align
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_len.to_u64())
+    b.push_u32_le(FOURCC_RIFF)
+    b.push_u32_le(36u32 + data_len)
+    b.push_u32_le(FOURCC_WAVE)
+    b.push_u32_le(FOURCC_FMT)
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(avg)
+    b.push_u16_le(align.to_u16())
+    b.push_u16_le(bits)
+    b.push_u32_le(FOURCC_DATA)
+    b.push_u32_le(data_len)
+    for i in 0u64..data_len.to_u64() {
+        b.push_byte(((i * 17u64) & 0x7Fu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try port_guest_mem.vm_free(va, len)).is_err() {}
+}
+
+priv fn t_assert_close_f32(got: f32, want: f32, tol: f32) {
+    let d = if got > want { got - want } else { want - got }
+    assert d <= tol
+}
+
+// ---------------------------------------------------------------------------
+// Shared mutable mock `WinmmExtHost` state & layer
+// ---------------------------------------------------------------------------
+
+priv const MOCK_DRV_GOOD_BASE: u64 = 0x1000_0000u64
+priv const MOCK_DRV_GOOD_PROC: u64 = 0x1000_1000u64
+priv const MOCK_DRV_FAIL_BASE: u64 = 0x2000_0000u64
+priv const MOCK_DRV_FAIL_PROC: u64 = 0x2000_1000u64
+priv const MOCK_LL_BASE: u64 = 0x3000_0000u64
+priv const MOCK_LL_DRV_PROC: u64 = 0x3000_1000u64
+priv const MOCK_LL_AUX_PROC: u64 = 0x3000_2000u64
+priv const MOCK_LL_MOD_PROC: u64 = 0x3000_3000u64
+priv const MOCK_LL_MID_PROC: u64 = 0x3000_4000u64
+priv const MOCK_MMIO_PROC: u64 = 0x4000_1000u64
+priv const MOCK_WAVE_CB: u64 = 0x5000_1000u64
+priv const MOCK_MCI_YIELD_CB: u64 = 0x5000_2000u64
+
+@derive(Copy, Eq, Show)
+priv struct MockGuestCall {
+    fn_va: u64
+    a0: u64
+    a1: u64
+    a2: u64
+    a3: u64
+    a4: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct MockPostMsg {
+    is_thread: bool
+    target: u64
+    msg: u32
+    wparam: u64
+    lparam: i64
+}
+
+priv struct MockFile {
+    name: str
+    data: Vec<u8>
+    deleted: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct MockOpenFile {
+    handle: u32
+    file_idx: u64
+    pos: u64
+    closed: bool
+}
+
+priv struct MockHostData {
+    // Audio
+    has_audio: bool
+    next_stream_id: u64
+    out_ring_frames: u32
+    out_ring_cap: u32
+    out_pushed_frames: u64
+    out_started: u32
+    out_stopped: u32
+    out_closed: u32
+    out_auto_drain: bool
+    in_started: u32
+    in_stopped: u32
+    in_closed: u32
+    in_packets: Vec<AudioCapturePacket>
+    // Files
+    files: Vec<MockFile>
+    open_files: Vec<MockOpenFile>
+    next_fh: u32
+    // Drivers / callbacks / registry / resources
+    has_loader: bool
+    calls: Vec<MockGuestCall>
+    freed_libs: Vec<u64>
+    reg_str: Map<str, str>
+    reg_enum_drivers32: Vec<str>
+    ini_str: Map<str, str>
+    res_rcdata: Option<Vec<u8>>
+    res_wave: Option<Vec<u8>>
+    ll_aux_vol: u32
+    ll_midi_out_vol: u32
+    // Threads / events / windows / messages / timers
+    tid: u32
+    now_ms: u64
+    yield_count: u32
+    events_set: Vec<u64>
+    retained_events: u32
+    released_events: u32
+    signaled_events: u32
+    posts: Vec<MockPostMsg>
+    msg_queue: Vec<HostMsg>
+    msg_head: u64
+    quit_code: Option<i32>
+    // Joystick
+    joy_snap: JoyHostSnapshot
+    joy_cap_notifs: u32
+}
+
+priv fn mock_data_new() -> MockHostData {
+    MockHostData {
+        has_audio: true
+        next_stream_id: 1u64
+        out_ring_frames: 0u32
+        out_ring_cap: 8192u32
+        out_pushed_frames: 0u64
+        out_started: 0u32
+        out_stopped: 0u32
+        out_closed: 0u32
+        out_auto_drain: false
+        in_started: 0u32
+        in_stopped: 0u32
+        in_closed: 0u32
+        in_packets: []
+        files: []
+        open_files: []
+        next_fh: 100u32
+        has_loader: true
+        calls: []
+        freed_libs: []
+        reg_str: Map.new()
+        reg_enum_drivers32: []
+        ini_str: Map.new()
+        res_rcdata: .None
+        res_wave: .None
+        ll_aux_vol: 0x8000_8000u32
+        ll_midi_out_vol: 0xFFFF_FFFFu32
+        tid: 42u32
+        now_ms: 1000u64
+        yield_count: 0u32
+        events_set: []
+        retained_events: 0u32
+        released_events: 0u32
+        signaled_events: 0u32
+        posts: []
+        msg_queue: []
+        msg_head: 0u64
+        quit_code: .None
+        joy_snap: JoyHostSnapshot.empty()
+        joy_cap_notifs: 0u32
+    }
+}
+
+priv fn mock_find_file(files: [MockFile], name: str) -> Option<u64> {
+    for i in 0u64..files.len() {
+        if !files[i].deleted && eq_ignore_ascii_case(files[i].name, name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mock_find_open(opens: [MockOpenFile], handle: u64) -> Option<u64> {
+    for i in 0u64..opens.len() {
+        if !opens[i].closed && opens[i].handle.to_u64() == handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mock_clone_joy_snap(s: JoyHostSnapshot) -> JoyHostSnapshot {
+    let x0: Option<JoyXInputSlot> = match s.xinput_0 {
+        .Some(v) => .Some(JoyXInputSlot { name: v.name.clone(), buttons: v.buttons, left_trigger: v.left_trigger, right_trigger: v.right_trigger, thumb_lx: v.thumb_lx, thumb_ly: v.thumb_ly, thumb_rx: v.thumb_rx, thumb_ry: v.thumb_ry })
+        .None => .None
+    }
+    let hid: Vec<JoyHidSnapshot> = []
+    for h in s.hid {
+        let axes: Vec<JoyHidAxisValue> = []
+        for a in h.axes {
+            axes.push(a)
+        }
+        hid.push(JoyHidSnapshot {
+            inst: h.inst
+            vendor_id: h.vendor_id
+            product_id: h.product_id
+            gc_supported: h.gc_supported
+            product: h.product.clone()
+            num_buttons: h.num_buttons
+            buttons_mask: h.buttons_mask
+            axes: move axes
+        })
+    }
+    JoyHostSnapshot {
+        xinput_0: move x0
+        xinput_1: .None
+        xinput_2: .None
+        xinput_3: .None
+        xinput_phys_count: s.xinput_phys_count
+        hid: move hid
+    }
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockHostData>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer MockWinmmHost(
+    move m: std.sync.Shared<std.sync.Mutex<MockHostData>>,
+): WinmmExtHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move m)
+
+    fn audio_enumerate(input: bool) -> Result<Vec<AudioEndpointInfo>, u32> {
+        let enabled = std.sync.Shared.with_mutex(m) { d => d.has_audio }
+        if !enabled {
+            return .Ok([])
+        }
+        if input {
+            .Ok([AudioEndpointInfo {
+                id: "mock-cap-0"
+                name: "Mock Mic"
+                is_capture: true
+                sample_rate: 48000u32
+                io_frames: 480u32
+                is_null: false
+            }])
+        } else {
+            .Ok([AudioEndpointInfo {
+                id: "mock-ren-0"
+                name: "Mock Speakers"
+                is_capture: false
+                sample_rate: 48000u32
+                io_frames: 480u32
+                is_null: false
+            }])
+        }
+    }
+
+    fn audio_out_open(_ep: str, _rate: u32, _ch: u16, cap: u32) -> Result<AudioOutOpenInfo, u32> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            if !d.has_audio {
+                return .Err(MMSYSERR_NODRIVER)
+            }
+            let sid = d.next_stream_id
+            d.next_stream_id += 1u64
+            d.out_ring_frames = 0u32
+            d.out_ring_cap = cap
+            .Ok(AudioOutOpenInfo { stream_id: sid, io_frames: 480u32, is_null: false })
+        }
+    }
+
+    fn audio_out_start(_sid: u64) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.out_started += 1u32
+            true
+        }
+    }
+
+    fn audio_out_stop(_sid: u64) {
+        std.sync.Shared.with_mutex(m) { mut d => d.out_stopped += 1u32 }
+    }
+
+    fn audio_out_close(_sid: u64) {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.out_closed += 1u32
+            d.out_ring_frames = 0u32
+        }
+    }
+
+    fn audio_out_ring_len(_sid: u64) -> u32 {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            if d.out_auto_drain && d.out_ring_frames > 0u32 {
+                let step = if d.out_ring_frames > 512u32 { 512u32 } else { d.out_ring_frames }
+                d.out_ring_frames -= step
+            }
+            d.out_ring_frames
+        }
+    }
+
+    fn audio_out_ring_free(_sid: u64) -> u32 {
+        std.sync.Shared.with_mutex(m) { d =>
+            if d.out_ring_cap > d.out_ring_frames { d.out_ring_cap - d.out_ring_frames } else { 0u32 }
+        }
+    }
+
+    fn audio_out_ring_push(_sid: u64, samples: [f32]) -> u32 {
+        let frames = (samples.len() / 2u64).to_u32()
+        std.sync.Shared.with_mutex(m) { mut d =>
+            let avail = if d.out_ring_cap > d.out_ring_frames { d.out_ring_cap - d.out_ring_frames } else { 0u32 }
+            let take = if frames < avail { frames } else { avail }
+            d.out_ring_frames += take
+            d.out_pushed_frames += take.to_u64()
+            take
+        }
+    }
+
+    fn audio_out_ring_clear(_sid: u64) {
+        std.sync.Shared.with_mutex(m) { mut d => d.out_ring_frames = 0u32 }
+    }
+
+    fn audio_out_ring_truncate(_sid: u64, keep: u32) {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            if keep < d.out_ring_frames { d.out_ring_frames = keep }
+        }
+    }
+
+    fn audio_out_is_invalid(_sid: u64) -> bool { false }
+
+    fn audio_in_open(_ep: str, _fmt: WaveFormatInfo) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            if !d.has_audio { return .Err(MMSYSERR_NODRIVER) }
+            let sid = d.next_stream_id
+            d.next_stream_id += 1u64
+            .Ok(sid)
+        }
+    }
+
+    fn audio_in_start(_sid: u64) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.in_started += 1u32
+            true
+        }
+    }
+
+    fn audio_in_stop(_sid: u64) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.in_stopped += 1u32
+            true
+        }
+    }
+
+    fn audio_in_reset(_sid: u64) -> bool { true }
+
+    fn audio_in_close(_sid: u64) {
+        std.sync.Shared.with_mutex(m) { mut d => d.in_closed += 1u32 }
+    }
+
+    fn audio_in_read(_sid: u64) -> Result<Option<AudioCapturePacket>, u32> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            if d.in_packets.is_empty() {
+                return .Ok(.None)
+            }
+            let .Ok(pkt) = try d.in_packets.pop() else { return .Ok(.None) }
+            .Ok(.Some(move pkt))
+        }
+    }
+
+    fn file_open_mmio(name: str, flags: u32) -> Result<u32, u32> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            let create = (flags & MMIO_CREATE) != 0u32
+            let idx: u64 = match mock_find_file(d.files.view_of(), name) {
+                .Some(i) => {
+                    if create {
+                        d.files[i].data.clear()
+                    }
+                    i
+                }
+                .None => {
+                    if !create {
+                        return .Err(MMIOERR_FILENOTFOUND)
+                    }
+                    let ni = d.files.len()
+                    d.files.push(MockFile { name: name.clone(), data: [], deleted: false })
+                    ni
+                }
+            }
+            let fh = d.next_fh
+            d.next_fh += 1u32
+            d.open_files.push(MockOpenFile { handle: fh, file_idx: idx, pos: 0u64, closed: false })
+            .Ok(fh)
+        }
+    }
+
+    fn file_is_disk_handle(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(m) { d => mock_find_open(d.open_files.view_of(), handle).is_some() }
+    }
+
+    fn file_read(handle: u64, dst_va: u64, count: u32) -> Option<u32> {
+        let .Some(chunk) = std.sync.Shared.with_mutex(m) { mut d =>
+            let .Some(oi) = mock_find_open(d.open_files.view_of(), handle) else { return Option.None }
+            let fi = d.open_files[oi].file_idx
+            let pos = d.open_files[oi].pos
+            let flen = d.files[fi].data.len()
+            let rem = if flen > pos { flen - pos } else { 0u64 }
+            let take = if count.to_u64() < rem { count.to_u64() } else { rem }
+            let out = std.bytes.Bytes.with_capacity(take)
+            for i in 0u64..take {
+                out.push_byte(d.files[fi].data[pos + i])
+            }
+            d.open_files[oi].pos = pos + take
+            Option.Some(std.bytes.Bytes.into_vec(move out))
+        } else { return .None }
+        if chunk.len() > 0u64 {
+            port_guest_mem.GuestMemSys.write_from(dst_va, chunk.view_of(), chunk.len())
+        }
+        .Some(chunk.len().to_u32())
+    }
+
+    fn file_write(handle: u64, src_va: u64, count: u32) -> Option<u32> {
+        let .Some(src) = guest_read_bytes(src_va, count.to_u64()) else { return .None }
+        std.sync.Shared.with_mutex(m) { mut d =>
+            let .Some(oi) = mock_find_open(d.open_files.view_of(), handle) else { return .None }
+            let fi = d.open_files[oi].file_idx
+            let pos = d.open_files[oi].pos
+            while d.files[fi].data.len() < pos + src.len() {
+                d.files[fi].data.push(0u8)
+            }
+            for i in 0u64..src.len() {
+                d.files[fi].data[pos + i] = src[i]
+            }
+            d.open_files[oi].pos = pos + src.len()
+            .Some(count)
+        }
+    }
+
+    fn file_seek(handle: u64, offset: i64, origin: u32) -> Option<i64> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            let .Some(oi) = mock_find_open(d.open_files.view_of(), handle) else { return .None }
+            let fi = d.open_files[oi].file_idx
+            let base: i64 = match origin {
+                0u32 => 0i64
+                1u32 => d.open_files[oi].pos.cast_signed()
+                2u32 => d.files[fi].data.len().cast_signed()
+                _ => return .None
+            }
+            let next = base + offset
+            if next < 0i64 { return .None }
+            d.open_files[oi].pos = next.cast_unsigned()
+            .Some(next)
+        }
+    }
+
+    fn file_size(handle: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(m) { d =>
+            let .Some(oi) = mock_find_open(d.open_files.view_of(), handle) else { return .None }
+            .Some(d.files[d.open_files[oi].file_idx].data.len())
+        }
+    }
+
+    fn file_close(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            let .Some(oi) = mock_find_open(d.open_files.view_of(), handle) else { return false }
+            d.open_files[oi].closed = true
+            true
+        }
+    }
+
+    fn file_exists(name: str) -> bool {
+        std.sync.Shared.with_mutex(m) { d => mock_find_file(d.files.view_of(), name).is_some() }
+    }
+
+    fn file_delete(name: str) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            let .Some(i) = mock_find_file(d.files.view_of(), name) else { return .Err(MMIOERR_FILENOTFOUND) }
+            d.files[i].deleted = true
+            .Ok(())
+        }
+    }
+
+    fn file_rename(old_name: str, new_name: str) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            let .Some(i) = mock_find_file(d.files.view_of(), old_name) else { return false }
+            d.files[i].name = new_name.clone()
+            true
+        }
+    }
+
+    fn search_path(_name: str, _ext: str) -> Option<str> { .None }
+
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.calls.push(MockGuestCall { fn_va, a0, a1, a2, a3, a4 })
+        }
+        if fn_va == MOCK_DRV_GOOD_PROC {
+            let msg = (a2 & 0xFFFF_FFFFu64).to_u32()
+            if msg == DRV_LOAD || msg == DRV_ENABLE || msg == DRV_DISABLE || msg == DRV_FREE {
+                return 1u64
+            }
+            if msg == DRV_OPEN {
+                return if a4 == 0u64 { 0x111u64 } else { 0x222u64 }
+            }
+            if msg == DRV_CLOSE {
+                return 1u64
+            }
+            if msg == 0x0800u32 {
+                return a0 + 7u64
+            }
+            return 0u64
+        }
+        if fn_va == MOCK_DRV_FAIL_PROC {
+            return 0u64
+        }
+        if fn_va == MOCK_MMIO_PROC {
+            let msg = (a1 & 0xFFFF_FFFFu64).to_u32()
+            if msg == MMIOM_OPEN { return 0u64 }
+            if msg == MMIOM_CLOSE { return 0u64 }
+            if msg == MMIOM_USER + 1u32 { return (a2 + a3) }
+            if msg == MMIOM_RENAME { return 0u64 }
+            if msg == MMIOM_SEEK { return a2 }
+            return 0u64
+        }
+        if fn_va == MOCK_LL_DRV_PROC {
+            let msg = (a2 & 0xFFFF_FFFFu64).to_u32()
+            if msg == DRV_LOAD || msg == DRV_ENABLE || msg == DRV_OPEN || msg == DRV_CLOSE || msg == DRV_DISABLE || msg == DRV_FREE {
+                return 1u64
+            }
+            return 0u64
+        }
+        if fn_va == MOCK_LL_AUX_PROC {
+            let msg = (a1 & 0xFFFF_FFFFu64).to_u32()
+            if msg == 100u32 || msg == 104u32 { return 0u64 }
+            if msg == 3u32 { return 1u64 }
+            if msg == 4u32 && a3 != 0u64 {
+                let buf = make_zero_vec(84u64)
+                let _ = mm_caps_prefix(mut buf, 0u64, "Mock Aux", true)
+                let _ = guest_write_bytes(a3, buf.view_of())
+                return 0u64
+            }
+            if msg == 5u32 && a3 != 0u64 {
+                let v = std.sync.Shared.with_mutex(m) { d => d.ll_aux_vol }
+                let _ = guest_wr_u32(a3, v)
+                return 0u64
+            }
+            if msg == 6u32 {
+                std.sync.Shared.with_mutex(m) { mut d => d.ll_aux_vol = (a3 & 0xFFFF_FFFFu64).to_u32() }
+                return 0u64
+            }
+            if msg == 0x4001u32 { return 99u64 }
+            return 0u64
+        }
+        if fn_va == MOCK_LL_MOD_PROC {
+            let msg = (a1 & 0xFFFF_FFFFu64).to_u32()
+            if msg == 100u32 || msg == 104u32 { return 0u64 }
+            if msg == 1u32 { return 1u64 }
+            if msg == 2u32 && a3 != 0u64 {
+                let buf = make_zero_vec(84u64)
+                let off = mm_caps_prefix(mut buf, 0u64, "Mock Synth", true)
+                // dwSupport at offset off + 8: MIDICAPS_STREAM (8) | MIDICAPS_VOLUME (1)
+                put_le_u32(mut buf, off + 8u64, 9u32)
+                let _ = guest_write_bytes(a3, buf.view_of())
+                return 0u64
+            }
+            if msg == 3u32 && a2 != 0u64 {
+                let _ = guest_wr_u64(a2, 0xCAFEu64)
+                return 0u64
+            }
+            if msg == 5u32 && a3 != 0u64 {
+                let fl = guest_rd_u32(a3 + 24u64) ?? 0u32
+                let _ = guest_wr_u32(a3 + 24u64, fl | 2u32)
+                return 0u64
+            }
+            if msg == 6u32 && a3 != 0u64 {
+                let fl = guest_rd_u32(a3 + 24u64) ?? 0u32
+                let _ = guest_wr_u32(a3 + 24u64, fl & (2u32 ^ std.u32.MAX))
+                return 0u64
+            }
+            if msg == 10u32 && a3 != 0u64 {
+                let v = std.sync.Shared.with_mutex(m) { d => d.ll_midi_out_vol }
+                let _ = guest_wr_u32(a3, v)
+                return 0u64
+            }
+            if msg == 11u32 {
+                std.sync.Shared.with_mutex(m) { mut d => d.ll_midi_out_vol = (a3 & 0xFFFF_FFFFu64).to_u32() }
+                return 0u64
+            }
+            if msg == 17u32 && a3 != 0u64 {
+                let _ = guest_wr_u32(a3 + 4u64, 1234u32)
+                return 0u64
+            }
+            return 0u64
+        }
+        if fn_va == MOCK_LL_MID_PROC {
+            let msg = (a1 & 0xFFFF_FFFFu64).to_u32()
+            if msg == 100u32 || msg == 104u32 { return 0u64 }
+            if msg == 53u32 { return 1u64 }
+            if msg == 55u32 && a2 != 0u64 {
+                let _ = guest_wr_u64(a2, 0xBEEFu64)
+                return 0u64
+            }
+            return 0u64
+        }
+        if fn_va == MOCK_MCI_YIELD_CB {
+            return (a1 + 5u64)
+        }
+        0u64
+    }
+
+    fn has_guest_loader() -> bool {
+        std.sync.Shared.with_mutex(m) { d => d.has_loader }
+    }
+
+    fn is_guest_mem_accessible(addr: u64, len: u64, _writable: bool) -> bool {
+        is_valid_guest_range(addr, len)
+    }
+
+    fn register_native_va(_va: u64) {}
+
+    fn load_library(name: str) -> u64 {
+        let lo = ascii_lower(name)
+        if lo == "gooddrv.dll" { return MOCK_DRV_GOOD_BASE }
+        if lo == "faildrv.dll" { return MOCK_DRV_FAIL_BASE }
+        if lo == "mockll.dll" { return MOCK_LL_BASE }
+        0u64
+    }
+
+    fn get_proc_address_code(module: u64, name: str) -> u64 {
+        if module == MOCK_DRV_GOOD_BASE && name == "DriverProc" { return MOCK_DRV_GOOD_PROC }
+        if module == MOCK_DRV_FAIL_BASE && name == "DriverProc" { return MOCK_DRV_FAIL_PROC }
+        if module == MOCK_LL_BASE {
+            if name == "DriverProc" { return MOCK_LL_DRV_PROC }
+            if name == "auxMessage" { return MOCK_LL_AUX_PROC }
+            if name == "modMessage" { return MOCK_LL_MOD_PROC }
+            if name == "midMessage" { return MOCK_LL_MID_PROC }
+        }
+        0u64
+    }
+
+    fn free_library(module: u64) {
+        std.sync.Shared.with_mutex(m) { mut d => d.freed_libs.push(module) }
+    }
+
+    fn module_file_name(_module: u64) -> Option<str> { .Some("C:\\app\\test.exe") }
+
+    fn load_resource_bytes(_module: u64, res_type: str, res_type_id: u32, _name_or_id: u64, _wide: bool, _max: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(m) { d =>
+            if res_type_id == 10u32 {
+                return match d.res_rcdata { .Some(v) => .Some(v.clone()), .None => .None }
+            }
+            if res_type == "WAVE" {
+                return match d.res_wave { .Some(v) => .Some(v.clone()), .None => .None }
+            }
+            .None
+        }
+    }
+
+    fn load_string(_module: u64, id: u32) -> Option<str> {
+        if id == 77u32 { .Some("driver-str") } else { .None }
+    }
+
+    fn reg_get_string(root: u64, subkey: str, val: str) -> Option<str> {
+        let key = ascii_lower("$root|$subkey|$val")
+        std.sync.Shared.with_mutex(m) { d => d.reg_str.lookup(key) }
+    }
+
+    fn reg_get_dword(_root: u64, _subkey: str, _val: str) -> Option<u32> { .None }
+
+    fn reg_enum_value_names(_root: u64, subkey: str, _max_len: u32, _req: bool) -> Vec<str> {
+        if !ascii_lower(subkey).ends_with("drivers32") {
+            return []
+        }
+        std.sync.Shared.with_mutex(m) { d =>
+            let out: Vec<str> = []
+            for s in d.reg_enum_drivers32 { out.push(s.clone()) }
+            move out
+        }
+    }
+
+    fn get_profile_string(section: str, key: str, _file: str) -> Option<str> {
+        let k = ascii_lower("$section|$key")
+        std.sync.Shared.with_mutex(m) { d => d.ini_str.lookup(k) }
+    }
+
+    fn get_profile_keys(_section: str, _file: str) -> Vec<str> { [] }
+
+    fn current_thread_id() -> u32 { std.sync.Shared.with_mutex(m) { d => d.tid } }
+
+    fn spawn_mm_task(cb: u64, client: u64, want_event: bool) -> Option<u64> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.calls.push(MockGuestCall { fn_va: cb, a0: client, a1: 0u64, a2: 0u64, a3: 0u64, a4: 0u64 })
+        }
+        .Some(if want_event { 0xE001u64 } else { 0u64 })
+    }
+
+    fn yield_thread() { std.sync.Shared.with_mutex(m) { mut d => d.yield_count += 1u32 } }
+    fn sleep_ms(ms: u32) { std.sync.Shared.with_mutex(m) { mut d => d.now_ms += ms.to_u64() } }
+    fn now_ms() -> u64 { std.sync.Shared.with_mutex(m) { d => d.now_ms } }
+
+    fn set_event(h: u64) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d => d.events_set.push(h) }
+        true
+    }
+
+    fn retain_event(h: u64) -> Option<u64> {
+        if h == 0xBADu64 { return .None }
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.retained_events += 1u32
+            .Some(h + 0x100u64)
+        }
+    }
+
+    fn signal_retained_event(_tok: u64) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d => d.signaled_events += 1u32 }
+        true
+    }
+
+    fn release_retained_event(_tok: u64) {
+        std.sync.Shared.with_mutex(m) { mut d => d.released_events += 1u32 }
+    }
+
+    fn is_window(hwnd: u64) -> bool { hwnd == 0x1234u64 || hwnd == 0x5678u64 }
+
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: i64, _wide: bool) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.posts.push(MockPostMsg { is_thread: false, target: hwnd, msg, wparam: wp, lparam: lp })
+        }
+        true
+    }
+
+    fn post_thread_message(tid: u32, msg: u32, wp: u64, lp: i64, _wide: bool) -> bool {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.posts.push(MockPostMsg { is_thread: true, target: tid.to_u64(), msg, wparam: wp, lparam: lp })
+        }
+        true
+    }
+
+    fn ensure_current_message_queue() {}
+
+    fn get_message_next() -> Option<HostMsg> {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            if d.msg_head >= d.msg_queue.len() { return .None }
+            let item = d.msg_queue[d.msg_head]
+            d.msg_head += 1u64
+            .Some(item)
+        }
+    }
+
+    fn dispatch_message(hwnd: u64, msg: u32, wp: u64, lp: i64) {
+        std.sync.Shared.with_mutex(m) { mut d =>
+            d.posts.push(MockPostMsg { is_thread: false, target: hwnd, msg, wparam: wp, lparam: lp })
+        }
+    }
+
+    fn post_quit_message(code: i32) {
+        std.sync.Shared.with_mutex(m) { mut d => d.quit_code = .Some(code) }
+    }
+
+    fn pump_sent_messages() {}
+    fn get_active_window() -> u64 { 0x1234u64 }
+    fn is_key_pressed_remove(_vk: u32, _hwnd: u64) -> bool { false }
+
+    fn joy_ensure_started() {}
+    fn joy_snapshot() -> JoyHostSnapshot {
+        std.sync.Shared.with_mutex(m) { d => mock_clone_joy_snap(d.joy_snap) }
+    }
+    fn joy_notify_capture_changed(_active: bool) {
+        std.sync.Shared.with_mutex(m) { mut d => d.joy_cap_notifs += 1u32 }
+    }
+}

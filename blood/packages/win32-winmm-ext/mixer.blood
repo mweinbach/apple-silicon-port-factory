@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs (lines 2396-2845, Mixer).
+// Mixer topology and object routing follow Wine 12.0-rc2 dlls/winmm/waveform.c
+// and include/mmsystem.h. Copyright 1993-1994 Martin Ayotte,
+// 1998-2002 Eric Pouech, 2004 Robert Reif, 2011 Andrew Eikum for CodeWeavers,
+// and the Wine project. See LICENSE-LGPL-2.1.
+
+/// Audio mixer API (`mixerOpen`, `mixerClose`, `mixerGetID`,
+/// `mixerGetDevCapsA/W`, `mixerGetLineInfoA/W`, `mixerGetLineControlsA/W`,
+/// `mixerGetControlDetailsA/W`, `mixerSetControlDetails`, `mixerMessage`, plus
+/// `mixer_get_num_devs` for internal/host use). Each wave endpoint exposes one
+/// destination and one connected source (destination/source volume + mute),
+/// delegating non-wave objects and installable mixers to `low_level.blood`.
+namespace win32_winmm_ext
+
+/// Per-endpoint software session mixer controls:
+/// `[dest_vol, dest_mute, src_vol, src_mute]` + stereo device volume.
+@derive(Copy, Eq, Show)
+pub struct WaveMixer {
+    pub ctrl0: u32
+    pub ctrl1: u32
+    pub ctrl2: u32
+    pub ctrl3: u32
+    pub volume: u32
+}
+
+priv fn wave_mixer_unity() -> WaveMixer {
+    WaveMixer {
+        ctrl0: 0xFFFFu32
+        ctrl1: 0u32
+        ctrl2: 0xFFFFu32
+        ctrl3: 0u32
+        volume: 0xFFFF_FFFFu32
+    }
+}
+
+priv fn wave_mixer_gain(m: WaveMixer) -> f64 {
+    if m.ctrl1 != 0u32 || m.ctrl3 != 0u32 {
+        return 0.0f64
+    }
+    (m.ctrl0.to_f64() * m.ctrl2.to_f64()) / (65535.0f64 * 65535.0f64)
+}
+
+pub fn compose_wave_volume(stream: u32, device: u32) -> u32 {
+    let al = (stream & 0xFFFFu32).to_u64()
+    let ah = (stream >> 16).to_u64()
+    let bl = (device & 0xFFFFu32).to_u64()
+    let bh = (device >> 16).to_u64()
+    let rl = ((al * bl + 0x7FFFu64) / 0xFFFFu64).to_u32()
+    let rh = ((ah * bh + 0x7FFFu64) / 0xFFFFu64).to_u32()
+    rl | (rh << 16)
+}
+
+pub fn mixer_ensure_endpoint(mut state: WinmmExtState, endpoint_id: str) {
+    if !state.wave_mixers.contains(endpoint_id) {
+        state.wave_mixers.insert(endpoint_id.clone(), wave_mixer_unity())
+    }
+}
+
+pub fn mixer_gain_and_volume(state: WinmmExtState, endpoint_id: str) -> (f64, u32) {
+    let m = state.wave_mixers.lookup(endpoint_id) ?? wave_mixer_unity()
+    (wave_mixer_gain(m), m.volume)
+}
+
+pub fn mixer_set_device_volume(mut state: WinmmExtState, endpoint_id: str, volume: u32) {
+    let m = state.wave_mixers.lookup(endpoint_id) ?? wave_mixer_unity()
+    m.volume = volume
+    state.wave_mixers.insert(endpoint_id.clone(), m)
+}
+
+pub struct MixerDevice {
+    pub id: u32
+    pub wave_id: u32
+    pub endpoint_id: str
+    pub endpoint_name: str
+    pub is_capture: bool
+}
+
+pub struct MixerHandle {
+    pub id: u32
+    pub wave_id: u32
+    pub endpoint_id: str
+    pub endpoint_name: str
+    pub is_capture: bool
+    pub callback: MmCallback
+}
+
+pub fn resolve_mixer_device(state: WinmmExtState, id: u64, flags: u32) -> Option<MixerDevice> needs { WinmmExtHost } {
+    let kind = flags & MIXER_OBJECT_MASK
+    if kind == 0u32 || kind == MIXER_OBJECT_HMIXER {
+        if state.mixer_handles.get_view(id) is .Some(mh) {
+            return .Some(MixerDevice {
+                id: mh.id
+                wave_id: mh.wave_id
+                endpoint_id: mh.endpoint_id.clone()
+                endpoint_name: mh.endpoint_name.clone()
+                is_capture: mh.is_capture
+            })
+        }
+        if kind == MIXER_OBJECT_HMIXER || id > 0xFFFFu64 {
+            return .None
+        }
+    } else if kind != 0x1000_0000u32 && kind != 0x2000_0000u32 && kind != 0x9000_0000u32 && kind != 0xA000_0000u32 {
+        return .None
+    }
+    let outputs = wave_endpoints(false)
+    let offset = outputs.len()
+    if kind == 0x9000_0000u32 || kind == 0xA000_0000u32 {
+        let want_in = kind == 0xA000_0000u32
+        let .Some(port) = state.wave_ports.get_view(id) else { return .None }
+        if port.is_input != want_in {
+            return .None
+        }
+        let target_id = port.endpoint_id.clone()
+        let target_name = port.endpoint_name.clone()
+        let eps = if want_in { wave_endpoints(true) } else { move outputs }
+        for i in 0u64..eps.len() {
+            if eps[i].id == target_id {
+                return .Some(MixerDevice {
+                    id: (i + if want_in { offset } else { 0u64 }).to_u32()
+                    wave_id: i.to_u32()
+                    endpoint_id: move target_id
+                    endpoint_name: move target_name
+                    is_capture: want_in
+                })
+            }
+        }
+        return .None
+    }
+    let (is_in, index) = if kind == 0u32 {
+        if id < offset { (false, id) } else { (true, id - offset) }
+    } else {
+        (kind == 0x2000_0000u32, if is_wave_mapper(id) { 0u64 } else { id })
+    }
+    let eps = if is_in { wave_endpoints(true) } else { move outputs }
+    if index >= eps.len() {
+        return .None
+    }
+    .Some(MixerDevice {
+        id: (index + if is_in { offset } else { 0u64 }).to_u32()
+        wave_id: index.to_u32()
+        endpoint_id: eps[index].id.clone()
+        endpoint_name: eps[index].name.clone()
+        is_capture: is_in
+    })
+}
+
+pub fn mixer_wave_count() -> u32 needs { WinmmExtHost } {
+    wave_out_get_num_devs() + wave_in_get_num_devs()
+}
+
+pub fn mixer_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_wave_count() + ll_mixer_count(mut state)
+}
+
+pub fn mixer_message(
+    mut state: WinmmExtState,
+    id: u64,
+    msg: u32,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    ll_mixer_message(mut state, id, msg, p1, p2)
+}
+
+priv fn mixer_caps_impl(
+    mut state: WinmmExtState,
+    id: u64,
+    dst: u64,
+    size: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if dst == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(dev) = resolve_mixer_device(state, id, 0u32) else {
+        return ll_mixer_caps(mut state, id, dst, size, wide)
+    }
+    let bytes = make_zero_vec(80u64)
+    let tail = mm_caps_prefix(mut bytes, 0u64, dev.endpoint_name, wide)
+    put_le_u32(mut bytes, tail + 4u64, 1u32)
+    mm_copy_caps(dst, size, bytes.view_of(), tail + 8u64)
+}
+
+pub fn mixer_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_caps_impl(mut state, id, dst, size, false)
+}
+
+pub fn mixer_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_caps_impl(mut state, id, dst, size, true)
+}
+
+pub fn mixer_open(
+    mut state: WinmmExtState,
+    out_va: u64,
+    id: u32,
+    callback_va: u64,
+    instance: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(out_va, 8u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    if (flags & ((MIXER_OBJECT_MASK | CALLBACK_TYPEMASK) ^ std.u32.MAX)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let kind = (flags & CALLBACK_TYPEMASK) >> 16
+    let cb = match mm_callback_new(kind, callback_va, instance, true) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    let .Some(dev) = resolve_mixer_device(state, id.to_u64(), flags) else {
+        mm_callback_release(cb)
+        return ll_mixer_open(mut state, out_va, id, callback_va, instance, flags)
+    }
+    let .Some(handle) = alloc_mm_handle(mut state) else {
+        mm_callback_release(cb)
+        return MMSYSERR_NOMEM
+    }
+    state.mixer_handles.insert(handle, MixerHandle {
+        id: dev.id
+        wave_id: dev.wave_id
+        endpoint_id: move dev.endpoint_id
+        endpoint_name: move dev.endpoint_name
+        is_capture: dev.is_capture
+        callback: cb
+    })
+    let _ = guest_wr_u64(out_va, handle)
+    MMSYSERR_NOERROR
+}
+
+pub fn mixer_close(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if state.mixer_handles.remove(handle) is .Some(mh) {
+        mm_callback_release(mh.callback)
+        return MMSYSERR_NOERROR
+    }
+    ll_mixer_close(mut state, handle)
+}
+
+pub fn mixer_get_id(
+    mut state: WinmmExtState,
+    object: u64,
+    dst: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(dst, 4u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    if (flags & (MIXER_OBJECT_MASK ^ std.u32.MAX)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(dev) = resolve_mixer_device(state, object, flags) else {
+        return ll_mixer_id(mut state, object, dst, flags)
+    }
+    let _ = guest_wr_u32(dst, dev.id)
+    MMSYSERR_NOERROR
+}
+
+priv fn mixer_check_struct(ptr: u64, size: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_accessible(ptr, 4u64, false) {
+        return false
+    }
+    let cb = (guest_rd_u32(ptr) ?? 0u32).to_u64()
+    cb >= size && mm_accessible(ptr, size, write)
+}
+
+pub fn same_mixer_target(left: [u8], l_off: u64, right: [u8], r_off: u64, len: u64, wide: bool) -> bool {
+    if len < 8u64 {
+        return false
+    }
+    for i in 0u64..8u64 {
+        if left[l_off + i] != right[r_off + i] {
+            return false
+        }
+    }
+    let i: u64 = 8u64
+    if wide {
+        while i + 1u64 < len {
+            let a = le_u16(left, l_off + i)
+            let b = le_u16(right, r_off + i)
+            if a != b {
+                return false
+            }
+            if a == 0u16 {
+                return true
+            }
+            i += 2u64
+        }
+    } else {
+        while i < len {
+            let a = left[l_off + i]
+            let b = right[r_off + i]
+            if a != b {
+                return false
+            }
+            if a == 0u8 {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn mixer_line_impl(
+    mut state: WinmmExtState,
+    object: u64,
+    dst: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let width = if wide { 2u64 } else { 1u64 }
+    let target = 44u64 + 80u64 * width
+    let size = target + 16u64 + 32u64 * width
+    if !mixer_check_struct(dst, size, true) {
+        return MMSYSERR_INVALPARAM
+    }
+    if (flags & ((MIXER_OBJECT_MASK | 0xFu32) ^ std.u32.MAX)) != 0u32 || (flags & 0xFu32) > 4u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(dev) = resolve_mixer_device(state, object, flags) else {
+        return ll_mixer_line(mut state, object, dst, flags, wide)
+    }
+    let input = dev.is_capture
+    let (dest_comp, src_comp, target_type) = if input {
+        (7u32, 0x1003u32, 2u32)
+    } else {
+        (4u32, 0x1008u32, 1u32)
+    }
+    let q = flags & 0xFu32
+    let f_cb = guest_rd_u32(dst) ?? 0u32
+    let f_dest = guest_rd_u32(dst + 4u64) ?? 0u32
+    let f_src = guest_rd_u32(dst + 8u64) ?? 0u32
+    let f_line = guest_rd_u32(dst + 12u64) ?? 0u32
+    let f_comp = guest_rd_u32(dst + 28u64) ?? 0u32
+    let is_source: bool = false
+    if q == 0u32 && f_dest == 0u32 {
+        is_source = false
+    } else if q == 1u32 && f_dest == 0u32 && f_src == 0u32 {
+        is_source = true
+    } else if q == 2u32 && f_line == MIXER_DESTINATION {
+        is_source = false
+    } else if q == 2u32 && f_line == 0u32 {
+        is_source = true
+    } else if q == 3u32 && f_comp == dest_comp {
+        is_source = false
+    } else if q == 3u32 && f_comp == src_comp {
+        is_source = true
+    } else if q == 4u32 && (guest_rd_u32(dst + target) ?? 0u32) == target_type {
+        let identity = make_zero_vec(72u64)
+        let n = mm_caps_prefix(mut identity, 0u64, dev.endpoint_name, wide)
+        let .Some(req) = guest_read_bytes(dst + target + 8u64, n) else { return MIXERR_INVALLINE }
+        if !same_mixer_target(req.view_of(), 0u64, identity.view_of(), 0u64, n, wide) {
+            return MIXERR_INVALLINE
+        }
+        is_source = !input
+    } else {
+        return MIXERR_INVALLINE
+    }
+    let line = make_zero_vec(size)
+    put_le_u32(mut line, 0u64, f_cb)
+    put_le_u32(mut line, 8u64, if is_source { 0u32 } else { 0xFFFF_FFFFu32 })
+    put_le_u32(mut line, 12u64, if is_source { 0u32 } else { MIXER_DESTINATION })
+    put_le_u32(mut line, 16u64, if is_source { 0x8000_0001u32 } else { 1u32 })
+    put_le_u32(mut line, 28u64, if is_source { src_comp } else { dest_comp })
+    put_le_u32(mut line, 32u64, if is_source { 1u32 } else { 2u32 })
+    put_le_u32(mut line, 36u64, if is_source { 0u32 } else { 1u32 })
+    put_le_u32(mut line, 40u64, 2u32)
+    let short_name = if is_source {
+        if input { "Microphone" } else { "Wave" }
+    } else {
+        "Volume"
+    }
+    let long_name = if is_source { short_name } else { "Master Volume" }
+    mm_put_name(mut line, 44u64, 16u64 * width, short_name, wide)
+    mm_put_name(mut line, 44u64 + 16u64 * width, 64u64 * width, long_name, wide)
+    if is_source != input {
+        put_le_u32(mut line, target, target_type)
+        put_le_u32(mut line, target + 4u64, dev.wave_id)
+        let _ = mm_caps_prefix(mut line, target + 8u64, dev.endpoint_name, wide)
+    }
+    let _ = guest_write_bytes(dst, line.view_of())
+    MMSYSERR_NOERROR
+}
+
+pub fn mixer_get_line_info_a(mut state: WinmmExtState, object: u64, line: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_line_impl(mut state, object, line, flags, false)
+}
+
+pub fn mixer_get_line_info_w(mut state: WinmmExtState, object: u64, line: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_line_impl(mut state, object, line, flags, true)
+}
+
+priv fn mixer_controls_impl(
+    mut state: WinmmExtState,
+    object: u64,
+    ptr: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let query = flags & 0xFu32
+    if (flags & ((MIXER_OBJECT_MASK | 0xFu32) ^ std.u32.MAX)) != 0u32 || query > 2u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if !mixer_check_struct(ptr, 28u64, false) {
+        return MMSYSERR_INVALPARAM
+    }
+    if resolve_mixer_device(state, object, flags).is_none() {
+        return ll_mixer_controls(mut state, object, ptr, flags, wide)
+    }
+    let count = (guest_rd_u32(ptr + 12u64) ?? 0u32).to_u64()
+    let stride = (guest_rd_u32(ptr + 16u64) ?? 0u32).to_u64()
+    let array = guest_rd_u64(ptr + 20u64) ?? 0u64
+    let width = if wide { 2u64 } else { 1u64 }
+    let bounds = 20u64 + 80u64 * width
+    let size = bounds + 48u64
+    let want_count: u64 = if query == 0u32 { 2u64 } else { 1u64 }
+    if count != want_count || stride < size || !mm_writable(array, (count - 1u64) * stride + size) {
+        return MMSYSERR_INVALPARAM
+    }
+    let first: u32 = 0u32
+    if query == 1u32 {
+        let id = guest_rd_u32(ptr + 8u64) ?? 0u32
+        if id > 3u32 {
+            return MIXERR_INVALCONTROL
+        }
+        first = id
+    } else {
+        let line_id = guest_rd_u32(ptr + 4u64) ?? 0u32
+        let base: u32 = if line_id == MIXER_DESTINATION {
+            0u32
+        } else if line_id == 0u32 {
+            2u32
+        } else {
+            return MIXERR_INVALLINE
+        }
+        if query == 0u32 {
+            first = base
+        } else {
+            let sel = guest_rd_u32(ptr + 8u64) ?? 0u32
+            if sel == MIXER_VOLUME {
+                first = base
+            } else if sel == MIXER_MUTE {
+                first = base + 1u32
+            } else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+    }
+    for i in 0u64..count {
+        let cid = first + i.to_u32()
+        let mute = (cid & 1u32) != 0u32
+        let name = if mute { "Mute" } else { "Volume" }
+        let ctrl = make_zero_vec(size)
+        put_le_u32(mut ctrl, 0u64, size.to_u32())
+        put_le_u32(mut ctrl, 4u64, cid)
+        put_le_u32(mut ctrl, 8u64, if mute { MIXER_MUTE } else { MIXER_VOLUME })
+        put_le_u32(mut ctrl, 12u64, 1u32)
+        mm_put_name(mut ctrl, 20u64, 16u64 * width, name, wide)
+        mm_put_name(mut ctrl, 20u64 + 16u64 * width, 64u64 * width, name, wide)
+        put_le_u32(mut ctrl, bounds + 4u64, if mute { 1u32 } else { 0xFFFFu32 })
+        if !mute {
+            put_le_u32(mut ctrl, bounds + 24u64, 65536u32)
+        }
+        let _ = guest_write_bytes(array + i * stride, ctrl.view_of())
+    }
+    MMSYSERR_NOERROR
+}
+
+pub fn mixer_get_line_controls_a(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_controls_impl(mut state, object, ptr, flags, false)
+}
+
+pub fn mixer_get_line_controls_w(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_controls_impl(mut state, object, ptr, flags, true)
+}
+
+priv fn mixer_get_ctrl(m: WaveMixer, id: u32) -> Option<u32> {
+    match id {
+        0u32 => .Some(m.ctrl0)
+        1u32 => .Some(m.ctrl1)
+        2u32 => .Some(m.ctrl2)
+        3u32 => .Some(m.ctrl3)
+        _ => .None
+    }
+}
+
+priv fn mixer_set_ctrl(mut m: WaveMixer, id: u32, val: u32) {
+    match id {
+        0u32 => m.ctrl0 = val
+        1u32 => m.ctrl1 = val
+        2u32 => m.ctrl2 = val
+        3u32 => m.ctrl3 = val
+        _ => {}
+    }
+}
+
+priv fn mixer_details_impl(
+    mut state: WinmmExtState,
+    object: u64,
+    ptr: u64,
+    flags: u32,
+    set: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if (flags & ((MIXER_OBJECT_MASK | 0xFu32) ^ std.u32.MAX)) != 0u32 || (flags & 0xFu32) > 1u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if !mixer_check_struct(ptr, 32u64, false) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(dev) = resolve_mixer_device(state, object, flags) else {
+        return ll_mixer_details(mut state, object, ptr, flags, set, wide)
+    }
+    if (flags & 1u32) != 0u32 {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    let cid = guest_rd_u32(ptr + 4u64) ?? 0u32
+    let channels = guest_rd_u32(ptr + 8u64) ?? 0u32
+    let mult = guest_rd_u32(ptr + 12u64) ?? 0u32
+    let stride = guest_rd_u32(ptr + 20u64) ?? 0u32
+    let val_va = guest_rd_u64(ptr + 24u64) ?? 0u64
+    if val_va == 0u64 || channels != 1u32 || mult != 0u32 || stride < 4u32 || !mm_accessible(val_va, 4u64, !set) {
+        return MMSYSERR_INVALPARAM
+    }
+    mixer_ensure_endpoint(mut state, dev.endpoint_id.clone())
+    let m = state.wave_mixers.lookup(dev.endpoint_id) ?? wave_mixer_unity()
+    let .Some(old) = mixer_get_ctrl(m, cid) else { return MIXERR_INVALCONTROL }
+    if !set {
+        let _ = guest_wr_u32(val_va, old)
+        return MMSYSERR_NOERROR
+    }
+    let raw_new = guest_rd_u32(val_va) ?? 0u32
+    let new_val: u32 = if (cid & 1u32) != 0u32 {
+        if raw_new != 0u32 { 1u32 } else { 0u32 }
+    } else if raw_new > 65535u32 {
+        return MMSYSERR_INVALPARAM
+    } else {
+        raw_new
+    }
+    if old != new_val {
+        mixer_set_ctrl(mut m, cid, new_val)
+        state.wave_mixers.insert(dev.endpoint_id.clone(), m)
+        let subs: Vec<(u64, MmCallback)> = []
+        for k in state.mixer_handles.keys_view() {
+            if state.mixer_handles.get_view(k) is .Some(mh) {
+                if mh.endpoint_id == dev.endpoint_id && mh.callback.kind != 0u32 && mh.callback.callback != 0u64 {
+                    subs.push((k, mh.callback))
+                }
+            }
+        }
+        for sub in subs {
+            mm_callback_notify(sub.1, sub.0, MM_MIXM_CONTROL_CHANGE, cid.to_u64())
+        }
+    }
+    MMSYSERR_NOERROR
+}
+
+pub fn mixer_get_control_details_a(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_details_impl(mut state, object, ptr, flags, false, false)
+}
+
+pub fn mixer_get_control_details_w(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_details_impl(mut state, object, ptr, flags, false, true)
+}
+
+pub fn mixer_set_control_details(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    mixer_details_impl(mut state, object, ptr, flags, true, true)
+}

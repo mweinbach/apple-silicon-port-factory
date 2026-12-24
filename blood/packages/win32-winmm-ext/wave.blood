@@ -1,0 +1,1357 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm.rs (lines 555-2395, Waveform audio).
+// Win64 layouts and queue semantics follow Wine 12.0-rc2,
+// dlls/winmm/waveform.c, tests/{capture,wave,mixer}.c and
+// include/{mmsystem,mmddk}.h. Copyright 1993-1994 Martin Ayotte,
+// 1998 Luiz Otavio L. Zorzella, 1999-2002 Eric Pouech, 2002 Francois Gouget,
+// 2004 Robert Reif, 2011 Andrew Eikum for CodeWeavers, and the Wine project.
+// See LICENSE-LGPL-2.1.
+
+/// Waveform audio playback (`waveOut*`) and capture (`waveIn*`), including
+/// independent 16.16 pitch/rate WSOLA resampling (`WaveTempo`), multi-header
+/// loop handling and `waveOutBreakLoop`, driver interface messages
+/// (`DRV_QUERYDEVICEINTERFACE[SIZE]`, `DRVM_MAPPER_PREFERRED_GET`,
+/// `DRV_QUERYMAPPABLE`, `DRV_QUERYFUNCTIONINSTANCEID[SIZE]`), and deterministic
+/// host-driven pumping (`pump_wave_ports`).
+namespace win32_winmm_ext
+
+pub const WAVE_UNITY: u32 = 1u32 << 16
+priv const BACKEND_MAX_SLICE: u32 = 4096u32
+
+@derive(Copy, Eq, Show)
+pub struct WaveBuffer {
+    pub header: u64
+    pub data: u64
+    pub frames: u64
+    pub flags: u32
+    pub loops: u32
+    pub begin: Option<u64>
+    pub finish: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaveLoop {
+    pub start: u64
+    pub remaining: u32
+    pub first_frame: u64
+}
+
+
+@derive(Copy, Eq, Show)
+pub struct WavePrepared {
+    pub data: u64
+    pub bytes: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaveNotif {
+    pub msg: u32
+    pub header: u64
+}
+
+pub struct WavePort {
+    pub handle: u64
+    pub device_id: u32
+    pub is_input: bool
+    pub endpoint_id: str
+    pub endpoint_name: str
+    pub callback: MmCallback
+    pub fmt: WaveFormatInfo
+    pub stream_id: u64
+    pub target_frames: u64
+    pub matrix: Vec<f32>
+    pub volume: u32
+    pub sent: u64
+    pub index: u64
+    pub offset: u64
+    pub looping: Option<WaveLoop>
+    pub tempo: WaveTempo
+    pub buffers: Vec<WaveBuffer>
+    pub buf_head: u64
+    pub notifications: Vec<WaveNotif>
+    pub prepared: Map<u64, WavePrepared>
+    pub position: u64
+    pub captured: u64
+    pub running: bool
+    pub paused: bool
+    pub failed: bool
+    pub dispatching: bool
+}
+
+priv fn wave_buf_len(p: WavePort) -> u64 {
+    p.buffers.len() - p.buf_head
+}
+
+priv fn wave_buf_pop_front(mut p: WavePort) -> WaveBuffer {
+    let b = p.buffers[p.buf_head]
+    p.buf_head += 1u64
+    if p.buf_head == p.buffers.len() {
+        p.buffers.clear()
+        p.buf_head = 0u64
+    } else if p.buf_head >= 64u64 && p.buf_head * 2u64 >= p.buffers.len() {
+        let keep = p.buffers.len() - p.buf_head
+        let nb: Vec<WaveBuffer> = Vec.with_capacity(keep)
+        for i in p.buf_head..p.buffers.len() {
+            nb.push(p.buffers[i])
+        }
+        p.buffers = move nb
+        p.buf_head = 0u64
+    }
+    b
+}
+
+priv fn wave_buf_has_header(p: WavePort, hdr: u64) -> bool {
+    for i in p.buf_head..p.buffers.len() {
+        if p.buffers[i].header == hdr {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_target_frames(rate: u32, endpoint_rate: u32, frames: u32) -> u64 {
+    let slice = div_ceil_u64(frames.to_u64() * rate.to_u64(), endpoint_rate.to_u64())
+    2u64 * (slice + 16u64) + div_ceil_u64(rate.to_u64(), 100u64)
+}
+
+priv fn wave_port_position(p: WavePort) -> u64 needs { WinmmExtHost } {
+    if !p.is_input && p.stream_id != 0u64 {
+        tempo_position(p.tempo, WinmmExtHost.audio_out_ring_len(p.stream_id).to_u64())
+    } else {
+        p.position
+    }
+}
+
+priv fn wave_complete_front(mut p: WavePort) needs { port_guest_mem.GuestMemSys } {
+    let buf = wave_buf_pop_front(mut p)
+    let _ = guest_wr_u64(buf.header + 32u64, 0u64)
+    let old_flags = guest_rd_u32(buf.header + 24u64) ?? 0u32
+    let _ = guest_wr_u32(buf.header + 24u64, (old_flags & (WHDR_INQUEUE ^ std.u32.MAX)) | WHDR_DONE)
+    p.notifications.push(WaveNotif {
+        msg: if p.is_input { WIM_DATA } else { WOM_DONE }
+        header: buf.header
+    })
+    p.captured = 0u64
+}
+
+priv fn wave_return_all_buffers(mut p: WavePort) needs { port_guest_mem.GuestMemSys } {
+    while wave_buf_len(p) > 0u64 {
+        wave_complete_front(mut p)
+    }
+}
+
+priv fn wave_fill_output(
+    mut p: WavePort,
+    mixer_gain: f64,
+    mixer_dev_vol: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if WinmmExtHost.audio_out_is_invalid(p.stream_id) {
+        return .Err(MMSYSERR_NODRIVER)
+    }
+    let align = p.fmt.block_align.to_u64()
+    let ring_len = WinmmExtHost.audio_out_ring_len(p.stream_id).to_u64()
+    let output_frames = if p.target_frames > ring_len { p.target_frames - ring_len } else { 0u64 }
+    let free = tempo_needed(p.tempo, output_frames)
+    while p.index < wave_buf_len(p) {
+        let slot_i = p.buf_head + p.index
+        let buf = p.buffers[slot_i]
+        if p.offset == 0u64 && p.looping.is_none() && (buf.flags & WHDR_BEGINLOOP) != 0u32 {
+            let b_upd = buf
+            b_upd.begin = .Some(p.sent)
+            p.buffers[slot_i] = b_upd
+            p.looping = .Some(WaveLoop {
+                start: p.index
+                remaining: buf.loops
+                first_frame: p.sent
+            })
+        }
+        let rem_frames = buf.frames - p.offset
+        let n = if free < rem_frames { free } else { rem_frames }
+        if n != 0u64 {
+            let .Some(raw) = guest_read_bytes(buf.data + p.offset * align, n * align) else {
+                return .Err(MMSYSERR_NODRIVER)
+            }
+            let stereo = decode_to_stereo_f32(p.fmt, p.matrix.view_of(), raw.view_of(), 0u64, n)
+            tempo_feed(mut p.tempo, stereo.view_of())
+            p.sent += n
+            p.offset += n
+            free -= n
+        }
+        if p.offset != buf.frames {
+            break
+        }
+        p.offset = 0u64
+        if p.looping is .Some(rep) {
+            if (buf.flags & WHDR_ENDLOOP) != 0u32 {
+                if rep.remaining > 1u32 && rep.first_frame != p.sent {
+                    p.looping = .Some(WaveLoop {
+                        start: rep.start
+                        remaining: rep.remaining - 1u32
+                        first_frame: p.sent
+                    })
+                    p.index = rep.start
+                    continue
+                }
+                for j in rep.start..=p.index {
+                    let b_upd = p.buffers[p.buf_head + j]
+                    b_upd.finish = .Some(p.sent)
+                    p.buffers[p.buf_head + j] = b_upd
+                }
+                p.looping = .None
+            }
+        } else {
+            let b_upd = p.buffers[slot_i]
+            b_upd.finish = .Some(p.sent)
+            p.buffers[slot_i] = b_upd
+        }
+        p.index += 1u64
+    }
+    let vol = compose_wave_volume(p.volume, mixer_dev_vol)
+    tempo_render(mut p.tempo, p.stream_id, output_frames, vol, mixer_gain.to_f32())
+    .Ok(())
+}
+
+priv fn wave_capture_packet(
+    mut p: WavePort,
+    pkt: AudioCapturePacket,
+    gain: f64,
+) needs { port_guest_mem.GuestMemSys } {
+    let align = p.fmt.block_align.to_u64()
+    let frames = pkt.frames.to_u64()
+    let used: u64 = 0u64
+    while wave_buf_len(p) > 0u64 {
+        let buf = p.buffers[p.buf_head]
+        let rem_pkt = frames - used
+        let rem_buf = buf.frames - p.captured
+        let n = if rem_pkt < rem_buf { rem_pkt } else { rem_buf }
+        let dst = buf.data + p.captured * align
+        let nbytes = n * align
+        if pkt.silent || gain == 0.0f64 {
+            let zero: u8 = if p.fmt.sample == .U8 { 128u8 } else { 0u8 }
+            let _ = guest_fill(dst, zero, nbytes)
+        } else {
+            let chunk = make_zero_vec(nbytes)
+            copy_slice_into(mut chunk, 0u64, pkt.data.view_of(), used * align, nbytes)
+            wave_scale_capture_bytes(mut chunk, p.fmt.sample, gain)
+            let _ = guest_write_bytes(dst, chunk.view_of())
+        }
+        p.captured += n
+        p.position += n
+        used += n
+        let _ = guest_wr_u32(buf.header + 12u64, (p.captured * align).to_u32())
+        if p.captured == buf.frames {
+            wave_complete_front(mut p)
+        }
+        if used == frames {
+            break
+        }
+    }
+}
+
+priv fn wave_port_start(
+    mut p: WavePort,
+    mixer_gain: f64,
+    mixer_dev_vol: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if p.failed {
+        return MMSYSERR_NODRIVER
+    }
+    if p.stream_id == 0u64 {
+        return MMSYSERR_INVALHANDLE
+    }
+    if !p.running {
+        if p.is_input {
+            p.running = WinmmExtHost.audio_in_start(p.stream_id)
+        } else {
+            let filled = wave_fill_output(mut p, mixer_gain, mixer_dev_vol).is_ok()
+            p.running = filled && WinmmExtHost.audio_out_start(p.stream_id)
+        }
+        if !p.running {
+            return MMSYSERR_NODRIVER
+        }
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn wave_port_stop(mut p: WavePort) -> u32 needs { WinmmExtHost } {
+    if p.running {
+        p.running = false
+        if p.is_input {
+            if !WinmmExtHost.audio_in_stop(p.stream_id) {
+                p.failed = true
+            }
+        } else {
+            WinmmExtHost.audio_out_stop(p.stream_id)
+        }
+    }
+    if p.failed { MMSYSERR_NODRIVER } else { MMSYSERR_NOERROR }
+}
+
+priv fn wave_port_lose_device(mut p: WavePort) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    p.failed = true
+    let _ = wave_port_stop(mut p)
+    wave_return_all_buffers(mut p)
+}
+
+priv fn wave_port_tick(
+    mut p: WavePort,
+    mixer_gain: f64,
+    mixer_dev_vol: u32,
+) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if p.stream_id == 0u64 {
+        return
+    }
+    let failed = false
+    if !p.is_input {
+        if wave_fill_output(mut p, mixer_gain, mixer_dev_vol).is_err() {
+            failed = true
+        } else {
+            p.position = wave_port_position(p)
+            while wave_buf_len(p) > 0u64 {
+                let front = p.buffers[p.buf_head]
+                let done = match front.finish {
+                    .Some(n) => n <= p.position
+                    .None => false
+                }
+                if !done {
+                    break
+                }
+                wave_complete_front(mut p)
+                if p.index > 0u64 {
+                    p.index -= 1u64
+                }
+                if p.looping is .Some(rep) {
+                    if rep.start > 0u64 {
+                        p.looping = .Some(WaveLoop {
+                            start: rep.start - 1u64
+                            remaining: rep.remaining
+                            first_frame: rep.first_frame
+                        })
+                    }
+                }
+            }
+            if wave_buf_len(p) == 0u64 {
+                tempo_idle(mut p.tempo)
+            }
+        }
+    } else {
+        loop {
+            match WinmmExtHost.audio_in_read(p.stream_id) {
+                .Ok(.None) => break
+                .Ok(.Some(pkt)) => {
+                    let align = p.fmt.block_align.to_u64()
+                    let need = pkt.frames.to_u64() * align
+                    let valid = pkt.frames != 0u32 && (pkt.silent || pkt.data.len() >= need)
+                    if !valid {
+                        failed = true
+                        break
+                    }
+                    wave_capture_packet(mut p, pkt, mixer_gain)
+                }
+                .Err(_) => {
+                    failed = true
+                    break
+                }
+            }
+        }
+    }
+    if failed {
+        wave_port_lose_device(mut p)
+    } else if !p.is_input && wave_buf_len(p) == 0u64 {
+        let _ = wave_port_stop(mut p)
+    }
+}
+
+priv fn wave_dispatch_notifs(
+    cb: MmCallback,
+    handle: u64,
+    notifs: Vec<WaveNotif>,
+) needs { WinmmExtHost } {
+    for n in notifs {
+        mm_callback_notify(cb, handle, n.msg, n.header)
+    }
+}
+
+priv fn wave_take_notifs(mut p: WavePort) -> (MmCallback, Vec<WaveNotif>, bool) {
+    if p.dispatching || p.notifications.is_empty() {
+        return (p.callback, [], false)
+    }
+    p.dispatching = true
+    let list = std.mem.take(mut p.notifications)
+    (p.callback, move list, true)
+}
+
+priv fn wave_finish_dispatch(mut state: WinmmExtState, handle: u64, cb: MmCallback, notifs: Vec<WaveNotif>, acquired: bool) needs { WinmmExtHost } {
+    if !acquired {
+        return
+    }
+    wave_dispatch_notifs(cb, handle, notifs)
+    loop {
+        let more: Vec<WaveNotif> = []
+        let next_cb = cb
+        if state.wave_ports.remove(handle) is .Some(p_raw) {
+            let p = move p_raw
+            if p.notifications.is_empty() {
+                p.dispatching = false
+                state.wave_ports.insert(handle, move p)
+                return
+            }
+            next_cb = p.callback
+            more = std.mem.take(mut p.notifications)
+            state.wave_ports.insert(handle, move p)
+        } else {
+            return
+        }
+        wave_dispatch_notifs(next_cb, handle, more)
+    }
+}
+
+priv fn wave_enumerate_endpoints(input: bool) -> Result<Vec<AudioEndpointInfo>, u32> needs { WinmmExtHost } {
+    WinmmExtHost.audio_enumerate(input)
+}
+
+priv fn wave_endpoints(input: bool) -> Vec<AudioEndpointInfo> needs { WinmmExtHost } {
+    match WinmmExtHost.audio_enumerate(input) {
+        .Ok(v) => move v
+        .Err(_) => []
+    }
+}
+
+/// Pump all running waveOut/waveIn ports and deliver queued completion callbacks.
+pub fn pump_wave_ports(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let keys: Vec<u64> = []
+    for k in state.wave_ports.keys_view() {
+        keys.push(k)
+    }
+    for h in keys {
+        let cb = mm_callback_none()
+        let notifs: Vec<WaveNotif> = []
+        let acquired = false
+        if state.wave_ports.remove(h) is .Some(p_raw) {
+            let p = move p_raw
+            if p.running {
+                let (gain, dev_vol) = mixer_gain_and_volume(state, p.endpoint_id)
+                wave_port_tick(mut p, gain, dev_vol)
+            }
+            let (c, ns, acq) = wave_take_notifs(mut p)
+            cb = c
+            notifs = move ns
+            acquired = acq
+            state.wave_ports.insert(h, move p)
+        }
+        wave_finish_dispatch(mut state, h, cb, notifs, acquired)
+    }
+}
+
+priv fn wave_open_impl(
+    mut state: WinmmExtState,
+    out_va: u64,
+    id: u32,
+    fmt_va: u64,
+    callback_va: u64,
+    instance: u64,
+    flags: u32,
+    input: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let query = (flags & WAVE_FORMAT_QUERY) != 0u32
+    if (!query && !mm_writable(out_va, 8u64)) || fmt_va == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    if (flags & ((CALLBACK_TYPEMASK | 0x1Fu32) ^ std.u32.MAX)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let kind = (flags & CALLBACK_TYPEMASK) >> 16
+    let cb = match mm_callback_new(kind, callback_va, instance, false) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if !query && !input {
+        let _ = guest_wr_u64(out_va, 0u64)
+    }
+    let id64 = id.to_u64()
+    let mapper = is_wave_mapper(id64)
+    let index = if mapper { 0u64 } else { id64 }
+    let endpoints = match wave_enumerate_endpoints(input) {
+        .Ok(v) => move v
+        .Err(e) => {
+            mm_callback_release(cb)
+            return e
+        }
+    }
+    if index >= endpoints.len() {
+        mm_callback_release(cb)
+        return MMSYSERR_BADDEVICEID
+    }
+    let ep_id = endpoints[index].id.clone()
+    let ep_name = endpoints[index].name.clone()
+    let ep_rate = endpoints[index].sample_rate
+    let ep_null = endpoints[index].is_null
+    let fmt = match parse_wave_format_guest(fmt_va) {
+        .Ok(f) => f
+        .Err(e) => {
+            mm_callback_release(cb)
+            return e
+        }
+    }
+    if query {
+        mm_callback_release(cb)
+        return MMSYSERR_NOERROR
+    }
+    let stream_id: u64 = 0u64
+    let target: u64 = 0u64
+    let matrix: Vec<f32> = []
+    if input {
+        match WinmmExtHost.audio_in_open(ep_id.clone(), fmt) {
+            .Ok(sid) => stream_id = sid
+            .Err(e) => {
+                mm_callback_release(cb)
+                return e
+            }
+        }
+    } else {
+        let eff_rate: u32 = if ep_null {
+            fmt.rate
+        } else {
+            if ep_rate < 1000u32 {
+                mm_callback_release(cb)
+                return MMSYSERR_NODRIVER
+            }
+            ep_rate
+        }
+        let largest = if ep_null { div_ceil_u64(fmt.rate.to_u64(), 100u64).to_u32() } else { BACKEND_MAX_SLICE }
+        let cap_raw = wave_target_frames(fmt.rate, eff_rate, largest)
+        let cap = if cap_raw < 8192u64 { 8192u64 } else { cap_raw }
+        let open_info = match WinmmExtHost.audio_out_open(ep_id.clone(), fmt.rate, 2u16, cap.to_u32()) {
+            .Ok(info) => info
+            .Err(e) => {
+                mm_callback_release(cb)
+                return e
+            }
+        }
+        stream_id = open_info.stream_id
+        let t_rate = if open_info.is_null { fmt.rate } else { eff_rate }
+        let t_raw = wave_target_frames(fmt.rate, t_rate, open_info.io_frames)
+        target = if t_raw < cap { t_raw } else { cap }
+        matrix = build_stereo_matrix(fmt.channels, fmt.mask)
+    }
+    mixer_ensure_endpoint(mut state, ep_id.clone())
+    let .Some(handle) = alloc_mm_handle(mut state) else {
+        if input { WinmmExtHost.audio_in_close(stream_id) } else { WinmmExtHost.audio_out_close(stream_id) }
+        mm_callback_release(cb)
+        return MMSYSERR_NOMEM
+    }
+    let init_notifs: Vec<WaveNotif> = [WaveNotif { msg: if input { WIM_OPEN } else { WOM_OPEN }, header: 0u64 }]
+    let port = WavePort {
+        handle
+        device_id: if mapper { WAVE_MAPPER } else { id }
+        is_input: input
+        endpoint_id: move ep_id
+        endpoint_name: move ep_name
+        callback: cb
+        fmt
+        stream_id
+        target_frames: target
+        matrix: move matrix
+        volume: 0xFFFF_FFFFu32
+        sent: 0u64
+        index: 0u64
+        offset: 0u64
+        looping: .None
+        tempo: tempo_new(fmt.rate)
+        buffers: []
+        buf_head: 0u64
+        notifications: move init_notifs
+        prepared: Map.new()
+        position: 0u64
+        captured: 0u64
+        running: false
+        paused: false
+        failed: false
+        dispatching: false
+    }
+    let (dcb, notifs, acq) = wave_take_notifs(mut port)
+    state.wave_ports.insert(handle, move port)
+    let _ = guest_wr_u64(out_va, handle)
+    wave_finish_dispatch(mut state, handle, dcb, notifs, acq)
+    MMSYSERR_NOERROR
+}
+
+priv fn wave_close_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { WinmmExtHost } {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input != input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    if wave_buf_len(p) > 0u64 {
+        state.wave_ports.insert(handle, move p)
+        return WAVERR_STILLPLAYING
+    }
+    let _ = wave_port_stop(mut p)
+    let sid = p.stream_id
+    p.stream_id = 0u64
+    p.notifications.push(WaveNotif { msg: if input { WIM_CLOSE } else { WOM_CLOSE }, header: 0u64 })
+    if input {
+        WinmmExtHost.audio_in_close(sid)
+    } else {
+        WinmmExtHost.audio_out_close(sid)
+    }
+    let cb = p.callback
+    let notifs = std.mem.take(mut p.notifications)
+    wave_dispatch_notifs(cb, handle, notifs)
+    mm_callback_release(cb)
+    MMSYSERR_NOERROR
+}
+
+priv fn wave_reset_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input != input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    let status = wave_port_stop(mut p)
+    p.paused = false
+    if p.is_input {
+        if !WinmmExtHost.audio_in_reset(p.stream_id) {
+            p.failed = true
+        }
+    } else {
+        WinmmExtHost.audio_out_ring_clear(p.stream_id)
+        p.sent = 0u64
+        tempo_reset(mut p.tempo, 0u64)
+        p.index = 0u64
+        p.offset = 0u64
+        p.looping = .None
+    }
+    p.position = 0u64
+    wave_return_all_buffers(mut p)
+    let ret = if p.failed { MMSYSERR_NODRIVER } else { status }
+    let (cb, notifs, acq) = wave_take_notifs(mut p)
+    state.wave_ports.insert(handle, move p)
+    wave_finish_dispatch(mut state, handle, cb, notifs, acq)
+    ret
+}
+
+priv fn wave_prepare_impl(
+    mut state: WinmmExtState,
+    handle: u64,
+    hdr_va: u64,
+    size: u32,
+    input: bool,
+    prepare: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if size.to_u64() < WAVE_HEADER_SIZE || !mm_writable(hdr_va, WAVE_HEADER_SIZE) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input != input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    let old = guest_rd_u32(hdr_va + 24u64) ?? 0u32
+    let ret: u32 = MMSYSERR_NOERROR
+    if !prepare {
+        if (old & WHDR_INQUEUE) != 0u32 || wave_buf_has_header(p, hdr_va) {
+            ret = WAVERR_STILLPLAYING
+        } else if p.prepared.remove(hdr_va).is_none() && (old & WHDR_PREPARED) != 0u32 {
+            ret = WAVERR_UNPREPARED
+        } else {
+            let _ = guest_wr_u32(hdr_va + 24u64, old & (WHDR_PREPARED ^ std.u32.MAX))
+        }
+    } else if p.prepared.contains(hdr_va) {
+        ret = MMSYSERR_NOERROR
+    } else if (old & WHDR_PREPARED) != 0u32 {
+        ret = WAVERR_UNPREPARED
+    } else {
+        let data = guest_rd_u64(hdr_va) ?? 0u64
+        let bytes = guest_rd_u32(hdr_va + 8u64) ?? 0u32
+        if data == 0u64 || !mm_accessible(data, bytes.to_u64(), input) {
+            ret = MMSYSERR_INVALPARAM
+        } else {
+            p.prepared.insert(hdr_va, WavePrepared { data, bytes })
+            let _ = guest_wr_u32(hdr_va + 24u64, (old & ((WHDR_INQUEUE | WHDR_DONE) ^ std.u32.MAX)) | WHDR_PREPARED)
+        }
+    }
+    state.wave_ports.insert(handle, move p)
+    ret
+}
+
+priv fn wave_submit_impl(
+    mut state: WinmmExtState,
+    handle: u64,
+    hdr_va: u64,
+    size: u32,
+    input: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if size.to_u64() < WAVE_HEADER_SIZE || !mm_writable(hdr_va, WAVE_HEADER_SIZE) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input != input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    if p.failed {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_NODRIVER
+    }
+    let old = guest_rd_u32(hdr_va + 24u64) ?? 0u32
+    let .Some(prep) = p.prepared.lookup(hdr_va) else {
+        state.wave_ports.insert(handle, move p)
+        return WAVERR_UNPREPARED
+    }
+    let cur_data = guest_rd_u64(hdr_va) ?? 0u64
+    if (old & WHDR_PREPARED) == 0u32 || prep.data != cur_data {
+        state.wave_ports.insert(handle, move p)
+        return WAVERR_UNPREPARED
+    }
+    if (old & WHDR_INQUEUE) != 0u32 || wave_buf_has_header(p, hdr_va) {
+        state.wave_ports.insert(handle, move p)
+        return WAVERR_STILLPLAYING
+    }
+    let bytes = guest_rd_u32(hdr_va + 8u64) ?? 0u32
+    if bytes > prep.bytes || !mm_accessible(prep.data, bytes.to_u64(), input) {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALPARAM
+    }
+    let prev_hdr: u64 = if wave_buf_len(p) > 0u64 { p.buffers[p.buffers.len() - 1u64].header } else { 0u64 }
+    let loops = if (old & WHDR_BEGINLOOP) != 0u32 { guest_rd_u32(hdr_va + 28u64) ?? 0u32 } else { 0u32 }
+    p.buffers.push(WaveBuffer {
+        header: hdr_va
+        data: prep.data
+        frames: bytes.to_u64() / p.fmt.block_align.to_u64()
+        flags: old
+        loops
+        begin: .None
+        finish: .None
+    })
+    if input {
+        let _ = guest_wr_u32(hdr_va + 12u64, 0u32)
+    } else if prev_hdr == 0u64 && !p.paused {
+        let (gain, dev_vol) = mixer_gain_and_volume(state, p.endpoint_id)
+        let status = wave_port_start(mut p, gain, dev_vol)
+        if status != MMSYSERR_NOERROR {
+            let _ = try p.buffers.pop()
+            WinmmExtHost.audio_out_ring_clear(p.stream_id)
+            p.sent = p.position
+            tempo_reset(mut p.tempo, p.position)
+            p.index = 0u64
+            p.offset = 0u64
+            p.looping = .None
+            p.failed = WinmmExtHost.audio_out_is_invalid(p.stream_id)
+            state.wave_ports.insert(handle, move p)
+            return status
+        }
+    }
+    if prev_hdr != 0u64 {
+        let _ = guest_wr_u64(prev_hdr + 32u64, hdr_va)
+    }
+    let _ = guest_wr_u64(hdr_va + 32u64, 0u64)
+    let _ = guest_wr_u32(hdr_va + 24u64, (old & (WHDR_DONE ^ std.u32.MAX)) | WHDR_INQUEUE)
+    state.wave_ports.insert(handle, move p)
+    MMSYSERR_NOERROR
+}
+
+priv fn wave_break_loop_inner(mut p: WavePort) -> Result<(), u32> needs { WinmmExtHost } {
+    let position = wave_port_position(p)
+    let blen = wave_buf_len(p)
+    let active: Option<u64> = .None
+    for i in 0u64..blen {
+        let b = p.buffers[p.buf_head + i]
+        let started = match b.begin {
+            .Some(s) => s <= position
+            .None => false
+        }
+        let not_done = match b.finish {
+            .Some(e) => position < e
+            .None => true
+        }
+        if started && not_done {
+            active = .Some(i)
+            break
+        }
+    }
+    let .Some(start) = active else {
+        if blen > 0u64 {
+            let first = p.buffers[p.buf_head]
+            if first.begin.is_none() && (first.flags & WHDR_BEGINLOOP) != 0u32 {
+                first.loops = 1u32
+                p.buffers[p.buf_head] = first
+                let has_end = false
+                for i in 0u64..blen {
+                    if (p.buffers[p.buf_head + i].flags & WHDR_ENDLOOP) != 0u32 {
+                        has_end = true
+                        break
+                    }
+                }
+                if !has_end {
+                    let last = p.buffers[p.buffers.len() - 1u64]
+                    last.flags = last.flags | WHDR_ENDLOOP
+                    p.buffers[p.buffers.len() - 1u64] = last
+                }
+            }
+        }
+        return .Ok(())
+    }
+    let end = blen - 1u64
+    for i in start..blen {
+        if (p.buffers[p.buf_head + i].flags & WHDR_ENDLOOP) != 0u32 {
+            end = i
+            break
+        }
+    }
+    let eb = p.buffers[p.buf_head + end]
+    eb.flags = eb.flags | WHDR_ENDLOOP
+    p.buffers[p.buf_head + end] = eb
+    if p.index > end {
+        if p.looping is .Some(rep) {
+            if rep.start == start {
+                p.looping = .None
+                for i in start..=end {
+                    let b = p.buffers[p.buf_head + i]
+                    b.finish = .Some(p.sent)
+                    p.buffers[p.buf_head + i] = b
+                }
+                return .Ok(())
+            }
+        }
+    }
+    let begin = p.buffers[p.buf_head + start].begin ?? 0u64
+    let span: u64 = 0u64
+    for i in start..=end {
+        span += p.buffers[p.buf_head + i].frames
+    }
+    let limit = if span == 0u64 { begin } else { begin + ((position - begin) / span + 1u64) * span }
+    if p.buffers[p.buf_head + start].finish == .Some(limit) {
+        return .Ok(())
+    }
+    if limit > p.sent {
+        if p.looping is .Some(rep) {
+            p.looping = .Some(WaveLoop { start: rep.start, remaining: 1u32, first_frame: rep.first_frame })
+        }
+        return .Ok(())
+    }
+    let need_stop = p.running && (p.tempo.cursor >> 16) >= limit
+    if need_stop {
+        WinmmExtHost.audio_out_stop(p.stream_id)
+    }
+    p.position = wave_port_position(p)
+    let limit2 = if span == 0u64 { begin } else { begin + ((p.position - begin) / span + 1u64) * span }
+    let earlier = match p.buffers[p.buf_head + start].finish {
+        .Some(n) => limit2 < n
+        .None => true
+    }
+    if earlier && limit2 <= p.sent {
+        tempo_limit(mut p.tempo, p.stream_id, limit2)
+        p.sent = limit2
+        p.index = end + 1u64
+        p.offset = 0u64
+        p.looping = .None
+        for i in start..=end {
+            let b = p.buffers[p.buf_head + i]
+            b.finish = .Some(limit2)
+            p.buffers[p.buf_head + i] = b
+        }
+        for i in p.index..blen {
+            let b = p.buffers[p.buf_head + i]
+            b.begin = .None
+            b.finish = .None
+            p.buffers[p.buf_head + i] = b
+        }
+    } else if p.looping is .Some(rep) {
+        if rep.start == start {
+            p.looping = .Some(WaveLoop { start: rep.start, remaining: 1u32, first_frame: rep.first_frame })
+        }
+    }
+    if need_stop {
+        if !WinmmExtHost.audio_out_start(p.stream_id) {
+            return .Err(MMSYSERR_NODRIVER)
+        }
+    }
+    .Ok(())
+}
+
+priv fn wave_caps_impl(
+    state: WinmmExtState,
+    id: u64,
+    dst: u64,
+    size: u32,
+    input: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if dst == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let mapper = is_wave_mapper(id)
+    let name: str = ""
+    let has_port = false
+    if state.wave_ports.get_view(id) is .Some(p) {
+        if p.is_input == input {
+            name = p.endpoint_name.clone()
+            has_port = true
+        }
+    }
+    if !has_port {
+        let eps = wave_endpoints(input)
+        let idx = if mapper { 0u64 } else { id }
+        if idx >= eps.len() {
+            return MMSYSERR_BADDEVICEID
+        }
+        name = if mapper { "Sound Mapper" } else { eps[idx].name.clone() }
+    }
+    let bytes = make_zero_vec(84u64)
+    let tail = mm_caps_prefix(mut bytes, 0u64, name, wide)
+    let formats = if mapper { 0xFFFF_FFFFu32 } else { 0x000F_FFFFu32 }
+    put_le_u32(mut bytes, tail, formats)
+    put_le_u16(mut bytes, tail + 4u64, 2u16)
+    put_le_u32(mut bytes, tail + 8u64, 0x0000_002Fu32)
+    mm_copy_caps(dst, size, bytes.view_of(), tail + if input { 8u64 } else { 12u64 })
+}
+
+priv fn wave_get_id_impl(
+    state: WinmmExtState,
+    handle: u64,
+    out_va: u64,
+    input: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(out_va, 4u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(p) = state.wave_ports.get_view(handle) else { return MMSYSERR_INVALHANDLE }
+    if p.is_input != input {
+        return MMSYSERR_INVALHANDLE
+    }
+    let _ = guest_wr_u32(out_va, p.device_id)
+    MMSYSERR_NOERROR
+}
+
+priv fn wave_position_impl(
+    mut state: WinmmExtState,
+    handle: u64,
+    dst: u64,
+    size: u32,
+    input: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if size == 0u32 || dst == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    if size < 12u32 {
+        return MMSYSERR_ERROR
+    }
+    if !mm_writable(dst, 8u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input != input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    if p.failed {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_NODRIVER
+    }
+    let frames = (wave_port_position(p) & 0xFFFF_FFFFu64).to_u32()
+    let req_type = guest_rd_u32(dst) ?? 0u32
+    let value = if req_type == 2u32 {
+        frames
+    } else {
+        let _ = guest_wr_u32(dst, 4u32)
+        wrapping_mul_u32(frames, p.fmt.block_align.to_u32())
+    }
+    let _ = guest_wr_u32(dst + 4u64, value)
+    state.wave_ports.insert(handle, move p)
+    MMSYSERR_NOERROR
+}
+
+@overflow(wrap)
+priv fn wrapping_mul_u32(a: u32, b: u32) -> u32 {
+    a * b
+}
+
+pub fn mm_endpoint_interface(
+    endpoint_opt: Option<(u64, str, bool)>,
+    msg: u32,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let iface: str = ""
+    if endpoint_opt is .Some((id, ep_id, is_capture)) {
+        if is_capture && id != 0u64 {
+            return MMSYSERR_NOTSUPPORTED
+        }
+        let cls = if is_capture { DEVINTERFACE_AUDIO_CAPTURE_STR } else { DEVINTERFACE_AUDIO_RENDER_STR }
+        iface = "\\\\?\\SWD#MMDEVAPI#$ep_id#$cls"
+    }
+    let bytes = win32_rt_base.utf8_to_utf16le_z(iface)
+    let sz = bytes.len()
+    if msg == 0x080Du32 {
+        if !mm_writable(p1, 4u64) {
+            return MMSYSERR_INVALPARAM
+        }
+        let _ = guest_wr_u32(p1, sz.to_u32())
+    } else {
+        if p2 < sz || !mm_writable(p1, sz) {
+            return MMSYSERR_INVALPARAM
+        }
+        let _ = guest_write_bytes(p1, bytes.view_of())
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn wave_message_impl(
+    state: WinmmExtState,
+    id: u64,
+    msg: u32,
+    p1: u64,
+    p2: u64,
+    input: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if id > 0xFFFFu64 && !is_wave_mapper(id) {
+        if state.wave_ports.get_view(id) is .Some(p) {
+            if p.is_input == input {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+        return MMSYSERR_INVALHANDLE
+    }
+    if msg == 0x2015u32 || msg == 0x2017u32 {
+        let eps = wave_endpoints(input)
+        if !is_wave_mapper(id) && id >= eps.len() {
+            return MMSYSERR_INVALHANDLE
+        }
+        let pref: Option<u32> = if eps.is_empty() { .None } else { .Some(0u32) }
+        return mm_preferred(pref, p1, p2)
+    }
+    if msg == 0x080Cu32 || msg == 0x080Du32 {
+        if is_wave_mapper(id) {
+            return mm_endpoint_interface(.None, msg, p1, p2)
+        }
+        let eps = wave_endpoints(input)
+        if id >= eps.len() {
+            return MMSYSERR_INVALHANDLE
+        }
+        return mm_endpoint_interface(.Some((id, eps[id].id.clone(), eps[id].is_capture)), msg, p1, p2)
+    }
+    if msg == 0x0805u32 || msg == 0x0811u32 || msg == 0x0812u32 {
+        let eps = wave_endpoints(input)
+        if id >= eps.len() {
+            return MMSYSERR_INVALHANDLE
+        }
+        if msg == 0x0805u32 {
+            return MMSYSERR_NOERROR
+        }
+        let bytes = win32_rt_base.utf8_to_utf16le_z(eps[id].id)
+        let len = bytes.len()
+        if msg == 0x0812u32 {
+            if !mm_writable(p1, 8u64) {
+                return MMSYSERR_INVALPARAM
+            }
+            let _ = guest_wr_u64(p1, len)
+        } else {
+            if p2 < len {
+                return MMSYSERR_ERROR
+            }
+            if !mm_writable(p1, len) {
+                return MMSYSERR_INVALPARAM
+            }
+            let _ = guest_write_bytes(p1, bytes.view_of())
+        }
+        return MMSYSERR_NOERROR
+    }
+    MMSYSERR_NOTSUPPORTED
+}
+
+// --- Public waveOut exports (plus wave_out_get_num_devs for internal/host use) ---
+
+pub fn wave_out_get_num_devs() -> u32 needs { WinmmExtHost } {
+    wave_endpoints(false).len().to_u32()
+}
+
+pub fn wave_out_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_open_impl(mut state, out_va, id, fmt_va, cb, inst, flags, false)
+}
+
+pub fn wave_out_close(mut state: WinmmExtState, handle: u64) -> u32 needs { WinmmExtHost } {
+    wave_close_impl(mut state, handle, false)
+}
+
+pub fn wave_out_prepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_prepare_impl(mut state, handle, hdr, size, false, true)
+}
+
+pub fn wave_out_unprepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_prepare_impl(mut state, handle, hdr, size, false, false)
+}
+
+pub fn wave_out_write(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_submit_impl(mut state, handle, hdr, size, false)
+}
+
+pub fn wave_out_pause(mut state: WinmmExtState, handle: u64) -> u32 needs { WinmmExtHost } {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    p.paused = true
+    let ret = wave_port_stop(mut p)
+    state.wave_ports.insert(handle, move p)
+    ret
+}
+
+pub fn wave_out_restart(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    if p.failed {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_NODRIVER
+    }
+    p.paused = false
+    let status: u32 = if wave_buf_len(p) == 0u64 {
+        MMSYSERR_NOERROR
+    } else {
+        let (gain, dev_vol) = mixer_gain_and_volume(state, p.endpoint_id)
+        wave_port_start(mut p, gain, dev_vol)
+    }
+    let cb = mm_callback_none()
+    let notifs: Vec<WaveNotif> = []
+    let acq = false
+    if status == MMSYSERR_NODRIVER {
+        wave_port_lose_device(mut p)
+        let (c, ns, a) = wave_take_notifs(mut p)
+        cb = c
+        notifs = move ns
+        acq = a
+    }
+    state.wave_ports.insert(handle, move p)
+    wave_finish_dispatch(mut state, handle, cb, notifs, acq)
+    status
+}
+
+pub fn wave_out_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_reset_impl(mut state, handle, false)
+}
+
+pub fn wave_out_break_loop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    if p.failed {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_NODRIVER
+    }
+    let status = match wave_break_loop_inner(mut p) {
+        .Ok(()) => MMSYSERR_NOERROR
+        .Err(e) => e
+    }
+    let cb = mm_callback_none()
+    let notifs: Vec<WaveNotif> = []
+    let acq = false
+    if status == MMSYSERR_NODRIVER {
+        wave_port_lose_device(mut p)
+        let (c, ns, a) = wave_take_notifs(mut p)
+        cb = c
+        notifs = move ns
+        acq = a
+    }
+    state.wave_ports.insert(handle, move p)
+    wave_finish_dispatch(mut state, handle, cb, notifs, acq)
+    status
+}
+
+priv fn wave_get_ratio(state: WinmmExtState, handle: u64, dst: u64, pitch: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(dst, 4u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(p) = state.wave_ports.get_view(handle) else { return MMSYSERR_INVALHANDLE }
+    if p.is_input {
+        return MMSYSERR_INVALHANDLE
+    }
+    let _ = guest_wr_u32(dst, if pitch { p.tempo.pitch } else { p.tempo.rate })
+    MMSYSERR_NOERROR
+}
+
+priv fn wave_set_ratio(mut state: WinmmExtState, handle: u64, value: u32, pitch: bool) -> u32 {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    let ret = tempo_set(mut p.tempo, pitch, value)
+    state.wave_ports.insert(handle, move p)
+    ret
+}
+
+pub fn wave_out_get_pitch(state: WinmmExtState, handle: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_get_ratio(state, handle, dst, true)
+}
+
+pub fn wave_out_set_pitch(mut state: WinmmExtState, handle: u64, value: u32) -> u32 {
+    wave_set_ratio(mut state, handle, value, true)
+}
+
+pub fn wave_out_get_playback_rate(state: WinmmExtState, handle: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_get_ratio(state, handle, dst, false)
+}
+
+pub fn wave_out_set_playback_rate(mut state: WinmmExtState, handle: u64, value: u32) -> u32 {
+    wave_set_ratio(mut state, handle, value, false)
+}
+
+pub fn wave_out_set_volume(mut state: WinmmExtState, handle: u64, volume: u32) -> u32 needs { WinmmExtHost } {
+    if handle <= 0xFFFFu64 || is_wave_mapper(handle) {
+        let eps = wave_endpoints(false)
+        let idx = if is_wave_mapper(handle) { 0u64 } else { handle }
+        if idx >= eps.len() {
+            return MMSYSERR_INVALHANDLE
+        }
+        mixer_set_device_volume(mut state, eps[idx].id.clone(), volume)
+        return MMSYSERR_NOERROR
+    }
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if p.is_input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    p.volume = volume
+    state.wave_ports.insert(handle, move p)
+    MMSYSERR_NOERROR
+}
+
+pub fn wave_out_get_volume(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    if !mm_writable(out_va, 4u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    if handle <= 0xFFFFu64 || is_wave_mapper(handle) {
+        let eps = wave_endpoints(false)
+        let idx = if is_wave_mapper(handle) { 0u64 } else { handle }
+        if idx >= eps.len() {
+            return MMSYSERR_INVALHANDLE
+        }
+        let (_, vol) = mixer_gain_and_volume(state, eps[idx].id)
+        let _ = guest_wr_u32(out_va, vol)
+        return MMSYSERR_NOERROR
+    }
+    let .Some(p) = state.wave_ports.get_view(handle) else { return MMSYSERR_INVALHANDLE }
+    if p.is_input {
+        return MMSYSERR_INVALHANDLE
+    }
+    let _ = guest_wr_u32(out_va, p.volume)
+    MMSYSERR_NOERROR
+}
+
+pub fn wave_out_get_position(mut state: WinmmExtState, handle: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_position_impl(mut state, handle, dst, size, false)
+}
+
+pub fn wave_out_get_id(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_get_id_impl(state, handle, out_va, false)
+}
+
+pub fn wave_out_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_caps_impl(state, id, dst, size, false, false)
+}
+
+pub fn wave_out_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_caps_impl(state, id, dst, size, false, true)
+}
+
+pub fn wave_out_message(mut state: WinmmExtState, id: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_message_impl(state, id, msg, p1, p2, false)
+}
+
+// --- Public waveIn exports (plus wave_in_get_num_devs for internal/host use) ---
+
+pub fn wave_in_get_num_devs() -> u32 needs { WinmmExtHost } {
+    wave_endpoints(true).len().to_u32()
+}
+
+pub fn wave_in_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_caps_impl(state, id, dst, size, true, false)
+}
+
+pub fn wave_in_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_caps_impl(state, id, dst, size, true, true)
+}
+
+pub fn wave_in_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_open_impl(mut state, out_va, id, fmt_va, cb, inst, flags, true)
+}
+
+pub fn wave_in_close(mut state: WinmmExtState, handle: u64) -> u32 needs { WinmmExtHost } {
+    wave_close_impl(mut state, handle, true)
+}
+
+pub fn wave_in_prepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_prepare_impl(mut state, handle, hdr, size, true, true)
+}
+
+pub fn wave_in_unprepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_prepare_impl(mut state, handle, hdr, size, true, false)
+}
+
+pub fn wave_in_add_buffer(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_submit_impl(mut state, handle, hdr, size, true)
+}
+
+pub fn wave_in_start(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if !p.is_input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    let ret = wave_port_start(mut p, 1.0f64, 0xFFFF_FFFFu32)
+    state.wave_ports.insert(handle, move p)
+    ret
+}
+
+pub fn wave_in_stop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
+    let p = move p_raw
+    if !p.is_input {
+        state.wave_ports.insert(handle, move p)
+        return MMSYSERR_INVALHANDLE
+    }
+    let status = wave_port_stop(mut p)
+    let (gain, dev_vol) = mixer_gain_and_volume(state, p.endpoint_id)
+    wave_port_tick(mut p, gain, dev_vol)
+    if p.captured != 0u64 && wave_buf_len(p) > 0u64 {
+        wave_complete_front(mut p)
+    }
+    let ret = if p.failed { MMSYSERR_NODRIVER } else { status }
+    let (cb, notifs, acq) = wave_take_notifs(mut p)
+    state.wave_ports.insert(handle, move p)
+    wave_finish_dispatch(mut state, handle, cb, notifs, acq)
+    ret
+}
+
+pub fn wave_in_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_reset_impl(mut state, handle, true)
+}
+
+pub fn wave_in_get_position(mut state: WinmmExtState, handle: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_position_impl(mut state, handle, dst, size, true)
+}
+
+pub fn wave_in_get_id(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_get_id_impl(state, handle, out_va, true)
+}
+
+pub fn wave_in_message(mut state: WinmmExtState, id: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+    wave_message_impl(state, id, msg, p1, p2, true)
+}
