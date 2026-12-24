@@ -1,0 +1,858 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Mock host harness and DER/PE/key fixtures for win32_crypt32_b unit tests
+// (adapted from Wine 12.0-rc2 dlls/crypt32/ specifications, LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// and the Wine project authors.
+
+/// Shared test fixtures and stateful `MockHost` implementing `Crypt32BHost`
+/// for `win32_crypt32_b_tests.blood`.
+namespace win32_crypt32_b
+
+priv const MOCK_CB_ASYNC_FREE_1: u64 = 0x7100_0010u64
+priv const MOCK_CB_ASYNC_FREE_2: u64 = 0x7100_0020u64
+priv const MOCK_CB_LRU_FREE: u64 = 0x7100_0100u64
+priv const MOCK_CB_LRU_REMOVAL: u64 = 0x7100_0110u64
+priv const MOCK_CB_LRU_HASH: u64 = 0x7100_0120u64
+
+priv const MOCK_CAPI_PROV: u64 = 0x0000_0000_0100_0010u64
+priv const MOCK_CAPI_PROV_ALT: u64 = 0x0000_0000_0100_0020u64
+priv const MOCK_CAPI_KEY: u64 = 0x0000_0000_0100_0100u64
+priv const MOCK_CNG_PROV: u64 = 0x0000_0000_0200_0010u64
+priv const MOCK_CNG_KEY: u64 = 0x0000_0000_0200_0100u64
+priv const MOCK_EXT_MSG: u64 = 0x0000_0000_0300_0010u64
+priv const MOCK_EXT_STORE: u64 = 0x0000_0000_0300_0100u64
+priv const MOCK_FILE_HANDLE_BASE: u64 = 0x0000_0000_0400_0010u64
+
+priv struct MockHostState {
+    tid: u32
+    now_ft: u64
+    next_id: u64
+    verify_cert_ok: Option<bool>
+    signer_ok: bool
+    signer_cert_va: u64
+    signer_index: u32
+    signer_err: u32
+    serial_seed: u8
+    use_zero_serial: bool
+    capi_pub_blob: Vec<u8>
+    capi_sig_bytes: Vec<u8>
+    capi_container: str
+    capi_prov_name: str
+    capi_refs: u64
+    capi_releases: u64
+    cng_pub_blob: Vec<u8>
+    cng_sig_bytes: Vec<u8>
+    cng_key_name: str
+    cng_key_machine: bool
+    cng_retains: u64
+    cng_frees: u64
+    hash_calls: u64
+    hash_fail: bool
+    asn1_enc_closed: u64
+    asn1_dec_closed: u64
+    ext_msg_closed: u64
+    ext_store_dups: u64
+    ext_store_closes: u64
+    ext_cert_frees: u64
+    ext_msg_exists: bool
+    ext_store_dup_ok: bool
+    sip_load_ok: bool
+    file_read_calls: u64
+    files_by_path: Map<str, Vec<u8>>
+    files_by_handle: Map<u64, Vec<u8>>
+    file_paths_by_handle: Map<u64, str>
+    cb_events: Vec<(u64, u64, u64)>
+    lru_hash_override: u32
+    use_lru_hash_override: bool
+    encode_obj_bytes: Vec<u8>
+    bad_addrs: Set<u64>
+    heap_sizes: Map<u64, u64>
+    capi_store_names: Vec<str>
+    last_capi_alg: u32
+    last_capi_spec: u32
+    last_capi_data_len: u64
+    last_cng_alg: str
+    last_cng_pkcs1: bool
+    last_cng_digest_len: u64
+}
+
+priv fn mock_host_state_new() -> MockHostState {
+    MockHostState {
+        tid: 11u32
+        // 2025-01-01T00:00:00Z as Windows FILETIME.
+        now_ft: 133_801_632_000_000_000u64
+        next_id: 0x0500_0000u64
+        verify_cert_ok: .Some(true)
+        signer_ok: true
+        signer_cert_va: 0u64
+        signer_index: 0u32
+        signer_err: CRYPT_E_NO_CTL_SIGNER
+        serial_seed: 0x12u8
+        use_zero_serial: false
+        capi_pub_blob: test_rsa_csp_blob()
+        capi_sig_bytes: [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        capi_container: "test-container"
+        capi_prov_name: DEFAULT_STRONG_CSP
+        capi_refs: 0u64
+        capi_releases: 0u64
+        cng_pub_blob: test_cng_rsa_blob()
+        cng_sig_bytes: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+        cng_key_name: "test-cng-key"
+        cng_key_machine: false
+        cng_retains: 0u64
+        cng_frees: 0u64
+        hash_calls: 0u64
+        hash_fail: false
+        asn1_enc_closed: 0u64
+        asn1_dec_closed: 0u64
+        ext_msg_closed: 0u64
+        ext_store_dups: 0u64
+        ext_store_closes: 0u64
+        ext_cert_frees: 0u64
+        ext_msg_exists: true
+        ext_store_dup_ok: true
+        sip_load_ok: true
+        file_read_calls: 0u64
+        files_by_path: Map.new()
+        files_by_handle: Map.new()
+        file_paths_by_handle: Map.new()
+        cb_events: []
+        lru_hash_override: 0u32
+        use_lru_hash_override: false
+        encode_obj_bytes: [0x04u8, 0x03u8, 0x01u8, 0x02u8, 0x03u8]
+        bad_addrs: Set.new()
+        heap_sizes: Map.new()
+        capi_store_names: ["MY", "CustomCapi"]
+        last_capi_alg: 0u32
+        last_capi_spec: 0u32
+        last_capi_data_len: 0u64
+        last_cng_alg: ""
+        last_cng_pkcs1: false
+        last_cng_digest_len: 0u64
+    }
+}
+
+priv fn mock_release(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+@overflow(wrap)
+priv fn mock_hash_step(acc: u64, b: u8) -> u64 {
+    (acc ^ b.to_u64()) * 1099511628211u64
+}
+
+/// Deterministic non-cryptographic digest for unit tests only.
+priv fn mock_digest(alg: u32, data: [u8]) -> Option<Vec<u8>> {
+    let out_len = match alg {
+        HASH_ALG_MD5 => 16u64
+        HASH_ALG_SHA1 => 20u64
+        HASH_ALG_SHA256 => 32u64
+        HASH_ALG_SHA384 => 48u64
+        HASH_ALG_SHA512 => 64u64
+        _ => return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    let h = 14695981039346656037u64 ^ alg.to_u64()
+    for i in 0u64..data.len() {
+        h = mock_hash_step(h, data[i])
+    }
+    for i in 0u64..out_len {
+        h = mock_hash_step(h, (i & 0xFFu64).to_u8())
+        out.push(((h >> 32u64) & 0xFFu64).to_u8())
+    }
+    .Some(move out)
+}
+
+priv fn mock_next_handle(mut m: MockHostState) -> u64 {
+    let v = m.next_id
+    m.next_id += 8u64
+    v
+}
+
+priv fn mock_cstr_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv layer MockHost(
+    move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+): Crypt32BHost {
+    defer mock_release(move sh)
+
+    fn is_readable(addr: u64, len: u64) -> bool {
+        if !default_va_accessible(addr, len) { return false }
+        std.sync.Shared.with_mutex(sh) { mut m => !m.bad_addrs.contains(addr) }
+    }
+    fn is_writable(addr: u64, len: u64) -> bool {
+        if !default_va_accessible(addr, len) { return false }
+        std.sync.Shared.with_mutex(sh) { mut m => !m.bad_addrs.contains(addr) }
+    }
+    fn is_valid_callback(va: u64) -> bool {
+        va >= 0x7100_0000u64 && va < 0x7200_0000u64
+    }
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, _a2: u64, _a3: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.cb_events.push((fn_va, a0, a1))
+            if fn_va == MOCK_CB_LRU_HASH && m.use_lru_hash_override {
+                return .Some(m.lru_hash_override.to_u64())
+            }
+            .Some(1u64)
+        }
+    }
+    fn heap_alloc_size(addr: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.heap_sizes.lookup(addr) }
+    }
+    fn current_tid() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.tid } }
+    fn now_filetime() -> u64 { std.sync.Shared.with_mutex(sh) { mut m => m.now_ft } }
+
+    fn hash_bytes(alg: u32, data: [u8]) -> Option<Vec<u8>> {
+        let fail_it = std.sync.Shared.with_mutex(sh) { mut m =>
+            m.hash_calls += 1u64
+            m.hash_fail
+        }
+        if fail_it { return .None }
+        mock_digest(alg, data)
+    }
+    fn random_bytes(len: u32) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let out = Vec.zeroed_u8(len.to_u64())
+            if !m.use_zero_serial && len > 0u32 {
+                for i in 0u64..len.to_u64() {
+                    out[i] = (m.serial_seed.to_u64() + i).to_u8()
+                }
+            }
+            .Some(move out)
+        }
+    }
+    fn verify_cert_signature(_subject_der: [u8], _issuer_der: [u8]) -> Option<bool> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.verify_cert_ok }
+    }
+
+    fn capi_acquire_context(
+        _has_container: bool,
+        _container: str,
+        _has_prov_name: bool,
+        _prov_name: str,
+        _prov_type: u32,
+        _flags: u32,
+    ) -> HostU64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.capi_refs += 1u64
+            HostU64.success(MOCK_CAPI_PROV_ALT)
+        }
+    }
+    fn capi_context_add_ref(hprov: u64) -> HostStatus {
+        if hprov != MOCK_CAPI_PROV && hprov != MOCK_CAPI_PROV_ALT {
+            return HostStatus.fail(ERROR_INVALID_HANDLE)
+        }
+        std.sync.Shared.with_mutex(sh) { mut m => m.capi_refs += 1u64 }
+        HostStatus.success()
+    }
+    fn capi_release_context(_hprov: u64) -> HostStatus {
+        std.sync.Shared.with_mutex(sh) { mut m => m.capi_releases += 1u64 }
+        HostStatus.success()
+    }
+    fn capi_gen_key(hprov: u64, _algid: u32, _flags: u32) -> HostU64 {
+        if hprov == 0u64 { return HostU64.fail(ERROR_INVALID_HANDLE) }
+        HostU64.success(MOCK_CAPI_KEY)
+    }
+    fn capi_get_user_key(hprov: u64, key_spec: u32) -> HostU64 {
+        if (hprov == MOCK_CAPI_PROV || hprov == MOCK_CAPI_PROV_ALT) && (key_spec == 1u32 || key_spec == 2u32) {
+            return HostU64.success(MOCK_CAPI_KEY)
+        }
+        HostU64.fail(NTE_NO_KEY)
+    }
+    fn capi_export_public_key(hkey: u64) -> HostBytes {
+        if hkey != MOCK_CAPI_KEY { return HostBytes.fail(ERROR_INVALID_HANDLE) }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            HostBytes.success(clone_bytes(m.capi_pub_blob.view_of()))
+        }
+    }
+    fn capi_destroy_key(_hkey: u64) -> HostStatus { HostStatus.success() }
+    fn capi_get_prov_param(_hprov: u64, param: u32) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            match param {
+                6u32 => HostBytes.success(mock_cstr_bytes(m.capi_container))
+                4u32 => HostBytes.success(mock_cstr_bytes(m.capi_prov_name))
+                16u32 => HostBytes.success(u32_to_le_vec(1u32))
+                27u32 => HostBytes.success(u32_to_le_vec(0u32))
+                _ => HostBytes.fail(ERROR_INVALID_PARAMETER)
+            }
+        }
+    }
+    fn capi_set_prov_param(_hprov: u64, _param: u32, _data_va: u64, _flags: u32) -> HostStatus {
+        HostStatus.success()
+    }
+    fn capi_sign_hash(_hprov: u64, algid: u32, key_spec: u32, data: [u8]) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.last_capi_alg = algid
+            m.last_capi_spec = key_spec
+            m.last_capi_data_len = data.len()
+            HostBytes.success(clone_bytes(m.capi_sig_bytes.view_of()))
+        }
+    }
+    fn capi_system_store_names(_machine: bool) -> HostStrings {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let out: Vec<str> = []
+            for i in 0u64..m.capi_store_names.len() { out.push(m.capi_store_names[i].clone()) }
+            HostStrings.success(move out)
+        }
+    }
+
+    fn ncrypt_is_key_handle(handle: u64) -> bool { handle == MOCK_CNG_KEY }
+    fn ncrypt_retain_key(handle: u64) -> bool {
+        if handle != MOCK_CNG_KEY { return false }
+        std.sync.Shared.with_mutex(sh) { mut m => m.cng_retains += 1u64 }
+        true
+    }
+    fn ncrypt_free_object(_handle: u64) -> HostStatus {
+        std.sync.Shared.with_mutex(sh) { mut m => m.cng_frees += 1u64 }
+        HostStatus.success()
+    }
+    fn ncrypt_open_storage_provider(_has_name: bool, _name: str) -> HostU64 {
+        HostU64.success(MOCK_CNG_PROV)
+    }
+    fn ncrypt_open_key(hprov: u64, name: str, _flags: u32) -> HostU64 {
+        if hprov != MOCK_CNG_PROV { return HostU64.fail(ERROR_INVALID_HANDLE) }
+        let want = std.sync.Shared.with_mutex(sh) { mut m => m.cng_key_name.clone() }
+        if name == want { HostU64.success(MOCK_CNG_KEY) } else { HostU64.fail(NTE_BAD_KEYSET) }
+    }
+    fn ncrypt_export_public_blob(hkey: u64) -> HostBytes {
+        if hkey != MOCK_CNG_KEY { return HostBytes.fail(ERROR_INVALID_HANDLE) }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            HostBytes.success(clone_bytes(m.cng_pub_blob.view_of()))
+        }
+    }
+    fn ncrypt_key_name(hkey: u64) -> HostKeyName {
+        if hkey != MOCK_CNG_KEY {
+            return HostKeyName { ok: false, has_name: false, name: "", machine: false }
+        }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            HostKeyName { ok: true, has_name: true, name: m.cng_key_name.clone(), machine: m.cng_key_machine }
+        }
+    }
+    fn ncrypt_sign_hash(_hkey: u64, hash_alg_name: str, digest: [u8], pkcs1: bool) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.last_cng_alg = hash_alg_name.clone()
+            m.last_cng_pkcs1 = pkcs1
+            m.last_cng_digest_len = digest.len()
+            HostBytes.success(clone_bytes(m.cng_sig_bytes.view_of()))
+        }
+    }
+
+    fn msasn1_create_encoder(_module_va: u64) -> HostU64 {
+        std.sync.Shared.with_mutex(sh) { mut m => HostU64.success(mock_next_handle(mut m)) }
+    }
+    fn msasn1_close_encoder(_enc_va: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.asn1_enc_closed += 1u64 }
+    }
+    fn msasn1_create_decoder(_module_va: u64) -> HostU64 {
+        std.sync.Shared.with_mutex(sh) { mut m => HostU64.success(mock_next_handle(mut m)) }
+    }
+    fn msasn1_close_decoder(_dec_va: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.asn1_dec_closed += 1u64 }
+    }
+
+    fn file_open_read(win_path: str) -> HostU64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let data_opt: Option<Vec<u8>> = match m.files_by_path.get_view(win_path) {
+                .Some(d) => .Some(clone_bytes(d.view_of()))
+                .None => .None
+            }
+            match move data_opt {
+                .Some(d) => {
+                    let h = mock_next_handle(mut m)
+                    m.files_by_handle.insert(h, move d)
+                    m.file_paths_by_handle.insert(h, win_path.clone())
+                    HostU64.success(h)
+                }
+                .None => HostU64.fail(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn file_close(handle: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.files_by_handle.remove(handle)
+            let _ = m.file_paths_by_handle.remove(handle)
+        }
+    }
+    fn file_info(handle: u64) -> HostFileInfo {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(d) = m.files_by_handle.get_view(handle) else {
+                return HostFileInfo.fail(ERROR_INVALID_HANDLE)
+            }
+            let wp = ""
+            if m.file_paths_by_handle.lookup(handle) is .Some(p) { wp = move p }
+            HostFileInfo {
+                ok: true
+                err: 0u32
+                is_disk: true
+                is_file: true
+                is_overlapped: false
+                delete_on_close: false
+                access: 0x8000_0000u32
+                attributes: 0x20u32
+                len: d.len()
+                win_path: move wp
+            }
+        }
+    }
+    fn file_read_at(handle: u64, offset: u64, len: u64) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.file_read_calls += 1u64
+            let .Some(d) = m.files_by_handle.get_view(handle) else {
+                return HostBytes.fail(ERROR_INVALID_HANDLE)
+            }
+            if offset >= d.len() { return HostBytes.success([]) }
+            let avail = d.len() - offset
+            let take = if len < avail { len } else { avail }
+            HostBytes.success(clone_bytes(d.view_of()[offset..offset + take]))
+        }
+    }
+    fn file_resolve_absolute(win_path: str) -> Option<str> { .Some(win_path.clone()) }
+    fn sip_load(_guid_lo: u64, _guid_hi: u64, _flags: u32, _cb_size: u32) -> HostSipDispatch {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.sip_load_ok {
+                return HostSipDispatch {
+                    ok: false, err: TRUST_E_SUBJECT_FORM_UNKNOWN,
+                    h_sip: 0u64, pf_get: 0u64, pf_put: 0u64, pf_create: 0u64, pf_verify: 0u64, pf_remove: 0u64
+                }
+            }
+            HostSipDispatch {
+                ok: true, err: 0u32,
+                h_sip: 0x1111u64, pf_get: 0x2222u64, pf_put: 0x3333u64,
+                pf_create: 0x4444u64, pf_verify: 0x5555u64, pf_remove: 0x6666u64
+            }
+        }
+    }
+
+    fn crypt_encode_object(_encoding: u32, _struct_type_va: u64, _info_va: u64) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            HostBytes.success(clone_bytes(m.encode_obj_bytes.view_of()))
+        }
+    }
+    fn crypt_msg_open_decode(_encoding: u32, _data: [u8]) -> HostU64 {
+        std.sync.Shared.with_mutex(sh) { mut m => HostU64.success(mock_next_handle(mut m)) }
+    }
+    fn crypt_msg_has(hmsg: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => hmsg == MOCK_EXT_MSG && m.ext_msg_exists }
+    }
+    fn crypt_msg_close(_hmsg: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.ext_msg_closed += 1u64 }
+    }
+    fn crypt_msg_get_and_verify_signer(
+        _hmsg: u64,
+        _signer_count: u32,
+        _signer_stores_va: u64,
+        _flags: u32,
+    ) -> HostSignerResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.signer_ok {
+                HostSignerResult { ok: true, err: 0u32, signer_cert_va: m.signer_cert_va, signer_index: m.signer_index }
+            } else {
+                HostSignerResult { ok: false, err: m.signer_err, signer_cert_va: 0u64, signer_index: 0u32 }
+            }
+        }
+    }
+    fn ext_cert_free(_ctx_va: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.ext_cert_frees += 1u64 }
+    }
+    fn ext_cert_create(_encoding: u32, _der: [u8]) -> HostU64 {
+        HostU64.fail(ERROR_NOT_SUPPORTED)
+    }
+    fn ext_cert_get_prop(_ctx_va: u64, _prop_id: u32) -> HostBytes {
+        HostBytes.fail(CRYPT_E_NOT_FOUND)
+    }
+    fn ext_cert_set_prop(_ctx_va: u64, _prop_id: u32, _is_delete: bool, _data: [u8]) -> HostStatus {
+        HostStatus.fail(ERROR_NOT_SUPPORTED)
+    }
+    fn ext_cert_add_to_store(_store: u64, _ctx_va: u64, _disposition: u32) -> HostU64 {
+        HostU64.fail(ERROR_NOT_SUPPORTED)
+    }
+    fn ext_cert_is_read_only(_ctx_va: u64) -> bool { false }
+    fn ext_store_duplicate(store: u64) -> bool {
+        if store != MOCK_EXT_STORE { return false }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.ext_store_dup_ok { return false }
+            m.ext_store_dups += 1u64
+            true
+        }
+    }
+    fn ext_store_close(_store: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.ext_store_closes += 1u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest memory & call helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_test_pages(count: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0u64 { 4096u64 } else { ps }
+    let len = unit * count
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    write_bytes_slice(va, raw.view_of())
+    wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..u.len() { wr_u16(va + i * 2u64, u[i]) }
+    wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, vals[i])
+    }
+}
+
+priv fn wr_blob(blob_va: u64, data_va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    write_bytes_slice(data_va, data)
+    wr_u32(blob_va, data.len().to_u32())
+    wr_u64(blob_va + 8u64, data_va)
+}
+
+priv fn call_by_name(
+    mut st: Crypt32BState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let .Some(id) = export_id_by_name(name) else { assert false; return 0u64 }
+    let .Some(va) = export_token(id) else { assert false; return 0u64 }
+    let .Some(r) = dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Minimal DER / key / PE / CAB fixtures
+// ---------------------------------------------------------------------------
+
+priv fn test_dn(cn: str) -> Vec<u8> {
+    let oid_cn: [u8; 3] = [0x55u8, 0x04u8, 0x03u8]
+    let o = encode_der_tlv(0x06u8, oid_cn)
+    let raw = std.bytes.of_str(cn)
+    let v = encode_der_tlv(0x0Cu8, raw.view_of())
+    let atv_b = std.bytes.Bytes.new()
+    atv_b.push_bytes(o.view_of())
+    atv_b.push_bytes(v.view_of())
+    let atv = encode_der_tlv(0x30u8, atv_b.view_of())
+    let rdn = encode_der_tlv(0x31u8, atv.view_of())
+    encode_der_tlv(0x30u8, rdn.view_of())
+}
+
+priv fn test_rsa_alg_id() -> Vec<u8> {
+    let oid: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 1u8, 1u8, 1u8]
+    let o = encode_der_tlv(0x06u8, oid)
+    let n = encode_der_tlv(0x05u8, [])
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(o.view_of())
+    b.push_bytes(n.view_of())
+    encode_der_tlv(0x30u8, b.view_of())
+}
+
+priv fn test_sha256_rsa_alg_id() -> Vec<u8> {
+    let oid: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 1u8, 1u8, 11u8]
+    let o = encode_der_tlv(0x06u8, oid)
+    let n = encode_der_tlv(0x05u8, [])
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(o.view_of())
+    b.push_bytes(n.view_of())
+    encode_der_tlv(0x30u8, b.view_of())
+}
+
+priv fn test_rsa_spki() -> Vec<u8> {
+    let mod_bytes: [u8; 4] = [0xC1u8, 0x22u8, 0x33u8, 0x44u8]
+    let exp_bytes: [u8; 3] = [0x01u8, 0x00u8, 0x01u8]
+    let m = encode_der_uint_be(mod_bytes)
+    let e = encode_der_uint_be(exp_bytes)
+    let kb = std.bytes.Bytes.new()
+    kb.push_bytes(m.view_of())
+    kb.push_bytes(e.view_of())
+    let kseq = encode_der_tlv(0x30u8, kb.view_of())
+    let bs_b = std.bytes.Bytes.new()
+    bs_b.push_byte(0u8)
+    bs_b.push_bytes(kseq.view_of())
+    let bs = encode_der_tlv(0x03u8, bs_b.view_of())
+    let alg = test_rsa_alg_id()
+    let sb = std.bytes.Bytes.new()
+    sb.push_bytes(alg.view_of())
+    sb.push_bytes(bs.view_of())
+    encode_der_tlv(0x30u8, sb.view_of())
+}
+
+/// Minimal `PUBLICKEYBLOB` (`RSA1`, 32-bit modulus `0xC1223344` BE -> LE `44 33 22 C1`, e=65537).
+priv fn test_rsa_csp_blob() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(6u8)
+    b.push_byte(2u8)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0x0000_2400u32)
+    b.push_u32_le(0x3141_5352u32)
+    b.push_u32_le(32u32)
+    b.push_u32_le(65537u32)
+    b.push_byte(0x44u8)
+    b.push_byte(0x33u8)
+    b.push_byte(0x22u8)
+    b.push_byte(0xC1u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Minimal CNG `BCRYPT_RSAKEY_BLOB` (`RSA1`, 32-bit modulus matching `test_rsa_csp_blob`).
+priv fn test_cng_rsa_blob() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x3141_5352u32)
+    b.push_u32_le(32u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_byte(0x01u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x01u8)
+    b.push_byte(0xC1u8)
+    b.push_byte(0x22u8)
+    b.push_byte(0x33u8)
+    b.push_byte(0x44u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Minimal CNG `BCRYPT_ECCKEY_BLOB` (`ECS1`, P-256).
+priv fn test_cng_ec_p256_blob() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x3153_4345u32)
+    b.push_u32_le(32u32)
+    for i in 0u64..64u64 { b.push_byte((i + 1u64).to_u8()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn test_utc(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    encode_der_tlv(0x17u8, raw.view_of())
+}
+
+priv fn test_cert_der(serial_byte: u8, issuer_cn: str, subject_cn: str, cdp_uri: str) -> Vec<u8> {
+    let tbs = std.bytes.Bytes.new()
+    let v_int: [u8; 3] = [0x02u8, 0x01u8, 0x02u8]
+    let ver = encode_der_tlv(0xA0u8, v_int)
+    tbs.push_bytes(ver.view_of())
+    let sb: [u8; 1] = [serial_byte]
+    let ser = encode_der_uint_be(sb)
+    tbs.push_bytes(ser.view_of())
+    let sig_alg = test_sha256_rsa_alg_id()
+    tbs.push_bytes(sig_alg.view_of())
+    let iss = test_dn(issuer_cn)
+    tbs.push_bytes(iss.view_of())
+    let t1 = test_utc("240101000000Z")
+    let t2 = test_utc("300101000000Z")
+    let vb = std.bytes.Bytes.new()
+    vb.push_bytes(t1.view_of())
+    vb.push_bytes(t2.view_of())
+    let val = encode_der_tlv(0x30u8, vb.view_of())
+    tbs.push_bytes(val.view_of())
+    let sub = test_dn(subject_cn)
+    tbs.push_bytes(sub.view_of())
+    let spki = test_rsa_spki()
+    tbs.push_bytes(spki.view_of())
+    if !cdp_uri.is_empty() {
+        let uraw = std.bytes.of_str(cdp_uri)
+        let gn = encode_der_tlv(0x86u8, uraw.view_of())
+        let fn_tlv = encode_der_tlv(0xA0u8, gn.view_of())
+        let dpn = encode_der_tlv(0xA0u8, fn_tlv.view_of())
+        let dp = encode_der_tlv(0x30u8, dpn.view_of())
+        let cdp_seq = encode_der_tlv(0x30u8, dp.view_of())
+        let oid_cdp: [u8; 3] = [0x55u8, 0x1Du8, 0x1Fu8]
+        let eb = std.bytes.Bytes.new()
+        let eo = encode_der_tlv(0x06u8, oid_cdp)
+        let ev = encode_der_tlv(0x04u8, cdp_seq.view_of())
+        eb.push_bytes(eo.view_of())
+        eb.push_bytes(ev.view_of())
+        let ext = encode_der_tlv(0x30u8, eb.view_of())
+        let exts = encode_der_tlv(0x30u8, ext.view_of())
+        let exts_wrap = encode_der_tlv(0xA3u8, exts.view_of())
+        tbs.push_bytes(exts_wrap.view_of())
+    }
+    let tbs_tlv = encode_der_tlv(0x30u8, tbs.view_of())
+    let sig_bits: [u8; 5] = [0u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let sig = encode_der_tlv(0x03u8, sig_bits)
+    let cert_b = std.bytes.Bytes.new()
+    cert_b.push_bytes(tbs_tlv.view_of())
+    cert_b.push_bytes(sig_alg.view_of())
+    cert_b.push_bytes(sig.view_of())
+    encode_der_tlv(0x30u8, cert_b.view_of())
+}
+
+priv fn test_crl_der(issuer_cn: str, this_utc: str, rev_serial: u8, idp_uri: str, is_delta: bool) -> Vec<u8> {
+    let tbs = std.bytes.Bytes.new()
+    let ver: [u8; 3] = [0x02u8, 0x01u8, 0x01u8]
+    tbs.push_bytes(ver)
+    let sig_alg = test_sha256_rsa_alg_id()
+    tbs.push_bytes(sig_alg.view_of())
+    let iss = test_dn(issuer_cn)
+    tbs.push_bytes(iss.view_of())
+    let tu = test_utc(this_utc)
+    tbs.push_bytes(tu.view_of())
+    let nu = test_utc("300101000000Z")
+    tbs.push_bytes(nu.view_of())
+    if rev_serial != 0u8 {
+        let rb: [u8; 1] = [rev_serial]
+        let rs = encode_der_uint_be(rb)
+        let rd = test_utc("240601000000Z")
+        let eb = std.bytes.Bytes.new()
+        eb.push_bytes(rs.view_of())
+        eb.push_bytes(rd.view_of())
+        let entry = encode_der_tlv(0x30u8, eb.view_of())
+        let rseq = encode_der_tlv(0x30u8, entry.view_of())
+        tbs.push_bytes(rseq.view_of())
+    }
+    if !idp_uri.is_empty() || is_delta {
+        let exts_b = std.bytes.Bytes.new()
+        if !idp_uri.is_empty() {
+            let uraw = std.bytes.of_str(idp_uri)
+            let gn = encode_der_tlv(0x86u8, uraw.view_of())
+            let fn_tlv = encode_der_tlv(0xA0u8, gn.view_of())
+            let dpn = encode_der_tlv(0xA0u8, fn_tlv.view_of())
+            let idp_seq = encode_der_tlv(0x30u8, dpn.view_of())
+            let oid_idp: [u8; 3] = [0x55u8, 0x1Du8, 0x1Cu8]
+            let eb = std.bytes.Bytes.new()
+            let eo = encode_der_tlv(0x06u8, oid_idp)
+            let ev = encode_der_tlv(0x04u8, idp_seq.view_of())
+            eb.push_bytes(eo.view_of())
+            eb.push_bytes(ev.view_of())
+            let ext = encode_der_tlv(0x30u8, eb.view_of())
+            exts_b.push_bytes(ext.view_of())
+        }
+        if is_delta {
+            let oid_dc: [u8; 3] = [0x55u8, 0x1Du8, 0x1Bu8]
+            let base_num: [u8; 3] = [0x02u8, 0x01u8, 0x01u8]
+            let eb = std.bytes.Bytes.new()
+            let eo = encode_der_tlv(0x06u8, oid_dc)
+            let ev = encode_der_tlv(0x04u8, base_num)
+            eb.push_bytes(eo.view_of())
+            eb.push_bytes(ev.view_of())
+            let ext = encode_der_tlv(0x30u8, eb.view_of())
+            exts_b.push_bytes(ext.view_of())
+        }
+        let exts = encode_der_tlv(0x30u8, exts_b.view_of())
+        let wrap = encode_der_tlv(0xA0u8, exts.view_of())
+        tbs.push_bytes(wrap.view_of())
+    }
+    let tbs_tlv = encode_der_tlv(0x30u8, tbs.view_of())
+    let sig_bits: [u8; 5] = [0u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let sig = encode_der_tlv(0x03u8, sig_bits)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(tbs_tlv.view_of())
+    out.push_bytes(sig_alg.view_of())
+    out.push_bytes(sig.view_of())
+    encode_der_tlv(0x30u8, out.view_of())
+}
+
+priv fn test_ctl_der(is_catalog: bool, usage_oid_str: str, list_id_byte: u8, this_utc: str, subj_id: [u8]) -> Vec<u8> {
+    let ctl = std.bytes.Bytes.new()
+    let .Some(uoid) = encode_oid_str(usage_oid_str) else { return [] }
+    let uo_tlv = encode_der_tlv(0x06u8, uoid.view_of())
+    let useq = encode_der_tlv(0x30u8, uo_tlv.view_of())
+    ctl.push_bytes(useq.view_of())
+    if list_id_byte != 0u8 {
+        let lb: [u8; 1] = [list_id_byte]
+        let lid = encode_der_tlv(0x04u8, lb)
+        ctl.push_bytes(lid.view_of())
+    }
+    let tu = test_utc(this_utc)
+    ctl.push_bytes(tu.view_of())
+    let nu = test_utc("300101000000Z")
+    ctl.push_bytes(nu.view_of())
+    let sha1_oid: [u8; 5] = [0x2Bu8, 0x0Eu8, 0x03u8, 0x02u8, 0x1Au8]
+    let so = encode_der_tlv(0x06u8, sha1_oid)
+    let sn = encode_der_tlv(0x05u8, [])
+    let ab = std.bytes.Bytes.new()
+    ab.push_bytes(so.view_of())
+    ab.push_bytes(sn.view_of())
+    let alg = encode_der_tlv(0x30u8, ab.view_of())
+    ctl.push_bytes(alg.view_of())
+    if !subj_id.is_empty() {
+        let sid = encode_der_tlv(0x04u8, subj_id)
+        let attrs = encode_der_tlv(0x31u8, [])
+        let eb = std.bytes.Bytes.new()
+        eb.push_bytes(sid.view_of())
+        eb.push_bytes(attrs.view_of())
+        let entry = encode_der_tlv(0x30u8, eb.view_of())
+        let eseq = encode_der_tlv(0x30u8, entry.view_of())
+        ctl.push_bytes(eseq.view_of())
+    }
+    let ctl_tlv = encode_der_tlv(0x30u8, ctl.view_of())
+    let inner_oct = encode_der_tlv(0x04u8, ctl_tlv.view_of())
+    let a0 = encode_der_tlv(0xA0u8, inner_oct.view_of())
+    let eci_b = std.bytes.Bytes.new()
+    let eci_o = if is_catalog { encode_der_tlv(0x06u8, OID_CATALOG_LIST) } else { encode_der_tlv(0x06u8, OID_CTL) }
+    eci_b.push_bytes(eci_o.view_of())
+    eci_b.push_bytes(a0.view_of())
+    let eci = encode_der_tlv(0x30u8, eci_b.view_of())
+    let sd_b = std.bytes.Bytes.new()
+    let v1: [u8; 3] = [0x02u8, 0x01u8, 0x01u8]
+    sd_b.push_bytes(v1)
+    let da = encode_der_tlv(0x31u8, [])
+    sd_b.push_bytes(da.view_of())
+    sd_b.push_bytes(eci.view_of())
+    let si = encode_der_tlv(0x31u8, [])
+    sd_b.push_bytes(si.view_of())
+    let sd = encode_der_tlv(0x30u8, sd_b.view_of())
+    let sd_a0 = encode_der_tlv(0xA0u8, sd.view_of())
+    let ci_b = std.bytes.Bytes.new()
+    let ci_o = encode_der_tlv(0x06u8, OID_SIGNED_DATA)
+    ci_b.push_bytes(ci_o.view_of())
+    ci_b.push_bytes(sd_a0.view_of())
+    encode_der_tlv(0x30u8, ci_b.view_of())
+}
+
+priv fn test_pe_with_cert(payload: [u8]) -> Vec<u8> {
+    let pe_off = 0x80u64
+    let opt_off = pe_off + 24u64
+    let dd_off = opt_off + 112u64
+    let cert_off = 0x200u64
+    let cert_len = 8u64 + payload.len()
+    let pad = (8u64 - (cert_len % 8u64)) % 8u64
+    let total = cert_off + cert_len + pad
+    let buf = Vec.zeroed_u8(total)
+    buf[0] = 0x4Du8
+    buf[1] = 0x5Au8
+    buf[0x3C] = pe_off.to_u8()
+    buf[pe_off] = 0x50u8
+    buf[pe_off + 1u64] = 0x45u8
+    // SizeOfOptionalHeader = 0xF0
+    buf[pe_off + 20u64] = 0xF0u8
+    // Magic = PE32+ (0x20B)
+    buf[opt_off] = 0x0Bu8
+    buf[opt_off + 1u64] = 0x02u8
+    // NumberOfRvaAndSizes = 16
+    buf[opt_off + 108u64] = 16u8
+    // DataDirectory[4] (SECURITY): file offset + size
+    let sec = dd_off + 32u64
+    buf[sec] = (cert_off & 0xFFu64).to_u8()
+    buf[sec + 1u64] = ((cert_off >> 8u64) & 0xFFu64).to_u8()
+    buf[sec + 4u64] = (cert_len & 0xFFu64).to_u8()
+    buf[sec + 5u64] = ((cert_len >> 8u64) & 0xFFu64).to_u8()
+    // WIN_CERTIFICATE header: dwLength, wRevision=0x0200, wCertificateType=2 (PKCS_SIGNED_DATA)
+    buf[cert_off] = (cert_len & 0xFFu64).to_u8()
+    buf[cert_off + 1u64] = ((cert_len >> 8u64) & 0xFFu64).to_u8()
+    buf[cert_off + 5u64] = 0x02u8
+    buf[cert_off + 6u64] = 0x02u8
+    for i in 0u64..payload.len() { buf[cert_off + 8u64 + i] = payload[i] }
+    move buf
+}

@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32.rs (cross-checked against
+// db/win32_apis.tsv). Adapted from Wine 12.0-rc2 dlls/crypt32/crypt32.spec
+// (LGPL-2.1-or-later). Copyright 2002 Mike McCormack for CodeWeavers,
+// 2004-2009 Juan Lang, and the Wine project authors.
+
+/// `DllRegistry` export registration and range-split Win64 ABI dispatch for the
+/// `81` `crypt32.dll` exports owned by Wave W2 slot `0x14` (`win32_crypt32_b`,
+/// `71` `real` + `10` `partial`, `0` ordinals, `0` data exports, `0` forwards).
+namespace win32_crypt32_b
+
+/// Exact ASCII-sorted Win32 symbol names registered under `crypt32.dll` (`0..81`).
+pub const EXPORT_NAMES: [str; 81] = [
+    "CertAddCRLContextToStore"
+    "CertAddCTLContextToStore"
+    "CertAddCertificateLinkToStore"
+    "CertAddEncodedCRLToStore"
+    "CertAddEncodedCTLToStore"
+    "CertAddEncodedCertificateToSystemStoreA"
+    "CertAddEncodedCertificateToSystemStoreW"
+    "CertAddEnhancedKeyUsageIdentifier"
+    "CertAddSerializedElementToStore"
+    "CertAddStoreToCollection"
+    "CertCreateCRLContext"
+    "CertCreateCTLContext"
+    "CertCreateSelfSignCertificate"
+    "CertDeleteCRLFromStore"
+    "CertDeleteCTLFromStore"
+    "CertDuplicateCRLContext"
+    "CertDuplicateCTLContext"
+    "CertDuplicateStore"
+    "CertEnumCRLContextProperties"
+    "CertEnumCRLsInStore"
+    "CertEnumCTLContextProperties"
+    "CertEnumCTLsInStore"
+    "CertFindCRLInStore"
+    "CertFindCTLInStore"
+    "CertFindCertificateInCRL"
+    "CertFindSubjectInCTL"
+    "CertFreeCRLContext"
+    "CertFreeCTLContext"
+    "CertGetCRLContextProperty"
+    "CertGetCRLFromStore"
+    "CertGetCTLContextProperty"
+    "CertGetIssuerCertificateFromStore"
+    "CertGetStoreProperty"
+    "CertGetSubjectCertificateFromStore"
+    "CertGetValidUsages"
+    "CertIsValidCRLForCertificate"
+    "CertRegisterPhysicalStore"
+    "CertRegisterSystemStore"
+    "CertRemoveEnhancedKeyUsageIdentifier"
+    "CertRemoveStoreFromCollection"
+    "CertSaveStore"
+    "CertSerializeCRLStoreElement"
+    "CertSerializeCTLStoreElement"
+    "CertSerializeCertificateStoreElement"
+    "CertSetCRLContextProperty"
+    "CertSetCTLContextProperty"
+    "CertSetEnhancedKeyUsage"
+    "CertSetStoreProperty"
+    "CertUnregisterPhysicalStore"
+    "CertUnregisterSystemStore"
+    "CertVerifyCTLUsage"
+    "CryptAcquireCertificatePrivateKey"
+    "CryptCloseAsyncHandle"
+    "CryptCreateAsyncHandle"
+    "CryptExportPublicKeyInfo"
+    "CryptExportPublicKeyInfoEx"
+    "CryptFindCertificateKeyProvInfo"
+    "CryptGetAsyncParam"
+    "CryptLoadSip"
+    "CryptMsgDuplicate"
+    "CryptSIPGetSignedDataMsg"
+    "CryptSIPRetrieveSubjectGuid"
+    "CryptSIPRetrieveSubjectGuidForCatalogFile"
+    "CryptSetAsyncParam"
+    "CryptSetKeyIdentifierProperty"
+    "CryptSignAndEncodeCertificate"
+    "CryptSignCertificate"
+    "I_CertUpdateStore"
+    "I_CryptCreateLruCache"
+    "I_CryptCreateLruEntry"
+    "I_CryptFindLruEntry"
+    "I_CryptFindLruEntryData"
+    "I_CryptFlushLruCache"
+    "I_CryptFreeLruCache"
+    "I_CryptGetAsn1Decoder"
+    "I_CryptGetAsn1Encoder"
+    "I_CryptGetDefaultCryptProvForEncrypt"
+    "I_CryptInsertLruEntry"
+    "I_CryptInstallAsn1Module"
+    "I_CryptReleaseLruEntry"
+    "I_CryptUninstallAsn1Module"
+]
+
+/// Return the exact symbol name for dispatch slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the dispatch slot `id` matching exact case-sensitive `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for dispatch slot `id` (`crypt32.dll` has none).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: Crypt32BState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a VA relative to `(base, stride)` back into its export slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` is a default-band export token owned by `win32_crypt32_b`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Validate `(base, stride)` and register all `81` `crypt32.dll` exports at
+/// `base + id * stride`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..EXPORT_COUNT {
+        reg.register_export(DLL_CRYPT32, .Name(EXPORT_NAMES[i].clone()), .FnPtr(base + i * stride))
+    }
+}
+
+/// Register all `81` `crypt32.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+priv fn stack_or_err(a: Win64Args, idx: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let v = a.arg(idx)
+    if v.is_none() { set_last_error(ERROR_INVALID_PARAMETER) }
+    v
+}
+
+priv fn dispatch_0_40(
+    mut state: Crypt32BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    match id {
+        0u32 => .Some(bool_to_rax(cert_add_list_context_to_store(mut state, false, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        1u32 => .Some(bool_to_rax(cert_add_list_context_to_store(mut state, true, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        2u32 => .Some(bool_to_rax(cert_add_certificate_link_to_store(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        3u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_add_encoded_list_to_store(mut state, false, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(a4), a5)))
+        }
+        4u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_add_encoded_list_to_store(mut state, true, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(a4), a5)))
+        }
+        5u32 => .Some(bool_to_rax(cert_add_encoded_certificate_to_system_store_a(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        6u32 => .Some(bool_to_rax(cert_add_encoded_certificate_to_system_store_w(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        7u32 => .Some(bool_to_rax(cert_change_enhanced_key_usage(mut state, a.rcx, a.rdx, true)))
+        8u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            let .Some(a6) = stack_or_err(a, 6u64) else { return .Some(0u64) }
+            let .Some(a7) = stack_or_err(a, 7u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_add_serialized_element_to_store(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(a4), low_u32(a5), a6, a7)))
+        }
+        9u32 => .Some(bool_to_rax(cert_add_store_to_collection(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))))
+        10u32 => .Some(cert_create_crl_context(mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8)))
+        11u32 => .Some(cert_create_ctl_context(mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8)))
+        12u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            let .Some(a6) = stack_or_err(a, 6u64) else { return .Some(0u64) }
+            let .Some(a7) = stack_or_err(a, 7u64) else { return .Some(0u64) }
+            .Some(cert_create_self_sign_certificate(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a4, a5, a6, a7))
+        }
+        13u32 => .Some(bool_to_rax(cert_delete_list_from_store(mut state, false, a.rcx)))
+        14u32 => .Some(bool_to_rax(cert_delete_list_from_store(mut state, true, a.rcx)))
+        15u32 => .Some(cert_duplicate_list_context(mut state, false, a.rcx))
+        16u32 => .Some(cert_duplicate_list_context(mut state, true, a.rcx))
+        17u32 => .Some(cert_duplicate_store(mut state, a.rcx))
+        18u32 => .Some(cert_enum_list_context_properties(state, false, a.rcx, low_u32(a.rdx)).to_u64())
+        19u32 => .Some(cert_find_list_in_store(mut state, false, a.rcx, 0u32, 0u32, 0u64, a.rdx))
+        20u32 => .Some(cert_enum_list_context_properties(state, true, a.rcx, low_u32(a.rdx)).to_u64())
+        21u32 => .Some(cert_find_list_in_store(mut state, true, a.rcx, 0u32, 0u32, 0u64, a.rdx))
+        22u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            .Some(cert_find_list_in_store(mut state, false, a.rcx, low_u32(a.r8), low_u32(a.r9), a4, a5))
+        }
+        23u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            .Some(cert_find_list_in_store(mut state, true, a.rcx, low_u32(a.r8), low_u32(a.r9), a4, a5))
+        }
+        24u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_find_certificate_in_crl(a.rcx, a.rdx, low_u32(a.r8), a.r9, a4)))
+        }
+        25u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            .Some(cert_find_subject_in_ctl(state, low_u32(a.rdx), a.r8, a.r9, low_u32(a4)))
+        }
+        26u32 => .Some(bool_to_rax(cert_free_list_context(mut state, false, a.rcx)))
+        27u32 => .Some(bool_to_rax(cert_free_list_context(mut state, true, a.rcx)))
+        28u32 => .Some(bool_to_rax(cert_get_list_context_property(mut state, false, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        29u32 => .Some(cert_get_crl_from_store(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        30u32 => .Some(bool_to_rax(cert_get_list_context_property(mut state, true, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        31u32 => .Some(cert_get_issuer_certificate_from_store(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        32u32 => .Some(bool_to_rax(cert_get_store_property(state, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        33u32 => .Some(cert_get_subject_certificate_from_store(mut state, a.rcx, a.r8))
+        34u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_get_valid_usages(state, low_u32(a.rcx), a.rdx, a.r8, a.r9, a4)))
+        }
+        35u32 => .Some(bool_to_rax(cert_is_valid_crl_for_certificate(state, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        36u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_register_physical_store(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a4)))
+        }
+        37u32 => .Some(bool_to_rax(cert_register_system_store(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        38u32 => .Some(bool_to_rax(cert_change_enhanced_key_usage(mut state, a.rcx, a.rdx, false)))
+        39u32 => {
+            cert_remove_store_from_collection(mut state, a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        40u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_save_store(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a4, low_u32(a5))))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_41_80(
+    mut state: Crypt32BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    match id {
+        41u32 => .Some(bool_to_rax(cert_serialize_store_element(state, 2u32, a.rcx, a.r8, a.r9)))
+        42u32 => .Some(bool_to_rax(cert_serialize_store_element(state, 3u32, a.rcx, a.r8, a.r9)))
+        43u32 => .Some(bool_to_rax(cert_serialize_store_element(state, 1u32, a.rcx, a.r8, a.r9)))
+        44u32 => .Some(bool_to_rax(cert_set_list_context_property(mut state, false, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        45u32 => .Some(bool_to_rax(cert_set_list_context_property(mut state, true, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        46u32 => .Some(bool_to_rax(cert_set_enhanced_key_usage(mut state, a.rcx, a.rdx)))
+        47u32 => .Some(bool_to_rax(cert_set_store_property(mut state, a.rcx, low_u32(a.rdx), a.r9)))
+        48u32 => .Some(bool_to_rax(cert_unregister_physical_store(mut state, a.rcx, low_u32(a.rdx), a.r8)))
+        49u32 => .Some(bool_to_rax(cert_unregister_system_store(mut state, a.rcx, low_u32(a.rdx))))
+        50u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            let .Some(a6) = stack_or_err(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(cert_verify_ctl_usage(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, low_u32(a4), a5, a6)))
+        }
+        51u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_acquire_certificate_private_key(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a4, a5)))
+        }
+        52u32 => .Some(bool_to_rax(crypt_close_async_handle(mut state, a.rcx)))
+        53u32 => .Some(bool_to_rax(crypt_create_async_handle(mut state, low_u32(a.rcx), a.rdx)))
+        54u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_export_public_key_info(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a4)))
+        }
+        55u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            let .Some(a6) = stack_or_err(a, 6u64) else { return .Some(0u64) }
+            let .Some(a7) = stack_or_err(a, 7u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_export_public_key_info_ex(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(a4), a5, a6, a7)))
+        }
+        56u32 => .Some(bool_to_rax(crypt_find_certificate_key_prov_info(mut state, a.rcx, low_u32(a.rdx), a.r8)))
+        57u32 => .Some(bool_to_rax(crypt_get_async_param(state, a.rcx, a.rdx, a.r8, a.r9)))
+        58u32 => .Some(bool_to_rax(crypt_load_sip(a.rcx, low_u32(a.rdx), a.r8)))
+        59u32 => .Some(crypt_msg_duplicate(mut state, a.rcx))
+        60u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_sip_get_signed_data_msg(a.rcx, a.rdx, low_u32(a.r8), a.r9, a4)))
+        }
+        61u32 => .Some(bool_to_rax(crypt_sip_retrieve_subject_guid(a.rcx, a.rdx, a.r8, false)))
+        62u32 => .Some(bool_to_rax(crypt_sip_retrieve_subject_guid(a.rcx, a.rdx, a.r8, true)))
+        63u32 => .Some(bool_to_rax(crypt_set_async_param(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        64u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_set_key_identifier_property(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a4, a5)))
+        }
+        65u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            let .Some(a6) = stack_or_err(a, 6u64) else { return .Some(0u64) }
+            let .Some(a7) = stack_or_err(a, 7u64) else { return .Some(0u64) }
+            let .Some(a8) = stack_or_err(a, 8u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_sign_and_encode_certificate(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a4, a5, a6, a7, a8)))
+        }
+        66u32 => {
+            let .Some(a4) = stack_or_err(a, 4u64) else { return .Some(0u64) }
+            let .Some(a5) = stack_or_err(a, 5u64) else { return .Some(0u64) }
+            let .Some(a6) = stack_or_err(a, 6u64) else { return .Some(0u64) }
+            let .Some(a7) = stack_or_err(a, 7u64) else { return .Some(0u64) }
+            let .Some(a8) = stack_or_err(a, 8u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_sign_certificate(a.rcx, low_u32(a.rdx), a.r9, low_u32(a4), a5, a6, a7, a8)))
+        }
+        67u32 => .Some(bool_to_rax(i_cert_update_store(mut state, a.rcx, a.rdx)))
+        68u32 => .Some(bool_to_rax(i_crypt_create_lru_cache(mut state, a.rcx, a.rdx)))
+        69u32 => .Some(bool_to_rax(i_crypt_create_lru_entry(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        70u32 => .Some(i_crypt_find_lru_entry(mut state, a.rcx, a.rdx))
+        71u32 => .Some(i_crypt_find_lru_entry_data(mut state, a.rcx, a.rdx, a.r8))
+        72u32 => .Some(i_crypt_flush_lru_cache(mut state, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        73u32 => .Some(i_crypt_free_lru_cache(mut state, a.rcx, low_u32(a.rdx), a.r8))
+        74u32 => .Some(i_crypt_get_asn1_codec(mut state, low_u32(a.rcx), false))
+        75u32 => .Some(i_crypt_get_asn1_codec(mut state, low_u32(a.rcx), true))
+        76u32 => .Some(i_crypt_get_default_crypt_prov_for_encrypt(low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8)))
+        77u32 => {
+            i_crypt_insert_lru_entry(mut state, a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        78u32 => .Some(i_crypt_install_asn1_module(mut state, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        79u32 => {
+            i_crypt_release_lru_entry(mut state, a.rcx)
+            .Some(0u64)
+        }
+        80u32 => .Some(bool_to_rax(i_crypt_uninstall_asn1_module(mut state, low_u32(a.rcx))))
+        _ => .None
+    }
+}
+
+/// Dispatch an export slot `id` (`0..EXPORT_COUNT`) using `Crypt32BHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Crypt32BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if state.destroyed { return .None }
+    if id <= 40u32 { return dispatch_0_40(mut state, id, a) }
+    if id.to_u64() < EXPORT_COUNT { return dispatch_41_80(mut state, id, a) }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32BHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: Crypt32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a default-band synthetic VA using `Crypt32BHost`.
+pub fn dispatch_va_with_host(
+    mut state: Crypt32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32BHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: Crypt32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Crypt32BHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using `Crypt32BHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Crypt32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Convenience default-band dispatcher taking raw Win64 registers with `Crypt32BHost`.
+pub fn dispatch_token_with_host(
+    mut state: Crypt32BState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Convenience default-band dispatcher taking raw Win64 registers with `Crypt32BHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: Crypt32BState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

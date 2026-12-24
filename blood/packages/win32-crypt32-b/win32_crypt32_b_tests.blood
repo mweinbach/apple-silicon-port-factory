@@ -1,0 +1,841 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_crypt32_b (Wave W2 slot 0x14, 81 crypt32.dll exports;
+// adapted from Wine 12.0-rc2 dlls/crypt32/ specifications, LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// and the Wine project authors.
+
+/// Unit tests covering `win32_crypt32_b` registration, zero overlap with
+/// `win32_crypt32`, store/collection/property/EKU/issuer/subject/link/update/msg,
+/// CRL & CTL lifecycle/matching/CTL usage, named stores & serialization/save,
+/// signing & self-sign & key-id/private-key, SIP/async/ASN1/retail50 LRU,
+/// unaligned guest memory, `.Unavailable` fail-closed, and idempotent destroy.
+namespace win32_crypt32_b
+
+test "registration, dispatch bounds, zero overlap with win32-crypt32, and destroy" {
+    assert ABI_VERSION == 1u32
+    assert DLL_CRYPT32 == "crypt32.dll"
+    assert DISPATCH_BASE == 0xFFFF_4000_1400_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 81u64
+    assert DISPATCH_END == DISPATCH_BASE + 81u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert DATA_EXPORT_COUNT == 0u64
+
+    // Strict ASCII sort, uniqueness, and round-trip lookup.
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(nm) = export_name_by_id(id) else { assert false; return }
+        assert export_id_by_name(nm) == .Some(id)
+        assert ordinal_for_id(id) == .None
+        let .Some(tok) = export_token(id) else { assert false; return }
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+        if i > 0u64 {
+            assert slice_cmp(std.bytes.of_str(EXPORT_NAMES[i - 1u64]).view_of(), std.bytes.of_str(nm).view_of()) < 0i32
+        }
+    }
+    assert export_name_by_id(81u32) == .None
+    assert export_token(81u32) == .None
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert export_id_from_va(0u64, 16u64, 0u64) == .None
+    assert export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE) == .None
+
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+    assert bad.builtin_count() == 0u64
+
+    // Pre-seed all 45 existing win32-crypt32 exports; verify zero overlap.
+    let existing: [str; 45] = [
+        "CryptStringToBinaryA", "CryptStringToBinaryW", "CryptBinaryToStringA", "CryptBinaryToStringW",
+        "CertOpenStore", "CertOpenSystemStoreA", "CertOpenSystemStoreW", "CertCloseStore",
+        "CertAddEncodedCertificateToStore", "CertAddCertificateContextToStore", "CertDeleteCertificateFromStore",
+        "CertCreateCertificateContext", "CertDuplicateCertificateContext", "CertFreeCertificateContext",
+        "CertEnumCertificatesInStore", "CertFindCertificateInStore", "CertGetNameStringA", "CertGetNameStringW",
+        "CertGetCertificateChain", "CertFreeCertificateChain", "CertVerifyCertificateChainPolicy",
+        "CryptProtectData", "CryptUnprotectData", "CertGetCertificateContextProperty",
+        "CertSetCertificateContextProperty", "CertEnumCertificateContextProperties", "CryptQueryObject",
+        "CryptMsgOpenToDecode", "CryptMsgUpdate", "CryptMsgGetParam", "CryptMsgClose",
+        "CertFindExtension", "CertNameToStrA", "CertNameToStrW", "CertStrToNameA", "CertStrToNameW",
+        "CertGetEnhancedKeyUsage", "CertControlStore", "CryptDecodeObject", "CryptDecodeObjectEx",
+        "CryptEncodeObjectEx", "PFXImportCertStore", "CertCreateCertificateChainEngine",
+        "CertFreeCertificateChainEngine", "CertCompareIntegerBlob"
+    ]
+    let reg = win32_abi_core.DllRegistry.new()
+    let sentinel = 0xDEAD_1000u64
+    for i in 0u64..45u64 {
+        reg.register_export(DLL_CRYPT32, .Name(existing[i].clone()), .FnPtr(sentinel + i))
+    }
+    register_exports(mut reg)
+    assert reg.builtin_count() == 45u64 + 81u64
+    for i in 0u64..45u64 {
+        assert reg.resolve_name(DLL_CRYPT32, existing[i])? == .FnPtr(sentinel + i)
+    }
+    // Locked 3-way split: 0x13 owns these 4, and 3 OssGlobal rows are excluded.
+    let excluded: [str; 7] = [
+        "CryptFindLocalizedName", "CertCreateContext", "CryptGetMessageCertificates",
+        "CryptGetMessageSignerCount", "I_CryptGetOssGlobal", "I_CryptInstallOssGlobal",
+        "I_CryptUninstallOssGlobal"
+    ]
+    for nm in excluded {
+        assert export_id_by_name(nm) == .None
+        assert !reg.contains_direct(DLL_CRYPT32, .Name(nm.clone()))
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Crypt32BState.new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        let .Some(tok0) = export_token(17u32) else { assert false; return }
+        assert dispatch_token(mut st, tok0, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_token(mut st, tok0, 0u64, 0u64, 0u64, 0u64, 0u64) == .None
+    }
+}
+
+test "stores, collections, properties, EKU, issuer/subject, links, update, and msg dup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_host_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Crypt32BState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x3800u64
+
+            let s1 = st.open_memory_store(0u32)
+            let s2 = st.open_memory_store(0u32)
+            let sro = st.open_memory_store(CERT_STORE_READONLY_FLAG)
+            let coll = st.open_collection_store(false)
+            assert st.is_owned_store(s1)
+            assert call_by_name(mut st, "CertDuplicateStore", s1, 0u64, 0u64, 0u64, rsp) == s1
+            assert st.close_store(s1)
+            assert st.is_owned_store(s1)
+            assert call_by_name(mut st, "CertDuplicateStore", MOCK_EXT_STORE, 0u64, 0u64, 0u64, rsp) == MOCK_EXT_STORE
+
+            // Store properties at unaligned offset (+3), plus read-only & ACCESS_STATE checks.
+            let blob = page + 3u64
+            let pdata = page + 0x43u64
+            let raw_p: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x00u8]
+            wr_blob(blob, pdata, raw_p)
+            assert call_by_name(mut st, "CertSetStoreProperty", s1, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), 0u64, blob, rsp) == 1u64
+            let sz_va = page + 0x81u64
+            wr_u32(sz_va, 2u32)
+            assert call_by_name(mut st, "CertGetStoreProperty", s1, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), page + 0x91u64, sz_va, rsp) == 0u64
+            assert get_last_error() == ERROR_MORE_DATA
+            assert rd_u32(sz_va) == 4u32
+            assert call_by_name(mut st, "CertGetStoreProperty", s1, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), page + 0x91u64, sz_va, rsp) == 1u64
+            assert rd_u8(page + 0x91u64) == 0x41u8
+            assert call_by_name(mut st, "CertSetStoreProperty", sro, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), 0u64, blob, rsp) == 0u64
+            assert get_last_error() == E_ACCESSDENIED_U32
+            assert call_by_name(mut st, "CertSetStoreProperty", s1, CERT_ACCESS_STATE_PROP_ID.to_u64(), 0u64, blob, rsp) == 0u64
+            assert get_last_error() == E_INVALIDARG_U32
+
+            // Collection add (priority + ADD_ENABLE) and remove.
+            assert call_by_name(mut st, "CertAddStoreToCollection", coll, s1, CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG.to_u64(), 10u64, rsp) == 1u64
+            assert call_by_name(mut st, "CertAddStoreToCollection", coll, s2, 0u64, 20u64, rsp) == 1u64
+            assert call_by_name(mut st, "CertAddStoreToCollection", coll, coll, 0u64, 0u64, rsp) == 0u64
+
+            // Certs, EKU, and CertGetValidUsages intersection.
+            let root_der = test_cert_der(0x01u8, "RootCA", "RootCA", "")
+            let leaf_der = test_cert_der(0x07u8, "RootCA", "Leaf", "http://example.invalid/crl")
+            let .Some(c_root) = st.add_cert_der_to_store(s2, root_der.view_of(), CERT_STORE_ADD_NEW) else { assert false; return }
+            let .Some(c_leaf) = st.add_cert_der_to_store(s1, leaf_der.view_of(), CERT_STORE_ADD_NEW) else { assert false; return }
+            let oid1_va = page + 0x101u64
+            let oid2_va = page + 0x141u64
+            wr_cstr(oid1_va, "1.3.6.1.5.5.7.3.1")
+            wr_cstr(oid2_va, "1.3.6.1.5.5.7.3.2")
+            assert call_by_name(mut st, "CertAddEnhancedKeyUsageIdentifier", c_leaf, oid1_va, 0u64, 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "CertAddEnhancedKeyUsageIdentifier", c_leaf, oid2_va, 0u64, 0u64, rsp) == 1u64
+            let arr_va = page + 0x180u64
+            wr_u64(arr_va, oid2_va)
+            let usage_va = page + 0x190u64
+            wr_u32(usage_va, 1u32)
+            wr_u64(usage_va + 8u64, arr_va)
+            assert call_by_name(mut st, "CertSetEnhancedKeyUsage", c_root, usage_va, 0u64, 0u64, rsp) == 1u64
+            let ctxs_va = page + 0x1B0u64
+            wr_u64(ctxs_va, c_leaf)
+            wr_u64(ctxs_va + 8u64, c_root)
+            let cnt_va = page + 0x1C1u64
+            wr_u32(sz_va, 0u32)
+            wr_stack(rsp, [sz_va])
+            assert call_by_name(mut st, "CertGetValidUsages", 2u64, ctxs_va, cnt_va, 0u64, rsp) == 1u64
+            assert rd_u32(cnt_va) == 1u32
+            assert call_by_name(mut st, "CertRemoveEnhancedKeyUsageIdentifier", c_leaf, oid2_va, 0u64, 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "CertGetValidUsages", 2u64, ctxs_va, cnt_va, 0u64, rsp) == 1u64
+            assert rd_u32(cnt_va) == 0u32
+
+            // Issuer & subject lookup across collection.
+            let fl_va = page + 0x1D0u64
+            wr_u32(fl_va, 1u32) // CERT_STORE_SIGNATURE_FLAG
+            let iss_h = call_by_name(mut st, "CertGetIssuerCertificateFromStore", coll, c_leaf, 0u64, fl_va, rsp)
+            assert iss_h != 0u64
+            assert rd_u32(fl_va) == 0u32
+            let leaf_info_va = rd_u64(c_leaf + 24u64)
+            let sub_h = call_by_name(mut st, "CertGetSubjectCertificateFromStore", coll, X509_ASN_ENCODING.to_u64(), leaf_info_va, 0u64, rsp)
+            assert sub_h != 0u64
+            assert st.free_cert_context(iss_h)
+            assert st.free_cert_context(sub_h)
+
+            // Certificate link shares public property with target.
+            let link_out = page + 0x301u64
+            assert call_by_name(mut st, "CertAddCertificateLinkToStore", s2, c_leaf, CERT_STORE_ADD_NEW.to_u64(), link_out, rsp) == 1u64
+            let link_h = rd_u64(link_out)
+            assert link_h != 0u64
+            assert st.set_cert_prop(link_h, CERT_DESCRIPTION_PROP_ID, [9u8, 8u8])
+            assert st.get_cert_prop(c_leaf, CERT_DESCRIPTION_PROP_ID) == .Some([9u8, 8u8])
+            assert st.free_cert_context(link_h)
+
+            // I_CertUpdateStore replaces target atomically and collapses duplicates.
+            let src = st.open_memory_store(0u32)
+            let dst = st.open_memory_store(0u32)
+            let _ = st.add_cert_der_to_store(src, leaf_der.view_of(), CERT_STORE_ADD_ALWAYS)
+            let _ = st.add_cert_der_to_store(src, leaf_der.view_of(), CERT_STORE_ADD_ALWAYS)
+            let _ = st.add_cert_der_to_store(dst, root_der.view_of(), CERT_STORE_ADD_NEW)
+            assert call_by_name(mut st, "I_CertUpdateStore", dst, src, 0u64, 0u64, rsp) == 1u64
+            assert st.store_cert_count(dst) == 1u64
+            let _ = st.close_store(src)
+            let _ = st.close_store(dst)
+
+            // CryptMsgDuplicate on local & external message handles.
+            let lmsg = st.register_local_msg([1u8, 2u8, 3u8])
+            assert call_by_name(mut st, "CryptMsgDuplicate", lmsg, 0u64, 0u64, 0u64, rsp) == lmsg
+            assert st.release_msg_dup(lmsg)
+            assert st.release_msg_dup(lmsg)
+            assert !st.release_msg_dup(lmsg)
+            assert call_by_name(mut st, "CryptMsgDuplicate", MOCK_EXT_MSG, 0u64, 0u64, 0u64, rsp) == MOCK_EXT_MSG
+            assert st.release_msg_dup(MOCK_EXT_MSG)
+            assert !st.release_msg_dup(MOCK_EXT_MSG)
+
+            let _ = call_by_name(mut st, "CertRemoveStoreFromCollection", coll, s1, 0u64, 0u64, rsp)
+            let _ = st.free_cert_context(c_root)
+            let _ = st.free_cert_context(c_leaf)
+            let _ = st.close_store(coll)
+            let _ = st.close_store(sro)
+            let _ = st.close_store(s2)
+            let _ = st.close_store(s1)
+        }
+    }
+}
+
+test "CRL and CTL lifecycle, matching, IDP/CDP, and CertVerifyCTLUsage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_host_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Crypt32BState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x3800u64
+            let store = st.open_memory_store(0u32)
+
+            let crl1_der = test_crl_der("RootCA", "240101000000Z", 0x07u8, "HTTP://EXAMPLE.INVALID/CRL", false)
+            let crl2_der = test_crl_der("RootCA", "250101000000Z", 0x09u8, "http://other.invalid/crl", false)
+            let crl_d_va = page + 0x10u64
+            write_bytes_slice(crl_d_va, crl1_der.view_of())
+            let crl1 = call_by_name(mut st, "CertCreateCRLContext", X509_ASN_ENCODING.to_u64(), crl_d_va, crl1_der.len(), 0u64, rsp)
+            assert crl1 != 0u64
+            assert st.is_owned_list(crl1)
+            assert call_by_name(mut st, "CertDuplicateCRLContext", crl1, 0u64, 0u64, 0u64, rsp) == crl1
+            assert call_by_name(mut st, "CertFreeCRLContext", crl1, 0u64, 0u64, 0u64, rsp) == 1u64
+
+            // Disposition 0 on CRL -> STATUS_ACCESS_VIOLATION (0xC000_0005).
+            assert call_by_name(mut st, "CertAddCRLContextToStore", store, crl1, 0u64, 0u64, rsp) == 0u64
+            assert get_last_error() == STATUS_ACCESS_VIOLATION_U32
+            assert call_by_name(mut st, "CertAddCRLContextToStore", store, crl1, CERT_STORE_ADD_NEW.to_u64(), 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "CertAddCRLContextToStore", store, crl1, CERT_STORE_ADD_NEW.to_u64(), 0u64, rsp) == 0u64
+            assert get_last_error() == CRYPT_E_EXISTS
+            assert st.store_list_count(store) == 1u64
+
+            // Add encoded CRL2 & check CertEnumCRLsInStore + CertGetCRLContextProperty (SHA1 via mock host).
+            write_bytes_slice(page + 0x400u64, crl2_der.view_of())
+            let out_crl2 = page + 0x801u64
+            wr_stack(rsp, [CERT_STORE_ADD_ALWAYS.to_u64(), out_crl2])
+            assert call_by_name(mut st, "CertAddEncodedCRLToStore", store, X509_ASN_ENCODING.to_u64(), page + 0x400u64, crl2_der.len(), rsp) == 1u64
+            let crl2 = rd_u64(out_crl2)
+            assert crl2 != 0u64
+            let e1 = call_by_name(mut st, "CertEnumCRLsInStore", store, 0u64, 0u64, 0u64, rsp)
+            assert e1 != 0u64
+            let e2 = call_by_name(mut st, "CertEnumCRLsInStore", store, e1, 0u64, 0u64, rsp)
+            assert e2 != 0u64
+            assert call_by_name(mut st, "CertEnumCRLsInStore", store, e2, 0u64, 0u64, rsp) == 0u64
+
+            let sz_va = page + 0x821u64
+            wr_u32(sz_va, 20u32)
+            assert call_by_name(mut st, "CertGetCRLContextProperty", crl1, CERT_SHA1_HASH_PROP_ID.to_u64(), page + 0x841u64, sz_va, rsp) == 1u64
+            assert rd_u32(sz_va) == 20u32
+            assert call_by_name(mut st, "CertEnumCRLContextProperties", crl1, 0u64, 0u64, 0u64, rsp) == CERT_SHA1_HASH_PROP_ID.to_u64()
+            wr_blob(page + 0x880u64, page + 0x8A0u64, [1u8, 2u8])
+            assert call_by_name(mut st, "CertSetCRLContextProperty", crl1, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), 0u64, page + 0x880u64, rsp) == 1u64
+
+            // CertFindCertificateInCRL & CertIsValidCRLForCertificate (case-insensitive URI match).
+            let leaf_der = test_cert_der(0x07u8, "RootCA", "Leaf", "http://example.invalid/crl")
+            let leaf = st.create_cert_context(leaf_der.view_of())
+            let rev_out = page + 0x8C0u64
+            wr_stack(rsp, [rev_out])
+            assert call_by_name(mut st, "CertFindCertificateInCRL", leaf, crl1, 0u64, 0u64, rsp) == 1u64
+            assert rd_u64(rev_out) != 0u64
+            assert call_by_name(mut st, "CertIsValidCRLForCertificate", leaf, crl1, 0u64, 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "CertIsValidCRLForCertificate", leaf, crl2, 0u64, 0u64, rsp) == 0u64
+            assert get_last_error() == CRYPT_E_NO_MATCH
+
+            // CertGetCRLFromStore with CHECK_SIGNATURE -> ERROR_NOT_SUPPORTED; flags=0 finds matching issuer (RootCA).
+            let root_der = test_cert_der(0x01u8, "RootCA", "RootCA", "")
+            let root_c = st.create_cert_context(root_der.view_of())
+            let gfl = page + 0x8E0u64
+            wr_u32(gfl, 1u32)
+            assert call_by_name(mut st, "CertGetCRLFromStore", store, root_c, 0u64, gfl, rsp) == 0u64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            wr_u32(gfl, 0u32)
+            let gc = call_by_name(mut st, "CertGetCRLFromStore", store, root_c, 0u64, gfl, rsp)
+            assert gc != 0u64
+            let _ = st.free_cert_context(root_c)
+            let _ = call_by_name(mut st, "CertFreeCRLContext", gc, 0u64, 0u64, 0u64, rsp)
+            assert call_by_name(mut st, "CertDeleteCRLFromStore", crl2, 0u64, 0u64, 0u64, rsp) == 1u64
+
+            // CTL lifecycle, FindSubjectInCTL (ANY), CertFindCTLInStore (SHA1), CertVerifyCTLUsage.
+            let subj_bytes: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0x40u8]
+            let ctl_der = test_ctl_der(false, "1.3.6.1.5.5.7.3.3", 0x55u8, "240101000000Z", subj_bytes)
+            assert !ctl_der.is_empty()
+            write_bytes_slice(page + 0xC00u64, ctl_der.view_of())
+            let ctl = call_by_name(mut st, "CertCreateCTLContext", SIP_PKCS7_ENC.to_u64(), page + 0xC00u64, ctl_der.len(), 0u64, rsp)
+            assert ctl != 0u64
+            assert call_by_name(mut st, "CertAddCTLContextToStore", store, ctl, CERT_STORE_ADD_NEW.to_u64(), 0u64, rsp) == 1u64
+            let s_oid_va = page + 0xFC0u64
+            wr_cstr(s_oid_va, "1.3.14.3.2.26")
+            let sinfo = page + 0x1000u64
+            wr_u64(sinfo, s_oid_va)
+            wr_blob(sinfo + 8u64, page + 0xFE0u64, [0x05u8, 0x00u8])
+            wr_blob(sinfo + 24u64, page + 0x1030u64, subj_bytes)
+            wr_stack(rsp, [0u64])
+            assert call_by_name(mut st, "CertFindSubjectInCTL", SIP_PKCS7_ENC.to_u64(), 1u64, sinfo, ctl, rsp) != 0u64
+
+            let .Some(ctl_sha1) = mock_digest(HASH_ALG_SHA1, ctl_der.view_of()) else { assert false; return }
+            wr_blob(page + 0x1040u64, page + 0x1060u64, ctl_sha1.view_of())
+            wr_stack(rsp, [page + 0x1040u64, 0u64])
+            let fctl = call_by_name(mut st, "CertFindCTLInStore", store, SIP_PKCS7_ENC.to_u64(), 0u64, 1u64, rsp)
+            assert fctl != 0u64
+            let _ = call_by_name(mut st, "CertFreeCTLContext", fctl, 0u64, 0u64, 0u64, rsp)
+
+            // CertVerifyCTLUsage with CTL store in CTL_VERIFY_USAGE_PARA.
+            let uoid_va = page + 0x1100u64
+            wr_cstr(uoid_va, "1.3.6.1.5.5.7.3.3")
+            let uarr_va = page + 0x1140u64
+            wr_u64(uarr_va, uoid_va)
+            let usage_va = page + 0x1150u64
+            wr_u32(usage_va, 1u32)
+            wr_u64(usage_va + 8u64, uarr_va)
+            let sarr_va = page + 0x1170u64
+            wr_u64(sarr_va, store)
+            let para_va = page + 0x1180u64
+            wr_u32(para_va, 56u32)
+            wr_u32(para_va + 24u32.to_u64(), 1u32)
+            wr_u64(para_va + 32u64, sarr_va)
+            let status_va = page + 0x11E0u64
+            wr_u32(status_va, 48u32)
+            let out_ctl_slot = page + 0x1240u64
+            wr_u64(out_ctl_slot, 0u64)
+            wr_u64(status_va + 16u64, out_ctl_slot)
+            wr_stack(rsp, [0u64, para_va, status_va])
+            assert call_by_name(mut st, "CertVerifyCTLUsage", SIP_PKCS7_ENC.to_u64(), 1u64, sinfo, usage_va, rsp) == 1u64
+            assert rd_u32(status_va + 4u64) == 0u32
+            let out_ctl = rd_u64(out_ctl_slot)
+            assert out_ctl != 0u64
+            let _ = call_by_name(mut st, "CertFreeCTLContext", out_ctl, 0u64, 0u64, 0u64, rsp)
+            assert call_by_name(mut st, "CertDeleteCTLFromStore", call_by_name(mut st, "CertEnumCTLsInStore", store, 0u64, 0u64, 0u64, rsp), 0u64, 0u64, 0u64, rsp) == 1u64
+
+            let _ = call_by_name(mut st, "CertFreeCTLContext", ctl, 0u64, 0u64, 0u64, rsp)
+            let _ = call_by_name(mut st, "CertFreeCRLContext", crl1, 0u64, 0u64, 0u64, rsp)
+            let _ = st.free_cert_context(leaf)
+            let _ = st.close_store(store)
+        }
+    }
+}
+
+test "named stores, serialization round-trip, and CertSaveStore" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_host_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Crypt32BState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x3800u64
+
+            let sys_w = page + 0x10u64
+            wr_wstr(sys_w, "AppStore")
+            let phys_w = page + 0x80u64
+            wr_wstr(phys_w, ".LocalMachine")
+            let pinfo = page + 0x100u64
+            wr_u32(pinfo, PHYSICAL_STORE_INFO_SIZE.to_u32())
+            let mem_prov = page + 0x150u64
+            wr_cstr(mem_prov, "Memory")
+            wr_u64(pinfo + 8u64, mem_prov)
+            wr_u32(pinfo + 16u32.to_u64(), X509_ASN_ENCODING)
+            wr_u32(pinfo + 44u32.to_u64(), 5u32)
+
+            assert call_by_name(mut st, "CertRegisterSystemStore", sys_w, CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), 0u64, 0u64, rsp) == 1u64
+            // Leading '.' in physical store name is rejected with ERROR_ACCESS_DENIED.
+            wr_stack(rsp, [0u64])
+            assert call_by_name(mut st, "CertRegisterPhysicalStore", sys_w, CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), phys_w, pinfo, rsp) == 0u64
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            wr_wstr(phys_w, "LocalStore")
+            assert call_by_name(mut st, "CertRegisterPhysicalStore", sys_w, CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), phys_w, pinfo, rsp) == 1u64
+
+            // Protected store rejection ("Root" -> ERROR_ACCESS_DENIED), predefined "MY" CREATE_NEW -> CRYPT_E_EXISTS, and leading '.' rejection.
+            let root_w = page + 0x180u64
+            wr_wstr(root_w, "Root")
+            assert call_by_name(mut st, "CertRegisterSystemStore", root_w, (CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_CREATE_NEW_FLAG).to_u64(), 0u64, 0u64, rsp) == 0u64
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            let my_w = page + 0x190u64
+            wr_wstr(my_w, "MY")
+            assert call_by_name(mut st, "CertRegisterSystemStore", my_w, (CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_CREATE_NEW_FLAG).to_u64(), 0u64, 0u64, rsp) == 0u64
+            assert get_last_error() == CRYPT_E_EXISTS
+            let slash_w = page + 0x1A0u64
+            wr_wstr(slash_w, "Bad\\Name")
+            assert call_by_name(mut st, "CertRegisterSystemStore", slash_w, CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), 0u64, 0u64, rsp) == 0u64
+
+            // CertAddEncodedCertificateToSystemStoreA/W + open_named_store snapshot.
+            let cert_der = test_cert_der(0x21u8, "RootCA", "User", "")
+            write_bytes_slice(page + 0x200u64, cert_der.view_of())
+            let sys_a = page + 0x1C0u64
+            wr_cstr(sys_a, "AppStore")
+            assert call_by_name(mut st, "CertAddEncodedCertificateToSystemStoreA", sys_a, page + 0x200u64, cert_der.len(), 0u64, rsp) == 1u64
+            let (ok_o, _err_o, opened_opt) = st.open_named_store("AppStore", CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, 0u32, false)
+            assert ok_o
+            let .Some(opened) = opened_opt else { assert false; return }
+            assert st.store_cert_count(opened) == 1u64
+            let _ = st.close_store(opened)
+            assert call_by_name(mut st, "CertUnregisterPhysicalStore", sys_w, CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), phys_w, 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "CertUnregisterSystemStore", sys_w, CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), 0u64, 0u64, rsp) == 1u64
+
+            // CertSerializeCertificateStoreElement + CertAddSerializedElementToStore round-trip.
+            let src = st.open_memory_store(0u32)
+            let dst = st.open_memory_store(0u32)
+            let .Some(ch) = st.add_cert_der_to_store(src, cert_der.view_of(), CERT_STORE_ADD_NEW) else { assert false; return }
+            assert st.set_cert_prop(ch, CERT_FRIENDLY_NAME_PROP_ID, [0x41u8, 0u8, 0u8, 0u8])
+            let sz_va = page + 0x601u64
+            wr_u32(sz_va, 0u32)
+            assert call_by_name(mut st, "CertSerializeCertificateStoreElement", ch, 0u64, 0u64, sz_va, rsp) == 1u64
+            let need = rd_u32(sz_va)
+            assert need > cert_der.len().to_u32()
+            let ser_buf = page + 0x621u64
+            assert call_by_name(mut st, "CertSerializeCertificateStoreElement", ch, 0u64, ser_buf, sz_va, rsp) == 1u64
+            let ct_va = page + 0xB00u64
+            let out_va = page + 0xB08u64
+            wr_stack(rsp, [0u64, 2u64, ct_va, out_va])
+            assert call_by_name(mut st, "CertAddSerializedElementToStore", dst, ser_buf, need.to_u64(), CERT_STORE_ADD_NEW.to_u64(), rsp) == 1u64
+            assert rd_u32(ct_va) == 1u32
+            let restored = rd_u64(out_va)
+            assert st.get_cert_prop(restored, CERT_FRIENDLY_NAME_PROP_ID) == .Some([0x41u8, 0u8, 0u8, 0u8])
+
+            // CertSaveStore format 1 (store) and format 2 (PKCS#7 bundle) to memory blob (dest=2).
+            let out_blob = page + 0xB40u64
+            wr_u32(out_blob, 0u32)
+            wr_u64(out_blob + 8u64, 0u64)
+            wr_stack(rsp, [out_blob, 0u64])
+            assert call_by_name(mut st, "CertSaveStore", src, SIP_PKCS7_ENC.to_u64(), 1u64, 2u64, rsp) == 1u64
+            let s1_len = rd_u32(out_blob)
+            assert s1_len > 0u32
+            wr_u32(out_blob, 1u32)
+            wr_u64(out_blob + 8u64, page + 0xC00u64)
+            assert call_by_name(mut st, "CertSaveStore", src, SIP_PKCS7_ENC.to_u64(), 1u64, 2u64, rsp) == 0u64
+            assert get_last_error() == ERROR_MORE_DATA
+            wr_u32(out_blob, s1_len)
+            assert call_by_name(mut st, "CertSaveStore", src, SIP_PKCS7_ENC.to_u64(), 1u64, 2u64, rsp) == 1u64
+
+            wr_u32(out_blob, 0u32)
+            wr_u64(out_blob + 8u64, 0u64)
+            assert call_by_name(mut st, "CertSaveStore", src, SIP_PKCS7_ENC.to_u64(), 2u64, 2u64, rsp) == 1u64
+            let s2_len = rd_u32(out_blob)
+            assert s2_len > cert_der.len().to_u32()
+            wr_u64(out_blob + 8u64, page + 0x1400u64)
+            assert call_by_name(mut st, "CertSaveStore", src, SIP_PKCS7_ENC.to_u64(), 2u64, 2u64, rsp) == 1u64
+            assert rd_u8(page + 0x1400u64) == 0x30u8
+
+            let _ = st.free_cert_context(restored)
+            let _ = st.free_cert_context(ch)
+            let _ = st.close_store(dst)
+            let _ = st.close_store(src)
+        }
+    }
+}
+
+test "signing, export public key, self-sign, key-id, and acquire private key" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_host_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Crypt32BState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x3800u64
+
+            // CryptExportPublicKeyInfo (CAPI RSA) + Ex (CNG EC P-256).
+            let sz_va = page + 0x11u64
+            wr_u32(sz_va, 0u32)
+            wr_stack(rsp, [sz_va])
+            assert call_by_name(mut st, "CryptExportPublicKeyInfo", MOCK_CAPI_PROV, 2u64, X509_ASN_ENCODING.to_u64(), 0u64, rsp) == 1u64
+            let need = rd_u32(sz_va)
+            assert need >= CERT_PUBLIC_KEY_INFO_SIZE.to_u32()
+            wr_u32(sz_va, 4u32)
+            assert call_by_name(mut st, "CryptExportPublicKeyInfo", MOCK_CAPI_PROV, 2u64, X509_ASN_ENCODING.to_u64(), page + 0x40u64, rsp) == 0u64
+            assert get_last_error() == ERROR_MORE_DATA
+            wr_u32(sz_va, need)
+            assert call_by_name(mut st, "CryptExportPublicKeyInfo", MOCK_CAPI_PROV, 2u64, X509_ASN_ENCODING.to_u64(), page + 0x40u64, rsp) == 1u64
+
+            std.sync.Shared.with_mutex(sh) { mut m => m.cng_pub_blob = test_cng_ec_p256_blob() }
+            wr_u32(sz_va, 0u32)
+            wr_stack(rsp, [0u64, 0u64, 0u64, sz_va])
+            assert call_by_name(mut st, "CryptExportPublicKeyInfoEx", MOCK_CNG_KEY, 0u64, X509_ASN_ENCODING.to_u64(), 0u64, rsp) == 1u64
+            assert rd_u32(sz_va) > CERT_PUBLIC_KEY_INFO_SIZE.to_u32()
+            std.sync.Shared.with_mutex(sh) { mut m => m.cng_pub_blob = test_cng_rsa_blob() }
+
+            // CryptSignCertificate: raw CAPI LE order (11 22 33 44 -> wire BE -> reversed back to 11 22 33 44),
+            // and CNG BE (AA BB CC DD) reversed to CAPI LE (DD CC BB AA).
+            let alg_oid_va = page + 0x200u64
+            wr_cstr(alg_oid_va, "1.2.840.113549.1.1.11")
+            let alg_va = page + 0x240u64
+            wr_u64(alg_va, alg_oid_va)
+            let msg_va = page + 0x280u64
+            write_bytes_slice(msg_va, [1u8, 2u8, 3u8, 4u8])
+            let sig_out = page + 0x2A0u64
+            wr_u32(sz_va, 16u32)
+            wr_stack(rsp, [4u64, alg_va, 0u64, sig_out, sz_va])
+            assert call_by_name(mut st, "CryptSignCertificate", MOCK_CAPI_PROV, 2u64, X509_ASN_ENCODING.to_u64(), msg_va, rsp) == 1u64
+            assert rd_u32(sz_va) == 4u32
+            assert rd_u8(sig_out) == 0x11u8
+            assert rd_u8(sig_out + 3u64) == 0x44u8
+            wr_u32(sz_va, 16u32)
+            assert call_by_name(mut st, "CryptSignCertificate", MOCK_CNG_KEY, 0u64, X509_ASN_ENCODING.to_u64(), msg_va, rsp) == 1u64
+            assert rd_u32(sz_va) == 4u32
+            assert rd_u8(sig_out) == 0xDDu8
+            assert rd_u8(sig_out + 3u64) == 0xAAu8
+
+            // CryptSignCertificate hash-only (SHA256 = 32B).
+            let hoid_va = page + 0x220u64
+            wr_cstr(hoid_va, "2.16.840.1.101.3.4.2.1")
+            wr_u64(alg_va, hoid_va)
+            wr_u32(sz_va, 64u32)
+            assert call_by_name(mut st, "CryptSignCertificate", 0u64, 0u64, X509_ASN_ENCODING.to_u64(), msg_va, rsp) == 1u64
+            assert rd_u32(sz_va) == 32u32
+
+            // CryptSignAndEncodeCertificate.
+            wr_u64(alg_va, alg_oid_va)
+            wr_u32(sz_va, 256u32)
+            wr_stack(rsp, [msg_va, alg_va, 0u64, page + 0x300u64, sz_va])
+            assert call_by_name(mut st, "CryptSignAndEncodeCertificate", MOCK_CAPI_PROV, 2u64, X509_ASN_ENCODING.to_u64(), 1u64, rsp) == 1u64
+            assert rd_u8(page + 0x300u64) == 0x30u8
+
+            // CertCreateSelfSignCertificate (signed & unsigned, plus invalid DN & bad flags).
+            let dn = test_dn("SelfSigned")
+            let dn_blob = page + 0x500u64
+            wr_blob(dn_blob, page + 0x520u64, dn.view_of())
+            wr_stack(rsp, [alg_va, 0u64, 0u64, 0u64])
+            let ssc = call_by_name(mut st, "CertCreateSelfSignCertificate", MOCK_CAPI_PROV, dn_blob, 0u64, 0u64, rsp)
+            assert ssc != 0u64
+            assert st.is_owned_cert(ssc)
+            let ssc_u = call_by_name(mut st, "CertCreateSelfSignCertificate", MOCK_CAPI_PROV, dn_blob, 1u64, 0u64, rsp)
+            assert ssc_u != 0u64
+            assert call_by_name(mut st, "CertCreateSelfSignCertificate", MOCK_CAPI_PROV, dn_blob, 0x80u64, 0u64, rsp) == 0u64
+            assert get_last_error() == NTE_BAD_FLAGS
+
+            // CryptAcquireCertificatePrivateKey + CryptFindCertificateKeyProvInfo.
+            let out_h = page + 0x600u64
+            let out_spec = page + 0x608u64
+            let out_free = page + 0x60Cu64
+            wr_stack(rsp, [out_spec, out_free])
+            assert call_by_name(mut st, "CryptAcquireCertificatePrivateKey", ssc, 0u64, 0u64, out_h, rsp) == 1u64
+            assert rd_u64(out_h) == MOCK_CAPI_PROV
+            assert rd_u32(out_free) == 1u32
+            assert call_by_name(mut st, "CryptAcquireCertificatePrivateKey", ssc, 1u64, 0u64, out_h, rsp) == 1u64
+            assert rd_u32(out_free) == 0u32
+            assert call_by_name(mut st, "CryptFindCertificateKeyProvInfo", ssc, 0u64, 0u64, 0u64, rsp) == 1u64
+
+            // CryptSetKeyIdentifierProperty: set, CREATE_NEW conflict, delete, delete-all, computer rejected.
+            let kid_blob = page + 0x620u64
+            wr_blob(kid_blob, page + 0x640u64, [0xABu8, 0xCDu8])
+            let kval_blob = page + 0x660u64
+            wr_blob(kval_blob, page + 0x680u64, [1u8, 2u8, 3u8])
+            wr_stack(rsp, [0u64, kval_blob])
+            assert call_by_name(mut st, "CryptSetKeyIdentifierProperty", kid_blob, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), 0u64, 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "CryptSetKeyIdentifierProperty", kid_blob, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), 0x2000u64, 0u64, rsp) == 0u64
+            assert get_last_error() == CRYPT_E_EXISTS
+            wr_wstr(page + 0x6A0u64, "REMOTE")
+            assert call_by_name(mut st, "CryptSetKeyIdentifierProperty", kid_blob, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), 0u64, page + 0x6A0u64, rsp) == 0u64
+            wr_stack(rsp, [0u64, 0u64])
+            assert call_by_name(mut st, "CryptSetKeyIdentifierProperty", kid_blob, 0u64, 0x10u64, 0u64, rsp) == 1u64
+
+            let _ = st.free_cert_context(ssc_u)
+            let _ = st.free_cert_context(ssc)
+        }
+    }
+}
+
+test "SIP, async handle, ASN1 module, CryptLoadSip, default encrypt prov, and LRU cache" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_host_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+
+        let payload: [u8; 6] = [0x30u8, 0x04u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+        let pe = test_pe_with_cert(payload)
+        let cat = test_ctl_der(false, "1.3.6.1.4.1.311.12.1.1", 0u8, "240101000000Z", [0x01u8])
+        let pe_h = MOCK_FILE_HANDLE_BASE
+        let cab_h = MOCK_FILE_HANDLE_BASE + 8u64
+        let cat_h = MOCK_FILE_HANDLE_BASE + 16u64
+        let mach_h = MOCK_FILE_HANDLE_BASE + 24u64
+        let flat_h = MOCK_FILE_HANDLE_BASE + 32u64
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.files_by_path.insert("C:\\app.exe", clone_bytes(pe.view_of()))
+            m.files_by_handle.insert(pe_h, move pe)
+            m.file_paths_by_handle.insert(pe_h, "C:\\app.exe")
+            m.files_by_handle.insert(cab_h, [0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0u8, 0u8])
+            m.file_paths_by_handle.insert(cab_h, "C:\\pkg.cab")
+            m.files_by_handle.insert(cat_h, move cat)
+            m.file_paths_by_handle.insert(cat_h, "C:\\sig.cat")
+            m.files_by_handle.insert(mach_h, [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])
+            m.file_paths_by_handle.insert(mach_h, "C:\\bin.dat")
+            m.files_by_handle.insert(flat_h, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+            m.file_paths_by_handle.insert(flat_h, "C:\\readme.txt")
+        }
+
+        provide { MockHost(move sh_host) } {
+            let st = Crypt32BState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x3800u64
+
+            // CryptSIPRetrieveSubjectGuid at unaligned offset (+1): PE, CAB, Catalog, Flat, CAFEBABE rejected.
+            let g_va = page + 0x11u64
+            assert call_by_name(mut st, "CryptSIPRetrieveSubjectGuid", 0u64, pe_h, g_va, 0u64, rsp) == 1u64
+            assert rd_u64(g_va) == subject_guid_lo(1u32)
+            assert rd_u64(g_va + 8u64) == SIP_GUID_TAIL_HI
+            assert call_by_name(mut st, "CryptSIPRetrieveSubjectGuid", 0u64, cab_h, g_va, 0u64, rsp) == 1u64
+            assert rd_u64(g_va) == subject_guid_lo(2u32)
+            assert call_by_name(mut st, "CryptSIPRetrieveSubjectGuid", 0u64, cat_h, g_va, 0u64, rsp) == 1u64
+            assert rd_u64(g_va) == subject_guid_lo(3u32)
+            assert call_by_name(mut st, "CryptSIPRetrieveSubjectGuidForCatalogFile", 0u64, flat_h, g_va, 0u64, rsp) == 1u64
+            assert rd_u64(g_va) == subject_guid_lo(4u32)
+            assert call_by_name(mut st, "CryptSIPRetrieveSubjectGuidForCatalogFile", 0u64, mach_h, g_va, 0u64, rsp) == 0u64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert rd_u64(g_va) == 0u64
+            assert call_by_name(mut st, "CryptSIPRetrieveSubjectGuid", 0u64, flat_h, g_va, 0u64, rsp) == 0u64
+            assert get_last_error() == TRUST_E_SUBJECT_FORM_UNKNOWN
+            // DOS device name rejected.
+            let nul_w = page + 0x40u64
+            wr_wstr(nul_w, "NUL")
+            assert call_by_name(mut st, "CryptSIPRetrieveSubjectGuid", nul_w, 0u64, g_va, 0u64, rsp) == 0u64
+
+            // CryptSIPGetSignedDataMsg: PE size query (incl. 8B WIN_CERTIFICATE header) vs copy (excl. 8B).
+            let subj_va = page + 0x100u64
+            let pe_guid = page + 0x190u64
+            wr_u64(pe_guid, subject_guid_lo(1u32))
+            wr_u64(pe_guid + 8u64, SIP_GUID_TAIL_HI)
+            wr_u32(subj_va, SIP_SUBJECT_INFO_SIZE.to_u32())
+            wr_u64(subj_va + 8u64, pe_guid)
+            wr_u64(subj_va + 16u64, pe_h)
+            let enc_va = page + 0x1B0u64
+            let sz_va = page + 0x1B4u64
+            wr_stack(rsp, [0u64])
+            assert call_by_name(mut st, "CryptSIPGetSignedDataMsg", subj_va, enc_va, 0u64, sz_va, rsp) == 1u64
+            assert rd_u32(sz_va) == (8u64 + 6u64).to_u32()
+            let out_va = page + 0x200u64
+            wr_stack(rsp, [out_va])
+            assert call_by_name(mut st, "CryptSIPGetSignedDataMsg", subj_va, enc_va, 0u64, sz_va, rsp) == 1u64
+            assert rd_u32(sz_va) == 6u32
+            assert rd_u8(out_va) == 0x30u8
+
+            // CryptLoadSip preserves cbSize and writes +0x08..+0x38.
+            let disp_va = page + 0x240u64
+            wr_u32(disp_va, SIP_DISPATCH_INFO_SIZE.to_u32())
+            assert call_by_name(mut st, "CryptLoadSip", pe_guid, 0u64, disp_va, 0u64, rsp) == 1u64
+            assert rd_u32(disp_va) == SIP_DISPATCH_INFO_SIZE.to_u32()
+            assert rd_u64(disp_va + 8u64) == 0x1111u64
+            assert rd_u64(disp_va + 48u64) == 0x6666u64
+
+            // I_CryptGetDefaultCryptProvForEncrypt acquires provider and preserves LastError on valid alg.
+            set_last_error(0x1234u32)
+            assert call_by_name(mut st, "I_CryptGetDefaultCryptProvForEncrypt", 0xA400u64, 0x660Eu64, 128u64, 0u64, rsp) == MOCK_CAPI_PROV_ALT
+            assert get_last_error() == 0x1234u32
+
+            // Async handles: resource + OID keys, replace & close callbacks.
+            let ah_va = page + 0x301u64
+            assert call_by_name(mut st, "CryptCreateAsyncHandle", 0u64, ah_va, 0u64, 0u64, rsp) == 1u64
+            let ah = rd_u64(ah_va)
+            assert call_by_name(mut st, "CryptSetAsyncParam", ah, 7u64, 0x42u64, MOCK_CB_ASYNC_FREE_1, rsp) == 1u64
+            assert call_by_name(mut st, "CryptSetAsyncParam", ah, 7u64, 0x99u64, MOCK_CB_ASYNC_FREE_2, rsp) == 1u64
+            let gv = page + 0x311u64
+            let gf = page + 0x321u64
+            assert call_by_name(mut st, "CryptGetAsyncParam", ah, 7u64, gv, gf, rsp) == 1u64
+            assert rd_u64(gv) == 0x99u64
+            assert rd_u64(gf) == MOCK_CB_ASYNC_FREE_2
+            assert call_by_name(mut st, "CryptCloseAsyncHandle", ah, 0u64, 0u64, 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "CryptCloseAsyncHandle", ah, 0u64, 0u64, 0u64, rsp) == 0u64
+
+            // ASN.1 module per-TID cache and uninstall cleanup.
+            let mod_va = page + 0x400u64
+            let tbl_va = page + 0x440u64
+            wr_u32(mod_va + 12u64, 1u32)
+            wr_u64(mod_va + 16u64, tbl_va)
+            wr_u64(mod_va + 24u64, tbl_va + 8u64)
+            wr_u64(mod_va + 32u64, tbl_va + 16u64)
+            wr_u64(mod_va + 40u64, tbl_va + 24u64)
+            std.sync.Shared.with_mutex(sh) { mut m => m.heap_sizes.insert(mod_va, ASN1_MODULE_SIZE) }
+            let mid = call_by_name(mut st, "I_CryptInstallAsn1Module", mod_va, 0u64, 0u64, 0u64, rsp)
+            assert mid != 0u64
+            let enc1 = call_by_name(mut st, "I_CryptGetAsn1Encoder", mid, 0u64, 0u64, 0u64, rsp)
+            assert enc1 != 0u64
+            assert call_by_name(mut st, "I_CryptGetAsn1Encoder", mid, 0u64, 0u64, 0u64, rsp) == enc1
+            std.sync.Shared.with_mutex(sh) { mut m => m.tid = 22u32 }
+            let enc2 = call_by_name(mut st, "I_CryptGetAsn1Encoder", mid, 0u64, 0u64, 0u64, rsp)
+            assert enc2 != 0u64 && enc2 != enc1
+            let dec2 = call_by_name(mut st, "I_CryptGetAsn1Decoder", mid, 0u64, 0u64, 0u64, rsp)
+            assert dec2 != 0u64
+            assert call_by_name(mut st, "I_CryptUninstallAsn1Module", mid, 0u64, 0u64, 0u64, rsp) == 1u64
+            let (ec, dc) = std.sync.Shared.with_mutex(sh) { mut m => (m.asn1_enc_closed, m.asn1_dec_closed) }
+            assert ec == 2u64 && dc == 1u64
+
+            // LRU cache: create, insert, find (no-touch) vs find-data (touch), eviction, release, flush, free.
+            let lp_va = page + 0x500u64
+            wr_u32(lp_va, 0u32)
+            wr_u64(lp_va + 8u64, MOCK_CB_LRU_FREE)
+            wr_u64(lp_va + 16u64, 0u64)
+            wr_u64(lp_va + 24u64, MOCK_CB_LRU_REMOVAL)
+            wr_u32(lp_va + 32u64, 4u32)
+            wr_u32(lp_va + 36u64, 2u32) // max 2 entries
+            let hc_va = page + 0x540u64
+            assert call_by_name(mut st, "I_CryptCreateLruCache", lp_va, hc_va, 0u64, 0u64, rsp) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            wr_u64(lp_va + 16u64, MOCK_CB_LRU_HASH)
+            assert call_by_name(mut st, "I_CryptCreateLruCache", lp_va, hc_va, 0u64, 0u64, rsp) == 1u64
+            let hc = rd_u64(hc_va)
+            let k1 = page + 0x560u64
+            let k2 = page + 0x580u64
+            let k3 = page + 0x5A0u64
+            wr_blob(k1, page + 0x5C0u64, [1u8, 2u8])
+            wr_blob(k2, page + 0x5D0u64, [3u8, 4u8])
+            wr_blob(k3, page + 0x5E0u64, [5u8, 6u8])
+            let he_va = page + 0x600u64
+            assert call_by_name(mut st, "I_CryptCreateLruEntry", hc, k1, 0x101u64, he_va, rsp) == 1u64
+            let e1 = rd_u64(he_va)
+            assert call_by_name(mut st, "I_CryptCreateLruEntry", hc, k2, 0x202u64, he_va, rsp) == 1u64
+            let e2 = rd_u64(he_va)
+            assert call_by_name(mut st, "I_CryptCreateLruEntry", hc, k3, 0x303u64, he_va, rsp) == 1u64
+            let e3 = rd_u64(he_va)
+            let _ = call_by_name(mut st, "I_CryptInsertLruEntry", e1, 0u64, 0u64, 0u64, rsp)
+            let _ = call_by_name(mut st, "I_CryptInsertLruEntry", e2, 0u64, 0u64, 0u64, rsp)
+            // Touch e1 via FindLruEntryData so e2 becomes LRU victim.
+            let found_h_va = page + 0x610u64
+            assert call_by_name(mut st, "I_CryptFindLruEntryData", hc, k1, found_h_va, 0u64, rsp) == 0x101u64
+            let _ = call_by_name(mut st, "I_CryptReleaseLruEntry", rd_u64(found_h_va), 0u64, 0u64, 0u64, rsp)
+            // Release caller refs so eviction frees e2.
+            let _ = call_by_name(mut st, "I_CryptReleaseLruEntry", e1, 0u64, 0u64, 0u64, rsp)
+            let _ = call_by_name(mut st, "I_CryptReleaseLruEntry", e2, 0u64, 0u64, 0u64, rsp)
+            let _ = call_by_name(mut st, "I_CryptInsertLruEntry", e3, 0xCAFEu64, 0u64, 0u64, rsp)
+            let _ = call_by_name(mut st, "I_CryptReleaseLruEntry", e3, 0u64, 0u64, 0u64, rsp)
+            assert call_by_name(mut st, "I_CryptFindLruEntry", hc, k2, 0u64, 0u64, rsp) == 0u64
+            let f1 = call_by_name(mut st, "I_CryptFindLruEntry", hc, k1, 0u64, 0u64, rsp)
+            assert f1 != 0u64
+            let _ = call_by_name(mut st, "I_CryptReleaseLruEntry", f1, 0u64, 0u64, 0u64, rsp)
+            assert call_by_name(mut st, "I_CryptFlushLruCache", hc, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert call_by_name(mut st, "I_CryptFindLruEntry", hc, k1, 0u64, 0u64, rsp) == 0u64
+            assert call_by_name(mut st, "I_CryptFindLruEntry", hc, k3, 0u64, 0u64, rsp) == 0u64
+            assert call_by_name(mut st, "I_CryptFreeLruCache", hc, 0u64, 0u64, 0u64, rsp) == hc
+            assert call_by_name(mut st, "I_CryptFreeLruCache", hc, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            assert call_by_name(mut st, "I_CryptFindLruEntry", hc, k1, 0u64, 0u64, rsp) == 0u64
+            let saw_evict = std.sync.Shared.with_mutex(sh) { mut m =>
+                for i in 0u64..m.cb_events.len() {
+                    let (fn_va, _pv, ctx) = m.cb_events[i]
+                    if fn_va == MOCK_CB_LRU_REMOVAL && ctx == 0xCAFEu64 { break true }
+                } else {
+                    false
+                }
+            }
+            assert saw_evict
+        }
+    }
+}
+
+test "Crypt32BHost.Unavailable fails closed without fabricating results" {
+    provide { port_guest_mem.GuestMemSys, Crypt32BHost.Unavailable } {
+        let (page, plen) = alloc_test_pages(2u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let st = Crypt32BState.new()
+        defer st.destroy()
+        let rsp = page + 0x1800u64
+
+        // Hashing (uncached SHA1 on CRL) fails closed when host is unavailable.
+        let crl_der = test_crl_der("RootCA", "240101000000Z", 0u8, "", false)
+        write_bytes_slice(page + 0x10u64, crl_der.view_of())
+        let crl = call_by_name(mut st, "CertCreateCRLContext", X509_ASN_ENCODING.to_u64(), page + 0x10u64, crl_der.len(), 0u64, rsp)
+        assert crl != 0u64
+        let sz_va = page + 0x300u64
+        wr_u32(sz_va, 20u32)
+        assert call_by_name(mut st, "CertGetCRLContextProperty", crl, CERT_SHA1_HASH_PROP_ID.to_u64(), page + 0x320u64, sz_va, rsp) == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        let _ = call_by_name(mut st, "CertFreeCRLContext", crl, 0u64, 0u64, 0u64, rsp)
+
+        // Signing & self-sign fail closed.
+        let alg_oid_va = page + 0x360u64
+        wr_cstr(alg_oid_va, "2.16.840.1.101.3.4.2.1")
+        let alg_va = page + 0x390u64
+        wr_u64(alg_va, alg_oid_va)
+        wr_u32(sz_va, 64u32)
+        wr_stack(rsp, [4u64, alg_va, 0u64, page + 0x3C0u64, sz_va])
+        assert call_by_name(mut st, "CryptSignCertificate", 0u64, 0u64, X509_ASN_ENCODING.to_u64(), page + 0x10u64, rsp) == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        let dn = test_dn("FailClosed")
+        wr_blob(page + 0x420u64, page + 0x440u64, dn.view_of())
+        wr_stack(rsp, [0u64, 0u64, 0u64, 0u64])
+        assert call_by_name(mut st, "CertCreateSelfSignCertificate", 0u64, page + 0x420u64, 0u64, 0u64, rsp) == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // CertVerifyCTLUsage with empty stores fails closed with CRYPT_E_NOT_IN_CTL.
+        let soid_va = page + 0x470u64
+        wr_cstr(soid_va, "1.3.14.3.2.26")
+        let sinfo = page + 0x4A0u64
+        wr_u64(sinfo, soid_va)
+        wr_blob(sinfo + 8u64, page + 0x490u64, [0x05u8, 0x00u8])
+        wr_blob(sinfo + 24u64, page + 0x4C8u64, [1u8, 2u8])
+        let uoid_va = page + 0x4E0u64
+        wr_cstr(uoid_va, "1.3.6.1.5.5.7.3.3")
+        wr_u64(page + 0x510u64, uoid_va)
+        let usage_va = page + 0x520u64
+        wr_u32(usage_va, 1u32)
+        wr_u64(usage_va + 8u64, page + 0x510u64)
+        let para_va = page + 0x540u64
+        wr_u32(para_va, 56u32)
+        let status_va = page + 0x5A0u64
+        wr_u32(status_va, 48u32)
+        wr_stack(rsp, [0u64, para_va, status_va])
+        assert call_by_name(mut st, "CertVerifyCTLUsage", SIP_PKCS7_ENC.to_u64(), 1u64, sinfo, usage_va, rsp) == 0u64
+        assert get_last_error() == CRYPT_E_NOT_IN_CTL
+
+        // CryptLoadSip fails closed with TRUST_E_SUBJECT_FORM_UNKNOWN.
+        let pe_guid = page + 0x600u64
+        wr_u64(pe_guid, subject_guid_lo(1u32))
+        wr_u64(pe_guid + 8u64, SIP_GUID_TAIL_HI)
+        let disp_va = page + 0x620u64
+        wr_u32(disp_va, SIP_DISPATCH_INFO_SIZE.to_u32())
+        assert call_by_name(mut st, "CryptLoadSip", pe_guid, 0u64, disp_va, 0u64, rsp) == 0u64
+        assert get_last_error() == TRUST_E_SUBJECT_FORM_UNKNOWN
+    }
+}

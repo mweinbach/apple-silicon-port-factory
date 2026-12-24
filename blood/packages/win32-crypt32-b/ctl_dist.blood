@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/store/ctl.rs and
+// crates/win32-rt/src/misc/crypt32/distribution.rs. Adapted from Wine 12.0-rc2
+// dlls/crypt32/{crl,ctl,decode,encode}.c and include/wincrypt.h
+// (LGPL-2.1-or-later). Copyright 2005-2009 Juan Lang and the Wine project authors.
+
+/// CTL subject/usage matching (`CertFindSubjectInCTL`, `CertVerifyCTLUsage`)
+/// and X.509 distribution-point (IDP/CDP) matching for `CertIsValidCRLForCertificate`.
+namespace win32_crypt32_b
+
+priv const DIST_MAX_EXTENSION: u64 = 1024u64 * 1024u64
+priv const DIST_MAX_ITEMS: u64 = 4096u64
+priv const DIST_MAX_NAMES: u64 = 256u64
+
+priv const CTL_ANY_SUBJECT_TYPE: u32 = 1u32
+priv const CTL_CERT_SUBJECT_TYPE: u32 = 2u32
+priv const CTL_FIND_USAGE_TYPE: u32 = 3u32
+priv const CTL_FIND_SUBJECT_TYPE: u32 = 4u32
+priv const CTL_FIND_SAME_USAGE_FLAG: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// X.509 distribution-point helpers (`distribution.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct DistName {
+    der_id: u8
+    val: Vec<u8>
+}
+
+priv struct DistIssuing {
+    has_name: bool
+    names: Vec<DistName>
+    users: bool
+    authorities: bool
+    has_reasons: bool
+    reason_bits: Vec<u8>
+    indirect: bool
+}
+
+priv fn dist_empty_issuing() -> DistIssuing {
+    DistIssuing {
+        has_name: false
+        names: []
+        users: false
+        authorities: false
+        has_reasons: false
+        reason_bits: []
+        indirect: false
+    }
+}
+
+priv fn dist_find_extension(
+    count: u32,
+    exts_va: u64,
+    desired_oid: str,
+) -> (bool, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let n = count.to_u64()
+    if n > DIST_MAX_ITEMS { return (false, CRYPT_E_ASN1_LARGE, .None) }
+    let .Some(arr_bytes) = checked_mul64(n, CERT_EXTENSION_SIZE) else {
+        return (false, ERROR_INVALID_PARAMETER, .None)
+    }
+    if n > 0u64 && !can_read(exts_va, arr_bytes) {
+        return (false, ERROR_INVALID_PARAMETER, .None)
+    }
+    let want = std.bytes.of_str(desired_oid)
+    let found: Option<Vec<u8>> = .None
+    for i in 0u64..n {
+        let item_va = exts_va + i * CERT_EXTENSION_SIZE
+        let .Some(name) = read_oid_text_bounded(rd_u64(item_va), 1024u64) else {
+            return (false, ERROR_INVALID_PARAMETER, .None)
+        }
+        if !is_canonical_oid_bytes(name.view_of()) {
+            return (false, ERROR_INVALID_DATA, .None)
+        }
+        if !slice_eq(name.view_of(), want.view_of()) { continue }
+        if found.is_some() { return (false, ERROR_INVALID_DATA, .None) }
+        let cb = rd_u32(item_va + 16u64).to_u64()
+        if cb > DIST_MAX_EXTENSION { return (false, CRYPT_E_ASN1_LARGE, .None) }
+        let .Some(val) = read_guest_blob(item_va + 16u64, DIST_MAX_EXTENSION) else {
+            return (false, ERROR_INVALID_PARAMETER, .None)
+        }
+        found = .Some(move val)
+    }
+    (true, 0u32, move found)
+}
+
+priv fn dist_one_strict(data: [u8], expect_id: u8) -> Option<DerSpan> {
+    let .Some(s) = parse_der_one(data) else { return .None }
+    if s.end != data.len() || s.der_id != expect_id || !s.minimal { return .None }
+    .Some(s)
+}
+
+priv fn dist_parse_names(data: [u8], start: u64, end_limit: u64) -> (bool, u32, Vec<DistName>) {
+    let .Some(entries) = strict_der_children(data, start, end_limit, DIST_MAX_NAMES) else {
+        return (false, CRYPT_E_ASN1_BADTAG, [])
+    }
+    let out: Vec<DistName> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let v = der_val(data, e)
+        if e.der_id == 0x81u8 || e.der_id == 0x82u8 || e.der_id == 0x86u8 {
+            for j in 0u64..v.len() {
+                if v[j] == 0u8 || v[j] >= 0x80u8 { return (false, CRYPT_E_ASN1_BADTAG, []) }
+            }
+        } else if e.der_id == 0xA4u8 {
+            if dist_one_strict(v, 0x30u8).is_none() { return (false, CRYPT_E_ASN1_BADTAG, []) }
+        } else if e.der_id != 0x87u8 {
+            return (false, ERROR_NOT_SUPPORTED, [])
+        }
+        out.push(DistName { der_id: e.der_id, val: clone_bytes(v) })
+    }
+    (true, 0u32, move out)
+}
+
+priv fn dist_parse_full_name(data: [u8], item: DerSpan) -> (bool, u32, Vec<DistName>) {
+    let v = der_val(data, item)
+    if !v.is_empty() && v[0] == 0xA1u8 {
+        return (false, ERROR_NOT_SUPPORTED, [])
+    }
+    let .Some(inner) = dist_one_strict(v, 0xA0u8) else {
+        return (false, CRYPT_E_ASN1_BADTAG, [])
+    }
+    dist_parse_names(v, inner.val_start, inner.val_end)
+}
+
+priv fn dist_parse_reasons(v: [u8]) -> Option<Vec<u8>> {
+    if v.len() < 2u64 { return .None }
+    let unused = v[0]
+    if unused > 7u8 { return .None }
+    let bits = v[1u64..v.len()]
+    let mask = ((1u32 << unused.to_u32()) - 1u32).to_u8()
+    if (bits[bits.len() - 1u64] & mask) != 0u8 { return .None }
+    .Some(clone_bytes(bits))
+}
+
+priv fn dist_parse_bool(v: [u8]) -> Option<bool> {
+    if v.len() != 1u64 { return .None }
+    if v[0] == 0u8 { return .Some(false) }
+    if v[0] == 0xFFu8 { return .Some(true) }
+    .None
+}
+
+priv fn dist_parse_issuing(data: [u8]) -> (bool, u32, DistIssuing) {
+    if data.len() > DIST_MAX_EXTENSION { return (false, CRYPT_E_ASN1_LARGE, dist_empty_issuing()) }
+    let .Some(body) = dist_one_strict(data, 0x30u8) else {
+        return (false, CRYPT_E_ASN1_BADTAG, dist_empty_issuing())
+    }
+    let .Some(fields) = strict_der_children(data, body.val_start, body.val_end, 5u64) else {
+        return (false, CRYPT_E_ASN1_BADTAG, dist_empty_issuing())
+    }
+    let res = dist_empty_issuing()
+    let has_prev = false
+    let prev = 0u8
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let num = f.der_id & 31u8
+        if has_prev && num <= prev {
+            return (false, CRYPT_E_ASN1_BADTAG, dist_empty_issuing())
+        }
+        has_prev = true
+        prev = num
+        let v = der_val(data, f)
+        if f.der_id == 0xA0u8 {
+            let (ok, err, nms) = dist_parse_full_name(data, f)
+            if !ok { return (false, err, dist_empty_issuing()) }
+            res.has_name = true
+            res.names = move nms
+        } else if f.der_id == 0x81u8 {
+            let .Some(b) = dist_parse_bool(v) else { return (false, CRYPT_E_ASN1_BADTAG, dist_empty_issuing()) }
+            res.users = b
+        } else if f.der_id == 0x82u8 {
+            let .Some(b) = dist_parse_bool(v) else { return (false, CRYPT_E_ASN1_BADTAG, dist_empty_issuing()) }
+            res.authorities = b
+        } else if f.der_id == 0x83u8 {
+            let .Some(rb) = dist_parse_reasons(v) else { return (false, CRYPT_E_ASN1_BADTAG, dist_empty_issuing()) }
+            res.has_reasons = true
+            res.reason_bits = move rb
+        } else if f.der_id == 0x84u8 {
+            let .Some(b) = dist_parse_bool(v) else { return (false, CRYPT_E_ASN1_BADTAG, dist_empty_issuing()) }
+            res.indirect = b
+        } else {
+            return (false, ERROR_NOT_SUPPORTED, dist_empty_issuing())
+        }
+    }
+    (true, 0u32, move res)
+}
+
+priv fn dist_comparable(has_name: bool, names: [DistName]) -> u32 {
+    if !has_name || names.is_empty() { return ERROR_NOT_SUPPORTED }
+    for i in 0u64..names.len() {
+        let e = names[i]
+        if e.der_id == 0x86u8 {
+            if e.val.is_empty() { return ERROR_NOT_SUPPORTED }
+        } else if e.der_id == 0xA4u8 {
+            let v = e.val.view_of()
+            let .Some(seq) = dist_one_strict(v, 0x30u8) else { return CRYPT_E_ASN1_BADTAG }
+            if seq.val_start == seq.val_end || !validate_der_name(v, seq.val_start, seq.val_end) {
+                return CRYPT_E_ASN1_BADTAG
+            }
+        } else {
+            return ERROR_NOT_SUPPORTED
+        }
+    }
+    0u32
+}
+
+priv fn dist_supported_reasons(bits: [u8]) -> bool {
+    let valid = if bits.len() == 1u64 {
+        (bits[0] & 0x80u8) == 0u8
+    } else if bits.len() == 2u64 {
+        (bits[0] & 0x80u8) == 0u8 && (bits[1] & 0x7Fu8) == 0u8
+    } else {
+        false
+    }
+    if !valid { return false }
+    for i in 0u64..bits.len() {
+        if bits[i] != 0u8 { return true }
+    }
+    false
+}
+
+priv fn dist_issuing_check_supported(idp: DistIssuing) -> u32 {
+    if idp.users || idp.authorities || idp.indirect { return ERROR_NOT_SUPPORTED }
+    if idp.has_reasons && !dist_supported_reasons(idp.reason_bits.view_of()) {
+        return ERROR_NOT_SUPPORTED
+    }
+    dist_comparable(idp.has_name, idp.names.view_of())
+}
+
+priv fn dist_issuing_matches(idp: DistIssuing, cdp_data: [u8]) -> (bool, u32, bool) {
+    if cdp_data.len() > DIST_MAX_EXTENSION { return (false, CRYPT_E_ASN1_LARGE, false) }
+    let err_s = dist_issuing_check_supported(idp)
+    if err_s != 0u32 { return (false, err_s, false) }
+    let .Some(body) = dist_one_strict(cdp_data, 0x30u8) else {
+        return (false, CRYPT_E_ASN1_BADTAG, false)
+    }
+    let .Some(points) = strict_der_children(cdp_data, body.val_start, body.val_end, DIST_MAX_ITEMS) else {
+        return (false, CRYPT_E_ASN1_BADTAG, false)
+    }
+    let found = false
+    for i in 0u64..points.len() {
+        let pt = points[i]
+        if pt.der_id != 0x30u8 { return (false, CRYPT_E_ASN1_BADTAG, false) }
+        let .Some(fs) = strict_der_children(cdp_data, pt.val_start, pt.val_end, 3u64) else {
+            return (false, CRYPT_E_ASN1_BADTAG, false)
+        }
+        let has_r = false
+        let rbits: Vec<u8> = []
+        if fs.len() == 1u64 && fs[0].der_id == 0xA0u8 {
+            // ok
+        } else if fs.len() == 2u64 && fs[0].der_id == 0xA0u8 && fs[1].der_id == 0x81u8 {
+            let .Some(rb) = dist_parse_reasons(der_val(cdp_data, fs[1])) else {
+                return (false, CRYPT_E_ASN1_BADTAG, false)
+            }
+            has_r = true
+            rbits = move rb
+        } else {
+            return (false, ERROR_NOT_SUPPORTED, false)
+        }
+        let (ok_n, err_n, nms) = dist_parse_full_name(cdp_data, fs[0])
+        if !ok_n { return (false, err_n, false) }
+        let err_c = dist_comparable(true, nms.view_of())
+        if err_c != 0u32 { return (false, err_c, false) }
+        if has_r && !dist_supported_reasons(rbits.view_of()) {
+            return (false, ERROR_NOT_SUPPORTED, false)
+        }
+        if idp.has_reasons {
+            if !has_r || !slice_eq(rbits.view_of(), idp.reason_bits.view_of()) { continue }
+        }
+        if idp.names.len() == nms.len() {
+            let eq = for j in 0u64..nms.len() {
+                let a = idp.names[j]
+                let b = nms[j]
+                if a.der_id != b.der_id { break false }
+                if a.der_id == 0x86u8 {
+                    if !slice_eq_ascii_ci(a.val.view_of(), b.val.view_of()) { break false }
+                } else if !slice_eq(a.val.view_of(), b.val.view_of()) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq { found = true }
+        }
+    }
+    (true, 0u32, found)
+}
+
+priv fn dist_cert_points(der: [u8]) -> (bool, u32, Option<Vec<u8>>) {
+    let .Some(body) = dist_one_strict(der, 0x30u8) else { return (false, CRYPT_E_ASN1_BADTAG, .None) }
+    let .Some(top) = strict_der_children(der, body.val_start, body.val_end, 3u64) else {
+        return (false, CRYPT_E_ASN1_BADTAG, .None)
+    }
+    if top.len() != 3u64 || top[0].der_id != 0x30u8 { return (false, CRYPT_E_ASN1_BADTAG, .None) }
+    let .Some(fields) = strict_der_children(der, top[0].val_start, top[0].val_end, 10u64) else {
+        return (false, CRYPT_E_ASN1_BADTAG, .None)
+    }
+    let has_wrap = false
+    let wrap_idx = 0u64
+    for i in 0u64..fields.len() {
+        if fields[i].der_id == 0xA3u8 {
+            if has_wrap { return (false, CRYPT_E_ASN1_BADTAG, .None) }
+            has_wrap = true
+            wrap_idx = i
+        }
+    }
+    if !has_wrap { return (true, 0u32, .None) }
+    let w = fields[wrap_idx]
+    if (w.end - w.start) > DIST_MAX_EXTENSION { return (false, CRYPT_E_ASN1_BADTAG, .None) }
+    let wv = der_val(der, w)
+    let .Some(seq) = dist_one_strict(wv, 0x30u8) else { return (false, CRYPT_E_ASN1_BADTAG, .None) }
+    let .Some(exts) = strict_der_children(wv, seq.val_start, seq.val_end, DIST_MAX_ITEMS) else {
+        return (false, CRYPT_E_ASN1_BADTAG, .None)
+    }
+    let oid_cdp: [u8; 3] = [0x55u8, 0x1Du8, 31u8]
+    let found: Option<Vec<u8>> = .None
+    for i in 0u64..exts.len() {
+        if exts[i].der_id != 0x30u8 { return (false, CRYPT_E_ASN1_BADTAG, .None) }
+        let .Some(parts) = strict_der_children(wv, exts[i].val_start, exts[i].val_end, 3u64) else {
+            return (false, CRYPT_E_ASN1_BADTAG, .None)
+        }
+        let data_idx = 1u64
+        if parts.len() == 2u64 {
+            data_idx = 1u64
+        } else if parts.len() == 3u64 && parts[1].der_id == 1u8 {
+            if dist_parse_bool(der_val(wv, parts[1])).is_none() {
+                return (false, CRYPT_E_ASN1_BADTAG, .None)
+            }
+            data_idx = 2u64
+        } else {
+            return (false, CRYPT_E_ASN1_BADTAG, .None)
+        }
+        if !valid_der_oid(wv, parts[0]) || parts[data_idx].der_id != 4u8 {
+            return (false, CRYPT_E_ASN1_BADTAG, .None)
+        }
+        if slice_eq(der_val(wv, parts[0]), oid_cdp) {
+            if found.is_some() { return (false, ERROR_INVALID_DATA, .None) }
+            found = .Some(clone_bytes(der_val(wv, parts[data_idx])))
+        }
+    }
+    (true, 0u32, move found)
+}
+
+// ---------------------------------------------------------------------------
+// CTL subject, usage filter, and verification (`store/ctl.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct CtlSubject {
+    is_cert: bool
+    alg: Vec<u8>
+    ident: Vec<u8>
+    has_sha1: bool
+    sha1: Vec<u8>
+    has_md5: bool
+    md5: Vec<u8>
+}
+
+priv struct CtlUsageFilter {
+    same: bool
+    usages: Vec<Vec<u8>>
+    list_id_mode: u32 // 0=Any, 1=Absent, 2=Bytes
+    list_id_bytes: Vec<u8>
+    signer_mode: u32 // 0=Any, 1=Absent, 2=Identity
+    signer_issuer: Vec<u8>
+    signer_serial_be: Vec<u8>
+}
+
+priv struct CtlFilter {
+    usage: Option<CtlUsageFilter>
+    subject: Option<CtlSubject>
+}
+
+priv fn read_ctl_subject(
+    state: Crypt32BState,
+    kind: u32,
+    subject_va: u64,
+) -> (bool, u32, Option<CtlSubject>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if kind == CTL_ANY_SUBJECT_TYPE {
+        if !can_read(subject_va, 40u64) { return (false, E_INVALIDARG_U32, .None) }
+        let .Some(alg) = read_oid_text_bounded(rd_u64(subject_va), MAX_STR_UNITS) else {
+            return (false, ERROR_INVALID_PARAMETER, .None)
+        }
+        let .Some(ident) = read_guest_blob(subject_va + 24u64, MAX_BLOB_BYTES) else {
+            return (false, E_INVALIDARG_U32, .None)
+        }
+        return (true, 0u32, .Some(CtlSubject {
+            is_cert: false
+            alg: move alg
+            ident: move ident
+            has_sha1: false
+            sha1: []
+            has_md5: false
+            md5: []
+        }))
+    }
+    if kind == CTL_CERT_SUBJECT_TYPE {
+        if !can_read(subject_va, CERT_CONTEXT_SIZE) { return (false, E_INVALIDARG_U32, .None) }
+        let pb = rd_u64(subject_va + 8u64)
+        let cb = rd_u32(subject_va + 16u64)
+        if cb == 0u32 { return (false, E_INVALIDARG_U32, .None) }
+        let .Some(der) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else {
+            return (false, E_INVALIDARG_U32, .None)
+        }
+        let has_s = false
+        let sha1: Vec<u8> = []
+        if cert_prop_get_internal(state, subject_va, CERT_SHA1_HASH_PROP_ID) is .Some(v) {
+            has_s = true; sha1 = move v
+        } else {
+            let ep = Crypt32BHost.ext_cert_get_prop(subject_va, CERT_SHA1_HASH_PROP_ID)
+            if ep.ok {
+                has_s = true; sha1 = move ep.data
+            } else if Crypt32BHost.hash_bytes(HASH_ALG_SHA1, der.view_of()) is .Some(h) {
+                has_s = true; sha1 = move h
+            }
+        }
+        let has_m = false
+        let md5: Vec<u8> = []
+        if cert_prop_get_internal(state, subject_va, CERT_MD5_HASH_PROP_ID) is .Some(v) {
+            has_m = true; md5 = move v
+        } else {
+            let ep = Crypt32BHost.ext_cert_get_prop(subject_va, CERT_MD5_HASH_PROP_ID)
+            if ep.ok {
+                has_m = true; md5 = move ep.data
+            } else if Crypt32BHost.hash_bytes(HASH_ALG_MD5, der.view_of()) is .Some(h) {
+                has_m = true; md5 = move h
+            }
+        }
+        return (true, 0u32, .Some(CtlSubject {
+            is_cert: true
+            alg: []
+            ident: []
+            has_sha1: has_s
+            sha1: move sha1
+            has_md5: has_m
+            md5: move md5
+        }))
+    }
+    (false, E_INVALIDARG_U32, .None)
+}
+
+priv fn ctl_subject_find_entry(
+    subj: CtlSubject,
+    info_va: u64,
+) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_read(info_va, CTL_INFO_SIZE) { return (false, E_INVALIDARG_U32, 0u64) }
+    let .Some(oid) = read_oid_text_bounded(rd_u64(info_va + 72u64), MAX_STR_UNITS) else {
+        return (false, ERROR_INVALID_PARAMETER, 0u64)
+    }
+    let key: Vec<u8> = []
+    if !subj.is_cert {
+        if !slice_eq(subj.alg.view_of(), oid.view_of()) {
+            return (false, CRYPT_E_NOT_FOUND, 0u64)
+        }
+        key = clone_bytes(subj.ident.view_of())
+    } else {
+        let oid_sha1 = std.bytes.of_str("1.3.14.3.2.26")
+        let oid_md5 = std.bytes.of_str("1.2.840.113549.2.5")
+        if slice_eq(oid.view_of(), oid_sha1.view_of()) {
+            if !subj.has_sha1 { return (false, ERROR_NOT_SUPPORTED, 0u64) }
+            key = clone_bytes(subj.sha1.view_of())
+        } else if slice_eq(oid.view_of(), oid_md5.view_of()) {
+            if !subj.has_md5 { return (false, ERROR_NOT_SUPPORTED, 0u64) }
+            key = clone_bytes(subj.md5.view_of())
+        } else {
+            return (false, NTE_BAD_ALGID, 0u64)
+        }
+    }
+    let count = rd_u32(info_va + 96u64).to_u64()
+    let entries_va = rd_u64(info_va + 104u64)
+    let .Some(arr_bytes) = checked_mul64(count, CTL_ENTRY_SIZE) else {
+        return (false, E_INVALIDARG_U32, 0u64)
+    }
+    if count > 0u64 && !can_read(entries_va, arr_bytes) {
+        return (false, E_INVALIDARG_U32, 0u64)
+    }
+    for i in 0u64..count {
+        let entry_va = entries_va + i * CTL_ENTRY_SIZE
+        let .Some(eb) = read_guest_blob(entry_va, MAX_BLOB_BYTES) else {
+            return (false, E_INVALIDARG_U32, 0u64)
+        }
+        if slice_eq(eb.view_of(), key.view_of()) {
+            return (true, 0u32, entry_va)
+        }
+    }
+    (false, CRYPT_E_NOT_FOUND, 0u64)
+}
+
+pub fn cert_find_subject_in_ctl(
+    state: Crypt32BState,
+    subject_type: u32,
+    subject_va: u64,
+    ctl_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if flags != 0u32 || !can_read(ctl_va, CTL_CONTEXT_SIZE) {
+        set_last_error(E_INVALIDARG_U32)
+        return 0u64
+    }
+    let info_va = rd_u64(ctl_va + 24u64)
+    let (ok_s, err_s, subj_opt) = read_ctl_subject(state, subject_type, subject_va)
+    if !ok_s {
+        set_last_error(err_s)
+        return 0u64
+    }
+    let .Some(subj) = subj_opt else {
+        set_last_error(E_INVALIDARG_U32)
+        return 0u64
+    }
+    let (ok_e, err_e, entry_va) = ctl_subject_find_entry(subj, info_va)
+    if !ok_e {
+        set_last_error(err_e)
+        return 0u64
+    }
+    entry_va
+}
+
+priv fn read_usage_set(usage_va: u64) -> (bool, u32, Vec<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let count = rd_u32(usage_va).to_u64()
+    if count == 0u64 { return (true, 0u32, []) }
+    let ids_va = rd_u64(usage_va + 8u64)
+    let .Some(arr_bytes) = checked_mul64(count, 8u64) else {
+        return (false, E_INVALIDARG_U32, [])
+    }
+    if count > 4096u64 || !can_read(ids_va, arr_bytes) {
+        return (false, E_INVALIDARG_U32, [])
+    }
+    let keys: Vec<Vec<u8>> = []
+    for i in 0u64..count {
+        let .Some(t) = read_oid_text_bounded(rd_u64(ids_va + i * 8u64), MAX_STR_UNITS) else {
+            return (false, ERROR_INVALID_PARAMETER, [])
+        }
+        let dup = for j in 0u64..keys.len() {
+            if slice_eq(keys[j].view_of(), t.view_of()) { break true }
+        } else {
+            false
+        }
+        if !dup { keys.push(move t) }
+    }
+    (true, 0u32, move keys)
+}
+
+priv fn read_ctl_usage_filter(
+    p_va: u64,
+    flags: u32,
+) -> (bool, u32, Option<CtlUsageFilter>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_read(p_va, 48u64) || rd_u32(p_va) != 48u32 {
+        return (false, E_INVALIDARG_U32, .None)
+    }
+    let cb_list = rd_u32(p_va + 24u64)
+    let list_mode = 0u32
+    let list_bytes: Vec<u8> = []
+    if cb_list == 0u32 {
+        list_mode = 0u32
+    } else if cb_list == std.u32.MAX {
+        list_mode = 1u32
+    } else {
+        let .Some(lb) = read_guest_blob(p_va + 24u64, MAX_BLOB_BYTES) else {
+            return (false, E_INVALIDARG_U32, .None)
+        }
+        list_mode = 2u32
+        list_bytes = move lb
+    }
+    let (ok_u, err_u, us) = read_usage_set(p_va + 8u64)
+    if !ok_u { return (false, err_u, .None) }
+    let signer_va = rd_u64(p_va + 40u64)
+    let s_mode = 0u32
+    let s_issuer: Vec<u8> = []
+    let s_ser_be: Vec<u8> = []
+    if signer_va == 0u64 {
+        s_mode = 0u32
+    } else if signer_va == std.u64.MAX {
+        s_mode = 1u32
+    } else {
+        if !can_read(signer_va, CERT_INFO_SIZE) { return (false, E_INVALIDARG_U32, .None) }
+        let .Some(ib) = read_guest_blob(signer_va + 48u64, MAX_BLOB_BYTES) else {
+            return (false, E_INVALIDARG_U32, .None)
+        }
+        let .Some(sb) = read_guest_blob(signer_va + 8u64, MAX_BLOB_BYTES) else {
+            return (false, E_INVALIDARG_U32, .None)
+        }
+        s_mode = 2u32
+        s_issuer = move ib
+        s_ser_be = reverse_bytes(sb.view_of())
+    }
+    (true, 0u32, .Some(CtlUsageFilter {
+        same: (flags & CTL_FIND_SAME_USAGE_FLAG) != 0u32
+        usages: move us
+        list_id_mode: list_mode
+        list_id_bytes: move list_bytes
+        signer_mode: s_mode
+        signer_issuer: move s_issuer
+        signer_serial_be: move s_ser_be
+    }))
+}
+
+priv fn ctl_usage_filter_matches(
+    f: CtlUsageFilter,
+    info_va: u64,
+    encoded: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if f.list_id_mode == 1u32 {
+        if rd_u32(info_va + 24u64) != 0u32 { return false }
+    } else if f.list_id_mode == 2u32 {
+        let .Some(lb) = read_guest_blob(info_va + 24u64, MAX_BLOB_BYTES) else { return false }
+        if !slice_eq(lb.view_of(), f.list_id_bytes.view_of()) { return false }
+    }
+    if !f.usages.is_empty() {
+        let (ok, _err, actual) = read_usage_set(info_va + 8u64)
+        if !ok { return false }
+        for i in 0u64..f.usages.len() {
+            let hit = for j in 0u64..actual.len() {
+                if slice_eq(f.usages[i].view_of(), actual[j].view_of()) { break true }
+            } else {
+                false
+            }
+            if !hit { return false }
+        }
+        if f.same && f.usages.len() != actual.len() { return false }
+    }
+    if f.signer_mode == 0u32 { return true }
+    let .Some(signers) = parse_cms_signers(encoded) else { return false }
+    if f.signer_mode == 1u32 { return signers.is_empty() }
+    let want_ser = trim_be_unsigned(f.signer_serial_be.view_of())
+    for i in 0u64..signers.len() {
+        let s = signers[i]
+        if !s.is_ski
+            && slice_eq(s.issuer_raw.view_of(), f.signer_issuer.view_of())
+            && slice_eq(trim_be_unsigned(s.serial_be.view_of()), want_ser)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_ctl_filter(
+    state: Crypt32BState,
+    kind: u32,
+    flags: u32,
+    param_va: u64,
+) -> (bool, u32, Option<CtlFilter>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ CTL_FIND_SAME_USAGE_FLAG)) != 0u32 {
+        return (false, E_INVALIDARG_U32, .None)
+    }
+    if kind == CTL_FIND_USAGE_TYPE {
+        let (ok, err, u) = read_ctl_usage_filter(param_va, flags)
+        if !ok { return (false, err, .None) }
+        return (true, 0u32, .Some(CtlFilter { usage: move u, subject: .None }))
+    }
+    if kind == CTL_FIND_SUBJECT_TYPE {
+        if !can_read(param_va, 32u64) || rd_u32(param_va) != 32u32 {
+            return (false, E_INVALIDARG_U32, .None)
+        }
+        let u_va = rd_u64(param_va + 8u64)
+        let usage: Option<CtlUsageFilter> = .None
+        if u_va != 0u64 {
+            let (ok_u, err_u, uf) = read_ctl_usage_filter(u_va, flags)
+            if !ok_u { return (false, err_u, .None) }
+            usage = move uf
+        }
+        let (ok_s, err_s, sf) = read_ctl_subject(state, rd_u32(param_va + 16u64), rd_u64(param_va + 24u64))
+        if !ok_s { return (false, err_s, .None) }
+        return (true, 0u32, .Some(CtlFilter { usage: move usage, subject: move sf }))
+    }
+    (false, E_INVALIDARG_U32, .None)
+}
+
+priv fn ctl_filter_matches(
+    f: CtlFilter,
+    info_va: u64,
+    encoded: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_read(info_va, CTL_INFO_SIZE) { return false }
+    if f.usage is .Some(uf) {
+        if !ctl_usage_filter_matches(uf, info_va, encoded) { return false }
+    }
+    if f.subject is .Some(sf) {
+        let (ok, _err, _va) = ctl_subject_find_entry(sf, info_va)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn cert_verify_ctl_usage(
+    mut state: Crypt32BState,
+    encoding: u32,
+    subject_type: u32,
+    subject_va: u64,
+    usage_va: u64,
+    flags: u32,
+    params_va: u64,
+    status_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_read(status_va, 48u64) || !can_write(status_va, 48u64) || rd_u32(status_va) != 48u32 {
+        return crypt_error(E_INVALIDARG_U32)
+    }
+    let out_ctl_va = rd_u64(status_va + 16u64)
+    let out_signer_va = rd_u64(status_va + 32u64)
+    wr_u32(status_va + 8u32.to_u64(), 0u32)
+    wr_u32(status_va + 24u64, 0u32)
+    wr_u32(status_va + 40u64, 0u32)
+
+    let err = verify_ctl_usage_inner(
+        mut state, encoding, subject_type, subject_va, usage_va, flags, params_va,
+        out_ctl_va, out_signer_va, status_va,
+    )
+    wr_u32(status_va + 4u64, err)
+    if err == 0u32 { WIN32_TRUE } else { crypt_error(err) }
+}
+
+priv fn verify_ctl_usage_inner(
+    mut state: Crypt32BState,
+    encoding: u32,
+    subject_type: u32,
+    subject_va: u64,
+    usage_va: u64,
+    flags: u32,
+    params_va: u64,
+    out_ctl_va: u64,
+    out_signer_va: u64,
+    status_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if (encoding & 0x0001_0001u32) == 0u32 { return E_INVALIDARG_U32 }
+    let (ok_sub, err_sub, subj_opt) = read_ctl_subject(state, subject_type, subject_va)
+    if !ok_sub { return err_sub }
+    let .Some(subj) = subj_opt else { return E_INVALIDARG_U32 }
+    if !can_read(usage_va, 16u64)
+        || (flags & (0xFFFF_FFFFu32 ^ 15u32)) != 0u32
+        || (out_ctl_va != 0u64 && !can_write(out_ctl_va, 8u64))
+        || (out_signer_va != 0u64 && !can_write(out_signer_va, 8u64))
+        || (out_ctl_va != 0u64 && out_ctl_va == out_signer_va)
+    {
+        return E_INVALIDARG_U32
+    }
+    let list_mode = 0u32
+    let list_bytes: Vec<u8> = []
+    let store_count = 0u32
+    let stores_va = 0u64
+    let signer_count = 0u32
+    let signer_stores_va = 0u64
+    if params_va != 0u64 {
+        if !can_read(params_va, 56u64) || rd_u32(params_va) != 56u32 {
+            return E_INVALIDARG_U32
+        }
+        let cb_l = rd_u32(params_va + 8u64)
+        if cb_l == std.u32.MAX {
+            list_mode = 1u32
+        } else if cb_l != 0u32 {
+            let .Some(lb) = read_guest_blob(params_va + 8u64, MAX_BLOB_BYTES) else { return E_INVALIDARG_U32 }
+            list_mode = 2u32
+            list_bytes = move lb
+        }
+        store_count = rd_u32(params_va + 24u64)
+        stores_va = rd_u64(params_va + 32u64)
+        signer_count = rd_u32(params_va + 40u64)
+        signer_stores_va = rd_u64(params_va + 48u64)
+    }
+    if store_count > 256u32
+        || (store_count > 0u32 && !can_read(stores_va, store_count.to_u64() * 8u64))
+        || signer_count > 256u32
+        || (signer_count > 0u32 && !can_read(signer_stores_va, signer_count.to_u64() * 8u64))
+    {
+        return E_INVALIDARG_U32
+    }
+    let (ok_u, err_u, us) = read_usage_set(usage_va)
+    if !ok_u { return err_u }
+    let wanted = CtlUsageFilter {
+        same: (flags & 8u32) == 0u32
+        usages: move us
+        list_id_mode: list_mode
+        list_id_bytes: move list_bytes
+        signer_mode: 0u32
+        signer_issuer: []
+        signer_serial_be: []
+    }
+    if out_ctl_va != 0u64 { wr_u64(out_ctl_va, 0u64) }
+    if out_signer_va != 0u64 { wr_u64(out_signer_va, 0u64) }
+    if store_count == 0u32 {
+        // Default "Trust" system store is empty unless populated in local store.
+        return CRYPT_E_NOT_IN_CTL
+    }
+    let result = CRYPT_E_NOT_IN_CTL
+    for i in 0u64..store_count.to_u64() {
+        let sh = rd_u64(stores_va + i * 8u64)
+        let (ok_lb, err_lb, blobs) = list_bytes_in_store(state, sh, true)
+        if !ok_lb { return err_lb }
+        for j in 0u64..blobs.len() {
+            let der = blobs[j].view_of()
+            let (ok_c, _err_c, sid) = create_ctl_shared_from_der(mut state, 0x0001_0001u32, der)
+            if !ok_c { continue }
+            let .Some(ctx_va) = insert_list_rec_from_shared(mut state, sid, 0u64, 1u64) else {
+                release_list_shared(mut state, sid)
+                continue
+            }
+            let info_va = rd_u64(ctx_va + 24u64)
+            let hmsg = rd_u64(ctx_va + 40u64)
+            let step_err = 0u32
+            let entry_idx = 0u32
+            if !can_read(info_va, CTL_INFO_SIZE) || !ctl_usage_filter_matches(wanted, info_va, der) {
+                step_err = CRYPT_E_NOT_IN_CTL
+            } else {
+                let (ok_e, _ee, entry_va) = ctl_subject_find_entry(subj, info_va)
+                if !ok_e {
+                    step_err = CRYPT_E_NOT_IN_CTL
+                } else {
+                    let first = rd_u64(info_va + 104u64)
+                    entry_idx = ((entry_va - first) / CTL_ENTRY_SIZE).to_u32()
+                    let this_ft = rd_u64(info_va + 56u64)
+                    let next_ft = rd_u64(info_va + 64u64)
+                    if (flags & 4u32) == 0u32 && next_ft != 0u64 {
+                        let now = Crypt32BHost.now_filetime()
+                        if this_ft == 0u64 || now < this_ft || now > next_ft {
+                            step_err = CRYPT_E_VERIFY_USAGE_OFFLINE
+                        }
+                    }
+                }
+            }
+            if step_err == 0u32 {
+                let vflags = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
+                let sres = Crypt32BHost.crypt_msg_get_and_verify_signer(hmsg, signer_count, signer_stores_va, vflags)
+                if !sres.ok {
+                    step_err = CRYPT_E_NO_CTL_SIGNER
+                } else {
+                    wr_u32(status_va + 24u64, entry_idx)
+                    wr_u32(status_va + 40u64, sres.signer_index)
+                    if out_signer_va != 0u64 {
+                        wr_u64(out_signer_va, sres.signer_cert_va)
+                    } else if sres.signer_cert_va != 0u64 {
+                        if !release_cert_internal(mut state, sres.signer_cert_va) {
+                            Crypt32BHost.ext_cert_free(sres.signer_cert_va)
+                        }
+                    }
+                    if out_ctl_va != 0u64 {
+                        wr_u64(out_ctl_va, ctx_va)
+                    } else {
+                        let _ = cert_free_list_context(mut state, true, ctx_va)
+                    }
+                    return 0u32
+                }
+            }
+            if step_err != CRYPT_E_NOT_IN_CTL { result = step_err }
+            let _ = cert_free_list_context(mut state, true, ctx_va)
+        }
+    }
+    result
+}

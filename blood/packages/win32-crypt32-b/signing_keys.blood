@@ -1,0 +1,1117 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/signing.rs and
+// store/keys.rs. Adapted from Wine 12.0-rc2 dlls/crypt32/{cert,encode}.c
+// (LGPL-2.1-or-later). Copyright 2004-2008 Juan Lang and the Wine project authors.
+
+/// `SubjectPublicKeyInfo` export, certificate signing/encoding, self-signed
+/// certificate generation, key-identifier properties, and certificate private
+/// key acquisition/discovery. All cryptographic primitives delegate to `Crypt32BHost`.
+namespace win32_crypt32_b
+
+priv const OID_RSA_ENCRYPTION: str = "1.2.840.113549.1.1.1"
+priv const OID_EC_PUBLIC_KEY: str = "1.2.840.10045.2.1"
+priv const OID_SHA1_WITH_RSA: str = "1.2.840.113549.1.1.5"
+priv const CNG_KEY_SPEC: u32 = 0xFFFF_FFFFu32
+priv const CRYPT_MACHINE_KEYSET: u32 = 0x20u32
+priv const CRYPT_SILENT: u32 = 0x40u32
+priv const CRYPT_VERIFYCONTEXT: u32 = 0xF000_0000u32
+priv const DEFAULT_KSP_NAME: str = "Microsoft Software Key Storage Provider"
+priv const DEFAULT_STRONG_CSP: str = "Microsoft Strong Cryptographic Provider"
+
+priv struct ExportedPubKey {
+    oid: str
+    params: Vec<u8>
+    bits: Vec<u8>
+}
+
+priv fn exported_key_is_rsa(k: ExportedPubKey) -> bool {
+    k.oid == OID_RSA_ENCRYPTION
+}
+
+priv fn export_capi_public(handle: u64, spec: u32) -> (bool, u32, ExportedPubKey) needs { Crypt32BHost } {
+    let empty = ExportedPubKey { oid: "", params: [], bits: [] }
+    let kr = Crypt32BHost.capi_get_user_key(handle, spec)
+    if !kr.ok { return (false, kr.err, move empty) }
+    let er = Crypt32BHost.capi_export_public_key(kr.val)
+    let _ = Crypt32BHost.capi_destroy_key(kr.val)
+    if !er.ok { return (false, er.err, move empty) }
+    let .Some(der) = encode_rsa_csp_pubkey_der(er.data.view_of()) else {
+        return (false, NTE_BAD_KEY, move empty)
+    }
+    (true, 0u32, ExportedPubKey { oid: OID_RSA_ENCRYPTION, params: [], bits: move der })
+}
+
+priv fn export_cng_public(handle: u64) -> (bool, u32, ExportedPubKey) needs { Crypt32BHost } {
+    let empty = ExportedPubKey { oid: "", params: [], bits: [] }
+    let er = Crypt32BHost.ncrypt_export_public_blob(handle)
+    if !er.ok { return (false, er.err, move empty) }
+    let buf = er.data.view_of()
+    if buf.len() < 8u64 { return (false, NTE_BAD_KEY, move empty) }
+    if buf[0] == 0x52u8 && buf[1] == 0x53u8 && buf[2] == 0x41u8 && buf[3] == 0x31u8 {
+        let .Some(der) = encode_cng_rsa_pubkey_der(buf) else {
+            return (false, NTE_BAD_KEY, move empty)
+        }
+        return (true, 0u32, ExportedPubKey { oid: OID_RSA_ENCRYPTION, params: [], bits: move der })
+    }
+    let width = 0u64
+    let curve = ""
+    if buf[0] == 0x45u8 && buf[1] == 0x43u8 && (buf[2] == 0x53u8 || buf[2] == 0x4Bu8) {
+        if buf[3] == 0x31u8 {
+            width = 32u64
+            curve = "1.2.840.10045.3.1.7"
+        } else if buf[3] == 0x33u8 {
+            width = 48u64
+            curve = "1.3.132.0.34"
+        } else if buf[3] == 0x35u8 {
+            width = 66u64
+            curve = "1.3.132.0.35"
+        } else {
+            return (false, NTE_BAD_ALGID, move empty)
+        }
+    } else {
+        return (false, NTE_BAD_ALGID, move empty)
+    }
+    let declared = load_u32_le(buf, 4u64).to_u64()
+    if declared != width || 8u64 + 2u64 * width != buf.len() {
+        return (false, NTE_BAD_KEY, move empty)
+    }
+    let .Some(curve_oid) = encode_oid_str(curve) else {
+        return (false, NTE_BAD_ALGID, move empty)
+    }
+    let pt = std.bytes.Bytes.with_capacity(1u64 + 2u64 * width)
+    pt.push_byte(4u8)
+    pt.push_bytes(buf[8u64..buf.len()])
+    (true, 0u32, ExportedPubKey {
+        oid: OID_EC_PUBLIC_KEY
+        params: encode_der_tlv(0x06u8, curve_oid.view_of())
+        bits: std.bytes.Bytes.into_vec(move pt)
+    })
+}
+
+priv fn export_public_key(handle: u64, spec: u32) -> (bool, u32, ExportedPubKey) needs { Crypt32BHost } {
+    if handle == 0u64 {
+        return (false, ERROR_INVALID_PARAMETER, ExportedPubKey { oid: "", params: [], bits: [] })
+    }
+    if Crypt32BHost.ncrypt_is_key_handle(handle) {
+        export_cng_public(handle)
+    } else {
+        export_capi_public(handle, spec)
+    }
+}
+
+pub fn crypt_export_public_key_info(
+    handle: u64,
+    spec: u32,
+    encoding: u32,
+    out_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    crypt_export_public_key_info_ex(handle, spec, encoding, 0u64, 0u32, 0u64, out_va, size_va)
+}
+
+pub fn crypt_export_public_key_info_ex(
+    handle: u64,
+    spec: u32,
+    encoding: u32,
+    object_va: u64,
+    flags: u32,
+    aux_va: u64,
+    out_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(size_va, 4u64) || handle == 0u64 || aux_va != 0u64 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if (encoding & X509_ASN_ENCODING) == 0u32 {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    if (flags & 0xDFFF_FFFFu32) != 0u32 {
+        return crypt_error(NTE_BAD_FLAGS)
+    }
+    let (ok, err, key) = export_public_key(handle, spec)
+    if !ok { return crypt_error(err) }
+    if object_va != 0u64 {
+        let .Some(raw_oid) = read_oid_text_bounded(object_va, 256u64) else {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let text = match try std.text.from_utf8(raw_oid) { .Ok(v) => move v, .Err(_) => return crypt_error(NTE_BAD_ALGID) }
+        if encode_oid_str(text).is_none() { return crypt_error(NTE_BAD_ALGID) }
+        key.oid = move text
+    }
+    let oid_len = key.oid.len() + 1u64
+    let needed = CERT_PUBLIC_KEY_INFO_SIZE + oid_len + key.params.len() + key.bits.len()
+    if needed > std.u32.MAX.to_u64() { return crypt_error(ERROR_OUTOFMEMORY) }
+    let need32 = needed.to_u32()
+    if out_va != 0u64 {
+        if !can_read(size_va, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+        if rd_u32(size_va) < need32 {
+            wr_u32(size_va, need32)
+            return crypt_error(ERROR_MORE_DATA)
+        }
+        if !can_write(out_va, needed) || spans_overlap(out_va, needed, size_va, 4u64) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let oid_dst = out_va + CERT_PUBLIC_KEY_INFO_SIZE
+        let params_dst = oid_dst + oid_len
+        let bits_dst = params_dst + key.params.len()
+        let oid_raw = std.bytes.of_str(key.oid)
+        write_bytes_slice(oid_dst, oid_raw.view_of())
+        wr_u8(oid_dst + key.oid.len(), 0u8)
+        write_bytes_slice(params_dst, key.params.view_of())
+        write_bytes_slice(bits_dst, key.bits.view_of())
+        wr_u64(out_va, oid_dst)
+        wr_u32(out_va + 8u64, key.params.len().to_u32())
+        wr_u32(out_va + 12u64, 0u32)
+        wr_u64(out_va + 16u64, if key.params.is_empty() { 0u64 } else { params_dst })
+        wr_u32(out_va + 24u64, key.bits.len().to_u32())
+        wr_u32(out_va + 28u64, 0u32)
+        wr_u64(out_va + 32u64, if key.bits.is_empty() { 0u64 } else { bits_dst })
+        wr_u32(out_va + 40u64, 0u32)
+        wr_u32(out_va + 44u64, 0u32)
+    }
+    wr_u32(size_va, need32)
+    WIN32_TRUE
+}
+
+priv struct SigAlg {
+    kind: u32 // 0=Hash, 1=Rsa, 2=Ecdsa
+    hash_alg: u32
+    hash_name: str
+    der: Vec<u8>
+}
+
+priv fn make_sig_alg(oid: str, params: [u8]) -> (bool, u32, SigAlg) {
+    let empty = SigAlg { kind: 0u32, hash_alg: 0u32, hash_name: "", der: [] }
+    let kind = 0u32
+    let halg = 0u32
+    let hname = ""
+    if oid == "1.2.840.113549.1.1.4" { kind = 1u32; halg = HASH_ALG_MD5; hname = "MD5" }
+    else if oid == OID_SHA1_WITH_RSA || oid == "1.3.14.3.2.29" { kind = 1u32; halg = HASH_ALG_SHA1; hname = "SHA1" }
+    else if oid == "1.2.840.113549.1.1.11" { kind = 1u32; halg = HASH_ALG_SHA256; hname = "SHA256" }
+    else if oid == "1.2.840.113549.1.1.12" { kind = 1u32; halg = HASH_ALG_SHA384; hname = "SHA384" }
+    else if oid == "1.2.840.113549.1.1.13" { kind = 1u32; halg = HASH_ALG_SHA512; hname = "SHA512" }
+    else if oid == "1.2.840.10045.4.1" { kind = 2u32; halg = HASH_ALG_SHA1; hname = "SHA1" }
+    else if oid == "1.2.840.10045.4.3.2" { kind = 2u32; halg = HASH_ALG_SHA256; hname = "SHA256" }
+    else if oid == "1.2.840.10045.4.3.3" { kind = 2u32; halg = HASH_ALG_SHA384; hname = "SHA384" }
+    else if oid == "1.2.840.10045.4.3.4" { kind = 2u32; halg = HASH_ALG_SHA512; hname = "SHA512" }
+    else if oid == "1.2.840.113549.2.5" { kind = 0u32; halg = HASH_ALG_MD5; hname = "MD5" }
+    else if oid == "1.3.14.3.2.26" { kind = 0u32; halg = HASH_ALG_SHA1; hname = "SHA1" }
+    else if oid == "2.16.840.1.101.3.4.2.1" { kind = 0u32; halg = HASH_ALG_SHA256; hname = "SHA256" }
+    else if oid == "2.16.840.1.101.3.4.2.2" { kind = 0u32; halg = HASH_ALG_SHA384; hname = "SHA384" }
+    else if oid == "2.16.840.1.101.3.4.2.3" { kind = 0u32; halg = HASH_ALG_SHA512; hname = "SHA512" }
+    else { return (false, NTE_BAD_ALGID, move empty) }
+    let null_ok = params.is_empty() || (params.len() == 2u64 && params[0] == 5u8 && params[1] == 0u8)
+    if !null_ok || (kind == 2u32 && !params.is_empty()) {
+        return (false, NTE_BAD_ALGID, move empty)
+    }
+    let .Some(oid_enc) = encode_oid_str(oid) else { return (false, NTE_BAD_ALGID, move empty) }
+    let oid_tlv = encode_der_tlv(0x06u8, oid_enc.view_of())
+    let inner = std.bytes.Bytes.with_capacity(oid_tlv.len() + params.len())
+    inner.push_bytes(oid_tlv.view_of())
+    inner.push_bytes(params)
+    (true, 0u32, SigAlg { kind, hash_alg: halg, hash_name: hname, der: encode_der_tlv(0x30u8, inner.view_of()) })
+}
+
+priv fn read_sig_alg(alg_va: u64) -> (bool, u32, SigAlg) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let empty = SigAlg { kind: 0u32, hash_alg: 0u32, hash_name: "", der: [] }
+    if !can_read(alg_va, CRYPT_ALG_ID_SIZE) { return (false, ERROR_INVALID_PARAMETER, move empty) }
+    let .Some(raw_oid) = read_oid_text_bounded(rd_u64(alg_va), 256u64) else {
+        return (false, NTE_BAD_ALGID, move empty)
+    }
+    let .Some(params) = read_guest_blob(alg_va + 8u64, MAX_BLOB_BYTES) else {
+        return (false, ERROR_INVALID_PARAMETER, move empty)
+    }
+    let text = match try std.text.from_utf8(raw_oid) { .Ok(v) => move v, .Err(_) => return (false, NTE_BAD_ALGID, move empty) }
+    make_sig_alg(text, params.view_of())
+}
+
+priv fn sig_alg_sign_wire(alg: SigAlg, handle: u64, spec: u32, bytes: [u8]) -> (bool, u32, Vec<u8>) needs { Crypt32BHost } {
+    if alg.kind == 0u32 {
+        let .Some(d) = Crypt32BHost.hash_bytes(alg.hash_alg, bytes) else {
+            return (false, ERROR_NOT_SUPPORTED, [])
+        }
+        return (true, 0u32, move d)
+    }
+    if handle == 0u64 { return (false, ERROR_INVALID_PARAMETER, []) }
+    if Crypt32BHost.ncrypt_is_key_handle(handle) {
+        let (ok_k, err_k, key) = export_cng_public(handle)
+        if !ok_k { return (false, err_k, []) }
+        if (alg.kind == 1u32) != exported_key_is_rsa(key) { return (false, NTE_BAD_ALGID, []) }
+        let .Some(digest) = Crypt32BHost.hash_bytes(alg.hash_alg, bytes) else {
+            return (false, ERROR_NOT_SUPPORTED, [])
+        }
+        let sr = Crypt32BHost.ncrypt_sign_hash(handle, alg.hash_name, digest.view_of(), alg.kind == 1u32)
+        if !sr.ok { return (false, sr.err, []) }
+        if alg.kind == 2u32 {
+            let n = sr.data.len()
+            if n != 64u64 && n != 96u64 && n != 132u64 { return (false, NTE_BAD_KEY, []) }
+            let half = n / 2u64
+            let r_tlv = encode_der_uint_be(sr.data.view_of()[0u64..half])
+            let s_tlv = encode_der_uint_be(sr.data.view_of()[half..n])
+            let inner = std.bytes.Bytes.with_capacity(r_tlv.len() + s_tlv.len())
+            inner.push_bytes(r_tlv.view_of())
+            inner.push_bytes(s_tlv.view_of())
+            return (true, 0u32, encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        return (true, 0u32, move sr.data)
+    }
+    if alg.kind != 1u32 { return (false, NTE_BAD_ALGID, []) }
+    let sr = Crypt32BHost.capi_sign_hash(handle, alg.hash_alg, spec, bytes)
+    if !sr.ok { return (false, sr.err, []) }
+    // CAPI returns RSA signatures in little-endian order; reverse to big-endian wire format.
+    (true, 0u32, reverse_bytes(sr.data.view_of()))
+}
+
+priv fn sig_alg_wrap_tbs(alg: SigAlg, handle: u64, spec: u32, tbs: [u8]) -> (bool, u32, Vec<u8>) needs { Crypt32BHost } {
+    let (ok, err, sig) = sig_alg_sign_wire(alg, handle, spec, tbs)
+    if !ok { return (false, err, []) }
+    let bits = std.bytes.Bytes.with_capacity(1u64 + sig.len())
+    bits.push_byte(0u8)
+    bits.push_bytes(sig.view_of())
+    let bit_tlv = encode_der_tlv(0x03u8, bits.view_of())
+    let inner = std.bytes.Bytes.with_capacity(tbs.len() + alg.der.len() + bit_tlv.len())
+    inner.push_bytes(tbs)
+    inner.push_bytes(alg.der.view_of())
+    inner.push_bytes(bit_tlv.view_of())
+    (true, 0u32, encode_der_tlv(0x30u8, inner.view_of()))
+}
+
+pub fn crypt_sign_certificate(
+    handle: u64,
+    spec: u32,
+    data_va: u64,
+    len: u32,
+    alg_va: u64,
+    aux_va: u64,
+    out_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(size_va, 4u64) || aux_va != 0u64 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok_a, err_a, alg) = read_sig_alg(alg_va)
+    if !ok_a { return crypt_error(err_a) }
+    let .Some(input) = read_guest_input(data_va, len, MAX_BLOB_BYTES) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok_s, err_s, sig) = sig_alg_sign_wire(alg, handle, spec, input.view_of())
+    if !ok_s { return crypt_error(err_s) }
+    if alg.kind != 0u32 {
+        sig = reverse_bytes(sig.view_of())
+    }
+    write_bytes_out(sig.view_of(), out_va, size_va)
+}
+
+pub fn crypt_sign_and_encode_certificate(
+    handle: u64,
+    spec: u32,
+    encoding: u32,
+    kind_va: u64,
+    info_va: u64,
+    alg_va: u64,
+    aux_va: u64,
+    out_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(size_va, 4u64) || aux_va != 0u64 || kind_va == 0u64 || !can_read(info_va, 1u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok_a, err_a, alg) = read_sig_alg(alg_va)
+    if !ok_a { return crypt_error(err_a) }
+    let enc = Crypt32BHost.crypt_encode_object(encoding, kind_va, info_va)
+    if !enc.ok { return crypt_error(enc.err) }
+    if enc.data.is_empty() || enc.data.len() > MAX_BLOB_BYTES {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok_w, err_w, wrapped) = sig_alg_wrap_tbs(alg, handle, spec, enc.data.view_of())
+    if !ok_w { return crypt_error(err_w) }
+    write_bytes_out(wrapped.view_of(), out_va, size_va)
+}
+
+// ---------------------------------------------------------------------------
+// Key provider info, self-sign cert, key identifiers, acquire/find (`store/keys.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn empty_key_prov_info() -> StoredKeyProvInfo {
+    StoredKeyProvInfo {
+        has_container: false
+        container: ""
+        has_prov_name: false
+        prov_name: ""
+        dw_prov_type: 0u32
+        dw_flags: 0u32
+        dw_key_spec: 0u32
+        params: []
+    }
+}
+
+priv fn read_key_prov_info(va: u64) -> (bool, u32, StoredKeyProvInfo) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_read(va, CRYPT_KEY_PROV_INFO_SIZE) {
+        return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info())
+    }
+    let cont_va = rd_u64(va)
+    let prov_va = rd_u64(va + 8u64)
+    let prov_type = rd_u32(va + 16u64)
+    let dw_flags = rd_u32(va + 20u64)
+    let c_param = rd_u32(va + 24u64).to_u64()
+    let rg_param = rd_u64(va + 32u64)
+    let key_spec = rd_u32(va + 40u64)
+    let has_c = false
+    let cont = ""
+    if cont_va != 0u64 {
+        let (ok, err, s) = read_wide_utf8(cont_va, ERROR_INVALID_PARAMETER, ERROR_INVALID_PARAMETER)
+        if !ok { return (false, err, empty_key_prov_info()) }
+        if s.len() > 4096u64 { return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info()) }
+        has_c = true; cont = move s
+    }
+    let has_p = false
+    let prov = ""
+    if prov_va != 0u64 {
+        let (ok, err, s) = read_wide_utf8(prov_va, ERROR_INVALID_PARAMETER, ERROR_INVALID_PARAMETER)
+        if !ok { return (false, err, empty_key_prov_info()) }
+        if s.len() > 4096u64 { return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info()) }
+        has_p = true; prov = move s
+    }
+    if c_param > 64u64 || (c_param > 0u64 && !can_read(rg_param, c_param * CRYPT_KEY_PROV_PARAM_SIZE)) {
+        return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info())
+    }
+    let params: Vec<StoredKeyProvParam> = []
+    let budget = 1024u64 * 1024u64
+    for i in 0u64..c_param {
+        let pva = rg_param + i * CRYPT_KEY_PROV_PARAM_SIZE
+        let pid = rd_u32(pva)
+        let pb = rd_u64(pva + 8u64)
+        let cb = rd_u32(pva + 16u64)
+        let pf = rd_u32(pva + 20u64)
+        if cb.to_u64() > budget { return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info()) }
+        budget -= cb.to_u64()
+        if pid == 32u32 || pid == 33u32 { return (false, ERROR_NOT_SUPPORTED, empty_key_prov_info()) }
+        let .Some(pdata) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else {
+            return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info())
+        }
+        params.push(StoredKeyProvParam { dw_param: pid, dw_flags: pf, data: move pdata })
+    }
+    (true, 0u32, StoredKeyProvInfo {
+        has_container: has_c
+        container: move cont
+        has_prov_name: has_p
+        prov_name: move prov
+        dw_prov_type: prov_type
+        dw_flags
+        dw_key_spec: key_spec
+        params: move params
+    })
+}
+
+priv fn host_provider_retain(handle: u64, spec: u32) -> (bool, u32, u64, u32) needs { Crypt32BHost } {
+    if handle == 0u64 { return (false, NTE_NO_KEY, 0u64, 0u32) }
+    if Crypt32BHost.ncrypt_is_key_handle(handle) {
+        if !Crypt32BHost.ncrypt_retain_key(handle) { return (false, NTE_NO_KEY, 0u64, 0u32) }
+        return (true, 0u32, handle, CNG_KEY_SPEC)
+    }
+    if spec != 1u32 && spec != 2u32 { return (false, NTE_NO_KEY, 0u64, 0u32) }
+    let ar = Crypt32BHost.capi_context_add_ref(handle)
+    if !ar.ok { return (false, ar.err, 0u64, 0u32) }
+    (true, 0u32, handle, spec)
+}
+
+priv fn host_provider_open(info: StoredKeyProvInfo, flags: u32) -> (bool, u32, u64, u32) needs { Crypt32BHost } {
+    if (info.dw_flags & (0xFFFF_FFFFu32 ^ (1u32 | CRYPT_MACHINE_KEYSET | CRYPT_SILENT))) != 0u32 {
+        return (false, NTE_BAD_FLAGS, 0u64, 0u32)
+    }
+    if !info.params.is_empty() { return (false, ERROR_NOT_SUPPORTED, 0u64, 0u32) }
+    let open_flags = (info.dw_flags & (CRYPT_MACHINE_KEYSET | CRYPT_SILENT)) | (flags & CRYPT_SILENT)
+    if info.dw_prov_type == 0u32 {
+        if (flags & 0x70000u32) == 0u32 || !info.has_container { return (false, NTE_NO_KEY, 0u64, 0u32) }
+        let ksp = Crypt32BHost.ncrypt_open_storage_provider(info.has_prov_name, info.prov_name)
+        if !ksp.ok { return (false, ksp.err, 0u64, 0u32) }
+        let kr = Crypt32BHost.ncrypt_open_key(ksp.val, info.container, open_flags)
+        let _ = Crypt32BHost.ncrypt_free_object(ksp.val)
+        if !kr.ok { return (false, kr.err, 0u64, 0u32) }
+        return (true, 0u32, kr.val, CNG_KEY_SPEC)
+    }
+    if (flags & 0x40000u32) != 0u32 || (info.dw_key_spec != 1u32 && info.dw_key_spec != 2u32) {
+        return (false, NTE_NO_KEY, 0u64, 0u32)
+    }
+    let ar = Crypt32BHost.capi_acquire_context(
+        info.has_container, info.container, info.has_prov_name, info.prov_name,
+        info.dw_prov_type, open_flags,
+    )
+    if !ar.ok { return (false, ar.err, 0u64, 0u32) }
+    (true, 0u32, ar.val, info.dw_key_spec)
+}
+
+priv fn hex_upper_bytes(data: [u8]) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        let hi = b >> 4u64
+        let lo = b & 0x0Fu64
+        out.push(digits[hi..hi + 1u64])
+        out.push(digits[lo..lo + 1u64])
+    }
+    move out
+}
+
+priv fn host_provider_ephemeral(serial: [u8]) -> (bool, u32, u64, u32) needs { Crypt32BHost } {
+    let cname = hex_upper_bytes(serial)
+    let ar = Crypt32BHost.capi_acquire_context(true, cname, true, DEFAULT_STRONG_CSP, 1u32, CRYPT_VERIFYCONTEXT)
+    if !ar.ok { return (false, ar.err, 0u64, 0u32) }
+    let gr = Crypt32BHost.capi_gen_key(ar.val, 2u32, 2048u32 << 16u32)
+    if !gr.ok {
+        let _ = Crypt32BHost.capi_release_context(ar.val)
+        return (false, gr.err, 0u64, 0u32)
+    }
+    let _ = Crypt32BHost.capi_destroy_key(gr.val)
+    (true, 0u32, ar.val, 2u32)
+}
+
+priv fn host_provider_metadata(handle: u64, spec: u32) -> (bool, u32, StoredKeyProvInfo) needs { Crypt32BHost } {
+    if spec == CNG_KEY_SPEC {
+        let kn = Crypt32BHost.ncrypt_key_name(handle)
+        if !kn.ok { return (false, NTE_NO_KEY, empty_key_prov_info()) }
+        return (true, 0u32, StoredKeyProvInfo {
+            has_container: kn.has_name
+            container: move kn.name
+            has_prov_name: true
+            prov_name: DEFAULT_KSP_NAME
+            dw_prov_type: 0u32
+            dw_flags: if kn.machine { CRYPT_MACHINE_KEYSET } else { 0u32 }
+            dw_key_spec: CNG_KEY_SPEC
+            params: []
+        })
+    }
+    let c_res = Crypt32BHost.capi_get_prov_param(handle, 6u32)
+    if !c_res.ok || c_res.data.is_empty() || c_res.data[c_res.data.len() - 1u64] != 0u8 {
+        return (false, if !c_res.ok { c_res.err } else { ERROR_INVALID_PARAMETER }, empty_key_prov_info())
+    }
+    let p_res = Crypt32BHost.capi_get_prov_param(handle, 4u32)
+    if !p_res.ok || p_res.data.is_empty() || p_res.data[p_res.data.len() - 1u64] != 0u8 {
+        return (false, if !p_res.ok { p_res.err } else { ERROR_INVALID_PARAMETER }, empty_key_prov_info())
+    }
+    let t_res = Crypt32BHost.capi_get_prov_param(handle, 16u32)
+    if !t_res.ok || t_res.data.len() != 4u64 {
+        return (false, if !t_res.ok { t_res.err } else { ERROR_INVALID_PARAMETER }, empty_key_prov_info())
+    }
+    let f_res = Crypt32BHost.capi_get_prov_param(handle, 27u32)
+    if !f_res.ok || f_res.data.len() != 4u64 {
+        return (false, if !f_res.ok { f_res.err } else { ERROR_INVALID_PARAMETER }, empty_key_prov_info())
+    }
+    let cs = match try std.text.from_utf8_slice(c_res.data.view_of()[0u64..c_res.data.len() - 1u64]) { .Ok(v) => move v, .Err(_) => return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info()) }
+    let ps = match try std.text.from_utf8_slice(p_res.data.view_of()[0u64..p_res.data.len() - 1u64]) { .Ok(v) => move v, .Err(_) => return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info()) }
+    (true, 0u32, StoredKeyProvInfo {
+        has_container: true
+        container: move cs
+        has_prov_name: true
+        prov_name: move ps
+        dw_prov_type: load_u32_le(t_res.data.view_of(), 0u64)
+        dw_flags: load_u32_le(f_res.data.view_of(), 0u64)
+        dw_key_spec: spec
+        params: []
+    })
+}
+
+priv fn read_systime(va: u64) -> Option<SysTime> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_read(va, 16u64) { return .None }
+    .Some(SysTime {
+        year: rd_u16(va)
+        month: rd_u16(va + 2u64)
+        day: rd_u16(va + 6u64)
+        hour: rd_u16(va + 8u64)
+        min: rd_u16(va + 10u64)
+        sec: rd_u16(va + 12u64)
+        msec: rd_u16(va + 14u64)
+    })
+}
+
+priv fn encode_cert_extensions_va(ext_va: u64) -> (bool, u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if ext_va == 0u64 { return (true, 0u32, []) }
+    if !can_read(ext_va, 16u64) { return (false, ERROR_INVALID_PARAMETER, []) }
+    let count = rd_u32(ext_va).to_u64()
+    let items_va = rd_u64(ext_va + 8u64)
+    if count == 0u64 { return (true, 0u32, []) }
+    if count > 1024u64 || !can_read(items_va, count * CERT_EXTENSION_SIZE) {
+        return (false, ERROR_INVALID_PARAMETER, [])
+    }
+    let total = 0u64
+    let seq_body = std.bytes.Bytes.new()
+    for i in 0u64..count {
+        let iva = items_va + i * CERT_EXTENSION_SIZE
+        let .Some(oid_raw) = read_oid_text_bounded(rd_u64(iva), 256u64) else {
+            return (false, ERROR_INVALID_PARAMETER, [])
+        }
+        let oid_str = match try std.text.from_utf8(oid_raw) { .Ok(v) => move v, .Err(_) => return (false, ERROR_INVALID_PARAMETER, []) }
+        let .Some(oid_enc) = encode_oid_str(oid_str) else { return (false, ERROR_INVALID_PARAMETER, []) }
+        let crit = rd_u32(iva + 8u64) != 0u32
+        let .Some(val) = read_guest_blob(iva + 16u64, MAX_BLOB_BYTES) else {
+            return (false, ERROR_INVALID_PARAMETER, [])
+        }
+        total += val.len()
+        if total > MAX_BLOB_BYTES { return (false, ERROR_INVALID_PARAMETER, []) }
+        let eb = std.bytes.Bytes.new()
+        let ot = encode_der_tlv(0x06u8, oid_enc.view_of())
+        eb.push_bytes(ot.view_of())
+        if crit {
+            let ct: [u8; 3] = [0x01u8, 0x01u8, 0xFFu8]
+            eb.push_bytes(ct)
+        }
+        let vt = encode_der_tlv(0x04u8, val.view_of())
+        eb.push_bytes(vt.view_of())
+        let et = encode_der_tlv(0x30u8, eb.view_of())
+        seq_body.push_bytes(et.view_of())
+    }
+    let inner_seq = encode_der_tlv(0x30u8, seq_body.view_of())
+    (true, 0u32, encode_der_tlv(0xA3u8, inner_seq.view_of()))
+}
+
+pub fn cert_create_self_sign_certificate(
+    mut state: Crypt32BState,
+    handle: u64,
+    name_va: u64,
+    flags: u32,
+    prov_info_va: u64,
+    alg_va: u64,
+    start_va: u64,
+    end_va: u64,
+    ext_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 {
+        set_last_error(NTE_BAD_FLAGS)
+        return 0u64
+    }
+    let .Some(subject) = read_guest_blob(name_va, MAX_BLOB_BYTES) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(dn) = parse_der_one(subject.view_of()) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if dn.end != subject.len() || dn.der_id != 0x30u8 || !dn.minimal
+        || !validate_der_name(subject.view_of(), dn.val_start, dn.val_end)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let from = if start_va == 0u64 {
+        let now = Crypt32BHost.now_filetime()
+        if now == 0u64 { set_last_error(ERROR_NOT_SUPPORTED); return 0u64 }
+        filetime_to_systime(now)
+    } else {
+        let .Some(s) = read_systime(start_va) else { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+        s
+    }
+    let until = if end_va == 0u64 {
+        if from.year == std.u16.MAX { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+        let u = from
+        u.year += 1u16
+        if u.month == 2u16 && u.day == 29u16 { u.day = 28u16 }
+        u
+    } else {
+        let .Some(e) = read_systime(end_va) else { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+        e
+    }
+    let .Some(first_ft) = systime_to_filetime(from) else { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let .Some(last_ft) = systime_to_filetime(until) else { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    if last_ft < first_ft { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let .Some(ft1) = encode_der_filetime(first_ft) else { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let .Some(ft2) = encode_der_filetime(last_ft) else { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let val_inner = std.bytes.Bytes.with_capacity(ft1.len() + ft2.len())
+    val_inner.push_bytes(ft1.view_of())
+    val_inner.push_bytes(ft2.view_of())
+    let dates_tlv = encode_der_tlv(0x30u8, val_inner.view_of())
+    let (ok_ext, err_ext, exts_tlv) = encode_cert_extensions_va(ext_va)
+    if !ok_ext { set_last_error(err_ext); return 0u64 }
+    let info: Option<StoredKeyProvInfo> = if prov_info_va == 0u64 {
+        .None
+    } else {
+        let (ok_i, err_i, ki) = read_key_prov_info(prov_info_va)
+        if !ok_i { set_last_error(err_i); return 0u64 }
+        .Some(move ki)
+    }
+    let alg = if alg_va == 0u64 {
+        let null_p: [u8; 2] = [5u8, 0u8]
+        let (ok_a, err_a, a) = make_sig_alg(OID_SHA1_WITH_RSA, null_p)
+        if !ok_a { set_last_error(err_a); return 0u64 }
+        move a
+    } else {
+        let (ok_a, err_a, a) = read_sig_alg(alg_va)
+        if !ok_a { set_last_error(err_a); return 0u64 }
+        move a
+    }
+    if alg.kind == 0u32 { set_last_error(NTE_BAD_ALGID); return 0u64 }
+    let .Some(serial) = Crypt32BHost.random_bytes(16u32) else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if serial.len() != 16u64 { set_last_error(ERROR_INVALID_DATA); return 0u64 }
+    serial[0] = serial[0] & 0x7Fu8
+    let all_zero = for i in 0u64..16u64 { if serial[i] != 0u8 { break false } } else { true }
+    if all_zero { set_last_error(ERROR_INVALID_DATA); return 0u64 }
+    let spec = match info { .Some(ki) => ki.dw_key_spec, .None => 2u32 }
+    let (ok_pr, err_pr, ph, ps) = if handle != 0u64 {
+        host_provider_retain(handle, spec)
+    } else if info is .Some(ki) {
+        host_provider_open(ki, 0x10000u32)
+    } else {
+        host_provider_ephemeral(serial.view_of())
+    }
+    if !ok_pr { set_last_error(err_pr); return 0u64 }
+    let (ok_pk, err_pk, pubk) = export_public_key(ph, ps)
+    if !ok_pk {
+        release_host_provider_handle(ph, ps)
+        set_last_error(err_pk)
+        return 0u64
+    }
+    if exported_key_is_rsa(pubk) != (alg.kind == 1u32) {
+        release_host_provider_handle(ph, ps)
+        set_last_error(NTE_BAD_ALGID)
+        return 0u64
+    }
+    if exported_key_is_rsa(pubk) {
+        pubk.params = [5u8, 0u8]
+    }
+    let .Some(spki_tlv) = encode_spki_der(pubk.oid, pubk.params.view_of(), pubk.bits.view_of()) else {
+        release_host_provider_handle(ph, ps)
+        set_last_error(NTE_BAD_PUBLIC_KEY)
+        return 0u64
+    }
+    let tbs_body = std.bytes.Bytes.new()
+    if !exts_tlv.is_empty() {
+        let v3: [u8; 5] = [0xA0u8, 3u8, 2u8, 1u8, 2u8]
+        tbs_body.push_bytes(v3)
+    }
+    let ser_tlv = encode_der_uint_be(serial.view_of())
+    tbs_body.push_bytes(ser_tlv.view_of())
+    tbs_body.push_bytes(alg.der.view_of())
+    tbs_body.push_bytes(subject.view_of())
+    tbs_body.push_bytes(dates_tlv.view_of())
+    tbs_body.push_bytes(subject.view_of())
+    tbs_body.push_bytes(spki_tlv.view_of())
+    tbs_body.push_bytes(exts_tlv.view_of())
+    let tbs = encode_der_tlv(0x30u8, tbs_body.view_of())
+    let der: Vec<u8> = if (flags & 1u32) == 0u32 {
+        let (ok_w, err_w, w) = sig_alg_wrap_tbs(alg, ph, ps, tbs.view_of())
+        if !ok_w {
+            release_host_provider_handle(ph, ps)
+            set_last_error(err_w)
+            return 0u64
+        }
+        move w
+    } else {
+        let inner = std.bytes.Bytes.with_capacity(tbs.len() + alg.der.len() + 3u64)
+        inner.push_bytes(tbs.view_of())
+        inner.push_bytes(alg.der.view_of())
+        let empty_bits: [u8; 3] = [3u8, 1u8, 0u8]
+        inner.push_bytes(empty_bits)
+        encode_der_tlv(0x30u8, inner.view_of())
+    }
+    let meta: Option<StoredKeyProvInfo> = if (flags & 2u32) != 0u32 {
+        .None
+    } else if info is .Some(v) {
+        .Some(clone_key_prov_info(v))
+    } else {
+        let (ok_m, err_m, m) = host_provider_metadata(ph, ps)
+        if !ok_m {
+            release_host_provider_handle(ph, ps)
+            set_last_error(err_m)
+            return 0u64
+        }
+        .Some(move m)
+    }
+    let .Some(cert_va) = create_cert_context_internal(mut state, der.view_of(), 0u64, 1u64, false) else {
+        release_host_provider_handle(ph, ps)
+        set_last_error(ERROR_INVALID_DATA)
+        return 0u64
+    }
+    if meta is .Some(mv) {
+        let pid = insert_retained_provider(mut state, ph, ps)
+        if state.certs.remove(cert_va) is .Some(rec) {
+            rec.key_prov_info = .Some(move mv)
+            rec.provider_id = pid
+            state.certs.insert(cert_va, move rec)
+        }
+    } else {
+        release_host_provider_handle(ph, ps)
+    }
+    cert_va
+}
+
+priv fn key_id_value_len(v: KeyIdValue) -> u64 {
+    if !v.is_info { return v.blob.len() }
+    let .Some(i) = v.info else { return 48u64 }
+    let total = 48u64
+    if i.has_container { total += (win32_rt_base.utf16_code_unit_len(i.container) + 1u64) * 2u64 }
+    if i.has_prov_name { total += (win32_rt_base.utf16_code_unit_len(i.prov_name) + 1u64) * 2u64 }
+    for j in 0u64..i.params.len() { total += i.params[j].data.len() }
+    total
+}
+
+priv fn find_key_id_bucket(state: Crypt32BState, machine: bool, id: [u8]) -> Option<u64> {
+    for i in 0u64..state.key_ids.len() {
+        if state.key_ids[i].machine == machine && slice_eq(state.key_ids[i].id.view_of(), id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn crypt_set_key_identifier_property(
+    mut state: Crypt32BState,
+    id_va: u64,
+    prop: u32,
+    flags: u32,
+    computer_va: u64,
+    reserved: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 0x2030u32)) != 0u32 || (flags & 0x2010u32) == 0x2010u32 || reserved != 0u64 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if computer_va != 0u64 { return crypt_error(ERROR_NOT_SUPPORTED) }
+    let .Some(id) = read_guest_blob(id_va, MAX_BLOB_BYTES) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if id.is_empty() || id.len() > 1024u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let machine = (flags & CRYPT_MACHINE_KEYSET) != 0u32
+    let bidx_opt = find_key_id_bucket(state, machine, id.view_of())
+    if (flags & 0x10u32) != 0u32 {
+        let .Some(bidx) = bidx_opt else { return crypt_error(CRYPT_E_NOT_FOUND) }
+        let _ = (try state.key_ids.remove(bidx)).is_ok()
+        return WIN32_TRUE
+    }
+    if prop == 0u32 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if value_va == 0u64 {
+        let .Some(bidx) = bidx_opt else { return crypt_error(CRYPT_E_NOT_FOUND) }
+        let .Ok(bucket) = try state.key_ids.replace(bidx, KeyIdBucket { machine: false, id: [], values: [] }) else {
+            return crypt_error(CRYPT_E_NOT_FOUND)
+        }
+        let found = std.u64.MAX
+        for i in 0u64..bucket.values.len() {
+            if bucket.values[i].prop_id == prop { found = i; break }
+        }
+        if found == std.u64.MAX {
+            let _ = (try state.key_ids.replace(bidx, move bucket)).is_ok()
+            return crypt_error(CRYPT_E_NOT_FOUND)
+        }
+        let _ = (try bucket.values.remove(found)).is_ok()
+        if bucket.values.is_empty() {
+            let _ = (try state.key_ids.remove(bidx)).is_ok()
+        } else {
+            let _ = (try state.key_ids.replace(bidx, move bucket)).is_ok()
+        }
+        return WIN32_TRUE
+    }
+    let new_val = if prop == CERT_KEY_PROV_INFO_PROP_ID {
+        let (ok, err, ki) = read_key_prov_info(value_va)
+        if !ok { return crypt_error(err) }
+        KeyIdValue { prop_id: prop, is_info: true, info: .Some(move ki), blob: [] }
+    } else {
+        let .Some(b) = read_guest_blob(value_va, MAX_BLOB_BYTES) else {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        KeyIdValue { prop_id: prop, is_info: false, info: .None, blob: move b }
+    }
+    let prev_len = 0u64
+    let has_prev = false
+    if bidx_opt is .Some(bidx) {
+        for i in 0u64..state.key_ids[bidx].values.len() {
+            if state.key_ids[bidx].values[i].prop_id == prop {
+                has_prev = true
+                prev_len = key_id_value_len(state.key_ids[bidx].values[i])
+                break
+            }
+        }
+    }
+    if (flags & 0x2000u32) != 0u32 && has_prev { return crypt_error(CRYPT_E_EXISTS) }
+    let used = 0u64
+    for i in 0u64..state.key_ids.len() {
+        for j in 0u64..state.key_ids[i].values.len() {
+            used += key_id_value_len(state.key_ids[i].values[j]) + 64u64
+        }
+    }
+    let new_len = key_id_value_len(new_val)
+    if (used + new_len - prev_len) > MAX_BLOB_BYTES || (bidx_opt.is_none() && state.key_ids.len() >= 4096u64) {
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if bidx_opt is .Some(bidx) {
+        let .Ok(bucket) = try state.key_ids.replace(bidx, KeyIdBucket { machine: false, id: [], values: [] }) else {
+            return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let pos = std.u64.MAX
+        for i in 0u64..bucket.values.len() {
+            if bucket.values[i].prop_id == prop {
+                pos = i
+                break
+            }
+        }
+        if pos < bucket.values.len() {
+            let _ = (try bucket.values.replace(pos, move new_val)).is_ok()
+        } else {
+            bucket.values.push(move new_val)
+        }
+        let _ = (try state.key_ids.replace(bidx, move bucket)).is_ok()
+    } else {
+        state.key_ids.push(KeyIdBucket { machine, id: move id, values: [move new_val] })
+    }
+    WIN32_TRUE
+}
+
+priv fn cert_matches_public_key(der: [u8], key: ExportedPubKey) -> bool {
+    let .Some(p) = parse_cert_der(der) else { return false }
+    let alg_inner = der_val(der, p.spki_alg)
+    let .Some(alg_oid) = parse_der_one(alg_inner) else { return false }
+    if alg_oid.der_id != 6u8 { return false }
+    let params = alg_inner[alg_oid.end..alg_inner.len()]
+    let kb = der_val(der, p.spki_key_bits)
+    if kb.is_empty() || !slice_eq(key.bits.view_of(), kb[1u64..kb.len()]) { return false }
+    let oid_rsa: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 1u8, 1u8, 1u8]
+    let oid_ec: [u8; 7] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 2u8, 1u8]
+    if exported_key_is_rsa(key) {
+        slice_eq(der_val(alg_inner, alg_oid), oid_rsa)
+            && (params.is_empty() || (params.len() == 2u64 && params[0] == 5u8 && params[1] == 0u8))
+    } else {
+        slice_eq(der_val(alg_inner, alg_oid), oid_ec) && slice_eq(key.params.view_of(), params)
+    }
+}
+
+priv fn cert_key_identifier_bytes(state: Crypt32BState, cert_va: u64, der: [u8]) -> Option<Vec<u8>> needs { Crypt32BHost } {
+    if cert_prop_get_internal(state, cert_va, CERT_KEY_IDENTIFIER_PROP_ID) is .Some(p) {
+        return .Some(move p)
+    }
+    let oid_ski: [u8; 3] = [0x55u8, 0x1Du8, 0x0Eu8]
+    if cert_find_der_ext(der, oid_ski) is .Some(val) {
+        if parse_der_one(val.view_of()) is .Some(oct) {
+            if oct.der_id == 4u8 {
+                return .Some(clone_bytes(der_val(val.view_of(), oct)))
+            }
+        }
+    }
+    let .Some(p) = parse_cert_der(der) else { return .None }
+    let kb = der_val(der, p.spki_key_bits)
+    if kb.is_empty() { return .None }
+    Crypt32BHost.hash_bytes(HASH_ALG_SHA1, kb[1u64..kb.len()])
+}
+
+priv fn provider_spec_eligible(spec: u32, flags: u32) -> bool {
+    if spec == CNG_KEY_SPEC {
+        (flags & 0x70000u32) != 0u32
+    } else {
+        (flags & 0x40000u32) == 0u32
+    }
+}
+
+priv struct AcquireChoice {
+    has_provider: bool
+    prov_handle: u64
+    prov_spec: u32
+    meta: Option<StoredKeyProvInfo>
+    heal: bool
+}
+
+priv fn acquire_cert_private_key(
+    mut state: Crypt32BState,
+    cert_va: u64,
+    flags: u32,
+    search: u32,
+) -> (bool, u32, u64, u32, bool) needs { Crypt32BHost } {
+    let .Some(der) = cert_get_der(state, cert_va) else {
+        return (false, ERROR_INVALID_HANDLE, 0u64, 0u32, false)
+    }
+    let selected: Option<StoredKeyProvInfo> = .None
+    let prov_id = 0u64
+    if state.certs.get_view(cert_va) is .Some(c) {
+        prov_id = c.provider_id
+        if c.key_prov_info is .Some(ki) { selected = .Some(clone_key_prov_info(ki)) }
+    } else {
+        return (false, ERROR_INVALID_HANDLE, 0u64, 0u32, false)
+    }
+    let has_cached = false
+    let cached_h = 0u64
+    let cached_spec = 0u32
+    if cert_prop_get_internal(state, cert_va, CERT_KEY_CONTEXT_PROP_ID) is .Some(raw) {
+        if raw.len() == CERT_KEY_CONTEXT_SIZE {
+            has_cached = true
+            cached_h = load_u64_le(raw.view_of(), 8u64)
+            cached_spec = load_u32_le(raw.view_of(), 16u64)
+        }
+    }
+    let discovered: Vec<StoredKeyProvInfo> = []
+    if (flags & 8u32) == 0u32 {
+        if cert_key_identifier_bytes(state, cert_va, der.view_of()) is .Some(kid) {
+            for mi in 0u32..2u32 {
+                let machine = mi == 1u32
+                if search != 0u32 && (search & (1u32 << mi)) == 0u32 { continue }
+                if find_key_id_bucket(state, machine, kid.view_of()) is .Some(bidx) {
+                    let b = state.key_ids[bidx]
+                    for j in 0u64..b.values.len() {
+                        if b.values[j].prop_id == CERT_KEY_PROV_INFO_PROP_ID && b.values[j].is_info {
+                            if b.values[j].info is .Some(ki) {
+                                discovered.push(clone_key_prov_info(ki))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cache = if (flags & 2u32) != 0u32 {
+        match selected { .Some(ki) => (ki.dw_flags & 1u32) != 0u32, .None => false }
+    } else {
+        (flags & 1u32) != 0u32
+    }
+    if cache && has_cached && provider_spec_eligible(cached_spec, flags) {
+        let (ok_r, err_r, rh, rs) = host_provider_retain(cached_h, cached_spec)
+        if !ok_r { return (false, err_r, 0u64, 0u32, false) }
+        let (ok_p, err_p, _) = export_public_key(rh, rs)
+        release_host_provider_handle(rh, rs)
+        if !ok_p { return (false, err_p, 0u64, 0u32, false) }
+        return (true, 0u32, rh, rs, true)
+    }
+    let choices: Vec<AcquireChoice> = []
+    if provider_get_handle(state, prov_id) is .Some((ph, ps)) {
+        if provider_spec_eligible(ps, flags) {
+            choices.push(AcquireChoice { has_provider: true, prov_handle: ph, prov_spec: ps, meta: .None, heal: false })
+        }
+    }
+    if choices.is_empty() {
+        if selected is .Some(ki) {
+            choices.push(AcquireChoice { has_provider: false, prov_handle: 0u64, prov_spec: 0u32, meta: .Some(clone_key_prov_info(ki)), heal: false })
+        }
+    }
+    for i in 0u64..discovered.len() {
+        choices.push(AcquireChoice { has_provider: false, prov_handle: 0u64, prov_spec: 0u32, meta: .Some(clone_key_prov_info(discovered[i])), heal: true })
+    }
+    let last_err = CRYPT_E_NO_KEY_PROPERTY
+    for i in 0u64..choices.len() {
+        let ch = choices[i]
+        let (ok_o, err_o, oh, os) = if ch.has_provider {
+            host_provider_retain(ch.prov_handle, ch.prov_spec)
+        } else if ch.meta is .Some(mi) {
+            host_provider_open(mi, flags)
+        } else {
+            continue
+        }
+        if !ok_o { last_err = err_o; continue }
+        let (ok_pk, err_pk, pubk) = export_public_key(oh, os)
+        if !ok_pk {
+            release_host_provider_handle(oh, os)
+            last_err = err_pk
+            continue
+        }
+        if (ch.heal || (flags & 4u32) != 0u32) && !cert_matches_public_key(der.view_of(), pubk) {
+            release_host_provider_handle(oh, os)
+            last_err = NTE_BAD_PUBLIC_KEY
+            continue
+        }
+        if ch.heal {
+            if state.certs.remove(cert_va) is .Some(rec) {
+                if !rec.read_only {
+                    rec.key_prov_info = match ch.meta { .Some(m) => .Some(clone_key_prov_info(m)), .None => .None }
+                }
+                state.certs.insert(cert_va, move rec)
+            }
+        }
+        if cache {
+            let .Some(rec_view) = state.certs.get_view(cert_va) else {
+                release_host_provider_handle(oh, os)
+                return (false, ERROR_INVALID_HANDLE, 0u64, 0u32, false)
+            }
+            if !rec_view.read_only {
+                let (ok_ret, err_ret, rh, rs) = host_provider_retain(oh, os)
+                release_host_provider_handle(oh, os)
+                if !ok_ret { return (false, err_ret, 0u64, 0u32, false) }
+                let new_pid = insert_retained_provider(mut state, rh, rs)
+                let old_pid = 0u64
+                if state.certs.remove(cert_va) is .Some(rec) {
+                    old_pid = rec.provider_id
+                    rec.provider_id = new_pid
+                    state.certs.insert(cert_va, move rec)
+                }
+                release_provider_id(mut state, old_pid)
+                let raw = std.bytes.Bytes.with_capacity(CERT_KEY_CONTEXT_SIZE)
+                raw.push_u32_le(CERT_KEY_CONTEXT_SIZE.to_u32())
+                raw.push_u32_le(0u32)
+                raw.push_u64_le(rh)
+                raw.push_u32_le(rs)
+                raw.push_u32_le(0u32)
+                let _ = cert_prop_set_internal(mut state, cert_va, CERT_KEY_CONTEXT_PROP_ID, std.bytes.Bytes.into_vec(move raw))
+                let hprop = if rs == CNG_KEY_SPEC { CERT_NCRYPT_KEY_HANDLE_PROP_ID } else { CERT_KEY_PROV_HANDLE_PROP_ID }
+                let _ = cert_prop_set_internal(mut state, cert_va, hprop, u64_to_le_vec(rh))
+                let _ = cert_prop_set_internal(mut state, cert_va, CERT_KEY_SPEC_PROP_ID, u32_to_le_vec(rs))
+                return (true, 0u32, rh, rs, true)
+            }
+        }
+        return (true, 0u32, oh, os, false)
+    }
+    (false, last_err, 0u64, 0u32, false)
+}
+
+pub fn crypt_acquire_certificate_private_key(
+    mut state: Crypt32BState,
+    cert_va: u64,
+    flags: u32,
+    params_va: u64,
+    out_va: u64,
+    spec_va: u64,
+    free_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(out_va, 8u64)
+        || (spec_va != 0u64 && !can_write(spec_va, 4u64))
+        || (free_va != 0u64 && !can_write(free_va, 4u64))
+        || cert_va == 0u64
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    wr_u64(out_va, 0u64)
+    let cng_bits = flags & 0x70000u32
+    let cng_ones = (if (cng_bits & 0x10000u32) != 0u32 { 1u32 } else { 0u32 })
+        + (if (cng_bits & 0x20000u32) != 0u32 { 1u32 } else { 0u32 })
+        + (if (cng_bits & 0x40000u32) != 0u32 { 1u32 } else { 0u32 })
+    if (flags & (0xFFFF_FFFFu32 ^ 0x700CFu32)) != 0u32 || cng_ones > 1u32 || (flags & 0xC0u32) == 0xC0u32 {
+        return crypt_error(NTE_BAD_FLAGS)
+    }
+    if ((flags & 0x80u32) == 0u32 && params_va != 0u64)
+        || ((flags & 0x80u32) != 0u32 && !can_read(params_va, 8u64))
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok, err, ph, ps, cached) = acquire_cert_private_key(mut state, cert_va, flags, 0u32)
+    if !ok { return crypt_error(err) }
+    if (flags & 0x80u32) != 0u32 && ps != CNG_KEY_SPEC {
+        let sr = Crypt32BHost.capi_set_prov_param(ph, 1u32, params_va, 0u32)
+        if !sr.ok {
+            if !cached { release_host_provider_handle(ph, ps) }
+            set_last_error(sr.err)
+            return WIN32_FALSE
+        }
+    }
+    wr_u64(out_va, ph)
+    if spec_va != 0u64 { wr_u32(spec_va, ps) }
+    if free_va != 0u64 { wr_i32(free_va, if cached { WIN32_FALSE } else { WIN32_TRUE }) }
+    WIN32_TRUE
+}
+
+pub fn crypt_find_certificate_key_prov_info(
+    mut state: Crypt32BState,
+    cert_va: u64,
+    flags: u32,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if cert_va == 0u64 || reserved != 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let cng_bits = flags & 0x70000u32
+    let cng_ones = (if (cng_bits & 0x10000u32) != 0u32 { 1u32 } else { 0u32 })
+        + (if (cng_bits & 0x20000u32) != 0u32 { 1u32 } else { 0u32 })
+        + (if (cng_bits & 0x40000u32) != 0u32 { 1u32 } else { 0u32 })
+    if (flags & (0xFFFF_FFFFu32 ^ 0x70043u32)) != 0u32 || cng_ones > 1u32 { return crypt_error(NTE_BAD_FLAGS) }
+    let (ok, err, ph, ps, cached) = acquire_cert_private_key(mut state, cert_va, (flags & (0xFFFF_FFFFu32 ^ 3u32)) | 4u32, flags & 3u32)
+    if ok {
+        if !cached { release_host_provider_handle(ph, ps) }
+        return WIN32_TRUE
+    }
+    if err == CRYPT_E_NO_KEY_PROPERTY || err == NTE_NO_KEY || err == NTE_BAD_KEYSET {
+        return crypt_error(CRYPT_E_NOT_FOUND)
+    }
+    crypt_error(err)
+}

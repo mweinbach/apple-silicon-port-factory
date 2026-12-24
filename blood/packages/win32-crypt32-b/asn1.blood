@@ -1,0 +1,1246 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/{asn1,decode}.rs, store/bundle.rs,
+// and crates/win32-rt/src/misc/wintrust.rs (LGPL-2.1-or-later).
+// Copyright 2004-2009 Juan Lang, 2002 Mike McCormack for CodeWeavers,
+// and the Wine project authors.
+
+/// Bounded ASN.1 DER parsing/encoding, OID codec, ASN.1 time / `FILETIME` /
+/// `SYSTEMTIME` conversion, X.509/CRL/CTL `DecodeArena` Win64 ABI builders,
+/// CMS `SignedData` parsing, and RFC 5652 no-signer PKCS#7 bundle encoding.
+/// Zero cryptographic primitives live here.
+namespace win32_crypt32_b
+
+priv const MAX_BER_ITEMS: u64 = 4096u64
+priv const MAX_CRL_ENTRIES: u64 = 65_536u64
+priv const EPOCH_DIFF_SECS: i64 = 11_644_473_600i64
+
+/// Span of one parsed DER TLV element inside a byte slice.
+@derive(Copy, Eq, Show)
+priv struct DerSpan {
+    start: u64
+    val_start: u64
+    val_end: u64
+    end: u64
+    der_id: u8
+    minimal: bool
+}
+
+priv fn der_raw(buf: [u8], s: DerSpan) -> [u8] from { buf } {
+    buf[s.start..s.end]
+}
+
+priv fn der_val(buf: [u8], s: DerSpan) -> [u8] from { buf } {
+    buf[s.val_start..s.val_end]
+}
+
+priv fn parse_der_at(buf: [u8], pos: u64, end_limit: u64) -> Option<DerSpan> {
+    if pos + 2u64 > end_limit || end_limit > buf.len() { return .None }
+    let id = buf[pos]
+    let l0 = buf[pos + 1u64]
+    if l0 < 0x80u8 {
+        let vlen = l0.to_u64()
+        let vs = pos + 2u64
+        let .Some(ve) = checked_add64(vs, vlen) else { return .None }
+        if ve > end_limit { return .None }
+        return .Some(DerSpan { start: pos, val_start: vs, val_end: ve, end: ve, der_id: id, minimal: true })
+    }
+    if l0 == 0x80u8 {
+        // Indefinite length (BER): not accepted as minimal DER.
+        return .None
+    }
+    let nbytes = (l0 & 0x7Fu8).to_u64()
+    if nbytes > 4u64 { return .None }
+    let vs = pos + 2u64 + nbytes
+    if vs > end_limit { return .None }
+    let vlen = 0u64
+    for i in 0u64..nbytes {
+        vlen = (vlen << 8u64) | buf[pos + 2u64 + i].to_u64()
+    }
+    let minimal = buf[pos + 2u64] != 0u8 && vlen >= 0x80u64
+    let .Some(ve) = checked_add64(vs, vlen) else { return .None }
+    if ve > end_limit { return .None }
+    .Some(DerSpan { start: pos, val_start: vs, val_end: ve, end: ve, der_id: id, minimal })
+}
+
+priv fn parse_der_one(buf: [u8]) -> Option<DerSpan> {
+    parse_der_at(buf, 0u64, buf.len())
+}
+
+priv fn der_children_bounded(buf: [u8], start: u64, end_limit: u64, max_items: u64) -> Option<Vec<DerSpan>> {
+    let out: Vec<DerSpan> = []
+    let pos = start
+    while pos < end_limit {
+        if out.len() >= max_items { return .None }
+        let .Some(item) = parse_der_at(buf, pos, end_limit) else { return .None }
+        out.push(item)
+        pos = item.end
+    }
+    .Some(move out)
+}
+
+priv fn strict_der_children(buf: [u8], start: u64, end_limit: u64, max_items: u64) -> Option<Vec<DerSpan>> {
+    let .Some(items) = der_children_bounded(buf, start, end_limit, max_items) else { return .None }
+    for i in 0u64..items.len() {
+        if !items[i].minimal { return .None }
+    }
+    .Some(move items)
+}
+
+priv fn push_der_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 0x80u64 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFu64 {
+        out.push_byte(0x81u8)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFFFu64 {
+        out.push_byte(0x82u8)
+        out.push_u16_be(len.to_u16())
+    } else if len <= 0xFF_FFFFu64 {
+        out.push_byte(0x83u8)
+        out.push_u24_be(len.to_u32())
+    } else {
+        out.push_byte(0x84u8)
+        out.push_u32_be(len.to_u32())
+    }
+}
+
+priv fn encode_der_header(id: u8, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    out.push_byte(id)
+    push_der_len(mut out, len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_der_tlv(id: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6u64 + body.len())
+    out.push_byte(id)
+    push_der_len(mut out, body.len())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_der_uint_be(raw: [u8]) -> Vec<u8> {
+    let i = 0u64
+    while i + 1u64 < raw.len() && raw[i] == 0u8 {
+        i += 1u64
+    }
+    let body = std.bytes.Bytes.new()
+    if i >= raw.len() {
+        body.push_byte(0u8)
+    } else {
+        if (raw[i] & 0x80u8) != 0u8 {
+            body.push_byte(0u8)
+        }
+        body.push_bytes(raw[i..raw.len()])
+    }
+    encode_der_tlv(0x02u8, body.view_of())
+}
+
+priv fn decode_der_u32(val: [u8]) -> Option<u32> {
+    let i = 0u64
+    while i + 1u64 < val.len() && val[i] == 0u8 {
+        i += 1u64
+    }
+    let rem = val.len() - i
+    if rem == 0u64 || rem > 4u64 { return .None }
+    let acc = 0u32
+    for j in i..val.len() {
+        acc = (acc << 8u32) | val[j].to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn valid_der_oid_bytes(val: [u8]) -> bool {
+    if val.is_empty() { return false }
+    if (val[val.len() - 1u64] & 0x80u8) != 0u8 { return false }
+    let start = true
+    for i in 0u64..val.len() {
+        let b = val[i]
+        if start && b == 0x80u8 { return false }
+        start = (b & 0x80u8) == 0u8
+    }
+    true
+}
+
+priv fn valid_der_oid(buf: [u8], s: DerSpan) -> bool {
+    s.der_id == 0x06u8 && s.minimal && valid_der_oid_bytes(der_val(buf, s))
+}
+
+priv fn encode_oid_str(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() { return .None }
+    let arcs: Vec<u64> = []
+    let cur = 0u64
+    let digits = 0u64
+    let leading_zero = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 46u8 {
+            if digits == 0u64 || (digits > 1u64 && leading_zero) { return .None }
+            arcs.push(cur)
+            cur = 0u64
+            digits = 0u64
+            leading_zero = false
+        } else if b >= 48u8 && b <= 57u8 {
+            if digits == 0u64 && b == 48u8 { leading_zero = true }
+            let .Some(m) = checked_mul64(cur, 10u64) else { return .None }
+            let .Some(a) = checked_add64(m, (b - 48u8).to_u64()) else { return .None }
+            cur = a
+            digits += 1u64
+        } else {
+            return .None
+        }
+    }
+    if digits == 0u64 || (digits > 1u64 && leading_zero) { return .None }
+    arcs.push(cur)
+    if arcs.len() < 2u64 { return .None }
+    let first = arcs[0]
+    let second = arcs[1]
+    if first > 2u64 || (first < 2u64 && second >= 40u64) { return .None }
+    let .Some(head) = checked_add64(first * 40u64, second) else { return .None }
+    let out = std.bytes.Bytes.new()
+    push_oid_base128(mut out, head)
+    for i in 2u64..arcs.len() {
+        push_oid_base128(mut out, arcs[i])
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn push_oid_base128(mut out: std.bytes.Bytes, val: u64) {
+    if val < 0x80u64 {
+        out.push_byte(val.to_u8())
+        return
+    }
+    let tmp: [u8; 10] = [0u8; 10]
+    let count = 0u64
+    let v = val
+    while v > 0u64 {
+        tmp[count] = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        count += 1u64
+    }
+    let k = count
+    while k > 0u64 {
+        k -= 1u64
+        let byte = tmp[k]
+        if k > 0u64 {
+            out.push_byte(byte | 0x80u8)
+        } else {
+            out.push_byte(byte)
+        }
+    }
+}
+
+priv fn decode_oid_str(val: [u8]) -> Option<str> {
+    if !valid_der_oid_bytes(val) { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let first_arc = true
+    while i < val.len() {
+        let acc = 0u64
+        let done = false
+        while !done {
+            if i >= val.len() { return .None }
+            let b = val[i]
+            i += 1u64
+            if acc > (std.u64.MAX >> 7u64) { return .None }
+            acc = (acc << 7u64) | (b & 0x7Fu8).to_u64()
+            done = (b & 0x80u8) == 0u8
+        }
+        if first_arc {
+            first_arc = false
+            let a0 = if acc < 40u64 { 0u64 } else if acc < 80u64 { 1u64 } else { 2u64 }
+            let a1 = acc - (a0 * 40u64)
+            out.push_u64(a0)
+            out.push_byte(46u8)
+            out.push_u64(a1)
+        } else {
+            out.push_byte(46u8)
+            out.push_u64(acc)
+        }
+    }
+    let s = match try out.to_str() { .Ok(v) => move v, .Err(_) => return .None }
+    .Some(move s)
+}
+
+priv fn is_canonical_oid_bytes(raw: [u8]) -> bool {
+    let has_dot = false
+    let start = 0u64
+    for i in 0u64..=raw.len() {
+        if i == raw.len() || raw[i] == 46u8 {
+            if i < raw.len() { has_dot = true }
+            let seg_len = i - start
+            if seg_len == 0u64 { return false }
+            if seg_len > 1u64 && raw[start] == 48u8 { return false }
+            for j in start..i {
+                if raw[j] < 48u8 || raw[j] > 57u8 { return false }
+            }
+            start = i + 1u64
+        }
+    }
+    has_dot
+}
+
+priv fn validate_der_name(buf: [u8], start: u64, end_limit: u64) -> bool {
+    let .Some(rdns) = strict_der_children(buf, start, end_limit, 1024u64) else { return false }
+    for i in 0u64..rdns.len() {
+        let rdn = rdns[i]
+        if rdn.der_id != 0x31u8 || rdn.val_start == rdn.val_end { return false }
+        let .Some(parts) = strict_der_children(buf, rdn.val_start, rdn.val_end, 64u64) else { return false }
+        for j in 0u64..parts.len() {
+            let p = parts[j]
+            if p.der_id != 0x30u8 { return false }
+            let .Some(kv) = strict_der_children(buf, p.val_start, p.val_end, 3u64) else { return false }
+            if kv.len() != 2u64 || !valid_der_oid(buf, kv[0]) { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_ascii_digits(buf: [u8], off: u64, count: u64) -> Option<i64> {
+    if off + count > buf.len() { return .None }
+    let acc = 0i64
+    for i in 0u64..count {
+        let b = buf[off + i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64
+        2i64 => if is_leap_year(y) { 29i64 } else { 28i64 }
+        _ => 0i64
+    }
+}
+
+priv fn civil_to_unix_days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+priv fn parse_asn1_time_filetime(id: u8, val: [u8]) -> u64 {
+    for i in 0u64..val.len() {
+        if val[i] >= 0x80u8 { return 0u64 }
+    }
+    let year = 0i64
+    let off = 0u64
+    if id == 0x17u8 && val.len() >= 12u64 {
+        let yy = parse_ascii_digits(val, 0u64, 2u64) ?? 0i64
+        year = if yy >= 50i64 { 1900i64 + yy } else { 2000i64 + yy }
+        off = 2u64
+    } else if id == 0x18u8 && val.len() >= 14u64 {
+        year = parse_ascii_digits(val, 0u64, 4u64) ?? 1970i64
+        off = 4u64
+    } else {
+        return 0u64
+    }
+    let month = parse_ascii_digits(val, off, 2u64) ?? 1i64
+    let day = parse_ascii_digits(val, off + 2u64, 2u64) ?? 1i64
+    let hour = parse_ascii_digits(val, off + 4u64, 2u64) ?? 0i64
+    let min = parse_ascii_digits(val, off + 6u64, 2u64) ?? 0i64
+    let sec = parse_ascii_digits(val, off + 8u64, 2u64) ?? 0i64
+    let days = civil_to_unix_days(year, month, day)
+    let unix_secs = days * 86_400i64 + hour * 3600i64 + min * 60i64 + sec
+    let win_secs = unix_secs + EPOCH_DIFF_SECS
+    if win_secs <= 0i64 { return 0u64 }
+    let .Some(ft) = checked_mul64(win_secs.cast_unsigned(), 10_000_000u64) else {
+        return std.u64.MAX
+    }
+    ft
+}
+
+priv fn push_dec2(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte((48i64 + (v / 10i64) % 10i64).to_u8())
+    out.push_byte((48i64 + (v % 10i64)).to_u8())
+}
+
+priv fn encode_der_filetime(ft: u64) -> Option<Vec<u8>> {
+    let win_secs = (ft / 10_000_000u64).cast_signed()
+    let total_secs = win_secs - EPOCH_DIFF_SECS
+    let days = if total_secs >= 0i64 {
+        total_secs / 86_400i64
+    } else {
+        (total_secs - 86_399i64) / 86_400i64
+    }
+    let rem = total_secs - days * 86_400i64
+    let hour = rem / 3600i64
+    let min = (rem % 3600i64) / 60i64
+    let sec = rem % 60i64
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if month <= 2i64 { y + 1i64 } else { y }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    if year >= 1950i64 && year <= 2049i64 {
+        push_dec2(mut out, year % 100i64)
+        push_dec2(mut out, month)
+        push_dec2(mut out, day)
+        push_dec2(mut out, hour)
+        push_dec2(mut out, min)
+        push_dec2(mut out, sec)
+        out.push_byte(90u8)
+        return .Some(encode_der_tlv(0x17u8, out.view_of()))
+    }
+    if year >= 0i64 && year <= 9999i64 {
+        push_dec2(mut out, year / 100i64)
+        push_dec2(mut out, year % 100i64)
+        push_dec2(mut out, month)
+        push_dec2(mut out, day)
+        push_dec2(mut out, hour)
+        push_dec2(mut out, min)
+        push_dec2(mut out, sec)
+        out.push_byte(90u8)
+        return .Some(encode_der_tlv(0x18u8, out.view_of()))
+    }
+    .None
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SysTime {
+    year: u16 = 0u16
+    month: u16 = 0u16
+    day: u16 = 0u16
+    hour: u16 = 0u16
+    min: u16 = 0u16
+    sec: u16 = 0u16
+    msec: u16 = 0u16
+}
+
+priv fn filetime_to_systime(ft: u64) -> SysTime {
+    let win_secs = (ft / 10_000_000u64).cast_signed()
+    let msec = ((ft % 10_000_000u64) / 10_000u64).to_u16()
+    let total_secs = win_secs - EPOCH_DIFF_SECS
+    let days = if total_secs >= 0i64 { total_secs / 86_400i64 } else { (total_secs - 86_399i64) / 86_400i64 }
+    let rem = total_secs - days * 86_400i64
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if month <= 2i64 { y + 1i64 } else { y }
+    SysTime {
+        year: if year < 0i64 { 0u16 } else { year.to_u16() }
+        month: month.to_u16()
+        day: day.to_u16()
+        hour: (rem / 3600i64).to_u16()
+        min: ((rem % 3600i64) / 60i64).to_u16()
+        sec: (rem % 60i64).to_u16()
+        msec
+    }
+}
+
+priv fn systime_to_filetime(st: SysTime) -> Option<u64> {
+    let y = st.year.to_i64()
+    let m = st.month.to_i64()
+    let d = st.day.to_i64()
+    if y < 1601i64 || m < 1i64 || m > 12i64 { return .None }
+    if d < 1i64 || d > days_in_month(y, m) { return .None }
+    if st.hour >= 24u16 || st.min >= 60u16 || st.sec >= 60u16 || st.msec >= 1000u16 { return .None }
+    let days = civil_to_unix_days(y, m, d)
+    let unix_secs = days * 86_400i64 + st.hour.to_i64() * 3600i64 + st.min.to_i64() * 60i64 + st.sec.to_i64()
+    let win_secs = unix_secs + EPOCH_DIFF_SECS
+    if win_secs < 0i64 { return .None }
+    let .Some(ticks) = checked_mul64(win_secs.cast_unsigned(), 10_000_000u64) else { return .None }
+    checked_add64(ticks, st.msec.to_u64() * 10_000u64)
+}
+
+priv fn trim_le_signed_int(b: [u8]) -> [u8] from { b } {
+    let end = b.len()
+    while end > 1u64 {
+        let last = b[end - 1u64]
+        let prev = b[end - 2u64]
+        if (last == 0x00u8 && (prev & 0x80u8) == 0u8) || (last == 0xFFu8 && (prev & 0x80u8) != 0u8) {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    b[0u64..end]
+}
+
+priv fn trim_le_unsigned(b: [u8]) -> [u8] from { b } {
+    let end = b.len()
+    while end > 1u64 && b[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    b[0u64..end]
+}
+
+priv fn trim_be_unsigned(b: [u8]) -> [u8] from { b } {
+    let start = 0u64
+    while start + 1u64 < b.len() && b[start] == 0u8 {
+        start += 1u64
+    }
+    b[start..b.len()]
+}
+
+priv fn compare_signed_le_ints(a: [u8], b: [u8]) -> bool {
+    slice_eq(trim_le_signed_int(a), trim_le_signed_int(b))
+}
+
+priv fn verify_time_window(now_ft: u64, not_before: u64, not_after: u64) -> i32 {
+    if now_ft < not_before { return -1i32 }
+    if not_after != 0u64 && now_ft > not_after { return 1i32 }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Certificate DER parsing & EKU helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct ParsedCertSpans {
+    version: u32
+    serial: DerSpan
+    sig_alg: DerSpan
+    issuer: DerSpan
+    not_before: u64
+    not_after: u64
+    subject: DerSpan
+    spki: DerSpan
+    spki_alg: DerSpan
+    spki_key_bits: DerSpan
+    has_exts: bool
+    exts_seq: DerSpan
+}
+
+priv fn parse_cert_der(der: [u8]) -> Option<ParsedCertSpans> {
+    let .Some(outer) = parse_der_one(der) else { return .None }
+    if outer.der_id != 0x30u8 || outer.end != der.len() { return .None }
+    let .Some(top) = der_children_bounded(der, outer.val_start, outer.val_end, MAX_BER_ITEMS) else { return .None }
+    if top.len() < 3u64 || top[0].der_id != 0x30u8 || top[1].der_id != 0x30u8 || top[2].der_id != 0x03u8 {
+        return .None
+    }
+    if top[2].val_start == top[2].val_end { return .None }
+    let .Some(kids) = der_children_bounded(der, top[0].val_start, top[0].val_end, MAX_BER_ITEMS) else { return .None }
+    let idx = 0u64
+    let version = 0u32
+    if idx < kids.len() && kids[idx].der_id == 0xA0u8 {
+        let .Some(v) = parse_der_at(der, kids[idx].val_start, kids[idx].val_end) else { return .None }
+        if v.der_id == 0x02u8 {
+            version = decode_der_u32(der_val(der, v)) ?? 0u32
+        }
+        idx += 1u64
+    }
+    if idx + 6u64 > kids.len() { return .None }
+    let serial = kids[idx]
+    let sig_alg = kids[idx + 1u64]
+    let issuer = kids[idx + 2u64]
+    let validity = kids[idx + 3u64]
+    let subject = kids[idx + 4u64]
+    let spki = kids[idx + 5u64]
+    if serial.der_id != 0x02u8 || sig_alg.der_id != 0x30u8 || issuer.der_id != 0x30u8
+        || validity.der_id != 0x30u8 || subject.der_id != 0x30u8 || spki.der_id != 0x30u8
+    {
+        return .None
+    }
+    let .Some(vk) = der_children_bounded(der, validity.val_start, validity.val_end, 4u64) else { return .None }
+    if vk.len() < 2u64 { return .None }
+    let not_before = parse_asn1_time_filetime(vk[0].der_id, der_val(der, vk[0]))
+    let not_after = parse_asn1_time_filetime(vk[1].der_id, der_val(der, vk[1]))
+    let .Some(sk) = der_children_bounded(der, spki.val_start, spki.val_end, 4u64) else { return .None }
+    if sk.len() < 2u64 || sk[0].der_id != 0x30u8 || sk[1].der_id != 0x03u8 || sk[1].val_start == sk[1].val_end {
+        return .None
+    }
+    let has_exts = false
+    let exts_seq = DerSpan { start: 0u64, val_start: 0u64, val_end: 0u64, end: 0u64, der_id: 0u8, minimal: false }
+    let pos = idx + 6u64
+    while pos < kids.len() {
+        if kids[pos].der_id == 0xA3u8 {
+            if parse_der_at(der, kids[pos].val_start, kids[pos].val_end) is .Some(es) {
+                if es.der_id == 0x30u8 {
+                    has_exts = true
+                    exts_seq = es
+                }
+            }
+        }
+        pos += 1u64
+    }
+    .Some(ParsedCertSpans {
+        version
+        serial
+        sig_alg
+        issuer
+        not_before
+        not_after
+        subject
+        spki
+        spki_alg: sk[0]
+        spki_key_bits: sk[1]
+        has_exts
+        exts_seq
+    })
+}
+
+priv fn cert_find_der_ext(der: [u8], oid_bytes: [u8]) -> Option<Vec<u8>> {
+    let .Some(p) = parse_cert_der(der) else { return .None }
+    if !p.has_exts { return .None }
+    let .Some(exts) = der_children_bounded(der, p.exts_seq.val_start, p.exts_seq.val_end, MAX_BER_ITEMS) else { return .None }
+    for i in 0u64..exts.len() {
+        if exts[i].der_id != 0x30u8 { continue }
+        let .Some(parts) = der_children_bounded(der, exts[i].val_start, exts[i].val_end, 4u64) else { continue }
+        if parts.len() == 2u64 && parts[0].der_id == 0x06u8 && parts[1].der_id == 0x04u8 {
+            if slice_eq(der_val(der, parts[0]), oid_bytes) {
+                return .Some(clone_bytes(der_val(der, parts[1])))
+            }
+        } else if parts.len() == 3u64 && parts[0].der_id == 0x06u8 && parts[1].der_id == 0x01u8 && parts[2].der_id == 0x04u8 {
+            if slice_eq(der_val(der, parts[0]), oid_bytes) {
+                return .Some(clone_bytes(der_val(der, parts[2])))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_eku_der_oids(raw: [u8]) -> Option<Vec<Vec<u8>>> {
+    let .Some(seq) = parse_der_one(raw) else { return .None }
+    if seq.der_id != 0x30u8 || seq.end != raw.len() { return .None }
+    let .Some(items) = der_children_bounded(raw, seq.val_start, seq.val_end, MAX_BER_ITEMS) else { return .None }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        if items[i].der_id != 0x06u8 || !valid_der_oid_bytes(der_val(raw, items[i])) { return .None }
+        out.push(clone_bytes(der_val(raw, items[i])))
+    }
+    .Some(move out)
+}
+
+priv fn cert_eku_oids(der: [u8]) -> Option<Vec<Vec<u8>>> {
+    let oid_eku: [u8; 3] = [0x55u8, 0x1Du8, 0x25u8]
+    let .Some(val) = cert_find_der_ext(der, oid_eku) else { return .None }
+    parse_eku_der_oids(val.view_of())
+}
+
+priv fn encode_eku_oids(oids: [Vec<u8>]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    for i in 0u64..oids.len() {
+        let t = encode_der_tlv(0x06u8, oids[i].view_of())
+        inner.push_bytes(t.view_of())
+    }
+    encode_der_tlv(0x30u8, inner.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Relocatable single-buffer `DecodeArena` (for Win64 `CERT_INFO`/`CRL_INFO`/`CTL_INFO`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ArenaReloc {
+    field_off: u64
+    target_off: u64
+}
+
+priv struct DecodeArena {
+    buf: Vec<u8>
+    relocs: Vec<ArenaReloc>
+}
+
+priv fn DecodeArena.new() -> DecodeArena {
+    DecodeArena { buf: [], relocs: [] }
+}
+
+priv fn DecodeArena.alloc_aligned(mut a: DecodeArena, size: u64, align: u64) -> u64 {
+    let rem = a.buf.len() % align
+    if rem != 0u64 {
+        let pad = align - rem
+        for _ in 0u64..pad { a.buf.push(0u8) }
+    }
+    let off = a.buf.len()
+    for _ in 0u64..size { a.buf.push(0u8) }
+    off
+}
+
+priv fn DecodeArena.write_u32(mut a: DecodeArena, off: u64, v: u32) {
+    a.buf[off] = (v & 0xFFu32).to_u8()
+    a.buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    a.buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    a.buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn DecodeArena.write_u64(mut a: DecodeArena, off: u64, v: u64) {
+    a.write_u32(off, low_u32(v))
+    a.write_u32(off + 4u64, low_u32(v >> 32u64))
+}
+
+priv fn DecodeArena.write_ptr(mut a: DecodeArena, field_off: u64, target_off: u64) {
+    a.relocs.push(ArenaReloc { field_off, target_off })
+}
+
+priv fn DecodeArena.push_bytes(mut a: DecodeArena, data: [u8]) -> Option<u64> {
+    if data.is_empty() { return .None }
+    let off = a.alloc_aligned(data.len(), 1u64)
+    for i in 0u64..data.len() {
+        a.buf[off + i] = data[i]
+    }
+    .Some(off)
+}
+
+priv fn DecodeArena.push_cstr(mut a: DecodeArena, s: str) -> u64 {
+    let off = a.alloc_aligned(s.len() + 1u64, 1u64)
+    for i in 0u64..s.len() {
+        a.buf[off + i] = s.byte(i)
+    }
+    a.buf[off + s.len()] = 0u8
+    off
+}
+
+priv fn DecodeArena.write_blob(mut a: DecodeArena, off: u64, data: [u8]) {
+    a.write_u32(off, data.len().to_u32())
+    if a.push_bytes(data) is .Some(p) {
+        a.write_ptr(off + 8u64, p)
+    }
+}
+
+priv fn DecodeArena.write_bit_blob(mut a: DecodeArena, off: u64, data: [u8], unused: u32) {
+    a.write_u32(off, data.len().to_u32())
+    if a.push_bytes(data) is .Some(p) {
+        a.write_ptr(off + 8u64, p)
+    }
+    a.write_u32(off + 16u64, unused)
+}
+
+priv fn DecodeArena.write_alg_id(mut a: DecodeArena, off: u64, src: [u8], elem: DerSpan) -> bool {
+    if elem.der_id != 0x30u8 { return false }
+    let .Some(kids) = der_children_bounded(src, elem.val_start, elem.val_end, MAX_BER_ITEMS) else { return false }
+    if kids.is_empty() || kids[0].der_id != 0x06u8 { return false }
+    let oid_s = decode_oid_str(der_val(src, kids[0])) ?? ""
+    let coff = a.push_cstr(oid_s)
+    a.write_ptr(off, coff)
+    if kids.len() >= 2u64 {
+        a.write_blob(off + 8u64, der_raw(src, kids[1]))
+    }
+    true
+}
+
+priv fn DecodeArena.write_extensions(mut a: DecodeArena, off: u64, src: [u8], exts: [DerSpan]) -> bool {
+    a.write_u32(off, exts.len().to_u32())
+    if exts.is_empty() { return true }
+    let arr = a.alloc_aligned(exts.len() * CERT_EXTENSION_SIZE, 8u64)
+    a.write_ptr(off + 8u64, arr)
+    for i in 0u64..exts.len() {
+        let e = exts[i]
+        if e.der_id != 0x30u8 { return false }
+        let .Some(parts) = der_children_bounded(src, e.val_start, e.val_end, 4u64) else { return false }
+        if parts.len() < 2u64 || parts[0].der_id != 0x06u8 { return false }
+        let eo = arr + i * CERT_EXTENSION_SIZE
+        let oid_s = decode_oid_str(der_val(src, parts[0])) ?? ""
+        let coff = a.push_cstr(oid_s)
+        a.write_ptr(eo, coff)
+        let crit = 0u32
+        let val_idx = 1u64
+        if parts.len() == 3u64 && parts[1].der_id == 0x01u8 {
+            let cv = der_val(src, parts[1])
+            if !cv.is_empty() && cv[0] != 0u8 { crit = 1u32 }
+            val_idx = 2u64
+        }
+        if val_idx >= parts.len() || parts[val_idx].der_id != 0x04u8 { return false }
+        a.write_u32(eo + 8u64, crit)
+        a.write_blob(eo + 16u64, der_val(src, parts[val_idx]))
+    }
+    true
+}
+
+priv fn DecodeArena.write_attributes(mut a: DecodeArena, off: u64, src: [u8], attrs: [DerSpan]) -> bool {
+    a.write_u32(off, attrs.len().to_u32())
+    if attrs.is_empty() { return true }
+    let arr = a.alloc_aligned(attrs.len() * 24u64, 8u64)
+    a.write_ptr(off + 8u64, arr)
+    for i in 0u64..attrs.len() {
+        let at = attrs[i]
+        if at.der_id != 0x30u8 { return false }
+        let .Some(parts) = der_children_bounded(src, at.val_start, at.val_end, 4u64) else { return false }
+        if parts.len() != 2u64 || parts[0].der_id != 0x06u8 || parts[1].der_id != 0x31u8 { return false }
+        let ao = arr + i * 24u64
+        let oid_s = decode_oid_str(der_val(src, parts[0])) ?? ""
+        let coff = a.push_cstr(oid_s)
+        a.write_ptr(ao, coff)
+        let .Some(vals) = der_children_bounded(src, parts[1].val_start, parts[1].val_end, MAX_BER_ITEMS) else { return false }
+        a.write_u32(ao + 8u64, vals.len().to_u32())
+        if !vals.is_empty() {
+            let varr = a.alloc_aligned(vals.len() * 16u64, 8u64)
+            a.write_ptr(ao + 16u64, varr)
+            for j in 0u64..vals.len() {
+                a.write_blob(varr + j * 16u64, der_raw(src, vals[j]))
+            }
+        }
+    }
+    true
+}
+
+priv fn DecodeArena.materialize(mut a: DecodeArena, mut state: Crypt32BState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc_zero(mut state, a.buf.len())
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..a.relocs.len() {
+        let r = a.relocs[i]
+        a.write_u64(r.field_off, va + r.target_off)
+    }
+    if !a.buf.is_empty() {
+        write_bytes_slice(va, a.buf.view_of())
+    }
+    va
+}
+
+priv fn decode_cert_info_into_guest(mut state: Crypt32BState, der: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = parse_cert_der(der) else { return 0u64 }
+    let a = DecodeArena.new()
+    let off = a.alloc_aligned(CERT_INFO_SIZE, 8u64)
+    a.write_u32(off, p.version)
+    let ser_le = reverse_bytes(der_val(der, p.serial))
+    a.write_blob(off + 8u64, ser_le.view_of())
+    if !a.write_alg_id(off + 24u64, der, p.sig_alg) { return 0u64 }
+    a.write_blob(off + 48u64, der_raw(der, p.issuer))
+    a.write_u64(off + 64u64, p.not_before)
+    a.write_u64(off + 72u64, p.not_after)
+    a.write_blob(off + 80u64, der_raw(der, p.subject))
+    if !a.write_alg_id(off + 96u64, der, p.spki_alg) { return 0u64 }
+    let kb = der_val(der, p.spki_key_bits)
+    let unused = kb[0].to_u32()
+    a.write_bit_blob(off + 120u64, kb[1u64..kb.len()], unused)
+    if p.has_exts {
+        let .Some(exts) = der_children_bounded(der, p.exts_seq.val_start, p.exts_seq.val_end, MAX_BER_ITEMS) else { return 0u64 }
+        if !a.write_extensions(off + 192u64, der, exts.view_of()) { return 0u64 }
+    }
+    a.materialize(mut state)
+}
+
+/// Decoded CRL summary alongside its materialized guest `CRL_INFO` VA.
+priv struct DecodedCrl {
+    info_va: u64
+    issuer: Vec<u8>
+    this_update: u64
+    scope: CrlScope
+}
+
+priv fn decode_crl_tbs_into_guest(mut state: Crypt32BState, tbs: [u8]) -> Option<DecodedCrl> needs { port_guest_mem.GuestMemSys } {
+    let .Some(root) = parse_der_one(tbs) else { return .None }
+    if root.der_id != 0x30u8 || root.end != tbs.len() { return .None }
+    let .Some(kids) = der_children_bounded(tbs, root.val_start, root.val_end, MAX_BER_ITEMS) else { return .None }
+    let a = DecodeArena.new()
+    let off = a.alloc_aligned(CRL_INFO_SIZE, 8u64)
+    let idx = 0u64
+    let ver = 0u32
+    if idx < kids.len() && kids[idx].der_id == 0x02u8 {
+        ver = decode_der_u32(der_val(tbs, kids[idx])) ?? 0u32
+        idx += 1u64
+    }
+    a.write_u32(off, ver)
+    if idx + 3u64 > kids.len() { return .None }
+    let sig_alg = kids[idx]
+    let issuer = kids[idx + 1u64]
+    let this_upd = kids[idx + 2u64]
+    if !a.write_alg_id(off + 8u64, tbs, sig_alg) || issuer.der_id != 0x30u8 { return .None }
+    let issuer_bytes = clone_bytes(der_raw(tbs, issuer))
+    a.write_blob(off + 32u64, issuer_bytes.view_of())
+    let this_ft = parse_asn1_time_filetime(this_upd.der_id, der_val(tbs, this_upd))
+    a.write_u64(off + 48u64, this_ft)
+    let pos = idx + 3u64
+    if pos < kids.len() && (kids[pos].der_id == 0x17u8 || kids[pos].der_id == 0x18u8) {
+        a.write_u64(off + 56u64, parse_asn1_time_filetime(kids[pos].der_id, der_val(tbs, kids[pos])))
+        pos += 1u64
+    }
+    if pos < kids.len() && kids[pos].der_id == 0x30u8 {
+        let .Some(rows) = der_children_bounded(tbs, kids[pos].val_start, kids[pos].val_end, MAX_CRL_ENTRIES) else { return .None }
+        a.write_u32(off + 64u64, rows.len().to_u32())
+        if !rows.is_empty() {
+            let earr = a.alloc_aligned(rows.len() * CRL_ENTRY_SIZE, 8u64)
+            a.write_ptr(off + 72u64, earr)
+            for i in 0u64..rows.len() {
+                let re = rows[i]
+                if re.der_id != 0x30u8 { return .None }
+                let .Some(rk) = der_children_bounded(tbs, re.val_start, re.val_end, 8u64) else { return .None }
+                if rk.len() < 2u64 || rk.len() > 3u64 || rk[0].der_id != 0x02u8
+                    || rk[0].val_start == rk[0].val_end
+                    || (rk[1].der_id != 0x17u8 && rk[1].der_id != 0x18u8)
+                {
+                    return .None
+                }
+                let eo = earr + i * CRL_ENTRY_SIZE
+                let ser_le = reverse_bytes(der_val(tbs, rk[0]))
+                a.write_blob(eo, ser_le.view_of())
+                a.write_u64(eo + 16u64, parse_asn1_time_filetime(rk[1].der_id, der_val(tbs, rk[1])))
+                if rk.len() == 3u64 {
+                    if rk[2].der_id != 0x30u8 { return .None }
+                    let .Some(el) = der_children_bounded(tbs, rk[2].val_start, rk[2].val_end, MAX_BER_ITEMS) else { return .None }
+                    if !a.write_extensions(eo + 24u64, tbs, el.view_of()) { return .None }
+                }
+            }
+        }
+        pos += 1u64
+    }
+    let scope = empty_crl_scope()
+    if pos < kids.len() && kids[pos].der_id == 0xA0u8 {
+        let .Some(ext_seq) = parse_der_at(tbs, kids[pos].val_start, kids[pos].val_end) else { return .None }
+        if ext_seq.end != kids[pos].val_end || ext_seq.der_id != 0x30u8 { return .None }
+        let .Some(el) = der_children_bounded(tbs, ext_seq.val_start, ext_seq.val_end, MAX_BER_ITEMS) else { return .None }
+        if !a.write_extensions(off + 80u64, tbs, el.view_of()) { return .None }
+        scope = snapshot_crl_scope_from_der(tbs, el.view_of())
+    }
+    let info_va = a.materialize(mut state)
+    if info_va == 0u64 { return .None }
+    .Some(DecodedCrl { info_va, issuer: move issuer_bytes, this_update: this_ft, scope: move scope })
+}
+
+priv fn snapshot_crl_scope_from_der(tbs: [u8], exts: [DerSpan]) -> CrlScope {
+    let scope = empty_crl_scope()
+    let oid_delta: [u8; 3] = [0x55u8, 0x1Du8, 27u8]
+    let oid_aki: [u8; 3] = [0x55u8, 0x1Du8, 35u8]
+    let oid_legacy: [u8; 3] = [0x55u8, 0x1Du8, 1u8]
+    let oid_idp: [u8; 3] = [0x55u8, 0x1Du8, 28u8]
+    for i in 0u64..exts.len() {
+        let .Some(parts) = der_children_bounded(tbs, exts[i].val_start, exts[i].val_end, 4u64) else { continue }
+        if parts.len() < 2u64 || parts[0].der_id != 0x06u8 { continue }
+        let val_idx = if parts.len() == 3u64 && parts[1].der_id == 0x01u8 { 2u64 } else { 1u64 }
+        if val_idx >= parts.len() || parts[val_idx].der_id != 0x04u8 { continue }
+        let oid = der_val(tbs, parts[0])
+        let val = der_val(tbs, parts[val_idx])
+        if slice_eq(oid, oid_delta) {
+            scope.delta = true
+        } else if slice_eq(oid, oid_aki) && scope.authority.is_none() {
+            scope.authority = .Some(clone_bytes(val))
+        } else if slice_eq(oid, oid_legacy) && scope.legacy_authority.is_none() {
+            scope.legacy_authority = .Some(clone_bytes(val))
+        } else if slice_eq(oid, oid_idp) && scope.distribution.is_none() {
+            scope.distribution = .Some(clone_bytes(val))
+        }
+    }
+    move scope
+}
+
+priv fn decode_ctl_info_into_guest(mut state: Crypt32BState, ctl_der: [u8]) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(root) = parse_der_one(ctl_der) else { return .None }
+    if root.der_id != 0x30u8 || root.end != ctl_der.len() { return .None }
+    let .Some(kids) = der_children_bounded(ctl_der, root.val_start, root.val_end, MAX_BER_ITEMS) else { return .None }
+    if kids.len() < 3u64 { return .None }
+    let a = DecodeArena.new()
+    let off = a.alloc_aligned(CTL_INFO_SIZE, 8u64)
+    let idx = 0u64
+    let ver = 0u32
+    if idx < kids.len() && kids[idx].der_id == 0x02u8 {
+        ver = decode_der_u32(der_val(ctl_der, kids[idx])) ?? 0u32
+        idx += 1u64
+    }
+    a.write_u32(off, ver)
+    if idx >= kids.len() || kids[idx].der_id != 0x30u8 { return .None }
+    let .Some(uoids) = der_children_bounded(ctl_der, kids[idx].val_start, kids[idx].val_end, MAX_BER_ITEMS) else { return .None }
+    a.write_u32(off + 8u64, uoids.len().to_u32())
+    if !uoids.is_empty() {
+        let arr = a.alloc_aligned(uoids.len() * 8u64, 8u64)
+        a.write_ptr(off + 16u64, arr)
+        for i in 0u64..uoids.len() {
+            if uoids[i].der_id != 0x06u8 { return .None }
+            let oid_s = decode_oid_str(der_val(ctl_der, uoids[i])) ?? ""
+            let coff = a.push_cstr(oid_s)
+            a.write_ptr(arr + i * 8u64, coff)
+        }
+    }
+    idx += 1u64
+    if idx < kids.len() && kids[idx].der_id == 0x04u8 {
+        a.write_blob(off + 24u64, der_val(ctl_der, kids[idx]))
+        idx += 1u64
+    }
+    if idx < kids.len() && kids[idx].der_id == 0x02u8 {
+        let seq_le = reverse_bytes(der_val(ctl_der, kids[idx]))
+        a.write_blob(off + 40u64, seq_le.view_of())
+        idx += 1u64
+    }
+    if idx >= kids.len() || (kids[idx].der_id != 0x17u8 && kids[idx].der_id != 0x18u8) { return .None }
+    let this_ft = parse_asn1_time_filetime(kids[idx].der_id, der_val(ctl_der, kids[idx]))
+    a.write_u64(off + 56u64, this_ft)
+    idx += 1u64
+    if idx < kids.len() && (kids[idx].der_id == 0x17u8 || kids[idx].der_id == 0x18u8) {
+        a.write_u64(off + 64u64, parse_asn1_time_filetime(kids[idx].der_id, der_val(ctl_der, kids[idx])))
+        idx += 1u64
+    }
+    if idx >= kids.len() || !a.write_alg_id(off + 72u64, ctl_der, kids[idx]) { return .None }
+    idx += 1u64
+    if idx < kids.len() && kids[idx].der_id == 0x30u8 {
+        let .Some(subjs) = der_children_bounded(ctl_der, kids[idx].val_start, kids[idx].val_end, MAX_BER_ITEMS) else { return .None }
+        a.write_u32(off + 96u64, subjs.len().to_u32())
+        if !subjs.is_empty() {
+            let earr = a.alloc_aligned(subjs.len() * CTL_ENTRY_SIZE, 8u64)
+            a.write_ptr(off + 104u64, earr)
+            for i in 0u64..subjs.len() {
+                if subjs[i].der_id != 0x30u8 { return .None }
+                let .Some(sk) = der_children_bounded(ctl_der, subjs[i].val_start, subjs[i].val_end, 4u64) else { return .None }
+                if sk.is_empty() || sk[0].der_id != 0x04u8 { return .None }
+                let eo = earr + i * CTL_ENTRY_SIZE
+                a.write_blob(eo, der_val(ctl_der, sk[0]))
+                if sk.len() >= 2u64 && sk[1].der_id == 0x31u8 {
+                    let .Some(al) = der_children_bounded(ctl_der, sk[1].val_start, sk[1].val_end, MAX_BER_ITEMS) else { return .None }
+                    if !a.write_attributes(eo + 16u64, ctl_der, al.view_of()) { return .None }
+                }
+            }
+        }
+        idx += 1u64
+    }
+    if idx < kids.len() && kids[idx].der_id == 0xA0u8 {
+        let .Some(ext_seq) = parse_der_at(ctl_der, kids[idx].val_start, kids[idx].val_end) else { return .None }
+        if ext_seq.end != kids[idx].val_end || ext_seq.der_id != 0x30u8 { return .None }
+        let .Some(el) = der_children_bounded(ctl_der, ext_seq.val_start, ext_seq.val_end, MAX_BER_ITEMS) else { return .None }
+        if !a.write_extensions(off + 112u64, ctl_der, el.view_of()) { return .None }
+    }
+    let info_va = a.materialize(mut state)
+    if info_va == 0u64 { return .None }
+    .Some((info_va, this_ft))
+}
+
+// ---------------------------------------------------------------------------
+// CMS SignedData signer-id extraction, CTL unwrap, and catalog format check
+// ---------------------------------------------------------------------------
+
+priv const OID_SIGNED_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x02u8]
+priv const OID_CTL: [u8; 9] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Au8, 0x01u8]
+priv const OID_CATALOG_LIST: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 12u8, 1u8, 1u8]
+
+priv struct CmsSignerId {
+    is_ski: bool
+    issuer_raw: Vec<u8>
+    serial_be: Vec<u8>
+}
+
+/// Extract inner CTL bytes from PKCS#7 `ContentInfo(SignedData(id-ctl))`.
+priv fn unwrap_pkcs7_ctl_content(der: [u8]) -> Option<Vec<u8>> {
+    let .Some(ci) = parse_der_one(der) else { return .None }
+    if ci.der_id != 0x30u8 || ci.end != der.len() { return .None }
+    let .Some(ci_kids) = der_children_bounded(der, ci.val_start, ci.val_end, MAX_BER_ITEMS) else { return .None }
+    if ci_kids.len() < 2u64 || ci_kids[0].der_id != 0x06u8 || !slice_eq(der_val(der, ci_kids[0]), OID_SIGNED_DATA) || ci_kids[1].der_id != 0xA0u8 {
+        return .None
+    }
+    let .Some(sd) = parse_der_at(der, ci_kids[1].val_start, ci_kids[1].val_end) else { return .None }
+    if sd.der_id != 0x30u8 { return .None }
+    let .Some(sd_kids) = der_children_bounded(der, sd.val_start, sd.val_end, MAX_BER_ITEMS) else { return .None }
+    if sd_kids.len() < 3u64 || sd_kids[2].der_id != 0x30u8 { return .None }
+    let .Some(eci_kids) = der_children_bounded(der, sd_kids[2].val_start, sd_kids[2].val_end, MAX_BER_ITEMS) else { return .None }
+    if eci_kids.len() < 2u64 || eci_kids[0].der_id != 0x06u8 || !slice_eq(der_val(der, eci_kids[0]), OID_CTL) || eci_kids[1].der_id != 0xA0u8 {
+        return .None
+    }
+    let .Some(inner) = parse_der_at(der, eci_kids[1].val_start, eci_kids[1].val_end) else { return .None }
+    if inner.der_id == 0x04u8 {
+        .Some(clone_bytes(der_val(der, inner)))
+    } else {
+        .Some(clone_bytes(der_raw(der, inner)))
+    }
+}
+
+/// Extract signer identifiers from CMS `ContentInfo(SignedData)` for `CTL_FIND_USAGE`.
+priv fn parse_cms_signers(der: [u8]) -> Option<Vec<CmsSignerId>> {
+    let .Some(ci) = parse_der_one(der) else { return .None }
+    if ci.der_id != 0x30u8 { return .None }
+    let .Some(ci_kids) = der_children_bounded(der, ci.val_start, ci.val_end, 4u64) else { return .None }
+    if ci_kids.len() < 2u64 || ci_kids[0].der_id != 0x06u8 || !slice_eq(der_val(der, ci_kids[0]), OID_SIGNED_DATA) || ci_kids[1].der_id != 0xA0u8 {
+        return .None
+    }
+    let .Some(sd) = parse_der_at(der, ci_kids[1].val_start, ci_kids[1].val_end) else { return .None }
+    if sd.der_id != 0x30u8 { return .None }
+    let .Some(sd_kids) = der_children_bounded(der, sd.val_start, sd.val_end, 8u64) else { return .None }
+    let signers_idx = sd_kids.len()
+    for i in 3u64..sd_kids.len() {
+        if sd_kids[i].der_id == 0x31u8 {
+            signers_idx = i
+            break
+        }
+    }
+    let out: Vec<CmsSignerId> = []
+    if signers_idx >= sd_kids.len() { return .Some(move out) }
+    let .Some(sis) = der_children_bounded(der, sd_kids[signers_idx].val_start, sd_kids[signers_idx].val_end, MAX_BER_ITEMS) else { return .None }
+    for i in 0u64..sis.len() {
+        if sis[i].der_id != 0x30u8 { return .None }
+        let .Some(sk) = der_children_bounded(der, sis[i].val_start, sis[i].val_end, 8u64) else { return .None }
+        if sk.len() < 2u64 { return .None }
+        let sid = sk[1]
+        if sid.der_id == 0x80u8 {
+            out.push(CmsSignerId { is_ski: true, issuer_raw: [], serial_be: [] })
+        } else if sid.der_id == 0x30u8 {
+            let .Some(ik) = der_children_bounded(der, sid.val_start, sid.val_end, 4u64) else { return .None }
+            if ik.len() != 2u64 || ik[0].der_id != 0x30u8 || ik[1].der_id != 0x02u8 { return .None }
+            out.push(CmsSignerId {
+                is_ski: false
+                issuer_raw: clone_bytes(der_raw(der, ik[0]))
+                serial_be: clone_bytes(der_val(der, ik[1]))
+            })
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+/// Validate a Windows security catalog (`SignedData` -> `id-ctl` -> `OID_CATALOG_LIST`).
+priv fn is_valid_catalog_der(bytes: [u8]) -> bool {
+    let .Some(ctl) = unwrap_pkcs7_ctl_content(bytes) else { return false }
+    let cv = ctl.view_of()
+    let .Some(root) = parse_der_one(cv) else { return false }
+    if root.der_id != 0x30u8 || root.end != cv.len() { return false }
+    let .Some(kids) = der_children_bounded(cv, root.val_start, root.val_end, 16u64) else { return false }
+    let idx = 0u64
+    if idx < kids.len() && kids[idx].der_id == 0x02u8 { idx += 1u64 }
+    if idx >= kids.len() || kids[idx].der_id != 0x30u8 { return false }
+    let .Some(usage) = der_children_bounded(cv, kids[idx].val_start, kids[idx].val_end, MAX_BER_ITEMS) else { return false }
+    let has_cat = false
+    for i in 0u64..usage.len() {
+        if usage[i].der_id != 0x06u8 || !valid_der_oid_bytes(der_val(cv, usage[i])) { return false }
+        if slice_eq(der_val(cv, usage[i]), OID_CATALOG_LIST) { has_cat = true }
+    }
+    if !has_cat { return false }
+    idx += 1u64
+    if idx < kids.len() && kids[idx].der_id == 0x04u8 { idx += 1u64 }
+    if idx < kids.len() && kids[idx].der_id == 0x02u8 {
+        if kids[idx].val_start == kids[idx].val_end { return false }
+        idx += 1u64
+    }
+    if idx >= kids.len() || (kids[idx].der_id != 0x17u8 && kids[idx].der_id != 0x18u8) { return false }
+    idx += 1u64
+    if idx < kids.len() && (kids[idx].der_id == 0x17u8 || kids[idx].der_id == 0x18u8) { idx += 1u64 }
+    if idx >= kids.len() || kids[idx].der_id != 0x30u8 { return false }
+    let .Some(alg) = der_children_bounded(cv, kids[idx].val_start, kids[idx].val_end, 4u64) else { return false }
+    if alg.is_empty() || alg[0].der_id != 0x06u8 || !valid_der_oid_bytes(der_val(cv, alg[0])) { return false }
+    idx += 1u64
+    if idx < kids.len() && kids[idx].der_id == 0x30u8 { idx += 1u64 }
+    if idx < kids.len() && kids[idx].der_id == 0xA0u8 {
+        let .Some(es) = parse_der_at(cv, kids[idx].val_start, kids[idx].val_end) else { return false }
+        if es.der_id != 0x30u8 || es.end != kids[idx].val_end { return false }
+        idx += 1u64
+    }
+    idx == kids.len()
+}
+
+/// Encode an RFC 5652 no-signer PKCS#7 `SignedData` bundle of certificates and CRLs.
+priv fn encode_pkcs7_bundle(mut certs: Vec<Vec<u8>>, mut crls: Vec<Vec<u8>>) -> (bool, u32, Vec<u8>) {
+    let signed_data_tlv: [u8; 11] = [6u8, 9u8, 42u8, 134u8, 72u8, 134u8, 247u8, 13u8, 1u8, 7u8, 2u8]
+    let prefix: [u8; 18] = [
+        2u8, 1u8, 1u8,
+        0x31u8, 0u8,
+        0x30u8, 11u8, 6u8, 9u8, 42u8, 134u8, 72u8, 134u8, 247u8, 13u8, 1u8, 7u8, 1u8,
+    ]
+    let signers: [u8; 2] = [0x31u8, 0u8]
+    let (ok_c, err_c, cert_hdr, cert_len) = prepare_der_set(0xA0u8, mut certs)
+    if !ok_c { return (false, err_c, []) }
+    let (ok_r, err_r, crl_hdr, crl_len) = prepare_der_set(0xA1u8, mut crls)
+    if !ok_r { return (false, err_r, []) }
+    let body_len = 18u64 + cert_len + crl_len + 2u64
+    let body_hdr = encode_der_header(0x30u8, body_len)
+    let wrap_hdr = encode_der_header(0xA0u8, body_hdr.len() + body_len)
+    let content_len = 11u64 + wrap_hdr.len() + body_hdr.len() + body_len
+    let outer_hdr = encode_der_header(0x30u8, content_len)
+    if content_len + outer_hdr.len() > std.u32.MAX.to_u64() {
+        return (false, CRYPT_E_ASN1_LARGE, [])
+    }
+    let out = std.bytes.Bytes.with_capacity(outer_hdr.len() + content_len)
+    out.push_bytes(outer_hdr.view_of())
+    out.push_bytes(signed_data_tlv)
+    out.push_bytes(wrap_hdr.view_of())
+    out.push_bytes(body_hdr.view_of())
+    out.push_bytes(prefix)
+    out.push_bytes(cert_hdr.view_of())
+    for i in 0u64..certs.len() { out.push_bytes(certs[i].view_of()) }
+    out.push_bytes(crl_hdr.view_of())
+    for i in 0u64..crls.len() { out.push_bytes(crls[i].view_of()) }
+    out.push_bytes(signers)
+    (true, 0u32, std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn prepare_der_set(id: u8, mut items: Vec<Vec<u8>>) -> (bool, u32, Vec<u8>, u64) {
+    if items.is_empty() { return (true, 0u32, [], 0u64) }
+    if items.len() > MAX_BER_ITEMS { return (false, CRYPT_E_ASN1_LARGE, [], 0u64) }
+    let total_inner = 0u64
+    for i in 0u64..items.len() {
+        let d = items[i].view_of()
+        let .Some(s) = parse_der_one(d) else { return (false, ERROR_INVALID_DATA, [], 0u64) }
+        if s.end != d.len() || s.der_id != 0x30u8 { return (false, ERROR_INVALID_DATA, [], 0u64) }
+        let .Some(next) = checked_add64(total_inner, d.len()) else { return (false, CRYPT_E_ASN1_LARGE, [], 0u64) }
+        total_inner = next
+    }
+    // Sort lexicographically for DER SET OF (insertion sort; bounded <= 4096).
+    for i in 1u64..items.len() {
+        let j = i
+        while j > 0u64 && slice_cmp(items[j - 1u64].view_of(), items[j].view_of()) > 0i32 {
+            let a = (try items.replace(j - 1u64, [])).unwrap_or([])
+            let b = (try items.replace(j, move a)).unwrap_or([])
+            let _ = (try items.replace(j - 1u64, move b)).is_ok()
+            j -= 1u64
+        }
+    }
+    let hdr = encode_der_header(id, total_inner)
+    let total = hdr.len() + total_inner
+    (true, 0u32, move hdr, total)
+}
+
+/// Encode `RSA_CSP_PUBLICKEYBLOB` (`PUBLICKEYSTRUC` 8B + `RSAPUBKEY` 12B + LE modulus).
+priv fn encode_rsa_csp_pubkey_der(blob: [u8]) -> Option<Vec<u8>> {
+    if blob.len() < 20u64 { return .None }
+    if blob[0] != 6u8 || blob[8] != 0x52u8 || blob[9] != 0x53u8 || blob[10] != 0x41u8 || blob[11] != 0x31u8 {
+        return .None
+    }
+    let bitlen = load_u32_le(blob, 12u64).to_u64()
+    if bitlen == 0u64 || (bitlen % 8u64) != 0u64 { return .None }
+    let nbytes = bitlen / 8u64
+    if 20u64 + nbytes != blob.len() { return .None }
+    let pubexp = load_u32_le(blob, 16u64)
+    let exp_be: [u8; 4] = [
+        ((pubexp >> 24u32) & 0xFFu32).to_u8(),
+        ((pubexp >> 16u32) & 0xFFu32).to_u8(),
+        ((pubexp >> 8u32) & 0xFFu32).to_u8(),
+        (pubexp & 0xFFu32).to_u8(),
+    ]
+    let mod_be = reverse_bytes(blob[20u64..20u64 + nbytes])
+    let n_tlv = encode_der_uint_be(mod_be.view_of())
+    let e_tlv = encode_der_uint_be(exp_be)
+    let inner = std.bytes.Bytes.with_capacity(n_tlv.len() + e_tlv.len())
+    inner.push_bytes(n_tlv.view_of())
+    inner.push_bytes(e_tlv.view_of())
+    .Some(encode_der_tlv(0x30u8, inner.view_of()))
+}
+
+/// Encode `BCRYPT_RSAKEY_BLOB` (`"RSA1"`, 24B header + BE exponent + BE modulus).
+priv fn encode_cng_rsa_pubkey_der(blob: [u8]) -> Option<Vec<u8>> {
+    if blob.len() < 24u64 { return .None }
+    if blob[0] != 0x52u8 || blob[1] != 0x53u8 || blob[2] != 0x41u8 || blob[3] != 0x31u8 { return .None }
+    let cb_exp = load_u32_le(blob, 8u64).to_u64()
+    let cb_mod = load_u32_le(blob, 12u64).to_u64()
+    if 24u64 + cb_exp + cb_mod != blob.len() || cb_exp == 0u64 || cb_mod == 0u64 { return .None }
+    let n_tlv = encode_der_uint_be(blob[24u64 + cb_exp..24u64 + cb_exp + cb_mod])
+    let e_tlv = encode_der_uint_be(blob[24u64..24u64 + cb_exp])
+    let inner = std.bytes.Bytes.with_capacity(n_tlv.len() + e_tlv.len())
+    inner.push_bytes(n_tlv.view_of())
+    inner.push_bytes(e_tlv.view_of())
+    .Some(encode_der_tlv(0x30u8, inner.view_of()))
+}
+
+/// Encode `SubjectPublicKeyInfo` DER from an OID string, raw parameter DER, and bit bytes.
+priv fn encode_spki_der(oid_text: str, params: [u8], key_bits: [u8]) -> Option<Vec<u8>> {
+    let .Some(oid_val) = encode_oid_str(oid_text) else { return .None }
+    let oid_tlv = encode_der_tlv(0x06u8, oid_val.view_of())
+    let alg_inner = std.bytes.Bytes.with_capacity(oid_tlv.len() + params.len())
+    alg_inner.push_bytes(oid_tlv.view_of())
+    alg_inner.push_bytes(params)
+    let alg_seq = encode_der_tlv(0x30u8, alg_inner.view_of())
+    let bit_val = std.bytes.Bytes.with_capacity(1u64 + key_bits.len())
+    bit_val.push_byte(0u8)
+    bit_val.push_bytes(key_bits)
+    let bit_tlv = encode_der_tlv(0x03u8, bit_val.view_of())
+    let seq_inner = std.bytes.Bytes.with_capacity(alg_seq.len() + bit_tlv.len())
+    seq_inner.push_bytes(alg_seq.view_of())
+    seq_inner.push_bytes(bit_tlv.view_of())
+    .Some(encode_der_tlv(0x30u8, seq_inner.view_of()))
+}

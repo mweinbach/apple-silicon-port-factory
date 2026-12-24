@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/{retail50,runtime,signing,sip,store}.rs
+// and store/{control,ctl,keys,links,lists,named,serialize}.rs (LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// and the Wine project authors.
+
+/// Host bridge service `Crypt32BHost` (default fail-closed `.Unavailable`) and
+/// plain value result wrappers decoupling `win32_crypt32_b` from `win32_bcrypt`,
+/// `win32_crypt32`, `win32_crypt_extra`, `ncrypt`, `kernel32`, `imagehlp`,
+/// sibling `crypt32` slices, and guest callback execution.
+namespace win32_crypt32_b
+
+/// Hash algorithm selectors passed to `Crypt32BHost.hash_bytes` (matching Win32 `CALG_*`).
+pub const HASH_ALG_MD5: u32 = 0x0000_8003u32
+pub const HASH_ALG_SHA1: u32 = 0x0000_8004u32
+pub const HASH_ALG_SHA256: u32 = 0x0000_800Cu32
+pub const HASH_ALG_SHA384: u32 = 0x0000_800Du32
+pub const HASH_ALG_SHA512: u32 = 0x0000_800Eu32
+
+/// Status-only result returned by `Crypt32BHost` operations.
+@derive(Copy, Default, Eq, Show)
+pub struct HostStatus {
+    pub ok: bool = false
+    pub err: u32 = 50u32
+}
+
+pub fn HostStatus.success() -> HostStatus {
+    HostStatus { ok: true, err: 0u32 }
+}
+
+pub fn HostStatus.fail(err: u32) -> HostStatus {
+    HostStatus { ok: false, err }
+}
+
+/// Handle/integer result returned by `Crypt32BHost` operations.
+@derive(Copy, Default, Eq, Show)
+pub struct HostU64 {
+    pub ok: bool = false
+    pub err: u32 = 50u32
+    pub val: u64 = 0u64
+}
+
+pub fn HostU64.success(val: u64) -> HostU64 {
+    HostU64 { ok: true, err: 0u32, val }
+}
+
+pub fn HostU64.fail(err: u32) -> HostU64 {
+    HostU64 { ok: false, err, val: 0u64 }
+}
+
+/// Byte-buffer result returned by `Crypt32BHost` operations.
+@derive(Eq, Show)
+pub struct HostBytes {
+    pub ok: bool
+    pub err: u32
+    pub data: Vec<u8>
+}
+
+pub fn HostBytes.success(move data: Vec<u8>) -> HostBytes {
+    HostBytes { ok: true, err: 0u32, data: move data }
+}
+
+pub fn HostBytes.fail(err: u32) -> HostBytes {
+    HostBytes { ok: false, err, data: [] }
+}
+
+/// String-list result returned by `Crypt32BHost.capi_system_store_names`.
+@derive(Eq, Show)
+pub struct HostStrings {
+    pub ok: bool
+    pub err: u32
+    pub items: Vec<str>
+}
+
+pub fn HostStrings.success(move items: Vec<str>) -> HostStrings {
+    HostStrings { ok: true, err: 0u32, items: move items }
+}
+
+pub fn HostStrings.fail(err: u32) -> HostStrings {
+    HostStrings { ok: false, err, items: [] }
+}
+
+/// Metadata for an open Win32 disk file handle queried by `sip` / `store`.
+@derive(Eq, Show)
+pub struct HostFileInfo {
+    pub ok: bool
+    pub err: u32
+    pub is_disk: bool
+    pub is_file: bool
+    pub is_overlapped: bool
+    pub delete_on_close: bool
+    pub access: u32
+    pub attributes: u32
+    pub len: u64
+    pub win_path: str
+}
+
+pub fn HostFileInfo.fail(err: u32) -> HostFileInfo {
+    HostFileInfo {
+        ok: false
+        err
+        is_disk: false
+        is_file: false
+        is_overlapped: false
+        delete_on_close: false
+        access: 0u32
+        attributes: 0u32
+        len: 0u64
+        win_path: ""
+    }
+}
+
+/// Signer verification result returned by `Crypt32BHost.crypt_msg_get_and_verify_signer`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSignerResult {
+    pub ok: bool = false
+    pub err: u32 = 50u32
+    pub signer_cert_va: u64 = 0u64
+    pub signer_index: u32 = 0u32
+}
+
+/// Metadata returned by `Crypt32BHost.ncrypt_key_name`.
+@derive(Eq, Show)
+pub struct HostKeyName {
+    pub ok: bool
+    pub has_name: bool
+    pub name: str
+    pub machine: bool
+}
+
+/// Result returned by `Crypt32BHost.sip_load` (`SIP_DISPATCH_INFO`, 56 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct HostSipDispatch {
+    pub ok: bool = false
+    pub err: u32 = 50u32
+    pub h_sip: u64 = 0u64
+    pub pf_get: u64 = 0u64
+    pub pf_put: u64 = 0u64
+    pub pf_create: u64 = 0u64
+    pub pf_verify: u64 = 0u64
+    pub pf_remove: u64 = 0u64
+}
+
+/// Optional host service decoupling `win32_crypt32_b` from external packages
+/// and runtime services. Defaults to `Crypt32BHost.Unavailable` (fail-closed).
+pub service Crypt32BHost default Crypt32BHost.Unavailable {
+    // Guest memory probing, callback dispatch, heap query, thread ID, and clock.
+    fn is_readable(addr: u64, len: u64) -> bool
+    fn is_writable(addr: u64, len: u64) -> bool
+    fn is_valid_callback(va: u64) -> bool
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64>
+    fn heap_alloc_size(addr: u64) -> Option<u64>
+    fn current_tid() -> u32
+    fn now_filetime() -> u64
+
+    // Cryptographic primitives (wire to `win32_bcrypt` / `win32_crypt32` in host).
+    fn hash_bytes(alg: u32, data: [u8]) -> Option<Vec<u8>>
+    fn random_bytes(len: u32) -> Option<Vec<u8>>
+    fn verify_cert_signature(subject_der: [u8], issuer_der: [u8]) -> Option<bool>
+
+    // CAPI (`advapi32` / `cryptsp`) provider operations.
+    fn capi_acquire_context(
+        has_container: bool,
+        container: str,
+        has_prov_name: bool,
+        prov_name: str,
+        prov_type: u32,
+        flags: u32,
+    ) -> HostU64
+    fn capi_context_add_ref(hprov: u64) -> HostStatus
+    fn capi_release_context(hprov: u64) -> HostStatus
+    fn capi_gen_key(hprov: u64, algid: u32, flags: u32) -> HostU64
+    fn capi_get_user_key(hprov: u64, key_spec: u32) -> HostU64
+    fn capi_export_public_key(hkey: u64) -> HostBytes
+    fn capi_destroy_key(hkey: u64) -> HostStatus
+    fn capi_get_prov_param(hprov: u64, param: u32) -> HostBytes
+    fn capi_set_prov_param(hprov: u64, param: u32, data_va: u64, flags: u32) -> HostStatus
+    fn capi_sign_hash(hprov: u64, algid: u32, key_spec: u32, data: [u8]) -> HostBytes
+    fn capi_system_store_names(machine: bool) -> HostStrings
+
+    // CNG (`ncrypt.dll`) key-storage operations.
+    fn ncrypt_is_key_handle(handle: u64) -> bool
+    fn ncrypt_retain_key(handle: u64) -> bool
+    fn ncrypt_free_object(handle: u64) -> HostStatus
+    fn ncrypt_open_storage_provider(has_name: bool, name: str) -> HostU64
+    fn ncrypt_open_key(hprov: u64, name: str, flags: u32) -> HostU64
+    fn ncrypt_export_public_blob(hkey: u64) -> HostBytes
+    fn ncrypt_key_name(hkey: u64) -> HostKeyName
+    fn ncrypt_sign_hash(hkey: u64, hash_alg_name: str, digest: [u8], pkcs1: bool) -> HostBytes
+
+    // MSASN1 (`msasn1.dll`) encoder/decoder lifetimes.
+    fn msasn1_create_encoder(module_va: u64) -> HostU64
+    fn msasn1_close_encoder(enc_va: u64)
+    fn msasn1_create_decoder(module_va: u64) -> HostU64
+    fn msasn1_close_decoder(dec_va: u64)
+
+    // Disk file I/O (`kernel32` VFS) and SIP loading (`0x15` `CryptSIPLoad`).
+    fn file_open_read(win_path: str) -> HostU64
+    fn file_close(handle: u64)
+    fn file_info(handle: u64) -> HostFileInfo
+    fn file_read_at(handle: u64, offset: u64, len: u64) -> HostBytes
+    fn file_resolve_absolute(win_path: str) -> Option<str>
+    fn sip_load(guid_lo: u64, guid_hi: u64, flags: u32, cb_size: u32) -> HostSipDispatch
+
+    // Sibling `crypt32` (`win32_crypt32` / `0x13` / `0x15`) interop.
+    fn crypt_encode_object(encoding: u32, struct_type_va: u64, info_va: u64) -> HostBytes
+    fn crypt_msg_open_decode(encoding: u32, data: [u8]) -> HostU64
+    fn crypt_msg_has(hmsg: u64) -> bool
+    fn crypt_msg_close(hmsg: u64)
+    fn crypt_msg_get_and_verify_signer(
+        hmsg: u64,
+        signer_count: u32,
+        signer_stores_va: u64,
+        flags: u32,
+    ) -> HostSignerResult
+    fn ext_cert_free(ctx_va: u64)
+    fn ext_cert_create(encoding: u32, der: [u8]) -> HostU64
+    fn ext_cert_get_prop(ctx_va: u64, prop_id: u32) -> HostBytes
+    fn ext_cert_set_prop(ctx_va: u64, prop_id: u32, is_delete: bool, data: [u8]) -> HostStatus
+    fn ext_cert_add_to_store(store: u64, ctx_va: u64, disposition: u32) -> HostU64
+    fn ext_cert_is_read_only(ctx_va: u64) -> bool
+    fn ext_store_duplicate(store: u64) -> bool
+    fn ext_store_close(store: u64)
+}
+
+/// Default fail-closed `Crypt32BHost` layer. Never fabricates crypto, keys,
+/// signatures, handles, or file reads.
+pub layer Crypt32BHost.Unavailable: Crypt32BHost {
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> { .None }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn current_tid() -> u32 { 0u32 }
+    fn now_filetime() -> u64 { 0u64 }
+
+    fn hash_bytes(_alg: u32, _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn random_bytes(_len: u32) -> Option<Vec<u8>> { .None }
+    fn verify_cert_signature(_subject_der: [u8], _issuer_der: [u8]) -> Option<bool> { .None }
+
+    fn capi_acquire_context(
+        _has_container: bool,
+        _container: str,
+        _has_prov_name: bool,
+        _prov_name: str,
+        _prov_type: u32,
+        _flags: u32,
+    ) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_context_add_ref(_hprov: u64) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_release_context(_hprov: u64) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_gen_key(_hprov: u64, _algid: u32, _flags: u32) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_get_user_key(_hprov: u64, _key_spec: u32) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_export_public_key(_hkey: u64) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_destroy_key(_hkey: u64) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_get_prov_param(_hprov: u64, _param: u32) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_set_prov_param(_hprov: u64, _param: u32, _data_va: u64, _flags: u32) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_sign_hash(_hprov: u64, _algid: u32, _key_spec: u32, _data: [u8]) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn capi_system_store_names(_machine: bool) -> HostStrings {
+        HostStrings.success([])
+    }
+
+    fn ncrypt_is_key_handle(_handle: u64) -> bool { false }
+    fn ncrypt_retain_key(_handle: u64) -> bool { false }
+    fn ncrypt_free_object(_handle: u64) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn ncrypt_open_storage_provider(_has_name: bool, _name: str) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn ncrypt_open_key(_hprov: u64, _name: str, _flags: u32) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn ncrypt_export_public_blob(_hkey: u64) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn ncrypt_key_name(_hkey: u64) -> HostKeyName {
+        HostKeyName { ok: false, has_name: false, name: "", machine: false }
+    }
+    fn ncrypt_sign_hash(_hkey: u64, _hash_alg_name: str, _digest: [u8], _pkcs1: bool) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+
+    fn msasn1_create_encoder(_module_va: u64) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn msasn1_close_encoder(_enc_va: u64) {}
+    fn msasn1_create_decoder(_module_va: u64) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn msasn1_close_decoder(_dec_va: u64) {}
+
+    fn file_open_read(_win_path: str) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn file_close(_handle: u64) {}
+    fn file_info(_handle: u64) -> HostFileInfo {
+        HostFileInfo.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_read_at(_handle: u64, _offset: u64, _len: u64) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_resolve_absolute(win_path: str) -> Option<str> { .Some(win_path.clone()) }
+    fn sip_load(_guid_lo: u64, _guid_hi: u64, _flags: u32, _cb_size: u32) -> HostSipDispatch {
+        HostSipDispatch {
+            ok: false
+            err: TRUST_E_SUBJECT_FORM_UNKNOWN
+            h_sip: 0u64
+            pf_get: 0u64
+            pf_put: 0u64
+            pf_create: 0u64
+            pf_verify: 0u64
+            pf_remove: 0u64
+        }
+    }
+
+    fn crypt_encode_object(_encoding: u32, _struct_type_va: u64, _info_va: u64) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn crypt_msg_open_decode(_encoding: u32, _data: [u8]) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn crypt_msg_has(_hmsg: u64) -> bool { false }
+    fn crypt_msg_close(_hmsg: u64) {}
+    fn crypt_msg_get_and_verify_signer(
+        _hmsg: u64,
+        _signer_count: u32,
+        _signer_stores_va: u64,
+        _flags: u32,
+    ) -> HostSignerResult {
+        HostSignerResult {
+            ok: false
+            err: CRYPT_E_NO_VERIFY_USAGE_CHECK
+            signer_cert_va: 0u64
+            signer_index: 0u32
+        }
+    }
+    fn ext_cert_free(_ctx_va: u64) {}
+    fn ext_cert_create(_encoding: u32, _der: [u8]) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn ext_cert_get_prop(_ctx_va: u64, _prop_id: u32) -> HostBytes {
+        HostBytes.fail(CRYPT_E_NOT_FOUND)
+    }
+    fn ext_cert_set_prop(_ctx_va: u64, _prop_id: u32, _is_delete: bool, _data: [u8]) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn ext_cert_add_to_store(_store: u64, _ctx_va: u64, _disposition: u32) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn ext_cert_is_read_only(_ctx_va: u64) -> bool { false }
+    fn ext_store_duplicate(_store: u64) -> bool { false }
+    fn ext_store_close(_store: u64) {}
+}

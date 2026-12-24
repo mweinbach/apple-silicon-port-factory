@@ -1,0 +1,1168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/{sip,runtime,retail50}.rs and
+// sip/message.rs. Adapted from Wine 12.0-rc2 dlls/crypt32/{sip,main}.c,
+// dlls/wintrust/crypt.c, and include/{mssip,wintrust,i_cryptasn1tls}.h
+// (LGPL-2.1-or-later). Copyright 2000-2002 Stuart Caie, 2002 Mike McCormack
+// for CodeWeavers, 2002 Patrik Stridvall, 2003 Greg Turner, 2005-2008 Juan Lang,
+// 2006 James Hawkins, 2006-2007 Paul Vriens, 2008 Hans Leidekker for CodeWeavers,
+// and the Wine project authors.
+
+/// Subject Interface Package (SIP) subject identification & signed-message
+/// extraction (`sip.rs`, `sip/message.rs`), async parameter bags & MSASN1
+/// module lifetimes (`runtime.rs`), and `retail50` (`CryptLoadSip`,
+/// `I_CryptGetDefaultCryptProvForEncrypt`, and `I_Crypt*Lru*` cache family).
+namespace win32_crypt32_b
+
+// ---------------------------------------------------------------------------
+// SIP subject recognition & signed-message extraction (`sip.rs`, `sip/message.rs`)
+// ---------------------------------------------------------------------------
+
+priv const SIP_PKCS7_ENC: u32 = 0x0001_0001u32
+priv const SIP_GUID_TAIL_HI: u64 = 0xEE95_C24F_C000_478Cu64
+
+priv fn subject_guid_lo(kind: u32) -> u64 {
+    // 1=Image, 2=Cabinet, 3=Catalog, 4=FlatMember
+    let d1 = if kind == 1u32 { 0xC689_AAB8u64 }
+        else if kind == 2u32 { 0xC689_AABAu64 }
+        else if kind == 3u32 { 0xDE35_1A43u64 }
+        else { 0xDE35_1A42u64 }
+    let d2 = if kind == 1u32 || kind == 2u32 { 0x8E78u64 } else { 0x8E59u64 }
+    d1 | (d2 << 32u64) | (0x11D0u64 << 48u64)
+}
+
+priv fn subject_kind_from_guid(lo: u64, hi: u64) -> Option<u32> {
+    if hi != SIP_GUID_TAIL_HI { return .None }
+    if lo == subject_guid_lo(1u32) { return .Some(1u32) }
+    if lo == subject_guid_lo(2u32) { return .Some(2u32) }
+    if lo == subject_guid_lo(3u32) { return .Some(3u32) }
+    .None
+}
+
+priv fn is_dos_device_stem(stem: str) -> bool {
+    let u = ascii_upper_str(stem)
+    if u == "CON" || u == "PRN" || u == "AUX" || u == "NUL" { return true }
+    if u.len() == 4u64 && (u.starts_with("COM") || u.starts_with("LPT")) {
+        let d = u.byte(3u64)
+        return d >= 49u8 && d <= 57u8
+    }
+    false
+}
+
+priv fn path_has_dos_device(full: str) -> bool {
+    let parts = full.split("\\")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        // Strip trailing spaces and optional `.ext`.
+        let end = p.len()
+        while end > 0u64 && (p.byte(end - 1u64) == 32u8 || p.byte(end - 1u64) == 46u8) {
+            end -= 1u64
+        }
+        let dot = end
+        for j in 0u64..end {
+            if p.byte(j) == 46u8 { dot = j; break }
+        }
+        let stem_end = dot
+        while stem_end > 0u64 && p.byte(stem_end - 1u64) == 32u8 {
+            stem_end -= 1u64
+        }
+        if stem_end > 0u64 && is_dos_device_stem(p[0u64..stem_end].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_c_drive_prefix(s: str) -> bool {
+    s.len() >= 3u64
+        && (s.byte(0u64) == 67u8 || s.byte(0u64) == 99u8)
+        && s.byte(1u64) == 58u8
+        && s.byte(2u64) == 92u8
+}
+
+priv fn validate_catalog_guest_path(raw: str) -> (bool, u32, str) needs { Crypt32BHost } {
+    if win32_rt_base.utf16_code_unit_len(raw) >= MAX_STR_UNITS {
+        return (false, ERROR_INVALID_NAME, "")
+    }
+    let name = raw.replace("/", "\\")
+    if name.is_empty() || name.starts_with("\\") || name.starts_with("~") {
+        return (false, ERROR_INVALID_NAME, "")
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 37u8 || b == 42u8 || b == 63u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 {
+            return (false, ERROR_INVALID_NAME, "")
+        }
+    }
+    let rest = if is_c_drive_prefix(name) { name[3u64..name.len()].clone() } else { name.clone() }
+    if rest.is_empty() || rest.contains(":") { return (false, ERROR_INVALID_NAME, "") }
+    let segs = rest.split("\\")
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        let e = seg.len()
+        while e > 0u64 && seg.byte(e - 1u64) == 32u8 { e -= 1u64 }
+        if e == 2u64 && seg.byte(0u64) == 46u8 && seg.byte(1u64) == 46u8 {
+            return (false, ERROR_INVALID_NAME, "")
+        }
+    }
+    let .Some(full) = Crypt32BHost.file_resolve_absolute(name) else {
+        return (false, ERROR_INVALID_NAME, "")
+    }
+    if !is_c_drive_prefix(full) { return (false, ERROR_INVALID_NAME, "") }
+    let tail = full[3u64..full.len()].clone()
+    if tail.contains(":") || tail.contains("%") || win32_rt_base.utf16_code_unit_len(full) >= MAX_STR_UNITS {
+        return (false, ERROR_INVALID_NAME, "")
+    }
+    if path_has_dos_device(tail) { return (false, ERROR_INVALID_NAME, "") }
+    (true, 0u32, move full)
+}
+
+priv fn file_read_exact(handle: u64, offset: u64, len: u64) -> (bool, u32, Vec<u8>) needs { Crypt32BHost } {
+    if len == 0u64 { return (true, 0u32, []) }
+    if checked_add64(offset, len).is_none() { return (false, ERROR_INVALID_PARAMETER, []) }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let pos = 0u64
+    while pos < len {
+        let r = Crypt32BHost.file_read_at(handle, offset + pos, len - pos)
+        if !r.ok { return (false, r.err, []) }
+        if r.data.is_empty() { return (false, ERROR_HANDLE_EOF, []) }
+        let take = if r.data.len() > (len - pos) { len - pos } else { r.data.len() }
+        out.push_bytes(r.data.view_of()[0u64..take])
+        pos += take
+    }
+    (true, 0u32, std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn validate_readable_disk_file(handle: u64, check_attrs: bool) -> (bool, u32, u64) needs { Crypt32BHost } {
+    let info = Crypt32BHost.file_info(handle)
+    if !info.ok { return (false, info.err, 0u64) }
+    if check_attrs && (info.attributes & (0x10u32 | 0x400u32)) != 0u32 {
+        return (false, ERROR_NOT_SUPPORTED, 0u64)
+    }
+    if !info.is_disk || info.is_overlapped || !info.is_file {
+        return (false, ERROR_NOT_SUPPORTED, 0u64)
+    }
+    if (info.access & (0x8000_0000u32 | 0x1000_0000u32 | 1u32)) == 0u32 {
+        return (false, ERROR_ACCESS_DENIED, 0u64)
+    }
+    if !is_c_drive_prefix(info.win_path) { return (false, ERROR_INVALID_NAME, 0u64) }
+    let (ok_p, err_p, _) = validate_catalog_guest_path(info.win_path)
+    if !ok_p { return (false, err_p, 0u64) }
+    (true, 0u32, info.len)
+}
+
+priv fn sip_open_or_validate(
+    handle: u64,
+    name_va: u64,
+) -> (bool, u32, u64, u64, bool) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if handle != 0u64 {
+        let (ok, err, flen) = validate_readable_disk_file(handle, false)
+        return (ok, err, handle, flen, false)
+    }
+    if name_va == 0u64 { return (false, ERROR_INVALID_PARAMETER, 0u64, 0u64, false) }
+    let (ok_w, err_w, wname) = read_wide_utf8(name_va, ERROR_INVALID_NAME, ERROR_INVALID_NAME)
+    if !ok_w { return (false, err_w, 0u64, 0u64, false) }
+    let (ok_p, err_p, path) = validate_catalog_guest_path(wname)
+    if !ok_p { return (false, err_p, 0u64, 0u64, false) }
+    let oh = Crypt32BHost.file_open_read(path)
+    if !oh.ok { return (false, oh.err, 0u64, 0u64, false) }
+    let (ok_v, err_v, flen) = validate_readable_disk_file(oh.val, true)
+    if !ok_v {
+        Crypt32BHost.file_close(oh.val)
+        return (false, err_v, 0u64, 0u64, false)
+    }
+    (true, 0u32, oh.val, flen, true)
+}
+
+priv fn sip_classify_from_magic(handle: u64, flen: u64, magic: [u8]) -> (bool, u32, u32, Vec<u8>) needs { Crypt32BHost } {
+    if magic[0] == 0x4Du8 && magic[1] == 0x5Au8 { return (true, 0u32, 1u32, []) }
+    if magic[0] == 0x4Du8 && magic[1] == 0x53u8 && magic[2] == 0x43u8 && magic[3] == 0x46u8 {
+        return (true, 0u32, 2u32, [])
+    }
+    if magic[0] != 0x30u8 { return (false, TRUST_E_SUBJECT_FORM_UNKNOWN, 0u32, []) }
+    let l0 = magic[1]
+    let extra = if l0 <= 127u8 { 0u64 }
+        else if l0 >= 0x81u8 && l0 <= 0x84u8 { (l0 & 0x7Fu8).to_u64() }
+        else { return (false, TRUST_E_SUBJECT_FORM_UNKNOWN, 0u32, []) }
+    let hdr_len = 2u64 + extra
+    let sd_tlv: [u8; 11] = [6u8, 9u8, 0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 1u8, 7u8, 2u8]
+    let req = hdr_len + 11u64
+    if flen < req { return (false, TRUST_E_SUBJECT_FORM_UNKNOWN, 0u32, []) }
+    let (ok_r, err_r, more) = file_read_exact(handle, 4u64, req - 4u64)
+    if !ok_r { return (false, err_r, 0u32, []) }
+    let prefix = std.bytes.Bytes.with_capacity(req)
+    prefix.push_bytes(magic)
+    prefix.push_bytes(more.view_of())
+    let pv = prefix.view_of()
+    let declared = if extra == 0u64 {
+        pv[1].to_u64()
+    } else {
+        let acc = 0u64
+        for i in 2u64..hdr_len { acc = (acc << 8u64) | pv[i].to_u64() }
+        acc
+    }
+    if declared + hdr_len != flen || !slice_eq(pv[hdr_len..req], sd_tlv) {
+        return (false, TRUST_E_SUBJECT_FORM_UNKNOWN, 0u32, [])
+    }
+    if flen > MAX_BLOB_BYTES { return (false, CRYPT_E_ASN1_LARGE, 0u32, []) }
+    let (ok_t, err_t, tail) = file_read_exact(handle, req, flen - req)
+    if !ok_t { return (false, err_t, 0u32, []) }
+    let data = std.bytes.Bytes.with_capacity(flen)
+    data.push_bytes(pv)
+    data.push_bytes(tail.view_of())
+    if !is_valid_catalog_der(data.view_of()) {
+        return (false, TRUST_E_SUBJECT_FORM_UNKNOWN, 0u32, [])
+    }
+    (true, 0u32, 3u32, std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn sip_classify(handle: u64, flen: u64) -> (bool, u32, u32, Vec<u8>) needs { Crypt32BHost } {
+    if flen < 4u64 { return (false, ERROR_INVALID_PARAMETER, 0u32, []) }
+    let (ok_m, err_m, magic) = file_read_exact(handle, 0u64, 4u64)
+    if !ok_m { return (false, err_m, 0u32, []) }
+    sip_classify_from_magic(handle, flen, magic.view_of())
+}
+
+pub fn crypt_sip_retrieve_subject_guid(
+    name_va: u64,
+    handle: u64,
+    out_va: u64,
+    for_catalog_member: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(out_va, 16u64) || (handle == 0u64 && name_va == 0u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok_o, err_o, fh, flen, owned) = sip_open_or_validate(handle, name_va)
+    if !ok_o {
+        wr_u64(out_va, 0u64)
+        wr_u64(out_va + 8u64, 0u64)
+        return crypt_error(err_o)
+    }
+    let ok = false
+    let err = 0u32
+    let kind = 0u32
+    if flen < 4u64 {
+        err = ERROR_INVALID_PARAMETER
+    } else {
+        let (ok_m, err_m, magic) = file_read_exact(fh, 0u64, 4u64)
+        if !ok_m {
+            err = err_m
+        } else if for_catalog_member
+            && magic[0] == 0xCAu8 && magic[1] == 0xFEu8 && magic[2] == 0xBAu8 && magic[3] == 0xBEu8
+        {
+            err = ERROR_NOT_SUPPORTED
+        } else {
+            let (ok_c, err_c, ck, _) = sip_classify_from_magic(fh, flen, magic.view_of())
+            if for_catalog_member {
+                if ok_c && ck == 3u32 {
+                    err = ERROR_NOT_SUPPORTED
+                } else if ok_c {
+                    ok = true; kind = ck
+                } else if err_c == TRUST_E_SUBJECT_FORM_UNKNOWN {
+                    ok = true; kind = 4u32
+                } else {
+                    err = err_c
+                }
+            } else {
+                ok = ok_c; err = err_c; kind = ck
+            }
+        }
+    }
+    if owned { Crypt32BHost.file_close(fh) }
+    if ok {
+        wr_u64(out_va, subject_guid_lo(kind))
+        wr_u64(out_va + 8u64, SIP_GUID_TAIL_HI)
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_TRUE
+    }
+    wr_u64(out_va, 0u64)
+    wr_u64(out_va + 8u64, 0u64)
+    crypt_error(err)
+}
+
+priv fn pe_locate_cert_entry(fh: u64, flen: u64, index: u32) -> (bool, u32, u64, u32, u32) needs { Crypt32BHost } {
+    if flen < 0x40u64 { return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32) }
+    let (ok_d, err_d, dos) = file_read_exact(fh, 0u64, 0x40u64)
+    if !ok_d { return (false, err_d, 0u64, 0u32, 0u32) }
+    if dos[0] != 0x4Du8 || dos[1] != 0x5Au8 { return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32) }
+    let lfanew = load_u32_le(dos.view_of(), 0x3Cu64).to_u64()
+    if lfanew + 24u64 + 16u64 > flen { return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32) }
+    let (ok_p, err_p, pe) = file_read_exact(fh, lfanew, 26u64)
+    if !ok_p { return (false, err_p, 0u64, 0u32, 0u32) }
+    if pe[0] != 0x50u8 || pe[1] != 0x45u8 || pe[2] != 0u8 || pe[3] != 0u8 {
+        return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32)
+    }
+    let opt_size = load_u16_le(pe.view_of(), 20u64).to_u64()
+    let opt_magic = load_u16_le(pe.view_of(), 24u64)
+    let dd_off = if opt_magic == 0x10Bu16 { 96u64 }
+        else if opt_magic == 0x20Bu16 { 112u64 }
+        else { return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32) }
+    if opt_size < dd_off + 40u64 { return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32) }
+    let sec_dd_pos = lfanew + 24u64 + dd_off + 32u64
+    let (ok_s, err_s, dd) = file_read_exact(fh, sec_dd_pos, 8u64)
+    if !ok_s { return (false, err_s, 0u64, 0u32, 0u32) }
+    let tbl_off = load_u32_le(dd.view_of(), 0u64).to_u64()
+    let tbl_sz = load_u32_le(dd.view_of(), 4u64).to_u64()
+    if tbl_off == 0u64 || tbl_sz < 8u64 || tbl_off + tbl_sz > flen {
+        return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32)
+    }
+    let cur = tbl_off
+    let end_tbl = tbl_off + tbl_sz
+    let idx = 0u32
+    while cur + 8u64 <= end_tbl {
+        let (ok_h, err_h, hdr) = file_read_exact(fh, cur, 8u64)
+        if !ok_h { return (false, err_h, 0u64, 0u32, 0u32) }
+        let clen = load_u32_le(hdr.view_of(), 0u64)
+        let rev = load_u16_le(hdr.view_of(), 4u64)
+        let ckind = load_u16_le(hdr.view_of(), 6u64)
+        if clen < 8u32 || cur + clen.to_u64() > end_tbl {
+            return (false, ERROR_BAD_FORMAT, 0u64, 0u32, 0u32)
+        }
+        if idx == index {
+            if rev != 0x100u16 && rev != 0x200u16 { return (false, ERROR_BAD_FORMAT, 0u64, 0u32, 0u32) }
+            let enc = if ckind == 1u16 { 1u32 } else if ckind == 2u16 { SIP_PKCS7_ENC } else { return (false, ERROR_BAD_FORMAT, 0u64, 0u32, 0u32) }
+            if clen == 8u32 { return (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32) }
+            if (clen - 8u32).to_u64() > MAX_BLOB_BYTES { return (false, CRYPT_E_ASN1_LARGE, 0u64, 0u32, 0u32) }
+            return (true, 0u32, cur, clen, enc)
+        }
+        let aligned = (clen.to_u64() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+        cur += aligned
+        idx += 1u32
+    }
+    (false, CRYPT_E_NO_MATCH, 0u64, 0u32, 0u32)
+}
+
+priv fn sip_write_output(
+    enc_va: u64,
+    size_va: u64,
+    data_va: u64,
+    encoding: u32,
+    required: u32,
+    header_extra: u32,
+    payload: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if required == 0u32 { return CRYPT_E_NO_MATCH }
+    if required.to_u64() > MAX_BLOB_BYTES { return CRYPT_E_ASN1_LARGE }
+    if data_va == 0u64 {
+        wr_u32(size_va, required + header_extra)
+        return 0u32
+    }
+    if rd_u32(size_va) < required {
+        wr_u32(size_va, required)
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let count = required.to_u64()
+    if !can_write(data_va, count)
+        || spans_overlap(data_va, count, size_va, 4u64)
+        || spans_overlap(data_va, count, enc_va, 4u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if payload.len() != count { return ERROR_BAD_FORMAT }
+    write_bytes_slice(data_va, payload)
+    wr_u32(enc_va, encoding)
+    wr_u32(size_va, required)
+    0u32
+}
+
+pub fn crypt_sip_get_signed_data_msg(
+    info_va: u64,
+    enc_va: u64,
+    index: u32,
+    size_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(size_va, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if data_va != 0u64 {
+        if !can_write(enc_va, 4u64) || !can_read(size_va, 4u64) || spans_overlap(enc_va, 4u64, size_va, 4u64) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if !can_read(info_va, 4u64) || rd_u32(info_va) != SIP_SUBJECT_INFO_SIZE.to_u32() || !can_read(info_va, SIP_SUBJECT_INFO_SIZE) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if rd_u32(info_va + 40u64) != 0u32 || rd_u32(info_va + 88u64) != 0u32 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if rd_u32(info_va + 80u64) != 0u32 || rd_u32(info_va + 104u64) != 0u32
+        || (rd_u32(info_va + 84u64) & (0xFFFF_FFFFu32 ^ SIP_PKCS7_ENC)) != 0u32
+    {
+        return crypt_error(ERROR_NOT_SUPPORTED)
+    }
+    let guid_va = rd_u64(info_va + 8u64)
+    if !can_read(guid_va, 16u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let .Some(kind) = subject_kind_from_guid(rd_u64(guid_va), rd_u64(guid_va + 8u64)) else {
+        return crypt_error(TRUST_E_SUBJECT_FORM_UNKNOWN)
+    }
+    let raw_h = rd_u64(info_va + 16u64)
+    let use_h = if raw_h == 0u64 || raw_h == std.u64.MAX { 0u64 } else { raw_h }
+    let use_name = if use_h == 0u64 { rd_u64(info_va + 24u64) } else { 0u64 }
+    let (ok_o, err_o, fh, flen, owned) = sip_open_or_validate(use_h, use_name)
+    if !ok_o { return crypt_error(err_o) }
+    let err = 0u32
+    if kind != 1u32 && index != 0u32 {
+        err = CRYPT_E_NO_MATCH
+    } else {
+        let (ok_c, err_c, actual, catalog) = sip_classify(fh, flen)
+        if !ok_c {
+            err = err_c
+        } else if actual != kind {
+            err = ERROR_BAD_FORMAT
+        } else if kind == 1u32 {
+            let (ok_p, err_p, entry_off, clen, enc) = pe_locate_cert_entry(fh, flen, index)
+            if !ok_p {
+                err = err_p
+            } else if data_va == 0u64 {
+                err = sip_write_output(enc_va, size_va, 0u64, enc, clen - 8u32, 8u32, [])
+            } else if rd_u32(size_va) < clen - 8u32 {
+                wr_u32(size_va, clen - 8u32)
+                err = ERROR_INSUFFICIENT_BUFFER
+            } else {
+                let (ok_b, err_b, body) = file_read_exact(fh, entry_off + 8u64, (clen - 8u32).to_u64())
+                err = if !ok_b { err_b } else { sip_write_output(enc_va, size_va, data_va, enc, clen - 8u32, 8u32, body.view_of()) }
+            }
+        } else if kind == 2u32 {
+            if flen < 36u64 {
+                err = ERROR_BAD_FORMAT
+            } else {
+                let (ok_h, err_h, h36) = file_read_exact(fh, 0u64, 36u64)
+                if !ok_h {
+                    err = err_h
+                } else if (h36[30] & 4u8) == 0u8 {
+                    err = CRYPT_E_NO_MATCH
+                } else if flen < 52u64 {
+                    err = ERROR_BAD_FORMAT
+                } else {
+                    let (ok_h2, err_h2, h16) = file_read_exact(fh, 36u64, 16u64)
+                    if !ok_h2 {
+                        err = err_h2
+                    } else {
+                        let ver_min = h36[24]
+                        let ver_maj = h36[25]
+                        let reserved = load_u16_le(h16.view_of(), 0u64).to_u32()
+                        let soff = load_u32_le(h16.view_of(), 8u64).to_u64()
+                        let slen = load_u32_le(h16.view_of(), 12u64)
+                        if ver_maj > 1u8 || (ver_maj == 1u8 && ver_min > 3u8) {
+                            err = ERROR_BAD_FORMAT
+                        } else if reserved < 12u32 {
+                            err = CRYPT_E_NO_MATCH
+                        } else if soff < (40u64 + reserved.to_u64()) || soff + slen.to_u64() > flen {
+                            err = ERROR_BAD_FORMAT
+                        } else if data_va == 0u64 {
+                            err = sip_write_output(enc_va, size_va, 0u64, SIP_PKCS7_ENC, slen, 0u32, [])
+                        } else if rd_u32(size_va) < slen {
+                            wr_u32(size_va, slen)
+                            err = ERROR_INSUFFICIENT_BUFFER
+                        } else {
+                            let (ok_b, err_b, body) = file_read_exact(fh, soff, slen.to_u64())
+                            err = if !ok_b { err_b } else { sip_write_output(enc_va, size_va, data_va, SIP_PKCS7_ENC, slen, 0u32, body.view_of()) }
+                        }
+                    }
+                }
+            }
+        } else {
+            err = sip_write_output(enc_va, size_va, data_va, SIP_PKCS7_ENC, catalog.len().to_u32(), 0u32, catalog.view_of())
+        }
+    }
+    if owned { Crypt32BHost.file_close(fh) }
+    if err == 0u32 { WIN32_TRUE } else { crypt_error(err) }
+}
+
+// ---------------------------------------------------------------------------
+// Async parameter bags & MSASN1 module lifetimes (`runtime.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn read_async_param_id(id_va: u64) -> (bool, bool, u16, Vec<u8>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if id_va == 0u64 { return (false, false, 0u16, []) }
+    if id_va <= 0xFFFFu64 { return (true, true, id_va.to_u16(), []) }
+    let .Some(oid) = read_oid_text_bounded(id_va, 4096u64) else {
+        return (false, false, 0u16, [])
+    }
+    if oid.is_empty() { return (false, false, 0u16, []) }
+    oid.push(0u8)
+    (true, false, 0u16, move oid)
+}
+
+priv fn async_param_matches(p: AsyncParam, is_res: bool, res_id: u16, oid_bytes: [u8]) -> bool {
+    if p.is_resource != is_res { return false }
+    if is_res { p.res_id == res_id } else { slice_eq(p.oid_bytes.view_of(), oid_bytes) }
+}
+
+priv fn release_async_param(mut state: Crypt32BState, p: AsyncParam, invoke_cb: bool) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if invoke_cb && p.free_fn != 0u64 && Crypt32BHost.is_valid_callback(p.free_fn) {
+        let id_arg = if p.is_resource { p.res_id.to_u64() } else { p.oid_va }
+        let _ = Crypt32BHost.call_guest(p.free_fn, id_arg, p.value, 0u64, 0u64)
+    }
+    if p.oid_va != 0u64 {
+        heap_free_ptr(mut state, p.oid_va)
+    }
+}
+
+pub fn crypt_create_async_handle(
+    mut state: Crypt32BState,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if flags != 0u32 || !can_write(out_va, 8u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let h = state.next_async_id
+    state.next_async_id = wrap_add_u64(h, 4u64)
+    if state.next_async_id < ASYNC_HANDLE_SEED { state.next_async_id = ASYNC_HANDLE_SEED }
+    state.async_bags.insert(h, AsyncBag { params: [] })
+    wr_u64(out_va, h)
+    WIN32_TRUE
+}
+
+pub fn crypt_set_async_param(
+    mut state: Crypt32BState,
+    handle: u64,
+    id_va: u64,
+    value: u64,
+    free_fn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !state.async_bags.contains(handle) { return crypt_error(ERROR_INVALID_HANDLE) }
+    if free_fn != 0u64 && !Crypt32BHost.is_valid_callback(free_fn) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok_id, is_res, res_id, oid_bytes) = read_async_param_id(id_va)
+    if !ok_id { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let oid_va = if !is_res && free_fn != 0u64 {
+        let va = heap_alloc_bytes(mut state, oid_bytes.view_of())
+        if va == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+        va
+    } else {
+        0u64
+    }
+    let .Some(bag) = state.async_bags.remove(handle) else {
+        if oid_va != 0u64 { heap_free_ptr(mut state, oid_va) }
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    let prev: Option<AsyncParam> = .None
+    let pos = std.u64.MAX
+    for i in 0u64..bag.params.len() {
+        if async_param_matches(bag.params[i], is_res, res_id, oid_bytes.view_of()) {
+            pos = i
+            break
+        }
+    }
+    let entry = AsyncParam { is_resource: is_res, res_id, oid_bytes: move oid_bytes, oid_va, value, free_fn }
+    if pos < bag.params.len() {
+        if (try bag.params.replace(pos, move entry)) is .Ok(old) {
+            prev = .Some(move old)
+        }
+    } else {
+        bag.params.push(move entry)
+    }
+    state.async_bags.insert(handle, move bag)
+    if prev is .Some(old) {
+        let old_val = old.value
+        release_async_param(mut state, old, old_val != value)
+    }
+    WIN32_TRUE
+}
+
+pub fn crypt_get_async_param(
+    state: Crypt32BState,
+    handle: u64,
+    id_va: u64,
+    value_va: u64,
+    free_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(value_va, 8u64) || (free_va != 0u64 && !can_write(free_va, 8u64)) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let (ok_id, is_res, res_id, oid_bytes) = read_async_param_id(id_va)
+    if !ok_id { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let .Some(bag) = state.async_bags.get_view(handle) else {
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    for i in 0u64..bag.params.len() {
+        if async_param_matches(bag.params[i], is_res, res_id, oid_bytes.view_of()) {
+            wr_u64(value_va, bag.params[i].value)
+            if free_va != 0u64 { wr_u64(free_va, bag.params[i].free_fn) }
+            return WIN32_TRUE
+        }
+    }
+    crypt_error(ERROR_NOT_FOUND)
+}
+
+pub fn crypt_close_async_handle(
+    mut state: Crypt32BState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let .Some(bag) = state.async_bags.remove(handle) else {
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    while bag.params.try_pop() is .Some(p) {
+        release_async_param(mut state, p, true)
+    }
+    WIN32_TRUE
+}
+
+pub fn i_crypt_install_asn1_module(
+    mut state: Crypt32BState,
+    module_va: u64,
+    flags: u32,
+    reserved: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if flags != 0u32 || reserved != 0u64 || !can_read(module_va, ASN1_MODULE_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if Crypt32BHost.heap_alloc_size(module_va) != .Some(ASN1_MODULE_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let c_pdus = rd_u32(module_va + 12u64).to_u64()
+    if c_pdus == 0u64 || c_pdus > 65_536u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let p_free = rd_u64(module_va + 16u64)
+    let p_size = rd_u64(module_va + 24u64)
+    let p_enc = rd_u64(module_va + 32u64)
+    let p_dec = rd_u64(module_va + 40u64)
+    if !can_read(p_free, c_pdus * 8u64)
+        || !can_read(p_size, c_pdus * 4u64)
+        || !can_read(p_enc, c_pdus * 8u64)
+        || !can_read(p_dec, c_pdus * 8u64)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let id = state.next_asn1_id
+    state.next_asn1_id = wrap_add_u32(id, 1u32)
+    if state.next_asn1_id < ASN1_MODULE_SEED { state.next_asn1_id = ASN1_MODULE_SEED }
+    state.asn1_mods.insert(id, Asn1ModReg { module_va, codecs: [] })
+    id
+}
+
+pub fn i_crypt_uninstall_asn1_module(
+    mut state: Crypt32BState,
+    id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let .Some(reg) = state.asn1_mods.remove(id) else {
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    for i in 0u64..reg.codecs.len() {
+        let c = reg.codecs[i]
+        if c.encoder != 0u64 { Crypt32BHost.msasn1_close_encoder(c.encoder) }
+        if c.decoder != 0u64 { Crypt32BHost.msasn1_close_decoder(c.decoder) }
+    }
+    WIN32_TRUE
+}
+
+pub fn i_crypt_get_asn1_codec(
+    mut state: Crypt32BState,
+    id: u32,
+    is_encoder: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let tid = current_tid()
+    let .Some(reg) = state.asn1_mods.remove(id) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if Crypt32BHost.heap_alloc_size(reg.module_va) != .Some(ASN1_MODULE_SIZE) {
+        state.asn1_mods.insert(id, move reg)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let idx = std.u64.MAX
+    for i in 0u64..reg.codecs.len() {
+        if reg.codecs[i].tid == tid { idx = i; break }
+    }
+    if idx == std.u64.MAX {
+        idx = reg.codecs.len()
+        reg.codecs.push(ThreadCodecs { tid, encoder: 0u64, decoder: 0u64 })
+    }
+    let pair = reg.codecs[idx]
+    let mod_va = reg.module_va
+    let res = if is_encoder { pair.encoder } else { pair.decoder }
+    if res == 0u64 {
+        let created = if is_encoder {
+            Crypt32BHost.msasn1_create_encoder(mod_va)
+        } else {
+            Crypt32BHost.msasn1_create_decoder(mod_va)
+        }
+        if !created.ok || created.val == 0u64 {
+            state.asn1_mods.insert(id, move reg)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        res = created.val
+        if is_encoder { pair.encoder = res } else { pair.decoder = res }
+        reg.codecs[idx] = pair
+    }
+    state.asn1_mods.insert(id, move reg)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// `retail50.rs`: `CryptLoadSip`, `I_CryptGetDefaultCryptProvForEncrypt`, LRU
+// ---------------------------------------------------------------------------
+
+pub fn crypt_load_sip(
+    guid_va: u64,
+    flags: u32,
+    dispatch_va_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if flags != 0u32 || !can_read(guid_va, 16u64) || !can_read(dispatch_va_out, 4u64)
+        || !can_write(dispatch_va_out, SIP_DISPATCH_INFO_SIZE)
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let cb_size = rd_u32(dispatch_va_out)
+    let lo = rd_u64(guid_va)
+    let hi = rd_u64(guid_va + 8u64)
+    let res = Crypt32BHost.sip_load(lo, hi, flags, cb_size)
+    if !res.ok { return crypt_error(res.err) }
+    wr_u64(dispatch_va_out + 8u64, res.h_sip)
+    wr_u64(dispatch_va_out + 16u64, res.pf_get)
+    wr_u64(dispatch_va_out + 24u64, res.pf_put)
+    wr_u64(dispatch_va_out + 32u64, res.pf_create)
+    wr_u64(dispatch_va_out + 40u64, res.pf_verify)
+    wr_u64(dispatch_va_out + 48u64, res.pf_remove)
+    WIN32_TRUE
+}
+
+priv fn rsa_aes_supports_encrypt(ai_encrypt: u32, eff_bits: u32) -> bool {
+    let (has, lo, hi) = if ai_encrypt == 0x6602u32 || ai_encrypt == 0x6801u32 { (true, 40u32, 128u32) }
+        else if ai_encrypt == 0x6601u32 { (true, 56u32, 56u32) }
+        else if ai_encrypt == 0x6609u32 { (true, 112u32, 112u32) }
+        else if ai_encrypt == 0x6603u32 { (true, 168u32, 168u32) }
+        else if ai_encrypt == 0x660Eu32 { (true, 128u32, 128u32) }
+        else if ai_encrypt == 0x660Fu32 { (true, 192u32, 192u32) }
+        else if ai_encrypt == 0x6610u32 { (true, 256u32, 256u32) }
+        else if ai_encrypt == 0x6611u32 { (true, 128u32, 256u32) }
+        else { (false, 0u32, 0u32) }
+    has && (eff_bits == 0u32 || (eff_bits >= lo && eff_bits <= hi))
+}
+
+pub fn i_crypt_get_default_crypt_prov_for_encrypt(
+    ai_pub_key: u32,
+    ai_encrypt: u32,
+    dw_bit_len: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let rsa_aes = "Microsoft Enhanced RSA and AES Cryptographic Provider"
+    let enhanced = "Microsoft Enhanced Cryptographic Provider v1.0"
+    let base_p = "Microsoft Base Cryptographic Provider v1.0"
+    let prov_type = 24u32
+    let has_name = true
+    let prov_name = rsa_aes
+    if ai_pub_key == 0xAA01u32 || ai_pub_key == 0xAA02u32 {
+        prov_type = 13u32
+        has_name = false
+        prov_name = ""
+    } else {
+        let eff = if dw_bit_len == 0u32 && (ai_encrypt == 0x6602u32 || ai_encrypt == 0x6801u32) { 40u32 } else { dw_bit_len }
+        if ai_encrypt != 0u32 && !rsa_aes_supports_encrypt(ai_encrypt, eff) {
+            if ai_encrypt == 0x6601u32 || ai_encrypt == 0x6603u32 || ai_encrypt == 0x6609u32 {
+                prov_type = 1u32; prov_name = enhanced
+            } else if ai_encrypt == 0x6602u32 || ai_encrypt == 0x6801u32 {
+                prov_type = 1u32
+                prov_name = if dw_bit_len > 40u32 { enhanced } else { base_p }
+            }
+        }
+    }
+    let saved = get_last_error()
+    let r = Crypt32BHost.capi_acquire_context(false, "", has_name, prov_name, prov_type, CRYPT_VERIFYCONTEXT)
+    if !r.ok {
+        set_last_error(r.err)
+        return 0u64
+    }
+    set_last_error(saved)
+    r.val
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingLruCb {
+    is_free: bool
+    pfn: u64
+    pv_data: u64
+    pv_ctx: u64
+}
+
+priv fn run_pending_lru_cbs(cbs: [PendingLruCb]) needs { Crypt32BHost } {
+    for i in 0u64..cbs.len() {
+        let cb = cbs[i]
+        if cb.pfn != 0u64 && Crypt32BHost.is_valid_callback(cb.pfn) {
+            if cb.is_free {
+                let _ = Crypt32BHost.call_guest(cb.pfn, cb.pv_data, 0u64, 0u64, 0u64)
+            } else {
+                let _ = Crypt32BHost.call_guest(cb.pfn, cb.pv_data, cb.pv_ctx, 0u64, 0u64)
+            }
+        }
+    }
+}
+
+priv fn alloc_lru_cache_handle(mut state: Crypt32BState) -> u64 {
+    let h = state.next_lru_cache_id
+    state.next_lru_cache_id = wrap_add_u64(h, 4u64)
+    if state.next_lru_cache_id < LRU_CACHE_SEED { state.next_lru_cache_id = LRU_CACHE_SEED }
+    h
+}
+
+priv fn alloc_lru_entry_handle(mut state: Crypt32BState) -> u64 {
+    let h = state.next_lru_entry_id
+    state.next_lru_entry_id = wrap_add_u64(h, 4u64)
+    if state.next_lru_entry_id < LRU_ENTRY_SEED { state.next_lru_entry_id = LRU_ENTRY_SEED }
+    h
+}
+
+priv fn drain_lru_buckets(
+    mut state: Crypt32BState,
+    buckets: [Vec<u64>],
+    pfn_on_removal: u64,
+    call_on_removal: bool,
+    removal_ctx: u64,
+) -> Vec<PendingLruCb> {
+    let cbs: Vec<PendingLruCb> = []
+    for bi in 0u64..buckets.len() {
+        let b = buckets[bi].view_of()
+        for ei in 0u64..b.len() {
+            let eh = b[ei]
+            let .Some(e) = state.lru_entries.remove(eh) else { continue }
+            e.inserted = false
+            let pv = e.pv_data
+            let pf = e.pfn_free
+            if call_on_removal && pfn_on_removal != 0u64 {
+                cbs.push(PendingLruCb { is_free: false, pfn: pfn_on_removal, pv_data: pv, pv_ctx: removal_ctx })
+            }
+            if e.ref_count > 1u32 {
+                e.ref_count -= 1u32
+                state.lru_entries.insert(eh, move e)
+            } else if pf != 0u64 {
+                cbs.push(PendingLruCb { is_free: true, pfn: pf, pv_data: pv, pv_ctx: 0u64 })
+            }
+        }
+    }
+    move cbs
+}
+
+pub fn i_crypt_create_lru_cache(
+    mut state: Crypt32BState,
+    para_va: u64,
+    ph_cache: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(ph_cache, 8u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    wr_u64(ph_cache, 0u64)
+    if !can_read(para_va, LRU_CACHE_PARA_SIZE) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let dw_flags = rd_u32(para_va)
+    let pfn_free = rd_u64(para_va + 8u64)
+    let pfn_hash = rd_u64(para_va + 16u64)
+    let pfn_rem = rd_u64(para_va + 24u64)
+    let c_buckets = rd_u32(para_va + 32u64)
+    let c_max = rd_u32(para_va + 36u64)
+    if (dw_flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 || c_buckets == 0u32 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if c_buckets > 65_536u32 { return crypt_error(E_OUTOFMEMORY_U32) }
+    if !Crypt32BHost.is_valid_callback(pfn_hash)
+        || (pfn_free != 0u64 && !Crypt32BHost.is_valid_callback(pfn_free))
+        || (pfn_rem != 0u64 && !Crypt32BHost.is_valid_callback(pfn_rem))
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(c_buckets.to_u64())
+    for _ in 0u64..c_buckets.to_u64() { buckets.push([]) }
+    let h = alloc_lru_cache_handle(mut state)
+    state.lru_caches.insert(h, LruCacheRec {
+        para: LruPara { dw_flags, pfn_free, pfn_hash, pfn_on_removal: pfn_rem, c_buckets, c_max_entries: c_max }
+        buckets: move buckets
+        total_entries: 0u32
+        touch_count: 0u32
+    })
+    wr_u64(ph_cache, h)
+    WIN32_TRUE
+}
+
+pub fn i_crypt_create_lru_entry(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    id_va: u64,
+    pv_data: u64,
+    ph_entry: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(ph_entry, 8u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if !can_read(id_va, CRYPT_DATA_BLOB_SIZE) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let cb = rd_u32(id_va)
+    let pb = rd_u64(id_va + 8u64)
+    let .Some(id_bytes) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let para = match state.lru_caches.get_view(h_cache) {
+        .Some(c) => c.para
+        .None => return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    if !Crypt32BHost.is_valid_callback(para.pfn_hash) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let .Some(hraw) = Crypt32BHost.call_guest(para.pfn_hash, id_va, 0u64, 0u64, 0u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if !state.lru_caches.contains(h_cache) { return crypt_error(ERROR_INVALID_HANDLE) }
+    let bidx = (low_u32(hraw) % para.c_buckets).to_u64()
+    let borrowed = (para.dw_flags & 2u32) != 0u32
+    let eh = alloc_lru_entry_handle(mut state)
+    state.lru_entries.insert(eh, LruEntryRec {
+        ref_count: 1u32
+        cache_handle: h_cache
+        bucket_idx: bidx
+        borrowed
+        owned_id: if borrowed { [] } else { move id_bytes }
+        borrowed_pb: pb
+        borrowed_cb: cb
+        pv_data
+        pfn_free: para.pfn_free
+        touch: 0u32
+        inserted: false
+    })
+    wr_u64(ph_entry, eh)
+    WIN32_TRUE
+}
+
+pub fn i_crypt_insert_lru_entry(
+    mut state: Crypt32BState,
+    h_entry: u64,
+    removal_ctx: u64,
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if h_entry == 0u64 { set_last_error(ERROR_INVALID_HANDLE); return }
+    let (ch, bidx) = match state.lru_entries.get_view(h_entry) {
+        .None => { set_last_error(ERROR_INVALID_HANDLE); return }
+        .Some(e) => {
+            if e.inserted { set_last_error(ERROR_INVALID_PARAMETER); return }
+            (e.cache_handle, e.bucket_idx)
+        }
+    }
+    let .Some(cache) = state.lru_caches.remove(ch) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return
+    }
+    if bidx >= cache.buckets.len() {
+        state.lru_caches.insert(ch, move cache)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return
+    }
+    let cbs: Vec<PendingLruCb> = []
+    if cache.para.c_max_entries != 0u32 && cache.total_entries >= cache.para.c_max_entries {
+        let has_old = false
+        let old_bi = 0u64
+        let old_ei = 0u64
+        let old_h = 0u64
+        let old_t = 0u32
+        for bi in 0u64..cache.buckets.len() {
+            for ei in 0u64..cache.buckets[bi].len() {
+                let cand = cache.buckets[bi][ei]
+                if state.lru_entries.get_view(cand) is .Some(ce) {
+                    if !has_old || ce.touch < old_t {
+                        has_old = true; old_bi = bi; old_ei = ei; old_h = cand; old_t = ce.touch
+                    }
+                }
+            }
+        }
+        if has_old {
+            let vb = (try cache.buckets.replace(old_bi, [])).unwrap_or([])
+            let _ = (try vb.remove(old_ei)).is_ok()
+            let _ = (try cache.buckets.replace(old_bi, move vb)).is_ok()
+            if cache.total_entries > 0u32 { cache.total_entries -= 1u32 }
+            if state.lru_entries.remove(old_h) is .Some(v) {
+                v.inserted = false
+                if cache.para.pfn_on_removal != 0u64 {
+                    cbs.push(PendingLruCb { is_free: false, pfn: cache.para.pfn_on_removal, pv_data: v.pv_data, pv_ctx: removal_ctx })
+                }
+                if v.ref_count > 1u32 {
+                    v.ref_count -= 1u32
+                    state.lru_entries.insert(old_h, move v)
+                } else if v.pfn_free != 0u64 {
+                    cbs.push(PendingLruCb { is_free: true, pfn: v.pfn_free, pv_data: v.pv_data, pv_ctx: 0u64 })
+                }
+            }
+        }
+    }
+    let tb = (try cache.buckets.replace(bidx, [])).unwrap_or([])
+    let _ = (try tb.insert(0u64, h_entry)).is_ok()
+    let _ = (try cache.buckets.replace(bidx, move tb)).is_ok()
+    cache.touch_count = wrap_add_u32(cache.touch_count, 1u32)
+    cache.total_entries = wrap_add_u32(cache.total_entries, 1u32)
+    let new_touch = cache.touch_count
+    state.lru_caches.insert(ch, move cache)
+    if state.lru_entries.remove(h_entry) is .Some(e) {
+        if e.ref_count < std.u32.MAX { e.ref_count += 1u32 }
+        e.touch = new_touch
+        e.inserted = true
+        state.lru_entries.insert(h_entry, move e)
+    }
+    run_pending_lru_cbs(cbs.view_of())
+}
+
+pub fn i_crypt_release_lru_entry(
+    mut state: Crypt32BState,
+    h_entry: u64,
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if h_entry == 0u64 { return }
+    let .Some(e) = state.lru_entries.remove(h_entry) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return
+    }
+    if e.ref_count > 1u32 {
+        e.ref_count -= 1u32
+        state.lru_entries.insert(h_entry, move e)
+        return
+    }
+    if e.inserted {
+        if state.lru_caches.remove(e.cache_handle) is .Some(c) {
+            if e.bucket_idx < c.buckets.len() {
+                let b = (try c.buckets.replace(e.bucket_idx, [])).unwrap_or([])
+                for i in 0u64..b.len() {
+                    if b[i] == h_entry {
+                        let _ = (try b.remove(i)).is_ok()
+                        if c.total_entries > 0u32 { c.total_entries -= 1u32 }
+                        break
+                    }
+                }
+                let _ = (try c.buckets.replace(e.bucket_idx, move b)).is_ok()
+            }
+            state.lru_caches.insert(e.cache_handle, move c)
+        }
+    }
+    if e.pfn_free != 0u64 && Crypt32BHost.is_valid_callback(e.pfn_free) {
+        let _ = Crypt32BHost.call_guest(e.pfn_free, e.pv_data, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn find_lru_entry_impl(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    id_va: u64,
+    touch: bool,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let .Some(target) = read_guest_blob(id_va, MAX_BLOB_BYTES) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let (pfn_hash, c_buckets) = match state.lru_caches.get_view(h_cache) {
+        .Some(c) => (c.para.pfn_hash, c.para.c_buckets)
+        .None => { set_last_error(ERROR_INVALID_HANDLE); return .None }
+    }
+    if !Crypt32BHost.is_valid_callback(pfn_hash) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let .Some(hraw) = Crypt32BHost.call_guest(pfn_hash, id_va, 0u64, 0u64, 0u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let bidx = (low_u32(hraw) % c_buckets).to_u64()
+    let cands: Vec<u64> = match state.lru_caches.get_view(h_cache) {
+        .Some(c) => {
+            if bidx >= c.buckets.len() { set_last_error(ERROR_INVALID_HANDLE); return .None }
+            copy_u64_keys(c.buckets[bidx].view_of())
+        }
+        .None => { set_last_error(ERROR_INVALID_HANDLE); return .None }
+    }
+    let matched = 0u64
+    for i in 0u64..cands.len() {
+        let eh = cands[i]
+        let .Some(e) = state.lru_entries.get_view(eh) else { continue }
+        let eq = if !e.borrowed {
+            slice_eq(e.owned_id.view_of(), target.view_of())
+        } else if e.borrowed_cb.to_u64() != target.len() {
+            false
+        } else if e.borrowed_cb == 0u32 {
+            true
+        } else {
+            match read_guest_input(e.borrowed_pb, e.borrowed_cb, MAX_BLOB_BYTES) {
+                .Some(bv) => slice_eq(bv.view_of(), target.view_of())
+                .None => false
+            }
+        }
+        if eq { matched = eh; break }
+    }
+    if matched == 0u64 { return .None }
+    let next_touch = 0u32
+    let update_touch = false
+    if touch {
+        if state.lru_caches.remove(h_cache) is .Some(c) {
+            c.touch_count = wrap_add_u32(c.touch_count, 1u32)
+            next_touch = c.touch_count
+            update_touch = true
+            state.lru_caches.insert(h_cache, move c)
+        }
+    }
+    let .Some(e) = state.lru_entries.remove(matched) else { return .None }
+    if e.ref_count < std.u32.MAX { e.ref_count += 1u32 }
+    if update_touch { e.touch = next_touch }
+    let pv = e.pv_data
+    state.lru_entries.insert(matched, move e)
+    .Some((matched, pv))
+}
+
+pub fn i_crypt_find_lru_entry(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    id_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    match find_lru_entry_impl(mut state, h_cache, id_va, false) {
+        .Some((eh, _)) => eh
+        .None => 0u64
+    }
+}
+
+pub fn i_crypt_find_lru_entry_data(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    id_va: u64,
+    ph_entry: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !can_write(ph_entry, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    wr_u64(ph_entry, 0u64)
+    let .Some((eh, pv)) = find_lru_entry_impl(mut state, h_cache, id_va, true) else {
+        return 0u64
+    }
+    wr_u64(ph_entry, eh)
+    pv
+}
+
+pub fn i_crypt_flush_lru_cache(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    flags: u32,
+    removal_ctx: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let .Some(c) = state.lru_caches.remove(h_cache) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let nb = c.buckets.len()
+    let fresh: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb { fresh.push([]) }
+    let old_buckets = move c.buckets
+    c.buckets = move fresh
+    c.total_entries = 0u32
+    let pfn_rem = c.para.pfn_on_removal
+    state.lru_caches.insert(h_cache, move c)
+    let call_rem = (flags & 4u32) == 0u32
+    let cbs = drain_lru_buckets(mut state, old_buckets.view_of(), pfn_rem, call_rem, removal_ctx)
+    run_pending_lru_cbs(cbs.view_of())
+    0u32
+}
+
+pub fn i_crypt_free_lru_cache(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    flags: u32,
+    removal_ctx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if h_cache == 0u64 { return 0u64 }
+    let .Some(c) = state.lru_caches.remove(h_cache) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let (call_rem, rctx) = if flags != 0u32 {
+        ((flags & 4u32) == 0u32, removal_ctx)
+    } else {
+        (true, 0u64)
+    }
+    let cbs = drain_lru_buckets(mut state, c.buckets.view_of(), c.para.pfn_on_removal, call_rem, rctx)
+    run_pending_lru_cbs(cbs.view_of())
+    h_cache
+}
