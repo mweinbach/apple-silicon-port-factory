@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/kernelbase.rs and kernelbase/*.rs.
+// Wine 12.0-rc2 dlls/kernelbase/kernelbase.spec and dlls/kernelbase/process.c,
+// Copyright 1996, 1998 Alexandre Julliard and the Wine project authors;
+// see THIRD_PARTY_NOTICES.md.
+
+/// Core types, constants, owned `KernelbaseExtState`, fail-closed
+/// `KernelbaseExtHost` service, and unaligned-safe guest-memory / string /
+/// status helpers for `win32_kernelbase_ext`.
+namespace win32_kernelbase_ext
+
+/// Package ABI version for `win32_kernelbase_ext`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const KERNELBASE_DLL: str = "kernelbase.dll"
+
+/// Reserved 16 MiB synthetic dispatch band base (`[0xFFFF_4000_0300_0000, 0xFFFF_4000_0400_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0300_0000u64
+/// Byte stride between adjacent synthetic dispatch VAs.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of exported `.DataPtr` globals (`kernelbase.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+// Shared Win32 / NTSTATUS / HRESULT constants (supplementing `win32_abi_core`).
+pub const HKCU: u64 = 0x8000_0001u64
+pub const HKLM: u64 = 0x8000_0002u64
+pub const CURRENT_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const CURRENT_PROCESS_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FFFCu64
+
+pub const REG_SZ: u32 = 1u32
+pub const REG_DWORD: u32 = 4u32
+
+pub const ERROR_BADDB: u32 = 1009u32
+pub const ERROR_REGISTRY_CORRUPT: u32 = 1015u32
+pub const ERROR_NOT_REGISTRY_FILE: u32 = 1017u32
+pub const ERROR_KEY_DELETED: u32 = 1018u32
+pub const ERROR_ACCESS_DISABLED_BY_POLICY: u32 = 1260u32
+pub const ERROR_UNKNOWN_REVISION: u32 = 1305u32
+pub const ERROR_NO_IMPERSONATION_TOKEN: u32 = 1309u32
+pub const ERROR_INVALID_SID: u32 = 1337u32
+pub const ERROR_INVALID_SECURITY_DESCR: u32 = 1338u32
+pub const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346u32
+pub const ERROR_GENERIC_NOT_MAPPED: u32 = 1360u32
+pub const ERROR_BAD_DESCRIPTOR_FORMAT: u32 = 1361u32
+pub const ERROR_NOT_SAME_OBJECT: u32 = 1656u32
+
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45 // 0xC000_00BB
+pub const STATUS_REGISTRY_CORRUPT: i32 = -0x3FFF_FEB4 // 0xC000_014C
+pub const STATUS_KEY_DELETED: i32 = -0x3FFF_FE84 // 0xC000_017C
+
+priv const GUEST_ADDR_MIN: u64 = 0x1000u64
+priv const GUEST_ADDR_MAX: u64 = 0xFFFF_0000_0000_0000u64
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported data symbol descriptor (empty for `kernelbase.dll`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: KernelbaseExtState) -> Vec<DataExport> {
+    []
+}
+
+/// Win64 integer/pointer arguments passed from `x86_interp.InterpStop.HostCall`.
+/// `rsp` points at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Resolved locale metadata returned by `KernelbaseExtHost`.
+@derive(Eq, Show)
+pub struct ResolvedLocale {
+    pub lcid: u32
+    pub bcp47: str
+    pub is_neutral: bool
+}
+
+/// View of the mapped read-only `locale.nls` table returned by `KernelbaseExtHost`.
+@derive(Copy, Eq, Show)
+pub struct LocaleTableView {
+    pub base_va: u64
+    pub generation: u64
+    pub byte_len: u64
+}
+
+/// Probe result for an existing or missing guest `REGF` app-hive file.
+@derive(Eq, Show)
+pub enum AppHiveProbe {
+    Unavailable
+    NotFound { pub parent_exists: bool }
+    Found { pub is_regular_single_link: bool, pub size: u64, pub header512: Vec<u8> }
+    Error(u32)
+}
+
+/// Decoupled host-integration service for OS, VM, registry, security, NLS,
+/// loader, named-pipe, and guest-callback operations outside `win32_rt_base`.
+/// Defaults to fail-closed `KernelbaseExtHost.Unavailable`.
+pub service KernelbaseExtHost default KernelbaseExtHost.Unavailable {
+    // Memory probing & SDK LocalAlloc/LocalFree
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn local_alloc(size: u64) -> u64
+    fn local_free(ptr: u64)
+    fn sha256(data: [u8]) -> Option<Vec<u8>>
+
+    // Guest callback validation & invocation
+    fn valid_callback(addr: u64) -> Option<bool>
+    fn valid_module_callback(hmodule: u64, addr: u64) -> Option<bool>
+    fn call_guest5(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64>
+
+    // Loader, environment, and resources
+    fn process_exe_path() -> Option<str>
+    fn dll_search_dir() -> Option<Option<str>>
+    fn env_get(name: str) -> Option<Option<str>>
+    fn env_generation() -> u32
+    fn expand_env(text: str) -> Option<str>
+    fn system_directory() -> Option<str>
+    fn windows_directory() -> Option<str>
+    fn load_existing_module_addref(dll_path: str) -> Result<u64, u32>
+    fn load_library_datafile(dll_path: str) -> Result<u64, u32>
+    fn free_library(hmodule: u64)
+    fn get_proc_address(hmodule: u64, name: str) -> Option<u64>
+    fn find_resource_data(hmodule: u64, res_type: u32, res_id: u32, lang: u16) -> Result<(u64, u32), u32>
+
+    // Filesystem & MountPointManager
+    fn file_exists(win_path: str) -> Option<bool>
+    fn read_disk_file(win_path: str, max_bytes: u64) -> Option<Vec<u8>>
+    fn probe_app_hive_file(win_path: str) -> AppHiveProbe
+    fn configured_drives_mask() -> u32
+    fn nt_device_to_win32(nt_path: str) -> Option<str>
+    fn validate_mount_folder(display_path: str) -> Result<(), u32>
+    fn notify_mount_point(src_nt: str, tgt_nt: str, adding: bool)
+
+    // Process, handle, memory, display, and counters
+    fn apply_process_affinity(handle: u64, mask: u64) -> Result<u64, u32>
+    fn is_self_process(handle: u64) -> bool
+    fn is_child_process(handle: u64) -> bool
+    fn process_affinity_update_mode() -> u32
+    fn compare_object_handles(first: u64, second: u64) -> i32
+    fn global_handle_bounds() -> (u64, u64)
+    fn integrated_display_inches() -> Option<f64>
+    fn convert_aux_counter(direction: u32, from: u64, to_va: u64, err_va: u64) -> i32
+
+    // Named pipes
+    fn pipe_server_pid(pipe: u64) -> Result<u32, u32>
+    fn pipe_server_sid(pipe: u64) -> Result<u32, u32>
+    fn pipe_client_pid(pipe: u64) -> Result<u32, u32>
+    fn pipe_client_sid(pipe: u64) -> Result<u32, u32>
+    fn pipe_client_computer_name(pipe: u64) -> Result<str, u32>
+    fn is_valid_pipe(pipe: u64) -> Result<(), u32>
+
+    // Timezones
+    fn enum_dynamic_tz(index: u32) -> Result<(Vec<u8>, Vec<u16>), u32>
+    fn on_invalidate_tz_cache()
+
+    // Registry (Win32 + NT)
+    fn reg_override_predef_key(root: u64, target: u64) -> u32
+    fn reg_resolve_key_path(key: u64) -> Result<str, u32>
+    fn reg_get_dword(root: u64, subkey: str, value_name: str) -> Option<u32>
+    fn reg_get_sz_raw(root: u64, subkey: str, value_name: str) -> Result<Vec<u8>, u32>
+    fn reg_set_sz(root: u64, subkey: str, value_name: str, data_utf16_z: [u8]) -> u32
+    fn reg_delete_value(root: u64, subkey: str, value_name: str) -> u32
+    fn nt_open_current_user() -> Result<u64, i32>
+    fn nt_open_key(root: u64, path: str, access: u32) -> Result<u64, i32>
+    fn nt_create_key(root: u64, path: str, access: u32) -> Result<u64, i32>
+    fn nt_query_dword_value(key: u64, value_name: str) -> Result<u32, i32>
+    fn nt_set_dword_value(key: u64, value_name: str, value: u32) -> i32
+    fn nt_enumerate_subkey(key: u64, index: u32) -> Result<str, i32>
+    fn nt_delete_key(key: u64) -> i32
+    fn nt_close_handle(handle: u64)
+
+    // Security & privileges
+    fn has_impersonation_token() -> Result<bool, u32>
+    fn resolve_token(token: u64, access: u32) -> Result<(), u32>
+    fn process_has_privilege(luid: u32) -> bool
+    fn access_check_by_type(
+        sd_va: u64,
+        principal_va: u64,
+        token: u64,
+        desired: u32,
+        sublist_va: u64,
+        sublist_count: u32,
+        mapping_va: u64,
+        priv_va: u64,
+        priv_len_va: u64,
+        granted_va: u64,
+        status_va: u64,
+    ) -> bool
+
+    // NLS, locale, code pages, and ETW
+    fn generated_locale_table() -> Option<LocaleTableView>
+    fn is_allocation_generation_live(base_va: u64, gen: u64) -> bool
+    fn get_nls_codepage_section(cp: u32) -> Result<(u64, u64), i32>
+    fn unmap_view(base_va: u64)
+    fn get_acp() -> u32
+    fn get_user_default_lcid() -> u32
+    fn get_system_default_lcid() -> u32
+    fn get_thread_locale() -> u32
+    fn get_user_default_ui_lang() -> u16
+    fn set_default_locale(user: bool, lcid: u32) -> i32
+    fn invalidate_nls_cache()
+    fn nls_cache_update_count() -> Option<u32>
+    fn resolve_lcid(lcid: u32, allow_neutral: bool) -> Option<ResolvedLocale>
+    fn resolve_locale_tag(tag: str) -> Option<ResolvedLocale>
+    fn lcid_to_locale_name(lcid: u32, allow_neutral: bool) -> Option<str>
+    fn locale_name_to_lcid(name: str) -> Result<u32, i32>
+    fn locale_info_str(lcid: u32, bcp47: str, lctype: u32) -> Option<str>
+    fn get_locale_info_resolved(lcid: u32, bcp47: str, lctype: u32, out_va: u64, cch: i32) -> i32
+    fn installed_ui_languages() -> Vec<str>
+    fn is_table_codepage(cp: u32) -> bool
+    fn wide_to_multibyte(cp: u32, units: [u16]) -> Option<Vec<u8>>
+    fn icu_char_category(ch: u16) -> Option<i8>
+    fn enum_system_locales(callback: u64, flags: u32, unicode: bool, ex: bool, param: u64) -> bool
+    fn enum_calendar_info(callback: u64, has_loc: bool, lcid: u32, bcp47: str, cal: u32, ty: u32, wide: bool, kind: u32, param: u64) -> bool
+    fn enum_date_formats(callback: u64, has_loc: bool, lcid: u32, bcp47: str, flags: u32, wide: bool, kind: u32, param: u64) -> bool
+    fn enum_time_formats(callback: u64, has_loc: bool, lcid: u32, bcp47: str, flags: u32, wide: bool, kind: u32, param: u64) -> bool
+    fn enum_language_group_locales(callback: u64, group: u32, flags: u32, param: u64, unicode: bool) -> bool
+    fn enum_system_code_pages(callback: u64, flags: u32, unicode: bool) -> bool
+    fn enum_system_language_groups(callback: u64, flags: u32, param: u64, unicode: bool) -> bool
+    fn enum_ui_languages(callback: u64, flags: u32, param: u64, unicode: bool) -> bool
+    fn etw_event_register(guid_bytes: [u8]) -> Result<u64, u32>
+    fn etw_event_write(reg_handle: u64, desc_va: u64, count: u32, data_va: u64) -> u32
+    fn etw_event_unregister(reg_handle: u64) -> u32
+}
+
+/// Fail-closed default `KernelbaseExtHost`.
+pub layer KernelbaseExtHost.Unavailable: KernelbaseExtHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn local_alloc(_size: u64) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) {}
+    fn sha256(_data: [u8]) -> Option<Vec<u8>> { .None }
+    fn valid_callback(_addr: u64) -> Option<bool> { .None }
+    fn valid_module_callback(_hmodule: u64, _addr: u64) -> Option<bool> { .None }
+    fn call_guest5(_fp: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> { .None }
+    fn process_exe_path() -> Option<str> { .None }
+    fn dll_search_dir() -> Option<Option<str>> { .None }
+    fn env_get(_name: str) -> Option<Option<str>> { .None }
+    fn env_generation() -> u32 { 0u32 }
+    fn expand_env(_text: str) -> Option<str> { .None }
+    fn system_directory() -> Option<str> { .None }
+    fn windows_directory() -> Option<str> { .None }
+    fn load_existing_module_addref(_dll_path: str) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_MOD_NOT_FOUND) }
+    fn load_library_datafile(_dll_path: str) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_MOD_NOT_FOUND) }
+    fn free_library(_hmodule: u64) {}
+    fn get_proc_address(_hmodule: u64, _name: str) -> Option<u64> { .None }
+    fn find_resource_data(_hmodule: u64, _res_type: u32, _res_id: u32, _lang: u16) -> Result<(u64, u32), u32> { .Err(win32_abi_core.ERROR_RESOURCE_TYPE_NOT_FOUND) }
+    fn file_exists(_win_path: str) -> Option<bool> { .None }
+    fn read_disk_file(_win_path: str, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn probe_app_hive_file(_win_path: str) -> AppHiveProbe { .Unavailable }
+    fn configured_drives_mask() -> u32 { 0u32 }
+    fn nt_device_to_win32(_nt_path: str) -> Option<str> { .None }
+    fn validate_mount_folder(_display_path: str) -> Result<(), u32> { .Err(win32_abi_core.ERROR_PATH_NOT_FOUND) }
+    fn notify_mount_point(_src_nt: str, _tgt_nt: str, _adding: bool) {}
+    fn apply_process_affinity(_handle: u64, _mask: u64) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn is_self_process(handle: u64) -> bool { handle == CURRENT_PROCESS }
+    fn is_child_process(_handle: u64) -> bool { false }
+    fn process_affinity_update_mode() -> u32 { 0u32 }
+    fn compare_object_handles(_first: u64, _second: u64) -> i32 { win32_abi_core.STATUS_NOT_IMPLEMENTED }
+    fn global_handle_bounds() -> (u64, u64) { (0u64, 0u64) }
+    fn integrated_display_inches() -> Option<f64> { .None }
+    fn convert_aux_counter(_direction: u32, _from: u64, _to_va: u64, _err_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn pipe_server_pid(_pipe: u64) -> Result<u32, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn pipe_server_sid(_pipe: u64) -> Result<u32, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn pipe_client_pid(_pipe: u64) -> Result<u32, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn pipe_client_sid(_pipe: u64) -> Result<u32, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn pipe_client_computer_name(_pipe: u64) -> Result<str, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn is_valid_pipe(_pipe: u64) -> Result<(), u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn enum_dynamic_tz(_index: u32) -> Result<(Vec<u8>, Vec<u16>), u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn on_invalidate_tz_cache() {}
+    fn reg_override_predef_key(root: u64, _target: u64) -> u32 {
+        if root == 0u64 { win32_abi_core.ERROR_INVALID_HANDLE } else { win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED }
+    }
+    fn reg_resolve_key_path(_key: u64) -> Result<str, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn reg_get_dword(_root: u64, _subkey: str, _value_name: str) -> Option<u32> { .None }
+    fn reg_get_sz_raw(_root: u64, _subkey: str, _value_name: str) -> Result<Vec<u8>, u32> { .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    fn reg_set_sz(_root: u64, _subkey: str, _value_name: str, _data_utf16_z: [u8]) -> u32 { win32_abi_core.ERROR_ACCESS_DENIED }
+    fn reg_delete_value(_root: u64, _subkey: str, _value_name: str) -> u32 { win32_abi_core.ERROR_FILE_NOT_FOUND }
+    fn nt_open_current_user() -> Result<u64, i32> { .Err(win32_abi_core.STATUS_NOT_IMPLEMENTED) }
+    fn nt_open_key(_root: u64, _path: str, _access: u32) -> Result<u64, i32> { .Err(win32_abi_core.STATUS_OBJECT_NAME_NOT_FOUND) }
+    fn nt_create_key(_root: u64, _path: str, _access: u32) -> Result<u64, i32> { .Err(win32_abi_core.STATUS_NOT_IMPLEMENTED) }
+    fn nt_query_dword_value(_key: u64, _value_name: str) -> Result<u32, i32> { .Err(STATUS_REGISTRY_CORRUPT) }
+    fn nt_set_dword_value(_key: u64, _value_name: str, _value: u32) -> i32 { win32_abi_core.STATUS_ACCESS_DENIED }
+    fn nt_enumerate_subkey(_key: u64, _index: u32) -> Result<str, i32> { .Err(win32_abi_core.STATUS_NO_MORE_ENTRIES) }
+    fn nt_delete_key(_key: u64) -> i32 { win32_abi_core.STATUS_NOT_IMPLEMENTED }
+    fn nt_close_handle(_handle: u64) {}
+    fn has_impersonation_token() -> Result<bool, u32> { .Err(ERROR_NO_IMPERSONATION_TOKEN) }
+    fn resolve_token(_token: u64, _access: u32) -> Result<(), u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn process_has_privilege(_luid: u32) -> bool { false }
+    fn access_check_by_type(
+        _sd_va: u64, _principal_va: u64, _token: u64, _desired: u32,
+        _sublist_va: u64, _sublist_count: u32, _mapping_va: u64,
+        _priv_va: u64, _priv_len_va: u64, _granted_va: u64, _status_va: u64,
+    ) -> bool { false }
+    fn generated_locale_table() -> Option<LocaleTableView> { .None }
+    fn is_allocation_generation_live(_base_va: u64, _gen: u64) -> bool { false }
+    fn get_nls_codepage_section(_cp: u32) -> Result<(u64, u64), i32> { .Err(win32_abi_core.STATUS_OBJECT_NAME_NOT_FOUND) }
+    fn unmap_view(_base_va: u64) {}
+    fn get_acp() -> u32 { 0u32 }
+    fn get_user_default_lcid() -> u32 { 0u32 }
+    fn get_system_default_lcid() -> u32 { 0u32 }
+    fn get_thread_locale() -> u32 { 0u32 }
+    fn get_user_default_ui_lang() -> u16 { 0u16 }
+    fn set_default_locale(_user: bool, _lcid: u32) -> i32 { win32_abi_core.STATUS_NOT_IMPLEMENTED }
+    fn invalidate_nls_cache() {}
+    fn nls_cache_update_count() -> Option<u32> { .None }
+    fn resolve_lcid(_lcid: u32, _allow_neutral: bool) -> Option<ResolvedLocale> { .None }
+    fn resolve_locale_tag(_tag: str) -> Option<ResolvedLocale> { .None }
+    fn lcid_to_locale_name(_lcid: u32, _allow_neutral: bool) -> Option<str> { .None }
+    fn locale_name_to_lcid(_name: str) -> Result<u32, i32> { .Err(win32_abi_core.STATUS_NOT_IMPLEMENTED) }
+    fn locale_info_str(_lcid: u32, _bcp47: str, _lctype: u32) -> Option<str> { .None }
+    fn get_locale_info_resolved(_lcid: u32, _bcp47: str, _lctype: u32, _out_va: u64, _cch: i32) -> i32 { 0i32 }
+    fn installed_ui_languages() -> Vec<str> { [] }
+    fn is_table_codepage(_cp: u32) -> bool { false }
+    fn wide_to_multibyte(_cp: u32, _units: [u16]) -> Option<Vec<u8>> { .None }
+    fn icu_char_category(_ch: u16) -> Option<i8> { .None }
+    fn enum_system_locales(_cb: u64, _f: u32, _u: bool, _e: bool, _p: u64) -> bool { false }
+    fn enum_calendar_info(_cb: u64, _hl: bool, _l: u32, _b: str, _c: u32, _t: u32, _w: bool, _k: u32, _p: u64) -> bool { false }
+    fn enum_date_formats(_cb: u64, _hl: bool, _l: u32, _b: str, _f: u32, _w: bool, _k: u32, _p: u64) -> bool { false }
+    fn enum_time_formats(_cb: u64, _hl: bool, _l: u32, _b: str, _f: u32, _w: bool, _k: u32, _p: u64) -> bool { false }
+    fn enum_language_group_locales(_cb: u64, _g: u32, _f: u32, _p: u64, _u: bool) -> bool { false }
+    fn enum_system_code_pages(_cb: u64, _f: u32, _u: bool) -> bool { false }
+    fn enum_system_language_groups(_cb: u64, _f: u32, _p: u64, _u: bool) -> bool { false }
+    fn enum_ui_languages(_cb: u64, _f: u32, _p: u64, _u: bool) -> bool { false }
+    fn etw_event_register(_guid_bytes: [u8]) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn etw_event_write(_reg_handle: u64, _desc_va: u64, _count: u32, _data_va: u64) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+    fn etw_event_unregister(_reg_handle: u64) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records owned by `KernelbaseExtState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct BemRefEntry {
+    ref_count: u32
+    interface_instance: u64
+    free_callback: u64
+}
+
+@derive(Copy)
+priv struct BemContractEntry {
+    wrapper_va: u64
+    hmodule: u64
+    free_fn: u64
+}
+
+priv struct PathKey {
+    exe_path: str
+    dll_dir: Option<str>
+    safe_dll_mode: bool
+    env_gen: u32
+}
+
+priv struct CachedPathEntry {
+    cookie: u64
+    key: PathKey
+    has_cwd: bool
+    readers: u64
+    va: u64
+}
+
+priv struct PathCacheDomain {
+    active: Option<CachedPathEntry>
+    retired: Map<u64, CachedPathEntry>
+    uncached: Set<u64>
+}
+
+priv fn PathCacheDomain.new() -> PathCacheDomain {
+    PathCacheDomain { active: .None, retired: Map.new(), uncached: Set.new() }
+}
+
+/// Publicly observable timezone cache entry for host/kernel32 callers.
+@derive(Eq, Show)
+pub struct TzCacheSlot {
+    pub insert_time: u64
+    pub expire_time: u64
+    pub registry_gen: u64
+    pub nls_gen: u32
+    pub tz_env: Option<str>
+    pub year: i64
+    pub kind_tag: u8
+    pub key_lower: str
+    pub dynamic_disabled: bool
+    pub tzi: Vec<u8>
+    pub standard_date: Vec<u8>
+    pub daylight_date: Vec<u8>
+    pub has_cutovers: bool
+    pub cutover_dst: i64
+    pub cutover_std: i64
+}
+
+/// 4-slot Win7 `TzSpecificCache` ring buffer owned by `KernelbaseExtState`.
+pub struct TzSpecificCache {
+    pub next_slot: u32
+    pub slots: Vec<Option<TzCacheSlot>>
+    pub registry_gen: u64
+    pub invalidations: u64
+}
+
+pub fn TzSpecificCache.new() -> TzSpecificCache {
+    TzSpecificCache {
+        next_slot: 0u32
+        slots: [.None, .None, .None, .None]
+        registry_gen: 1u64
+        invalidations: 0u64
+    }
+}
+
+priv struct WineLocaleRecord {
+    va: u64
+    lcid: u32
+    bcp47: str
+}
+
+priv struct NamedLocaleNode {
+    va: u64
+    map_size: u64
+    generation: u64
+    table_va: u64
+    table_len: u64
+    locale: ResolvedLocale
+    mirror: Vec<u8>
+    display_en: u64
+    display_native: u64
+}
+
+priv struct MountPointEntry {
+    display: str
+    target_volume: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct WinnlsIndexEntry {
+    key_id: u16
+    base_offset: u16
+    entry_count: u16
+}
+
+priv struct CachedWinnlsIndex {
+    path: str
+    preferred_lang: u16
+    raw_bytes: Vec<u8>
+    table1_ids: Vec<u16>
+    table2_entries: Vec<WinnlsIndexEntry>
+}
+
+/// Owned per-process state for all 96 local `kernelbase.dll` exports.
+/// Zero new `port_guest_mem` TLS or process-global slots. Call `.destroy()`
+/// to release all guest memory allocations idempotently.
+pub struct KernelbaseExtState {
+    priv destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv global_data_va: u64
+    priv invariant_empty_va: u64
+    priv bem_refs: Map<u64, BemRefEntry>
+    priv bem_contracts: Map<u64, BemContractEntry>
+    priv res_id_allocs: Set<u64>
+    priv next_path_cookie: u64
+    priv dll_cache: PathCacheDomain
+    priv exe_cache: PathCacheDomain
+    pub tz_cache: TzSpecificCache
+    priv nls_cache_gen: u32
+    priv wine_locales: Vec<WineLocaleRecord>
+    priv named_nodes: Vec<NamedLocaleNode>
+    priv cp_hash_nodes: Map<u32, u64>
+    priv fallback_names: Map<str, u64>
+    priv interned_names: Map<str, u64>
+    priv mount_points: Map<str, MountPointEntry>
+    priv winnls_cache: Option<CachedWinnlsIndex>
+}
+
+/// Construct a fresh, lazily allocated `KernelbaseExtState` (zero pages mapped).
+pub fn KernelbaseExtState.new() -> KernelbaseExtState {
+    KernelbaseExtState {
+        destroyed: false
+        heap: .None
+        global_data_va: 0u64
+        invariant_empty_va: 0u64
+        bem_refs: Map.new()
+        bem_contracts: Map.new()
+        res_id_allocs: Set.new()
+        next_path_cookie: 1u64
+        dll_cache: PathCacheDomain.new()
+        exe_cache: PathCacheDomain.new()
+        tz_cache: TzSpecificCache.new()
+        nls_cache_gen: 1u32
+        wine_locales: []
+        named_nodes: []
+        cp_hash_nodes: Map.new()
+        fallback_names: Map.new()
+        interned_names: Map.new()
+        mount_points: Map.new()
+        winnls_cache: .None
+    }
+}
+
+/// Return `true` after `KernelbaseExtState.destroy()` has run.
+pub fn KernelbaseExtState.is_destroyed(st: KernelbaseExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the number of recorded guest mount-point notifications.
+pub fn KernelbaseExtState.mount_point_count(st: KernelbaseExtState) -> u64 {
+    st.mount_points.len()
+}
+
+/// Return the total `InvalidateTzSpecificCache` count observed by `st`.
+pub fn KernelbaseExtState.tz_invalidation_count(st: KernelbaseExtState) -> u64 {
+    st.tz_cache.invalidations
+}
+
+/// Release all guest allocations and internal tables owned by `st`. Idempotent.
+pub fn KernelbaseExtState.destroy(mut st: KernelbaseExtState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    for i in 0u64..st.named_nodes.len() {
+        let n = st.named_nodes[i]
+        if n.va != 0u64 && n.map_size != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(n.va, n.map_size)
+        }
+    }
+    st.named_nodes = []
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.global_data_va = 0u64
+    st.invariant_empty_va = 0u64
+    st.bem_refs = Map.new()
+    st.bem_contracts = Map.new()
+    st.res_id_allocs = Set.new()
+    st.dll_cache = PathCacheDomain.new()
+    st.exe_cache = PathCacheDomain.new()
+    st.tz_cache = TzSpecificCache.new()
+    st.wine_locales = []
+    st.cp_hash_nodes = Map.new()
+    st.fallback_names = Map.new()
+    st.interned_names = Map.new()
+    st.mount_points = Map.new()
+    st.winnls_cache = .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal numeric, status, TLS, and unaligned guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+priv fn get_last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn set_last_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn set_last_status(status: i32) needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(teb_va + win32_abi_core.TEB_LAST_STATUS, status.cast_unsigned())
+    }
+}
+
+priv fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_err(code)
+    win32_abi_core.FALSE
+}
+
+priv fn ntstatus_to_win32(status: i32) -> u32 {
+    if status == win32_abi_core.STATUS_SUCCESS { return win32_abi_core.ERROR_SUCCESS }
+    if status == win32_abi_core.STATUS_NOT_IMPLEMENTED { return win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED }
+    if status == STATUS_NOT_SUPPORTED { return win32_abi_core.ERROR_NOT_SUPPORTED }
+    if status == win32_abi_core.STATUS_INVALID_HANDLE { return win32_abi_core.ERROR_INVALID_HANDLE }
+    if status == win32_abi_core.STATUS_INVALID_PARAMETER { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if status == win32_abi_core.STATUS_ACCESS_VIOLATION { return win32_abi_core.ERROR_NOACCESS }
+    if status == win32_abi_core.STATUS_ACCESS_DENIED { return win32_abi_core.ERROR_ACCESS_DENIED }
+    if status == win32_abi_core.STATUS_NO_MEMORY { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    if status == win32_abi_core.STATUS_BUFFER_TOO_SMALL { return win32_abi_core.ERROR_INSUFFICIENT_BUFFER }
+    if status == win32_abi_core.STATUS_OBJECT_NAME_INVALID { return win32_abi_core.ERROR_INVALID_NAME }
+    if status == win32_abi_core.STATUS_OBJECT_NAME_NOT_FOUND { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    if status == win32_abi_core.STATUS_OBJECT_PATH_NOT_FOUND { return win32_abi_core.ERROR_PATH_NOT_FOUND }
+    if status == win32_abi_core.STATUS_NO_MORE_ENTRIES { return win32_abi_core.ERROR_NO_MORE_ITEMS }
+    if status == win32_abi_core.STATUS_PRIVILEGE_NOT_HELD { return win32_abi_core.ERROR_PRIVILEGE_NOT_HELD }
+    if status == STATUS_REGISTRY_CORRUPT { return ERROR_REGISTRY_CORRUPT }
+    if status == STATUS_KEY_DELETED { return ERROR_KEY_DELETED }
+    if status == -0x3FFF_FBFF { return ERROR_NOT_SAME_OBJECT } // 0xC000_0401
+    win32_abi_core.ERROR_MR_MID_NOT_FOUND
+}
+
+priv fn ntstatus_to_win32_teb(status: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_status(status)
+    ntstatus_to_win32(status)
+}
+
+priv fn hresult_from_win32_nz(code: u32) -> i32 {
+    if code == 0u32 { return win32_abi_core.E_FAIL }
+    win32_abi_core.hresult_from_win32(code)
+}
+
+priv fn span_plausible(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return addr == 0u64 || (addr >= GUEST_ADDR_MIN && addr < GUEST_ADDR_MAX) }
+    if addr < GUEST_ADDR_MIN || addr >= GUEST_ADDR_MAX { return false }
+    let .Some(end) = checked_add64(addr, len) else { return false }
+    end <= GUEST_ADDR_MAX
+}
+
+priv fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { KernelbaseExtHost } {
+    if len > 0u64 && !span_plausible(addr, len) { return false }
+    if KernelbaseExtHost.check_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn guest_read_vec(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if len == 0u64 { return .Ok([]) }
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(addr, len, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
+        return .Err(win32_abi_core.ERROR_NOACCESS)
+    }
+    .Ok(move buf)
+}
+
+priv fn guest_write_slice(addr: u64, data: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if data.len() == 0u64 { return .Ok(()) }
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(addr, data.len(), true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    if (try port_guest_mem.write_from(addr, data)).is_err() {
+        return .Err(win32_abi_core.ERROR_NOACCESS)
+    }
+    .Ok(())
+}
+
+priv fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if !guest_accessible(addr, 1u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if !guest_accessible(addr, 2u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if !guest_accessible(addr, 4u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if !guest_accessible(addr, 8u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(addr, 1u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    .Ok(())
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(addr, 2u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    .Ok(())
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(addr, 4u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    .Ok(())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(addr, 8u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    .Ok(())
+}
+
+priv fn win64_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(off) = checked_add64(WIN64_HOST_CALL_STACK_OFFSET, slot_off) else { return 0u64 }
+            let .Some(addr) = checked_add64(a.rsp, off) else { return 0u64 }
+            match guest_rd_u64(addr) {
+                .Ok(v) => v
+                .Err(_) => 0u64
+            }
+        }
+    }
+}
+
+priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    let out: Vec<u16> = []
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let u = match guest_rd_u16(cur) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+}
+
+priv fn read_guest_ansi_bytes(addr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    let out: Vec<u8> = []
+    for i in 0u64..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let b = match guest_rd_u8(cur) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if b == 0u8 { return .Ok(move out) }
+        out.push(b)
+    }
+    .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+}
+
+priv fn u16_units_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        out.push_u16_le(units[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u16_units_to_str(units: [u16]) -> Result<str, u32> {
+    let raw = u16_units_to_le_bytes(units)
+    match (try win32_rt_base.utf16le_to_utf8(raw.view_of())) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn read_guest_wide_str(addr: u64, max_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let units = match read_guest_wide_units(addr, max_units) {
+        .Ok(u) => move u
+        .Err(e) => return .Err(e)
+    }
+    u16_units_to_str(units.view_of())
+}
+
+priv fn read_guest_name(addr: u64, wide: bool, max_len: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if wide {
+        return read_guest_wide_str(addr, max_len)
+    }
+    let raw = match read_guest_ansi_bytes(addr, max_len) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    .Ok(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn write_u16_units(dst: u64, units: [u16]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let raw = u16_units_to_le_bytes(units)
+    guest_write_slice(dst, raw.view_of())
+}
+
+priv fn push_u16_le_vec(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le_vec(mut out: Vec<u8>, v: u64) {
+    push_u32_le_vec(mut out, low_u32(v))
+    push_u32_le_vec(mut out, low_u32(v >> 32u64))
+}
+
+priv fn slice_rd_u16(b: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(std.bytes.load_u16_le(b, off))
+}
+
+priv fn slice_rd_u32(b: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(std.bytes.load_u32_le(b, off))
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_prefix_ci(s: str, prefix: str) -> Option<str> {
+    if s.len() < prefix.len() { return .None }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return .None
+        }
+    }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    v
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn format_hex_lower_u32(v: u32) -> str {
+    if v == 0u32 { return "0" }
+    let digits: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let rev: Vec<u8> = []
+    let x = v
+    while x != 0u32 {
+        rev.push(digits[(x & 0xFu32).to_u64()])
+        x = x >> 4u32
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    (try out.to_str()).ok() ?? "0"
+}
+
+priv fn upcase_bmp_unit(u: u16) -> u16 {
+    if u >= 0x0061u16 && u <= 0x007Au16 { return u - 0x0020u16 }
+    if u >= 0x00E0u16 && u <= 0x00F6u16 { return u - 0x0020u16 }
+    if u >= 0x00F8u16 && u <= 0x00FEu16 { return u - 0x0020u16 }
+    if u == 0x00FFu16 { return 0x0178u16 }
+    if u >= 0x03B1u16 && u <= 0x03C1u16 { return u - 0x0020u16 }
+    if u >= 0x03C3u16 && u <= 0x03CBu16 { return u - 0x0020u16 }
+    if u >= 0x0430u16 && u <= 0x044Fu16 { return u - 0x0020u16 }
+    if u >= 0xFF41u16 && u <= 0xFF5Au16 { return u - 0x0020u16 }
+    u
+}
+
+priv fn alloc_zeroed(mut st: KernelbaseExtState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let heap = match std.mem.take(mut st.heap) {
+        .Some(h) => move h
+        .None => match (try win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64)) {
+            .Ok(h) => move h
+            .Err(_) => return 0u64
+        }
+    }
+    let ptr = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)).ok() ?? 0u64
+    st.heap = .Some(move heap)
+    ptr
+}
+
+priv fn alloc_bytes(mut st: KernelbaseExtState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ptr = alloc_zeroed(mut st, data.len())
+    if ptr == 0u64 { return 0u64 }
+    if data.len() > 0u64 {
+        if (try port_guest_mem.write_from(ptr, data)).is_err() {
+            free_block(mut st, ptr)
+            return 0u64
+        }
+    }
+    ptr
+}
+
+priv fn free_block(mut st: KernelbaseExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    if std.mem.take(mut st.heap) is .Some(heap) {
+        let _ = (try heap.free(ptr)).is_ok()
+        st.heap = .Some(move heap)
+    }
+}

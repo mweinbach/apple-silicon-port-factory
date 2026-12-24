@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/kernelbase/{calendar507,locale387,nls238}.rs,
+// crates/win32-rt/src/kernel32/nls_more.rs, and
+// crates/win32-rt/src/kernel32/string/{ctype,internal,internal/named511}.rs.
+// Wine 12.0-rc2 dlls/kernelbase/locale.c and tools/make_unicode:
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2000, 2002, 2019 Alexandre Julliard, 2003 Jon Griffiths,
+// 2005 Dmitry Timoshkov; ReactOS dll/win32/kernel32/winnls/string/nls.c;
+// see THIRD_PARTY_NOTICES.md.
+
+/// Character-class predicates (`IsChar{Blank,Cntrl,Digit,Punct,XDigit}W`),
+/// code-page registry lookup (`GetCPFileNameFromRegistry`,
+/// `NlsGetCacheUpdateCount`), locale token caches (`NlsValidateLocale`,
+/// `GetNamedLocaleHashNode`), Gregorian calendar helpers (`GetCalendar`,
+/// `GetEraNameCountedString`, `GetPtrCalData`, `GetPtrCalDataArray`),
+/// `GetLocaleInfoHelper`, `GetFallbackDisplayName`, `GetUserInfo`, and
+/// `GetUserInfoWord`.
+namespace win32_kernelbase_ext
+
+priv const C1_UPPER: u16 = 0x0001u16
+priv const C1_LOWER: u16 = 0x0002u16
+priv const C1_DIGIT: u16 = 0x0004u16
+priv const C1_SPACE: u16 = 0x0008u16
+priv const C1_PUNCT: u16 = 0x0010u16
+priv const C1_CNTRL: u16 = 0x0020u16
+priv const C1_BLANK: u16 = 0x0040u16
+priv const C1_XDIGIT: u16 = 0x0080u16
+priv const C1_ALPHA: u16 = 0x0100u16
+priv const C1_DEFINED: u16 = 0x0200u16
+
+priv const LOCALE_USER_DEFAULT: u32 = 0x0400u32
+priv const LOCALE_SYSTEM_DEFAULT: u32 = 0x0800u32
+priv const LOCALE_CUSTOM_DEFAULT: u32 = 0x0C00u32
+priv const LOCALE_CUSTOM_UNSPECIFIED: u32 = 0x1000u32
+priv const LOCALE_CUSTOM_UI_DEFAULT: u32 = 0x1400u32
+priv const LOCALE_ALLOW_NEUTRAL_NAMES: u32 = 0x0800_0000u32
+priv const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000u32
+priv const LOCALE_SENGLISHDISPLAYNAME: u32 = 0x0072u32
+priv const LOCALE_SNATIVEDISPLAYNAME: u32 = 0x0073u32
+priv const LOCALE_ICALENDARTYPE: u32 = 0x1009u32
+priv const LANG_ENGLISH: u16 = 0x0009u16
+
+priv const MAX_NAMED_LOCALE_NODES: u64 = 1024u64
+priv const NAMED_NODE_SIZE: u64 = 0x70u64
+priv const MAX_FALLBACK_ENTRIES: u64 = 4096u64
+priv const CP_REG_SUBKEY: str = r"SYSTEM\CurrentControlSet\Control\Nls\CodePage"
+priv const INTL_REG_SUBKEY: str = r"Control Panel\International"
+priv const INTL_WORLD_REG_SUBKEY: str = r"Control Panel\International\🌎🌏🌍"
+
+// ---------------------------------------------------------------------------
+// CT_CTYPE1 & IsChar*W
+// ---------------------------------------------------------------------------
+
+priv fn recent_ctype1(c: u16) -> u16 {
+    if c == 0x0558u16 || c == 0x058Bu16 || c == 0x058Cu16 || c == 0x208Fu16
+        || (c >= 0x209Du16 && c <= 0x209Fu16)
+    {
+        return C1_DEFINED | C1_ALPHA
+    }
+    if c == 0x05C8u16 || c == 0x05C9u16 || c == 0x0B53u16 || c == 0x0B54u16
+        || c == 0x1ADEu16 || c == 0x1ADFu16 || (c >= 0x1AECu16 && c <= 0x1AF0u16)
+        || (c >= 0x20C2u16 && c <= 0x20C4u16)
+    {
+        return C1_DEFINED
+    }
+    if c >= 0x2E60u16 && c <= 0x2E63u16 {
+        return C1_DEFINED | C1_PUNCT
+    }
+    if c == 0xA7DDu16 || c == 0xA7E2u16 || c == 0xAB6Cu16 || c == 0xAB6Du16 {
+        return C1_DEFINED | C1_ALPHA | C1_UPPER
+    }
+    0u16
+}
+
+priv fn ctype1(c: u16) -> u16 needs { KernelbaseExtHost } {
+    if c < 128u16 {
+        let b = c.to_u8()
+        let bits = if b >= 65u8 && b <= 70u8 {
+            C1_ALPHA | C1_UPPER | C1_XDIGIT
+        } else if b >= 97u8 && b <= 102u8 {
+            C1_ALPHA | C1_LOWER | C1_XDIGIT
+        } else if b >= 71u8 && b <= 90u8 {
+            C1_ALPHA | C1_UPPER
+        } else if b >= 103u8 && b <= 122u8 {
+            C1_ALPHA | C1_LOWER
+        } else if b >= 48u8 && b <= 57u8 {
+            C1_DIGIT | C1_XDIGIT
+        } else if b == 9u8 {
+            C1_SPACE | C1_CNTRL | C1_BLANK
+        } else if b >= 10u8 && b <= 13u8 {
+            C1_SPACE | C1_CNTRL
+        } else if b == 32u8 {
+            C1_SPACE | C1_BLANK
+        } else if b < 32u8 || b == 127u8 {
+            C1_CNTRL
+        } else {
+            C1_PUNCT
+        }
+        return C1_DEFINED | bits
+    }
+    let .Some(cat) = KernelbaseExtHost.icu_char_category(c) else { return 0u16 }
+    if c >= 0xE000u16 && c <= 0xF8FFu16 { return C1_DEFINED }
+    if cat == 0i8 { return recent_ctype1(c) }
+    let base: u16 = match cat {
+        1i8 => C1_UPPER | C1_ALPHA
+        2i8 => C1_LOWER | C1_ALPHA
+        3i8 => C1_UPPER | C1_LOWER | C1_ALPHA
+        4i8 | 5i8 | 10i8 => C1_ALPHA
+        9i8 => C1_DIGIT
+        12i8 | 13i8 | 14i8 => C1_SPACE
+        15i8 | 16i8 => C1_CNTRL
+        19i8 | 20i8 | 21i8 | 22i8 | 23i8 | 28i8 | 29i8 => C1_PUNCT
+        _ => 0u16
+    }
+    let ty = C1_DEFINED | base
+    if c == 0x0E31u16 || (c >= 0x0E34u16 && c <= 0x0E3Au16)
+        || (c >= 0x0E47u16 && c <= 0x0E4Eu16) || c == 0x1885u16 || c == 0x1886u16
+    {
+        ty |= C1_ALPHA
+    }
+    if c == 0x00AAu16 || c == 0x00BAu16 || c == 0x2071u16 || c == 0x207Fu16 { ty |= C1_LOWER }
+    if c == 0x00B2u16 || c == 0x00B3u16 || c == 0x00B9u16 { ty |= C1_DIGIT }
+    if (c >= 0x00A2u16 && c <= 0x00BEu16) || c == 0x00D7u16 || c == 0x00F7u16 { ty |= C1_PUNCT }
+    if c == 0x0085u16 { ty |= C1_SPACE }
+    if c == 0x00A0u16 || c == 0x3000u16 || c == 0xFEFFu16 { ty |= C1_BLANK }
+    if (c >= 0xFF10u16 && c <= 0xFF19u16) || (c >= 0xFF21u16 && c <= 0xFF26u16)
+        || (c >= 0xFF41u16 && c <= 0xFF46u16)
+    {
+        ty |= C1_XDIGIT
+    }
+    ty
+}
+
+priv fn op_is_char_mask(ch: u16, mask: u16) -> i32 needs { KernelbaseExtHost } {
+    if (ctype1(ch) & mask) != 0u16 { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// GetCPFileNameFromRegistry & NlsGetCacheUpdateCount
+// ---------------------------------------------------------------------------
+
+priv fn decode_reg_sz_units(raw: [u8]) -> Option<Vec<u16>> {
+    if raw.len() < 2u64 || (raw.len() & 1u64) != 0u64 { return .None }
+    let last = std.bytes.load_u16_le(raw, raw.len() - 2u64)
+    if last != 0u16 { return .None }
+    let count = raw.len() / 2u64 - 1u64
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let u = std.bytes.load_u16_le(raw, i * 2u64)
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    .Some(move out)
+}
+
+priv fn op_get_cp_filename_from_registry(
+    cp: u32,
+    out_va: u64,
+    out_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if cp == 0u32 { return win32_abi_core.FALSE }
+    let key = ""
+    std.text.push_u64(mut key, cp.to_u64())
+    let units: Vec<u16> = match KernelbaseExtHost.reg_get_sz_raw(HKLM, CP_REG_SUBKEY, key) {
+        .Ok(raw) => {
+            let .Some(u) = decode_reg_sz_units(raw.view_of()) else { return win32_abi_core.FALSE }
+            if u.is_empty() { return win32_abi_core.FALSE }
+            move u
+        }
+        .Err(e) if e == win32_abi_core.ERROR_FILE_NOT_FOUND || e == win32_abi_core.ERROR_PATH_NOT_FOUND => {
+            if cp < 4u32 || cp > 65535u32 || cp == 42u32 || !KernelbaseExtHost.is_table_codepage(cp) {
+                return win32_abi_core.FALSE
+            }
+            let num = ""
+            if cp < 10u32 { num.push("00") } else if cp < 100u32 { num.push("0") }
+            std.text.push_u64(mut num, cp.to_u64())
+            let fname = "c_"
+            fname.push(num)
+            fname.push(".nls")
+            win32_rt_base.utf8_to_utf16_units(fname)
+        }
+        .Err(_) => return win32_abi_core.FALSE
+    }
+    if out_va == 0u64 { return win32_abi_core.TRUE }
+    if out_size == 0u32 { return fail_bool(win32_abi_core.ERROR_INSUFFICIENT_BUFFER) }
+    let max_copy = (out_size - 1u32).to_u64()
+    let copy_len = if units.len() < max_copy { units.len() } else { max_copy }
+    let raw = std.bytes.Bytes.with_capacity((copy_len + 1u64) * 2u64)
+    for i in 0u64..copy_len { raw.push_u16_le(units[i]) }
+    raw.push_u16_le(0u16)
+    if guest_write_slice(out_va, raw.view_of()) is .Err(e) { return fail_bool(e) }
+    win32_abi_core.TRUE
+}
+
+priv fn op_nls_get_cache_update_count(st: KernelbaseExtState) -> u32 needs { KernelbaseExtHost } {
+    KernelbaseExtHost.nls_cache_update_count() ?? st.nls_cache_gen
+}
+
+// ---------------------------------------------------------------------------
+// Locale table, NlsValidateLocale, GetNamedLocaleHashNode, shared lookup
+// ---------------------------------------------------------------------------
+
+priv fn tbl_u16(tbl: LocaleTableView, off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > tbl.byte_len { return .None }
+    let .Some(addr) = checked_add64(tbl.base_va, off) else { return .None }
+    match guest_rd_u16(addr) {
+        .Ok(v) => .Some(v.to_u64())
+        .Err(_) => .None
+    }
+}
+
+priv fn tbl_u32(tbl: LocaleTableView, off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > tbl.byte_len { return .None }
+    let .Some(addr) = checked_add64(tbl.base_va, off) else { return .None }
+    match guest_rd_u32(addr) {
+        .Ok(v) => .Some(v.to_u64())
+        .Err(_) => .None
+    }
+}
+
+priv fn locale_string_pool_va() -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let .Some(tbl) = KernelbaseExtHost.generated_locale_table() else { return .None }
+    let .Some(pool) = tbl_u32(tbl, 0x40u64) else { return .None }
+    checked_add64(tbl.base_va, pool)
+}
+
+priv fn parse_u16_opt(s: str) -> Option<u16> {
+    if s.is_empty() { return .None }
+    let .Some(v) = parse_u64_opt(s) else { return .None }
+    if v > 0xFFFFu64 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn build_wine_locale_record(loc: ResolvedLocale) -> Vec<u8> needs { KernelbaseExtHost } {
+    let data = Vec.zeroed_u8(0x148u64)
+    let id16 = (loc.lcid & 0xFFFFu32).to_u16()
+    let _ = (try port_bytes.write_u16_le(mut data.view_of_mut(), 8u64, id16)).is_ok()
+    let _ = (try port_bytes.write_u16_le(mut data.view_of_mut(), 0x18u64, if loc.is_neutral { 0u16 } else { 1u16 })).is_ok()
+    let _ = (try port_bytes.write_u16_le(mut data.view_of_mut(), 0x6Cu64, id16)).is_ok()
+    let pairs: [(u64, u32); 16] = [
+        (0x0Cu64, 0x11u32), (0x0Eu64, 0x1010u32), (0x10u64, 0x19u32), (0x12u64, 0x1Bu32),
+        (0x14u64, 0x1Cu32), (0x16u64, 0x12u32), (0x1Au64, 0x100Cu32), (0x1Cu64, 0x100Du32),
+        (0x1Eu64, 5u32), (0x20u64, 0xDu32), (0x22u64, 0x1014u32), (0x6Eu64, 0x1004u32),
+        (0x70u64, 11u32), (0x72u64, 0x1011u32), (0x74u64, 0x1012u32), (0xE2u64, 0x70u32),
+    ]
+    for i in 0u64..16u64 {
+        if KernelbaseExtHost.locale_info_str(loc.lcid, loc.bcp47, pairs[i].1) is .Some(txt) {
+            if parse_u16_opt(txt) is .Some(n) {
+                let _ = (try port_bytes.write_u16_le(mut data.view_of_mut(), pairs[i].0, n)).is_ok()
+            }
+        }
+    }
+    move data
+}
+
+priv fn named_node_is_live(n: NamedLocaleNode) -> bool needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if !KernelbaseExtHost.is_allocation_generation_live(n.table_va, n.generation) {
+        return false
+    }
+    if !guest_accessible(n.table_va, n.table_len, false) { return false }
+    let .Ok(cur) = guest_read_vec(n.va, NAMED_NODE_SIZE) else { return false }
+    if cur.len() != n.mirror.len() { return false }
+    for i in 0u64..cur.len() {
+        if cur[i] != n.mirror[i] { return false }
+    }
+    true
+}
+
+priv fn lookup_named_node(st: KernelbaseExtState, token: u64) -> Option<(ResolvedLocale, u64, u64)> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    for i in 0u64..st.named_nodes.len() {
+        let n = st.named_nodes[i]
+        if n.va == token {
+            if named_node_is_live(n) {
+                return .Some((
+                    ResolvedLocale { lcid: n.locale.lcid, bcp47: n.locale.bcp47.clone(), is_neutral: n.locale.is_neutral },
+                    n.display_en,
+                    n.display_native,
+                ))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn lookup_wine_locale(st: KernelbaseExtState, token: u64) -> Option<ResolvedLocale> {
+    for i in 0u64..st.wine_locales.len() {
+        let r = st.wine_locales[i]
+        if r.va == token {
+            return .Some(ResolvedLocale { lcid: r.lcid, bcp47: r.bcp47.clone(), is_neutral: false })
+        }
+    }
+    .None
+}
+
+priv fn lookup_any_locale_token(st: KernelbaseExtState, token: u64) -> Option<ResolvedLocale> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if lookup_wine_locale(st, token) is .Some(loc) { return .Some(move loc) }
+    if lookup_named_node(st, token) is .Some((loc, _, _)) { return .Some(move loc) }
+    .None
+}
+
+priv fn validate_locale_internal(mut st: KernelbaseExtState, original: u32, flags: u32) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let value = if original == LOCALE_SYSTEM_DEFAULT {
+        KernelbaseExtHost.get_system_default_lcid()
+    } else if original == 0u32 || original == LOCALE_USER_DEFAULT || original == LOCALE_CUSTOM_DEFAULT || original == LOCALE_CUSTOM_UNSPECIFIED {
+        KernelbaseExtHost.get_user_default_lcid()
+    } else if original == LOCALE_CUSTOM_UI_DEFAULT {
+        KernelbaseExtHost.get_user_default_ui_lang().to_u32()
+    } else {
+        original
+    }
+    let allow_neutral = (flags & LOCALE_ALLOW_NEUTRAL_NAMES) != 0u32
+    let .Some(loc) = KernelbaseExtHost.resolve_lcid(value, allow_neutral) else { return .None }
+    for i in 0u64..st.wine_locales.len() {
+        let r = st.wine_locales[i]
+        if r.lcid == loc.lcid && r.bcp47 == loc.bcp47 {
+            return .Some((value, r.va))
+        }
+    }
+    let rec = build_wine_locale_record(ResolvedLocale { lcid: loc.lcid, bcp47: loc.bcp47.clone(), is_neutral: loc.is_neutral })
+    let va = alloc_bytes(mut st, rec.view_of())
+    if va == 0u64 { return .None }
+    st.wine_locales.push(WineLocaleRecord { va, lcid: loc.lcid, bcp47: loc.bcp47.clone() })
+    .Some((value, va))
+}
+
+priv fn op_nls_validate_locale(mut st: KernelbaseExtState, id_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let .Ok(original) = guest_rd_u32(id_va) else { return 0u64 }
+    let value = if original == LOCALE_SYSTEM_DEFAULT {
+        KernelbaseExtHost.get_system_default_lcid()
+    } else if original == 0u32 || original == LOCALE_USER_DEFAULT || original == LOCALE_CUSTOM_DEFAULT || original == LOCALE_CUSTOM_UNSPECIFIED {
+        KernelbaseExtHost.get_user_default_lcid()
+    } else if original == LOCALE_CUSTOM_UI_DEFAULT {
+        KernelbaseExtHost.get_user_default_ui_lang().to_u32()
+    } else {
+        original
+    }
+    if original != value && !guest_accessible(id_va, 4u64, true) { return 0u64 }
+    let .Some((resolved, va)) = validate_locale_internal(mut st, original, flags) else { return 0u64 }
+    if original != resolved && guest_wr_u32(id_va, resolved).is_err() { return 0u64 }
+    va
+}
+
+priv fn tbl_counted_string_va(tbl: LocaleTableView, pool: u64, rec_off: u64, field: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let .Some(rel) = tbl_u32(tbl, rec_off + field) else { return .None }
+    let .Some(rel2) = checked_mul64(rel, 2u64) else { return .None }
+    let .Some(start) = checked_add64(pool, rel2) else { return .None }
+    let .Some(cnt) = tbl_u16(tbl, start) else { return .None }
+    let .Some(end_rel) = checked_mul64(cnt + 1u64, 2u64) else { return .None }
+    let .Some(end) = checked_add64(start, end_rel) else { return .None }
+    let .Some(nul) = tbl_u16(tbl, end) else { return .None }
+    if nul != 0u64 { return .None }
+    checked_add64(tbl.base_va, start)
+}
+
+priv fn op_get_named_locale_hash_node(mut st: KernelbaseExtState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let saved = get_last_err()
+    let result = find_named_locale_node(mut st, name_va) ?? 0u64
+    set_last_err(saved)
+    result
+}
+
+priv fn find_named_locale_node(mut st: KernelbaseExtState, name_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let loc: ResolvedLocale = if name_va == 0u64 {
+        let .Some(l) = KernelbaseExtHost.resolve_lcid(KernelbaseExtHost.get_user_default_lcid(), false) else { return .None }
+        move l
+    } else {
+        let .Ok(text) = read_guest_wide_str(name_va, 85u64) else { return .None }
+        if eq_ascii_ci(text, "!x-sys-default-locale") {
+            let .Some(l) = KernelbaseExtHost.resolve_lcid(KernelbaseExtHost.get_system_default_lcid(), false) else { return .None }
+            move l
+        } else {
+            let .Some(tloc) = KernelbaseExtHost.resolve_locale_tag(text) else { return .None }
+            let .Some(l) = KernelbaseExtHost.resolve_lcid(tloc.lcid, false) else { return .None }
+            if !eq_ascii_ci(l.bcp47, text) { return .None }
+            move l
+        }
+    }
+    let id = loc.lcid
+    if id > 0xFFFFu32 || id == 0x040Au32 || id == 0x1000u32 { return .None }
+    let .Some(tbl) = KernelbaseExtHost.generated_locale_table() else { return .None }
+    for i in 0u64..st.named_nodes.len() {
+        let n = st.named_nodes[i]
+        if n.generation == tbl.generation && n.locale.lcid == id && named_node_is_live(n) {
+            return .Some(n.va)
+        }
+    }
+    if st.named_nodes.len() >= MAX_NAMED_LOCALE_NODES { return .None }
+    let .Some(index_off) = tbl_u32(tbl, 0x2Cu64) else { return .None }
+    let .Some(count) = tbl_u16(tbl, 0x1Eu64) else { return .None }
+    let .Some(rec_base) = tbl_u32(tbl, 0x24u64) else { return .None }
+    let .Some(rec_stride) = tbl_u16(tbl, 0x22u64) else { return .None }
+    let .Some(pool) = tbl_u32(tbl, 0x40u64) else { return .None }
+    let rec_idx_opt: Option<u64> = .None
+    for i in 0u64..count {
+        let .Some(eid) = tbl_u32(tbl, index_off + i * 8u64) else { return .None }
+        if eid == id.to_u64() {
+            let .Some(slot) = tbl_u16(tbl, index_off + i * 8u64 + 4u64) else { return .None }
+            rec_idx_opt = .Some(slot)
+            break
+        }
+    }
+    let .Some(rec_idx) = rec_idx_opt else { return .None }
+    let rec_off = rec_base + rec_idx * rec_stride
+    let .Some(end_rec) = checked_add64(rec_off, 0x148u64) else { return .None }
+    if end_rec > tbl.byte_len { return .None }
+    let .Some(specific_w) = tbl_u16(tbl, rec_off + 0x18u64) else { return .None }
+    if (specific_w & 1u64) == 0u64 { return .None }
+    let .Some(canon_c) = tbl_counted_string_va(tbl, pool, rec_off, 0u64) else { return .None }
+    let .Some(parent_c) = tbl_counted_string_va(tbl, pool, rec_off, 0xB8u64) else { return .None }
+    let .Some(disp_en) = tbl_counted_string_va(tbl, pool, rec_off, 0xECu64) else { return .None }
+    let .Some(disp_nat) = tbl_counted_string_va(tbl, pool, rec_off, 0xF0u64) else { return .None }
+    let .Some(ver_off) = tbl_u32(tbl, 0u64) else { return .None }
+    let .Some(version) = tbl_u32(tbl, ver_off) else { return .None }
+    let .Some(attr0) = tbl_u16(tbl, rec_off + 0x0Au64) else { return .None }
+    let .Some(attr1_w) = tbl_u16(tbl, rec_off + 0x7Au64) else { return .None }
+    let attrs = attr0 | ((attr1_w & 0xFFu64) << 16u64) | (((attr1_w >> 8u64) & 0xFFu64) << 32u64)
+    let canonical = canon_c + 2u64
+    let parent = parent_c + 2u64
+    let ps = port_guest_mem.page_size()
+    let map_size = if ps == 0u64 { 4096u64 } else { ps }
+    let base = (try port_guest_mem.vm_alloc(0u64, map_size, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if base == 0u64 { return .None }
+    let words: [u64; 14] = [
+        id.to_u64(), canonical, canonical, parent, canonical,
+        tbl.base_va + rec_off, tbl.base_va + pool, tbl.base_va + rec_off, tbl.base_va + pool,
+        version | (0x21u64 << 32u64), attrs, 0u64, 0u64, base,
+    ]
+    let mirror: Vec<u8> = Vec.with_capacity(NAMED_NODE_SIZE)
+    for i in 0u64..14u64 { push_u64_le_vec(mut mirror, words[i]) }
+    if (try port_guest_mem.write_from(base, mirror.view_of())).is_err()
+        || (try port_guest_mem.vm_protect(base, map_size, port_guest_mem.PROT_READ)).is_err()
+    {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, map_size)
+        return .None
+    }
+    st.named_nodes.push(NamedLocaleNode {
+        va: base
+        map_size
+        generation: tbl.generation
+        table_va: tbl.base_va
+        table_len: tbl.byte_len
+        locale: move loc
+        mirror: move mirror
+        display_en: disp_en
+        display_native: disp_nat
+    })
+    .Some(base)
+}
+
+// ---------------------------------------------------------------------------
+// Calendar helpers (calendar507.rs)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_cal_id_507(cal: u32) -> bool {
+    (cal >= 1u32 && cal <= 2u32) || (cal >= 4u32 && cal <= 23u32)
+}
+
+priv fn op_get_calendar(cal: u32) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if cal != 1u32 { return 0u64 }
+    let .Some(tbl) = KernelbaseExtHost.generated_locale_table() else { return 0u64 }
+    let .Some(cal_off) = tbl_u32(tbl, 0x3Cu64) else { return 0u64 }
+    let .Some(pool_off) = tbl_u32(tbl, 0x40u64) else { return 0u64 }
+    if cal_off > pool_off || pool_off > tbl.byte_len { return 0u64 }
+    checked_add64(tbl.base_va, cal_off) ?? 0u64
+}
+
+priv fn op_get_era_name_counted_string(cal: u32, info_va: u64, era: u32, kind: u32) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if cal != 1u32 || era != 1u32 || info_va == 0u64 { return 0u64 }
+    let field = if kind == 4u32 { 0x10u64 } else if kind == 0x39u32 { 0x30u64 } else { return 0u64 }
+    let .Some(tbl) = KernelbaseExtHost.generated_locale_table() else { return 0u64 }
+    let .Some(cal_off) = tbl_u32(tbl, 0x3Cu64) else { return 0u64 }
+    let .Some(pool_off) = tbl_u32(tbl, 0x40u64) else { return 0u64 }
+    if cal_off > pool_off || pool_off > tbl.byte_len { return 0u64 }
+    let .Some(rec_va) = checked_add64(tbl.base_va, cal_off) else { return 0u64 }
+    if rec_va != info_va { return 0u64 }
+    if cal_off + field + 4u64 > pool_off { return 0u64 }
+    let .Some(arr_rel) = tbl_u32(tbl, cal_off + field) else { return 0u64 }
+    let .Some(arr_off) = checked_add64(pool_off, arr_rel * 2u64) else { return 0u64 }
+    let .Some(cnt) = tbl_u16(tbl, arr_off) else { return 0u64 }
+    if cnt != 1u64 { return 0u64 }
+    let .Some(txt_rel) = tbl_u32(tbl, arr_off + 2u64) else { return 0u64 }
+    let .Some(txt_off) = checked_add64(pool_off, txt_rel * 2u64) else { return 0u64 }
+    let .Some(tlen) = tbl_u16(tbl, txt_off) else { return 0u64 }
+    let .Some(tend) = checked_add64(txt_off, 4u64 + 2u64 * tlen) else { return 0u64 }
+    if tend > tbl.byte_len { return 0u64 }
+    checked_add64(tbl.base_va, txt_off) ?? 0u64
+}
+
+priv fn op_get_ptr_cal_data_array(cal: u32, pool_va: u64, offset: u32) -> u64 needs { KernelbaseExtHost } {
+    if !is_valid_cal_id_507(cal) || pool_va == 0u64 { return 0u64 }
+    let .Some(addr) = checked_add64(pool_va, offset.to_u64() * 2u64) else { return 0u64 }
+    if guest_accessible(addr, 2u64, false) { addr } else { 0u64 }
+}
+
+priv fn op_get_ptr_cal_data(cal: u32, pool_va: u64, offsets_va: u64, index: u16) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if offsets_va < 2u64 || index == 0u16 { return 0u64 }
+    let .Ok(cnt) = guest_rd_u16(offsets_va - 2u64) else { return 0u64 }
+    if index > cnt { return 0u64 }
+    let .Some(slot) = checked_add64(offsets_va, (index - 1u16).to_u64() * 4u64) else { return 0u64 }
+    let .Ok(off) = guest_rd_u32(slot) else { return 0u64 }
+    op_get_ptr_cal_data_array(cal, pool_va, off)
+}
+
+// ---------------------------------------------------------------------------
+// GetLocaleInfoHelper & GetFallbackDisplayName (locale387.rs)
+// ---------------------------------------------------------------------------
+
+priv fn is_verified_cal_override(cal: u16) -> bool {
+    (cal >= 1u16 && cal <= 12u16) || cal == 22u16 || cal == 23u16
+}
+
+priv fn op_get_locale_info_helper(
+    st: KernelbaseExtState,
+    token: u64,
+    lctype: u32,
+    out_va: u64,
+    cch: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let .Some(loc) = lookup_any_locale_token(st, token) else {
+        set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if cch < 0i32 || (cch > 0i32 && out_va == 0u64) {
+        set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if (lctype & 0x0F00_0000u32) != 0u32 {
+        set_last_err(win32_abi_core.ERROR_INVALID_FLAGS)
+        return 0i32
+    }
+    let cal_ovr = (lctype & 0x00FF_0000u32) >> 16u32
+    if cal_ovr != 0u32 && cal_ovr != 1u32 {
+        set_last_err(win32_abi_core.ERROR_INVALID_FLAGS)
+        return 0i32
+    }
+    let normalized = lctype & (0x00FF_0000u32 ^ std.u32.MAX)
+    if (normalized & 0xFFFFu32) == LOCALE_ICALENDARTYPE && (normalized & LOCALE_NOUSEROVERRIDE) == 0u32 {
+        let valid = match KernelbaseExtHost.locale_info_str(loc.lcid, loc.bcp47, LOCALE_ICALENDARTYPE) {
+            .Some(s) => match parse_u16_opt(s) {
+                .Some(n) => is_verified_cal_override(n)
+                .None => false
+            }
+            .None => false
+        }
+        if !valid { normalized |= LOCALE_NOUSEROVERRIDE }
+    }
+    if cch > 0i32 {
+        let byte_len = cch.cast_unsigned().to_u64() * 2u64
+        if !guest_accessible(out_va, byte_len, true) {
+            set_last_err(win32_abi_core.ERROR_NOACCESS)
+            return 0i32
+        }
+    }
+    let saved = get_last_err()
+    set_last_err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    let dst = if cch == 0i32 { 0u64 } else { out_va }
+    let ret = KernelbaseExtHost.get_locale_info_resolved(loc.lcid, loc.bcp47, normalized, dst, cch)
+    if ret > 0i32 {
+        set_last_err(saved)
+    }
+    ret
+}
+
+priv fn op_get_fallback_display_name(
+    mut st: KernelbaseExtState,
+    token: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let saved = get_last_err()
+    let use_en = (KernelbaseExtHost.get_user_default_ui_lang() & 0x03FFu16) == LANG_ENGLISH
+    if lookup_named_node(st, token) is .Some((_, en_va, nat_va)) {
+        set_last_err(saved)
+        return if use_en { en_va } else { nat_va }
+    }
+    let .Some(loc) = lookup_wine_locale(st, token) else {
+        set_last_err(saved)
+        return 0u64
+    }
+    let key = ""
+    std.text.push_u64(mut key, loc.lcid.to_u64())
+    key.push("|")
+    key.push(loc.bcp47)
+    key.push(if use_en { "|1" } else { "|0" })
+    if st.fallback_names.get_view_str(key) is .Some(va) {
+        set_last_err(saved)
+        return va.to_owned()
+    }
+    let lctype = if use_en { LOCALE_SENGLISHDISPLAYNAME } else { LOCALE_SNATIVEDISPLAYNAME }
+    let .Some(text) = KernelbaseExtHost.locale_info_str(loc.lcid, loc.bcp47, lctype) else {
+        set_last_err(saved)
+        return 0u64
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    if units.len() > 0xFFFFu64 || st.fallback_names.len() >= MAX_FALLBACK_ENTRIES {
+        set_last_err(saved)
+        return 0u64
+    }
+    let raw = std.bytes.Bytes.with_capacity((units.len() + 2u64) * 2u64)
+    raw.push_u16_le(units.len().to_u16())
+    for i in 0u64..units.len() { raw.push_u16_le(units[i]) }
+    raw.push_u16_le(0u16)
+    let va = alloc_bytes(mut st, raw.view_of())
+    if va != 0u64 { st.fallback_names.insert(move key, va) }
+    set_last_err(saved)
+    va
+}
+
+// ---------------------------------------------------------------------------
+// GetUserInfo & GetUserInfoWord (nls238.rs)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_user_string_field(off: u64) -> Option<(str, u64)> {
+    let pair: (str, u64) = match off {
+        0x0ACu64 => ("sList", 3u64)
+        0x0B6u64 => ("sDecimal", 3u64)
+        0x0C0u64 => ("sThousand", 3u64)
+        0x0CAu64 => ("sGrouping", 9u64)
+        0x0E0u64 => ("sNativeDigits", 10u64)
+        0x0F8u64 => ("sMonDecimalSep", 3u64)
+        0x102u64 => ("sMonThousandSep", 3u64)
+        0x10Cu64 => ("sMonGrouping", 9u64)
+        0x122u64 => ("sPositiveSign", 4u64)
+        0x12Eu64 => ("sNegativeSign", 4u64)
+        0x13Au64 => ("sTimeFormat", 79u64)
+        0x1DCu64 => ("sShortTime", 79u64)
+        0x27Eu64 => ("s1159", 14u64)
+        0x29Eu64 => ("s2359", 14u64)
+        0x2BEu64 => ("sShortDate", 79u64)
+        0x360u64 => ("sYearMonth", 79u64)
+        0x402u64 => ("sLongDate", 79u64)
+        0x4BCu64 => ("sCurrency", 12u64)
+        _ => return .None
+    }
+    .Some(pair)
+}
+
+priv fn lookup_user_word_field(off: u64) -> Option<str> {
+    let name: str = match off {
+        0x4A4u64 => "iCountry"
+        0x4A6u64 => "iMeasure"
+        0x4A8u64 => "iPaperSize"
+        0x4AAu64 => "iDigits"
+        0x4ACu64 => "iLZero"
+        0x4AEu64 => "iNegNumber"
+        0x4B0u64 => "NumShape"
+        0x4B2u64 => "iCurrDigits"
+        0x4B4u64 => "iCurrency"
+        0x4B6u64 => "iNegCurr"
+        0x4B8u64 => "iFirstDayOfWeek"
+        0x4BAu64 => "iFirstWeekOfYear"
+        0x4D8u64 => "iCalendarType"
+        _ => return .None
+    }
+    .Some(name)
+}
+
+priv fn read_hkcu_sz_units(subkey: str, val_name: str) -> Option<Vec<u16>> needs { KernelbaseExtHost } {
+    let .Ok(raw) = KernelbaseExtHost.reg_get_sz_raw(HKCU, subkey, val_name) else { return .None }
+    if raw.len() > 256u64 { return .None }
+    decode_reg_sz_units(raw.view_of())
+}
+
+priv fn write_sentinel_u16_fail(dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let _ = guest_wr_u16(dst, 0xFFFFu16)
+    win32_abi_core.FALSE
+}
+
+priv fn op_get_user_info(
+    mut st: KernelbaseExtState,
+    locale_hash: u64,
+    field_off: u64,
+    out_va: u64,
+    cch: u64,
+    check_non_empty: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let saved = get_last_err()
+    if field_off == 0u64 || cch < 2u64 || !guest_accessible(out_va, 2u64, true) {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    if cch > 0x7FFF_FFFFu64 || op_nls_is_user_default_locale(mut st, locale_hash) == win32_abi_core.FALSE {
+        let r = write_sentinel_u16_fail(out_va)
+        set_last_err(saved)
+        return r
+    }
+    let units: Vec<u16> = if field_off == 0x4DAu64 {
+        let .Some(u) = read_hkcu_sz_units(INTL_WORLD_REG_SUBKEY, "Currencies") else {
+            let r = write_sentinel_u16_fail(out_va)
+            set_last_err(saved)
+            return r
+        }
+        if u.len() < 3u64 {
+            let r = write_sentinel_u16_fail(out_va)
+            set_last_err(saved)
+            return r
+        }
+        [u[0], u[1], u[2]]
+    } else {
+        let .Some((vname, max_len)) = lookup_user_string_field(field_off) else {
+            let r = write_sentinel_u16_fail(out_va)
+            set_last_err(saved)
+            return r
+        }
+        let .Some(u) = read_hkcu_sz_units(INTL_REG_SUBKEY, vname) else {
+            let r = write_sentinel_u16_fail(out_va)
+            set_last_err(saved)
+            return r
+        }
+        if u.len() > max_len {
+            let r = write_sentinel_u16_fail(out_va)
+            set_last_err(saved)
+            return r
+        }
+        move u
+    }
+    let needed = units.len() + 2u64
+    if cch < needed {
+        let r = write_sentinel_u16_fail(out_va)
+        set_last_err(saved)
+        return r
+    }
+    let raw = std.bytes.Bytes.with_capacity(needed * 2u64)
+    raw.push_u16_le(units.len().to_u16())
+    for i in 0u64..units.len() { raw.push_u16_le(units[i]) }
+    raw.push_u16_le(0u16)
+    let ok = guest_write_slice(out_va, raw.view_of()).is_ok()
+    set_last_err(saved)
+    if !ok || (check_non_empty != 0i32 && units.is_empty()) {
+        return win32_abi_core.FALSE
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn op_get_user_info_word(
+    mut st: KernelbaseExtState,
+    locale_hash: u64,
+    field_off: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let saved = get_last_err()
+    if guest_wr_u16(out_va, 0xFFFFu16).is_err() {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    if field_off == 0u64 || op_nls_is_user_default_locale(mut st, locale_hash) == win32_abi_core.FALSE {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    let .Some(vname) = lookup_user_word_field(field_off) else {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    let .Some(units) = read_hkcu_sz_units(INTL_REG_SUBKEY, vname) else {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    if units.is_empty() || units.len() > 3u64 {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    let acc = 0u16
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u < 48u16 || u > 57u16 {
+            set_last_err(saved)
+            return win32_abi_core.FALSE
+        }
+        acc = acc * 10u16 + (u - 48u16)
+    }
+    let ok = guest_wr_u16(out_va, acc).is_ok()
+    set_last_err(saved)
+    if ok { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+}

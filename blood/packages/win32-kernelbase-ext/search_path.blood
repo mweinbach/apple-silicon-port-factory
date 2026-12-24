@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/kernelbase/local71.rs.
+// Win7 SP1 x64 kernelbase.dll (6.1.7601.17514) process DLL/EXE search-path
+// cache exports replacing Wine 12 stub rows.
+
+/// Process DLL/EXE search-path cache (`BaseGetProcessDllPath`,
+/// `BaseGetProcessExePath`, `BaseReleaseProcessDllPath`,
+/// `BaseReleaseProcessExePath`, `BaseInvalidateDllSearchPathCache`,
+/// `BaseInvalidateProcessSearchPathCache`).
+namespace win32_kernelbase_ext
+
+priv const SP_BACKSLASH: u16 = 92u16
+priv const SP_SLASH: u16 = 47u16
+priv const SP_SEMICOLON: u16 = 59u16
+priv const SP_EQUALS: u16 = 61u16
+priv const SP_DOT: u16 = 46u16
+priv const SP_UNCACHED_COOKIE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const SP_MAX_PATH_UNITS: u64 = 32768u64
+priv const SP_MAX_ENV_UNITS: u64 = 1048576u64
+
+priv fn path_key_eq(a: PathKey, b: PathKey) -> bool {
+    if a.exe_path != b.exe_path || a.safe_dll_mode != b.safe_dll_mode || a.env_gen != b.env_gen {
+        return false
+    }
+    match (a.dll_dir, b.dll_dir) {
+        (.None, .None) => true
+        (.Some(sa), .Some(sb)) => sa == sb
+        _ => false
+    }
+}
+
+priv fn path_key_clone(k: PathKey) -> PathKey {
+    let dd: Option<str> = match k.dll_dir {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    PathKey {
+        exe_path: k.exe_path.clone()
+        dll_dir: move dd
+        safe_dll_mode: k.safe_dll_mode
+        env_gen: k.env_gen
+    }
+}
+
+priv fn next_path_cookie(mut st: KernelbaseExtState) -> u64 {
+    loop {
+        let c = st.next_path_cookie
+        st.next_path_cookie = wrap_add_u64(c, 1u64)
+        if c != 0u64 && c != SP_UNCACHED_COOKIE {
+            return c
+        }
+    }
+}
+
+priv fn retire_domain_active(mut st: KernelbaseExtState, is_dll: bool) needs { port_guest_mem.GuestMemSys } {
+    let old_opt = if is_dll {
+        std.mem.take(mut st.dll_cache.active)
+    } else {
+        std.mem.take(mut st.exe_cache.active)
+    }
+    if old_opt is .Some(old) {
+        if old.readers == 0u64 {
+            free_block(mut st, old.va)
+        } else if is_dll {
+            st.dll_cache.retired.insert(old.cookie, move old)
+        } else {
+            st.exe_cache.retired.insert(old.cookie, move old)
+        }
+    }
+}
+
+priv fn app_dir_from_module(units: [u16]) -> Option<Vec<u16>> {
+    let first: Option<u64> = .None
+    let last = 0u64
+    for i in 0u64..units.len() {
+        if units[i] == SP_BACKSLASH {
+            if first.is_none() { first = .Some(i) }
+            last = i
+        }
+    }
+    let .Some(f) = first else { return .None }
+    let end = if f == last { last + 1u64 } else { last }
+    let out: Vec<u16> = Vec.with_capacity(end)
+    for i in 0u64..end { out.push(units[i]) }
+    .Some(move out)
+}
+
+priv fn app_dir_from_exe(exe: str) -> Vec<u16> {
+    let units = win32_rt_base.utf8_to_utf16_units(exe)
+    let first: Option<u64> = .None
+    let last = 0u64
+    for i in 0u64..units.len() {
+        let c = units[i]
+        if c == SP_BACKSLASH || c == SP_SLASH {
+            if first.is_none() { first = .Some(i) }
+            last = i
+        }
+    }
+    let .Some(f) = first else { return [] }
+    let end = if f == last { last + 1u64 } else { last }
+    let out: Vec<u16> = Vec.with_capacity(end)
+    for i in 0u64..end { out.push(units[i]) }
+    move out
+}
+
+priv fn u16_slice_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn peb_environment_ptr() -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return 0u64 }
+    let .Ok(peb) = guest_rd_u64(teb + win32_abi_core.TEB_PEB) else { return 0u64 }
+    if peb == 0u64 { return 0u64 }
+    let .Ok(params) = guest_rd_u64(peb + win32_abi_core.PEB_PROCESS_PARAMETERS) else { return 0u64 }
+    if params == 0u64 { return 0u64 }
+    (guest_rd_u64(params + win32_abi_core.PP_ENVIRONMENT)).ok() ?? 0u64
+}
+
+priv fn read_custom_env_path(env_ptr: u64) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let cursor = env_ptr
+    let consumed = 0u64
+    while consumed < SP_MAX_ENV_UNITS {
+        let rem = SP_MAX_ENV_UNITS - consumed
+        let row = match read_guest_wide_units(cursor, rem) {
+            .Ok(r) => move r
+            .Err(_) => return .Err(())
+        }
+        if row.is_empty() { return .Ok(.None) }
+        if row.len() >= 5u64 && row[4] == SP_EQUALS {
+            if upcase_bmp_unit(row[0]) == 80u16
+                && upcase_bmp_unit(row[1]) == 65u16
+                && upcase_bmp_unit(row[2]) == 84u16
+                && upcase_bmp_unit(row[3]) == 72u16
+            {
+                let val: Vec<u16> = Vec.with_capacity(row.len() - 5u64)
+                for i in 5u64..row.len() { val.push(row[i]) }
+                return .Ok(.Some(move val))
+            }
+        }
+        let .Some(step_units) = checked_add64(row.len(), 1u64) else { return .Err(()) }
+        let .Some(step_bytes) = checked_mul64(step_units, 2u64) else { return .Err(()) }
+        let .Some(next_cur) = checked_add64(cursor, step_bytes) else { return .Err(()) }
+        let .Some(next_cons) = checked_add64(consumed, step_units) else { return .Err(()) }
+        cursor = next_cur
+        consumed = next_cons
+    }
+    .Err(())
+}
+
+priv fn push_path_segment(mut out: Vec<u16>, seg: [u16]) {
+    if seg.is_empty() { return }
+    if !out.is_empty() { out.push(SP_SEMICOLON) }
+    for i in 0u64..seg.len() { out.push(seg[i]) }
+}
+
+priv fn push_system_dirs(mut out: Vec<u16>) needs { KernelbaseExtHost } {
+    let sys_dir = KernelbaseExtHost.system_directory() ?? r"C:\Windows\System32"
+    let win_dir = KernelbaseExtHost.windows_directory() ?? r"C:\Windows"
+    let sys16 = win_dir.clone()
+    sys16.push(r"\system")
+    let u_sys = win32_rt_base.utf8_to_utf16_units(sys_dir)
+    let u_sys16 = win32_rt_base.utf8_to_utf16_units(sys16)
+    let u_win = win32_rt_base.utf8_to_utf16_units(win_dir)
+    push_path_segment(mut out, u_sys.view_of())
+    push_path_segment(mut out, u_sys16.view_of())
+    push_path_segment(mut out, u_win.view_of())
+}
+
+priv fn query_safe_dll_search_mode() -> bool needs { KernelbaseExtHost } {
+    match KernelbaseExtHost.reg_get_dword(
+        HKLM,
+        r"System\CurrentControlSet\Control\Session Manager",
+        "SafeDllSearchMode",
+    ) {
+        .Some(v) => v != 0u32
+        .None => true
+    }
+}
+
+priv fn issue_search_path(
+    mut st: KernelbaseExtState,
+    is_dll: bool,
+    units: [u16],
+    key_opt: Option<PathKey>,
+    has_cwd: bool,
+    cookie_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    // Check if active cache entry matches key + has_cwd.
+    let active_matches_key = false
+    let active_matches_all = false
+    let cur_active = if is_dll {
+        std.mem.take(mut st.dll_cache.active)
+    } else {
+        std.mem.take(mut st.exe_cache.active)
+    }
+    if cur_active is .Some(entry) {
+        if key_opt is .Some(k) {
+            if path_key_eq(entry.key, k) {
+                active_matches_key = true
+                if entry.has_cwd == has_cwd {
+                    active_matches_all = true
+                }
+            }
+        }
+        if active_matches_all {
+            let va = entry.va
+            let cookie = entry.cookie
+            if guest_wr_u64(cookie_out, cookie).is_err() {
+                if is_dll { st.dll_cache.active = .Some(move entry) } else { st.exe_cache.active = .Some(move entry) }
+                return 0u64
+            }
+            let updated = CachedPathEntry {
+                cookie: entry.cookie
+                key: path_key_clone(entry.key)
+                has_cwd: entry.has_cwd
+                readers: entry.readers + 1u64
+                va: entry.va
+            }
+            if is_dll { st.dll_cache.active = .Some(move updated) } else { st.exe_cache.active = .Some(move updated) }
+            return va
+        }
+        if is_dll { st.dll_cache.active = .Some(move entry) } else { st.exe_cache.active = .Some(move entry) }
+    }
+
+    let raw = std.bytes.Bytes.with_capacity((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() { raw.push_u16_le(units[i]) }
+    raw.push_u16_le(0u16)
+    let va = alloc_bytes(mut st, raw.view_of())
+    if va == 0u64 { return 0u64 }
+
+    let should_cache = key_opt.is_some() && !active_matches_key
+    let cookie = if should_cache { next_path_cookie(mut st) } else { SP_UNCACHED_COOKIE }
+    if guest_wr_u64(cookie_out, cookie).is_err() {
+        free_block(mut st, va)
+        return 0u64
+    }
+    if should_cache {
+        if key_opt is .Some(k) {
+            retire_domain_active(mut st, is_dll)
+            let entry = CachedPathEntry { cookie, key: path_key_clone(k), has_cwd, readers: 1u64, va }
+            if is_dll { st.dll_cache.active = .Some(move entry) } else { st.exe_cache.active = .Some(move entry) }
+        }
+    } else if is_dll {
+        let _ = st.dll_cache.uncached.insert(va)
+    } else {
+        let _ = st.exe_cache.uncached.insert(va)
+    }
+    va
+}
+
+priv fn release_search_path(
+    mut st: KernelbaseExtState,
+    is_dll: bool,
+    path_va: u64,
+    cookie: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cookie == 0u64 {
+        return win32_abi_core.STATUS_SUCCESS
+    }
+    if cookie == SP_UNCACHED_COOKIE {
+        let removed = if is_dll {
+            st.dll_cache.uncached.remove(path_va)
+        } else {
+            st.exe_cache.uncached.remove(path_va)
+        }
+        if removed {
+            free_block(mut st, path_va)
+            return win32_abi_core.STATUS_SUCCESS
+        }
+        return win32_abi_core.STATUS_INVALID_PARAMETER
+    }
+    let cur_active = if is_dll {
+        std.mem.take(mut st.dll_cache.active)
+    } else {
+        std.mem.take(mut st.exe_cache.active)
+    }
+    if cur_active is .Some(entry) {
+        if entry.cookie == cookie {
+            if entry.readers == 0u64 || entry.va != path_va {
+                if is_dll { st.dll_cache.active = .Some(move entry) } else { st.exe_cache.active = .Some(move entry) }
+                return win32_abi_core.STATUS_INVALID_PARAMETER
+            }
+            let updated = CachedPathEntry {
+                cookie: entry.cookie
+                key: path_key_clone(entry.key)
+                has_cwd: entry.has_cwd
+                readers: entry.readers - 1u64
+                va: entry.va
+            }
+            if is_dll { st.dll_cache.active = .Some(move updated) } else { st.exe_cache.active = .Some(move updated) }
+            return win32_abi_core.STATUS_SUCCESS
+        }
+        if is_dll { st.dll_cache.active = .Some(move entry) } else { st.exe_cache.active = .Some(move entry) }
+    }
+    let ret_opt = if is_dll {
+        st.dll_cache.retired.remove(cookie)
+    } else {
+        st.exe_cache.retired.remove(cookie)
+    }
+    let .Some(entry) = ret_opt else {
+        return win32_abi_core.STATUS_INVALID_PARAMETER
+    }
+    if entry.readers == 0u64 || entry.va != path_va {
+        if is_dll { st.dll_cache.retired.insert(cookie, move entry) } else { st.exe_cache.retired.insert(cookie, move entry) }
+        return win32_abi_core.STATUS_INVALID_PARAMETER
+    }
+    if entry.readers == 1u64 {
+        free_block(mut st, entry.va)
+    } else {
+        let updated = CachedPathEntry {
+            cookie: entry.cookie
+            key: path_key_clone(entry.key)
+            has_cwd: entry.has_cwd
+            readers: entry.readers - 1u64
+            va: entry.va
+        }
+        if is_dll { st.dll_cache.retired.insert(cookie, move updated) } else { st.exe_cache.retired.insert(cookie, move updated) }
+    }
+    win32_abi_core.STATUS_SUCCESS
+}
+
+/// `LPWSTR WINAPI BaseGetProcessDllPath(LPCWSTR moduleName, LPVOID env, PULONG_PTR cookie)`
+priv fn op_base_get_process_dll_path(
+    mut st: KernelbaseExtState,
+    module_va: u64,
+    env_va: u64,
+    cookie_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if cookie_out == 0u64 || !guest_accessible(cookie_out, 8u64, true) {
+        return 0u64
+    }
+    let req_dir: Option<Vec<u16>> = if module_va == 0u64 {
+        .None
+    } else {
+        let .Ok(u) = read_guest_wide_units(module_va, SP_MAX_PATH_UNITS) else { return 0u64 }
+        app_dir_from_module(u.view_of())
+    }
+    let has_custom_env = false
+    let custom_env_path: Option<Vec<u16>> = .None
+    if env_va != 0u64 {
+        let peb_env = peb_environment_ptr()
+        if peb_env == 0u64 || env_va != peb_env {
+            let .Ok(parsed) = read_custom_env_path(env_va) else { return 0u64 }
+            has_custom_env = true
+            custom_env_path = move parsed
+        }
+    }
+    let exe_path = KernelbaseExtHost.process_exe_path() ?? ""
+    let exe_dir = app_dir_from_exe(exe_path)
+    let legacy_dll_dir = (KernelbaseExtHost.dll_search_dir()) ?? .None
+    let safe_dll_mode = query_safe_dll_search_mode()
+    let env_gen = KernelbaseExtHost.env_generation()
+
+    let eff_dir = match req_dir {
+        .Some(d) => d.clone()
+        .None => exe_dir.clone()
+    }
+    let custom_dir_differs = !u16_slice_eq(eff_dir.view_of(), exe_dir.view_of())
+    let env_path: Option<Vec<u16>> = if has_custom_env {
+        move custom_env_path
+    } else {
+        let live = (KernelbaseExtHost.env_get("PATH")) ?? .None
+        match live {
+            .Some(s) => .Some(win32_rt_base.utf8_to_utf16_units(s))
+            .None => .None
+        }
+    }
+    let out: Vec<u16> = []
+    let dot: [u16; 1] = [SP_DOT]
+    push_path_segment(mut out, eff_dir.view_of())
+    let has_cwd = true
+    if legacy_dll_dir is .Some(ld) {
+        has_cwd = false
+        let ldu = win32_rt_base.utf8_to_utf16_units(ld)
+        push_path_segment(mut out, ldu.view_of())
+        push_system_dirs(mut out)
+    } else if safe_dll_mode {
+        push_system_dirs(mut out)
+        push_path_segment(mut out, dot)
+    } else {
+        push_path_segment(mut out, dot)
+        push_system_dirs(mut out)
+    }
+    if env_path is .Some(ep) {
+        push_path_segment(mut out, ep.view_of())
+    }
+    let key_opt: Option<PathKey> = if !has_custom_env && !custom_dir_differs {
+        .Some(PathKey { exe_path, dll_dir: move legacy_dll_dir, safe_dll_mode, env_gen })
+    } else {
+        .None
+    }
+    issue_search_path(mut st, true, out.view_of(), key_opt, has_cwd, cookie_out)
+}
+
+/// `LPWSTR WINAPI BaseGetProcessExePath(LPCWSTR exeName, PULONG_PTR cookie)`
+priv fn op_base_get_process_exe_path(
+    mut st: KernelbaseExtState,
+    exe_va: u64,
+    cookie_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if cookie_out == 0u64 || !guest_accessible(cookie_out, 8u64, true) {
+        return 0u64
+    }
+    let need_cwd = true
+    if exe_va != 0u64 {
+        let .Ok(units) = read_guest_wide_units(exe_va, SP_MAX_PATH_UNITS) else { return 0u64 }
+        let has_bs = for i in 0u64..units.len() {
+            if units[i] == SP_BACKSLASH {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_bs {
+            let no_cwd = (KernelbaseExtHost.env_get("NoDefaultCurrentDirectoryInExePath")) ?? .None
+            if no_cwd.is_some() { need_cwd = false }
+        }
+    }
+    let exe_path = KernelbaseExtHost.process_exe_path() ?? ""
+    let exe_dir = app_dir_from_exe(exe_path)
+    let env_gen = KernelbaseExtHost.env_generation()
+    let out: Vec<u16> = []
+    let dot: [u16; 1] = [SP_DOT]
+    push_path_segment(mut out, exe_dir.view_of())
+    if need_cwd { push_path_segment(mut out, dot) }
+    push_system_dirs(mut out)
+    let live = (KernelbaseExtHost.env_get("PATH")) ?? .None
+    if live is .Some(s) {
+        let ep = win32_rt_base.utf8_to_utf16_units(s)
+        push_path_segment(mut out, ep.view_of())
+    }
+    let key = PathKey { exe_path, dll_dir: .None, safe_dll_mode: false, env_gen }
+    issue_search_path(mut st, false, out.view_of(), .Some(move key), need_cwd, cookie_out)
+}
+
+priv fn op_base_release_process_dll_path(mut st: KernelbaseExtState, path_va: u64, cookie: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    release_search_path(mut st, true, path_va, cookie)
+}
+
+priv fn op_base_release_process_exe_path(mut st: KernelbaseExtState, path_va: u64, cookie: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    release_search_path(mut st, false, path_va, cookie)
+}
+
+priv fn op_base_invalidate_dll_search_path_cache(mut st: KernelbaseExtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    retire_domain_active(mut st, true)
+    win32_abi_core.STATUS_SUCCESS
+}
+
+priv fn op_base_invalidate_process_search_path_cache(mut st: KernelbaseExtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    retire_domain_active(mut st, false)
+    win32_abi_core.STATUS_SUCCESS
+}

@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/kernelbase.rs and
+// kernelbase/{affinity,counters,etw_desc,internal,predefined,resource_id}.rs.
+// Wine 12.0-rc2 dlls/kernelbase/{process,sync,memory,loader,main,registry}.c:
+// Copyright 1996-1998 Alexandre Julliard, Robert J. Amstadt, Mike McCormack,
+// Marcus Meissner, Matthew Becker, Sylvain St-Germain, Dmitry Timoshkov,
+// Michael Müller, Andrey Gusev, and Nikolay Sivov; ReactOS resource-loader
+// mapping semantics; see THIRD_PARTY_NOTICES.md.
+
+/// Process affinity, handle comparison, auxiliary performance counters,
+/// ETW event descriptor init, `KernelBaseGetGlobalData`, display diagonal,
+/// loader policy, predefined registry root remap, resource IDs, and
+/// `EnumDynamicTimeZoneInformation`.
+namespace win32_kernelbase_ext
+
+priv const MAX_RESOURCE_NAME_CHARS: u64 = 32768u64
+
+priv fn is_int_resource(value: u64) -> bool {
+    (value >> 16u64) == 0u64
+}
+
+/// `BOOL WINAPI SetProcessGroupAffinity(HANDLE h, const GROUP_AFFINITY *new, PGROUP_AFFINITY old)`
+priv fn op_set_process_group_affinity(
+    h: u64,
+    new_va: u64,
+    old_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if new_va == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let bytes = match guest_read_vec(new_va, 16u64) {
+        .Ok(b) => move b
+        .Err(e) => return fail_bool(e)
+    }
+    // Group 0 is the only exposed group; group word and all three reserved words must be zero.
+    for i in 8u64..16u64 {
+        if bytes[i] != 0u8 {
+            return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+    }
+    if old_va != 0u64 && !guest_accessible(old_va, 16u64, true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let mask = std.bytes.load_u64_le(bytes.view_of(), 0u64)
+    let prev = match KernelbaseExtHost.apply_process_affinity(h, mask) {
+        .Ok(p) => p
+        .Err(e) => return fail_bool(e)
+    }
+    if old_va != 0u64 {
+        let out: Vec<u8> = Vec.with_capacity(16u64)
+        push_u64_le_vec(mut out, prev)
+        push_u64_le_vec(mut out, 0u64)
+        if guest_write_slice(old_va, out.view_of()) is .Err(e) {
+            return fail_bool(e)
+        }
+    }
+    win32_abi_core.TRUE
+}
+
+/// `BOOL WINAPI QueryProcessAffinityUpdateMode(HANDLE process, LPDWORD flags)`
+priv fn op_query_process_affinity_update_mode(
+    process: u64,
+    flags_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if !KernelbaseExtHost.is_self_process(process) {
+        let code = if KernelbaseExtHost.is_child_process(process) {
+            win32_abi_core.ERROR_NOT_SUPPORTED
+        } else {
+            win32_abi_core.ERROR_INVALID_HANDLE
+        }
+        return fail_bool(code)
+    }
+    if flags_va != 0u64 {
+        let mode = KernelbaseExtHost.process_affinity_update_mode() & 1u32
+        if guest_wr_u32(flags_va, mode) is .Err(_) {
+            return fail_bool(win32_abi_core.ERROR_NOACCESS)
+        }
+    }
+    win32_abi_core.TRUE
+}
+
+/// `BOOL WINAPI CompareObjectHandles(HANDLE first, HANDLE second)`
+priv fn op_compare_object_handles(
+    first: u64,
+    second: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if first == 0u64 || second == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    let status = KernelbaseExtHost.compare_object_handles(first, second)
+    if status == win32_abi_core.STATUS_SUCCESS {
+        return win32_abi_core.TRUE
+    }
+    fail_bool(ntstatus_to_win32_teb(status))
+}
+
+priv fn convert_counter(
+    direction: u32,
+    from: u64,
+    to_va: u64,
+    err_va: u64,
+) -> i32 needs { KernelbaseExtHost } {
+    let status = KernelbaseExtHost.convert_aux_counter(direction, from, to_va, err_va)
+    if status == STATUS_NOT_SUPPORTED {
+        win32_abi_core.E_NOTIMPL
+    } else {
+        win32_abi_core.hresult_from_nt(status)
+    }
+}
+
+/// `VOID WINAPI NlsEventDataDescCreate(PEVENT_DATA_DESCRIPTOR desc, const void *ptr, ULONG size)`
+priv fn op_nls_event_data_desc_create(
+    desc_va: u64,
+    data_ptr: u64,
+    data_size: u32,
+) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if desc_va == 0u64 || !guest_accessible(desc_va, 16u64, true) {
+        return
+    }
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    push_u64_le_vec(mut out, data_ptr)
+    push_u32_le_vec(mut out, data_size)
+    push_u32_le_vec(mut out, 0u32)
+    let _ = guest_write_slice(desc_va, out.view_of())
+}
+
+/// `PVOID WINAPI KernelBaseGetGlobalData(VOID)`
+priv fn op_kernelbase_get_global_data(
+    mut st: KernelbaseExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if st.global_data_va == 0u64 {
+        let va = alloc_zeroed(mut st, 0xD8u64)
+        if va == 0u64 { return 0u64 }
+        let bounds = KernelbaseExtHost.global_handle_bounds()
+        port_guest_mem.GuestMemSys.wr_u64(va, bounds.0)
+        port_guest_mem.GuestMemSys.wr_u64(va + 8u64, bounds.1)
+        st.global_data_va = va
+    }
+    let pool = locale_string_pool_va() ?? 0u64
+    port_guest_mem.GuestMemSys.wr_u64(st.global_data_va + 0x58u64, pool)
+    st.global_data_va
+}
+
+/// `HRESULT WINAPI GetIntegratedDisplaySize(double *sizeInInches)`
+priv fn op_get_integrated_display_size(
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if size_va == 0u64 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if !guest_accessible(size_va, 8u64, true) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some(inches) = KernelbaseExtHost.integrated_display_inches() else {
+        return win32_abi_core.E_FAIL
+    }
+    if !(inches > 0.0f64) || std.f64.is_nan(inches) || std.f64.is_infinite(inches) {
+        return win32_abi_core.E_FAIL
+    }
+    if guest_wr_u64(size_va, inches.to_bits()) is .Err(_) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.S_OK
+}
+
+/// `NTSTATUS WINAPI RemapPredefinedHandleInternal(HANDLE root, HANDLE target)`
+priv fn op_remap_predefined_handle_internal(
+    mut st: KernelbaseExtState,
+    root: u64,
+    target: u64,
+) -> i32 needs { KernelbaseExtHost } {
+    let rc = KernelbaseExtHost.reg_override_predef_key(root, target)
+    if rc == win32_abi_core.ERROR_SUCCESS {
+        note_tz_registry_override(mut st, root)
+        return win32_abi_core.STATUS_SUCCESS
+    }
+    if rc == win32_abi_core.ERROR_INVALID_HANDLE {
+        return win32_abi_core.STATUS_INVALID_HANDLE
+    }
+    if rc == ERROR_KEY_DELETED {
+        return STATUS_KEY_DELETED
+    }
+    win32_abi_core.STATUS_UNSUCCESSFUL
+}
+
+/// `NTSTATUS WINAPI DisablePredefinedHandleTableInternal(HANDLE root)`
+priv fn op_disable_predefined_handle_table_internal(
+    mut st: KernelbaseExtState,
+    root: u64,
+) -> i32 needs { KernelbaseExtHost } {
+    op_remap_predefined_handle_internal(mut st, root, 0u64)
+}
+
+/// `ULONG_PTR WINAPI BaseDllMapResourceIdW(LPCWSTR lpName)`
+priv fn op_base_dll_map_resource_id_w(
+    mut st: KernelbaseExtState,
+    id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if is_int_resource(id) {
+        return id
+    }
+    let units = match read_guest_wide_units(id, MAX_RESOURCE_NAME_CHARS) {
+        .Ok(u) => move u
+        .Err(e) => {
+            set_last_err(e)
+            return std.u64.MAX
+        }
+    }
+    if units.len() > 0u64 && units[0] == 35u16 { // '#'
+        if units.len() == 1u64 {
+            set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return std.u64.MAX
+        }
+        let acc = 0u32
+        for i in 1u64..units.len() {
+            let d = units[i]
+            if d < 48u16 || d > 57u16 {
+                set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return std.u64.MAX
+            }
+            acc = acc * 10u32 + (d - 48u16).to_u32()
+            if acc > 0xFFFFu32 {
+                set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return std.u64.MAX
+            }
+        }
+        return acc.to_u64()
+    }
+    let .Some(count) = checked_add64(units.len(), 1u64) else {
+        set_last_err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return std.u64.MAX
+    }
+    let .Some(byte_len) = checked_mul64(count, 2u64) else {
+        set_last_err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return std.u64.MAX
+    }
+    let raw = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(upcase_bmp_unit(units[i]))
+    }
+    raw.push_u16_le(0u16)
+    let ptr = alloc_bytes(mut st, raw.view_of())
+    if ptr == 0u64 {
+        set_last_err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return std.u64.MAX
+    }
+    let _ = st.res_id_allocs.insert(ptr)
+    ptr
+}
+
+/// `VOID WINAPI BaseDllFreeResourceId(ULONG_PTR id)`
+priv fn op_base_dll_free_resource_id(
+    mut st: KernelbaseExtState,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if is_int_resource(id) || id == std.u64.MAX {
+        return
+    }
+    if st.res_id_allocs.remove(id) {
+        free_block(mut st, id)
+    }
+}
+
+/// `DWORD WINAPI EnumDynamicTimeZoneInformation(DWORD dwIndex, PDYNAMIC_TIME_ZONE_INFORMATION lpOut)`
+priv fn op_enum_dynamic_tz_info(
+    index: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if out_va == 0u64 {
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let (info, name) = match KernelbaseExtHost.enum_dynamic_tz(index) {
+        .Ok(pair) => move pair
+        .Err(e) => return e
+    }
+    if info.len() != 172u64 || name.len() != 128u64 {
+        return win32_abi_core.ERROR_INVALID_DATA
+    }
+    let out = std.bytes.Bytes.with_capacity(432u64)
+    out.push_bytes(info.view_of())
+    for i in 0u64..128u64 {
+        out.push_u16_le(name[i])
+    }
+    // DynamicDaylightTimeDisabled (BOOLEAN) + 3 padding bytes.
+    out.push_u32_le(0u32)
+    match guest_write_slice(out_va, out.view_of()) {
+        .Ok(_) => win32_abi_core.ERROR_SUCCESS
+        .Err(e) => e
+    }
+}

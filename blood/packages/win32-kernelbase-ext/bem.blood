@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/kernelbase/{bem,bem163}.rs.
+// Prototypes follow Windows SDK / MinGW-w64 bemapiset.h
+// (api-ms-win-core-bem-l1-1-0) and Win7 SP1 / Win8.1 x64 kernelbase.dll.
+
+/// Base Extension Model (BEM) reference (`BemCreateReference`,
+/// `BemCopyReference`, `BemFreeReference`) and in-process contract lifecycle
+/// (`BemCreateContractFrom`, `BemFreeContract`) helpers.
+namespace win32_kernelbase_ext
+
+priv const BEM_MAX_DLL_PATH_CHARS: u64 = 32768u64
+priv const BEM_MAX_INTERFACE_COUNT: u32 = 4096u32
+priv const BEM_MAX_LIVE_CONTRACTS: u64 = 4096u64
+
+/// `HRESULT WINAPI BemCreateReference(REFIID iid, void *instance, BEM_FREE_INTERFACE_CALLBACK cb, void **out)`
+priv fn op_bem_create_reference(
+    mut st: KernelbaseExtState,
+    iid_va: u64,
+    instance_va: u64,
+    free_cb: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if out_va == 0u64 || !guest_accessible(out_va, 8u64, true) {
+        return win32_abi_core.E_POINTER
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if iid_va == 0u64 || instance_va == 0u64 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let iid_bytes = match guest_read_vec(iid_va, 16u64) {
+        .Ok(b) => move b
+        .Err(_) => return win32_abi_core.E_POINTER
+    }
+    if free_cb != 0u64 {
+        if KernelbaseExtHost.valid_callback(free_cb) is .Some(false) {
+            return win32_abi_core.E_INVALIDARG
+        }
+    }
+    let data = std.bytes.Bytes.with_capacity(24u64)
+    data.push_bytes(iid_bytes.view_of())
+    data.push_u64_le(instance_va)
+    let raw = alloc_bytes(mut st, data.view_of())
+    if raw == 0u64 {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.bem_refs.insert(raw, BemRefEntry {
+        ref_count: 1u32
+        interface_instance: instance_va
+        free_callback: free_cb
+    })
+    let _ = guest_wr_u64(out_va, raw)
+    win32_abi_core.S_OK
+}
+
+/// `HRESULT WINAPI BemCopyReference(void *reference, void **copiedOut)`
+priv fn op_bem_copy_reference(
+    mut st: KernelbaseExtState,
+    reference: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if out_va == 0u64 || !guest_accessible(out_va, 8u64, true) {
+        return win32_abi_core.E_POINTER
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if reference == 0u64 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(entry) = st.bem_refs.remove(reference) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if entry.ref_count == std.u32.MAX {
+        st.bem_refs.insert(reference, move entry)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.bem_refs.insert(reference, BemRefEntry {
+        ref_count: entry.ref_count + 1u32
+        interface_instance: entry.interface_instance
+        free_callback: entry.free_callback
+    })
+    let _ = guest_wr_u64(out_va, reference)
+    win32_abi_core.S_OK
+}
+
+/// `VOID WINAPI BemFreeReference(void *reference)`
+priv fn op_bem_free_reference(
+    mut st: KernelbaseExtState,
+    reference: u64,
+) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if reference == 0u64 { return }
+    let .Some(entry) = st.bem_refs.remove(reference) else { return }
+    if entry.ref_count > 1u32 {
+        st.bem_refs.insert(reference, BemRefEntry {
+            ref_count: entry.ref_count - 1u32
+            interface_instance: entry.interface_instance
+            free_callback: entry.free_callback
+        })
+        return
+    }
+    free_block(mut st, reference)
+    if entry.free_callback != 0u64 {
+        if (KernelbaseExtHost.valid_callback(entry.free_callback) ?? false) {
+            let _ = KernelbaseExtHost.call_guest5(entry.free_callback, entry.interface_instance, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+/// `HRESULT WINAPI BemCreateContractFrom(LPCWSTR dllPath, REFGUID extId, const CONTRACT_DESCRIPTION *desc, void *hostContract, void **out)`
+priv fn op_bem_create_contract_from(
+    mut st: KernelbaseExtState,
+    dll_path_va: u64,
+    ext_id_va: u64,
+    desc_va: u64,
+    host_contract: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if out_va == 0u64 || guest_wr_u64(out_va, 0u64).is_err() {
+        return win32_abi_core.E_POINTER
+    }
+    if dll_path_va == 0u64 || ext_id_va == 0u64 || desc_va == 0u64 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if guest_read_vec(ext_id_va, 16u64).is_err() {
+        return win32_abi_core.E_POINTER
+    }
+    let caller_desc = match guest_read_vec(desc_va, 16u64) {
+        .Ok(b) => move b
+        .Err(_) => return win32_abi_core.E_POINTER
+    }
+    let contract_id_ptr = std.bytes.load_u64_le(caller_desc.view_of(), 0u64)
+    let host_desc_ptr = std.bytes.load_u64_le(caller_desc.view_of(), 8u64)
+    if contract_id_ptr == 0u64 || guest_read_vec(contract_id_ptr, 16u64).is_err() {
+        return win32_abi_core.E_POINTER
+    }
+    let dll_path = match read_guest_wide_str(dll_path_va, BEM_MAX_DLL_PATH_CHARS) {
+        .Ok(s) => move s
+        .Err(e) => if e == win32_abi_core.ERROR_NOACCESS {
+            return win32_abi_core.E_POINTER
+        } else {
+            return hresult_from_win32_nz(e)
+        }
+    }
+    let hmod = match KernelbaseExtHost.load_existing_module_addref(dll_path) {
+        .Ok(h) => h
+        .Err(e) => return hresult_from_win32_nz(e)
+    }
+    let .Some(get_desc_proc) = KernelbaseExtHost.get_proc_address(hmod, "DllGetContractDescription") else {
+        KernelbaseExtHost.free_library(hmod)
+        return hresult_from_win32_nz(win32_abi_core.ERROR_PROC_NOT_FOUND)
+    }
+    if get_desc_proc == 0u64 || !(KernelbaseExtHost.valid_module_callback(hmod, get_desc_proc) ?? false) {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_INVALIDARG
+    }
+    if st.bem_contracts.len() >= BEM_MAX_LIVE_CONTRACTS {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let desc_slot = alloc_zeroed(mut st, 8u64)
+    if desc_slot == 0u64 {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let hr_raw = match KernelbaseExtHost.call_guest5(get_desc_proc, contract_id_ptr, desc_slot, 0u64, 0u64, 0u64) {
+        .Some(v) => v
+        .None => {
+            free_block(mut st, desc_slot)
+            KernelbaseExtHost.free_library(hmod)
+            return win32_abi_core.E_FAIL
+        }
+    }
+    let hr = low_i32(hr_raw)
+    let dll_desc_ptr = (guest_rd_u64(desc_slot)).ok() ?? 0u64
+    free_block(mut st, desc_slot)
+    if hr < 0i32 {
+        KernelbaseExtHost.free_library(hmod)
+        return hr
+    }
+    let dll_desc = match guest_read_vec(dll_desc_ptr, 44u64) {
+        .Ok(b) => move b
+        .Err(_) => {
+            KernelbaseExtHost.free_library(hmod)
+            return win32_abi_core.E_POINTER
+        }
+    }
+    let create_with_host = std.bytes.load_u64_le(dll_desc.view_of(), 0x10u64)
+    let create_without_host = std.bytes.load_u64_le(dll_desc.view_of(), 0x18u64)
+    let free_fn = std.bytes.load_u64_le(dll_desc.view_of(), 0x20u64)
+    let iface_count = std.bytes.load_u32_le(dll_desc.view_of(), 0x28u64)
+    let use_host = host_desc_ptr != 0u64
+    let create_fn = if use_host { create_with_host } else { create_without_host }
+    if create_fn == 0u64 || !(KernelbaseExtHost.valid_module_callback(hmod, create_fn) ?? false) {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_INVALIDARG
+    }
+    if free_fn != 0u64 && !(KernelbaseExtHost.valid_module_callback(hmod, free_fn) ?? false) {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_INVALIDARG
+    }
+    if iface_count > BEM_MAX_INTERFACE_COUNT {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let total_bytes = 16u64 + iface_count.to_u64() * 8u64
+    if guest_read_vec(ext_id_va, 16u64).is_err() {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_POINTER
+    }
+    let wrapper_va = alloc_zeroed(mut st, total_bytes)
+    if wrapper_va == 0u64 {
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(wrapper_va, free_fn)
+    port_guest_mem.GuestMemSys.wr_u64(wrapper_va + 8u64, hmod)
+    let contract_va = wrapper_va + 16u64
+    let create_hr_opt = if use_host {
+        KernelbaseExtHost.call_guest5(create_fn, ext_id_va, host_contract, contract_va, 0u64, 0u64)
+    } else {
+        KernelbaseExtHost.call_guest5(create_fn, ext_id_va, contract_va, 0u64, 0u64, 0u64)
+    }
+    let .Some(create_raw) = create_hr_opt else {
+        free_block(mut st, wrapper_va)
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_FAIL
+    }
+    let create_hr = low_i32(create_raw)
+    if create_hr < 0i32 {
+        free_block(mut st, wrapper_va)
+        KernelbaseExtHost.free_library(hmod)
+        return create_hr
+    }
+    if guest_wr_u64(out_va, contract_va).is_err() {
+        if free_fn != 0u64 && (KernelbaseExtHost.valid_module_callback(hmod, free_fn) ?? false) {
+            let _ = KernelbaseExtHost.call_guest5(free_fn, contract_va, 0u64, 0u64, 0u64, 0u64)
+        }
+        free_block(mut st, wrapper_va)
+        KernelbaseExtHost.free_library(hmod)
+        return win32_abi_core.E_POINTER
+    }
+    st.bem_contracts.insert(contract_va, BemContractEntry { wrapper_va, hmodule: hmod, free_fn })
+    create_hr
+}
+
+/// `VOID WINAPI BemFreeContract(void *contract)`
+priv fn op_bem_free_contract(
+    mut st: KernelbaseExtState,
+    contract_va: u64,
+) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if contract_va == 0u64 { return }
+    let .Some(entry) = st.bem_contracts.remove(contract_va) else { return }
+    if entry.free_fn != 0u64 && (KernelbaseExtHost.valid_module_callback(entry.hmodule, entry.free_fn) ?? false) {
+        let _ = KernelbaseExtHost.call_guest5(entry.free_fn, contract_va, 0u64, 0u64, 0u64, 0u64)
+    }
+    free_block(mut st, entry.wrapper_va)
+    KernelbaseExtHost.free_library(entry.hmodule)
+}

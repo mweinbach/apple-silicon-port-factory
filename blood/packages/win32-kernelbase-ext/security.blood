@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/kernelbase/{capability,security_info,security_extra}.rs,
+// crates/win32-rt/src/advapi32/descriptor.rs, crates/win32-rt/src/ntdll/{sid_copy,rtl_acl}.rs.
+// Wine 12.0-rc2 dlls/kernelbase/security.c and dlls/ntdll/sec.c:
+// Copyright 1996-1998 Marcus Meissner, 1999-2000 Juergen Schmied,
+// 2003 CodeWeavers Inc. (Ulrich Czekalla), 2006 Robert Reif, Nithishvelan M
+// (Wine MR 12648); ReactOS sdk/lib/rtl/sd.c; see THIRD_PARTY_NOTICES.md.
+
+/// Capability SID derivation (`DeriveCapabilitySidsFromName`), security
+/// descriptor RM control & access masks (`GetSecurityDescriptorRMControl`,
+/// `SetSecurityDescriptorRMControl`, `QuerySecurityAccessMask`,
+/// `SetSecurityAccessMask`), self-relative descriptor validation/conversion
+/// (`IsValidRelativeSecurityDescriptor`, `MakeAbsoluteSD2`), and
+/// `AccessCheckByTypeResultList`.
+namespace win32_kernelbase_ext
+
+priv const SE_DACL_PRESENT: u16 = 0x0004u16
+priv const SE_SACL_PRESENT: u16 = 0x0010u16
+priv const SE_RM_CONTROL_VALID: u16 = 0x4000u16
+priv const SE_SELF_RELATIVE: u16 = 0x8000u16
+priv const SD_RELATIVE_SIZE: u64 = 20u64
+priv const SD_ABSOLUTE_SIZE: u64 = 40u64
+priv const ACL_HEADER_SIZE: u64 = 8u64
+priv const ACE_HEADER_SIZE: u64 = 4u64
+priv const PRIVILEGE_SET_SIZE: u32 = 20u32
+
+priv const READ_CONTROL: u32 = 0x0002_0000u32
+priv const WRITE_DAC: u32 = 0x0004_0000u32
+priv const WRITE_OWNER: u32 = 0x0008_0000u32
+priv const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000u32
+
+priv const LEGACY_CAP_NAMES: [str; 12] = [
+    "INTERNETCLIENT"
+    "INTERNETCLIENTSERVER"
+    "PRIVATENETWORKCLIENTSERVER"
+    "PICTURESLIBRARY"
+    "VIDEOSLIBRARY"
+    "MUSICLIBRARY"
+    "DOCUMENTSLIBRARY"
+    "ENTERPRISEAUTHENTICATION"
+    "SHAREDUSERCERTIFICATES"
+    "REMOVABLESTORAGE"
+    "APPOINTMENTS"
+    "CONTACTS"
+]
+
+// ---------------------------------------------------------------------------
+// DeriveCapabilitySidsFromName
+// ---------------------------------------------------------------------------
+
+priv fn legacy_capability_rid(upper_utf16le: [u8]) -> Option<u32> {
+    for idx in 0u64..12u64 {
+        let name = LEGACY_CAP_NAMES[idx]
+        if name.len() * 2u64 != upper_utf16le.len() { continue }
+        let matched = for j in 0u64..name.len() {
+            if upper_utf16le[j * 2u64] != name.byte(j) || upper_utf16le[j * 2u64 + 1u64] != 0u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some((idx + 1u64).to_u32()) }
+    }
+    .None
+}
+
+priv fn build_named_sid(total_len: u64, authority: u8, rids: [u32], hash: [u8]) -> Vec<u8> {
+    let sid = Vec.zeroed_u8(total_len)
+    sid[0] = 1u8
+    sid[1] = (rids.len() + hash.len() / 4u64).to_u8()
+    sid[7] = authority
+    let off = 8u64
+    for i in 0u64..rids.len() {
+        let r = rids[i]
+        sid[off] = (r & 0xFFu32).to_u8()
+        sid[off + 1u64] = ((r >> 8u32) & 0xFFu32).to_u8()
+        sid[off + 2u64] = ((r >> 16u32) & 0xFFu32).to_u8()
+        sid[off + 3u64] = ((r >> 24u32) & 0xFFu32).to_u8()
+        off += 4u64
+    }
+    for i in 0u64..hash.len() {
+        sid[off + i] = hash[i]
+    }
+    move sid
+}
+
+/// `BOOL WINAPI DeriveCapabilitySidsFromName(LPCWSTR name, PSID **groups, DWORD *ng, PSID **caps, DWORD *nc)`
+priv fn op_derive_capability_sids_from_name(
+    name_va: u64,
+    groups_out: u64,
+    groups_count: u64,
+    caps_out: u64,
+    caps_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if name_va == 0u64 || groups_out == 0u64 || caps_out == 0u64 || groups_count == 0u64 || caps_count == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let ptrs: [u64; 4] = [groups_out, caps_out, groups_count, caps_count]
+    let sizes: [u64; 4] = [8u64, 8u64, 4u64, 4u64]
+    for i in 0u64..4u64 {
+        if !guest_accessible(ptrs[i], sizes[i], true) {
+            return fail_bool(win32_abi_core.ERROR_NOACCESS)
+        }
+        for j in 0u64..i {
+            if sizes[i] == 4u64 && sizes[j] == 4u64 && ptrs[i] == ptrs[j] {
+                continue
+            }
+            let .Some(ei) = checked_add64(ptrs[i], sizes[i]) else {
+                return fail_bool(win32_abi_core.ERROR_NOACCESS)
+            }
+            let .Some(ej) = checked_add64(ptrs[j], sizes[j]) else {
+                return fail_bool(win32_abi_core.ERROR_NOACCESS)
+            }
+            if ptrs[i] < ej && ptrs[j] < ei {
+                return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+            }
+        }
+    }
+    let units = match read_guest_wide_units(name_va, 32768u64) {
+        .Ok(u) => move u
+        .Err(e) => return fail_bool(e)
+    }
+    let upper = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        upper.push_u16_le(upcase_bmp_unit(units[i]))
+    }
+    let .Some(digest) = KernelbaseExtHost.sha256(upper.view_of()) else {
+        return fail_bool(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    if digest.len() != 32u64 {
+        return fail_bool(win32_abi_core.ERROR_GEN_FAILURE)
+    }
+    let grp_rids: [u32; 1] = [32u32]
+    let group_sid = build_named_sid(44u64, 5u8, grp_rids, digest.view_of())
+    let cap_sid = match legacy_capability_rid(upper.view_of()) {
+        .Some(rid) => {
+            let rids: [u32; 2] = [3u32, rid]
+            let empty: [u8] = []
+            build_named_sid(48u64, 15u8, rids, empty)
+        }
+        .None => {
+            let rids: [u32; 2] = [3u32, 1024u32]
+            build_named_sid(48u64, 15u8, rids, digest.view_of())
+        }
+    }
+    let p_group = KernelbaseExtHost.local_alloc(44u64)
+    let p_cap = if p_group != 0u64 { KernelbaseExtHost.local_alloc(48u64) } else { 0u64 }
+    let p_groups = if p_cap != 0u64 { KernelbaseExtHost.local_alloc(8u64) } else { 0u64 }
+    let p_caps = if p_groups != 0u64 { KernelbaseExtHost.local_alloc(8u64) } else { 0u64 }
+    if p_caps == 0u64 {
+        if p_group != 0u64 { KernelbaseExtHost.local_free(p_group) }
+        if p_cap != 0u64 { KernelbaseExtHost.local_free(p_cap) }
+        if p_groups != 0u64 { KernelbaseExtHost.local_free(p_groups) }
+        return fail_bool(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let ok = guest_write_slice(p_group, group_sid.view_of()).is_ok()
+        && guest_write_slice(p_cap, cap_sid.view_of()).is_ok()
+        && guest_wr_u64(p_groups, p_group).is_ok()
+        && guest_wr_u64(p_caps, p_cap).is_ok()
+    if !ok {
+        KernelbaseExtHost.local_free(p_group)
+        KernelbaseExtHost.local_free(p_cap)
+        KernelbaseExtHost.local_free(p_groups)
+        KernelbaseExtHost.local_free(p_caps)
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let _ = guest_wr_u64(groups_out, p_groups)
+    let _ = guest_wr_u64(caps_out, p_caps)
+    let _ = guest_wr_u32(groups_count, 1u32)
+    let _ = guest_wr_u32(caps_count, 1u32)
+    win32_abi_core.TRUE
+}
+
+// ---------------------------------------------------------------------------
+// RMControl & SecurityAccessMask
+// ---------------------------------------------------------------------------
+
+priv fn read_sd_rm_header(sd_va: u64) -> Result<(u8, u16), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if sd_va == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    let hdr = match guest_read_vec(sd_va, 4u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if hdr[0] != 1u8 { return .Err(ERROR_UNKNOWN_REVISION) }
+    .Ok((hdr[1], std.bytes.load_u16_le(hdr.view_of(), 2u64)))
+}
+
+priv fn op_get_sd_rm_control(sd_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let (byte, ctrl) = match read_sd_rm_header(sd_va) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    if (ctrl & SE_RM_CONTROL_VALID) == 0u16 {
+        return win32_abi_core.ERROR_INVALID_DATA
+    }
+    match guest_wr_u8(out_va, byte) {
+        .Ok(_) => win32_abi_core.ERROR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+priv fn op_set_sd_rm_control(sd_va: u64, val_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let (_, ctrl) = match read_sd_rm_header(sd_va) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let (byte, new_ctrl) = if val_va == 0u64 {
+        (0u8, ctrl & (SE_RM_CONTROL_VALID ^ 0xFFFFu16))
+    } else {
+        let b = match guest_rd_u8(val_va) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        (b, ctrl | SE_RM_CONTROL_VALID)
+    }
+    let patch: [u8; 3] = [byte, (new_ctrl & 0xFFu16).to_u8(), (new_ctrl >> 8u16).to_u8()]
+    match guest_write_slice(sd_va + 1u64, patch) {
+        .Ok(_) => win32_abi_core.ERROR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+priv fn op_security_access_mask(info: u32, out_va: u64, is_set: bool) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let rights = 0u32
+    if (info & 0x0000_0001u32) != 0u32 { rights |= if is_set { WRITE_OWNER } else { READ_CONTROL } }
+    if (info & 0x0000_0002u32) != 0u32 { rights |= if is_set { WRITE_OWNER } else { READ_CONTROL } }
+    if (info & 0x0000_0004u32) != 0u32 { rights |= if is_set { WRITE_DAC } else { READ_CONTROL } }
+    if (info & 0x0000_0008u32) != 0u32 { rights |= ACCESS_SYSTEM_SECURITY }
+    if (info & 0x0000_0010u32) != 0u32 { rights |= if is_set { WRITE_OWNER } else { READ_CONTROL } }
+    if (info & 0x0000_0020u32) != 0u32 { rights |= if is_set { WRITE_DAC } else { READ_CONTROL } }
+    if (info & 0x0000_0040u32) != 0u32 { rights |= if is_set { ACCESS_SYSTEM_SECURITY } else { READ_CONTROL } }
+    if (info & 0x0000_0080u32) != 0u32 { rights |= if is_set { WRITE_DAC } else { READ_CONTROL } }
+    if (info & 0x0000_0100u32) != 0u32 { rights |= if is_set { WRITE_DAC } else { READ_CONTROL } }
+    if (info & 0x0001_0000u32) != 0u32 {
+        rights |= if is_set {
+            WRITE_OWNER | WRITE_DAC | ACCESS_SYSTEM_SECURITY
+        } else {
+            READ_CONTROL | ACCESS_SYSTEM_SECURITY
+        }
+    }
+    if is_set && (info & 0xA000_0000u32) != 0u32 { rights |= WRITE_DAC }
+    if is_set && (info & 0x5000_0000u32) != 0u32 { rights |= ACCESS_SYSTEM_SECURITY }
+    if guest_wr_u32(out_va, rights) is .Err(e) {
+        set_last_err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-contained SID, ACL, and Security Descriptor validation
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_acl_bytes(acl: [u8]) -> bool {
+    if acl.len() < ACL_HEADER_SIZE { return false }
+    let rev = acl[0]
+    if rev < 2u8 || rev > 4u8 { return false }
+    let size = std.bytes.load_u16_le(acl, 2u64).to_u64()
+    let count = std.bytes.load_u16_le(acl, 4u64).to_u64()
+    if size != acl.len() || ACL_HEADER_SIZE + count * ACE_HEADER_SIZE > size { return false }
+    let used = ACL_HEADER_SIZE
+    for _ in 0u64..count {
+        if used + ACE_HEADER_SIZE > size { return false }
+        let ace_len = std.bytes.load_u16_le(acl, used + 2u64).to_u64()
+        if ace_len < ACE_HEADER_SIZE || (ace_len & 3u64) != 0u64 { return false }
+        used += ace_len
+        if used > size { return false }
+    }
+    true
+}
+
+priv fn validate_guest_sd(sd_va: u64, require_relative: bool, bound_opt: Option<u64>, required_mask: u32) -> bool needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if sd_va == 0u64 { return false }
+    let .Ok(hdr4) = guest_read_vec(sd_va, 4u64) else { return false }
+    if hdr4[0] != 1u8 { return false }
+    let ctrl = std.bytes.load_u16_le(hdr4.view_of(), 2u64)
+    let is_rel = (ctrl & SE_SELF_RELATIVE) != 0u16
+    if require_relative && !is_rel { return false }
+    let hdr_size = if is_rel { SD_RELATIVE_SIZE } else { SD_ABSOLUTE_SIZE }
+    if bound_opt is .Some(b) {
+        if b < SD_RELATIVE_SIZE { return false }
+    }
+    let .Ok(hdr) = guest_read_vec(sd_va, hdr_size) else { return false }
+    let has_owner = false
+    let has_group = false
+    for idx in 0u64..4u64 {
+        let present = if idx == 2u64 {
+            (ctrl & SE_SACL_PRESENT) != 0u16
+        } else if idx == 3u64 {
+            (ctrl & SE_DACL_PRESENT) != 0u16
+        } else {
+            true
+        }
+        if !present { continue }
+        let field_va = 0u64
+        let rel_off = 0u64
+        if is_rel {
+            rel_off = std.bytes.load_u32_le(hdr.view_of(), 4u64 + idx * 4u64).to_u64()
+            if rel_off == 0u64 { continue }
+            if rel_off < SD_RELATIVE_SIZE || (idx < 2u64 && (rel_off & 3u64) != 0u64) { return false }
+            let .Some(fv) = checked_add64(sd_va, rel_off) else { return false }
+            field_va = fv
+        } else {
+            field_va = std.bytes.load_u64_le(hdr.view_of(), 8u64 + idx * 8u64)
+            if field_va == 0u64 { continue }
+        }
+        let avail = std.u64.MAX
+        if bound_opt is .Some(bound) {
+            if (rel_off & 3u64) != 0u64 || rel_off > bound { return false }
+            avail = bound - rel_off
+        }
+        if avail < 8u64 { return false }
+        let .Ok(pfx) = guest_read_vec(field_va, 8u64) else { return false }
+        let flen = if idx >= 2u64 {
+            std.bytes.load_u16_le(pfx.view_of(), 2u64).to_u64()
+        } else {
+            if pfx[0] != 1u8 || pfx[1] > 15u8 { return false }
+            8u64 + pfx[1].to_u64() * 4u64
+        }
+        if flen < 8u64 || flen > avail { return false }
+        let .Ok(data) = guest_read_vec(field_va, flen) else { return false }
+        if idx >= 2u64 && !is_valid_acl_bytes(data.view_of()) { return false }
+        if idx == 0u64 { has_owner = true }
+        if idx == 1u64 { has_group = true }
+    }
+    if (required_mask & 1u32) != 0u32 && !has_owner { return false }
+    if (required_mask & 2u32) != 0u32 && !has_group { return false }
+    true
+}
+
+priv fn op_is_valid_relative_sd(sd_va: u64, size: u32, required: u32) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if !validate_guest_sd(sd_va, true, .Some(size.to_u64()), required) {
+        return fail_bool(ERROR_INVALID_SECURITY_DESCR)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn op_make_absolute_sd2(sd_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if sd_va == 0u64 || size_va == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let cap = match guest_rd_u32(size_va) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return fail_bool(e)
+    }
+    if !guest_accessible(size_va, 4u64, true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let hdr = match guest_read_vec(sd_va, SD_RELATIVE_SIZE) {
+        .Ok(b) => move b
+        .Err(e) => return fail_bool(e)
+    }
+    if hdr[0] != 1u8 { return fail_bool(ERROR_UNKNOWN_REVISION) }
+    let sbz1 = hdr[1]
+    let ctrl = std.bytes.load_u16_le(hdr.view_of(), 2u64)
+    if (ctrl & SE_SELF_RELATIVE) == 0u16 {
+        return fail_bool(ERROR_BAD_DESCRIPTOR_FORMAT)
+    }
+    if !validate_guest_sd(sd_va, false, .None, 0u32) {
+        return fail_bool(ERROR_INVALID_SECURITY_DESCR)
+    }
+    let offs: [u64; 4] = [
+        std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64(),
+        std.bytes.load_u32_le(hdr.view_of(), 8u64).to_u64(),
+        std.bytes.load_u32_le(hdr.view_of(), 12u64).to_u64(),
+        std.bytes.load_u32_le(hdr.view_of(), 16u64).to_u64(),
+    ]
+    let active: [bool; 4] = [
+        offs[0] != 0u64,
+        offs[1] != 0u64,
+        (ctrl & SE_SACL_PRESENT) != 0u16 && offs[2] != 0u64,
+        (ctrl & SE_DACL_PRESENT) != 0u16 && offs[3] != 0u64,
+    ]
+    let min_off = std.u64.MAX
+    let end_off = SD_RELATIVE_SIZE
+    for i in 0u64..4u64 {
+        if !active[i] { continue }
+        let off = offs[i]
+        let .Ok(head) = guest_read_vec(sd_va + off, 8u64) else {
+            return fail_bool(win32_abi_core.ERROR_NOACCESS)
+        }
+        let flen = if i < 2u64 {
+            8u64 + head[1].to_u64() * 4u64
+        } else {
+            std.bytes.load_u16_le(head.view_of(), 2u64).to_u64()
+        }
+        let .Some(end) = checked_add64(off, flen) else {
+            return fail_bool(ERROR_INVALID_SECURITY_DESCR)
+        }
+        if off < min_off { min_off = off }
+        if end > end_off { end_off = end }
+    }
+    let delta = 0u64
+    let needed = SD_ABSOLUTE_SIZE
+    if min_off != std.u64.MAX {
+        if min_off < SD_ABSOLUTE_SIZE {
+            delta = ((SD_ABSOLUTE_SIZE - min_off) + 3u64) & (3u64 ^ std.u64.MAX)
+        }
+        let .Some(tot) = checked_add64(end_off, delta) else {
+            return fail_bool(ERROR_INVALID_SECURITY_DESCR)
+        }
+        needed = if tot > SD_ABSOLUTE_SIZE { tot } else { SD_ABSOLUTE_SIZE }
+    }
+    if needed > 0xFFFF_FFFFu64 { return fail_bool(ERROR_INVALID_SECURITY_DESCR) }
+    if cap < needed {
+        if guest_wr_u32(size_va, needed.to_u32()) is .Err(e) {
+            return fail_bool(e)
+        }
+        return fail_bool(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_accessible(sd_va, needed, true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let payload: Option<Vec<u8>> = if min_off != std.u64.MAX && delta > 0u64 {
+        match guest_read_vec(sd_va + min_off, end_off - min_off) {
+            .Ok(b) => .Some(move b)
+            .Err(e) => return fail_bool(e)
+        }
+    } else {
+        .None
+    }
+    let abs = Vec.zeroed_u8(SD_ABSOLUTE_SIZE)
+    abs[0] = 1u8
+    abs[1] = sbz1
+    let new_ctrl = ctrl & (SE_SELF_RELATIVE ^ 0xFFFFu16)
+    abs[2] = (new_ctrl & 0xFFu16).to_u8()
+    abs[3] = (new_ctrl >> 8u16).to_u8()
+    for i in 0u64..4u64 {
+        let pv = if active[i] {
+            let .Some(p) = checked_add64(sd_va, offs[i] + delta) else {
+                return fail_bool(ERROR_INVALID_SECURITY_DESCR)
+            }
+            p
+        } else {
+            0u64
+        }
+        let slot = 8u64 + i * 8u64
+        let _ = (try port_bytes.write_u64_le(mut abs.view_of_mut(), slot, pv)).is_ok()
+    }
+    if payload is .Some(bytes) {
+        if guest_write_slice(sd_va + min_off + delta, bytes.view_of()) is .Err(e) {
+            return fail_bool(e)
+        }
+    }
+    if guest_write_slice(sd_va, abs.view_of()) is .Err(e) {
+        return fail_bool(e)
+    }
+    win32_abi_core.TRUE
+}
+
+// ---------------------------------------------------------------------------
+// AccessCheckByTypeResultList
+// ---------------------------------------------------------------------------
+
+priv fn hex_key_16(b: [u8]) -> str {
+    let digits: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..16u64 {
+        out.push_byte(digits[(b[i] >> 4u8).to_u64()])
+        out.push_byte(digits[(b[i] & 0xFu8).to_u64()])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn op_access_check_by_type_result_list(
+    mut st: KernelbaseExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let sd_va = a.rcx
+    let principal_va = a.rdx
+    let token = a.r8
+    let desired = low_u32(a.r9)
+    let list_va = win64_arg(a, 4u64)
+    let count = low_u32(win64_arg(a, 5u64))
+    let mapping_va = win64_arg(a, 6u64)
+    let priv_va = win64_arg(a, 7u64)
+    let len_va = win64_arg(a, 8u64)
+    let granted_list = win64_arg(a, 9u64)
+    let status_list = win64_arg(a, 10u64)
+
+    if list_va == 0u64 || count == 0u32 || len_va == 0u64 || granted_list == 0u64 || status_list == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let priv_size = match guest_rd_u32(len_va) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e)
+    }
+    let n = count.to_u64()
+    let .Some(out_bytes) = checked_mul64(n, 4u64) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let chk_priv = if priv_size < PRIVILEGE_SET_SIZE { priv_size.to_u64() } else { PRIVILEGE_SET_SIZE.to_u64() }
+    if !guest_accessible(len_va, 4u64, true)
+        || !guest_accessible(granted_list, out_bytes, true)
+        || !guest_accessible(status_list, out_bytes, true)
+        || (priv_size != 0u32 && (priv_va == 0u64 || !guest_accessible(priv_va, chk_priv, true)))
+    {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    if count > 4096u32 {
+        return fail_bool(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    let levels: Vec<u16> = Vec.with_capacity(n)
+    let guid_ptrs: Vec<u64> = Vec.with_capacity(n)
+    let seen: Set<str> = Set.new()
+    let depth = 0u64
+    for i in 0u64..n {
+        let item = match guest_read_vec(list_va + i * 16u64, 16u64) {
+            .Ok(b) => move b
+            .Err(e) => return fail_bool(e)
+        }
+        let level = std.bytes.load_u16_le(item.view_of(), 0u64)
+        let sbz = std.bytes.load_u16_le(item.view_of(), 2u64)
+        let lvl = level.to_u64()
+        if lvl > 4u64 || lvl > depth || (lvl == 0u64 && i != 0u64) || sbz != 0u16 {
+            return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        let gp = std.bytes.load_u64_le(item.view_of(), 8u64)
+        if gp == 0u64 { return fail_bool(win32_abi_core.ERROR_NOACCESS) }
+        let gb = match guest_read_vec(gp, 16u64) {
+            .Ok(b) => move b
+            .Err(e) => return fail_bool(e)
+        }
+        let gk = hex_key_16(gb.view_of())
+        if !seen.insert(move gk) {
+            return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        depth = lvl + 1u64
+        levels.push(level)
+        guid_ptrs.push(gp)
+    }
+    let scratch_bytes = 32u64 + n * 16u64
+    let scratch = alloc_zeroed(mut st, scratch_bytes)
+    if scratch == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let entry_granted_va = scratch
+    let entry_status_va = scratch + 4u64
+    let local_priv_len_va = scratch + 8u64
+    let local_priv_va = scratch + 12u64
+    let sublist_va = scratch + 32u64
+
+    let granted_out: Vec<u8> = Vec.with_capacity(out_bytes)
+    let status_out: Vec<u8> = Vec.with_capacity(out_bytes)
+    let saved_err = get_last_err()
+    for i in 0u64..n {
+        let ancestors: Vec<u64> = []
+        let target = levels[i]
+        let j = i
+        while j > 0u64 {
+            j -= 1u64
+            if levels[j] < target {
+                ancestors.push(j)
+                target = levels[j]
+                if target == 0u16 { break }
+            }
+        }
+        let end = i + 1u64
+        while end < n && levels[end] > levels[i] { end += 1u64 }
+        let sub_cnt = 0u64
+        let ak = ancestors.len()
+        while ak > 0u64 {
+            ak -= 1u64
+            let idx = ancestors[ak]
+            let slot = sublist_va + sub_cnt * 16u64
+            port_guest_mem.GuestMemSys.wr_u16(slot, levels[idx])
+            port_guest_mem.GuestMemSys.wr_u16(slot + 2u64, 0u16)
+            port_guest_mem.GuestMemSys.wr_u32(slot + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, guid_ptrs[idx])
+            sub_cnt += 1u64
+        }
+        for idx in i..end {
+            let slot = sublist_va + sub_cnt * 16u64
+            port_guest_mem.GuestMemSys.wr_u16(slot, levels[idx])
+            port_guest_mem.GuestMemSys.wr_u16(slot + 2u64, 0u16)
+            port_guest_mem.GuestMemSys.wr_u32(slot + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, guid_ptrs[idx])
+            sub_cnt += 1u64
+        }
+        port_guest_mem.GuestMemSys.wr_u32(entry_granted_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(entry_status_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(local_priv_len_va, PRIVILEGE_SET_SIZE)
+        let use_priv = if i == 0u64 { priv_va } else { local_priv_va }
+        let use_plen = if i == 0u64 { len_va } else { local_priv_len_va }
+        set_last_err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+        let ok = KernelbaseExtHost.access_check_by_type(
+            sd_va, principal_va, token, desired,
+            sublist_va, sub_cnt.to_u32(), mapping_va,
+            use_priv, use_plen, entry_granted_va, entry_status_va,
+        )
+        if !ok {
+            free_block(mut st, scratch)
+            return win32_abi_core.FALSE
+        }
+        let eg = port_guest_mem.GuestMemSys.rd_u32(entry_granted_va)
+        let es = port_guest_mem.GuestMemSys.rd_u32(entry_status_va)
+        if es != 0u32 {
+            push_u32_le_vec(mut granted_out, eg)
+            push_u32_le_vec(mut status_out, win32_abi_core.ERROR_SUCCESS)
+        } else {
+            push_u32_le_vec(mut granted_out, 0u32)
+            push_u32_le_vec(mut status_out, get_last_err())
+        }
+    }
+    free_block(mut st, scratch)
+    if guest_write_slice(granted_list, granted_out.view_of()) is .Err(e) {
+        return fail_bool(e)
+    }
+    if guest_write_slice(status_list, status_out.view_of()) is .Err(e) {
+        return fail_bool(e)
+    }
+    set_last_err(saved_err)
+    win32_abi_core.TRUE
+}

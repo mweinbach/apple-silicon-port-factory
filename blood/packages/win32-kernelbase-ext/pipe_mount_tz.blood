@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/kernelbase/{pipe_attr,cache102}.rs
+// and crates/win32-rt/src/kernel32/file/mountmgr.rs (Windows winbasep.h,
+// mountmgr.h, and Win7 SP1 / Win11 24H2 kernelbase.dll ABI).
+
+/// Named-pipe attribute queries (`GetNamedPipeAttribute`), guest-local
+/// `MountPointManager` folder-mount notifications (`NotifyMountMgr`), and the
+/// 4-slot `TzSpecificCache` (`InvalidateTzSpecificCache` + generation helpers).
+namespace win32_kernelbase_ext
+
+priv const PIPE_ATTRIBUTE: u32 = 0u32
+priv const PIPE_CONNECTION_ATTRIBUTE: u32 = 1u32
+priv const PIPE_HANDLE_ATTRIBUTE: u32 = 2u32
+
+priv const MAX_MOUNT_POINTS: u64 = 256u64
+priv const MAX_MOUNT_NAME_CHARS: u64 = 1024u64
+priv const CANONICAL_VOLUME_BODY: str = "Volume{00000000-0000-0000-0000-000000000001}"
+priv const CANONICAL_VOLUME_KEY: str = "VOLUME{00000000-0000-0000-0000-000000000001}"
+
+priv const TZ_SUBTREE_SUFFIX: str = r"software\microsoft\windows nt\currentversion\time zones"
+priv const TZ_SUBTREE_FULL: str = r"hklm\software\microsoft\windows nt\currentversion\time zones"
+priv const TZ_INFO_SUFFIX: str = r"system\currentcontrolset\control\timezoneinformation"
+
+/// `BOOL WINAPI GetNamedPipeAttribute(HANDLE pipe, PIPE_ATTRIBUTE_TYPE type, PSTR name, PVOID val, PSIZE_T len)`
+priv fn op_get_named_pipe_attribute(
+    pipe: u64,
+    attr_type: u32,
+    name_va: u64,
+    val_va: u64,
+    len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if attr_type > PIPE_HANDLE_ATTRIBUTE || name_va == 0u64 || len_va == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let cap = match guest_rd_u64(len_va) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e)
+    }
+    if !guest_accessible(len_va, 8u64, true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    if cap > 0u64 && val_va == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if cap > 0u64 && !guest_accessible(val_va, cap, true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let raw_name = match read_guest_ansi_bytes(name_va, 256u64) {
+        .Ok(b) => move b
+        .Err(e) => return fail_bool(e)
+    }
+    if raw_name.is_empty() {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let name = std.text.from_utf8_lossy(raw_name.view_of())
+    let payload: Result<Vec<u8>, u32> = if attr_type == PIPE_ATTRIBUTE && name == "ServerProcessId" {
+        match KernelbaseExtHost.pipe_server_pid(pipe) {
+            .Ok(v) => {
+                let b: Vec<u8> = []
+                push_u32_le_vec(mut b, v)
+                .Ok(move b)
+            }
+            .Err(e) => .Err(e)
+        }
+    } else if attr_type == PIPE_ATTRIBUTE && name == "ServerSessionId" {
+        match KernelbaseExtHost.pipe_server_sid(pipe) {
+            .Ok(v) => {
+                let b: Vec<u8> = []
+                push_u32_le_vec(mut b, v)
+                .Ok(move b)
+            }
+            .Err(e) => .Err(e)
+        }
+    } else if attr_type == PIPE_CONNECTION_ATTRIBUTE && name == "ClientProcessId" {
+        match KernelbaseExtHost.pipe_client_pid(pipe) {
+            .Ok(v) => {
+                let b: Vec<u8> = []
+                push_u32_le_vec(mut b, v)
+                .Ok(move b)
+            }
+            .Err(e) => .Err(e)
+        }
+    } else if attr_type == PIPE_CONNECTION_ATTRIBUTE && name == "ClientSessionId" {
+        match KernelbaseExtHost.pipe_client_sid(pipe) {
+            .Ok(v) => {
+                let b: Vec<u8> = []
+                push_u32_le_vec(mut b, v)
+                .Ok(move b)
+            }
+            .Err(e) => .Err(e)
+        }
+    } else if attr_type == PIPE_CONNECTION_ATTRIBUTE && name == "ClientComputerName" {
+        match KernelbaseExtHost.pipe_client_computer_name(pipe) {
+            .Ok(s) => .Ok(win32_rt_base.utf8_to_utf16le_z(s))
+            .Err(e) => .Err(e)
+        }
+    } else {
+        match KernelbaseExtHost.is_valid_pipe(pipe) {
+            .Ok(_) => return fail_bool(win32_abi_core.ERROR_NOT_FOUND)
+            .Err(e) => return fail_bool(e)
+        }
+    }
+    let data = match payload {
+        .Ok(d) => move d
+        .Err(e) => return fail_bool(e)
+    }
+    if guest_wr_u64(len_va, data.len()) is .Err(e) {
+        return fail_bool(e)
+    }
+    if cap < data.len() {
+        return fail_bool(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if data.len() > 0u64 {
+        if guest_write_slice(val_va, data.view_of()) is .Err(e) {
+            return fail_bool(e)
+        }
+    }
+    win32_abi_core.TRUE
+}
+
+// ---------------------------------------------------------------------------
+// NotifyMountMgr (guest-local mount-point notification table)
+// ---------------------------------------------------------------------------
+
+priv fn drive_letter_upper(s: str) -> Option<u8> {
+    if s.len() < 2u64 || s.byte(1u64) != 58u8 { return .None }
+    let c = ascii_upper_byte(s.byte(0u64))
+    if c >= 65u8 && c <= 90u8 { .Some(c) } else { .None }
+}
+
+priv fn has_slash_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 0u8 { return true }
+    }
+    false
+}
+
+priv fn strip_trailing_bs(s: str) -> str {
+    let n = s.len()
+    if n > 0u64 && s.byte(n - 1u64) == 92u8 {
+        s[0u64..n - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv struct ParsedFolder {
+    drive: u8
+    display: str
+    key: str
+}
+
+priv fn parse_dos_folder_body(body: str) -> Option<ParsedFolder> {
+    if has_slash_or_nul(body) || body.len() < 4u64 { return .None }
+    let .Some(drive) = drive_letter_upper(body) else { return .None }
+    if body.byte(2u64) != 92u8 { return .None }
+    let trimmed = strip_trailing_bs(body)
+    if trimmed.len() <= 3u64 || trimmed.byte(trimmed.len() - 1u64) == 92u8 { return .None }
+    let sub = trimmed[3u64..trimmed.len()].clone()
+    let comps = sub.split(r"\")
+    for i in 0u64..comps.len() {
+        let comp = comps[i]
+        if comp.is_empty() || comp == "." || comp == ".." { return .None }
+        for j in 0u64..comp.len() {
+            let b = comp.byte(j)
+            if b < 32u8 || b == 58u8 || b == 42u8 || b == 63u8 || b == 37u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 {
+                return .None
+            }
+        }
+    }
+    let db = std.bytes.Bytes.with_capacity(3u64 + sub.len())
+    db.push_byte(drive)
+    db.push_str(r":\")
+    db.push_str(sub)
+    let .Ok(display) = try db.to_str() else { return .None }
+    let key = ascii_upper_str(display)
+    .Some(ParsedFolder { drive, display: move display, key: move key })
+}
+
+priv fn strip_nt_device_prefix(raw: str) -> Option<str> {
+    if strip_prefix_ci(raw, r"\??\") is .Some(r) { return .Some(move r) }
+    if strip_prefix_ci(raw, r"\DosDevices\") is .Some(r) { return .Some(move r) }
+    if strip_prefix_ci(raw, r"\\?\") is .Some(r) { return .Some(move r) }
+    if strip_prefix_ci(raw, r"\\.\") is .Some(r) { return .Some(move r) }
+    .None
+}
+
+priv fn parse_notify_folder(dir: str) -> Option<ParsedFolder> needs { KernelbaseExtHost } {
+    if dir.is_empty() || has_slash_or_nul(dir) { return .None }
+    if strip_prefix_ci(dir, r"\Device\HarddiskVolume").is_some() {
+        let .Some(win) = KernelbaseExtHost.nt_device_to_win32(dir) else { return .None }
+        return parse_dos_folder_body(win)
+    }
+    let body = match strip_nt_device_prefix(dir) {
+        .Some(b) => move b
+        .None => dir.clone()
+    }
+    parse_dos_folder_body(body)
+}
+
+priv fn parse_notify_target(vol: str, drive_mask: u32) -> Option<(str, str)> needs { KernelbaseExtHost } {
+    if vol.is_empty() || has_slash_or_nul(vol) { return .None }
+    if strip_nt_device_prefix(vol) is .Some(rest) {
+        let trimmed = strip_trailing_bs(rest)
+        if trimmed.is_empty() || trimmed.byte(trimmed.len() - 1u64) == 92u8 { return .None }
+        if !eq_ascii_ci(trimmed, CANONICAL_VOLUME_BODY) { return .None }
+        let tgt = r"\??\"
+        tgt.push(trimmed)
+        return .Some((move tgt, CANONICAL_VOLUME_KEY.clone()))
+    }
+    if strip_prefix_ci(vol, r"\Device\HarddiskVolume") is .Some(digits) {
+        if digits.is_empty() { return .None }
+        for i in 0u64..digits.len() {
+            let b = digits.byte(i)
+            if b < 48u8 || b > 57u8 { return .None }
+        }
+        let .Some(win) = KernelbaseExtHost.nt_device_to_win32(vol) else { return .None }
+        if win.len() != 3u64 { return .None }
+        let .Some(d) = drive_letter_upper(win) else { return .None }
+        if (drive_mask & (1u32 << (d - 65u8).to_u32())) == 0u32 { return .None }
+        return .Some((vol.clone(), CANONICAL_VOLUME_KEY.clone()))
+    }
+    .None
+}
+
+/// `VOID WINAPI NotifyMountMgr(LPCWSTR dir, LPCWSTR vol, BOOL adding)`
+priv fn op_notify_mount_mgr(
+    mut st: KernelbaseExtState,
+    dir_va: u64,
+    vol_va: u64,
+    adding: i32,
+) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    let .Ok(dir) = read_guest_wide_str(dir_va, MAX_MOUNT_NAME_CHARS + 1u64) else { return }
+    let .Ok(vol) = read_guest_wide_str(vol_va, MAX_MOUNT_NAME_CHARS + 1u64) else { return }
+    let drive_mask = KernelbaseExtHost.configured_drives_mask()
+    let .Some(folder) = parse_notify_folder(dir) else { return }
+    let .Some((tgt_nt, tgt_key)) = parse_notify_target(vol, drive_mask) else { return }
+    let src_nt = r"\??\"
+    src_nt.push(folder.display)
+    if adding != 0i32 {
+        if (drive_mask & (1u32 << (folder.drive - 65u8).to_u32())) == 0u32 { return }
+        if KernelbaseExtHost.validate_mount_folder(folder.display).is_err() { return }
+        if !st.mount_points.contains_str(folder.key) && st.mount_points.len() >= MAX_MOUNT_POINTS { return }
+        st.mount_points.insert(
+            folder.key.clone(),
+            MountPointEntry { display: folder.display.clone(), target_volume: tgt_key.clone() },
+        )
+        KernelbaseExtHost.notify_mount_point(src_nt, tgt_nt, true)
+    } else {
+        let matches = match st.mount_points.get_view_str(folder.key) {
+            .Some(entry) => entry.target_volume == tgt_key
+            .None => false
+        }
+        if matches {
+            let _ = st.mount_points.remove(folder.key)
+            KernelbaseExtHost.notify_mount_point(src_nt, tgt_nt, false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TzSpecificCache (InvalidateTzSpecificCache + host-callable invalidators)
+// ---------------------------------------------------------------------------
+
+priv fn contains_reg_subpath(lower: str, needle: str) -> bool {
+    let n = lower.len()
+    let m = needle.len()
+    if m > n { return false }
+    let off = 0u64
+    while off + m <= n {
+        let .Ok(pos) = try lower.find_from(needle, off) else { return false }
+        let before_ok = pos == 0u64 || lower.byte(pos - 1u64) == 92u8
+        let end = pos + m
+        let after_ok = end == n || lower.byte(end) == 92u8
+        if before_ok && after_ok { return true }
+        off = pos + 1u64
+    }
+    false
+}
+
+/// True iff `path` is a timezone registry key or ancestor of `HKLM\...\Time Zones`.
+pub fn is_tz_relevant_registry_path(path: str) -> bool {
+    let lower = ascii_lower_str(path)
+    let end = lower.len()
+    while end > 0u64 && lower.byte(end - 1u64) == 92u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { return false }
+    let trimmed = lower[0u64..end]
+    if contains_reg_subpath(trimmed, TZ_SUBTREE_SUFFIX) || contains_reg_subpath(trimmed, TZ_INFO_SUFFIX) {
+        return true
+    }
+    if TZ_SUBTREE_FULL.starts_with(trimmed) {
+        if TZ_SUBTREE_FULL.len() == trimmed.len() || TZ_SUBTREE_FULL.byte(trimmed.len()) == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Advance the timezone registry generation when a registry write touches timezone keys.
+pub fn note_tz_registry_write(mut st: KernelbaseExtState, path: str) {
+    if is_tz_relevant_registry_path(path) {
+        st.tz_cache.registry_gen = wrap_add_u64(st.tz_cache.registry_gen, 1u64)
+    }
+}
+
+/// Advance the timezone registry generation when `HKLM` is overridden.
+pub fn note_tz_registry_override(mut st: KernelbaseExtState, root: u64) {
+    let hi = low_u32(root >> 32u64)
+    let lo = low_u32(root)
+    if (hi == 0u32 || hi == 0xFFFF_FFFFu32) && lo == 0x8000_0002u32 {
+        st.tz_cache.registry_gen = wrap_add_u64(st.tz_cache.registry_gen, 1u64)
+    }
+}
+
+/// `VOID WINAPI InvalidateTzSpecificCache(VOID)` — preserves `LastError`.
+pub fn op_invalidate_tz_specific_cache(mut st: KernelbaseExtState) needs { KernelbaseExtHost } {
+    st.tz_cache.next_slot = 0u32
+    st.tz_cache.slots = [.None, .None, .None, .None]
+    st.tz_cache.invalidations = wrap_add_u64(st.tz_cache.invalidations, 1u64)
+    KernelbaseExtHost.on_invalidate_tz_cache()
+}
