@@ -51,6 +51,8 @@ pub const GLSL_UNSUPPORTED_LOG: str = "GLSL compilation requires Naga frontend (
 pub const VENDOR_STR: str = "Apple Silicon Port Factory"
 pub const RENDERER_STR: str = "ASPF opengl-metal"
 pub const VERSION_STR: str = "4.1.0 (ASPF opengl-metal)"
+pub const LEGACY_VERSION_STR: str = "1.1.0 (ASPF opengl-metal)"
+pub const LEGACY_GL_EXTENSIONS_STR: str = "GL_EXT_bgra"
 pub const SHADING_LANG_STR: str = "4.10 (ASPF opengl-metal)"
 pub const GL_EXTENSION_COUNT: u64 = 10
 pub const GL_EXTENSION_NAMES: [str; 10] = [
@@ -257,8 +259,10 @@ struct StringTable {
     vendor_va: u64
     renderer_va: u64
     version_va: u64
+    legacy_version_va: u64
     glsl_va: u64
     extensions_va: u64
+    legacy_extensions_va: u64
     wgl_extensions_va: u64
     ext_item_vas: [u64; 10]
 }
@@ -292,8 +296,10 @@ fn ensure_string_table(
     let off_vendor = append_cstr(mut buf, VENDOR_STR)
     let off_renderer = append_cstr(mut buf, RENDERER_STR)
     let off_version = append_cstr(mut buf, VERSION_STR)
+    let off_legacy_version = append_cstr(mut buf, LEGACY_VERSION_STR)
     let off_glsl = append_cstr(mut buf, SHADING_LANG_STR)
     let off_exts = append_cstr(mut buf, GL_EXTENSIONS_STR)
+    let off_legacy_exts = append_cstr(mut buf, LEGACY_GL_EXTENSIONS_STR)
     let off_wgl = append_cstr(mut buf, WGL_EXTENSIONS_STR)
     let off_items: [u64; 10] = [0u64; 10]
     for i in 0u64..GL_EXTENSION_COUNT {
@@ -322,8 +328,10 @@ fn ensure_string_table(
         vendor_va: page_va + off_vendor
         renderer_va: page_va + off_renderer
         version_va: page_va + off_version
+        legacy_version_va: page_va + off_legacy_version
         glsl_va: page_va + off_glsl
         extensions_va: page_va + off_exts
+        legacy_extensions_va: page_va + off_legacy_exts
         wgl_extensions_va: page_va + off_wgl
         ext_item_vas: item_vas
     }
@@ -529,6 +537,8 @@ struct GlContext {
     minor_version: u32
     context_flags: u32
     profile_mask: u32
+    is_core_profile: bool
+    programmable: bool
     swap_interval: i32
     error: u32
     fb_width: u32
@@ -617,7 +627,7 @@ struct GlContext {
     pool: Option<opengl_metal.ResourcePool>
 }
 
-fn GlContext.new(
+priv fn GlContext.new(
     hdc: u64,
     share_group_idx: u64,
     width: u32,
@@ -626,6 +636,8 @@ fn GlContext.new(
     minor: u32,
     flags: u32,
     profile_mask: u32,
+    is_core_profile: bool,
+    programmable: bool,
 ) -> Option<GlContext> {
     let nbytes = fb_byte_len(width, height)?
     let wi = width.to_i32()
@@ -638,6 +650,8 @@ fn GlContext.new(
         minor_version: minor
         context_flags: flags
         profile_mask: profile_mask
+        is_core_profile: is_core_profile
+        programmable: programmable
         swap_interval: 1
         error: GL_NO_ERROR
         fb_width: width
@@ -774,6 +788,7 @@ fn close_ctx_pool(mut ctx: GlContext) -> bool needs { opengl_metal.GpuSys, port_
 /// read-only guest static ASCII string page.
 pub struct OpenGl32State {
     priv destroyed: bool
+    priv programmable_enabled: bool
     priv default_width: u32
     priv default_height: u32
     priv dc_pixel_formats: Map<u64, i32>
@@ -797,6 +812,7 @@ pub fn OpenGl32State.new() -> OpenGl32State {
 pub fn OpenGl32State.with_framebuffer_size(width: u32, height: u32) -> OpenGl32State {
     OpenGl32State {
         destroyed: false
+        programmable_enabled: false
         default_width: clamp_surface_dim(width)
         default_height: clamp_surface_dim(height)
         dc_pixel_formats: Map.new()
@@ -810,6 +826,12 @@ pub fn OpenGl32State.with_framebuffer_size(width: u32, height: u32) -> OpenGl32S
         strings: .None
         glu: GluState.new()
     }
+}
+
+/// Enable or disable the opt-in programmable OpenGL subset (`PORT_GL_PROGRAMMABLE=1`)
+/// for newly created legacy `wglCreateContext` contexts.
+pub fn OpenGl32State.set_programmable(mut st: OpenGl32State, enabled: bool) {
+    st.programmable_enabled = enabled
 }
 
 /// Configure the shadow framebuffer dimensions associated with `hdc`.
@@ -1216,6 +1238,8 @@ priv fn create_context_internal(
     minor: u32,
     flags: u32,
     profile_mask: u32,
+    is_core_profile: bool,
+    programmable: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if st.destroyed || hdc == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
@@ -1223,7 +1247,7 @@ priv fn create_context_internal(
     }
     let (w, h) = st.dc_sizes.lookup(hdc) ?? (st.default_width, st.default_height)
     let sg_idx = alloc_share_group(mut st)
-    let .Some(ctx) = GlContext.new(hdc, sg_idx, w, h, major, minor, flags, profile_mask) else {
+    let .Some(ctx) = GlContext.new(hdc, sg_idx, w, h, major, minor, flags, profile_mask, is_core_profile, programmable) else {
         st.share_groups[sg_idx] = .None
         st.free_sg_slots.push(sg_idx)
         set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
@@ -1255,12 +1279,15 @@ priv fn create_context_internal(
     tagged
 }
 
-/// `wglCreateContext(hdc)` — create a new rendering context (default 4.1 Core).
+/// `wglCreateContext(hdc)` — create a legacy OpenGL 1.1 rendering context
+/// (exposes the opt-in programmable subset when `set_programmable(true)` is set;
+/// call `wglCreateContextAttribsARB` for a 4.1 Core context).
 pub fn wgl_create_context(
     mut st: OpenGl32State,
     hdc: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    create_context_internal(mut st, hdc, 4u32, 1u32, 0u32, GL_CONTEXT_CORE_PROFILE_BIT)
+    let prog = st.programmable_enabled
+    create_context_internal(mut st, hdc, 1u32, 1u32, 0u32, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT, false, prog)
 }
 
 /// `wglCreateContextAttribsARB(hdc, hShareContext, attribList)`.
@@ -1368,7 +1395,9 @@ pub fn wgl_create_context_attribs_arb(
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return 0u64
     }
-    let hglrc = create_context_internal(mut st, hdc, major, minor, flags, profile)
+    let is_core = major >= 2u32
+    let prog = is_core || st.programmable_enabled
+    let hglrc = create_context_internal(mut st, hdc, major, minor, flags, profile, is_core, prog)
     if hglrc == 0u64 {
         return 0u64
     }
@@ -1540,6 +1569,18 @@ pub fn wgl_get_proc_address(
             set_last_error(e.win32_code())
             return 0u64
         }
+    }
+    let .Some(idx) = current_ctx_idx(st) else {
+        set_last_error(win32_abi_core.ERROR_PROC_NOT_FOUND)
+        return 0u64
+    }
+    let (is_core, is_prog): (bool, bool) = match st.contexts[idx] {
+        .Some(c) => (c.is_core_profile, c.programmable)
+        .None => return 0u64
+    }
+    if !is_core && !is_wgl_ext_proc(name) && !(is_prog && is_programmable_proc(name)) {
+        set_last_error(win32_abi_core.ERROR_PROC_NOT_FOUND)
+        return 0u64
     }
     let va = proc_va(name)
     if va == 0u64 {

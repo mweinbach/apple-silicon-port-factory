@@ -4303,3 +4303,35 @@ test "wave G3 wiring: 156 builtin DLLs, xapofx1_5->xaudio2, eos/d3d10/d3d8/glu32
             && cfg.pso_manifest == .Some("/tmp/pso.json")
     }
 }
+
+test "crypt32 dpapi forwarding eat extras dxgi output trap label and formatting" {
+    let reg = win32_abi_core.DllRegistry.new()
+    register_ext_builtin_bands(mut reg, 0u64, 0u64)?
+    let prot_va = win32_crypt_extra.DISPATCH_BASE + (39u64 * BAND_STRIDE)
+    let unprot_va = win32_crypt_extra.DISPATCH_BASE + (41u64 * BAND_STRIDE)
+    assert reg.resolve_name("crypt32.dll", "CryptProtectData")? == .FnPtr(prot_va)
+    assert reg.resolve_name("crypt32.dll", "CryptUnprotectData")? == .FnPtr(unprot_va)
+    let cmp_va = win32_crypt32.DISPATCH_BASE + (win32_crypt32.CRYPT32_EXTRA_FIRST_INDEX * BAND_STRIDE)
+    assert reg.resolve_name("crypt32.dll", "CertCompareIntegerBlob")? == .FnPtr(cmp_va)
+
+    let lists: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    append_ext_mapper_exports(mut lists, 0u64, [], 0u64, false)
+    let .Some(c32_list) = lists.remove("crypt32.dll") else { assert false; return }
+    let saw_prot = false
+    let saw_unprot = false
+    let saw_cmp = false
+    for e in c32_list {
+        if e.kind is .Code { target } {
+            if e.name == .Some("CryptProtectData") && target == prot_va { saw_prot = true }
+            if e.name == .Some("CryptUnprotectData") && target == unprot_va { saw_unprot = true }
+            if e.name == .Some("CertCompareIntegerBlob") && target == cmp_va { saw_cmp = true }
+        }
+    }
+    assert saw_prot && saw_unprot && saw_cmp
+
+    let gamma_va = win32_dxgi.com_slot_va(.Output, win32_dxgi.OUT_GET_GAMMA_CONTROL_CAPABILITIES)
+    assert ext_dispatch_target_label(.Dxgi(gamma_va)) == "IDXGIOutput6::GetGammaControlCapabilities"
+    assert capitalize_ascii("rdpkru") == "Rdpkru"
+    assert capitalize_ascii("") == ""
+    assert format_hex4_lower(0x0FFEu32) == "0x0ffe"
+}

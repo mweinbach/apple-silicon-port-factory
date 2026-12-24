@@ -124,6 +124,64 @@ priv fn release_lazy_uninit<T: std.Portable + std.Storable>(
     wake_bucket_notify_one_key(cell.wake, 0u64)
 }
 
+priv fn take_lazy_if_ready_once<T: std.Portable + std.Storable>(
+    cell: view LazyCell<T>,
+) -> Option<Option<T>> needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
+        let raw_tid = port_guest_mem.thr_self_id()
+        let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
+        match std.mem.replace(mut slot, .Uninit) {
+            .Uninit => .Some(.None)
+            .Busy(owner) => {
+                slot = .Busy(owner)
+                if owner == self_tid { .Some(.None) } else { .None }
+            }
+            .Ready(v) => {
+                slot = .Busy(self_tid)
+                .Some(.Some(move v))
+            }
+        }
+    }
+}
+
+priv fn take_lazy_if_ready<T: std.Portable + std.Storable>(
+    cell: view LazyCell<T>,
+) -> Option<T> needs { port_guest_mem.GuestMemSys } {
+    let spins: u32 = 0u32
+    loop {
+        let seen_epoch = if spins >= 24u32 { wake_bucket_load_epoch(cell.wake) } else { 0u64 }
+        if take_lazy_if_ready_once(cell) is .Some(res) {
+            return move res
+        }
+        if spins < 16u32 {
+            port_guest_mem.fence(.Acquire)
+            spins += 1u32
+        } else if spins < 24u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            spins += 1u32
+        } else {
+            wake_bucket_wait_key(cell.wake, 0u64, seen_epoch, WAKE_FALLBACK_NS)
+        }
+    }
+}
+
+priv fn try_free_crypt_extra_local(
+    h: RunnerHandle,
+    va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return false }
+    let .Some(st) = std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready(ri_h.ext.crypt_extra) }) else {
+        return false
+    }
+    let freed = if win32_crypt_extra.is_local_buffer(st, va) {
+        win32_crypt_extra.dpapi_local_free(mut st, va)
+    } else {
+        false
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.crypt_extra, sg_h) }
+    freed
+}
+
 priv fn take_lazy_opt<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) -> Option<T> {
@@ -2917,6 +2975,11 @@ priv fn dispatch_ext_dxgi(
         if record_runner_present(h, .D3d12, 0u64, 0u32, 0u32, (rdx & 0xFFFF_FFFFu64).to_u32()) is .Some((c, reason)) {
             return .Stop(.Exit { code: c.to_u32(), reason })
         }
+    }
+    if res is .None && va == win32_dxgi.com_slot_va(.Output, win32_dxgi.OUT_GET_GAMMA_CONTROL_CAPABILITIES) {
+        let lbl = "IDXGIOutput6::GetGammaControlCapabilities"
+        log_unimpl_once(h, lbl, "")
+        return .Stop(.Fault { exit_code: 0x39u8, reason: "UNIMPLEMENTED $lbl" })
     }
     finish_opt_u64(h, target, res)
 }

@@ -66,6 +66,7 @@ priv const STOP_BREAKPOINT: u64 = 4u64
 priv const STOP_UD2: u64 = 5u64
 priv const STOP_DIVIDE_ERROR: u64 = 6u64
 priv const STOP_UNIMPL_INSN: u64 = 7u64
+priv const EXIT_UNIMPL_OP: u8 = 86u8
 priv const STOP_DECODE_ERR: u64 = 8u64
 priv const STOP_MEM_FAULT: u64 = 9u64
 priv const STOP_DIVIDE_OVERFLOW: u64 = 10u64
@@ -4500,6 +4501,12 @@ priv fn dispatch_kernel32_call_body(
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if is_proc_heap {
         outcome = fallback_crt_heap_outcome(id, true, args, outcome)
+    } else if id == win32_kernel32.EXP_LOCAL_FREE && args.rcx != 0u64 {
+        if outcome is .Return64(ret) && ret == args.rcx {
+            if try_free_crypt_extra_local(h, args.rcx) {
+                outcome = .Return64(0u64)
+            }
+        }
     }
     if id == win32_kernel32.EXP_QUEUE_USER_APC {
         notify_sync_change(h)
@@ -5304,17 +5311,51 @@ priv fn dispatch_uga_call(
         emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\"")
     }
     let res = win32_user_gdi_advapi.dispatch_by_id(mut uga, id, uga_args)
+    let created_sz: Option<(u32, u32)> = if (id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W
+        || id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A)
+    {
+        if res is .Some(v) && v != 0u64 {
+            if uga.user32.get_window(v) is .Some(wr) && wr.width > 0i32 && wr.height > 0i32 {
+                .Some((wr.width.cast_unsigned(), wr.height.cast_unsigned()))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
     match res {
         .Some(v) => {
             if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && v != 0u64 {
+                if created_sz is .Some((cw, ch)) {
+                    record_headless_window_size(h, v, cw, ch)
+                }
                 let raw_w = uga_args.arg_u32(6).cast_signed()
                 let raw_h = uga_args.arg_u32(7).cast_signed()
                 maybe_create_host_window(h, v, r8, raw_w, raw_h)
             } else if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A && v != 0u64 {
+                if created_sz is .Some((cw, ch)) {
+                    record_headless_window_size(h, v, cw, ch)
+                }
                 let raw_w = uga_args.arg_u32(6).cast_signed()
                 let raw_h = uga_args.arg_u32(7).cast_signed()
                 maybe_create_host_window_a(h, v, r8, raw_w, raw_h)
+            } else if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 3u32 && v != 0u64 {
+                let swp_flags = uga_args.arg_u32(6)
+                let nw = uga_args.arg_u32(4).cast_signed()
+                let nh = uga_args.arg_u32(5).cast_signed()
+                if (swp_flags & 1u32) == 0u32 && nw > 0i32 && nh > 0i32 {
+                    record_headless_window_size(h, rcx, nw.cast_unsigned(), nh.cast_unsigned())
+                }
+            } else if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 4u32 && v != 0u64 {
+                let nw = uga_args.arg_u32(3).cast_signed()
+                let nh = uga_args.arg_u32(4).cast_signed()
+                if nw > 0i32 && nh > 0i32 {
+                    record_headless_window_size(h, rcx, nw.cast_unsigned(), nh.cast_unsigned())
+                }
             } else if id == win32_user_gdi_advapi.EXPORT_DESTROY_WINDOW && v != 0u64 {
                 maybe_destroy_host_window(h, rcx)
             } else if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 41u32 && v != 0u64 && rcx != 0u64 {
@@ -7155,6 +7196,206 @@ priv fn eh_fault_record_from_signal(
     }
 }
 
+priv fn capitalize_ascii(s: str) -> str {
+    if s.is_empty() { return s.clone() }
+    let first = s.byte(0u64)
+    if first < 97u8 || first > 122u8 {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_byte(first - 32u8)
+    for i in 1u64..s.len() {
+        b.push_byte(s.byte(i))
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn decode_insn_len_at(rip: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rip == 0u64 { return 0u64 }
+    let buf: [u8; 15] = [0u8; 15]
+    let have: u64 = 0u64
+    for i in 0u64..15u64 {
+        let .Ok(addr) = try std.u64.checked_add(rip, i) else { break }
+        let .Ok(b) = try port_guest_mem.probe_ld8(addr) else { break }
+        buf[i] = b
+        have += 1u64
+    }
+    if have == 0u64 { return 0u64 }
+    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0u64..have], rip) else { return 0u64 }
+    insn.len.to_u64()
+}
+
+priv fn handle_unimpl_op_stop(
+    h: RunnerHandle,
+    rip: u64,
+    mn_raw: str,
+    mut cpu: x86_cpu.Cpu,
+) -> Option<GuestCallResult> needs { OutputSink, port_guest_mem.GuestMemSys } {
+    let mn_name = capitalize_ascii(mn_raw)
+    let sym = symbolize_addr(h, rip)
+    let fail_loud = with_meta(h) { mut m => m.fail_on_unimpl_op }
+    if fail_loud {
+        emit_stderr_line("emu: UNIMPLEMENTED mnemonic $mn_name at $sym — aborting (exit 86; disable with --no-fail-on-unimpl-op)")
+        return .Some(.Stopped(.Fault { exit_code: EXIT_UNIMPL_OP, reason: "UNIMPLEMENTED mnemonic $mn_name at $sym" }))
+    }
+    let key = "unimpl_op:$rip"
+    let first = with_meta(h) { mut m => m.unimpl_logged.insert(key.clone()) }
+    if first {
+        emit_stderr_line("emu: UNIMPLEMENTED mnemonic $mn_name at $sym")
+    }
+    let ilen = decode_insn_len_at(rip)
+    if ilen == 0u64 {
+        emit_stderr_line("emu: cannot advance past UNIMPLEMENTED mnemonic $mn_name at $sym")
+        return .Some(.Stopped(.Fault { exit_code: EXIT_UNIMPL_OP, reason: "UNIMPLEMENTED mnemonic $mn_name at $sym" }))
+    }
+    cpu.rip = rip + ilen
+    .None
+}
+
+priv fn format_hex4_lower(v: u32) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    b.push_str("0x")
+    let shift: u32 = 12u32
+    loop {
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        b.push_byte(hex.byte(nib))
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+    (try b.to_str()).ok() ?? "0x0000"
+}
+
+priv fn nt_timeout_to_ms(timeout_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if timeout_va == 0u64 { return std.u32.MAX }
+    let .Ok(raw) = try port_guest_mem.rd_u64(timeout_va) else { return 0u32 }
+    let signed = raw.cast_signed()
+    if signed == 0i64 { return 0u32 }
+    if signed < 0i64 {
+        let abs100 = (std.u64.MAX - raw) + 1u64
+        let ms = (abs100 + 9_999u64) / 10_000u64
+        if ms >= std.u32.MAX.to_u64() { return std.u32.MAX - 1u32 }
+        return ms.to_u32()
+    }
+    0u32
+}
+
+priv fn dispatch_syscall_remove_iocp(
+    h: RunnerHandle,
+    h_port: u64,
+    key_va: u64,
+    apc_va: u64,
+    iosb_va: u64,
+    timeout_va: u64,
+) -> u64 needs { RunnerHostServices } {
+    if iosb_va == 0u64 {
+        return 0xC000_000Du64
+    }
+    let ring_opt: Option<u64> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let r = win32_kernel32.iocp_acquire_ring(k32, h_port)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        r
+    } else {
+        return 0xC000_0008u64
+    }
+    let .Some(ring_va) = ring_opt else {
+        return 0xC000_0008u64
+    }
+    defer win32_kernel32.iocp_release_ring(ring_va)
+    let timeout_ms = nt_timeout_to_ms(timeout_va)
+    let ok = win32_kernel32.get_queued_completion_status_unlocked(
+        ring_va,
+        iosb_va + 8u64,
+        key_va,
+        apc_va,
+        timeout_ms,
+    )
+    if ok != 0u32 {
+        let _ = (try port_guest_mem.wr_u64(iosb_va, 0u64)).is_ok()
+        let _ = (try port_guest_mem.wr_u32(iosb_va + 12u64, 0u32)).is_ok()
+        return 0u64
+    }
+    let err = win32_rt_base.tls_get_last_error()
+    if err == win32_kernel32.WAIT_TIMEOUT || err == win32_kernel32.ERROR_TIMEOUT {
+        return 0x0000_0102u64
+    }
+    if err == win32_abi_core.ERROR_INVALID_PARAMETER {
+        return 0xC000_000Du64
+    }
+    0xC000_0008u64
+}
+
+priv fn handle_syscall_stop(
+    h: RunnerHandle,
+    num: u64,
+    rip: u64,
+    next_rip_in: u64,
+    mut cpu: x86_cpu.Cpu,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let resume_rip = if next_rip_in != 0u64 { next_rip_in } else { rip + 2u64 }
+    let ssn = (num & 0xFFFF_FFFFu64).to_u32()
+    let r10 = cpu.gpr[x86_cpu.GPR_R10]
+    let rdx = cpu.gpr[x86_cpu.GPR_RDX]
+    let r8 = cpu.gpr[x86_cpu.GPR_R8]
+    let r9 = cpu.gpr[x86_cpu.GPR_R9]
+    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    let arg5 = (try port_guest_mem.rd_u64(rsp + 0x28u64)).ok() ?? 0u64
+    if ssn == 0x0043u32 {
+        if r10 != 0u64 {
+            if (try x86_eh.read_context_raw(r10)) is .Ok(ctx) {
+                apply_context_to_cpu(mut cpu, ctx)
+                return
+            }
+        }
+        cpu.write_gpr(.RAX, 0xC000_000Du64)
+        cpu.write_gpr(.RCX, resume_rip)
+        cpu.rip = resume_rip
+        return
+    }
+    let status: u64 = if ssn == 0x0009u32 {
+        dispatch_syscall_remove_iocp(h, r10, rdx, r8, r9, arg5)
+    } else if ssn == 0x000Au32 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+            let st = win32_ntdll.nt_release_semaphore(nt, r10, (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed(), r8)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            notify_sync_handle(h, r10)
+            st.cast_unsigned().to_u64()
+        } else {
+            0xC000_0001u64
+        }
+    } else if ssn == 0x005Bu32 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+            let st = win32_ntdll.nt_wait_for_multiple_objects(
+                mut nt,
+                (r10 & 0xFFFF_FFFFu64).to_u32(),
+                rdx,
+                (r8 & 0xFFFF_FFFFu64).to_u32(),
+                (r9 & 0xFFu64).to_u8(),
+                arg5,
+            )
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            st.cast_unsigned().to_u64()
+        } else {
+            0xC000_0001u64
+        }
+    } else {
+        let ssn_hex = format_hex4_lower(ssn)
+        let log_key = "ntsyscall:$ssn_hex"
+        let first = with_meta(h) { mut m => m.unimpl_logged.insert(log_key.clone()) }
+        if first {
+            let r10_h = win32_abi_core.format_hex_u64(r10)
+            let rdx_h = win32_abi_core.format_hex_u64(rdx)
+            let r8_h = win32_abi_core.format_hex_u64(r8)
+            let r9_h = win32_abi_core.format_hex_u64(r9)
+            emit_stderr_line("ntsyscall: unhandled direct syscall unknown (SSN=$ssn_hex, r10=$r10_h, rdx=$rdx_h, r8=$r8_h, r9=$r9_h) -> STATUS_NOT_IMPLEMENTED")
+        }
+        win32_abi_core.STATUS_NOT_IMPLEMENTED.cast_unsigned().to_u64()
+    }
+    cpu.write_gpr(.RAX, status)
+    cpu.write_gpr(.RCX, resume_rip)
+    cpu.rip = resume_rip
+}
+
 priv fn is_fastfail_at_rip(
     rip: u64,
     mnemonic: x86_ir.Mnemonic,
@@ -7539,10 +7780,10 @@ priv fn run_guest_call_jit(
                             }
                         }
                     }
-                    let mn_name = mnemonic.to_name()
-                    let sym = symbolize_addr(h, rip)
-                    emit_stderr_line("UNIMPL_OP rip=$sym mnemonic=$mn_name")
-                    return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $mn_name at $sym" })
+                    if handle_unimpl_op_stop(h, rip, mnemonic.to_name(), mut cpu) is .Some(done) {
+                        return done
+                    }
+                    continue
                 }
                 .Ok(.DecodeError { rip, err, steps }) => {
                     record_runner_steps(h, steps)
@@ -7550,12 +7791,11 @@ priv fn run_guest_call_jit(
                     emit_stderr_line("UNIMPL_OP $msg")
                     return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" })
                 }
-                .Ok(.Syscall { num, rip, steps, .. }) => {
+                .Ok(.Syscall { num, rip, next_rip, steps }) => {
                     record_runner_steps(h, steps)
-                    let sym = symbolize_addr(h, rip)
-                    let num_hex = win32_abi_core.format_hex_u64(num)
-                    emit_stderr_line("UNIMPLEMENTED syscall num=$num_hex rip=$sym")
-                    return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED syscall $num_hex" })
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    handle_syscall_stop(h, num, rip, next_rip, mut cpu)
+                    continue
                 }
                 .Ok(.Breakpoint { rip, steps }) => {
                     record_runner_steps(h, steps)
@@ -7852,17 +8092,16 @@ priv fn run_guest_call_jit(
                                 }
                             }
                         }
-                        let mn_name = mnemonic.to_name()
-                        let sym = symbolize_addr(h, rip)
-                        emit_stderr_line("UNIMPL_OP rip=$sym mnemonic=$mn_name")
-                        return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $mn_name at $sym" })
+                        if handle_unimpl_op_stop(h, rip, mnemonic.to_name(), mut cpu) is .Some(done) {
+                            return done
+                        }
+                        continue
                     }
-                    .Syscall { .. } => {
+                    .Syscall { next_rip } => {
                         let num = cpu.gpr[x86_cpu.GPR_RAX]
-                        let sym = symbolize_addr(h, call_rip)
-                        let num_hex = win32_abi_core.format_hex_u64(num)
-                        emit_stderr_line("UNIMPLEMENTED syscall num=$num_hex rip=$sym")
-                        return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED syscall $num_hex" })
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        handle_syscall_stop(h, num, call_rip, next_rip, mut cpu)
+                        continue
                     }
                     .Breakpoint { rip } => {
                         release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
@@ -8585,9 +8824,10 @@ priv fn run_guest_call(
                 .Some(mn) => mn.to_name()
                 .None => "#$out_b"
             }
-            let sym = symbolize_addr(h, out_a)
-            emit_stderr_line("UNIMPL_OP rip=$sym mnemonic=$mn_name")
-            return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $mn_name at $sym" })
+            if handle_unimpl_op_stop(h, out_a, mn_name, mut cpu) is .Some(done) {
+                return done
+            }
+            continue
         }
         if tag == STOP_DECODE_ERR {
             let msg = format_decode_err(out_a, out_b, out_d)
@@ -8596,10 +8836,8 @@ priv fn run_guest_call(
         }
         if tag == STOP_SYSCALL {
             let num = cpu.gpr[x86_cpu.GPR_RAX]
-            let sym = symbolize_addr(h, out_a)
-            let num_hex = win32_abi_core.format_hex_u64(num)
-            emit_stderr_line("UNIMPLEMENTED syscall num=$num_hex rip=$sym")
-            return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED syscall $num_hex" })
+            handle_syscall_stop(h, num, out_a, out_b, mut cpu)
+            continue
         }
         if tag == STOP_BREAKPOINT {
             let ea: [u64; 15] = [0u64; 15]
@@ -9253,6 +9491,10 @@ pub fn run_config(
         let temp_host = std.path.join(drive_c, "Temp")
         if !(std.sys.Fs.exists(temp_host) ?? false) {
             let _ = (try std.sys.Fs.make_dir_all(temp_host)).is_ok()
+        }
+        let win_temp_host = std.path.join(drive_c, "Windows/Temp")
+        if !(std.sys.Fs.exists(win_temp_host) ?? false) {
+            let _ = (try std.sys.Fs.make_dir_all(win_temp_host)).is_ok()
         }
     }
 

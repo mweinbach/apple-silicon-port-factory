@@ -584,6 +584,14 @@ test "output enum desc mode list closest match and allow tearing" {
         assert call_vtbl(mut st, mut dev, output, OUT_FIND_CLOSEST_MATCHING_MODE, want_va, match_va, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
 
         // Honest E_NOTIMPL on DuplicateOutput / SetGammaControl + overlay flags zero.
+        // Slot 13 (GetGammaControlCapabilities) returns `.None` so runners emit the
+        // fail-loudly `IDXGIOutput6::GetGammaControlCapabilities` COM trap (exit 0x39).
+        assert dispatch_va(
+            mut st,
+            mut dev,
+            com_slot_va(.Output, OUT_GET_GAMMA_CONTROL_CAPABILITIES),
+            Win64Args.from_host_call(output, mem + 0x600, 0, 0, rsp),
+        ) == .None
         assert call_vtbl(mut st, mut dev, output, OUT_DUPLICATE_OUTPUT, 0x1000, out_va, 0, rsp) == E_NOTIMPL.to_u64()
         assert call_vtbl(mut st, mut dev, output, OUT_SET_GAMMA_CONTROL, mem + 0x600, 0, 0, rsp) == E_NOTIMPL.to_u64()
         assert call_vtbl(mut st, mut dev, output, OUT_SUPPORTS_OVERLAYS, 0, 0, 0, rsp) == 0

@@ -311,8 +311,13 @@ pub fn gl_get_error(mut st: OpenGl32State) -> u32 needs { port_guest_mem.GuestMe
 /// `glGetString(name)` — return guest VA of a cached NUL-terminated ASCII string.
 pub fn gl_get_string(mut st: OpenGl32State, name: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
     let .Some(idx) = current_ctx_idx(st) else { return 0u64 }
+    let is_core = match st.contexts[idx] {
+        .Some(c) => c.is_core_profile
+        .None => return 0u64
+    }
     let is_valid = match name {
-        GL_VENDOR | GL_RENDERER | GL_VERSION | GL_SHADING_LANGUAGE_VERSION | GL_EXTENSIONS => true
+        GL_VENDOR | GL_RENDERER | GL_VERSION | GL_EXTENSIONS => true
+        GL_SHADING_LANGUAGE_VERSION => is_core
         _ => false
     }
     if !is_valid {
@@ -332,9 +337,9 @@ pub fn gl_get_string(mut st: OpenGl32State, name: u32) -> u64 needs { port_guest
     match name {
         GL_VENDOR => tbl.vendor_va
         GL_RENDERER => tbl.renderer_va
-        GL_VERSION => tbl.version_va
+        GL_VERSION => if is_core { tbl.version_va } else { tbl.legacy_version_va }
         GL_SHADING_LANGUAGE_VERSION => tbl.glsl_va
-        GL_EXTENSIONS => tbl.extensions_va
+        GL_EXTENSIONS => if is_core { tbl.extensions_va } else { tbl.legacy_extensions_va }
         _ => 0u64
     }
 }
@@ -346,6 +351,10 @@ pub fn gl_get_stringi(
     index: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let .Some(idx) = current_ctx_idx(st) else { return 0u64 }
+    let is_core = match st.contexts[idx] {
+        .Some(c) => c.is_core_profile
+        .None => return 0u64
+    }
     if name != GL_EXTENSIONS {
         if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
             ctx_set_error(mut ctx, GL_INVALID_ENUM)
@@ -353,7 +362,8 @@ pub fn gl_get_stringi(
         }
         return 0u64
     }
-    if index.to_u64() >= GL_EXTENSION_COUNT {
+    let count = if is_core { GL_EXTENSION_COUNT } else { 1u64 }
+    if index.to_u64() >= count {
         if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
             ctx_set_error(mut ctx, GL_INVALID_VALUE)
             st.contexts[idx] = .Some(move ctx)
@@ -367,7 +377,7 @@ pub fn gl_get_stringi(
         }
         return 0u64
     }
-    tbl.ext_item_vas[index.to_u64()]
+    if is_core { tbl.ext_item_vas[index.to_u64()] } else { tbl.legacy_extensions_va }
 }
 
 priv enum QueryValues {
@@ -385,7 +395,7 @@ priv fn query_state(ctx: GlContext, pname: u32) -> QueryValues {
     match pname {
         GL_MAJOR_VERSION => .Ints([ctx.major_version.cast_signed()])
         GL_MINOR_VERSION => .Ints([ctx.minor_version.cast_signed()])
-        GL_NUM_EXTENSIONS => .Ints([GL_EXTENSION_COUNT.to_i32()])
+        GL_NUM_EXTENSIONS => .Ints([if ctx.is_core_profile { GL_EXTENSION_COUNT.to_i32() } else { 1 }])
         GL_CONTEXT_FLAGS => .Ints([ctx.context_flags.cast_signed()])
         GL_CONTEXT_PROFILE_MASK => .Ints([ctx.profile_mask.cast_signed()])
         GL_MAX_TEXTURE_SIZE => .Ints([MAX_SURFACE_DIM.cast_signed()])

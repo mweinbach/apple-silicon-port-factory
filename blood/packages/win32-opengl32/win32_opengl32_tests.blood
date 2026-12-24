@@ -190,12 +190,12 @@ test "wgl context lifecycle per tid binding get proc address and stale rejection
         assert wgl_get_current_context(st) == ctx1
         assert wgl_get_current_dc(st) == TEST_HDC_1
 
-        // Known procs return deterministic thunk VAs; unknown returns 0.
-        assert wgl_get_proc_address(st, name_va) == Export.GlCreateShader.va()
+        // Legacy 1.1 context exposes WGL extensions and hides core/programmable procs until ARB/opt-in.
+        assert wgl_get_proc_address(st, name_va) == 0u64
         let _ = write_cstr(name_va, "wglCreateContextAttribsARB")
         assert wgl_get_proc_address(st, name_va) == Export.WglCreateContextAttribsARB.va()
-        let _ = write_cstr(name_va, "glDrawArrays")
-        assert wgl_get_proc_address(st, name_va) == Export.GlDrawArrays.va()
+        let _ = write_cstr(name_va, "glBindFramebuffer")
+        assert wgl_get_proc_address(st, name_va) == 0u64
         let _ = write_cstr(name_va, "glNonExistentExt")
         assert wgl_get_proc_address(st, name_va) == 0u64
         assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_PROC_NOT_FOUND
@@ -366,7 +366,7 @@ test "strings state queries clear scissor color mask read pixels and swap hook" 
         let st = OpenGl32State.with_framebuffer_size(4u32, 4u32)
         defer st.destroy()
 
-        let ctx = wgl_create_context(mut st, TEST_HDC_1)
+        let ctx = wgl_create_context_attribs_arb(mut st, TEST_HDC_1, 0u64, 0u64)
         assert wgl_make_current(mut st, TEST_HDC_1, ctx) == win32_abi_core.TRUE
 
         // Cached static ASCII strings.
@@ -1500,5 +1500,78 @@ test "glu32 perspective lookat project unproject strings and scale image" {
         glu_sphere(mut st, qh, 1.0, 4, 3)
         let _ = dispatch_va(mut st, glu_proc_va("gluDeleteQuadric"), Win64Args.from_host_call(qh, 0u64, 0u64, 0u64, 0u64))
         assert f32_bits(1.0f32) == 0x3F80_0000u64
+    }
+}
+
+test "legacy wglCreateContext vs programmable opt-in vs ARB 4.1 core" {
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, WglPresentHook.Headless } {
+        let (mem, mem_len) = alloc_scratch(1u64)?
+        defer free_scratch(mem, mem_len)
+        let st = OpenGl32State.new()
+        defer st.destroy()
+
+        let name_va = mem + 0x10u64
+        let out_va = mem + 0x80u64
+
+        // Default legacy 1.1 context.
+        let legacy = wgl_create_context(mut st, TEST_HDC_1)
+        assert legacy != 0u64 && wgl_make_current(mut st, TEST_HDC_1, legacy) == win32_abi_core.TRUE
+        assert read_cstr(gl_get_string(mut st, GL_VERSION)) == LEGACY_VERSION_STR
+        assert read_cstr(gl_get_string(mut st, GL_EXTENSIONS)) == LEGACY_GL_EXTENSIONS_STR
+        assert gl_get_string(mut st, GL_SHADING_LANGUAGE_VERSION) == 0u64
+        assert gl_get_error(mut st) == GL_INVALID_ENUM
+        gl_get_integerv(mut st, GL_NUM_EXTENSIONS, out_va)
+        assert guest_rd_i32(out_va) == .Some(1)
+        assert read_cstr(gl_get_stringi(mut st, GL_EXTENSIONS, 0u32)) == LEGACY_GL_EXTENSIONS_STR
+        assert gl_get_stringi(mut st, GL_EXTENSIONS, 1u32) == 0u64
+        assert gl_get_error(mut st) == GL_INVALID_VALUE
+        let _ = write_cstr(name_va, "glCreateShader")
+        assert wgl_get_proc_address(st, name_va) == 0u64
+        let _ = write_cstr(name_va, "glBindFramebuffer")
+        assert wgl_get_proc_address(st, name_va) == 0u64
+        let _ = write_cstr(name_va, "wglCreateContextAttribsARB")
+        assert wgl_get_proc_address(st, name_va) == Export.WglCreateContextAttribsARB.va()
+
+        // Opt-in programmable legacy context: still 1.1.0, hides glBindFramebuffer, exposes 55-proc subset.
+        st.set_programmable(true)
+        let prog = wgl_create_context(mut st, TEST_HDC_1)
+        assert prog != 0u64 && wgl_make_current(mut st, TEST_HDC_1, prog) == win32_abi_core.TRUE
+        assert read_cstr(gl_get_string(mut st, GL_VERSION)) == LEGACY_VERSION_STR
+        let _ = write_cstr(name_va, "glBindFramebuffer")
+        assert wgl_get_proc_address(st, name_va) == 0u64
+        let _ = write_cstr(name_va, "glCreateShader")
+        assert wgl_get_proc_address(st, name_va) == Export.GlCreateShader.va()
+        let _ = write_cstr(name_va, "glDispatchCompute")
+        assert wgl_get_proc_address(st, name_va) == Export.GlDispatchCompute.va()
+
+        // wglCreateContextAttribsARB 4.1 Core exposes 4.1.0, all 10 extensions, and glBindFramebuffer.
+        let attr_va = mem + 0x100u64
+        write_i32s(attr_va, [
+            WGL_CONTEXT_MAJOR_VERSION_ARB.cast_signed(), 4,
+            WGL_CONTEXT_MINOR_VERSION_ARB.cast_signed(), 1,
+            WGL_CONTEXT_PROFILE_MASK_ARB.cast_signed(), WGL_CONTEXT_CORE_PROFILE_BIT_ARB.cast_signed(),
+            0,
+        ])
+        let core = wgl_create_context_attribs_arb(mut st, TEST_HDC_1, 0u64, attr_va)
+        assert core != 0u64 && wgl_make_current(mut st, TEST_HDC_1, core) == win32_abi_core.TRUE
+        assert read_cstr(gl_get_string(mut st, GL_VERSION)) == VERSION_STR
+        assert read_cstr(gl_get_string(mut st, GL_EXTENSIONS)) == GL_EXTENSIONS_STR
+        let _ = write_cstr(name_va, "glBindFramebuffer")
+        assert wgl_get_proc_address(st, name_va) == Export.GlBindFramebuffer.va()
+        let _ = write_cstr(name_va, "glDrawArrays")
+        assert wgl_get_proc_address(st, name_va) == Export.GlDrawArrays.va()
+
+        // Explicit ARB 1.1 stays legacy 1.1.0.
+        st.set_programmable(false)
+        write_i32s(attr_va, [
+            WGL_CONTEXT_MAJOR_VERSION_ARB.cast_signed(), 1,
+            WGL_CONTEXT_MINOR_VERSION_ARB.cast_signed(), 1,
+            0,
+        ])
+        let arb11 = wgl_create_context_attribs_arb(mut st, TEST_HDC_1, 0u64, attr_va)
+        assert arb11 != 0u64 && wgl_make_current(mut st, TEST_HDC_1, arb11) == win32_abi_core.TRUE
+        assert read_cstr(gl_get_string(mut st, GL_VERSION)) == LEGACY_VERSION_STR
+        let _ = write_cstr(name_va, "glCreateShader")
+        assert wgl_get_proc_address(st, name_va) == 0u64
     }
 }

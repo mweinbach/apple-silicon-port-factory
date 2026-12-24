@@ -44,8 +44,16 @@ priv fn lookup_host_window_layer(h: RunnerHandle, hwnd: u64) -> u64 {
 priv fn lookup_host_window_size(h: RunnerHandle, hwnd: u64) -> (u32, u32) {
     if hwnd == 0u64 { return (0u32, 0u32) }
     with_meta(h) { mut m =>
-        if !m.windowed { return (0u32, 0u32) }
         m.host_window_sizes.get_cloned(hwnd) ?? (0u32, 0u32)
+    }
+}
+
+priv fn record_headless_window_size(h: RunnerHandle, hwnd: u64, w: u32, ht: u32) {
+    if hwnd == 0u64 || w == 0u32 || ht == 0u32 { return }
+    with_meta(h) { mut m =>
+        if !m.windowed {
+            m.host_window_sizes.insert(hwnd, (w, ht))
+        }
     }
 }
 
@@ -299,7 +307,10 @@ priv fn maybe_destroy_host_window(
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     if hwnd == 0u64 { return }
     let (raw_opt, pump_active) = with_meta(h) { mut m =>
-        if !m.windowed { return (Option<u64>.None, false) }
+        if !m.windowed {
+            let _ = m.host_window_sizes.remove(hwnd)
+            return (Option<u64>.None, false)
+        }
         if m.host_windows.remove(hwnd) is .Some(r) {
             let _ = m.win_to_hwnd.remove(r)
             let _ = m.host_window_layers.remove(hwnd)

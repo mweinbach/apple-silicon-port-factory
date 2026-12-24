@@ -419,6 +419,9 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
             if band_slot(va, win32_dxgi.DISPATCH_BASE, win32_dxgi.DXGI_EXPORT_COUNT) is .Some(i) {
                 return "dxgi.dll!${win32_dxgi.DXGI_EXPORT_NAMES[i]}"
             }
+            if va == win32_dxgi.com_slot_va(.Output, win32_dxgi.OUT_GET_GAMMA_CONTROL_CAPABILITIES) {
+                return "IDXGIOutput6::GetGammaControlCapabilities"
+            }
             fmt_pkg_va("dxgi.com", va)
         }
         .D3d12(va) => {
@@ -529,6 +532,10 @@ priv fn register_ext_builtin_bands(
     // 15. win32-crypt-extra (cryptsp/dpapi/msasn1/schannel/cryptnet/credui + advapi32 forwards)
     win32_crypt_extra.register_exports(mut reg)
     win32_crypt_extra.register_advapi32_crypt_forwards(mut reg)
+    // Forward `crypt32.dll!Crypt{,Un}protectData` to `win32-crypt-extra` DPAPI slots 39 & 41
+    // (`win32-crypt32`'s own slots intentionally return `ERROR_NOT_SUPPORTED`).
+    reg.register_export("crypt32.dll", .Name("CryptProtectData"), .FnPtr(win32_crypt_extra.DISPATCH_BASE + (39u64 * BAND_STRIDE)))
+    reg.register_export("crypt32.dll", .Name("CryptUnprotectData"), .FnPtr(win32_crypt_extra.DISPATCH_BASE + (41u64 * BAND_STRIDE)))
     // 16. win32-cabinet (cabinet + lz32 + 5 ntdll Rtl*Compress* exports)
     win32_cabinet.register_all_exports(mut reg)
     // 17. win32-net (winhttp + wininet + dnsapi)
@@ -725,12 +732,16 @@ priv fn append_ext_mapper_exports(
         append_builtin_export(mut lists, d.dll, port_builtin_pe.ImageExport.data(d.name, d.va))
     }
 
-    // 14. win32-crypt32 (crypt32 + wintrust + secur32 + sspicli)
+    // 14. win32-crypt32 (crypt32 + wintrust + secur32 + sspicli + additive crypt32 extras)
     let c32_idx = append_named_slice(mut lists, "crypt32.dll", win32_crypt32.CRYPT32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, 0u64, s)
+    let _ = append_named_slice(mut lists, "crypt32.dll", win32_crypt32.CRYPT32_EXTRA_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, win32_crypt32.CRYPT32_EXTRA_FIRST_INDEX, s)
     c32_idx = append_named_slice(mut lists, "wintrust.dll", win32_crypt32.WINTRUST_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, c32_idx, s)
     let sec_start = c32_idx
     let _ = append_named_slice(mut lists, "secur32.dll", win32_crypt32.SECUR32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, sec_start, s)
     let _ = append_named_slice(mut lists, "sspicli.dll", win32_crypt32.SECUR32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, sec_start, s)
+    // Match `DllRegistry`: route synthesized `crypt32.dll!Crypt{,Un}protectData` EAT entries to `win32-crypt-extra` DPAPI slots 39 & 41.
+    append_builtin_export(mut lists, "crypt32.dll", port_builtin_pe.ImageExport.code("CryptProtectData", win32_crypt_extra.DISPATCH_BASE + (39u64 * s)))
+    append_builtin_export(mut lists, "crypt32.dll", port_builtin_pe.ImageExport.code("CryptUnprotectData", win32_crypt_extra.DISPATCH_BASE + (41u64 * s)))
 
     // 15. win32-crypt-extra (plus advapi32 Crypt* and secur32/sspicli SSPI mirror entries)
     let sspi_end = win32_crypt_extra.SCHANNEL_SSPI_FIRST_INDEX + win32_crypt_extra.SCHANNEL_SSPI_EXPORT_COUNT
