@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{windows_media_devices,windows_media_mediacontrol,
+// windows_perception_stub,windows_system_profile_systemid,
+// windows_system_profile_systemmanufacturers}.rs (Wine 11.23 DLLs;
+// Copyright the Wine project authors).
+
+/// `windows_media_devices.dll` (`MediaDevice`), `windows_media_mediacontrol.dll`
+/// (`SystemMediaTransportControls` + display updater/properties),
+/// `windows_perception_stub.dll` (`SpatialAnchorExporter`, `SpatialSurfaceObserver`,
+/// `HolographicSpace`), `windows_system_profile_systemid.dll` (`SystemIdentification`),
+/// and `windows_system_profile_systemmanufacturers.dll` (`SmbiosInformation`).
+namespace win32_t3_winrt_2
+
+priv const CLASS_MEDIA_DEVICE: str = "Windows.Media.Devices.MediaDevice"
+priv const AQS_AUDIO_CAPTURE: str = "System.Devices.InterfaceClassGuid:=\"{2EEF81BE-33FA-4800-9670-1CD474972C3F}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"
+priv const AQS_AUDIO_RENDER: str = "System.Devices.InterfaceClassGuid:=\"{E6327CAD-DCEC-4949-AE8A-991E976A79D2}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"
+priv const AQS_VIDEO_CAPTURE: str = "System.Devices.InterfaceClassGuid:=\"{E5323777-F976-4F5B-9B55-B94699C46E44}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"
+priv const DEVIF_AUDIO_RENDER: str = "{E6327CAD-DCEC-4949-AE8A-991E976A79D2}"
+priv const DEVIF_AUDIO_CAPTURE: str = "{2EEF81BE-33FA-4800-9670-1CD474972C3F}"
+
+priv const CLASS_SMTC: str = "Windows.Media.SystemMediaTransportControls"
+priv const CLASS_ANCHOR_EXPORTER: str = "Windows.Perception.Spatial.SpatialAnchorExporter"
+priv const CLASS_SURFACE_OBSERVER: str = "Windows.Perception.Spatial.Surfaces.SpatialSurfaceObserver"
+priv const CLASS_HOLOGRAPHIC_SPACE: str = "Windows.Graphics.Holographic.HolographicSpace"
+priv const SPATIAL_ACCESS_DENIED_BY_SYSTEM: u32 = 3u32
+
+priv const CLASS_SYSTEM_ID: str = "Windows.System.Profile.SystemIdentification"
+priv const SYSTEM_ID_SOURCE_REGISTRY: i32 = 3i32
+priv const CLASS_SMBIOS_INFO: str = "Windows.System.Profile.SystemManufacturers.SmbiosInformation"
+priv const SYNTHETIC_SMBIOS_SERIAL: str = "APPLESILICON0001"
+
+// ---------------------------------------------------------------------------
+// MediaDevice
+// ---------------------------------------------------------------------------
+
+pub fn media_dev_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name != CLASS_MEDIA_DEVICE { return .None }
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_MEDIA_DEV_FAC,
+        [IF_ACTIVATION_FACTORY, IF_MEDIA_DEVICE_STATICS],
+        [IID_IACTIVATIONFACTORY, IID_IMEDIA_DEVICE_STATICS],
+        false,
+        DLL_OWNER_MD,
+        0u32,
+        0u64,
+        false,
+    ) else { return .Some(E_OUTOFMEMORY) }
+    st.md_facs.insert(id, MediaDevFacData { capture_events: [], render_events: [] })
+    .Some(qi_new_obj(mut st, va, riid, out_va))
+}
+
+priv fn dispatch_media_dev(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match m {
+        6u16 => .Some(write_hstring_out(mut st, a.rdx, AQS_AUDIO_CAPTURE))
+        7u16 => .Some(write_hstring_out(mut st, a.rdx, AQS_AUDIO_RENDER))
+        8u16 => .Some(write_hstring_out(mut st, a.rdx, AQS_VIDEO_CAPTURE))
+        9u16 | 10u16 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let capture = m == 9u16
+            let text = match Winrt2Host.default_audio_endpoint_id(capture) {
+                .Some(ep) => {
+                    let iface = if capture { DEVIF_AUDIO_CAPTURE } else { DEVIF_AUDIO_RENDER }
+                    "\\\\?\\SWD#MMDEVAPI#$ep#$iface"
+                }
+                .None => ""
+            }
+            .Some(write_hstring_out(mut st, a.r8, text))
+        }
+        11u16 | 12u16 | 13u16 | 14u16 => {
+            let .Some(d) = st.md_facs.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr = ret_i32(S_OK)
+            if m == 11u16 {
+                let (l, r) = ev_list_add(mut st, move d.capture_events, a.rdx, a.r8)
+                d.capture_events = move l
+                hr = r
+            } else if m == 12u16 {
+                d.capture_events = ev_list_rem(mut st, move d.capture_events, a.rdx.cast_signed())
+            } else if m == 13u16 {
+                let (l, r) = ev_list_add(mut st, move d.render_events, a.rdx, a.r8)
+                d.render_events = move l
+                hr = r
+            } else {
+                d.render_events = ev_list_rem(mut st, move d.render_events, a.rdx.cast_signed())
+            }
+            st.md_facs.insert(obj_id, move d)
+            .Some(hr)
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SystemMediaTransportControls
+// ---------------------------------------------------------------------------
+
+priv fn create_music_props(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_MUSIC_PROPS,
+        [IF_MUSIC_PROPS1, IF_MUSIC_PROPS2],
+        [IID_IMUSIC_DISPLAY_PROPS, IID_IMUSIC_DISPLAY_PROPS2],
+        false,
+        DLL_OWNER_SMTC,
+        0u32,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.music_props.insert(id, MusicPropsData {
+        title: ""
+        album_artist: ""
+        artist: ""
+        album_title: ""
+        track_number: 0u32
+        genres_va: 0u64
+    })
+    va
+}
+
+priv fn create_title_sub_props(
+    mut st: Win32T3Winrt2State,
+    iid: Guid,
+    class_name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_TITLE_SUB_PROPS,
+        [IF_TITLE_SUB_PROPS],
+        [iid],
+        false,
+        DLL_OWNER_SMTC,
+        0u32,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.title_sub_props.insert(id, TitleSubPropsData {
+        iface_iid: iid
+        class_name: class_name.clone()
+        title: ""
+        subtitle: ""
+    })
+    va
+}
+
+pub fn create_smtc(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let music = create_music_props(mut st)
+    let video = create_title_sub_props(mut st, IID_IVIDEO_DISPLAY_PROPS, "Windows.Media.VideoDisplayProperties")
+    let image = create_title_sub_props(mut st, IID_IIMAGE_DISPLAY_PROPS, "Windows.Media.ImageDisplayProperties")
+    let .Some((uid, upd)) = alloc_com_obj(
+        mut st,
+        OBJ_SMTC_UPDATER,
+        [IF_SMTC_UPDATER],
+        [IID_ISMTC_DISPLAY_UPDATER],
+        false,
+        DLL_OWNER_SMTC,
+        0u32,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.smtc_updaters.insert(uid, SmtcUpdaterData {
+        media_type: 0i32
+        app_media_id: ""
+        thumbnail_va: 0u64
+        music_va: music
+        video_va: video
+        image_va: image
+    })
+    let .Some((sid, sva)) = alloc_com_obj(
+        mut st,
+        OBJ_SMTC,
+        [IF_SMTC1, IF_SMTC2],
+        [IID_ISMTC, IID_ISMTC2],
+        false,
+        DLL_OWNER_SMTC,
+        0u32,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.smtcs.insert(sid, SmtcData {
+        playback_status: 0i32
+        sound_level: 2i32
+        flags: [true, false, false, false, false, false, false, false, false, false, false]
+        auto_repeat: 0i32
+        shuffle: false
+        playback_rate: 1.0
+        updater_va: upd
+        btn_events: []
+        prop_events: []
+        pos_events: []
+        rate_events: []
+        shuf_events: []
+        rep_events: []
+    })
+    sva
+}
+
+pub fn smtc_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name != CLASS_SMTC { return .None }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_SMTC_FAC,
+        [IF_ACTIVATION_FACTORY, IF_SMTC_INTEROP, IF_SMTC_STATICS],
+        [IID_IACTIVATIONFACTORY, IID_ISMTC_INTEROP, IID_ISMTC_STATICS],
+        false,
+        DLL_OWNER_SMTC,
+        0u32,
+        0u64,
+        false,
+    ) else { return .Some(E_OUTOFMEMORY) }
+    .Some(qi_new_obj(mut st, va, riid, out_va))
+}
+
+priv fn dispatch_smtc1(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if m >= 10u16 && m <= 31u16 {
+        let fidx = ((m - 10u16) / 2u16).to_u64()
+        let is_put = ((m - 10u16) % 2u16) == 1u16
+        if !is_put {
+            if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: u8 = if st.smtcs.get_view(obj_id) is .Some(d) {
+                if d.flags[fidx] { 1u8 } else { 0u8 }
+            } else { 0u8 }
+            wr_u8(a.rdx, v)
+        } else if st.smtcs.remove(obj_id) is .Some(d) {
+            d.flags[fidx] = low_u8(a.rdx) != 0u8
+            st.smtcs.insert(obj_id, move d)
+        }
+        return .Some(ret_i32(S_OK))
+    }
+    match m {
+        6u16 | 9u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: i32 = if st.smtcs.get_view(obj_id) is .Some(d) {
+                if m == 6u16 { d.playback_status } else { d.sound_level }
+            } else { 0i32 }
+            wr_i32(a.rdx, v)
+            .Some(ret_i32(S_OK))
+        }
+        7u16 => {
+            if st.smtcs.remove(obj_id) is .Some(d) {
+                d.playback_status = low_u32(a.rdx).cast_signed()
+                st.smtcs.insert(obj_id, move d)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        8u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let u: u64 = if st.smtcs.get_view(obj_id) is .Some(d) { d.updater_va } else { 0u64 }
+            if u != 0u64 { let _ = com_call_add_ref(mut st, u) }
+            wr_u64(a.rdx, u)
+            .Some(ret_i32(S_OK))
+        }
+        32u16 | 33u16 | 34u16 | 35u16 => {
+            let .Some(d) = st.smtcs.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr = ret_i32(S_OK)
+            if m == 32u16 {
+                let (l, r) = ev_list_add(mut st, move d.btn_events, a.rdx, a.r8)
+                d.btn_events = move l
+                hr = r
+            } else if m == 33u16 {
+                d.btn_events = ev_list_rem(mut st, move d.btn_events, a.rdx.cast_signed())
+            } else if m == 34u16 {
+                let (l, r) = ev_list_add(mut st, move d.prop_events, a.rdx, a.r8)
+                d.prop_events = move l
+                hr = r
+            } else {
+                d.prop_events = ev_list_rem(mut st, move d.prop_events, a.rdx.cast_signed())
+            }
+            st.smtcs.insert(obj_id, move d)
+            .Some(hr)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_smtc2(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match m {
+        6u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: i32 = if st.smtcs.get_view(obj_id) is .Some(d) { d.auto_repeat } else { 0i32 }
+            wr_i32(a.rdx, v)
+            .Some(ret_i32(S_OK))
+        }
+        7u16 => {
+            if st.smtcs.remove(obj_id) is .Some(d) {
+                d.auto_repeat = low_u32(a.rdx).cast_signed()
+                st.smtcs.insert(obj_id, move d)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        8u16 => {
+            if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: u8 = if st.smtcs.get_view(obj_id) is .Some(d) { if d.shuffle { 1u8 } else { 0u8 } } else { 0u8 }
+            wr_u8(a.rdx, v)
+            .Some(ret_i32(S_OK))
+        }
+        9u16 => {
+            if st.smtcs.remove(obj_id) is .Some(d) {
+                d.shuffle = low_u8(a.rdx) != 0u8
+                st.smtcs.insert(obj_id, move d)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        10u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: f64 = if st.smtcs.get_view(obj_id) is .Some(d) { d.playback_rate } else { 1.0 }
+            wr_f64(a.rdx, v)
+            .Some(ret_i32(S_OK))
+        }
+        11u16 => {
+            // `f64` rate arrives in XMM1 under Win64 ABI.
+            let v = a.f64_at(1u64)
+            if !std.f64.is_finite(v) || v < 0.0 { return .Some(ret_i32(E_INVALIDARG)) }
+            if st.smtcs.remove(obj_id) is .Some(d) {
+                d.playback_rate = v
+                st.smtcs.insert(obj_id, move d)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        12u16 => .Some(ret_i32(S_OK))
+        13u16 | 14u16 | 15u16 | 16u16 | 17u16 | 18u16 | 19u16 | 20u16 => {
+            let .Some(d) = st.smtcs.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr = ret_i32(S_OK)
+            if m == 13u16 {
+                let (l, r) = ev_list_add(mut st, move d.pos_events, a.rdx, a.r8)
+                d.pos_events = move l
+                hr = r
+            } else if m == 14u16 {
+                d.pos_events = ev_list_rem(mut st, move d.pos_events, a.rdx.cast_signed())
+            } else if m == 15u16 {
+                let (l, r) = ev_list_add(mut st, move d.rate_events, a.rdx, a.r8)
+                d.rate_events = move l
+                hr = r
+            } else if m == 16u16 {
+                d.rate_events = ev_list_rem(mut st, move d.rate_events, a.rdx.cast_signed())
+            } else if m == 17u16 {
+                let (l, r) = ev_list_add(mut st, move d.shuf_events, a.rdx, a.r8)
+                d.shuf_events = move l
+                hr = r
+            } else if m == 18u16 {
+                d.shuf_events = ev_list_rem(mut st, move d.shuf_events, a.rdx.cast_signed())
+            } else if m == 19u16 {
+                let (l, r) = ev_list_add(mut st, move d.rep_events, a.rdx, a.r8)
+                d.rep_events = move l
+                hr = r
+            } else {
+                d.rep_events = ev_list_rem(mut st, move d.rep_events, a.rdx.cast_signed())
+            }
+            st.smtcs.insert(obj_id, move d)
+            .Some(hr)
+        }
+        _ => .None
+    }
+}
+
+priv fn clear_title_sub(mut st: Win32T3Winrt2State, va: u64) {
+    if lookup_iface(st, va) is .Some(ie) {
+        if st.title_sub_props.remove(ie.obj_id) is .Some(d) {
+            d.title = ""
+            d.subtitle = ""
+            st.title_sub_props.insert(ie.obj_id, move d)
+        }
+    }
+}
+
+priv fn dispatch_smtc_updater(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match m {
+        6u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: i32 = if st.smtc_updaters.get_view(obj_id) is .Some(d) { d.media_type } else { 0i32 }
+            wr_i32(a.rdx, v)
+            .Some(ret_i32(S_OK))
+        }
+        7u16 => {
+            if st.smtc_updaters.remove(obj_id) is .Some(d) {
+                d.media_type = low_u32(a.rdx).cast_signed()
+                st.smtc_updaters.insert(obj_id, move d)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        8u16 => {
+            let s: str = if st.smtc_updaters.get_view(obj_id) is .Some(d) { d.app_media_id.clone() } else { "" }
+            .Some(write_hstring_out(mut st, a.rdx, s))
+        }
+        9u16 => {
+            let s = hstring_to_str(a.rdx)
+            if st.smtc_updaters.remove(obj_id) is .Some(d) {
+                d.app_media_id = move s
+                st.smtc_updaters.insert(obj_id, move d)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        10u16 | 12u16 | 13u16 | 14u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.rdx, 0u64)
+            let p: u64 = if st.smtc_updaters.get_view(obj_id) is .Some(d) {
+                if m == 10u16 { d.thumbnail_va } else if m == 12u16 { d.music_va } else if m == 13u16 { d.video_va } else { d.image_va }
+            } else { 0u64 }
+            if p != 0u64 {
+                let _ = com_call_add_ref(mut st, p)
+                wr_u64(a.rdx, p)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        11u16 => {
+            if a.rdx != 0u64 { let _ = com_call_add_ref(mut st, a.rdx) }
+            let old: u64 = 0u64
+            if st.smtc_updaters.remove(obj_id) is .Some(d) {
+                old = d.thumbnail_va
+                d.thumbnail_va = a.rdx
+                st.smtc_updaters.insert(obj_id, move d)
+            }
+            if old != 0u64 { let _ = com_call_release(mut st, old) }
+            .Some(ret_i32(S_OK))
+        }
+        15u16 => {
+            write_null_out(a.r9)
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        16u16 => {
+            let old_thumb: u64 = 0u64
+            let mva: u64 = 0u64
+            let vva: u64 = 0u64
+            let iva: u64 = 0u64
+            if st.smtc_updaters.remove(obj_id) is .Some(d) {
+                d.media_type = 0i32
+                d.app_media_id = ""
+                old_thumb = d.thumbnail_va
+                d.thumbnail_va = 0u64
+                mva = d.music_va
+                vva = d.video_va
+                iva = d.image_va
+                st.smtc_updaters.insert(obj_id, move d)
+            }
+            if old_thumb != 0u64 { let _ = com_call_release(mut st, old_thumb) }
+            if lookup_iface(st, mva) is .Some(ie) {
+                if st.music_props.remove(ie.obj_id) is .Some(md) {
+                    md.title = ""
+                    md.album_artist = ""
+                    md.artist = ""
+                    md.album_title = ""
+                    md.track_number = 0u32
+                    st.music_props.insert(ie.obj_id, move md)
+                }
+            }
+            clear_title_sub(mut st, vva)
+            clear_title_sub(mut st, iva)
+            .Some(ret_i32(S_OK))
+        }
+        17u16 => .Some(ret_i32(S_OK))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Perception stub
+// ---------------------------------------------------------------------------
+
+priv fn create_spatial_denied_async(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_completed_async_u32(
+        mut st,
+        IID_IASYNC_SPATIAL_ACCESS,
+        "Windows.Foundation.IAsyncOperation`1<Windows.Perception.Spatial.SpatialPerceptionAccessStatus>",
+        SPATIAL_ACCESS_DENIED_BY_SYSTEM,
+        DLL_OWNER_NONE,
+        true,
+        true,
+    )
+}
+
+pub fn perception_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name == CLASS_ANCHOR_EXPORTER {
+        if st.fac_anchor == 0u64 {
+            let .Some((_, va)) = alloc_com_obj(
+                mut st,
+                OBJ_ANCHOR_FAC,
+                [IF_ACTIVATION_FACTORY, IF_ANCHOR_EXPORTER_STATICS],
+                [IID_IACTIVATIONFACTORY, IID_ISPATIAL_ANCHOR_EXPORTER_STATICS],
+                true,
+                DLL_OWNER_NONE,
+                0u32,
+                0u64,
+                true,
+            ) else { return .Some(E_OUTOFMEMORY) }
+            st.fac_anchor = va
+        }
+        return .Some(com_qi_with_guid(mut st, st.fac_anchor, riid, out_va))
+    }
+    if class_name == CLASS_SURFACE_OBSERVER {
+        if st.fac_observer == 0u64 {
+            let .Some((_, va)) = alloc_com_obj(
+                mut st,
+                OBJ_OBSERVER_FAC,
+                [IF_ACTIVATION_FACTORY, IF_SURFACE_OBS_S1, IF_SURFACE_OBS_S2],
+                [IID_IACTIVATIONFACTORY, IID_ISPATIAL_SURFACE_OBSERVER_STATICS, IID_ISPATIAL_SURFACE_OBSERVER_STATICS2],
+                true,
+                DLL_OWNER_NONE,
+                0u32,
+                0u64,
+                true,
+            ) else { return .Some(E_OUTOFMEMORY) }
+            st.fac_observer = va
+        }
+        return .Some(com_qi_with_guid(mut st, st.fac_observer, riid, out_va))
+    }
+    if class_name == CLASS_HOLOGRAPHIC_SPACE {
+        if st.fac_holo == 0u64 {
+            let .Some((_, va)) = alloc_com_obj(
+                mut st,
+                OBJ_HOLO_FAC,
+                [IF_ACTIVATION_FACTORY, IF_HOLO_SPACE_S2, IF_HOLO_SPACE_S3, IF_HOLO_SPACE_INTEROP],
+                [IID_IACTIVATIONFACTORY, IID_IHOLOGRAPHIC_SPACE_STATICS2, IID_IHOLOGRAPHIC_SPACE_STATICS3, IID_IHOLOGRAPHIC_SPACE_INTEROP],
+                true,
+                DLL_OWNER_NONE,
+                0u32,
+                0u64,
+                true,
+            ) else { return .Some(E_OUTOFMEMORY) }
+            st.fac_holo = va
+        }
+        return .Some(com_qi_with_guid(mut st, st.fac_holo, riid, out_va))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// SystemIdentification & SmbiosInformation
+// ---------------------------------------------------------------------------
+
+priv fn deterministic_system_id_bytes(salt: str) -> Vec<u8> {
+    let prefix = "apple-silicon-port-factory-system-id"
+    let h1: u64 = 0xCBF2_9CE4_8422_2325u64
+    let h2: u64 = 0xAF63_DC4C_8601_EC8Cu64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    for i in 0u64..prefix.len() {
+        let bv = prefix.byte(i).to_u64()
+        h1 = wrapping_mul_u64(h1 ^ bv, prime)
+        h2 = wrapping_mul_u64(h2 ^ wrapping_add_u64(bv, 0x9Eu64), prime)
+    }
+    for i in 0u64..salt.len() {
+        let bv = salt.byte(i).to_u64()
+        h1 = wrapping_mul_u64(h1 ^ bv, prime)
+        h2 = wrapping_mul_u64(h2 ^ wrapping_add_u64(bv, 0x9Eu64), prime)
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u64_le(h1)
+    out.push_u64_le(h2)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sysid_create_info(
+    mut st: Win32T3Winrt2State,
+    salt: str,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_INVALIDARG) }
+    wr_u64(out_va, 0u64)
+    let id_bytes = deterministic_system_id_bytes(salt)
+    let buf = match create_buffer_obj(mut st, 16u32, id_bytes.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => return ret_i32(hr)
+    }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_SYS_ID_INFO,
+        [IF_SYS_ID_INFO],
+        [IID_ISYSTEM_ID_INFO],
+        false,
+        DLL_OWNER_NONE,
+        SYSTEM_ID_SOURCE_REGISTRY.cast_unsigned(),
+        buf,
+        false,
+    ) else {
+        let _ = com_call_release(mut st, buf)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+pub fn sysid_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name != CLASS_SYSTEM_ID { return .None }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_SYS_ID_FAC,
+        [IF_ACTIVATION_FACTORY, IF_SYS_ID_STATICS],
+        [IID_IACTIVATIONFACTORY, IID_ISYSTEM_ID_STATICS],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        false,
+    ) else { return .Some(E_OUTOFMEMORY) }
+    .Some(qi_new_obj(mut st, va, riid, out_va))
+}
+
+pub fn smbios_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name != CLASS_SMBIOS_INFO { return .None }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_SMBIOS_FAC,
+        [IF_ACTIVATION_FACTORY, IF_SMBIOS_STATICS],
+        [IID_IACTIVATIONFACTORY, IID_ISMBIOS_INFO_STATICS],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        false,
+    ) else { return .Some(E_OUTOFMEMORY) }
+    .Some(qi_new_obj(mut st, va, riid, out_va))
+}
+
+// ---------------------------------------------------------------------------
+// Combined COM dispatch (`77..=96`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_media_perc_sys_com(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match iface_id {
+        77u16 => dispatch_media_dev(mut st, obj_id, m, a)
+        78u16 => dispatch_smtc1(mut st, obj_id, m, a)
+        79u16 => dispatch_smtc2(mut st, obj_id, m, a)
+        80u16 => dispatch_smtc_updater(mut st, obj_id, m, a)
+        81u16 => match m {
+            6u16 | 8u16 | 10u16 => {
+                let s: str = if st.music_props.get_view(obj_id) is .Some(d) {
+                    if m == 6u16 { d.title.clone() } else if m == 8u16 { d.album_artist.clone() } else { d.artist.clone() }
+                } else { "" }
+                .Some(write_hstring_out(mut st, a.rdx, s))
+            }
+            7u16 | 9u16 | 11u16 => {
+                let s = hstring_to_str(a.rdx)
+                if st.music_props.remove(obj_id) is .Some(d) {
+                    if m == 7u16 { d.title = move s } else if m == 9u16 { d.album_artist = move s } else { d.artist = move s }
+                    st.music_props.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        82u16 => match m {
+            6u16 => {
+                let s: str = if st.music_props.get_view(obj_id) is .Some(d) { d.album_title.clone() } else { "" }
+                .Some(write_hstring_out(mut st, a.rdx, s))
+            }
+            7u16 => {
+                let s = hstring_to_str(a.rdx)
+                if st.music_props.remove(obj_id) is .Some(d) {
+                    d.album_title = move s
+                    st.music_props.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let v: u32 = if st.music_props.get_view(obj_id) is .Some(d) { d.track_number } else { 0u32 }
+                wr_u32(a.rdx, v)
+                .Some(ret_i32(S_OK))
+            }
+            9u16 => {
+                if st.music_props.remove(obj_id) is .Some(d) {
+                    d.track_number = low_u32(a.rdx)
+                    st.music_props.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            10u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let gva: u64 = 0u64
+                if st.music_props.remove(obj_id) is .Some(d) {
+                    if d.genres_va == 0u64 {
+                        d.genres_va = create_hstring_vector(mut st, [])
+                    }
+                    gva = d.genres_va
+                    st.music_props.insert(obj_id, move d)
+                }
+                if gva != 0u64 { let _ = com_call_add_ref(mut st, gva) }
+                wr_u64(a.rdx, gva)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        83u16 => match m {
+            6u16 | 8u16 => {
+                let s: str = if st.title_sub_props.get_view(obj_id) is .Some(d) {
+                    if m == 6u16 { d.title.clone() } else { d.subtitle.clone() }
+                } else { "" }
+                .Some(write_hstring_out(mut st, a.rdx, s))
+            }
+            7u16 | 9u16 => {
+                let s = hstring_to_str(a.rdx)
+                if st.title_sub_props.remove(obj_id) is .Some(d) {
+                    if m == 7u16 { d.title = move s } else { d.subtitle = move s }
+                    st.title_sub_props.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        84u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.r9, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.r9, 0u64)
+            if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = read_checked_guid(a.r8) else { return .Some(ret_i32(E_POINTER)) }
+            let smtc = create_smtc(mut st)
+            if smtc == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            .Some(ret_i32(qi_new_obj(mut st, smtc, iid, a.r9)))
+        }
+        85u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let smtc = create_smtc(mut st)
+            if smtc == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_u64(a.rdx, smtc)
+            .Some(ret_i32(S_OK))
+        }
+        86u16 => match m {
+            6u16 => {
+                write_null_out(a.r9)
+                .Some(ret_i32(E_NOTIMPL))
+            }
+            7u16 => {
+                write_null_out(a.arg(4u64))
+                .Some(ret_i32(E_NOTIMPL))
+            }
+            _ => .None
+        }
+        87u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let .Some((_, va)) = alloc_com_obj(mut st, OBJ_ANCHOR_EXPORTER, [IF_ANCHOR_EXPORTER], [IID_ISPATIAL_ANCHOR_EXPORTER], false, DLL_OWNER_NONE, 0u32, 0u64, true) else {
+                    return .Some(ret_i32(E_OUTOFMEMORY))
+                }
+                wr_u64(a.rdx, va)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, create_spatial_denied_async(mut st))
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        88u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.rdx, create_spatial_denied_async(mut st))
+            .Some(ret_i32(S_OK))
+        }
+        89u16 | 92u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u8(a.rdx, 0u8)
+            .Some(ret_i32(S_OK))
+        }
+        90u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, 0u64)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => .Some(ret_i32(S_OK))
+            8u16 | 10u16 => .Some(simple_ev_add(mut st, obj_id, a.rdx, a.r8))
+            9u16 | 11u16 => .Some(simple_ev_rem(mut st, obj_id, a.rdx.cast_signed()))
+            12u16 => {
+                write_null_out(a.rdx)
+                .Some(ret_i32(E_NOTIMPL))
+            }
+            _ => .None
+        }
+        91u16 => match m {
+            6u16 | 7u16 => {
+                if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u8(a.rdx, 0u8)
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                let prev = std.mem.take(mut st.holo_avail_events)
+                let (l, hr) = ev_list_add(mut st, move prev, a.rdx, a.r8)
+                st.holo_avail_events = move l
+                .Some(hr)
+            }
+            9u16 => {
+                let prev = std.mem.take(mut st.holo_avail_events)
+                st.holo_avail_events = ev_list_rem(mut st, move prev, a.rdx.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        93u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.r9, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.r9, 0u64)
+            let .Some(iid) = read_checked_guid(a.r8) else { return .Some(ret_i32(E_POINTER)) }
+            let .Some((_, va)) = alloc_com_obj(mut st, OBJ_HOLO_SPACE, [IF_HOLO_SPACE], [IID_IHOLOGRAPHIC_SPACE], false, DLL_OWNER_NONE, 0u32, 0u64, true) else {
+                return .Some(ret_i32(E_OUTOFMEMORY))
+            }
+            .Some(ret_i32(qi_new_obj(mut st, va, iid, a.r9)))
+        }
+        94u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_INVALIDARG)) }
+                if obj.aux != 0u64 { let _ = com_call_add_ref(mut st, obj.aux) }
+                wr_u64(a.rdx, obj.aux)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_INVALIDARG)) }
+                wr_i32(a.rdx, obj.meta.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        95u16 => match m {
+            6u16 => .Some(sysid_create_info(mut st, ":publisher", a.rdx))
+            7u16 => .Some(sysid_create_info(mut st, ":user", a.r8))
+            _ => .None
+        }
+        96u16 => {
+            if m != 6u16 { return .None }
+            .Some(write_hstring_out(mut st, a.rdx, SYNTHETIC_SMBIOS_SERIAL))
+        }
+        _ => .None
+    }
+}

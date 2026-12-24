@@ -1,0 +1,784 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_devices_bluetooth.rs (Wine 11.23
+// dlls/windows.devices.bluetooth/; Copyright the Wine project authors) and
+// crates/win32-rt/src/misc/windows_devices_bluetooth/values.rs (Wine 12.0-rc2
+// include/windows.devices.bluetooth.idl, Copyright (C) 2023 Mohamad Al-Jaf;
+// include/windows.devices.bluetooth.rfcomm.idl, Copyright 2025 Vibhav Pant).
+
+/// `windows_devices_bluetooth.dll`: `BluetoothAdapter`, `BluetoothDevice`,
+/// `BluetoothLEDevice`, `BluetoothLEAdvertisementWatcher`, and local Bluetooth
+/// value classes (`BluetoothClassOfDevice`, `BluetoothLEAppearance`,
+/// `BluetoothUuidHelper`, `RfcommServiceId`, and the 8 SIG assigned-number
+/// static classes dispatched via `dispatch_bt_assigned`).
+namespace win32_t3_winrt_2
+
+priv const CLASS_BT_ADAPTER: str = "Windows.Devices.Bluetooth.BluetoothAdapter"
+priv const CLASS_BT_DEVICE: str = "Windows.Devices.Bluetooth.BluetoothDevice"
+priv const CLASS_BLE_DEVICE: str = "Windows.Devices.Bluetooth.BluetoothLEDevice"
+priv const CLASS_BLE_ADV_WATCHER: str = "Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher"
+priv const CLASS_BT_COD: str = "Windows.Devices.Bluetooth.BluetoothClassOfDevice"
+priv const CLASS_BT_APPEARANCE: str = "Windows.Devices.Bluetooth.BluetoothLEAppearance"
+priv const CLASS_BT_UUID_HELPER: str = "Windows.Devices.Bluetooth.BluetoothUuidHelper"
+priv const CLASS_BT_RFCOMM: str = "Windows.Devices.Bluetooth.Rfcomm.RfcommServiceId"
+
+priv const CLASS_BT_GATT_SERVICES: str = "Windows.Devices.Bluetooth.GenericAttributeProfile.GattServiceUuids"
+priv const CLASS_BT_GATT_CHARS: str = "Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicUuids"
+priv const CLASS_BT_GATT_DESCS: str = "Windows.Devices.Bluetooth.GenericAttributeProfile.GattDescriptorUuids"
+priv const CLASS_BT_GATT_FORMATS: str = "Windows.Devices.Bluetooth.GenericAttributeProfile.GattPresentationFormatTypes"
+priv const CLASS_BT_GATT_ERRORS: str = "Windows.Devices.Bluetooth.GenericAttributeProfile.GattProtocolError"
+priv const CLASS_BT_APP_CATS: str = "Windows.Devices.Bluetooth.BluetoothLEAppearanceCategories"
+priv const CLASS_BT_APP_SUBCATS: str = "Windows.Devices.Bluetooth.BluetoothLEAppearanceSubcategories"
+priv const CLASS_BT_AD_TYPES: str = "Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementDataTypes"
+
+priv const SELECTOR_BT_ADAPTER: str = "System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"
+priv const SELECTOR_BT_DEVICE: str = "System.Devices.Aep.ProtocolId:=\"{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}\" AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True"
+priv const SELECTOR_BLE_DEVICE: str = "System.Devices.Aep.ProtocolId:=\"{BB7BB05E-5972-42B5-94FC-76EAA7084D49}\" AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True"
+
+priv const ADV_WATCHER_CREATED: i32 = 0i32
+priv const ADV_WATCHER_STARTED: i32 = 1i32
+priv const ADV_WATCHER_STOPPED: i32 = 3i32
+
+// ---------------------------------------------------------------------------
+// Shared Vec<EventEntry> add/remove helpers (used across BT/Radio/Media/WGI)
+// ---------------------------------------------------------------------------
+
+pub fn ev_list_add(
+    mut st: Win32T3Winrt2State,
+    move list: Vec<EventEntry>,
+    handler: u64,
+    tok_va: u64,
+) -> (Vec<EventEntry>, u64) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let out = move list
+    if !accessible_bytes(tok_va, 8u64, true) { return (move out, ret_i32(E_POINTER)) }
+    if handler == 0u64 { return (move out, ret_i32(E_INVALIDARG)) }
+    let _ = com_call_add_ref(mut st, handler)
+    let tok = next_event_token(mut st)
+    out.push(EventEntry { token: tok, handler })
+    wr_i64(tok_va, tok)
+    (move out, ret_i32(S_OK))
+}
+
+pub fn ev_list_rem(
+    mut st: Win32T3Winrt2State,
+    move list: Vec<EventEntry>,
+    tok: i64,
+) -> Vec<EventEntry> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let (kept, rem) = ev_remove_by_token(list.view_of(), tok)
+    if rem != 0u64 { let _ = com_call_release(mut st, rem) }
+    move kept
+}
+
+// ---------------------------------------------------------------------------
+// Object constructors & activation factory
+// ---------------------------------------------------------------------------
+
+priv fn create_bt_dev_obj(
+    mut st: Win32T3Winrt2State,
+    kind: u16,
+    ifaces: [u16],
+    iids: [Guid],
+    device_id: str,
+    address: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        kind,
+        ifaces,
+        iids,
+        false,
+        DLL_OWNER_BT,
+        0u32,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.bt_devs.insert(id, BtDevData {
+        device_id: device_id.clone()
+        name: device_id.clone()
+        address
+        name_events: []
+        aux_events: []
+        conn_events: []
+    })
+    va
+}
+
+priv fn create_bt_adapter(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_bt_dev_obj(mut st, OBJ_BT_ADAPTER, [IF_BT_ADAPTER], [IID_IBLUETOOTH_ADAPTER], device_id, address)
+}
+
+priv fn create_bt_device(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_bt_dev_obj(mut st, OBJ_BT_DEVICE, [IF_BT_DEVICE, IF_CLOSABLE], [IID_IBLUETOOTH_DEVICE, IID_ICLOSABLE], device_id, address)
+}
+
+priv fn create_ble_device(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_bt_dev_obj(mut st, OBJ_BLE_DEVICE, [IF_BLE_DEVICE, IF_CLOSABLE], [IID_IBLUETOOTH_LE_DEVICE, IID_ICLOSABLE], device_id, address)
+}
+
+pub fn bt_create_adv_watcher(
+    mut st: Win32T3Winrt2State,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_BLE_ADV_WATCHER,
+        [IF_BLE_ADV_WATCHER],
+        [IID_IBLUETOOTH_LE_ADV_WATCHER],
+        false,
+        DLL_OWNER_BT,
+        0u32,
+        0u64,
+        false,
+    ) else { return ret_i32(E_OUTOFMEMORY) }
+    st.bt_watchers.insert(id, BtAdvWatcherData {
+        status: ADV_WATCHER_CREATED
+        scanning_mode: 0i32
+        signal_filter: 0u64
+        adv_filter: 0u64
+        received_events: []
+        stopped_events: []
+    })
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+priv fn alloc_bt_generic_fac(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    s1_if: u16,
+    s1_iid: Guid,
+    has_s2: bool,
+    s2_if: u16,
+    s2_iid: Guid,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let alloc = if has_s2 {
+        alloc_com_obj(
+            mut st,
+            OBJ_BT_GENERIC_FAC,
+            [IF_ACTIVATION_FACTORY, s1_if, s2_if],
+            [IID_IACTIVATIONFACTORY, s1_iid, s2_iid],
+            false,
+            DLL_OWNER_BT,
+            0u32,
+            0u64,
+            false,
+        )
+    } else {
+        alloc_com_obj(
+            mut st,
+            OBJ_BT_GENERIC_FAC,
+            [IF_ACTIVATION_FACTORY, s1_if],
+            [IID_IACTIVATIONFACTORY, s1_iid],
+            false,
+            DLL_OWNER_BT,
+            0u32,
+            0u64,
+            false,
+        )
+    }
+    let .Some((id, va)) = alloc else { return .Some(E_OUTOFMEMORY) }
+    st.bt_facs.insert(id, BtGenericFacData {
+        class_name: class_name.clone()
+        statics_iid: s1_iid
+        has_statics2: has_s2
+        statics2_iid: s2_iid
+    })
+    .Some(qi_new_obj(mut st, va, riid, out_va))
+}
+
+pub fn bt_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name == CLASS_BT_ADAPTER {
+        let .Some((_, va)) = alloc_com_obj(
+            mut st,
+            OBJ_BT_ADAPTER_FAC,
+            [IF_ACTIVATION_FACTORY, IF_BT_ADAPTER_STATICS],
+            [IID_IACTIVATIONFACTORY, IID_IBLUETOOTH_ADAPTER_STATICS],
+            false,
+            DLL_OWNER_BT,
+            0u32,
+            0u64,
+            false,
+        ) else { return .Some(E_OUTOFMEMORY) }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    if class_name == CLASS_BLE_DEVICE {
+        let .Some((_, va)) = alloc_com_obj(
+            mut st,
+            OBJ_BLE_DEVICE_FAC,
+            [IF_ACTIVATION_FACTORY, IF_BLE_DEVICE_STATICS],
+            [IID_IACTIVATIONFACTORY, IID_IBLUETOOTH_LE_DEVICE_STATICS],
+            false,
+            DLL_OWNER_BT,
+            0u32,
+            0u64,
+            false,
+        ) else { return .Some(E_OUTOFMEMORY) }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    if class_name == CLASS_BLE_ADV_WATCHER {
+        let .Some((_, va)) = alloc_com_obj(
+            mut st,
+            OBJ_BLE_ADV_WATCHER_FAC,
+            [IF_ACTIVATION_FACTORY],
+            [IID_IACTIVATIONFACTORY],
+            false,
+            DLL_OWNER_BT,
+            0u32,
+            0u64,
+            false,
+        ) else { return .Some(E_OUTOFMEMORY) }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    if class_name == CLASS_BT_DEVICE { return alloc_bt_generic_fac(mut st, CLASS_BT_DEVICE, IF_BT_DEVICE_STATICS, IID_IBLUETOOTH_DEVICE_STATICS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_COD { return alloc_bt_generic_fac(mut st, CLASS_BT_COD, IF_BT_COD_STATICS, IID_IBT_COD_STATICS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_APPEARANCE { return alloc_bt_generic_fac(mut st, CLASS_BT_APPEARANCE, IF_BT_APPEARANCE_STATICS, IID_IBT_APPEARANCE_STATICS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_UUID_HELPER { return alloc_bt_generic_fac(mut st, CLASS_BT_UUID_HELPER, IF_BT_UUID_HELPER_STATICS, IID_IBT_UUID_HELPER_STATICS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_RFCOMM { return alloc_bt_generic_fac(mut st, CLASS_BT_RFCOMM, IF_RFCOMM_SVC_ID_STATICS, IID_IRFCOMM_SERVICE_ID_STATICS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_GATT_SERVICES { return alloc_bt_generic_fac(mut st, CLASS_BT_GATT_SERVICES, IF_BT_GATT_SERVICES, IID_IBT_GATT_SERVICES, true, IF_BT_GATT_SERVICES2, IID_IBT_GATT_SERVICES2, riid, out_va) }
+    if class_name == CLASS_BT_GATT_CHARS { return alloc_bt_generic_fac(mut st, CLASS_BT_GATT_CHARS, IF_BT_GATT_CHARS, IID_IBT_GATT_CHARS, true, IF_BT_GATT_CHARS2, IID_IBT_GATT_CHARS2, riid, out_va) }
+    if class_name == CLASS_BT_GATT_DESCS { return alloc_bt_generic_fac(mut st, CLASS_BT_GATT_DESCS, IF_BT_GATT_DESCS, IID_IBT_GATT_DESCS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_GATT_FORMATS { return alloc_bt_generic_fac(mut st, CLASS_BT_GATT_FORMATS, IF_BT_GATT_FORMATS, IID_IBT_GATT_FORMATS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_GATT_ERRORS { return alloc_bt_generic_fac(mut st, CLASS_BT_GATT_ERRORS, IF_BT_GATT_ERRORS, IID_IBT_GATT_ERRORS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_APP_CATS { return alloc_bt_generic_fac(mut st, CLASS_BT_APP_CATS, IF_BT_APP_CATS, IID_IBT_APP_CATS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_APP_SUBCATS { return alloc_bt_generic_fac(mut st, CLASS_BT_APP_SUBCATS, IF_BT_APP_SUBCATS, IID_IBT_APP_SUBCATS, false, 0u16, GUID_ZERO, riid, out_va) }
+    if class_name == CLASS_BT_AD_TYPES { return alloc_bt_generic_fac(mut st, CLASS_BT_AD_TYPES, IF_BT_AD_TYPES, IID_IBT_AD_TYPES, false, 0u16, GUID_ZERO, riid, out_va) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Interface dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn bt_write_bool(out_va: u64, val: bool) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(out_va, if val { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+priv fn bt_dev_get_str(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    use_name: bool,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let s: str = ""
+    if st.bt_devs.get_view(obj_id) is .Some(d) {
+        s = if use_name { d.name.clone() } else { d.device_id.clone() }
+    }
+    write_hstring_out(mut st, out_va, s)
+}
+
+priv fn bt_dev_get_addr(st: Win32T3Winrt2State, obj_id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    let addr: u64 = if st.bt_devs.get_view(obj_id) is .Some(d) { d.address } else { 0u64 }
+    wr_u64(out_va, addr)
+    ret_i32(S_OK)
+}
+
+priv fn bt_dev_ev(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    which: u8,
+    add: bool,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(d) = st.bt_devs.remove(obj_id) else { return ret_i32(E_INVALIDARG) }
+    let hr = ret_i32(S_OK)
+    if which == 0u8 {
+        if add {
+            let (l, r) = ev_list_add(mut st, move d.name_events, a.rdx, a.r8)
+            d.name_events = move l
+            hr = r
+        } else {
+            d.name_events = ev_list_rem(mut st, move d.name_events, a.rdx.cast_signed())
+        }
+    } else if which == 1u8 {
+        if add {
+            let (l, r) = ev_list_add(mut st, move d.aux_events, a.rdx, a.r8)
+            d.aux_events = move l
+            hr = r
+        } else {
+            d.aux_events = ev_list_rem(mut st, move d.aux_events, a.rdx.cast_signed())
+        }
+    } else if add {
+        let (l, r) = ev_list_add(mut st, move d.conn_events, a.rdx, a.r8)
+        d.conn_events = move l
+        hr = r
+    } else {
+        d.conn_events = ev_list_rem(mut st, move d.conn_events, a.rdx.cast_signed())
+    }
+    st.bt_devs.insert(obj_id, move d)
+    hr
+}
+
+priv fn dispatch_bt_adv_watcher(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match m {
+        6u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i64(a.rdx, 1_000_000i64)
+            .Some(ret_i32(S_OK))
+        }
+        7u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i64(a.rdx, 255_000_000i64)
+            .Some(ret_i32(S_OK))
+        }
+        8u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i64(a.rdx, 10_000_000i64)
+            .Some(ret_i32(S_OK))
+        }
+        9u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i64(a.rdx, 600_000_000i64)
+            .Some(ret_i32(S_OK))
+        }
+        10u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: i32 = if st.bt_watchers.get_view(obj_id) is .Some(d) { d.status } else { 0i32 }
+            wr_i32(a.rdx, v)
+            .Some(ret_i32(S_OK))
+        }
+        11u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let v: i32 = if st.bt_watchers.get_view(obj_id) is .Some(d) { d.scanning_mode } else { 0i32 }
+            wr_i32(a.rdx, v)
+            .Some(ret_i32(S_OK))
+        }
+        12u16 => {
+            if st.bt_watchers.remove(obj_id) is .Some(d) {
+                d.scanning_mode = low_u32(a.rdx).cast_signed()
+                st.bt_watchers.insert(obj_id, move d)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        13u16 | 15u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.rdx, 0u64)
+            let ptr: u64 = if st.bt_watchers.get_view(obj_id) is .Some(d) {
+                if m == 13u16 { d.signal_filter } else { d.adv_filter }
+            } else { 0u64 }
+            if ptr != 0u64 {
+                let _ = com_call_add_ref(mut st, ptr)
+                wr_u64(a.rdx, ptr)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        14u16 | 16u16 => {
+            if a.rdx != 0u64 { let _ = com_call_add_ref(mut st, a.rdx) }
+            let old: u64 = 0u64
+            if st.bt_watchers.remove(obj_id) is .Some(d) {
+                if m == 14u16 {
+                    old = d.signal_filter
+                    d.signal_filter = a.rdx
+                } else {
+                    old = d.adv_filter
+                    d.adv_filter = a.rdx
+                }
+                st.bt_watchers.insert(obj_id, move d)
+            }
+            if old != 0u64 { let _ = com_call_release(mut st, old) }
+            .Some(ret_i32(S_OK))
+        }
+        17u16 => {
+            let .Some(d) = st.bt_watchers.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr = if d.status == ADV_WATCHER_CREATED || d.status == ADV_WATCHER_STOPPED {
+                d.status = ADV_WATCHER_STARTED
+                S_OK
+            } else { E_ILLEGAL_STATE_CHANGE }
+            st.bt_watchers.insert(obj_id, move d)
+            .Some(ret_i32(hr))
+        }
+        18u16 => {
+            let .Some(d) = st.bt_watchers.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr = if d.status == ADV_WATCHER_STARTED {
+                d.status = ADV_WATCHER_STOPPED
+                S_OK
+            } else { E_ILLEGAL_STATE_CHANGE }
+            st.bt_watchers.insert(obj_id, move d)
+            .Some(ret_i32(hr))
+        }
+        19u16 | 20u16 | 21u16 | 22u16 => {
+            let .Some(d) = st.bt_watchers.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr = ret_i32(S_OK)
+            if m == 19u16 {
+                let (l, r) = ev_list_add(mut st, move d.received_events, a.rdx, a.r8)
+                d.received_events = move l
+                hr = r
+            } else if m == 20u16 {
+                d.received_events = ev_list_rem(mut st, move d.received_events, a.rdx.cast_signed())
+            } else if m == 21u16 {
+                let (l, r) = ev_list_add(mut st, move d.stopped_events, a.rdx, a.r8)
+                d.stopped_events = move l
+                hr = r
+            } else {
+                d.stopped_events = ev_list_rem(mut st, move d.stopped_events, a.rdx.cast_signed())
+            }
+            st.bt_watchers.insert(obj_id, move d)
+            .Some(hr)
+        }
+        _ => .None
+    }
+}
+
+priv fn bt_cod_from_raw(
+    mut st: Win32T3Winrt2State,
+    bits: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if bits > 0x00FF_FFFFu32 { return ret_i32(E_INVALIDARG) }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_BT_COD,
+        [IF_BT_COD],
+        [IID_IBT_COD],
+        false,
+        DLL_OWNER_BT,
+        bits,
+        0u64,
+        false,
+    ) else { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+priv fn bt_appearance_from_raw(
+    mut st: Win32T3Winrt2State,
+    bits: u16,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_BT_APPEARANCE,
+        [IF_BT_APPEARANCE],
+        [IID_IBT_APPEARANCE],
+        false,
+        DLL_OWNER_BT,
+        bits.to_u32(),
+        0u64,
+        false,
+    ) else { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+priv fn bt_rfcomm_create(
+    mut st: Win32T3Winrt2State,
+    uuid: Guid,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_RFCOMM_SVC_ID,
+        [IF_RFCOMM_SVC_ID],
+        [IID_IRFCOMM_SERVICE_ID],
+        false,
+        DLL_OWNER_BT,
+        0u32,
+        0u64,
+        false,
+    ) else { return ret_i32(E_OUTOFMEMORY) }
+    st.bt_guids.insert(id, uuid)
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+pub fn dispatch_bt_com(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if iface_id >= 56u16 && iface_id <= 65u16 {
+        return dispatch_bt_assigned(iface_id, m, a)
+    }
+    match iface_id {
+        42u16 => match m {
+            6u16 => .Some(bt_dev_get_str(mut st, obj_id, false, a.rdx))
+            7u16 => .Some(bt_dev_get_addr(st, obj_id, a.rdx))
+            8u16 | 9u16 | 11u16 => .Some(bt_write_bool(a.rdx, true))
+            10u16 | 12u16 => .Some(bt_write_bool(a.rdx, false))
+            13u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let op = create_completed_async_obj(
+                    mut st,
+                    IID_IASYNC_RADIO,
+                    "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Radios.Radio>",
+                    0u64,
+                    DLL_OWNER_NONE,
+                )
+                wr_u64(a.rdx, op)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        43u16 => match m {
+            6u16 => .Some(write_hstring_out(mut st, a.rdx, SELECTOR_BT_ADAPTER))
+            7u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let s = hstring_to_str(a.rdx)
+                if s.is_empty() { return .Some(ret_i32(E_INVALIDARG)) }
+                let adapter = create_bt_adapter(mut st, s, 0u64)
+                let op = create_completed_async_obj(
+                    mut st,
+                    IID_IASYNC_BT_ADAPTER,
+                    "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothAdapter>",
+                    adapter,
+                    DLL_OWNER_NONE,
+                )
+                wr_u64(a.r8, op)
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let op = create_completed_async_obj(
+                    mut st,
+                    IID_IASYNC_BT_ADAPTER,
+                    "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothAdapter>",
+                    0u64,
+                    DLL_OWNER_NONE,
+                )
+                wr_u64(a.rdx, op)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        44u16 => match m {
+            6u16 => .Some(bt_dev_get_str(mut st, obj_id, false, a.rdx))
+            7u16 | 9u16 | 10u16 | 11u16 => {
+                write_null_out(a.rdx)
+                .Some(ret_i32(E_NOTIMPL))
+            }
+            8u16 => .Some(bt_dev_get_str(mut st, obj_id, true, a.rdx))
+            12u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_i32(a.rdx, 0i32)
+                .Some(ret_i32(S_OK))
+            }
+            13u16 => .Some(bt_dev_get_addr(st, obj_id, a.rdx))
+            14u16 => .Some(bt_dev_ev(mut st, obj_id, 0u8, true, a))
+            15u16 => .Some(bt_dev_ev(mut st, obj_id, 0u8, false, a))
+            16u16 => .Some(bt_dev_ev(mut st, obj_id, 1u8, true, a))
+            17u16 => .Some(bt_dev_ev(mut st, obj_id, 1u8, false, a))
+            18u16 => .Some(bt_dev_ev(mut st, obj_id, 2u8, true, a))
+            19u16 => .Some(bt_dev_ev(mut st, obj_id, 2u8, false, a))
+            _ => .None
+        }
+        45u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let s = hstring_to_str(a.rdx)
+                let dev = if s.is_empty() { 0u64 } else { create_bt_device(mut st, s, 0u64) }
+                let op = create_completed_async_obj(mut st, IID_IASYNC_BT_DEVICE, "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothDevice>", dev, DLL_OWNER_NONE)
+                wr_u64(a.r8, op)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let op = create_completed_async_obj(mut st, IID_IASYNC_BT_DEVICE, "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothDevice>", 0u64, DLL_OWNER_NONE)
+                wr_u64(a.r8, op)
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let dev = if a.rdx == 0u64 { 0u64 } else {
+                    let hex = format_bt_addr_lower(a.rdx)
+                    create_bt_device(mut st, "Bluetooth#Bluetooth$hex", a.rdx)
+                }
+                let op = create_completed_async_obj(mut st, IID_IASYNC_BT_DEVICE, "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothDevice>", dev, DLL_OWNER_NONE)
+                wr_u64(a.r8, op)
+                .Some(ret_i32(S_OK))
+            }
+            9u16 => .Some(write_hstring_out(mut st, a.rdx, SELECTOR_BT_DEVICE))
+            _ => .None
+        }
+        46u16 => match m {
+            6u16 => .Some(bt_dev_get_str(mut st, obj_id, false, a.rdx))
+            7u16 => .Some(bt_dev_get_str(mut st, obj_id, true, a.rdx))
+            8u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let view = create_obj_vector_view(
+                    mut st,
+                    IID_IVECTORVIEW_GATT_SVC,
+                    IID_IITERABLE_GATT_SVC,
+                    IID_IITERATOR_GATT_SVC,
+                    "Windows.Foundation.Collections.IVectorView`1<Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceService>",
+                    false,
+                    [],
+                )
+                wr_u64(a.rdx, view)
+                .Some(ret_i32(S_OK))
+            }
+            9u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_i32(a.rdx, 0i32)
+                .Some(ret_i32(S_OK))
+            }
+            10u16 => .Some(bt_dev_get_addr(st, obj_id, a.rdx))
+            11u16 => {
+                write_null_out(a.r8)
+                .Some(ret_i32(E_INVALIDARG))
+            }
+            12u16 => .Some(bt_dev_ev(mut st, obj_id, 0u8, true, a))
+            13u16 => .Some(bt_dev_ev(mut st, obj_id, 0u8, false, a))
+            14u16 => .Some(bt_dev_ev(mut st, obj_id, 1u8, true, a))
+            15u16 => .Some(bt_dev_ev(mut st, obj_id, 1u8, false, a))
+            16u16 => .Some(bt_dev_ev(mut st, obj_id, 2u8, true, a))
+            17u16 => .Some(bt_dev_ev(mut st, obj_id, 2u8, false, a))
+            _ => .None
+        }
+        47u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let s = hstring_to_str(a.rdx)
+                let dev = if s.is_empty() { 0u64 } else { create_ble_device(mut st, s, 0u64) }
+                let op = create_completed_async_obj(mut st, IID_IASYNC_BLE_DEVICE, "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothLEDevice>", dev, DLL_OWNER_NONE)
+                wr_u64(a.r8, op)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let dev = if a.rdx == 0u64 { 0u64 } else {
+                    let hex = format_bt_addr_lower(a.rdx)
+                    create_ble_device(mut st, "BluetoothLE#BluetoothLE$hex", a.rdx)
+                }
+                let op = create_completed_async_obj(mut st, IID_IASYNC_BLE_DEVICE, "Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothLEDevice>", dev, DLL_OWNER_NONE)
+                wr_u64(a.r8, op)
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => .Some(write_hstring_out(mut st, a.rdx, SELECTOR_BLE_DEVICE))
+            _ => .None
+        }
+        48u16 => dispatch_bt_adv_watcher(mut st, obj_id, m, a)
+        49u16 => match m {
+            6u16 | 7u16 | 8u16 | 9u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let v = match m {
+                    6u16 => obj.meta
+                    7u16 => (obj.meta >> 8u32) & 31u32
+                    8u16 => (obj.meta >> 2u32) & 63u32
+                    _ => (obj.meta >> 13u32) & 2047u32
+                }
+                wr_u32(a.rdx, v)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        50u16 => match m {
+            6u16 => .Some(bt_cod_from_raw(mut st, low_u32(a.rdx), a.r8))
+            7u16 => {
+                let out_va = a.arg(4u64)
+                if !accessible_bytes(out_va, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let maj = low_u32(a.rdx)
+                let min = low_u32(a.r8)
+                let svc = low_u32(a.r9)
+                if maj > 31u32 || min > 63u32 || svc > 2047u32 {
+                    wr_u64(out_va, 0u64)
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                .Some(bt_cod_from_raw(mut st, (maj << 8u32) | (min << 2u32) | (svc << 13u32), out_va))
+            }
+            _ => .None
+        }
+        51u16 => match m {
+            6u16 | 7u16 | 8u16 => {
+                if !accessible_bytes(a.rdx, 2u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let raw = low_u16(obj.meta.to_u64())
+                let v = match m {
+                    6u16 => raw
+                    7u16 => raw >> 6u16
+                    _ => raw & 63u16
+                }
+                wr_u16(a.rdx, v)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        52u16 => match m {
+            6u16 => .Some(bt_appearance_from_raw(mut st, low_u16(a.rdx), a.r8))
+            7u16 => {
+                if !accessible_bytes(a.r9, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let cat = low_u16(a.rdx)
+                let sub = low_u16(a.r8)
+                if cat > 1023u16 || sub > 63u16 {
+                    wr_u64(a.r9, 0u64)
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                .Some(bt_appearance_from_raw(mut st, (cat << 6u16) | sub, a.r9))
+            }
+            _ => .None
+        }
+        53u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.r8, 16u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_guid(a.r8, bt_uuid_from_short(low_u32(a.rdx)))
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.r8, 0u64)
+                let .Some(uuid) = read_checked_guid(a.rdx) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let .Some(short) = bt_short_from_uuid(uuid) else { return .Some(ret_i32(S_OK)) }
+                let r = create_reference_u32(mut st, short, DLL_OWNER_BT)
+                if r == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+                wr_u64(a.r8, r)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        54u16 => {
+            let uuid = st.bt_guids.get_cloned(obj_id) ?? GUID_ZERO
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 16u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_guid(a.rdx, uuid)
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 => {
+                    if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    let .Some(short) = bt_short_from_uuid(uuid) else { return .Some(ret_i32(E_INVALIDARG)) }
+                    wr_u32(a.rdx, short)
+                    .Some(ret_i32(S_OK))
+                }
+                8u16 => .Some(write_hstring_out(mut st, a.rdx, format_guid_upper(uuid)))
+                _ => .None
+            }
+        }
+        55u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.r8, 0u64)
+                let .Some(uuid) = read_checked_guid(a.rdx) else { return .Some(ret_i32(E_INVALIDARG)) }
+                .Some(bt_rfcomm_create(mut st, uuid, a.r8))
+            }
+            7u16 => .Some(bt_rfcomm_create(mut st, bt_uuid_from_short(low_u32(a.rdx)), a.r8))
+            8u16 => .Some(bt_rfcomm_create(mut st, bt_uuid_from_short(0x1101u32), a.rdx))
+            9u16 => .Some(bt_rfcomm_create(mut st, bt_uuid_from_short(0x1105u32), a.rdx))
+            10u16 => .Some(bt_rfcomm_create(mut st, bt_uuid_from_short(0x1106u32), a.rdx))
+            11u16 => .Some(bt_rfcomm_create(mut st, bt_uuid_from_short(0x112Eu32), a.rdx))
+            12u16 => .Some(bt_rfcomm_create(mut st, bt_uuid_from_short(0x112Fu32), a.rdx))
+            13u16 => .Some(bt_rfcomm_create(mut st, bt_uuid_from_short(0x1202u32), a.rdx))
+            _ => .None
+        }
+        _ => .None
+    }
+}

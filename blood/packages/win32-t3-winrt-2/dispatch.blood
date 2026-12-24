@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{appxdeploymentclient,capabilityaccessmanagerclient,
+// coremessaging,twinapi_appcore,windows_devices_bluetooth,windows_devices_radios,
+// windows_devices_usb,windows_gaming_input,windows_media_devices,windows_media_mediacontrol,
+// windows_perception_stub,windows_system_profile_systemid,windows_system_profile_systemmanufacturers}.rs
+// (Wine 11.23 / 12.0-rc2 WinRT DLLs; Copyright the Wine project authors).
+
+/// Top-level public export dispatch (`0..287`), internal COM/WinRT vtable slot
+/// dispatch (`0..705`), `IActivationFactory::ActivateInstance` routing, and
+/// `RoGetActivationFactory` helpers (`try_get_activation_factory` /
+/// `try_get_activation_factory_any`).
+namespace win32_t3_winrt_2
+
+// ---------------------------------------------------------------------------
+// IActivationFactory::ActivateInstance & RoGetActivationFactory routing
+// ---------------------------------------------------------------------------
+
+pub fn activate_instance_for_factory(
+    mut st: Win32T3Winrt2State,
+    obj: ComObj,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match obj.kind {
+        OBJ_PM_FAC => appx_create_package_manager(mut st, out_va)
+        OBJ_EAS_FAC => twinapi_create_eas_info(mut st, out_va)
+        OBJ_BLE_ADV_WATCHER_FAC => bt_create_adv_watcher(mut st, out_va)
+        OBJ_USB_FAC => usb_activate_instance(mut st, obj.meta, out_va)
+        OBJ_FFB_FAC => ffb_activate_instance(mut st, obj.meta, out_va)
+        _ => {
+            write_null_out(out_va)
+            ret_i32(E_NOTIMPL)
+        }
+    }
+}
+
+/// Try resolving a WinRT activation factory within a specific canonical DLL.
+pub fn try_get_activation_factory(
+    mut st: Win32T3Winrt2State,
+    dll_hint: str,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if st.destroyed { return .Some(CLASS_E_CLASSNOTAVAILABLE) }
+    match dll_hint {
+        "appxdeploymentclient.dll" => appx_try_get_factory(mut st, class_name, riid, out_va)
+        "capabilityaccessmanagerclient.dll" => cap_try_get_factory(mut st, class_name, riid, out_va)
+        "coremessaging.dll" => cm_try_get_factory(mut st, class_name, riid, out_va)
+        "twinapi_appcore.dll" => twinapi_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_devices_bluetooth.dll" => bt_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_devices_radios.dll" => radio_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_devices_usb.dll" => usb_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_gaming_input.dll" => wgi_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_media_devices.dll" => media_dev_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_media_mediacontrol.dll" => smtc_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_perception_stub.dll" => perception_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_system_profile_systemid.dll" => sysid_try_get_factory(mut st, class_name, riid, out_va)
+        "windows_system_profile_systemmanufacturers.dll" => smbios_try_get_factory(mut st, class_name, riid, out_va)
+        _ => .None
+    }
+}
+
+/// Try resolving a WinRT activation factory across all 13 DLLs in slice `0x8C`
+/// (for wiring into `combase!RoGetActivationFactory`).
+pub fn try_get_activation_factory_any(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if st.destroyed { return .None }
+    if appx_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if cap_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if cm_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if twinapi_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if bt_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if radio_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if usb_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if wgi_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if media_dev_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if smtc_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if perception_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    if sysid_try_get_factory(mut st, class_name, riid, out_va) is .Some(hr) { return .Some(hr) }
+    smbios_try_get_factory(mut st, class_name, riid, out_va)
+}
+
+priv fn dll_get_activation_factory_for(
+    mut st: Win32T3Winrt2State,
+    dll_hint: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let name = hstring_to_str(a.rcx)
+    match try_get_activation_factory(mut st, dll_hint, name, IID_IACTIVATIONFACTORY, a.rdx) {
+        .Some(hr) => ret_i32(hr)
+        .None => ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public export dispatch (`0..287`)
+// ---------------------------------------------------------------------------
+
+/// Dispatch a public export by dense slot ID (`0..287`) under an active `Winrt2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3Winrt2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if id.to_u64() >= EXPORT_COUNT || st.destroyed { return .None }
+    if id < 80u32 {
+        // appxdeploymentclient.dll (0..80)
+        return .Some(match id {
+            35u32 => dll_can_unload_for(st, DLL_OWNER_APPX)
+            36u32 => dll_get_activation_factory_for(mut st, "appxdeploymentclient.dll", a)
+            37u32 => dll_get_class_object_not_avail(a)
+            _ => ret_i32(E_NOTIMPL)
+        })
+    }
+    if id < 83u32 {
+        // capabilityaccessmanagerclient.dll (80..83)
+        return .Some(match id {
+            80u32 => dll_can_unload_for(st, DLL_OWNER_CAP)
+            81u32 => dll_get_activation_factory_for(mut st, "capabilityaccessmanagerclient.dll", a)
+            _ => dll_get_class_object_not_avail(a)
+        })
+    }
+    if id < 114u32 {
+        // coremessaging.dll (83..114)
+        return .Some(match id {
+            100u32 => cm_create_dispatcher_queue_controller(mut st, a)
+            101u32 => cm_create_dispatcher_queue_for_current_thread(mut st, a.rcx)
+            102u32 => dll_can_unload_for(st, DLL_OWNER_CM)
+            103u32 => dll_get_activation_factory_for(mut st, "coremessaging.dll", a)
+            104u32 => dll_get_class_object_not_avail(a)
+            105u32 => cm_get_dispatcher_queue_for_current_thread(mut st, a.rcx)
+            112u32 | 113u32 => 0u64
+            _ => ret_i32(E_NOTIMPL)
+        })
+    }
+    if id < 241u32 {
+        // twinapi_appcore.dll (114..241)
+        return .Some(match id {
+            175u32 => ret_i32(S_FALSE)
+            176u32 => dll_get_activation_factory_for(mut st, "twinapi_appcore.dll", a)
+            177u32 => dll_get_class_object_not_avail(a)
+            236u32 | 237u32 => twinapi_register_app_notif(a)
+            238u32 | 239u32 => 0u64
+            240u32 => ret_i32(E_NOTIMPL)
+            _ => ret_u32(ERROR_CALL_NOT_IMPLEMENTED)
+        })
+    }
+    // 241..287: 9 windows_*.dll modules (46 entries)
+    .Some(match id {
+        241u32 => dll_can_unload_for(st, DLL_OWNER_BT)
+        242u32 => dll_get_activation_factory_for(mut st, "windows_devices_bluetooth.dll", a)
+        243u32 => dll_get_class_object_not_avail(a)
+        244u32 => dll_can_unload_for(st, DLL_OWNER_RADIO)
+        245u32 => dll_get_activation_factory_for(mut st, "windows_devices_radios.dll", a)
+        246u32 => dll_get_class_object_not_avail(a)
+        247u32 => 1u64 // DllMain -> TRUE
+        248u32 | 249u32 => ret_i32(S_OK) // DllRegisterServer / DllUnregisterServer
+        250u32 | 251u32 | 252u32 | 253u32 | 254u32 | 255u32 => ret_i32(E_NOTIMPL)
+        256u32 => dll_can_unload_for(st, DLL_OWNER_USB)
+        257u32 => dll_get_activation_factory_for(mut st, "windows_devices_usb.dll", a)
+        258u32 => dll_get_class_object_not_avail(a)
+        259u32 => ret_i32(S_FALSE)
+        260u32 => dll_get_activation_factory_for(mut st, "windows_gaming_input.dll", a)
+        261u32 => dll_get_class_object_not_avail(a)
+        262u32 => dll_can_unload_for(st, DLL_OWNER_MD)
+        263u32 => dll_get_activation_factory_for(mut st, "windows_media_devices.dll", a)
+        264u32 => dll_get_class_object_not_avail(a)
+        265u32 | 269u32 => {
+            write_null_out(a.rcx)
+            ret_i32(E_NOTIMPL)
+        }
+        266u32 | 270u32 => {
+            write_null_out(a.rdx)
+            ret_i32(E_NOTIMPL)
+        }
+        267u32 | 268u32 | 271u32 | 272u32 => {
+            write_null_out(a.r8)
+            ret_i32(E_NOTIMPL)
+        }
+        273u32 => dll_can_unload_for(st, DLL_OWNER_SMTC)
+        274u32 => dll_get_activation_factory_for(mut st, "windows_media_mediacontrol.dll", a)
+        275u32 => dll_get_class_object_not_avail(a)
+        276u32 => ret_i32(S_FALSE)
+        277u32 | 278u32 => dll_get_activation_factory_for(mut st, "windows_perception_stub.dll", a)
+        279u32 => dll_get_class_object_not_avail(a)
+        280u32 => {
+            write_null_out(a.rcx)
+            write_null_out(a.rdx)
+            0u64
+        }
+        281u32 => ret_i32(S_FALSE)
+        282u32 => dll_get_activation_factory_for(mut st, "windows_system_profile_systemid.dll", a)
+        283u32 => dll_get_class_object_not_avail(a)
+        284u32 => ret_i32(S_FALSE)
+        285u32 => dll_get_activation_factory_for(mut st, "windows_system_profile_systemmanufacturers.dll", a)
+        _ => dll_get_class_object_not_avail(a)
+    })
+}
+
+/// Dispatch a public export by dense slot ID under `Winrt2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3Winrt2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM/WinRT vtable slot dispatch (`0..705`)
+// ---------------------------------------------------------------------------
+
+/// Dispatch an internal COM/WinRT vtable method token index (`0..705`).
+pub fn dispatch_com_slot_with_host(
+    mut st: Win32T3Winrt2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if st.destroyed || slot.to_u64() >= COM_METHOD_COUNT { return .None }
+    if slot < 6u32 {
+        return .Some(match slot {
+            0u32 => com_qi(mut st, a)
+            1u32 => {
+                let .Some(ie) = lookup_iface(st, a.rcx) else { return .Some(0u64) }
+                com_add_ref_id(mut st, ie.obj_id).to_u64()
+            }
+            2u32 => {
+                let .Some(ie) = lookup_iface(st, a.rcx) else { return .Some(0u64) }
+                com_release_id(mut st, ie.obj_id).to_u64()
+            }
+            3u32 => com_get_iids(mut st, a)
+            4u32 => com_get_rcn(mut st, a)
+            _ => com_get_trust(st, a)
+        })
+    }
+    if slot.to_u64() >= st.com_slot_map.len() { return .None }
+    let packed = st.com_slot_map[slot.to_u64()]
+    let iface_id = low_u16((packed >> 16u32).to_u64())
+    let m = low_u16((packed & 0xFFFFu32).to_u64())
+    let .Some(ie) = lookup_iface(st, a.rcx) else { return .Some(ret_i32(E_INVALIDARG)) }
+    let .Some(obj) = get_obj(st, ie.obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+    let obj_id = ie.obj_id
+    if iface_id <= 16u16 {
+        return dispatch_shared_com(mut st, obj_id, obj, iface_id, m, a)
+    }
+    if iface_id <= 18u16 {
+        return dispatch_pm_com(iface_id, m, a)
+    }
+    if iface_id <= 21u16 {
+        return dispatch_cap_com(mut st, obj_id, iface_id, m, a)
+    }
+    if iface_id <= 27u16 {
+        return dispatch_cm_com(mut st, obj_id, obj, iface_id, m, a)
+    }
+    if iface_id <= 41u16 {
+        return dispatch_twinapi_com(mut st, obj_id, obj, iface_id, m, a)
+    }
+    if iface_id <= 65u16 {
+        return dispatch_bt_com(mut st, obj_id, obj, iface_id, m, a)
+    }
+    if iface_id <= 67u16 {
+        return dispatch_radio_com(mut st, obj_id, iface_id, m, a)
+    }
+    if iface_id <= 76u16 {
+        return dispatch_usb_com(mut st, obj_id, obj, iface_id, m, a)
+    }
+    if iface_id <= 96u16 {
+        return dispatch_media_perc_sys_com(mut st, obj_id, obj, iface_id, m, a)
+    }
+    dispatch_wgi_com(mut st, obj_id, obj, iface_id, m, a)
+}
+
+// ---------------------------------------------------------------------------
+// VA & name dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3Winrt2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_com_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: Win32T3Winrt2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: Win32T3Winrt2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: Win32T3Winrt2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+pub fn dispatch_by_name_with_host(
+    mut st: Win32T3Winrt2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_name(
+    mut st: Win32T3Winrt2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt2Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}

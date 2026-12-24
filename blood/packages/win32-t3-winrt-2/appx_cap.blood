@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/appxdeploymentclient.rs and
+// crates/win32-rt/src/misc/capabilityaccessmanagerclient.rs
+// (Wine 11.23 dlls/appxdeploymentclient/ and dlls/capabilityaccessmanagerclient/;
+// Copyright the Wine project authors).
+
+/// `appxdeploymentclient.dll` (`Windows.Management.Deployment.PackageManager`)
+/// and `capabilityaccessmanagerclient.dll`
+/// (`Windows.Security.Authorization.AppCapabilityAccess.AppCapability`).
+namespace win32_t3_winrt_2
+
+pub const APP_CAP_ACCESS_ALLOWED: i32 = 4i32
+
+// ---------------------------------------------------------------------------
+// appxdeploymentclient.dll
+// ---------------------------------------------------------------------------
+
+pub fn appx_create_package_manager(
+    mut st: Win32T3Winrt2State,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_PM,
+        [IF_PM1, IF_PM2],
+        [IID_IPACKAGE_MANAGER, IID_IPACKAGE_MANAGER2],
+        false,
+        DLL_OWNER_APPX,
+        0u32,
+        0u64,
+        false,
+    ) else { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+pub fn appx_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name != "Windows.Management.Deployment.PackageManager" { return .None }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_PM_FAC,
+        [IF_ACTIVATION_FACTORY],
+        [IID_IACTIVATIONFACTORY],
+        false,
+        DLL_OWNER_APPX,
+        0u32,
+        0u64,
+        false,
+    ) else { return .Some(E_OUTOFMEMORY) }
+    .Some(qi_new_obj(mut st, va, riid, out_va))
+}
+
+pub fn dispatch_pm_com(
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if iface_id == IF_PM1 {
+        match m {
+            6u16 | 7u16 | 10u16 | 14u16 => {
+                write_null_out(a.arg(4u64))
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            8u16 | 12u16 | 15u16 | 17u16 | 19u16 => {
+                write_null_out(a.r8)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            9u16 | 18u16 | 20u16 | 21u16 => {
+                write_null_out(a.r9)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            11u16 => {
+                write_null_out(a.rdx)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            13u16 => {
+                write_null_out(a.r9)
+                if a.rdx == 0u64 || a.r8 == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            16u16 => return .Some(ret_i32(E_NOTIMPL))
+            _ => return .None
+        }
+    }
+    if iface_id == IF_PM2 {
+        match m {
+            6u16 | 10u16 | 13u16 => {
+                write_null_out(a.r9)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            7u16 | 8u16 | 11u16 | 14u16 => {
+                write_null_out(a.arg(4u64))
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            9u16 | 15u16 => {
+                write_null_out(a.r8)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            12u16 => {
+                write_null_out(a.arg(5u64))
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// capabilityaccessmanagerclient.dll
+// ---------------------------------------------------------------------------
+
+pub fn cap_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name != "Windows.Security.Authorization.AppCapabilityAccess.AppCapability" {
+        return .None
+    }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_APP_CAP_FAC,
+        [IF_ACTIVATION_FACTORY, IF_APP_CAP_STATICS],
+        [IID_IACTIVATIONFACTORY, IID_IAPP_CAPABILITY_STATICS],
+        false,
+        DLL_OWNER_CAP,
+        0u32,
+        0u64,
+        false,
+    ) else { return .Some(E_OUTOFMEMORY) }
+    .Some(qi_new_obj(mut st, va, riid, out_va))
+}
+
+priv fn cap_create(
+    mut st: Win32T3Winrt2State,
+    cap_name_hs: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let dup = match duplicate_hstring(mut st, cap_name_hs) {
+        .Ok(h) => h
+        .Err(hr) => return ret_i32(hr)
+    }
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_APP_CAP,
+        [IF_APP_CAP1, IF_APP_CAP2],
+        [IID_IAPP_CAPABILITY, IID_IAPP_CAPABILITY2],
+        false,
+        DLL_OWNER_CAP,
+        0u32,
+        0u64,
+        false,
+    ) else {
+        delete_hstring(mut st, dup)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.app_caps.insert(id, AppCapData {
+        name_hs: dup
+        display_msg_hs: 0u64
+        handlers: []
+    })
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+pub fn dispatch_cap_com(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if iface_id == IF_APP_CAP_STATICS {
+        match m {
+            6u16 => {
+                write_null_out(a.r8)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            7u16 => {
+                write_null_out(a.r9)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            8u16 => return .Some(cap_create(mut st, a.rdx, a.r8))
+            9u16 => {
+                write_null_out(a.arg(4u64))
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            _ => return .None
+        }
+    }
+    if iface_id == IF_APP_CAP1 {
+        match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let hs: u64 = if st.app_caps.get_view(obj_id) is .Some(d) { d.name_hs } else {
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                return .Some(match duplicate_hstring(mut st, hs) {
+                    .Ok(dup) => {
+                        wr_u64(a.rdx, dup)
+                        ret_i32(S_OK)
+                    }
+                    .Err(hr) => {
+                        wr_u64(a.rdx, 0u64)
+                        ret_i32(hr)
+                    }
+                })
+            }
+            7u16 | 8u16 => {
+                write_null_out(a.rdx)
+                return .Some(ret_i32(E_NOTIMPL))
+            }
+            9u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_i32(a.rdx, APP_CAP_ACCESS_ALLOWED)
+                return .Some(ret_i32(S_OK))
+            }
+            10u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let handler = a.rdx
+                if handler != 0u64 { let _ = com_call_add_ref(mut st, handler) }
+                let tok = next_event_token(mut st)
+                if handler != 0u64 {
+                    if st.app_caps.remove(obj_id) is .Some(d) {
+                        d.handlers.push(EventEntry { token: tok, handler })
+                        st.app_caps.insert(obj_id, move d)
+                    }
+                }
+                wr_i64(a.r8, tok)
+                return .Some(ret_i32(S_OK))
+            }
+            11u16 => {
+                let tok = a.rdx.cast_signed()
+                let removed: u64 = 0u64
+                if st.app_caps.remove(obj_id) is .Some(d) {
+                    let (kept, rem) = ev_remove_by_token(d.handlers.view_of(), tok)
+                    removed = rem
+                    d.handlers = move kept
+                    st.app_caps.insert(obj_id, move d)
+                }
+                if removed != 0u64 { let _ = com_call_release(mut st, removed) }
+                return .Some(ret_i32(S_OK))
+            }
+            _ => return .None
+        }
+    }
+    if iface_id == IF_APP_CAP2 {
+        match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let hs: u64 = if st.app_caps.get_view(obj_id) is .Some(d) { d.display_msg_hs } else {
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                return .Some(match duplicate_hstring(mut st, hs) {
+                    .Ok(dup) => {
+                        wr_u64(a.rdx, dup)
+                        ret_i32(S_OK)
+                    }
+                    .Err(hr) => {
+                        wr_u64(a.rdx, 0u64)
+                        ret_i32(hr)
+                    }
+                })
+            }
+            7u16 => {
+                let dup = match duplicate_hstring(mut st, a.rdx) {
+                    .Ok(h) => h
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let old: u64 = 0u64
+                if st.app_caps.remove(obj_id) is .Some(d) {
+                    old = d.display_msg_hs
+                    d.display_msg_hs = dup
+                    st.app_caps.insert(obj_id, move d)
+                }
+                delete_hstring(mut st, old)
+                return .Some(ret_i32(S_OK))
+            }
+            _ => return .None
+        }
+    }
+    .None
+}

@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twinapi_appcore.rs (Wine 11.23
+// dlls/twinapi.appcore/; Copyright the Wine project authors) and
+// crates/win32-rt/src/misc/twinapi_appcore/unhandled.rs (Wine 12.0-rc2
+// include/windows.applicationmodel.core.idl; Copyright 2023 Rémi Bernon
+// for CodeWeavers).
+
+/// `twinapi_appcore.dll`: `EasClientDeviceInformation`, `AnalyticsInfo`,
+/// `AdvertisingManager`, `ApplicationView`, `CoreApplication` (including
+/// `ICoreApplicationUnhandledError` and `report_unhandled_error`), and
+/// `DataTransferManager` (including `IUnknown`-only `IDataTransferManagerInterop`).
+namespace win32_t3_winrt_2
+
+// Windows 10 22H2 (10.0.19045.0) = (10 << 48) | (19045 << 16)
+priv const WIN10_22H2_VER_STR: str = "2814751015239680"
+
+// ---------------------------------------------------------------------------
+// Shared simple-event & vector-event add/remove helpers
+// ---------------------------------------------------------------------------
+
+pub fn simple_ev_add(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    handler: u64,
+    tok_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(tok_va, 8u64, true) { return ret_i32(E_POINTER) }
+    if handler == 0u64 { return ret_i32(E_INVALIDARG) }
+    let _ = com_call_add_ref(mut st, handler)
+    let tok = next_event_token(mut st)
+    let list = match st.simple_events.remove(obj_id) {
+        .Some(v) => move v
+        .None => []
+    }
+    list.push(EventEntry { token: tok, handler })
+    st.simple_events.insert(obj_id, move list)
+    wr_i64(tok_va, tok)
+    ret_i32(S_OK)
+}
+
+pub fn simple_ev_rem(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    tok: i64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let rem: u64 = 0u64
+    if st.simple_events.remove(obj_id) is .Some(list) {
+        let (k, r) = ev_remove_by_token(list.view_of(), tok)
+        rem = r
+        st.simple_events.insert(obj_id, move k)
+    }
+    if rem != 0u64 { let _ = com_call_release(mut st, rem) }
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Object constructors & pinned singleton factories
+// ---------------------------------------------------------------------------
+
+pub fn twinapi_create_eas_info(
+    mut st: Win32T3Winrt2State,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_EAS_INFO,
+        [IF_EAS_INFO],
+        [IID_IEAS_CLIENT_DEVICE_INFO],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        true,
+    ) else { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
+priv fn create_analytics_ver(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_ANALYTICS_VER,
+        [IF_ANALYTICS_VER],
+        [IID_IANALYTICS_VERSION_INFO],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        true,
+    ) else { return 0u64 }
+    va
+}
+
+priv fn create_app_view(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_APP_VIEW,
+        [IF_APP_VIEW],
+        [IID_IAPPLICATION_VIEW],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        true,
+    ) else { return 0u64 }
+    st.app_views.insert(id, AppViewData {
+        title: ""
+        screen_capture_enabled: true
+        events: []
+    })
+    va
+}
+
+priv fn create_dtm(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_DTM,
+        [IF_DTM],
+        [IID_IDATA_TRANSFER_MANAGER],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        true,
+    ) else { return 0u64 }
+    va
+}
+
+priv fn get_or_init_pinned_fac(
+    mut st: Win32T3Winrt2State,
+    slot: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => {
+            if st.fac_eas == 0u64 {
+                if alloc_com_obj(mut st, OBJ_EAS_FAC, [IF_ACTIVATION_FACTORY], [IID_IACTIVATIONFACTORY], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
+                    st.fac_eas = v
+                }
+            }
+            st.fac_eas
+        }
+        1u32 => {
+            if st.fac_analytics == 0u64 {
+                if alloc_com_obj(mut st, OBJ_ANALYTICS_FAC, [IF_ACTIVATION_FACTORY, IF_ANALYTICS_STATICS], [IID_IACTIVATIONFACTORY, IID_IANALYTICS_INFO_STATICS], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
+                    st.fac_analytics = v
+                }
+            }
+            st.fac_analytics
+        }
+        2u32 => {
+            if st.fac_adv_mgr == 0u64 {
+                if alloc_com_obj(mut st, OBJ_ADV_MGR_FAC, [IF_ACTIVATION_FACTORY, IF_ADV_MGR_STATICS], [IID_IACTIVATIONFACTORY, IID_IADVERTISING_MANAGER_STATICS], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
+                    st.fac_adv_mgr = v
+                }
+            }
+            st.fac_adv_mgr
+        }
+        3u32 => {
+            if st.fac_app_view == 0u64 {
+                if alloc_com_obj(mut st, OBJ_APP_VIEW_FAC, [IF_ACTIVATION_FACTORY, IF_APP_VIEW_S1, IF_APP_VIEW_S2], [IID_IACTIVATIONFACTORY, IID_IAPPLICATION_VIEW_STATICS, IID_IAPPLICATION_VIEW_STATICS2], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
+                    st.fac_app_view = v
+                }
+            }
+            st.fac_app_view
+        }
+        4u32 => {
+            if st.fac_core_app == 0u64 {
+                if alloc_com_obj(mut st, OBJ_CORE_APP_FAC, [IF_ACTIVATION_FACTORY, IF_CORE_APP, IF_CORE_APP_UNHANDLED], [IID_IACTIVATIONFACTORY, IID_ICORE_APPLICATION, IID_ICORE_APPLICATION_UNHANDLED_ERROR], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
+                    st.fac_core_app = v
+                }
+            }
+            st.fac_core_app
+        }
+        5u32 => {
+            if st.fac_dtm == 0u64 {
+                if alloc_com_obj(mut st, OBJ_DTM_FAC, [IF_ACTIVATION_FACTORY, IF_DTM_STATICS, IF_DTM_INTEROP], [IID_IACTIVATIONFACTORY, IID_IDATA_TRANSFER_MANAGER_STATICS, IID_IDATA_TRANSFER_MANAGER_INTEROP], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
+                    st.fac_dtm = v
+                }
+            }
+            st.fac_dtm
+        }
+        _ => 0u64
+    }
+}
+
+pub fn twinapi_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let slot: Option<u32> = match class_name {
+        "Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation" => .Some(0u32)
+        "Windows.System.Profile.AnalyticsInfo" => .Some(1u32)
+        "Windows.System.UserProfile.AdvertisingManager" => .Some(2u32)
+        "Windows.UI.ViewManagement.ApplicationView" => .Some(3u32)
+        "Windows.ApplicationModel.Core.CoreApplication" => .Some(4u32)
+        "Windows.ApplicationModel.DataTransfer.DataTransferManager" => .Some(5u32)
+        _ => .None
+    }
+    let .Some(s) = slot else { return .None }
+    let fac = get_or_init_pinned_fac(mut st, s)
+    if fac == 0u64 { return .Some(E_OUTOFMEMORY) }
+    .Some(com_qi_with_guid(mut st, fac, riid, out_va))
+}
+
+// ---------------------------------------------------------------------------
+// CoreApplication.UnhandledErrorDetected (`RoReportFailedDelegate` hook)
+// ---------------------------------------------------------------------------
+
+/// Dispatch an unhandled WinRT error to registered `CoreApplication.UnhandledErrorDetected`
+/// handlers. `info_va` is retained for the duration of the event (pass `0` if none).
+pub fn report_unhandled_error(
+    mut st: Win32T3Winrt2State,
+    info_va: u64,
+    code: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if st.destroyed { return code }
+    if st.unhandled_dispatching { return E_UNEXPECTED }
+    if st.unhandled_handlers.is_empty() { return code }
+    st.unhandled_dispatching = true
+
+    let snap: Vec<u64> = Vec.with_capacity(st.unhandled_handlers.len())
+    for i in 0u64..st.unhandled_handlers.len() {
+        snap.push(st.unhandled_handlers[i].handler)
+    }
+    for i in 0u64..snap.len() {
+        let _ = com_call_add_ref(mut st, snap[i])
+    }
+    if info_va != 0u64 { let _ = com_call_add_ref(mut st, info_va) }
+    let .Some((err_id, err_va)) = alloc_com_obj(
+        mut st,
+        OBJ_UNHANDLED_ERR,
+        [IF_UNHANDLED_ERR],
+        [IID_IUNHANDLED_ERROR],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        true,
+    ) else {
+        if info_va != 0u64 { let _ = com_call_release(mut st, info_va) }
+        for i in 0u64..snap.len() { let _ = com_call_release(mut st, snap[i]) }
+        st.unhandled_dispatching = false
+        return E_OUTOFMEMORY
+    }
+    st.unhandled_errs.insert(err_id, UnhandledErrData { info_va, code, handled: false })
+    let .Some((_, args_va)) = alloc_com_obj(
+        mut st,
+        OBJ_UNHANDLED_ARGS,
+        [IF_UNHANDLED_ARGS],
+        [IID_IUNHANDLED_ERROR_ARGS],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        err_va,
+        true,
+    ) else {
+        let _ = com_release_va(mut st, err_va)
+        for i in 0u64..snap.len() { let _ = com_call_release(mut st, snap[i]) }
+        st.unhandled_dispatching = false
+        return E_OUTOFMEMORY
+    }
+
+    let final_hr = S_OK
+    let failed = false
+    for i in 0u64..snap.len() {
+        let h = snap[i]
+        match check_com_method(st, h, 3u64) {
+            .Ok(target) => {
+                let hr = match invoke_com_fn(mut st, target, h, 0u64, args_va, 0u64) {
+                    .Some(v) => low_u32(v).cast_signed()
+                    .None => E_NOTIMPL
+                }
+                if hr < 0i32 {
+                    final_hr = hr
+                    failed = true
+                    break
+                }
+            }
+            .Err(hr) => {
+                final_hr = hr
+                failed = true
+                break
+            }
+        }
+    }
+    let was_handled = if st.unhandled_errs.get_view(err_id) is .Some(d) { d.handled } else { false }
+    let _ = com_release_va(mut st, args_va)
+    for i in 0u64..snap.len() { let _ = com_call_release(mut st, snap[i]) }
+    st.unhandled_dispatching = false
+    if failed { final_hr } else if was_handled { S_OK } else { code }
+}
+
+// ---------------------------------------------------------------------------
+// Export helpers & COM dispatch (`IF_EAS_INFO..=IF_DTM_INTEROP`)
+// ---------------------------------------------------------------------------
+
+pub fn twinapi_register_app_notif(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    write_null_out(a.r8)
+    ret_u32(ERROR_CALL_NOT_IMPLEMENTED)
+}
+
+pub fn dispatch_twinapi_com(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match iface_id {
+        28u16 => {
+            // IF_EAS_INFO
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 16u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_guid(a.rdx, DETERMINISTIC_DEVICE_GUID)
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 => .Some(write_hstring_out(mut st, a.rdx, "WINDOWS"))
+                8u16 => .Some(write_hstring_out(mut st, a.rdx, "AppleSiliconPC"))
+                9u16 => .Some(write_hstring_out(mut st, a.rdx, "Apple"))
+                10u16 => .Some(write_hstring_out(mut st, a.rdx, "Apple Silicon"))
+                11u16 => .Some(write_hstring_out(mut st, a.rdx, "APPLESILICON0001"))
+                _ => .None
+            }
+        }
+        29u16 => {
+            // IF_ANALYTICS_STATICS
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u64(a.rdx, create_analytics_ver(mut st))
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 => .Some(write_hstring_out(mut st, a.rdx, "Desktop"))
+                _ => .None
+            }
+        }
+        30u16 => {
+            // IF_ANALYTICS_VER
+            match m {
+                6u16 => .Some(write_hstring_out(mut st, a.rdx, "Windows.Desktop"))
+                7u16 => .Some(write_hstring_out(mut st, a.rdx, WIN10_22H2_VER_STR))
+                _ => .None
+            }
+        }
+        31u16 => {
+            // IF_ADV_MGR_STATICS
+            if m == 6u16 { .Some(write_hstring_out(mut st, a.rdx, "")) } else { .None }
+        }
+        32u16 => {
+            // IF_APP_VIEW
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_i32(a.rdx, 0i32)
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 | 8u16 | 9u16 | 10u16 => {
+                    if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u8(a.rdx, 0u8)
+                    .Some(ret_i32(S_OK))
+                }
+                11u16 => {
+                    if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    let v = if st.app_views.get_view(obj_id) is .Some(d) { d.screen_capture_enabled } else { true }
+                    wr_u8(a.rdx, if v { 1u8 } else { 0u8 })
+                    .Some(ret_i32(S_OK))
+                }
+                12u16 => {
+                    if st.app_views.remove(obj_id) is .Some(d) {
+                        d.screen_capture_enabled = low_u8(a.rdx) != 0u8
+                        st.app_views.insert(obj_id, move d)
+                    }
+                    .Some(ret_i32(S_OK))
+                }
+                13u16 => {
+                    let s = hstring_to_str(a.rdx)
+                    if st.app_views.remove(obj_id) is .Some(d) {
+                        d.title = move s
+                        st.app_views.insert(obj_id, move d)
+                    }
+                    .Some(ret_i32(S_OK))
+                }
+                14u16 => {
+                    let s: str = if st.app_views.get_view(obj_id) is .Some(d) { d.title.clone() } else { "" }
+                    .Some(write_hstring_out(mut st, a.rdx, s))
+                }
+                15u16 => {
+                    if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_i32(a.rdx, 1i32)
+                    .Some(ret_i32(S_OK))
+                }
+                16u16 => {
+                    if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+                    let _ = com_call_add_ref(mut st, a.rdx)
+                    let tok = next_event_token(mut st)
+                    if st.app_views.remove(obj_id) is .Some(d) {
+                        d.events.push(EventEntry { token: tok, handler: a.rdx })
+                        st.app_views.insert(obj_id, move d)
+                    }
+                    wr_i64(a.r8, tok)
+                    .Some(ret_i32(S_OK))
+                }
+                17u16 => {
+                    let rem: u64 = 0u64
+                    if st.app_views.remove(obj_id) is .Some(d) {
+                        let (k, r) = ev_remove_by_token(d.events.view_of(), a.rdx.cast_signed())
+                        d.events = move k
+                        rem = r
+                        st.app_views.insert(obj_id, move d)
+                    }
+                    if rem != 0u64 { let _ = com_call_release(mut st, rem) }
+                    .Some(ret_i32(S_OK))
+                }
+                _ => .None
+            }
+        }
+        33u16 => {
+            // IF_APP_VIEW_S1
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_i32(a.rdx, 0i32)
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 => {
+                    if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u8(a.rdx, 1u8)
+                    .Some(ret_i32(S_OK))
+                }
+                _ => .None
+            }
+        }
+        34u16 => {
+            // IF_APP_VIEW_S2
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u64(a.rdx, create_app_view(mut st))
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 => {
+                    if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u8(a.rdx, if st.terminate_on_close { 1u8 } else { 0u8 })
+                    .Some(ret_i32(S_OK))
+                }
+                8u16 => {
+                    st.terminate_on_close = low_u8(a.rdx) != 0u8
+                    .Some(ret_i32(S_OK))
+                }
+                _ => .None
+            }
+        }
+        35u16 => {
+            // IF_CORE_APP
+            match m {
+                6u16 => .Some(write_hstring_out(mut st, a.rdx, "App"))
+                7u16 | 9u16 => {
+                    if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+                    let _ = com_call_add_ref(mut st, a.rdx)
+                    let tok = next_event_token(mut st)
+                    st.core_app_events.push(EventEntry { token: tok, handler: a.rdx })
+                    wr_i64(a.r8, tok)
+                    .Some(ret_i32(S_OK))
+                }
+                8u16 | 10u16 => {
+                    let (k, r) = ev_remove_by_token(st.core_app_events.view_of(), a.rdx.cast_signed())
+                    st.core_app_events = move k
+                    if r != 0u64 { let _ = com_call_release(mut st, r) }
+                    .Some(ret_i32(S_OK))
+                }
+                11u16 | 12u16 => {
+                    write_null_out(a.rdx)
+                    .Some(ret_i32(E_NOTIMPL))
+                }
+                13u16 | 14u16 => .Some(ret_i32(E_NOTIMPL))
+                _ => .None
+            }
+        }
+        36u16 => {
+            // IF_CORE_APP_UNHANDLED
+            if m == 6u16 {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+                for slot in 0u64..4u64 {
+                    if check_com_method(st, a.rdx, slot) is .Err(hr) {
+                        return .Some(ret_i32(hr))
+                    }
+                }
+                let _ = com_call_add_ref(mut st, a.rdx)
+                let tok = next_event_token(mut st)
+                st.unhandled_handlers.push(EventEntry { token: tok, handler: a.rdx })
+                wr_i64(a.r8, tok)
+                return .Some(ret_i32(S_OK))
+            }
+            if m == 7u16 {
+                let (k, r) = ev_remove_by_token(st.unhandled_handlers.view_of(), a.rdx.cast_signed())
+                st.unhandled_handlers = move k
+                if r != 0u64 { let _ = com_call_release(mut st, r) }
+                return .Some(ret_i32(S_OK))
+            }
+            .None
+        }
+        37u16 => {
+            // IF_UNHANDLED_ERR
+            if m == 6u16 {
+                if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let h = if st.unhandled_errs.get_view(obj_id) is .Some(d) { d.handled } else { false }
+                wr_u8(a.rdx, if h { 1u8 } else { 0u8 })
+                return .Some(ret_i32(S_OK))
+            }
+            if m == 7u16 {
+                let .Some(d) = st.unhandled_errs.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let status = Winrt2Host.set_restricted_error_info(d.info_va)
+                if status < 0i32 {
+                    st.unhandled_errs.insert(obj_id, move d)
+                    return .Some(ret_i32(status))
+                }
+                d.handled = true
+                let code = d.code
+                st.unhandled_errs.insert(obj_id, move d)
+                return .Some(ret_i32(code))
+            }
+            .None
+        }
+        38u16 => {
+            // IF_UNHANDLED_ARGS
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let _ = com_call_add_ref(mut st, obj.aux)
+            wr_u64(a.rdx, obj.aux)
+            .Some(ret_i32(S_OK))
+        }
+        39u16 => {
+            // IF_DTM
+            match m {
+                6u16 | 8u16 => .Some(simple_ev_add(mut st, obj_id, a.rdx, a.r8))
+                7u16 | 9u16 => .Some(simple_ev_rem(mut st, obj_id, a.rdx.cast_signed()))
+                _ => .None
+            }
+        }
+        40u16 => {
+            // IF_DTM_STATICS
+            match m {
+                6u16 => .Some(ret_i32(E_NOTIMPL))
+                7u16 => {
+                    if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u64(a.rdx, create_dtm(mut st))
+                    .Some(ret_i32(S_OK))
+                }
+                _ => .None
+            }
+        }
+        41u16 => {
+            // IF_DTM_INTEROP (IUnknown-only: slot 3 = GetForWindow, slot 4 = ShowShareUIForWindow)
+            if m == 3u16 {
+                if !accessible_bytes(a.r9, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.r9, 0u64)
+                let .Some(iid) = read_checked_guid(a.r8) else { return .Some(ret_i32(E_POINTER)) }
+                let mgr = create_dtm(mut st)
+                if mgr == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+                return .Some(ret_i32(qi_new_obj(mut st, mgr, iid, a.r9)))
+            }
+            if m == 4u16 { return .Some(ret_i32(E_NOTIMPL)) }
+            .None
+        }
+        _ => .None
+    }
+}

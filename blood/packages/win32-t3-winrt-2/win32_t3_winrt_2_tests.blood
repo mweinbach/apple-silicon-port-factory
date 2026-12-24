@@ -1,0 +1,868 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/{appxdeploymentclient,capabilityaccessmanagerclient,
+// coremessaging,twinapi_appcore,windows_devices_bluetooth,windows_devices_radios,
+// windows_devices_usb,windows_gaming_input,windows_media_devices,windows_media_mediacontrol,
+// windows_perception_stub,windows_system_profile_systemid,windows_system_profile_systemmanufacturers}.rs
+// test contracts (Wine 11.23 / 12.0-rc2; Copyright the Wine project authors).
+
+/// Comprehensive unit tests for `win32_t3_winrt_2` (Wave W5 slot `0x8C`, 13 WinRT DLLs).
+namespace win32_t3_winrt_2
+
+// Scratchpad offsets for `MockWinrt2Host` (avoids capturing `mut` borrows in a `layer`).
+priv const TS_ADDREF_CNT: u64 = 0u64       // u64
+priv const TS_REL_CNT: u64 = 8u64          // u64
+priv const TS_DQ_CNT: u64 = 16u64          // u64
+priv const TS_ASYNC_CNT: u64 = 24u64       // u64
+priv const TS_ASYNC_LAST_OP: u64 = 32u64   // u64
+priv const TS_ASYNC_LAST_ST: u64 = 40u64   // u64
+priv const TS_UNH_CNT: u64 = 48u64         // u64
+priv const TS_UNH_ARGS: u64 = 56u64        // u64
+priv const TS_UNH_HR: u64 = 64u64          // i32
+priv const TS_TID: u64 = 68u64             // u32
+priv const TS_WORKER_TID: u64 = 72u64      // u32
+priv const TS_WORKER_SPAWNS: u64 = 76u64   // u32
+priv const TS_WORKER_WAKES: u64 = 80u64    // u32
+priv const TS_WORKER_JOINS: u64 = 84u64    // u32
+priv const TS_MONO_US: u64 = 88u64         // u64
+priv const TS_AUDIO_ON: u64 = 96u64        // u32
+priv const TS_GP0_ON: u64 = 100u64         // u32
+priv const TS_GP0_BTNS: u64 = 104u64       // u32 (low 16)
+priv const TS_GP0_TRIG: u64 = 108u64       // u32 (lt | rt<<8)
+priv const TS_GP0_LXY: u64 = 112u64        // u32 (lx | ly<<16)
+priv const TS_GP0_RXY: u64 = 116u64        // u32 (rx | ry<<16)
+priv const TS_GP0_WIRELESS: u64 = 120u64   // u32
+priv const TS_GP_STARTS: u64 = 124u64      // u32
+priv const TS_VIB_SLOT: u64 = 128u64       // u32
+priv const TS_VIB_LEFT: u64 = 132u64       // u32
+priv const TS_VIB_RIGHT: u64 = 136u64      // u32
+priv const TS_WGI_CNT: u64 = 144u64        // u64
+priv const TS_WGI_LAST: u64 = 152u64       // u64
+priv const TS_DESC_LEN: u64 = 160u64       // u8
+priv const TS_DESC_TYPE: u64 = 161u64      // u8
+priv const TS_DESC_DATA: u64 = 176u64      // 9 bytes
+priv const TS_MOCK_BUF_OBJ: u64 = 192u64   // u64 (pointer to mock IBuffer)
+priv const TS_MOCK_BUF_LEN: u64 = 200u64   // u32
+priv const TS_MOCK_BUF_DATA: u64 = 208u64  // 16 bytes
+priv const TS_USE_MOCK_BUF: u64 = 224u64   // u32
+priv const TS_DQ_LOG: u64 = 256u64         // 16 * u64
+
+priv const GFN_BASE: u64 = 0x3100_0000u64
+priv const GFN_ADDREF: u64 = 0x3100_0010u64
+priv const GFN_RELEASE: u64 = 0x3100_0020u64
+priv const GFN_DQ_CB: u64 = 0x3100_0030u64
+priv const GFN_ASYNC_CB: u64 = 0x3100_0040u64
+priv const GFN_UNH_CB: u64 = 0x3100_0050u64
+priv const GFN_WGI_CB: u64 = 0x3100_0060u64
+priv const GFN_DESC_LEN: u64 = 0x3100_0070u64
+priv const GFN_DESC_TYPE: u64 = 0x3100_0080u64
+priv const GFN_DESC_READ: u64 = 0x3100_0090u64
+priv const GFN_BUF_QI: u64 = 0x3100_00A0u64
+priv const GFN_BUF_ACCESS: u64 = 0x3100_00B0u64
+priv const GFN_BUF_CAP: u64 = 0x3100_00C0u64
+priv const GFN_BUF_LEN: u64 = 0x3100_00D0u64
+priv const GFN_LIMIT: u64 = 0x3100_1000u64
+
+priv fn t_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(sc + off, rd_u64(sc + off) + 1u64)
+}
+
+priv fn t_make_com(mut st: Win32T3Winrt2State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = state_heap_alloc(mut st, slots.len() * 8u64, false)
+    for i in 0u64..slots.len() { wr_u64(vt + i * 8u64, slots[i]) }
+    let obj = state_heap_alloc(mut st, 8u64, false)
+    wr_u64(obj, vt)
+    obj
+}
+
+priv fn t_init_scratch(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sc = state_heap_alloc(mut st, 1024u64, true)
+    let buf = t_make_com(mut st, [GFN_BUF_QI, GFN_ADDREF, GFN_RELEASE, GFN_BUF_ACCESS, 0u64, 0u64, GFN_BUF_CAP, GFN_BUF_LEN])
+    wr_u64(sc + TS_MOCK_BUF_OBJ, buf)
+    wr_u32(sc + TS_TID, 101u32)
+    sc
+}
+
+priv fn t_u16_to_i16(v: u16) -> i16 {
+    let u = v.to_i32()
+    if u >= 32768i32 { (u - 65536i32).to_i16() } else { u.to_i16() }
+}
+
+priv layer MockWinrt2Host(sc: u64): Winrt2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_valid_com_method(addr: u64) -> bool { addr >= GFN_BASE && addr <= GFN_LIMIT }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va == GFN_ADDREF {
+            t_inc(sc, TS_ADDREF_CNT)
+            return .Some(2u64)
+        }
+        if fn_va == GFN_RELEASE {
+            t_inc(sc, TS_REL_CNT)
+            return .Some(1u64)
+        }
+        if fn_va == GFN_DQ_CB {
+            let n = rd_u64(sc + TS_DQ_CNT)
+            if n < 16u64 && !args.is_empty() { wr_u64(sc + TS_DQ_LOG + n * 8u64, args[0u64]) }
+            wr_u64(sc + TS_DQ_CNT, n + 1u64)
+            return .Some(0u64)
+        }
+        if fn_va == GFN_ASYNC_CB {
+            t_inc(sc, TS_ASYNC_CNT)
+            if args.len() >= 3u64 {
+                wr_u64(sc + TS_ASYNC_LAST_OP, args[1u64])
+                wr_u64(sc + TS_ASYNC_LAST_ST, args[2u64])
+            }
+            return .Some(0u64)
+        }
+        if fn_va == GFN_UNH_CB {
+            t_inc(sc, TS_UNH_CNT)
+            if args.len() >= 3u64 { wr_u64(sc + TS_UNH_ARGS, args[2u64]) }
+            return .Some(ret_i32(rd_i32(sc + TS_UNH_HR)))
+        }
+        if fn_va == GFN_WGI_CB {
+            t_inc(sc, TS_WGI_CNT)
+            if args.len() >= 3u64 { wr_u64(sc + TS_WGI_LAST, args[2u64]) }
+            return .Some(0u64)
+        }
+        if fn_va == GFN_DESC_LEN {
+            if args.len() >= 2u64 { wr_u8(args[1u64], rd_u8(sc + TS_DESC_LEN)) }
+            return .Some(0u64)
+        }
+        if fn_va == GFN_DESC_TYPE {
+            if args.len() >= 2u64 { wr_u8(args[1u64], rd_u8(sc + TS_DESC_TYPE)) }
+            return .Some(0u64)
+        }
+        if fn_va == GFN_DESC_READ {
+            for i in 0u64..9u64 { wr_u8(sc + TS_MOCK_BUF_DATA + i, rd_u8(sc + TS_DESC_DATA + i)) }
+            wr_u32(sc + TS_MOCK_BUF_LEN, 9u32)
+            return .Some(0u64)
+        }
+        if fn_va == GFN_BUF_QI {
+            if args.len() >= 3u64 { wr_u64(args[2u64], args[0u64]) }
+            return .Some(0u64)
+        }
+        if fn_va == GFN_BUF_ACCESS {
+            if args.len() >= 2u64 { wr_u64(args[1u64], sc + TS_MOCK_BUF_DATA) }
+            return .Some(0u64)
+        }
+        if fn_va == GFN_BUF_CAP {
+            if args.len() >= 2u64 { wr_u32(args[1u64], 9u32) }
+            return .Some(0u64)
+        }
+        if fn_va == GFN_BUF_LEN {
+            if args.len() >= 2u64 { wr_u32(args[1u64], rd_u32(sc + TS_MOCK_BUF_LEN)) }
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn create_hstring(_text: str) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn duplicate_hstring(_hs: u64) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn delete_hstring(_hs: u64) -> bool { false }
+    fn hstring_to_str(_hs: u64) -> Option<str> { .None }
+    fn create_buffer(_cap: u32, _initial: [u8]) -> u64 {
+        if rd_u32(sc + TS_USE_MOCK_BUF) != 0u32 { rd_u64(sc + TS_MOCK_BUF_OBJ) } else { 0u64 }
+    }
+    fn set_restricted_error_info(_info_va: u64) -> i32 { S_OK }
+    fn current_thread_id() -> u32 { rd_u32(sc + TS_TID) }
+    fn monotonic_us() -> Option<u64> {
+        let v = rd_u64(sc + TS_MONO_US)
+        if v != 0u64 { .Some(v) } else { .None }
+    }
+    fn spawn_dispatcher_worker(_qid: u32) -> u32 {
+        wr_u32(sc + TS_WORKER_SPAWNS, rd_u32(sc + TS_WORKER_SPAWNS) + 1u32)
+        rd_u32(sc + TS_WORKER_TID)
+    }
+    fn wake_dispatcher_worker(_qid: u32) {
+        wr_u32(sc + TS_WORKER_WAKES, rd_u32(sc + TS_WORKER_WAKES) + 1u32)
+    }
+    fn join_dispatcher_worker(_qid: u32) {
+        wr_u32(sc + TS_WORKER_JOINS, rd_u32(sc + TS_WORKER_JOINS) + 1u32)
+    }
+    fn wake_dispatcher_port(_wid: u64) -> bool { false }
+    fn remove_dispatcher_wake(_wid: u64) -> bool { false }
+    fn default_audio_endpoint_id(capture: bool) -> Option<str> {
+        if rd_u32(sc + TS_AUDIO_ON) == 0u32 { return .None }
+        .Some(if capture { "{0.0.1.00000000}.{cap-id}" } else { "{0.0.0.00000000}.{ren-id}" })
+    }
+    fn gamepad_start() { wr_u32(sc + TS_GP_STARTS, rd_u32(sc + TS_GP_STARTS) + 1u32) }
+    fn gamepad_slot_state(slot: u32) -> Option<XInputGamepad> {
+        if slot != 0u32 || rd_u32(sc + TS_GP0_ON) == 0u32 { return .None }
+        let trig = rd_u32(sc + TS_GP0_TRIG)
+        let lxy = rd_u32(sc + TS_GP0_LXY)
+        let rxy = rd_u32(sc + TS_GP0_RXY)
+        .Some(XInputGamepad {
+            packet_number: 1u32
+            buttons: low_u16(rd_u32(sc + TS_GP0_BTNS).to_u64())
+            left_trigger: low_u8(trig.to_u64())
+            right_trigger: low_u8((trig >> 8u32).to_u64())
+            thumb_lx: t_u16_to_i16(low_u16(lxy.to_u64()))
+            thumb_ly: t_u16_to_i16(low_u16((lxy >> 16u32).to_u64()))
+            thumb_rx: t_u16_to_i16(low_u16(rxy.to_u64()))
+            thumb_ry: t_u16_to_i16(low_u16((rxy >> 16u32).to_u64()))
+        })
+    }
+    fn gamepad_set_vibration(slot: u32, left: u16, right: u16) -> u32 {
+        wr_u32(sc + TS_VIB_SLOT, slot)
+        wr_u32(sc + TS_VIB_LEFT, left.to_u32())
+        wr_u32(sc + TS_VIB_RIGHT, right.to_u32())
+        0u32
+    }
+    fn gamepad_get_caps_flags(slot: u32) -> Option<u16> {
+        if slot == 0u32 && rd_u32(sc + TS_GP0_ON) != 0u32 {
+            .Some(if rd_u32(sc + TS_GP0_WIRELESS) != 0u32 { 0x0002u16 } else { 0u16 })
+        } else { .None }
+    }
+}
+
+priv fn t_call(
+    mut st: Win32T3Winrt2State,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let vtbl = rd_u64(obj)
+    let tok = rd_u64(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, tok, Win64Args.from_host_call(obj, a1, a2, a3, 0u64)) else {
+        assert false
+        return E_UNEXPECTED
+    }
+    low_u32(r).cast_signed()
+}
+
+priv fn t_call_u32(
+    mut st: Win32T3Winrt2State,
+    obj: u64,
+    slot: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let vtbl = rd_u64(obj)
+    let tok = rd_u64(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, tok, Win64Args.from_host_call(obj, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return 0u32
+    }
+    low_u32(r)
+}
+
+priv fn t_call_args(
+    mut st: Win32T3Winrt2State,
+    obj: u64,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let vtbl = rd_u64(obj)
+    let tok = rd_u64(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, tok, a) else {
+        assert false
+        return E_UNEXPECTED
+    }
+    low_u32(r).cast_signed()
+}
+
+priv fn t_hs(mut st: Win32T3Winrt2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Ok(h) = create_hstring(mut st, s) else { assert false; return 0u64 }
+    h
+}
+
+priv fn t_fac(
+    mut st: Win32T3Winrt2State,
+    dll: str,
+    cls: str,
+    iid: Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let out = state_heap_alloc(mut st, 8u64, true)
+    let .Some(hr) = try_get_activation_factory(mut st, dll, cls, iid, out) else {
+        assert false
+        return 0u64
+    }
+    assert hr == S_OK
+    let ptr = rd_u64(out)
+    assert ptr != 0u64
+    ptr
+}
+
+priv fn t_dll_can_unload(mut st: Win32T3Winrt2State, dll: str) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, dll, "DllCanUnloadNow", Win64Args.default()) else {
+        assert false
+        return E_UNEXPECTED
+    }
+    low_u32(r).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, band bounds, registration, ordinals, and destroy idempotency
+// ---------------------------------------------------------------------------
+
+test "winrt2 band constants exports ordinals and registration rules" {
+    assert DISPATCH_BASE == 0xFFFF_4000_8C00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 287u64
+    assert ORDINAL_EXPORT_COUNT == 3u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert EXPORT_DISPATCH_END == 0xFFFF_4000_8C00_11F0u64
+    assert COM_DISPATCH_BASE == 0xFFFF_4000_8C01_0000u64
+    assert COM_METHOD_COUNT == 705u64
+    assert COM_DISPATCH_END == 0xFFFF_4000_8C01_2C10u64
+    assert DISPATCH_END == COM_DISPATCH_END
+    assert DISPATCH_END < BAND_END
+    assert data_exports().is_empty()
+    assert forward_exports().is_empty()
+    assert ordinal_exports().len() == 3u64
+    assert all_internal_dispatch_vas().len() == 705u64
+
+    // Strictly sorted (dll, name) with zero duplicates or #N names, and round-trip lookup.
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        assert !e.1.starts_with("#")
+        if i > 0u64 {
+            let prev = EXPORT_ENTRIES[i - 1u64]
+            assert prev.0 < e.0 || (prev.0 == e.0 && prev.1 < e.1)
+        }
+        assert export_id_by_name(e.0, e.1) == .Some(low_u32(i))
+        assert export_name_by_id(low_u32(i)) == .Some(e.1)
+        let .Some(va) = export_va(low_u32(i)) else { assert false; return }
+        assert export_id_from_va(va) == .Some(low_u32(i))
+        assert is_dispatch_va(va)
+    }
+    assert !is_dispatch_va(EXPORT_DISPATCH_END)
+    assert is_dispatch_va(COM_DISPATCH_BASE)
+    assert !is_dispatch_va(COM_DISPATCH_END)
+    assert export_id_from_va(DISPATCH_BASE + 1u64) is .None
+
+    // Dotted Windows PE aliases resolve to canonical IDs (case-insensitive).
+    assert export_id_by_name("Windows.Media.Devices.dll", "DllCanUnloadNow") == .Some(262u32)
+    assert export_id_by_name("twinapi.appcore.dll", "ValidateSystemShutdown") == .Some(240u32)
+    assert ordinal_for_id(262u32) == .Some(1u16)
+    assert ordinal_for_id(263u32) == .Some(2u16)
+    assert ordinal_for_id(264u32) == .Some(3u16)
+    assert ordinal_for_id(0u32) is .None
+
+    // Atomic bounds errors + preserve concrete .FnPtr/.DataPtr + upgrade .WineStub/.Forward.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+
+    let sentinel_fn = 0x1111_2222_3333_4444u64
+    let sentinel_data = 0x5555_6666_7777_8888u64
+    reg.register_export("coremessaging.dll", .Name("ServiceMain"), .FnPtr(sentinel_fn))
+    reg.register_export("windows_devices_radios.dll", .Name("DllMain"), .DataPtr(sentinel_data))
+    reg.register_export("coremessaging.dll", .Name("SvchostPushServiceGlobals"), .WineStub { module: "coremessaging.dll", key: .Name("SvchostPushServiceGlobals"), syscall: false })
+    reg.register_export("windows_media_devices.dll", .Ordinal(1u16), .Forward { dll: "other.dll", key: .Name("X") })
+
+    let written = register_exports(mut reg)
+    assert written == 288u64 // 287 named + 3 ordinal - 2 preserved concrete (FnPtr + DataPtr)
+    let .Ok(r_keep) = try reg.resolve("coremessaging.dll", .Name("ServiceMain")) else { assert false; return }
+    assert r_keep == .FnPtr(sentinel_fn)
+    let .Ok(r_data) = try reg.resolve("windows_devices_radios.dll", .Name("DllMain")) else { assert false; return }
+    assert r_data == .DataPtr(sentinel_data)
+    let .Ok(r_up) = try reg.resolve("coremessaging.dll", .Name("SvchostPushServiceGlobals")) else { assert false; return }
+    assert r_up == .FnPtr(DISPATCH_BASE + 113u64 * 16u64)
+    let .Ok(r_ord) = try reg.resolve("windows_media_devices.dll", .Ordinal(1u16)) else { assert false; return }
+    assert r_ord == .FnPtr(DISPATCH_BASE + 262u64 * 16u64)
+    let .Ok(r_ord3) = try reg.resolve("windows_media_devices.dll", .Ordinal(3u16)) else { assert false; return }
+    assert r_ord3 == .FnPtr(DISPATCH_BASE + 264u64 * 16u64)
+}
+
+test "winrt2 vtables distinct and destroy is idempotent" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
+        assert !st.is_destroyed()
+        assert ensure_com_vtables(mut st)
+        assert st.vtable_vas.len() == IFACE_COUNT
+        assert st.com_slot_map.len() == COM_METHOD_COUNT
+        for i in 0u64..IFACE_COUNT {
+            assert st.vtable_vas[i] != 0u64
+            for j in (i + 1u64)..IFACE_COUNT {
+                assert st.vtable_vas[i] != st.vtable_vas[j]
+            }
+        }
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_by_name(mut st, "coremessaging.dll", "DllCanUnloadNow", Win64Args.default()) is .None
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Appx, CapabilityAccessManager, CoreMessaging, and TwinAPI
+// ---------------------------------------------------------------------------
+
+test "winrt2 appx capability and coremessaging dispatcher queue" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
+        defer { st.destroy() }
+        let sc = t_init_scratch(mut st)
+        provide { MockWinrt2Host(sc) } {
+            // AppX PackageManager + DllCanUnloadNow refcount
+            assert t_dll_can_unload(mut st, "appxdeploymentclient.dll") == S_OK
+            let pmf = t_fac(mut st, "appxdeploymentclient.dll", "Windows.Management.Deployment.PackageManager", IID_IACTIVATIONFACTORY)
+            assert t_dll_can_unload(mut st, "appxdeploymentclient.dll") == S_FALSE
+            let out = state_heap_alloc(mut st, 16u64, true)
+            assert t_call(mut st, pmf, 6u64, out, 0u64, 0u64) == S_OK
+            let pm = rd_u64(out)
+            assert t_call(mut st, pm, 10u64, out, 0u64, 0u64) == E_NOTIMPL
+            assert t_call_u32(mut st, pm, 2u64) == 0u32
+            assert t_call_u32(mut st, pmf, 2u64) == 0u32
+            assert t_dll_can_unload(mut st, "appxdeploymentclient.dll") == S_OK
+
+            // CapabilityAccessManager -> Create (slot 8), get_CapabilityName (slot 6), CheckAccess (slot 9) = Allowed (4)
+            let cap_s = t_fac(mut st, "capabilityaccessmanagerclient.dll", "Windows.Security.Authorization.AppCapabilityAccess.AppCapability", IID_IAPP_CAPABILITY_STATICS)
+            let cap_name = t_hs(mut st, "microphone")
+            assert t_call(mut st, cap_s, 8u64, cap_name, out, 0u64) == S_OK
+            let cap = rd_u64(out)
+            let status_va = state_heap_alloc(mut st, 4u64, true)
+            assert t_call(mut st, cap, 9u64, status_va, 0u64, 0u64) == S_OK
+            assert rd_i32(status_va) == APP_CAP_ACCESS_ALLOWED
+            let _ = t_call_u32(mut st, cap, 2u64)
+            let _ = t_call_u32(mut st, cap_s, 2u64)
+            assert t_dll_can_unload(mut st, "capabilityaccessmanagerclient.dll") == S_OK
+
+            // CoreMessaging DispatcherQueueController (current thread) + priority drain
+            let opts = state_heap_alloc(mut st, 12u64, true)
+            wr_u32(opts, 12u32)
+            wr_i32(opts + 4u64, DQTYPE_THREAD_CURRENT)
+            wr_i32(opts + 8u64, DQTAT_COM_NONE)
+            let .Some(chr) = dispatch_by_name_with_host(mut st, "coremessaging.dll", "CreateDispatcherQueueController", Win64Args.from_host_call(opts, out, 0u64, 0u64, 0u64)) else { assert false; return }
+            assert low_u32(chr).cast_signed() == S_OK
+            let ctrl = rd_u64(out)
+            assert t_call(mut st, ctrl, 6u64, out, 0u64, 0u64) == S_OK
+            let dq = rd_u64(out)
+            // HasThreadAccess on TID 101 vs 202
+            let dq2_out = state_heap_alloc(mut st, 8u64, true)
+            let gva = state_heap_alloc(mut st, 16u64, false)
+            wr_guid(gva, IID_IDISPATCHER_QUEUE2)
+            assert t_call(mut st, dq, 0u64, gva, dq2_out, 0u64) == S_OK
+            let dq2 = rd_u64(dq2_out)
+            let acc = state_heap_alloc(mut st, 1u64, true)
+            assert t_call(mut st, dq2, 6u64, acc, 0u64, 0u64) == S_OK
+            assert rd_u8(acc) == 1u8
+            wr_u32(sc + TS_TID, 202u32)
+            assert t_call(mut st, dq2, 6u64, acc, 0u64, 0u64) == S_OK
+            assert rd_u8(acc) == 0u8
+            wr_u32(sc + TS_TID, 101u32)
+
+            let cb_lo = t_make_com(mut st, [0u64, GFN_ADDREF, GFN_RELEASE, GFN_DQ_CB])
+            let cb_hi = t_make_com(mut st, [0u64, GFN_ADDREF, GFN_RELEASE, GFN_DQ_CB])
+            let ok_b = state_heap_alloc(mut st, 1u64, true)
+            assert t_call(mut st, dq, 8u64, (-10i32).cast_unsigned().to_u64(), cb_lo, ok_b) == S_OK
+            assert rd_u8(ok_b) == 1u8
+            assert t_call(mut st, dq, 8u64, 10u64, cb_hi, ok_b) == S_OK
+            assert rd_u8(ok_b) == 1u8
+            assert dispatcher_completion(mut st, DQ_COMP_DRAIN)
+            assert rd_u64(sc + TS_DQ_CNT) == 2u64
+            assert rd_u64(sc + TS_DQ_LOG) == cb_hi
+            assert rd_u64(sc + TS_DQ_LOG + 8u64) == cb_lo
+            let _ = t_call_u32(mut st, dq2, 2u64)
+            let _ = t_call_u32(mut st, dq, 2u64)
+            let _ = t_call_u32(mut st, ctrl, 2u64)
+            assert t_dll_can_unload(mut st, "coremessaging.dll") == S_OK
+        }
+    }
+}
+
+test "winrt2 twinapi analytics unhandled error and dtm interop" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
+        defer { st.destroy() }
+        let sc = t_init_scratch(mut st)
+        provide { MockWinrt2Host(sc) } {
+            let out = state_heap_alloc(mut st, 16u64, true)
+            let an = t_fac(mut st, "twinapi_appcore.dll", "Windows.System.Profile.AnalyticsInfo", IID_IANALYTICS_INFO_STATICS)
+            assert t_call(mut st, an, 6u64, out, 0u64, 0u64) == S_OK
+            let ver = rd_u64(out)
+            let hs_out = state_heap_alloc(mut st, 8u64, true)
+            assert t_call(mut st, ver, 7u64, hs_out, 0u64, 0u64) == S_OK
+            assert hstring_to_str(rd_u64(hs_out)) == "2814751015239680"
+            let _ = t_call_u32(mut st, ver, 2u64)
+            let _ = t_call_u32(mut st, an, 2u64)
+
+            // IDataTransferManagerInterop is IUnknown-only: GetForWindow is at slot 3.
+            let dtm_i = t_fac(mut st, "twinapi_appcore.dll", "Windows.ApplicationModel.DataTransfer.DataTransferManager", IID_IDATA_TRANSFER_MANAGER_INTEROP)
+            let gva = state_heap_alloc(mut st, 16u64, false)
+            wr_guid(gva, IID_IDATA_TRANSFER_MANAGER)
+            assert t_call(mut st, dtm_i, 3u64, 0x100u64, gva, out) == S_OK
+            let dtm = rd_u64(out)
+            assert dtm != 0u64
+            let _ = t_call_u32(mut st, dtm, 2u64)
+            let _ = t_call_u32(mut st, dtm_i, 2u64)
+
+            // CoreApplication unhandled error dispatch (rejects null QI slot, accepts valid 4-slot vtable)
+            let ca = t_fac(mut st, "twinapi_appcore.dll", "Windows.ApplicationModel.Core.CoreApplication", IID_ICORE_APPLICATION_UNHANDLED_ERROR)
+            let uh_bad = t_make_com(mut st, [0u64, GFN_ADDREF, GFN_RELEASE, GFN_UNH_CB])
+            let tok_va = state_heap_alloc(mut st, 8u64, true)
+            assert t_call(mut st, ca, 6u64, uh_bad, tok_va, 0u64) == E_NOTIMPL
+            let uh = t_make_com(mut st, [GFN_ADDREF, GFN_ADDREF, GFN_RELEASE, GFN_UNH_CB])
+            assert t_call(mut st, ca, 6u64, uh, tok_va, 0u64) == S_OK
+            wr_i32(sc + TS_UNH_HR, S_OK)
+            let rhr = report_unhandled_error(mut st, 0u64, E_FAIL)
+            assert rhr == E_FAIL
+            assert rd_u64(sc + TS_UNH_CNT) == 1u64
+            assert t_call(mut st, ca, 7u64, rd_u64(tok_va), 0u64, 0u64) == S_OK
+            let _ = t_call_u32(mut st, ca, 2u64)
+
+            // Bi* returns ERROR_CALL_NOT_IMPLEMENTED (120), ValidateSystemShutdown returns E_NOTIMPL.
+            assert dispatch_by_name_with_host(mut st, "twinapi_appcore.dll", "BiActivateWorkItemForUser", Win64Args.default()) == .Some(120u64)
+            assert dispatch_by_name_with_host(mut st, "twinapi_appcore.dll", "ValidateSystemShutdown", Win64Args.default()) == .Some(ret_i32(E_NOTIMPL))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bluetooth, Radios, and USB
+// ---------------------------------------------------------------------------
+
+test "winrt2 bluetooth value classes assigned numbers and radios" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
+        defer { st.destroy() }
+        provide { Winrt2Host.Unavailable } {
+            let out = state_heap_alloc(mut st, 16u64, true)
+            let g_out = state_heap_alloc(mut st, 16u64, true)
+            // CoD: major=5, minor=16, svc=3 -> (3<<13)|(5<<8)|(16<<2) = 0x6540
+            let cod_s = t_fac(mut st, "windows_devices_bluetooth.dll", "Windows.Devices.Bluetooth.BluetoothClassOfDevice", IID_IBT_COD_STATICS)
+            assert t_call(mut st, cod_s, 6u64, 0x0100_0000u64, out, 0u64) == E_INVALIDARG
+            assert t_call(mut st, cod_s, 6u64, 0x6540u64, out, 0u64) == S_OK
+            let cod = rd_u64(out)
+            let u_out = state_heap_alloc(mut st, 4u64, true)
+            assert t_call(mut st, cod, 7u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 5u32
+            assert t_call(mut st, cod, 8u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 16u32
+            assert t_call(mut st, cod, 9u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 3u32
+            let _ = t_call_u32(mut st, cod, 2u64)
+            let _ = t_call_u32(mut st, cod_s, 2u64)
+
+            // GattServiceUuids (slot 6 = Battery = 0x180f) + GattServiceUuids2
+            let gs = t_fac(mut st, "windows_devices_bluetooth.dll", "Windows.Devices.Bluetooth.GenericAttributeProfile.GattServiceUuids", IID_IBT_GATT_SERVICES)
+            assert t_call(mut st, gs, 6u64, g_out, 0u64, 0u64) == S_OK
+            assert rd_guid(g_out) == bt_uuid_from_short(0x180Fu32)
+            let _ = t_call_u32(mut st, gs, 2u64)
+            let gs2 = t_fac(mut st, "windows_devices_bluetooth.dll", "Windows.Devices.Bluetooth.GenericAttributeProfile.GattServiceUuids", IID_IBT_GATT_SERVICES2)
+            assert t_call(mut st, gs2, 6u64, g_out, 0u64, 0u64) == S_OK
+            assert rd_guid(g_out) == bt_uuid_from_short(BT_GATT_SERVICES2_VALS[0u64].to_u32())
+            let _ = t_call_u32(mut st, gs2, 2u64)
+
+            // RfcommServiceId::SerialPort (slot 8 -> 0x1101)
+            let rfs = t_fac(mut st, "windows_devices_bluetooth.dll", "Windows.Devices.Bluetooth.Rfcomm.RfcommServiceId", IID_IRFCOMM_SERVICE_ID_STATICS)
+            assert t_call(mut st, rfs, 8u64, out, 0u64, 0u64) == S_OK
+            let rf = rd_u64(out)
+            assert t_call(mut st, rf, 7u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 0x1101u32
+            let _ = t_call_u32(mut st, rf, 2u64)
+            let _ = t_call_u32(mut st, rfs, 2u64)
+
+            // AdvertisementWatcher start/stop transitions
+            let wf = t_fac(mut st, "windows_devices_bluetooth.dll", "Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher", IID_IACTIVATIONFACTORY)
+            assert t_call(mut st, wf, 6u64, out, 0u64, 0u64) == S_OK
+            let w = rd_u64(out)
+            assert t_call(mut st, w, 18u64, 0u64, 0u64, 0u64) == E_ILLEGAL_STATE_CHANGE
+            assert t_call(mut st, w, 17u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_call(mut st, w, 17u64, 0u64, 0u64, 0u64) == E_ILLEGAL_STATE_CHANGE
+            assert t_call(mut st, w, 18u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_call_u32(mut st, w, 2u64)
+            let _ = t_call_u32(mut st, wf, 2u64)
+            assert t_dll_can_unload(mut st, "windows_devices_bluetooth.dll") == S_OK
+
+            // Radios
+            assert dispatch_by_name_with_host(mut st, "windows_devices_radios.dll", "DllMain", Win64Args.default()) == .Some(1u64)
+            assert dispatch_by_name_with_host(mut st, "windows_devices_radios.dll", "DllRegisterServer", Win64Args.default()) == .Some(0u64)
+            let rs = t_fac(mut st, "windows_devices_radios.dll", "Windows.Devices.Radios.Radio", IID_IRADIO_STATICS)
+            let rid = t_hs(mut st, "wifi0")
+            assert t_call(mut st, rs, 8u64, rid, out, 0u64) == S_OK
+            let op = rd_u64(out)
+            assert t_call(mut st, op, 8u64, out, 0u64, 0u64) == S_OK
+            let rad = rd_u64(out)
+            assert t_call(mut st, rad, 9u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_i32(u_out) == 1i32
+            let _ = t_call_u32(mut st, rad, 2u64)
+            let _ = t_call_u32(mut st, op, 2u64)
+            let _ = t_call_u32(mut st, rs, 2u64)
+            assert t_dll_can_unload(mut st, "windows_devices_radios.dll") == S_OK
+        }
+    }
+}
+
+test "winrt2 usb selectors control packet and descriptor parsing" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
+        defer { st.destroy() }
+        let sc = t_init_scratch(mut st)
+        provide { MockWinrt2Host(sc) } {
+            let out = state_heap_alloc(mut st, 16u64, true)
+            let us = t_fac(mut st, "windows_devices_usb.dll", "Windows.Devices.Usb.UsbDevice", IID_IUSB_DEVICE_STATICS)
+            assert t_call(mut st, us, 8u64, 0x045Eu64, 0x028Eu64, out) == S_OK
+            let sel = hstring_to_str(rd_u64(out))
+            assert sel.contains("DEE824EF-729B-4A0E-9C14-B7117D33A817")
+            assert sel.contains("UsbVendorId:=1118")
+            assert sel.contains("UsbProductId:=654")
+            let _ = t_call_u32(mut st, us, 2u64)
+
+            // UsbSetupPacket from 8-byte local IBuffer
+            let .Ok(buf) = create_buffer_obj(mut st, 8u32, [0x80u8, 0x06u8, 0x00u8, 0x01u8, 0x02u8, 0x00u8, 0x12u8, 0x00u8]) else { assert false; return }
+            let pf = t_fac(mut st, "windows_devices_usb.dll", "Windows.Devices.Usb.UsbSetupPacket", IID_IUSB_PACKET_FACTORY)
+            assert t_call(mut st, pf, 6u64, buf, out, 0u64) == S_OK
+            let pkt = rd_u64(out)
+            let u_out = state_heap_alloc(mut st, 4u64, true)
+            assert t_call(mut st, pkt, 10u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 0x0100u32
+            assert t_call(mut st, pkt, 11u64, 65536u64, 0u64, 0u64) == E_INVALIDARG
+            assert t_call(mut st, pkt, 6u64, out, 0u64, 0u64) == S_OK
+            let ctrl = rd_u64(out)
+            let b_out = state_heap_alloc(mut st, 1u64, true)
+            assert t_call(mut st, ctrl, 12u64, b_out, 0u64, 0u64) == S_OK
+            assert rd_u8(b_out) == 0x80u8
+            let _ = t_call_u32(mut st, ctrl, 2u64)
+            let _ = t_call_u32(mut st, pkt, 2u64)
+            let _ = t_call_u32(mut st, pf, 2u64)
+            let _ = t_call_u32(mut st, buf, 2u64)
+
+            // UsbConfigurationDescriptor.TryParse via mock guest descriptor & mock IBuffer
+            wr_u32(sc + TS_USE_MOCK_BUF, 1u32)
+            wr_u8(sc + TS_DESC_LEN, 9u8)
+            wr_u8(sc + TS_DESC_TYPE, 2u8)
+            let cfg_bytes: [u8; 9] = [9u8, 2u8, 32u8, 0u8, 1u8, 2u8, 0u8, 0xC0u8, 50u8]
+            for i in 0u64..9u64 { wr_u8(sc + TS_DESC_DATA + i, cfg_bytes[i]) }
+            let desc = t_make_com(mut st, [0u64, GFN_ADDREF, GFN_RELEASE, 0u64, 0u64, 0u64, GFN_DESC_LEN, GFN_DESC_TYPE, GFN_DESC_READ])
+            let cs = t_fac(mut st, "windows_devices_usb.dll", "Windows.Devices.Usb.UsbConfigurationDescriptor", IID_IUSB_CONFIG_STATICS)
+            let ok_b = state_heap_alloc(mut st, 1u64, true)
+            assert t_call(mut st, cs, 6u64, desc, out, ok_b) == S_OK
+            assert rd_u8(ok_b) == 1u8
+            let cfg = rd_u64(out)
+            assert t_call(mut st, cfg, 6u64, b_out, 0u64, 0u64) == S_OK
+            assert rd_u8(b_out) == 2u8
+            assert t_call(mut st, cfg, 7u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 100u32
+            let _ = t_call_u32(mut st, cfg, 2u64)
+            let _ = t_call_u32(mut st, cs, 2u64)
+            assert t_dll_can_unload(mut st, "windows_devices_usb.dll") == S_OK
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. MediaDevice, SMTC, Perception, SystemIdentification, SmbiosInformation
+// ---------------------------------------------------------------------------
+
+test "winrt2 media smtc perception systemid and smbios" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
+        defer { st.destroy() }
+        let sc = t_init_scratch(mut st)
+        provide { MockWinrt2Host(sc) } {
+            let out = state_heap_alloc(mut st, 16u64, true)
+            // MediaDevice default endpoint formatting
+            let md = t_fac(mut st, "windows_media_devices.dll", "Windows.Media.Devices.MediaDevice", IID_IMEDIA_DEVICE_STATICS)
+            assert t_call(mut st, md, 10u64, 0u64, out, 0u64) == S_OK
+            assert hstring_to_str(rd_u64(out)).is_empty()
+            wr_u32(sc + TS_AUDIO_ON, 1u32)
+            assert t_call(mut st, md, 10u64, 0u64, out, 0u64) == S_OK
+            assert hstring_to_str(rd_u64(out)) == "\\\\?\\SWD#MMDEVAPI#{0.0.0.00000000}.{ren-id}#{E6327CAD-DCEC-4949-AE8A-991E976A79D2}"
+            let _ = t_call_u32(mut st, md, 2u64)
+            assert t_dll_can_unload(mut st, "windows_media_devices.dll") == S_OK
+
+            // SMTC put_PlaybackRate via XMM1 + NaN rejection + AudioStateMonitor out-ptr zeroing
+            wr_u64(out, 0xDEAD_BEEFu64)
+            assert dispatch_by_name_with_host(mut st, "windows_media_mediacontrol.dll", "CreateCaptureAudioStateMonitor", Win64Args.from_host_call(out, 0u64, 0u64, 0u64, 0u64)) == .Some(ret_i32(E_NOTIMPL))
+            assert rd_u64(out) == 0u64
+            let smtc_s = t_fac(mut st, "windows_media_mediacontrol.dll", "Windows.Media.SystemMediaTransportControls", IID_ISMTC_STATICS)
+            assert t_call(mut st, smtc_s, 6u64, out, 0u64, 0u64) == S_OK
+            let smtc = rd_u64(out)
+            let gva = state_heap_alloc(mut st, 16u64, false)
+            wr_guid(gva, IID_ISMTC2)
+            assert t_call(mut st, smtc, 0u64, gva, out, 0u64) == S_OK
+            let smtc2 = rd_u64(out)
+            let rate_bits = std.f64.to_bits(1.5)
+            assert t_call_args(mut st, smtc2, 11u64, Win64Args.from_host_call_xmm(smtc2, 0u64, 0u64, 0u64, 0u64, 0u64, rate_bits, 0u64, 0u64)) == S_OK
+            assert t_call(mut st, smtc2, 10u64, out, 0u64, 0u64) == S_OK
+            assert rd_u64(out) == rate_bits
+            let nan_bits = 0x7FF8_0000_0000_0000u64
+            assert t_call_args(mut st, smtc2, 11u64, Win64Args.from_host_call_xmm(smtc2, 0u64, 0u64, 0u64, 0u64, 0u64, nan_bits, 0u64, 0u64)) == E_INVALIDARG
+            let _ = t_call_u32(mut st, smtc2, 2u64)
+            let _ = t_call_u32(mut st, smtc, 2u64)
+            let _ = t_call_u32(mut st, smtc_s, 2u64)
+            assert t_dll_can_unload(mut st, "windows_media_mediacontrol.dll") == S_OK
+
+            // Perception: pinned singleton, DeniedBySystem = 3, GetIids null -> E_INVALIDARG
+            let pf1 = t_fac(mut st, "windows_perception_stub.dll", "Windows.Perception.Spatial.SpatialAnchorExporter", IID_ISPATIAL_ANCHOR_EXPORTER_STATICS)
+            let pf2 = t_fac(mut st, "windows_perception_stub.dll", "Windows.Perception.Spatial.SpatialAnchorExporter", IID_ISPATIAL_ANCHOR_EXPORTER_STATICS)
+            assert pf1 == pf2
+            assert t_call(mut st, pf1, 3u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            assert t_call(mut st, pf1, 7u64, out, 0u64, 0u64) == S_OK
+            let aop = rd_u64(out)
+            let u_out = state_heap_alloc(mut st, 4u64, true)
+            assert t_call(mut st, aop, 8u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 3u32
+            let _ = t_call_u32(mut st, aop, 2u64)
+            let _ = t_call_u32(mut st, pf1, 2u64)
+            let _ = t_call_u32(mut st, pf2, 2u64)
+
+            // SystemIdentification exact FNV-1a bytes
+            let sis = t_fac(mut st, "windows_system_profile_systemid.dll", "Windows.System.Profile.SystemIdentification", IID_ISYSTEM_ID_STATICS)
+            assert t_call(mut st, sis, 6u64, out, 0u64, 0u64) == S_OK
+            let info_pub = rd_u64(out)
+            assert t_call(mut st, info_pub, 7u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_i32(u_out) == 3i32
+            assert t_call(mut st, info_pub, 6u64, out, 0u64, 0u64) == S_OK
+            let bpub = rd_u64(out)
+            wr_guid(gva, IID_IBUFFER_BYTE_ACCESS)
+            assert t_call(mut st, bpub, 0u64, gva, out, 0u64) == S_OK
+            let bacc = rd_u64(out)
+            assert t_call(mut st, bacc, 3u64, out, 0u64, 0u64) == S_OK
+            let pdata = rd_u64(out)
+            assert rd_u64(pdata) == 0x1B31_FE8B_074A_0C74u64
+            assert rd_u64(pdata + 8u64) == 0xCB30_631D_A6B3_543Du64
+            let _ = t_call_u32(mut st, bacc, 2u64)
+            let _ = t_call_u32(mut st, bpub, 2u64)
+            let _ = t_call_u32(mut st, info_pub, 2u64)
+            assert t_call(mut st, sis, 7u64, 0u64, out, 0u64) == S_OK
+            let info_usr = rd_u64(out)
+            assert t_call(mut st, info_usr, 6u64, out, 0u64, 0u64) == S_OK
+            let busr = rd_u64(out)
+            assert t_call(mut st, busr, 0u64, gva, out, 0u64) == S_OK
+            let uacc = rd_u64(out)
+            assert t_call(mut st, uacc, 3u64, out, 0u64, 0u64) == S_OK
+            let udata = rd_u64(out)
+            assert rd_u64(udata) == 0xC8B4_C47E_8198_73DFu64
+            assert rd_u64(udata + 8u64) == 0xF159_FC0A_0586_CBAAu64
+            let _ = t_call_u32(mut st, uacc, 2u64)
+            let _ = t_call_u32(mut st, busr, 2u64)
+            let _ = t_call_u32(mut st, info_usr, 2u64)
+            let _ = t_call_u32(mut st, sis, 2u64)
+
+            // SmbiosInformation
+            let sm = t_fac(mut st, "windows_system_profile_systemmanufacturers.dll", "Windows.System.Profile.SystemManufacturers.SmbiosInformation", IID_ISMBIOS_INFO_STATICS)
+            assert t_call(mut st, sm, 6u64, out, 0u64, 0u64) == S_OK
+            assert hstring_to_str(rd_u64(out)) == "APPLESILICON0001"
+            let _ = t_call_u32(mut st, sm, 2u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Windows.Gaming.Input + 13-arg ForceFeedback (XMM + stack)
+// ---------------------------------------------------------------------------
+
+test "winrt2 gaming input gamepad raw controller and 13 arg ffb" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
+        defer { st.destroy() }
+        let sc = t_init_scratch(mut st)
+        provide { MockWinrt2Host(sc) } {
+            let out = state_heap_alloc(mut st, 16u64, true)
+            let gpf1 = t_fac(mut st, "windows_gaming_input.dll", "Windows.Gaming.Input.Gamepad", IID_IGAMEPAD_STATICS)
+            let gpf2 = t_fac(mut st, "windows_gaming_input.dll", "Windows.Gaming.Input.Gamepad", IID_IGAMEPAD_STATICS)
+            assert gpf1 == gpf2
+
+            // Connect slot 0 with A + DPAD_UP + DPAD_RIGHT (switch=2 UpRight), lt=255, lx=32767
+            wr_u32(sc + TS_GP0_ON, 1u32)
+            wr_u32(sc + TS_GP0_BTNS, 0x1009u32) // A | UP | RIGHT
+            wr_u32(sc + TS_GP0_TRIG, 0x00FFu32)
+            wr_u32(sc + TS_GP0_LXY, 0x0000_7FFFu32)
+            wr_u32(sc + TS_GP0_WIRELESS, 1u32)
+            wr_u64(sc + TS_MONO_US, 123456u64)
+
+            assert t_call(mut st, gpf1, 10u64, out, 0u64, 0u64) == S_OK
+            let view = rd_u64(out)
+            let u_out = state_heap_alloc(mut st, 4u64, true)
+            assert t_call(mut st, view, 7u64, u_out, 0u64, 0u64) == S_OK
+            assert rd_u32(u_out) == 1u32
+            assert t_call(mut st, view, 6u64, 0u64, out, 0u64) == S_OK
+            let gp = rd_u64(out)
+
+            let reading = state_heap_alloc(mut st, 64u64, true)
+            assert t_call(mut st, gp, 8u64, reading, 0u64, 0u64) == S_OK
+            assert rd_u64(reading) == 123456u64
+            assert rd_u32(reading + 8u64) == (0x0004u32 | 0x0040u32 | 0x0200u32)
+            assert rd_u64(reading + 16u64) == std.f64.to_bits(1.0)
+            assert rd_u64(reading + 32u64) == std.f64.to_bits(1.0)
+
+            // Vibration clamping (2.0 -> 1.0 -> 65535, NaN -> 0.0 -> 0)
+            let vib = state_heap_alloc(mut st, 32u64, true)
+            wr_f64(vib, 2.0)
+            wr_u64(vib + 8u64, 0x7FF8_0000_0000_0000u64)
+            assert t_call(mut st, gp, 7u64, vib, 0u64, 0u64) == S_OK
+            assert rd_u32(sc + TS_VIB_LEFT) == 65535u32
+            assert rd_u32(sc + TS_VIB_RIGHT) == 0u32
+
+            // QI IRawGameController -> GetRuntimeClassName returns RawGameController + GetCurrentReading (8 args)
+            let gva = state_heap_alloc(mut st, 16u64, false)
+            wr_guid(gva, IID_IRAW_GAME_CONTROLLER)
+            assert t_call(mut st, gp, 0u64, gva, out, 0u64) == S_OK
+            let raw = rd_u64(out)
+            assert t_call(mut st, raw, 4u64, out, 0u64, 0u64) == S_OK
+            assert hstring_to_str(rd_u64(out)) == "Windows.Gaming.Input.RawGameController"
+            let btns = state_heap_alloc(mut st, 10u64, true)
+            let sw = state_heap_alloc(mut st, 4u64, true)
+            let axes = state_heap_alloc(mut st, 48u64, true)
+            let ts = state_heap_alloc(mut st, 8u64, true)
+            let stk = state_heap_alloc(mut st, 0x80u64, true)
+            wr_u64(stk + 0x20u64, sw)
+            wr_u64(stk + 0x28u64, 6u64)
+            wr_u64(stk + 0x30u64, axes)
+            wr_u64(stk + 0x38u64, ts)
+            assert t_call_args(mut st, raw, 13u64, Win64Args.from_host_call(raw, 10u64, btns, 1u64, stk)) == S_OK
+            assert rd_u8(btns) == 1u8
+            assert rd_i32(sw) == 2i32
+            assert rd_u64(axes + 8u64) == std.f64.to_bits(1.0) // lx mapped (1+1)*0.5
+            assert rd_u64(ts) == 123456u64
+
+            // notify_gamepad_added fires handler
+            let ev_cb = t_make_com(mut st, [0u64, GFN_ADDREF, GFN_RELEASE, GFN_WGI_CB])
+            let tok_va = state_heap_alloc(mut st, 8u64, true)
+            assert t_call(mut st, gpf1, 6u64, ev_cb, tok_va, 0u64) == S_OK
+            notify_gamepad_added(mut st, 0u32)
+            assert rd_u64(sc + TS_WGI_CNT) == 1u64
+            assert t_call(mut st, gpf1, 7u64, rd_u64(tok_va), 0u64, 0u64) == S_OK
+
+            // PeriodicForceEffect: ActivateInstance -> E_NOTIMPL, CreateInstance(1=Sine) -> S_OK, 13-arg SetParametersWithEnvelope
+            let pff_act = t_fac(mut st, "windows_gaming_input.dll", "Windows.Gaming.Input.ForceFeedback.PeriodicForceEffect", IID_IACTIVATIONFACTORY)
+            assert t_call(mut st, pff_act, 6u64, out, 0u64, 0u64) == E_NOTIMPL
+            let pff = t_fac(mut st, "windows_gaming_input.dll", "Windows.Gaming.Input.ForceFeedback.PeriodicForceEffect", IID_IFFB_PERIODIC_FACTORY)
+            assert t_call(mut st, pff, 6u64, 9u64, out, 0u64) == E_INVALIDARG
+            assert t_call(mut st, pff, 6u64, 1u64, out, 0u64) == S_OK
+            let eff = rd_u64(out)
+            wr_guid(gva, IID_IFFB_PERIODIC)
+            assert t_call(mut st, eff, 0u64, gva, out, 0u64) == S_OK
+            let per = rd_u64(out)
+            let vec3 = state_heap_alloc(mut st, 12u64, false)
+            wr_u32(vec3, 0x3F80_0000u32) // 1.0f
+            wr_u32(vec3 + 4u64, 0u32)
+            wr_u32(vec3 + 8u64, 0u32)
+            let f1 = 0x3F80_0000u64
+            wr_u64(stk + 0x20u64, f1) // bias (4)
+            wr_u64(stk + 0x28u64, f1) // atk_g (5)
+            wr_u64(stk + 0x30u64, f1) // sus_g (6)
+            wr_u64(stk + 0x38u64, f1) // rel_g (7)
+            wr_u64(stk + 0x40u64, 10u64) // start_d (8)
+            wr_u64(stk + 0x48u64, 20u64) // atk_d (9)
+            wr_u64(stk + 0x50u64, 30u64) // sus_d (10)
+            wr_u64(stk + 0x58u64, 40u64) // rel_d (11)
+            wr_u64(stk + 0x60u64, 3u64)  // repeat (12)
+            assert t_call_args(mut st, per, 8u64, Win64Args.from_host_call_xmm(per, vec3, 0u64, 0u64, stk, 0u64, 0u64, f1, f1)) == S_OK
+            // Reject negative start_delay
+            wr_u64(stk + 0x40u64, (-1i64).cast_unsigned())
+            assert t_call_args(mut st, per, 8u64, Win64Args.from_host_call_xmm(per, vec3, 0u64, 0u64, stk, 0u64, 0u64, f1, f1)) == E_INVALIDARG
+            // Reject NaN freq in XMM2
+            wr_u64(stk + 0x40u64, 0u64)
+            assert t_call_args(mut st, per, 8u64, Win64Args.from_host_call_xmm(per, vec3, 0u64, 0u64, stk, 0u64, 0u64, 0x7FC0_0000u64, f1)) == E_INVALIDARG
+
+            // Clean up
+            let _ = t_call_u32(mut st, per, 2u64)
+            let _ = t_call_u32(mut st, eff, 2u64)
+            let _ = t_call_u32(mut st, pff, 2u64)
+            let _ = t_call_u32(mut st, pff_act, 2u64)
+            let _ = t_call_u32(mut st, raw, 2u64)
+            let _ = t_call_u32(mut st, gp, 2u64)
+            let _ = t_call_u32(mut st, view, 2u64)
+            let _ = t_call_u32(mut st, gpf1, 2u64)
+            let _ = t_call_u32(mut st, gpf2, 2u64)
+        }
+    }
+}

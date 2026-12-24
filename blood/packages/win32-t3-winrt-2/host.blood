@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{coremessaging,twinapi_appcore,
+// windows_gaming_input,windows_media_devices,windows_system_profile_systemid}.rs
+// (Wine 11.23 / 12.0-rc2 WinRT DLLs; Copyright the Wine project authors).
+
+/// Fail-closed host hook service `Winrt2Host` decoupling `win32_t3_winrt_2`
+/// from `combase` HSTRINGs, `ole32` `CoTaskMemAlloc`, `windows.storage`
+/// `IBuffer`, `mmdevapi` audio endpoints, `xinput1_4` / gamepad state,
+/// `SetRestrictedErrorInfo`, guest COM callback invocation, and optional
+/// dedicated `DispatcherQueue` worker / IOCP wakeup hooks.
+///
+/// The default `Winrt2Host.Unavailable` layer fails closed on every
+/// cross-package operation without faking success.
+namespace win32_t3_winrt_2
+
+/// Error carrying a raw Win32 `HRESULT` (negative on failure).
+@derive(Copy, Eq, Show)
+pub enum HrError {
+    Hr(i32)
+}
+
+/// Snapshot of a single `XINPUT_GAMEPAD` controller slot (`0..4`).
+@derive(Copy, Default, Eq, Show)
+pub struct XInputGamepad {
+    pub packet_number: u32 = 0u32
+    pub buttons: u16 = 0u16
+    pub left_trigger: u8 = 0u8
+    pub right_trigger: u8 = 0u8
+    pub thumb_lx: i16 = 0i16
+    pub thumb_ly: i16 = 0i16
+    pub thumb_rx: i16 = 0i16
+    pub thumb_ry: i16 = 0i16
+}
+
+/// Host hook service for `win32_t3_winrt_2`.
+pub service Winrt2Host default Winrt2Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory probing, allocators, and guest COM/delegate invocation
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_valid_com_method(addr: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> u64
+    fn co_task_mem_free(ptr: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // HSTRING, IBuffer, and restricted error info
+    // -----------------------------------------------------------------------
+    fn create_hstring(text: str) -> u64 fails { HrError }
+    fn duplicate_hstring(hs: u64) -> u64 fails { HrError }
+    fn delete_hstring(hs: u64) -> bool
+    fn hstring_to_str(hs: u64) -> Option<str>
+    /// Optional external `Windows.Storage.Streams.Buffer` factory (0 = fallback to local `IBuffer`).
+    fn create_buffer(capacity: u32, initial: [u8]) -> u64
+    /// `combase!SetRestrictedErrorInfo(info_va)`.
+    fn set_restricted_error_info(info_va: u64) -> i32
+
+    // -----------------------------------------------------------------------
+    // Threading, timing, and CoreMessaging IOCP / dedicated worker hooks
+    // -----------------------------------------------------------------------
+    /// Optional override for current Win32 thread ID (`0` = read TEB / `thr_self_id`).
+    fn current_thread_id() -> u32
+    /// Optional monotonic microsecond clock (`.None` = use `cntvct` / `cntfrq`).
+    fn monotonic_us() -> Option<u64>
+    /// Optional dedicated worker thread spawn for `DQTYPE_THREAD_DEDICATED`.
+    /// Returns the worker's Win32 thread ID (`0` = unavailable; queue drains on shutdown or host call).
+    fn spawn_dispatcher_worker(queue_id: u32) -> u32
+    fn wake_dispatcher_worker(queue_id: u32)
+    fn join_dispatcher_worker(queue_id: u32)
+    /// Optional `user32` / IOCP dispatcher wake notifications for current-thread queues.
+    fn wake_dispatcher_port(wake_id: u64) -> bool
+    fn remove_dispatcher_wake(wake_id: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // Audio endpoints (`windows_media_devices`) & gamepad (`windows_gaming_input`)
+    // -----------------------------------------------------------------------
+    /// Default MMDEVAPI endpoint ID (`{0.0.0.00000000}.{...}`), or `.None` if none present.
+    fn default_audio_endpoint_id(capture: bool) -> Option<str>
+    fn gamepad_start()
+    fn gamepad_slot_state(slot: u32) -> Option<XInputGamepad>
+    /// Returns Win32 error code (`0` = success, `1167` = `ERROR_DEVICE_NOT_CONNECTED`).
+    fn gamepad_set_vibration(slot: u32, left: u16, right: u16) -> u32
+    /// Returns `XINPUT_CAPABILITIES.Flags` (`0x0002` = `XINPUT_CAPS_WIRELESS`), or `.None`.
+    fn gamepad_get_caps_flags(slot: u32) -> Option<u16>
+}
+
+/// Fail-closed default `Winrt2Host` layer when no external host is wired.
+pub layer Winrt2Host.Unavailable: Winrt2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_valid_com_method(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+
+    fn create_hstring(_text: str) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn duplicate_hstring(_hs: u64) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn delete_hstring(_hs: u64) -> bool { false }
+    fn hstring_to_str(_hs: u64) -> Option<str> { .None }
+    fn create_buffer(_capacity: u32, _initial: [u8]) -> u64 { 0u64 }
+    fn set_restricted_error_info(_info_va: u64) -> i32 { E_NOTIMPL }
+
+    fn current_thread_id() -> u32 { 0u32 }
+    fn monotonic_us() -> Option<u64> { .None }
+    fn spawn_dispatcher_worker(_queue_id: u32) -> u32 { 0u32 }
+    fn wake_dispatcher_worker(_queue_id: u32) {}
+    fn join_dispatcher_worker(_queue_id: u32) {}
+    fn wake_dispatcher_port(_wake_id: u64) -> bool { false }
+    fn remove_dispatcher_wake(_wake_id: u64) -> bool { false }
+
+    fn default_audio_endpoint_id(_capture: bool) -> Option<str> { .None }
+    fn gamepad_start() {}
+    fn gamepad_slot_state(_slot: u32) -> Option<XInputGamepad> { .None }
+    fn gamepad_set_vibration(_slot: u32, _left: u16, _right: u16) -> u32 { 1167u32 }
+    fn gamepad_get_caps_flags(_slot: u32) -> Option<u16> { .None }
+}

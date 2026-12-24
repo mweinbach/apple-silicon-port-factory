@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_devices_enumeration/rt.rs,
+// crates/win32-rt/src/misc/windows_storage.rs, and crates/win32-rt/src/com.rs
+// (Wine 11.23 / 12.0-rc2 WinRT runtime; Copyright the Wine project authors).
+
+/// Synthetic COM/WinRT vtable builder, dense object table, shared `IUnknown` /
+/// `IInspectable` dispatch (`0..6`), re-entrancy-safe COM invocation, and shared
+/// WinRT runtime primitives (`IAsyncOperation<T*>`, `IAsyncOperation<u32>`,
+/// `IAsyncAction`, `IAsyncInfo`, `IVectorView<T*>`, `IVector<HSTRING>`,
+/// `IVectorView<HSTRING>`, `IIterable`, `IIterator`, `IBuffer`, `IBufferByteAccess`,
+/// `IReference<u8>`, `IReference<u32>`).
+namespace win32_t3_winrt_2
+
+// ---------------------------------------------------------------------------
+// AsyncStatus constants
+// ---------------------------------------------------------------------------
+
+pub const ASYNC_STATUS_STARTED: u32 = 0u32
+pub const ASYNC_STATUS_COMPLETED: u32 = 1u32
+pub const ASYNC_STATUS_CANCELED: u32 = 2u32
+pub const ASYNC_STATUS_ERROR: u32 = 3u32
+pub const ASYNC_STATUS_CLOSED: u32 = 4u32
+
+// Total vtable slot count for each of the 118 interfaces (`IF_* = 0..118`).
+priv const IFACE_SLOT_COUNTS: [u16; 118] = [
+    9u16, 9u16, 9u16, 11u16, 10u16, 7u16, 10u16, 18u16, 10u16, 7u16, 10u16, 9u16, 4u16, 7u16, 7u16, 7u16, 7u16,
+    22u16, 16u16,
+    12u16, 8u16, 10u16,
+    13u16, 7u16, 8u16, 15u16, 7u16, 7u16,
+    12u16, 8u16, 8u16, 7u16, 18u16, 8u16, 9u16, 15u16, 8u16, 8u16, 7u16, 10u16, 8u16, 5u16,
+    14u16, 9u16, 20u16, 10u16, 18u16, 9u16, 23u16, 10u16, 8u16, 9u16, 8u16, 8u16, 9u16, 14u16,
+    15u16, 19u16, 27u16, 66u16, 12u16, 33u16, 23u16, 28u16, 34u16, 28u16,
+    12u16, 10u16,
+    11u16, 12u16, 14u16, 16u16, 7u16, 10u16, 8u16, 11u16, 8u16,
+    15u16,
+    36u16, 21u16, 18u16, 12u16, 11u16, 10u16, 7u16, 7u16,
+    8u16, 8u16, 7u16, 7u16, 13u16, 10u16, 7u16, 7u16,
+    8u16, 8u16,
+    7u16,
+    8u16, 9u16, 7u16, 15u16, 7u16, 15u16, 9u16, 11u16, 7u16, 9u16, 12u16, 11u16, 7u16, 9u16, 7u16,
+    11u16, 8u16, 8u16, 9u16, 8u16, 7u16,
+]
+
+priv fn iface_is_inspectable(iface_id: u16) -> bool {
+    iface_id != IF_BUFFER_ACCESS && iface_id != IF_DTM_INTEROP
+}
+
+pub fn internal_com_token(st: Win32T3Winrt2State, slot: u32) -> u64 {
+    st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
+}
+
+/// Lazily materialize all 118 distinct COM/WinRT vtables in `st.heap`.
+/// Shared slots `0..6` serve `IUnknown` (`0..3`) and `IInspectable` (`3..6`).
+pub fn ensure_com_vtables(mut st: Win32T3Winrt2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtables_ready { return true }
+    if st.destroyed { return false }
+    let slot_map: Vec<u32> = Vec.with_capacity(COM_METHOD_COUNT)
+    for m in 0u32..6u32 {
+        slot_map.push(m)
+    }
+    let vtbls: Vec<u64> = Vec.with_capacity(IFACE_COUNT)
+    for i in 0u64..IFACE_COUNT {
+        let iface_id = low_u16(i)
+        let count = IFACE_SLOT_COUNTS[i]
+        let base_m: u16 = if iface_is_inspectable(iface_id) { 6u16 } else { 3u16 }
+        let va = state_heap_alloc(mut st, count.to_u64() * 8u64, false)
+        if va == 0u64 { return false }
+        for m in 0u16..count {
+            if m < base_m {
+                wr_u64(va + m.to_u64() * 8u64, internal_com_token(st, m.to_u32()))
+            } else {
+                let tok_idx = low_u32(slot_map.len())
+                slot_map.push((iface_id.to_u32() << 16u32) | m.to_u32())
+                wr_u64(va + m.to_u64() * 8u64, internal_com_token(st, tok_idx))
+            }
+        }
+        vtbls.push(va)
+    }
+    st.com_slot_map = move slot_map
+    st.vtable_vas = move vtbls
+    st.vtables_ready = true
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Object allocation & lookup
+// ---------------------------------------------------------------------------
+
+pub fn alloc_com_obj(
+    mut st: Win32T3Winrt2State,
+    kind: u16,
+    ifaces: [u16],
+    iids: [Guid],
+    pinned: bool,
+    dll_owner: u8,
+    meta: u32,
+    aux: u64,
+    iids_null_e_invalidarg: bool,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_com_vtables(mut st) || ifaces.is_empty() { return .None }
+    let n = ifaces.len()
+    let base_va = state_heap_alloc(mut st, n * 8u64, false)
+    if base_va == 0u64 { return .None }
+    let obj_id = st.next_obj_id
+    st.next_obj_id = wrapping_add_u32(st.next_obj_id, 1u32)
+    if st.next_obj_id == 0u32 { st.next_obj_id = 1u32 }
+    for i in 0u64..n {
+        let if_id = ifaces[i]
+        let vtbl_va = st.vtable_vas[if_id.to_u64()]
+        wr_u64(base_va + i * 8u64, vtbl_va)
+        st.iface_map.insert(
+            base_va + i * 8u64,
+            IfaceEntry { obj_id, iface_id: if_id, sub_idx: low_u16(i) },
+        )
+    }
+    let iid_vec: Vec<Guid> = Vec.with_capacity(iids.len())
+    for i in 0u64..iids.len() {
+        iid_vec.push(iids[i])
+    }
+    st.obj_iids.insert(obj_id, move iid_vec)
+    st.objects.insert(
+        obj_id,
+        ComObj {
+            kind
+            iface_count: low_u16(n)
+            refs: 1u32
+            base_va
+            pinned
+            dll_owner
+            meta
+            aux
+            iids_null_e_invalidarg
+        },
+    )
+    if dll_owner != DLL_OWNER_NONE && dll_owner.to_u64() < 9u64 {
+        st.live_counts[dll_owner.to_u64()] = wrapping_add_u32(st.live_counts[dll_owner.to_u64()], 1u32)
+    }
+    .Some((obj_id, base_va))
+}
+
+pub fn lookup_iface(st: Win32T3Winrt2State, this_va: u64) -> Option<IfaceEntry> {
+    if this_va == 0u64 || st.destroyed { return .None }
+    st.iface_map.get_cloned(this_va)
+}
+
+pub fn get_obj(st: Win32T3Winrt2State, obj_id: u32) -> Option<ComObj> {
+    st.objects.get_cloned(obj_id)
+}
+
+pub fn dll_can_unload_for(st: Win32T3Winrt2State, owner: u8) -> u64 {
+    if st.live_counts[owner.to_u64()] == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn dll_get_class_object_not_avail(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    write_null_out(a.r8)
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+pub fn qi_new_obj(
+    mut st: Win32T3Winrt2State,
+    obj_va: u64,
+    riid: Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let hr = com_qi_with_guid(mut st, obj_va, riid, out_va)
+    let _ = com_release_va(mut st, obj_va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Re-entrancy-safe COM method invocation & validation
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_com_method_or_self(
+    st: Win32T3Winrt2State,
+    addr: u64,
+) -> bool needs { Winrt2Host } {
+    if addr <= 0xFFFFu64 { return false }
+    if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, addr).is_some() {
+        return true
+    }
+    Winrt2Host.is_valid_com_method(addr)
+}
+
+pub fn check_com_method(
+    st: Win32T3Winrt2State,
+    obj_va: u64,
+    slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(obj_va, 8u64, false) { return .Err(E_POINTER) }
+    let vtbl = rd_u64(obj_va)
+    let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return .Err(E_POINTER) }
+    if !accessible_bytes(vtbl, need, false) { return .Err(E_POINTER) }
+    let m = rd_u64(vtbl + slot * 8u64)
+    if m == 0u64 { return .Err(E_NOTIMPL) }
+    if !is_valid_com_method_or_self(st, m) { return .Err(E_POINTER) }
+    .Ok(m)
+}
+
+pub fn invoke_com_fn(
+    mut st: Win32T3Winrt2State,
+    fn_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if st.com_depth >= MAX_COM_DEPTH { return .None }
+    if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(slot) {
+        st.com_depth += 1u32
+        let res = dispatch_com_slot_with_host(
+            mut st,
+            slot,
+            Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64),
+        )
+        st.com_depth -= 1u32
+        return res
+    }
+    Winrt2Host.call_guest(fn_va, [rcx, rdx, r8, r9])
+}
+
+pub fn com_call_slot(
+    mut st: Win32T3Winrt2State,
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(obj_va, 8u64, false) { return E_POINTER }
+    let vtbl = rd_u64(obj_va)
+    let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return E_POINTER }
+    if !accessible_bytes(vtbl, need, false) { return E_POINTER }
+    let fn_va = rd_u64(vtbl + slot * 8u64)
+    if fn_va == 0u64 { return E_NOTIMPL }
+    match invoke_com_fn(mut st, fn_va, obj_va, a1, a2, a3) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+pub fn com_call_add_ref(
+    mut st: Win32T3Winrt2State,
+    obj_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if obj_va == 0u64 { return 0u32 }
+    if lookup_iface(st, obj_va) is .Some(ie) {
+        return com_add_ref_id(mut st, ie.obj_id)
+    }
+    if !accessible_bytes(obj_va, 8u64, false) { return 0u32 }
+    let vtbl = rd_u64(obj_va)
+    if !accessible_bytes(vtbl, 16u64, false) { return 0u32 }
+    let fn_va = rd_u64(vtbl + 8u64)
+    if fn_va == 0u64 { return 0u32 }
+    match invoke_com_fn(mut st, fn_va, obj_va, 0u64, 0u64, 0u64) {
+        .Some(v) => low_u32(v)
+        .None => 0u32
+    }
+}
+
+pub fn com_call_release(
+    mut st: Win32T3Winrt2State,
+    obj_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if obj_va == 0u64 { return 0u32 }
+    if lookup_iface(st, obj_va) is .Some(ie) {
+        return com_release_id(mut st, ie.obj_id)
+    }
+    if !accessible_bytes(obj_va, 8u64, false) { return 0u32 }
+    let vtbl = rd_u64(obj_va)
+    if !accessible_bytes(vtbl, 24u64, false) { return 0u32 }
+    let fn_va = rd_u64(vtbl + 16u64)
+    if fn_va == 0u64 { return 0u32 }
+    match invoke_com_fn(mut st, fn_va, obj_va, 0u64, 0u64, 0u64) {
+        .Some(v) => low_u32(v)
+        .None => 0u32
+    }
+}
+
+pub fn com_call_qi(
+    mut st: Win32T3Winrt2State,
+    obj_va: u64,
+    riid: Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if lookup_iface(st, obj_va) is .Some(_) {
+        return com_qi_with_guid(mut st, obj_va, riid, out_va)
+    }
+    let tmp = state_heap_alloc(mut st, 16u64, false)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(tmp, riid)
+    let hr = com_call_slot(mut st, obj_va, 0u64, tmp, out_va, 0u64)
+    state_heap_free(mut st, tmp)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Shared IUnknown & IInspectable (`0..6`)
+// ---------------------------------------------------------------------------
+
+pub fn com_add_ref_id(mut st: Win32T3Winrt2State, obj_id: u32) -> u32 {
+    let .Some(obj) = st.objects.remove(obj_id) else { return 0u32 }
+    let next = wrapping_add_u32(obj.refs, 1u32)
+    obj.refs = next
+    st.objects.insert(obj_id, obj)
+    next
+}
+
+pub fn com_qi_with_guid(
+    mut st: Win32T3Winrt2State,
+    this_va: u64,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(ppv_va, 8u64, true) { return E_POINTER }
+    wr_u64(ppv_va, 0u64)
+    let .Some(ie) = lookup_iface(st, this_va) else { return E_INVALIDARG }
+    let .Some(obj) = get_obj(st, ie.obj_id) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILEOBJECT {
+        let _ = com_add_ref_id(mut st, ie.obj_id)
+        wr_u64(ppv_va, obj.base_va)
+        return S_OK
+    }
+    let matched: Option<u64> = .None
+    if st.obj_iids.get_view(ie.obj_id) is .Some(list) {
+        for i in 0u64..list.len() {
+            if list[i] == iid {
+                matched = .Some(obj.base_va + i * 8u64)
+                break
+            }
+        }
+    }
+    if matched is .Some(ptr) {
+        let _ = com_add_ref_id(mut st, ie.obj_id)
+        wr_u64(ppv_va, ptr)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+pub fn com_qi(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if a.rcx == 0u64 {
+        if accessible_bytes(a.r8, 8u64, true) { wr_u64(a.r8, 0u64) }
+        return if !accessible_bytes(a.r8, 8u64, true) { ret_i32(E_POINTER) } else { ret_i32(E_INVALIDARG) }
+    }
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.r8, 0u64)
+    let .Some(iid) = read_checked_guid(a.rdx) else { return ret_i32(E_POINTER) }
+    ret_i32(com_qi_with_guid(mut st, a.rcx, iid, a.r8))
+}
+
+pub fn com_release_id(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(obj) = st.objects.remove(obj_id) else { return 0u32 }
+    if obj.pinned {
+        let next = if obj.refs > 1u32 { obj.refs - 1u32 } else { 1u32 }
+        obj.refs = next
+        st.objects.insert(obj_id, obj)
+        return next
+    }
+    if obj.refs > 1u32 {
+        let next = obj.refs - 1u32
+        obj.refs = next
+        st.objects.insert(obj_id, obj)
+        return next
+    }
+    for i in 0u64..obj.iface_count.to_u64() {
+        let _ = st.iface_map.remove(obj.base_va + i * 8u64)
+    }
+    let _ = st.obj_iids.remove(obj_id)
+    if obj.dll_owner != DLL_OWNER_NONE && obj.dll_owner.to_u64() < 9u64 {
+        let idx = obj.dll_owner.to_u64()
+        if st.live_counts[idx] > 0u32 { st.live_counts[idx] -= 1u32 }
+    }
+    destroy_com_obj_payload(mut st, obj_id, obj)
+    state_heap_free(mut st, obj.base_va)
+    0u32
+}
+
+pub fn com_release_va(
+    mut st: Win32T3Winrt2State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(ie) = lookup_iface(st, this_va) else { return 0u32 }
+    com_release_id(mut st, ie.obj_id)
+}
+
+priv fn destroy_com_obj_payload(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    obj: ComObj,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match obj.kind {
+        1u16 | 2u16 | 3u16 => {
+            if st.async_ops.remove(obj_id) is .Some(d) {
+                if d.handler != 0u64 { let _ = com_call_release(mut st, d.handler) }
+                if d.result_obj != 0u64 { let _ = com_call_release(mut st, d.result_obj) }
+            }
+        }
+        4u16 => {
+            if st.vec_views.remove(obj_id) is .Some(d) {
+                for i in 0u64..d.items.len() {
+                    if d.items[i] != 0u64 { let _ = com_call_release(mut st, d.items[i]) }
+                }
+            }
+        }
+        5u16 => {
+            if st.iter_objs.remove(obj_id) is .Some(d) {
+                if d.view_va != 0u64 { let _ = com_release_va(mut st, d.view_va) }
+            }
+        }
+        6u16 | 7u16 => { let _ = st.hstr_vecs.remove(obj_id) }
+        8u16 => { let _ = st.hstr_iters.remove(obj_id) }
+        9u16 => {
+            if st.buffers.remove(obj_id) is .Some(d) {
+                state_heap_free(mut st, d.data_va)
+            }
+        }
+        14u16 => {
+            if st.app_caps.remove(obj_id) is .Some(d) {
+                ev_release_all(mut st, d.handlers.view_of())
+                delete_hstring(mut st, d.display_msg_hs)
+                delete_hstring(mut st, d.name_hs)
+            }
+        }
+        16u16 => {
+            if st.dq_timers.remove(obj_id) is .Some(d) {
+                ev_release_all(mut st, d.handlers.view_of())
+            }
+        }
+        17u16 => {
+            if st.dq_cores.remove(obj.meta) is .Some(c) {
+                if c.worker_spawned { Winrt2Host.join_dispatcher_worker(obj.meta) }
+                if c.wake_id != 0u64 { let _ = Winrt2Host.remove_dispatcher_wake(c.wake_id) }
+                for i in 0u64..c.tasks.len() {
+                    let _ = com_call_release(mut st, c.tasks[i].callback)
+                }
+                ev_release_all(mut st, c.shutdown_starting.view_of())
+                ev_release_all(mut st, c.shutdown_completed.view_of())
+            }
+        }
+        18u16 => {
+            if st.dq_ctrls.remove(obj_id) is .Some(d) {
+                if d.queue_va != 0u64 {
+                    dq_core_shutdown(mut st, d.core_id, d.queue_va)
+                    if d.bind_current { dq_unbind_current_if_match(mut st, d.queue_va) }
+                    let _ = com_call_release(mut st, d.queue_va)
+                }
+            }
+        }
+        26u16 => {
+            if st.app_views.remove(obj_id) is .Some(d) {
+                ev_release_all(mut st, d.events.view_of())
+            }
+        }
+        29u16 => {
+            if st.unhandled_errs.remove(obj_id) is .Some(d) {
+                if d.info_va != 0u64 { let _ = com_call_release(mut st, d.info_va) }
+            }
+        }
+        30u16 | 63u16 => {
+            if obj.aux != 0u64 { let _ = com_call_release(mut st, obj.aux) }
+        }
+        31u16 | 61u16 => {
+            if st.simple_events.remove(obj_id) is .Some(evs) {
+                ev_release_all(mut st, evs.view_of())
+            }
+        }
+        33u16 | 35u16 | 37u16 => {
+            if st.bt_devs.remove(obj_id) is .Some(d) {
+                ev_release_all(mut st, d.name_events.view_of())
+                ev_release_all(mut st, d.aux_events.view_of())
+                ev_release_all(mut st, d.conn_events.view_of())
+            }
+        }
+        36u16 => { let _ = st.bt_facs.remove(obj_id) }
+        39u16 => {
+            if st.bt_watchers.remove(obj_id) is .Some(d) {
+                if d.signal_filter != 0u64 { let _ = com_call_release(mut st, d.signal_filter) }
+                if d.adv_filter != 0u64 { let _ = com_call_release(mut st, d.adv_filter) }
+                ev_release_all(mut st, d.received_events.view_of())
+                ev_release_all(mut st, d.stopped_events.view_of())
+            }
+        }
+        43u16 => { let _ = st.bt_guids.remove(obj_id) }
+        44u16 => {
+            if st.radios.remove(obj_id) is .Some(d) {
+                ev_release_all(mut st, d.events.view_of())
+            }
+        }
+        47u16 => { let _ = st.usb_classes.remove(obj_id) }
+        49u16 => {
+            if st.usb_packets.remove(obj_id) is .Some(d) {
+                if d.control_va != 0u64 { let _ = com_call_release(mut st, d.control_va) }
+            }
+        }
+        50u16 | 51u16 => { let _ = st.usb_descs.remove(obj_id) }
+        52u16 => {
+            if st.md_facs.remove(obj_id) is .Some(d) {
+                ev_release_all(mut st, d.capture_events.view_of())
+                ev_release_all(mut st, d.render_events.view_of())
+            }
+        }
+        53u16 => {
+            if st.smtcs.remove(obj_id) is .Some(d) {
+                if d.updater_va != 0u64 { let _ = com_call_release(mut st, d.updater_va) }
+                ev_release_all(mut st, d.btn_events.view_of())
+                ev_release_all(mut st, d.prop_events.view_of())
+                ev_release_all(mut st, d.pos_events.view_of())
+                ev_release_all(mut st, d.rate_events.view_of())
+                ev_release_all(mut st, d.shuf_events.view_of())
+                ev_release_all(mut st, d.rep_events.view_of())
+            }
+        }
+        54u16 => {
+            if st.smtc_updaters.remove(obj_id) is .Some(d) {
+                if d.thumbnail_va != 0u64 { let _ = com_call_release(mut st, d.thumbnail_va) }
+                if d.music_va != 0u64 { let _ = com_call_release(mut st, d.music_va) }
+                if d.video_va != 0u64 { let _ = com_call_release(mut st, d.video_va) }
+                if d.image_va != 0u64 { let _ = com_call_release(mut st, d.image_va) }
+            }
+        }
+        55u16 => {
+            if st.music_props.remove(obj_id) is .Some(d) {
+                if d.genres_va != 0u64 { let _ = com_call_release(mut st, d.genres_va) }
+            }
+        }
+        56u16 => { let _ = st.title_sub_props.remove(obj_id) }
+        66u16 => { let _ = st.headsets.remove(obj_id) }
+        67u16 => {
+            if st.gamepads.remove(obj_id) is .Some(d) {
+                ev_release_all(mut st, d.hs_conn.view_of())
+                ev_release_all(mut st, d.hs_disc.view_of())
+                ev_release_all(mut st, d.user_changed.view_of())
+            }
+        }
+        72u16 => { let _ = st.ffb_effects.remove(obj_id) }
+        _ => {}
+    }
+}
+
+pub fn com_get_iids(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(ie) = lookup_iface(st, a.rcx) else { return ret_i32(E_INVALIDARG) }
+    let .Some(obj) = get_obj(st, ie.obj_id) else { return ret_i32(E_INVALIDARG) }
+    let null_hr = if obj.iids_null_e_invalidarg { E_INVALIDARG } else { E_POINTER }
+    let list: Vec<Guid> = []
+    if st.obj_iids.get_view(ie.obj_id) is .Some(src) {
+        for i in 0u64..src.len() {
+            list.push(src[i])
+        }
+    }
+    write_iids_out(mut st, a.rdx, a.r8, list.view_of(), null_hr)
+}
+
+pub fn com_get_rcn(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(ie) = lookup_iface(st, a.rcx) else { return ret_i32(E_INVALIDARG) }
+    let .Some(obj) = get_obj(st, ie.obj_id) else { return ret_i32(E_INVALIDARG) }
+    if obj.kind == OBJ_VEC_VIEW_OBJ {
+        let mut_notimpl = false
+        let cname: str = ""
+        if st.vec_views.get_view(ie.obj_id) is .Some(d) {
+            mut_notimpl = d.rcn_notimpl
+            cname = d.class_name.clone()
+        }
+        if mut_notimpl {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, 0u64)
+            return ret_i32(E_NOTIMPL)
+        }
+        return write_hstring_out(mut st, a.rdx, cname)
+    }
+    if obj.kind == OBJ_ITER_OBJ {
+        let is_notimpl = false
+        if st.iter_objs.get_view(ie.obj_id) is .Some(d) { is_notimpl = d.rcn_notimpl }
+        if is_notimpl {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, 0u64)
+            return ret_i32(E_NOTIMPL)
+        }
+        return write_hstring_out(mut st, a.rdx, "Windows.Foundation.Collections.IIterator")
+    }
+    if obj.kind == OBJ_ASYNC_OBJ || obj.kind == OBJ_ASYNC_U32 || obj.kind == OBJ_ASYNC_ACTION {
+        let cname: str = ""
+        if st.async_ops.get_view(ie.obj_id) is .Some(d) { cname = d.class_name.clone() }
+        return write_hstring_out(mut st, a.rdx, cname)
+    }
+    if obj.kind == OBJ_BT_GENERIC_FAC {
+        let cname: str = ""
+        if st.bt_facs.get_view(ie.obj_id) is .Some(d) { cname = d.class_name.clone() }
+        return write_hstring_out(mut st, a.rdx, cname)
+    }
+    if obj.kind == OBJ_TITLE_SUB_PROPS {
+        let cname: str = ""
+        if st.title_sub_props.get_view(ie.obj_id) is .Some(d) { cname = d.class_name.clone() }
+        return write_hstring_out(mut st, a.rdx, cname)
+    }
+    if obj.kind == OBJ_GAMEPAD && (ie.iface_id == IF_RAW_CONTROLLER || ie.iface_id == IF_RAW_CONTROLLER2) {
+        return write_hstring_out(mut st, a.rdx, "Windows.Gaming.Input.RawGameController")
+    }
+    let name = runtime_class_name_for_kind(obj.kind, obj.meta)
+    write_hstring_out(mut st, a.rdx, name)
+}
+
+priv fn runtime_class_name_for_kind(kind: u16, meta: u32) -> str {
+    if kind <= 40u16 {
+        match kind {
+            6u16 => "Windows.Foundation.Collections.IVector`1<String>"
+            7u16 => "Windows.Foundation.Collections.IVectorView`1<String>"
+            8u16 => "Windows.Foundation.Collections.IIterator`1<String>"
+            9u16 => "Windows.Storage.Streams.Buffer"
+            10u16 => "Windows.Foundation.IReference`1<Byte>"
+            11u16 => "Windows.Foundation.IReference`1<UInt32>"
+            12u16 | 13u16 => "Windows.Management.Deployment.PackageManager"
+            14u16 | 15u16 => "Windows.Security.Authorization.AppCapabilityAccess.AppCapability"
+            16u16 => "Windows.System.DispatcherQueueTimer"
+            17u16 | 20u16 => "Windows.System.DispatcherQueue"
+            18u16 | 19u16 => "Windows.System.DispatcherQueueController"
+            21u16 | 22u16 => "Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation"
+            23u16 => "Windows.System.Profile.AnalyticsVersionInfo"
+            24u16 => "Windows.System.Profile.AnalyticsInfo"
+            25u16 => "Windows.System.UserProfile.AdvertisingManager"
+            26u16 | 27u16 => "Windows.UI.ViewManagement.ApplicationView"
+            28u16 => "Windows.ApplicationModel.Core.CoreApplication"
+            29u16 => "Windows.ApplicationModel.Core.UnhandledError"
+            30u16 => "Windows.ApplicationModel.Core.UnhandledErrorDetectedEventArgs"
+            31u16 | 32u16 => "Windows.ApplicationModel.DataTransfer.DataTransferManager"
+            33u16 | 34u16 => "Windows.Devices.Bluetooth.BluetoothAdapter"
+            35u16 => "Windows.Devices.Bluetooth.BluetoothDevice"
+            37u16 | 38u16 => "Windows.Devices.Bluetooth.BluetoothLEDevice"
+            39u16 | 40u16 => "Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher"
+            _ => ""
+        }
+    } else {
+        match kind {
+            41u16 => "Windows.Devices.Bluetooth.BluetoothClassOfDevice"
+            42u16 => "Windows.Devices.Bluetooth.BluetoothLEAppearance"
+            43u16 => "Windows.Devices.Bluetooth.Rfcomm.RfcommServiceId"
+            44u16 | 45u16 => "Windows.Devices.Radios.Radio"
+            46u16 => usb_factory_class_name(meta)
+            47u16 => "Windows.Devices.Usb.UsbDeviceClass"
+            48u16 => "Windows.Devices.Usb.UsbControlRequestType"
+            49u16 => "Windows.Devices.Usb.UsbSetupPacket"
+            50u16 => "Windows.Devices.Usb.UsbConfigurationDescriptor"
+            51u16 => "Windows.Devices.Usb.UsbInterfaceDescriptor"
+            52u16 => "Windows.Media.Devices.MediaDevice"
+            53u16 | 57u16 => "Windows.Media.SystemMediaTransportControls"
+            54u16 => "Windows.Media.SystemMediaTransportControlsDisplayUpdater"
+            55u16 => "Windows.Media.MusicDisplayProperties"
+            58u16 | 59u16 => "Windows.Perception.Spatial.SpatialAnchorExporter"
+            60u16 => "Windows.Perception.Spatial.Surfaces.SpatialSurfaceObserver"
+            61u16 | 62u16 => "Windows.Graphics.Holographic.HolographicSpace"
+            63u16 => "Windows.System.Profile.SystemIdentificationInfo"
+            64u16 => "Windows.System.Profile.SystemIdentification"
+            65u16 => "Windows.System.Profile.SystemManufacturers.SmbiosInformation"
+            66u16 => "Windows.Gaming.Input.Headset"
+            67u16 | 68u16 => "Windows.Gaming.Input.Gamepad"
+            69u16 => "Windows.Gaming.Input.RawGameController"
+            70u16 => "Windows.Gaming.Input.RacingWheel"
+            71u16 => "Windows.Gaming.Input.Custom.GameControllerFactoryManager"
+            72u16 | 73u16 => ffb_class_name(meta)
+            _ => ""
+        }
+    }
+}
+
+pub fn com_get_trust(st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let _ = lookup_iface(st, a.rcx)
+    write_trust_level(a.rdx)
+}
+

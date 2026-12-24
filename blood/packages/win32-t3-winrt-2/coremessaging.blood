@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/coremessaging.rs
+// (Wine 11.23 dlls/coremessaging/; Copyright the Wine project authors).
+
+/// `coremessaging.dll`: `Windows.System.DispatcherQueue` runtime
+/// (`DispatcherQueueController`, `DispatcherQueue`, `DispatcherQueue2`,
+/// `DispatcherQueueTimer`, `IAsyncAction` + `IAsyncInfo`, and host completion
+/// / drain hooks). Per-thread bindings live in `Win32T3Winrt2State.thread_queues`
+/// keyed by `effective_tid()` (zero new TLS slots).
+namespace win32_t3_winrt_2
+
+pub const DQTYPE_THREAD_DEDICATED: i32 = 1i32
+pub const DQTYPE_THREAD_CURRENT: i32 = 2i32
+
+pub const DQTAT_COM_NONE: i32 = 0i32
+pub const DQTAT_COM_ASTA: i32 = 1i32
+pub const DQTAT_COM_STA: i32 = 2i32
+
+/// `dispatcher_completion` actions for `user32` / IOCP message-loop integration.
+pub const DQ_COMP_ATTACH: u32 = 0u32
+pub const DQ_COMP_CANCEL: u32 = 1u32
+pub const DQ_COMP_REARM: u32 = 2u32
+pub const DQ_COMP_REMOVE: u32 = 3u32
+pub const DQ_COMP_DRAIN: u32 = 4u32
+
+priv fn create_queue_core(
+    mut st: Win32T3Winrt2State,
+    dedicated: bool,
+    owner_tid: u32,
+) -> u32 needs { Winrt2Host } {
+    let cid = st.next_core_id
+    st.next_core_id = wrapping_add_u32(st.next_core_id, 1u32)
+    if st.next_core_id == 0u32 { st.next_core_id = 1u32 }
+    let wake_id = st.next_wake_id
+    st.next_wake_id = wrapping_add_u64(st.next_wake_id, 1u64)
+    st.dq_cores.insert(cid, QueueCoreData {
+        owner_tid
+        dedicated
+        worker_spawned: false
+        wake_enabled: true
+        shutting_down: false
+        wake_id
+        tasks: []
+        shutdown_starting: []
+        shutdown_completed: []
+    })
+    if dedicated {
+        let wtid = Winrt2Host.spawn_dispatcher_worker(cid)
+        if wtid != 0u32 {
+            if st.dq_cores.remove(cid) is .Some(c) {
+                c.owner_tid = wtid
+                c.worker_spawned = true
+                st.dq_cores.insert(cid, move c)
+            }
+        }
+    }
+    cid
+}
+
+priv fn create_queue_obj(
+    mut st: Win32T3Winrt2State,
+    core_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, va)) = alloc_com_obj(
+        mut st,
+        OBJ_DQ,
+        [IF_DQ, IF_DQ2],
+        [IID_IDISPATCHER_QUEUE, IID_IDISPATCHER_QUEUE2],
+        false,
+        DLL_OWNER_CM,
+        core_id,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    va
+}
+
+priv fn create_timer_obj(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_DQ_TIMER,
+        [IF_DQ_TIMER],
+        [IID_IDISPATCHER_QUEUE_TIMER],
+        false,
+        DLL_OWNER_CM,
+        0u32,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.dq_timers.insert(id, DqTimerData {
+        interval_100ns: 0i64
+        is_running: false
+        is_repeating: true
+        handlers: []
+    })
+    va
+}
+
+priv fn bind_current_thread_queue(
+    mut st: Win32T3Winrt2State,
+    queue_va: u64,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let tid = effective_tid()
+    let _ = com_call_add_ref(mut st, queue_va)
+    let old = st.thread_queues.remove(tid)
+    st.thread_queues.insert(tid, queue_va)
+    if old is .Some(prev) && prev != 0u64 {
+        let _ = com_call_release(mut st, prev)
+    }
+}
+
+pub fn dq_unbind_current_if_match(
+    mut st: Win32T3Winrt2State,
+    queue_va: u64,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let tid = effective_tid()
+    if st.thread_queues.get_cloned(tid) == .Some(queue_va) {
+        let _ = st.thread_queues.remove(tid)
+        let _ = com_call_release(mut st, queue_va)
+    }
+}
+
+priv fn dq_core_enqueue(
+    mut st: Win32T3Winrt2State,
+    core_id: u32,
+    priority: i32,
+    callback: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(c) = st.dq_cores.remove(core_id) else { return false }
+    if c.shutting_down {
+        st.dq_cores.insert(core_id, move c)
+        let _ = com_call_release(mut st, callback)
+        return false
+    }
+    let pos = c.tasks.len()
+    for i in 0u64..c.tasks.len() {
+        if c.tasks[i].priority < priority {
+            pos = i
+            break
+        }
+    }
+    let next: Vec<QueuedTask> = Vec.with_capacity(c.tasks.len() + 1u64)
+    for i in 0u64..pos { next.push(c.tasks[i]) }
+    next.push(QueuedTask { priority, callback })
+    for i in pos..c.tasks.len() { next.push(c.tasks[i]) }
+    c.tasks = move next
+    let wake_port = !c.dedicated && c.wake_enabled
+    let wake_id = c.wake_id
+    let wake_worker = c.worker_spawned
+    st.dq_cores.insert(core_id, move c)
+    if wake_port { let _ = Winrt2Host.wake_dispatcher_port(wake_id) }
+    if wake_worker { Winrt2Host.wake_dispatcher_worker(core_id) }
+    true
+}
+
+/// Drain a snapshot of queued callbacks on `core_id` (for host-driven dedicated
+/// worker threads or explicit test pumping). Returns the number invoked.
+pub fn drain_dispatcher_queue(
+    mut st: Win32T3Winrt2State,
+    core_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(c) = st.dq_cores.remove(core_id) else { return 0u64 }
+    let batch = move c.tasks
+    c.tasks = []
+    st.dq_cores.insert(core_id, move c)
+    let count = batch.len()
+    for i in 0u64..count {
+        let cb = batch[i].callback
+        let _ = com_call_slot(mut st, cb, 3u64, 0u64, 0u64, 0u64)
+        let _ = com_call_release(mut st, cb)
+    }
+    count
+}
+
+pub fn dq_core_shutdown(
+    mut st: Win32T3Winrt2State,
+    core_id: u32,
+    queue_va: u64,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let .Some(c) = st.dq_cores.remove(core_id) else { return }
+    if c.shutting_down {
+        st.dq_cores.insert(core_id, move c)
+        return
+    }
+    c.shutting_down = true
+    let starting = move c.shutdown_starting
+    c.shutdown_starting = []
+    let wake_id = c.wake_id
+    let spawned = c.worker_spawned
+    let owner_tid = c.owner_tid
+    c.worker_spawned = false
+    st.dq_cores.insert(core_id, move c)
+
+    let _ = Winrt2Host.remove_dispatcher_wake(wake_id)
+    for i in 0u64..starting.len() {
+        let h = starting[i].handler
+        let _ = com_call_slot(mut st, h, 3u64, queue_va, 0u64, 0u64)
+        let _ = com_call_release(mut st, h)
+    }
+    if spawned {
+        Winrt2Host.wake_dispatcher_worker(core_id)
+        if owner_tid != effective_tid() {
+            Winrt2Host.join_dispatcher_worker(core_id)
+        }
+    }
+    // Drain any remaining tasks (current-thread queue or unwired dedicated queue).
+    let rounds: u32 = 0u32
+    while rounds < 64u32 {
+        let n = drain_dispatcher_queue(mut st, core_id)
+        if n == 0u64 { break }
+        rounds += 1u32
+    }
+    if st.dq_cores.remove(core_id) is .Some(c2) {
+        let completed = move c2.shutdown_completed
+        let leftover = move c2.shutdown_starting
+        c2.shutdown_completed = []
+        c2.shutdown_starting = []
+        st.dq_cores.insert(core_id, move c2)
+        for i in 0u64..completed.len() {
+            let h = completed[i].handler
+            let _ = com_call_slot(mut st, h, 3u64, queue_va, 0u64, 0u64)
+            let _ = com_call_release(mut st, h)
+        }
+        ev_release_all(mut st, leftover.view_of())
+    }
+}
+
+/// Current-thread dispatcher IOCP completion helper (mirrors `coremessaging::dispatcher_completion`).
+pub fn dispatcher_completion(
+    mut st: Win32T3Winrt2State,
+    action: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if st.destroyed { return false }
+    let tid = effective_tid()
+    let .Some(qva) = st.thread_queues.get_cloned(tid) else { return false }
+    let .Some(ie) = lookup_iface(st, qva) else { return false }
+    let .Some(qobj) = get_obj(st, ie.obj_id) else { return false }
+    let core_id = qobj.meta
+    let .Some(c) = st.dq_cores.remove(core_id) else { return false }
+    if c.shutting_down || c.owner_tid != tid {
+        st.dq_cores.insert(core_id, move c)
+        return false
+    }
+    if action == DQ_COMP_ATTACH || action == DQ_COMP_REARM {
+        if action == DQ_COMP_REARM { c.wake_enabled = true }
+        let should_wake = c.wake_enabled && !c.tasks.is_empty()
+        let wid = c.wake_id
+        st.dq_cores.insert(core_id, move c)
+        if should_wake { let _ = Winrt2Host.wake_dispatcher_port(wid) }
+        return true
+    }
+    if action == DQ_COMP_CANCEL {
+        c.wake_enabled = false
+        let wid = c.wake_id
+        st.dq_cores.insert(core_id, move c)
+        let _ = Winrt2Host.remove_dispatcher_wake(wid)
+        return true
+    }
+    if action == DQ_COMP_REMOVE {
+        let wid = c.wake_id
+        st.dq_cores.insert(core_id, move c)
+        return Winrt2Host.remove_dispatcher_wake(wid)
+    }
+    if action == DQ_COMP_DRAIN {
+        let wid = c.wake_id
+        let batch = move c.tasks
+        c.tasks = []
+        st.dq_cores.insert(core_id, move c)
+        let _ = Winrt2Host.remove_dispatcher_wake(wid)
+        for i in 0u64..batch.len() {
+            let cb = batch[i].callback
+            let _ = com_call_slot(mut st, cb, 3u64, 0u64, 0u64, 0u64)
+            let _ = com_call_release(mut st, cb)
+        }
+        return true
+    }
+    st.dq_cores.insert(core_id, move c)
+    false
+}
+
+priv fn create_controller_internal(
+    mut st: Win32T3Winrt2State,
+    thread_type: i32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let dedicated = thread_type == DQTYPE_THREAD_DEDICATED
+    let owner_tid = if dedicated { 0u32 } else { effective_tid() }
+    let core_id = create_queue_core(mut st, dedicated, owner_tid)
+    let qva = create_queue_obj(mut st, core_id)
+    if qva == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let bind_current = !dedicated
+    if bind_current { bind_current_thread_queue(mut st, qva) }
+    let .Some((cid, cva)) = alloc_com_obj(
+        mut st,
+        OBJ_DQ_CTRL,
+        [IF_DQ_CTRL],
+        [IID_IDISPATCHER_QUEUE_CONTROLLER],
+        false,
+        DLL_OWNER_CM,
+        0u32,
+        0u64,
+        false,
+    ) else {
+        if bind_current { dq_unbind_current_if_match(mut st, qva) }
+        let _ = com_release_va(mut st, qva)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.dq_ctrls.insert(cid, DqCtrlData { queue_va: qva, core_id, bind_current })
+    wr_u64(out_va, cva)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Exported coremessaging.dll entry points
+// ---------------------------------------------------------------------------
+
+pub fn cm_create_dispatcher_queue_controller(
+    mut st: Win32T3Winrt2State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let opts_va = a.rcx
+    let out_va = a.rdx
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if !accessible_bytes(opts_va, 12u64, false) { return ret_i32(E_INVALIDARG) }
+    let dw_size = rd_u32(opts_va)
+    let thread_type = rd_i32(opts_va + 4u64)
+    let apt_type = rd_i32(opts_va + 8u64)
+    if dw_size != 12u32 { return ret_i32(E_INVALIDARG) }
+    if thread_type != DQTYPE_THREAD_DEDICATED && thread_type != DQTYPE_THREAD_CURRENT {
+        return ret_i32(E_INVALIDARG)
+    }
+    if apt_type != DQTAT_COM_NONE && apt_type != DQTAT_COM_ASTA && apt_type != DQTAT_COM_STA {
+        return ret_i32(E_INVALIDARG)
+    }
+    create_controller_internal(mut st, thread_type, out_va)
+}
+
+pub fn cm_create_dispatcher_queue_for_current_thread(
+    mut st: Win32T3Winrt2State,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let tid = effective_tid()
+    if st.thread_queues.get_cloned(tid) is .Some(existing) && existing != 0u64 {
+        let _ = com_call_add_ref(mut st, existing)
+        wr_u64(out_va, existing)
+        return ret_i32(S_OK)
+    }
+    let core_id = create_queue_core(mut st, false, tid)
+    let qva = create_queue_obj(mut st, core_id)
+    if qva == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    bind_current_thread_queue(mut st, qva)
+    wr_u64(out_va, qva)
+    ret_i32(S_OK)
+}
+
+pub fn cm_get_dispatcher_queue_for_current_thread(
+    mut st: Win32T3Winrt2State,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let tid = effective_tid()
+    if st.thread_queues.get_cloned(tid) is .Some(existing) && existing != 0u64 {
+        let _ = com_call_add_ref(mut st, existing)
+        wr_u64(out_va, existing)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn cm_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name == "Windows.System.DispatcherQueueController" {
+        let .Some((_, va)) = alloc_com_obj(
+            mut st,
+            OBJ_DQ_CTRL_FAC,
+            [IF_ACTIVATION_FACTORY, IF_DQ_CTRL_STATICS],
+            [IID_IACTIVATIONFACTORY, IID_IDISPATCHER_QUEUE_CONTROLLER_STATICS],
+            false,
+            DLL_OWNER_CM,
+            0u32,
+            0u64,
+            false,
+        ) else { return .Some(E_OUTOFMEMORY) }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    if class_name == "Windows.System.DispatcherQueue" {
+        let .Some((_, va)) = alloc_com_obj(
+            mut st,
+            OBJ_DQ_FAC,
+            [IF_ACTIVATION_FACTORY, IF_DQ_STATICS],
+            [IID_IACTIVATIONFACTORY, IID_IDISPATCHER_QUEUE_STATICS],
+            false,
+            DLL_OWNER_CM,
+            0u32,
+            0u64,
+            false,
+        ) else { return .Some(E_OUTOFMEMORY) }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// CoreMessaging COM dispatch (`IF_DQ..=IF_DQ_STATICS`)
+// ---------------------------------------------------------------------------
+
+priv fn cm_add_shutdown_event(
+    mut st: Win32T3Winrt2State,
+    core_id: u32,
+    completed: bool,
+    handler: u64,
+    tok_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(tok_va, 8u64, true) { return ret_i32(E_POINTER) }
+    if handler == 0u64 { return ret_i32(E_INVALIDARG) }
+    let _ = com_call_add_ref(mut st, handler)
+    let tok = next_event_token(mut st)
+    if st.dq_cores.remove(core_id) is .Some(c) {
+        if completed {
+            c.shutdown_completed.push(EventEntry { token: tok, handler })
+        } else {
+            c.shutdown_starting.push(EventEntry { token: tok, handler })
+        }
+        st.dq_cores.insert(core_id, move c)
+    }
+    wr_i64(tok_va, tok)
+    ret_i32(S_OK)
+}
+
+priv fn cm_rem_shutdown_event(
+    mut st: Win32T3Winrt2State,
+    core_id: u32,
+    completed: bool,
+    tok: i64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let rem: u64 = 0u64
+    if st.dq_cores.remove(core_id) is .Some(c) {
+        if completed {
+            let (k, r) = ev_remove_by_token(c.shutdown_completed.view_of(), tok)
+            c.shutdown_completed = move k
+            rem = r
+        } else {
+            let (k, r) = ev_remove_by_token(c.shutdown_starting.view_of(), tok)
+            c.shutdown_starting = move k
+            rem = r
+        }
+        st.dq_cores.insert(core_id, move c)
+    }
+    if rem != 0u64 { let _ = com_call_release(mut st, rem) }
+    ret_i32(S_OK)
+}
+
+priv fn cm_try_enqueue(
+    mut st: Win32T3Winrt2State,
+    core_id: u32,
+    priority: i32,
+    cb: u64,
+    res_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(res_va, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(res_va, 0u8)
+    if cb == 0u64 { return ret_i32(E_INVALIDARG) }
+    let _ = com_call_add_ref(mut st, cb)
+    let ok = dq_core_enqueue(mut st, core_id, priority, cb)
+    wr_u8(res_va, if ok { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn dispatch_cm_com(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match iface_id {
+        22u16 => {
+            // IF_DQ
+            let core_id = obj.meta
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u64(a.rdx, create_timer_obj(mut st))
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 => .Some(cm_try_enqueue(mut st, core_id, 0i32, a.rdx, a.r8))
+                8u16 => .Some(cm_try_enqueue(mut st, core_id, low_u32(a.rdx).cast_signed(), a.r8, a.r9))
+                9u16 => .Some(cm_add_shutdown_event(mut st, core_id, false, a.rdx, a.r8))
+                10u16 => .Some(cm_rem_shutdown_event(mut st, core_id, false, a.rdx.cast_signed()))
+                11u16 => .Some(cm_add_shutdown_event(mut st, core_id, true, a.rdx, a.r8))
+                12u16 => .Some(cm_rem_shutdown_event(mut st, core_id, true, a.rdx.cast_signed()))
+                _ => .None
+            }
+        }
+        23u16 => {
+            // IF_DQ2
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let tid = effective_tid()
+            let has = if st.dq_cores.get_view(obj.meta) is .Some(c) {
+                c.owner_tid != 0u32 && c.owner_tid == tid
+            } else { false }
+            wr_u8(a.rdx, if has { 1u8 } else { 0u8 })
+            .Some(ret_i32(S_OK))
+        }
+        24u16 => {
+            // IF_DQ_CTRL
+            if m == 6u16 {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, 0u64)
+                let .Some(d) = st.dq_ctrls.get_view(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let qva = d.queue_va
+                let _ = com_call_add_ref(mut st, qva)
+                wr_u64(a.rdx, qva)
+                return .Some(ret_i32(S_OK))
+            }
+            if m == 7u16 {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, 0u64)
+                let .Some(d) = st.dq_ctrls.get_cloned(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                if d.queue_va != 0u64 {
+                    dq_core_shutdown(mut st, d.core_id, d.queue_va)
+                    if d.bind_current { dq_unbind_current_if_match(mut st, d.queue_va) }
+                }
+                wr_u64(a.rdx, create_completed_async_action(mut st, S_OK, DLL_OWNER_CM))
+                return .Some(ret_i32(S_OK))
+            }
+            .None
+        }
+        25u16 => {
+            // IF_DQ_TIMER
+            match m {
+                6u16 => {
+                    if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    let .Some(d) = st.dq_timers.get_view(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                    wr_i64(a.rdx, d.interval_100ns)
+                    .Some(ret_i32(S_OK))
+                }
+                7u16 => {
+                    let v = a.rdx.cast_signed()
+                    if v < 0i64 { return .Some(ret_i32(E_INVALIDARG)) }
+                    let .Some(d) = st.dq_timers.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                    d.interval_100ns = v
+                    st.dq_timers.insert(obj_id, move d)
+                    .Some(ret_i32(S_OK))
+                }
+                8u16 => {
+                    if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    let .Some(d) = st.dq_timers.get_view(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                    wr_u8(a.rdx, if d.is_running { 1u8 } else { 0u8 })
+                    .Some(ret_i32(S_OK))
+                }
+                9u16 => {
+                    if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    let .Some(d) = st.dq_timers.get_view(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                    wr_u8(a.rdx, if d.is_repeating { 1u8 } else { 0u8 })
+                    .Some(ret_i32(S_OK))
+                }
+                10u16 => {
+                    let .Some(d) = st.dq_timers.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                    d.is_repeating = low_u8(a.rdx) != 0u8
+                    st.dq_timers.insert(obj_id, move d)
+                    .Some(ret_i32(S_OK))
+                }
+                11u16 | 12u16 => {
+                    let .Some(d) = st.dq_timers.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                    d.is_running = m == 11u16
+                    st.dq_timers.insert(obj_id, move d)
+                    .Some(ret_i32(S_OK))
+                }
+                13u16 => {
+                    if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+                    let _ = com_call_add_ref(mut st, a.rdx)
+                    let tok = next_event_token(mut st)
+                    if st.dq_timers.remove(obj_id) is .Some(d) {
+                        d.handlers.push(EventEntry { token: tok, handler: a.rdx })
+                        st.dq_timers.insert(obj_id, move d)
+                    }
+                    wr_i64(a.r8, tok)
+                    .Some(ret_i32(S_OK))
+                }
+                14u16 => {
+                    let rem: u64 = 0u64
+                    if st.dq_timers.remove(obj_id) is .Some(d) {
+                        let (k, r) = ev_remove_by_token(d.handlers.view_of(), a.rdx.cast_signed())
+                        d.handlers = move k
+                        rem = r
+                        st.dq_timers.insert(obj_id, move d)
+                    }
+                    if rem != 0u64 { let _ = com_call_release(mut st, rem) }
+                    .Some(ret_i32(S_OK))
+                }
+                _ => .None
+            }
+        }
+        26u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.rdx, 0u64)
+            .Some(create_controller_internal(mut st, DQTYPE_THREAD_DEDICATED, a.rdx))
+        }
+        27u16 => {
+            if m != 6u16 { return .None }
+            .Some(cm_get_dispatcher_queue_for_current_thread(mut st, a.rdx))
+        }
+        _ => .None
+    }
+}

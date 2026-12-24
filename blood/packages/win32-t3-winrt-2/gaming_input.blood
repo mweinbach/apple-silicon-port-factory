@@ -1,0 +1,1154 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_gaming_input.rs (Wine 11.23
+// dlls/windows.gaming.input/; Copyright the Wine project authors).
+
+/// `windows_gaming_input.dll`: `Gamepad`, `RawGameController`, `RacingWheel`,
+/// `Headset`, `GameControllerFactoryManager`, and `ForceFeedback` effects
+/// (`ConstantForceEffect`, `RampForceEffect`, `PeriodicForceEffect`,
+/// `ConditionForceEffect`), backed by `Winrt2Host` XInput hooks (fail-closed
+/// under `Winrt2Host.Unavailable`).
+namespace win32_t3_winrt_2
+
+priv const RC_GAMEPAD: str = "Windows.Gaming.Input.Gamepad"
+priv const RC_RAW_GAME_CONTROLLER: str = "Windows.Gaming.Input.RawGameController"
+priv const RC_RACING_WHEEL: str = "Windows.Gaming.Input.RacingWheel"
+priv const RC_FACTORY_MANAGER: str = "Windows.Gaming.Input.Custom.GameControllerFactoryManager"
+priv const RC_CONSTANT_FORCE: str = "Windows.Gaming.Input.ForceFeedback.ConstantForceEffect"
+priv const RC_RAMP_FORCE: str = "Windows.Gaming.Input.ForceFeedback.RampForceEffect"
+priv const RC_PERIODIC_FORCE: str = "Windows.Gaming.Input.ForceFeedback.PeriodicForceEffect"
+priv const RC_CONDITION_FORCE: str = "Windows.Gaming.Input.ForceFeedback.ConditionForceEffect"
+
+priv const XUSER_MAX_COUNT: u32 = 4u32
+priv const WGI_VENDOR_ID: u16 = 0x045Eu16
+priv const WGI_PRODUCT_ID: u16 = 0x028Eu16
+priv const XINPUT_CAPS_WIRELESS: u16 = 0x0002u16
+
+// XINPUT_GAMEPAD.wButtons bitmasks
+priv const XBTN_DPAD_UP: u16 = 0x0001u16
+priv const XBTN_DPAD_DOWN: u16 = 0x0002u16
+priv const XBTN_DPAD_LEFT: u16 = 0x0004u16
+priv const XBTN_DPAD_RIGHT: u16 = 0x0008u16
+priv const XBTN_START: u16 = 0x0010u16
+priv const XBTN_BACK: u16 = 0x0020u16
+priv const XBTN_LEFT_THUMB: u16 = 0x0040u16
+priv const XBTN_RIGHT_THUMB: u16 = 0x0080u16
+priv const XBTN_LEFT_SHOULDER: u16 = 0x0100u16
+priv const XBTN_RIGHT_SHOULDER: u16 = 0x0200u16
+priv const XBTN_A: u16 = 0x1000u16
+priv const XBTN_B: u16 = 0x2000u16
+priv const XBTN_X: u16 = 0x4000u16
+priv const XBTN_Y: u16 = 0x8000u16
+
+// WinRT GamepadButtons bitmasks
+priv const GBTN_MENU: u32 = 0x0001u32
+priv const GBTN_VIEW: u32 = 0x0002u32
+priv const GBTN_A: u32 = 0x0004u32
+priv const GBTN_B: u32 = 0x0008u32
+priv const GBTN_X: u32 = 0x0010u32
+priv const GBTN_Y: u32 = 0x0020u32
+priv const GBTN_DPAD_UP: u32 = 0x0040u32
+priv const GBTN_DPAD_DOWN: u32 = 0x0080u32
+priv const GBTN_DPAD_LEFT: u32 = 0x0100u32
+priv const GBTN_DPAD_RIGHT: u32 = 0x0200u32
+priv const GBTN_LEFT_SHOULDER: u32 = 0x0400u32
+priv const GBTN_RIGHT_SHOULDER: u32 = 0x0800u32
+priv const GBTN_LEFT_THUMBSTICK: u32 = 0x1000u32
+priv const GBTN_RIGHT_THUMBSTICK: u32 = 0x2000u32
+
+// ---------------------------------------------------------------------------
+// Conversion helpers
+// ---------------------------------------------------------------------------
+
+priv fn clamp01(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn xinput_axis_to_f64(v: i16) -> f64 {
+    let f = if v < 0i16 { v.to_f64() / 32768.0 } else { v.to_f64() / 32767.0 }
+    if f < -1.0 { -1.0 } else if f > 1.0 { 1.0 } else { f }
+}
+
+priv fn map_xinput_buttons(xb: u16) -> u32 {
+    let b: u32 = 0u32
+    if (xb & XBTN_START) != 0u16 { b |= GBTN_MENU }
+    if (xb & XBTN_BACK) != 0u16 { b |= GBTN_VIEW }
+    if (xb & XBTN_A) != 0u16 { b |= GBTN_A }
+    if (xb & XBTN_B) != 0u16 { b |= GBTN_B }
+    if (xb & XBTN_X) != 0u16 { b |= GBTN_X }
+    if (xb & XBTN_Y) != 0u16 { b |= GBTN_Y }
+    if (xb & XBTN_DPAD_UP) != 0u16 { b |= GBTN_DPAD_UP }
+    if (xb & XBTN_DPAD_DOWN) != 0u16 { b |= GBTN_DPAD_DOWN }
+    if (xb & XBTN_DPAD_LEFT) != 0u16 { b |= GBTN_DPAD_LEFT }
+    if (xb & XBTN_DPAD_RIGHT) != 0u16 { b |= GBTN_DPAD_RIGHT }
+    if (xb & XBTN_LEFT_SHOULDER) != 0u16 { b |= GBTN_LEFT_SHOULDER }
+    if (xb & XBTN_RIGHT_SHOULDER) != 0u16 { b |= GBTN_RIGHT_SHOULDER }
+    if (xb & XBTN_LEFT_THUMB) != 0u16 { b |= GBTN_LEFT_THUMBSTICK }
+    if (xb & XBTN_RIGHT_THUMB) != 0u16 { b |= GBTN_RIGHT_THUMBSTICK }
+    b
+}
+
+priv fn dpad_to_switch_pos(xb: u16) -> i32 {
+    let u = (xb & XBTN_DPAD_UP) != 0u16
+    let r = (xb & XBTN_DPAD_RIGHT) != 0u16
+    let d = (xb & XBTN_DPAD_DOWN) != 0u16
+    let l = (xb & XBTN_DPAD_LEFT) != 0u16
+    let mask: u8 = (if u { 1u8 } else { 0u8 })
+        | (if r { 2u8 } else { 0u8 })
+        | (if d { 4u8 } else { 0u8 })
+        | (if l { 8u8 } else { 0u8 })
+    match mask {
+        1u8 => 1i32   // Up
+        3u8 => 2i32   // UpRight
+        2u8 => 3i32   // Right
+        6u8 => 4i32   // DownRight
+        4u8 => 5i32   // Down
+        12u8 => 6i32  // DownLeft
+        8u8 => 7i32   // Left
+        9u8 => 8i32   // UpLeft
+        _ => 0i32     // Center
+    }
+}
+
+priv fn button_label_for_gamepad(button: u32) -> i32 {
+    match button {
+        GBTN_MENU => 3i32
+        GBTN_VIEW => 4i32
+        GBTN_DPAD_UP => 5i32
+        GBTN_DPAD_DOWN => 6i32
+        GBTN_DPAD_LEFT => 7i32
+        GBTN_DPAD_RIGHT => 8i32
+        GBTN_A => 9i32
+        GBTN_B => 10i32
+        GBTN_X => 11i32
+        GBTN_Y => 12i32
+        GBTN_LEFT_SHOULDER => 13i32
+        GBTN_LEFT_THUMBSTICK => 15i32
+        GBTN_RIGHT_SHOULDER => 16i32
+        GBTN_RIGHT_THUMBSTICK => 18i32
+        _ => 0i32
+    }
+}
+
+priv fn raw_button_label(index: i32) -> i32 {
+    match index {
+        0i32 => 9i32
+        1i32 => 10i32
+        2i32 => 11i32
+        3i32 => 12i32
+        4i32 => 13i32
+        5i32 => 16i32
+        6i32 => 4i32
+        7i32 => 3i32
+        8i32 => 15i32
+        9i32 => 18i32
+        _ => 0i32
+    }
+}
+
+priv fn read_vec3_checked(addr: u64) -> Result<(f32, f32, f32), i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(addr, 12u64, false) { return .Err(E_POINTER) }
+    let x = rd_f32(addr)
+    let y = rd_f32(addr + 4u64)
+    let z = rd_f32(addr + 8u64)
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok((x, y, z))
+}
+
+priv fn notify_event_handlers(
+    mut st: Win32T3Winrt2State,
+    entries: [EventEntry],
+    item_va: u64,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let handlers: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let h = entries[i].handler
+        if h != 0u64 {
+            let _ = com_call_add_ref(mut st, h)
+            handlers.push(h)
+        }
+    }
+    for i in 0u64..handlers.len() {
+        let h = handlers[i]
+        let _ = com_call_slot(mut st, h, 3u64, 0u64, item_va, 0u64)
+        let _ = com_call_release(mut st, h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constructors, notifications & factories
+// ---------------------------------------------------------------------------
+
+pub fn ffb_class_name(meta: u32) -> str {
+    match meta {
+        0u32 => RC_CONSTANT_FORCE
+        1u32 => RC_RAMP_FORCE
+        2u32 => RC_PERIODIC_FORCE
+        3u32 => RC_CONDITION_FORCE
+        _ => ""
+    }
+}
+
+pub fn create_headset(
+    mut st: Win32T3Winrt2State,
+    capture_id: str,
+    render_id: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_HEADSET,
+        [IF_HEADSET],
+        [IID_IHEADSET],
+        false,
+        DLL_OWNER_NONE,
+        0u32,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.headsets.insert(id, HeadsetData { capture_id: capture_id.clone(), render_id: render_id.clone() })
+    va
+}
+
+priv fn create_gamepad_obj(mut st: Win32T3Winrt2State, slot: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_GAMEPAD,
+        [IF_GAMEPAD, IF_GAMEPAD2, IF_GAME_CONTROLLER, IF_BATTERY_INFO, IF_RAW_CONTROLLER, IF_RAW_CONTROLLER2],
+        [IID_IGAMEPAD, IID_IGAMEPAD2, IID_IGAME_CONTROLLER, IID_IGAME_CONTROLLER_BATTERY_INFO, IID_IRAW_GAME_CONTROLLER, IID_IRAW_GAME_CONTROLLER2],
+        false,
+        DLL_OWNER_NONE,
+        slot,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    st.gamepads.insert(id, GamepadData {
+        slot
+        vib_left_motor: 0.0
+        vib_right_motor: 0.0
+        vib_left_trigger: 0.0
+        vib_right_trigger: 0.0
+        hs_conn: []
+        hs_disc: []
+        user_changed: []
+    })
+    va
+}
+
+priv fn snapshot_entries(src: [EventEntry]) -> Vec<EventEntry> {
+    let out: Vec<EventEntry> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn notify_gamepad_added(
+    mut st: Win32T3Winrt2State,
+    slot: u32,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let gp = create_gamepad_obj(mut st, slot)
+    if gp == 0u64 { return }
+    let g_list = snapshot_entries(st.gp_added_events.view_of())
+    notify_event_handlers(mut st, g_list.view_of(), gp)
+    let r_list = snapshot_entries(st.raw_added_events.view_of())
+    notify_event_handlers(mut st, r_list.view_of(), gp + 32u64)
+    let _ = com_call_release(mut st, gp)
+}
+
+pub fn notify_gamepad_removed(
+    mut st: Win32T3Winrt2State,
+    slot: u32,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let gp = create_gamepad_obj(mut st, slot)
+    if gp == 0u64 { return }
+    let g_list = snapshot_entries(st.gp_removed_events.view_of())
+    notify_event_handlers(mut st, g_list.view_of(), gp)
+    let r_list = snapshot_entries(st.raw_removed_events.view_of())
+    notify_event_handlers(mut st, r_list.view_of(), gp + 32u64)
+    let _ = com_call_release(mut st, gp)
+}
+
+priv fn create_ffb_effect(
+    mut st: Win32T3Winrt2State,
+    eff_kind: u32,
+    sub_kind: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let spec_if = match eff_kind {
+        0u32 => IF_FFB_CONSTANT
+        1u32 => IF_FFB_RAMP
+        2u32 => IF_FFB_PERIODIC
+        _ => IF_FFB_CONDITION
+    }
+    let spec_iid = match eff_kind {
+        0u32 => IID_IFFB_CONSTANT
+        1u32 => IID_IFFB_RAMP
+        2u32 => IID_IFFB_PERIODIC
+        _ => IID_IFFB_CONDITION
+    }
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_FFB_EFFECT,
+        [IF_FFB_EFFECT, spec_if],
+        [IID_IFFB_EFFECT, spec_iid],
+        false,
+        DLL_OWNER_NONE,
+        eff_kind,
+        0u64,
+        false,
+    ) else { return 0u64 }
+    let zf: f32 = std.f32.from_bits(0u32)
+    st.ffb_effects.insert(id, FfbEffectData {
+        eff_kind
+        sub_kind
+        gain: 1.0
+        state: 0u32
+        vx: zf
+        vy: zf
+        vz: zf
+        ex: zf
+        ey: zf
+        ez: zf
+        duration: 0i64
+        frequency: zf
+        phase: zf
+        bias: zf
+        pos_coeff: zf
+        neg_coeff: zf
+        max_pos_mag: zf
+        max_neg_mag: zf
+        deadzone: zf
+        has_envelope: false
+        atk_gain: zf
+        sus_gain: zf
+        rel_gain: zf
+        start_delay: 0i64
+        atk_dur: 0i64
+        sus_dur: 0i64
+        rel_dur: 0i64
+        repeat_count: 0u32
+    })
+    va
+}
+
+pub fn ffb_activate_instance(
+    mut st: Win32T3Winrt2State,
+    eff_kind: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if eff_kind == 0u32 || eff_kind == 1u32 {
+        let va = create_ffb_effect(mut st, eff_kind, 0i32)
+        if va == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(out_va, va)
+        return ret_i32(S_OK)
+    }
+    ret_i32(E_NOTIMPL)
+}
+
+pub fn wgi_try_get_factory(
+    mut st: Win32T3Winrt2State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if class_name == RC_GAMEPAD {
+        if st.fac_gamepad == 0u64 {
+            let .Some((_, va)) = alloc_com_obj(
+                mut st,
+                OBJ_GAMEPAD_FAC,
+                [IF_ACTIVATION_FACTORY, IF_GAMEPAD_STATICS, IF_GAMEPAD_STATICS2, IF_CUSTOM_GC_FACTORY],
+                [IID_IACTIVATIONFACTORY, IID_IGAMEPAD_STATICS, IID_IGAMEPAD_STATICS2, IID_ICUSTOM_GAME_CONTROLLER_FACTORY],
+                true,
+                DLL_OWNER_NONE,
+                0u32,
+                0u64,
+                false,
+            ) else { return .Some(E_OUTOFMEMORY) }
+            st.fac_gamepad = va
+        }
+        return .Some(com_qi_with_guid(mut st, st.fac_gamepad, riid, out_va))
+    }
+    if class_name == RC_RAW_GAME_CONTROLLER {
+        if st.fac_raw_gc == 0u64 {
+            let .Some((_, va)) = alloc_com_obj(
+                mut st,
+                OBJ_RAW_FAC,
+                [IF_ACTIVATION_FACTORY, IF_RAW_STATICS],
+                [IID_IACTIVATIONFACTORY, IID_IRAW_GAME_CONTROLLER_STATICS],
+                true,
+                DLL_OWNER_NONE,
+                0u32,
+                0u64,
+                false,
+            ) else { return .Some(E_OUTOFMEMORY) }
+            st.fac_raw_gc = va
+        }
+        return .Some(com_qi_with_guid(mut st, st.fac_raw_gc, riid, out_va))
+    }
+    if class_name == RC_RACING_WHEEL {
+        let .Some((_, va)) = alloc_com_obj(
+            mut st,
+            OBJ_WHEEL_FAC,
+            [IF_ACTIVATION_FACTORY, IF_WHEEL_STATICS, IF_WHEEL_STATICS2],
+            [IID_IACTIVATIONFACTORY, IID_IRACING_WHEEL_STATICS, IID_IRACING_WHEEL_STATICS2],
+            false,
+            DLL_OWNER_NONE,
+            0u32,
+            0u64,
+            false,
+        ) else { return .Some(E_OUTOFMEMORY) }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    if class_name == RC_FACTORY_MANAGER {
+        let .Some((_, va)) = alloc_com_obj(
+            mut st,
+            OBJ_MGR_FAC,
+            [IF_ACTIVATION_FACTORY, IF_MGR_STATICS, IF_MGR_STATICS2],
+            [IID_IACTIVATIONFACTORY, IID_IGC_FACTORY_MGR_STATICS, IID_IGC_FACTORY_MGR_STATICS2],
+            false,
+            DLL_OWNER_NONE,
+            0u32,
+            0u64,
+            false,
+        ) else { return .Some(E_OUTOFMEMORY) }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    if class_name == RC_CONSTANT_FORCE || class_name == RC_RAMP_FORCE {
+        let k: u32 = if class_name == RC_CONSTANT_FORCE { 0u32 } else { 1u32 }
+        let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FFB_FAC, [IF_ACTIVATION_FACTORY], [IID_IACTIVATIONFACTORY], false, DLL_OWNER_NONE, k, 0u64, false) else {
+            return .Some(E_OUTOFMEMORY)
+        }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    if class_name == RC_PERIODIC_FORCE || class_name == RC_CONDITION_FORCE {
+        let k: u32 = if class_name == RC_PERIODIC_FORCE { 2u32 } else { 3u32 }
+        let fiid = if k == 2u32 { IID_IFFB_PERIODIC_FACTORY } else { IID_IFFB_CONDITION_FACTORY }
+        let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FFB_FAC, [IF_ACTIVATION_FACTORY, IF_FFB_SPEC_FACTORY], [IID_IACTIVATIONFACTORY, fiid], false, DLL_OWNER_NONE, k, 0u64, false) else {
+            return .Some(E_OUTOFMEMORY)
+        }
+        return .Some(qi_new_obj(mut st, va, riid, out_va))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Gamepad & RawGameController dispatch (`97..=111`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_raw_controller(
+    mut st: Win32T3Winrt2State,
+    slot: u32,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match m {
+        6u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i32(a.rdx, 6i32)
+            .Some(ret_i32(S_OK))
+        }
+        7u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i32(a.rdx, 10i32)
+            .Some(ret_i32(S_OK))
+        }
+        8u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let view = create_obj_vector_view(mut st, IID_IVECTORVIEW_FFB_MOTOR, IID_IITERABLE_FFB_MOTOR, IID_IITERATOR_FFB_MOTOR, "", true, [])
+            wr_u64(a.rdx, view)
+            .Some(ret_i32(S_OK))
+        }
+        9u16 => {
+            if !accessible_bytes(a.rdx, 2u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u16(a.rdx, WGI_PRODUCT_ID)
+            .Some(ret_i32(S_OK))
+        }
+        10u16 => {
+            if !accessible_bytes(a.rdx, 2u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u16(a.rdx, WGI_VENDOR_ID)
+            .Some(ret_i32(S_OK))
+        }
+        11u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i32(a.rdx, 1i32)
+            .Some(ret_i32(S_OK))
+        }
+        12u16 => {
+            if !accessible_bytes(a.r8, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i32(a.r8, raw_button_label(low_u32(a.rdx).cast_signed()))
+            .Some(ret_i32(S_OK))
+        }
+        13u16 => {
+            let ts_va = a.arg(7u64)
+            if !accessible_bytes(ts_va, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let btns_sz = low_u32(a.rdx).to_u64()
+            let btns_va = a.r8
+            let sw_sz = low_u32(a.r9).to_u64()
+            let sw_va = a.arg(4u64)
+            let ax_sz = low_u32(a.arg(5u64)).to_u64()
+            let ax_va = a.arg(6u64)
+            if btns_va != 0u64 && btns_sz > 0u64 && !accessible_bytes(btns_va, btns_sz, true) { return .Some(ret_i32(E_POINTER)) }
+            if sw_va != 0u64 && sw_sz > 0u64 && !accessible_units(sw_va, sw_sz, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            if ax_va != 0u64 && ax_sz > 0u64 && !accessible_units(ax_va, ax_sz, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let pad = Winrt2Host.gamepad_slot_state(slot) ?? XInputGamepad.default()
+            let xb = pad.buttons
+            let bvals: [u8; 10] = [
+                if (xb & XBTN_A) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_B) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_X) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_Y) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_LEFT_SHOULDER) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_RIGHT_SHOULDER) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_BACK) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_START) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_LEFT_THUMB) != 0u16 { 1u8 } else { 0u8 },
+                if (xb & XBTN_RIGHT_THUMB) != 0u16 { 1u8 } else { 0u8 },
+            ]
+            if btns_va != 0u64 {
+                for i in 0u64..btns_sz {
+                    wr_u8(btns_va + i, if i < 10u64 { bvals[i] } else { 0u8 })
+                }
+            }
+            if sw_va != 0u64 {
+                let sw0 = dpad_to_switch_pos(xb)
+                for i in 0u64..sw_sz {
+                    wr_i32(sw_va + i * 4u64, if i == 0u64 { sw0 } else { 0i32 })
+                }
+            }
+            let avals: [f64; 6] = [
+                (xinput_axis_to_f64(pad.thumb_ly) + 1.0) * 0.5,
+                (xinput_axis_to_f64(pad.thumb_lx) + 1.0) * 0.5,
+                (xinput_axis_to_f64(pad.thumb_ry) + 1.0) * 0.5,
+                (xinput_axis_to_f64(pad.thumb_rx) + 1.0) * 0.5,
+                pad.left_trigger.to_f64() / 255.0,
+                pad.right_trigger.to_f64() / 255.0,
+            ]
+            if ax_va != 0u64 {
+                for i in 0u64..ax_sz {
+                    wr_f64(ax_va + i * 8u64, if i < 6u64 { avals[i] } else { 0.0 })
+                }
+            }
+            wr_u64(ts_va, timestamp_us(st))
+            .Some(ret_i32(S_OK))
+        }
+        14u16 => {
+            if !accessible_bytes(a.r8, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            if low_u32(a.rdx).cast_signed() != 0i32 { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_i32(a.r8, 2i32) // EightWay
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+priv fn collect_connected_controllers(
+    mut st: Win32T3Winrt2State,
+    as_raw: bool,
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    Winrt2Host.gamepad_start()
+    let out: Vec<u64> = []
+    for slot in 0u32..XUSER_MAX_COUNT {
+        if Winrt2Host.gamepad_slot_state(slot).is_some() {
+            let gp = create_gamepad_obj(mut st, slot)
+            if gp != 0u64 {
+                out.push(if as_raw { gp + 32u64 } else { gp })
+            }
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// ForceFeedback dispatch (`112..=117`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_ffb_com(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match iface_id {
+        112u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let g: f64 = if st.ffb_effects.get_view(obj_id) is .Some(d) { d.gain } else { 1.0 }
+                wr_f64(a.rdx, g)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                let g = a.f64_at(1u64)
+                if !std.f64.is_finite(g) || g < 0.0 || g > 1.0 { return .Some(ret_i32(E_INVALIDARG)) }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.gain = g
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let s: u32 = if st.ffb_effects.get_view(obj_id) is .Some(d) { d.state } else { 0u32 }
+                wr_i32(a.rdx, s.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            9u16 | 10u16 => {
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.state = if m == 9u16 { 1u32 } else { 0u32 }
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        113u16 => match m {
+            6u16 => {
+                let (vx, vy, vz) = match read_vec3_checked(a.rdx) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let dur = a.r8.cast_signed()
+                if dur < 0i64 { return .Some(ret_i32(E_INVALIDARG)) }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.vx = vx
+                    d.vy = vy
+                    d.vz = vz
+                    d.duration = dur
+                    d.has_envelope = false
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                let (vx, vy, vz) = match read_vec3_checked(a.rdx) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let ag = a.f32_at(2u64)
+                let sg = a.f32_at(3u64)
+                let rg = a.f32_at(4u64)
+                let sd = a.arg(5u64).cast_signed()
+                let ad = a.arg(6u64).cast_signed()
+                let sud = a.arg(7u64).cast_signed()
+                let rd = a.arg(8u64).cast_signed()
+                let rep = low_u32(a.arg(9u64))
+                if !std.f32.is_finite(ag) || !std.f32.is_finite(sg) || !std.f32.is_finite(rg) || sd < 0i64 || ad < 0i64 || sud < 0i64 || rd < 0i64 {
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.vx = vx
+                    d.vy = vy
+                    d.vz = vz
+                    d.duration = saturating_add_i64(saturating_add_i64(ad, sud), rd)
+                    d.has_envelope = true
+                    d.atk_gain = ag
+                    d.sus_gain = sg
+                    d.rel_gain = rg
+                    d.start_delay = sd
+                    d.atk_dur = ad
+                    d.sus_dur = sud
+                    d.rel_dur = rd
+                    d.repeat_count = rep
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        114u16 => match m {
+            6u16 => {
+                let (vx, vy, vz) = match read_vec3_checked(a.rdx) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let (ex, ey, ez) = match read_vec3_checked(a.r8) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let dur = a.r9.cast_signed()
+                if dur < 0i64 { return .Some(ret_i32(E_INVALIDARG)) }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.vx = vx
+                    d.vy = vy
+                    d.vz = vz
+                    d.ex = ex
+                    d.ey = ey
+                    d.ez = ez
+                    d.duration = dur
+                    d.has_envelope = false
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                let (vx, vy, vz) = match read_vec3_checked(a.rdx) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let (ex, ey, ez) = match read_vec3_checked(a.r8) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let ag = a.f32_at(3u64)
+                let sg = a.f32_at(4u64)
+                let rg = a.f32_at(5u64)
+                let sd = a.arg(6u64).cast_signed()
+                let ad = a.arg(7u64).cast_signed()
+                let sud = a.arg(8u64).cast_signed()
+                let rd = a.arg(9u64).cast_signed()
+                let rep = low_u32(a.arg(10u64))
+                if !std.f32.is_finite(ag) || !std.f32.is_finite(sg) || !std.f32.is_finite(rg) || sd < 0i64 || ad < 0i64 || sud < 0i64 || rd < 0i64 {
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.vx = vx
+                    d.vy = vy
+                    d.vz = vz
+                    d.ex = ex
+                    d.ey = ey
+                    d.ez = ez
+                    d.duration = saturating_add_i64(saturating_add_i64(ad, sud), rd)
+                    d.has_envelope = true
+                    d.atk_gain = ag
+                    d.sus_gain = sg
+                    d.rel_gain = rg
+                    d.start_delay = sd
+                    d.atk_dur = ad
+                    d.sus_dur = sud
+                    d.rel_dur = rd
+                    d.repeat_count = rep
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        115u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let sk: i32 = if st.ffb_effects.get_view(obj_id) is .Some(d) { d.sub_kind } else { 0i32 }
+                wr_i32(a.rdx, sk)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                let (vx, vy, vz) = match read_vec3_checked(a.rdx) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let freq = a.f32_at(2u64)
+                let phase = a.f32_at(3u64)
+                let bias = a.f32_at(4u64)
+                let dur = a.arg(5u64).cast_signed()
+                if !std.f32.is_finite(freq) || !std.f32.is_finite(phase) || !std.f32.is_finite(bias) || dur < 0i64 {
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.vx = vx
+                    d.vy = vy
+                    d.vz = vz
+                    d.frequency = freq
+                    d.phase = phase
+                    d.bias = bias
+                    d.duration = dur
+                    d.has_envelope = false
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                let (vx, vy, vz) = match read_vec3_checked(a.rdx) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let freq = a.f32_at(2u64)
+                let phase = a.f32_at(3u64)
+                let bias = a.f32_at(4u64)
+                let ag = a.f32_at(5u64)
+                let sg = a.f32_at(6u64)
+                let rg = a.f32_at(7u64)
+                let sd = a.arg(8u64).cast_signed()
+                let ad = a.arg(9u64).cast_signed()
+                let sud = a.arg(10u64).cast_signed()
+                let rd = a.arg(11u64).cast_signed()
+                let rep = low_u32(a.arg(12u64))
+                if !std.f32.is_finite(freq) || !std.f32.is_finite(phase) || !std.f32.is_finite(bias) || !std.f32.is_finite(ag) || !std.f32.is_finite(sg) || !std.f32.is_finite(rg) || sd < 0i64 || ad < 0i64 || sud < 0i64 || rd < 0i64 {
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.vx = vx
+                    d.vy = vy
+                    d.vz = vz
+                    d.frequency = freq
+                    d.phase = phase
+                    d.bias = bias
+                    d.duration = saturating_add_i64(saturating_add_i64(ad, sud), rd)
+                    d.has_envelope = true
+                    d.atk_gain = ag
+                    d.sus_gain = sg
+                    d.rel_gain = rg
+                    d.start_delay = sd
+                    d.atk_dur = ad
+                    d.sus_dur = sud
+                    d.rel_dur = rd
+                    d.repeat_count = rep
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        116u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let sk: i32 = if st.ffb_effects.get_view(obj_id) is .Some(d) { d.sub_kind } else { 0i32 }
+                wr_i32(a.rdx, sk)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                let (vx, vy, vz) = match read_vec3_checked(a.rdx) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Some(ret_i32(hr))
+                }
+                let pc = a.f32_at(2u64)
+                let nc = a.f32_at(3u64)
+                let mp = a.f32_at(4u64)
+                let mn = a.f32_at(5u64)
+                let dz = a.f32_at(6u64)
+                let bias = a.f32_at(7u64)
+                if !std.f32.is_finite(pc) || !std.f32.is_finite(nc) || !std.f32.is_finite(mp) || !std.f32.is_finite(mn) || !std.f32.is_finite(dz) || !std.f32.is_finite(bias) {
+                    return .Some(ret_i32(E_INVALIDARG))
+                }
+                if st.ffb_effects.remove(obj_id) is .Some(d) {
+                    d.vx = vx
+                    d.vy = vy
+                    d.vz = vz
+                    d.pos_coeff = pc
+                    d.neg_coeff = nc
+                    d.max_pos_mag = mp
+                    d.max_neg_mag = mn
+                    d.deadzone = dz
+                    d.bias = bias
+                    st.ffb_effects.insert(obj_id, move d)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        117u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.r8, 0u64)
+            let sk = low_u32(a.rdx).cast_signed()
+            let valid = if obj.meta == 2u32 { sk >= 0i32 && sk <= 4i32 } else if obj.meta == 3u32 { sk >= 0i32 && sk <= 3i32 } else { false }
+            if !valid { return .Some(ret_i32(E_INVALIDARG)) }
+            let va = create_ffb_effect(mut st, obj.meta, sk)
+            if va == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_u64(a.r8, va)
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+priv fn wgi_from_controller(
+    mut st: Win32T3Winrt2State,
+    ctrl_va: u64,
+    iid: Guid,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if ctrl_va != 0u64 {
+        let hr = com_call_qi(mut st, ctrl_va, iid, out_va)
+        if hr < 0i32 { wr_u64(out_va, 0u64) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn dispatch_wgi_com(
+    mut st: Win32T3Winrt2State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if iface_id >= 112u16 {
+        return dispatch_ffb_com(mut st, obj_id, obj, iface_id, m, a)
+    }
+    match iface_id {
+        97u16 => match m {
+            6u16 | 7u16 => {
+                let s: str = if st.headsets.get_view(obj_id) is .Some(d) {
+                    if m == 6u16 { d.capture_id.clone() } else { d.render_id.clone() }
+                } else { "" }
+                .Some(write_hstring_out(mut st, a.rdx, s))
+            }
+            _ => .None
+        }
+        98u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 32u64, true) { return .Some(ret_i32(E_POINTER)) }
+                if st.gamepads.get_view(obj_id) is .Some(d) {
+                    wr_f64(a.rdx, d.vib_left_motor)
+                    wr_f64(a.rdx + 8u64, d.vib_right_motor)
+                    wr_f64(a.rdx + 16u64, d.vib_left_trigger)
+                    wr_f64(a.rdx + 24u64, d.vib_right_trigger)
+                } else {
+                    wr_zero(a.rdx, 32u64)
+                }
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                if !accessible_bytes(a.rdx, 32u64, false) { return .Some(ret_i32(E_POINTER)) }
+                let lm = clamp01(rd_f64(a.rdx))
+                let rm = clamp01(rd_f64(a.rdx + 8u64))
+                let lt = clamp01(rd_f64(a.rdx + 16u64))
+                let rt = clamp01(rd_f64(a.rdx + 24u64))
+                let slot = obj.meta
+                if st.gamepads.remove(obj_id) is .Some(d) {
+                    d.vib_left_motor = lm
+                    d.vib_right_motor = rm
+                    d.vib_left_trigger = lt
+                    d.vib_right_trigger = rt
+                    slot = d.slot
+                    st.gamepads.insert(obj_id, move d)
+                }
+                let lmax = if lm > lt { lm } else { lt }
+                let rmax = if rm > rt { rm } else { rt }
+                let _ = Winrt2Host.gamepad_set_vibration(slot, f64_to_u16_round(lmax * 65535.0), f64_to_u16_round(rmax * 65535.0))
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                if !accessible_bytes(a.rdx, 64u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_zero(a.rdx, 64u64)
+                if Winrt2Host.gamepad_slot_state(obj.meta) is .Some(pad) {
+                    wr_u64(a.rdx, timestamp_us(st))
+                    wr_u32(a.rdx + 8u64, map_xinput_buttons(pad.buttons))
+                    wr_u32(a.rdx + 12u64, 0u32)
+                    wr_f64(a.rdx + 16u64, pad.left_trigger.to_f64() / 255.0)
+                    wr_f64(a.rdx + 24u64, pad.right_trigger.to_f64() / 255.0)
+                    wr_f64(a.rdx + 32u64, xinput_axis_to_f64(pad.thumb_lx))
+                    wr_f64(a.rdx + 40u64, xinput_axis_to_f64(pad.thumb_ly))
+                    wr_f64(a.rdx + 48u64, xinput_axis_to_f64(pad.thumb_rx))
+                    wr_f64(a.rdx + 56u64, xinput_axis_to_f64(pad.thumb_ry))
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        99u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.r8, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_i32(a.r8, button_label_for_gamepad(low_u32(a.rdx)))
+            .Some(ret_i32(S_OK))
+        }
+        100u16 => match m {
+            6u16 | 7u16 | 8u16 | 9u16 | 10u16 | 11u16 => {
+                let .Some(d) = st.gamepads.remove(obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let hr = ret_i32(S_OK)
+                if m == 6u16 {
+                    let (l, r) = ev_list_add(mut st, move d.hs_conn, a.rdx, a.r8)
+                    d.hs_conn = move l
+                    hr = r
+                } else if m == 7u16 {
+                    d.hs_conn = ev_list_rem(mut st, move d.hs_conn, a.rdx.cast_signed())
+                } else if m == 8u16 {
+                    let (l, r) = ev_list_add(mut st, move d.hs_disc, a.rdx, a.r8)
+                    d.hs_disc = move l
+                    hr = r
+                } else if m == 9u16 {
+                    d.hs_disc = ev_list_rem(mut st, move d.hs_disc, a.rdx.cast_signed())
+                } else if m == 10u16 {
+                    let (l, r) = ev_list_add(mut st, move d.user_changed, a.rdx, a.r8)
+                    d.user_changed = move l
+                    hr = r
+                } else {
+                    d.user_changed = ev_list_rem(mut st, move d.user_changed, a.rdx.cast_signed())
+                }
+                st.gamepads.insert(obj_id, move d)
+                .Some(hr)
+            }
+            12u16 | 14u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, 0u64)
+                .Some(ret_i32(S_OK))
+            }
+            13u16 => {
+                if !accessible_bytes(a.rdx, 1u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let wireless = match Winrt2Host.gamepad_get_caps_flags(obj.meta) {
+                    .Some(f) => (f & XINPUT_CAPS_WIRELESS) != 0u16
+                    .None => false
+                }
+                wr_u8(a.rdx, if wireless { 1u8 } else { 0u8 })
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        101u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.rdx, 0u64)
+            .Some(ret_i32(S_OK))
+        }
+        102u16 => dispatch_raw_controller(mut st, obj.meta, m, a)
+        103u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let view = create_obj_vector_view(mut st, IID_IVECTORVIEW_HAPTICS, IID_IITERABLE_HAPTICS, IID_IITERATOR_HAPTICS, "", true, [])
+                wr_u64(a.rdx, view)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 => {
+                let s = "WGI-CONTROLLER-${obj.meta}"
+                .Some(write_hstring_out(mut st, a.rdx, s))
+            }
+            8u16 => {
+                let s = "Controller ${obj.meta}"
+                .Some(write_hstring_out(mut st, a.rdx, s))
+            }
+            _ => .None
+        }
+        104u16 => match m {
+            6u16 => {
+                let prev = std.mem.take(mut st.gp_added_events)
+                let (l, hr) = ev_list_add(mut st, move prev, a.rdx, a.r8)
+                st.gp_added_events = move l
+                .Some(hr)
+            }
+            7u16 => {
+                let prev = std.mem.take(mut st.gp_added_events)
+                st.gp_added_events = ev_list_rem(mut st, move prev, a.rdx.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                let prev = std.mem.take(mut st.gp_removed_events)
+                let (l, hr) = ev_list_add(mut st, move prev, a.rdx, a.r8)
+                st.gp_removed_events = move l
+                .Some(hr)
+            }
+            9u16 => {
+                let prev = std.mem.take(mut st.gp_removed_events)
+                st.gp_removed_events = ev_list_rem(mut st, move prev, a.rdx.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            10u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let items = collect_connected_controllers(mut st, false)
+                let view = create_obj_vector_view(mut st, IID_IVECTORVIEW_GAMEPAD, IID_IITERABLE_GAMEPAD, IID_IITERATOR_GAMEPAD, "", true, move items)
+                wr_u64(a.rdx, view)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        105u16 => if m == 6u16 { .Some(wgi_from_controller(mut st, a.rdx, IID_IGAMEPAD, a.r8)) } else { .None }
+        106u16 => match m {
+            6u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let gp = create_gamepad_obj(mut st, 0u32)
+                if gp == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+                wr_u64(a.r8, gp)
+                .Some(ret_i32(S_OK))
+            }
+            7u16 | 8u16 => {
+                if a.rdx != 0u64 {
+                    let tmp = state_heap_alloc(mut st, 8u64, true)
+                    if tmp != 0u64 {
+                        let hr = com_call_qi(mut st, a.rdx, IID_IGAMEPAD, tmp)
+                        let gp = rd_u64(tmp)
+                        state_heap_free(mut st, tmp)
+                        if hr >= 0i32 && gp != 0u64 {
+                            let snap = if m == 7u16 {
+                                snapshot_entries(st.gp_added_events.view_of())
+                            } else {
+                                snapshot_entries(st.gp_removed_events.view_of())
+                            }
+                            notify_event_handlers(mut st, snap.view_of(), gp)
+                            let _ = com_call_release(mut st, gp)
+                        }
+                    }
+                }
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        107u16 => match m {
+            6u16 => {
+                let prev = std.mem.take(mut st.raw_added_events)
+                let (l, hr) = ev_list_add(mut st, move prev, a.rdx, a.r8)
+                st.raw_added_events = move l
+                .Some(hr)
+            }
+            7u16 => {
+                let prev = std.mem.take(mut st.raw_added_events)
+                st.raw_added_events = ev_list_rem(mut st, move prev, a.rdx.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                let prev = std.mem.take(mut st.raw_removed_events)
+                let (l, hr) = ev_list_add(mut st, move prev, a.rdx, a.r8)
+                st.raw_removed_events = move l
+                .Some(hr)
+            }
+            9u16 => {
+                let prev = std.mem.take(mut st.raw_removed_events)
+                st.raw_removed_events = ev_list_rem(mut st, move prev, a.rdx.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            10u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let items = collect_connected_controllers(mut st, true)
+                let view = create_obj_vector_view(mut st, IID_IVECTORVIEW_RAW_GC, IID_IITERABLE_RAW_GC, IID_IITERATOR_RAW_GC, "", true, move items)
+                wr_u64(a.rdx, view)
+                .Some(ret_i32(S_OK))
+            }
+            11u16 => .Some(wgi_from_controller(mut st, a.rdx, IID_IRAW_GAME_CONTROLLER, a.r8))
+            _ => .None
+        }
+        108u16 => match m {
+            6u16 => {
+                let prev = std.mem.take(mut st.wheel_added_events)
+                let (l, hr) = ev_list_add(mut st, move prev, a.rdx, a.r8)
+                st.wheel_added_events = move l
+                .Some(hr)
+            }
+            7u16 => {
+                let prev = std.mem.take(mut st.wheel_added_events)
+                st.wheel_added_events = ev_list_rem(mut st, move prev, a.rdx.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            8u16 => {
+                let prev = std.mem.take(mut st.wheel_removed_events)
+                let (l, hr) = ev_list_add(mut st, move prev, a.rdx, a.r8)
+                st.wheel_removed_events = move l
+                .Some(hr)
+            }
+            9u16 => {
+                let prev = std.mem.take(mut st.wheel_removed_events)
+                st.wheel_removed_events = ev_list_rem(mut st, move prev, a.rdx.cast_signed())
+                .Some(ret_i32(S_OK))
+            }
+            10u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let view = create_obj_vector_view(mut st, IID_IVECTORVIEW_WHEEL, IID_IITERABLE_WHEEL, IID_IITERATOR_WHEEL, "", true, [])
+                wr_u64(a.rdx, view)
+                .Some(ret_i32(S_OK))
+            }
+            _ => .None
+        }
+        109u16 => {
+            if m != 6u16 { return .None }
+            if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.r8, 0u64)
+            .Some(ret_i32(S_OK))
+        }
+        110u16 => match m {
+            6u16 | 7u16 | 8u16 => .Some(ret_i32(if a.rdx == 0u64 { E_INVALIDARG } else { S_OK }))
+            _ => .None
+        }
+        111u16 => if m == 6u16 { .Some(wgi_from_controller(mut st, a.r8, IID_IGAME_CONTROLLER, a.r9)) } else { .None }
+        _ => .None
+    }
+}

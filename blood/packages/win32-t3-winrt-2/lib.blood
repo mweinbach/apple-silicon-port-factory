@@ -1,0 +1,1014 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{appxdeploymentclient,capabilityaccessmanagerclient,
+// coremessaging,twinapi_appcore,windows_devices_bluetooth,windows_devices_radios,
+// windows_devices_usb,windows_gaming_input,windows_media_devices,windows_media_mediacontrol,
+// windows_perception_stub,windows_system_profile_systemid,windows_system_profile_systemmanufacturers}.rs
+// (Wine 11.23 / 12.0-rc2 WinRT DLLs; Copyright the Wine project authors).
+
+/// Core slot `0x8C` dispatch band bounds, `Win64Args` (GPR + stack + XMM0..3),
+/// uniform descriptor structs, COM/WinRT object & interface IDs, and caller-owned
+/// `Win32T3Winrt2State` with idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_t3_winrt_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0x8C`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8C00_0000u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x8C` band.
+pub const BAND_END: u64 = 0xFFFF_4000_8D00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `FnPtr` exports in `[DISPATCH_BASE, DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 287u64
+/// Total fixed-ordinal exports (`windows_media_devices.dll` @1..@3).
+pub const ORDINAL_EXPORT_COUNT: u64 = 3u64
+/// Total `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Total `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Exclusive upper bound of populated public export tokens (`0xFFFF_4000_8C00_11F0`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting token index for internal COM/WinRT vtable method tokens.
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal COM/WinRT vtable method tokens (`0xFFFF_4000_8C01_0000`).
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Number of distinct COM/WinRT interface vtables.
+pub const IFACE_COUNT: u64 = 118u64
+/// Total internal COM/WinRT vtable method tokens (`6` shared `IInspectable` + `699` per-interface).
+pub const COM_METHOD_COUNT: u64 = 705u64
+/// Exclusive upper token index covering public exports and internal COM/WinRT vtable tokens.
+pub const COM_DISPATCH_END_INDEX: u64 = COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT
+/// Exclusive upper bound of internal COM/WinRT vtable tokens (`0xFFFF_4000_8C01_2C10`).
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of all populated synthetic tokens in slot `0x8C` (`COM_DISPATCH_END`).
+pub const DISPATCH_END: u64 = COM_DISPATCH_END
+
+/// Offset from `HostCall` `rsp` to the 5th Win64 argument (`index == 4`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + HostCall stack + XMM0..XMM3 low 64b)
+// ---------------------------------------------------------------------------
+
+/// Win64 argument frame supporting up to 13 arguments (stack through `rsp + 0x60`)
+/// and scalar `f32`/`f64` parameters in `xmm0..xmm3` or stack slots.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+priv fn read_flt_u64(flt: [u8; 512], off: u64) -> u64 {
+    flt[off].to_u64()
+        | (flt[off + 1u64].to_u64() << 8u64)
+        | (flt[off + 2u64].to_u64() << 16u64)
+        | (flt[off + 3u64].to_u64() << 24u64)
+        | (flt[off + 4u64].to_u64() << 32u64)
+        | (flt[off + 5u64].to_u64() << 40u64)
+        | (flt[off + 6u64].to_u64() << 48u64)
+        | (flt[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: adj
+        xmm0: read_flt_u64(ctx.flt_save, 0xA0u64)
+        xmm1: read_flt_u64(ctx.flt_save, 0xB0u64)
+        xmm2: read_flt_u64(ctx.flt_save, 0xC0u64)
+        xmm3: read_flt_u64(ctx.flt_save, 0xD0u64)
+    }
+}
+
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !accessible_bytes(va, 8u64, false) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.f32_at(
+    a: Win64Args,
+    index: u64,
+) -> f32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let bits = match index {
+        0u64 => low_u32(a.xmm0)
+        1u64 => low_u32(a.xmm1)
+        2u64 => low_u32(a.xmm2)
+        3u64 => low_u32(a.xmm3)
+        _ => low_u32(a.arg(index))
+    }
+    std.f32.from_bits(bits)
+}
+
+pub fn Win64Args.f64_at(
+    a: Win64Args,
+    index: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let bits = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.arg(index)
+    }
+    std.f64.from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// Per-DLL live-object owner indices (for DllCanUnloadNow)
+// ---------------------------------------------------------------------------
+
+pub const DLL_OWNER_NONE: u8 = 0u8
+pub const DLL_OWNER_APPX: u8 = 1u8
+pub const DLL_OWNER_CAP: u8 = 2u8
+pub const DLL_OWNER_CM: u8 = 3u8
+pub const DLL_OWNER_BT: u8 = 4u8
+pub const DLL_OWNER_RADIO: u8 = 5u8
+pub const DLL_OWNER_USB: u8 = 6u8
+pub const DLL_OWNER_MD: u8 = 7u8
+pub const DLL_OWNER_SMTC: u8 = 8u8
+
+// ---------------------------------------------------------------------------
+// Interface IDs (`0..118`)
+// ---------------------------------------------------------------------------
+
+pub const IF_ASYNC_OP_OBJ: u16 = 0u16
+pub const IF_ASYNC_OP_U32: u16 = 1u16
+pub const IF_ASYNC_ACTION: u16 = 2u16
+pub const IF_ASYNC_INFO: u16 = 3u16
+pub const IF_VEC_VIEW_OBJ: u16 = 4u16
+pub const IF_ITERABLE_OBJ: u16 = 5u16
+pub const IF_ITERATOR_OBJ: u16 = 6u16
+pub const IF_VEC_HSTR: u16 = 7u16
+pub const IF_VEC_VIEW_HSTR: u16 = 8u16
+pub const IF_ITERABLE_HSTR: u16 = 9u16
+pub const IF_ITERATOR_HSTR: u16 = 10u16
+pub const IF_BUFFER: u16 = 11u16
+pub const IF_BUFFER_ACCESS: u16 = 12u16
+pub const IF_REF_U8: u16 = 13u16
+pub const IF_REF_U32: u16 = 14u16
+pub const IF_CLOSABLE: u16 = 15u16
+pub const IF_ACTIVATION_FACTORY: u16 = 16u16
+pub const IF_PM1: u16 = 17u16
+pub const IF_PM2: u16 = 18u16
+pub const IF_APP_CAP1: u16 = 19u16
+pub const IF_APP_CAP2: u16 = 20u16
+pub const IF_APP_CAP_STATICS: u16 = 21u16
+pub const IF_DQ: u16 = 22u16
+pub const IF_DQ2: u16 = 23u16
+pub const IF_DQ_CTRL: u16 = 24u16
+pub const IF_DQ_TIMER: u16 = 25u16
+pub const IF_DQ_CTRL_STATICS: u16 = 26u16
+pub const IF_DQ_STATICS: u16 = 27u16
+pub const IF_EAS_INFO: u16 = 28u16
+pub const IF_ANALYTICS_STATICS: u16 = 29u16
+pub const IF_ANALYTICS_VER: u16 = 30u16
+pub const IF_ADV_MGR_STATICS: u16 = 31u16
+pub const IF_APP_VIEW: u16 = 32u16
+pub const IF_APP_VIEW_S1: u16 = 33u16
+pub const IF_APP_VIEW_S2: u16 = 34u16
+pub const IF_CORE_APP: u16 = 35u16
+pub const IF_CORE_APP_UNHANDLED: u16 = 36u16
+pub const IF_UNHANDLED_ERR: u16 = 37u16
+pub const IF_UNHANDLED_ARGS: u16 = 38u16
+pub const IF_DTM: u16 = 39u16
+pub const IF_DTM_STATICS: u16 = 40u16
+pub const IF_DTM_INTEROP: u16 = 41u16
+pub const IF_BT_ADAPTER: u16 = 42u16
+pub const IF_BT_ADAPTER_STATICS: u16 = 43u16
+pub const IF_BT_DEVICE: u16 = 44u16
+pub const IF_BT_DEVICE_STATICS: u16 = 45u16
+pub const IF_BLE_DEVICE: u16 = 46u16
+pub const IF_BLE_DEVICE_STATICS: u16 = 47u16
+pub const IF_BLE_ADV_WATCHER: u16 = 48u16
+pub const IF_BT_COD: u16 = 49u16
+pub const IF_BT_COD_STATICS: u16 = 50u16
+pub const IF_BT_APPEARANCE: u16 = 51u16
+pub const IF_BT_APPEARANCE_STATICS: u16 = 52u16
+pub const IF_BT_UUID_HELPER_STATICS: u16 = 53u16
+pub const IF_RFCOMM_SVC_ID: u16 = 54u16
+pub const IF_RFCOMM_SVC_ID_STATICS: u16 = 55u16
+pub const IF_BT_GATT_SERVICES: u16 = 56u16
+pub const IF_BT_GATT_SERVICES2: u16 = 57u16
+pub const IF_BT_GATT_CHARS: u16 = 58u16
+pub const IF_BT_GATT_CHARS2: u16 = 59u16
+pub const IF_BT_GATT_DESCS: u16 = 60u16
+pub const IF_BT_GATT_FORMATS: u16 = 61u16
+pub const IF_BT_GATT_ERRORS: u16 = 62u16
+pub const IF_BT_APP_CATS: u16 = 63u16
+pub const IF_BT_APP_SUBCATS: u16 = 64u16
+pub const IF_BT_AD_TYPES: u16 = 65u16
+pub const IF_RADIO: u16 = 66u16
+pub const IF_RADIO_STATICS: u16 = 67u16
+pub const IF_USB_DEVICE_STATICS: u16 = 68u16
+pub const IF_USB_DEVICE_CLASS: u16 = 69u16
+pub const IF_USB_CONTROL: u16 = 70u16
+pub const IF_USB_PACKET: u16 = 71u16
+pub const IF_USB_PACKET_FACTORY: u16 = 72u16
+pub const IF_USB_CONFIG: u16 = 73u16
+pub const IF_USB_CONFIG_STATICS: u16 = 74u16
+pub const IF_USB_IFACE: u16 = 75u16
+pub const IF_USB_IFACE_STATICS: u16 = 76u16
+pub const IF_MEDIA_DEVICE_STATICS: u16 = 77u16
+pub const IF_SMTC1: u16 = 78u16
+pub const IF_SMTC2: u16 = 79u16
+pub const IF_SMTC_UPDATER: u16 = 80u16
+pub const IF_MUSIC_PROPS1: u16 = 81u16
+pub const IF_MUSIC_PROPS2: u16 = 82u16
+pub const IF_TITLE_SUB_PROPS: u16 = 83u16
+pub const IF_SMTC_INTEROP: u16 = 84u16
+pub const IF_SMTC_STATICS: u16 = 85u16
+pub const IF_ANCHOR_EXPORTER: u16 = 86u16
+pub const IF_ANCHOR_EXPORTER_STATICS: u16 = 87u16
+pub const IF_SURFACE_OBS_S1: u16 = 88u16
+pub const IF_SURFACE_OBS_S2: u16 = 89u16
+pub const IF_HOLO_SPACE: u16 = 90u16
+pub const IF_HOLO_SPACE_S2: u16 = 91u16
+pub const IF_HOLO_SPACE_S3: u16 = 92u16
+pub const IF_HOLO_SPACE_INTEROP: u16 = 93u16
+pub const IF_SYS_ID_INFO: u16 = 94u16
+pub const IF_SYS_ID_STATICS: u16 = 95u16
+pub const IF_SMBIOS_STATICS: u16 = 96u16
+pub const IF_HEADSET: u16 = 97u16
+pub const IF_GAMEPAD: u16 = 98u16
+pub const IF_GAMEPAD2: u16 = 99u16
+pub const IF_GAME_CONTROLLER: u16 = 100u16
+pub const IF_BATTERY_INFO: u16 = 101u16
+pub const IF_RAW_CONTROLLER: u16 = 102u16
+pub const IF_RAW_CONTROLLER2: u16 = 103u16
+pub const IF_GAMEPAD_STATICS: u16 = 104u16
+pub const IF_GAMEPAD_STATICS2: u16 = 105u16
+pub const IF_CUSTOM_GC_FACTORY: u16 = 106u16
+pub const IF_RAW_STATICS: u16 = 107u16
+pub const IF_WHEEL_STATICS: u16 = 108u16
+pub const IF_WHEEL_STATICS2: u16 = 109u16
+pub const IF_MGR_STATICS: u16 = 110u16
+pub const IF_MGR_STATICS2: u16 = 111u16
+pub const IF_FFB_EFFECT: u16 = 112u16
+pub const IF_FFB_CONSTANT: u16 = 113u16
+pub const IF_FFB_RAMP: u16 = 114u16
+pub const IF_FFB_PERIODIC: u16 = 115u16
+pub const IF_FFB_CONDITION: u16 = 116u16
+pub const IF_FFB_SPEC_FACTORY: u16 = 117u16
+
+// ---------------------------------------------------------------------------
+// COM object kinds (`0..=66`)
+// ---------------------------------------------------------------------------
+
+pub const OBJ_ASYNC_OBJ: u16 = 1u16
+pub const OBJ_ASYNC_U32: u16 = 2u16
+pub const OBJ_ASYNC_ACTION: u16 = 3u16
+pub const OBJ_VEC_VIEW_OBJ: u16 = 4u16
+pub const OBJ_ITER_OBJ: u16 = 5u16
+pub const OBJ_VEC_HSTR: u16 = 6u16
+pub const OBJ_VEC_VIEW_HSTR: u16 = 7u16
+pub const OBJ_ITER_HSTR: u16 = 8u16
+pub const OBJ_BUFFER: u16 = 9u16
+pub const OBJ_REF_U8: u16 = 10u16
+pub const OBJ_REF_U32: u16 = 11u16
+
+pub const OBJ_PM: u16 = 12u16
+pub const OBJ_PM_FAC: u16 = 13u16
+pub const OBJ_APP_CAP: u16 = 14u16
+pub const OBJ_APP_CAP_FAC: u16 = 15u16
+
+pub const OBJ_DQ_TIMER: u16 = 16u16
+pub const OBJ_DQ: u16 = 17u16
+pub const OBJ_DQ_CTRL: u16 = 18u16
+pub const OBJ_DQ_CTRL_FAC: u16 = 19u16
+pub const OBJ_DQ_FAC: u16 = 20u16
+
+pub const OBJ_EAS_INFO: u16 = 21u16
+pub const OBJ_EAS_FAC: u16 = 22u16
+pub const OBJ_ANALYTICS_VER: u16 = 23u16
+pub const OBJ_ANALYTICS_FAC: u16 = 24u16
+pub const OBJ_ADV_MGR_FAC: u16 = 25u16
+pub const OBJ_APP_VIEW: u16 = 26u16
+pub const OBJ_APP_VIEW_FAC: u16 = 27u16
+pub const OBJ_CORE_APP_FAC: u16 = 28u16
+pub const OBJ_UNHANDLED_ERR: u16 = 29u16
+pub const OBJ_UNHANDLED_ARGS: u16 = 30u16
+pub const OBJ_DTM: u16 = 31u16
+pub const OBJ_DTM_FAC: u16 = 32u16
+
+pub const OBJ_BT_ADAPTER: u16 = 33u16
+pub const OBJ_BT_ADAPTER_FAC: u16 = 34u16
+pub const OBJ_BT_DEVICE: u16 = 35u16
+pub const OBJ_BT_GENERIC_FAC: u16 = 36u16
+pub const OBJ_BLE_DEVICE: u16 = 37u16
+pub const OBJ_BLE_DEVICE_FAC: u16 = 38u16
+pub const OBJ_BLE_ADV_WATCHER: u16 = 39u16
+pub const OBJ_BLE_ADV_WATCHER_FAC: u16 = 40u16
+pub const OBJ_BT_COD: u16 = 41u16
+pub const OBJ_BT_APPEARANCE: u16 = 42u16
+pub const OBJ_RFCOMM_SVC_ID: u16 = 43u16
+
+pub const OBJ_RADIO: u16 = 44u16
+pub const OBJ_RADIO_FAC: u16 = 45u16
+pub const OBJ_USB_FAC: u16 = 46u16
+pub const OBJ_USB_DEV_CLASS: u16 = 47u16
+pub const OBJ_USB_CONTROL: u16 = 48u16
+pub const OBJ_USB_PACKET: u16 = 49u16
+pub const OBJ_USB_CONFIG: u16 = 50u16
+pub const OBJ_USB_IFACE: u16 = 51u16
+
+pub const OBJ_MEDIA_DEV_FAC: u16 = 52u16
+pub const OBJ_SMTC: u16 = 53u16
+pub const OBJ_SMTC_UPDATER: u16 = 54u16
+pub const OBJ_MUSIC_PROPS: u16 = 55u16
+pub const OBJ_TITLE_SUB_PROPS: u16 = 56u16
+pub const OBJ_SMTC_FAC: u16 = 57u16
+
+pub const OBJ_ANCHOR_EXPORTER: u16 = 58u16
+pub const OBJ_ANCHOR_FAC: u16 = 59u16
+pub const OBJ_OBSERVER_FAC: u16 = 60u16
+pub const OBJ_HOLO_SPACE: u16 = 61u16
+pub const OBJ_HOLO_FAC: u16 = 62u16
+
+pub const OBJ_SYS_ID_INFO: u16 = 63u16
+pub const OBJ_SYS_ID_FAC: u16 = 64u16
+pub const OBJ_SMBIOS_FAC: u16 = 65u16
+
+pub const OBJ_HEADSET: u16 = 66u16
+pub const OBJ_GAMEPAD: u16 = 67u16
+pub const OBJ_GAMEPAD_FAC: u16 = 68u16
+pub const OBJ_RAW_FAC: u16 = 69u16
+pub const OBJ_WHEEL_FAC: u16 = 70u16
+pub const OBJ_MGR_FAC: u16 = 71u16
+pub const OBJ_FFB_EFFECT: u16 = 72u16
+pub const OBJ_FFB_FAC: u16 = 73u16
+
+// ---------------------------------------------------------------------------
+// Object table & subsystem data records (dense u32 IDs, zero globals)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct IfaceEntry {
+    pub obj_id: u32 = 0u32
+    pub iface_id: u16 = 0u16
+    pub sub_idx: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ComObj {
+    pub kind: u16 = 0u16
+    pub iface_count: u16 = 0u16
+    pub refs: u32 = 1u32
+    pub base_va: u64 = 0u64
+    pub pinned: bool = false
+    pub dll_owner: u8 = 0u8
+    /// Inline small tag/value (e.g. `u8`/`u32` ref, `sub_kind`, `usb_factory_kind`, `gamepad_slot`).
+    pub meta: u32 = 0u32
+    /// Inline 64-bit auxiliary field (e.g. `buffer_va` or `error_va`).
+    pub aux: u64 = 0u64
+    pub iids_null_e_invalidarg: bool = false
+}
+
+pub struct AsyncObjData {
+    pub async_id: u32
+    pub op_iid: Guid
+    pub class_name: str
+    pub status: u32        // 0=Started, 1=Completed, 2=Canceled, 3=Error, 4=Closed
+    pub error_code: i32
+    pub closed: bool
+    pub handler_set: bool
+    pub handler: u64
+    pub result_obj: u64
+    pub result_u32: u32
+    /// True for perception/coremessaging style (clear handler on immediate invoke).
+    pub clear_handler_on_invoke: bool
+}
+
+pub struct VecViewObjData {
+    pub view_iid: Guid
+    pub iterable_iid: Guid
+    pub iterator_iid: Guid
+    pub class_name: str
+    pub rcn_notimpl: bool
+    pub items: Vec<u64>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct IterObjData {
+    pub iterator_iid: Guid = GUID_ZERO
+    pub view_va: u64 = 0u64
+    pub view_obj_id: u32 = 0u32
+    pub index: u64 = 0u64
+    pub rcn_notimpl: bool = false
+}
+
+pub struct HstrVecData {
+    pub items: Vec<str>
+}
+
+pub struct HstrIterData {
+    pub items: Vec<str>
+    pub index: u64
+}
+
+pub struct BufferData {
+    pub capacity: u32
+    pub length: u32
+    pub data_va: u64
+}
+
+pub struct AppCapData {
+    pub name_hs: u64
+    pub display_msg_hs: u64
+    pub handlers: Vec<EventEntry>
+}
+
+pub struct DqTimerData {
+    pub interval_100ns: i64
+    pub is_running: bool
+    pub is_repeating: bool
+    pub handlers: Vec<EventEntry>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct QueuedTask {
+    pub priority: i32 = 0i32
+    pub callback: u64 = 0u64
+}
+
+pub struct QueueCoreData {
+    pub owner_tid: u32
+    pub dedicated: bool
+    pub worker_spawned: bool
+    pub wake_enabled: bool
+    pub shutting_down: bool
+    pub wake_id: u64
+    pub tasks: Vec<QueuedTask>
+    pub shutdown_starting: Vec<EventEntry>
+    pub shutdown_completed: Vec<EventEntry>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct DqCtrlData {
+    pub queue_va: u64 = 0u64
+    pub core_id: u32 = 0u32
+    pub bind_current: bool = false
+}
+
+pub struct AppViewData {
+    pub title: str
+    pub screen_capture_enabled: bool
+    pub events: Vec<EventEntry>
+}
+
+pub struct UnhandledErrData {
+    pub info_va: u64
+    pub code: i32
+    pub handled: bool
+}
+
+pub struct BtDevData {
+    pub device_id: str
+    pub name: str
+    pub address: u64
+    pub name_events: Vec<EventEntry>
+    pub aux_events: Vec<EventEntry>
+    pub conn_events: Vec<EventEntry>
+}
+
+pub struct BtAdvWatcherData {
+    pub status: i32
+    pub scanning_mode: i32
+    pub signal_filter: u64
+    pub adv_filter: u64
+    pub received_events: Vec<EventEntry>
+    pub stopped_events: Vec<EventEntry>
+}
+
+pub struct BtGenericFacData {
+    pub class_name: str
+    pub statics_iid: Guid
+    pub has_statics2: bool
+    pub statics2_iid: Guid
+}
+
+pub struct RadioData {
+    pub name: str
+    pub kind: i32
+    pub state: i32
+    pub events: Vec<EventEntry>
+}
+
+pub struct UsbDevClassData {
+    pub class_code: u8
+    pub sub_class: u32   // 256 = unset
+    pub protocol: u32    // 256 = unset
+}
+
+pub struct UsbPacketData {
+    pub control_va: u64
+    pub request: u8
+    pub value: u32
+    pub index: u32
+    pub length: u32
+}
+
+pub struct MediaDevFacData {
+    pub capture_events: Vec<EventEntry>
+    pub render_events: Vec<EventEntry>
+}
+
+pub struct MusicPropsData {
+    pub title: str
+    pub album_artist: str
+    pub artist: str
+    pub album_title: str
+    pub track_number: u32
+    pub genres_va: u64
+}
+
+pub struct TitleSubPropsData {
+    pub iface_iid: Guid
+    pub class_name: str
+    pub title: str
+    pub subtitle: str
+}
+
+pub struct SmtcUpdaterData {
+    pub media_type: i32
+    pub app_media_id: str
+    pub thumbnail_va: u64
+    pub music_va: u64
+    pub video_va: u64
+    pub image_va: u64
+}
+
+pub struct SmtcData {
+    pub playback_status: i32
+    pub sound_level: i32
+    pub flags: [bool; 11]
+    pub auto_repeat: i32
+    pub shuffle: bool
+    pub playback_rate: f64
+    pub updater_va: u64
+    pub btn_events: Vec<EventEntry>
+    pub prop_events: Vec<EventEntry>
+    pub pos_events: Vec<EventEntry>
+    pub rate_events: Vec<EventEntry>
+    pub shuf_events: Vec<EventEntry>
+    pub rep_events: Vec<EventEntry>
+}
+
+pub struct HeadsetData {
+    pub capture_id: str
+    pub render_id: str
+}
+
+pub struct GamepadData {
+    pub slot: u32
+    pub vib_left_motor: f64
+    pub vib_right_motor: f64
+    pub vib_left_trigger: f64
+    pub vib_right_trigger: f64
+    pub hs_conn: Vec<EventEntry>
+    pub hs_disc: Vec<EventEntry>
+    pub user_changed: Vec<EventEntry>
+}
+
+pub struct FfbEffectData {
+    pub eff_kind: u32    // 0=Constant, 1=Ramp, 2=Periodic, 3=Condition
+    pub sub_kind: i32
+    pub gain: f64
+    pub state: u32       // 0=Stopped, 1=Running
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub ex: f32
+    pub ey: f32
+    pub ez: f32
+    pub duration: i64
+    pub frequency: f32
+    pub phase: f32
+    pub bias: f32
+    pub pos_coeff: f32
+    pub neg_coeff: f32
+    pub max_pos_mag: f32
+    pub max_neg_mag: f32
+    pub deadzone: f32
+    pub has_envelope: bool
+    pub atk_gain: f32
+    pub sus_gain: f32
+    pub rel_gain: f32
+    pub start_delay: i64
+    pub atk_dur: i64
+    pub sus_dur: i64
+    pub rel_dur: i64
+    pub repeat_count: u32
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned package state (zero globals, zero new TLS slots)
+// ---------------------------------------------------------------------------
+
+pub struct Win32T3Winrt2State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    pub epoch_ticks: u64
+
+    pub vtables_ready: bool
+    pub vtable_vas: Vec<u64>
+    pub com_slot_map: Vec<u32>   // slot_idx -> (iface_id << 16) | method_idx
+
+    pub next_obj_id: u32
+    pub next_core_id: u32
+    pub next_async_id: u32
+    pub next_token: i64
+    pub next_wake_id: u64
+    pub com_depth: u32
+    pub live_counts: [u32; 9]
+
+    pub local_hstrings: Set<u64>
+    pub objects: Map<u32, ComObj>
+    pub iface_map: Map<u64, IfaceEntry>
+    /// Object ID -> list of interface IIDs in sub-vtable order (for QI / GetIids).
+    pub obj_iids: Map<u32, Vec<Guid>>
+
+    // Shared WinRT payloads (keyed by obj_id)
+    pub async_ops: Map<u32, AsyncObjData>
+    pub vec_views: Map<u32, VecViewObjData>
+    pub iter_objs: Map<u32, IterObjData>
+    pub hstr_vecs: Map<u32, HstrVecData>
+    pub hstr_iters: Map<u32, HstrIterData>
+    pub buffers: Map<u32, BufferData>
+
+    // Subsystem payloads
+    pub app_caps: Map<u32, AppCapData>
+    pub dq_timers: Map<u32, DqTimerData>
+    pub dq_cores: Map<u32, QueueCoreData>
+    pub dq_ctrls: Map<u32, DqCtrlData>
+    pub thread_queues: Map<u32, u64>   // tid -> IDispatcherQueue*
+
+    pub app_views: Map<u32, AppViewData>
+    pub terminate_on_close: bool
+    pub core_app_events: Vec<EventEntry>
+    pub unhandled_handlers: Vec<EventEntry>
+    pub unhandled_dispatching: bool
+    pub unhandled_errs: Map<u32, UnhandledErrData>
+    pub simple_events: Map<u32, Vec<EventEntry>>  // DTM, HoloSpace, etc.
+    pub holo_avail_events: Vec<EventEntry>
+
+    pub bt_devs: Map<u32, BtDevData>
+    pub bt_watchers: Map<u32, BtAdvWatcherData>
+    pub bt_facs: Map<u32, BtGenericFacData>
+    pub bt_guids: Map<u32, Guid>
+
+    pub radios: Map<u32, RadioData>
+    pub usb_classes: Map<u32, UsbDevClassData>
+    pub usb_packets: Map<u32, UsbPacketData>
+    pub usb_descs: Map<u32, [u8; 9]>
+
+    pub md_facs: Map<u32, MediaDevFacData>
+    pub music_props: Map<u32, MusicPropsData>
+    pub title_sub_props: Map<u32, TitleSubPropsData>
+    pub smtc_updaters: Map<u32, SmtcUpdaterData>
+    pub smtcs: Map<u32, SmtcData>
+
+    pub headsets: Map<u32, HeadsetData>
+    pub gamepads: Map<u32, GamepadData>
+    pub ffb_effects: Map<u32, FfbEffectData>
+    pub gp_added_events: Vec<EventEntry>
+    pub gp_removed_events: Vec<EventEntry>
+    pub raw_added_events: Vec<EventEntry>
+    pub raw_removed_events: Vec<EventEntry>
+    pub wheel_added_events: Vec<EventEntry>
+    pub wheel_removed_events: Vec<EventEntry>
+
+    // Pinned singleton factory VAs (0 = not yet created)
+    pub fac_eas: u64
+    pub fac_analytics: u64
+    pub fac_adv_mgr: u64
+    pub fac_app_view: u64
+    pub fac_core_app: u64
+    pub fac_dtm: u64
+    pub fac_anchor: u64
+    pub fac_observer: u64
+    pub fac_holo: u64
+    pub fac_gamepad: u64
+    pub fac_raw_gc: u64
+}
+
+pub fn Win32T3Winrt2State.new() -> Win32T3Winrt2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Win32T3Winrt2State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+pub fn Win32T3Winrt2State.with_band(
+    base: u64,
+    stride: u64,
+) -> Win32T3Winrt2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    Win32T3Winrt2State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        epoch_ticks: port_guest_mem.cntvct()
+        vtables_ready: false
+        vtable_vas: []
+        com_slot_map: []
+        next_obj_id: 1u32
+        next_core_id: 1u32
+        next_async_id: 1u32
+        next_token: 1i64
+        next_wake_id: 1u64
+        com_depth: 0u32
+        live_counts: [0u32; 9]
+        local_hstrings: Set.new()
+        objects: Map.new()
+        iface_map: Map.new()
+        obj_iids: Map.new()
+        async_ops: Map.new()
+        vec_views: Map.new()
+        iter_objs: Map.new()
+        hstr_vecs: Map.new()
+        hstr_iters: Map.new()
+        buffers: Map.new()
+        app_caps: Map.new()
+        dq_timers: Map.new()
+        dq_cores: Map.new()
+        dq_ctrls: Map.new()
+        thread_queues: Map.new()
+        app_views: Map.new()
+        terminate_on_close: true
+        core_app_events: []
+        unhandled_handlers: []
+        unhandled_dispatching: false
+        unhandled_errs: Map.new()
+        simple_events: Map.new()
+        holo_avail_events: []
+        bt_devs: Map.new()
+        bt_watchers: Map.new()
+        bt_facs: Map.new()
+        bt_guids: Map.new()
+        radios: Map.new()
+        usb_classes: Map.new()
+        usb_packets: Map.new()
+        usb_descs: Map.new()
+        md_facs: Map.new()
+        music_props: Map.new()
+        title_sub_props: Map.new()
+        smtc_updaters: Map.new()
+        smtcs: Map.new()
+        headsets: Map.new()
+        gamepads: Map.new()
+        ffb_effects: Map.new()
+        gp_added_events: []
+        gp_removed_events: []
+        raw_added_events: []
+        raw_removed_events: []
+        wheel_added_events: []
+        wheel_removed_events: []
+        fac_eas: 0u64
+        fac_analytics: 0u64
+        fac_adv_mgr: 0u64
+        fac_app_view: 0u64
+        fac_core_app: 0u64
+        fac_dtm: 0u64
+        fac_anchor: 0u64
+        fac_observer: 0u64
+        fac_holo: 0u64
+        fac_gamepad: 0u64
+        fac_raw_gc: 0u64
+    }
+}
+
+pub fn Win32T3Winrt2State.is_destroyed(st: Win32T3Winrt2State) -> bool {
+    st.destroyed
+}
+
+/// Idempotently destroy `st`, tearing down all tracked objects, dispatcher
+/// worker/port wakes, local HSTRINGs, and the owned `GuestHeap`.
+pub fn Win32T3Winrt2State.destroy_with_host(
+    mut st: Win32T3Winrt2State,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if st.destroyed { return }
+    let core_ids: Vec<u32> = []
+    for k in st.dq_cores.keys_view() {
+        core_ids.push(k)
+    }
+    for cid in core_ids.view_of() {
+        if st.dq_cores.get_view(cid) is .Some(c) {
+            if c.worker_spawned {
+                Winrt2Host.join_dispatcher_worker(cid)
+            }
+            if c.wake_id != 0u64 {
+                let _ = Winrt2Host.remove_dispatcher_wake(c.wake_id)
+            }
+        }
+    }
+    st.local_hstrings.clear()
+    st.objects.clear()
+    st.iface_map.clear()
+    st.obj_iids.clear()
+    st.async_ops.clear()
+    st.vec_views.clear()
+    st.iter_objs.clear()
+    st.hstr_vecs.clear()
+    st.hstr_iters.clear()
+    st.buffers.clear()
+    st.app_caps.clear()
+    st.dq_timers.clear()
+    st.dq_cores.clear()
+    st.dq_ctrls.clear()
+    st.thread_queues.clear()
+    st.app_views.clear()
+    st.core_app_events.clear()
+    st.unhandled_handlers.clear()
+    st.unhandled_dispatching = false
+    st.unhandled_errs.clear()
+    st.simple_events.clear()
+    st.holo_avail_events.clear()
+    st.bt_devs.clear()
+    st.bt_watchers.clear()
+    st.bt_facs.clear()
+    st.bt_guids.clear()
+    st.radios.clear()
+    st.usb_classes.clear()
+    st.usb_packets.clear()
+    st.usb_descs.clear()
+    st.md_facs.clear()
+    st.music_props.clear()
+    st.title_sub_props.clear()
+    st.smtc_updaters.clear()
+    st.smtcs.clear()
+    st.headsets.clear()
+    st.gamepads.clear()
+    st.ffb_effects.clear()
+    st.gp_added_events.clear()
+    st.gp_removed_events.clear()
+    st.raw_added_events.clear()
+    st.raw_removed_events.clear()
+    st.wheel_added_events.clear()
+    st.wheel_removed_events.clear()
+    st.vtable_vas.clear()
+    st.com_slot_map.clear()
+    st.vtables_ready = false
+    st.live_counts = [0u32; 9]
+    st.fac_eas = 0u64
+    st.fac_analytics = 0u64
+    st.fac_adv_mgr = 0u64
+    st.fac_app_view = 0u64
+    st.fac_core_app = 0u64
+    st.fac_dtm = 0u64
+    st.fac_anchor = 0u64
+    st.fac_observer = 0u64
+    st.fac_holo = 0u64
+    st.fac_gamepad = 0u64
+    st.fac_raw_gc = 0u64
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` under `Winrt2Host.Unavailable`.
+pub fn Win32T3Winrt2State.destroy(
+    mut st: Win32T3Winrt2State,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt2Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned GuestHeap & fallback CoTaskMemAlloc
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(
+    mut st: Win32T3Winrt2State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(
+    mut st: Win32T3Winrt2State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn alloc_co_task(
+    mut st: Win32T3Winrt2State,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    let p = Winrt2Host.co_task_mem_alloc(bytes)
+    if p != 0u64 { return p }
+    state_heap_alloc(mut st, bytes, false)
+}
